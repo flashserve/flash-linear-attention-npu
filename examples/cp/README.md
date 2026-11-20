@@ -113,7 +113,7 @@ msprof --export=on --output=/path/to/PROF_directory --summary-format=csv
 
 保留每卡的 `op_summary*.csv`、结果、源码版本和 wheel hash。PTP 的主要区别是摘要存储和传递方式，并不保证耗时比 AllGather 低。
 
-### 2026-11-19 验证记录
+### 2026-11-19～20 验证记录
 
 算子源码为上述 main 提交，GDN 示例代码与 PR #866 的 `f9cc41fa` 一致，未调整精度阈值。
 
@@ -122,13 +122,15 @@ msprof --export=on --output=/path/to/PROF_directory --summary-format=csv
 | CPU 参考及边界逻辑 | 114 项检查通过，含 GVA 组内梯度求和、packed 独立性和跨边界未来损失 |
 | A2 / Ascend910B3 | 18 组场景、48 份 rank 结果、376 项独立 CPU 精度检查全部通过；覆盖 AllGather/PTP、CP=1/2/3/4、连续/zigzag、packed/空序列、非对齐、每卡 1 token、GVA 1–4 |
 | A3 / Ascend910_9362 | 单卡 6 组、40 项检查通过（GVA 1–4、两种模式 CP=1 zigzag）；CP=3 在 HCCL 建链时发生 `EI0006` socket 超时，不能认定多卡通过 |
-| A5 / Ascend950PR | 构建和独立环境安装通过；设备告警、健康卡被占用，未完成设备验证 |
+| A5 / Ascend950PR_9579 | 11 月 20 日在 6、7 卡完成 12 组场景、18 份 rank 结果、136 项独立 CPU 精度检查，全部通过；含 GVA 1–4、CP=1/2、AllGather/PTP、连续/zigzag、packed/空序列及非对齐 |
 
 A2 长序列 case31（`T=131072, Hk=Hv=32, cu_seqlens=[0,70290,129130,131072]`）的 AllGather/PTP、CP=4 均完成。对同包不开 CP 的结果，48 项 rank/output 检查中 46 项通过；两种模式均在 rank 3 的 `dk` 出现 2 个超限元素，最大绝对差 0.015625，原 `atol=rtol=0.008` 未改变。因此长序列逐元素对比仍为未通过。
 
 去除 CP 预处理、合并和通信，仅对 rank 3 的局部序列运行零初态计算，在距离分片起点超过 2048 token 的内部区域仍复现两处差异：全局 token 112981（head 1、维度 48）和 115676（head 20、维度 72）。两侧各 1024/2048 token 的独立 CPU 递推给出一致的局部参考，整段与局部分段 NPU 值分别对该参考均在原容差内。这支持分块边界改变造成 BF16 舍入差异的判断，不能替代全长独立 CPU 标杆验收，也不能将 CP 对比失败改记为通过。
 
-A2/A3 使用 CANN 9.2.0；A2 为 torch 2.7.1 / torch_npu 2.7.1.post6，A3 为 torch 2.10.0 / torch_npu 2.10.0。A3 的 torch_npu 低于该 torch 系列推荐的 2.10.0.post2，需保留此环境限制。A5 构建使用 CANN 9.2.0-beta.2。三平台安装文件均与本次 wheel 逐文件校验一致；A2/A3 另保存实际运行进程的动态库路径及哈希。
+A5 使用相同长序列 case31，在 CP=2 下 AllGather/PTP 对同包不开 CP 的 24 项 rank/output 检查全部通过，未放宽容差；该结果是 NPU 对照，不替代全长独立 CPU 标杆。此前四卡组合 `1,2,6,7` 在执行 GDN 前的 HCCL barrier 失败，日志为 `CalcAlgHierarchyInfoV2` 返回 5，因此不声明 A5 CP=3/4 验证通过。
+
+A2/A3 使用 CANN 9.2.0；A2 为 torch 2.7.1 / torch_npu 2.7.1.post6，A3 为 torch 2.10.0 / torch_npu 2.10.0。A3 的 torch_npu 低于该 torch 系列推荐的 2.10.0.post2，需保留此环境限制。A5 使用 CANN 9.2.0-beta.2、torch 2.14.0 / torch_npu 2.14.0。三平台安装文件均与本次 wheel 逐文件校验一致，并保存实际运行进程的动态库路径及哈希。验证期间服务器有其他任务运行，耗时不作为独占设备性能结论。
 
 以上是 CP 示例定向验证，不替代正式双平台 CI、全量 Example/ST 或算子 ATK 验收。
 
