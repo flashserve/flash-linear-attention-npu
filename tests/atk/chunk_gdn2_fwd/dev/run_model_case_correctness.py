@@ -1,7 +1,8 @@
-"""Run retained GDN2 model cases against pinned FLA and the independent CPU WY reference.
+"""Run the 27 retained GDN2 model cases against pinned FLA and CPU FP64 references.
 
-This is a correctness-only A3 development run. Inputs are regenerated from the
-case ID seed; only their hashes and final outputs are retained to limit disk use.
+Inputs are regenerated from their retained case-index seeds. The runner records
+input hashes, DUT/reference outputs, and CT L1 reports. It is a correctness run,
+not a performance benchmark.
 """
 from __future__ import annotations
 
@@ -20,8 +21,12 @@ import time
 
 ROOT = Path(__file__).resolve().parents[4]
 DEV = Path(__file__).resolve().parent
-PINNED = Path('/home/liufujiang/workspace/GDN2/fla-org/flash-linear-attention-b0de6fc886300ef99b019591cd67abca3f77527b')
-REFERENCE_DEPS = Path('/home/liufujiang/workspace/GDN2/fla-org/gdn2-reference-deps')
+PINNED = Path(os.environ.get(
+    'GDN2_FLA_ROOT',
+    '/home/liufujiang/workspace/GDN2/fla-org/flash-linear-attention-b0de6fc886300ef99b019591cd67abca3f77527b'))
+REFERENCE_DEPS = Path(os.environ.get(
+    'GDN2_REFERENCE_DEPS',
+    '/home/liufujiang/workspace/GDN2/fla-org/gdn2-reference-deps'))
 COMMIT = 'b0de6fc886300ef99b019591cd67abca3f77527b'
 
 
@@ -60,7 +65,7 @@ def generate(case, index, torch):
                 state_v_first=True, use_exp2=True, initial_state=None)
 
 
-def case_worker(case, index, out, device, *, dut_only=False):
+def case_worker(case, index, out, device, *, fla_root, reference_deps, dut_only=False):
     os.environ.setdefault('TORCH_DEVICE_BACKEND_AUTOLOAD', '0')
     os.environ.setdefault('TRITON_ALL_BLOCKS_PARALLEL', '1')
     sys.path.insert(0, str(ROOT / 'tests/atk/chunk_gdn2_fwd/scripts'))
@@ -78,11 +83,23 @@ def case_worker(case, index, out, device, *, dut_only=False):
     torch.npu.set_device(device)
     if importlib.metadata.version('ct-tool') != '0.6.1':
         raise RuntimeError('This run is pinned to CT 0.6.1')
-    sys.path.insert(0, str(PINNED))
-    sys.path.insert(0, str(REFERENCE_DEPS))
+    if not dut_only:
+        if not fla_root.is_dir():
+            raise FileNotFoundError(f'Pinned FLA checkout not found: {fla_root}')
+        if not reference_deps.is_dir():
+            raise FileNotFoundError(f'FLA reference dependencies not found: {reference_deps}')
+        import subprocess
+        fla_commit = subprocess.run(
+            ['git', '-C', str(fla_root), 'rev-parse', 'HEAD'],
+            check=True, text=True, capture_output=True).stdout.strip()
+        if fla_commit != COMMIT:
+            raise RuntimeError(f'FLA checkout must be {COMMIT}, got {fla_commit}')
+    sys.path.insert(0, str(fla_root))
+    sys.path.insert(0, str(reference_deps))
     if not dut_only:
         module = importlib.import_module('fla.ops.gdn2.chunk_fwd')
-        if Path(inspect.getfile(module.chunk_gdn2_fwd)).resolve() != PINNED / 'fla/ops/gdn2/chunk_fwd.py':
+        expected_fla_entry = (fla_root / 'fla/ops/gdn2/chunk_fwd.py').resolve()
+        if Path(inspect.getfile(module.chunk_gdn2_fwd)).resolve() != expected_fla_entry:
             raise RuntimeError('FLA import did not resolve to the pinned checkout')
         fwd_h = importlib.import_module('fla.ops.common.backends.triton_ascend.chunk_delta_h')
         from triton.backends.ascend.compiler import NPUOptions
@@ -102,13 +119,15 @@ def case_worker(case, index, out, device, *, dut_only=False):
         'dtype': 'bfloat16', 'gate_dtype': 'float32', 'K': 128, 'V': 128,
         'chunk_size': 64, 'cu_seqlens': data['cu_seqlens'],
         'call_options': {k: v for k, v in data.items() if k not in ('q','k','v','g','b_gate','w_gate','A_log','dt_bias','initial_state','cu_seqlens')},
-        'fla_commit': COMMIT,
+        'fla_commit': None if dut_only else COMMIT,
+        'fla_root': str(fla_root.resolve()),
+        'reference_deps': str(reference_deps.resolve()),
         'fla_adaptations': ['omit unsupported enable_ubuf_saving', 'unit_flag=False as in prior A3 reference runner',
                             'TRITON_ALL_BLOCKS_PARALLEL=1 for large-grid compatibility'],
         'device': device, 'device_name': torch.npu.get_device_name(device),
         'cpu_threads_per_worker': cpu_threads,
         'ct_version': '0.6.1', 'reference': 'fixed FLA Triton Ascend + independent CPU FP64 chunk/WY',
-        'scope': 'correctness-only development run; no timing or formal ATK claim',
+        'scope': 'retained 27-case correctness run; timing fields are diagnostic only, not performance results or formal ATK',
     }
     (out / 'case_manifest.json').write_text(json.dumps(metadata, indent=2) + '\n')
 
@@ -191,18 +210,27 @@ def main():
     p.add_argument('--output-dir',type=Path,required=True)
     p.add_argument('--device',type=int,default=4)
     p.add_argument('--devices',type=str,help='comma-separated idle NPU IDs, one case per device at a time')
+    p.add_argument('--fla-root',type=Path,default=PINNED,
+                   help='checkout of the pinned FLA commit (or set GDN2_FLA_ROOT)')
+    p.add_argument('--reference-deps',type=Path,default=REFERENCE_DEPS,
+                   help='directory containing the pinned FLA reference dependencies (or set GDN2_REFERENCE_DEPS)')
     p.add_argument('--case-index',type=int)
     p.add_argument('--worker',action='store_true')
     p.add_argument('--case-id')
     p.add_argument('--dut-only',action='store_true',help='skip FLA and run only the Stable DUT')
     a=p.parse_args()
     cases=json.loads((ROOT/'tests/atk/chunk_gdn2_fwd/model_cases.json').read_text())['cases']
+    expected_ids=[f'sow_{index:02d}' for index in range(1,28)]
+    actual_ids=[case['id'] for case in cases]
+    if actual_ids != expected_ids:
+        raise RuntimeError(f'model_cases.json must contain exactly sow_01..sow_27 in order; got {actual_ids}')
     devices=[int(x) for x in a.devices.split(',')] if a.devices else [a.device]
     if not devices or len(set(devices))!=len(devices):
         raise ValueError('device list must be nonempty and unique')
     if a.worker:
         case=next(c for c in cases if c['id']==a.case_id)
-        case_worker(case,cases.index(case),a.output_dir,a.device,dut_only=a.dut_only)
+        case_worker(case,cases.index(case),a.output_dir,a.device,
+                    fla_root=a.fla_root,reference_deps=a.reference_deps,dut_only=a.dut_only)
         return
     if a.output_dir.exists() and any(a.output_dir.iterdir()):
         raise RuntimeError(f'Output directory must be new and empty: {a.output_dir}')
@@ -211,7 +239,9 @@ def main():
     os.environ['GDN2_CPU_WORKERS'] = str(len(devices))
     summary={'devices':devices,'case_count_expected':len(selected),'cases':[],
              'acceptance':'CT 0.6.1 L1 vs independent CPU FP64 gt and pinned FLA bench',
-             'scope':'A3 correctness only; not formal ATK/performance acceptance'}
+             'fla_commit':COMMIT,'fla_root':str(a.fla_root.resolve()),
+             'reference_deps':str(a.reference_deps.resolve()),
+             'scope':'selected cases from the user-provided 27-case model_cases.json; correctness only, not performance or formal ATK'}
     (a.output_dir/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
     import concurrent.futures
     import subprocess
@@ -222,7 +252,8 @@ def main():
         case_dir=a.output_dir/case['id']
         log=a.output_dir/(case['id']+'_execution.log')
         worker=[sys.executable,str(Path(__file__).resolve()),'--worker','--case-id',case['id'],
-                '--output-dir',str(case_dir),'--device',str(device)]
+                '--output-dir',str(case_dir),'--device',str(device),
+                '--fla-root',str(a.fla_root),'--reference-deps',str(a.reference_deps)]
         print(f"[{index+1}/{len(cases)}] {case['id']} device={device} {case['mode']} tokens={case['total_tokens']} heads={case['head_num']}",flush=True)
         with log.open('w') as stream:
             proc=subprocess.run(worker,cwd=ROOT,stdout=stream,stderr=subprocess.STDOUT)

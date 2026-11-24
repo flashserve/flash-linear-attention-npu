@@ -1,36 +1,27 @@
-# GDN2 平台构建与正确性复测
+# GDN2 在 A5 上的 27 个指定模型 case 测试
 
-2026-11-18：A2/ascend910b、A3/ascend910_93、A5/ascend950 的四工程包均已构建。
-A3在myenv的31例/341项CT L1复测已全部通过。
-A2/A3共用arch22；A5使用arch35 Cube与共享GDN2 Vector数学。A5尚未在实机运行，
-由用户独立测试。当前机器只验证A3，环境按用户要求使用myenv、CANN9.0.0-beta.1。
+本说明中的测试范围固定为用户提供的 `sow_01`–`sow_27`，清单以
+[`model_cases.json`](model_cases.json) 为准。A5 后续正确性和性能复测都使用这 27 个 case；
+不使用其他代表性 case 矩阵替代。
 
-## 已保存的产物
+## 当前证据边界
 
-本机 `runs/platform_builds_20261118/` 保存：
+- A2/A3 使用 `arch22` 实现族，A5 使用 `arch35`；A5 的设备执行结论必须来自 A5 实机。
+- A3 的既有 27 例双标杆记录见
+  [模型用例精度与性能汇总](MODEL_CASES_27_SUMMARY.md)。其中 22 例通过 CT L1，4 例因固定 FLA
+  参考产生 NaN 而无法判定，1 例因 GDN2 workspace OOM 未完成；这只是 A3 记录，不预设 A5 结论。
+- 27 例的性能历史记录有过门控 dtype 错误，完整的有效 27 例性能对比仍需重新测量。A3 的
+  `sow_27` 单例性能数字不能代表 27 例，也不能作为 A5 基线。
+- `runs/` 被 Git 忽略。此前保存在 A3 主机 `runs/` 下的 `.run` 包和张量不会随 checkout
+  自动出现在 A5；A5 可使用本分支源码在本机重新构建。
 
-| 路径 | 内容 |
-| --- | --- |
-| `a2/fla_npu_linux-aarch64.run` | A2四工程OPP包，不能在A3上当作A2实机验证 |
-| `a5/fla_npu_linux-aarch64.run` | A5四工程OPP包 |
-| `a3-current/fla_npu_linux-aarch64.run` | 本轮A3包 |
-| 各平台 `package_audit.json`、`build.log` | 包/内核SHA256与完整构建日志 |
-| `gdn2_fixed_fla_inputs_20261118.tar.gz` | 14组固定输入及FLA参考输出，约26 MiB |
-| `reference_bundle_manifest.json` | 输入/参考文件与压缩包SHA256 |
-
-以上 `runs/` 产物被git忽略，需要复制到测试机。参考包来自固定FLA commit
-`b0de6fc886300ef99b019591cd67abca3f77527b` 在A3上的真实执行；可用于A5数值复测，
-不构成A5性能基线。独立CPU FP64标杆在测试机按相同输入重新计算，不从DUT生成。
-若需A5当地FLA参考，按[RUNS.md](RUNS.md)用相同版本重新采集并保留原参考。
-
-## 安装与执行
-
-测试环境需要当前版本的Stable wrapper/适配库，以及CT0.6.1。
-旧fla_npu 1.0.0不包含新入口；只安装OPP不会更新Python和Stable代码。
-新建环境/需要更新适配时按仓库[开发者指南](../../../docs/开发者指南.md)构建目标平台完整wheel，
-使用四个工程过滤：
+## 在 A5 获取代码并构建
 
 ```bash
+git fetch origin gdn2-forward-a5-test
+git switch gdn2-forward-a5-test
+git pull --ff-only
+
 source /home/liufujiang/miniconda3/etc/profile.d/conda.sh
 conda activate myenv
 source /usr/local/Ascend/cann/set_env.sh
@@ -40,39 +31,63 @@ FLA_NPU_OPS=chunk_gdn2_fwd,chunk_gdn2_fwd_prepare,chunk_fwd_h,chunk_kda_fwd_fina
 python -m pip wheel --no-build-isolation --no-deps . -w dist
 ```
 
-安装对应的新wheel后，普通kernel迭代用 `bash build.sh --soc=ascend950 --pkg
---vendor_name=fla_npu --ops=chunk_gdn2_fwd,chunk_gdn2_fwd_prepare,chunk_fwd_h,chunk_kda_fwd_finalize`，
-再执行标准run包 `--install`。也可安装上表已交叉编译的A5包。仅安装匹配本机的SoC包。
-按 `scripts/verify_libcust_opapi_md5.py` 核对opapi及本轮6个内核文件，不使用旧进程继续测试。
-
-source当前安装环境中 `fla_npu/opp/vendors/fla_npu_transformer/bin/set_env.bash`。
-在仓库根目录解包参考数据，并选择一个新输出目录：
+安装新 wheel 后，若本轮只改了 AscendC Host/kernel，则按仓库构建流程编译并安装这四个工程：
 
 ```bash
-mkdir -p tests/atk/chunk_gdn2_fwd/runs/replay_refs
-
-tar -xzf tests/atk/chunk_gdn2_fwd/runs/platform_builds_20261118/gdn2_fixed_fla_inputs_20261118.tar.gz \
-  -C tests/atk/chunk_gdn2_fwd/runs/replay_refs
-
-TORCH_DEVICE_BACKEND_AUTOLOAD=0 python \
-  tests/atk/chunk_gdn2_fwd/dev/run_platform_matrix.py \
-  --reference-root tests/atk/chunk_gdn2_fwd/runs/replay_refs \
-  --output-dir tests/atk/chunk_gdn2_fwd/runs/a5_smoke \
-  --device 0 --matrix smoke
+bash build.sh --soc=ascend950 --pkg --vendor_name=fla_npu \
+  --ops=chunk_gdn2_fwd,chunk_gdn2_fwd_prepare,chunk_fwd_h,chunk_kda_fwd_finalize
+# 再按仓库流程安装 build.sh 生成的 run 包，并 source 安装目录的 set_env.bash。
 ```
 
-smoke为6例；通过后以新输出目录运行 `--matrix representative`，共31例/341项输出CT L1。
-矩阵覆盖BF16/FP16、D64/D128、四布局、非连续输入、softplus/safe raw-g、无初始状态及
-BF16/D128三算子分支。最后一例在关闭norm时令epsilon=2e-6，只触发三算子选路，数学输入值不变；
-脚本明确记录这一属性差异。model13使用其shape，但打开保存输出用于精度检查，不是性能验收。
+运行前确认 Stable/opapi/kernel 来自同一版构建，并使用空闲 NPU。完整 wheel、OPP 安装和 MD5
+核对步骤遵循[开发者指南](../../../docs/开发者指南.md)。
 
-脚本串行发射NPU任务，每个小用例子进程65秒超时即停止；不在同卡并行运行其它GDN2测试。
-每例保存NPU日志、输入manifest、DUT输出、11项完整CT报告，汇总为 `summary.json`。
-失败后保留整个输出目录，先定位最早差异Stage，不放宽CT阈值。
+## 27 例双标杆正确性与 CT L1
 
-这是开发正确性复测，不能替代正式ATK、全部27个模型case、A2/A5物理平台结论或性能验收。
-需要逐Prepare Stage定位时，沿用[RUNS.md](RUNS.md)中的C++ probe与S0→S7截止采数入口；
-A5使用同一FP32 relay/trace合同，不能再按旧arch35低精度slot解码。
+脚本按 `model_cases.json` 的顺序运行全部 27 例，使用确定性输入、独立 CPU FP64 chunk/WY
+标杆、固定版 FLA Ascend 参考和已安装的 GDN2 Stable DUT；最后用 CT 0.6.1 L1 分别比较
+`attn_out` 与 `final_state`。本脚本是正确性检查，执行报告里的 wall time 不作为性能结果。
 
-当前工作树最后一次 `build_out/` 构建为A5。当前A3机器已安装并验证的包保留在
-`runs/platform_builds_20261118/a3-current/`；A3安装请选择该目录中的包。
+先准备与 A3 相同的固定 FLA 源码 checkout 和参考依赖目录：FLA commit 必须是
+`b0de6fc886300ef99b019591cd67abca3f77527b`。路径可通过环境变量或命令行传入，示例：
+
+```bash
+export GDN2_FLA_ROOT=/path/to/flash-linear-attention-b0de6fc886300ef99b019591cd67abca3f77527b
+export GDN2_REFERENCE_DEPS=/path/to/gdn2-reference-deps
+
+mkdir -p tests/atk/chunk_gdn2_fwd/runs/model_cases_a5_correctness_20261124
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python \
+  tests/atk/chunk_gdn2_fwd/dev/run_model_case_correctness.py \
+  --output-dir tests/atk/chunk_gdn2_fwd/runs/model_cases_a5_correctness_20261124 \
+  --device 0
+```
+
+若不使用环境变量，可显式添加 `--fla-root <路径> --reference-deps <路径>`。输出目录必须是
+新的空目录；默认在一张卡上顺序执行 27 例。脚本会验证 case ID 刚好为 `sow_01`–`sow_27`，
+并在每例 manifest 中记录输入哈希、设备、固定 FLA commit、CPU 线程数和调用配置。每个 case
+保存 CPU/FLA/DUT 输出及两项 CT 报告，顶层 `summary.json` 给出逐例和汇总结果。
+
+若 A5 上 CT 报错，按 case 检查 `execution.log`、`execution_report.json` 和两份
+`*_ct_l1.json`：区分设备执行失败、workspace 不足、FLA 输出含 NaN 导致标杆无效，以及 DUT
+相对两个有效标杆的精度失败。A3 上已知的五个未决 case 不能直接记为 A5 失败或通过；必须以
+A5 本轮输出重新判定。保留失败目录，不要放宽 CT 阈值。
+
+## 27 例性能对比
+
+性能 case 也从同一个 `model_cases.json` 生成。使用 CANNBot 的 `ops-profiling` 流程时，先在
+A5 准备一个独立任务目录：
+
+```bash
+python tests/atk/chunk_gdn2_fwd/dev/cannbot_perf/prepare_cannbot_perf_cases.py \
+  --output-dir /path/to/a5_gdn2_kda_27_perf
+```
+
+该脚本校验并生成恰好 27 条输入配置，同时复制 KDA 基线和 GDN2 候选适配器、原始清单及
+`case_map.json`。将该目录作为 CANNBot `ops-profiling` 的任务目录，在 A5 顺序跑完全部 case，
+并确认报告覆盖 `case_map.json` 中的 `sow_01`–`sow_27` 后再汇总。不能沿用仓库中仅有 3 条记录
+的旧 `perf_report.md`，也不能把 A3 `sow_27` 单例数据当成 27 例结果。
+
+正确性与性能必须使用各自独立的全新输出目录。性能计时前完成编译与预热，固定设备、CANN、
+输入生成和计时配置；性能报告记录逐 case 的 KDA/GDN2 时延、比值、失败/跳过原因。GDN2 的
+`b_gate/w_gate` 与 KDA 的标量 `beta` 数学语义不同，因此该表表示同形状 workload 的耗时比较，
+不是相同数学输入下的等价实现 A/B。
