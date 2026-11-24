@@ -5,6 +5,7 @@
  */
 
 #include "kernel_operator.h"
+#include "kernel_utils/compat/ascend950_fixpipe.h"
 #include "chunk_kda_fwd_finalize_tiling_key.h"
 #include "chunk_kda_fwd_finalize_kernel.h"
 

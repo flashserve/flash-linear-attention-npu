@@ -1,0 +1,29 @@
+{
+  "comparison": "CT dual L1",
+  "ct_version": "0.6.1",
+  "implementation_role": "cpu_candidate_only",
+  "input_sha256": "9e24132775c3bb7832a759447024946cdd71273644200cadcad04f6e5a22f3af",
+  "reference_commit": "b0de6fc886300ef99b019591cd67abca3f77527b",
+  "reference_report_sha256": "512843e85f257afd174584a73ab2c9d205f4485fe868326b83e6c5640c6bd3c3",
+  "outputs": {
+    "attn_out": {
+      "success": true,
+      "logical_dtype": "bfloat16",
+      "test_sha256": "ec674303e2e467d7dc79a42cbb62c7904cba59ec211395abe9a2e849a53549e7",
+      "gt_sha256": "cf48d7f133a5673d95d9c899ea69f3c0051dd2009c12f32d8ab5e1ff5ef34fbb",
+      "bench_sha256": "30b0219a180f86b90e14123417e9bc572546066b2ba69c7e39f320d331ee8bdb",
+      "report": "attn_out_ct_l1.json"
+    },
+    "final_state": {
+      "success": true,
+      "logical_dtype": "float32",
+      "test_sha256": "153848d17587f7667f80bda64ac1460a77077a46c6c96c50778aaf4f4ad654cd",
+      "gt_sha256": "f88a2c0d27f121f4a53555c59f31128a15ac2a2dc42d27b602e046c2536ef49b",
+      "bench_sha256": "d09f884c5a62158b644019fbd5a515cf9eb18e987408b960266b7ced6156a2d9",
+      "report": "final_state_ct_l1.json"
+    }
+  },
+  "success": true,
+  "ascendc_acceptance": false,
+  "scope": "attn_out/final_state only; saved intermediates and mixed tolerance are separate checks"
+}

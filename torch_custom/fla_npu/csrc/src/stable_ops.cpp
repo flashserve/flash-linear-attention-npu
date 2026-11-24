@@ -34,6 +34,7 @@
 #include "stable_chunk_kda_bwd_intra.cpp"
 #include "stable_chunk_kda_bwd_recompute.cpp"
 #include "stable_chunk_kda_fwd.cpp"
+#include "stable_chunk_gdn2_fwd.cpp"
 #include "stable_chunk_kda_fwd_finalize.cpp"
 #include "stable_chunk_kda_fwd_prepare.cpp"
 #include "stable_chunk_local_cumsum.cpp"
@@ -102,6 +103,7 @@ STABLE_TORCH_LIBRARY(fla_npu_stable, m) {
   m.def(kSchema_chunk_kda_bwd_intra);
   m.def(kSchema_chunk_kda_bwd_recompute);
   m.def(kSchema_chunk_kda_fwd);
+  m.def(kSchema_chunk_gdn2_fwd);
   m.def(kSchema_chunk_kda_fwd_finalize);
   m.def(kSchema_chunk_kda_fwd_prepare);
   m.def(kSchema_chunk_bwd_dv_local);
@@ -152,6 +154,8 @@ STABLE_TORCH_LIBRARY_IMPL(fla_npu_stable, CompositeExplicitAutograd, m) {
              run_npu_chunk_kda_bwd_recompute>);
   m.impl("npu_chunk_kda_fwd",
          &fla_npu_stable::stable::boxed_adapter<run_npu_chunk_kda_fwd>);
+  m.impl("npu_chunk_gdn2_fwd",
+         &fla_npu_stable::stable::boxed_adapter<run_npu_chunk_gdn2_fwd>);
   m.impl("npu_chunk_kda_fwd_finalize",
          &fla_npu_stable::stable::boxed_adapter<
              run_npu_chunk_kda_fwd_finalize>);

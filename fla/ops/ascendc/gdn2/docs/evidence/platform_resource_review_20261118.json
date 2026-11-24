@@ -1,0 +1,29 @@
+{
+  "kind": "static source/resource review; not A5 device proof",
+  "prepare_shared": {
+    "heads_per_group": 2,
+    "active_bank_per_aiv": 1,
+    "ub_allocated_bytes": 188416,
+    "ub_highest_used_address": 180224,
+    "ub_capacity_a2_a3": 196608,
+    "ub_capacity_a5": 253952,
+    "l1_peak_bytes": 507904,
+    "l1_capacity": 524288,
+    "l0_a_b_c_allocated_each": 65536,
+    "gm_slot_bytes": 283648,
+    "gm_slots_per_core": 2
+  },
+  "a5_load": {
+    "a": "FP32 zN -> zN",
+    "b": "FP32 zN -> nZ, transpose physical data for ordinary RHS",
+    "score_b": "zN[N,K] interpreted as nZ[K,N], no physical transpose",
+    "fp32_k_step_even": true,
+    "hf32": false
+  },
+  "s6_lifetime": "MTE3_V published after QGscaled/QG/KG reads; same event count, protects next D64 Vector zero-fill",
+  "known_limits": [
+    "A5 untested on physical hardware",
+    "A5 shared basic vector APIs lower to multiple VF calls; not a one-VF-per-stage performance claim",
+    "formal ATK and full performance matrix pending"
+  ]
+}

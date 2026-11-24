@@ -1,0 +1,265 @@
+"""Run retained GDN2 model cases against pinned FLA and the independent CPU WY reference.
+
+This is a correctness-only A3 development run. Inputs are regenerated from the
+case ID seed; only their hashes and final outputs are retained to limit disk use.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import gc
+import hashlib
+import importlib
+import importlib.metadata
+import inspect
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[4]
+DEV = Path(__file__).resolve().parent
+PINNED = Path('/home/liufujiang/workspace/GDN2/fla-org/flash-linear-attention-b0de6fc886300ef99b019591cd67abca3f77527b')
+REFERENCE_DEPS = Path('/home/liufujiang/workspace/GDN2/fla-org/gdn2-reference-deps')
+COMMIT = 'b0de6fc886300ef99b019591cd67abca3f77527b'
+
+
+def digest(tensor):
+    return hashlib.sha256(tensor.contiguous().view(-1).view(__import__('torch').uint8).numpy().tobytes()).hexdigest()
+
+
+def generate(case, index, torch):
+    torch.manual_seed(20261119 + index)
+    H, D = int(case['head_num']), 128
+    T = int(case['total_tokens'])
+    if case['mode'] == 'dense':
+        B, S = int(case['physical_batch_size']), int(case['sequence_length'])
+        shape = (B, S, H, D)
+        cu = None
+    else:
+        B, S = 1, T
+        shape = (T, H, D)
+        cu = list(map(int, case['cu_seqlens']))
+    dtype = torch.bfloat16
+    q = torch.nn.functional.normalize(torch.randn(shape), dim=-1).to(dtype)
+    k = torch.nn.functional.normalize(torch.randn(shape), dim=-1).to(dtype)
+    v = (torch.randn(shape) * 0.2).to(dtype)
+    # The retained performance profile exercises raw-g activation and direct
+    # FP32 erase/write gates, matching the fixed FLA semantic path.
+    g = torch.randn(shape, dtype=torch.float32) * 0.3 - 2.0
+    b_gate = torch.rand(shape, dtype=torch.float32)
+    w_gate = torch.rand(shape, dtype=torch.float32)
+    A_log = torch.randn(H, dtype=torch.float32) * 0.1 - 1.0
+    dt_bias = torch.randn(H * D, dtype=torch.float32) * 0.05
+    return dict(q=q, k=k, v=v, g=g, b_gate=b_gate, w_gate=w_gate,
+                A_log=A_log, dt_bias=dt_bias, cu_seqlens=cu,
+                layout='BSND' if cu is None else 'TND', chunk_size=64,
+                scale=D ** -0.5, safe_gate=True, lower_bound=-5.0,
+                use_gate_in_kernel=True, use_qk_l2norm_in_kernel=False,
+                state_v_first=True, use_exp2=True, initial_state=None)
+
+
+def case_worker(case, index, out, device, *, dut_only=False):
+    os.environ.setdefault('TORCH_DEVICE_BACKEND_AUTOLOAD', '0')
+    os.environ.setdefault('TRITON_ALL_BLOCKS_PARALLEL', '1')
+    sys.path.insert(0, str(ROOT / 'tests/atk/chunk_gdn2_fwd/scripts'))
+    # Three case workers run concurrently on this 640-core host. Leave a small
+    # reserve for the OS/runtime while allowing CPU FP64 references to scale
+    # across nearly all available cores.
+    cpu_threads = min(208, max(4, (os.cpu_count() or 4) // int(os.environ.get('GDN2_CPU_WORKERS', '3')) - 5))
+    os.environ['OMP_NUM_THREADS'] = str(cpu_threads)
+    os.environ['MKL_NUM_THREADS'] = str(cpu_threads)
+    import torch
+    import torch_npu  # noqa
+    from cpu_reference import chunk_reference
+    torch.set_num_threads(cpu_threads)
+    torch.set_num_interop_threads(1)
+    torch.npu.set_device(device)
+    if importlib.metadata.version('ct-tool') != '0.6.1':
+        raise RuntimeError('This run is pinned to CT 0.6.1')
+    sys.path.insert(0, str(PINNED))
+    sys.path.insert(0, str(REFERENCE_DEPS))
+    if not dut_only:
+        module = importlib.import_module('fla.ops.gdn2.chunk_fwd')
+        if Path(inspect.getfile(module.chunk_gdn2_fwd)).resolve() != PINNED / 'fla/ops/gdn2/chunk_fwd.py':
+            raise RuntimeError('FLA import did not resolve to the pinned checkout')
+        fwd_h = importlib.import_module('fla.ops.common.backends.triton_ascend.chunk_delta_h')
+        from triton.backends.ascend.compiler import NPUOptions
+        if 'enable_ubuf_saving' not in NPUOptions.__dataclass_fields__:
+            fwd_h._FWD_H_COMPILE.pop('enable_ubuf_saving', None)
+        # Keep the formula, use the compiler-supported scheduling setting already
+        # used by the established A3 reference workflow.
+        fwd_h._FWD_H_COMPILE['unit_flag'] = False
+
+    data = generate(case, index, torch)
+    out.mkdir(parents=True, exist_ok=True)
+    input_hashes = {name: digest(data[name]) for name in ('q', 'k', 'v', 'g', 'b_gate', 'w_gate', 'A_log', 'dt_bias')}
+    metadata = {
+        'case_id': case['id'], 'source_case_id': case['source_case_id'],
+        'seed': 20261119 + index, 'inputs_sha256': input_hashes,
+        'mode': case['mode'], 'shape': list(data['q'].shape),
+        'dtype': 'bfloat16', 'gate_dtype': 'float32', 'K': 128, 'V': 128,
+        'chunk_size': 64, 'cu_seqlens': data['cu_seqlens'],
+        'call_options': {k: v for k, v in data.items() if k not in ('q','k','v','g','b_gate','w_gate','A_log','dt_bias','initial_state','cu_seqlens')},
+        'fla_commit': COMMIT,
+        'fla_adaptations': ['omit unsupported enable_ubuf_saving', 'unit_flag=False as in prior A3 reference runner',
+                            'TRITON_ALL_BLOCKS_PARALLEL=1 for large-grid compatibility'],
+        'device': device, 'device_name': torch.npu.get_device_name(device),
+        'cpu_threads_per_worker': cpu_threads,
+        'ct_version': '0.6.1', 'reference': 'fixed FLA Triton Ascend + independent CPU FP64 chunk/WY',
+        'scope': 'correctness-only development run; no timing or formal ATK claim',
+    }
+    (out / 'case_manifest.json').write_text(json.dumps(metadata, indent=2) + '\n')
+
+    gt_o_path = out / 'attn_out_cpu_fp64.pt'
+    gt_s_path = out / 'final_state_cpu_fp64.pt'
+    if gt_o_path.exists() and gt_s_path.exists():
+        print(f"[{case['id']}] reusing saved independent CPU reference", flush=True)
+    else:
+        cpu = chunk_reference(**data)
+        gt_o = cpu[0].contiguous()
+        gt_s = cpu[1].contiguous()
+        del cpu
+        # Compute the oracle in FP64, then serialize FP32 to retain all cases
+        # without exceeding the available filesystem capacity.
+        torch.save(gt_o.float(), gt_o_path)
+        torch.save(gt_s.float(), gt_s_path)
+        del gt_o, gt_s
+
+    q,k,v,g,b,w = [data[n].to(f'npu:{device}') for n in ('q','k','v','g','b_gate','w_gate')]
+    cu = data['cu_seqlens']
+    cu_npu = None if cu is None else torch.tensor(cu, dtype=torch.int64, device=f'npu:{device}')
+    kwargs = {k: data[k] for k in ('scale','chunk_size','safe_gate','lower_bound','use_gate_in_kernel','state_v_first')}
+    kwargs.update(A_log=data['A_log'].to(f'npu:{device}'),
+                  dt_bias=data['dt_bias'].to(f'npu:{device}'))
+    common_kwargs = dict(kwargs, layout=data['layout'], chunk_size=64,
+                         use_qk_l2norm_in_kernel=False, use_exp2=True,
+                         cu_seqlens=cu_npu, output_final_state=True,
+                         disable_recompute=False, return_intermediate_states=False)
+    fla_kwargs = dict(kwargs, output_final_state=True, cu_seqlens=cu_npu,
+                      cu_seqlens_cpu=None if cu is None else torch.tensor(cu, dtype=torch.int64),
+                      chunk_size=64)
+    if cu is None:
+        fla_q, fla_k, fla_v, fla_g, fla_b, fla_w = q,k,v,g,b,w
+    else:
+        fla_q, fla_k, fla_v, fla_g, fla_b, fla_w = [t.unsqueeze(0) for t in (q,k,v,g,b,w)]
+    print(f"[{case['id']}] CPU reference ready; waiting for device lock {device}", flush=True)
+    with open(f'/tmp/gdn2_model_case_device_{device}.lock', 'w') as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        fla_elapsed = None
+        if not dut_only:
+            print(f"[{case['id']}] starting pinned FLA", flush=True)
+            start = time.monotonic()
+            fla = module.chunk_gdn2_fwd(fla_q,fla_k,fla_v,fla_g,fla_b,fla_w,
+                                        initial_state=None, **fla_kwargs)
+            torch.npu.synchronize()
+            fla_elapsed = time.monotonic() - start
+            fla_attn_out = fla[0]
+            # Packed inputs are temporarily expanded to [1,T,H,D] for this FLA
+            # backend; its output retains that leading dimension while the public
+            # packed DUT and CPU reference return [T,H,D].
+            if cu is not None:
+                fla_attn_out = fla_attn_out.squeeze(0)
+            torch.save(fla_attn_out.cpu(), out / 'attn_out_fla.pt')
+            torch.save(fla[1].cpu(), out / 'final_state_fla.pt')
+            del fla
+            del fla_attn_out
+            gc.collect()
+            torch.npu.empty_cache()
+            print(f"[{case['id']}] FLA done ({fla_elapsed:.1f}s); starting Stable DUT", flush=True)
+        else:
+            print(f"[{case['id']}] skipping FLA; running DUT in a clean process", flush=True)
+        from fla_npu.ops.ascendc import npu_chunk_gdn2_fwd
+        start = time.monotonic()
+        dut = npu_chunk_gdn2_fwd(q,k,v,g,b,w,**common_kwargs)
+        torch.npu.synchronize()
+        dut_elapsed = time.monotonic() - start
+        torch.save(dut[0].cpu(), out / 'attn_out_dut.pt')
+        torch.save(dut[1].cpu(), out / 'final_state_dut.pt')
+        del dut
+        fcntl.flock(lock_file, fcntl.LOCK_UN)
+    del q,k,v,g,b,w
+    report = {'case_id':case['id'], 'fla_seconds':fla_elapsed, 'dut_seconds':dut_elapsed,
+              'success':None, 'scope':'raw execution complete; CT dual pending'}
+    (out/'execution_report.json').write_text(json.dumps(report,indent=2)+'\n')
+    print(json.dumps(report), flush=True)
+
+
+def main():
+    p=argparse.ArgumentParser()
+    p.add_argument('--output-dir',type=Path,required=True)
+    p.add_argument('--device',type=int,default=4)
+    p.add_argument('--devices',type=str,help='comma-separated idle NPU IDs, one case per device at a time')
+    p.add_argument('--case-index',type=int)
+    p.add_argument('--worker',action='store_true')
+    p.add_argument('--case-id')
+    p.add_argument('--dut-only',action='store_true',help='skip FLA and run only the Stable DUT')
+    a=p.parse_args()
+    cases=json.loads((ROOT/'tests/atk/chunk_gdn2_fwd/model_cases.json').read_text())['cases']
+    devices=[int(x) for x in a.devices.split(',')] if a.devices else [a.device]
+    if not devices or len(set(devices))!=len(devices):
+        raise ValueError('device list must be nonempty and unique')
+    if a.worker:
+        case=next(c for c in cases if c['id']==a.case_id)
+        case_worker(case,cases.index(case),a.output_dir,a.device,dut_only=a.dut_only)
+        return
+    if a.output_dir.exists() and any(a.output_dir.iterdir()):
+        raise RuntimeError(f'Output directory must be new and empty: {a.output_dir}')
+    a.output_dir.mkdir(parents=True,exist_ok=True)
+    selected=range(len(cases)) if a.case_index is None else [a.case_index]
+    os.environ['GDN2_CPU_WORKERS'] = str(len(devices))
+    summary={'devices':devices,'case_count_expected':len(selected),'cases':[],
+             'acceptance':'CT 0.6.1 L1 vs independent CPU FP64 gt and pinned FLA bench',
+             'scope':'A3 correctness only; not formal ATK/performance acceptance'}
+    (a.output_dir/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
+    import concurrent.futures
+    import subprocess
+    import threading
+    lock=threading.Lock()
+    def run_one(index, device):
+        case=cases[index]
+        case_dir=a.output_dir/case['id']
+        log=a.output_dir/(case['id']+'_execution.log')
+        worker=[sys.executable,str(Path(__file__).resolve()),'--worker','--case-id',case['id'],
+                '--output-dir',str(case_dir),'--device',str(device)]
+        print(f"[{index+1}/{len(cases)}] {case['id']} device={device} {case['mode']} tokens={case['total_tokens']} heads={case['head_num']}",flush=True)
+        with log.open('w') as stream:
+            proc=subprocess.run(worker,cwd=ROOT,stdout=stream,stderr=subprocess.STDOUT)
+        item={'case_id':case['id'],'mode':case['mode'],'total_tokens':case['total_tokens'],
+              'heads':case['head_num'],'device':device,'execution_returncode':proc.returncode,
+              'execution_log':log.name}
+        if proc.returncode==0:
+            for name in ('attn_out','final_state'):
+                report=case_dir/(name+'_ct_l1.json')
+                logical_dtype = 'float32' if name == 'final_state' else 'bfloat16'
+                compare=[sys.executable,str(ROOT/'tests/atk/chunk_gdn2_fwd/scripts/compare_l1.py'),
+                         str(case_dir/(name+'_dut.pt')),str(case_dir/(name+'_cpu_fp64.pt')),
+                         str(case_dir/(name+'_fla.pt')),'--dtype',logical_dtype,'--report',str(report)]
+                proc2=subprocess.run(compare,cwd=ROOT,text=True,capture_output=True)
+                if proc2.returncode not in (0,1):
+                    raise RuntimeError(proc2.stdout+'\n'+proc2.stderr)
+            checks={name:json.loads((case_dir/(name+'_ct_l1.json')).read_text())['result']['success']
+                    for name in ('attn_out','final_state')}
+            item.update(checks=checks,success=all(checks.values()))
+        else:
+            item.update(success=False,error='case worker failed; inspect execution log')
+        with lock:
+            summary['cases'].append(item)
+            summary['cases'].sort(key=lambda x:next(i for i,c in enumerate(cases) if c['id']==x['case_id']))
+            summary.update(cases_passed=sum(bool(x.get('success')) for x in summary['cases']),
+                           cases_failed=sum(x.get('success') is False for x in summary['cases']),
+                           cases_completed=len(summary['cases']))
+            (a.output_dir/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
+        print(json.dumps(item),flush=True)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(devices)) as pool:
+        futures=[pool.submit(run_one,index,devices[position%len(devices)])
+                 for position,index in enumerate(selected)]
+        for future in concurrent.futures.as_completed(futures):
+            future.result()
+    summary['success']=len(summary['cases'])==len(selected) and all(x.get('success') for x in summary['cases'])
+    (a.output_dir/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
+    print(json.dumps(summary,indent=2),flush=True)
+    raise SystemExit(0 if summary['success'] else 1)
+
+if __name__=='__main__': main()

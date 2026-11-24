@@ -71,6 +71,7 @@ _ENUM = {
     "npu_chunk_gated_delta_rule_fwd": {"layout": _LAYOUT_CODES},
     "npu_chunk_kda_bwd_intra": {"layout": {"BSND": 0, "BNSD": 1, "TND": 2}},
     "npu_chunk_kda_fwd": {"layout": _LAYOUT_CODES},
+    "npu_chunk_gdn2_fwd": {"layout": _LAYOUT_CODES},
     "npu_chunk_kda_fwd_finalize": {"output_layout": _LAYOUT_CODES},
     "npu_chunk_kda_fwd_prepare": {"layout": _LAYOUT_CODES},
     # The recurrent KDA kernel only implements the two spellings the reference
@@ -1270,6 +1271,53 @@ def npu_chunk_kda_bwd_recompute(q, k, v, g, beta, a, chunk_size, *,
         bool(use_gate_in_kernel),
         _current_stream_ptr(),
     )
+
+
+def npu_chunk_gdn2_fwd(q, k, v, g, b_gate, w_gate, scale, chunk_size=64, *,
+                        layout="BSND", initial_state=None,
+                        output_final_state=False, cu_seqlens=None,
+                        chunk_indices=None, safe_gate=False, lower_bound=None,
+                        use_gate_in_kernel=False, A_log=None, dt_bias=None,
+                        disable_recompute=False, return_intermediate_states=False,
+                        state_v_first=False, epsilon=1e-6,
+                        use_qk_l2norm_in_kernel=False, use_exp2=True,
+                        q_hat_out=None, k_hat_out=None,
+                        q_rstd_out=None, k_rstd_out=None):
+    """GDN2 forward with direct vector erase/write gates and KDA return slots.
+
+    A2/A3 kernels support BF16/FP16 with K=V=64/128; A3 was device-tested.
+    qkv use layout; g/b_gate/w_gate use BSND without cu, TND with cu.
+    Eligible BF16 D128 calls use the three-stage route; others use fusion.
+    """
+    import math
+    import torch
+    epsilon = 1e-6 if epsilon is None else float(epsilon)
+    if not math.isfinite(epsilon) or epsilon <= 0:
+        raise ValueError("npu_chunk_gdn2_fwd: epsilon must be positive and finite")
+    code = _char_code("npu_chunk_gdn2_fwd", "layout", layout)
+    rank = 3 if code >= 2 else 4
+    if any(t.ndim != rank for t in (q, k, v)):
+        raise ValueError("npu_chunk_gdn2_fwd: qkv rank must match layout")
+    if (q.shape[-1] not in (64, 128) or
+            any(t.shape[-1] != q.shape[-1] or t.dtype != q.dtype for t in (k, v)) or
+            q.dtype not in (torch.bfloat16, torch.float16)):
+        raise RuntimeError("npu_chunk_gdn2_fwd: expected K=V=64/128 and matching BF16/FP16 qkv")
+    if int(chunk_size) != 64:
+        raise ValueError("npu_chunk_gdn2_fwd: chunk_size must be 64")
+    if cu_seqlens is not None and chunk_indices is None:
+        chunk_indices = _canonical_chunk_indices(cu_seqlens, chunk_size)
+    result = _op("npu_chunk_gdn2_fwd")(
+        q, k, v, g, b_gate, w_gate, A_log, dt_bias, initial_state,
+        _host_ints(cu_seqlens), _host_ints(chunk_indices), code,
+        float(scale), int(chunk_size), bool(safe_gate),
+        -5.0 if lower_bound is None else float(lower_bound),
+        bool(use_gate_in_kernel), bool(state_v_first), epsilon,
+        bool(use_qk_l2norm_in_kernel), True if use_exp2 is None else bool(use_exp2),
+        bool(output_final_state), bool(disable_recompute),
+        bool(return_intermediate_states), q_hat_out, k_hat_out,
+        q_rstd_out, k_rstd_out, _current_stream_ptr(),
+    )
+    return (*result, initial_state)
 
 
 def npu_chunk_kda_fwd(q, k, v, g, beta, scale, chunk_size=64, *,

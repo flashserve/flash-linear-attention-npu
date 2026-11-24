@@ -1,0 +1,44 @@
+{
+  "fla_commit": "b0de6fc886300ef99b019591cd67abca3f77527b",
+  "reference_mode": "original FLA Triton Ascend, separate source tree",
+  "source_sha256": {
+    "fla/ops/gdn2/chunk_fwd.py": "fd0616717c1847562a9a8d71035c0d00e433ea0848af1a624df85de0c8ff3139",
+    "fla/ops/gdn2/chunk_intra.py": "8d88d591baacd4981867d2a423b63aae702e1f99b884ee37d8c6865f41e5158b",
+    "fla/ops/gdn2/wy_fast.py": "0655ab9c9ff37b1bd7eadb434fd2c309cdbb6e70f4c69f58b7f24dcf784385d5",
+    "fla/ops/common/backends/triton_ascend/chunk_delta_h.py": "6ec430af03abe32b8be76c55c727a784df134b01ef311ff5c6e50140d32cac43"
+  },
+  "compile_adaptations": [
+    {
+      "compile_option": "enable_ubuf_saving",
+      "original": true,
+      "change": "omitted for older compiler; formulas unchanged"
+    }
+  ],
+  "torch": "2.7.1+cpu",
+  "triton": "3.2.0",
+  "shape_b_s_h_k_v": [
+    1,
+    16,
+    1,
+    64,
+    64
+  ],
+  "seed": 20261117,
+  "timing_seconds_including_JIT": 2.1239303001202643,
+  "observations": {
+    "attn_out": {
+      "max_abs": 8.435258230104874e-05,
+      "mean_abs": 1.0929853092701745e-05,
+      "fla_dtype": "torch.bfloat16",
+      "finite": true
+    },
+    "final_state": {
+      "max_abs": 0.0008474593588605195,
+      "mean_abs": 7.867620577234197e-05,
+      "fla_dtype": "torch.float32",
+      "finite": true
+    }
+  },
+  "status": "executed_not_precision_accepted",
+  "scope": "single fixed-FLA environment probe; no AscendC DUT, threshold or L1 acceptance"
+}

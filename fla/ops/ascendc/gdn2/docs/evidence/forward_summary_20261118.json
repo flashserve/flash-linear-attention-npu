@@ -1,0 +1,140 @@
+{
+  "success": true,
+  "target_soc": "ascend910_93",
+  "scope": "BF16 D128 three-stage forward only; not full target matrix or formal ATK",
+  "cases": [
+    {
+      "case": "forward_cpp_fixed_fla_BNSD_20261118",
+      "layout": "BNSD",
+      "outputs": 11,
+      "mixed_all": true,
+      "ct_l1_all": true,
+      "initial_state_unchanged": true,
+      "norm_aux_identity": true
+    },
+    {
+      "case": "forward_cpp_fixed_fla_BSND_20261118",
+      "layout": "BSND",
+      "outputs": 11,
+      "mixed_all": true,
+      "ct_l1_all": true,
+      "initial_state_unchanged": true,
+      "norm_aux_identity": true
+    },
+    {
+      "case": "forward_cpp_fixed_fla_NTD_20261118",
+      "layout": "NTD",
+      "outputs": 11,
+      "mixed_all": true,
+      "ct_l1_all": true,
+      "initial_state_unchanged": true,
+      "norm_aux_identity": true
+    },
+    {
+      "case": "forward_cpp_fixed_fla_TND_20261118",
+      "layout": "TND",
+      "outputs": 11,
+      "mixed_all": true,
+      "ct_l1_all": true,
+      "initial_state_unchanged": true,
+      "norm_aux_identity": true
+    },
+    {
+      "case": "forward_stable_dense_BNSD_20261118",
+      "layout": "BNSD",
+      "outputs": 11,
+      "mixed_all": true,
+      "ct_l1_all": true,
+      "initial_state_unchanged": true,
+      "norm_aux_identity": true
+    },
+    {
+      "case": "forward_stable_dense_BSND_20261118",
+      "layout": "BSND",
+      "outputs": 11,
+      "mixed_all": true,
+      "ct_l1_all": true,
+      "initial_state_unchanged": true,
+      "norm_aux_identity": true
+    },
+    {
+      "case": "forward_stable_dense_NTD_20261118",
+      "layout": "NTD",
+      "outputs": 11,
+      "mixed_all": true,
+      "ct_l1_all": true,
+      "initial_state_unchanged": true,
+      "norm_aux_identity": true
+    },
+    {
+      "case": "forward_stable_dense_TND_20261118",
+      "layout": "TND",
+      "outputs": 11,
+      "mixed_all": true,
+      "ct_l1_all": true,
+      "initial_state_unchanged": true,
+      "norm_aux_identity": true
+    },
+    {
+      "case": "forward_stable_fixed_fla_BNSD_20261118",
+      "layout": "BNSD",
+      "outputs": 11,
+      "mixed_all": true,
+      "ct_l1_all": true,
+      "initial_state_unchanged": true,
+      "norm_aux_identity": true
+    },
+    {
+      "case": "forward_stable_fixed_fla_BSND_20261118",
+      "layout": "BSND",
+      "outputs": 11,
+      "mixed_all": true,
+      "ct_l1_all": true,
+      "initial_state_unchanged": true,
+      "norm_aux_identity": true
+    },
+    {
+      "case": "forward_stable_fixed_fla_NTD_20261118",
+      "layout": "NTD",
+      "outputs": 11,
+      "mixed_all": true,
+      "ct_l1_all": true,
+      "initial_state_unchanged": true,
+      "norm_aux_identity": true
+    },
+    {
+      "case": "forward_stable_fixed_fla_TND_20261118",
+      "layout": "TND",
+      "outputs": 11,
+      "mixed_all": true,
+      "ct_l1_all": true,
+      "initial_state_unchanged": true,
+      "norm_aux_identity": true
+    },
+    {
+      "case": "forward_stable_noncontiguous_NTD_20261118",
+      "layout": "NTD",
+      "outputs": 11,
+      "mixed_all": true,
+      "ct_l1_all": true,
+      "initial_state_unchanged": true,
+      "norm_aux_identity": true
+    }
+  ],
+  "full_forward_cases": 13,
+  "output_comparisons": 143,
+  "mixed_policy": "tests/atk/chunk_gdn2_fwd/dev/forward_precision.json",
+  "ct_version": "0.6.1",
+  "ct_level": "L1",
+  "extra_cpu_contract_cases": 12,
+  "unimplemented": [
+    "original fused route and KDA work-size dispatch",
+    "D64",
+    "FP16",
+    "A5"
+  ],
+  "unverified_device": [
+    "A2"
+  ],
+  "performance_acceptance": false
+}
