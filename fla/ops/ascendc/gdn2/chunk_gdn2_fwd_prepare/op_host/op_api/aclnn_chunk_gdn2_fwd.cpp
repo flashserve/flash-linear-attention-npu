@@ -174,13 +174,16 @@ extern "C" aclnnStatus aclnnChunkGdn2FwdGetWorkspaceSize(
  CHECK_COND(!extraOptions||composeCapable,ACLNN_ERR_PARAM_INVALID,
   "GDN2 nondefault norm/epsilon/use_exp2 requires BF16 D128 without empty sequences, as KDA.");
  const uint64_t work=static_cast<uint64_t>(B)*chunks*HV;
- // A5 dense/full-chunk needs independent launches across the FwdH boundary.
  const char *socName=aclrtGetSocName();
+ constexpr char a3SocPrefix[]="Ascend910_93";
+ const bool isA3=socName&&std::strncmp(socName,a3SocPrefix,sizeof(a3SocPrefix)-1)==0;
  const bool isA5=socName&&std::strstr(socName,"Ascend950");
+ // A5 dense/full-chunk needs independent launches across the FwdH boundary.
  const bool a5DenseOutputBoundary=isA5&&!cuSeqlens&&S%64==0;
  const bool compose=composeCapable&&(extraOptions||work>=4096||a5DenseOutputBoundary);
  const bool forwardOnly=isA5&&compose&&!qgOut&&!qHatOut&&!kHatOut&&!qRstdOut&&!kRstdOut;
- bool sequenceMajorPrepare=isA5&&compose&&seqMajor&&packed==(cuSeqlens!=nullptr)&&
+ // The arch22 and arch35 Prepare readers both support fixed-stride input rows.
+ bool sequenceMajorPrepare=(isA3||isA5)&&compose&&seqMajor&&packed==(cuSeqlens!=nullptr)&&
   g->GetDataType()==DataType::DT_FLOAT&&bGate->GetDataType()==DataType::DT_FLOAT&&
   wGate->GetDataType()==DataType::DT_FLOAT;
  for(const auto *tensor:{q,k,v,g,bGate,wGate}) {

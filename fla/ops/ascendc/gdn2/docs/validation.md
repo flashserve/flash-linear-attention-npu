@@ -647,3 +647,23 @@ sow_26 的差距最大。KDA 与 GDN2 的 Prepare 为 5.352 和 21.794 ms，两�
 
 完整逐例性能、正确性状态和原始采集见
 `tests/atk/chunk_gdn2_fwd/runs/a5_prepare_optimization_20261125/round10_per_head/cannbot_full27/`。
+
+### A3 Prepare 输入布局候选
+
+依据 CANNBot `68ce58b` 的 `ascendc-performance-review` 检查点 PRC-MEM-005，以及
+`cannbot-skills` `5cdfa18` 的 arch22 适用性矩阵，静态核对 A3 输入搬运。组合入口此前对
+连续 BSND/TND 的 q/k/v/g/b_gate/w_gate 逐个转置，Prepare 随后才按 chunk 读取。
+`LoadRows128` 已能用 `DataCopyPad` 按固定 GM 行距在一次提交中搬入一个 chunk 的有效行，
+行宽为 `D*sizeof(T)`，目标 UB 沿用原矩阵，容量与事件分配沿用现有设计。
+KDA 的 arch22 Prepare 也使用同类带步长搬运。
+[原取数实现](../chunk_gdn2_fwd_prepare/op_kernel/arch22/chunk_gdn2_fwd_prepare_vec.h#L122) ·
+[KDA 参考](../../kda/chunk_kda_fwd_prepare/op_kernel/arch22/chunk_kda_fwd_prepare_vec.h#L246)
+
+候选在 `Ascend910_93*` 的现有 BF16 D128 三算子路径启用输入直读，条件为连续 BSND/TND、
+三张 FP32 门及 layout 与 cu 一致。以满 64 行为例，每个 BF16 张量单次搬入 16 KiB，
+每个 FP32 门单次搬入 32 KiB。TND 用长度为 1 的 batch 视图，输出和后段算子沿用
+head-major 布局。省下的六个转置临时张量总大小按 `B*S*D*(4*HK+14*HV)` 字节估算；
+实际 workspace 峰值和时延还取决于 executor 复用和 A3 步长搬运效率。
+
+按用户要求，本候选只实施代码和静态核对。A3 构建、正确性与性能均未执行。优化适用范围
+和实际收益待使用原模型清单验证。

@@ -575,12 +575,13 @@ buffer 的绑定和写回。Forward 保留公开 Aqk/Akk、内部 gk/kg/w/u/qg_s
 S1/S6 所需的私有 qhat/khat workspace。请求任一保存槽的调用和独立 Prepare 采数入口
 使用 Save 档。
 
-### A5 三算子 Prepare 的输入布局和 C2 交接
+### 三算子 Prepare 的输入布局和 A5 C2 交接
 
-- A5 组合调用的连续 BSND/TND 输入带 FP32 门时，Prepare 直接读 token-major 数据。TND
+- A3/A5 组合调用的连续 BSND/TND 输入带 FP32 门时，Prepare 直接读 token-major 数据。TND
   补一个长度为 1 的 batch 维。tiling 的 `inputSequenceMajor` 同时约束 q/k、v 与三张门，
   仍以 cu 确定变长 chunk 的起点。S0 的 q/k 用 HK 作行距，g/b_gate 和 S6 的 v/w_gate
   用 HV，字节间隙为 `(heads-1)*D*sizeof(T)`。gk 保持 head-major，由 S6 连续读。
+  A3 入口用运行时 SoC 前缀 `Ascend910_93` 识别，Prepare 使用原 arch22 分块读取和 Save 档。
   其他组合沿用 canonical 输入转换。
 - A5 三算子 BF16 D128 的 Forward 档对满 chunk 用 C310 Fixpipe 直接写对应 AIV。CG=2，
   每个 AIV 的第一个 TPipe UB buffer 起始地址为 0，目的区为其私有 bank 的
