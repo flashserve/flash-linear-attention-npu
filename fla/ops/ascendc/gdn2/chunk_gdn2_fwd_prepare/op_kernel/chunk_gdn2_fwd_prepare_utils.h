@@ -12,6 +12,30 @@
 
 namespace Gdn2Prepare {
 
+__aicore__ inline bool UseA5PreparePipeline(const PrepareRuntimeTiling &tiling)
+{
+#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
+    return tiling.forwardOnly && tiling.stopStage == 7 && tiling.headDim == Shape::kHeadDim;
+#else
+    return false;
+#endif
+}
+
+__aicore__ inline bool UseA5FullChunkForward(const PrepareRuntimeTiling &tiling,
+                                            const ChunkRange &chunk)
+{
+    return UseA5PreparePipeline(tiling) && chunk.validRows == Shape::kChunkRows;
+}
+
+// An AIV addresses its own flags. The AIC selects AIV1 by adding 16.
+namespace A5PrepareSignal {
+constexpr uint16_t kPayloadReady = 0;
+constexpr uint16_t kScoreReady = 2;
+constexpr uint16_t kSlotFree = 4;
+constexpr uint16_t kV3Consumed = 6;
+constexpr uint16_t kAivStride = 16;
+} // namespace A5PrepareSignal
+
 __aicore__ inline uint32_t CeilDiv(uint32_t value, uint32_t divisor)
 {
     return divisor == 0 ? 0 : value / divisor + (value % divisor != 0);

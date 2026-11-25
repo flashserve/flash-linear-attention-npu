@@ -371,3 +371,279 @@ Stable覆盖、schema/run ABI和本算子Stable/aclnn顺序检查通过。ATK未
 D64同步变更回归：BF16/FP16的同核reuse输入分别在S6和完整S7采数截止通过，
 正常/采数两组各12项输出逐位一致，见[回归报告](evidence/prepare_d64_myenv_sync_20261118.json)。
 本轮没有改变门控值、CT版本或L1阈值。
+
+## 2026-11-25 A5 GDN2 Prepare 性能优化方案
+
+### 基线与实际选路
+
+范围为 [model_cases.json](../../../../../tests/atk/chunk_gdn2_fwd/model_cases.json) 的
+`sow_01`–`sow_27`。数据来自 Ascend950PR_9579 NPU 0、CANN 9.2.1、分支
+`gdn2-forward-a5-test` 的 `83bc621b` 加 dense 融合挂起修复。本环境使用 CANN
+`msprof --task-time=l2 --ai-core=on` 直接采集。每次调用累加属于该调用的设备任务时长，
+排除 3 次预热，取后 5 次的中位数。表中各阶段分别取中位数，分项与总时长可能略有出入。
+[完整基线和原始 profile](../../../../../tests/atk/chunk_gdn2_fwd/runs/a5_gdn2_kda_27_perf_20261125/performance_report.md)。
+
+| Case | 算子 | 实际路径 | 转置 ms | Prepare ms | FwdH ms | Finalize ms | 融合任务合计 ms | 总计 ms |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| sow_03 | KDA | 融合 | 0.018 | — | — | — | 53.871 | 53.889 |
+| sow_03 | GDN2 | 三算子 | 6.757 | 36.816 | 2.456 | 2.216 | — | 48.248 |
+| sow_04 | KDA | 三算子 | 0.000 | 4.830 | 2.484 | 2.213 | — | 9.518 |
+| sow_04 | GDN2 | 三算子 | 6.754 | 36.822 | 2.469 | 2.215 | — | 48.264 |
+| sow_21 | KDA | 三算子 | 0.000 | 1.266 | 0.896 | 0.582 | — | 2.745 |
+| sow_21 | GDN2 | 三算子 | 1.800 | 9.499 | 0.883 | 0.583 | — | 12.767 |
+| sow_27 | KDA | 融合 | 0.256 | — | — | — | 26.754 | 27.011 |
+| sow_27 | GDN2 | 融合 | 0.437 | — | — | — | 3.624 | 4.060 |
+
+sow_27 的 KDA 每次调用有 4 个 `ChunkKdaFwd` 任务和 4 个转置任务，GDN2 有 1 个
+`ChunkGdn2Fwd` 和 6 个转置任务。表中保留同一次 API 调用内的全部这些任务。
+
+12 个慢 4.27–5.12 倍的 case 均为双方三算子。GDN2 Prepare 为 KDA Prepare 的 6.25–7.68 倍，
+占 GDN2 总时长的 73%–77%，约占两者差值的 82%–83%。转置约占 GDN2 总时长的 13%–14%。
+按其他耗时不变估算，完全减掉转置后，这 12 例仍需 KDA 的 3.68–4.41 倍时长。
+
+定长 KDA 阈值量为 `ceil(S/64)*HV`，GDN2 为 `B*ceil(S/64)*HV`。A5 整块 dense 还会命中
+GDN2 当前独立 launch 保护，低于 4096 的 sow_13 和 sow_18 实际走三算子。这两例之前在融合
+Finalize 挂起，需保留该保护。sow_27 用作小变长融合路径回归对照。
+[KDA Stable](../../../../../torch_custom/fla_npu/csrc/src/stable_chunk_kda_fwd.cpp)、
+[GDN2 ACLNN](../chunk_gdn2_fwd_prepare/op_host/op_api/aclnn_chunk_gdn2_fwd.cpp)。
+
+### 量测口径
+
+- 前后对比固定上一轮适配器及输入生成方式。实际使用 `use_gate_in_kernel=False`，
+  未传 `A_log/dt_bias`，`state_v_first=False`、`output_final_state=False`。q/k/v 是 BF16，
+  g/b/w 是 FP32，KDA beta 是 BF16。优化收益先比较同输入的新旧 GDN2，KDA 用于同形状
+  工作负载对照，标量 beta 与 GDN2 向量 b/w 的数学语义不同。
+- 仓库说明的性能主配置使用 `use_gate_in_kernel=True`、`safe_gate=True`、
+  `lower_bound=-5`、`state_v_first=True`，并提供 `A_log/dt_bias`。如采用此配置，
+  先单独采同口径 KDA 和旧 GDN2 基线。两套配置均用同一份 27 例清单。H200 项目目标另需
+  同口径 H200 数据。
+- 用 `dev/cannbot_perf/prepare_cannbot_perf_cases.py` 生成任务，校验恰好 27 个 ID。
+  CANNBot 可用时走 `ops-profiling`。若直接采 msprof，基线与候选用相同设置并注明。
+  统计调用内的设备任务，包括实际出现的 Transpose、Contiguous、Cast 和主计算任务。
+  另记各阶段时长、GetWorkspaceSize、输入哈希、实际 layout、路径、TilingKey、设备与包哈希。
+
+### 实施顺序与验证
+
+先用当前已修复的 A5 构建作对照，逐项隔离收益。在 Prepare 收敛之后再调整阈值。
+完整移植 KDA 流水会同时改变资源映射、同步和数值行为，拆为独立实验。
+现有 timeline 只能定位 Prepare 整核。执行第一轮时同时保留旧 Prepare 的 PipeUtilization
+和 Memory 数据，作为核内 C2、V3、C7、同步等待与 GM 搬运假设的对照。短路采数只用于
+定位和验证阶段结果，时间仍以正常完整调用为准。
+
+| 轮次 | 改动与代码落点 | 验证证据 |
+| --- | --- | --- |
+| 1a 按需写回 | 在 `aclnn_chunk_gdn2_fwd.cpp` 区分公开请求与内部必需张量。私有 Prepare L0 传 mode，tiling 与 kernel 实际采用。默认前向跳过未请求的 qg 和四项 norm 保存量。保留 Aqk/Akk、gk/kg/w/u 和 qg_scaled。有保存请求或开发期 trace 时先沿用 Save。 | Prepare 现有 12 个 REQUIRED 输出。确认私有注册可用的小占位或空槽契约后，再去掉大分配。分别记录禁写的 Prepare 收益和去分配的 workspace 收益，核对公开保存槽、dtype 和 caller-provided buffer。融合入口后续单独评估。 |
+| 1b 去全量转置 | 把 compose 选择移到 `HeadMajor` 前。扩展 A5 私有 Prepare 的 tiling 与 infer shape，由 S0/S6 按 token stride 读取连续 BSND/TND。q/k 用 HK，v/g/b/w 用 HV。输入门布局由 cu 独立决定。packed 走无拷贝 view 或原 rank3，仍按真实序列切 chunk。输出沿用现有 head-major 契约。 | 检查六张输入的 transpose 消失，且未引入同等全量 copy。检验尾块、GVA、非连续输入与混合 layout，无法表达时走 canonical 路径。设备 profile 和 workspace 共同确认收益。 |
+| 2 C2→V3 直写 | 先保持 CG=2 和单 bank。在 GDN2 A5 Cube 参考 KDA C310 Fixpipe 指定 AIV owner，FP32 直写对应 AIV 的 compact raw 区，由 V3 原址消费。保留 Kplus 擦除门、band 排列和 FP32 舍入点。首版仅覆盖满 chunk，尾块和 trace 保留 GM relay。 | 对照 S2 raw、S3 Aqk/叶逆、S5 Akk、S7 W/U，再核对整算子。使用正常路径的采数钩子或可保持直写的验证方式，避免只测到 trace 的旧 GM 路径。验证首任务、同一 launch 内连续复用、最后任务、无效 head 和满块/尾块混跑。用 MTE2/Fixpipe 数据确认搬运变化。 |
+| 3a/3b Vector | 分开验证 S1 复用 Qplus/Kplus 的公共指数项以及删除 V0 的全 1 betaEff GM 写回。前者保持乘法顺序，后者先审计 workspace 及 debug 消费者，保留 L2Norm 使用的局部 scratch。A5 使用共享 Vector，实现时优先用私有 A5 策略隔离。 | 两轮独立比较 stage 输出、Prepare 时延与 GM 流量。共享逻辑变更须执行受影响路径回归。 |
+| 4a 流水 | CG=2 单 bank → CG=2 双 bank → 容量允许时评估 CG=4。考虑按 tile/阶段缩短 b/w 驻留。依据 `Nbase*ceil(HV/CG)` 和实际 AIC 数核算 wave、tail 和核间分配。 | 每轮给出 AIV 所有权、UB/L1/L0 峰值和最大连续空闲区、ready/free 事件表。检查 slot 回绕及连续任务，使用 PipeUtilization、尾核和同步证据选择。 |
+| 4b C7 精度 | 独立评估 W、U 各自 RHS 的舍入点，再单独评估 Akk 操作数 dtype。采用当前 FP32 作为对照，保持累加和输出转换定义。C2 延续 FP32。 | 检查 W/U、v_new/H 和 attn_out/final_state 的误差传播，公开 Aqk/Akk 继续满足原精度契约。任一 CT 失败则该候选回退。 |
+| 5 选路 | Prepare 收敛后，仅用 27 例中两条路径均验证正确的输入测交叉点。比较总 chunk-head、序列数、长度和 tail 的作用。维持 dense 整块保护。 | 先做每条路径正确性，超时不进入交叉点估计。回归 sow_13/18 的独立 launch 和 sow_27 的融合表现。 |
+
+sow_04 有 1024 个全局 chunk 和 32 个 head。六张输入全量转置的逻辑 GM 读写量为
+`2*(3*2+3*4)*65536*32*128 = 9 GiB`。默认前向未请求的 qg、q_hat/k_hat、q_rstd/k_rstd
+按当前张量形状合计约 1.52 GiB，代表潜在写回与张量分配体积，实际 workspace 峰值取决于
+executor 的生命周期复用。C2 满块 compact raw 为
+`2*16*(16+32+48+64)*4 = 20 KiB/head/chunk`。去掉一次 GM 写和一次读，sow_04 的逻辑流量
+最多减少 1.25 GiB。实际 HBM 流量受 cache 影响，relay 随核复用，1.25 GiB 也并非 workspace 容量差。
+
+直写候选复用 A5 每 AIV 已分配的 184 KiB，容量上限 248 KiB。目标区是现有 V3 的
+`[0xD000,0x12000)`，提交实现前应证明 S1 对重叠区域的最后读写已结束。事件顺序为
+`S1 释放目的区 → C2 Fixpipe 完成 → ready → V3 最后一次读取 → free`。验证每个 owner 的
+读写范围、首尾任务和复用。双 bank 阶段另算容量，现有剩余空间无法直接复制 72 KiB 私有 bank。
+
+#### 首轮实施检查点
+
+- **1a 复用现有 `Forward` 枚举。** 私有 Prepare 当前 L0 固定 mode=2，tiling 只接受 2，
+  kernel 固定实例化 Save。三个位置一起接通 `Forward=3`，仅在 A5 组合入口且五个保存槽均未
+  请求时使用。先保留描述符确认 V0/V6 的公开写回消失，再单独验证去掉大张量分配。保留
+  V0 写入供 S1/S6 消费的内部 qhat/khat workspace，保留 V6 的 qg_scaled。
+  API 调用含任一保存槽时检查旧 Save 走法和请求输出。KDA 的私有 Prepare 用空指针承接禁用输出，
+  GDN2 采用该做法前须验证自身注册、infer shape 和 launcher 都支持空槽。
+- **1b 先让六张输入同为 token-major 的连续 BSND/TND 走快路径。** 复用
+  `QkInputOffset`、`ValueInputOffset` 和 `RawGateInputOffset`，把 tiling 的
+  `inputSequenceMajor` 从固定 false 按真实输入设置。TND 若视图补成 `[1,T,H,D]`，验证
+  view/storage shape 一致、无拷贝且 chunk 仍用 cu 定位。row gap 以字节计，为
+  `(H-1)*D*sizeof(T)`。S0 的 q/k 取 HK，v 和 FP32 三张向量门取 HV。现有 q/k、v、g
+  已按该逻辑计算 gap，**S0 的 b_gate 和 S6 的 w_gate 当前硬编码 gap=0**，必须一起修正。
+  混合布局和非连续输入继续使用 canonical 转换。sow_04 核对定长多 batch，sow_21 核对
+  TND，sow_25/26 核对序列边界和尾块。
+- **2 保留同一二进制中的 GM 路径供验证和回退。** 直写判据由 Cube 和 Vector 共享，
+  满块才能命中，避免 producer 和 consumer 各选一条路。验证直写时记录分支命中次数和
+  compact raw 数据，有 trace 时需确认它没有让被验证的任务改走 GM。sow_04 核对连续满块复用，
+  sow_25/26 核对满块与尾块之间的事件配对。若 workspace 初版仍保留 relay，单独记录消除的
+  搬运量，等两条路径的容量与生命周期都验证后再评估缩小分配。
+
+三步分别留存候选构建和 profile，采用上一轮通过验证的构建作为下一步对照。若单步出现
+新挂起、输出差异或可复现的时延退化，回退该步并保留原始日志。功能回归复用上述 27 例中
+适用输入和已有保存输出检查入口，模型性能范围仍为原清单。
+
+每个候选单独构建安装，核对 Stable/opapi/kernel 哈希，使用同输入前后对照。先用现有
+Prepare probe 和 `dev/run_model_case_correctness.py` 对原 27 例中的相关用例分批筛选。
+优化过程中以小规模正确性抽查筛选候选，再用 A5 性能数据检查阶段预算。性能达到目标后，
+对同一构建执行原 27 例全量正确性及性能回归。CT 保持独立 CPU FP64、
+固定 FLA `b0de6fc886300ef99b019591cd67abca3f77527b` 和 CT 0.6.1 L1 原阈值，两项输出
+`attn_out` 与 `final_state` 均须通过。按需写回、layout、直写类变更还要核对共有 stage
+输出逐位一致。记录设备失败、workspace/OOM、FLA 非有限值、CT 精度失败及未测原因。
+
+用相同配置复采确认目标阶段和 API 设备任务总时长的改善超过基线波动，逐例查看回归。
+建议用 1.5× KDA 作为 12 个慢例的阶段预算，KDA 持平作为进一步对照。两者都是估算目标，
+达到与否以实测为准。
+
+### 逐例预算
+
+下表使用同一份 27 例 BF16 D128 清单。单位为 ms。预算等于目标总时间减去当前 GDN2 的
+FwdH 和 Finalize，由新 Prepare 和残余输入转换共同使用。其余用例以保持当前 GDN2 时延为
+观察点，sow_13 另列与 KDA 持平预算。实际采用取决于候选测量和下游耗时变化。
+
+| Case | qkv shape | GDN2 路径 | KDA | GDN2 | GDN2 Prepare | GDN2 转置 | Prepare + 转换预算 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| sow_01 | `[64,1024,8,128]` | 三算子 | 13.383 | 12.112 | 9.208 | 1.754 | 10.962（保当前时延） |
+| sow_02 | `[32,2048,16,128]` | 三算子 | 26.958 | 24.217 | 18.491 | 3.409 | 21.902（保当前时延） |
+| sow_03 | `[16,4096,32,128]` | 三算子 | 53.889 | 48.248 | 36.816 | 6.757 | 43.576（保当前时延） |
+| sow_04 | `[8,8192,32,128]` | 三算子 | 9.518 | 48.264 | 36.822 | 6.754 | 9.593（1.5×） / 4.834（持平） |
+| sow_05 | `[128,1024,4,128]` | 三算子 | 13.394 | 12.107 | 9.225 | 1.739 | 10.964（保当前时延） |
+| sow_06 | `[64,4096,8,128]` | 三算子 | 53.715 | 48.347 | 36.790 | 6.902 | 43.694（保当前时延） |
+| sow_07 | `[32,8192,16,128]` | 三算子 | 108.131 | 96.514 | 73.631 | 13.466 | 87.095（保当前时延） |
+| sow_08 | `[16,16384,32,128]` | 三算子 | 42.995 | 192.819 | 147.391 | 26.779 | 45.855（1.5×） / 24.357（持平） |
+| sow_09 | `[64,2048,8,128]` | 三算子 | 26.851 | 24.300 | 18.470 | 3.524 | 21.995（保当前时延） |
+| sow_10 | `[32,4096,16,128]` | 三算子 | 53.943 | 48.230 | 36.808 | 6.763 | 43.572（保当前时延） |
+| sow_11 | `[16,8192,32,128]` | 三算子 | 19.010 | 96.600 | 73.751 | 13.456 | 19.116（1.5×） / 9.611（持平） |
+| sow_12 | `[8,16384,32,128]` | 三算子 | 19.498 | 96.591 | 73.879 | 13.452 | 19.987（1.5×） / 10.238（持平） |
+| sow_13 | `[1,1024,4,128]` | 三算子 | 0.178 | 0.228 | 0.134 | 0.036 | 0.121（持平） |
+| sow_14 | `[48,2048,8,128]` | 三算子 | 20.124 | 18.036 | 13.764 | 2.581 | 16.344（保当前时延） |
+| sow_15 | `[24,4096,16,128]` | 三算子 | 40.393 | 36.086 | 27.580 | 5.084 | 32.664（保当前时延） |
+| sow_16 | `[12,8192,32,128]` | 三算子 | 14.071 | 72.104 | 55.160 | 10.080 | 14.246（1.5×） / 7.210（持平） |
+| sow_17 | `[1,32768,32,128]` | 三算子 | 5.372 | 24.765 | 18.432 | 3.409 | 5.136（1.5×） / 2.450（持平） |
+| sow_18 | `[8,4096,2,128]` | 三算子 | 1.781 | 1.763 | 1.213 | 0.255 | 1.469（保当前时延） |
+| sow_19 | `[1,5000,8,128]` | 融合 | 1.743 | 1.688 | — | 0.153 | 按当前整链时延复查 |
+| sow_20 | `[21,195,32,128]` | 融合 | 4.558 | 3.768 | — | 0.436 | 按当前整链时延复查 |
+| sow_21 | `[33792,16,128]` | 三算子 | 2.745 | 12.767 | 9.499 | 1.800 | 2.651（1.5×） / 1.279（持平） |
+| sow_22 | `[133120,8,128]` | 三算子 | 5.421 | 25.048 | 18.656 | 3.455 | 5.198（1.5×） / 2.487（持平） |
+| sow_23 | `[69632,32,128]` | 三算子 | 11.335 | 52.370 | 39.088 | 7.171 | 10.892（1.5×） / 5.224（持平） |
+| sow_24 | `[73728,32,128]` | 三算子 | 12.047 | 55.383 | 41.281 | 7.585 | 11.552（1.5×） / 5.529（持平） |
+| sow_25 | `[18284,32,128]` | 三算子 | 3.288 | 14.051 | 10.297 | 1.935 | 3.113（1.5×） / 1.469（持平） |
+| sow_26 | `[65536,32,128]` | 三算子 | 10.827 | 50.633 | 38.398 | 6.766 | 10.767（1.5×） / 5.353（持平） |
+| sow_27 | `[4096,32,128]` | 融合 | 27.011 | 4.060 | — | 0.437 | 按当前整链时延复查 |
+
+12 个慢例即使消除转置，要达到 1.5× KDA 预算，Prepare 仍需约 3.2–3.9 倍提速。
+逐项写回和搬运的静态估算不足以保证这个收益。每轮依据剩余 Prepare 时间决定是否进入
+流水或 C7 精度实验，并用同口径实测更新可达性。
+
+### A5 优化候选执行记录
+
+按需写回分为两轮。第一轮保留输出描述符大小，仅关闭五个未请求保存槽的写回。
+sow_13/04/21 的两个 CT L1 输出均通过。第二轮仿照 KDA 的 REQUIRED 输出占位方式，
+以零元素 ND 描述符代替五个大分配。sow_13/18/21 的两个 CT L1 输出均通过。
+两轮的 sow_13 均验证 Forward/Save 的 attn_out、final_state、Aqk、Akk 逐位一致，
+并检查了调用者提供的 q_hat 和 k_rstd 缓冲。sow_08 同描述符 workspace 查询为
+43,052,139,008 → 38,757,171,712 B，减少 4 GiB。两轮均重新构建安装并校验 opapi、
+tiling 和关联 kernel 的文件哈希。原始记录位于
+`tests/atk/chunk_gdn2_fwd/runs/a5_prepare_optimization_20261125/round1a{,_alloc}/`。
+
+随后在 A5 Forward 三算子路径直接读取连续 BSND/TND 输入。sow_08 的同口径 workspace
+进一步降到 19,429,815,808 B。C2 满块 FP32 raw score 直写 UB 后，按当时的验证顺序执行
+了这版的完整正确性回归，27 例的 attn_out 和 final_state 均通过 CT L1，54 份 DUT 输出
+与原 A5 输出逐位一致。记录位于 `round2/correctness/summary.json` 和
+`round2/bitwise_full.log`。`round2/performance/` 保存中间版实测。sow_04 六次输入转置消失，
+总时延从 48.264 降至 40.751 ms，Prepare 从 36.822 降至 36.079 ms。
+
+S1 用同一个 FP32 指数因子生成 Qplus 与 Kplus。`round3a` 抽查 sow_04/13/21/25，两个
+CT L1 输出均通过，8 份 DUT 输出逐位一致。下表从同一用例清单取样，A5 `Ascend950PR_9579`、
+CANN 9.2.1、直接使用 CANN `msprof`，预热 3 次，采样 5 次，报告设备任务耗时和的中位数。
+KDA 标量 beta 和 GDN2 向量门语义各异，数据用于同形状 workload 性能比较。
+
+| Case | KDA 基线 (ms) | GDN2 优化前 (ms) | GDN2 S1 版 (ms) | GDN2 / KDA |
+| --- | ---: | ---: | ---: | ---: |
+| sow_04 | 9.518 | 48.264 | 38.799 | 4.08× |
+| sow_21 | 2.745 | 12.767 | 10.276 | 3.74× |
+| sow_25 | 3.288 | 14.051 | 11.381 | 3.46× |
+
+S1 版其余 24 例性能未测，其余 23 例正确性待测。三个筛选用例仍高于 1.5× 阶段预算。
+原始记录位于 `round3a/correctness/summary.json`、`round3a/bitwise.log` 和
+`round3a/profile_screen/comparison.json`。
+
+V3 首版的独立 Save/Forward 对照发现，Forward 的 Akk 次对角线被置零，影响 attn_out 和
+final_state，Aqk 逐位一致。诊断保存在 `round3b/saved_outputs_diagnosis.log`。修正版将紧邻
+上一行留在寄存器中，按原 source 顺序完成末项 FP32 乘减。sow_13 的四个公共输出恢复逐位
+一致。`round3b_fix` 的 sow_04/13/21/25 两个 CT L1 输出均通过，8 份输出与原 A5 DUT
+逐位一致。sow_04/21/25 总时延分别为 29.206、7.801、8.698 ms，Prepare 分别为
+24.544、6.340、6.891 ms。sow_04 的 AIV Vector 计数由 S1 版的 22.392 ms 降至
+12.804 ms，AIC MAC 计数约为 5.83 ms。原始数据位于 `round3b_fix/profile_screen/`。
+
+后续候选继续只抽查 sow_04/13/21/25，分别验证 V6 整块写回、S1 寄存器计算、V0
+寄存器前缀和与 UB 保留 G、V6 寄存器计算。每版的两个 CT L1 输出均通过，与原 A5 DUT
+逐位一致。`round6` 累计优化将 sow_04 的总时延降至 21.960 ms，Prepare 降至
+17.285 ms。AIV Vector 计数从原版 24.356 ms 降至 6.622 ms，AIC MAC 从
+5.810 ms 到 5.829 ms。基线 KDA 同项分别为 3.368 ms 和 1.054 ms。
+
+### CANNBot 对照分析
+
+使用 `cann/cannbot` 的 `68ce58b` 版本中 `ops-profiling-report` 的 msprof 专项工具，
+逐份读取原 A5 的 54 个原件并独立核对每次调用的设备任务和耗时。报告和逐例归因分别保存在
+`cannbot_diagnosis/baseline_review/` 与 `cannbot_diagnosis/baseline_attribution.json`。
+原版有 12 例两边都走三算子且 GDN2 慢 4.27–5.12 倍。Prepare 的耗时差占总差的
+82.1%–83.0%，输入转置占 17.0%–18.0%。sow_03 实际为 KDA 融合、GDN2 三算子，
+sow_04 两边均为三算子，sow_27 两边均为融合。选路差异解释了部分领先用例，三算子之间
+仍需看 Prepare。sow_04 的两个调用使用相同的 FwdH 与 Finalize 运行时 kernel。
+
+在 A5 上另用 CANNBot 生成采集命令，复测 `round6` 的 sow_04。当前仓库 KDA 的设备任务
+时延为 9.496 ms，GDN2 为 21.957 ms。Prepare 分别为 4.817 和 17.287 ms，两个后段
+kernel 时延合计分别为 4.685 和 4.668 ms。原始采集、命令、设备绑定和装包校验位于
+`cannbot_diagnosis/fresh_round6/`。仍按同形状 workload 解读 KDA 和 GDN2 的差距。
+
+同一个 case 的 CANNBot `msopprof` 专项采集确认双方各使用 28 AIC、56 AIV。
+下表是 `PipeUtilization.csv` 中按物理子核统计的中位数，单位为 ms。管线可并行，
+各列为独立观测。
+
+| 实现 | AIC Cube | AIC MTE2 | AIV Vector | AIV MTE2 | AIV MTE3 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| KDA | 0.477 | 2.485 | 3.312 | 2.120 | 1.471 |
+| GDN2 round6 | 4.901 | 2.339 | 6.620 | 1.973 | 2.433 |
+
+目前 AIC 和 AIV 的读搬运时间接近。Cube 算术、Vector 算术及 AIV 写回仍存在差距。源码上
+KDA 的 C2 和 C7 使用 BF16 操作数，GDN2 使用 FP32，并计算两张逐维门。KDA 还按 head
+发出独立的 ready/free，V6 可与 C4/C5 重叠。硬件计数能定位管线，当前采样还无法分别量化
+C2 与 C7 的精度代价或同步空泡。专项原件、子核统计及 CANNBot 汇总报告分别位于
+`fresh_round6/msopprof/`、`fresh_round6/per_core_pipe.json` 和 `fresh_round6/consolidated/`。
+
+在 `round7` 验证了 KDA 式的 V6 与 C4/C5 重叠。sow_04/13/21/25 的两个 CT L1
+输出均通过，8 份输出与原 A5 DUT 逐位一致。CANNBot 新采 sow_04/21/25，耗时依次由
+21.960、5.936、6.703 ms 降至 20.427、5.561、6.298 ms。
+
+`round8` 测试 C7 一次装载 Akk，并在独立 L0B/L0C 区间执行两路 RHS。4 例抽查逐位一致，
+三例性能中位数为 20.470、5.567、6.315 ms，未取得加速。`round9_c7_hf32` 单独测试 C7
+HF32，C2 仍为 FP32。4 例 CT L1 均通过，sow_13 的 Aqk/Akk 逐位一致，attn_out 和
+final_state 相对 FP32 候选分别有 22,065 和 17,838 个元素变化。三例性能中位数为
+20.426、5.557、6.293 ms。回退这两版 C7 变更，后续流水对齐用 FP32 实现。
+
+`round10_per_head` 让 A5 Forward 组合路径按 head 交接 C2/V3/C4/V6 及 workspace 回收，
+保持 CG=2 和当前精度。sow_04/13/21/25 的 CT L1 两项全部通过，8 份输出逐位一致。
+CANNBot 对 sow_04/21/25 的新采总时延为 19.698、5.378、6.089 ms，Prepare 为
+15.030、3.922、4.284 ms。每例按同一输入适配器对照 CANNBot 复核的原 A5 基线。
+sow_04 的同口径 CANNBot msprof 计数中，逐 head 版与 round7 的 AIC MAC 和 AIV Vector
+时间接近，Prepare 从 15.769 降至 15.030 ms。这个对照与缩短交接等待的机制一致。
+逐 head 版的 AIC MAC、AIV Vector、AIV MTE3 计数分别为 5.783、6.616、2.252 ms，
+KDA 对应为 1.053、3.416、1.471 ms，原件索引在
+`cannbot_diagnosis/sow_04_fresh_network_counters.json`。
+
+满块每 head 的 Cube 调用形状相同。C2 为四次 `32×128 @ 128×N`，其中 N 为
+16/32/48/64，C4/C5 为两次 `32×32 @ 32×32`，C7 为两次 `64×64 @ 64×128`，
+共 1,769,472 次乘加。C7 HF32 对照中，sow_04 的 Prepare AIC MAC 计数从 5.754
+降至 3.188 ms，Prepare 总时间仅由 15.803 降至 15.763 ms。这个对照表明本配置下缩短
+C7 计算对整核关键路径影响有限。计数原件索引见
+`cannbot_diagnosis/c7_fp32_hf32_network_counters.json`。
+
+CANNBot 完成 `round10_per_head` 的 sow_01–sow_27 全量性能采集。预热 3 次、采样 5 次，
+使用同一已校验的 A5 构建和用例适配器。KDA 对照采用 CANNBot 逐次复核的原 A5 全量基线，
+另外在同期重采 sow_04 核对。GDN2 15 例快于 KDA、12 例慢于 KDA。相对原 GDN2，
+27 例时延降幅中位数为 59.1%，加速比几何均值为 2.15×。原 12 个慢例当前处于
+1.83–2.51×，均高于 1.5× 阶段预算，因此这版只保留已有的 4 例 CT L1 抽查。
+
+sow_26 的差距最大。KDA 与 GDN2 的 Prepare 为 5.352 和 21.794 ms，两个后段 kernel
+合计分别为 5.471 和 5.441 ms。此 case 在 1,370 个 chunk 中有 728 个尾块，满块专用的
+寄存器运算、FP32 raw score 直写和 RHS 整块写回只有 642 个满块可用。尾块占比为下一轮
+归因的线索，当前 profile 粒度仍是整个 Prepare。
+
+完整逐例性能、正确性状态和原始采集见
+`tests/atk/chunk_gdn2_fwd/runs/a5_prepare_optimization_20261125/round10_per_head/cannbot_full27/`。

@@ -167,3 +167,27 @@ GDN2 DUT、固定版本上游实测、独立 CPU 标杆和正式输入域仍需�
 调用契约确认后，将本清单的原始 case ID 映射到正式 `_perf.json`；按真实逻辑分支建立精度 JSON，
 按全部可达 TilingKey 建立 `_mss.json`。补齐 generator、YAML、executor、CPU 标杆和本 README 的覆盖表，
 然后按 [ATK 公共规则](../README.md) 执行。当前目录不在正式算子索引中声明已可运行。
+
+## A5 融合 Output 边界修复与指定 27 例回归（2026-11-25）
+
+基于 `gdn2-forward-a5-test` / `83bc621b` 工作区修复，A5 Ascend950PR_9579
+NPU 0，CANN 9.2.1，myenv，CT 0.6.1 L1。CANN 9.2.1 超出仓库此前显式验证表。
+四工程 run 包已重建安装；加载的 opapi、六个 kernel 及 Python wrapper 通过来源核验。
+安装 opapi MD5 为 `ea311750c19d8d1aea25be9ff6ac7189`。
+
+sow_13、sow_18 的融合调用在 Prepare+FwdH 完成后、Output/Finalize 阶段挂起；
+限制核数未解决。修复在 L2 将 A5 BF16 D128 dense 整块且满足组合能力的调用选择为
+现有三阶段独立 launch。数学参数与精度规则保持原值；这建立阶段边界以避开融合故障，
+不表示已经修复底层融合 Finalize 的具体阻塞事件。其他 SoC 未在本轮实测。
+
+严格对 `model_cases.json` 的 sow_01–sow_27 顺序复测（优先 13、18，其余按清单顺序），
+27/27 例的 attn_out、final_state 均通过：共 54 份 CT L1 报告 PASS。
+固定 FLA commit 为 `b0de6fc886300ef99b019591cd67abca3f77527b`，每例重新运行 FLA 与 DUT。
+独立 CPU FP64 标杆复用此前保存的结果，逐例验证确定性输入哈希完全匹配；部分 CPU 标杆
+此前按 2048 token 分段计算。本轮未重算 CPU 标杆，也未放宽 CT 阈值。
+
+逐 case 状态、报告、输出、输入哈希、构建/安装日志及源码补丁保存在
+[runs/model_cases_a5_boundary_fix_20261125/summary.json](runs/model_cases_a5_boundary_fix_20261125/summary.json)，
+构建信息在同目录 `build_manifest.json`，来源核验在 `loaded_version_verification.log`。
+旧失败记录和诊断输出继续保留。这是指定模型 case 的正确性回归，不表示正式 ATK 验收，
+执行报告中的 wall time 不作为性能结果；CANNBot 性能测试仍未运行。

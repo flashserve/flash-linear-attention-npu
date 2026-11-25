@@ -147,7 +147,8 @@ S 是 64 的整倍数，无 token tail。实际可用核数以平台查询为准
 连续任务测试使用 Nwork>blockDim 的同一 kernel 调用，不能靠多次 launch 代替 slot 复用。
 
 Cube 矩阵乘统一 @；跨 Vector→Cube 的操作数先写 GM、MTE3 完成后发布 ready；AIC 等待后搬到 L1。
-两平台 Cube→Vector 均使用独立 FP32 GM relay；不采用旧 arch35 框架的直接 UB 写回。
+Cube→Vector 默认使用 FP32 GM relay。A5 三算子 Forward 正常执行时，满 chunk 的 C2 使用
+FP32 直写 UB，地址和同步见本章末的 A5 说明。
 新增门不进入 Cube 的原始 GM 参数，只通过 Kplus 和 W/U RHS 影响数学。
 
 | Stage | 单元 | 结果及用途 | 主要空间 |
@@ -244,7 +245,8 @@ b 门继续驻留不释放。S0/S1 原始 q/k/g/b 每 head 各搬一次，GVA �
 每 band 使用 stacked M=32、N=16/32/48/64、K=128 的
 `raw = concat(Qplus_s,Kplus_s) @ Kminus_s.T`。
 输入 ND→L1 NZ；A 为 stacked 32x128、B 物理前缀 Nx128 并按转置解释，L0 FP32 累加。
-raw的上半为Aqk未缩放结果，下半为已经包含b的Lkk。两平台均写FP32 GM relay供S3消费。Fixpipe 完成后 score_ready，L1 head 输入可由 S4 复用。
+raw 的上半为 Aqk 未缩放结果，下半为已经包含 b 的 Lkk。按当前路径写 FP32 GM relay
+或直接写 AIV UB，供 S3 消费。Fixpipe 完成后发布 score_ready，L1 head 输入可由 S4 复用。
 原 g/b/w 不在这个 Stage 读取；不会把擦除门重复施加到右侧 K 或 Q 分支。
 
 ### 2.6 Stage 3：Vector，mask 与叶子逆
@@ -551,3 +553,57 @@ UB Fixpipe常量却仅对3510声明，导致现有ChunkFwdH与新融合入口解
 在ChunkFwdH入口及GDN2融合后端的CATLASS include之前引入。3510由CATLASS自身定义，
 arch22不生成该常量。不修改CANN或third_party源码，不改变公共ABI；受影响调用为
 ChunkFwdH独立算子和GDN2组合/融合后端，需重新构建两平台并回归A3组合路径。
+
+### A5 dense 整块输出的 launch 边界修复（2026-11-25）
+
+A5 实机 sow_13、sow_18 原始参数走融合路径时挂起。stopStage=9/10
+分别证明 Prepare、Prepare+FwdH 可完成，完整执行在 Output/Finalize 阶段挂起；
+独立三阶段诊断可完成。限制核数未消除故障。具体底层阻塞事件尚未确认。
+
+L2 对 Ascend950 的 BF16 D128、无 cu_seqlens、S%64==0 且满足组合能力的输入，
+统一选择已有的 Prepare → ChunkFwdH → ChunkKdaFwdFinalize 链路，通过独立 launch
+建立阶段边界。输入、epsilon、use_exp2、输出契约和 CT 阈值均保持原值。
+其他 SoC、FP16/D64、tail/varlen 的分派保留；本修复不声明底层融合 Finalize 已修复。
+验收使用原 sow_01–sow_27，先复测失败两例，再回归该集合。
+
+### A5 三算子 Prepare 的输出档位
+
+组合入口在 A5 上检查 qg、q_hat、k_hat、q_rstd、k_rstd 五个输出槽。五槽均未请求时，
+私有 Prepare 使用 Forward 档并传入五个零元素 ND 描述符。CANN launcher 的输出位置与
+原 ABI 对齐。Prepare tiling 将档位转换为 `forwardOnly`，V0 与 V6 据此跳过对应 GM
+buffer 的绑定和写回。Forward 保留公开 Aqk/Akk、内部 gk/kg/w/u/qg_scaled，以及
+S1/S6 所需的私有 qhat/khat workspace。请求任一保存槽的调用和独立 Prepare 采数入口
+使用 Save 档。
+
+### A5 三算子 Prepare 的输入布局和 C2 交接
+
+- A5 组合调用的连续 BSND/TND 输入带 FP32 门时，Prepare 直接读 token-major 数据。TND
+  补一个长度为 1 的 batch 维。tiling 的 `inputSequenceMajor` 同时约束 q/k、v 与三张门，
+  仍以 cu 确定变长 chunk 的起点。S0 的 q/k 用 HK 作行距，g/b_gate 和 S6 的 v/w_gate
+  用 HV，字节间隙为 `(heads-1)*D*sizeof(T)`。gk 保持 head-major，由 S6 连续读。
+  其他组合沿用 canonical 输入转换。
+- A5 三算子 BF16 D128 的 Forward 档对满 chunk 用 C310 Fixpipe 直接写对应 AIV。CG=2，
+  每个 AIV 的第一个 TPipe UB buffer 起始地址为 0，目的区为其私有 bank 的
+  `[0xD000,0x12000)`。四段仍按 `[rawAqk, rawLkk]` 存储，每段行数为 32，列数依次为
+  16、32、48、64，合计 20 KiB，写出和消费均为 FP32。S1 最后一次 MTE3 读取结束后
+  发布 C2 的进入信号，C2 在 PIPE_FIX 发 ready，S3 保留 MTE2→V 等待后就地消费 raw。
+  S3 完成后走原 S4/S5/S6/C7 握手，下一 work item 复用前一个 work item 的 UB。
+  尾块、Save、采数和非 A5 路径继续通过 GM relay。relay 也用于后续 C4 区域复用，
+  本轮沿用原 workspace 布局。
+- Forward 的 S1 将尚未载入写入门的 32 KiB UB 用作 Kplus 缓冲，与原 Qplus 缓冲同时
+  驻留。每个 tile 共用一次 `exp(G[row] - G[mid])` 计算。Kplus 先做 FP32 `k*b_gate`，
+  再乘指数因子。S1 的 MTE3 读完成后释放缓冲，S6 才载入 `w_gate`。
+- A5 BF16 Forward 满块的 V3 使用寄存器指令解包 FP32 raw score、生成 Aqk 并求两个
+  单位下三角叶逆。每行按原 source 顺序做独立 FP32 乘法和减法。上一行从寄存器转发，
+  更早的行从 UB 读回。Akk 的 BF16 打包写入与 FP32 内部逆矩阵写入沿用原布局。
+- A5 Forward 满块使用顺序 FP32 寄存器前缀和。V1 和 V3 跨阶段保留 G，V6 直接读取
+  UB 中的 G。BF16 满块的 V1 参考 KDA 按 128 维行进行 VF 计算，向 C2 提交 FP32 操作数。
+  V6 保留 qg 的 BF16 舍入后再乘 scale，并用已消费的两个向量门 UB 区保留 FP32 RHS，
+  各整块写回一次。
+- A5 D128 Forward 组合路径沿用 KDA 的逐 head 就绪和回收。每个 AIV 使用本地的 0、2、
+  4、6 分别表示 payload ready、score ready、slot free、V3 已消费。AIC 对第二个 AIV
+  把编号加 16。C2 每完成一个 head 就唤醒其 V3。V6 与 C4/C5 重叠，V6 在 MTE3 上
+  消费 C4 的确认后才复用 payload ready 信号。C7 将 RHS 搬入 L1 后归还各 head 的槽，
+  下一工作项的 V0 等到回收才首次写私有 workspace，之前可以装载和计算。
+- 逐 head 调度保持每组 2 head 和每 AIV 1 个私有槽。满块走 FP32 raw score 直写 UB，尾块
+  通过 GM 接收 raw score。Save 和采数使用原组级同步和对应数学路径。

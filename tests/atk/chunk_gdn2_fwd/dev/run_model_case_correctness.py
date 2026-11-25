@@ -65,6 +65,82 @@ def generate(case, index, torch):
                 state_v_first=True, use_exp2=True, initial_state=None)
 
 
+def chunk_reference_segmented(reference_fn, data, *, segment_tokens=2048,
+                              segment_batch_size=2):
+    """Run the independent FP64 CPU oracle in chunk-aligned token segments.
+
+    The oracle's WY chunks are 64 tokens wide. Segment boundaries are required
+    to align to that size; the FP64 final state from each segment seeds the
+    next one, so the mathematical recurrence is unchanged. Only the two
+    outputs retained by this runner are kept, serialized as FP32 as in the
+    unsegmented path.
+    """
+    import gc
+    import torch
+
+    if segment_tokens < 64 or segment_tokens % 64:
+        raise ValueError('segment_tokens must be a positive multiple of 64')
+    if segment_batch_size < 1:
+        raise ValueError('segment_batch_size must be positive')
+    if data['layout'] != 'BSND' and data['layout'] != 'TND':
+        raise ValueError(f"segmented CPU reference does not support layout {data['layout']}")
+
+    names = ('q', 'k', 'v', 'g', 'b_gate', 'w_gate')
+    out = torch.empty(data['v'].shape, dtype=torch.float32)
+    if data['cu_seqlens'] is None:
+        batch_size = data['q'].shape[0]
+        seq_len = data['q'].shape[1]
+        final_states = []
+        for batch_start in range(0, batch_size, segment_batch_size):
+            batch_stop = min(batch_start + segment_batch_size, batch_size)
+            state = data.get('initial_state')
+            if state is not None:
+                state = state[batch_start:batch_stop]
+            for start in range(0, seq_len, segment_tokens):
+                stop = min(start + segment_tokens, seq_len)
+                part = dict(data)
+                for name in names:
+                    part[name] = data[name][batch_start:batch_stop, start:stop]
+                part['initial_state'] = state
+                cpu = reference_fn(**part)
+                out[batch_start:batch_stop, start:stop] = cpu[0].float()
+                state = cpu[1]
+                del cpu, part
+                gc.collect()
+            final_states.append(state)
+        return out, torch.cat(final_states, dim=0).float()
+
+    boundaries = [int(x) for x in data['cu_seqlens']]
+    final_states = []
+    for sequence, (seq_start, seq_stop) in enumerate(zip(boundaries, boundaries[1:])):
+        state = None
+        if data.get('initial_state') is not None:
+            state = data['initial_state'][sequence:sequence + 1]
+        if seq_start == seq_stop:
+            heads, key_dim = data['q'].shape[1:]
+            value_dim = data['v'].shape[-1]
+            state_shape = ((heads, value_dim, key_dim) if data['state_v_first']
+                           else (heads, key_dim, value_dim))
+            if state is None:
+                state = torch.zeros((1, *state_shape), dtype=torch.float64)
+            final_states.append(state)
+            continue
+        for start in range(seq_start, seq_stop, segment_tokens):
+            stop = min(start + segment_tokens, seq_stop)
+            part = dict(data)
+            for name in names:
+                part[name] = data[name][start:stop]
+            part['cu_seqlens'] = [0, stop - start]
+            part['initial_state'] = state
+            cpu = reference_fn(**part)
+            out[start:stop] = cpu[0].float()
+            state = cpu[1]
+            del cpu, part
+            gc.collect()
+        final_states.append(state)
+    return out, torch.cat(final_states, dim=0).float()
+
+
 def case_worker(case, index, out, device, *, fla_root, reference_deps, dut_only=False):
     os.environ.setdefault('TORCH_DEVICE_BACKEND_AUTOLOAD', '0')
     os.environ.setdefault('TRITON_ALL_BLOCKS_PARALLEL', '1')
@@ -81,6 +157,8 @@ def case_worker(case, index, out, device, *, fla_root, reference_deps, dut_only=
     torch.set_num_threads(cpu_threads)
     torch.set_num_interop_threads(1)
     torch.npu.set_device(device)
+    cpu_ref_segment_tokens = int(os.environ.get('GDN2_CPU_REF_SEGMENT_TOKENS', '0'))
+    cpu_ref_segment_batch_size = int(os.environ.get('GDN2_CPU_REF_SEGMENT_BATCH_SIZE', '2'))
     if importlib.metadata.version('ct-tool') != '0.6.1':
         raise RuntimeError('This run is pinned to CT 0.6.1')
     if not dut_only:
@@ -126,6 +204,8 @@ def case_worker(case, index, out, device, *, fla_root, reference_deps, dut_only=
                             'TRITON_ALL_BLOCKS_PARALLEL=1 for large-grid compatibility'],
         'device': device, 'device_name': torch.npu.get_device_name(device),
         'cpu_threads_per_worker': cpu_threads,
+        'cpu_reference_segment_tokens': cpu_ref_segment_tokens or None,
+        'cpu_reference_segment_batch_size': cpu_ref_segment_batch_size if cpu_ref_segment_tokens else None,
         'ct_version': '0.6.1', 'reference': 'fixed FLA Triton Ascend + independent CPU FP64 chunk/WY',
         'scope': 'retained 27-case correctness run; timing fields are diagnostic only, not performance results or formal ATK',
     }
@@ -136,10 +216,15 @@ def case_worker(case, index, out, device, *, fla_root, reference_deps, dut_only=
     if gt_o_path.exists() and gt_s_path.exists():
         print(f"[{case['id']}] reusing saved independent CPU reference", flush=True)
     else:
-        cpu = chunk_reference(**data)
-        gt_o = cpu[0].contiguous()
-        gt_s = cpu[1].contiguous()
-        del cpu
+        if cpu_ref_segment_tokens:
+            gt_o, gt_s = chunk_reference_segmented(
+                chunk_reference, data, segment_tokens=cpu_ref_segment_tokens,
+                segment_batch_size=cpu_ref_segment_batch_size)
+        else:
+            cpu = chunk_reference(**data)
+            gt_o = cpu[0].contiguous()
+            gt_s = cpu[1].contiguous()
+            del cpu
         # Compute the oracle in FP64, then serialize FP32 to retain all cases
         # without exceeding the available filesystem capacity.
         torch.save(gt_o.float(), gt_o_path)

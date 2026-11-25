@@ -1,6 +1,8 @@
 /** Copyright (c) 2026 Tianjin University, Ltd. SPDX-License-Identifier: BSD-3-Clause */
 #include "aclnn_chunk_gdn2_fwd.h"
+#include "acl/acl.h"
 #include "chunk_gdn2_fwd_prepare.h"
+#include "../chunk_gdn2_fwd_prepare_output_mask.h"
 #include "../../../chunk_gdn2_fwd/op_host/op_api/chunk_gdn2_fwd.h"
 #include "../../../../kda/chunk_kda_fwd_finalize/op_host/op_api/chunk_kda_fwd_finalize.h"
 #include "../../../../gdn/chunk_gdn_fwd/chunk_fwd_h/op_host/op_api/chunk_fwd_h.h"
@@ -167,32 +169,60 @@ extern "C" aclnnStatus aclnnChunkGdn2FwdGetWorkspaceSize(
   ValidOutput(kHatOut,matrixShape(HK,D),dataType)&&
   ValidOutput(qRstdOut,scalarShape,DataType::DT_FLOAT)&&ValidOutput(kRstdOut,scalarShape,DataType::DT_FLOAT),
   ACLNN_ERR_PARAM_INVALID,"GDN2 saved H/norm output mismatch.");
- auto unique=CREATE_EXECUTOR();auto *e=unique.get();
- CHECK_COND(e,ACLNN_ERR_INNER_CREATE_EXECUTOR,"GDN2 executor allocation failed.");
- q=HeadMajor(q,code,B,HK,S,false,e);k=HeadMajor(k,code,B,HK,S,false,e);
- v=HeadMajor(v,code,B,HV,S,false,e);
- const int gateCode=cuSeqlens?2:0;
- g=HeadMajor(g,gateCode,B,HV,S,true,e);bGate=HeadMajor(bGate,gateCode,B,HV,S,true,e);
- wGate=HeadMajor(wGate,gateCode,B,HV,S,true,e);
- if(!useGateInKernel){aLog=nullptr;dtBias=nullptr;}
- for(auto **t:{&initialState,&aLog,&dtBias})if(*t){*t=l0op::Contiguous(*t,e);CHECK_COND(*t,ACLNN_ERR_INNER_NULLPTR,"GDN2 optional input continuous conversion failed.");Normalize(*t);}
- CHECK_COND(q&&k&&v&&g&&bGate&&wGate,ACLNN_ERR_INNER_NULLPTR,"GDN2 input layout conversion failed.");
- const aclTensor *native[12]={};
- const aclTensor *publicOut[]={gkOut,aqkOut,akkOut,wOut,uOut,qgOut,kgOut,nullptr,qHatOut,kHatOut,qRstdOut,kRstdOut};
- for(size_t i=0;i<12;++i) {
-  const auto shape=i<8?MakeShape({B,HV,S,i==1||i==2?64:D}):i<10?MakeShape({B,HK,S,D}):MakeShape({B,HK,S});
-  native[i]=Matrix(publicOut[i],shape,i==0||i>=10?DataType::DT_FLOAT:dataType,e);
-  CHECK_COND(native[i],ACLNN_ERR_INNER_NULLPTR,"GDN2 Prepare output allocation failed.");
- }
- const auto *h=Matrix(hOut,MakeShape({B,chunks,HV,D,D}),dataType,e);
- const auto *vNew=Matrix(vNewOut,MakeShape({B,HV,S,D}),dataType,e);
- CHECK_COND(h&&vNew,ACLNN_ERR_INNER_NULLPTR,"GDN2 state output allocation failed.");
  const bool extraOptions=useQkL2normInKernel||epsilon!=1e-6||!useExp2;
  const bool composeCapable=dataType==DataType::DT_BF16&&D==128&&strictCu;
  CHECK_COND(!extraOptions||composeCapable,ACLNN_ERR_PARAM_INVALID,
   "GDN2 nondefault norm/epsilon/use_exp2 requires BF16 D128 without empty sequences, as KDA.");
  const uint64_t work=static_cast<uint64_t>(B)*chunks*HV;
- const bool compose=composeCapable&&(extraOptions||work>=4096);
+ // A5 dense/full-chunk needs independent launches across the FwdH boundary.
+ const char *socName=aclrtGetSocName();
+ const bool isA5=socName&&std::strstr(socName,"Ascend950");
+ const bool a5DenseOutputBoundary=isA5&&!cuSeqlens&&S%64==0;
+ const bool compose=composeCapable&&(extraOptions||work>=4096||a5DenseOutputBoundary);
+ const bool forwardOnly=isA5&&compose&&!qgOut&&!qHatOut&&!kHatOut&&!qRstdOut&&!kRstdOut;
+ bool sequenceMajorPrepare=isA5&&compose&&seqMajor&&packed==(cuSeqlens!=nullptr)&&
+  g->GetDataType()==DataType::DT_FLOAT&&bGate->GetDataType()==DataType::DT_FLOAT&&
+  wGate->GetDataType()==DataType::DT_FLOAT;
+ for(const auto *tensor:{q,k,v,g,bGate,wGate}) {
+  sequenceMajorPrepare=sequenceMajorPrepare&&IsContiguous(tensor);
+ }
+ auto unique=CREATE_EXECUTOR();auto *e=unique.get();
+ CHECK_COND(e,ACLNN_ERR_INNER_CREATE_EXECUTOR,"GDN2 executor allocation failed.");
+ if(sequenceMajorPrepare) {
+  // Packed TND differs from the Prepare BSND view by a batch dimension
+  // of one. Contiguous inputs can share storage for this view.
+  q=Reshape(q,MakeShape({B,S,HK,D}),e);k=Reshape(k,MakeShape({B,S,HK,D}),e);
+  v=Reshape(v,MakeShape({B,S,HV,D}),e);g=Reshape(g,MakeShape({B,S,HV,D}),e);
+  bGate=Reshape(bGate,MakeShape({B,S,HV,D}),e);wGate=Reshape(wGate,MakeShape({B,S,HV,D}),e);
+ } else {
+  q=HeadMajor(q,code,B,HK,S,false,e);k=HeadMajor(k,code,B,HK,S,false,e);
+  v=HeadMajor(v,code,B,HV,S,false,e);
+  const int gateCode=cuSeqlens?2:0;
+  g=HeadMajor(g,gateCode,B,HV,S,true,e);bGate=HeadMajor(bGate,gateCode,B,HV,S,true,e);
+  wGate=HeadMajor(wGate,gateCode,B,HV,S,true,e);
+ }
+ if(!useGateInKernel){aLog=nullptr;dtBias=nullptr;}
+ for(auto **t:{&initialState,&aLog,&dtBias})if(*t){*t=l0op::Contiguous(*t,e);CHECK_COND(*t,ACLNN_ERR_INNER_NULLPTR,"GDN2 optional input continuous conversion failed.");Normalize(*t);}
+ CHECK_COND(q&&k&&v&&g&&bGate&&wGate,ACLNN_ERR_INNER_NULLPTR,"GDN2 input layout conversion failed.");
+ using namespace optiling;
+ const aclTensor *native[PREPARE_OUTPUT_COUNT]={};
+ const aclTensor *publicOut[]={gkOut,aqkOut,akkOut,wOut,uOut,qgOut,kgOut,nullptr,qHatOut,kHatOut,qRstdOut,kRstdOut};
+ for(size_t i=0;i<PREPARE_OUTPUT_COUNT;++i) {
+  const auto dtype=i==PREPARE_OUTPUT_GK||i>=PREPARE_OUTPUT_Q_RSTD?DataType::DT_FLOAT:dataType;
+  if(forwardOnly&&(i==PREPARE_OUTPUT_QG||i>=PREPARE_OUTPUT_Q_HAT)) {
+   // The private kernel keeps all argument slots. Its Forward mode skips
+   // binding and writing these five buffers.
+   native[i]=Allocate(e,MakeShape({0}),dtype);
+   CHECK_COND(native[i],ACLNN_ERR_INNER_NULLPTR,"GDN2 empty Prepare output descriptor failed.");
+   continue;
+  }
+  const auto shape=i<8?MakeShape({B,HV,S,i==1||i==2?64:D}):i<10?MakeShape({B,HK,S,D}):MakeShape({B,HK,S});
+  native[i]=Matrix(publicOut[i],shape,dtype,e);
+  CHECK_COND(native[i],ACLNN_ERR_INNER_NULLPTR,"GDN2 Prepare output allocation failed.");
+ }
+ const auto *h=Matrix(hOut,MakeShape({B,chunks,HV,D,D}),dataType,e);
+ const auto *vNew=Matrix(vNewOut,MakeShape({B,HV,S,D}),dataType,e);
+ CHECK_COND(h&&vNew,ACLNN_ERR_INNER_NULLPTR,"GDN2 state output allocation failed.");
  if(!compose) {
   auto transposeLast=[&](const aclTensor *t)->const aclTensor * {
    std::vector<int64_t> axes(t->GetViewShape().GetDimNum());
@@ -221,8 +251,8 @@ extern "C" aclnnStatus aclnnChunkGdn2FwdGetWorkspaceSize(
   *workspaceSize=e->GetWorkspaceSize();unique.ReleaseTo(executor);return ACLNN_SUCCESS;
  }
  const auto prep=l0op::ChunkGdn2FwdPrepare(q,k,v,g,bGate,wGate,aLog,dtBias,cuSeqlens,chunkIndices,
-  "BNSD",scale,64,epsilon,useQkL2normInKernel,useGateInKernel,safeGate,lowerBound,useExp2,
-  native[0],native[1],native[2],native[3],native[4],native[5],native[6],native[7],native[8],native[9],native[10],native[11],7,e);
+  sequenceMajorPrepare?"BSND":"BNSD",scale,64,epsilon,useQkL2normInKernel,useGateInKernel,safeGate,lowerBound,useExp2,
+  native[0],native[1],native[2],native[3],native[4],native[5],native[6],native[7],native[8],native[9],native[10],native[11],7,e,forwardOnly);
  for(auto *t:prep)CHECK_COND(t,ACLNN_ERR_INNER_NULLPTR,"GDN2 Prepare submission failed.");
  Normalize(finalStateOut);Normalize(attnOut);
  const auto state=l0op::ChunkFwdH(native[6],native[3],native[4],nullptr,native[0],initialState,

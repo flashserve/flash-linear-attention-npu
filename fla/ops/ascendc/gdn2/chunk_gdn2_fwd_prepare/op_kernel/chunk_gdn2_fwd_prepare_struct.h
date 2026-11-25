@@ -30,6 +30,7 @@ struct ChunkGdn2FwdPrepareTilingData {
     bool isVarLen;
     bool inputSequenceMajor;
     bool hasDtBias;
+    bool forwardOnly;
 };
 
 // 入口从框架生成的 tiling 数据中一次性复制这些字段，Stage 不再读取 GM tiling。
@@ -50,6 +51,7 @@ struct PrepareRuntimeTiling {
     bool isVarLen = false;
     bool inputSequenceMajor = false;
     bool hasDtBias = false;
+    bool forwardOnly = false;
 };
 
 // 一个实际 chunk 的直接索引。Stage 只接收这些标量，不再传递通用 StageArgs。

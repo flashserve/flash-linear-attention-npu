@@ -10,8 +10,19 @@
 - A3 的既有 27 例双标杆记录见
   [模型用例精度与性能汇总](MODEL_CASES_27_SUMMARY.md)。其中 22 例通过 CT L1，4 例因固定 FLA
   参考产生 NaN 而无法判定，1 例因 GDN2 workspace OOM 未完成；这只是 A3 记录，不预设 A5 结论。
-- 27 例的性能历史记录有过门控 dtype 错误，完整的有效 27 例性能对比仍需重新测量。A3 的
-  `sow_27` 单例性能数字不能代表 27 例，也不能作为 A5 基线。
+- A5 于 2026-11-25 完成了本清单 27/27 正确性/CT L1 复测：`attn_out` 和 `final_state` 均为
+  PASS，输入哈希匹配。完整摘要在
+  [`runs/model_cases_a5_boundary_fix_20261125/summary.json`](runs/model_cases_a5_boundary_fix_20261125/summary.json)。
+- A5 于 2026-11-25 完成了 27/27 KDA/GDN2 性能 pairs（54/54 method-runs）。CANNBot
+  `ops-profiling` 在初次采集时不可用，故使用 CANN `msprof --task-time=l2 --ai-core=on`，保留
+  原始 profile、逐例日志和汇总。数据是同形状 workload 时延比较：KDA scalar `beta` 与 GDN2
+  `b_gate/w_gate` 语义不同，不代表数学等价实现的严格 A/B。逐例结果见
+  [`runs/a5_gdn2_kda_27_perf_20261125/performance_report.md`](runs/a5_gdn2_kda_27_perf_20261125/performance_report.md)。
+- 后续已使用 `cann/cannbot` 的 `ops-profiling-report` 复核初次采集的全部 54 份原件，并在 A5
+  对逐 head 调度候选完成 27/27 次 GDN2 采集和 KDA 同形状比较。候选正确性抽查 4/4，
+  其余 23 例待性能达到阶段目标后验证。逐例见
+  [CANNBot 全量性能报告](runs/a5_prepare_optimization_20261125/round10_per_head/cannbot_full27/performance_report.md)。
+- 早期 A3 `sow_27` 单例数字不代表 27 例，也不是 A5 基线；门控 dtype 错误的旧 A3 记录仍然作废。
 - `runs/` 被 Git 忽略。此前保存在 A3 主机 `runs/` 下的 `.run` 包和张量不会随 checkout
   自动出现在 A5；A5 可使用本分支源码在本机重新构建。
 

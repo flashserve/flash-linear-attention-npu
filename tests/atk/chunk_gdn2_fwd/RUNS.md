@@ -140,7 +140,31 @@ result = npu_chunk_gdn2_fwd(
 
 当前 A3 的 BF16/FP16、D64/D128、四布局及两种 raw-g 激活已有 CT L1 代表用例证据，
 融合与 BF16/D128 三算子均已跑通。门无cu时BSND、有cu时TND，不能从qkv rank猜门rank。
-A2/A5代码及交叉构建已补齐，实机测试尚未完成；正式 ATK 与 27 个模型 case 的全量正确性/CT 精度检查仍未完成。27 case 的快速性能对比已在 A3 完成，记录如下。
+A2/A5代码及交叉构建已补齐。A5 的 27 个指定模型 case 正确性/CT L1 复测和同形状 KDA/GDN2
+性能测量于 2026-11-25 完成；正式 ATK 验收仍未完成。A3 的旧性能记录仅作历史追溯，见下文。
+
+## 2026-11-25：A5 指定 27 case 正确性与 KDA/GDN2 性能对比
+
+本轮固定范围为 `model_cases.json` 中恰好 `sow_01`–`sow_27`。A5 正确性目录
+`runs/model_cases_a5_boundary_fix_20261125/summary.json` 记录 27/27 case 执行成功，
+`attn_out` 与 `final_state` 的 CT 0.6.1 L1 均为 PASS，输入哈希均匹配；没有把 A3 结果并入。
+
+性能对比也完成 27/27 case pairs、54/54 个 method-runs，均成功采集并解析。设备为
+Ascend950PR_9579、CANN 9.2.1，warmup=3、repeats=5。CANNBot `ops-profiling` 在该环境不可用，
+本轮使用 CANN `msprof --task-time=l2 --ai-core=on` 直接采集，并保留每例原始 PROF 数据、日志和解析结果。
+指标是每次 API 调用中 `AI_CORE` 与 `AIV_SQE` device-task 时长之和的 5 次中位数，首 3 次预热排除。
+
+KDA scalar `beta` 与 GDN2 `b_gate/w_gate` 语义不同，因此这些数字只比较同形状 workload 时延，
+不是数学等价的 A/B。27 例中 GDN2 device-task 时长较低的有 14 例，KDA 较低的有 13 例；
+per-case KDA/GDN2 ratio 中位数为 1.010，几何均值为 0.560。不要用异构形状的单一平均时延
+掩盖逐例差异。
+
+逐例报告：[performance_report.md](runs/a5_gdn2_kda_27_perf_20261125/performance_report.md)，
+机器可读数据：[performance.csv](runs/a5_gdn2_kda_27_perf_20261125/performance.csv)、
+[performance_summary.json](runs/a5_gdn2_kda_27_perf_20261125/performance_summary.json)。
+范围、运行状态和包/Kernel 哈希核对见同目录的 `case_map.json`、`performance_status.json`、
+`performance_metadata.json`、`verification.json` 与 `build.log`。性能目录位于被 `.gitignore`
+忽略的本地 `runs/` 下。
 
 ## 2026-11-19：27 个模型 case 的 GDN2/KDA 快速性能对比（原轮次作废）
 

@@ -4,6 +4,7 @@
  */
 
 #include "chunk_gdn2_fwd_prepare.h"
+#include "../../op_kernel/chunk_gdn2_fwd_prepare_policy.h"
 #include "opdev/make_op_executor.h"
 #include "opdev/op_dfx.h"
 #include "opdev/op_def.h"
@@ -41,7 +42,7 @@ ChunkGdn2FwdPrepareOutputs ChunkGdn2FwdPrepare(
     const aclTensor * kHatOut,
     const aclTensor * qRstdOut,
     const aclTensor * kRstdOut,
-    int64_t stopStage, aclOpExecutor *executor) {
+    int64_t stopStage, aclOpExecutor *executor, bool forwardOnly) {
  // CANN 9.0's digit/acronym conversion tries gdn_2_fwd and gdn2fwd.
  // Register the actual opFile emitted by this operator's build metadata.
  static const bool registered = [] {
@@ -59,7 +60,8 @@ ChunkGdn2FwdPrepareOutputs ChunkGdn2FwdPrepare(
   m->SetStorageFormat(op::Format::FORMAT_ND);m->SetViewFormat(op::Format::FORMAT_ND);m->SetOriginalFormat(op::Format::FORMAT_ND);
  }
  const float scaleAttr=scale,epsilonAttr=epsilon,lowerBoundAttr=lowerBound;
- const int64_t outputMode=2;
+ const int64_t outputMode=static_cast<int64_t>(
+  forwardOnly?Gdn2Prepare::OutputMode::Forward:Gdn2Prepare::OutputMode::Save);
  auto ret=ADD_TO_LAUNCHER_LIST_AICORE(ChunkGdn2FwdPrepare,
   OP_INPUT(q,k,v,g,bGate,wGate,aLogOptional,dtBiasOptional,cu,ci),
   OP_OUTPUT(gkOut, aqkOut, akkOut, wOut, uOut, qgOut, kgOut, qgScaledOut, qHatOut, kHatOut, qRstdOut, kRstdOut),

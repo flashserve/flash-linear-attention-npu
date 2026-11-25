@@ -18,6 +18,8 @@ namespace Gdn2Prepare::Arch35 {
 
 constexpr AscendC::FixpipeConfig kFixpipeNz = {
     AscendC::CO2Layout::NZ, false};
+constexpr AscendC::FixpipeConfig kFixpipeRawScoreToUb = {
+    AscendC::CO2Layout::ROW_MAJOR, true};
 
 template <typename CompilePolicy>
 class ChunkGdn2FwdPrepareCube {
@@ -65,7 +67,19 @@ public:
 
     __aicore__ inline void Process()
     {
-        if(coreCount_!=0) ProcessPrefix();
+        if (coreCount_ == 0) {
+            return;
+        }
+        if (UseA5PreparePipeline(args_.tiling)) {
+            ProcessPerHead();
+        } else {
+            ProcessPrefix();
+        }
+        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(mToMte1_);
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(fixToM_);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(rhsLaneFree_);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(scoreLaneFree_);
+        ReleaseEvents();
     }
 
 private:
@@ -105,11 +119,51 @@ private:
                 }
             }
         }
-        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(mToMte1_);
-        AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(fixToM_);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(rhsLaneFree_);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(scoreLaneFree_);
-        ReleaseEvents();
+    }
+
+    __aicore__ inline void ProcessPerHead()
+    {
+        using namespace A5PrepareSignal;
+        bool initialized[2] = {};
+        const uint32_t total = TotalWorkItems(args_.tiling);
+        for (uint32_t work = workgroup_; work < total; work += coreCount_) {
+            uint32_t globalChunk = 0, partition = 0;
+            DecodeWorkItem(args_.tiling, work, globalChunk, partition);
+            ChunkRange chunk{};
+            if (!ResolveChunk(args_, globalChunk, chunk)) {
+                continue;
+            }
+            currentWork_ = work;
+            uint32_t begin = 0, end = 0;
+            HeadRange(args_.tiling, partition, begin, end);
+            const uint32_t heads = end - begin;
+            for (uint32_t head = 0; head < heads; ++head) {
+                if (!initialized[head]) {
+                    AscendC::CrossCoreSetFlag<0x4, PIPE_FIX>(head * kAivStride + kSlotFree);
+                    initialized[head] = true;
+                }
+            }
+
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(scoreLaneFree_);
+            for (uint32_t head = 0; head < heads; ++head) {
+                AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE2>(head * kAivStride + kPayloadReady);
+                StageC2(chunk, head);
+                AscendC::CrossCoreSetFlag<0x4, PIPE_FIX>(head * kAivStride + kScoreReady);
+            }
+            for (uint32_t head = 0; head < heads; ++head) {
+                AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE2>(head * kAivStride + kPayloadReady);
+                StageC4(chunk, head);
+                AscendC::CrossCoreSetFlag<0x4, PIPE_MTE2>(head * kAivStride + kV3Consumed);
+            }
+            for (uint32_t head = 0; head < heads; ++head) {
+                StageC5(chunk, begin + head, head);
+            }
+            for (uint32_t head = 0; head < heads; ++head) {
+                AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE2>(head * kAivStride + kPayloadReady);
+            }
+            StageC7(chunk, begin, heads, 0, kSlotFree);
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(scoreLaneFree_);
+        }
     }
 
     __aicore__ inline uint32_t ActiveSubChunks(uint32_t validRows) const
@@ -161,6 +215,7 @@ private:
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(mte2ToMte1_);
 
         const uint32_t active = ActiveSubChunks(chunk.validRows);
+        const bool directRawScore = UseA5FullChunkForward(args_.tiling, chunk);
         AscendC::GlobalTensor<float> rawScoreRelay;
         rawScoreRelay.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(
             args_.workspace + slot + Workspace::kArch22CubeRelay),
@@ -208,7 +263,23 @@ private:
             if (rows > Shape::kSubChunkRows) {
                 rows = Shape::kSubChunkRows;
             }
-            if (rows == Shape::kSubChunkRows) {
+            if (directRawScore) {
+                // V1 drains its last read of this region before C2 starts.
+                // The first AIV TPipe allocation starts at byte zero.
+                constexpr uint32_t rawBase =
+                    Arch22Ub::kPrivateBase[0] + Arch22Ub::kV3CompactRaw;
+                AscendC::LocalTensor<float> rawUb(AscendC::TPosition::VECCALC,
+                    rawBase + stackedBand * sizeof(float), 2 * Shape::kSubChunkRows * n);
+                AscendC::FixpipeParamsC310<AscendC::CO2Layout::ROW_MAJOR> fix{};
+                fix.nSize = n;
+                fix.mSize = 2 * Shape::kSubChunkRows;
+                fix.srcStride = 2 * Shape::kSubChunkRows;
+                fix.dstStride = n;
+                fix.quantPre = QuantMode_t::NoQuant;
+                fix.dualDstCtl = 0;
+                fix.subBlockId = localHead;
+                AscendC::Fixpipe<float, float, kFixpipeRawScoreToUb>(rawUb, l0C, fix);
+            } else if (rows == Shape::kSubChunkRows) {
                 auto fix = AscendC::FixpipeParamsV220(
                     n, 2 * Shape::kSubChunkRows,
                     2 * Shape::kSubChunkRows, n, false);
@@ -477,7 +548,14 @@ private:
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(mte2ToMte1_);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(mte2ToMte1_);
         // 两个 RHS 均已离开 GM，维持原有的提前归还协议。
-        AscendC::CrossCoreSetFlag<0x2, PIPE_MTE2>(freeFlagId);
+        if (UseA5PreparePipeline(args_.tiling)) {
+            for (uint32_t head = 0; head < activeHeads; ++head) {
+                AscendC::CrossCoreSetFlag<0x4, PIPE_MTE2>(
+                    head * A5PrepareSignal::kAivStride + freeFlagId);
+            }
+        } else {
+            AscendC::CrossCoreSetFlag<0x2, PIPE_MTE2>(freeFlagId);
+        }
 
         for (uint32_t headInPair = 0; headInPair < 2; ++headInPair) {
             const uint32_t localHead = pair * 2 + headInPair;

@@ -20,15 +20,19 @@ bool Eq(const gert::Shape &a, const gert::Shape &b) {
 }
 ge::graphStatus Tiling4ChunkGdn2FwdPrepare(gert::TilingContext *c) {
  const auto *attrs=c->GetAttrs();
- if(!attrs || !attrs->GetStr(PREPARE_ATTR_LAYOUT) ||
-    std::strcmp(attrs->GetStr(PREPARE_ATTR_LAYOUT),"BNSD")!=0) return ge::GRAPH_FAILED;
+ const char *layout=attrs?attrs->GetStr(PREPARE_ATTR_LAYOUT):nullptr;
+ if(!layout) return ge::GRAPH_FAILED;
+ const bool sequenceMajor=std::strcmp(layout,"BSND")==0;
+ if(!sequenceMajor&&std::strcmp(layout,"BNSD")!=0) return ge::GRAPH_FAILED;
  const auto *qs=c->GetInputShape(0), *ks=c->GetInputShape(1), *vs=c->GetInputShape(2);
  if(!qs||!ks||!vs) return ge::GRAPH_FAILED;
  const auto &q=qs->GetStorageShape(), &k=ks->GetStorageShape(), &v=vs->GetStorageShape();
  if(q.GetDimNum()!=4 || v.GetDimNum()!=4 || !Eq(q,k)) return ge::GRAPH_FAILED;
- const int64_t b=q.GetDim(0), hk=q.GetDim(1), s=q.GetDim(2), hv=v.GetDim(1), dim=q.GetDim(3);
+ const size_t headAxis=sequenceMajor?2:1, tokenAxis=sequenceMajor?1:2;
+ const int64_t b=q.GetDim(0), hk=q.GetDim(headAxis), s=q.GetDim(tokenAxis),
+  hv=v.GetDim(headAxis), dim=q.GetDim(3);
  if(b<=0 || s<=0 || hk<=0 || hv<hk || hv%hk || (dim!=64&&dim!=128) ||
-    v.GetDim(0)!=b || v.GetDim(2)!=s || v.GetDim(3)!=dim ||
+    v.GetDim(0)!=b || v.GetDim(tokenAxis)!=s || v.GetDim(3)!=dim ||
     static_cast<uint64_t>(b)>UINT32_MAX || static_cast<uint64_t>(s)>UINT32_MAX ||
     static_cast<uint64_t>(hv)>UINT32_MAX) return ge::GRAPH_FAILED;
  const auto *qDesc=c->GetInputDesc(0);
@@ -50,7 +54,9 @@ ge::graphStatus Tiling4ChunkGdn2FwdPrepare(gert::TilingContext *c) {
  auto safe=attrs->GetAttrPointer<bool>(PREPARE_ATTR_SAFE_GATE);
  auto exp=attrs->GetAttrPointer<bool>(PREPARE_ATTR_USE_EXP2);
  // Development stops cover implemented GDN2 stages; C4/C5 are tested as a pair.
- if(!chunk||*chunk!=64 || !stop||(*stop<0||*stop>8||*stop==4) || !mode||*mode!=2 ||
+ const bool forwardOnly=mode&&*mode==CHUNK_GDN2_FWD_PREPARE_OUTPUT_FORWARD;
+ if(!chunk||*chunk!=64 || !stop||(*stop<0||*stop>8||*stop==4) ||
+    !mode||(*mode!=CHUNK_GDN2_FWD_PREPARE_OUTPUT_SAVE&&(!forwardOnly||*stop!=7)) ||
     !eps||!std::isfinite(*eps)||*eps<=0 || !scale||!std::isfinite(*scale) ||
     !lower||!std::isfinite(*lower)||!norm||!gate||!safe||!exp ||
     (*gate&&*safe&&(*lower < -5 || *lower >= 0))) return ge::GRAPH_FAILED;
@@ -104,7 +110,8 @@ ge::graphStatus Tiling4ChunkGdn2FwdPrepare(gert::TilingContext *c) {
  t.set_batch(b);t.set_seqNum(seq);t.set_seqLen(s);t.set_qkHeadNum(hk);t.set_valueHeadNum(hv);t.set_headDim(dim);
  t.set_totalChunks(chunks);t.set_usedCoreNum(cores);t.set_headsPerPartition(2);
  t.set_stopStage(*stop);t.set_epsilon(*eps);t.set_lowerBound(*lower);t.set_scale(*scale);
- t.set_isVarLen(varlen);t.set_inputSequenceMajor(false);t.set_hasDtBias(hasDt);
+ t.set_isVarLen(varlen);t.set_inputSequenceMajor(sequenceMajor);t.set_hasDtBias(hasDt);
+ t.set_forwardOnly(forwardOnly);
  using namespace Gdn2Prepare;
  c->SetTilingKey(GET_TPL_TILING_KEY(static_cast<uint64_t>(*norm),static_cast<uint64_t>(*gate?(*safe?2:1):0),static_cast<uint64_t>(*exp),static_cast<uint64_t>(dataType==ge::DT_FLOAT16)));
  c->SetBlockDim(cores);

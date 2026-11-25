@@ -67,6 +67,7 @@ __global__ __aicore__ void chunk_gdn2_fwd_prepare(
     args.tiling.isVarLen = tilingData.isVarLen;
     args.tiling.inputSequenceMajor = tilingData.inputSequenceMajor;
     args.tiling.hasDtBias = tilingData.hasDtBias;
+    args.tiling.forwardOnly = tilingData.forwardOnly;
 
     using Policy = Gdn2Prepare::PrepareCompilePolicy<
         static_cast<Gdn2Prepare::QkNormMode>(NORM_MODE),

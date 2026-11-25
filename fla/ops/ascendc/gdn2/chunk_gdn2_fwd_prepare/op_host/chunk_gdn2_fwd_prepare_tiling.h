@@ -31,6 +31,7 @@ TILING_DATA_FIELD_DEF(float, scale);
 TILING_DATA_FIELD_DEF(bool, isVarLen);
 TILING_DATA_FIELD_DEF(bool, inputSequenceMajor);
 TILING_DATA_FIELD_DEF(bool, hasDtBias);
+TILING_DATA_FIELD_DEF(bool, forwardOnly);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(ChunkGdn2FwdPrepare, ChunkGdn2FwdPrepareTilingData)
