@@ -185,8 +185,12 @@ __aicore__ inline bool RunFwdHCp(const FwdHKernelArgs &args)
         }
         AscendC::SyncAll<false>();
 
-        const uint32_t begin = 176 * segment / segments;
-        const uint32_t end = 176 * (segment + 1) / segments;
+        // Segment zero needs one summary pass; middle segments need B and A.
+        // Give the first segment twice as many chunks to balance the fused
+        // summary phase. Keep rounding slack in the replay-only last segment.
+        const uint32_t segmentChunks = 176 / (segments + 1);
+        const uint32_t begin = segment == 0 ? 0 : (segment + 1) * segmentChunks;
+        const uint32_t end = segment + 1 == segments ? 176 : (segment + 2) * segmentChunks;
         FwdHWorkUnit unit{};
         unit.sequence.tokenBegin = begin * FWD_H_CHUNK;
         unit.sequence.length = (end - begin) * FWD_H_CHUNK;
@@ -202,7 +206,6 @@ __aicore__ inline bool RunFwdHCp(const FwdHKernelArgs &args)
         if (segment + 1 < segments) {
             FwdHCpPass<GateT, Policy, STATE_V_FIRST>(local, unit);
         }
-        AscendC::SyncAll<false>();
         local.tiling.useInitialState = true;
         local.initialState = mem.identity;
         local.finalState = mem.a + segment * FwdHCpMemory::HEADS_BYTES;
@@ -212,7 +215,8 @@ __aicore__ inline bool RunFwdHCp(const FwdHKernelArgs &args)
         if (segment > 0 && segment + 1 < segments) {
             FwdHCpPass<GateT, Policy, STATE_V_FIRST>(local, unit);
         }
-        AscendC::SyncAll<false>();
+        // Each block owns disjoint summary outputs. Copy B_0 while the middle
+        // segments finish A, then publish all summaries and S_1 together.
         if ASCEND_IS_AIV {
             if (core < 4) {
                 AscendC::TPipe pipe;
