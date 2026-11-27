@@ -65,6 +65,7 @@ struct ChunkFwdHTilingContext {
     // gated 复用 eligible（与 kernel 侧 FwdHGatedReusable 同条件）；eligible 时
     // blockDim 恒 aicCoreNum（gated 调度要求全核参与，收缩会致 flag 配对残缺）。
     bool gatedEligible = false;
+    bool cpEligible = false;
     // 链摊满 soc 门控：由 tiling.cpp 注入（DAV_2201 白名单，A5 恒 false）。
     bool spreadChainsAllowed = false;
 };
@@ -121,13 +122,26 @@ public:
                 ? static_cast<uint32_t>(physicalAicCores)
                 : static_cast<uint32_t>((totalHeadTasks + headsPerCore - 1) / headsPerCore);
         }
-        const int64_t activeAicCoreNum = static_cast<int64_t>(blockDim);
         constexpr int64_t chunkSize = CHUNK_FWD_H_CHUNK_SIZE;
         constexpr int64_t kHeadDim = CHUNK_FWD_H_K_DIM;
         constexpr int64_t vHeadDim = CHUNK_FWD_H_V_DIM;
 
         FillBalancedCoreBounds(tiling, blockDim, totalHeadTasks);
 
+        tiling.cpSegments = 0;
+        if (ctx_.cpEligible && !ctx_.hasCuSeqlens && batch == 1 &&
+            ctx_.seqlen == 11264 && ctx_.kNumHead == 4 && ctx_.vNumHead == 8 &&
+            ctx_.layout == GDN::FwdHLayout::BNSD && !ctx_.useInitialState && ctx_.storeFinalState) {
+            const uint32_t segments = ctx_.aicCoreNum / 4;
+            // Two segments only launch eight AICs and cannot shorten the scan.
+            if (segments >= 3) {
+                tiling.cpSegments = segments > 4 ? 4 : segments;
+                blockDim = static_cast<uint32_t>(tiling.cpSegments) * 4;
+                tiling.coreBoundCount = 0;
+            }
+        }
+
+        const int64_t activeAicCoreNum = static_cast<int64_t>(blockDim);
         size_t workspaceOffset = ctx_.libApiWorkSpaceSize;
         workspaceOffset += CHUNK_FWD_H_WORKSPACE_RSV_BYTE;
 
@@ -147,6 +161,13 @@ public:
         workspaceOffset += AlignUp(static_cast<size_t>(activeAicCoreNum * CHUNK_FWD_H_ROUND_HEAD_SLOTS *
                                                         kHeadDim * vHeadDim * sizeof(float)));
 
+        tiling.cpWorkspaceOffset = static_cast<int64_t>(AlignUp(workspaceOffset));
+        if (tiling.cpSegments > 1) {
+            // A, B, seeds; identity; two BF16 merge inputs; FP32 merge output; zero U.
+            workspaceOffset = static_cast<size_t>(tiling.cpWorkspaceOffset) +
+                (3 * static_cast<size_t>(tiling.cpSegments) + 3) * 8 * 128 * 128 * sizeof(float) +
+                64 * 128 * sizeof(uint16_t);
+        }
         workspaceOffset += CHUNK_FWD_H_WORKSPACE_RSV_BYTE;
         workspaceSize = workspaceOffset;
 

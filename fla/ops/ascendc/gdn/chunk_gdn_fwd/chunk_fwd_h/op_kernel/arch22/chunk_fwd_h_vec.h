@@ -100,6 +100,17 @@ public:
                 ProcessWorkUnit(unit, cursor < range.end);
             }
         }
+        DrainEvents();
+    }
+
+    __aicore__ inline void ProcessCp(const FwdHWorkUnit &unit)
+    {
+        ProcessWorkUnit(unit, false);
+        DrainEvents();
+    }
+
+    __aicore__ inline void DrainEvents()
+    {
         for (uint32_t slot = 0; slot < FWD_H_AIV_HEAD_SLOTS; ++slot) {
             for (uint32_t buf = 0; buf < TILE_BUFS; ++buf) {
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(IoFreeEvent(slot, buf));
@@ -394,7 +405,8 @@ private:
         AscendC::GlobalTensor<bfloat16_t> u;
         u.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.u));
         const uint32_t firstRows = TileRows(chunk.validTokens);
-        AscendC::DataCopy(io_[slot][0], u[UOffset(unit, chunk, head, 0)], firstRows * FWD_H_V);
+        AscendC::DataCopy(io_[slot][0], u[args_.tiling.cpZeroU ? 0 : UOffset(unit, chunk, head, 0)],
+                          firstRows * FWD_H_V);
         if constexpr (HAS_P) {
             const uint64_t pByteOffset = ScratchByteOffset(args_.tiling.vWorkspaceOffset,
                                                            head.roundHead,
@@ -437,7 +449,8 @@ private:
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(IoFreeEvent(slot, buf));
         AscendC::GlobalTensor<bfloat16_t> u;
         u.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.u));
-        AscendC::DataCopy(io_[slot][buf], u[UOffset(unit, chunk, head, row)], rows * FWD_H_V);
+        AscendC::DataCopy(io_[slot][buf], u[args_.tiling.cpZeroU ? 0 : UOffset(unit, chunk, head, row)],
+                          rows * FWD_H_V);
         if constexpr (HAS_P) {
             const uint64_t pByteOffset = ScratchByteOffset(args_.tiling.vWorkspaceOffset,
                                                            head.roundHead,
