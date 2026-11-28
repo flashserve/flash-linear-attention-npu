@@ -146,7 +146,8 @@ __aicore__ inline void FwdHCpPass(const FwdHKernelArgs &args,
         cube.ProcessCp(unit);
     }
     if ASCEND_IS_AIV {
-        ChunkFwdHVecArch22<GateT, Policy, STATE_V_FIRST, STORE_V_NEW, Policy::DENSE_T16> vec;
+        ChunkFwdHVecArch22<GateT, Policy, STATE_V_FIRST, STORE_V_NEW,
+                          Policy::DENSE_T16, Policy::DENSE_T16> vec;
         vec.Init(args);
         vec.ProcessCp(unit);
     }
