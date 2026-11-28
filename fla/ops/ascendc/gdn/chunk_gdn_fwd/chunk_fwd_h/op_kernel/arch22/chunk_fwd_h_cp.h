@@ -261,6 +261,30 @@ __aicore__ inline bool RunFwdHCp(const FwdHKernelArgs &args)
             }
             AscendC::SyncAll<false>();
         }
+        if (segments == 5) {
+            // Use the four idle replay AICs to give the longer tail one head per AIC.
+            const bool singleHead = core >= 12;
+            const uint32_t replaySegment = singleHead ? 4 : 1 + core / 4;
+            const uint32_t replayHvBegin = singleHead ? core - 12 : (core % 4) * 2;
+            const uint32_t replayBegin = (replaySegment + 1) * segmentChunks;
+            const uint32_t replayEnd = replaySegment + 1 == segments ? 176
+                : (replaySegment + 2) * segmentChunks;
+            unit.sequence.tokenBegin = replayBegin * FWD_H_CHUNK;
+            unit.sequence.length = (replayEnd - replayBegin) * FWD_H_CHUNK;
+            unit.sequence.chunkCount = replayEnd - replayBegin;
+            unit.headRound = FwdHBuildHeadRange<Policy::GATE_MODE>(
+                args.tiling, replayHvBegin, singleHead ? 1 : 2);
+            local = args;
+            local.h += static_cast<uint64_t>(replayBegin) * 8 * FWD_H_STATE_BF16_BYTES;
+            local.tiling.gatedEngine = 0;
+            local.tiling.cpZeroU = false;
+            local.tiling.useInitialState = true;
+            local.initialState = mem.seed + replaySegment * FwdHCpMemory::HEADS_BYTES;
+            local.finalState = replaySegment + 1 == segments ? args.finalState
+                : mem.b + replaySegment * FwdHCpMemory::HEADS_BYTES;
+            FwdHCpPass<GateT, Policy, STATE_V_FIRST>(local, unit);
+            return true;
+        }
         local.u = args.u;
         local.tiling.cpZeroU = false;
         local.tiling.useInitialState = segment != 0;
