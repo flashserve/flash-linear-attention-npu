@@ -478,19 +478,33 @@ private:
         if constexpr (STORE_V_NEW) {
             AscendC::Cast(cpU_, cpCalc_, AscendC::RoundMode::CAST_RINT, elements);
         }
-        for (uint32_t row = 0; row < chunk.validTokens; row += TILE_ROWS) {
-            const uint32_t rows = TileRows(chunk.validTokens - row);
-            const uint32_t offset = row * FWD_H_V;
-            uint32_t dstShape[2] = {rows, FWD_H_V};
-            uint32_t srcShape[2] = {rows, 1};
-            AscendC::Broadcast<float, 2, 1>(cast_[slot], gateFp32_[slot][row],
-                                            dstShape, srcShape, share_[slot]);
+        if (chunk.validTokens == FWD_H_CHUNK) {
+            static_assert(FWD_H_CHUNK == 64 && FWD_H_V == 128,
+                          "CP gate strides require a 64x128 token matrix");
+            // One 32B block per row; each Mul reuses it for eight data blocks.
+            AscendC::Brcb(cast_[slot], gateFp32_[slot], 8, {1, 8});
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Mul(cpCalc_[offset], cpCalc_[offset], cast_[slot], rows * FWD_H_V);
+            const AscendC::BinaryRepeatParams gateRepeat{1, 1, 0, 16, 16, 1};
+            AscendC::Mul(cpCalc_, cpCalc_, cast_[slot], uint64_t{64}, 64, gateRepeat);
+            AscendC::Mul(cpCalc_[64], cpCalc_[64], cast_[slot], uint64_t{64}, 64, gateRepeat);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Cast(cpRight_[offset], cpCalc_[offset], AscendC::RoundMode::CAST_RINT,
-                          rows * FWD_H_V);
+            AscendC::Cast(cpRight_, cpCalc_, AscendC::RoundMode::CAST_RINT, elements);
             AscendC::PipeBarrier<PIPE_V>();
+        } else {
+            for (uint32_t row = 0; row < chunk.validTokens; row += TILE_ROWS) {
+                const uint32_t rows = TileRows(chunk.validTokens - row);
+                const uint32_t offset = row * FWD_H_V;
+                uint32_t dstShape[2] = {rows, FWD_H_V};
+                uint32_t srcShape[2] = {rows, 1};
+                AscendC::Broadcast<float, 2, 1>(cast_[slot], gateFp32_[slot][row],
+                                                dstShape, srcShape, share_[slot]);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Mul(cpCalc_[offset], cpCalc_[offset], cast_[slot], rows * FWD_H_V);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Cast(cpRight_[offset], cpCalc_[offset], AscendC::RoundMode::CAST_RINT,
+                              rows * FWD_H_V);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
         }
 
         // H0 uses the now-dead P area, separate from v_new/right MTE3 sources.
