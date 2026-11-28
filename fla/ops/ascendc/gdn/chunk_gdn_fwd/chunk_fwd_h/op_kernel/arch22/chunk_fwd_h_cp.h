@@ -168,7 +168,6 @@ __aicore__ inline bool RunFwdHCp(const FwdHKernelArgs &args)
             core /= AscendC::GetSubBlockNum();
             subblock = AscendC::GetSubBlockIdx();
         }
-        const uint32_t segment = core / 4;
         const uint32_t hvBegin = (core % 4) * 2;
         const uint32_t hv = hvBegin + subblock;
         const uint32_t segments = args.tiling.cpSegments;
@@ -186,6 +185,11 @@ __aicore__ inline bool RunFwdHCp(const FwdHKernelArgs &args)
         // Segment zero needs one summary pass; middle segments need B and A.
         // Give the first segment twice as many chunks to balance the fused
         // summary phase. Keep rounding slack in the replay-only last segment.
+        // P5 gives the first summary eight AICs; init/prefix retain their head mapping.
+        const bool singleSummaryHead = segments == 5 && core < 8;
+        const uint32_t segment = segments == 5
+            ? (singleSummaryHead ? 0 : 1 + (core - 8) / 4) : core / 4;
+        const uint32_t summaryHvBegin = singleSummaryHead ? core : hvBegin;
         const uint32_t segmentChunks = 176 / (segments + 1);
         const uint32_t begin = segment == 0 ? 0 : (segment + 1) * segmentChunks;
         const uint32_t end = segment + 1 == segments ? 176 : (segment + 2) * segmentChunks;
@@ -194,7 +198,8 @@ __aicore__ inline bool RunFwdHCp(const FwdHKernelArgs &args)
         unit.sequence.length = (end - begin) * FWD_H_CHUNK;
         unit.sequence.chunkCount = end - begin;
         unit.sequence.totalChunks = 176;
-        unit.headRound = FwdHBuildHeadRange<Policy::GATE_MODE>(args.tiling, hvBegin, 2);
+        unit.headRound = FwdHBuildHeadRange<Policy::GATE_MODE>(
+            args.tiling, summaryHvBegin, singleSummaryHead ? 1 : 2);
         FwdHKernelArgs local = args;
         // Keep input strides at T=11264; only the local output H origin moves.
         local.h += static_cast<uint64_t>(begin) * 8 * FWD_H_STATE_BF16_BYTES;
