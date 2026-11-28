@@ -183,16 +183,19 @@ __aicore__ inline bool RunFwdHCp(const FwdHKernelArgs &args)
         AscendC::SyncAll<false>();
 
         // Segment zero needs one summary pass; middle segments need B and A.
-        // Give the first segment twice as many chunks to balance the fused
-        // summary phase. Keep rounding slack in the replay-only last segment.
+        // P5 shifts middle chunks into the faster CG1 replay-only tail.
         // P5 gives the first summary eight AICs; init/prefix retain their head mapping.
         const bool singleSummaryHead = segments == 5 && core < 8;
         const uint32_t segment = segments == 5
             ? (singleSummaryHead ? 0 : 1 + (core - 8) / 4) : core / 4;
         const uint32_t summaryHvBegin = singleSummaryHead ? core : hvBegin;
         const uint32_t segmentChunks = 176 / (segments + 1);
-        const uint32_t begin = segment == 0 ? 0 : (segment + 1) * segmentChunks;
-        const uint32_t end = segment + 1 == segments ? 176 : (segment + 2) * segmentChunks;
+        const uint32_t firstSegmentChunks = 2 * segmentChunks;
+        const uint32_t middleSegmentChunks = segments == 5 ? 27 : segmentChunks;
+        const uint32_t begin = segment == 0 ? 0
+            : firstSegmentChunks + (segment - 1) * middleSegmentChunks;
+        const uint32_t end = segment + 1 == segments ? 176
+            : firstSegmentChunks + segment * middleSegmentChunks;
         FwdHWorkUnit unit{};
         unit.sequence.tokenBegin = begin * FWD_H_CHUNK;
         unit.sequence.length = (end - begin) * FWD_H_CHUNK;
@@ -271,9 +274,9 @@ __aicore__ inline bool RunFwdHCp(const FwdHKernelArgs &args)
             const bool singleHead = core >= 12;
             const uint32_t replaySegment = singleHead ? 4 : 1 + core / 4;
             const uint32_t replayHvBegin = singleHead ? core - 12 : (core % 4) * 2;
-            const uint32_t replayBegin = (replaySegment + 1) * segmentChunks;
+            const uint32_t replayBegin = firstSegmentChunks + (replaySegment - 1) * middleSegmentChunks;
             const uint32_t replayEnd = replaySegment + 1 == segments ? 176
-                : (replaySegment + 2) * segmentChunks;
+                : firstSegmentChunks + replaySegment * middleSegmentChunks;
             unit.sequence.tokenBegin = replayBegin * FWD_H_CHUNK;
             unit.sequence.length = (replayEnd - replayBegin) * FWD_H_CHUNK;
             unit.sequence.chunkCount = replayEnd - replayBegin;
