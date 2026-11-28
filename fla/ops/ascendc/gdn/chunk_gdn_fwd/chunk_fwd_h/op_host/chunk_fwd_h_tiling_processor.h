@@ -135,7 +135,8 @@ public:
             const uint32_t segments = ctx_.aicCoreNum / 4;
             // Two segments only launch eight AICs and cannot shorten the scan.
             if (segments >= 3) {
-                tiling.cpSegments = segments > 4 ? 4 : segments;
+                // Five segments fill a 20-AIC device using the balanced CP schedule.
+                tiling.cpSegments = segments > 5 ? 5 : segments;
                 blockDim = static_cast<uint32_t>(tiling.cpSegments) * 4;
                 tiling.coreBoundCount = 0;
             }

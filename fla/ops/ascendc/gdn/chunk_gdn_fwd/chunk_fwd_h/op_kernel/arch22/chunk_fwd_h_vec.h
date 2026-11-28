@@ -17,9 +17,18 @@ namespace GDN {
 constexpr float FWD_H_ARCH22_LN2 = 0.69314718055994530942f;
 
 // A2 向量 API 间无硬件 RAW 追踪，S1/S3 计算路径的中间屏障为必要保护，勿剪除。
-template <typename GateT, typename CompilePolicy, bool STATE_V_FIRST>
+template <typename GateT, typename CompilePolicy, bool STATE_V_FIRST, bool STORE_V_NEW = true,
+          bool CP_BULK_S3 = false>
 class ChunkFwdHVecArch22 {
 public:
+    static_assert(STORE_V_NEW || (CompilePolicy::STORE_FINAL &&
+                      CompilePolicy::GATE_MODE == FwdHGateMode::SCALAR_G),
+                  "Summary-only output requires scalar gate and final state");
+    static_assert(!CP_BULK_S3 || (CompilePolicy::DENSE_T16 && CompilePolicy::STATE_FP32 &&
+                      CompilePolicy::STORE_FINAL && STATE_V_FIRST &&
+                      CompilePolicy::GATE_MODE == FwdHGateMode::SCALAR_G),
+                  "CP bulk state update requires T16 scalar gate and FP32 V-first state");
+
     __aicore__ inline void Init(const FwdHKernelArgs &args)
     {
         args_ = args;
@@ -216,6 +225,14 @@ private:
     {
         GetTPipePtr()->InitBuffer(ubBuf_, 192 * 1024);
         AscendC::LocalTensor<uint8_t> ub = ubBuf_.Get<uint8_t>();
+        if constexpr (CP_BULK_S3) {
+            static_assert(FP32_STATE1_BASE + FWD_H_STATE_FP32_BYTES == 192 * 1024 &&
+                              T16_RAW_BASE + FWD_H_STATE_BF16_BYTES <= T16_CAST_BASE,
+                          "CP bulk buffers must fit the idle state slot and S1 staging area");
+            // CP binds one head to localSlot 0; state slot 1 is available for D.
+            cpD_ = ub[FP32_STATE1_BASE].template ReinterpretCast<float>();
+            cpH_ = ub[T16_RAW_BASE].template ReinterpretCast<bfloat16_t>();
+        }
         if constexpr (CompilePolicy::DENSE_T16) {
             // T16 单 slot 大缓冲：本 AIV 绑定的 head 恒落 localSlot 0。
             static_assert(T16_RAW_BASE == 0 && T16_IO_BASE == 16 * 1024 &&
@@ -505,7 +522,9 @@ private:
         }
         AscendC::PipeBarrier<PIPE_V>();
 
-        AscendC::Cast(io_[slot][buf], CalcBuf(slot, buf), AscendC::RoundMode::CAST_RINT, elements);
+        if constexpr (STORE_V_NEW || CompilePolicy::GATE_MODE != FwdHGateMode::SCALAR_G) {
+            AscendC::Cast(io_[slot][buf], CalcBuf(slot, buf), AscendC::RoundMode::CAST_RINT, elements);
+        }
         if constexpr (WRITE_RIGHT) {
             if constexpr (CompilePolicy::GATE_MODE == FwdHGateMode::SCALAR_G) {
                 uint32_t dstShape[2] = {rows, FWD_H_V};
@@ -527,11 +546,13 @@ private:
             }
         }
 
-        AscendC::GlobalTensor<bfloat16_t> vNew;
-        vNew.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.vNew));
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(IoDoneEvent(slot, buf));
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(IoDoneEvent(slot, buf));
-        AscendC::DataCopy(vNew[UOffset(unit, chunk, head, row)], io_[slot][buf], elements);
+        if constexpr (STORE_V_NEW) {
+            AscendC::GlobalTensor<bfloat16_t> vNew;
+            vNew.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.vNew));
+            AscendC::DataCopy(vNew[UOffset(unit, chunk, head, row)], io_[slot][buf], elements);
+        }
         if constexpr (WRITE_RIGHT) {
             const uint64_t rightOffset = args_.tiling.vUpdateWorkspaceOffset / sizeof(bfloat16_t) +
                 FwdHCoreSlotOffset(coreIdx_, head.roundHead, FWD_H_CHUNK * FWD_H_V) +
@@ -864,14 +885,77 @@ private:
         }
     }
 
+    template <bool WRITE_H>
+    __aicore__ inline void ConsumeCpStage3Head(const FwdHWorkUnit &unit,
+                                               const FwdHChunkSpan &chunk,
+                                               const FwdHHeadBinding &head)
+    {
+        const uint32_t slot = head.localSlot;
+        // The full H buffer aliases both S1 io/right buffers. Drain both credits
+        // before reusing it, and keep D live until the single output copy ends.
+        for (uint32_t buf = 0; buf < TILE_BUFS; ++buf) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(IoFreeEvent(slot, buf));
+        }
+        const uint64_t dByteOffset = ScratchByteOffset(args_.tiling.hWorkspaceOffset,
+                                                       head.roundHead,
+                                                       FWD_H_STATE_FP32_BYTES);
+        AscendC::GlobalTensor<float> d;
+        d.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(args_.workspace + dByteOffset));
+        AscendC::DataCopy(cpD_, d, FWD_H_K * FWD_H_V);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(IoReadyEvent(slot, 0));
+        const float alphaValue = ReadScalar(alpha_[slot], 0, slot);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(IoReadyEvent(slot, 0));
+
+        constexpr uint32_t halfElements = FWD_H_K * FWD_H_V / 2;
+        for (uint32_t offset = 0; offset < FWD_H_K * FWD_H_V; offset += halfElements) {
+            AscendC::Adds(cpD_[offset], cpD_[offset], 0.0f, halfElements);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+        if (!(chunk.first && args_.tiling.useInitialState == 0)) {
+            for (uint32_t offset = 0; offset < FWD_H_K * FWD_H_V; offset += halfElements) {
+                AscendC::Axpy(cpD_[offset], stateFp32_[slot][offset], alphaValue, halfElements);
+            }
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+        for (uint32_t offset = 0; offset < FWD_H_K * FWD_H_V; offset += halfElements) {
+            AscendC::Adds(stateFp32_[slot][offset], cpD_[offset], 0.0f, halfElements);
+            if constexpr (WRITE_H) {
+                AscendC::Cast(cpH_[offset], cpD_[offset], AscendC::RoundMode::CAST_RINT,
+                              halfElements);
+            }
+        }
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(IoDoneEvent(slot, 0));
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(IoDoneEvent(slot, 0));
+        if constexpr (WRITE_H) {
+            AscendC::GlobalTensor<bfloat16_t> h;
+            h.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.h));
+            const FwdHChunkSpan next = FwdHBuildChunk(unit.sequence, chunk.chunk + 1);
+            AscendC::DataCopy(h[HOffset(unit, next, head)], cpH_, FWD_H_K * FWD_H_V);
+        } else {
+            AscendC::GlobalTensor<float> finalState;
+            finalState.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(args_.finalState));
+            const uint64_t finalOffset = FwdHStateOffset<STATE_V_FIRST>(
+                args_.tiling, unit.sequence.sequence, head.hv, 0, 0);
+            AscendC::DataCopy(finalState[finalOffset], stateFp32_[slot], FWD_H_K * FWD_H_V);
+        }
+        for (uint32_t buf = 0; buf < TILE_BUFS; ++buf) {
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(IoFreeEvent(slot, buf));
+        }
+    }
+
     __aicore__ inline void CompleteStage3Pair(const FwdHWorkUnit &unit,
                                               const FwdHChunkSpan &chunk,
                                               uint32_t pairSlot, bool writeH)
     {
         if (FwdHMode2PairHasHead(unit.headRound.activeHeadCount, pairSlot, aiv_)) {
             const FwdHHeadBinding &head = unit.headRound.heads[pairSlot * 2U + aiv_];
-            writeH ? ConsumeStage3Head<true>(unit, chunk, head)
-                   : ConsumeStage3Head<false>(unit, chunk, head);
+            if constexpr (CP_BULK_S3) {
+                writeH ? ConsumeCpStage3Head<true>(unit, chunk, head)
+                       : ConsumeCpStage3Head<false>(unit, chunk, head);
+            } else {
+                writeH ? ConsumeStage3Head<true>(unit, chunk, head)
+                       : ConsumeStage3Head<false>(unit, chunk, head);
+            }
         }
         AscendC::CrossCoreSetFlag<0x2, PIPE_V>(
             FwdHAivLocalFlag(FWD_H_D_FREE_FLAG, pairSlot));
@@ -894,9 +978,11 @@ private:
             }
             AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(
                 FwdHAivLocalFlag(FWD_H_D_READY_FLAG, pairSlot));
-            if (FwdHMode2PairHasHead(unit.headRound.activeHeadCount, pairSlot, aiv_)) {
-                const FwdHHeadBinding &head = unit.headRound.heads[pairSlot * 2U + aiv_];
-                PrefetchStage3Head(unit, chunk, head);
+            if constexpr (!CP_BULK_S3) {
+                if (FwdHMode2PairHasHead(unit.headRound.activeHeadCount, pairSlot, aiv_)) {
+                    const FwdHHeadBinding &head = unit.headRound.heads[pairSlot * 2U + aiv_];
+                    PrefetchStage3Head(unit, chunk, head);
+                }
             }
         }
         if (pairCount > 0) {
@@ -975,6 +1061,8 @@ private:
     AscendC::LocalTensor<uint8_t> share_[FWD_H_AIV_HEAD_SLOTS]{};
     AscendC::LocalTensor<bfloat16_t> stateBf16_[FWD_H_AIV_HEAD_SLOTS]{};
     AscendC::LocalTensor<float> stateFp32_[FWD_H_AIV_HEAD_SLOTS]{};
+    AscendC::LocalTensor<float> cpD_{};
+    AscendC::LocalTensor<bfloat16_t> cpH_{};
 };
 
 } // namespace GDN

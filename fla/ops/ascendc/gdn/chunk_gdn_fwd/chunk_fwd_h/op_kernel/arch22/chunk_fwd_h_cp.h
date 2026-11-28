@@ -135,7 +135,7 @@ private:
     AscendC::LocalTensor<bfloat16_t> bfX_, bfY_;
 };
 
-template <typename GateT, typename Policy, bool STATE_V_FIRST>
+template <typename GateT, typename Policy, bool STATE_V_FIRST, bool STORE_V_NEW = true>
 __aicore__ inline void FwdHCpPass(const FwdHKernelArgs &args,
                                   const FwdHWorkUnit &unit)
 {
@@ -146,7 +146,7 @@ __aicore__ inline void FwdHCpPass(const FwdHKernelArgs &args,
         cube.ProcessCp(unit);
     }
     if ASCEND_IS_AIV {
-        ChunkFwdHVecArch22<GateT, Policy, STATE_V_FIRST> vec;
+        ChunkFwdHVecArch22<GateT, Policy, STATE_V_FIRST, STORE_V_NEW, Policy::DENSE_T16> vec;
         vec.Init(args);
         vec.ProcessCp(unit);
     }
@@ -204,7 +204,12 @@ __aicore__ inline bool RunFwdHCp(const FwdHKernelArgs &args)
         local.tiling.useInitialState = false;
         local.finalState = mem.b + segment * FwdHCpMemory::HEADS_BYTES;
         if (segment + 1 < segments) {
-            FwdHCpPass<GateT, Policy, STATE_V_FIRST>(local, unit);
+            // Only segment zero keeps the B pass's public v_new.
+            if (segment == 0) {
+                FwdHCpPass<GateT, Policy, STATE_V_FIRST>(local, unit);
+            } else {
+                FwdHCpPass<GateT, Policy, STATE_V_FIRST, false>(local, unit);
+            }
         }
         local.tiling.useInitialState = true;
         local.initialState = mem.identity;
@@ -213,7 +218,7 @@ __aicore__ inline bool RunFwdHCp(const FwdHKernelArgs &args)
         local.tiling.cpZeroU = true;
         // A_0 is unnecessary because S_0 is zero.
         if (segment > 0 && segment + 1 < segments) {
-            FwdHCpPass<GateT, Policy, STATE_V_FIRST>(local, unit);
+            FwdHCpPass<GateT, Policy, STATE_V_FIRST, false>(local, unit);
         }
         // Each block owns disjoint summary outputs. Copy B_0 while the middle
         // segments finish A, then publish all summaries and S_1 together.
@@ -227,27 +232,27 @@ __aicore__ inline bool RunFwdHCp(const FwdHKernelArgs &args)
             }
         }
         AscendC::SyncAll<false>();
-        for (uint32_t p = 1; p + 1 < segments; ++p) {
-            if ASCEND_IS_AIV {
-                if (core < 4) {
-                    AscendC::TPipe pipe;
-                    FwdHCpVector vector;
-                    vector.Init();
-                    vector.Prepare(mem, p, hv);
-                }
+        if ASCEND_IS_AIV {
+            if (core < 4 && segments > 2) {
+                AscendC::TPipe pipe;
+                FwdHCpVector vector;
+                vector.Init();
+                vector.Prepare(mem, 1, hv);
             }
-            AscendC::SyncAll<false>();
+        }
+        AscendC::SyncAll<false>();
+        for (uint32_t p = 1; p + 1 < segments; ++p) {
             if ASCEND_IS_AIC {
-                if (core < 4) {
-                    for (uint32_t head = hvBegin; head < hvBegin + 2; ++head) {
-                        AscendC::TPipe pipe;
-                        ChunkFwdHCubeArch22<Policy, STATE_V_FIRST> cube;
-                        cube.Init(args);
-                        cube.MergeCp(mem.left + head * FwdHCpMemory::HEAD_BYTES / 2,
-                            mem.right + head * FwdHCpMemory::HEAD_BYTES / 2,
-                            mem.product + head * FwdHCpMemory::HEAD_BYTES);
-                        AscendC::PipeBarrier<PIPE_ALL>();
-                    }
+                // MergeCp uses global phase barriers, so head products can run
+                // on eight AICs independently of the scan's head-pair mapping.
+                if (core < 8) {
+                    AscendC::TPipe pipe;
+                    ChunkFwdHCubeArch22<Policy, STATE_V_FIRST> cube;
+                    cube.Init(args);
+                    cube.MergeCp(mem.left + core * FwdHCpMemory::HEAD_BYTES / 2,
+                        mem.right + core * FwdHCpMemory::HEAD_BYTES / 2,
+                        mem.product + core * FwdHCpMemory::HEAD_BYTES);
+                    AscendC::PipeBarrier<PIPE_ALL>();
                 }
             }
             AscendC::SyncAll<false>();
@@ -257,6 +262,11 @@ __aicore__ inline bool RunFwdHCp(const FwdHKernelArgs &args)
                     FwdHCpVector vector;
                     vector.Init();
                     vector.Add(mem, p, hv);
+                    // The same AIV owns seed[p+1,hv] and both next inputs;
+                    // its existing pipe fences suffice until Cube consumes them.
+                    if (p + 2 < segments) {
+                        vector.Prepare(mem, p + 1, hv);
+                    }
                 }
             }
             AscendC::SyncAll<false>();
