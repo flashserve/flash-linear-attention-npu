@@ -77,16 +77,13 @@ public:
         AscendC::PipeBarrier<PIPE_ALL>();
     }
 
-    __aicore__ inline void Copy(GM_ADDR source, GM_ADDR dest)
-    {
-        ReadFloat(source, x_);
-        WriteFloat(dest, x_);
-    }
-
+    template <bool SEED_RESIDENT = false>
     __aicore__ inline void Prepare(const FwdHCpMemory &mem, uint32_t segment, uint32_t hv)
     {
         const uint64_t head = hv * FwdHCpMemory::HEAD_BYTES;
-        ReadFloat(mem.seed + segment * FwdHCpMemory::HEADS_BYTES + head, x_);
+        if constexpr (!SEED_RESIDENT) {
+            ReadFloat(mem.seed + segment * FwdHCpMemory::HEADS_BYTES + head, x_);
+        }
         ReadFloat(mem.a + segment * FwdHCpMemory::HEADS_BYTES + head, y_);
         for (uint32_t offset = 0; offset < 128 * 128; offset += 8192) {
             AscendC::Cast(bfX_[offset], x_[offset], AscendC::RoundMode::CAST_RINT, 8192);
@@ -203,7 +200,9 @@ __aicore__ inline bool RunFwdHCp(const FwdHKernelArgs &args)
         local.h += static_cast<uint64_t>(begin) * 8 * FWD_H_STATE_BF16_BYTES;
         local.tiling.gatedEngine = 0;
         local.tiling.useInitialState = false;
-        local.finalState = mem.b + segment * FwdHCpMemory::HEADS_BYTES;
+        // B_0 is S_1; its only consumer reads seed[1], so write it there directly.
+        local.finalState = segment == 0 ? mem.seed + FwdHCpMemory::HEADS_BYTES
+            : mem.b + segment * FwdHCpMemory::HEADS_BYTES;
         if (segment + 1 < segments) {
             // Only segment zero keeps the B pass's public v_new.
             if (segment == 0) {
@@ -221,17 +220,7 @@ __aicore__ inline bool RunFwdHCp(const FwdHKernelArgs &args)
         if (segment > 0 && segment + 1 < segments) {
             FwdHCpPass<GateT, Policy, STATE_V_FIRST, false>(local, unit);
         }
-        // Each block owns disjoint summary outputs. Copy B_0 while the middle
-        // segments finish A, then publish all summaries and S_1 together.
-        if ASCEND_IS_AIV {
-            if (core < 4) {
-                AscendC::TPipe pipe;
-                FwdHCpVector vector;
-                vector.Init();
-                vector.Copy(mem.b + hv * FwdHCpMemory::HEAD_BYTES,
-                    mem.seed + FwdHCpMemory::HEADS_BYTES + hv * FwdHCpMemory::HEAD_BYTES);
-            }
-        }
+        // Each block owns disjoint summary outputs. Publish them and S_1 together.
         AscendC::SyncAll<false>();
         if ASCEND_IS_AIV {
             if (core < 4 && segments > 2) {
@@ -263,10 +252,10 @@ __aicore__ inline bool RunFwdHCp(const FwdHKernelArgs &args)
                     FwdHCpVector vector;
                     vector.Init();
                     vector.Add(mem, p, hv);
-                    // The same AIV owns seed[p+1,hv] and both next inputs;
-                    // its existing pipe fences suffice until Cube consumes them.
+                    // Add leaves seed[p+1,hv] in this object's x_ after its GM write.
+                    // Prepare can reuse it instead of reloading the same seed.
                     if (p + 2 < segments) {
-                        vector.Prepare(mem, p + 1, hv);
+                        vector.Prepare<true>(mem, p + 1, hv);
                     }
                 }
             }
