@@ -915,22 +915,31 @@ def flash_chunk_gated_delta_rule_fwd(
     return g.transpose(1, 2).contiguous(), o, A, final_state
 
 
+_COMPOSITE_BWD_FALLBACK_WARNED = False
+
+
 def _composite_bwd_supported(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     chunk_size: int,
+    initial_state: Optional[torch.Tensor],
 ) -> bool:
     """Whether the composite GDN backward accepts this input.
 
     It is narrower than the composite forward: the aclnn host requires BF16
-    q/k/v (and the saved A/d_o), K = V = 128 and chunk_size = 64. The forward
-    covers other shapes through its Phase 6 fallback, so a successful forward
-    does not imply a supported backward.
+    q/k/v (and the saved A/d_o), K = V = 128, chunk_size = 64 and a BF16
+    initial_state. The forward covers other shapes through its Phase 6
+    fallback and accepts an FP32 initial_state, so a successful forward does
+    not imply a supported backward.
     """
-    return chunk_size == 64 and all(
-        tensor.dtype == torch.bfloat16 and tensor.shape[-1] == 128
-        for tensor in (q, k, v)
+    return (
+        chunk_size == 64
+        and (initial_state is None or initial_state.dtype == torch.bfloat16)
+        and all(
+            tensor.dtype == torch.bfloat16 and tensor.shape[-1] == 128
+            for tensor in (q, k, v)
+        )
     )
 
 
@@ -954,21 +963,37 @@ def flash_chunk_gated_delta_rule_bwd(
 ):
     """Gradients for the GDN chunked forward.
 
-    With ``use_composite_core`` and a supported input (BF16, K = V = 128,
-    chunk_size = 64) the whole backward runs as one
-    ``aclnnChunkGatedDeltaRuleBwd`` call; other dtypes and shapes (FP16,
-    chunk_size = 128, V = 256) keep the stage-wise chain below. It consumes
-    the forward's saved ``g`` (cumsum, sequence-major), ``A`` and ``beta``,
-    plus ``d_o`` in sequence-major layout, and returns ``dh0`` (and the
-    ``dht`` contribution) instead of dropping the state gradients.
-    ``--legacy-unfused-core`` selects the older chain of stage-wise operators
-    below.
+    With ``use_composite_core`` and a supported input (BF16 q/k/v and
+    initial_state, K = V = 128, chunk_size = 64) the whole backward runs as
+    one ``aclnnChunkGatedDeltaRuleBwd`` call; other dtypes and shapes (FP16,
+    FP32 initial_state, chunk_size = 128, V = 256) keep the stage-wise chain
+    below. It consumes the forward's saved ``g`` (cumsum, sequence-major),
+    ``A`` and ``beta``, plus ``d_o`` in sequence-major layout, and returns
+    ``dh0`` (and the ``dht`` contribution) instead of dropping the state
+    gradients. ``--legacy-unfused-core`` selects the older chain of
+    stage-wise operators below.
     """
-    # The composite backward is narrower than the composite forward: BF16,
-    # K = V = 128 and chunk_size = 64 only. The forward falls back to Phase 6
-    # for the other shapes (FP16, chunk 128, V 256), so those inputs keep the
-    # stage-wise chain here instead of failing in GetWorkspaceSize.
-    if use_composite_core and _composite_bwd_supported(q, k, v, chunk_size):
+    # The composite backward is narrower than the composite forward: BF16
+    # q/k/v and initial_state, K = V = 128, chunk_size = 64. The forward
+    # covers the other shapes (and an FP32 initial_state) through its Phase 6
+    # path, so an unsupported input keeps the stage-wise chain here instead of
+    # failing in GetWorkspaceSize.
+    supported = _composite_bwd_supported(q, k, v, chunk_size, initial_state)
+    if use_composite_core and not supported:
+        global _COMPOSITE_BWD_FALLBACK_WARNED
+        if not _COMPOSITE_BWD_FALLBACK_WARNED:
+            _COMPOSITE_BWD_FALLBACK_WARNED = True
+            warnings.warn(
+                "use_composite_core=True, but the composite GDN backward does "
+                f"not accept q/k/v={q.dtype}/{k.dtype}/{v.dtype}, "
+                f"K/V={q.shape[-1]}/{v.shape[-1]}, chunk_size={chunk_size}, "
+                "initial_state="
+                f"{None if initial_state is None else initial_state.dtype}; "
+                "falling back to the stage-wise chain, which does not "
+                "return the dh0/dht state gradients.",
+                stacklevel=2,
+            )
+    if use_composite_core and supported:
         # The composite backward consumes exactly what the chunked forward
         # saved: g_cumsum in sequence-major [B,T,Hv], A as [B,Hv,T,chunk_size]
         # and d_o in sequence-major [B,T,Hv,V]. Unlike the legacy chain below,
@@ -981,6 +1006,11 @@ def flash_chunk_gated_delta_rule_bwd(
                 "the composite GDN backward expects the chunked forward's A "
                 f"in [B,Hv,T,chunk_size]={expected_a}, got {got_a}."
             )
+        # dht is an upstream gradient, so a non-BF16 dtype (the forward
+        # returns an FP32 final state when initial_state is absent) is cast
+        # to the main dtype instead of dropping its contribution.
+        if dht is not None:
+            dht = dht.to(q.dtype)
         dq, dk, dv, db, dg, dh0, _, _ = ascendc_chunk_gated_delta_rule_bwd(
             q,
             k,
@@ -1267,9 +1297,10 @@ def flash_gated_delta_rule(
         final_state: [N, H, K, V] when output_final_state=True, else None
 
     use_composite_core=True runs the fused forward and backward aclnn
-    operators (the backward only accepts BF16 with K = V = 128 and
-    chunk_size = 64, so other inputs keep the stage-wise backward); False
-    keeps the legacy stage-wise Python chain in both directions.
+    operators (the backward only accepts BF16 q/k/v and initial_state with
+    K = V = 128 and chunk_size = 64, so other inputs keep the stage-wise
+    backward); False keeps the legacy stage-wise Python chain in both
+    directions.
     """
     if q.dtype != k.dtype or k.dtype != v.dtype:
         raise ValueError(
@@ -1798,6 +1829,7 @@ def _run_npu_accuracy_candidate(
     cu_seqlens: Optional[torch.LongTensor],
     chunk_size: int,
     tensors: list[str],
+    use_composite_core: bool = True,
 ) -> dict[str, torch.Tensor]:
     q = inputs["q"].to(device).contiguous().requires_grad_("dq" in tensors)
     k = inputs["k"].to(device).contiguous().requires_grad_("dk" in tensors)
@@ -1825,6 +1857,7 @@ def _run_npu_accuracy_candidate(
         use_qk_l2norm_in_kernel=qk_l2norm,
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
+        use_composite_core=use_composite_core,
     )
     torch.npu.synchronize()
     result = {"o": o.detach().cpu()}
@@ -1947,6 +1980,7 @@ def _run_accuracy_check(
         cu_seqlens=cu_seqlens,
         chunk_size=args.chunk_size,
         tensors=tensors,
+        use_composite_core=args.use_composite_core,
     )
 
     ok = True
