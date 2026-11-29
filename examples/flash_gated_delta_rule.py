@@ -915,6 +915,25 @@ def flash_chunk_gated_delta_rule_fwd(
     return g.transpose(1, 2).contiguous(), o, A, final_state
 
 
+def _composite_bwd_supported(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    chunk_size: int,
+) -> bool:
+    """Whether the composite GDN backward accepts this input.
+
+    It is narrower than the composite forward: the aclnn host requires BF16
+    q/k/v (and the saved A/d_o), K = V = 128 and chunk_size = 64. The forward
+    covers other shapes through its Phase 6 fallback, so a successful forward
+    does not imply a supported backward.
+    """
+    return chunk_size == 64 and all(
+        tensor.dtype == torch.bfloat16 and tensor.shape[-1] == 128
+        for tensor in (q, k, v)
+    )
+
+
 def flash_chunk_gated_delta_rule_bwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -935,18 +954,21 @@ def flash_chunk_gated_delta_rule_bwd(
 ):
     """Gradients for the GDN chunked forward.
 
-    With ``use_composite_core`` and BF16 inputs the whole backward runs as one
-    ``aclnnChunkGatedDeltaRuleBwd`` call; FP16 falls back to the stage-wise
-    chain below because the composite backward is BF16-only. It consumes the forward's
-    saved ``g`` (cumsum, sequence-major), ``A`` and ``beta``, plus ``d_o`` in
-    sequence-major layout, and returns ``dh0`` (and the ``dht`` contribution)
-    instead of dropping the state gradients. ``--legacy-unfused-core`` selects
-    the older chain of stage-wise operators below.
+    With ``use_composite_core`` and a supported input (BF16, K = V = 128,
+    chunk_size = 64) the whole backward runs as one
+    ``aclnnChunkGatedDeltaRuleBwd`` call; other dtypes and shapes (FP16,
+    chunk_size = 128, V = 256) keep the stage-wise chain below. It consumes
+    the forward's saved ``g`` (cumsum, sequence-major), ``A`` and ``beta``,
+    plus ``d_o`` in sequence-major layout, and returns ``dh0`` (and the
+    ``dht`` contribution) instead of dropping the state gradients.
+    ``--legacy-unfused-core`` selects the older chain of stage-wise operators
+    below.
     """
-    # The composite backward currently accepts BF16 q/k/v/A/d_o only.  FP16
-    # (covered by the accuracy cases) keeps the stage-wise chain; the forward
-    # may stay composite because both forwards save the same g/A layouts.
-    if use_composite_core and q.dtype == torch.bfloat16:
+    # The composite backward is narrower than the composite forward: BF16,
+    # K = V = 128 and chunk_size = 64 only. The forward falls back to Phase 6
+    # for the other shapes (FP16, chunk 128, V 256), so those inputs keep the
+    # stage-wise chain here instead of failing in GetWorkspaceSize.
+    if use_composite_core and _composite_bwd_supported(q, k, v, chunk_size):
         # The composite backward consumes exactly what the chunked forward
         # saved: g_cumsum in sequence-major [B,T,Hv], A as [B,Hv,T,chunk_size]
         # and d_o in sequence-major [B,T,Hv,V]. Unlike the legacy chain below,
@@ -1245,9 +1267,9 @@ def flash_gated_delta_rule(
         final_state: [N, H, K, V] when output_final_state=True, else None
 
     use_composite_core=True runs the fused forward and backward aclnn
-    operators (the backward is BF16-only, so FP16 keeps the stage-wise
-    backward); False keeps the legacy stage-wise Python chain in both
-    directions.
+    operators (the backward only accepts BF16 with K = V = 128 and
+    chunk_size = 64, so other inputs keep the stage-wise backward); False
+    keeps the legacy stage-wise Python chain in both directions.
     """
     if q.dtype != k.dtype or k.dtype != v.dtype:
         raise ValueError(
