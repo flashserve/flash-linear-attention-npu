@@ -935,29 +935,29 @@ def flash_chunk_gated_delta_rule_bwd(
 ):
     """Gradients for the GDN chunked forward.
 
-    With ``use_composite_core`` the whole backward runs as one
-    ``aclnnChunkGatedDeltaRuleBwd`` call. It consumes the composite forward's
+    With ``use_composite_core`` and BF16 inputs the whole backward runs as one
+    ``aclnnChunkGatedDeltaRuleBwd`` call; FP16 falls back to the stage-wise
+    chain below because the composite backward is BF16-only. It consumes the forward's
     saved ``g`` (cumsum, sequence-major), ``A`` and ``beta``, plus ``d_o`` in
     sequence-major layout, and returns ``dh0`` (and the ``dht`` contribution)
     instead of dropping the state gradients. ``--legacy-unfused-core`` selects
     the older chain of stage-wise operators below.
     """
-    if use_composite_core:
-        # The composite backward consumes exactly what the composite forward
+    # The composite backward currently accepts BF16 q/k/v/A/d_o only.  FP16
+    # (covered by the accuracy cases) keeps the stage-wise chain; the forward
+    # may stay composite because both forwards save the same g/A layouts.
+    if use_composite_core and q.dtype == torch.bfloat16:
+        # The composite backward consumes exactly what the chunked forward
         # saved: g_cumsum in sequence-major [B,T,Hv], A as [B,Hv,T,chunk_size]
         # and d_o in sequence-major [B,T,Hv,V]. Unlike the legacy chain below,
         # no layout transposes are needed, and dht / initial_state thread
-        # through to dh0 instead of being replaced with None.  The legacy
-        # forward saves A as [B,T,Hv,chunk_size], so mixing the two forwards
-        # and backwards would silently feed a transposed A to the kernel.
+        # through to dh0 instead of being replaced with None.
         expected_a = (q.shape[0], v.shape[1], q.shape[2], chunk_size)
         got_a = None if A is None else tuple(A.shape)
         if got_a != expected_a:
             raise ValueError(
-                "the composite GDN backward expects A from the composite "
-                f"forward in [B,Hv,T,chunk_size]={expected_a}, got {got_a}; "
-                "the legacy forward saves [B,T,Hv,chunk_size] and must be "
-                "paired with use_composite_core=False."
+                "the composite GDN backward expects the chunked forward's A "
+                f"in [B,Hv,T,chunk_size]={expected_a}, got {got_a}."
             )
         dq, dk, dv, db, dg, dh0, _, _ = ascendc_chunk_gated_delta_rule_bwd(
             q,
@@ -1245,7 +1245,8 @@ def flash_gated_delta_rule(
         final_state: [N, H, K, V] when output_final_state=True, else None
 
     use_composite_core=True runs the fused forward and backward aclnn
-    operators; False keeps the legacy stage-wise Python chain in both
+    operators (the backward is BF16-only, so FP16 keeps the stage-wise
+    backward); False keeps the legacy stage-wise Python chain in both
     directions.
     """
     if q.dtype != k.dtype or k.dtype != v.dtype:
