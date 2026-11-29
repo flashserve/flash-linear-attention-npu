@@ -124,7 +124,6 @@ public:
         stateVFirst_ = tilingData.stateVFirst;
         allowNegEigval_ = tilingData.allowNegEigval;
         seqNum_ = tilingData.seqNum & 0x0fffffffu;
-        splitSequence_ = tilingData.splitSequence != 0U;
         uint32_t aicIdx = GetBlockIdx();
         if ASCEND_IS_AIV {
             const uint32_t subNum = GetSubBlockNum();
@@ -1260,25 +1259,15 @@ private:
 
     __aicore__ inline VarlenTask FirstVarlenTask() const
     {
-        if (splitSequence_) {
-            return {blockIdx_ % valueHeadNum_, blockIdx_ / valueHeadNum_};
-        }
-        return {blockIdx_, 0};
+        return {blockIdx_ % valueHeadNum_, blockIdx_ / valueHeadNum_};
     }
 
     __aicore__ inline VarlenTask NextVarlenTask(VarlenTask task) const
     {
+        // Advance the flattened (sequence, value-head) index by the grid size.
         const uint64_t nextHead = static_cast<uint64_t>(task.head) + aicNum_;
-        if (splitSequence_) {
-            // Advance the flattened (sequence, value-head) index by the grid size.
-            return {static_cast<uint32_t>(nextHead % valueHeadNum_),
-                    task.seq + static_cast<uint32_t>(nextHead / valueHeadNum_)};
-        }
-        if (task.seq + 1U < seqNum_) {
-            return {task.head, task.seq + 1U};
-        }
-        return nextHead < totalHeads_ ? VarlenTask{static_cast<uint32_t>(nextHead), 0}
-                                      : VarlenTask{0, seqNum_};
+        return {static_cast<uint32_t>(nextHead % valueHeadNum_),
+                task.seq + static_cast<uint32_t>(nextHead / valueHeadNum_)};
     }
 
     // One packed sequence. Token 0 of the sequence is cu[seq], not a global multiple of 32.
@@ -1306,9 +1295,7 @@ private:
 
     __aicore__ inline void BindVarlenTask(VarlenTask task)
     {
-        if (splitSequence_ || task.seq == 0U) {
-            GetCurIdx(task.head);
-        }
+        GetCurIdx(task.head);
         BindSequence(task.seq);
     }
 
@@ -1724,7 +1711,6 @@ private:
     uint32_t nzArmed_ = 0;
     float scale_ = 0.f;
     bool hasWork_ = false;
-    bool splitSequence_ = false;
 };
 
 }  // namespace GdnFwd32
