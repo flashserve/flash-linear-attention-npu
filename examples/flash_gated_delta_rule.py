@@ -31,6 +31,7 @@ from fla_npu.ops.ascendc import (
     chunk_bwd_dv_local as ascendc_chunk_bwd_dv_local,
     chunk_fwd_o as ascendc_chunk_fwd_o,
     chunk_gated_delta_rule_fwd as ascendc_chunk_gated_delta_rule_fwd,
+    chunk_gated_delta_rule_bwd as ascendc_chunk_gated_delta_rule_bwd,
     chunk_gated_delta_rule_bwd_dhu as ascendc_chunk_gated_delta_rule_bwd_dhu,
     chunk_gated_delta_rule_fwd_h as ascendc_chunk_gated_delta_rule_fwd_h,
     chunk_local_cumsum as ascendc_chunk_local_cumsum,
@@ -930,7 +931,58 @@ def flash_chunk_gated_delta_rule_bwd(
     chunk_indices: Optional[Dict[str, Optional[torch.LongTensor]]] = None,
     chunk_indices_list: Optional[Dict[str, Optional[list[int]]]] = None,
     chunk_size: int = 64,
+    use_composite_core: bool = True,
 ):
+    """Gradients for the GDN chunked forward.
+
+    With ``use_composite_core`` the whole backward runs as one
+    ``aclnnChunkGatedDeltaRuleBwd`` call. It consumes the composite forward's
+    saved ``g`` (cumsum, sequence-major), ``A`` and ``beta``, plus ``d_o`` in
+    sequence-major layout, and returns ``dh0`` (and the ``dht`` contribution)
+    instead of dropping the state gradients. ``--legacy-unfused-core`` selects
+    the older chain of stage-wise operators below.
+    """
+    if use_composite_core:
+        # The composite backward consumes exactly what the composite forward
+        # saved: g_cumsum in sequence-major [B,T,Hv], A as [B,Hv,T,chunk_size]
+        # and d_o in sequence-major [B,T,Hv,V]. Unlike the legacy chain below,
+        # no layout transposes are needed, and dht / initial_state thread
+        # through to dh0 instead of being replaced with None.  The legacy
+        # forward saves A as [B,T,Hv,chunk_size], so mixing the two forwards
+        # and backwards would silently feed a transposed A to the kernel.
+        expected_a = (q.shape[0], v.shape[1], q.shape[2], chunk_size)
+        got_a = None if A is None else tuple(A.shape)
+        if got_a != expected_a:
+            raise ValueError(
+                "the composite GDN backward expects A from the composite "
+                f"forward in [B,Hv,T,chunk_size]={expected_a}, got {got_a}; "
+                "the legacy forward saves [B,T,Hv,chunk_size] and must be "
+                "paired with use_composite_core=False."
+            )
+        dq, dk, dv, db, dg, dh0, _, _ = ascendc_chunk_gated_delta_rule_bwd(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            A,
+            do,
+            scale,
+            chunk_size=chunk_size,
+            cu_seqlens=cu_seqlens_list,
+            chunk_indices=_chunk_list(chunk_indices_list, chunk_size),
+            initial_state=initial_state,
+            dht=dht,
+            use_exp2=False,
+            layout="BNSD",
+        )
+        # Unlike the legacy chain, the composite backward already folds the
+        # reverse chunk-local cumsum into d_g: it returns the gradient with
+        # respect to the caller's raw `g`, which is what autograd needs.
+        if dg.dtype != torch.float32:
+            dg = dg.float()
+        return dq, dk, dv, db, dg, dh0
+
     g = g.transpose(1, 2).contiguous()
     beta = beta.transpose(1, 2).contiguous().float()
 
@@ -1112,6 +1164,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         ctx.cu_seqlens_list = cu_seqlens_list
         ctx.chunk_indices = chunk_indices
         ctx.chunk_indices_list = chunk_indices_list
+        ctx.use_composite_core = use_composite_core
         return o.to(q.dtype), final_state
 
     @staticmethod
@@ -1135,6 +1188,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             chunk_indices=ctx.chunk_indices,
             chunk_indices_list=ctx.chunk_indices_list,
             chunk_size=ctx.chunk_size,
+            use_composite_core=ctx.use_composite_core,
         )
         if ctx.use_qk_l2norm_in_kernel:
             dq = l2norm_bwd(q, ctx.q_rstd, dq)
@@ -1189,6 +1243,10 @@ def flash_gated_delta_rule(
     It returns:
         o: [B, T, H, V]
         final_state: [N, H, K, V] when output_final_state=True, else None
+
+    use_composite_core=True runs the fused forward and backward aclnn
+    operators; False keeps the legacy stage-wise Python chain in both
+    directions.
     """
     if q.dtype != k.dtype or k.dtype != v.dtype:
         raise ValueError(
@@ -1929,7 +1987,8 @@ def _main():
         dest="use_composite_core",
         action="store_false",
         default=True,
-        help="Use the legacy unfused Python path instead of aclnnChunkGatedDeltaRuleFwd.",
+        help="Use the legacy unfused Python path instead of the fused "
+        "aclnnChunkGatedDeltaRuleFwd / aclnnChunkGatedDeltaRuleBwd.",
     )
     parser.add_argument("--conv-kernel", type=int, default=4, help="depthwise causal conv kernel size")
     parser.add_argument("--accuracy-check", action="store_true")
