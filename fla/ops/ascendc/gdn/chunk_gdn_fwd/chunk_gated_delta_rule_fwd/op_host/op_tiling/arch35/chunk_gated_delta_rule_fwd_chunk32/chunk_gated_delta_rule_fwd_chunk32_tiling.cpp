@@ -32,7 +32,6 @@ constexpr size_t OUTPUT_Q_HAT = 4;
 constexpr size_t ATTR_CHUNK_SIZE = 1;
 constexpr size_t ATTR_OUTPUT_G_CUMSUM = 3;
 constexpr size_t ATTR_SCALE = 2;
-constexpr size_t ATTR_QKV_LAYOUT = 5;
 constexpr size_t ATTR_STATE_V_FIRST = 7;
 constexpr size_t ATTR_ALLOW_NEG_EIGVAL = 8;
 constexpr size_t ATTR_IS_OUT_L2NORM = 9;
@@ -301,10 +300,9 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
     tiling->stateVFirst = stateVFirst != nullptr && *stateVFirst ? 1U : 0U;
     const bool *allowNeg = context->GetAttrs()->GetAttrPointer<bool>(ATTR_ALLOW_NEG_EIGVAL);
     tiling->allowNegEigval = allowNeg != nullptr && *allowNeg ? 1U : 0U;
-    const int64_t *qkvLayout = context->GetAttrs()->GetAttrPointer<int64_t>(ATTR_QKV_LAYOUT);
-    const bool splitSequence = hasCu && qkvLayout != nullptr && *qkvLayout == CHUNK32_QKV_LAYOUT_NTD;
-    tiling->splitSequence = splitSequence ? 1U : 0U;
-    const uint64_t taskCount = splitSequence ? static_cast<uint64_t>(stateBatch) * headTasks : headTasks;
+    // stateBatch is the physical batch for fixed length and the logical sequence
+    // count for packed input. All layouts use one task per sequence and value head.
+    const uint64_t taskCount = static_cast<uint64_t>(stateBatch) * static_cast<uint64_t>(valueHeads);
 
     uint32_t aicNum = 1;
     uint64_t workspaceBytes = DEFAULT_WORKSPACE_BYTES;
