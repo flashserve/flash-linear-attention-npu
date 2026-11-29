@@ -4,6 +4,7 @@
 #include "aclnn_chunk_kda_bwd_v2.h"
 #ifdef KDA_BWD_OPTIMIZED_A5
 #include "../../../chunk_kda_bwd_prepare/op_host/op_api/chunk_kda_bwd_prepare.h"
+#include "../../../chunk_kda_bwd_fused/op_host/op_api/chunk_kda_bwd_fused.h"
 #include "../../../chunk_kda_bwd_finalize/op_host/op_api/chunk_kda_bwd_finalize.h"
 #include "../../../chunk_kda_bwd_recompute/op_host/op_api/chunk_kda_bwd_recompute.h"
 #include "../../../../gdn/chunk_gdn_fwd/chunk_fwd_h/op_host/op_api/chunk_fwd_h.h"
@@ -168,8 +169,8 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
             return ACLNN_ERR_PARAM_NULLPTR;
         }
     }
-    if (!(chunkSize == 64 && safeGate && useExp2 && !stateVFirst)) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "K", "invalid", "A5 V2 requires C=64, safe_gate=true, use_exp2=true and K-first state.");
+    if (!((chunkSize == 32 || chunkSize == 64) && safeGate && useExp2 && !stateVFirst)) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "K", "invalid", "A5 V2 requires C=32/64, safe_gate=true, use_exp2=true and K-first state.");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (initialStateOptional != nullptr || dhtOptional != nullptr || dh0OutOptional != nullptr) {
@@ -263,7 +264,7 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
     }
     const auto token = packed ? MakeShape({H,T,128}) : MakeShape({B,H,T,128});
     const auto scalar = packed ? MakeShape({H,T}) : MakeShape({B,H,T});
-    const auto matrix = packed ? MakeShape({H,T,64}) : MakeShape({B,H,T,64});
+    const auto matrix = packed ? MakeShape({H,T,chunkSize}) : MakeShape({B,H,T,chunkSize});
     const auto externalToken = inputTokenMajor ?
         (packed ? MakeShape({T,H,128}) : MakeShape({B,T,H,128})) : token;
     const auto outputToken = inputTokenMajor ?
@@ -365,7 +366,7 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
             "dbias must be contiguous FP32 with H*K elements and requires dt_bias");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    int64_t nc = (T + 63) / 64;
+    int64_t nc = (T + chunkSize - 1) / chunkSize;
     if (variable) {
         const auto *cu = cuSeqlensOptional;
         const auto *indices = chunkIndicesOptional;
@@ -381,7 +382,7 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "cu_seqlens", "invalid", "sequence boundaries are invalid");
         return ACLNN_ERR_PARAM_INVALID;
     }
-            for (int64_t c = 0; c < (end - begin + 63) / 64; ++c, ++nc) {
+            for (int64_t c = 0; c < (end - begin + chunkSize - 1) / chunkSize; ++c, ++nc) {
                 if (!(static_cast<size_t>(2*nc+1) < indices->Size() &&
                       (*indices)[2*nc] == static_cast<int64_t>(seq) && (*indices)[2*nc+1] == c)) {
                     OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
@@ -432,6 +433,19 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
                     (wOptional != nullptr ? "w=present" : "w=absent") + "," +
                     (hOptional != nullptr ? "h=present" : "h=absent"),
                 "recompute requires the six saved caches to be absent");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+    }
+    if (chunkSize == 32) {
+        const bool supportedFused = disableRecompute && !variable && !packed &&
+            layout && std::strcmp(layout, "BNSD") == 0 && B == 1 && T % 64 == 0 &&
+            qRstdOptional == nullptr && kRstdOptional == nullptr &&
+            rawGOptional && rawGOptional->GetDataType() == DataType::DT_BF16 &&
+            beta->GetDataType() == DataType::DT_BF16 && lowerBound == -5.0;
+        if (!supportedFused) {
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+                OP_NAME, "chunk32", "unsupported",
+                "fused chunk32 requires saved-cache BNSD B=1, T%64=0, BF16 raw_g/beta, no varlen/rstd and lower_bound=-5");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
@@ -514,6 +528,52 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
             OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: forward[0] && forward[1] failed", __func__);
             return ACLNN_ERR_INNER_NULLPTR;
         }
+    }
+    if (chunkSize == 32) {
+        const auto *dOHead = SwapHeadToken(dO, packed, ex);
+        const auto *rawGHead = SwapHeadToken(rawGOptional, packed, ex);
+        const auto *hFused = l0op::Reshape(h, MakeShape({nc,H,128,128}), ex);
+        const auto *dgHead = alloc(token, DataType::DT_BF16);
+        const auto *dbHead = alloc(scalar, DataType::DT_BF16);
+        auto zeroTensor = [&](const op::Shape &shape, size_t count) -> const aclTensor * {
+            const std::vector<int8_t> zeros(count, 0);
+            const auto *flat = ex->ConvertToTensor(zeros.data(), zeros.size(), DataType::DT_INT8);
+            const auto *fp32 = flat ? l0op::Cast(flat, DataType::DT_FLOAT, ex) : nullptr;
+            return fp32 ? l0op::Reshape(fp32, shape, ex) : nullptr;
+        };
+        // store_gate uses GM atomic-add for dA/dBias. Unlike the standalone
+        // runner's ZeroBuffer, ACL outputs are not implicitly zero initialized.
+        // Cast materializes the zero tensors in workspace; ViewCopy cannot target it.
+        const auto *dA = zeroTensor(MakeShape({H}), static_cast<size_t>(H));
+        const auto *dBias = zeroTensor(MakeShape({H,128}), static_cast<size_t>(H * 128));
+        if (!(dOHead && rawGHead && hFused && dgHead && dbHead && dA && dBias)) {
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "failed to allocate fused chunk32 tensors");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+        const auto fused = l0op::ChunkKdaBwdFused(
+            q, k, v, betaHead, gk, aqk, akk, w, qg, kg, vNew, hFused,
+            dOHead, rawGHead, aLog, dtBias, scale, chunkSize, lowerBound,
+            dqOut, dkOut, dvOut, dbHead, dgHead, dA, dBias, ex, layout);
+        for (const auto *value : fused) {
+            if (!(value)) {
+                OP_LOGE_WITHOUT_REPORT(OP_NAME, "ChunkKdaBwdFused launch failed");
+                return ACLNN_ERR_INNER_NULLPTR;
+            }
+        }
+        const auto *dgOutHead = SwapHeadToken(dgHead, packed, ex);
+        const auto *dbOutHead = SwapHeadToken(dbHead, packed, ex);
+        if (!CopyGradient(dgOutHead, dgOut, ex) || !CopyGradient(dbOutHead, dbOut, ex)) {
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "failed to adapt fused chunk32 dg/db outputs");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+        if (!(!dAOutOptional || CopyGradient(dA, dAOutOptional, ex)) ||
+            !(!dBiasOutOptional || CopyGradient(dBias, dBiasOutOptional, ex))) {
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "failed to adapt fused chunk32 dA/dBias outputs");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+        *workspaceSize = uniqueExecutor->GetWorkspaceSize();
+        uniqueExecutor.ReleaseTo(executor);
+        return ACLNN_SUCCESS;
     }
     const auto *dAqk = alloc(matrix, DataType::DT_FLOAT);
     const auto *dvLocal = alloc(token, DataType::DT_BF16);

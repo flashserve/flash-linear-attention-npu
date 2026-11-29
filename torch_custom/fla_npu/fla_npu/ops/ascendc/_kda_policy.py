@@ -84,7 +84,7 @@ def _prepare_kda_bwd_optimized(args):
     import torch
 
     _validate_kda_bwd_a5_options(args)
-    a = _prepare_kda_bwd_arch22(args)
+    a = _prepare_kda_bwd_arch22(args, allow_chunk32=True)
     q = a["q"]
     index = q.device.index if q.device.index is not None else torch.npu.current_device()
     if q.device.type != "npu" or "Ascend950" not in torch.npu.get_device_name(index):
@@ -130,7 +130,7 @@ def _validate_kda_bwd_a5_options(args):
         raise ValueError("A5 beta sigmoid backward is reserved: beta_eff=None and both flags False required")
 
 
-def _prepare_kda_bwd_arch22(args):
+def _prepare_kda_bwd_arch22(args, allow_chunk32=False):
     """Shared single-layout tensor contract; A5 adds V2 eligibility checks."""
     import math
     import torch
@@ -153,8 +153,10 @@ def _prepare_kda_bwd_arch22(args):
     a["chunk_size"] = int(a["chunk_size"])
     if not math.isfinite(a["scale"]) or not math.isfinite(a["lower_bound"]):
         raise ValueError("scale and lower_bound must be finite")
-    if a["chunk_size"] != 64 or not a["use_exp2"] or a["state_v_first"]:
-        raise ValueError("KDA backward requires C=64, exp2 and K-first state")
+    if ((a["chunk_size"] != 64 and not (allow_chunk32 and a["chunk_size"] == 32))
+            or not a["use_exp2"] or a["state_v_first"]):
+        requirement = "C=32/64" if allow_chunk32 else "C=64"
+        raise ValueError(f"KDA backward requires {requirement}, exp2 and K-first state")
     if a["initial_state"] is not None or a["dht"] is not None:
         raise ValueError("initial_state/dht are not supported")
     if (a["q_rstd"] is None) != (a["k_rstd"] is None):
@@ -183,8 +185,9 @@ def _prepare_kda_bwd_arch22(args):
     head = (h, t, 128) if packed else (b, h, t, 128)
     gate_token = (t, h, 128) if packed else (b, t, h, 128)
     scalar = head[:-1]
-    matrix = (*scalar, 64)
-    cu, indices, nc = _canonical_kda_bwd_metadata(a["cu_seqlens"], a["chunk_indices"], t)
+    matrix = (*scalar, a["chunk_size"])
+    cu, indices, nc = _canonical_kda_bwd_metadata(
+        a["cu_seqlens"], a["chunk_indices"], t, a["chunk_size"])
     state = (nc, h, 128, 128) if packed else (b, nc, h, 128, 128)
     formats = {ACL_FORMAT_ND, ACL_FORMAT_NCHW, ACL_FORMAT_NCDHW, ACL_FORMAT_NCL}
     bf16, fp32 = (torch.bfloat16,), (torch.float32,)

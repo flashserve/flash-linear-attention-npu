@@ -11,7 +11,7 @@ endif()
 
 if("${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend950")
     set(chunk_kda_bwd_depends
-        "fla/ops/ascendc/kda/chunk_kda_bwd_prepare;fla/ops/ascendc/kda/chunk_kda_bwd_finalize;fla/ops/ascendc/kda/chunk_kda_bwd_recompute;fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h;fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu"
+        "fla/ops/ascendc/kda/chunk_kda_bwd_prepare;fla/ops/ascendc/kda/chunk_kda_bwd_finalize;fla/ops/ascendc/kda/chunk_kda_bwd_recompute;fla/ops/ascendc/kda/chunk_kda_bwd_fused;fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h;fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu"
         CACHE STRING "Optimized KDA backward L0 dependencies" FORCE)
     foreach(DEP_PATH IN LISTS chunk_kda_bwd_depends)
         get_filename_component(DEP_NAME "${DEP_PATH}" NAME)

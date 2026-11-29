@@ -1,0 +1,139 @@
+#include "chunk_kda_bwd_fused_tiling.h"
+
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <register/op_impl_registry.h>
+#include "log/log.h"
+
+namespace optiling {
+namespace {
+constexpr size_t Q = 0;
+constexpr size_t V = 2;
+constexpr size_t BETA = 3;
+constexpr size_t A_QK = 5;
+constexpr size_t A_KK = 6;
+constexpr size_t H = 11;
+constexpr size_t D_O = 12;
+constexpr size_t RAW_G = 13;
+constexpr size_t A_LOG = 14;
+constexpr size_t DT_BIAS = 15;
+constexpr size_t ATTR_LAYOUT = 0;
+constexpr size_t ATTR_SCALE = 1;
+constexpr size_t ATTR_CHUNK_SIZE = 2;
+constexpr size_t ATTR_LOWER_BOUND = 3;
+
+uint64_t Fp32Bits(float value)
+{
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return static_cast<uint64_t>(bits);
+}
+} // namespace
+
+ge::graphStatus Tiling4ChunkKdaBwdFused(gert::TilingContext *context)
+{
+    const auto attrs = context->GetAttrs();
+    const auto qDesc = context->GetInputDesc(Q);
+    if (attrs == nullptr || qDesc == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "q/attrs");
+        return ge::GRAPH_FAILED;
+    }
+    const char *layout = attrs->GetAttrPointer<char>(ATTR_LAYOUT);
+    const int64_t chunkSize = *attrs->GetAttrPointer<int64_t>(ATTR_CHUNK_SIZE);
+    const float lowerBound = *attrs->GetAttrPointer<float>(ATTR_LOWER_BOUND);
+    const float scale = static_cast<float>(*attrs->GetAttrPointer<double>(ATTR_SCALE));
+    if (layout == nullptr || std::strcmp(layout, "BNSD") != 0 || chunkSize != 32 || lowerBound != -5.0f) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "layout/chunk_size/lower_bound");
+        return ge::GRAPH_FAILED;
+    }
+
+    const auto qShape = context->GetInputShape(Q)->GetStorageShape();
+    const auto vShape = context->GetInputShape(V)->GetStorageShape();
+    if (qShape.GetDimNum() != 4 || qShape.GetDim(0) != 1 || qShape.GetDim(3) != 128 ||
+        qShape != vShape) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "q/v shape");
+        return ge::GRAPH_FAILED;
+    }
+    const uint64_t headNum = static_cast<uint64_t>(qShape.GetDim(1));
+    const uint64_t seqLen = static_cast<uint64_t>(qShape.GetDim(2));
+    if (headNum == 0 || seqLen == 0 || seqLen % 64 != 0) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "H/T");
+        return ge::GRAPH_FAILED;
+    }
+    const uint64_t chunkNum = seqLen / 32;
+
+    auto checkToken = [&](size_t index, int64_t width) {
+        const auto shape = context->GetInputShape(index)->GetStorageShape();
+        return shape.GetDimNum() == 4 && shape.GetDim(0) == 1 &&
+               shape.GetDim(1) == qShape.GetDim(1) && shape.GetDim(2) == qShape.GetDim(2) &&
+               shape.GetDim(3) == width;
+    };
+    const auto betaShape = context->GetInputShape(BETA)->GetStorageShape();
+    if (betaShape.GetDimNum() != 3 || betaShape.GetDim(0) != 1 ||
+        betaShape.GetDim(1) != qShape.GetDim(1) || betaShape.GetDim(2) != qShape.GetDim(2)) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "beta must be head-major [1,H,T]");
+        return ge::GRAPH_FAILED;
+    }
+    for (size_t index : {D_O, RAW_G}) {
+        if (!checkToken(index, 128)) {
+            OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "dO/rawG shape");
+            return ge::GRAPH_FAILED;
+        }
+    }
+    for (size_t index : {A_QK, A_KK}) {
+        if (!checkToken(index, 32)) {
+            OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "aqk/akk shape");
+            return ge::GRAPH_FAILED;
+        }
+    }
+    for (size_t index : {7, 8, 9, 10}) {
+        if (!checkToken(index, 128)) {
+            OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "w/qg/kg/vNew shape");
+            return ge::GRAPH_FAILED;
+        }
+    }
+    const auto hShape = context->GetInputShape(H)->GetStorageShape();
+    if (hShape.GetDimNum() != 4 || static_cast<uint64_t>(hShape.GetDim(0)) != chunkNum ||
+        static_cast<uint64_t>(hShape.GetDim(1)) != headNum || hShape.GetDim(2) != 128 ||
+        hShape.GetDim(3) != 128) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "h shape");
+        return ge::GRAPH_FAILED;
+    }
+    const auto aLogShape = context->GetInputShape(A_LOG)->GetStorageShape();
+    const auto dtShape = context->GetInputShape(DT_BIAS)->GetStorageShape();
+    if (aLogShape.GetDimNum() != 1 || static_cast<uint64_t>(aLogShape.GetDim(0)) != headNum ||
+        dtShape.GetDimNum() != 2 || static_cast<uint64_t>(dtShape.GetDim(0)) != headNum ||
+        dtShape.GetDim(1) != 128) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "a_log/dt_bias shape");
+        return ge::GRAPH_FAILED;
+    }
+
+    // Each logical MIX block owns one head. The proven standalone launch uses
+    // the same block count for H96, independently of the physical AIC count.
+    context->SetBlockDim(static_cast<uint32_t>(headNum));
+    if (context->GetWorkspaceSizes(1) != nullptr) {
+        context->GetWorkspaceSizes(1)[0] = 0;
+    }
+
+    ChunkKdaBwdFusedTilingData tiling;
+    tiling.set_seqLen(seqLen);
+    tiling.set_chunkNum(chunkNum);
+    tiling.set_headNum(headNum);
+    tiling.set_scale(Fp32Bits(scale));
+    tiling.SaveToBuffer(context->GetRawTilingData()->GetData(),
+                        context->GetRawTilingData()->GetCapacity());
+    context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
+    return ge::GRAPH_SUCCESS;
+}
+
+ge::graphStatus TilingPrepare4ChunkKdaBwdFused(gert::TilingParseContext *context)
+{
+    (void)context;
+    return ge::GRAPH_SUCCESS;
+}
+
+IMPL_OP_OPTILING(ChunkKdaBwdFused)
+    .Tiling(Tiling4ChunkKdaBwdFused)
+    .TilingParse<ChunkKdaBwdFusedCompileInfo>(TilingPrepare4ChunkKdaBwdFused);
+} // namespace optiling

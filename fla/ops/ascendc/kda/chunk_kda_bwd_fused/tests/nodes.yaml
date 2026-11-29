@@ -1,0 +1,10 @@
+nodes:
+  - backend: npu
+    devices: [0]
+    task: [accuracy]
+    is_compare: true
+    output_path: output/atk_output
+  - backend: cpu
+    devices: [0]
+    task: [accuracy]
+    is_compare: true
