@@ -613,8 +613,8 @@ public:
 
 	__aicore__ inline void BindScoreOutputs(GM_ADDR aqk, GM_ADDR akk);
 
-	// 32x32 BF16 NZ → 公开 ND 行布局；单次 Nz2NdParamsFull DataCopy 完成。
-	__aicore__ inline void StoreScoreNzToGm(AscendC::GlobalTensor<T> &dst,
+	// VF 已在同槽 +2KiB 处生成公开 ND；单次连续 DataCopy 写出。
+	__aicore__ inline void StoreScoreNdToGm(AscendC::GlobalTensor<T> &dst,
 		const AscendC::LocalTensor<uint8_t> &src, int loopId, bool isAutoSlot);
 
 	template<uint64_t m, uint64_t n, uint64_t element_size>

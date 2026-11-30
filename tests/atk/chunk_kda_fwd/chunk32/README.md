@@ -59,10 +59,12 @@ python3 tests/atk/chunk_kda_fwd/chunk32/gen_chunk_kda_fwd_chunk32.py --summary
   `Aqk` MARE/MERE 均通过。T=1 的点积后乘 scale 修正使 case 89 的全量单轮测试转为通过。
 - `Aqk/Akk` 均为必选输出，空指针返回参数错误。10 个 guard、zero-head、lowerBound
   和 V1 拒绝测试全部通过。
-- 性能：BSND varlen、16 个逻辑序列、T_total=23948、H=HV=8、K=V=128、BF16 输入、
-  initial/final state、`state_v_first=true`，msprof warmup=3、iters=20。主线 fused
-  `Task Duration` 中位数 395.947/395.408 µs；本功能单次 `Nz2NdParamsFull` DataCopy
-  版本中位数 421.226 µs、均值 421.259 µs。
+- 性能（msprof warmup=3、iters=20）：dense BSND、H=HV=96、T=8192、K=V=128、BF16、
+  无 state 时，主线 fused `Task Duration` 中位数 1465.363 µs，本功能 VF 生成 ND 并连续写出
+  两次中位数 1499.356/1495.370 µs（+2.32%/+2.05%）；AIV MTE3 time 约 489 µs，
+  低于软仿 NZ→ND 版本的 842.151 µs。BSND varlen、16 个逻辑序列、T_total=23948、
+  H=HV=8、initial/final state、`state_v_first=true` 时，主线为 395.700 µs，本功能为
+  406.675 µs（+2.78%）。
 
 ## 执行
 

@@ -257,8 +257,28 @@ template <typename T, bool IsVarlen, bool HasTail>
 		akk_base = (uint64_t)akk;
 	}
 
+// Convert one 32x32 BF16 NZ tile to ND in the unused tail of its score slot.
+// Eight contiguous half-rows are loaded per register and scattered with a
+// two-block destination stride. The original NZ tile remains intact for UB->L1.
+template <typename T>
+__simd_vf__ inline void ChunkKda32ScoreNzToNdVf(__ubuf__ T *src, __ubuf__ T *dst)
+{
+	AscendC::Reg::MaskReg storeMask = AscendC::Reg::CreateMask<T, AscendC::Reg::MaskPattern::ALL>();
+	#pragma unroll
+	for (uint16_t rowStart = 0; rowStart < chunk_size; rowStart += 8) {
+		AscendC::Reg::RegTensor<T> leftRows, rightRows;
+		AscendC::Reg::LoadAlign(leftRows, src + rowStart * fractal_len);
+		AscendC::Reg::LoadAlign(rightRows,
+			src + chunk_size * fractal_len + rowStart * fractal_len);
+		AscendC::Reg::StoreAlign<T, AscendC::Reg::DataCopyMode::DATA_BLOCK_COPY>(
+			dst + rowStart * chunk_size, leftRows, 2, storeMask);
+		AscendC::Reg::StoreAlign<T, AscendC::Reg::DataCopyMode::DATA_BLOCK_COPY>(
+			dst + rowStart * chunk_size + fractal_len, rightRows, 2, storeMask);
+	}
+}
+
 template <typename T, bool IsVarlen, bool HasTail>
-	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::StoreScoreNzToGm(
+	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::StoreScoreNdToGm(
 		AscendC::GlobalTensor<T> &dst, const AscendC::LocalTensor<uint8_t> &src, int loopId, bool isAutoSlot)
 	{
 		// 每个 loop 处理 128 tokens；主/auto 流水各处理相邻的 64 tokens。
@@ -275,9 +295,8 @@ template <typename T, bool IsVarlen, bool HasTail>
 			return;
 		}
 		AscendC::LocalTensor<T> srcT = src.template ReinterpretCast<T>();
-		AscendC::Nz2NdParamsFull params{
-			1, (uint16_t)validRows, chunk_size, 1, chunk_size, chunk_size, 1};
-		AscendC::DataCopy(dst[(uint64_t)rowBase * chunk_size], srcT, params);
+		AscendC::DataCopy(dst[(uint64_t)rowBase * chunk_size],
+			srcT[chunk_size * chunk_size], (uint32_t)validRows * chunk_size);
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -3113,6 +3132,9 @@ template <typename T, bool IsVarlen, bool HasTail>
 		AscendC::LocalTensor<uint8_t> beta_ub_addr = Ub(addrUB[beta_b_ub]*ub_addr_unit);
 
 		vec_tril((__ubuf__ void *)masked_qk_ub_addr.GetPhyAddr(), (__ubuf__ void *)l_ub_addr.GetPhyAddr(), (__ubuf__ void *)kplus_kminus_ub_addr.GetPhyAddr(), (__ubuf__ void *)qplus_kminus_ub_addr.GetPhyAddr(), (__ubuf__ void *)beta_ub_addr.GetPhyAddr());
+		asc_vf_call<ChunkKda32ScoreNzToNdVf<T>>(
+			(__ubuf__ T *)masked_qk_ub_addr.GetPhyAddr(),
+			(__ubuf__ T *)masked_qk_ub_addr.GetPhyAddr() + chunk_size * chunk_size);
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -3160,6 +3182,9 @@ template <typename T, bool IsVarlen, bool HasTail>
 		//vec_tril_cast((__ubuf__ void *)m_ub_addr.GetPhyAddr(), (__ubuf__ void *)l_ub_addr.GetPhyAddr());
 
 		vec_tril_inv2((__ubuf__ void *)m_ub_addr.GetPhyAddr(), (__ubuf__ void *)m1_ub_addr.GetPhyAddr(), (__ubuf__ void *)l_ub_addr.GetPhyAddr());
+		asc_vf_call<ChunkKda32ScoreNzToNdVf<T>>(
+			(__ubuf__ T *)m_ub_addr.GetPhyAddr(),
+			(__ubuf__ T *)m_ub_addr.GetPhyAddr() + chunk_size * chunk_size);
 
 		// // debug
 		// pipe_barrier(PIPE_ALL);
@@ -3275,7 +3300,7 @@ template <typename T, bool IsVarlen, bool HasTail>
 		AscendC::LocalTensor<uint8_t> mm_addr = L1b(addrL1[mm]*l1_addr_unit + chunk_size*chunk_size*sizeof(T)*subid);
 
 		this->template ub_l1_single<chunk_size, chunk_size, sizeof(T)>(m_ub_addr, mm_addr);
-		StoreScoreNzToGm(akk_gm, m_ub_addr, loop_id, m_ub == m_ub_auto_unroll_id_1);
+		StoreScoreNdToGm(akk_gm, m_ub_addr, loop_id, m_ub == m_ub_auto_unroll_id_1);
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -3284,7 +3309,7 @@ template <typename T, bool IsVarlen, bool HasTail>
 		AscendC::LocalTensor<uint8_t> masked_qk_addr = L1b(addrL1[masked_qk]*l1_addr_unit + chunk_size*chunk_size*sizeof(T)*subid);
 
 		this->template ub_l1_single<chunk_size, chunk_size, sizeof(T)>(masked_qk_ub_addr, masked_qk_addr);
-		StoreScoreNzToGm(aqk_gm, masked_qk_ub_addr, loop_id, masked_qk_ub == masked_qk_ub_auto_unroll_id_1);
+		StoreScoreNdToGm(aqk_gm, masked_qk_ub_addr, loop_id, masked_qk_ub == masked_qk_ub_auto_unroll_id_1);
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>

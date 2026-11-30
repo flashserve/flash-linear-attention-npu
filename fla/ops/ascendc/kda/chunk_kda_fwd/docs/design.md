@@ -214,7 +214,7 @@ AIC 使用裸 `mmad/fixpipe`，AIV 使用 MicroAPI；AIC 不读写 q/k/v/g/beta/
 | `stage_prepare_g*` | AIV | 装载 raw g/q/k/beta，处理尾行；完成 safe gate、chunk-local gate 累计、beta sigmoid 和 q/k L2 normalization。归一化 q/k 写回 BF16 UB。 |
 | `stage_prepare_qplus_kplus_kminus_kres*`、`stage_qplus_kplus*`、`stage_kminus_kres*` | AIV | 生成 qPlus/qPlusB、kPlus/kPlusB、kMinus、kRes，并以 BF16 NZ tile 经 UB→L1 交给 AIC。 |
 | `stage_l0ab_kplus_kminus*`、`stage_kplus_kminus*`、`stage_ub_kplus_kminus*` | AIC | L1→L0A/L0B，计算 kd/ki 与 qd/ki 矩阵乘；L0C 以 FP32 累积，乘积以 FP32 fixpipe 到 UB。 |
-| `stage_tril*`、`stage_tril_inv*`、`stage_masked_qk*` | AIV | 消费 FP32 乘积，完成 beta 缩放、严格下三角/单位阵构造、FP32 分块求逆及 masked qk 准备；供后续 mmad 的操作数转为 BF16。`masked_qk_ub` 是公开 `Aqk`，求逆后的 `m_ub` 是公开 `Akk`；在既有 UB→L1 MTE3 点以单次 `Nz2NdParamsFull` DataCopy 写出 ND，尾 chunk 仅写有效行。 |
+| `stage_tril*`、`stage_tril_inv*`、`stage_masked_qk*` | AIV | 消费 FP32 乘积，完成 beta 缩放、严格下三角/单位阵构造、FP32 分块求逆及 masked qk 准备；供后续 mmad 的操作数转为 BF16。`masked_qk_ub` 是公开 `Aqk`，求逆后的 `m_ub` 是公开 `Akk`；VF 在原 NZ 槽的 +2KiB 尾部生成 ND staging，既有 UB→L1 MTE3 点再连续写出，尾 chunk 仅写有效行。 |
 | `stage_kplus_qplus_score*`、`stage_ub_kds*` | AIC | 以 L1 中的 state 计算 k/q 与 state 的 score；k@state score 以 BF16 交给 AIV 做 value 修正。 |
 | `stage_v_corr*` | AIV | 计算修正后的 v，处理尾行，并将结果送到 L1。 |
 | `stage_state_acc*`、`stage_l1_y*` | AIC | 计算下三角矩阵与修正 v 的乘积 y/stateAcc，结果转 BF16 L1 供 output/state 更新复用。 |
@@ -223,14 +223,14 @@ AIC 使用裸 `mmad/fixpipe`，AIV 使用 MicroAPI；AIC 不读写 q/k/v/g/beta/
 | `stage_out1*` | AIV | 等待 AIC out UB ready，按有效行钳制并写出 BF16 o；varlen 按 TND 公开布局寻址。 |
 | `stage_ub_gamma*` | AIC | 将 AIV 送到 L1 的 FP32 gamma/beta 分发到两个 AIV 的 UB。 |
 
-`Aqk/Akk` 不增加 Stage、UB 或同步事件。每次 `ub_to_l1_masked_qk`/`ub_to_l1_mm` 处理一个
+`Aqk/Akk` 不增加 Stage 或同步事件。每次 `ub_to_l1_masked_qk`/`ub_to_l1_mm` 处理一个
 `[32,32]` BF16 NZ 块；chunk 的头内起始行为 `128*loopId + 64*isAutoSlot + 32*subid`。dense 的 GM 基址为 `(batch*HV+hv)*T*32`，varlen 为
-`(hv*T_total+tok0)*32`。NZ 分形按 `(n0,m0),(n0,m1),(n1,m0),(n1,m1)` 排列，公开 ND 的
-行距为 32 元素，因此每个有效 16 行分形使用一次 `blockLen=32B,dstStride=32B` 的 MTE3 搬运。
-公开 shape 只含真实 token，tail 不存在的无效行不写。实际实现使用单次
-`DataCopy(Nz2NdParamsFull{1, validRows, 32, 1, 32, 32, 1})` 完成 NZ→ND 和 GM 写出，
-不增加 UB 暂存或逐分形循环。GM 写与既有 UB→L1 写共用同一 MTE3
-锁和 buffer 释放闭环；公开 score 必须连续且两个输出均必选。
+`(hv*T_total+tok0)*32`。NZ 分形按 `(n0,m0),(n0,m1),(n1,m0),(n1,m1)` 排列。原 NZ 继续供
+UB→L1 MMAD 使用；VF 复用同一 score 槽未使用的 +2KiB 尾部，每 8 行以两次连续
+`LoadAlign` 和两次双块距 `StoreAlign` 拼出 ND 左右半行，共 4 组，不跨 chunk 攒批。
+公开 ND 行距为 32 元素，GM 侧使用单次连续 `DataCopy(validRows * 32)` 写出；
+公开 shape 只含真实 token，tail 不存在的无效行不写。ND staging 与原 NZ 共用既有
+V/MTE3 锁和 buffer 释放闭环，不新增同步事件；公开 score 必须连续且两个输出均必选。
 
 dense BSND 继续走等长 batch 的 packed 快路径时，score 先写 `[HV,B*T,32]` 临时张量，
 返回前 reshape 为 `[HV,B,T,32]` 并转置/拷贝到 `[B,HV,T,32]`；不把 packed 地址误当成
