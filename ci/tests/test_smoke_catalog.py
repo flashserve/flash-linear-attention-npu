@@ -1,0 +1,79 @@
+"""Bootstrap the smoke framework with an empty registry, then enroll an operator."""
+from contextlib import redirect_stdout
+from datetime import date
+import importlib.util
+from io import StringIO
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+
+CI = Path(__file__).resolve().parents[1]
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+smoke = load("smoke_catalog_runner", CI.parent / "tests/atk/smoke/run.py")
+with patch.object(sys, "path", [str(CI / "model_cases"), *sys.path]):
+    models = load("smoke_model_runner", CI / "model_cases/run.py")
+
+
+class SmokeCatalogTest(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def cli(self, *args):
+        out = StringIO()
+        with patch.object(smoke, "ROOT", self.root), patch.object(sys, "argv", ["run.py", *args]), redirect_stdout(out):
+            smoke.main()
+        return out.getvalue().strip()
+
+    def test_empty_registry_and_first_operator(self):
+        self.assertEqual(json.loads(self.cli("matrix")), {"include": []})
+        self.assertEqual(self.cli("validate"), "0 cases in 0 groups across 0 platform files")
+        op = self.root / "cases/probe"
+        (op / "A5").mkdir(parents=True)
+        catalog = op / "A5/cases.json"
+        case = {"id": 1, "name": "probe", "api_type": "fla_smoke", "standard": {"acc": smoke.STANDARD}}
+        catalog.write_text(json.dumps([{"group": "smoke", "count": 1, "reference": "executor_probe.py", "cases": [case]}]))
+        with self.assertRaisesRegex(ValueError, "one cases.json"):
+            self.cli("validate")
+        (op / "suite.json").write_text(json.dumps({"source_root": "fla/ops/ascendc/probe", "platforms": {"A5": True}}))
+        with self.assertRaisesRegex(ValueError, "missing reference"):
+            self.cli("validate")
+        (op / "executor_probe.py").touch()
+        self.assertEqual(json.loads(self.cli("matrix")), {"include": [{"op": "probe", "platform": "A5"}]})
+        self.assertEqual(self.cli("validate"), "1 cases in 1 groups across 1 platform files")
+
+    def test_empty_and_partial_model_catalogs(self):
+        with patch.object(models, "HERE", self.root):
+            self.assertEqual(models.plan(date(2026, 11, 28)), [])
+            (self.root / "gdn_cases.json").write_text("{}")
+            with self.assertRaises(FileNotFoundError):
+                models.plan(date(2026, 11, 28))
+
+    def test_kda_bounds_and_tensor_seeds_are_stable_across_days(self):
+        fixed = {"glm-flash": -5.0, "case1": -2.5, "bailing-v3-h2": -0.01}
+        ids = list(fixed) + [f"model-{i}" for i in range(36)]
+        cases = [{"id": ident} for ident in ids]
+        catalog = dict(cases=cases, head_dim=128, cu_seqlens={})
+        first = models.daily_plan(catalog, date(2026, 11, 30))
+        later = models.daily_plan(dict(catalog, cases=cases[::-1]), date(2027, 1, 1))
+        self.assertNotEqual(first["date"], later["date"])
+        self.assertEqual(first["sampling_seed"], 20261118)
+        self.assertEqual(first["sampling_seed"], later["sampling_seed"])
+        self.assertEqual(first["cases"], later["cases"][::-1])
+        bounds = {c["id"]: c["lower_bound"] for c in first["cases"]}
+        self.assertEqual({ident: bounds.pop(ident) for ident in fixed}, fixed)
+        for low, high in ((-5.0, -3.01), (-3.0, -1.01), (-1.0, -0.01)):
+            self.assertEqual(len({b for b in bounds.values() if low <= b <= high}), 12)
