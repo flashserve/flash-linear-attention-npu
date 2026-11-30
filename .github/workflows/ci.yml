@@ -698,14 +698,15 @@ jobs:
             ':(exclude,glob)tests/atk/smoke/cases/*/*/*.json' ':(exclude,glob)tests/atk/smoke/cases/*/suite.json' \
             ':(exclude,glob)ci/model_cases/*_cases.json' | sha256sum)
           source=${source%% *}
-          echo "prefix=npu-smoke-v1-${{ matrix.platform }}-${{ runner.arch }}-$source-" >> "$GITHUB_OUTPUT"
+          echo "prefix=npu-smoke-v2-${{ matrix.platform }}-${{ runner.arch }}-$source-" >> "$GITHUB_OUTPUT"
 
       - name: 恢复同平台的冒烟通过结果
+        id: smoke_restore
         if: steps.smoke_cache.outputs.prefix != ''
         continue-on-error: true
         uses: actions/cache/restore@v4
         with:
-          path: .npu-smoke-cache/${{ steps.smoke_cache.outputs.prefix }}
+          path: ${{ env.CI_CACHE_ROOT }}/npu-smoke/${{ steps.smoke_cache.outputs.prefix }}/*.json.gz
           key: ${{ steps.smoke_cache.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ${{ steps.smoke_cache.outputs.prefix }}
 
@@ -716,7 +717,7 @@ jobs:
           NPU_CI_PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           NPU_CI_TARGET_SHA: ${{ needs.prepare.outputs.head_sha }}
           NPU_CI_HEAD_POLL_SECONDS: '60'
-          CI_SMOKE_CACHE_HOST_DIR: ${{ steps.smoke_cache.outputs.prefix && format('{0}/.npu-smoke-cache/{1}', github.workspace, steps.smoke_cache.outputs.prefix) || '' }}
+          CI_SMOKE_CACHE_HOST_DIR: ${{ steps.smoke_cache.outputs.prefix && format('{0}/npu-smoke/{1}', env.CI_CACHE_ROOT, steps.smoke_cache.outputs.prefix) || '' }}
         run: |
           set -euo pipefail
 
@@ -864,13 +865,30 @@ jobs:
           include-hidden-files: true
           retention-days: 7
 
+      - name: 计算已落盘的冒烟结果快照
+        id: smoke_snapshot
+        if: ${{ always() && steps.smoke_cache.outputs.prefix != '' }}
+        continue-on-error: true
+        env:
+          SNAPSHOT_DIR: ${{ env.CI_CACHE_ROOT }}/npu-smoke/${{ steps.smoke_cache.outputs.prefix }}
+        run: |
+          set -euo pipefail
+          [[ -d "$SNAPSHOT_DIR" ]] || exit 0
+          cd "$SNAPSHOT_DIR"
+          # Only finalized, atomically renamed records are eligible for sharing.
+          shopt -s nullglob
+          records=(*.json.gz)
+          (( ${#records[@]} )) || exit 0
+          checksum=$(printf '%s\0' "${records[@]}" | LC_ALL=C sort -z | xargs -0 sha256sum -- | sha256sum)
+          echo "digest=${checksum%% *}" >> "$GITHUB_OUTPUT"
+
       - name: 缓存本次新增的冒烟通过结果
-        if: ${{ !cancelled() && steps.smoke_cache.outputs.prefix != '' && hashFiles('repo/.ci-tmp/smoke-cache-dirty') != '' }}
+        if: ${{ always() && steps.smoke_snapshot.outputs.digest != '' && steps.smoke_restore.outputs.cache-matched-key != format('{0}{1}', steps.smoke_cache.outputs.prefix, steps.smoke_snapshot.outputs.digest) }}
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
-          path: .npu-smoke-cache/${{ steps.smoke_cache.outputs.prefix }}
-          key: ${{ steps.smoke_cache.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.CI_CACHE_ROOT }}/npu-smoke/${{ steps.smoke_cache.outputs.prefix }}/*.json.gz
+          key: ${{ steps.smoke_cache.outputs.prefix }}${{ steps.smoke_snapshot.outputs.digest }}
 
       - name: 保存 ${{ matrix.name }} KDA / GDN 模型逐条结果
         if: always() && needs.prepare.outputs.ops == '' && steps.npu_ci.outcome != 'skipped'
@@ -892,14 +910,6 @@ jobs:
             ${{ env.CI_HOST_TMPDIR }}/atk-smoke/**/atk.log
           if-no-files-found: ignore
           retention-days: 7
-
-      - name: 清理本次冒烟缓存的本机副本
-        if: always() && steps.smoke_cache.outputs.prefix != ''
-        env:
-          SNAPSHOT: ${{ steps.smoke_cache.outputs.prefix }}
-        run: |
-          [[ "$SNAPSHOT" =~ ^npu-smoke-v1-(a2|a5)-(ARM64|X64)-[a-f0-9]{64}-$ ]] || exit 1
-          rm -rf -- ".npu-smoke-cache/$SNAPSHOT"
 
       - name: 清理 ${{ matrix.name }} 临时完整日志
         if: always()

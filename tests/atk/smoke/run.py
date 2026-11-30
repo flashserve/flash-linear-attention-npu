@@ -11,7 +11,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parents[2] / "ci"))
-from smoke_cache import ResultCache
+from smoke_cache import ResultCache, digest
 
 REFERENCE_SHA = "72d372032214b8866cd6073431b0d478e7744ba5"
 STANDARD = "cv_fused_double_benchmark"
@@ -152,7 +152,7 @@ def metrics_passed(row, shapes):
     )
 
 
-def check_report(folder, cases, store=None):
+def check_report(folder, cases):
     reports = list(folder.glob("atk_output/*/report/*.json")) or list(
         folder.glob("atk_output/*/report/*.xlsx")
     )
@@ -212,51 +212,26 @@ def check_report(folder, cases, store=None):
             evidence[key] = {"row": accuracy, "shapes": shapes}
         else:
             failures.append(key)
-    if seen == expected and store is not None:
-        for ident, value in evidence.items():
-            store(ident, value)
     if seen != expected or failures:
         raise ValueError(
             f"{len(expected - seen)} missing, {len(failures)} failed: {failures[:20]} ({report})"
         )
+    return [evidence[c["id"], c["name"]] for c in cases]
+
+
+def seeded_case(op, case):
+    if case.get("default_seed") is not None:
+        return case
+    seed = 1 + int(digest([op, case["id"], case["name"]])[:8], 16) % (2**31 - 1)
+    return {**case, "default_seed": seed}
 
 
 def run_suite(suite, cases, output, device):
     folder = output / suite["group"]
     folder.mkdir()
-    cache = ResultCache()
-    pending = []
-    reused = []
-    keys = {}
-    for case in cases:
-        # Without an explicit input seed we cannot prove the next ATK tensors are identical.
-        if case.get("default_seed") is None or cache.root is None:
-            pending.append(case)
-            continue
-        ident = case["id"], case["name"]
-        key = cache.key("atk", [{k: v for k, v in suite.items() if k != "count"}, case])
-        keys[ident] = key
-        entry = cache.get(key)
-        try:
-            value = entry["value"] if entry else None
-            valid = value and value["shapes"] and metrics_passed(value["row"], value["shapes"])
-        except (KeyError, TypeError, SyntaxError, ValueError, AttributeError):
-            valid = False
-        if not valid:
-            pending.append(case)
-        else:
-            reused.append({"id": ident[0], "name": ident[1], "key": key, "origin": entry["origin"],
-                           "evidence": entry["value"]})
-    if reused:
-        report_dir = folder / "cache" / "report"
-        report_dir.mkdir(parents=True)
-        (report_dir / "reused.json").write_text(json.dumps(reused, ensure_ascii=False), encoding="utf8")
-    print(f"[smoke-cache] ATK {suite['group']}: {len(reused)} reused, {len(pending)} to run", flush=True)
-    if not pending:
-        return
     # ATK consumes a flat list and one execution configuration per invocation.
     config = folder / "pending.json"
-    instrumented = [{**case, "api_type": "fla_smoke"} for case in pending]
+    instrumented = [{**case, "api_type": "fla_smoke"} for case in cases]
     config.write_text(json.dumps(instrumented, ensure_ascii=False), encoding="utf8")
     env = os.environ.copy()
     for flag in (
@@ -315,17 +290,60 @@ def run_suite(suite, cases, output, device):
         "cpu",
         "--save_report_json",
     ]
-    print(f"Running {suite['group']} ({len(pending)} cases): {folder}", flush=True)
+    print(f"Running {suite['group']} ({len(cases)} cases): {folder}", flush=True)
     with (folder / "atk.log").open("w", encoding="utf8") as log:
         run = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, check=False)
 
-    def store(ident, value):
-        if ident in keys:
-            cache.put(keys[ident], value)
-
-    # Only complete, checked three-role evidence can contribute passing cases.
-    check_report(folder, pending, store if run.returncode == 0 else None)
     run.check_returncode()
+    return check_report(folder, cases)
+
+
+def valid_operator_result(records, selected):
+    if not isinstance(records, dict) or set(records) != {s["group"] for s, _ in selected}:
+        return False
+    try:
+        for suite, cases in selected:
+            values = records[suite["group"]]
+            if len(values) != len(cases):
+                return False
+            for case, value in zip(cases, values):
+                row = value["row"]
+                config = row["用例json信息"]
+                if isinstance(config, str):
+                    config = json.loads(config)
+                if ((config["id"], config["name"]) != (case["id"], case["name"])
+                        or not value["shapes"] or not metrics_passed(row, value["shapes"])):
+                    return False
+    except (AttributeError, IndexError, KeyError, TypeError, SyntaxError, ValueError):
+        return False
+    return True
+
+
+def run_operator(selected, output, device, *, complete):
+    selected = [(suite, [seeded_case(suite["op"], c) for c in cases]) for suite, cases in selected]
+    cache = ResultCache()
+    key = cache.key("atk-operator-v1", selected) if complete and cache.root is not None else None
+    entry = cache.get(key) if key else None
+    count = sum(len(cases) for _, cases in selected)
+    op = selected[0][0]["op"]
+    if entry is not None and valid_operator_result(entry["value"], selected):
+        for suite, cases in selected:
+            report = output / suite["group"] / "cache" / "report"
+            report.mkdir(parents=True)
+            reused = [{"id": c["id"], "name": c["name"], "key": key, "origin": entry["origin"], "evidence": v}
+                      for c, v in zip(cases, entry["value"][suite["group"]])]
+            (report / "reused.json").write_text(json.dumps(reused, ensure_ascii=False), encoding="utf8")
+        print(f"[smoke-cache] ATK {op}: {count} reused, 0 to run", flush=True)
+        return
+
+    print(f"[smoke-cache] ATK {op}: 0 reused, {count} to run", flush=True)
+    records = {}
+    for suite, cases in selected:
+        evidence = run_suite(suite, cases, output, device)
+        if key:
+            records[suite["group"]] = evidence
+    if key and cache.put(key, records):
+        print(f"[smoke-cache] ATK {op}: saved {count} verified cases ({key[:12]})", flush=True)
 
 
 def main():
@@ -398,8 +416,7 @@ def main():
                 prefix=f"{args.op}-{args.platform}-", dir=args.output.resolve()
             )
         )
-        for suite, cases in selected:
-            run_suite(suite, cases, output, args.device)
+        run_operator(selected, output, args.device, complete=args.group is None)
 
 
 if __name__ == "__main__":

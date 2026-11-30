@@ -61,3 +61,19 @@ class SmokeCatalogTest(unittest.TestCase):
             (self.root / "gdn_cases.json").write_text("{}")
             with self.assertRaises(FileNotFoundError):
                 models.plan(date(2026, 11, 28))
+
+    def test_kda_bounds_and_tensor_seeds_are_stable_across_days(self):
+        fixed = {"glm-flash": -5.0, "case1": -2.5, "bailing-v3-h2": -0.01}
+        ids = list(fixed) + [f"model-{i}" for i in range(36)]
+        cases = [{"id": ident} for ident in ids]
+        catalog = dict(cases=cases, head_dim=128, cu_seqlens={})
+        first = models.daily_plan(catalog, date(2026, 11, 30))
+        later = models.daily_plan(dict(catalog, cases=cases[::-1]), date(2027, 1, 1))
+        self.assertNotEqual(first["date"], later["date"])
+        self.assertEqual(first["sampling_seed"], 20261118)
+        self.assertEqual(first["sampling_seed"], later["sampling_seed"])
+        self.assertEqual(first["cases"], later["cases"][::-1])
+        bounds = {c["id"]: c["lower_bound"] for c in first["cases"]}
+        self.assertEqual({ident: bounds.pop(ident) for ident in fixed}, fixed)
+        for low, high in ((-5.0, -3.01), (-3.0, -1.01), (-1.0, -0.01)):
+            self.assertEqual(len({b for b in bounds.values() if low <= b <= high}), 12)
