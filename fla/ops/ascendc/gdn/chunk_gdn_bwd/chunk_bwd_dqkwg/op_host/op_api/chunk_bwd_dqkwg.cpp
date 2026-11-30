@@ -7,6 +7,7 @@
  * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
  */
 
+#include "op_common/log/log.h"
 #include "opdev/op_log.h"
 #include "opdev/op_dfx.h"
 #include "opdev/make_op_executor.h"
@@ -70,7 +71,9 @@ const std::array<aclTensor *, 4> ChunkBwdDqkwg(
         OP_ATTR(scale, chunkSize));
 
     if (ret != ACLNN_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(ACLNN_ERR_INNER_NULLPTR, "ADD_TO_LAUNCHER_LIST_AICORE failed.");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "ChunkBwdDqkwg", "inputs",
+            "actual=unsupported input combination; expected a supported combination of shape, dtype and layout");
         return {nullptr, nullptr, nullptr, nullptr};
     }
 

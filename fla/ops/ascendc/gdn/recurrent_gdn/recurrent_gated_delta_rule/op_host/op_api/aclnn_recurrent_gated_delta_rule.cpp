@@ -330,8 +330,9 @@ aclnnStatus aclnnRecurrentGatedDeltaRuleGetWorkspaceSize(
         return ACLNN_ERR_PARAM_NULLPTR;
     }
     if (executor == nullptr) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("aclnnRecurrentGatedDeltaRule", "executor",
-            "output argument must not be nullptr");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "aclnnRecurrentGatedDeltaRule", "inputs",
+            "actual=insufficient device resources; expected available device memory for the given inputs");
         return ACLNN_ERR_PARAM_NULLPTR;
     }
     const rgdn_check::Params params{query, key, value, beta, stateRef, actualSeqLengths,

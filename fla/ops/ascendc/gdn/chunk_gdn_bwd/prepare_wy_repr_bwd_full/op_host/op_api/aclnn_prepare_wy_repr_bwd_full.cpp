@@ -130,35 +130,51 @@ static aclnnStatus DataContiguous(const aclTensor *&tensor, aclOpExecutor *execu
 static aclnnStatus ParamsDataContiguous(PrepareWyReprBwdFullParams &params, aclOpExecutor *executorPtr)
 {
     if (DataContiguous(params.k, executorPtr) != ACLNN_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: Contiguous k failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "k",
+            "actual=non-contiguous; expected a contiguous tensor");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (DataContiguous(params.v, executorPtr) != ACLNN_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: Contiguous v failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "v",
+            "actual=non-contiguous; expected a contiguous tensor");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (DataContiguous(params.beta, executorPtr) != ACLNN_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: Contiguous beta failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "beta",
+            "actual=non-contiguous; expected a contiguous tensor");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (DataContiguous(params.a, executorPtr) != ACLNN_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: Contiguous a failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "a",
+            "actual=non-contiguous; expected a contiguous tensor");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (DataContiguous(params.dA, executorPtr) != ACLNN_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: Contiguous dA failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "dA",
+            "actual=non-contiguous; expected a contiguous tensor");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (DataContiguous(params.dw, executorPtr) != ACLNN_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: Contiguous dw failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "dw",
+            "actual=non-contiguous; expected a contiguous tensor");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (DataContiguous(params.du, executorPtr) != ACLNN_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: Contiguous du failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "du",
+            "actual=non-contiguous; expected a contiguous tensor");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (DataContiguous(params.g, executorPtr) != ACLNN_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: Contiguous g failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "g",
+            "actual=non-contiguous; expected a contiguous tensor");
         return ACLNN_ERR_INNER_NULLPTR;
     }
 
@@ -233,20 +249,22 @@ aclnnStatus aclnnPrepareWyReprBwdFullGetWorkspaceSize(
         return ret;
     }
     if (ParamsDataContiguous(params, executorPtr) != ACLNN_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: input contiguous conversion failed", __func__);
         return ACLNN_ERR_INNER_NULLPTR;
     }
     auto result = l0op::PrepareWyReprBwdFull(params.k, params.v, params.beta, params.a, params.dA, params.dw, params.du, params.g, params.cuSeqlensOptional, params.chunkIndicesOptional, params.chunkSize, params.dkOut, params.dvOut, params.dbetaOut, params.dgOut, executorPtr);
     if (result[0] == nullptr) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: operator returned no output", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "inputs",
+            "actual=unsupported input combination; expected a supported combination of shape, dtype and layout");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     const aclTensor *tailOutputs[] = {result[1], result[2], result[3]};
     const char *tailOutputNames[] = {"dv", "dbeta", "dg"};
     for (size_t i = 0; i < sizeof(tailOutputs) / sizeof(tailOutputs[0]); ++i) {
         if (tailOutputs[i] == nullptr) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: operator returned null output: %s", __func__,
-                                   tailOutputNames[i]);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "inputs",
+                "actual=unsupported input combination; expected a supported combination of shape, dtype and layout");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -254,25 +272,33 @@ aclnnStatus aclnnPrepareWyReprBwdFullGetWorkspaceSize(
     // If the output tensor is non-contiguous, convert the calculated contiguous tensor to non-contiguous.
     auto viewCopyResult = l0op::ViewCopy(result[0], params.dkOut, executorPtr);
     if (viewCopyResult == nullptr) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: viewCopyResult is nullptr", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "dk",
+            "actual=output cannot be written; expected a compatible output tensor");
         return ACLNN_ERR_INNER_NULLPTR;
     }
 
     viewCopyResult = l0op::ViewCopy(result[1], params.dvOut, executorPtr);
     if (viewCopyResult == nullptr) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: viewCopyResult is nullptr", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "dv",
+            "actual=output cannot be written; expected a compatible output tensor");
         return ACLNN_ERR_INNER_NULLPTR;
     }
 
     viewCopyResult = l0op::ViewCopy(result[2], params.dbetaOut, executorPtr);
     if (viewCopyResult == nullptr) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: viewCopyResult is nullptr", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "dbeta",
+            "actual=output cannot be written; expected a compatible output tensor");
         return ACLNN_ERR_INNER_NULLPTR;
     }
 
     viewCopyResult = l0op::ViewCopy(result[3], params.dgOut, executorPtr);
     if (viewCopyResult == nullptr) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: viewCopyResult is nullptr", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "dg",
+            "actual=output cannot be written; expected a compatible output tensor");
         return ACLNN_ERR_INNER_NULLPTR;
     }
 
@@ -288,8 +314,9 @@ aclnnStatus aclnnPrepareWyReprBwdFull(void *workspace, uint64_t workspaceSize, a
     L2_DFX_PHASE_2(aclnnPrepareWyReprBwdFull);
     const aclnnStatus runRet = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
     if (runRet != ACLNN_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: operator launch failed, rc=%d", __func__,
-                               static_cast<int>(runRet));
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "inputs",
+            "actual=insufficient device resources; expected available device memory for the given inputs");
         return runRet;
     }
     return ACLNN_SUCCESS;

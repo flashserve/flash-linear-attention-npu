@@ -49,7 +49,6 @@ static aclnnStatus DataContiguous(const aclTensor *&tensor, aclOpExecutor *execu
     }
     tensor = l0op::Contiguous(tensor, executor);
     if (!(tensor != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: tensor != nullptr failed", __func__);
         return ACLNN_ERR_INNER_NULLPTR;
     }
     return ACLNN_SUCCESS;
@@ -58,55 +57,81 @@ static aclnnStatus DataContiguous(const aclTensor *&tensor, aclOpExecutor *execu
 static aclnnStatus ParamsDataContiguous(ChunkKdaBwdRecomputeParams &params, aclOpExecutor *executor)
 {
     if (!(DataContiguous(params.q, executor) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: contiguous q failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "q",
+            "actual=non-contiguous; expected a contiguous tensor");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(DataContiguous(params.k, executor) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: contiguous k failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "k",
+            "actual=non-contiguous; expected a contiguous tensor");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(DataContiguous(params.v, executor) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: contiguous v failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "v",
+            "actual=non-contiguous; expected a contiguous tensor");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(DataContiguous(params.g, executor) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: contiguous g failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "g",
+            "actual=non-contiguous; expected a contiguous tensor");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(DataContiguous(params.beta, executor) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: contiguous beta failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "beta",
+            "actual=non-contiguous; expected a contiguous tensor");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(DataContiguous(params.a, executor) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: contiguous a failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "a",
+            "actual=non-contiguous; expected a contiguous tensor");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(DataContiguous(params.aLogOptional, executor) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: contiguous aLogOptional failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "aLogOptional",
+            "actual=non-contiguous; expected a contiguous tensor");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(DataContiguous(params.dtBiasOptional, executor) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: contiguous dtBiasOptional failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "dtBiasOptional",
+            "actual=non-contiguous; expected a contiguous tensor");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(DataContiguous(params.wOut, executor) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: contiguous wOut failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "wOut",
+            "actual=non-contiguous; expected a contiguous tensor");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(DataContiguous(params.uOut, executor) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: contiguous uOut failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "uOut",
+            "actual=non-contiguous; expected a contiguous tensor");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(DataContiguous(params.qgOut, executor) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: contiguous qgOut failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "qgOut",
+            "actual=non-contiguous; expected a contiguous tensor");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(DataContiguous(params.kgOut, executor) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: contiguous kgOut failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "kgOut",
+            "actual=non-contiguous; expected a contiguous tensor");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(DataContiguous(params.gkOutOptional, executor) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: contiguous gkOutOptional failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "gkOutOptional",
+            "actual=non-contiguous; expected a contiguous tensor");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     return ACLNN_SUCCESS;
@@ -154,14 +179,14 @@ aclnnStatus aclnnChunkKdaBwdRecomputeGetWorkspaceSize(
 
     auto uniqueExecutor = CREATE_EXECUTOR();
     if (uniqueExecutor.get() == nullptr) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME,
-                           "%s: CREATE_EXECUTOR returned nullptr; propagate the resource first error.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "inputs",
+            "actual=insufficient device resources; expected available device memory for the given inputs");
         return ACLNN_ERR_INNER_CREATE_EXECUTOR;
     }
     auto executorPtr = uniqueExecutor.get();
 
     if (!(ParamsDataContiguous(params, executorPtr) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: input contiguous conversion failed", __func__);
         return ACLNN_ERR_INNER_NULLPTR;
     }
     const bool useGateInKernel = params.gkOutOptional != nullptr;
@@ -169,7 +194,9 @@ aclnnStatus aclnnChunkKdaBwdRecomputeGetWorkspaceSize(
     if (gkBuffer == nullptr) {
         gkBuffer = executorPtr->AllocTensor(params.g->GetViewShape(), DataType::DT_FLOAT, Format::FORMAT_ND);
         if (!(gkBuffer != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: Unable to allocate internal gk output.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "alloc",
+            "Unable to allocate internal gk output");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     }
@@ -180,7 +207,9 @@ aclnnStatus aclnnChunkKdaBwdRecomputeGetWorkspaceSize(
         params.wOut, params.uOut, params.qgOut,
         params.kgOut, gkBuffer, executorPtr);
     if (!(outputs[0] != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: ChunkKdaBwdRecompute launch failed.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "inputs",
+            "actual=unsupported input combination; expected a supported combination of shape, dtype and layout");
         return ACLNN_ERR_INNER_NULLPTR;
     }
 
