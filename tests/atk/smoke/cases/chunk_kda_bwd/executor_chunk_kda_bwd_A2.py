@@ -9,6 +9,7 @@ and a single QKV layout with token-major gate inputs and gradients.
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import sys
@@ -48,8 +49,6 @@ def _case_spec(input_data, profiles=ACCURACY_PROFILES) -> dict[str, Any]:
     if isinstance(raw, bytes):
         raw = raw.decode("utf-8")
     if isinstance(raw, str):
-        import json
-
         return json.loads(raw)
     if isinstance(raw, dict):
         return raw
@@ -621,7 +620,10 @@ else:
             self.prepared = None
             self.prepared_id = None
 
-        def init_by_input_data(self, input_data: InputDataset):
+        def _input_spec(self, input_data: InputDataset):
+            config = self.task_result.case_config
+            if config.api_type == "fla_smoke":
+                return json.loads(config.get_input_data_config(name="case_spec").range_values)
             profiles = case_profiles(self.task_result, Path(__file__).with_name("chunk_kda_bwd_10000.json"), ACCURACY_PROFILES)
             spec = _case_spec(input_data, profiles)
             if profiles is ACCURACY_PROFILES:
@@ -631,6 +633,10 @@ else:
             case_id = int(spec["case_id"])
             if not 0 <= case_id < len(profiles) or profiles[case_id] != spec:
                 raise ValueError(f"case_spec does not match frozen {spec['package']} profile")
+            return spec
+
+        def init_by_input_data(self, input_data: InputDataset):
+            spec = self._input_spec(input_data)
             cpu = build_inputs(spec)
             if self.device in {"npu", "pyaclnn"}:
                 self.prepared = npu_inputs(
