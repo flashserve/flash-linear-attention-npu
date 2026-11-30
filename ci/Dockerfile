@@ -56,13 +56,14 @@ RUN set -e; \
         "${ASCEND_PYTORCH_RELEASE_VERSION}"-pytorch*) ;; \
         *) echo "TORCH_NPU_RELEASE_TAG must belong to ${ASCEND_PYTORCH_RELEASE_VERSION}: ${TORCH_NPU_RELEASE_TAG}" >&2; exit 2 ;; \
       esac; \
-      python3 -m pip install "torch==${TORCH_VERSION}"; \
+      python3 -m pip install --extra-index-url https://download.pytorch.org/whl/cpu "torch==${TORCH_VERSION}+cpu"; \
       torch_npu_url="${TORCH_NPU_WHL_URL:-https://gitcode.com/Ascend/pytorch/releases/download/${TORCH_NPU_RELEASE_TAG}/${TORCH_NPU_WHL}}"; \
       curl -fL --retry 3 --retry-delay 2 \
         -o "/tmp/${TORCH_NPU_WHL}" \
         "${torch_npu_url}"; \
       python3 -m pip install "/tmp/${TORCH_NPU_WHL}"; \
       rm -f "/tmp/${TORCH_NPU_WHL}"; \
+      python3 -c 'import sys, torch; assert torch.__version__ == sys.argv[1] and torch.version.cuda is None, (torch.__version__, torch.version.cuda)' "${TORCH_VERSION}+cpu"; \
       python3 -c 'from importlib import metadata; assert metadata.version("torch-npu") == "'"${TORCH_NPU_VERSION}"'"; print("torch-npu", metadata.version("torch-npu"))'; \
     fi; \
     python3 -m pip uninstall -y triton || true; \
