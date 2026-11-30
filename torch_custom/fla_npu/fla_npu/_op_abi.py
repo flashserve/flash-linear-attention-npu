@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import re
+import struct
 import subprocess
 from pathlib import Path
 
@@ -30,6 +31,7 @@ _EXECUTE_SIGNATURE = ("void*", "uint64", "executor*", "stream")
 MANIFEST_NAME = "abi_manifest.json"
 LIBRARY = "op_api/lib/libcust_opapi.so"
 INCLUDE = "op_api/include/aclnnop"
+INNER_INCLUDE = "op_api/abi/inner"
 # Explicit, source-audited legacy contract. The public header contains only
 # l0op::SolveTri; the C entry definitions live in op_api/aclnn_solve_tri.cpp.
 KNOWN_CONTRACTS = {
@@ -119,8 +121,12 @@ def parameter_kind(param: str) -> str:
 
 
 def public_prototypes(include_dir: Path, wanted: set[str] | None = None) -> dict[str, tuple[str, ...]]:
+    return _header_prototypes(sorted(include_dir.glob("aclnn_*.h")), wanted)
+
+
+def _header_prototypes(headers, wanted=None, *, inner_symbols=None) -> dict[str, tuple[str, ...]]:
     signatures: dict[str, tuple[str, ...]] = {}
-    for header in sorted(include_dir.glob("aclnn_*.h")):
+    for header in headers:
         text = strip_comments(header.read_text(encoding="utf-8"))
         for match in _FUNCTION.finditer(text):
             symbol = match[1]
@@ -128,17 +134,22 @@ def public_prototypes(include_dir: Path, wanted: set[str] | None = None) -> dict
                 continue
             signature = tuple(parameter_kind(p) for p in split_params(match[2]))
             if symbol in signatures and signatures[symbol] != signature:
-                raise RuntimeError(f"Conflicting public prototypes for {symbol}")
+                raise RuntimeError(f"Conflicting ACLNN prototypes for {symbol}")
             signatures[symbol] = signature
+            if (inner_symbols is not None and header.name.startswith("aclnnInner_")
+                    and symbol.endswith("GetWorkspaceSize")):
+                inner_symbols.add(symbol.removesuffix("GetWorkspaceSize"))
     return signatures
 
 
-def parse_aclnn_signatures(include_dir: Path, wanted: set[str] | None = None) -> dict[str, tuple[str, ...]]:
-    """Read ``symbol -> parameter kinds`` from public GetWorkspaceSize headers."""
+def parse_aclnn_signatures(include_dir: Path, wanted: set[str] | None = None, *,
+                           inner_symbols: set[str] | None = None) -> dict[str, tuple[str, ...]]:
+    """Read workspace argument kinds and optionally identify symbols from generated Inner headers."""
 
     symbols = None if wanted is None else {s + "GetWorkspaceSize" for s in wanted}
     signatures = {}
-    for symbol, params in public_prototypes(include_dir, symbols).items():
+    headers = sorted(include_dir.glob("aclnn_*.h")) + sorted(include_dir.glob("aclnnInner_*.h"))
+    for symbol, params in _header_prototypes(headers, symbols, inner_symbols=inner_symbols).items():
         if not symbol.endswith("GetWorkspaceSize"):
             continue
         if params[-2:] != _WORKSPACE_TAIL:
@@ -159,10 +170,88 @@ def exported_symbols(library: Path) -> set[str]:
             if line.startswith("aclnn")}
 
 
+def elf_exported_symbols(library: Path) -> set[str]:
+    """Read defined public ACLNN symbols without loading ELF or invoking nm.
+
+    The dynamic symbol table is independent of the JSON contract list, so
+    deleting a complete interface from that list cannot hide an ABI conflict.
+    Both ELF classes and byte orders are accepted; invalid tables fail closed.
+    """
+    data = library.read_bytes()
+
+    def fail():
+        raise RuntimeError(f"Invalid ELF dynamic symbol table: {library}")
+
+    def region(offset, size):
+        if offset < 0 or size < 0 or offset > len(data) or size > len(data) - offset:
+            fail()
+        return data[offset:offset + size]
+
+    if len(data) < 16 or data[:4] != b"\x7fELF" or data[4] not in (1, 2) or data[5] not in (1, 2):
+        fail()
+    order = "<" if data[5] == 1 else ">"
+    is64 = data[4] == 2
+    header_fmt = order + ("HHIQQQIHHHHHH" if is64 else "HHIIIIIHHHHHH")
+    section_fmt = order + ("IIQQQQIIQQ" if is64 else "IIIIIIIIII")
+    symbol_fmt = order + ("IBBHQQ" if is64 else "IIIBBH")
+    header = struct.unpack(header_fmt, region(16, struct.calcsize(header_fmt)))
+    section_offset, section_size, section_count = header[5], header[10], header[11]
+    if not section_offset or section_size < struct.calcsize(section_fmt):
+        fail()
+
+    def section(index):
+        return struct.unpack(section_fmt, region(
+            section_offset + index * section_size, struct.calcsize(section_fmt)))
+
+    if not section_count:  # ELF extended section numbering.
+        section_count = section(0)[5]
+    if not section_count or section_count > (len(data) - section_offset) // section_size:
+        fail()
+    exports = set()
+    found_dynamic_table = False
+    for index in range(section_count):
+        entry = section(index)
+        if entry[1] != 11:  # SHT_DYNSYM
+            continue
+        found_dynamic_table = True
+        offset, size, link, stride = entry[4], entry[5], entry[6], entry[9]
+        if stride < struct.calcsize(symbol_fmt) or size % stride or link >= section_count:
+            fail()
+        region(offset, size)
+        strings_section = section(link)
+        if strings_section[1] != 3:  # SHT_STRTAB
+            fail()
+        strings = region(strings_section[4], strings_section[5])
+        for position in range(offset, offset + size, stride):
+            symbol = struct.unpack(symbol_fmt, region(position, struct.calcsize(symbol_fmt)))
+            name_offset = symbol[0]
+            info, other, defined = symbol[1:4] if is64 else symbol[3:6]
+            if defined == 0 or info >> 4 not in (1, 2) or other & 3 not in (0, 3):
+                continue
+            if name_offset >= len(strings):
+                fail()
+            end = strings.find(b"\0", name_offset)
+            if end < 0:
+                fail()
+            name = strings[name_offset:end]
+            if name.startswith(b"aclnn"):
+                try:
+                    exports.add(name.decode("ascii").split("@", 1)[0])
+                except UnicodeDecodeError:
+                    fail()
+    if not found_dynamic_table:
+        fail()
+    return exports
+
+
+def _vendor_headers(vendor: Path) -> list[Path]:
+    return sorted((vendor / INCLUDE).glob("aclnn_*.h")) + sorted((vendor / INNER_INCLUDE).glob("aclnnInner_*.h"))
+
+
 def _file_hashes(vendor: Path) -> dict[str, str]:
-    paths = [vendor / LIBRARY, *sorted((vendor / INCLUDE).glob("aclnn_*.h"))]
+    paths = [vendor / LIBRARY, *_vendor_headers(vendor)]
     if len(paths) < 2:
-        raise RuntimeError(f"Missing public aclnn headers under {vendor / INCLUDE}")
+        raise RuntimeError(f"Missing ACLNN ABI headers under {vendor}")
     hashes = {}
     for path in paths:
         if not path.is_file() or not path.resolve().is_relative_to(vendor.resolve()):
@@ -172,7 +261,7 @@ def _file_hashes(vendor: Path) -> dict[str, str]:
 
 
 def _contracts(vendor: Path) -> dict[str, tuple[str, ...]]:
-    contracts = public_prototypes(vendor / INCLUDE)
+    contracts = _header_prototypes(_vendor_headers(vendor))
     # Apply only the explicitly audited gap, and only to its own existing header.
     if (vendor / INCLUDE / "aclnn_solve_tri.h").is_file():
         for symbol, signature in KNOWN_CONTRACTS.items():
@@ -183,6 +272,9 @@ def _contracts(vendor: Path) -> dict[str, tuple[str, ...]]:
 def _validate_exports(exports: set[str], contracts: dict[str, tuple[str, ...]]) -> None:
     if not exports:
         raise RuntimeError("No public aclnn exports to validate")
+    missing_inner = {name for name in contracts if name.startswith("aclnnInner")} - exports
+    if missing_inner:
+        raise RuntimeError(f"Missing generated Inner exports: {sorted(missing_inner)}")
     missing = exports - contracts.keys()
     if missing:
         raise RuntimeError(f"Missing public aclnn contracts: {sorted(missing)}")
@@ -224,7 +316,9 @@ def validated_contracts(vendor: Path, *, require_manifest: bool) -> dict[str, tu
         contracts = _contracts(vendor)
         if not contracts:
             raise RuntimeError(f"No base public aclnn contracts under {vendor}")
-        return contracts
+        exports = elf_exported_symbols(vendor / LIBRARY)
+        _validate_exports(exports, contracts)
+        return {symbol: contracts[symbol] for symbol in exports}
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise RuntimeError(f"Invalid ABI manifest object: {path}")
@@ -239,30 +333,52 @@ def validated_contracts(vendor: Path, *, require_manifest: bool) -> dict[str, tu
         raise RuntimeError(f"Invalid ABI contracts in {path}")
     contracts = {s: tuple(v) for s, v in recorded.items()}
     _validate_exports(set(contracts), contracts)
+    exports = elf_exported_symbols(vendor / LIBRARY)
+    if set(contracts) != exports:
+        raise RuntimeError(
+            f"Incomplete ABI manifest: {path}; "
+            f"missing exports={sorted(exports - contracts.keys())}, "
+            f"unexported contracts={sorted(contracts.keys() - exports)}"
+        )
+    _validate_exports(exports, actual)
     if any(actual.get(s) != sig for s, sig in contracts.items()):
-        raise RuntimeError(f"ABI manifest disagrees with public headers: {path}")
+        raise RuntimeError(f"ABI manifest disagrees with ABI headers: {path}")
     return contracts
 
 
 def compare_overlay_to_base(overlay_dir: Path, base_dir: Path) -> list[str]:
-    """Return public aclnn contracts that an existing wheel cannot safely call."""
+    """Validate an overlay and reject changes to contracts shared with the base.
 
+    Additional interfaces are allowed after manifest and two-phase validation.
+    They do not replace any base entry, nor add Python/Stable adapter support.
+    """
+
+    return compare_overlays_to_base([overlay_dir], base_dir)
+
+
+def compare_overlays_to_base(overlay_dirs: list[Path], base_dir: Path) -> list[str]:
+    """Allow additions, but require one ABI per symbol across the active stack."""
     try:
-        overlay = validated_contracts(overlay_dir, require_manifest=True)
         base = validated_contracts(base_dir, require_manifest=False)
     except (OSError, ValueError, RuntimeError) as exc:
         return [str(exc)]
+    seen = {symbol: (signature, base_dir.name) for symbol, signature in base.items()}
     problems: list[str] = []
-    for symbol, signature in sorted(overlay.items()):
-        base_signature = base.get(symbol)
-        if base_signature is None:
-            problems.append(
-                f"{symbol}: not declared by the base wheel (overlay={list(signature)})"
-            )
-        elif base_signature != signature:
-            problems.append(
-                f"{symbol}: overlay={list(signature)} base={list(base_signature)}"
-            )
+    for vendor in overlay_dirs:
+        try:
+            overlay = validated_contracts(vendor, require_manifest=True)
+        except (OSError, ValueError, RuntimeError) as exc:
+            problems.append(f"{vendor.name}: {exc}")
+            continue
+        for symbol, signature in sorted(overlay.items()):
+            if symbol in seen:
+                previous, owner = seen[symbol]
+                if previous != signature:
+                    problems.append(
+                        f"{symbol}: {vendor.name}={list(signature)} {owner}={list(previous)}"
+                    )
+            else:
+                seen[symbol] = (signature, vendor.name)
     return problems
 
 

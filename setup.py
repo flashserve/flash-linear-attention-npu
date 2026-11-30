@@ -513,11 +513,19 @@ validate_build_options()
 
 
 class FlaNpuBuildPy(_build_py):
+    user_options = _build_py.user_options + [
+        ("opp-run=", None, "embed an already built .run package"),
+    ]
+
+    def initialize_options(self):
+        super().initialize_options()
+        self.opp_run = None
+
     def run(self):
         global _EXTERNAL_BUILD_DONE, _RUN_PACKAGE
         if not _EXTERNAL_BUILD_DONE:
             _check_build_environment()
-            _RUN_PACKAGE = _build_run_package()
+            _RUN_PACKAGE = Path(self.opp_run).resolve() if self.opp_run else _build_run_package()
             _build_stable_inplace()
             _EXTERNAL_BUILD_DONE = True
 
@@ -527,9 +535,11 @@ class FlaNpuBuildPy(_build_py):
         super().run()
         run_package = _RUN_PACKAGE or _find_single_run_package()
         _stage_run_package(run_package, Path(self.build_lib) / "fla_npu" / "opp")
+        from build_layer_manifest import write_layer_manifest
+        write_layer_manifest(built_package_dir)
         _stage_offline_bundle(Path(self.build_lib))
         opp_env_src = REPO_ROOT / "torch_custom" / "fla_npu"
-        for name in ("fla_npu_opp_env.py", "fla_npu_opp_env.pth", "fla_npu_opp_manage.py"):
+        for name in ("fla_npu_coexist.py", "fla_npu_opp_env.py", "fla_npu_opp_env.pth", "fla_npu_opp_manage.py", "fla_npu_wheel_overlay.py"):
             src = opp_env_src / name
             if src.exists():
                 shutil.copyfile(str(src), str(Path(self.build_lib) / name))

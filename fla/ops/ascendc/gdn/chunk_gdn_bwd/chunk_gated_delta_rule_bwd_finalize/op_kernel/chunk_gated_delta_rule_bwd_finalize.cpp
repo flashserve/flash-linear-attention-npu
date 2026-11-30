@@ -1,5 +1,5 @@
 #include "kernel_operator.h"
-#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
 #ifndef TORCH_MODE
 #include "lib/matmul_intf.h"
 #endif
@@ -23,7 +23,7 @@ struct DTypeTraits<TPL_FP32> { using type = float; };
 } // namespace GDN
 
 #ifndef TORCH_MODE
-#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
 template <int D_T_Q, int D_T_G, bool USE_QK_L2NORM, bool USE_BETA_SIGMOID, bool USE_EXP2,
           bool ENABLE_MHA_OWNER>
 #else
@@ -48,15 +48,15 @@ __global__ __aicore__ void chunk_gated_delta_rule_bwd_finalize(
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
 
     using QType = typename GDN::DTypeTraits<D_T_Q>::type;
-#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
     using GType = typename GDN::DTypeTraits<D_T_G>::type;
     if constexpr (ENABLE_MHA_OWNER) {
-        GDN::A2FinalizeRun<QType, GType, 128, 64, USE_QK_L2NORM, USE_BETA_SIGMOID, USE_EXP2, true>(
+        GDN::A2FinalizeDispatch<QType, GType, 128, 64, USE_QK_L2NORM, USE_BETA_SIGMOID, USE_EXP2, true>(
             q, k, v, v_new, dO, du, g, beta, h, dh, A, q_rstd, k_rstd, beta_raw,
             cu_seqlens, chunk_indices, dq, dk, dv, dbeta, dg, userWorkspace, tilingData);
     } else {
     #define GDN_RUN_A2(V, BT) \
-        GDN::A2FinalizeRun<QType, GType, V, BT, USE_QK_L2NORM, USE_BETA_SIGMOID, USE_EXP2>( \
+        GDN::A2FinalizeDispatch<QType, GType, V, BT, USE_QK_L2NORM, USE_BETA_SIGMOID, USE_EXP2, false>( \
             q, k, v, v_new, dO, du, g, beta, h, dh, A, q_rstd, k_rstd, beta_raw, \
             cu_seqlens, chunk_indices, dq, dk, dv, dbeta, dg, userWorkspace, tilingData)
         if (tilingData.chunkSize == 64) {
@@ -110,6 +110,11 @@ __global__ __aicore__ void chunk_gated_delta_rule_bwd_finalize(
                  kbgDoGWorkspace,
                  beta_raw, dbeta, dsWorkspace, dqStage12Workspace, dv,
                  dk0Workspace, dk0Workspace, &tilingData, &pipe);
+        if (tilingData.headRatio > 4) {
+            GM_ADDR ws0 = userWorkspace + 7 * workspaceRegionBytes;
+            GM_ADDR ws1 = ws0 + static_cast<int64_t>(AscendC::GetBlockNum()) * GDN::GVA_ACC_CORE_BYTES;
+            vec.SetGvaAccumulators(ws0, ws1);
+        }
         vec.Process();
     }
 #endif

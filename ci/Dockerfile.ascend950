@@ -1,4 +1,6 @@
-FROM swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-950-ubuntu22.04-py3.12
+# Official CANN Dockerfile: Ascend/cann-container-image, 9.2.1-950-ubuntu22.04-py3.12.
+# Native x86_64 and aarch64 builds share this file; wheels follow the native CPU.
+FROM swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.1-950-ubuntu22.04-py3.12
 
 ARG PREWARM_THIRD_PARTY=true
 ARG INSTALL_TORCH_NPU=true
@@ -133,6 +135,10 @@ RUN set -e; \
     python3 -c 'import pybind11; print(pybind11.__file__)'; \
     python3 -c "from triton import Config; print('triton Config OK')"
 
+# Install the official ATK wheel matching the image's CPython ABI and native CPU.
+COPY ci/atk_release.py /tmp/fla-ci/atk_release.py
+RUN python3 /tmp/fla-ci/atk_release.py --install
+
 RUN if [[ "${PREWARM_THIRD_PARTY}" == "true" ]]; then \
       mkdir -p /opt/fla-ci/third_party/pkg; \
       download() { \
@@ -171,10 +177,10 @@ RUN if [[ "${PREWARM_THIRD_PARTY}" == "true" ]]; then \
       download "https://gitcode.com/cann-src-third-party/json/releases/download/v3.11.3/include.zip" \
         /opt/fla-ci/third_party/pkg/include.zip; \
       clone_at "https://gitcode.com/cann/opbase.git" \
-        c8d83f3e57a63a7375e89a2d6937452c0ae2e522 \
+        c8cfc45e350d4e07cd8cab8448d3b40f9727ea4c \
         /opt/fla-ci/third_party/opbase; \
       clone_at "https://gitcode.com/cann/catlass.git" \
-        41bf90da655bba3c66d0acd7e00abe33960ecfd6 \
+        3a6b66970ea1469fb566eb5f50afa9a469606e92 \
         /opt/fla-ci/third_party/catlass; \
     fi
 

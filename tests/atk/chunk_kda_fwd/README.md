@@ -16,7 +16,8 @@
 - `chunk_size` 支持 `32` 和 `64`；chunk32 仅用于 Ascend950 的 `ChunkKdaFwdFused` 融合路径，
   并要求 `K=V=128`、BF16 q/k/v、safe gate、核内 q/k L2 norm 和 beta sigmoid。其它取值
   （含 `128`）在参数校验阶段返回 `ACLNN_ERR_PARAM_INVALID`，负向用例覆盖该类拦截；
-  rank-4 变长输入要求 `B=1`，逻辑序列数最多 `1024`。
+  rank-4 变长输入要求 `B=1`，逻辑序列数最多 `1024`；chunk32 的 varlen 支持
+  `BSND/BNSD`（均 `B=1`）、`TND/NTD`。
 - `use_gate_in_kernel=true` 时必须提供 `A_log`；`safe_gate=true` 时 `lower_bound` 取 `[-5,0)`。
 - `initial_state` 如提供，末两维由 `state_v_first` 解释为 `[K,V]` 或 `[V,K]`。
 

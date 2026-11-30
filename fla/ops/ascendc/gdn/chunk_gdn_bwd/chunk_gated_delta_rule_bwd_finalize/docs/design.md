@@ -1,6 +1,38 @@
 # GDN backward finalize 全融合 Ascend C 算子设计
 
-方案设计规则版本：`V1`
+方案设计规则版本：`V2`（#810 增量沿用评审确认的完整 HV owner 映射）
+
+## A5 G>4 增量（#810）
+
+接口范围以 [api.md](api.md) 为准。下文旧分组/partial/S15 描述适用于 G≤4；
+A2/A3 保持第 6 节。新增路径仅改变调度和 S14 后归约，不改变 S0～S14 数学边界。
+
+- 逻辑任务 (chunk,hk)，N=Nc×HK，C=min(availableAic,N)，grid-stride 领取。
+  每任务 ceil(G/4) 个窗口；hvBase=hk×G+4w，taskCount=min(4,G−4w)。
+  r%2 选择 AIV，r/2 选择本轮槽；每个 Cube stage 连续处理本轮所有 r。
+- bank 每个有效物理窗口切换，跨 HK 连续；S14 每轮重新载入 q 槽0，
+  同 AIV 的第二个 HV 复用。Q/K 使用真实 int64_t G。
+- 原七区 R=C×8×64×128×2 字节保留。WS0=U+7R，
+  WS1=WS0+C×65536；各 AIV/core 各有 dq、dk 两份 FP32 [64,128]。
+  用户 workspace=7R+2C×65536；G≤4 仍为7R，无公开 ABI 变化。
+- 每任务由 AIV0 普通写零四份矩阵；两 AIV 用 mode-1 ID 8～10 汇合。
+  phase 每次汇合模3递增，不按 G 或 HK 重置。每窗口 S14 后再次汇合，
+  随后按原 mode-2 归还 AIC 的组末 token。
+- S14 BF16 dq_hv/dk_raw 扩为 FP32 后分别 atomic 到本 AIV 区，立即
+  Set/Wait MTE3_V，确保每笔 atomic 完成才复用 scratch 和发下一笔。
+  dg 按原 dtype 普通写出。没有同地址多写入者。
+- scratch=UB[176,208) KiB，仅 S12 的 MTE3 完成后使用；
+  mergeAcc=[0,32)，dqFinal=[64,80)，dkFinal=[112,128)。
+  末轮 AIV0 先合并 dq 再 dk，固定 FP32(WS0+WS1) 后一次 BF16 舍入。
+  可选 norm 在独立 V_MTE2 Wait/Set 内重新载入 q/k/rstd。
+- 原 stateVToMte2 两份整组周期保持；stage12Mte3ToMte2 只归还本轮活跃槽。
+  AIV1 无 head 的尾窗仍参加握手。最终输出有 MTE3_V 完成等待，才允许新任务清零。
+  原 L1/L0 轮转及全部物理地址不变。
+
+典型任务：B=1,HK=16,HV=128,T=11264 时 N=2816、物理窗=5632；
+变长16×1024时 N=4096、物理窗=8192。C=28 时用户 workspace=28 MiB，
+其中显式新增3.5 MiB；此数不是父链峰值增量实测值。性能以父链完整调用
+t_FLAU≤1.25×t_FLA 为目标，子算子独立耗时用于定位。
 
 ## 1. 目标
 
@@ -26,7 +58,7 @@ chunk_bwd_dqkwg
 [`chunk_gated_delta_rule_bwd_dhu`](https://github.com/flashserve/flash-linear-attention-npu/tree/main/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu)
 的混合 AIC/AIV、定长/变长 offset helper、跨核同步和 workspace 管理方式，但采用不同的
 逻辑分核：**只按 chunk 分核，不按 head 分核**。每个 chunk task 在核内遍历所有
-`HK/HV` head。本版本仅支持 GVA 比例 `1:1`--`1:4`，即 `G=HV/HK in {1,2,3,4}`。
+`HK/HV` head。此处描述 A5 的原分组路径，对应 `G=HV/HK in {1,2,3,4}`。
 核内使用动态 HV 任务组：`G=3` 时组大小取 3，`G=1/2/4` 时取 4。对每个
 任务组，两个 AIV 按任务序号交错承包完整 HV：AIV0 处理 0、2、4...，AIV1
 处理 1、3、5...，不切分单个 HV 内部数据。两个 AIV 不设置 stage 级汇合；每个
@@ -929,7 +961,10 @@ UB[247.5,248)  空闲；S12 已完成 bg 的末次消费
 
 操作流程：
 
-1. `q` 从 GM 搬入；本 Stage 不读取 `q_rstd/k_rstd`。
+1. `q` 从 GM 搬入；本 Stage 不读取 `q_rstd/k_rstd`。`q` 复用 S12 的
+   `do_g` 物理区，搬入前复用当前空闲的 `stateVToMte2[qSlot]` 成对
+   set/wait，保证 S12 的 V 消费及 MTE3 读完后，MTE2 才能覆盖该区；
+   `q` 驻留复用、不再次搬入时不增加事件。
 2. 单次 VF 完成 `dk_raw_hv`、三个点积和 `dg` reverse suffix sum；`dg` 以
    FP32 驻留。FP32 ABI 直接写回，BF16 ABI 仅在最终 MTE3 前打包。
 3. `dq_hv` 写入 `dqStage12Workspace`，`dk_raw_hv` 写入
@@ -1373,13 +1408,27 @@ tensor 语义。任何复用都必须以真实末次消费者完成为前提。
 
 ### 6.1 接口、任务域与架构分派
 
-设备入口以 `__CCE_AICORE__ == 220` 选择 `arch22`；Host 以 `DAV_2201` 分派 A2/A3。
-构建期隔离由 [Finalize Host CMake](../op_host/CMakeLists.txt) 和
-[Bwd Host CMake](../../chunk_gated_delta_rule_bwd/op_host/CMakeLists.txt) 按目标 SoC 生成。
+设备入口以 `defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)` 选择 `arch22`；Host 以
+`GetCurNpuArch() == NpuArch::DAV_2201` 分派 A2/A3。[Finalize Host](../op_host/CMakeLists.txt) 和
+[Bwd Host](../../chunk_gated_delta_rule_bwd/op_host/CMakeLists.txt) 同时编入两套实现，不再通过
+`*_ENABLE_ARCH22` 构建别名选择平台。
 
 TilingKey 由 g/beta 存储类型、norm、sigmoid、exp2 和 `ENABLE_MHA_OWNER` 组成，共 32 组；
 BT/V 的四种几何在同一设备入口内选择。owner=true 仅用于主矩阵 BF16、K128、BT64、V128、HK=HV；
 其余规格使用 owner=false 模板。
+
+布局由 kernel 入口读取 `tilingData.layout` 后统一选择 BNSD/BSND 编译期实例，再传播到 DQ、WY
+及 QK 尾处理的私有模板。AIC/AIV 使用同一个选择，热循环中的地址、stride 和搬运分支由
+`if constexpr` 消除。该选择独立于原 32 个 TilingKey，不改变 tiling data ABI、任务映射、数值
+运算、workspace 公式和 ready/free 顺序；arch35 沿用现有路径。两种布局均按自身数据布局选择，
+所有支持的 shape 复用相同实例规则。
+
+BNSD 分支直接复用已有的行基地址：DQ 的 q/k 读地址与同任务 dq/dk 写地址一致，
+提前计算一次并复用，避免在 `QkOffset` 中再次计算固定长度 batch 商及 HK/HV 换算；
+WY 的 K/V 读与 dv 写使用任务已算出的 `keyBase_` / `valueBase_`，走原连续行拷贝。
+BSND 保留公开张量的跨 head 行步长和对应地址公式，两者用 `if constexpr (IS_BSND)` 选择。
+复用保持原有 64 位行基地址，不额外把 `task.*Bos + rowOffset_` 截断为 32 位；
+涉及的输入输出元素、有效行、拷贝字节数、ping-pong 索引及事件顺序保持一致。
 
 令 `N=totalChunkNum`、`R=HV/HK`、`C=blockDim=min(AIC 可用数,N)`、`S=B*HV*T`、`Q=B*HK*T*K`。
 定长 `N=B*ceil(T/BT)`，task 映射为 `b=task/chunkNumForT`、`ci=task%chunkNumForT`、
@@ -1393,7 +1442,7 @@ BT/V 的四种几何在同一设备入口内选择。owner=true 仅用于主矩�
 DQ 逻辑任务 `task=chunk*P+partition` 按 `task=core,core+C,...` 分发，head 区间为
 `[partition*HK/P*R,(partition+1)*HK/P*R)`，完整 HK 组不跨 mixed core，也不跨 core 原子归约。
 Cube/Vector 共用 U32 资格选择 `Process<true/false>`，P>1 或不满足资格时走 wide；
-P 仅改变逻辑任务和 head 范围，launch、tiling 与 workspace 不变，不额外拆分 HV 工作项。
+P 改变逻辑任务和 head 范围，Host/device 共用该 P 计算分区 scratch 容量，HV 工作项保持完整。
 
 WY 按 chunk 跨 C 分发，每个 task 遍历完整 HV。一般路径由两个 AIV 横切 row tile；
 满足地址不重叠和几何准入时，BT64/V128 的 MHA 或偶数 GVA 由两个 AIV 分别承包完整 head。
@@ -1420,9 +1469,9 @@ GateTail 由一个 AIV 独占 `(chunk,head group)`：BT64 每组最多 128 个 h
 | DQ D-Vector | decay/两项合并、完整 HK 组归约得到 BF16 dk1；FP32 dg1 | dk1/dg1 保留到最终尾段 |
 | WY S0-Vector | kbg/kbeta/vb（保留原 BF16 cast） | 写入 WY 当前 4-slot 窗口，通知 Cube |
 | WY Cube/Vector | 原 A 转置矩阵链：`A^T @ dw`、`A^T @ du`、`k @ k^T`、`dw @ kbg^T + du @ vb^T`、`dA @ A^T`、`A^T @ dA`、`dD^T @ k`、`dD @ kbeta`；中间 Vector 保留原三角 mask、gate 与 cast | 完整沿用私有 cube/vector 的四个窗口 pass 与 ready 次序 |
-| WY 输出-Vector | 完整 HK 组得到 BF16 dk2；BF16 dv、FP32 dbeta32/dg2 | dk2/dbeta32/dg2 保留到最终尾段；dv 直接是最终输出 |
+| WY 输出-Vector | 完整 HK 组得到 BF16 dk2；BF16 dv、FP32 dbeta32/dg2 | 紧凑 DK 每批交给 QK，dbeta32/dg2 保留到 gate 尾段；dv 直接是最终输出 |
 | A2 S3-Vector | `dg=reverse_cumsum_chunk(dg1+dg2)`；可选 `dbeta=dbeta32*sigmoid(beta_raw)*(1-sigmoid(beta_raw))` | FP32 内部计算，最终才转 g/beta dtype；dg 不另乘 ln(2) |
-| A2 S4-Vector | `dkRaw=BF16(FP32(dk1)+FP32(dk2))`；可选 `rstd*(d-y*sum(y*d))` | dq/dk 最终 CAST_RINT；不开 norm 时保留 dq1/dkRaw |
+| A2 QK-Vector | `dkRaw=BF16(FP32(dk1)+FP32(dk2))`；可选 `rstd*(d-y*sum(y*d))` | 紧凑 DK 在 WY 每批内执行，全 T fallback 在 S4 执行；dq/dk 最终 CAST_RINT |
 
 S3 合并两支 FP32 DG，用 Gather 将 `[head,row]` 转为 `[row,head]`。各 head 独立令 `s[m]=+0`，
 按 `r=m-1,...,0` 执行 `s[r]=FP32(s[r+1]+x[r])`；一条 Add 同时推进 head group 的各 lane，
@@ -1436,25 +1485,55 @@ S0→DQ、DQ→WY、WY→尾段共三次 `SyncAll<false>()`，所有 AIC/AIV 均
 ### 6.3 Workspace 结构与搬运
 
 Host/device 共用 `arch22/chunk_gated_delta_rule_bwd_finalize_workspace.h` 的
-`A2FinalizeWorkspaceLayout(t,C)`。Host 分配 `libApiBytes+layout.totalBytes`，device 从
+`A2FinalizeWorkspaceLayout(t,C,fp32Gate)`。Host 分配 `libApiBytes+layout.totalBytes`，device 从
 `GetUserWorkspace` 解释以下区域；每区末尾按 512B 对齐，offset 单位为字节。
+
+K128/V128 时，DQ 的 dq1、dk1、dw 分别驻留在最终 dq、dk、dv 输出中。WY 对当前 chunk 的
+dw 完成末次读取后才写最终 dv，QK 在两支 DK 齐备后更新 dq/dk。V256 使用独立 dq1、dk1、dw。
+FP32 g/beta 使用最终 dg、dbeta 保存 dg1、dbeta32，BF16 保留两份 FP32 workspace。
+g32、beta32 和 dg2 各自保留独立区域。
 
 | 顺序 | 区域与逻辑字节数 | producer → consumer |
 | --- | --- | --- |
 | 0 | g32，`4*S` | S0 → DQ/WY |
 | 1 | beta32，`4*S` | S0 → WY |
 | 2/3 | 可选 h/dh KV，各 `2*N*HV*K*V` | S0 → DQ；stateVFirst=false 时各 0B、直接使用输入 |
-| 4/5/6 | dq1/dk1/dk2，各 `2*Q` | DQ/WY → QK |
-| 7 | dw，`2*S*K` | DQ → WY |
-| 8/9/10 | dg1/dg2/dbeta32，各 `4*S` | DQ/WY → GateTail |
+| 4/5 | dq1/dk1，各 `2*Q` 或 0B | DQ → QK，V128 使用最终 dq/dk |
+| 6 | dk2，`2*C*slots*HK*BT*K` 或 `2*Q` | WY → 当前 core 批尾 QK，或全 T QK |
+| 7 | dw，`2*S*K` 或 0B | DQ → WY，V128 使用最终 dv |
+| 8 | dg1，`4*S` 或 0B | DQ → GateTail，FP32 使用最终 dg |
+| 9 | dg2，`4*S` | WY → GateTail |
+| 10 | dbeta32，`4*S` 或 0B | WY → GateTail，FP32 使用最终 dbeta |
 | 11 | DQ/WY 临时区，`max(DQ_bytes,WY_bytes)` | DQ 结束 barrier 后才能改变为 WY 语义 |
 
-令 `BK=2*C*HV*BT*K`、`BB=2*C*HV*BT*BT`，
+每 core 的 DK 槽保存 `[HK,BT,K]`。两槽总容量严格小于全 T DK 时选择 `slots=2`，
+仅单槽能省空间时选择 `slots=1`，其余保留全 T 路径。容量乘积、对齐和额外乘 2 均先检查上界。
+槽号来自本 core 已拥有的 chunk 序号。奇数末批只处理有效槽，变长批尾重建真实任务信息。
+
+一批完整 HV 输出完成后，两个 AIV 以 mode `0x1` 的 flag 10 发布数据，随后分别处理
+`hk=subBlockId,subBlockId+2,...` 的完整 Q/K 行。QK 消费完全部有效槽后再次同步，双方才允许
+覆盖下一批槽。当前 AIV 没有 HK 工作时仍参与两次同步。QK 借用 WY 已消费完的
+inputPing/inputPong 区域，按 32 行 tile 预取两路 rstd，合并 Q/K 的 FP32 归约并保持原
+BF16 CAST_RINT 边界。全 T fallback 继续在全核 WY 退出后执行独立 QK tail。
+
+令 `H=DqWorkspaceHeads(t,C,P)`、`BK=2*C*H*BT*K`、`BB=2*C*H*BT*BT`，
 `DQ_bytes=4*BK+2*BB+align512(4*C*HV)`：四个 BTxK、两个 BTxBT 矩阵及 FP32 dg_last。
 令 `k=2*BT*K`、`v=2*BT*V`、`m=2*BT*BT`，`WY_bytes=C*4*(5*k+2*v+7*m)`；
 每核 4 个 slot，每 slot 为 `5*k+2*v+6*m`，另有四份 KKT 共 `4*m`。持久结果与临时区不重叠。
-DQ 分区不新增区域、slot 或跨阶段驻留；评分在 U32 资格内以 U64 计算 `N*P` 并检查 INT64 上界，
+V128 取 `H=HV/P`，各 core 的 scratch 按分区内 head 索引。V256 仅在 compact DQ 主导共享
+临时区容量时取 `HV/P`，其余取 HV。评分在 U32 资格内以 U64 计算 `N*P` 并检查 INT64 上界，
 由 `P|HV` 得 `score<=N*HV<=UINT32_MAX²`。
+
+A2/A3 的 Finalize 和完整 Bwd 在 ACLNN 层将输出别名类别加入 executor cache 身份，
+并使用同一 mask 调用私有输出准备函数。可能覆盖输入或其他输出的目标使用独立临时输出，
+kernel 完成后由 ACLNN 层按输出顺序显式 CopyNpuToNpu 回写。别名检测、分配和回写位于
+`op_host/arch22/aclnn_chunk_gated_delta_rule_bwd_finalize_output_arch22.h`。L0 沿用原接口和
+launcher。实际地址、view offset、跨度溢出和未绑定 storage 均参与保守判断。
+A5 沿用原 DFX/cache 参数、L0 调用及计算流程。A2/A3 的 DFX guard 覆盖完整构图过程。
+五输出的显式回写顺序为 `dq → dk → dv → dbeta → dg`，输出之间共享地址时，重叠字节最终保留
+顺序较后输出写入的值。五输出互不重叠时分别验证完整数值。临时输出与显式拷贝计入同一 executor，
+workspace 以本次 GetWorkspaceSize 返回值为准。公开约束见[Finalize 输出存储关系](api.md#输出存储关系)，
+完整 Bwd 的布局和输出处理见[完整 Bwd 输出存储关系](../../chunk_gated_delta_rule_bwd/README.md#输出存储关系)。
 
 S0 对 g/beta 各读一次、写 FP32 一次；state 转置各读写一次。GateTail 对 dg1/dg2/dbeta32
 各读一次，sigmoid 开启时另读 beta_raw 一次，最终 dg/dbeta 各写一次。QkTail 对 dq1/dk1/dk2
@@ -1522,7 +1601,8 @@ L0A/L0B 各两份；L0C 按 `BT*max(K,V)*sizeof(acc)` 与容量选择一份或�
 | DQ CrossCore credit 3 | 每 task B-Vector 写 ds 后发一次，C-Cube 读 ds 前等一次 |
 | DQ CrossCore clear 4 | 每 AIV 启动预置三次；B/C/D 各发一次；Cube 每 task 等三次、全部 task 后再等三次；总数 `3+3*M` 完全相等 |
 | DQ CrossCore 0x1 / flag 8 | 两 AIV 在 A-Vector 对齐 dg_last 地址复用；与 HardEvent 命名空间独立 |
-| WY CrossCore 2/4 | 保留原 Arch::CrossCoreFlag 对象及四个窗口 pass 的发布/等待次序；未使用 ReversePhase 协议 |
+| WY CrossCore 2/4 | 保留原 Arch::CrossCoreFlag 对象及四个窗口 pass 的发布/等待次序，BT64 短尾窗口在推进前执行 PIPE_ALL |
+| WY CrossCore 0x1 / flag 10 | 每批先发布完整 DK 槽，再释放全部 QK 消费，两个 AIV 均参加 |
 | WY MTE1_MTE2 0..7 | scratch 0/2、DU 1/3、K 4/5、DW 6/7；BT64/V128 保留既有 DW/K 共用 4/5 事件的等待/返还顺序 |
 | WY M_MTE1 0..3 | L0A 0/2、L0B 1/3 的 ping/pong ready/free |
 | WY FIX_M、M_FIX 0/1 | L0C 消费/释放，使用一槽时不等待未初始化的第二槽 |
@@ -1538,10 +1618,10 @@ AIC: DQ Cube（含原末尾三次 WaitClear）
 AIV: DQ Vector -> PipeBarrier ALL -> TPipe Reset
 所有 AIC/AIV: PipeBarrier ALL -> SyncAll(false)
 AIC: WY InitPipeFlags -> WY Cube -> 原 HardEvent 全部末次消费
-AIV: WY Vector -> ReleaseVectorEvents -> PipeBarrier ALL -> TPipe Reset
+AIV: WY Vector（紧凑 DK 每批发布 -> QK -> 释放）-> ReleaseVectorEvents -> PipeBarrier ALL -> TPipe Reset
 所有 AIC/AIV: PipeBarrier ALL -> SyncAll(false)
 所有 AIV: GateTail -> PipeBarrier ALL -> TPipe Reset
-所有 AIV: QkTail -> PipeBarrier ALL -> TPipe Reset -> 返回
+全 T DK fallback 的 AIV: QkTail -> PipeBarrier ALL -> TPipe Reset -> 返回
 ```
 
 DQ Cube 退出前已经清空 clear；跨阶段 SyncAll 不能替代 DQ/WY 内部 ready/free 和本地事件。
@@ -1567,3 +1647,13 @@ subnormal、NaN/Inf 和 sigmoid 饱和端点单独验证，不由有限值精度
 实际测试入口、标准和结果见 [ATK README](../../../../../../../tests/atk/chunk_gated_delta_rule_bwd_finalize/README.md)。
 完整有效 chunk 的 FLOP 上界：DQ 为 `2*HV*(3*BT*K*V + BT^2*(V+3*K))`，
 WY 为 `2*HV*(5*BT^2*K + 2*BT^2*V + 2*BT^3)`；KKT 共享可减少重复项。
+
+### 6.6 私有 tiling 常量传播
+
+`A2FinalizeRun` 保持内联，在入口已确定的布局与 V/BT 几何实例中创建私有 tiling 副本，
+将 `layout`、`V`、`chunkSize` 赋为当前模板参数。Host 支持 BNSD/BSND、V128/256、BT64/128；
+owner 分支使用既有 V128/BT64。三个字段与该实例的合法输入值一致，其余字段原样复制。
+下游 workspace 选择、输出复用以及 DQ/WY helper 因此能够继续传播这些常量。
+
+该副本只用于当前内核实例，公开 tiling ABI、TilingKey、Host workspace 计算、同步事件及
+跨阶段生命周期均沿用现有合同。所有支持的 shape 使用相同实例规则，地址计算保持 64 位。
