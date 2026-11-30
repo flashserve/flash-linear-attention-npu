@@ -21,7 +21,6 @@ constexpr uint32_t MATRIX_BYTES = MATRIX_ELEMS * sizeof(uint16_t);
 constexpr uint32_t STATE_BYTES = STATE_ELEMS * sizeof(uint16_t);
 constexpr uint32_t SMALL_SLOT_BYTES = CHUNK_SIZE_64 * sizeof(float);
 constexpr uint32_t SMALL_GROUP_BYTES = HEAD_COUNT * SMALL_SLOT_BYTES;
-constexpr uint32_t L0_SLOT_BYTES = 16 * 1024;
 constexpr uint32_t UB_TOTAL_BYTES = 0x5D000;
 constexpr uint32_t L1_TOTAL_BYTES = 0x72000;
 static_assert(2 * SLOT_COUNT <= 8, "Each local HardEvent direction has a bounded event pool.");

@@ -115,7 +115,8 @@ public:
                     Stage13(chunk, hvBase + r, r);
                     NotifyVector();
                 }
-                WaitVector<PIPE_FIX>(); // S14 free bounds both ordered counters.
+                // Consume S14 free on the same FIFO as the next window's S0 ready.
+                WaitVector();
                 ++windowSerial_;
             }
         }
@@ -150,11 +151,11 @@ private:
         Allocate<AscendC::HardEvent::MTE1_MTE2>(residentFree_, 2 * HEAD_COUNT, true);
         Allocate<AscendC::HardEvent::MTE2_MTE1>(residentReady_, 2 * HEAD_COUNT, false);
         Allocate<AscendC::HardEvent::FIX_MTE1>(l1ResultReady_, HEAD_COUNT, false);
-        Allocate<AscendC::HardEvent::M_MTE1>(aFree_, SLOT_COUNT, true);
-        Allocate<AscendC::HardEvent::M_MTE1>(bFree_, SLOT_COUNT, true);
-        Allocate<AscendC::HardEvent::MTE1_M>(operandReady_, SLOT_COUNT, false);
-        Allocate<AscendC::HardEvent::FIX_M>(cFree_, SLOT_COUNT, true);
-        Allocate<AscendC::HardEvent::M_FIX>(resultReady_, SLOT_COUNT, false);
+        Allocate<AscendC::HardEvent::M_MTE1>(aFree_, L0_SLOT_COUNT, true);
+        Allocate<AscendC::HardEvent::M_MTE1>(bFree_, L0_SLOT_COUNT, true);
+        Allocate<AscendC::HardEvent::MTE1_M>(operandReady_, L0_SLOT_COUNT, false);
+        Allocate<AscendC::HardEvent::FIX_M>(cFree_, L0_SLOT_COUNT, true);
+        Allocate<AscendC::HardEvent::M_FIX>(resultReady_, L0_SLOT_COUNT, false);
     }
 
     __aicore__ inline void ReleaseEvents()
@@ -162,11 +163,11 @@ private:
         Release<AscendC::HardEvent::MTE1_MTE2>(residentFree_, 2 * HEAD_COUNT, true);
         Release<AscendC::HardEvent::MTE2_MTE1>(residentReady_, 2 * HEAD_COUNT, false);
         Release<AscendC::HardEvent::FIX_MTE1>(l1ResultReady_, HEAD_COUNT, false);
-        Release<AscendC::HardEvent::M_MTE1>(aFree_, SLOT_COUNT, true);
-        Release<AscendC::HardEvent::M_MTE1>(bFree_, SLOT_COUNT, true);
-        Release<AscendC::HardEvent::MTE1_M>(operandReady_, SLOT_COUNT, false);
-        Release<AscendC::HardEvent::FIX_M>(cFree_, SLOT_COUNT, true);
-        Release<AscendC::HardEvent::M_FIX>(resultReady_, SLOT_COUNT, false);
+        Release<AscendC::HardEvent::M_MTE1>(aFree_, L0_SLOT_COUNT, true);
+        Release<AscendC::HardEvent::M_MTE1>(bFree_, L0_SLOT_COUNT, true);
+        Release<AscendC::HardEvent::MTE1_M>(operandReady_, L0_SLOT_COUNT, false);
+        Release<AscendC::HardEvent::FIX_M>(cFree_, L0_SLOT_COUNT, true);
+        Release<AscendC::HardEvent::M_FIX>(resultReady_, L0_SLOT_COUNT, false);
     }
 
     __aicore__ inline void BeginInput(uint32_t event)
@@ -219,50 +220,45 @@ private:
                                Catlass::Arch::PositionGM{});
     }
 
-    // Every emitted N tile owns one 16-KiB L0C slot through Fixpipe.
-    // A/B independently rotate on every MMAD; no 128-column B occupies L0B.
-    template <typename TileCopy, typename TensorA, typename TensorB, typename TensorC>
+    template <typename TileCopy, bool INIT = true, typename TensorA, typename TensorB, typename TensorC>
     __aicore__ inline void Mmad(const TensorA &a, const TensorB &b, const TensorC &c,
-                               uint32_t cSlot, uint32_t m, uint32_t n, uint32_t k,
-                               uint32_t column, bool init)
+                                uint32_t slot, uint32_t m, uint32_t n, uint32_t k)
     {
-        const uint32_t aSlot = aSerial_++ % SLOT_COUNT;
-        const uint32_t bSlot = bSerial_++ % SLOT_COUNT;
         auto l0a = tla::MakeTensor(
-            resource_->l0ABuf.template GetBufferByByte<DT>(aSlot * L0_SLOT_BYTES),
+            resource_->l0ABuf.template GetBufferByByte<DT>(slot * L0_A_BYTES),
             tla::MakeLayout<DT, typename TileCopy::LayoutTagL0A>(m, k), Catlass::Arch::PositionL0A{});
         auto l0b = tla::MakeTensor(
-            resource_->l0BBuf.template GetBufferByByte<DT>(bSlot * L0_SLOT_BYTES),
+            resource_->l0BBuf.template GetBufferByByte<DT>(slot * L0_B_BYTES),
             tla::MakeLayout<DT, typename TileCopy::LayoutTagL0B>(k, n), Catlass::Arch::PositionL0B{});
         auto tileA = tla::GetTile(a, tla::MakeCoord(0, 0), tla::MakeShape(m, k));
-        auto tileB = tla::GetTile(b, tla::MakeCoord(0, column), tla::MakeShape(k, n));
-        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(aFree_[aSlot]);
-        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(bFree_[bSlot]);
+        auto tileB = tla::GetTile(b, tla::MakeCoord(0, 0), tla::MakeShape(k, n));
+        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(aFree_[slot]);
+        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(bFree_[slot]);
         typename TileCopy::CopyL1ToL0A{}(l0a, tileA);
         typename TileCopy::CopyL1ToL0B{}(l0b, tileB);
-        // Follow the A-slot credit, including the second MMAD of fused dq.
-        // Reusing this event cannot overtake the M consumer of the same A slot.
-        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(operandReady_[aSlot]);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(operandReady_[aSlot]);
-        if (init) {
-            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(cFree_[cSlot]);
+        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(operandReady_[slot]);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(operandReady_[slot]);
+        if constexpr (INIT) {
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(cFree_[slot]);
         }
         Catlass::Gemm::Tile::TileMmadTla<ArchTag, DT, typename TileCopy::LayoutTagL1A>{}(
-            c, l0a, l0b, m, n, k, init, 0);
-        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(aFree_[aSlot]);
-        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(bFree_[bSlot]);
+            c, l0a, l0b, m, n, k, INIT, 0);
+        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(aFree_[slot]);
+        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(bFree_[slot]);
     }
 
     template <Destination DEST, typename TensorDst, typename TensorC>
     __aicore__ inline void Emit(const TensorDst &dst, const TensorC &c, uint32_t slot,
-                               uint32_t rows, uint32_t cols, uint32_t column)
+                               uint32_t rows, uint32_t cols)
     {
         AscendC::SetFlag<AscendC::HardEvent::M_FIX>(resultReady_[slot]);
         AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(resultReady_[slot]);
-        // NZ intermediates must initialize every aligned row subsequently read by
-        // Cube, including the padding of a one-token tail.
+        // NZ intermediates include the aligned rows read back by MTE1.
         const uint32_t outputRows = DEST == Destination::L1 ? (rows + 15U) / 16U * 16U : rows;
-        auto out = tla::GetTile(dst, tla::MakeCoord(0, column), tla::MakeShape(outputRows, cols));
+        constexpr uint32_t colsPerBlock = UB_ALIGN_BYTES / sizeof(DT);
+        const uint32_t outputCols = DEST == Destination::UB ?
+            (cols + colsPerBlock - 1U) / colsPerBlock * colsPerBlock : cols;
+        auto out = tla::GetTile(dst, tla::MakeCoord(0, 0), tla::MakeShape(outputRows, outputCols));
         if constexpr (DEST == Destination::UB) {
             Catlass::Gemm::Tile::CopyL0CToUBTla<ArchTag, TensorC, decltype(out)>{}(out, c, false, 0);
         } else if constexpr (DEST == Destination::L1) {
@@ -278,15 +274,13 @@ private:
                                uint32_t rows, uint32_t cols, uint32_t k)
     {
         const uint32_t m = rows == 1 ? 16 : rows;
-        for (uint32_t column = 0; column < cols; column += CHUNK_SIZE_64) {
-            const uint32_t n = Min(CHUNK_SIZE_64, cols - column);
-            const uint32_t slot = cSerial_++ % SLOT_COUNT;
-            auto c = tla::MakeTensor(
-                resource_->l0CBuf.template GetBufferByByte<float>(slot * L0_SLOT_BYTES),
-                tla::MakeLayoutL0C(m, n), Catlass::Arch::PositionL0C{});
-            Mmad<TileCopy>(a, b, c, slot, m, n, k, column, true);
-            Emit<DEST>(dst, c, slot, rows, n, column);
-        }
+        const uint32_t slot = l0Slot_;
+        l0Slot_ ^= 1U;
+        auto c = tla::MakeTensor(
+            resource_->l0CBuf.template GetBufferByByte<float>(slot * L0_C_BYTES),
+            tla::MakeLayoutL0C(m, cols), Catlass::Arch::PositionL0C{});
+        Mmad<TileCopy>(a, b, c, slot, m, cols, k);
+        Emit<DEST>(dst, c, slot, rows, cols);
     }
 
     __aicore__ inline int64_t WorkspaceOffset(uint32_t r) const
@@ -472,21 +466,25 @@ private:
         auto k = L1View<ZN>(L1::DU, r, VECTOR_BYTES, CHUNK_SIZE_64, K_SIZE_128);
         auto dq = UbOutput(UB::DQ_HV, r, VECTOR_BYTES, K_SIZE_128);
         const uint32_t m = c.chunkLen == 1 ? 16 : c.chunkLen;
-        for (uint32_t column = 0; column < K_SIZE_128; column += CHUNK_SIZE_64) {
-            const uint32_t slot = cSerial_++ % SLOT_COUNT;
-            auto l0c = tla::MakeTensor(
-                resource_->l0CBuf.template GetBufferByByte<float>(slot * L0_SLOT_BYTES),
-                tla::MakeLayoutL0C(m, CHUNK_SIZE_64), Catlass::Arch::PositionL0C{});
-            Mmad<StateCopy>(dog, h, l0c, slot, m, CHUNK_SIZE_64, V_SIZE_128, column, true);
-            // Accumulate both terms in the same FP32 L0C tile; round only once.
-            Mmad<TileCopyDw0>(ds, k, l0c, slot, m, CHUNK_SIZE_64, c.chunkLen, column, false);
-            Emit<Destination::UB>(dq, l0c, slot, c.chunkLen, CHUNK_SIZE_64, column);
-        }
+        const uint32_t slot = l0Slot_;
+        l0Slot_ ^= 1U;
+        auto l0c = tla::MakeTensor(
+            resource_->l0CBuf.template GetBufferByByte<float>(slot * L0_C_BYTES),
+            tla::MakeLayoutL0C(m, K_SIZE_128), Catlass::Arch::PositionL0C{});
+        Mmad<StateCopy>(dog, h, l0c, slot, m, K_SIZE_128, V_SIZE_128);
+        // Reload L0A/B after the first MMAD and keep L0C through both terms.
+        Mmad<TileCopyDw0, false>(ds, k, l0c, slot, m, K_SIZE_128, c.chunkLen);
+        Emit<Destination::UB>(dq, l0c, slot, c.chunkLen, K_SIZE_128);
     }
 
-    static_assert(SLOT_COUNT * L0_SLOT_BYTES <= ArchTag::L0A_SIZE);
-    static_assert(SLOT_COUNT * L0_SLOT_BYTES <= ArchTag::L0B_SIZE);
-    static_assert(SLOT_COUNT * L0_SLOT_BYTES <= ArchTag::L0C_SIZE);
+    // Match the A5 Cube slot strides while keeping three heads resident in L1 and UB.
+    static constexpr uint32_t L0_SLOT_COUNT = 2;
+    static constexpr uint32_t L0_A_BYTES = 32 * 1024;
+    static constexpr uint32_t L0_B_BYTES = STATE_BYTES;
+    static constexpr uint32_t L0_C_BYTES = 128 * 1024;
+    static_assert(L0_SLOT_COUNT * L0_A_BYTES <= ArchTag::L0A_SIZE);
+    static_assert(L0_SLOT_COUNT * L0_B_BYTES <= ArchTag::L0B_SIZE);
+    static_assert(L0_SLOT_COUNT * L0_C_BYTES <= ArchTag::L0C_SIZE);
     static_assert(UB_TOTAL_BYTES <= ArchTag::UB_SIZE);
     static_assert(L1_TOTAL_BYTES <= ArchTag::L1_SIZE);
     Resource *resource_ = nullptr;
@@ -494,9 +492,9 @@ private:
     AscendC::TEventID residentFree_[2 * HEAD_COUNT];
     AscendC::TEventID residentReady_[2 * HEAD_COUNT];
     AscendC::TEventID l1ResultReady_[HEAD_COUNT];
-    AscendC::TEventID aFree_[SLOT_COUNT], bFree_[SLOT_COUNT];
-    AscendC::TEventID cFree_[SLOT_COUNT], operandReady_[SLOT_COUNT], resultReady_[SLOT_COUNT];
-    uint64_t aSerial_ = 0, bSerial_ = 0, cSerial_ = 0;
+    AscendC::TEventID aFree_[L0_SLOT_COUNT], bFree_[L0_SLOT_COUNT];
+    AscendC::TEventID cFree_[L0_SLOT_COUNT], operandReady_[L0_SLOT_COUNT], resultReady_[L0_SLOT_COUNT];
+    uint32_t l0Slot_ = 0;
     int64_t core_ = 0, cores_ = 1, stateChunks_ = 0, windowSerial_ = 0;
     GM_ADDR q_, k_, vNew_, do_, du_, h_, dh_, a_;
     GM_ADDR kbg_, vb_, dA_, dkb_, dkbT_, ds_, doG_, vDecay_, kb_, cu_, indices_;
