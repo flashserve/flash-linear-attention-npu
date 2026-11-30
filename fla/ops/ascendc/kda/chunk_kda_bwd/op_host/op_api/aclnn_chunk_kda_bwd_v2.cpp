@@ -29,6 +29,10 @@
 
 using namespace op;
 
+namespace l0op {
+const aclTensor *InplaceZerosLike(const aclTensor *self, aclOpExecutor *executor);
+}
+
 static constexpr const char *OP_NAME = "aclnnChunkKdaBwd";
 namespace {
 void NormalizeOriginalShapes(
@@ -540,10 +544,16 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
         // store_gate uses GM atomic-add for dA/dBias. Unlike the standalone
         // runner's ZeroBuffer, ACL outputs are not implicitly zero initialized.
         // Cast materializes the zero tensors in workspace; ViewCopy cannot target it.
-        const auto *dA = zeroTensor(MakeShape({H}), static_cast<size_t>(H));
-        const auto *dBias = zeroTensor(MakeShape({H,128}), static_cast<size_t>(H * 128));
+        const auto *dA = dAOutOptional ? dAOutOptional : zeroTensor(MakeShape({H}), static_cast<size_t>(H));
+        const auto *dBias = dBiasOutOptional ? dBiasOutOptional :
+            zeroTensor(MakeShape({H,128}), static_cast<size_t>(H * 128));
         if (!(hFused && dA && dBias)) {
             OP_LOGE_WITHOUT_REPORT(OP_NAME, "failed to allocate fused chunk32 tensors");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+        if ((dAOutOptional && l0op::InplaceZerosLike(dAOutOptional, ex) == nullptr) ||
+            (dBiasOutOptional && l0op::InplaceZerosLike(dBiasOutOptional, ex) == nullptr)) {
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "failed to zero fused chunk32 atomic outputs");
             return ACLNN_ERR_INNER_NULLPTR;
         }
         const auto fused = l0op::ChunkKdaBwdFused(
@@ -555,11 +565,6 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
                 OP_LOGE_WITHOUT_REPORT(OP_NAME, "ChunkKdaBwdFused launch failed");
                 return ACLNN_ERR_INNER_NULLPTR;
             }
-        }
-        if (!(!dAOutOptional || CopyGradient(dA, dAOutOptional, ex)) ||
-            !(!dBiasOutOptional || CopyGradient(dBias, dBiasOutOptional, ex))) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "failed to adapt fused chunk32 dA/dBias outputs");
-            return ACLNN_ERR_INNER_NULLPTR;
         }
         *workspaceSize = uniqueExecutor->GetWorkspaceSize();
         uniqueExecutor.ReleaseTo(executor);
