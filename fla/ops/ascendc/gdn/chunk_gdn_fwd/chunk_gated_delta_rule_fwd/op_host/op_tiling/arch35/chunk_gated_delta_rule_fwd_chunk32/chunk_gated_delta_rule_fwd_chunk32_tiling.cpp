@@ -299,14 +299,16 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
     tiling->stateVFirst = stateVFirst != nullptr && *stateVFirst ? 1U : 0U;
     const bool *allowNeg = context->GetAttrs()->GetAttrPointer<bool>(ATTR_ALLOW_NEG_EIGVAL);
     tiling->allowNegEigval = allowNeg != nullptr && *allowNeg ? 1U : 0U;
+    // stateBatch is the physical batch for fixed length and the logical sequence
+    // count for packed input. All layouts use one task per sequence and value head.
+    const uint64_t taskCount = static_cast<uint64_t>(stateBatch) * static_cast<uint64_t>(valueHeads);
 
     uint32_t aicNum = 1;
     uint64_t workspaceBytes = DEFAULT_WORKSPACE_BYTES;
     const platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
     workspaceBytes = platform.GetLibApiWorkSpaceSize();
     aicNum = std::max<uint32_t>(static_cast<uint32_t>(platform.GetCoreNumAic()), 1U);
-    const uint32_t blockDim =
-        std::min<uint32_t>(static_cast<uint32_t>(headTasks), aicNum);
+    const uint32_t blockDim = static_cast<uint32_t>(std::min<uint64_t>(taskCount, aicNum));
     tiling->coreNum = blockDim;
     size_t *workspace = context->GetWorkspaceSizes(1);
     OP_CHECK_NULL_WITH_CONTEXT(context, workspace);
