@@ -5,7 +5,7 @@ import catlass.tla as tla
 
 @tla.jit
 def copy_weight_tile(dst: tla.Tensor, src: tla.Tensor, column_tile, streaming_input):
-    # Keep one in eight input panels cacheable, leaving L2 space for the output weights.
+    # Short or partial input panels use the column-level cache policy.
     if streaming_input and column_tile % 8 != 0:
         tla.copy(dst, src, cache_policy=tla.params.CachePolicy.DISABLE)
     else:
@@ -27,8 +27,112 @@ def load_weight_panel(dst: tla.Tensor, src: tla.Tensor, column_tile, streaming_i
         copy_weight_tile(dst, src, column_tile, streaming_input)
 
 
+_Q_WIDEN = tla.params.CastParams()
+_Q_UNPACK = tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_UNPACK_B16)
+
+
 @tla.jit
-def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, component_pitch, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, stream_tiles: tla.Constexpr, warm_weight: tla.Constexpr, lead_qkv: tla.Constexpr, output_phase: tla.Constexpr, cut, input_weight: tla.Constexpr=False):
+def early_vector_q(x: tla.Tensor, wi: tla.Tensor, merged: tla.Tensor, ub_rows: tla.Tensor):
+    """Project the first 64 Q channels while Cube handles the remaining input columns."""
+    tokens, hidden = x.origin_shape
+    max_hidden = 4096
+    x_ub = ub_rows.ptr
+    w_ub = tla.allocate(max_hidden, tla.BFloat16, tla.AddressSpace.ub, 256)
+    sums_ub = tla.allocate(8 * 64, tla.Float32, tla.AddressSpace.ub, 256)
+    row_layout = tla.make_layout(tla.make_shape(1, hidden), tla.make_stride(hidden, 1), layoutTag=tla.arch.RowMajor)
+    for token in tla.range(0, tokens, 1):
+        input_row = tla.make_tensor(x.ptr + token * hidden, row_layout)
+        cached_row = tla.make_tensor(x_ub + token * max_hidden, row_layout)
+        tla.copy(cached_row, input_row)
+    inputs = tla.make_tensor(x_ub, tla.make_layout(tla.make_shape(8 * max_hidden), tla.make_stride(1)))
+    weights = tla.make_tensor(w_ub, tla.make_layout(tla.make_shape(max_hidden), tla.make_stride(1)))
+    sums = tla.make_tensor(sums_ub, tla.make_layout(tla.make_shape(8 * 64), tla.make_stride(1)))
+    core = tla.arch.sub_block_idx() * tla.arch.block_num() + tla.arch.block_idx()
+    for col in tla.range(core, 64, 2 * tla.arch.block_num()):
+        source = tla.make_tensor(wi.ptr + col.to(tla.Int64) * hidden.to(tla.Int64), row_layout)
+        cached = tla.make_tensor(w_ub, row_layout)
+        tla.copy(cached, source)
+        tla.pipe_barrier(tla.pipes.ALL)
+        with tla.vec.func(mode="simd"):
+            mask = tla.create_mask(pattern=tla.mask.ALL, dtype=tla.Float32)
+            for group in tla.range(0, (tokens + 1) // 2, 1):
+                token0 = group * 2
+                token1 = token0 + 1
+                if token1 >= tokens:
+                    token1 = token0
+                sum0 = tla.full(0.0, tla.Float32)
+                sum1 = tla.full(0.0, tla.Float32)
+                for part in tla.range(0, hidden // 64, 1):
+                    w = tla.tile_view(weights, tla.make_shape(64), tla.make_coord(part)).load(_Q_UNPACK).to(tla.Float32, _Q_WIDEN)
+                    v0 = tla.tile_view(inputs, tla.make_shape(64), tla.make_coord(token0 * 64 + part)).load(_Q_UNPACK).to(tla.Float32, _Q_WIDEN)
+                    sum0 = tla.add(sum0, tla.mul(w, v0))
+                    v1 = tla.tile_view(inputs, tla.make_shape(64), tla.make_coord(token1 * 64 + part)).load(_Q_UNPACK).to(tla.Float32, _Q_WIDEN)
+                    sum1 = tla.add(sum1, tla.mul(w, v1))
+                value0 = sum0.reduce(tla.ReductionOp.ADD, mask=mask)
+                tla.tile_view(sums, tla.make_shape(64), tla.make_coord(token0)).store(tla.full(value0, dtype=tla.Float32))
+                value1 = sum1.reduce(tla.ReductionOp.ADD, mask=mask)
+                tla.tile_view(sums, tla.make_shape(64), tla.make_coord(group * 2 + 1)).store(tla.full(value1, dtype=tla.Float32))
+        tla.pipe_barrier(tla.pipes.ALL)
+        target = tla.make_tensor(merged.ptr + col, tla.make_layout(tla.make_shape(tokens, 1), tla.make_stride(merged.origin_shape[1], 1)))
+        with tla.vec.func(mode="simt", thread_block_dim=32):
+            lane, _, _ = tla.arch.thread_idx()
+            if lane < tokens:
+                target[lane, 0] = sums[lane * 64].to(tla.BFloat16)
+        tla.pipe_barrier(tla.pipes.ALL)
+
+
+@tla.jit
+def expand_output_gate(ga: tla.Tensor, wg: tla.Tensor, gate: tla.Tensor,
+                       weights: tla.Tensor, input_stride, first_head, head_count):
+    """Expand one head's 128-dimensional gate factors on its owning Vector core."""
+    core = tla.arch.sub_block_idx() * tla.arch.block_num() + tla.arch.block_idx()
+    token_count = ga.origin_shape[0]
+    if core < head_count:
+        head = first_head + core
+        info = tla.allocate(1024, tla.Float32, tla.AddressSpace.ub, 256)
+        activations = tla.make_tensor(info, tla.make_layout(tla.make_shape(1024), tla.make_stride(1)))
+        layout = tla.make_layout(tla.make_shape(1, 16384), tla.make_stride(16384, 1), layoutTag=tla.arch.RowMajor)
+        source = tla.make_tensor(ga.ptr, tla.make_layout(tla.make_shape(8, 128), tla.make_stride(input_stride, 1)))
+        result = tla.make_tensor(gate.ptr + head.to(tla.Int64) * tla.Int64(128), tla.make_layout(tla.make_shape(8, 128), tla.make_stride(gate.origin_shape[1], 1)))
+        weights_gm = tla.make_tensor(wg.ptr + head.to(tla.Int64) * tla.Int64(16384), layout)
+        weights_ub = tla.make_tensor(weights.ptr, layout)
+        tla.copy(weights_ub, weights_gm)
+        with tla.vec.func(mode="simt", thread_block_dim=1024):
+            tid, _, _ = tla.arch.thread_idx()
+            if tid < token_count * 128:
+                activations[tid] = source[tid // 128, tid % 128].to(tla.Float32)
+        tla.pipe_barrier(tla.pipes.ALL)
+        with tla.vec.func(mode="simt", thread_block_dim=1024):
+            lane_id, _, _ = tla.arch.thread_idx()
+            channel = lane_id // 8
+            lane = lane_id % 8
+            for group_t in tla.range(0, (token_count + 1) // 2, 1):
+                t0 = group_t * 2
+                sum0 = tla.Float32(0.0)
+                t1 = group_t * 2 + 1
+                if t1 >= token_count:
+                    t1 = group_t * 2
+                sum1 = tla.Float32(0.0)
+                for k8 in tla.range(0, 16, 1):
+                    k = k8 * 8 + lane
+                    weight = weights[channel * 128 + k].to(tla.Float32)
+                    sum0 = sum0 + weight * activations[t0 * 128 + k]
+                    sum1 = sum1 + weight * activations[t1 * 128 + k]
+                sum0 = sum0 + tla.arch.shuffle_sync_down(sum0, 4, 8)
+                sum0 = sum0 + tla.arch.shuffle_sync_down(sum0, 2, 8)
+                sum0 = sum0 + tla.arch.shuffle_sync_down(sum0, 1, 8)
+                if lane == 0:
+                    result[t0, channel] = sum0.to(tla.BFloat16)
+                sum1 = sum1 + tla.arch.shuffle_sync_down(sum1, 4, 8)
+                sum1 = sum1 + tla.arch.shuffle_sync_down(sum1, 2, 8)
+                sum1 = sum1 + tla.arch.shuffle_sync_down(sum1, 1, 8)
+                if lane == 0 and t0 + 1 < token_count:
+                    result[t1, channel] = sum1.to(tla.BFloat16)
+        tla.pipe_barrier(tla.pipes.ALL)
+
+
+@tla.jit
+def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, component_pitch, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, stream_tiles: tla.Constexpr, warm_weight: tla.Constexpr, lead_qkv: tla.Constexpr, output_phase: tla.Constexpr, cut, input_weight: tla.Constexpr=False, offload_q=False):
     """BF16 linear, FP32 accumulation. Output phases 1 and 2 keep the K prefix
     in L0C and resume from cut; phase 0 computes the full K reduction.
     """
@@ -42,10 +146,13 @@ def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, 
     row_tiles = cols
     if component_pitch > 0:
         row_tiles = 3 * cols
+    skipped = tla.Int32(0)
     if tla.const_expr(lead_qkv):
+        if offload_q:
+            skipped = tla.Int32(1)
         aux_start = 3 * component_pitch
         aux_panels = (out.origin_shape[1] - aux_start + 63) // 64
-        row_tiles = aux_panels + 3 * cols
+        row_tiles = aux_panels + 3 * cols - skipped
     if tla.const_expr(stream_tiles):
         tla.set_flag(l1_even)
         tla.set_flag(l1_odd)
@@ -58,6 +165,17 @@ def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, 
         panel_end = cut
     if tla.const_expr(output_phase == 2):
         panel_begin = cut
+    # Each output column tile reads the same gated token rows.
+    pin_output = False
+    if tla.const_expr(output_phase > 0):
+        pin_output = m <= 16 and panel_end - panel_begin <= 4
+        if pin_output:
+            for slab in tla.range(panel_begin, panel_end, 1):
+                source_a = tla.tile_view(x, tla.make_shape(16, 1024), tla.make_coord(0, slab))
+                held_a = tla.make_tensor_like(a1 + (slab - panel_begin) * (16 * 1024), source_a)
+                tla.copy(held_a, source_a)
+            tla.set_flag(l1_ready)
+            tla.wait_flag(l1_ready)
     for tile in tla.range(tla.arch.block_idx(), ((m + 15) // 16) * row_tiles, tla.arch.block_num()):
         r = tile // row_tiles
         panel = tile % row_tiles
@@ -66,7 +184,7 @@ def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, 
             if panel < aux_panels:
                 c = aux_start // 64 + panel
             else:
-                off = panel - aux_panels
+                off = panel - aux_panels + skipped
                 c = off % cols + (off // cols) * (component_pitch // 64)
         dst = tla.tile_view(out, tla.make_shape(16, 64), tla.make_coord(r, c))
         if tla.const_expr(output_phase > 0):
@@ -86,11 +204,22 @@ def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, 
                 tla.wait_flag(l1_even)
             else:
                 tla.wait_flag(l1_odd)
-            la = tla.make_tensor_like(a1 + slot * (16 * 1024), a)
-            lb = tla.make_tensor_like(b1 + slot * (1024 * 64), b)
-            tla.copy(la, a)
+            a_slot = slot
+            if pin_output:
+                a_slot = j - panel_begin
+            la = tla.make_tensor_like(a1 + a_slot * (16 * 1024), a)
+            w_slot = slot
+            if tla.const_expr(warm_weight and output_phase == 2):
+                if tile == tla.arch.block_idx() and j == panel_begin + 2:
+                    w_slot = tla.Int32(2)
+            lb = tla.make_tensor_like(b1 + w_slot * (1024 * 64), b)
+            if not pin_output:
+                tla.copy(la, a)
             if tla.const_expr(warm_weight):
-                if tile != tla.arch.block_idx() or j >= panel_begin + 2:
+                warmed = 2
+                if tla.const_expr(output_phase == 2):
+                    warmed = 3
+                if tile != tla.arch.block_idx() or j >= panel_begin + warmed:
                     load_weight_panel(lb, b, c, streaming_input, (j + 1) * 1024 <= k and (c + 1) * 64 <= weight_t.origin_shape[1], j)
             else:
                 load_weight_panel(lb, b, c, streaming_input, (j + 1) * 1024 <= k and (c + 1) * 64 <= weight_t.origin_shape[1], j)
@@ -408,53 +537,76 @@ def prepare_verify_tokens(
     tla.pipe_barrier(tla.pipes.ALL)
 
 
+_K_BLOCK = tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_BLK)
+_K_SCALAR = tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_BRC_B32)
+
+
 @tla.jit
 def advance_verify_rows(values, u, local, staged, previous_keys, readout, packet_shape, length, row, u_base):
-    """One eight-lane group advances one value row in token order."""
-    # Within a row, the previous token's correction stays in each lane's register.
+    """Advance eight independent value rows per Vector register in token order."""
     save_base = u_base
     if row < 0:
         save_base = tla.Int64(0)
     corrections = tla.make_tensor(u.ptr + save_base, tla.make_layout(packet_shape, tla.make_stride(128, 1)))
+    value_ptr = tla.allocate(2112, tla.Float32, tla.AddressSpace.ub, 256)
+    packed_v = tla.make_tensor(value_ptr, tla.make_layout(tla.make_shape(1024), tla.make_stride(1)))
+    packed_u = tla.make_tensor(value_ptr + 1024, tla.make_layout(tla.make_shape(1024), tla.make_stride(1)))
+    dots = tla.make_tensor(value_ptr + 2048, tla.make_layout(tla.make_shape(64), tla.make_stride(1)))
     with tla.vec.func(mode="simt", thread_block_dim=1024):
-        thread, _, _ = tla.arch.thread_idx()
-        value_row = thread // 8
-        part = thread % 8
-        previous_u = tla.Float32(0.0)
-        for time_step in tla.range(0, length, 1):
-            factor_base = time_step * 128
-            pred_part = tla.Float32(0.0)
-            read_part = tla.Float32(0.0)
-            dot_part = tla.Float32(0.0)
-            for block in tla.range(0, 16, 1):
-                col = block * 8 + part
-                element = block * 1024 + thread
-                normalized_k = staged[factor_base + col]
-                scaled_q = staged[1024 + factor_base + col]
-                previous_state = local[element] + previous_u * previous_keys[factor_base + col]
-                decayed = previous_state * staged[2048 + factor_base + col]
-                local[element] = decayed
-                pred_part = pred_part + decayed * normalized_k
-                read_part = read_part + decayed * scaled_q
-                dot_part = dot_part + normalized_k * scaled_q
-            pred_part = pred_part + tla.arch.shuffle_sync_down(pred_part, 4, 8)
-            pred_part = pred_part + tla.arch.shuffle_sync_down(pred_part, 2, 8)
-            pred_part = pred_part + tla.arch.shuffle_sync_down(pred_part, 1, 8)
-            read_part = read_part + tla.arch.shuffle_sync_down(read_part, 4, 8)
-            read_part = read_part + tla.arch.shuffle_sync_down(read_part, 2, 8)
-            read_part = read_part + tla.arch.shuffle_sync_down(read_part, 1, 8)
-            dot_part = dot_part + tla.arch.shuffle_sync_down(dot_part, 4, 8)
-            dot_part = dot_part + tla.arch.shuffle_sync_down(dot_part, 2, 8)
-            dot_part = dot_part + tla.arch.shuffle_sync_down(dot_part, 1, 8)
-            pred = tla.arch.shuffle_sync(pred_part, 0, 8)
-            update = (values[time_step, value_row].to(tla.Float32) - pred) / staged[4096 + time_step]
-            previous_u = update
-            if part == 0:
-                readout[factor_base + value_row] = (
-                    (read_part + update * dot_part).to(tla.BFloat16).to(tla.Float32)
-                )
-                if row >= 0:
-                    corrections[time_step, value_row] = update
+        tid, _, _ = tla.arch.thread_idx()
+        if tid < length * 128:
+            packed_v[tid] = values[tid // 128, tid % 128].to(tla.Float32)
+    tla.pipe_barrier(tla.pipes.ALL)
+    with tla.vec.func(mode="simd"):
+        mask = tla.create_mask(pattern=tla.mask.ALL, dtype=tla.Float32)
+        low8 = tla.create_mask(pattern=tla.mask.VL8, dtype=tla.Float32)
+        # Each 32-byte block holds eight key lanes for a single value row.
+        # Each of the eight packed corrections is broadcast back across its own block.
+        expand = tla.shift_right(tla.arange(dtype=tla.Int32), 3)
+        # The inner product of K and Q is shared by every value row of this head.
+        for dot_t in tla.range(0, length, 1):
+            product = tla.full(0.0, tla.Float32)
+            for dot_b in tla.range(0, 16, 1):
+                key_seg = dot_t * 16 + dot_b
+                kk = tla.tile_view(staged, tla.make_shape(8), tla.make_coord(key_seg)).load(_K_BLOCK)
+                qq = tla.tile_view(staged, tla.make_shape(8), tla.make_coord(128 + key_seg)).load(_K_BLOCK)
+                product = tla.add(product, tla.mul(kk, qq))
+            small_dot = product.reduce(tla.ReductionOp.ADD, mode=tla.ReduceMode.INTRA_BLOCK, mask=mask)
+            tla.tile_view(dots, tla.make_shape(8), tla.make_coord(dot_t)).store(small_dot, mask=low8)
+        for value_group in tla.range(0, 16, 1):
+            previous_update = tla.full(0.0, tla.Float32)
+            for t in tla.range(0, length, 1):
+                pred = tla.full(0.0, tla.Float32)
+                read = tla.full(0.0, tla.Float32)
+                for block in tla.range(0, 16, 1):
+                    key_block = t * 16 + block
+                    k = tla.tile_view(staged, tla.make_shape(8), tla.make_coord(key_block)).load(_K_BLOCK)
+                    q = tla.tile_view(staged, tla.make_shape(8), tla.make_coord(128 + key_block)).load(_K_BLOCK)
+                    decay = tla.tile_view(staged, tla.make_shape(8), tla.make_coord(256 + key_block)).load(_K_BLOCK)
+                    last_k = tla.tile_view(previous_keys, tla.make_shape(8), tla.make_coord(key_block)).load(_K_BLOCK)
+                    state_tile = tla.tile_view(local, tla.make_shape(64), tla.make_coord(block * 16 + value_group))
+                    decayed = tla.mul(tla.add(state_tile.load(), tla.mul(previous_update, last_k)), decay)
+                    state_tile.store(decayed)
+                    pred = tla.add(pred, tla.mul(decayed, k))
+                    read = tla.add(read, tla.mul(decayed, q))
+                pred_sum = pred.reduce(tla.ReductionOp.ADD, mode=tla.ReduceMode.INTRA_BLOCK, mask=mask)
+                read_sum = read.reduce(tla.ReductionOp.ADD, mode=tla.ReduceMode.INTRA_BLOCK, mask=mask)
+                dot_sum = tla.tile_view(dots, tla.make_shape(8), tla.make_coord(t)).load(_K_BLOCK)
+                pack = t * 16 + value_group
+                v = tla.tile_view(packed_v, tla.make_shape(8), tla.make_coord(pack)).load(_K_BLOCK)
+                beta_den = tla.tile_view(staged, tla.make_shape(1), tla.make_coord(4096 + t)).load(_K_SCALAR)
+                update = tla.div(tla.sub(v, pred_sum), beta_den)
+                previous_update = tla.gather(update, expand)
+                y = tla.add(read_sum, tla.mul(update, dot_sum))
+                tla.tile_view(packed_u, tla.make_shape(8), tla.make_coord(pack)).store(update, mask=low8)
+                tla.tile_view(readout, tla.make_shape(8), tla.make_coord(pack)).store(y, mask=low8)
+    tla.pipe_barrier(tla.pipes.ALL)
+    with tla.vec.func(mode="simt", thread_block_dim=1024):
+        writer, _, _ = tla.arch.thread_idx()
+        if writer < length * 128:
+            readout[writer] = readout[writer].to(tla.BFloat16).to(tla.Float32)
+            if row >= 0:
+                corrections[writer // 128, writer % 128] = packed_u[writer]
     tla.pipe_barrier(tla.pipes.ALL)
 
 
@@ -972,8 +1124,8 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
     cube_group = tla.cross_flag("cube_group", mode=0)
     c2v = tla.cross_flag("from_cube", mode=4)
     v2c = tla.cross_flag("from_vector", mode=4)
-    a1 = tla.allocate(2 * 16 * 1024, tla.BFloat16, tla.AddressSpace.l1, 512)
-    b1 = tla.allocate(2 * 1024 * 64, tla.BFloat16, tla.AddressSpace.l1, 512)
+    a1 = tla.allocate(4 * 16 * 1024, tla.BFloat16, tla.AddressSpace.l1, 512)
+    b1 = tla.allocate(3 * 1024 * 64, tla.BFloat16, tla.AddressSpace.l1, 512)
     a0 = tla.allocate(2 * 16 * 256, tla.BFloat16, tla.AddressSpace.l0a, 512)
     b0 = tla.allocate(2 * 256 * 64, tla.BFloat16, tla.AddressSpace.l0b, 512)
     if tla.const_expr(single_pass):
@@ -1006,12 +1158,22 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
     cut = first_group // 8
     output_tiles = ((x.origin_shape[0] + 15) // 16) * ((out.origin_shape[1] + 63) // 64)
     split_output = waves == 2 and first_group % 8 == 0 and output_tiles <= 3 * tla.arch.block_num()
+    # Move a single Q tile to the otherwise idle AIVs when it removes a Cube wave.
+    first_projection_tiles = (heads + 256 + 63) // 64 + 6 * first_group
+    offload_q = (large_short_input and heads % 64 == 0 and x.origin_shape[0] <= 8
+                 and x.origin_shape[1] <= 4096 and x.origin_shape[1] % 64 == 0
+                 and first_projection_tiles % tla.arch.block_num() == 1)
+    # Each active Vector core owns one complete head throughout a wave.
+    vector_gate = (
+        large_short_input and heads % 64 == 0 and batch == 1 and x.origin_shape[0] <= 8
+        and group_width <= 2 * tla.arch.block_num() and first_group == group_width
+    )
     with tla.cube():
         # A packed row can share a cache line between beta and the last V channels.
         # Finish the whole projection before Vector reads any such row.
         if heads % 64 == 0:
             if tla.const_expr(single_pass):
-                project(x, wi, merged, 0, first_group * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, True, 0, 0, single_pass)
+                project(x, wi, merged, 0, first_group * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, True, 0, 0, single_pass, offload_q)
             else:
                 project(x, wi, merged, 3 * p, heads + 256, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass)
         else:
@@ -1028,7 +1190,8 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
             if wave == 0:
                 group = first_group
             if tla.const_expr(single_pass):
-                project(ga, wg, gate, first * 128, group * 128, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0)
+                if not vector_gate:
+                    project(ga, wg, gate, first * 128, group * 128, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0)
             if heads % 64 == 0:
                 if tla.const_expr(single_pass):
                     if wave > 0:
@@ -1037,7 +1200,7 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
                     project(x, wi, merged, first * 128, group * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass)
             barrier_c(cube_group, c2v, v2c)
         if tla.const_expr(single_pass):
-            # These two Wo panels are independent of the gated activation produced by Vector.
+            # The initial Wo panels are independent of the gated activation produced by Vector.
             first_tile = tla.arch.block_idx()
             column_tiles = (wo.origin_shape[1] + 63) // 64
             panel = first_tile % column_tiles
@@ -1050,7 +1213,7 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
                     cold_panel = task % column_tiles
                     start_k = cut
                     if task == first_tile:
-                        start_k = cut + 2
+                        start_k = cut + 3
                     stop_k = start_k + 4
                     if stop_k > remaining_tiles:
                         stop_k = remaining_tiles
@@ -1058,6 +1221,10 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
                         future_weight = tla.tile_view(wo, tla.make_shape(1024, 64), tla.make_coord(warm_k, cold_panel))
                         scratch_weight = tla.make_tensor_like(b1, future_weight)
                         tla.copy(scratch_weight, future_weight)
+            if split_output and first_tile < output_tiles and (cut + 2) * 1024 < p:
+                third_weight = tla.tile_view(wo, tla.make_shape(1024, 64), tla.make_coord(cut + 2, panel))
+                third_slot = tla.make_tensor_like(b1 + 2 * (1024 * 64), third_weight)
+                tla.copy(third_slot, third_weight)
             if first_tile < output_tiles:
                 for slot in tla.range(0, 2, 1):
                     j = slot
@@ -1078,6 +1245,10 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
     with tla.vector():
         state_ptr = tla.allocate(16384, tla.Float32, tla.AddressSpace.ub, 256)
         local = tla.make_tensor(state_ptr, tla.make_layout(tla.make_shape(16384), tla.make_stride(1)))
+        row_scratch = tla.allocate(8 * 4096, tla.BFloat16, tla.AddressSpace.ub, 256)
+        ub_rows = tla.make_tensor(row_scratch, tla.make_layout(tla.make_shape(32768), tla.make_stride(1)))
+        if offload_q:
+            early_vector_q(x, wi, merged, ub_rows)
         barrier_v(c2v, v2c)
         if heads % 16 != 0:
             split_low_rank(merged, fa, ga, heads)
@@ -1100,7 +1271,11 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
                             for block in tla.range(0, 16, 1):
                                 element = block * 1024 + tid
                                 local[element] = page_tile[(tid // 8) * 128 + block * 8 + tid % 8].to(tla.Float32)
+            if vector_gate and wave > 0:
+                expand_output_gate(ga, wg, gate, ub_rows, merged.origin_shape[1], vfirst, vgroup)
             barrier_v(c2v, v2c)
+            if vector_gate and wave == 0:
+                expand_output_gate(ga, wg, gate, ub_rows, merged.origin_shape[1], vfirst, vgroup)
             if tla.const_expr(single_pass):
                 convolve_qkv(merged, coeff, conv, filtered, starts, pages, counts, rows, pending,
                          conv_page, conv_channel, conv_time, index_stride, batch, heads,
