@@ -87,7 +87,7 @@ outputs = chunk_kda_fwd(
 - 必须 `use_qk_l2norm_in_kernel=true`、`use_beta_sigmoid_in_kernel=true`、
   `allow_neg_eigval=false`、`use_exp2=true`；chunk32 的 epsilon 固定为 `1e-6`，Python、
   Stable 与 aclnn V2 对其它值一律拒绝（返回 `ACLNN_ERR_PARAM_INVALID`），不会静默丢弃。
-- 导出 `Aqk`；`Akk` 在 aclnn 层可选，Python 的 `disable_recompute=false` 契约下两者均返回。
+- `Aqk/Akk` 均为必选输出；Python 的 `disable_recompute=false` 契约下两者均返回。
   不导出其它 recompute 中间态或反向保存值：`disable_recompute` 和
   `return_intermediate_states` 必须为 `false`，`gk/w/u/qg/kg/v_new/h` 返回 `None`。
 - `chunk_indices` 仅接受与 `cu_seqlens` 对应的 canonical sequence-major 顺序。
@@ -109,7 +109,7 @@ outputs = chunk_kda_fwd(
 | 1 | `final_state` | `output_final_state=true` | `[N,H_v,K,V]`，`state_v_first=true` 时末两维交换 |
 | 2 | `gk` | chunk64 且 `use_gate_in_kernel=false` 或 `disable_recompute=true`；chunk32 返回 `None` | head-major |
 | 3 | `Aqk` | `chunk_size=32/64` | head-major |
-| 4 | `Akk` | `chunk_size=32/64`；aclnn chunk32 可传 `nullptr` 禁止导出 | head-major |
+| 4 | `Akk` | `chunk_size=32/64`；chunk32 必传 | head-major |
 | 5–9 | `w` / `u` / `qg` / `kg` / `v_new` | chunk64 且 `disable_recompute=true`；chunk32 返回 `None` | head-major |
 | 10 | `h` | chunk64 且 `disable_recompute=true` 或 `return_intermediate_states=true`；chunk32 返回 `None` | sequence-major |
 | 11 | `initial_state` | 始终 | Python 层对入参 `initial_state` 的原对象透传（算子就地更新），不是 aclnn 输出 |
@@ -224,7 +224,7 @@ aclnn L2 只描述张量与算法契约，不接收或解释 autograd 重计算�
 
 - chunk64 的 `attnOut/aqkOut` 是必选输出；`akkOut` 与 op def 一致为可选，传 `nullptr`
   时算子内部自建不导出的占位张量，三算子组合入口随之落到 Prepare 的 `none` 档
-  （少一次 `Akk` 搬出）。chunk32 要求 `attnOut/aqkOut`，`akkOut` 同样可为 `nullptr`，详见下面的 chunk32 输出契约。
+  （少一次 `Akk` 搬出）。chunk32 要求 `attnOut/aqkOut/akkOut` 均非空，详见下面的 chunk32 输出契约。
 - `finalStateOut/gkOut/wOut/uOut/qgOut/kgOut/vNewOut/hOut` 均为相互独立的可选输出。
 - `w/u/qg/kg/vNew/h` 的 L0 阶段固定写内部 compute 张量；对应可选输出非空时，L2 通过
   `ViewCopy` 导出，为空时只保留前向内部生命周期。`gkOut` 非空时直接复用为 `gkCompute`，
@@ -263,7 +263,7 @@ V2 chunk64 的形参尾部另有 5 个可选输出指针
 
 #### chunk32 aclnn 输出契约
 
-- `q/k/v/g/beta/attnOut/aqkOut` 必须非空；`aLogOptional/dtBiasOptional` 在 fused L2 同样必须非空。
+- `q/k/v/g/beta/attnOut/aqkOut/akkOut` 必须非空；`aLogOptional/dtBiasOptional` 在 fused L2 同样必须非空。
   Python 层的 `dt_bias=None` 零填充不属于 aclnn 的可空语义。
 - `initialStateOptional/finalStateOut` 可独立为空；请求 state IO 时 L2 要求
   `stateVFirst=false`，shape 为 `[N,HV,128,128]`、dtype FP32。未请求 `finalStateOut` 时，
@@ -271,8 +271,7 @@ V2 chunk64 的形参尾部另有 5 个可选输出指针
 - `gkOut/wOut/uOut/qgOut/kgOut/vNewOut/hOut` 必须全部为 `nullptr`，以及 V2 的 5 个反向
   保存值指针也必须全部为 `nullptr`；任一非空返回 `ACLNN_ERR_PARAM_INVALID`。
 - fused 直接写出 `Aqk/Akk`，dtype 为 BF16，dense 布局为 `[B,HV,T,32]`，packed varlen
-  为 `[HV,T_total,32]`，输出必须连续。`akkOut=nullptr` 时不执行对应 GM 写出；host 使用 `[1]` 占位并由
-  tiling 标记禁止导出。Python 在 `disable_recompute=false` 下分配并返回两个张量。
+  为 `[HV,T_total,32]`，输出必须连续。两个输出均为必选，空指针返回参数错误。
 - `attnOut` 始终为 BF16 sequence-major（rank-4 BSND、rank-3 TND），包括 NTD 输入。
 
 #### chunk32 参数错误与返回码

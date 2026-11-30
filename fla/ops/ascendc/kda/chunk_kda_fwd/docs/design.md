@@ -100,8 +100,7 @@ L2 不理解 autograd 重计算策略。`final_state/gk/w/u/qg/kg/v_new/h` 是�
 Python/legacy 包装层对齐 fla-org `chunk_kda_fwd` 提交
 `0f0f0c97af39343855b43bbbaddcedfda5cb9d77`：
 
-- `Aqk/Akk` 在 chunk32/64 路径返回；chunk32 的 aclnn `Akk` 可省略，省略时不执行对应 GM 写出。
-  `disable_recompute=false` 时 Python 分配并返回两者。
+- `Aqk/Akk` 在 chunk32/64 路径返回；chunk32 两个输出均为必选。
 - `disable_recompute=false` 时不保留 `w/u/qg/kg/v_new`。
 - `disable_recompute=true` 或 `return_intermediate_states=true` 时保留公开 `hOut`。
 - `use_gate_in_kernel=false` 或 `disable_recompute=true` 时保留 `gk`。
@@ -225,14 +224,13 @@ AIC 使用裸 `mmad/fixpipe`，AIV 使用 MicroAPI；AIC 不读写 q/k/v/g/beta/
 | `stage_ub_gamma*` | AIC | 将 AIV 送到 L1 的 FP32 gamma/beta 分发到两个 AIV 的 UB。 |
 
 `Aqk/Akk` 不增加 Stage、UB 或同步事件。每次 `ub_to_l1_masked_qk`/`ub_to_l1_mm` 处理一个
-`[32,32]` BF16 NZ 块；`scoreCnt` 在任务开始清零，chunk 的头内起始行为
-`64*scoreCnt + 32*subid`。dense 的 GM 基址为 `(batch*HV+hv)*T*32`，varlen 为
+`[32,32]` BF16 NZ 块；chunk 的头内起始行为 `128*loopId + 64*isAutoSlot + 32*subid`。dense 的 GM 基址为 `(batch*HV+hv)*T*32`，varlen 为
 `(hv*T_total+tok0)*32`。NZ 分形按 `(n0,m0),(n0,m1),(n1,m0),(n1,m1)` 排列，公开 ND 的
 行距为 32 元素，因此每个有效 16 行分形使用一次 `blockLen=32B,dstStride=32B` 的 MTE3 搬运。
 公开 shape 只含真实 token，tail 不存在的无效行不写。实际实现使用单次
 `DataCopy(Nz2NdParamsFull{1, validRows, 32, 1, 32, 32, 1})` 完成 NZ→ND 和 GM 写出，
 不增加 UB 暂存或逐分形循环。GM 写与既有 UB→L1 写共用同一 MTE3
-锁和 buffer 释放闭环；输出未请求时不增加任何 DataCopy、flag 或等待。公开 score 必须连续。
+锁和 buffer 释放闭环；公开 score 必须连续且两个输出均必选。
 
 dense BSND 继续走等长 batch 的 packed 快路径时，score 先写 `[HV,B*T,32]` 临时张量，
 返回前 reshape 为 `[HV,B,T,32]` 并转置/拷贝到 `[B,HV,T,32]`；不把 packed 地址误当成

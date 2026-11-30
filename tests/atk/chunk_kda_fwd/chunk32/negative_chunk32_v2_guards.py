@@ -2,8 +2,8 @@
 """Negative regression for chunk32 guard diagnostics via aclnnChunkKdaFwdV2.
 
 chunk32 大融合由独立 L0 算子 ChunkKdaFwdFused 承载，仅 aclnnChunkKdaFwdV2 路由
-可达；九个守卫（safeGate/缺 A_log/缺 dt_bias/K=V=128/q 必须 BF16/varlen 拒绝
-BNSD/缺 Aqk/Aqk 非连续/不导出 gkOut）的诊断文案逐条验证。除缺 Aqk 应返回
+可达；十个守卫（safeGate/缺 A_log/缺 dt_bias/K=V=128/q 必须 BF16/varlen 拒绝
+BNSD/缺 Aqk/Aqk 非连续/缺 Akk/不导出 gkOut）的诊断文案逐条验证。除缺 Aqk/Akk 应返回
 ACLNN_ERR_PARAM_NULLPTR (161001) 外，其余均返回 ACLNN_ERR_PARAM_INVALID
 (161002) 且带参数名。V1 对 chunk_size=32 的整体拒绝由
 negative_chunk32_v1_rejects_chunk32.py 覆盖。
@@ -52,13 +52,14 @@ def _base_tensors(k_dim: int = DIM, q_dtype: torch.dtype = torch.bfloat16,
 
 def _call_v2(label: str, *, safe_gate=True, a_log="real", dt_bias="real",
              k_dim=DIM, q_dtype=torch.bfloat16, layout="BSND", varlen=False,
-             gk_out=None, export_aqk=True, noncontig_aqk=False) -> str | None:
+             gk_out=None, export_aqk=True, noncontig_aqk=False, export_akk=True) -> str | None:
     q, k, v, g, beta, a_log_t, dt_bias_t, attn_out, cu = _base_tensors(
         k_dim=k_dim, q_dtype=q_dtype, layout=layout, varlen=varlen)
     layout_buffer = ctypes.create_string_buffer(layout.encode("utf-8"))
     aqk_out = torch.zeros((1, HEADS, SEQLEN, 32), dtype=torch.bfloat16, device="npu")
     if noncontig_aqk:
         aqk_out = torch.zeros((1, HEADS, SEQLEN, 64), dtype=torch.bfloat16, device="npu")[..., ::2]
+    akk_out = torch.zeros((1, HEADS, SEQLEN, 32), dtype=torch.bfloat16, device="npu")
     try:
         _raw_abi.reject_workspace(
             "aclnnChunkKdaFwdV2",
@@ -75,14 +76,15 @@ def _call_v2(label: str, *, safe_gate=True, a_log="real", dt_bias="real",
                 ctypes.c_double(1.0e-6), ctypes.c_bool(True), ctypes.c_bool(True),
                 ctypes.c_bool(False), ctypes.c_bool(True),
                 ctx.tensor(attn_out, "attn_out"), ctx.tensor(None, "final_state"),
-                ctx.tensor(gk_out, "gk"), ctx.tensor(aqk_out if export_aqk else None, "Aqk"), ctx.tensor(None, "Akk"),
+                ctx.tensor(gk_out, "gk"), ctx.tensor(aqk_out if export_aqk else None, "Aqk"),
+                ctx.tensor(akk_out if export_akk else None, "Akk"),
                 ctx.tensor(None, "w"), ctx.tensor(None, "u"), ctx.tensor(None, "qg"),
                 ctx.tensor(None, "kg"), ctx.tensor(None, "v_new"), ctx.tensor(None, "h"),
                 ctx.tensor(None, "q_hat"), ctx.tensor(None, "k_hat"),
                 ctx.tensor(None, "q_rstd"), ctx.tensor(None, "k_rstd"),
                 ctx.tensor(None, "beta_eff"),
             ],
-            (attn_out, aqk_out) + ((gk_out,) if gk_out is not None else ()),
+            (attn_out, aqk_out, akk_out) + ((gk_out,) if gk_out is not None else ()),
         )
     except RuntimeError as exc:
         return str(exc)
@@ -115,10 +117,12 @@ def main() -> int:
             "Parameter aqkOut of aclnnChunkKdaFwd", "null", expected=161001)
     _expect("Aqk non-contiguous", _call_v2("noncontig_aqk", noncontig_aqk=True),
             "Parameter Aqk of aclnnChunkKdaFwd", "non-contiguous")
+    _expect("Akk omitted", _call_v2("null_akk", export_akk=False),
+            "Parameter akkOut of aclnnChunkKdaFwd", "null", expected=161001)
     gk = torch.zeros((1, SEQLEN, HEADS, DIM), dtype=torch.float32, device="npu")
     _expect("gkOut provided", _call_v2("gk", gk_out=gk),
             "Parameter gkOut of aclnnChunkKdaFwd", "provided")
-    print("PASS: all 9 chunk32 guards reject via aclnnChunkKdaFwdV2 with parameter context")
+    print("PASS: all 10 chunk32 guards reject via aclnnChunkKdaFwdV2 with parameter context")
     return 0
 
 

@@ -61,7 +61,7 @@ Python 返回顺序为：
 
 - `attn_out` 固定为 BSND/TND。
 - `final_state` 固定按序列排列，末两维服从 `state_v_first`。
-- `Aqk/Akk` 在 chunk32/64 均返回 head-major；aclnn chunk32 可用空 `Akk` 指针禁止导出。
+- `Aqk/Akk` 在 chunk32/64 均返回 head-major；chunk32 两个输出均为必选。
 - `gk/w/u/qg/kg/v_new` 是供反向使用的 head-major 中间量。
 - 公开 `h` 与内部 `hCompute` 均为 NT-first，Finalize 直接消费。
 - 第 12 个返回值是 Python 层对 `initial_state` 的原对象透传，不是 aclnn 输出。

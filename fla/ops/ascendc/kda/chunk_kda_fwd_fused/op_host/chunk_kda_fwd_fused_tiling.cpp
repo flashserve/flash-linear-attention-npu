@@ -21,8 +21,6 @@ constexpr size_t INPUT_INITIAL_STATE_IDX = 7;
 constexpr size_t INPUT_CU_SEQLENS_IDX = 8;
 
 constexpr size_t OUTPUT_FINAL_STATE_IDX = 1;
-constexpr size_t OUTPUT_AQK_IDX = 2;
-constexpr size_t OUTPUT_AKK_IDX = 3;
 
 constexpr size_t ATTR_LAYOUT_IDX = 0;
 constexpr size_t ATTR_SCALE_IDX = 1;
@@ -171,17 +169,6 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
         }
     }
 
-    auto HasMatrixOutput = [context](size_t index) {
-        const auto info = context->GetIrOutputInstanceInfo(index);
-        if (info == nullptr || info->GetInstanceNum() == 0) {
-            return false;
-        }
-        const auto shape = context->GetOutputShape(info->GetInstanceStart());
-        return shape != nullptr && shape->GetStorageShape().GetShapeSize() != 1;
-    };
-    const bool outputAqk = HasMatrixOutput(OUTPUT_AQK_IDX);
-    const bool outputAkk = HasMatrixOutput(OUTPUT_AKK_IDX);
-
     // 每个 block 只处理一个 task；超出物理核数的 block 由 runtime 调度，
     // 避免软件多 task 共享同步状态时发生死锁。
     const uint64_t blockNum = taskCount;
@@ -198,8 +185,6 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
     tiling.set_seqLen(seqLen);
     tiling.set_hasInitialState(hasInitialState ? 1 : 0);
     tiling.set_outputFinalState(outputFinalState ? 1 : 0);
-    tiling.set_outputAqk(outputAqk ? 1 : 0);
-    tiling.set_outputAkk(outputAkk ? 1 : 0);
     tiling.set_qkGroup(hvNum / headNum);
     tiling.set_taskCount(taskCount);
     tiling.set_hvNumReal(hvReal);

@@ -57,8 +57,8 @@ python3 tests/atk/chunk_kda_fwd/chunk32/gen_chunk_kda_fwd_chunk32.py --summary
   case 112/115 的 `final_state` 单轮失败与主线逐位一致，新增 `Aqk/Akk` 均通过。
 - 失败子集按 `accuracy_lt` 做 100 轮 CT 复检：case 115 整体通过；case 89/112 的
   `Aqk` MARE/MERE 均通过。T=1 的点积后乘 scale 修正使 case 89 的全量单轮测试转为通过。
-- 原始 `aclnnChunkKdaFwdV2` 在 `Akk=nullptr` 时执行成功，`attn_out/Aqk` 与 Stable
-  双输出调用逐位一致。9 个 guard、zero-head、lowerBound 和 V1 拒绝测试全部通过。
+- `Aqk/Akk` 均为必选输出，空指针返回参数错误。10 个 guard、zero-head、lowerBound
+  和 V1 拒绝测试全部通过。
 - 性能：BSND varlen、16 个逻辑序列、T_total=23948、H=HV=8、K=V=128、BF16 输入、
   initial/final state、`state_v_first=true`，msprof warmup=3、iters=20。主线 fused
   `Task Duration` 中位数 395.947/395.408 µs；本功能单次 `Nz2NdParamsFull` DataCopy
@@ -76,7 +76,7 @@ bash tests/atk/chunk_kda_fwd/chunk32/run_chunk32_atk.sh mssanitizer 0
 
 # 负向回归（raw ABI 探针，只跑 GetWorkspaceSize 阶段）：
 # 公开 V2 的 H=HV=0 dense/NTD varlen、H/HV 上限与 lowerBound 范围、
-# 九个 chunk32 守卫文案，以及 V1 对 chunk_size=32 的整体拒绝。
+# 十个 chunk32 守卫文案，以及 V1 对 chunk_size=32 的整体拒绝。
 python3 tests/atk/chunk_kda_fwd/chunk32/negative_chunk32_zero_heads.py
 python3 tests/atk/chunk_kda_fwd/chunk32/negative_chunk32_head_lowerbound.py
 python3 tests/atk/chunk_kda_fwd/chunk32/negative_chunk32_v2_guards.py

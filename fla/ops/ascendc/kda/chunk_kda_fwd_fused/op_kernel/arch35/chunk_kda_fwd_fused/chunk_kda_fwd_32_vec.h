@@ -251,22 +251,19 @@ template <typename T, bool IsVarlen, bool HasTail>
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
-	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::BindScoreOutputs(
-		GM_ADDR aqk, GM_ADDR akk, uint64_t outputAqk, uint64_t outputAkk)
+	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::BindScoreOutputs(GM_ADDR aqk, GM_ADDR akk)
 	{
 		aqk_base = (uint64_t)aqk;
 		akk_base = (uint64_t)akk;
-		out_aqk = outputAqk ? 1 : 0;
-		out_akk = outputAkk ? 1 : 0;
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
 	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::StoreScoreNzToGm(
-		AscendC::GlobalTensor<T> &dst, const AscendC::LocalTensor<uint8_t> &src, uint32_t scoreCnt)
+		AscendC::GlobalTensor<T> &dst, const AscendC::LocalTensor<uint8_t> &src, int loopId, bool isAutoSlot)
 	{
-		// 每次调用对应一个 32-token chunk；两个 AIV 分别处理 64-token 半组内的
-		// 第 0/1 个 chunk。NZ 分形顺序为 (n0,m0),(n0,m1),(n1,m0),(n1,m1)。
-		const int64_t rowBase = tokens_per_prepare_pair * (int64_t)scoreCnt + chunk_size * (int64_t)subid;
+		// 每个 loop 处理 128 tokens；主/auto 流水各处理相邻的 64 tokens。
+		const int64_t rowBase = tokens_per_group * (int64_t)loopId
+			+ tokens_per_prepare_pair * (int64_t)isAutoSlot + chunk_size * (int64_t)subid;
 		int64_t validRows = chunk_size;
 		if constexpr (HasTail) {
 			if (has_tail_) {
@@ -471,12 +468,8 @@ template <typename T, bool IsVarlen, bool HasTail>
 		dt_gm.SetGlobalBuffer((__gm__ float *)dt_base + key_dim*head);
 		tmp_gm.SetGlobalBuffer((__gm__ T *)tmp_base + ((uint64_t)tok0*hv + head)*value_dim);
 		o_gm.SetGlobalBuffer((__gm__ T *)o_base + ((uint64_t)tok0*hv + head)*value_dim);
-		if (out_aqk) {
-			aqk_gm.SetGlobalBuffer((__gm__ T *)aqk_base + ((uint64_t)head*total_tokens + (uint64_t)tok0)*chunk_size);
-		}
-		if (out_akk) {
-			akk_gm.SetGlobalBuffer((__gm__ T *)akk_base + ((uint64_t)head*total_tokens + (uint64_t)tok0)*chunk_size);
-		}
+		aqk_gm.SetGlobalBuffer((__gm__ T *)aqk_base + ((uint64_t)head*total_tokens + (uint64_t)tok0)*chunk_size);
+		akk_gm.SetGlobalBuffer((__gm__ T *)akk_base + ((uint64_t)head*total_tokens + (uint64_t)tok0)*chunk_size);
 		if (has_istate) {
 			istate_gm.SetGlobalBuffer((__gm__ float *)istate_base + key_dim*value_dim*fh + (uint64_t)subid*(key_dim/2)*value_dim);
 		}
@@ -500,7 +493,7 @@ template <typename T, bool IsVarlen, bool HasTail>
 		if (!task_empty) {
 			gm_ub_single<1, key_dim, 4>(dt_ub, dt_gm);
 		}
-		gqkdb_cnt = 0; v_cnt = 0; out_cnt = 0; aqk_cnt = 0; akk_cnt = 0; arrive_cnt = 0;
+		gqkdb_cnt = 0; v_cnt = 0; out_cnt = 0; arrive_cnt = 0;
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -537,12 +530,8 @@ template<bool varlen>
 		dt_gm.SetGlobalBuffer((__gm__ float *)dt_base + key_dim*bias_head);  // 每头 key_dim 个 dt_bias(按通道跳,不是按 token 组)
 		tmp_gm.SetGlobalBuffer((__gm__ T *)tmp_base + seq_len*value_dim*fh);
 		o_gm.SetGlobalBuffer((__gm__ T *)o_base + seq_len*value_dim*fh);
-		if (out_aqk) {
-			aqk_gm.SetGlobalBuffer((__gm__ T *)aqk_base + seq_len*chunk_size*fh);
-		}
-		if (out_akk) {
-			akk_gm.SetGlobalBuffer((__gm__ T *)akk_base + seq_len*chunk_size*fh);
-		}
+		aqk_gm.SetGlobalBuffer((__gm__ T *)aqk_base + seq_len*chunk_size*fh);
+		akk_gm.SetGlobalBuffer((__gm__ T *)akk_base + seq_len*chunk_size*fh);
 		// state GM 按任务 + k 半幅寻址:[B*HV,K,V] fp32,本 AIV 取 k∈[subid*64,+64)
 		if (has_istate) {
 			istate_gm.SetGlobalBuffer((__gm__ float *)istate_base + key_dim*value_dim*fh + (uint64_t)subid*(key_dim/2)*value_dim);
@@ -563,7 +552,7 @@ template<bool varlen>
 			b32_gm.SetGlobalBuffer((__gm__ float *)b_base + seq_len*fh);
 		}
 		gm_ub_single<1, key_dim, 4>(dt_ub, dt_gm);
-		gqkdb_cnt = 0; v_cnt = 0; out_cnt = 0; aqk_cnt = 0; akk_cnt = 0; arrive_cnt = 0;
+		gqkdb_cnt = 0; v_cnt = 0; out_cnt = 0; arrive_cnt = 0;
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -3286,10 +3275,7 @@ template <typename T, bool IsVarlen, bool HasTail>
 		AscendC::LocalTensor<uint8_t> mm_addr = L1b(addrL1[mm]*l1_addr_unit + chunk_size*chunk_size*sizeof(T)*subid);
 
 		this->template ub_l1_single<chunk_size, chunk_size, sizeof(T)>(m_ub_addr, mm_addr);
-		if (out_akk) {
-			StoreScoreNzToGm(akk_gm, m_ub_addr, akk_cnt);
-			akk_cnt++;
-		}
+		StoreScoreNzToGm(akk_gm, m_ub_addr, loop_id, m_ub == m_ub_auto_unroll_id_1);
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -3298,10 +3284,7 @@ template <typename T, bool IsVarlen, bool HasTail>
 		AscendC::LocalTensor<uint8_t> masked_qk_addr = L1b(addrL1[masked_qk]*l1_addr_unit + chunk_size*chunk_size*sizeof(T)*subid);
 
 		this->template ub_l1_single<chunk_size, chunk_size, sizeof(T)>(masked_qk_ub_addr, masked_qk_addr);
-		if (out_aqk) {
-			StoreScoreNzToGm(aqk_gm, masked_qk_ub_addr, aqk_cnt);
-			aqk_cnt++;
-		}
+		StoreScoreNzToGm(aqk_gm, masked_qk_ub_addr, loop_id, masked_qk_ub == masked_qk_ub_auto_unroll_id_1);
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
