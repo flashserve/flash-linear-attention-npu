@@ -76,11 +76,11 @@ def compare(device, *, deferred, capacity, state_type, channels_first, hidden=12
         print(f"deferred={deferred} Q={capacity} H={hidden} N={heads} step={step+1}: passed", flush=True)
 
 
-def check_packed_projection(device):
+def check_packed_projection(device, lengths=(2, 6), hidden=5120, heads=48):
     from fla_npu.ops.ascendc import npu_glm_kda_recover_ssm
 
     oracle, inputs = load_reference()
-    args = inputs((2, 6), 6, torch.float32, True, 5120, 48)
+    args = inputs(lengths, max(lengths), torch.float32, True, hidden, heads)
     shape = (*args[12].shape[:-1], 128)
     caches = {"decay_cache": torch.zeros(shape, dtype=torch.bfloat16),
               "normalized_key_cache": torch.zeros(shape, dtype=torch.bfloat16)}
@@ -206,6 +206,8 @@ if __name__ == "__main__":
             check_derived_records(dev, cached_key, store_gate)
     if flags.model:
         check_packed_projection(dev)
+        check_packed_projection(dev, lengths=(5, 6), hidden=4096, heads=64)
+        check_packed_projection(dev, lengths=(8, 9), hidden=512, heads=16)
         for deferred in (False, True):
             compare(dev, deferred=deferred, capacity=6, state_type=torch.float32, channels_first=True,
                     hidden=4096, heads=64, batch=1)

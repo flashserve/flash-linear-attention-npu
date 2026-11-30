@@ -321,6 +321,304 @@ def convolve_qkv(merged: tla.Tensor, coeff: tla.Tensor, conv: tla.Tensor,
 
 
 @tla.jit
+def prepare_verify_tokens(
+    queries,
+    keys_in,
+    decay_logits,
+    gate_logits,
+    beta_logits,
+    dt_vec,
+    staged,
+    previous_keys,
+    sums,
+    length,
+    a,
+    lower,
+    cache_mode,
+):
+    """Prepare K, Q, decay and gate factors for up to eight independent tokens."""
+    with tla.vec.func(mode="simt", thread_block_dim=1024):
+        worker, _, _ = tla.arch.thread_idx()
+        token = worker // 128
+        channel = worker % 128
+        if worker < 128:
+            previous_keys[worker] = tla.Float32(0.0)
+        if token < length:
+            raw_k = keys_in[token, channel].to(tla.Float32)
+            raw_q = queries[token, channel].to(tla.Float32)
+            staged[worker] = raw_k
+            staged[1024 + worker] = raw_q
+            staged[2048 + worker] = tla.exp(
+                lower
+                / (
+                    1.0
+                    + tla.exp(-tla.exp(a) * (decay_logits[token, channel].to(tla.Float32) + dt_vec[channel]))
+                )
+            )
+            staged[3072 + worker] = 1.0 + tla.exp(-gate_logits[token, channel].to(tla.Float32))
+            kn = raw_k * raw_k
+            qn = raw_q * raw_q
+            kn = kn + tla.arch.shuffle_sync_down(kn, 16, 32)
+            kn = kn + tla.arch.shuffle_sync_down(kn, 8, 32)
+            kn = kn + tla.arch.shuffle_sync_down(kn, 4, 32)
+            kn = kn + tla.arch.shuffle_sync_down(kn, 2, 32)
+            kn = kn + tla.arch.shuffle_sync_down(kn, 1, 32)
+            qn = qn + tla.arch.shuffle_sync_down(qn, 16, 32)
+            qn = qn + tla.arch.shuffle_sync_down(qn, 8, 32)
+            qn = qn + tla.arch.shuffle_sync_down(qn, 4, 32)
+            qn = qn + tla.arch.shuffle_sync_down(qn, 2, 32)
+            qn = qn + tla.arch.shuffle_sync_down(qn, 1, 32)
+            if channel % 32 == 0:
+                sums[token * 8 + channel // 32] = kn
+                sums[token * 8 + 4 + channel // 32] = qn
+        tla.arch.sync_threads()
+        if token < length and channel == 0:
+            ks = (sums[token * 8] + sums[token * 8 + 1]) + (sums[token * 8 + 2] + sums[token * 8 + 3])
+            qs = (sums[token * 8 + 4] + sums[token * 8 + 5]) + (sums[token * 8 + 6] + sums[token * 8 + 7])
+            if cache_mode == 0:
+                ks = ks + 1.0e-6
+                qs = qs + 1.0e-6
+            else:
+                if ks <= 0.0:
+                    ks = 1.0
+                if qs <= 0.0:
+                    qs = 1.0
+            sums[128 + token] = 1.0 / tla.sqrt(ks)
+            sums[136 + token] = 0.08838834764831845 / tla.sqrt(qs)
+            staged[4096 + token] = 1.0 + tla.exp(-beta_logits[token, 0].to(tla.Float32))
+        tla.arch.sync_threads()
+        if token < length:
+            staged[worker] = staged[worker] * sums[128 + token]
+            staged[1024 + worker] = staged[1024 + worker] * sums[136 + token]
+    tla.pipe_barrier(tla.pipes.ALL)
+
+
+@tla.jit
+def advance_verify_rows(values, u, local, staged, previous_keys, readout, packet_shape, length, row, u_base):
+    """One eight-lane group advances one value row in token order."""
+    # Within a row, the previous token's correction stays in each lane's register.
+    save_base = u_base
+    if row < 0:
+        save_base = tla.Int64(0)
+    corrections = tla.make_tensor(u.ptr + save_base, tla.make_layout(packet_shape, tla.make_stride(128, 1)))
+    with tla.vec.func(mode="simt", thread_block_dim=1024):
+        thread, _, _ = tla.arch.thread_idx()
+        value_row = thread // 8
+        part = thread % 8
+        previous_u = tla.Float32(0.0)
+        for time_step in tla.range(0, length, 1):
+            factor_base = time_step * 128
+            pred_part = tla.Float32(0.0)
+            read_part = tla.Float32(0.0)
+            dot_part = tla.Float32(0.0)
+            for block in tla.range(0, 16, 1):
+                col = block * 8 + part
+                element = block * 1024 + thread
+                normalized_k = staged[factor_base + col]
+                scaled_q = staged[1024 + factor_base + col]
+                previous_state = local[element] + previous_u * previous_keys[factor_base + col]
+                decayed = previous_state * staged[2048 + factor_base + col]
+                local[element] = decayed
+                pred_part = pred_part + decayed * normalized_k
+                read_part = read_part + decayed * scaled_q
+                dot_part = dot_part + normalized_k * scaled_q
+            pred_part = pred_part + tla.arch.shuffle_sync_down(pred_part, 4, 8)
+            pred_part = pred_part + tla.arch.shuffle_sync_down(pred_part, 2, 8)
+            pred_part = pred_part + tla.arch.shuffle_sync_down(pred_part, 1, 8)
+            read_part = read_part + tla.arch.shuffle_sync_down(read_part, 4, 8)
+            read_part = read_part + tla.arch.shuffle_sync_down(read_part, 2, 8)
+            read_part = read_part + tla.arch.shuffle_sync_down(read_part, 1, 8)
+            dot_part = dot_part + tla.arch.shuffle_sync_down(dot_part, 4, 8)
+            dot_part = dot_part + tla.arch.shuffle_sync_down(dot_part, 2, 8)
+            dot_part = dot_part + tla.arch.shuffle_sync_down(dot_part, 1, 8)
+            pred = tla.arch.shuffle_sync(pred_part, 0, 8)
+            update = (values[time_step, value_row].to(tla.Float32) - pred) / staged[4096 + time_step]
+            previous_u = update
+            if part == 0:
+                readout[factor_base + value_row] = (
+                    (read_part + update * dot_part).to(tla.BFloat16).to(tla.Float32)
+                )
+                if row >= 0:
+                    corrections[time_step, value_row] = update
+    tla.pipe_barrier(tla.pipes.ALL)
+
+
+@tla.jit
+def finish_verify_tokens(
+    gated,
+    kg,
+    decay_cache,
+    normalized_key_cache,
+    keys_in,
+    decay_logits,
+    staged,
+    readout,
+    sums,
+    norm,
+    packet_shape,
+    gating_layout,
+    current,
+    feature,
+    length,
+    row,
+    heads,
+    h,
+    capacity,
+    kg_pitch,
+    cache_mode,
+    store_raw_gate,
+    eps,
+):
+    """Normalize each completed token and write the caller's requested records."""
+    out_seq = tla.make_tensor(gated.ptr + current + feature, gating_layout)
+    chk_row = row
+    if chk_row < 0:
+        chk_row = tla.Int32(0)
+    cache_ptr = (
+        (chk_row.to(tla.Int64) * heads.to(tla.Int64) + h.to(tla.Int64))
+        * capacity.to(tla.Int64)
+        * tla.Int64(128)
+    )
+    key_ptr = chk_row.to(tla.Int64) * kg_pitch + (h * capacity * 256).to(tla.Int64)
+    record_layout = tla.make_layout(packet_shape, tla.make_stride(256, 1))
+    cache_layout = tla.make_layout(packet_shape, tla.make_stride(128, 1))
+    raw_key_record = tla.make_tensor(kg.ptr + key_ptr, record_layout)
+    raw_gate_record = tla.make_tensor(kg.ptr + key_ptr + tla.Int64(128), record_layout)
+    decay_record = tla.make_tensor(decay_cache.ptr + cache_ptr, cache_layout)
+    key_norm_record = tla.make_tensor(normalized_key_cache.ptr + cache_ptr, cache_layout)
+    with tla.vec.func(mode="simt", thread_block_dim=1024):
+        lane, _, _ = tla.arch.thread_idx()
+        token = lane // 128
+        channel = lane % 128
+        if token < length:
+            y = readout[lane]
+            v2 = y * y
+            v2 = v2 + tla.arch.shuffle_sync_down(v2, 16, 32)
+            v2 = v2 + tla.arch.shuffle_sync_down(v2, 8, 32)
+            v2 = v2 + tla.arch.shuffle_sync_down(v2, 4, 32)
+            v2 = v2 + tla.arch.shuffle_sync_down(v2, 2, 32)
+            v2 = v2 + tla.arch.shuffle_sync_down(v2, 1, 32)
+            if channel % 32 == 0:
+                sums[token * 4 + channel // 32] = v2
+        tla.arch.sync_threads()
+        if token < length and channel == 0:
+            norm_sum = (sums[token * 4] + sums[token * 4 + 1]) + (sums[token * 4 + 2] + sums[token * 4 + 3])
+            sums[128 + token] = 1.0 / tla.sqrt(norm_sum / 128.0 + eps)
+        tla.arch.sync_threads()
+        if token < length:
+            out_seq[token, channel] = (
+                readout[lane] * sums[128 + token] * norm[channel].to(tla.Float32) / staged[3072 + lane]
+            ).to(tla.BFloat16)
+            if row >= 0:
+                raw_key_record[token, channel] = keys_in[token, channel]
+                if store_raw_gate != 0:
+                    raw_gate_record[token, channel] = decay_logits[token, channel]
+                if cache_mode > 0:
+                    decay_record[token, channel] = staged[2048 + lane].to(tla.BFloat16)
+                if cache_mode == 2:
+                    key_norm_record[token, channel] = staged[lane].to(tla.BFloat16)
+    tla.pipe_barrier(tla.pipes.ALL)
+
+
+@tla.jit
+def verify_short_chain(
+    merged,
+    filtered,
+    decay_raw,
+    gate,
+    gated,
+    kg,
+    u,
+    decay_cache,
+    normalized_key_cache,
+    dt_vec,
+    norm,
+    local,
+    sums,
+    a,
+    lower,
+    eps,
+    begin,
+    end,
+    row,
+    heads,
+    h,
+    capacity,
+    width,
+    feature,
+    kg_pitch,
+    u_base,
+    cache_mode,
+    store_raw_gate,
+):
+    """Evaluate an ordinary Verify chain while its per-token factors fit on chip."""
+    # Four 8 x 128 FP32 planes hold normalized K, scaled Q, decay and the gate denominator.
+    # The eight beta denominators follow. A preceding zero key seeds the first state update.
+    staged_ptr = tla.allocate(4232, tla.Float32, tla.AddressSpace.ub, 256)
+    previous_keys = tla.make_tensor(staged_ptr, tla.make_layout(tla.make_shape(1152), tla.make_stride(1)))
+    staged = tla.make_tensor(staged_ptr + 128, tla.make_layout(tla.make_shape(4104), tla.make_stride(1)))
+    readout_ptr = tla.allocate(1024, tla.Float32, tla.AddressSpace.ub, 256)
+    readout = tla.make_tensor(readout_ptr, tla.make_layout(tla.make_shape(1024), tla.make_stride(1)))
+    length = end - begin
+    current = begin.to(tla.Int64) * width
+    filtered_begin = begin.to(tla.Int64) * width * tla.Int64(3) + feature
+    packet_shape = tla.make_shape(length, 128)
+    recurrent_layout = tla.make_layout(packet_shape, tla.make_stride(tla.Int64(3) * width, 1))
+    gating_layout = tla.make_layout(packet_shape, tla.make_stride(width, 1))
+    queries = tla.make_tensor(filtered.ptr + filtered_begin, recurrent_layout)
+    keys_in = tla.make_tensor(filtered.ptr + filtered_begin + width, recurrent_layout)
+    decay_logits = tla.make_tensor(decay_raw.ptr + current + feature, gating_layout)
+    gate_logits = tla.make_tensor(gate.ptr + current + feature, gating_layout)
+    beta_at = begin.to(tla.Int64) * merged.origin_shape[1].to(tla.Int64) + (heads * 384 + h).to(tla.Int64)
+    beta_logits = tla.make_tensor(
+        merged.ptr + beta_at,
+        tla.make_layout(tla.make_shape(length, 1), tla.make_stride(merged.origin_shape[1], 1)),
+    )
+    values = tla.make_tensor(filtered.ptr + filtered_begin + width + width, recurrent_layout)
+    prepare_verify_tokens(
+        queries,
+        keys_in,
+        decay_logits,
+        gate_logits,
+        beta_logits,
+        dt_vec,
+        staged,
+        previous_keys,
+        sums,
+        length,
+        a,
+        lower,
+        cache_mode,
+    )
+    advance_verify_rows(values, u, local, staged, previous_keys, readout, packet_shape, length, row, u_base)
+    finish_verify_tokens(
+        gated,
+        kg,
+        decay_cache,
+        normalized_key_cache,
+        keys_in,
+        decay_logits,
+        staged,
+        readout,
+        sums,
+        norm,
+        packet_shape,
+        gating_layout,
+        current,
+        feature,
+        length,
+        row,
+        heads,
+        h,
+        capacity,
+        kg_pitch,
+        cache_mode,
+        store_raw_gate,
+        eps,
+    )
+
+
+@tla.jit
 def recur(merged: tla.Tensor, filtered: tla.Tensor, decay_raw: tla.Tensor,
           gate: tla.Tensor, gamma: tla.Tensor, a_log: tla.Tensor, bias: tla.Tensor,
           state: tla.Tensor, u: tla.Tensor, kg: tla.Tensor, decay_cache: tla.Tensor, normalized_key_cache: tla.Tensor, starts: tla.Tensor,
@@ -434,178 +732,188 @@ def recur(merged: tla.Tensor, filtered: tla.Tensor, decay_raw: tla.Tensor,
                         element1 = block1 * 1024 + tid1
                         page_tile[(tid1 // 8) * 128 + block1 * 8 + tid1 % 8] = local[element1].to(state_type)
                 tla.pipe_barrier(tla.pipes.ALL)
-            for t in tla.range(begin, end, 1):
-                f = t.to(tla.Int64) * width + feature
-                qf = (t * 3).to(tla.Int64) * width + feature
-                qv = vector_at(filtered, qf)
-                kv = vector_at(filtered, qf + width)
-                vv = vector_at(filtered, qf + width + width)
-                gv = vector_at(decay_raw, f)
-                ov = vector_at(gate, f)
-                dst = vector_at(gated, f)
-                beta_buf = tla.make_tensor(merged.ptr + t.to(tla.Int64) * (heads * 385 + 256).to(tla.Int64) +
-                    (heads * 384 + h).to(tla.Int64), tla.make_layout(tla.make_shape(1), tla.make_stride(1)))
-                save_u_base = u_base
-                save_cache_base = cache_base
-                save_kg_base = kg_base
-                if row < 0:
-                    save_u_base = tla.Int64(0)
-                    save_cache_base = tla.Int64(0)
-                    save_kg_base = tla.Int64(0)
-                step = (t - begin).to(tla.Int64)
-                save_u = vector_at(u, save_u_base + step * tla.Int64(128))
-                save_decay = vector_at(decay_cache, save_cache_base + step * tla.Int64(128))
-                save_normalized = vector_at(normalized_key_cache, save_cache_base + step * tla.Int64(128))
-                save_k = vector_at(kg, save_kg_base + step * tla.Int64(256))
-                save_g = vector_at(kg, save_kg_base + step * tla.Int64(256) + tla.Int64(128))
-                with tla.vec.func(mode="simt", thread_block_dim=1024):
-                    tid2, _, _ = tla.arch.thread_idx()
-                    value_row = tid2 // 8
-                    part = tid2 % 8
-                    if tid2 < 128:
-                        shared[tid2] = kv[tid2].to(tla.Float32)
-                        shared[128 + tid2] = tla.exp(lower / (1.0 + tla.exp(-tla.exp(a) *
-                            (gv[tid2].to(tla.Float32) + dt_vec[tid2]))))
-                        shared[256 + tid2] = qv[tid2].to(tla.Float32)
-                        kn = shared[tid2] * shared[tid2]
-                        qn = shared[256 + tid2] * shared[256 + tid2]
-                        kn = kn + tla.arch.shuffle_sync_down(kn, 16, 32)
-                        kn = kn + tla.arch.shuffle_sync_down(kn, 8, 32)
-                        kn = kn + tla.arch.shuffle_sync_down(kn, 4, 32)
-                        kn = kn + tla.arch.shuffle_sync_down(kn, 2, 32)
-                        kn = kn + tla.arch.shuffle_sync_down(kn, 1, 32)
-                        qn = qn + tla.arch.shuffle_sync_down(qn, 16, 32)
-                        qn = qn + tla.arch.shuffle_sync_down(qn, 8, 32)
-                        qn = qn + tla.arch.shuffle_sync_down(qn, 4, 32)
-                        qn = qn + tla.arch.shuffle_sync_down(qn, 2, 32)
-                        qn = qn + tla.arch.shuffle_sync_down(qn, 1, 32)
-                        if tid2 % 32 == 0:
-                            sums[tid2 // 32] = kn
-                            sums[4 + tid2 // 32] = qn
-                    tla.arch.sync_threads()
-                    if tid2 == 0:
-                        ks = (sums[0]+sums[1])+(sums[2]+sums[3])
-                        qs = (sums[4]+sums[5])+(sums[6]+sums[7])
-                        if cache_mode == 0:
-                            ks = ks + 1.0e-6
-                            qs = qs + 1.0e-6
+            short_chain = False
+            if tla.const_expr(single_pass):
+                short_chain = end - begin <= 8
+            if short_chain:
+                verify_short_chain(
+                    merged, filtered, decay_raw, gate, gated, kg, u, decay_cache,
+                    normalized_key_cache, dt_vec, norm, local, sums, a, lower, eps, begin,
+                    end, row, heads, h, capacity, width, feature, kg_pitch, u_base, cache_mode, store_raw_gate,
+                )
+            else:
+                for t in tla.range(begin, end, 1):
+                    f = t.to(tla.Int64) * width + feature
+                    qf = (t * 3).to(tla.Int64) * width + feature
+                    qv = vector_at(filtered, qf)
+                    kv = vector_at(filtered, qf + width)
+                    vv = vector_at(filtered, qf + width + width)
+                    gv = vector_at(decay_raw, f)
+                    ov = vector_at(gate, f)
+                    dst = vector_at(gated, f)
+                    beta_buf = tla.make_tensor(merged.ptr + t.to(tla.Int64) * (heads * 385 + 256).to(tla.Int64) +
+                        (heads * 384 + h).to(tla.Int64), tla.make_layout(tla.make_shape(1), tla.make_stride(1)))
+                    save_u_base = u_base
+                    save_cache_base = cache_base
+                    save_kg_base = kg_base
+                    if row < 0:
+                        save_u_base = tla.Int64(0)
+                        save_cache_base = tla.Int64(0)
+                        save_kg_base = tla.Int64(0)
+                    step = (t - begin).to(tla.Int64)
+                    save_u = vector_at(u, save_u_base + step * tla.Int64(128))
+                    save_decay = vector_at(decay_cache, save_cache_base + step * tla.Int64(128))
+                    save_normalized = vector_at(normalized_key_cache, save_cache_base + step * tla.Int64(128))
+                    save_k = vector_at(kg, save_kg_base + step * tla.Int64(256))
+                    save_g = vector_at(kg, save_kg_base + step * tla.Int64(256) + tla.Int64(128))
+                    with tla.vec.func(mode="simt", thread_block_dim=1024):
+                        tid2, _, _ = tla.arch.thread_idx()
+                        value_row = tid2 // 8
+                        part = tid2 % 8
+                        if tid2 < 128:
+                            shared[tid2] = kv[tid2].to(tla.Float32)
+                            shared[128 + tid2] = tla.exp(lower / (1.0 + tla.exp(-tla.exp(a) *
+                                (gv[tid2].to(tla.Float32) + dt_vec[tid2]))))
+                            shared[256 + tid2] = qv[tid2].to(tla.Float32)
+                            kn = shared[tid2] * shared[tid2]
+                            qn = shared[256 + tid2] * shared[256 + tid2]
+                            kn = kn + tla.arch.shuffle_sync_down(kn, 16, 32)
+                            kn = kn + tla.arch.shuffle_sync_down(kn, 8, 32)
+                            kn = kn + tla.arch.shuffle_sync_down(kn, 4, 32)
+                            kn = kn + tla.arch.shuffle_sync_down(kn, 2, 32)
+                            kn = kn + tla.arch.shuffle_sync_down(kn, 1, 32)
+                            qn = qn + tla.arch.shuffle_sync_down(qn, 16, 32)
+                            qn = qn + tla.arch.shuffle_sync_down(qn, 8, 32)
+                            qn = qn + tla.arch.shuffle_sync_down(qn, 4, 32)
+                            qn = qn + tla.arch.shuffle_sync_down(qn, 2, 32)
+                            qn = qn + tla.arch.shuffle_sync_down(qn, 1, 32)
+                            if tid2 % 32 == 0:
+                                sums[tid2 // 32] = kn
+                                sums[4 + tid2 // 32] = qn
+                        tla.arch.sync_threads()
+                        if tid2 == 0:
+                            ks = (sums[0]+sums[1])+(sums[2]+sums[3])
+                            qs = (sums[4]+sums[5])+(sums[6]+sums[7])
+                            if cache_mode == 0:
+                                ks = ks + 1.0e-6
+                                qs = qs + 1.0e-6
+                            else:
+                                if ks <= 0.0:
+                                    ks = 1.0
+                                if qs <= 0.0:
+                                    qs = 1.0
+                            shared[512] = 1.0 / tla.sqrt(ks)
+                            shared[513] = 0.08838834764831845 / tla.sqrt(qs)
+                        tla.arch.sync_threads()
+                        if tla.const_expr(single_pass):
+                            pred_part = tla.Float32(0.0)
+                            read_part = tla.Float32(0.0)
+                            dot_part = tla.Float32(0.0)
+                            previous_u = carry[128 + value_row]
+                            for block2 in tla.range(0, 16, 1):
+                                col = block2 * 8 + part
+                                element = block2 * 1024 + tid2
+                                normalized_k = shared[col] * shared[512]
+                                scaled_q = shared[256 + col] * shared[513]
+                                previous_state = local[element] + previous_u * carry[col]
+                                decayed = previous_state * shared[128 + col]
+                                local[element] = decayed
+                                pred_part = pred_part + decayed * normalized_k
+                                read_part = read_part + decayed * scaled_q
+                                dot_part = dot_part + normalized_k * scaled_q
+                            pred_part = pred_part + tla.arch.shuffle_sync_down(pred_part, 4, 8)
+                            pred_part = pred_part + tla.arch.shuffle_sync_down(pred_part, 2, 8)
+                            pred_part = pred_part + tla.arch.shuffle_sync_down(pred_part, 1, 8)
+                            read_part = read_part + tla.arch.shuffle_sync_down(read_part, 4, 8)
+                            read_part = read_part + tla.arch.shuffle_sync_down(read_part, 2, 8)
+                            read_part = read_part + tla.arch.shuffle_sync_down(read_part, 1, 8)
+                            dot_part = dot_part + tla.arch.shuffle_sync_down(dot_part, 4, 8)
+                            dot_part = dot_part + tla.arch.shuffle_sync_down(dot_part, 2, 8)
+                            dot_part = dot_part + tla.arch.shuffle_sync_down(dot_part, 1, 8)
+                            pred = tla.arch.shuffle_sync(pred_part, 0, 8)
                         else:
-                            if ks <= 0.0:
-                                ks = 1.0
-                            if qs <= 0.0:
-                                qs = 1.0
-                        shared[512] = 1.0 / tla.sqrt(ks)
-                        shared[513] = 0.08838834764831845 / tla.sqrt(qs)
-                    tla.arch.sync_threads()
-                    if tla.const_expr(single_pass):
-                        pred_part = tla.Float32(0.0)
-                        read_part = tla.Float32(0.0)
-                        dot_part = tla.Float32(0.0)
-                        previous_u = carry[128 + value_row]
-                        for block2 in tla.range(0, 16, 1):
-                            col = block2 * 8 + part
-                            element = block2 * 1024 + tid2
-                            normalized_k = shared[col] * shared[512]
-                            scaled_q = shared[256 + col] * shared[513]
-                            previous_state = local[element] + previous_u * carry[col]
-                            decayed = previous_state * shared[128 + col]
-                            local[element] = decayed
-                            pred_part = pred_part + decayed * normalized_k
-                            read_part = read_part + decayed * scaled_q
-                            dot_part = dot_part + normalized_k * scaled_q
-                        pred_part = pred_part + tla.arch.shuffle_sync_down(pred_part, 4, 8)
-                        pred_part = pred_part + tla.arch.shuffle_sync_down(pred_part, 2, 8)
-                        pred_part = pred_part + tla.arch.shuffle_sync_down(pred_part, 1, 8)
-                        read_part = read_part + tla.arch.shuffle_sync_down(read_part, 4, 8)
-                        read_part = read_part + tla.arch.shuffle_sync_down(read_part, 2, 8)
-                        read_part = read_part + tla.arch.shuffle_sync_down(read_part, 1, 8)
-                        dot_part = dot_part + tla.arch.shuffle_sync_down(dot_part, 4, 8)
-                        dot_part = dot_part + tla.arch.shuffle_sync_down(dot_part, 2, 8)
-                        dot_part = dot_part + tla.arch.shuffle_sync_down(dot_part, 1, 8)
-                        pred = tla.arch.shuffle_sync(pred_part, 0, 8)
-                    else:
-                        partial = tla.Float32(0.0)
-                        for block2 in tla.range(0, 16, 1):
-                            col2 = block2 * 8 + part
-                            elem2 = block2 * 1024 + tid2
-                            decayed = local[elem2] * shared[128 + col2]
-                            local[elem2] = decayed
-                            partial = partial + decayed * (shared[col2] * shared[512])
-                        partial = partial + tla.arch.shuffle_sync_down(partial, 4, 8)
-                        partial = partial + tla.arch.shuffle_sync_down(partial, 2, 8)
-                        partial = partial + tla.arch.shuffle_sync_down(partial, 1, 8)
-                        pred = tla.arch.shuffle_sync(partial, 0, 8)
-                    update = ((vv[value_row].to(tla.Float32) - pred) /
-                              (1.0 + tla.exp(-beta_buf[0].to(tla.Float32))))
-                    if part == 0:
-                        shared[384 + value_row] = update
-                    if tla.const_expr(single_pass):
-                        partial_y = read_part + update * dot_part
-                    else:
-                        partial_y = tla.Float32(0.0)
-                        for block_read2 in tla.range(0, 16, 1):
-                            col_read2 = block_read2 * 8 + part
-                            elem_read2 = block_read2 * 1024 + tid2
-                            val = local[elem_read2] + update * (shared[col_read2] * shared[512])
-                            local[elem_read2] = val
-                            partial_y = partial_y + val * (shared[256 + col_read2] * shared[513])
-                        partial_y = partial_y + tla.arch.shuffle_sync_down(partial_y, 4, 8)
-                        partial_y = partial_y + tla.arch.shuffle_sync_down(partial_y, 2, 8)
-                        partial_y = partial_y + tla.arch.shuffle_sync_down(partial_y, 1, 8)
-                    if part == 0:
-                        sums[value_row] = partial_y.to(tla.BFloat16).to(tla.Float32)
-                    tla.arch.sync_threads()
-                    if tid2 < 128:
-                        y_lane = sums[tid2]
-                        ss = y_lane * y_lane
-                        ss = ss + tla.arch.shuffle_sync_down(ss, 16, 32)
-                        ss = ss + tla.arch.shuffle_sync_down(ss, 8, 32)
-                        ss = ss + tla.arch.shuffle_sync_down(ss, 4, 32)
-                        ss = ss + tla.arch.shuffle_sync_down(ss, 2, 32)
-                        ss = ss + tla.arch.shuffle_sync_down(ss, 1, 32)
-                        if tid2 % 32 == 0:
-                            sums[128 + tid2 // 32] = ss
-                    tla.arch.sync_threads()
-                    if tid2 == 0:
-                        norm_sum = (sums[128] + sums[129]) + (sums[130] + sums[131])
-                        shared[514] = 1.0 / tla.sqrt(norm_sum / 128.0 + eps)
-                    tla.arch.sync_threads()
-                    if tid2 < 128:
+                            partial = tla.Float32(0.0)
+                            for block2 in tla.range(0, 16, 1):
+                                col2 = block2 * 8 + part
+                                elem2 = block2 * 1024 + tid2
+                                decayed = local[elem2] * shared[128 + col2]
+                                local[elem2] = decayed
+                                partial = partial + decayed * (shared[col2] * shared[512])
+                            partial = partial + tla.arch.shuffle_sync_down(partial, 4, 8)
+                            partial = partial + tla.arch.shuffle_sync_down(partial, 2, 8)
+                            partial = partial + tla.arch.shuffle_sync_down(partial, 1, 8)
+                            pred = tla.arch.shuffle_sync(partial, 0, 8)
+                        update = ((vv[value_row].to(tla.Float32) - pred) /
+                                  (1.0 + tla.exp(-beta_buf[0].to(tla.Float32))))
+                        if part == 0:
+                            shared[384 + value_row] = update
                         if tla.const_expr(single_pass):
-                            carry[tid2] = shared[tid2] * shared[512]
-                            carry[128 + tid2] = shared[384 + tid2]
-                        dst[tid2] = (sums[tid2] * shared[514] * norm[tid2].to(tla.Float32) /
-                                    (1.0 + tla.exp(-ov[tid2].to(tla.Float32)))).to(tla.BFloat16)
-                        if tla.const_expr(single_pass):
-                            if row >= 0:
-                                save_u[tid2] = shared[384 + tid2]
-                                save_k[tid2] = kv[tid2]
+                            partial_y = read_part + update * dot_part
+                        else:
+                            partial_y = tla.Float32(0.0)
+                            for block_read2 in tla.range(0, 16, 1):
+                                col_read2 = block_read2 * 8 + part
+                                elem_read2 = block_read2 * 1024 + tid2
+                                val = local[elem_read2] + update * (shared[col_read2] * shared[512])
+                                local[elem_read2] = val
+                                partial_y = partial_y + val * (shared[256 + col_read2] * shared[513])
+                            partial_y = partial_y + tla.arch.shuffle_sync_down(partial_y, 4, 8)
+                            partial_y = partial_y + tla.arch.shuffle_sync_down(partial_y, 2, 8)
+                            partial_y = partial_y + tla.arch.shuffle_sync_down(partial_y, 1, 8)
+                        if part == 0:
+                            sums[value_row] = partial_y.to(tla.BFloat16).to(tla.Float32)
+                        tla.arch.sync_threads()
+                        if tid2 < 128:
+                            y_lane = sums[tid2]
+                            ss = y_lane * y_lane
+                            ss = ss + tla.arch.shuffle_sync_down(ss, 16, 32)
+                            ss = ss + tla.arch.shuffle_sync_down(ss, 8, 32)
+                            ss = ss + tla.arch.shuffle_sync_down(ss, 4, 32)
+                            ss = ss + tla.arch.shuffle_sync_down(ss, 2, 32)
+                            ss = ss + tla.arch.shuffle_sync_down(ss, 1, 32)
+                            if tid2 % 32 == 0:
+                                sums[128 + tid2 // 32] = ss
+                        tla.arch.sync_threads()
+                        if tid2 == 0:
+                            norm_sum = (sums[128] + sums[129]) + (sums[130] + sums[131])
+                            shared[514] = 1.0 / tla.sqrt(norm_sum / 128.0 + eps)
+                        tla.arch.sync_threads()
+                        if tid2 < 128:
+                            if tla.const_expr(single_pass):
+                                carry[tid2] = shared[tid2] * shared[512]
+                                carry[128 + tid2] = shared[384 + tid2]
+                            dst[tid2] = (sums[tid2] * shared[514] * norm[tid2].to(tla.Float32) /
+                                        (1.0 + tla.exp(-ov[tid2].to(tla.Float32)))).to(tla.BFloat16)
+                            if tla.const_expr(single_pass):
+                                if row >= 0:
+                                    save_u[tid2] = shared[384 + tid2]
+                                    save_k[tid2] = kv[tid2]
+                                    if store_raw_gate != 0:
+                                        save_g[tid2] = gv[tid2]
+                                    if cache_mode > 0:
+                                        save_decay[tid2] = shared[128 + tid2].to(tla.BFloat16)
+                                    if cache_mode == 2:
+                                        save_normalized[tid2] = (shared[tid2] * shared[512]).to(tla.BFloat16)
+                    tla.pipe_barrier(tla.pipes.ALL)
+                    if tla.const_expr(not single_pass):
+                        if row >= 0:
+                            step = (t - begin).to(tla.Int64)
+                            u_out = vector_at(u, u_base + step * tla.Int64(128))
+                            decay_out = vector_at(decay_cache, cache_base + step * tla.Int64(128))
+                            normalized_out = vector_at(normalized_key_cache, cache_base + step * tla.Int64(128))
+                            k_out = vector_at(kg, kg_base + step * tla.Int64(256))
+                            g_out = vector_at(kg, kg_base + step * tla.Int64(256) + tla.Int64(128))
+                            with tla.vec.func(mode="simt", thread_block_dim=128):
+                                wl, _, _ = tla.arch.thread_idx()
+                                u_out[wl] = shared[384 + wl]
+                                k_out[wl] = kv[wl]
                                 if store_raw_gate != 0:
-                                    save_g[tid2] = gv[tid2]
+                                    g_out[wl] = gv[wl]
                                 if cache_mode > 0:
-                                    save_decay[tid2] = shared[128 + tid2].to(tla.BFloat16)
+                                    decay_out[wl] = shared[128 + wl].to(tla.BFloat16)
                                 if cache_mode == 2:
-                                    save_normalized[tid2] = (shared[tid2] * shared[512]).to(tla.BFloat16)
-                tla.pipe_barrier(tla.pipes.ALL)
-                if tla.const_expr(not single_pass):
-                    if row >= 0:
-                        step = (t - begin).to(tla.Int64)
-                        u_out = vector_at(u, u_base + step * tla.Int64(128))
-                        decay_out = vector_at(decay_cache, cache_base + step * tla.Int64(128))
-                        normalized_out = vector_at(normalized_key_cache, cache_base + step * tla.Int64(128))
-                        k_out = vector_at(kg, kg_base + step * tla.Int64(256))
-                        g_out = vector_at(kg, kg_base + step * tla.Int64(256) + tla.Int64(128))
-                        with tla.vec.func(mode="simt", thread_block_dim=128):
-                            wl, _, _ = tla.arch.thread_idx()
-                            u_out[wl] = shared[384 + wl]
-                            k_out[wl] = kv[wl]
-                            if store_raw_gate != 0:
-                                g_out[wl] = gv[wl]
-                            if cache_mode > 0:
-                                decay_out[wl] = shared[128 + wl].to(tla.BFloat16)
-                            if cache_mode == 2:
-                                normalized_out[wl] = (shared[wl] * shared[512]).to(tla.BFloat16)
-                        tla.pipe_barrier(tla.pipes.ALL)
+                                    normalized_out[wl] = (shared[wl] * shared[512]).to(tla.BFloat16)
+                            tla.pipe_barrier(tla.pipes.ALL)
 
 @tla.jit
 def barrier_c(group, release, arrive):
