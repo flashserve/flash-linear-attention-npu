@@ -13,9 +13,11 @@
   5. 公开接口语义不在本文重复，链接 docs/api.md 与算子 README。
 -->
 
-> 方案设计规则版本：`V1`（对应仓库 `docs/agents/03-方案设计.md` 的当前版本）
+> 方案设计规则版本：`V1`（示例记录；真实算子填写实际采用的规则版本）
 >
 > 接口与支持范围：[`api.md`](api.md)；输入 shape 与已知限制：[`../README.md`](../README.md)
+
+> 下表保留工程骨架的 Stage 组织方式；真实算子需按自身公式填写计算和资源数值。
 
 ## 1. Stage 划分
 
@@ -75,3 +77,19 @@ tiling 数据传入并在同一 key 内分支。
 | A5（`arch35`） | tile 更大、`LibApiWorkSpaceSize` 计入 workspace | `op_kernel/arch35/op_name_{cube,vec}.h` |
 
 host 侧用 `platform.GetCurNpuArch() == NpuArch::DAV_3510` 判定 A5，不把平台写进 TilingKey。
+
+## 6. 同步与边界说明
+
+沿用 S0→S1→S2 的顺序，每个缓冲区须写清“谁生产、谁等待、何时可复用”：
+
+| 对象 | 就绪条件 | 复用条件 |
+| --- | --- | --- |
+| 输入 ping/pong | MTE2 完成后计算单元才能读取 | 计算单元末次读取完成后才可装载下一块 |
+| L0C `partial` | Cube 完成后 Fixpipe 才能搬出 | 搬出完成后才可覆盖 |
+| 输出缓冲区 | VEC 完成后 MTE3 才能写回 | MTE3 完成后才可覆盖；末轮也须等待 |
+
+尾 chunk 按有效 token 数搬运和计算，padding 不参与归约或状态更新；变长任务不得跨序列
+复用 carry。`none` 档关闭的公开输出不能当作 scratch。
+
+具体实现时，在第 3 节资源表中补充每块 buffer 的绝对半开区间 `[offset, offset+size)`、
+对齐、生产者与末次消费者，并按平台分别核对容量；本示例不预设真实算子的资源地址。
