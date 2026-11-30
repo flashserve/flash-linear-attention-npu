@@ -116,6 +116,34 @@ static bool IsNativeQkvLayout(const ChunkGatedDeltaRuleFwdParams &params)
            (std::strcmp(params.layout, "BSND") == 0 || std::strcmp(params.layout, "TND") == 0);
 }
 
+static bool PreferA2FusedPath(const ChunkGatedDeltaRuleFwdParams &params, int64_t hv)
+{
+    // 910B3 实测：稠密小规模调用走单 kernel Phase6 更快。Phase6 原生读取
+    // BSND/BNSD，且能在 P=batch*Hv <= 32、T <= 8192 时用 HO 流水重叠 H/O。
+    // 规模更大时 Prepare/H/O 三段式摊薄启动开销后反超（B*Hv=64 起降约 2%~4%）。
+    if (params.cuSeqlensOptional != nullptr) {
+        return false;
+    }
+    // 核内 L2、gate-in-kernel、beta sigmoid、allowNegEigval、h 输出和
+    // stateVFirst 只由三段式路径承载，保持原路由。
+    if (params.useExp2 || params.useQkL2norm || params.aLogOptional != nullptr ||
+        params.dtBiasOptional != nullptr || params.betaEffOutOptional != nullptr ||
+        params.allowNegEigval || params.hOutOptional != nullptr || params.stateVFirst) {
+        return false;
+    }
+    const bool sequenceMajor = std::strcmp(params.layout, "BSND") == 0 ||
+                               std::strcmp(params.layout, "TND") == 0;
+    const int64_t batch = params.q->GetViewShape().GetDim(0);
+    const int64_t tokens = params.q->GetViewShape().GetDim(sequenceMajor ? 1 : 2);
+    if (batch <= 0 || hv <= 0 || tokens <= 0) {
+        return false;
+    }
+    const int64_t producers = batch * hv;
+    constexpr int64_t MAX_FUSED_PRODUCERS = 32;
+    constexpr int64_t MAX_FUSED_TOKENS = 8192;
+    return producers <= MAX_FUSED_PRODUCERS && tokens <= MAX_FUSED_TOKENS;
+}
+
 static bool UseA2PreparePath(const ChunkGatedDeltaRuleFwdParams &params)
 {
     if (!IsDav2201Device() || params.q == nullptr || params.k == nullptr || params.v == nullptr ||
@@ -143,12 +171,14 @@ static bool UseA2PreparePath(const ChunkGatedDeltaRuleFwdParams &params)
     const int64_t hv = params.v->GetViewShape().GetDim(headDim);
     // The complete Prepare/H/O route is bounded by ChunkFwdH's contract.
     // Standalone Prepare supports more dtypes and dimensions than this route.
-    return params.q->GetDataType() == DataType::DT_BF16 &&
-           params.k->GetDataType() == DataType::DT_BF16 && params.v->GetDataType() == DataType::DT_BF16 &&
-           params.q->GetViewShape().GetDim(3) == HEAD_DIM_128 &&
-           params.k->GetViewShape().GetDim(3) == HEAD_DIM_128 &&
-           params.v->GetViewShape().GetDim(3) == HEAD_DIM_128 &&
-           params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64 && hk > 0 && hv > 0 && hv % hk == 0;
+    const bool supportsPrepare =
+        params.q->GetDataType() == DataType::DT_BF16 &&
+        params.k->GetDataType() == DataType::DT_BF16 && params.v->GetDataType() == DataType::DT_BF16 &&
+        params.q->GetViewShape().GetDim(3) == HEAD_DIM_128 &&
+        params.k->GetViewShape().GetDim(3) == HEAD_DIM_128 &&
+        params.v->GetViewShape().GetDim(3) == HEAD_DIM_128 &&
+        params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64 && hk > 0 && hv > 0 && hv % hk == 0;
+    return supportsPrepare && !PreferA2FusedPath(params, hv);
 }
 
 static bool UsePreparePath(const ChunkGatedDeltaRuleFwdParams &params)
