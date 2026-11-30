@@ -772,6 +772,21 @@ def npu_fast_gelu_custom_backward(grad, self):
         grad, self, _current_stream_ptr())
 
 
+def npu_glm_kda_recover_ssm(hidden, in_weight, decay_b, gate_b, conv_weight, a_log, dt_bias,
+                            norm_weight, out_weight, conv_state, checkpoint, correction, key_gate,
+                            query_start_loc, state_indices, *, conv_num_accepted=None, record_rows=None,
+                            pending=None, lower_bound, norm_eps, out=None, decay_cache=None,
+                            normalized_key_cache=None, store_raw_gate=True):
+    """Run one GLM Verify layer and update its convolution cache and RecoverSSM records."""
+    if out is None:
+        out = hidden.new_empty(hidden.shape)
+    return _op("npu_glm_kda_recover_ssm")(
+        hidden, in_weight, decay_b, gate_b, conv_weight, a_log, dt_bias, norm_weight, out_weight,
+        conv_state, checkpoint, correction, key_gate, query_start_loc, state_indices, conv_num_accepted,
+        record_rows, pending, lower_bound, norm_eps, decay_cache, normalized_key_cache,
+        store_raw_gate, out, _current_stream_ptr())
+
+
 def npu_kda_gate_cumsum(g, chunk_size, *, A_log=None, dt_bias=None,
                         cu_seqlens=None, use_gate_in_kernel=False,
                         safe_gate=False, lower_bound=None):
