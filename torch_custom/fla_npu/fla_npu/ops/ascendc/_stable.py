@@ -1321,6 +1321,46 @@ def _canonical_chunk_indices(cu_seqlens, chunk_size):
     return indices
 
 
+def _chunk_fwd_h_intra_cp_device_supported(device):
+    """Use the experimental split only on eager A2/A3 NPU streams."""
+    import torch
+
+    if device.type != "npu" or torch.compiler.is_compiling():
+        return False
+    npu = torch.npu
+    is_capturing = getattr(npu, "is_current_stream_capturing", None)
+    if is_capturing is None:
+        return False
+    index = npu.current_device()
+    if device.index is not None and device.index != index:
+        return False
+    name = str(npu.get_device_name(index))
+    return name.startswith(("Ascend910B", "Ascend910C", "Ascend910_93")) and not is_capturing()
+
+
+def _chunk_fwd_h_intra_cp_split(k, w, u, gk, chunk_size):
+    """Find a chunk-aligned midpoint in the supported dense KDA input."""
+    import torch
+
+    if k.ndim != 4 or k.shape[0] != 1 or k.shape[1] == 0 or k.shape[-1] != 128:
+        return None
+    if any(
+        tensor.shape != k.shape or tensor.device != k.device or not tensor.is_contiguous()
+        for tensor in (k, w, u, gk)
+    ):
+        return None
+    if any(tensor.dtype != torch.bfloat16 for tensor in (k, w, u)):
+        return None
+    if gk.dtype not in (torch.bfloat16, torch.float32):
+        return None
+    if torch.is_grad_enabled() and any(tensor.requires_grad for tensor in (k, w, u, gk)):
+        return None
+    split = ((k.shape[2] + chunk_size - 1) // chunk_size // 2) * chunk_size
+    if split == 0 or not _chunk_fwd_h_intra_cp_device_supported(k.device):
+        return None
+    return split
+
+
 def npu_chunk_fwd_h(k, w, u, *, g=None, gk=None, initial_state=None,
                     output_final_state=False, chunk_size=64,
                     save_new_value=True, cu_seqlens=None, chunk_indices=None,
@@ -1328,14 +1368,49 @@ def npu_chunk_fwd_h(k, w, u, *, g=None, gk=None, initial_state=None,
     """Chunk-local states h, the recomputed v, and optionally the final state."""
 
     cu_seqlens, chunk_indices = _normalize_chunk_metadata(cu_seqlens, chunk_indices)
+    launch = _op("npu_chunk_fwd_h")
+    stream = _current_stream_ptr()
+    split = None
+    if (
+        os.environ.get("FLA_NPU_CHUNK_FWD_H_INTRA_CP") == "1"
+        and g is None
+        and gk is not None
+        and initial_state is None
+        and cu_seqlens is None
+        and chunk_indices is None
+        and chunk_size == 64
+        and save_new_value
+        and use_exp2
+    ):
+        split = _chunk_fwd_h_intra_cp_split(k, w, u, gk, chunk_size)
+        if split is not None:
+            import torch
+
+            # Replay the prefix with FwdH itself to preserve its per-chunk
+            # rounding and the physical state layout at the split.
+            prefix = launch(
+                k[..., :split, :].contiguous(),
+                w[..., :split, :].contiguous(),
+                u[..., :split, :].contiguous(),
+                None,
+                gk[..., :split, :].contiguous(),
+                None, True, chunk_size, True, None, None,
+                use_exp2, state_v_first, stream,
+            )[2]
+            initial_state = torch.cat((torch.zeros_like(prefix), prefix), dim=0)
+            cu_seqlens = [0, split, k.shape[2]]
     if cu_seqlens and not chunk_indices:
         chunk_indices = _canonical_chunk_indices(cu_seqlens, chunk_size)
-    return _op("npu_chunk_fwd_h")(
+    result = launch(
         k, w, u, g, gk, initial_state,
         output_final_state, chunk_size, save_new_value,
         _host_ints(cu_seqlens), _host_ints(chunk_indices),
-        use_exp2, state_v_first, _current_stream_ptr(),
+        use_exp2, state_v_first, stream,
     )
+    if split is not None and output_final_state:
+        h, v_new, final_state = result
+        return h, v_new, final_state[-1:]
+    return result
 
 
 def npu_chunk_gated_delta_rule_fwd_h(k, w, u, g=None, *, gk=None,

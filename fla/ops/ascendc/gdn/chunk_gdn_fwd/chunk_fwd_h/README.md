@@ -102,6 +102,17 @@ host 会在需要时连续化，`h/v_new/final_state` 输出必须是连续 ND�
 
 变长模式使用 BNSD 容器且要求 `B=1`。`cu_seqlens` 必须从 0 开始、以 `T` 结束且非递减，相邻两项相等表示零长度序列。`chunk_indices` 若提供，必须严格等于由 `cu_seqlens` 和 `chunk_size=64` 推导出的 sequence-major `(seq_id, chunk_id)` 序列。
 
+## A2/A3 单卡两段实验
+
+在 A2/A3 上设 `FLA_NPU_CHUNK_FWD_H_INTRA_CP=1`，可通过现有 Python 入口尝试
+#674 的两段路径。首版仅覆盖定长、`B=1`、零初态、`gk` 路径、`use_exp2=True`、
+`K=V=128`、`chunk_size=64` 且至少两个 chunk 的 KDA 输入。切点对齐 chunk 边界。
+两段共享原输出布局，`final_state` 只返回最后一段的终态。
+
+先用原生 `ChunkFwdH` 计算第一段的 FP32 终态，再将两段作为独立序列提交给
+同一算子。实验只在 A2/A3 eager 路径和连续输入上启用，其余调用继续走原路径。
+这版用于验证状态交接，包含一次额外的前缀重算，板上精度和性能目标需另行验证。
+
 ## 内核分工
 
 - AIC 每个 head round 固定四个 round-head 槽；AIV0 处理 round head 0/2，AIV1 处理 1/3，每个 AIV 使用两个 local slot。
