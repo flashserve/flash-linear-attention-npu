@@ -492,13 +492,13 @@ extern "C" __global__ __aicore__ void chunk_gated_delta_rule_fwd(
             GdnFwd32::Kernel<true> op;
             op.Init(q, k, v, raw_g, a_storage, initial_state, cu_seqlens,
                     o, final_state, g_cumsum_bth, A, q_hat, k_hat, q_rstd, k_rstd, h, beta_eff,
-                    chunk32Tiling, tiling);
+                    chunk32Tiling);
             op.Process();
         } else {
             GdnFwd32::Kernel<false> op;
             op.Init(q, k, v, raw_g, a_storage, initial_state, cu_seqlens,
                     o, final_state, g_cumsum_bth, A, q_hat, k_hat, q_rstd, k_rstd, h, beta_eff,
-                    chunk32Tiling, tiling);
+                    chunk32Tiling);
             op.Process();
         }
     } else if (TILING_KEY_IS(1)) {
