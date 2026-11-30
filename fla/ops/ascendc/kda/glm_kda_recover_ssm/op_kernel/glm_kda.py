@@ -132,7 +132,33 @@ def expand_output_gate(ga: tla.Tensor, wg: tla.Tensor, gate: tla.Tensor,
 
 
 @tla.jit
-def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, component_pitch, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, stream_tiles: tla.Constexpr, warm_weight: tla.Constexpr, lead_qkv: tla.Constexpr, output_phase: tla.Constexpr, cut, input_weight: tla.Constexpr=False, offload_q=False):
+def load_group_weight(dst, src, keep):
+    for stripe in tla.range(0, 4, 1):
+        origin = tla.make_coord(stripe, 0)
+        block = tla.tile_view(src, tla.make_shape(256, 64), origin)
+        target = tla.tile_view(dst, tla.make_shape(256, 64), origin)
+        if keep:
+            tla.copy(target, block)
+        else:
+            tla.copy(target, block, cache_policy=tla.params.CachePolicy.DISABLE)
+
+
+@tla.jit
+def copy_output_weight(dst, src, column, column_count, selective: tla.Constexpr):
+    if tla.const_expr(selective):
+        keep = 2 * column < column_count
+        if src.origin_shape[0] == 1024 and src.origin_shape[1] == 64:
+            load_group_weight(dst, src, keep)
+        elif keep:
+            tla.copy(dst, src)
+        else:
+            tla.copy(dst, src, cache_policy=tla.params.CachePolicy.DISABLE)
+    else:
+        tla.copy(dst, src)
+
+
+@tla.jit
+def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, component_pitch, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, stream_tiles: tla.Constexpr, warm_weight: tla.Constexpr, lead_qkv: tla.Constexpr, output_phase: tla.Constexpr, cut, input_weight: tla.Constexpr=False, offload_q=False, short_weights: tla.Constexpr=False):
     """BF16 linear, FP32 accumulation. Output phases 1 and 2 keep the K prefix
     in L0C and resume from cut; phase 0 computes the full K reduction.
     """
@@ -186,6 +212,18 @@ def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, 
             else:
                 off = panel - aux_panels + skipped
                 c = off % cols + (off // cols) * (component_pitch // 64)
+        keep_weight = False
+        if tla.const_expr(short_weights and input_weight):
+            # Issue four panels per component so cached and HBM reads can overlap.
+            if component_pitch > 0 and cols % 4 == 0:
+                task = panel
+                eligible = True
+                if tla.const_expr(lead_qkv):
+                    task = panel - aux_panels + skipped
+                    eligible = panel >= aux_panels
+                if eligible:
+                    c = first_col // 64 + (task // 12) * 4 + task % 4 + ((task // 4) % 3) * (component_pitch // 64)
+            keep_weight = 4 * c < (weight_t.origin_shape[1] + 63) // 64
         dst = tla.tile_view(out, tla.make_shape(16, 64), tla.make_coord(r, c))
         if tla.const_expr(output_phase > 0):
             acc = tla.make_tensor_like(c0 + (tile // tla.arch.block_num()) * 1024, dst)
@@ -220,9 +258,25 @@ def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, 
                 if tla.const_expr(output_phase == 2):
                     warmed = 3
                 if tile != tla.arch.block_idx() or j >= panel_begin + warmed:
-                    load_weight_panel(lb, b, c, streaming_input, (j + 1) * 1024 <= k and (c + 1) * 64 <= weight_t.origin_shape[1], j)
+                    if tla.const_expr(short_weights and input_weight):
+                        if (j + 1) * 1024 <= k and (c + 1) * 64 <= weight_t.origin_shape[1]:
+                            load_group_weight(lb, b, keep_weight)
+                        else:
+                            copy_weight_tile(lb, b, c, streaming_input)
+                    elif tla.const_expr(short_weights and output_phase > 0):
+                        copy_output_weight(lb, b, c, (weight_t.origin_shape[1] + 63) // 64, True)
+                    else:
+                        load_weight_panel(lb, b, c, streaming_input, (j + 1) * 1024 <= k and (c + 1) * 64 <= weight_t.origin_shape[1], j)
             else:
-                load_weight_panel(lb, b, c, streaming_input, (j + 1) * 1024 <= k and (c + 1) * 64 <= weight_t.origin_shape[1], j)
+                if tla.const_expr(short_weights and input_weight):
+                    if (j + 1) * 1024 <= k and (c + 1) * 64 <= weight_t.origin_shape[1]:
+                        load_group_weight(lb, b, keep_weight)
+                    else:
+                        copy_weight_tile(lb, b, c, streaming_input)
+                elif tla.const_expr(short_weights and output_phase > 0):
+                    copy_output_weight(lb, b, c, (weight_t.origin_shape[1] + 63) // 64, True)
+                else:
+                    load_weight_panel(lb, b, c, streaming_input, (j + 1) * 1024 <= k and (c + 1) * 64 <= weight_t.origin_shape[1], j)
             tla.set_flag(l1_ready)
             tla.wait_flag(l1_ready)
             remaining = k - j * 1024
@@ -1112,7 +1166,7 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
                conv_page: tla.Int64, conv_channel: tla.Int64, conv_time: tla.Int64,
                state_pitch: tla.Int64, u_pitch: tla.Int64, kg_pitch: tla.Int64,
                index_stride: int, heads: int, capacity: int, batch: int,
-               deferred: int, mapped: int, cache_mode: int, store_raw_gate: int, lower: float, eps: float, single_pass: tla.Constexpr):
+               deferred: int, mapped: int, cache_mode: int, store_raw_gate: int, lower: float, eps: float, single_pass: tla.Constexpr, short_weights: tla.Constexpr=False):
     l1_even = tla.flag("l1_even_free", tla.arch.MTE1, tla.arch.MTE2)
     l1_odd = tla.flag("l1_odd_free", tla.arch.MTE1, tla.arch.MTE2)
     l0_even = tla.flag("l0_even_free", tla.arch.CUBE, tla.arch.MTE1)
@@ -1173,17 +1227,17 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
         # Finish the whole projection before Vector reads any such row.
         if heads % 64 == 0:
             if tla.const_expr(single_pass):
-                project(x, wi, merged, 0, first_group * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, True, 0, 0, single_pass, offload_q)
+                project(x, wi, merged, 0, first_group * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, True, 0, 0, single_pass, offload_q, short_weights=short_weights)
             else:
-                project(x, wi, merged, 3 * p, heads + 256, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass)
+                project(x, wi, merged, 3 * p, heads + 256, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass, short_weights=short_weights)
         else:
-            project(x, wi, merged, 0, heads * 385 + 256, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass)
+            project(x, wi, merged, 0, heads * 385 + 256, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass, short_weights=short_weights)
         barrier_c(cube_group, c2v, v2c)
         if heads % 16 != 0:
             barrier_c(cube_group, c2v, v2c)
-        project(fa, wf, raw, 0, p, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0)
+        project(fa, wf, raw, 0, p, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, short_weights=short_weights)
         if tla.const_expr(not single_pass):
-            project(ga, wg, gate, 0, p, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0)
+            project(ga, wg, gate, 0, p, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, short_weights=short_weights)
         for wave in tla.range(0, waves, 1):
             first = wave * first_group
             group = heads - first
@@ -1191,13 +1245,13 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
                 group = first_group
             if tla.const_expr(single_pass):
                 if not vector_gate:
-                    project(ga, wg, gate, first * 128, group * 128, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0)
+                    project(ga, wg, gate, first * 128, group * 128, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, short_weights=short_weights)
             if heads % 64 == 0:
                 if tla.const_expr(single_pass):
                     if wave > 0:
-                        project(x, wi, merged, first * 128, group * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass)
+                        project(x, wi, merged, first * 128, group * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass, short_weights=short_weights)
                 else:
-                    project(x, wi, merged, first * 128, group * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass)
+                    project(x, wi, merged, first * 128, group * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass, short_weights=short_weights)
             barrier_c(cube_group, c2v, v2c)
         if tla.const_expr(single_pass):
             # The initial Wo panels are independent of the gated activation produced by Vector.
@@ -1205,7 +1259,7 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
             column_tiles = (wo.origin_shape[1] + 63) // 64
             panel = first_tile % column_tiles
             if split_output:
-                project(gated, wo, out, 0, wo.origin_shape[1], 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, True, False, False, 1, cut)
+                project(gated, wo, out, 0, wo.origin_shape[1], 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, True, False, False, 1, cut, short_weights=short_weights)
             if split_output and large_short_input:
                 # Warm the remaining Wo panels while Vector finishes the final head group.
                 remaining_tiles = (p + 1023) // 1024
@@ -1220,11 +1274,15 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
                     for warm_k in tla.range(start_k, stop_k, 1):
                         future_weight = tla.tile_view(wo, tla.make_shape(1024, 64), tla.make_coord(warm_k, cold_panel))
                         scratch_weight = tla.make_tensor_like(b1, future_weight)
-                        tla.copy(scratch_weight, future_weight)
+                        if tla.const_expr(short_weights):
+                            if 2 * cold_panel < column_tiles:
+                                tla.copy(scratch_weight, future_weight)
+                        else:
+                            tla.copy(scratch_weight, future_weight)
             if split_output and first_tile < output_tiles and (cut + 2) * 1024 < p:
                 third_weight = tla.tile_view(wo, tla.make_shape(1024, 64), tla.make_coord(cut + 2, panel))
                 third_slot = tla.make_tensor_like(b1 + 2 * (1024 * 64), third_weight)
-                tla.copy(third_slot, third_weight)
+                copy_output_weight(third_slot, third_weight, panel, column_tiles, short_weights)
             if first_tile < output_tiles:
                 for slot in tla.range(0, 2, 1):
                     j = slot
@@ -1233,15 +1291,15 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
                     if j * 1024 < p:
                         weight = tla.tile_view(wo, tla.make_shape(1024, 64), tla.make_coord(j, panel))
                         l1_weight = tla.make_tensor_like(b1 + (j % 2) * (1024 * 64), weight)
-                        tla.copy(l1_weight, weight)
+                        copy_output_weight(l1_weight, weight, panel, column_tiles, short_weights)
         barrier_c(cube_group, c2v, v2c)
         if tla.const_expr(single_pass):
             if split_output:
-                project(gated, wo, out, 0, wo.origin_shape[1], 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, True, True, False, 2, cut)
+                project(gated, wo, out, 0, wo.origin_shape[1], 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, True, True, False, 2, cut, short_weights=short_weights)
             else:
-                project(gated, wo, out, 0, wo.origin_shape[1], 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, single_pass, False, 0, 0)
+                project(gated, wo, out, 0, wo.origin_shape[1], 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, single_pass, False, 0, 0, short_weights=short_weights)
         else:
-            project(gated, wo, out, 0, wo.origin_shape[1], 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, single_pass, False, 0, 0)
+            project(gated, wo, out, 0, wo.origin_shape[1], 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, single_pass, False, 0, 0, short_weights=short_weights)
     with tla.vector():
         state_ptr = tla.allocate(16384, tla.Float32, tla.AddressSpace.ub, 256)
         local = tla.make_tensor(state_ptr, tla.make_layout(tla.make_shape(16384), tla.make_stride(1)))

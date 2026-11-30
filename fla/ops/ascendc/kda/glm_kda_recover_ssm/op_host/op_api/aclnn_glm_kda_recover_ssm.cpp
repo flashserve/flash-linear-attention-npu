@@ -232,7 +232,10 @@ aclnnStatus Launch(void *prepared, const op::OpArgContext *ctx, aclrtStream stre
                                         {&VerifyFloatBfloat, &VerifyFloatFloat}};
     const Kernel *const alignedVerify[2][2] = {{&VerifyBfloatBfloatSinglePass, &VerifyBfloatFloatSinglePass},
                                                {&VerifyFloatBfloatSinglePass, &VerifyFloatFloatSinglePass}};
-    const auto &kernel = *(singlePass ? alignedVerify : legacy)[fpState][fpGamma];
+    const Kernel *const shortVerify[2][2] = {{&VerifyBfloatBfloatShortWeights, &VerifyBfloatFloatShortWeights},
+                                             {&VerifyFloatBfloatShortWeights, &VerifyFloatFloatShortWeights}};
+    const bool shortWeights = singlePass && z.t <= 8 && z.n % 64 == 0 && z.h > (1LL << 26) / mergedWidth;
+    const auto &kernel = *(shortWeights ? shortVerify : (singlePass ? alignedVerify : legacy))[fpState][fpGamma];
     return Dispatch(kernel, {Arg::tensor(addr(X), z.t, z.h), weight(Wi, z.h, mergedWidth),
                              weight(Wf, 128, z.p), weight(Wg, 128, z.p), weight(Wo, z.p, z.h),
                              Arg::tensor(addr(Cw), 3 * z.p, 4), flat(Alpha), flat(Bias), flat(Gamma),
