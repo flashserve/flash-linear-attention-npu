@@ -112,7 +112,8 @@ public:
     __aicore__ inline void Init(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR initial,
                                 GM_ADDR cuSeqlens, GM_ADDR o, GM_ADDR finalState, GM_ADDR gCumsum, GM_ADDR aOut,
                                 GM_ADDR qHat, GM_ADDR kHat, GM_ADDR qRstd, GM_ADDR kRstd, GM_ADDR hOut,
-                                GM_ADDR betaEff, const ChunkGatedDeltaRuleFwd32TilingData &tilingData)
+                                GM_ADDR betaEff, const ChunkGatedDeltaRuleFwd32TilingData &tilingData,
+                                GM_ADDR tiling)
     {
         sub_ = GetSubBlockIdx();
         batchSize_ = tilingData.B;
@@ -146,6 +147,13 @@ public:
                                  : seqLen_ / static_cast<uint32_t>(kBt) + 1;
         hasWork_ = valueHeadNum_ != 0 && aicIdx < aicNum_;
         blockIdx_ = aicIdx;
+        hasWeightedTasks_ = tilingData.hasWeightedTasks != 0U;
+        if (hasWeightedTasks_ && hasWork_) {
+            weightedTasksGm_.SetGlobalBuffer(
+                reinterpret_cast<__gm__ uint16_t *>(tiling + sizeof(ChunkGatedDeltaRuleFwd32TilingData)));
+            weightedTaskBegin_ = weightedTasksGm_.GetValue(aicIdx);
+            weightedTaskEnd_ = weightedTasksGm_.GetValue(aicIdx + 1);
+        }
 
         qGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(q));
         kGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(k));
@@ -1140,12 +1148,25 @@ private:
         // Flat (batch, value head) for fixed length, value head for packed sequences.
         uint32_t head;
         uint32_t seq;
+        uint32_t scheduleIndex = 0;
     };
+
+    __aicore__ inline Task WeightedTaskAt(uint32_t index)
+    {
+        if (index >= weightedTaskEnd_) {
+            return {0, seqNum_, index};
+        }
+        const uint32_t id = weightedTasksGm_.GetValue(aicNum_ + 1 + index);
+        return {id % valueHeadNum_, id / valueHeadNum_, index};
+    }
 
     template <bool kVarlen>
     __aicore__ inline Task FirstTask()
     {
         if constexpr (kVarlen) {
+            if (hasWeightedTasks_) {
+                return WeightedTaskAt(weightedTaskBegin_);
+            }
             return {blockIdx_ % valueHeadNum_, blockIdx_ / valueHeadNum_};
         } else {
             return {blockIdx_, 0};
@@ -1166,6 +1187,9 @@ private:
     __aicore__ inline Task NextTask(Task task)
     {
         if constexpr (kVarlen) {
+            if (hasWeightedTasks_) {
+                return WeightedTaskAt(task.scheduleIndex + 1);
+            }
             const uint64_t nextHead = static_cast<uint64_t>(task.head) + aicNum_;
             // Advance the flattened (sequence, value-head) index by the grid size.
             return {static_cast<uint32_t>(nextHead % valueHeadNum_),
@@ -1572,6 +1596,7 @@ private:
     }
     GlobalTensor<float> gGm_, stateFGm_, initFGm_;
     GlobalTensor<int64_t> cuGm_;
+    GlobalTensor<uint16_t> weightedTasksGm_;
     LocalTensor<bfloat16_t> ubState_, ubQ_, ubK_, ubV_, ubQnz_, ubKnz_, ubKbg_, ubQexp_, ubVnz_;
     LocalTensor<bfloat16_t> ubBeta_, ubAbf_, ubAttn_, ubU_, ubVn_, ubVg_, ubO_, ubD_;
     LocalTensor<float> ubG_, ubBe_, ubEg_, ubKkt_, ubQk_, ubL_, ubA_, ubEye_, ubScratch_;
@@ -1617,6 +1642,9 @@ private:
     bool useBetaSigmoid_ = true;
     bool useExp2_ = false;
     bool hasWork_ = false;
+    bool hasWeightedTasks_ = false;
+    uint32_t weightedTaskBegin_ = 0;
+    uint32_t weightedTaskEnd_ = 0;
 };
 
 }  // namespace GdnFwd32
