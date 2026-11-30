@@ -119,7 +119,7 @@ class ResultCache:
 
     def put(self, key, value):
         if self.root is None:
-            return
+            return False
         origin = {k: os.environ.get(v) for k, v in (
             ("head_sha", "CI_ACCURACY_HEAD_SHA"), ("run_id", "CI_ACCURACY_RUN_ID"),
             ("attempt", "CI_ACCURACY_RUN_ATTEMPT"))}
@@ -137,8 +137,10 @@ class ResultCache:
             marker = os.environ.get("CI_SMOKE_CACHE_DIRTY")
             if marker:
                 Path(marker).touch()
+            return True
         except (ValueError, OSError) as exc:
             print(f"[smoke-cache] Unable to save {key[:12]}: {exc}", file=sys.stderr)
+            return False
         finally:
             if tmp is not None:
                 tmp.unlink(missing_ok=True)
