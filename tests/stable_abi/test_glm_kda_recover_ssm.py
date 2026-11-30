@@ -76,6 +76,34 @@ def compare(device, *, deferred, capacity, state_type, channels_first, hidden=12
         print(f"deferred={deferred} Q={capacity} H={hidden} N={heads} step={step+1}: passed", flush=True)
 
 
+def check_packed_projection(device):
+    from fla_npu.ops.ascendc import npu_glm_kda_recover_ssm
+
+    oracle, inputs = load_reference()
+    args = inputs((2, 6), 6, torch.float32, True, 5120, 48)
+    shape = (*args[12].shape[:-1], 128)
+    caches = {"decay_cache": torch.zeros(shape, dtype=torch.bfloat16),
+              "normalized_key_cache": torch.zeros(shape, dtype=torch.bfloat16)}
+    expected = oracle(*args, **caches, store_raw_gate=False)
+    data = [v.to(device) if torch.is_tensor(v) else v for v in args]
+    buffers = {name: v.to(device) for name, v in caches.items()}
+    first = None
+    for _ in range(3):
+        for index in range(9, 13):
+            data[index].copy_(args[index])
+        for name, buf in buffers.items():
+            buf.copy_(caches[name])
+        out = npu_glm_kda_recover_ssm(*data[:15], conv_num_accepted=data[15], record_rows=data[16],
+                                      lower_bound=args[18], norm_eps=args[19], **buffers, store_raw_gate=False)
+        actual = [v.cpu() for v in (out, *data[9:13], *buffers.values())]
+        for got, want in zip(actual, expected, strict=True):
+            torch.testing.assert_close(got, want, rtol=.02, atol=.02)
+        if first is None:
+            first = actual
+        else:
+            assert all(torch.equal(a, b) for a, b in zip(actual, first, strict=True))
+
+
 def check_derived_records(device, cache_key, store_gate):
     from fla_npu.ops.ascendc import npu_glm_kda_recover_ssm
 
@@ -177,6 +205,7 @@ if __name__ == "__main__":
         for store_gate in (False, True):
             check_derived_records(dev, cached_key, store_gate)
     if flags.model:
+        check_packed_projection(dev)
         for deferred in (False, True):
             compare(dev, deferred=deferred, capacity=6, state_type=torch.float32, channels_first=True,
                     hidden=4096, heads=64, batch=1)

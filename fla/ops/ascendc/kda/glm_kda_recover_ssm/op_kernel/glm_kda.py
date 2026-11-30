@@ -4,11 +4,25 @@ import catlass.tla as tla
 
 
 @tla.jit
-def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, component_pitch, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, stream_tiles: tla.Constexpr, warm_weight: tla.Constexpr, lead_qkv: tla.Constexpr, output_phase: tla.Constexpr, cut):
+def copy_weight_tile(dst: tla.Tensor, src: tla.Tensor, column_tile, streaming_input):
+    # Keep one in eight input panels cacheable, leaving L2 space for the output weights.
+    if streaming_input and column_tile % 8 != 0:
+        tla.copy(dst, src, cache_policy=tla.params.CachePolicy.DISABLE)
+    else:
+        tla.copy(dst, src)
+
+
+@tla.jit
+def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, component_pitch, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, stream_tiles: tla.Constexpr, warm_weight: tla.Constexpr, lead_qkv: tla.Constexpr, output_phase: tla.Constexpr, cut, input_weight: tla.Constexpr=False):
     """BF16 linear, FP32 accumulation. Output phases 1 and 2 keep the K prefix
     in L0C and resume from cut; phase 0 computes the full K reduction.
     """
     m, k = x.origin_shape
+    streaming_input = False
+    if tla.const_expr(input_weight):
+        weight_elements = k.to(tla.Int64) * weight_t.origin_shape[1].to(tla.Int64)
+        threshold = tla.Int64(67108864)
+        streaming_input = m <= 16 and weight_elements > threshold
     cols = (n + 63) // 64
     row_tiles = cols
     if component_pitch > 0:
@@ -62,9 +76,9 @@ def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, 
             tla.copy(la, a)
             if tla.const_expr(warm_weight):
                 if tile != tla.arch.block_idx() or j >= panel_begin + 2:
-                    tla.copy(lb, b)
+                    copy_weight_tile(lb, b, c, streaming_input)
             else:
-                tla.copy(lb, b)
+                copy_weight_tile(lb, b, c, streaming_input)
             tla.set_flag(l1_ready)
             tla.wait_flag(l1_ready)
             remaining = k - j * 1024
@@ -644,6 +658,11 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
         c0 = tla.allocate(3 * 16 * 64, tla.Float32, tla.AddressSpace.l0c, 1024)
     else:
         c0 = tla.allocate(16 * 64, tla.Float32, tla.AddressSpace.l0c, 1024)
+    large_short_input = False
+    if tla.const_expr(single_pass):
+        input_elements = wi.origin_shape[0].to(tla.Int64) * wi.origin_shape[1].to(tla.Int64)
+        limit = tla.Int64(67108864)
+        large_short_input = x.origin_shape[0] <= 16 and input_elements > limit
     group_width = heads
     if heads >= 16 and heads % 16 == 0:
         group_width = (heads + 1) // 2
@@ -656,20 +675,24 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
                 first_group = heads - capacity_heads
                 if first_group < 8:
                     first_group = tla.Int32(8)
+            if large_short_input:
+                # A larger ready K prefix lets Cube start more of Wo during the last Vector wave.
+                first_group = (heads // 16) * 8
     waves = (heads + group_width - 1) // group_width
     p = heads * 128
     cut = first_group // 8
     output_tiles = ((x.origin_shape[0] + 15) // 16) * ((out.origin_shape[1] + 63) // 64)
     split_output = waves == 2 and first_group % 8 == 0 and output_tiles <= 3 * tla.arch.block_num()
     with tla.cube():
-        if heads % 16 == 0:
+        # A packed row can share a cache line between beta and the last V channels.
+        # Finish the whole projection before Vector reads any such row.
+        if heads % 64 == 0:
             if tla.const_expr(single_pass):
-                project(x, wi, merged, 0, first_group * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, True, 0, 0)
+                project(x, wi, merged, 0, first_group * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, True, 0, 0, single_pass)
             else:
-                project(x, wi, merged, 3 * p, heads + 256, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0)
+                project(x, wi, merged, 3 * p, heads + 256, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass)
         else:
-            # A partial-column FIX write requires aligned starts on every GM row.
-            project(x, wi, merged, 0, heads * 385 + 256, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0)
+            project(x, wi, merged, 0, heads * 385 + 256, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass)
         barrier_c(cube_group, c2v, v2c)
         if heads % 16 != 0:
             barrier_c(cube_group, c2v, v2c)
@@ -683,12 +706,12 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
                 group = first_group
             if tla.const_expr(single_pass):
                 project(ga, wg, gate, first * 128, group * 128, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0)
-            if heads % 16 == 0:
+            if heads % 64 == 0:
                 if tla.const_expr(single_pass):
                     if wave > 0:
-                        project(x, wi, merged, first * 128, group * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0)
+                        project(x, wi, merged, first * 128, group * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass)
                 else:
-                    project(x, wi, merged, first * 128, group * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0)
+                    project(x, wi, merged, first * 128, group * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass)
             barrier_c(cube_group, c2v, v2c)
         if tla.const_expr(single_pass):
             # These two Wo panels are independent of the gated activation produced by Vector.
@@ -697,6 +720,21 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
             panel = first_tile % column_tiles
             if split_output:
                 project(gated, wo, out, 0, wo.origin_shape[1], 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, True, False, False, 1, cut)
+            if split_output and large_short_input:
+                # Warm the remaining Wo panels while Vector finishes the final head group.
+                remaining_tiles = (p + 1023) // 1024
+                for task in tla.range(first_tile, output_tiles, tla.arch.block_num()):
+                    cold_panel = task % column_tiles
+                    start_k = cut
+                    if task == first_tile:
+                        start_k = cut + 2
+                    stop_k = start_k + 4
+                    if stop_k > remaining_tiles:
+                        stop_k = remaining_tiles
+                    for warm_k in tla.range(start_k, stop_k, 1):
+                        future_weight = tla.tile_view(wo, tla.make_shape(1024, 64), tla.make_coord(warm_k, cold_panel))
+                        scratch_weight = tla.make_tensor_like(b1, future_weight)
+                        tla.copy(scratch_weight, future_weight)
             if first_tile < output_tiles:
                 for slot in tla.range(0, 2, 1):
                     j = slot
