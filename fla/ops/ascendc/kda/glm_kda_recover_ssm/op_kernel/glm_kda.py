@@ -191,11 +191,11 @@ def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, 
         panel_end = cut
     if tla.const_expr(output_phase == 2):
         panel_begin = cut
-    # Each output column tile reads the same gated token rows.
-    pin_output = False
-    if tla.const_expr(output_phase > 0):
-        pin_output = m <= 16 and panel_end - panel_begin <= 4
-        if pin_output:
+    # Column tiles share the activation rows. Up to four panels fit the reserved L1 area.
+    pin_activation = False
+    if tla.const_expr(output_phase > 0 or (short_weights and input_weight)):
+        pin_activation = m <= 16 and panel_end - panel_begin <= 4
+        if pin_activation:
             for slab in tla.range(panel_begin, panel_end, 1):
                 source_a = tla.tile_view(x, tla.make_shape(16, 1024), tla.make_coord(0, slab))
                 held_a = tla.make_tensor_like(a1 + (slab - panel_begin) * (16 * 1024), source_a)
@@ -243,7 +243,7 @@ def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, 
             else:
                 tla.wait_flag(l1_odd)
             a_slot = slot
-            if pin_output:
+            if pin_activation:
                 a_slot = j - panel_begin
             la = tla.make_tensor_like(a1 + a_slot * (16 * 1024), a)
             w_slot = slot
@@ -251,7 +251,7 @@ def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, 
                 if tile == tla.arch.block_idx() and j == panel_begin + 2:
                     w_slot = tla.Int32(2)
             lb = tla.make_tensor_like(b1 + w_slot * (1024 * 64), b)
-            if not pin_output:
+            if not pin_activation:
                 tla.copy(la, a)
             if tla.const_expr(warm_weight):
                 warmed = 2
@@ -1260,7 +1260,7 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
             panel = first_tile % column_tiles
             if split_output:
                 project(gated, wo, out, 0, wo.origin_shape[1], 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, True, False, False, 1, cut, short_weights=short_weights)
-            if split_output and large_short_input:
+            if split_output and large_short_input and not short_weights:
                 # Warm the remaining Wo panels while Vector finishes the final head group.
                 remaining_tiles = (p + 1023) // 1024
                 for task in tla.range(first_tile, output_tiles, tla.arch.block_num()):
