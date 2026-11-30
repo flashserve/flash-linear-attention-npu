@@ -207,6 +207,8 @@ if __name__ == "__main__":
     if flags.model:
         check_packed_projection(dev)
         check_packed_projection(dev, lengths=(5, 6), hidden=4096, heads=64)
+        # Large input weights with a partial 1024-wide K panel and a partial 64-column panel.
+        check_packed_projection(dev, lengths=(3, 5), hidden=3840, heads=48)
         check_packed_projection(dev, lengths=(8, 9), hidden=512, heads=16)
         for deferred in (False, True):
             compare(dev, deferred=deferred, capacity=6, state_type=torch.float32, channels_first=True,

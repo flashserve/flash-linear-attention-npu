@@ -13,6 +13,18 @@ def copy_weight_tile(dst: tla.Tensor, src: tla.Tensor, column_tile, streaming_in
 
 
 @tla.jit
+def load_weight_panel(dst: tla.Tensor, src: tla.Tensor, column_tile, streaming_input, full_panel):
+    """Transfer a full input panel in four K stripes before its original MTE1 fence."""
+    if streaming_input and full_panel:
+        for stripe in tla.range(0, 4, 1):
+            block = tla.tile_view(src, tla.make_shape(256, 64), tla.make_coord(stripe, 0))
+            target = tla.tile_view(dst, tla.make_shape(256, 64), tla.make_coord(stripe, 0))
+            copy_weight_tile(target, block, column_tile, streaming_input)
+    else:
+        copy_weight_tile(dst, src, column_tile, streaming_input)
+
+
+@tla.jit
 def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, component_pitch, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, stream_tiles: tla.Constexpr, warm_weight: tla.Constexpr, lead_qkv: tla.Constexpr, output_phase: tla.Constexpr, cut, input_weight: tla.Constexpr=False):
     """BF16 linear, FP32 accumulation. Output phases 1 and 2 keep the K prefix
     in L0C and resume from cut; phase 0 computes the full K reduction.
@@ -76,9 +88,9 @@ def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, 
             tla.copy(la, a)
             if tla.const_expr(warm_weight):
                 if tile != tla.arch.block_idx() or j >= panel_begin + 2:
-                    copy_weight_tile(lb, b, c, streaming_input)
+                    load_weight_panel(lb, b, c, streaming_input, (j + 1) * 1024 <= k and (c + 1) * 64 <= weight_t.origin_shape[1])
             else:
-                copy_weight_tile(lb, b, c, streaming_input)
+                load_weight_panel(lb, b, c, streaming_input, (j + 1) * 1024 <= k and (c + 1) * 64 <= weight_t.origin_shape[1])
             tla.set_flag(l1_ready)
             tla.wait_flag(l1_ready)
             remaining = k - j * 1024
