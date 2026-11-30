@@ -27,11 +27,11 @@ const aclTensor *KdaChunkForwardFused(
     const aclTensor *q, const aclTensor *k, const aclTensor *v, const aclTensor *g,
     const aclTensor *beta, const aclTensor *aLog, const aclTensor *dtBias,
     const aclTensor *initialState, double scale, double lowerBound,
-    const aclTensor *o, const aclTensor *finalState, const aclIntArray *cuSeqlens,
-    aclOpExecutor *executor, const char *layout)
+    const aclTensor *o, const aclTensor *finalState, const aclTensor *aqk, const aclTensor *akk,
+    const aclIntArray *cuSeqlens, aclOpExecutor *executor, const char *layout)
 {
     L0_DFX(KdaChunkForwardFused, q, k, v, g, beta, aLog, dtBias, initialState,
-           scale, lowerBound, o, finalState);
+           scale, lowerBound, o, finalState, aqk, akk);
 
     const aclTensor *aLogExp = l0op::Exp(aLog, executor);
     if (aLogExp == nullptr) {
@@ -53,7 +53,7 @@ const aclTensor *KdaChunkForwardFused(
     auto ret = ADD_TO_LAUNCHER_LIST_AICORE(
         ChunkKdaFwdFused,
         OP_INPUT(q, k, v, g, beta, aLogExp, dtBias, initialState, actualCuSeqlens),
-        OP_OUTPUT(o, finalState),
+        OP_OUTPUT(o, finalState, aqk, akk),
         OP_ATTR(layout, scale, static_cast<float>(lowerBound)));
     if (ret != ACLNN_SUCCESS) {
         OP_LOGE(ACLNN_ERR_PARAM_INVALID, "ADD_TO_LAUNCHER_LIST_AICORE ChunkKdaFwdFused failed.");

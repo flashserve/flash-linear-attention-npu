@@ -532,6 +532,8 @@ public:
 
 public:
 	AscendC::GlobalTensor<T> g_gm, q_gm, k_gm, v_gm, b_gm, tmp_gm, o_gm;
+	AscendC::GlobalTensor<T> aqk_gm, akk_gm;
+	uint32_t out_aqk = 0, out_akk = 0;
 	AscendC::GlobalTensor<float> g32_gm, b32_gm;  // fp32 原生组合的 g/beta GM 视图(与 16 位视图同址)
 	uint64_t gate_flags = 0;  // tiling gateFlags:bit0 = g fp32,bit1 = beta fp32
 	AscendC::GlobalTensor<float> dt_gm;
@@ -554,6 +556,7 @@ public:
 	uint32_t coreid, subid;
 
 	uint32_t gqkdb_cnt = 0, v_cnt = 0, out_cnt = 0;
+	uint32_t aqk_cnt = 0, akk_cnt = 0;
 
 	uint32_t arrive_cnt = 0;
 
@@ -573,7 +576,7 @@ public:
 	// GM 基址(未按任务偏移),BindTask 每次重绑视图;uint64_t 裸地址
 	//(GM_ADDR 带 __gm__ 地址空间限定,不能作类成员)
 	uint64_t a_base, g_base, q_base, k_base, v_base, b_base, dt_base, tmp_base, o_base;
-	uint64_t istate_base, fstate_base;
+	uint64_t istate_base, fstate_base, aqk_base, akk_base;
 
 	__ubuf__ void *g_ub[2], *q_ub[2], *k_ub[2], *v_ub[4], *b_ub[4], *dt_ub, *tmp_ub[2], *strict_tril_mask, *identity;
 
@@ -609,6 +612,12 @@ public:
 	// final_state 写回:s_ub bf16 NZ → fp32 NZ 暂存(同借输入区)→ MTE3 散回 GM ND。
 	// 只在末组状态更新全部落地后调用(Process 收尾);V 管同序保证读到的是终态。
 	__aicore__ inline void StoreFinalState(__ubuf__ void *s_ub);
+
+	__aicore__ inline void BindScoreOutputs(GM_ADDR aqk, GM_ADDR akk, uint64_t outputAqk, uint64_t outputAkk);
+
+	// 32x32 BF16 NZ → 公开 ND 行布局；单次 Nz2NdParamsFull DataCopy 完成。
+	__aicore__ inline void StoreScoreNzToGm(AscendC::GlobalTensor<T> &dst,
+		const AscendC::LocalTensor<uint8_t> &src, uint32_t scoreCnt);
 
 	template<uint64_t m, uint64_t n, uint64_t element_size>
 	__aicore__ inline void ub_gm_single(const AscendC::GlobalTensor<typename AscendC::Std::conditional<element_size == 4, float, T>::type> &mem,
@@ -1097,7 +1106,7 @@ __aicore__ inline void Run(
     GM_ADDR w, GM_ADDR u, GM_ADDR qg, GM_ADDR kg, GM_ADDR vNew, GM_ADDR h,
     GM_ADDR qgScaled, GM_ADDR uSeed, GM_ADDR workspace, GM_ADDR tiling)
 {
-    (void)cuSeqlens; (void)chunkIndices; (void)gk; (void)aqk; (void)akk;
+    (void)cuSeqlens; (void)chunkIndices; (void)gk;
     (void)w; (void)u; (void)qg; (void)kg; (void)vNew; (void)h;
     (void)qgScaled; (void)uSeed;
     const __gm__ KdaFd32TilingData *td = reinterpret_cast<const __gm__ KdaFd32TilingData *>(tiling);
@@ -1123,6 +1132,7 @@ __aicore__ inline void Run(
                         td->varlenMode,
                         (uint64_t)((__gm__ uint8_t *)tiling + offsetof(KdaFd32TilingData, cuData)),
                         td->epsilonBits, td->gateFlags);
+        kda.BindScoreOutputs(aqk, akk, td->outputAqk, td->outputAkk);
         kda.Process((int)td->nChunks);
     } else if (td->varlenMode == 0) {
         Kernel<bfloat16_t, false, true> kda;
@@ -1133,6 +1143,7 @@ __aicore__ inline void Run(
                         td->varlenMode,
                         (uint64_t)((__gm__ uint8_t *)tiling + offsetof(KdaFd32TilingData, cuData)),
                         td->epsilonBits, td->gateFlags);
+        kda.BindScoreOutputs(aqk, akk, td->outputAqk, td->outputAkk);
         kda.Process((int)td->nChunks);
     } else {
         Kernel<bfloat16_t, true, true> kda;
@@ -1143,6 +1154,7 @@ __aicore__ inline void Run(
                         td->varlenMode,
                         (uint64_t)((__gm__ uint8_t *)tiling + offsetof(KdaFd32TilingData, cuData)),
                         td->epsilonBits, td->gateFlags);
+        kda.BindScoreOutputs(aqk, akk, td->outputAqk, td->outputAkk);
         kda.Process((int)td->nChunks);
     }
 #endif

@@ -14,13 +14,13 @@
 namespace l0op {
 
 // Ascend950 chunk32 单 kernel 大融合；epsilon 在 tiling 中固定为 1e-6。
-// 产出 attn_out 与可选 final_state，不导出中间量。
+// 产出 attn_out、可选 final_state，以及可选 Aqk/Akk。
 const aclTensor *KdaChunkForwardFused(
     const aclTensor *q, const aclTensor *k, const aclTensor *v, const aclTensor *g,
     const aclTensor *beta, const aclTensor *aLog, const aclTensor *dtBias,
     const aclTensor *initialState, double scale, double lowerBound,
-    const aclTensor *o, const aclTensor *finalState, const aclIntArray *cuSeqlens,
-    aclOpExecutor *executor, const char *layout = "TND");
+    const aclTensor *o, const aclTensor *finalState, const aclTensor *aqk, const aclTensor *akk,
+    const aclIntArray *cuSeqlens, aclOpExecutor *executor, const char *layout = "TND");
 
 } // namespace l0op
 

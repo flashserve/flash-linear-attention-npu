@@ -14,6 +14,8 @@ TILING_DATA_FIELD_DEF(uint64_t, headNum);
 TILING_DATA_FIELD_DEF(uint64_t, seqLen);
 TILING_DATA_FIELD_DEF(uint64_t, hasInitialState);
 TILING_DATA_FIELD_DEF(uint64_t, outputFinalState);
+TILING_DATA_FIELD_DEF(uint64_t, outputAqk);
+TILING_DATA_FIELD_DEF(uint64_t, outputAkk);
 TILING_DATA_FIELD_DEF(uint64_t, qkGroup);
 TILING_DATA_FIELD_DEF(uint64_t, taskCount);
 TILING_DATA_FIELD_DEF(uint64_t, hvNumReal);

@@ -13,6 +13,8 @@ struct KdaFd32TilingData {
     uint64_t seqLen;
     uint64_t hasInitialState;
     uint64_t outputFinalState;
+    uint64_t outputAqk;
+    uint64_t outputAkk;
     uint64_t qkGroup;
     uint64_t taskCount;
     uint64_t hvNumReal;

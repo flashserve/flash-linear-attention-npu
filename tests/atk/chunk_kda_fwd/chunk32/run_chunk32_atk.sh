@@ -14,7 +14,7 @@ if [[ -n "${CANN_ENV:-}" ]]; then
 fi
 export OPENBLAS_NUM_THREADS=1 GOTO_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 export KDA_ATK_REFERENCE_WORKERS=1
-export KDA_ATK_VISIBLE_OUTPUTS=attn_out,final_state
+export KDA_ATK_VISIBLE_OUTPUTS=attn_out,final_state,Aqk,Akk
 
 run_atk() {
     local suite=$1 task=$2 output=$3

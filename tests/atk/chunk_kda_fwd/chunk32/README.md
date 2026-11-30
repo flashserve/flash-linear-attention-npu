@@ -13,7 +13,7 @@ FP64 golden 和同精度 benchmark。
 - `safe_gate=true`、`use_gate_in_kernel=true`，必须提供 `A_log`；`dt_bias=None` 等价于零偏置。
 - `use_qk_l2norm_in_kernel=true`、`use_beta_sigmoid_in_kernel=true`、
   `allow_neg_eigval=false`、`use_exp2=true`，epsilon 固定为 `1e-6`。
-- 不导出 recompute 中间态或反向保存值；`Aqk`/`Akk` 返回 `None`，`chunk_indices`
+- 导出 `Aqk/Akk`，不导出其它 recompute 中间态或反向保存值；`chunk_indices`
   仅接受 canonical sequence-major 顺序。
 
 | 算子路径 | TilingKey | 选择与源码证据 | 本子套件用例 |
@@ -51,6 +51,19 @@ python3 tests/atk/chunk_kda_fwd/chunk32/gen_chunk_kda_fwd_chunk32.py --summary
 报告必须包含真实 NPU 输出及误差记录；`cpu_cpu_reference: []` 表示没有形成比较，
 不能计为通过或直接当作数值失败。
 
+### Aqk/Akk 输出验证（2026-11-30）
+
+- 正式脚本固定比较 `attn_out,final_state,Aqk,Akk`。最终全量 135 条单轮精度通过 133 条；
+  case 112/115 的 `final_state` 单轮失败与主线逐位一致，新增 `Aqk/Akk` 均通过。
+- 失败子集按 `accuracy_lt` 做 100 轮 CT 复检：case 115 整体通过；case 89/112 的
+  `Aqk` MARE/MERE 均通过。T=1 的点积后乘 scale 修正使 case 89 的全量单轮测试转为通过。
+- 原始 `aclnnChunkKdaFwdV2` 在 `Akk=nullptr` 时执行成功，`attn_out/Aqk` 与 Stable
+  双输出调用逐位一致。9 个 guard、zero-head、lowerBound 和 V1 拒绝测试全部通过。
+- 性能：BSND varlen、16 个逻辑序列、T_total=23948、H=HV=8、K=V=128、BF16 输入、
+  initial/final state、`state_v_first=true`，msprof warmup=3、iters=20。主线 fused
+  `Task Duration` 中位数 395.947/395.408 µs；本功能单次 `Nz2NdParamsFull` DataCopy
+  版本中位数 421.226 µs、均值 421.259 µs。
+
 ## 执行
 
 ```bash
@@ -63,7 +76,7 @@ bash tests/atk/chunk_kda_fwd/chunk32/run_chunk32_atk.sh mssanitizer 0
 
 # 负向回归（raw ABI 探针，只跑 GetWorkspaceSize 阶段）：
 # 公开 V2 的 H=HV=0 dense/NTD varlen、H/HV 上限与 lowerBound 范围、
-# 七个 chunk32 守卫文案，以及 V1 对 chunk_size=32 的整体拒绝。
+# 九个 chunk32 守卫文案，以及 V1 对 chunk_size=32 的整体拒绝。
 python3 tests/atk/chunk_kda_fwd/chunk32/negative_chunk32_zero_heads.py
 python3 tests/atk/chunk_kda_fwd/chunk32/negative_chunk32_head_lowerbound.py
 python3 tests/atk/chunk_kda_fwd/chunk32/negative_chunk32_v2_guards.py
@@ -83,7 +96,7 @@ chunk64 executor 的既有测试约定，chunk32 不改变其优先级或回滚�
 | --- | --- | --- | --- |
 | `KDA_ATK_REFERENCE_WORKERS` | 默认 `48`，控制 CPU 同精度 reference 的线程数；正式脚本固定为 `1` | 非整数在 import 时由 `int()` 报错；小于 1 在线程池创建时报错 | import 时读取；unset 恢复默认，正式脚本始终覆盖为 1 |
 | `KDA_ATK_REFERENCE_CACHE_ENTRIES` | 默认 `1`，限制进程内 legacy reference LRU 缓存条数；`0` 或负数禁用缓存 | 非整数在 import 时报错；非正数不报错，按禁用缓存处理 | import 时读取，进程退出即清空；unset 恢复默认 |
-| `KDA_ATK_VISIBLE_OUTPUTS` | 默认空，比较全部输出；正式脚本固定为 `attn_out,final_state` | 未知输出名抛出 `ValueError` | 每次执行读取；unset 恢复比较全部输出 |
+| `KDA_ATK_VISIBLE_OUTPUTS` | 默认空，比较全部输出；正式脚本固定为 `attn_out,final_state,Aqk,Akk` | 未知输出名抛出 `ValueError` | 每次执行读取；unset 恢复比较全部输出 |
 | `KDA_ATK_TRACE_SEED` | 默认关闭；仅 `1` 打印 device、输入 schema、case ID 和 seed | 其他值均视为关闭，不改变输入或精度结果 | 每次初始化读取；unset 关闭，仅用于定向调试 |
 | `KDA_ATK_ALLOW_NONFINITE_OUTPUT` | 默认关闭；仅 `1` 允许 NaN/Inf 落盘并打印数量，否则立即报错 | 其他值均视为关闭；开启只用于诊断，不属于验收配置 | 每次输出检查读取；unset 恢复失败即报错 |
 

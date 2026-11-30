@@ -37,6 +37,8 @@ def _check_zero_heads(varlen: bool) -> None:
     g = torch.empty(q.shape, dtype=torch.float32, device="npu")
     a_log = torch.empty((0,), dtype=torch.float32, device="npu")
     dt_bias = torch.empty((0,), dtype=torch.float32, device="npu")
+    aqk_out = torch.empty((0, 128, 32), dtype=torch.bfloat16, device="npu") if varlen else \
+        torch.empty((1, 0, 128, 32), dtype=torch.bfloat16, device="npu")
     layout_buffer = ctypes.create_string_buffer(layout.encode("utf-8"))
 
     try:
@@ -53,14 +55,14 @@ def _check_zero_heads(varlen: bool) -> None:
                 ctypes.c_double(1.0e-6), ctypes.c_bool(True), ctypes.c_bool(True),
                 ctypes.c_bool(False), ctypes.c_bool(True),
                 ctx.tensor(attn_out, "attn_out"), ctx.tensor(None, "final_state"),
-                ctx.tensor(None, "gk"), ctx.tensor(None, "Aqk"), ctx.tensor(None, "Akk"),
+                ctx.tensor(None, "gk"), ctx.tensor(aqk_out, "Aqk"), ctx.tensor(None, "Akk"),
                 ctx.tensor(None, "w"), ctx.tensor(None, "u"), ctx.tensor(None, "qg"),
                 ctx.tensor(None, "kg"), ctx.tensor(None, "v_new"), ctx.tensor(None, "h"),
                 ctx.tensor(None, "q_hat"), ctx.tensor(None, "k_hat"),
                 ctx.tensor(None, "q_rstd"), ctx.tensor(None, "k_rstd"),
                 ctx.tensor(None, "beta_eff"),
             ],
-            (attn_out,),
+            (attn_out, aqk_out),
         )
     except RuntimeError as exc:
         match = re.search(r"aclnnStatus=(\d+)", str(exc))
