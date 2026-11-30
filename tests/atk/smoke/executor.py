@@ -11,8 +11,6 @@ suite = json.loads(os.environ["FLA_ATK_SUITE"])
 op = suite["op"]
 reference_root = Path(__file__).resolve().parent / "cases"
 operator_dir = reference_root / op
-helpers = Path(__file__).resolve().parent / "helpers"
-sys.path.insert(0, str(helpers))
 
 
 def load(p, name):
@@ -33,13 +31,6 @@ reference = load(reference_file, "verified_smoke_reference")
 executor_base = getattr(reference, "StateApi", None) or getattr(
     reference, "FunctionApi", BaseApi
 )
-kda_backward_profile = op in (
-    "chunk_kda_bwd",
-    "chunk_kda_bwd_finalize",
-    "chunk_kda_bwd_prepare",
-)
-if kda_backward_profile:
-    executor_base = BaseApi
 if op == "chunk_kda_fwd":
     executor_base = reference.PublicForwardApi
 if op == "chunk_kda_fwd_fused":
@@ -58,12 +49,7 @@ class Smoke(executor_base):
         cpu = self.device == "cpu"
         high = cpu and bool(self.task_result.is_benchmark_task)
         case = self.task_result.case_config
-        if kda_backward_profile:
-            from executor_kda_audit import run_kda_profile
-
-            spec = json.loads(case.get_input_data_config(name="case_spec").range_values)
-            out = run_kda_profile(op, reference, spec, input_data, cpu, high)
-        elif op == "recurrent_gated_delta_rule":
+        if op == "recurrent_gated_delta_rule":
             spec = json.loads(case.get_input_data_config(name="case_spec").range_values)
             out = (
                 reference.run_cpu(spec, high)
