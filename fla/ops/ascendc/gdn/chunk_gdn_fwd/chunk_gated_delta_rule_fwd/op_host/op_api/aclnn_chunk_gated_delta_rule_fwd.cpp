@@ -7,6 +7,7 @@
 #include "aclnn_chunk_gated_delta_rule_fwd.h"
 
 #include "chunk_gated_delta_rule_fwd.h"
+#include "../op_tiling/arch35/chunk_gated_delta_rule_fwd_chunk32/chunk_gated_delta_rule_fwd_32_tiling_data.h"
 #include "../../../chunk_fwd_h/op_host/op_api/chunk_fwd_h.h"
 #include "../../../chunk_fwd_o/op_host/op_api/chunk_fwd_o.h"
 #include "../../../chunk_fwd_o/op_kernel/chunk_fwd_o_struct.h"
@@ -678,12 +679,9 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
             "chunkSize=32 supports BNSD, BSND, NTD and TND");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (!(!params.useExp2 && params.useQkL2norm)) {
-        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-            OP_NAME, "useExp2,useQkL2norm",
-            std::string("useExp2=") + (params.useExp2 ? "true" : "false") +
-                ",useQkL2norm=" + (params.useQkL2norm ? "true" : "false"),
-            "chunkSize=32 requires useExp2=false and useQkL2norm=true");
+    if (params.allowNegEigval && params.betaEffOutOptional == nullptr) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "betaEffOut", "allowNegEigval requires beta sigmoid");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (params.aLogOptional != nullptr || params.dtBiasOptional != nullptr) {
@@ -706,10 +704,10 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
                        params.qRstdOutOptional != nullptr || params.kRstdOutOptional != nullptr;
     const bool allL2 = params.qHatOutOptional != nullptr && params.kHatOutOptional != nullptr &&
                        params.qRstdOutOptional != nullptr && params.kRstdOutOptional != nullptr;
-    if (anyL2 && !allL2) {
+    if (anyL2 && (!allL2 || !params.useQkL2norm)) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "qHatOut,kHatOut,qRstdOut,kRstdOut", "partial set",
-            "chunkSize=32 L2 outputs must be provided together");
+            "chunkSize=32 L2 outputs require useQkL2norm=true and must be provided together");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!(Rank(params.q) == 4 && Rank(params.k) == 4 && Rank(params.v) == 4 &&
@@ -1313,6 +1311,7 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
         // BSND o directly. Only the inputs are transposed here.
         const bool sequenceMajor = std::strcmp(params.layout, "BSND") == 0 ||
                                    std::strcmp(params.layout, "TND") == 0;
+        const int64_t qkvLayout = std::strcmp(params.layout, "NTD") == 0 ? CHUNK32_QKV_LAYOUT_NTD : 0;
         const int64_t batch = Dim(params.q, 0);
         const int64_t hv = sequenceMajor ? Dim(params.v, 2) : Dim(params.v, 1);
         const int64_t kDim = Dim(params.q, 3);
@@ -1390,11 +1389,11 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
             params.chunkIndicesOptional, true,
             CHUNK_GATED_DELTA_RULE_FWD_CHUNK_32, params.scale, exportGA,
             params.oOut, finalState, gCumsumArg, aArg,
-            0, 0, 0, params.stateVFirst, params.allowNegEigval,
+            0, qkvLayout, 0, params.stateVFirst, params.allowNegEigval,
             qHatHead, kHatHead, qRstdArg, kRstdArg, exportL2,
             exportH ? params.hOutOptional
                     : executorPtr->AllocTensor(MakeShape({1}), DataType::DT_BF16, Format::FORMAT_ND),
-            exportH, betaArg, exportBeta, executorPtr);
+            exportH, betaArg, exportBeta, params.useQkL2norm, exportBeta, params.useExp2, executorPtr);
         if (exportL2 && sequenceMajor) {
             const aclTensor *qHatBsnd = TransposeContiguous(qHatHead, {0, 2, 1, 3}, executorPtr);
             const aclTensor *kHatBsnd = TransposeContiguous(kHatHead, {0, 2, 1, 3}, executorPtr);
@@ -1741,7 +1740,7 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
         executorPtr->AllocTensor(MakeShape({1}), DataType::DT_BF16, Format::FORMAT_ND),
         false,
         executorPtr->AllocTensor(MakeShape({1}), DataType::DT_FLOAT, Format::FORMAT_ND),
-        false, executorPtr);
+        false, true, true, false, executorPtr);
     GDN_STAGE_CHECK(phase6Result[0] != nullptr && phase6Result[2] != nullptr &&
                         phase6Result[3] != nullptr,
                         169112);

@@ -1770,14 +1770,14 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
     ``disable_recompute`` gates g_cumsum, A and the q/k hats. ``False`` leaves
     those slots None; the kernel still normalises when asked. ``True`` exports
     g_cumsum and A. q_hat and k_hat are allocated when the kernel normalises,
-    and are the caller's own q/k when chunk 64/128 leaves normalisation off.
+    and are the caller's own q/k when normalisation is off.
 
     ``h`` follows ``return_intermediate_states``. ``beta_eff`` follows
     ``use_beta_sigmoid_in_kernel``. Neither waits on ``disable_recompute``.
 
-    Chunk 32 runs L2 and beta sigmoid inside the kernel. It requires
-    ``use_exp2=False``, ``use_qk_l2norm_in_kernel=True`` and
-    ``use_beta_sigmoid_in_kernel=True``, so ``beta_eff`` is always returned.
+    Chunk 32 can consume preprocessed q/k and beta or run L2 and beta
+    sigmoid in the kernel. With ``use_exp2=True``, the exported gate cumsum
+    is in log2 units.
     """
 
     # Gate-in-kernel is unsupported by this kernel build, and the reference
@@ -1785,12 +1785,10 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
     # them here instead would turn a rejected call into a silently different
     # one, so the refusal is repeated.
     if int(chunk_size) == 32:
-        if (bool(use_exp2) or not bool(use_qk_l2norm_in_kernel)
-                or not bool(use_beta_sigmoid_in_kernel)):
+        if allow_neg_eigval and not use_beta_sigmoid_in_kernel:
             raise RuntimeError(
                 "npu_chunk_gated_delta_rule_fwd: chunk_size=32 requires "
-                "use_exp2=False, use_qk_l2norm_in_kernel=True and "
-                "use_beta_sigmoid_in_kernel=True.")
+                "use_beta_sigmoid_in_kernel=True when allow_neg_eigval=True.")
         if int(v.shape[-1]) != 128:
             raise RuntimeError(
                 "npu_chunk_gated_delta_rule_fwd: chunk_size=32 requires V=128.")

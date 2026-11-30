@@ -66,13 +66,16 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
     bool outputH,
     const aclTensor *betaEffOut,
     bool outputBetaEff,
+    bool useQkL2norm,
+    bool useBetaSigmoid,
+    bool useExp2,
     aclOpExecutor *executor)
 {
     L0_DFX(ChunkGatedDeltaRuleFwd, q, k, v, beta, aStorage, rawG, gkOptional, initialStateOptional,
            cuSeqlensOptional, chunkIndicesOptional, outputFinalState, chunkSize, scale, outputGCumsum,
            oOut, finalStateOut, gCumsumBthOut, aOut, rawGLayout, qkvLayout, oLayout, stateVFirst,
            allowNegEigval, qHatOut, kHatOut, qRstdOut, kRstdOut, isOutL2norm, hOut, outputH,
-           betaEffOut, outputBetaEff);
+           betaEffOut, outputBetaEff, useQkL2norm, useBetaSigmoid, useExp2);
     const aclTensor *cuSeqlens = ConvertMetadata(cuSeqlensOptional, executor);
     const aclTensor *chunkIndices = ConvertMetadata(chunkIndicesOptional, executor);
     if ((cuSeqlensOptional != nullptr && cuSeqlens == nullptr) ||
@@ -88,7 +91,8 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
         OP_OUTPUT(oOut, finalStateOut, gCumsumBthOut, aOut, qHatOut, kHatOut, qRstdOut, kRstdOut, hOut,
                   betaEffOut),
         OP_ATTR(outputFinalState, chunkSize, scale, outputGCumsum, rawGLayout, qkvLayout, oLayout,
-                stateVFirst, allowNegEigval, isOutL2norm, outputH, outputBetaEff));
+                stateVFirst, allowNegEigval, isOutL2norm, outputH, outputBetaEff,
+                useQkL2norm, useBetaSigmoid, useExp2));
     if (ret != ACLNN_SUCCESS) {
         OP_LOGE_WITHOUT_REPORT(ACLNN_ERR_INNER_NULLPTR, "ADD_TO_LAUNCHER_LIST_AICORE ChunkGatedDeltaRuleFwd failed.");
         return {nullptr, nullptr, nullptr, nullptr};

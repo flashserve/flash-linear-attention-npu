@@ -10,6 +10,11 @@
 #include "tiling_base/tiling_templates_registry.h"
 #include <algorithm>
 #include <cstdint>
+#include <functional>
+#include <limits>
+#include <queue>
+#include <utility>
+#include <vector>
 
 namespace optiling {
 
@@ -32,11 +37,15 @@ constexpr size_t OUTPUT_Q_HAT = 4;
 constexpr size_t ATTR_CHUNK_SIZE = 1;
 constexpr size_t ATTR_OUTPUT_G_CUMSUM = 3;
 constexpr size_t ATTR_SCALE = 2;
+constexpr size_t ATTR_QKV_LAYOUT = 5;
 constexpr size_t ATTR_STATE_V_FIRST = 7;
 constexpr size_t ATTR_ALLOW_NEG_EIGVAL = 8;
 constexpr size_t ATTR_IS_OUT_L2NORM = 9;
 constexpr size_t ATTR_OUTPUT_H = 10;
 constexpr size_t ATTR_OUTPUT_BETA_EFF = 11;
+constexpr size_t ATTR_USE_QK_L2NORM = 12;
+constexpr size_t ATTR_USE_BETA_SIGMOID = 13;
+constexpr size_t ATTR_USE_EXP2 = 14;
 
 constexpr int64_t CHUNK_SIZE = 32;
 constexpr int64_t HEAD_DIM = 128;
@@ -61,6 +70,85 @@ bool IsShape(const gert::StorageShape *shape, std::initializer_list<int64_t> dim
         return true;
     };
     return matches(shape->GetStorageShape()) || matches(shape->GetOriginShape());
+}
+
+void BuildWeightedTaskSchedule(gert::TilingContext *context, ChunkGatedDeltaRuleFwd32TilingData &tiling,
+                               uint32_t seqCount, uint64_t taskCount)
+{
+    const uint32_t cores = tiling.coreNum;
+    if (cores <= 1 || seqCount <= 1 || taskCount > std::numeric_limits<uint16_t>::max()) {
+        return;
+    }
+    const size_t scheduleBytes = (cores + 1 + taskCount) * sizeof(uint16_t);
+    const size_t tilingBytes = sizeof(tiling) + scheduleBytes;
+    auto *rawTiling = context->GetRawTilingData();
+    if (rawTiling == nullptr || tilingBytes > rawTiling->GetCapacity()) {
+        return;
+    }
+    const auto *cuTensor = context->GetOptionalInputTensor(INPUT_CU_SEQLENS);
+    const int64_t *cu = cuTensor == nullptr ? nullptr : cuTensor->GetData<int64_t>();
+    if (cu == nullptr || cu[0] != 0 || cu[seqCount] != tiling.T) {
+        return;
+    }
+
+    std::vector<std::pair<uint64_t, uint32_t>> sequences;
+    sequences.reserve(seqCount);
+    std::vector<uint64_t> gridLoads(cores, 0);
+    for (uint32_t seq = 0; seq < seqCount; ++seq) {
+        if (cu[seq + 1] < cu[seq] || cu[seq + 1] > tiling.T) {
+            return;
+        }
+        const uint64_t length = static_cast<uint64_t>(cu[seq + 1] - cu[seq]);
+        const uint64_t chunks = (length + CHUNK_SIZE - 1) / CHUNK_SIZE;
+        // Empty sequences still copy or clear their final state.
+        const uint64_t weight = std::max<uint64_t>(chunks, 1);
+        sequences.emplace_back(weight, seq);
+        const uint32_t first = seq * tiling.HV;
+        for (uint32_t head = 0; head < tiling.HV; ++head) {
+            gridLoads[(first + head) % cores] += weight;
+        }
+    }
+
+    const uint64_t gridMax = *std::max_element(gridLoads.begin(), gridLoads.end());
+    std::sort(sequences.begin(), sequences.end(), [](const auto &a, const auto &b) {
+        return a.first != b.first ? a.first > b.first : a.second < b.second;
+    });
+    using CoreLoad = std::pair<uint64_t, uint32_t>;
+    std::priority_queue<CoreLoad, std::vector<CoreLoad>, std::greater<CoreLoad>> leastLoaded;
+    for (uint32_t core = 0; core < cores; ++core) {
+        leastLoaded.emplace(0, core);
+    }
+    std::vector<std::vector<uint16_t>> coreTasks(cores);
+    uint64_t weightedMax = 0;
+    for (const auto &[weight, seq] : sequences) {
+        const uint32_t first = seq * tiling.HV;
+        for (uint32_t head = 0; head < tiling.HV; ++head) {
+            const auto [load, core] = leastLoaded.top();
+            leastLoaded.pop();
+            coreTasks[core].push_back(static_cast<uint16_t>(first + head));
+            leastLoaded.emplace(load + weight, core);
+            weightedMax = std::max(weightedMax, load + weight);
+        }
+    }
+    if (weightedMax >= gridMax) {
+        return;
+    }
+
+    // Keep each core's tasks in canonical order after choosing the assignments.
+    auto *data = static_cast<uint8_t *>(rawTiling->GetData());
+    auto *offsets = reinterpret_cast<uint16_t *>(data + sizeof(tiling));
+    auto *ids = offsets + cores + 1;
+    size_t index = 0;
+    for (uint32_t core = 0; core < cores; ++core) {
+        offsets[core] = static_cast<uint16_t>(index);
+        auto &tasks = coreTasks[core];
+        std::sort(tasks.begin(), tasks.end());
+        std::copy(tasks.begin(), tasks.end(), ids + index);
+        index += tasks.size();
+    }
+    offsets[cores] = static_cast<uint16_t>(index);
+    tiling.hasWeightedTasks = 1;
+    rawTiling->SetDataSize(tilingBytes);
 }
 
 } // namespace
@@ -311,6 +399,17 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
     aicNum = std::max<uint32_t>(static_cast<uint32_t>(platform.GetCoreNumAic()), 1U);
     const uint32_t blockDim = static_cast<uint32_t>(std::min<uint64_t>(taskCount, aicNum));
     tiling->coreNum = blockDim;
+    const bool *useQkL2norm = context->GetAttrs()->GetAttrPointer<bool>(ATTR_USE_QK_L2NORM);
+    const bool *useBetaSigmoid = context->GetAttrs()->GetAttrPointer<bool>(ATTR_USE_BETA_SIGMOID);
+    const bool *useExp2 = context->GetAttrs()->GetAttrPointer<bool>(ATTR_USE_EXP2);
+    tiling->useQkL2norm = useQkL2norm == nullptr || *useQkL2norm;
+    tiling->useBetaSigmoid = useBetaSigmoid == nullptr || *useBetaSigmoid;
+    tiling->useExp2 = useExp2 != nullptr && *useExp2;
+    tiling->hasWeightedTasks = 0;
+    const int64_t *qkvLayout = context->GetAttrs()->GetAttrPointer<int64_t>(ATTR_QKV_LAYOUT);
+    if (hasCu && qkvLayout != nullptr && *qkvLayout == CHUNK32_QKV_LAYOUT_NTD) {
+        BuildWeightedTaskSchedule(context, *tiling, static_cast<uint32_t>(stateBatch), taskCount);
+    }
     size_t *workspace = context->GetWorkspaceSizes(1);
     OP_CHECK_NULL_WITH_CONTEXT(context, workspace);
     workspace[0] = workspaceBytes;
