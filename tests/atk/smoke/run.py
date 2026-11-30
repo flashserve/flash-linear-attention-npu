@@ -339,9 +339,11 @@ def run_operator(selected, output, device, *, complete):
     print(f"[smoke-cache] ATK {op}: 0 reused, {count} to run", flush=True)
     records = {}
     for suite, cases in selected:
-        records[suite["group"]] = run_suite(suite, cases, output, device)
-    if key:
-        cache.put(key, records)
+        evidence = run_suite(suite, cases, output, device)
+        if key:
+            records[suite["group"]] = evidence
+    if key and cache.put(key, records):
+        print(f"[smoke-cache] ATK {op}: saved {count} verified cases ({key[:12]})", flush=True)
 
 
 def main():
