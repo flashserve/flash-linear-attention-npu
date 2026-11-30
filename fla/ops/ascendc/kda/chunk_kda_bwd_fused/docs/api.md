@@ -15,7 +15,7 @@ Other chunk32 requests reject before launch. The existing chunk64 Prepare/Dhu/Fi
 
 The fused kernel consumes the public saved caches directly and writes dq/dk/dv/db/dg/dA/dBias. It does not allocate dAqk, dvLocal, dqRaw, dh or dvScan workspaces.
 
-The current draft uses `SwapHeadToken` for dO/rawG inputs and dg/db outputs, and reuses V2's `betaHead`. q/k/v and dA/dBias need no layout conversion. Because the kernel accumulates dA/dBias with GM atomic-add, the V2 route materializes zero-initialized internal accumulation buffers before launch and copies them to the optional public outputs afterward; ACL output allocation alone does not provide the standalone runner's `ZeroBuffer` semantics. The already validated device body is otherwise unchanged; a future token-major addressing optimization can remove those extra operations.
+The optimized route consumes dO/rawG and writes dg/db directly in public token-major layout. AIC dO uses a strided TLA GM layout; AIV rawG/dg use batched 32-byte-strided DMA and db uses the corresponding byte-strided store. Only the small beta input retains `SwapHeadToken`, because packing 2-byte token-major rows into contiguous UB would otherwise be rounded to 32-byte UB bursts and overwrite subsequent gate metadata. q/k/v and dA/dBias need no layout conversion. Because the kernel accumulates dA/dBias with GM atomic-add, the V2 route materializes zero-initialized internal accumulation buffers before launch and copies them to the optional public outputs afterward; ACL output allocation alone does not provide the standalone runner's `ZeroBuffer` semantics. The already validated device body is otherwise unchanged.
 
 ## Kernel integration
 
@@ -38,5 +38,6 @@ The ATK cases cover H4/T256 and H4/T8192 with all seven backward outputs and an 
 - `bash build.sh --soc=ascend950 --pkg --vendor_name=fla_npu --ops=chunk_kda_bwd -j16`: passed; the fused L0 implementation is linked through the backward dependency list.
 - ATK H4/T256 and H4/T8192: `total=2, passed=2, accuracy=Pass`, `Report status: 0`.
 - Direct V2 smoke, all listed rejection cases and chunk64 regression smoke: passed.
-- Real H96/T8192 V2, 30 iterations per run: run 1 median/p99 `6002.71/6845.36 us`; run 2 `5966.91/6136.08 us`.
-- The standalone cand054 baseline is about `4513 us` median. The current V2 route therefore adds about `1.45-1.49 ms` median latency. The benchmark includes API/output allocation, host layout conversion, zero initialization and synchronization; it is not an isolated transpose-only measurement.
+- Real H96/T8192 V2, 30 iterations per run after token-major optimization: run 1 median/p99 `5241.53/5662.93 us`; run 2 `5442.30/5791.59 us`.
+- Profiling shows `ChunkKdaBwdFused` at `4691.54 us`, beta transpose at `27.12 us`, and median fused start-to-start time of `5282.63 us`; the earlier route was `4529.59 us` for the kernel and `6081.75 us` start-to-start. The four large host transposes (about `1.13 ms`) have been removed.
+- The standalone cand054 baseline remains about `4513 us` median. The current V2 route is faster than the initial `5966.91-6002.71 us` integration by about `525-761 us`, but has not fully matched the standalone runner. The benchmark includes API/output allocation, beta conversion, zero initialization and synchronization.

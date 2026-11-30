@@ -69,6 +69,12 @@ ge::graphStatus Tiling4ChunkKdaBwdFused(gert::TilingContext *context)
                shape.GetDim(1) == qShape.GetDim(1) && shape.GetDim(2) == qShape.GetDim(2) &&
                shape.GetDim(3) == width;
     };
+    auto checkGate = [&](size_t index, int64_t width) {
+        const auto shape = context->GetInputShape(index)->GetStorageShape();
+        return shape.GetDimNum() == 4 && shape.GetDim(0) == 1 &&
+               shape.GetDim(1) == qShape.GetDim(2) && shape.GetDim(2) == qShape.GetDim(1) &&
+               shape.GetDim(3) == width;
+    };
     const auto betaShape = context->GetInputShape(BETA)->GetStorageShape();
     if (betaShape.GetDimNum() != 3 || betaShape.GetDim(0) != 1 ||
         betaShape.GetDim(1) != qShape.GetDim(1) || betaShape.GetDim(2) != qShape.GetDim(2)) {
@@ -76,7 +82,7 @@ ge::graphStatus Tiling4ChunkKdaBwdFused(gert::TilingContext *context)
         return ge::GRAPH_FAILED;
     }
     for (size_t index : {D_O, RAW_G}) {
-        if (!checkToken(index, 128)) {
+        if (!checkGate(index, 128)) {
             OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "dO/rawG shape");
             return ge::GRAPH_FAILED;
         }

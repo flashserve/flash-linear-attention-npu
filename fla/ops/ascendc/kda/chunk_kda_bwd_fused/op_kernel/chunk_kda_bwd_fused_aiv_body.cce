@@ -880,6 +880,11 @@ __aicore__ inline int64_t KdaTokenOffset(int64_t chunk, int width) const
     return (KdaHead() * seqlen + chunk * 32) * width;
 }
 
+__aicore__ inline int64_t KdaGateOffset(int64_t chunk) const
+{
+    return chunk * 32 * headNum * 128 + KdaHead() * 128;
+}
+
 __aicore__ inline int64_t KdaStateOffset(int64_t chunk) const
 {
     return (chunk * headNum + KdaHead()) * 128 * 128;
@@ -1433,7 +1438,8 @@ __aicore__ inline void fin_load_vec_impl(int loop_id, uint32_t fin_vec_in)
     q.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(q_gm) + token + sub * 16 * 128);
     k.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(k_gm) + token + sub * 16 * 128);
     v.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(v_gm) + token + sub * 16 * 128);
-    raw.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(rawG_gm) + token + sub * 16 * 128);
+    raw.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(rawG_gm) +
+                        KdaGateOffset(chunk) + sub * 16 * headNum * 128);
     gk.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(gk_gm) + token + sub * 16 * 128);
     beta.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(beta_gm) + KdaHead() * seqlen + chunk * 32);
     aLog.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(aLog_gm) + KdaHead());
@@ -1446,7 +1452,9 @@ __aicore__ inline void fin_load_vec_impl(int loop_id, uint32_t fin_vec_in)
     AscendC::DataCopy(base[FK].template ReinterpretCast<bfloat16_t>(), k, 2048);
     AscendC::DataCopy(base[FV].template ReinterpretCast<bfloat16_t>(), v, 2048);
     AscendC::DataCopy(base[FG].template ReinterpretCast<float>(), gk, 2048);
-    AscendC::DataCopy(base[FR].template ReinterpretCast<bfloat16_t>(), raw, 2048);
+    AscendC::DataCopy(
+        base[FR].template ReinterpretCast<bfloat16_t>(), raw,
+        AscendC::DataCopyParams{16, 8, static_cast<uint16_t>((headNum - 1) * 8), 0});
     AscendC::DataCopy(base[FB].template ReinterpretCast<bfloat16_t>(), beta, 32);
     AscendC::DataCopyPad(
         base[FA].template ReinterpretCast<float>(), aLog,
@@ -2245,6 +2253,19 @@ __aicore__ inline void KdaStoreToken(
     AscendC::DataCopy(dst, src, count);
 }
 
+template <typename T>
+__aicore__ inline void KdaStoreGateToken(
+    int loop_id, int lane, uint32_t srcId, __gm__ T *dstGm)
+{
+    const int64_t chunk = KdaChunk(loop_id, lane);
+    auto src = KdaUB<T>(srcId, 16 * 128 * sizeof(T));
+    AscendC::GlobalTensor<T> dst;
+    dst.SetGlobalBuffer(dstGm + KdaGateOffset(chunk) + KdaSubBlock() * 16 * headNum * 128);
+    AscendC::DataCopy(
+        dst, src,
+        AscendC::DataCopyParams{16, 8, 0, static_cast<uint16_t>((headNum - 1) * 8)});
+}
+
 template <int LANE> __aicore__ inline void store_dq_impl(int loop_id, uint32_t fin_dq)
 {
     KdaStoreToken(loop_id, LANE, fin_dq, reinterpret_cast<__gm__ bfloat16_t *>(dq_gm), 2048);
@@ -2254,7 +2275,7 @@ template <int LANE> __aicore__ inline void store_dk_impl(int loop_id, uint32_t f
 template <int LANE> __aicore__ inline void store_dv_impl(int loop_id, uint32_t fin_dv)
 { KdaStoreToken(loop_id, LANE, fin_dv, reinterpret_cast<__gm__ bfloat16_t *>(dv_gm), 2048); }
 template <int LANE> __aicore__ inline void store_dg_impl(int loop_id, uint32_t fin_dg)
-{ KdaStoreToken(loop_id, LANE, fin_dg, reinterpret_cast<__gm__ bfloat16_t *>(dg_gm), 2048); }
+{ KdaStoreGateToken(loop_id, LANE, fin_dg, reinterpret_cast<__gm__ bfloat16_t *>(dg_gm)); }
 
 template <int LANE>
 __aicore__ inline void store_db_impl(int loop_id, uint32_t fin_db)
@@ -2262,9 +2283,10 @@ __aicore__ inline void store_db_impl(int loop_id, uint32_t fin_db)
     const int64_t chunk = KdaChunk(loop_id, LANE);
     AscendC::GlobalTensor<bfloat16_t> dst;
     dst.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(db_gm) +
-                        KdaHead() * seqlen + chunk * 32 + KdaSubBlock() * 16);
+                        chunk * 32 * headNum + KdaHead() + KdaSubBlock() * 16 * headNum);
     AscendC::DataCopyPad(dst, KdaUB<bfloat16_t>(fin_db, 16 * 16 * sizeof(bfloat16_t)),
-                         AscendC::DataCopyExtParams{16, sizeof(bfloat16_t), 0, 0, 0});
+                         AscendC::DataCopyExtParams{16, sizeof(bfloat16_t), 0,
+                             static_cast<uint32_t>((headNum - 1) * sizeof(bfloat16_t)), 0});
 }
 
 template <int LANE>

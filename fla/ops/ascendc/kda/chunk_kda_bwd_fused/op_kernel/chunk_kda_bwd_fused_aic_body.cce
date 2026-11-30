@@ -881,6 +881,11 @@ __aicore__ inline int64_t KdaTokenOffset(int64_t chunk, int width) const
     return (AscendC::GetBlockIdx() * seqlen + chunk * 32) * width;
 }
 
+__aicore__ inline int64_t KdaGateOffset(int64_t chunk) const
+{
+    return chunk * 32 * headNum * 128 + AscendC::GetBlockIdx() * 128;
+}
+
 __aicore__ inline int64_t KdaStateOffset(int64_t chunk) const
 {
     return (chunk * headNum + AscendC::GetBlockIdx()) * 128 * 128;
@@ -1010,11 +1015,13 @@ __aicore__ inline void prep_load_impl(int loop_id, uint32_t prep_l1)
     auto l1H = l1[16 * 1024 / sizeof(KdaDT)].template ReinterpretCast<KdaDT>();
     auto l1A = l1[48 * 1024 / sizeof(KdaDT)].template ReinterpretCast<KdaDT>();
     AscendC::GlobalTensor<KdaDT> gmDO, gmV, gmH, gmA;
-    gmDO.SetGlobalBuffer(reinterpret_cast<__gm__ KdaDT *>(dO_gm) + KdaTokenOffset(chunk, 128));
+    gmDO.SetGlobalBuffer(reinterpret_cast<__gm__ KdaDT *>(dO_gm) + KdaGateOffset(chunk));
     gmV.SetGlobalBuffer(reinterpret_cast<__gm__ KdaDT *>(vNew_gm) + KdaTokenOffset(chunk, 128));
     gmH.SetGlobalBuffer(reinterpret_cast<__gm__ KdaDT *>(h_gm) + KdaStateOffset(chunk));
     gmA.SetGlobalBuffer(reinterpret_cast<__gm__ KdaDT *>(aqk_gm) + KdaTokenOffset(chunk, 32));
-    auto tensorDO = tla::MakeTensor(gmDO, tla::MakeLayout<KdaDT, KdaRM>(32, 128), Catlass::Arch::PositionGM{});
+    auto tensorDO = tla::MakeTensor(gmDO,
+        tla::MakeLayout(tla::MakeShape(32, 128), tla::MakeStride(headNum * 128, tla::Int<1>{})),
+        Catlass::Arch::PositionGM{});
     auto tensorV = tla::MakeTensor(gmV, tla::MakeLayout<KdaDT, KdaCM>(128, 32), Catlass::Arch::PositionGM{});
     auto tensorH = tla::MakeTensor(gmH, tla::MakeLayout<KdaDT, KdaCM>(128, 128), Catlass::Arch::PositionGM{});
     auto tensorA = tla::MakeTensor(gmA, tla::MakeLayout<KdaDT, KdaCM>(32, 32), Catlass::Arch::PositionGM{});
@@ -1245,11 +1252,13 @@ __aicore__ inline void dhu_load_impl(int loop_id, uint32_t dhu_l1)
     gmQg.SetGlobalBuffer(reinterpret_cast<__gm__ KdaDT *>(qg_gm) + token);
     gmKg.SetGlobalBuffer(reinterpret_cast<__gm__ KdaDT *>(kg_gm) + token);
     gmW.SetGlobalBuffer(reinterpret_cast<__gm__ KdaDT *>(w_gm) + token);
-    gmDO.SetGlobalBuffer(reinterpret_cast<__gm__ KdaDT *>(dO_gm) + token);
+    gmDO.SetGlobalBuffer(reinterpret_cast<__gm__ KdaDT *>(dO_gm) + KdaGateOffset(chunk));
     auto tensorQg = tla::MakeTensor(gmQg, tla::MakeLayout<KdaDT, KdaCM>(128, 32), Catlass::Arch::PositionGM{});
     auto tensorKg = tla::MakeTensor(gmKg, tla::MakeLayout<KdaDT, KdaRM>(32, 128), Catlass::Arch::PositionGM{});
     auto tensorW = tla::MakeTensor(gmW, tla::MakeLayout<KdaDT, KdaCM>(128, 32), Catlass::Arch::PositionGM{});
-    auto tensorDO = tla::MakeTensor(gmDO, tla::MakeLayout<KdaDT, KdaRM>(32, 128), Catlass::Arch::PositionGM{});
+    auto tensorDO = tla::MakeTensor(gmDO,
+        tla::MakeLayout(tla::MakeShape(32, 128), tla::MakeStride(headNum * 128, tla::Int<1>{})),
+        Catlass::Arch::PositionGM{});
     auto blockQg = tla::GetTile(tensorQg, tla::MakeCoord(0, 0), tla::MakeShape(128, 32));
     auto blockKg = tla::GetTile(tensorKg, tla::MakeCoord(0, 0), tla::MakeShape(32, 128));
     auto blockW = tla::GetTile(tensorW, tla::MakeCoord(0, 0), tla::MakeShape(128, 32));

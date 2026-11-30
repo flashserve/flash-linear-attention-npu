@@ -530,11 +530,7 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
         }
     }
     if (chunkSize == 32) {
-        const auto *dOHead = SwapHeadToken(dO, packed, ex);
-        const auto *rawGHead = SwapHeadToken(rawGOptional, packed, ex);
         const auto *hFused = l0op::Reshape(h, MakeShape({nc,H,128,128}), ex);
-        const auto *dgHead = alloc(token, DataType::DT_BF16);
-        const auto *dbHead = alloc(scalar, DataType::DT_BF16);
         auto zeroTensor = [&](const op::Shape &shape, size_t count) -> const aclTensor * {
             const std::vector<int8_t> zeros(count, 0);
             const auto *flat = ex->ConvertToTensor(zeros.data(), zeros.size(), DataType::DT_INT8);
@@ -546,25 +542,19 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
         // Cast materializes the zero tensors in workspace; ViewCopy cannot target it.
         const auto *dA = zeroTensor(MakeShape({H}), static_cast<size_t>(H));
         const auto *dBias = zeroTensor(MakeShape({H,128}), static_cast<size_t>(H * 128));
-        if (!(dOHead && rawGHead && hFused && dgHead && dbHead && dA && dBias)) {
+        if (!(hFused && dA && dBias)) {
             OP_LOGE_WITHOUT_REPORT(OP_NAME, "failed to allocate fused chunk32 tensors");
             return ACLNN_ERR_INNER_NULLPTR;
         }
         const auto fused = l0op::ChunkKdaBwdFused(
             q, k, v, betaHead, gk, aqk, akk, w, qg, kg, vNew, hFused,
-            dOHead, rawGHead, aLog, dtBias, scale, chunkSize, lowerBound,
-            dqOut, dkOut, dvOut, dbHead, dgHead, dA, dBias, ex, layout);
+            dO, rawGOptional, aLog, dtBias, scale, chunkSize, lowerBound,
+            dqOut, dkOut, dvOut, dbOut, dgOut, dA, dBias, ex, layout);
         for (const auto *value : fused) {
             if (!(value)) {
                 OP_LOGE_WITHOUT_REPORT(OP_NAME, "ChunkKdaBwdFused launch failed");
                 return ACLNN_ERR_INNER_NULLPTR;
             }
-        }
-        const auto *dgOutHead = SwapHeadToken(dgHead, packed, ex);
-        const auto *dbOutHead = SwapHeadToken(dbHead, packed, ex);
-        if (!CopyGradient(dgOutHead, dgOut, ex) || !CopyGradient(dbOutHead, dbOut, ex)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "failed to adapt fused chunk32 dg/db outputs");
-            return ACLNN_ERR_INNER_NULLPTR;
         }
         if (!(!dAOutOptional || CopyGradient(dA, dAOutOptional, ex)) ||
             !(!dBiasOutOptional || CopyGradient(dBias, dBiasOutOptional, ex))) {
