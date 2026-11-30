@@ -70,6 +70,7 @@ class SmokeCatalogTest(unittest.TestCase):
         first = models.daily_plan(catalog, date(2026, 11, 30))
         later = models.daily_plan(dict(catalog, cases=cases[::-1]), date(2027, 1, 1))
         self.assertNotEqual(first["date"], later["date"])
+        self.assertEqual(first["sampling_seed"], 20261118)
         self.assertEqual(first["sampling_seed"], later["sampling_seed"])
         self.assertEqual(first["cases"], later["cases"][::-1])
         bounds = {c["id"]: c["lower_bound"] for c in first["cases"]}

@@ -7,8 +7,8 @@ from random import Random
 FIXED_BOUNDS = {"glm-flash": -5.0, "case1": -2.5, "bailing-v3-h2": -0.01}
 # Integer hundredths ensure that rounding cannot turn a valid input into zero.
 BOUND_RANGES = ((-500, -301), (-300, -101), (-100, -1))
-# Preserve the stratified lower bounds from the 2026-11-30 plan.
-BOUND_SAMPLING_SEED = 20261130
+# Reproduce the same stratified lower bounds on every CI run.
+BOUND_SAMPLING_SEED = 20261118
 
 
 def daily_plan(catalog, day):
