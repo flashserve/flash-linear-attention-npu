@@ -33,8 +33,11 @@ def variants():
                 idx, idx, idx, idx, idx, b2, b2, b2, b2, b2, b2, b2, b2,
                 l, l, l, l, l, l, i, i, i, i, i, i, i, i, f, f,
             ]
-            for suffix, single_pass, short_weights in (("", False, False), ("SinglePass", True, False), ("ShortWeights", True, True)):
-                yield "Verify" + state_name + gamma_name + suffix, glm_verify, [*args, single_pass, short_weights]
+            for suffix, single_pass, short_weights, overlap_heads in (
+                ("", False, False, False), ("SinglePass", True, False, False),
+                ("ShortWeights", True, True, False), ("EarlyHeads", True, True, True),
+            ):
+                yield "Verify" + state_name + gamma_name + suffix, glm_verify, [*args, single_pass, short_weights, overlap_heads]
 
 
 def write_bundle(path):

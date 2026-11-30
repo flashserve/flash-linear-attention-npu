@@ -235,7 +235,16 @@ aclnnStatus Launch(void *prepared, const op::OpArgContext *ctx, aclrtStream stre
     const Kernel *const shortVerify[2][2] = {{&VerifyBfloatBfloatShortWeights, &VerifyBfloatFloatShortWeights},
                                              {&VerifyFloatBfloatShortWeights, &VerifyFloatFloatShortWeights}};
     const bool shortWeights = singlePass && z.t <= 8 && z.n % 64 == 0 && z.h > (1LL << 26) / mergedWidth;
-    const auto &kernel = *(shortWeights ? shortVerify : (singlePass ? alignedVerify : legacy))[fpState][fpGamma];
+    const Kernel *const earlyVerify[2][2] = {{&VerifyBfloatBfloatEarlyHeads, &VerifyBfloatFloatEarlyHeads},
+                                             {&VerifyFloatBfloatEarlyHeads, &VerifyFloatFloatEarlyHeads}};
+    constexpr int64_t earlyHeads = 8;
+    const int64_t auxPanels = (z.n + 319) / 64;
+    const int64_t blocks = z.blocks;
+    const int64_t readyRound = (auxPanels + 6 * earlyHeads + blocks - 1) / blocks;
+    // Every Cube must issue the early signal, and each active head must own its Vector core.
+    const bool early = shortWeights && z.b == 1 && z.n / 2 <= 2 * blocks && z.n / 2 > earlyHeads &&
+                       (z.h + 63) / 64 <= 3 * blocks && readyRound * blocks < auxPanels + 3 * z.n - 1;
+    const auto &kernel = *(early ? earlyVerify : shortWeights ? shortVerify : singlePass ? alignedVerify : legacy)[fpState][fpGamma];
     return Dispatch(kernel, {Arg::tensor(addr(X), z.t, z.h), weight(Wi, z.h, mergedWidth),
                              weight(Wf, 128, z.p), weight(Wg, 128, z.p), weight(Wo, z.p, z.h),
                              Arg::tensor(addr(Cw), 3 * z.p, 4), flat(Alpha), flat(Bias), flat(Gamma),

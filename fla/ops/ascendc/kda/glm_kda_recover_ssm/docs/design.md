@@ -11,7 +11,7 @@ Ascend 950 的两段式 ACLNN 在调用方 stream 上启动一个 CATLASS DSL �
 | 操作 | 输入与产物 | 执行单元 |
 |---|---|---|
 | 输入投影 | BF16 hidden[T,H] 乘合并权重 [385N+256,H]，列依次为 Q、K、V、β、fₐ、gₐ | Cube |
-| 两路上升投影 | fₐ、gₐ 各为 [T,128]，分别生成 raw_g[T,P] 和输出 gate[T,P] | Cube |
+| 两路上升投影 | fₐ、gₐ 各为 [T,128]，分别生成 raw_g[T,P] 和输出 gate[T,P] | Cube，短序列可由 head 所属 Vector 完成 |
 | 四抽头因果卷积 | 每个通道载入三项历史，在寄存器中逐 token 滚动。SiLU 后舍入至 BF16，写出 Q/K/V 并更新卷积历史 | Vector |
 | 验证与门控 | 延迟模式先用旧记录提交已接受前缀。再用 Q/K/V、β、raw_g 逐 token 更新片上状态，写 correction、key_gate 和启用的派生记录，完成 gated RMSNorm → [T,P] | Vector |
 | 输出投影 | gated[T,P] 乘权重 [H,P]，生成本 rank 的 BF16 out[T,H] | Cube |
@@ -42,16 +42,18 @@ Cube 将 K 按 1024 分片搬入 L1，再按 256 分片送入 L0，两级均使�
 
 当首组 QKV 加辅助投影的 64 列块数除以 Cube 核数余 1，且权重面板对齐、T≤8、H≤4096 时，Vector 可计算第一个 Q 列块，Cube 跳过该块。每个 Vector 子核用于这项工作的输入、权重和累加暂存分别为 64、8 和 2 KiB。单请求、每组每个 Vector 子核至多承担一个 head 时，输出门控的 128 维升维可以复用输入暂存，再使用 4 KiB 保存 FP32 激活。
 
+单请求短序列中，若半组 head 能各自占用一个 Vector 子核、输出列块每个 Cube 最多三个，且首批完整 Cube 任务可提前交付八个 head，Host 选择提前启动递推的程序。前八个 head 的 Q/K/V、β 和两路低秩特征就绪后，Vector 完成两路 128 维升维、卷积及递推。其余 head 在各自的投影就绪后继续。两路低秩激活合计占用 8 KiB FP32 暂存，相比仅计算 gate 增加 4 KiB UB，用户 workspace 相同。
+
 Host 按上述条件、checkpoint 与 RMSNorm 权重的 dtype 选择预编译程序，每次只启动一个混合核。其它形状和延迟模式保留两次状态遍历。延迟模式使用 FP32 checkpoint。启动核组数受目标设备可驻留核数约束，每组包含一个 Cube 和两个 Vector 子核。
 
 ## 6. 流水与同步
 
-下表以短序列普通 Verify 的两个对齐 head 组 A、B 为例。每行是一次数据交接，耗时并不等长。
+下表以启用提前放行的短序列普通 Verify 为例，A、B 各含一半 head。每行是一次数据交接，耗时并不等长。
 
 | 先后 | Cube | Vector | 放行条件 |
 |---|---|---|---|
-| 1 | 计算辅助列和 A 组 Q/K/V，随后计算 decay | 满足分担条件时计算首个 Q 列块，搬入 A 组的 checkpoint | A 组投影写回后可开始卷积和递推 |
-| 2 | 计算 B 组 Q/K/V | 各 head 的子核计算 A 组 gate，完成 A 组卷积、递推及 gated 写回，再在等待 B 组 Q/K/V 前计算 B 组 gate | B 组输入及 A 组 gated 就绪 |
+| 1 | 计算辅助列和 A 组 Q/K/V。前八个 head 的输入齐备时发布信号，继续剩余列块 | 搬入 A 组 checkpoint，在信号到达后计算各自的 decay 和 gate，前八个 head 开始卷积、递推 | 每个 head 都等到自身 Q/K/V 及两路升维结果就绪 |
+| 2 | 计算 B 组 Q/K/V | 余下 A 组 head 完成卷积、递推及 gated 写回，随后准备 B 组的 checkpoint、decay 和 gate | B 组输入及 A 组 gated 就绪 |
 | 3 | 若 K 前缀对齐且每个核至多有三个输出块，累加 A 组对输出的贡献，并预取后续 Wo 面板 | 完成 B 组递推及 gated 写回 | A 组部分和保留在 L0C，B 组 gated 就绪后可继续 |
 | 4 | 从 L1 复用 gated 和前三个已预取的 Wo 面板，按原 K 顺序完成输出投影，写 BF16 输出 | 排空状态和记录写回 | 全部写回结束 |
 
