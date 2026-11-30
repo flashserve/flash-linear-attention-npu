@@ -597,9 +597,6 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
         return ACLNN_ERR_INNER_NULLPTR;
     }
 #else
-    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-        OP_NAME, "layout", "single-layout backward is currently implemented on A2/A3 only");
-    return ACLNN_ERR_PARAM_INVALID;
     const aclTensor *required[] = {
         q, k, v, beta, gk, aqk, akk, dO,
         dqOut, dkOut, dvOut, dbOut, dgOut};

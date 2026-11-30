@@ -38,6 +38,8 @@ def main():
     parser.add_argument('--raw-g-center', type=float, default=0.0)
     parser.add_argument('--lower-bound', type=float, default=-5.0)
     parser.add_argument('--input-std', type=float, default=0.1)
+    parser.add_argument('--scale', type=float, default=None,
+                        help='forward qg/Aqk scale; default 1/sqrt(128)')
     parser.add_argument('--atk-dist', action='store_true')
     parser.add_argument('--no-dt-bias', action='store_true')
     args = parser.parse_args()
@@ -48,7 +50,7 @@ def main():
 
     rng = np.random.default_rng(args.seed)
     chunk, kdim, vdim = args.chunk_size, 128, 128
-    scale = kdim ** -0.5
+    scale = kdim ** -0.5 if args.scale is None else args.scale
     def sample(shape):
         if args.atk_dist and rng.random() < 0.5:
             return rng.uniform(-5.0, 5.0, size=shape)
@@ -104,6 +106,10 @@ def main():
     inputs['do'] = np.stack([head['do'] for head in heads])
     for name in ('gk', 'aqk', 'akk', 'qg', 'kg', 'w', 'u', 'v_new', 'h'):
         inputs[name] = stack_caches(name)
+    # Match the forward Prepare contract: round qg to BF16 first, then apply
+    # the FP32 scale and round qgScaled to BF16 again. Keep qg for golden math.
+    inputs['qg_scaled'] = bf16_roundtrip(
+        np.float32(scale) * bf16_roundtrip(inputs['qg']))
     grads = {name: np.stack([head['grads'][name] for head in heads])
              for name in heads[0]['grads']}
     benchmark = {name: np.stack([head['benchmark'][name] for head in heads])

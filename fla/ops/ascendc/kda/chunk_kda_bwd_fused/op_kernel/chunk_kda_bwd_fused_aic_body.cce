@@ -842,7 +842,7 @@ int64_t chunkNum = 0;
 int64_t headNum = 0;
 float scale = 0.0f;
 uint64_t aqk_gm = 0, vNew_gm = 0, dO_gm = 0, h_gm = 0;
-uint64_t qg_gm = 0, kg_gm = 0, w_gm = 0, gk_gm = 0;
+uint64_t qg_scaled_gm = 0, kg_gm = 0, w_gm = 0, gk_gm = 0;
 uint64_t q_gm = 0, k_gm = 0, v_gm = 0, akk_gm = 0;
 uint64_t rawG_gm = 0, beta_gm = 0, aLog_gm = 0, dtBias_gm = 0;
 uint64_t dq_gm = 0, dk_gm = 0, dv_gm = 0, db_gm = 0, dg_gm = 0;
@@ -1249,7 +1249,7 @@ __aicore__ inline void dhu_load_impl(int loop_id, uint32_t dhu_l1)
     auto l1 = KdaL1<KdaDT>(dhu_l1, 32 * 1024);
     AscendC::GlobalTensor<KdaDT> gmQg, gmKg, gmW, gmDO;
     const int64_t token = KdaTokenOffset(chunk, 128);
-    gmQg.SetGlobalBuffer(reinterpret_cast<__gm__ KdaDT *>(qg_gm) + token);
+    gmQg.SetGlobalBuffer(reinterpret_cast<__gm__ KdaDT *>(qg_scaled_gm) + token);
     gmKg.SetGlobalBuffer(reinterpret_cast<__gm__ KdaDT *>(kg_gm) + token);
     gmW.SetGlobalBuffer(reinterpret_cast<__gm__ KdaDT *>(w_gm) + token);
     gmDO.SetGlobalBuffer(reinterpret_cast<__gm__ KdaDT *>(dO_gm) + KdaGateOffset(chunk));

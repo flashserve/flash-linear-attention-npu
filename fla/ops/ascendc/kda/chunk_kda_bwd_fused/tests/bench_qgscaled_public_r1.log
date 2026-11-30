@@ -1,0 +1,16 @@
+/home/w00982176/flash-linear-attention-npu/torch_custom/fla_npu/fla_npu/__init__.py:418: RuntimeWarning: [fla-npu] ASCEND_CUSTOM_OPP_PATH does not contain the custom OPP implements before import fla_npu, If you need to use fla_npu operators,  run:
+
+  export ASCEND_CUSTOM_OPP_PATH="/home/w00982176/flash-linear-attention-npu/torch_custom/fla_npu/fla_npu/opp/vendors/fla_npu_transformer:${ASCEND_CUSTOM_OPP_PATH:-}"
+  _warn_if_embedded_opp_not_preconfigured()
+{
+  "route": "aclnnChunkKdaBwdV2/chunk32_fused",
+  "heads": 96,
+  "tokens": 8192,
+  "iterations": 30,
+  "median_us": 5305.79,
+  "p99_us": 6359.8562,
+  "min_us": 5225.39,
+  "max_us": 6719.23,
+  "includes": "backward API, output allocation, host layout conversion and device synchronization",
+  "excludes": "input generation and forward"
+}

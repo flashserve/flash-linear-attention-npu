@@ -1,0 +1,10 @@
+/home/w00982176/atk213_env/activate.sh: line 6: /usr/local/Ascend/cann-9.2.0/set_env.sh: No such file or directory
+python -> /home/w00982176/atk213_env/bin/python
+torch 2.13.0+cpu | torch_npu 2.13.0.dev20261029
+npu True | devices 8
+atk ? -> /home/w00982176/atk213_env/lib/python3.12/site-packages/atk/__init__.py
+Report: /home/w00982176/flash-linear-attention-npu/fla/ops/ascendc/kda/chunk_kda_bwd_fused/tests/output/atk_output/atk_output/atk_chunk32_saved_2026-12-01-01-48-06-261746/report/atk_chunk32_saved_reports_accuracy_2026-12-01-01-48-06.xlsx
+Summary: total=2, passed=2, accuracy=Pass
+ATK exit status: 0
+Report status: 0
+Log: /home/w00982176/flash-linear-attention-npu/fla/ops/ascendc/kda/chunk_kda_bwd_fused/tests/atk.log

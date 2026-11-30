@@ -830,7 +830,7 @@ int64_t chunkNum = 0;
 int64_t headNum = 0;
 float scale = 0.0f;
 uint64_t aqk_gm = 0, vNew_gm = 0, dO_gm = 0, h_gm = 0;
-uint64_t qg_gm = 0, kg_gm = 0, w_gm = 0, gk_gm = 0;
+uint64_t qg_scaled_gm = 0, kg_gm = 0, w_gm = 0, gk_gm = 0;
 uint64_t q_gm = 0, k_gm = 0, v_gm = 0, akk_gm = 0;
 uint64_t rawG_gm = 0, beta_gm = 0, aLog_gm = 0, dtBias_gm = 0;
 uint64_t dq_gm = 0, dk_gm = 0, dv_gm = 0, db_gm = 0, dg_gm = 0;
@@ -1288,8 +1288,6 @@ __aicore__ inline void dhu_state_partial_impl(
                 LoadAlign<float, LoadDist::DIST_DINTLV_B32>(q0, q1, termQ + offset);
                 Mul(s0, s0, factor, full);
                 Mul(s1, s1, factor, full);
-                Muls(q0, q0, scale, full);
-                Muls(q1, q1, scale, full);
                 Add(s0, s0, q0, full);
                 Add(s1, s1, q1, full);
                 StoreAlign<float, StoreDist::DIST_INTLV_B32>(partial + offset, s0, s1, full);

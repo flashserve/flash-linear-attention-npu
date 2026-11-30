@@ -1,0 +1,22 @@
+/home/w00982176/flash-linear-attention-npu/torch_custom/fla_npu/fla_npu/__init__.py:418: RuntimeWarning: [fla-npu] ASCEND_CUSTOM_OPP_PATH does not contain the custom OPP implements before import fla_npu, If you need to use fla_npu operators,  run:
+
+  export ASCEND_CUSTOM_OPP_PATH="/home/w00982176/flash-linear-attention-npu/torch_custom/fla_npu/fla_npu/opp/vendors/fla_npu_transformer:${ASCEND_CUSTOM_OPP_PATH:-}"
+  _warn_if_embedded_opp_not_preconfigured()
+chunk32 fused public-V2 smoke passed
+REJECTED as expected: recompute: Aqk: expected shape (1, 1, 64, 32), dtype (torch.bfloat16,)
+REJECTED as expected: T not divisible by 64: fla_npu(stable): aclnnChunkKdaBwdV2GetWorkspaceSize failed: 161002. Error message: [PID: 1264928] 2026-12-01-02:02:51.946.402 Invalid_Argument(EZ0026): Parameter chunk32 of aclnnChunkKdaBwd has incorrect value unsupported. Reason: fused chunk32 requires saved-cache BNSD B=1, T%64=0, BF16 raw_g/beta, no varlen/rstd and lower_bound=-5.
+        Solution: Check whether the parameter value is correct.
+
+REJECTED as expected: BSND: fla_npu(stable): aclnnChunkKdaBwdV2GetWorkspaceSize failed: 161002. Error message: [PID: 1264928] 2026-12-01-02:02:51.947.333 Invalid_Argument(EZ0026): Parameter chunk32 of aclnnChunkKdaBwd has incorrect value unsupported. Reason: fused chunk32 requires saved-cache BNSD B=1, T%64=0, BF16 raw_g/beta, no varlen/rstd and lower_bound=-5.
+        Solution: Check whether the parameter value is correct.
+
+REJECTED as expected: varlen: fla_npu(stable): aclnnChunkKdaBwdV2GetWorkspaceSize failed: 161002. Error message: [PID: 1264928] 2026-12-01-02:02:51.948.402 Invalid_Argument(EZ0026): Parameter chunk32 of aclnnChunkKdaBwd has incorrect value unsupported. Reason: fused chunk32 requires saved-cache BNSD B=1, T%64=0, BF16 raw_g/beta, no varlen/rstd and lower_bound=-5.
+        Solution: Check whether the parameter value is correct.
+
+REJECTED as expected: FP32 raw_g: fla_npu(stable): aclnnChunkKdaBwdV2GetWorkspaceSize failed: 161002. Error message: [PID: 1264928] 2026-12-01-02:02:51.949.051 Invalid_Argument(EZ0026): Parameter chunk32 of aclnnChunkKdaBwd has incorrect value unsupported. Reason: fused chunk32 requires saved-cache BNSD B=1, T%64=0, BF16 raw_g/beta, no varlen/rstd and lower_bound=-5.
+        Solution: Check whether the parameter value is correct.
+
+REJECTED as expected: QK rstd: fla_npu(stable): aclnnChunkKdaBwdV2GetWorkspaceSize failed: 161002. Error message: [PID: 1264928] 2026-12-01-02:02:51.950.766 Invalid_Argument(EZ0026): Parameter chunk32 of aclnnChunkKdaBwd has incorrect value unsupported. Reason: fused chunk32 requires saved-cache BNSD B=1, T%64=0, BF16 raw_g/beta, no varlen/rstd and lower_bound=-5.
+        Solution: Check whether the parameter value is correct.
+
+chunk64 regression smoke passed

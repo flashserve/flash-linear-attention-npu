@@ -19,6 +19,7 @@ def main():
     parser.add_argument("--tokens", type=int, default=8192)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iterations", type=int, default=30)
+    parser.add_argument("--chunk-size", type=int, choices=(32, 64), default=32)
     args = parser.parse_args()
     if args.heads < 1 or args.tokens < 64 or args.tokens % 64:
         raise ValueError("heads must be positive and tokens must be a positive multiple of 64")
@@ -31,7 +32,7 @@ def main():
     heads, tokens = args.heads, args.tokens
     head_shape = (1, heads, tokens, 128)
     token_shape = (1, tokens, heads, 128)
-    matrix_shape = (1, heads, tokens, 32)
+    matrix_shape = (1, heads, tokens, args.chunk_size)
 
     def bf16(shape, scale=0.01):
         return torch.randn(shape, dtype=torch.float32, device=device).mul_(scale).bfloat16()
@@ -43,14 +44,15 @@ def main():
     gk = torch.randn(head_shape, dtype=torch.float32, device=device).mul_(0.01)
     aqk, akk = bf16(matrix_shape), bf16(matrix_shape)
     w, qg, kg, v_new = (bf16(head_shape) for _ in range(4))
-    h = bf16((1, tokens // 32, heads, 128, 128), scale=0.001)
+    scale = 128 ** -0.5
+    qg_scaled = (qg.float() * scale).bfloat16()
+    h = bf16((1, tokens // args.chunk_size, heads, 128, 128), scale=0.001)
     a_log = torch.rand((heads,), dtype=torch.float32, device=device) * 0.6
     dt_bias = torch.rand((heads, 128), dtype=torch.float32, device=device) * -3.0
-    scale = 128 ** -0.5
-    bwd_args = (q, k, v, beta, gk, aqk, akk, w, qg, kg, v_new, h, d_o)
+    bwd_args = (q, k, v, beta, gk, aqk, akk, w, qg_scaled, kg, v_new, h, d_o)
     bwd_kwargs = dict(
         raw_g=raw_g, A_log=a_log, dt_bias=dt_bias,
-        cu_seqlens=None, chunk_indices=None, chunk_size=32,
+        cu_seqlens=None, chunk_indices=None, chunk_size=args.chunk_size,
         safe_gate=True, lower_bound=-5.0, use_gate_in_kernel=True,
         disable_recompute=True, use_exp2=True, state_v_first=False,
         implementation="optimized", layout="BNSD")
@@ -69,7 +71,7 @@ def main():
 
     ordered = sorted(latencies_us)
     result = {
-        "route": "aclnnChunkKdaBwdV2/chunk32_fused",
+        "route": f"aclnnChunkKdaBwdV2/chunk{args.chunk_size}_fused" if args.chunk_size == 32 else "aclnnChunkKdaBwdV2/chunk64_original",
         "heads": heads,
         "tokens": tokens,
         "iterations": args.iterations,
