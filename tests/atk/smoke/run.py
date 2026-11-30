@@ -11,7 +11,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parents[2] / "ci"))
-from smoke_cache import ResultCache
+from smoke_cache import ResultCache, digest
 
 REFERENCE_SHA = "72d372032214b8866cd6073431b0d478e7744ba5"
 STANDARD = "cv_fused_double_benchmark"
@@ -229,8 +229,12 @@ def run_suite(suite, cases, output, device):
     reused = []
     keys = {}
     for case in cases:
-        # Without an explicit input seed we cannot prove the next ATK tensors are identical.
-        if case.get("default_seed") is None or cache.root is None:
+        if case.get("default_seed") is None:
+            # Use the same input seed across retries, platforms and suite regrouping.
+            identity = [suite["op"], case["id"], case["name"]]
+            seed = 1 + int(digest(identity)[:8], 16) % (2**31 - 1)
+            case = {**case, "default_seed": seed}
+        if cache.root is None:
             pending.append(case)
             continue
         ident = case["id"], case["name"]

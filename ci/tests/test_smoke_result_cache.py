@@ -47,36 +47,46 @@ class SmokeCacheTest(unittest.TestCase):
         self.assertIsNone(cache.get(key))
 
     def test_atk_runs_only_misses_and_keeps_native_evidence(self):
-        suite = dict(platform="A2", op="probe", group="probe", count=3)
+        suite = dict(platform="A2", op="probe", group="probe", count=4)
         standard = {"acc": {atk.STANDARD: {}}}
-        cases = [dict(id=i, name=f"case-{i}", default_seed=seed, standard=standard) for i, seed in enumerate([1, 2, None])]
+        cases = [dict(id=i, name=f"case-{i}", default_seed=seed, standard=standard)
+                 for i, seed in enumerate([0, 2, None])]
+        cases.append(dict(id=3, name="case-3", standard=standard))
         runs = []
 
         def execute(command, **kwargs):
             pending = json.loads(Path(command[command.index("-c") + 1]).read_bytes())
-            runs.append([c["id"] for c in pending])
+            runs.append({c["id"]: c["default_seed"] for c in pending})
             folder = Path(command[command.index("-o") + 1])
             report = folder / "atk_output/run/report"
             report.mkdir(parents=True)
             for role in ("dut", "low", "high"):
                 (folder / ("events." + role)).write_text("\n".join(
                     json.dumps([c["id"], c["name"], [[[1], "bf16"]]]) for c in pending))
-            rows = [{"用例json信息": c, "cpu_cpu_golden_精度通过": True, "精度详情": {"outputs": [
-                     {"filename": "output_0.pt", "result": True, "new_benchmark_indicate": {"ratio": 1}}]}}
-                    for c in pending]
+            rows = []
+            for c in pending:
+                passed = not (len(runs) == 1 and c["id"] == 3)
+                rows.append({"用例json信息": c, "cpu_cpu_golden_精度通过": passed, "精度详情": {"outputs": [
+                    {"filename": "output_0.pt", "result": passed, "new_benchmark_indicate": {"ratio": 1}}]}})
             (report / "native.json").write_text(json.dumps(rows))
             return subprocess.CompletedProcess(command, 0)
 
         with patch.object(atk.subprocess, "run", side_effect=execute):
-            for attempt in (1, 2):
-                folder = self.root / str(attempt)
-                folder.mkdir()
-                if attempt == 2:
-                    cases[1]["default_seed"] = 99
-                atk.run_suite(suite, cases, folder, 0)
-        self.assertEqual(runs, [[0, 1, 2], [1, 2]])
-        reused = json.loads((self.root / "2/probe/cache/report/reused.json").read_bytes())
-        self.assertEqual([r["id"] for r in reused], [0])
+            with self.assertRaisesRegex(ValueError, "0 missing, 1 failed"):
+                atk.run_suite(suite, cases, self.root, 0)
+            retry = self.root / "retry"
+            retry.mkdir()
+            cases[1]["default_seed"] = 99
+            atk.run_suite(suite, cases, retry, 0)
+            with patch.dict(os.environ, CI_SMOKE_CACHE_DIR=""):
+                atk.run_suite(dict(suite, group="moved", platform="A5"), cases[::-1], self.root, 0)
+        first, second, uncached = runs
+        self.assertEqual((first[0], first[1]), (0, 2))
+        self.assertTrue(all(0 < first[i] < 2**31 for i in (2, 3)))
+        self.assertEqual(second, {1: 99, 3: first[3]})
+        self.assertEqual(uncached, {**first, 1: 99})
+        reused = json.loads((retry / "probe/cache/report/reused.json").read_bytes())
+        self.assertEqual([r["id"] for r in reused], [0, 2])
         self.assertTrue(reused[0]["evidence"]["row"]["cpu_cpu_golden_精度通过"])
 
     def test_same_case_in_one_platform_file_runs_in_both_modes(self):
