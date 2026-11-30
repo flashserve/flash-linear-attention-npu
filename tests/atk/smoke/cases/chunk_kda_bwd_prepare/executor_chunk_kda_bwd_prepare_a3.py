@@ -10,6 +10,7 @@ handoff as specified by docs/design_a3.md.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -247,8 +248,12 @@ class FunctionApi(BaseApi):
         self._inputs = None
 
     def __call__(self, input_data: InputDataset, with_output: bool = False):
-        profiles = case_profiles(self.task_result, Path(__file__).with_name("chunk_kda_bwd_prepare_a3_10000.json"), PROFILES)
-        spec = _case_spec(input_data, profiles)
+        config = self.task_result.case_config
+        if config.api_type == "fla_smoke":
+            spec = json.loads(config.get_input_data_config(name="case_spec").range_values)
+        else:
+            profiles = case_profiles(self.task_result, Path(__file__).with_name("chunk_kda_bwd_prepare_a3_10000.json"), PROFILES)
+            spec = _case_spec(input_data, profiles)
         if self.device in {"npu", "pyaclnn"}:
             # Repeated performance/DC calls keep the same reviewed values;
             # prepare tensors once so profiling contains only the DUT launch.

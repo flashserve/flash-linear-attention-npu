@@ -225,16 +225,24 @@ else:
 
         def __call__(self, input_data, with_output=False):
             torch.set_num_threads(1)
-            profiles = case_profiles(self.task_result, Path(__file__).with_name("chunk_kda_bwd_finalize_10000.json"), ALL_PROFILES)
-            spec = profiles[int(input_data.kwargs["case_id"])]
-            seed = spec['seed'] + 10000 * int(os.getenv('KDA_SEED_ROUND', '0'))
+            config = self.task_result.case_config
+            smoke = config.api_type == "fla_smoke"
+            if smoke:
+                spec = json.loads(config.get_input_data_config(name="case_spec").range_values)
+                seed = spec["seed"]
+            else:
+                profiles = case_profiles(self.task_result, Path(__file__).with_name("chunk_kda_bwd_finalize_10000.json"), ALL_PROFILES)
+                spec = profiles[int(input_data.kwargs["case_id"])]
+                seed = spec['seed'] + 10000 * int(os.getenv('KDA_SEED_ROUND', '0'))
             data, cu, chunks = build_inputs(spec, seed)
             high = bool(self.task_result.is_benchmark_task)
             print(f"FINALIZE_ROLE case={spec['case_id']} seed={seed} backend={self.device} "
                   f"golden={high} expected_key={spec['expected_tiling_key']} "
                   f"beta={spec['beta_dtype']} layout={spec['output_layout']}", flush=True)
             if self.device in ('npu', 'pyaclnn'):
-                output = run_npu(data, spec, cu, chunks, input_data.kwargs['marker'].device)
+                device = input_data.kwargs['marker'].device
+                execute = finalize_device if smoke else run_npu
+                output = execute(data, spec, cu, chunks, device)
             else:
                 output = reference(data, spec, chunks, high)
             for name, tensor in zip(NAMES, output):
