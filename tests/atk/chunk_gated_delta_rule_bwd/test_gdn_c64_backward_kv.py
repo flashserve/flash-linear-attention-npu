@@ -1,0 +1,88 @@
+"""DAV_2201 BF16 C64 backward dimension regression."""
+import importlib.util
+import os
+from pathlib import Path
+import sys
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+
+def load_reference():
+    path = Path(__file__).resolve().parents[1] / "chunk_gated_delta_rule_fwd" / "gdn_reference.py"
+    spec = importlib.util.spec_from_file_location("gdn_c64_backward_reference", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="set GDN_TEST_DEVICE for NPU execution")
+@pytest.mark.parametrize(
+    ("dim", "layout", "boundaries", "has_state"),
+    (
+        (64, "BSND", None, True),
+        (32, "BSND", None, True),
+        (60, "TND", (0, 15, 80, 131), True),
+        (100, "BNSD", None, True),
+        (128, "BSND", None, True),
+        (64, "BSND", None, False),
+    ),
+)
+def test_backward_c64_bf16_kv(dim, layout, boundaries, has_state):
+    import torch_npu
+    from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_bwd
+
+    device = torch.device(os.environ["GDN_TEST_DEVICE"])
+    if not torch.npu.get_device_name(device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93")):
+        pytest.skip("DAV_2201 is required")
+
+    ref = load_reference()
+    batch, tokens, hk, hv = 1 if boundaries else 2, 131, 2, 4
+    scale = dim ** -0.5
+    case = ref.GdnCase(batch, hk, hv, tokens, dim, dim, 64, scale,
+                       "state_initial_final" if has_state else "state_zero_final", boundaries)
+    rng = torch.Generator().manual_seed(42)
+    q = F.normalize(torch.randn(batch, hk, tokens, dim, generator=rng), dim=-1).bfloat16()
+    k = F.normalize(torch.randn(q.shape, generator=rng), dim=-1).bfloat16()
+    v = torch.randn(batch, hv, tokens, dim, generator=rng).bfloat16()
+    g = F.logsigmoid(torch.rand(batch, tokens, hv, generator=rng))
+    beta = torch.rand(g.shape, generator=rng).sigmoid()
+    do = torch.randn(batch, tokens, hv, dim, generator=rng).bfloat16()
+    state_shape = (case.sequence_count, hv, dim, dim)
+    h0 = (0.05 * torch.randn(state_shape, generator=rng)).bfloat16() if has_state else None
+    dht = torch.randn(state_shape, generator=rng).bfloat16() if has_state else None
+
+    cumsum, a = ref._compute_cumsum_and_a(k, g, beta, case)
+    public_inputs = (q, k, v, beta, g) + ((h0,) if has_state else ())
+    leaves = tuple(x.double().requires_grad_() for x in public_inputs)
+    qr, kr, vr, br, gr, *hr = leaves
+    o_ref, ht_ref = ref._compute_recurrent_outputs(qr, kr, vr, gr, br, hr[0] if hr else None, case)
+    loss = (o_ref.transpose(1, 2) * do.double()).sum()
+    if has_state:
+        loss = loss + (ht_ref * dht.double()).sum()
+    expected = torch.autograd.grad(loss, leaves)
+
+    qkv = (q, k, v)
+    if layout != "BNSD":
+        qkv = tuple(x.transpose(1, 2).contiguous() for x in qkv)
+        expected = (*[x.transpose(1, 2).contiguous() for x in expected[:3]], *expected[3:])
+    actual = npu_chunk_gated_delta_rule_bwd(
+        *(x.to(device) for x in qkv), cumsum.float().to(device), beta.to(device),
+        a.bfloat16().to(device), do.to(device), scale, layout=layout,
+        cu_seqlens=boundaries, chunk_indices=ref.canonical_chunk_indices(boundaries, 64),
+        initial_state=h0.to(device) if h0 is not None else None,
+        dht=dht.to(device) if dht is not None else None,
+    )
+
+    for name, result, target, tensor, tolerance in zip(
+        ("dq", "dk", "dv", "dbeta", "dg", "dh0"), actual, expected,
+        public_inputs, (0.008, 0.008, 0.008, 0.02, 0.02, 0.008),
+    ):
+        assert result.dtype == tensor.dtype
+        assert result.shape == target.shape
+        error = (result.cpu().double() - target).square().mean().sqrt()
+        scale_ref = target.square().mean().sqrt() + 1e-8
+        assert error / scale_ref < tolerance, f"{name}: relative RMSE {error / scale_ref:.6g}"
+    assert all(tensor is None for tensor in actual[len(expected):])

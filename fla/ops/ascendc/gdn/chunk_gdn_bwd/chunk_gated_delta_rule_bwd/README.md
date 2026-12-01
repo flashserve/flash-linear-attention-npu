@@ -130,6 +130,10 @@ executor cache 的隔离方式见[设计说明](../chunk_gated_delta_rule_bwd_fi
   独立调用 [Finalize](../chunk_gated_delta_rule_bwd_finalize/docs/api.md) 时，g/beta 必须同为 BF16 或同为 FP32。
   dq/dk/dv 分别跟随 q/k/v；dG/dBeta 分别转回原始 g/beta dtype，混合输入时两路标量梯度的 dtype 也可不同。
 - 支持 `K=128`、`V=128`、`chunkSize=64`。
+- DAV_2201 的 Python 稳定入口支持基础 BF16 C64 前向缓存对应的 `K=V=32/60/64/100`。
+  入口将 Q/K/V、dO、可选初始状态与 dht 的特征轴补零到 128，使用原来的逻辑 scale。
+  BF16 `A=[B,Hv,T,64]`、累计 gate 和序列元数据直接传给反向，dq/dk/dv/dh0 裁回逻辑尺寸。
+  小尺寸组合当前使用 K-first 和已处理的 g/beta，直接 ACLNN 调用使用物理 K/V。
 - 支持 `Hv/Hk` 为 1～16 的整数，覆盖 MHA 和 GVA。
 - 支持固定长度和变长序列；变长模式要求物理 `B=1`。
 - 支持 `BNSD`、`BSND`、`NTD` 和 `TND` 四种四维公开布局。

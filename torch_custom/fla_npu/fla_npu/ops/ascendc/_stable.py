@@ -2005,6 +2005,9 @@ def npu_chunk_gated_delta_rule_bwd(
         dt_bias=None, layout="BNSD"):
     """The composite GDN backward, in one aclnn call.
 
+    On DAV_2201, basic BF16 C64 calls with K=V=32/60/64/100 use a
+    zero-extended feature axis. The forward A cache remains [B,Hv,T,64].
+
     Returns `(dq, dk, dv, d_beta, d_g, dh0, d_a_log, d_dt_bias)`; the last two
     are reserved slots the operator does not fill yet and come back as None,
     exactly like the reference.  `return_intermediate_states` is accepted for
@@ -2023,7 +2026,35 @@ def npu_chunk_gated_delta_rule_bwd(
     cu_seqlens, chunk_indices = _normalize_chunk_metadata(cu_seqlens, chunk_indices)
     if cu_seqlens and not chunk_indices:
         chunk_indices = _canonical_chunk_indices(cu_seqlens, chunk_size)
-    return _op("npu_chunk_gated_delta_rule_bwd")(
+    logical_dim = k.shape[-1] if getattr(k, "ndim", 0) == 4 else 0
+    aligned = False
+    if (
+        logical_dim in (32, 60, 64, 100) and chunk_size == 64
+        and q.ndim == v.ndim == d_o.ndim == 4
+        and layout in ("BSND", "BNSD", "TND", "NTD")
+        and q.device.type == "npu"
+        and not (use_qk_l2norm_in_kernel or use_beta_sigmoid_in_kernel or state_v_first)
+    ):
+        torch = _modules()[0]
+        aligned = (
+            q.dtype == k.dtype == v.dtype == d_o.dtype == A.dtype == torch.bfloat16
+            and str(torch.npu.get_device_name(q.device)).startswith(
+                ("Ascend910B", "Ascend910C", "Ascend910_93"))
+        )
+    if aligned:
+        if (q.shape != k.shape or v.shape[-1] != logical_dim or d_o.shape[-1] != logical_dim
+                or any(x is not None and x.shape[-2:] != (logical_dim, logical_dim)
+                       for x in (initial_state, dht))):
+            raise RuntimeError("GDN backward requires matching Q/K/V widths, d_o width and state axes")
+        # Keep A and the gate cache on their original token axes. Zero feature
+        # tails contribute neither to the Cube reductions nor to gate gradients.
+        pad = 128 - logical_dim
+        q, k, v, d_o = (torch.nn.functional.pad(x, (0, pad)) for x in (q, k, v, d_o))
+        if initial_state is not None:
+            initial_state = torch.nn.functional.pad(initial_state, (0, pad, 0, pad))
+        if dht is not None:
+            dht = torch.nn.functional.pad(dht, (0, pad, 0, pad))
+    outputs = _op("npu_chunk_gated_delta_rule_bwd")(
         q, k, v, g, beta, A, d_o, initial_state, dht, q_rstd, k_rstd,
         beta_raw, a_log, dt_bias,
         _host_ints(cu_seqlens), _host_ints(chunk_indices),
@@ -2032,6 +2063,17 @@ def npu_chunk_gated_delta_rule_bwd(
         bool(use_qk_l2norm_in_kernel), bool(use_beta_sigmoid_in_kernel),
         bool(state_v_first),
         _current_stream_ptr(),
+    )
+    if not aligned:
+        return outputs
+    dq, dk, dv, d_beta, d_g, dh0, d_a_log, d_dt_bias = outputs
+    if dh0 is not None:
+        dh0 = dh0[..., :logical_dim, :logical_dim].contiguous()
+    return (
+        dq[..., :logical_dim].contiguous(),
+        dk[..., :logical_dim].contiguous(),
+        dv[..., :logical_dim].contiguous(),
+        d_beta, d_g, dh0, d_a_log, d_dt_bias,
     )
 
 
