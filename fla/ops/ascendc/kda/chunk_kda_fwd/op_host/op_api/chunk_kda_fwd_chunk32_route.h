@@ -446,7 +446,9 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
                 const aclTensor *dense = packed4 == nullptr ? nullptr : Transpose(packed4, {1, 0, 2, 3}, executor);
                 const aclTensor *copied = dense == nullptr ? nullptr : l0op::ViewCopy(dense, publicOutputs[i], executor);
                 if (!(copied != nullptr)) {
-                    OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: score packed-to-dense copy failed", __func__);
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, i == 0 ? "Aqk" : "Akk",
+                        "score packed-to-dense copy failed: copied is nullptr, expected a valid tensor");
                     ret = ACLNN_ERR_INNER_NULLPTR;
                     break;
                 }
