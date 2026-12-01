@@ -1,0 +1,45 @@
+name: NPU runner availability
+on: workflow_dispatch
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: probe-${{ matrix.platform }}
+    if: github.ref_protected && github.ref_type == 'branch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: a2
+            hardware_label: arm64
+            pool_label: flash-linear-attention-npu
+          - platform: a5
+            hardware_label: ascend950
+            pool_label: flash-linear-attention-npu-a5
+    runs-on: [self-hosted, linux, npu, fla-ci-preferred, "${{ matrix.hardware_label }}", "${{ matrix.pool_label }}"]
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: ci-runner-probe
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Check preferred NPU availability
+        env:
+          CI_FULL_RESOURCE_RUNNER_IPS: ${{ vars.CI_FULL_RESOURCE_RUNNER_IPS }}
+        run: |
+          read -ra allowed <<< "$CI_FULL_RESOURCE_RUNNER_IPS"
+          read -ra addresses <<< "$(hostname -I)"
+          for ip in "${addresses[@]}"; do
+            for target in "${allowed[@]}"; do
+              if [[ "$ip" == "$target" ]]; then
+                cards="$(bash ci-runner-probe/ci/detect_npu.sh --healthy)"
+                if [[ -n "$cards" ]]; then exit 0; fi
+                echo "::warning::Preferred runner has no healthy NPUs"
+                exit 1
+              fi
+            done
+          done
+          echo "::warning::Preferred runner did not match the configured IP list"
+          exit 1

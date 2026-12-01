@@ -850,6 +850,10 @@ if standard not in ACCURACY_REGISTRY:
 PY
     local -a ops pids=()
     local count="${CI_ATK_DEVICE_COUNT:-1}" device pid status=0
+    if [[ ! "$count" =~ ^[1-9][0-9]*$ ]]; then
+        echo "[CI][ERROR] CI_ATK_DEVICE_COUNT must be a positive integer, got '$count'." >&2
+        return 1
+    fi
     mapfile -t ops <<< "$CI_ATK_SMOKE_OPS"
     # Single-device callers may explicitly choose a logical device.
     if (( count == 1 )); then

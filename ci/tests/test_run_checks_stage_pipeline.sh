@@ -344,6 +344,9 @@ multi_log="$test_root/atk-multi/commands.log"
 for pair in 'op_a --device 0' 'op_b --device 1' 'op_c --device 0'; do
     [[ "$(grep -Fc "tests/atk/smoke/run.py run --platform A5 --op $pair " "$multi_log")" == 1 ]]
 done
+CI_ACCURACY_PLATFORM=a5 CI_ATK_DEVICE_COUNT=0 CI_ATK_SMOKE_OPS=op_a \
+    run_case atk-invalid-count all false 1 failure success,success,success,success,failure true
+grep -Fq 'CI_ATK_DEVICE_COUNT must be a positive integer' "$test_root/atk-invalid-count/output.log"
 
 # Runtime smoke without an operator match must still run the models and propagate a failed case.
 CI_ACCURACY_PLATFORM=a2 CI_MODEL_DATE=2026-11-27 \

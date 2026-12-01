@@ -9,7 +9,12 @@ if ! command -v npu-smi >/dev/null 2>&1; then
     exit 1
 fi
 
-raw="$(npu-smi info 2>/dev/null || true)"
+if ! raw="$(npu-smi info 2>/dev/null)"; then
+    if [[ "$mode" == --healthy ]]; then
+        echo "Cannot determine healthy NPUs: npu-smi info failed" >&2
+        exit 1
+    fi
+fi
 if [[ -z "$raw" ]]; then
     echo "npu-smi returned no data" >&2
     exit 1
