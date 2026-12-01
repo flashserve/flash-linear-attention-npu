@@ -79,6 +79,7 @@ extern "C" __global__ __aicore__ void mega_recurrent_kda(GM_ADDR x, GM_ADDR qkv,
     params.rows = tilingData.tokens;
     params.hidden = tilingData.hidden;
     params.heads = tilingData.heads;
+    params.stagedRows = tilingData.stagedRows;
     params.decayRing = AscendC::GetUserWorkspace(workspace);
     auto &recurrence = params.recurrence;
     recurrence.convW = convW;

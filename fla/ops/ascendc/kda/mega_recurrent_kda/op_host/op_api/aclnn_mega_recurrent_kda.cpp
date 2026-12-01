@@ -212,7 +212,9 @@ aclnnStatus BuildDevicePlan(const aclTensor *hidden, const aclTensor *ids, const
                      geometry[state::ReplayCapacity]};
     try {
         const bool crosses = !packed && tokens > 64 && 64 % seq != 0;
-        auto bytes = kda::workspaceFor(shape, crosses, 3).bytes;
+        // A packed input cannot know its request lengths on the host, so it keeps the
+        // larger of both layouts. BSH knows the sequence length before launch.
+        auto bytes = kda::workspaceFor(shape, crosses, 3, packed ? 0 : seq).bytes;
         if (packed && tokens > 64) {
             bytes = std::max(bytes, kda::workspaceFor(shape, true, 3).bytes);
         }

@@ -1,4 +1,5 @@
 #pragma once
+#include "../mega_recurrent_kda_tiling_data.h"
 #include "short_decay_projection.h"
 #include "mx_qkv.h"
 #include "catlass/arch/cross_core_sync.hpp"
@@ -41,6 +42,8 @@ struct MegaParams {
     GM_ADDR betaWeight;
     GM_ADDR decayRing;
     uint32_t rows, heads, hidden;
+    // Rows per request-aligned staged frame reserved by the host (0 keeps 64 rows).
+    uint32_t stagedRows = 0;
     RecurrenceArgs recurrence{};
 };
 
@@ -829,18 +832,11 @@ private:
     {
         const uint64_t width = uint64_t(p.heads) * kHeadDim;
         const uint64_t betaStride = (uint64_t(p.heads) + 15) / 16 * 16;
-        // A complete frame reuses Q for its gated result after each sequence/head reads Q.
-        // Include BF16 decay-A, the five projection planes, and the padded beta columns.
-        const uint64_t bytes = 32768 + uint64_t(p.heads) * 98304;
-        const uint64_t planeColumns = 5 * width + betaStride;
-        const uint32_t workspaceRows = SpansTile ? bytes / (2 * (128 + planeColumns)) / 16 * 16 :
-                                                  T01FrameCapacity(p.heads);
-        uint32_t capacity = workspaceRows;
-        bool borrowOutput = false, compact = false;
         const auto &a = p.recurrence;
         Recurrence rec;
+        uint32_t longest = 0;
         if constexpr (SpansTile) {
-            uint32_t longest = a.sequence;
+            longest = a.sequence;
             if (a.plan) {
                 longest = reinterpret_cast<__gm__ const int32_t *>(a.plan)[1];
             } else if (!a.sequence) {
@@ -849,6 +845,26 @@ private:
                     longest = length > longest ? length : longest;
                 }
             }
+        }
+        // A complete frame reuses Q for its gated result after each sequence/head reads Q.
+        // Include BF16 decay-A, the five projection planes, and the padded beta columns.
+        // The host reserved extra workspace for a crossing input whose requests all fit
+        // one recurrence slice; its frame capacity arrives in stagedRows, so one frame
+        // spans every straddling request and crosses a legacy 64-row boundary without a
+        // state handoff. stagedRows == 0 keeps the 64-row carry layout.
+        const uint64_t bytes = 32768 + uint64_t(p.heads) * 98304;
+        const uint64_t planeColumns = 5 * width + betaStride;
+        uint32_t workspaceRows = static_cast<uint32_t>(SpansTile ?
+                                                           bytes / (2 * (128 + planeColumns)) / 16 * 16 :
+                                                           T01FrameCapacity(p.heads));
+        if constexpr (!MxQkv) {
+            if (SpansTile && longest && longest <= kShortRequestRows && p.stagedRows) {
+                workspaceRows = p.stagedRows;
+            }
+        }
+        uint32_t capacity = workspaceRows;
+        bool borrowOutput = false, compact = false;
+        if constexpr (SpansTile) {
             if constexpr (MxQkv) {
                 // QKV lives outside this frame. Use three planes for gated, decay and gate.
                 const uint32_t packedRows = bytes / (2 * (128 + 3 * width + betaStride)) / 16 * 16;

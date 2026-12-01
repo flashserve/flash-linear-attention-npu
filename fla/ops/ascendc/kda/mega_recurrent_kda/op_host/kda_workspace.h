@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <type_traits>
 #include <unordered_set>
+#include "../op_kernel/mega_recurrent_kda_tiling_data.h"
 
 namespace kda {
 enum class TemplateId {
@@ -37,7 +38,42 @@ inline uint64_t checkedProduct(uint64_t a, uint64_t b)
     return a * b;
 }
 
-inline Workspace workspaceFor(const Shape &s, bool crosses, uint32_t projectionSlots)
+// Rows of one request-aligned staged projection frame.
+inline uint64_t stagedProjectionRows(uint64_t tokens)
+{
+    return tokens < 256 ? (tokens + 15) / 16 * 16 : 256;
+}
+
+// Projection budget of the non-crossing template. It is already sized for the
+// widest staged frame that template can launch.
+inline uint64_t stagedProjectionBytes(uint32_t heads, uint64_t tokens)
+{
+    const uint64_t rows = stagedProjectionRows(tokens);
+    const uint64_t beta = (uint64_t(heads) + 15) / 16 * 16;
+    const uint64_t decay = (tokens > 128 && tokens <= 256) ? rows * 256 : 32768;
+    uint64_t dynamic = checkedProduct(rows * 2, checkedProduct(6 * uint64_t(heads), 128) + beta);
+    if (dynamic > UINT64_MAX - decay) {
+        throw std::overflow_error("projection workspace size");
+    }
+    return decay + dynamic;
+}
+
+// Bytes of one row in a staged projection frame: the shared decay-A slice, the
+// five projection planes (Q/K/V/decay/gate) and the padded beta column.
+inline uint64_t stagedFrameRowBytes(uint32_t heads)
+{
+    const uint64_t beta = (uint64_t(heads) + 15) / 16 * 16;
+    return 2 * (uint64_t(128) + uint64_t(heads) * 128 * 5 + beta);
+}
+
+// Rows a staged frame may hold for the given user workspace.
+inline uint32_t stagedFrameRows(uint32_t heads, uint64_t workspaceBytes)
+{
+    const uint64_t rows = workspaceBytes / stagedFrameRowBytes(heads) / 16 * 16;
+    return static_cast<uint32_t>(rows > 256 ? 256 : rows);
+}
+
+inline Workspace workspaceFor(const Shape &s, bool crosses, uint32_t projectionSlots, int64_t longestRequest = 0)
 {
     // BF16 decay-A and gated each have two slots of 64 rows. All offsets are
     // multiples of 512.
@@ -49,18 +85,29 @@ inline Workspace workspaceFor(const Shape &s, bool crosses, uint32_t projectionS
     }
     uint64_t carryOffset = decayBytes + checkedProduct(s.heads, decayBytes);
     uint64_t bytes = decayBytes + variableBytes;
+    if (crosses) {
+        // Short requests that straddle a 64-row boundary take one request-aligned
+        // staged frame per group of requests. Reserve exactly the frame rows the
+        // non-crossing template would use so the frame spans the boundary without
+        // a state handoff; the tiling publishes this capacity as
+        // MegaRecurrentKdaTilingData::stagedRows.
+        const int64_t longest = longestRequest > 0 ? longestRequest : s.sequence;
+        if (longest > 0 && longest <= static_cast<int64_t>(kda::kShortRequestRows)) {
+            const uint64_t frameRows = stagedProjectionRows(static_cast<uint64_t>(s.tokens));
+            const uint64_t staged =
+                checkedProduct(frameRows, stagedFrameRowBytes(static_cast<uint32_t>(s.heads)));
+            if (staged > bytes) {
+                bytes = staged;
+            }
+        }
+    }
     if (projectionSlots > 3) {
         throw std::invalid_argument("invalid projection buffer count");
     }
     if (projectionSlots == 3 && !crosses) {
-        const uint64_t rows = s.tokens < 256 ? (uint64_t(s.tokens) + 15) / 16 * 16 : 256;
-        const uint64_t betaStride = (uint64_t(s.heads) + 15) / 16 * 16;
-        uint64_t dynamic = checkedProduct(rows * 2, 6 * uint64_t(s.heads) * 128 + betaStride);
+        const uint64_t rows = stagedProjectionRows(static_cast<uint64_t>(s.tokens));
         const uint64_t decayBudget = (s.tokens > 128 && s.tokens <= 256) ? rows * 256 : 32768;
-        if (dynamic > UINT64_MAX - decayBudget) {
-            throw std::overflow_error("projection workspace size");
-        }
-        bytes = decayBudget + dynamic;
+        bytes = stagedProjectionBytes(static_cast<uint32_t>(s.heads), static_cast<uint64_t>(s.tokens));
         carryOffset = decayBudget + checkedProduct(rows * 2, checkedProduct(s.heads, 128));
     } else if (projectionSlots && !crosses) {
         // 64 rows of Q/K/V, decay, gate and one BF16 beta per head.
@@ -109,6 +156,7 @@ Workspace makeTiling(const Shape &s, const PrefixInt *prefix, const int32_t *ind
         return unused;
     };
     bool crosses = false;
+    int64_t longest = 0;
     int64_t start = 0;
     for (int64_t b = 0; b < s.batch; ++b) {
         int64_t end = prefix ? static_cast<int64_t>(prefix[b + 1]) : start + s.sequence;
@@ -120,9 +168,10 @@ Workspace makeTiling(const Shape &s, const PrefixInt *prefix, const int32_t *ind
             throw std::invalid_argument("invalid state slot or accepted-token count");
         }
         crosses |= start / 64 != (end - 1) / 64;
+        longest = end - start > longest ? end - start : longest;
         start = end;
     }
-    return workspaceFor(s, crosses, projectionSlots);
+    return workspaceFor(s, crosses, projectionSlots, longest);
 }
 
 // The size-query caller can print without allocating device memory.

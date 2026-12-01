@@ -208,6 +208,11 @@ ge::graphStatus SetDeviceTiling(gert::TilingContext *ctx, const MegaRecurrentKda
         if (data.tokens <= 64) {
             data.crosses = 0;
         }
+        // Publish the staged-frame capacity the reserved workspace supports. Crossing
+        // short requests then keep one frame across a legacy 64-row boundary instead
+        // of handing state over every 64 rows.
+        data.stagedRows = kda::stagedFrameRows(static_cast<uint32_t>(common.heads),
+                                               static_cast<uint64_t>(geometryData[geometry::WorkspaceBytes]));
         const uint64_t key = data.crosses == 2 ? 4 : (data.crosses ? 2 : (longSequenceBatch ? 3 : 1));
         return PublishTiling(ctx, data, geometryData[geometry::WorkspaceBytes], systemBytes, cores, key);
     }
