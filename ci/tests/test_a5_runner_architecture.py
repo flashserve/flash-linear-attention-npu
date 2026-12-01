@@ -1,6 +1,7 @@
 """Keep one A5 gate schedulable on either native Linux CPU architecture."""
 
 import json
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -15,11 +16,15 @@ class A5RunnerArchitectureTest(unittest.TestCase):
     def setUpClass(cls):
         workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
         cls.job = workflow["jobs"]["ascend-npu"]
+        cls.routing = workflow["jobs"]["route-runners"]
+        probe = yaml.safe_load((ROOT / ".github/workflows/npu-runner-probe.yml").read_text(encoding="utf-8"))
+        cls.probe = probe["jobs"]["probe"]
         cls.slots = cls.job["strategy"]["matrix"]["include"]
         cls.platforms = {slot["platform"]: slot for slot in cls.slots}
 
     def labels(self, platform):
-        return {label.casefold() for label in json.loads(self.platforms[platform]["runner_labels"])}
+        slot = self.platforms[platform]
+        return {"self-hosted", "linux", "npu", slot["hardware_label"], slot["pool_label"]}
 
     def matches(self, platform, runner_labels):
         # GitHub requires every runs-on label; label matching ignores case.
@@ -28,7 +33,42 @@ class A5RunnerArchitectureTest(unittest.TestCase):
     def test_matrix_keeps_exactly_one_a2_and_one_a5_slot(self):
         self.assertEqual(len(self.slots), 2)
         self.assertEqual(set(self.platforms), {"a2", "a5"})
-        self.assertEqual(self.job["runs-on"], "${{ fromJSON(matrix.runner_labels) }}")
+        self.assertEqual(self.job["runs-on"], ["self-hosted", "linux", "${{ matrix.hardware_label }}",
+                         "${{ matrix.pool_label }}", "${{ needs.route-runners.outputs[matrix.platform] || 'npu' }}"])
+        self.assertIn("route-runners", self.job["needs"])
+        self.assertIn("fla-ci-preferred", self.probe["runs-on"])
+        self.assertEqual(self.probe["steps"][-1]["env"]["CI_NPU_LOCK_DIR"], self.job["env"]["CI_NPU_LOCK_DIR"])
+        for probe_slot in self.probe["strategy"]["matrix"]["include"]:
+            for field in ("pool_label", "hardware_label"):
+                self.assertEqual(probe_slot[field], self.platforms[probe_slot["platform"]][field])
+
+    def test_route_uses_each_platform_probe_and_bounds_wait_for_busy_or_offline_hosts(self):
+        route = next(step for step in self.routing["steps"] if step.get("id") == "route")
+        harness = """
+            const results = {};
+            const jobs = JSON.parse(process.argv[1]);
+            const github = {rest:{actions:{listJobsForWorkflowRun: async () => ({data:{jobs}})}}};
+            const context = {repo: {}};
+            const core = {info() {}, warning() {}, setOutput(k,v) {results[k]=v}};
+            let now = 0;
+            Date.now = () => now;
+            const setTimeout = (cb, ms) => {now += ms; if (now > 120000) throw Error('Unbounded poll'); cb()};
+        """
+        for states, expected in [
+            (("success", "success"), ("fla-ci-preferred", "fla-ci-preferred")),
+            (("failure", "success"), ("fla-ci-standby", "fla-ci-preferred")),
+            (("queued", "success"), ("npu", "fla-ci-preferred")),
+            (("queued", "queued"), ("npu", "npu")),
+            (("skipped", "cancelled"), ("npu", "npu")),
+        ]:
+            jobs = [{"name": "probe-" + p, "status": "queued" if s == "queued" else "completed",
+                     "conclusion": s, "steps": [{"name": self.probe["steps"][-1]["name"], "conclusion": s}]}
+                    for p, s in zip(("a2", "a5"), states)]
+            script = (harness + "(async () => {" + route["with"]["script"] +
+                      "})().then(() => {if(now > 60000) process.exit(1); console.log(JSON.stringify(results))})")
+            with self.subTest(states=states):
+                out = subprocess.check_output(["node", "-e", script, json.dumps(jobs)], text=True, timeout=5)
+                self.assertEqual(json.loads(out), dict(zip(("a2", "a5"), expected)))
 
     def test_a5_schedules_on_native_x64_and_arm64_runners(self):
         common = {"self-hosted", "Linux", "npu", "ascend950", "flash-linear-attention-npu-a5"}

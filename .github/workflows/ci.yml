@@ -414,9 +414,85 @@ jobs:
             core.setOutput('workflow_ref', workflowRef);
             core.setOutput('requested_by', requestedBy);
 
+  route-runners:
+    name: 选择 NPU runner
+    needs: prepare
+    if: needs.prepare.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    outputs:
+      a2: ${{ steps.route.outputs.a2 }}
+      a5: ${{ steps.route.outputs.a5 }}
+    steps:
+      - name: 探测首选 runner
+        id: probe
+        if: vars.CI_FULL_RESOURCE_RUNNER_IPS != ''
+        uses: actions/github-script@v8
+        with:
+          script: |
+            try {
+              const { data } = await github.rest.actions.createWorkflowDispatch({
+                ...context.repo, workflow_id: 'npu-runner-probe.yml',
+                ref: context.ref.replace('refs/heads/', ''), return_run_details: true,
+              });
+              core.setOutput('run_id', data.workflow_run_id);
+            } catch (error) {
+              core.warning('Runner probe could not start; using the platform pools: ' + error.message);
+            }
+
+      - name: 按平台选择调度标签
+        id: route
+        if: steps.probe.outputs.run_id != ''
+        uses: actions/github-script@v8
+        env:
+          PROBE_RUN_ID: ${{ steps.probe.outputs.run_id }}
+        with:
+          script: |
+            const params = { ...context.repo, run_id: Number(process.env.PROBE_RUN_ID) };
+            const routes = {};
+            const deadline = Date.now() + 60_000;
+            try {
+              do {
+                const { data } = await github.rest.actions.listJobsForWorkflowRun(params);
+                for (const platform of ['a2', 'a5']) {
+                  const job = data.jobs.find(job => job.name === 'probe-' + platform);
+                  if (job?.status !== 'completed') continue;
+                  const health = job.steps?.find(step => step.name === 'Check preferred NPU availability');
+                  if (job.conclusion === 'success' && health?.conclusion === 'success') {
+                    routes[platform] = 'fla-ci-preferred';
+                  } else {
+                    routes[platform] = health?.conclusion === 'failure' ? 'fla-ci-standby' : 'npu';
+                  }
+                }
+                if (routes.a2 && routes.a5) break;
+                await new Promise(resolve => setTimeout(resolve, 5000));
+              } while (Date.now() < deadline);
+            } catch (error) {
+              core.warning('Runner probe results unavailable: ' + error.message);
+            }
+            for (const platform of ['a2', 'a5']) {
+              const label = routes[platform] || 'npu';
+              core.info(platform + ' runner pool: ' + label);
+              core.setOutput(platform, label);
+            }
+
+      - name: 结束未领取的探测任务
+        if: always() && steps.probe.outputs.run_id != ''
+        uses: actions/github-script@v8
+        env:
+          PROBE_RUN_ID: ${{ steps.probe.outputs.run_id }}
+        with:
+          script: |
+            try {
+              await github.rest.actions.cancelWorkflowRun({ ...context.repo, run_id: Number(process.env.PROBE_RUN_ID) });
+            } catch (error) {
+              if (error.status !== 409) core.warning('Could not cancel runner probe: ' + error.message);
+            }
+
   ascend-npu:
     name: NPU CI 分项执行 (${{ matrix.name }})
-    needs: prepare
+    needs: [prepare, route-runners]
     if: needs.prepare.outputs.should_run == 'true'
     strategy:
       # A2 and A5 jointly form one aggregate gate. Once either platform fails,
@@ -426,7 +502,8 @@ jobs:
         include:
           - platform: a2
             name: A2 / ascend910b
-            runner_labels: '["self-hosted","linux","arm64","npu","flash-linear-attention-npu"]'
+            hardware_label: arm64
+            pool_label: flash-linear-attention-npu
             soc: ascend910b
             image: fla-npu-ci:9.1.0-910b
             dockerfile: ci/Dockerfile
@@ -434,12 +511,13 @@ jobs:
           - platform: a5
             name: A5 / ascend950
             # Either native x64 or ARM64 runner may execute the single A5 job.
-            runner_labels: '["self-hosted","linux","npu","ascend950","flash-linear-attention-npu-a5"]'
+            hardware_label: ascend950
+            pool_label: flash-linear-attention-npu-a5
             soc: ascend950
             image: fla-npu-ci:9.1.0-950
             dockerfile: ci/Dockerfile.ascend950
             require_preloaded_image: 'true'
-    runs-on: ${{ fromJSON(matrix.runner_labels) }}
+    runs-on: [self-hosted, linux, "${{ matrix.hardware_label }}", "${{ matrix.pool_label }}", "${{ needs.route-runners.outputs[matrix.platform] || 'npu' }}"]
     timeout-minutes: ${{ needs.prepare.outputs.ops == '' && 960 || 240 }}
     permissions:
       contents: read
@@ -448,6 +526,7 @@ jobs:
       CI_OPS: ${{ needs.prepare.outputs.ops }}
       CI_JOBS: '48'
       CI_CPACK_JOBS: '48'
+      CI_FULL_RESOURCE_RUNNER_IPS: ${{ vars.CI_FULL_RESOURCE_RUNNER_IPS }}
       CI_PROXY_SCRIPT: /home/huangjunzhe/ci/vpn-proxy.sh
       CI_STAGE: ${{ needs.prepare.outputs.ops == '' && 'all' || 'opp-package' }}
       CI_SOC: ${{ matrix.soc }}

@@ -18,19 +18,19 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 class RunCiContainerTests(unittest.TestCase):
     def run_ci(self, root, *, run_status=0, cleanup_status=0, write_id=True, interrupt=False,
                broad_tmp=False, host_arch="x86_64", image_platform="linux/amd64", image_present=True,
-               smoke=False):
+               smoke=False, allowlist="", devices=((0, "OK"),), probe=False):
         repo = root / "repo"
         (repo / "ci").mkdir(parents=True)
         shutil.copyfile(REPO_ROOT / "ci/run_ci_container.sh", repo / "ci/run_ci_container.sh")
-        (repo / "ci/detect_npu.sh").write_text(
-            'if [[ "$1" == --candidates ]]; then echo 0; else\n'
-            'echo "NPU_SELECTED_DEVICE=0 NPU_SELECTED_NAME=test '
-            'NPU_SELECTED_HEALTH=OK NPU_SELECTED_FREE=100 NPU_SOC=ascend950"\nfi\n'
-        )
+        shutil.copyfile(REPO_ROOT / "ci/detect_npu.sh", repo / "ci/detect_npu.sh")
         commands = root / "bin"
         commands.mkdir()
-        (commands / "npu-smi").write_text("#!/bin/sh\nexit 0\n")
+        (commands / "npu-smi").write_text('#!/bin/sh\nprintf "%s\\n" "$TEST_NPU_INFO"\n')
         (commands / "npu-smi").chmod(0o755)
+        (commands / "hostname").write_text("#!/bin/sh\necho '172.17.0.1 192.0.2.12'\n")
+        (commands / "hostname").chmod(0o755)
+        (commands / "nproc").write_text("#!/bin/sh\necho 256\n")
+        (commands / "nproc").chmod(0o755)
         (commands / "uname").write_text('#!/bin/sh\nprintf "%s\\n" "$TEST_HOST_ARCH"\n')
         (commands / "uname").chmod(0o755)
         (commands / "docker").write_text(
@@ -67,6 +67,12 @@ class RunCiContainerTests(unittest.TestCase):
             CI_HOST_TMPDIR=str(root / "storage/container"),
             CI_CACHE_ROOT=str(root / "storage/cache"),
             CI_NPU_LOCK_DIR=str(root / "storage/locks"),
+            CI_NPU_LOCK_WAIT_SECONDS="1",
+            CI_NPU_LOCK_RETRY_SECONDS="1",
+            CI_FULL_RESOURCE_RUNNER_IPS=allowlist,
+            CI_JOBS="48",
+            CI_CPACK_JOBS="48",
+            TEST_NPU_INFO="\n".join(f"| {card} | Ascend950PR | {health} |" for card, health in devices),
             CI_IMAGE="test-image",
             CI_CONTAINER_NAME="ci-test",
             CI_REQUIRE_PRELOADED_IMAGE="true",
@@ -96,6 +102,8 @@ class RunCiContainerTests(unittest.TestCase):
         if broad_tmp:
             env["CI_HOST_TMPDIR"] = env["TMPDIR"]
         command = ["bash", "ci/run_ci_container.sh"]
+        if probe:
+            command.append("--probe-preferred")
         if interrupt:
             process = subprocess.Popen(command, cwd=repo, env=env, start_new_session=True,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -116,8 +124,30 @@ class RunCiContainerTests(unittest.TestCase):
                 process.wait()
         else:
             result = subprocess.run(command, cwd=repo, env=env, capture_output=True, text=True, check=False)
-        calls = [json.loads(line) for line in (root / "docker.jsonl").read_text().splitlines()]
+        log = root / "docker.jsonl"
+        calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
         return result, calls, env
+
+    def test_probe_checks_and_releases_the_build_locks_without_docker(self):
+        import fcntl
+
+        for contended, allowlist, expected in (
+            (False, "192.0.2.12", 0), (True, "192.0.2.12", 1), (False, "", 1),
+        ):
+            with self.subTest(contended=contended, allowlist=allowlist), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                locks = root / "storage/locks"
+                locks.mkdir(parents=True)
+                with (locks / "fla-npu-ci-npu-4.lock").open("w") as card:
+                    if contended:
+                        fcntl.flock(card, fcntl.LOCK_EX)
+                    result, calls, _ = self.run_ci(root, probe=True, allowlist=allowlist,
+                                                   devices=((1, "OK"), (4, "OK")))
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    self.assertFalse(calls)
+                    if allowlist:
+                        self.assertTrue((locks / "fla-npu-ci-npu-1.lock").exists())
+                        self.assertEqual(subprocess.call(["flock", "-n", str(locks / "fla-npu-ci-npu-1.lock"), "true"]), 0)
 
     def test_atk_selection_is_forwarded_to_the_ci_image(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -126,6 +156,46 @@ class RunCiContainerTests(unittest.TestCase):
             job = next(call for call in calls if "--cidfile" in call)
             self.assertIn("CI_ATK_SMOKE_OPS=chunk_fwd_h\nrecurrent_kda", job)
             self.assertFalse(any("fla-atk-smoke-cp312" in arg for arg in job))
+
+    def test_only_exact_allowlist_match_gets_all_healthy_devices_and_host_cpu_count(self):
+        devices = ((0, "Warning"), (1, "OK"), (2, "Alarm"), (4, "OK"))
+        for allowlist, visible, count, jobs in (
+            ("192.0.2.99 192.0.2.12", "1,4", 2, 256),
+            ("192.0.2.123 192.0.2.1", "1", 1, 48),
+            ("", "1", 1, 48),
+        ):
+            with self.subTest(allowlist=allowlist), tempfile.TemporaryDirectory() as temporary:
+                result, calls, env = self.run_ci(Path(temporary), allowlist=allowlist, devices=devices)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                job = next(call for call in calls if "--cidfile" in call)
+                for arg in (f"ASCEND_RT_VISIBLE_DEVICES={visible}", f"CI_ATK_DEVICE_COUNT={count}",
+                            f"CI_JOBS={jobs}", f"CI_CPACK_JOBS={jobs}", "NPU_SELECTED_DEVICE=1"):
+                    self.assertIn(arg, job)
+                locks = sorted(p.name for p in Path(env["CI_NPU_LOCK_DIR"]).iterdir())
+                self.assertEqual(locks, [f"fla-npu-ci-npu-{card}.lock" for card in visible.split(",")])
+
+    def test_allowlisted_runner_with_no_healthy_device_fails_before_docker_run(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            result, calls, _ = self.run_ci(Path(temporary), allowlist="192.0.2.12",
+                                           devices=((0, "Warning"), (1, "Critical")))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("No eligible NPU", result.stderr)
+            self.assertFalse(any("--cidfile" in call for call in calls))
+
+    def test_contended_multi_card_allocation_does_not_launch_or_keep_partial_locks(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            locks = root / "storage/locks"
+            locks.mkdir(parents=True)
+            with (locks / "fla-npu-ci-npu-4.lock").open("w") as held:
+                fcntl.flock(held, fcntl.LOCK_EX)
+                result, calls, _ = self.run_ci(root, allowlist="192.0.2.12", devices=((1, "OK"), (4, "OK")))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Timed out", result.stderr)
+                self.assertFalse(any("--cidfile" in call for call in calls))
+                self.assertEqual(subprocess.call(["flock", "-n", str(locks / "fla-npu-ci-npu-1.lock"), "true"]), 0)
 
     def test_missing_storage_is_created_and_only_owned_container_is_cleaned(self):
         with tempfile.TemporaryDirectory() as temporary:
