@@ -329,7 +329,7 @@ run_case partial all false 0 success success,success,success,success,success tru
 CI_ACCURACY_PLATFORM=a5 CI_ATK_SMOKE_OPS=$'chunk_fwd_h\nrecurrent_kda' \
     run_case atk-smoke-failure all false 1 failure success,success,success,success,failure true atk-smoke
 for op in chunk_fwd_h recurrent_kda; do
-    grep -Fq "tests/atk/smoke/run.py run --platform A5 --op $op --device 0" \
+    grep -Fq "tests/atk/smoke/run.py run --platform arch35 --op $op --device 0" \
         "$test_root/atk-smoke-failure/commands.log"
 done
 

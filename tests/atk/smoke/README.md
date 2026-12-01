@@ -10,12 +10,12 @@
 {"source_root":"fla/ops/ascendc/<分类>/<算子>","platforms":{"A2":true,"A5":false}}
 ```
 
-A2 用例放在 `arch22/cases.json`，A5 用例放在 `arch35/cases.json`。`suite.json` 和命令行参数 `--platform` 使用平台名 `A2`、`A5`。文件包含一个组列表。每组的 `group` 为组名，`count` 等于 `cases` 条数，`reference` 指定本算子目录下的 `executor_*.py`。组可通过 `require_fp64_golden` 要求高精度标杆输出 FP64。平台设为 `false` 时仍可本地复测。用以下命令校验完整清单、预览变更命中范围、或在已安装 FLA 和 ATK 的对应 NPU 容器中运行指定组。
+A2 用例放在 `arch22/cases.json`，A5 用例放在 `arch35/cases.json`。命令行参数 `--platform` 使用与用例目录相同的架构名 `arch22`、`arch35`；`matrix` 输出相同的架构名。`suite.json` 按产品平台登记。文件包含一个组列表。每组的 `group` 为组名，`count` 等于 `cases` 条数，`reference` 指定本算子目录下的 `executor_*.py`。组可通过 `require_fp64_golden` 要求高精度标杆输出 FP64。平台设为 `false` 时仍可本地复测。用以下命令校验完整清单、预览变更命中范围、或在已安装 FLA 和 ATK 的对应 NPU 容器中运行指定组。
 
 ```bash
 python3 tests/atk/smoke/run.py validate
 python3 tests/atk/smoke/run.py matrix --git-range BASE MERGED_HEAD
-python3 tests/atk/smoke/run.py run --op OP --platform A5 --group GROUP --device 0
+python3 tests/atk/smoke/run.py run --op OP --platform arch35 --group GROUP --device 0
 ```
 
 修改源码、算子登记或平台用例会触发对应的平台。修改冒烟 Python 标杆或执行框架会重新选择所有已启用的算子，以覆盖跨算子依赖。选择器忽略 Markdown。

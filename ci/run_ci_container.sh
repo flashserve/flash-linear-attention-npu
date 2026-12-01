@@ -256,7 +256,12 @@ atk_smoke_ops=""
 atk_base="${CI_ATK_BASE_SHA:-${NPU_CI_BASE_SHA:-}}"
 if [[ -n "$atk_base" && "${CI_STAGE:-all}" == "all" && -z "${CI_OPS:-}" ]]; then
     platform="${CI_ACCURACY_PLATFORM:?CI accuracy platform is required for ATK selection}"
-    atk_smoke_ops="$(python3 tests/atk/smoke/run.py affected --platform "${platform^^}" \
+    case "${platform,,}" in
+        a2) atk_arch=arch22 ;;
+        a5) atk_arch=arch35 ;;
+        *) echo "[CI][ERROR] Unsupported ATK platform: $platform" >&2; exit 2 ;;
+    esac
+    atk_smoke_ops="$(python3 tests/atk/smoke/run.py affected --platform "$atk_arch" \
         --git-range "$atk_base" HEAD)"
     if [[ -n "$atk_smoke_ops" ]]; then
         echo "[CI][ATK] ${platform^^}: ${atk_smoke_ops//$'\n'/ }"

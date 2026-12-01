@@ -87,7 +87,7 @@ class RunCiContainerTests(unittest.TestCase):
             selector.parent.mkdir(parents=True)
             selector.write_text(
                 'import sys\n'
-                'assert sys.argv[1:] == ["affected", "--platform", "A5", "--git-range", "tested-base", "HEAD"]\n'
+                'assert sys.argv[1:] == ["affected", "--platform", "arch35", "--git-range", "tested-base", "HEAD"]\n'
                 'print("chunk_fwd_h")\nprint("recurrent_kda")\n'
             )
             # The protected target-branch workflow publishes the actual merge base parent here.

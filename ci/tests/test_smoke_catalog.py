@@ -1,5 +1,5 @@
 """Bootstrap the smoke framework with an empty registry, then enroll an operator."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import date
 import importlib.util
 from io import StringIO
@@ -52,10 +52,19 @@ class SmokeCatalogTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing reference"):
             self.cli("validate")
         (op / "executor_probe.py").touch()
-        self.assertEqual(json.loads(self.cli("matrix")), {"include": [{"op": "probe", "platform": "A5"}]})
+        self.assertEqual(json.loads(self.cli("matrix")), {"include": [{"op": "probe", "platform": "arch35"}]})
         self.assertEqual(self.cli("validate"), "1 cases in 1 groups across 1 platform files")
         catalog.parent.rename(op / "A5")
         self.assertEqual(self.cli("validate"), "1 cases in 1 groups across 1 platform files")
+
+    def test_cli_rejects_product_names_for_both_commands(self):
+        for command in (("affected", "--git-range", "HEAD^", "HEAD"), ("run", "--op", "probe")):
+            for platform in ("A2", "A5"):
+                with self.subTest(command=command[0], platform=platform), redirect_stderr(StringIO()) as err:
+                    with self.assertRaises(SystemExit) as exit_status:
+                        self.cli(*command, "--platform", platform)
+                    self.assertEqual(exit_status.exception.code, 2)
+                    self.assertIn("invalid choice", err.getvalue())
 
     def test_empty_and_partial_model_catalogs(self):
         with patch.object(models, "HERE", self.root):

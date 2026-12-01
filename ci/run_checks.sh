@@ -837,7 +837,12 @@ run_gdr_example_st() {
 }
 
 run_changed_atk_smoke() {
-    local op platform="${CI_ACCURACY_PLATFORM^^}"
+    local op arch
+    case "$CI_ACCURACY_PLATFORM" in
+        a2) arch=arch22 ;;
+        a5) arch=arch35 ;;
+        *) echo "[CI][ERROR] Unsupported ATK platform: $CI_ACCURACY_PLATFORM" >&2; return 2 ;;
+    esac
     python3 - <<'PY' || return 1
 from importlib.util import find_spec
 from atk.tasks.post_process import ACCURACY_REGISTRY
@@ -850,8 +855,8 @@ if standard not in ACCURACY_REGISTRY:
 PY
     local status=0
     while IFS= read -r op; do
-        echo "[CI][ATK] Running $op on $platform, device $ci_test_device"
-        python3 tests/atk/smoke/run.py run --platform "$platform" --op "$op" \
+        echo "[CI][ATK] Running $op on $arch, device $ci_test_device"
+        python3 tests/atk/smoke/run.py run --platform "$arch" --op "$op" \
             --device "$ci_test_device" --output "${CI_TMPDIR:-$TMPDIR}/atk-smoke" || status=1
     done <<< "$CI_ATK_SMOKE_OPS"
     return "$status"

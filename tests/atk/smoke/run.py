@@ -360,11 +360,11 @@ def main():
     matrix.add_argument("--git-range", nargs=2, metavar=("BASE", "HEAD"))
     affected = actions.add_parser("affected", help="List changed smoke operators for one CI platform")
     affected.add_argument("--git-range", nargs=2, metavar=("BASE", "HEAD"), required=True)
-    affected.add_argument("--platform", choices=("A2", "A5"), required=True)
+    affected.add_argument("--platform", choices=PLATFORM_ARCH.values(), required=True)
     actions.add_parser("validate", help="Check every case file without an NPU")
     run = actions.add_parser("run", help="Run the suites for one platform and operator")
     run.add_argument("--op", required=True)
-    run.add_argument("--platform", choices=("A2", "A5"), required=True)
+    run.add_argument("--platform", choices=PLATFORM_ARCH.values(), required=True)
     run.add_argument(
         "--reference",
         type=Path,
@@ -389,14 +389,14 @@ def main():
         pairs = sorted(pairs)
         if args.action == "affected":
             for op, platform in pairs:
-                if platform == args.platform:
+                if PLATFORM_ARCH[platform] == args.platform:
                     print(op)
             return
         print(
             json.dumps(
                 {
                     "include": [
-                        {"op": op, "platform": platform} for op, platform in pairs
+                        {"op": op, "platform": PLATFORM_ARCH[platform]} for op, platform in pairs
                     ]
                 },
                 separators=(",", ":"),
@@ -409,7 +409,7 @@ def main():
         selected = [
             (suite, cases)
             for entry in suites
-            if entry["platform"] == args.platform and entry["op"] == args.op
+            if PLATFORM_ARCH[entry["platform"]] == args.platform and entry["op"] == args.op
             for suite, cases in groups_for(entry)
             if not args.group or args.group == suite["group"]
         ]

@@ -34,7 +34,7 @@
 | `chunk_fwd_h` | 200 / 200 | 200 / 200 |
 | `chunk_kda_bwd_recompute` | 200 / 200 | 0 / 200 |
 
-A5 的 recompute 用例 ID 0–199 均在 `w`、`qg`、`kg` 超差。三路均执行了 200 次。已在该算子的 `suite.json` 设置 `"A5": false`，暂时排除其全部 6 组、711 条单算子用例。A2 照常调度。修复后可先用 `python3 tests/atk/smoke/run.py run --op chunk_kda_bwd_recompute --platform A5` 复测，再将 A5 设为 true 恢复 CI。
+A5 的 recompute 用例 ID 0–199 均在 `w`、`qg`、`kg` 超差。三路均执行了 200 次。已在该算子的 `suite.json` 设置 `"A5": false`，暂时排除其全部 6 组、711 条单算子用例。A2 照常调度。修复后可先用 `python3 tests/atk/smoke/run.py run --op chunk_kda_bwd_recompute --platform arch35` 复测，再将 A5 设为 true 恢复 CI。
 
 在仓库根目录重新生成这两组精度输入：
 
