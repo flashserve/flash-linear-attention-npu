@@ -448,6 +448,7 @@ jobs:
       CI_OPS: ${{ needs.prepare.outputs.ops }}
       CI_JOBS: '48'
       CI_CPACK_JOBS: '48'
+      CI_FULL_RESOURCE_RUNNER_IPS: ${{ vars.CI_FULL_RESOURCE_RUNNER_IPS }}
       CI_PROXY_SCRIPT: /home/huangjunzhe/ci/vpn-proxy.sh
       CI_STAGE: ${{ needs.prepare.outputs.ops == '' && 'all' || 'opp-package' }}
       CI_SOC: ${{ matrix.soc }}

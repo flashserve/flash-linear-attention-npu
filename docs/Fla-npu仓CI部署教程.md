@@ -244,7 +244,7 @@ bash ci/tests/test_detect_npu.sh
 bash ci/detect_npu.sh --candidates
 ```
 
-CI 会优先尝试健康且空闲的 NPU，然后尝试空闲但健康状态异常的 NPU。真正占用前还会拿 `CI_NPU_LOCK_DIR` 下的 `fla-npu-ci-npu-<id>.lock` 文件锁，拿不到锁时会继续尝试下一张卡。手工运行与 Actions 必须使用同一锁目录。
+默认单卡策略会优先尝试健康且空闲的 NPU，然后尝试空闲但健康状态异常的 NPU。真正占用前还会拿 `CI_NPU_LOCK_DIR` 下的 `fla-npu-ci-npu-<id>.lock` 文件锁，拿不到锁时会继续尝试下一张卡。手工运行与 Actions 必须使用同一锁目录。
 
 ## 第 4 步：准备 Docker 镜像
 
@@ -301,9 +301,12 @@ Stage 耗时统一保存在每台服务器的 `${CI_ROOT}/results/ci-timings/sta
 
 A2/A5 共用源码获取顺序：首次 checkout 直连，只有失败后才启用代理，等待并重试。首次步骤清空继承的 HTTP/HTTPS/ALL/Git 代理变量并设置 `NO_PROXY=*`。后续 fetch 默认同样直连；如果 checkout 或 fetch 已启用代理，则复用代理。每次必需的网络操作都可能失败，重试耗尽会给出明确连通性建议，不使用不完整源码继续验证。
 
-A2/A5 代理回退读取普通用户配置 `CI_PROXY_SCRIPT=${CI_ROOT}/vpn-proxy.sh`，调用 `proxyon`，校验变量不含 CR/LF，再通过 `GITHUB_ENV` 将代理地址与端口传递给后续步骤。管理员须提前在两台主机部署 `nelvko/clashctl` 到 `${CI_ROOT}/clashctl`，并将提供的 `vpn-proxy.sh` 适配副本放到上述位置：运行时配置和二进制路径指向该目录，日志写入 `${CI_ROOT}/tmp/mihomo.log`，权限允许 `ubuntu` 读取配置、执行二进制和写日志。脚本属于主机部署配置，不提交到仓库；workflow 不读取 `/root`、不修改 `HOME` 或全局 Git 配置。 跨步骤只保存一套小写代理名，兼容代理脚本仅设置大写变量；可选变量缺失不报错。启用代理前清除直连阶段的大小写代理别名，未设置 no_proxy 时写空值，防止遗留 NO_PROXY=* 继续绕过代理。
+A2/A5 代理回退读取普通用户配置 `CI_PROXY_SCRIPT=${CI_ROOT}/vpn-proxy.sh`，调用 `proxyon`，校验变量不含 CR/LF，再通过 `GITHUB_ENV` 将代理地址与端口传递给后续步骤。管理员须提前在两台主机部署 `nelvko/clashctl` 到 `${CI_ROOT}/clashctl`，并将提供的 `vpn-proxy.sh` 适配副本放到上述位置：运行时配置和二进制路径指向该目录，日志写入 `${CI_ROOT}/tmp/mihomo.log`，权限允许 `ubuntu` 读取配置、执行二进制和写日志。脚本属于主机部署配置，不提交到仓库；workflow 不读取 `/root`、不修改 `HOME` 或全局 Git 配置。
+ 跨步骤只保存一套小写代理名，兼容代理脚本仅设置大写变量；可选变量缺失不报错。启用代理前清除直连阶段的大小写代理别名，未设置 no_proxy 时写空值，防止遗留 NO_PROXY=* 继续绕过代理。
 
-A2/A5 workflow 固定设置 `CI_JOBS=48` 和 `CI_CPACK_JOBS=48`，全量与局部 OPP 构建均使用 `-j48`。`ci/run_checks.sh` 的默认并行度也为 48，并将该值导出为 PyTorch/Ninja 使用的 `MAX_JOBS`；CPack、CMake 和 Make 使用同一并行度设置，cmake/scripts/prepare.sh 也遵循 CMAKE_BUILD_PARALLEL_LEVEL，避免内部 prepare 阶段重新按 CPU 数放大并行度。`FLA_NPU_BUILD_ARGS` 追加 `-j48`，覆盖 wheel 打包内部再次调用 `build.sh` 时的并行度。
+A2/A5 默认使用一张 NPU，OPP、wheel、CMake 和 CPack 的构建并行度为 48。在仓库 Settings → Secrets and variables → Actions → Variables 中配置 `CI_FULL_RESOURCE_RUNNER_IPS`，用空格分隔可使用整机资源的宿主机 IP。宿主机通过 `hostname -I` 精确匹配本机地址，手工运行时可传入同名环境变量。
+
+匹配的 runner 使用 `nproc` 设置构建并行度，并在启动容器前锁定驱动报告为 `OK` 的全部物理卡。如有锁冲突，释放本轮已取得的锁后重试。没有健康卡时作业失败。容器通过 `ASCEND_RT_VISIBLE_DEVICES` 使用这些卡，独立的 ATK 算子冒烟按容器内逻辑设备号并行分配；单设备用例沿用原有设备参数。
 
 runner 使用普通 `ubuntu` 用户，workflow 全程不调用 `sudo`。[一键部署工具](https://github.com/alvazu/fla-npu-ci-deploy)负责创建基础数据目录及配置用户服务；在工具仓库中执行 `bash deploy.sh --platform a5 --ci-root "$CI_ROOT" --setup-host` 可显式启用首次主机准备，A2 将平台改为 `a2`。管理员须提前授予该用户 Docker daemon 访问权限、所列宿主机目录的读写权限及其父目录的遍历权限；手工准备时可执行以下命令，之后重新登录 `ubuntu`，使新组生效，再启动 runner 用户服务：
 
@@ -868,7 +871,7 @@ ${CI_ROOT}/tmp/npu-locks/fla-npu-ci-npu-1.lock
 如果所有候选 NPU 都被锁住，job 会输出：
 
 ```text
-[CI] All detected NPU devices are locked; retrying in 10s.
+[CI] Requested NPUs unavailable; retrying in 10s.
 ```
 
 这不是失败，表示正在等待其他 NPU CI 释放卡。如果等待超过 `CI_NPU_LOCK_WAIT_SECONDS`，job 才会失败。

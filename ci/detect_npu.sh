@@ -127,6 +127,11 @@ case "$mode" in
     --candidates)
         emit_candidates
         ;;
+    --healthy)
+        for id in "${ids[@]}"; do
+            if [[ "${health[$id]}" == OK ]]; then echo "$id"; fi
+        done
+        ;;
     --summary)
         echo "Detected NPU devices:"
         for id in "${ids[@]}"; do
@@ -135,7 +140,7 @@ case "$mode" in
         echo "Selected NPU: id=$selected name=${names[$selected]} health=${health[$selected]} free=$selected_free soc=$selected_soc"
         ;;
     *)
-        echo "Usage: $0 [--summary|--env|--env-for <id>|--candidates|--first-free|--selected|--soc]" >&2
+        echo "Usage: $0 [--summary|--env|--env-for <id>|--candidates|--healthy|--first-free|--selected|--soc]" >&2
         exit 2
         ;;
 esac

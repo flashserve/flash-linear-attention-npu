@@ -837,7 +837,7 @@ run_gdr_example_st() {
 }
 
 run_changed_atk_smoke() {
-    local op platform="${CI_ACCURACY_PLATFORM^^}"
+    local platform="${CI_ACCURACY_PLATFORM^^}"
     python3 - <<'PY' || return 1
 from importlib.util import find_spec
 from atk.tasks.post_process import ACCURACY_REGISTRY
@@ -848,12 +848,31 @@ if standard not in ACCURACY_REGISTRY and find_spec("atk.tasks.post_process.cv_fu
 if standard not in ACCURACY_REGISTRY:
     raise SystemExit(f"[CI][ATK] The CI image must register {standard}")
 PY
-    local status=0
-    while IFS= read -r op; do
-        echo "[CI][ATK] Running $op on $platform, device $ci_test_device"
-        python3 tests/atk/smoke/run.py run --platform "$platform" --op "$op" \
-            --device "$ci_test_device" --output "${CI_TMPDIR:-$TMPDIR}/atk-smoke" || status=1
-    done <<< "$CI_ATK_SMOKE_OPS"
+    local -a ops pids=()
+    local count="${CI_ATK_DEVICE_COUNT:-1}" device pid status=0
+    mapfile -t ops <<< "$CI_ATK_SMOKE_OPS"
+    # Single-device callers may explicitly choose a logical device.
+    if (( count == 1 )); then
+        run_atk_shard "$platform" "$ci_test_device" 1 "${ops[@]}"
+        return
+    fi
+    for ((device=0; device<count && device<${#ops[@]}; device++)); do
+        run_atk_shard "$platform" "$device" "$count" "${ops[@]:device}" &
+        pids+=("$!")
+    done
+    for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+    return "$status"
+}
+
+run_atk_shard() {
+    local platform="$1" device="$2" stride="$3" i status=0
+    shift 3
+    local -a ops=("$@")
+    for ((i=0; i<${#ops[@]}; i+=stride)); do
+        echo "[CI][ATK] Running ${ops[i]} on $platform, device $device"
+        python3 tests/atk/smoke/run.py run --platform "$platform" --op "${ops[i]}" \
+            --device "$device" --output "${CI_TMPDIR:-$TMPDIR}/atk-smoke" || status=1
+    done
     return "$status"
 }
 
