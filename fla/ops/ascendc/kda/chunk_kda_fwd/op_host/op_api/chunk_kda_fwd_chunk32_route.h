@@ -8,7 +8,7 @@
 // kernel 契约:[B*H,T,K] 头连续 bf16(batch 拍平进头维);K=V=128;任意 T>0
 // (尾块核内钳制);HV % H == 0;dense batch 使用单启动任务循环;
 // 原始 g + a_log(fp32 [H]) + dt_bias(fp32 [H*K]);beta 核内 sigmoid、q/k 核内 L2 归一;
-// 产出 attn_out + 可选 final_state，以及必选 Aqk/Akk;可选 initial_state(fp32 [1,H,128,128],state_v_first=false);
+// 产出 attn_out + 可选 final_state;可选 initial_state(fp32 [1,H,128,128],state_v_first=false);
 // varlen 支持 TND/NTD 及 B=1 的 BNSD(squeeze 为 NTD);不导出其它中间态。
 aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor *executor,
                                         const KdaShapeInfo &info);
