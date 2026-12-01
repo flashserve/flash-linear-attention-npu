@@ -15,6 +15,7 @@ if [[ "${1:-}" != "info" ]]; then
     exit 2
 fi
 cat "$NPU_SMI_FIXTURE"
+exit "${NPU_SMI_STATUS:-0}"
 EOF
 chmod +x "$tmp_dir/bin/npu-smi"
 
@@ -81,5 +82,10 @@ assert_contains_line "NPU_SELECTED_FREE=1" "$a5_env" "A5 idle state"
 assert_contains_line "NPU_SOC=ascend950" "$a5_env" "A5 SOC"
 assert_equal "ascend950" "$(run_detect "$tmp_dir/a5.txt" --soc)" "A5 SOC mode"
 assert_equal "0" "$(run_detect "$tmp_dir/a5.txt" --candidates)" "A5 candidates"
+
+if NPU_SMI_STATUS=1 run_detect "$tmp_dir/a5.txt" --healthy; then
+    echo "[FAIL] Failed device query returned a partial healthy set" >&2
+    exit 1
+fi
 
 echo "detect_npu A2/A5 parser tests passed"

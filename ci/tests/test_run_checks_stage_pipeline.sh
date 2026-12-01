@@ -47,9 +47,9 @@ python3() {
         command "$CI_TEST_REAL_PYTHON3" "$@"
         return
     fi
-    printf 'python3' >>"$CI_TEST_COMMAND_LOG"
-    printf ' %q' "$@" >>"$CI_TEST_COMMAND_LOG"
-    printf '\n' >>"$CI_TEST_COMMAND_LOG"
+    local quoted_args
+    printf -v quoted_args ' %q' "$@"
+    printf 'python3%s\n' "$quoted_args" >>"$CI_TEST_COMMAND_LOG"
     if [[ "$entrypoint" == "scripts/build_wheel.py" && -n "${CI_TEST_BUILD_ENV_LOG:-}" ]]; then
         "$CI_TEST_REAL_PYTHON3" -c 'import json, os, sys; print(json.dumps({"args": sys.argv[1:], "env": {key: os.environ.get(key) for key in ("MAX_JOBS", "CMAKE_BUILD_PARALLEL_LEVEL", "MAKEFLAGS", "FLA_NPU_BUILD_ARGS")}}))' "$@" >>"$CI_TEST_BUILD_ENV_LOG"
     fi
@@ -337,6 +337,16 @@ done
 awk '/tests\/atk\/smoke\/run.py run / { last_atk=NR }
      /ci\/model_cases\/run.py / { model=NR }
      END { exit !(last_atk && model > last_atk) }' "$test_root/atk-smoke-failure/commands.log"
+
+CI_ACCURACY_PLATFORM=a5 CI_ATK_DEVICE_COUNT=2 CI_ATK_SMOKE_OPS=$'op_a\nop_b\nop_c' \
+    run_case atk-multi all false 1 failure success,success,success,success,failure true atk-smoke
+multi_log="$test_root/atk-multi/commands.log"
+for pair in 'op_a --device 0' 'op_b --device 1' 'op_c --device 0'; do
+    [[ "$(grep -Fc "tests/atk/smoke/run.py run --platform A5 --op $pair " "$multi_log")" == 1 ]]
+done
+CI_ACCURACY_PLATFORM=a5 CI_ATK_DEVICE_COUNT=0 CI_ATK_SMOKE_OPS=op_a \
+    run_case atk-invalid-count all false 1 failure success,success,success,success,failure true
+grep -Fq 'CI_ATK_DEVICE_COUNT must be a positive integer' "$test_root/atk-invalid-count/output.log"
 
 # Runtime smoke without an operator match must still run the models and propagate a failed case.
 CI_ACCURACY_PLATFORM=a2 CI_MODEL_DATE=2026-11-27 \
