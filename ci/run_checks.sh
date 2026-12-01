@@ -152,18 +152,19 @@ write_docs_only_reports() {
             --reason "documentation-only change; compilation and tests are not required"
     done
     python3 ci/manage_npu_ci_stage_report.py --output "$stage_report_file" finalize
-    ACCURACY_REPORT_FILE="$accuracy_report_file" python3 - <<'PY'
+    ACCURACY_REPORT_FILE="$accuracy_report_file" STAGE_REPORT_FILE="$stage_report_file" python3 - <<'PY'
 import json
 import os
 from pathlib import Path
 
 path = Path(os.environ["ACCURACY_REPORT_FILE"])
+stage_report = json.loads(Path(os.environ["STAGE_REPORT_FILE"]).read_text(encoding="utf-8"))
 payload = {
     "schema": "gdr-accuracy-report-v1",
     "complete": True,
     "status": "skipped",
     "classification": "docs-only",
-    "metadata": {},
+    "metadata": stage_report["metadata"],
     "summary": {
         "total": 0,
         "passed": 0,
@@ -183,6 +184,11 @@ PY
 }
 
 classify_changed_files
+if [[ "$change_scope" == "docs-only" && -n "${CI_ATK_SMOKE_OPS:-}${CI_MODEL_DATE:-}" ]]; then
+    # An explicit PR smoke run still exercises the models with the platform wheel.
+    change_scope=tests-only
+    export CI_CHANGE_SCOPE="$change_scope"
+fi
 if [[ "$change_scope" == "docs-only" ]]; then
     write_docs_only_reports
     exit 0
@@ -322,7 +328,7 @@ if command -v npu-smi >/dev/null 2>&1; then
     fi
 fi
 
-ci_jobs="${CI_JOBS:-16}"
+ci_jobs="${CI_JOBS:-48}"
 ci_cpack_jobs="${CI_CPACK_JOBS:-$ci_jobs}"
 ci_test_device="${CI_CONTAINER_DEVICE:-0}"
 
@@ -445,7 +451,7 @@ build_torch_custom() {
         return
     fi
     cleanup_installed_fla_npu_python_packages
-    (cd torch_custom/fla_npu && bash build.sh)
+    (cd torch_custom/fla_npu && FLA_NPU_SOC="$ci_soc" bash build.sh)
     torch_custom_built=true
 }
 
@@ -474,11 +480,12 @@ check_standalone_torch_custom_wheel_layout() {
     local target_dir="$check_dir/site"
     local run_file
 
-    echo "[CI] Checking standalone torch_custom wheel plus run package OPP layout"
+    echo "[CI] Checking that an adapter-only base rejects incremental installation"
     rm -rf "$check_dir"
     mkdir -p "$dist_dir" "$target_dir"
 
-    (cd torch_custom/fla_npu && python3 setup.py bdist_wheel --dist-dir "$dist_dir")
+    (cd torch_custom/fla_npu && FLA_NPU_SOC="$ci_soc" python3 setup.py build --build-base "$check_dir/build" \
+        bdist_wheel --dist-dir "$dist_dir")
 
     shopt -s nullglob
     local wheels=("$dist_dir"/flash_linear_attention_npu*.whl)
@@ -504,6 +511,8 @@ required = [
 missing = [str(path.relative_to(package_dir)) for path in required if not path.exists()]
 if missing:
     raise SystemExit("[CI][ERROR] Standalone fla_npu wheel is missing OPP skeleton files: " + ", ".join(missing))
+if (package_dir / "opp/vendors/fla_npu_transformer/op_api/lib/libcust_opapi.so").exists():
+    raise SystemExit("[CI][ERROR] Negative test requires a base wheel without embedded OPP")
 print("[CI] Standalone torch_custom wheel OPP skeleton check passed.")
 PY
 
@@ -513,6 +522,14 @@ PY
         --base-mode skeleton \
         --run-package "$run_file" \
         --work-cwd "$repo_dir"
+
+    # The full build produces the OPP-backed wheel in stage 2.
+    if [[ "$change_scope" == "full" ]]; then
+        local full_wheel
+        full_wheel="$(FLA_NPU_SOC="$ci_soc" python3 scripts/fla_npu_artifacts.py wheel-filename)"
+        python3 scripts/check_install_workflows.py --wheel "$repo_dir/dist/$full_wheel" \
+            --run-package "$run_file" --work-cwd "$repo_dir"
+    fi
 }
 
 find_single_run_package() {
@@ -624,8 +641,6 @@ print(Path(spec.origin).resolve().parent)
 PY
 )"
     vendor_dir="${package_dir}/opp/vendors/fla_npu_transformer"
-    # A standalone wheel can have an empty base vendor and an active OPP layer.
-    # Do not test an older active/base composition when the requested run is pending.
     layer_environment="$(python3 - "$package_dir" <<'PY'
 import importlib.util
 import os
@@ -636,8 +651,9 @@ import sys
 package = Path(sys.argv[1]).resolve()
 if importlib.util.find_spec("fla_npu_wheel_overlay") is not None:
     import fla_npu_wheel_overlay as layers
-    if layers.state(package).get("pending"):
-        raise SystemExit("[CI][ERROR] Requested OPP is pending; CI must not test an older active/base version")
+    base = package / "opp/vendors" / layers.BASE / layers.LIBRARY
+    if not base.is_file():
+        raise SystemExit(f"[CI][ERROR] Expected a base wheel with embedded OPP. Missing {base}")
     vendors = layers.environment_vendors(package)
     if vendors is not None:
         if not vendors or not layers.enabled():
@@ -647,9 +663,7 @@ if importlib.util.find_spec("fla_npu_wheel_overlay") is not None:
             if not (vendor / layers.LIBRARY).is_file():
                 raise SystemExit(f"[CI][ERROR] Missing selected OPP library: {vendor}")
         print(layers.shell_environment(package))
-        base = package / "opp/vendors" / layers.BASE / layers.LIBRARY
-        single = base if base.is_file() else vendors[0] / layers.LIBRARY
-        print("export FLA_NPU_OP_API_LIB=" + shlex.quote(str(single)))
+        print("export FLA_NPU_OP_API_LIB=" + shlex.quote(str(base)))
         library_path = os.pathsep.join([str(v / "op_api/lib") for v in vendors]
                                       + [os.environ.get("LD_LIBRARY_PATH", "")])
         print("export LD_LIBRARY_PATH=" + shlex.quote(library_path))
@@ -683,6 +697,7 @@ PY
 }
 
 check_environment_contracts() {
+    python3 ci/atk_release.py
     python3 tests/test_wheel_environment.py -b
     python3 torch_custom/fla_npu/tools/stable_coverage.py --strict
     python3 torch_custom/fla_npu/tools/op_abi_parity.py
@@ -792,6 +807,54 @@ run_gdr_example_st() {
         echo "[CI][ERROR] Accuracy report was not generated: $accuracy_report_file" >&2
         return 1
     fi
+    local platform="${CI_ACCURACY_PLATFORM:-}" status=0
+    if [[ -z "$platform" ]]; then
+        case "$ci_soc" in
+            ascend910b) platform=a2 ;;
+            ascend950) platform=a5 ;;
+        esac
+    fi
+    if [[ "$platform" != a2 && "$platform" != a5 ]]; then
+        return 0
+    fi
+    export CI_ACCURACY_PLATFORM="$platform"
+    # A cache failure is a miss; precision failures still fail this stage.
+    if [[ -n "${CI_SMOKE_CACHE_DIR:-}" ]]; then
+        CI_SMOKE_RUNTIME=$(python3 ci/smoke_cache.py) || CI_SMOKE_RUNTIME=""
+        export CI_SMOKE_RUNTIME
+    fi
+    if [[ -n "${CI_ATK_SMOKE_OPS:-}" ]]; then
+        run_changed_atk_smoke || status=1
+    fi
+    local day="${CI_MODEL_DATE:-$(TZ=Asia/Shanghai date +%F)}"
+    echo "[CI][MODELS] Running registered model cases on $platform ($day)"
+    export ATK_TASK_OUTPUT_PATH="${CI_TMPDIR:-$TMPDIR}/model-atk"
+    mkdir -p "$ATK_TASK_OUTPUT_PATH"
+    ATEN_CPU_CAPABILITY=default OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 KDA_BWD_ATK_CPU_THREADS=1 \
+        python3 ci/model_cases/run.py --date "$day" --platform "$platform" --device "$ci_test_device" \
+        --report-dir "${CI_TMPDIR:-$TMPDIR}/model-cases" || status=1
+    return "$status"
+}
+
+run_changed_atk_smoke() {
+    local op platform="${CI_ACCURACY_PLATFORM^^}"
+    python3 - <<'PY' || return 1
+from importlib.util import find_spec
+from atk.tasks.post_process import ACCURACY_REGISTRY
+
+standard = "cv_fused_double_benchmark"
+if standard not in ACCURACY_REGISTRY and find_spec("atk.tasks.post_process.cv_fused_double_benchmark_compare"):
+    import atk.tasks.post_process.cv_fused_double_benchmark_compare
+if standard not in ACCURACY_REGISTRY:
+    raise SystemExit(f"[CI][ATK] The CI image must register {standard}")
+PY
+    local status=0
+    while IFS= read -r op; do
+        echo "[CI][ATK] Running $op on $platform, device $ci_test_device"
+        python3 tests/atk/smoke/run.py run --platform "$platform" --op "$op" \
+            --device "$ci_test_device" --output "${CI_TMPDIR:-$TMPDIR}/atk-smoke" || status=1
+    done <<< "$CI_ATK_SMOKE_OPS"
+    return "$status"
 }
 
 check_wheel_install_layouts() {
@@ -975,7 +1038,7 @@ if [[ "$requested_stage" != "all" || "$change_scope" == "tests-only" ]]; then
 fi
 run_pipeline_stage \
     gdr-example-st \
-    "run all enabled GDR Example/ST accuracy cases" \
+    "run GDR Example/ST, affected operator ATK, then KDA and GDN model smoke" \
     "$gdr_example_enabled" \
     run_gdr_example_st
 
