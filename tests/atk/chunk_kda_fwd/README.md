@@ -58,18 +58,10 @@ DC_LOOP_NUMS=100 \
 bash tests/atk/run_test_cpu.sh -op=chunk_kda_fwd -npu_device_id=0 -scope=determinism
 ```
 
-chunk32 负向回归已合并到父目录的 `negative_chunk32_guards.py`，覆盖零 head、head/lowerBound
-上限、十项 V2 守卫和 V1 对 chunk32 的拒绝；缺少 Aqk/Akk 返回 161001，非连续 Aqk 返回 161002：
-
-```bash
-python3 tests/atk/chunk_kda_fwd/negative_chunk32_guards.py
-```
-
 ### Aqk/Akk 输出验证（2026-11-30）
 
 - 父目录 44 条 chunk32 派生用例全部通过，覆盖 `disable_recompute=False` 的 Aqk/Akk
   输出比较；dense BNSD、BNSD varlen、TND、NTD 的 5 条定向用例也全部通过。
-- 10 项 V2 guard、zero-head、head-limit/lowerBound 和 V1 拒绝测试全部通过。
 - dense BSND、H=HV=96、T=8192、BF16、无 state 时，主线 fused `Task Duration` 为
   1465.363 µs，本功能为 1495.133 µs（+2.03%）。
 
