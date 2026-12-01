@@ -20,17 +20,22 @@ def load_reference():
 
 @pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="set GDN_TEST_DEVICE for NPU execution")
 @pytest.mark.parametrize(
-    ("dim", "layout", "boundaries", "has_state"),
+    ("dim", "layout", "tokens", "hk", "hv", "boundaries", "has_state", "has_dht"),
     (
-        (64, "BSND", None, True),
-        (32, "BSND", None, True),
-        (60, "TND", (0, 15, 80, 131), True),
-        (100, "BNSD", None, True),
-        (128, "BSND", None, True),
-        (64, "BSND", None, False),
+        (64, "BSND", 131, 2, 4, None, True, True),
+        (32, "BSND", 131, 2, 4, None, True, True),
+        (60, "TND", 131, 2, 4, (0, 15, 80, 131), True, True),
+        (100, "BNSD", 131, 2, 4, None, True, True),
+        (128, "BSND", 131, 2, 4, None, True, True),
+        (64, "BSND", 131, 2, 4, None, False, False),
+        (32, "BSND", 1, 1, 1, None, False, False),
+        (32, "NTD", 129, 2, 4, (0, 1, 65, 129), False, False),
+        (60, "BSND", 65, 2, 8, None, True, False),
+        (64, "BSND", 65, 1, 4, None, False, True),
+        (128, "TND", 200, 2, 4, (0, 15, 80, 200), True, True),
     ),
 )
-def test_backward_c64_bf16_kv(dim, layout, boundaries, has_state):
+def test_backward_c64_bf16_kv(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht):
     import torch_npu
     from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_bwd
 
@@ -39,7 +44,7 @@ def test_backward_c64_bf16_kv(dim, layout, boundaries, has_state):
         pytest.skip("DAV_2201 is required")
 
     ref = load_reference()
-    batch, tokens, hk, hv = 1 if boundaries else 2, 131, 2, 4
+    batch = 1 if boundaries else 2
     scale = dim ** -0.5
     case = ref.GdnCase(batch, hk, hv, tokens, dim, dim, 64, scale,
                        "state_initial_final" if has_state else "state_zero_final", boundaries)
@@ -52,7 +57,7 @@ def test_backward_c64_bf16_kv(dim, layout, boundaries, has_state):
     do = torch.randn(batch, tokens, hv, dim, generator=rng).bfloat16()
     state_shape = (case.sequence_count, hv, dim, dim)
     h0 = (0.05 * torch.randn(state_shape, generator=rng)).bfloat16() if has_state else None
-    dht = torch.randn(state_shape, generator=rng).bfloat16() if has_state else None
+    dht = torch.randn(state_shape, generator=rng).bfloat16() if has_dht else None
 
     cumsum, a = ref._compute_cumsum_and_a(k, g, beta, case)
     public_inputs = (q, k, v, beta, g) + ((h0,) if has_state else ())
@@ -60,12 +65,12 @@ def test_backward_c64_bf16_kv(dim, layout, boundaries, has_state):
     qr, kr, vr, br, gr, *hr = leaves
     o_ref, ht_ref = ref._compute_recurrent_outputs(qr, kr, vr, gr, br, hr[0] if hr else None, case)
     loss = (o_ref.transpose(1, 2) * do.double()).sum()
-    if has_state:
+    if has_dht:
         loss = loss + (ht_ref * dht.double()).sum()
     expected = torch.autograd.grad(loss, leaves)
 
     qkv = (q, k, v)
-    if layout != "BNSD":
+    if layout in ("BSND", "TND"):
         qkv = tuple(x.transpose(1, 2).contiguous() for x in qkv)
         expected = (*[x.transpose(1, 2).contiguous() for x in expected[:3]], *expected[3:])
     actual = npu_chunk_gated_delta_rule_bwd(
