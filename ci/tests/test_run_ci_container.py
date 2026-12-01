@@ -18,7 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 class RunCiContainerTests(unittest.TestCase):
     def run_ci(self, root, *, run_status=0, cleanup_status=0, write_id=True, interrupt=False,
                broad_tmp=False, host_arch="x86_64", image_platform="linux/amd64", image_present=True,
-               smoke=False, allowlist="", devices=((0, "OK"),)):
+               smoke=False, allowlist="", devices=((0, "OK"),), probe=False):
         repo = root / "repo"
         (repo / "ci").mkdir(parents=True)
         shutil.copyfile(REPO_ROOT / "ci/run_ci_container.sh", repo / "ci/run_ci_container.sh")
@@ -102,6 +102,8 @@ class RunCiContainerTests(unittest.TestCase):
         if broad_tmp:
             env["CI_HOST_TMPDIR"] = env["TMPDIR"]
         command = ["bash", "ci/run_ci_container.sh"]
+        if probe:
+            command.append("--probe-preferred")
         if interrupt:
             process = subprocess.Popen(command, cwd=repo, env=env, start_new_session=True,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -122,8 +124,30 @@ class RunCiContainerTests(unittest.TestCase):
                 process.wait()
         else:
             result = subprocess.run(command, cwd=repo, env=env, capture_output=True, text=True, check=False)
-        calls = [json.loads(line) for line in (root / "docker.jsonl").read_text().splitlines()]
+        log = root / "docker.jsonl"
+        calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
         return result, calls, env
+
+    def test_probe_checks_and_releases_the_build_locks_without_docker(self):
+        import fcntl
+
+        for contended, allowlist, expected in (
+            (False, "192.0.2.12", 0), (True, "192.0.2.12", 1), (False, "", 1),
+        ):
+            with self.subTest(contended=contended, allowlist=allowlist), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                locks = root / "storage/locks"
+                locks.mkdir(parents=True)
+                with (locks / "fla-npu-ci-npu-4.lock").open("w") as card:
+                    if contended:
+                        fcntl.flock(card, fcntl.LOCK_EX)
+                    result, calls, _ = self.run_ci(root, probe=True, allowlist=allowlist,
+                                                   devices=((1, "OK"), (4, "OK")))
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    self.assertFalse(calls)
+                    if allowlist:
+                        self.assertTrue((locks / "fla-npu-ci-npu-1.lock").exists())
+                        self.assertEqual(subprocess.call(["flock", "-n", str(locks / "fla-npu-ci-npu-1.lock"), "true"]), 0)
 
     def test_atk_selection_is_forwarded_to_the_ci_image(self):
         with tempfile.TemporaryDirectory() as temporary:

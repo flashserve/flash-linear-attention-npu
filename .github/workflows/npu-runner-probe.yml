@@ -28,18 +28,5 @@ jobs:
       - name: Check preferred NPU availability
         env:
           CI_FULL_RESOURCE_RUNNER_IPS: ${{ vars.CI_FULL_RESOURCE_RUNNER_IPS }}
-        run: |
-          read -ra allowed <<< "$CI_FULL_RESOURCE_RUNNER_IPS"
-          read -ra addresses <<< "$(hostname -I)"
-          for ip in "${addresses[@]}"; do
-            for target in "${allowed[@]}"; do
-              if [[ "$ip" == "$target" ]]; then
-                cards="$(bash ci-runner-probe/ci/detect_npu.sh --healthy)"
-                if [[ -n "$cards" ]]; then exit 0; fi
-                echo "::warning::Preferred runner has no healthy NPUs"
-                exit 1
-              fi
-            done
-          done
-          echo "::warning::Preferred runner did not match the configured IP list"
-          exit 1
+          CI_NPU_LOCK_DIR: /home/huangjunzhe/ci/tmp/npu-locks
+        run: bash ci-runner-probe/ci/run_ci_container.sh --probe-preferred

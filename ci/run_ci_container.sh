@@ -164,6 +164,16 @@ trap cleanup_ci EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+if [[ "${1:-}" == --probe-preferred ]]; then
+    if [[ "$full_resources" != true ]]; then
+        echo "[CI][ERROR] Preferred runner does not match the configured IP list." >&2
+        exit 1
+    fi
+    # Use the build's real lock files. The EXIT trap releases the set immediately.
+    CI_NPU_LOCK_WAIT_SECONDS=1 CI_NPU_LOCK_RETRY_SECONDS=1 acquire_npu_lock
+    exit 0
+fi
+
 if [[ -n "$timing_root" ]]; then
     if [[ "$timing_root" != /* ]]; then
         echo "[CI][ERROR] CI_TIMING_ROOT must be an absolute persistent directory." >&2
