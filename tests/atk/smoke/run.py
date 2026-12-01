@@ -15,6 +15,7 @@ from smoke_cache import ResultCache, digest
 
 REFERENCE_SHA = "72d372032214b8866cd6073431b0d478e7744ba5"
 STANDARD = "cv_fused_double_benchmark"
+PLATFORM_ARCH = {"A2": "arch22", "A5": "arch35"}
 
 
 def read(path):
@@ -31,7 +32,7 @@ def load_catalog():
             raise ValueError(f"No platforms registered in {path}")
         roots[op] = entry["source_root"]
         for platform, enabled in entry["platforms"].items():
-            if platform not in ("A2", "A5") or not isinstance(enabled, bool):
+            if platform not in PLATFORM_ARCH or not isinstance(enabled, bool):
                 raise ValueError(f"Invalid platform configuration in {path}")
             suite = {"op": op, "platform": platform}
             if not enabled:
@@ -58,11 +59,17 @@ def affected_pairs(pairs, roots, base, head, repo):
     }
     return {(op, platform) for op, platform in pairs
             if op in changed_ops or f"tests/atk/smoke/cases/{op}/suite.json" in paths
-            or f"tests/atk/smoke/cases/{op}/{platform}/cases.json" in paths}
+            or any(f"tests/atk/smoke/cases/{op}/{directory}/cases.json" in paths
+                   for directory in (PLATFORM_ARCH[platform], platform))}
 
 
 def case_path(suite):
-    return ROOT / "cases" / suite["op"] / suite["platform"] / "cases.json"
+    folder = ROOT / "cases" / suite["op"]
+    platform = suite["platform"]
+    path = folder / PLATFORM_ARCH[platform] / "cases.json"
+    # Other pending case batches may still use the original platform directory.
+    legacy = folder / platform / "cases.json"
+    return legacy if not path.exists() and legacy.is_file() else path
 
 
 def validate_cases(suite, cases):
@@ -243,7 +250,7 @@ def run_suite(suite, cases, output, device):
     env.update(
         FLA_ATK_SUITE=json.dumps(suite),
         FLA_ATK_TRACE=str(folder / "events"),
-        GDN_ATK_BENCHMARK_ARCH="arch22" if suite["platform"] == "A2" else "arch35",
+        GDN_ATK_BENCHMARK_ARCH=PLATFORM_ARCH[suite["platform"]],
         OMP_NUM_THREADS="1",
         MKL_NUM_THREADS="1",
         OPENBLAS_NUM_THREADS="1",

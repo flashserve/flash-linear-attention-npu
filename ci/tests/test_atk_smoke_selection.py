@@ -26,12 +26,12 @@ class AtkSmokeSelectionTests(unittest.TestCase):
             folder = SMOKE / "cases" / op
             generator = runpy.run_path(str(folder / f"gen_{op}.py"))
             platform_cases = {}
-            for arch in ("A2", "A5"):
-                with self.subTest(op=op, platform=arch):
+            for platform, arch in (("A2", "arch22"), ("A5", "arch35")):
+                with self.subTest(op=op, platform=platform):
                     groups = json.loads((folder / arch / "cases.json").read_bytes())
-                    group, = (g for g in groups if g["group"] == f"{op}-{arch}-cv200")
+                    group, = (g for g in groups if g["group"] == f"{op}-{platform}-cv200")
                     cases = group["cases"]
-                    platform_cases[arch] = cases
+                    platform_cases[platform] = cases
                     self.assertEqual([case["id"] for case in cases], list(range(200)))
                     self.assertEqual(group["output"], "native")
                     self.assertTrue(group["require_fp64_golden"])

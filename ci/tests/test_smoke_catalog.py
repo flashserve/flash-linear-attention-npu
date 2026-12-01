@@ -42,8 +42,8 @@ class SmokeCatalogTest(unittest.TestCase):
         self.assertEqual(json.loads(self.cli("matrix")), {"include": []})
         self.assertEqual(self.cli("validate"), "0 cases in 0 groups across 0 platform files")
         op = self.root / "cases/probe"
-        (op / "A5").mkdir(parents=True)
-        catalog = op / "A5/cases.json"
+        (op / "arch35").mkdir(parents=True)
+        catalog = op / "arch35/cases.json"
         case = {"id": 1, "name": "probe", "api_type": "fla_smoke", "standard": {"acc": smoke.STANDARD}}
         catalog.write_text(json.dumps([{"group": "smoke", "count": 1, "reference": "executor_probe.py", "cases": [case]}]))
         with self.assertRaisesRegex(ValueError, "one cases.json"):
@@ -53,6 +53,8 @@ class SmokeCatalogTest(unittest.TestCase):
             self.cli("validate")
         (op / "executor_probe.py").touch()
         self.assertEqual(json.loads(self.cli("matrix")), {"include": [{"op": "probe", "platform": "A5"}]})
+        self.assertEqual(self.cli("validate"), "1 cases in 1 groups across 1 platform files")
+        catalog.parent.rename(op / "A5")
         self.assertEqual(self.cli("validate"), "1 cases in 1 groups across 1 platform files")
 
     def test_empty_and_partial_model_catalogs(self):

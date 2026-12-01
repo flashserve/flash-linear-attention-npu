@@ -36,7 +36,8 @@ class AtkSmokeSelectionTests(unittest.TestCase):
                 folder = smoke / "cases" / op
                 folder.mkdir(parents=True)
                 (folder / "suite.json").write_text(json.dumps({"source_root": roots[op], "platforms": arches}))
-                for arch in arches:
+                for platform in arches:
+                    arch = {"A2": "arch22", "A5": "arch35"}[platform]
                     (folder / arch).mkdir()
                     (folder / arch / "cases.json").write_text("[]")
 
@@ -78,12 +79,12 @@ class AtkSmokeSelectionTests(unittest.TestCase):
             add_file("docs/common.md")
             add_file(roots["chunk_fwd_h"] + "/README.md")
             add_file(roots["recurrent_kda"] + "/docs/API.MD")
-            add_file("tests/atk/smoke/cases/chunk_fwd_o/A5/README.md")
+            add_file("tests/atk/smoke/cases/chunk_fwd_o/arch35/README.md")
             git("add", ".")
             git("commit", "-qm", "documentation only, including operator directories")
             self.assertEqual(json.loads(select("matrix")), {"include": []})
             add_file(roots["recurrent_kda"] + "/docs/tiling.md")
-            add_file("tests/atk/smoke/cases/chunk_fwd_h/A5/cases.json")
+            add_file("tests/atk/smoke/cases/chunk_fwd_h/arch35/cases.json")
             git("add", ".")
             git("commit", "-qm", "A5 test input and unrelated operator documentation")
             self.assertEqual(json.loads(select("matrix")), {"include": [{"op": "chunk_fwd_h", "platform": "A5"}]})
