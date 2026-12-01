@@ -58,11 +58,4 @@ DC_LOOP_NUMS=100 \
 bash tests/atk/run_test_cpu.sh -op=chunk_kda_fwd -npu_device_id=0 -scope=determinism
 ```
 
-### Aqk/Akk 输出验证（2026-11-30）
-
-- 父目录 44 条 chunk32 派生用例全部通过，覆盖 `disable_recompute=False` 的 Aqk/Akk
-  输出比较；dense BNSD、BNSD varlen、TND、NTD 的 5 条定向用例也全部通过。
-- dense BSND、H=HV=96、T=8192、BF16、无 state 时，主线 fused `Task Duration` 为
-  1465.363 µs，本功能为 1495.133 µs（+2.03%）。
-
 性能、确定性、mssanitizer 和用例生成均通过统一脚本的对应 `-scope` 执行。
