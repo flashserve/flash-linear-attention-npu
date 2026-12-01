@@ -27,7 +27,7 @@
 
 namespace GDN {
 
-template <typename CompilePolicy, bool STATE_V_FIRST>
+template <typename CompilePolicy, bool STATE_V_FIRST, bool CP_RING_H = false>
 class ChunkFwdHCubeArch22 {
 public:
     __aicore__ inline void Init(const FwdHKernelArgs &args)
@@ -87,7 +87,7 @@ public:
         DrainEvents();
     }
 
-    // CP prefix product in physical [V,K] order: seed @ transform.
+    // CP prefix product in physical row-major order; caller selects operand order.
     __aicore__ inline void MergeCp(GM_ADDR left, GM_ADDR right, GM_ADDR output)
     {
         using Tile = Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag,
@@ -346,6 +346,10 @@ private:
     __aicore__ inline uint64_t HOffset(const FwdHWorkUnit &unit, const FwdHChunkSpan &chunk,
                                        const FwdHHeadBinding &head) const
     {
+        if constexpr (CP_RING_H) {
+            return (static_cast<uint64_t>(chunk.globalChunk & 1U) * args_.tiling.vNumHead +
+                    head.hv) * FWD_H_K * FWD_H_V;
+        }
         return FwdHHOffset(args_.tiling, unit.sequence, head.hv, chunk.globalChunk);
     }
 

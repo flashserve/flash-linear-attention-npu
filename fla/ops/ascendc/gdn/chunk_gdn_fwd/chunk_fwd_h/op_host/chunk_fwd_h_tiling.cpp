@@ -188,9 +188,9 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     tilingCtx.gatedEligible = useG &&
         ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201;
     tilingCtx.libApiWorkSpaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
-    tilingCtx.cpEligible = tilingCtx.gatedEligible && !useGk &&
-        gateTensor->GetDataType() == ge::DT_FLOAT && resolvedStateDataType == ge::DT_FLOAT &&
-        useExp2 && stateVFirst;
+    tilingCtx.cpStateFp32 = resolvedStateDataType == ge::DT_FLOAT;
+    // BF16 prefix replay is slower than the original gated template.
+    tilingCtx.cpEligible = tilingCtx.gatedEligible && !useGk && tilingCtx.cpStateFp32;
 
     // P1: per-sequence chunk counts (ListInt attr #11, built by l0op from the
     // host-readable cu_seqlens). Empty/absent list keeps the uniform partition.

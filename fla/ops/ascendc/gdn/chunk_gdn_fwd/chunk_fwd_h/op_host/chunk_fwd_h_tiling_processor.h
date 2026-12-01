@@ -34,6 +34,8 @@ static constexpr int64_t CHUNK_FWD_H_ROUND_HEAD_SLOTS = 4;
 static constexpr int64_t CHUNK_FWD_H_CHUNK_SIZE = 64;
 static constexpr int64_t CHUNK_FWD_H_K_DIM = 128;
 static constexpr int64_t CHUNK_FWD_H_V_DIM = 128;
+// Amortize CP summaries and global merge phases on sufficiently long scans.
+static constexpr uint32_t CHUNK_FWD_H_CP_MIN_BASE_CHUNKS = 16;
 // P1 均衡分区的序列数上限：超此值回退均分（大 N 下各核窗口覆盖上百序列，
 // 长度按大数定律自然平均化，均衡收益趋零；同时封顶 attr 序列化与 host tiling 延迟）
 static constexpr int64_t CHUNK_FWD_H_MAX_SEQ_COUNTS = 65536;
@@ -66,6 +68,7 @@ struct ChunkFwdHTilingContext {
     // blockDim 恒 aicCoreNum（gated 调度要求全核参与，收缩会致 flag 配对残缺）。
     bool gatedEligible = false;
     bool cpEligible = false;
+    bool cpStateFp32 = true;
     // 链摊满 soc 门控：由 tiling.cpp 注入（DAV_2201 白名单，A5 恒 false）。
     bool spreadChainsAllowed = false;
 };
@@ -129,15 +132,29 @@ public:
         FillBalancedCoreBounds(tiling, blockDim, totalHeadTasks);
 
         tiling.cpSegments = 0;
-        if (ctx_.cpEligible && !ctx_.hasCuSeqlens && batch == 1 &&
-            ctx_.seqlen == 11264 && ctx_.kNumHead == 4 && ctx_.vNumHead == 8 &&
-            ctx_.layout == GDN::FwdHLayout::BNSD && !ctx_.useInitialState && ctx_.storeFinalState) {
-            const uint32_t segments = ctx_.aicCoreNum / 4;
-            // Two segments only launch eight AICs and cannot shorten the scan.
+        // In this underfilled regime the original preload assigns one chain per
+        // AIC, so B*HV is its compute-core count, rather than its launch blockDim.
+        if (ctx_.cpEligible && ctx_.cpStateFp32 && !ctx_.hasCuSeqlens &&
+            totalHeadTasks <= physicalAicCores / 2 &&
+            ctx_.kHeadDim == kHeadDim && ctx_.vHeadDim == vHeadDim &&
+            ctx_.chunkSize == chunkSize && ctx_.seqlen % chunkSize == 0 &&
+            ctx_.layout == GDN::FwdHLayout::BNSD) {
+            const uint32_t chainCount = static_cast<uint32_t>(totalHeadTasks);
+            const uint32_t pairCores = static_cast<uint32_t>(batch) *
+                ((static_cast<uint32_t>(ctx_.vNumHead) + 1) / 2);
+            const uint32_t totalChunks = static_cast<uint32_t>(
+                ctx_.seqlen / chunkSize);
+            uint32_t segments = ctx_.aicCoreNum / pairCores;
+            const uint32_t chunkGroups = totalChunks / CHUNK_FWD_H_CP_MIN_BASE_CHUNKS;
+            const uint32_t maxSegments = chunkGroups > 0 ? chunkGroups - 1 : 0;
+            if (segments > maxSegments) {
+                segments = maxSegments;
+            }
             if (segments >= 3) {
-                // Five segments fill a 20-AIC device using the balanced CP schedule.
-                tiling.cpSegments = segments > 5 ? 5 : segments;
-                blockDim = static_cast<uint32_t>(tiling.cpSegments) * 4;
+                // Each phase scans S-1 segments, with one or two heads per AIC.
+                tiling.cpSegments = segments;
+                const uint32_t maxScanCores = (segments - 1) * chainCount;
+                blockDim = ctx_.aicCoreNum < maxScanCores ? ctx_.aicCoreNum : maxScanCores;
                 tiling.coreBoundCount = 0;
             }
         }
@@ -166,8 +183,9 @@ public:
         if (tiling.cpSegments > 1) {
             // A, B, seeds; identity; two BF16 merge inputs; FP32 merge output; zero U.
             workspaceOffset = static_cast<size_t>(tiling.cpWorkspaceOffset) +
-                (3 * static_cast<size_t>(tiling.cpSegments) + 3) * 8 * 128 * 128 * sizeof(float) +
-                64 * 128 * sizeof(uint16_t);
+                (3 * static_cast<size_t>(tiling.cpSegments) + 3) *
+                    static_cast<size_t>(totalHeadTasks) * kHeadDim * vHeadDim * sizeof(float) +
+                chunkSize * vHeadDim * sizeof(uint16_t);
         }
         workspaceOffset += CHUNK_FWD_H_WORKSPACE_RSV_BYTE;
         workspaceSize = workspaceOffset;
