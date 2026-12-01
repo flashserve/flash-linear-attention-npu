@@ -123,6 +123,8 @@ struct ChunkGatedDeltaRuleBwdDhuTilingData {
     int64_t vecRow;
     int64_t stateResident;
     float scale;
+    uint8_t dhtFp32;
+    uint8_t dh0Fp32;
 };
 
 } // namespace GDN

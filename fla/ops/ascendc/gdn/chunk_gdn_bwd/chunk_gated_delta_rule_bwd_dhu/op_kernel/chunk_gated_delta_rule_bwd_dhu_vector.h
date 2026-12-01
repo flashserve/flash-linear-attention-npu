@@ -42,7 +42,11 @@ public:
         dvGm_.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(dv));
         hasDht_ = dht != nullptr;
         if (hasDht_) {
-            dhtGm_.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(dht));
+            if (tilingData->dhtFp32) {
+                dhtFp32Gm_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(dht));
+            } else {
+                dhtGm_.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(dht));
+            }
         }
         cuSeqlens_ = cuSeqlens;
         chunkIndices_ = chunkIndices;
@@ -58,7 +62,11 @@ public:
         }
         dhGm_.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(dh));
         if (tilingData->hasDh0 != 0 && dh0 != nullptr) {
-            dh0Gm_.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(dh0));
+            if (tilingData->dh0Fp32) {
+                dh0Fp32Gm_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(dh0));
+            } else {
+                dh0Gm_.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(dh0));
+            }
             dh0Addr_ = dh0;
             hasDh0_ = true;
         }
@@ -149,7 +157,7 @@ public:
                     clearElems = dh0ClearTailElems_;
                 }
                 if (clearElems > 0) {
-                    if constexpr (sizeof(DT) == sizeof(uint16_t)) {
+                    if (!tiling_->dh0Fp32) {
                         AscendC::GlobalTensor<uint16_t> dh0ClearGm;
                         dh0ClearGm.SetGlobalBuffer(
                             reinterpret_cast<__gm__ uint16_t *>(dh0Addr_) + clearOffset);
@@ -205,7 +213,7 @@ public:
                     AscendC::LocalTensor<float> stateFp32 = stateBuf_[stateIdx];
                     if (hasDht_) {
                         LoadDhtRows(stateFp32, (seqIdx * HV_ + hvBase + headOffset) * K_ * V_,
-                                    rowOffset, curRows);
+                                    rowOffset, curRows, stateIdx);
                     } else {
                         AscendC::Duplicate(stateFp32, 0.0f, elems);
                     }
@@ -504,7 +512,7 @@ public:
                                 stateBuf_[curStatePingPong_], StateWorkspaceFloatOffset(workspaceBase, rowOffset), elems);
                             AscendC::LocalTensor<float> stateFp32 = stateBuf_[stateIdx];
                             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(stateMte2ToVEvent_[stateIdx]);
-                            CopyOutFp32Rows(dh0Gm_, stateFp32, dh0Base + rowOffset * V_, elems);
+                            CopyOutDh0Rows(stateFp32, dh0Base + rowOffset * V_, elems, stateIdx);
                             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(stateVToMte2Event_[stateIdx]);
                             AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(stateMte3ToMte2Event_[stateIdx]);
                         }
@@ -663,6 +671,18 @@ private:
             const int64_t stateBase = (seqIdx * HV_ + hvBase + headOffset) * K_ * V_;
             for (int64_t offset = 0; offset < K_ * V_; offset += vecRow_ * V_) {
                 const uint32_t elems = static_cast<uint32_t>(Min(vecRow_ * V_, K_ * V_ - offset));
+                if (tiling_->dhtFp32 || tiling_->dh0Fp32) {
+                    const uint32_t stateIdx = curStatePingPong_;
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(stateVToMte2Event_[stateIdx]);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(stateMte3ToMte2Event_[stateIdx]);
+                    auto state = stateBuf_[stateIdx];
+                    LoadDhtRows(state, stateBase, offset / V_, elems / V_, stateIdx);
+                    CopyOutDh0Rows(state, stateBase + offset, elems, stateIdx);
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(stateVToMte2Event_[stateIdx]);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(stateMte3ToMte2Event_[stateIdx]);
+                    curStatePingPong_ ^= 1U;
+                    continue;
+                }
                 const uint32_t inputIdx = curQInputPingPong_;
                 CopyInRows(dhtGm_, qInputBuf_[inputIdx], stateBase + offset, elems);
                 CastInputRows(scratch, qInputBuf_[inputIdx], elems, inputIdx);
@@ -672,10 +692,29 @@ private:
         }
     }
 
-    // Load the terminal gradient into the internal fp32 [K, V] state.
-    __aicore__ inline void LoadDhtRows(AscendC::LocalTensor<float> dstTensor, int64_t stateBase,
-                                       int64_t rowOffset, int64_t rowCount)
+    __aicore__ inline void CopyOutDh0Rows(AscendC::LocalTensor<float> state, int64_t offset,
+                                          uint32_t elements, uint32_t stateIdx)
     {
+        if (tiling_->dh0Fp32) {
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(stateVToMte3Event_[stateIdx]);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(stateVToMte3Event_[stateIdx]);
+            AscendC::DataCopy(dh0Fp32Gm_[offset], state, elements);
+        } else {
+            CopyOutFp32Rows(dh0Gm_, state, offset, elements);
+        }
+    }
+
+    // The FP32 path reuses the state tile and its existing DMA events.
+    __aicore__ inline void LoadDhtRows(AscendC::LocalTensor<float> dstTensor, int64_t stateBase,
+                                       int64_t rowOffset, int64_t rowCount, uint32_t stateIdx)
+    {
+        if (tiling_->dhtFp32) {
+            AscendC::DataCopy(dstTensor, dhtFp32Gm_[stateBase + rowOffset * V_],
+                              static_cast<uint32_t>(rowCount * V_));
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(stateMte2ToVEvent_[stateIdx]);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(stateMte2ToVEvent_[stateIdx]);
+            return;
+        }
         if (!stateVFirst_) {
             const uint32_t inputIdx = curQInputPingPong_;
             const uint32_t elements = static_cast<uint32_t>(rowCount * V_);
@@ -833,8 +872,10 @@ private:
     AscendC::GlobalTensor<GT> gateGm_;
     AscendC::GlobalTensor<DT> dvGm_;
     AscendC::GlobalTensor<DT> dhtGm_;
+    AscendC::GlobalTensor<float> dhtFp32Gm_;
     AscendC::GlobalTensor<DT> dhGm_;
     AscendC::GlobalTensor<DT> dh0Gm_;
+    AscendC::GlobalTensor<float> dh0Fp32Gm_;
     AscendC::GlobalTensor<DT> dv2Gm_;
     AscendC::GlobalTensor<DT> workspaceGm_;
     AscendC::GlobalTensor<float> workspaceStateGm_;

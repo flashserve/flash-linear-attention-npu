@@ -292,7 +292,14 @@ public:
             {   
                 uint32_t batchIdx = initialStateBlockOffset / vNumHead;
                 uint32_t vHeadIdx = initialStateBlockOffset % vNumHead;
-                uint32_t chunkOffset = isVariedLen ? vecBlockScheduler.GetVarlenChunkOffset(batchIdx) : 0;
+                uint32_t chunkOffset = 0;
+                if (isVariedLen) {
+                    uint32_t batchChunks;
+                    vecBlockScheduler.GetVarlenChunkRange(batchIdx, chunkOffset, batchChunks);
+                    if (batchChunks == 0) {
+                        continue;
+                    }
+                }
                 uint64_t initialStateOffset = initialStateBlockOffset * stateBlockSize;
                 uint32_t shapeBatchIdx = isVariedLen ? 0 : batchIdx;
                 uint64_t hOffset = ((shapeBatchIdx * totalChunks + chunkOffset) * vNumHead + vHeadIdx) * stateBlockSize;

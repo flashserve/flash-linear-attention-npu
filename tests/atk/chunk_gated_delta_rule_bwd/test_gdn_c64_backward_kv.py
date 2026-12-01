@@ -1,4 +1,4 @@
-"""DAV_2201 BF16 C64 backward dimension regression."""
+"""DAV_2201 C64 backward dimension and state dtype regression."""
 import importlib.util
 import os
 from pathlib import Path
@@ -36,6 +36,27 @@ def load_reference():
     ),
 )
 def test_backward_c64_bf16_kv(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht):
+    check_backward(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht,
+                   torch.bfloat16, torch.bfloat16, torch.bfloat16)
+
+
+@pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="set GDN_TEST_DEVICE for NPU execution")
+@pytest.mark.parametrize(
+    ("dim", "layout", "tokens", "hk", "hv", "boundaries", "has_state", "has_dht", "state_dtype", "dht_dtype"),
+    (
+        (32, "BSND", 65, 2, 4, None, True, True, torch.float32, torch.float32),
+        (60, "TND", 129, 2, 4, (0, 15, 80, 129), True, True, torch.float16, torch.float16),
+        (64, "BSND", 65, 1, 4, None, False, True, torch.float32, torch.float32),
+        (100, "NTD", 129, 2, 4, (0, 15, 15, 129), True, True, torch.float32, torch.float16),
+        (128, "BNSD", 131, 2, 2, None, True, True, torch.float16, torch.float32),
+    ),
+)
+def test_backward_c64_fp16_kv(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht, state_dtype, dht_dtype):
+    check_backward(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht,
+                   torch.float16, state_dtype, dht_dtype)
+
+
+def check_backward(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht, dtype, state_dtype, dht_dtype):
     import torch_npu
     from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_bwd
 
@@ -49,15 +70,15 @@ def test_backward_c64_bf16_kv(dim, layout, tokens, hk, hv, boundaries, has_state
     case = ref.GdnCase(batch, hk, hv, tokens, dim, dim, 64, scale,
                        "state_initial_final" if has_state else "state_zero_final", boundaries)
     rng = torch.Generator().manual_seed(42)
-    q = F.normalize(torch.randn(batch, hk, tokens, dim, generator=rng), dim=-1).bfloat16()
-    k = F.normalize(torch.randn(q.shape, generator=rng), dim=-1).bfloat16()
-    v = torch.randn(batch, hv, tokens, dim, generator=rng).bfloat16()
+    q = F.normalize(torch.randn(batch, hk, tokens, dim, generator=rng), dim=-1).to(dtype)
+    k = F.normalize(torch.randn(q.shape, generator=rng), dim=-1).to(dtype)
+    v = torch.randn(batch, hv, tokens, dim, generator=rng).to(dtype)
     g = F.logsigmoid(torch.rand(batch, tokens, hv, generator=rng))
     beta = torch.rand(g.shape, generator=rng).sigmoid()
-    do = torch.randn(batch, tokens, hv, dim, generator=rng).bfloat16()
+    do = torch.randn(batch, tokens, hv, dim, generator=rng).to(dtype)
     state_shape = (case.sequence_count, hv, dim, dim)
-    h0 = (0.05 * torch.randn(state_shape, generator=rng)).bfloat16() if has_state else None
-    dht = torch.randn(state_shape, generator=rng).bfloat16() if has_dht else None
+    h0 = (0.05 * torch.randn(state_shape, generator=rng)).to(state_dtype) if has_state else None
+    dht = torch.randn(state_shape, generator=rng).to(dht_dtype) if has_dht else None
 
     cumsum, a = ref._compute_cumsum_and_a(k, g, beta, case)
     public_inputs = (q, k, v, beta, g) + ((h0,) if has_state else ())
@@ -75,7 +96,7 @@ def test_backward_c64_bf16_kv(dim, layout, tokens, hk, hv, boundaries, has_state
         expected = (*[x.transpose(1, 2).contiguous() for x in expected[:3]], *expected[3:])
     actual = npu_chunk_gated_delta_rule_bwd(
         *(x.to(device) for x in qkv), cumsum.float().to(device), beta.to(device),
-        a.bfloat16().to(device), do.to(device), scale, layout=layout,
+        a.to(dtype).to(device), do.to(device), scale, layout=layout,
         cu_seqlens=boundaries, chunk_indices=ref.canonical_chunk_indices(boundaries, 64),
         initial_state=h0.to(device) if h0 is not None else None,
         dht=dht.to(device) if dht is not None else None,

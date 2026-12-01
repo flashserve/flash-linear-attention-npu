@@ -134,6 +134,9 @@ executor cache 的隔离方式见[设计说明](../chunk_gated_delta_rule_bwd_fi
   入口将 Q/K/V、dO、可选初始状态与 dht 的特征轴补零到 128，使用原来的逻辑 scale。
   BF16 `A=[B,Hv,T,64]`、累计 gate 和序列元数据直接传给反向，dq/dk/dv/dh0 裁回逻辑尺寸。
   小尺寸组合当前使用 K-first 和已处理的 g/beta，直接 ACLNN 调用使用物理 K/V。
+- DAV_2201 基础 C64 反向支持 FP16 Q/K/V、前向 FP16 A 和 FP16 dO。FP16 路径使用自然指数、K-first 状态和已处理的 Q/K 与 beta。
+  可选 h0、dht 各自支持 FP16/FP32，dh0 沿用 h0 的 dtype。g 和 beta 在核内按 FP32 计算，输出梯度沿用对应输入的 dtype。
+  ACLNN 使用物理 K/V=128，Python 稳定入口复用等宽 32/60/64/100 的特征补齐和梯度裁剪。
 - 支持 `Hv/Hk` 为 1～16 的整数，覆盖 MHA 和 GVA。
 - 支持固定长度和变长序列；变长模式要求物理 `B=1`。
 - 支持 `BNSD`、`BSND`、`NTD` 和 `TND` 四种四维公开布局。
