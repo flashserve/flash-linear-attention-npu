@@ -736,11 +736,8 @@ def _apply_output_policy(outputs: tuple, spec: dict) -> tuple:
     ):
         selected[10] = None
     if int(spec["chunk_size"]) == 32:
-        # chunk32 不导出 gk 或其它 recompute 中间量；disable_recompute=False 时
-        # 保留公开 Aqk/Akk，其余情况隐藏所有未实现槽位。
+        # chunk32 不导出 gk 或其它 recompute 中间量；Aqk/Akk 始终保留比较。
         selected[2] = None
-        if _as_bool(spec["disable_recompute"]):
-            selected[3:5] = [None] * 2
         selected[5:11] = [None] * 6
     return tuple(selected)
 
