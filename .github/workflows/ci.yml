@@ -452,9 +452,11 @@ jobs:
             const params = { ...context.repo, run_id: Number(process.env.PROBE_RUN_ID) };
             const routes = {};
             const deadline = Date.now() + 60_000;
-            try {
-              do {
-                const { data } = await github.rest.actions.listJobsForWorkflowRun(params);
+            while (Date.now() < deadline) {
+              try {
+                const { data } = await github.rest.actions.listJobsForWorkflowRun({
+                  ...params, request: { timeout: Math.max(1, deadline - Date.now()) },
+                });
                 for (const platform of ['a2', 'a5']) {
                   const job = data.jobs.find(job => job.name === 'probe-' + platform);
                   if (job?.status !== 'completed') continue;
@@ -465,11 +467,16 @@ jobs:
                     routes[platform] = health?.conclusion === 'failure' ? 'fla-ci-standby' : 'npu';
                   }
                 }
-                if (routes.a2 && routes.a5) break;
-                await new Promise(resolve => setTimeout(resolve, 5000));
-              } while (Date.now() < deadline);
-            } catch (error) {
-              core.warning('Runner probe results unavailable: ' + error.message);
+              } catch (error) {
+                if (error.status !== 404) {
+                  core.warning('Runner probe results unavailable: ' + error.message);
+                  break;
+                }
+                core.info('Runner probe jobs are not visible yet (404).');
+              }
+              if (routes.a2 && routes.a5) break;
+              const wait = Math.min(5000, deadline - Date.now());
+              if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
             }
             for (const platform of ['a2', 'a5']) {
               const label = routes[platform] || 'npu';
