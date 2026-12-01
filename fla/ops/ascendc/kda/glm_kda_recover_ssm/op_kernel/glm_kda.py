@@ -164,7 +164,7 @@ def copy_output_weight(dst, src, column, column_count, selective: tla.Constexpr,
 
 @tla.jit
 def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, component_pitch, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, stream_tiles: tla.Constexpr, warm_weight: tla.Constexpr, lead_qkv: tla.Constexpr, output_phase: tla.Constexpr, cut, input_weight: tla.Constexpr=False, offload_q=False, short_weights: tla.Constexpr=False,
-            release_half: tla.Constexpr=False, prefix_event=None, publish_early: tla.Constexpr=False, cube_group=None, c2v=None, v2c=None, ready_round=0):
+            release_half: tla.Constexpr=False, prefix_event=None, publish_early: tla.Constexpr=False, cube_group=None, c2v=None, v2c=None, ready_round=0, reuse_input:tla.Constexpr=False):
     """BF16 linear, FP32 accumulation. Output phases 1 and 2 keep the K prefix
     in L0C and resume from cut; phase 0 computes the full K reduction.
     """
@@ -201,7 +201,7 @@ def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, 
     pin_activation = False
     if tla.const_expr(output_phase > 0 or (short_weights and input_weight)):
         pin_activation = m <= 16 and panel_end - panel_begin <= 4
-        if pin_activation:
+        if pin_activation and not reuse_input and not release_half:
             for slab in tla.range(panel_begin, panel_end, 1):
                 source_a = tla.tile_view(x, tla.make_shape(16, 1024), tla.make_coord(0, slab))
                 held_a = tla.make_tensor_like(a1 + (slab - panel_begin) * (16 * 1024), source_a)
@@ -257,7 +257,12 @@ def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, 
                 if tile == tla.arch.block_idx() and j == panel_begin + 2:
                     w_slot = tla.Int32(2)
             lb = tla.make_tensor_like(b1 + w_slot * (1024 * 64), b)
-            if not pin_activation:
+            # The first column fills every resident activation slab. The next group of
+            # input heads reads those same L1 addresses before the output projection starts.
+            load_activation = not pin_activation
+            if tla.const_expr(release_half and not reuse_input and (input_weight or output_phase > 0)):
+                load_activation = load_activation or tile == tla.arch.block_idx()
+            if load_activation:
                 tla.copy(la, a)
             partial_ready = False
             if tla.const_expr(release_half and (input_weight or output_phase == 1) and not warm_weight):
@@ -447,11 +452,18 @@ def convolve(merged: tla.Tensor, coeff: tla.Tensor, conv: tla.Tensor,
 
 
 @tla.jit
+def head_token_rows(buf: tla.Tensor, plane: tla.Constexpr):
+    """Eight BF16 token rows for a 128-channel head owned by this Vector core."""
+    return tla.make_tensor(buf.ptr + plane * 1024,
+        tla.make_layout(tla.make_shape(8, 128), tla.make_stride(128, 1)))
+
+
+@tla.jit
 def convolve_qkv(merged: tla.Tensor, coeff: tla.Tensor, conv: tla.Tensor,
              filtered: tla.Tensor, starts: tla.Tensor, pages: tla.Tensor,
              counts: tla.Tensor, records: tla.Tensor, pending: tla.Tensor,
              page_stride: tla.Int64, channel_stride: tla.Int64, time_stride: tla.Int64,
-             index_stride: int, batch: int, heads: int, deferred: int, mapped: int, first_head, active_heads):
+             index_stride: int, batch: int, heads: int, deferred: int, mapped: int, first_head, active_heads, local_head: tla.Constexpr=False, packet=None):
     width = (heads * 384).to(tla.Int64)
     for chain in tla.range(tla.arch.sub_block_idx() * tla.arch.block_num() + tla.arch.block_idx(), batch * active_heads, tla.arch.block_num() * 2):
         b = chain // active_heads
@@ -486,20 +498,25 @@ def convolve_qkv(merged: tla.Tensor, coeff: tla.Tensor, conv: tla.Tensor,
             shape = tla.make_shape(length, 128)
             source_q = tla.make_tensor(merged.ptr + begin.to(tla.Int64) * merged.origin_shape[1].to(tla.Int64) + feature,
                 tla.make_layout(shape, tla.make_stride(merged.origin_shape[1], 1)))
-            output_q = tla.make_tensor(filtered.ptr + begin.to(tla.Int64) * width + feature,
-                tla.make_layout(shape, tla.make_stride(width, 1)))
             window_q = tla.make_tensor(conv.ptr + base + time_stride + time_stride,
                 tla.make_layout(shape, tla.make_stride(time_stride, channel_stride)))
             source_k = tla.make_tensor(merged.ptr + begin.to(tla.Int64) * merged.origin_shape[1].to(tla.Int64) + feature + (heads * 128).to(tla.Int64),
                 tla.make_layout(shape, tla.make_stride(merged.origin_shape[1], 1)))
-            output_k = tla.make_tensor(filtered.ptr + begin.to(tla.Int64) * width + feature + (heads * 128).to(tla.Int64),
-                tla.make_layout(shape, tla.make_stride(width, 1)))
             window_k = tla.make_tensor(conv.ptr + base + time_stride + time_stride + (heads * 128).to(tla.Int64) * channel_stride,
                 tla.make_layout(shape, tla.make_stride(time_stride, channel_stride)))
             source_v = tla.make_tensor(merged.ptr + begin.to(tla.Int64) * merged.origin_shape[1].to(tla.Int64) + feature + (heads * 256).to(tla.Int64),
                 tla.make_layout(shape, tla.make_stride(merged.origin_shape[1], 1)))
-            output_v = tla.make_tensor(filtered.ptr + begin.to(tla.Int64) * width + feature + (heads * 256).to(tla.Int64),
-                tla.make_layout(shape, tla.make_stride(width, 1)))
+            if tla.const_expr(local_head):
+                output_q = head_token_rows(packet, 0)
+                output_k = head_token_rows(packet, 1)
+                output_v = head_token_rows(packet, 2)
+            else:
+                output_q = tla.make_tensor(filtered.ptr + begin.to(tla.Int64) * width + feature,
+                    tla.make_layout(shape, tla.make_stride(width, 1)))
+                output_k = tla.make_tensor(filtered.ptr + begin.to(tla.Int64) * width + feature + (heads * 128).to(tla.Int64),
+                    tla.make_layout(shape, tla.make_stride(width, 1)))
+                output_v = tla.make_tensor(filtered.ptr + begin.to(tla.Int64) * width + feature + (heads * 256).to(tla.Int64),
+                    tla.make_layout(shape, tla.make_stride(width, 1)))
             window_v = tla.make_tensor(conv.ptr + base + time_stride + time_stride + (heads * 256).to(tla.Int64) * channel_stride,
                 tla.make_layout(shape, tla.make_stride(time_stride, channel_stride)))
             with tla.vec.func(mode="simt", thread_block_dim=512):
@@ -794,7 +811,7 @@ def verify_short_chain(
     kg_pitch,
     u_base,
     cache_mode,
-    store_raw_gate,
+    store_raw_gate, local_head: tla.Constexpr=False, packet=None, rank_store=None,
 ):
     """Evaluate an ordinary Verify chain while its per-token factors fit on chip."""
     # Four 8 x 128 FP32 planes hold normalized K, scaled Q, decay and the gate denominator.
@@ -810,16 +827,23 @@ def verify_short_chain(
     packet_shape = tla.make_shape(length, 128)
     recurrent_layout = tla.make_layout(packet_shape, tla.make_stride(tla.Int64(3) * width, 1))
     gating_layout = tla.make_layout(packet_shape, tla.make_stride(width, 1))
-    queries = tla.make_tensor(filtered.ptr + filtered_begin, recurrent_layout)
-    keys_in = tla.make_tensor(filtered.ptr + filtered_begin + width, recurrent_layout)
-    decay_logits = tla.make_tensor(decay_raw.ptr + current + feature, gating_layout)
-    gate_logits = tla.make_tensor(gate.ptr + current + feature, gating_layout)
     beta_at = begin.to(tla.Int64) * merged.origin_shape[1].to(tla.Int64) + (heads * 384 + h).to(tla.Int64)
     beta_logits = tla.make_tensor(
         merged.ptr + beta_at,
         tla.make_layout(tla.make_shape(length, 1), tla.make_stride(merged.origin_shape[1], 1)),
     )
-    values = tla.make_tensor(filtered.ptr + filtered_begin + width + width, recurrent_layout)
+    if tla.const_expr(local_head):
+        queries = head_token_rows(packet, 0)
+        keys_in = head_token_rows(packet, 1)
+        decay_logits = head_token_rows(rank_store, 0)
+        gate_logits = head_token_rows(rank_store, 1)
+        values = head_token_rows(packet, 2)
+    else:
+        queries = tla.make_tensor(filtered.ptr + filtered_begin, recurrent_layout)
+        keys_in = tla.make_tensor(filtered.ptr + filtered_begin + width, recurrent_layout)
+        decay_logits = tla.make_tensor(decay_raw.ptr + current + feature, gating_layout)
+        gate_logits = tla.make_tensor(gate.ptr + current + feature, gating_layout)
+        values = tla.make_tensor(filtered.ptr + filtered_begin + width + width, recurrent_layout)
     prepare_verify_tokens(
         queries,
         keys_in,
@@ -870,7 +894,7 @@ def recur(merged: tla.Tensor, filtered: tla.Tensor, decay_raw: tla.Tensor,
           pages: tla.Tensor, rows: tla.Tensor, pending: tla.Tensor, gated: tla.Tensor,
           state_pitch: tla.Int64, u_pitch: tla.Int64, kg_pitch: tla.Int64,
           page_stride: int, heads: int, capacity: int, batch: int, deferred: int,
-          mapped: int, cache_mode: int, store_raw_gate: int, lower: float, eps: float, first_head, active_heads, single_pass: tla.Constexpr, local: tla.Tensor):
+          mapped: int, cache_mode: int, store_raw_gate: int, lower: float, eps: float, first_head, active_heads, single_pass: tla.Constexpr, local: tla.Tensor, local_head: tla.Constexpr=False, packet=None, rank_store=None):
     state_type = state.ptr.dtype
     vec_ptr = tla.allocate(515, tla.Float32, tla.AddressSpace.ub, 256)
     shared = tla.make_tensor(vec_ptr, tla.make_layout(tla.make_shape(515), tla.make_stride(1)))
@@ -984,7 +1008,7 @@ def recur(merged: tla.Tensor, filtered: tla.Tensor, decay_raw: tla.Tensor,
                 verify_short_chain(
                     merged, filtered, decay_raw, gate, gated, kg, u, decay_cache,
                     normalized_key_cache, dt_vec, norm, local, sums, a, lower, eps, begin,
-                    end, row, heads, h, capacity, width, feature, kg_pitch, u_base, cache_mode, store_raw_gate,
+                    end, row, heads, h, capacity, width, feature, kg_pitch, u_base, cache_mode, store_raw_gate, local_head, packet, rank_store,
                 )
             else:
                 for t in tla.range(begin, end, 1):
@@ -1217,29 +1241,29 @@ def take_gated(event):
 
 
 @tla.jit
-def guarded_low_rank(fa: tla.Tensor, ga: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, raw: tla.Tensor, gate: tla.Tensor, buf: tla.Tensor, first, head_count):
+def guarded_low_rank(fa: tla.Tensor, ga: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, buf: tla.Tensor, first, head_count, rank_store: tla.Tensor, merged_width):
     core = tla.arch.sub_block_idx() * tla.arch.block_num() + tla.arch.block_idx()
     token_count = fa.origin_shape[0]
     if core < head_count:
         h = first + core
-        info = tla.allocate(2048, tla.Float32, tla.AddressSpace.ub, 256)
+        info = rank_store.ptr + 2048
         small = tla.make_tensor(info, tla.make_layout(tla.make_shape(2048), tla.make_stride(1)))
         layout = tla.make_layout(tla.make_shape(1, 16384), tla.make_stride(16384, 1), layoutTag=tla.arch.RowMajor)
-        rank_src_f = tla.make_tensor(fa.ptr, tla.make_layout(tla.make_shape(8, 128), tla.make_stride((raw.origin_shape[1] // 128) * 385 + 256, 1)))
-        rank_dst_f = tla.make_tensor(raw.ptr + h.to(tla.Int64) * tla.Int64(128), tla.make_layout(tla.make_shape(8,128), tla.make_stride(raw.origin_shape[1], 1)))
+        rank_src_f = tla.make_tensor(fa.ptr, tla.make_layout(tla.make_shape(8, 128), tla.make_stride(merged_width, 1)))
+        rank_dst_f = head_token_rows(rank_store, 0)
         source_weight_f = tla.make_tensor(wf.ptr + h.to(tla.Int64) * tla.Int64(16384), layout)
         df = tla.make_tensor(buf.ptr + 0, layout)
         tla.copy(df, source_weight_f)
-        rank_src_g = tla.make_tensor(ga.ptr, tla.make_layout(tla.make_shape(8, 128), tla.make_stride((raw.origin_shape[1] // 128) * 385 + 256, 1)))
-        rank_dst_g = tla.make_tensor(gate.ptr + h.to(tla.Int64) * tla.Int64(128), tla.make_layout(tla.make_shape(8,128), tla.make_stride(raw.origin_shape[1], 1)))
+        rank_src_g = tla.make_tensor(ga.ptr, tla.make_layout(tla.make_shape(8, 128), tla.make_stride(merged_width, 1)))
+        rank_dst_g = head_token_rows(rank_store, 1)
         source_weight_g = tla.make_tensor(wg.ptr + h.to(tla.Int64) * tla.Int64(16384), layout)
         dg = tla.make_tensor(buf.ptr + 16384, layout)
         tla.copy(dg, source_weight_g)
         with tla.vec.func(mode="simt", thread_block_dim=1024):
             tid, _, _ = tla.arch.thread_idx()
             if tid < token_count * 128:
-                small[0 + tid] = rank_src_f[tid // 128, tid % 128].to(tla.Float32)
-                small[1024 + tid] = rank_src_g[tid // 128, tid % 128].to(tla.Float32)
+                small[0 + tid] = rank_src_f[tid // 128, tid % 128]
+                small[1024 + tid] = rank_src_g[tid // 128, tid % 128]
         tla.pipe_barrier(tla.pipes.ALL)
         with tla.vec.func(mode="simt", thread_block_dim=1024):
             lane_id, _, _ = tla.arch.thread_idx()
@@ -1257,11 +1281,11 @@ def guarded_low_rank(fa: tla.Tensor, ga: tla.Tensor, wf: tla.Tensor, wg: tla.Ten
                 for k8 in tla.range(0, 16, 1):
                     k = k8 * 8 + lane
                     wt_f = buf[0 + channel * 128 + k].to(tla.Float32)
-                    sum_f0 = sum_f0 + wt_f * small[0 + t0 * 128 + k]
-                    sum_f1 = sum_f1 + wt_f * small[0 + t1 * 128 + k]
+                    sum_f0 = sum_f0 + wt_f * small[0 + t0 * 128 + k].to(tla.Float32)
+                    sum_f1 = sum_f1 + wt_f * small[0 + t1 * 128 + k].to(tla.Float32)
                     wt_g = buf[16384 + channel * 128 + k].to(tla.Float32)
-                    sum_g0 = sum_g0 + wt_g * small[1024 + t0 * 128 + k]
-                    sum_g1 = sum_g1 + wt_g * small[1024 + t1 * 128 + k]
+                    sum_g0 = sum_g0 + wt_g * small[1024 + t0 * 128 + k].to(tla.Float32)
+                    sum_g1 = sum_g1 + wt_g * small[1024 + t1 * 128 + k].to(tla.Float32)
                 sum_f0 = sum_f0 + tla.arch.shuffle_sync_down(sum_f0, 4, 8)
                 sum_f0 = sum_f0 + tla.arch.shuffle_sync_down(sum_f0, 2, 8)
                 sum_f0 = sum_f0 + tla.arch.shuffle_sync_down(sum_f0, 1, 8)
@@ -1380,7 +1404,7 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
         if tla.const_expr(overlap_heads):
             project(x, wi, merged, 0, first_group * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, True, 0, 0, single_pass, offload_q, short_weights=short_weights, release_half=overlap_heads, prefix_event=prefix_event, publish_early=True, cube_group=cube_group, c2v=c2v, v2c=v2c, ready_round=ready_round)
             publish_projection(cube_group,head_a_all)
-            project(x, wi, merged, first_group * 128, (heads-first_group) * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass, short_weights=short_weights, release_half=overlap_heads, prefix_event=prefix_event)
+            project(x, wi, merged, first_group * 128, (heads-first_group) * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass, short_weights=short_weights, release_half=overlap_heads, prefix_event=prefix_event, reuse_input=True)
             publish_projection(cube_group,head_b_all)
             take_gated(gated_a_all)
         else:
@@ -1469,6 +1493,13 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
         local = tla.make_tensor(state_ptr, tla.make_layout(tla.make_shape(16384), tla.make_stride(1)))
         row_scratch = tla.allocate(8 * 4096, tla.BFloat16, tla.AddressSpace.ub, 256)
         ub_rows = tla.make_tensor(row_scratch, tla.make_layout(tla.make_shape(32768), tla.make_stride(1)))
+        if tla.const_expr(overlap_heads):
+            # Two BF16 input planes and two BF16 output planes occupy the former
+            # 8 KiB FP32 input scratch. The Q/K/V planes reuse the retired weight buffer.
+            rank_ptr = tla.allocate(4096, tla.BFloat16, tla.AddressSpace.ub, 256)
+            rank_store = tla.make_tensor(rank_ptr, tla.make_layout(tla.make_shape(4096), tla.make_stride(1)))
+        else:
+            rank_store = ub_rows
         if offload_q:
             early_vector_q(x, wi, merged, ub_rows)
         if tla.const_expr(not overlap_heads):
@@ -1486,7 +1517,7 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
                 partial_load_state(local,state,pages,starts,state_pitch,index_stride,batch,vfirst,vgroup)
                 if wave==0:
                     barrier_v(c2v,v2c)
-                guarded_low_rank(fa,ga,wf,wg,raw,gate,ub_rows,vfirst,vgroup)
+                guarded_low_rank(fa, ga, wf, wg, ub_rows, vfirst, vgroup, rank_store, merged.origin_shape[1])
                 if wave==0:
                     if worker>=early_heads:
                         take_projection(head_a_all)
@@ -1503,14 +1534,14 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
             if tla.const_expr(single_pass):
                 convolve_qkv(merged, coeff, conv, filtered, starts, pages, counts, rows, pending,
                          conv_page, conv_channel, conv_time, index_stride, batch, heads,
-                         deferred, mapped, vfirst, vgroup)
+                         deferred, mapped, vfirst, vgroup, overlap_heads, ub_rows)
             else:
                 convolve(merged, coeff, conv, filtered, starts, pages, counts, rows, pending,
                          conv_page, conv_channel, conv_time, index_stride, batch, heads,
                          deferred, mapped, vfirst, vgroup)
             recur(merged, filtered, raw, gate, gamma, a_log, bias, state, u, kg, decay_cache, normalized_key_cache, starts,
                   pages, rows, pending, gated, state_pitch, u_pitch, kg_pitch, index_stride,
-                  heads, capacity, batch, deferred, mapped, cache_mode, store_raw_gate, lower, eps, vfirst, vgroup, single_pass, local)
+                  heads, capacity, batch, deferred, mapped, cache_mode, store_raw_gate, lower, eps, vfirst, vgroup, single_pass, local, overlap_heads, ub_rows, rank_store)
             if tla.const_expr(overlap_heads):
                 if wave == 0:
                     if worker < early_heads:
