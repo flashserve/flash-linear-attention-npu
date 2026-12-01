@@ -1,7 +1,10 @@
 """Keep one A5 gate schedulable on either native Linux CPU architecture."""
 
+import base64
 import json
+import os
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -42,18 +45,55 @@ class A5RunnerArchitectureTest(unittest.TestCase):
             for field in ("pool_label", "hardware_label"):
                 self.assertEqual(probe_slot[field], self.platforms[probe_slot["platform"]][field])
 
-    def test_route_uses_each_platform_probe_and_bounds_wait_for_busy_or_offline_hosts(self):
+    def probe_jobs(self, a2, a5):
+        health_step = self.probe["steps"][-1]["name"]
+        return [{"name": "probe-" + platform, "status": "queued" if state == "queued" else "completed",
+                 "conclusion": state, "steps": [{"name": health_step, "conclusion": state}]}
+                for platform, state in (("a2", a2), ("a5", a5))]
+
+    @unittest.skipUnless(os.name == "posix", "requires a Linux runner")
+    def test_probe_prepares_the_build_scripts_in_an_empty_runner_workspace(self):
+        self.assertFalse(any("uses" in step and step["uses"].startswith("actions/checkout@")
+                             for step in self.probe["steps"]))
+        prepare = next(step for step in self.probe["steps"] if step.get("id") == "prepare")
+        scripts = {name: (ROOT / "ci" / (name + ".sh")).read_bytes() for name in ("detect_npu", "run_ci_container")}
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "output"
+            env = dict(os.environ, RUNNER_TEMP=temp, GITHUB_OUTPUT=str(output))
+            for name, script in scripts.items():
+                env[name.upper()] = base64.b64encode(script).decode("ascii")
+            subprocess.run(["bash", "-c", prepare["run"]], cwd=temp, env=env, check=True)
+            key, path = output.read_text().strip().split("=", 1)
+            self.assertEqual(key, "dir")
+            for name, script in scripts.items():
+                self.assertEqual((Path(path) / "ci" / (name + ".sh")).read_bytes(), script)
+
+    def run_route(self, responses):
         route = next(step for step in self.routing["steps"] if step.get("id") == "route")
         harness = """
             const results = {};
-            const jobs = JSON.parse(process.argv[1]);
-            const github = {rest:{actions:{listJobsForWorkflowRun: async () => ({data:{jobs}})}}};
+            const responses = JSON.parse(process.argv[1]);
+            let calls = 0;
+            async function listJobsForWorkflowRun() {
+              const response = responses[Math.min(calls++, responses.length - 1)];
+              if (typeof response === 'number') {
+                throw Object.assign(new Error('HTTP ' + response), {status: response});
+              }
+              return {data: {jobs: response}};
+            }
+            const github = {rest: {actions: {listJobsForWorkflowRun}}};
             const context = {repo: {}};
             const core = {info() {}, warning() {}, setOutput(k,v) {results[k]=v}};
             let now = 0;
             Date.now = () => now;
             const setTimeout = (cb, ms) => {now += ms; if (now > 120000) throw Error('Unbounded poll'); cb()};
         """
+        script = (harness + "(async () => {" + route["with"]["script"] +
+                  "})().then(() => console.log(JSON.stringify({results, calls, elapsed: now})))")
+        out = subprocess.check_output(["node", "-e", script, json.dumps(responses)], text=True, timeout=5)
+        return json.loads(out)
+
+    def test_route_uses_each_platform_probe_and_bounds_wait_for_busy_or_offline_hosts(self):
         for states, expected in [
             (("success", "success"), ("fla-ci-preferred", "fla-ci-preferred")),
             (("failure", "success"), ("fla-ci-standby", "fla-ci-preferred")),
@@ -61,14 +101,28 @@ class A5RunnerArchitectureTest(unittest.TestCase):
             (("queued", "queued"), ("npu", "npu")),
             (("skipped", "cancelled"), ("npu", "npu")),
         ]:
-            jobs = [{"name": "probe-" + p, "status": "queued" if s == "queued" else "completed",
-                     "conclusion": s, "steps": [{"name": self.probe["steps"][-1]["name"], "conclusion": s}]}
-                    for p, s in zip(("a2", "a5"), states)]
-            script = (harness + "(async () => {" + route["with"]["script"] +
-                      "})().then(() => {if(now > 60000) process.exit(1); console.log(JSON.stringify(results))})")
             with self.subTest(states=states):
-                out = subprocess.check_output(["node", "-e", script, json.dumps(jobs)], text=True, timeout=5)
-                self.assertEqual(json.loads(out), dict(zip(("a2", "a5"), expected)))
+                run = self.run_route([self.probe_jobs(*states)])
+                self.assertEqual(run["results"], dict(zip(("a2", "a5"), expected)))
+                self.assertLessEqual(run["elapsed"], 60_000)
+
+    def test_route_waits_for_newly_dispatched_jobs_after_404(self):
+        for a2, expected in (("success", "fla-ci-preferred"), ("failure", "fla-ci-standby")):
+            with self.subTest(a2=a2):
+                run = self.run_route([404, [], self.probe_jobs("queued", "success"), self.probe_jobs(a2, "success")])
+                self.assertEqual(run["results"], {"a2": expected, "a5": "fla-ci-preferred"})
+                self.assertEqual(run["calls"], 4)
+                self.assertEqual(run["elapsed"], 15_000)
+
+    def test_route_keeps_known_results_when_404_persists_until_timeout(self):
+        run = self.run_route([self.probe_jobs("queued", "success"), 404])
+        self.assertEqual(run["results"], {"a2": "npu", "a5": "fla-ci-preferred"})
+        self.assertGreater(run["calls"], 2)
+        self.assertEqual(run["elapsed"], 60_000)
+
+    def test_route_stops_immediately_on_permission_error(self):
+        run = self.run_route([403])
+        self.assertEqual(run, {"results": {"a2": "npu", "a5": "npu"}, "calls": 1, "elapsed": 0})
 
     def test_a5_schedules_on_native_x64_and_arm64_runners(self):
         common = {"self-hosted", "Linux", "npu", "ascend950", "flash-linear-attention-npu-a5"}
