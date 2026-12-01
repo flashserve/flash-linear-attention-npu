@@ -36,10 +36,8 @@ class GdnCase:
         return len(self.cu_seqlens) - 1 if self.cu_seqlens is not None else self.batch
 
     def validate(self) -> None:
-        if self.key_dim != 128:
-            raise ValueError(f"GDN Phase6 要求 K=128，实际为 {self.key_dim}")
-        if self.value_dim not in (128, 256):
-            raise ValueError(f"GDN Phase6 要求 V=128/256，实际为 {self.value_dim}")
+        if self.key_dim <= 0 or self.value_dim <= 0:
+            raise ValueError(f"K/V 必须为正数，实际为 {self.key_dim}/{self.value_dim}")
         if self.chunk_size not in (64, 128):
             raise ValueError(f"chunk_size 必须为 64/128，实际为 {self.chunk_size}")
         if self.k_heads <= 0 or self.v_heads <= 0 or self.v_heads % self.k_heads != 0:

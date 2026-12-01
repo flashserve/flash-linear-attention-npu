@@ -278,12 +278,12 @@ public:
         tiling_.T = T;
         tiling_.K = K;
         tiling_.V = V;
-        OP_CHECK_IF(V != RECOMPUTE_W_U_FWD_V_DIM_128 && V != RECOMPUTE_W_U_FWD_V_DIM_256,
-                    OP_LOGE(ctx_.nodeName,
-                            "Check value dim V failed: only %ld or %ld is supported, but get %ld.",
-                            RECOMPUTE_W_U_FWD_V_DIM_128, RECOMPUTE_W_U_FWD_V_DIM_256, V),
-                    return ge::GRAPH_FAILED);
         chunkSize = static_cast<int64_t>(ctx_.chunkSize);
+        const bool smallEqualDims = chunkSize == RECOMPUTE_W_U_FWD_CHUNK_SIZE_64 &&
+            K == V && (K == 32 || K == 64);
+        OP_CHECK_IF(!smallEqualDims && V != RECOMPUTE_W_U_FWD_V_DIM_128 && V != RECOMPUTE_W_U_FWD_V_DIM_256,
+                    OP_LOGE(ctx_.nodeName, "Unsupported recompute W/U K/V pair: %ld/%ld.", K, V),
+                    return ge::GRAPH_FAILED);
         OP_CHECK_IF(chunkSize != RECOMPUTE_W_U_FWD_CHUNK_SIZE_64 && chunkSize != RECOMPUTE_W_U_FWD_CHUNK_SIZE_128,
                     OP_LOGE(ctx_.nodeName,
                             "Check attr chunkSize failed, the chunkSize should be 64 or 128, but get %ld.", chunkSize),

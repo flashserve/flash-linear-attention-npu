@@ -269,15 +269,18 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
     const bool hasCu = cuDesc != nullptr && cuShape != nullptr;
     const bool hasChunks = chunkDesc != nullptr && chunkShape != nullptr;
     const bool isVarlen = hasCu || hasChunks;
+    const bool legacyHeadDims = kDim == SUPPORTED_K_DIM &&
+        (vDim == SUPPORTED_V_DIM_128 || vDim == SUPPORTED_V_DIM_256);
+    const bool smallHeadDims = platform_ascendc::PlatformAscendC(context->GetPlatformInfo()).GetCurNpuArch() == NpuArch::DAV_2201 &&
+        kDim == vDim && (kDim == 32 || kDim == 64);
     if ((!isFp16 && !isBf16) ||
-                    batch <= 0 || heads <= 0 || tokens <= 0 || kDim != SUPPORTED_K_DIM ||
-                    (vDim != SUPPORTED_V_DIM_128 && vDim != SUPPORTED_V_DIM_256) ||
+                    batch <= 0 || heads <= 0 || tokens <= 0 || (!legacyHeadDims && !smallHeadDims) ||
                     valueHeads <= 0 || (valueHeads % heads) != 0) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
                     OP_NAME, "B,Hk,Hv,T,K,V",
                     std::to_string(batch) + "," + std::to_string(heads) + "," + std::to_string(valueHeads) +
                         "," + std::to_string(tokens) + "," + std::to_string(kDim) + "," + std::to_string(vDim),
-                    "positive B/Hk/T, Hk divides Hv, K=128, V=128/256");
+                    "positive B/Hk/T, Hk divides Hv, and supported K/V pair");
         return ge::GRAPH_FAILED;
     }
     if (!(qkvLayout == 1 ? IsShape(kShape, {batch, tokens, heads, kDim}) :
@@ -327,6 +330,7 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
     uint64_t varlenChunks = 0;
     if (outputFinalState == nullptr || chunkSize == nullptr ||
                     (*chunkSize != CHUNK_64 && *chunkSize != CHUNK_128) ||
+                    (smallHeadDims && *chunkSize != CHUNK_64) ||
                     context->GetOptionalInputDesc(INPUT_GK) != nullptr || hasCu != hasChunks ||
                     (isVarlen && (cuDesc->GetDataType() != ge::DT_INT64 ||
                                   chunkDesc->GetDataType() != ge::DT_INT64 ||
@@ -341,13 +345,11 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
     }
     if (rawGLayout == 1 &&
                     (platform.GetCurNpuArch() != NpuArch::DAV_2201 ||
-                     kDim != SUPPORTED_K_DIM ||
-                     (vDim != SUPPORTED_V_DIM_128 && vDim != SUPPORTED_V_DIM_256) ||
-                     (*chunkSize != CHUNK_64 && *chunkSize != CHUNK_128) ||
+                     (!legacyHeadDims && !smallHeadDims) ||
                      (isVarlen && batch != 1))) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
                     OP_NAME, "raw_g_layout,soc,K,V,chunkSize,B", "raw_g_layout=1",
-                    "raw_g_layout=1 requires DAV_2201, K=128, V=128/256, BT64/128 and varlen B=1");
+                    "raw_g_layout=1 requires DAV_2201 and varlen B=1");
         return ge::GRAPH_FAILED;
     }
     if (rawGLayout == 1 && static_cast<uint64_t>(valueHeads) > MAX_PREPARE_HEADS) {
@@ -460,7 +462,7 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
     abc.Hv = static_cast<uint64_t>(valueHeads);
     abc.hvPerHk = static_cast<uint64_t>(valueHeads / heads);
     abc.T = static_cast<uint64_t>(tokens);
-    abc.K = SUPPORTED_K_DIM;
+    abc.K = static_cast<uint64_t>(kDim);
     abc.BT = static_cast<uint64_t>(*chunkSize);
     abc.NT = numChunks;
     // ABC produces one KKT/solve tile per value head. K is shared by the
@@ -635,7 +637,7 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
         return ge::GRAPH_FAILED;
     }
     rawTiling->SetDataSize(rawTilingSize);
-    if (useFp32Solve && rawGLayout == 1 && oLayout == 1) {
+    if (useFp32Solve && rawGLayout == 1 && oLayout == 1 && legacyHeadDims) {
         // V128/256 x BT64/128 x QKV BHTD/BTHD，prepared 和序列优先 O 固定。
         const uint32_t staticKey = TILING_KEY_STATIC_BASE +
             (vDim == SUPPORTED_V_DIM_256 ? 4U : 0U) +

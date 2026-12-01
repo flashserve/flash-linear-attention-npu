@@ -370,9 +370,11 @@ __aicore__ inline void RecomputeWUFwdVectorProcess<kType, betaType,
                     uint64_t perchannelResOffset = 0;
                     uint8_t repeatStride = ValueDim() * sizeof(float32_t) / ONE_BLOCK_32;
                     while (perchannelResOffset < ValueDim()) {
+                        const uint64_t remaining = ValueDim() - perchannelResOffset;
+                        const uint64_t lanes = remaining < FP32_PER_REPEAT_64 ? remaining : FP32_PER_REPEAT_64;
                         Mul(tensorVFp32[perchannelResOffset], tensorVFp32[perchannelResOffset], tensorBetaBrcbFP32,
-                            FP32_PER_REPEAT_64, curRowNum, {1, 1, 0, repeatStride, repeatStride, 1});
-                        perchannelResOffset += FP32_PER_REPEAT_64;
+                            lanes, curRowNum, {1, 1, 0, repeatStride, repeatStride, 1});
+                        perchannelResOffset += lanes;
                     }
                     PipeBarrier<PIPE_V>();
                     // cast
@@ -466,9 +468,11 @@ __aicore__ inline void RecomputeWUFwdVectorProcess<kType, betaType,
                     uint64_t perchannelResOffset = 0;
                     uint8_t repeatStride = K * sizeof(float32_t) / ONE_BLOCK_32;
                     while (perchannelResOffset < K) {
+                        const uint64_t remaining = K - perchannelResOffset;
+                        const uint64_t lanes = remaining < FP32_PER_REPEAT_64 ? remaining : FP32_PER_REPEAT_64;
                         Mul(tensorKFp32[perchannelResOffset], tensorKFp32[perchannelResOffset], tensorBetaBrcbFP32,
-                            FP32_PER_REPEAT_64, curRowNum, {1, 1, 0, repeatStride, repeatStride, 1});
-                        perchannelResOffset += FP32_PER_REPEAT_64;
+                            lanes, curRowNum, {1, 1, 0, repeatStride, repeatStride, 1});
+                        perchannelResOffset += lanes;
                     }
                     PipeBarrier<PIPE_V>();
                     Cast(tensorOut, tensorKFp32, RoundMode::CAST_RINT, K * curRowNum);

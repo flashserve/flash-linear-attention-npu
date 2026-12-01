@@ -502,9 +502,10 @@ static bool UsePreparedCumsum(const ChunkGatedDeltaRuleFwdParams &params,
 {
     return IsDav2201Device() && !UsePreparePath(params) &&
            info.hv <= CUMSUM_PREPARE_MAX_HEADS &&
-           info.kDim == HEAD_DIM_128 &&
-           (info.vDim == HEAD_DIM_128 ||
-            info.vDim == CHUNK_GATED_DELTA_RULE_FWD_V256) &&
+           ((info.kDim == HEAD_DIM_128 &&
+             (info.vDim == HEAD_DIM_128 || info.vDim == CHUNK_GATED_DELTA_RULE_FWD_V256)) ||
+            (params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64 &&
+             info.kDim == info.vDim && (info.kDim == 32 || info.kDim == 64))) &&
            (params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64 ||
             params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_128);
 }
@@ -966,11 +967,15 @@ static aclnnStatus CheckParams(const ChunkGatedDeltaRuleFwdParams &params)
             "GVA requires Hv divisible by Hk");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (!(info.kDim == HEAD_DIM_128 &&
-          (info.vDim == HEAD_DIM_128 || info.vDim == CHUNK_GATED_DELTA_RULE_FWD_V256))) {
+    const bool legacyHeadDims = info.kDim == HEAD_DIM_128 &&
+        (info.vDim == HEAD_DIM_128 || info.vDim == CHUNK_GATED_DELTA_RULE_FWD_V256);
+    const bool smallHeadDims = IsDav2201Device() &&
+        params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64 &&
+        info.kDim == info.vDim && (info.kDim == 32 || info.kDim == 64);
+    if (!legacyHeadDims && !smallHeadDims) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "K/V", std::to_string(info.kDim) + "," + std::to_string(info.vDim),
-            "composite GDN core supports K=128 and V=128/256");
+            "expected K=128 with V=128/256, or DAV_2201 C64 with K=V in {32,64}");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (params.gCumsumOutOptional != nullptr) {
