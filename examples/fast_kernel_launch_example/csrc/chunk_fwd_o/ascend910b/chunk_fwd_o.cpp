@@ -157,7 +157,7 @@ __global__ __aicore__ void chunk_fwd_o_kernel(GM_ADDR q, GM_ADDR k, GM_ADDR v, G
         return;
     }
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    GDN::ChunkFwdOKernelImpl<InputT, GT, float>(q, k, v, h, g, cu_seqlens, chunk_offsets, o, user, &tilingData);
+    GDN::ChunkFwdOKernelImpl<InputT, GT, float, false>(q, k, v, h, g, cu_seqlens, chunk_offsets, o, user, &tilingData);
 }
 
 template <typename InputT, typename GT>
