@@ -1,0 +1,32 @@
+name: NPU runner availability
+on: workflow_dispatch
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: probe-${{ matrix.platform }}
+    if: github.ref_protected && github.ref_type == 'branch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: a2
+            hardware_label: arm64
+            pool_label: flash-linear-attention-npu
+          - platform: a5
+            hardware_label: ascend950
+            pool_label: flash-linear-attention-npu-a5
+    runs-on: [self-hosted, linux, npu, fla-ci-preferred, "${{ matrix.hardware_label }}", "${{ matrix.pool_label }}"]
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: ci-runner-probe
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Check preferred NPU availability
+        env:
+          CI_FULL_RESOURCE_RUNNER_IPS: ${{ vars.CI_FULL_RESOURCE_RUNNER_IPS }}
+          CI_NPU_LOCK_DIR: /home/huangjunzhe/ci/tmp/npu-locks
+        run: bash ci-runner-probe/ci/run_ci_container.sh --probe-preferred
