@@ -408,8 +408,9 @@ extern "C" aclnnStatus aclnnChunkKdaBwdIntra(
     L2_DFX_PHASE_2(aclnnChunkKdaBwdIntra);
     const aclnnStatus runRet = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
     if (runRet != ACLNN_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: operator launch failed, rc=%d", __func__,
-                               static_cast<int>(runRet));
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "executor",
+            "executor execution failed");
         return runRet;
     }
     return ACLNN_SUCCESS;

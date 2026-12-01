@@ -837,14 +837,16 @@ aclnnStatus CheckParams(const ChunkKdaFwdPrepareParams &params)
     return CheckOutputShapes(params, info);
 }
 
-aclnnStatus MakeContiguous(const aclTensor *&tensor, aclOpExecutor *executor)
+aclnnStatus MakeContiguous(const aclTensor *&tensor, aclOpExecutor *executor, const char *name)
 {
     if (tensor == nullptr || IsContiguous(tensor)) {
         return ACLNN_SUCCESS;
     }
     tensor = l0op::Contiguous(tensor, executor);
     if (!(tensor != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: tensor != nullptr failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, name,
+            "input tensor contiguous conversion failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     return ACLNN_SUCCESS;
@@ -857,7 +859,7 @@ aclnnStatus MakeInputsContiguous(ChunkKdaFwdPrepareParams &params,
         &params.q, &params.k, &params.v, &params.g, &params.beta,
         &params.aLogOptional, &params.dtBiasOptional};
     for (const aclTensor **input : inputs) {
-        const aclnnStatus status = MakeContiguous(*input, executor);
+        const aclnnStatus status = MakeContiguous(*input, executor, "input");
         if (status != ACLNN_SUCCESS) {
             return status;
         }
@@ -941,8 +943,9 @@ aclnnStatus aclnnChunkKdaFwdPrepareGetWorkspaceSize(
 
     auto uniqueExecutor = CREATE_EXECUTOR();
     if (uniqueExecutor.get() == nullptr) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME,
-                           "%s: CREATE_EXECUTOR returned nullptr; propagate the resource first error.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "executor",
+            "executor is nullptr");
         return ACLNN_ERR_INNER_CREATE_EXECUTOR;
     }
     aclOpExecutor *executorPtr = uniqueExecutor.get();
@@ -1007,7 +1010,9 @@ aclnnStatus aclnnChunkKdaFwdPrepareGetWorkspaceSize(
         params.kHatOut, params.qRstdOut, params.kRstdOut, params.betaEffOut,
         GetOutputMode(params), executorPtr);
     if (!(result[0] != nullptr && result[1] != nullptr && result[3] != nullptr && result[4] != nullptr && result[6] != nullptr && result[7] != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: result[0] != nullptr && result[1] != nullptr && result[3] != nullptr && result[4] != nullptr && result[6] != nullptr && result[7] != nullptr failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "ChunkKdaFwdPrepare",
+            "L0 interface execution failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
 
@@ -1025,8 +1030,9 @@ aclnnStatus aclnnChunkKdaFwdPrepare(
     L2_DFX_PHASE_2(aclnnChunkKdaFwdPrepare);
     const aclnnStatus runRet = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
     if (runRet != ACLNN_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: operator launch failed, rc=%d", __func__,
-                               static_cast<int>(runRet));
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "executor",
+            "executor execution failed");
         return runRet;
     }
     return ACLNN_SUCCESS;
