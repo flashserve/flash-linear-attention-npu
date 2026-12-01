@@ -13,7 +13,7 @@ from daily_plan import daily_plan
 from verdict import passed
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from smoke_cache import ResultCache
+from smoke_cache import ResultCache, source_digest
 
 HERE = Path(__file__).resolve().parent
 
@@ -102,11 +102,19 @@ def main():
         print("[CI][MODELS] No model cases registered", flush=True)
         return 0
     save(path, report)
+    model_sources = None
+    if cache.root:
+        root = HERE.parents[1]
+        try:
+            model_sources = source_digest(root, (p for folder in ("ci/model_cases", "examples", "tests/atk/smoke")
+                                                 for p in (root / folder).rglob("*.py")))
+        except OSError as exc:
+            print(f"[smoke-cache] Cannot identify model sources, running fresh: {exc}", file=sys.stderr)
     for case in cases:
         ident = case["id"]
         detail = args.report_dir / (ident + ".json")
-        key = cache.key("model", [args.platform, case])
-        entry = cache.get(key)
+        key = cache.key("model", [model_sources, args.platform, case])
+        entry = cache.get(key) if model_sources else None
         if entry and passed(case, entry["value"], args.platform):
             print(f"[smoke-cache] HIT model {ident} from {entry['origin']}", flush=True)
             save(detail, dict(entry["value"], cache={"hit": True, "origin": entry["origin"], "key": key}))
@@ -122,9 +130,9 @@ def main():
             save(detail, dict(case, passed=False, error=f"Case process exited {run.returncode} without a report"))
         row = json.loads(detail.read_bytes())
         ok = run.returncode == 0 and passed(case, row, args.platform)
-        if ok:
+        if ok and model_sources:
             cache.put(key, row)
-        save(detail, dict(row, cache={"hit": False, "key": key if cache.root else None}))
+        save(detail, dict(row, cache={"hit": False, "key": key if model_sources else None}))
         report["cases"][ident] = ok
         save(path, report)
     report["cache_hits"] = hits

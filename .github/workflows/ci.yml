@@ -692,13 +692,19 @@ jobs:
         working-directory: repo
         run: |
           set -euo pipefail
-          # PR code can write test output. Only checkouts with the same executable source
-          # share writable snapshots. Each case also keys its effective runtime and input data.
-          source=$(git ls-files --stage -z -- . ':(exclude,glob)**/*.md' \
-            ':(exclude,glob)tests/atk/smoke/cases/*/*/*.json' ':(exclude,glob)tests/atk/smoke/cases/*/suite.json' \
-            ':(exclude,glob)ci/model_cases/*_cases.json' | sha256sum)
-          source=${source%% *}
-          echo "prefix=npu-smoke-v2-${{ matrix.platform }}-${{ runner.arch }}-$source-" >> "$GITHUB_OUTPUT"
+          # Isolate PR-supplied executable changes. Already-merged changes are trusted;
+          # the container also fingerprints the installed artifacts and operator references.
+          source=$(
+            {
+              git ls-tree -rz HEAD -- .github/workflows/ci.yml ci/run_checks.sh ci/run_ci_container.sh ci/smoke_cache.py &&
+              git diff --raw --no-abbrev --no-renames --no-ext-diff -z "$NPU_CI_BASE_SHA" HEAD -- . \
+                ':(exclude,icase,glob)**/*.md' \
+                ':(exclude,glob)tests/atk/smoke/cases/*/*/cases.json' \
+                ':(exclude,glob)tests/atk/smoke/cases/*/suite.json' \
+                ':(exclude,glob)ci/model_cases/*_cases.json'
+            } | sha256sum
+          )
+          echo "prefix=npu-smoke-v3-${{ matrix.platform }}-${{ runner.arch }}-${source%% *}-" >> "$GITHUB_OUTPUT"
 
       - name: 恢复同平台的冒烟通过结果
         id: smoke_restore
