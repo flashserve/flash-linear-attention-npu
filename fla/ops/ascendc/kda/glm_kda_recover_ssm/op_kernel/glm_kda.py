@@ -132,7 +132,7 @@ def expand_output_gate(ga: tla.Tensor, wg: tla.Tensor, gate: tla.Tensor,
 
 
 @tla.jit
-def load_group_weight(dst, src, keep):
+def load_group_weight(dst, src, keep, prefix_event=None, release_half: tla.Constexpr=False):
     for stripe in tla.range(0, 4, 1):
         origin = tla.make_coord(stripe, 0)
         block = tla.tile_view(src, tla.make_shape(256, 64), origin)
@@ -141,6 +141,9 @@ def load_group_weight(dst, src, keep):
             tla.copy(target, block)
         else:
             tla.copy(target, block, cache_policy=tla.params.CachePolicy.DISABLE)
+        if tla.const_expr(release_half):
+            if stripe == 1:
+                tla.set_flag(prefix_event)
 
 
 @tla.jit
@@ -159,7 +162,7 @@ def copy_output_weight(dst, src, column, column_count, selective: tla.Constexpr)
 
 @tla.jit
 def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, component_pitch, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, stream_tiles: tla.Constexpr, warm_weight: tla.Constexpr, lead_qkv: tla.Constexpr, output_phase: tla.Constexpr, cut, input_weight: tla.Constexpr=False, offload_q=False, short_weights: tla.Constexpr=False,
-            publish_early: tla.Constexpr=False, cube_group=None, c2v=None, v2c=None, ready_round=0):
+            release_half: tla.Constexpr=False, prefix_event=None, publish_early: tla.Constexpr=False, cube_group=None, c2v=None, v2c=None, ready_round=0):
     """BF16 linear, FP32 accumulation. Output phases 1 and 2 keep the K prefix
     in L0C and resume from cut; phase 0 computes the full K reduction.
     """
@@ -254,7 +257,15 @@ def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, 
             lb = tla.make_tensor_like(b1 + w_slot * (1024 * 64), b)
             if not pin_activation:
                 tla.copy(la, a)
-            if tla.const_expr(warm_weight):
+            partial_ready = False
+            if tla.const_expr(release_half and (input_weight or output_phase == 1) and not warm_weight):
+                partial_ready = (j + 1) * 1024 <= k and (c + 1) * 64 <= weight_t.origin_shape[1]
+            if partial_ready:
+                allow_cache = keep_weight
+                if tla.const_expr(output_phase == 1):
+                    allow_cache = 2 * c < (weight_t.origin_shape[1] + 63) // 64
+                load_group_weight(lb, b, allow_cache, prefix_event, True)
+            elif tla.const_expr(warm_weight):
                 warmed = 2
                 if tla.const_expr(output_phase == 2):
                     warmed = 3
@@ -279,11 +290,16 @@ def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, 
                 else:
                     load_weight_panel(lb, b, c, streaming_input, (j + 1) * 1024 <= k and (c + 1) * 64 <= weight_t.origin_shape[1], j)
             tla.set_flag(l1_ready)
-            tla.wait_flag(l1_ready)
+            if partial_ready:
+                tla.wait_flag(prefix_event)
+            else:
+                tla.wait_flag(l1_ready)
             remaining = k - j * 1024
             if remaining > 1024:
                 remaining = tla.Int32(1024)
             for sub in tla.range(0, (remaining + 255) // 256, 1):
+                if partial_ready and sub == 2:
+                    tla.wait_flag(l1_ready)
                 ap = tla.tile_view(la, tla.make_shape(16, 256), tla.make_coord(0, sub))
                 bp = tla.tile_view(lb, tla.make_shape(256, 64), tla.make_coord(sub, 0))
                 depth = sub % 2
@@ -1182,17 +1198,18 @@ def take_projection(event):
 
 
 @tla.jit
-def publish_gated(event):
+def publish_gated(group, event):
     tla.pipe_barrier(tla.pipes.ALL)
+    tla.cross_core_set_flag(group, tla.arch.MTE3)
+    tla.cross_core_wait_flag(group, tla.arch.SCALAR)
     tla.cross_core_set_flag(event, tla.arch.MTE3, aiv_id=0)
     tla.cross_core_set_flag(event, tla.arch.MTE3, aiv_id=1)
 
 
 @tla.jit
-def take_gated(group, event):
+def take_gated(event):
     tla.cross_core_wait_flag(event, tla.arch.SCALAR, aiv_id=0)
     tla.cross_core_wait_flag(event, tla.arch.SCALAR, aiv_id=1)
-    finish_cube_group(group)
 
 
 @tla.jit
@@ -1297,12 +1314,14 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
     l0_odd = tla.flag("l0_odd_free", tla.arch.CUBE, tla.arch.MTE1)
     l1_ready = tla.flag("l1_ready", tla.arch.MTE2, tla.arch.MTE1)
     l0_ready = tla.flag("l0_ready", tla.arch.MTE1, tla.arch.CUBE)
+    prefix_event = tla.flag("weight_half_ready", tla.arch.MTE2, tla.arch.MTE1)
     acc_ready = tla.flag("acc_ready", tla.arch.CUBE, tla.arch.FIX)
     acc_free = tla.flag("acc_free", tla.arch.FIX, tla.arch.CUBE)
     cube_group = tla.cross_flag("cube_group", mode=0)
     c2v = tla.cross_flag("from_cube", mode=4)
     v2c = tla.cross_flag("from_vector", mode=4)
     if tla.const_expr(overlap_heads):
+        vec_done = tla.cross_flag("all_gated_writers", mode=0)
         head_a_all = tla.cross_flag("head_a_all", mode=4)
         head_b_all = tla.cross_flag("head_b_all", mode=4)
         gated_a_all = tla.cross_flag("gated_a_all", mode=4)
@@ -1355,27 +1374,27 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
     ready_round = ((heads + 319) // 64 + 6 * early_heads + tla.arch.block_num() - 1) // tla.arch.block_num()
     with tla.cube():
         if tla.const_expr(overlap_heads):
-            project(x, wi, merged, 0, first_group * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, True, 0, 0, single_pass, offload_q, short_weights=short_weights, publish_early=True, cube_group=cube_group, c2v=c2v, v2c=v2c, ready_round=ready_round)
+            project(x, wi, merged, 0, first_group * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, True, 0, 0, single_pass, offload_q, short_weights=short_weights, release_half=overlap_heads, prefix_event=prefix_event, publish_early=True, cube_group=cube_group, c2v=c2v, v2c=v2c, ready_round=ready_round)
             publish_projection(cube_group,head_a_all)
-            project(x, wi, merged, first_group * 128, (heads-first_group) * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass, short_weights=short_weights)
+            project(x, wi, merged, first_group * 128, (heads-first_group) * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass, short_weights=short_weights, release_half=overlap_heads, prefix_event=prefix_event)
             publish_projection(cube_group,head_b_all)
-            take_gated(cube_group,gated_a_all)
+            take_gated(gated_a_all)
         else:
             # A packed row can share a cache line between beta and the last V channels.
             # Finish the whole projection before Vector reads any such row.
             if heads % 64 == 0:
                 if tla.const_expr(single_pass):
-                    project(x, wi, merged, 0, first_group * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, True, 0, 0, single_pass, offload_q, short_weights=short_weights)
+                    project(x, wi, merged, 0, first_group * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, True, 0, 0, single_pass, offload_q, short_weights=short_weights, release_half=overlap_heads, prefix_event=prefix_event)
                 else:
-                    project(x, wi, merged, 3 * p, heads + 256, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass, short_weights=short_weights)
+                    project(x, wi, merged, 3 * p, heads + 256, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass, short_weights=short_weights, release_half=overlap_heads, prefix_event=prefix_event)
             else:
-                project(x, wi, merged, 0, heads * 385 + 256, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass, short_weights=short_weights)
+                project(x, wi, merged, 0, heads * 385 + 256, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass, short_weights=short_weights, release_half=overlap_heads, prefix_event=prefix_event)
             barrier_c(cube_group, c2v, v2c)
             if heads % 16 != 0:
                 barrier_c(cube_group, c2v, v2c)
-            project(fa, wf, raw, 0, p, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, short_weights=short_weights)
+            project(fa, wf, raw, 0, p, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, short_weights=short_weights, release_half=overlap_heads, prefix_event=prefix_event)
             if tla.const_expr(not single_pass):
-                project(ga, wg, gate, 0, p, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, short_weights=short_weights)
+                project(ga, wg, gate, 0, p, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, short_weights=short_weights, release_half=overlap_heads, prefix_event=prefix_event)
             for wave in tla.range(0, waves, 1):
                 first = wave * first_group
                 group = heads - first
@@ -1383,13 +1402,13 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
                     group = first_group
                 if tla.const_expr(single_pass):
                     if not vector_gate:
-                        project(ga, wg, gate, first * 128, group * 128, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, short_weights=short_weights)
+                        project(ga, wg, gate, first * 128, group * 128, 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, short_weights=short_weights, release_half=overlap_heads, prefix_event=prefix_event)
                 if heads % 64 == 0:
                     if tla.const_expr(single_pass):
                         if wave > 0:
-                            project(x, wi, merged, first * 128, group * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass, short_weights=short_weights)
+                            project(x, wi, merged, first * 128, group * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass, short_weights=short_weights, release_half=overlap_heads, prefix_event=prefix_event)
                     else:
-                        project(x, wi, merged, first * 128, group * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass, short_weights=short_weights)
+                        project(x, wi, merged, first * 128, group * 128, p, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, False, False, 0, 0, single_pass, short_weights=short_weights, release_half=overlap_heads, prefix_event=prefix_event)
                 barrier_c(cube_group, c2v, v2c)
         if tla.const_expr(single_pass):
             # The initial Wo panels are independent of the gated activation produced by Vector.
@@ -1397,7 +1416,7 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
             column_tiles = (wo.origin_shape[1] + 63) // 64
             panel = first_tile % column_tiles
             if split_output:
-                project(gated, wo, out, 0, wo.origin_shape[1], 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, True, False, False, 1, cut, short_weights=short_weights)
+                project(gated, wo, out, 0, wo.origin_shape[1], 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, True, False, False, 1, cut, short_weights=short_weights, release_half=overlap_heads, prefix_event=prefix_event)
             if split_output and large_short_input and not short_weights:
                 # Warm the remaining Wo panels while Vector finishes the final head group.
                 remaining_tiles = (p + 1023) // 1024
@@ -1431,16 +1450,16 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
                         l1_weight = tla.make_tensor_like(b1 + (j % 2) * (1024 * 64), weight)
                         copy_output_weight(l1_weight, weight, panel, column_tiles, short_weights)
         if tla.const_expr(overlap_heads):
-            take_gated(cube_group, gated_b_all)
+            take_gated(gated_b_all)
         else:
             barrier_c(cube_group, c2v, v2c)
         if tla.const_expr(single_pass):
             if split_output:
-                project(gated, wo, out, 0, wo.origin_shape[1], 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, True, True, False, 2, cut, short_weights=short_weights)
+                project(gated, wo, out, 0, wo.origin_shape[1], 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, True, True, False, 2, cut, short_weights=short_weights, release_half=overlap_heads, prefix_event=prefix_event)
             else:
-                project(gated, wo, out, 0, wo.origin_shape[1], 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, single_pass, False, 0, 0, short_weights=short_weights)
+                project(gated, wo, out, 0, wo.origin_shape[1], 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, single_pass, False, 0, 0, short_weights=short_weights, release_half=overlap_heads, prefix_event=prefix_event)
         else:
-            project(gated, wo, out, 0, wo.origin_shape[1], 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, single_pass, False, 0, 0, short_weights=short_weights)
+            project(gated, wo, out, 0, wo.origin_shape[1], 0, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, l1_ready, l0_ready, acc_ready, acc_free, single_pass, single_pass, False, 0, 0, short_weights=short_weights, release_half=overlap_heads, prefix_event=prefix_event)
     with tla.vector():
         state_ptr = tla.allocate(16384, tla.Float32, tla.AddressSpace.ub, 256)
         local = tla.make_tensor(state_ptr, tla.make_layout(tla.make_shape(16384), tla.make_stride(1)))
@@ -1492,8 +1511,8 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
                 if wave == 0:
                     if worker < early_heads:
                         take_projection(head_a_all)
-                    publish_gated(gated_a_all)
+                    publish_gated(vec_done, gated_a_all)
                 else:
-                    publish_gated(gated_b_all)
+                    publish_gated(vec_done, gated_b_all)
         if tla.const_expr(not overlap_heads):
             barrier_v(c2v, v2c)
