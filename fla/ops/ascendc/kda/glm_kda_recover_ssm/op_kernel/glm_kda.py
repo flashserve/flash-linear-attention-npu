@@ -147,11 +147,13 @@ def load_group_weight(dst, src, keep, prefix_event=None, release_half: tla.Const
 
 
 @tla.jit
-def copy_output_weight(dst, src, column, column_count, selective: tla.Constexpr):
+def copy_output_weight(dst, src, column, column_count, selective: tla.Constexpr, rotate_slabs: tla.Constexpr=False, k_panel=0):
     if tla.const_expr(selective):
         keep = 2 * column < column_count
         if src.origin_shape[0] == 1024 and src.origin_shape[1] == 64:
-            load_group_weight(dst, src, keep)
+            if tla.const_expr(rotate_slabs):
+                keep=(k_panel+column//4)%4<2
+            load_group_weight(dst,src,keep)
         elif keep:
             tla.copy(dst, src)
         else:
@@ -261,9 +263,11 @@ def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, 
             if tla.const_expr(release_half and (input_weight or output_phase == 1) and not warm_weight):
                 partial_ready = (j + 1) * 1024 <= k and (c + 1) * 64 <= weight_t.origin_shape[1]
             if partial_ready:
-                allow_cache = keep_weight
+                # Alternate hot and streamed K slabs across neighboring column groups.
+                cache_band = (j + c // 4) % 4
+                allow_cache = cache_band == 0
                 if tla.const_expr(output_phase == 1):
-                    allow_cache = 2 * c < (weight_t.origin_shape[1] + 63) // 64
+                    allow_cache = cache_band < 2
                 load_group_weight(lb, b, allow_cache, prefix_event, True)
             elif tla.const_expr(warm_weight):
                 warmed = 2
@@ -276,7 +280,7 @@ def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, 
                         else:
                             copy_weight_tile(lb, b, c, streaming_input)
                     elif tla.const_expr(short_weights and output_phase > 0):
-                        copy_output_weight(lb, b, c, (weight_t.origin_shape[1] + 63) // 64, True)
+                        copy_output_weight(lb, b, c, (weight_t.origin_shape[1] + 63) // 64, True, release_half, j)
                     else:
                         load_weight_panel(lb, b, c, streaming_input, (j + 1) * 1024 <= k and (c + 1) * 64 <= weight_t.origin_shape[1], j)
             else:
@@ -286,7 +290,7 @@ def project(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, first_col, n, 
                     else:
                         copy_weight_tile(lb, b, c, streaming_input)
                 elif tla.const_expr(short_weights and output_phase > 0):
-                    copy_output_weight(lb, b, c, (weight_t.origin_shape[1] + 63) // 64, True)
+                    copy_output_weight(lb, b, c, (weight_t.origin_shape[1] + 63) // 64, True, release_half, j)
                 else:
                     load_weight_panel(lb, b, c, streaming_input, (j + 1) * 1024 <= k and (c + 1) * 64 <= weight_t.origin_shape[1], j)
             tla.set_flag(l1_ready)
@@ -1439,7 +1443,7 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
             if split_output and first_tile < output_tiles and (cut + 2) * 1024 < p:
                 third_weight = tla.tile_view(wo, tla.make_shape(1024, 64), tla.make_coord(cut + 2, panel))
                 third_slot = tla.make_tensor_like(b1 + 2 * (1024 * 64), third_weight)
-                copy_output_weight(third_slot, third_weight, panel, column_tiles, short_weights)
+                copy_output_weight(third_slot, third_weight, panel, column_tiles, short_weights, overlap_heads, cut + 2)
             if first_tile < output_tiles:
                 for slot in tla.range(0, 2, 1):
                     j = slot
@@ -1448,7 +1452,7 @@ def glm_verify(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo
                     if j * 1024 < p:
                         weight = tla.tile_view(wo, tla.make_shape(1024, 64), tla.make_coord(j, panel))
                         l1_weight = tla.make_tensor_like(b1 + (j % 2) * (1024 * 64), weight)
-                        copy_output_weight(l1_weight, weight, panel, column_tiles, short_weights)
+                        copy_output_weight(l1_weight, weight, panel, column_tiles, short_weights, overlap_heads, j)
         if tla.const_expr(overlap_heads):
             take_gated(gated_b_all)
         else:
