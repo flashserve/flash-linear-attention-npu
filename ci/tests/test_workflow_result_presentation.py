@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -796,42 +797,46 @@ globalThis.core = {
         self.assertIn('repo/.ci-tmp/container-tmp', workflow)
         self.assertIn('rm -rf -- "$container_tmp_path"', workflow)
 
-    @unittest.skipUnless(os.name == "posix" and os.getuid() != 0, "requires a non-root runner")
+    @unittest.skipUnless(os.name == "posix" and os.getuid() != 0 and shutil.which("docker"),
+                         "requires a non-root Docker runner")
     def test_cleanup_recovers_private_wheel_directories(self):
         step = next(step for step in self.matrix_steps if "cleanup_directories=" in step.get("run", ""))
         self.assertEqual(step["if"], "always()")
         self.assertEqual(step["env"]["NPU_CI_JOB_STATUS"], "${{ job.status }}")
+        image = "ubuntu:24.04"
         for status in ("success", "failure", "cancelled"):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                scratch = root / "container-a5-101-1"
-                private = scratch / "site"
-                private.mkdir(parents=True)
-                (private / "wheel.py").touch()
-                private.chmod(0o500)
+                run_id = str(time.time_ns())
+                name = f"fla-npu-ci-a5-{run_id}-1"
+                scratch = root / f"container-a5-{run_id}-1"
+                scratch.mkdir()
+                docker = ["docker", "run", "--rm", "--network", "none", "-v", f"{scratch}:/scratch"]
                 sentinel = root / "keep"
                 sentinel.touch()
                 (scratch / "outside").symlink_to(sentinel)
-                docker = root / "docker"
-                docker.write_text(
-                    "#!/bin/sh\nset -eu\necho \"$*\" >> docker-calls\n"
-                    "case $1 in\n  ps) echo 123abc;;\n  stop) :;;\n"
-                    "  run) chmod u+rwx \"$CI_HOST_TMPDIR/site\";;\n  *) exit 2;;\nesac\n"
-                )
-                docker.chmod(0o755)
-                script = step["run"].replace("/home/huangjunzhe/ci/tmp", tmp)
-                env = dict(os.environ, PATH=tmp + ":" + os.environ["PATH"], TMPDIR=tmp,
-                           CI_ACCURACY_PLATFORM="a5", GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1",
+                env = dict(os.environ, TMPDIR=tmp,
+                           CI_ACCURACY_PLATFORM="a5", GITHUB_RUN_ID=run_id, GITHUB_RUN_ATTEMPT="1",
                            CI_RAW_LOG_FILE=".ci-tmp/log", CI_HOST_TMPDIR=str(scratch),
-                           CI_IMAGE="ci-image", NPU_CI_JOB_STATUS=status)
-                subprocess.run(["bash", "-ec", script], cwd=root, env=env, check=True)
-                self.assertFalse(scratch.exists())
-                self.assertTrue(sentinel.is_file())
-                calls = (root / "docker-calls").read_text().splitlines()
-                self.assertIn(f"src={scratch},dst=/ci-tmp,bind-recursive=disabled", calls[-1])
-                self.assertIn("--entrypoint find ci-image /ci-tmp -xdev -type d", calls[-1])
-                self.assertEqual([c.split()[0] for c in calls],
-                                 ["ps", "stop", "run"] if status == "cancelled" else ["run"])
+                           CI_IMAGE=image, NPU_CI_JOB_STATUS=status)
+                fixture = "mkdir -p /scratch/site && touch /scratch/site/wheel.py && chmod 0500 /scratch/site"
+                try:
+                    rc = subprocess.run(docker + [image, "sh", "-c", fixture + (" && exit 19" if status == "failure" else "")])
+                    self.assertEqual(rc.returncode, 19 if status == "failure" else 0)
+                    self.assertEqual((scratch / "site").stat().st_uid, 0)
+                    self.assertFalse(os.access(scratch / "site", os.W_OK))
+                    if status == "cancelled":
+                        subprocess.run(docker + ["-d", "--name", name, image, "sleep", "120"], check=True)
+                    script = step["run"].replace("/home/huangjunzhe/ci/tmp", tmp)
+                    subprocess.run(["bash", "-ec", script], cwd=root, env=env, check=True)
+                    self.assertFalse(scratch.exists())
+                    self.assertTrue(sentinel.is_file())
+                    self.assertFalse(subprocess.check_output(["docker", "ps", "-q", "--filter", f"name=^/{name}$"]).strip())
+                finally:
+                    if status == "cancelled":
+                        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+                    if (scratch / "site").exists():
+                        subprocess.run(docker + [image, "rm", "-rf", "--", "/scratch/site"], check=True)
 
     def test_status_contexts_are_consistent_across_workflows_and_protection(self):
         sources = (
