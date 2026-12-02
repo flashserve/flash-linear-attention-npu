@@ -43,7 +43,7 @@ struct WorkspaceLayout {
     uint64_t coreBytes;
 };
 
-GDN_UP_CONSTEXPR WorkspaceLayout MakeWorkspaceLayout(uint64_t bt, uint64_t v, uint64_t g)
+GDN_UP_CONSTEXPR WorkspaceLayout MakeWorkspaceLayout(uint64_t bt, uint64_t v, uint64_t g, uint64_t elementBytes = 2)
 {
     WorkspaceLayout p{};
     p.taskHeadCapacity = kTaskTokenBudget / bt;
@@ -55,8 +55,8 @@ GDN_UP_CONSTEXPR WorkspaceLayout MakeWorkspaceLayout(uint64_t bt, uint64_t v, ui
     p.resultOffset = p.d1Offset + bt * 32 * sizeof(float);
     const uint64_t solveEnd = p.resultOffset + bt * bt / 4 * sizeof(float);
     p.kbgOffset = Align512(solveEnd);
-    p.vbOffset = p.kbgOffset + bt * 128 * 2;
-    const uint64_t rhsEnd = p.vbOffset + bt * v * 2;
+    p.vbOffset = p.kbgOffset + bt * 128 * elementBytes;
+    const uint64_t rhsEnd = p.vbOffset + bt * v * elementBytes;
     p.headBytes = Align512(rhsEnd);
     p.slotBytes = p.slotHeadCapacity * p.headBytes;
     // 固定按最大 HK 数预留，host 的每组步长只依赖 BT/V；实际只写 hkPerTask 份。

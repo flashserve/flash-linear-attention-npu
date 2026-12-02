@@ -47,7 +47,9 @@ extern "C" __global__ __aicore__ void chunk_gated_delta_rule_fwd_prepare(
             args.normQ = q; args.normK = k; args.qHat = q_hat; args.k = k_hat;
             args.qRstd = q_rstd; args.kRstd = k_rstd;
         }
-        if (t->bt == 64) {
+        if constexpr (std::is_same_v<DTYPE_Q, float>) {
+            GdnUnifiedPrepare::RunStandalone<float, 128, 64>(args, norm);
+        } else if (t->bt == 64) {
             if (t->valueDim == 128) GdnUnifiedPrepare::RunStandalone<DTYPE_Q, 128, 64>(args, norm);
             else GdnUnifiedPrepare::RunStandalone<DTYPE_Q, 256, 64>(args, norm);
         } else {

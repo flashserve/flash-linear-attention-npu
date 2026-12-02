@@ -56,7 +56,7 @@ inline ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdPrepareArch22(gert::TilingCo
     const auto *betaDesc = context->GetInputDesc(PREPARE_INPUT_BETA);
     if (!qDesc || !kDesc || !vDesc || !gDesc || !betaDesc) return ge::GRAPH_FAILED;
     const auto dtype = qDesc->GetDataType();
-    if ((dtype != ge::DT_BF16 && dtype != ge::DT_FLOAT16) || kDesc->GetDataType() != dtype ||
+    if ((dtype != ge::DT_BF16 && dtype != ge::DT_FLOAT16 && dtype != ge::DT_FLOAT) || kDesc->GetDataType() != dtype ||
         vDesc->GetDataType() != dtype || gDesc->GetDataType() != ge::DT_FLOAT ||
         betaDesc->GetDataType() != ge::DT_FLOAT) return ge::GRAPH_FAILED;
     for (size_t input : {PREPARE_INPUT_A_LOG, PREPARE_INPUT_DT_BIAS}) {
@@ -69,6 +69,8 @@ inline ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdPrepareArch22(gert::TilingCo
     const auto *cu = context->GetOptionalInputShape(PREPARE_INPUT_CU_SEQLENS);
     const auto *indices = context->GetOptionalInputShape(PREPARE_INPUT_CHUNK_INDICES);
     if ((cu != nullptr) != (indices != nullptr) || (bt != 64 && bt != 128)) return ge::GRAPH_FAILED;
+    const bool fp32 = dtype == ge::DT_FLOAT;
+    if (fp32 && (bt != 64 || valueDim != 128 || exp2)) return ge::GRAPH_FAILED;
     const bool varlen = cu != nullptr;
     uint64_t nt = GdnUnifiedPrepare::CeilDiv(static_cast<uint64_t>(tokens), static_cast<uint64_t>(bt));
     if (varlen) {
@@ -103,7 +105,7 @@ inline ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdPrepareArch22(gert::TilingCo
     const platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
     GdnUnifiedPrepare::StandaloneTiling tiling{};
     if (!GdnUnifiedPrepare::MakeStandalonePlan(batch, hk, hv, tokens, bt, valueDim, nt, varlen,
-            platform.GetCoreNumAic(), platform.GetCoreNumAiv(), outputA, tiling) || tiling.cores > UINT32_MAX)
+            platform.GetCoreNumAic(), platform.GetCoreNumAiv(), outputA, tiling, fp32 ? sizeof(float) : 2) || tiling.cores > UINT32_MAX)
         return ge::GRAPH_FAILED;
     tiling.useQkNorm = norm; tiling.useGate = gate; tiling.useDtBias = hasBias;
     tiling.useBetaSigmoid = sigmoid; tiling.allowNegEigval = neg; tiling.useExp2 = exp2;
