@@ -247,10 +247,10 @@ aclnnStatus CheckChunkKdaFwd32Outputs(const ChunkKdaFwdParams &params, const Kda
         OP_LOGE_FOR_INVALID_DTYPE("aclnnChunkKdaFwd", "attnOut", ge::TypeUtils::DataTypeToSerialString(params.attnOut->GetDataType()), "same as q (BF16)");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    const aclTensor *matrices[] = {params.qgOut, params.aqkOut, params.akkOut};
-    const char *names[] = {"qg", "Aqk", "Akk"};
-    const int64_t columns[] = {info.kDim, params.chunkSize, params.chunkSize};
-    for (size_t i = 0; i < 3; ++i) {
+    const aclTensor *matrices[] = {params.qgOut, params.kgOut, params.aqkOut, params.akkOut};
+    const char *names[] = {"qg", "kg", "Aqk", "Akk"};
+    const int64_t columns[] = {info.kDim, info.kDim, params.chunkSize, params.chunkSize};
+    for (size_t i = 0; i < 4; ++i) {
         if (matrices[i] == nullptr) continue;
         if (!IsContiguous(matrices[i])) {
             OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", names[i], "non-contiguous", "contiguous head-major output");
@@ -268,10 +268,9 @@ aclnnStatus CheckChunkKdaFwd32Outputs(const ChunkKdaFwdParams &params, const Kda
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
-    const aclTensor *unsupported[] = {params.gkOut, params.wOut, params.uOut,
-        params.kgOut, params.vNewOut};
-    const char *unsupportedNames[] = {"gkOut", "wOut", "uOut", "kgOut", "vNewOut"};
-    for (size_t i = 0; i < 5; ++i) {
+    const aclTensor *unsupported[] = {params.gkOut, params.wOut, params.uOut, params.vNewOut};
+    const char *unsupportedNames[] = {"gkOut", "wOut", "uOut", "vNewOut"};
+    for (size_t i = 0; i < 4; ++i) {
         if (unsupported[i] != nullptr) {
             OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", unsupportedNames[i], "provided", "nullptr for chunkSize=32");
             return ACLNN_ERR_PARAM_INVALID;
@@ -445,13 +444,17 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
             executor, MakeShape({info.hvNum, totalTok, params.chunkSize}), params.q->GetDataType());
         const aclTensor *packedQg = params.qgOut == nullptr ? nullptr : AllocTensor(
             executor, MakeShape({info.hvNum, totalTok, info.kDim}), params.q->GetDataType());
+        const aclTensor *packedKg = params.kgOut == nullptr ? nullptr : AllocTensor(
+            executor, MakeShape({info.hvNum, totalTok, info.kDim}), params.q->GetDataType());
         ps.aqkOut = packedAqk;
         ps.akkOut = packedAkk;
         ps.qgOut = packedQg;
+        ps.kgOut = packedKg;
         ps.cuSeqlensOptional = cuArr;
         aclnnStatus ret = ACLNN_ERR_INNER;
         const bool allocated = packedAqk != nullptr && packedAkk != nullptr &&
-            (params.qgOut == nullptr || packedQg != nullptr);
+            (params.qgOut == nullptr || packedQg != nullptr) &&
+            (params.kgOut == nullptr || packedKg != nullptr);
         if (ps.q != nullptr && ps.k != nullptr && ps.v != nullptr && ps.g != nullptr &&
             ps.beta != nullptr && ps.attnOut != nullptr && allocated) {
             KdaShapeInfo vinfo;   // packed 形态:TND 同构(batch=1, seqlen=B*T)
@@ -466,10 +469,10 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
             ret = RunChunkKdaFwd32FusedVarlen(ps, executor, vinfo);
         }
         if (ret == ACLNN_SUCCESS) {
-            const aclTensor *packedOutputs[] = {packedAqk, packedAkk, packedQg};
-            const aclTensor *publicOutputs[] = {params.aqkOut, params.akkOut, params.qgOut};
-            const char *names[] = {"Aqk", "Akk", "qg"};
-            for (size_t i = 0; i < 3; ++i) {
+            const aclTensor *packedOutputs[] = {packedAqk, packedAkk, packedQg, packedKg};
+            const aclTensor *publicOutputs[] = {params.aqkOut, params.akkOut, params.qgOut, params.kgOut};
+            const char *names[] = {"Aqk", "Akk", "qg", "kg"};
+            for (size_t i = 0; i < 4; ++i) {
                 if (publicOutputs[i] == nullptr) continue;
                 const int64_t columns = i < 2 ? params.chunkSize : info.kDim;
                 const aclTensor *packed4 = l0op::Reshape(

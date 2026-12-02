@@ -151,6 +151,7 @@ run_npu_chunk_kda_fwd(
     }
     if (chunk_size == 32) {
       out_qg = allocate_sizes(head_sizes(k_dim, leading), q_dtype, q_meta);
+      out_kg = allocate_sizes(head_sizes(k_dim, leading), q_dtype, q_meta);
     } else {
       out_qg = allocate_sizes(head_sizes(k_dim, leading), q_dtype, q_meta);
       out_kg = allocate_sizes(head_sizes(k_dim, leading), q_dtype, q_meta);

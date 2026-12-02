@@ -274,6 +274,9 @@ template <typename T, bool IsVarlen, bool HasTail>
 		if (output_qg) {
 			qg_gm.SetGlobalBuffer((__gm__ T *)qg_base + (task_head * total_tokens + task_tokens) * key_dim);
 		}
+		if (output_kg) {
+			kg_gm.SetGlobalBuffer((__gm__ T *)kg_base + (task_head * total_tokens + task_tokens) * key_dim);
+		}
 		if (output_h) {
 			h_gm.SetGlobalBuffer((__gm__ T *)h_base);
 		}
@@ -1276,10 +1279,16 @@ template <uint32_t id>
 				Cast<T, float, f2bfZero>((RegTensor<T> &)vreg_kres1_f32_low, vreg_kres1_f32_low, preg_all);
 				Or((RegTensor<uint16_t> &)vreg_pack, (RegTensor<uint16_t> &)vreg_kres1_f32_low, (RegTensor<uint16_t> &)vreg_kres1_f32_high, preg_all);
 				DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>((__ubuf__ T *)kres_ub + i*block_elems_16b, vreg_pack, 33, preg_all);
+				if (output_kg && seq_len != 1) {
+					DataCopy((__ubuf__ T *)k_ub[id] + i*key_dim, vreg_pack, preg_all);
+				}
 				Cast<T, float, f2bfOne>((RegTensor<T> &)vreg_kres2_f32_high, vreg_kres2_f32_high, preg_all);
 				Cast<T, float, f2bfZero>((RegTensor<T> &)vreg_kres2_f32_low, vreg_kres2_f32_low, preg_all);
 				Or((RegTensor<uint16_t> &)vreg_pack, (RegTensor<uint16_t> &)vreg_kres2_f32_low, (RegTensor<uint16_t> &)vreg_kres2_f32_high, preg_all);
 				DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>((__ubuf__ T *)kres_ub + i*block_elems_16b + chunk_half_rows*block_elems_16b, vreg_pack, 33, preg_all);
+				if (output_kg && seq_len != 1) {
+					DataCopy((__ubuf__ T *)k_ub[id] + (i + chunk_half_rows)*key_dim, vreg_pack, preg_all);
+				}
 
 				// 前半 kPlus。
 				Mul(vreg_gg1, vreg_kk1_f32_low, vreg_gs1_exp, preg_all);
@@ -1350,7 +1359,7 @@ template <uint32_t id>
 				DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>((__ubuf__ T *)kres_ub, vreg_k0, 33, preg_all);
 			}
 		}
-		if (output_qg && seq_len != 1) {
+		if ((output_qg || output_kg) && seq_len != 1) {
 			const int64_t rowBase = tokens_per_group * (int64_t)loopId
 				+ tokens_per_prepare_pair * (int64_t)id + chunk_size * (int64_t)subid;
 			int64_t validRows = chunk_size;
@@ -1361,10 +1370,16 @@ template <uint32_t id>
 				}
 			}
 			if (validRows > 0) {
-				AscendC::LocalTensor<T> src(AscendC::TPosition::VECCALC, KdaAddrV(q_ub[id]), validRows * key_dim);
+				AscendC::LocalTensor<T> qSrc(AscendC::TPosition::VECCALC, KdaAddrV(q_ub[id]), validRows * key_dim);
+				AscendC::LocalTensor<T> kSrc(AscendC::TPosition::VECCALC, KdaAddrV(k_ub[id]), validRows * key_dim);
 				AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(id);
 				AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(id);
-				AscendC::DataCopy(qg_gm[rowBase * key_dim], src, (uint32_t)validRows * key_dim);
+				if (output_qg) {
+					AscendC::DataCopy(qg_gm[rowBase * key_dim], qSrc, (uint32_t)validRows * key_dim);
+				}
+				if (output_kg) {
+					AscendC::DataCopy(kg_gm[rowBase * key_dim], kSrc, (uint32_t)validRows * key_dim);
+				}
 				AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(id);
 				AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(id);
 			}
@@ -1435,6 +1450,15 @@ template <typename T, bool IsVarlen, bool HasTail>
 			AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
 			AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
 			AscendC::DataCopy(qg_gm[0], src, key_dim);
+			AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(0);
+			AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
+		}
+		if (seq_len == 1 && output_kg && !task_empty && subid == 0 &&
+			KdaAddrV(masked_qk_ub) != addrUB[masked_qk_ub_auto_unroll_id_1] * ub_addr_unit) {
+			AscendC::LocalTensor<T> src(AscendC::TPosition::VECCALC, KdaAddrV(k_ub[0]), key_dim);
+			AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
+			AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
+			AscendC::DataCopy(kg_gm[0], src, key_dim);
 			AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(0);
 			AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
 		}

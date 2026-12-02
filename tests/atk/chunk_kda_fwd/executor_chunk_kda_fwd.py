@@ -740,7 +740,6 @@ def _apply_output_policy(outputs: tuple, spec: dict) -> tuple:
         selected[2] = None
         selected[5] = None
         selected[6] = None
-        selected[8] = None
         selected[9] = None
         if selected[7] is not None:
             selected[7] = selected[7] * float(spec["scale"])
