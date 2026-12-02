@@ -1485,11 +1485,6 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale, chunk_size=64, *,
             raise RuntimeError(
                 "npu_chunk_kda_fwd: chunk_size=32 (fused kernel) requires "
                 "use_gate_in_kernel=True with A_log.")
-        if disable_recompute or return_intermediate_states:
-            raise RuntimeError(
-                "npu_chunk_kda_fwd: chunk_size=32 (fused kernel) does not export "
-                "intermediate states (disable_recompute/return_intermediate_states "
-                "must be False).")
         if any(value is not None for value in
                (q_hat_out, k_hat_out, q_rstd_out, k_rstd_out, beta_eff_out)):
             raise RuntimeError(

@@ -248,6 +248,34 @@ template <typename T, bool IsVarlen, bool HasTail>
 		akk_base = (uint64_t)akk;
 	}
 
+template <typename T, bool IsVarlen, bool HasTail>
+	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::BindRecomputeOutputs(
+		GM_ADDR gk, GM_ADDR qg, GM_ADDR kg, GM_ADDR vNew, GM_ADDR h,
+		const __gm__ KdaFd32TilingData *td)
+	{
+		gk_base = (uint64_t)gk;
+		qg_base = (uint64_t)qg;
+		kg_base = (uint64_t)kg;
+		v_new_base = (uint64_t)vNew;
+		h_base = (uint64_t)h;
+		output_gk = (uint32_t)td->outputGk;
+		output_qg = (uint32_t)td->outputQg;
+		output_kg = (uint32_t)td->outputKg;
+		output_v_new = (uint32_t)td->outputVNew;
+		output_h = (uint32_t)td->outputH;
+	}
+
+template <typename T, bool IsVarlen, bool HasTail>
+	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::BindRecomputeTask()
+	{
+		if (output_gk) {
+			gk_gm.SetGlobalBuffer((__gm__ float *)gk_base + (task_head * total_tokens + task_tokens) * key_dim);
+		}
+		if (output_h) {
+			h_gm.SetGlobalBuffer((__gm__ T *)h_base);
+		}
+	}
+
 // Convert one 32x32 BF16 NZ tile to ND in the unused tail of its score slot.
 // Eight contiguous half-rows are loaded per register and scattered with a
 // two-block destination stride. The original NZ tile remains intact for UB->L1.
@@ -288,6 +316,48 @@ template <typename T, bool IsVarlen, bool HasTail>
 		AscendC::LocalTensor<T> srcT = src.template ReinterpretCast<T>();
 		AscendC::DataCopy(dst[(uint64_t)rowBase * chunk_size],
 			srcT[chunk_size * chunk_size], (uint32_t)validRows * chunk_size);
+	}
+
+template <typename T, bool IsVarlen, bool HasTail>
+	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::StorePreviousHToGm(__ubuf__ void *sUb, int loopId, int chunkInGroup)
+	{
+		if (!output_h) {
+			return;
+		}
+		const int64_t chunkRowBase = tokens_per_group * (int64_t)loopId + chunk_size * (int64_t)chunkInGroup;
+		if (chunkRowBase >= (int64_t)seq_len) {
+			return;
+		}
+		const int64_t chunkGlobal = task_chunk_base + chunkRowBase / chunk_size;
+		constexpr uint16_t rowsPerCopy = chunk_half_rows / 2;
+		const uint64_t offset = (chunkGlobal * hv_real + task_head) * key_dim * value_dim
+			+ (uint64_t)subid * state_k_half * value_dim;
+		const uint32_t scratchAddr = addrUB[v_corr1_ub] * ub_addr_unit;
+		AscendC::LocalTensor<float> stage(AscendC::TPosition::VECCALC, scratchAddr, rowsPerCopy * value_dim);
+		AscendC::LocalTensor<T> out(AscendC::TPosition::VECCALC, scratchAddr, rowsPerCopy * value_dim);
+		for (uint16_t rowBegin = 0; rowBegin < state_k_half; rowBegin += rowsPerCopy) {
+			__VEC_SCOPE__ {
+				AscendC::Reg::MaskReg pregF32 = AscendC::Reg::CreateMask<uint8_t, AscendC::Reg::MaskPattern::ALL>();
+				AscendC::Reg::MaskReg pregBf16 = AscendC::Reg::CreateMask<uint16_t, AscendC::Reg::MaskPattern::ALL>();
+				for (uint16_t row = 0; row < rowsPerCopy; ++row) {
+					AscendC::Reg::RegTensor<T> vregB;
+					AscendC::Reg::RegTensor<float> vregF0, vregF1;
+					AscendC::Reg::DataCopy<T, AscendC::Reg::DataCopyMode::DATA_BLOCK_COPY>(
+						vregB, (__ubuf__ T *)sUb + (rowBegin + row) * fractal_len,
+						fv_block_bytes / block_bytes, pregBf16);
+					AscendC::Reg::Cast<float, T, bf2fZero>(vregF0, vregB, pregF32);
+					AscendC::Reg::Cast<float, T, bf2fOne>(vregF1, vregB, pregF32);
+					AscendC::Reg::DataCopy<float, StoreDist::DIST_INTLV_B32>(
+						(__ubuf__ float *)stage.GetPhyAddr() + row * value_dim, vregF0, vregF1, pregF32);
+				}
+			}
+			AscendC::Cast(out, stage, AscendC::RoundMode::CAST_RINT, rowsPerCopy * value_dim);
+			AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
+			AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
+			AscendC::DataCopy(h_gm[offset + (uint64_t)rowBegin * value_dim], out, rowsPerCopy * value_dim);
+			AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(0);
+			AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
+		}
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -419,6 +489,7 @@ template <typename T, bool IsVarlen, bool HasTail>
 		const uint32_t hv = (uint32_t)hv_real;
 		const uint32_t seq = fh / hv;
 		const uint32_t head = fh - seq * hv;
+		task_head = head;
 		const uint32_t qk_head = head / qk_group;
 		const __gm__ int64_t *cu = (const __gm__ int64_t *)cu_base;
 		const int64_t tok0 = cu[seq];
@@ -426,6 +497,13 @@ template <typename T, bool IsVarlen, bool HasTail>
 		const int64_t len = tok1 - tok0;
 		task_empty = (len <= 0) ? 1 : 0;
 		task_tokens = (uint64_t)tok0;
+		task_chunk_base = 0;
+		if (output_h) {
+			for (uint32_t prev = 0; prev < seq; ++prev) {
+				const int64_t prevLen = cu[prev + 1] - cu[prev];
+				task_chunk_base += prevLen > 0 ? (prevLen + chunk_size - 1) / chunk_size : 0;
+			}
+		}
 		seq_len = task_empty ? 1 : (uint64_t)len;
 		group_count = task_empty ? 0 : (uint32_t)((len + tokens_per_group - 1) / tokens_per_group);
 		has_tail_ = (seq_len % tokens_per_group != 0) ? 1 : 0;
@@ -474,6 +552,7 @@ template <typename T, bool IsVarlen, bool HasTail>
 			gm_ub_single<1, key_dim, 4>(dt_ub, dt_gm);
 		}
 		gqkdb_cnt = 0; v_cnt = 0; out_cnt = 0; arrive_cnt = 0;
+		BindRecomputeTask();
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -500,6 +579,8 @@ template <bool varlen>
 			return;
 		}
 		task_empty = 0;
+		task_chunk_base = output_h && hv_real ? (fh / hv_real) * ((seq_len + chunk_size - 1) / chunk_size) : 0;
+		task_head = hv_real ? fh % hv_real : fh;
 		const uint32_t bias_head = hv_real ? (uint32_t)(fh % hv_real) : fh;
 		const uint32_t qk_head = fh / qk_group;
 		g_gm.SetGlobalBuffer((__gm__ T *)g_base + seq_len*key_dim*fh);
@@ -539,6 +620,7 @@ template <bool varlen>
 		}
 		gm_ub_single<1, key_dim, 4>(dt_ub, dt_gm);
 		gqkdb_cnt = 0; v_cnt = 0; out_cnt = 0; arrive_cnt = 0;
+		BindRecomputeTask();
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -3245,7 +3327,10 @@ template <bool STEADY>
 		AscendC::Mutex::Lock<PIPE_V>(gamma_ub);
 		AscendC::Mutex::Lock<PIPE_V>(score_delta_a_ub1);
 		AscendC::Mutex::Lock<PIPE_V>(ss1_ub);
-		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count))  vec_iter_partial1(iter - 1, s2_partial_ub, ss1_ub, score_delta_a_ub1, score_delta_a_ub2, gamma_ub);
+		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count)) {
+			StorePreviousHToGm((__ubuf__ void *)Ub(addrUB[s1_ub] * ub_addr_unit).GetPhyAddr(), iter - 1, 0);
+			vec_iter_partial1(iter - 1, s2_partial_ub, ss1_ub, score_delta_a_ub1, score_delta_a_ub2, gamma_ub);
+		}
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -3414,7 +3499,10 @@ template <bool STEADY>
 		AscendC::Mutex::Lock<PIPE_V>(score_delta_b_ub1);
 		AscendC::Mutex::Lock<PIPE_V>(gamma_ub);
 		AscendC::Mutex::Lock<PIPE_V>(ss2_ub);
-		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count))  vec_iter_partial2(iter - 1, s1_partial_ub, ss2_ub, score_delta_b_ub1, score_delta_b_ub2, gamma_ub);
+		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count)) {
+			StorePreviousHToGm((__ubuf__ void *)Ub(addrUB[s1_ub] * ub_addr_unit).GetPhyAddr(), iter - 1, 1);
+			vec_iter_partial2(iter - 1, s1_partial_ub, ss2_ub, score_delta_b_ub1, score_delta_b_ub2, gamma_ub);
+		}
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -3626,7 +3714,10 @@ template <bool STEADY>
 		AscendC::Mutex::Lock<PIPE_V>(gamma_ub_auto_unroll_id_1);
 		AscendC::Mutex::Lock<PIPE_V>(score_delta_a_ub2_auto_unroll_id_1);
 		AscendC::Mutex::Lock<PIPE_V>(ss1_ub_auto_unroll_id_1);
-		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count))  vec_iter_partial1(iter - 1, s2_partial_ub_auto_unroll_id_1, ss1_ub_auto_unroll_id_1, score_delta_a_ub1_auto_unroll_id_1, score_delta_a_ub2_auto_unroll_id_1, gamma_ub_auto_unroll_id_1);
+		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count)) {
+			StorePreviousHToGm((__ubuf__ void *)Ub(addrUB[s1_ub] * ub_addr_unit).GetPhyAddr(), iter - 1, 2);
+			vec_iter_partial1(iter - 1, s2_partial_ub_auto_unroll_id_1, ss1_ub_auto_unroll_id_1, score_delta_a_ub1_auto_unroll_id_1, score_delta_a_ub2_auto_unroll_id_1, gamma_ub_auto_unroll_id_1);
+		}
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -3784,7 +3875,10 @@ template <bool STEADY>
 		AscendC::Mutex::Lock<PIPE_V>(ss2_ub_auto_unroll_id_1);
 		AscendC::Mutex::Lock<PIPE_V>(score_delta_b_ub1_auto_unroll_id_1);
 		AscendC::Mutex::Lock<PIPE_V>(gamma_ub_auto_unroll_id_1);
-		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count))  vec_iter_partial2(iter - 1, s1_partial_ub_auto_unroll_id_1, ss2_ub_auto_unroll_id_1, score_delta_b_ub1_auto_unroll_id_1, score_delta_b_ub2_auto_unroll_id_1, gamma_ub_auto_unroll_id_1);
+		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count)) {
+			StorePreviousHToGm((__ubuf__ void *)Ub(addrUB[s1_ub] * ub_addr_unit).GetPhyAddr(), iter - 1, 3);
+			vec_iter_partial2(iter - 1, s1_partial_ub_auto_unroll_id_1, ss2_ub_auto_unroll_id_1, score_delta_b_ub1_auto_unroll_id_1, score_delta_b_ub2_auto_unroll_id_1, gamma_ub_auto_unroll_id_1);
+		}
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>

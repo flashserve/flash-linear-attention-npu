@@ -28,10 +28,11 @@ const aclTensor *KdaChunkForwardFused(
     const aclTensor *beta, const aclTensor *aLog, const aclTensor *dtBias,
     const aclTensor *initialState, double scale, double lowerBound,
     const aclTensor *o, const aclTensor *finalState, const aclTensor *aqk, const aclTensor *akk,
+    const aclTensor *gk, const aclTensor *qg, const aclTensor *kg, const aclTensor *vNew, const aclTensor *h,
     const aclIntArray *cuSeqlens, aclOpExecutor *executor, const char *layout)
 {
     L0_DFX(KdaChunkForwardFused, q, k, v, g, beta, aLog, dtBias, initialState,
-           scale, lowerBound, o, finalState, aqk, akk);
+           scale, lowerBound, o, finalState, aqk, akk, gk, qg, kg, vNew, h);
 
     const aclTensor *aLogExp = l0op::Exp(aLog, executor);
     if (aLogExp == nullptr) {
@@ -53,7 +54,7 @@ const aclTensor *KdaChunkForwardFused(
     auto ret = ADD_TO_LAUNCHER_LIST_AICORE(
         ChunkKdaFwdFused,
         OP_INPUT(q, k, v, g, beta, aLogExp, dtBias, initialState, actualCuSeqlens),
-        OP_OUTPUT(o, finalState, aqk, akk),
+        OP_OUTPUT(o, finalState, aqk, akk, gk, qg, kg, vNew, h),
         OP_ATTR(layout, scale, static_cast<float>(lowerBound)));
     if (ret != ACLNN_SUCCESS) {
         OP_LOGE_WITHOUT_REPORT(ACLNN_ERR_INNER_NULLPTR, "ADD_TO_LAUNCHER_LIST_AICORE ChunkKdaFwdFused failed.");

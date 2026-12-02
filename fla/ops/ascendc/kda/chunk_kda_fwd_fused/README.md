@@ -24,9 +24,12 @@ Ascend950 专用的 KDA 前向 chunk32 单 kernel 大融合算子（L0）。由
 | 输出 | dtype | 说明 |
 | --- | --- | --- |
 | attn_out | BF16 | 头连续 [HV,T,V]（路由侧负责转置回公开布局） |
-| final_state | FP32，可选 | 缺省时按"未请求"处理，kernel 不写 |
+| final_state | FP32，可选 | 缺省时按“未请求”处理，kernel 不写 |
+| aqk/akk | BF16 | 头连续 [HV,T,32]，公开 dense 输出由路由侧转成 [B,HV,T,32] |
+| h | BF16，可选 | 每个 chunk 更新前的状态，dense 为 [B,N_c,HV,K,V]，packed varlen 为 [N_c,HV,K,V] |
 
-不提供 gk/Aqk/Akk/w/u/qg/kg/v_new/h 等中间量导出；V2 的反向保存值出口
+`gk/qg/kg/v_new/h` 的 L0 参数和 output mask 均保留；当前仅 `h` 实际导出，其余使用内部占位。
+不提供 w/u 等中间量导出；V2 的反向保存值出口
 （q_hat/k_hat/q_rstd/k_rstd/beta_eff）在本算子无意义，路由侧显式拒绝。
 
 ## 源码位置

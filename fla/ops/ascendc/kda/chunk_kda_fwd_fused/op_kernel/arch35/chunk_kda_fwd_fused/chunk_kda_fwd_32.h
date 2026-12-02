@@ -520,11 +520,17 @@ public:
 	uint64_t cu_base = 0;          // tiling GM 上 cu_seqlens 数组的裸地址
 	uint64_t task_empty = 0;       // BindTask 产出:本任务是否空序列
 	uint64_t task_tokens = 0;      // 本任务 token 起点(packed 空间)
+	uint64_t task_chunk_base = 0;  // h 的 canonical 全局 chunk 起点
 	uint32_t qk_group = 1;
 	// GM 基址(未按任务偏移),BindTask 每次重绑视图;uint64_t 裸地址
 	//(GM_ADDR 带 __gm__ 地址空间限定,不能作类成员)
 	uint64_t a_base, g_base, q_base, k_base, v_base, b_base, dt_base, tmp_base, o_base;
 	uint64_t istate_base, fstate_base, aqk_base, akk_base;
+	uint64_t gk_base, qg_base, kg_base, v_new_base, h_base;
+	AscendC::GlobalTensor<float> gk_gm;
+	AscendC::GlobalTensor<T> qg_gm, kg_gm, v_new_gm, h_gm;
+	uint32_t task_head = 0;
+	uint32_t output_gk = 0, output_qg = 0, output_kg = 0, output_v_new = 0, output_h = 0;
 
 	__ubuf__ void *g_ub[2], *q_ub[2], *k_ub[2], *v_ub[4], *b_ub[4], *dt_ub, *tmp_ub[2], *strict_tril_mask, *identity;
 
@@ -566,6 +572,11 @@ public:
 	// VF 已在同槽 +2KiB 处生成公开 ND；单次连续 DataCopy 写出。
 	__aicore__ inline void StoreScoreNdToGm(AscendC::GlobalTensor<T> &dst,
 		const AscendC::LocalTensor<uint8_t> &src, int loopId, bool isAutoSlot);
+
+	__aicore__ inline void BindRecomputeOutputs(GM_ADDR gk, GM_ADDR qg, GM_ADDR kg,
+		GM_ADDR vNew, GM_ADDR h, const __gm__ KdaFd32TilingData *td);
+	__aicore__ inline void BindRecomputeTask();
+	__aicore__ inline void StorePreviousHToGm(__ubuf__ void *sUb, int loopId, int chunkInGroup);
 
 	template<uint64_t m, uint64_t n, uint64_t element_size>
 	__aicore__ inline void ub_gm_single(const AscendC::GlobalTensor<typename AscendC::Std::conditional<element_size == 4, float, T>::type> &mem,
@@ -1028,9 +1039,8 @@ __aicore__ inline void Run(
     GM_ADDR w, GM_ADDR u, GM_ADDR qg, GM_ADDR kg, GM_ADDR vNew, GM_ADDR h,
     GM_ADDR qgScaled, GM_ADDR uSeed, GM_ADDR workspace, GM_ADDR tiling)
 {
-    (void)cuSeqlens; (void)chunkIndices; (void)gk;
-    (void)w; (void)u; (void)qg; (void)kg; (void)vNew; (void)h;
-    (void)qgScaled; (void)uSeed;
+    (void)cuSeqlens; (void)chunkIndices;
+    (void)w; (void)u; (void)qgScaled; (void)uSeed;
     const __gm__ KdaFd32TilingData *td = reinterpret_cast<const __gm__ KdaFd32TilingData *>(tiling);
 #if defined(__DAV_C310_CUBE__)
     (void)q; (void)k; (void)v; (void)g; (void)beta; (void)aLog; (void)dtBias;
@@ -1055,6 +1065,7 @@ __aicore__ inline void Run(
                         (uint64_t)((__gm__ uint8_t *)tiling + offsetof(KdaFd32TilingData, cuData)),
                         td->epsilonBits, td->gateFlags);
         kda.BindScoreOutputs(aqk, akk);
+        kda.BindRecomputeOutputs(gk, qg, kg, vNew, h, td);
         kda.out_token_major = td->outTokenMajor;
         kda.Process((int)td->nChunks);
     } else if (td->varlenMode == 0) {
@@ -1067,6 +1078,7 @@ __aicore__ inline void Run(
                         (uint64_t)((__gm__ uint8_t *)tiling + offsetof(KdaFd32TilingData, cuData)),
                         td->epsilonBits, td->gateFlags);
         kda.BindScoreOutputs(aqk, akk);
+        kda.BindRecomputeOutputs(gk, qg, kg, vNew, h, td);
         kda.out_token_major = td->outTokenMajor;
         kda.Process((int)td->nChunks);
     } else {
@@ -1079,6 +1091,7 @@ __aicore__ inline void Run(
                         (uint64_t)((__gm__ uint8_t *)tiling + offsetof(KdaFd32TilingData, cuData)),
                         td->epsilonBits, td->gateFlags);
         kda.BindScoreOutputs(aqk, akk);
+        kda.BindRecomputeOutputs(gk, qg, kg, vNew, h, td);
         kda.out_token_major = td->outTokenMajor;
         kda.Process((int)td->nChunks);
     }

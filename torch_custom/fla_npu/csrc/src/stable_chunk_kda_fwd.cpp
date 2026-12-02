@@ -132,7 +132,7 @@ run_npu_chunk_kda_fwd(
         kFloat, q_meta);
   }
   std::optional<Tensor> out_gk;
-  if (!use_gate_in_kernel || disable_recompute) {
+  if (chunk_size != 32 && (!use_gate_in_kernel || disable_recompute)) {
     out_gk = allocate_sizes(head_sizes(k_dim, leading), kFloat, q_meta);
   }
   std::optional<Tensor> out_aqk =
@@ -145,11 +145,15 @@ run_npu_chunk_kda_fwd(
   std::optional<Tensor> out_kg;
   std::optional<Tensor> out_v_new;
   if (disable_recompute) {
-    out_w = allocate_sizes(head_sizes(k_dim, leading), q_dtype, q_meta);
-    out_u = allocate_sizes(head_sizes(v_dim, leading), q_dtype, q_meta);
-    out_qg = allocate_sizes(head_sizes(k_dim, leading), q_dtype, q_meta);
-    out_kg = allocate_sizes(head_sizes(k_dim, leading), q_dtype, q_meta);
-    out_v_new = allocate_sizes(head_sizes(v_dim, leading), q_dtype, q_meta);
+    if (chunk_size != 32) {
+      out_w = allocate_sizes(head_sizes(k_dim, leading), q_dtype, q_meta);
+      out_u = allocate_sizes(head_sizes(v_dim, leading), q_dtype, q_meta);
+    }
+    if (chunk_size != 32) {
+      out_qg = allocate_sizes(head_sizes(k_dim, leading), q_dtype, q_meta);
+      out_kg = allocate_sizes(head_sizes(k_dim, leading), q_dtype, q_meta);
+      out_v_new = allocate_sizes(head_sizes(v_dim, leading), q_dtype, q_meta);
+    }
   }
   std::optional<Tensor> out_h;
   if (disable_recompute || return_intermediate_states) {
