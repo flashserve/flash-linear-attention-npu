@@ -607,7 +607,7 @@ private:
         tiling_.stateWorkspaceElems = static_cast<int64_t>(
             Align32(static_cast<uint64_t>(tiling_.K) * static_cast<uint64_t>(tiling_.V) * DTYPE_SIZE_FLOAT) / qSize);
         // A2/A3 BF16 C64 keeps the Cube result in FP32 until it is added to dv.
-        const uint64_t dvStateSize = !ctx_.isArch35 && !ctx_.isArch92 &&
+        const uint64_t dvStateSize = !ctx_.isArch35 && !ctx_.isArch92 && !ctx_.hasGk &&
             ctx_.qDataType == ge::DT_BF16 && tiling_.chunkSize == CHUNK_SIZE_64 ? DTYPE_SIZE_FLOAT : qSize;
         tiling_.dvStateWorkspaceElems = static_cast<int64_t>(
             Align32(static_cast<uint64_t>(tiling_.chunkSize) * tiling_.V * dvStateSize) / qSize);

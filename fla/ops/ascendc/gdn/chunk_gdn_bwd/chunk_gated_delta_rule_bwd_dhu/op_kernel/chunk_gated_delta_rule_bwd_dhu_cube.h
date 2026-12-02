@@ -298,7 +298,7 @@ public:
                             static_cast<uint32_t>(K_));
                     };
                     if constexpr (std::is_same<DT, bfloat16_t>::value) {
-                        if (chunkSize_ == 64) {
+                        if (!tiling_->hasGk && chunkSize_ == 64) {
                             runDvState(float{});
                         } else {
                             runDvState(DT{});

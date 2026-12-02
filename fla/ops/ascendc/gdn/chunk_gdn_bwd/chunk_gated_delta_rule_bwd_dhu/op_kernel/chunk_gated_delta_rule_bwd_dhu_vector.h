@@ -410,7 +410,7 @@ public:
                         const int64_t curRows = Min(vecRow_, chunkInfo.chunkLen - rowOffset);
                         const int64_t token = chunkInfo.tokenStart + rowOffset;
                         AscendC::LocalTensor<float> outFp32 = outFp32Buf_.template Get<float>();
-                        const bool fp32DvState = std::is_same<DT, bfloat16_t>::value && chunkSize_ == 64;
+                        const bool fp32DvState = USE_GK == 0 && std::is_same<DT, bfloat16_t>::value && chunkSize_ == 64;
                         const uint32_t elements = static_cast<uint32_t>(curRows * V_);
                         uint32_t stateIdx = 0;
                         if (fp32DvState) {
