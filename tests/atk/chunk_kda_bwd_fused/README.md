@@ -21,7 +21,6 @@ bash tests/atk/run_test_cpu.sh -op=chunk_kda_bwd_fused -scope=accuracy
 
 ```bash
 python3 tests/atk/chunk_kda_bwd_fused/test_chunk32_fused.py --device 0
-python3 tests/atk/chunk_kda_bwd_fused/benchmark_chunk32_fused.py --device 0
 ```
 
-前者覆盖公开 V2 smoke、非法输入负例和 chunk64 回归，后者测量 H96/T8192 性能。目录不需要自定义 `nodes.yaml`、ATK wrapper 或额外报表脚本。
+该脚本覆盖公开 V2 smoke、非法输入负例和 chunk64 回归。目录不需要自定义 `nodes.yaml`、ATK wrapper 或额外报表脚本。

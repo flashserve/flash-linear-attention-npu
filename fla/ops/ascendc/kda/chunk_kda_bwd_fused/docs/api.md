@@ -29,10 +29,9 @@ The self-contained tests live under `tests/atk/chunk_kda_bwd_fused` and drive th
 ```bash
 bash tests/atk/run_test_cpu.sh -op=chunk_kda_bwd_fused -scope=accuracy
 python3 tests/atk/chunk_kda_bwd_fused/test_chunk32_fused.py --device 0
-python3 tests/atk/chunk_kda_bwd_fused/benchmark_chunk32_fused.py --device 0
 ```
 
-The ATK cases cover H4/T256 and H4/T8192 with all seven backward outputs and an independent NumPy recurrence golden. The direct smoke script checks rejection of recompute, non-64-multiple T, non-BNSD, varlen, FP32 raw-G and rstd inputs, followed by a chunk64 regression. The benchmark reports real H96/T8192 median/p99 and includes host layout conversion and synchronization.
+The ATK cases cover H4/T256 and H4/T8192 with all seven backward outputs and an independent NumPy recurrence golden. The direct smoke script checks rejection of recompute, non-64-multiple T, non-BNSD, varlen, FP32 raw-G and rstd inputs, followed by a chunk64 regression.
 
 ## Validation on Ascend950PR / CANN 9.2.1
 
