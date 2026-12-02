@@ -359,18 +359,22 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22StateOutput(gert::TilingConte
                     "vNumHead must be divisible by kNumHead");
         return ge::GRAPH_FAILED;
     }
-    if (kHeadDim != SUPPORTED_K ||
-                    (vHeadDim != SUPPORTED_V128 && vHeadDim != SUPPORTED_V256)) {
+    const bool legacyHeadDims = kHeadDim == SUPPORTED_K &&
+        (vHeadDim == SUPPORTED_V128 || vHeadDim == SUPPORTED_V256);
+    const bool smallHeadDims = platform_ascendc::PlatformAscendC(context->GetPlatformInfo()).GetCurNpuArch() == NpuArch::DAV_2201 &&
+        kHeadDim == vHeadDim && (kHeadDim == 32 || kHeadDim == 64);
+    if (!legacyHeadDims && !smallHeadDims) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
                     OP_NAME, "K/V", std::to_string(kHeadDim) + "," + std::to_string(vHeadDim),
-                    "Phase 5 fused path supports K=128 and V=128/256");
+                    "expected K=128 with V=128/256, or DAV_2201 C64 with K=V in {32,64}");
         return ge::GRAPH_FAILED;
     }
 
     const bool outputFinalState = *(attrs->GetAttrPointer<bool>(ATTR_OUTPUT_FINAL_STATE));
     const int64_t chunkSize = *(attrs->GetAttrPointer<int64_t>(ATTR_CHUNK_SIZE));
     const double scale = *(attrs->GetAttrPointer<double>(ATTR_SCALE));
-    if (chunkSize != CHUNK_64 && chunkSize != CHUNK_128) {
+    if ((chunkSize != CHUNK_64 && chunkSize != CHUNK_128) ||
+        (smallHeadDims && chunkSize != CHUNK_64)) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
                     OP_NAME, "chunkSize", std::to_string(chunkSize), "chunkSize must be 64 or 128");
         return ge::GRAPH_FAILED;
