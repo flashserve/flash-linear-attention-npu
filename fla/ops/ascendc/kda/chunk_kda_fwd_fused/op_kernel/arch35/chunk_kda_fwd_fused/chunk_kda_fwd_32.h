@@ -58,6 +58,10 @@ public:
 	// varlen:AIC 从 tiling GM 的 cu_seqlens 解析每任务组数,
 	// 空序列与 AIV 同步跳过(同一数据,判定确定性一致)。
 	uint64_t is_varlen = 0, hv_real = 0, cu_base = 0;
+	uint64_t seq_len = 0, total_tokens = 0, has_tail_ = 0;
+	uint64_t task_head = 0, task_tokens = 0;
+	uint32_t output_v_new = 0;
+	AscendC::GlobalTensor<T> v_new_gm;
 
 	// Define Buffer Addresses and Variables' Buffer IDs
 
@@ -302,7 +306,7 @@ public:
 	__aicore__ inline void copy_l0c_to_ub_kplus_kminus(int loop_id, uint32_t kplus_kminus_ub_slot, uint32_t kplus_kminus_c_slot);
 
 	__aicore__ inline void copy_l0c_to_ub_kds1(int loop_id, uint32_t kds1_ub_slot, uint32_t kds1_c_slot);
-	__aicore__ inline void copy_l0c_to_l1_y1(int loop_id, uint32_t stateAccA_slot, uint32_t y1_c_slot);
+	__aicore__ inline void copy_l0c_to_l1_y1(int loop_id, uint32_t stateAccA_slot, uint32_t y1_c_slot, uint32_t chunkInGroup);
 
 	__aicore__ inline void copy_score_delta_l0c_to_ub(int loop_id, uint32_t score_delta_a_ub1_slot, uint32_t score_delta_a_c1_slot);
 
@@ -1052,6 +1056,9 @@ __aicore__ inline void Run(
     kda.is_varlen = td->varlenMode;
     kda.hv_real = td->hvNumReal;
     kda.cu_base = (uint64_t)((__gm__ uint8_t *)tiling + offsetof(KdaFd32TilingData, cuData));
+    kda.total_tokens = td->seqLen;
+    kda.output_v_new = (uint32_t)td->outputVNew;
+    kda.v_new_gm.SetGlobalBuffer((__gm__ bfloat16_t *)vNew);
     kda.Init();
     kda.Process((int)td->nChunks);
 #elif defined(__DAV_C310_VEC__)
