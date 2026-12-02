@@ -19,7 +19,7 @@ chunk_bwd_dv_local(q, k, d_o, g, scale, cu_seqlens, chunk_size) -> dv_local
 ```
 
 本节 SoC 目标以 A5（Ascend 950）为准。A2/A3（Ascend 910B/910C）走同一 arch22 路径，
-A6（Ascend 960DT）走第 3 节所述的 arch92 路径。
+A6（Ascend 960DT）走独立的 arch92 路径，详见第 3 节。
 模型 case 为 `B=1`、`HK=16`、`HV=32`、`T=11K`、
 `K=V=128`、`chunk_size=64`。该 case 在 H20 上的设备耗时为 300 us；融合算子的性能
 目标是达到 H20 性能的 0.8 倍，即 A5 设备耗时不超过 `300 us / 0.8 = 375 us`。
@@ -491,7 +491,7 @@ GVA 1–4 继续使用编译期 TilingKey。
 | Stage | A6 实现 |
 | --- | --- |
 | C0 | Cube 使用 CATLASS 完成 Q/K 的 tile 搬运及 `K @ Qᵀ`，将完整 `64×64` FP32 Score 经过一次 Fixpipe 写给单个 AIV。 |
-| V1 | 单 AIV 用与 A5 一致的 regbase 转换和掩码方式计算整片 `D/A_bg/A_beta`，将它们和 `v/dO` 打包成 64 行 stride 的 NZ，写入共享 L1。尾块无效行列置零。 |
+| V1 | 单 AIV 用 regbase 转换和掩码方式计算整片 `D/A_bg/A_beta`，将它们和 `v/dO` 打包成 64 行 stride 的 NZ，写入共享 L1。尾块无效行列置零。 |
 | C2 | Cube 使用 CATLASS 从共享 L1 装载整块 NZ，依次计算 `dv_local`、`w` 和 `u`。L1 保持固定物理 stride，尾块的 MMAD 和输出按实际有效行数 M，计算形状为 `[M,M] @ [M,128]`。 |
 
 UB、共享 L1、L0A、L0B、L0C 均以三槽规划。

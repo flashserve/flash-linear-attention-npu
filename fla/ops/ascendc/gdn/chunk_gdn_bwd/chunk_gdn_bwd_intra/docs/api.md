@@ -138,7 +138,7 @@ FP16。当前版本固定 `K=V=128`、`chunk_size=64`，要求 `HV % HK == 0`。
 
 独立 Intra 的支持范围不等同于完整反向父链的准入范围。完整
 [`chunk_gated_delta_rule_bwd`](../../chunk_gated_delta_rule_bwd/README.md#支持范围)
-在 A2/A3 与 A5 上均准入 `G=1~16`；调用父链时还须满足其余组合约束。
+在 A2/A3 与 A5 上准入 `G=1~16`，A6 准入 `G=1~4`；调用父链时还须满足其余组合约束。
 
 ## 支持范围
 
@@ -156,7 +156,7 @@ A2/A3 上 `G>4` 的取值不再实例化新的编译期模板，而是统一落�
 实例：host tiling 把实际比例写入 `tilingData.groupSize`，kernel 在每个 work 的
 head 级循环中按该值完成 `hv -> hk` 映射、Score leader 判定与 k 预取门控；`G<=4`
 仍走原编译期模板实例。A5 上 `G>4` 统一选择 `G_KEY=5`，主输入必须为 BF16。
-A6 继续使用 `G_KEY=1~4` 的编译期模板，并在 Host 校验阶段拒绝 `G>4`。
+A6 使用 `G_KEY=1~4` 的编译期模板、独立 arch92 kernel 和 `MIX_AIC_1_1` 任务类型，并在 Host 校验阶段拒绝 `G>4`。
 
 定长场景支持任意正 `B`；变长场景使用 `B=1` 的输入容器，由 `cu_seqlens` 描述多个
 sequence 的边界。所有输出保持输入的 BNSD 逻辑排布。

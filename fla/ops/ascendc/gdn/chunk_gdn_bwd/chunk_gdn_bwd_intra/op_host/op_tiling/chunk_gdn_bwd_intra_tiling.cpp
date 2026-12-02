@@ -158,7 +158,7 @@ ge::graphStatus Tiling4ChunkGdnBwdIntra(gert::TilingContext *context)
                                "%s: only DAV_2201, DAV_3510 and DAV_9201 are supported.", __func__);
         return ge::GRAPH_FAILED;
     }
-    // A6 uses fixed GVA keys; A2/A3 and A5 also support runtime GVA.
+    // A6 uses its independent arch92 kernel and fixed GVA key range.
     const int64_t maxRatio = IntraMaxGvaRatio(arch22, arch92);
     const int64_t headRatio = valueHeads / qkHeads;
     if (valueHeads % qkHeads != 0 || headRatio < 1 || headRatio > maxRatio) {
