@@ -16,7 +16,7 @@ BF16/FP32 gate、`useExp2` 与 varlen（空序列无 chunk 记录，天然跳过
 两项构建依赖暂随 arch22 包保留，executor 已不再调用。
 
 A2/A3 在 ACLNN 层处理非连续输出暂存和输出重叠隔离，具体规则见[输出存储关系](#输出存储关系)。
-公共 Host 对象保留 A2/A3 与 A5 的实现，并在运行期按 `NpuArch` 选择平台分支。
+公共 Host 对象保留 A2/A3、A5 与 A6 的实现，并在运行期按 `NpuArch` 选择平台分支。
 
 本算子在单个 ACLNN executor 中依次调度以下 L0 算子。
 
@@ -59,7 +59,7 @@ A2/A3 在 ACLNN 层处理非连续输出暂存和输出重叠隔离，具体规�
 `layout` 只控制 q/k/v 和 dq/dk/dv。g、beta 固定为 BSN；可选的 q/k rstd 固定为 BNS；
 dO 固定为 BSND，可选的 betaRaw 固定为 BSN，与 q/k/v 的 `layout` 无关。
 
-`Hv` 必须能被 `Hk` 整除，比例 1～16。变长模式要求物理 `B=1`；`cuSeqlensOptional` 必须从 0 开始、
+`Hv` 必须能被 `Hk` 整除；A2/A3/A5 支持比例 1～16，A6 支持 1～4。变长模式要求物理 `B=1`；`cuSeqlensOptional` 必须从 0 开始、
 以 `T` 结束且单调不降，`chunkIndicesOptional` 按逻辑序列和 chunk 顺序排列。
 相邻相等的累计长度表示空序列，不产生 chunk，各阶段统一使用原始序列编号和状态布局，
 空序列因无 chunk 记录被内核天然跳过。提供 initial state 时，空序列
@@ -123,14 +123,14 @@ executor cache 的隔离方式见[设计说明](../chunk_gated_delta_rule_bwd_fi
 
 ## 支持范围
 
-- 实现支持 Ascend 910B、Ascend 910C（`ascend910_93`）和 Ascend 950；
+- 实现支持 Ascend 910B、Ascend 910C（`ascend910_93`）、Ascend 950 和 Ascend 960DT；
   910B/910C 按 `DAV_2201` 共用 arch22 路径，验证结论以对应设备、版本的 ATK 记录为准。
 - 支持 BF16 主输入；完整 Bwd 的 g/beta 可分别选择 BF16 或 FP32，包含混合 dtype。
   executor 先将二者统一为共同较高精度（任一为 FP32 则均用 FP32），再调用内部 Finalize。
   独立调用 [Finalize](../chunk_gated_delta_rule_bwd_finalize/docs/api.md) 时，g/beta 必须同为 BF16 或同为 FP32。
   dq/dk/dv 分别跟随 q/k/v；dG/dBeta 分别转回原始 g/beta dtype，混合输入时两路标量梯度的 dtype 也可不同。
 - 支持 `K=128`、`V=128`、`chunkSize=64`。
-- 支持 `Hv/Hk` 为 1～16 的整数，覆盖 MHA 和 GVA。
+- 支持 `Hv/Hk` 为整数；A2/A3/A5 为 1～16，A6 为 1～4。
 - 支持固定长度和变长序列；变长模式要求物理 `B=1`。
 - 支持 `BNSD`、`BSND`、`NTD` 和 `TND` 四种四维公开布局。
 - 支持可选 initial state、dht、Q/K L2Norm 反向和 beta sigmoid 反向。
@@ -138,14 +138,15 @@ executor cache 的隔离方式见[设计说明](../chunk_gated_delta_rule_bwd_fi
 
 GVA 比例按公开入口和平台分别维护：
 
-| 公开入口 | A2/A3（DAV_2201） | A5（DAV_3510） |
-| --- | --- | --- |
-| 本完整反向父链 | `1~16`，主输入 BF16 | `1~16`，主输入 BF16 |
-| 独立 [Intra](../chunk_gdn_bwd_intra/docs/api.md#输入与输出) | `1~16`，主输入 BF16/FP16 | `1~4` 支持 BF16/FP16，`5~16` 仅 BF16 |
+| 公开入口 | A2/A3（DAV_2201） | A5（DAV_3510） | A6（DAV_9201） |
+| --- | --- | --- | --- |
+| 本完整反向父链 | `1~16`，主输入 BF16 | `1~16`，主输入 BF16 | `1~4`，主输入 BF16 |
+| 独立 [Intra](../chunk_gdn_bwd_intra/docs/api.md#输入与输出) | `1~16`，主输入 BF16/FP16 | `1~4` 支持 BF16/FP16，`5~16` 仅 BF16 | `1~4`，主输入 BF16/FP16 |
 
-父链的 `CheckParams` 在 Host 侧按 `[1, 16]` 统一检查上述比例，不再按平台区分。
+父链的 `CheckParams` 在 Host 侧按平台校验比例：A2/A3/A5 为 `[1, 16]`，A6 为 `[1, 4]`。
 独立 Intra 的 A2/A3 `1~16` 能力由其 arch22 运行时 G 桶（`G_KEY=0`）提供，
 父链在 A2/A3 上的 `G>4` 准入即由该路径承接；A5 的父链与独立 Intra 走各自的 A5 扩展路径。
+A6 使用独立 arch92 Intra 路径，不复用 A5 kernel；A6 ESL/ATK 设备验证仍待执行。
 
 本组合还要求 `K=V=128`、`chunkSize=64`。独立 A2/A3 Finalize 的 V=256、chunkSize=128
 支持也不代表整个 Bwd executor 已支持这些规格。

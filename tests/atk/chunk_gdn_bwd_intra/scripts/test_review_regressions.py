@@ -108,14 +108,43 @@ class OperatorCallTests(unittest.TestCase):
 
 
 class KernelDispatchTests(unittest.TestCase):
-    def test_a5_shared_runtime_key_is_compile_time_isolated(self):
+    def test_a6_has_dedicated_host_schedule_and_gva_limit(self):
+        root = Path(__file__).resolve().parents[4]
+        op_root = root / "fla/ops/ascendc/gdn/chunk_gdn_bwd"
+        parent_api = (op_root / "chunk_gated_delta_rule_bwd/op_host/op_api/aclnn_chunk_gated_delta_rule_bwd.cpp").read_text(
+            encoding="utf-8"
+        )
+        tiling = (op_root / "chunk_gdn_bwd_intra/op_host/op_tiling/chunk_gdn_bwd_intra_tiling.cpp").read_text(
+            encoding="utf-8"
+        )
+        schedule = (op_root / "chunk_gdn_bwd_intra/op_host/chunk_gdn_bwd_intra_schedule.h").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("bool IsAscend960()", parent_api)
+        self.assertIn("arch == NpuArch::DAV_9201 ? kA6MaxG : kPublishedMaxG", parent_api)
+        self.assertIn("const bool arch92 = arch == NpuArch::DAV_9201;", tiling)
+        self.assertIn("arch22, arch92,", tiling)
+        self.assertIn("candidate.cg = arch92 ? GDN::Arch92::SLOT_COUNT", schedule)
+
+    def test_arch92_a6_dispatch_is_independent(self):
+        root = Path(__file__).resolve().parents[4]
+        kernel = root / "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gdn_bwd_intra/op_kernel"
+        source = (kernel / "chunk_gdn_bwd_intra.cpp").read_text(encoding="utf-8")
+        dispatch = source[source.index("__aicore__ inline void DispatchKernel("):]
+        a6, _ = dispatch.split("#elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)", 1)
+        self.assertIn("Arch92::ChunkGdnBwdIntraCube", a6)
+        self.assertIn("Arch92::ChunkGdnBwdIntraVector", a6)
+        self.assertNotIn("Arch22::", a6)
+        self.assertIn("KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_1)", source)
+
+    def test_a5_and_arch22_shared_runtime_key_are_compile_time_isolated(self):
         root = Path(__file__).resolve().parents[4]
         kernel = root / "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gdn_bwd_intra/op_kernel"
         source = (kernel / "chunk_gdn_bwd_intra.cpp").read_text(encoding="utf-8")
         table = (kernel / "chunk_gdn_bwd_intra_tiling_key.h").read_text(encoding="utf-8")
         self.assertIn("CHUNK_GDN_BWD_INTRA_TPL_MAIN(STRATEGY, 0)", table)
         dispatch = source[source.index("__aicore__ inline void DispatchKernel("):]
-        a5, arch22 = dispatch.split("#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)", 1)[1].split("#else", 1)
+        a5, arch22 = dispatch.split("#elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)", 1)[1].split("#else", 1)
         arch22 = arch22.split("#endif", 1)[0]
         self.assertNotIn("static_assert(G_KEY != 0", a5)
         guard = a5.index("if constexpr (G_KEY != CHUNK_GDN_BWD_INTRA_G_RUNTIME)")

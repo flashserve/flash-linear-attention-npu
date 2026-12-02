@@ -54,7 +54,8 @@ static std::string NpuArchName()
 
 namespace {
 
-constexpr int64_t kA5PublishedMaxG = 16;
+constexpr int64_t kPublishedMaxG = 16;
+constexpr int64_t kA6MaxG = 4;
 
 constexpr int64_t DIM_128 = 128;
 constexpr int64_t CHUNK_64 = 64;
@@ -158,6 +159,11 @@ bool SameShape(const aclTensor *lhs, const aclTensor *rhs)
 bool IsAscend950()
 {
     return GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_3510;
+}
+
+bool IsAscend960()
+{
+    return GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_9201;
 }
 
 bool IsDav2201Device()
@@ -502,10 +508,10 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
         OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "beta_raw");
         return ACLNN_ERR_PARAM_NULLPTR;
     }
-    if (!IsAscend950() && !IsDav2201Device()) {
+    if (!IsAscend950() && !IsAscend960() && !IsDav2201Device()) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
             OP_NAME, "soc", "unsupported",
-            "ChunkGatedDeltaRuleBwd requires NpuArch::DAV_2201 or DAV_3510");
+            "ChunkGatedDeltaRuleBwd requires NpuArch::DAV_2201, DAV_3510 or DAV_9201");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (params.useGateInKernel) {
@@ -551,9 +557,12 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
             "K and V must both be 128");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (info.hv % info.hk != 0 || info.hv / info.hk > kA5PublishedMaxG) {
+    const auto arch = GetCurrentPlatformInfo().GetCurNpuArch();
+    const int64_t maxG = arch == NpuArch::DAV_9201 ? kA6MaxG : kPublishedMaxG;
+    if (info.hv % info.hk != 0 || info.hv / info.hk > maxG) {
         const std::string actual = "HK=" + std::to_string(info.hk) + ", HV=" + std::to_string(info.hv);
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "HV/HK", actual, "integer in [1, 16]");
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+            OP_NAME, "HV/HK", actual, "integer in [1, " + std::to_string(maxG) + "]");
         return ACLNN_ERR_PARAM_INVALID;
     }
     {

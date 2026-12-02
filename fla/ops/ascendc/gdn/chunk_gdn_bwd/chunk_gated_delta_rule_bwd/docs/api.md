@@ -50,8 +50,9 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwd(
 
 | 平台 | NPU 架构 | `Hv / Hk` |
 | --- | --- | --- |
-| A2 Ascend 910B、A3 Ascend 910C | `DAV_2201` | 1～4 的整数 |
+| A2 Ascend 910B、A3 Ascend 910C | `DAV_2201` | 1～16 的整数 |
 | A5 Ascend 950 | `DAV_3510` | 1～16 的整数 |
+| A6 Ascend 960DT | `DAV_9201` | 1～4 的整数 |
 
 各平台的 `K`、`V` 均为 128，`chunk_size` 为 64。非空输入要求 `B`、`Hk`、`Hv` 和 `T` 均为正，变长模式使用物理 `B=1`。前向保存的张量和上游梯度使用同一 NPU。
 
