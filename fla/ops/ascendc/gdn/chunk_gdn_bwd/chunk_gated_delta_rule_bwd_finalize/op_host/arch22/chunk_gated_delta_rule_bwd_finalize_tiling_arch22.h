@@ -417,7 +417,7 @@ ge::graphStatus Tiling(gert::TilingContext *context,
     const int gKey = DTypeKey(gDesc->GetDataType());
     if (qKey != TPL_BF16 && (qKey != TPL_FP16 || gKey != TPL_FP32 ||
         tiling->V != V_SIZE_128 || tiling->chunkSize != CHUNK_SIZE_64 ||
-        (useL2NormValue && useExp2Value) || useBetaSigmoidValue || stateVFirstValue)) {
+        ((useL2NormValue || useBetaSigmoidValue) && useExp2Value) || stateVFirstValue)) {
         OP_LOGE_FOR_INVALID_DTYPE(OP_NAME, "q", "FP16", "basic C64/V128 with FP32 gate and K-first state");
         return ge::GRAPH_FAILED;
     }

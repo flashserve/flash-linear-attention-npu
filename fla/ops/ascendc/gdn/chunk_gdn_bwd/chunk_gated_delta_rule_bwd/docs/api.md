@@ -64,7 +64,7 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwd(
 | `q`、`k` | `q`、`k` | 必选，BF16，shape 相同并由 `layout` 决定。开启 Q/K L2Norm 反向时传前向归一化后的 Q/K。 |
 | `v` | `v` | 必选，BF16，shape 由 `layout` 决定。 |
 | `g` | `g` | 必选，BSN `[B,T,Hv]`，BF16 或 FP32，传前向保存的块内累计门控值。 |
-| `beta` | `beta` | 必选，BSN `[B,T,Hv]`，BF16 或 FP32，传前向使用的 Delta 系数。 |
+| `beta` | `beta` | 必选，BSN `[B,T,Hv]`，BF16 或 FP32，传前向实际使用的 Delta 系数。核内 sigmoid 开启时传前向的有效 beta（含普通或两倍 sigmoid 的系数）。 |
 | `A` | `a` | 必选，`[B,Hv,T,64]`，BF16，传前向保存的块内系数矩阵。 |
 | `d_o` | `dO` | 必选，BSND `[B,T,Hv,V]`，BF16，前向输出的上游梯度。 |
 | `initial_state` | `initialStateOptional` | 可选，BF16，前向初始状态。ACLNN 中与 `dh0OutOptional` 成对提供。 |
@@ -89,7 +89,7 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwd(
 | `use_exp2` | `useExp2` | bool，`False` | `True` 使用以 2 为底的指数，`False` 使用自然指数。和前向保持一致。 |
 | `use_gate_in_kernel` | `useGateInKernel` | bool，`False` | 当前取 `False`，使用前向已处理的门控值。 |
 | `use_qk_l2norm_in_kernel` | `useQkL2normInKernel` | bool，`False` | 开启 Q/K L2Norm 反向。 |
-| `use_beta_sigmoid_in_kernel` | `useBetaSigmoidInKernel` | bool，`False` | 开启 beta sigmoid 反向。 |
+| `use_beta_sigmoid_in_kernel` | `useBetaSigmoidInKernel` | bool，`False` | 开启 beta sigmoid 反向。导数为 `beta * sigmoid(-beta_raw)`，倍数由前向保存的 `beta` 携带。 |
 | `state_v_first` | `stateVFirst` | bool，`False` | `False` 按 `[Nseq,Hv,K,V]` 解释状态，`True` 按 `[Nseq,Hv,V,K]` 解释状态。 |
 
 ## 布局

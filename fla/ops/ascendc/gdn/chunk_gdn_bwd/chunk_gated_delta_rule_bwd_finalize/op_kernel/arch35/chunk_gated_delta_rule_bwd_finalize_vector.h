@@ -947,11 +947,11 @@ __simd_vf__ inline void Stage12VF(
         LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
         LoadAlign(scalarReg, dbV);
         LoadAlign(betaRawReg, betaRawFp32);
-        Muls(betaRawReg, betaRawReg, -1.0f, floatMask);
+        // beta already contains the forward scale (1 or 2).
         Exp(betaRawReg, betaRawReg, floatMask);
         Add(betaRawReg, betaRawReg, oneReg, floatMask);
         Div(betaRawReg, oneReg, betaRawReg, floatMask);
-        Sub(resultReg, oneReg, betaRawReg, floatMask);
+        LoadAlign(resultReg, beta);
         Mul(betaRawReg, betaRawReg, resultReg, floatMask);
         Mul(scalarReg, scalarReg, betaRawReg, floatMask);
         StoreAlign(dbV, scalarReg, floatMask);

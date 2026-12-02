@@ -271,12 +271,11 @@ def chunk_gated_delta_rule_bwd_finalize_golden(
             ).sum(dim=-1)
             db_prepare[batch_idx, hv, token_start:token_end] = db_prepare_chunk
             if use_beta_sigmoid_in_kernel:
-                beta_sigmoid = torch.sigmoid(
-                    beta_raw[batch_idx, hv, token_start:token_end].float()
+                complement = torch.sigmoid(
+                    -beta_raw[batch_idx, hv, token_start:token_end].float()
                 )
-                dbeta[batch_idx, hv, token_start:token_end] = (
-                    db_prepare_chunk * beta_sigmoid * (1.0 - beta_sigmoid)
-                )
+                beta_eff = beta_fp32[batch_idx, hv, token_start:token_end]
+                dbeta[batch_idx, hv, token_start:token_end] = db_prepare_chunk * (beta_eff * complement)
             else:
                 dbeta[batch_idx, hv, token_start:token_end] = db_prepare_chunk
             ds_chunk = (

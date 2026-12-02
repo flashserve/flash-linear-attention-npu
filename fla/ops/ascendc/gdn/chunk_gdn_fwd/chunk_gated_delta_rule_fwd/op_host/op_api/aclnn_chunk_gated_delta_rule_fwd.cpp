@@ -143,10 +143,11 @@ static bool UseA2PreparePath(const ChunkGatedDeltaRuleFwdParams &params)
     const int64_t hk = params.k->GetViewShape().GetDim(headDim);
     const int64_t hv = params.v->GetViewShape().GetDim(headDim);
     const DataType dtype = params.q->GetDataType();
-    const bool fp16Norm = dtype == DataType::DT_FLOAT16 && params.useQkL2norm &&
+    const bool fp16Prepare = dtype == DataType::DT_FLOAT16 &&
+        (params.useQkL2norm || params.betaEffOutOptional != nullptr) &&
         !params.stateVFirst && params.aLogOptional == nullptr && params.dtBiasOptional == nullptr &&
-        params.betaEffOutOptional == nullptr && params.hOutOptional == nullptr && !params.allowNegEigval;
-    return (dtype == DataType::DT_BF16 || fp16Norm) &&
+        params.hOutOptional == nullptr;
+    return (dtype == DataType::DT_BF16 || fp16Prepare) &&
            params.k->GetDataType() == dtype && params.v->GetDataType() == dtype &&
            params.q->GetViewShape().GetDim(3) == HEAD_DIM_128 &&
            params.k->GetViewShape().GetDim(3) == HEAD_DIM_128 &&
