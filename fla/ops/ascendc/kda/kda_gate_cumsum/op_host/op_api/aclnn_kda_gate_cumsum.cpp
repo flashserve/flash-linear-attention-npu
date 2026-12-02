@@ -32,7 +32,7 @@ extern "C" {
 namespace {
 constexpr int64_t MAX_KDA_K_DIM = 256;
 
-aclnnStatus KdaGateDataContiguous(const aclTensor *&tensor, aclOpExecutor *executor)
+aclnnStatus KdaGateDataContiguous(const aclTensor *&tensor, aclOpExecutor *executor, const char *name)
 {
     if (tensor == nullptr) {
         return ACLNN_SUCCESS;
@@ -187,23 +187,31 @@ aclnnStatus aclnnKdaGateCumsumGetWorkspaceSize(
             return checkRet;
         }
     }
-    if (KdaGateDataContiguous(g, executorPtr) != ACLNN_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: contiguous conversion of g failed", __func__);
+    if (KdaGateDataContiguous(g, executorPtr, "g") != ACLNN_SUCCESS) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "g",
+            "input tensor contiguous conversion failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
-    if (KdaGateDataContiguous(aLogOptional, executorPtr) != ACLNN_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: contiguous conversion of aLogOptional failed", __func__);
+    if (KdaGateDataContiguous(aLogOptional, executorPtr, "aLog") != ACLNN_SUCCESS) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "aLog",
+            "input tensor contiguous conversion failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
-    if (KdaGateDataContiguous(dtBiasOptional, executorPtr) != ACLNN_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: contiguous conversion of dtBiasOptional failed", __func__);
+    if (KdaGateDataContiguous(dtBiasOptional, executorPtr, "dtBias") != ACLNN_SUCCESS) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "dtBias",
+            "input tensor contiguous conversion failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
 
     auto result = l0op::KdaGateCumsum(g, aLogOptional, dtBiasOptional, cuSeqlensOptional, chunkSize,
                                       useGateInKernel, safeGate, lowerBound, gkOut, executorPtr);
     if (result[0] == nullptr) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: operator returned no output (gkOut)", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "KdaGateCumsum",
+            "L0 interface execution failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
 
