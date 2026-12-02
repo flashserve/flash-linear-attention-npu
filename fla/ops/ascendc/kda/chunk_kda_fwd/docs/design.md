@@ -247,7 +247,8 @@ AIV subcore 的 `64x128` 半幅常驻 UB slot 23。state 在 group 间复用，�
 AIC；末组完成后才聚集、转回 FP32 ND 并写 final state。final state 的暂存借用输入 UB 区，
 写回后以 MTE3→V 自排干，避免下一任务装载覆盖暂存区。公开 state 支持
 `[N,HV,K,V]` 与 `state_v_first=true` 的 `[N,HV,V,K]`；后者按 V 行跨步搬运，在同一个
-32 KiB 暂存区与内部 K-first NZ 之间直接转换，不增加 UB，也不需要 Python/host 转置。
+32 KiB 暂存区与内部 K-first NZ 之间直接转换，不增加 UB；initial state 不再需要
+Python/host 转置，final state 仍由 Python 转置恢复 V-first。
 
 生产路径不需要 GM workspace：`chunk_kda_fwd_fused_tiling.cpp` 将 workspace size 置 0。kernel ABI
 中的 `workspace` 仅接到 `tmp_gm` 供已注释的 debug dump 使用，正常 Stage 不通过它交换
