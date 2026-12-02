@@ -27,7 +27,9 @@ aclnnStatus CheckRequired(const aclTensor *tensor, DataType dtype, const char *n
         return ACLNN_ERR_PARAM_NULLPTR;
     }
     if (!IsContiguous(tensor)) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, name, "tensor must be contiguous");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "OP_NAME",
+            "tensor must be contiguous");;
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (tensor->GetDataType() != dtype) {
@@ -159,7 +161,7 @@ extern "C" aclnnStatus aclnnChunkKdaBwdFinalizeGetWorkspaceSize(
     if (useBetaSigmoidInKernel) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
             OP_NAME, "useBetaSigmoidInKernel", "true",
-            "A5 finalize: useBetaSigmoidInKernel=true is reserved but not supported");
+            "A5/A6 finalize: useBetaSigmoidInKernel=true is reserved but not supported");
         return ACLNN_ERR_PARAM_INVALID;
     }
 #endif
@@ -304,8 +306,9 @@ extern "C" aclnnStatus aclnnChunkKdaBwdFinalizeGetWorkspaceSize(
 
     auto uniqueExecutor = CREATE_EXECUTOR();
     if (uniqueExecutor.get() == nullptr) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME,
-                           "%s: CREATE_EXECUTOR returned nullptr; propagate the resource first error.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "executor",
+            "executor is nullptr");
         return ACLNN_ERR_INNER_CREATE_EXECUTOR;
     }
     auto result = l0op::ChunkKdaBwdFinalize(
@@ -318,7 +321,9 @@ extern "C" aclnnStatus aclnnChunkKdaBwdFinalizeGetWorkspaceSize(
         uniqueExecutor.get());
     for (const aclTensor *tensor : result) {
         if (!(tensor != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: tensor != nullptr failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "ChunkKdaBwdFinalize",
+                "L0 interface execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -332,8 +337,9 @@ extern "C" aclnnStatus aclnnChunkKdaBwdFinalize(
 {
     const aclnnStatus runRet = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
     if (runRet != ACLNN_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: operator launch failed, rc=%d", __func__,
-                               static_cast<int>(runRet));
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "executor",
+            "executor execution failed");
         return runRet;
     }
     return ACLNN_SUCCESS;

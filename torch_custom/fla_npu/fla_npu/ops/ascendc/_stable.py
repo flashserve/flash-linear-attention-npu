@@ -1923,7 +1923,7 @@ def npu_chunk_gated_delta_rule_bwd_finalize(
         scale=None, chunk_size=64, use_qk_l2_norm_in_kernel=False,
         use_beta_sigmoid_in_kernel=False, use_gate_in_kernel=False,
         state_v_first=False, use_exp2=True):
-    """Dispatch A2/A3 explicitly and preserve the Ascend950 finalize path."""
+    """Dispatch A2/A3 explicitly; A5/A6 share the original finalize call."""
 
     import torch
 
@@ -1942,10 +1942,10 @@ def npu_chunk_gated_delta_rule_bwd_finalize(
             use_gate_in_kernel=use_gate_in_kernel,
             state_v_first=state_v_first, use_exp2=use_exp2,
         )
-    if not device_name.startswith("Ascend950"):
+    if not device_name.startswith(("Ascend950", "Ascend960")):
         raise RuntimeError(
             "npu_chunk_gated_delta_rule_bwd_finalize only supports Ascend "
-            f"950, got {device_name}.")
+            f"950 or 960, got {device_name}.")
     if use_gate_in_kernel:
         raise RuntimeError(
             "npu_chunk_gated_delta_rule_bwd_finalize: use_gate_in_kernel only "
@@ -2066,14 +2066,14 @@ def npu_chunk_kda_bwd(q, k, v, beta, gk, Aqk, Akk, w, qg, kg, v_new, h, d_o,
                       state_v_first=False, implementation="auto",
                       q_rstd=None, k_rstd=None, layout="BNSD", use_beta_sigmoid_in_kernel=False,
                       allow_neg_eigval=False, beta_eff=None):
-    """Return (dq, dk, dv, db, dg, dh0, dA, dbias), on A2/A3 and A5 V2.
+    """Return (dq, dk, dv, db, dg, dh0, dA, dbias), on A2/A3 and A5/A6 V2.
 
     layout controls q/k/v and dq/dk/dv (BNSD/BSND/NTD/TND).
     With q_rstd/k_rstd, q/k are saved head-major normalized tensors.
     do/raw_g/beta and dg/db are always token-major. With fused sigmoid,
     beta is original logits and beta_eff is required FP32 head-major cache.
     Without fused sigmoid beta is effective beta and beta_eff must be None.
-    A5 V2 reserves fused sigmoid: beta_eff=None and both sigmoid flags False.
+    A5/A6 V2 reserve fused sigmoid: beta_eff=None and both sigmoid flags False.
     All saved Token caches are head-major. 4D varlen calls require B=1.
     dg/db follow raw_g/beta dtypes; A_log/dt_bias and dA/dbias are FP32.
     """

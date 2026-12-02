@@ -57,7 +57,7 @@ aclnnStatus CheckInputShape(const aclTensor *tensor, const std::string &paramete
     return ACLNN_SUCCESS;
 }
 
-aclnnStatus MakeContiguous(const aclTensor *&tensor, aclOpExecutor *executor)
+aclnnStatus MakeContiguous(const aclTensor *&tensor, aclOpExecutor *executor, const char *name)
 {
     if (tensor == nullptr) {
         return ACLNN_SUCCESS;
@@ -65,7 +65,9 @@ aclnnStatus MakeContiguous(const aclTensor *&tensor, aclOpExecutor *executor)
     // 连续 view 也需由 Contiguous 规范化 storage shape，并保留 view offset。
     tensor = l0op::Contiguous(tensor, executor);
     if (tensor == nullptr) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "Failed to create a contiguous input.");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, name,
+            "input tensor contiguous conversion failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     return ACLNN_SUCCESS;
@@ -351,7 +353,9 @@ aclnnStatus GetWorkspaceSize(
 
     auto uniqueExecutor = CREATE_EXECUTOR();
     if (uniqueExecutor.get() == nullptr) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "Failed to create the operator executor.");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "executor",
+            "executor is nullptr");
         return ACLNN_ERR_INNER_CREATE_EXECUTOR;
     }
     auto *executorPtr = uniqueExecutor.get();
@@ -359,7 +363,7 @@ aclnnStatus GetWorkspaceSize(
     const aclTensor **contiguousInputs[] = {&q, &k, &v, &vNew, &dO, &du, &g, &beta, &h, &dh, &a,
                                             &qRstdOptional, &kRstdOptional, &betaRawOptional};
     for (auto **tensor : contiguousInputs) {
-        const aclnnStatus status = MakeContiguous(*tensor, executorPtr);
+        const aclnnStatus status = MakeContiguous(*tensor, executorPtr, "tensor");
         if (status != ACLNN_SUCCESS) {
             return status;
         }
@@ -383,7 +387,9 @@ aclnnStatus GetWorkspaceSize(
         executorPtr);
     for (const aclTensor *tensor : result) {
         if (tensor == nullptr) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "Failed to create a Finalize output.");
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "dq,dk,dv,dBeta,dG",
+                "tensor allocation failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -396,8 +402,10 @@ aclnnStatus GetWorkspaceSize(
     for (size_t index = 0; index < result.size(); ++index) {
         const aclTensor *copied = l0op::ViewCopy(outputViews[index], outputs[index], executorPtr);
         if (copied == nullptr) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "Failed to copy output[%zu] to the output view.", index);
-            return ACLNN_ERR_INNER_NULLPTR;
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "outputs",
+                "output tensor conversion failed");
+                return ACLNN_ERR_INNER_NULLPTR;
         }
     }
 

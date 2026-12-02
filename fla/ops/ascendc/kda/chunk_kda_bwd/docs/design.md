@@ -1,5 +1,40 @@
 # KDA 反向优化设计
 
+## A6 V2 组合接入
+
+方案设计规则版本：V2。公开契约见 [api.md](api.md)。本次只扩展 V2 的平台路由和
+L2 输入布局适配，复用五个 L0 的 arch92 实现，不改变各 L0 的公式、tile、分核、
+UB/L1 规划或事件协议。A5 的原生 token-major do 优化保持不变。
+
+保存模式为 Prepare → Dhu → Finalize；重算模式前置 Recompute → FwdH。
+FwdH 和 Dhu 各自在 L0 内完成顺序状态扫描，executor 保持生产者到消费者的执行依赖。
+整体按 `CHUNK_DEPENDENT V1` 开发参考组织；本次不重新实现子 kernel。
+
+| 数据 | A6 L2 适配及消费者 | 生命周期 |
+| --- | --- | --- |
+| do | 总是 Transpose+Contiguous 为 head-major，Prepare/Dhu 共用 | 转置写入后到 Dhu 最后读取 |
+| beta | 沿用总接口已有 head-major betaHead，Recompute/Finalize 共用 | 转置写入后到 Finalize 最后读取 |
+| q/k，无 rstd | 仅 token-major 时为 Recompute 创建 head-major 副本 | 转置写入后到 Recompute 最后读取 |
+| q/k，有 rstd | 已是保存的 head-major q_hat/k_hat，直接供 Recompute 使用 | 不新增 GM 副本 |
+| v | 仅 token-major 时为 Recompute 创建 head-major 副本 | 转置写入后到 Recompute 最后读取 |
+| raw_g | 重算时转置为 head-major，保留 BF16/FP32 dtype | 转置写入后到 Recompute 最后读取 |
+| 原始 q/k/v/raw_g | 不覆盖原始指针，Finalize 使用已有 model_layout 混合寻址 | 输入由调用方持有至执行完成 |
+| h/v_new/gk/w/qg/kg | 保存时直接复用；重算时复用现有分配和 FwdH 输出 | 生产后至各后续 L0 最后读取 |
+
+Recompute 在 A6 调用 `modelLayout=""`，其输入全部满足规范 head-major 契约；
+A5 仍传公开 layout 与 qkHeadMajor。有 rstd 不重复归一化。Finalize 仍传公开 layout
+作为 outputLayout/modelLayout，直写公开梯度。packed Recompute/Dhu 沿用 BatchView；
+四维 varlen Prepare 去掉 B=1 view，不搬运数据。
+
+令 E=B×H×T×128，packed 的 B=1。A6 新增 doHead 逻辑数据量为 2E 字节；重算另有
+raw_gHead 的 sizeof(raw_g)×E 字节、token-major v 的 2E 字节，以及无 rstd 的
+token-major q/k 各 2E 字节。beta 转置是已有开销。所有转换均通过 executor 的 L0
+入队，SDK 按生命周期分配 workspace，实际峰值还包含各 L0 私有 workspace；不按上述
+逻辑容量直接相加充当实测值。不新增子 kernel 的同步或手工 scratch 地址。
+
+转换只重排元素，不改变数值、dtype 或 gate/exp2 计算，沿用既有数值保护。已确认采用
+L2 转换方案，不在本次移植 #913 的 arch35 do 直读优化。
+
 ## A2/A3 输出直写
 
 设计规则版本：V2。本轮调整 Finalize 输出寻址及总接口的输出适配，Stage、tiling、workspace
