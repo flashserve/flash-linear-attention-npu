@@ -27,7 +27,11 @@ The optimized route consumes dO/rawG and writes dg/db directly in public token-m
 The self-contained tests live under `tests/atk/chunk_kda_bwd` and drive the public V2 API directly; they do not depend on the public forward contract or modify `examples/chunk_kda.py`.
 
 ```bash
-bash tests/atk/chunk_kda_bwd/run_atk.sh
+atk task \
+  -n tests/atk/chunk_kda_bwd/nodes.yaml \
+  -c tests/atk/chunk_kda_bwd/atk_chunk32_saved.json \
+  -p tests/atk/chunk_kda_bwd \
+  -sp
 python3 tests/atk/chunk_kda_bwd/test_chunk32_fused.py --device 0
 python3 tests/atk/chunk_kda_bwd/benchmark_chunk32_fused.py --device 0
 ```
