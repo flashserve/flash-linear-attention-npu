@@ -3,7 +3,6 @@ import ast
 import hashlib
 import json
 import os
-import runpy
 import shlex
 import shutil
 import subprocess
@@ -1142,11 +1141,12 @@ exec bash "$CI_TEST_PREPARE_SCRIPT" -s "$CI_TEST_SOURCE" -b "$CI_TEST_BUILD"
                 tree = ast.parse(setup_path.read_text(encoding="utf-8"))
                 builder = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_build_run_package")
                 wheel_commands = []
-                artifacts = runpy.run_path(str(REPO_ROOT / "scripts/fla_npu_artifacts.py"))
+                with mock.patch.object(sys, "path", [str(REPO_ROOT / "scripts"), *sys.path]):
+                    from fla_npu_artifacts import get_soc, wheel_build_selection
+                    from wheel_ops import native_ops_filter
                 namespace = {
-                    "os": os, "shutil": shutil, "shlex": shlex,
-                    "REPO_ROOT": root, "get_soc": artifacts["get_soc"], "DEFAULT_VENDOR_NAME": "fla_npu",
-                    "_check_ops_filter": lambda value: None,
+                    "shutil": shutil, "REPO_ROOT": root, "get_soc": get_soc, "DEFAULT_VENDOR_NAME": "fla_npu",
+                    "native_ops_filter": native_ops_filter, "wheel_build_selection": wheel_build_selection,
                     "_run": lambda command, cwd: wheel_commands.append(command),
                     "_find_single_run_package": lambda: root / "fake.run",
                 }
