@@ -837,7 +837,12 @@ run_gdr_example_st() {
 }
 
 run_changed_atk_smoke() {
-    local platform="${CI_ACCURACY_PLATFORM^^}"
+    local arch
+    case "$CI_ACCURACY_PLATFORM" in
+        a2) arch=arch22 ;;
+        a5) arch=arch35 ;;
+        *) echo "[CI][ERROR] Unsupported ATK platform: $CI_ACCURACY_PLATFORM" >&2; return 2 ;;
+    esac
     python3 - <<'PY' || return 1
 from importlib.util import find_spec
 from atk.tasks.post_process import ACCURACY_REGISTRY
@@ -857,11 +862,11 @@ PY
     mapfile -t ops <<< "$CI_ATK_SMOKE_OPS"
     # Single-device callers may explicitly choose a logical device.
     if (( count == 1 )); then
-        run_atk_shard "$platform" "$ci_test_device" 1 "${ops[@]}"
+        run_atk_shard "$arch" "$ci_test_device" 1 "${ops[@]}"
         return
     fi
     for ((device=0; device<count && device<${#ops[@]}; device++)); do
-        run_atk_shard "$platform" "$device" "$count" "${ops[@]:device}" &
+        run_atk_shard "$arch" "$device" "$count" "${ops[@]:device}" &
         pids+=("$!")
     done
     for pid in "${pids[@]}"; do wait "$pid" || status=1; done
@@ -869,12 +874,12 @@ PY
 }
 
 run_atk_shard() {
-    local platform="$1" device="$2" stride="$3" i status=0
+    local arch="$1" device="$2" stride="$3" i status=0
     shift 3
     local -a ops=("$@")
     for ((i=0; i<${#ops[@]}; i+=stride)); do
-        echo "[CI][ATK] Running ${ops[i]} on $platform, device $device"
-        python3 tests/atk/smoke/run.py run --platform "$platform" --op "${ops[i]}" \
+        echo "[CI][ATK] Running ${ops[i]} on $arch, device $device"
+        python3 tests/atk/smoke/run.py run --platform "$arch" --op "${ops[i]}" \
             --device "$device" --output "${CI_TMPDIR:-$TMPDIR}/atk-smoke" || status=1
     done
     return "$status"

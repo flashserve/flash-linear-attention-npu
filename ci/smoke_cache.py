@@ -25,6 +25,10 @@ def file_hash(path):
     return h.hexdigest()
 
 
+def source_digest(root, paths):
+    return digest({path.relative_to(root).as_posix(): file_hash(path) for path in set(paths)})
+
+
 def runtime_fingerprint():
     image = os.environ["CI_SMOKE_IMAGE_ID"]
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
@@ -68,9 +72,10 @@ def runtime_fingerprint():
                 add(p)
             elif not (p.is_relative_to(opp) or p.is_relative_to(package)):
                 scan(p)
-    for directory in ("ci/model_cases", "tests/atk/smoke", "examples", "fla"):
-        for p in (root / directory).rglob("*.py"):
-            add(p)
+    for p in (root / "fla").rglob("*.py"):
+        add(p)
+    for name in ("tests/atk/smoke/executor.py", "tests/atk/smoke/run.py", "ci/run_checks.sh", "ci/run_ci_container.sh"):
+        add(root / name)
     add(Path(__file__).resolve())
     add(Path("/usr/local/Ascend/driver/version.info"))
     versions = {name: metadata.version(name) for name in ("atk", "torch", "torch_npu")}
@@ -117,12 +122,16 @@ class ResultCache:
             print(f"[smoke-cache] Ignoring invalid {key[:12]}: {exc}", file=sys.stderr)
             return None
 
+    @staticmethod
+    def origin():
+        return {k: os.environ.get(v) for k, v in (
+            ("head_sha", "CI_ACCURACY_HEAD_SHA"), ("run_id", "CI_ACCURACY_RUN_ID"),
+            ("attempt", "CI_ACCURACY_RUN_ATTEMPT"))}
+
     def put(self, key, value):
         if self.root is None:
             return False
-        origin = {k: os.environ.get(v) for k, v in (
-            ("head_sha", "CI_ACCURACY_HEAD_SHA"), ("run_id", "CI_ACCURACY_RUN_ID"),
-            ("attempt", "CI_ACCURACY_RUN_ATTEMPT"))}
+        origin = self.origin()
         tmp = None
         try:
             entry = dict(key=key, value=value, origin=origin, checksum=digest([key, origin, value]))

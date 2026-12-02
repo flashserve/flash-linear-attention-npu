@@ -11,10 +11,11 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parents[2] / "ci"))
-from smoke_cache import ResultCache, digest
+from smoke_cache import ResultCache, digest, source_digest
 
 REFERENCE_SHA = "72d372032214b8866cd6073431b0d478e7744ba5"
 STANDARD = "cv_fused_double_benchmark"
+PLATFORM_ARCH = {"A2": "arch22", "A5": "arch35"}
 
 
 def read(path):
@@ -31,7 +32,7 @@ def load_catalog():
             raise ValueError(f"No platforms registered in {path}")
         roots[op] = entry["source_root"]
         for platform, enabled in entry["platforms"].items():
-            if platform not in ("A2", "A5") or not isinstance(enabled, bool):
+            if platform not in PLATFORM_ARCH or not isinstance(enabled, bool):
                 raise ValueError(f"Invalid platform configuration in {path}")
             suite = {"op": op, "platform": platform}
             if not enabled:
@@ -58,11 +59,17 @@ def affected_pairs(pairs, roots, base, head, repo):
     }
     return {(op, platform) for op, platform in pairs
             if op in changed_ops or f"tests/atk/smoke/cases/{op}/suite.json" in paths
-            or f"tests/atk/smoke/cases/{op}/{platform}/cases.json" in paths}
+            or any(f"tests/atk/smoke/cases/{op}/{directory}/cases.json" in paths
+                   for directory in (PLATFORM_ARCH[platform], platform))}
 
 
 def case_path(suite):
-    return ROOT / "cases" / suite["op"] / suite["platform"] / "cases.json"
+    folder = ROOT / "cases" / suite["op"]
+    platform = suite["platform"]
+    path = folder / PLATFORM_ARCH[platform] / "cases.json"
+    # Other pending case batches may still use the original platform directory.
+    legacy = folder / platform / "cases.json"
+    return legacy if not path.exists() and legacy.is_file() else path
 
 
 def validate_cases(suite, cases):
@@ -228,7 +235,7 @@ def seeded_case(op, case):
 
 def run_suite(suite, cases, output, device):
     folder = output / suite["group"]
-    folder.mkdir()
+    folder.mkdir(exist_ok=True)
     # ATK consumes a flat list and one execution configuration per invocation.
     config = folder / "pending.json"
     instrumented = [{**case, "api_type": "fla_smoke"} for case in cases]
@@ -243,7 +250,7 @@ def run_suite(suite, cases, output, device):
     env.update(
         FLA_ATK_SUITE=json.dumps(suite),
         FLA_ATK_TRACE=str(folder / "events"),
-        GDN_ATK_BENCHMARK_ARCH="arch22" if suite["platform"] == "A2" else "arch35",
+        GDN_ATK_BENCHMARK_ARCH=PLATFORM_ARCH[suite["platform"]],
         OMP_NUM_THREADS="1",
         MKL_NUM_THREADS="1",
         OPENBLAS_NUM_THREADS="1",
@@ -298,52 +305,111 @@ def run_suite(suite, cases, output, device):
     return check_report(folder, cases)
 
 
-def valid_operator_result(records, selected):
-    if not isinstance(records, dict) or set(records) != {s["group"] for s, _ in selected}:
-        return False
+def operator_sources(op):
+    repo = ROOT.parents[2]
+    cases = ROOT / "cases"
+    catalog = read(cases / op / "suite.json")
+    dependencies = catalog.get("cache_reference_dirs")
+    # Undeclared imports in older catalogs may reach into any sibling reference.
+    if dependencies is None:
+        directories = [cases]
+    else:
+        if not isinstance(dependencies, list) or any(
+            not isinstance(name, str) or not name.isidentifier() for name in dependencies
+        ):
+            raise ValueError(f"Invalid cache_reference_dirs for {op}")
+        directories = [cases / name for name in (op, "common", *dependencies)]
+    implementation = repo / catalog["source_root"]
+    paths = []
+    for directory in [implementation, *directories]:
+        if not directory.is_dir():
+            raise ValueError(f"Missing cache input directory {directory}")
+        for path in directory.rglob("*"):
+            if not path.is_file() or path.suffix.lower() in {".md", ".pyc"} or "__pycache__" in path.parts:
+                continue
+            if path.is_relative_to(cases):
+                parts = path.relative_to(cases).parts
+                if len(parts) == 2 and parts[1] == "suite.json":
+                    continue
+                if len(parts) == 3 and parts[1] in (*PLATFORM_ARCH, *PLATFORM_ARCH.values()) and parts[2] == "cases.json":
+                    continue
+            paths.append(path)
+    return source_digest(repo, paths)
+
+
+def valid_cached_case(record, case):
     try:
-        for suite, cases in selected:
-            values = records[suite["group"]]
-            if len(values) != len(cases):
-                return False
-            for case, value in zip(cases, values):
-                row = value["row"]
-                config = row["用例json信息"]
-                if isinstance(config, str):
-                    config = json.loads(config)
-                if ((config["id"], config["name"]) != (case["id"], case["name"])
-                        or not value["shapes"] or not metrics_passed(row, value["shapes"])):
-                    return False
+        evidence = record["evidence"]
+        row = evidence["row"]
+        config = row["用例json信息"]
+        if isinstance(config, str):
+            config = json.loads(config)
+        return (isinstance(record["origin"], dict)
+                and (config["id"], config["name"]) == (case["id"], case["name"])
+                and bool(evidence["shapes"]) and metrics_passed(row, evidence["shapes"]))
     except (AttributeError, IndexError, KeyError, TypeError, SyntaxError, ValueError):
         return False
-    return True
+
+
+def previous_cases(cache, scope, wanted, snapshot):
+    found = {}
+    # Try the exact manifest first. Older successful manifests can supply any remaining cases.
+    candidates = [snapshot, *(p.name.removesuffix(".json.gz")
+                              for p in cache.root.glob(f"{scope}-*.json.gz") if p.name != snapshot + ".json.gz")]
+    for key in candidates:
+        entry = cache.get(key)
+        if entry and isinstance(entry["value"], dict):
+            for case_key in (wanted.keys() - found.keys()) & entry["value"].keys():
+                record = entry["value"][case_key]
+                if valid_cached_case(record, wanted[case_key]):
+                    found[case_key] = record
+        if len(found) == len(wanted):
+            return found, key == snapshot
+    return found, False
 
 
 def run_operator(selected, output, device, *, complete):
-    selected = [(suite, [seeded_case(suite["op"], c) for c in cases]) for suite, cases in selected]
-    cache = ResultCache()
-    key = cache.key("atk-operator-v1", selected) if complete and cache.root is not None else None
-    entry = cache.get(key) if key else None
-    count = sum(len(cases) for _, cases in selected)
     op = selected[0][0]["op"]
-    if entry is not None and valid_operator_result(entry["value"], selected):
+    selected = [(suite, [seeded_case(op, case) for case in cases]) for suite, cases in selected]
+    cache = ResultCache()
+    scope = None
+    if complete and cache.root:
+        try:
+            scope = cache.key("atk-operator-v2", [op, selected[0][0]["platform"], operator_sources(op)])
+        except (OSError, ValueError, KeyError) as exc:
+            print(f"[smoke-cache] Cannot identify sources for {op}, running fresh: {exc}", file=sys.stderr)
+    if not scope:
+        count = sum(len(cases) for _, cases in selected)
+        print(f"[smoke-cache] ATK {op}: 0 reused, {count} to run", flush=True)
         for suite, cases in selected:
+            run_suite(suite, cases, output, device)
+        return
+    wanted = {}
+    groups = []
+    for suite, cases in selected:
+        settings = {k: v for k, v in suite.items() if k != "count"}
+        keys = [digest([settings, case]) for case in cases]
+        wanted.update(zip(keys, cases, strict=True))
+        groups.append((suite, keys))
+    snapshot = f"{scope}-{digest(sorted(wanted))}"
+    records, exact = previous_cases(cache, scope, wanted, snapshot)
+    hits = len(records)
+    print(f"[smoke-cache] ATK {op}: {hits} reused, {len(wanted) - hits} to run", flush=True)
+    for suite, keys in groups:
+        reused = [dict(id=wanted[k]["id"], name=wanted[k]["name"], key=k, **records[k])
+                  for k in keys if k in records]
+        if reused:
             report = output / suite["group"] / "cache" / "report"
             report.mkdir(parents=True)
-            reused = [{"id": c["id"], "name": c["name"], "key": key, "origin": entry["origin"], "evidence": v}
-                      for c, v in zip(cases, entry["value"][suite["group"]])]
             (report / "reused.json").write_text(json.dumps(reused, ensure_ascii=False), encoding="utf8")
-        print(f"[smoke-cache] ATK {op}: {count} reused, 0 to run", flush=True)
-        return
-
-    print(f"[smoke-cache] ATK {op}: 0 reused, {count} to run", flush=True)
-    records = {}
-    for suite, cases in selected:
-        evidence = run_suite(suite, cases, output, device)
-        if key:
-            records[suite["group"]] = evidence
-    if key and cache.put(key, records):
-        print(f"[smoke-cache] ATK {op}: saved {count} verified cases ({key[:12]})", flush=True)
+        pending = [k for k in keys if k not in records]
+        if pending:
+            evidence = run_suite(suite, [wanted[k] for k in pending], output, device)
+            for key, value in zip(pending, evidence, strict=True):
+                records[key] = {"origin": cache.origin(), "evidence": value}
+    # Publish one immutable manifest only after every group's remaining cases passed.
+    if not exact and cache.put(snapshot, records):
+        print(f"[smoke-cache] ATK {op}: saved {len(records)} verified cases", flush=True)
 
 
 def main():
@@ -353,11 +419,11 @@ def main():
     matrix.add_argument("--git-range", nargs=2, metavar=("BASE", "HEAD"))
     affected = actions.add_parser("affected", help="List changed smoke operators for one CI platform")
     affected.add_argument("--git-range", nargs=2, metavar=("BASE", "HEAD"), required=True)
-    affected.add_argument("--platform", choices=("A2", "A5"), required=True)
+    affected.add_argument("--platform", choices=PLATFORM_ARCH.values(), required=True)
     actions.add_parser("validate", help="Check every case file without an NPU")
     run = actions.add_parser("run", help="Run the suites for one platform and operator")
     run.add_argument("--op", required=True)
-    run.add_argument("--platform", choices=("A2", "A5"), required=True)
+    run.add_argument("--platform", choices=PLATFORM_ARCH.values(), required=True)
     run.add_argument(
         "--reference",
         type=Path,
@@ -382,14 +448,14 @@ def main():
         pairs = sorted(pairs)
         if args.action == "affected":
             for op, platform in pairs:
-                if platform == args.platform:
+                if PLATFORM_ARCH[platform] == args.platform:
                     print(op)
             return
         print(
             json.dumps(
                 {
                     "include": [
-                        {"op": op, "platform": platform} for op, platform in pairs
+                        {"op": op, "platform": PLATFORM_ARCH[platform]} for op, platform in pairs
                     ]
                 },
                 separators=(",", ":"),
@@ -402,7 +468,7 @@ def main():
         selected = [
             (suite, cases)
             for entry in suites
-            if entry["platform"] == args.platform and entry["op"] == args.op
+            if PLATFORM_ARCH[entry["platform"]] == args.platform and entry["op"] == args.op
             for suite, cases in groups_for(entry)
             if not args.group or args.group == suite["group"]
         ]

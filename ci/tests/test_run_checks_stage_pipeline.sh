@@ -329,7 +329,7 @@ run_case partial all false 0 success success,success,success,success,success tru
 CI_ACCURACY_PLATFORM=a5 CI_ATK_SMOKE_OPS=$'chunk_fwd_h\nrecurrent_kda' \
     run_case atk-smoke-failure all false 1 failure success,success,success,success,failure true atk-smoke
 for op in chunk_fwd_h recurrent_kda; do
-    grep -Fq "tests/atk/smoke/run.py run --platform A5 --op $op --device 0" \
+    grep -Fq "tests/atk/smoke/run.py run --platform arch35 --op $op --device 0" \
         "$test_root/atk-smoke-failure/commands.log"
 done
 
@@ -342,7 +342,7 @@ CI_ACCURACY_PLATFORM=a5 CI_ATK_DEVICE_COUNT=2 CI_ATK_SMOKE_OPS=$'op_a\nop_b\nop_
     run_case atk-multi all false 1 failure success,success,success,success,failure true atk-smoke
 multi_log="$test_root/atk-multi/commands.log"
 for pair in 'op_a --device 0' 'op_b --device 1' 'op_c --device 0'; do
-    [[ "$(grep -Fc "tests/atk/smoke/run.py run --platform A5 --op $pair " "$multi_log")" == 1 ]]
+    [[ "$(grep -Fc "tests/atk/smoke/run.py run --platform arch35 --op $pair " "$multi_log")" == 1 ]]
 done
 CI_ACCURACY_PLATFORM=a5 CI_ATK_DEVICE_COUNT=0 CI_ATK_SMOKE_OPS=op_a \
     run_case atk-invalid-count all false 1 failure success,success,success,success,failure true
