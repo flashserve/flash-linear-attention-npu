@@ -452,11 +452,11 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
             layout && std::strcmp(layout, "BNSD") == 0 && B == 1 && T % 64 == 0 &&
             qRstdOptional == nullptr && kRstdOptional == nullptr &&
             rawGOptional && rawGOptional->GetDataType() == DataType::DT_BF16 &&
-            beta->GetDataType() == DataType::DT_BF16 && lowerBound == -5.0;
+            beta->GetDataType() == DataType::DT_BF16;
         if (!supportedFused) {
             OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
                 OP_NAME, "chunk32", "unsupported",
-                "fused chunk32 requires saved-cache BNSD B=1, T%64=0, BF16 raw_g/beta, no varlen/rstd and lower_bound=-5");
+                "fused chunk32 requires saved-cache BNSD B=1, T%64=0, BF16 raw_g/beta, no varlen/rstd and -5<=lower_bound<0");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }

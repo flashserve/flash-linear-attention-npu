@@ -843,6 +843,7 @@ int64_t seqlen = 0;
 int64_t chunkNum = 0;
 int64_t headNum = 0;
 float scale = 0.0f;
+float lowerBound = -5.0f;
 uint64_t aqk_gm = 0, vNew_gm = 0, dO_gm = 0, h_gm = 0;
 uint64_t qg_scaled_gm = 0, kg_gm = 0, gk_gm = 0;
 uint64_t q_gm = 0, k_gm = 0, v_gm = 0, akk_gm = 0;
@@ -2262,8 +2263,8 @@ __aicore__ inline void gate_final_impl(
         Sub(t0, t0, s0, full);
         Sub(t1, t1, s1, full);
         RegTensor<float> dg0, dg1;
-        Muls(dg0, suffix0, -5.0f, full);
-        Muls(dg1, suffix1, -5.0f, full);
+        Muls(dg0, suffix0, lowerBound, full);
+        Muls(dg1, suffix1, lowerBound, full);
         Mul(dg0, dg0, a, full);
         Mul(dg1, dg1, a, full);
         Mul(dg0, dg0, s0, full);

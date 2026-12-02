@@ -1,6 +1,7 @@
 #include "chunk_kda_bwd_fused_tiling.h"
 
 #include <cstdint>
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <register/op_impl_registry.h>
@@ -43,7 +44,8 @@ ge::graphStatus Tiling4ChunkKdaBwdFused(gert::TilingContext *context)
     const int64_t chunkSize = *attrs->GetAttrPointer<int64_t>(ATTR_CHUNK_SIZE);
     const float lowerBound = *attrs->GetAttrPointer<float>(ATTR_LOWER_BOUND);
     const float scale = static_cast<float>(*attrs->GetAttrPointer<double>(ATTR_SCALE));
-    if (layout == nullptr || std::strcmp(layout, "BNSD") != 0 || chunkSize != 32 || lowerBound != -5.0f) {
+    if (layout == nullptr || std::strcmp(layout, "BNSD") != 0 || chunkSize != 32 ||
+        !std::isfinite(lowerBound) || lowerBound < -5.0f || lowerBound >= 0.0f) {
         OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "layout/chunk_size/lower_bound");
         return ge::GRAPH_FAILED;
     }
@@ -127,6 +129,7 @@ ge::graphStatus Tiling4ChunkKdaBwdFused(gert::TilingContext *context)
     tiling.set_chunkNum(chunkNum);
     tiling.set_headNum(headNum);
     tiling.set_scale(Fp32Bits(scale));
+    tiling.set_lowerBound(Fp32Bits(lowerBound));
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(),
                         context->GetRawTilingData()->GetCapacity());
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());

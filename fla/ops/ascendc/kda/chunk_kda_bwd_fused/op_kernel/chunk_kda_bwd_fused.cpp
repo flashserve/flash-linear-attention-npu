@@ -25,7 +25,7 @@ namespace {
 template <typename KernelT>
 __aicore__ inline void RunSide(
     KernelT &kernel, uint64_t seqLen, uint64_t chunkNum, uint64_t headNum,
-    uint64_t scaleBits, GM_ADDR aqk, GM_ADDR vNew, GM_ADDR dO, GM_ADDR h,
+    uint64_t scaleBits, uint64_t lowerBoundBits, GM_ADDR aqk, GM_ADDR vNew, GM_ADDR dO, GM_ADDR h,
     GM_ADDR qgScaled, GM_ADDR kg, GM_ADDR gk, GM_ADDR q, GM_ADDR k,
     GM_ADDR v, GM_ADDR akk, GM_ADDR rawG, GM_ADDR beta, GM_ADDR aLog,
     GM_ADDR dtBias, GM_ADDR dq, GM_ADDR dk, GM_ADDR dv, GM_ADDR db, GM_ADDR dg,
@@ -35,6 +35,7 @@ __aicore__ inline void RunSide(
     kernel.chunkNum = chunkNum;
     kernel.headNum = headNum;
     kernel.scale = *reinterpret_cast<float *>(&scaleBits);
+    kernel.lowerBound = *reinterpret_cast<float *>(&lowerBoundBits);
     kernel.aqk_gm = reinterpret_cast<uint64_t>(aqk);
     kernel.vNew_gm = reinterpret_cast<uint64_t>(vNew);
     kernel.dO_gm = reinterpret_cast<uint64_t>(dO);
@@ -88,16 +89,17 @@ extern "C" __global__ __aicore__ void chunk_kda_bwd_fused(
     GET_TILING_DATA_WITH_STRUCT(ChunkKdaBwdFusedTilingData, tilingData, tiling);
 #if KDA_BWD_FUSED_COMPILE
     const uint64_t scaleBits = tilingData.scale;
+    const uint64_t lowerBoundBits = tilingData.lowerBound;
     if ASCEND_IS_AIC {
         KdaBwdFusedAicKernel kernel;
         RunSide(kernel, tilingData.seqLen, tilingData.chunkNum, tilingData.headNum,
-                scaleBits, aqk, vNew, dO, h, qg, kg, gk, q, k, v, akk,
+                scaleBits, lowerBoundBits, aqk, vNew, dO, h, qg, kg, gk, q, k, v, akk,
                 rawG, beta, aLog, dtBias, dq, dk, dv, db, dg, dA, dBias);
     }
     if ASCEND_IS_AIV {
         KdaBwdFusedAivKernel kernel;
         RunSide(kernel, tilingData.seqLen, tilingData.chunkNum, tilingData.headNum,
-                scaleBits, aqk, vNew, dO, h, qg, kg, gk, q, k, v, akk,
+                scaleBits, lowerBoundBits, aqk, vNew, dO, h, qg, kg, gk, q, k, v, akk,
                 rawG, beta, aLog, dtBias, dq, dk, dv, db, dg, dA, dBias);
     }
 #else

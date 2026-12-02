@@ -8,7 +8,7 @@
 - q/k/v, aqk/akk, saved caches, dO, rawG and beta are BF16; aqk/akk use the chunk32 final dimension 32;
 - gk, a_log and dt_bias are FP32;
 - the `qgOptional` input to the chunk32 fused route is **BF16 qgScaled**, produced by forward Prepare as `BF16(FP32(BF16(qg)) * scale)`; the backward no longer multiplies termQ by scale. The chunk64 route keeps the original unscaled-qg contract.
-- `safeGate=true`, `useGateInKernel=true`, `useExp2=true`, `stateVFirst=false`, `lowerBound=-5`.
+- `safeGate=true`, `useGateInKernel=true`, `useExp2=true`, `stateVFirst=false`, `-5 <= lowerBound < 0`. The fused tiling passes `lowerBound` as a runtime FP32 scalar to gate backward; values outside this range reject before launch.
 
 Other chunk32 requests reject before launch. The existing chunk64 Prepare/Dhu/Finalize route is unchanged.
 
