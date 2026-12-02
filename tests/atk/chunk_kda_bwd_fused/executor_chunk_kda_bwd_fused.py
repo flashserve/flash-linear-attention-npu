@@ -179,9 +179,6 @@ def cpu_reference(x, spec, high_precision=False):
         out["db"] = out["db"].to(x["beta"].dtype)
         out["dg"] = out["dg"].to(x["raw_g"].dtype)
     # Current public ABI: QKV gradients follow layout; gate gradients are token-major.
-    for name in ("dq", "dk", "dv"):
-        if spec["layout"] in {"BSND", "TND"}:
-            out[name] = out[name].transpose(1, 2).contiguous()
     for name in ("db", "dg"):
         out[name] = out[name].transpose(1, 2).contiguous()
     if spec["mode"] == "varlen":
@@ -245,40 +242,19 @@ def _finite_outputs(outputs):
     return tuple(visible)
 
 
-def _external_input_token(value, spec):
-    if spec["layout"] in {"BSND", "TND"}:
-        value = value.transpose(1, 2).contiguous()
-    if spec["mode"] == "varlen":
-        value = value.squeeze(0)
-    return value
-
-
-def npu_inputs(cpu_inputs, spec, device):
-    """Convert canonical CPU tensors to the current public physical layouts."""
+def npu_inputs(x, spec, device):
     packed = spec["mode"] == "varlen"
-    external = {"v"}
-    if not spec["with_l2"]:
-        external.update(("q", "k"))
-    absent_recompute_caches = {"gk", "w", "qg", "kg", "v_new", "h"}
     result = {}
-    for name, value in cpu_inputs.items():
-        if not spec["disable_recompute"] and name in absent_recompute_caches:
+    for name, value in x.items():
+        if not spec["disable_recompute"] and name in {"gk", "w", "qg", "kg", "v_new", "h"}:
             result[name] = None
             continue
         if value is None:
             result[name] = None
             continue
         if name in {"d_o", "raw_g", "beta"}:
-            if name == "beta" and spec["use_beta_sigmoid_in_kernel"]:
-                result["beta_eff"] = (value.squeeze(0) if packed else value).float().contiguous().to(device)
-                divisor = 2 if spec["allow_neg_eigval"] else 1
-                value = torch.logit(value.float() / divisor).to(DTYPES[spec["beta_dtype"]])
             value = value.transpose(1, 2).contiguous()
-            if packed:
-                value = value.squeeze(0)
-        elif name in external:
-            value = _external_input_token(value, spec)
-        elif packed and name not in {"A_log", "dt_bias"}:
+        if packed and name not in {"A_log", "dt_bias"}:
             value = value.squeeze(0)
         result[name] = value.contiguous().to(device)
 
@@ -287,29 +263,21 @@ def npu_inputs(cpu_inputs, spec, device):
         result["w"] = None
         result["qg"] = (result["qg"].float() * float(spec["scale"])).bfloat16().contiguous()
 
-    cu_seqlens = None
-    chunk_indices = None
+    cu = indices = None
     if packed:
-        cu_seqlens = [0]
-        explicit_indices = []
-        for sequence, length in enumerate(spec["seqlens"]):
-            cu_seqlens.append(cu_seqlens[-1] + int(length))
-            for chunk in range((int(length) + 31) // 32):
-                explicit_indices.extend((sequence, chunk))
-        if spec["metadata"] == "explicit":
-            chunk_indices = explicit_indices
-
+        cu, indices = [0], []
+        for seq, length in enumerate(spec["seqlens"]):
+            cu.append(cu[-1] + length)
+            for chunk in range((length+31)//32):
+                indices.extend((seq, chunk))
+        if spec["metadata"] == "auto":
+            indices = None
     result.update(
-        scale=float(spec["scale"]), chunk_size=32, safe_gate=True,
-        use_gate_in_kernel=True, lower_bound=float(spec["lower_bound"]),
-        disable_recompute=bool(spec["disable_recompute"]), use_exp2=True,
-        state_v_first=False, implementation=str(spec["implementation"]),
-        layout=str(spec["layout"]),
-        use_beta_sigmoid_in_kernel=bool(spec["use_beta_sigmoid_in_kernel"]),
-        allow_neg_eigval=bool(spec["allow_neg_eigval"]),
-        initial_state=None, dht=None, cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-    )
+        scale=spec["scale"], chunk_size=32, safe_gate=True,
+        use_gate_in_kernel=True, lower_bound=spec["lower_bound"],
+        disable_recompute=spec["disable_recompute"], use_exp2=True,
+        state_v_first=False, initial_state=None, dht=None,
+        cu_seqlens=cu, chunk_indices=indices, implementation="optimized")
     return result
 
 
@@ -362,8 +330,8 @@ else:
             if self.prepared_id != case_id:
                 self.init_by_input_data(input_data)
             if self.device == "npu":
-                from fla_npu.ops.ascendc import chunk_kda_bwd
-                outputs = chunk_kda_bwd(**self.prepared)
+                from fla_npu.ops.ascendc import npu_chunk_kda_bwd
+                outputs = npu_chunk_kda_bwd(**self.prepared)
             else:
                 outputs = cpu_reference(self.prepared, self.spec, self.high_precision)
             return _finite_outputs(outputs)

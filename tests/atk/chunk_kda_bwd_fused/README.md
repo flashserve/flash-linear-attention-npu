@@ -118,20 +118,37 @@ CPU 输出按当前公开 ABI 发布：QKV 梯度跟随 layout，`db/dg` 使用 
 
 旧 A5 V2 套件的历史结果是其筛选后交付矩阵全部通过，不代表当前 fused case 通过。这里保留实际失败结果，不引用旧结果替代。
 
-## 2. 相对原 A5 V2 executor 的完整 code diff
+## 2. 相对原 A5 V2 executor 的改动说明与完整 diff
 
-适配只包含以下必要类别：
+按 unified diff 的 hunk 逐块说明如下。除这些块外，cache 生成、FP64 golden 和低精度 Dhu 公式均未修改。
 
-1. chunk64 → chunk32：同步修改 cache 形状、chunk 遍历和 varlen metadata；
-2. fused DUT 输入：使用 qgScaled、`W=None`，CPU reference 的独立 WY 公式不变；
-3. 当前公开 ABI：转换 NPU 物理输入布局和 CPU 输出 dtype/layout；
-4. ATK 入口：直接读取 JSON 的完整 `case_spec`，去掉对旧 `PROFILES/gen` 和 standalone self-test 的依赖。
+| Diff 位置 | 每处修改在做什么 | 是否必要 |
+|---|---|---|
+| 文件头 imports / `OP_NAME` | 用 `json` 直接解析 `case_spec`；移除旧 `gen/PROFILES` 依赖；注册名改为 fused | 必要，否则当前 fused JSON 和注册入口无法独立工作 |
+| `sequences` 的 chunk 计数 | varlen 的全局 chunk 编号从 chunk64 改为 chunk32 | 必要，chunk32 下 h 的索引会不同 |
+| `build_inputs` | `nc`、`Aqk/Akk` 最后一维、chunk 起点和终点全部从 64 改为 32 | 必要，否则输入 shape 和 cache 内容都不匹配 |
+| `cpu_reference` 的 spans | 反向逐 chunk 扫描从 64 改为 32 | 必要，golden/benchmark 必须与 DUT 使用相同 chunk 数学 |
+| 输出 `dg` dtype | 低精度 `dg` 按 `raw_g` dtype 发布 | 必要，当前 NPU 在 `raw_g=BF16` 时输出 BF16 `dg`；只影响低精度输出舍入，不影响 FP64 golden |
+| 输出 `db/dg` transpose | 从旧 executor 的 head-major 转为当前公开接口的 token-major | 必要，否则 CPU 与 NPU 输出布局不同 |
+| `recompute_cpu_caches` | chunk 遍历从 64 改为 32 | 当前 fused case 不执行 recompute；保留原函数并做同步修改，避免留下错误的备用路径，不是新增功能 |
+| `npu_inputs` 的 `elif → continue` | `None` 分支直接结束本轮，避免后续对 `None` 做 transpose/squeeze | 必要，属于控制流安全修改 |
+| `d_o/raw_g/beta` transpose | 转为当前 wrapper 要求的 token-major 物理输入 | 必要，否则 NPU 与 CPU 使用不同布局 |
+| `result["w"] = None` | fused DUT 不读取 W | 必要，fused 输入契约 |
+| `qg × scale → BF16` | 给 DUT 生成 qgScaled；CPU reference 仍使用原 qg 和 W | 必要，fused 输入契约，不改变 CPU 数学 |
+| varlen `chunk_indices` | chunk 数从 64 改为 32 | 当前 fused 会拒绝 varlen；只是同步旧代码中的 chunk 常量，避免死代码内部自相矛盾 |
+| `chunk_size=32` | 告诉公开 V2 wrapper 选择 fused chunk32 route | 必要 |
+| 删除旧 `self_test`、增加 `_case_spec` | 旧 self-test 依赖已移除的 `PROFILES`；新函数直接读取当前 JSON，并拒绝非 chunk32 | 必要，ATK 运行不经过旧 self-test |
+| 修改 `@register` 名称 | 与 JSON 的 `api_type=executor_chunk_kda_bwd_fused` 对齐 | 必要 |
+| `self.spec` | 保存当前 JSON spec，替代旧的 `PROFILES[case_id]` | 必要，否则高低精度角色无法使用同一 case |
+| 删除旧 `__main__` | 旧入口只用于调用已删除的 self-test | 必要清理，不影响 ATK |
 
-除此之外没有改写 A5 V2 的 cache 生成、FP64 golden 或低精度 Dhu 公式。以下是原 A5 文件到当前 fused 文件的**完整 unified diff**，不是节选：
+明确没有保留的过度适配：通用 QKV layout 分支、beta sigmoid/two-sigmoid 输入处理、额外 varlen 通用转换、冗余 `dA/dBias.float()`。这些已删除。
+
+下面是当前文件相对原 A5 文件的**完整 unified diff**，不是节选：
 
 ```diff
 --- /home/w00982176/kda-test-suite/kda_bwd_v2/标杆/executor_chunk_kda_bwd_v2.py	2026-11-25 10:20:44.878928810 +0800
-+++ /home/w00982176/flash-linear-attention-npu-pr1438/tests/atk/chunk_kda_bwd_fused/executor_chunk_kda_bwd_fused.py	2026-12-02 19:50:50.165641430 +0800
++++ /home/w00982176/flash-linear-attention-npu-pr1438/tests/atk/chunk_kda_bwd_fused/executor_chunk_kda_bwd_fused.py	2026-12-02 20:13:33.097641430 +0800
 @@ -1,15 +1,14 @@
 +"""A5 V2 reference adapted to the chunk32 fused public route."""
 +
@@ -196,21 +213,18 @@ CPU 输出按当前公开 ABI 发布：QKV 梯度跟随 layout，`db/dg` 使用 
                  ix = (b, head, slice(a, z))
                  q, k, v, beta, raw, do, vn, w, qg, kg = (
                      x[name][ix].to(calc) for name in
-@@ -178,6 +177,13 @@
+@@ -178,6 +177,10 @@
          for name in ("dq", "dk", "dv"):
              out[name] = out[name].to(torch.bfloat16)
          out["db"] = out["db"].to(x["beta"].dtype)
 +        out["dg"] = out["dg"].to(x["raw_g"].dtype)
 +    # Current public ABI: QKV gradients follow layout; gate gradients are token-major.
-+    for name in ("dq", "dk", "dv"):
-+        if spec["layout"] in {"BSND", "TND"}:
-+            out[name] = out[name].transpose(1, 2).contiguous()
 +    for name in ("db", "dg"):
 +        out[name] = out[name].transpose(1, 2).contiguous()
      if spec["mode"] == "varlen":
          for name in ("dq", "dk", "dv", "db", "dg"):
              out[name] = out[name].squeeze(0)
-@@ -204,8 +210,8 @@
+@@ -204,8 +207,8 @@
      for b, start, end, chunk0 in sequences(spec):
          for head in range(spec["H"]):
              state = torch.zeros(128, 128, dtype=calc)
@@ -221,31 +235,9 @@ CPU 输出按当前公开 ABI 发布：QKV 梯度跟随 layout，`db/dg` 使用 
                  ix = (b, head, slice(a, z))
                  q, k, v, beta, raw = (x[n][ix].to(calc) for n in ("q", "k", "v", "beta", "raw_g"))
                  bias = 0 if x["dt_bias"] is None else x["dt_bias"][head].to(calc)
-@@ -239,130 +245,104 @@
-     return tuple(visible)
-
-
--def npu_inputs(x, spec, device):
-+def _external_input_token(value, spec):
-+    if spec["layout"] in {"BSND", "TND"}:
-+        value = value.transpose(1, 2).contiguous()
-+    if spec["mode"] == "varlen":
-+        value = value.squeeze(0)
-+    return value
-+
-+
-+def npu_inputs(cpu_inputs, spec, device):
-+    """Convert canonical CPU tensors to the current public physical layouts."""
-     packed = spec["mode"] == "varlen"
-+    external = {"v"}
-+    if not spec["with_l2"]:
-+        external.update(("q", "k"))
-+    absent_recompute_caches = {"gk", "w", "qg", "kg", "v_new", "h"}
-     result = {}
--    for name, value in x.items():
--        if not spec["disable_recompute"] and name in {"gk", "w", "qg", "kg", "v_new", "h"}:
-+    for name, value in cpu_inputs.items():
-+        if not spec["disable_recompute"] and name in absent_recompute_caches:
+@@ -245,124 +248,69 @@
+     for name, value in x.items():
+         if not spec["disable_recompute"] and name in {"gk", "w", "qg", "kg", "v_new", "h"}:
              result[name] = None
 -        elif value is None:
 +            continue
@@ -253,20 +245,12 @@ CPU 输出按当前公开 ABI 发布：QKV 梯度跟随 layout，`db/dg` 使用 
              result[name] = None
 -        else:
 -            if packed and name not in {"A_log", "dt_bias"}:
+-                value = value.squeeze(0)
+-            result[name] = value.contiguous().to(device)
 +            continue
 +        if name in {"d_o", "raw_g", "beta"}:
-+            if name == "beta" and spec["use_beta_sigmoid_in_kernel"]:
-+                result["beta_eff"] = (value.squeeze(0) if packed else value).float().contiguous().to(device)
-+                divisor = 2 if spec["allow_neg_eigval"] else 1
-+                value = torch.logit(value.float() / divisor).to(DTYPES[spec["beta_dtype"]])
 +            value = value.transpose(1, 2).contiguous()
-+            if packed:
-                 value = value.squeeze(0)
--            result[name] = value.contiguous().to(device)
--    cu = indices = None
-+        elif name in external:
-+            value = _external_input_token(value, spec)
-+        elif packed and name not in {"A_log", "dt_bias"}:
++        if packed and name not in {"A_log", "dt_bias"}:
 +            value = value.squeeze(0)
 +        result[name] = value.contiguous().to(device)
 +
@@ -275,41 +259,27 @@ CPU 输出按当前公开 ABI 发布：QKV 梯度跟随 layout，`db/dg` 使用 
 +        result["w"] = None
 +        result["qg"] = (result["qg"].float() * float(spec["scale"])).bfloat16().contiguous()
 +
-+    cu_seqlens = None
-+    chunk_indices = None
+     cu = indices = None
      if packed:
--        cu, indices = [0], []
--        for seq, length in enumerate(spec["seqlens"]):
--            cu.append(cu[-1] + length)
+         cu, indices = [0], []
+         for seq, length in enumerate(spec["seqlens"]):
+             cu.append(cu[-1] + length)
 -            for chunk in range((length+63)//64):
--                indices.extend((seq, chunk))
--        if spec["metadata"] == "auto":
--            indices = None
++            for chunk in range((length+31)//32):
+                 indices.extend((seq, chunk))
+         if spec["metadata"] == "auto":
+             indices = None
 -    result.update(scale=spec["scale"], chunk_size=64, safe_gate=True,
 -                  use_gate_in_kernel=True, lower_bound=spec["lower_bound"],
 -                  disable_recompute=spec["disable_recompute"], use_exp2=True,
 -                  state_v_first=False, initial_state=None, dht=None,
 -                  cu_seqlens=cu, chunk_indices=indices, implementation="optimized")
-+        cu_seqlens = [0]
-+        explicit_indices = []
-+        for sequence, length in enumerate(spec["seqlens"]):
-+            cu_seqlens.append(cu_seqlens[-1] + int(length))
-+            for chunk in range((int(length) + 31) // 32):
-+                explicit_indices.extend((sequence, chunk))
-+        if spec["metadata"] == "explicit":
-+            chunk_indices = explicit_indices
-+
 +    result.update(
-+        scale=float(spec["scale"]), chunk_size=32, safe_gate=True,
-+        use_gate_in_kernel=True, lower_bound=float(spec["lower_bound"]),
-+        disable_recompute=bool(spec["disable_recompute"]), use_exp2=True,
-+        state_v_first=False, implementation=str(spec["implementation"]),
-+        layout=str(spec["layout"]),
-+        use_beta_sigmoid_in_kernel=bool(spec["use_beta_sigmoid_in_kernel"]),
-+        allow_neg_eigval=bool(spec["allow_neg_eigval"]),
-+        initial_state=None, dht=None, cu_seqlens=cu_seqlens,
-+        chunk_indices=chunk_indices,
-+    )
++        scale=spec["scale"], chunk_size=32, safe_gate=True,
++        use_gate_in_kernel=True, lower_bound=spec["lower_bound"],
++        disable_recompute=spec["disable_recompute"], use_exp2=True,
++        state_v_first=False, initial_state=None, dht=None,
++        cu_seqlens=cu, chunk_indices=indices, implementation="optimized")
      return result
 
 
@@ -423,7 +393,7 @@ CPU 输出按当前公开 ABI 发布：QKV 梯度跟随 layout，`db/dg` 使用 
              self.prepared_id = None
              cpu = build_inputs(spec)
              if self.device == "npu":
-@@ -374,6 +354,7 @@
+@@ -374,6 +322,7 @@
                  self.prepared = cpu
              else:
                  raise RuntimeError("Use the NPU DUT and CPU benchmark backends")
@@ -431,14 +401,9 @@ CPU 输出按当前公开 ABI 发布：QKV 梯度跟随 layout，`db/dg` 使用 
              self.prepared_id = case_id
 
          def __call__(self, input_data, with_output=False):
-@@ -381,18 +362,8 @@
-             if self.prepared_id != case_id:
-                 self.init_by_input_data(input_data)
-             if self.device == "npu":
--                from fla_npu.ops.ascendc import npu_chunk_kda_bwd
--                outputs = npu_chunk_kda_bwd(**self.prepared)
-+                from fla_npu.ops.ascendc import chunk_kda_bwd
-+                outputs = chunk_kda_bwd(**self.prepared)
+@@ -384,15 +333,5 @@
+                 from fla_npu.ops.ascendc import npu_chunk_kda_bwd
+                 outputs = npu_chunk_kda_bwd(**self.prepared)
              else:
 -                outputs = cpu_reference(self.prepared, PROFILES[case_id], self.high_precision)
 +                outputs = cpu_reference(self.prepared, self.spec, self.high_precision)
