@@ -917,6 +917,7 @@ Vector 内部同步遵循：
 1. workspace 布局保留 `qgDt/dhState/dvState/termQ/termW` 五段，slot 粒度对齐 prepare 的每核 8 个 per-head slot：`coreIdx * 8 + windowStartSlot + headOffset`；A5 的 `qgDt` 通过四块独立 L1A slot 直传或由 AIC 直接装载，bf16 `dvState/termW` 通过共用矩阵 CV 双缓冲直传，因此三段在 A5 bf16 仅保留布局，运行时 workspace 数据为 `dhState/termQ`。其中 `dhState` 段固定 fp32，`stateDt/dv2Dt` 不占 workspace。
 2. Cube 分别等待 dh 与 qgDt 的就绪条件，用 tile 级 resident/双缓冲计算 `dvState = K @ dh[chunk]` 和 `termQ = qgDt.T @ d_o`；A5 `g` 分支从当前 `headOffset` 的 L1A slot 消费 qg，GVA 的 `gK` 从当前 window 内 `hk` 首 head 对应的共享 slot 消费，`HRatio==1` 的 `gK` 在当前 head 的 `DH_READY` 等待前直接 GM→L1A，并经本地 ready/free 从自己的原 slot 消费；A2 从 qg workspace 搬入。`K` 使用独立 L1 resident ping/pong，并在 shared-key heads 间复用；A5 BF16 `V=128` 还将 K 保持在 L0A slot0 供同组 heads 复用，`termQ` 使用 slot1。
 3. Vector 等 `dvState` ready 后读取 `dvState/dv`，`g` 分支乘 token gate，`gK` 分支直接相加，只写公开 `dv2`；A5 bf16 通过矩阵 CV 消费 `dvState`。
+   DAV_2201 BF16 C64 的 `dvState` 以 FP32 写入 workspace，Vector 复用已有的 FP32 state ping/pong，完成 gate 和与 `dv` 的相加后再将 `dv2` 写为 BF16。每个 slot 增加 `chunkSize × V × 2` 字节，Cube/Vector 跨核通知仍在原位置。
 4. Cube 等 `dv2` ready 后，用 tile 级 W resident/双缓冲计算 `termW = w.T @ dv2`；A5 bf16 通过复用的矩阵 CV 把 `termW` 交给 Vector，Vector 更新 fp32 workspace `dhState`。
 5. 保持 fixed/varlen 在同一个 `GetChunkInfo` helper 内处理，kernel 主流程不拆两套分支。
 6. DHU Cube 禁止 `BlockMmadTla`、`DeviceGemm` 等 block 级接口；所有 GEMM 只允许 `CopyGmToL1A/B`、`CopyL1ToL0A/B`、`TileMmadTla`、`CopyL0CToGm` 这套 tile 级路径。
