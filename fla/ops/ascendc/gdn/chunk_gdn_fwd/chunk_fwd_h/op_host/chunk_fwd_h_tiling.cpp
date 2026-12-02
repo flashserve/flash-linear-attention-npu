@@ -17,11 +17,15 @@
 #include <cstring>
 
 #include "chunk_fwd_h_tiling.h"
+#include <limits>
+#include <algorithm>
 #include <register/op_impl_registry.h>
 #include "tiling_base/data_copy_transpose_tiling.h"
 #include "tiling_base/tiling_templates_registry.h"
 #include "../op_kernel/chunk_fwd_h_tiling_key.h"
 #include "chunk_fwd_h_tiling_processor.h"
+#include "chunk_fwd_h_p32_256_policy.h"
+#include "chunk_fwd_h_p32_gen_policy.h"
 
 namespace optiling {
 
@@ -222,7 +226,12 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
             "batch, sequence length and head counts must be positive");
         return ge::GRAPH_FAILED;
     }
-    if (logicalKDim != K_DIM_128 || logicalVDim != V_DIM_128 || chunkSize != CHUNK_SIZE_64) {
+    const bool general = context->GetInputDesc(0)->GetDataType() == ge::DT_FLOAT;
+    const bool pair = (logicalKDim == logicalVDim && (logicalKDim == 60 || logicalKDim == 64 ||
+        logicalKDim == 100 || logicalKDim == 128 || logicalKDim == 256)) || (logicalKDim == 64 && logicalVDim == 32);
+    if (chunkSize != CHUNK_SIZE_64 || (!general && (logicalKDim != K_DIM_128 || logicalVDim != V_DIM_128)) ||
+        (general && (!pair || !useGk || gateTensor->GetDataType() != ge::DT_FLOAT ||
+        ascendcPlatform.GetCurNpuArch() != NpuArch::DAV_2201 || layoutValue != GDN::FwdHLayout::BNSD))) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             context->GetNodeName(), "K,V,chunk_size",
             std::to_string(logicalKDim) + "," + std::to_string(logicalVDim) + "," +
@@ -246,14 +255,105 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     }
 
     ::ChunkFwdHPlainTilingData plainTiling{};
+    FwdHP32Qualification qualification{};
+    qualification.arch22=ascendcPlatform.GetCurNpuArch()==NpuArch::DAV_2201;
+    qualification.keyGateOnly=!useG && useGk;
+    qualification.fp32Caches=true;qualification.ndCaches=true;
+    for (size_t index : {INPUT_K_IDX,INPUT_W_IDX,INPUT_U_IDX,INPUT_GK_IDX}) {
+        const auto *desc=index==INPUT_GK_IDX ? context->GetOptionalInputDesc(index)
+                                           : context->GetRequiredInputDesc(index);
+        qualification.fp32Caches=qualification.fp32Caches && desc!=nullptr && desc->GetDataType()==ge::DT_FLOAT;
+        qualification.ndCaches=qualification.ndCaches && desc!=nullptr && desc->GetStorageFormat()==ge::FORMAT_ND;
+    }
+    for (size_t index : {size_t(0),size_t(1)}) {
+        const auto *desc=context->GetOutputDesc(index);
+        qualification.fp32Caches=qualification.fp32Caches && desc!=nullptr && desc->GetDataType()==ge::DT_FLOAT;
+        qualification.ndCaches=qualification.ndCaches && desc!=nullptr && desc->GetStorageFormat()==ge::FORMAT_ND;
+    }
+    qualification.denseBnsd=std::strcmp(qkvLayout,"BNSD")==0;
+    qualification.noSequenceMetadata=cuSeqlensTensor==nullptr &&
+        context->GetOptionalInputTensor(INPUT_CHUNK_INDICES_IDX)==nullptr;
+    qualification.varlenHeadMajor=cuSeqlensTensor!=nullptr &&
+        (std::strcmp(qkvLayout,"NTD")==0 || std::strcmp(qkvLayout,"BNSD")==0) &&
+        logicalBatch==1;
+    qualification.fp32State=(!useInitialState || initialStateTensor->GetDataType()==ge::DT_FLOAT) &&
+        (!storeFinalState || context->GetOutputDesc(OUTPUT_FINAL_STATE_IDX)->GetDataType()==ge::DT_FLOAT);
+    qualification.stateVFirst=stateVFirst;qualification.saveNewValue=saveNewValue;
+    qualification.batch=qualification.varlenHeadMajor ? tilingCtx.cuSeqlensDim0-1 : logicalBatch;
+    qualification.headsK=logicalKHeads;qualification.headsV=logicalVHeads;
+    qualification.tokens=logicalSeqlen;qualification.chunk=chunkSize;
+    qualification.k=logicalKDim;qualification.v=logicalVDim;
+    bool nonemptyVarlen = qualification.varlenHeadMajor &&
+        tilingCtx.seqChunkCounts != nullptr && tilingCtx.seqCount == qualification.batch;
+    if (nonemptyVarlen) {
+        for (int64_t seq = 0; seq < tilingCtx.seqCount; ++seq) {
+            if (tilingCtx.seqChunkCounts[seq] <= 0) {
+                nonemptyVarlen = false;
+                break;
+            }
+        }
+    }
+    const bool p32K256=UseFwdHP32K256(qualification);
+    const int p32GenMode=UseFwdHP32Gen(
+        qualification.arch22,qualification.keyGateOnly,qualification.fp32Caches,
+        qualification.ndCaches,qualification.denseBnsd,qualification.noSequenceMetadata,
+        qualification.varlenHeadMajor,nonemptyVarlen,
+        qualification.fp32State,qualification.stateVFirst,qualification.saveNewValue,
+        qualification.batch,qualification.headsK,qualification.headsV,
+        qualification.tokens,qualification.chunk,qualification.k,qualification.v);
+    // 泛化模式的内部分片宽（N32 或 N64）决定任务数：B*H*ceil(V/Ntile)。
+    const int64_t genTileWidth = (p32GenMode == 3 || p32GenMode == 4 ||
+                                  p32GenMode == 5 || p32GenMode == 14) ? 32 : 64;
     uint32_t blockDim = 0;
     size_t workspaceSize = 0;
     ChunkFwdHTilingProcessor processor(tilingCtx);
-    processor.Process(plainTiling, blockDim, workspaceSize);
+    if (general) {
+        const uint64_t sequences = cuSeqlensTensor == nullptr ? logicalBatch : tilingCtx.cuSeqlensDim0-1;
+        const uint64_t tiles = (logicalVDim+31)/32;
+        const uint64_t limit = std::numeric_limits<uint32_t>::max();
+        if (sequences == 0 || logicalVHeads > limit/tiles || sequences > limit/(logicalVHeads*tiles) ||
+            ascendcPlatform.GetCoreNumAiv() == 0 || logicalSeqlen > limit) return ge::GRAPH_FAILED;
+        blockDim = static_cast<uint32_t>(std::min(sequences*logicalVHeads*tiles, static_cast<uint64_t>(ascendcPlatform.GetCoreNumAiv())));
+        workspaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
+        plainTiling.batch=sequences;plainTiling.seqlen=logicalSeqlen;
+        plainTiling.kNumHead=logicalKHeads;plainTiling.vNumHead=logicalVHeads;
+        plainTiling.kHeadDim=logicalKDim;plainTiling.vHeadDim=logicalVDim;plainTiling.chunkSize=64;
+        plainTiling.useInitialState=useInitialState;plainTiling.storeFinalState=storeFinalState;
+        plainTiling.isVariedLen=cuSeqlensTensor!=nullptr;plainTiling.shapeBatch=logicalBatch;
+        plainTiling.tokenBatch=logicalBatch;plainTiling.layout=layoutValue;
+        if (p32K256) {
+            blockDim=static_cast<uint32_t>(std::min<uint64_t>(sequences*logicalVHeads*4,
+                ascendcPlatform.GetCoreNumAic()));
+            // The private route reuses existing fields; no tiling-ABI expansion.
+            plainTiling.coreBoundCount=blockDim;
+            // asc_opc passes usrWorkspace to the user kernel: its parameter
+            // already skips CANN's reserved prefix. Keep this offset user-relative.
+            plainTiling.vWorkspaceOffset=0;
+            workspaceSize+=static_cast<size_t>(blockDim)*98304;
+        } else if (p32GenMode != 0) {
+            const uint64_t genVtiles = (static_cast<uint64_t>(logicalVDim) +
+                                        static_cast<uint64_t>(genTileWidth) - 1) / genTileWidth;
+            if (logicalVHeads > limit/genVtiles || sequences > limit/(logicalVHeads*genVtiles)) {
+                return ge::GRAPH_FAILED;
+            }
+            blockDim=static_cast<uint32_t>(std::min<uint64_t>(
+                sequences*logicalVHeads*genVtiles, ascendcPlatform.GetCoreNumAic()));
+            plainTiling.coreBoundCount=blockDim;
+            plainTiling.vWorkspaceOffset=0;
+            const int64_t recordBytes=FwdHP32GenRecordBytes(p32GenMode);
+            const uint64_t maxRecords = std::numeric_limits<size_t>::max()/
+                (static_cast<uint64_t>(ascendcPlatform.GetLibApiWorkSpaceSize())+
+                 static_cast<uint64_t>(recordBytes));
+            if (blockDim > maxRecords) return ge::GRAPH_FAILED;
+            workspaceSize+=static_cast<size_t>(blockDim)*static_cast<size_t>(recordBytes);
+        }
+    } else {
+        processor.Process(plainTiling, blockDim, workspaceSize);
+    }
 
     // T16：dense 且总 head 任务数（batch × vNumHead）≤ 2×blockDim 时选 1（每
     // AIV 单 head 链，单 slot 大缓冲布局）；超限则 slot1 链缓冲与大缓冲重叠，走 T8。
-    const bool denseT16Eligible = !plainTiling.isVariedLen &&
+    const bool denseT16Eligible = !general && !plainTiling.isVariedLen &&
         plainTiling.batch * plainTiling.vNumHead <= 2 * static_cast<int64_t>(blockDim) &&
         plainTiling.seqlen > 0 &&
         ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201;
@@ -261,15 +361,22 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     using namespace GDN;
     const uint64_t tilingKey = GET_TPL_TILING_KEY(
         gateDtypeToken,
-        static_cast<uint64_t>(logicalVDim),
+        static_cast<uint64_t>(128),
         static_cast<uint64_t>(useGk ? 1 : 0),
         static_cast<uint64_t>(useExp2 ? 1 : 0),
         static_cast<uint64_t>(stateDtypeToken == CHUNK_FWD_H_TPL_FP32 ? 1 : 0),
         static_cast<uint64_t>(stateVFirst ? 1 : 0),
         static_cast<uint64_t>(storeFinalState ? 1 : 0),
-        static_cast<uint64_t>(denseT16Eligible ? 1 : 0));
+        static_cast<uint64_t>(denseT16Eligible ? 1 : 0),
+        // GENERAL_PATH 只属于未命中任何 Cube 路由的 general 组合；
+        // P32 泛化 key 的 SEL 条目该位为 0，host 必须保持一致。
+        static_cast<uint64_t>(general && !p32K256 && p32GenMode == 0),
+        static_cast<uint64_t>(p32K256), static_cast<uint64_t>(p32GenMode));
     context->SetTilingKey(tilingKey);
     OP_LOGD(context->GetNodeName(), "tilingKey: %lu", static_cast<unsigned long>(tilingKey));
+    OP_LOGD(context->GetNodeName(), "FwdH route p32K256=%d p32Gen=%d general=%d key=%lu block=%u B=%ld H=%ld T=%ld exp2=%d initial=%d final=%d",
+        p32K256,p32GenMode,general && !p32K256,static_cast<unsigned long>(tilingKey),blockDim,
+        logicalBatch,logicalVHeads,logicalSeqlen,useExp2,useInitialState,storeFinalState);
 
     context->SetBlockDim(blockDim);
     size_t *currentWorkspace = context->GetWorkspaceSizes(1);

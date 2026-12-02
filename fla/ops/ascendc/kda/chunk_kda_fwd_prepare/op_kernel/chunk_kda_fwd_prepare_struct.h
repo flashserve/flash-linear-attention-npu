@@ -38,6 +38,8 @@ struct PrepareRuntimeTiling {
     uint32_t outputMode = 0;
     uint32_t pipelineVariant = 0;
     bool useExp2 = false;
+    uint32_t keyDim = 0;
+    uint32_t valueDim = 0;
 };
 
 // 一个实际 chunk 的直接索引。Stage 只接收这些标量，不再传递通用 StageArgs。
