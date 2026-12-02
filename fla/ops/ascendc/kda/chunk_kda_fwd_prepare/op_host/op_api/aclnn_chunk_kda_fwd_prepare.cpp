@@ -15,6 +15,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <limits>
+#include <vector>
 
 #include "acl/acl.h"
 #include "aclnn/aclnn_base.h"
@@ -22,6 +23,7 @@
 #include "aclnn_kernels/contiguous.h"
 #include "opdev/format_utils.h"
 #include "opdev/make_op_executor.h"
+#include "opdev/platform.h"
 #include "opdev/op_dfx.h"
 #include "opdev/op_executor.h"
 #include "opdev/op_log.h"
@@ -283,31 +285,81 @@ aclnnStatus CheckFormat(const ChunkKdaFwdPrepareParams &params)
     return ACLNN_SUCCESS;
 }
 
+bool GeneralPath(const ChunkKdaFwdPrepareParams &params)
+{
+    const auto &qShape = params.q->GetViewShape();
+    const auto &vShape = params.v->GetViewShape();
+    return params.q->GetDataType() == DataType::DT_FLOAT16 ||
+        params.q->GetDataType() == DataType::DT_FLOAT ||
+        qShape.GetDim(qShape.GetDimNum() - 1) != 128 ||
+        vShape.GetDim(vShape.GetDimNum() - 1) != 128;
+}
+
+aclnnStatus CheckAvailableRoute(const ChunkKdaFwdPrepareParams &params,
+                                const PrepareShapeInfo &info)
+{
+    if (!GeneralPath(params)) {
+        return ACLNN_SUCCESS;  // Preserve the BF16 K=V=128 fast path, including varlen.
+    }
+    const bool sl2 = (!info.packed || params.cuSeqlensOptional != nullptr) &&
+        (params.q->GetDataType() == DataType::DT_BF16 ||
+         params.q->GetDataType() == DataType::DT_FLOAT16 ||
+         params.q->GetDataType() == DataType::DT_FLOAT) &&
+        params.g->GetDataType() == DataType::DT_FLOAT &&
+        params.beta->GetDataType() == DataType::DT_FLOAT &&
+        info.kDim == 256 && info.vDim == 256 &&
+        info.qkHeadNum == info.valueHeadNum &&
+        op::GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2201;
+    const bool small = (!info.packed || params.cuSeqlensOptional != nullptr) &&
+        ((info.kDim == 60 && info.vDim == 60) ||
+         (info.kDim == 64 && (info.vDim == 64 || info.vDim == 32)) ||
+         (info.kDim == 100 && info.vDim == 100) ||
+         (info.kDim == 128 && info.vDim == 128)) &&
+        info.qkHeadNum == info.valueHeadNum &&
+        op::GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2201;
+    if (!sl2 && !small) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "q,k,v,g,beta,cu_seqlens",
+            "Prepare supports BF16 K=V=128 legacy fast route or A2/A3 "
+            "BF16/FP16/FP32 KV256 FP32 g/beta or five small-KV pairs "
+            "with matching/FP32 g/beta and HK=HV; packed requires cu_seqlens");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    return ACLNN_SUCCESS;
+}
+
+bool SupportedGeneralDimensions(int64_t key, int64_t value)
+{
+    return (key == value && (key == 60 || key == 64 || key == 100 || key == 128 || key == 256)) ||
+        (key == 64 && value == 32);
+}
+
 aclnnStatus CheckDtype(const ChunkKdaFwdPrepareParams &params)
 {
-    if (!(params.q->GetDataType() == DataType::DT_BF16 &&
-          params.k->GetDataType() == DataType::DT_BF16 &&
-          params.v->GetDataType() == DataType::DT_BF16)) {
+    const auto inputType = params.q->GetDataType();
+    const auto cacheType = GeneralPath(params) ? DataType::DT_FLOAT : DataType::DT_BF16;
+    if (!((inputType == DataType::DT_BF16 || inputType == DataType::DT_FLOAT16 ||
+           inputType == DataType::DT_FLOAT) &&
+          params.k->GetDataType() == inputType && params.v->GetDataType() == inputType)) {
         OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
             OP_NAME, "q,k,v",
             "q=" + ge::TypeUtils::DataTypeToSerialString(params.q->GetDataType()) +
                 ",k=" + ge::TypeUtils::DataTypeToSerialString(params.k->GetDataType()) +
                 ",v=" + ge::TypeUtils::DataTypeToSerialString(params.v->GetDataType()),
-            "q/k/v support BF16 only");
+            "q/k/v must have the same FP16, BF16 or FP32 dtype");
         return ACLNN_ERR_PARAM_INVALID;
     }
     const auto gateDtype = params.g->GetDataType();
     const auto betaDtype = params.beta->GetDataType();
-    if (gateDtype != DataType::DT_BF16 && gateDtype != DataType::DT_FLOAT) {
+    if (gateDtype != inputType && gateDtype != DataType::DT_FLOAT) {
         OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
             OP_NAME, "g", ge::TypeUtils::DataTypeToSerialString(gateDtype),
-            "g supports BF16 or FP32 only");
+            "g must match q dtype or be FP32");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (betaDtype != DataType::DT_BF16 && betaDtype != DataType::DT_FLOAT) {
+    if (betaDtype != inputType && betaDtype != DataType::DT_FLOAT) {
         OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
             OP_NAME, "beta", ge::TypeUtils::DataTypeToSerialString(betaDtype),
-            "beta supports BF16 or FP32 only");
+            "beta must match q dtype or be FP32");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (params.aLogOptional != nullptr) {
@@ -338,11 +390,11 @@ aclnnStatus CheckDtype(const ChunkKdaFwdPrepareParams &params)
         if (bf16Outputs[i] == nullptr) {
             continue;
         }
-        if (!(bf16Outputs[i]->GetDataType() == DataType::DT_BF16)) {
+        if (!(bf16Outputs[i]->GetDataType() == cacheType)) {
             OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
                 OP_NAME, bf16OutputNames[i],
                 ge::TypeUtils::DataTypeToSerialString(bf16Outputs[i]->GetDataType()),
-                "output must be bf16");
+                "cache dtype must match the selected legacy BF16 or general FP32 path");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
@@ -501,11 +553,17 @@ aclnnStatus ResolveShape(const ChunkKdaFwdPrepareParams &params,
             "B/T/HK/HV must be positive and representable by uint32");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (info.kDim != PREPARE_K_DIM || info.vDim != PREPARE_V_DIM) {
+    if (!SupportedGeneralDimensions(info.kDim, info.vDim)) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "q.K,v.V",
             std::to_string(info.kDim) + "," + std::to_string(info.vDim),
-            "K=V=128 is required by the current implementation");
+            "supported (K,V): (60,60),(64,64),(100,100),(128,128),(256,256),(64,32)");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (GeneralPath(params) &&
+        (info.valueHeadNum != info.qkHeadNum || op::GetCurrentPlatformInfo().GetCurNpuArch() != NpuArch::DAV_2201)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "general_path",
+            "FP16 or generalized dimensions require A2/A3 and HK=HV");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (info.valueHeadNum < info.qkHeadNum || info.valueHeadNum % info.qkHeadNum != 0) {
@@ -548,13 +606,13 @@ aclnnStatus CheckModesAndOptionalInputs(
 
     if (!params.useGateInKernel) {
         if (!(params.aLogOptional == nullptr && params.dtBiasOptional == nullptr &&
-              !params.safeGate)) {
+              (!params.safeGate || GeneralPath(params)))) {
             OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
                 OP_NAME, "aLogOptional,dtBiasOptional,safeGate",
                 std::string(params.aLogOptional == nullptr ? "aLog=absent" : "aLog=present") +
                     "," + (params.dtBiasOptional == nullptr ? "dtBias=absent" : "dtBias=present") +
                     "," + (params.safeGate ? "safeGate=true" : "safeGate=false"),
-                "aLogOptional/dtBiasOptional must be absent and safeGate false when useGateInKernel=false");
+                "preactivated gate requires absent A_log/dt_bias; legacy path also requires safeGate=false");
             return ACLNN_ERR_PARAM_INVALID;
         }
         return ACLNN_SUCCESS;
@@ -822,6 +880,10 @@ aclnnStatus CheckParams(const ChunkKdaFwdPrepareParams &params)
     if (status != ACLNN_SUCCESS) {
         return status;
     }
+    status = CheckAvailableRoute(params, info);
+    if (status != ACLNN_SUCCESS) {
+        return status;
+    }
     status = CheckFormat(params);
     if (status != ACLNN_SUCCESS) {
         return status;
@@ -994,6 +1056,40 @@ aclnnStatus aclnnChunkKdaFwdPrepareGetWorkspaceSize(
         params.betaEffOut->SetOriginalShape(params.betaEffOut->GetViewShape());
     }
 
+    // The device's varlen work descriptor consumes canonical chunk IDs.
+    // Python normally supplies them; make the optional ACLNN argument work
+    // identically for direct callers without adding a device pack launch.
+    aclIntArray *generatedChunkIndices = nullptr;
+    if (GeneralPath(params) && params.cuSeqlensOptional != nullptr &&
+        params.chunkIndicesOptional == nullptr) {
+        const int64_t count = CountChunks(params.cuSeqlensOptional, 0,
+                                          params.chunkSize);
+        if (count < 0 || static_cast<uint64_t>(count) >
+                             std::numeric_limits<size_t>::max() / 2 ||
+            static_cast<uint64_t>(count) >
+                             std::numeric_limits<uint32_t>::max()) {
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "canonical chunk count exceeds addressable capacity");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+        std::vector<int64_t> ids;
+        ids.reserve(static_cast<size_t>(count) * 2);
+        for (size_t seq = 0; seq + 1 < params.cuSeqlensOptional->Size(); ++seq) {
+            const int64_t length = (*params.cuSeqlensOptional)[seq + 1] -
+                (*params.cuSeqlensOptional)[seq];
+            const int64_t chunks = (length + params.chunkSize - 1) / params.chunkSize;
+            for (int64_t chunk = 0; chunk < chunks; ++chunk) {
+                ids.push_back(static_cast<int64_t>(seq));
+                ids.push_back(chunk);
+            }
+        }
+        generatedChunkIndices = aclCreateIntArray(ids.data(), ids.size());
+        if (generatedChunkIndices == nullptr) {
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "failed to create canonical chunk indices");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+        params.chunkIndicesOptional = generatedChunkIndices;
+    }
+
     const auto result = l0op::ChunkKdaFwdPrepare(
         params.q, params.k, params.v, params.g, params.beta,
         params.aLogOptional, params.dtBiasOptional,
@@ -1006,6 +1102,9 @@ aclnnStatus aclnnChunkKdaFwdPrepareGetWorkspaceSize(
         params.qgOut, params.kgOut, params.qgScaledOut, params.qHatOut,
         params.kHatOut, params.qRstdOut, params.kRstdOut, params.betaEffOut,
         GetOutputMode(params), executorPtr);
+    if (generatedChunkIndices != nullptr) {
+        aclDestroyIntArray(generatedChunkIndices);
+    }
     if (!(result[0] != nullptr && result[1] != nullptr && result[3] != nullptr && result[4] != nullptr && result[6] != nullptr && result[7] != nullptr)) {
         OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: result[0] != nullptr && result[1] != nullptr && result[3] != nullptr && result[4] != nullptr && result[6] != nullptr && result[7] != nullptr failed", __func__);
         return ACLNN_ERR_INNER_NULLPTR;

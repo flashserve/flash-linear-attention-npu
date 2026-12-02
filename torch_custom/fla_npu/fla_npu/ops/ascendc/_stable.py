@@ -1432,6 +1432,26 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale, chunk_size=64, *,
     allow_neg_eigval=False 和 use_exp2=True。
     """
 
+    from ._kda_policy import _is_kda_bwd_arch22
+    if _is_kda_bwd_arch22(q):
+        cu_seqlens, chunk_indices = _normalize_chunk_metadata(cu_seqlens, chunk_indices)
+        if cu_seqlens and chunk_indices is None:
+            chunk_indices = _canonical_chunk_indices(cu_seqlens, chunk_size)
+        result = _op("npu_chunk_kda_fwd")(
+            q, k, v, g, beta, A_log, dt_bias, initial_state,
+            _host_ints(cu_seqlens), _host_ints(chunk_indices),
+            _char_code("npu_chunk_kda_fwd", "layout", layout),
+            float(scale), chunk_size, bool(safe_gate),
+            -5.0 if lower_bound is None else float(lower_bound),
+            bool(use_gate_in_kernel), bool(state_v_first),
+            1e-6 if epsilon is None else float(epsilon),
+            bool(use_qk_l2norm_in_kernel), bool(use_beta_sigmoid_in_kernel),
+            bool(allow_neg_eigval), True if use_exp2 is None else bool(use_exp2),
+            bool(output_final_state), bool(disable_recompute), bool(return_intermediate_states),
+            q_hat_out, k_hat_out, q_rstd_out, k_rstd_out, beta_eff_out, _current_stream_ptr(),
+        )
+        return (*result, initial_state)
+
     epsilon = 1e-6 if epsilon is None else float(epsilon)
     if not epsilon > 0.0:
         raise RuntimeError(
@@ -1559,6 +1579,42 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale, chunk_size=64, *,
     return (*result, caller_initial_state)
 
 
+_npu_chunk_kda_fwd_native = npu_chunk_kda_fwd
+
+
+def npu_chunk_kda_fwd(q, k, v, g, beta, scale, chunk_size=64, *,
+                      layout="BSND", initial_state=None,
+                      output_final_state=False, cu_seqlens=None,
+                      chunk_indices=None, safe_gate=False, lower_bound=None,
+                      use_gate_in_kernel=False, A_log=None, dt_bias=None,
+                      disable_recompute=False,
+                      return_intermediate_states=False, state_v_first=False,
+                      epsilon=1e-6, use_qk_l2norm_in_kernel=False,
+                      use_beta_sigmoid_in_kernel=False,
+                      allow_neg_eigval=False, use_exp2=True,
+                      q_hat_out=None, k_hat_out=None, q_rstd_out=None,
+                      k_rstd_out=None, beta_eff_out=None):
+    """Public C64 forward with a measured small-KV padding route on A2/A3."""
+    from ._kda_c64_pad_reuse import forward as pad_forward
+
+    return pad_forward(
+        _npu_chunk_kda_fwd_native, q, k, v, g, beta, scale, chunk_size,
+        layout=layout, initial_state=initial_state,
+        output_final_state=output_final_state, cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices, safe_gate=safe_gate,
+        lower_bound=lower_bound, use_gate_in_kernel=use_gate_in_kernel,
+        A_log=A_log, dt_bias=dt_bias,
+        disable_recompute=disable_recompute,
+        return_intermediate_states=return_intermediate_states,
+        state_v_first=state_v_first, epsilon=epsilon,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
+        allow_neg_eigval=allow_neg_eigval, use_exp2=use_exp2,
+        q_hat_out=q_hat_out, k_hat_out=k_hat_out,
+        q_rstd_out=q_rstd_out, k_rstd_out=k_rstd_out,
+        beta_eff_out=beta_eff_out)
+
+
 def npu_chunk_kda_bwd_finalize(
     q, k, v, gk, raw_g, beta, a_log, dt_bias, akk, v_new, h, dh,
     dv_scan, d_aqk, dq_raw, *, scale, lower_bound=-5.0, chunk_size=64,
@@ -1663,6 +1719,13 @@ def npu_chunk_kda_fwd_prepare(q, k, v, g, beta, scale, chunk_size=64, *,
     value_scalar_shape = (value_heads, seq_len) if rank3 \
         else (batch, value_heads, seq_len)
 
+    from ._kda_policy import _is_kda_bwd_arch22
+    cache_dtype = torch.float32 if (
+        _is_kda_bwd_arch22(q) and
+        (q.dtype in (torch.float16, torch.float32) or
+         key_dim != 128 or value_dim != 128)
+    ) else q.dtype
+
     def _alloc(shape, dtype):
         return torch.empty(shape, dtype=dtype, device=q.device)
 
@@ -1670,15 +1733,15 @@ def npu_chunk_kda_fwd_prepare(q, k, v, g, beta, scale, chunk_size=64, *,
     # 直接传 None（空槽），不参与公开 GM 写回。
     shapes = {
         "gk": (key_shape, torch.float32),
-        "Aqk": (matrix_shape, q.dtype),
-        "Akk": (matrix_shape, q.dtype),
-        "w": (key_shape, q.dtype),
-        "u": (value_shape, q.dtype),
-        "qg": (key_shape, q.dtype),
-        "kg": (key_shape, q.dtype),
-        "qg_scaled": (key_shape, q.dtype),
-        "q_hat": (qk_head_shape, q.dtype),
-        "k_hat": (qk_head_shape, q.dtype),
+        "Aqk": (matrix_shape, cache_dtype),
+        "Akk": (matrix_shape, cache_dtype),
+        "w": (key_shape, cache_dtype),
+        "u": (value_shape, cache_dtype),
+        "qg": (key_shape, cache_dtype),
+        "kg": (key_shape, cache_dtype),
+        "qg_scaled": (key_shape, cache_dtype),
+        "q_hat": (qk_head_shape, cache_dtype),
+        "k_hat": (qk_head_shape, cache_dtype),
         "q_rstd": (qk_scalar_shape, torch.float32),
         "k_rstd": (qk_scalar_shape, torch.float32),
         "beta_eff": (value_scalar_shape, torch.float32),
@@ -1732,7 +1795,8 @@ def npu_chunk_kda_fwd_prepare(q, k, v, g, beta, scale, chunk_size=64, *,
 
 def npu_chunk_kda_fwd_finalize(qg_scaled, aqk, v_new, h, *,
                                output_layout="BSND", state_v_first=False,
-                               cu_seqlens=None, chunk_indices=None):
+                               cu_seqlens=None, chunk_indices=None,
+                               output_fp16=False, output_fp32=False):
     """KDA chunked forward 的 finalize 段（唯一的公开输出是 ``attn_out``）。
 
     ``output_layout`` 只描述输出的拼写：BSND/TND 是 sequence-major，
@@ -1740,6 +1804,8 @@ def npu_chunk_kda_fwd_finalize(qg_scaled, aqk, v_new, h, *,
     轴）。``cu_seqlens`` 传了就按 canonical 顺序生成 ``chunk_indices``。
     """
 
+    if output_fp16 and output_fp32:
+        raise ValueError("output_fp16 and output_fp32 are mutually exclusive")
     cu_seqlens, chunk_indices = _normalize_chunk_metadata(cu_seqlens, chunk_indices)
     if cu_seqlens and not chunk_indices:
         chunk_indices = _canonical_chunk_indices(cu_seqlens, 64)
@@ -1749,7 +1815,7 @@ def npu_chunk_kda_fwd_finalize(qg_scaled, aqk, v_new, h, *,
         _char_code("npu_chunk_kda_fwd_finalize", "output_layout",
                    output_layout),
         bool(state_v_first),
-        _current_stream_ptr(),
+        _current_stream_ptr(), bool(output_fp16), bool(output_fp32),
     )
 
 
