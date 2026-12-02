@@ -736,9 +736,14 @@ def _apply_output_policy(outputs: tuple, spec: dict) -> tuple:
     ):
         selected[10] = None
     if int(spec["chunk_size"]) == 32:
-        # gk 留待后续实现；本阶段仅额外导出 h。
+        # gk 留待后续实现；qg 槽公开的是 qg_scaled。
         selected[2] = None
-        selected[5:10] = [None] * 5
+        selected[5] = None
+        selected[6] = None
+        selected[8] = None
+        selected[9] = None
+        if selected[7] is not None:
+            selected[7] = selected[7] * float(spec["scale"])
     return tuple(selected)
 
 

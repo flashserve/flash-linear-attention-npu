@@ -271,6 +271,9 @@ template <typename T, bool IsVarlen, bool HasTail>
 		if (output_gk) {
 			gk_gm.SetGlobalBuffer((__gm__ float *)gk_base + (task_head * total_tokens + task_tokens) * key_dim);
 		}
+		if (output_qg) {
+			qg_gm.SetGlobalBuffer((__gm__ T *)qg_base + (task_head * total_tokens + task_tokens) * key_dim);
+		}
 		if (output_h) {
 			h_gm.SetGlobalBuffer((__gm__ T *)h_base);
 		}
@@ -581,6 +584,7 @@ template <bool varlen>
 		task_empty = 0;
 		task_chunk_base = output_h && hv_real ? (fh / hv_real) * ((seq_len + chunk_size - 1) / chunk_size) : 0;
 		task_head = hv_real ? fh % hv_real : fh;
+		task_tokens = hv_real ? (fh / hv_real) * hv_real * seq_len : 0;
 		const uint32_t bias_head = hv_real ? (uint32_t)(fh % hv_real) : fh;
 		const uint32_t qk_head = fh / qk_group;
 		g_gm.SetGlobalBuffer((__gm__ T *)g_base + seq_len*key_dim*fh);
@@ -1159,7 +1163,7 @@ template <uint32_t id, bool gate_f32, bool beta_f32, bool varlen, bool tail>
 template <typename T, bool IsVarlen, bool HasTail>
 template <uint32_t id>
 	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::vec_prepare_qplus_kplus_kminus_kres(__ubuf__ void *qplus_ub, __ubuf__ void *qplusb_ub, __ubuf__ void *kplus_ub, __ubuf__ void *kplusb_ub,
-		__ubuf__ void *kminus_ub, __ubuf__ void *kres_ub, __ubuf__ void *gate_sc_ub, __ubuf__ void *gamma_ub)
+		__ubuf__ void *kminus_ub, __ubuf__ void *kres_ub, __ubuf__ void *gate_sc_ub, __ubuf__ void *gamma_ub, int loopId)
 	{
 		uint32_t scale_bits = (uint32_t)scale16 << bits_per_16b_elem;
 		float scale = *((float *)&scale_bits);
@@ -1202,6 +1206,8 @@ template <uint32_t id>
 
 			}
 
+			// qg 与 qPlus 同值；多 token 时复用已消费的 q_ub 行保存 ND qg，
+			// 不改变 qPlus 的 NZ 布局，也不需要额外 NZ->ND 暂存区。
         for (uint16_t i = 0; i < (uint16_t)chunk_half_rows; i++) {
 				RegTensor<T> vreg_kk1, vreg_kk2, vreg_qq1, vreg_qq2;
 				RegTensor<float> vreg_gg1, vreg_gg2, vreg_gg3, vreg_gg4;
@@ -1315,6 +1321,9 @@ template <uint32_t id>
 				Cast<T, float, f2bfOne>((RegTensor<T> &)vreg_gg3, vreg_gg3, preg_all);
 				Or((RegTensor<uint16_t> &)vreg_pack, (RegTensor<uint16_t> &)vreg_gg1, (RegTensor<uint16_t> &)vreg_gg3, preg_all);
 				DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>((__ubuf__ T *)qplus_ub + i*block_elems_16b, vreg_pack, 33, preg_all);
+				if (output_qg && seq_len != 1) {
+					DataCopy((__ubuf__ T *)q_ub[id] + i*key_dim, vreg_pack, preg_all);
+				}
 
 				Mul(vreg_gg1, vreg_qq2_f32_low, vreg_gss3_exp, preg_all);
 				Mul(vreg_gg3, vreg_qq2_f32_high, vreg_gss4_exp, preg_all);
@@ -1328,6 +1337,9 @@ template <uint32_t id>
 				Cast<T, float, f2bfOne>((RegTensor<T> &)vreg_gg4, vreg_gg4, preg_all);
 				Or((RegTensor<uint16_t> &)vreg_pack, (RegTensor<uint16_t> &)vreg_gg2, (RegTensor<uint16_t> &)vreg_gg4, preg_all);
 				DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>((__ubuf__ T *)qplus_ub + i*block_elems_16b + chunk_half_rows*block_elems_16b, vreg_pack, 33, preg_all);
+				if (output_qg && seq_len != 1) {
+					DataCopy((__ubuf__ T *)q_ub[id] + (i + chunk_half_rows)*key_dim, vreg_pack, preg_all);
+				}
 
 			}
 			// T=1:kRes 因子恒为 2^(γ−G)=2^0=1(γ≡G),行 0 直接写归一化 k
@@ -1336,6 +1348,25 @@ template <uint32_t id>
 				RegTensor<T> vreg_k0;
 				DataCopy(vreg_k0, (__ubuf__ T *)k_ub[id]);
 				DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>((__ubuf__ T *)kres_ub, vreg_k0, 33, preg_all);
+			}
+		}
+		if (output_qg && seq_len != 1) {
+			const int64_t rowBase = tokens_per_group * (int64_t)loopId
+				+ tokens_per_prepare_pair * (int64_t)id + chunk_size * (int64_t)subid;
+			int64_t validRows = chunk_size;
+			if constexpr (HasTail) {
+				if (has_tail_) {
+					validRows = (int64_t)seq_len - rowBase;
+					validRows = validRows < 0 ? 0 : (validRows > chunk_size ? chunk_size : validRows);
+				}
+			}
+			if (validRows > 0) {
+				AscendC::LocalTensor<T> src(AscendC::TPosition::VECCALC, KdaAddrV(q_ub[id]), validRows * key_dim);
+				AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(id);
+				AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(id);
+				AscendC::DataCopy(qg_gm[rowBase * key_dim], src, (uint32_t)validRows * key_dim);
+				AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(id);
+				AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(id);
 			}
 		}
 
@@ -1381,6 +1412,31 @@ template <typename T, bool IsVarlen, bool HasTail>
 				DataCopy((__ubuf__ float *)qplus_kminus_ub, vreg_m0, preg_all0);
 				LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
 			}
+		}
+		if (seq_len == 1 && output_qg && !task_empty && subid == 0 &&
+			KdaAddrV(masked_qk_ub) != addrUB[masked_qk_ub_auto_unroll_id_1] * ub_addr_unit) {
+			const uint32_t scaleBits = (uint32_t)scale16 << bits_per_16b_elem;
+			const float qgScale = *((float *)&scaleBits);
+			__VEC_SCOPE__ {
+				MaskReg mask = CreateMask<uint16_t, MaskPattern::ALL>();
+				RegTensor<T> q, q0, q1;
+				RegTensor<float> f0, f1;
+				DataCopy(q, (__ubuf__ T *)q_ub[0]);
+				Cast<float, T, bf2fZero>(f0, q, mask);
+				Cast<float, T, bf2fOne>(f1, q, mask);
+				Muls(f0, f0, qgScale, mask);
+				Muls(f1, f1, qgScale, mask);
+				Cast<T, float, f2bfZero>(q0, f0, mask);
+				Cast<T, float, f2bfOne>(q1, f1, mask);
+				Or((RegTensor<uint16_t> &)q, (RegTensor<uint16_t> &)q0, (RegTensor<uint16_t> &)q1, mask);
+				DataCopy((__ubuf__ T *)q_ub[0], q, mask);
+			}
+			AscendC::LocalTensor<T> src(AscendC::TPosition::VECCALC, KdaAddrV(q_ub[0]), key_dim);
+			AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
+			AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
+			AscendC::DataCopy(qg_gm[0], src, key_dim);
+			AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(0);
+			AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
 		}
 
 		__VEC_SCOPE__{
@@ -3025,7 +3081,7 @@ template <int U>  // 0=主流水槽位,1=auto_unroll 流水第二槽位
 		AscendC::LocalTensor<uint8_t> gate_sc_ub_addr = Ub(addrUB[gate_sc_ub]*ub_addr_unit);
 		AscendC::LocalTensor<uint8_t> gamma_ub_addr = Ub(addrUB[gate_pre_ub]*ub_addr_unit);
 
-		this->template vec_prepare_qplus_kplus_kminus_kres<U>((__ubuf__ void *)qplus_ub_addr.GetPhyAddr(), (__ubuf__ void *)qplusb_ub_addr.GetPhyAddr(), (__ubuf__ void *)kplus_ub_addr.GetPhyAddr(), (__ubuf__ void *)kplusb_ub_addr.GetPhyAddr(), (__ubuf__ void *)kminus_ub_addr.GetPhyAddr(), (__ubuf__ void *)kres_ub_addr.GetPhyAddr(), (__ubuf__ void *)gate_sc_ub_addr.GetPhyAddr(), (__ubuf__ void *)gamma_ub_addr.GetPhyAddr());
+		this->template vec_prepare_qplus_kplus_kminus_kres<U>((__ubuf__ void *)qplus_ub_addr.GetPhyAddr(), (__ubuf__ void *)qplusb_ub_addr.GetPhyAddr(), (__ubuf__ void *)kplus_ub_addr.GetPhyAddr(), (__ubuf__ void *)kplusb_ub_addr.GetPhyAddr(), (__ubuf__ void *)kminus_ub_addr.GetPhyAddr(), (__ubuf__ void *)kres_ub_addr.GetPhyAddr(), (__ubuf__ void *)gate_sc_ub_addr.GetPhyAddr(), (__ubuf__ void *)gamma_ub_addr.GetPhyAddr(), loop_id);
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
