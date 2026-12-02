@@ -100,10 +100,12 @@ def requirements(package: Path | None = None):
     return result
 
 
-def write_layer_manifest(package: Path):
-    from fla_npu_artifacts import get_tier
+def write_layer_manifest(package: Path, *, adapter_only=False):
+    from fla_npu_artifacts import dsl_operators, get_tier
 
-    ops = requirements(package)
+    dsl = {"npu_" + name for name in dsl_operators(package)}
+    ops = {} if adapter_only else requirements(package)
+    ops.update({name: {"requires": {}, "dispatch": [name]} for name in sorted(dsl)})
     raw = os.environ.get("FLA_NPU_OVERLAY_OPS", "").strip()
     selected = sorted({n if n.startswith("npu_") else "npu_" + n
                        for value in raw.split(",") if (n := value.strip())}) if raw else sorted(ops)
@@ -113,4 +115,8 @@ def write_layer_manifest(package: Path):
     stamp = literals(package / "ops/ascendc/_stable_hash.py")["SOURCE_HASH"]
     data = {"protocol": 1, "tier": get_tier(), "source_hash": stamp,
             "exports": selected, "operators": ops}
+    if adapter_only:
+        if not dsl:
+            raise RuntimeError("DSL-only overlay has no kernel sources")
+        data["components"] = ["adapter"]
     (package / "layer_manifest.json").write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")

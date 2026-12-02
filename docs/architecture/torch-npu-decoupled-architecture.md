@@ -528,6 +528,11 @@ flash_linear_attention_npu-<ver>-<buildtag>-py3-none-any.whl
   → flash_linear_attention_npu_<tier>-<ver>-py3-none-manylinux_2_34_<arch>.whl
 ```
 
+包含 CATLASS TLA 源码的 A5 wheel 的 Python 标签跟随用于编包的 CPython 小版本，例如
+`flash_linear_attention_npu_a5-<ver>-cp311-none-manylinux_2_34_aarch64.whl`。
+其 Python 原生依赖 `ascend-catlass-dsl` 由运行环境安装。FLA wheel 自身的 ABI 标签仍为
+`none`。四版出包及安装验证见[开发者指南](../开发者指南.md#a5-catlass-tla-算子)。
+
 档位来自 `FLA_NPU_SOC`（`a2` / `a3` / `a5`，A6 开发构建为 `a6`），架构来自平台标签，文件名里的 build tag 不再使用
 （要临时打标可用 `FLA_NPU_WHEEL_BUILD_TAG`，但发布门禁会拒绝带 build tag 的产物）。
 **本地自编产物与 PyPI 包同名同平台标签**，所以本地包和发布包互为升级路径，不会出现"同一份

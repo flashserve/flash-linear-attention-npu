@@ -25,8 +25,9 @@ PACKAGE_DIR = SETUP_DIR / "fla_npu"
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 from fla_npu_artifacts import (  # noqa: E402
     get_distribution_name, get_package_version, get_wheel_build_tag,
-    get_wheel_platform_tag,
+    get_wheel_platform_tag, wheel_python_tag, wheel_requires_python, wheel_extras,
 )
+from wheel_ops import native_ops_filter, stage_dsl_sources  # noqa: E402
 from stable_build_policy import (  # noqa: E402
     LAUNCHER_FILES, RUNTIME_REQUIREMENTS, reject_legacy_artifacts,
     validate_build_options, validate_launcher_payload, write_runtime_meta,
@@ -47,8 +48,10 @@ class CleanBuildPy(_build_py):
         if built_package_dir.exists():
             shutil.rmtree(built_package_dir)
         super().run()
+        adapter_only = native_ops_filter(REPO_ROOT) is None
+        stage_dsl_sources(built_package_dir, adapter_only=adapter_only)
         from build_layer_manifest import write_layer_manifest
-        write_layer_manifest(built_package_dir)
+        write_layer_manifest(built_package_dir, adapter_only=adapter_only)
         writer = runpy.run_path(str(REPO_ROOT / "scripts/package/ops_transformer/scripts/finalize_wheel_opp.py"))
         for vendor in (built_package_dir / "opp/vendors").glob("*"):
             if vendor.is_dir():
@@ -77,7 +80,7 @@ class StableBdistWheel(_bdist_wheel):
         self.build_number = get_wheel_build_tag() or None
 
     def get_tag(self):
-        return "py3", "none", get_wheel_platform_tag()
+        return wheel_python_tag(), "none", get_wheel_platform_tag()
 
 
 def _packages():
@@ -114,8 +117,9 @@ setup(
     package_data={"fla_npu": OPP_PACKAGE_DATA + list(LAUNCHER_FILES)},
     include_package_data=True,
     zip_safe=False,
-    python_requires=">=3.9",
+    python_requires=wheel_requires_python(),
     install_requires=RUNTIME_REQUIREMENTS,
+    extras_require=wheel_extras(),
     distclass=BinaryDistribution,
     cmdclass={"build_py": CleanBuildPy, "bdist_wheel": StableBdistWheel},
 )
