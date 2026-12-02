@@ -796,6 +796,43 @@ globalThis.core = {
         self.assertIn('repo/.ci-tmp/container-tmp', workflow)
         self.assertIn('rm -rf -- "$container_tmp_path"', workflow)
 
+    @unittest.skipUnless(os.name == "posix" and os.getuid() != 0, "requires a non-root runner")
+    def test_cleanup_recovers_private_wheel_directories(self):
+        step = next(step for step in self.matrix_steps if "cleanup_directories=" in step.get("run", ""))
+        self.assertEqual(step["if"], "always()")
+        self.assertEqual(step["env"]["NPU_CI_JOB_STATUS"], "${{ job.status }}")
+        for status in ("success", "failure", "cancelled"):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                scratch = root / "container-a5-101-1"
+                private = scratch / "site"
+                private.mkdir(parents=True)
+                (private / "wheel.py").touch()
+                private.chmod(0o500)
+                sentinel = root / "keep"
+                sentinel.touch()
+                (scratch / "outside").symlink_to(sentinel)
+                docker = root / "docker"
+                docker.write_text(
+                    "#!/bin/sh\nset -eu\necho \"$*\" >> docker-calls\n"
+                    "case $1 in\n  ps) echo 123abc;;\n  stop) :;;\n"
+                    "  run) chmod u+rwx \"$CI_HOST_TMPDIR/site\";;\n  *) exit 2;;\nesac\n"
+                )
+                docker.chmod(0o755)
+                script = step["run"].replace("/home/huangjunzhe/ci/tmp", tmp)
+                env = dict(os.environ, PATH=tmp + ":" + os.environ["PATH"], TMPDIR=tmp,
+                           CI_ACCURACY_PLATFORM="a5", GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1",
+                           CI_RAW_LOG_FILE=".ci-tmp/log", CI_HOST_TMPDIR=str(scratch),
+                           CI_IMAGE="ci-image", NPU_CI_JOB_STATUS=status)
+                subprocess.run(["bash", "-ec", script], cwd=root, env=env, check=True)
+                self.assertFalse(scratch.exists())
+                self.assertTrue(sentinel.is_file())
+                calls = (root / "docker-calls").read_text().splitlines()
+                self.assertIn(f"src={scratch},dst=/ci-tmp,bind-recursive=disabled", calls[-1])
+                self.assertIn("--entrypoint find ci-image /ci-tmp -xdev -type d", calls[-1])
+                self.assertEqual([c.split()[0] for c in calls],
+                                 ["ps", "stop", "run"] if status == "cancelled" else ["run"])
+
     def test_status_contexts_are_consistent_across_workflows_and_protection(self):
         sources = (
             WORKFLOW_PATH.read_text(encoding="utf-8"),
