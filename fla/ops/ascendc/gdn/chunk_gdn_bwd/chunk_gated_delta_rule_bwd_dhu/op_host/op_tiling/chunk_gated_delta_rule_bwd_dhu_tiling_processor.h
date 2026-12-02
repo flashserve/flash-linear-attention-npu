@@ -274,8 +274,9 @@ private:
         const uint64_t fixedBytes = slots * Align32(gateElems * gateSize) +
             gateFactorResidentCount * Align32(gateHeads * gateElems * DTYPE_SIZE_FLOAT);
         stateResident = false;
-        // FillFloatRegbase accepts a uint16 element count. V-first uses the GM state path.
-        const bool allowResident = (ctx_.isArch35 || ctx_.isArch92) && !ctx_.stateVFirst &&
+        // FillFloatRegbase accepts a uint16 element count. A6 also supports V-first resident state.
+        const bool allowResident = (ctx_.isArch35 || ctx_.isArch92) &&
+            (!ctx_.stateVFirst || ctx_.isArch92) &&
             maxRows * static_cast<uint64_t>(tiling_.V) <= 65535UL;
         if (ctx_.ubSize > UB_GUARD_BYTES) {
             if (allowResident) {
