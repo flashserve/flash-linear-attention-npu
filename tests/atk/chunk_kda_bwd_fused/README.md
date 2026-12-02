@@ -133,7 +133,7 @@ CPU 输出按当前公开 ABI 发布：QKV 梯度跟随 layout，`db/dg` 使用 
 | `recompute_cpu_caches` | chunk 遍历从 64 改为 32 | 当前 fused case 不执行 recompute；保留原函数并做同步修改，避免留下错误的备用路径，不是新增功能 |
 | `npu_inputs` 的 `elif → continue` | `None` 分支直接结束本轮，避免后续对 `None` 做 transpose/squeeze | 必要，属于控制流安全修改 |
 | `d_o/raw_g/beta` transpose | 转为当前 wrapper 要求的 token-major 物理输入 | 必要，否则 NPU 与 CPU 使用不同布局 |
-| `result["w"] = None` | fused DUT 不读取 W | 必要，fused 输入契约 |
+| `result["w"] = None` | 明确表达 fused DUT 不读取 W；公开 W slot 仅为位置参数兼容 | **非必须**。Python wrapper 和 ACLNN host 都跳过 chunk32 的 W 检查；已实测传 W tensor 或 `None` 时全部输出逐位一致 |
 | `qg × scale → BF16` | 给 DUT 生成 qgScaled；CPU reference 仍使用原 qg 和 W | 必要，fused 输入契约，不改变 CPU 数学 |
 | varlen `chunk_indices` | chunk 数从 64 改为 32 | 当前 fused 会拒绝 varlen；只是同步旧代码中的 chunk 常量，避免死代码内部自相矛盾 |
 | `chunk_size=32` | 告诉公开 V2 wrapper 选择 fused chunk32 route | 必要 |
