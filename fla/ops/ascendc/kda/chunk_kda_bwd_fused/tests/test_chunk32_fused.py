@@ -41,8 +41,9 @@ def invoke(tokens=64, heads=1, chunk_size=32, layout="BNSD", recompute=False,
         (qg.float() * (128 ** -0.5)).bfloat16() if chunk_size == 32 else qg)
     cu = (0, tokens) if packed else None
     rstd = torch.ones(scalar_head, dtype=torch.float32, device=device) if with_rstd else None
+    w_route = None if chunk_size == 32 else w
     return chunk_kda_bwd(
-        q, k, v, beta, gk, aqk, akk, w, qg_route, kg, v_new, h, d_o, 128 ** -0.5,
+        q, k, v, beta, gk, aqk, akk, w_route, qg_route, kg, v_new, h, d_o, 128 ** -0.5,
         raw_g=raw_g, A_log=torch.full((heads,), -0.3, device=device),
         dt_bias=torch.zeros((heads, 128), device=device), cu_seqlens=cu,
         chunk_indices=None, chunk_size=chunk_size, safe_gate=True,

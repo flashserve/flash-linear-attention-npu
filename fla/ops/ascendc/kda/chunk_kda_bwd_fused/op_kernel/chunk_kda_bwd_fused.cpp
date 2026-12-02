@@ -26,7 +26,7 @@ template <typename KernelT>
 __aicore__ inline void RunSide(
     KernelT &kernel, uint64_t seqLen, uint64_t chunkNum, uint64_t headNum,
     uint64_t scaleBits, GM_ADDR aqk, GM_ADDR vNew, GM_ADDR dO, GM_ADDR h,
-    GM_ADDR qgScaled, GM_ADDR kg, GM_ADDR w, GM_ADDR gk, GM_ADDR q, GM_ADDR k,
+    GM_ADDR qgScaled, GM_ADDR kg, GM_ADDR gk, GM_ADDR q, GM_ADDR k,
     GM_ADDR v, GM_ADDR akk, GM_ADDR rawG, GM_ADDR beta, GM_ADDR aLog,
     GM_ADDR dtBias, GM_ADDR dq, GM_ADDR dk, GM_ADDR dv, GM_ADDR db, GM_ADDR dg,
     GM_ADDR dA, GM_ADDR dBias)
@@ -41,7 +41,6 @@ __aicore__ inline void RunSide(
     kernel.h_gm = reinterpret_cast<uint64_t>(h);
     kernel.qg_scaled_gm = reinterpret_cast<uint64_t>(qgScaled);
     kernel.kg_gm = reinterpret_cast<uint64_t>(kg);
-    kernel.w_gm = reinterpret_cast<uint64_t>(w);
     kernel.gk_gm = reinterpret_cast<uint64_t>(gk);
     kernel.q_gm = reinterpret_cast<uint64_t>(q);
     kernel.k_gm = reinterpret_cast<uint64_t>(k);
@@ -74,7 +73,7 @@ __aicore__ inline void RunSide(
 
 extern "C" __global__ __aicore__ void chunk_kda_bwd_fused(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR beta, GM_ADDR gk,
-    GM_ADDR aqk, GM_ADDR akk, GM_ADDR w, GM_ADDR qg, GM_ADDR kg,
+    GM_ADDR aqk, GM_ADDR akk, GM_ADDR qg, GM_ADDR kg,
     GM_ADDR vNew, GM_ADDR h, GM_ADDR dO, GM_ADDR rawG, GM_ADDR aLog,
     GM_ADDR dtBias, GM_ADDR dq, GM_ADDR dk, GM_ADDR dv, GM_ADDR db,
     GM_ADDR dg, GM_ADDR dA, GM_ADDR dBias, GM_ADDR workspace, GM_ADDR tiling)
@@ -92,13 +91,13 @@ extern "C" __global__ __aicore__ void chunk_kda_bwd_fused(
     if ASCEND_IS_AIC {
         KdaBwdFusedAicKernel kernel;
         RunSide(kernel, tilingData.seqLen, tilingData.chunkNum, tilingData.headNum,
-                scaleBits, aqk, vNew, dO, h, qg, kg, w, gk, q, k, v, akk,
+                scaleBits, aqk, vNew, dO, h, qg, kg, gk, q, k, v, akk,
                 rawG, beta, aLog, dtBias, dq, dk, dv, db, dg, dA, dBias);
     }
     if ASCEND_IS_AIV {
         KdaBwdFusedAivKernel kernel;
         RunSide(kernel, tilingData.seqLen, tilingData.chunkNum, tilingData.headNum,
-                scaleBits, aqk, vNew, dO, h, qg, kg, w, gk, q, k, v, akk,
+                scaleBits, aqk, vNew, dO, h, qg, kg, gk, q, k, v, akk,
                 rawG, beta, aLog, dtBias, dq, dk, dv, db, dg, dA, dBias);
     }
 #else

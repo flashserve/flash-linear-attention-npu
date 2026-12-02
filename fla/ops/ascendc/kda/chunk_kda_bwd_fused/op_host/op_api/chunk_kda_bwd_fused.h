@@ -12,7 +12,7 @@ ChunkKdaBwdFusedOutputs ChunkKdaBwdFused(
     const aclTensor *q, const aclTensor *k, const aclTensor *v,
     const aclTensor *beta, const aclTensor *gk,
     const aclTensor *aqk, const aclTensor *akk,
-    const aclTensor *w, const aclTensor *qg, const aclTensor *kg,
+    const aclTensor *qg, const aclTensor *kg,
     const aclTensor *vNew, const aclTensor *h, const aclTensor *dO,
     const aclTensor *rawG, const aclTensor *aLog, const aclTensor *dtBias,
     double scale, int64_t chunkSize, double lowerBound,

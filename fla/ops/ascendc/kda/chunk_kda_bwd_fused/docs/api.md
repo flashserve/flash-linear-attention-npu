@@ -1,6 +1,6 @@
 # ChunkKdaBwdFused (draft)
 
-`ChunkKdaBwdFused` packages the chunk32 AIC + dual-AIV fused backward kernel as an L0 operator. The V2 route uses it only for the following saved-cache case:
+`ChunkKdaBwdFused` packages the chunk32 AIC + dual-AIV fused backward kernel as an L0 operator. The V2 route uses it only for the following saved-cache case. The implementation is W-free: the public `w` positional slot is accepted for API compatibility but is ignored and may be `None`; the L0 operator has no W input and the device never reads W from GM.
 
 - `chunkSize=32`, `disable_recompute=true`, `layout="BNSD"`, B=1, K=V=128;
 - T is a multiple of 64; each logical MIX block owns one head;
@@ -14,7 +14,7 @@ Other chunk32 requests reject before launch. The existing chunk64 Prepare/Dhu/Fi
 
 ## V2 data flow
 
-The fused kernel consumes the public saved caches directly and writes dq/dk/dv/db/dg/dA/dBias. It does not allocate dAqk, dvLocal, dqRaw, dh or dvScan workspaces.
+The fused kernel consumes the public saved caches directly and writes dq/dk/dv/db/dg/dA/dBias. It does not allocate dAqk, dvLocal, dqRaw, dh or dvScan workspaces. Saved kg uses an independent GM→L1 load for dvScan. P is produced by direct BF16 Fixpipe into ND/NZ UB without FP32/high-residual storage; all vector arithmetic and reductions remain FP32 after loading BF16 values. The termW path is `(beta×kE).T@P`, with single-BF16 P for dKgb/dAkk/termW.
 
 The optimized route consumes dO/rawG and writes dg/db directly in public token-major layout. AIC dO uses a strided TLA GM layout; AIV rawG/dg use batched 32-byte-strided DMA and db uses the corresponding byte-strided store. Only the small beta input retains `SwapHeadToken`, because packing 2-byte token-major rows into contiguous UB would otherwise be rounded to 32-byte UB bursts and overwrite subsequent gate metadata. q/k/v and dA/dBias need no layout conversion. Because the kernel accumulates dA/dBias with GM atomic-add, public outputs are zero-initialized directly with `InplaceZerosLike`; optional-output-absent calls use materialized internal zero buffers instead. This avoids the earlier internal-to-public `aclnnInplaceCopy` operations and does not rely on ACL output allocation providing the standalone runner's `ZeroBuffer` semantics. The already validated device body is otherwise unchanged.
 
@@ -45,7 +45,14 @@ The ATK cases cover H4/T256 and H4/T8192 with all seven backward outputs and an 
 
 ## qgScaled update (2026-12-01)
 
-- Only the chunk32 fused route consumes qgScaled; the public token-major body and all other layout optimizations are preserved. No W-free or single-BF16 experiment is included.
+- Only the chunk32 fused route consumes qgScaled; the public token-major body and all other layout optimizations are preserved. The subsequent W-free update below supersedes the earlier W-containing device body.
 - Public OPP build: passed. Public V2 ATK H4/T256/T8192: `total=2, passed=2, accuracy=Pass`, `Report status: 0`, xlsx `atk_chunk32_saved_reports_accuracy_2026-12-01-01-58-07.xlsx`.
 - chunk32 fused smoke and chunk64 regression smoke: passed.
-- Public H96/T8192, 30 iterations per run: median/p99 `5305.79/6359.86 us` and `5154.00/5514.53 us`, within the existing public-route variability. Standalone qgScaled measured `4507.60/4516.95 us` and `4508.18/4513.37 us`, versus cand054 `4519.34/5810.02 us` and `4517.24/4522.96 us` in the same runs.
+## W-free single-P update (2026-12-02)
+
+- The L0 input list drops W. V2 accepts `w=None` for chunk32 while retaining the public positional slot for compatibility; chunk64 and recompute keep their existing W contract.
+- P uses direct BF16 Fixpipe into ND/NZ UB without FP32/high-residual storage. dKgb residual and dAkk paired reduction are removed; all vector arithmetic and reductions remain FP32.
+- Saved kg has an independent GM→L1 load for dvScan. The token-major dO/rawG/dg/db addressing from the original public route is preserved.
+- Public OPP build passed. Public V2 ATK H4/T256/T8192 passed `total=2, passed=2, accuracy=Pass`, `Report status: 0`, xlsx `atk_chunk32_saved_reports_accuracy_2026-12-02-13-48-46.xlsx`.
+- chunk32 smoke and rejection cases plus chunk64 regression smoke passed with `w=None`.
+- Public H96/T8192 benchmark, 30 iterations per run: median/p99 `4913.60/5044.94 us` and `4846.96/5047.67 us`. Standalone cand085 s1 measured `4391.334/4401.176 us` in the consistent device-profiled comparison, versus cand054 `4526.378/4529.714 us`.

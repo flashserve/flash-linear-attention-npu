@@ -49,7 +49,8 @@ def main():
     h = bf16((1, tokens // args.chunk_size, heads, 128, 128), scale=0.001)
     a_log = torch.rand((heads,), dtype=torch.float32, device=device) * 0.6
     dt_bias = torch.rand((heads, 128), dtype=torch.float32, device=device) * -3.0
-    bwd_args = (q, k, v, beta, gk, aqk, akk, w, qg_scaled, kg, v_new, h, d_o)
+    w_route = None if args.chunk_size == 32 else w
+    bwd_args = (q, k, v, beta, gk, aqk, akk, w_route, qg_scaled, kg, v_new, h, d_o)
     bwd_kwargs = dict(
         raw_g=raw_g, A_log=a_log, dt_bias=dt_bias,
         cu_seqlens=None, chunk_indices=None, chunk_size=args.chunk_size,

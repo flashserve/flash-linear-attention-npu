@@ -13,11 +13,11 @@ constexpr size_t V = 2;
 constexpr size_t BETA = 3;
 constexpr size_t A_QK = 5;
 constexpr size_t A_KK = 6;
-constexpr size_t H = 11;
-constexpr size_t D_O = 12;
-constexpr size_t RAW_G = 13;
-constexpr size_t A_LOG = 14;
-constexpr size_t DT_BIAS = 15;
+constexpr size_t H = 10;
+constexpr size_t D_O = 11;
+constexpr size_t RAW_G = 12;
+constexpr size_t A_LOG = 13;
+constexpr size_t DT_BIAS = 14;
 constexpr size_t ATTR_LAYOUT = 0;
 constexpr size_t ATTR_SCALE = 1;
 constexpr size_t ATTR_CHUNK_SIZE = 2;
@@ -93,9 +93,9 @@ ge::graphStatus Tiling4ChunkKdaBwdFused(gert::TilingContext *context)
             return ge::GRAPH_FAILED;
         }
     }
-    for (size_t index : {7, 8, 9, 10}) {
+    for (size_t index : {7, 8, 9}) {
         if (!checkToken(index, 128)) {
-            OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "w/qg/kg/vNew shape");
+            OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "qg/kg/vNew shape");
             return ge::GRAPH_FAILED;
         }
     }

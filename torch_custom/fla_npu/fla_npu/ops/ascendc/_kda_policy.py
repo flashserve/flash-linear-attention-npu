@@ -220,6 +220,8 @@ def _prepare_kda_bwd_arch22(args, allow_chunk32=False):
     saved = ("gk", "w", "qg", "kg", "v_new", "h")
     if a["disable_recompute"]:
         for name in saved:
+            if name == "w" and a["chunk_size"] == 32:
+                continue  # chunk32 fused backward is W-free; the public slot may be None.
             check(name, state if name == "h" else head, fp32 if name == "gk" else bf16)
     elif any(a[name] is not None for name in saved):
         raise ValueError("recompute mode requires gk/w/qg/kg/v_new/h to be None")

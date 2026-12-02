@@ -410,10 +410,17 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
     }
     const auto state = packed ? MakeShape({nc,H,128,128}) : MakeShape({B,nc,H,128,128});
     if (disableRecompute) {
-        for (const auto *cache : {wOptional, qgOptional, kgOptional, vNewOptional}) {
+        // chunk32 is W-free; keep the public positional slot optional for API compatibility.
+        if (chunkSize != 32 && !MatchesTensor(wOptional, token, DataType::DT_BF16)) {
+            OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
+                OP_NAME, "w", wOptional == nullptr ? "nullptr" : std::string(op::ToString(wOptional->GetViewShape()).GetString()),
+                "chunk64 saved W cache must be BF16 with the head-major token shape");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+        for (const auto *cache : {qgOptional, kgOptional, vNewOptional}) {
             if (!MatchesTensor(cache, token, DataType::DT_BF16)) {
                 OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
-                    OP_NAME, "w,qg,kg,v_new",
+                    OP_NAME, "qg,kg,v_new",
                     cache == nullptr ? "nullptr" : std::string(op::ToString(cache->GetViewShape()).GetString()),
                     "saved Token cache must be BF16 with the head-major token shape");
                 return ACLNN_ERR_PARAM_INVALID;
@@ -557,7 +564,7 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
             return ACLNN_ERR_INNER_NULLPTR;
         }
         const auto fused = l0op::ChunkKdaBwdFused(
-            q, k, v, betaHead, gk, aqk, akk, w, qg, kg, vNew, hFused,
+            q, k, v, betaHead, gk, aqk, akk, qg, kg, vNew, hFused,
             dO, rawGOptional, aLog, dtBias, scale, chunkSize, lowerBound,
             dqOut, dkOut, dvOut, dbOut, dgOut, dA, dBias, ex, layout);
         for (const auto *value : fused) {

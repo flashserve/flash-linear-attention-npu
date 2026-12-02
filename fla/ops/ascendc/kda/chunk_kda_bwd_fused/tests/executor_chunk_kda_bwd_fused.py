@@ -132,7 +132,7 @@ def run_npu(work: Path):
     torch.npu.set_device(device)
     values = {name: _input(work, manifest, name) for name in (
         "q", "k", "v", "beta", "raw_g", "a_log", "dt_bias", "do", "gk",
-        "aqk", "akk", "qg_scaled", "kg", "w", "v_new", "h")}
+        "aqk", "akk", "qg_scaled", "kg", "v_new", "h")}
 
     def head_major(name):
         return values[name].unsqueeze(0).contiguous().to(device)
@@ -142,7 +142,7 @@ def run_npu(work: Path):
 
     outputs = chunk_kda_bwd(
         head_major("q"), head_major("k"), head_major("v"), token_major("beta"),
-        head_major("gk"), head_major("aqk"), head_major("akk"), head_major("w"),
+        head_major("gk"), head_major("aqk"), head_major("akk"), None,
         head_major("qg_scaled"), head_major("kg"), head_major("v_new"), head_major("h"),
         token_major("do"), float(manifest["scale"]),
         raw_g=token_major("raw_g"), A_log=values["a_log"].to(device),
