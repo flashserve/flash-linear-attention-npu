@@ -26,8 +26,6 @@ work_tool/FLA_ATK/chunk_kda_bwd/gen_chunk_kda_bwd_A2.py
 | `atk_chunk_kda_bwd_fused.json` | 由上述 generator 生成的两个 case | 公共 ATK 必需 |
 | `test_chunk32_fused.py` | 独立公开 V2 smoke、非法输入负例和 chunk64 回归 | 可选，但有独立价值 |
 
-原来的 `make_golden.py` 和 `kda_reference.py` 已删除，避免两套 golden 逐渐分叉。
-
 ## 3. 从 worktool 原样继承的内容
 
 ### 3.1 输入和 public cache
