@@ -1,0 +1,191 @@
+api: pytorch
+api_type: executor_recurrent_gated_delta_rule
+version: v2.1
+name: recurrent_gated_delta_rule
+aclnn_name: RecurrentGatedDeltaRule
+generate: generator_recurrent_gated_delta_rule
+dtype_numbers: 200
+extra_numbers: 0
+shape_distributions: [[0, 1.0]]
+standard:
+  acc:
+    cv_fused_double_benchmark:
+      max_re_ratio: 5
+      avg_re_ratio: 1.5
+      root_mean_squared_ratio: 1.5
+  perf: not_key
+inputs:
+  - name: query
+    type: tensor
+    required: true
+    dtypes:
+      values: [bf16]
+    ranges:
+      valid:
+        values: [[-0.05, 0.05]]
+      invalid:
+        values: []
+    shapes:
+      dim_numbers:
+        values: [3]
+      dim_values:
+        - values: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 16, 17, 32, 36, 64, 128, 256, 512]
+        - values: [1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64, 96, 128, 256]
+        - values: [128]
+  - name: key
+    type: tensor
+    required: true
+    dtypes:
+      values: [bf16]
+    ranges:
+      valid:
+        values: [[-0.05, 0.05]]
+      invalid:
+        values: []
+    shapes:
+      dim_numbers:
+        values: [3]
+      dim_values:
+        - values: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 16, 17, 32, 36, 64, 128, 256, 512]
+        - values: [1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64, 96, 128, 256]
+        - values: [128]
+  - name: value
+    type: tensor
+    required: true
+    dtypes:
+      values: [bf16]
+    ranges:
+      valid:
+        values: [[-0.05, 0.05]]
+      invalid:
+        values: []
+    shapes:
+      dim_numbers:
+        values: [3]
+      dim_values:
+        - values: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 16, 17, 32, 36, 64, 128, 256, 512]
+        - values: [1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64, 96, 128, 256]
+        - values: [128]
+  - name: state
+    type: tensor
+    required: true
+    dtypes:
+      values: [bf16]
+    ranges:
+      valid:
+        values: [[-0.01, 0.01]]
+      invalid:
+        values: []
+    shapes:
+      dim_numbers:
+        values: [4]
+      dim_values:
+        - values: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 16, 17, 32, 36, 64, 128, 256, 512]
+        - values: [1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64, 96, 128, 256]
+        - values: [128]
+        - values: [128]
+      max_length: 268435456
+  - name: beta
+    type: tensor
+    required: true
+    dtypes:
+      values: [bf16]
+    ranges:
+      valid:
+        values: [[0.1, 0.9]]
+      invalid:
+        values: []
+    shapes:
+      dim_numbers:
+        values: [2]
+      dim_values:
+        - values: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 16, 17, 32, 36, 64, 128, 256, 512]
+        - values: [1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64, 96, 128, 256]
+  - name: scale
+    type: attr
+    required: true
+    dtypes:
+      values: [float]
+    ranges:
+      valid:
+        values: [0.08838834764831843]
+      invalid:
+        values: []
+  - name: actual_seq_lengths
+    type: tensor
+    required: true
+    dtypes:
+      values: [int32]
+    ranges:
+      valid:
+        values: [[0, 512]]
+      invalid:
+        values: []
+    shapes:
+      dim_numbers:
+        values: [1]
+      dim_values:
+        - values: [2, 3, 4, 5, 9, 17, 33, 65]
+  - name: ssm_state_indices
+    type: tensor
+    required: true
+    dtypes:
+      values: [int32]
+    ranges:
+      valid:
+        values: [[0, 511]]
+      invalid:
+        values: []
+    shapes:
+      dim_numbers:
+        values: [1]
+      dim_values:
+        - values: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 16, 17, 32, 36, 64, 128, 256, 512]
+  - name: num_accepted_tokens
+    type: tensor
+    required: false
+    dtypes:
+      values: [int32]
+    ranges:
+      valid:
+        values: [[1, 8]]
+      invalid:
+        values: []
+    shapes:
+      dim_numbers:
+        values: [1]
+      dim_values:
+        - values: [1, 2, 3, 4, 8, 16, 32, 64]
+  - name: g
+    type: tensor
+    required: false
+    dtypes:
+      values: [fp32]
+    ranges:
+      valid:
+        values: [[-0.02, -0.001]]
+      invalid:
+        values: []
+    shapes:
+      dim_numbers:
+        values: [2]
+      dim_values:
+        - values: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 16, 17, 32, 36, 64, 128, 256, 512]
+        - values: [1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64, 96, 128, 256]
+  - name: gk
+    type: tensor
+    required: false
+    dtypes:
+      values: [fp32]
+    ranges:
+      valid:
+        values: [[-0.02, -0.001]]
+      invalid:
+        values: []
+    shapes:
+      dim_numbers:
+        values: [3]
+      dim_values:
+        - values: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 16, 17, 32, 36, 64, 128, 256, 512]
+        - values: [1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64, 96, 128, 256]
+        - values: [128]

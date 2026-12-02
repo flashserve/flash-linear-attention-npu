@@ -1,0 +1,188 @@
+api: pytorch
+api_type: executor_pre_process_fwd_kernel_merged
+version: v2.1
+name: pre_process_fwd_kernel_merged
+aclnn_name: PreProcessFwdKernelMerged
+generate: generator_pre_process_fwd_kernel_merged
+# 泛化口径：`gen_*.py` 驱动用例空间，YAML 声明该空间的**并集**与拦截边界；
+# `atk case -f <本文件> -p gen_*.py -dt N` 的**下标空间没有上限**：
+#   · 前 205 条 = 本工程冻结矩阵（41 逻辑用例 × 5 种子，与随包 JSON 同源）；
+#   · 之后的每一条都由 `gen_*.py` 从**契约合法**的空间解码（形状/门控/分段/种子都变）。
+# 产出条数 = `-dt N` × (各输入 `dtypes.values` 长度的最大值) —— ATK 的 `-dt` 语义是
+# "每个 dtype N 条"（`atk case --help`）。本工程的最大值来自 gate 的 fp32/bf16 两档，
+# 因此 `-dt N` 产出 2N 条；`dtype_numbers: 205` ⇒ 默认 410 条（205 冻结 + 205 泛化）。
+dtype_numbers: 205
+extra_numbers: 0
+standard:
+  # CPU 双标杆（ATK 原生 `cv_fused_double_benchmark`）：NPU DUT + CPU 同精度对照 vs
+  # CPU FP64 真值，DUT 对真值的"小值域"偏差不得超过同精度对照的 2 倍。
+  # 阈值 5 / 1.5 / 1.5 与交付仓 `FLA_ATK` 的 `chunk_kda_fwd`、
+  # `chunk_gated_delta_rule_fwd_h`、`chunk_gated_delta_rule_bwd_dhu` 一致。
+  # 备选（按模型 dtype 判）为 `mixed_tolerance_bm` + `output_dtype_overrides {"0": bf16}`，
+  # 需要 ATK >= 26.8.8。
+  acc:
+    cv_fused_double_benchmark:
+      max_re_ratio: 5
+      avg_re_ratio: 1.5
+      root_mean_squared_ratio: 1.5
+  perf: not_key
+# ---- 用例 schema：**direct**（真实算子张量 + 标量 attr）----
+# 不再使用 marker 张量与 `case_spec` JSON 字符串快照：用例里就是算子自己的输入，
+# executor 从张量 shape 反推 B/HK/HV/T/K/V、从 case 配置读 dtype、从 attr 读
+# chunk_size/cu_seqlens/seed，因此**改这里（或改 gen 的 PROFILE 表）就能换用例空间**。
+# 数值本身由 executor 按模型同构规则重建（k 归一化、w = β·k、gate 累积），
+# 三路角色（DUT / 真值 / 同精度对照）共用同一套构造。
+#
+# ⚠ 跨输入约束（`HV % HK == 0`、gate 与 shape 配套、`cu_seqlens` 严格递增且 ≤ T、
+#    B 恒为 1、K=V=128、chunk_size=64）**表达不了**在下面这些逐输入的独立列表里，
+#    它们由 `gen_*.py` 的 `_assert_contract()` 在执行点强制（违反即报错，不产出用例）。
+inputs:
+  - name: k
+    type: tensor
+    required: true
+    # 算子契约：k/w/u **只收 BF16**（aclnn `CheckDtype` 硬校验，_def.cpp 也只注册 bf16）。
+    # 这里**不能**声明 fp16：算子不支持，声明了只会让 ATK 翻倍产出同一条用例（假泛化）。
+    dtypes:
+      values: [bf16]
+    ranges:
+      valid:
+        values: [[-1, 1]]
+      invalid:
+        values: []
+    shapes:
+      dim_numbers:
+        values: [4]
+      dim_values:
+        - values: [1]                                     # B 恒为 1（CP 契约）
+        - values: [2, 4, 8, 16, 21, 32]                   # HK（GVA 时 < HV）
+        - values: [1, 512, 1024, 2048, 4096, 8192, 11264, 16387, 32767, 65536, 131072, 262144]  # T
+        - values: [128]                                   # K（固定规格）
+  - name: w
+    type: tensor
+    required: true
+    dtypes:
+      values: [bf16]
+    ranges:
+      valid:
+        values: [[-1, 1]]
+      invalid:
+        values: []
+    shapes:
+      dim_numbers:
+        values: [4]
+      dim_values:
+        - values: [1]
+        - values: [2, 4, 8, 16, 21, 32, 63, 64]            # HV（HV % HK == 0）
+        - values: [1, 512, 1024, 2048, 4096, 8192, 11264, 16387, 32767, 65536, 131072, 262144]
+        - values: [128]
+  - name: u
+    type: tensor
+    required: false
+    dtypes:
+      values: [bf16]
+    ranges:
+      valid:
+        values: [[-1, 1]]
+      invalid:
+        values: []
+    shapes:
+      dim_numbers:
+        values: [4]
+      dim_values:
+        - values: [1]
+        - values: [2, 4, 8, 16, 21, 32, 63, 64]
+        - values: [1, 512, 1024, 2048, 4096, 8192, 11264, 16387, 32767, 65536, 131072, 262144]
+        - values: [128]                                   # V（固定规格）
+  # `g` / `gk` 二选一（互斥）；dtype 支持 fp32 / bf16（bf16 由 aclnn 先 Cast 成 fp32）。
+  # 这两档**就是**本算子的 dtype 泛化轴：ATK 逐条从列表里采样，`gen_*.py` 如实采用，
+  # 因此声明与产出一致（k/w/u 只有 BF16 一档，不构成轴）。
+  - name: g
+    type: tensor
+    required: false
+    dtypes:
+      values: [fp32, bf16]
+    ranges:
+      valid:
+        values: [[-0.02, 0.0]]
+      invalid:
+        values: []
+    shapes:
+      dim_numbers:
+        values: [3]
+      dim_values:
+        - values: [1]
+        - values: [2, 4, 8, 16, 21, 32, 63, 64]
+        - values: [1, 512, 1024, 2048, 4096, 8192, 11264, 16387, 32767, 65536, 131072, 262144]
+  - name: gk
+    type: tensor
+    required: false
+    dtypes:
+      values: [fp32, bf16]
+    ranges:
+      valid:
+        values: [[-0.02, 0.0]]
+      invalid:
+        values: []
+    shapes:
+      dim_numbers:
+        values: [4]
+      dim_values:
+        - values: [1]
+        - values: [2, 4, 8, 16, 21, 32, 63, 64]
+        - values: [1, 512, 1024, 2048, 4096, 8192, 11264, 16387, 32767, 65536, 131072, 262144]
+        - values: [128]
+  # ---- 标量 attr ----
+  - name: seed
+    type: attr
+    required: true
+    dtypes:
+      values: [int]
+    ranges:
+      valid:
+        values: [20260818]
+      invalid:
+        values: []
+  - name: cu_seqlens
+    type: attr
+    required: true
+    dtypes:
+      values: [string]
+    ranges:
+      valid:
+        values: ['0,1024']
+      invalid:
+        values: []
+  - name: chunk_size
+    type: attr
+    required: true
+    dtypes:
+      values: [int]
+    ranges:
+      valid:
+        values: [64]
+      invalid:
+        values: [0, 32, 128]                              # host 侧拦截
+  - name: soc
+    type: attr
+    required: true
+    dtypes:
+      values: [string]
+    ranges:
+      valid:
+        values: [ascend950, ascend910b]
+      invalid:
+        values: []
+  - name: route
+    type: attr
+    required: true
+    dtypes:
+      values: [string]
+    ranges:
+      valid:
+        values: [ascendc]
+      invalid:
+        values: []
+# 说明：DPLR 的 `bg`/`v` 是 host 侧**显式拒绝**的输入（`ACLNN_ERR_PARAM_INVALID`），
+# 因此**不在这里声明** —— 正向矩阵里没有它们；拒绝行为由算子 host 校验 +
+# 交付文档（`docs/api.md` §5）覆盖。⚠ 不要写成 `valid.values: []`：ATK 会从
+# `valid` 列表里采样，空列表会直接 `IndexError`（range object index out of range）。
