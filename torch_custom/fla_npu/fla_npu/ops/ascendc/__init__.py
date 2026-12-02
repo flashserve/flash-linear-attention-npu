@@ -68,6 +68,7 @@ _ASCENDC_OPS = (
     "npu_kda_gate_cumsum",
     "npu_recurrent_kda",
     "npu_glm_kda_recover_ssm",
+    "npu_glm_kda_recover_ssm_prepared",
 )
 
 BACKWARD_OPS = {
@@ -83,6 +84,9 @@ BACKWARD_OPS = {
 # 这里集中声明被修改的参数，由 direct-op wrapper 负责 grad 限制和版本计数。
 MUTATED_ARGUMENTS = {
     "npu_glm_kda_recover_ssm": (
+        "conv_state", "checkpoint", "correction", "key_gate", "decay_cache", "normalized_key_cache", "out",
+    ),
+    "npu_glm_kda_recover_ssm_prepared": (
         "conv_state", "checkpoint", "correction", "key_gate", "decay_cache", "normalized_key_cache", "out",
     ),
     "causal_conv1d": ("conv_states",),

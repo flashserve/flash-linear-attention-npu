@@ -89,6 +89,62 @@ D=128 时，correction 和 keyGate 合计每层每 head、每个 token 槽 1024 
 
 PyTorch 包装应声明 convState、checkpointState、correction、keyGate、启用的两块派生记录和 out 的可能写入，普通模式额外约定 checkpoint 字节保持不变。模型的普通 Triton 路径只需第一行。延迟路径按 PR 的有效条件选择，如 FP32 checkpoint、等长 Q=2–8；不使用上游 GPU 专属的 chunk 计算作为 Ascend 的数值实现。无效状态页遵循上游占位语义。[上游状态恢复](https://github.com/gcanlin/vllm/blob/a0290b7bd6453923005b46b09d67d1dc099a9eb9/vllm/models/glm5next/nvidia/recoverssm/deferred/fused.py#L3-L30) · [运行时 Commit 与 flush](https://github.com/gcanlin/vllm/blob/a0290b7bd6453923005b46b09d67d1dc099a9eb9/vllm/models/kimi_k3/nvidia/ops/recoverssm.py#L978-L1009)
 
+## 普通 Verify 的显式权重准备入口
+
+原 `aclnnGlmKdaRecoverSsm`、`aclnnGlmKdaRecoverSsmV2` 和
+`npu_glm_kda_recover_ssm` 继续接收二维 ND 权重。新增
+`aclnnGlmKdaRecoverSsmPreparedV2GetWorkspaceSize` / `aclnnGlmKdaRecoverSsmPreparedV2`
+及 `npu_glm_kda_recover_ssm_prepared`，供调用方显式准备 Wi/Wo 后使用。
+PreparedV2 与 V2 的参数顺序、两段式返回和七项输出语义相同，仅两份投影权重采用下述布局；
+Python Prepared 包装的 `store_raw_gate` 默认值为 `False`。它仍执行普通非延迟 Verify。
+
+当前 Prepared 支持 Ascend 950 的 32 Cube 配置，B=1～5、T=6B、H=4096、N=64、D=128、Q=6；
+checkpoint、卷积权重和 RMSNorm 权重为 FP32，其余 dtype 沿用上表。
+`pending`、`record_rows` 必须为空，`conv_num_accepted` 和两块派生缓存必须非空，
+`store_raw_gate=False`。普通 ND 入口的主形状优化覆盖 B=1～50，其它原有合法组合继续按原路径处理。
+Prepared 入口不会根据形状自动转换权重或回退到 ND；不满足其契约时返回参数错误。
+
+对逻辑权重 `W[Nout,K]`，布局版本 1 定义为
+`packed[k//16,n//16,n%16,k%16] = W[n,k]`，四个轴依次为 K1、N1、N0、K0：
+
+| 权重 | BF16 shape | 连续 stride（元素） |
+|---|---|---|
+| Wi | [256,1556,16,16] | [398336,256,16,1] |
+| Wo | [512,256,16,16] | [65536,256,16,1] |
+
+四维张量以 **物理 FORMAT_ND（2）** 保存显式分块数据，不能再叠加框架私有格式转换。
+有效数据地址至少按 32 B 对齐。两份权重须位于调用设备，实际存储大小须覆盖上述连续张量。
+该操作只重排 BF16 位，不改变权重数值，也不改变 FP32 卷积或 RMSNorm 权重。
+基础必需张量及 `workspaceSize` / `executor` 为空时返回 `ACLNN_ERR_PARAM_NULLPTR`；
+缺少派生缓存、布局、dtype 或支持条件不符时返回 `ACLNN_ERR_PARAM_INVALID`。
+设备索引的合法性和独立状态页约束仍由调用方保证。
+
+```python
+from fla_npu.ops.ascendc import npu_glm_kda_recover_ssm_prepared
+from fla_npu.ops.ascendc.glm_prepared import prepare_glm_kda_weights
+
+# 模型加载或权重重载时执行，位于图捕获和逐次推理计时之外。
+wi_prepared, wo_prepared = prepare_glm_kda_weights(wi_nd, wo_nd)
+out = npu_glm_kda_recover_ssm_prepared(
+    hidden_states, wi_prepared, f_b_proj_weight, g_b_proj_weight,
+    conv1d_weight, a_log, dt_bias, o_norm_weight, wo_prepared,
+    conv_state, checkpoint, correction, key_gate, query_start_loc, state_indices,
+    conv_num_accepted=conv_num_accepted, lower_bound=lower_bound, norm_eps=norm_eps,
+    decay_cache=decay_cache, normalized_key_cache=normalized_key_cache,
+    store_raw_gate=False, out=rank_local_output,
+)
+```
+
+准备函数要求两份输入为同设备、连续、无梯度的 BF16 主形状权重，返回独立分配。
+支持 CPU 准备后显式传到设备，也支持直接在 NPU 准备；后者确保输出物理格式为 ND。
+在其它 stream 使用时，由调用方建立完成依赖。两份 prepared 权重由调用方持有且保持不可变，
+直到所有异步调用和图重放结束。权重重载时先完成旧读者，再重新准备并重新绑定调用；
+引用旧地址的图必须重新捕获。接口不按指针缓存、不检测外部写入，也不实现模型运行时的热更新管理。
+
+保留原 ND 权重时，两份 prepared 权重额外占用 258.5 MiB（Wi 194.5 MiB、Wo 64 MiB），
+属于调用方持久输入存储，不属于每次调用 workspace。准备耗时和准备期间的临时存储另计；
+该入口的性能结论须与准备成本分别报告。B>5 或其它组合由调用方显式选择原 ND 入口。
+
 ## 模型接入与验收
 
 Ascend 950 构建环境需要提供含 DirectInvoke 接口的 CANN 和带 `catlass.tla` 的 CATLASS DSL 编译器。选择 `FLA_NPU_SOC=ascend950 FLA_NPU_OPS=glm_kda_recover_ssm` 后执行仓库的 wheel 构建。DSL 只在构建时使用。下例中的张量已在目标设备，`state_indices` 可以直接传页表的第一列视图。

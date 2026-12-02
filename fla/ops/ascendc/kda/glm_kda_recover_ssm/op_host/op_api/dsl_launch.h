@@ -36,6 +36,13 @@ struct Arg {
         std::memcpy(&a.v[0], &x, sizeof(x));
         return a;
     }
+    static Arg preparedNz(void *ptr, int64_t k, int64_t n)
+    {
+        const uint64_t address = reinterpret_cast<uintptr_t>(ptr);
+        return {{address, address, 0, 16, static_cast<uint64_t>(k / 16), 16,
+                 static_cast<uint64_t>(n / 16), 1, static_cast<uint64_t>(n * 16),
+                 16, 256, static_cast<uint64_t>(k), static_cast<uint64_t>(n)}};
+    }
     static Arg tensor(void *ptr, int64_t rows, int64_t cols = 1, bool column = false)
     {
         uint64_t addr = reinterpret_cast<uintptr_t>(ptr);
