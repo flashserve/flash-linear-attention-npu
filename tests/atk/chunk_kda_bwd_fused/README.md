@@ -131,7 +131,7 @@ CPU 输出按当前公开 ABI 发布：QKV 梯度跟随 layout，`db/dg` 使用 
 
 ```diff
 --- /home/w00982176/kda-test-suite/kda_bwd_v2/标杆/executor_chunk_kda_bwd_v2.py	2026-11-25 10:20:44.878928810 +0800
-+++ /home/w00982176/flash-linear-attention-npu-pr1438/tests/atk/chunk_kda_bwd_fused/executor_chunk_kda_bwd_fused.py	2026-12-02 19:24:31.849641430 +0800
++++ /home/w00982176/flash-linear-attention-npu-pr1438/tests/atk/chunk_kda_bwd_fused/executor_chunk_kda_bwd_fused.py	2026-12-02 19:50:50.165641430 +0800
 @@ -1,15 +1,14 @@
 +"""A5 V2 reference adapted to the chunk32 fused public route."""
 +
@@ -196,14 +196,11 @@ CPU 输出按当前公开 ABI 发布：QKV 梯度跟随 layout，`db/dg` 使用 
                  ix = (b, head, slice(a, z))
                  q, k, v, beta, raw, do, vn, w, qg, kg = (
                      x[name][ix].to(calc) for name in
-@@ -178,6 +177,16 @@
+@@ -178,6 +177,13 @@
          for name in ("dq", "dk", "dv"):
              out[name] = out[name].to(torch.bfloat16)
          out["db"] = out["db"].to(x["beta"].dtype)
 +        out["dg"] = out["dg"].to(x["raw_g"].dtype)
-+        out["dA"] = out["dA"].float()
-+        if out["dbias"] is not None:
-+            out["dbias"] = out["dbias"].float()
 +    # Current public ABI: QKV gradients follow layout; gate gradients are token-major.
 +    for name in ("dq", "dk", "dv"):
 +        if spec["layout"] in {"BSND", "TND"}:
@@ -213,7 +210,7 @@ CPU 输出按当前公开 ABI 发布：QKV 梯度跟随 layout，`db/dg` 使用 
      if spec["mode"] == "varlen":
          for name in ("dq", "dk", "dv", "db", "dg"):
              out[name] = out[name].squeeze(0)
-@@ -204,8 +213,8 @@
+@@ -204,8 +210,8 @@
      for b, start, end, chunk0 in sequences(spec):
          for head in range(spec["H"]):
              state = torch.zeros(128, 128, dtype=calc)
@@ -224,7 +221,7 @@ CPU 输出按当前公开 ABI 发布：QKV 梯度跟随 layout，`db/dg` 使用 
                  ix = (b, head, slice(a, z))
                  q, k, v, beta, raw = (x[n][ix].to(calc) for n in ("q", "k", "v", "beta", "raw_g"))
                  bias = 0 if x["dt_bias"] is None else x["dt_bias"][head].to(calc)
-@@ -239,130 +248,104 @@
+@@ -239,130 +245,104 @@
      return tuple(visible)
 
 
@@ -426,7 +423,7 @@ CPU 输出按当前公开 ABI 发布：QKV 梯度跟随 layout，`db/dg` 使用 
              self.prepared_id = None
              cpu = build_inputs(spec)
              if self.device == "npu":
-@@ -374,6 +357,7 @@
+@@ -374,6 +354,7 @@
                  self.prepared = cpu
              else:
                  raise RuntimeError("Use the NPU DUT and CPU benchmark backends")
@@ -434,7 +431,7 @@ CPU 输出按当前公开 ABI 发布：QKV 梯度跟随 layout，`db/dg` 使用 
              self.prepared_id = case_id
 
          def __call__(self, input_data, with_output=False):
-@@ -381,18 +365,8 @@
+@@ -381,18 +362,8 @@
              if self.prepared_id != case_id:
                  self.init_by_input_data(input_data)
              if self.device == "npu":

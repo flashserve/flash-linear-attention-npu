@@ -178,9 +178,6 @@ def cpu_reference(x, spec, high_precision=False):
             out[name] = out[name].to(torch.bfloat16)
         out["db"] = out["db"].to(x["beta"].dtype)
         out["dg"] = out["dg"].to(x["raw_g"].dtype)
-        out["dA"] = out["dA"].float()
-        if out["dbias"] is not None:
-            out["dbias"] = out["dbias"].float()
     # Current public ABI: QKV gradients follow layout; gate gradients are token-major.
     for name in ("dq", "dk", "dv"):
         if spec["layout"] in {"BSND", "TND"}:
