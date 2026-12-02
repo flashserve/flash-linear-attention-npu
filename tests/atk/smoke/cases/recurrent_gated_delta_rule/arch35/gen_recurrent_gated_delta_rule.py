@@ -12,8 +12,10 @@ unaligned dimensions are invalid and are covered by op_host interception tests.
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import math
+import sys
 from copy import deepcopy
 from pathlib import Path
 
@@ -655,6 +657,82 @@ class RecurrentGatedDeltaRuleGenerator(CaseGenerator):
         return CaseConfig(**payload)
 
 
+# Historical CI extends the reviewed designs by scale and keeps their source seeds.
+_SMOKE_SCALES = (0.0625, 0.125, 0.25, 0.5, 0.75, 1.25, 1.5, 2.0)
+_SMOKE_EXCLUDED = {
+    "arch22": {28, 30, 67, 106, 108, 145, 165, 184, 186, 191},
+    "arch35": {6, 18, 30, 42, 54, 66, 78, 90},
+}
+# IDs and provenance can differ between two designs with the same operator parameters.
+_DESIGN_METADATA = {
+    "name", "case_id", "seed", "design_id", "design_routes", "platform_focus",
+    "tags", "soc", "route",
+}
+_SMOKE_AXES = ("dtype", "state_v_first", "beta_dtype", "use_gate_in_kernel",
+               "use_qk_l2norm_in_kernel", "gate_mode", "allow_neg_eigval", "state_dtype")
+
+
+def _arch22_smoke_profiles(base):
+    flags = ("use_qk_l2norm_in_kernel", "use_gate_in_kernel",
+             "use_beta_sigmoid_in_kernel", "allow_neg_eigval")
+    combinations = [v for v in itertools.product((False, True), repeat=4) if not v[3] or v[2]]
+    profiles = deepcopy(base[:200])
+    for i, spec in enumerate(profiles):
+        spec.update(arch22=True, design_id=f"RGDR-A{i+1:03}", name=f"arch22_{i:03}",
+                    platform_focus="ascend910b,ascend910_93", gate_mode="g",
+                    beta_dtype="fp32" if i // 2 % 2 else "bf16",
+                    g_dtype="bf16" if i // 4 % 2 else "fp32",
+                    state_dtype="fp32" if i % 2 else "bf16")
+        spec["HK"] = max(spec["HK"], spec["HV"] // 16)
+        spec.update(zip(flags, combinations[i // 8 % len(combinations)]))
+        if i % 17 == 0 and not spec["use_gate_in_kernel"]:
+            spec["gate_mode"] = "none"
+        if i >= 192:
+            lengths = ([9], [16], [17], [9, 0, 17])[(i - 192) % 4]
+            tokens = spec.get("prefix_tokens", 0) + sum(lengths)
+            spec.update(seq_lengths=lengths, B=len(lengths), T=tokens,
+                        block_num=tokens, state_indices=list(range(tokens)))
+            spec.pop("accepted_tokens", None)
+    return profiles
+
+
+def _smoke_parameters(spec):
+    return json.dumps({k: v for k, v in spec.items() if k not in _DESIGN_METADATA},
+                      sort_keys=True)
+
+
+def _smoke_cases(arch):
+    base = build_specs()
+    arch22 = _arch22_smoke_profiles(base)
+    seen = {_smoke_parameters(spec) for spec in base + arch22}
+    buckets = {}
+    for scale in _SMOKE_SCALES:
+        for design in arch22 if arch == "arch22" else base:
+            spec = dict(design, scale=scale)
+            key = _smoke_parameters(spec)
+            if key in seen:
+                continue
+            seen.add(key)
+            axes = tuple(spec.get(k) for k in _SMOKE_AXES)
+            buckets.setdefault(axes, []).append(spec)
+
+    # Stable ascending tensor size within each mode, round robin across modes.
+    for bucket in buckets.values():
+        bucket.sort(key=lambda s: s["B"] * s["T"] * s["HV"] * max(128, s["K"]))
+    rounds = itertools.zip_longest(*buckets.values())
+    selected = itertools.islice((s for group in rounds for s in group if s is not None), 200)
+    platform = {"arch22": "A2", "arch35": "A5"}[arch]
+    rows = []
+    for case_id, spec in enumerate(selected):
+        if case_id in _SMOKE_EXCLUDED[arch]:
+            continue
+        row = _case_payload(spec["case_id"], spec)
+        row.update(id=case_id, name=f"recurrent_coherent_{platform}_{case_id:03}",
+                   api_type="fla_smoke", standard=STANDARD)
+        rows.append(row)
+    return rows
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Materialize the recurrent_gated_delta_rule ATK matrix."
@@ -662,11 +740,26 @@ def main() -> None:
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path(__file__).with_name(f"atk_{OP_NAME}.json"),
     )
     parser.add_argument("--summary", action="store_true")
     parser.add_argument("--tiling-key-only", action="store_true")
+    parser.add_argument("--smoke-arch", choices=("arch22", "arch35"),
+                        help="Generate the grouped CI case manifest.")
     args = parser.parse_args()
+    if args.smoke_arch and args.output is None:
+        parser.error("--smoke-arch requires --output")
+    output = args.output or Path(__file__).with_name(f"atk_{OP_NAME}.json")
+
+    if args.smoke_arch:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+        from smoke_manifest import make_group, write_manifest
+
+        platform = {"arch22": "A2", "arch35": "A5"}[args.smoke_arch]
+        rows = _smoke_cases(args.smoke_arch)
+        group = make_group(f"{OP_NAME}-{platform}-generated",
+                           f"executor_{OP_NAME}.py", "fp32", rows)
+        write_manifest(output, [group])
+        return
 
     specs = build_specs()
     if args.tiling_key_only:
@@ -674,7 +767,7 @@ def main() -> None:
     payloads = [
         _case_payload(int(spec["case_id"]), spec) for spec in specs
     ]
-    args.output.write_text(
+    output.write_text(
         json.dumps(payloads, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )

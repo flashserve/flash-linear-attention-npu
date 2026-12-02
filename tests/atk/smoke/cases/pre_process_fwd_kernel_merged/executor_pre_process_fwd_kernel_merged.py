@@ -62,38 +62,10 @@ from atk.tasks.api_execute.base_api import BaseApi
 from _ascendc_common_executor import (
     _calc_dtype,
     _case_spec,
+    _finite_tuple,
     _marker_device,
     _orig_dtype,
 )
-
-
-# 本算子**不**从公共模块 `_ascendc_common_executor` 取 `_finite_tuple`，而是就地定义。
-# 原因：交付仓那份公共实现还没有 `golden` 形参，而本 executor 走 `cv_fused_double_benchmark`
-# （CPU 双标杆）时，CPU 参照节点会在 golden 角色下被调用并返回 **fp64** 真值，ATK 的基准张量
-# 只接受 fp32/complex64，必须先降位；否则直接
-# `TypeError: _finite_tuple() got an unexpected keyword argument 'golden'`。
-# 仓内 `solve_tri/executor_solve_tri.py` 也是同样的做法（就地定义，不动公共文件）。
-def _finite_tuple(outputs, *, golden: bool = False) -> tuple:
-    """过滤 None 输出，规范 golden dtype，并在 ATK 读取前检查浮点输出是否有限。
-
-    `golden=True` 表示"这个节点的输出要当 ATK 的比对基准"：基准只支持 fp32/complex64，
-    所以 fp64/complex128 的标杆输出先降位再回给 ATK，避免 ATK 侧 dtype 不匹配。
-    """
-    if isinstance(outputs, torch.Tensor):
-        outputs = (outputs,)
-    visible = []
-    for output in outputs:
-        if output is None or not isinstance(output, torch.Tensor):
-            continue
-        check = output.detach()
-        if check.is_floating_point() and not torch.isfinite(check.float()).all().item():
-            raise RuntimeError("输出包含 NaN 或 Inf")
-        if golden and output.dtype == torch.float64:
-            output = output.to(torch.float32)
-        elif golden and output.dtype == torch.complex128:
-            output = output.to(torch.complex64)
-        visible.append(output)
-    return tuple(visible)
 
 
 OP_NAME = "pre_process_fwd_kernel_merged"
@@ -482,4 +454,4 @@ class FunctionApi(BaseApi):
                 f"device={self.device!r}, "
                 f"benchmark={self.is_benchmark_task}"
             )
-        return _finite_tuple(outputs, golden=(self.device != "npu"))
+        return _finite_tuple(outputs)

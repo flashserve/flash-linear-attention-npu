@@ -282,9 +282,7 @@ class StateApi(BaseApi):
             outputs = chunk_gated_delta_rule_fwd_h(
                 k.to(device), w.to(device), u.to(device), chunk_indices=indices, **kwargs
             )
-        visible = tuple(
-            t.float() if t.dtype == torch.float64 else t for t in outputs if t is not None
-        )
+        visible = tuple(t for t in outputs if t is not None)
         if len(visible) != 2 + int(spec["output_final_state"]) or not all(
             torch.isfinite(t).all() for t in visible
         ):

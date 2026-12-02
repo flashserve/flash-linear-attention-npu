@@ -319,9 +319,8 @@ def recurrent_gated_delta_rule_reference(
     value/state dtypes when returned. ``round_state_each_token`` models the
     A5 BF16 State recurrence: compute the current output before rounding,
     then round the updated State to BF16 and promote it back to ``calc_dtype``
-    for the next token. This applies to both bench and golden; their arithmetic
-    still uses FP32 and FP64 respectively. FP32 State is unaffected. The default
-    keeps continuous recurrence for A2/A3 and existing direct callers.
+    for the next token on the ordinary reference path. The FP64 golden keeps
+    continuous state and supplies FP64 value/state tensors for output storage.
     The default calculation dtype is FP64 for FP64 query inputs, otherwise FP32.
     """
     lengths, state_indices, accepted_tokens = _validate_inputs(

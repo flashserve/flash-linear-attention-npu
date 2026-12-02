@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import sys
 from pathlib import Path
 
 try:
@@ -379,8 +380,23 @@ def write_matrices(output_dir: Path) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, default=HERE)
+    parser.add_argument("--smoke-arch", choices=("arch22", "arch35"))
+    parser.add_argument("--output", type=Path, help="Destination of the generated smoke manifest")
     parser.add_argument("--summary", action="store_true")
     args = parser.parse_args()
+    if bool(args.smoke_arch) != bool(args.output):
+        parser.error("--smoke-arch and --output must be used together")
+    if args.smoke_arch:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from smoke_manifest import make_group, write_manifest
+
+        platform = {"arch22": "A2", "arch35": "A5"}[args.smoke_arch]
+        rows = _payloads(build_accuracy_specs())
+        group = make_group(f"{OP_NAME}-{platform}-upstream", f"executor_{OP_NAME}.py", "native", rows)
+        write_manifest(args.output, [group])
+        if args.summary:
+            print(f"{args.smoke_arch}: {len(rows)} smoke cases")
+        return
     counts = write_matrices(args.output_dir)
     if args.summary:
         combos = {}

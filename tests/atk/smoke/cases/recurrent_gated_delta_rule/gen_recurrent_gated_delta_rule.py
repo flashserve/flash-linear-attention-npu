@@ -14,6 +14,8 @@ import argparse
 import json
 import math
 import random
+import subprocess
+import sys
 from copy import deepcopy
 from pathlib import Path
 
@@ -869,16 +871,27 @@ def main() -> None:
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path(__file__).with_name(f"atk_{OP_NAME}.json"),
     )
     parser.add_argument("--summary", action="store_true")
+    parser.add_argument("--smoke-arch", choices=("arch22", "arch35"),
+                        help="Generate the CI groups for the selected architecture.")
     args = parser.parse_args()
+    if args.smoke_arch and args.output is None:
+        parser.error("--smoke-arch requires --output")
+    output = args.output or Path(__file__).with_name(f"atk_{OP_NAME}.json")
+    if args.smoke_arch:
+        # Both upstream variants register the same ATK plugin name. Run the marker-input
+        # generator in its own interpreter so both standalone CLI and ATK installs work.
+        script = Path(__file__).with_name("arch35") / Path(__file__).name
+        subprocess.run([sys.executable, str(script), "--smoke-arch", args.smoke_arch,
+                        "--output", str(output)], check=True)
+        return
 
     specs = build_specs()
     payloads = [
         _case_payload(case_id, spec) for case_id, spec in enumerate(specs)
     ]
-    args.output.write_text(
+    output.write_text(
         json.dumps(payloads, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )

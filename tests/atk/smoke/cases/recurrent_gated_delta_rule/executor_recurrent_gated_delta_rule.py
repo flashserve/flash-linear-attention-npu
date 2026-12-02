@@ -379,6 +379,11 @@ def run_cpu(spec: dict[str, Any], high_precision: bool = False):
         # avoids severe nested-parallelism overhead for the per-head reference.
         torch.set_num_threads(1)
         inputs = build_inputs(spec, torch.device("cpu"))
+        if high_precision:
+            # The reference stores its outputs at the value and state dtypes.
+            # Widen after input quantization, including the state used on repeat calls.
+            inputs["value"] = inputs["value"].double()
+            inputs["state"] = inputs["state"].double()
         outputs = None
         repeat_calls = int(spec.get("repeat_calls", 1))
         for call_index in range(repeat_calls):
@@ -401,7 +406,7 @@ def run_cpu(spec: dict[str, Any], high_precision: bool = False):
                 use_beta_sigmoid_in_kernel=inputs["use_beta_sigmoid_in_kernel"],
                 allow_neg_eigval=inputs["allow_neg_eigval"],
                 calc_dtype=torch.float64 if high_precision else torch.float32,
-                round_state_each_token=not bool(spec.get("arch22", False)),
+                round_state_each_token=not high_precision and not spec.get("arch22", False),
             )
             if call_index + 1 < repeat_calls:
                 inputs["state"].copy_(outputs[1])
@@ -469,7 +474,7 @@ class FunctionApi(BaseApi):
                 f"{OP_NAME} requires an NPU DUT node and a CPU reference node, "
                 f"got {self.device!r}."
             )
-        return _finite_tuple(outputs, golden=self.device == "cpu")
+        return _finite_tuple(outputs)
 
     def export_custom_data(self, input_data: InputDataset):
         spec = _case_spec(input_data, OP_NAME)

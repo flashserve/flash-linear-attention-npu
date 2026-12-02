@@ -1,13 +1,30 @@
-# 第二批 GDN 和 CP 冒烟用例生成器
+# 第二批 GDN 和 CP 冒烟用例
 
-8 个算子的 `gen_*.py` 和同名 YAML 取自 [FLA_ATK 固定版本 72d37203](https://gitcode.com/chen-linxin4/work_tool/tree/72d372032214b8866cd6073431b0d478e7744ba5/FLA_ATK)。每个算子目录保存上游同名目录的生成器。`recurrent_gated_delta_rule/arch35/` 还保存了上游 `rgdn_A5/` 的专用版本。
+算子目录内的 `gen_<算子>.py` 支持按架构重建 CI 执行的完整清单。生成器源自 [FLA_ATK 的固定提交 72d37203](https://gitcode.com/chen-linxin4/work_tool/tree/72d372032214b8866cd6073431b0d478e7744ba5/FLA_ATK)，并保留了这批用例的历史参数组合、筛选规则、分组、ID 和随机种子。CI 直接消费已提交的 `arch22/cases.json` 或 `arch35/cases.json`。
 
-生成器产出候选用例。CI 直接执行 `arch22/cases.json` 或 `arch35/cases.json` 中经过真机筛选的用例。更新冒烟清单时，需要单独核对候选用例的输入、seed 和精度结果。
+在仓库根目录用 Python 运行以下命令，可以重建 `recurrent_gated_delta_rule` 的 arch35 清单，并逐字节与仓库版本核对。
 
-| 算子 | 在算子目录副本中生成候选用例 |
-| --- | --- |
-| `chunk_gated_delta_rule_bwd`、`chunk_gated_delta_rule_bwd_finalize`、`chunk_gdn_bwd_intra` | 在安装 ATK 的环境中设置 `op` 为算子名，执行 `atk case -f "${op}.yaml" -p "gen_${op}.py"`。插件会读取同目录的上游输入 `atk_<算子>.json`。 |
-| `merge_fwd_bwd_kernel` | `python gen_merge_fwd_bwd_kernel.py --summary`。需要 PyTorch 和目录内的 `scripts/merge_fwd_bwd_kernel_cpu.py`。 |
-| `chunk_gated_delta_rule_fwd_h`、`pre_process_bwd_kernel_merged`、`pre_process_fwd_kernel_merged`、`recurrent_gated_delta_rule` | 执行 `python gen_<算子>.py --summary`。要使用 recurrent 的 arch35 专用版，在 `arch35/` 执行同名脚本。 |
+```bash
+op=recurrent_gated_delta_rule
+arch=arch35
+dir="tests/atk/smoke/cases/$op"
+dest=$(mktemp)
+python "$dir/gen_$op.py" --smoke-arch "$arch" --output "$dest"
+cmp "$dir/$arch/cases.json" "$dest"
+```
 
-`chunk_gated_delta_rule_fwd_h`、`pre_process_fwd_kernel_merged` 和 `recurrent_gated_delta_rule` 的现行冒烟清单含历史扩展或筛选。运行上游生成器后，输出条数和用例 ID 可以与这些清单不同。
+| 算子 | arch22 | arch35 |
+| --- | ---: | ---: |
+| `chunk_gated_delta_rule_bwd` | — | 128 |
+| `chunk_gated_delta_rule_bwd_finalize` | — | 64 |
+| `chunk_gated_delta_rule_fwd_h` | — | 506 |
+| `chunk_gdn_bwd_intra` | — | 128 |
+| `merge_fwd_bwd_kernel` | 84 | 84 |
+| `pre_process_bwd_kernel_merged` | 200 | 200 |
+| `pre_process_fwd_kernel_merged` | 206 | 206 |
+| `recurrent_gated_delta_rule` | 190 | 192 |
+| **合计** | **680** | **1,508** |
+
+每组设置 `require_fp64_golden: true`。ATK 比较 NPU 实测结果、CPU 普通精度对照及 CPU FP64 真值，冒烟执行器在输出转换前检查高精度分支所有浮点张量的 dtype。完整 GDN 反向标杆重用第一批的 `chunk_fwd_h/fwd_h_cpu.py` 和 `chunk_gated_delta_rule_bwd_dhu/scripts/cpu_reference.py`。
+
+`--smoke-arch` 选择上述历史冒烟清单。各算子原有的候选用例生成入口和对应 YAML 仍可用于扩展设计空间。

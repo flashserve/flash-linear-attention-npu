@@ -3,5 +3,6 @@
   "platforms": {
     "A2": true,
     "A5": true
-  }
+  },
+  "cache_reference_dirs": []
 }

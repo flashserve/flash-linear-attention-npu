@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 try:
@@ -562,9 +563,61 @@ if GENERATOR_REGISTRY is not None:
             return case_config
 
 
+def _smoke_case(case_id, source_id, hk, hv, gate, gate_dtype, boundaries, standard):
+    from smoke_manifest import atk_case, atk_input
+
+    seed = 20261123 + source_id
+    spec = dict(B=1, HK=hk, HV=hv, T=boundaries[-1], K=128, V=128,
+                case_id=source_id, chunk_size=64, cu_seqlens=list(boundaries),
+                dtype="bf16", gate=gate, gate_dtype=gate_dtype, group="精度",
+                name=f"{OP_NAME}_guard_{source_id:04d}", note="guard200", op=OP_NAME,
+                route="ascendc", seed=seed, soc="ascend950")
+    _assert_contract(spec)
+    inputs = [
+        atk_input("low_precision_marker", "bf16", [0, 0], marker=True),
+        atk_input("fp32_marker", "fp32", [0, 0], marker=True),
+        atk_input("case_spec", "string", json.dumps(spec, ensure_ascii=False, sort_keys=True,
+                                                   separators=(",", ":"))),
+        atk_input("cu_seqlens", "string", ",".join(map(str, boundaries))),
+    ]
+    for field in ("seed", "dtype", "B", "HK", "HV", "T", "K", "V", "chunk_size",
+                  "gate", "gate_dtype", "soc", "route"):
+        value = spec[field]
+        inputs.append(atk_input(field, "string" if isinstance(value, str) else "int", value))
+    return atk_case(case_id, OP_NAME, seed, inputs, standard,
+                    aclnn_name="PreProcessFwdKernelMerged", save_name=OP_NAME)
+
+
+def _emit_smoke(arch, output):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from smoke_manifest import make_group, write_manifest
+    from smoke_profiles import SHORT_PROFILES
+
+    platform = {"arch22": "A2", "arch35": "A5"}[arch]
+    short_standard = {**DOUBLE_BENCHMARK_STANDARD, "mem": 1.1}
+    short = [_smoke_case(i, 111 + i, hk, hv, gate, dtype, offsets, short_standard)
+             for i, hk, hv, gate, dtype, offsets in SHORT_PROFILES]
+    gaps = []
+    for tokens in (32767, 32768, 32769):
+        for gate in ("g", "gk"):
+            i = len(gaps)
+            row = _smoke_case(i, 10076 + i, 1, 1, gate, "fp32",
+                              (0, tokens - 65, tokens), DOUBLE_BENCHMARK_STANDARD)
+            # The long-sequence cases were exported without optional xrun metadata.
+            for field in ("uuid", "xrun_cs_name", "xrun_data"):
+                del row[field]
+            gaps.append(row)
+    ref = f"executor_{OP_NAME}.py"
+    write_manifest(output, [
+        make_group(f"{OP_NAME}-{platform}-prior-200", ref, "fp32", short),
+        make_group(f"{OP_NAME}-{platform}-prior-gaps", ref, "fp32", gaps),
+    ])
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=f"Materialize the frozen {OP_NAME} ATK matrix.")
-    parser.add_argument("--output", type=Path, default=Path(__file__).with_name(f"atk_{OP_NAME}.json"))
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--smoke-arch", choices=("arch22", "arch35"))
     parser.add_argument("--perf", type=Path, default=Path(__file__).with_name(f"atk_{OP_NAME}_perf.json"))
     parser.add_argument("--mss", type=Path, default=Path(__file__).with_name(f"atk_{OP_NAME}_mss.json"))
     parser.add_argument(
@@ -582,6 +635,13 @@ def main() -> None:
         help="自检：校验冻结矩阵 + 前 N 条泛化用例是否满足算子契约（0 只校验冻结矩阵）",
     )
     args = parser.parse_args()
+    if args.smoke_arch:
+        if args.output is None or args.standard != DEFAULT_STANDARD:
+            parser.error("--smoke-arch requires --output and the CPU double-benchmark standard")
+        _emit_smoke(args.smoke_arch, args.output)
+        return
+    if args.output is None:
+        args.output = Path(__file__).with_name(f"atk_{OP_NAME}.json")
 
     acc = accuracy_profiles()
     perf = perf_profiles()

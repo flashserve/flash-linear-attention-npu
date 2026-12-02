@@ -137,9 +137,7 @@ def _call_reference(tensors: dict, cu_seqlens, scale: float, chunk_size: int, hi
         scale=scale, chunk_size=chunk_size, bos=bos, eos=eos,
         mode="fp64" if high_precision else "contract",
     )
-    # 三路角色都按输出精度 FP32 比较：真值在 FP64 上算完再降到 FP32（~6e-8 相对误差，
-    # 远小于模型 dtype 链的 ~1e-2），保证三路 dtype 一致。
-    return (dhm.float(),)
+    return (dhm if high_precision else dhm.float(),)
 
 
 def run_cpu(values: dict, high_precision: bool):

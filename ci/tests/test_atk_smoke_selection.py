@@ -3,6 +3,9 @@
 import json
 import runpy
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
 
@@ -11,6 +14,37 @@ SMOKE = REPO / "tests/atk/smoke"
 
 
 class AtkSmokeSelectionTests(unittest.TestCase):
+    def test_second_batch_generators_reproduce_committed_smoke_cases(self):
+        operators = (
+            "chunk_gated_delta_rule_bwd", "chunk_gated_delta_rule_bwd_finalize",
+            "chunk_gated_delta_rule_fwd_h", "chunk_gdn_bwd_intra", "merge_fwd_bwd_kernel",
+            "pre_process_bwd_kernel_merged", "pre_process_fwd_kernel_merged", "recurrent_gated_delta_rule",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            generated = Path(directory) / "cases.json"
+            for op in operators:
+                folder = SMOKE / "cases" / op
+                arches = ("arch35",) if op.startswith("chunk_") else ("arch22", "arch35")
+                for arch in arches:
+                    manifest = folder / arch / "cases.json"
+                    with self.subTest(op=op, arch=arch):
+                        generated.unlink(missing_ok=True)
+                        subprocess.run(
+                            [sys.executable, str(folder / f"gen_{op}.py"), "--smoke-arch", arch,
+                             "--output", str(generated)],
+                            cwd=directory, check=True,
+                        )
+                        expected = json.loads(manifest.read_bytes())
+                        actual = json.loads(generated.read_bytes())
+                        self.assertEqual(len(actual), len(expected))
+                        for group, original in zip(actual, expected, strict=True):
+                            cases, originals = group.pop("cases"), original.pop("cases")
+                            self.assertEqual(group, original)
+                            self.assertTrue(group["require_fp64_golden"])
+                            self.assertEqual(len(cases), group["count"])
+                            for case, old in zip(cases, originals, strict=True):
+                                self.assertEqual(case, old, f"{group['group']}: case {old['id']}")
+
     def test_registered_roots_are_independent_operator_directories(self):
         for path in sorted((SMOKE / "cases").glob("*/suite.json")):
             op = path.parent.name

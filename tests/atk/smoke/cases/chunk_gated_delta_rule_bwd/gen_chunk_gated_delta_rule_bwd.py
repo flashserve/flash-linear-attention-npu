@@ -1,23 +1,30 @@
-"""Register the frozen chunk_gated_delta_rule_bwd accuracy cases with ATK."""
+"""Generate the chunk_gated_delta_rule_bwd boundary cases for smoke CI and ATK."""
 
-import json
+import sys
 from pathlib import Path
 
-from atk.case_generator.generator.base_generator import CaseGenerator
-from atk.case_generator.generator.generate_types import GENERATOR_REGISTRY
-from atk.configs.case_config import CaseConfig
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from gdn_smoke_cases import accuracy_cases, main
+
+OP = "chunk_gated_delta_rule_bwd"
 
 
-@GENERATOR_REGISTRY.register("generator_chunk_gated_delta_rule_bwd")
-class Generator(CaseGenerator):
-    def __init__(self, config):
-        super().__init__(config)
-        case_file = Path(__file__).with_name("atk_chunk_gated_delta_rule_bwd.json")
-        self.cases = json.loads(case_file.read_text(encoding="utf-8"))
-        self.length = len(self.cases)
-        self.index = 0
+if __name__ == "__main__":
+    main(OP)
+else:
+    from atk.case_generator.generator.base_generator import CaseGenerator
+    from atk.case_generator.generator.generate_types import GENERATOR_REGISTRY
+    from atk.configs.case_config import CaseConfig
 
-    def generate(self):
-        case = CaseConfig(**self.cases[self.index])
-        self.index += 1
-        return case
+    @GENERATOR_REGISTRY.register("generator_chunk_gated_delta_rule_bwd")
+    class Generator(CaseGenerator):
+        def __init__(self, config):
+            super().__init__(config)
+            self.cases = accuracy_cases(OP)
+            self.length = len(self.cases)
+            self.index = 0
+
+        def generate(self):
+            case = CaseConfig(**self.cases[self.index])
+            self.index += 1
+            return case

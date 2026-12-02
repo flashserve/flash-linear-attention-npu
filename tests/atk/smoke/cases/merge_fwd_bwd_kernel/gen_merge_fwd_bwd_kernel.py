@@ -12,8 +12,8 @@ TilingKey（BF16=10，FP32=30）覆盖 N=1、单步 GEMM、ping-pong、多 head 
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
+import sys
 from pathlib import Path
 
 try:
@@ -45,16 +45,9 @@ STANDARD = {
     "perf": "not_key",
 }
 
-_CPU_PY = Path(__file__).resolve().parent / "scripts" / "merge_fwd_bwd_kernel_cpu.py"
-
-
-def _cpu():
-    spec = importlib.util.spec_from_file_location("merge_fwd_bwd_kernel_cpu", _CPU_PY)
-    if spec is None or spec.loader is None:
-        raise FileNotFoundError(_CPU_PY)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+# ATK can load a plugin by file path from a different working directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent / "scripts"))
+from merge_fwd_bwd_kernel_spec import assert_legal, tiling_key
 
 
 def _p(name, dtype, world, heads, n_ranks, rank, forward, state_v_first, noncontig=False, note=""):
@@ -133,7 +126,6 @@ def mss_profiles() -> list[dict]:
 
 
 def _spec(profile: dict, case_id: int, seed: int, logical_id: int) -> dict:
-    cpu = _cpu()
     spec = dict(profile)
     spec.update(
         {
@@ -145,8 +137,8 @@ def _spec(profile: dict, case_id: int, seed: int, logical_id: int) -> dict:
             "soc": SOC,
         }
     )
-    spec["tiling_key"] = cpu.tiling_key(spec["dtype"])
-    cpu.assert_legal(spec)
+    spec["tiling_key"] = tiling_key(spec["dtype"])
+    assert_legal(spec)
     return spec
 
 
@@ -211,16 +203,15 @@ def _write_json(path: Path, payloads: list) -> None:
 
 
 def _check_coverage(accuracy: list[dict], perf: list[dict], mss: list[dict]) -> None:
-    cpu = _cpu()
     for group in (accuracy, perf, mss):
         for profile in group:
-            cpu.assert_legal(profile)
+            assert_legal(profile)
     names = [item["name"] for item in accuracy]
     if len(names) != len(set(names)):
         raise RuntimeError("accuracy profile names are not unique")
-    if {cpu.tiling_key(item["dtype"]) for item in accuracy} != {10, 30}:
+    if {tiling_key(item["dtype"]) for item in accuracy} != {10, 30}:
         raise RuntimeError("accuracy cases miss a tiling key")
-    if {cpu.tiling_key(item["dtype"]) for item in mss} != {10, 30}:
+    if {tiling_key(item["dtype"]) for item in mss} != {10, 30}:
         raise RuntimeError("mss cases miss a tiling key")
     n_values = {item["pre_or_post_num_ranks"] for item in accuracy}
     if not ({1, 2} <= n_values and any(n >= 3 for n in n_values)):
@@ -249,18 +240,23 @@ def _check_coverage(accuracy: list[dict], perf: list[dict], mss: list[dict]) -> 
         raise RuntimeError("missing unit-world case")
 
 
+def accuracy_cases(profiles):
+    return [
+        _case_payload(i, profile, seed, logical_id)
+        for i, (profile, seed, logical_id) in enumerate(expand_seeds(profiles))
+    ]
+
+
 def emit(root: Path | None = None) -> None:
     root = Path(__file__).resolve().parent if root is None else Path(root)
     accuracy = accuracy_profiles()
     perf = perf_profiles()
     mss = mss_profiles()
     _check_coverage(accuracy, perf, mss)
-    _cpu().self_check()
-    expanded = expand_seeds(accuracy)
-    _write_json(
-        root / f"atk_{OP_NAME}.json",
-        [_case_payload(i, profile, seed, logical_id) for i, (profile, seed, logical_id) in enumerate(expanded)],
-    )
+    from merge_fwd_bwd_kernel_cpu import self_check
+
+    self_check()
+    _write_json(root / f"atk_{OP_NAME}.json", accuracy_cases(accuracy))
     _write_json(
         root / f"atk_{OP_NAME}_perf.json",
         [_case_payload(i, profile, SEED0 + i, i) for i, profile in enumerate(perf)],
@@ -274,7 +270,7 @@ def emit(root: Path | None = None) -> None:
 def _summary() -> str:
     accuracy = accuracy_profiles()
     mss = mss_profiles()
-    keys = sorted({_cpu().tiling_key(item["dtype"]) for item in mss})
+    keys = sorted({tiling_key(item["dtype"]) for item in mss})
     return (
         f"logical={len(accuracy)} accuracy={len(accuracy) * SEEDS_PER_CASE} "
         f"perf={len(perf_profiles())} mss={len(mss)} tiling_keys={keys}"
@@ -309,8 +305,21 @@ if GENERATOR_REGISTRY is not None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=f"Materialize frozen {OP_NAME} ATK cases.")
     parser.add_argument("--summary", action="store_true")
+    parser.add_argument("--smoke-arch", choices=("arch22", "arch35"))
+    parser.add_argument("--output", type=Path, help="Destination of the generated smoke manifest")
     args = parser.parse_args()
-    emit()
+    if bool(args.smoke_arch) != bool(args.output):
+        parser.error("--smoke-arch and --output must be used together")
+    if args.smoke_arch:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from smoke_manifest import make_group, write_manifest
+
+        platform = {"arch22": "A2", "arch35": "A5"}[args.smoke_arch]
+        rows = accuracy_cases(accuracy_profiles())
+        group = make_group(f"{OP_NAME}-{platform}-upstream", f"executor_{OP_NAME}.py", "native", rows)
+        write_manifest(args.output, [group])
+    else:
+        emit()
     if args.summary:
         print(_summary())
 

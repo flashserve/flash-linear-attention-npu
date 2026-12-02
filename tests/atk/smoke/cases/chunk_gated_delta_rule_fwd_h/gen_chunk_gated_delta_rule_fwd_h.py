@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import sys
 from pathlib import Path
 
 try:
@@ -232,14 +233,26 @@ if GENERATOR_REGISTRY is not None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Materialize the frozen chunk_gated_delta_rule_fwd_h ATK matrix.")
-    parser.add_argument("--output", type=Path, default=Path(__file__).with_name(f"atk_{OP_NAME}.json"))
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--mss", type=Path, default=Path(__file__).with_name(f"atk_{OP_NAME}_mss.json"))
     parser.add_argument("--summary", action="store_true")
+    parser.add_argument("--smoke-arch", choices=("arch35",),
+                        help="Generate the arch35 CI groups for this operator.")
     args = parser.parse_args()
+    if args.smoke_arch and args.output is None:
+        parser.error("--smoke-arch requires --output")
+    output = args.output or Path(__file__).with_name(f"atk_{OP_NAME}.json")
+    if args.smoke_arch:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from smoke_manifest import write_manifest
+        from smoke_profiles import build_smoke_groups
+
+        write_manifest(output, build_smoke_groups(MSS_STANDARD))
+        return
 
     profiles = build_profiles()
     mss_profiles = build_mss()
-    n_varlen = _emit(profiles, STANDARD, args.output, args.mss, mss_profiles)
+    n_varlen = _emit(profiles, STANDARD, output, args.mss, mss_profiles)
     if args.summary:
         covered = {(s["dtype"], s["V"]) for s in profiles}
         vox = sorted({(s["dtype"], s["V"]) for s in profiles if s.get("cu_seqlens")})
