@@ -82,16 +82,140 @@ dq/dk/dv 的 head-major 布局以及 db/dg 的 token-major→head-major 恢复�
 
 ## 4. 仅为 fused route 做出的修改
 
-| 修改点 | 具体内容 | 原因 |
-|---|---|---|
-| 算子和注册名 | `chunk_kda_bwd_A2` → `chunk_kda_bwd_fused` | 匹配独立 ATK 目录和 case `api_type` |
-| chunk 长度 | 64 → 32，覆盖 sequences、build_inputs、recompute、cpu_reference、cpu_benchmark 和 chunk metadata | chunk32 fused route |
-| Aqk/Akk 尾维 | 64 → 32 | chunk32 矩阵形状 |
-| DUT 的 W | `result["w"] = None` | fused L0 不读取 W |
-| DUT 的 qg | `BF16(FP32(BF16(qg)) × scale)` | 匹配 forward Prepare 的 qgScaled 契约 |
-| benchmark 的 termQ | 先形成 BF16 qgScaled，再算 `qgScaled.T@dO`，不再额外乘 scale | 与 DUT 的 qgScaled 输入一致 |
-| frozen profile | 仅 H4/T256 和 H4/T8192，dense BNSD saved-cache、plain beta、无 L2、lower_bound=-5 | 当前 PR 明确支持范围 |
-| profile 校验 | 不再读取通用 `chunk_kda_bwd_10000.json`，只接受 generator 中的两个完整 spec | 防止误跑不支持场景 |
+以下 diff 均以 `work_tool/FLA_ATK/chunk_kda_bwd` 为基线。
+
+### 4.1 算子、executor 和 generator 名称
+
+```diff
+-OP_NAME = "chunk_kda_bwd_A2"
++OP_NAME = "chunk_kda_bwd_fused"
+
+-@register("executor_chunk_kda_bwd_A2")
++@register("executor_chunk_kda_bwd_fused")
+
+-@GENERATOR_REGISTRY.register("generator_chunk_kda_bwd_A2")
++@GENERATOR_REGISTRY.register("generator_chunk_kda_bwd_fused")
+```
+
+### 4.2 chunk 长度和 Aqk/Akk 尾维
+
+`sequences`、cache 构建、recompute、cpu_reference、cpu_benchmark 和 chunk metadata 只做 64→32 的必要替换：
+
+```diff
+-chunk_begin += (length + 63) // 64
++chunk_begin += (length + 31) // 32
+
+-chunk_count = (int(spec["T"]) + 63) // 64
++chunk_count = (int(spec["T"]) + 31) // 32
+
+ for name in ("Aqk", "Akk"):
+-    x[name] = torch.zeros((*shape[:-1], 64), dtype=cache_dtype)
++    x[name] = torch.zeros((*shape[:-1], 32), dtype=cache_dtype)
+
+-for chunk, start in enumerate(range(token_begin, token_end, 64), chunk_begin):
+-    end = min(start + 64, token_end)
++for chunk, start in enumerate(range(token_begin, token_end, 32), chunk_begin):
++    end = min(start + 32, token_end)
+```
+
+`cpu_reference` 的逆 chunk 遍历和 `cpu_benchmark` 的 Dhu 遍历同步修改：
+
+```diff
+-spans = list(enumerate(range(token_begin, token_end, 64), chunk_begin))
++spans = list(enumerate(range(token_begin, token_end, 32), chunk_begin))
+
+-stop = min(start + 64, end)
++stop = min(start + 32, end)
+```
+
+### 4.3 DUT 输入改为 qgScaled 并删除 W
+
+这段只改传给设备的字典，不修改 CPU golden 使用的原始 `cpu_inputs`：
+
+```diff
+ result[name] = value.contiguous().to(device)
+
++# chunk32 fused V2 consumes qgScaled and does not read W. Keep the CPU
++# golden on the original unscaled-qg/W formulas so the DUT is independently checked.
++if spec["disable_recompute"]:
++    result["w"] = None
++    result["qg"] = (result["qg"].float() * float(spec["scale"])).bfloat16().contiguous()
++
+ cu_seqlens = None
+```
+
+因此：
+
+- DUT 收到 `w=None`；
+- DUT 收到 `BF16(FP32(BF16(qg))×scale)`；
+- golden 仍使用未缩放 qg 和 W 的旧 WY 公式。
+
+### 4.4 benchmark 的 termQ 改为 qgScaled
+
+```diff
+-termq = bf(x["qg"][ix].float().T @ do)
++qg_scaled = bf(x["qg"][ix].float() * spec["scale"])
++termq = bf(qg_scaled.T @ do)
+ termw = bf(x["w"][ix].float().T @ ds)
+ decay = (x["gk"][batch,head,stop-1].float()*math.log(2)).exp()
+-state = state*decay[:,None] + (termq*spec["scale"] - termw)
++state = state*decay[:,None] + termq - termw
+```
+
+这保留了 worktool 的 BF16 stage，只把 qgScaled 的生成位置和 scale 作用位置改成与 DUT 一致。
+
+### 4.5 frozen case 校验和 case 生成
+
+executor 不再读取通用 case 集合，只接受本 generator 的两个完整 spec：
+
+```diff
+-profiles = case_profiles(
+-    self.task_result,
+-    Path(__file__).with_name("chunk_kda_bwd_10000.json"),
+-    ACCURACY_PROFILES,
+-)
+-spec = _case_spec(input_data, profiles)
++spec = _case_spec(input_data)
+
+ case_id = int(spec["case_id"])
+-if not 0 <= case_id < len(profiles) or profiles[case_id] != spec:
+-    raise ValueError(f"case_spec does not match frozen {spec['package']} profile")
++if not 0 <= case_id < len(ACCURACY_PROFILES) or ACCURACY_PROFILES[case_id] != spec:
++    raise ValueError(f"case_spec does not match frozen chunk32 fused profile {case_id}")
+```
+
+generator 的 case 定义固定为：
+
+```python
+for case_id, (tokens, seed) in enumerate(((256, 2026102836), (8192, 2026102837))):
+    spec = _profile(
+        f"chunk_kda_bwd_fused_h4_t{tokens}",
+        soc="ascend950",
+        H=4,
+        T=tokens,
+        chunk_size=32,
+        layout="BNSD",
+        with_l2=False,
+        with_bias=True,
+        beta_mode="plain",
+        beta_dtype="bf16",
+        raw_g_dtype="bf16",
+        a_log_dtype="fp32",
+        disable_recompute=True,
+        implementation="optimized",
+        lower_bound=-5.0,
+        qk_std=0.08,
+        v_std=0.20,
+        do_std=0.20,
+        raw_g_mean=-1.0,
+        raw_g_std=0.35,
+    )
+    spec.update(case_id=case_id, package="accuracy", logical_id=case_id,
+                seed_slot=0, seed=seed)
+    specs.append(spec)
+```
+
+`validate_profiles` 同时检查：case 数为 2、T 为 256/8192、seed 不重复、chunk_size=32、B=1、H=4、dense BNSD saved-cache、plain BF16 beta、无 L2、lower_bound=-5。
 
 没有修改的部分包括：FP64 公式、旧 WY 反向、FP32 benchmark 框架、beta 模式实现、layout/输出处理以及 `round_bfloat16`。
 
