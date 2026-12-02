@@ -36,6 +36,8 @@ static constexpr int64_t CHUNK_FWD_H_K_DIM = 128;
 static constexpr int64_t CHUNK_FWD_H_V_DIM = 128;
 // Amortize CP summaries and global merge phases on sufficiently long scans.
 static constexpr uint32_t CHUNK_FWD_H_CP_MIN_BASE_CHUNKS = 16;
+static constexpr uint32_t CHUNK_FWD_H_CP_MIN_SCAN_CHUNKS = 80;
+static constexpr uint32_t CHUNK_FWD_H_CP_LONG_SCAN_CHUNKS = 128;
 // P1 均衡分区的序列数上限：超此值回退均分（大 N 下各核窗口覆盖上百序列，
 // 长度按大数定律自然平均化，均衡收益趋零；同时封顶 attr 序列化与 host tiling 延迟）
 static constexpr int64_t CHUNK_FWD_H_MAX_SEQ_COUNTS = 65536;
@@ -134,7 +136,7 @@ public:
         tiling.cpSegments = 0;
         // In this underfilled regime the original preload assigns one chain per
         // AIC, so B*HV is its compute-core count, rather than its launch blockDim.
-        if (ctx_.cpEligible && ctx_.cpStateFp32 && !ctx_.hasCuSeqlens &&
+        if (ctx_.cpEligible && ctx_.cpStateFp32 && !ctx_.hasCuSeqlens && batch == 1 &&
             totalHeadTasks <= physicalAicCores / 2 &&
             ctx_.kHeadDim == kHeadDim && ctx_.vHeadDim == vHeadDim &&
             ctx_.chunkSize == chunkSize && ctx_.seqlen % chunkSize == 0 &&
@@ -144,13 +146,17 @@ public:
                 ((static_cast<uint32_t>(ctx_.vNumHead) + 1) / 2);
             const uint32_t totalChunks = static_cast<uint32_t>(
                 ctx_.seqlen / chunkSize);
+            // B=1 measurements favor longer scans above 30% baseline core occupancy.
+            const bool cpShapeEligible = totalChunks >= CHUNK_FWD_H_CP_MIN_SCAN_CHUNKS &&
+                (10 * totalHeadTasks <= 3 * physicalAicCores ||
+                 totalChunks >= CHUNK_FWD_H_CP_LONG_SCAN_CHUNKS);
             uint32_t segments = ctx_.aicCoreNum / pairCores;
             const uint32_t chunkGroups = totalChunks / CHUNK_FWD_H_CP_MIN_BASE_CHUNKS;
             const uint32_t maxSegments = chunkGroups > 0 ? chunkGroups - 1 : 0;
             if (segments > maxSegments) {
                 segments = maxSegments;
             }
-            if (segments >= 3) {
+            if (cpShapeEligible && segments >= 3) {
                 // Each phase scans S-1 segments, with one or two heads per AIC.
                 tiling.cpSegments = segments;
                 const uint32_t maxScanCores = (segments - 1) * chainCount;
