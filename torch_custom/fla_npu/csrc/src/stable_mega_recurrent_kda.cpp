@@ -10,6 +10,42 @@ using namespace fla_npu_stable::stable;
 constexpr int32_t kKdaCpuDevice = 0;
 constexpr int32_t kKdaInt32 = 3;
 constexpr int32_t kKdaInt64 = 4;
+constexpr const char *kSchemaGlmVerifyFused =
+    "glm_kda_verify_fused(Tensor qkv, Tensor raw, Tensor gate, Tensor merged, Tensor a_log, Tensor bias, Tensor gamma, "
+    "Tensor state, Tensor starts, Tensor pages, Tensor(a!) correction, Tensor(b!) raw_key, Tensor(c!) decay, "
+    "Tensor(d!) key, float lower, float eps, int stream) -> Tensor";
+
+Tensor run_glm_verify_fused(Tensor qkv, Tensor raw, Tensor gate, Tensor merged, Tensor a_log, Tensor bias,
+    Tensor gamma, Tensor state, Tensor starts, Tensor pages, Tensor correction, Tensor raw_key, Tensor decay,
+    Tensor key, double lower, double eps, int64_t stream)
+{
+    const auto input = meta_of(qkv);
+    auto gated = allocate_like(meta_of(raw));
+    FLA_STABLE_EXEC("aclnnGlmKdaVerifyFused", input, stream, nd_tensor(input), nd_tensor(meta_of(raw)),
+        nd_tensor(meta_of(gate)), nd_tensor(meta_of(merged)), nd_tensor(meta_of(a_log)), nd_tensor(meta_of(bias)),
+        nd_tensor(meta_of(gamma)), nd_tensor(meta_of(state)), nd_tensor(meta_of(starts)), nd_tensor(meta_of(pages)),
+        nd_out_tensor(meta_of(correction)), nd_out_tensor(meta_of(raw_key)), nd_out_tensor(meta_of(decay)),
+        nd_out_tensor(meta_of(key)), scalar(lower), scalar(eps), nd_out_tensor(meta_of(gated)));
+    return gated;
+}
+
+constexpr const char *kSchemaMegaVerifyCore =
+    "mega_kda_verify_core(Tensor q, Tensor k, Tensor decay, Tensor beta, Tensor v, Tensor state, "
+    "Tensor starts, Tensor pages, int stream) -> (Tensor, Tensor)";
+
+std::tuple<Tensor, Tensor> run_mega_verify_core(Tensor q, Tensor k, Tensor decay, Tensor beta,
+    Tensor v, Tensor state, Tensor starts, Tensor pages, int64_t stream)
+{
+    const auto query = meta_of(q);
+    auto correction = allocate_like(query);
+    auto values = allocate_like(meta_of(v));
+    FLA_STABLE_EXEC("aclnnMegaKdaVerifyCore", query, stream, nd_tensor(query), nd_tensor(meta_of(k)),
+        nd_tensor(meta_of(decay)), nd_tensor(meta_of(beta)), nd_tensor(meta_of(v)), nd_tensor(meta_of(state)),
+        nd_tensor(meta_of(starts)), nd_tensor(meta_of(pages)), nd_out_tensor(meta_of(correction)),
+        nd_out_tensor(meta_of(values)));
+    return {correction, values};
+}
+
 constexpr const char* kSchema_mega_recurrent_kda =
     "npu_mega_recurrent_kda(Tensor hidden_states, Tensor qkv_projection_weight, "
     "Tensor decay_projection_a_weight, Tensor decay_projection_b_weight, Tensor beta_projection_weight, "

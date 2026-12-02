@@ -71,3 +71,14 @@ BSH 和 TH 均使用设备上的状态索引和已接受 token 数。TH 支持�
 融合 kernel 从原始 BF16 hidden states 读取每个 token，动态量化为 INT8，使用 INT32 累加，再以 FP32 token scale 和通道 scale 反量化到 BF16，送入四抽头因果卷积。两级 decay、beta 和输出 gate 仍读取原始 BF16 输入。BSH、TH 和跨层 metadata 的用法与上节相同。C++ 使用 `aclnnMegaRecurrentKdaInt8GetWorkspaceSize` 和 `aclnnMegaRecurrentKdaInt8`。
 
 例如模型批次 `B=8,N=6,S=4,D=128` 的投影是 `[32,7168] → [32,2304]`，对应 NZ 权重 `[72,448,16,32]`，scale 为 `[2304]`。可从 `conv_state[slot,2:2+S]` 读回实际送入卷积的 BF16 QKV，与模型的 `DynamicQuantV2 + QuantMatmulWeightNz` 逐项对照。
+# GLM-5.3-Flash 普通 RecoverSSM Verify（910B3）
+
+`fla_npu.ops.ascendc.npu_glm_kda_recover_ssm` 接收模型的合并输入投影，两份独立的 B 投影，BF16 舍入后以 FP32 传入的四抽头卷积权重，以及调用方的缓存。按算子筛选构建时包含 `causal_conv1d,mega_kda_verify_core`。保留通用 Mega 算子时另包含 `mega_recurrent_kda`。
+
+- 输入为 `hidden[T,H]` BF16，`P=N*128`，`in_weight[3P+N+256,H]`，`decay_b[P,128]`，`gate_b[P,128]`。两级投影保留中间的 BF16 舍入。
+- `conv_state[M,3P,L]` 支持通道连续或时间连续的模型布局。`checkpoint[M,N,128,128]` 支持 BF16 和 FP32。普通 Verify 仅读 checkpoint，FP32 递推状态保存在片上。
+- `state_indices[b]` 指定物理页，页零为空页。`query_start_loc` 和 `conv_num_accepted` 使用设备 INT32。四份记录默认写请求行 b，只更新有效位置。传入 `record_rows` 时使用显式记录行。
+- `correction[R,N,S,128]` 为 FP32。`key_gate[..., :128]` 保存 BF16 卷积及 SiLU 后的原始 K，`normalized_key_cache`、`decay_cache` 各为 BF16。启用 decay 缓存并传入 `store_raw_gate=False` 时保留 `key_gate[...,128:]` 的原值。
+- 模型传入 `out` 时原地写入并返回该张量。单 rank 输出含 gated RMSNorm 和输出投影。`pending` 在普通 Verify 中为 `None`。
+
+在上述构建筛选中再包含 `glm_kda_verify_fused`，即可启用普通 Verify 的融合路径。标准模型的连续缓存由 `GlmKdaVerifyFused` 完成归一化、递推、按行记录和 gated RMSNorm；显式记录行等组合由通用 `MegaKdaVerifyCore` 路径处理。性能比较计入两端完整单层调用。[融合方案](../../glm_kda_verify_fused/docs/design.md)

@@ -103,6 +103,8 @@ static void register_schemas(StableLibrary& m) {
   m.def(kSchema_npu_fast_gelu_custom_backward);
   m.def(kSchema_kda_gate_cumsum);
   m.def(kSchema_mega_recurrent_kda);
+  m.def(kSchemaMegaVerifyCore);
+  m.def(kSchemaGlmVerifyFused);
   m.def(kSchema_mega_recurrent_kda_v2);
   m.def(kSchema_mega_recurrent_kda_mx);
   m.def(kSchema_mega_recurrent_kda_int8);
@@ -150,6 +152,8 @@ static void register_implementations(StableLibrary& m) {
          &fla_npu_stable::stable::boxed_adapter<run_recurrent_gated_delta_rule>);
   m.impl("npu_recurrent_kda", &boxed_recurrent_kda);
   m.impl("npu_mega_recurrent_kda_metadata", &fla_npu_stable::stable::boxed_adapter<run_kda_metadata>);
+  m.impl("mega_kda_verify_core", &fla_npu_stable::stable::boxed_adapter<run_mega_verify_core>);
+  m.impl("glm_kda_verify_fused", &fla_npu_stable::stable::boxed_adapter<run_glm_verify_fused>);
   m.impl("npu_mega_recurrent_kda_mx", &fla_npu_stable::stable::boxed_adapter<run_mega_recurrent_kda_mx>);
   m.impl("npu_mega_recurrent_kda_int8", &fla_npu_stable::stable::boxed_adapter<run_mega_recurrent_kda_int8>);
   m.impl("npu_mega_recurrent_kda_v2", &fla_npu_stable::stable::boxed_adapter<run_mega_recurrent_kda_v2>);

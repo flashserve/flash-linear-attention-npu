@@ -16,6 +16,9 @@
 #define CAUSAL_CONV1D_UPDATE_H
 
 #include "causal_conv1d.h"
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
+#include "causal_conv1d_short_verify.h"
+#endif
 
 namespace NsCausalConv1d {
 
@@ -69,6 +72,16 @@ __aicore__ inline void RunCausalConv1dUpdate(GM_ADDR x, GM_ADDR weight, GM_ADDR 
                                              GM_ADDR workspace,
                                              const CausalConv1dTilingData *tilingData)
 {
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
+    if constexpr (AscendC::IsSameType<T,bfloat16_t>::value) {
+        if (ShortVerifyConv::Supports(*tilingData,queryStartLoc)) {
+            ShortVerifyConv op;
+            op.Init(x,weight,convStates,queryStartLoc,convStateIndices,numAcceptedTokens,y,*tilingData);
+            op.Process();
+            return;
+        }
+    }
+#endif
     CausalConv1dUpdate<T> op;
     op.Init(x, weight, bias, convStates, queryStartLoc, convStateIndices, hasInitialState, numAcceptedTokens, y,
             workspace, tilingData);

@@ -27,6 +27,7 @@ from typing import Callable, Optional
 
 from ..._backend_policy import validate_backend_environment
 from . import _stable
+from ._glm_verify import npu_glm_kda_recover_ssm
 
 _ASCENDC_OPS = (
     "npu_fast_gelu_custom",
@@ -592,6 +593,7 @@ validate_backend_environment()
 _prepare_direct_runtime(raise_on_error=False)
 
 __all__ = [
+    "npu_glm_kda_recover_ssm",
     "FALLBACKS",
     "install_torch_npu_ops_compat",
     "BACKENDS",
