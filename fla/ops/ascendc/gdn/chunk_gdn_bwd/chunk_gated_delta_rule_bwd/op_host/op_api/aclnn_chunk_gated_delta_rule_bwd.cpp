@@ -35,6 +35,21 @@
 #include "external/aclnn_kernels/aclnn_platform.h"
 
 
+// CANN exports these level-0 helpers in libopapi_math. The opapi headers shipped
+// with the transformer toolkit do not expose their level-0 declarations.
+namespace l0op {
+const aclTensor *Abs(const aclTensor *, aclOpExecutor *);
+const aclTensor *Add(const aclTensor *, const aclTensor *, aclOpExecutor *);
+const aclTensor *Div(const aclTensor *, const aclTensor *, aclOpExecutor *);
+const aclTensor *Exp(const aclTensor *, aclOpExecutor *);
+const aclTensor *Log1p(const aclTensor *, aclOpExecutor *);
+const aclTensor *Maximum(const aclTensor *, const aclTensor *, aclOpExecutor *);
+const aclTensor *Minimum(const aclTensor *, const aclTensor *, aclOpExecutor *);
+const aclTensor *Mul(const aclTensor *, const aclTensor *, aclOpExecutor *);
+const aclTensor *Neg(const aclTensor *, aclOpExecutor *);
+const aclTensor *ReduceSumOp(const aclTensor *, const aclIntArray *, bool, aclOpExecutor *);
+}
+
 using namespace op;
 
 static constexpr const char *OP_NAME = "aclnnChunkGatedDeltaRuleBwd";
@@ -106,6 +121,7 @@ struct Params {
     const aclTensor *dh0Out;
     const aclTensor *dALogOut;
     const aclTensor *dDtBiasOut;
+    const aclTensor *gRaw = nullptr;
 };
 
 op::Shape MakeShape(std::initializer_list<int64_t> dims)
@@ -503,17 +519,17 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
             "ChunkGatedDeltaRuleBwd requires NpuArch::DAV_2201 or DAV_3510");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (params.useGateInKernel) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-            OP_NAME, "use_gate_in_kernel", "true", "use_gate_in_kernel=true is not supported");
+    if (params.useGateInKernel && (params.gRaw == nullptr || params.aLog == nullptr)) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, params.gRaw == nullptr ? "gRaw" : "aLog");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (!params.useGateInKernel && (params.gRaw != nullptr || params.dALogOut != nullptr ||
+                                    params.dDtBiasOut != nullptr)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "gate gradients", "require raw gate");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (params.dALogOut != nullptr || params.dDtBiasOut != nullptr) {
-        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-            OP_NAME, "dALogOut,dDtBiasOut",
-            std::string("dA_log=") + (params.dALogOut != nullptr ? "present" : "absent") +
-                ",dDt_bias=" + (params.dDtBiasOut != nullptr ? "present" : "absent"),
-            "d_a_log and d_dt_bias are reserved and must be nullptr");
+    if (params.useGateInKernel && (!IsDav2201Device() || params.useExp2)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "raw gate", "requires DAV_2201 and natural exponential");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (params.chunkSize != CHUNK_64) {
@@ -632,7 +648,8 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
                                params.beta->GetDataType() == DataType::DT_FLOAT ||
                                (fp16 && params.beta->GetDataType() == DataType::DT_FLOAT16);
     if (!(validGType && validBetaType &&
-          params.dGOut->GetDataType() == params.g->GetDataType() &&
+          params.dGOut->GetDataType() ==
+              (params.useGateInKernel ? params.gRaw->GetDataType() : params.g->GetDataType()) &&
           params.dBetaOut->GetDataType() == params.beta->GetDataType())) {
         OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
             OP_NAME, "g,beta,dG,dBeta",
@@ -724,6 +741,80 @@ aclnnStatus CopyOutputArch22(const aclTensor *src, const aclTensor *dst, aclOpEx
     return ACLNN_SUCCESS;
 }
 
+const aclTensor *GateInputFp32(const aclTensor *value, aclOpExecutor *executor)
+{
+    if (MakeContiguous(value, executor) != ACLNN_SUCCESS || value == nullptr) {
+        return nullptr;
+    }
+    return value->GetDataType() == DataType::DT_FLOAT ? value : l0op::Cast(value, DataType::DT_FLOAT, executor);
+}
+
+aclnnStatus CopyGateReduction(const aclTensor *values, const aclTensor *output, aclOpExecutor *executor)
+{
+    const std::array<int64_t, 2> reduceDims = {0, 1};
+    const aclIntArray *axes = executor->AllocIntArray(reduceDims.begin(), reduceDims.size());
+    const aclTensor *sum = axes == nullptr ? nullptr : l0op::ReduceSumOp(values, axes, false, executor);
+    if (sum != nullptr && output->GetDataType() != DataType::DT_FLOAT) {
+        sum = l0op::Cast(sum, output->GetDataType(), executor);
+    }
+    return ViewCopy(sum, output, executor);
+}
+
+// Finalize has already applied the reverse chunk scan. This is the
+// pointwise chain rule for g_act = -exp(A_log) * softplus(g_raw + dt_bias).
+const aclTensor *RawGateGradient(const Params &params, const aclTensor *dActivated, aclOpExecutor *executor)
+{
+    const aclTensor *raw = GateInputFp32(params.gRaw, executor);
+    const aclTensor *aLog = GateInputFp32(params.aLog, executor);
+    const aclTensor *bias = GateInputFp32(params.dtBias, executor);
+    if (dActivated == nullptr || raw == nullptr || aLog == nullptr ||
+        (params.dtBias != nullptr && bias == nullptr)) {
+        return nullptr;
+    }
+    const aclTensor *x = bias == nullptr ? raw : l0op::Add(raw, bias, executor);
+    const aclScalar *zeroScalar = executor->AllocScalar(0.0f);
+    const aclScalar *oneScalar = executor->AllocScalar(1.0f);
+    if (x == nullptr || zeroScalar == nullptr || oneScalar == nullptr) {
+        return nullptr;
+    }
+    const aclTensor *zero = executor->ConvertToTensor(zeroScalar, DataType::DT_FLOAT);
+    const aclTensor *one = executor->ConvertToTensor(oneScalar, DataType::DT_FLOAT);
+    if (zero == nullptr || one == nullptr) {
+        return nullptr;
+    }
+    const aclTensor *aExp = l0op::Exp(aLog, executor);
+    const aclTensor *negativeA = aExp == nullptr ? nullptr : l0op::Neg(aExp, executor);
+    const aclTensor *scaled = negativeA == nullptr ? nullptr : l0op::Mul(dActivated, negativeA, executor);
+    const aclTensor *absX = l0op::Abs(x, executor);
+    const aclTensor *negAbsX = absX == nullptr ? nullptr : l0op::Neg(absX, executor);
+    const aclTensor *expNegAbsX = negAbsX == nullptr ? nullptr : l0op::Exp(negAbsX, executor);
+    const aclTensor *minX = l0op::Minimum(x, zero, executor);
+    const aclTensor *numerator = minX == nullptr ? nullptr : l0op::Exp(minX, executor);
+    const aclTensor *denominator = expNegAbsX == nullptr ? nullptr : l0op::Add(expNegAbsX, one, executor);
+    if (scaled == nullptr || numerator == nullptr || denominator == nullptr) {
+        return nullptr;
+    }
+    const aclTensor *sigmoid = l0op::Div(numerator, denominator, executor);
+    const aclTensor *dRaw = sigmoid == nullptr ? nullptr : l0op::Mul(scaled, sigmoid, executor);
+    if (dRaw == nullptr) {
+        return nullptr;
+    }
+    if (params.dALogOut != nullptr) {
+        const aclTensor *logTerm = l0op::Log1p(expNegAbsX, executor);
+        const aclTensor *positiveX = l0op::Maximum(x, zero, executor);
+        const aclTensor *softplus = logTerm == nullptr || positiveX == nullptr ? nullptr :
+            l0op::Add(logTerm, positiveX, executor);
+        const aclTensor *contribution = softplus == nullptr ? nullptr : l0op::Mul(scaled, softplus, executor);
+        if (contribution == nullptr || CopyGateReduction(contribution, params.dALogOut, executor) != ACLNN_SUCCESS) {
+            return nullptr;
+        }
+    }
+    if (params.dDtBiasOut != nullptr && CopyGateReduction(dRaw, params.dDtBiasOut, executor) != ACLNN_SUCCESS) {
+        return nullptr;
+    }
+    return dRaw;
+}
+
 namespace gdn_bwd {
 
 aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
@@ -752,6 +843,10 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
     }
     aclOpExecutor *executorPtr = uniqueExecutor.get();
     if (CheckZeroShape(params, workspaceSize) != ACLNN_SUCCESS) {
+        if (params.useGateInKernel) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "raw gate", "requires nonempty input");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
         uniqueExecutor.ReleaseTo(executor);
         return ACLNN_SUCCESS;
     }
@@ -763,6 +858,26 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
             return checkStatus;
         }
     };
+    if (params.useGateInKernel) {
+        const auto floating = [](const aclTensor *tensor) {
+            const auto dtype = tensor->GetDataType();
+            return dtype == DataType::DT_FLOAT || dtype == DataType::DT_FLOAT16 || dtype == DataType::DT_BF16;
+        };
+        const auto validVector = [&info, &floating](const aclTensor *tensor) {
+            return tensor == nullptr || (HasShape(tensor, {info.hv}) && floating(tensor));
+        };
+        if (params.g->GetDataType() != DataType::DT_FLOAT ||
+            !HasShape(params.gRaw, {info.batch, info.tokens, info.hv}) || !floating(params.gRaw) ||
+            !validVector(params.aLog) || !validVector(params.dtBias) ||
+            (params.dALogOut != nullptr && (!validVector(params.dALogOut) ||
+                params.dALogOut->GetDataType() != params.aLog->GetDataType())) ||
+            (params.dDtBiasOut != nullptr && (params.dtBias == nullptr || !validVector(params.dDtBiasOut) ||
+                params.dDtBiasOut->GetDataType() != params.dtBias->GetDataType()))) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "raw gate",
+                "requires FP32 cumulative gate, [B,T,HV] floating logits and matching [HV] parameters/gradients");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+    }
     const char *qkvLayout = info.sequenceMajor ? "BSND" : "BNSD";
 
     // 保持内部错误原码：Contiguous 失败是执行器/l0op 内部失败（561103），
@@ -968,7 +1083,7 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
         params.a, params.qRstd, params.kRstd, betaRawHead, params.cuSeqlens,
         params.chunkIndices, params.scale, params.chunkSize,
         params.useQkL2normInKernel, params.useBetaSigmoidInKernel,
-        params.useGateInKernel, false, params.useExp2,
+        false, false, params.useExp2,
         kernelOutputs[0], kernelOutputs[1], kernelOutputs[2], kernelOutputs[3], kernelOutputs[4], executorPtr, qkvLayout);
     for (const aclTensor *tensor : finalizeResult) {
         if (!(tensor != nullptr)) {
@@ -1007,6 +1122,9 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
     const aclTensor *dGSequence = TransposeContiguous(dGHead, {0, 2, 1}, executorPtr);
     if (dBetaSequence != nullptr && dBetaSequence->GetDataType() != params.dBetaOut->GetDataType()) {
         dBetaSequence = l0op::Cast(dBetaSequence, params.dBetaOut->GetDataType(), executorPtr);
+    }
+    if (params.useGateInKernel) {
+        dGSequence = RawGateGradient(params, dGSequence, executorPtr);
     }
     if (dGSequence != nullptr && dGSequence->GetDataType() != params.dGOut->GetDataType()) {
         dGSequence = l0op::Cast(dGSequence, params.dGOut->GetDataType(), executorPtr);
@@ -1097,4 +1215,50 @@ extern "C" aclnnStatus aclnnChunkGatedDeltaRuleBwd(
         return runRet;
     }
     return ACLNN_SUCCESS;
+}
+
+extern "C" aclnnStatus aclnnChunkGatedDeltaRuleBwdRawGateGetWorkspaceSize(
+    const aclTensor *q, const aclTensor *k, const aclTensor *v,
+    const aclTensor *g, const aclTensor *beta, const aclTensor *a,
+    const aclTensor *dO, const aclTensor *initialStateOptional,
+    const aclTensor *dhtOptional, const aclTensor *qRstdOptional,
+    const aclTensor *kRstdOptional, const aclTensor *betaRawOptional,
+    const aclTensor *aLogOptional, const aclTensor *dtBiasOptional,
+    const aclIntArray *cuSeqlensOptional, const aclIntArray *chunkIndicesOptional,
+    const char *layout, double scale, int64_t chunkSize, bool useExp2,
+    bool useGateInKernel, bool useQkL2normInKernel,
+    bool useBetaSigmoidInKernel, bool stateVFirst,
+    const aclTensor *dqOut, const aclTensor *dkOut, const aclTensor *dvOut,
+    const aclTensor *dBetaOut, const aclTensor *dGOut,
+    const aclTensor *dh0OutOptional, const aclTensor *dALogOutOptional,
+    const aclTensor *dDtBiasOutOptional, const aclTensor *gRaw, uint64_t *workspaceSize,
+    aclOpExecutor **executor)
+{
+    Params params{q, k, v, g, beta, a, dO, initialStateOptional, dhtOptional,
+                  qRstdOptional, kRstdOptional, betaRawOptional, aLogOptional, dtBiasOptional,
+                  cuSeqlensOptional, chunkIndicesOptional, layout, scale, chunkSize,
+                  useExp2, useGateInKernel, useQkL2normInKernel, useBetaSigmoidInKernel,
+                  stateVFirst, dqOut, dkOut, dvOut, dBetaOut, dGOut, dh0OutOptional,
+                  dALogOutOptional, dDtBiasOutOptional, gRaw};
+    const uint64_t finalizeOutputTemporaryMask = GDN::FinalizeHostArch22::GetOutputAliasMask(
+        {q, k, v, g, beta, a, dO, initialStateOptional, dhtOptional,
+         qRstdOptional, kRstdOptional, betaRawOptional, aLogOptional,
+         dtBiasOptional, gRaw, nullptr},
+        {dqOut, dkOut, dvOut, dBetaOut, dGOut});
+    L2_DFX_PHASE_1(
+        aclnnChunkGatedDeltaRuleBwdRawGate,
+        DFX_IN(q, k, v, g, beta, a, dO, initialStateOptional, dhtOptional, qRstdOptional,
+               kRstdOptional, betaRawOptional, aLogOptional, dtBiasOptional, cuSeqlensOptional,
+               chunkIndicesOptional, layout, scale, chunkSize, useExp2, useGateInKernel,
+               useQkL2normInKernel, useBetaSigmoidInKernel, stateVFirst, finalizeOutputTemporaryMask, gRaw),
+        DFX_OUT(dqOut, dkOut, dvOut, dBetaOut, dGOut, dh0OutOptional, dALogOutOptional, dDtBiasOutOptional));
+    return gdn_bwd::aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
+        params, finalizeOutputTemporaryMask, workspaceSize, executor);
+}
+
+extern "C" aclnnStatus aclnnChunkGatedDeltaRuleBwdRawGate(
+    void *workspace, uint64_t workspaceSize, aclOpExecutor *executor, aclrtStream stream)
+{
+    L2_DFX_PHASE_2(aclnnChunkGatedDeltaRuleBwdRawGate);
+    return CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
 }

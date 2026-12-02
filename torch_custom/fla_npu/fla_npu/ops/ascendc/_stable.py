@@ -1824,10 +1824,13 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
     ``use_beta_sigmoid_in_kernel=True``, so ``beta_eff`` is always returned.
     """
 
-    # Gate-in-kernel is unsupported by this kernel build, and the reference
-    # refuses the flag together with a_log/dt_bias before the launch.  Dropping
-    # them here instead would turn a rejected call into a silently different
-    # one, so the refusal is repeated.
+    if use_gate_in_kernel:
+        if a_log is None:
+            raise RuntimeError("npu_chunk_gated_delta_rule_fwd: a_log is required for raw gate.")
+        if int(chunk_size) != 64:
+            raise RuntimeError("npu_chunk_gated_delta_rule_fwd: raw gate requires chunk_size=64.")
+    elif a_log is not None or dt_bias is not None:
+        raise RuntimeError("npu_chunk_gated_delta_rule_fwd: a_log and dt_bias require raw gate.")
     if int(chunk_size) == 32:
         if (bool(use_exp2) or not bool(use_qk_l2norm_in_kernel)
                 or not bool(use_beta_sigmoid_in_kernel)):
@@ -1844,14 +1847,6 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
             raise RuntimeError(
                 "npu_chunk_gated_delta_rule_fwd: chunk_size=32 initial_state "
                 "must be bfloat16 or float32.")
-    if use_gate_in_kernel:
-        raise RuntimeError(
-            "npu_chunk_gated_delta_rule_fwd: use_gate_in_kernel=True is not "
-            "supported.")
-    if a_log is not None or dt_bias is not None:
-        raise RuntimeError(
-            "npu_chunk_gated_delta_rule_fwd: a_log and dt_bias must be None "
-            "while gate-in-kernel is unsupported.")
     original_state = initial_state
     live, sequence_count = None, 0
     if chunk_size == 64:
@@ -1866,7 +1861,8 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
     # tied to the original dimension.
     logical_dim = int(k.shape[-1]) if getattr(k, "ndim", 0) == 4 else 0
     aligned_dim = {60: 64, 100: 128}.get(logical_dim)
-    if (use_qk_l2norm_in_kernel or use_beta_sigmoid_in_kernel) and logical_dim in (32, 60, 64, 100):
+    uses_prepare_feature = use_qk_l2norm_in_kernel or use_beta_sigmoid_in_kernel or use_gate_in_kernel
+    if uses_prepare_feature and logical_dim in (32, 60, 64, 100):
         # DAV_2201 Prepare consumes 128 feature columns; padding adds zero feature tails.
         aligned_dim = 128
     original_q, original_k = q, k
@@ -1903,6 +1899,7 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
                 initial_state = initial_state.contiguous()
     if transpose_state:
         state_v_first = False
+    gate_inputs = (a_log, dt_bias) if use_gate_in_kernel else ()
     outputs = _op("npu_chunk_gated_delta_rule_fwd")(
         q, k, v, g, beta, initial_state,
         _host_ints(cu_seqlens), _host_ints(chunk_indices),
@@ -1912,7 +1909,7 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
         bool(use_beta_sigmoid_in_kernel), bool(allow_neg_eigval),
         bool(disable_recompute), bool(output_final_state),
         bool(return_intermediate_states), bool(state_v_first),
-        _current_stream_ptr(),
+        _current_stream_ptr(), *gate_inputs,
     )
     if q is original_q and not transpose_state and live is None:
         return outputs
@@ -2081,15 +2078,16 @@ def npu_chunk_gated_delta_rule_bwd(
         use_qk_l2norm_in_kernel=False, use_gate_in_kernel=False,
         use_beta_sigmoid_in_kernel=False, allow_neg_eigval=False,
         return_intermediate_states=False, state_v_first=False, a_log=None,
-        dt_bias=None, layout="BNSD"):
+        dt_bias=None, g_raw=None, layout="BNSD"):
     """The composite GDN backward, in one aclnn call.
 
     On DAV_2201, basic BF16/FP16 C64 calls with K=V=32/60/64/100 use a
     zero-extended feature axis. The forward A cache remains [B,Hv,T,64].
 
     Returns `(dq, dk, dv, d_beta, d_g, dh0, d_a_log, d_dt_bias)`; the last two
-    are reserved slots the operator does not fill yet and come back as None,
-    exactly like the reference. `return_intermediate_states` has no effect.
+    are returned for raw gate when their inputs are present. Raw gate takes FP32
+    cumulative `g` from forward and the original logits in `g_raw`.
+    `return_intermediate_states` has no effect.
     With fused beta sigmoid, pass the forward's effective beta cache as
     `beta` and the original logits as `beta_raw`. The cache already includes
     the scale selected by `allow_neg_eigval`, so the kernel uses that scale
@@ -2098,13 +2096,11 @@ def npu_chunk_gated_delta_rule_bwd(
     if allow_neg_eigval and not use_beta_sigmoid_in_kernel:
         raise ValueError("allow_neg_eigval=True requires use_beta_sigmoid_in_kernel=True.")
 
-    # Gate-in-kernel is the one spelling the composite backward still does not
-    # implement, and it receives the value, so the reference's refusal has to
-    # be repeated here.
     if use_gate_in_kernel:
-        raise RuntimeError(
-            "npu_chunk_gated_delta_rule_bwd: use_gate_in_kernel=True is not "
-            "supported.")
+        if g_raw is None or a_log is None:
+            raise RuntimeError("npu_chunk_gated_delta_rule_bwd: raw gate requires g_raw and a_log.")
+    elif any(x is not None for x in (g_raw, a_log, dt_bias)):
+        raise RuntimeError("npu_chunk_gated_delta_rule_bwd: gate inputs require use_gate_in_kernel.")
     cu_seqlens, chunk_indices = _normalize_chunk_metadata(cu_seqlens, chunk_indices)
     original_dht = dht
     live, sequence_count = None, 0
@@ -2166,7 +2162,7 @@ def npu_chunk_gated_delta_rule_bwd(
         float(scale), chunk_size, bool(use_exp2), bool(use_gate_in_kernel),
         bool(use_qk_l2norm_in_kernel), bool(use_beta_sigmoid_in_kernel),
         bool(state_v_first),
-        _current_stream_ptr(),
+        _current_stream_ptr(), *((g_raw,) if use_gate_in_kernel else ()),
     )
     if not (aligned or transpose_state or live is not None):
         return outputs
