@@ -27,13 +27,8 @@
         "type": "tensor",
         "required": true,
         "dtype": "bf16",
-        "shape": [
-          1
-        ],
-        "range_values": [
-          0,
-          0
-        ],
+        "shape": [1],
+        "range_values": [0, 0],
         "backward": false
       },
       {
@@ -41,13 +36,8 @@
         "type": "tensor",
         "required": true,
         "dtype": "fp32",
-        "shape": [
-          1
-        ],
-        "range_values": [
-          0,
-          0
-        ],
+        "shape": [1],
+        "range_values": [0, 0],
         "backward": false
       },
       {
@@ -65,7 +55,7 @@
         "required": true,
         "dtype": "non_param",
         "shape": null,
-        "range_values": "{\"B\":1,\"H\":4,\"K\":128,\"T\":256,\"V\":128,\"a_log_dtype\":\"fp32\",\"allow_neg_eigval\":false,\"beta_dtype\":\"bf16\",\"beta_mode\":\"plain\",\"beta_range\":[0.1,0.9],\"case_id\":0,\"chunk_size\":32,\"disable_recompute\":true,\"do_std\":0.2,\"expected_finalize_key\":101,\"expected_prepare_branch\":\"BNSD/dense\",\"expected_recompute_template\":null,\"implementation\":\"optimized\",\"layout\":\"BNSD\",\"logical_id\":0,\"lower_bound\":-5.0,\"metadata\":\"auto\",\"mode\":\"dense\",\"name\":\"chunk_kda_bwd_fused_h4_t256\",\"op\":\"chunk_kda_bwd\",\"package\":\"accuracy\",\"qk_std\":0.08,\"raw_g_dtype\":\"bf16\",\"raw_g_mean\":-1.0,\"raw_g_std\":0.35,\"route\":\"ascendc\",\"safe_gate\":true,\"scale\":0.08838834764831843,\"seed\":2026102836,\"seed_slot\":0,\"soc\":\"ascend950\",\"state_v_first\":false,\"use_beta_sigmoid_in_kernel\":false,\"use_exp2\":true,\"use_gate_in_kernel\":true,\"v_std\":0.2,\"with_bias\":true,\"with_l2\":false}",
+        "range_values": "{\"case_id\":0,\"chunk_size\":32,\"H\":4,\"T\":256,\"seed\":2026102836}",
         "backward": false
       }
     ],
@@ -99,13 +89,8 @@
         "type": "tensor",
         "required": true,
         "dtype": "bf16",
-        "shape": [
-          1
-        ],
-        "range_values": [
-          0,
-          0
-        ],
+        "shape": [1],
+        "range_values": [0, 0],
         "backward": false
       },
       {
@@ -113,13 +98,8 @@
         "type": "tensor",
         "required": true,
         "dtype": "fp32",
-        "shape": [
-          1
-        ],
-        "range_values": [
-          0,
-          0
-        ],
+        "shape": [1],
+        "range_values": [0, 0],
         "backward": false
       },
       {
@@ -137,7 +117,7 @@
         "required": true,
         "dtype": "non_param",
         "shape": null,
-        "range_values": "{\"B\":1,\"H\":4,\"K\":128,\"T\":8192,\"V\":128,\"a_log_dtype\":\"fp32\",\"allow_neg_eigval\":false,\"beta_dtype\":\"bf16\",\"beta_mode\":\"plain\",\"beta_range\":[0.1,0.9],\"case_id\":1,\"chunk_size\":32,\"disable_recompute\":true,\"do_std\":0.2,\"expected_finalize_key\":101,\"expected_prepare_branch\":\"BNSD/dense\",\"expected_recompute_template\":null,\"implementation\":\"optimized\",\"layout\":\"BNSD\",\"logical_id\":1,\"lower_bound\":-5.0,\"metadata\":\"auto\",\"mode\":\"dense\",\"name\":\"chunk_kda_bwd_fused_h4_t8192\",\"op\":\"chunk_kda_bwd\",\"package\":\"accuracy\",\"qk_std\":0.08,\"raw_g_dtype\":\"bf16\",\"raw_g_mean\":-1.0,\"raw_g_std\":0.35,\"route\":\"ascendc\",\"safe_gate\":true,\"scale\":0.08838834764831843,\"seed\":2026102837,\"seed_slot\":0,\"soc\":\"ascend950\",\"state_v_first\":false,\"use_beta_sigmoid_in_kernel\":false,\"use_exp2\":true,\"use_gate_in_kernel\":true,\"v_std\":0.2,\"with_bias\":true,\"with_l2\":false}",
+        "range_values": "{\"case_id\":1,\"chunk_size\":32,\"H\":4,\"T\":8192,\"seed\":2026102837}",
         "backward": false
       }
     ],
