@@ -1058,9 +1058,9 @@ def flash_chunk_gated_delta_rule_bwd(
     return dq, dk, dv, db, dg, dh0
 
 
-def _use_fp16_chunk_backward(q, v, chunk_size, use_composite_core, use_qk_l2norm_in_kernel):
+def _use_fp16_chunk_backward(q, v, chunk_size, use_composite_core):
     return (
-        use_composite_core and not use_qk_l2norm_in_kernel and chunk_size == 64
+        use_composite_core and chunk_size == 64
         and q.dtype == torch.float16 and q.device.type == "npu"
         and q.shape[-1] == v.shape[-1] and q.shape[-1] in (32, 60, 64, 100, 128)
         and torch.npu.get_device_name(q.device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93"))
@@ -1090,38 +1090,31 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         use_composite_core: bool = True,
         state_v_first: bool = False,
     ):
-        if use_qk_l2norm_in_kernel:
-            q, q_rstd = l2norm_fwd(q)
-            k, k_rstd = l2norm_fwd(k)
-        else:
-            q_rstd, k_rstd = None, None
-
-        ctx.use_fp16_chunk_backward = _use_fp16_chunk_backward(
-            q, v, chunk_size, use_composite_core, use_qk_l2norm_in_kernel
-        )
+        ctx.use_fp16_chunk_backward = _use_fp16_chunk_backward(q, v, chunk_size, use_composite_core)
+        ctx.native_qk_norm = ctx.use_fp16_chunk_backward and use_qk_l2norm_in_kernel
         ctx.g_dtype = g.dtype
         ctx.state_v_first = state_v_first
-        g, o, A, final_state = flash_chunk_gated_delta_rule_fwd(
-            q=q,
-            k=k,
-            v=v,
-            g=g,
-            beta=beta,
-            scale=scale,
-            initial_state=initial_state,
-            output_final_state=output_final_state,
-            cu_seqlens=cu_seqlens,
-            cu_seqlens_list=cu_seqlens_list,
-            chunk_indices=chunk_indices,
-            chunk_indices_list=chunk_indices_list,
-            chunk_size=chunk_size,
-            use_composite_core=use_composite_core,
-            state_v_first=state_v_first,
-        )
+        q_rstd = k_rstd = None
+        if ctx.native_qk_norm:
+            o, final_state, g, A, _, _, q, k, q_rstd, k_rstd = ascendc_chunk_gated_delta_rule_fwd(
+                q, k, v, g, beta, initial_state=initial_state,
+                output_final_state=output_final_state, scale=scale, chunk_size=chunk_size,
+                cu_seqlens=cu_seqlens_list, chunk_indices=_chunk_list(chunk_indices_list, chunk_size),
+                use_qk_l2norm_in_kernel=True, disable_recompute=True, state_v_first=state_v_first,
+            )
+        else:
+            if use_qk_l2norm_in_kernel:
+                q, q_rstd = l2norm_fwd(q)
+                k, k_rstd = l2norm_fwd(k)
+            g, o, A, final_state = flash_chunk_gated_delta_rule_fwd(
+                q=q, k=k, v=v, g=g, beta=beta, scale=scale, initial_state=initial_state,
+                output_final_state=output_final_state, cu_seqlens=cu_seqlens,
+                cu_seqlens_list=cu_seqlens_list, chunk_indices=chunk_indices,
+                chunk_indices_list=chunk_indices_list, chunk_size=chunk_size,
+                use_composite_core=use_composite_core, state_v_first=state_v_first,
+            )
 
-        ctx.save_for_backward(q, k, v, g, beta, A)
-        ctx.q_rstd = q_rstd
-        ctx.k_rstd = k_rstd
+        ctx.save_for_backward(q, k, v, g, beta, A, q_rstd, k_rstd)
         ctx.initial_state = initial_state
         ctx.cu_seqlens = cu_seqlens
         ctx.scale = scale
@@ -1136,7 +1129,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
     @input_guard
     @autocast_custom_bwd
     def backward(ctx, do: torch.Tensor, dht: Optional[torch.Tensor]):
-        q, k, v, g, beta, A = ctx.saved_tensors
+        q, k, v, g, beta, A, q_rstd, k_rstd = ctx.saved_tensors
         if ctx.use_fp16_chunk_backward:
             dq, dk, dv, db, dg, dh0, *_ = ascendc_ops.npu_chunk_gated_delta_rule_bwd(
                 q, k, v, g, beta, A, do, ctx.scale,
@@ -1144,7 +1137,9 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
                 cu_seqlens=ctx.cu_seqlens_list,
                 chunk_indices=_chunk_list(ctx.chunk_indices_list, ctx.chunk_size),
                 chunk_size=ctx.chunk_size,
-                state_v_first=ctx.state_v_first,
+                state_v_first=ctx.state_v_first, use_qk_l2norm_in_kernel=ctx.native_qk_norm,
+                q_rstd=q_rstd if ctx.native_qk_norm else None,
+                k_rstd=k_rstd if ctx.native_qk_norm else None,
             )
         else:
             dq, dk, dv, db, dg, dh0 = flash_chunk_gated_delta_rule_bwd(
@@ -1164,9 +1159,9 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
                 chunk_indices_list=ctx.chunk_indices_list,
                 chunk_size=ctx.chunk_size,
             )
-        if ctx.use_qk_l2norm_in_kernel:
-            dq = l2norm_bwd(q, ctx.q_rstd, dq)
-            dk = l2norm_bwd(k, ctx.k_rstd, dk)
+        if ctx.use_qk_l2norm_in_kernel and not ctx.native_qk_norm:
+            dq = l2norm_bwd(q, q_rstd, dq)
+            dk = l2norm_bwd(k, k_rstd, dk)
         return (
             dq.to(q),
             dk.to(k),
@@ -1236,7 +1231,7 @@ def flash_gated_delta_rule(
         raise ValueError(f"q/k shapes and q/v batch and token axes must match, got {q.shape}, {k.shape}, {v.shape}.")
     if q.shape[1] != v.shape[1] and (
         q.shape[1] == 0 or not 1 <= v.shape[1] // q.shape[1] <= 16 or v.shape[1] % q.shape[1]
-        or not _use_fp16_chunk_backward(q, v, chunk_size, use_composite_core, use_qk_l2norm_in_kernel)
+        or not _use_fp16_chunk_backward(q, v, chunk_size, use_composite_core)
     ):
         raise ValueError(f"incompatible q/v head counts, got {q.shape[1]} and {v.shape[1]}.")
     if g.shape != beta.shape:
@@ -1248,7 +1243,7 @@ def flash_gated_delta_rule(
         )
 
     if state_v_first and not _use_fp16_chunk_backward(
-        q, v, chunk_size, use_composite_core, use_qk_l2norm_in_kernel
+        q, v, chunk_size, use_composite_core
     ):
         raise ValueError("state_v_first requires the basic FP16 C64 Ascend 910B/910C path.")
 

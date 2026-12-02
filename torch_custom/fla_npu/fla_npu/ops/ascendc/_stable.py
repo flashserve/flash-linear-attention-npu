@@ -1815,6 +1815,9 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
     # tied to the original dimension.
     logical_dim = int(k.shape[-1]) if getattr(k, "ndim", 0) == 4 else 0
     aligned_dim = {60: 64, 100: 128}.get(logical_dim)
+    if use_qk_l2norm_in_kernel and logical_dim in (32, 60, 64, 100):
+        # DAV_2201 Prepare consumes 128 feature columns; zero tails are neutral to the norm.
+        aligned_dim = 128
     storage_q, storage_k, storage_v = q, k, v
     storage_state = initial_state
     transpose_state = False
@@ -1822,7 +1825,7 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
         (aligned_dim is not None or (state_v_first and logical_dim in (32, 64, 128)))
         and chunk_size == 64 and q.shape == k.shape
         and v.ndim == 4 and v.shape[-1] == logical_dim and q.device.type == "npu"
-        and not (use_exp2 or use_qk_l2norm_in_kernel or use_beta_sigmoid_in_kernel
+        and not (use_exp2 or use_beta_sigmoid_in_kernel
                  or allow_neg_eigval or return_intermediate_states)
         and (initial_state is None or initial_state.shape[-2:] == (logical_dim, logical_dim))
     ):
@@ -1867,8 +1870,10 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
         o = o[..., :logical_dim].contiguous()
         if ht is not None:
             ht = ht[..., :logical_dim, :logical_dim]
-        q_hat = q if q_hat is not None else None
-        k_hat = k if k_hat is not None else None
+        if q_hat is not None:
+            q_hat = q_hat[..., :logical_dim].contiguous() if use_qk_l2norm_in_kernel else q
+        if k_hat is not None:
+            k_hat = k_hat[..., :logical_dim].contiguous() if use_qk_l2norm_in_kernel else k
     if ht is not None:
         if transpose_state:
             ht = ht.transpose(-1, -2)
@@ -2057,7 +2062,7 @@ def npu_chunk_gated_delta_rule_bwd(
         and q.ndim == v.ndim == d_o.ndim == 4
         and layout in ("BSND", "BNSD", "TND", "NTD")
         and q.device.type == "npu"
-        and not (use_qk_l2norm_in_kernel or use_beta_sigmoid_in_kernel)
+        and not use_beta_sigmoid_in_kernel
     ):
         torch = _modules()[0]
         supported = (

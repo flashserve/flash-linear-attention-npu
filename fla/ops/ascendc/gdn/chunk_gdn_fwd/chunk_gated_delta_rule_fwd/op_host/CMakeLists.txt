@@ -1,6 +1,6 @@
 add_op_to_compiled_list()
 set(chunk_gated_delta_rule_fwd_depends
-    "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd_prepare;fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h;fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_o"
+    "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd_prepare;fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h;fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd_h;fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_o"
     CACHE STRING "Kernel source dependencies for chunk_gated_delta_rule_fwd" FORCE)
 
 # 上面只解决了"依赖算子的 kernel 源码参与编译"（libcust_opapi.so 的符号）。
