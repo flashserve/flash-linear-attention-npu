@@ -24,12 +24,12 @@ The optimized route consumes dO/rawG and writes dg/db directly in public token-m
 
 ## Tests
 
-The test directory is self-contained and drives the public V2 API directly; it does not depend on the public forward contract or modify `examples/chunk_kda.py`.
+The self-contained tests live under `tests/atk/chunk_kda_bwd` and drive the public V2 API directly; they do not depend on the public forward contract or modify `examples/chunk_kda.py`.
 
 ```bash
-bash fla/ops/ascendc/kda/chunk_kda_bwd_fused/tests/run_atk.sh
-python3 fla/ops/ascendc/kda/chunk_kda_bwd_fused/tests/test_chunk32_fused.py --device 0
-python3 fla/ops/ascendc/kda/chunk_kda_bwd_fused/tests/benchmark_chunk32_fused.py --device 0
+bash tests/atk/chunk_kda_bwd/run_atk.sh
+python3 tests/atk/chunk_kda_bwd/test_chunk32_fused.py --device 0
+python3 tests/atk/chunk_kda_bwd/benchmark_chunk32_fused.py --device 0
 ```
 
 The ATK cases cover H4/T256 and H4/T8192 with all seven backward outputs and an independent NumPy recurrence golden. The direct smoke script checks rejection of recompute, non-64-multiple T, non-BNSD, varlen, FP32 raw-G and rstd inputs, followed by a chunk64 regression. The benchmark reports real H96/T8192 median/p99 and includes host layout conversion and synchronization.
