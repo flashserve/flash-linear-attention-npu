@@ -94,7 +94,47 @@ with_bias=False、with_l2=False
 
 最初 single-BF16 P fused 在这 5 个 case 上均出现 `dv` 小值域比例超标，比例为 `2.896/2.315/2.581/2.375/2.404`；其中 T=3072 的 case 另有 `dA` 平均相对误差比例 `1.557 > 1.5`。当前高精度组合的结果见下节，不能继续用最初结果代表当前实现。
 
-## 3. 当前实测结果
+## 3. 为什么 fused 需要 exact-cache golden
+
+旧 executor 的 FP64 golden 并不是从原始输入重新生成全 FP64 forward caches 的理想参考，而是把公开 BF16 saved caches 转成 FP64 后执行 full-dL。它精确计算的是一组已经舍入的 cache，而不是未舍入的 forward 状态。
+
+no-W 与 full-dL 在精确数学上等价，但化简依赖：
+
+```text
+w    = Akk @ (beta·k·exp(g))
+u    = Akk @ (beta·v)
+vNew = u - w @ h
+```
+
+公开输入中的 Akk、w、u、vNew、h 分别保存为 BF16，因此上述恒等式在保存后的数值上不再严格成立。后续即使全部使用 FP64，也无法恢复 cache 舍入时丢失的信息。更重要的是，old golden 使用保存的 BF16 `w`，而 no-W 使用 Akk/beta·kE/vNew 等另一组舍入后的量；两者可以与理想参考产生不同误差。
+
+实测使用全 FP64 backward：
+
+| Case | 公开 BF16 caches：no-W/full-dL 最大 dA 差 | exact FP64 caches：最大 dA 差 |
+|---|---:|---:|
+| 0 | `5.9983833385502533e-7` | `1.0408340855860843e-17` |
+| 11 | `1.8932529662047228e-6` | `6.0715321659188248e-18` |
+
+这证明公式在精确 cache 下闭合，old golden 与 no-W 的差异来自 cache 精度，而不是后续 FP64 运算不足。
+
+以 exact-FP64-cache full-dL 为理想参考，no-W 在两个旧失败 case 上反而略接近理想值：
+
+| Case | 路线 | 最大绝对误差 | 平均绝对误差 |
+|---|---|---:|---:|
+| 0 | BF16-cache full-dL | `8.86348861406025e-6` | `7.340127071569298e-6` |
+| 0 | BF16-cache no-W + 全 FP64 | **`8.263650280205224e-6`** | **`7.304651106392133e-6`** |
+| 11 | BF16-cache full-dL | `1.1273052007146865e-5` | `5.172305242090435e-6` |
+| 11 | BF16-cache no-W + 全 FP64 | **`9.745599994974083e-6`** | **`4.427545424335631e-6`** |
+
+因此当前 fused ATK 使用以下参考定义：
+
+- **FP64 golden**：从相同原始输入调用 `build_inputs(exact_caches=True)`，重新生成 FP64 saved caches，再执行 full-dL；exact cache 下 full-dL 与 no-W 等价。
+- **低精度 benchmark**：保留原 full-dL、公开 BF16 caches 和原有 BF16 stage handoff，不降低 benchmark 精度，也不改变其数值结果。
+- **DUT**：继续使用与实际公开调用一致的 BF16 saved caches，不获得额外高精度输入。
+
+这是参考定义修正，不是 kernel 精度提升。旧 golden 下的 13/19 仅保留为历史对照，新参考结果必须重新运行 ATK 后报告。
+
+## 4. 旧 BF16-cache golden 下实测结果
 
 2026-12-03 使用 PR #1418 适配 executor、19-case JSON 和 High-res P + FP32-dkY + FP32-dv0 object，关闭额外 GM 预留后：
 
@@ -115,7 +155,7 @@ with_bias=False、with_l2=False
 
 新增 5 个 case 的 `dv` 均已通过。原 14-case 的失败为：case0 `dA/dBias`、case1 `dA`、case5 `dk` 小值域比例 `3.25`、case11 `dA`。当前 object SHA256 为 `7af1f69472f8c4e91368ff9006c9e9a542a8740c2d856a83aff5aebc735005a0`，报告保存在 `p_dv0_pr1418_19_verified_output`。
 
-### 3.1 最初 single-BF16 P fused 历史结果
+### 4.1 最初 single-BF16 P fused 历史结果
 
 以下结果只用于说明精度修改前的基线：
 
@@ -145,9 +185,9 @@ with_bias=False、with_l2=False
 
 新增常规 case 的失败仍集中在 `dv` 小值域和部分 `dA`，不能将 worktool 常规输入直接视为 fused 已通过。报告保存在本地测试结果目录 `pr1438-atk-output-pr1418-19-nogminit` 中。
 
-## 4. 原 V2 三阶段对照结果
+## 5. 原 V2 三阶段对照结果
 
-### 4.1 本文原 14 个 case 转 chunk64
+### 5.1 本文原 14 个 case 转 chunk64
 
 将原 14 个 case 的 chunk 从 32 改为 64，重新生成 cache，原 V2 使用未缩放 qg 并正常传入 W：
 
@@ -168,7 +208,7 @@ with_bias=False、with_l2=False
 
 这些结果说明三阶段也不是无条件的高精度标杆，但三阶段和 fused 不能直接混算通过率：三阶段只支持 chunk64，cache 分块和中间舍入不同；新增 5 个常规 case 不在本节 14-case 对照中。
 
-## 4. 相对 PR #1418 executor 的完整 diff
+## 6. 相对 PR #1418 executor 的完整 diff
 
 以下是从 PR #1418 原文件到当前 fused executor 的完整 unified diff，不是节选：
 
