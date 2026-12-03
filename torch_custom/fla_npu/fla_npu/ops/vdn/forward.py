@@ -14,6 +14,8 @@ _CORRECTION_BLOCK_BYTES = 32 * 2**20
 def _default_frame_tile(q, delta_rule="vdn_solve"):
     bytes_per_frame = q.size(1) * q.size(2) * q.size(3) * q.element_size()
     tile = 32 if 32 * bytes_per_frame <= _FEATURE_BLOCK_BYTES else 16
+    frames_in_budget = max(1, _FEATURE_BLOCK_BYTES // bytes_per_frame)
+    tile = min(tile, 1 << (frames_in_budget.bit_length() - 1))
     if delta_rule == "newton_schulz":
         # Bound the batch of square FP32 matrices across head counts.
         matrix_bytes_per_frame = q.size(1) * q.size(3) ** 2 * 4
@@ -37,8 +39,8 @@ def vdn_forward(q, k, v, beta, alpha, bounds, text_state=None, *, delta_rule="vd
     endpoints per frame. Both scans start from the optional FP32 value-by-key
     text_state or zeros. The result has the same shape and dtype as q.
 
-    Newton–Schulz assumes normalized keys, beta in [0, 1], and at most
-    405 tokens per frame. Disable HF32 for FP32 matrix products. short_conv
+    Newton–Schulz assumes normalized keys, beta in [0, 1], and scales the spectral bound
+    with the number of tokens above the original 405-token configuration. Disable HF32 for FP32 matrix products. short_conv
     maps feature names to spatial and temporal weights in a frame_size grid.
     """
     if q.device.type != "npu" or q.ndim != 4 or min(q.shape) < 1 or q.size(-1) != 128:
@@ -47,10 +49,14 @@ def vdn_forward(q, k, v, beta, alpha, bounds, text_state=None, *, delta_rule="vd
         frame_tile = _default_frame_tile(q, delta_rule)
     if type(frame_tile) is not int or frame_tile < 1 or frame_tile & (frame_tile - 1):
         raise ValueError("frame_tile must be a positive power of two")
+    # The feature kernels use 32-bit offsets inside a tile. Include the
+    # two-frame halo on either side before admitting a caller's tile limit.
+    elements_per_frame = q.size(1) * q.size(2) * q.size(3)
+    safe_frames = max(1, (2**31 - 1) // elements_per_frame - 4)
+    if frame_tile > safe_frames:
+        frame_tile = 1 << (safe_frames.bit_length() - 1)
     inverse_solver = None
     if delta_rule == "newton_schulz":
-        if q.size(2) > 405:
-            raise ValueError("spectral bound 405 requires at most 405 normalized keys per frame")
         inverse_solver = _select_inverse(frame_tile, q.size(1), q.size(3))
     elif delta_rule != "vdn_solve":
         raise ValueError(f"unsupported delta_rule: {delta_rule!r}")

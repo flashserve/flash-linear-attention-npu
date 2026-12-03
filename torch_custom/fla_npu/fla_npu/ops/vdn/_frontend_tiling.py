@@ -1,4 +1,4 @@
-"""CANN 9.2.1 host tiling for the manually embedded projection kernels."""
+"""Installed CANN host tiling for the manually embedded projection kernels."""
 import json
 import os
 from pathlib import Path

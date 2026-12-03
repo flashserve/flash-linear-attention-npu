@@ -1,7 +1,6 @@
 """Manually scheduled VDN kernel for 20- and 24-cube Ascend 910B devices."""
 from functools import lru_cache
 from pathlib import Path
-import os
 import struct
 
 import torch
@@ -12,14 +11,13 @@ from ..ascendc import _stable
 
 _PACKAGE = Path(__file__).resolve().parent
 _LIBRARY = _PACKAGE / "libvdn_pipeline_device.so"
-def _available():
-    version = Path(os.getenv("ASCEND_HOME_PATH", "")) / "compiler/version.info"
-    return (_LIBRARY.is_file() and version.is_file()
-            and "Version=9.2.1" in version.read_text().splitlines())
+_HAS_KERNEL = _LIBRARY.is_file()
 
 
-_HAS_KERNEL = _available()
-
+@lru_cache(maxsize=32)
+def _core_counts(device):
+    props = torch.npu.get_device_properties(device)
+    return (getattr(props, "cube_core_num", 0), getattr(props, "vector_core_num", 0))
 
 
 @lru_cache(maxsize=16)
@@ -91,9 +89,8 @@ def try_forward(q, k, v, beta, alpha, bounds, text_state, *, delta_rule, fuse_si
     import torch_npu
     if any(torch_npu.get_npu_format(t) not in (0, 2) for t in tensors):
         return None
-    props = torch.npu.get_device_properties(q.device)
-    cores = props.cube_core_num
-    if cores not in (20, 24) or props.vector_core_num != 2 * cores:
+    cores, vectors = _core_counts(q.device)
+    if cores not in (20, 24) or vectors != 2 * cores:
         return None
     # A small final bmm can tile Gram A along M/K differently from the full batch.
     # Use the reference frame plan's padded batch size to preserve its FP32 sum order.

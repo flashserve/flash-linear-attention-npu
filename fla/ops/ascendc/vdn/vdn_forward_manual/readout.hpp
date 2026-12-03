@@ -30,7 +30,7 @@ CATLASS_DEVICE void Project(GM_ADDR q,GM_ADDR state,GM_ADDR out,int matrices,int
     Gemm::Tile::TileMmad<Arch::AtlasA2,A,B,void> mm;
     AscendC::GlobalTensor<T> Q,S,Y;
     Q.SetGlobalBuffer((__gm__ T*)q); S.SetGlobalBuffer((__gm__ T*)state);Y.SetGlobalBuffer((__gm__ T*)out);
-    AscendC::SetHF32Mode(AscendC::HF32Mode::DISABLE);
+    AscendC::SetHF32Mode(false);
     const auto lb=Bm::template MakeLayout<T>(D,D);
     for(int job=AscendC::GetBlockIdx();job<matrices;job+=AscendC::GetBlockNum()) {
         inB(b,S[int64_t(job)*D*D],lb,layout::ColumnMajor{D,D});

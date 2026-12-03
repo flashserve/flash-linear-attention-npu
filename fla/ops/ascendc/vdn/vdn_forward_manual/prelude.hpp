@@ -13,16 +13,16 @@ __aicore__ inline void CastAlphaInputs(Addresses& g) {
         GM_ADDR dst=g.p[K32]+offset*sizeof(float);
 #if defined(__DAV_VEC__)
         constexpr int chunk=2048;
-        LocalTensor<bfloat16_t> buffer(TPosition::VECCALC,0,chunk);
-        LocalTensor<float> result(TPosition::VECCALC,chunk*2,chunk);
-        GlobalTensor<bfloat16_t> source; GlobalTensor<float> converted;
+        AscendC::LocalTensor<bfloat16_t> buffer(AscendC::TPosition::VECCALC,0,chunk);
+        AscendC::LocalTensor<float> result(AscendC::TPosition::VECCALC,chunk*2,chunk);
+        AscendC::GlobalTensor<bfloat16_t> source; AscendC::GlobalTensor<float> converted;
         source.SetGlobalBuffer((__gm__ bfloat16_t*)g.extra[i]);
         converted.SetGlobalBuffer((__gm__ float*)dst);
         for(int first=GetBlockIdx()*chunk;first<sizes[i];first+=GetBlockNum()*GetSubBlockNum()*chunk){
             const uint32_t count=sizes[i]-first<chunk?sizes[i]-first:chunk;
             DataCopyPad(buffer,source[first],{1,count*2,0,0,0},{false,0,0,0});
             PipeBarrier<PIPE_ALL>();
-            Cast(result,buffer,RoundMode::CAST_NONE,count);
+            Cast(result,buffer,AscendC::RoundMode::CAST_NONE,count);
             PipeBarrier<PIPE_ALL>();
             DataCopyPad(converted[first],result,{1,count*4,0,0,0});
             PipeBarrier<PIPE_ALL>();
@@ -50,9 +50,9 @@ __aicore__ inline void Matrix(GM_ADDR ap,GM_ADDR bp,GM_ADDR cp,int batch,int m,i
     typename Copy::CopyGmToL1A inA;typename Copy::CopyGmToL1B inB;
     typename Copy::CopyL1ToL0A loadA;typename Copy::CopyL1ToL0B loadB;
     typename Copy::CopyL0CToGm save;Gemm::Tile::TileMmad<Arch::AtlasA2,A,B,void> mm;
-    GlobalTensor<T> aG,bG,cG;
+    AscendC::GlobalTensor<T> aG,bG,cG;
     aG.SetGlobalBuffer((__gm__ T*)ap);bG.SetGlobalBuffer((__gm__ T*)bp);cG.SetGlobalBuffer((__gm__ T*)cp);
-    SetHF32Mode(HF32Mode::DISABLE);
+    SetHF32Mode(false);
     const int mt=(m+31)/32,nt=(n+63)/64;
     for(int job=GetBlockIdx();job<batch*mt*nt;job+=GetBlockNum()){
         const int j=job/(mt*nt),r=(job/nt%mt)*32,col=(job%nt)*64;
@@ -78,10 +78,10 @@ __aicore__ inline void Matrix(GM_ADDR ap,GM_ADDR bp,GM_ADDR cp,int batch,int m,i
 __aicore__ inline GM_ADDR PackText(Addresses g,int input,int stride,GM_ADDR workspace) {
     const int rowStride=g.textStride[stride], headStride=g.textStride[stride+1];
     if(rowStride==g.h*128 && headStride==128) return g.extra[input];
-    GlobalTensor<uint16_t> source,dest;
+    AscendC::GlobalTensor<uint16_t> source,dest;
     source.SetGlobalBuffer((__gm__ uint16_t*)g.extra[input]);
     dest.SetGlobalBuffer((__gm__ uint16_t*)workspace);
-    LocalTensor<uint16_t> ub(TPosition::VECCALC,0,32*128);
+    AscendC::LocalTensor<uint16_t> ub(AscendC::TPosition::VECCALC,0,32*128);
     const int tiles=(g.length+31)/32;
     for(int job=GetBlockIdx();job<g.h*tiles;job+=GetBlockNum()*GetSubBlockNum()){
         const int head=job/tiles,first=(job%tiles)*32;
@@ -97,9 +97,9 @@ __aicore__ inline GM_ADDR PackText(Addresses g,int input,int stride,GM_ADDR work
 __aicore__ inline GM_ADDR PackBeta(Addresses g) {
     const int headStride=g.textStride[4],rowStride=g.textStride[5];
     if(headStride==g.length && rowStride==1) return g.extra[7];
-    GlobalTensor<uint16_t> src,dst;
+    AscendC::GlobalTensor<uint16_t> src,dst;
     src.SetGlobalBuffer((__gm__ uint16_t*)g.extra[7]);dst.SetGlobalBuffer((__gm__ uint16_t*)g.p[Y]);
-    LocalTensor<uint16_t> ub(TPosition::VECCALC,0,64*16);
+    AscendC::LocalTensor<uint16_t> ub(AscendC::TPosition::VECCALC,0,64*16);
     const int tiles=(g.length+63)/64;
     for(int job=GetBlockIdx();job<g.h*tiles;job+=GetBlockNum()*GetSubBlockNum()){
         const int head=job/tiles,first=(job%tiles)*64;
@@ -115,12 +115,12 @@ __aicore__ inline GM_ADDR PackBeta(Addresses g) {
     return g.p[Y];
 }
 __aicore__ inline void Gate(Addresses g, GM_ADDR delta) {
-    GlobalTensor<float> x,bias,scale,result;
+    AscendC::GlobalTensor<float> x,bias,scale,result;
     x.SetGlobalBuffer((__gm__ float*)delta);bias.SetGlobalBuffer((__gm__ float*)g.extra[3]);
     scale.SetGlobalBuffer((__gm__ float*)g.extra[4]);result.SetGlobalBuffer((__gm__ float*)g.p[Alpha]);
-    LocalTensor<float> v(TPosition::VECCALC,0,128*5);
-    LocalTensor<uint8_t> roundedOne(TPosition::VECCALC,4096,32);
-    LocalTensor<uint8_t> aboveThreshold(TPosition::VECCALC,4128,32);
+    AscendC::LocalTensor<float> v(AscendC::TPosition::VECCALC,0,128*5);
+    AscendC::LocalTensor<uint8_t> roundedOne(AscendC::TPosition::VECCALC,4096,32);
+    AscendC::LocalTensor<uint8_t> aboveThreshold(AscendC::TPosition::VECCALC,4128,32);
     for(int j=GetBlockIdx();j<g.f*g.h;j+=GetBlockNum()*GetSubBlockNum()){
         int h=j%g.h;DataCopy(v,x[j*128],128);DataCopy(v[128],bias[h*128],128);
         Duplicate(v[256],scale.GetValue(h),128);PipeBarrier<PIPE_ALL>();
@@ -168,8 +168,8 @@ __aicore__ inline void Run(Addresses g) {
         const auto v=PackText(g,6,2,g.p[WK32]);
         g.extra[7]=PackBeta(g);
         SyncAll<true>();
-        JyKV(0,nullptr,nullptr,k,v,g.extra[7],g.p[Key],g.p[Value],1,g.h,g.length,
-             GetBlockNum()*GetSubBlockNum(),1,1,GetBlockIdx());
+        VdnFeatures::Run<VdnFeatures::Kind::Key, false>(k, nullptr, nullptr, g.p[Key], g.h, g.length, 0, 1, 1);
+        VdnFeatures::Run<VdnFeatures::Kind::Value, false>(v, nullptr, g.extra[7], g.p[Value], g.h, g.length, 0, 1, 1);
 #endif
     }
     SyncAll<false>();
@@ -189,9 +189,9 @@ __aicore__ inline void Run(Addresses g) {
 #endif
     SyncAll<false>();
 #if defined(__DAV_VEC__)
-    JyInit(0,nullptr,nullptr,g.p[GramA],g.p[NegativeMatrix],g.p[First],g.h,GetBlockNum()*GetSubBlockNum(),1,1,GetBlockIdx());
+    VdnFeatures::Initialize(g.p[GramA], g.p[NegativeMatrix], g.p[First], g.h);
     PipeBarrier<PIPE_ALL>();
-    LocalTensor<float> ub(TPosition::VECCALC,0,16384);GlobalTensor<float> eye,x;
+    AscendC::LocalTensor<float> ub(AscendC::TPosition::VECCALC,0,16384);AscendC::GlobalTensor<float> eye,x;
     eye.SetGlobalBuffer((__gm__ float*)g.p[Eye]);x.SetGlobalBuffer((__gm__ float*)g.p[First]);
 #endif
     SyncAll<false>();
@@ -209,7 +209,7 @@ __aicore__ inline void Run(Addresses g) {
 #endif
     SyncAll<false>();
 #if defined(__DAV_VEC__)
-    GlobalTensor<float> inj,seed;inj.SetGlobalBuffer((__gm__ float*)g.p[Trans]);seed.SetGlobalBuffer((__gm__ float*)g.p[Seed]);
+    AscendC::GlobalTensor<float> inj,seed;inj.SetGlobalBuffer((__gm__ float*)g.p[Trans]);seed.SetGlobalBuffer((__gm__ float*)g.p[Seed]);
     for(int j=GetBlockIdx();j<g.h;j+=GetBlockNum()*GetSubBlockNum()){
         DataCopy(ub,inj[j*16384],16384);PipeBarrier<PIPE_ALL>();Muls(ub,ub,0.5f,16384);PipeBarrier<PIPE_ALL>();
         DataCopy(seed[j*16384],ub,16384);PipeBarrier<PIPE_ALL>();

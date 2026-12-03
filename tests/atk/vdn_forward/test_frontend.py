@@ -87,20 +87,21 @@ class TestFrontend(unittest.TestCase):
         def lookup(name):
             fn = original(name)
             def invoke(*values):
-                fn(*values)
+                result = fn(*values)
                 if name=="npu_vdn_pipeline_from_features":
                     observed.extend((values[4],values[6]))
+                return result
             return invoke
         with patch.object(stable,"_op",lookup):
             out = mod.vdn_forward_from_features(*args[:4],args[5],frame_mean=mean,down_weight=down,up_weight=up,
                     dt_bias=dt_bias,a_log=a_log,text_k=tk,text_v=tv,text_beta=beta,**options)
         frontend = importlib.import_module("fla_npu.ops.vdn.frontend")
-        soc = torch.npu.get_device_name(device)
-        if (frontend._manual._HAS_KERNEL and (frontend._manual._PACKAGE/"manual_tiling"/(soc+"-frontend.json.z")).is_file()):
+        if (frontend._device_soc(device) and frontend._manual._core_counts(device) in ((20, 40), (24, 48))
+                and frontend._host_tables(f, h, mean.shape[1], length, frontend._device_soc(device))):
             self.assertTrue(observed)
         if observed:
             self.assertTrue(torch.equal(observed[0].view(torch.int32),args[4].view(torch.int32)))
             if length:
                 self.assertTrue(torch.equal(observed[1].view(torch.int32),args[6].view(torch.int32)))
-        self.assertTrue(torch.equal(out.view(torch.int16),old.view(torch.int16)))
+        self.assertTrue(torch.equal(out.cpu().view(torch.int16),old.cpu().view(torch.int16)))
         check(out,expected(apply_short_conv(case,(27,15),weights)))

@@ -5,25 +5,18 @@ import math
 from pathlib import Path
 import subprocess
 import sys
-import zlib
+import os
 
 import torch
 import torch.nn.functional as F
 
 from . import _manual
+from ._newton import inverse_correction, schedule
 from .forward import _default_frame_tile, vdn_forward
 
 
 @lru_cache(maxsize=128)
 def _host_tables(frames, heads, width, length, soc):
-    path=Path(__file__).with_name("manual_tiling") / (soc+"-frontend.json.z")
-    if path.exists():
-        presets=json.loads(zlib.decompress(path.read_bytes()))
-        keys=[f"down-{frames}-{width}",f"up-{frames}-{heads}"]
-        if length:
-            keys.extend((f"a-{heads}-{length}",f"b-{heads}-{length}"))
-        if all(key in presets for key in keys):
-            return [presets[keys[0]],presets[keys[1]],"".join(presets[k] for k in keys[2:])]
     # OPP stores the active SoC in process-global state. Isolate it from model execution.
     worker = Path(__file__).with_name("_frontend_tiling.py")
     result = subprocess.run([sys.executable,str(worker),*map(str,(frames,heads,width,length,soc))],
@@ -45,7 +38,10 @@ def _device_tables(device, stream, frames, heads, width, length, soc):
 @lru_cache(maxsize=32)
 def _device_soc(device):
     soc = torch.npu.get_device_name(device)
-    if soc in ("Ascend910B2", "Ascend910B3") and (Path(__file__).with_name("manual_tiling") / (soc+"-frontend.json.z")).is_file():
+    stamp = Path(__file__).with_name("manual_tiling") / "frontend.version"
+    runtime = Path(os.getenv("ASCEND_HOME_PATH", "")) / "compiler/version.info"
+    if (soc.startswith("Ascend910B") and stamp.is_file() and runtime.is_file()
+            and stamp.read_text().strip() in runtime.read_text().splitlines()):
         return soc
     return None
 
@@ -62,7 +58,29 @@ def _text_state(k,v,beta,steps,scale):
     two_eye = eye*2
     for _ in range(steps):
         x = x @ (two_eye-m@x)
-    return (b@x)*0.5
+    state = b @ x
+    if k.size(0) > 4096:
+        # Apply the low inverse component to B separately. Rounding X+dX
+        # first would discard the correction for long, ill-conditioned text.
+        for first in range(0, x.size(0), 8):
+            rows = slice(first, first + 8)
+            dx = inverse_correction(m[rows], x[rows], eye)
+            state[rows].add_(torch.bmm(b[rows], dx))
+    return state * 0.5
+
+
+def _bounded_text_state(k, v, beta, steps, scale):
+    length, heads, dim = k.shape
+    # Split independent heads, preserving the full token reduction for both
+    # Gram matrices and the BF16 rounding boundary of the value Gram.
+    heads_per_block = max(1, (128 * 2**20) // (length * dim * 4))
+    if heads <= heads_per_block:
+        return _text_state(k, v, beta, steps, scale)
+    state = k.new_empty((heads, dim, dim), dtype=torch.float32)
+    for first in range(0, heads, heads_per_block):
+        block = slice(first, first + heads_per_block)
+        state[block] = _text_state(k[:, block], v[:, block], beta[block], steps, scale)
+    return state
 
 
 def vdn_forward_from_features(q,k,v,beta,bounds,*,frame_mean,down_weight,up_weight,
@@ -105,7 +123,7 @@ def vdn_forward_from_features(q,k,v,beta,bounds,*,frame_mean,down_weight,up_weig
             tk=tv=tb=q.new_empty(0)
         tables=None
         if (_manual._HAS_KERNEL and down_weight.shape[0]==128 and 64<=f<=96 and 4<=h<=16
-            and s==405 and 0<mean.shape[1]<=65536 and length<=f*s and not torch.npu.is_current_stream_capturing()
+            and s==405 and 0<mean.shape[1]<=65536 and length<=min(4096,f*s) and not torch.npu.is_current_stream_capturing()
             and not torch.npu.matmul.allow_hf32 and torch.are_deterministic_algorithms_enabled()):
             soc=_device_soc(q.device)
             if soc is not None:
@@ -131,5 +149,7 @@ def vdn_forward_from_features(q,k,v,beta,bounds,*,frame_mean,down_weight,up_weig
         mean,wd,wu,bias,alog=(x.float() for x in (mean,wd,wu,bias,alog))
         delta=F.linear(F.linear(mean,wd),wu)+bias
         alpha=torch.exp(-alog.exp().view(1,h,1)*F.softplus(delta.reshape(f,h,d)))
-        state=_text_state(tk,tv,tb,steps,scale) if length else None
+        if length > 4096:
+            scale, steps = schedule(length * (1.0 + 1.0 / 32))
+        state=_bounded_text_state(tk,tv,tb,steps,scale) if length else None
         return vdn_forward(q,k,v,beta,alpha,bounds,state,**kw)
