@@ -20,7 +20,7 @@ export CI_ROOT="${CI_ROOT:-$HOME/ci}"
    root 镜像默认使用 `--privileged` 和 `ASCEND_RT_VISIBLE_DEVICES`。非 root 镜像只挂载选中的计算卡与管理设备。若把其他任务占用的卡也暴露给容器，驱动枚举时可能返回 `EBUSY`，导致 `aclInit 507899`。
 
 2. **Example ST 使用容器内的逻辑卡号。**
-   例如，非 root 容器只挂载宿主机的 `/dev/davinci2` 时，CANN 将它编号为逻辑卡 `0`，PyTorch example 使用默认的 `CI_CONTAINER_DEVICE=0`。
+   例如，非 root 容器只挂载宿主机的 `/dev/davinci2` 时，CANN 将它编号为逻辑卡 `0`。启动脚本固定传入 `CI_CONTAINER_DEVICE=0`，即使宿主机设置了其他卡号，Example ST 也使用逻辑卡 `0`。
 
 3. **Example ST 必跑，shape 由用例文件统一管理。**
    CI 默认执行 `ci/example_st_cases.json` 中 `enabled=true` 的用例。当前 `case1_current_default` 保持原始 shape；后续 GVA、`Vdim=256` 等场景通过新增用例显式配置 `B`、`T`、`chunk_size`、`query_head`、`value_head`、`Kdim`、`Vdim` 等 shape 字段，以及 `gate_source`、`gate_function`、`initial_state`、`output_final_state`、`qk_l2norm` 等行为字段。

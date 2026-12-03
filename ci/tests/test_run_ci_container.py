@@ -20,7 +20,7 @@ class RunCiContainerTests(unittest.TestCase):
     def run_ci(self, root, *, run_status=0, cleanup_status=0, write_id=True, interrupt=False,
                broad_tmp=False, host_arch="x86_64", image_platform="linux/amd64", image_present=True,
                smoke=False, allowlist="", devices=((0, "OK"),), idle=(), soc="ascend910b", probe=False,
-               image_user="", driver_errors=None, require_preloaded=False,
+               image_user="", driver_errors=None, require_preloaded=False, container_device="",
                npu_smi='printf "%s\\n" "$TEST_NPU_INFO"'):
         repo = root / "repo"
         (repo / "ci").mkdir(parents=True)
@@ -111,6 +111,7 @@ class RunCiContainerTests(unittest.TestCase):
             CI_IMAGE="test-image",
             CI_DOCKERFILE=dockerfile,
             CI_CONTAINER_NAME="ci-test",
+            CI_CONTAINER_DEVICE=container_device,
             CI_REQUIRE_PRELOADED_IMAGE=str(require_preloaded).lower(),
             CI_REBUILD_IMAGE="false",
             CI_REQUIRE_HEALTHY_NPU="false",
@@ -222,6 +223,18 @@ class RunCiContainerTests(unittest.TestCase):
                     self.assertIn(arg, job)
                 locks = sorted(p.name for p in Path(env["CI_NPU_LOCK_DIR"]).iterdir())
                 self.assertEqual(locks, [f"fla-npu-ci-npu-{card}.lock" for card in visible.split(",")])
+
+    def test_st_device_override_only_applies_when_devices_are_not_isolated(self):
+        for image_user, expected_device in (("1000:1000", "0"), ("root", "1")):
+            with self.subTest(image_user=image_user), tempfile.TemporaryDirectory() as temporary:
+                result, calls, _ = self.run_ci(
+                    Path(temporary), image_user=image_user, container_device="1", allowlist="192.0.2.12",
+                    devices=((4, "OK"), (7, "OK")), idle=(4, 7),
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                job = next(call for call in calls if "--cidfile" in call)
+                self.assertEqual([arg for arg in job if arg.startswith("CI_CONTAINER_DEVICE=")],
+                                 [f"CI_CONTAINER_DEVICE={expected_device}"])
 
     def test_preferred_a5_stops_at_first_usable_card_and_keeps_host_cpu_count(self):
         import fcntl

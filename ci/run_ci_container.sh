@@ -402,6 +402,7 @@ visibility_args=()
 if [[ "$selection_mode" == --idle-healthy ]]; then
     # CANN and npu-smi number the isolated device nodes from zero.
     container_selected_device=0
+    CI_CONTAINER_DEVICE=0
 else
     visibility_args=(-e ASCEND_RT_VISIBLE_DEVICES="$visible_devices")
 fi
