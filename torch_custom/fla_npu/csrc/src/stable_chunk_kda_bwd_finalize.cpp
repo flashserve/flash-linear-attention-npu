@@ -51,13 +51,16 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor> run_npu_chunk
     if (output_layout == 0 || output_layout == 2) {
         std::swap(qkvShape.at(first), qkvShape.at(first + 1));
     }
-    auto betaShape = qkvShape;
+    auto valueShape = meta_of(v).sizes;
+    if (valueShape.size() != meta.sizes.size()) throw std::invalid_argument("finalize v rank must match q");
+    if (output_layout == 0 || output_layout == 2) std::swap(valueShape.at(first), valueShape.at(first+1));
+    auto betaShape = valueShape;
     betaShape.pop_back();
     Tensor dq = allocate_sizes(qkvShape, kBFloat16, meta);
     Tensor dk = allocate_sizes(qkvShape, kBFloat16, meta);
-    Tensor dv = allocate_sizes(qkvShape, kBFloat16, meta);
+    Tensor dv = allocate_sizes(valueShape, kBFloat16, meta);
     Tensor db = allocate_sizes(betaShape, meta_of(beta).scalar_type, meta);
-    Tensor dg = allocate_sizes(qkvShape, meta_of(raw_g).scalar_type, meta);
+    Tensor dg = allocate_sizes(valueShape, meta_of(raw_g).scalar_type, meta);
     Tensor da = allocate_sizes(meta_of(a_log).sizes, kFloat, meta);
     Tensor dbias = allocate_sizes(meta_of(dt_bias).sizes, kFloat, meta);
     FLA_STABLE_EXEC(

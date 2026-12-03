@@ -1,0 +1,450 @@
+[
+  {
+    "id": 0,
+    "default_seed": 20261303,
+    "name": "finalize_gva_extra_0",
+    "api": "pytorch",
+    "version": "v2.1",
+    "api_type": "executor_chunk_kda_bwd_finalize_gva",
+    "aclnn_api_type": "aclnn_chunk_kda_bwd_finalize",
+    "aclnn_name": "ChunkKdaBwdFinalize",
+    "backward": false,
+    "standard": {
+      "acc": {
+        "cv_fused_double_benchmark": {
+          "max_re_ratio": 5,
+          "avg_re_ratio": 1.5,
+          "root_mean_squared_ratio": 1.5
+        }
+      },
+      "perf": "not_key"
+    },
+    "outputs": null,
+    "inputs": [
+      {
+        "name": "marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": false
+      },
+      {
+        "name": "case_id",
+        "type": "attr",
+        "required": true,
+        "dtype": "int",
+        "shape": null,
+        "range_values": 0,
+        "backward": false
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"case_id\": 0, \"B\": 1, \"H\": 32, \"HK\": 16, \"HV\": 32, \"ratio\": 2, \"T\": 129, \"lengths\": null, \"norm\": false, \"beta_mode\": 0, \"output_layout\": \"BNSD\", \"lower_bound\": -0.5, \"scale\": 0.08838834764831845, \"gate_mode\": \"ordinary\", \"beta_dtype\": \"fp32\", \"raw_g_dtype\": \"bf16\", \"rank\": 4, \"metadata\": \"explicit\", \"expected_tiling_key\": null, \"soc\": \"A2/A3\", \"seed\": 20261303}",
+        "backward": false
+      }
+    ]
+  },
+  {
+    "id": 1,
+    "default_seed": 20261304,
+    "name": "finalize_gva_extra_1",
+    "api": "pytorch",
+    "version": "v2.1",
+    "api_type": "executor_chunk_kda_bwd_finalize_gva",
+    "aclnn_api_type": "aclnn_chunk_kda_bwd_finalize",
+    "aclnn_name": "ChunkKdaBwdFinalize",
+    "backward": false,
+    "standard": {
+      "acc": {
+        "cv_fused_double_benchmark": {
+          "max_re_ratio": 5,
+          "avg_re_ratio": 1.5,
+          "root_mean_squared_ratio": 1.5
+        }
+      },
+      "perf": "not_key"
+    },
+    "outputs": null,
+    "inputs": [
+      {
+        "name": "marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": false
+      },
+      {
+        "name": "case_id",
+        "type": "attr",
+        "required": true,
+        "dtype": "int",
+        "shape": null,
+        "range_values": 1,
+        "backward": false
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"case_id\": 1, \"B\": 1, \"H\": 48, \"HK\": 16, \"HV\": 48, \"ratio\": 3, \"T\": 129, \"lengths\": [0, 1, 64, 64, 0], \"norm\": true, \"beta_mode\": 0, \"output_layout\": \"TND\", \"lower_bound\": -0.5, \"scale\": 0.08838834764831845, \"gate_mode\": \"ordinary\", \"beta_dtype\": \"fp32\", \"raw_g_dtype\": \"fp32\", \"rank\": 3, \"metadata\": \"explicit\", \"expected_tiling_key\": null, \"soc\": \"A2/A3\", \"seed\": 20261304}",
+        "backward": false
+      }
+    ]
+  },
+  {
+    "id": 2,
+    "default_seed": 20261305,
+    "name": "finalize_gva_extra_2",
+    "api": "pytorch",
+    "version": "v2.1",
+    "api_type": "executor_chunk_kda_bwd_finalize_gva",
+    "aclnn_api_type": "aclnn_chunk_kda_bwd_finalize",
+    "aclnn_name": "ChunkKdaBwdFinalize",
+    "backward": false,
+    "standard": {
+      "acc": {
+        "cv_fused_double_benchmark": {
+          "max_re_ratio": 5,
+          "avg_re_ratio": 1.5,
+          "root_mean_squared_ratio": 1.5
+        }
+      },
+      "perf": "not_key"
+    },
+    "outputs": null,
+    "inputs": [
+      {
+        "name": "marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": false
+      },
+      {
+        "name": "case_id",
+        "type": "attr",
+        "required": true,
+        "dtype": "int",
+        "shape": null,
+        "range_values": 2,
+        "backward": false
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"case_id\": 2, \"B\": 1, \"H\": 128, \"HK\": 16, \"HV\": 128, \"ratio\": 8, \"T\": 16, \"lengths\": null, \"norm\": true, \"beta_mode\": 0, \"output_layout\": \"BSND\", \"lower_bound\": -0.5, \"scale\": 0.08838834764831845, \"gate_mode\": \"ordinary\", \"beta_dtype\": \"fp32\", \"raw_g_dtype\": \"bf16\", \"rank\": 4, \"metadata\": \"explicit\", \"expected_tiling_key\": null, \"soc\": \"A2/A3\", \"seed\": 20261305}",
+        "backward": false
+      }
+    ]
+  },
+  {
+    "id": 3,
+    "default_seed": 20261306,
+    "name": "finalize_gva_extra_3",
+    "api": "pytorch",
+    "version": "v2.1",
+    "api_type": "executor_chunk_kda_bwd_finalize_gva",
+    "aclnn_api_type": "aclnn_chunk_kda_bwd_finalize",
+    "aclnn_name": "ChunkKdaBwdFinalize",
+    "backward": false,
+    "standard": {
+      "acc": {
+        "cv_fused_double_benchmark": {
+          "max_re_ratio": 5,
+          "avg_re_ratio": 1.5,
+          "root_mean_squared_ratio": 1.5
+        }
+      },
+      "perf": "not_key"
+    },
+    "outputs": null,
+    "inputs": [
+      {
+        "name": "marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": false
+      },
+      {
+        "name": "case_id",
+        "type": "attr",
+        "required": true,
+        "dtype": "int",
+        "shape": null,
+        "range_values": 3,
+        "backward": false
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"case_id\": 3, \"B\": 1, \"H\": 3, \"HK\": 3, \"HV\": 3, \"ratio\": 1, \"T\": 65, \"lengths\": null, \"norm\": false, \"beta_mode\": 0, \"output_layout\": \"NTD\", \"lower_bound\": -0.5, \"scale\": 0.08838834764831845, \"gate_mode\": \"ordinary\", \"beta_dtype\": \"fp32\", \"raw_g_dtype\": \"fp32\", \"rank\": 3, \"metadata\": \"explicit\", \"expected_tiling_key\": null, \"soc\": \"A2/A3\", \"seed\": 20261306}",
+        "backward": false
+      }
+    ]
+  },
+  {
+    "id": 4,
+    "default_seed": 20261307,
+    "name": "finalize_gva_extra_4",
+    "api": "pytorch",
+    "version": "v2.1",
+    "api_type": "executor_chunk_kda_bwd_finalize_gva",
+    "aclnn_api_type": "aclnn_chunk_kda_bwd_finalize",
+    "aclnn_name": "ChunkKdaBwdFinalize",
+    "backward": false,
+    "standard": {
+      "acc": {
+        "cv_fused_double_benchmark": {
+          "max_re_ratio": 5,
+          "avg_re_ratio": 1.5,
+          "root_mean_squared_ratio": 1.5
+        }
+      },
+      "perf": "not_key"
+    },
+    "outputs": null,
+    "inputs": [
+      {
+        "name": "marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": false
+      },
+      {
+        "name": "case_id",
+        "type": "attr",
+        "required": true,
+        "dtype": "int",
+        "shape": null,
+        "range_values": 4,
+        "backward": false
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"case_id\": 4, \"B\": 1, \"H\": 3, \"HK\": 3, \"HV\": 3, \"ratio\": 1, \"T\": 65, \"lengths\": [0, 1, 64], \"norm\": true, \"beta_mode\": 0, \"output_layout\": \"TND\", \"lower_bound\": -0.5, \"scale\": 0.08838834764831845, \"gate_mode\": \"ordinary\", \"beta_dtype\": \"fp32\", \"raw_g_dtype\": \"bf16\", \"rank\": 3, \"metadata\": \"explicit\", \"expected_tiling_key\": null, \"soc\": \"A2/A3\", \"seed\": 20261307}",
+        "backward": false
+      }
+    ]
+  },
+  {
+    "id": 5,
+    "default_seed": 20261308,
+    "name": "finalize_gva_extra_5",
+    "api": "pytorch",
+    "version": "v2.1",
+    "api_type": "executor_chunk_kda_bwd_finalize_gva",
+    "aclnn_api_type": "aclnn_chunk_kda_bwd_finalize",
+    "aclnn_name": "ChunkKdaBwdFinalize",
+    "backward": false,
+    "standard": {
+      "acc": {
+        "cv_fused_double_benchmark": {
+          "max_re_ratio": 5,
+          "avg_re_ratio": 1.5,
+          "root_mean_squared_ratio": 1.5
+        }
+      },
+      "perf": "not_key"
+    },
+    "outputs": null,
+    "inputs": [
+      {
+        "name": "marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": false
+      },
+      {
+        "name": "case_id",
+        "type": "attr",
+        "required": true,
+        "dtype": "int",
+        "shape": null,
+        "range_values": 5,
+        "backward": false
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"case_id\": 5, \"B\": 1, \"H\": 3, \"HK\": 1, \"HV\": 3, \"ratio\": 3, \"T\": 33, \"lengths\": null, \"norm\": false, \"beta_mode\": 1, \"output_layout\": \"NTD\", \"lower_bound\": -0.5, \"scale\": 0.08838834764831845, \"gate_mode\": \"ordinary\", \"beta_dtype\": \"fp32\", \"raw_g_dtype\": \"fp32\", \"rank\": 3, \"metadata\": \"explicit\", \"expected_tiling_key\": null, \"soc\": \"A2/A3\", \"seed\": 20261308}",
+        "backward": false
+      }
+    ]
+  },
+  {
+    "id": 6,
+    "default_seed": 20261309,
+    "name": "finalize_gva_extra_6",
+    "api": "pytorch",
+    "version": "v2.1",
+    "api_type": "executor_chunk_kda_bwd_finalize_gva",
+    "aclnn_api_type": "aclnn_chunk_kda_bwd_finalize",
+    "aclnn_name": "ChunkKdaBwdFinalize",
+    "backward": false,
+    "standard": {
+      "acc": {
+        "cv_fused_double_benchmark": {
+          "max_re_ratio": 5,
+          "avg_re_ratio": 1.5,
+          "root_mean_squared_ratio": 1.5
+        }
+      },
+      "perf": "not_key"
+    },
+    "outputs": null,
+    "inputs": [
+      {
+        "name": "marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": false
+      },
+      {
+        "name": "case_id",
+        "type": "attr",
+        "required": true,
+        "dtype": "int",
+        "shape": null,
+        "range_values": 6,
+        "backward": false
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"case_id\": 6, \"B\": 1, \"H\": 21, \"HK\": 3, \"HV\": 21, \"ratio\": 7, \"T\": 65, \"lengths\": [0, 32, 33, 0], \"norm\": true, \"beta_mode\": 2, \"output_layout\": \"TND\", \"lower_bound\": -0.5, \"scale\": 0.08838834764831845, \"gate_mode\": \"ordinary\", \"beta_dtype\": \"fp32\", \"raw_g_dtype\": \"bf16\", \"rank\": 3, \"metadata\": \"explicit\", \"expected_tiling_key\": null, \"soc\": \"A2/A3\", \"seed\": 20261309}",
+        "backward": false
+      }
+    ]
+  },
+  {
+    "id": 7,
+    "default_seed": 20261310,
+    "name": "finalize_gva_extra_7",
+    "api": "pytorch",
+    "version": "v2.1",
+    "api_type": "executor_chunk_kda_bwd_finalize_gva",
+    "aclnn_api_type": "aclnn_chunk_kda_bwd_finalize",
+    "aclnn_name": "ChunkKdaBwdFinalize",
+    "backward": false,
+    "standard": {
+      "acc": {
+        "cv_fused_double_benchmark": {
+          "max_re_ratio": 5,
+          "avg_re_ratio": 1.5,
+          "root_mean_squared_ratio": 1.5
+        }
+      },
+      "perf": "not_key"
+    },
+    "outputs": null,
+    "inputs": [
+      {
+        "name": "marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": false
+      },
+      {
+        "name": "case_id",
+        "type": "attr",
+        "required": true,
+        "dtype": "int",
+        "shape": null,
+        "range_values": 7,
+        "backward": false
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"case_id\": 7, \"B\": 1, \"H\": 16, \"HK\": 1, \"HV\": 16, \"ratio\": 16, \"T\": 129, \"lengths\": null, \"norm\": true, \"beta_mode\": 0, \"output_layout\": \"BNSD\", \"lower_bound\": -0.5, \"scale\": 0.08838834764831845, \"gate_mode\": \"ordinary\", \"beta_dtype\": \"fp32\", \"raw_g_dtype\": \"fp32\", \"rank\": 4, \"metadata\": \"explicit\", \"expected_tiling_key\": null, \"soc\": \"A2/A3\", \"seed\": 20261310}",
+        "backward": false
+      }
+    ]
+  }
+]

@@ -97,7 +97,7 @@ public:
         const size_t base = tokenRank == 3 ? 0 : 1;
         tiling_.B = base == 0 ? 1 : k.GetDim(0);
         tiling_.NQ = q.GetDim(base);
-        tiling_.NV = k.GetDim(base);
+        tiling_.NV = v.GetDim(base);
         tiling_.T = k.GetDim(base + 1);
         tiling_.K = k.GetDim(base + 2);
         tiling_.V = v.GetDim(base + 2);
@@ -119,10 +119,11 @@ public:
             tiling_.totalChunkNum = tiling_.B * tiling_.denseChunkNum;
             tiling_.seqNum = tiling_.B;
         }
-        if (tiling_.B <= 0 || tiling_.NQ != tiling_.NV || tiling_.NV <= 0 ||
+        if (tiling_.B <= 0 || tiling_.NQ <= 0 || tiling_.NV <= 0 || k.GetDim(base) != tiling_.NQ ||
+            tiling_.NV % tiling_.NQ != 0 || tiling_.NV / tiling_.NQ > 16 ||
             tiling_.T <= 0 || tiling_.K != 128 || tiling_.V != 128 ||
             tiling_.totalChunkNum <= 0) {
-            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName, "K", "invalid", "A5 v1 requires NQ=NV, K=V=128 and nonempty tensors");
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName, "K", "invalid", "requires HQ=HK>0, HV%HK=0, 1<=HV/HK<=16, K=V=128 and nonempty tensors");
 
             return ge::GRAPH_FAILED;
         }

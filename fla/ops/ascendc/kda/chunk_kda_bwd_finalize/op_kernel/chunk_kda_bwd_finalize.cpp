@@ -7,7 +7,7 @@
 #include "lib/matmul_intf.h"
 
 #if !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 3510)
-#include "arch22/chunk_kda_bwd_finalize.h"
+#include "arch22/chunk_kda_bwd_finalize_gva.h"
 
 extern "C" __global__ __aicore__ void chunk_kda_bwd_finalize(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR gk,
@@ -21,6 +21,7 @@ extern "C" __global__ __aicore__ void chunk_kda_bwd_finalize(
     GM_ADDR workspace, GM_ADDR tiling)
 {
     REGISTER_TILING_DEFAULT(KDA::Arch22::FinalizeTilingData);
+    REGISTER_TILING_FOR_TILINGKEY("TILING_KEY_VAR == 103", KDA::Arch22::GvaTilingData);
     GET_TILING_DATA_WITH_STRUCT(KDA::Arch22::FinalizeTilingData, t, tiling);
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     GM_ADDR userWorkspace = AscendC::GetUserWorkspace(workspace);
@@ -31,7 +32,11 @@ extern "C" __global__ __aicore__ void chunk_kda_bwd_finalize(
         reinterpret_cast<uint64_t>(dBeta), reinterpret_cast<uint64_t>(userWorkspace + t.partialOffset),
         reinterpret_cast<uint64_t>(dALog), reinterpret_cast<uint64_t>(dDtBias),
         t.lowerBound, t.betaMode};
-    if (TILING_KEY_IS(101)) {
+    if (TILING_KEY_IS(103)) {
+        GET_TILING_DATA_WITH_STRUCT(KDA::Arch22::GvaTilingData, g, tiling);
+        KDA::Arch22::RunGva<DTYPE_BETA>(q,k,v,gk,akk,vNew,h,dh,dvScan,beta,dAqk,dqRaw,
+            qRstd,kRstd,cuSeqlens,chunkIndices,dq,dk,dv,userWorkspace,g,tail);
+    } else if (TILING_KEY_IS(101)) {
         KDA::Arch22::RunFinalize<false, DTYPE_BETA>(
             k, v, gk, akk, vNew, h, dh, dvScan, beta, dv, q, dqRaw,
             t.scale, dAqk, dq, qRstd, cuSeqlens, chunkIndices,

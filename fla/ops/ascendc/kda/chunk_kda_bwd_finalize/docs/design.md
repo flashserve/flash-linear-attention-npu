@@ -100,3 +100,5 @@ A2/A3 总接口按原始 beta dtype 分配 db，通过现有 model_layout 调用
 输入 BetaT 与输出 DTYPE_D_BETA 分离，原 FP32 数学和 UB 生命周期保持不变，
 仅最终 pack/store 使用输出类型。独立 Finalize API 继续要求 db dtype 与其 beta 输入一致；
 新增组合只供融合 sigmoid 的总接口路径使用。
+
+GVA candidate details: [GVA_IMPLEMENTATION_NOTES.md](GVA_IMPLEMENTATION_NOTES.md). Contract: api.md; development evidence: validation.md.

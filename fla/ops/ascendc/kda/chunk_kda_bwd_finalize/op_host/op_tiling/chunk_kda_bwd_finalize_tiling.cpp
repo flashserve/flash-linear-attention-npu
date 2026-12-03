@@ -38,21 +38,23 @@ ge::graphStatus ValidateFinalize(
     const bool headMajor = std::strcmp(outputLayout, rank == 3 ? "NTD" : "BNSD") == 0;
     const bool tokenMajor = std::strcmp(outputLayout, rank == 3 ? "TND" : "BSND") == 0;
     if (!headMajor && !tokenMajor) return fail();
-    auto tokenShape = [&](const gert::StorageShape *storage, int64_t width, bool tm) {
+    auto tokenShape = [&](const gert::StorageShape *storage, int64_t width, bool tm, int64_t heads = 0) {
+        if (!heads) heads = shape.NV;
         if (!storage || storage->GetStorageShape().GetDimNum() != rank) return false;
         const auto &s = storage->GetStorageShape();
         return (base == 0 || s.GetDim(0) == shape.B) &&
-            s.GetDim(base) == (tm ? shape.T : shape.NV) &&
-            s.GetDim(base + 1) == (tm ? shape.NV : shape.T) && s.GetDim(base + 2) == width;
+            s.GetDim(base) == (tm ? shape.T : heads) &&
+            s.GetDim(base + 1) == (tm ? heads : shape.T) && s.GetDim(base + 2) == width;
     };
-    auto scalarShape = [&](const gert::StorageShape *storage, bool tm) {
+    auto scalarShape = [&](const gert::StorageShape *storage, bool tm, int64_t heads = 0) {
+        if (!heads) heads = shape.NV;
         if (!storage || storage->GetStorageShape().GetDimNum() != rank - 1) return false;
         const auto &s = storage->GetStorageShape();
-        return (base == 0 || s.GetDim(0) == shape.B) && s.GetDim(base) == (tm ? shape.T : shape.NV) &&
-            s.GetDim(base + 1) == (tm ? shape.NV : shape.T);
+        return (base == 0 || s.GetDim(0) == shape.B) && s.GetDim(base) == (tm ? shape.T : heads) &&
+            s.GetDim(base + 1) == (tm ? heads : shape.T);
     };
-    if (!tokenShape(context->GetRequiredInputShape(INPUT_Q), 128, shape.qkTokenMajor) ||
-        !tokenShape(context->GetRequiredInputShape(INPUT_K), 128, shape.qkTokenMajor) ||
+    if (!tokenShape(context->GetRequiredInputShape(INPUT_Q), 128, shape.qkTokenMajor, shape.NQ) ||
+        !tokenShape(context->GetRequiredInputShape(INPUT_K), 128, shape.qkTokenMajor, shape.NQ) ||
         !tokenShape(context->GetRequiredInputShape(INPUT_V), 128, shape.vTokenMajor)) return fail();
     for (size_t i : {INPUT_GK, INPUT_V_NEW, INPUT_DV_SCAN, INPUT_DQ_RAW}) {
         if (!tokenShape(context->GetRequiredInputShape(i), 128, false)) return fail();
@@ -61,7 +63,7 @@ ge::graphStatus ValidateFinalize(
         if (!tokenShape(context->GetRequiredInputShape(i), 64, false)) return fail();
     }
     if (!scalarShape(ctx.beta, false) ||
-        (ctx.qRstd && (!scalarShape(ctx.qRstd, false) || !scalarShape(ctx.kRstd, false)))) return fail();
+        (ctx.qRstd && (!scalarShape(ctx.qRstd, false, shape.NQ) || !scalarShape(ctx.kRstd, false, shape.NQ)))) return fail();
     if (variable) {
         const auto *cuTensor = context->GetOptionalInputTensor(INPUT_CU_SEQLENS);
         const auto *indicesTensor = context->GetOptionalInputTensor(INPUT_CHUNK_INDICES);
@@ -105,7 +107,7 @@ ge::graphStatus ValidateFinalize(
             (!bias || bias->GetStorageShape().GetShapeSize() != shape.NV * 128)) return fail();
     }
     for (size_t i = 0; i < 3; ++i) {
-        if (!tokenShape(context->GetOutputShape(i), 128, tokenMajor)) return fail();
+        if (!tokenShape(context->GetOutputShape(i), 128, tokenMajor, i < 2 ? shape.NQ : shape.NV)) return fail();
     }
     if (!scalarShape(context->GetOutputShape(3), shape.rawTokenMajor || tokenMajor) ||
         !tokenShape(context->GetOutputShape(4), 128, shape.rawTokenMajor || tokenMajor)) return fail();
@@ -170,6 +172,20 @@ ge::graphStatus Tiling4ChunkKdaBwdFinalize(gert::TilingContext *context)
     }
     const auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     uint32_t aicCoreNum = static_cast<uint32_t>(platform.GetCoreNumAic());
+    const auto *actualQ = context->GetRequiredInputShape(INPUT_Q);
+    const auto *actualV = context->GetRequiredInputShape(INPUT_V);
+    const bool grouped = actualQ && actualV &&
+        actualQ->GetStorageShape().GetShapeSize() != actualV->GetStorageShape().GetShapeSize();
+    if (grouped && platform.GetCurNpuArch() == NpuArch::DAV_2201 && aicCoreNum == 0) {
+        auto *manager = platform_ascendc::PlatformAscendCManager::GetInstance();
+        if (manager != nullptr) aicCoreNum = manager->GetCoreNumAic();
+        if (aicCoreNum == 0) {
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "AIC core count", "0",
+                "GVA requires a valid platform AIC count; single-core fallback is not permitted");
+            return ge::GRAPH_FAILED;
+        }
+        OP_LOGW(context->GetNodeName(), "GVA platform manager resolved AIC core count=%u", aicCoreNum);
+    }
     if (aicCoreNum == 0) {
         // The A5 aclnn direct-launch context may omit platform info.  This
         // checkpoint is A5-only and must still expose all 28 physical AICs.
@@ -223,6 +239,15 @@ ge::graphStatus Tiling4ChunkKdaBwdFinalize(gert::TilingContext *context)
     if (processor.Process() != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
+    if (mixed) {
+        const auto &qActual = context->GetRequiredInputShape(INPUT_Q)->GetStorageShape();
+        const auto &kActual = context->GetRequiredInputShape(INPUT_K)->GetStorageShape();
+        const size_t headAxis = qActual.GetDimNum() - (modelTm && !ctx.qRstd ? 2 : 3);
+        if (qActual.GetDimNum() != kActual.GetDimNum()) return fail();
+        shape.NQ = qActual.GetDim(headAxis);
+        if (shape.NQ <= 0 || kActual.GetDim(headAxis) != shape.NQ ||
+            shape.NV % shape.NQ || shape.NV / shape.NQ > 16) return fail();
+    }
     shape.qkTokenMajor = modelTm && !ctx.qRstd;
     shape.vTokenMajor = modelTm;
     shape.rawTokenMajor = mixed;
@@ -235,6 +260,8 @@ ge::graphStatus Tiling4ChunkKdaBwdFinalize(gert::TilingContext *context)
     if (ValidateFinalize(context, ctx, shape, arch22, *useBetaSigmoid,
                          *allowNegEigval, outputLayout) != ge::GRAPH_SUCCESS) return ge::GRAPH_FAILED;
     if (arch22) return TilingFinalizeArch22(context, ctx, shape);
+    // A5 retains its original ABI; GVA has an architecture-specific implementation.
+    if (shape.NQ != shape.NV) return fail();
     auto *tiling = context->GetTilingData<KDA::ChunkKdaBwdFinalizeTilingData>();
     OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
     *tiling = shape;
