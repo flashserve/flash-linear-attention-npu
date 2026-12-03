@@ -29,7 +29,7 @@ from fla_npu_artifacts import (  # noqa: E402
 )
 from stable_build_policy import (  # noqa: E402
     LAUNCHER_FILES, RUNTIME_REQUIREMENTS, reject_legacy_artifacts,
-    validate_build_options, validate_launcher_payload, write_runtime_meta,
+    stage_kcp_libraries, validate_build_options, validate_launcher_payload, write_runtime_meta,
 )
 
 TRITON_CORE_PACKAGE = "fla_npu.ops.triton.triton_core"
@@ -47,6 +47,7 @@ class CleanBuildPy(_build_py):
         if built_package_dir.exists():
             shutil.rmtree(built_package_dir)
         super().run()
+        stage_kcp_libraries(REPO_ROOT, built_package_dir)
         from build_layer_manifest import write_layer_manifest
         write_layer_manifest(built_package_dir)
         writer = runpy.run_path(str(REPO_ROOT / "scripts/package/ops_transformer/scripts/finalize_wheel_opp.py"))

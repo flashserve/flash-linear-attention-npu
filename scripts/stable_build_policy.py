@@ -6,13 +6,41 @@ import ast
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
 
 import npu_compat
+from check_build_ops import is_build_all, parse_ops_filter
 from fla_npu_artifacts import get_tier
 from npu_compat import MIN_TORCH
 
 RUNTIME_REQUIREMENTS = [f"torch>={MIN_TORCH}", f"torch_npu>={MIN_TORCH}"]
 LAUNCHER_FILES = ("libfla_npu_stable.so", "ops/ascendc/_stable_hash.py")
+
+
+def _stage_kcp_library(source: Path, package_dir: Path, target: str, *options: str) -> None:
+    with TemporaryDirectory(prefix=f"fla-{target}-") as build:
+        subprocess.run(["cmake", "-S", str(source), "-B", build, "-DCMAKE_BUILD_TYPE=Release", *options],
+                       check=True)
+        subprocess.run(["cmake", "--build", build, "--target", target], check=True)
+        shutil.copy2(Path(build) / f"lib{target}.so", package_dir)
+
+
+def stage_kcp_libraries(repo_root: Path, package_dir: Path) -> None:
+    tier = get_tier()
+    if tier not in {"a2", "a3", "a5"}:
+        return
+    source = repo_root / "fla" / "ops" / "ascendc" / "cp" / "chunk_kda_cp_fwd"
+    scope = os.getenv("FLA_NPU_OPS")
+    all_ops = is_build_all(scope)
+    ops = set(parse_ops_filter(scope))
+    shmem_root = os.getenv("SHMEM_ROOT")
+    if not shmem_root:
+        return
+    option = f"-DSHMEM_ROOT={Path(shmem_root).resolve(strict=True)}"
+    if all_ops or "kcp_shmem_named_fwd" in ops:
+        _stage_kcp_library(source / "shmem" / "forward_host", package_dir, "kcp_shmem_forward_host", option)
 
 
 def validate_build_options() -> None:

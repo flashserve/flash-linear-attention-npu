@@ -1,0 +1,203 @@
+// Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
+#pragma once
+
+#include "forward_exchange.h"
+
+namespace KcpShmem {
+
+template<bool Cube, class Compute>
+__aicore__ inline void RunScanForward(
+    const GatherForward& p, Compute& work, uint32_t worker, uint32_t lane, bool tailForwardReady)
+{
+    const uint32_t pre = p.rank - p.firstSource;
+    const uint32_t post = p.postNumRanks;
+    const uint32_t limit = pre > post ? pre : post;
+    const bool compute = worker < p.workers;
+#if defined(KCP_SHMEM_SCAN_PREPARE_RECEIVER) && defined(__DAV_C310_VEC__)
+    const bool prepareReceiver = compute && pre != 0 && post == 0 &&
+        p.segments == 1 && worker < p.heads && p.heads <= p.workers && p.caches.h0 == nullptr;
+    const bool prepareFirstPair = prepareReceiver && (worker != p.controlWorker
+#if defined(KCP_SHMEM_SCAN_PREPARE_MTE_CONTROL)
+        || (pre >= 2 && CanPrepareScanControl(p, pre))
+#endif
+    );
+#endif
+    uint32_t receivedRounds = 0;
+#if !defined(__DAV_C310_CUBE__)
+    bool healthy = true;
+    if constexpr (!Cube) {
+        if (worker == p.controlWorker) {
+            healthy = !Wait(p.arena + (lane == 0 ? p.window.sent : p.window.received), kError);
+        }
+    }
+#endif
+    for (uint32_t distance = 1, slot = 0; distance <= limit; distance <<= 1, ++slot) {
+        const bool receive = distance <= pre;
+#if !defined(__DAV_C310_CUBE__)
+        if constexpr (!Cube) {
+            // The sender reads the inclusive suffix after composition drains.
+            SyncAll<true>();
+            if (worker == p.controlWorker && lane == 0 && distance <= post && healthy) {
+                healthy = ScanSendRound(p, distance, slot);
+            }
+            if (worker == p.controlWorker && lane == 1 && receive && healthy) {
+                healthy = ScanReceiveRound(p, slot);
+            }
+#if defined(KCP_SHMEM_SCAN_PREPARE_RECEIVER) && defined(__DAV_C310_VEC__)
+            if (slot == 0 && prepareFirstPair) {
+                // At a receive-only rank, a shared control lane can prepare
+                // here after its first receive and before subsequent rounds.
+                work.PrepareScanFirstPair();
+            }
+#endif
+            SyncAll<true>();
+        }
+#endif
+        if (receive) {
+            ++receivedRounds;
+        }
+        // A packed seam may have unrelated incoming and outgoing sequences.
+        if (compute && receive && p.segments == 1 && distance <= post / 2) {
+            for (uint32_t head = worker; head < p.heads; head += p.workers) {
+                work.template ScanApply<true>(slot, head);
+            }
+        }
+    }
+    if (compute && receivedRounds != 0) {
+        // The farthest interval is earliest. Apply the nearer intervals next.
+        for (uint32_t head = worker; head < p.heads; head += p.workers) {
+            work.SeedState(receivedRounds - 1, head);
+            for (uint32_t slot = receivedRounds - 1; slot > 0; --slot) {
+                work.template ScanApply<false>(slot - 1, head);
+            }
+        }
+    }
+#if !defined(__DAV_C310_CUBE__)
+    if constexpr (!Cube) {
+        if (worker == p.controlWorker && lane == 0) {
+            Mark(p.arena + p.window.sent, healthy ? p.epoch : kError);
+        }
+        // All readers have finished with the slots before credits are returned.
+        SyncAll<true>();
+        if (worker == p.controlWorker && lane == 1) {
+            ScanRelease(p, pre, healthy);
+        }
+    }
+#endif
+    if (compute) {
+        const uint32_t remainingSegments = p.segments - static_cast<uint32_t>(tailForwardReady);
+        for (uint32_t segment = 0; segment < remainingSegments; ++segment) {
+#if defined(KCP_SHMEM_SCAN_PREPARE_RECEIVER) && defined(__DAV_C310_VEC__)
+            work.RunSegment(segment, segment == 0 && pre != 0, prepareFirstPair);
+#else
+            work.RunSegment(segment, segment == 0 && pre != 0);
+#endif
+        }
+    }
+}
+
+template<bool Cube, class Compute>
+__aicore__ inline void RunForwardSchedule(const GatherForward& p, Compute& work, uint32_t worker, uint32_t lane)
+{
+    const bool compute = worker < p.workers;
+    if (p.exchangeMode == kExchangeNone) {
+        if (compute) {
+            for (uint32_t segment = 0; segment < p.segments; ++segment) {
+                work.RunSegment(segment, false);
+            }
+        }
+#if !defined(__DAV_C310_CUBE__)
+        if constexpr (!Cube) {
+            // The host drains the stream before reading the completion word.
+            if (worker == 0 && lane == 0 && !Wait(p.arena + p.window.completed, kError)) {
+                Mark(p.arena + p.window.completed, p.epoch);
+            }
+        }
+#endif
+        return;
+    }
+    const bool incoming = p.firstSource < p.rank;
+    const bool scan = p.exchangeMode == kExchangeScan;
+#if defined(KCP_SHMEM_SCAN_REUSE_TAIL) && (defined(__DAV_C310_VEC__) || defined(__DAV_C310_CUBE__))
+    // A packed rank can receive for its first sequence and start a different
+    // sequence in its tail. The tail's zero-state forward already produces E.
+    const bool reuseTail = scan && p.postNumRanks != 0 && (!incoming || p.segments > 1) && p.caches.h0 == nullptr;
+#else
+    constexpr bool reuseTail = false;
+#endif
+    if (p.postNumRanks != 0) {
+        if (compute) {
+            const uint32_t sendSlot = scan ? p.window.signals : p.rank;
+#if defined(KCP_SHMEM_SCAN_REUSE_TAIL) && (defined(__DAV_C310_VEC__) || defined(__DAV_C310_CUBE__))
+            if (reuseTail) {
+                work.ForwardScanTail(sendSlot);
+            } else
+#endif
+            {
+                work.Summary(sendSlot);
+            }
+        }
+#if !defined(__DAV_C310_CUBE__)
+        if constexpr (!Cube) {
+            SyncAll<true>();
+        }
+#endif
+    }
+    if (scan) {
+        RunScanForward<Cube>(p, work, worker, lane, reuseTail);
+        return;
+    }
+    if constexpr (Cube) {
+        if (!compute) {
+            return;
+        }
+#if !defined(__DAV_C310_CUBE__)
+    } else if (worker == p.controlWorker) {
+        // A shared group's AIC can wait on its local AIV handoff while
+        // these two lanes publish and receive the current summaries.
+        if (lane == 0) {
+            GatherSend(p);
+        } else {
+            GatherReceive(p);
+        }
+#endif
+    }
+    for (uint32_t phase = 0; phase <= p.segments; ++phase) {
+        const bool dependent = compute && incoming && phase + 1 == p.segments;
+        const bool last = phase == p.segments;
+        if (dependent) {
+#if !defined(__DAV_C310_CUBE__)
+            if constexpr (!Cube) {
+                // Keep the MIX command sequence matched on failure. The
+                // completion word carries the failed receive to the caller.
+                Wait(p.arena + p.window.received, p.epoch);
+            }
+#endif
+            work.Merge();
+        }
+#if !defined(__DAV_C310_CUBE__)
+        if constexpr (!Cube) {
+            if (!compute || dependent || (last && !incoming)) {
+                SyncAll<true>();
+                if (worker == p.controlWorker && lane == 1) {
+                    GatherRelease(p);
+                }
+                if (!compute) {
+                    return;
+                }
+                if (dependent && worker == 0 && lane == 0) {
+                    TraceGather(3);
+                    TraceGather(4);
+                }
+            }
+        }
+#endif
+        if (last) {
+            break;
+        }
+        const uint32_t segment = dependent ? 0 : phase + static_cast<uint32_t>(incoming);
+        work.RunSegment(segment, dependent);
+    }
+}
+
+} // namespace KcpShmem
