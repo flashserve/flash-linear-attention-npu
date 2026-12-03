@@ -320,7 +320,7 @@ public:
         termQWorkspaceOffset_ = tiling_->termQWorkspaceOffset;
         termWWorkspaceOffset_ = tiling_->termWWorkspaceOffset;
         workspaceElemsPerSubBlock_ = tiling_->workspaceElemsPerSubBlock;
-        stateResident_ = tiling_->stateResident != 0 && !stateVFirst_;
+        stateResident_ = tiling_->stateResident != 0;
 
         InitArch92Ub();
 
@@ -687,7 +687,11 @@ public:
                             const uint32_t elems = static_cast<uint32_t>(curRows * V_);
                             AscendC::LocalTensor<float> stateFp32 =
                                 stateBuf_[headOffset][rowOffset * V_];
-                            CopyOutFp32Rows(dh0Gm_, stateFp32, dh0Base + rowOffset * V_, elems);
+                            if (stateVFirst_) {
+                                CopyOutFp32RowsVFirst(dh0Gm_, stateFp32, dh0Base, rowOffset, curRows);
+                            } else {
+                                CopyOutFp32Rows(dh0Gm_, stateFp32, dh0Base + rowOffset * V_, elems);
+                            }
                         }
                         continue;
                     }

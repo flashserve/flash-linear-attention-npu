@@ -165,6 +165,11 @@ bool IsDav2201Device()
     return GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2201;
 }
 
+bool IsDav9201Device()
+{
+    return GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_9201;
+}
+
 const aclIntArray *MakePerm(std::initializer_list<int64_t> dims, aclOpExecutor *executor)
 {
     return executor->AllocIntArray(dims.begin(), dims.size());
@@ -502,10 +507,10 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
         OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "beta_raw");
         return ACLNN_ERR_PARAM_NULLPTR;
     }
-    if (!IsAscend950() && !IsDav2201Device()) {
+    if (!IsAscend950() && !IsDav2201Device() && !IsDav9201Device()) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
             OP_NAME, "soc", "unsupported",
-            "ChunkGatedDeltaRuleBwd requires NpuArch::DAV_2201 or DAV_3510");
+            "ChunkGatedDeltaRuleBwd requires NpuArch::DAV_2201, DAV_3510 or DAV_9201");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (params.useGateInKernel) {
@@ -536,6 +541,12 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
         if (checkRet != ACLNN_SUCCESS) {
             return checkRet;
         }
+    }
+    if (IsDav9201Device() && info.sequenceMajor) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+            OP_NAME, "layout", params.layout,
+            "A6 (DAV_9201) supports BNSD/NTD only; BSND/TND is not supported");
+        return ACLNN_ERR_PARAM_INVALID;
     }
     if (!(info.batch > 0 && info.hk > 0 && info.hv > 0 && info.tokens > 0)) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
