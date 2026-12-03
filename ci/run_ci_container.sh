@@ -17,7 +17,6 @@ cd "$repo_dir"
 image="${CI_IMAGE:-fla-npu-ci:9.1.0-910b}"
 dockerfile="${CI_DOCKERFILE:-ci/Dockerfile}"
 require_preloaded_image="${CI_REQUIRE_PRELOADED_IMAGE:-false}"
-rebuild_image="${CI_REBUILD_IMAGE:-false}"
 container_name="${CI_CONTAINER_NAME:-fla-npu-ci-$(date +%s)}"
 cache_root="${CI_CACHE_ROOT:-}"
 container_tmpdir="${CI_TMPDIR:-}"
@@ -27,6 +26,7 @@ npu_lock_fds=()
 selected_devices=()
 full_resources=false
 selection_mode=--candidates
+probe_host_only=false
 container_id_dir=""
 
 # Match complete host addresses, including on runners with a Docker bridge.
@@ -89,6 +89,9 @@ cleanup_ci() {
                 if (( status == 0 )); then status=1; fi
             fi
         fi
+        if [[ -n "${job_image_tag:-}" ]]; then
+            docker image rm "$job_image_tag" >/dev/null 2>&1 || true
+        fi
         if ! { rm -f -- "$container_id_dir/id" && rmdir -- "$container_id_dir"; }; then
             if (( status == 0 )); then status=1; fi
         fi
@@ -100,10 +103,17 @@ cleanup_ci() {
 select_npu_policy() {
     local user local_image
     if [[ "${1:-}" == --probe && "$require_preloaded_image" != true ]]; then
-        # With no local image, probe the host locks. The job builds the image
-        # and checks it before allocating a device.
         local_image="$(docker image ls --quiet "$image")"
-        if [[ -z "$local_image" ]]; then return 0; fi
+        if [[ -z "$local_image" ]]; then
+            # The eventual container user is unknown. Require a host-idle card
+            # now and leave the device-open check to the job with the image.
+            selection_mode=--idle-healthy
+            probe_host_only=true
+            return
+        fi
+    fi
+    if [[ "${1:-}" == --probe ]]; then
+        image="$(docker image inspect --format '{{.Id}}' "$image")"
     fi
     user="$(docker image inspect --format '{{with index .Config "User"}}{{.}}{{end}}' "$image")"
     case "${user%%:*}" in
@@ -199,7 +209,7 @@ acquire_npu_lock() {
             local fd
             exec {fd}>"$candidate_lock"
             if flock -n "$fd"; then
-                if [[ "$selection_mode" == --idle-healthy ]]; then
+                if [[ "$selection_mode" == --idle-healthy && "$probe_host_only" == false ]]; then
                     if [[ -z "${share_status_logged[$id]:-}" ]]; then
                         log_device_share_status "$id"
                         share_status_logged[$id]=1
@@ -276,26 +286,6 @@ if [[ -n "$timing_root" ]]; then
     echo "[CI] Persistent stage timing table: $timing_root/stage-timings.csv"
 fi
 
-if [[ "$require_preloaded_image" == "true" ]]; then
-    if [[ "$rebuild_image" == "true" ]]; then
-        echo "[CI][ERROR] CI_REBUILD_IMAGE=true conflicts with CI_REQUIRE_PRELOADED_IMAGE=true." >&2
-        exit 2
-    fi
-    if ! docker image inspect "$image" >/dev/null 2>&1; then
-        echo "[CI][ERROR] Required preloaded Docker image is missing: $image" >&2
-        echo "[CI][ERROR] Build or load it during runner maintenance; CI will not build this image on demand." >&2
-        exit 1
-    fi
-    echo "[CI] Using required preloaded Docker image: $image"
-elif ! docker image inspect "$image" >/dev/null 2>&1 || [[ "$rebuild_image" == "true" ]]; then
-    if [[ ! -f "$dockerfile" ]]; then
-        echo "[CI][ERROR] Dockerfile does not exist: $dockerfile" >&2
-        exit 1
-    fi
-    echo "[CI] Building Docker image: $image from $dockerfile"
-    docker build -t "$image" -f "$dockerfile" .
-fi
-
 # NPU containers must use native user-space binaries on the selected runner.
 # The same image tag can be preloaded independently on x64 and ARM64 A5 hosts.
 host_arch="$(uname -m)"
@@ -307,6 +297,9 @@ case "$host_arch" in
         exit 1
         ;;
 esac
+container_id_dir="$(mktemp -d "${TMPDIR:-/tmp}/fla-npu-container.XXXXXXXXXXXX")"
+job_image_tag="fla-npu-ci-job:${container_id_dir##*.}"
+image="$(bash ci/prepare_ci_image.sh "$image" "$dockerfile" "$job_image_tag")"
 image_platform="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")"
 if [[ "$image_platform" != "linux/$image_arch" ]]; then
     echo "[CI][ERROR] Docker image $image uses $image_platform, but this $host_arch runner requires linux/$image_arch." >&2
@@ -373,15 +366,10 @@ mount_args=(
     -w /workspace/repo
 )
 smoke_cache_args=()
-runtime_image="$image"
 if [[ -n "${CI_SMOKE_CACHE_HOST_DIR:-}" ]] && mkdir -p "$CI_SMOKE_CACHE_HOST_DIR"; then
-    image_id="$(docker image inspect --format '{{.Id}}' "$image")" || image_id=""
-    if [[ "$image_id" =~ ^sha256:[a-f0-9]{64}$ ]]; then
-        runtime_image="$image_id"
-        mount_args+=(-v "$CI_SMOKE_CACHE_HOST_DIR:/ci-smoke-cache")
-        smoke_cache_args+=(-e CI_SMOKE_CACHE_DIR=/ci-smoke-cache -e CI_SMOKE_IMAGE_ID="$image_id"
-                          -e CI_SMOKE_CACHE_DIRTY=/workspace/repo/.ci-tmp/smoke-cache-dirty)
-    fi
+    mount_args+=(-v "$CI_SMOKE_CACHE_HOST_DIR:/ci-smoke-cache")
+    smoke_cache_args+=(-e CI_SMOKE_CACHE_DIR=/ci-smoke-cache -e CI_SMOKE_IMAGE_ID="$image"
+                      -e CI_SMOKE_CACHE_DIRTY=/workspace/repo/.ci-tmp/smoke-cache-dirty)
 fi
 atk_smoke_ops=""
 # The workflow supplies the first parent of the merge actually being tested.
@@ -442,7 +430,6 @@ if [[ -n "${CI_CONTAINER_COMMAND:-}" ]]; then
     container_command=(bash -lc "$CI_CONTAINER_COMMAND")
 fi
 
-container_id_dir="$(mktemp -d "${TMPDIR:-/tmp}/fla-npu-container.XXXXXX")"
 docker run --rm \
     --cidfile "$container_id_dir/id" \
     --name "$container_name" \
@@ -499,7 +486,7 @@ docker run --rm \
     -e FLA_NPU_LOCAL_VERSION="${FLA_NPU_LOCAL_VERSION:-}" \
     -e FLA_NPU_TORCH_VERSION="${FLA_NPU_TORCH_VERSION:-}" \
     -e FLA_NPU_CXX11_ABI="${FLA_NPU_CXX11_ABI:-}" \
-    "$runtime_image" \
+    "$image" \
     "${container_command[@]}" &
 docker_pid=$!
 wait "$docker_pid"

@@ -76,7 +76,7 @@ NPU 资源有限，`NPU CI` 不会由 PR 新建、重开或 push 新 commit 自�
 
 一次触发固定并行验证 A2（`ascend910b`）和 A5（`ascend950`）。每个平台内部按顺序执行前 5 个分项；任一分项失败时，后续分项标记为未执行，不再继续运行。任一平台 job 失败后，Actions 会取消仍在排队或运行的另一平台 job，避免继续占用 NPU；汇总结果仍按失败收敛。可执行分项失败时，关键诊断会给出 `CI_STAGE=<分项>`、CI 模式和目标 SOC 对应的 `bash ci/run_ci_container.sh` 复现命令。两个 self-hosted job 只上传带平台、SOC、commit、Actions run 和 attempt 身份的分项及精度结果；GitHub-hosted 汇总 job 校验两平台结果后发布 6 个 aggregate context，其中第 6 项负责报告完整性和 PR commit 一致性。6 个 context 必须来自同一次 A2+A5 Actions run；任一平台缺席、任一已执行分项失败、后续分项未执行、精度未通过或报告身份不匹配，都不能满足门禁。
 
-A5 job 使用 `self-hosted,linux,npu,ascend950,flash-linear-attention-npu-a5` 标签，不限制 CPU 架构，可由 x64 或 ARM64 原生 A5 runner 承接。一次触发仍只有 A2、A5 两个设备 job；A5 只选择一台匹配 runner，不增加第三项架构门禁。两平台都复用本机镜像，镜像缺失时由正式任务按对应 Dockerfile 构建。A5 使用本机原生架构的 `fla-npu-ci:9.1.0-950` 镜像，配套 CANN 9.2.1、Python 3.12、PyTorch/torch_npu 2.12.0。
+A5 job 使用 `self-hosted,linux,npu,ascend950,flash-linear-attention-npu-a5` 标签，不限制 CPU 架构，可由 x64 或 ARM64 原生 A5 runner 承接。一次触发仍只有 A2、A5 两个设备 job；A5 只选择一台匹配 runner，不增加第三项架构门禁。两平台均按当前 Dockerfile 和本地依赖的摘要复用镜像，缺镜像或摘要不匹配时由正式任务构建。缺镜像时，首选 runner 的宿主机探测须找到至少一张健康、无进程且能取得 CI 锁的卡。A5 使用本机原生架构的 `fla-npu-ci:9.1.0-950` 镜像，配套 CANN 9.2.1、Python 3.12、PyTorch/torch_npu 2.12.0。
 
 A2/A5 共用 Git 源码获取流程：首次 checkout 直连，失败后启用主机 `CI_PROXY_SCRIPT` 的 `proxyon` 并重试；fetch 目标分支和 PR head、补充浅克隆历史也有有限超时及代理重试。源码现场合并后、启动容器前，设备只读取本地 Git，核对 prepare 固定的 base/head SHA、已获取的分支 ref 及两个 commit 的合并祖先关系，不调用 GitHub API。运行中的远程 head 监控通过 Git ref 尽力查询，连接失败只告警并继续。PR 是否仍 open、非草稿、未合并及目标分支是否变化，由 GitHub-hosted prepare/finalize 检查；本地 Git 无法证明这些实时元数据，finalize 无法确认时不发布成功。
 
