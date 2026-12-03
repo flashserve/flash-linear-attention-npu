@@ -20,12 +20,17 @@ class RunCiContainerTests(unittest.TestCase):
     def run_ci(self, root, *, run_status=0, cleanup_status=0, write_id=True, interrupt=False,
                broad_tmp=False, host_arch="x86_64", image_platform="linux/amd64", image_present=True,
                smoke=False, allowlist="", devices=((0, "OK"),), idle=(), soc="ascend910b", probe=False,
-               image_user="", driver_errors=None, require_preloaded=True,
+               image_user="", driver_errors=None, require_preloaded=False,
                npu_smi='printf "%s\\n" "$TEST_NPU_INFO"'):
         repo = root / "repo"
         (repo / "ci").mkdir(parents=True)
         shutil.copyfile(REPO_ROOT / "ci/run_ci_container.sh", repo / "ci/run_ci_container.sh")
         shutil.copyfile(REPO_ROOT / "ci/detect_npu.sh", repo / "ci/detect_npu.sh")
+        dockerfile = "ci/Dockerfile.ascend950" if soc == "ascend950" else "ci/Dockerfile"
+        shutil.copyfile(REPO_ROOT / dockerfile, repo / dockerfile)
+        local_image = root / "local-image"
+        if image_present:
+            local_image.touch()
         commands = root / "bin"
         commands.mkdir()
         (commands / "npu-smi").write_text(f"#!/bin/sh\n{npu_smi}\n")
@@ -42,11 +47,15 @@ class RunCiContainerTests(unittest.TestCase):
             "args = sys.argv[1:]\n"
             "with open(os.environ['DOCKER_RECORD'], 'a') as stream:\n"
             "    stream.write(json.dumps(args) + '\\n')\n"
+            "local_image = pathlib.Path(os.environ['TEST_LOCAL_IMAGE'])\n"
+            "if args[0] == 'build':\n"
+            "    local_image.touch()\n"
+            "    sys.exit(0)\n"
             "if args[:2] == ['image', 'ls']:\n"
-            "    if os.environ['TEST_IMAGE_PRESENT'] == 'true': print('a1b2c3d4e5f6')\n"
+            "    if local_image.exists(): print('a1b2c3d4e5f6')\n"
             "    sys.exit(0)\n"
             "if args[:2] == ['image', 'inspect']:\n"
-            "    if os.environ['TEST_IMAGE_PRESENT'] != 'true': sys.exit(1)\n"
+            "    if not local_image.exists(): sys.exit(1)\n"
             "    if '--format' in args:\n"
             "        template = args[args.index('--format') + 1]\n"
             "        print(os.environ['TEST_IMAGE_USER' if 'User' in template else 'TEST_IMAGE_PLATFORM'])\n"
@@ -100,6 +109,7 @@ class RunCiContainerTests(unittest.TestCase):
                 + [f"| No running processes found in NPU {card} |" for card in idle]
             ),
             CI_IMAGE="test-image",
+            CI_DOCKERFILE=dockerfile,
             CI_CONTAINER_NAME="ci-test",
             CI_REQUIRE_PRELOADED_IMAGE=str(require_preloaded).lower(),
             CI_REBUILD_IMAGE="false",
@@ -108,7 +118,7 @@ class RunCiContainerTests(unittest.TestCase):
             TEST_IMAGE_PLATFORM=image_platform,
             TEST_IMAGE_USER=image_user,
             TEST_DRIVER_ERRORS=json.dumps(driver_errors or {}),
-            TEST_IMAGE_PRESENT=str(image_present).lower(),
+            TEST_LOCAL_IMAGE=str(local_image),
             DOCKER_RECORD=str(root / "docker.jsonl"),
             RUN_STATUS=str(run_status),
             CLEANUP_STATUS=str(cleanup_status),
@@ -178,8 +188,8 @@ class RunCiContainerTests(unittest.TestCase):
                         self.assertEqual(subprocess.call(["flock", "-n", str(locks / "fla-npu-ci-npu-1.lock"), "true"]), 0)
 
     def test_preferred_probe_missing_image_uses_host_locks_only_for_buildable_images(self):
-        for soc, required in (("ascend910b", False), ("ascend950", True)):
-            with self.subTest(soc=soc), tempfile.TemporaryDirectory() as temporary:
+        for soc, required in (("ascend910b", False), ("ascend950", False), ("ascend950", True)):
+            with self.subTest(soc=soc, required=required), tempfile.TemporaryDirectory() as temporary:
                 result, calls, env = self.run_ci(Path(temporary), probe=True, allowlist="192.0.2.12", soc=soc,
                                                  devices=((2, "OK"),), image_present=False, require_preloaded=required)
                 self.assertEqual(result.returncode == 0, not required, result.stdout + result.stderr)
@@ -426,9 +436,21 @@ fi
                     expected = "Unsupported host architecture" if host_arch == "riscv64" else "matching native image"
                     self.assertIn(expected, result.stderr)
 
+    def test_job_builds_missing_image_before_selecting_a_device(self):
+        for soc, dockerfile in (("ascend910b", "ci/Dockerfile"), ("ascend950", "ci/Dockerfile.ascend950")):
+            with self.subTest(soc=soc), tempfile.TemporaryDirectory() as temporary:
+                result, calls, _ = self.run_ci(Path(temporary), soc=soc, image_present=False,
+                                               image_user="1000", idle=(0,))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                build = calls.index(["build", "-t", "test-image", "-f", dockerfile, "."])
+                probe = next(i for i, call in enumerate(calls) if "--entrypoint" in call and "python3" in call)
+                job = next(i for i, call in enumerate(calls) if "--cidfile" in call)
+                self.assertLess(build, probe)
+                self.assertLess(probe, job)
+
     def test_missing_preloaded_image_does_not_build_or_lock_npu(self):
         with tempfile.TemporaryDirectory() as temporary:
-            result, calls, env = self.run_ci(Path(temporary), image_present=False)
+            result, calls, env = self.run_ci(Path(temporary), image_present=False, require_preloaded=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Required preloaded Docker image is missing", result.stderr)
             self.assertFalse(Path(env["CI_NPU_LOCK_DIR"]).exists())

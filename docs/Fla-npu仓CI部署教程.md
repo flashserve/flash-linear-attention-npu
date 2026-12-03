@@ -26,7 +26,7 @@ export CI_ROOT="${CI_ROOT:-$HOME/ci}"
    CI 默认执行 `ci/example_st_cases.json` 中 `enabled=true` 的用例。当前 `case1_current_default` 保持原始 shape；后续 GVA、`Vdim=256` 等场景通过新增用例显式配置 `B`、`T`、`chunk_size`、`query_head`、`value_head`、`Kdim`、`Vdim` 等 shape 字段，以及 `gate_source`、`gate_function`、`initial_state`、`output_final_state`、`qk_l2norm` 等行为字段。
 
 4. **A2、A5 使用各自验证过的 CANN/PyTorch 组合。**
-   A2 保持 CANN 9.1.0、PyTorch 2.7.1、`torch_npu` 2.7.1.post5；A5 使用 CANN 9.1.0、PyTorch 2.12.0、`torch_npu` 2.12.0。不要在两个平台之间复用 wheel 或 CANN 镜像。
+   A2 保持 CANN 9.2.1、PyTorch 2.7.1、`torch_npu` 2.7.1.post5；A5 使用 CANN 9.2.1、PyTorch 2.12.0、`torch_npu` 2.12.0。不要在两个平台之间复用 wheel 或 CANN 镜像。
 
 5. **`triton-ascend` 和社区版 `triton` 不要共存。**
    A2 镜像安装 `triton-ascend==3.2.1`，A5 镜像安装 `triton-ascend==3.2.1`，并清理社区版 `triton`。如果容器里又装了社区版 `triton`，可能出现 `torch_npu`/`triton` namespace 重复注册问题。
@@ -254,8 +254,8 @@ bash ci/detect_npu.sh --idle-healthy  # 非 root 镜像
 
 | 平台 | 镜像 | Dockerfile | 关键版本 |
 | --- | --- | --- | --- |
-| A2 | `fla-npu-ci:9.1.0-910b` | `ci/Dockerfile` | CANN 9.1.0、Python 3.12、PyTorch 2.7.1 |
-| A5（x64 或 ARM64 原生） | `fla-npu-ci:9.1.0-950` | `ci/Dockerfile.ascend950` | CANN 9.1.0、Python 3.12、PyTorch 2.12.0、torch_npu 2.12.0 |
+| A2 | `fla-npu-ci:9.1.0-910b` | `ci/Dockerfile` | CANN 9.2.1、Python 3.12、PyTorch 2.7.1 |
+| A5（x64 或 ARM64 原生） | `fla-npu-ci:9.1.0-950` | `ci/Dockerfile.ascend950` | CANN 9.2.1、Python 3.12、PyTorch 2.12.0、torch_npu 2.12.0 |
 
 推荐在 runner 维护窗口从受信任的默认分支构建或加载镜像，再启动 runner。构建命令如下：
 
@@ -287,7 +287,7 @@ docker image inspect <ci-image> \
   --format 'id={{.Id}} arch={{.Architecture}} created={{.Created}}'
 ```
 
-A5 job 固定设置 `CI_REQUIRE_PRELOADED_IMAGE=true`。若 `fla-npu-ci:9.1.0-950` 不存在，`ci/run_ci_container.sh` 会立即失败，不会在 PR job 中临时联网构建；同时设置 `CI_REBUILD_IMAGE=true` 也会被拒绝。每台主机上的同一 tag 必须对应本机原生架构：x86_64 主机使用 `amd64` 镜像，aarch64 主机使用 `arm64` 镜像；不得用 QEMU 或跨架构容器替代原生设备验证。镜像升级应在维护窗口完成构建、自检和原子换 tag，再触发 CI。A2 未设置该开关，保留原有的缺失时自动构建行为。
+A2 和 A5 的 runner 探测与正式任务均使用 `CI_REQUIRE_PRELOADED_IMAGE=false`。本机缺少对应镜像时，探测只检查宿主机上的健康卡及其设备锁。正式任务会用上表对应的 Dockerfile 构建缺失的镜像，已有镜像则直接复用。正式任务在选卡前校验镜像的原生架构，x86_64 主机须使用 `linux/amd64`，aarch64 主机须使用 `linux/arm64`。
 
 A5 Dockerfile 按构建容器的原生 CPU 架构选择 Python 3.12 对应的 PyTorch/`torch_npu` 2.12.0 wheel，并做 SHA256 校验。默认 Python 包源可通过 `PYPI_INDEX_URL` build arg 覆盖；自定义 wheel 源时，分别提供完整的 `TORCH_WHL`、`TORCH_WHL_URL`、`TORCH_WHL_SHA256` 或 `TORCH_NPU_WHL`、`TORCH_NPU_WHL_URL`、`TORCH_NPU_WHL_SHA256` 三元组，不能跳过架构、版本、Python 标签和校验和约束。
 
@@ -326,9 +326,9 @@ sudo install -d -o ubuntu -g fla-npu-ci -m 2775 \
 
 ```sh
 cd "${CI_ROOT}/context"
-# 以下以 A5 为例；A2 改为 CI_IMAGE=fla-npu-ci:9.1.0-910b。
+# 以下以 A5 为例，A2 的 CI_IMAGE 和 CI_DOCKERFILE 取第 4 步表中的 A2 值。
 CI_IMAGE=fla-npu-ci:9.1.0-950 \
-CI_REQUIRE_PRELOADED_IMAGE=true \
+CI_DOCKERFILE=ci/Dockerfile.ascend950 \
 CI_NPU_LOCK_DIR="${CI_ROOT}/tmp/npu-locks" \
 CI_CACHE_ROOT="${CI_ROOT}/cache_root" \
 CI_CONTAINER_COMMAND='npu-smi info && python3 -c "import torch, torch_npu; torch.npu.set_device(0); print(torch.npu.device_count(), torch.npu.current_device())"' \
@@ -357,10 +357,10 @@ CI_RUN_EXAMPLE_ST=true \
 CI_RUN_STANDALONE_WHEEL_LAYOUT_CHECK=true \
 bash ci/run_ci_container.sh
 
-# A5：必须提前准备镜像
+# A5
 CI_IMAGE=fla-npu-ci:9.1.0-950 \
+CI_DOCKERFILE=ci/Dockerfile.ascend950 \
 CI_SOC=ascend950 \
-CI_REQUIRE_PRELOADED_IMAGE=true \
 CI_MODE=quick \
 CI_RUN_EXAMPLE_ST=true \
 CI_RUN_STANDALONE_WHEEL_LAYOUT_CHECK=true \
@@ -401,7 +401,6 @@ CI_SOC=ascend950 \
 FLA_NPU_SOC=ascend950 \
 CI_IMAGE=fla-npu-ci:9.1.0-950 \
 CI_DOCKERFILE=ci/Dockerfile.ascend950 \
-CI_REQUIRE_PRELOADED_IMAGE=true \
 bash ci/run_ci_container.sh
 ```
 
@@ -748,16 +747,16 @@ PR 评论区也会出现或更新一条机器人评论，包含触发人、模�
 - 非 root 镜像出现 `NPU <id> is busy inside the container` 时，该卡已被驱动拒绝。即使宿主机进程表为空，CI 也会跳过这张卡，可检查其他容器是否占用该设备。
 - 进入作业容器运行 `npu-smi info`，核对可见设备数和逻辑卡号。若设备数为 0，检查 `/usr/local/bin/npu-smi` 和 `/usr/local/Ascend/driver/lib64` 是否已挂载。Example ST 默认打开逻辑设备 0。
 
-### A5 报预置镜像缺失
+### A5 报镜像架构不匹配
 
-A5 不会在 PR job 中自动构建镜像。确认维护窗口已经构建或加载准确 tag，并确认 runner 服务使用的 Docker daemon 与检查命令一致：
+使用 runner 服务账号和相同的 Docker daemon 检查本地镜像：
 
 ```sh
 docker image inspect fla-npu-ci:9.1.0-950 \
   --format 'id={{.Id}} arch={{.Architecture}} created={{.Created}}'
 ```
 
-输出架构必须与宿主机 `uname -m` 匹配：x86_64 对应 `amd64`，aarch64 对应 `arm64`。同时确认该原生镜像内的 CANN 9.1.0、Python 3.12、PyTorch 2.12.0、`torch_npu` 2.12.0 及其 wheel 架构一致。不要通过关闭 `CI_REQUIRE_PRELOADED_IMAGE` 或启用 QEMU 临时绕过；应先修复 runner 的原生镜像或 Docker daemon 配置。
+输出架构必须与宿主机 `uname -m` 匹配。若两者不匹配，按第 4 步构建或加载本机原生的 A5 镜像，检查 tag 后重新运行。
 
 ### 报 `Invalid device ID`
 

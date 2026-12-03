@@ -100,8 +100,8 @@ cleanup_ci() {
 select_npu_policy() {
     local user local_image
     if [[ "${1:-}" == --probe && "$require_preloaded_image" != true ]]; then
-        # A2 may build the image on demand. Keep the host lock probe available
-        # on a fresh runner; the build checks the new image before allocating.
+        # With no local image, probe the host locks. The job builds the image
+        # and checks it before allocating a device.
         local_image="$(docker image ls --quiet "$image")"
         if [[ -z "$local_image" ]]; then return 0; fi
     fi

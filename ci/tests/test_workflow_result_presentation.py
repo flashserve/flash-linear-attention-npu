@@ -1399,7 +1399,7 @@ exec bash "$CI_TEST_PREPARE_SCRIPT" -s "$CI_TEST_SOURCE" -b "$CI_TEST_BUILD"
         self.assertIn("prerequisite stage ${failed_stage} failed", script)
         self.assertIn("CI_STAGE=%q", script)
         self.assertIn("CI_OPS=%q", script)
-        self.assertIn("CI_IMAGE=%q CI_DOCKERFILE=%q CI_REQUIRE_PRELOADED_IMAGE=%q", script)
+        self.assertIn("CI_IMAGE=%q CI_DOCKERFILE=%q CI_REQUIRE_PRELOADED_IMAGE=false", script)
         self.assertIn('image="fla-npu-ci:9.1.0-950"', script)
         self.assertIn('dockerfile="ci/Dockerfile.ascend950"', script)
         self.assertIn("CI_TMPDIR=%q", script)
@@ -2067,6 +2067,7 @@ globalThis.core = { setFailed: (message) => records.push({ kind: 'failed', paylo
         self.assertEqual(statuses[0]["state"], "failure")
         self.assertIn("CI_STAGE='opp-package'", comment)
         self.assertIn("CI_OPS='chunk_fwd_o'", comment)
+        self.assertIn("CI_REQUIRE_PRELOADED_IMAGE='false'", comment)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required")
     def test_finalize_script_marks_failed_stage_and_all_downstream_checks_failed(self):

@@ -31,16 +31,14 @@ print_ci_reproduction() {
     local stage="$1"
     local image="fla-npu-ci:9.1.0-910b"
     local dockerfile="ci/Dockerfile"
-    local require_preloaded_image="false"
     if [[ "$ci_soc" == "ascend950" ]]; then
         image="fla-npu-ci:9.1.0-950"
         dockerfile="ci/Dockerfile.ascend950"
-        require_preloaded_image="true"
     fi
     printf '[CI][REPRO] CI_STAGE=%q CI_MODE=%q CI_SOC=%q FLA_NPU_SOC=%q' \
         "$stage" "$ci_mode" "$ci_soc" "$ci_soc" >&2
-    printf ' CI_IMAGE=%q CI_DOCKERFILE=%q CI_REQUIRE_PRELOADED_IMAGE=%q' \
-        "$image" "$dockerfile" "$require_preloaded_image" >&2
+    printf ' CI_IMAGE=%q CI_DOCKERFILE=%q CI_REQUIRE_PRELOADED_IMAGE=false' \
+        "$image" "$dockerfile" >&2
     if [[ "$ci_soc" == "ascend950" ]]; then
         printf ' CI_TMPDIR=%q' "/tmp/fla-npu-ci" >&2
     fi
