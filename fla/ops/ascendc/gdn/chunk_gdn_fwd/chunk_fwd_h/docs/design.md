@@ -100,6 +100,18 @@ right 槽分别清零后再覆盖有效数据，Cube K 取 `AlignUp(valid_tokens
 AIV 用 FP32 算术执行 `R_next=decay*R+D`，按 StateT 保存 BF16 或 FP32 rolling state，并按需
 写下一 chunk 的 H 或 final_state。A5 使用独立 RegBase VF，不调用 A2/A3 向量实现。
 
+A2 scalar-g FP32 final-state 路径保留未量化的 `hUpdate` 作为下一 chunk 的 rolling state：首块
+从 initial state 读取，后续块直接从当前 ping/pong 的 `hUpdate` 读取；因此中间 chunk 不再将
+FP32 state 写入 final-state GM 槽，也不从 BF16 `H` 快照恢复递推 state。非末块仍生成下一块的
+BF16 `H` 输出，末块将 FP32 state 写入 `final_state`。该路径通过 `directStateLoad` 选择，要求
+`storeFinalState=true`；无初态首块继续读取预置为零的 BF16 `H`，有初态首块读取 initial state。
+
+`directStateLoad = is_fp32 && storeFinalState && (!isInitialState || useInitialState)`。
+读取 `initialState` 的分支同时要求 `directStateLoad && isInitialState`，因此必有
+`useInitialState=true`。无初态首块的 `directStateLoad=false`，只读取已经预置的 `hInput`；
+非首块只读取 UB 中的 `hUpdate`，不读取可选的 initial state。该选择不增加公开输入约束，
+dense/varlen 和 state layout 的接口契约仍以 [API 文档](api.md) 为准。
+
 ## 5. 存储布局
 
 历史 H 使用 chunk-major：dense `[B,C,HV,K,V]`，公开 packed `[1,total_chunks,HV,K,V]`。
@@ -109,6 +121,45 @@ AIV 用 FP32 算术执行 `R_next=decay*R+D`，按 StateT 保存 BF16 或 FP32 r
 
 AIC L1 固定分区：W `[0,64) KiB`，保留空洞 `[64,128) KiB`，H/right `[128,256) KiB`，
 kg `[256,320) KiB`。kg 区最多四个 16 KiB slot；每个 round 只占用 `requiredKhCount` 个。
+
+### A2 Scalar-g 主循环 UB
+
+本节对应 [gated preload 实现](../op_kernel/arch22/chunk_fwd_h_utils.h)的两个 epilogue，
+适用于 `DAV_2201`。每个 AIV 处理 `K=128` 的一半 state 行，故 FP32 state 为
+`64*128*4=32768` B，BF16 H 为
+`64*128*2=16384` B。V1 的 token 半片最多 32 行，BF16 U/V 为 `32*128*2=8192` B，
+FP32 work 为 `32*128*4=16384` B。广播还要覆盖第二 AIV 的对齐前缀：令 `m=blockTokens`、
+`a=ceil(m/2)`，AIV0 的广播行数为 `ceil(a/8)*8`，AIV1 为
+`ceil((m-AlignDown(a,16))/8)*8`。枚举 `m=1..64`，最大值为 48（例如 m=57..62 的
+AIV1），因此 V1 calc 最大访问 `48*128*4=24576` B，不能只按有效 token 半片的 32 行估算。
+`GetBufferByByte` 只返回偏移地址及类型视图，不是独立分配，也不会限制后续指令的访问长度。
+以下半开区间按实际访问量计算；所有起址均满足 32 B 对齐。KiB 表中 1 KiB = 1024 B。
+
+| tensor / 用途 | dtype | ping 区间（KiB） | pong 区间（KiB） | 每槽最大访问量 |
+| --- | --- | --- | --- | ---: |
+| `calcUbTensor`，V1/V2 串行共享 | FP32 | `[0,32)` | 同一地址 | V2 32768 B；V1 广播 24576 B |
+| `hUpdateUbTensor`，跨 chunk state / 本块 D | FP32 | `[32,64)` | `[96,128)` | 32768 B |
+| `uUbTensor` / `vNewDecayUbTensor` / `vNewOutputUbTensor` | BF16 | `[64,72)` | `[128,136)` | 8192 B，三者按使用顺序别名复用 |
+| `glastUbTensor`，V2 衰减标量 | FP32 | `[72,72+1/32)` | `[73,73+1/32)` | 标量 4 B，按 32 B 块计入区间 |
+| `shareBuffer_`，V1 Broadcast | uint8 视图，内部 FP32 | `[74,75+1/2)` | 同一地址 | 1536 B；预留边界为 `[74,80)` |
+| `wsUbTensor`，V1 FP32 work | FP32 | `[80,96)` | `[140,156)` | 16384 B |
+| `gUbTensor`，V1 gate | FP32 | `[136,136+1/4)` | `[137,137+1/4)` | 64 个元素，256 B |
+| `gLastUbTensor` / `gInputUbTensor` | FP32 / GateT | `[138,138+1/4)` | `[139,139+1/4)` | FP32 256 B；BF16 输入 128 B |
+| `hUbTensor`，V2 BF16 H | BF16 | `[156,172)` | `[172,188)` | 16384 B |
+
+GateT=FP32 时 MTE2 直接写 `gUbTensor`；GateT=BF16 时先写 `gInputUbTensor`，完成 Cast
+并消费后才由 `gLastUbTensor` 覆盖该别名区。V1 的 U、带 decay 的 V、最终 V 依次使用同一
+8 KiB 区，第二次 Cast 前通过 `MTE3_V(ID1/5)` 等待第一次 MTE3 读取结束；跨 chunk 的
+下一次 U 装载通过 `MTE3_MTE2(ID1/5)` 等待最终 V 写回结束。V1 work、gate 和广播暂存均
+不与两个常驻 `hUpdate` 区重叠。`calcUbTensor` 的跨 V1/V2 复用仍由原有 V 管线同步和
+`vec1Done -> cube2Done` 链保护，不能仅由表中地址分离推断。
+
+广播调用时固定`Broadcast<float,2,1>`，`srcShape=[r,1]`、`dstShape=[r,128]`，`r<=48`
+且为 8 的倍数。末维 `128*4` 为 32 B 对齐，走 `TwoDimBroadCastLastDimAlign220`，Brcb
+每输入元素生成一个 32 B 块，最大暂存 `48*32=1536` B；随后 Copy 直接写目的区，不需要非对
+齐路径的额外 copy 暂存。
+
+### A5 与通用路径
 
 A5 的 FP32 state 路径将物理数据槽和逻辑 head slot 分开管理。每个 AIV 的静态 UB 布局为：
 
@@ -154,6 +205,69 @@ right MTE3 读完高 32 KiB。为此，同一 AIV 的两次 `RIGHT_READY` 保持
 `RIGHT_READY`，因此首个 D 的 Fixpipe 不会与第二个 right 的 MTE3 形成 WAR。单 head 和
 BF16 state 路径仍在各自 right 写回后立即发布 ready。
 
+A2 scalar-g FP32 final-state 的非首 chunk 在读取常驻 `hUpdate` 并计算 `decay*state` 后，
+对 `EVENT_ID1 + pingpongFlag` 执行成对的 `SetFlag<V_MTE2>` / `WaitFlag<V_MTE2>`；随后才
+允许 MTE2 通过 `EVENT_ID0 + pingpongFlag` 的独立 credit 链覆盖该 `hUpdate` 槽并加入本块
+`D`。`pingpongFlag` 将两个物理槽映射到 ID1/ID5。ID1/ID5 这组 V→MTE2 事件不做预置，
+也不跨 chunk 留存 credit；每次只在上述非首块分支产生并立即消费。V1 对相同数字 ID 使用
+不同方向的事件类型（如 MTE2→V、V→MTE3），属于各自的 pipe 依赖，不替代这条 V→MTE2
+读后释放握手。首块初态读取和 BF16/非 final-state 路径不产生这组事件。
+
+该局部握手保护的是 `hUpdate` 的读后覆盖，不替代 `cube2Done/vec1Done` 对 `calcUbTensor`
+跨 Stage 生命周期的保护，也不替代 ID0 对 `hUpdate` 写入及跨 chunk credit 的同步。
+
+### A2 FP32 Final-state 逐槽生命周期
+
+以下仅展开 `FinalStateElement=float && storeFinalState=true` 的 gated preload 路径。
+每个流处理一个 sequence/value-head 的全部 chunk，`c=0..C-1`。物理槽 `s` 为 0/1，
+`p=4*s`；事件键必须同时写明方向和数字 ID。同一流由 `GetStreamSlot(i)` 绑定同一 `s`，
+`runningQ.head` 的变化只改变遍历次序，不把该流的 state 移到另一个 UB 槽。两个槽属于不同流，
+不是同一流按 chunk 奇偶交替存放 state。V1、V2 各遍历当前有效流后才切换阶段。
+
+记 `R_c` 为 chunk c 的入口状态，`D_c` 为本块 Cube 更新量。非首块进入 V2 时本槽保存
+`R_c`；计算后保存 `R_{c+1}`。下表中的 `c` 均指该槽所属流的局部 chunk 序号：
+
+| 状态 / 操作 | 生产者 | 消费者 / 覆盖者 | 事件及代际关系 |
+| --- | --- | --- | --- |
+| V1(c) 可装载 work | 启动时，或 V2(c-1) 发布 free | V1(c) 的 MTE2 | `MTE3_MTE2(0+p)` 启动 set 一次；每次 V1 wait 一次 |
+| V1(c) 释放 work 读取 | V1(c) 完成最后一次 V 读取 | V2(c) 的 MTE2 装载 D | V1 set `V_MTE2(0+p)`，V2 wait；不表示已消费 `R_c` |
+| 首块 R0 就绪 | 有初态时 MTE2 读 initial state；否则读取预置零 H 并 Cast | V2(0) 的 Muls | 对应 `MTE2_V(2+p)` 成对 set/wait；不读取尚未初始化的 hUpdate |
+| 非首块 Rc 已消费 | V2(c) 的 Muls 读取本槽 Rc，写 calc，c>0 | 同次 V2(c) 的 MTE2 覆盖本槽 | `V_MTE2(1+p)` 在 Muls 后 set、覆盖前 wait；每个 c>0 各一次，无启动信用 |
+| 本块 Dc 已写入 hUpdate | V2(c) 的 MTE2，必须同时经过上述两条 wait | V2(c) 的 Add | `MTE2_V(0+p)` 每次成对 set/wait，Add 得到 R(c+1) |
+| 新 state 跨块存活 | V2(c) 的 Add 和 V pipe barrier | V2(c+1) 的 Muls，c<C-1 | 同一 AIV、同一槽、同一 V pipe 顺序；期间 V1 临时区不与 hUpdate 重叠 |
+| 非末块 BF16 H 写回及 credit 回补 | V2(c) 的 Cast / MTE3，c<C-1 | 下一 Cube/V1/V2 | 保留 `V_MTE3(0+p)` 成对握手及 `MTE3_MTE2(0+p)` set；H 写回用 `V_MTE3(2+p)`，完成后 set `MTE3_MTE2(2+p)` |
+| 末块 final state 写回 | V2(C-1) 的 Add / MTE3 | final_state 输出及后继换流 | `V_MTE3(0+p)` 成对后写 GM，再 set `MTE3_MTE2(0+p)`，下一 V1 或退出回收时消费 |
+
+因此 ID0 credit 即使已经满足，也只解除一项依赖，不能使 MTE2 越过排在前面的
+`WaitFlag<V_MTE2>(1+p)`。对任意 c>0，局部顺序都是
+`读 R_c -> set/wait V_MTE2(1+p) -> 写 D_c -> set/wait MTE2_V(0+p) -> Add R(c+1)`。
+下一 chunk 的同槽覆盖再次重复这一完整顺序。两条依赖共同约束覆盖，不要求把 work free
+与 state read-done 合并成一个信用；删除其中任一依赖均需重新证明对应读者的生命周期。
+
+首尾和空任务分支的闭环如下：
+
+| 分支 | hUpdate / state 行为 | 事件闭环 |
+| --- | --- | --- |
+| 首块，无初态 | 从预置零 H 得到 R0，首个 Add 才初始化驻留槽 | 不执行 ID1/5 的 V_MTE2；初次 V2 消费预置 `V_MTE2(2+p)` |
+| 首块，有初态 | MTE2 读取 FP32 initial state 到 calc | 同样不执行 ID1/5 的 V_MTE2；初态读取有 `MTE2_V(2+p)` |
+| 非首普通块或非首末块 | Muls 读取本槽 Rc 后才覆盖 | 均执行一次 ID1/5 的 V_MTE2 set/wait，不因尾块缩短 token 数而省略 |
+| 单 chunk | 直接由 R0 计算 final state | 首块、末块条件同时成立，不产生 ID1/5 信用 |
+| T%64==1，V1 的第二 AIV 无 token 行 | V1 跳过 U/work 运算，但 V2 仍处理自己的 64 行 state | 空行 V1 消费 `MTE3_MTE2(0+p)` 并 set `V_MTE2(0+p)`，仍完成 cube1Done/vec1Done 握手 |
+| 槽位换流 | 新流从 c=0 开始，不消费旧流驻留 state | 新流 V1 的 ID0 wait 经过旧流 final-state MTE3 完成；V2 从初态/零 H 重新初始化 |
+| 已完成槽 / 退出 | 不再发起该槽 V1/V2 | 原有 ID0、ID2、U/g 信用分别回收；ID1/5 的 V_MTE2 已局部消费，无尾部 wait |
+
+H 槽的 ID2 链与 state 读后释放链独立：启动预置 `V_MTE2(2+p)` 供首块消费，普通后继块
+消费前块 H 写完后发布的 `MTE3_MTE2(2+p)`。末块不生成下一 H，而是回补
+`V_MTE2(2+p)` 供槽位换流后的首块或退出回收；单 chunk 同样先消费、再回补。
+
+dense/varlen 只改变该流的 chunk 数、尾块 token 数及 GM offset，不改变物理槽和上述事件配对。
+已有专项插桩记录覆盖四条用例、block 0，新增的 state 读后覆盖 UB WAR 从两条降为零；原有
+L0C WAW 不计入本次变更的判定。该证据不是全部 core 和分支的验收。扩展 racecheck 时需实际
+记录同核两个物理槽的多 chunk、队首变化、换流、T%64==1 空行及 varlen 不等长尾块；用例中
+出现这些 shape 不能代替运行时路径命中证据，也不能将历史 case 编号直接等同于当前 JSON 覆盖。
+
+### 其他路径的流水与任务分发
+
 Stage 内按核内 head id 统一写一套流程，`headId&1` 选择 ping/pong L0 slot。当前 slot 的
 MTE2 完成即可启动该 slot 的 VEC/Cube，不等待另一 slot；Cube->Fixpipe 和 VEC->MTE3 同理。
 
@@ -182,8 +296,11 @@ sequence 内也按连续 value head 每四个一组拆分，因此每个 unit �
 的全部 chunk 递推仍固定在同一核并顺序执行，不依赖 block 启动顺序建立状态依赖。
 
 A2 scalar-g 的 BF16 state 复用 gated preload，其 P workspace 固定为 FP32。
-FP32 state 使用通用路径保留完整 rolling state，避免 preload 复用 BF16 H 快照导致
-状态精度损失；host 的 `gatedEligible` 与 kernel 的 `FwdHGatedReusable` 保持相同条件。
+A2 scalar-g 的 FP32 state 同样使用 gated preload；当输出 FP32 `final_state` 时，`hUpdate`
+按 `GetStreamSlot(i)` 绑定物理 UB 槽，同一流跨 chunk 保持槽位不变，避免调度队列索引变化时
+丢失完整 rolling state。该路径避免从 BF16 H 快照恢复造成状态精度损失，其 UB
+地址与 V1 临时区按前述布局分离，读后覆盖由独立 V→MTE2 事件保护。host 的 `gatedEligible`
+与 kernel 的 `FwdHGatedReusable` 保持相同条件。
 
 ## 7. 变长序列
 
