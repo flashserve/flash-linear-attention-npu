@@ -40,9 +40,10 @@ class A5RunnerArchitectureTest(unittest.TestCase):
                          "${{ matrix.pool_label }}", "${{ needs.route-runners.outputs[matrix.platform] || 'npu' }}"])
         self.assertIn("route-runners", self.job["needs"])
         self.assertIn("fla-ci-preferred", self.probe["runs-on"])
-        self.assertEqual(self.probe["steps"][-1]["env"]["CI_NPU_LOCK_DIR"], self.job["env"]["CI_NPU_LOCK_DIR"])
+        for variable in ("CI_NPU_LOCK_DIR", "CI_FULL_RESOURCE_RUNNER_IPS", "CI_IMAGE", "CI_REQUIRE_PRELOADED_IMAGE"):
+            self.assertEqual(self.probe["steps"][-1]["env"][variable], self.job["env"][variable])
         for probe_slot in self.probe["strategy"]["matrix"]["include"]:
-            for field in ("pool_label", "hardware_label"):
+            for field in ("pool_label", "hardware_label", "image", "require_preloaded_image"):
                 self.assertEqual(probe_slot[field], self.platforms[probe_slot["platform"]][field])
 
     def probe_jobs(self, a2, a5):

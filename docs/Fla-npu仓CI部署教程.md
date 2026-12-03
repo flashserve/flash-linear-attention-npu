@@ -16,11 +16,11 @@ export CI_ROOT="${CI_ROOT:-$HOME/ci}"
 
 下面这些点最容易踩坑，建议先读完再操作。
 
-1. **Docker 容器必须带 `--privileged`。**
-   本仓 `ci/run_ci_container.sh` 默认已经启用 `CI_DOCKER_PRIVILEGED=true`，最终会执行带 `--privileged` 的 `docker run`。如果没有它，容器里常见现象是 `npu-smi` 不可用，或者 `torch_npu.npu.device_count()` 返回 `0`。
+1. **按 CI 镜像的默认用户挂载 NPU。**
+   root 镜像默认使用 `--privileged` 和 `ASCEND_RT_VISIBLE_DEVICES`。非 root 镜像只挂载选中的计算卡与管理设备。若把其他任务占用的卡也暴露给容器，驱动枚举时可能返回 `EBUSY`，导致 `aclInit 507899`。
 
-2. **宿主机物理 NPU 和容器内逻辑 NPU 不是同一个编号。**
-   脚本会在宿主机上自动选择一张物理卡，例如 `ASCEND_RT_VISIBLE_DEVICES=2`。进入容器后，这张卡通常映射成逻辑设备 `0`。所以 CI 中传给 PyTorch example 的设备号默认是 `CI_CONTAINER_DEVICE=0`。
+2. **Example ST 使用容器内的逻辑卡号。**
+   例如，非 root 容器只挂载宿主机的 `/dev/davinci2` 时，CANN 将它编号为逻辑卡 `0`，PyTorch example 使用默认的 `CI_CONTAINER_DEVICE=0`。
 
 3. **Example ST 必跑，shape 由用例文件统一管理。**
    CI 默认执行 `ci/example_st_cases.json` 中 `enabled=true` 的用例。当前 `case1_current_default` 保持原始 shape；后续 GVA、`Vdim=256` 等场景通过新增用例显式配置 `B`、`T`、`chunk_size`、`query_head`、`value_head`、`Kdim`、`Vdim` 等 shape 字段，以及 `gate_source`、`gate_function`、`initial_state`、`output_final_state`、`qk_l2norm` 等行为字段。
@@ -144,7 +144,7 @@ flowchart TD
     A["runner 进入 ci/run_ci_container.sh"] --> B["扫描 npu-smi，生成候选 NPU 顺序"]
     B --> C["尝试 flock CI_NPU_LOCK_DIR/fla-npu-ci-npu-<id>.lock"]
     C --> D{"是否拿到锁"}
-    D -- "是" --> E["设置 ASCEND_RT_VISIBLE_DEVICES=<id>"]
+    D -- "是" --> E["root 镜像按物理卡号设置可见设备；非 root 镜像复核并只挂载可用卡"]
     E --> F["启动 Docker 容器运行编译和 Example ST"]
     F --> G["Docker 退出"]
     G --> H["释放 NPU 锁"]
@@ -236,15 +236,17 @@ A5 的 `npu-smi` 设备行可能在设备号后带独立分隔符，例如 `| 0 
 bash ci/tests/test_detect_npu.sh
 ```
 
-`health=Alarm` 不一定会阻止 CI，因为默认 `CI_REQUIRE_HEALTHY_NPU=false`。如果你希望只允许健康卡运行，可以在 runner 环境里设置 `CI_REQUIRE_HEALTHY_NPU=true`。
-
-查看 runner 会按什么顺序尝试加锁：
+查看不同选卡策略使用的宿主机候选卡：
 
 ```sh
-bash ci/detect_npu.sh --candidates
+bash ci/detect_npu.sh --candidates    # 普通 runner，root 镜像
+bash ci/detect_npu.sh --healthy       # 全资源 runner，root 镜像
+bash ci/detect_npu.sh --idle-healthy  # 非 root 镜像
 ```
 
-CI 会优先尝试健康且空闲的 NPU，然后尝试空闲但健康状态异常的 NPU。真正占用前还会拿 `CI_NPU_LOCK_DIR` 下的 `fla-npu-ci-npu-<id>.lock` 文件锁，拿不到锁时会继续尝试下一张卡。手工运行与 Actions 必须使用同一锁目录。
+普通 runner 使用 root 镜像时，`--candidates` 优先返回健康且空闲的卡，也会列出其他卡。设置 `CI_REQUIRE_HEALTHY_NPU=true` 可以在锁定设备后检查健康状态，遇到异常卡时终止本次运行。
+
+非 root 镜像只接受健康且宿主机报告无进程的设备。CI 先取得物理卡的文件锁，再用该镜像的用户在临时容器内打开设备节点，跳过驱动返回 `EBUSY` 的卡。普通 runner 使用一张可用卡。全资源 runner 使用全部通过检查的卡，编译并行度仍由宿主机 CPU 数决定。手工运行与 Actions 应共享同一 `CI_NPU_LOCK_DIR`。
 
 ## 第 4 步：准备 Docker 镜像
 
@@ -316,59 +318,24 @@ sudo install -d -o ubuntu -g fla-npu-ci -m 2775 \
   "${CI_ROOT}/actions-runner"
 ```
 
-容器内部仍使用镜像默认用户执行全局 pip 和 OPP 安装；这与宿主机 runner 以普通用户运行是两个权限范围。手工调用 `ci/run_ci_container.sh` 时，也应显式设置 `TMPDIR`、`CI_TMPDIR`、`CI_HOST_TMPDIR`、`CI_CACHE_ROOT` 和 `CI_NPU_LOCK_DIR`，使用与 Actions 相同的数据目录和设备锁。
+容器内使用镜像的默认用户执行 pip 和 OPP 安装。手工调用 `ci/run_ci_container.sh` 时，也应显式设置 `TMPDIR`、`CI_TMPDIR`、`CI_HOST_TMPDIR`、`CI_CACHE_ROOT` 和 `CI_NPU_LOCK_DIR`，使用与 Actions 相同的数据目录和设备锁。
 
 ## 第 5 步：验证容器能看到 NPU
 
-先跑一个轻量检查。这里重点验证 `--privileged`、驱动挂载和容器内逻辑设备号：
+用 runner 的服务账号和 Docker 命令路径执行轻量检查。下面的命令复用 CI 的选卡、加锁和设备挂载逻辑，并实际初始化逻辑卡 0。
 
 ```sh
 cd "${CI_ROOT}/context"
-
-# 以下以 A5 为例；A2 改为 fla-npu-ci:9.1.0-910b。
-export CI_IMAGE=fla-npu-ci:9.1.0-950
-
-eval "$(bash ci/detect_npu.sh --env)"
-
-mount_args=()
-for path in \
-  /usr/local/dcmi \
-  /usr/local/bin/npu-smi \
-  /usr/local/Ascend/driver/lib64 \
-  /usr/local/Ascend/driver/version.info \
-  /etc/ascend_install.info; do
-  if [ -e "$path" ]; then
-    mount_args+=(-v "$path:$path")
-  fi
-done
-
-docker run --rm \
-  --privileged \
-  --network host \
-  --ipc host \
-  "${mount_args[@]}" \
-  -e ASCEND_RT_VISIBLE_DEVICES="$NPU_SELECTED_DEVICE" \
-  "$CI_IMAGE" \
-  bash -lc 'npu-smi info && python3 - <<PY
-import torch
-import torch_npu
-print("torch:", torch.__version__)
-print("torch_npu device_count:", torch_npu.npu.device_count())
-PY'
+# 以下以 A5 为例；A2 改为 CI_IMAGE=fla-npu-ci:9.1.0-910b。
+CI_IMAGE=fla-npu-ci:9.1.0-950 \
+CI_REQUIRE_PRELOADED_IMAGE=true \
+CI_NPU_LOCK_DIR="${CI_ROOT}/tmp/npu-locks" \
+CI_CACHE_ROOT="${CI_ROOT}/cache_root" \
+CI_CONTAINER_COMMAND='npu-smi info && python3 -c "import torch, torch_npu; torch.npu.set_device(0); print(torch.npu.device_count(), torch.npu.current_device())"' \
+bash ci/run_ci_container.sh
 ```
 
-期望看到：
-
-```text
-torch_npu device_count: 1
-```
-
-如果这里是 `0`，优先检查：
-
-- 命令里是否有 `--privileged`
-- 宿主机 `npu-smi info` 是否正常
-- `/usr/local/Ascend/driver/lib64`、`/usr/local/bin/npu-smi` 等路径是否存在
-- `ASCEND_RT_VISIBLE_DEVICES` 是否选到了真实存在的 NPU
+最后一行依次是可见卡数和当前逻辑卡号。若只分到一张卡，期望输出 `1 0`。
 
 然后跑本仓 CI 入口做一次端到端检查：
 
@@ -403,7 +370,7 @@ bash ci/run_ci_container.sh
 这个命令会：
 
 - 自动扫描宿主机 NPU
-- 用 `--privileged` 启动容器
+- 按镜像的默认用户配置容器设备映射
 - 挂载 `third_party` 缓存
 - 按当前源码 CMake 声明的 commit 校验 Catlass、opbase：优先复用版本匹配且文件完整的缓存，其次复制匹配的镜像预置依赖；都不匹配时重新获取指定 commit，校验成功后替换缓存。下载或校验失败会终止任务，不回退到旧依赖。镜像中的预置文件保持只读。
 - 按顺序检查环境、wheel 配置及运行时契约
@@ -777,11 +744,9 @@ PR 评论区也会出现或更新一条机器人评论，包含触发人、模�
 
 优先检查：
 
-- `CI_DOCKER_PRIVILEGED` 是否是 `true`
-- `docker run` 日志里是否有 `--privileged`
-- 宿主机 `npu-smi info` 是否正常
-- 容器内 `torch_npu.npu.device_count()` 是否为 `1`
-- 是否把宿主机物理设备号当成容器内逻辑设备号使用。容器内通常应使用 `--device 0`
+- 查看宿主机 `npu-smi info` 和日志中的 `Locked physical NPUs`，核对锁定的物理卡号。
+- 非 root 镜像出现 `NPU <id> is busy inside the container` 时，该卡已被驱动拒绝。即使宿主机进程表为空，CI 也会跳过这张卡，可检查其他容器是否占用该设备。
+- 进入作业容器运行 `npu-smi info`，核对可见设备数和逻辑卡号。若设备数为 0，检查 `/usr/local/bin/npu-smi` 和 `/usr/local/Ascend/driver/lib64` 是否已挂载。Example ST 默认打开逻辑设备 0。
 
 ### A5 报预置镜像缺失
 
@@ -865,13 +830,13 @@ ${CI_ROOT}/tmp/npu-locks/fla-npu-ci-npu-0.lock
 ${CI_ROOT}/tmp/npu-locks/fla-npu-ci-npu-1.lock
 ```
 
-如果所有候选 NPU 都被锁住，job 会输出：
+如果可用设备都被占用，job 会输出：
 
 ```text
-[CI] All detected NPU devices are locked; retrying in 10s.
+[CI] Requested NPUs unavailable; retrying in 10s.
 ```
 
-这不是失败，表示正在等待其他 NPU CI 释放卡。如果等待超过 `CI_NPU_LOCK_WAIT_SECONDS`，job 才会失败。
+CI 会重新扫描候选卡，直到获得可用设备或超过 `CI_NPU_LOCK_WAIT_SECONDS`。
 
 ### CI 容器日志怎么保留
 
