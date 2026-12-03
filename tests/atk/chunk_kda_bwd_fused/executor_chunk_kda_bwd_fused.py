@@ -277,25 +277,20 @@ def cpu_reference(
                 inverse = x["Akk"][index][..., : end - start].to(calc_dtype)
                 _, kk, decay = _scores(q, k, cumulative)
 
-                # Prepare and reverse state scan.
+                # Prepare, P=no-W state scan and state contributions.
                 d_aqk = (d_o @ v_new.T).tril() * float(spec["scale"])
                 dv_local = stage(aqk.T @ d_o)
                 ds = stage(dv_local + kg @ dh)
+                du_source = inverse.T @ ds
+                term_w = (beta[:, None] * k * cumulative.exp()).T @ du_source
                 dh_previous = stage(
                     cumulative[-1].exp()[:, None] * dh
                     + float(spec["scale"]) * qg.T @ d_o
-                    - w.T @ ds
+                    - term_w
                 )
 
-                # WY inverse and state contributions.
-                dw = -(ds @ h.T)
-                du_source = inverse.T @ ds
-                dw_source = inverse.T @ dw
-                d_inverse = (
-                    ds @ (beta[:, None] * v).T
-                    + dw @ (beta[:, None] * k * cumulative.exp()).T
-                )
-                d_lower = (-(inverse.T @ d_inverse @ inverse.T)).tril(-1)
+                dw_source = -(du_source @ h.T)
+                d_lower = (-(du_source @ v_new.T)).tril(-1)
                 dv = beta[:, None] * du_source
                 db = (
                     (du_source * v + dw_source * k * cumulative.exp()).sum(-1)
@@ -578,7 +573,10 @@ def cpu_benchmark(inputs, spec):
                 dvscan[ix] = ds
                 qg_scaled = bf(x["qg"][ix].float() * spec["scale"])
                 termq = bf(qg_scaled.T @ do)
-                termw = bf(x["w"][ix].float().T @ ds)
+                p = x["Akk"][ix][..., :stop-start].float().T @ ds
+                g = x["gk"][ix].float() * math.log(2)
+                bke = x["beta"][ix].float()[:, None] * x["k"][ix].float() * g.exp()
+                termw = bf(bke.T @ p)
                 decay = (x["gk"][batch,head,stop-1].float()*math.log(2)).exp()
                 state = state*decay[:,None] + termq - termw
     packed = spec["mode"] == "varlen"
@@ -644,8 +642,7 @@ def _finalize_reference(data, spec, chunks, high_precision=True):
             ke = k * e
             dvb = a.T @ ds
             dkg = a.T @ dw
-            zb = torch.tril((ds @ v.T - dw @ ke.T) * beta[None, :], -1)
-            ak = -(a.T @ (zb @ a.T)).tril(-1)
+            ak = -(dvb @ vn.T).tril(-1)
             state = (vn @ dh.T) * torch.exp2(g[-1] - g)
             dq = spec['scale'] * qr * e
             dk = state - beta[:, None] * e * dkg

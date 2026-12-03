@@ -128,9 +128,9 @@ vNew = u - w @ h
 
 因此当前 fused ATK 使用以下参考定义：
 
-- **FP64 golden**：从相同原始输入调用 `build_inputs(exact_caches=True)`，重新生成 FP64 saved caches，再执行 full-dL；exact cache 下 full-dL 与 no-W 等价。
-- **低精度 benchmark**：保留原 full-dL、公开 BF16 caches 和原有 BF16 stage handoff，不降低 benchmark 精度，也不改变其数值结果。
-- **DUT**：继续使用与实际公开调用一致的 BF16 saved caches，不获得额外高精度输入。
+- **FP64 golden**：从相同原始输入调用 `build_inputs(exact_caches=True)`，重新生成 FP64 saved caches，再执行**无-W、经过 P** 的公式；已独立核对它与 full-dL 在 exact cache 下闭合到约 `1e-17`。
+- **低精度 benchmark**：同样执行**无-W、经过 P** 的公式，使用公开 BF16 caches 和原有低精度 stage handoff；P 保持 FP32，`termW=(beta·kE).T@P`，不再经过 `w.T@ds` 或 full-dL 的 `zb/ak` 路径。
+- **DUT**：就是现有 fused kernel，继续使用与实际公开调用一致的 BF16 saved caches，不获得额外高精度输入，也不由 executor 重写。
 
 这是参考定义修正，不是 kernel 精度提升。旧 golden 下的 13/19 仅保留为历史对照，新参考结果必须重新运行 ATK 后报告。
 
