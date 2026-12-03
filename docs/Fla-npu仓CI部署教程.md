@@ -746,6 +746,7 @@ PR 评论区也会出现或更新一条机器人评论，包含触发人、模�
 优先检查：
 
 - 查看宿主机 `npu-smi info` 和日志中的 `Locked physical NPUs`，核对锁定的物理卡号。
+- 非 root 选卡流程首次锁到每张候选卡时会查询并记录 `Device-share Status`。`False` 表示容器独占模式，空闲时仍可用。`unsupported` 表示设备不支持查询，`unknown` 表示未取得状态。CI 用实际容器打开设备的结果判断能否使用。
 - 非 root 镜像出现 `NPU <id> is busy inside the container` 时，该卡已被驱动拒绝。即使宿主机进程表为空，CI 也会跳过这张卡，可检查其他容器是否占用该设备。
 - 进入作业容器运行 `npu-smi info`，核对可见设备数和逻辑卡号。若设备数为 0，检查 `/usr/local/bin/npu-smi` 和 `/usr/local/Ascend/driver/lib64` 是否已挂载。Example ST 默认打开逻辑设备 0。
 

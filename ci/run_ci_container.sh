@@ -112,6 +112,19 @@ select_npu_policy() {
     esac
 }
 
+log_device_share_status() {
+    local id="$1" output status
+    status=unknown
+    if output="$(LC_ALL=C timeout --kill-after=1 3 npu-smi info -t device-share -i "$id" 2>&1)"; then
+        status="$(sed -nE 's/^[[:space:]]*Device-share Status[[:space:]]*:[[:space:]]*(True|False)[[:space:]]*$/\1/p' <<< "$output" |
+            paste -sd, -)"
+    fi
+    if [[ "$output" == *"does not support querying device-share"* ]]; then
+        status=unsupported
+    fi
+    echo "[CI] NPU $id Device-share Status: ${status:-unknown}"
+}
+
 # A host-idle device may still return EBUSY to the container user.
 # Print its physical ID only if that user can open it.
 probe_container_device() {
@@ -164,6 +177,7 @@ acquire_npu_lock() {
     local lock_wait_seconds="${CI_NPU_LOCK_WAIT_SECONDS:-14400}"
     local lock_retry_seconds="${CI_NPU_LOCK_RETRY_SECONDS:-10}"
     local failed_rounds=0 max_rounds=20
+    local -A share_status_logged=()
     local started_at="$SECONDS"
     local candidate_ids device_env usable
     echo "[CI] NPU selection: $selection_mode"
@@ -186,6 +200,10 @@ acquire_npu_lock() {
             exec {fd}>"$candidate_lock"
             if flock -n "$fd"; then
                 if [[ "$selection_mode" == --idle-healthy ]]; then
+                    if [[ -z "${share_status_logged[$id]:-}" ]]; then
+                        log_device_share_status "$id"
+                        share_status_logged[$id]=1
+                    fi
                     usable="$(probe_container_device "$id")" || return 1
                     if [[ "$usable" != "$id" ]]; then
                         exec {fd}>&-

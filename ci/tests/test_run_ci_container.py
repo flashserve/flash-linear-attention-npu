@@ -21,7 +21,7 @@ class RunCiContainerTests(unittest.TestCase):
                broad_tmp=False, host_arch="x86_64", image_platform="linux/amd64", image_present=True,
                smoke=False, allowlist="", devices=((0, "OK"),), idle=(), soc="ascend910b", probe=False,
                image_user="", driver_errors=None, require_preloaded=False, container_device="",
-               lock_wait_seconds=1, lock_retry_seconds=1,
+               lock_wait_seconds=1, lock_retry_seconds=1, share_query="echo 'Device-share Status : False'",
                npu_smi='printf "%s\\n" "$TEST_NPU_INFO"'):
         repo = root / "repo"
         (repo / "ci").mkdir(parents=True)
@@ -34,7 +34,12 @@ class RunCiContainerTests(unittest.TestCase):
             local_image.touch()
         commands = root / "bin"
         commands.mkdir()
-        (commands / "npu-smi").write_text(f"#!/bin/sh\n{npu_smi}\n")
+        (commands / "npu-smi").write_text(
+            '#!/bin/sh\ncase "$*" in\n'
+            f'  info) {npu_smi}\n    ;;\n'
+            f'  "info -t device-share -i $5") {share_query}\n    ;;\n'
+            '  *) exit 1 ;;\nesac\n'
+        )
         (commands / "npu-smi").chmod(0o755)
         (commands / "hostname").write_text("#!/bin/sh\necho '172.17.0.1 192.0.2.12'\n")
         (commands / "hostname").chmod(0o755)
@@ -237,6 +242,23 @@ class RunCiContainerTests(unittest.TestCase):
                 self.assertEqual([arg for arg in job if arg.startswith("CI_CONTAINER_DEVICE=")],
                                  [f"CI_CONTAINER_DEVICE={expected_device}"])
 
+    def test_device_share_status_does_not_override_the_device_open_result(self):
+        for reply, expected in (("echo 'Device-share Status : False'", "False"),
+                                ("echo 'This device does not support querying device-share.'", "unsupported"),
+                                ("exit 1", "unknown")):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as temporary:
+                share_query = f'if [ "$5" = 5 ]; then echo "Device-share Status : True"; else {reply}; fi'
+                result, calls, _ = self.run_ci(
+                    Path(temporary), image_user="ubuntu", devices=((5, "OK"), (7, "OK")), idle=(5, 7),
+                    driver_errors={5: errno.EBUSY}, share_query=share_query,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("NPU 5 Device-share Status: True", result.stdout)
+                self.assertIn(f"NPU 7 Device-share Status: {expected}", result.stdout)
+                job = next(call for call in calls if "--cidfile" in call)
+                self.assertIn("/dev/davinci7", job)
+                self.assertNotIn("/dev/davinci5", job)
+
     def test_preferred_a5_stops_at_first_usable_card_and_keeps_host_cpu_count(self):
         import fcntl
 
@@ -352,6 +374,7 @@ fi
                 )
                 self.assertEqual(result.stdout.count("retrying in"), 19)
                 self.assertEqual(result.stderr.count("NPU 5 is busy"), 20)
+                self.assertEqual(result.stdout.count("NPU 5 Device-share Status:"), 1)
                 jobs = [call for call in calls if "--cidfile" in call]
                 if available_on == 20:
                     self.assertEqual(result.returncode, 0, result.stderr)
