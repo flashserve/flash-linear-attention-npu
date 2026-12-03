@@ -163,6 +163,7 @@ acquire_npu_lock() {
     local lock_dir="${CI_NPU_LOCK_DIR:-/tmp}"
     local lock_wait_seconds="${CI_NPU_LOCK_WAIT_SECONDS:-14400}"
     local lock_retry_seconds="${CI_NPU_LOCK_RETRY_SECONDS:-10}"
+    local failed_rounds=0 max_rounds=20
     local started_at="$SECONDS"
     local candidate_ids device_env usable
     echo "[CI] NPU selection: $selection_mode"
@@ -208,12 +209,16 @@ acquire_npu_lock() {
         # Never hold a partial set while another CI job finishes.
         release_npu_lock
 
+        if (( ++failed_rounds >= max_rounds )); then
+            echo "[CI][ERROR] No available NPU after $failed_rounds selection rounds." >&2
+            return 1
+        fi
         local elapsed=$((SECONDS - started_at))
         if [[ "$lock_wait_seconds" != "0" && "$elapsed" -ge "$lock_wait_seconds" ]]; then
             echo "[CI][ERROR] Timed out waiting for an unlocked NPU after ${lock_wait_seconds}s." >&2
             exit 1
         fi
-        echo "[CI] Requested NPUs unavailable; retrying in ${lock_retry_seconds}s."
+        echo "[CI] No available NPU in round $failed_rounds/$max_rounds; retrying in ${lock_retry_seconds}s."
         sleep "$lock_retry_seconds"
     done
 }

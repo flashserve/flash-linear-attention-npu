@@ -21,6 +21,7 @@ class RunCiContainerTests(unittest.TestCase):
                broad_tmp=False, host_arch="x86_64", image_platform="linux/amd64", image_present=True,
                smoke=False, allowlist="", devices=((0, "OK"),), idle=(), soc="ascend910b", probe=False,
                image_user="", driver_errors=None, require_preloaded=False, container_device="",
+               lock_wait_seconds=1, lock_retry_seconds=1,
                npu_smi='printf "%s\\n" "$TEST_NPU_INFO"'):
         repo = root / "repo"
         (repo / "ci").mkdir(parents=True)
@@ -97,8 +98,8 @@ class RunCiContainerTests(unittest.TestCase):
             CI_HOST_TMPDIR=str(root / "storage/container"),
             CI_CACHE_ROOT=str(root / "storage/cache"),
             CI_NPU_LOCK_DIR=str(root / "storage/locks"),
-            CI_NPU_LOCK_WAIT_SECONDS="1",
-            CI_NPU_LOCK_RETRY_SECONDS="1",
+            CI_NPU_LOCK_WAIT_SECONDS=str(lock_wait_seconds),
+            CI_NPU_LOCK_RETRY_SECONDS=str(lock_retry_seconds),
             CI_FULL_RESOURCE_RUNNER_IPS=allowlist,
             CI_SOC=soc,
             CI_DOCKER_PRIVILEGED="true",
@@ -334,6 +335,31 @@ fi
             lock = Path(env["CI_NPU_LOCK_DIR"]) / "fla-npu-ci-npu-4.lock"
             self.assertTrue(lock.exists())
             self.assertEqual(subprocess.call(["flock", "-n", str(lock), "true"]), 0)
+
+    def test_npu_selection_stops_after_twenty_unsuccessful_rounds(self):
+        for available_on in (20, 21):
+            with self.subTest(available_on=available_on), tempfile.TemporaryDirectory() as temporary:
+                smi = f"""
+echo scan >> "$CI_NPU_LOCK_DIR/scans"
+echo "$TEST_NPU_INFO"
+if [ "$(wc -l < "$CI_NPU_LOCK_DIR/scans")" -ge {available_on} ]; then
+    echo '| No running processes found in NPU 7 |'
+fi
+"""
+                result, calls, _ = self.run_ci(
+                    Path(temporary), image_user="ubuntu", devices=((5, "OK"), (7, "OK")), idle=(5,),
+                    driver_errors={5: errno.EBUSY}, npu_smi=smi, lock_wait_seconds=0, lock_retry_seconds=0,
+                )
+                self.assertEqual(result.stdout.count("retrying in"), 19)
+                self.assertEqual(result.stderr.count("NPU 5 is busy"), 20)
+                jobs = [call for call in calls if "--cidfile" in call]
+                if available_on == 20:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("/dev/davinci7", jobs[0])
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("No available NPU after 20 selection rounds", result.stderr)
+                    self.assertFalse(jobs)
 
     def test_allowlisted_runner_with_no_healthy_device_fails_before_docker_run(self):
         with tempfile.TemporaryDirectory() as temporary:

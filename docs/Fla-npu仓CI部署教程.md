@@ -150,7 +150,9 @@ flowchart TD
     G --> H["释放 NPU 锁"]
     D -- "否" --> I{"是否还有候选卡"}
     I -- "是" --> C
-    I -- "否" --> J["等待 CI_NPU_LOCK_RETRY_SECONDS 后重新扫描"]
+    I -- "否" --> K{"已失败 20 轮或已超时"}
+    K -- "是" --> L["报错退出"]
+    K -- "否" --> J["等待 CI_NPU_LOCK_RETRY_SECONDS 后重新扫描"]
     J --> B
 ```
 
@@ -694,7 +696,7 @@ PR 评论区也会出现或更新一条机器人评论，包含触发人、模�
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `CI_NPU_LOCK_DIR` | `/tmp`（脚本默认） | workflow 覆盖为 `${CI_ROOT}/tmp/npu-locks` |
-| `CI_NPU_LOCK_WAIT_SECONDS` | `14400` | 等待空闲 NPU 锁的最长时间，`0` 表示一直等待 |
+| `CI_NPU_LOCK_WAIT_SECONDS` | `14400` | 选卡的等待时间上限，单位为秒。设为 `0` 时只使用 20 轮上限 |
 | `CI_NPU_LOCK_RETRY_SECONDS` | `10` | 所有 NPU 都被锁住时的重试间隔 |
 
 日志清理相关环境变量：
@@ -832,10 +834,10 @@ ${CI_ROOT}/tmp/npu-locks/fla-npu-ci-npu-1.lock
 如果可用设备都被占用，job 会输出：
 
 ```text
-[CI] Requested NPUs unavailable; retrying in 10s.
+[CI] No available NPU in round 1/20; retrying in 10s.
 ```
 
-CI 会重新扫描候选卡，直到获得可用设备或超过 `CI_NPU_LOCK_WAIT_SECONDS`。
+一次扫描所有候选卡算一轮。连续 20 轮均未选到卡时，CI 释放锁并报错退出。若先达到 `CI_NPU_LOCK_WAIT_SECONDS`，则提前退出。
 
 ### CI 容器日志怎么保留
 
