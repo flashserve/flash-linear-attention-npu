@@ -213,7 +213,7 @@ class RunCiContainerTests(unittest.TestCase):
                 locks = sorted(p.name for p in Path(env["CI_NPU_LOCK_DIR"]).iterdir())
                 self.assertEqual(locks, [f"fla-npu-ci-npu-{card}.lock" for card in visible.split(",")])
 
-    def test_preferred_a5_probes_and_mounts_only_available_idle_cards(self):
+    def test_preferred_a5_stops_at_first_usable_card_and_keeps_host_cpu_count(self):
         import fcntl
 
         devices = ((0, "OK"), (1, "OK"), (2, "Warning"), (3, "OK"), (4, "OK"), (7, "OK"))
@@ -229,19 +229,22 @@ class RunCiContainerTests(unittest.TestCase):
                                                    driver_errors={3: errno.EBUSY})
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 probes = [call for call in calls if "--entrypoint" in call and "python3" in call]
-                self.assertEqual(len(probes), 1)
-                self.assertIn("--rm", probes[0])
-                self.assertEqual(probes[0][probes[0].index("--network") + 1], "none")
+                self.assertEqual([[call[i + 1] for i, arg in enumerate(call) if arg == "--device"]
+                                  for call in probes], [["/dev/davinci3"], ["/dev/davinci4"]])
+                for call in probes:
+                    self.assertIn("--rm", call)
+                    self.assertEqual(call[call.index("--network") + 1], "none")
+                self.assertFalse((locks / "fla-npu-ci-npu-7.lock").exists())
                 if probe:
                     self.assertFalse(any("--cidfile" in call for call in calls))
                 else:
                     job = next(call for call in calls if "--cidfile" in call)
                     nodes = [job[i + 1] for i, arg in enumerate(job) if arg == "--device"]
                     self.assertEqual([dev for dev in nodes if Path(dev).name.removeprefix("davinci").isdigit()],
-                                     ["/dev/davinci4", "/dev/davinci7"])
+                                     ["/dev/davinci4"])
                     self.assertNotIn("--privileged", job)
                     self.assertFalse(any("ASCEND_RT_VISIBLE_DEVICES" in arg for arg in job))
-                    for arg in ("NPU_SELECTED_DEVICE=0", "CI_CONTAINER_DEVICE=0", "CI_ATK_DEVICE_COUNT=2",
+                    for arg in ("NPU_SELECTED_DEVICE=0", "CI_CONTAINER_DEVICE=0", "CI_ATK_DEVICE_COUNT=1",
                                 "CI_JOBS=256", "CI_CPACK_JOBS=256"):
                         self.assertIn(arg, job)
 

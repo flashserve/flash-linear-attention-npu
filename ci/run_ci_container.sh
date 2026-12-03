@@ -112,45 +112,31 @@ select_npu_policy() {
     esac
 }
 
-# Some Ascend devices return EBUSY only when opened by the container user,
-# even if the host reports no running processes. Keep the locks on usable cards.
-filter_container_devices() {
-    local id i fd usable
-    local probe_args=() devices=() fds=()
-    for id in "${selected_devices[@]}"; do probe_args+=(--device "/dev/davinci$id"); done
-    usable="$(docker run --rm --network none "${probe_args[@]}" --entrypoint python3 "$image" -c '
+# A host-idle device may still return EBUSY to the container user.
+# Print its physical ID only if that user can open it.
+probe_container_device() {
+    local id="$1"
+    docker run --rm --network none --device "/dev/davinci$id" --entrypoint python3 "$image" -c '
 import errno
 import os
 import sys
 
-for device in sys.argv[1:]:
-    try:
-        fd = os.open("/dev/davinci" + device, os.O_RDONLY)
-    except OSError as error:
-        if error.errno != errno.EBUSY:
-            raise
-        print(f"[CI] NPU {device} is busy inside the container", file=sys.stderr)
-    else:
-        os.close(fd)
-        print(device)
-' "${selected_devices[@]}")" || return 1
-    for i in "${!selected_devices[@]}"; do
-        id="${selected_devices[i]}"
-        fd="${npu_lock_fds[i]}"
-        if { [[ "$full_resources" == true ]] || (( ${#devices[@]} == 0 )); } && grep -Fxq -- "$id" <<< "$usable"; then
-            devices+=("$id")
-            fds+=("$fd")
-        else
-            exec {fd}>&-
-        fi
-    done
-    selected_devices=("${devices[@]}")
-    npu_lock_fds=("${fds[@]}")
+device = sys.argv[1]
+try:
+    fd = os.open("/dev/davinci" + device, os.O_RDONLY)
+except OSError as error:
+    if error.errno != errno.EBUSY:
+        raise
+    print(f"[CI] NPU {device} is busy inside the container", file=sys.stderr)
+else:
+    os.close(fd)
+    print(device)
+' "$id"
 }
 
 # Check again under the CI locks: external jobs do not use our flock files.
 locked_devices_available() {
-    local candidate_ids="$1" candidate_count="$2" current id
+    local candidate_ids="$1" candidate_count="$2" current
     case "$selection_mode" in
         --healthy)
             (( ${#selected_devices[@]} == candidate_count )) || return 1
@@ -159,9 +145,7 @@ locked_devices_available() {
             ;;
         --idle-healthy)
             current="$(bash ci/detect_npu.sh --idle-healthy)" || return 1
-            for id in "${selected_devices[@]}"; do
-                grep -Fxq -- "$id" <<< "$current" || return 1
-            done
+            grep -Fxq -- "${selected_devices[0]}" <<< "$current"
             ;;
     esac
 }
@@ -180,7 +164,7 @@ acquire_npu_lock() {
     local lock_wait_seconds="${CI_NPU_LOCK_WAIT_SECONDS:-14400}"
     local lock_retry_seconds="${CI_NPU_LOCK_RETRY_SECONDS:-10}"
     local started_at="$SECONDS"
-    local candidate_ids device_env
+    local candidate_ids device_env usable
     echo "[CI] NPU selection: $selection_mode"
     mkdir -p "$lock_dir"
 
@@ -200,17 +184,21 @@ acquire_npu_lock() {
             local fd
             exec {fd}>"$candidate_lock"
             if flock -n "$fd"; then
+                if [[ "$selection_mode" == --idle-healthy ]]; then
+                    usable="$(probe_container_device "$id")" || return 1
+                    if [[ "$usable" != "$id" ]]; then
+                        exec {fd}>&-
+                        continue
+                    fi
+                fi
                 npu_lock_fds+=("$fd")
                 selected_devices+=("$id")
-                if [[ "$selection_mode" == --candidates ]]; then break; fi
+                if [[ "$selection_mode" != --healthy ]]; then break; fi
             else
                 exec {fd}>&-
                 if [[ "$selection_mode" == --healthy ]]; then break; fi
             fi
         done
-        if [[ "$selection_mode" == --idle-healthy ]] && (( ${#selected_devices[@]} > 0 )); then
-            filter_container_devices || return 1
-        fi
         if (( ${#selected_devices[@]} > 0 )) && locked_devices_available "$candidate_ids" "${#candidates[@]}"; then
             device_env="$(bash ci/detect_npu.sh --env-for "${selected_devices[0]}")"
             eval "$device_env"
@@ -316,9 +304,9 @@ device_args=()
 compute_devices=(/dev/davinci[0-9]*)
 if [[ "$selection_mode" == --idle-healthy ]]; then
     # A non-root process can fail ACL initialization while enumerating
-    # any busy card. Pass only the locked device nodes, even for multi-card ST.
+    # any busy card. Expose only the selected compute device.
     compute_devices=()
-    for id in "${selected_devices[@]}"; do device_args+=(--device "/dev/davinci$id"); done
+    device_args+=(--device "/dev/davinci${selected_devices[0]}")
 elif [[ "$full_resources" == true ]]; then
     compute_devices=("${selected_devices[@]/#//dev/davinci}")
 fi

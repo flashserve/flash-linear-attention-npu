@@ -246,7 +246,7 @@ bash ci/detect_npu.sh --idle-healthy  # 非 root 镜像
 
 普通 runner 使用 root 镜像时，`--candidates` 优先返回健康且空闲的卡，也会列出其他卡。设置 `CI_REQUIRE_HEALTHY_NPU=true` 可以在锁定设备后检查健康状态，遇到异常卡时终止本次运行。
 
-非 root 镜像只接受健康且宿主机报告无进程的设备。CI 先取得物理卡的文件锁，再用该镜像的用户在临时容器内打开设备节点，跳过驱动返回 `EBUSY` 的卡。普通 runner 使用一张可用卡。全资源 runner 使用全部通过检查的卡，编译并行度仍由宿主机 CPU 数决定。手工运行与 Actions 应共享同一 `CI_NPU_LOCK_DIR`。
+非 root 镜像每个作业只使用一张卡。CI 按顺序尝试健康且宿主机报告无进程的设备，先加锁，再用镜像中的用户打开设备节点。遇到 `EBUSY` 就释放该卡的锁，继续尝试下一张；第一张通过检查的卡挂入工作容器，作为逻辑卡 0。全资源 runner 的编译并行度仍由宿主机 CPU 数决定。手工运行与 Actions 应共享同一 `CI_NPU_LOCK_DIR`。
 
 ## 第 4 步：准备 Docker 镜像
 
