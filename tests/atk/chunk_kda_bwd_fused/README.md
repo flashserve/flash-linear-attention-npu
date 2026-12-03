@@ -132,7 +132,30 @@ vNew = u - w @ h
 - **低精度 benchmark**：同样执行**无-W、经过 P** 的公式，使用公开 BF16 caches 和原有低精度 stage handoff；P 保持 FP32，`termW=(beta·kE).T@P`，不再经过 `w.T@ds` 或 full-dL 的 `zb/ak` 路径。
 - **DUT**：就是现有 fused kernel，继续使用与实际公开调用一致的 BF16 saved caches，不获得额外高精度输入，也不由 executor 重写。
 
-这是参考定义修正，不是 kernel 精度提升。旧 golden 下的 13/19 仅保留为历史对照，新参考结果必须重新运行 ATK 后报告。
+这是参考定义修正，不是 kernel 精度提升。旧 golden 下的 13/19 仅保留为历史对照。
+
+### 3.1 无-W P golden/benchmark 的实测结果
+
+2026-12-03 使用上述无-W P golden 和 benchmark，在当前 High-res P + FP32-dkY + FP32-dv0 kernel object 上完成 GM-off 19-case ATK：
+
+```text
+执行成功：19/19
+精度通过：16/19
+原 14-case：12/14
+新增 5-case：4/5
+```
+
+通过 ID：`0、1、2、4、5、6、8、9、10、11、12、13、14、15、16、17`。旧参考下失败的 `0、1、5、11、15、17` 均通过；新参考下失败为：
+
+| Case | 失败输出 | 比例 |
+|---|---|---|
+| 3 | dA 平均相对误差 | `1.6505363469686125 > 1.5` |
+| 7 | dA 平均相对误差 | `1.7789994683852697 > 1.5` |
+| 18 | dA 最大/平均相对误差 | `2.107112633522236 > 1.5` |
+
+输出通过数：dq 19/19、dk 19/19、dv 19/19、db 19/19、dg 19/19、dA 16/19、dBias 5/5。
+
+报告保存在 `analysis/no_w_full19_output`。DUT object 未改变，低精度 benchmark 也独立执行无-W P 路线；16/19 不能被描述为 kernel 从 13/19 提升，而是修正 golden/benchmark 定义后的新结果。
 
 ## 4. 旧 BF16-cache golden 下实测结果
 
