@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -13,28 +14,42 @@ from urllib.request import Request, urlopen
 from daily_version import wheel_name
 from verify_daily_public import DEFAULT_BASE, expected_rows, public_project
 
-PRIMARY = {"arm": "fla-npu-a2-179-182-2-3", "x86": "fla-npu-a5-179-228-2-2"}
 ARCH_LABEL = {"arm": "ARM64", "x86": "X64"}
 
 
-def routes(runners=None):
+def routes(config, runners=None):
     rows = []
-    for arch, primary in PRIMARY.items():
-        labels = ["self-hosted", "linux", ARCH_LABEL[arch], "fla-daily"]
+    for arch, arch_label in ARCH_LABEL.items():
+        primary = config[arch]["name"]
+        if not primary or not config[arch]["user"] or primary in config["excluded"]:
+            raise ValueError(f"Invalid primary runner configuration for {arch}")
+        labels = ["self-hosted", "linux", arch_label, "fla-daily"]
         # With just the two primary machines we can route directly, without a PAT.
         slot = "fla-daily-primary"
         if runners is not None:
             eligible = []
             for runner in runners:
                 registered = {item["name"].lower() for item in runner["labels"]}
-                if (runner["status"] == "online" and "179-223-2-2" not in runner["name"]
+                if (runner["status"] == "online" and runner["name"] not in config["excluded"]
                         and set(label.lower() for label in labels) <= registered):
                     eligible.append((runner["name"], registered))
             if not any(name == primary and slot in tags for name, tags in eligible):
                 if any("fla-daily-standby" in tags for _, tags in eligible):
                     slot = "fla-daily-standby"
-        rows.append({"arch": arch, "labels": labels + [slot], "primary": primary})
+        rows.append({"arch": arch, "labels": labels + [slot]})
     return {"include": rows}
+
+
+def build_jobs(config, arch, runner, account, role):
+    if runner in config["excluded"]:
+        raise ValueError("This runner is excluded from daily builds")
+    if role == "fla-daily-standby":
+        return 64
+    primary = config[arch]
+    if role != "fla-daily-primary" or (runner, account) != (primary["name"], primary["user"]):
+        raise ValueError("Unexpected primary runner or service account")
+    # Match nproc even when the runner is limited to a subset of the host CPUs.
+    return int(subprocess.check_output(["nproc"], text=True).strip())
 
 
 def inventory(token):
@@ -94,13 +109,22 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("matrix")
+    jobs = sub.add_parser("jobs")
+    jobs.add_argument("arch", choices=ARCH_LABEL)
+    jobs.add_argument("role", choices=("fla-daily-primary", "fla-daily-standby"))
     verify = sub.add_parser("verify")
     verify.add_argument("plan", type=Path)
-    verify.add_argument("arch", choices=PRIMARY)
+    verify.add_argument("arch", choices=ARCH_LABEL)
     verify.add_argument("state", type=Path)
     args = parser.parse_args()
     if args.command == "matrix":
         token = os.getenv("DAILY_RUNNERS_READ_TOKEN")
-        print(json.dumps(routes(inventory(token) if token else None), separators=(",", ":")))
+        config = json.loads(os.environ["DAILY_RUNNER_CONFIG"])
+        matrix = routes(config, inventory(token) if token else None)
+        print(json.dumps(matrix, separators=(",", ":")))
+    elif args.command == "jobs":
+        import pwd
+        print(build_jobs(json.loads(os.environ["DAILY_RUNNER_CONFIG"]), args.arch,
+                         os.environ["RUNNER_NAME"], pwd.getpwuid(os.geteuid()).pw_name, args.role))
     else:
         verify_hashes(json.loads(args.plan.read_text()), args.arch, args.state)

@@ -4,21 +4,22 @@
 内编译 A2/A3/A5。每个平台编好就上传华为云镜像；daily 不创建 GitHub Release。
 
 `../pkg/make_packages.py` 和 `.github/workflows/package.yml` 继续负责 PR 出包与
-Actions Artifact。本目录由受信任的构建机定时任务或维护者手动调用，不从 PR 自动发布。
+Actions Artifact。daily 工作流由 main 上的定时任务或维护者手动触发。
 共享驱动保留原有显式 release 模式；默认入口始终是 daily。
 
 ## GitHub Actions 部署和切换
 
 `.github/workflows/daily-mirror.yml` 从 main 手动或定时启动。它一次生成全架构共用的分支/SHA 计划，每种架构只派一个任务。两个任务都 checkout 工作流启动时的提交，使用其中的发布代码，同一台机器依次编完其负责的所有分支和平台。
 
-| 架构 | 首选 runner | 服务账号 | 并行度 |
-| --- | --- | --- | --- |
-| x86 | `fla-npu-a5-179-228-2-2` | `cann` | `nproc` |
-| ARM | `fla-npu-a2-179-182-2-3` | `ubuntu` | `nproc` |
+仓库 Actions 变量 `DAILY_RUNNER_CONFIG` 记录两台首选 runner 的注册名、服务账号，以及退出 daily 的机器。下面的名称需要换成实际值。首选机使用 `nproc` 返回的全部 CPU，备用机使用 `-j64`。
+
+```json
+{"arm":{"name":"arm-primary","user":"arm-builder"},"x86":{"name":"x86-primary","user":"x86-builder"},"excluded":["retired-runner"]}
+```
 
 1. 预置 Docker、Git、Python（含 venv）和 CI 镜像。默认 ARM 使用 `fla-npu-ci:9.2.1-910b`，x86 使用 `fla-npu-ci:9.1.0-950`。按需设置仓库变量 `DAILY_ARM_IMAGE` 或 `DAILY_X86_IMAGE`。每次任务都会检查镜像内的 CANN、GCC、CPU torch 和原生架构。
-2. 为 runner 服务账号准备可写、空间充足的独立目录。默认是 `/home/huangjunzhe/ci/daily-arm/actions` 和 `/home/huangjunzhe/ci/daily-x86/actions`，可用仓库变量 `DAILY_ARM_ROOT`、`DAILY_X86_ROOT` 指定。源码缓存、wheel、计划、锁和日志在这里跨 checkout 保留。228 的 /home 空间紧张，部署时应将大盘挂载到工作目录，或指定大盘上的路径。
-3. 给两台首选 runner 追加 `fla-daily` 和 `fla-daily-primary` 标签，保留原有 CI 标签。每种架构只标记一台 primary。新增备用机时先验证环境，再添加 `fla-daily` 和 `fla-daily-standby` 标签。启用自动选备用机时给计划任务配置仓库 secret `DAILY_RUNNERS_READ_TOKEN`，使用仅具备该仓库 Administration: read 的令牌。首选机在线但忙时仍排队；仅首选离线且有同架构在线备用机时改派一台，使用 64 核。只有两台首选机时无需此令牌。223 不参加。
+2. 为 runner 服务账号准备可写、空间充足的独立目录。默认是 `/home/huangjunzhe/ci/daily-arm/actions` 和 `/home/huangjunzhe/ci/daily-x86/actions`，可用仓库变量 `DAILY_ARM_ROOT`、`DAILY_X86_ROOT` 指定。源码缓存、wheel、计划、锁和日志在这里跨 checkout 保留。磁盘空间不足时可将大盘挂载到工作目录。
+3. 给两台首选 runner 追加 `fla-daily` 和 `fla-daily-primary` 标签，每种架构只标记一台 primary。新增备用机时先验证环境，再添加 `fla-daily` 和 `fla-daily-standby` 标签。启用自动选备用机时给计划任务配置仓库 secret `DAILY_RUNNERS_READ_TOKEN`，使用仅具备该仓库 Administration: read 的令牌。首选机在线但忙时仍排队。首选离线且有同架构在线备用机时改派一台。只有两台首选机时无需此令牌。
 4. 创建仅允许 main 分支的 GitHub Environment `daily-mirror`，在其中设置 `OBS_ACCESS_KEY` 和 `OBS_SECRET_KEY`。计划查询使用只读的内建 GitHub token。OBS 凭证仅交给执行发布的宿主步骤，构建容器和安装检查容器均不接收。
 5. 工作流合入 main 后，先在 Actions 手动运行（默认仅预检）。确认计划、两个账号、镜像和磁盘后，在两个首选机停用任何重复的主机 daily 定时，并确认没有正在上传的旧任务。手动勾选 `publish` 验收，检查两种架构历史目录和 latest 文件 SHA256。最后将仓库变量 `DAILY_MIRROR_SCHEDULE` 设为 `enabled`，每天北京时间 01:00 触发。回退时先关闭该变量并等待在途 Actions 结束，再恢复主机定时。
 
@@ -42,8 +43,7 @@ flowchart TD
   plan JSON，将同一文件传到另一台，然后两边使用 `--plan`；不要各自使用当前 HEAD。
 - daily 版本示例：`main` 为 `0.dev20261118+main.db989b9`，版本分支为
   `26.11.0.dev20261118+7b0b1b7`。文件名、wheel METADATA 和 manifest 一起校验。
-- 每台机器默认覆盖平台清单 `npu_platforms.py` 中的全部平台，使用 `-j64` 和 Docker
-  64 核上限。无需为其他 NPU 平台连接另一台同架构机器。
+- 每台机器覆盖平台清单 `npu_platforms.py` 中的全部平台。Actions 首选机使用全部可用 CPU，备用机和主机脚本的默认值为 64。Docker 的 CPU 上限和编译并行数相同。
 - 同一次构建固定镜像 ID。依赖按**本次源码提交**的声明准备成完整集合；旧镜像缓存
   不匹配时重新获取。无缓存模式也只准备一次，不再串行运行第二个下载器。
 - 上传到 `nightly/<项目>/` 和 `nightly/<项目>/latest/`。历史目录保留所有提交；

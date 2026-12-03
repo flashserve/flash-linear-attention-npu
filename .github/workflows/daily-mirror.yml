@@ -46,6 +46,7 @@ jobs:
       - name: Choose one runner per architecture
         id: route
         env:
+          DAILY_RUNNER_CONFIG: ${{ vars.DAILY_RUNNER_CONFIG }}
           DAILY_RUNNERS_READ_TOKEN: ${{ secrets.DAILY_RUNNERS_READ_TOKEN }}
         run: |
           set -euo pipefail
@@ -64,7 +65,6 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
       DAILY_ARCH: ${{ matrix.arch }}
-      PRIMARY: ${{ matrix.primary }}
       PLAN_JSON: ${{ needs.plan.outputs.plan }}
       FLA_PKG_PUBLIC_VERIFY_ENABLED: '0' # Common directory verification is a separate job.
       FLA_PKG_ENV_FILE: /dev/null # Actions supplies credentials only to the publishing step.
@@ -78,31 +78,29 @@ jobs:
           sparse-checkout: ci/publish
       - name: Prepare runner and check daily plan
         env:
+          DAILY_RUNNER_CONFIG: ${{ vars.DAILY_RUNNER_CONFIG }}
           STATE_OVERRIDE: ${{ matrix.arch == 'arm' && vars.DAILY_ARM_ROOT || matrix.arch == 'x86' && vars.DAILY_X86_ROOT || '' }}
           ROUTE: ${{ join(matrix.labels, ',') }}
         run: |
           set -euo pipefail
           case "$DAILY_ARCH:$(uname -m)" in arm:aarch64|x86:x86_64) ;; *) exit 2 ;; esac
-          [[ "$RUNNER_NAME" != *179-223-2-2* ]] || exit 2
-          jobs=64
-          if [[ "$ROUTE" == *,fla-daily-primary ]]; then
-            [[ "$RUNNER_NAME" == "$PRIMARY" ]] || { echo 'Incorrect primary runner label'; exit 2; }
-            case "$DAILY_ARCH:$(id -un)" in arm:ubuntu|x86:cann) ;; *) echo 'Incorrect primary service account'; exit 2 ;; esac
-            jobs=$(nproc)
-          fi
+          jobs=$(python3 ci/publish/actions_daily.py jobs "$DAILY_ARCH" "${ROUTE##*,}")
           state=${STATE_OVERRIDE:-/home/huangjunzhe/ci/daily-$DAILY_ARCH/actions}
           [[ "$state" = /* ]] || { echo 'Daily state must use an absolute path'; exit 2; }
           state=$(realpath -m -- "$state")
           workspace=$(realpath "$GITHUB_WORKSPACE")
           case "$state/" in "$workspace/"*) echo 'Daily state must live outside checkout'; exit 2 ;; esac
           mkdir -p "$state/plans" "$state/logs" "$state/tmp"
+          export TMPDIR="$state/tmp"
           plan="$state/plans/$GITHUB_RUN_ID.json"
           printf '%s\n' "$PLAN_JSON" > "$RUNNER_TEMP/daily-plan.json"
           python3 ci/publish/daily_plan.py --read "$RUNNER_TEMP/daily-plan.json" --expect-date "$(TZ=Asia/Shanghai date +%Y%m%d)"
           if [[ -e "$plan" ]]; then cmp "$RUNNER_TEMP/daily-plan.json" "$plan"; else cp "$RUNNER_TEMP/daily-plan.json" "$plan"; fi
           python3 -m venv "$RUNNER_TEMP/daily-venv"
           python="$RUNNER_TEMP/daily-venv/bin/python"
-          "$python" -m pip install --disable-pip-version-check -r ci/publish/requirements-publish.txt
+          "$python" -m pip install --disable-pip-version-check --timeout 45 --retries 3 \
+            --index-url https://repo.huaweicloud.com/repository/pypi/simple \
+            -r ci/publish/requirements-publish.txt
           bash ci/publish/build_docker.sh --check
           if [[ "$DAILY_ARCH" == arm ]]; then
             expected='{"architecture":"aarch64","cann":"9.2.1","torch":"2.7.1","torch-npu":"2.7.1.post5"}'
