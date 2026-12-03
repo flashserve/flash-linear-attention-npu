@@ -478,7 +478,8 @@ def _cast_cpu_outputs_to_abi(outputs, spec):
 
 
 def run_cpu(spec: dict[str, Any]):
-    return cpu_reference(build_inputs(spec), spec, high_precision=True)
+    # The ideal golden regenerates saved caches in FP64 from the raw inputs.
+    return cpu_reference(build_inputs(spec, exact_caches=True), spec, high_precision=True)
 
 
 def run_npu(spec: dict[str, Any], marker: torch.Tensor):
@@ -508,7 +509,10 @@ else:
 
         def init_by_input_data(self, input_data: InputDataset):
             spec = _case_spec(input_data)
-            cpu = build_inputs(spec)
+            # Only the FP64 golden gets exact saved caches. The public DUT and
+            # low-precision benchmark keep the same BF16 cache inputs as before.
+            exact_caches = self.device == "cpu" and bool(self.task_result.is_benchmark_task)
+            cpu = build_inputs(spec, exact_caches=exact_caches)
             if self.device in {"npu", "pyaclnn"}:
                 self.prepared = npu_inputs(
                     cpu, spec, input_data.kwargs["low_precision_marker"].device
