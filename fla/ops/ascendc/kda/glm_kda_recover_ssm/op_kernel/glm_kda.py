@@ -2426,12 +2426,14 @@ def project_input_pipelined(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor
     tla.wait_flag(acc_free)
 
 @tla.jit
-def project_wo_prefetch(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, ready_even, ready_odd, l0_ready, acc_ready, acc_free, tile_rows: tla.Constexpr, sub_k: tla.Constexpr, tile_k: tla.Constexpr=256):
+def project_wo_prefetch(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, a1, b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, ready_even, ready_odd, l0_ready, acc_ready, acc_free, tile_rows: tla.Constexpr, sub_k: tla.Constexpr, tile_k: tla.Constexpr=256, stagger: tla.Constexpr=False):
     (m, k) = x.origin_shape
     tile_cols = 128
     row_tiles = (m + tile_rows - 1) // tile_rows
     column_tiles = (out.origin_shape[1] + tile_cols - 1) // tile_cols
     panel_end = (k + tile_k - 1) // tile_k
+    if tla.const_expr(stagger):
+        panel_phase = (tla.arch.block_idx() // 4) * (1024 // tile_k)
     tla.set_flag(l1_even)
     tla.set_flag(l1_odd)
     tla.set_flag(l0_even)
@@ -2449,12 +2451,15 @@ def project_wo_prefetch(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, a1
                     tla.wait_flag(l1_even)
                 else:
                     tla.wait_flag(l1_odd)
-                next_a = tla.tile_view(x, tla.make_shape(tile_rows, tile_k), tla.make_coord(r, step))
-                next_b = tla.tile_view(weight_t, tla.make_shape(tile_k, tile_cols), tla.make_coord(step, c))
+                write_panel = step
+                if tla.const_expr(stagger):
+                    write_panel = (step + panel_phase) % panel_end
+                next_a = tla.tile_view(x, tla.make_shape(tile_rows, tile_k), tla.make_coord(r, write_panel))
+                next_b = tla.tile_view(weight_t, tla.make_shape(tile_k, tile_cols), tla.make_coord(write_panel, c))
                 next_la = tla.make_tensor_like(a1 + producer_slot * (tile_rows * tile_k), next_a)
                 next_lb = tla.make_tensor_like(b1 + producer_slot * (tile_k * tile_cols), next_b)
                 if tile != tla.arch.block_idx() or step >= 2:
-                    load_weight_panel(next_lb, next_b, c, False, (step + 1) * tile_k <= k and (c + 1) * tile_cols <= weight_t.origin_shape[1], step)
+                    load_weight_panel(next_lb, next_b, c, False, (write_panel + 1) * tile_k <= k and (c + 1) * tile_cols <= weight_t.origin_shape[1], write_panel)
                 tla.copy(next_la, next_a)
                 if producer_slot == 0:
                     tla.set_flag(ready_even)
@@ -2467,11 +2472,14 @@ def project_wo_prefetch(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, a1
                     tla.wait_flag(ready_even)
                 else:
                     tla.wait_flag(ready_odd)
-                a = tla.tile_view(x, tla.make_shape(tile_rows, tile_k), tla.make_coord(r, j))
-                b = tla.tile_view(weight_t, tla.make_shape(tile_k, tile_cols), tla.make_coord(j, c))
+                read_panel = j
+                if tla.const_expr(stagger):
+                    read_panel = (j + panel_phase) % panel_end
+                a = tla.tile_view(x, tla.make_shape(tile_rows, tile_k), tla.make_coord(r, read_panel))
+                b = tla.tile_view(weight_t, tla.make_shape(tile_k, tile_cols), tla.make_coord(read_panel, c))
                 la = tla.make_tensor_like(a1 + slot * (tile_rows * tile_k), a)
                 lb = tla.make_tensor_like(b1 + slot * (tile_k * tile_cols), b)
-                remaining = k - j * tile_k
+                remaining = k - read_panel * tile_k
                 if remaining > tile_k:
                     remaining = tla.Int32(tile_k)
                 for sub in tla.range(0, (remaining + (sub_k - 1)) // sub_k, 1):
@@ -2510,7 +2518,7 @@ def project_wo_prefetch(x: tla.Tensor, weight_t: tla.Tensor, out: tla.Tensor, a1
     tla.wait_flag(acc_free)
 
 @tla.kernel
-def glm_verify_checkpoint_shared_family(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo: tla.Tensor, coeff: tla.Tensor, a_log: tla.Tensor, bias: tla.Tensor, gamma: tla.Tensor, conv: tla.Tensor, state: tla.Tensor, u: tla.Tensor, kg: tla.Tensor, decay_cache: tla.Tensor, normalized_key_cache: tla.Tensor, starts: tla.Tensor, pages: tla.Tensor, counts: tla.Tensor, rows: tla.Tensor, pending: tla.Tensor, out: tla.Tensor, merged: tla.Tensor, fa: tla.Tensor, ga: tla.Tensor, raw: tla.Tensor, gate: tla.Tensor, filtered: tla.Tensor, gated: tla.Tensor, conv_page: tla.Int64, conv_channel: tla.Int64, conv_time: tla.Int64, state_pitch: tla.Int64, u_pitch: tla.Int64, kg_pitch: tla.Int64, index_stride: int, heads: tla.Constexpr, capacity: tla.Constexpr, batch: tla.Constexpr, deferred: tla.Constexpr, mapped: tla.Constexpr, cache_mode: tla.Constexpr, store_raw_gate: tla.Constexpr, lower: float, eps: float, single_pass: tla.Constexpr, short_weights: tla.Constexpr=False, overlap_heads: tla.Constexpr=False, batch_weight_order: tla.Constexpr=False, projection_rows: tla.Constexpr=128, projection_k: tla.Constexpr=512, projection_k0: tla.Constexpr=128, projection_cols: tla.Constexpr=128, l1_arena_elements: tla.Constexpr=212992, projection_b_offset_elements: tla.Constexpr=8192, l0c_elements: tla.Constexpr=16384, resident_rows: tla.Constexpr=16, wo_sub_k: tla.Constexpr=128, wo_k: tla.Constexpr=256):
+def glm_verify_checkpoint_shared_family(x: tla.Tensor, wi: tla.Tensor, wf: tla.Tensor, wg: tla.Tensor, wo: tla.Tensor, coeff: tla.Tensor, a_log: tla.Tensor, bias: tla.Tensor, gamma: tla.Tensor, conv: tla.Tensor, state: tla.Tensor, u: tla.Tensor, kg: tla.Tensor, decay_cache: tla.Tensor, normalized_key_cache: tla.Tensor, starts: tla.Tensor, pages: tla.Tensor, counts: tla.Tensor, rows: tla.Tensor, pending: tla.Tensor, out: tla.Tensor, merged: tla.Tensor, fa: tla.Tensor, ga: tla.Tensor, raw: tla.Tensor, gate: tla.Tensor, filtered: tla.Tensor, gated: tla.Tensor, conv_page: tla.Int64, conv_channel: tla.Int64, conv_time: tla.Int64, state_pitch: tla.Int64, u_pitch: tla.Int64, kg_pitch: tla.Int64, index_stride: int, heads: tla.Constexpr, capacity: tla.Constexpr, batch: tla.Constexpr, deferred: tla.Constexpr, mapped: tla.Constexpr, cache_mode: tla.Constexpr, store_raw_gate: tla.Constexpr, lower: float, eps: float, single_pass: tla.Constexpr, short_weights: tla.Constexpr=False, overlap_heads: tla.Constexpr=False, batch_weight_order: tla.Constexpr=False, projection_rows: tla.Constexpr=128, projection_k: tla.Constexpr=512, projection_k0: tla.Constexpr=128, projection_cols: tla.Constexpr=128, l1_arena_elements: tla.Constexpr=212992, projection_b_offset_elements: tla.Constexpr=8192, l0c_elements: tla.Constexpr=16384, resident_rows: tla.Constexpr=16, wo_sub_k: tla.Constexpr=128, wo_k: tla.Constexpr=256, stagger_wo: tla.Constexpr=False):
     heads = tla.Int32(heads)
     capacity = tla.Int32(capacity)
     batch = tla.Int32(batch)
@@ -2705,11 +2713,14 @@ def glm_verify_checkpoint_shared_family(x: tla.Tensor, wi: tla.Tensor, wf: tla.T
         first_column = first_tile // row_tiles
         if first_tile < row_tiles * output_columns:
             for j in tla.range(0, 2, 1):
-                weight = tla.tile_view(wo, tla.make_shape(wo_k, 128), tla.make_coord(j, first_column))
+                first_panel = j
+                if tla.const_expr(stagger_wo):
+                    first_panel = (j + (first_tile // 4) * (1024 // wo_k)) % (8192 // wo_k)
+                weight = tla.tile_view(wo, tla.make_shape(wo_k, 128), tla.make_coord(first_panel, first_column))
                 target = tla.make_tensor_like(wo_b1 + j * (wo_k * 128), weight)
                 tla.copy(target, weight)
         barrier_c(cube_group, c2v, v2c)
-        project_wo_prefetch(gated, wo, out, a1, wo_b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, wo_ready_even, wo_ready_odd, l0_ready, acc_ready, acc_free, tile_rows=projection_rows, sub_k=wo_sub_k, tile_k=wo_k)
+        project_wo_prefetch(gated, wo, out, a1, wo_b1, a0, b0, c0, l1_even, l1_odd, l0_even, l0_odd, wo_ready_even, wo_ready_odd, l0_ready, acc_ready, acc_free, tile_rows=projection_rows, sub_k=wo_sub_k, tile_k=wo_k, stagger=stagger_wo)
     with tla.vector():
         staged_ptr = tla.allocate(8576, tla.Float32, tla.AddressSpace.ub, 256)
         sums_ptr = tla.allocate(1024, tla.Float32, tla.AddressSpace.ub, 256)

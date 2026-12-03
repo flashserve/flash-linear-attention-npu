@@ -90,20 +90,27 @@ class GlmBuilderCpuTests(unittest.TestCase):
             self.assertEqual(args[35:42], [("Int32", 1)] * 7)
             self.assertEqual(self.builder["variant_spec"](name)["runtime_to_host"], tuple(range(44)))
 
-    def test_only_three_prepared_resources_select_512(self):
+    def test_shared_projection_options_for_each_resource(self):
         changed = []
         for name, _, args in self.variants[17:]:
             spec = self.builder["variant_spec"](name)
             selected = spec["backend"] == "prepared_nz" and spec["B"] in (1, 2, 5)
-            self.assertEqual(len(args), 58)
-            self.assertEqual(args[-1], 512 if selected else 256)
+            prepared = spec["backend"] == "prepared_nz"
+            batch = spec["B"]
+            rows = ((6 * batch + 15) // 16) * 16
+            config = dict(zip(self.builder["CONFIG_KEYS"], args[48:57]))
+            expected_k = 160 if prepared and batch == 1 else 256 if rows in (96, 112) else 128
+            self.assertEqual(config["projection_k"], expected_k)
+            self.assertEqual(len(args), 59)
+            self.assertEqual(args[57], 512 if selected else 256)
+            self.assertIs(args[58], prepared and batch == 2)
             self.assertEqual(args[35:42], [64, 6, spec["B"], 0, 0, 2, 0])
             self.assertEqual(args[44:48], [True, False, False, True])
             if selected:
                 changed.append(spec["B"])
         self.assertEqual(changed, [1, 2, 5])
 
-    def test_prepared_only_changes_two_weight_descriptors_and_wo_panel(self):
+    def test_prepared_weight_descriptors_and_projection_options(self):
         for batch in range(1, 6):
             nd = self.by_name[self.name(batch)][1]
             nz = self.by_name[self.name(batch, True)][1]
@@ -114,7 +121,11 @@ class GlmBuilderCpuTests(unittest.TestCase):
                         ((1, n * 16), (16, 256)), "nZ", (k, n), True))
                     self.assertEqual(left.shape, (k, n))
                     self.assertEqual(left.stride, (1, k))
-                elif index != 57:
+                elif batch == 1 and index == 49:  # Wi panel K
+                    self.assertEqual((left, right), (128, 160))
+                elif batch == 1 and index == 52:  # BF16 elements in the shared L1 arena
+                    self.assertEqual((left, right), (212992, (16384 + 2 * 160 * 784 * 2) // 2))
+                elif index not in (57, 58):
                     self.assertEqual(left.descriptor() if isinstance(left, TensorMetadata) else left,
                                      right.descriptor() if isinstance(right, TensorMetadata) else right)
             self.assertEqual(nz[22].stride, (24896, 1))
@@ -199,7 +210,7 @@ class GlmBuilderCpuTests(unittest.TestCase):
                 self.assertEqual(config["wo_sub_k"], 128)
                 self.assertEqual(wo_offset, 32768 if m == 16 else 65536)
 
-    def test_wo_panel_change_preserves_exact_mmad_k_and_slot_protocol(self):
+    def test_unstaggered_wo_panel_change_preserves_exact_mmad_k_and_slot_protocol(self):
         # Independently enumerate physical K slices and per-slot credits. A
         # larger panel may reduce submissions, never drop/reorder K or reuse a
         # live slot. The actual helper must retain these publish/consume sites.
@@ -227,8 +238,8 @@ class GlmBuilderCpuTests(unittest.TestCase):
         tree = ast.parse(self.path.with_name("glm_kda.py").read_text(encoding="utf-8"))
         functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
         helper = functions["project_wo_prefetch"]
-        self.assertEqual(helper.args.args[-1].arg, "tile_k")
-        self.assertEqual(ast.literal_eval(helper.args.defaults[-1]), 256)
+        self.assertEqual([arg.arg for arg in helper.args.args[-2:]], ["tile_k", "stagger"])
+        self.assertEqual([ast.literal_eval(value) for value in helper.args.defaults[-2:]], [256, False])
         calls = [n for n in ast.walk(helper) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
         event_args = {(c.func.attr, ast.unparse(c.args[0])) for c in calls if c.func.attr in ("wait_flag", "set_flag")}
         for event in ("l1_even", "l1_odd", "ready_even", "ready_odd", "l0_even", "l0_odd", "acc_free"):
@@ -237,7 +248,40 @@ class GlmBuilderCpuTests(unittest.TestCase):
         main = functions["glm_verify_checkpoint_shared_family"]
         wo_call = next(n for n in ast.walk(main) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "project_wo_prefetch")
         self.assertEqual({k.arg: ast.unparse(k.value) for k in wo_call.keywords},
-                         dict(tile_rows="projection_rows", sub_k="wo_sub_k", tile_k="wo_k"))
+                         dict(tile_rows="projection_rows", sub_k="wo_sub_k", tile_k="wo_k", stagger="stagger_wo"))
+
+
+    def test_prepared_b2_wo_stagger_matches_preload_producer_and_consumer(self):
+        # Evaluate the four production panel-index expressions without importing the device DSL.
+        tree = ast.parse(self.path.with_name("glm_kda.py").read_text(encoding="utf-8"))
+        functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+
+        def stagger_expression(fn, flag, target):
+            values = [assignment.value for branch in ast.walk(functions[fn])
+                      if isinstance(branch, ast.If) and ast.unparse(branch.test) == f"tla.const_expr({flag})"
+                      for assignment in branch.body if isinstance(assignment, ast.Assign)
+                      and any(isinstance(n, ast.Name) and n.id == target for n in assignment.targets)]
+            self.assertEqual(len(values), 1, target)
+            return compile(ast.Expression(values[0]), self.path.name, "eval")
+
+        main, helper = "glm_verify_checkpoint_shared_family", "project_wo_prefetch"
+        preload = stagger_expression(main, "stagger_wo", "first_panel")
+        phase = stagger_expression(helper, "stagger", "panel_phase")
+        write = stagger_expression(helper, "stagger", "write_panel")
+        read = stagger_expression(helper, "stagger", "read_panel")
+        panel_k = self.by_name[self.name(2, True)][1][57]
+        panel_count = 8192 // panel_k
+        for block in range(32):
+            ctx = dict(tla=SimpleNamespace(arch=SimpleNamespace(block_idx=lambda: block)),
+                       tile_k=panel_k, wo_k=panel_k, panel_end=panel_count, first_tile=block)
+            ctx["panel_phase"] = eval(phase, {"__builtins__": {}}, ctx)
+            def panel(expr, **variables):
+                return eval(expr, {"__builtins__": {}}, {**ctx, **variables})
+
+            expected = [(j + (block // 4) * 1024 // panel_k) % panel_count for j in range(panel_count)]
+            self.assertEqual([panel(preload, j=j) for j in range(2)], expected[:2])
+            self.assertEqual([panel(write, step=j) for j in range(panel_count)], expected)
+            self.assertEqual([panel(read, j=j) for j in range(panel_count)], expected)
 
 
 if __name__ == "__main__":

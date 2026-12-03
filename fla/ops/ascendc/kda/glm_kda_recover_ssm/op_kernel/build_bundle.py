@@ -69,12 +69,14 @@ def original_variants():
     yield "VerifyFloatFloatSinglePassBatchWeights", glm_verify, [*batch_args, True, False, False, True]
 
 
-def configuration(batch):
+def configuration(batch, prepared=False):
     if type(batch) is not int or not 1 <= batch <= 50:
         raise ValueError('Shared-family B must be in 1..50')
     rows = (6 * batch + 15) // 16 * 16
     cols = 784 if rows <= 80 else 400 if rows <= 160 else 272 if rows <= 240 else 208
     panel_k = 256 if rows in (96, 112) else 128
+    if prepared and batch == 1:
+        panel_k = 160
     sub_k = 16 if cols == 784 else 32
     resident = min(rows, 64)
     a_bytes = max(2 * rows * panel_k * 2, 2 * rows * 256 * 2, 16384, 2 * resident * 128 * 2)
@@ -100,7 +102,7 @@ def static_matrices(batch):
 
 
 def shared_arguments(base, batch, prepared=False):
-    config = configuration(batch)
+    config = configuration(batch, prepared)
     if prepared and batch > 5:
         raise ValueError('Prepared resources are restricted to B1..5')
     args = list(base)
@@ -116,7 +118,7 @@ def shared_arguments(base, batch, prepared=False):
                 ((1, n * 16), (16, 256)), origin_shape=(k, n),
                 layout_tag=tla.arch.nZ).mark_layout_dynamic()
     wo_k = 512 if prepared and batch in (1, 2, 5) else 256
-    return [*args, True, False, False, True, *(config[key] for key in CONFIG_KEYS), wo_k]
+    return [*args, True, False, False, True, *(config[key] for key in CONFIG_KEYS), wo_k, prepared and batch == 2]
 
 
 def variants():
