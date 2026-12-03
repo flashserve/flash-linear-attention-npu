@@ -260,21 +260,13 @@ CI 会优先尝试健康且空闲的 NPU，然后尝试空闲但健康状态异�
 ```sh
 cd "${CI_ROOT}/context"
 
+export CI_NPU_LOCK_DIR="${CI_ROOT}/tmp/npu-locks"
+
 # A2 / arm64
-docker build --platform=linux/arm64 \
-  -t fla-npu-ci:9.1.0-910b \
-  -f ci/Dockerfile .
+bash ci/prepare_ci_image.sh fla-npu-ci:9.1.0-910b ci/Dockerfile
 
 # A5：在实际承接 CI 的 A5 主机上按本机架构构建
-case "$(uname -m)" in
-  x86_64|amd64) a5_platform=linux/amd64 ;;
-  aarch64|arm64) a5_platform=linux/arm64 ;;
-  *) echo "Unsupported native A5 architecture" >&2; exit 1 ;;
-esac
-docker build --platform="$a5_platform" \
-  --network=host \
-  -t fla-npu-ci:9.1.0-950 \
-  -f ci/Dockerfile.ascend950 .
+bash ci/prepare_ci_image.sh fla-npu-ci:9.1.0-950 ci/Dockerfile.ascend950
 ```
 
 如果通过 tar 包分发，加载后必须检查准确 tag 和架构：
@@ -285,7 +277,9 @@ docker image inspect <ci-image> \
   --format 'id={{.Id}} arch={{.Architecture}} created={{.Created}}'
 ```
 
-A5 job 固定设置 `CI_REQUIRE_PRELOADED_IMAGE=true`。若 `fla-npu-ci:9.1.0-950` 不存在，`ci/run_ci_container.sh` 会立即失败，不会在 PR job 中临时联网构建；同时设置 `CI_REBUILD_IMAGE=true` 也会被拒绝。每台主机上的同一 tag 必须对应本机原生架构：x86_64 主机使用 `amd64` 镜像，aarch64 主机使用 `arm64` 镜像；不得用 QEMU 或跨架构容器替代原生设备验证。镜像升级应在维护窗口完成构建、自检和原子换 tag，再触发 CI。A2 未设置该开关，保留原有的缺失时自动构建行为。
+正式任务用 SHA-256 校验平台 Dockerfile、`requirements.txt`、`ci/atk_release.py` 和适用的 Docker ignore 文件。允许按需构建时，镜像缺失、旧镜像没有输入标签或输入变化会触发构建。仅修改算子源码可以复用镜像。给 Dockerfile 增加本地 COPY 或 ADD 来源时，同步更新 `ci/prepare_ci_image.sh` 的构建上下文。任务在锁内解析 runner 账号对应的镜像 ID，并为它保留一个作业专用标签。选卡、测试和清理都使用该 ID，作业退出时释放标签。选卡前还会校验镜像与主机的原生架构。
+
+A5 job 固定设置 `CI_REQUIRE_PRELOADED_IMAGE=true`。若 `fla-npu-ci:9.1.0-950` 缺失、没有构建输入标签或摘要不匹配，`ci/run_ci_container.sh` 会立即失败，不会在 PR job 中临时联网构建；同时设置 `CI_REBUILD_IMAGE=true` 也会被拒绝。每台主机上的同一 tag 必须对应本机原生架构：x86_64 主机使用 `amd64` 镜像，aarch64 主机使用 `arm64` 镜像；不得用 QEMU 或跨架构容器替代原生设备验证。镜像升级应在维护窗口完成构建、自检和原子换 tag，再触发 CI。A2 允许在镜像缺失或摘要不匹配时按需构建。
 
 A5 Dockerfile 按构建容器的原生 CPU 架构选择 Python 3.12 对应的 PyTorch/`torch_npu` 2.12.0 wheel，并做 SHA256 校验。默认 Python 包源可通过 `PYPI_INDEX_URL` build arg 覆盖；自定义 wheel 源时，分别提供完整的 `TORCH_WHL`、`TORCH_WHL_URL`、`TORCH_WHL_SHA256` 或 `TORCH_NPU_WHL`、`TORCH_NPU_WHL_URL`、`TORCH_NPU_WHL_SHA256` 三元组，不能跳过架构、版本、Python 标签和校验和约束。
 

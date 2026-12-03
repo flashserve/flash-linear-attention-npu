@@ -1,5 +1,6 @@
 """Exercise host storage and container cleanup without a Docker daemon."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,11 +19,27 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 class RunCiContainerTests(unittest.TestCase):
     def run_ci(self, root, *, run_status=0, cleanup_status=0, write_id=True, interrupt=False,
                broad_tmp=False, host_arch="x86_64", image_platform="linux/amd64", image_present=True,
-               smoke=False, allowlist="", devices=((0, "OK"),), probe=False):
+               smoke=False, allowlist="", devices=((0, "OK"),), probe=False, require_preloaded=True,
+               image_store=None, changed_file=None, build_status=0):
         repo = root / "repo"
         (repo / "ci").mkdir(parents=True)
         shutil.copyfile(REPO_ROOT / "ci/run_ci_container.sh", repo / "ci/run_ci_container.sh")
         shutil.copyfile(REPO_ROOT / "ci/detect_npu.sh", repo / "ci/detect_npu.sh")
+        shutil.copyfile(REPO_ROOT / "ci/prepare_ci_image.sh", repo / "ci/prepare_ci_image.sh")
+        dockerfile = "ci/Dockerfile"
+        shutil.copyfile(REPO_ROOT / dockerfile, repo / dockerfile)
+        for path in ("requirements.txt", "ci/atk_release.py"):
+            shutil.copyfile(REPO_ROOT / path, repo / path)
+        if changed_file:
+            with (repo / changed_file).open("a") as stream:
+                stream.write("\n# changed in this PR\n")
+        local_image = image_store or root / "local-image"
+        if image_present:
+            context = subprocess.check_output([
+                "tar", "--format=gnu", "--mtime=@0", "--owner=0", "--group=0", "--numeric-owner",
+                "-cf", "-", "--", dockerfile, "requirements.txt", "ci/atk_release.py",
+            ], cwd=repo)
+            local_image.write_text(hashlib.sha256(context).hexdigest())
         commands = root / "bin"
         commands.mkdir()
         (commands / "npu-smi").write_text('#!/bin/sh\nprintf "%s\\n" "$TEST_NPU_INFO"\n')
@@ -35,13 +52,30 @@ class RunCiContainerTests(unittest.TestCase):
         (commands / "uname").chmod(0o755)
         (commands / "docker").write_text(
             "#!/usr/bin/env python3\n"
-            "import json, os, pathlib, signal, sys, time\n"
+            "import hashlib, json, os, pathlib, signal, sys, time\n"
             "args = sys.argv[1:]\n"
             "with open(os.environ['DOCKER_RECORD'], 'a') as stream:\n"
             "    stream.write(json.dumps(args) + '\\n')\n"
+            "local_image = pathlib.Path(os.environ['TEST_LOCAL_IMAGE'])\n"
+            "if args[0] == 'tag' or args[:2] == ['image', 'rm']: sys.exit(0)\n"
+            "if args[0] == 'build':\n"
+            "    if int(os.environ['TEST_BUILD_STATUS']): sys.exit(int(os.environ['TEST_BUILD_STATUS']))\n"
+            "    digest = hashlib.sha256(sys.stdin.buffer.read()).hexdigest()\n"
+            "    assert args[args.index('--label') + 1] == 'org.flashserve.fla-npu-ci.inputs=' + digest\n"
+            "    local_image.write_text(digest)\n"
+            "    sys.exit(0)\n"
+            "if args[:2] == ['image', 'ls']:\n"
+            "    if local_image.exists(): print('a1b2c3d4e5f6')\n"
+            "    sys.exit(0)\n"
             "if args[:2] == ['image', 'inspect']:\n"
-            "    if os.environ['TEST_IMAGE_PRESENT'] != 'true': sys.exit(1)\n"
-            "    if '--format' in args: print(os.environ['TEST_IMAGE_PLATFORM'])\n"
+            "    if not local_image.exists(): sys.exit(1)\n"
+            "    if '--format' in args:\n"
+            "        template = args[args.index('--format') + 1]\n"
+            "        if '.Id' in template:\n"
+            "            digest = local_image.read_text()\n"
+            "            image_id = 'sha256:' + hashlib.sha256(('account:' + digest).encode()).hexdigest()\n"
+            "            print(image_id + (' ' + digest if 'Labels' in template else ''))\n"
+            "        else: print(os.environ['TEST_IMAGE_PLATFORM'])\n"
             "    sys.exit(0)\n"
             "if args[:2] == ['rm', '-f']:\n"
             "    pid = pathlib.Path(os.environ['WAIT_PID'])\n"
@@ -75,12 +109,13 @@ class RunCiContainerTests(unittest.TestCase):
             TEST_NPU_INFO="\n".join(f"| {card} | Ascend950PR | {health} |" for card, health in devices),
             CI_IMAGE="test-image",
             CI_CONTAINER_NAME="ci-test",
-            CI_REQUIRE_PRELOADED_IMAGE="true",
+            CI_REQUIRE_PRELOADED_IMAGE=str(require_preloaded).lower(),
             CI_REBUILD_IMAGE="false",
             CI_REQUIRE_HEALTHY_NPU="false",
             TEST_HOST_ARCH=host_arch,
             TEST_IMAGE_PLATFORM=image_platform,
-            TEST_IMAGE_PRESENT=str(image_present).lower(),
+            TEST_LOCAL_IMAGE=str(local_image),
+            TEST_BUILD_STATUS=str(build_status),
             DOCKER_RECORD=str(root / "docker.jsonl"),
             RUN_STATUS=str(run_status),
             CLEANUP_STATUS=str(cleanup_status),
@@ -171,7 +206,7 @@ class RunCiContainerTests(unittest.TestCase):
                 for arg in (f"ASCEND_RT_VISIBLE_DEVICES={visible}", f"CI_ATK_DEVICE_COUNT={count}",
                             f"CI_JOBS={jobs}", f"CI_CPACK_JOBS={jobs}", "NPU_SELECTED_DEVICE=1"):
                     self.assertIn(arg, job)
-                locks = sorted(p.name for p in Path(env["CI_NPU_LOCK_DIR"]).iterdir())
+                locks = sorted(p.name for p in Path(env["CI_NPU_LOCK_DIR"]).glob("*.lock"))
                 self.assertEqual(locks, [f"fla-npu-ci-npu-{card}.lock" for card in visible.split(",")])
 
     def test_allowlisted_runner_with_no_healthy_device_fails_before_docker_run(self):
@@ -208,7 +243,7 @@ class RunCiContainerTests(unittest.TestCase):
             self.assertTrue((Path(env["CI_CACHE_ROOT"]) / "third_party").is_dir())
             self.assertTrue((Path(env["CI_CACHE_ROOT"]) / "gdr_accuracy_golden").is_dir())
             self.assertIn(["rm", "-f", "owned-container-id"], calls)
-            helper = calls[-1]
+            helper = next(call for call in calls if "--entrypoint" in call and "bash" in call)
             self.assertEqual(helper[helper.index("--network") + 1], "none")
             mounts = [helper[index + 1] for index, arg in enumerate(helper) if arg == "-v"]
             self.assertEqual(mounts, [
@@ -231,7 +266,7 @@ class RunCiContainerTests(unittest.TestCase):
                     )
                     self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                     self.assertIn(["rm", "-f", "owned-container-id"], calls)
-                    self.assertIn("--entrypoint", calls[-1])
+                    self.assertIn("--entrypoint", calls[-2])
 
     def test_failed_docker_start_does_not_remove_another_named_container(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -246,7 +281,7 @@ class RunCiContainerTests(unittest.TestCase):
             result, calls, env = self.run_ci(Path(temporary), interrupt=True)
             self.assertEqual(result.returncode, 143, result.stdout + result.stderr)
             self.assertIn(["rm", "-f", "owned-container-id"], calls)
-            self.assertIn("--entrypoint", calls[-1])
+            self.assertIn("--entrypoint", calls[-2])
             self.assertFalse(list(Path(env["TMPDIR"]).iterdir()))
             lock = Path(env["CI_NPU_LOCK_DIR"]) / "fla-npu-ci-npu-0.lock"
             self.assertEqual(subprocess.run(["flock", "-n", str(lock), "true"]).returncode, 0)
@@ -283,7 +318,7 @@ class RunCiContainerTests(unittest.TestCase):
                         Path(temporary), host_arch=host_arch, image_platform=image_platform,
                     )
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertFalse(Path(env["CI_NPU_LOCK_DIR"]).exists())
+                    self.assertFalse(list(Path(env["CI_NPU_LOCK_DIR"]).glob("*.lock")))
                     self.assertFalse(any(call[0] in ("run", "build") for call in calls))
                     expected = "Unsupported host architecture" if host_arch == "riscv64" else "matching native image"
                     self.assertIn(expected, result.stderr)
@@ -293,8 +328,49 @@ class RunCiContainerTests(unittest.TestCase):
             result, calls, env = self.run_ci(Path(temporary), image_present=False)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Required preloaded Docker image is missing", result.stderr)
-            self.assertFalse(Path(env["CI_NPU_LOCK_DIR"]).exists())
+            self.assertFalse(list(Path(env["CI_NPU_LOCK_DIR"]).glob("*.lock")))
             self.assertFalse(any(call[0] in ("run", "build") for call in calls))
+
+    def test_stale_image_is_never_run_if_build_is_disabled_or_fails(self):
+        for required in (False, True):
+            with self.subTest(required=required), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                tag = root / "shared-image"
+                tag.write_text("stale")
+                result, calls, _ = self.run_ci(root, image_present=False, image_store=tag,
+                                               require_preloaded=required, build_status=42)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(any(call[0] == "build" for call in calls), not required)
+                self.assertFalse(any(call[0] in ("run", "tag") for call in calls))
+                self.assertEqual(tag.read_text(), "stale")
+
+    def test_prs_reuse_only_matching_inputs_and_run_by_account_image_id(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            tag = root / "shared-image"
+            tag.write_text("")  # An older preloaded image has no input label.
+            for i, (changed, rebuild) in enumerate((
+                (None, True), ("operator.cpp", False), ("requirements.txt", True),
+                ("requirements.txt", False), ("ci/atk_release.py", True), ("ci/Dockerfile", True),
+                (None, True),
+            )):
+                with self.subTest(changed=changed, i=i):
+                    result, calls, _ = self.run_ci(
+                        root / str(i), image_store=tag, image_present=False, changed_file=changed,
+                        require_preloaded=False,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(sum(call[0] == "build" for call in calls), int(rebuild))
+                    expected_id = "sha256:" + hashlib.sha256(("account:" + tag.read_text()).encode()).hexdigest()
+                    pin = next(call for call in calls if call[0] == "tag")
+                    self.assertEqual(pin[1], expected_id)
+                    self.assertTrue(pin[2].startswith("fla-npu-ci-job:"))
+                    self.assertEqual(calls[-1], ["image", "rm", pin[2]])
+                    runs = [call for call in calls if call[0] == "run"]
+                    self.assertEqual(len(runs), 2)  # job and cleanup
+                    for run in runs:
+                        self.assertIn(expected_id, run)
+                        self.assertNotIn("test-image", run)
 
 
 if __name__ == "__main__":
