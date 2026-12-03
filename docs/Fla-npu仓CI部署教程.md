@@ -263,13 +263,22 @@ bash ci/detect_npu.sh --idle-healthy  # 非 root 镜像
 
 ```sh
 cd "${CI_ROOT}/context"
-export CI_NPU_LOCK_DIR="${CI_ROOT}/tmp/npu-locks"
 
 # A2 / arm64
-bash ci/prepare_ci_image.sh fla-npu-ci:9.1.0-910b ci/Dockerfile
+docker build --platform=linux/arm64 \
+  -t fla-npu-ci:9.1.0-910b \
+  -f ci/Dockerfile .
 
 # A5：在实际承接 CI 的 A5 主机上按本机架构构建
-bash ci/prepare_ci_image.sh fla-npu-ci:9.1.0-950 ci/Dockerfile.ascend950
+case "$(uname -m)" in
+  x86_64|amd64) a5_platform=linux/amd64 ;;
+  aarch64|arm64) a5_platform=linux/arm64 ;;
+  *) echo "Unsupported native A5 architecture" >&2; exit 1 ;;
+esac
+docker build --platform="$a5_platform" \
+  --network=host \
+  -t fla-npu-ci:9.1.0-950 \
+  -f ci/Dockerfile.ascend950 .
 ```
 
 如果通过 tar 包分发，加载后必须检查准确 tag 和架构：
@@ -280,9 +289,7 @@ docker image inspect <ci-image> \
   --format 'id={{.Id}} arch={{.Architecture}} created={{.Created}}'
 ```
 
-A2 和 A5 的 runner 探测与正式任务均使用 `CI_REQUIRE_PRELOADED_IMAGE=false`。缺镜像时，首选 runner 至少要有一张健康、无进程、可取得 CI 锁的卡，并在持锁后复查。正式任务准备好镜像后，按实际容器用户重新选卡。
-
-正式任务用 SHA-256 校验平台 Dockerfile、`requirements.txt`、`ci/atk_release.py` 和适用的 Docker ignore 文件。镜像缺失、旧镜像没有输入标签或输入变化时会构建镜像；仅修改算子源码可以复用镜像。给 Dockerfile 增加本地 COPY 或 ADD 来源时，同步更新 `ci/prepare_ci_image.sh` 的构建上下文。任务在锁内解析 runner 账号对应的镜像 ID，并为它保留一个作业专用标签。选卡、测试和清理都使用该 ID，作业退出时释放标签。选卡前还会校验镜像与主机的原生架构。
+A2 和 A5 的 runner 探测与正式任务均使用 `CI_REQUIRE_PRELOADED_IMAGE=false`。本机缺少对应镜像时，首选 runner 须有至少一张健康、无进程且能拿到 CI 锁的卡，拿锁后还会复查卡是否仍空闲。正式任务会用上表对应的 Dockerfile 构建缺失的镜像，已有镜像则直接复用。正式任务在选卡前校验镜像的原生架构，x86_64 主机须使用 `linux/amd64`，aarch64 主机须使用 `linux/arm64`。
 
 A5 Dockerfile 按构建容器的原生 CPU 架构选择 Python 3.12 对应的 PyTorch/`torch_npu` 2.12.0 wheel，并做 SHA256 校验。默认 Python 包源可通过 `PYPI_INDEX_URL` build arg 覆盖；自定义 wheel 源时，分别提供完整的 `TORCH_WHL`、`TORCH_WHL_URL`、`TORCH_WHL_SHA256` 或 `TORCH_NPU_WHL`、`TORCH_NPU_WHL_URL`、`TORCH_NPU_WHL_SHA256` 三元组，不能跳过架构、版本、Python 标签和校验和约束。
 
