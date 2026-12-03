@@ -25,6 +25,8 @@ Actions Artifact。daily 工作流由 main 上的定时任务或维护者手动�
 
 每台 runner 上的 `logs/cron-daily.log`、`logs/*-daily-*.log` 和 `out/daily/` 记录逐包构建、安装、上传及 SHA256 验证依据。下文的主机 cron 部署步骤也可用于独立部署。
 
+发布所需的 OBS Python SDK 及其依赖首次从华为云 PyPI 下载。工作流按宿主 Python ABI 和 `requirements-publish.txt` 的 SHA256 保存在工作目录的 `cache/publisher/` 中。后续任务校验 wheel 摘要后离线安装。首次联网受限时，可以在相同系统和 Python ABI 的同架构环境运行 `bash ci/publish/install_publisher_deps.sh /path/to/venv/bin/python /path/to/state`，再把生成的 `cache/publisher/` 复制到目标工作目录。发布脚本每次仍从 GitHub checkout。
+
 ## 处理过程
 
 ```mermaid

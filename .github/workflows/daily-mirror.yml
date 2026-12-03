@@ -98,9 +98,7 @@ jobs:
           if [[ -e "$plan" ]]; then cmp "$RUNNER_TEMP/daily-plan.json" "$plan"; else cp "$RUNNER_TEMP/daily-plan.json" "$plan"; fi
           python3 -m venv "$RUNNER_TEMP/daily-venv"
           python="$RUNNER_TEMP/daily-venv/bin/python"
-          "$python" -m pip install --disable-pip-version-check --timeout 45 --retries 3 \
-            --index-url https://repo.huaweicloud.com/repository/pypi/simple \
-            -r ci/publish/requirements-publish.txt
+          bash ci/publish/install_publisher_deps.sh "$python" "$state"
           bash ci/publish/build_docker.sh --check
           if [[ "$DAILY_ARCH" == arm ]]; then
             expected='{"architecture":"aarch64","cann":"9.2.1","torch":"2.7.1","torch-npu":"2.7.1.post5"}'
