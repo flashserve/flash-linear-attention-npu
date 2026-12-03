@@ -1860,9 +1860,10 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
     # Pad only unaligned heads, keeping the scale and the public tensor shapes
     # tied to the original dimension.
     logical_dim = int(k.shape[-1]) if getattr(k, "ndim", 0) == 4 else 0
+    native_fp32 = logical_dim in (32, 60, 64, 100) and q.dtype == _modules()[0].float32
     aligned_dim = {60: 64, 100: 128}.get(logical_dim)
     uses_prepare_feature = use_qk_l2norm_in_kernel or use_beta_sigmoid_in_kernel or use_gate_in_kernel
-    if uses_prepare_feature and logical_dim in (32, 60, 64, 100):
+    if (uses_prepare_feature or native_fp32) and logical_dim in (32, 60, 64, 100):
         # DAV_2201 Prepare consumes 128 feature columns; padding adds zero feature tails.
         aligned_dim = 128
     original_q, original_k = q, k
@@ -1888,7 +1889,7 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
                     raise RuntimeError("V-first C64 forward requires non-empty packed sequences.")
             if transpose_state and initial_state is not None:
                 initial_state = initial_state.transpose(-1, -2)
-            if aligned_dim is not None and (not state_v_first or transpose_state):
+            if aligned_dim is not None and (not state_v_first or transpose_state or native_fp32):
                 pad = aligned_dim - logical_dim
                 q, k, v = (
                     torch.nn.functional.pad(x, (0, pad)) for x in (q, k, v)

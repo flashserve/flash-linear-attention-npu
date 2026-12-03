@@ -146,7 +146,8 @@ static bool UseA2PreparePath(const ChunkGatedDeltaRuleFwdParams &params)
     const bool fp16Prepare = dtype == DataType::DT_FLOAT16 &&
         (params.useQkL2norm || params.betaEffOutOptional != nullptr || params.aLogOptional != nullptr) &&
         !params.stateVFirst && params.hOutOptional == nullptr;
-    return (dtype == DataType::DT_BF16 || fp16Prepare) &&
+    const bool fp32Prepare = dtype == DataType::DT_FLOAT && !params.useExp2;
+    return (dtype == DataType::DT_BF16 || fp16Prepare || fp32Prepare) &&
            params.k->GetDataType() == dtype && params.v->GetDataType() == dtype &&
            params.q->GetViewShape().GetDim(3) == HEAD_DIM_128 &&
            params.k->GetViewShape().GetDim(3) == HEAD_DIM_128 &&
@@ -1109,10 +1110,16 @@ static aclnnStatus CheckParams(const ChunkGatedDeltaRuleFwdParams &params)
     }
 
     const DataType dtype = params.q->GetDataType();
-    if (!(dtype == DataType::DT_FLOAT16 || dtype == DataType::DT_BF16)) {
+    const bool fp32 = dtype == DataType::DT_FLOAT;
+    if (!(dtype == DataType::DT_FLOAT16 || dtype == DataType::DT_BF16 || fp32)) {
         OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
             OP_NAME, "q", ge::TypeUtils::DataTypeToSerialString(dtype),
-            "q/k/v must be float16 or bfloat16");
+            "q/k/v must be float16, bfloat16 or float32");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (fp32 && !UseA2PreparePath(params)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "prepare_path", "FP32 requires A2/A3, C64, K=V=128, useExp2=false and nonempty sequences");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!(params.k->GetDataType() == dtype && params.v->GetDataType() == dtype &&
@@ -1163,7 +1170,7 @@ static aclnnStatus CheckParams(const ChunkGatedDeltaRuleFwdParams &params)
         if (!UseA2PreparePath(params)) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
                 OP_NAME, "prepare_path",
-                "DAV_2201 Prepare/H/O requires BF16 or FP16 with a fused feature, K=V=128, C64 and nonempty sequences");
+                "DAV_2201 Prepare/H/O requires BF16, FP32 or FP16 with a fused feature, K=V=128, C64 and nonempty sequences");
             return ACLNN_ERR_PARAM_INVALID;
         }
         if (params.useExp2) {
@@ -1580,7 +1587,13 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
                              (prepareResult[4] != nullptr && prepareResult[5] != nullptr)),
                         169104);
 
-        const auto hResult = dtype == DataType::DT_FLOAT16
+        const bool fp32 = dtype == DataType::DT_FLOAT;
+        const bool transposeFp32State = fp32 && params.stateVFirst;
+        if (transposeFp32State && initialState != nullptr) {
+            initialState = TransposeContiguous(initialState, {0, 1, 3, 2}, executorPtr);
+            GDN_STAGE_CHECK(initialState != nullptr, 169109);
+        }
+        const auto hResult = (dtype == DataType::DT_FLOAT16 || fp32)
             ? l0op::ChunkGatedDeltaRuleFwdH(
                   kCompute, w, u, gCumsumBht, nullptr, initialState,
                   params.cuSeqlensOptional, params.chunkIndicesOptional, outputFinalState,
@@ -1591,7 +1604,12 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
                   params.chunkSize, true, params.useExp2, params.stateVFirst, h, vNew, finalState, executorPtr);
         GDN_STAGE_CHECK(hResult[0] != nullptr && hResult[1] != nullptr, 169105);
         if (IsDav2201Device()) {
-            if (!(ViewCopyIfPresent(finalState, params.finalStateOutOptional, executorPtr) == ACLNN_SUCCESS)) {
+            const aclTensor *stateExport = finalState;
+            if (transposeFp32State && outputFinalState) {
+                stateExport = TransposeContiguous(finalState, {0, 1, 3, 2}, executorPtr);
+                GDN_STAGE_CHECK(stateExport != nullptr, 169105);
+            }
+            if (ViewCopyIfPresent(stateExport, params.finalStateOutOptional, executorPtr) != ACLNN_SUCCESS) {
                 OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: ViewCopyIfPresent(finalState, params.finalStateOutOptional, executorPtr) == ACLNN_SUCCESS failed", __func__);
                 return ACLNN_ERR_INNER_NULLPTR;
             }
@@ -1599,9 +1617,11 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
 
         const bool a2Prepare = IsDav2201Device();
         // The DMA destination gap is measured in bytes and stored as uint32_t.
-        const bool canWriteBsnd = a2Prepare && dtype == DataType::DT_BF16 && IsContiguous(params.oOut) && params.oOut->GetViewOffset() == 0 &&
+        const size_t outputElementBytes = fp32 ? sizeof(float) : sizeof(uint16_t);
+        const bool canWriteBsnd = a2Prepare && (dtype == DataType::DT_BF16 || fp32) &&
+                                  IsContiguous(params.oOut) && params.oOut->GetViewOffset() == 0 &&
                                   static_cast<uint64_t>(hv - 1) <=
-                                      std::numeric_limits<uint32_t>::max() / (vDim * sizeof(uint16_t));
+                                      std::numeric_limits<uint32_t>::max() / (vDim * outputElementBytes);
         // The public bridge can describe dense BSND storage as a flat extent.
         const aclTensor *oDirect = canWriteBsnd ?
             A2PrepareTensorView(params.oOut, executorPtr, /*requireStorageSpan=*/true) : nullptr;
@@ -1610,7 +1630,7 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
         const char *oLayout = "BSND";
         if (a2Prepare) {
             // A2 ChunkFwdO consumes state in K,V order.
-            if (params.stateVFirst) {
+            if (params.stateVFirst && !transposeFp32State) {
                 hForO = TransposeContiguous(h, {0, 1, 2, 4, 3}, executorPtr);
             }
             if (oDirect != nullptr) {
@@ -1670,6 +1690,10 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
         }
         const aclTensor *aExport = a;
         const aclTensor *hExport = h;
+        if (transposeFp32State && params.hOutOptional != nullptr) {
+            hExport = TransposeContiguous(h, {0, 1, 2, 4, 3}, executorPtr);
+            GDN_STAGE_CHECK(hExport != nullptr, 169105);
+        }
         if (!(ViewCopyIfPresent(aExport, params.aOutOptional, executorPtr) == ACLNN_SUCCESS)) {
             OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: ViewCopyIfPresent(aExport, params.aOutOptional, executorPtr) == ACLNN_SUCCESS failed", __func__);
             return ACLNN_ERR_INNER_NULLPTR;

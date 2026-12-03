@@ -143,7 +143,8 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdH(gert::TilingContext *context)
         return ge::GRAPH_FAILED;
     }
     if (tilingCtx.dataType == GDN_FWD_H_DTYPE_FP32 &&
-        (tilingCtx.chunkSize != 64 || logicalKDim != 128 || logicalVDim != 128 ||
+        (ascendcPlatform.GetCurNpuArch() != NpuArch::DAV_2201 || tilingCtx.chunkSize != 64 ||
+         logicalKDim != 128 || logicalVDim != 128 ||
          !tilingCtx.useG || tilingCtx.useGk || tilingCtx.gDataType != GDN_FWD_H_DTYPE_FP32 ||
          tilingCtx.stateDataType != GDN_FWD_H_DTYPE_FP32)) {
         return ge::GRAPH_FAILED;
