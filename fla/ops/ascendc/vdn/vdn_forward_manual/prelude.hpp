@@ -168,8 +168,8 @@ __aicore__ inline void Run(Addresses g) {
         const auto v=PackText(g,6,2,g.p[WK32]);
         g.extra[7]=PackBeta(g);
         SyncAll<true>();
-        VdnFeatures::Run<VdnFeatures::Kind::Key, false>(k, nullptr, nullptr, g.p[Key], g.h, g.length, 0, 1, 1);
-        VdnFeatures::Run<VdnFeatures::Kind::Value, false>(v, nullptr, g.extra[7], g.p[Value], g.h, g.length, 0, 1, 1);
+        JyKV(0,nullptr,nullptr,k,v,g.extra[7],g.p[Key],g.p[Value],1,g.h,g.length,
+             GetBlockNum()*GetSubBlockNum(),1,1,GetBlockIdx());
 #endif
     }
     SyncAll<false>();
@@ -189,7 +189,7 @@ __aicore__ inline void Run(Addresses g) {
 #endif
     SyncAll<false>();
 #if defined(__DAV_VEC__)
-    VdnFeatures::Initialize(g.p[GramA], g.p[NegativeMatrix], g.p[First], g.h);
+    JyInit(0,nullptr,nullptr,g.p[GramA],g.p[NegativeMatrix],g.p[First],g.h,GetBlockNum()*GetSubBlockNum(),1,1,GetBlockIdx());
     PipeBarrier<PIPE_ALL>();
     AscendC::LocalTensor<float> ub(AscendC::TPosition::VECCALC,0,16384);AscendC::GlobalTensor<float> eye,x;
     eye.SetGlobalBuffer((__gm__ float*)g.p[Eye]);x.SetGlobalBuffer((__gm__ float*)g.p[First]);

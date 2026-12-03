@@ -5,6 +5,7 @@
 #include "stable/vdn_manual_buffers.h"
 #include <array>
 #include <dlfcn.h>
+#include <future>
 
 namespace vdn_manual {
 constexpr const char* schema = "npu_vdn_pipeline("
@@ -80,14 +81,14 @@ void launch(StableIValue* stack, uint64_t inputs, uint64_t outputs) {
   const int u8 = aoti_torch_dtype_uint8(), i64 = aoti_torch_dtype_int64();
   const std::array<int,BufferCount> types = {bf,bf,bf,bf,fp,i64,fp,bf,bf,bf,bf,u8,u8,u8,
       bf,bf,bf,bf,bf,bf,bf,bf,bf,fp,fp,fp,bf,fp,fp,fp,fp,fp,fp,fp,fp,fp,fp,fp,fp,fp,bf,bf};
-  auto owners = std::make_shared<std::vector<Tensor>>();
-  owners->reserve(BufferCount + (fromFeatures ? 11 : 0));
+  std::vector<Tensor> owners;
+  owners.reserve(BufferCount + (fromFeatures ? 11 : 0));
   std::array<void*,BufferCount> ptrs{}, bases{};
   TensorMeta anchor;
   for (int i=0; i<BufferCount; ++i) {
-    owners->push_back(unbox<Tensor>(stack[i]));
+    owners.push_back(unbox<Tensor>(stack[i]));
     if (!counts[i]) continue;
-    const auto meta = meta_of(owners->back());
+    const auto meta = meta_of(owners.back());
     if (i==Inj && meta.sizes==std::vector<int64_t>{0}) continue;
     if (i==Q) anchor = meta;
     fla_npu_stable::vdn::check_same_npu(anchor,meta);
@@ -119,8 +120,8 @@ void launch(StableIValue* stack, uint64_t inputs, uint64_t outputs) {
       throw std::invalid_argument("invalid VDN frontend geometry");
     std::array<int64_t,11> sizes{f*width,128*width,h*128*128,h*128,h,length*h*128,length*h*128,length*h,256,256,length ? 512 : 0};
     for(int j=0;j<11;++j) {
-      owners->push_back(unbox<Tensor>(stack[first+j]));
-      const auto m=meta_of(owners->back());
+      owners.push_back(unbox<Tensor>(stack[first+j]));
+      const auto m=meta_of(owners.back());
       fla_npu_stable::vdn::check_same_npu(anchor,m);
       int64_t nelem=1;for(auto n:m.sizes) nelem*=n;
       const bool castWeight=j<5 && m.scalar_type==bf;
@@ -168,11 +169,23 @@ void launch(StableIValue* stack, uint64_t inputs, uint64_t outputs) {
       static const auto kernel=reinterpret_cast<Kernel>(load_kernel("vdn_forward_pipeline_v2"));
       kernel(ptrs.data(),f,h,panel,steps,conv,seed,reinterpret_cast<void*>(stream),cores);
     }
-    owners.reset();
     return 0;
   };
   auto& runtime = fla_npu_stable::Runtime::instance();
-  if (runtime.enqueue_enabled()) runtime.enqueue("VdnForwardPipeline",call);
-  else call();
+  if (!runtime.enqueue_enabled()) {
+    call();
+    return;
+  }
+
+  // Reclaim Python-backed tensors on the submitting thread. Releasing their
+  // final reference on the queue thread can deadlock a caller that drains
+  // the queue while holding the GIL. Wait only for host launch submission.
+  auto task = std::make_shared<std::packaged_task<int()>>(std::move(call));
+  auto submitted = task->get_future();
+  runtime.enqueue("VdnForwardPipeline", [task = std::move(task)]() {
+    (*task)();
+    return 0;
+  });
+  submitted.get();
 }
 }  // namespace vdn_manual

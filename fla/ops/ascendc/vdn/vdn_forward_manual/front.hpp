@@ -1,7 +1,7 @@
 #pragma once
 #include "params.hpp"
 #include "conv_body.hpp"
-#include "features.hpp"
+#include "triton.hpp"
 #include "gram_body.hpp"
 struct Addresses {GM_ADDR p[BufferCount];int f,h,bridgePanel,steps,conv,seed; GM_ADDR clocks; int debug; GM_ADDR extra[11]; int alphaBf16; int textStride[6]; int width,length,textSteps; float textScale;};
 #ifdef VDN_FRONTEND
@@ -128,15 +128,15 @@ __aicore__ inline void Temporal(Addresses g,bool value,int first,int count) {
     const int64_t row=int64_t(first)*g.h*S;
     const int64_t bytes=row*D*sizeof(bfloat16_t);
     if(value)
-        VdnFeatures::Run<VdnFeatures::Kind::Value, true>(g.p[Panel], g.p[VTime], g.p[Beta]+row*sizeof(bfloat16_t), g.p[Value]+bytes, g.h, S, first, g.f, count);
+        JyValue(0,nullptr,nullptr,g.p[Panel],g.p[VTime],g.p[Value]+bytes,g.p[Beta]+row*sizeof(bfloat16_t),g.h,S,first,g.f,count,workers,1,1,GetBlockIdx());
     else
-        VdnFeatures::Run<VdnFeatures::Kind::Key, true>(g.p[Panel], g.p[KTime], nullptr, g.p[Key]+bytes, g.h, S, first, g.f, count);
+        JyKey(0,nullptr,nullptr,g.p[Panel],g.p[KTime],g.p[Key]+bytes,g.p[Key]+bytes,g.h,S,first,g.f,count,workers,1,1,GetBlockIdx());
 }
 __aicore__ inline void QueryFeatures(Addresses g,int first,int count){
     Mark(g,4,0);
     const int workers=GetBlockNum()*GetSubBlockNum();
     const int64_t bytes=int64_t(first)*g.h*S*D*sizeof(bfloat16_t);
-    VdnFeatures::Run<VdnFeatures::Kind::Query, false>(g.p[Q]+bytes, nullptr, nullptr, g.p[Query]+bytes, g.h, S, 0, count, count);
+    JyQuery(0,nullptr,nullptr,g.p[Q]+bytes,g.p[Query]+bytes,count,g.h,S,workers,1,1,GetBlockIdx());
     Mark(g,4,1);
 }
 #endif
@@ -213,7 +213,8 @@ template<int Version> __aicore__ inline void Prepare(Addresses g){
         OriginalGramB::Run(g.p[Value],g.p[Key],g.p[B16],g.p[GramBT]);
 #else
         QueryFeatures(g,0,g.f/2);
-        VdnFeatures::Initialize(g.p[GramA], g.p[NegativeMatrix], g.p[First], g.f*g.h);
+        JyInit(0,nullptr,nullptr,g.p[GramA],g.p[NegativeMatrix],g.p[First],g.f*g.h,
+               GetBlockNum()*GetSubBlockNum(),1,1,GetBlockIdx());
 #endif
         SyncAll<false>();
 #if defined(__DAV_VEC__)
@@ -225,8 +226,7 @@ template<int Version> __aicore__ inline void Prepare(Addresses g){
 #if defined(__DAV_VEC__)
         const int workers=GetBlockNum()*GetSubBlockNum();
         const int id=GetBlockIdx();
-        VdnFeatures::Run<VdnFeatures::Kind::Key, false>(g.p[K], nullptr, nullptr, g.p[Key], g.h, S, 0, g.f, g.f);
-        VdnFeatures::Run<VdnFeatures::Kind::Value, false>(g.p[V], nullptr, g.p[Beta], g.p[Value], g.h, S, 0, g.f, g.f);
+        JyKV(0,nullptr,nullptr,g.p[K],g.p[V],g.p[Beta],g.p[Key],g.p[Value],g.f,g.h,S,workers,1,1,id);
 #endif
         SyncAll<false>();
     }
@@ -246,7 +246,8 @@ template<int Version> __aicore__ inline void Prepare(Addresses g){
     SyncAll<false>();
 #if defined(__DAV_VEC__)
     if constexpr(Version<3){Mark(g,6,0);CastB(g);Mark(g,6,1);}
-    VdnFeatures::Initialize(g.p[GramA], g.p[NegativeMatrix], g.p[First], g.f*g.h);
+    JyInit(0,nullptr,nullptr,g.p[GramA],g.p[NegativeMatrix],g.p[First],g.f*g.h,
+           GetBlockNum()*GetSubBlockNum(),1,1,GetBlockIdx());
 #endif
     SyncAll<false>();
 }
