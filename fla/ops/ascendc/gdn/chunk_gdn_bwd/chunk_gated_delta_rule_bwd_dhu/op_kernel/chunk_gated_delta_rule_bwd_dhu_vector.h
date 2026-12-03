@@ -622,7 +622,11 @@ private:
                                          uint32_t elements, uint32_t inputIdx)
     {
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(qMte2ToVEvent_[inputIdx]);
-        AscendC::Cast(dstTensor, srcTensor, AscendC::RoundMode::CAST_NONE, elements);
+        if constexpr (std::is_same_v<DT, float>) {
+            AscendC::DataCopy(dstTensor, srcTensor, elements);
+        } else {
+            AscendC::Cast(dstTensor, srcTensor, AscendC::RoundMode::CAST_NONE, elements);
+        }
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(qVToMte2Event_[inputIdx]);
     }
 
@@ -661,7 +665,11 @@ private:
     {
         const uint32_t outputIdx = curOutputPingPong_;
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent_[outputIdx]);
-        AscendC::Cast(outputBuf_[outputIdx], srcTensor, AscendC::RoundMode::CAST_RINT, elements);
+        if constexpr (std::is_same_v<DT, float>) {
+            AscendC::DataCopy(outputBuf_[outputIdx], srcTensor, elements);
+        } else {
+            AscendC::Cast(outputBuf_[outputIdx], srcTensor, AscendC::RoundMode::CAST_RINT, elements);
+        }
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event_[outputIdx]);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event_[outputIdx]);
         AscendC::DataCopy(outTensor[outOffset], outputBuf_[outputIdx], elements);
@@ -755,8 +763,11 @@ private:
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(qMte2ToVEvent_[SCRATCH_SLOT]);
             TransposeStateTile(outputBuf_[1], outputBuf_[0], true);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Cast(dstTensor[tileRow * V_], outputBuf_[1], AscendC::RoundMode::CAST_NONE,
-                          static_cast<uint32_t>(curRows * V_));
+            if constexpr (std::is_same_v<DT, float>) {
+                AscendC::DataCopy(dstTensor[tileRow * V_], outputBuf_[1], static_cast<uint32_t>(curRows * V_));
+            } else {
+                AscendC::Cast(dstTensor[tileRow * V_], outputBuf_[1], AscendC::RoundMode::CAST_NONE, static_cast<uint32_t>(curRows * V_));
+            }
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(qVToMte2Event_[SCRATCH_SLOT]);
         }
@@ -798,8 +809,11 @@ private:
         for (int64_t tileRow = 0; tileRow < rowCount; tileRow += TRANSPOSE_ROWS) {
             const int64_t curRows = Min(TRANSPOSE_ROWS, rowCount - tileRow);
             const uint32_t elems = static_cast<uint32_t>(curRows * V_);
-            AscendC::Cast(outputBuf_[SRC_OUTPUT_IDX], srcTensor[tileRow * V_],
-                          AscendC::RoundMode::CAST_RINT, elems);
+            if constexpr (std::is_same_v<DT, float>) {
+                AscendC::DataCopy(outputBuf_[SRC_OUTPUT_IDX], srcTensor[tileRow * V_], elems);
+            } else {
+                AscendC::Cast(outputBuf_[SRC_OUTPUT_IDX], srcTensor[tileRow * V_], AscendC::RoundMode::CAST_RINT, elems);
+            }
             AscendC::PipeBarrier<PIPE_V>();
             TransposeStateTile(outputBuf_[DST_OUTPUT_IDX], outputBuf_[SRC_OUTPUT_IDX]);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event_[DST_OUTPUT_IDX]);

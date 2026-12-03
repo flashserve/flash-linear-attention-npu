@@ -131,11 +131,20 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleBwdDhu(gert::TilingContext *context)
     const auto *dh0Desc = h0InputShape == nullptr ? nullptr : context->GetOutputDesc(dh0Index);
     const bool dhtFp32 = dhtDesc != nullptr && dhtDesc->GetDataType() == ge::DT_FLOAT;
     const bool dh0Fp32 = dh0Desc != nullptr && dh0Desc->GetDataType() == ge::DT_FLOAT;
+    const auto arch = ascendcPlatform.GetCurNpuArch();
+    const auto qType = qInputDesc->GetDataType();
+    const bool vFirst = stateVFirstPtr != nullptr && *stateVFirstPtr;
+    const auto *dvShape = context->GetRequiredInputShape(CGDR_BWD_DHU_INPUT_DV_IDX);
+    if (qType == ge::DT_FLOAT &&
+        (arch != NpuArch::DAV_2201 || vFirst || !hasG || hasGk ||
+         (chunkSizePtr != nullptr && *chunkSizePtr != 64) || gateDataType != ge::DT_FLOAT ||
+         dvShape == nullptr || dvShape->GetStorageShape().GetDimNum() != 4 ||
+         dvShape->GetStorageShape().GetDim(3) != 128)) {
+        return ge::GRAPH_FAILED;
+    }
     if ((dhtFp32 || dh0Fp32) &&
-        (ascendcPlatform.GetCurNpuArch() != NpuArch::DAV_2201 ||
-         qInputDesc->GetDataType() != ge::DT_FLOAT16 ||
-         (stateVFirstPtr != nullptr && *stateVFirstPtr))) {
-        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "FP32 dht/dh0 require DAV_2201, FP16 q and K-first state");
+        (arch != NpuArch::DAV_2201 || (qType != ge::DT_FLOAT16 && qType != ge::DT_FLOAT) || vFirst)) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "FP32 dht/dh0 require DAV_2201, FP16/FP32 q and K-first state");
         return ge::GRAPH_FAILED;
     }
 

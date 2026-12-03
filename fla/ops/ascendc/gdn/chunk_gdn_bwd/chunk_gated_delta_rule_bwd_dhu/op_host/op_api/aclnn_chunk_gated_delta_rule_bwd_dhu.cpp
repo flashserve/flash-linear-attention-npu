@@ -368,10 +368,17 @@ static aclnnStatus CheckShape(ChunkGatedDeltaRuleBwdDhuParams params)
 static aclnnStatus CheckDtype(ChunkGatedDeltaRuleBwdDhuParams params)
 {
     const ge::DataType inputDtype = params.q->GetDataType();
-    if (!(inputDtype == ge::DT_BF16 || inputDtype == ge::DT_FLOAT16)) {
+    const bool fp32 = inputDtype == ge::DT_FLOAT;
+    if (!(inputDtype == ge::DT_BF16 || inputDtype == ge::DT_FLOAT16 || fp32)) {
         OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
             OP_NAME, "q", ge::TypeUtils::DataTypeToSerialString(inputDtype),
-            "q dtype should be bfloat16 or float16");
+            "q dtype must be BF16, FP16 or FP32");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (fp32 && (op::GetCurrentPlatformInfo().GetCurNpuArch() != NpuArch::DAV_2201 ||
+                 params.chunkSize != CHUNK_BWD_DHU_CHUNK_SIZE_64 || params.stateVFirst ||
+                 params.gkOptional != nullptr || params.dv->GetViewShape().GetDim(3) != 128)) {
+        OP_LOGE_WITHOUT_REPORT(OP_NAME, "FP32 DHU requires A2/A3, C64, K=V=128, scalar g and K-first state");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (params.k->GetDataType() != inputDtype) {
