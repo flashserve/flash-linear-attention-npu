@@ -3,7 +3,7 @@
 
 run_compile.sh selects branches, pins source commits and controls publication.
 Local ARM and x86 builders use the preloaded CI image, pin its image ID, prepare
-the complete dependency set once and build with 64 jobs. Daily wheels can be
+the complete dependency set once and build with the selected CPU limit (default 64). Daily wheels can be
 uploaded to OBS immediately after each successful platform build. The normal
 daily flow never uses the legacy GitHub Release uploader.
 
@@ -47,8 +47,10 @@ DEFAULT_REMOTE_USER = ""
 PACKAGE_DIR = Path(__file__).resolve().parent
 DEFAULT_SSH_KEY = str(Path.home() / ".ssh" / "id_rsa")
 DEFAULT_REMOTE_WORKROOT = "/data/fla-npu-pkg"
-BUILD_JOB_LIMIT = 64
-DOCKER_CPU_LIMIT = "64"
+BUILD_JOB_LIMIT = int(os.environ.get("FLA_PKG_BUILD_JOBS", "64"))
+if BUILD_JOB_LIMIT < 1:
+    raise ValueError("FLA_PKG_BUILD_JOBS must be positive")
+DOCKER_CPU_LIMIT = str(BUILD_JOB_LIMIT)
 DEFAULT_OBS_BUCKET = "ascend-artifcat-packages"
 DEFAULT_OBS_ENDPOINT = "https://obs.cn-north-4.myhuaweicloud.com"
 OBS_PREFIX_ROOT = "pypi/packages/ascend/repos/pypi/nightly"
@@ -64,7 +66,7 @@ DEFAULT_REMOTE_CRON_BASE = "/data/fla-npu-publish/cron-pkg-repo"
 
 # 推送门禁失败日志目录: 存在编译失败时不推送 Release，失败汇总
 # fail_log_<时间>.log 落盘到这里供排查
-DEFAULT_FAIL_LOG_DIR = str(PACKAGE_DIR / "logs")
+DEFAULT_FAIL_LOG_DIR = str(Path(os.getenv("FLA_PKG_RUN_ROOT", PACKAGE_DIR)) / "logs")
 
 # 同步本地仓库到远程 x86 服务器时排除的路径 (体积大或会在远程重新生成)。
 # 以 "/" 开头的模式只匹配仓库根目录，其余匹配任意层级。
@@ -92,7 +94,7 @@ def env_or(name: str, default: str) -> str:
 
 
 def enforce_build_job_limit() -> None:
-    """Force build.sh to use -j64, replacing any caller-supplied -j value."""
+    """Force build.sh to use the selected job count, replacing any caller-supplied -j value."""
     build_args = os.getenv("FLA_NPU_BUILD_ARGS", "").strip()
     build_args = re.sub(r"(?<!\S)-j\s*\d+(?=\s|$)", " ", build_args)
     build_args = " ".join(build_args.split())
@@ -134,7 +136,10 @@ def publish_incremental_obs(soc: str, arch: str, wheel_dir: Path,
     ]
     if env_or("FLA_PKG_OBS_FORCE", "0") == "1":
         command.append("--force")
-    for target in (prefix, prefix + "/latest"):
+    from daily_install_gate import ensure_cpu_install, daily_latest_enabled
+    for wheel in sorted(wheel_dir.glob("*.whl")):
+        ensure_cpu_install(wheel, arch)
+    for target in ((prefix, prefix + "/latest") if daily_latest_enabled() else (prefix,)):
         current = command.copy()
         current[current.index("--prefix") + 1] = target
         target_report = report if target == prefix else report.with_name(report.stem + "-latest.json")
@@ -379,7 +384,11 @@ def run_git(repo_root: Path, *args: str) -> None:
                  "connection reset", "early eof", "remote end hung up",
                   "could not resolve", "rpc failed", "failed to connect",
                   "http/2", "curl 56", "curl 92", "stream 0 was not closed",
-                  "network is unreachable", "connection refused")
+                  "network is unreachable", "connection refused",
+                  # A truncated ref advertisement can also report a username
+                  # prompt error for a public repository. Retry the protocol
+                  # failure within the existing limit, not auth errors alone.
+                  "expected flush after ref listing")
     child_env = os.environ.copy()
     child_env["GIT_TERMINAL_PROMPT"] = "0"
     for attempt in range(attempts):
@@ -1790,6 +1799,9 @@ def main() -> int:
                     log(f"{prefix} === 编译失败: {exc}")
                     log(f"{prefix} 清除缓存后自动重试 "
                         f"(第 {retries_done}/{max_retries} 次)")
+            if args.build_type == "daily":
+                from daily_install_gate import ensure_cpu_install
+                record["cpu_install_checks"] = [ensure_cpu_install(wheel, arch) for wheel in wheels]
             artifact_dir = out_dir / "artifacts" / name
             artifact_dir.mkdir(parents=True, exist_ok=True)
             for wheel in wheels:

@@ -2,6 +2,7 @@
 set -Eeuo pipefail
 
 BASE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+STATE=${FLA_PKG_RUN_ROOT:-$BASE}
 umask 002
 export TZ=Asia/Shanghai PYTHONUNBUFFERED=1
 
@@ -21,8 +22,8 @@ if [[ "$latest_head" == 1 && -z "$prepare_plan" ]]; then
     exit 2
 fi
 
-mkdir -p "$BASE/logs"
-exec >>"$BASE/logs/cron-daily.log" 2>&1
+mkdir -p "$STATE/logs"
+exec >>"$STATE/logs/cron-daily.log" 2>&1
 
 # Credentials and optional host settings stay outside version control.
 source "$BASE/publish_env.sh"
@@ -83,11 +84,11 @@ if [[ -d "$BASE/.deps" ]]; then
 fi
 
 plan_date=$(date '+%Y%m%d')
-plan_file=${provided_plan:-${prepare_plan:-$BASE/plans/$plan_date.json}}
-mkdir -p "$BASE/plans"
+plan_file=${provided_plan:-${prepare_plan:-$STATE/plans/$plan_date.json}}
+mkdir -p "$STATE/plans"
 
 if [[ -z "$prepare_plan" ]]; then
-    exec 8>"$BASE/.run_daily.lock"
+    exec 8>"$STATE/.run_daily.lock"
     flock -n 8 || { printf '[daily] another daily run is active\n'; exit 75; }
 fi
 if [[ -z "$provided_plan" ]]; then
@@ -124,9 +125,9 @@ if (( branch_count == 0 )); then
     exit 0
 fi
 
-latest_done="$BASE/logs/$(basename "$plan_file" .json)-$daily_arch-$$.build.done"
+latest_done="$STATE/logs/$(basename "$plan_file" .json)-$daily_arch-$$.build.done"
 "$BASE/watch_latest.sh" "$plan_file" "$latest_done" \
-    >>"$BASE/logs/$(basename "$plan_file" .json)-$daily_arch-latest-watch.log" 2>&1 &
+    >>"$STATE/logs/$(basename "$plan_file" .json)-$daily_arch-latest-watch.log" 2>&1 &
 latest_pid=$!
 trap 'if [[ -n "${latest_pid:-}" ]]; then kill "$latest_pid" 2>/dev/null || true; fi' EXIT
 set +e
@@ -155,7 +156,7 @@ if [[ "$verify_enabled" == 0 ]]; then
     exit 0
 fi
 
-verify_report="$BASE/logs/$(basename "$plan_file" .json)-$daily_arch-public-verify.json"
+verify_report="$STATE/logs/$(basename "$plan_file" .json)-$daily_arch-public-verify.json"
 printf '[daily] wait for public matrix: branches=%s arches=arm,x86 platforms=all\n' \
     "$branch_count"
 "$PYTHON" "$BASE/verify_daily_public.py" \

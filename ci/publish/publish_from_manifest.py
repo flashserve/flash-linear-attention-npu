@@ -195,9 +195,18 @@ def publish_obs(args: argparse.Namespace, staged: dict[str, Path],
         require_env("OBS_ACCESS_KEY")
         require_env("OBS_SECRET_KEY")
 
+    from daily_install_gate import ensure_cpu_install, daily_latest_enabled
+    if args.build_type == "daily" and not args.dry_run:
+        for directory in staged.values():
+            for wheel in directory.glob("*.whl"):
+                # Staging uses hardlinks but the receipt lives beside the build wheel.
+                matches = list(args.manifest.parent.glob("wheels/*/" + wheel.name))
+                if len(matches) != 1:
+                    raise RuntimeError("Cannot identify original wheel for installation gate")
+                ensure_cpu_install(matches[0], "arm" if wheel.name.endswith("_aarch64.whl") else "x86")
     obs_results: list[dict] = []
     targets = [(package, latest) for package in sorted(staged)
-               for latest in ((False, True) if args.build_type == "daily" else (False,))]
+               for latest in ((False, True) if args.build_type == "daily" and daily_latest_enabled() else (False,))]
     for package, latest in targets:
         prefix = obs_prefix(args.build_type, package) + ("/latest" if latest else "")
         suffix = "-latest" if latest else ""

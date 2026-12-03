@@ -7,6 +7,23 @@
 Actions Artifact。本目录由受信任的构建机定时任务或维护者手动调用，不从 PR 自动发布。
 共享驱动保留原有显式 release 模式；默认入口始终是 daily。
 
+## GitHub Actions 部署和切换
+
+`.github/workflows/daily-mirror.yml` 从 main 手动或定时启动。它一次生成全架构共用的分支/SHA 计划，每种架构只派一个任务。两个任务都 checkout 工作流启动时的提交，使用其中的发布代码，同一台机器依次编完其负责的所有分支和平台。
+
+| 架构 | 首选 runner | 服务账号 | 并行度 |
+| --- | --- | --- | --- |
+| x86 | `fla-npu-a5-179-228-2-2` | `cann` | `nproc` |
+| ARM | `fla-npu-a2-179-182-2-3` | `ubuntu` | `nproc` |
+
+1. 预置 Docker、Git、Python（含 venv）和 CI 镜像。默认 ARM 使用 `fla-npu-ci:9.2.1-910b`，x86 使用 `fla-npu-ci:9.1.0-950`。按需设置仓库变量 `DAILY_ARM_IMAGE` 或 `DAILY_X86_IMAGE`。每次任务都会检查镜像内的 CANN、GCC、CPU torch 和原生架构。
+2. 为 runner 服务账号准备可写、空间充足的独立目录。默认是 `/home/huangjunzhe/ci/daily-arm/actions` 和 `/home/huangjunzhe/ci/daily-x86/actions`，可用仓库变量 `DAILY_ARM_ROOT`、`DAILY_X86_ROOT` 指定。源码缓存、wheel、计划、锁和日志在这里跨 checkout 保留。228 的 /home 空间紧张，部署时应将大盘挂载到工作目录，或指定大盘上的路径。
+3. 给两台首选 runner 追加 `fla-daily` 和 `fla-daily-primary` 标签，保留原有 CI 标签。每种架构只标记一台 primary。新增备用机时先验证环境，再添加 `fla-daily` 和 `fla-daily-standby` 标签。启用自动选备用机时给计划任务配置仓库 secret `DAILY_RUNNERS_READ_TOKEN`，使用仅具备该仓库 Administration: read 的令牌。首选机在线但忙时仍排队；仅首选离线且有同架构在线备用机时改派一台，使用 64 核。只有两台首选机时无需此令牌。223 不参加。
+4. 创建仅允许 main 分支的 GitHub Environment `daily-mirror`，在其中设置 `OBS_ACCESS_KEY` 和 `OBS_SECRET_KEY`。计划查询使用只读的内建 GitHub token。OBS 凭证仅交给执行发布的宿主步骤，构建容器和安装检查容器均不接收。
+5. 工作流合入 main 后，先在 Actions 手动运行（默认仅预检）。确认计划、两个账号、镜像和磁盘后，在两个首选机停用任何重复的主机 daily 定时，并确认没有正在上传的旧任务。手动勾选 `publish` 验收，检查两种架构历史目录和 latest 文件 SHA256。最后将仓库变量 `DAILY_MIRROR_SCHEDULE` 设为 `enabled`，每天北京时间 01:00 触发。回退时先关闭该变量并等待在途 Actions 结束，再恢复主机定时。
+
+每台 runner 上的 `logs/cron-daily.log`、`logs/*-daily-*.log` 和 `out/daily/` 记录逐包构建、安装、上传及 SHA256 验证依据。下文的主机 cron 部署步骤也可用于独立部署。
+
 ## 处理过程
 
 ```mermaid

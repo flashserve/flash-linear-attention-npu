@@ -18,7 +18,8 @@ PYTHON="${FLA_PKG_PYTHON:-$BASE/.venv/bin/python}"
 if [[ -d "$BASE/.deps" ]]; then
     export PYTHONPATH="$BASE/.deps${PYTHONPATH:+:$PYTHONPATH}"
 fi
-BUILD_JOBS=64
+BUILD_JOBS=${FLA_PKG_BUILD_JOBS:-64}
+[[ "$BUILD_JOBS" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid FLA_PKG_BUILD_JOBS" >&2; exit 2; }
 export FLA_NPU_BUILD_ARGS="${FLA_NPU_BUILD_ARGS:+$FLA_NPU_BUILD_ARGS }-j$BUILD_JOBS"
 
 log() { printf '[fla-publish][%s] %s\n' "$(date '+%F %T %Z')" "$*"; }
@@ -200,7 +201,7 @@ fi
 if [[ "$build_type" == daily ]]; then
     publish_target=obs-nightly
     export FLA_PKG_DAILY_DATE="${FLA_PKG_DAILY_DATE:-$(date '+%Y%m%d')}"
-    log "PLAN daily_date=$FLA_PKG_DAILY_DATE destinations=nightly,nightly/project/latest"
+    log "PLAN daily_date=$FLA_PKG_DAILY_DATE destinations=${FLA_PKG_DAILY_DESTINATIONS:-history,latest}"
     github_release=disabled
 else
     publish_target=obs-release-and-github-release
@@ -223,21 +224,23 @@ if [[ ",$arch_list," == *,arm,* || "$host_arch" == x86_64 ]]; then
     bash "$BASE/build_docker.sh" --check
 fi
 
-exec 9>"$BASE/.run_compile.lock"
+RUN_ROOT="${FLA_PKG_RUN_ROOT:-$BASE}"
+mkdir -p "$RUN_ROOT"
+exec 9>"$RUN_ROOT/.run_compile.lock"
 if ! flock -n 9; then
     log "已有编包任务持有锁，退出" >&2
     exit 75
 fi
 
-mkdir -p "$BASE/repos" "$BASE/out" "$BASE/logs"
+mkdir -p "$RUN_ROOT/repos" "$RUN_ROOT/out" "$RUN_ROOT/logs"
 overall=0
 run_id=$(date '+%Y%m%d-%H%M%S')
 
 for branch in "${branches[@]}"; do
     safe_branch=${branch//[^A-Za-z0-9._-]/-}
-    export FLA_PKG_CRON_REPO_DIR="$BASE/repos/$safe_branch"
-    out_dir="$BASE/out/$build_type/$safe_branch"
-    branch_log="$BASE/logs/$run_id-$build_type-$safe_branch.log"
+    export FLA_PKG_CRON_REPO_DIR="$RUN_ROOT/repos/$safe_branch"
+    out_dir="$RUN_ROOT/out/$build_type/$safe_branch"
+    branch_log="$RUN_ROOT/logs/$run_id-$build_type-$safe_branch.log"
 
     args=(--standalone --build-type "$build_type" --branch "$branch"
           --soc "$soc_list" --arch "$arch_list" --x86-docker "$x86_docker"

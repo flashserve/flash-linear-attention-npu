@@ -14,7 +14,7 @@ from daily_version import wheel_identity, wheel_name
 from npu_platforms import ARCH_TO_WHEEL
 from verify_daily_public import DEFAULT_BASE, expected_rows, fetch, public_project
 
-BASE = Path(__file__).resolve().parent
+BASE = Path(os.environ.get("FLA_PKG_RUN_ROOT", Path(__file__).resolve().parent))
 PREFIX = "pypi/packages/ascend/repos/pypi/nightly"
 
 
