@@ -67,6 +67,33 @@ H：1/2/3/4/5/7/8/96
 
 所有 case 均为 dense BNSD、saved-cache、B=1、K=V=128，raw_g/beta 为 BF16，A_log 为 FP32，无 L2/rstd。
 
+### 2.1 新增 5 个 worktool 常规 case 的特征
+
+这 5 个 case 来自 worktool 全量 10,000-case 清单，均已通过原 V2 三阶段。它们代表一组**常规、无极端配置的输入**，用于检查 fused 是否只会在复杂 case 上失败：
+
+| 原始 case_id | B / H / T | lower_bound | scale | seed |
+|---:|---|---:|---:|---:|
+| 1120 | 1 / 1 / 192 | -1.0 | 0.125 | 2026112520 |
+| 320 | 1 / 1 / 448 | -1.0 | 0.125 | 2026111720 |
+| 120 | 1 / 1 / 1024 | -1.0 | 0.125 | 2026111520 |
+| 7740 | 1 / 1 / 3072 | -1.0 | 0.125 | 2027119140 |
+| 7725 | 1 / 1 / 5120 | -1.0 | 0.125 | 2027119125 |
+
+共同输入特征：
+
+```text
+dense BNSD、saved-cache、K=V=128
+raw_g_mean=-1.0、raw_g_std=0.35
+qk_std=0.08、v_std=0.2、do_std=0.2
+beta_range=[0.1, 0.9]、plain beta
+raw_g/beta 为 BF16、A_log 为 FP32
+with_bias=False、with_l2=False
+```
+
+这些 case 没有负 scale、零 scale、极端 raw_g 分布或 L2 归一化，序列长度从 192 到 5120，适合作为常规输入基线。
+
+但它们在当前 fused 上**并非全部通过**：5 个 case 均出现 `dv` 小值域比例超标，比例分别为 `2.896/2.315/2.581/2.375/2.404`；其中 T=3072 的 case 另有 `dA` 平均相对误差比例 `1.557 > 1.5`。因此这里记录的是“V2 常规通过 case 的输入特征”，不是 fused 的通过清单。
+
 ## 3. 当前实测结果
 
 2026-12-03 使用 PR #1418 executor 和当前 fused 实验 object，关闭额外 GM 预留后：
