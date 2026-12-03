@@ -16,6 +16,7 @@ cd "$repo_dir"
 
 image="${CI_IMAGE:-fla-npu-ci:9.1.0-910b}"
 dockerfile="${CI_DOCKERFILE:-ci/Dockerfile}"
+require_preloaded_image="${CI_REQUIRE_PRELOADED_IMAGE:-false}"
 container_name="${CI_CONTAINER_NAME:-fla-npu-ci-$(date +%s)}"
 cache_root="${CI_CACHE_ROOT:-}"
 container_tmpdir="${CI_TMPDIR:-}"
@@ -208,7 +209,8 @@ case "$host_arch" in
 esac
 container_id_dir="$(mktemp -d "${TMPDIR:-/tmp}/fla-npu-container.XXXXXXXXXXXX")"
 job_image_tag="fla-npu-ci-job:${container_id_dir##*.}"
-image="$(bash ci/prepare_ci_image.sh "$image" "$dockerfile" "$job_image_tag")"
+image="$(CI_REQUIRE_PRELOADED_IMAGE="$require_preloaded_image" \
+    bash ci/prepare_ci_image.sh "$image" "$dockerfile" "$job_image_tag")"
 image_platform="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")"
 if [[ "$image_platform" != "linux/$image_arch" ]]; then
     echo "[CI][ERROR] Docker image $image uses $image_platform, but this $host_arch runner requires linux/$image_arch." >&2
