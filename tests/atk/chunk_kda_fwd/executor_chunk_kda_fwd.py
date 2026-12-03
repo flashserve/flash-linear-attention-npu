@@ -736,8 +736,7 @@ def _apply_output_policy(outputs: tuple, spec: dict) -> tuple:
     ):
         selected[10] = None
     if int(spec["chunk_size"]) == 32:
-        # gk 留待后续实现；qg 槽公开的是 qg_scaled。
-        selected[2] = None
+        # chunk32 不导出 w/u；qg 槽公开的是 qg_scaled。
         selected[5] = None
         selected[6] = None
         if selected[7] is not None:

@@ -132,7 +132,7 @@ run_npu_chunk_kda_fwd(
         kFloat, q_meta);
   }
   std::optional<Tensor> out_gk;
-  if (chunk_size != 32 && (!use_gate_in_kernel || disable_recompute)) {
+  if (!use_gate_in_kernel || disable_recompute) {
     out_gk = allocate_sizes(head_sizes(k_dim, leading), kFloat, q_meta);
   }
   std::optional<Tensor> out_aqk =

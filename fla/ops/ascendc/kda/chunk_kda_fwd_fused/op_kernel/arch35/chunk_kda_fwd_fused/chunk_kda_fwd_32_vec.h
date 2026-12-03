@@ -1170,6 +1170,10 @@ template <uint32_t id>
 	{
 		uint32_t scale_bits = (uint32_t)scale16 << bits_per_16b_elem;
 		float scale = *((float *)&scale_bits);
+		// 各 16KiB staging 借用本 stage 的空窗：主用 addrUB[27](303)，auto 用 addrUB[1](32)。
+		// 两条路径都必须在本函数末尾同步 drain GM，之后才允许进入这些槽的后续生命周期。
+		constexpr uint32_t gk_scratch_index = id == 0 ? 27 : 1;
+		__ubuf__ float *gk_stage = (__ubuf__ float *)Ub(addrUB[gk_scratch_index] * ub_addr_unit).GetPhyAddr();
 
 		__VEC_SCOPE__{
 			RegTensor<float> vreg_scale;
@@ -1349,6 +1353,23 @@ template <uint32_t id>
 				if (output_qg && seq_len != 1) {
 					DataCopy((__ubuf__ T *)q_ub[id] + (i + chunk_half_rows)*key_dim, vreg_pack, preg_all);
 				}
+				if (output_gk) {
+					constexpr float log2e = 1.44269504088896340736f;
+					Add(vreg_gg1, vreg_gss3, vreg_gs3, preg_all);
+					Add(vreg_gg2, vreg_gss4, vreg_gs4, preg_all);
+					Muls(vreg_gg1, vreg_gg1, log2e, preg_all);
+					Muls(vreg_gg2, vreg_gg2, log2e, preg_all);
+					Muls(vreg_gg3, vreg_gs1, log2e, preg_all);
+					Muls(vreg_gg4, vreg_gs2, log2e, preg_all);
+					Interleave((RegTensor<uint32_t> &)vreg_gg3, (RegTensor<uint32_t> &)vreg_gg4,
+						(RegTensor<uint32_t> &)vreg_gg3, (RegTensor<uint32_t> &)vreg_gg4);
+					Interleave((RegTensor<uint32_t> &)vreg_gg1, (RegTensor<uint32_t> &)vreg_gg2,
+						(RegTensor<uint32_t> &)vreg_gg1, (RegTensor<uint32_t> &)vreg_gg2);
+					DataCopy(gk_stage + i*key_dim, vreg_gg3, preg_all);
+					DataCopy(gk_stage + i*key_dim + half_channels, vreg_gg4, preg_all);
+					DataCopy(gk_stage + (i + chunk_half_rows)*key_dim, vreg_gg1, preg_all);
+					DataCopy(gk_stage + (i + chunk_half_rows)*key_dim + half_channels, vreg_gg2, preg_all);
+				}
 
 			}
 			// T=1:kRes 因子恒为 2^(γ−G)=2^0=1(γ≡G),行 0 直接写归一化 k
@@ -1359,7 +1380,7 @@ template <uint32_t id>
 				DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>((__ubuf__ T *)kres_ub, vreg_k0, 33, preg_all);
 			}
 		}
-		if ((output_qg || output_kg) && seq_len != 1) {
+		if (output_gk || ((output_qg || output_kg) && seq_len != 1)) {
 			const int64_t rowBase = tokens_per_group * (int64_t)loopId
 				+ tokens_per_prepare_pair * (int64_t)id + chunk_size * (int64_t)subid;
 			int64_t validRows = chunk_size;
@@ -1370,14 +1391,19 @@ template <uint32_t id>
 				}
 			}
 			if (validRows > 0) {
+				AscendC::LocalTensor<float> gkSrc(
+					AscendC::TPosition::VECCALC, addrUB[gk_scratch_index] * ub_addr_unit, validRows * key_dim);
 				AscendC::LocalTensor<T> qSrc(AscendC::TPosition::VECCALC, KdaAddrV(q_ub[id]), validRows * key_dim);
 				AscendC::LocalTensor<T> kSrc(AscendC::TPosition::VECCALC, KdaAddrV(k_ub[id]), validRows * key_dim);
 				AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(id);
 				AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(id);
-				if (output_qg) {
+				if (output_gk) {
+					AscendC::DataCopy(gk_gm[rowBase * key_dim], gkSrc, (uint32_t)validRows * key_dim);
+				}
+				if (output_qg && seq_len != 1) {
 					AscendC::DataCopy(qg_gm[rowBase * key_dim], qSrc, (uint32_t)validRows * key_dim);
 				}
-				if (output_kg) {
+				if (output_kg && seq_len != 1) {
 					AscendC::DataCopy(kg_gm[rowBase * key_dim], kSrc, (uint32_t)validRows * key_dim);
 				}
 				AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(id);

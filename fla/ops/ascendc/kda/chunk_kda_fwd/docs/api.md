@@ -87,8 +87,8 @@ outputs = chunk_kda_fwd(
 - 必须 `use_qk_l2norm_in_kernel=true`、`use_beta_sigmoid_in_kernel=true`、
   `allow_neg_eigval=false`、`use_exp2=true`；chunk32 的 epsilon 固定为 `1e-6`，Python、
   Stable 与 aclnn V2 对其它值一律拒绝（返回 `ACLNN_ERR_PARAM_INVALID`），不会静默丢弃。
-- `Aqk/Akk` 均为必选输出；`disable_recompute=true` 时额外导出 `qg_scaled/kg/v_new/h`，
-  `return_intermediate_states=true` 时额外导出 `h`。`gk/w/u` 和另外 5 个反向保存值仍不导出。
+- `Aqk/Akk` 均为必选输出；`disable_recompute=true` 时额外导出 `gk/qg_scaled/kg/v_new/h`，
+  `return_intermediate_states=true` 时额外导出 `h`。`w/u` 和另外 5 个反向保存值仍不导出。
 - `chunk_indices` 仅接受与 `cu_seqlens` 对应的 canonical sequence-major 顺序。
 - Python 的 `dt_bias=None` 会补成 FP32 零张量；aclnn chunk32 路径本身要求
   `aLogOptional/dtBiasOptional` 非空。Python 的 `state_v_first=true` 在调用前后转置，
@@ -106,7 +106,7 @@ outputs = chunk_kda_fwd(
 | --- | --- | --- | --- |
 | 0 | `attn_out` | 始终 | 固定 sequence-major（rank-4 为 BSND，rank-3 为 TND） |
 | 1 | `final_state` | `output_final_state=true` | `[N,H_v,K,V]`，`state_v_first=true` 时末两维交换 |
-| 2 | `gk` | chunk64 且 `use_gate_in_kernel=false` 或 `disable_recompute=true`；chunk32 返回 `None` | head-major |
+| 2 | `gk` | `use_gate_in_kernel=false` 或 `disable_recompute=true` | head-major |
 | 3 | `Aqk` | `chunk_size=32/64` | head-major |
 | 4 | `Akk` | `chunk_size=32/64`；chunk32 必传 | head-major |
 | 5–6 | `w` / `u` | chunk64 且 `disable_recompute=true`；chunk32 返回 `None` | head-major |
@@ -270,11 +270,12 @@ V2 chunk64 的形参尾部另有 5 个可选输出指针
 - `initialStateOptional/finalStateOut` 可独立为空；请求 state IO 时 L2 要求
   `stateVFirst=false`，shape 为 `[N,HV,128,128]`、dtype FP32。未请求 `finalStateOut` 时，
   host 传 `[1,1,1]` 占位，tiling 将其识别为“不写出”。
-- `qgOut/kgOut/vNewOut/hOut` 可独立为空，非空时导出对应结果；`gkOut/wOut/uOut`
+- `gkOut/qgOut/kgOut/vNewOut/hOut` 可独立为空，非空时导出对应结果；`wOut/uOut`
   以及 V2 的 5 个反向保存值指针必须全部为 `nullptr`，任一非空返回 `ACLNN_ERR_PARAM_INVALID`。
 - fused 直接写出 `Aqk/Akk`，dtype 为 BF16，dense 布局为 `[B,HV,T,32]`，packed varlen
   为 `[HV,T_total,32]`，输出必须连续。两个输出均为必选，空指针返回参数错误。
-- `qg_scaled/kg/v_new` 与 q 同为 BF16，dense 为 `[B,HV,T,D]`，packed varlen 为 `[HV,T_total,D]`，
+- `gk` 为 FP32，dense 为 `[B,HV,T,K]`，packed varlen 为 `[HV,T_total,K]`。
+  `qg_scaled/kg/v_new` 与 q 同为 BF16，dense 为 `[B,HV,T,D]`，packed varlen 为 `[HV,T_total,D]`，
   其中 qg/kg 的 `D=K`，v_new 的 `D=V`。`h` 与 q 同为 BF16，dense 为
   `[B,N_c,HV,K,V]`，packed varlen 为 `[N_c,HV,K,V]`，均要求连续。
 - `attnOut` 始终为 BF16 sequence-major（rank-4 BSND、rank-3 TND），包括 NTD 和 BNSD 输入。
