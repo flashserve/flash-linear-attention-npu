@@ -51,7 +51,9 @@ public:
 
     using DispatchPolicyTla = Gemm::MmadPingpongTlaPreload<ArchTag, true, false>;
     using L1TileShapeTla = Shape<_128, _128, _128>;
-    using L0TileShapeTla = L1TileShapeTla;
+    // Keep both L0A/B ping-pong slots at 32 KiB when their elements are FP32.
+    using L0TileShapeTla = std::conditional_t<std::is_same_v<INPUT_TYPE, float>,
+        Shape<_128, _128, _64>, L1TileShapeTla>;
 
     using WType = Gemm::GemmType<INPUT_TYPE, layout::RowMajor>;
     using HType = Gemm::GemmType<INPUT_TYPE, layout::RowMajor>;
@@ -381,6 +383,11 @@ public:
                             continue;
                         }
                         const GDNFwdHOffsets& vec1Offsets = vecBlockScheduler.GetCurTaskOffsets(stream);
+                        if constexpr (std::is_same_v<INPUT_TYPE, float>) {
+                            // Before V1 reloads the stream's shared V/H tile, close V2's GM store.
+                            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID3);
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID3);
+                        }
                         epilogueGDNFwdHVnew(
                             gmV[vec1Offsets.uvOffset], gmVUpdateWorkspace[vec1Offsets.vWorkOffset], 
                             gmG[vec1Offsets.gOffset], gmU[vec1Offsets.uvOffset], gmVWorkspace[vec1Offsets.vWorkOffset], 
@@ -401,6 +408,13 @@ public:
 
                         if (vecBlockScheduler.NeedProcessStage2(stream)) {
                             // step 4:  h[i+1] += h_work if i < num_chunks - 1 else None
+                            if constexpr (std::is_same_v<INPUT_TYPE, float>) {
+                                // V2 overwrites the tile last read by V1's v_new store.
+                                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID3);
+                                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID3);
+                                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
+                                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
+                            }
                             epilogueGDNFwdHUpdate(
                                 gmH[vec2Offsets.hDstOffset], gmFinalState[vec2Offsets.finalStateOffset],
                                 gmG[vec2Offsets.gOffset],

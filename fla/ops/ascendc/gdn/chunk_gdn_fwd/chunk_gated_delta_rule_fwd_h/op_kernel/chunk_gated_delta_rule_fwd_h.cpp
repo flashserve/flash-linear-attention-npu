@@ -105,7 +105,7 @@ __aicore__ inline void ChunkGatedDeltaRuleFwdHDispatchGate(
     }
 }
 
-template <typename TileShapes, int V_DIM>
+template <typename DataT, typename TileShapes, int V_DIM>
 __aicore__ inline void ChunkGatedDeltaRuleFwdHDispatch(GM_ADDR k, GM_ADDR w, GM_ADDR u, GM_ADDR g, GM_ADDR gk,
                                                        GM_ADDR inital_state, GM_ADDR cu_seqlens,
                                                        GM_ADDR chunk_indices, GM_ADDR h, GM_ADDR v_new,
@@ -116,12 +116,20 @@ __aicore__ inline void ChunkGatedDeltaRuleFwdHDispatch(GM_ADDR k, GM_ADDR w, GM_
     bool useGk = tilingData->useGk;
     bool useG = tilingData->useG;
     constexpr int64_t DTYPE_FP32 = 2;
-    if (tilingData->stateDataType == DTYPE_FP32) {
-        ChunkGatedDeltaRuleFwdHDispatchGate<DTYPE_K, float, TileShapes, false, V_DIM>(
+    if constexpr (std::is_same_v<DataT, float>) {
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+        if constexpr (V_DIM == 128) {
+            ChunkGatedDeltaRuleFwdHKernelPreloadImpl<float, float, float, float, TileShapes, false, true, false>(
+                k, w, u, g, gk, inital_state, cu_seqlens, chunk_indices, h, v_new,
+                final_state, tiling, user);
+        }
+#endif
+    } else if (tilingData->stateDataType == DTYPE_FP32) {
+        ChunkGatedDeltaRuleFwdHDispatchGate<DataT, float, TileShapes, false, V_DIM>(
             k, w, u, g, gk, inital_state, cu_seqlens, chunk_indices, h, v_new,
             final_state, tiling, user, tilingData->gDataType, useGk, useG);
     } else {
-        ChunkGatedDeltaRuleFwdHDispatchGate<DTYPE_K, DTYPE_K, TileShapes, false, V_DIM>(
+        ChunkGatedDeltaRuleFwdHDispatchGate<DataT, DataT, TileShapes, false, V_DIM>(
             k, w, u, g, gk, inital_state, cu_seqlens, chunk_indices, h, v_new,
             final_state, tiling, user, tilingData->gDataType, useGk, useG);
     }
@@ -138,11 +146,11 @@ extern "C" __global__ __aicore__ void chunk_gated_delta_rule_fwd_h(GM_ADDR k, GM
 
     if (TILING_KEY_IS(1)) {
         KERNEL_TASK_TYPE(1, KERNEL_TYPE_MIX_AIC_1_2);
-        GDN::ChunkGatedDeltaRuleFwdHDispatch<Catlass::Gemm::Kernel::GDNFwdHTileShapes128, 128>(
+        GDN::ChunkGatedDeltaRuleFwdHDispatch<DTYPE_K, Catlass::Gemm::Kernel::GDNFwdHTileShapes128, 128>(
             k, w, u, g, gk, inital_state, cu_seqlens, chunk_indices, h, v_new, final_state, tiling, user);
     } else if (TILING_KEY_IS(2)) {
         KERNEL_TASK_TYPE(2, KERNEL_TYPE_MIX_AIC_1_2);
-        GDN::ChunkGatedDeltaRuleFwdHDispatch<Catlass::Gemm::Kernel::GDNFwdHTileShapes256, 256>(
+        GDN::ChunkGatedDeltaRuleFwdHDispatch<DTYPE_K, Catlass::Gemm::Kernel::GDNFwdHTileShapes256, 256>(
             k, w, u, g, gk, inital_state, cu_seqlens, chunk_indices, h, v_new, final_state, tiling, user);
     }
 }

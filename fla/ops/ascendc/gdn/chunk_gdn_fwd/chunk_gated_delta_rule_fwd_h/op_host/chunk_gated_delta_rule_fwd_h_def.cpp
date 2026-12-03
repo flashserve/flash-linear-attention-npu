@@ -23,21 +23,21 @@ public:
         const std::initializer_list<ge::DataType> dataTypes = {
             ge::DT_BF16, ge::DT_FLOAT16, ge::DT_BF16, ge::DT_FLOAT16,
             ge::DT_BF16, ge::DT_FLOAT16, ge::DT_BF16, ge::DT_FLOAT16,
-            ge::DT_FLOAT16, ge::DT_FLOAT16};
+            ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_FLOAT};
         const std::initializer_list<ge::DataType> gateTypes = {
             ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT,
             ge::DT_BF16, ge::DT_FLOAT16, ge::DT_BF16, ge::DT_FLOAT16,
-            ge::DT_BF16, ge::DT_BF16};
+            ge::DT_BF16, ge::DT_BF16, ge::DT_FLOAT};
         const std::initializer_list<ge::DataType> stateTypes = {
             ge::DT_BF16, ge::DT_FLOAT16, ge::DT_FLOAT, ge::DT_FLOAT,
             ge::DT_BF16, ge::DT_FLOAT16, ge::DT_FLOAT, ge::DT_FLOAT,
-            ge::DT_FLOAT16, ge::DT_FLOAT};
+            ge::DT_FLOAT16, ge::DT_FLOAT, ge::DT_FLOAT};
         const std::initializer_list<ge::DataType> indexTypes = {
             ge::DT_INT64, ge::DT_INT64, ge::DT_INT64, ge::DT_INT64, ge::DT_INT64,
-            ge::DT_INT64, ge::DT_INT64, ge::DT_INT64, ge::DT_INT64, ge::DT_INT64};
+            ge::DT_INT64, ge::DT_INT64, ge::DT_INT64, ge::DT_INT64, ge::DT_INT64, ge::DT_INT64};
         const std::initializer_list<ge::Format> formats = {
             ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
-            ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND};
+            ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND};
 
         this->Input("k")
             .ParamType(REQUIRED)
@@ -113,9 +113,10 @@ public:
             .ExtendCfgInfo("coreType.value", "AiCore")
             .ExtendCfgInfo("jitCompile.flag", "static_false,dynamic_false");
 
+        this->AICore().AddConfig("ascend950", aicore_config);
+        aicore_config.PrecisionReduceFlag(false);
         this->AICore().AddConfig("ascend910b", aicore_config);
         this->AICore().AddConfig("ascend910_93", aicore_config);
-        this->AICore().AddConfig("ascend950", aicore_config);
 
     }
 };

@@ -127,6 +127,21 @@ public:
         // g [B, H, T]
         // 在外部offset的基础上进一步offset
         // 当前asset kdim == vHeadDim
+        if constexpr (std::is_same_v<VElementOutput, float>) {
+            if (mActualThisSubBlock == 0) {
+                // A one-token chunk still needs both AIVs to advance the Cube and slot handshakes.
+                const uint32_t event = EVENT_ID0 + (isPing ? 0 : pongBaseEvent);
+                Arch::CrossCoreWaitFlag(cube1Done);
+                if (storeFinalState && isInitialState) {
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(event);
+                } else {
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(event);
+                }
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(event);
+                Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vec1Done);
+                return;
+            }
+        }
         int64_t offsetK = mOffset * nvActual + nOffset;
         int64_t offsetD = 0; // 因为要用最后一个数减去之前所有，所以全部读入
 
@@ -172,7 +187,11 @@ public:
         AscendC::DataCopy(uUbTensor, uInputThisSubBlock, mActualThisSubBlock * nvActual); // mte2 u
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1 + pingpongFlag); // set u
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1 + pingpongFlag); // wait u
-        AscendC::Cast(calcUbTensor, uUbTensor, AscendC::RoundMode::CAST_NONE, mActualThisSubBlock * nvActual); // cast u
+        if constexpr (std::is_same_v<UElementInput, float>) {
+            AscendC::DataCopy(calcUbTensor, uUbTensor, mActualThisSubBlock * nvActual);
+        } else {
+            AscendC::Cast(calcUbTensor, uUbTensor, AscendC::RoundMode::CAST_NONE, mActualThisSubBlock * nvActual); // cast u
+        }
 
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3 + pingpongFlag); // wait last g
         if constexpr(std::is_same<GElementInput, float>::value) {
@@ -228,7 +247,11 @@ public:
             AscendC::Mul(calcUbTensor[gbrcEffStart*nvActual], wsUbTensor, calcUbTensor[gbrcEffStart*nvActual], mActualThisSubBlock * nvActual);
             AscendC::PipeBarrier<PIPE_V>();
         
-            AscendC::Cast(vNewDecayUbTensor, calcUbTensor[gbrcEffStart*nvActual], AscendC::RoundMode::CAST_RINT, mActualThisSubBlock * nvActual);
+            if constexpr (std::is_same_v<VElementOutput, float>) {
+                AscendC::DataCopy(vNewDecayUbTensor, calcUbTensor[gbrcEffStart*nvActual], mActualThisSubBlock * nvActual);
+            } else {
+                AscendC::Cast(vNewDecayUbTensor, calcUbTensor[gbrcEffStart*nvActual], AscendC::RoundMode::CAST_RINT, mActualThisSubBlock * nvActual);
+            }
             AscendC::PipeBarrier<PIPE_V>();
         } else {
             uint32_t rowsA = 64 - gbrcEffStart;
@@ -239,7 +262,11 @@ public:
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Mul(calcUbTensor[gbrcEffStart*nvActual], wsUbTensor, calcUbTensor[gbrcEffStart*nvActual], rowsA * nvActual);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Cast(vNewDecayUbTensor, calcUbTensor[gbrcEffStart*nvActual], AscendC::RoundMode::CAST_RINT, rowsA * nvActual);
+            if constexpr (std::is_same_v<VElementOutput, float>) {
+                AscendC::DataCopy(vNewDecayUbTensor, calcUbTensor[gbrcEffStart*nvActual], rowsA * nvActual);
+            } else {
+                AscendC::Cast(vNewDecayUbTensor, calcUbTensor[gbrcEffStart*nvActual], AscendC::RoundMode::CAST_RINT, rowsA * nvActual);
+            }
             AscendC::PipeBarrier<PIPE_V>();
 
             uint32_t rowsBPad = (rowsB + 7) / 8 * 8;
@@ -250,7 +277,11 @@ public:
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3 + pingpongFlag);
             AscendC::Mul(calcUbTensor, wsUbTensor[rowsA*nvActual], calcUbTensor, rowsB * nvActual);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Cast(vNewDecayUbTensor[rowsA*nvActual], calcUbTensor, AscendC::RoundMode::CAST_RINT, rowsB * nvActual);
+            if constexpr (std::is_same_v<VElementOutput, float>) {
+                AscendC::DataCopy(vNewDecayUbTensor[rowsA*nvActual], calcUbTensor, rowsB * nvActual);
+            } else {
+                AscendC::Cast(vNewDecayUbTensor[rowsA*nvActual], calcUbTensor, AscendC::RoundMode::CAST_RINT, rowsB * nvActual);
+            }
             AscendC::PipeBarrier<PIPE_V>();
         }
         
@@ -263,7 +294,11 @@ public:
 
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1 + pingpongFlag);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1 + pingpongFlag);
-        AscendC::Cast(vNewOutputUbTensor, wsUbTensor, AscendC::RoundMode::CAST_RINT, mActualThisSubBlock * nvActual);
+        if constexpr (std::is_same_v<VElementOutput, float>) {
+            AscendC::DataCopy(vNewOutputUbTensor, wsUbTensor, mActualThisSubBlock * nvActual);
+        } else {
+            AscendC::Cast(vNewOutputUbTensor, wsUbTensor, AscendC::RoundMode::CAST_RINT, mActualThisSubBlock * nvActual);
+        }
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID1 + pingpongFlag);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0 + pingpongFlag);
