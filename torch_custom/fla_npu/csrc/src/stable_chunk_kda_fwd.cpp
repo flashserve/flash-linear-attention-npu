@@ -66,7 +66,8 @@ constexpr const char* kSchema_chunk_kda_fwd =
     "bool allow_neg_eigval, bool use_exp2, bool output_final_state, "
     "bool disable_recompute, bool return_intermediate_states, "
     "Tensor? q_hat_out, Tensor? k_hat_out, Tensor? q_rstd_out, "
-    "Tensor? k_rstd_out, Tensor? beta_eff_out, int stream) "
+    "Tensor? k_rstd_out, Tensor? beta_eff_out, Tensor? checkpoint_offsets, "
+    "Tensor? checkpoint_state_out, int stream) "
     "-> (Tensor, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, "
     "Tensor?, Tensor?, Tensor?)";
 
@@ -87,12 +88,14 @@ run_npu_chunk_kda_fwd(
     bool return_intermediate_states,
     std::optional<Tensor> q_hat_out, std::optional<Tensor> k_hat_out,
     std::optional<Tensor> q_rstd_out, std::optional<Tensor> k_rstd_out,
-    std::optional<Tensor> beta_eff_out, int64_t stream) {
-  // 反向 L2 norm 保存值出口：调用方给了才导出，不给就是空槽（nullptr），
-  // 因此"不传这五个输出"与改动前的 11 项返回逐位一致。
+    std::optional<Tensor> beta_eff_out,
+    std::optional<Tensor> checkpoint_offsets,
+    std::optional<Tensor> checkpoint_state_out, int64_t stream) {
   const bool wants_saved =
       q_hat_out.has_value() || k_hat_out.has_value() || q_rstd_out.has_value() ||
       k_rstd_out.has_value() || beta_eff_out.has_value();
+  const bool wants_checkpoint =
+      checkpoint_offsets.has_value() || checkpoint_state_out.has_value();
   namespace layout_math = fla_npu_stable::stable::layout_math;
   const TensorMeta q_meta = meta_of(q);
   const TensorMeta v_meta = meta_of(v);
@@ -192,13 +195,81 @@ run_npu_chunk_kda_fwd(
   const char* soc = soc_name ? soc_name() : nullptr;
   const bool arch960 = soc && std::strstr(soc, "Ascend960");
   const bool use_v2 = v2_scenario &&
-                      (switches_requested || arch960 ||
+                      (switches_requested || wants_checkpoint || arch960 ||
                        work_items >= kChunkKdaFwdV2MinWorkItems);
 
   if (chunk_size == 32 && wants_saved) {
     throw std::runtime_error(
         "npu_chunk_kda_fwd: chunk_size=32 (fused kernel) does not export "
         "backward saved values (q_hat/k_hat/q_rstd/k_rstd/beta_eff).");
+  }
+  if (chunk_size == 32 && wants_checkpoint) {
+    throw std::runtime_error(
+        "npu_chunk_kda_fwd: chunk_size=32 (fused kernel) does not export "
+        "sparse interior checkpoint states (checkpoint_offsets/checkpoint_state_out).");
+  }
+
+  if (wants_checkpoint) {
+    if (checkpoint_offsets.has_value() != checkpoint_state_out.has_value()) {
+      throw std::runtime_error(
+          "npu_chunk_kda_fwd: checkpoint_offsets and checkpoint_state_out must "
+          "either both be provided or both be None.");
+    }
+    if (!use_v2) {
+      throw std::runtime_error(
+          "npu_chunk_kda_fwd: sparse interior checkpoint export requires the "
+          "three-stage path (bfloat16 q/k/v, K=V=128, chunk_size=64).");
+    }
+  }
+
+  if (use_v2 && wants_checkpoint) {
+    const std::vector<int64_t> ckpt_offsets = int_values(checkpoint_offsets);
+    if (ckpt_offsets.empty()) {
+      throw std::runtime_error(
+          "npu_chunk_kda_fwd: checkpoint_offsets must be non-empty when "
+          "checkpoint export is enabled.");
+    }
+    FLA_STABLE_EXEC(
+        "aclnnChunkKdaFwdV3", q_meta, stream, tensor(q_meta),
+        tensor(meta_of(k)), tensor(v_meta), tensor(meta_of(g)),
+        tensor(meta_of(beta)), optional_tensor(A_log), optional_tensor(dt_bias),
+        optional_tensor(initial_state), int_array(cu), int_array(ci),
+        cstr(kChunkKdaFwdLayoutNames, layout),
+        scalar(static_cast<double>(scale)),
+        scalar(static_cast<int64_t>(chunk_size)),
+        scalar(static_cast<bool>(safe_gate)),
+        scalar(static_cast<double>(lower_bound)),
+        scalar(static_cast<bool>(use_gate_in_kernel)),
+        scalar(static_cast<bool>(state_v_first)),
+        scalar(static_cast<double>(epsilon)),
+        scalar(static_cast<bool>(use_qk_l2norm_in_kernel)),
+        scalar(static_cast<bool>(use_beta_sigmoid_in_kernel)),
+        scalar(static_cast<bool>(allow_neg_eigval)),
+        scalar(static_cast<bool>(use_exp2)),
+        out_tensor(meta_of(out_attn)),
+        out_tensor(out_final_state.has_value() ? meta_of(*out_final_state)
+                                               : TensorMeta()),
+        out_tensor(out_gk.has_value() ? meta_of(*out_gk) : TensorMeta()),
+        out_tensor(out_aqk.has_value() ? meta_of(*out_aqk) : TensorMeta()),
+        out_tensor(out_akk.has_value() ? meta_of(*out_akk) : TensorMeta()),
+        out_tensor(out_w.has_value() ? meta_of(*out_w) : TensorMeta()),
+        out_tensor(out_u.has_value() ? meta_of(*out_u) : TensorMeta()),
+        out_tensor(out_qg.has_value() ? meta_of(*out_qg) : TensorMeta()),
+        out_tensor(out_kg.has_value() ? meta_of(*out_kg) : TensorMeta()),
+        out_tensor(out_v_new.has_value() ? meta_of(*out_v_new) : TensorMeta()),
+        out_tensor(out_h.has_value() ? meta_of(*out_h) : TensorMeta()),
+        out_tensor(q_hat_out.has_value() ? meta_of(*q_hat_out) : TensorMeta()),
+        out_tensor(k_hat_out.has_value() ? meta_of(*k_hat_out) : TensorMeta()),
+        out_tensor(q_rstd_out.has_value() ? meta_of(*q_rstd_out) : TensorMeta()),
+        out_tensor(k_rstd_out.has_value() ? meta_of(*k_rstd_out) : TensorMeta()),
+        out_tensor(beta_eff_out.has_value() ? meta_of(*beta_eff_out)
+                                            : TensorMeta()),
+        int_array(ckpt_offsets),
+        out_tensor(checkpoint_state_out.has_value()
+                       ? meta_of(*checkpoint_state_out)
+                       : TensorMeta()));
+    return std::make_tuple(out_attn, out_final_state, out_gk, out_aqk, out_akk,
+                           out_w, out_u, out_qg, out_kg, out_v_new, out_h);
   }
 
   if (use_v2) {
@@ -241,6 +312,12 @@ run_npu_chunk_kda_fwd(
         "npu_chunk_kda_fwd: q_hat/k_hat/q_rstd/k_rstd/beta_eff are only "
         "exported by the three-stage entry (bfloat16, K=V=128, "
         "chunk_size=64); do not pass these outputs in the current scenario.");
+  }
+  if (wants_checkpoint) {
+    throw std::runtime_error(
+        "npu_chunk_kda_fwd: checkpoint_offsets/checkpoint_state_out are only "
+        "exported by the three-stage entry (bfloat16, K=V=128, "
+        "chunk_size=64, strictly increasing cu_seqlens).");
   }
 
   FLA_STABLE_EXEC(

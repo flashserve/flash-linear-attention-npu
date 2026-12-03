@@ -946,6 +946,23 @@ private:
             }
             AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(
                 FwdHAivLocalFlag(FWD_H_H_READY_FLAG, head.localSlot));
+            if (unit.sequence.checkpointChunk == static_cast<int64_t>(chunk.chunk + 1)) {
+                const uint64_t ckptOffset = FwdHStateOffset<STATE_V_FIRST>(
+                    args_.tiling, unit.sequence.sequence, head.hv, 0, 0);
+                if constexpr (CompilePolicy::STATE_FP32) {
+                    AscendC::GlobalTensor<float> ckptState;
+                    ckptState.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(args_.checkpointState));
+                    AscendC::DataCopy(ckptState[ckptOffset], StateFp32(stateSlot), FWD_H_K * FWD_H_V);
+                } else {
+                    AscendC::GlobalTensor<bfloat16_t> ckptState;
+                    ckptState.SetGlobalBuffer(
+                        reinterpret_cast<__gm__ bfloat16_t *>(args_.checkpointState));
+                    AscendC::DataCopy(ckptState[ckptOffset], StateBf16Slot(slot), FWD_H_K * FWD_H_V);
+                }
+                // Guard resident UB state against overwrite by the next chunk's Stage3 VF
+                // until this sparse checkpoint DataCopy has drained from UB.
+                WaitStateWritebackBeforeVectorReuse(slot);
+            }
         } else {
             if (args_.tiling.storeFinalState != 0) {
                 if constexpr (CompilePolicy::STATE_FP32) {

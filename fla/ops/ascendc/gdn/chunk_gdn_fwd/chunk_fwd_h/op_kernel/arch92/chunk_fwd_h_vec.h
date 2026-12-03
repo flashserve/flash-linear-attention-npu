@@ -746,6 +746,20 @@ private:
             const uint64_t offset = FwdHHOffset(args_.tiling, unit.sequence, head.hv, next.globalChunk);
             AscendC::DataCopy(h[offset], hLocal, FWD_H_K * FWD_H_V);
             AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(FwdHArch92::H_FLAG + slot);
+            if (unit.sequence.checkpointChunk == static_cast<int64_t>(chunk.chunk + 1)) {
+                const uint64_t ckptOffset = FwdHStateOffset<STATE_V_FIRST>(
+                    args_.tiling, unit.sequence.sequence, head.hv, 0, 0);
+                if constexpr (CompilePolicy::STATE_FP32) {
+                    AscendC::GlobalTensor<float> ckptState;
+                    ckptState.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(args_.checkpointState));
+                    AscendC::DataCopy(ckptState[ckptOffset], StateFp32(slot), FWD_H_K * FWD_H_V);
+                } else {
+                    AscendC::GlobalTensor<bfloat16_t> ckptState;
+                    ckptState.SetGlobalBuffer(
+                        reinterpret_cast<__gm__ bfloat16_t *>(args_.checkpointState));
+                    AscendC::DataCopy(ckptState[ckptOffset], StateBf16Slot(slot), FWD_H_K * FWD_H_V);
+                }
+            }
         } else {
             const uint64_t offset = FwdHStateOffset<STATE_V_FIRST>(
                 args_.tiling, unit.sequence.sequence, head.hv, 0, 0);

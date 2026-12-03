@@ -8,6 +8,7 @@
 #include "aclnn_chunk_kda_fwd.h"
 #include "chunk_kda_fwd.h"
 #include "aclnn_chunk_kda_fwd_v2.h"
+#include "aclnn_chunk_kda_fwd_v3.h"
 #include "chunk_kda_fwd_v2.h"
 #include "../../../chunk_kda_fwd_fused/op_host/op_api/chunk_kda_fwd_fused.h"
 
@@ -99,6 +100,8 @@ struct ChunkKdaFwdParams {
     const aclTensor *qRstdOut = nullptr;
     const aclTensor *kRstdOut = nullptr;
     const aclTensor *betaEffOut = nullptr;
+    const aclIntArray *checkpointOffsetsOptional = nullptr;
+    const aclTensor *checkpointStateOut = nullptr;
 };
 
 struct KdaShapeInfo {
@@ -594,6 +597,53 @@ aclnnStatus CheckOutputShapes(const ChunkKdaFwdParams &params, const KdaShapeInf
         return ACLNN_ERR_PARAM_INVALID;
     }
     }
+    if ((params.checkpointOffsetsOptional != nullptr) != (params.checkpointStateOut != nullptr)) {
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
+            OP_NAME, "checkpointOffsetsOptional,checkpointStateOut",
+            std::string("checkpointOffsetsOptional=") +
+                (params.checkpointOffsetsOptional != nullptr ? "present" : "absent") +
+                ",checkpointStateOut=" +
+                (params.checkpointStateOut != nullptr ? "present" : "absent"),
+            "checkpointOffsetsOptional and checkpointStateOut must both be provided or both be nullptr");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (params.checkpointStateOut != nullptr) {
+        if (!(CheckStateShape(params.checkpointStateOut, "checkpointStateOut", info,
+                              params.stateVFirst) == ACLNN_SUCCESS)) {
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+        if (!(params.checkpointStateOut->GetDataType() == DataType::DT_FLOAT)) {
+            OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
+                OP_NAME, "checkpointStateOut",
+                ge::TypeUtils::DataTypeToSerialString(params.checkpointStateOut->GetDataType()),
+                "checkpointStateOut must be float32");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+        if (params.checkpointOffsetsOptional->Size() != static_cast<size_t>(info.seqNum)) {
+            OP_LOGE_FOR_INVALID_LISTSIZE(
+                OP_NAME, "checkpointOffsetsOptional",
+                std::to_string(params.checkpointOffsetsOptional->Size()),
+                std::to_string(info.seqNum));
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+        for (int64_t seq = 0; seq < info.seqNum; ++seq) {
+            const int64_t seqLen = params.cuSeqlensOptional == nullptr
+                                       ? info.seqlen
+                                       : ((*params.cuSeqlensOptional)[seq + 1] -
+                                          (*params.cuSeqlensOptional)[seq]);
+            const int64_t offset = (*params.checkpointOffsetsOptional)[seq];
+            if (offset == 0) {
+                continue;
+            }
+            if (!(offset > 0 && offset < seqLen && (offset % params.chunkSize) == 0)) {
+                OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
+                    OP_NAME, "checkpointOffsetsOptional[seq],seqLen",
+                    std::to_string(offset) + "," + std::to_string(seqLen),
+                    "each non-zero checkpoint offset must be a multiple of chunkSize strictly inside (0, seqLen)");
+                return ACLNN_ERR_PARAM_INVALID;
+            }
+        }
+    }
     return ACLNN_SUCCESS;
 }
 
@@ -787,7 +837,8 @@ bool AllOutputsContiguous(const ChunkKdaFwdParams &params)
     const aclTensor *outputs[] = {
         params.attnOut,     params.finalStateOut, params.gkOut, params.aqkOut,
         params.akkOut,      params.wOut,          params.uOut,  params.qgOut,
-        params.kgOut,       params.vNewOut,       params.hOut};
+        params.kgOut,       params.vNewOut,       params.hOut,
+        params.checkpointStateOut};
     for (const aclTensor *output : outputs) {
         if (output != nullptr && !IsContiguous(output)) {
             return false;
@@ -875,6 +926,8 @@ l0op::KdaFwdV2Args MakeKdaFwdV2Args(const ChunkKdaFwdParams &params,
     args.qRstdOut = params.qRstdOut;
     args.kRstdOut = params.kRstdOut;
     args.betaEffOut = params.betaEffOut;
+    args.checkpointOffsets = params.checkpointOffsetsOptional;
+    args.checkpointStateOut = params.checkpointStateOut;
     return args;
 }
 
@@ -1253,6 +1306,90 @@ aclnnStatus aclnnChunkKdaFwd(void *workspace, uint64_t workspaceSize,
     return ACLNN_SUCCESS;
 }
 
+static aclnnStatus RunChunkKdaFwdV2OrV3GetWorkspaceSize(
+    ChunkKdaFwdParams &params,
+    uint64_t *workspaceSize,
+    aclOpExecutor **executor)
+{
+    auto uniqueExecutor = CREATE_EXECUTOR();
+    if (uniqueExecutor.get() == nullptr) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "executor",
+            "executor is nullptr");
+        return ACLNN_ERR_INNER_CREATE_EXECUTOR;
+    }
+    auto executorPtr = uniqueExecutor.get();
+    if (params.chunkSize == 32) {
+        const aclTensor *savedOutputs[] = {params.qHatOut, params.kHatOut, params.qRstdOut,
+            params.kRstdOut, params.betaEffOut};
+        const char *savedNames[] = {"qHatOut", "kHatOut", "qRstdOut", "kRstdOut", "betaEffOut"};
+        for (size_t i = 0; i < 5; ++i) {
+            if (savedOutputs[i] != nullptr) {
+                OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", savedNames[i], "provided", "chunkSize=32 does not export backward saved values");
+                return ACLNN_ERR_PARAM_INVALID;
+            }
+        }
+        if (params.checkpointOffsetsOptional != nullptr || params.checkpointStateOut != nullptr) {
+            OP_LOGE_FOR_INVALID_VALUE(
+                "aclnnChunkKdaFwd", "checkpointOffsetsOptional,checkpointStateOut", "provided",
+                "chunkSize=32 does not export sparse interior checkpoint states");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+        if (!params.useQkL2normInKernel) {
+            OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", "useQkL2normInKernel", "false", "true for chunkSize=32");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+        if (!params.useBetaSigmoidInKernel) {
+            OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", "useBetaSigmoidInKernel", "false", "true for chunkSize=32");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+        if (params.allowNegEigval) {
+            OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", "allowNegEigval", "true", "false for chunkSize=32");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+        if (!params.useExp2) {
+            OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", "useExp2", "false", "true for chunkSize=32");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+        aclnnStatus fusedRet = RunChunkKdaFwd32Fused(params, executorPtr);
+        if (!(fusedRet == ACLNN_SUCCESS)) {
+            return fusedRet;
+        }
+        *workspaceSize = uniqueExecutor->GetWorkspaceSize();
+        uniqueExecutor.ReleaseTo(executor);
+        return ACLNN_SUCCESS;
+    }
+    KdaFwdLayout parsedLayout = KdaFwdLayout::BSND;
+    KdaShapeInfo info;
+    {
+        const aclnnStatus checkStatus = CheckParams(params, parsedLayout, info);
+        if (checkStatus != ACLNN_SUCCESS) {
+            return checkStatus;
+        }
+    };
+    const aclnnStatus contigInputs = ContiguousInputs(params, executorPtr);
+    if (contigInputs != ACLNN_SUCCESS) {
+        return contigInputs;
+    }
+
+    if (!CanUseKdaFwdV2Path(params, info)) {
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
+            OP_NAME, "q,k,v,chunkSize", "combination unsupported",
+            "ChunkKdaFwdV2/V3 only supports the three-stage path: BF16 q/k/v, K=V=128, "
+            "chunkSize=64, contiguous public outputs, and strictly increasing cu_seqlens");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    const aclnnStatus kdaFwdV2Status =
+        l0op::KdaFwdV2(MakeKdaFwdV2Args(params, info), executorPtr);
+    if (!(kdaFwdV2Status == ACLNN_SUCCESS)) {
+        return kdaFwdV2Status;
+    }
+
+    *workspaceSize = uniqueExecutor->GetWorkspaceSize();
+    uniqueExecutor.ReleaseTo(executor);
+    return ACLNN_SUCCESS;
+}
+
 aclnnStatus aclnnChunkKdaFwdV2GetWorkspaceSize(
     const aclTensor *q,
     const aclTensor *k,
@@ -1317,7 +1454,7 @@ aclnnStatus aclnnChunkKdaFwdV2GetWorkspaceSize(
         safeGate, lowerBound, useGateInKernel, stateVFirst, epsilon, useQkL2normInKernel,
         useBetaSigmoidInKernel, allowNegEigval, useExp2, attnOut, finalStateOut, gkOut,
         aqkOut, akkOut, wOut, uOut, qgOut, kgOut, vNewOut, hOut,
-        qHatOut, kHatOut, qRstdOut, kRstdOut, betaEffOut};
+        qHatOut, kHatOut, qRstdOut, kRstdOut, betaEffOut, nullptr, nullptr};
     L2_DFX_PHASE_1(
         aclnnChunkKdaFwdV2,
         DFX_IN(q, k, v, g, beta, aLogOptional, dtBiasOptional, initialStateOptional,
@@ -1327,88 +1464,108 @@ aclnnStatus aclnnChunkKdaFwdV2GetWorkspaceSize(
         DFX_OUT(attnOut, finalStateOut, gkOut, aqkOut, akkOut, wOut, uOut,
                 qgOut, kgOut, vNewOut, hOut, qHatOut, kHatOut, qRstdOut,
                 kRstdOut, betaEffOut));
-
-    auto uniqueExecutor = CREATE_EXECUTOR();
-    if (uniqueExecutor.get() == nullptr) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            OP_NAME, "executor",
-            "executor is nullptr");
-        return ACLNN_ERR_INNER_CREATE_EXECUTOR;
-    }
-    auto executorPtr = uniqueExecutor.get();
-    if (params.chunkSize == 32) {
-        // chunk32 不导出反向保存值；与固定 kernel 语义（核内 L2norm/sigmoid、exp2）
-        // 矛盾的开关直接拒绝，不静默误算。
-        const aclTensor *savedOutputs[] = {params.qHatOut, params.kHatOut, params.qRstdOut,
-            params.kRstdOut, params.betaEffOut};
-        const char *savedNames[] = {"qHatOut", "kHatOut", "qRstdOut", "kRstdOut", "betaEffOut"};
-        for (size_t i = 0; i < 5; ++i) {
-            if (savedOutputs[i] != nullptr) {
-                OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", savedNames[i], "provided", "chunkSize=32 does not export backward saved values");
-                return ACLNN_ERR_PARAM_INVALID;
-            }
-        }
-        if (!params.useQkL2normInKernel) {
-            OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", "useQkL2normInKernel", "false", "true for chunkSize=32");
-            return ACLNN_ERR_PARAM_INVALID;
-        }
-        if (!params.useBetaSigmoidInKernel) {
-            OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", "useBetaSigmoidInKernel", "false", "true for chunkSize=32");
-            return ACLNN_ERR_PARAM_INVALID;
-        }
-        if (params.allowNegEigval) {
-            OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", "allowNegEigval", "true", "false for chunkSize=32");
-            return ACLNN_ERR_PARAM_INVALID;
-        }
-        if (!params.useExp2) {
-            OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", "useExp2", "false", "true for chunkSize=32");
-            return ACLNN_ERR_PARAM_INVALID;
-        }
-        aclnnStatus fusedRet = RunChunkKdaFwd32Fused(params, executorPtr);
-        if (!(fusedRet == ACLNN_SUCCESS)) {
-        return fusedRet;
-    }
-        *workspaceSize = uniqueExecutor->GetWorkspaceSize();
-        uniqueExecutor.ReleaseTo(executor);
-        return ACLNN_SUCCESS;
-    }
-    KdaFwdLayout parsedLayout = KdaFwdLayout::BSND;
-    KdaShapeInfo info;
-    {
-        const aclnnStatus checkStatus = CheckParams(params, parsedLayout, info);
-        if (checkStatus != ACLNN_SUCCESS) {
-            return checkStatus;
-        }
-    };
-    const aclnnStatus contigInputs = ContiguousInputs(params, executorPtr);
-    if (contigInputs != ACLNN_SUCCESS) {
-        return contigInputs;
-    }
-
-    // V2 只实现三个独立算子的组合路径；场景不满足时由 Python 入口回落到
-    // aclnnChunkKdaFwd，因此这里直接返回参数错误并说明要求。
-    if (!CanUseKdaFwdV2Path(params, info)) {
-        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-            OP_NAME, "q,k,v,chunkSize", "combination unsupported",
-            "ChunkKdaFwdV2 只支持三算子组合场景：q/k/v 为 BF16、K=V=128、chunkSize=64、"
-            "公开输出连续且 cu_seqlens 严格递增，请改用 aclnnChunkKdaFwd");
-        return ACLNN_ERR_PARAM_INVALID;
-    }
-    const aclnnStatus kdaFwdV2Status =
-        l0op::KdaFwdV2(MakeKdaFwdV2Args(params, info), executorPtr);
-    if (!(kdaFwdV2Status == ACLNN_SUCCESS)) {
-        return kdaFwdV2Status;
-    }
-
-    *workspaceSize = uniqueExecutor->GetWorkspaceSize();
-    uniqueExecutor.ReleaseTo(executor);
-    return ACLNN_SUCCESS;
+    return RunChunkKdaFwdV2OrV3GetWorkspaceSize(params, workspaceSize, executor);
 }
 
 aclnnStatus aclnnChunkKdaFwdV2(void *workspace, uint64_t workspaceSize,
                                aclOpExecutor *executor, aclrtStream stream)
 {
     L2_DFX_PHASE_2(aclnnChunkKdaFwdV2);
+    const aclnnStatus runRet = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
+    if (runRet != ACLNN_SUCCESS) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "executor",
+            "executor execution failed");
+        return runRet;
+    }
+    return ACLNN_SUCCESS;
+}
+
+aclnnStatus aclnnChunkKdaFwdV3GetWorkspaceSize(
+    const aclTensor *q,
+    const aclTensor *k,
+    const aclTensor *v,
+    const aclTensor *g,
+    const aclTensor *beta,
+    const aclTensor *aLogOptional,
+    const aclTensor *dtBiasOptional,
+    const aclTensor *initialStateOptional,
+    const aclIntArray *cuSeqlensOptional,
+    const aclIntArray *chunkIndicesOptional,
+    const char *layout,
+    double scale,
+    int64_t chunkSize,
+    bool safeGate,
+    double lowerBound,
+    bool useGateInKernel,
+    bool stateVFirst,
+    double epsilon,
+    bool useQkL2normInKernel,
+    bool useBetaSigmoidInKernel,
+    bool allowNegEigval,
+    bool useExp2,
+    const aclTensor *attnOut,
+    const aclTensor *finalStateOut,
+    const aclTensor *gkOut,
+    const aclTensor *aqkOut,
+    const aclTensor *akkOut,
+    const aclTensor *wOut,
+    const aclTensor *uOut,
+    const aclTensor *qgOut,
+    const aclTensor *kgOut,
+    const aclTensor *vNewOut,
+    const aclTensor *hOut,
+    const aclTensor *qHatOut,
+    const aclTensor *kHatOut,
+    const aclTensor *qRstdOut,
+    const aclTensor *kRstdOut,
+    const aclTensor *betaEffOut,
+    const aclIntArray *checkpointOffsetsOptional,
+    const aclTensor *checkpointStateOut,
+    uint64_t *workspaceSize,
+    aclOpExecutor **executor)
+{
+    const aclTensor *requiredInputs[] = {q, k, v, g, beta};
+    const char *requiredInputNames[] = {"q", "k", "v", "g", "beta"};
+    for (size_t i = 0; i < sizeof(requiredInputs) / sizeof(requiredInputs[0]); ++i) {
+        if (requiredInputs[i] == nullptr) {
+            OP_LOGE_WITH_INVALID_INPUT(OP_NAME, requiredInputNames[i]);
+            return ACLNN_ERR_PARAM_NULLPTR;
+        }
+    }
+    if (workspaceSize == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "workspaceSize");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (executor == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "executor");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    ChunkKdaFwdParams params{
+        q, k, v, g, beta, aLogOptional, dtBiasOptional, initialStateOptional,
+        cuSeqlensOptional, chunkIndicesOptional, layout, scale, chunkSize,
+        safeGate, lowerBound, useGateInKernel, stateVFirst, epsilon, useQkL2normInKernel,
+        useBetaSigmoidInKernel, allowNegEigval, useExp2, attnOut, finalStateOut, gkOut,
+        aqkOut, akkOut, wOut, uOut, qgOut, kgOut, vNewOut, hOut,
+        qHatOut, kHatOut, qRstdOut, kRstdOut, betaEffOut,
+        checkpointOffsetsOptional, checkpointStateOut};
+    L2_DFX_PHASE_1(
+        aclnnChunkKdaFwdV3,
+        DFX_IN(q, k, v, g, beta, aLogOptional, dtBiasOptional, initialStateOptional,
+               cuSeqlensOptional, chunkIndicesOptional, layout, scale, chunkSize,
+               safeGate, lowerBound, useGateInKernel, stateVFirst, epsilon,
+               useQkL2normInKernel, useBetaSigmoidInKernel, allowNegEigval, useExp2,
+               checkpointOffsetsOptional),
+        DFX_OUT(attnOut, finalStateOut, gkOut, aqkOut, akkOut, wOut, uOut,
+                qgOut, kgOut, vNewOut, hOut, qHatOut, kHatOut, qRstdOut,
+                kRstdOut, betaEffOut, checkpointStateOut));
+    return RunChunkKdaFwdV2OrV3GetWorkspaceSize(params, workspaceSize, executor);
+}
+
+aclnnStatus aclnnChunkKdaFwdV3(void *workspace, uint64_t workspaceSize,
+                               aclOpExecutor *executor, aclrtStream stream)
+{
+    L2_DFX_PHASE_2(aclnnChunkKdaFwdV3);
     const aclnnStatus runRet = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
     if (runRet != ACLNN_SUCCESS) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(

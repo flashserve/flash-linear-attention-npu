@@ -1321,20 +1321,76 @@ def _canonical_chunk_indices(cu_seqlens, chunk_size):
     return indices
 
 
+def _normalize_checkpoint_offsets(op_name, checkpoint_offsets, checkpoint_state_out):
+    """Validate pairing, integer 1D tensor/sequence dtype, and non-emptiness."""
+    if checkpoint_offsets is None and checkpoint_state_out is None:
+        return None
+    if (checkpoint_offsets is None) != (checkpoint_state_out is None):
+        raise RuntimeError(
+            f"{op_name}: checkpoint_offsets and checkpoint_state_out must "
+            "either both be provided or both be None."
+        )
+    if hasattr(checkpoint_offsets, "detach"):
+        ndim = getattr(checkpoint_offsets, "ndim", None)
+        if ndim is not None and ndim > 1:
+            raise ValueError(
+                f"{op_name}: checkpoint_offsets tensor must be 0D or 1D, got ndim={ndim}."
+            )
+        is_fp = getattr(checkpoint_offsets, "is_floating_point", None)
+        is_cx = getattr(checkpoint_offsets, "is_complex", None)
+        dtype_str = str(getattr(checkpoint_offsets, "dtype", ""))
+        if (
+            (callable(is_fp) and is_fp())
+            or (callable(is_cx) and is_cx())
+            or dtype_str in ("torch.bool", "bool")
+        ):
+            raise TypeError(
+                f"{op_name}: checkpoint_offsets tensor must have an integer dtype, "
+                f"got {getattr(checkpoint_offsets, 'dtype', None)}."
+            )
+        raw_vals = checkpoint_offsets.detach().cpu().reshape(-1).tolist()
+    else:
+        raw_vals = list(checkpoint_offsets)
+    if not raw_vals:
+        raise ValueError(
+            f"{op_name}: checkpoint_offsets must be non-empty when checkpoint export is enabled."
+        )
+    offsets = []
+    for item in raw_vals:
+        if isinstance(item, (bool, float)):
+            raise TypeError(
+                f"{op_name}: checkpoint_offsets elements must be integers, got {type(item).__name__}."
+            )
+        offsets.append(int(item))
+    return offsets
+
+
 def npu_chunk_fwd_h(k, w, u, *, g=None, gk=None, initial_state=None,
                     output_final_state=False, chunk_size=64,
                     save_new_value=True, cu_seqlens=None, chunk_indices=None,
-                    use_exp2=False, state_v_first=False):
-    """Chunk-local states h, the recomputed v, and optionally the final state."""
+                    use_exp2=False, state_v_first=False,
+                    checkpoint_offsets=None, checkpoint_state_out=None):
+    """Chunk-local states h, the recomputed v, and optionally the final state.
+
+    When ``checkpoint_offsets`` and ``checkpoint_state_out`` are both provided,
+    exports one sparse interior chunk-boundary state per sequence (whose offset
+    is a positive multiple of ``chunk_size`` strictly inside the sequence length)
+    directly into ``checkpoint_state_out``.
+    """
 
     cu_seqlens, chunk_indices = _normalize_chunk_metadata(cu_seqlens, chunk_indices)
+    checkpoint_offsets = _normalize_checkpoint_offsets(
+        "npu_chunk_fwd_h", checkpoint_offsets, checkpoint_state_out
+    )
     if cu_seqlens and not chunk_indices:
         chunk_indices = _canonical_chunk_indices(cu_seqlens, chunk_size)
     return _op("npu_chunk_fwd_h")(
         k, w, u, g, gk, initial_state,
         output_final_state, chunk_size, save_new_value,
         _host_ints(cu_seqlens), _host_ints(chunk_indices),
-        use_exp2, state_v_first, _current_stream_ptr(),
+        use_exp2, state_v_first,
+        _host_ints(checkpoint_offsets), checkpoint_state_out,
+        _current_stream_ptr(),
     )
 
 
@@ -1416,7 +1472,8 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale, chunk_size=64, *,
                       # 反向 L2 norm 保存值出口：传入自己的张量才导出，
                       # 不传（None）就是空槽，接口不报错、老行为不变。
                       q_hat_out=None, k_hat_out=None, q_rstd_out=None,
-                      k_rstd_out=None, beta_eff_out=None):
+                      k_rstd_out=None, beta_eff_out=None,
+                      checkpoint_offsets=None, checkpoint_state_out=None):
     """KDA chunked forward, returning the saved tensors the backward needs.
 
     ``disable_recompute`` is what makes `w`/`u`/`qg`/`kg`/`v_new` real outputs
@@ -1495,6 +1552,11 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale, chunk_size=64, *,
             raise RuntimeError(
                 "npu_chunk_kda_fwd: chunk_size=32 (fused kernel) does not export "
                 "backward saved values (q_hat/k_hat/q_rstd/k_rstd/beta_eff).")
+        if checkpoint_offsets is not None or checkpoint_state_out is not None:
+            raise RuntimeError(
+                "npu_chunk_kda_fwd: chunk_size=32 (fused kernel) does not export "
+                "sparse interior checkpoint states "
+                "(checkpoint_offsets/checkpoint_state_out).")
     elif (use_qk_l2norm_in_kernel or use_beta_sigmoid_in_kernel
             or allow_neg_eigval or not use_exp2):
         if (q.dtype != torch.bfloat16 or key_dim != 128 or value_dim != 128
@@ -1505,6 +1567,9 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale, chunk_size=64, *,
                 "chunk_size=64).")
 
     cu_seqlens, chunk_indices = _normalize_chunk_metadata(cu_seqlens, chunk_indices)
+    checkpoint_offsets = _normalize_checkpoint_offsets(
+        "npu_chunk_kda_fwd", checkpoint_offsets, checkpoint_state_out
+    )
     # dense batch:chunk32 融合 kernel 原生支持——
     # 单次启动内按任务(task = batch*HV + value_head)循环,替代逐 batch 递归+cat。
     # (历史:python 逐 b 拆分曾用于规避 kernel 只认 B=1 与图内多 launch 的
@@ -1551,6 +1616,7 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale, chunk_size=64, *,
         bool(output_final_state), bool(disable_recompute),
         bool(return_intermediate_states),
         q_hat_out, k_hat_out, q_rstd_out, k_rstd_out, beta_eff_out,
+        _host_ints(checkpoint_offsets), checkpoint_state_out,
         _current_stream_ptr(),
     )
     if svf_absorb and output_final_state and result[1] is not None:
