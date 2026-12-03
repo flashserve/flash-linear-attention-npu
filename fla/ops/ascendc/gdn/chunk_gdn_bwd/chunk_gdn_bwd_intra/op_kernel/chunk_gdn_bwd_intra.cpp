@@ -30,6 +30,11 @@ struct IntraMainType<CHUNK_GDN_BWD_INTRA_MAIN_FP16> {
     using type = half;
 };
 
+template <>
+struct IntraMainType<CHUNK_GDN_BWD_INTRA_MAIN_FP32> {
+    using type = float;
+};
+
 template <uint32_t KEY>
 struct IntraAuxType;
 template <>
@@ -53,7 +58,7 @@ __aicore__ inline void DispatchKernel(
     using BetaT = typename IntraAuxType<BETA_KEY>::type;
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
     (void)workspace;
-    if constexpr (G_KEY != CHUNK_GDN_BWD_INTRA_G_RUNTIME && G_KEY != G_KEY_GT4) {
+    if constexpr (!std::is_same_v<MainT, float> && G_KEY != CHUNK_GDN_BWD_INTRA_G_RUNTIME && G_KEY != G_KEY_GT4) {
         if ASCEND_IS_AIC {
             Arch92::ChunkGdnBwdIntraCube<MainT, G_KEY> kernel;
             kernel.Init(q, k, w, u, dvLocal, cuSeqlens, chunkIndices, tiling);
@@ -69,7 +74,9 @@ __aicore__ inline void DispatchKernel(
     // 一个 MixBlock 包含 1 个 AIC 和 2 个 AIV：AIC 顺序执行 Stage 0/2，
     // 两个 AIV 并行执行 Stage 1 的前、后半行，二者通过 CrossCore flag 交接数据。
     // A5 跳过 arch22 的运行时 key；用运行时模板参数读取 A5 的实际比例。
-    if constexpr (G_KEY != CHUNK_GDN_BWD_INTRA_G_RUNTIME) {
+    if constexpr (MAIN_KEY == CHUNK_GDN_BWD_INTRA_MAIN_FP32) {
+        return;
+    } else if constexpr (G_KEY != CHUNK_GDN_BWD_INTRA_G_RUNTIME) {
         constexpr uint32_t group = G_KEY == G_KEY_GT4 ? 0 : G_KEY;
         if ASCEND_IS_AIC {
             ChunkGdnBwdIntraCube<MainT, group> kernel;

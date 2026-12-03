@@ -113,8 +113,9 @@ ge::graphStatus Tiling4ChunkGdnBwdIntra(gert::TilingContext *context)
     const ge::DataType mainDtype = qDesc->GetDataType();
     const ge::DataType gDtype = gDesc->GetDataType();
     const ge::DataType betaDtype = betaDesc->GetDataType();
-    if (mainDtype != ge::DT_BF16 && mainDtype != ge::DT_FLOAT16) {
-        OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(context->GetNodeName(), "dtype", DtypeName(mainDtype), "dtype must be bf16 or fp16");
+    const bool fp32 = mainDtype == ge::DT_FLOAT;
+    if (mainDtype != ge::DT_BF16 && mainDtype != ge::DT_FLOAT16 && !fp32) {
+        OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(context->GetNodeName(), "dtype", DtypeName(mainDtype), "dtype must be bf16, fp16 or fp32");
         return ge::GRAPH_FAILED;
     }
     if (gDtype != ge::DT_BF16 && gDtype != ge::DT_FLOAT) {
@@ -158,6 +159,9 @@ ge::graphStatus Tiling4ChunkGdnBwdIntra(gert::TilingContext *context)
                                "%s: only DAV_2201, DAV_3510 and DAV_9201 are supported.", __func__);
         return ge::GRAPH_FAILED;
     }
+    if (fp32 && (!arch22 || gDtype != ge::DT_FLOAT || betaDtype != ge::DT_FLOAT)) {
+        return ge::GRAPH_FAILED;
+    }
     // A6 uses fixed GVA keys; A2/A3 and A5 also support runtime GVA.
     const int64_t maxRatio = IntraMaxGvaRatio(arch22, arch92);
     const int64_t headRatio = valueHeads / qkHeads;
@@ -195,7 +199,7 @@ ge::graphStatus Tiling4ChunkGdnBwdIntra(gert::TilingContext *context)
     uint64_t tensorBytes = 0;
     if (!IntraCheckedMultiply(batch, valueHeads, tensorBytes) ||
                     !IntraCheckedMultiply(tensorBytes, seqlen, tensorBytes) ||
-                    !IntraCheckedMultiply(tensorBytes, 128 * sizeof(uint16_t), tensorBytes) ||
+                    !IntraCheckedMultiply(tensorBytes, 128 * (fp32 ? sizeof(float) : sizeof(uint16_t)), tensorBytes) ||
                     tensorBytes > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
         OP_LOGE_WITHOUT_REPORT(context->GetNodeName(), "%s: tensor address range overflow.", __func__);
         return ge::GRAPH_FAILED;
@@ -244,7 +248,7 @@ ge::graphStatus Tiling4ChunkGdnBwdIntra(gert::TilingContext *context)
     const uint32_t cores = arch92 ? std::min<uint32_t>(aicCores, platform.GetCoreNumAiv()) : aicCores;
     IntraSchedule schedule;
     if (!BuildIntraSchedule(chunkCount, valueHeads, qkHeads, cores, arch22, arch92,
-                            platform.GetLibApiWorkSpaceSize(), schedule)) {
+                            platform.GetLibApiWorkSpaceSize(), schedule, fp32)) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(context->GetNodeName(), "chunkCount,HV,HK,cores",
             std::to_string(chunkCount) + "," + std::to_string(valueHeads) + "," +
                 std::to_string(qkHeads) + "," + std::to_string(cores),
@@ -262,11 +266,14 @@ ge::graphStatus Tiling4ChunkGdnBwdIntra(gert::TilingContext *context)
         platform.GetCoreMemSize(platform_ascendc::CoreMemType::L0_A, l0aBytes);
         platform.GetCoreMemSize(platform_ascendc::CoreMemType::L0_B, l0bBytes);
         platform.GetCoreMemSize(platform_ascendc::CoreMemType::L0_C, l0cBytes);
-        if (ubBytes < GDN::Arch22::UB_BYTES ||
-                        l1Bytes < GDN::Arch22::L1_SCORE_BYTES + schedule.cg * GDN::Arch22::L1_HEAD_BYTES ||
-                        l0aBytes < GDN::Arch22::L0_HOST_MIN_BYTES ||
-                        l0bBytes < GDN::Arch22::L0_HOST_MIN_BYTES ||
-                        l0cBytes < GDN::Arch22::L0_HOST_MIN_BYTES) {
+        using HalfLayout = GDN::Arch22::Intra16BitLayout;
+        using Fp32Layout = GDN::Arch22::IntraFp32Layout;
+        const auto requiredUb = fp32 ? Fp32Layout::UB_BYTES : HalfLayout::UB_BYTES;
+        const auto requiredL1 = fp32 ? Fp32Layout::L1_SCORE_BYTES + schedule.cg * Fp32Layout::L1_HEAD_BYTES :
+                                     HalfLayout::L1_SCORE_BYTES + schedule.cg * HalfLayout::L1_HEAD_BYTES;
+        const auto minL0B = fp32 ? 2 * Fp32Layout::L0B_SLOT_BYTES : HalfLayout::L0_HOST_MIN_BYTES;
+        if (ubBytes < requiredUb || l1Bytes < requiredL1 || l0bBytes < minL0B ||
+            l0aBytes < HalfLayout::L0_HOST_MIN_BYTES || l0cBytes < HalfLayout::L0_HOST_MIN_BYTES) {
         OP_LOGE_WITHOUT_REPORT(context->GetNodeName(), "%s: insufficient on-chip memory for arch22 schedule.", __func__);
         return ge::GRAPH_FAILED;
     }
@@ -292,10 +299,11 @@ ge::graphStatus Tiling4ChunkGdnBwdIntra(gert::TilingContext *context)
     const bool isA5RuntimeGroup = !arch22 && headRatio > static_cast<int64_t>(kGTemplateMax);
     const uint64_t strategyKey = isVarlen && !isA5RuntimeGroup ?
         CHUNK_GDN_BWD_INTRA_VARLEN : CHUNK_GDN_BWD_INTRA_FIXED;
-    const uint64_t gKey = headRatio <= static_cast<int64_t>(kGTemplateMax) ? static_cast<uint64_t>(headRatio) :
-        (arch22 ? CHUNK_GDN_BWD_INTRA_G_RUNTIME : G_KEY_GT4);
-    const uint64_t mainKey = mainDtype == ge::DT_BF16 ?
-        CHUNK_GDN_BWD_INTRA_MAIN_BF16 : CHUNK_GDN_BWD_INTRA_MAIN_FP16;
+    const uint64_t gKey = fp32 ? CHUNK_GDN_BWD_INTRA_G_RUNTIME :
+        (headRatio <= static_cast<int64_t>(kGTemplateMax) ? static_cast<uint64_t>(headRatio) :
+            (arch22 ? CHUNK_GDN_BWD_INTRA_G_RUNTIME : G_KEY_GT4));
+    const uint64_t mainKey = fp32 ? CHUNK_GDN_BWD_INTRA_MAIN_FP32 :
+        (mainDtype == ge::DT_BF16 ? CHUNK_GDN_BWD_INTRA_MAIN_BF16 : CHUNK_GDN_BWD_INTRA_MAIN_FP16);
     const uint64_t gateKey = DataTypeKey(
         gDtype, ge::DT_FLOAT,
         CHUNK_GDN_BWD_INTRA_GATE_BF16, CHUNK_GDN_BWD_INTRA_GATE_FP32);

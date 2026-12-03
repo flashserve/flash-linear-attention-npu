@@ -12,6 +12,7 @@
 namespace GDN::Arch22 {
 template <typename MainT, typename GateT, typename BetaT, uint32_t G>
 class ChunkGdnBwdIntraVector {
+    using Memory = IntraMemoryLayout<sizeof(MainT)>;
 public:
     __aicore__ inline void Init(GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta,
         GM_ADDR workspace, GM_ADDR cu, GM_ADDR indices,
@@ -24,7 +25,7 @@ public:
         beta_.SetGlobalBuffer(reinterpret_cast<__gm__ BetaT *>(beta));
         ws_.SetGlobalBuffer(reinterpret_cast<__gm__ MainT *>(workspace));
         mapper_.Init(cu, indices, tiling);
-        pipe_.InitBuffer(buffer_, UB_BYTES);
+        pipe_.InitBuffer(buffer_, Memory::UB_BYTES);
     }
     __aicore__ inline void Process()
     {
@@ -42,10 +43,10 @@ public:
                 const int64_t hv = m.hvBegin + r;
                 const uint64_t aux = (static_cast<uint64_t>(m.batch) * t_->valueHeads + hv)
                     * t_->seqlen + m.tokenStart;
-                auto rawG = Slice<GateT>(UB_GATE_RAW_OFFSET);
-                auto rawBeta = Slice<BetaT>(UB_BETA_RAW_OFFSET);
-                auto gate = Slice<float>(UB_GATE_FLOAT_OFFSET);
-                auto beta = Slice<float>(UB_BETA_FLOAT_OFFSET);
+                auto rawG = Slice<GateT>(Memory::UB_GATE_RAW_OFFSET);
+                auto rawBeta = Slice<BetaT>(Memory::UB_BETA_RAW_OFFSET);
+                auto gate = Slice<float>(Memory::UB_GATE_FLOAT_OFFSET);
+                auto beta = Slice<float>(Memory::UB_BETA_FLOAT_OFFSET);
                 LoadAux(rawG, g_, aux, m.validTokens);
                 LoadAux(rawBeta, beta_, aux, m.validTokens);
                 Fence<AscendC::HardEvent::MTE2_V>();
@@ -91,23 +92,23 @@ private:
                 : ((static_cast<uint64_t>(m.batch) * t_->qkHeads + hv / ChunkGdnBwdIntraGroup<G>(t_->groupSize)) *
                    t_->seqlen + m.tokenStart + begin) * HEAD_DIM;
             if (!(t_->layout == GDN::IntraLayout::BSND)) {
-                AscendC::DataCopy(Slice<MainT>(UB_K_RAW_OFFSET), k_[kk], count);
+                AscendC::DataCopy(Slice<MainT>(Memory::UB_K_RAW_OFFSET), k_[kk], count);
             } else {
                 AscendC::DataCopyExtParams cp{static_cast<uint16_t>(rows),
                     static_cast<uint32_t>(HEAD_DIM * sizeof(MainT)),
                     static_cast<uint32_t>((t_->qkHeads - 1) * HEAD_DIM * sizeof(MainT)), 0, 0};
                 AscendC::DataCopyPadExtParams<MainT> pad{false, 0, 0, 0};
-                AscendC::DataCopyPad(Slice<MainT>(UB_K_RAW_OFFSET), k_[kk], cp, pad);
+                AscendC::DataCopyPad(Slice<MainT>(Memory::UB_K_RAW_OFFSET), k_[kk], cp, pad);
             }
         }
         if (!(t_->layout == GDN::IntraLayout::BSND)) {
-            AscendC::DataCopy(Slice<MainT>(UB_V_RAW_OFFSET), v_[vv], count);
+            AscendC::DataCopy(Slice<MainT>(Memory::UB_V_RAW_OFFSET), v_[vv], count);
         } else {
             AscendC::DataCopyExtParams cp{static_cast<uint16_t>(rows),
                 static_cast<uint32_t>(HEAD_DIM * sizeof(MainT)),
                 static_cast<uint32_t>((t_->valueHeads - 1) * HEAD_DIM * sizeof(MainT)), 0, 0};
             AscendC::DataCopyPadExtParams<MainT> pad{false, 0, 0, 0};
-            AscendC::DataCopyPad(Slice<MainT>(UB_V_RAW_OFFSET), v_[vv], cp, pad);
+            AscendC::DataCopyPad(Slice<MainT>(Memory::UB_V_RAW_OFFSET), v_[vv], cp, pad);
         }
     }
 
@@ -152,21 +153,21 @@ private:
         const uint32_t rows = m.validTokens > begin ?
             static_cast<uint32_t>(m.validTokens - begin) : 0;
         const uint32_t validRows = rows < VECTOR_PART_TOKENS ? rows : VECTOR_PART_TOKENS;
-        auto ki = Slice<MainT>(UB_K_RAW_OFFSET);
-        auto vi = Slice<MainT>(UB_V_RAW_OFFSET);
-        auto ko = Slice<MainT>(UB_K_OUT_OFFSET);
-        auto vo = Slice<MainT>(UB_V_OUT_OFFSET);
-        auto kf = Slice<float>(UB_K_FLOAT_OFFSET);
-        auto vf = Slice<float>(UB_V_FLOAT_OFFSET);
-        auto coeff = Slice<float>(UB_COEFF_OFFSET);
+        auto ki = Slice<MainT>(Memory::UB_K_RAW_OFFSET);
+        auto vi = Slice<MainT>(Memory::UB_V_RAW_OFFSET);
+        auto ko = Slice<MainT>(Memory::UB_K_OUT_OFFSET);
+        auto vo = Slice<MainT>(Memory::UB_V_OUT_OFFSET);
+        auto kf = Slice<float>(Memory::UB_K_FLOAT_OFFSET);
+        auto vf = Slice<float>(Memory::UB_V_FLOAT_OFFSET);
+        auto coeff = Slice<float>(Memory::UB_COEFF_OFFSET);
         // Entire physical halves are initialized so tail records cannot retain prior-work data.
         AscendC::Duplicate(ko, MainT(0), PART_KV_ELEMENTS);
         AscendC::Duplicate(vo, MainT(0), PART_KV_ELEMENTS);
         AscendC::PipeBarrier<PIPE_V>();
         if (validRows != 0) {
             Fence<AscendC::HardEvent::MTE2_V>();
-            AscendC::Cast(kf, ki, AscendC::RoundMode::CAST_NONE, validRows * HEAD_DIM);
-            AscendC::Cast(vf, vi, AscendC::RoundMode::CAST_NONE, validRows * HEAD_DIM);
+            Convert(kf, ki, validRows * HEAD_DIM);
+            Convert(vf, vi, validRows * HEAD_DIM);
             Fence<AscendC::HardEvent::V_MTE2>();
             if (hv + 1 < m.hvBegin + m.validHeads) {
                 const bool nextHk =
@@ -178,8 +179,8 @@ private:
             AscendC::Mul(coeff, coeff, beta, CHUNK_TOKENS);
             Fence<AscendC::HardEvent::V_S>();
             // Existing scratch areas hold row coefficients; raw staging remains separate.
-            auto coeffRows = Slice<float>(UB_COEFF_ROWS_OFFSET);
-            auto betaRows = Slice<float>(UB_BETA_ROWS_OFFSET);
+            auto coeffRows = Slice<float>(Memory::UB_COEFF_ROWS_OFFSET);
+            auto betaRows = Slice<float>(Memory::UB_BETA_ROWS_OFFSET);
             const uint8_t repeats = static_cast<uint8_t>((validRows + 7) / 8);
             AscendC::Brcb(coeffRows, coeff[begin], repeats, {1, 8});
             AscendC::PipeBarrier<PIPE_V>();
@@ -194,8 +195,10 @@ private:
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Mul(vf[FLOAT_VECTOR_LANES], vf[FLOAT_VECTOR_LANES], betaRows, FLOAT_VECTOR_LANES, validRows, {1, 1, 0, KV_ROW_BLOCKS, KV_ROW_BLOCKS, 1});
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Cast(ko, kf, AscendC::RoundMode::CAST_RINT, validRows * HEAD_DIM);
-            AscendC::Cast(vo, vf, AscendC::RoundMode::CAST_RINT, validRows * HEAD_DIM);
+            if constexpr (!Memory::FP32) {
+                AscendC::Cast(ko, kf, AscendC::RoundMode::CAST_RINT, validRows * HEAD_DIM);
+                AscendC::Cast(vo, vf, AscendC::RoundMode::CAST_RINT, validRows * HEAD_DIM);
+            }
         }
         Fence<AscendC::HardEvent::V_MTE3>();
         AscendC::DataCopy(ws_[rec + K_OFFSET + begin * HEAD_DIM], ko, PART_KV_ELEMENTS);
@@ -205,10 +208,10 @@ private:
     __aicore__ inline void GateScore(const ChunkGdnBwdIntraWorkMeta &m,
         int64_t part, uint64_t source, uint64_t rec, AscendC::LocalTensor<float> gate)
     {
-        auto si = Slice<MainT>(UB_SCORE_RAW_OFFSET);
-        auto sf = Slice<float>(UB_SCORE_FLOAT_OFFSET);
-        auto delta = Slice<float>(UB_DELTA_OFFSET);
-        auto result = Slice<MainT>(UB_SCORE_OUT_OFFSET);
+        auto si = Slice<MainT>(Memory::UB_SCORE_RAW_OFFSET);
+        auto sf = Slice<float>(Memory::UB_SCORE_FLOAT_OFFSET);
+        auto delta = Slice<float>(Memory::UB_DELTA_OFFSET);
+        auto result = Slice<MainT>(Memory::UB_SCORE_OUT_OFFSET);
         const uint32_t begin = part * VECTOR_PART_TOKENS;
         const uint32_t rows = m.validTokens > begin ?
             static_cast<uint32_t>(m.validTokens - begin) : 0;
@@ -220,9 +223,11 @@ private:
             Fence<AscendC::HardEvent::V_MTE2>();
             AscendC::DataCopy(si, ws_[source + S_OFFSET + begin * CHUNK_TOKENS], validRows * CHUNK_TOKENS);
             Fence<AscendC::HardEvent::MTE2_V>();
-            AscendC::Cast(sf, si, AscendC::RoundMode::CAST_NONE, validRows * CHUNK_TOKENS);
+            if constexpr (!Memory::FP32) {
+                AscendC::Cast(sf, si, AscendC::RoundMode::CAST_NONE, validRows * CHUNK_TOKENS);
+            }
             Fence<AscendC::HardEvent::V_S>();
-            auto rowGate = Slice<float>(UB_ROW_GATE_OFFSET);
+            auto rowGate = Slice<float>(Memory::UB_ROW_GATE_OFFSET);
             AscendC::Brcb(rowGate, gate[begin], static_cast<uint8_t>((validRows + 7) / 8), {1, 8});
             AscendC::PipeBarrier<PIPE_V>();
             Fence<AscendC::HardEvent::V_S>();
@@ -244,8 +249,10 @@ private:
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Mul(delta, delta, sf, count);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Cast(result, delta, AscendC::RoundMode::CAST_RINT, count);
-            AscendC::PipeBarrier<PIPE_V>();
+            if constexpr (!Memory::FP32) {
+                AscendC::Cast(result, delta, AscendC::RoundMode::CAST_RINT, count);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
             for (uint32_t row = 0; row < validRows; ++row) {
                 const uint32_t token = begin + row;
                 uint64_t mask[2] = {InvalidColumns(token, m.validTokens), 0};
