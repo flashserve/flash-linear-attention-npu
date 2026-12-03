@@ -90,7 +90,7 @@ class KcpContractTests(unittest.TestCase):
                 metadata=SimpleNamespace(num_chunks=3),
             )
             tensor = SimpleNamespace(record_stream=lambda _: None)
-            self.assertEqual(state.gather_forward(
+            self.assertEqual(state.forward(
                 tensor, tensor, tensor, tensor, tensor, tensor, None, False, batch,
                 scale=0.25, lower_bound=-5.0, layout=1, save_training=True, disable_recompute=True,
             ), "out")
@@ -244,7 +244,7 @@ class KcpContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "non-overlapping"):
             flash._gather_bnsd_inputs("NTD", overlapped, gate, gate, gate, gate[..., 0].contiguous())
 
-    def test_public_gather_forward_uses_batch_context_and_default_bsnd(self):
+    def test_public_forward_uses_batch_context_and_default_bsnd(self):
         import torch
 
         stream = object()
@@ -278,7 +278,7 @@ class KcpContractTests(unittest.TestCase):
             self.assertEqual(inputs[0].shape, (1, 3, 5, 128))
             return inputs[:-2], inputs[-2]
 
-        state.gather_forward = launch
+        state.forward = launch
         session = flash.FlashKdaCpSession(state, 0, 2, 8)
         context = flash.FlashKdaCpContext(
             session, SimpleNamespace(num_tokens=5), local_cu_seqlens=offsets, pre_num_ranks_by_part=pre,
@@ -291,7 +291,7 @@ class KcpContractTests(unittest.TestCase):
         with (patch.object(torch, "npu", npu, create=True),
               patch.object(flash, "_prepare_inputs", side_effect=prepare),
               patch.object(flash, "_agree_forward") as agree,
-              patch.object(state, "gather_forward", wraps=launch) as forward):
+              patch.object(state, "forward", wraps=launch) as forward):
             result = flash.flash_kda_cp(*(features,) * 4, beta, A_log=torch.zeros(3), cp_context=context,
                                         scale=0.071, lower_bound=-2.5)
         self.assertEqual(result, (output, None, *(None,) * 14))
@@ -322,14 +322,14 @@ class KcpContractTests(unittest.TestCase):
         with (torch.enable_grad(), patch.object(torch, "npu", npu, create=True),
               patch.object(flash, "_prepare_inputs", side_effect=prepare),
               patch.object(flash, "_agree_forward", side_effect=NotImplementedError("collective cache rejection")) as agree,
-              patch.object(state, "gather_forward") as forward):
+              patch.object(state, "forward") as forward):
             with self.assertRaisesRegex(NotImplementedError, "collective cache rejection"):
                 flash.flash_kda_cp(*(features,) * 4, beta, A_log=torch.zeros(3), cp_context=context)
             self.assertIn("require a SHMEM AllGather session", str(agree.call_args.args[2]))
             forward.assert_not_called()
         with (patch.object(torch, "npu", npu, create=True),
               patch.object(flash, "_agree_forward", side_effect=ValueError("collective rejection")) as agree,
-              patch.object(state, "gather_forward") as forward):
+              patch.object(state, "forward") as forward):
             with self.assertRaisesRegex(ValueError, "collective rejection"):
                 flash.flash_kda_cp(*(features,) * 4, beta, A_log=torch.zeros(3), cp_context=context,
                                     use_gate_in_kernel=1)
@@ -338,7 +338,7 @@ class KcpContractTests(unittest.TestCase):
         npu.is_current_stream_capturing = lambda: True
         with (patch.object(torch, "npu", npu, create=True),
               patch.object(flash, "_agree_forward") as agree,
-              patch.object(state, "gather_forward") as forward):
+              patch.object(state, "forward") as forward):
             agree.side_effect = NotImplementedError("collective capture rejection")
             with self.assertRaisesRegex(NotImplementedError, "collective capture rejection"):
                 flash.flash_kda_cp(*(features,) * 4, beta, A_log=torch.zeros(3), cp_context=context)

@@ -9,4 +9,4 @@
 | OPP | `kcp_shmem_named_fwd` 提供两段式前向，`kcp_shmem_reverse_state` 提供配对反向 |
 | 计算与通信 | `op_kernel/device` 与 `shmem` 提供两个算子共享的 chunk32 计算、窗口布局和交换逻辑 |
 
-[接口契约](docs/api.md) · [验证记录](docs/validation.md)
+[代码导读与重构评审](docs/code-review.md) · [接口契约](docs/api.md) · [验证记录](docs/validation.md)

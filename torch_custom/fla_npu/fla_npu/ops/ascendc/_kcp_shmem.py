@@ -45,7 +45,7 @@ class _ShmemState:
         self.host = host
         self.launch = None
 
-    def gather_forward(self, q, k, v, gate, beta, alpha, bias, save_final, batch, *,
+    def forward(self, q, k, v, gate, beta, alpha, bias, save_final, batch, *,
                        scale, lower_bound, layout, save_training, disable_recompute):
         if self.handle is None or torch.npu.current_stream(self.device) != self.stream:
             raise RuntimeError("KCP SHMEM requires an open session on its creation stream")
@@ -97,24 +97,21 @@ class _ShmemState:
         else:
             flush(self.device.index)
 
-    def _close_named(self):
-        handle = self.handle
-        _collective(self.group, self.devices, "seal", lambda: self.host.seal(handle))
-        _collective(self.group, self.devices, "flush submissions", self._flush)
-        status = _collective(self.group, self.devices, "drain", lambda: self.host.drain(handle))
-        self.handle = None
-        _collective(self.group, self.devices, "finalize", lambda: self.host.destroy(handle))
-        errors = _reports(self.group, status)
-        failed = [f"rank {rank} device {self.devices[rank]}: status {code}"
-                  for rank, code in enumerate(errors) if code]
-        if failed:
-            raise RuntimeError("KCP SHMEM forward or reverse did not complete on " + "; ".join(failed))
-
     def close(self):
         if self.handle is None:
             return
         with torch.npu.device(self.device):
-            self._close_named()
+            handle = self.handle
+            _collective(self.group, self.devices, "seal", lambda: self.host.seal(handle))
+            _collective(self.group, self.devices, "flush submissions", self._flush)
+            status = _collective(self.group, self.devices, "drain", lambda: self.host.drain(handle))
+            self.handle = None
+            _collective(self.group, self.devices, "finalize", lambda: self.host.destroy(handle))
+            errors = _reports(self.group, status)
+            failed = [f"rank {rank} device {self.devices[rank]}: status {code}"
+                      for rank, code in enumerate(errors) if code]
+            if failed:
+                raise RuntimeError("KCP SHMEM forward or reverse did not complete on " + "; ".join(failed))
 
 
 def open_shmem_session(device, rank, group, devices, *, heads, transport, rank_to_pe,

@@ -373,7 +373,7 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
         alpha, bias = tensors[-2:]
         bias = None if bias is None else bias.reshape(heads, 128)
         inputs = tuple(tensor.detach() for tensor in raw_inputs)
-        result = shmem.gather_forward(
+        result = shmem.forward(
             *inputs, alpha, bias, output_final_state, cp_context,
             scale=float(scale), lower_bound=float(lower_bound),
             layout={"BNSD": 0, "BSND": 1, "TND": 2, "NTD": 3}[layout],

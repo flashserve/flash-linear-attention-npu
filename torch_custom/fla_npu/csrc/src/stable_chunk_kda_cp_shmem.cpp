@@ -139,19 +139,19 @@ NamedKcpForward run_kcp_fwd(
     const auto& context = plan;
     const char* layouts[] = {"BNSD", "BSND", "TND", "NTD"};
     if (shape.device_type != aoti_torch_device_type_privateuse1() || layout < 0 || layout > 3) {
-        throw std::invalid_argument("KCP SHMEM AllGather must match its open session and input layout");
+        throw std::invalid_argument("KCP SHMEM forward must match its open session and input layout");
     }
     const bool packed = layout >= 2;
     const bool tokenMajor = layout == 1 || layout == 2;
     if (shape.ndim != (packed ? 3 : 4) || (!packed && shape.sizes[0] != 1)) {
-        throw std::invalid_argument("KCP SHMEM AllGather Q has the wrong rank for its input layout");
+        throw std::invalid_argument("KCP SHMEM forward Q has the wrong rank for its input layout");
     }
     const int firstAxis = packed ? 0 : 1;
     const auto heads = shape.sizes[firstAxis + tokenMajor];
     const auto tokens = shape.sizes[firstAxis + !tokenMajor];
     if (heads < 1 || heads > plan.heads || tokens < 1 || tokens > std::numeric_limits<int32_t>::max() ||
         shape.sizes.back() != 128) {
-        throw std::invalid_argument("KCP SHMEM AllGather Q exceeds the session head or token limits");
+        throw std::invalid_argument("KCP SHMEM forward Q exceeds the session head or token limits");
     }
     const auto boundaries = kcp::meta_of(localCuSeqlens);
     if (boundaries.ndim != 1 || boundaries.sizes[0] < 2 ||
@@ -173,7 +173,7 @@ NamedKcpForward run_kcp_fwd(
     if (partitionLayout != 0 || frontNumSeqs != 0 || (exchangeMode != 0 && exchangeMode != plan.exchange_mode) ||
         pre < 0 || pre > plan.rank || post < 0 || post >= plan.world - plan.rank ||
         (exchangeMode == 0 && (pre != 0 || post != 0))) {
-        throw std::invalid_argument("KCP SHMEM AllGather requires valid continuous partition dependencies");
+        throw std::invalid_argument("KCP SHMEM forward requires valid continuous partition dependencies");
     }
     auto output = packed ? kcp::allocate_sizes({tokens, heads, 128}, shape.scalar_type, shape) :
                            kcp::allocate_sizes({1, tokens, heads, 128}, shape.scalar_type, shape);
