@@ -75,7 +75,6 @@ jobs:
       head_repo: ${{ steps.prepare.outputs.head_repo }}
       head_sha: ${{ steps.prepare.outputs.head_sha }}
       ci_mode: ${{ steps.prepare.outputs.ci_mode }}
-      model_date: ${{ steps.model_plan.outputs.day }}
       debug: ${{ steps.prepare.outputs.debug }}
       ops: ${{ steps.prepare.outputs.ops }}
       comment_id: ${{ steps.prepare.outputs.comment_id }}
@@ -94,16 +93,6 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
-      - name: 固定本次冒烟的北京时间日期
-        id: model_plan
-        if: inputs.ops == ''
-        uses: actions/github-script@v8
-        with:
-          script: |
-            const { data: run } = await github.rest.actions.getWorkflowRun({ ...context.repo, run_id: context.runId });
-            const day = new Date(Date.parse(run.created_at) + 8 * 3600 * 1000).toISOString().slice(0, 10);
-            core.setOutput('day', day);
-
       - name: 解析 PR 和 CI 参数
         id: prepare
         uses: actions/github-script@v8
@@ -113,7 +102,6 @@ jobs:
           NPU_CI_WORKFLOW_SHA: ${{ github.workflow_sha }}
           NPU_CI_WORKFLOW_REF: ${{ github.ref_name }}
           NPU_CI_RUN_ATTEMPT: ${{ github.run_attempt }}
-          NPU_CI_MODEL_DATE: ${{ steps.model_plan.outputs.day }}
         with:
           github-token: ${{ github.token }}
           script: |
@@ -196,10 +184,6 @@ jobs:
                     run.event !== 'workflow_dispatch' || run.path !== '.github/workflows/ci.yml' ||
                     run.repository?.full_name?.toLowerCase() !== `${context.repo.owner}/${context.repo.repo}`.toLowerCase()) return null;
                 // An ordinary run cannot satisfy a request to collect debug logs.
-                if (!ops.trim() && process.env.NPU_CI_MODEL_DATE) {
-                  const previousDay = new Date(Date.parse(run.created_at) + 8 * 3600 * 1000).toISOString().slice(0, 10);
-                  if (previousDay !== process.env.NPU_CI_MODEL_DATE) return null;
-                }
                 if (debug && !run.display_title?.endsWith(' · debug')) return null;
                 return run;
               } catch (error) {
@@ -538,7 +522,6 @@ jobs:
       CI_STAGE: ${{ needs.prepare.outputs.ops == '' && 'all' || 'opp-package' }}
       CI_SOC: ${{ matrix.soc }}
       FLA_NPU_SOC: ${{ matrix.soc }}
-      CI_MODEL_DATE: ${{ needs.prepare.outputs.model_date }}
       CI_RUN_EXAMPLE_ST: 'true'
       CI_RUN_STANDALONE_WHEEL_LAYOUT_CHECK: 'true'
       CI_ACCURACY_PLATFORM: ${{ matrix.platform }}
@@ -981,15 +964,6 @@ jobs:
         with:
           path: ${{ env.CI_CACHE_ROOT }}/npu-smoke/${{ steps.smoke_cache.outputs.prefix }}/*.json.gz
           key: ${{ steps.smoke_cache.outputs.prefix }}${{ steps.smoke_snapshot.outputs.digest }}
-
-      - name: 保存 ${{ matrix.name }} KDA / GDN 模型逐条结果
-        if: always() && needs.prepare.outputs.ops == '' && steps.npu_ci.outcome != 'skipped'
-        uses: actions/upload-artifact@v6
-        with:
-          name: model-cases-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ env.CI_HOST_TMPDIR }}/model-cases/*.json
-          if-no-files-found: ignore
-          retention-days: 7
 
       - name: 保存 ${{ matrix.name }} 命中算子的 ATK 冒烟报告
         if: always() && steps.npu_ci.outcome != 'skipped'
