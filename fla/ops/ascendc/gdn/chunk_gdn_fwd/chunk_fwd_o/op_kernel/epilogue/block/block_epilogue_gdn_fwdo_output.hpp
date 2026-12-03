@@ -290,9 +290,11 @@ public:
     {
         uint32_t mActual = chunkSize;
         uint32_t nActual = vBlockDim;
-        if (nActual > 128) {
-            ProcessWideOutput(hOutput, gInput, attnInput, hInput, scale, mActual, nActual, outputStride, pingpongFlag);
-            return;
+        if constexpr (!std::is_same_v<HElementOutput, float>) {
+            if (nActual > 128) {
+                ProcessWideOutput(hOutput, gInput, attnInput, hInput, scale, mActual, nActual, outputStride, pingpongFlag);
+                return;
+            }
         }
         const uint32_t narrowOutputStride = OutputTokenFirst ? outputStride : nActual;
         uint32_t alignedM = CeilDiv(nActual, 8) * 8;
@@ -395,8 +397,13 @@ public:
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Muls(outUbTensor, gbrcUpUbTensor, (float)scale, mActualThisSubBlock * nActual);
             AscendC::PipeBarrier<PIPE_V>();
-            if(std::is_same<HElementOutput, half>::value)
-            {
+            if constexpr (std::is_same_v<HElementOutput, float>) {
+                // Store the existing FP32 tile directly. The entry MTE3-to-MTE2 fence closes earlier stores.
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0 + pingpongFlag);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0 + pingpongFlag);
+                CopyOutputToGm<OutputTokenFirst>(hOutputThisSubBlock, outUbTensor,
+                    mActualThisSubBlock, nActual, narrowOutputStride);
+            } else if constexpr (std::is_same_v<HElementOutput, half>) {
                 AscendC::Cast(outUbFPTensor, outUbTensor, AscendC::RoundMode::CAST_NONE, mActualThisSubBlock * nActual);
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0 + pingpongFlag);
@@ -415,7 +422,7 @@ public:
             }
             pingpongFlag = 1 - pingpongFlag;
         }
-        else
+        else if constexpr (!std::is_same_v<HElementOutput, float>)
         {
             AscendC::ResetMask();
             AscendC::GlobalTensor<GElementInput> gInputThisSubBlock = gInput;
