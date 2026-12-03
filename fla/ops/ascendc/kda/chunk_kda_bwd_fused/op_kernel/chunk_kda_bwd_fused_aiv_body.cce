@@ -2021,7 +2021,7 @@ __aicore__ inline void fin_intra_y_impl(
     auto *dbBase = KdaUBPtr<float>(fin_db_base, 512);
     auto *dg = KdaUBPtr<float>(fin_dg_y, 8 * 1024);
     auto *dgx = KdaUBPtr<float>(fin_dg_x, 8 * 1024);
-    auto *dk = KdaUBPtr<bfloat16_t>(fin_dk_y, 4 * 1024);
+    auto *dk = KdaUBPtr<float>(fin_dk_y, 8 * 1024);
     auto *db = KdaUBPtr<float>(fin_db, 512);
     auto *da = KdaUBPtr<float>(prep_da_vec, 64);
     const uint32_t sub = KdaSubBlock();
@@ -2076,10 +2076,7 @@ __aicore__ inline void fin_intra_y_impl(
         Mul(out1, diag, q1, full);
         Add(dk0, dk0, out0, full);
         Add(dk1, dk1, out1, full);
-        RegTensor<bfloat16_t> packed, unused;
-        Cast<bfloat16_t, float, KDA_FP32_TO_BF16_RNE_ONE>(packed, dk1, full);
-        Cast<bfloat16_t, float, KDA_FP32_TO_BF16_RNE>(packed, dk0, full);
-        StoreAlign(dk + offset, packed, bfMask);
+        KdaStoreF32(dk + offset, dk0, dk1, full);
         RegTensor<bfloat16_t> dbPacked;
         Cast<bfloat16_t, float, KDA_FP32_TO_BF16_RNE>(dbPacked, dbValue, scalarMask);
         StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(
@@ -2104,7 +2101,7 @@ __aicore__ inline void fin_intra_z_impl(
     auto *z = KdaUBPtr<float>(fin_z_ub, 8 * 1024);
     auto *dg = KdaUBPtr<float>(fin_dg_intra, 8 * 1024);
     auto *dgy = KdaUBPtr<float>(fin_dg_y, 8 * 1024);
-    auto *dk = KdaUBPtr<bfloat16_t>(fin_dk_y, 4 * 1024);
+    auto *dk = KdaUBPtr<float>(fin_dk_y, 8 * 1024);
     auto *dkOut = KdaUBPtr<bfloat16_t>(fin_dk, 4 * 1024);
     const uint32_t sub = KdaSubBlock();
     auto k = KdaVecPtr<bfloat16_t>(base, FK);
@@ -2132,7 +2129,7 @@ __aicore__ inline void fin_intra_z_impl(
         Muls(z0, z0, 1.0f / 65536.0f, full);
         Muls(z1, z1, 1.0f / 65536.0f, full);
         RegTensor<float> dk0, dk1;
-        KdaLoadBF16(dk0, dk1, dk + offset, full);
+        KdaLoadF32(dk0, dk1, dk + offset, full);
         Add(dk0, dk0, z0, full);
         Add(dk1, dk1, z1, full);
         RegTensor<bfloat16_t> packed, unused;
