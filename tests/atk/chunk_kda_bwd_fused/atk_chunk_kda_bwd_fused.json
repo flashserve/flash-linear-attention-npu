@@ -1006,5 +1006,365 @@
       }
     ],
     "save_name": "chunk_kda_bwd_fused"
+  },
+  {
+    "id": 14,
+    "default_seed": 2026112520,
+    "name": "chunk_kda_bwd_fused_regular_1120",
+    "aclnn_name": "ChunkKdaBwd",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_chunk_kda_bwd_fused",
+    "expected_error_msg": null,
+    "backward": false,
+    "standard": {
+      "acc": {
+        "cv_fused_double_benchmark": {
+          "max_re_ratio": 5,
+          "avg_re_ratio": 1.5,
+          "root_mean_squared_ratio": 1.5
+        }
+      },
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "outputs": null,
+    "inputs": [
+      {
+        "name": "low_precision_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": false
+      },
+      {
+        "name": "fp32_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "fp32",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": false
+      },
+      {
+        "name": "case_id",
+        "type": "attr",
+        "required": true,
+        "dtype": "int",
+        "shape": null,
+        "range_values": 14,
+        "backward": false
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"B\":1,\"H\":1,\"K\":128,\"T\":192,\"V\":128,\"a_log_dtype\":\"fp32\",\"allow_neg_eigval\":false,\"beta_dtype\":\"bf16\",\"beta_mode\":\"plain\",\"beta_range\":[0.1,0.9],\"case_id\":14,\"chunk_size\":32,\"disable_recompute\":true,\"do_std\":0.2,\"expected_finalize_key\":101,\"expected_prepare_branch\":\"BNSD/dense\",\"expected_recompute_template\":null,\"implementation\":\"optimized\",\"layout\":\"BNSD\",\"logical_id\":1120,\"lower_bound\":-1.0,\"metadata\":\"auto\",\"mode\":\"dense\",\"name\":\"chunk_kda_bwd_fused_regular_1120\",\"op\":\"chunk_kda_bwd\",\"package\":\"accuracy\",\"qk_std\":0.08,\"raw_g_dtype\":\"bf16\",\"raw_g_mean\":-1.0,\"raw_g_std\":0.35,\"route\":\"ascendc\",\"safe_gate\":true,\"scale\":0.125,\"seed\":2026112520,\"seed_slot\":0,\"soc\":\"ascend910b\",\"state_v_first\":false,\"use_beta_sigmoid_in_kernel\":false,\"use_exp2\":true,\"use_gate_in_kernel\":true,\"v_std\":0.2,\"with_bias\":false,\"with_l2\":false,\"source_worktool_case_id\":1120}",
+        "backward": false
+      }
+    ],
+    "save_name": "chunk_kda_bwd_A2"
+  },
+  {
+    "id": 15,
+    "default_seed": 2026111720,
+    "name": "chunk_kda_bwd_fused_regular_320",
+    "aclnn_name": "ChunkKdaBwd",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_chunk_kda_bwd_fused",
+    "expected_error_msg": null,
+    "backward": false,
+    "standard": {
+      "acc": {
+        "cv_fused_double_benchmark": {
+          "max_re_ratio": 5,
+          "avg_re_ratio": 1.5,
+          "root_mean_squared_ratio": 1.5
+        }
+      },
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "outputs": null,
+    "inputs": [
+      {
+        "name": "low_precision_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": false
+      },
+      {
+        "name": "fp32_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "fp32",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": false
+      },
+      {
+        "name": "case_id",
+        "type": "attr",
+        "required": true,
+        "dtype": "int",
+        "shape": null,
+        "range_values": 15,
+        "backward": false
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"B\":1,\"H\":1,\"K\":128,\"T\":448,\"V\":128,\"a_log_dtype\":\"fp32\",\"allow_neg_eigval\":false,\"beta_dtype\":\"bf16\",\"beta_mode\":\"plain\",\"beta_range\":[0.1,0.9],\"case_id\":15,\"chunk_size\":32,\"disable_recompute\":true,\"do_std\":0.2,\"expected_finalize_key\":101,\"expected_prepare_branch\":\"BNSD/dense\",\"expected_recompute_template\":null,\"implementation\":\"optimized\",\"layout\":\"BNSD\",\"logical_id\":320,\"lower_bound\":-1.0,\"metadata\":\"auto\",\"mode\":\"dense\",\"name\":\"chunk_kda_bwd_fused_regular_320\",\"op\":\"chunk_kda_bwd\",\"package\":\"accuracy\",\"qk_std\":0.08,\"raw_g_dtype\":\"bf16\",\"raw_g_mean\":-1.0,\"raw_g_std\":0.35,\"route\":\"ascendc\",\"safe_gate\":true,\"scale\":0.125,\"seed\":2026111720,\"seed_slot\":0,\"soc\":\"ascend910b\",\"state_v_first\":false,\"use_beta_sigmoid_in_kernel\":false,\"use_exp2\":true,\"use_gate_in_kernel\":true,\"v_std\":0.2,\"with_bias\":false,\"with_l2\":false,\"source_worktool_case_id\":320}",
+        "backward": false
+      }
+    ],
+    "save_name": "chunk_kda_bwd_A2"
+  },
+  {
+    "id": 16,
+    "default_seed": 2026111520,
+    "name": "chunk_kda_bwd_fused_regular_120",
+    "aclnn_name": "ChunkKdaBwd",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_chunk_kda_bwd_fused",
+    "expected_error_msg": null,
+    "backward": false,
+    "standard": {
+      "acc": {
+        "cv_fused_double_benchmark": {
+          "max_re_ratio": 5,
+          "avg_re_ratio": 1.5,
+          "root_mean_squared_ratio": 1.5
+        }
+      },
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "outputs": null,
+    "inputs": [
+      {
+        "name": "low_precision_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": false
+      },
+      {
+        "name": "fp32_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "fp32",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": false
+      },
+      {
+        "name": "case_id",
+        "type": "attr",
+        "required": true,
+        "dtype": "int",
+        "shape": null,
+        "range_values": 16,
+        "backward": false
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"B\":1,\"H\":1,\"K\":128,\"T\":1024,\"V\":128,\"a_log_dtype\":\"fp32\",\"allow_neg_eigval\":false,\"beta_dtype\":\"bf16\",\"beta_mode\":\"plain\",\"beta_range\":[0.1,0.9],\"case_id\":16,\"chunk_size\":32,\"disable_recompute\":true,\"do_std\":0.2,\"expected_finalize_key\":101,\"expected_prepare_branch\":\"BNSD/dense\",\"expected_recompute_template\":null,\"implementation\":\"optimized\",\"layout\":\"BNSD\",\"logical_id\":120,\"lower_bound\":-1.0,\"metadata\":\"auto\",\"mode\":\"dense\",\"name\":\"chunk_kda_bwd_fused_regular_120\",\"op\":\"chunk_kda_bwd\",\"package\":\"accuracy\",\"qk_std\":0.08,\"raw_g_dtype\":\"bf16\",\"raw_g_mean\":-1.0,\"raw_g_std\":0.35,\"route\":\"ascendc\",\"safe_gate\":true,\"scale\":0.125,\"seed\":2026111520,\"seed_slot\":0,\"soc\":\"ascend910b\",\"state_v_first\":false,\"use_beta_sigmoid_in_kernel\":false,\"use_exp2\":true,\"use_gate_in_kernel\":true,\"v_std\":0.2,\"with_bias\":false,\"with_l2\":false,\"source_worktool_case_id\":120}",
+        "backward": false
+      }
+    ],
+    "save_name": "chunk_kda_bwd_A2"
+  },
+  {
+    "id": 17,
+    "default_seed": 2027119140,
+    "name": "chunk_kda_bwd_fused_regular_7740",
+    "aclnn_name": "ChunkKdaBwd",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_chunk_kda_bwd_fused",
+    "expected_error_msg": null,
+    "backward": false,
+    "standard": {
+      "acc": {
+        "cv_fused_double_benchmark": {
+          "max_re_ratio": 5,
+          "avg_re_ratio": 1.5,
+          "root_mean_squared_ratio": 1.5
+        }
+      },
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "outputs": null,
+    "inputs": [
+      {
+        "name": "low_precision_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": false
+      },
+      {
+        "name": "fp32_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "fp32",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": false
+      },
+      {
+        "name": "case_id",
+        "type": "attr",
+        "required": true,
+        "dtype": "int",
+        "shape": null,
+        "range_values": 17,
+        "backward": false
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"B\":1,\"H\":1,\"K\":128,\"T\":3072,\"V\":128,\"a_log_dtype\":\"fp32\",\"allow_neg_eigval\":false,\"beta_dtype\":\"bf16\",\"beta_mode\":\"plain\",\"beta_range\":[0.1,0.9],\"case_id\":17,\"chunk_size\":32,\"disable_recompute\":true,\"do_std\":0.2,\"expected_finalize_key\":101,\"expected_prepare_branch\":\"BNSD/dense\",\"expected_recompute_template\":null,\"implementation\":\"optimized\",\"layout\":\"BNSD\",\"logical_id\":7740,\"lower_bound\":-1.0,\"metadata\":\"auto\",\"mode\":\"dense\",\"name\":\"chunk_kda_bwd_fused_regular_7740\",\"op\":\"chunk_kda_bwd\",\"package\":\"accuracy\",\"qk_std\":0.08,\"raw_g_dtype\":\"bf16\",\"raw_g_mean\":-1.0,\"raw_g_std\":0.35,\"route\":\"ascendc\",\"safe_gate\":true,\"scale\":0.125,\"seed\":2027119140,\"seed_slot\":0,\"soc\":\"ascend910b\",\"state_v_first\":false,\"use_beta_sigmoid_in_kernel\":false,\"use_exp2\":true,\"use_gate_in_kernel\":true,\"v_std\":0.2,\"with_bias\":false,\"with_l2\":false,\"source_worktool_case_id\":7740}",
+        "backward": false
+      }
+    ],
+    "save_name": "chunk_kda_bwd_A2"
+  },
+  {
+    "id": 18,
+    "default_seed": 2027119125,
+    "name": "chunk_kda_bwd_fused_regular_7725",
+    "aclnn_name": "ChunkKdaBwd",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_chunk_kda_bwd_fused",
+    "expected_error_msg": null,
+    "backward": false,
+    "standard": {
+      "acc": {
+        "cv_fused_double_benchmark": {
+          "max_re_ratio": 5,
+          "avg_re_ratio": 1.5,
+          "root_mean_squared_ratio": 1.5
+        }
+      },
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "outputs": null,
+    "inputs": [
+      {
+        "name": "low_precision_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": false
+      },
+      {
+        "name": "fp32_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "fp32",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": false
+      },
+      {
+        "name": "case_id",
+        "type": "attr",
+        "required": true,
+        "dtype": "int",
+        "shape": null,
+        "range_values": 18,
+        "backward": false
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"B\":1,\"H\":1,\"K\":128,\"T\":5120,\"V\":128,\"a_log_dtype\":\"fp32\",\"allow_neg_eigval\":false,\"beta_dtype\":\"bf16\",\"beta_mode\":\"plain\",\"beta_range\":[0.1,0.9],\"case_id\":18,\"chunk_size\":32,\"disable_recompute\":true,\"do_std\":0.2,\"expected_finalize_key\":101,\"expected_prepare_branch\":\"BNSD/dense\",\"expected_recompute_template\":null,\"implementation\":\"optimized\",\"layout\":\"BNSD\",\"logical_id\":7725,\"lower_bound\":-1.0,\"metadata\":\"auto\",\"mode\":\"dense\",\"name\":\"chunk_kda_bwd_fused_regular_7725\",\"op\":\"chunk_kda_bwd\",\"package\":\"accuracy\",\"qk_std\":0.08,\"raw_g_dtype\":\"bf16\",\"raw_g_mean\":-1.0,\"raw_g_std\":0.35,\"route\":\"ascendc\",\"safe_gate\":true,\"scale\":0.125,\"seed\":2027119125,\"seed_slot\":0,\"soc\":\"ascend910b\",\"state_v_first\":false,\"use_beta_sigmoid_in_kernel\":false,\"use_exp2\":true,\"use_gate_in_kernel\":true,\"v_std\":0.2,\"with_bias\":false,\"with_l2\":false,\"source_worktool_case_id\":7725}",
+        "backward": false
+      }
+    ],
+    "save_name": "chunk_kda_bwd_A2"
   }
 ]
