@@ -11,6 +11,7 @@
  * \file aclnn_recurrent_kda.cpp
  * \brief
  */
+#include "graph/utils/type_utils.h"
 #include "op_common/log/log.h"
 #include "aclnn_recurrent_kda.h"
 #include "recurrent_kda.h"
@@ -90,7 +91,7 @@ std::string TensorDescription(const aclTensor *tensor)
         if (i != 0) result += ",";
         result += std::to_string(tensor->GetViewStrides()[i]);
     }
-    return result + "],dtype=" + std::to_string(static_cast<int>(tensor->GetDataType()));
+    return result + "],dtype=" + ge::TypeUtils::DataTypeToSerialString(tensor->GetDataType());
 }
 
 void ReportInvalid(const RecurrentKdaParams &params, const char *name, const char *format, ...)
@@ -109,7 +110,7 @@ void ReportInvalid(const RecurrentKdaParams &params, const char *name, const cha
         "; ssm_state_indices " + TensorDescription(params.ssmStateIndicesOptional) +
         "; num_accepted_tokens " + TensorDescription(params.numAcceptedTokensOptional) +
         "; A_log " + TensorDescription(params.aLogOptional) + "; dt_bias " + TensorDescription(params.dtBiasOptional) +
-        "; layout=" + (params.layout == nullptr ? std::string("BSND (default)") : std::string(params.layout)) +
+        "; layout=" + (params.layout == nullptr ? std::string("nullptr") : std::string(params.layout)) +
         "; scale=" + std::to_string(params.scale) +
         "; output_final_state=" + std::to_string(params.outputFinalState) +
         "; inplace_final_state=" + std::to_string(params.inplaceFinalState) +
@@ -290,7 +291,7 @@ bool CheckCuSeqlensShape(const aclTensor *cuSeqlens, const char *opName)
     return true;
 }
 
-bool CheckShape(const RecurrentKdaParams &params, RecurrentKdaLayout layout, bool isA5)
+bool CheckShape(const RecurrentKdaParams &params, RecurrentKdaLayout layout, bool extendedContract)
 {
     if (!SameShape(params.query, params.key)) {
         ReportInvalid(params, "query/key/value/gate/beta", "npu_recurrent_kda: query and key must have identical shape.");
@@ -389,7 +390,7 @@ bool CheckShape(const RecurrentKdaParams &params, RecurrentKdaLayout layout, boo
         ReportInvalid(params, "finalState", "npu_recurrent_kda: finalState shape must match initialStateRef.");
         return false;
     }
-    if (isA5) {
+    if (extendedContract) {
         // Reject invalid public State views before enqueueing a copy or reaching
         // tiling. A bad stride is a parameter error, not an internal L0 failure.
         const aclTensor *stateViews[] = {params.initialStateRef, params.finalState};
@@ -424,12 +425,13 @@ bool CheckShape(const RecurrentKdaParams &params, RecurrentKdaLayout layout, boo
             return false;
         }
     }
-    if (isA5 && params.ssmStateIndicesOptional == nullptr && params.numAcceptedTokensOptional != nullptr) {
+    if (extendedContract && params.ssmStateIndicesOptional == nullptr &&
+        params.numAcceptedTokensOptional != nullptr) {
         ReportInvalid(params, "num_accepted_tokens",
                 "npu_recurrent_kda: num_accepted_tokens requires ssm_state_indices.");
         return false;
     }
-    if (isA5 && !params.inplaceFinalState && params.outputFinalState &&
+    if (extendedContract && !params.inplaceFinalState && params.outputFinalState &&
         SameTensorStorage(params.initialStateRef, params.finalState)) {
         ReportInvalid(params, "finalState",
                 "non-inplace output must use storage independent from initialStateRef");
@@ -463,7 +465,7 @@ bool CheckShape(const RecurrentKdaParams &params, RecurrentKdaLayout layout, boo
             return false;
         }
     }
-    if (params.safeGate && (isA5 ? !(params.lowerBound >= -5.0 && params.lowerBound < 0.0) :
+    if (params.safeGate && (extendedContract ? !(params.lowerBound >= -5.0 && params.lowerBound < 0.0) :
                                       (params.lowerBound < -5.0 || params.lowerBound >= 0.0))) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON("aclnnRecurrentKda", "lower_bound",
             std::to_string(params.lowerBound), "must be in [-5, 0) when safe_gate=True");
@@ -481,7 +483,7 @@ bool CheckNotNull(const RecurrentKdaParams &params)
     };
     for (const auto &item : required) {
         if (item.first == nullptr) {
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("aclnnRecurrentKda", item.second, "input argument must not be nullptr");
+            OP_LOGE_WITH_INVALID_INPUT("aclnnRecurrentKda", item.second);
             return false;
         }
     }
@@ -521,7 +523,7 @@ bool CheckDtypeValid(const RecurrentKdaParams &params)
     return true;
 }
 
-aclnnStatus DataContiguous(const aclTensor *&tensor, aclOpExecutor *executor)
+aclnnStatus DataContiguous(const aclTensor *&tensor, aclOpExecutor *executor, const char *name)
 {
     if (tensor == nullptr) {
         return ACLNN_SUCCESS;
@@ -540,7 +542,7 @@ aclnnStatus DataContiguousIfNeeded(
     if (!needsContiguous) {
         return ACLNN_SUCCESS;
     }
-    return DataContiguous(tensor, executor);
+    return DataContiguous(tensor, executor, "tensor");
 }
 
 aclnnStatus CreateViewIfNonContiguous(const aclTensor *&tensor, aclOpExecutor *executor)
@@ -618,25 +620,25 @@ aclnnStatus PreProcess(
     if (DataContiguousIfNeeded(params.value, valueNeedsContiguous, executor) != ACLNN_SUCCESS) {
         return ACLNN_ERR_INNER_NULLPTR;
     }
-    if (DataContiguous(params.gate, executor) != ACLNN_SUCCESS) {
+    if (DataContiguous(params.gate, executor, "gate") != ACLNN_SUCCESS) {
         return ACLNN_ERR_INNER_NULLPTR;
     }
-    if (DataContiguous(params.beta, executor) != ACLNN_SUCCESS) {
+    if (DataContiguous(params.beta, executor, "beta") != ACLNN_SUCCESS) {
         return ACLNN_ERR_INNER_NULLPTR;
     }
-    if (DataContiguous(params.cuSeqlensOptional, executor) != ACLNN_SUCCESS) {
+    if (DataContiguous(params.cuSeqlensOptional, executor, "cuSeqlens") != ACLNN_SUCCESS) {
         return ACLNN_ERR_INNER_NULLPTR;
     }
-    if (DataContiguous(params.ssmStateIndicesOptional, executor) != ACLNN_SUCCESS) {
+    if (DataContiguous(params.ssmStateIndicesOptional, executor, "ssmStateIndices") != ACLNN_SUCCESS) {
         return ACLNN_ERR_INNER_NULLPTR;
     }
-    if (DataContiguous(params.aLogOptional, executor) != ACLNN_SUCCESS) {
+    if (DataContiguous(params.aLogOptional, executor, "aLog") != ACLNN_SUCCESS) {
         return ACLNN_ERR_INNER_NULLPTR;
     }
-    if (DataContiguous(params.dtBiasOptional, executor) != ACLNN_SUCCESS) {
+    if (DataContiguous(params.dtBiasOptional, executor, "dtBias") != ACLNN_SUCCESS) {
         return ACLNN_ERR_INNER_NULLPTR;
     }
-    if (DataContiguous(params.numAcceptedTokensOptional, executor) != ACLNN_SUCCESS) {
+    if (DataContiguous(params.numAcceptedTokensOptional, executor, "numAcceptedTokens") != ACLNN_SUCCESS) {
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (params.ssmStateIndicesOptional == nullptr && params.numAcceptedTokensOptional != nullptr) {
@@ -691,6 +693,9 @@ aclnnStatus aclnnRecurrentKdaGetWorkspaceSize(
 
     auto uniqueExecutor = CREATE_EXECUTOR();
     if (uniqueExecutor.get() == nullptr) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "executor",
+            "executor is nullptr");
         return ACLNN_ERR_INNER_CREATE_EXECUTOR;
     }
     auto executorPtr = uniqueExecutor.get();
@@ -701,10 +706,14 @@ aclnnStatus aclnnRecurrentKdaGetWorkspaceSize(
                               useQkL2normInKernel, useGateInKernel, useBetaSigmoidInKernel,
                               allowNegEigval, safeGate, lowerBound, stateVFirst, attnOut, finalState};
 
-    if (!CheckNotNull(params)) return ACLNN_ERR_PARAM_INVALID;
+    if (!CheckNotNull(params)) return ACLNN_ERR_PARAM_NULLPTR;
     if (!CheckDtypeValid(params)) return ACLNN_ERR_PARAM_INVALID;
+    if (params.layout == nullptr) {
+        ReportInvalid(params, "layout", "layout must be BSND or TND.");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
     RecurrentKdaLayout parsedLayout = RecurrentKdaLayout::BSND;
-    if (params.layout != nullptr && std::strcmp(params.layout, "BSND") != 0) {
+    if (std::strcmp(params.layout, "BSND") != 0) {
         if (std::strcmp(params.layout, "TND") != 0) {
             ReportInvalid(params, "layout", "layout must be BSND or TND.");
             return ACLNN_ERR_PARAM_INVALID;
@@ -712,7 +721,9 @@ aclnnStatus aclnnRecurrentKdaGetWorkspaceSize(
         parsedLayout = RecurrentKdaLayout::TND;
     }
     const bool isA5 = GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_3510;
-    if (!CheckShape(params, parsedLayout, isA5)) return ACLNN_ERR_PARAM_INVALID;
+    const bool isA6 = GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_9201;
+    const bool extendedContract = isA5 || isA6;
+    if (!CheckShape(params, parsedLayout, extendedContract)) return ACLNN_ERR_PARAM_INVALID;
     bool querySupportsDirect = false, keySupportsDirect = false, valueSupportsDirect = false;
     if (!CheckQkvMaterializationSafety(params.query, parsedLayout, "query", querySupportsDirect) ||
         !CheckQkvMaterializationSafety(params.key, parsedLayout, "key", keySupportsDirect) ||
@@ -727,20 +738,29 @@ aclnnStatus aclnnRecurrentKdaGetWorkspaceSize(
     const aclnnStatus preprocessStatus =
         PreProcess(params, queryNeedsContiguous, keyNeedsContiguous, valueNeedsContiguous, executorPtr);
     if (preprocessStatus != ACLNN_SUCCESS) {
-        return isA5 ? preprocessStatus : ACLNN_ERR_PARAM_INVALID;
+        return extendedContract ? preprocessStatus : ACLNN_ERR_PARAM_INVALID;
     }
     if (queryUsesDirectView) {
         if (CreateViewIfNonContiguous(params.query, executorPtr) != ACLNN_SUCCESS) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "query",
+                "input tensor contiguous conversion failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
     if (keyUsesDirectView) {
         if (CreateViewIfNonContiguous(params.key, executorPtr) != ACLNN_SUCCESS) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "key",
+                "input tensor contiguous conversion failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
     if (valueUsesDirectView) {
         if (CreateViewIfNonContiguous(params.value, executorPtr) != ACLNN_SUCCESS) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "value",
+                "input tensor contiguous conversion failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -754,6 +774,9 @@ aclnnStatus aclnnRecurrentKdaGetWorkspaceSize(
             initialStateForKernel->GetViewStrides(),
             initialStateForKernel->GetViewOffset());
         if (initialStateForKernel == nullptr) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "alloc",
+                "state kernel tensor allocation failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -766,6 +789,9 @@ aclnnStatus aclnnRecurrentKdaGetWorkspaceSize(
             finalStateForKernel->GetViewStrides(),
             finalStateForKernel->GetViewOffset());
         if (finalStateForKernel == nullptr) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "alloc",
+                "state kernel tensor allocation failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -776,8 +802,7 @@ aclnnStatus aclnnRecurrentKdaGetWorkspaceSize(
     auto result = l0op::RecurrentKda(
         params.query, params.key, params.value, params.gate, params.beta, initialStateForKernel,
         params.cuSeqlensOptional, params.ssmStateIndicesOptional, params.aLogOptional,
-        params.dtBiasOptional, params.numAcceptedTokensOptional,
-        isA5 && params.layout == nullptr ? "BSND" : params.layout, params.scale,
+        params.dtBiasOptional, params.numAcceptedTokensOptional, params.layout, params.scale,
         params.outputFinalState, params.inplaceFinalState, params.useQkL2normInKernel,
         params.useGateInKernel, params.useBetaSigmoidInKernel, params.allowNegEigval,
         params.safeGate, params.lowerBound, params.stateVFirst, params.attnOut,
@@ -789,7 +814,7 @@ aclnnStatus aclnnRecurrentKdaGetWorkspaceSize(
     }
     if (params.inplaceFinalState && params.outputFinalState &&
         !SameTensorView(params.finalState, params.initialStateRef)) {
-        const bool copyFailed = isA5 ?
+        const bool copyFailed = extendedContract ?
             CopyStateView(result[1], finalStateForKernel, executorPtr) != ACLNN_SUCCESS :
             l0op::ViewCopy(result[1], params.finalState, executorPtr) == nullptr;
         if (copyFailed) {

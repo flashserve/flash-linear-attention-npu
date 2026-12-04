@@ -1,3 +1,4 @@
+#include "op_common/log/log.h"
 #include "chunk_kda_bwd.h"
 
 #include "opdev/make_op_executor.h"
@@ -66,8 +67,9 @@ ChunkKdaBwdOutputs ChunkKdaBwd(
                 disableRecompute, useExp2, stateVFirst,
                 deferGatePost));
     if (ret != ACLNN_SUCCESS) {
-        OP_LOGE(ACLNN_ERR_PARAM_INVALID,
-                "ADD_TO_LAUNCHER_LIST_AICORE ChunkKdaBwd failed.");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "ChunkKdaBwd", "Kernel Launch",
+            "kernel launch failed");
         return {};
     }
     if (deferGatePost) {
@@ -87,8 +89,9 @@ ChunkKdaBwdOutputs ChunkKdaBwd(
                 OP_ATTR(chunkSize, safeGate, lowerBound, false));
         }
         if (ret != ACLNN_SUCCESS) {
-            OP_LOGE(ACLNN_ERR_PARAM_INVALID,
-                    "ADD_TO_LAUNCHER_LIST_AICORE GatePost failed.");
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                "ChunkKdaBwd", "Kernel Launch",
+                "kernel launch failed");
             return {};
         }
     }

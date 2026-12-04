@@ -3,6 +3,8 @@
  * BSD 3-Clause License.
  */
 
+// Load structured reporters before opdev's legacy logging macros. The opdev
+// headers must retain their logging convention for CHECK_RET and DFX helpers.
 #include "op_common/log/log.h"
 #include "graph/utils/type_utils.h"
 #include "aclnn_chunk_gated_delta_rule_fwd_prepare.h"
@@ -24,6 +26,7 @@
 #include "opdev/shape_utils.h"
 #include "opdev/tensor_view_utils.h"
 #include <cstdint>
+#include <string>
 
 using namespace op;
 
@@ -291,7 +294,11 @@ static aclnnStatus CheckA2PrepareMetadata(const ChunkGatedDeltaRuleFwdPreparePar
     if (params.cuSeqlensOptional == nullptr) return ACLNN_SUCCESS;
     const auto &cu = *params.cuSeqlensOptional;
     const auto &indices = *params.chunkIndicesOptional;
-    if (!(cu.Size() >= 2 && cu[0] == 0 && cu[cu.Size() - 1] == tokens)) {
+    if (cu.Size() < 2) {
+        OP_LOGE_FOR_INVALID_LISTSIZE(OP_NAME, "cuSeqlens", std::to_string(cu.Size()), ">= 2");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (!(cu[0] == 0 && cu[cu.Size() - 1] == tokens)) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "cuSeqlens[0],cuSeqlens[last]",
             std::to_string(cu.Size()) + " entries, first=" + std::to_string(cu[0]) +
@@ -429,10 +436,9 @@ static aclnnStatus CheckShape(const ChunkGatedDeltaRuleFwdPrepareParams &params)
         return ACLNN_ERR_PARAM_INVALID;
     }
     const int64_t ratio = HV / HK;
-    if (!(ratio >= 1 && ratio <= (IsA2PrepareSoc() ? 16 : 4))) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-            OP_NAME, "Hv/Hk", std::to_string(ratio),
-            IsA2PrepareSoc() ? "Hv/Hk must be in [1,16] on A2/A3" : "Hv/Hk must be in [1,4] on Ascend950");
+    if (!(ratio >= 1 && ratio <= 16)) {
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(OP_NAME, "Hv/Hk", std::to_string(ratio),
+                                             "Hv/Hk must be in [1,16]");
         return ACLNN_ERR_PARAM_INVALID;
     }
 
@@ -538,7 +544,6 @@ static aclnnStatus DataContiguous(const aclTensor *&tensor, aclOpExecutor *execu
     }
     tensor = l0op::Contiguous(tensor, executor);
     if (!(tensor != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: tensor != nullptr failed", __func__);
         return ACLNN_ERR_INNER_NULLPTR;
     }
     return ACLNN_SUCCESS;
@@ -555,32 +560,46 @@ static aclnnStatus OptionalDataContiguous(const aclTensor *&tensor, aclOpExecuto
 static aclnnStatus ParamsDataContiguous(ChunkGatedDeltaRuleFwdPrepareParams &params, aclOpExecutor *executorPtr)
 {
     if (!(DataContiguous(params.q, executorPtr) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "Contiguous q failed.", __func__);
-        return ACLNN_ERR_PARAM_INVALID;
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "q",
+            "input tensor contiguous conversion failed");
+        return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(DataContiguous(params.k, executorPtr) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "Contiguous k failed.", __func__);
-        return ACLNN_ERR_PARAM_INVALID;
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "k",
+            "input tensor contiguous conversion failed");
+        return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(DataContiguous(params.v, executorPtr) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "Contiguous v failed.", __func__);
-        return ACLNN_ERR_PARAM_INVALID;
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "v",
+            "input tensor contiguous conversion failed");
+        return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(DataContiguous(params.g, executorPtr) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "Contiguous g failed.", __func__);
-        return ACLNN_ERR_PARAM_INVALID;
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "g",
+            "input tensor contiguous conversion failed");
+        return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(DataContiguous(params.beta, executorPtr) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "Contiguous beta failed.", __func__);
-        return ACLNN_ERR_PARAM_INVALID;
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "beta",
+            "input tensor contiguous conversion failed");
+        return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(OptionalDataContiguous(params.aLogOptional, executorPtr) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "Contiguous aLog failed.", __func__);
-        return ACLNN_ERR_PARAM_INVALID;
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "aLog",
+            "input tensor contiguous conversion failed");
+        return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(OptionalDataContiguous(params.dtBiasOptional, executorPtr) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "Contiguous dtBias failed.", __func__);
-        return ACLNN_ERR_PARAM_INVALID;
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "dtBias",
+            "input tensor contiguous conversion failed");
+        return ACLNN_ERR_INNER_NULLPTR;
     }
     return ACLNN_SUCCESS;
 }
@@ -642,7 +661,9 @@ static aclnnStatus MakeA2PrepareCompute(const ChunkGatedDeltaRuleFwdPrepareParam
     compute.qRstdOptional = shadow(params.qRstdOptional); compute.kRstdOptional = shadow(params.kRstdOptional);
     compute.betaEffOptional = shadow(params.betaEffOptional);
     if (!(compute.q && compute.k && compute.v && compute.g && compute.beta && compute.gOut && compute.wOut && compute.uOut && compute.aOut && (!params.aLogOptional || compute.aLogOptional) && (!params.dtBiasOptional || compute.dtBiasOptional) && (!params.qHatOptional || (compute.qHatOptional && compute.kHatOptional && compute.qRstdOptional && compute.kRstdOptional)) && (!params.betaEffOptional || compute.betaEffOptional))) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: (compute.q && compute.k && compute.v && compute.g && compute.beta && compute.gOut && compute.wOut && compute.uOut && compute.aOut && (!params.aLogOptional || compute.aLogOptional) && (!params.dtBiasOptional || compute.dtBiasOptional) && (!params.qHatOptional || (compute.qHatOptional && compute.kHatOptional && compute.qRstdOptional && compute.kRstdOptional)) && (!params.betaEffOptional || compute.betaEffOptional)) failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "Cast",
+            "L0 interface execution failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     return ACLNN_SUCCESS;
@@ -655,7 +676,9 @@ static aclnnStatus ViewCopyIfPresent(const aclTensor *src, const aclTensor *dst,
     }
     auto copied = l0op::ViewCopy(src, dst, executor);
     if (!(copied != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: copied != nullptr failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "ViewCopy",
+            "L0 interface execution failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     return ACLNN_SUCCESS;
@@ -717,6 +740,15 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwdPrepareGetWorkspaceSize(
         chunkSize, allowNegEigval, useExp2, outputA, gOut, wOut, uOut, aOut,
         qHatOptional, kHatOptional, qRstdOptional, kRstdOptional, betaEffOptional};
 
+    if (workspaceSize == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "workspaceSize");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (executor == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "executor");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+
     L2_DFX_PHASE_1(aclnnChunkGatedDeltaRuleFwdPrepare,
                    DFX_IN(q, k, v, g, beta, aLogOptional, dtBiasOptional, cuSeqlensOptional,
                           chunkIndicesOptional, chunkSize, allowNegEigval, useExp2, outputA),
@@ -725,8 +757,9 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwdPrepareGetWorkspaceSize(
 
     auto uniqueExecutor = CREATE_EXECUTOR();
     if (uniqueExecutor.get() == nullptr) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME,
-                           "%s: CREATE_EXECUTOR returned nullptr; propagate the resource first error.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "executor",
+            "executor is nullptr");
         return ACLNN_ERR_INNER_CREATE_EXECUTOR;
     }
     auto executorPtr = uniqueExecutor.get();
@@ -737,16 +770,18 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwdPrepareGetWorkspaceSize(
             return checkStatus;
         }
     };
-    if (!(ParamsDataContiguous(params, executorPtr) == ACLNN_SUCCESS)) {
-        
-        return ACLNN_ERR_PARAM_INVALID;
+    const aclnnStatus contigParams = ParamsDataContiguous(params, executorPtr);
+    if (contigParams != ACLNN_SUCCESS) {
+        return contigParams;
     }
 
     const bool a2 = IsA2PrepareSoc();
     auto compute = params;
     if (a2) {
         if (!(MakeA2PrepareCompute(params, compute, executorPtr) == ACLNN_SUCCESS)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: MakeA2PrepareCompute(params, compute, executorPtr) == ACLNN_SUCCESS failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "MakeA2PrepareCompute",
+                "internal stage execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -758,66 +793,84 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwdPrepareGetWorkspaceSize(
         compute.gOut, compute.wOut, compute.uOut, compute.aOut, compute.qHatOptional, compute.kHatOptional,
         compute.qRstdOptional, compute.kRstdOptional, compute.betaEffOptional, executorPtr);
     if (!(result[0] != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(
-            OP_NAME, "%s: operator returned no output; see the preceding tiling/impl error for the root cause",
-            __func__);
-        return ACLNN_ERR_PARAM_INVALID;
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "ChunkGatedDeltaRuleFwdPrepare",
+            "L0 interface execution failed");
+        return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(result[1] != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(
-            OP_NAME, "%s: operator returned no output; see the preceding tiling/impl error for the root cause",
-            __func__);
-        return ACLNN_ERR_PARAM_INVALID;
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "ChunkGatedDeltaRuleFwdPrepare",
+            "L0 interface execution failed");
+        return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(result[2] != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(
-            OP_NAME, "%s: operator returned no output; see the preceding tiling/impl error for the root cause",
-            __func__);
-        return ACLNN_ERR_PARAM_INVALID;
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "ChunkGatedDeltaRuleFwdPrepare",
+            "L0 interface execution failed");
+        return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(result[3] != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(
-            OP_NAME, "%s: operator returned no output; see the preceding tiling/impl error for the root cause",
-            __func__);
-        return ACLNN_ERR_PARAM_INVALID;
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "ChunkGatedDeltaRuleFwdPrepare",
+            "L0 interface execution failed");
+        return ACLNN_ERR_INNER_NULLPTR;
     }
 
     if (!(ViewCopyIfPresent(result[0], params.gOut, executorPtr) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: ViewCopyIfPresent(result[0], params.gOut, executorPtr) == ACLNN_SUCCESS failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "g",
+            "output tensor conversion failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(ViewCopyIfPresent(result[1], params.wOut, executorPtr) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: ViewCopyIfPresent(result[1], params.wOut, executorPtr) == ACLNN_SUCCESS failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "w",
+            "output tensor conversion failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(ViewCopyIfPresent(result[2], params.uOut, executorPtr) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: ViewCopyIfPresent(result[2], params.uOut, executorPtr) == ACLNN_SUCCESS failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "u",
+            "output tensor conversion failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!a2 || params.outputA) {
         if (!(ViewCopyIfPresent(result[3], params.aOut, executorPtr) == ACLNN_SUCCESS)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: ViewCopyIfPresent(result[3], params.aOut, executorPtr) == ACLNN_SUCCESS failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "outputA",
+                "output tensor conversion failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
     if (!(ViewCopyIfPresent(result[4], params.qHatOptional, executorPtr) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: ViewCopyIfPresent(result[4], params.qHatOptional, executorPtr) == ACLNN_SUCCESS failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "qHatOptional",
+            "output tensor conversion failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(ViewCopyIfPresent(result[5], params.kHatOptional, executorPtr) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: ViewCopyIfPresent(result[5], params.kHatOptional, executorPtr) == ACLNN_SUCCESS failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "kHatOptional",
+            "output tensor conversion failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(ViewCopyIfPresent(result[6], params.qRstdOptional, executorPtr) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: ViewCopyIfPresent(result[6], params.qRstdOptional, executorPtr) == ACLNN_SUCCESS failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "qRstdOptional",
+            "output tensor conversion failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(ViewCopyIfPresent(result[7], params.kRstdOptional, executorPtr) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: ViewCopyIfPresent(result[7], params.kRstdOptional, executorPtr) == ACLNN_SUCCESS failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "kRstdOptional",
+            "output tensor conversion failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(ViewCopyIfPresent(result[8], params.betaEffOptional, executorPtr) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: ViewCopyIfPresent(result[8], params.betaEffOptional, executorPtr) == ACLNN_SUCCESS failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "betaEffOptional",
+            "output tensor conversion failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
 
@@ -830,9 +883,12 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwdPrepare(
     void *workspace, uint64_t workspaceSize, aclOpExecutor *executor, aclrtStream stream)
 {
     L2_DFX_PHASE_2(aclnnChunkGatedDeltaRuleFwdPrepare);
-    if (!(CommonOpExecutorRun(workspace, workspaceSize, executor, stream) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "This is an error in ChunkGatedDeltaRuleFwdPrepare launch aicore.", __func__);
-        return ACLNN_ERR_INNER;
+    const aclnnStatus runRet = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
+    if (runRet != ACLNN_SUCCESS) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "executor",
+            "executor execution failed");
+        return runRet;
     }
     return ACLNN_SUCCESS;
 }

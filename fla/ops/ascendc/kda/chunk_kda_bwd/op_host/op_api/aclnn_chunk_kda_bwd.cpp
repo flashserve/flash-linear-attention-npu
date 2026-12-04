@@ -7,6 +7,7 @@
 #include "aclnn_kernels/cast.h"
 #include "aclnn_kernels/contiguous.h"
 #include "opdev/tensor_view_utils.h"
+#include "opdev/platform.h"
 #ifdef KDA_BWD_STAGES_ARCH22
 #include "../../../chunk_kda_bwd_prepare/op_host/op_api/chunk_kda_bwd_prepare.h"
 #include "../../../chunk_kda_bwd_finalize/op_host/op_api/chunk_kda_bwd_finalize.h"
@@ -21,6 +22,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <vector>
 #include <utility>
 
@@ -33,6 +35,20 @@
 using namespace op;
 
 static constexpr const char *OP_NAME = "aclnnChunkKdaBwd";
+
+// 本地实现：避免新增公共头（PR 范围约束）；如后续抽公共 helper 再合并。
+static std::string NpuArchName()
+{
+    switch (op::GetCurrentPlatformInfo().GetCurNpuArch()) {
+        case NpuArch::DAV_2201:
+            return "DAV_2201";
+        case NpuArch::DAV_3510:
+            return "DAV_3510";
+        default:
+            return std::to_string(
+                static_cast<int32_t>(op::GetCurrentPlatformInfo().GetCurNpuArch()));
+    }
+}
 
 namespace {
 
@@ -78,6 +94,14 @@ bool MatchesTensor(const aclTensor *tensor, const op::Shape &shape, DataType dty
 {
     return tensor && tensor->GetViewShape() == shape &&
         tensor->GetDataType() == dtype && IsContiguous(tensor);
+}
+
+// Null-safe description for error messages: a missing optional tensor must not
+// be dereferenced while the shape check is still deciding what failed.
+std::string ShapeDesc(const aclTensor *tensor)
+{
+    return tensor == nullptr ? std::string("<missing>")
+                             : std::string(op::ToString(tensor->GetViewShape()).GetString());
 }
 
 // Head/token exchange for both Token tensors and their scalar gradients.
@@ -160,8 +184,35 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
         DFX_OUT(dqOut, dkOut, dvOut, dbOut, dgOut, dh0OutOptional,
                 dAOutOptional, dBiasOutOptional));
 
-    if (workspaceSize == nullptr || executor == nullptr) {
-        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "workspaceSize,executor");
+    if (workspaceSize == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "workspaceSize");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (executor == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "executor");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+
+#ifndef KDA_BWD_STAGES_ARCH22
+    // 平台能力优先于入参校验：A5 上单布局反向整体不支持，先报能力缺失。
+    OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+        OP_NAME, "soc", NpuArchName(),
+        "single-layout backward supports NpuArch DAV_2201 only; DAV_3510 requires the fused backward");
+    return ACLNN_ERR_PARAM_INVALID;
+#endif
+    const aclTensor *requiredLive[] = {q, k, v, beta, aqk, akk, dO, dqOut, dkOut, dvOut, dbOut, dgOut};
+    const char *requiredLiveNames[] = {"q", "k", "v", "beta", "aqk", "akk", "dO",
+                                       "dqOut", "dkOut", "dvOut", "dbOut", "dgOut"};
+    for (size_t i = 0; i < sizeof(requiredLive) / sizeof(requiredLive[0]); ++i) {
+        if (requiredLive[i] == nullptr) {
+            OP_LOGE_WITH_INVALID_INPUT(OP_NAME, requiredLiveNames[i]);
+            return ACLNN_ERR_PARAM_NULLPTR;
+        }
+    }
+    // q_rstd/k_rstd 保持“可选、成对”：两者同为 null 合法，只给一侧才报必填为空。
+    if ((qRstdOptional == nullptr) != (kRstdOptional == nullptr)) {
+        OP_LOGE_WITH_INVALID_INPUT(
+            OP_NAME, qRstdOptional == nullptr ? "q_rstd" : "k_rstd");
         return ACLNN_ERR_PARAM_NULLPTR;
     }
     if (!useGateInKernel) {
@@ -169,13 +220,18 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
             OP_NAME, "useGateInKernel", "false", "use_gate_in_kernel must be true");
         return ACLNN_ERR_PARAM_INVALID;
     }
-#ifdef KDA_BWD_STAGES_ARCH22
-    for (const auto *tensor : {q, k, v, beta, aqk, akk, dO, dqOut, dkOut, dvOut, dbOut, dgOut}) {
-        if (tensor == nullptr) {
-            OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "q,k,v,beta,aqk,akk,dO,dq,dk,dv,d_beta,d_g");
+    // Gate inputs become required once use_gate_in_kernel is on; check them
+    // before the remaining constraints and shape validation.
+    // dAOut 允许为空：为空时由后续流程按 [H] 自动分配，因此只要求 raw_g/a_log。
+    const aclTensor *gateRequired[] = {rawGOptional, aLogOptional};
+    const char *gateRequiredNames[] = {"raw_g", "a_log"};
+    for (size_t i = 0; i < sizeof(gateRequired) / sizeof(gateRequired[0]); ++i) {
+        if (gateRequired[i] == nullptr) {
+            OP_LOGE_WITH_INVALID_INPUT(OP_NAME, gateRequiredNames[i]);
             return ACLNN_ERR_PARAM_NULLPTR;
         }
     }
+#ifdef KDA_BWD_STAGES_ARCH22
     if (!safeGate) {
         const std::vector<const char *> keys = {"param_name", "op_name", "incorrect_value", "correct_value"};
         const std::vector<const char *> values = {"safe_gate", "aclnnChunkKdaBwd", "false", "true on A2/A3"};
@@ -200,20 +256,9 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
         return ACLNN_ERR_PARAM_INVALID;
     }
     if ((cuSeqlensOptional == nullptr) != (chunkIndicesOptional == nullptr)) {
-        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-            OP_NAME, "cuSeqlens,chunkIndices",
-            std::string(cuSeqlensOptional == nullptr ? "cuSeqlens=absent" : "cuSeqlens=present") + "," +
-                (chunkIndicesOptional == nullptr ? "chunkIndices=absent" : "chunkIndices=present"),
-            "cuSeqlens and chunkIndices must be supplied together");
-        return ACLNN_ERR_PARAM_INVALID;
-    }
-    if ((qRstdOptional == nullptr) != (kRstdOptional == nullptr)) {
-        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-            OP_NAME, "q_rstd,k_rstd",
-            std::string(qRstdOptional == nullptr ? "q_rstd=absent" : "q_rstd=present") + "," +
-                (kRstdOptional == nullptr ? "k_rstd=absent" : "k_rstd=present"),
-            "q_rstd and k_rstd must appear together");
-        return ACLNN_ERR_PARAM_INVALID;
+        OP_LOGE_WITH_INVALID_INPUT(
+            OP_NAME, cuSeqlensOptional == nullptr ? "cu_seqlens" : "chunk_indices");
+        return ACLNN_ERR_PARAM_NULLPTR;
     }
     if (allowNegEigval && !useBetaSigmoidInKernel) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
@@ -283,16 +328,16 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
           MatchesTensor(akk, matrix, DataType::DT_BF16))) {
         OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
             OP_NAME, "q,k,v,dO,aqk,akk",
-            "q=" + std::string(op::ToString(q->GetViewShape()).GetString()) +
-                ",v=" + std::string(op::ToString(v->GetViewShape()).GetString()) +
-                ",aqk=" + std::string(op::ToString(aqk->GetViewShape()).GetString()),
+            "q=" + ShapeDesc(q) +
+                ",v=" + ShapeDesc(v) +
+                ",aqk=" + ShapeDesc(aqk),
             "BF16 inputs and fixed head-major caches must match the layout");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!(MatchesTensor(beta, betaShape, DataType::DT_BF16) ||
           MatchesTensor(beta, betaShape, DataType::DT_FLOAT))) {
         OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
-            OP_NAME, "beta", std::string(op::ToString(beta->GetViewShape()).GetString()),
+            OP_NAME, "beta", ShapeDesc(beta),
             "beta must be the original token-major BF16/FP32 input");
         return ACLNN_ERR_PARAM_INVALID;
     }
@@ -309,8 +354,8 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
           MatchesTensor(kRstdOptional, scalar, DataType::DT_FLOAT))) {
         OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
             OP_NAME, "q_rstd,k_rstd",
-            "q_rstd=" + std::string(op::ToString(qRstdOptional->GetViewShape()).GetString()) +
-                ",k_rstd=" + std::string(op::ToString(kRstdOptional->GetViewShape()).GetString()),
+            "q_rstd=" + ShapeDesc(qRstdOptional) +
+                ",k_rstd=" + ShapeDesc(kRstdOptional),
             "rstd must be a head-major FP32 pair");
         return ACLNN_ERR_PARAM_INVALID;
     }
@@ -318,8 +363,8 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
           MatchesTensor(dkOut, outputToken, k->GetDataType()))) {
         OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
             OP_NAME, "dq,dk",
-            "dq=" + std::string(op::ToString(dqOut->GetViewShape()).GetString()) +
-                ",dk=" + std::string(op::ToString(dkOut->GetViewShape()).GetString()),
+            "dq=" + ShapeDesc(dqOut) +
+                ",dk=" + ShapeDesc(dkOut),
             "dq/dk must match the layout and q/k dtype");
         return ACLNN_ERR_PARAM_INVALID;
     }
@@ -328,9 +373,9 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
           MatchesTensor(dgOut, gateToken, rawGOptional ? rawGOptional->GetDataType() : DataType::DT_FLOAT))) {
         OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
             OP_NAME, "dv,db,dg",
-            "dv=" + std::string(op::ToString(dvOut->GetViewShape()).GetString()) +
-                ",db=" + std::string(op::ToString(dbOut->GetViewShape()).GetString()) +
-                ",dg=" + std::string(op::ToString(dgOut->GetViewShape()).GetString()),
+            "dv=" + ShapeDesc(dvOut) +
+                ",db=" + ShapeDesc(dbOut) +
+                ",dg=" + ShapeDesc(dgOut),
             "dv/db/dg must match the layout");
         return ACLNN_ERR_PARAM_INVALID;
     }
@@ -340,8 +385,8 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
           MatchesTensor(aLogOptional, MakeShape({H}), DataType::DT_FLOAT))) {
         OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
             OP_NAME, "raw_g,a_log",
-            "raw_g=" + std::string(op::ToString(rawGOptional->GetViewShape()).GetString()) +
-                ",a_log=" + std::string(op::ToString(aLogOptional->GetViewShape()).GetString()),
+            "raw_g=" + ShapeDesc(rawGOptional) +
+                ",a_log=" + ShapeDesc(aLogOptional),
             "raw_g must be BF16/FP32 and a_log must be FP32 for gate backward");
         return ACLNN_ERR_PARAM_INVALID;
     }
@@ -349,14 +394,14 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
         !(dtBiasOptional->GetDataType() == DataType::DT_FLOAT && IsContiguous(dtBiasOptional) &&
           dtBiasOptional->GetViewShape().GetShapeSize() == H * 128)) {
         OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
-            OP_NAME, "dt_bias", std::string(op::ToString(dtBiasOptional->GetViewShape()).GetString()),
+            OP_NAME, "dt_bias", ShapeDesc(dtBiasOptional),
             "dt_bias must be contiguous FP32 with H*K elements");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (dAOutOptional != nullptr &&
         !(aLogOptional != nullptr && MatchesTensor(dAOutOptional, MakeShape({H}), DataType::DT_FLOAT))) {
         OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
-            OP_NAME, "dA", std::string(op::ToString(dAOutOptional->GetViewShape()).GetString()),
+            OP_NAME, "dA", ShapeDesc(dAOutOptional),
             "dA must be FP32 [H] and requires a_log");
         return ACLNN_ERR_PARAM_INVALID;
     }
@@ -365,7 +410,7 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
           dBiasOutOptional->GetDataType() == DataType::DT_FLOAT &&
           dBiasOutOptional->GetViewShape().GetShapeSize() == H * 128)) {
         OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
-            OP_NAME, "dbias", std::string(op::ToString(dBiasOutOptional->GetViewShape()).GetString()),
+            OP_NAME, "dbias", ShapeDesc(dBiasOutOptional),
             "dbias must be contiguous FP32 with H*K elements and requires dt_bias");
         return ACLNN_ERR_PARAM_INVALID;
     }
@@ -414,9 +459,9 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
     if (disableRecompute) {
         for (const auto *cache : {wOptional, qgOptional, kgOptional, vNewOptional}) {
             if (!MatchesTensor(cache, token, DataType::DT_BF16)) {
-                OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
+                OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
                     OP_NAME, "w,qg,kg,v_new",
-                    cache == nullptr ? "nullptr" : std::string(op::ToString(cache->GetViewShape()).GetString()),
+                    ShapeDesc(cache),
                     "saved Token cache must be BF16 with the head-major token shape");
                 return ACLNN_ERR_PARAM_INVALID;
             }
@@ -425,8 +470,8 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
               MatchesTensor(hOptional, state, DataType::DT_BF16))) {
             OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
                 OP_NAME, "gk,h",
-                "gk=" + std::string(op::ToString(gk->GetViewShape()).GetString()) +
-                    ",h=" + std::string(op::ToString(hOptional->GetViewShape()).GetString()),
+                "gk=" + ShapeDesc(gk) +
+                    ",h=" + ShapeDesc(hOptional),
                 "saved gk must be FP32 token-major and h must be BF16 chunk-major");
             return ACLNN_ERR_PARAM_INVALID;
         }
@@ -444,12 +489,15 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
     }
     auto uniqueExecutor = CREATE_EXECUTOR();
     if (uniqueExecutor.get() == nullptr) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME,
-                           "%s: CREATE_EXECUTOR returned nullptr; propagate the resource first error.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "executor",
+            "executor is nullptr");
         return ACLNN_ERR_INNER_CREATE_EXECUTOR;
     }
     if (!(uniqueExecutor.get())) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: uniqueExecutor.get() failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "executor",
+            "executor is nullptr");
         return ACLNN_ERR_INNER_CREATE_EXECUTOR;
     }
     auto *ex = uniqueExecutor.get();
@@ -463,7 +511,9 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
     // Recompute and Finalize share one head-major beta input.
     const auto *betaHead = useBetaSigmoidInKernel ? betaEffOptional : SwapHeadToken(beta, packed, ex);
     if (!(betaHead)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: betaHead failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "betaHead",
+            "internal stage execution failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     const aclTensor *aLog = aLogOptional;
@@ -472,7 +522,9 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
         const std::vector<float> zeros(static_cast<size_t>(H * 128), 0.0f);
         const auto *flat = ex->ConvertToTensor(zeros.data(), zeros.size(), DataType::DT_FLOAT);
         if (!(flat)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: flat failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "flat",
+                "internal stage execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
         dtBias = l0op::Reshape(flat, MakeShape({H,128}), ex);
@@ -480,7 +532,9 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
         dtBias = l0op::Reshape(dtBias, MakeShape({H,128}), ex);
     }
     if (!(dtBias)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: dtBias failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "dtBias",
+            "internal stage execution failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     const aclTensor *w = wOptional, *qg = qgOptional, *kg = kgOptional;
@@ -491,7 +545,9 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
         const auto *logRecompute = aLog;
         const auto *biasRecompute = dtBias;
         if (!(rawRecompute && logRecompute && biasRecompute)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: rawRecompute && logRecompute && biasRecompute failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "Reshape",
+                "L0 interface execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
         w = alloc(token, DataType::DT_BF16);
@@ -502,7 +558,9 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
         gk = alloc(token, DataType::DT_FLOAT);
         const auto *u = alloc(token, DataType::DT_BF16);
         if (!(w && qg && kg && vNew && h && gk && u)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: w && qg && kg && vNew && h && gk && u failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "Reshape",
+                "L0 interface execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
         const auto result = l0op::ChunkKdaBwdRecompute(
@@ -513,7 +571,9 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
             BatchView(qg, packed, ex), BatchView(kg, packed, ex), BatchView(gk, packed, ex), ex, layout, qRstdOptional != nullptr);
         for (const auto *value : result) {
             if (!(value)) {
-                OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: value failed", __func__);
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    OP_NAME, "value",
+                    "internal stage execution failed");
                 return ACLNN_ERR_INNER_NULLPTR;
             }
         }
@@ -523,7 +583,9 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
             false, chunkSize, true, useExp2, stateVFirst,
             BatchView(h, packed, ex), BatchView(vNew, packed, ex), nullptr, ex);
         if (!(forward[0] && forward[1])) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: forward[0] && forward[1] failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "ChunkFwdH",
+                "L0 interface execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -533,13 +595,17 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
     const auto *dh = alloc(state, DataType::DT_BF16);
     const auto *dvScan = alloc(token, DataType::DT_BF16);
     if (!(dAqk && dvLocal && dqRaw && dh && dvScan)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: dAqk && dvLocal && dqRaw && dh && dvScan failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "ChunkFwdH",
+            "L0 interface execution failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     // Public do is token-major; Prepare and Dhu share one head-major copy.
     const auto *dOHead = SwapHeadToken(dO, packed, ex);
     if (!(dOHead)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: dOHead failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "dOHead",
+            "internal stage execution failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     const auto prepare = l0op::ChunkKdaBwdPrepare(
@@ -548,7 +614,9 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
         dAqk, dvLocal, dqRaw, ex);
     for (const auto *value : prepare) {
         if (!(value)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: value failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "value",
+                "internal stage execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -559,13 +627,17 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
         scale, chunkSize, useExp2, false, BatchView(dh, packed, ex), nullptr,
         BatchView(dvScan, packed, ex), ex);
     if (!(scan[0] && scan[2])) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: scan[0] && scan[2] failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "ChunkGatedDeltaRuleBwdDhu",
+            "L0 interface execution failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     // Finalize converts original gate parameters on-chip.
     const auto *betaFinal = betaHead;
     if (!(betaFinal && (!rawGOptional || rawGOptional) && (!aLogOptional || aLog))) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: betaFinal && (!rawGOptional || rawGOptional) && (!aLogOptional || aLog) failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "ChunkGatedDeltaRuleBwdDhu",
+            "L0 interface execution failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     // Finalize writes q/k/v gradients in layout and gate gradients token-major.
@@ -573,7 +645,9 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
     const auto *dA = dAOutOptional ? dAOutOptional : alloc(MakeShape({H}), DataType::DT_FLOAT);
     const auto *dBias = alloc(MakeShape({H,128}), DataType::DT_FLOAT);
     if (!(dbFinal && dA && dBias)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: dbFinal && dA && dBias failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "ChunkGatedDeltaRuleBwdDhu",
+            "L0 interface execution failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     NormalizeOriginalShapes({q, k, v, gk, rawGOptional, betaFinal, aLog, dtBias,
@@ -588,12 +662,16 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
         dqOut, dkOut, dvOut, dbFinal, dgOut, dA, dBias, ex, layout);
     for (const auto *value : finalize) {
         if (!(value)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: value failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "value",
+                "internal stage execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
     if (!(!dBiasOutOptional || CopyGradient(dBias, dBiasOutOptional, ex))) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "Unable to adapt KDA backward outputs.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "KDA backward outputs",
+            "internal stage execution failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
 #else
@@ -611,7 +689,7 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
     }
     if (chunkSize != 64) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-            OP_NAME, "chunkSize", std::to_string(chunkSize), "ChunkKdaBwd requires chunk_size=64");
+            OP_NAME, "chunkSize", std::to_string(chunkSize), "ChunkKdaBwd requires chunkSize=64");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!disableRecompute) {
@@ -655,7 +733,7 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
     }
     if (useGateInKernel && (rawGOptional == nullptr || aLogOptional == nullptr || dAOutOptional == nullptr)) {
         OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "raw_g,a_log,dA");
-        return ACLNN_ERR_PARAM_INVALID;
+        return ACLNN_ERR_PARAM_NULLPTR;
     }
     if (!useGateInKernel &&
         (rawGOptional != nullptr || aLogOptional != nullptr || dtBiasOptional != nullptr ||
@@ -675,7 +753,7 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
     }
     for (const auto *param : {aLogOptional, dtBiasOptional, dAOutOptional, dBiasOutOptional}) {
         if (param != nullptr && param->GetDataType() != DataType::DT_FLOAT) {
-            OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
+            OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
                 OP_NAME, "a_log,dt_bias,dA,dbias",
                 ge::TypeUtils::DataTypeToSerialString(param->GetDataType()),
                 "a_log, dt_bias and their gradients must be FP32");
@@ -702,7 +780,9 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
     const aclTensor *chunkTensor =
         ConvertIntArrayToTensor(chunkIndicesOptional, executorPtr);
     if (!(!isVarLen || (cuTensor != nullptr && chunkTensor != nullptr))) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "convert varlen metadata to tensors failed.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "cuSeqlens,chunkIndices",
+            "metadata tensor conversion failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
 
@@ -732,7 +812,9 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
     const auto *dgKernel = fp32Output(dgOut);
     const auto *dAKernel = dAOutOptional;
     if (!(dbKernel && dgKernel && (!dAOutOptional || dAKernel))) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: dbKernel && dgKernel && (!dAOutOptional || dAKernel) failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "l0op",
+            "L0 interface execution failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     const aclTensor *dAForKernel = dAKernel ? dAKernel : dgKernel;
@@ -756,16 +838,22 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
         dAForKernel, dBiasForKernel, executorPtr);
     for (size_t i = 0; i < 5; ++i) {
         if (!(result[i] != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: result[i] != nullptr failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "ChunkKdaBwd",
+                "L0 interface execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
     if (!(!useGateInKernel || result[5] != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: !useGateInKernel || result[5] != nullptr failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "ChunkKdaBwd",
+            "L0 interface execution failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(dtBiasOptional == nullptr || result[6] != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: dtBiasOptional == nullptr || result[6] != nullptr failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "ChunkKdaBwd",
+            "L0 interface execution failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
 
@@ -774,7 +862,9 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
         if (!pair.second || pair.first == pair.second) continue;
         const auto *converted = l0op::Cast(pair.first, pair.second->GetDataType(), executorPtr);
         if (!(converted && l0op::ViewCopy(converted, pair.second, executorPtr))) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: converted && l0op::ViewCopy(converted, pair.second, executorPtr) failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "pair",
+                "output tensor conversion failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -790,10 +880,12 @@ extern "C" aclnnStatus aclnnChunkKdaBwd(
     aclrtStream stream)
 {
     L2_DFX_PHASE_2(aclnnChunkKdaBwd);
-    if (!(CommonOpExecutorRun(workspace, workspaceSize, executor, stream) ==
-            ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "ChunkKdaBwd executor launch failed.", __func__);
-        return ACLNN_ERR_INNER;
+    const aclnnStatus runRet = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
+    if (runRet != ACLNN_SUCCESS) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "executor",
+            "executor execution failed");
+        return runRet;
     }
     return ACLNN_SUCCESS;
 }

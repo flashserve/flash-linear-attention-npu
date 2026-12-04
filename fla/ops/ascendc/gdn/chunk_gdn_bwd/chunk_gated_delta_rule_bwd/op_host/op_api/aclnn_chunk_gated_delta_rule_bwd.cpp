@@ -9,38 +9,57 @@
 #include "../../../chunk_gdn_bwd_intra/op_host/op_api/chunk_gdn_bwd_intra.h"
 #include "../../../chunk_gated_delta_rule_bwd_dhu/op_host/op_api/chunk_gated_delta_rule_bwd_dhu.h"
 #include "../../../chunk_gated_delta_rule_bwd_finalize/op_host/op_api/chunk_gated_delta_rule_bwd_finalize.h"
+#include "../../../chunk_gated_delta_rule_bwd_finalize/op_host/arch22/aclnn_chunk_gated_delta_rule_bwd_finalize_output_arch22.h"
 #include "../../../../chunk_gdn_fwd/chunk_fwd_h/op_host/op_api/chunk_fwd_h.h"
 
-#include "aclnn_kernels/common/op_error_check.h"
 #include "aclnn_kernels/cast.h"
 #include "aclnn_kernels/contiguous.h"
 #include "aclnn_kernels/reshape.h"
 #include "aclnn_kernels/transpose.h"
 #include "opdev/common_types.h"
+#include "opdev/platform.h"
 #include "opdev/make_op_executor.h"
 #include "opdev/op_dfx.h"
 #include "opdev/op_executor.h"
 #include "opdev/tensor_view_utils.h"
+#include "opdev/shape_utils.h"
 
 #include <array>
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
+#include <string>
 
 #include "external/aclnn_kernels/aclnn_platform.h"
 
-#include <string>
 
 using namespace op;
 
 static constexpr const char *OP_NAME = "aclnnChunkGatedDeltaRuleBwd";
 
+// 本地实现：避免新增公共头（PR 范围约束）；如后续抽公共 helper 再合并。
+static std::string NpuArchName()
+{
+    switch (op::GetCurrentPlatformInfo().GetCurNpuArch()) {
+        case NpuArch::DAV_2201:
+            return "DAV_2201";
+        case NpuArch::DAV_3510:
+            return "DAV_3510";
+        default:
+            return std::to_string(
+                static_cast<int32_t>(op::GetCurrentPlatformInfo().GetCurNpuArch()));
+    }
+}
+
 namespace {
+
+constexpr int64_t kA5PublishedMaxG = 16;
 
 constexpr int64_t DIM_128 = 128;
 constexpr int64_t CHUNK_64 = 64;
 
-enum class Layout { BNSD, BSND, NTD, TND };
+enum class Layout { BNSD, BSND };
 
 struct ShapeInfo {
     Layout layout = Layout::BNSD;
@@ -111,6 +130,13 @@ bool HasShape(const aclTensor *tensor, std::initializer_list<int64_t> dims)
     return true;
 }
 
+// Null-safe shape description for error messages.
+static std::string ShapeText(const aclTensor *tensor)
+{
+    return tensor == nullptr ? std::string("<missing>")
+                             : std::string(op::ToString(tensor->GetViewShape()).GetString());
+}
+
 bool SameShape(const aclTensor *lhs, const aclTensor *rhs)
 {
     if (lhs == nullptr || rhs == nullptr) {
@@ -137,6 +163,11 @@ bool IsAscend950()
 bool IsDav2201Device()
 {
     return GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2201;
+}
+
+bool IsDav9201Device()
+{
+    return GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_9201;
 }
 
 const aclIntArray *MakePerm(std::initializer_list<int64_t> dims, aclOpExecutor *executor)
@@ -174,14 +205,16 @@ const aclTensor *TransposeContiguous(
     return reshaped;
 }
 
-aclnnStatus MakeContiguous(const aclTensor *&tensor, aclOpExecutor *executor)
+aclnnStatus MakeContiguous(const aclTensor *&tensor, aclOpExecutor *executor, const char *name)
 {
     if (tensor == nullptr || IsContiguous(tensor)) {
         return ACLNN_SUCCESS;
     }
     tensor = l0op::Contiguous(tensor, executor);
     if (!(tensor != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "Contiguous failed.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, name,
+            "input tensor contiguous conversion failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     return ACLNN_SUCCESS;
@@ -193,17 +226,23 @@ aclnnStatus CheckRequiredInputs(const Params &params)
         params.q, params.k, params.v, params.g, params.beta, params.a,
         params.dO, params.dqOut, params.dkOut, params.dvOut,
         params.dBetaOut, params.dGOut};
-    for (const aclTensor *tensor : required) {
-        if (tensor == nullptr) {
-            OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "inputs");
+    const std::array<const char *, 12> names = {
+        "q", "k", "v", "g", "beta", "A", "dO", "dq", "dk", "dv", "dBeta", "dG"};
+    for (size_t i = 0; i < required.size(); ++i) {
+        if (required[i] == nullptr) {
+            OP_LOGE_WITH_INVALID_INPUT(OP_NAME, names[i]);
             return ACLNN_ERR_PARAM_NULLPTR;
         }
     }
+    // 配对/按开关的判空放在 CheckZeroShape 之后（见 CheckParams 开头），
+    // 以保持“空输入零 shape 短路不校验可选参数配对”的既有语义。
     return ACLNN_SUCCESS;
 }
 
 aclnnStatus CheckZeroShape(const Params &params, uint64_t *workspaceSize)
 {
+    // 空输入是合法的零 shape 短路：调用方在 CheckZeroShape 返回后直接
+    // return ACLNN_SUCCESS（workspace=0），这里不能报错，否则会对合法路径打错误日志。
     if (params.q->IsEmpty() || params.k->IsEmpty() || params.v->IsEmpty() ||
         params.g->IsEmpty() || params.beta->IsEmpty() || params.a->IsEmpty() ||
         params.dO->IsEmpty()) {
@@ -216,11 +255,15 @@ aclnnStatus CheckZeroShape(const Params &params, uint64_t *workspaceSize)
 aclnnStatus ViewCopy(const aclTensor *src, const aclTensor *dst, aclOpExecutor *executor)
 {
     if (!(src != nullptr && dst != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "ViewCopy source and destination must not be nullptr.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "const",
+            "output tensor conversion failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(l0op::ViewCopy(src, dst, executor) != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "ViewCopy failed.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "const",
+            "output tensor conversion failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     return ACLNN_SUCCESS;
@@ -247,14 +290,8 @@ int64_t SequenceCount(const Params &params, int64_t batch)
 aclnnStatus CheckMetadata(const Params &params, int64_t tokens)
 {
     const bool varied = params.cuSeqlens != nullptr;
-    if (varied != (params.chunkIndices != nullptr)) {
-        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-            OP_NAME, "cu_seqlens,chunk_indices",
-            std::string(varied ? "cu_seqlens=present" : "cu_seqlens=absent") + "," +
-                (params.chunkIndices != nullptr ? "chunk_indices=present" : "chunk_indices=absent"),
-            "cu_seqlens and chunk_indices must be provided together");
-        return ACLNN_ERR_PARAM_INVALID;
-    }
+    // 配对检查已前移到 CheckParams 开头（161001 + EZ0004）；此处只做形状/计数，
+    // 避免同一约束同时存在 161001 与 161002 两种口径。
     if (!varied) {
         return ACLNN_SUCCESS;
     }
@@ -285,8 +322,13 @@ aclnnStatus CheckMetadata(const Params &params, int64_t tokens)
         }
         const int64_t chunks = (end - begin + params.chunkSize - 1) / params.chunkSize;
         for (int64_t chunk = 0; chunk < chunks; ++chunk) {
-            if (!(offset + 1 < params.chunkIndices->Size() &&
-                  (*params.chunkIndices)[offset] == static_cast<int64_t>(seq) &&
+            if (offset + 1 >= params.chunkIndices->Size()) {
+                OP_LOGE_FOR_INVALID_LISTSIZE(
+                    OP_NAME, "chunk_indices", std::to_string(params.chunkIndices->Size()),
+                    "at least " + std::to_string(offset + 2) + " entries for a complete (sequence,chunk) pair");
+                return ACLNN_ERR_PARAM_INVALID;
+            }
+            if (!((*params.chunkIndices)[offset] == static_cast<int64_t>(seq) &&
                   (*params.chunkIndices)[offset + 1] == chunk)) {
                 OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
                     OP_NAME, "chunk_indices[offset],chunk_indices[offset+1]",
@@ -313,22 +355,18 @@ aclnnStatus ResolveShapeInfo(const Params &params, ShapeInfo &info)
         OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "layout");
         return ACLNN_ERR_PARAM_NULLPTR;
     }
-    if (std::strcmp(params.layout, "BNSD") == 0) {
+    if (std::strcmp(params.layout, "BNSD") == 0 || std::strcmp(params.layout, "NTD") == 0) {
         info.layout = Layout::BNSD;
-    } else if (std::strcmp(params.layout, "BSND") == 0) {
+    } else if (std::strcmp(params.layout, "BSND") == 0 || std::strcmp(params.layout, "TND") == 0) {
         info.layout = Layout::BSND;
-    } else if (std::strcmp(params.layout, "NTD") == 0) {
-        info.layout = Layout::NTD;
-    } else if (std::strcmp(params.layout, "TND") == 0) {
-        info.layout = Layout::TND;
     } else {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
             OP_NAME, "layout", params.layout, "layout must be BNSD, BSND, NTD or TND");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    info.sequenceMajor = info.layout == Layout::BSND || info.layout == Layout::TND;
+    info.sequenceMajor = info.layout == Layout::BSND;
     if (!(params.q->GetViewShape().GetDimNum() == 4 && params.v->GetViewShape().GetDimNum() == 4)) {
-        OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(
+        OP_LOGE_FOR_INVALID_SHAPEDIMS_WITH_REASON(
             OP_NAME, "q,v",
             std::to_string(params.q->GetViewShape().GetDimNum()) + "," +
                 std::to_string(params.v->GetViewShape().GetDimNum()),
@@ -367,55 +405,55 @@ aclnnStatus CheckLayoutShapes(const Params &params, const ShapeInfo &info)
                                  : HasShape(params.v, {info.batch, info.hv, info.tokens, info.valueDim});
     if (!validVShape) {
         OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
-            OP_NAME, "v", std::string(op::ToString(params.v->GetViewShape()).GetString()),
+            OP_NAME, "v", ShapeText(params.v),
             "v shape must follow layout (BNSD/NTD or BSND/TND)");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!(HasShape(params.g, {info.batch, info.tokens, info.hv}) &&
           HasShape(params.beta, {info.batch, info.tokens, info.hv}))) {
-        OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
+        OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
             OP_NAME, "g,beta",
-            "g=" + std::string(op::ToString(params.g->GetViewShape()).GetString()) +
-                ",beta=" + std::string(op::ToString(params.beta->GetViewShape()).GetString()),
+            "g=" + ShapeText(params.g) +
+                ",beta=" + ShapeText(params.beta),
             "g and beta must be BSN [B,T,HV]");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!HasShape(params.dO, {info.batch, info.tokens, info.hv, info.valueDim})) {
         OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
-            OP_NAME, "dO", std::string(op::ToString(params.dO->GetViewShape()).GetString()),
+            OP_NAME, "dO", ShapeText(params.dO),
             "d_o must be BSND [B,T,HV,V]");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!HasShape(params.a, {info.batch, info.hv, info.tokens, params.chunkSize})) {
         OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
-            OP_NAME, "A", std::string(op::ToString(params.a->GetViewShape()).GetString()),
+            OP_NAME, "A", ShapeText(params.a),
             "[B,HV,T,chunkSize]");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!(HasShape(params.dBetaOut, {info.batch, info.tokens, info.hv}) &&
           HasShape(params.dGOut, {info.batch, info.tokens, info.hv}))) {
-        OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
+        OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
             OP_NAME, "dBeta,dG",
-            "dBeta=" + std::string(op::ToString(params.dBetaOut->GetViewShape()).GetString()) +
-                ",dG=" + std::string(op::ToString(params.dGOut->GetViewShape()).GetString()),
+            "dBeta=" + ShapeText(params.dBetaOut) +
+                ",dG=" + ShapeText(params.dGOut),
             "dBeta and dG must be [B,T,HV]");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (params.qRstd != nullptr || params.kRstd != nullptr) {
         if (!(HasShape(params.qRstd, {info.batch, info.hk, info.tokens}) &&
               HasShape(params.kRstd, {info.batch, info.hk, info.tokens}))) {
-            OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
+            OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
                 OP_NAME, "qRstd,kRstd",
-                "qRstd=" + std::string(op::ToString(params.qRstd->GetViewShape()).GetString()) +
-                    ",kRstd=" + std::string(op::ToString(params.kRstd->GetViewShape()).GetString()),
-                "q_rstd and k_rstd must be BNS [B,HK,T]");
+                "qRstd=" + ShapeText(params.qRstd) +
+                    ",kRstd=" + ShapeText(params.kRstd),
+                "q_rstd and k_rstd must both be present with BNS [B,HK,T]");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
     if (params.betaRaw != nullptr) {
         if (!HasShape(params.betaRaw, {info.batch, info.tokens, info.hv})) {
             OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
-                OP_NAME, "betaRaw", std::string(op::ToString(params.betaRaw->GetViewShape()).GetString()),
+                OP_NAME, "betaRaw", ShapeText(params.betaRaw),
                 "beta_raw must be BSN [B,T,HV]");
             return ACLNN_ERR_PARAM_INVALID;
         }
@@ -426,8 +464,10 @@ aclnnStatus CheckLayoutShapes(const Params &params, const ShapeInfo &info)
     if (params.initialState != nullptr) {
         if (!(HasShape(params.initialState, {sequences, info.hv, stateDim0, stateDim1}) &&
               HasShape(params.dh0Out, {sequences, info.hv, stateDim0, stateDim1}))) {
-            OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
-                OP_NAME, "initialState,dh0", "shape mismatch",
+            OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
+                OP_NAME, "initialState,dh0",
+                "initialState=" + ShapeText(params.initialState) +
+                    ",dh0=" + ShapeText(params.dh0Out),
                 "initial_state and dh0 shapes must match state_v_first");
             return ACLNN_ERR_PARAM_INVALID;
         }
@@ -435,7 +475,7 @@ aclnnStatus CheckLayoutShapes(const Params &params, const ShapeInfo &info)
     if (params.dht != nullptr) {
         if (!HasShape(params.dht, {sequences, info.hv, stateDim0, stateDim1})) {
             OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
-                OP_NAME, "dht", std::string(op::ToString(params.dht->GetViewShape()).GetString()),
+                OP_NAME, "dht", ShapeText(params.dht),
                 "dht shape must match state_v_first");
             return ACLNN_ERR_PARAM_INVALID;
         }
@@ -445,10 +485,32 @@ aclnnStatus CheckLayoutShapes(const Params &params, const ShapeInfo &info)
 
 aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
 {
-    if (!IsAscend950() && !IsDav2201Device()) {
+    // 可选参数一旦“成对/按开关”要求存在，缺失同样属于必填为空（161001），
+    // 必须放在形状校验之前，否则形状分支会把缺参报成 161002。
+    if ((params.qRstd == nullptr) != (params.kRstd == nullptr) ||
+        (params.useQkL2normInKernel && params.qRstd == nullptr)) {
+        OP_LOGE_WITH_INVALID_INPUT(
+            OP_NAME, params.qRstd == nullptr ? "q_rstd" : "k_rstd");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if ((params.initialState == nullptr) != (params.dh0Out == nullptr)) {
+        OP_LOGE_WITH_INVALID_INPUT(
+            OP_NAME, params.initialState == nullptr ? "initial_state" : "dh0");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if ((params.cuSeqlens == nullptr) != (params.chunkIndices == nullptr)) {
+        OP_LOGE_WITH_INVALID_INPUT(
+            OP_NAME, params.cuSeqlens == nullptr ? "cu_seqlens" : "chunk_indices");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (params.useBetaSigmoidInKernel && params.betaRaw == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "beta_raw");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (!IsAscend950() && !IsDav2201Device() && !IsDav9201Device()) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
             OP_NAME, "soc", "unsupported",
-            "ChunkGatedDeltaRuleBwd requires NpuArch::DAV_2201 or DAV_3510");
+            "ChunkGatedDeltaRuleBwd requires NpuArch::DAV_2201, DAV_3510 or DAV_9201");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (params.useGateInKernel) {
@@ -458,13 +520,15 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
     }
     if (params.dALogOut != nullptr || params.dDtBiasOut != nullptr) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-            OP_NAME, "dALogOut,dDtBiasOut", "present",
+            OP_NAME, "dALogOut,dDtBiasOut",
+            std::string("dA_log=") + (params.dALogOut != nullptr ? "present" : "absent") +
+                ",dDt_bias=" + (params.dDtBiasOut != nullptr ? "present" : "absent"),
             "d_a_log and d_dt_bias are reserved and must be nullptr");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (params.chunkSize != CHUNK_64) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-            OP_NAME, "chunk_size", std::to_string(params.chunkSize), "chunk_size must be 64");
+            OP_NAME, "chunkSize", std::to_string(params.chunkSize), "chunkSize must be 64");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!std::isfinite(params.scale)) {
@@ -472,12 +536,21 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
             OP_NAME, "scale", std::to_string(params.scale), "scale must be finite");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (!(ResolveShapeInfo(params, info) == ACLNN_SUCCESS)) {
+    {
+        const aclnnStatus checkRet = ResolveShapeInfo(params, info);
+        if (checkRet != ACLNN_SUCCESS) {
+            return checkRet;
+        }
+    }
+    if (IsDav9201Device() && info.sequenceMajor) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+            OP_NAME, "layout", params.layout,
+            "A6 (DAV_9201) supports BNSD/NTD only; BSND/TND is not supported");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!(info.batch > 0 && info.hk > 0 && info.hv > 0 && info.tokens > 0)) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-            OP_NAME, "B,HK,HV,T",
+            OP_NAME, "B/HK/HV/T",
             std::to_string(info.batch) + "," + std::to_string(info.hk) + "," +
                 std::to_string(info.hv) + "," + std::to_string(info.tokens),
             "B/HK/HV/T must be positive");
@@ -485,14 +558,13 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
     }
     if (!(info.keyDim == DIM_128 && info.valueDim == DIM_128)) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-            OP_NAME, "K,V", std::to_string(info.keyDim) + "," + std::to_string(info.valueDim),
+            OP_NAME, "K/V", std::to_string(info.keyDim) + "," + std::to_string(info.valueDim),
             "K and V must both be 128");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (!(info.hv % info.hk == 0 && info.hv / info.hk <= 4)) {
-        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-            OP_NAME, "HK,HV", std::to_string(info.hk) + "," + std::to_string(info.hv),
-            "HV/HK must be an integer in [1, 4]");
+    if (info.hv % info.hk != 0 || info.hv / info.hk > kA5PublishedMaxG) {
+        const std::string actual = "HK=" + std::to_string(info.hk) + ", HV=" + std::to_string(info.hv);
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "HV/HK", actual, "integer in [1, 16]");
         return ACLNN_ERR_PARAM_INVALID;
     }
     {
@@ -511,6 +583,39 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
             OP_NAME, "B", std::to_string(info.batch), "varlen rank-4 input requires B=1");
         return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (info.sequenceMajor) {
+        // DataCopyExtParams expresses the GM row gap in bytes. The same
+        // bound protects public input gathers and gradient output scatters.
+        constexpr uint64_t ROW_BYTES = DIM_128 * sizeof(uint16_t);
+        constexpr uint64_t MAX_HEADS =
+            std::numeric_limits<uint32_t>::max() / ROW_BYTES + 1;
+        const std::string expectedHeads = "<= " + std::to_string(MAX_HEADS) +
+            " for the uint32_t GM row gap in layout=" + params.layout;
+        if (static_cast<uint64_t>(info.hk) > MAX_HEADS) {
+            OP_LOGE_FOR_INVALID_VALUE("aclnnChunkGatedDeltaRuleBwd", "q/k/dq/dk.HK",
+                                      std::to_string(info.hk), expectedHeads);
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+        if (static_cast<uint64_t>(info.hv) > MAX_HEADS) {
+            OP_LOGE_FOR_INVALID_VALUE("aclnnChunkGatedDeltaRuleBwd", "v/dv.HV",
+                                      std::to_string(info.hv), expectedHeads);
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+        uint64_t remaining = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+        for (uint64_t factor : {static_cast<uint64_t>(info.batch),
+                                static_cast<uint64_t>(info.tokens),
+                                static_cast<uint64_t>(info.hv), ROW_BYTES}) {
+            if (factor > remaining) {
+                const std::string actual = "B=" + std::to_string(info.batch) +
+                    ", T=" + std::to_string(info.tokens) + ", HV=" + std::to_string(info.hv);
+                OP_LOGE_FOR_INVALID_VALUES_WITH_REASON("aclnnChunkGatedDeltaRuleBwd",
+                    "v/dv byte address", actual,
+                    "layout=" + std::string(params.layout) + " requires B*T*HV*128*2 <= INT64_MAX");
+                return ACLNN_ERR_PARAM_INVALID;
+            }
+            remaining /= factor;
+        }
     }
     const DataType dtype = params.q->GetDataType();
     if (dtype != DataType::DT_BF16) {
@@ -543,19 +648,12 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
             "g/beta must use BF16 or FP32, and each gradient must match its input dtype");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (params.useQkL2normInKernel && (params.qRstd == nullptr || params.kRstd == nullptr)) {
-        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "qRstd,kRstd");
-        return ACLNN_ERR_PARAM_NULLPTR;
-    }
+    // 重复的空值检查已前移到 CheckRequiredInputs（形状校验之前）。
     if (!params.useQkL2normInKernel && (params.qRstd != nullptr || params.kRstd != nullptr)) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "qRstd,kRstd", "present",
             "q_rstd and k_rstd require Q/K L2Norm backward");
         return ACLNN_ERR_PARAM_INVALID;
-    }
-    if (params.useBetaSigmoidInKernel && params.betaRaw == nullptr) {
-        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "betaRaw");
-        return ACLNN_ERR_PARAM_NULLPTR;
     }
     if (!params.useBetaSigmoidInKernel && params.betaRaw != nullptr) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
@@ -609,14 +707,16 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
     return ACLNN_SUCCESS;
 }
 
-aclnnStatus MakeOutputContiguousArch22(const aclTensor *&tensor, aclOpExecutor *executor)
+aclnnStatus MakeOutputContiguousArch22(const aclTensor *&tensor, aclOpExecutor *executor, const char *name)
 {
     if (tensor != nullptr && !IsContiguous(tensor)) {
         tensor = executor->AllocTensor(tensor->GetViewShape(), tensor->GetDataType(), Format::FORMAT_ND);
         if (!(tensor != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "allocating A2/A3 contiguous output failed.", __func__);
-        return ACLNN_ERR_INNER_NULLPTR;
-    }
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, name,
+                "output tensor conversion failed");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
     }
     return ACLNN_SUCCESS;
 }
@@ -629,56 +729,31 @@ aclnnStatus CopyOutputArch22(const aclTensor *src, const aclTensor *dst, aclOpEx
     return ACLNN_SUCCESS;
 }
 
-} // namespace
+namespace gdn_bwd {
 
-extern "C" aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
-    const aclTensor *q, const aclTensor *k, const aclTensor *v,
-    const aclTensor *g, const aclTensor *beta, const aclTensor *a,
-    const aclTensor *dO, const aclTensor *initialStateOptional,
-    const aclTensor *dhtOptional, const aclTensor *qRstdOptional,
-    const aclTensor *kRstdOptional, const aclTensor *betaRawOptional,
-    const aclTensor *aLogOptional, const aclTensor *dtBiasOptional,
-    const aclIntArray *cuSeqlensOptional, const aclIntArray *chunkIndicesOptional,
-    const char *layout, double scale, int64_t chunkSize, bool useExp2,
-    bool useGateInKernel, bool useQkL2normInKernel,
-    bool useBetaSigmoidInKernel, bool stateVFirst,
-    const aclTensor *dqOut, const aclTensor *dkOut, const aclTensor *dvOut,
-    const aclTensor *dBetaOut, const aclTensor *dGOut,
-    const aclTensor *dh0OutOptional, const aclTensor *dALogOutOptional,
-    const aclTensor *dDtBiasOutOptional, uint64_t *workspaceSize,
-    aclOpExecutor **executor)
+aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
+    Params params, uint64_t finalizeOutputTemporaryMask, uint64_t *workspaceSize, aclOpExecutor **executor)
 {
-    L2_DFX_PHASE_1(
-        aclnnChunkGatedDeltaRuleBwd,
-        DFX_IN(q, k, v, g, beta, a, dO, initialStateOptional, dhtOptional,
-               qRstdOptional, kRstdOptional, betaRawOptional, aLogOptional,
-               dtBiasOptional, cuSeqlensOptional, chunkIndicesOptional,
-               layout, scale, chunkSize, useExp2,
-               useGateInKernel, useQkL2normInKernel,
-               useBetaSigmoidInKernel, stateVFirst),
-        DFX_OUT(dqOut, dkOut, dvOut, dBetaOut, dGOut, dh0OutOptional,
-                dALogOutOptional, dDtBiasOutOptional));
-    if (workspaceSize == nullptr || executor == nullptr) {
-        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "workspaceSize,executor");
+    if (workspaceSize == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "workspaceSize");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (executor == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "executor");
         return ACLNN_ERR_PARAM_NULLPTR;
     }
 
-    Params params{q, k, v, g, beta, a, dO, initialStateOptional, dhtOptional,
-                  qRstdOptional, kRstdOptional, betaRawOptional,
-                  aLogOptional, dtBiasOptional,
-                  cuSeqlensOptional, chunkIndicesOptional, layout, scale,
-                  chunkSize, useExp2, useGateInKernel,
-                  useQkL2normInKernel, useBetaSigmoidInKernel, stateVFirst,
-                  dqOut, dkOut, dvOut, dBetaOut, dGOut, dh0OutOptional,
-                  dALogOutOptional, dDtBiasOutOptional};
-    if (!(CheckRequiredInputs(params) == ACLNN_SUCCESS)) {
-        return ACLNN_ERR_PARAM_NULLPTR;
+    const aclTensor *dh0OutOptional = params.dh0Out;
+    const aclnnStatus requiredStatus = CheckRequiredInputs(params);
+    if (requiredStatus != ACLNN_SUCCESS) {
+        return requiredStatus;
     }
 
     auto uniqueExecutor = CREATE_EXECUTOR();
     if (uniqueExecutor.get() == nullptr) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME,
-                           "%s: CREATE_EXECUTOR returned nullptr; propagate the resource first error.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "executor",
+            "executor is nullptr");
         return ACLNN_ERR_INNER_CREATE_EXECUTOR;
     }
     aclOpExecutor *executorPtr = uniqueExecutor.get();
@@ -694,42 +769,57 @@ extern "C" aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
             return checkStatus;
         }
     };
+    const char *qkvLayout = info.sequenceMajor ? "BSND" : "BNSD";
 
-    if (!(MakeContiguous(params.q, executorPtr) == ACLNN_SUCCESS)) {
-        return ACLNN_ERR_PARAM_INVALID;
+    // 保持内部错误原码：Contiguous 失败是执行器/l0op 内部失败（561103），
+    // 不能改写成“参数非法”（161002），否则调用方会把内部失败误判为入参问题。
+    const aclnnStatus qContiguous = MakeContiguous(params.q, executorPtr, "q");
+    if (qContiguous != ACLNN_SUCCESS) {
+        return qContiguous;
     }
-    if (!(MakeContiguous(params.k, executorPtr) == ACLNN_SUCCESS)) {
-        return ACLNN_ERR_PARAM_INVALID;
+    const aclnnStatus kContiguous = MakeContiguous(params.k, executorPtr, "k");
+    if (kContiguous != ACLNN_SUCCESS) {
+        return kContiguous;
     }
-    if (!(MakeContiguous(params.v, executorPtr) == ACLNN_SUCCESS)) {
-        return ACLNN_ERR_PARAM_INVALID;
+    const aclnnStatus vContiguous = MakeContiguous(params.v, executorPtr, "v");
+    if (vContiguous != ACLNN_SUCCESS) {
+        return vContiguous;
     }
-    if (!(MakeContiguous(params.g, executorPtr) == ACLNN_SUCCESS)) {
-        return ACLNN_ERR_PARAM_INVALID;
+    const aclnnStatus gContiguous = MakeContiguous(params.g, executorPtr, "g");
+    if (gContiguous != ACLNN_SUCCESS) {
+        return gContiguous;
     }
-    if (!(MakeContiguous(params.beta, executorPtr) == ACLNN_SUCCESS)) {
-        return ACLNN_ERR_PARAM_INVALID;
+    const aclnnStatus betaContiguous = MakeContiguous(params.beta, executorPtr, "beta");
+    if (betaContiguous != ACLNN_SUCCESS) {
+        return betaContiguous;
     }
-    if (!(MakeContiguous(params.a, executorPtr) == ACLNN_SUCCESS)) {
-        return ACLNN_ERR_PARAM_INVALID;
+    const aclnnStatus aContiguous = MakeContiguous(params.a, executorPtr, "a");
+    if (aContiguous != ACLNN_SUCCESS) {
+        return aContiguous;
     }
-    if (!(MakeContiguous(params.dO, executorPtr) == ACLNN_SUCCESS)) {
-        return ACLNN_ERR_PARAM_INVALID;
+    const aclnnStatus dOContiguous = MakeContiguous(params.dO, executorPtr, "dO");
+    if (dOContiguous != ACLNN_SUCCESS) {
+        return dOContiguous;
     }
-    if (!(MakeContiguous(params.initialState, executorPtr) == ACLNN_SUCCESS)) {
-        return ACLNN_ERR_PARAM_INVALID;
+    const aclnnStatus initialStateContiguous = MakeContiguous(params.initialState, executorPtr, "initialState");
+    if (initialStateContiguous != ACLNN_SUCCESS) {
+        return initialStateContiguous;
     }
-    if (!(MakeContiguous(params.dht, executorPtr) == ACLNN_SUCCESS)) {
-        return ACLNN_ERR_PARAM_INVALID;
+    const aclnnStatus dhtContiguous = MakeContiguous(params.dht, executorPtr, "dht");
+    if (dhtContiguous != ACLNN_SUCCESS) {
+        return dhtContiguous;
     }
-    if (!(MakeContiguous(params.qRstd, executorPtr) == ACLNN_SUCCESS)) {
-        return ACLNN_ERR_PARAM_INVALID;
+    const aclnnStatus qRstdContiguous = MakeContiguous(params.qRstd, executorPtr, "qRstd");
+    if (qRstdContiguous != ACLNN_SUCCESS) {
+        return qRstdContiguous;
     }
-    if (!(MakeContiguous(params.kRstd, executorPtr) == ACLNN_SUCCESS)) {
-        return ACLNN_ERR_PARAM_INVALID;
+    const aclnnStatus kRstdContiguous = MakeContiguous(params.kRstd, executorPtr, "kRstd");
+    if (kRstdContiguous != ACLNN_SUCCESS) {
+        return kRstdContiguous;
     }
-    if (!(MakeContiguous(params.betaRaw, executorPtr) == ACLNN_SUCCESS)) {
-        return ACLNN_ERR_PARAM_INVALID;
+    const aclnnStatus betaRawContiguous = MakeContiguous(params.betaRaw, executorPtr, "betaRaw");
+    if (betaRawContiguous != ACLNN_SUCCESS) {
+        return betaRawContiguous;
     }
 
     const aclTensor *qHead = params.q;
@@ -739,11 +829,6 @@ extern "C" aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
                              params.beta->GetDataType() == DataType::DT_FLOAT;
     const DataType gateType = useFp32Gate ? DataType::DT_FLOAT : DataType::DT_BF16;
     const aclTensor *initialStateKv = params.initialState;
-    if (info.sequenceMajor) {
-        qHead = TransposeContiguous(params.q, {0, 2, 1, 3}, executorPtr);
-        kHead = TransposeContiguous(params.k, {0, 2, 1, 3}, executorPtr);
-        vHead = TransposeContiguous(params.v, {0, 2, 1, 3}, executorPtr);
-    }
     const aclTensor *dOHead = TransposeContiguous(params.dO, {0, 2, 1, 3}, executorPtr);
     // Scalar inputs enter as BSN. Compute all gate paths at their common higher precision in BNS.
     const aclTensor *gCompute = params.g->GetDataType() == gateType
@@ -764,19 +849,22 @@ extern "C" aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
     if (!(qHead != nullptr && kHead != nullptr && vHead != nullptr && dOHead != nullptr &&
                    gHead != nullptr && betaHead != nullptr &&
                    (!params.useBetaSigmoidInKernel || betaRawHead != nullptr))) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "input layout conversion failed.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "q,k,v,g,beta,dO,betaRaw",
+            "intermediate tensor conversion failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (params.stateVFirst) {
         initialStateKv = TransposeContiguous(params.initialState, {0, 1, 3, 2}, executorPtr);
         if (!(params.initialState == nullptr || initialStateKv != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "state layout conversion failed.", __func__);
-        return ACLNN_ERR_INNER_NULLPTR;
-    }
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "initialState",
+                "intermediate tensor conversion failed");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
     }
     const int64_t chunks = ChunkCount(params, info.tokens);
     const DataType dtype = qHead->GetDataType();
-    const op::Shape qShape = MakeShape({info.batch, info.hk, info.tokens, info.keyDim});
     const op::Shape vShape = MakeShape({info.batch, info.hv, info.tokens, info.valueDim});
     const op::Shape gateShape = MakeShape({info.batch, info.hv, info.tokens});
     const op::Shape wShape = MakeShape({info.batch, info.hv, info.tokens, info.keyDim});
@@ -791,40 +879,32 @@ extern "C" aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
     const aclTensor *dh = executorPtr->AllocTensor(hShape, dtype, Format::FORMAT_ND);
     const aclTensor *dv2 = executorPtr->AllocTensor(vShape, dtype, Format::FORMAT_ND);
 
-    const aclTensor *dqHead = info.sequenceMajor
-                                  ? executorPtr->AllocTensor(qShape, dtype, Format::FORMAT_ND)
-                                  : params.dqOut;
-    const aclTensor *dkHead = info.sequenceMajor
-                                  ? executorPtr->AllocTensor(qShape, dtype, Format::FORMAT_ND)
-                                  : params.dkOut;
-    const aclTensor *dvHead = info.sequenceMajor
-                                  ? executorPtr->AllocTensor(vShape, dtype, Format::FORMAT_ND)
-                                  : params.dvOut;
+    const aclTensor *dqHead = params.dqOut;
+    const aclTensor *dkHead = params.dkOut;
+    const aclTensor *dvHead = params.dvOut;
     const aclTensor *dBetaHead = executorPtr->AllocTensor(gateShape, gateType, Format::FORMAT_ND);
     const aclTensor *dGHead = executorPtr->AllocTensor(gateShape, gateType, Format::FORMAT_ND);
     if (!(w != nullptr && u != nullptr && dvLocal != nullptr && h != nullptr &&
                    vNew != nullptr && dh != nullptr && dv2 != nullptr && dqHead != nullptr &&
                    dkHead != nullptr && dvHead != nullptr && dBetaHead != nullptr && dGHead != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "allocating composite intermediate tensors failed.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "dq,dk,dv,dBeta,dG",
+            "tensor allocation failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
 
     if (IsDav2201Device()) {
-        if (!(MakeOutputContiguousArch22(dqHead, executorPtr) == ACLNN_SUCCESS)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: MakeOutputContiguousArch22(dqHead, executorPtr) == ACLNN_SUCCESS failed", __func__);
+        if (!(MakeOutputContiguousArch22(dqHead, executorPtr, "dq") == ACLNN_SUCCESS)) {
             return ACLNN_ERR_INNER_NULLPTR;
         }
-        if (!(MakeOutputContiguousArch22(dkHead, executorPtr) == ACLNN_SUCCESS)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: MakeOutputContiguousArch22(dkHead, executorPtr) == ACLNN_SUCCESS failed", __func__);
+        if (!(MakeOutputContiguousArch22(dkHead, executorPtr, "dk") == ACLNN_SUCCESS)) {
             return ACLNN_ERR_INNER_NULLPTR;
         }
-        if (!(MakeOutputContiguousArch22(dvHead, executorPtr) == ACLNN_SUCCESS)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: MakeOutputContiguousArch22(dvHead, executorPtr) == ACLNN_SUCCESS failed", __func__);
+        if (!(MakeOutputContiguousArch22(dvHead, executorPtr, "dv") == ACLNN_SUCCESS)) {
             return ACLNN_ERR_INNER_NULLPTR;
         }
         // params 是本次调用的私有副本；仅 A2/A3 用连续 dh0 暂存。
-        if (!(MakeOutputContiguousArch22(params.dh0Out, executorPtr) == ACLNN_SUCCESS)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: MakeOutputContiguousArch22(params.dh0Out, executorPtr) == ACLNN_SUCCESS failed", __func__);
+        if (!(MakeOutputContiguousArch22(params.dh0Out, executorPtr, "dh0") == ACLNN_SUCCESS)) {
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -833,19 +913,23 @@ extern "C" aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
     const auto intraResult = l0op::ChunkGdnBwdIntra(
         qHead, kHead, vHead, gHead, betaHead, params.a, dOHead,
         params.cuSeqlens, params.chunkIndices, params.scale, params.chunkSize,
-        params.useExp2, w, u, dvLocal, executorPtr);
+        params.useExp2, w, u, dvLocal, executorPtr, qkvLayout);
     if (!(intraResult[0] != nullptr && intraResult[1] != nullptr &&
                    intraResult[2] != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "ChunkGdnBwdIntra composition failed.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "ChunkGdnBwdIntra",
+            "L0 interface execution failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
 
     const auto fwdHResult = l0op::ChunkFwdH(
         kHead, w, u, gHead, nullptr, initialStateKv,
         params.cuSeqlens, params.chunkIndices, false, params.chunkSize, true,
-        params.useExp2, false, h, vNew, nullptr, executorPtr);
+        params.useExp2, false, h, vNew, nullptr, executorPtr, qkvLayout);
     if (!(fwdHResult[0] != nullptr && fwdHResult[1] != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "ChunkFwdH composition failed.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "ChunkFwdH",
+            "L0 interface execution failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
 
@@ -853,11 +937,23 @@ extern "C" aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
         qHead, kHead, w, dOHead, dvLocal, gHead, nullptr,
         params.initialState, params.dht, params.cuSeqlens, params.chunkIndices,
         params.scale, params.chunkSize, params.useExp2, params.stateVFirst, dh, params.dh0Out,
-        dv2, executorPtr);
+        dv2, executorPtr, qkvLayout);
     if (!(dhuResult[0] != nullptr && dhuResult[1] != nullptr &&
                    dhuResult[2] != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "ChunkGatedDeltaRuleBwdDhu composition failed.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "ChunkGatedDeltaRuleBwdDhu",
+            "L0 interface execution failed");
         return ACLNN_ERR_INNER_NULLPTR;
+    }
+
+    const std::array<const aclTensor *, 5> finalizeOutputs = {dqHead, dkHead, dvHead, dBetaHead, dGHead};
+    auto kernelOutputs = finalizeOutputs;
+    if (IsDav2201Device()) {
+        const aclnnStatus status = GDN::FinalizeHostArch22::PrepareOutputs(
+            finalizeOutputs, finalizeOutputTemporaryMask, executorPtr, kernelOutputs);
+        if (status != ACLNN_SUCCESS) {
+            return status;
+        }
     }
 
     const auto finalizeResult = l0op::ChunkGatedDeltaRuleBwdFinalize(
@@ -866,48 +962,47 @@ extern "C" aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
         params.chunkIndices, params.scale, params.chunkSize,
         params.useQkL2normInKernel, params.useBetaSigmoidInKernel,
         params.useGateInKernel, false, params.useExp2,
-        dqHead, dkHead, dvHead, dBetaHead, dGHead, executorPtr);
+        kernelOutputs[0], kernelOutputs[1], kernelOutputs[2], kernelOutputs[3], kernelOutputs[4], executorPtr, qkvLayout);
     for (const aclTensor *tensor : finalizeResult) {
         if (!(tensor != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "ChunkGatedDeltaRuleBwdFinalize composition failed.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "ChunkGatedDeltaRuleBwdFinalize",
+            "L0 interface execution failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     }
 
-    if (info.sequenceMajor) {
-        const aclTensor *dqSequence = TransposeContiguous(dqHead, {0, 2, 1, 3}, executorPtr);
-        const aclTensor *dkSequence = TransposeContiguous(dkHead, {0, 2, 1, 3}, executorPtr);
-        const aclTensor *dvSequence = TransposeContiguous(dvHead, {0, 2, 1, 3}, executorPtr);
-        if (!(ViewCopy(dqSequence, params.dqOut, executorPtr) == ACLNN_SUCCESS)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: ViewCopy(dqSequence, params.dqOut, executorPtr) == ACLNN_SUCCESS failed", __func__);
-            return ACLNN_ERR_INNER_NULLPTR;
-        }
-        if (!(ViewCopy(dkSequence, params.dkOut, executorPtr) == ACLNN_SUCCESS)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: ViewCopy(dkSequence, params.dkOut, executorPtr) == ACLNN_SUCCESS failed", __func__);
-            return ACLNN_ERR_INNER_NULLPTR;
-        }
-        if (!(ViewCopy(dvSequence, params.dvOut, executorPtr) == ACLNN_SUCCESS)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: ViewCopy(dvSequence, params.dvOut, executorPtr) == ACLNN_SUCCESS failed", __func__);
-            return ACLNN_ERR_INNER_NULLPTR;
+    if (IsDav2201Device()) {
+        const aclnnStatus status = GDN::FinalizeHostArch22::CopyOutputs(
+            finalizeResult, finalizeOutputs, executorPtr);
+        if (status != ACLNN_SUCCESS) {
+            return status;
         }
     }
+
     if (IsDav2201Device()) {
-        if (!info.sequenceMajor) {
             if (!(CopyOutputArch22(dqHead, params.dqOut, executorPtr) == ACLNN_SUCCESS)) {
-                OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: CopyOutputArch22(dqHead, params.dqOut, executorPtr) == ACLNN_SUCCESS failed", __func__);
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    OP_NAME, "dq",
+                    "output tensor conversion failed");
                 return ACLNN_ERR_INNER_NULLPTR;
             }
             if (!(CopyOutputArch22(dkHead, params.dkOut, executorPtr) == ACLNN_SUCCESS)) {
-                OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: CopyOutputArch22(dkHead, params.dkOut, executorPtr) == ACLNN_SUCCESS failed", __func__);
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    OP_NAME, "dk",
+                    "output tensor conversion failed");
                 return ACLNN_ERR_INNER_NULLPTR;
             }
             if (!(CopyOutputArch22(dvHead, params.dvOut, executorPtr) == ACLNN_SUCCESS)) {
-                OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: CopyOutputArch22(dvHead, params.dvOut, executorPtr) == ACLNN_SUCCESS failed", __func__);
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    OP_NAME, "dv",
+                    "output tensor conversion failed");
                 return ACLNN_ERR_INNER_NULLPTR;
             }
-        }
         if (!(CopyOutputArch22(params.dh0Out, dh0OutOptional, executorPtr) == ACLNN_SUCCESS)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: CopyOutputArch22(params.dh0Out, dh0OutOptional, executorPtr) == ACLNN_SUCCESS failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "dh0",
+                "output tensor conversion failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -920,11 +1015,15 @@ extern "C" aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
         dGSequence = l0op::Cast(dGSequence, params.dGOut->GetDataType(), executorPtr);
     }
     if (!(ViewCopy(dBetaSequence, params.dBetaOut, executorPtr) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: ViewCopy(dBetaSequence, params.dBetaOut, executorPtr) == ACLNN_SUCCESS failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "dBetaOut",
+            "output tensor conversion failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (!(ViewCopy(dGSequence, params.dGOut, executorPtr) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: ViewCopy(dGSequence, params.dGOut, executorPtr) == ACLNN_SUCCESS failed", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "dG",
+            "output tensor conversion failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     *workspaceSize = uniqueExecutor->GetWorkspaceSize();
@@ -932,14 +1031,78 @@ extern "C" aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
     return ACLNN_SUCCESS;
 }
 
+} // namespace gdn_bwd
+
+} // namespace
+
+extern "C" aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
+    const aclTensor *q, const aclTensor *k, const aclTensor *v,
+    const aclTensor *g, const aclTensor *beta, const aclTensor *a,
+    const aclTensor *dO, const aclTensor *initialStateOptional,
+    const aclTensor *dhtOptional, const aclTensor *qRstdOptional,
+    const aclTensor *kRstdOptional, const aclTensor *betaRawOptional,
+    const aclTensor *aLogOptional, const aclTensor *dtBiasOptional,
+    const aclIntArray *cuSeqlensOptional, const aclIntArray *chunkIndicesOptional,
+    const char *layout, double scale, int64_t chunkSize, bool useExp2,
+    bool useGateInKernel, bool useQkL2normInKernel,
+    bool useBetaSigmoidInKernel, bool stateVFirst,
+    const aclTensor *dqOut, const aclTensor *dkOut, const aclTensor *dvOut,
+    const aclTensor *dBetaOut, const aclTensor *dGOut,
+    const aclTensor *dh0OutOptional, const aclTensor *dALogOutOptional,
+    const aclTensor *dDtBiasOutOptional, uint64_t *workspaceSize,
+    aclOpExecutor **executor)
+{
+    Params params{q, k, v, g, beta, a, dO, initialStateOptional, dhtOptional,
+                  qRstdOptional, kRstdOptional, betaRawOptional,
+                  aLogOptional, dtBiasOptional,
+                  cuSeqlensOptional, chunkIndicesOptional, layout, scale,
+                  chunkSize, useExp2, useGateInKernel,
+                  useQkL2normInKernel, useBetaSigmoidInKernel, stateVFirst,
+                  dqOut, dkOut, dvOut, dBetaOut, dGOut, dh0OutOptional,
+                  dALogOutOptional, dDtBiasOutOptional};
+    if (IsDav2201Device()) {
+        const uint64_t finalizeOutputTemporaryMask = GDN::FinalizeHostArch22::GetOutputAliasMask(
+            {q, k, v, g, beta, a, dO, initialStateOptional, dhtOptional,
+             qRstdOptional, kRstdOptional, betaRawOptional, aLogOptional,
+             dtBiasOptional, nullptr, nullptr},
+            {dqOut, dkOut, dvOut, dBetaOut, dGOut});
+        L2_DFX_PHASE_1(
+            aclnnChunkGatedDeltaRuleBwd,
+            DFX_IN(q, k, v, g, beta, a, dO, initialStateOptional, dhtOptional,
+                   qRstdOptional, kRstdOptional, betaRawOptional, aLogOptional,
+                   dtBiasOptional, cuSeqlensOptional, chunkIndicesOptional,
+                   layout, scale, chunkSize, useExp2,
+                   useGateInKernel, useQkL2normInKernel,
+                   useBetaSigmoidInKernel, stateVFirst, finalizeOutputTemporaryMask),
+            DFX_OUT(dqOut, dkOut, dvOut, dBetaOut, dGOut, dh0OutOptional,
+                    dALogOutOptional, dDtBiasOutOptional));
+        return gdn_bwd::aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
+            params, finalizeOutputTemporaryMask, workspaceSize, executor);
+    }
+    L2_DFX_PHASE_1(
+        aclnnChunkGatedDeltaRuleBwd,
+        DFX_IN(q, k, v, g, beta, a, dO, initialStateOptional, dhtOptional,
+               qRstdOptional, kRstdOptional, betaRawOptional, aLogOptional,
+               dtBiasOptional, cuSeqlensOptional, chunkIndicesOptional,
+               layout, scale, chunkSize, useExp2,
+               useGateInKernel, useQkL2normInKernel,
+               useBetaSigmoidInKernel, stateVFirst),
+        DFX_OUT(dqOut, dkOut, dvOut, dBetaOut, dGOut, dh0OutOptional,
+                dALogOutOptional, dDtBiasOutOptional));
+    return gdn_bwd::aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(params, 0, workspaceSize, executor);
+}
+
 extern "C" aclnnStatus aclnnChunkGatedDeltaRuleBwd(
     void *workspace, uint64_t workspaceSize, aclOpExecutor *executor,
     aclrtStream stream)
 {
     L2_DFX_PHASE_2(aclnnChunkGatedDeltaRuleBwd);
-    if (!(CommonOpExecutorRun(workspace, workspaceSize, executor, stream) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "ChunkGatedDeltaRuleBwd launch failed.", __func__);
-        return ACLNN_ERR_INNER;
+    const aclnnStatus runRet = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
+    if (runRet != ACLNN_SUCCESS) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "executor",
+            "executor execution failed");
+        return runRet;
     }
     return ACLNN_SUCCESS;
 }

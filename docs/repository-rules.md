@@ -1,5 +1,23 @@
 # 仓库规则
 
+## Issue 分类与目标分支
+
+Bug 反馈和需求建议必须分别选择 `bug`、`enhancement` 分类，并选择至少一个目标分支；分支可多选，标签与 `main` 或 `v<年份>.<月份>.<序号>` 分支同名。咨询和 Committer 晋升继续使用各自的专用模板与分类。
+
+网页表单将“问题类型”“目标分支”设为必填，并关闭普通用户的空白 Issue 入口。分支选项维护在两份模板中，新增或删除版本分支时应同步更新；workflow 会再次检查分支真实存在，避免给拼错或已删除的分支打标签。
+
+`Issue 分类与目标分支` workflow 在提交后读取表单选择，补齐分类和分支标签；修改相应表单字段会同步替换对应标签。维护者直接调整标签或使用 `/version` 后，普通正文编辑不会用旧表单覆盖标签；完全缺少分类或有效分支时，可从有效表单补齐。一个 Issue 只能有一个 `bug` / `enhancement` 分类，可保留其他辅助标签。
+
+GitHub 的表单必填无法在创建前约束 API、CLI 或有权限创建空白 Issue 的维护者。这些入口必须提交合法分类与所需目标分支标签。Agent 另须遵守 [`Issue 提交规范`](agents/issue-submission.md)：创建请求显式携带标签，提交后读回远端实际标签；不能以正文填写了同名字段、请求返回成功或机器人会补标为由省略标签。
+
+workflow 从表单补标是对遗漏情况的补救；信息缺失、冲突或无效时添加 `needs-issue-info` 并报告校验失败，同时由机器人评论 @Issue 提交人，列出具体缺项和补充方式。重复检查复用同一条机器人评论，内容不变时不重复写入；补齐后移除待补充标签，并把该评论更新为校验通过，不再 @ 提交人。正常 Issue 不新增通过评论。评论写入后读回确认，接口失败不会报告提醒成功。
+
+此检查不会自动关闭 Issue，也不会阻止其先被创建。标签写入后，仅在需求汇总工作流启用时主动刷新；被维护者停用时跳过，不会自动重新启用。显式刷新是因为 `GITHUB_TOKEN` 的标签修改不会再次触发其他 `issues` workflow。
+
+带 `requirements-index` 标签的总览不参与分类校验，不补分类或分支、不发缺项提醒；仅有 `committer-promotion` 的晋升说明也不要求分支。需求汇总工作流只更新带完整自动区块标记的唯一汇总，只有手工总览时跳过整个刷新，标记残缺或候选不唯一时停止写入，避免向手工 Roadmap 追加自动内容。
+
+`/version main`、`/version v26.11.0` 可追加目标，`/version only <分支>` 可替换目标；不允许清空全部分支。新版本创建时仍仅为未解决的 Bug 自动追加该版本，需求目标由提交者或维护者明确选择。
+
 ## 分支创建
 
 仅以下 GitHub 账号允许在主仓库创建分支：
@@ -43,6 +61,8 @@ required Code Owners review 保证每个 PR 至少获得一名 Code Owner approv
 
 ## NPU CI 门禁
 
+常规 NPU 冒烟在第 05 项依次执行 Example/ST和变更命中的算子 ATK。各平台按用例输入和运行环境复用通过结果，失败或缺失的结果重新实测。[登记、缓存与复现](../tests/atk/smoke/README.md)；分支的 KDA/GDN 模型回归在 Actions 中手动启动，见[模型任务](../ci/model_cases/README.md)。
+
 检查项的 context 名称、顺序和阶段映射统一维护在 `.github/scripts/npu_ci_checks.json`；触发、默认状态、结果发布、异常收敛和分支保护配置均读取这份定义。非默认目标分支按固定 base commit 读取其定义，尚未迁移的旧分支兼容读取原 workflow 中的 context。默认状态检查或写入异常时，workflow 失败，并尽力将当前及历史 NPU 状态写为 failure，使旧成功结果失效。
 
 NPU 资源有限，`NPU CI` 不会由 PR 新建、重开或 push 新 commit 自动执行。发生这些事件时，默认状态 workflow 会给当前 head commit 写入以下 6 个 pending 状态，描述为“未执行”，并在 PR 评论区提示可请求 CI 触发名单中的账号触发：
@@ -56,7 +76,7 @@ NPU 资源有限，`NPU CI` 不会由 PR 新建、重开或 push 新 commit 自�
 
 一次触发固定并行验证 A2（`ascend910b`）和 A5（`ascend950`）。每个平台内部按顺序执行前 5 个分项；任一分项失败时，后续分项标记为未执行，不再继续运行。任一平台 job 失败后，Actions 会取消仍在排队或运行的另一平台 job，避免继续占用 NPU；汇总结果仍按失败收敛。可执行分项失败时，关键诊断会给出 `CI_STAGE=<分项>`、CI 模式和目标 SOC 对应的 `bash ci/run_ci_container.sh` 复现命令。两个 self-hosted job 只上传带平台、SOC、commit、Actions run 和 attempt 身份的分项及精度结果；GitHub-hosted 汇总 job 校验两平台结果后发布 6 个 aggregate context，其中第 6 项负责报告完整性和 PR commit 一致性。6 个 context 必须来自同一次 A2+A5 Actions run；任一平台缺席、任一已执行分项失败、后续分项未执行、精度未通过或报告身份不匹配，都不能满足门禁。
 
-A5 job 使用 `self-hosted,linux,npu,ascend950,flash-linear-attention-npu-a5` 标签，不限制 CPU 架构，可由 x64 或 ARM64 原生 A5 runner 承接。一次触发仍只有 A2、A5 两个设备 job；A5 只选择一台匹配 runner，不增加第三项架构门禁。每台 A5 需预置 `fla-npu-ci:9.1.0-950` 的本机原生架构镜像，并使用配套 CANN 9.1.0、Python 3.12、PyTorch/torch_npu 2.12.0；不得用 QEMU 或跨架构镜像替代原生 NPU 验证。
+A5 job 使用 `self-hosted,linux,npu,ascend950,flash-linear-attention-npu-a5` 标签，不限制 CPU 架构，可由 x64 或 ARM64 原生 A5 runner 承接。一次触发仍只有 A2、A5 两个设备 job；A5 只选择一台匹配 runner，不增加第三项架构门禁。缺镜像时，首选 runner 的宿主机探测须找到至少一张健康、无进程且能取得 CI 锁的卡。两平台都复用本机镜像，镜像缺失时由正式任务按对应 Dockerfile 构建。A5 使用本机原生架构的 `fla-npu-ci:9.1.0-950` 镜像，配套 CANN 9.2.1、Python 3.12、PyTorch/torch_npu 2.12.0。
 
 A2/A5 共用 Git 源码获取流程：首次 checkout 直连，失败后启用主机 `CI_PROXY_SCRIPT` 的 `proxyon` 并重试；fetch 目标分支和 PR head、补充浅克隆历史也有有限超时及代理重试。源码现场合并后、启动容器前，设备只读取本地 Git，核对 prepare 固定的 base/head SHA、已获取的分支 ref 及两个 commit 的合并祖先关系，不调用 GitHub API。运行中的远程 head 监控通过 Git ref 尽力查询，连接失败只告警并继续。PR 是否仍 open、非草稿、未合并及目标分支是否变化，由 GitHub-hosted prepare/finalize 检查；本地 Git 无法证明这些实时元数据，finalize 无法确认时不发布成功。
 
@@ -64,7 +84,7 @@ A2/A5 共用 Git 源码获取流程：首次 checkout 直连，失败后启用�
 
 PR 合入前，当前 head commit 的 6 个 NPU 状态和自动执行的 `CI 契约测试` 必须全部成功；当 PR 更新 commit 后，旧 commit 上的 CI 成功状态自动失效，需要 CI 触发名单中的账号重新触发 NPU CI。
 
-新版 CI 在复用成功结果或等待已有任务前，还会读取该任务的运行信息，确认目标分支及 base commit 与本次请求一致；无法确认时启动新验证。最终发布结果前再次检查 PR 状态和 head/base，运行期间目标分支切换或 base commit 更新会使本次结果失效。
+常规冒烟重新触发时会在运行时校验逐条结果缓存。CI 在复用已成功的定向编译诊断或等待已有任务前，还会读取该任务的运行信息，确认目标分支及 base commit 与本次请求一致；无法确认时启动新验证。最终发布结果前再次检查 PR 状态和 head/base，运行期间目标分支切换或 base commit 更新会使本次结果失效。
 
 默认分支的 [`.github/npu-ci-users.json`](../.github/npu-ci-users.json) 独立维护可触发用户名；仓库读写权限不直接赋予触发权。默认评论分发和新版手动执行均校验初次触发人的名单，PR 自身修改名单不会授予权限。
 

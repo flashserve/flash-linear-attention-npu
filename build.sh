@@ -52,7 +52,7 @@ KERNEL_TEMPLATE_INPUT=""
 OPS_FILTER_VALUE=""
 OPS_FILTER_SOURCE=""
 ASCEND_SOC_UNITS="ascend910b"
-SUPPORT_COMPUTE_UNIT_SHORT=("ascend910b" "ascend910_93" "ascend950" "ascend310p" "kirinx90" "kirin9030" "mc62cm12a")
+SUPPORT_COMPUTE_UNIT_SHORT=("ascend910b" "ascend910_93" "ascend950" "ascend960dt" "ascend310p" "kirinx90" "kirin9030" "mc62cm12a")
 CMAKE_BUILD_MODE=""
 BUILD_TYPE=""
 VERSION=""
@@ -576,10 +576,15 @@ function build_example()
     fi
     # Obtain the example file corresponding to the input soc unit.
     if [[ "$ASCEND_SOC_UNITS" == "ascend950" ]]; then
-        # 1. ascend950/ascend950 example is independent of other soc units.
+        # 1. ascend950 example is independent of other soc units.
         files=($(find ../ -path "*/${EXAMPLE_NAME}/examples/arch35/${pattern}*.cpp"))
         if [[ -z "$files" ]]; then
-            # 2. Example is shared with other soc units, or the current operator only supports ascend950/ascend950.
+            # 2. Example is shared with other soc units.
+            files=($(find ../ -path "*/${EXAMPLE_NAME}/examples/${pattern}*.cpp"))
+        fi
+    elif [[ "$ASCEND_SOC_UNITS" == "ascend960dt" ]]; then
+        files=($(find ../ -path "*/${EXAMPLE_NAME}/examples/arch92/${pattern}*.cpp"))
+        if [[ -z "$files" ]]; then
             files=($(find ../ -path "*/${EXAMPLE_NAME}/examples/${pattern}*.cpp"))
         fi
     else
@@ -707,16 +712,15 @@ function check_stable_aclnn_abi(){
         return $?
     fi
 
-    local opp_include
-    opp_include=$(find "${BUILD_DIR}" "${BUILD_OUT_DIR}" -type d \
-        -path '*/vendors/fla_npu_transformer/op_api/include/aclnnop' \
-        -print 2>/dev/null | sort | head -n 1)
-    if [[ -z "${opp_include}" ]]; then
-        log "[ERROR] Built OPP aclnn headers were not found for the Stable-ABI gate."
+    local op_api
+    op_api=$(find "${BUILD_DIR}/_CPack_Packages" -type d \
+        -path '*/vendors/fla_npu_transformer/op_api' -print 2>/dev/null | sort | head -n 1)
+    if [[ -z "${op_api}" ]]; then
+        log "[ERROR] Staged OPP op_api directory was not found for the Stable-ABI gate."
         return 1
     fi
 
-    local include_args=(--opp-include "${opp_include}")
+    local include_args=(--opp-include "${op_api}/include/aclnnop" "${op_api}/abi/inner")
     local cann_include
     while IFS= read -r cann_include; do
         include_args+=("${cann_include}")
@@ -908,6 +912,7 @@ function process_soc_input(){
         [ascend910_93]="Atlas A3"
         [ascend310p]="Atlas Inference"
         [ascend950]="Ascend 950PR/Ascend 950DT"
+        [ascend960dt]="Ascend960DT_968B7"
     )
 
     if [[ ${SOC_HARDWARE_MAP[$ASCEND_SOC_UNITS]} ]]; then
@@ -1700,7 +1705,8 @@ function set_compute_unit_option() {
     local IS_SUPPORT_SOC_INPUT=false
     for support_unit in "${SUPPORT_COMPUTE_UNIT_SHORT[@]}"; do
         lowercase_word=$(echo "$ASCEND_SOC_UNITS" | tr '[:upper:]' '[:lower:]')
-        if [[ "$lowercase_word" == "$support_unit" ]]; then
+        lowercase_support_unit=$(echo "$support_unit" | tr '[:upper:]' '[:lower:]')
+        if [[ "$lowercase_word" == "$lowercase_support_unit" ]]; then
             IS_SUPPORT_SOC_INPUT=true
             break
         fi
@@ -1720,7 +1726,8 @@ function set_compute_unit_option_ut() {
     for soc in "${SOC_ARRAY[@]}"; do
     for support_unit in "${SUPPORT_COMPUTE_UNIT_SHORT[@]}"; do
         lowercase_word=$(echo "$soc" | tr '[:upper:]' '[:lower:]')
-        if [[ "$lowercase_word" == *"$support_unit"* ]]; then
+        lowercase_support_unit=$(echo "$support_unit" | tr '[:upper:]' '[:lower:]')
+        if [[ "$lowercase_word" == *"$lowercase_support_unit"* ]]; then
         COMPUTE_UNIT_SHORT="$COMPUTE_UNIT_SHORT$support_unit;"
         break
         fi

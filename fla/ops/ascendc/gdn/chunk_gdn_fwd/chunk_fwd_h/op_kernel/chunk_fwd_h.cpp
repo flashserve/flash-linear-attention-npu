@@ -7,7 +7,10 @@
 #include "chunk_fwd_h_tiling_key.h"
 #include "chunk_fwd_h_policy.h"
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+#include "arch92/chunk_fwd_h_cube.h"
+#include "arch92/chunk_fwd_h_vec.h"
+#elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 #include "arch35/chunk_fwd_h_cube.h"
 #include "arch35/chunk_fwd_h_vec.h"
 #else
@@ -59,7 +62,9 @@ __aicore__ inline void RunFwdHTyped(const FwdHKernelArgs &args)
         if (!hasCubeWork) {
             return;
         }
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+        ChunkFwdHCubeArch92<CompilePolicy, STATE_V_FIRST> cube;
+#elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
         ChunkFwdHCubeArch35<CompilePolicy, STATE_V_FIRST> cube;
 #else
         AscendC::TPipe pipe;
@@ -69,7 +74,10 @@ __aicore__ inline void RunFwdHTyped(const FwdHKernelArgs &args)
         cube.Process();
     }
     if ASCEND_IS_AIV {
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+        ChunkFwdHVecArch92<GateT, CompilePolicy, STATE_V_FIRST> vec;
+        vec.Init(args);
+#elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
         ChunkFwdHVecArch35<GateT, CompilePolicy, STATE_V_FIRST> vec;
         vec.Init(args);
 #else
@@ -91,7 +99,11 @@ __global__ __aicore__ void chunk_fwd_h(
     GM_ADDR cu_seqlens, GM_ADDR chunk_indices, GM_ADDR h, GM_ADDR v_new,
     GM_ADDR final_state, GM_ADDR workspace, GM_ADDR tiling)
 {
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_1);
+#else
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+#endif
     GDN::FwdHKernelArgs args{};
     args.k = k;
     args.w = w;
@@ -117,6 +129,7 @@ __global__ __aicore__ void chunk_fwd_h(
     args.tiling.useInitialState = tilingData->useInitialState;
     args.tiling.storeFinalState = tilingData->storeFinalState;
     args.tiling.isVariedLen = tilingData->isVariedLen;
+    args.tiling.layout = tilingData->layout;
     args.tiling.shapeBatch = static_cast<uint32_t>(tilingData->shapeBatch);
     args.tiling.tokenBatch = static_cast<uint32_t>(tilingData->tokenBatch);
     args.tiling.vWorkspaceOffset = static_cast<uint64_t>(tilingData->vWorkspaceOffset);
@@ -128,9 +141,7 @@ __global__ __aicore__ void chunk_fwd_h(
         args.tiling.coreBoundCount = 0; // malformed table — uniform partition fallback
     }
     args.tiling.coreBoundsGm = tilingData->coreTaskBounds;
-    args.tiling.gatedTilingOffset = static_cast<uint64_t>(tilingData->gatedTilingOffset);
-    args.tiling.gatedNumSeqOffset = static_cast<uint64_t>(tilingData->gatedNumSeqOffset);
-    args.tiling.gatedNumChunksOffset = static_cast<uint64_t>(tilingData->gatedNumChunksOffset);
+    args.tiling.gatedEngine = static_cast<uint32_t>(tilingData->gatedEngine);
     using Traits = GDN::FwdHKernelTraits<
         D_T_G, V_DIM, USE_GK, USE_EXP2, STATE_FP32, STATE_V_FIRST, STORE_FINAL, DENSE_T16>;
     GDN::RunFwdHTyped<typename Traits::GateT, typename Traits::CompilePolicy,
