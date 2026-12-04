@@ -1818,8 +1818,7 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
     if use_qk_l2norm_in_kernel and logical_dim in (32, 60, 64, 100):
         # DAV_2201 Prepare consumes 128 feature columns; zero tails are neutral to the norm.
         aligned_dim = 128
-    storage_q, storage_k, storage_v = q, k, v
-    storage_state = initial_state
+    original_q, original_k = q, k
     transpose_state = False
     if (
         (aligned_dim is not None or (state_v_first and logical_dim in (32, 64, 128)))
@@ -1841,39 +1840,41 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
                 cu_seqlens = tuple(cu_seqlens)
                 if any(start == end for start, end in zip(cu_seqlens, cu_seqlens[1:])):
                     raise RuntimeError("V-first C64 forward requires non-empty packed sequences.")
-            if transpose_state and storage_state is not None:
-                storage_state = storage_state.transpose(-1, -2)
+            if transpose_state and initial_state is not None:
+                initial_state = initial_state.transpose(-1, -2)
             if aligned_dim is not None and (not state_v_first or transpose_state):
                 pad = aligned_dim - logical_dim
-                storage_q, storage_k, storage_v = (
+                q, k, v = (
                     torch.nn.functional.pad(x, (0, pad)) for x in (q, k, v)
                 )
-                if storage_state is not None:
-                    storage_state = torch.nn.functional.pad(storage_state, (0, pad, 0, pad))
-            elif transpose_state and storage_state is not None:
-                storage_state = storage_state.contiguous()
+                if initial_state is not None:
+                    initial_state = torch.nn.functional.pad(initial_state, (0, pad, 0, pad))
+            elif transpose_state and initial_state is not None:
+                initial_state = initial_state.contiguous()
+    if transpose_state:
+        state_v_first = False
     outputs = _op("npu_chunk_gated_delta_rule_fwd")(
-        storage_q, storage_k, storage_v, g, beta, storage_state,
+        q, k, v, g, beta, initial_state,
         _host_ints(cu_seqlens), _host_ints(chunk_indices),
         _char_code("npu_chunk_gated_delta_rule_fwd", "layout", layout),
         float(scale), chunk_size, bool(use_exp2),
         bool(use_qk_l2norm_in_kernel),
         bool(use_beta_sigmoid_in_kernel), bool(allow_neg_eigval),
         bool(disable_recompute), bool(output_final_state),
-        bool(return_intermediate_states), bool(state_v_first and not transpose_state),
+        bool(return_intermediate_states), bool(state_v_first),
         _current_stream_ptr(),
     )
-    if storage_q is q and not transpose_state:
+    if q is original_q and not transpose_state:
         return outputs
     o, ht, g_cumsum, a, beta_eff, h, q_hat, k_hat, q_rstd, k_rstd = outputs
-    if storage_q is not q:
+    if q is not original_q:
         o = o[..., :logical_dim].contiguous()
         if ht is not None:
             ht = ht[..., :logical_dim, :logical_dim]
         if q_hat is not None:
-            q_hat = q_hat[..., :logical_dim].contiguous() if use_qk_l2norm_in_kernel else q
+            q_hat = q_hat[..., :logical_dim].contiguous() if use_qk_l2norm_in_kernel else original_q
         if k_hat is not None:
-            k_hat = k_hat[..., :logical_dim].contiguous() if use_qk_l2norm_in_kernel else k
+            k_hat = k_hat[..., :logical_dim].contiguous() if use_qk_l2norm_in_kernel else original_k
     if ht is not None:
         if transpose_state:
             ht = ht.transpose(-1, -2)
@@ -2094,6 +2095,8 @@ def npu_chunk_gated_delta_rule_bwd(
             initial_state = torch.nn.functional.pad(initial_state, (0, pad, 0, pad))
         if dht is not None:
             dht = torch.nn.functional.pad(dht, (0, pad, 0, pad))
+    if transpose_state:
+        state_v_first = False
     outputs = _op("npu_chunk_gated_delta_rule_bwd")(
         q, k, v, g, beta, A, d_o, initial_state, dht, q_rstd, k_rstd,
         beta_raw, a_log, dt_bias,
@@ -2101,7 +2104,7 @@ def npu_chunk_gated_delta_rule_bwd(
         _char_code("npu_chunk_gated_delta_rule_bwd", "layout", layout),
         float(scale), chunk_size, bool(use_exp2), bool(use_gate_in_kernel),
         bool(use_qk_l2norm_in_kernel), bool(use_beta_sigmoid_in_kernel),
-        bool(state_v_first and not transpose_state),
+        bool(state_v_first),
         _current_stream_ptr(),
     )
     if not (aligned or transpose_state):
