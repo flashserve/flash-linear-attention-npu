@@ -39,7 +39,7 @@ op::Shape MakeShape(std::initializer_list<int64_t> dims)
 
 } // namespace
 
-const std::array<const aclTensor *, 3> ChunkFwdH(
+const std::array<const aclTensor *, 3> ChunkFwdHWithCheckpoint(
     const aclTensor *k,
     const aclTensor *w,
     const aclTensor *u,
@@ -56,6 +56,9 @@ const std::array<const aclTensor *, 3> ChunkFwdH(
     const aclTensor *hOut,
     const aclTensor *vNewOut,
     const aclTensor *finalStateOut,
+    const aclIntArray *checkpointOffsetsOptional,
+    const aclTensor *checkpointStateOut,
+    bool storeCheckpoint,
     aclOpExecutor *executor,
     const char *layout)
 {
@@ -67,8 +70,9 @@ const std::array<const aclTensor *, 3> ChunkFwdH(
         return {nullptr, nullptr, nullptr};
     }
     L0_DFX(ChunkFwdH, k, w, u, g, gkOptional, initialStateOptional, cuSeqlensOptional,
-           chunkIndicesOptional, outputFinalState, chunkSize, saveNewValue, useExp2, stateVFirst,
-           hOut, vNewOut, finalStateOut, layout);
+           chunkIndicesOptional, checkpointOffsetsOptional, outputFinalState, chunkSize,
+           saveNewValue, useExp2, stateVFirst, storeCheckpoint, hOut, vNewOut, finalStateOut,
+           checkpointStateOut, layout);
 
     const aclTensor *actualCuSeqlens = nullptr;
     if (cuSeqlensOptional) {
@@ -102,6 +106,22 @@ const std::array<const aclTensor *, 3> ChunkFwdH(
         actualChunkIndices = nullptr;
     }
 
+    const aclTensor *actualCheckpointOffsets = nullptr;
+    if (storeCheckpoint && checkpointOffsetsOptional != nullptr) {
+        actualCheckpointOffsets = executor->ConvertToTensor(checkpointOffsetsOptional, DataType::DT_INT64);
+        if (actualCheckpointOffsets == nullptr) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                "ChunkFwdH", "Convert checkpointOffsets to tensor",
+                "internal stage execution failed");
+            return {nullptr, nullptr, nullptr};
+        }
+        const_cast<aclTensor *>(actualCheckpointOffsets)->SetStorageFormat(Format::FORMAT_ND);
+        const_cast<aclTensor *>(actualCheckpointOffsets)->SetViewFormat(Format::FORMAT_ND);
+        const_cast<aclTensor *>(actualCheckpointOffsets)->SetOriginalFormat(Format::FORMAT_ND);
+    } else {
+        actualCheckpointOffsets = nullptr;
+    }
+
     const auto &kShape = k->GetViewShape();
     const auto &uShape = u->GetViewShape();
     const size_t headDim = (std::strcmp(layout, "BSND") == 0 || std::strcmp(layout, "TND") == 0) ? 2 : 1;
@@ -114,15 +134,27 @@ const std::array<const aclTensor *, 3> ChunkFwdH(
     // q/k/v tensors are sequence-major; only k follows layout here.
     const int64_t logicalVHeads = uShape.GetDim(1);
     const int64_t logicalVDim = uShape.GetDim(3);
+    const DataType stateType =
+        initialStateOptional != nullptr ? initialStateOptional->GetDataType()
+        : (finalStateOut != nullptr     ? finalStateOut->GetDataType()
+        : (checkpointStateOut != nullptr ? checkpointStateOut->GetDataType()
+                                         : DataType::DT_FLOAT));
     const aclTensor *finalStateOutKernel = finalStateOut;
     if (finalStateOutKernel == nullptr) {
-        const DataType stateType = initialStateOptional == nullptr
-                                       ? DataType::DT_FLOAT
-                                       : initialStateOptional->GetDataType();
         finalStateOutKernel = executor->AllocTensor(MakeShape({0}), stateType, Format::FORMAT_ND);
         if (finalStateOutKernel == nullptr) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
                 "ChunkFwdH", "finalStateOut",
+                "tensor allocation failed");
+            return {nullptr, nullptr, nullptr};
+        }
+    }
+    const aclTensor *checkpointStateOutKernel = checkpointStateOut;
+    if (checkpointStateOutKernel == nullptr) {
+        checkpointStateOutKernel = executor->AllocTensor(MakeShape({0}), stateType, Format::FORMAT_ND);
+        if (checkpointStateOutKernel == nullptr) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                "ChunkFwdH", "checkpointStateOut",
                 "tensor allocation failed");
             return {nullptr, nullptr, nullptr};
         }
@@ -146,12 +178,13 @@ const std::array<const aclTensor *, 3> ChunkFwdH(
         : executor->AllocIntArray(seqChunkCounts.data(), seqChunkCounts.size());
 
     auto ret = ADD_TO_LAUNCHER_LIST_AICORE(ChunkFwdH,
-        OP_INPUT(k, w, u, g, gkOptional, initialStateOptional, actualCuSeqlens, actualChunkIndices),
-        OP_OUTPUT(hOut, vNewOut, finalStateOutKernel),
+        OP_INPUT(k, w, u, g, gkOptional, initialStateOptional, actualCuSeqlens,
+                 actualChunkIndices, actualCheckpointOffsets),
+        OP_OUTPUT(hOut, vNewOut, finalStateOutKernel, checkpointStateOutKernel),
         OP_ATTR(outputFinalState, chunkSize, saveNewValue, useExp2, stateVFirst,
                 logicalBatch, logicalSeqlen,
                 logicalKHeads, logicalVHeads, logicalKDim, logicalVDim, seqChunkCountsAttr,
-                layout));
+                layout, storeCheckpoint));
     if (ret != ACLNN_SUCCESS) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
             "ChunkFwdH", "Kernel Launch",
@@ -159,6 +192,32 @@ const std::array<const aclTensor *, 3> ChunkFwdH(
         return {nullptr, nullptr, nullptr};
     }
     return {hOut, vNewOut, finalStateOut};
+}
+
+const std::array<const aclTensor *, 3> ChunkFwdH(
+    const aclTensor *k,
+    const aclTensor *w,
+    const aclTensor *u,
+    const aclTensor *g,
+    const aclTensor *gkOptional,
+    const aclTensor *initialStateOptional,
+    const aclIntArray *cuSeqlensOptional,
+    const aclIntArray *chunkIndicesOptional,
+    bool outputFinalState,
+    int64_t chunkSize,
+    bool saveNewValue,
+    bool useExp2,
+    bool stateVFirst,
+    const aclTensor *hOut,
+    const aclTensor *vNewOut,
+    const aclTensor *finalStateOut,
+    aclOpExecutor *executor,
+    const char *layout)
+{
+    return ChunkFwdHWithCheckpoint(
+        k, w, u, g, gkOptional, initialStateOptional, cuSeqlensOptional, chunkIndicesOptional,
+        outputFinalState, chunkSize, saveNewValue, useExp2, stateVFirst, hOut, vNewOut,
+        finalStateOut, nullptr, nullptr, false, executor, layout);
 }
 
 } // namespace l0op

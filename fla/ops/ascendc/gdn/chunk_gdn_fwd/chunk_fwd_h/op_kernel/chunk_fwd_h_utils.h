@@ -31,6 +31,27 @@ struct FwdHSequenceCursor {
     uint32_t nextSequence = 0;
 };
 
+// Resolve per-sequence sparse interior checkpoint boundary (in chunk units).
+// Returns chunk index c in [1, sequence.chunkCount) such that c * FWD_H_CHUNK == offset,
+// so the state exported right after chunk (c - 1) finishes Stage3 equals chunk c's start state.
+// Returns -1 when disabled or when no checkpoint is requested for this sequence (offset <= 0).
+__aicore__ inline int64_t FwdHResolveCheckpointChunk(const FwdHKernelArgs &args,
+                                                     const FwdHSequenceSpan &sequence)
+{
+    if (!args.tiling.storeCheckpoint || args.checkpointOffsets == nullptr ||
+        args.checkpointState == nullptr) {
+        return -1;
+    }
+    AscendC::GlobalTensor<int64_t> offsets;
+    offsets.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(args.checkpointOffsets));
+    const int64_t tokenOffset = offsets.GetValue(sequence.sequence);
+    if (tokenOffset <= 0 || tokenOffset >= static_cast<int64_t>(sequence.length) ||
+        (tokenOffset % static_cast<int64_t>(FWD_H_CHUNK)) != 0) {
+        return -1;
+    }
+    return tokenOffset / static_cast<int64_t>(FWD_H_CHUNK);
+}
+
 __aicore__ inline FwdHSequenceSpan FwdHResolveSequence(const FwdHKernelArgs &args, uint32_t sequence,
                                                        FwdHSequenceCursor &cursor)
 {
@@ -43,6 +64,7 @@ __aicore__ inline FwdHSequenceSpan FwdHResolveSequence(const FwdHKernelArgs &arg
         span.chunkCount = FwdHCeilDiv(span.length, FWD_H_CHUNK);
         span.chunkPrefix = sequence * span.chunkCount;
         span.totalChunks = static_cast<uint32_t>(args.tiling.shapeBatch) * span.chunkCount;
+        span.checkpointChunk = FwdHResolveCheckpointChunk(args, span);
         return span;
     }
 
@@ -73,6 +95,7 @@ __aicore__ inline FwdHSequenceSpan FwdHResolveSequence(const FwdHKernelArgs &arg
     span.chunkCount = FwdHCeilDiv(span.length, FWD_H_CHUNK);
     span.chunkPrefix = cursor.prefix;
     span.totalChunks = cursor.totalChunks;
+    span.checkpointChunk = FwdHResolveCheckpointChunk(args, span);
     return span;
 }
 

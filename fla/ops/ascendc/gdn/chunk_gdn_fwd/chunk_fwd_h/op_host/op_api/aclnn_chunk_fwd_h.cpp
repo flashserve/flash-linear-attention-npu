@@ -11,6 +11,7 @@
 // headers must retain their logging convention for CHECK_RET and DFX helpers.
 #include "op_common/log/log.h"
 #include "aclnn_chunk_fwd_h.h"
+#include "aclnn_chunk_fwd_h_v2.h"
 #include "chunk_fwd_h.h"
 #include <dlfcn.h>
 #include <new>
@@ -69,6 +70,8 @@ struct ChunkFwdHParams {
     const aclTensor *hOut = nullptr;
     const aclTensor *vNewOut = nullptr;
     const aclTensor *finalStateOut = nullptr;
+    const aclIntArray *checkpointOffsetsOptional = nullptr;
+    const aclTensor *checkpointStateOut = nullptr;
 };
 
 static aclnnStatus CheckNotNull(ChunkFwdHParams params)
@@ -102,6 +105,15 @@ static aclnnStatus CheckNotNull(ChunkFwdHParams params)
           "output_final_state must be true exactly when final_state is present");
           return ACLNN_ERR_PARAM_INVALID;
     }
+    if ((params.checkpointOffsetsOptional != nullptr) != (params.checkpointStateOut != nullptr)) {
+          OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
+          OP_NAME, "checkpoint_offsets,checkpoint_state",
+          std::string("checkpoint_offsets=") +
+          (params.checkpointOffsetsOptional != nullptr ? "present" : "absent") +
+          ",checkpoint_state=" + (params.checkpointStateOut != nullptr ? "present" : "absent"),
+          "checkpoint_offsets and checkpoint_state must both be provided or both be nullptr");
+          return ACLNN_ERR_PARAM_INVALID;
+    }
     return ACLNN_SUCCESS;
 }
 
@@ -117,6 +129,7 @@ static aclnnStatus CheckFormat(ChunkFwdHParams params)
         params.hOut,
         params.vNewOut,
         params.finalStateOut,
+        params.checkpointStateOut,
     };
     const char *tensorNames[] = {
         "k",
@@ -128,6 +141,7 @@ static aclnnStatus CheckFormat(ChunkFwdHParams params)
         "hOut",
         "vNewOut",
         "finalStateOut",
+        "checkpointStateOut",
     };
     for (size_t idx = 0; idx < sizeof(tensors) / sizeof(tensors[0]); ++idx) {
         if (tensors[idx] == nullptr) {
@@ -145,8 +159,9 @@ static aclnnStatus CheckFormat(ChunkFwdHParams params)
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
-    const aclTensor *outputs[] = {params.hOut, params.vNewOut, params.finalStateOut};
-    const char *outputNames[] = {"hOut", "vNewOut", "finalStateOut"};
+    const aclTensor *outputs[] = {
+        params.hOut, params.vNewOut, params.finalStateOut, params.checkpointStateOut};
+    const char *outputNames[] = {"hOut", "vNewOut", "finalStateOut", "checkpointStateOut"};
     for (size_t idx = 0; idx < sizeof(outputs) / sizeof(outputs[0]); ++idx) {
         if (outputs[idx] == nullptr) {
             continue;
@@ -356,9 +371,11 @@ static aclnnStatus CheckShape(ChunkFwdHParams params)
             OP_NAME, "v_new", ShapeText(vNewShape), "vNewOut must have shape [B, HV, T, V]");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    const aclTensor *states[] = {params.initialStateOptional, params.finalStateOut};
-    const char *stateNames[] = {"initialStateOptional", "finalStateOut"};
-    for (size_t idx = 0; idx < 2; ++idx) {
+    const aclTensor *states[] = {
+        params.initialStateOptional, params.finalStateOut, params.checkpointStateOut};
+    const char *stateNames[] = {
+        "initialStateOptional", "finalStateOut", "checkpointStateOut"};
+    for (size_t idx = 0; idx < 3; ++idx) {
         if (states[idx] == nullptr) {
             continue;
         }
@@ -376,6 +393,32 @@ static aclnnStatus CheckShape(ChunkFwdHParams params)
                 OP_NAME, stateNames[idx], ShapeText(stateShape),
                 "state must be [N,HV,K,V] when stateVFirst=false and [N,HV,V,K] otherwise");
             return ACLNN_ERR_PARAM_INVALID;
+        }
+    }
+    if (params.checkpointOffsetsOptional != nullptr) {
+        if (params.checkpointOffsetsOptional->Size() != static_cast<size_t>(seqNum)) {
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+                OP_NAME, "checkpoint_offsets",
+                std::to_string(params.checkpointOffsetsOptional->Size()),
+                "checkpoint_offsets length must equal N (batch or number of sequences)");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+        for (int64_t seq = 0; seq < seqNum; ++seq) {
+            const int64_t seqLen = params.cuSeqlensOptional == nullptr
+                                       ? kShape.GetDim(2)
+                                       : ((*params.cuSeqlensOptional)[seq + 1] -
+                                          (*params.cuSeqlensOptional)[seq]);
+            const int64_t offset = (*params.checkpointOffsetsOptional)[seq];
+            if (offset == 0) {
+                continue;
+            }
+            if (!(offset > 0 && offset < seqLen && (offset % params.chunkSize) == 0)) {
+                OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
+                    OP_NAME, "checkpoint_offsets[seq],seq_len",
+                    std::to_string(offset) + "," + std::to_string(seqLen),
+                    "each non-zero checkpoint offset must be a multiple of chunkSize strictly inside (0, seq_len)");
+                return ACLNN_ERR_PARAM_INVALID;
+            }
         }
     }
     return ACLNN_SUCCESS;
@@ -414,32 +457,33 @@ static aclnnStatus CheckDtype(ChunkFwdHParams params)
           ge::TypeUtils::DataTypeToSerialString(gateDtype), "must be bfloat16 or float32");
           return ACLNN_ERR_PARAM_INVALID;
     }
-    if (params.initialStateOptional != nullptr) {
-        auto stateDtype = params.initialStateOptional->GetDataType();
-        if (!(stateDtype == DataType::DT_BF16 || stateDtype == DataType::DT_FLOAT)) {
-              OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
-              OP_NAME, "initialState", ge::TypeUtils::DataTypeToSerialString(stateDtype),
-              "must be bfloat16 or float32");
-              return ACLNN_ERR_PARAM_INVALID;
+    DataType expectedStateDtype = DataType::DT_UNDEFINED;
+    const aclTensor *stateTensors[] = {
+        params.initialStateOptional, params.finalStateOut, params.checkpointStateOut};
+    const char *stateTensorNames[] = {"initialState", "finalState", "checkpointState"};
+    for (size_t idx = 0; idx < 3; ++idx) {
+        if (stateTensors[idx] == nullptr) {
+            continue;
         }
-        if (params.finalStateOut != nullptr) {
-            if (!(params.finalStateOut->GetDataType() == stateDtype)) {
-                  OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
-                  OP_NAME, "initialState,finalState",
-                  std::string("initialState=") + ge::TypeUtils::DataTypeToSerialString(stateDtype) +
-                  ",finalState=" +
-                  ge::TypeUtils::DataTypeToSerialString(params.finalStateOut->GetDataType()),
-                  "finalState dtype must match initialState dtype");
-                  return ACLNN_ERR_PARAM_INVALID;
-            }
-        }
-    } else if (params.finalStateOut != nullptr) {
-        auto stateDtype = params.finalStateOut->GetDataType();
+        const DataType stateDtype = stateTensors[idx]->GetDataType();
         if (!(stateDtype == DataType::DT_BF16 || stateDtype == DataType::DT_FLOAT)) {
-              OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
-              OP_NAME, "finalState", ge::TypeUtils::DataTypeToSerialString(stateDtype),
-              "must be bfloat16 or float32");
-              return ACLNN_ERR_PARAM_INVALID;
+            OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
+                OP_NAME, stateTensorNames[idx],
+                ge::TypeUtils::DataTypeToSerialString(stateDtype),
+                "must be bfloat16 or float32");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+        if (expectedStateDtype == DataType::DT_UNDEFINED) {
+            expectedStateDtype = stateDtype;
+        } else if (stateDtype != expectedStateDtype) {
+            OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
+                OP_NAME, "state",
+                std::string("expected=") +
+                    ge::TypeUtils::DataTypeToSerialString(expectedStateDtype) +
+                    "," + stateTensorNames[idx] + "=" +
+                    ge::TypeUtils::DataTypeToSerialString(stateDtype),
+                "initialState, finalState, and checkpointState must share the same dtype");
+            return ACLNN_ERR_PARAM_INVALID;
         }
     }
     return ACLNN_SUCCESS;
@@ -591,55 +635,11 @@ static aclnnStatus CheckParams(ChunkFwdHParams params)
     return CheckDtype(params);
 }
 
-aclnnStatus aclnnChunkFwdHGetWorkspaceSize(
-    const aclTensor *k,
-    const aclTensor *w,
-    const aclTensor *u,
-    const aclTensor *gOptional,
-    const aclTensor *gkOptional,
-    const aclTensor *initialStateOptional,
-    bool outputFinalState,
-    int64_t chunkSize,
-    bool saveNewValue,
-    const aclIntArray *cuSeqlensOptional,
-    const aclIntArray *chunkIndicesOptional,
-    bool useExp2,
-    bool stateVFirst,
-    const aclTensor *hOut,
-    const aclTensor *vNewOut,
-    const aclTensor *finalStateOut,
+static aclnnStatus RunChunkFwdHGetWorkspaceSize(
+    ChunkFwdHParams params,
     uint64_t *workspaceSize,
     aclOpExecutor **executor)
 {
-    if (workspaceSize == nullptr) {
-        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "workspaceSize");
-        return ACLNN_ERR_PARAM_NULLPTR;
-    }
-    if (executor == nullptr) {
-        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "executor");
-        return ACLNN_ERR_PARAM_NULLPTR;
-    }
-    ChunkFwdHParams params{k,
-                                         w,
-                                         u,
-                                         gOptional,
-                                         gkOptional,
-                                         initialStateOptional,
-                                         outputFinalState,
-                                         chunkSize,
-                                         saveNewValue,
-                                         cuSeqlensOptional,
-                                         chunkIndicesOptional,
-                                         useExp2,
-                                         stateVFirst,
-                                         hOut,
-                                         vNewOut,
-                                         finalStateOut};
-    // Standard syntax, Check parameters.
-    L2_DFX_PHASE_1(aclnnChunkFwdH,
-                   DFX_IN(k, w, u, gOptional, gkOptional, initialStateOptional, outputFinalState, chunkSize,
-                          saveNewValue, cuSeqlensOptional, chunkIndicesOptional, useExp2, stateVFirst),
-                   DFX_OUT(hOut, vNewOut, finalStateOut));
     auto uniqueExecutor = CREATE_EXECUTOR();
     if (uniqueExecutor.get() == nullptr) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
@@ -673,15 +673,25 @@ aclnnStatus aclnnChunkFwdHGetWorkspaceSize(
     if (params.finalStateOut != nullptr) {
         params.finalStateOut->SetOriginalShape(params.finalStateOut->GetViewShape());
     }
-    // gated 引擎经 STATE_V_FIRST 模板维原生产出 [K,V]/[V,K] state（cube 等价
-    // 转置式，见 arch22/chunk_fwd_h_utils.h），aclnn 层无需布局翻译，参数原样直达。
-    auto result = l0op::ChunkFwdH(
-        params.k, params.w, params.u, params.gOptional, params.gkOptional, params.initialStateOptional,
-        params.cuSeqlensOptional, params.chunkIndicesOptional, params.outputFinalState, params.chunkSize,
-        params.saveNewValue, params.useExp2, params.stateVFirst,
-        params.hOut, params.vNewOut, params.finalStateOut, executorPtr);
+    if (params.checkpointStateOut != nullptr) {
+        params.checkpointStateOut->SetOriginalShape(params.checkpointStateOut->GetViewShape());
+    }
+    const bool storeCheckpoint =
+        params.checkpointOffsetsOptional != nullptr && params.checkpointStateOut != nullptr;
+    auto result = storeCheckpoint
+        ? l0op::ChunkFwdHWithCheckpoint(
+              params.k, params.w, params.u, params.gOptional, params.gkOptional,
+              params.initialStateOptional, params.cuSeqlensOptional, params.chunkIndicesOptional,
+              params.outputFinalState, params.chunkSize, params.saveNewValue, params.useExp2,
+              params.stateVFirst, params.hOut, params.vNewOut, params.finalStateOut,
+              params.checkpointOffsetsOptional, params.checkpointStateOut, true, executorPtr)
+        : l0op::ChunkFwdH(
+              params.k, params.w, params.u, params.gOptional, params.gkOptional,
+              params.initialStateOptional, params.cuSeqlensOptional, params.chunkIndicesOptional,
+              params.outputFinalState, params.chunkSize, params.saveNewValue, params.useExp2,
+              params.stateVFirst, params.hOut, params.vNewOut, params.finalStateOut, executorPtr);
     if (!(result[0] != nullptr && result[1] != nullptr &&
-          (!outputFinalState || result[2] != nullptr))) {
+          (!params.outputFinalState || result[2] != nullptr))) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
             OP_NAME, "ChunkFwdH",
             "L0 interface execution failed");
@@ -701,7 +711,7 @@ aclnnStatus aclnnChunkFwdHGetWorkspaceSize(
             "output tensor conversion failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
-    if (outputFinalState && params.finalStateOut != nullptr) {
+    if (params.outputFinalState && params.finalStateOut != nullptr) {
         auto viewCopyResult2 = l0op::ViewCopy(result[2], params.finalStateOut, executorPtr);
         if (viewCopyResult2 == nullptr) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
@@ -711,23 +721,143 @@ aclnnStatus aclnnChunkFwdHGetWorkspaceSize(
         }
     }
 
-    // Standard syntax, get the size of workspace needed during computation.
     *workspaceSize = uniqueExecutor->GetWorkspaceSize();
     uniqueExecutor.ReleaseTo(executor);
     return ACLNN_SUCCESS;
 }
 
+aclnnStatus aclnnChunkFwdHGetWorkspaceSize(
+    const aclTensor *k,
+    const aclTensor *w,
+    const aclTensor *u,
+    const aclTensor *gOptional,
+    const aclTensor *gkOptional,
+    const aclTensor *initialStateOptional,
+    bool outputFinalState,
+    int64_t chunkSize,
+    bool saveNewValue,
+    const aclIntArray *cuSeqlensOptional,
+    const aclIntArray *chunkIndicesOptional,
+    bool useExp2,
+    bool stateVFirst,
+    const aclTensor *hOut,
+    const aclTensor *vNewOut,
+    const aclTensor *finalStateOut,
+    uint64_t *workspaceSize,
+    aclOpExecutor **executor)
+{
+    if (workspaceSize == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "workspaceSize");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (executor == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "executor");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    ChunkFwdHParams params{k,
+                           w,
+                           u,
+                           gOptional,
+                           gkOptional,
+                           initialStateOptional,
+                           outputFinalState,
+                           chunkSize,
+                           saveNewValue,
+                           cuSeqlensOptional,
+                           chunkIndicesOptional,
+                           useExp2,
+                           stateVFirst,
+                           hOut,
+                           vNewOut,
+                           finalStateOut,
+                           nullptr,
+                           nullptr};
+    L2_DFX_PHASE_1(aclnnChunkFwdH,
+                   DFX_IN(k, w, u, gOptional, gkOptional, initialStateOptional, outputFinalState, chunkSize,
+                          saveNewValue, cuSeqlensOptional, chunkIndicesOptional, useExp2, stateVFirst),
+                   DFX_OUT(hOut, vNewOut, finalStateOut));
+    return RunChunkFwdHGetWorkspaceSize(params, workspaceSize, executor);
+}
 
 aclnnStatus aclnnChunkFwdH(void *workspace, uint64_t workspaceSize, aclOpExecutor *executor, aclrtStream stream)
 {
     L2_DFX_PHASE_2(aclnnChunkFwdH);
-                    const aclnnStatus runRet = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
-            if (runRet != ACLNN_SUCCESS) {
-                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-                    OP_NAME, "executor",
-                    "executor execution failed");
-                return runRet;
-            }
+    const aclnnStatus runRet = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
+    if (runRet != ACLNN_SUCCESS) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "executor",
+            "executor execution failed");
+        return runRet;
+    }
+    return ACLNN_SUCCESS;
+}
+
+aclnnStatus aclnnChunkFwdHV2GetWorkspaceSize(
+    const aclTensor *k,
+    const aclTensor *w,
+    const aclTensor *u,
+    const aclTensor *gOptional,
+    const aclTensor *gkOptional,
+    const aclTensor *initialStateOptional,
+    bool outputFinalState,
+    int64_t chunkSize,
+    bool saveNewValue,
+    const aclIntArray *cuSeqlensOptional,
+    const aclIntArray *chunkIndicesOptional,
+    bool useExp2,
+    bool stateVFirst,
+    const aclTensor *hOut,
+    const aclTensor *vNewOut,
+    const aclTensor *finalStateOut,
+    const aclIntArray *checkpointOffsetsOptional,
+    const aclTensor *checkpointStateOut,
+    uint64_t *workspaceSize,
+    aclOpExecutor **executor)
+{
+    if (workspaceSize == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "workspaceSize");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (executor == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "executor");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    ChunkFwdHParams params{k,
+                           w,
+                           u,
+                           gOptional,
+                           gkOptional,
+                           initialStateOptional,
+                           outputFinalState,
+                           chunkSize,
+                           saveNewValue,
+                           cuSeqlensOptional,
+                           chunkIndicesOptional,
+                           useExp2,
+                           stateVFirst,
+                           hOut,
+                           vNewOut,
+                           finalStateOut,
+                           checkpointOffsetsOptional,
+                           checkpointStateOut};
+    L2_DFX_PHASE_1(aclnnChunkFwdHV2,
+                   DFX_IN(k, w, u, gOptional, gkOptional, initialStateOptional, outputFinalState, chunkSize,
+                          saveNewValue, cuSeqlensOptional, chunkIndicesOptional, useExp2, stateVFirst,
+                          checkpointOffsetsOptional),
+                   DFX_OUT(hOut, vNewOut, finalStateOut, checkpointStateOut));
+    return RunChunkFwdHGetWorkspaceSize(params, workspaceSize, executor);
+}
+
+aclnnStatus aclnnChunkFwdHV2(void *workspace, uint64_t workspaceSize, aclOpExecutor *executor, aclrtStream stream)
+{
+    L2_DFX_PHASE_2(aclnnChunkFwdHV2);
+    const aclnnStatus runRet = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
+    if (runRet != ACLNN_SUCCESS) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "executor",
+            "executor execution failed");
+        return runRet;
+    }
     return ACLNN_SUCCESS;
 }
 
