@@ -557,6 +557,23 @@ class HeaderKindGateTest(unittest.TestCase):
             {"aclnnChunkKdaBwd", "aclnnChunkKdaBwdV2"},
         )
 
+    def test_kcp_scopes_select_the_shmem_aclnn_adapters(self) -> None:
+        tool = _load_tool("op_abi_validate.py")
+        adapters = tool.adapter_calls(SRC_DIR)
+        adapters.update(tool.hand_written_calls(SRC_DIR))
+        self.assertEqual(
+            set(tool.filter_adapters(adapters, "kcp_shmem_named_fwd")),
+            {"aclnnFlashKdaCpFwd"},
+        )
+        self.assertEqual(
+            set(tool.filter_adapters(adapters, "kcp_shmem_reverse_state")),
+            {"aclnnFlashKdaCpBwd"},
+        )
+        self.assertTrue(tool.optional_shmem_header("aclnnFlashKdaCpFwd", "ascend950", ""))
+        self.assertTrue(tool.optional_shmem_header("aclnnFlashKdaCpBwd", "ascend910b", "/shmem"))
+        self.assertFalse(tool.optional_shmem_header("aclnnFlashKdaCpFwd", "ascend910b", "/shmem"))
+        self.assertFalse(tool.optional_shmem_header("aclnnFlashKdaCpBwd", "ascend950", "/shmem"))
+
     def test_internal_operator_does_not_bypass_missing_adapters(self) -> None:
         tool = _load_tool("op_abi_validate.py")
         adapters = tool.adapter_calls(SRC_DIR)

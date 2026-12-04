@@ -720,7 +720,7 @@ function check_stable_aclnn_abi(){
         return 1
     fi
 
-    local include_args=(--opp-include "${op_api}/include/aclnnop" "${op_api}/abi/inner")
+    local include_args=(--soc "${ASCEND_SOC_UNITS}" --opp-include "${op_api}/include/aclnnop" "${op_api}/abi/inner")
     local cann_include
     while IFS= read -r cann_include; do
         include_args+=("${cann_include}")
