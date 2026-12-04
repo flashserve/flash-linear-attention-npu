@@ -12,7 +12,8 @@ for case in \
   accepted-over-length \
   accepted-zero \
   invalid-state-slot \
-  legacy-layout
+  legacy-layout \
+  graph-replay
 do
   if ! python3 "$SCRIPT_DIR/test_state_index_guards.py" --case "$case"; then
     failed_cases+=("$case")

@@ -39,7 +39,12 @@ host 按可用 AIV 数限制 blockDim，任务按连续区间均匀分配。
 Q/K 可选归一化并对 Q 乘 scale。beta 与 g 按窗口收集、转换，完成可选 sigmoid/
 softplus 门控；使用非正指数实现稳定 sigmoid，softplus 修正小尾部舍入损失。
 g=None 时直接依据输入地址跳过 gate 读取，不在 tiling 中另存存在性标志。
-空序列不进入计算及窗口同步。
+空序列不进入计算及窗口同步。graph replay 可在 host 校验后原地更新 lengths，因此
+每个 task 在 RunHead 前重新检查 prefix 非负且不超过 totalTokens，并在无符号累加前
+检查所有历史 length 非负且不超出剩余 token；当前 length 同样不得超过剩余 token。
+二维 State 索引还要求 length 不超过 checkpointWidth。非法任务跳过，合法调用的
+start 和递推顺序不变，从而同时约束 Q/K/V、beta、gate、indices 与 output 的 GM 地址。
+该防护不处理 State 池生命周期或实际 State 地址有效性。
 
 ### Stage 1：Vector，逐 token 递推与写回
 

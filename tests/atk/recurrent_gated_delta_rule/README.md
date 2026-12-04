@@ -37,11 +37,14 @@ token 使用 FP32 显式递推，并覆盖二维 State 索引、accepted token �
 矩阵覆盖 8 种 dtype、12 种合法融合开关组合、GVA、变长、prefix、accepted
 token、合法非连续视图、连续调用和跨 8-token 窗口回绕。
 
-`test_state_index_guards.py` 额外覆盖非法元数据的设备安全检查：末尾 1-token
-序列的 accepted 越界、accepted 为零、非法初始 State 槽，以及旧式 `[B]`
-lengths 被新 ABI 解释后的同形态输入。每个用例在独立进程中运行；非法输入只
-验证不发生 device fault，不检查或定义其 output/State 数值。合法混合批仍检查
-输出有限性。运行方式：
+`test_state_index_guards.py` 额外覆盖 6 个设备安全检查用例：末尾 1-token
+序列的 accepted 越界、accepted 为零、非法初始 State 槽、旧式 `[B]` lengths
+被新 ABI 解释后的同形态输入，以及真实 `NPUGraph` capture/replay。graph 用例先对
+合法 replay 与 eager 的 output 和完整 State 做逐位比较，再分别重放越界 length
+和越界 prefix，最后恢复合法元数据并再次逐位比较，排除旧输出或 State 污染。
+每个用例在独立进程中运行；非法输入只验证不发生 device fault，不检查或定义其
+output/State 数值。合法混合批仍检查输出有限性。内核防护不接管 State 池生命周期，
+调用方仍须保证 capture 和 replay 期间的 State 地址有效且与 tiling 描述一致。运行方式：
 
 ```bash
 bash tests/atk/recurrent_gated_delta_rule/scripts/run_state_index_guard_validation.sh

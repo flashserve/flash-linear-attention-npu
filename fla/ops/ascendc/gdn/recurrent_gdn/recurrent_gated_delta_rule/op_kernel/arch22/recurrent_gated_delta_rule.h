@@ -126,9 +126,25 @@ public:
             const uint64_t batch = task / td_.valueHeads;
             const uint64_t head = task % td_.valueHeads;
             const int32_t length = lengths_.GetValue(batch + 1);
-            if (length == 0) continue;
-            uint64_t start = lengths_.GetValue(0);
-            for (uint64_t b = 0; b < batch; ++b) start += lengths_.GetValue(b + 1);
+            if (length <= 0) continue;
+            // Graph replay can update metadata after host validation. Bound every
+            // token-based GM access against the captured query shape before RunHead.
+            const int32_t prefix = lengths_.GetValue(0);
+            if (prefix < 0 || static_cast<uint64_t>(prefix) > td_.totalTokens) continue;
+            uint64_t start = static_cast<uint64_t>(prefix);
+            bool valid = true;
+            for (uint64_t b = 0; b < batch; ++b) {
+                const int32_t priorLength = lengths_.GetValue(b + 1);
+                if (priorLength < 0 || static_cast<uint64_t>(priorLength) > td_.totalTokens - start) {
+                    valid = false;
+                    break;
+                }
+                start += static_cast<uint64_t>(priorLength);
+            }
+            if (!valid || static_cast<uint64_t>(length) > td_.totalTokens - start ||
+                (td_.checkpointWidth && static_cast<uint64_t>(length) > td_.checkpointWidth)) {
+                continue;
+            }
             RunHead(batch, head, start, static_cast<uint32_t>(length));
         }
         ReleaseEvents();

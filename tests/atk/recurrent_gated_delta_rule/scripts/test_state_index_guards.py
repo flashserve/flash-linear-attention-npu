@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""A2/A3 regression for accepted-token and State-slot device guards.
+"""A2/A3 regression for recurrent metadata and State-slot device guards.
 
 Run each case in a fresh process through run_state_index_guard_validation.sh.
 Invalid metadata has no defined numerical result: those cases verify only that
-kernel completion does not raise a device fault. The valid control checks output.
+kernel completion does not raise a device fault. Valid eager and graph calls
+check output and State.
 """
 
 import argparse
@@ -19,6 +20,7 @@ CASES = (
     "accepted-zero",
     "invalid-state-slot",
     "legacy-layout",
+    "graph-replay",
 )
 
 
@@ -35,7 +37,8 @@ def main() -> None:
     dtype = torch.bfloat16
 
     # Current ABI: [invalid prefix, length_0, ..., length_B-1].
-    lengths = [0] + [8] * 8 + [1]
+    valid_lengths = [0] + [8] * 8 + [1]
+    lengths = valid_lengths.copy()
     accepted = [8] * 8 + [1]
     if args.case == "accepted-over-length":
         accepted[-1] = 8
@@ -58,24 +61,82 @@ def main() -> None:
     if args.case == "invalid-state-slot":
         state_indices[-1] = -1
 
-    output = recurrent_gated_delta_rule(
-        query,
-        key,
-        value,
-        state,
-        beta=beta,
-        scale=dim**-0.5,
-        actual_seq_lengths=torch.tensor(lengths, dtype=torch.int32, device=device),
-        ssm_state_indices=state_indices,
-        num_accepted_tokens=torch.tensor(accepted, dtype=torch.int32, device=device),
-        g=gate,
-        gk=None,
-        use_qk_l2norm_in_kernel=True,
-        use_gate_in_kernel=True,
-        use_beta_sigmoid_in_kernel=True,
-        A_log=torch.zeros(nv, dtype=torch.float32, device=device),
-        dt_bias=torch.zeros(nv, dtype=torch.float32, device=device),
-    )
+    lengths_tensor = torch.tensor(lengths, dtype=torch.int32, device=device)
+    accepted_tensor = torch.tensor(accepted, dtype=torch.int32, device=device)
+
+    def invoke(target_state):
+        return recurrent_gated_delta_rule(
+            query,
+            key,
+            value,
+            target_state,
+            beta=beta,
+            scale=dim**-0.5,
+            actual_seq_lengths=lengths_tensor,
+            ssm_state_indices=state_indices,
+            num_accepted_tokens=accepted_tensor,
+            g=gate,
+            gk=None,
+            use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+            A_log=torch.zeros(nv, dtype=torch.float32, device=device),
+            dt_bias=torch.zeros(nv, dtype=torch.float32, device=device),
+        )
+
+    if args.case == "graph-replay":
+        stream = torch.npu.Stream()
+        stream.wait_stream(torch.npu.current_stream())
+        with torch.npu.stream(stream):
+            for _ in range(3):
+                state.zero_()
+                invoke(state)
+        torch.npu.current_stream().wait_stream(stream)
+
+        graph = torch.npu.NPUGraph()
+        state.zero_()
+        with torch.npu.graph(graph):
+            captured_output = invoke(state)
+
+        def assert_valid_replay() -> None:
+            state.zero_()
+            reference_state = state.clone()
+            graph.replay()
+            torch.npu.synchronize()
+            replay_output = captured_output.clone()
+            replay_state = state.clone()
+
+            reference_output = invoke(reference_state)
+            torch.npu.synchronize()
+            torch.testing.assert_close(replay_output, reference_output, rtol=0, atol=0)
+            torch.testing.assert_close(replay_state, reference_state, rtol=0, atol=0)
+
+        # A legal capture and replay must be bitwise identical to eager execution.
+        assert_valid_replay()
+
+        # Replay reads the updated lengths without rerunning host validation. The
+        # final task starts at token 64 but claims 65 tokens with only one left.
+        lengths_tensor.copy_(
+            torch.tensor([0] + [8] * 8 + [65], dtype=torch.int32, device=device)
+        )
+        graph.replay()
+        torch.npu.synchronize()
+
+        # An invalid prefix must be rejected before prefix-to-uint64 conversion.
+        lengths_tensor.copy_(
+            torch.tensor([66] + [8] * 8 + [1], dtype=torch.int32, device=device)
+        )
+        graph.replay()
+        torch.npu.synchronize()
+
+        # Restore valid metadata and prove that replay still matches eager and
+        # does not reuse output or State left by either invalid replay.
+        lengths_tensor.copy_(torch.tensor(valid_lengths, dtype=torch.int32, device=device))
+        assert_valid_replay()
+        print("PASS graph-replay: legal replay matches eager; invalid metadata raises no device fault")
+        return
+
+    output = invoke(state)
     torch.npu.synchronize()
 
     if args.case == "valid-mixed":
