@@ -1,6 +1,8 @@
-# PR 模型回归
+# 手动运行分支模型回归
 
-在 PR 评论区输入 `/run-npu-ci quick` 或 `/run-npu-ci full`，也可以从 Actions 的 **NPU CI** 触发。A2、A5 各自在 **05 GDR Example/ST** 先跑 Example/ST，再跑命中的算子 ATK，最后必跑模型用例。没有算子命中也会进入模型验证。单独的 `ops=...` 编译诊断在构建阶段结束。
+在 GitHub **Actions → NPU 模型回归 → Run workflow** 中，工作流版本选默认分支，在 `target_branch` 填写本仓库任一现存分支的完整名称，例如 `main`、`v26.11.0` 或 `feat/fla-compat`。也可以用 `gh workflow run model-regression.yml --ref main -f target_branch=v26.11.0`。任务使用现有 NPU CI 授权名单。
+
+任务将目标分支解析为提交 SHA。arch22 和 arch35 分别在 GitHub Actions 的自托管 Ascend runner 上从这个 SHA 构建并安装 wheel，验证其中的算子和 OPP。两台机器使用来自同一工作流版本的 44 条模型用例与标杆，因此历史分支无需包含此工作流或模型清单。缺少对应打包入口、模型接口或算子的分支会报告构建或验证失败。普通 PR 的 quick/full 冒烟在第 05 项执行 Example/ST 和命中的算子 ATK。模型任务可单独运行，结果显示在本次手动运行中。
 
 | 每个平台的用例 | 验证内容 |
 | --- | --- |
@@ -8,15 +10,13 @@
 | GDN，3 条 Qwen Prefill | 验证分组头的输出。A5 还通过 profiler 核对 Prepare → H → O 三段调用。 |
 | GDN，2 条 Qwen Decode | 验证输出和原地更新的状态。每个请求解码一个 token，使用独立状态槽。 |
 
-模型和算子 ATK 使用同一容器内实际安装的 wheel 和 OPP。修改单个算子时也包含本次 CI 安装的 OPP overlay。KDA 的 `safe_gate=True`。三条用例沿用指定的 `lower_bound`，其余 36 条用固定种子 `20261130` 分层抽样。每条用例在 A2、A5 以及跨天复跑时使用相同的 `lower_bound` 和张量种子。报告记录两者的实际取值。
+KDA 的 `safe_gate=True`。三条用例沿用指定的 `lower_bound`，其余 36 条用固定种子 `20261118` 分层抽样。每条用例在 A2、A5 以及跨天复跑时使用相同的 `lower_bound` 和张量种子。报告记录两者的实际取值。
 
-在 Actions 的 **05 GDR Example/ST** 查看结果，从 `model-cases-<平台>-<run_id>-<attempt>` 下载逐条 JSON 和 `summary.json`。任何一条用例失败都会使该平台冒烟失败。
+在对应架构的 `model-cases-<arch>-<目标 SHA>` 附件中查看逐条精度和 `summary.json`。任一模型用例失败都会使该架构的模型任务失败。
 
 ## 结果缓存
 
-GitHub Actions 在可执行源码相同的运行之间共享已通过的结果，可跨 PR 和提交，也可在同平台、同架构的匹配 runner 上恢复。记录按用例保存，身份包含实际安装的 FLA 包及生效的 OPP、容器镜像 ID、CPU/NPU 与驱动信息、测试与标杆代码，以及这条用例的参数和种子。Markdown 或提交元数据变化可以复用结果；修改某条清单参数只使输入变化的用例失效。
-
-每次冒烟都会核对全部 44 条模型用例。命中时保留原始数值指标和来源 run/head，未命中或缓存损坏时实跑。KDA 的实际 `lower_bound` 参与匹配。算子 ATK 按有效输入逐条匹配。用例没有登记 `default_seed` 时，执行器根据算子名、用例 ID 和名称生成固定种子，供 ATK 执行和缓存匹配共同使用。`summary.json` 记录模型缓存命中数和实跑数，ATK 附件中的 `cache/report/reused.json` 保存复用的原生指标和来源。
+同一目标提交在相同 NPU 平台和 runner 架构间通过 Actions Cache 共享成功记录。每条记录还校验模型清单、seed、标杆代码及实际运行环境。缓存缺失或不匹配时实跑，`summary.json` 分别记录复用数和执行数。
 
 在已经安装该平台 wheel、配置好 OPP 和 ATK 的 CI 容器内，可以用报告中的平台和用例 ID 复现一条失败用例。`--date` 用于标记运行日期，设备号使用容器内的逻辑编号。
 

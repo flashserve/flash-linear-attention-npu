@@ -1,6 +1,6 @@
 # A2 / A5 算子 ATK 冒烟
 
-常规 NPU CI 在 Example/ST 后运行变更命中的算子，再运行已登记的模型用例。注册表为空时，两个平台均可执行现有的 Example/ST。显式指定 `ops=...` 的编译任务沿用原流程。
+常规 NPU CI 在 Example/ST 后运行变更命中的算子。模型用例由[分支模型回归任务](../../../ci/model_cases/README.md)手动执行。注册表为空时，两个平台均可执行现有的 Example/ST。显式指定 `ops=...` 的编译任务沿用原流程。
 
 ## 接入算子
 
@@ -30,4 +30,4 @@ ATK 优先使用用例登记的 `default_seed`。字段缺失或为 `null` 时�
 
 每个算子的缓存范围覆盖算子源码、冒烟执行框架、本算子标杆、共享的 `cases/common` 和实际安装的 FLA/OPP、镜像、硬件及驱动。标杆还会读取其他算子目录时，在 `suite.json` 的 `cache_reference_dirs` 中列出这些目录，包括间接依赖。`[]` 表示仅依赖本算子和公共目录。旧登记省略该字段时，保守地核对所有算子标杆。
 
-Runner 在 `$CI_CACHE_ROOT/npu-smoke/` 持久保存通过记录，作业收尾用 GitHub Actions Cache 共享快照。同平台、同 runner 架构且运行环境匹配的机器可以复用。受保护的 workflow 按公共 CI 脚本以及本次 PR 相对实际目标版本的可执行改动隔离可写目录。目标分支上无关的旧 ATK 文件更新不会单独改变目录。缓存版本升级后的首次运行会重新建立记录。模型用例继续按条保存。
+Runner 在 `$CI_CACHE_ROOT/npu-smoke/` 持久保存通过记录，作业收尾用 GitHub Actions Cache 共享快照。同平台、同 runner 架构且运行环境匹配的机器可以复用。受保护的 workflow 按公共 CI 脚本以及本次 PR 相对实际目标版本的可执行改动隔离可写目录。目标分支上无关的旧 ATK 文件更新不会单独改变目录。缓存版本升级后的首次运行会重新建立记录。
