@@ -83,6 +83,9 @@ public:
         this->Attr("is_out_l2norm").AttrType(OPTIONAL).Bool(false);
         this->Attr("output_h").AttrType(OPTIONAL).Bool(false);
         this->Attr("output_beta_eff").AttrType(OPTIONAL).Bool(false);
+        this->Attr("use_qk_l2norm").AttrType(OPTIONAL).Bool(true);
+        this->Attr("use_beta_sigmoid").AttrType(OPTIONAL).Bool(true);
+        this->Attr("use_exp2").AttrType(OPTIONAL).Bool(false);
 
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true)

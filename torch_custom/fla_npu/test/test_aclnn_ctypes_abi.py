@@ -188,6 +188,45 @@ class GdnAllocationContractTest(unittest.TestCase):
 
 
 @unittest.skipUnless("--npu" in sys.argv, "pass --npu to run Ascend 950 integration tests")
+class Chunk32OptionsTest(unittest.TestCase):
+    def test_preprocessed_inputs_exp2_and_scale(self):
+        import math
+        import torch
+        import torch_npu  # noqa: F401
+        from fla_npu.ops import ascendc
+
+        torch.npu.set_device(0)
+        dtype = torch.bfloat16
+        q = torch.zeros((1, 1, 1, 128), dtype=dtype)
+        q[..., 0] = 1
+        k = q.clone()
+        v = (torch.arange(128).float() / 113 - 0.6).reshape_as(q).to(dtype)
+        g = torch.full((1, 1, 1), -0.03, dtype=torch.float32)
+        beta = torch.ones((1, 1, 1), dtype=dtype)
+        q_npu, k_npu, v_npu, g_npu, beta_npu = [x.npu() for x in (q, k, v, g, beta)]
+
+        for scale in (0.0, 128 ** -0.5, -0.33333333):
+            with self.subTest(scale=scale):
+                result = ascendc.npu_chunk_gated_delta_rule_fwd(
+                    q_npu, k_npu, v_npu, g_npu, beta_npu,
+                    chunk_size=32, scale=scale, use_exp2=True,
+                    output_final_state=True,
+                )
+                # One token and zero initial state give o = scale * v.
+                torch.testing.assert_close(result[0].cpu(), (v.float() * scale).to(dtype),
+                                           rtol=0, atol=0)
+                torch.testing.assert_close(result[1][..., 0, :].cpu(), v.float().squeeze(2),
+                                           rtol=0, atol=0)
+                torch.testing.assert_close(result[2].cpu(), g * math.log2(math.e),
+                                           rtol=0, atol=0)
+                self.assertIsNone(result[4])
+                self.assertIs(result[6], q_npu)
+                self.assertIs(result[7], k_npu)
+                self.assertIsNone(result[8])
+                self.assertIsNone(result[9])
+
+
+@unittest.skipUnless("--npu" in sys.argv, "pass --npu to run Ascend 950 integration tests")
 class NormOutputsTest(unittest.TestCase):
     def test_export_and_backward(self):
         import itertools
