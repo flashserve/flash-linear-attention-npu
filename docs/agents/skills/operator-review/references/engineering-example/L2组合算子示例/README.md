@@ -1,8 +1,6 @@
 # 示例：组合入口 / 只有 L2 接口的算子
 
-> 对应 [`../engineering-structure.md`](../engineering-structure.md) §5.2 与 §5.4。
-> 真实蓝本：[`fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd/`](../../../../../../../fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd)（形态 C）、
-> [`fla/ops/ascendc/kda/chunk_kda_fwd/`](../../../../../../../fla/ops/ascendc/kda/chunk_kda_fwd)（形态 B 的 V2 与 L0 组合）。
+> 本目录展示已有算子增加 V2 入口、以及只有 L2 接口的组合算子两种工程形态。
 
 ## 1. 两种子形态
 
@@ -20,6 +18,9 @@
 ```text
 fla/ops/ascendc/<模块>/<算子>/
 |-- README.md                     # 组合关系、支持范围、与回落入口的关系
+|-- docs/
+|   |-- api.md                    # 公开接口、输出槽位与错误
+|   `-- design.md                 # L0 调用顺序、executor 与中间张量生命周期
 `-- op_host/
     |-- CMakeLists.txt            # 只有三行：add_op_to_compiled_list / depends / add_modules_sources
     `-- op_api/
@@ -79,7 +80,7 @@ ATK 侧组合算子不需要自己的 TilingKey 覆盖表（没有自己的 kern
 验证要求：改动组合入口或 `<算子>_depends` 后，做一次"只列主算子"的过滤构建，并跑一条走组合路径的
 端到端用例；全量构建通过**不能**证明过滤构建自洽（该缺陷在全量构建下不出现）。
 
-## 4. 组合入口的 L2 只做四件事
+## 5. 组合入口的 L2 只做四件事
 
 1. 入参校验（支持范围、dtype/layout、元数据单调性）；
 2. 按组合顺序调用被组合算子的 L0（同一个 executor，一次 `GetWorkspaceSize` 登记全部任务）；
@@ -89,3 +90,11 @@ ATK 侧组合算子不需要自己的 TilingKey 覆盖表（没有自己的 kern
 细节见本目录两个实际文件里的注意事项：
 [`aclnn_op_name_fused.h`](fla/ops/ascendc/ops_classify/op_name_fused/op_host/op_api/aclnn_op_name_fused.h)、
 [`aclnn_op_name_fused.cpp`](fla/ops/ascendc/ops_classify/op_name_fused/op_host/op_api/aclnn_op_name_fused.cpp)。
+
+## 6. 配套文档
+
+形态 B 沿用原算子的文档，在原 API 中补充 V1/V2 差异、默认行为与回退条件。
+形态 C 使用独立的 [算子 README](fla/ops/ascendc/ops_classify/op_name_fused/README.md)、
+[API](fla/ops/ascendc/ops_classify/op_name_fused/docs/api.md)、
+[设计](fla/ops/ascendc/ops_classify/op_name_fused/docs/design.md) 和
+[ATK README](tests/atk/op_name_fused/README.md)，重点写组合关系及端到端验证。

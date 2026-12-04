@@ -1,10 +1,6 @@
 <!--
 示例文件：tests/atk/op_name/README.md
 
-规范来源：目录与文件命名按本仓 tests/atk/README.md；内容质量要求参考 ATK 仓
-skill/atk-quality-guard（SKILL.md、references/op-engineering.md、references/atk_user_guide.md、
-templates/test_case_design_report.md）。skill 只是内容指导，不改变本仓命名。
-
 注意事项：
   1. 三个源文件命名固定为仓内命名：<算子>.yaml（参数空间）、gen_<算子>.py（参数修正）、
      executor_<算子>.py（执行插件）。
@@ -19,12 +15,11 @@ templates/test_case_design_report.md）。skill 只是内容指导，不改变�
 
 # OpName ATK 工程（示例）
 
-## 命名与规范来源
+## 命名与参数约定
 
 | 维度 | 以谁为准 |
 | --- | --- |
 | 目录结构、文件命名、三份固化用例 JSON | 仓库根 `tests/atk/README.md`（算子目录不放测试）：`<算子>.yaml` + `gen_<算子>.py` + `executor_<算子>.py` |
-| YAML 字段要求、约束修正方法、用例覆盖要求 | ATK 仓 `skill/atk-quality-guard`（内容指导，不改命名） |
 | 算子输入/属性/输出限制 | 算子 [`README.md`](../../../fla/ops/ascendc/ops_classify/op_name/README.md)（唯一定义来源） |
 
 **用例参数必须是算子真实签名**：yaml、gen、executor、固化 JSON 里出现的参数名，必须与算子 README 的
@@ -44,7 +39,7 @@ templates/test_case_design_report.md）。skill 只是内容指导，不改变�
 | `atk_op_name.json` | 固化精度用例：覆盖 dense/varlen、layout、dtype、`return_saved` 两档 | 每个可达逻辑分支至少 1 条，每个精度用例至少 3 个固定种子 |
 | `atk_op_name_perf.json` | 固化性能用例：用户在算子开发开始时提供的模型 case | 保留原始 shape、dtype、属性和目标 SoC；只用 NPU DUT，不做精度比较 |
 | `atk_op_name_mss.json` | 固化内存检测用例：按全部可达 TilingKey 人工构造 | 每个可达 TilingKey 至少 1 条最小代表用例 |
-| `test_case_design_report.md` | 用例设计覆盖评估报告（8 维度，结论前置） | 基于 skill 模板生成，占位符全部替换；降级模式下填设计值并标注 |
+| `test_case_design_report.md` | 用例设计覆盖评估报告（8 维度，结论前置） | 按 8 个维度填充；未执行时只填设计值并标注 |
 
 ## 输入限制
 
@@ -102,3 +97,18 @@ templates/test_case_design_report.md）。skill 只是内容指导，不改变�
 
 新增算子一律按本示例用真实 inputs/attr/outputs；存量算子按其自身 README 登记迁移计划，迁移前不要混用
 两种写法。
+
+## 执行与验收记录
+
+以下命令从真实仓库根目录执行；使用示例前先替换算子名并补齐实现和测试插件：
+
+```bash
+ATK_SOC=ascend950 bash tests/atk/run_test_cpu.sh -op=op_name -soc=ascend950 -scope=gen_cases
+bash tests/atk/run_test_cpu.sh -op=op_name -soc=ascend950 -scope=accuracy
+bash tests/atk/run_test_cpu.sh -op=op_name -soc=ascend950 -scope=performance
+bash tests/atk/run_test_cpu.sh -op=op_name -soc=ascend950 -scope=determinism
+bash tests/atk/run_test_cpu.sh -op=op_name -soc=ascend950 -scope=mssanitizer
+```
+
+结果按“日期、代码版本、SoC、用例文件/case id、比较规则、通过/失败/未执行、未覆盖项”记录。
+本目录未做设备验收；上文映射用于展示登记方式，不能据此声称全部逻辑分支或 TilingKey 已覆盖。
