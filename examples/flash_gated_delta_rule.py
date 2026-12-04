@@ -1061,14 +1061,10 @@ def flash_chunk_gated_delta_rule_bwd(
 def _use_native_c64_backward(q, v, chunk_size, use_composite_core):
     return (
         use_composite_core and chunk_size == 64
-        and q.dtype in (torch.float16, torch.bfloat16) and q.device.type == "npu"
+        and q.dtype in (torch.float16, torch.bfloat16, torch.float32) and q.device.type == "npu"
         and q.shape[-1] == v.shape[-1] and q.shape[-1] in (32, 60, 64, 100, 128)
         and torch.npu.get_device_name(q.device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93"))
     )
-
-
-def _use_fp16_chunk_backward(q, v, chunk_size, use_composite_core):
-    return q.dtype == torch.float16 and _use_native_c64_backward(q, v, chunk_size, use_composite_core)
 
 
 class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
@@ -1099,8 +1095,10 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         A_log: Optional[torch.Tensor] = None,
         dt_bias: Optional[torch.Tensor] = None,
     ):
-        ctx.native_backward = use_gate_in_kernel or use_beta_sigmoid_in_kernel or _use_fp16_chunk_backward(
-            q, v, chunk_size, use_composite_core)
+        ctx.native_backward = use_gate_in_kernel or use_beta_sigmoid_in_kernel or (
+            q.dtype in (torch.float16, torch.float32)
+            and _use_native_c64_backward(q, v, chunk_size, use_composite_core)
+        )
         ctx.native_qk_norm = ctx.native_backward and use_qk_l2norm_in_kernel
         ctx.g_dtype = g.dtype
         ctx.beta_dtype = beta.dtype
@@ -1256,8 +1254,6 @@ def flash_gated_delta_rule(
             f"q current type is {q.dtype}, k current type is {k.dtype}, "
             f"v current type is {v.dtype}; they should be equal"
         )
-    if q.dtype == torch.float32:
-        raise ValueError("ChunkGatedDeltaRuleFunction does not support float32. Please use float16/bfloat16.")
     if beta.ndim != 3 or g.ndim != 3:
         raise ValueError("g and beta must be rank-3 tensors with shape [B, T, H].")
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
@@ -1266,7 +1262,10 @@ def flash_gated_delta_rule(
         raise ValueError(f"q/k shapes and q/v batch and token axes must match, got {q.shape}, {k.shape}, {v.shape}.")
     if allow_neg_eigval and not use_beta_sigmoid_in_kernel:
         raise ValueError("allow_neg_eigval=True requires use_beta_sigmoid_in_kernel=True.")
-    uses_fp16_backward = _use_fp16_chunk_backward(q, v, chunk_size, use_composite_core)
+    uses_native_backward = q.dtype in (torch.float16, torch.float32) and _use_native_c64_backward(
+        q, v, chunk_size, use_composite_core)
+    if q.dtype == torch.float32 and not uses_native_backward:
+        raise ValueError("FP32 requires the native C64 Ascend 910B/910C path.")
     if use_gate_in_kernel:
         if A_log is None:
             raise ValueError("A_log is required for raw gate.")
@@ -1278,7 +1277,7 @@ def flash_gated_delta_rule(
 
     if q.shape[1] != v.shape[1] and (
         q.shape[1] == 0 or not 1 <= v.shape[1] // q.shape[1] <= 16 or v.shape[1] % q.shape[1]
-        or not (uses_fp16_backward or use_fused_features)
+        or not (uses_native_backward or use_fused_features)
     ):
         raise ValueError(f"incompatible q/v head counts, got {q.shape[1]} and {v.shape[1]}.")
     if g.shape != beta.shape:
@@ -1289,7 +1288,7 @@ def flash_gated_delta_rule(
             f"got q={tuple(q.shape)}, g={tuple(g.shape)}."
         )
 
-    if state_v_first and not (uses_fp16_backward or use_fused_features):
+    if state_v_first and not (uses_native_backward or use_fused_features):
         raise ValueError("state_v_first requires the native C64 Ascend 910B/910C path.")
 
     if head_first:

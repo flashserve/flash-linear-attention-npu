@@ -245,12 +245,13 @@ aclnnStatus GetWorkspaceSize(
     }
 
     const auto mainType = q->GetDataType();
-    if (mainType != DataType::DT_BF16 && (mainType != DataType::DT_FLOAT16 ||
+    const bool fp32 = mainType == DataType::DT_FLOAT;
+    if (mainType != DataType::DT_BF16 && ((mainType != DataType::DT_FLOAT16 && !fp32) ||
         dO->GetViewShape().GetDim(3) != 128 || chunkSize != 64 ||
         g->GetDataType() != DataType::DT_FLOAT ||
-        ((useQkL2NormInKernel || useBetaSigmoidInKernel) && useExp2) || stateVFirst)) {
+        ((fp32 || useQkL2NormInKernel || useBetaSigmoidInKernel) && useExp2) || stateVFirst)) {
         const std::string dtype = std::to_string(static_cast<int>(mainType));
-        OP_LOGE_FOR_INVALID_DTYPE(OP_NAME, "q", dtype.c_str(), "BF16 or basic FP16 C64/V128");
+        OP_LOGE_FOR_INVALID_DTYPE(OP_NAME, "q", dtype.c_str(), "BF16 or FP16/FP32 C64/V128 with FP32 gate and K-first state");
         return ACLNN_ERR_PARAM_INVALID;
     }
     const aclTensor *mainInputs[] = {q, k, v, vNew, dO, du, h, dh, a};

@@ -17,6 +17,7 @@
 #ifndef PREPARE_WY_REPR_BWD_VECTOR_H
 #define PREPARE_WY_REPR_BWD_VECTOR_H
 
+#include "../chunk_gated_delta_rule_bwd_finalize_convert.h"
 #include "../chunk_gated_delta_rule_bwd_finalize_struct.h"
 
 #include <type_traits>
@@ -572,7 +573,7 @@ __aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_
     uint32_t inputIdx)
 {
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToVEvent_[inputIdx]);
-    Cast(dstTensor, srcTensor, RoundMode::CAST_NONE, elements);
+    GDN::A2FinalizeConvert(dstTensor, srcTensor, RoundMode::CAST_NONE, elements);
     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(vToMte2Event_[inputIdx]);
 }
 
@@ -604,7 +605,7 @@ PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER,
     if constexpr (std::is_same<copyType, float32_t>::value) {
         Adds(dstTensor, srcTensor, 0.0f, elements);
     } else {
-        Cast(dstTensor, srcTensor, RoundMode::CAST_NONE, elements);
+        GDN::A2FinalizeConvert(dstTensor, srcTensor, RoundMode::CAST_NONE, elements);
     }
     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(betaGVToMte2Event_[betaGInputIdx]);
 }
@@ -642,7 +643,7 @@ PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_SIZE, ENABLE_MHA_OWNER,
 {
     outputIdx_ = curOutputPingPong_;
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent_[outputIdx_]);
-    Cast(outputBuf_[outputIdx_], srcTensor, RoundMode::CAST_RINT, elements);
+    GDN::A2FinalizeConvert(outputBuf_[outputIdx_], srcTensor, RoundMode::CAST_RINT, elements);
 }
 
 template <typename kType, typename gType, uint32_t V_DIM, uint32_t CHUNK_SIZE,
@@ -694,7 +695,7 @@ __aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_
     if constexpr (std::is_same<gType, float32_t>::value) {
         Adds(betaGOutputBuf_[outputIdx_], srcTensor, 0.0f, elements);
     } else {
-        Cast(betaGOutputBuf_[outputIdx_], srcTensor, RoundMode::CAST_RINT, elements);
+        GDN::A2FinalizeConvert(betaGOutputBuf_[outputIdx_], srcTensor, RoundMode::CAST_RINT, elements);
     }
     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event_[outputIdx_]);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event_[outputIdx_]);

@@ -54,8 +54,8 @@ __global__ __aicore__ void chunk_gated_delta_rule_bwd_finalize(
     using QType = typename GDN::DTypeTraits<D_T_Q>::type;
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
     using GType = typename GDN::DTypeTraits<D_T_G>::type;
-    if constexpr (D_T_Q == TPL_FP16) {
-        // Keep the initial FP16 path on the C64, V128 split-stage schedule.
+    if constexpr (D_T_Q == TPL_FP16 || D_T_Q == TPL_FP32) {
+        // FP16 and FP32 use the C64, V128 split-stage schedule.
         GDN::A2FinalizeDispatch<QType, GType, 128, 64, USE_QK_L2NORM, USE_BETA_SIGMOID, USE_EXP2, false>(
             q, k, v, v_new, dO, du, g, beta, h, dh, A, q_rstd, k_rstd, beta_raw,
             cu_seqlens, chunk_indices, dq, dk, dv, dbeta, dg, userWorkspace, tilingData);

@@ -126,6 +126,7 @@ def check_backward(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht, 
         error = (result.cpu().double() - target).square().mean().sqrt()
         scale_ref = target.square().mean().sqrt() + 1e-8
         assert_backward_rmse(name, error / scale_ref)
+    assert all(tensor is None for tensor in actual[len(expected):])
 
 
 @pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="set GDN_TEST_DEVICE for NPU execution")

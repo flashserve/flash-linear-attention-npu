@@ -26,7 +26,7 @@ namespace FinalizeArch22 {
 #ifndef TORCH_MODE
 // Host and arch22 kernels share the complete template declaration.
 ASCENDC_TPL_ARGS_DECL(ChunkGatedDeltaRuleBwdFinalize,
-    ASCENDC_TPL_DTYPE_DECL(D_T_Q, TPL_BF16, TPL_FP16),
+    ASCENDC_TPL_DTYPE_DECL(D_T_Q, TPL_BF16, TPL_FP16, TPL_FP32),
     ASCENDC_TPL_DTYPE_DECL(D_T_G, TPL_BF16, TPL_FP32),
     ASCENDC_TPL_BOOL_DECL(USE_QK_L2NORM, 0, 1),
     ASCENDC_TPL_BOOL_DECL(USE_BETA_SIGMOID, 0, 1),
@@ -64,6 +64,10 @@ ASCENDC_TPL_SEL(
     GDN_A2_TPL_SEL_ONE(TPL_FP16, TPL_FP32, 1, 0, 0, 0),
     GDN_A2_TPL_SEL_ONE(TPL_FP16, TPL_FP32, 0, 1, 0, 0),
     GDN_A2_TPL_SEL_ONE(TPL_FP16, TPL_FP32, 1, 1, 0, 0),
+    GDN_A2_TPL_SEL_ONE(TPL_FP32, TPL_FP32, 0, 0, 0, 0),
+    GDN_A2_TPL_SEL_ONE(TPL_FP32, TPL_FP32, 1, 0, 0, 0),
+    GDN_A2_TPL_SEL_ONE(TPL_FP32, TPL_FP32, 0, 1, 0, 0),
+    GDN_A2_TPL_SEL_ONE(TPL_FP32, TPL_FP32, 1, 1, 0, 0),
 );
 
 #undef GDN_A2_TPL_SEL_FOR_DTYPE
@@ -147,7 +151,7 @@ GDN_A2_HOST_DEVICE bool A2FinalizeUseOutputReuse(const ChunkGatedDeltaRuleBwdFin
 
 // 两槽严格省空间才批处理，否则保留单槽；0 表示完整沿原全 T 路径。
 GDN_A2_HOST_DEVICE uint32_t A2FinalizeChunkDkScratchSlots(
-    const ChunkGatedDeltaRuleBwdFinalizeTilingData &t, int64_t blocks)
+    const ChunkGatedDeltaRuleBwdFinalizeTilingData &t, int64_t blocks, int64_t elementBytes = 2)
 {
     if (t.K != 128 || (t.V != 128 && t.V != 256) ||
         (t.chunkSize != 64 && t.chunkSize != 128) ||
@@ -161,8 +165,8 @@ GDN_A2_HOST_DEVICE uint32_t A2FinalizeChunkDkScratchSlots(
                                     static_cast<uint64_t>(t.T), static_cast<uint64_t>(t.K)};
     const uint64_t compactFactors[4] = {static_cast<uint64_t>(blocks), static_cast<uint64_t>(t.HK),
                                        static_cast<uint64_t>(t.chunkSize), static_cast<uint64_t>(t.K)};
-    uint64_t full = 2;
-    uint64_t compact = 2;
+    uint64_t full = elementBytes;
+    uint64_t compact = elementBytes;
     for (uint32_t i = 0; i < 4; ++i) {
         if (full > limit / fullFactors[i] || compact > limit / compactFactors[i]) {
             return 0;
@@ -181,19 +185,19 @@ GDN_A2_HOST_DEVICE uint32_t A2FinalizeChunkDkScratchSlots(
 
 // 所选槽的全部 core 总字节数；Slots 已逐因子证明乘积及额外乘2均不溢出。
 GDN_A2_HOST_DEVICE int64_t A2FinalizeChunkDkScratchBytes(
-    const ChunkGatedDeltaRuleBwdFinalizeTilingData &t, int64_t blocks)
+    const ChunkGatedDeltaRuleBwdFinalizeTilingData &t, int64_t blocks, int64_t elementBytes = 2)
 {
-    const uint32_t slots = A2FinalizeChunkDkScratchSlots(t, blocks);
+    const uint32_t slots = A2FinalizeChunkDkScratchSlots(t, blocks, elementBytes);
     if (slots == 0) {
         return 0;
     }
-    return blocks * t.HK * t.chunkSize * t.K * 2 * slots;
+    return blocks * t.HK * t.chunkSize * t.K * elementBytes * slots;
 }
 
 GDN_A2_HOST_DEVICE bool A2FinalizeUseChunkDkScratch(
-    const ChunkGatedDeltaRuleBwdFinalizeTilingData &t, int64_t blocks)
+    const ChunkGatedDeltaRuleBwdFinalizeTilingData &t, int64_t blocks, int64_t elementBytes = 2)
 {
-    return A2FinalizeChunkDkScratchBytes(t, blocks) != 0;
+    return A2FinalizeChunkDkScratchBytes(t, blocks, elementBytes) != 0;
 }
 
 // Host 和 device 共用同一份字节布局。DQ/WY 的临时区只在全核 barrier 后复用。
@@ -220,30 +224,30 @@ struct A2FinalizeWorkspaceLayout {
     }
 
     GDN_A2_HOST_DEVICE static int64_t DqWorkspaceHeads(
-        const ChunkGatedDeltaRuleBwdFinalizeTilingData &t, int64_t blocks, uint64_t partitions)
+        const ChunkGatedDeltaRuleBwdFinalizeTilingData &t, int64_t blocks, uint64_t partitions, int64_t elementBytes = 2)
     {
         const int64_t compactHeads = t.HV / static_cast<int64_t>(partitions);
         // K=V128的私有slot按分区heads消费，DQ/WY后续仍取容量最大值复用。
         if (A2FinalizeUseOutputReuse(t)) {
             return compactHeads;
         }
-        const int64_t btk = blocks * compactHeads * t.chunkSize * t.K * 2;
-        const int64_t btb = blocks * compactHeads * t.chunkSize * t.chunkSize * 2;
+        const int64_t btk = blocks * compactHeads * t.chunkSize * t.K * elementBytes;
+        const int64_t btb = blocks * compactHeads * t.chunkSize * t.chunkSize * elementBytes;
         const int64_t compactDqBytes = 4 * btk + 2 * btb + Align(blocks * t.HV * 4);
-        const int64_t kBytes = t.chunkSize * t.K * 2;
-        const int64_t vBytes = t.chunkSize * t.V * 2;
-        const int64_t mBytes = t.chunkSize * t.chunkSize * 2;
+        const int64_t kBytes = t.chunkSize * t.K * elementBytes;
+        const int64_t vBytes = t.chunkSize * t.V * elementBytes;
+        const int64_t mBytes = t.chunkSize * t.chunkSize * elementBytes;
         const int64_t wyBytes = blocks * 4 * (5 * kBytes + 2 * vBytes + 7 * mBytes);
         return compactDqBytes >= wyBytes ? compactHeads : t.HV;
     }
 
     GDN_A2_HOST_DEVICE A2FinalizeWorkspaceLayout(
-        const ChunkGatedDeltaRuleBwdFinalizeTilingData &t, int64_t blocks, bool fp32Dbeta)
+        const ChunkGatedDeltaRuleBwdFinalizeTilingData &t, int64_t blocks, bool fp32Dbeta, int64_t elementBytes = 2)
     {
         const int64_t scalar = t.B * t.HV * t.T;
-        const int64_t qBytes = t.B * t.HK * t.T * t.K * 2;
+        const int64_t qBytes = t.B * t.HK * t.T * t.K * elementBytes;
         const int64_t stateBytes = t.stateVFirst != 0 ?
-            t.totalChunkNum * t.HV * t.K * t.V * 2 : 0;
+            t.totalChunkNum * t.HV * t.K * t.V * elementBytes : 0;
         const bool reuseOutputs = A2FinalizeUseOutputReuse(t);
         int64_t offset = 0;
         gOffset = offset; offset += Align(scalar * 4);
@@ -258,11 +262,11 @@ struct A2FinalizeWorkspaceLayout {
         if (!reuseOutputs) {
             offset += Align(qBytes);
         }
-        const int64_t chunkDkBytes = A2FinalizeChunkDkScratchBytes(t, blocks);
+        const int64_t chunkDkBytes = A2FinalizeChunkDkScratchBytes(t, blocks, elementBytes);
         dkWyOffset = offset; offset += chunkDkBytes != 0 ? chunkDkBytes : Align(qBytes);
         dwOffset = offset;
         if (!reuseOutputs) {
-            offset += Align(scalar * t.K * 2);
+            offset += Align(scalar * t.K * elementBytes);
         }
         dgDqOffset = offset;
         if (!fp32Dbeta) {
@@ -275,13 +279,13 @@ struct A2FinalizeWorkspaceLayout {
         }
         stageOffset = offset;
 
-        const int64_t dqHeads = DqWorkspaceHeads(t, blocks, A2FinalizeDqPartitionCount(t, blocks));
-        const int64_t btk = blocks * dqHeads * t.chunkSize * t.K * 2;
-        const int64_t btb = blocks * dqHeads * t.chunkSize * t.chunkSize * 2;
+        const int64_t dqHeads = DqWorkspaceHeads(t, blocks, A2FinalizeDqPartitionCount(t, blocks), elementBytes);
+        const int64_t btk = blocks * dqHeads * t.chunkSize * t.K * elementBytes;
+        const int64_t btb = blocks * dqHeads * t.chunkSize * t.chunkSize * elementBytes;
         dqWorkspaceBytes = 4 * btk + 2 * btb + Align(blocks * t.HV * 4);
-        const int64_t kBytes = t.chunkSize * t.K * 2;
-        const int64_t vBytes = t.chunkSize * t.V * 2;
-        const int64_t mBytes = t.chunkSize * t.chunkSize * 2;
+        const int64_t kBytes = t.chunkSize * t.K * elementBytes;
+        const int64_t vBytes = t.chunkSize * t.V * elementBytes;
+        const int64_t mBytes = t.chunkSize * t.chunkSize * elementBytes;
         wyWorkspaceBytes = blocks * 4 * (5 * kBytes + 2 * vBytes + 7 * mBytes);
         offset += Align(dqWorkspaceBytes > wyWorkspaceBytes ? dqWorkspaceBytes : wyWorkspaceBytes);
         totalBytes = offset;

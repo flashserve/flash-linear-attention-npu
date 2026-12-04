@@ -26,6 +26,7 @@ namespace GDN {
 
 constexpr float A2_FINALIZE_LN2 = 0.6931471805599453f;
 
+template <class QT>
 __aicore__ inline ChunkBwdDqkwgTilingData A2FinalizeDqTiling(
     const ChunkGatedDeltaRuleBwdFinalizeTilingData &t)
 {
@@ -39,9 +40,10 @@ __aicore__ inline ChunkBwdDqkwgTilingData A2FinalizeDqTiling(
     d.aicCoreNum = AscendC::GetBlockNum();
     d.hkPartitions = static_cast<uint32_t>(A2FinalizeDqPartitionCount(t, d.aicCoreNum));
     d.isVarLen = t.isVariable;
-    const uint64_t dqHeads = A2FinalizeWorkspaceLayout::DqWorkspaceHeads(t, d.aicCoreNum, d.hkPartitions);
-    const uint64_t btk = d.aicCoreNum * dqHeads * d.BT * d.K * sizeof(bfloat16_t);
-    const uint64_t btb = d.aicCoreNum * dqHeads * d.BT * d.BT * sizeof(bfloat16_t);
+    const uint64_t dqHeads = A2FinalizeWorkspaceLayout::DqWorkspaceHeads(
+        t, d.aicCoreNum, d.hkPartitions, sizeof(QT));
+    const uint64_t btk = d.aicCoreNum * dqHeads * d.BT * d.K * sizeof(QT);
+    const uint64_t btb = d.aicCoreNum * dqHeads * d.BT * d.BT * sizeof(QT);
     uint64_t offset = 0;
     d.wsMm3Offset = offset; offset += btb;
     d.wsMm4Offset = offset; offset += btk;
@@ -53,11 +55,11 @@ __aicore__ inline ChunkBwdDqkwgTilingData A2FinalizeDqTiling(
     return d;
 }
 
-__aicore__ inline int64_t A2FinalizeVectorRows(int64_t bt, int64_t cols, int64_t factor)
+__aicore__ inline int64_t A2FinalizeVectorRows(int64_t bt, int64_t cols, int64_t factor, uint32_t elementBytes)
 {
     int64_t row = bt / 2;
     while (row >= 8) {
-        const int64_t matrixBytes = row * cols * 2;
+        const int64_t matrixBytes = row * cols * elementBytes;
         const int64_t scalarBytes = (row * 4 + 31) / 32 * 32;
         const int64_t tempBytes = factor * row * cols * 4 + 3 * scalarBytes + row * 32;
         if (matrixBytes <= 16 * 1024 && tempBytes <= 128 * 1024) {
@@ -68,6 +70,7 @@ __aicore__ inline int64_t A2FinalizeVectorRows(int64_t bt, int64_t cols, int64_t
     return row;
 }
 
+template <class QT>
 __aicore__ inline PrepareWyReprBwdTilingData A2FinalizeWyTiling(
     const ChunkGatedDeltaRuleBwdFinalizeTilingData &t)
 {
@@ -79,9 +82,9 @@ __aicore__ inline PrepareWyReprBwdTilingData A2FinalizeWyTiling(
     w.chunkNumPerB = t.isVariable != 0 ? 0 : t.chunkNumForT;
     w.isVariable = t.isVariable;
     w.workspaceBufferCount = 4;
-    w.kBytes = t.chunkSize * t.K * sizeof(bfloat16_t);
-    w.vBytes = t.chunkSize * t.V * sizeof(bfloat16_t);
-    w.mBytes = t.chunkSize * t.chunkSize * sizeof(bfloat16_t);
+    w.kBytes = t.chunkSize * t.K * sizeof(QT);
+    w.vBytes = t.chunkSize * t.V * sizeof(QT);
+    w.mBytes = t.chunkSize * t.chunkSize * sizeof(QT);
     int64_t offset = 0;
     w.kbgOffset = offset; offset += w.kBytes;
     w.vbOffset = offset; offset += w.vBytes;
@@ -99,10 +102,10 @@ __aicore__ inline PrepareWyReprBwdTilingData A2FinalizeWyTiling(
     w.workspaceSlotSize = offset;
     w.kktOffset = 4 * offset;
     w.workspaceCoreSize = w.kktOffset + 4 * w.mBytes;
-    w.kVecRow = A2FinalizeVectorRows(t.chunkSize, t.K, 2);
-    w.vVecRow = A2FinalizeVectorRows(t.chunkSize, t.V, 2);
-    w.mVecRow = A2FinalizeVectorRows(t.chunkSize, t.chunkSize, 4);
-    w.kktVecRow = A2FinalizeVectorRows(t.chunkSize, t.chunkSize, 3);
+    w.kVecRow = A2FinalizeVectorRows(t.chunkSize, t.K, 2, sizeof(QT));
+    w.vVecRow = A2FinalizeVectorRows(t.chunkSize, t.V, 2, sizeof(QT));
+    w.mVecRow = A2FinalizeVectorRows(t.chunkSize, t.chunkSize, 4, sizeof(QT));
+    w.kktVecRow = A2FinalizeVectorRows(t.chunkSize, t.chunkSize, 3, sizeof(QT));
     return w;
 }
 
@@ -314,7 +317,7 @@ __aicore__ inline void A2FinalizeGateTail(
         betaRawGm.SetGlobalBuffer(reinterpret_cast<__gm__ GT *>(betaRaw));
         betaEffGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(workspace + layout.betaOffset));
     }
-    const auto wyTiling = A2FinalizeWyTiling(t);
+    const auto wyTiling = A2FinalizeWyTiling<uint16_t>(t);
     const int64_t aivNum = AscendC::GetBlockNum() * 2;
     const int64_t headGroups = (t.HV + HEAD_BATCH - 1) / HEAD_BATCH;
     for (int64_t work = AscendC::GetBlockIdx(); work < t.totalChunkNum * headGroups; work += aivNum) {
@@ -429,7 +432,7 @@ __aicore__ inline void A2FinalizeQkTail(
     GM_ADDR workspace, const ChunkGatedDeltaRuleBwdFinalizeTilingData &t,
     const A2FinalizeWorkspaceLayout &layout, AscendC::TPipe &pipe)
 {
-    constexpr uint32_t ROWS = 32;
+    constexpr uint32_t ROWS = std::is_same_v<QT, float> ? 16 : 32;
     constexpr uint32_t K = 128;
     constexpr uint32_t ELEMS = ROWS * K;
     AscendC::TBuf<AscendC::TPosition::VECCALC> buf;
@@ -454,7 +457,7 @@ __aicore__ inline void A2FinalizeQkTail(
         reuseOutputs ? dk : workspace + layout.dkOffset, dq, dk, USE_QK_L2NORM, t.HK, t.T, IS_BSND};
     A2FinalizeQkTailGm<QT> gm;
     gm.Init(args, workspace + layout.dkWyOffset);
-    const auto wyTiling = A2FinalizeWyTiling(t);
+    const auto wyTiling = A2FinalizeWyTiling<QT>(t);
     const int64_t aivNum = AscendC::GetBlockNum() * 2;
     for (int64_t work = AscendC::GetBlockIdx(); work < t.totalChunkNum * t.HK; work += aivNum) {
         const int64_t chunk = work / t.HK;
@@ -488,7 +491,11 @@ __aicore__ inline void A2FinalizeRun(
     t.V = V_DIM;
     t.chunkSize = CHUNK_SIZE;
     t.layout = IS_BSND ? FinalizeLayout::BSND : FinalizeLayout::BNSD;
-    const A2FinalizeWorkspaceLayout layout(t, AscendC::GetBlockNum(), std::is_same<GT, float>::value);
+    const A2FinalizeWorkspaceLayout layout(t, AscendC::GetBlockNum(),
+        std::is_same_v<GT, float>, sizeof(QT));
+    if ASCEND_IS_AIC {
+        if constexpr (std::is_same_v<QT, float>) AscendC::SetHF32Mode(false);
+    }
     if ASCEND_IS_AIV {
         AscendC::TPipe pipe;
         A2FinalizePrepare<QT, GT, USE_EXP2>(g, beta, h, dh, workspace, t, layout, pipe);
@@ -497,13 +504,13 @@ __aicore__ inline void A2FinalizeRun(
     AscendC::SyncAll<false>();
     GM_ADDR standardH = t.stateVFirst != 0 ? workspace + layout.hOffset : h;
     GM_ADDR standardDh = t.stateVFirst != 0 ? workspace + layout.dhOffset : dh;
-    const auto dqTiling = A2FinalizeDqTiling(t);
+    const auto dqTiling = A2FinalizeDqTiling<QT>(t);
     const bool dqWideSchedule = !DqkwgUseU32Schedule(
         dqTiling.B, dqTiling.numChunks, dqTiling.HV, dqTiling.HK,
         dqTiling.aicCoreNum, dqTiling.hkPartitions);
     const bool reuseOutputs = A2FinalizeUseOutputReuse(t);
-    const int64_t chunkDkBytes = A2FinalizeChunkDkScratchBytes(t, AscendC::GetBlockNum());
-    const uint32_t chunkDkSlots = A2FinalizeChunkDkScratchSlots(t, AscendC::GetBlockNum());
+    const int64_t chunkDkBytes = A2FinalizeChunkDkScratchBytes(t, AscendC::GetBlockNum(), sizeof(QT));
+    const uint32_t chunkDkSlots = A2FinalizeChunkDkScratchSlots(t, AscendC::GetBlockNum(), sizeof(QT));
     GM_ADDR dq1 = reuseOutputs ? dq : workspace + layout.dqOffset;
     GM_ADDR dk1 = reuseOutputs ? dk : workspace + layout.dkOffset;
     GM_ADDR dw = reuseOutputs ? dv : workspace + layout.dwOffset;
@@ -537,7 +544,7 @@ __aicore__ inline void A2FinalizeRun(
     }
     AscendC::PipeBarrier<PIPE_ALL>();
     AscendC::SyncAll<false>();
-    const auto wyTiling = A2FinalizeWyTiling(t);
+    const auto wyTiling = A2FinalizeWyTiling<QT>(t);
     if ASCEND_IS_AIC {
         PrepareWyReprBwdCubeProcess<QT, float, V_DIM, CHUNK_SIZE, IS_BSND> cube(
             k, a, dw, du, cuSeqlens, chunkIndices, stageWorkspace);

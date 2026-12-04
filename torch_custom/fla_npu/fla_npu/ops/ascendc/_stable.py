@@ -1898,9 +1898,9 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
                     initial_state = torch.nn.functional.pad(initial_state, (0, pad, 0, pad))
             elif transpose_state and initial_state is not None:
                 initial_state = initial_state.contiguous()
+    gate_inputs = (a_log, dt_bias) if use_gate_in_kernel else ()
     if transpose_state:
         state_v_first = False
-    gate_inputs = (a_log, dt_bias) if use_gate_in_kernel else ()
     outputs = _op("npu_chunk_gated_delta_rule_fwd")(
         q, k, v, g, beta, initial_state,
         _host_ints(cu_seqlens), _host_ints(chunk_indices),
@@ -2082,7 +2082,7 @@ def npu_chunk_gated_delta_rule_bwd(
         dt_bias=None, g_raw=None, layout="BNSD"):
     """The composite GDN backward, in one aclnn call.
 
-    On DAV_2201, basic BF16/FP16 C64 calls with K=V=32/60/64/100 use a
+    On DAV_2201, BF16/FP16/FP32 C64 calls with K=V=32/60/64/100 use a
     zero-extended feature axis. The forward A cache remains [B,Hv,T,64].
 
     Returns `(dq, dk, dv, d_beta, d_g, dh0, d_a_log, d_dt_bias)`; the last two
@@ -2125,14 +2125,14 @@ def npu_chunk_gated_delta_rule_bwd(
     ):
         torch = _modules()[0]
         supported = (
-            q.dtype in (torch.bfloat16, torch.float16)
+            q.dtype in (torch.bfloat16, torch.float16, torch.float32)
             and q.dtype == k.dtype == v.dtype == d_o.dtype == A.dtype
             and str(torch.npu.get_device_name(q.device)).startswith(
                 ("Ascend910B", "Ascend910C", "Ascend910_93"))
         )
         aligned = supported and logical_dim != 128
         transpose_state = supported and state_v_first and (
-            aligned or q.dtype == torch.float16
+            aligned or q.dtype in (torch.float16, torch.float32)
         )
     if aligned or transpose_state:
         if (q.shape != k.shape or v.shape[-1] != logical_dim or d_o.shape[-1] != logical_dim

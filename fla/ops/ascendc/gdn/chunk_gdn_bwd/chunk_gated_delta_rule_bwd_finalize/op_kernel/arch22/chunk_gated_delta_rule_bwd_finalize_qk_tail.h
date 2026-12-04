@@ -1,6 +1,7 @@
 #ifndef GDN_BWD_FINALIZE_A2_QK_TAIL_H
 #define GDN_BWD_FINALIZE_A2_QK_TAIL_H
 
+#include "chunk_gated_delta_rule_bwd_finalize_convert.h"
 #include "kernel_operator.h"
 
 namespace GDN {
@@ -78,7 +79,7 @@ __aicore__ inline void A2FinalizeNormTile(
     const AscendC::LocalTensor<float> &rstdInput)
 {
     constexpr uint32_t K = 128;
-    AscendC::Cast(x, input, AscendC::RoundMode::CAST_NONE, rows * K);
+    GDN::A2FinalizeConvert(x, input, AscendC::RoundMode::CAST_NONE, rows * K);
     AscendC::PipeBarrier<PIPE_V>();
     AscendC::Mul(product, x, grad, rows * K);
     AscendC::PipeBarrier<PIPE_V>();
@@ -124,8 +125,8 @@ __aicore__ inline void A2FinalizeNormQkTile(
     const auto &sum = views.sum;
     const auto &reduceWork = views.reduceWork;
     const auto &broadcast = views.broadcast;
-    AscendC::Cast(x, views.qInput, AscendC::RoundMode::CAST_NONE, count);
-    AscendC::Cast(x[count], views.kInput, AscendC::RoundMode::CAST_NONE, count);
+    GDN::A2FinalizeConvert(x, views.qInput, AscendC::RoundMode::CAST_NONE, count);
+    GDN::A2FinalizeConvert(x[count], views.kInput, AscendC::RoundMode::CAST_NONE, count);
     // calcC 内的 dk/dkWy/k 已全部读完，之后才能整块借给 product。
     AscendC::PipeBarrier<PIPE_V>();
     AscendC::Mul(product, x, grad, 2 * count);
@@ -210,31 +211,31 @@ __aicore__ inline void A2FinalizeQkTailRows(
         }
     }
     AscendC::PipeBarrier<PIPE_ALL>();
-    AscendC::Cast(gradK, dkInput, AscendC::RoundMode::CAST_NONE, count);
-    AscendC::Cast(x, dkWyInput, AscendC::RoundMode::CAST_NONE, count);
+    GDN::A2FinalizeConvert(gradK, dkInput, AscendC::RoundMode::CAST_NONE, count);
+    GDN::A2FinalizeConvert(x, dkWyInput, AscendC::RoundMode::CAST_NONE, count);
     AscendC::PipeBarrier<PIPE_V>();
     AscendC::Add(gradK, gradK, x, count);
     AscendC::PipeBarrier<PIPE_V>();
     // 原组合链的 add 输出为 BF16；norm 输入保留该 cast 边界。
-    AscendC::Cast(dkInput, gradK, AscendC::RoundMode::CAST_RINT, count);
+    GDN::A2FinalizeConvert(dkInput, gradK, AscendC::RoundMode::CAST_RINT, count);
     AscendC::PipeBarrier<PIPE_V>();
     if constexpr (USE_QK_L2NORM) {
-        AscendC::Cast(gradQ, dqInput, AscendC::RoundMode::CAST_NONE, count);
+        GDN::A2FinalizeConvert(gradQ, dqInput, AscendC::RoundMode::CAST_NONE, count);
         if constexpr (FUSE_QK_NORM) {
-            AscendC::Cast(gradQ[count], dkInput, AscendC::RoundMode::CAST_NONE, count);
+            GDN::A2FinalizeConvert(gradQ[count], dkInput, AscendC::RoundMode::CAST_NONE, count);
             AscendC::PipeBarrier<PIPE_V>();
             A2FinalizeNormQkTile(views, rows);
-            AscendC::Cast(dqInput, gradQ, AscendC::RoundMode::CAST_RINT, count);
-            AscendC::Cast(dkInput, gradQ[count], AscendC::RoundMode::CAST_RINT, count);
+            GDN::A2FinalizeConvert(dqInput, gradQ, AscendC::RoundMode::CAST_RINT, count);
+            GDN::A2FinalizeConvert(dkInput, gradQ[count], AscendC::RoundMode::CAST_RINT, count);
         } else {
-            AscendC::Cast(gradK, dkInput, AscendC::RoundMode::CAST_NONE, count);
+            GDN::A2FinalizeConvert(gradK, dkInput, AscendC::RoundMode::CAST_NONE, count);
             AscendC::PipeBarrier<PIPE_V>();
             A2FinalizeNormTile<QT, PREFETCH_RSTD>(gradQ, qInput, x, product, sum, reduceWork, broadcast,
                                                qRstdGm, scalarOffset, rows, views.qRstdInput);
             A2FinalizeNormTile<QT, PREFETCH_RSTD>(gradK, kInput, x, product, sum, reduceWork, broadcast,
                                                kRstdGm, scalarOffset, rows, views.kRstdInput);
-            AscendC::Cast(dqInput, gradQ, AscendC::RoundMode::CAST_RINT, count);
-            AscendC::Cast(dkInput, gradK, AscendC::RoundMode::CAST_RINT, count);
+            GDN::A2FinalizeConvert(dqInput, gradQ, AscendC::RoundMode::CAST_RINT, count);
+            GDN::A2FinalizeConvert(dkInput, gradK, AscendC::RoundMode::CAST_RINT, count);
         }
         AscendC::PipeBarrier<PIPE_V>();
     }
