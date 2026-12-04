@@ -154,12 +154,13 @@ class StableBuildPolicyTest(unittest.TestCase):
             (root / "scripts").mkdir()
             (root / "fla").mkdir()
             shutil.copy2(ROOT / "fla/__init__.py", root / "fla/__init__.py")
-            for name in ("stable_build_policy.py", "fla_npu_artifacts.py", "npu_compat.py"):
+            for name in ("stable_build_policy.py", "fla_npu_artifacts.py", "npu_compat.py",
+                         "wheel_ops.py", "check_build_ops.py"):
                 shutil.copy2(ROOT / "scripts" / name, root / "scripts" / name)
             # This test isolates setuptools staging from both compilation and
             # source contract analysis; test_wheel_overlay covers real manifests.
             (root / "scripts/build_layer_manifest.py").write_text(
-                "def write_layer_manifest(package):\n"
+                "def write_layer_manifest(package, *, adapter_only=False):\n"
                 "    (package / 'layer_manifest.json').write_text('{\"protocol\": 1}')\n",
                 encoding="utf-8",
             )
@@ -207,7 +208,7 @@ class StableBuildPolicyTest(unittest.TestCase):
                 root = Path(tmp)
                 for name in ("setup.py", "torch_custom/fla_npu/setup.py", "fla/__init__.py",
                              "scripts/stable_build_policy.py", "scripts/fla_npu_artifacts.py",
-                             "scripts/npu_compat.py", "scripts/check_build_ops.py", "README.md"):
+                             "scripts/npu_compat.py", "scripts/check_build_ops.py", "scripts/wheel_ops.py", "README.md"):
                     target = root / name
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(ROOT / name, target)

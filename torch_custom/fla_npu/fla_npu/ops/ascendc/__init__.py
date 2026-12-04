@@ -20,6 +20,7 @@ from __future__ import annotations
 import functools
 import inspect
 import os
+from pathlib import Path
 import sys
 import types
 import warnings
@@ -68,6 +69,9 @@ _ASCENDC_OPS = (
     "npu_kda_gate_cumsum",
     "npu_recurrent_kda",
 )
+
+_STABLE_OPS = _ASCENDC_OPS
+_CATLASS_DSL_OPS = ("npu_tla_add",)
 
 BACKWARD_OPS = {
     "fast_gelu_custom": "fast_gelu_custom_backward",
@@ -584,6 +588,21 @@ FALLBACKS: dict[str, int] = {}
 for _name in _ASCENDC_OPS:
     globals()[_name] = _make_raw_wrapper(_name)
     globals().setdefault(_strip_npu_prefix(_name), globals()[_name])
+
+# DSL modules are package-local (including private wheel layers), and only
+# present when selected by the wheel builder. Delay torch and CATLASS imports.
+_dsl_sources = Path(__file__).resolve().parents[1] / "catlass_dsl"
+if (_dsl_sources / "tla_add.py").is_file():
+    def npu_tla_add(x, y):
+        """Add two same-shape contiguous float16 or float32 tensors on Ascend 950."""
+        from ..catlass_dsl.tla_add import tla_add as add
+
+        result = add(x, y)
+        BACKENDS["npu_tla_add"] = "catlass_dsl"
+        return result
+
+    tla_add = npu_tla_add
+    _ASCENDC_OPS += ("npu_tla_add",)
 
 validate_backend_environment()
 _prepare_direct_runtime(raise_on_error=False)

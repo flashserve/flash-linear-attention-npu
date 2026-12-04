@@ -53,8 +53,8 @@ class StableOnlyRuntimeTests(unittest.TestCase):
         sys.modules.update(self.old_modules)
 
     def test_public_ops_and_generated_aliases_expose_current_stable_signatures(self):
-        self.assertTrue(self.ascendc._ASCENDC_OPS)
-        for name in self.ascendc._ASCENDC_OPS:
+        self.assertTrue(self.ascendc._STABLE_OPS)
+        for name in self.ascendc._STABLE_OPS:
             with self.subTest(name=name):
                 signature = inspect.signature(getattr(self.stable, name))
                 self.assertEqual(inspect.signature(getattr(self.ascendc, name)), signature)
@@ -63,7 +63,7 @@ class StableOnlyRuntimeTests(unittest.TestCase):
                     self.assertEqual(inspect.signature(getattr(self.ascendc, name[4:])), signature)
 
     def test_all_ops_and_aliases_preserve_signature_after_first_call(self):
-        for name in self.ascendc._ASCENDC_OPS:
+        for name in self.ascendc._STABLE_OPS:
             with self.subTest(name=name):
                 signature = inspect.signature(getattr(self.stable, name))
                 short_name = name[4:]
@@ -88,7 +88,7 @@ class StableOnlyRuntimeTests(unittest.TestCase):
                     self.assertIs(getattr(self.ascendc, short_name), resolved)
 
     def test_all_signatures_bind_defaults_keywords_and_reject_bad_calls(self):
-        for name in self.ascendc._ASCENDC_OPS:
+        for name in self.ascendc._STABLE_OPS:
             with self.subTest(name=name):
                 signature = inspect.signature(getattr(self.stable, name))
                 required = {
