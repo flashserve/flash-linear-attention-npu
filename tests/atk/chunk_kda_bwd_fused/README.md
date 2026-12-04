@@ -210,7 +210,7 @@ with_bias=False、with_l2=False
 ```diff
 --- a/tests/atk/smoke/cases/chunk_kda_bwd/executor_chunk_kda_bwd_A2.py
 +++ b/tests/atk/chunk_kda_bwd_fused/executor_chunk_kda_bwd_fused.py
-@@ -1,58 +1,41 @@
+@@ -1,58 +1,40 @@
 -"""ATK executor and independent CPU golden for A2/A3 ``chunk_kda_bwd``.
 -
 -The golden follows the mathematical KDA recurrence rather than calling any
@@ -219,14 +219,14 @@ with_bias=False、with_l2=False
 -and a single QKV layout with token-major gate inputs and gradients.
 +"""ATK executor for the restricted chunk32 fused backward V2 route.
 +
-+The golden and input/cache rounding are inherited from the worktool A2 executor.
-+Only the fused chunk size, qgScaled input and W-free DUT contract differ.
++The input/cache generation is inherited from the worktool A2 executor.
++Only the fused chunk size and public-cache no-W reference/DUT contracts differ.
  """
 
  from __future__ import annotations
 
 -import argparse
--import json
+ import json
  import math
  import os
 -import sys
@@ -275,8 +275,6 @@ with_bias=False、with_l2=False
 -    if isinstance(raw, dict):
 -        return raw
 -    return profiles[int(input_data.kwargs["case_id"])]
-+        import json
-+
 +        spec = json.loads(raw)
 +    elif isinstance(raw, dict):
 +        spec = raw
@@ -288,7 +286,7 @@ with_bias=False、with_l2=False
 
 
  def sequences(spec: dict[str, Any]):
-@@ -68,7 +51,7 @@
+@@ -68,7 +50,7 @@
          if length:
              result.append((0, token_begin, token_begin + length, chunk_begin))
          token_begin += length
@@ -297,7 +295,7 @@ with_bias=False、with_l2=False
      return result
 
 
-@@ -134,14 +117,14 @@
+@@ -134,14 +116,14 @@
      cache_dtype = torch.float64 if exact_caches else torch.bfloat16
      calc_dtype = torch.float64 if exact_caches else torch.float32
      if spec["mode"] == "varlen":
@@ -315,7 +313,7 @@ with_bias=False、with_l2=False
      x["h"] = torch.zeros(
          (int(spec["B"]), chunk_count, int(spec["H"]), 128, 128),
          dtype=cache_dtype,
-@@ -150,8 +133,8 @@
+@@ -150,8 +132,8 @@
      for batch, token_begin, token_end, chunk_begin in sequences(spec):
          for head in range(int(spec["H"])):
              state = torch.zeros((128, 128), dtype=calc_dtype)
@@ -326,7 +324,7 @@ with_bias=False、with_l2=False
                  index = (batch, head, slice(start, end))
                  q, k, v, beta, raw_g = (
                      x[name][index].to(calc_dtype)
-@@ -202,8 +185,8 @@
+@@ -202,8 +184,8 @@
      for batch, token_begin, token_end, chunk_begin in sequences(spec):
          for head in range(int(spec["H"])):
              state = torch.zeros((128, 128), dtype=calc_dtype)
@@ -337,7 +335,7 @@ with_bias=False、with_l2=False
                  index = (batch, head, slice(start, end))
                  q, k, v, beta, raw_g = (
                      x[name][index].to(calc_dtype)
-@@ -277,9 +260,9 @@
+@@ -277,9 +259,9 @@
      for batch, token_begin, token_end, chunk_begin in sequences(spec):
          for head in range(int(spec["H"])):
              dh = torch.zeros((128, 128), dtype=calc_dtype)
@@ -349,7 +347,7 @@ with_bias=False、with_l2=False
                  index = (batch, head, slice(start, end))
                  q, k, v, beta, raw_g, d_o, v_new, w, qg, kg = (
                      x[name][index].to(calc_dtype)
-@@ -294,25 +277,20 @@
+@@ -294,25 +276,20 @@
                  inverse = x["Akk"][index][..., : end - start].to(calc_dtype)
                  _, kk, decay = _scores(q, k, cumulative)
 
@@ -383,12 +381,11 @@ with_bias=False、with_l2=False
                  dv = beta[:, None] * du_source
                  db = (
                      (du_source * v + dw_source * k * cumulative.exp()).sum(-1)
-@@ -421,6 +399,12 @@
+@@ -421,6 +398,11 @@
              value = value.squeeze(0)
          result[name] = value.contiguous().to(device)
 
-+    # chunk32 fused V2 consumes qgScaled and does not read W. Keep the CPU
-+    # golden on the original unscaled-qg/W formulas so the DUT is independently checked.
++    # The chunk32 fused DUT consumes qgScaled and does not read W.
 +    if spec["disable_recompute"]:
 +        result["w"] = None
 +        result["qg"] = (result["qg"].float() * float(spec["scale"])).bfloat16().contiguous()
@@ -396,7 +393,7 @@ with_bias=False、with_l2=False
      cu_seqlens = None
      chunk_indices = None
      if packed:
-@@ -428,14 +412,14 @@
+@@ -428,14 +410,14 @@
          explicit_indices = []
          for sequence, length in enumerate(spec["seqlens"]):
              cu_seqlens.append(cu_seqlens[-1] + int(length))
@@ -413,7 +410,7 @@ with_bias=False、with_l2=False
          safe_gate=True,
          use_gate_in_kernel=True,
          lower_bound=float(spec["lower_bound"]),
-@@ -500,109 +484,6 @@
+@@ -500,109 +482,6 @@
      return chunk_kda_bwd(**values)
 
 
@@ -523,7 +520,7 @@ with_bias=False、with_l2=False
  try:
      from atk.configs.dataset_config import InputDataset
      from atk.configs.results_config import TaskResult
-@@ -612,7 +493,7 @@
+@@ -612,7 +491,7 @@
      if exc.name not in {"atk", "atk.configs", "atk.tasks"}:
          raise
  else:
@@ -532,7 +529,7 @@ with_bias=False、with_l2=False
      class FunctionApi(BaseApi):
          def __init__(self, task_result: TaskResult):
              super().__init__(task_result)
-@@ -620,23 +501,8 @@
+@@ -620,23 +499,8 @@
              self.prepared = None
              self.prepared_id = None
 
@@ -557,7 +554,7 @@ with_bias=False、with_l2=False
              cpu = build_inputs(spec)
              if self.device in {"npu", "pyaclnn"}:
                  self.prepared = npu_inputs(
-@@ -683,12 +549,12 @@
+@@ -683,12 +547,12 @@
      dhout = torch.zeros_like(x["h"], dtype=torch.bfloat16)
      chunks = []
      for batch, begin, end, chunk_begin in sequences(spec):
@@ -573,7 +570,7 @@ with_bias=False、with_l2=False
                  ix = (batch,head,slice(start,stop))
                  do = x["d_o"][ix].float()
                  aq = x["Aqk"][ix][..., :stop-start].float()
-@@ -701,10 +567,14 @@
+@@ -701,10 +565,14 @@
                  dvstate = bf(x["kg"][ix].float() @ dh)
                  ds = bf(dvlocal + dvstate)
                  dvscan[ix] = ds
@@ -591,7 +588,7 @@ with_bias=False、with_l2=False
      packed = spec["mode"] == "varlen"
      data = {k:(v.squeeze(0) if packed and k not in ("A_log","dt_bias") else v)
              for k,v in x.items() if v is not None}
-@@ -768,8 +638,7 @@
+@@ -768,8 +636,7 @@
              ke = k * e
              dvb = a.T @ ds
              dkg = a.T @ dw
@@ -601,7 +598,7 @@ with_bias=False、with_l2=False
              state = (vn @ dh.T) * torch.exp2(g[-1] - g)
              dq = spec['scale'] * qr * e
              dk = state - beta[:, None] * e * dkg
-@@ -823,12 +692,3 @@
+@@ -823,12 +690,3 @@
          return outputs
      return tuple((x.unsqueeze(0) if spec['rank'] == 4 else x.squeeze(0)) if i < 5 else x
                   for i, x in enumerate(outputs))

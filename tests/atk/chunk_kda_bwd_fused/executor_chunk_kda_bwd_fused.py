@@ -1,11 +1,12 @@
 """ATK executor for the restricted chunk32 fused backward V2 route.
 
-The golden and input/cache rounding are inherited from the worktool A2 executor.
-Only the fused chunk size, qgScaled input and W-free DUT contract differ.
+The input/cache generation is inherited from the worktool A2 executor.
+Only the fused chunk size and public-cache no-W reference/DUT contracts differ.
 """
 
 from __future__ import annotations
 
+import json
 import math
 import os
 from typing import Any
@@ -26,8 +27,6 @@ def _case_spec(input_data) -> dict[str, Any]:
     if isinstance(raw, bytes):
         raw = raw.decode("utf-8")
     if isinstance(raw, str):
-        import json
-
         spec = json.loads(raw)
     elif isinstance(raw, dict):
         spec = raw
@@ -399,8 +398,7 @@ def npu_inputs(
             value = value.squeeze(0)
         result[name] = value.contiguous().to(device)
 
-    # chunk32 fused V2 consumes qgScaled and does not read W. Keep the CPU
-    # golden on the original unscaled-qg/W formulas so the DUT is independently checked.
+    # The chunk32 fused DUT consumes qgScaled and does not read W.
     if spec["disable_recompute"]:
         result["w"] = None
         result["qg"] = (result["qg"].float() * float(spec["scale"])).bfloat16().contiguous()
