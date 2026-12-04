@@ -441,22 +441,10 @@ vNew = u - w @ h
          safe_gate=True,
          use_gate_in_kernel=True,
          lower_bound=float(spec["lower_bound"]),
-@@ -489,7 +473,8 @@
-
-
- def run_cpu(spec: dict[str, Any]):
--    return cpu_reference(build_inputs(spec), spec, high_precision=True)
-+    # The ideal golden regenerates saved caches in FP64 from the raw inputs.
-+    return cpu_reference(build_inputs(spec, exact_caches=True), spec, high_precision=True)
-
-
- def run_npu(spec: dict[str, Any], marker: torch.Tensor):
-@@ -498,109 +483,6 @@
-     from fla_npu.ops.ascendc import chunk_kda_bwd
-
+@@ -500,109 +484,6 @@
      return chunk_kda_bwd(**values)
--
--
+
+
 -def _autograd_beta(spec: dict[str, Any], beta_effective: torch.Tensor):
 -    mode = str(spec["beta_mode"])
 -    if mode == "plain":
@@ -558,10 +546,12 @@ vNew = u - w @ h
 -                want = want.transpose(1, 2).contiguous()
 -            torch.testing.assert_close(got, want, rtol=0, atol=0)
 -    print("PASS: analytic golden, beta modes, 64/65 boundary and layout formatting")
-
-
+-
+-
  try:
-@@ -612,7 +494,7 @@
+     from atk.configs.dataset_config import InputDataset
+     from atk.configs.results_config import TaskResult
+@@ -612,7 +493,7 @@
      if exc.name not in {"atk", "atk.configs", "atk.tasks"}:
          raise
  else:
@@ -570,7 +560,7 @@ vNew = u - w @ h
      class FunctionApi(BaseApi):
          def __init__(self, task_result: TaskResult):
              super().__init__(task_result)
-@@ -620,24 +502,12 @@
+@@ -620,24 +501,12 @@
              self.prepared = None
              self.prepared_id = None
 
@@ -600,7 +590,7 @@ vNew = u - w @ h
              if self.device in {"npu", "pyaclnn"}:
                  self.prepared = npu_inputs(
                      cpu, spec, input_data.kwargs["low_precision_marker"].device
-@@ -651,11 +521,14 @@
+@@ -651,11 +520,14 @@
                  )
              self.spec = spec
              self.prepared_id = int(spec["case_id"])
@@ -616,7 +606,7 @@ vNew = u - w @ h
                  self.init_by_input_data(input_data)
              if self.device in {"npu", "pyaclnn"}:
                  from fla_npu.ops.ascendc import chunk_kda_bwd
-@@ -683,12 +556,12 @@
+@@ -683,12 +555,12 @@
      dhout = torch.zeros_like(x["h"], dtype=torch.bfloat16)
      chunks = []
      for batch, begin, end, chunk_begin in sequences(spec):
@@ -632,7 +622,7 @@ vNew = u - w @ h
                  ix = (batch,head,slice(start,stop))
                  do = x["d_o"][ix].float()
                  aq = x["Aqk"][ix][..., :stop-start].float()
-@@ -701,10 +574,14 @@
+@@ -701,10 +573,14 @@
                  dvstate = bf(x["kg"][ix].float() @ dh)
                  ds = bf(dvlocal + dvstate)
                  dvscan[ix] = ds
@@ -650,7 +640,7 @@ vNew = u - w @ h
      packed = spec["mode"] == "varlen"
      data = {k:(v.squeeze(0) if packed and k not in ("A_log","dt_bias") else v)
              for k,v in x.items() if v is not None}
-@@ -768,8 +645,7 @@
+@@ -768,8 +644,7 @@
              ke = k * e
              dvb = a.T @ ds
              dkg = a.T @ dw
@@ -660,7 +650,7 @@ vNew = u - w @ h
              state = (vn @ dh.T) * torch.exp2(g[-1] - g)
              dq = spec['scale'] * qr * e
              dk = state - beta[:, None] * e * dkg
-@@ -823,12 +699,3 @@
+@@ -823,12 +698,3 @@
          return outputs
      return tuple((x.unsqueeze(0) if spec['rank'] == 4 else x.squeeze(0)) if i < 5 else x
                   for i, x in enumerate(outputs))

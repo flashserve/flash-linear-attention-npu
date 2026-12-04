@@ -473,8 +473,7 @@ def _cast_cpu_outputs_to_abi(outputs, spec):
 
 
 def run_cpu(spec: dict[str, Any]):
-    # The ideal golden regenerates saved caches in FP64 from the raw inputs.
-    return cpu_reference(build_inputs(spec, exact_caches=True), spec, high_precision=True)
+    return cpu_reference(build_inputs(spec), spec, high_precision=True)
 
 
 def run_npu(spec: dict[str, Any], marker: torch.Tensor):
