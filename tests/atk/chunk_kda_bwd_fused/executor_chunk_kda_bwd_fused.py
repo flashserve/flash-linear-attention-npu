@@ -503,10 +503,7 @@ else:
 
         def init_by_input_data(self, input_data: InputDataset):
             spec = _case_spec(input_data)
-            # Only the FP64 golden gets exact saved caches. The public DUT and
-            # low-precision benchmark keep the same BF16 cache inputs as before.
-            exact_caches = self.device == "cpu" and bool(self.task_result.is_benchmark_task)
-            cpu = build_inputs(spec, exact_caches=exact_caches)
+            cpu = build_inputs(spec)
             if self.device in {"npu", "pyaclnn"}:
                 self.prepared = npu_inputs(
                     cpu, spec, input_data.kwargs["low_precision_marker"].device
@@ -520,14 +517,11 @@ else:
                 )
             self.spec = spec
             self.prepared_id = int(spec["case_id"])
-            self.prepared_exact_caches = exact_caches
 
         def __call__(self, input_data: InputDataset, with_output: bool = False):
             del with_output
             runtime_id = int(input_data.kwargs["case_id"])
-            exact_caches = self.device == "cpu" and bool(self.task_result.is_benchmark_task)
-            if (self.prepared is None or self.prepared_id != runtime_id
-                    or getattr(self, "prepared_exact_caches", None) != exact_caches):
+            if self.prepared is None or self.prepared_id != runtime_id:
                 self.init_by_input_data(input_data)
             if self.device in {"npu", "pyaclnn"}:
                 from fla_npu.ops.ascendc import chunk_kda_bwd

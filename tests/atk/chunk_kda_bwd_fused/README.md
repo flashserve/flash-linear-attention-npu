@@ -94,68 +94,40 @@ with_bias=False、with_l2=False
 
 最初 single-BF16 P fused 在这 5 个 case 上均出现 `dv` 小值域比例超标，比例为 `2.896/2.315/2.581/2.375/2.404`；其中 T=3072 的 case 另有 `dA` 平均相对误差比例 `1.557 > 1.5`。当前高精度组合的结果见下节，不能继续用最初结果代表当前实现。
 
-## 3. 为什么 fused 需要 exact-cache golden
+## 3. 当前无-W P golden 和 benchmark
 
-旧 executor 的 FP64 golden 并不是从原始输入重新生成全 FP64 forward caches 的理想参考，而是把公开 BF16 saved caches 转成 FP64 后执行 full-dL。它精确计算的是一组已经舍入的 cache，而不是未舍入的 forward 状态。
+当前 executor 的 golden 和 benchmark 都只使用 `build_inputs(spec)` 生成的公开 saved caches，不生成或使用额外高精度 cache。三者输入保持一致：
 
-no-W 与 full-dL 在精确数学上等价，但化简依赖：
+- **FP64 golden**：公开 BF16 caches 转成 FP64 后，执行无-W、经过 P 的公式。
+- **低精度 benchmark**：使用相同的公开 BF16 caches，执行无-W、经过 P 的公式和原有低精度 stage handoff；P 保持 FP32，`termW=(beta·kE).T@P`。
+- **DUT**：就是现有 fused kernel，仍按公开调用读取 BF16 saved caches。
 
-```text
-w    = Akk @ (beta·k·exp(g))
-u    = Akk @ (beta·v)
-vNew = u - w @ h
-```
+采用无-W P 参考的原因是：公开 cache 中保存的 BF16 `w` 与 `Akk/beta·kE/vNew` 存在独立舍入差异，full-dL 和 no-W 不再逐值等价。golden、benchmark 与 DUT 使用同一条数学路线，可以避免把参考公式不同造成的差异误判为 kernel 精度问题。这属于参考定义变化，不是 kernel 精度提升。
 
-公开输入中的 Akk、w、u、vNew、h 分别保存为 BF16，因此上述恒等式在保存后的数值上不再严格成立。后续即使全部使用 FP64，也无法恢复 cache 舍入时丢失的信息。更重要的是，old golden 使用保存的 BF16 `w`，而 no-W 使用 Akk/beta·kE/vNew 等另一组舍入后的量；两者可以与理想参考产生不同误差。
+### 3.1 公开 cache 下的实测结果
 
-实测使用全 FP64 backward：
-
-| Case | 公开 BF16 caches：no-W/full-dL 最大 dA 差 | exact FP64 caches：最大 dA 差 |
-|---|---:|---:|
-| 0 | `5.9983833385502533e-7` | `1.0408340855860843e-17` |
-| 11 | `1.8932529662047228e-6` | `6.0715321659188248e-18` |
-
-这证明公式在精确 cache 下闭合，old golden 与 no-W 的差异来自 cache 精度，而不是后续 FP64 运算不足。
-
-以 exact-FP64-cache full-dL 为理想参考，no-W 在两个旧失败 case 上反而略接近理想值：
-
-| Case | 路线 | 最大绝对误差 | 平均绝对误差 |
-|---|---|---:|---:|
-| 0 | BF16-cache full-dL | `8.86348861406025e-6` | `7.340127071569298e-6` |
-| 0 | BF16-cache no-W + 全 FP64 | **`8.263650280205224e-6`** | **`7.304651106392133e-6`** |
-| 11 | BF16-cache full-dL | `1.1273052007146865e-5` | `5.172305242090435e-6` |
-| 11 | BF16-cache no-W + 全 FP64 | **`9.745599994974083e-6`** | **`4.427545424335631e-6`** |
-
-因此当前 fused ATK 使用以下参考定义：
-
-- **FP64 golden**：从相同原始输入调用 `build_inputs(exact_caches=True)`，重新生成 FP64 saved caches，再执行**无-W、经过 P** 的公式；已独立核对它与 full-dL 在 exact cache 下闭合到约 `1e-17`。
-- **低精度 benchmark**：同样执行**无-W、经过 P** 的公式，使用公开 BF16 caches 和原有低精度 stage handoff；P 保持 FP32，`termW=(beta·kE).T@P`，不再经过 `w.T@ds` 或 full-dL 的 `zb/ak` 路径。
-- **DUT**：就是现有 fused kernel，继续使用与实际公开调用一致的 BF16 saved caches，不获得额外高精度输入，也不由 executor 重写。
-
-这是参考定义修正，不是 kernel 精度提升。旧 golden 下的 13/19 仅保留为历史对照。
-
-### 3.1 无-W P golden/benchmark 的实测结果
-
-2026-12-03 使用上述无-W P golden 和 benchmark，在当前 High-res P + FP32-dkY + FP32-dv0 kernel object 上完成 GM-off 19-case ATK：
+2026-12-04 使用当前 High-res P + FP32-dkY + FP32-dv0 kernel object，GM-off 执行完整 19-case ATK：
 
 ```text
 执行成功：19/19
-精度通过：16/19
-原 14-case：12/14
-新增 5-case：4/5
+精度通过：15/19
+原 14-case：10/14
+新增 5-case：5/5
 ```
 
-通过 ID：`0、1、2、4、5、6、8、9、10、11、12、13、14、15、16、17`。旧参考下失败的 `0、1、5、11、15、17` 均通过；新参考下失败为：
+通过 ID：`2、4、5、6、7、8、9、10、11、12、13、14、15、16、18`。新增 5 个 case 全部通过。失败项均只有 dA：
 
-| Case | 失败输出 | 比例 |
-|---|---|---|
-| 3 | dA 平均相对误差 | `1.6505363469686125 > 1.5` |
-| 7 | dA 平均相对误差 | `1.7789994683852697 > 1.5` |
-| 18 | dA 最大/平均相对误差 | `2.107112633522236 > 1.5` |
+| Case | 失败指标 | 比例 |
+|---|---|---:|
+| 0 | 最大相对误差 | `13.953570435516276 > 5` |
+| 0 | 平均相对误差 | `9.164339986242785 > 1.5` |
+| 1 | 平均相对误差 | `1.844972639435717 > 1.5` |
+| 3 | 平均相对误差 | `1.5933551410220324 > 1.5` |
+| 17 | 最大/平均相对误差 | `1.9039492755294418 > 1.5` |
 
-输出通过数：dq 19/19、dk 19/19、dv 19/19、db 19/19、dg 19/19、dA 16/19、dBias 5/5。
+输出通过数：dq 19/19、dk 19/19、dv 19/19、db 19/19、dg 19/19、dA 15/19、dBias 5/5。
 
-报告保存在 `analysis/no_w_full19_output`。DUT object 未改变，低精度 benchmark 也独立执行无-W P 路线；16/19 不能被描述为 kernel 从 13/19 提升，而是修正 golden/benchmark 定义后的新结果。
+报告保存在 `analysis/no_w_public_cache_full19_output`。DUT object 未改变，15/19 不能被描述为 kernel 从 13/19 提升，而是无-W P golden/benchmark 定义下的新结果。
 
 ## 4. 旧 BF16-cache golden 下实测结果
 
@@ -233,7 +205,7 @@ vNew = u - w @ h
 
 ## 6. 相对 PR #1418 executor 的完整 diff
 
-以下以 PR #1418 merge commit `11696332` 的原始 A2 executor 为起点，对当前 fused executor 生成的完整 unified diff，不是节选。其中同时保留 chunk32 的必要适配，以及无-W P、exact-cache golden 和角色独立 cache 初始化：
+以下以 PR #1418 merge commit `11696332` 的原始 A2 executor 为起点，对当前 fused executor 生成的完整 unified diff，不是节选。仅保留 chunk32 的必要适配，以及公开 cache 下的无-W P golden 和 benchmark：
 
 ```diff
 --- a/tests/atk/smoke/cases/chunk_kda_bwd/executor_chunk_kda_bwd_A2.py
@@ -560,7 +532,7 @@ vNew = u - w @ h
      class FunctionApi(BaseApi):
          def __init__(self, task_result: TaskResult):
              super().__init__(task_result)
-@@ -620,24 +501,12 @@
+@@ -620,23 +501,8 @@
              self.prepared = None
              self.prepared_id = None
 
@@ -581,32 +553,11 @@ vNew = u - w @ h
 -
          def init_by_input_data(self, input_data: InputDataset):
 -            spec = self._input_spec(input_data)
--            cpu = build_inputs(spec)
 +            spec = _case_spec(input_data)
-+            # Only the FP64 golden gets exact saved caches. The public DUT and
-+            # low-precision benchmark keep the same BF16 cache inputs as before.
-+            exact_caches = self.device == "cpu" and bool(self.task_result.is_benchmark_task)
-+            cpu = build_inputs(spec, exact_caches=exact_caches)
+             cpu = build_inputs(spec)
              if self.device in {"npu", "pyaclnn"}:
                  self.prepared = npu_inputs(
-                     cpu, spec, input_data.kwargs["low_precision_marker"].device
-@@ -651,11 +520,14 @@
-                 )
-             self.spec = spec
-             self.prepared_id = int(spec["case_id"])
-+            self.prepared_exact_caches = exact_caches
-
-         def __call__(self, input_data: InputDataset, with_output: bool = False):
-             del with_output
-             runtime_id = int(input_data.kwargs["case_id"])
--            if self.prepared is None or self.prepared_id != runtime_id:
-+            exact_caches = self.device == "cpu" and bool(self.task_result.is_benchmark_task)
-+            if (self.prepared is None or self.prepared_id != runtime_id
-+                    or getattr(self, "prepared_exact_caches", None) != exact_caches):
-                 self.init_by_input_data(input_data)
-             if self.device in {"npu", "pyaclnn"}:
-                 from fla_npu.ops.ascendc import chunk_kda_bwd
-@@ -683,12 +555,12 @@
+@@ -683,12 +549,12 @@
      dhout = torch.zeros_like(x["h"], dtype=torch.bfloat16)
      chunks = []
      for batch, begin, end, chunk_begin in sequences(spec):
@@ -622,7 +573,7 @@ vNew = u - w @ h
                  ix = (batch,head,slice(start,stop))
                  do = x["d_o"][ix].float()
                  aq = x["Aqk"][ix][..., :stop-start].float()
-@@ -701,10 +573,14 @@
+@@ -701,10 +567,14 @@
                  dvstate = bf(x["kg"][ix].float() @ dh)
                  ds = bf(dvlocal + dvstate)
                  dvscan[ix] = ds
@@ -640,7 +591,7 @@ vNew = u - w @ h
      packed = spec["mode"] == "varlen"
      data = {k:(v.squeeze(0) if packed and k not in ("A_log","dt_bias") else v)
              for k,v in x.items() if v is not None}
-@@ -768,8 +644,7 @@
+@@ -768,8 +638,7 @@
              ke = k * e
              dvb = a.T @ ds
              dkg = a.T @ dw
@@ -650,7 +601,7 @@ vNew = u - w @ h
              state = (vn @ dh.T) * torch.exp2(g[-1] - g)
              dq = spec['scale'] * qr * e
              dk = state - beta[:, None] * e * dkg
-@@ -823,12 +698,3 @@
+@@ -823,12 +692,3 @@
          return outputs
      return tuple((x.unsqueeze(0) if spec['rank'] == 4 else x.squeeze(0)) if i < 5 else x
                   for i, x in enumerate(outputs))
