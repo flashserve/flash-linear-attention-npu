@@ -37,6 +37,18 @@ token 使用 FP32 显式递推，并覆盖二维 State 索引、accepted token �
 矩阵覆盖 8 种 dtype、12 种合法融合开关组合、GVA、变长、prefix、accepted
 token、合法非连续视图、连续调用和跨 8-token 窗口回绕。
 
+`test_state_index_guards.py` 额外覆盖非法元数据的设备安全检查：末尾 1-token
+序列的 accepted 越界、accepted 为零、非法初始 State 槽，以及旧式 `[B]`
+lengths 被新 ABI 解释后的同形态输入。每个用例在独立进程中运行；非法输入只
+验证不发生 device fault，不检查或定义其 output/State 数值。合法混合批仍检查
+输出有限性。运行方式：
+
+```bash
+bash tests/atk/recurrent_gated_delta_rule/scripts/run_state_index_guard_validation.sh
+```
+
+完整正向矩阵：
+
 ```bash
 cd tests/atk/recurrent_gated_delta_rule
 python gen_arch22_cases.py

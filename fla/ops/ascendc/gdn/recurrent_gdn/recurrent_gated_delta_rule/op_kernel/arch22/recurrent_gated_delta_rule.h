@@ -453,15 +453,17 @@ private:
         auto outputBf16 = ub_.GetWithOffset<bfloat16_t>(kHeadDim, kOutputBf16Offset + outBank * kBf16RowBytes);
         Cast(outputBf16, output, RoundMode::CAST_RINT, kHeadDim);
         const int32_t writeSlot = ub_.GetWithOffset<int32_t>(kWindowTokens, kWriteSlotsOffset).GetValue(token);
-        if constexpr (std::is_same<State, float>::value) {
-            CopyOutState(dst, static_cast<uint64_t>(writeSlot), head);
-        } else {
-            // Source was reclaimed on its preceding turn as a destination.
-            // All V reads above must finish before its upper half is reused.
-            PipeBarrier<PIPE_V>();
-            Cast(ub_.GetWithOffset<State>(kStateElements, src * kStateBankBytes + kSnapshotOffset), target,
-                 RoundMode::CAST_RINT, kStateElements);
-            CopyOutState(src, static_cast<uint64_t>(writeSlot), head);
+        if (writeSlot >= 0 && static_cast<uint64_t>(writeSlot) < td_.stateSlots) {
+            if constexpr (std::is_same<State, float>::value) {
+                CopyOutState(dst, static_cast<uint64_t>(writeSlot), head);
+            } else {
+                // Source was reclaimed on its preceding turn as a destination.
+                // All V reads above must finish before its upper half is reused.
+                PipeBarrier<PIPE_V>();
+                Cast(ub_.GetWithOffset<State>(kStateElements, src * kStateBankBytes + kSnapshotOffset), target,
+                     RoundMode::CAST_RINT, kStateElements);
+                CopyOutState(src, static_cast<uint64_t>(writeSlot), head);
+            }
         }
         SetFlag<HardEvent::V_MTE3>(outReady_[outBank]);
         WaitFlag<HardEvent::V_MTE3>(outReady_[outBank]);
@@ -473,8 +475,13 @@ private:
     __aicore__ inline void RunHead(uint64_t batch, uint64_t head, uint64_t start, uint32_t length)
     {
         const int32_t accepted = td_.hasAcceptedTokens ? accepted_.GetValue(batch) : 1;
+        // Validate before accepted - 1 participates in unsigned address arithmetic.
+        // Invalid metadata has no numerical result; skip this task instead of
+        // turning a bad state slot into an out-of-bounds GM access.
+        if (accepted <= 0 || static_cast<uint32_t>(accepted) > length) return;
         const uint64_t indexBase = td_.checkpointWidth ? batch * td_.checkpointWidth : start;
         const int32_t initial = indices_.GetValue(indexBase + static_cast<uint64_t>(accepted - 1));
+        if (initial < 0 || static_cast<uint64_t>(initial) >= td_.stateSlots) return;
         LoadState(static_cast<uint64_t>(initial), head);
         const float aLog = td_.hasALog ? aLog_.GetValue(head) : 0.0f;
         const float bias = td_.hasDtBias ? bias_.GetValue(head) : 0.0f;
