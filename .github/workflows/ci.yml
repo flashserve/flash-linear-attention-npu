@@ -514,7 +514,6 @@ jobs:
             soc: ascend910b
             image: fla-npu-ci:9.1.0-910b
             dockerfile: ci/Dockerfile
-            require_preloaded_image: 'false'
           - platform: a5
             name: A5 / ascend950
             # Either native x64 or ARM64 runner may execute the single A5 job.
@@ -523,7 +522,6 @@ jobs:
             soc: ascend950
             image: fla-npu-ci:9.1.0-950
             dockerfile: ci/Dockerfile.ascend950
-            require_preloaded_image: 'true'
     runs-on: [self-hosted, linux, "${{ matrix.hardware_label }}", "${{ matrix.pool_label }}", "${{ needs.route-runners.outputs[matrix.platform] || 'npu' }}"]
     timeout-minutes: ${{ needs.prepare.outputs.ops == '' && 960 || 240 }}
     permissions:
@@ -552,7 +550,7 @@ jobs:
       CI_ACCURACY_RUN_ATTEMPT: ${{ github.run_attempt }}
       CI_IMAGE: ${{ matrix.image }}
       CI_DOCKERFILE: ${{ matrix.dockerfile }}
-      CI_REQUIRE_PRELOADED_IMAGE: ${{ matrix.require_preloaded_image }}
+      CI_REQUIRE_PRELOADED_IMAGE: 'false'
       # BiSheng requires a /tmp path inside the container; all backing storage
       # belongs to the runner's writable data directories on the host.
       CI_TMPDIR: /tmp/fla-npu-ci
