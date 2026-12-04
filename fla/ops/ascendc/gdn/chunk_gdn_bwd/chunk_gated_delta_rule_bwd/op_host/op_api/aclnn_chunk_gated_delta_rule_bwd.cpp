@@ -11,6 +11,7 @@
 #include "../../../chunk_gated_delta_rule_bwd_finalize/op_host/op_api/chunk_gated_delta_rule_bwd_finalize.h"
 #include "../../../chunk_gated_delta_rule_bwd_finalize/op_host/arch22/aclnn_chunk_gated_delta_rule_bwd_finalize_output_arch22.h"
 #include "../../../../chunk_gdn_fwd/chunk_fwd_h/op_host/op_api/chunk_fwd_h.h"
+#include "../../../../chunk_gdn_fwd/chunk_gated_delta_rule_fwd_h/op_host/op_api/chunk_gated_delta_rule_fwd_h.h"
 
 #include "aclnn_kernels/cast.h"
 #include "aclnn_kernels/contiguous.h"
@@ -601,10 +602,11 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
         }
     }
     const DataType dtype = params.q->GetDataType();
-    if (dtype != DataType::DT_BF16) {
+    const bool fp16 = dtype == DataType::DT_FLOAT16 && IsDav2201Device();
+    if (dtype != DataType::DT_BF16 && !fp16) {
         OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
             OP_NAME, "q", ge::TypeUtils::DataTypeToSerialString(dtype),
-            "the composite currently supports BF16 q/k/v/A/d_o only");
+            "expected BF16 or FP16 on DAV_2201");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!(params.k->GetDataType() == dtype && params.v->GetDataType() == dtype &&
@@ -614,13 +616,22 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
         OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
             OP_NAME, "q,k,v,A,dO,dq,dk,dv",
             ge::TypeUtils::DataTypeToSerialString(dtype),
-            "main tensors must all use BF16");
+            "main tensors must all match q dtype");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (fp16 && (params.useExp2 || params.stateVFirst ||
+                 params.useBetaSigmoidInKernel)) {
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
+            OP_NAME, "FP16 flags", "enabled",
+            "FP16 requires natural exponential, K-first state, and preprocessed beta");
         return ACLNN_ERR_PARAM_INVALID;
     }
     const bool validGType = params.g->GetDataType() == DataType::DT_BF16 ||
-                            params.g->GetDataType() == DataType::DT_FLOAT;
+                            params.g->GetDataType() == DataType::DT_FLOAT ||
+                            (fp16 && params.g->GetDataType() == DataType::DT_FLOAT16);
     const bool validBetaType = params.beta->GetDataType() == DataType::DT_BF16 ||
-                               params.beta->GetDataType() == DataType::DT_FLOAT;
+                               params.beta->GetDataType() == DataType::DT_FLOAT ||
+                               (fp16 && params.beta->GetDataType() == DataType::DT_FLOAT16);
     if (!(validGType && validBetaType &&
           params.dGOut->GetDataType() == params.g->GetDataType() &&
           params.dBetaOut->GetDataType() == params.beta->GetDataType())) {
@@ -628,7 +639,7 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
             OP_NAME, "g,beta,dG,dBeta",
             std::string("g=") + ge::TypeUtils::DataTypeToSerialString(params.g->GetDataType()) +
                 ",beta=" + ge::TypeUtils::DataTypeToSerialString(params.beta->GetDataType()),
-            "g/beta must use BF16 or FP32, and each gradient must match its input dtype");
+            "g/beta must use BF16, FP32, or FP16 on the FP16 path. Each gradient must match its input dtype");
         return ACLNN_ERR_PARAM_INVALID;
     }
     // 重复的空值检查已前移到 CheckRequiredInputs（形状校验之前）。
@@ -664,12 +675,16 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
         }
     }
 
+    const auto validStateType = [dtype, fp16](DataType stateType) {
+        return stateType == dtype || (fp16 && stateType == DataType::DT_FLOAT);
+    };
     if (params.initialState != nullptr) {
-        if (!(params.initialState->GetDataType() == dtype && params.dh0Out->GetDataType() == dtype)) {
+        const auto stateType = params.initialState->GetDataType();
+        if (!validStateType(stateType) || params.dh0Out->GetDataType() != stateType) {
             OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
                 OP_NAME, "initialState,dh0",
                 ge::TypeUtils::DataTypeToSerialString(params.initialState->GetDataType()),
-                "initial_state and dh0 must use the main BF16 dtype");
+                "dh0 must match initial_state, which can also be FP32 on the FP16 path");
             return ACLNN_ERR_PARAM_INVALID;
         }
     } else {
@@ -680,10 +695,10 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
         }
     }
     if (params.dht != nullptr) {
-        if (params.dht->GetDataType() != dtype) {
+        if (!validStateType(params.dht->GetDataType())) {
             OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
                 OP_NAME, "dht", ge::TypeUtils::DataTypeToSerialString(params.dht->GetDataType()),
-                "dht must use the main BF16 dtype");
+                "dht must use the main dtype or FP32 on the FP16 path");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
@@ -805,7 +820,8 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
     const aclTensor *qHead = params.q;
     const aclTensor *kHead = params.k;
     const aclTensor *vHead = params.v;
-    const bool useFp32Gate = params.g->GetDataType() == DataType::DT_FLOAT ||
+    const bool fp16 = qHead->GetDataType() == DataType::DT_FLOAT16;
+    const bool useFp32Gate = fp16 || params.g->GetDataType() == DataType::DT_FLOAT ||
                              params.beta->GetDataType() == DataType::DT_FLOAT;
     const DataType gateType = useFp32Gate ? DataType::DT_FLOAT : DataType::DT_BF16;
     const aclTensor *initialStateKv = params.initialState;
@@ -898,10 +914,30 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
         return ACLNN_ERR_INNER_NULLPTR;
     }
 
-    const auto fwdHResult = l0op::ChunkFwdH(
-        kHead, w, u, gHead, nullptr, initialStateKv,
-        params.cuSeqlens, params.chunkIndices, false, params.chunkSize, true,
-        params.useExp2, false, h, vNew, nullptr, executorPtr, qkvLayout);
+    std::array<const aclTensor *, 3> fwdHResult{};
+    if (fp16) {
+        // Recompute the state in the existing FP16 Cube pipeline. This stage
+        // accepts head-major K and preserves FP32 initial state on input.
+        const aclTensor *kForState = info.sequenceMajor
+            ? TransposeContiguous(kHead, {0, 2, 1, 3}, executorPtr) : kHead;
+        const int64_t seqCount = params.cuSeqlens == nullptr
+            ? info.batch : static_cast<int64_t>(params.cuSeqlens->Size()) - 1;
+        const auto stateType = initialStateKv == nullptr ? DataType::DT_FLOAT : initialStateKv->GetDataType();
+        const aclTensor *unusedFinalState = executorPtr->AllocTensor(
+            MakeShape({seqCount, info.hv, info.keyDim, info.valueDim}), stateType, Format::FORMAT_ND);
+        if (kForState == nullptr || unusedFinalState == nullptr) {
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: FP16 state stage setup failed.", __func__);
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+        fwdHResult = l0op::ChunkGatedDeltaRuleFwdH(
+            kForState, w, u, gHead, nullptr, initialStateKv, params.cuSeqlens,
+            params.chunkIndices, false, params.chunkSize, h, vNew, unusedFinalState, executorPtr);
+    } else {
+        fwdHResult = l0op::ChunkFwdH(
+            kHead, w, u, gHead, nullptr, initialStateKv,
+            params.cuSeqlens, params.chunkIndices, false, params.chunkSize, true,
+            params.useExp2, false, h, vNew, nullptr, executorPtr, qkvLayout);
+    }
     if (!(fwdHResult[0] != nullptr && fwdHResult[1] != nullptr)) {
         OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: ChunkFwdH composition failed.", __func__);
         return ACLNN_ERR_INNER_NULLPTR;

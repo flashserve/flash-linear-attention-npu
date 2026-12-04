@@ -8,6 +8,7 @@
 
 #include "chunk_gated_delta_rule_fwd.h"
 #include "../../../chunk_fwd_h/op_host/op_api/chunk_fwd_h.h"
+#include "../../../chunk_gated_delta_rule_fwd_h/op_host/op_api/chunk_gated_delta_rule_fwd_h.h"
 #include "../../../chunk_fwd_o/op_host/op_api/chunk_fwd_o.h"
 #include "../../../chunk_fwd_o/op_kernel/chunk_fwd_o_struct.h"
 #include "../../../chunk_gated_delta_rule_fwd_prepare/op_host/op_api/chunk_gated_delta_rule_fwd_prepare.h"
@@ -141,10 +142,12 @@ static bool UseA2PreparePath(const ChunkGatedDeltaRuleFwdParams &params)
     const size_t headDim = sequenceMajor ? 2 : 1;
     const int64_t hk = params.k->GetViewShape().GetDim(headDim);
     const int64_t hv = params.v->GetViewShape().GetDim(headDim);
-    // The complete Prepare/H/O route is bounded by ChunkFwdH's contract.
-    // Standalone Prepare supports more dtypes and dimensions than this route.
-    return params.q->GetDataType() == DataType::DT_BF16 &&
-           params.k->GetDataType() == DataType::DT_BF16 && params.v->GetDataType() == DataType::DT_BF16 &&
+    const DataType dtype = params.q->GetDataType();
+    const bool fp16Norm = dtype == DataType::DT_FLOAT16 && params.useQkL2norm &&
+        !params.stateVFirst && params.aLogOptional == nullptr && params.dtBiasOptional == nullptr &&
+        params.betaEffOutOptional == nullptr && params.hOutOptional == nullptr && !params.allowNegEigval;
+    return (dtype == DataType::DT_BF16 || fp16Norm) &&
+           params.k->GetDataType() == dtype && params.v->GetDataType() == dtype &&
            params.q->GetViewShape().GetDim(3) == HEAD_DIM_128 &&
            params.k->GetViewShape().GetDim(3) == HEAD_DIM_128 &&
            params.v->GetViewShape().GetDim(3) == HEAD_DIM_128 &&
@@ -1150,7 +1153,7 @@ static aclnnStatus CheckParams(const ChunkGatedDeltaRuleFwdParams &params)
         if (!UseA2PreparePath(params)) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
                 OP_NAME, "prepare_path",
-                "the DAV_2201 Prepare/H/O route requires BF16, K=V=128, chunkSize=64 and nonempty sequences");
+                "DAV_2201 Prepare/H/O requires BF16 or FP16 L2Norm, K=V=128, C64 and nonempty sequences");
             return ACLNN_ERR_PARAM_INVALID;
         }
         if (params.useExp2) {
@@ -1572,10 +1575,15 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
                              (prepareResult[4] != nullptr && prepareResult[5] != nullptr)),
                         169104);
 
-        auto hResult = l0op::ChunkFwdH(
-            kCompute, w, u, gCumsumBht, nullptr, initialState,
-            params.cuSeqlensOptional, params.chunkIndicesOptional, outputFinalState,
-            params.chunkSize, true, params.useExp2, params.stateVFirst, h, vNew, finalState, executorPtr);
+        const auto hResult = dtype == DataType::DT_FLOAT16
+            ? l0op::ChunkGatedDeltaRuleFwdH(
+                  kCompute, w, u, gCumsumBht, nullptr, initialState,
+                  params.cuSeqlensOptional, params.chunkIndicesOptional, outputFinalState,
+                  params.chunkSize, h, vNew, finalState, executorPtr)
+            : l0op::ChunkFwdH(
+                  kCompute, w, u, gCumsumBht, nullptr, initialState,
+                  params.cuSeqlensOptional, params.chunkIndicesOptional, outputFinalState,
+                  params.chunkSize, true, params.useExp2, params.stateVFirst, h, vNew, finalState, executorPtr);
         GDN_STAGE_CHECK(hResult[0] != nullptr && hResult[1] != nullptr, 169105);
         if (IsDav2201Device()) {
             if (!(ViewCopyIfPresent(finalState, params.finalStateOutOptional, executorPtr) == ACLNN_SUCCESS)) {
@@ -1586,7 +1594,7 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
 
         const bool a2Prepare = IsDav2201Device();
         // The DMA destination gap is measured in bytes and stored as uint32_t.
-        const bool canWriteBsnd = a2Prepare && IsContiguous(params.oOut) && params.oOut->GetViewOffset() == 0 &&
+        const bool canWriteBsnd = a2Prepare && dtype == DataType::DT_BF16 && IsContiguous(params.oOut) && params.oOut->GetViewOffset() == 0 &&
                                   static_cast<uint64_t>(hv - 1) <=
                                       std::numeric_limits<uint32_t>::max() / (vDim * sizeof(uint16_t));
         // The public bridge can describe dense BSND storage as a flat extent.

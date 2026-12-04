@@ -244,13 +244,22 @@ aclnnStatus GetWorkspaceSize(
         }
     }
 
+    const auto mainType = q->GetDataType();
+    if (mainType != DataType::DT_BF16 && (mainType != DataType::DT_FLOAT16 ||
+        dO->GetViewShape().GetDim(3) != 128 || chunkSize != 64 ||
+        g->GetDataType() != DataType::DT_FLOAT || (useQkL2NormInKernel && useExp2) ||
+        useBetaSigmoidInKernel || stateVFirst)) {
+        const std::string dtype = std::to_string(static_cast<int>(mainType));
+        OP_LOGE_FOR_INVALID_DTYPE(OP_NAME, "q", dtype.c_str(), "BF16 or basic FP16 C64/V128");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
     const aclTensor *mainInputs[] = {q, k, v, vNew, dO, du, h, dh, a};
     const char *mainInputNames[] = {"q", "k", "v", "vNew", "dO", "du", "h", "dh", "a"};
     for (size_t index = 0; index < 9; ++index) {
-        if (mainInputs[index]->GetDataType() != DataType::DT_BF16) {
+        if (mainInputs[index]->GetDataType() != mainType) {
             const std::string actualValue = std::to_string(static_cast<int>(mainInputs[index]->GetDataType()));
             const std::string parameterName = std::string(mainInputNames[index]) + ".dtype";
-            OP_LOGE_FOR_INVALID_DTYPE(OP_NAME, parameterName.c_str(), actualValue.c_str(), "BF16");
+            OP_LOGE_FOR_INVALID_DTYPE(OP_NAME, parameterName.c_str(), actualValue.c_str(), "same dtype as q");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
