@@ -1,0 +1,137 @@
+"""DAV_2201 BF16 C64 backward dimension regression."""
+import importlib.util
+import os
+from pathlib import Path
+import sys
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+
+BACKWARD_THRESHOLDS = dict(dq=0.008, dk=0.008, dv=0.008, dbeta=0.02, dg=0.02, dh0=0.008)
+
+
+def assert_backward_contract(actual, expected_shapes, input_dtypes):
+    """Check the native BF16 backward result before converting it for comparison."""
+    fields = tuple(BACKWARD_THRESHOLDS)[:len(expected_shapes)]
+    assert len(actual) >= len(fields) and len(fields) == len(input_dtypes) == len(expected_shapes)
+    for name, result, shape, dtype in zip(fields, actual, expected_shapes, input_dtypes):
+        assert result is not None, f"{name}: required gradient is missing"
+        assert result.dtype == dtype, f"{name}: expected {dtype}, got {result.dtype}"
+        assert result.shape == shape, f"{name}: expected {shape}, got {result.shape}"
+    assert all(tensor is None for tensor in actual[len(fields):]), "unexpected optional gradient"
+
+
+def assert_backward_rmse(name, error):
+    limit = BACKWARD_THRESHOLDS[name]
+    assert error < limit, f"{name}: relative RMSE {error:.6g} exceeds {limit}"
+
+
+def load_reference():
+    path = Path(__file__).resolve().parents[1] / "chunk_gated_delta_rule_fwd" / "gdn_reference.py"
+    spec = importlib.util.spec_from_file_location("gdn_c64_backward_reference", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="set GDN_TEST_DEVICE for NPU execution")
+@pytest.mark.parametrize(
+    ("dim", "layout", "tokens", "hk", "hv", "boundaries", "has_state", "has_dht"),
+    (
+        (64, "BSND", 131, 2, 4, None, True, True),
+        (32, "BSND", 131, 2, 4, None, True, True),
+        (60, "TND", 131, 2, 4, (0, 15, 80, 131), True, True),
+        (100, "BNSD", 131, 2, 4, None, True, True),
+        (128, "BSND", 131, 2, 4, None, True, True),
+        (64, "BSND", 131, 2, 4, None, False, False),
+        (32, "BSND", 1, 1, 1, None, False, False),
+        (32, "NTD", 129, 2, 4, (0, 1, 65, 129), False, False),
+        (60, "BSND", 65, 2, 8, None, True, False),
+        (64, "BSND", 65, 1, 4, None, False, True),
+        (128, "TND", 200, 2, 4, (0, 15, 80, 200), True, True),
+    ),
+)
+def test_backward_c64_bf16_kv(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht):
+    import torch_npu
+    from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_bwd
+
+    device = torch.device(os.environ["GDN_TEST_DEVICE"])
+    if not torch.npu.get_device_name(device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93")):
+        pytest.skip("DAV_2201 is required")
+
+    ref = load_reference()
+    batch = 1 if boundaries else 2
+    scale = dim ** -0.5
+    case = ref.GdnCase(batch, hk, hv, tokens, dim, dim, 64, scale,
+                       "state_initial_final" if has_state else "state_zero_final", boundaries)
+    rng = torch.Generator().manual_seed(42)
+    q = F.normalize(torch.randn(batch, hk, tokens, dim, generator=rng), dim=-1).bfloat16()
+    k = F.normalize(torch.randn(q.shape, generator=rng), dim=-1).bfloat16()
+    v = torch.randn(batch, hv, tokens, dim, generator=rng).bfloat16()
+    g = F.logsigmoid(torch.rand(batch, tokens, hv, generator=rng))
+    beta = torch.rand(g.shape, generator=rng).sigmoid()
+    do = torch.randn(batch, tokens, hv, dim, generator=rng).bfloat16()
+    state_shape = (case.sequence_count, hv, dim, dim)
+    h0 = (0.05 * torch.randn(state_shape, generator=rng)).bfloat16() if has_state else None
+    dht = torch.randn(state_shape, generator=rng).bfloat16() if has_dht else None
+
+    cumsum, a = ref._compute_cumsum_and_a(k, g, beta, case)
+    public_inputs = (q, k, v, beta, g) + ((h0,) if has_state else ())
+    leaves = tuple(x.double().requires_grad_() for x in public_inputs)
+    qr, kr, vr, br, gr, *hr = leaves
+    o_ref, ht_ref = ref._compute_recurrent_outputs(qr, kr, vr, gr, br, hr[0] if hr else None, case)
+    loss = (o_ref.transpose(1, 2) * do.double()).sum()
+    if has_dht:
+        loss = loss + (ht_ref * dht.double()).sum()
+    expected = torch.autograd.grad(loss, leaves)
+
+    qkv = (q, k, v)
+    if layout in ("BSND", "TND"):
+        qkv = tuple(x.transpose(1, 2).contiguous() for x in qkv)
+        expected = (*[x.transpose(1, 2).contiguous() for x in expected[:3]], *expected[3:])
+    actual = npu_chunk_gated_delta_rule_bwd(
+        *(x.to(device) for x in qkv), cumsum.float().to(device), beta.to(device),
+        a.bfloat16().to(device), do.to(device), scale, layout=layout,
+        cu_seqlens=boundaries, chunk_indices=ref.canonical_chunk_indices(boundaries, 64),
+        initial_state=h0.to(device) if h0 is not None else None,
+        dht=dht.to(device) if dht is not None else None,
+    )
+
+    assert_backward_contract(actual, [x.shape for x in expected], [x.dtype for x in public_inputs])
+    for name, result, target in zip(BACKWARD_THRESHOLDS, actual, expected):
+        error = (result.cpu().double() - target).square().mean().sqrt()
+        scale_ref = target.square().mean().sqrt() + 1e-8
+        assert_backward_rmse(name, error / scale_ref)
+
+
+@pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="set GDN_TEST_DEVICE for NPU execution")
+def test_backward_c64_bf16_dbeta_preserves_state_product():
+    import torch_npu
+    from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_bwd
+
+    device = torch.device(os.environ["GDN_TEST_DEVICE"])
+    if not torch.npu.get_device_name(device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93")):
+        pytest.skip("DAV_2201 is required")
+
+    q, k, v, do = (torch.zeros(1, 1, 1, 32, dtype=torch.bfloat16) for _ in range(4))
+    q[..., 0] = v[..., 0] = 1
+    k[..., :2] = torch.tensor([1.0, 0.5])
+    do[..., 0] = -1
+    dht = torch.zeros(1, 1, 32, 32, dtype=torch.bfloat16)
+    dht[..., 0, 0] = 1
+    dht[..., 1, 0] = 2**-7
+    gate = torch.zeros(1, 1, 1)
+    beta = torch.full_like(gate, 0.5)
+    a = torch.zeros(1, 1, 1, 64, dtype=torch.bfloat16)
+    a[..., 0] = 1
+
+    # K @ dht contributes 1 + 2**-8 and dO contributes -1.
+    # Casting K @ dht to BF16 before the addition rounds it down to 1.
+    _, _, _, dbeta, *_ = npu_chunk_gated_delta_rule_bwd(
+        *(x.to(device) for x in (q, k, v, gate, beta, a, do)),
+        1.0, layout="BSND", dht=dht.to(device),
+    )
+    assert dbeta.item() == 2**-8
