@@ -964,9 +964,11 @@ jobs:
           key: ${{ steps.smoke_cache.outputs.prefix }}${{ steps.smoke_snapshot.outputs.digest }}
 
       - name: 保存 ${{ matrix.name }} 命中算子的 ATK 冒烟报告
+        id: upload_atk_1
         if: always() && steps.npu_ci.outcome != 'skipped'
+        continue-on-error: true
         uses: actions/upload-artifact@v6
-        with:
+        with: &atk_smoke_upload
           name: atk-smoke-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ env.CI_HOST_TMPDIR }}/atk-smoke/**/report/*.json
@@ -974,6 +976,39 @@ jobs:
             ${{ env.CI_HOST_TMPDIR }}/atk-smoke/**/atk.log
           if-no-files-found: ignore
           retention-days: 7
+          overwrite: true
+
+      - name: 等待 10 秒后重试上传 ATK 冒烟报告
+        if: always() && steps.upload_atk_1.outcome == 'failure'
+        run: sleep 10
+
+      - name: 上传 ${{ matrix.name }} ATK 冒烟报告（第 2 次）
+        id: upload_atk_2
+        if: always() && steps.upload_atk_1.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/upload-artifact@v6
+        with: *atk_smoke_upload
+
+      - name: 等待 30 秒后重试上传 ATK 冒烟报告
+        if: always() && steps.upload_atk_2.outcome == 'failure'
+        run: sleep 30
+
+      - name: 上传 ${{ matrix.name }} ATK 冒烟报告（第 3 次）
+        id: upload_atk_3
+        if: always() && steps.upload_atk_2.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/upload-artifact@v6
+        with: *atk_smoke_upload
+
+      - name: 等待 60 秒后重试上传 ATK 冒烟报告
+        if: always() && steps.upload_atk_3.outcome == 'failure'
+        run: sleep 60
+
+      - name: 上传 ${{ matrix.name }} ATK 冒烟报告（第 4 次）
+        id: upload_atk_4
+        if: always() && steps.upload_atk_3.outcome == 'failure'
+        uses: actions/upload-artifact@v6
+        with: *atk_smoke_upload
 
       - name: 清理 ${{ matrix.name }} 临时完整日志
         if: always()

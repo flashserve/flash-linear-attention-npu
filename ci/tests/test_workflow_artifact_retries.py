@@ -13,9 +13,12 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8'))
-UPLOAD_STEPS = WORKFLOW['jobs']['ascend-npu']['steps']
-UPLOAD_STEPS = UPLOAD_STEPS[next(i for i, step in enumerate(UPLOAD_STEPS)
-                               if step.get('id') == 'upload_results_1'):]
+DEVICE_STEPS = WORKFLOW['jobs']['ascend-npu']['steps']
+UPLOAD_STEPS = DEVICE_STEPS[next(i for i, step in enumerate(DEVICE_STEPS)
+                                if step.get('id') == 'upload_results_1'):]
+ATK_UPLOAD_STEPS = DEVICE_STEPS[
+    next(i for i, step in enumerate(DEVICE_STEPS) if step.get('id') == 'upload_atk_1'):
+    next(i for i, step in enumerate(DEVICE_STEPS) if '清理' in step['name'] and '临时完整日志' in step['name'])]
 FINALIZE_STEPS = WORKFLOW['jobs']['finalize']['steps']
 DOWNLOAD_STEPS = FINALIZE_STEPS[
     next(i for i, step in enumerate(FINALIZE_STEPS) if step.get('id') == 'download_results'):
@@ -45,10 +48,10 @@ class ArtifactRetryTest(unittest.TestCase):
         return subprocess.run([sys.executable, '-c', script], cwd=self.root, env=self.env,
                               capture_output=True, text=True, encoding='utf-8', timeout=10)
 
-    def run_transfers(self, steps, transfer, already_failed=False):
+    def run_transfers(self, steps, transfer, already_failed=False, npu_outcome='success'):
         # Evaluate the actual workflow conditions with step outcomes, while
         # preserving the distinction between outcome and continue-on-error.
-        outcomes, calls, waits = {}, [], []
+        outcomes, calls, waits = {'npu_ci': npu_outcome}, [], []
         failed = already_failed
         for step in steps:
             condition = step.get('if', 'success()')
@@ -77,15 +80,29 @@ class ArtifactRetryTest(unittest.TestCase):
     def test_upload_stops_on_success_and_preserves_prior_build_failure(self):
         for success_at in (1, 2, 3, 4, None):
             for already_failed in (False, True):
-                with self.subTest(success_at=success_at, already_failed=already_failed):
-                    calls, waits, failed = self.run_transfers(
-                        UPLOAD_STEPS,
-                        lambda step, attempt: 'success' if attempt == success_at else 'failure',
-                        already_failed=already_failed)
-                    count = success_at or 4
-                    self.assertEqual(len(calls), count)
-                    self.assertEqual(waits, [10, 30, 60][:count - 1])
-                    self.assertEqual(failed, already_failed or success_at is None)
+                for steps in (ATK_UPLOAD_STEPS, UPLOAD_STEPS):
+                    with self.subTest(upload=steps[0]['id'], success_at=success_at, already_failed=already_failed):
+                        calls, waits, failed = self.run_transfers(
+                            steps, lambda step, attempt: 'success' if attempt == success_at else 'failure',
+                            already_failed=already_failed, npu_outcome='failure' if already_failed else 'success')
+                        count = success_at or 4
+                        self.assertEqual(len(calls), count)
+                        self.assertEqual(waits, [10, 30, 60][:count - 1])
+                        self.assertEqual(failed, already_failed or success_at is None)
+
+    def test_atk_upload_before_cleanup_and_warning_only_cache_save(self):
+        uploads = [step for step in ATK_UPLOAD_STEPS if 'uses' in step]
+        self.assertEqual(len(uploads), 4)
+        for step in uploads:
+            self.assertEqual(step['uses'], 'actions/upload-artifact@v6')
+            self.assertEqual(step['with'], uploads[0]['with'])
+        self.assertTrue(uploads[0]['with']['overwrite'])
+        self.assertEqual(uploads[0]['with']['if-no-files-found'], 'ignore')
+        self.assertEqual(uploads[0]['with']['name'], 'atk-smoke-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}')
+        self.assertEqual(self.run_transfers(ATK_UPLOAD_STEPS, lambda *_: self.fail('unexpected upload'),
+                                            npu_outcome='skipped'), ([], [], False))
+        cache_save, = [step for step in DEVICE_STEPS if step.get('uses') == 'actions/cache/save@v4']
+        self.assertTrue(cache_save['continue-on-error'])
 
     def test_retries_reuse_the_same_artifact_and_only_transfer_reports(self):
         uploads = [step for step in UPLOAD_STEPS if 'uses' in step]
