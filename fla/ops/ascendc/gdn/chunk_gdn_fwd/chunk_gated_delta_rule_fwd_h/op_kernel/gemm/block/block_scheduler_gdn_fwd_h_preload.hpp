@@ -137,19 +137,15 @@ struct BlockSchedulerGdnFwdHPreload {
             // perform no cache maintenance, so a reader could observe stale or zero
             // entries and derive negative chunk/token counts.
             inputTokenBatch = tokenBatch;
-            uint32_t actualBatch = 0;
             int64_t numChunks = 0, prevSeq = 0, currSeq;
             for (uint32_t b = 1; b <= inputTokenBatch; b++) {
                 currSeq = gmSeqlen.GetValue(b);
                 int64_t batchSeqLen = currSeq - prevSeq;
                 if (batchSeqLen > 0) {
-                    actualBatch++;
                     numChunks += (batchSeqLen + chunkSize - 1) / chunkSize;
                 }
                 prevSeq = currSeq;
             }
-            tokenBatch = actualBatch;
-            batch = actualBatch;
             totalChunks = static_cast<uint32_t>(numChunks);
             totalTokens = static_cast<uint32_t>(prevSeq);
             varlenB = 1;
@@ -189,7 +185,7 @@ struct BlockSchedulerGdnFwdHPreload {
     }
 
 
-    // Resolve the token/chunk prefix mapping of the seqIdx-th non-empty sequence by
+    // Resolve the token/chunk prefix mapping of the seqIdx-th sequence by
     // scanning the read-only cu_seqlens.  The cursor only moves forward (a backward
     // jump restarts it) and the last answer is cached, so tasks that share a
     // sequence do not rescan.
@@ -206,17 +202,17 @@ struct BlockSchedulerGdnFwdHPreload {
             while (varlenB <= inputTokenBatch && varlenIdx <= seqIdx) {
                 int64_t currSeq = gmSeqlen.GetValue(varlenB);
                 int64_t batchSeqLen = currSeq - varlenPrevSeq;
-                if (batchSeqLen > 0) {
-                    if (varlenIdx == seqIdx) {
-                        varlenCachedIdx = seqIdx;
-                        varlenCached[0] = static_cast<uint32_t>(varlenChunkPrefix);
-                        varlenCached[1] = static_cast<uint32_t>((batchSeqLen + chunkSize - 1) / chunkSize);
-                        varlenCached[2] = static_cast<uint32_t>(varlenPrevSeq);
-                        varlenCached[3] = static_cast<uint32_t>(batchSeqLen);
-                    }
-                    varlenChunkPrefix += (batchSeqLen + chunkSize - 1) / chunkSize;
-                    varlenIdx++;
+                const int64_t batchChunkCount =
+                    batchSeqLen > 0 ? (batchSeqLen + chunkSize - 1) / chunkSize : 0;
+                if (varlenIdx == seqIdx) {
+                    varlenCachedIdx = seqIdx;
+                    varlenCached[0] = static_cast<uint32_t>(varlenChunkPrefix);
+                    varlenCached[1] = static_cast<uint32_t>(batchChunkCount);
+                    varlenCached[2] = static_cast<uint32_t>(varlenPrevSeq);
+                    varlenCached[3] = static_cast<uint32_t>(batchSeqLen);
                 }
+                varlenChunkPrefix += batchChunkCount;
+                ++varlenIdx;
                 varlenPrevSeq = currSeq;
                 varlenB++;
             }
@@ -232,10 +228,9 @@ struct BlockSchedulerGdnFwdHPreload {
     }
 
     CATLASS_DEVICE
-    uint32_t GetVarlenChunkOffset(uint32_t seqIdx) {
-        uint32_t chunkOffset, batchChunks, tokenOffset, batchTokens;
+    void GetVarlenChunkRange(uint32_t seqIdx, uint32_t& chunkOffset, uint32_t& batchChunks) {
+        uint32_t tokenOffset, batchTokens;
         ResolveVarlenSeq(seqIdx, chunkOffset, batchChunks, tokenOffset, batchTokens);
-        return chunkOffset;
     }
 
     CATLASS_DEVICE

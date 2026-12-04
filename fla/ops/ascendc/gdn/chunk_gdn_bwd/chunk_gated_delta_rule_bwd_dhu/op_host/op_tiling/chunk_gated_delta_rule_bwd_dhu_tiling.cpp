@@ -124,6 +124,21 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleBwdDhu(gert::TilingContext *context)
     uint64_t ubSize = 0;
     ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
 
+    constexpr size_t dhtIndex = CGDR_BWD_DHU_INPUT_H0_IDX + 1;
+    constexpr size_t dh0Index = 1;
+    const auto *dhtDesc = context->GetOptionalInputShape(dhtIndex) == nullptr
+        ? nullptr : context->GetOptionalInputDesc(dhtIndex);
+    const auto *dh0Desc = h0InputShape == nullptr ? nullptr : context->GetOutputDesc(dh0Index);
+    const bool dhtFp32 = dhtDesc != nullptr && dhtDesc->GetDataType() == ge::DT_FLOAT;
+    const bool dh0Fp32 = dh0Desc != nullptr && dh0Desc->GetDataType() == ge::DT_FLOAT;
+    if ((dhtFp32 || dh0Fp32) &&
+        (ascendcPlatform.GetCurNpuArch() != NpuArch::DAV_2201 ||
+         qInputDesc->GetDataType() != ge::DT_FLOAT16 ||
+         (stateVFirstPtr != nullptr && *stateVFirstPtr))) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "FP32 dht/dh0 require DAV_2201, FP16 q and K-first state");
+        return ge::GRAPH_FAILED;
+    }
+
     ChunkGatedDeltaRuleBwdDhuTilingContext ctx{
         context->GetNodeName(),
         context->GetRequiredInputShape(CGDR_BWD_DHU_INPUT_Q_IDX),
@@ -151,6 +166,8 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleBwdDhu(gert::TilingContext *context)
         static_cast<uint32_t>(ascendcPlatform.GetCoreNumAic()),
         static_cast<size_t>(ascendcPlatform.GetLibApiWorkSpaceSize()),
         ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_9201,
+        dhtFp32,
+        dh0Fp32,
     };
 
     ChunkGatedDeltaRuleBwdDhuTilingProcessor processor(ctx, *tiling);

@@ -2004,7 +2004,7 @@ def npu_chunk_gated_delta_rule_bwd(
         dt_bias=None, layout="BNSD"):
     """The composite GDN backward, in one aclnn call.
 
-    On DAV_2201, basic BF16 C64 calls with K=V=32/60/64/100 use a
+    On DAV_2201, basic BF16/FP16 C64 calls with K=V=32/60/64/100 use a
     zero-extended feature axis. The forward A cache remains [B,Hv,T,64].
 
     Returns `(dq, dk, dv, d_beta, d_g, dh0, d_a_log, d_dt_bias)`; the last two
@@ -2036,7 +2036,8 @@ def npu_chunk_gated_delta_rule_bwd(
     ):
         torch = _modules()[0]
         aligned = (
-            q.dtype == k.dtype == v.dtype == d_o.dtype == A.dtype == torch.bfloat16
+            q.dtype in (torch.bfloat16, torch.float16)
+            and q.dtype == k.dtype == v.dtype == d_o.dtype == A.dtype
             and str(torch.npu.get_device_name(q.device)).startswith(
                 ("Ascend910B", "Ascend910C", "Ascend910_93"))
         )
