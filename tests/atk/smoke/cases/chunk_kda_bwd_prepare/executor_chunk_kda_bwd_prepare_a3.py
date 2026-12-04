@@ -20,7 +20,7 @@ import torch
 
 # ATK runs several executor processes concurrently.  Leaving PyTorch at the
 # host-wide thread default makes each FP64 Golden worker create hundreds of
-# BLAS threads, which oversubscribes A5 validation hosts and can stall the
+# BLAS threads, which oversubscribes arch35 validation hosts and can stall the
 # task scheduler.  Keep this configurable, but conservative by default.
 torch.set_num_threads(max(1, int(os.environ.get("KDA_PREPARE_ATK_CPU_THREADS", "1"))))
 

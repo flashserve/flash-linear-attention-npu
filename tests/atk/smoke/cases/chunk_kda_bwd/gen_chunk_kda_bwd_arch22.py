@@ -18,7 +18,7 @@ except ModuleNotFoundError as exc:
     CaseGenerator = None
     GENERATOR_REGISTRY = None
 
-OP_NAME = "chunk_kda_bwd_A2"
+OP_NAME = "chunk_kda_bwd_arch22"
 PUBLIC_OP = "chunk_kda_bwd"
 STANDARD = {"acc": {"cv_fused_double_benchmark": {
     "max_re_ratio": 5, "avg_re_ratio": 1.5, "root_mean_squared_ratio": 1.5}},
@@ -209,7 +209,7 @@ def case_payload(spec: dict) -> dict:
 
 
 if GENERATOR_REGISTRY is not None:
-    @GENERATOR_REGISTRY.register("generator_chunk_kda_bwd_A2")
+    @GENERATOR_REGISTRY.register("generator_chunk_kda_bwd_arch22")
     class Generator(CaseGenerator):
         def __init__(self, config):
             super().__init__(config)

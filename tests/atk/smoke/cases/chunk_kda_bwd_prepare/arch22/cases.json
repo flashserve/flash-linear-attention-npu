@@ -1,6 +1,6 @@
 [
 {
-  "group": "chunk_kda_bwd_prepare-A2-worktool",
+  "group": "chunk_kda_bwd_prepare-arch22-worktool",
   "count": 200,
   "reference": "executor_chunk_kda_bwd_prepare_a3.py",
   "output": "fp32",

@@ -16,6 +16,7 @@ from smoke_cache import ResultCache, digest, source_digest
 REFERENCE_SHA = "72d372032214b8866cd6073431b0d478e7744ba5"
 STANDARD = "cv_fused_double_benchmark"
 PLATFORM_ARCH = {"A2": "arch22", "A5": "arch35"}
+ARCH_PLATFORM = {arch: platform for platform, arch in PLATFORM_ARCH.items()}
 
 
 def read(path):
@@ -31,9 +32,12 @@ def load_catalog():
         if not entry["platforms"]:
             raise ValueError(f"No platforms registered in {path}")
         roots[op] = entry["source_root"]
-        for platform, enabled in entry["platforms"].items():
-            if platform not in PLATFORM_ARCH or not isinstance(enabled, bool):
+        seen = set()
+        for name, enabled in entry["platforms"].items():
+            platform = ARCH_PLATFORM.get(name, name)
+            if platform not in PLATFORM_ARCH or platform in seen or not isinstance(enabled, bool):
                 raise ValueError(f"Invalid platform configuration in {path}")
+            seen.add(platform)
             suite = {"op": op, "platform": platform}
             if not enabled:
                 suite["ci_enabled"] = False
