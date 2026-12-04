@@ -19,3 +19,5 @@ add_ops_compile_options(OP_NAME KcpShmemReverseState OPTIONS
     "-I${_cp_root}/chunk_kda_cp_fwd/op_kernel/device"
     "-I${_cp_root}/../kda/chunk_kda_fwd_fused/op_kernel/arch35/chunk_kda_fwd_fused"
     -DACLSHMEM_SOC_950 --cce-auto-sync=off -Wno-deprecated-declarations)
+include("${_cp_root}/chunk_kda_cp_fwd/shmem/rdma_build.cmake")
+kcp_add_shmem_rdma_option(KcpShmemReverseState "${_shmem}")

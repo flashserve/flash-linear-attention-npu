@@ -9,6 +9,33 @@
 关会话  seal → flush Host queue → drain the NPU stream → destroy
 ```
 
+## 从一次可运行的调用开始
+
+[前向实卡用例](../../../../../../examples/cp/check_kcp_shmem_batches.py) 从创建会话开始，连续更换全局序列边界，依次验证通信、跳过通信和再次通信。[配对反向用例](../../../../../../examples/cp/check_kcp_reverse32_distributed.py) 在 A5 SHMEM AllGather 下读取同一次前向返回的缓存，对照完整缓存与重算两种策略。
+
+各 rank 先绑定自己的 NPU，准备同一个 CP 控制组，然后按下面的顺序提交。这里以默认 BSND 和推理前向为例，`HV` 是会话预留的 value head 容量。
+
+```python
+import torch
+
+from fla_npu.ops.ascendc import (
+    build_flash_kda_cp_context,
+    create_flash_kda_cp_session,
+    flash_kda_cp,
+)
+
+session = create_flash_kda_cp_session(cp_group=cp_group, num_heads=HV)
+try:
+    batch = build_flash_kda_cp_context(global_cu_seqlens, session=session)
+    with torch.inference_mode():
+        fwd = flash_kda_cp(q, k, v, g, beta, A_log=A_log, cp_context=batch)
+    out = fwd.out
+finally:
+    session.close()
+```
+
+同一批跨层复用 `batch`。下一批复用 `session`，重新计算本地边界和依赖。训练时先看[显式前反向示例](api.md#named-shmem-backward)，再读缓存由谁创建、何时被消费。
+
 ## 一次前向需要哪些对象
 
 | 对象 | 谁创建，活多久 | 从哪里读 |
@@ -24,7 +51,7 @@
 2. [交换协议](../shmem/forward_exchange.h) 实现 AllGather 和 PTP Scan 各自的收发规则。[窗口布局](../shmem/forward_window.h) 说明槽位按来源或倍增轮次索引，[传输与信号](../shmem/slot_transport.h) 负责底层搬运和通知。
 3. [反向 kernel](../../kcp_shmem_reverse_state/op_kernel/kcp_shmem_reverse_state.cpp) 处理 A5 AllGather 的反向路径。先对照[前反向接口契约](api.md)，再跟进保存与重算。
 
-`chunk_kda_cp_fwd/` 里的 Host 和 device 文件是正式前反向使用的公共实现。真正注册的两个 OPP 目录是 `kcp_shmem_named_fwd/` 和 `kcp_shmem_reverse_state/`。
+`chunk_kda_cp_fwd/` 里的 Host 和 device 文件是正式前反向使用的公共实现。两个 OPP 注册目录是 `kcp_shmem_named_fwd/` 和 `kcp_shmem_reverse_state/`。A5 前向复用 [KDA chunk32 的 AIC/AIV 实现](../../../kda/chunk_kda_fwd_fused/op_kernel/arch35/chunk_kda_fwd_fused)，其中的缓存绑定接口也负责把真实前向的中间量写给配对反向。
 
 ## 源码怎么变成交付件
 
@@ -38,6 +65,6 @@
 
 ## 建议的重构顺序
 
-1. **先让会话入口和算法无关。** 本 PR 将内部 `gather_forward` 改名为 `forward`，因为它也执行 PTP Scan 和 `NONE`。同时把只有一个调用点的 `_close_named` 收进 `close()`。保留现有提交顺序、参数和核内行为。
-2. **再审公共代码的目录归属。** 先列清 Host 会话、设备通信和 chunk32 计算的 include 与 CMake 依赖。确认归属后用单独的 PR 搬目录，验收 A2/A3/A5 的构建和 wheel 依赖。
-3. **最后审调度和 ABI。** 若要改变窗口协议、减少缓存或合并共享库，分别给出生命周期、兼容性和对应的回归用例。
+1. **先审会话和批次的边界。** 在 `session_api.h` 核对各 Host 入口、所有权和关闭顺序。再看 `_kcp_cp_metadata.py` 如何从全局边界算出本批的上下游依赖。
+2. **再审核内任务和共用代码。** 从 `forward_schedule.h` 跟到 `forward_exchange.h` 和 `gather_forward.h`，核对摘要、初态和输出在什么时候可读，以及哪个阶段释放槽位。
+3. **最后审前反向 ABI。** 对照两段式 ACLNN 头文件和 `FlashKdaCpFwdResult`，逐项确认缓存的生产者、消费者、传空规则和可重算范围。

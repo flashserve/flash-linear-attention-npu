@@ -44,3 +44,5 @@ add_ops_compile_options(OP_NAME KcpShmemNamedFwd OPTIONS
     "-I${_kcp_root}/../kda/chunk_kda_fwd_fused/op_kernel/arch35/chunk_kda_fwd_fused"
     ${_kcp_stage_options}
     --cce-auto-sync=off -Wno-deprecated-declarations)
+include("${_kcp_root}/chunk_kda_cp_fwd/shmem/rdma_build.cmake")
+kcp_add_shmem_rdma_option(KcpShmemNamedFwd "${_shmem}")

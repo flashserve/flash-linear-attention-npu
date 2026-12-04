@@ -69,6 +69,11 @@ At session creation, `FLA_NPU_KCP_SHMEM_ENGINE` selects `mte`,
 RoCE modes require a matching SHMEM runtime with RDMA enabled and
 working device links. The session reports bootstrap or connection
 failures before it can dispatch the forward operator.
+On Ascend950, build the wheel against the SHMEM library for the deployed
+RoCE NIC. KCP uses the backend recorded by the linked SHMEM build. For a
+prebuilt library without a CMake cache, set `FLA_KCP_A5_RDMA_BACKEND`
+to the library's `XSCALE` or `HNS_1825` backend when building the wheel.
+Deploy that same SHMEM backend with the wheel.
 See `validation.md` for the MTE runs on 910B3 and 950PR and the state
 of the RDMA and 910_93 device checks.
 The query scale defaults to `1/sqrt(128)` and is finite in FP32.
