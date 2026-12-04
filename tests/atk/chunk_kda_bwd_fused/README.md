@@ -205,7 +205,7 @@ with_bias=False、with_l2=False
 
 ## 6. 相对 PR #1418 executor 的完整 diff
 
-以下以 PR #1418 merge commit `11696332` 的原始 A2 executor 为起点，对当前 fused executor 生成的完整 unified diff，不是节选。仅保留 chunk32 的必要适配，以及公开 cache 下的无-W P golden 和 benchmark：
+以下以 PR #1418 merge commit `11696332` 的原始 A2 executor 为起点，对当前 fused executor 生成的完整 unified diff，不是节选。仅保留 chunk32 的必要适配，以及公开 cache 下显式使用 P 的无-W golden 和 benchmark：
 
 ```diff
 --- a/tests/atk/smoke/cases/chunk_kda_bwd/executor_chunk_kda_bwd_A2.py
@@ -347,7 +347,7 @@ with_bias=False、with_l2=False
                  index = (batch, head, slice(start, end))
                  q, k, v, beta, raw_g, d_o, v_new, w, qg, kg = (
                      x[name][index].to(calc_dtype)
-@@ -294,25 +276,20 @@
+@@ -294,28 +276,23 @@
                  inverse = x["Akk"][index][..., : end - start].to(calc_dtype)
                  _, kk, decay = _scores(q, k, cumulative)
 
@@ -356,8 +356,8 @@ with_bias=False、with_l2=False
                  d_aqk = (d_o @ v_new.T).tril() * float(spec["scale"])
                  dv_local = stage(aqk.T @ d_o)
                  ds = stage(dv_local + kg @ dh)
-+                du_source = inverse.T @ ds
-+                term_w = (beta[:, None] * k * cumulative.exp()).T @ du_source
++                p = inverse.T @ ds
++                term_w = (beta[:, None] * k * cumulative.exp()).T @ p
                  dh_previous = stage(
                      cumulative[-1].exp()[:, None] * dh
                      + float(spec["scale"]) * qg.T @ d_o
@@ -373,14 +373,19 @@ with_bias=False、with_l2=False
 -                    + dw @ (beta[:, None] * k * cumulative.exp()).T
 -                )
 -                d_lower = (-(inverse.T @ d_inverse @ inverse.T)).tril(-1)
+-                dv = beta[:, None] * du_source
 +                    - term_w
 +                )
 +
-+                dw_source = -(du_source @ h.T)
-+                d_lower = (-(du_source @ v_new.T)).tril(-1)
-                 dv = beta[:, None] * du_source
++                dw_source = -(p @ h.T)
++                d_lower = (-(p @ v_new.T)).tril(-1)
++                dv = beta[:, None] * p
                  db = (
-                     (du_source * v + dw_source * k * cumulative.exp()).sum(-1)
+-                    (du_source * v + dw_source * k * cumulative.exp()).sum(-1)
++                    (p * v + dw_source * k * cumulative.exp()).sum(-1)
+                     + (d_lower * kk).sum(-1)
+                 )
+                 dk = beta[:, None] * dw_source * cumulative.exp()
 @@ -421,6 +398,11 @@
              value = value.squeeze(0)
          result[name] = value.contiguous().to(device)
@@ -588,16 +593,33 @@ with_bias=False、with_l2=False
      packed = spec["mode"] == "varlen"
      data = {k:(v.squeeze(0) if packed and k not in ("A_log","dt_bias") else v)
              for k,v in x.items() if v is not None}
-@@ -768,8 +636,7 @@
+@@ -766,14 +634,13 @@
+             e = torch.exp2(g)
+             dw = ds @ hh.T
              ke = k * e
-             dvb = a.T @ ds
+-            dvb = a.T @ ds
++            p = a.T @ ds
              dkg = a.T @ dw
 -            zb = torch.tril((ds @ v.T - dw @ ke.T) * beta[None, :], -1)
 -            ak = -(a.T @ (zb @ a.T)).tril(-1)
-+            ak = -(dvb @ vn.T).tril(-1)
++            ak = -(p @ vn.T).tril(-1)
              state = (vn @ dh.T) * torch.exp2(g[-1] - g)
              dq = spec['scale'] * qr * e
              dk = state - beta[:, None] * e * dkg
+-            db = (v * dvb).sum(-1) - (k * e * dkg).sum(-1)
++            db = (v * p).sum(-1) - (k * e * dkg).sum(-1)
+             dg = q * dq - k * state - beta[:, None] * k * e * dkg
+             dg[-1] += (k * state).sum(0) + torch.exp2(g[-1]) * (hh * dh).sum(-1)
+             aq_lower = aq[:, :rows].tril(-1)
+@@ -804,7 +671,7 @@
+                 dk = (dk - k * (dk * k).sum(-1, keepdim=True)) * data['k_rstd'][region].to(dtype)[:, None]
+             if spec['beta_mode']:
+                 db *= beta * (1 - beta / (2 if spec['beta_mode'] == 2 else 1))
+-            for n, value in zip(('dq', 'dk', 'dv', 'db', 'dg'), (dq, dk, beta[:, None]*dvb, db, dg)):
++            for n, value in zip(('dq', 'dk', 'dv', 'db', 'dg'), (dq, dk, beta[:, None]*p, db, dg)):
+                 out[n][region] = (round_bfloat16(value) if high_precision and out[n].dtype == torch.bfloat16
+                                    else value.to(out[n].dtype))
+             da[head] += (dg * x).sum()
 @@ -823,12 +690,3 @@
          return outputs
      return tuple((x.unsqueeze(0) if spec['rank'] == 4 else x.squeeze(0)) if i < 5 else x

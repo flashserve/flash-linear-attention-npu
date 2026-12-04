@@ -280,19 +280,19 @@ def cpu_reference(
                 d_aqk = (d_o @ v_new.T).tril() * float(spec["scale"])
                 dv_local = stage(aqk.T @ d_o)
                 ds = stage(dv_local + kg @ dh)
-                du_source = inverse.T @ ds
-                term_w = (beta[:, None] * k * cumulative.exp()).T @ du_source
+                p = inverse.T @ ds
+                term_w = (beta[:, None] * k * cumulative.exp()).T @ p
                 dh_previous = stage(
                     cumulative[-1].exp()[:, None] * dh
                     + float(spec["scale"]) * qg.T @ d_o
                     - term_w
                 )
 
-                dw_source = -(du_source @ h.T)
-                d_lower = (-(du_source @ v_new.T)).tril(-1)
-                dv = beta[:, None] * du_source
+                dw_source = -(p @ h.T)
+                d_lower = (-(p @ v_new.T)).tril(-1)
+                dv = beta[:, None] * p
                 db = (
-                    (du_source * v + dw_source * k * cumulative.exp()).sum(-1)
+                    (p * v + dw_source * k * cumulative.exp()).sum(-1)
                     + (d_lower * kk).sum(-1)
                 )
                 dk = beta[:, None] * dw_source * cumulative.exp()
@@ -634,13 +634,13 @@ def _finalize_reference(data, spec, chunks, high_precision=True):
             e = torch.exp2(g)
             dw = ds @ hh.T
             ke = k * e
-            dvb = a.T @ ds
+            p = a.T @ ds
             dkg = a.T @ dw
-            ak = -(dvb @ vn.T).tril(-1)
+            ak = -(p @ vn.T).tril(-1)
             state = (vn @ dh.T) * torch.exp2(g[-1] - g)
             dq = spec['scale'] * qr * e
             dk = state - beta[:, None] * e * dkg
-            db = (v * dvb).sum(-1) - (k * e * dkg).sum(-1)
+            db = (v * p).sum(-1) - (k * e * dkg).sum(-1)
             dg = q * dq - k * state - beta[:, None] * k * e * dkg
             dg[-1] += (k * state).sum(0) + torch.exp2(g[-1]) * (hh * dh).sum(-1)
             aq_lower = aq[:, :rows].tril(-1)
@@ -671,7 +671,7 @@ def _finalize_reference(data, spec, chunks, high_precision=True):
                 dk = (dk - k * (dk * k).sum(-1, keepdim=True)) * data['k_rstd'][region].to(dtype)[:, None]
             if spec['beta_mode']:
                 db *= beta * (1 - beta / (2 if spec['beta_mode'] == 2 else 1))
-            for n, value in zip(('dq', 'dk', 'dv', 'db', 'dg'), (dq, dk, beta[:, None]*dvb, db, dg)):
+            for n, value in zip(('dq', 'dk', 'dv', 'db', 'dg'), (dq, dk, beta[:, None]*p, db, dg)):
                 out[n][region] = (round_bfloat16(value) if high_precision and out[n].dtype == torch.bfloat16
                                    else value.to(out[n].dtype))
             da[head] += (dg * x).sum()
