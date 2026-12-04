@@ -1180,24 +1180,17 @@ __aicore__ inline void KdaFixBands(
     AscendC::LocalTensor<float> l0C, AscendC::LocalTensor<OutT> ub,
     uint32_t m, uint32_t n, uint32_t cStride)
 {
-    const uint32_t band = m / 2;
-    for (uint32_t aiv = 0; aiv < 2; ++aiv) {
-        AscendC::FixpipeParamsC310<AscendC::CO2Layout::ROW_MAJOR> params;
-        params.nSize = n;
-        params.mSize = band;
-        params.srcStride = m;
-        params.dstStride = cStride;
-        params.quantPre = Catlass::Gemm::Tile::CopyL0CToDstQuantMode<
-            KdaArch, float, OutT, Catlass::Gemm::Tile::ScaleGranularity::NO_QUANT>::VALUE;
-        params.reluEn = false;
-        params.unitFlag = 0;
-        params.dualDstCtl = 0;
-        params.subBlockId = static_cast<uint8_t>(aiv);
-        // L0C is NZ: a row-band starts after band * 16 floats within
-        // each Z column, not after band * n row-major elements.
-        AscendC::Fixpipe<OutT, float, ::CFG_ROW_MAJOR_UB>(
-            ub[0], l0C[aiv * band * 16], params);
-    }
+    AscendC::FixpipeParamsC310<AscendC::CO2Layout::ROW_MAJOR> params;
+    params.nSize = n;
+    params.mSize = m;
+    params.srcStride = m;
+    params.dstStride = cStride;
+    params.quantPre = QuantMode_t::NoQuant;
+    params.reluEn = false;
+    params.unitFlag = 0;
+    params.dualDstCtl = 1;
+    params.subBlockId = 0;
+    AscendC::Fixpipe<OutT, float, ::CFG_ROW_MAJOR_UB>(ub[0], l0C[0], params);
 }
 
 // Emit one 16-row NZ band per AIV. Each destination 16x16 panel contains
