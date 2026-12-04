@@ -233,19 +233,20 @@ vNew = u - w @ h
 
 ## 6. 相对 PR #1418 executor 的完整 diff
 
-以下是从 PR #1418 原文件到当前 fused executor 的完整 unified diff，不是节选：
+以下以 PR #1418 merge commit `11696332` 的原始 A2 executor 为起点，对当前 fused executor 生成的完整 unified diff，不是节选。其中同时保留 chunk32 的必要适配，以及无-W P、exact-cache golden 和角色独立 cache 初始化：
 
 ```diff
---- /home/w00982176/kda-test-suite-results/pr1418-1432/executor_chunk_kda_bwd_A2.py	2026-12-03 14:56:19.929641430 +0800
-+++ /home/w00982176/flash-linear-attention-npu-pr1438/tests/atk/chunk_kda_bwd_fused/executor_chunk_kda_bwd_fused.py	2026-12-03 15:49:52.873641430 +0800
+--- a/tests/atk/smoke/cases/chunk_kda_bwd/executor_chunk_kda_bwd_A2.py
++++ b/tests/atk/chunk_kda_bwd_fused/executor_chunk_kda_bwd_fused.py
 @@ -1,58 +1,41 @@
 -"""ATK executor and independent CPU golden for A2/A3 ``chunk_kda_bwd``.
-+"""ATK executor for the restricted chunk32 fused backward V2 route.
-
+-
 -The golden follows the mathematical KDA recurrence rather than calling any
 -NPU sub-operator.  It models the public saved-cache and recompute modes, Q/K
 -normalization backward, beta sigmoid/2-sigmoid backward, dense/packed inputs,
 -and a single QKV layout with token-major gate inputs and gradients.
++"""ATK executor for the restricted chunk32 fused backward V2 route.
++
 +The golden and input/cache rounding are inherited from the worktool A2 executor.
 +Only the fused chunk size, qgScaled input and W-free DUT contract differ.
  """
@@ -280,8 +281,8 @@ vNew = u - w @ h
 -PROFILE_PACKAGES = {
 -    "accuracy": ACCURACY_PROFILES,
 -}
-
-
+-
+-
 -def _profiles_for(spec: dict[str, Any]) -> list[dict]:
 -    package = str(spec.get("package", "accuracy"))
 -    if package not in PROFILE_PACKAGES:
@@ -291,6 +292,8 @@ vNew = u - w @ h
 -
 -def _case_spec(input_data, profiles=ACCURACY_PROFILES) -> dict[str, Any]:
 -    raw = input_data.kwargs.get("case_spec")
++
++
 +def _case_spec(input_data) -> dict[str, Any]:
 +    raw = input_data.kwargs["case_spec"]
      if isinstance(raw, bytes):
@@ -374,7 +377,41 @@ vNew = u - w @ h
                  index = (batch, head, slice(start, end))
                  q, k, v, beta, raw_g, d_o, v_new, w, qg, kg = (
                      x[name][index].to(calc_dtype)
-@@ -421,6 +404,12 @@
+@@ -294,25 +277,20 @@
+                 inverse = x["Akk"][index][..., : end - start].to(calc_dtype)
+                 _, kk, decay = _scores(q, k, cumulative)
+
+-                # Prepare and reverse state scan.
++                # Prepare, P=no-W state scan and state contributions.
+                 d_aqk = (d_o @ v_new.T).tril() * float(spec["scale"])
+                 dv_local = stage(aqk.T @ d_o)
+                 ds = stage(dv_local + kg @ dh)
++                du_source = inverse.T @ ds
++                term_w = (beta[:, None] * k * cumulative.exp()).T @ du_source
+                 dh_previous = stage(
+                     cumulative[-1].exp()[:, None] * dh
+                     + float(spec["scale"]) * qg.T @ d_o
+-                    - w.T @ ds
+-                )
+-
+-                # WY inverse and state contributions.
+-                dw = -(ds @ h.T)
+-                du_source = inverse.T @ ds
+-                dw_source = inverse.T @ dw
+-                d_inverse = (
+-                    ds @ (beta[:, None] * v).T
+-                    + dw @ (beta[:, None] * k * cumulative.exp()).T
+-                )
+-                d_lower = (-(inverse.T @ d_inverse @ inverse.T)).tril(-1)
++                    - term_w
++                )
++
++                dw_source = -(du_source @ h.T)
++                d_lower = (-(du_source @ v_new.T)).tril(-1)
+                 dv = beta[:, None] * du_source
+                 db = (
+                     (du_source * v + dw_source * k * cumulative.exp()).sum(-1)
+@@ -421,6 +399,12 @@
              value = value.squeeze(0)
          result[name] = value.contiguous().to(device)
 
@@ -387,7 +424,7 @@ vNew = u - w @ h
      cu_seqlens = None
      chunk_indices = None
      if packed:
-@@ -428,14 +417,14 @@
+@@ -428,14 +412,14 @@
          explicit_indices = []
          for sequence, length in enumerate(spec["seqlens"]):
              cu_seqlens.append(cu_seqlens[-1] + int(length))
@@ -404,10 +441,22 @@ vNew = u - w @ h
          safe_gate=True,
          use_gate_in_kernel=True,
          lower_bound=float(spec["lower_bound"]),
-@@ -500,109 +489,6 @@
+@@ -489,7 +473,8 @@
+
+
+ def run_cpu(spec: dict[str, Any]):
+-    return cpu_reference(build_inputs(spec), spec, high_precision=True)
++    # The ideal golden regenerates saved caches in FP64 from the raw inputs.
++    return cpu_reference(build_inputs(spec, exact_caches=True), spec, high_precision=True)
+
+
+ def run_npu(spec: dict[str, Any], marker: torch.Tensor):
+@@ -498,109 +483,6 @@
+     from fla_npu.ops.ascendc import chunk_kda_bwd
+
      return chunk_kda_bwd(**values)
-
-
+-
+-
 -def _autograd_beta(spec: dict[str, Any], beta_effective: torch.Tensor):
 -    mode = str(spec["beta_mode"])
 -    if mode == "plain":
@@ -509,22 +558,19 @@ vNew = u - w @ h
 -                want = want.transpose(1, 2).contiguous()
 -            torch.testing.assert_close(got, want, rtol=0, atol=0)
 -    print("PASS: analytic golden, beta modes, 64/65 boundary and layout formatting")
--
--
+
+
  try:
-     from atk.configs.dataset_config import InputDataset
-     from atk.configs.results_config import TaskResult
-@@ -612,8 +498,7 @@
+@@ -612,7 +494,7 @@
      if exc.name not in {"atk", "atk.configs", "atk.tasks"}:
          raise
  else:
--    @register("fla_smoke")
 -    @register("executor_chunk_kda_bwd_A2")
 +    @register("executor_chunk_kda_bwd_fused")
      class FunctionApi(BaseApi):
          def __init__(self, task_result: TaskResult):
              super().__init__(task_result)
-@@ -621,23 +506,8 @@
+@@ -620,24 +502,12 @@
              self.prepared = None
              self.prepared_id = None
 
@@ -545,11 +591,32 @@ vNew = u - w @ h
 -
          def init_by_input_data(self, input_data: InputDataset):
 -            spec = self._input_spec(input_data)
+-            cpu = build_inputs(spec)
 +            spec = _case_spec(input_data)
-             cpu = build_inputs(spec)
++            # Only the FP64 golden gets exact saved caches. The public DUT and
++            # low-precision benchmark keep the same BF16 cache inputs as before.
++            exact_caches = self.device == "cpu" and bool(self.task_result.is_benchmark_task)
++            cpu = build_inputs(spec, exact_caches=exact_caches)
              if self.device in {"npu", "pyaclnn"}:
                  self.prepared = npu_inputs(
-@@ -684,12 +554,12 @@
+                     cpu, spec, input_data.kwargs["low_precision_marker"].device
+@@ -651,11 +521,14 @@
+                 )
+             self.spec = spec
+             self.prepared_id = int(spec["case_id"])
++            self.prepared_exact_caches = exact_caches
+
+         def __call__(self, input_data: InputDataset, with_output: bool = False):
+             del with_output
+             runtime_id = int(input_data.kwargs["case_id"])
+-            if self.prepared is None or self.prepared_id != runtime_id:
++            exact_caches = self.device == "cpu" and bool(self.task_result.is_benchmark_task)
++            if (self.prepared is None or self.prepared_id != runtime_id
++                    or getattr(self, "prepared_exact_caches", None) != exact_caches):
+                 self.init_by_input_data(input_data)
+             if self.device in {"npu", "pyaclnn"}:
+                 from fla_npu.ops.ascendc import chunk_kda_bwd
+@@ -683,12 +556,12 @@
      dhout = torch.zeros_like(x["h"], dtype=torch.bfloat16)
      chunks = []
      for batch, begin, end, chunk_begin in sequences(spec):
@@ -565,21 +632,35 @@ vNew = u - w @ h
                  ix = (batch,head,slice(start,stop))
                  do = x["d_o"][ix].float()
                  aq = x["Aqk"][ix][..., :stop-start].float()
-@@ -702,10 +572,11 @@
+@@ -701,10 +574,14 @@
                  dvstate = bf(x["kg"][ix].float() @ dh)
                  ds = bf(dvlocal + dvstate)
                  dvscan[ix] = ds
 -                termq = bf(x["qg"][ix].float().T @ do)
+-                termw = bf(x["w"][ix].float().T @ ds)
 +                qg_scaled = bf(x["qg"][ix].float() * spec["scale"])
 +                termq = bf(qg_scaled.T @ do)
-                 termw = bf(x["w"][ix].float().T @ ds)
++                p = x["Akk"][ix][..., :stop-start].float().T @ ds
++                g = x["gk"][ix].float() * math.log(2)
++                bke = x["beta"][ix].float()[:, None] * x["k"][ix].float() * g.exp()
++                termw = bf(bke.T @ p)
                  decay = (x["gk"][batch,head,stop-1].float()*math.log(2)).exp()
 -                state = state*decay[:,None] + (termq*spec["scale"] - termw)
 +                state = state*decay[:,None] + termq - termw
      packed = spec["mode"] == "varlen"
      data = {k:(v.squeeze(0) if packed and k not in ("A_log","dt_bias") else v)
              for k,v in x.items() if v is not None}
-@@ -824,12 +695,3 @@
+@@ -768,8 +645,7 @@
+             ke = k * e
+             dvb = a.T @ ds
+             dkg = a.T @ dw
+-            zb = torch.tril((ds @ v.T - dw @ ke.T) * beta[None, :], -1)
+-            ak = -(a.T @ (zb @ a.T)).tril(-1)
++            ak = -(dvb @ vn.T).tril(-1)
+             state = (vn @ dh.T) * torch.exp2(g[-1] - g)
+             dq = spec['scale'] * qr * e
+             dk = state - beta[:, None] * e * dkg
+@@ -823,12 +699,3 @@
          return outputs
      return tuple((x.unsqueeze(0) if spec['rank'] == 4 else x.squeeze(0)) if i < 5 else x
                   for i, x in enumerate(outputs))
