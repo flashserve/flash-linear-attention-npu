@@ -23,9 +23,27 @@ cache_root="${CI_CACHE_ROOT:-}"
 container_tmpdir="${CI_TMPDIR:-}"
 host_tmpdir="${CI_HOST_TMPDIR:-}"
 timing_root="${CI_TIMING_ROOT:-}"
-npu_lock_fd=""
-npu_lock_file=""
+npu_lock_fds=()
+selected_devices=()
+full_resources=false
+selection_mode=--candidates
+probe_host_only=false
 container_id_dir=""
+
+# Match complete host addresses, including on runners with a Docker bridge.
+read -ra allowed_ips <<< "${CI_FULL_RESOURCE_RUNNER_IPS:-}"
+read -ra host_ips <<< "$(hostname -I 2>/dev/null || true)"
+for ip in "${host_ips[@]}"; do
+    for allowed in "${allowed_ips[@]}"; do
+        if [[ "$ip" == "$allowed" ]]; then full_resources=true; fi
+    done
+done
+if [[ "$full_resources" == true ]]; then
+    CI_JOBS="$(nproc)"
+    CI_CPACK_JOBS="$CI_JOBS"
+    selection_mode=--healthy
+    echo "[CI] Full-resource runner: $CI_JOBS build jobs"
+fi
 
 if [[ -n "${TMPDIR:-}" ]]; then
     mkdir -p "$TMPDIR"
@@ -40,13 +58,13 @@ if [[ -z "$cache_root" ]]; then
 fi
 
 release_npu_lock() {
-    if [[ -n "${npu_lock_fd:-}" ]]; then
-        flock -u "$npu_lock_fd" >/dev/null 2>&1 || true
-        eval "exec ${npu_lock_fd}>&-" || true
-        echo "[CI] Released NPU lock: ${npu_lock_file}"
-        npu_lock_fd=""
-        npu_lock_file=""
-    fi
+    local fd
+    for fd in "${npu_lock_fds[@]}"; do
+        flock -u "$fd" || true
+        exec {fd}>&-
+    done
+    npu_lock_fds=()
+    selected_devices=()
 }
 
 cleanup_ci() {
@@ -80,6 +98,76 @@ cleanup_ci() {
     exit "$status"
 }
 
+select_npu_policy() {
+    local user local_image
+    if [[ "${1:-}" == --probe && "$require_preloaded_image" != true ]]; then
+        local_image="$(docker image ls --quiet "$image")"
+        if [[ -z "$local_image" ]]; then
+            # The eventual container user is unknown. Require a host-idle card
+            # now and leave the device-open check to the job with the image.
+            selection_mode=--idle-healthy
+            probe_host_only=true
+            return
+        fi
+    fi
+    user="$(docker image inspect --format '{{with index .Config "User"}}{{.}}{{end}}' "$image")"
+    case "${user%%:*}" in
+        ""|root|0) ;;
+        *) selection_mode=--idle-healthy ;;
+    esac
+}
+
+log_device_share_status() {
+    local id="$1" output status
+    status=unknown
+    if output="$(LC_ALL=C timeout --kill-after=1 3 npu-smi info -t device-share -i "$id" 2>&1)"; then
+        status="$(sed -nE 's/^[[:space:]]*Device-share Status[[:space:]]*:[[:space:]]*(True|False)[[:space:]]*$/\1/p' <<< "$output" |
+            paste -sd, -)"
+    fi
+    if [[ "$output" == *"does not support querying device-share"* ]]; then
+        status=unsupported
+    fi
+    echo "[CI] NPU $id Device-share Status: ${status:-unknown}"
+}
+
+# A host-idle device may still return EBUSY to the container user.
+# Print its physical ID only if that user can open it.
+probe_container_device() {
+    local id="$1"
+    docker run --rm --network none --device "/dev/davinci$id" --entrypoint python3 "$image" -c '
+import errno
+import os
+import sys
+
+device = sys.argv[1]
+try:
+    fd = os.open("/dev/davinci" + device, os.O_RDONLY)
+except OSError as error:
+    if error.errno != errno.EBUSY:
+        raise
+    print(f"[CI] NPU {device} is busy inside the container", file=sys.stderr)
+else:
+    os.close(fd)
+    print(device)
+' "$id"
+}
+
+# Check again under the CI locks: external jobs do not use our flock files.
+locked_devices_available() {
+    local candidate_ids="$1" candidate_count="$2" current
+    case "$selection_mode" in
+        --healthy)
+            (( ${#selected_devices[@]} == candidate_count )) || return 1
+            current="$(bash ci/detect_npu.sh --healthy)" || return 1
+            [[ "$current" == "$candidate_ids" ]]
+            ;;
+        --idle-healthy)
+            current="$(bash ci/detect_npu.sh --idle-healthy)" || return 1
+            grep -Fxq -- "${selected_devices[0]}" <<< "$current"
+            ;;
+    esac
+}
+
 acquire_npu_lock() {
     if ! command -v npu-smi >/dev/null 2>&1; then
         echo "[CI][ERROR] npu-smi is not available on host." >&2
@@ -93,14 +181,20 @@ acquire_npu_lock() {
     local lock_dir="${CI_NPU_LOCK_DIR:-/tmp}"
     local lock_wait_seconds="${CI_NPU_LOCK_WAIT_SECONDS:-14400}"
     local lock_retry_seconds="${CI_NPU_LOCK_RETRY_SECONDS:-10}"
+    local failed_rounds=0 max_rounds=20
+    local -A share_status_logged=()
     local started_at="$SECONDS"
+    local candidate_ids device_env usable
+    echo "[CI] NPU selection: $selection_mode"
     mkdir -p "$lock_dir"
 
     while true; do
         local candidates=()
-        mapfile -t candidates < <(bash ci/detect_npu.sh --candidates)
-        if (( ${#candidates[@]} == 0 )); then
-            echo "[CI][ERROR] No NPU device was found on host." >&2
+        candidate_ids="$(bash ci/detect_npu.sh "$selection_mode")"
+        if [[ -n "$candidate_ids" ]]; then
+            mapfile -t candidates <<< "$candidate_ids"
+        elif [[ "$selection_mode" != --idle-healthy ]]; then
+            echo "[CI][ERROR] No eligible NPU on host (selection: $selection_mode)." >&2
             exit 1
         fi
 
@@ -110,21 +204,44 @@ acquire_npu_lock() {
             local fd
             exec {fd}>"$candidate_lock"
             if flock -n "$fd"; then
-                npu_lock_fd="$fd"
-                npu_lock_file="$candidate_lock"
-                eval "$(bash ci/detect_npu.sh --env-for "$id")"
-                echo "[CI] Acquired NPU lock: $npu_lock_file"
-                return
+                if [[ "$selection_mode" == --idle-healthy && "$probe_host_only" == false ]]; then
+                    if [[ -z "${share_status_logged[$id]:-}" ]]; then
+                        log_device_share_status "$id"
+                        share_status_logged[$id]=1
+                    fi
+                    usable="$(probe_container_device "$id")" || return 1
+                    if [[ "$usable" != "$id" ]]; then
+                        exec {fd}>&-
+                        continue
+                    fi
+                fi
+                npu_lock_fds+=("$fd")
+                selected_devices+=("$id")
+                if [[ "$selection_mode" != --healthy ]]; then break; fi
+            else
+                exec {fd}>&-
+                if [[ "$selection_mode" == --healthy ]]; then break; fi
             fi
-            eval "exec ${fd}>&-"
         done
+        if (( ${#selected_devices[@]} > 0 )) && locked_devices_available "$candidate_ids" "${#candidates[@]}"; then
+            device_env="$(bash ci/detect_npu.sh --env-for "${selected_devices[0]}")"
+            eval "$device_env"
+            echo "[CI] Locked physical NPUs: ${selected_devices[*]}"
+            return
+        fi
+        # Never hold a partial set while another CI job finishes.
+        release_npu_lock
 
+        if (( ++failed_rounds >= max_rounds )); then
+            echo "[CI][ERROR] No available NPU after $failed_rounds selection rounds." >&2
+            return 1
+        fi
         local elapsed=$((SECONDS - started_at))
         if [[ "$lock_wait_seconds" != "0" && "$elapsed" -ge "$lock_wait_seconds" ]]; then
             echo "[CI][ERROR] Timed out waiting for an unlocked NPU after ${lock_wait_seconds}s." >&2
             exit 1
         fi
-        echo "[CI] All detected NPU devices are locked; retrying in ${lock_retry_seconds}s."
+        echo "[CI] No available NPU in round $failed_rounds/$max_rounds; retrying in ${lock_retry_seconds}s."
         sleep "$lock_retry_seconds"
     done
 }
@@ -132,6 +249,17 @@ acquire_npu_lock() {
 trap cleanup_ci EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+if [[ "${1:-}" == --probe-preferred ]]; then
+    if [[ "$full_resources" != true ]]; then
+        echo "[CI][ERROR] Preferred runner does not match the configured IP list." >&2
+        exit 1
+    fi
+    # Use the build's real lock files. The EXIT trap releases the set immediately.
+    select_npu_policy --probe
+    CI_NPU_LOCK_WAIT_SECONDS=1 CI_NPU_LOCK_RETRY_SECONDS=1 acquire_npu_lock
+    exit 0
+fi
 
 if [[ -n "$timing_root" ]]; then
     if [[ "$timing_root" != /* ]]; then
@@ -192,6 +320,7 @@ if [[ "$image_platform" != "linux/$image_arch" ]]; then
 fi
 echo "[CI] Native Docker image verified: $image_platform (host: $host_arch)"
 
+select_npu_policy
 acquire_npu_lock
 
 if [[ "${CI_REQUIRE_HEALTHY_NPU:-false}" == "true" && "${NPU_SELECTED_HEALTH:-}" != "OK" ]]; then
@@ -200,12 +329,21 @@ if [[ "${CI_REQUIRE_HEALTHY_NPU:-false}" == "true" && "${NPU_SELECTED_HEALTH:-}"
 fi
 
 device_args=()
-for dev in /dev/davinci[0-9]* /dev/davinci_manager /dev/devmm_svm /dev/hisi_hdc; do
+compute_devices=(/dev/davinci[0-9]*)
+if [[ "$selection_mode" == --idle-healthy ]]; then
+    # A non-root process can fail ACL initialization while enumerating
+    # any busy card. Expose only the selected compute device.
+    compute_devices=()
+    device_args+=(--device "/dev/davinci${selected_devices[0]}")
+elif [[ "$full_resources" == true ]]; then
+    compute_devices=("${selected_devices[@]/#//dev/davinci}")
+fi
+for dev in "${compute_devices[@]}" /dev/davinci_manager /dev/devmm_svm /dev/hisi_hdc; do
     if [[ -e "$dev" ]]; then
         device_args+=(--device "$dev")
     fi
 done
-if [[ "${CI_DOCKER_PRIVILEGED:-true}" == "true" ]]; then
+if [[ "$selection_mode" != --idle-healthy && "${CI_DOCKER_PRIVILEGED:-true}" == "true" ]]; then
     device_args=(--privileged "${device_args[@]}")
 fi
 
@@ -239,6 +377,36 @@ mount_args=(
     -v "$gdr_accuracy_cache:$gdr_accuracy_cache_container"
     -w /workspace/repo
 )
+smoke_cache_args=()
+runtime_image="$image"
+if [[ -n "${CI_SMOKE_CACHE_HOST_DIR:-}" ]] && mkdir -p "$CI_SMOKE_CACHE_HOST_DIR"; then
+    image_id="$(docker image inspect --format '{{.Id}}' "$image")" || image_id=""
+    if [[ "$image_id" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+        runtime_image="$image_id"
+        mount_args+=(-v "$CI_SMOKE_CACHE_HOST_DIR:/ci-smoke-cache")
+        smoke_cache_args+=(-e CI_SMOKE_CACHE_DIR=/ci-smoke-cache -e CI_SMOKE_IMAGE_ID="$image_id"
+                          -e CI_SMOKE_CACHE_DIRTY=/workspace/repo/.ci-tmp/smoke-cache-dirty)
+    fi
+fi
+atk_smoke_ops=""
+# The workflow supplies the first parent of the merge actually being tested.
+# ops=... diagnostics only compile and do not enter the runtime stage.
+atk_base="${CI_ATK_BASE_SHA:-${NPU_CI_BASE_SHA:-}}"
+if [[ -n "$atk_base" && "${CI_STAGE:-all}" == "all" && -z "${CI_OPS:-}" ]]; then
+    platform="${CI_ACCURACY_PLATFORM:?CI accuracy platform is required for ATK selection}"
+    case "${platform,,}" in
+        a2) atk_arch=arch22 ;;
+        a5) atk_arch=arch35 ;;
+        *) echo "[CI][ERROR] Unsupported ATK platform: $platform" >&2; exit 2 ;;
+    esac
+    atk_smoke_ops="$(python3 tests/atk/smoke/run.py affected --platform "$atk_arch" \
+        --git-range "$atk_base" HEAD)"
+    if [[ -n "$atk_smoke_ops" ]]; then
+        echo "[CI][ATK] ${platform^^}: ${atk_smoke_ops//$'\n'/ }"
+    else
+        echo "[CI][ATK] No matching operator on ${platform^^}."
+    fi
+fi
 if [[ -n "$host_tmpdir" ]]; then
     mount_args+=(-v "$host_tmpdir:$container_tmpdir")
 fi
@@ -256,7 +424,17 @@ for path in \
     fi
 done
 
-echo "[CI] Running $container_name on NPU ${NPU_SELECTED_DEVICE} (${NPU_SELECTED_NAME}, health=${NPU_SELECTED_HEALTH}, free=${NPU_SELECTED_FREE})"
+visible_devices="$(IFS=,; echo "${selected_devices[*]}")"
+container_selected_device="$NPU_SELECTED_DEVICE"
+visibility_args=()
+if [[ "$selection_mode" == --idle-healthy ]]; then
+    # CANN and npu-smi number the isolated device nodes from zero.
+    container_selected_device=0
+    CI_CONTAINER_DEVICE=0
+else
+    visibility_args=(-e ASCEND_RT_VISIBLE_DEVICES="$visible_devices")
+fi
+echo "[CI] Running $container_name on NPU(s) $visible_devices (${NPU_SELECTED_NAME})"
 echo "[CI] third_party cache: $third_party_cache"
 echo "[CI] GDR accuracy golden cache: $gdr_accuracy_cache"
 echo "[CI] container TMPDIR: ${CI_TMPDIR:-auto}"
@@ -277,8 +455,10 @@ docker run --rm \
     --ipc host \
     "${device_args[@]}" \
     "${mount_args[@]}" \
-    -e ASCEND_RT_VISIBLE_DEVICES="${NPU_SELECTED_DEVICE}" \
-    -e NPU_SELECTED_DEVICE="${NPU_SELECTED_DEVICE}" \
+    "${smoke_cache_args[@]}" \
+    "${visibility_args[@]}" \
+    -e CI_ATK_DEVICE_COUNT="${#selected_devices[@]}" \
+    -e NPU_SELECTED_DEVICE="$container_selected_device" \
     -e NPU_SELECTED_NAME="${NPU_SELECTED_NAME}" \
     -e NPU_SELECTED_HEALTH="${NPU_SELECTED_HEALTH}" \
     -e NPU_SELECTED_FREE="${NPU_SELECTED_FREE}" \
@@ -288,6 +468,7 @@ docker run --rm \
     -e CI_STAGE="${CI_STAGE:-all}" \
     -e CI_SOC="${CI_SOC:-${NPU_SOC}}" \
     -e CI_OPS="${CI_OPS:-}" \
+    -e CI_ATK_SMOKE_OPS="$atk_smoke_ops" \
     -e CI_JOBS="${CI_JOBS:-}" \
     -e CI_CPACK_JOBS="${CI_CPACK_JOBS:-}" \
     -e CI_FORCE_CLEAN_CACHE="${CI_FORCE_CLEAN_CACHE:-false}" \
@@ -322,7 +503,7 @@ docker run --rm \
     -e FLA_NPU_LOCAL_VERSION="${FLA_NPU_LOCAL_VERSION:-}" \
     -e FLA_NPU_TORCH_VERSION="${FLA_NPU_TORCH_VERSION:-}" \
     -e FLA_NPU_CXX11_ABI="${FLA_NPU_CXX11_ABI:-}" \
-    "$image" \
+    "$runtime_image" \
     "${container_command[@]}" &
 docker_pid=$!
 wait "$docker_pid"

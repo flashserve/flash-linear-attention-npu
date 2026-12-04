@@ -43,7 +43,8 @@ const aclTensor *RecurrentGatedDeltaRule(const aclTensor *query, const aclTensor
 
     auto out = executor->AllocTensor(outType, format, format);
 
-    if (!(out != nullptr)) { REPORT_INNER_ERR_MSG("EZ9999", "RecurrentGatedDeltaRule: output allocation failed"); return nullptr; };
+    if (!(out != nullptr)) { REPORT_INNER_ERR_MSG("EZ9999", "RecurrentGatedDeltaRule: output allocation failed");
+    return nullptr; };
 
     // State is an existing strided allocation, rather than a newly allocated
     // output. InferShape normalizes every output descriptor to its logical
@@ -73,7 +74,12 @@ const aclTensor *RecurrentGatedDeltaRule(const aclTensor *query, const aclTensor
         RecurrentGatedDeltaRule,
         OP_INPUT(query, key, value, beta, stateRef, actualSeqLengths, ssmStateIndices, g, gk, numAcceptedTokens, aLog, dtBias),
         OP_OUTPUT(out, stateRef), OP_ATTR(scaleValue, useQkL2NormInKernel, useGateInKernel, useBetaSigmoidInKernel, allowNegEigval));
-    if (ret != ACLNN_SUCCESS) { REPORT_INNER_ERR_MSG("EZ9999", "RecurrentGatedDeltaRule: failed to create the AICore launcher"); return nullptr; };
+    if (ret != ACLNN_SUCCESS) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "RecurrentGatedDeltaRule", "Kernel Launch",
+            "kernel launch failed");
+        return nullptr;
+    }
 
     return out;
 }

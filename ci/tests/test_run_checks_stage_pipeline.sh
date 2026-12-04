@@ -47,9 +47,9 @@ python3() {
         command "$CI_TEST_REAL_PYTHON3" "$@"
         return
     fi
-    printf 'python3' >>"$CI_TEST_COMMAND_LOG"
-    printf ' %q' "$@" >>"$CI_TEST_COMMAND_LOG"
-    printf '\n' >>"$CI_TEST_COMMAND_LOG"
+    local quoted_args
+    printf -v quoted_args ' %q' "$@"
+    printf 'python3%s\n' "$quoted_args" >>"$CI_TEST_COMMAND_LOG"
     if [[ "$entrypoint" == "scripts/build_wheel.py" && -n "${CI_TEST_BUILD_ENV_LOG:-}" ]]; then
         "$CI_TEST_REAL_PYTHON3" -c 'import json, os, sys; print(json.dumps({"args": sys.argv[1:], "env": {key: os.environ.get(key) for key in ("MAX_JOBS", "CMAKE_BUILD_PARALLEL_LEVEL", "MAKEFLAGS", "FLA_NPU_BUILD_ARGS")}}))' "$@" >>"$CI_TEST_BUILD_ENV_LOG"
     fi
@@ -78,6 +78,8 @@ python3() {
         return 0
     elif [[ "$entrypoint" == "-" && -n "${CI_TEST_FAKE_PACKAGE_DIR:-}" ]]; then
         printf '%s\n' "$CI_TEST_FAKE_PACKAGE_DIR"
+    elif [[ "$entrypoint" == "tests/atk/smoke/run.py" && "${CI_TEST_FAIL_STAGE:-}" == "atk-smoke" ]]; then
+        return 27
     elif [[ "$entrypoint" == "ci/run_example_st_cases.py" ]]; then
         mkdir -p "$(dirname "$CI_ACCURACY_REPORT_FILE")"
         printf '{}\n' >"$CI_ACCURACY_REPORT_FILE"
@@ -157,7 +159,7 @@ run_case() {
         "$case_repo/torch_custom/fla_npu/test" \
         "$fake_package_dir/opp/vendors/fla_npu_transformer/op_api/lib" \
         "$fake_opp_dir/vendors/fla_npu_transformer/op_api/lib"
-    cp ci/run_checks.sh ci/classify_changes.py ci/manage_npu_ci_stage_report.py "$case_repo/ci/"
+    cp ci/run_checks.sh ci/installed_opp.sh ci/classify_changes.py ci/manage_npu_ci_stage_report.py "$case_repo/ci/"
     touch "$fake_package_dir/opp/vendors/fla_npu_transformer/op_api/lib/libcust_opapi.so"
     : >"$command_log"
     set +e
@@ -321,5 +323,27 @@ run_case \
     true
 
 run_case partial all false 0 success success,success,success,success,success true '' false false partial
+
+CI_ACCURACY_PLATFORM=a5 CI_ATK_SMOKE_OPS=$'chunk_fwd_h\nrecurrent_kda' \
+    run_case atk-smoke-failure all false 1 failure success,success,success,success,failure true atk-smoke
+for op in chunk_fwd_h recurrent_kda; do
+    grep -Fq "tests/atk/smoke/run.py run --platform arch35 --op $op --device 0" \
+        "$test_root/atk-smoke-failure/commands.log"
+done
+
+CI_ACCURACY_PLATFORM=a5 CI_ATK_DEVICE_COUNT=2 CI_ATK_SMOKE_OPS=$'op_a\nop_b\nop_c' \
+    run_case atk-multi all false 1 failure success,success,success,success,failure true atk-smoke
+multi_log="$test_root/atk-multi/commands.log"
+for pair in 'op_a --device 0' 'op_b --device 1' 'op_c --device 0'; do
+    [[ "$(grep -Fc "tests/atk/smoke/run.py run --platform arch35 --op $pair " "$multi_log")" == 1 ]]
+done
+CI_ACCURACY_PLATFORM=a5 CI_ATK_DEVICE_COUNT=0 CI_ATK_SMOKE_OPS=op_a \
+    run_case atk-invalid-count all false 1 failure success,success,success,success,failure true
+grep -Fq 'CI_ATK_DEVICE_COUNT must be a positive integer' "$test_root/atk-invalid-count/output.log"
+
+if grep -F 'ci/model_cases/run.py' "$test_root"/*/commands.log; then
+    echo "PR stages unexpectedly invoked model regression" >&2
+    exit 1
+fi
 
 echo "run_checks stage pipeline integration tests passed"

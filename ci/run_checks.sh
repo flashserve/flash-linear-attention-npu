@@ -31,16 +31,14 @@ print_ci_reproduction() {
     local stage="$1"
     local image="fla-npu-ci:9.1.0-910b"
     local dockerfile="ci/Dockerfile"
-    local require_preloaded_image="false"
     if [[ "$ci_soc" == "ascend950" ]]; then
         image="fla-npu-ci:9.1.0-950"
         dockerfile="ci/Dockerfile.ascend950"
-        require_preloaded_image="true"
     fi
     printf '[CI][REPRO] CI_STAGE=%q CI_MODE=%q CI_SOC=%q FLA_NPU_SOC=%q' \
         "$stage" "$ci_mode" "$ci_soc" "$ci_soc" >&2
-    printf ' CI_IMAGE=%q CI_DOCKERFILE=%q CI_REQUIRE_PRELOADED_IMAGE=%q' \
-        "$image" "$dockerfile" "$require_preloaded_image" >&2
+    printf ' CI_IMAGE=%q CI_DOCKERFILE=%q CI_REQUIRE_PRELOADED_IMAGE=false' \
+        "$image" "$dockerfile" >&2
     if [[ "$ci_soc" == "ascend950" ]]; then
         printf ' CI_TMPDIR=%q' "/tmp/fla-npu-ci" >&2
     fi
@@ -184,6 +182,11 @@ PY
 }
 
 classify_changed_files
+if [[ "$change_scope" == "docs-only" && -n "${CI_ATK_SMOKE_OPS:-}" ]]; then
+    # Run explicitly selected operator smoke tests with the platform wheel.
+    change_scope=tests-only
+    export CI_CHANGE_SCOPE="$change_scope"
+fi
 if [[ "$change_scope" == "docs-only" ]]; then
     write_docs_only_reports
     exit 0
@@ -620,78 +623,10 @@ if missing:
 PY
 }
 
-configure_installed_fla_npu_opp() {
-    local package_dir
-    local vendor_dir
-    local env_script
-    local layer_environment
-    package_dir="$(python3 - <<'PY'
-import importlib.util
-from pathlib import Path
-
-spec = importlib.util.find_spec("fla_npu")
-if spec is None or spec.origin is None:
-    raise SystemExit("[CI][ERROR] Installed fla_npu package is not discoverable")
-print(Path(spec.origin).resolve().parent)
-PY
-)"
-    vendor_dir="${package_dir}/opp/vendors/fla_npu_transformer"
-    layer_environment="$(python3 - "$package_dir" <<'PY'
-import importlib.util
-import os
-from pathlib import Path
-import shlex
-import sys
-
-package = Path(sys.argv[1]).resolve()
-if importlib.util.find_spec("fla_npu_wheel_overlay") is not None:
-    import fla_npu_wheel_overlay as layers
-    base = package / "opp/vendors" / layers.BASE / layers.LIBRARY
-    if not base.is_file():
-        raise SystemExit(f"[CI][ERROR] Expected a base wheel with embedded OPP. Missing {base}")
-    vendors = layers.environment_vendors(package)
-    if vendors is not None:
-        if not vendors or not layers.enabled():
-            raise SystemExit("[CI][ERROR] Selected OPP is missing or disabled")
-        layers.runtime_plan(package)  # Revalidate the selected adapter/OPP contract.
-        for vendor in vendors:
-            if not (vendor / layers.LIBRARY).is_file():
-                raise SystemExit(f"[CI][ERROR] Missing selected OPP library: {vendor}")
-        print(layers.shell_environment(package))
-        print("export FLA_NPU_OP_API_LIB=" + shlex.quote(str(base)))
-        library_path = os.pathsep.join([str(v / "op_api/lib") for v in vendors]
-                                      + [os.environ.get("LD_LIBRARY_PATH", "")])
-        print("export LD_LIBRARY_PATH=" + shlex.quote(library_path))
-PY
-)" || return
-    if [[ -n "$layer_environment" ]]; then
-        eval "$layer_environment"
-        export FLA_NPU_OPP_PATH="${package_dir}/opp"
-        echo "[CI] Selected OPP libraries: ${FLA_NPU_OP_API_LIBS}"
-        return
-    fi
-    if [[ ! -f "${vendor_dir}/op_api/lib/libcust_opapi.so" ]]; then
-        echo "[CI][ERROR] Installed fla_npu OPP is incomplete." >&2
-        return 1
-    fi
-    env_script="${vendor_dir}/bin/set_env.bash"
-    if [[ -f "$env_script" ]]; then
-        # Preserve the generated overlay-first order and multi-library Stable
-        # lookup, falling back to the base vendor for unmodified operators.
-        set +u
-        source "$env_script"
-        set -u
-    else
-        # Keep compatibility with older wheels that predate the environment
-        # script and only expose a single package-local vendor.
-        export ASCEND_CUSTOM_OPP_PATH="${vendor_dir}${ASCEND_CUSTOM_OPP_PATH:+:${ASCEND_CUSTOM_OPP_PATH}}"
-        export FLA_NPU_OP_API_LIB="${vendor_dir}/op_api/lib/libcust_opapi.so"
-    fi
-    export FLA_NPU_OPP_PATH="${package_dir}/opp"
-    export LD_LIBRARY_PATH="${vendor_dir}/op_api/lib:${LD_LIBRARY_PATH:-}"
-}
+source "$repo_dir/ci/installed_opp.sh"
 
 check_environment_contracts() {
+    python3 ci/atk_release.py
     python3 tests/test_wheel_environment.py -b
     python3 torch_custom/fla_npu/tools/stable_coverage.py --strict
     python3 torch_custom/fla_npu/tools/op_abi_parity.py
@@ -801,6 +736,73 @@ run_gdr_example_st() {
         echo "[CI][ERROR] Accuracy report was not generated: $accuracy_report_file" >&2
         return 1
     fi
+    [[ -n "${CI_ATK_SMOKE_OPS:-}" ]] || return 0
+    local platform="${CI_ACCURACY_PLATFORM:-}"
+    if [[ -z "$platform" ]]; then
+        case "$ci_soc" in
+            ascend910b) platform=a2 ;;
+            ascend950) platform=a5 ;;
+        esac
+    fi
+    if [[ "$platform" != a2 && "$platform" != a5 ]]; then
+        return 0
+    fi
+    export CI_ACCURACY_PLATFORM="$platform"
+    # A cache failure is a miss; precision failures still fail this stage.
+    if [[ -n "${CI_SMOKE_CACHE_DIR:-}" ]]; then
+        CI_SMOKE_RUNTIME=$(python3 ci/smoke_cache.py) || CI_SMOKE_RUNTIME=""
+        export CI_SMOKE_RUNTIME
+    fi
+    run_changed_atk_smoke || return 1
+}
+
+run_changed_atk_smoke() {
+    local arch
+    case "$CI_ACCURACY_PLATFORM" in
+        a2) arch=arch22 ;;
+        a5) arch=arch35 ;;
+        *) echo "[CI][ERROR] Unsupported ATK platform: $CI_ACCURACY_PLATFORM" >&2; return 2 ;;
+    esac
+    python3 - <<'PY' || return 1
+from importlib.util import find_spec
+from atk.tasks.post_process import ACCURACY_REGISTRY
+
+standard = "cv_fused_double_benchmark"
+if standard not in ACCURACY_REGISTRY and find_spec("atk.tasks.post_process.cv_fused_double_benchmark_compare"):
+    import atk.tasks.post_process.cv_fused_double_benchmark_compare
+if standard not in ACCURACY_REGISTRY:
+    raise SystemExit(f"[CI][ATK] The CI image must register {standard}")
+PY
+    local -a ops pids=()
+    local count="${CI_ATK_DEVICE_COUNT:-1}" device pid status=0
+    if [[ ! "$count" =~ ^[1-9][0-9]*$ ]]; then
+        echo "[CI][ERROR] CI_ATK_DEVICE_COUNT must be a positive integer, got '$count'." >&2
+        return 1
+    fi
+    mapfile -t ops <<< "$CI_ATK_SMOKE_OPS"
+    # Single-device callers may explicitly choose a logical device.
+    if (( count == 1 )); then
+        run_atk_shard "$arch" "$ci_test_device" 1 "${ops[@]}"
+        return
+    fi
+    for ((device=0; device<count && device<${#ops[@]}; device++)); do
+        run_atk_shard "$arch" "$device" "$count" "${ops[@]:device}" &
+        pids+=("$!")
+    done
+    for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+    return "$status"
+}
+
+run_atk_shard() {
+    local arch="$1" device="$2" stride="$3" i status=0
+    shift 3
+    local -a ops=("$@")
+    for ((i=0; i<${#ops[@]}; i+=stride)); do
+        echo "[CI][ATK] Running ${ops[i]} on $arch, device $device"
+        python3 tests/atk/smoke/run.py run --platform "$arch" --op "${ops[i]}" \
+            --device "$device" --output "${CI_TMPDIR:-$TMPDIR}/atk-smoke" || status=1
+    done
+    return "$status"
 }
 
 check_wheel_install_layouts() {
@@ -984,7 +986,7 @@ if [[ "$requested_stage" != "all" || "$change_scope" == "tests-only" ]]; then
 fi
 run_pipeline_stage \
     gdr-example-st \
-    "run all enabled GDR Example/ST accuracy cases" \
+    "run GDR Example/ST and affected operator ATK" \
     "$gdr_example_enabled" \
     run_gdr_example_st
 

@@ -2,6 +2,7 @@
  * Copyright (c) 2026 Tianjin University, Ltd.
  * CANN Open Software License Agreement Version 2.0.
  */
+#include "op_common/log/log.h"
 #include "graph/utils/type_utils.h"
 #include "chunk_gated_delta_rule_fwd_32_tiling_data.h"
 
@@ -100,8 +101,9 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
                     stateShape == nullptr || qDesc == nullptr || kDesc == nullptr ||
                     vDesc == nullptr || betaDesc == nullptr || gDesc == nullptr ||
                     stateDesc == nullptr) {
-        OP_LOGE_WITHOUT_REPORT(
-            OP_NAME, "%s: tiling metadata of q/k/v/beta/g/o/final_state is missing", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "tiling",
+            "tiling metadata of q/k/v/beta/g/o/final_state is missing");
         return ge::GRAPH_FAILED;
     }
 
@@ -300,14 +302,16 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
     tiling->stateVFirst = stateVFirst != nullptr && *stateVFirst ? 1U : 0U;
     const bool *allowNeg = context->GetAttrs()->GetAttrPointer<bool>(ATTR_ALLOW_NEG_EIGVAL);
     tiling->allowNegEigval = allowNeg != nullptr && *allowNeg ? 1U : 0U;
+    // stateBatch is the physical batch for fixed length and the logical sequence
+    // count for packed input. All layouts use one task per sequence and value head.
+    const uint64_t taskCount = static_cast<uint64_t>(stateBatch) * static_cast<uint64_t>(valueHeads);
 
     uint32_t aicNum = 1;
     uint64_t workspaceBytes = DEFAULT_WORKSPACE_BYTES;
     const platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
     workspaceBytes = platform.GetLibApiWorkSpaceSize();
     aicNum = std::max<uint32_t>(static_cast<uint32_t>(platform.GetCoreNumAic()), 1U);
-    const uint32_t blockDim =
-        std::min<uint32_t>(static_cast<uint32_t>(headTasks), aicNum);
+    const uint32_t blockDim = static_cast<uint32_t>(std::min<uint64_t>(taskCount, aicNum));
     tiling->coreNum = blockDim;
     size_t *workspace = context->GetWorkspaceSizes(1);
     OP_CHECK_NULL_WITH_CONTEXT(context, workspace);

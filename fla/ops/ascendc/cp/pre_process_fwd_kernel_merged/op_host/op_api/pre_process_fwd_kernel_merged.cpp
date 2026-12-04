@@ -7,6 +7,7 @@
  * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
  */
 
+#include "op_common/log/log.h"
 #include "opdev/op_log.h"
 #include "opdev/op_dfx.h"
 #include "opdev/make_op_executor.h"
@@ -46,7 +47,9 @@ const std::array<const aclTensor *, 1> PreProcessFwdKernelMerged(
                                            OP_OUTPUT(hmOut),
                                            OP_ATTR(chunkSize));
     if (ret != ACLNN_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(ACLNN_ERR_INNER_NULLPTR, "ADD_TO_LAUNCHER_LIST_AICORE failed.");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "PreProcessFwdKernelMerged", "Kernel Launch",
+            "kernel launch failed");
         return {nullptr};
     }
     return {hmOut};
