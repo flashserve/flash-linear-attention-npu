@@ -101,6 +101,8 @@ A2/A3 总接口按原始 beta dtype 分配 db，通过现有 model_layout 调用
 仅最终 pack/store 使用输出类型。独立 Finalize API 继续要求 db dtype 与其 beta 输入一致；
 新增组合只供融合 sigmoid 的总接口路径使用。
 
+GVA candidate details: [GVA_IMPLEMENTATION_NOTES.md](GVA_IMPLEMENTATION_NOTES.md). Contract: api.md; development evidence: validation.md.
+
 ## A5 块内梯度精度
 
 Stage5 将严格下三角的 `dAqk`、`dAkk` 和重定标后的 Q/K 操作数直接排成 FP32 NZ，供 Stage6/8 的 IEEE FP32 Cube 乘法使用。原有 UB 和 L1 分区可容纳同样大小的 FP32 数据。矩阵保留 $2^{16}$ 缩放，Stage7/9 在恢复 band 指数因子后再撤销缩放，以保留饱和门控下的小值。

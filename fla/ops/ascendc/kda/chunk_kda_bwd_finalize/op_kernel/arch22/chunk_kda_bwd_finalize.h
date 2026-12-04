@@ -44,7 +44,7 @@ __aicore__ inline void RunFinalize(GM_ADDR k, GM_ADDR v, GM_ADDR gk, GM_ADDR akk
                                          GM_ADDR dh, GM_ADDR dvScan, GM_ADDR beta, GM_ADDR dv, GM_ADDR q, GM_ADDR dqRaw,
                                          float scale, GM_ADDR dAqk, GM_ADDR dq, GM_ADDR qRstd, GM_ADDR cuSeqlens, GM_ADDR chunkIndices,
                                          GM_ADDR workspace, GM_ADDR capture, GM_ADDR trace, FinalizeTilingData tiling,
-                                         FinalizeTailArgs tail)
+                                         FinalizeTailArgs tail, const GvaExecution *gva = nullptr)
 {
     constexpr uint32_t LAST_STAGE = 12;
     constexpr bool CAPTURE = false;
@@ -52,17 +52,18 @@ __aicore__ inline void RunFinalize(GM_ADDR k, GM_ADDR v, GM_ADDR gk, GM_ADDR akk
     if ASCEND_IS_AIV {
         core /= AscendC::GetSubBlockNum();
     }
-    const int64_t workCount = ((tiling.heads + 1) / HEADS_PER_WORK) * tiling.chunks;
+    const int64_t workCount = gva ? core + 1 : ((tiling.heads + 1) / HEADS_PER_WORK) * tiling.chunks;
+    const int64_t activeHeads = gva ? gva->firstHead + 1 : tiling.heads;
     const auto *cu = reinterpret_cast<const __gm__ int64_t *>(cuSeqlens);
     const auto *indices = reinterpret_cast<const __gm__ int64_t *>(chunkIndices);
     AscendC::TPipe pipe;
     if ASCEND_IS_AIC {
         ChunkKdaBwdFinalizeCube cube;
-        cube.Init(v, akk, vNew, h, dh, dvScan, workspace, &pipe);
+        cube.Init(v, akk, vNew, h, dh, dvScan, workspace, &pipe, activeHeads);
         for (int64_t work = core; work < workCount; work += tiling.usedCoreNum) {
             const uint32_t bank = LAST_STAGE >= 3 ? (work / tiling.usedCoreNum) & 1 : 0;
-            const int64_t chunkIndex = work % tiling.chunks;
-            const int64_t firstHead = (work / tiling.chunks) * HEADS_PER_WORK;
+            const int64_t chunkIndex = gva ? gva->chunkIndex : work % tiling.chunks;
+            const int64_t firstHead = (gva ? gva->firstHead : (work / tiling.chunks) * HEADS_PER_WORK);
             // Fixed-length metadata stays in registers; variable lengths use the
             // packed table.
             const ChunkInfo chunk = ResolveChunk(tiling, cu, indices, chunkIndex);
@@ -75,13 +76,13 @@ __aicore__ inline void RunFinalize(GM_ADDR k, GM_ADDR v, GM_ADDR gk, GM_ADDR akk
                 }
             }
             for (uint32_t owner = 0; owner < HEADS_PER_WORK; ++owner) {
-                if (firstHead + owner < tiling.heads) {
+                if (firstHead + owner < activeHeads) {
                     cube.LoadStage0Inputs(tiling, chunk, chunkIndex, firstHead + owner, owner, work == core,
                                           LAST_STAGE >= 4 ? bank : 0);
                 }
             }
             for (uint32_t owner = 0; owner < HEADS_PER_WORK; ++owner) {
-                if (firstHead + owner < tiling.heads) {
+                if (firstHead + owner < activeHeads) {
                     cube.Stage0<CAPTURE, (LAST_STAGE >= 5 && !CAPTURE)>(tiling, chunk, chunkIndex, firstHead + owner,
                                                                         owner, core, capture, bank,
                                                                         LAST_STAGE >= 4 ? bank : 0);
@@ -90,10 +91,10 @@ __aicore__ inline void RunFinalize(GM_ADDR k, GM_ADDR v, GM_ADDR gk, GM_ADDR akk
                         cube.ReleaseAkk(owner);
                     }
                     if constexpr (LAST_STAGE >= 2) {
-                        if (owner + 1 == HEADS_PER_WORK || firstHead + owner + 1 == tiling.heads) {
+                        if (owner + 1 == HEADS_PER_WORK || firstHead + owner + 1 == activeHeads) {
                             AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(KE_READY);
                             for (uint32_t keOwner = 0; keOwner < HEADS_PER_WORK; ++keOwner) {
-                                if (firstHead + keOwner < tiling.heads) {
+                                if (firstHead + keOwner < activeHeads) {
                                     cube.LoadKe(keOwner, core, bank, chunk.validRows);
                                 }
                             }
@@ -112,7 +113,7 @@ __aicore__ inline void RunFinalize(GM_ADDR k, GM_ADDR v, GM_ADDR gk, GM_ADDR akk
                     if (nextWork < workCount) {
                         const int64_t nextChunkIndex = nextWork % tiling.chunks;
                         const int64_t nextHead = (nextWork / tiling.chunks) * HEADS_PER_WORK + owner;
-                        if (nextHead < tiling.heads) {
+                        if (nextHead < activeHeads) {
                             const ChunkInfo nextChunk = ResolveChunk(tiling, cu, indices, nextChunkIndex);
                             cube.PreloadState(tiling, nextChunk, nextChunkIndex, nextHead, owner);
                         }
@@ -124,7 +125,7 @@ __aicore__ inline void RunFinalize(GM_ADDR k, GM_ADDR v, GM_ADDR gk, GM_ADDR akk
             }
             if constexpr (LAST_STAGE >= 2) {
                 for (uint32_t owner = 0; owner < HEADS_PER_WORK; ++owner) {
-                    if (firstHead + owner < tiling.heads) {
+                    if (firstHead + owner < activeHeads) {
                         cube.Stage2<CAPTURE>(tiling, chunkIndex, firstHead + owner, owner, core, capture, bank,
                                              LAST_STAGE >= 4);
                     }
@@ -141,30 +142,30 @@ __aicore__ inline void RunFinalize(GM_ADDR k, GM_ADDR v, GM_ADDR gk, GM_ADDR akk
                     AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(VECTOR_ACK + (bank ^ 1));
                     if constexpr (LAST_STAGE >= 4) {
                         const int64_t readyWork = work - tiling.usedCoreNum;
-                        const int64_t readyHead = (readyWork / tiling.chunks) * HEADS_PER_WORK;
+                        const int64_t readyHead = gva ? gva->firstHead : (readyWork / tiling.chunks) * HEADS_PER_WORK;
                         const uint32_t readyBank = (readyWork / tiling.usedCoreNum) & 1;
                         for (uint32_t owner = 0; owner < HEADS_PER_WORK; ++owner) {
-                            if (readyHead + owner < tiling.heads) {
+                            if (readyHead + owner < activeHeads) {
                                 cube.LoadZb(owner, core, readyBank);
                             }
                         }
                         for (uint32_t owner = 0; owner < HEADS_PER_WORK; ++owner) {
-                            if (readyHead + owner < tiling.heads) {
-                                cube.Stage4<CAPTURE, (LAST_STAGE >= 6)>(tiling, readyWork % tiling.chunks,
+                            if (readyHead + owner < activeHeads) {
+                                cube.Stage4<CAPTURE, (LAST_STAGE >= 6)>(tiling, (gva ? gva->chunkIndex : readyWork % tiling.chunks),
                                                                         readyHead + owner, owner, readyBank, capture, core);
                             }
                         }
                         if constexpr (LAST_STAGE >= 6) {
                             for (uint32_t owner = 0; owner < HEADS_PER_WORK; ++owner) {
-                                if (readyHead + owner < tiling.heads) {
-                                    cube.Stage6<CAPTURE>(tiling, readyWork % tiling.chunks, readyHead + owner, owner,
+                                if (readyHead + owner < activeHeads) {
+                                    cube.Stage6<CAPTURE>(tiling, (gva ? gva->chunkIndex : readyWork % tiling.chunks), readyHead + owner, owner,
                                                          core, readyBank, capture);
                                 }
                             }
                             if constexpr (LAST_STAGE >= 7) {
                                 AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(S6_READY + readyBank);
                                 if constexpr (LAST_STAGE >= 8) {
-                                    const int64_t readyChunk = readyWork % tiling.chunks;
+                                    const int64_t readyChunk = (gva ? gva->chunkIndex : readyWork % tiling.chunks);
                                     cube.Stage8<CAPTURE, (LAST_STAGE >= 9), (LAST_STAGE >= 10), (LAST_STAGE >= 11)>(
                                         tiling, ResolveChunk(tiling, cu, indices, readyChunk), readyChunk, readyHead, core,
                                         readyBank, capture);
@@ -177,30 +178,30 @@ __aicore__ inline void RunFinalize(GM_ADDR k, GM_ADDR v, GM_ADDR gk, GM_ADDR akk
                     AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(VECTOR_ACK + bank);
                     if constexpr (LAST_STAGE >= 4) {
                         const int64_t readyWork = work;
-                        const int64_t readyHead = (readyWork / tiling.chunks) * HEADS_PER_WORK;
+                        const int64_t readyHead = gva ? gva->firstHead : (readyWork / tiling.chunks) * HEADS_PER_WORK;
                         const uint32_t readyBank = (readyWork / tiling.usedCoreNum) & 1;
                         for (uint32_t owner = 0; owner < HEADS_PER_WORK; ++owner) {
-                            if (readyHead + owner < tiling.heads) {
+                            if (readyHead + owner < activeHeads) {
                                 cube.LoadZb(owner, core, readyBank);
                             }
                         }
                         for (uint32_t owner = 0; owner < HEADS_PER_WORK; ++owner) {
-                            if (readyHead + owner < tiling.heads) {
-                                cube.Stage4<CAPTURE, (LAST_STAGE >= 6)>(tiling, readyWork % tiling.chunks,
+                            if (readyHead + owner < activeHeads) {
+                                cube.Stage4<CAPTURE, (LAST_STAGE >= 6)>(tiling, (gva ? gva->chunkIndex : readyWork % tiling.chunks),
                                                                         readyHead + owner, owner, readyBank, capture, core);
                             }
                         }
                         if constexpr (LAST_STAGE >= 6) {
                             for (uint32_t owner = 0; owner < HEADS_PER_WORK; ++owner) {
-                                if (readyHead + owner < tiling.heads) {
-                                    cube.Stage6<CAPTURE>(tiling, readyWork % tiling.chunks, readyHead + owner, owner,
+                                if (readyHead + owner < activeHeads) {
+                                    cube.Stage6<CAPTURE>(tiling, (gva ? gva->chunkIndex : readyWork % tiling.chunks), readyHead + owner, owner,
                                                          core, readyBank, capture);
                                 }
                             }
                             if constexpr (LAST_STAGE >= 7) {
                                 AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(S6_READY + readyBank);
                                 if constexpr (LAST_STAGE >= 8) {
-                                    const int64_t readyChunk = readyWork % tiling.chunks;
+                                    const int64_t readyChunk = (gva ? gva->chunkIndex : readyWork % tiling.chunks);
                                     cube.Stage8<CAPTURE, (LAST_STAGE >= 9), (LAST_STAGE >= 10), (LAST_STAGE >= 11)>(
                                         tiling, ResolveChunk(tiling, cu, indices, readyChunk), readyChunk, readyHead, core,
                                         readyBank, capture);
@@ -231,7 +232,7 @@ __aicore__ inline void RunFinalize(GM_ADDR k, GM_ADDR v, GM_ADDR gk, GM_ADDR akk
         auto record = ub[85 * 1024].ReinterpretCast<int64_t>();
         ChunkKdaBwdFinalizeVector<BetaT> vector;
         if constexpr (LAST_STAGE >= 1) {
-            vector.Init(k, gk, h, dh, akk, workspace, ub, &pipe, tiling);
+            vector.Init(k, gk, h, dh, akk, workspace, ub, &pipe, tiling, gva);
             if constexpr (LAST_STAGE >= 3) {
                 vector.template InitStage3<COMPACT_MASK>(v, beta, dv);
             }
@@ -257,11 +258,11 @@ __aicore__ inline void RunFinalize(GM_ADDR k, GM_ADDR v, GM_ADDR gk, GM_ADDR akk
         }
         for (int64_t work = core; work < workCount; work += tiling.usedCoreNum) {
             const uint32_t bank = LAST_STAGE >= 3 ? (work / tiling.usedCoreNum) & 1 : 0;
-            const int64_t chunkIndex = work % tiling.chunks;
-            const int64_t head = (work / tiling.chunks) * HEADS_PER_WORK + owner;
+            const int64_t chunkIndex = gva ? gva->chunkIndex : work % tiling.chunks;
+            const int64_t head = (gva ? gva->firstHead : (work / tiling.chunks) * HEADS_PER_WORK) + owner;
             AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(WORK_OPEN);
             if constexpr (LAST_STAGE >= 1) {
-                if (head < tiling.heads) {
+                if (head < activeHeads) {
                     const ChunkInfo chunk = ResolveChunk(tiling, cu, indices, chunkIndex);
                     if (chunk.validRows == CHUNK_SIZE) {
                         vector.template Stage1<CAPTURE, (LAST_STAGE >= 5), true, (LAST_STAGE >= 5 && !CAPTURE)>(
@@ -282,7 +283,7 @@ __aicore__ inline void RunFinalize(GM_ADDR k, GM_ADDR v, GM_ADDR gk, GM_ADDR akk
                     const int64_t previousChunk = previous % tiling.chunks;
                     const int64_t previousHead = (previous / tiling.chunks) * HEADS_PER_WORK + owner;
                     AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(S02_READY + (bank ^ 1));
-                    if (previousHead < tiling.heads) {
+                    if (previousHead < activeHeads) {
                         const ChunkInfo chunk = ResolveChunk(tiling, cu, indices, previousChunk);
                         if (chunk.validRows == CHUNK_SIZE) {
                             vector.template Stage3<CAPTURE, true, COMPACT_MASK>(
@@ -294,7 +295,7 @@ __aicore__ inline void RunFinalize(GM_ADDR k, GM_ADDR v, GM_ADDR gk, GM_ADDR akk
                     }
                     AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(VECTOR_ACK + (bank ^ 1));
                     if constexpr (LAST_STAGE >= 5) {
-                        if (previousHead < tiling.heads) {
+                        if (previousHead < activeHeads) {
                             const ChunkInfo chunk = ResolveChunk(tiling, cu, indices, previousChunk);
                             if (chunk.validRows == CHUNK_SIZE) {
                                 vector.template Stage5<CAPTURE, true, !CAPTURE, (LAST_STAGE >= 11 && !CAPTURE && !Q_NORM),
@@ -307,7 +308,7 @@ __aicore__ inline void RunFinalize(GM_ADDR k, GM_ADDR v, GM_ADDR gk, GM_ADDR akk
                         }
                         if constexpr (LAST_STAGE >= 7) {
                             AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(S6_READY + (bank ^ 1));
-                            if (previousHead < tiling.heads) {
+                            if (previousHead < activeHeads) {
                                 const ChunkInfo chunk = ResolveChunk(tiling, cu, indices, previousChunk);
                                 vector.template Stage7<CAPTURE, (LAST_STAGE >= 8), (LAST_STAGE >= 9), Q_NORM, (LAST_STAGE >= 10),
                                               (LAST_STAGE >= 11)>(tiling, chunk, previousChunk, previousHead, owner,
@@ -337,7 +338,7 @@ __aicore__ inline void RunFinalize(GM_ADDR k, GM_ADDR v, GM_ADDR gk, GM_ADDR akk
                 AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(VECTOR_RELEASE);
                 if (work + tiling.usedCoreNum >= workCount) {
                     AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(S02_READY + bank);
-                    if (head < tiling.heads) {
+                    if (head < activeHeads) {
                         const ChunkInfo chunk = ResolveChunk(tiling, cu, indices, chunkIndex);
                         if (chunk.validRows == CHUNK_SIZE) {
                             vector.template Stage3<CAPTURE, true, COMPACT_MASK>(
@@ -349,7 +350,7 @@ __aicore__ inline void RunFinalize(GM_ADDR k, GM_ADDR v, GM_ADDR gk, GM_ADDR akk
                     }
                     AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(VECTOR_ACK + bank);
                     if constexpr (LAST_STAGE >= 5) {
-                        if (head < tiling.heads) {
+                        if (head < activeHeads) {
                             const ChunkInfo chunk = ResolveChunk(tiling, cu, indices, chunkIndex);
                             if (chunk.validRows == CHUNK_SIZE) {
                                 vector.template Stage5<CAPTURE, true, !CAPTURE, (LAST_STAGE >= 11 && !CAPTURE && !Q_NORM),
@@ -362,7 +363,7 @@ __aicore__ inline void RunFinalize(GM_ADDR k, GM_ADDR v, GM_ADDR gk, GM_ADDR akk
                         }
                         if constexpr (LAST_STAGE >= 7) {
                             AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(S6_READY + bank);
-                            if (head < tiling.heads) {
+                            if (head < activeHeads) {
                                 const ChunkInfo chunk = ResolveChunk(tiling, cu, indices, chunkIndex);
                                 vector.template Stage7<CAPTURE, (LAST_STAGE >= 8), (LAST_STAGE >= 9), Q_NORM, (LAST_STAGE >= 10),
                                               (LAST_STAGE >= 11)>(tiling, chunk, chunkIndex, head, owner, core, capture,
@@ -404,7 +405,7 @@ __aicore__ inline void RunFinalize(GM_ADDR k, GM_ADDR v, GM_ADDR gk, GM_ADDR akk
                 record.SetValue(5, work / tiling.usedCoreNum + 1);
                 record.SetValue(6, tiling.usedCoreNum);
                 record.SetValue(7, ResolveChunk(tiling, cu, indices, chunkIndex).validRows);
-                record.SetValue(8, head < tiling.heads ? 1 : 0);
+                record.SetValue(8, head < activeHeads ? 1 : 0);
                 record.SetValue(9, LAST_STAGE);
                 record.SetValue(10, 7); // WORK_OPEN waited, KE_READY sent, VECTOR_RELEASE waited.
                 record.SetValue(11, AscendC::GetBlockNum());
@@ -440,9 +441,11 @@ __aicore__ inline void RunFinalize(GM_ADDR k, GM_ADDR v, GM_ADDR gk, GM_ADDR akk
             // Every Stage 8 flag-14 notification has been consumed, including
             // the absent owner of an odd-head work. All partial writes finish
             // before the AIV-only barrier reuses flag 14.
+            if (!gva) {
             AscendC::SyncAll<true>();
             FinalizeStage12(tail, tiling, pipe, ub.ReinterpretCast<float>(),
                             AscendC::GetBlockIdx(), tiling.usedCoreNum * HEADS_PER_WORK);
+            }
         }
     }
 }

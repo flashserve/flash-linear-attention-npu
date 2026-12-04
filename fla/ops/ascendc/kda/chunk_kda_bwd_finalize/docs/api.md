@@ -37,3 +37,21 @@ No GM cast intermediate is allocated for Finalize. L0 and public ACLNN both
 require gradient descriptors to match their respective inputs. The total
 recompute branch retains its own FP32 conversions and passes original inputs
 to Finalize. A5 legacy keeps its existing dt_bias restrictions and implementation.
+
+## GVA extension (arch22 implementation under validation)
+
+For A2/A3, q and k have HK heads; v, state, gates and per-value-head
+intermediates have HV heads. HQ=HK>0, HV%HK=0 and 1<=HV/HK<=16.
+K=V=128 and chunk_size=64 remain fixed. dq_raw is FP32 per HV.
+The dq/dk outputs have HK heads. dv/d_beta/d_g have HV heads.
+Parameter gradients remain per HV. All output-layout permutations apply to
+an outputs own head count. Raw_g and beta independently accept BF16/FP32;
+sigmoid mode continues to require saved FP32 effective beta.
+
+Q/K contributions are summed in FP32 in ascending value-head order before
+optional q/k norm backward and final BF16 conversion. Gate gradients consume
+individual value-head contributions. No floating atomic accumulation or full
+Q/K repeat is used. R=1 retains keys 101/102 and legacy tiling data; R>1 uses
+one independent key 103. A5 GVA is not implemented and remains rejected.
+Device validation records define accepted coverage; compilation alone does
+not establish platform or performance acceptance.
