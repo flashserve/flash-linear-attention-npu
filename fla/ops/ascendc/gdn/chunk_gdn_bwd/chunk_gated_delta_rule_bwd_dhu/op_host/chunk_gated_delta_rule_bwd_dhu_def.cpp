@@ -22,15 +22,28 @@ public:
     {
         const std::initializer_list<ge::DataType> dataTypes = {
             ge::DT_BF16, ge::DT_FLOAT16, ge::DT_BF16, ge::DT_FLOAT16,
+            ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_FLOAT16,
         };
         const std::initializer_list<ge::DataType> gateTypes = {
             ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_BF16, ge::DT_FLOAT16,
+            ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT,
         };
         const std::initializer_list<ge::DataType> indexTypes = {
             ge::DT_INT64, ge::DT_INT64, ge::DT_INT64, ge::DT_INT64,
+            ge::DT_INT64, ge::DT_INT64, ge::DT_INT64,
         };
         const std::initializer_list<ge::Format> formats = {
             ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
+            ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
+        };
+
+        const std::initializer_list<ge::DataType> initialStateTypes = {
+            ge::DT_BF16, ge::DT_FLOAT16, ge::DT_BF16, ge::DT_FLOAT16,
+            ge::DT_FLOAT, ge::DT_FLOAT16, ge::DT_FLOAT,
+        };
+        const std::initializer_list<ge::DataType> terminalStateTypes = {
+            ge::DT_BF16, ge::DT_FLOAT16, ge::DT_BF16, ge::DT_FLOAT16,
+            ge::DT_FLOAT16, ge::DT_FLOAT, ge::DT_FLOAT,
         };
 
         this->Input("q")
@@ -77,13 +90,13 @@ public:
             .AutoContiguous();
         this->Input("h0")
             .ParamType(OPTIONAL)
-            .DataType(dataTypes)
+            .DataType(initialStateTypes)
             .Format(formats)
             .UnknownShapeFormat(formats)
             .AutoContiguous();
         this->Input("dht")
             .ParamType(OPTIONAL)
-            .DataType(dataTypes)
+            .DataType(terminalStateTypes)
             .Format(formats)
             .UnknownShapeFormat(formats)
             .AutoContiguous();
@@ -109,7 +122,7 @@ public:
             .UnknownShapeFormat(formats);
         this->Output("dh0")
             .ParamType(REQUIRED)
-            .DataType(dataTypes)
+            .DataType(initialStateTypes)
             .Format(formats)
             .UnknownShapeFormat(formats);
         this->Output("dv2")
