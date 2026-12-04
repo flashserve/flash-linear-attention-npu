@@ -5,9 +5,12 @@
 ## 1. 目标
 
 接口契约见 [api.md](api.md)。将既有融合实现迁入 arch22，移除历史 A2/A3 kernel，
-保留两个 host ABI。该迁移不改变融合实现的计算、任务划分、地址规划和同步协议。
+使用原 ACLNN 接口名承载完整融合契约，仅保留一套 host ABI。接口收敛不改变融合实现的计算、
+任务划分、地址规划和同步协议。
 host 统一按融合契约校验 dtype 与属性，不再设置版本选择字段或隐藏属性。A2/A3 与 A5
-分别编译 arch22 和 arch35，各架构内部的两个 host ABI 进入同一实现。
+分别编译 arch22 和 arch35，各架构均由同一完整参数表进入既有融合实现。
+原 V2 的描述符校验就地保留在 `aclnn_recurrent_gated_delta_rule.cpp`，在 DFX 缓存检查前执行；
+Q/K/V/State 的 strided view 和 storage offset、辅助输入的 Contiguous 路径均沿用原 V2 实现。
 CPU 标杆独立实现递推及开关预处理，比较 out 和完整 State；保持原输入值域及 ATK 原生双标杆标准。
 性能采用 msprof `Task Duration(us)`，本次没有额外性能提升目标。
 
@@ -87,3 +90,27 @@ A5 使用静态 UB Tensor，显式 mutex 管理 MTE2/Vector/MTE3 所有权，不
 
 A5 回归使用 223 条 ATK 矩阵，并使用 issue 679 的 36 个模型 shape 检查性能；最终
 验收数据必须来自合并后的统一算子，不能沿用 standalone V2 的历史记录。
+
+## 4. A6 arch92 流水
+
+A6（`ascend960dt`，`__NPU_ARCH__ == 9201`）复用 A5 的任务域与 tile 划分：任务域
+`[0,B*HV)`，每 tile 4 token，Q/K/V 双输入 buffer，递推 State 使用三个 FP32 bank 轮换。
+与 A5 的差异在于：
+
+- 不使用 `TPipe`，UB 由 `InitBuffers` 以静态偏移一次性划分（`TPosition::VECCALC` 上的
+  `LocalTensor`），host 侧 `CalUbSize` 按同一布局核算预算。
+- 除 A5 的 State bank 与输入 buffer 外，额外占用一块 BF16 State 转换缓冲（`stateIo_`，
+  State 为 BF16 时启用）以及跨步搬运暂存（`stridedStaging_` / `stridedOffsets_`）。
+- 四个融合开关不作为模板参数，`RGDRV2` 在构造时从 tiling 数据读取
+  `useQkL2NormInKernel` / `useGateInKernel` / `useBetaSigmoidInKernel` / `allowNegEigval`，
+  再按运行时分支分派 VF；因此 TilingKey 只编入三个 dtype 维度。
+- 跨 MTE2/Vector/MTE3 的依赖由显式 mutex 管理，不依赖 `--cce-auto-sync=on`。
+
+A6 回归使用 `tests/atk/recurrent_gated_delta_rule/atk_recurrent_gated_delta_rule_a6.json`
+中的 23 条 V2 专项用例（`RGDR-V001`~`RGDR-V023`），由
+`gen_recurrent_gated_delta_rule.py --a6` 生成。该矩阵的 `soc` 属性为 `ascend960dt`，
+已列入 `recurrent_gated_delta_rule.yaml` 的合法取值。
+
+稳定入口 `fla_npu.ops.ascendc.recurrent_gated_delta_rule` 通过共用的 Stable adapter
+调用原名 ACLNN 接口，参数覆盖 `A_log` / `dt_bias`、四个融合开关、无 gate 与全部
+8 组 State/g/beta dtype 组合。A6 的 arch92 路径沿用相同的完整参数契约。

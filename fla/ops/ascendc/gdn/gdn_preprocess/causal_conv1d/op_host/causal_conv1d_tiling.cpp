@@ -12,6 +12,7 @@
  * \brief CausalConv1d tiling entry and template registration.
  */
 
+#include "op_common/log/log.h"
 #include "tiling_base/tiling_templates_registry.h"
 #include "causal_conv1d_tiling_utils.h"
 #include "causal_conv1d_tiling_planner.h"
@@ -28,32 +29,39 @@ static ge::graphStatus CausalConv1dTilingFunc(gert::TilingContext *context)
     uint64_t ubSize = 0;
     uint32_t coreNum = 0;
     if (GetPlatformInfo(context, ubSize, coreNum) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(context->GetNodeName(), "%s: GetPlatformInfo error", __func__);
+        // GetPlatformInfo 内部已报 EZ0026（aicNum/ubSize），此处直接透传，不重复上报
         return ge::GRAPH_FAILED;
     }
 
     CausalConv1dTilingData *tiling = context->GetTilingData<CausalConv1dTilingData>();
     OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
     if (memset_s(tiling, sizeof(CausalConv1dTilingData), 0, sizeof(CausalConv1dTilingData)) != EOK) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "tiling", "invalid", "set tiling data error");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "tiling",
+            "memset_s on tiling data failed");
         return ge::GRAPH_FAILED;
     }
 
     CausalConv1dAttrInfo attrInfo;
     if (GetAttrsInfo(context, attrInfo) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(context->GetNodeName(), "%s: GetAttrsInfo error", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "attrs",
+            "tiling computation failed");
         return ge::GRAPH_FAILED;
     }
     bool hasBias = false;
     if (GetShapeDtypeInfo(context, attrInfo, *tiling, hasBias) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(context->GetNodeName(), "dtype", "invalid", "GetShapeDtypeInfo error");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "GetShapeDtypeInfo",
+            "internal stage execution failed");
         return ge::GRAPH_FAILED;
     }
 
     const int64_t &dim = tiling->dim;
     const int64_t &batch = tiling->batch;
     if (dim <= 0 || batch <= 0) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "dim", "invalid", "dim/batch must be positive");
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(context->GetNodeName(), "dim,batch",
+            std::to_string(dim) + "," + std::to_string(batch), "dim/batch must be positive");
         return ge::GRAPH_FAILED;
     }
 
@@ -81,7 +89,9 @@ static ge::graphStatus CausalConv1dTilingFunc(gert::TilingContext *context)
     }
 
     if (baseDimChoice.baseDim <= 0 || baseDimChoice.baseDimCnt <= 0 || baseDimChoice.gridSize <= 0) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "size", "invalid", "invalid dim tile size selection");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "dim",
+            "tiling computation failed");
         return ge::GRAPH_FAILED;
     }
 
@@ -92,7 +102,9 @@ static ge::graphStatus CausalConv1dTilingFunc(gert::TilingContext *context)
                         !fnHostPlan.tokenBlockChoice.enabled || fnHostPlan.tokenBlockChoice.tokenBlockSize <= 0 ||
                         fnHostPlan.tokenBlockChoice.tokenBlockCnt <= 0 || fnHostPlan.tokenBlockChoice.gridSize <= 0 ||
                         fnHostPlan.tokenCoreMapping.tokenCoreBudget <= 0 || fnHostPlan.tokenCoreMapping.blockDim <= 0) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "tiling", "invalid", "runMode=0 must resolve a valid unified token tiling plan");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "tiling",
+            "runMode=0 must resolve a valid unified token tiling plan");
         return ge::GRAPH_FAILED;
     }
 
@@ -132,7 +144,9 @@ static ge::graphStatus CausalConv1dTilingFunc(gert::TilingContext *context)
     if (isFn) {
         const int64_t mappedBlockDim = (effectiveGridSize < fnHostPlan.tokenCoreMapping.blockDim) ? effectiveGridSize : fnHostPlan.tokenCoreMapping.blockDim;
         if (mappedBlockDim <= 0) {
-        OP_LOGE_WITHOUT_REPORT(context->GetNodeName(), "%s: invalid mapped blockDim for runMode=0", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "coreNum",
+            "tiling computation failed");
         return ge::GRAPH_FAILED;
     }
         blockDim = static_cast<uint32_t>(mappedBlockDim);
@@ -161,17 +175,23 @@ static ge::graphStatus CausalConv1dTilingFunc(gert::TilingContext *context)
         const int64_t workspaceSize =
             ASCENDC_RESERVED_WORKSPACE_SIZE + syncWorkspaceSize + snapshotWorkspaceSize;
         if (SetWorkspaceSize(context, static_cast<size_t>(workspaceSize)) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "size", "invalid", "SetWorkspaceSize error");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "tiling",
+            "SetWorkspaceSize failed");
         return ge::GRAPH_FAILED;
     }
         if (context->SetScheduleMode(1) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(context->GetNodeName(), "%s: SetScheduleMode(1) error", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "tiling",
+            "SetScheduleMode(1) error");
         return ge::GRAPH_FAILED;
     }
         tiling->hasInitStateWorkspace = 1;
     } else {
         if (SetWorkspaceSize(context, 0) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "size", "invalid", "SetWorkspaceSize error");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "tiling",
+            "SetWorkspaceSize failed");
         return ge::GRAPH_FAILED;
     }
         tiling->hasInitStateWorkspace = 0;

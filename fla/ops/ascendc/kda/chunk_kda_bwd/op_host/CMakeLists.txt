@@ -1,4 +1,6 @@
-if("chunk_kda_bwd" IN_LIST OP_LIST)
+if("chunk_kda_bwd" IN_LIST OP_LIST AND
+   NOT "${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend960dt")
+    # These post kernels only serve the legacy fused L0, never the A6 V2 chain.
     foreach(INTERNAL_OP kda_gate_bwd_post kda_gate_bwd_post_varlen)
         if(NOT "${INTERNAL_OP}" IN_LIST OP_LIST)
             add_subdirectory(
@@ -9,7 +11,10 @@ if("chunk_kda_bwd" IN_LIST OP_LIST)
     endforeach()
 endif()
 
-if("${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend950")
+if("${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend950" OR
+   "${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend960dt")
+    # Keep the dependency cache for filtered kernel-source packaging as well as
+    # adding each dependency host/config to the build below.
     set(chunk_kda_bwd_depends
         "fla/ops/ascendc/kda/chunk_kda_bwd_prepare;fla/ops/ascendc/kda/chunk_kda_bwd_finalize;fla/ops/ascendc/kda/chunk_kda_bwd_recompute;fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h;fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu"
         CACHE STRING "Optimized KDA backward L0 dependencies" FORCE)
@@ -48,16 +53,18 @@ add_modules_sources(
     ACLNNTYPE aclnn_exclude
 )
 
-if(NOT "${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend950")
+if(NOT "${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend950" AND
+   NOT "${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend960dt")
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/op_api/aclnn_chunk_kda_bwd.cpp
         TARGET_DIRECTORY ${OPHOST_NAME}_opapi_obj PROPERTIES
         COMPILE_DEFINITIONS KDA_BWD_STAGES_ARCH22)
 endif()
 
-if("${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend950")
+if("${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend950" OR
+   "${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend960dt")
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/op_api/aclnn_chunk_kda_bwd_v2.cpp
         TARGET_DIRECTORY ${OPHOST_NAME}_opapi_obj PROPERTIES
-        COMPILE_DEFINITIONS KDA_BWD_OPTIMIZED_A5)
+        COMPILE_DEFINITIONS KDA_BWD_COMPOSED_V2)
 endif()
 
 add_ops_compile_options(

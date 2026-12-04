@@ -27,7 +27,9 @@ aclnnStatus CheckRequired(const aclTensor *tensor, DataType dtype, const char *n
         return ACLNN_ERR_PARAM_NULLPTR;
     }
     if (!IsContiguous(tensor)) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, name, "tensor must be contiguous");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "OP_NAME",
+            "tensor must be contiguous");;
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (tensor->GetDataType() != dtype) {
@@ -57,8 +59,96 @@ extern "C" aclnnStatus aclnnChunkKdaBwdFinalizeGetWorkspaceSize(
     const aclTensor *dALogOut, const aclTensor *dDtBiasOut,
     uint64_t *workspaceSize, aclOpExecutor **executor)
 {
-    if (workspaceSize == nullptr || executor == nullptr) {
-        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "workspaceSize,executor");
+    if (workspaceSize == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "workspaceSize");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (executor == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "executor");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (q == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "q");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (k == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "k");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (v == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "v");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (gk == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "gk");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (rawG == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "raw_g");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (aLog == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "a_log");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (dtBias == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "dt_bias");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (akk == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "akk");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (vNew == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "v_new");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (h == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "h");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (dh == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "dh");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (dvScan == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "dv_scan");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (dAqk == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "d_aqk");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (dqRaw == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "dq_raw");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (dqOut == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "dqOut");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (dkOut == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "dkOut");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (dvOut == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "dvOut");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (dBetaOut == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "dBetaOut");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (dGOut == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "dGOut");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (dALogOut == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "dALogOut");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (dDtBiasOut == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "dDtBiasOut");
         return ACLNN_ERR_PARAM_NULLPTR;
     }
     if (allowNegEigval && !useBetaSigmoidInKernel) {
@@ -71,7 +161,7 @@ extern "C" aclnnStatus aclnnChunkKdaBwdFinalizeGetWorkspaceSize(
     if (useBetaSigmoidInKernel) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
             OP_NAME, "useBetaSigmoidInKernel", "true",
-            "A5 finalize: useBetaSigmoidInKernel=true is reserved but not supported");
+            "A5/A6 finalize: useBetaSigmoidInKernel=true is reserved but not supported");
         return ACLNN_ERR_PARAM_INVALID;
     }
 #endif
@@ -216,8 +306,9 @@ extern "C" aclnnStatus aclnnChunkKdaBwdFinalizeGetWorkspaceSize(
 
     auto uniqueExecutor = CREATE_EXECUTOR();
     if (uniqueExecutor.get() == nullptr) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME,
-                           "%s: CREATE_EXECUTOR returned nullptr; propagate the resource first error.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "executor",
+            "executor is nullptr");
         return ACLNN_ERR_INNER_CREATE_EXECUTOR;
     }
     auto result = l0op::ChunkKdaBwdFinalize(
@@ -230,7 +321,9 @@ extern "C" aclnnStatus aclnnChunkKdaBwdFinalizeGetWorkspaceSize(
         uniqueExecutor.get());
     for (const aclTensor *tensor : result) {
         if (!(tensor != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: tensor != nullptr failed", __func__);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "ChunkKdaBwdFinalize",
+                "L0 interface execution failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -242,9 +335,12 @@ extern "C" aclnnStatus aclnnChunkKdaBwdFinalizeGetWorkspaceSize(
 extern "C" aclnnStatus aclnnChunkKdaBwdFinalize(
     void *workspace, uint64_t workspaceSize, aclOpExecutor *executor, aclrtStream stream)
 {
-    if (!(CommonOpExecutorRun(workspace, workspaceSize, executor, stream) == ACLNN_SUCCESS)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: " "ChunkKdaBwdFinalize launch failed", __func__);
-        return ACLNN_ERR_INNER;
+    const aclnnStatus runRet = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
+    if (runRet != ACLNN_SUCCESS) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "executor",
+            "executor execution failed");
+        return runRet;
     }
     return ACLNN_SUCCESS;
 }

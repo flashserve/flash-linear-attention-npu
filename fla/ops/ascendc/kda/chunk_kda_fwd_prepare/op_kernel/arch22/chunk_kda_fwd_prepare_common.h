@@ -75,7 +75,8 @@ __aicore__ inline uint64_t GmLane(uint32_t core,uint32_t slot,uint32_t lane) {
     return uint64_t(core)*GroupBytes+slot*SlotBytes+lane*LaneBytes;
 }
 template<class T> __aicore__ inline GlobalTensor<T> Gm(GM_ADDR p,uint64_t elements=0) {
-    GlobalTensor<T> g;g.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(p)+elements);return g;
+    GlobalTensor<T> g;g.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(p)+elements);
+    return g;
 }
 __aicore__ inline void VBarrier(){PipeBarrier<PIPE_V>();}
 __aicore__ inline void VToMte3(){SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);}

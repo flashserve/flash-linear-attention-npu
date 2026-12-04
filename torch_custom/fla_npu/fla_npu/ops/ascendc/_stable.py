@@ -1829,16 +1829,15 @@ def npu_solve_tri(x, *, cu_seqlens=None, chunk_indices=None, layout="bsnd"):
     The reference densifies `x` before the launch, so the same thing happens
     here: the kernel reads it as a contiguous block.
 
-    ``layout='tnd'`` is refused rather than forwarded.  Measured on 910B3 with
-    the OPP in this tree: the kernel kills the process for that spelling, with
-    and without cu_seqlens, so letting it through would turn an illegal input
-    into a crash on the stable path -- exactly the class of input the reference
-    rejects in Python.
+    ``layout`` is forwarded to the adapter as an enum code; ``bsnd``/``bnsd``
+    and the packed ``tnd`` spelling all reach the operator.  The 3D packed path
+    is part of the published contract and is covered by
+    ``torch_custom/fla_npu/test/test_npu_solve_tri_tnd.py``, which calls this
+    wrapper with ``layout="tnd"`` plus ``cu_seqlens``/``chunk_indices``.
 
-    ``ntd`` crashes the same way (re-measured: five of six shapes segfault, the
-    sixth is rejected 161001), and it is deliberately left unguarded to stay
-    behaviour-identical with the reference; refusing it is the operator owner's
-    call.  See the inventory's known limits for the measurement.
+    ``ntd`` is left unguarded to stay behaviour-identical with the reference:
+    the adapter passes it through and any rejection is the operator's, not this
+    wrapper's.
     """
 
     layout = str(layout)
@@ -1924,7 +1923,7 @@ def npu_chunk_gated_delta_rule_bwd_finalize(
         scale=None, chunk_size=64, use_qk_l2_norm_in_kernel=False,
         use_beta_sigmoid_in_kernel=False, use_gate_in_kernel=False,
         state_v_first=False, use_exp2=True):
-    """Dispatch A2/A3 explicitly and preserve the Ascend950 finalize path."""
+    """Dispatch A2/A3 explicitly; A5/A6 share the original finalize call."""
 
     import torch
 
@@ -1943,10 +1942,10 @@ def npu_chunk_gated_delta_rule_bwd_finalize(
             use_gate_in_kernel=use_gate_in_kernel,
             state_v_first=state_v_first, use_exp2=use_exp2,
         )
-    if not device_name.startswith("Ascend950"):
+    if not device_name.startswith(("Ascend950", "Ascend960")):
         raise RuntimeError(
             "npu_chunk_gated_delta_rule_bwd_finalize only supports Ascend "
-            f"950, got {device_name}.")
+            f"950 or 960, got {device_name}.")
     if use_gate_in_kernel:
         raise RuntimeError(
             "npu_chunk_gated_delta_rule_bwd_finalize: use_gate_in_kernel only "
@@ -2067,14 +2066,14 @@ def npu_chunk_kda_bwd(q, k, v, beta, gk, Aqk, Akk, w, qg, kg, v_new, h, d_o,
                       state_v_first=False, implementation="auto",
                       q_rstd=None, k_rstd=None, layout="BNSD", use_beta_sigmoid_in_kernel=False,
                       allow_neg_eigval=False, beta_eff=None):
-    """Return (dq, dk, dv, db, dg, dh0, dA, dbias), on A2/A3 and A5 V2.
+    """Return (dq, dk, dv, db, dg, dh0, dA, dbias), on A2/A3 and A5/A6 V2.
 
     layout controls q/k/v and dq/dk/dv (BNSD/BSND/NTD/TND).
     With q_rstd/k_rstd, q/k are saved head-major normalized tensors.
     do/raw_g/beta and dg/db are always token-major. With fused sigmoid,
     beta is original logits and beta_eff is required FP32 head-major cache.
     Without fused sigmoid beta is effective beta and beta_eff must be None.
-    A5 V2 reserves fused sigmoid: beta_eff=None and both sigmoid flags False.
+    A5/A6 V2 reserve fused sigmoid: beta_eff=None and both sigmoid flags False.
     All saved Token caches are head-major. 4D varlen calls require B=1.
     dg/db follow raw_g/beta dtypes; A_log/dt_bias and dA/dbias are FP32.
     """

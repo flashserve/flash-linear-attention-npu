@@ -102,3 +102,18 @@ A2/A3 总接口按原始 beta dtype 分配 db，通过现有 model_layout 调用
 新增组合只供融合 sigmoid 的总接口路径使用。
 
 GVA candidate details: [GVA_IMPLEMENTATION_NOTES.md](GVA_IMPLEMENTATION_NOTES.md). Contract: api.md; development evidence: validation.md.
+
+## A5 块内梯度精度
+
+Stage5 将严格下三角的 `dAqk`、`dAkk` 和重定标后的 Q/K 操作数直接排成 FP32 NZ，供 Stage6/8 的 IEEE FP32 Cube 乘法使用。原有 UB 和 L1 分区可容纳同样大小的 FP32 数据。矩阵保留 $2^{16}$ 缩放，Stage7/9 在恢复 band 指数因子后再撤销缩放，以保留饱和门控下的小值。
+
+每个 32 行 band 只搬运和计算因果三角形覆盖的 K 范围，尾部向上对齐至 8 个 FP32 元素。转置乘法拼接右侧的两项；拼接结果占用两个 L0B 槽时，Cube 等待两个槽的读取完成信号，乘法结束后归还。
+
+Stage11 使用 `t = exp(-abs(x))`、`sigmoid'(x) = t / (1 + t)^2` 求门控导数，避免正饱和区计算 `1 - sigmoid(x)` 时丢失有效位。
+
+A6（DAV_9201）沿用 A5 的公式、Stage 依赖和 CG=2 任务粒度，核组改为 1 AIC : 1 AIV，
+由单个 AIV 依次处理两个 head。UB 主区为 368 KiB，由 144 KiB 阶段临时区和两个
+112 KiB head 常驻区组成；保留 A5 的双 head L1 布局，并调整跨核握手及临时区复用。
+A6 在 arch92 中独立维护 kernel 和 VF，保留 A5 的 FP32 块内梯度及稳定 gate 导数修复，
+适配 A6 的向量访存宽度与循环边界；A5 的 arch35 实现保持不变。Host 复用现有 tiling
+结构与 key 1–4，A6 入口使用 MIX_AIC_1_1。
