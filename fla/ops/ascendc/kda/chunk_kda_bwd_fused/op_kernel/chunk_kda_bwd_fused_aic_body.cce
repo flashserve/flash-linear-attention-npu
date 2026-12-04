@@ -1193,28 +1193,43 @@ __aicore__ inline void KdaFixBands(
     AscendC::Fixpipe<OutT, float, ::CFG_ROW_MAJOR_UB>(ub[0], l0C[0], params);
 }
 
-// Emit one 16-row NZ band per AIV. Each destination 16x16 panel contains
-// 256 elements, so adjacent N panels are band * 16 elements apart.
+// FP32 NZ output uses one M-split dual-target Fixpipe. BF16 keeps two band stores.
+// Each destination 16x16 panel contains 256 elements, so adjacent N panels are
+// band * 16 elements apart.
 template <typename DirectCopy, typename OutT>
 __aicore__ inline void KdaFixBandsNZ(
     AscendC::LocalTensor<float> l0C, AscendC::LocalTensor<OutT> ub,
     uint32_t m, uint32_t n)
 {
-    const uint32_t band = m / 2;
-    for (uint32_t aiv = 0; aiv < 2; ++aiv) {
+    if constexpr (std::is_same_v<OutT, float>) {
         AscendC::FixpipeParamsC310<AscendC::CO2Layout::NZ> params;
         params.nSize = n;
-        params.mSize = band;
+        params.mSize = m;
         params.srcStride = m;
-        params.dstStride = band * 16;
-        params.quantPre = Catlass::Gemm::Tile::CopyL0CToDstQuantMode<
-            KdaArch, float, OutT, Catlass::Gemm::Tile::ScaleGranularity::NO_QUANT>::VALUE;
+        params.dstStride = (m / 2) * 16;
+        params.quantPre = QuantMode_t::NoQuant;
         params.reluEn = false;
         params.unitFlag = 0;
-        params.dualDstCtl = 0;
-        params.subBlockId = static_cast<uint8_t>(aiv);
-        AscendC::Fixpipe<OutT, float, KDA_CFG_NZ_UB>(
-            ub[0], l0C[aiv * band * 16], params);
+        params.dualDstCtl = 1;
+        params.subBlockId = 0;
+        AscendC::Fixpipe<OutT, float, KDA_CFG_NZ_UB>(ub[0], l0C[0], params);
+    } else {
+        const uint32_t band = m / 2;
+        for (uint32_t aiv = 0; aiv < 2; ++aiv) {
+            AscendC::FixpipeParamsC310<AscendC::CO2Layout::NZ> params;
+            params.nSize = n;
+            params.mSize = band;
+            params.srcStride = m;
+            params.dstStride = band * 16;
+            params.quantPre = Catlass::Gemm::Tile::CopyL0CToDstQuantMode<
+                KdaArch, float, OutT, Catlass::Gemm::Tile::ScaleGranularity::NO_QUANT>::VALUE;
+            params.reluEn = false;
+            params.unitFlag = 0;
+            params.dualDstCtl = 0;
+            params.subBlockId = static_cast<uint8_t>(aiv);
+            AscendC::Fixpipe<OutT, float, KDA_CFG_NZ_UB>(
+                ub[0], l0C[aiv * band * 16], params);
+        }
     }
 }
 
