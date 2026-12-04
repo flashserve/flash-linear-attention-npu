@@ -1815,8 +1815,7 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
     # tied to the original dimension.
     logical_dim = int(k.shape[-1]) if getattr(k, "ndim", 0) == 4 else 0
     aligned_dim = {60: 64, 100: 128}.get(logical_dim)
-    storage_q, storage_k, storage_v = q, k, v
-    storage_state = initial_state
+    original_q, original_k = q, k
     if (
         aligned_dim is not None and chunk_size == 64 and q.shape == k.shape
         and v.ndim == 4 and v.shape[-1] == logical_dim and q.device.type == "npu"
@@ -1828,13 +1827,13 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
         device_name = str(torch.npu.get_device_name(q.device))
         if device_name.startswith(("Ascend910B", "Ascend910C", "Ascend910_93")):
             pad = aligned_dim - logical_dim
-            storage_q, storage_k, storage_v = (
+            q, k, v = (
                 torch.nn.functional.pad(x, (0, pad)) for x in (q, k, v)
             )
             if initial_state is not None:
-                storage_state = torch.nn.functional.pad(initial_state, (0, pad, 0, pad))
+                initial_state = torch.nn.functional.pad(initial_state, (0, pad, 0, pad))
     outputs = _op("npu_chunk_gated_delta_rule_fwd")(
-        storage_q, storage_k, storage_v, g, beta, storage_state,
+        q, k, v, g, beta, initial_state,
         _host_ints(cu_seqlens), _host_ints(chunk_indices),
         _char_code("npu_chunk_gated_delta_rule_fwd", "layout", layout),
         float(scale), chunk_size, bool(use_exp2),
@@ -1844,14 +1843,14 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
         bool(return_intermediate_states), bool(state_v_first),
         _current_stream_ptr(),
     )
-    if storage_q is q:
+    if q is original_q:
         return outputs
     o, ht, g_cumsum, a, beta_eff, h, q_hat, k_hat, q_rstd, k_rstd = outputs
     o = o[..., :logical_dim].contiguous()
     if ht is not None:
         ht = ht[..., :logical_dim, :logical_dim].contiguous()
     return (o, ht, g_cumsum, a, beta_eff, h,
-            q if q_hat is not None else None, k if k_hat is not None else None, q_rstd, k_rstd)
+            original_q if q_hat is not None else None, original_k if k_hat is not None else None, q_rstd, k_rstd)
 
 
 
