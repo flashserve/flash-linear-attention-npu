@@ -164,7 +164,6 @@ public:
                     LayoutTagK tagK = LayoutTagK::MakeLayout<DT>(chunkSize_,
                         (tiling_->layout == GDN::DhuLayout::BSND) ? HK_ * K_ : K_);
                     LayoutTagState tagState = LayoutTagState::MakeLayout<DT>(K_, V_DIM);
-                    LayoutTagDvState tagDvState = LayoutTagDvState::MakeLayout<DT>(chunkSize_, V_DIM);
                     // qg is produced into the contiguous internal workspace by VEC.
                     LayoutTagQGT tagQGT = LayoutTagQGT::MakeLayout<DT>(K_, chunkSize_);
                     LayoutTagDO tagDO = LayoutTagDO::MakeLayout<DT>(chunkSize_, V_DIM);
@@ -172,14 +171,12 @@ public:
 
                     auto layoutK = tla::MakeLayoutFromTag(tagK);
                     auto layoutState = tla::MakeLayoutFromTag(tagState);
-                    auto layoutDvState = tla::MakeLayoutFromTag(tagDvState);
                     auto layoutQGT = tla::MakeLayoutFromTag(tagQGT);
                     auto layoutDO = tla::MakeLayoutFromTag(tagDO);
                     auto layoutTermQ = tla::MakeLayoutFromTag(tagTermQ);
 
                     AscendC::GlobalTensor<DT> gmK;
                     AscendC::GlobalTensor<DT> gmState;
-                    AscendC::GlobalTensor<DT> gmDvState;
                     AscendC::GlobalTensor<DT> gmQGT;
                     AscendC::GlobalTensor<DT> gmDO;
                     AscendC::GlobalTensor<DT> gmTermQ;
@@ -191,8 +188,6 @@ public:
                         gmK.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
                     }
                     gmState.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(dh_) + dhBase);
-                    gmDvState.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(workspace_) + slotBase +
-                                              dvStateWorkspaceOffset_);
                     gmQGT.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(workspace_) + slotBase + qgWorkspaceOffset_);
                     gmDO.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(dO_) + dOBase);
                     // dO 同为一次性流式读，禁 L2（见 gmK 注释；变长不启用）
@@ -258,15 +253,10 @@ public:
                     }
 
                     auto tensorState = tla::MakeTensor(gmState, layoutState, Catlass::Arch::PositionGM{});
-                    auto tensorDvState = tla::MakeTensor(gmDvState, layoutDvState, Catlass::Arch::PositionGM{});
                     auto blockState = tla::GetTile(
                         tensorState, tla::MakeCoord(0, 0),
                         tla::MakeShape(static_cast<uint32_t>(K_), static_cast<uint32_t>(V_DIM)));
-                    auto blockDvState = tla::GetTile(
-                        tensorDvState, tla::MakeCoord(0, 0),
-                        tla::MakeShape(static_cast<uint32_t>(chunkInfo.chunkLen), static_cast<uint32_t>(V_DIM)));
                     CopyGmToL1B_DvState<decltype(blockState)> copyGmToL1B_State;
-                    CopyL0CToGm_DvState<decltype(blockDvState)> copyL0CToGm_DvState;
                     CopyL1ToL0A_DvState copyL1ToL0A_DvState;
                     CopyL1ToL0B_DvState copyL1ToL0B_DvState;
                     TileMmadDvState tileMmadDvState;
@@ -286,12 +276,36 @@ public:
                     // （同 pipe 按序）。set 次数仍为每 head 恰一次，FIFO 配对不变。
                     // 浅链禁用 early-notify，set 恢复到 GEMM1 后的原位置。
                     earlyNotifyStage_ = syncSplit;
-                    RunResidentMmad<LayoutTagL0A_DvState, LayoutTagL0B_DvState>(
-                        copyL1ToL0A_DvState, copyL1ToL0B_DvState, tileMmadDvState, copyL0CToGm_DvState,
-                        tensorL1K, tensorL1State, blockDvState, l0A, l0B, l0C,
-                        needLoadKResident, releaseKAfterUse, kResidentEvent, true, true, stateScratchEvent,
-                        static_cast<uint32_t>(chunkInfo.chunkLen), static_cast<uint32_t>(V_DIM),
-                        static_cast<uint32_t>(K_));
+                    auto *dvState = reinterpret_cast<__gm__ DT *>(workspace_) + slotBase + dvStateWorkspaceOffset_;
+                    const auto runDvState = [&](auto outputType) __aicore__ {
+                        using Output = decltype(outputType);
+                        using TileCopy = Catlass::Gemm::Tile::PackedTileCopyTla<
+                            ArchTag, DT, LayoutTagK, DT, LayoutTagState, Output, LayoutTagDvState>;
+                        AscendC::GlobalTensor<Output> gmDvState;
+                        gmDvState.SetGlobalBuffer(reinterpret_cast<__gm__ Output *>(dvState));
+                        auto layoutDvState = tla::MakeLayoutFromTag(
+                            LayoutTagDvState::MakeLayout<Output>(chunkSize_, V_DIM));
+                        auto tensorDvState = tla::MakeTensor(gmDvState, layoutDvState, Catlass::Arch::PositionGM{});
+                        auto blockDvState = tla::GetTile(
+                            tensorDvState, tla::MakeCoord(0, 0),
+                            tla::MakeShape(static_cast<uint32_t>(chunkInfo.chunkLen), static_cast<uint32_t>(V_DIM)));
+                        typename TileCopy::template CopyL0CToGm<decltype(blockDvState)> copyL0CToGm_DvState;
+                        RunResidentMmad<LayoutTagL0A_DvState, LayoutTagL0B_DvState>(
+                            copyL1ToL0A_DvState, copyL1ToL0B_DvState, tileMmadDvState, copyL0CToGm_DvState,
+                            tensorL1K, tensorL1State, blockDvState, l0A, l0B, l0C,
+                            needLoadKResident, releaseKAfterUse, kResidentEvent, true, true, stateScratchEvent,
+                            static_cast<uint32_t>(chunkInfo.chunkLen), static_cast<uint32_t>(V_DIM),
+                            static_cast<uint32_t>(K_));
+                    };
+                    if constexpr (std::is_same<DT, bfloat16_t>::value) {
+                        if (!tiling_->hasGk && chunkSize_ == 64) {
+                            runDvState(float{});
+                        } else {
+                            runDvState(DT{});
+                        }
+                    } else {
+                        runDvState(DT{});
+                    }
                     earlyNotifyStage_ = false;
                     if (releaseKAfterUse) {
                         cachedKResidentValid_ = false;
@@ -473,8 +487,6 @@ private:
     using CopyGmToL1A_DvState = typename TileCopyDvState::template CopyGmToL1A<Tensor>;
     template <typename Tensor>
     using CopyGmToL1B_DvState = typename TileCopyDvState::template CopyGmToL1B<Tensor>;
-    template <typename Tensor>
-    using CopyL0CToGm_DvState = typename TileCopyDvState::template CopyL0CToGm<Tensor>;
     template <typename Tensor>
     using CopyGmToL1A_TermQ = typename TileCopyTermQ::template CopyGmToL1A<Tensor>;
     template <typename Tensor>
