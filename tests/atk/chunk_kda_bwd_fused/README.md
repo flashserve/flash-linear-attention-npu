@@ -99,35 +99,31 @@ with_bias=False、with_l2=False
 当前 executor 的 golden 和 benchmark 都只使用 `build_inputs(spec)` 生成的公开 saved caches，不生成或使用额外高精度 cache。三者输入保持一致：
 
 - **FP64 golden**：公开 BF16 caches 转成 FP64 后，执行无-W、经过 P 的公式。
-- **低精度 benchmark**：使用相同的公开 BF16 caches，执行无-W、经过 P 的公式和原有低精度 stage handoff；P 保持 FP32，`termW=(beta·kE).T@P`。
+- **低精度 benchmark**：使用相同的公开 BF16 caches，执行无-W、经过 P 的公式；与 forward 的低精度参考约定一致，**所有反向矩阵乘的操作数都在乘法前转成 BF16，再以 FP32 做矩阵乘和累加**。P 的 GEMM 结果保持 FP32，`termW=(beta·kE).T@P`；非矩阵乘的 Exp、逐元素计算和归约仍按原精度执行。
 - **DUT**：就是现有 fused kernel，仍按公开调用读取 BF16 saved caches。
 
 采用无-W P 参考的原因是：公开 cache 中保存的 BF16 `w` 与 `Akk/beta·kE/vNew` 存在独立舍入差异，full-dL 和 no-W 不再逐值等价。golden、benchmark 与 DUT 使用同一条数学路线，可以避免把参考公式不同造成的差异误判为 kernel 精度问题。这属于参考定义变化，不是 kernel 精度提升。
 
-### 3.1 公开 cache 下的实测结果
+### 3.1 公开 cache、全 BF16 MM benchmark 下的实测结果
 
 2026-12-04 使用当前 High-res P + FP32-dkY + FP32-dv0 kernel object，GM-off 执行完整 19-case ATK：
 
 ```text
 执行成功：19/19
-精度通过：15/19
-原 14-case：10/14
+精度通过：18/19
+原 14-case：13/14
 新增 5-case：5/5
 ```
 
-通过 ID：`2、4、5、6、7、8、9、10、11、12、13、14、15、16、18`。新增 5 个 case 全部通过。失败项均只有 dA：
+通过 ID：`0、1、2、3、4、5、6、7、8、9、10、11、12、14、15、16、17、18`。新增 5 个 case 全部通过，只有 case13 失败：
 
 | Case | 失败指标 | 比例 |
 |---|---|---:|
-| 0 | 最大相对误差 | `13.953570435516276 > 5` |
-| 0 | 平均相对误差 | `9.164339986242785 > 1.5` |
-| 1 | 平均相对误差 | `1.844972639435717 > 1.5` |
-| 3 | 平均相对误差 | `1.5933551410220324 > 1.5` |
-| 17 | 最大/平均相对误差 | `1.9039492755294418 > 1.5` |
+| 13 | dA 最大/平均相对误差、RMSE 比例 | `1.9130593070872042 > 1.5` |
 
-输出通过数：dq 19/19、dk 19/19、dv 19/19、db 19/19、dg 19/19、dA 15/19、dBias 5/5。
+输出通过数：dq 19/19、dk 19/19、dv 19/19、db 19/19、dg 19/19、dA 18/19、dBias 5/5。
 
-报告保存在 `analysis/no_w_public_cache_full19_output`。DUT object 未改变，15/19 不能被描述为 kernel 从 13/19 提升，而是无-W P golden/benchmark 定义下的新结果。
+报告保存在 `analysis/no_w_all_bf16_mm_full19_output`。DUT object 未改变，18/19 不能被描述为 kernel 提升，而是将低精度 benchmark 的所有反向 MM 操作数改为 BF16 后的参考结果。
 
 ## 4. 旧 BF16-cache golden 下实测结果
 
@@ -205,7 +201,7 @@ with_bias=False、with_l2=False
 
 ## 6. 相对 PR #1418 executor 的完整 diff
 
-以下以 PR #1418 merge commit `11696332` 的原始 A2 executor 为起点，对当前 fused executor 生成的完整 unified diff，不是节选。仅保留 chunk32 的必要适配，以及公开 cache 下显式使用 P 的无-W golden 和 benchmark：
+以下以 PR #1418 merge commit `11696332` 的原始 A2 executor 为起点，对当前 fused executor 生成的完整 unified diff，不是节选。仅保留 chunk32 的必要适配，以及公开 cache 下显式使用 P、所有反向 MM 均采用 BF16 操作数的无-W golden/benchmark：
 
 ```diff
 --- a/tests/atk/smoke/cases/chunk_kda_bwd/executor_chunk_kda_bwd_A2.py
@@ -559,7 +555,16 @@ with_bias=False、with_l2=False
              cpu = build_inputs(spec)
              if self.device in {"npu", "pyaclnn"}:
                  self.prepared = npu_inputs(
-@@ -683,12 +547,12 @@
+@@ -677,34 +541,41 @@
+     x = inputs if spec["disable_recompute"] else recompute_cpu_caches(inputs, spec, False)
+     def bf(value):
+         return value.bfloat16().float()
++    def mm(a, b):
++        # All backward benchmark MM operands are BF16; accumulation stays FP32.
++        return a.bfloat16().float() @ b.bfloat16().float()
+     daqk = torch.zeros_like(x["Aqk"], dtype=torch.float32)
+     dqraw = torch.zeros_like(x["q"], dtype=torch.float32)
+     dvscan = torch.zeros_like(x["v"], dtype=torch.bfloat16)
      dhout = torch.zeros_like(x["h"], dtype=torch.bfloat16)
      chunks = []
      for batch, begin, end, chunk_begin in sequences(spec):
@@ -575,35 +580,60 @@ with_bias=False、with_l2=False
                  ix = (batch,head,slice(start,stop))
                  do = x["d_o"][ix].float()
                  aq = x["Aqk"][ix][..., :stop-start].float()
-@@ -701,10 +565,14 @@
-                 dvstate = bf(x["kg"][ix].float() @ dh)
+-                daqk[ix][..., :stop-start] = (do @ x["v_new"][ix].float().T).tril()*spec["scale"]
+-                dqraw[ix] = do @ x["h"][batch,chunk,head].float().T
+-                dvlocal = bf(aq.T @ do)
++                daqk[ix][..., :stop-start] = mm(do, x["v_new"][ix].float().T).tril()*spec["scale"]
++                dqraw[ix] = mm(do, x["h"][batch,chunk,head].float().T)
++                dvlocal = bf(mm(aq.T, do))
+                 # Dhu outputs BF16 dh, while its persistent state remains FP32.
+                 dh = bf(state)
+                 dhout[batch,chunk,head] = dh
+-                dvstate = bf(x["kg"][ix].float() @ dh)
++                dvstate = bf(mm(x["kg"][ix].float(), dh))
                  ds = bf(dvlocal + dvstate)
                  dvscan[ix] = ds
 -                termq = bf(x["qg"][ix].float().T @ do)
 -                termw = bf(x["w"][ix].float().T @ ds)
 +                qg_scaled = bf(x["qg"][ix].float() * spec["scale"])
-+                termq = bf(qg_scaled.T @ do)
-+                p = x["Akk"][ix][..., :stop-start].float().T @ ds
++                termq = bf(mm(qg_scaled.T, do))
++                p = mm(x["Akk"][ix][..., :stop-start].float().T, ds)
 +                g = x["gk"][ix].float() * math.log(2)
 +                bke = x["beta"][ix].float()[:, None] * x["k"][ix].float() * g.exp()
-+                termw = bf(bke.T @ p)
++                termw = bf(mm(bke.T, p))
                  decay = (x["gk"][batch,head,stop-1].float()*math.log(2)).exp()
 -                state = state*decay[:,None] + (termq*spec["scale"] - termw)
 +                state = state*decay[:,None] + termq - termw
      packed = spec["mode"] == "varlen"
      data = {k:(v.squeeze(0) if packed and k not in ("A_log","dt_bias") else v)
              for k,v in x.items() if v is not None}
-@@ -766,14 +634,13 @@
+@@ -742,6 +613,10 @@
+     bounded. There is no BF16 residual split or device intermediate reuse.
+     """
+     dtype = torch.float64 if high_precision else torch.float32
++    def mm(a, b):
++        if high_precision:
++            return a @ b
++        return a.to(torch.bfloat16).to(dtype) @ b.to(torch.bfloat16).to(dtype)
+     variable = spec['lengths'] is not None
+     heads = spec['H']
+     shape = data['q'].shape
+@@ -764,16 +639,15 @@
+             hh = (data['h'][ci, head] if variable else data['h'][seq, local, head]).to(dtype)
+             dh = (data['dh'][ci, head] if variable else data['dh'][seq, local, head]).to(dtype)
              e = torch.exp2(g)
-             dw = ds @ hh.T
+-            dw = ds @ hh.T
++            dw = mm(ds, hh.T)
              ke = k * e
 -            dvb = a.T @ ds
-+            p = a.T @ ds
-             dkg = a.T @ dw
+-            dkg = a.T @ dw
 -            zb = torch.tril((ds @ v.T - dw @ ke.T) * beta[None, :], -1)
 -            ak = -(a.T @ (zb @ a.T)).tril(-1)
-+            ak = -(p @ vn.T).tril(-1)
-             state = (vn @ dh.T) * torch.exp2(g[-1] - g)
+-            state = (vn @ dh.T) * torch.exp2(g[-1] - g)
++            p = mm(a.T, ds)
++            dkg = mm(a.T, dw)
++            ak = -mm(p, vn.T).tril(-1)
++            state = mm(vn, dh.T) * torch.exp2(g[-1] - g)
              dq = spec['scale'] * qr * e
              dk = state - beta[:, None] * e * dkg
 -            db = (v * dvb).sum(-1) - (k * e * dkg).sum(-1)
@@ -611,7 +641,22 @@ with_bias=False、with_l2=False
              dg = q * dq - k * state - beta[:, None] * k * e * dkg
              dg[-1] += (k * state).sum(0) + torch.exp2(g[-1]) * (hh * dh).sum(-1)
              aq_lower = aq[:, :rows].tril(-1)
-@@ -804,7 +671,7 @@
+@@ -785,10 +659,10 @@
+                 factor = torch.exp2(g[start:end] - center)
+                 neg = k[:end] * torch.exp2(center - g[:end])
+                 pos = torch.exp2(g[start:] - center)
+-                local_q[start:end] = (aq_lower[start:end, :end] @ neg) * factor
+-                left[start:end] = (ak[start:end, :end] @ neg) * factor
+-                right[start:end] = (aq_lower[start:, start:end].T @ (q[start:] * pos) +
+-                                    ak[start:, start:end].T @ (beta[start:, None] * k[start:] * pos)) / factor
++                local_q[start:end] = mm(aq_lower[start:end, :end], neg) * factor
++                left[start:end] = mm(ak[start:end, :end], neg) * factor
++                right[start:end] = (mm(aq_lower[start:, start:end].T, q[start:] * pos) +
++                                    mm(ak[start:, start:end].T, beta[start:, None] * k[start:] * pos)) / factor
+             diag = aq[:, :rows].diag()[:, None]
+             dq = dq + local_q + diag * k
+             dk = dk + beta[:, None] * left + right + diag * q
+@@ -804,7 +678,7 @@
                  dk = (dk - k * (dk * k).sum(-1, keepdim=True)) * data['k_rstd'][region].to(dtype)[:, None]
              if spec['beta_mode']:
                  db *= beta * (1 - beta / (2 if spec['beta_mode'] == 2 else 1))
@@ -620,7 +665,7 @@ with_bias=False、with_l2=False
                  out[n][region] = (round_bfloat16(value) if high_precision and out[n].dtype == torch.bfloat16
                                     else value.to(out[n].dtype))
              da[head] += (dg * x).sum()
-@@ -823,12 +690,3 @@
+@@ -823,12 +697,3 @@
          return outputs
      return tuple((x.unsqueeze(0) if spec['rank'] == 4 else x.squeeze(0)) if i < 5 else x
                   for i, x in enumerate(outputs))

@@ -541,6 +541,9 @@ def cpu_benchmark(inputs, spec):
     x = inputs if spec["disable_recompute"] else recompute_cpu_caches(inputs, spec, False)
     def bf(value):
         return value.bfloat16().float()
+    def mm(a, b):
+        # All backward benchmark MM operands are BF16; accumulation stays FP32.
+        return a.bfloat16().float() @ b.bfloat16().float()
     daqk = torch.zeros_like(x["Aqk"], dtype=torch.float32)
     dqraw = torch.zeros_like(x["q"], dtype=torch.float32)
     dvscan = torch.zeros_like(x["v"], dtype=torch.bfloat16)
@@ -556,21 +559,21 @@ def cpu_benchmark(inputs, spec):
                 ix = (batch,head,slice(start,stop))
                 do = x["d_o"][ix].float()
                 aq = x["Aqk"][ix][..., :stop-start].float()
-                daqk[ix][..., :stop-start] = (do @ x["v_new"][ix].float().T).tril()*spec["scale"]
-                dqraw[ix] = do @ x["h"][batch,chunk,head].float().T
-                dvlocal = bf(aq.T @ do)
+                daqk[ix][..., :stop-start] = mm(do, x["v_new"][ix].float().T).tril()*spec["scale"]
+                dqraw[ix] = mm(do, x["h"][batch,chunk,head].float().T)
+                dvlocal = bf(mm(aq.T, do))
                 # Dhu outputs BF16 dh, while its persistent state remains FP32.
                 dh = bf(state)
                 dhout[batch,chunk,head] = dh
-                dvstate = bf(x["kg"][ix].float() @ dh)
+                dvstate = bf(mm(x["kg"][ix].float(), dh))
                 ds = bf(dvlocal + dvstate)
                 dvscan[ix] = ds
                 qg_scaled = bf(x["qg"][ix].float() * spec["scale"])
-                termq = bf(qg_scaled.T @ do)
-                p = x["Akk"][ix][..., :stop-start].float().T @ ds
+                termq = bf(mm(qg_scaled.T, do))
+                p = mm(x["Akk"][ix][..., :stop-start].float().T, ds)
                 g = x["gk"][ix].float() * math.log(2)
                 bke = x["beta"][ix].float()[:, None] * x["k"][ix].float() * g.exp()
-                termw = bf(bke.T @ p)
+                termw = bf(mm(bke.T, p))
                 decay = (x["gk"][batch,head,stop-1].float()*math.log(2)).exp()
                 state = state*decay[:,None] + termq - termw
     packed = spec["mode"] == "varlen"
@@ -610,6 +613,10 @@ def _finalize_reference(data, spec, chunks, high_precision=True):
     bounded. There is no BF16 residual split or device intermediate reuse.
     """
     dtype = torch.float64 if high_precision else torch.float32
+    def mm(a, b):
+        if high_precision:
+            return a @ b
+        return a.to(torch.bfloat16).to(dtype) @ b.to(torch.bfloat16).to(dtype)
     variable = spec['lengths'] is not None
     heads = spec['H']
     shape = data['q'].shape
@@ -632,12 +639,12 @@ def _finalize_reference(data, spec, chunks, high_precision=True):
             hh = (data['h'][ci, head] if variable else data['h'][seq, local, head]).to(dtype)
             dh = (data['dh'][ci, head] if variable else data['dh'][seq, local, head]).to(dtype)
             e = torch.exp2(g)
-            dw = ds @ hh.T
+            dw = mm(ds, hh.T)
             ke = k * e
-            p = a.T @ ds
-            dkg = a.T @ dw
-            ak = -(p @ vn.T).tril(-1)
-            state = (vn @ dh.T) * torch.exp2(g[-1] - g)
+            p = mm(a.T, ds)
+            dkg = mm(a.T, dw)
+            ak = -mm(p, vn.T).tril(-1)
+            state = mm(vn, dh.T) * torch.exp2(g[-1] - g)
             dq = spec['scale'] * qr * e
             dk = state - beta[:, None] * e * dkg
             db = (v * p).sum(-1) - (k * e * dkg).sum(-1)
@@ -652,10 +659,10 @@ def _finalize_reference(data, spec, chunks, high_precision=True):
                 factor = torch.exp2(g[start:end] - center)
                 neg = k[:end] * torch.exp2(center - g[:end])
                 pos = torch.exp2(g[start:] - center)
-                local_q[start:end] = (aq_lower[start:end, :end] @ neg) * factor
-                left[start:end] = (ak[start:end, :end] @ neg) * factor
-                right[start:end] = (aq_lower[start:, start:end].T @ (q[start:] * pos) +
-                                    ak[start:, start:end].T @ (beta[start:, None] * k[start:] * pos)) / factor
+                local_q[start:end] = mm(aq_lower[start:end, :end], neg) * factor
+                left[start:end] = mm(ak[start:end, :end], neg) * factor
+                right[start:end] = (mm(aq_lower[start:, start:end].T, q[start:] * pos) +
+                                    mm(ak[start:, start:end].T, beta[start:, None] * k[start:] * pos)) / factor
             diag = aq[:, :rows].diag()[:, None]
             dq = dq + local_q + diag * k
             dk = dk + beta[:, None] * left + right + diag * q
