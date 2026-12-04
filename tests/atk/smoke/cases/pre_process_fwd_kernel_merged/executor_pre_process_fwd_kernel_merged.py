@@ -30,7 +30,8 @@ root_mean_squared_ratio=1.5`），判据为
 （DUT / 同精度 benchmark / 高精度 golden）。
 **同精度对照必须复刻内核的模型 dtype 舍入**（交付仓同族算子的口径）：默认
 `PPFM_ATK_CHAIN=kernel`，对照按内核实现算 m 链（`T2 = leftᵀ @ bf16(W_c @ bf16(m))`）；
-置 `PPFM_ATK_CHAIN=contract` 则改用上游 `input_precision="ieee"` 契约（m 链全程 FP32）。
+冒烟组通过 `reference_chain` 固定模式；独立运行时可设 `PPFM_ATK_CHAIN=contract`
+使用上游 `input_precision="ieee"` 契约（m 链全程 FP32）。
 后者会把"bf16 实现 vs ieee 契约"的固定倍数当成误差报出来（`gk` 档 11 个逻辑用例全灭），
 只用于量化"m 链未达 ieee"这一事实，不作为验收判据。
 `scripts/pre_process_fwd_kernel_merged_cpu.py` 的模块文档写明：kernel 的 h/m 累加器是 FP32，
@@ -45,6 +46,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import json
 import os
 import sys
 from pathlib import Path
@@ -303,8 +305,10 @@ def _reference_hm(inputs: dict[str, Any], *, high_precision: bool) -> torch.Tens
     # 契约版（同精度对照）与高精度真值：只有 accum_dtype 与三个舍入开关不同。
     # 同精度对照默认**复刻内核**的 m 链（`T2 = leftᵀ @ bf16(W_c @ bf16(m))`）——双标杆口径
     # 要求"对照复刻算子的模型 dtype 链上舍入"，否则比值退化成"bf16 实现 vs ieee 契约"的
-    # 固定倍数。要复现"对上游 ieee 契约"的对照，设 `PPFM_ATK_CHAIN=contract`。
-    mirror_chain = os.environ.get(_CHAIN_ENV, "kernel").strip().lower() != "contract"
+    # 冒烟套件记录所用模式。独立运行时可通过 PPFM_ATK_CHAIN 选择契约版。
+    suite = json.loads(os.environ.get("FLA_ATK_SUITE", "{}"))
+    chain = suite.get("reference_chain", "kernel") if suite else os.environ.get(_CHAIN_ENV, "kernel")
+    mirror_chain = chain.strip().lower() != "contract"
     if high_precision:
         accum_dtype = torch.float64
         round_h = round_vnew = round_affine = False

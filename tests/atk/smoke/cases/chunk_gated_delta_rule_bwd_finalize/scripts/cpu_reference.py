@@ -1,6 +1,13 @@
 """CPU reference from FLAN 05b530df (tests/atk/chunk_gated_delta_rule_bwd_finalize/scripts/chunk_gated_delta_rule_bwd_finalize_cpu.py)."""
 
 
+def saved_l2norm_input(x, enabled):
+    """Return the forward output (in the input dtype) and its saved FP32 rstd."""
+    if not enabled:
+        return x, None
+    x_fp32 = x.float()
+    rstd = (x_fp32.square().sum(dim=-1) + 1e-6).rsqrt()
+    return (x_fp32 * rstd.unsqueeze(-1)).to(x.dtype), rstd
 
 
 def chunk_gated_delta_rule_bwd_finalize_golden(

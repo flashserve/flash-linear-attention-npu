@@ -563,7 +563,7 @@ if GENERATOR_REGISTRY is not None:
             return case_config
 
 
-def _smoke_case(case_id, source_id, hk, hv, gate, gate_dtype, boundaries, standard):
+def _smoke_case(case_id, source_id, hk, hv, gate, gate_dtype, boundaries, standard, soc):
     from smoke_manifest import atk_case, atk_input
 
     seed = 20261123 + source_id
@@ -571,7 +571,7 @@ def _smoke_case(case_id, source_id, hk, hv, gate, gate_dtype, boundaries, standa
                 case_id=source_id, chunk_size=64, cu_seqlens=list(boundaries),
                 dtype="bf16", gate=gate, gate_dtype=gate_dtype, group="精度",
                 name=f"{OP_NAME}_guard_{source_id:04d}", note="guard200", op=OP_NAME,
-                route="ascendc", seed=seed, soc="ascend950")
+                route="ascendc", seed=seed, soc=soc)
     _assert_contract(spec)
     inputs = [
         atk_input("low_precision_marker", "bf16", [0, 0], marker=True),
@@ -590,28 +590,31 @@ def _smoke_case(case_id, source_id, hk, hv, gate, gate_dtype, boundaries, standa
 
 def _emit_smoke(arch, output):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from smoke_manifest import make_group, write_manifest
+    from smoke_manifest import SMOKE_TARGETS, make_group, write_manifest
     from smoke_profiles import SHORT_PROFILES
 
-    platform = {"arch22": "A2", "arch35": "A5"}[arch]
+    platform, soc = SMOKE_TARGETS[arch]
     short_standard = {**DOUBLE_BENCHMARK_STANDARD, "mem": 1.1}
-    short = [_smoke_case(i, 111 + i, hk, hv, gate, dtype, offsets, short_standard)
+    short = [_smoke_case(i, 111 + i, hk, hv, gate, dtype, offsets, short_standard, soc)
              for i, hk, hv, gate, dtype, offsets in SHORT_PROFILES]
     gaps = []
     for tokens in (32767, 32768, 32769):
         for gate in ("g", "gk"):
             i = len(gaps)
             row = _smoke_case(i, 10076 + i, 1, 1, gate, "fp32",
-                              (0, tokens - 65, tokens), DOUBLE_BENCHMARK_STANDARD)
+                              (0, tokens - 65, tokens), DOUBLE_BENCHMARK_STANDARD, soc)
             # The long-sequence cases were exported without optional xrun metadata.
             for field in ("uuid", "xrun_cs_name", "xrun_data"):
                 del row[field]
             gaps.append(row)
     ref = f"executor_{OP_NAME}.py"
-    write_manifest(output, [
+    groups = [
         make_group(f"{OP_NAME}-{platform}-prior-200", ref, "fp32", short),
         make_group(f"{OP_NAME}-{platform}-prior-gaps", ref, "fp32", gaps),
-    ])
+    ]
+    for group in groups:
+        group["reference_chain"] = "kernel"
+    write_manifest(output, groups)
 
 
 def main() -> None:

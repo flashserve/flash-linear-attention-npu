@@ -41,9 +41,16 @@ class AtkSmokeSelectionTests(unittest.TestCase):
                             cases, originals = group.pop("cases"), original.pop("cases")
                             self.assertEqual(group, original)
                             self.assertTrue(group["require_fp64_golden"])
+                            if op == "pre_process_fwd_kernel_merged":
+                                self.assertEqual(group["reference_chain"], "kernel")
                             self.assertEqual(len(cases), group["count"])
                             for case, old in zip(cases, originals, strict=True):
                                 self.assertEqual(case, old, f"{group['group']}: case {old['id']}")
+                                if op in ("merge_fwd_bwd_kernel", "pre_process_fwd_kernel_merged"):
+                                    soc = {"arch22": "ascend910b", "arch35": "ascend950"}[arch]
+                                    values = {item["name"]: item["range_values"] for item in case["inputs"]}
+                                    self.assertEqual(values["soc"], soc)
+                                    self.assertEqual(json.loads(values["case_spec"])["soc"], soc)
 
     def test_registered_roots_are_independent_operator_directories(self):
         for path in sorted((SMOKE / "cases").glob("*/suite.json")):

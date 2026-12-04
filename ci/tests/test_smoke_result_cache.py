@@ -105,6 +105,12 @@ class SmokeCacheTest(unittest.TestCase):
             run("changed-seed")
             with patch.dict(os.environ, CI_SMOKE_CACHE_DIR=""):
                 run("uncached", [(dict(suite, group="moved", platform="A5"), cases[::-1])])
+            baseline = [(dict(s, reference_chain="kernel"), rows) for s, rows in selected]
+            run("kernel-chain", baseline)
+            switched = [(dict(baseline[0][0], reference_chain="contract"), cases[:2]), baseline[1]]
+            with patch.dict(os.environ, PPFM_ATK_CHAIN="kernel"):
+                run("contract-chain", switched)
+            self.assertEqual(runs[7:], [{0: 0, 1: 99}, runs[1], {0: 0, 1: 99}])
 
         self.assertEqual(runs[:2], runs[2:4])
         self.assertEqual(runs[0], {0: 0, 1: 2})

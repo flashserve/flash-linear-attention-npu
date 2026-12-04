@@ -16,6 +16,7 @@ from _ascendc_common_executor import _num_chunks, _orig_dtype
 from gdn_atk import GdnApi, packed_metadata, uniform
 from chunk_gated_delta_rule_bwd_finalize.scripts.cpu_reference import (
     chunk_gated_delta_rule_bwd_finalize_golden,
+    saved_l2norm_input,
 )
 
 OP = "chunk_gated_delta_rule_bwd_finalize"
@@ -35,18 +36,20 @@ def build_inputs(spec, device):
         ("v_new", v_shape, 0.03, main_dtype), ("do", v_shape, 0.03, main_dtype),
         ("du", v_shape, 0.03, main_dtype), ("h", state_shape, 0.03, main_dtype),
         ("dh", state_shape, 0.03, main_dtype), ("a", (b, hv, t, bt), 0.03, main_dtype),
-        ("g", (b, hv, t), 0.09, scalar_dtype), ("beta", (b, hv, t), 0.09, scalar_dtype),
+        ("g", (b, hv, t), 0.09, scalar_dtype),
     )
     inputs = {name: uniform(shape, dtype, device, seed + index, -limit, limit)
               for index, (name, shape, limit, dtype) in enumerate(profiles, start=1)}
     for name in ("q", "k"):
-        rstd = None
-        if spec["use_qk_l2norm"]:
-            rstd = torch.rsqrt(inputs[name].float().square().sum(dim=-1) + 1e-6)
-        inputs[f"{name}_rstd"] = rstd
+        inputs[name], inputs[f"{name}_rstd"] = saved_l2norm_input(inputs[name], spec["use_qk_l2norm"])
+    beta_raw = None
+    if spec["use_beta_sigmoid"]:
+        beta_raw = uniform((b, hv, t), scalar_dtype, device, seed + 12, -0.09, 0.09)
+        beta = torch.sigmoid(beta_raw.float()).to(scalar_dtype)
+    else:
+        beta = uniform((b, hv, t), scalar_dtype, device, seed + 11, -0.09, 0.09)
     inputs.update(
-        beta_raw=(uniform((b, hv, t), scalar_dtype, device, seed + 12, -0.09, 0.09)
-                  if spec["use_beta_sigmoid"] else None),
+        beta=beta, beta_raw=beta_raw,
         cu_seqlens=cu, chunk_indices=indices, scale=spec["scale"], chunk_size=bt,
         use_qk_l2_norm_in_kernel=spec["use_qk_l2norm"],
         use_beta_sigmoid_in_kernel=spec["use_beta_sigmoid"],

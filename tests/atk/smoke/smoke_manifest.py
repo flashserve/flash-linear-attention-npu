@@ -4,6 +4,9 @@ import json
 from pathlib import Path
 
 
+SMOKE_TARGETS = {"arch22": ("A2", "ascend910b"), "arch35": ("A5", "ascend950")}
+
+
 def atk_input(name, dtype, value, *, marker=False, backward=False):
     return dict(name=name, type="tensor" if marker else "attr", required=True, dtype=dtype,
                 shape=[1] if marker else None, range_values=value, backward=backward,

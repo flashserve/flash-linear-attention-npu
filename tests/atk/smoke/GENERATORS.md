@@ -27,4 +27,8 @@ cmp "$dir/$arch/cases.json" "$dest"
 
 每组设置 `require_fp64_golden: true`。ATK 比较 NPU 实测结果、CPU 普通精度对照及 CPU FP64 真值，冒烟执行器在输出转换前检查高精度分支所有浮点张量的 dtype。完整 GDN 反向标杆重用第一批的 `chunk_fwd_h/fwd_h_cpu.py` 和 `chunk_gated_delta_rule_bwd_dhu/scripts/cpu_reference.py`。
 
+完整 GDN 反向按当前用例的 K、累计门控和 beta 分块构造前向保存矩阵 A。开启 L2Norm 时，完整反向和独立 finalize 都使用前向归一化后的 BF16 Q/K 及 FP32 rstd。开启 beta sigmoid 时，beta 从同一条用例的 beta_raw 计算。
+
+`pre_process_fwd_kernel_merged` 的冒烟组用 `reference_chain: kernel` 固定 CPU 普通精度对照的舍入方式。该字段随组配置进入用例缓存键。独立运行 ATK 时可用 `PPFM_ATK_CHAIN=contract` 选择契约对照。
+
 `--smoke-arch` 选择上述历史冒烟清单。各算子原有的候选用例生成入口和对应 YAML 仍可用于扩展设计空间。

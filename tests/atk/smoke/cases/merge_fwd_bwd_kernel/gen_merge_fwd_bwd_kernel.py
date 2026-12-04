@@ -125,7 +125,7 @@ def mss_profiles() -> list[dict]:
     ]
 
 
-def _spec(profile: dict, case_id: int, seed: int, logical_id: int) -> dict:
+def _spec(profile: dict, case_id: int, seed: int, logical_id: int, soc: str) -> dict:
     spec = dict(profile)
     spec.update(
         {
@@ -134,7 +134,7 @@ def _spec(profile: dict, case_id: int, seed: int, logical_id: int) -> dict:
             "logical_id": logical_id,
             "seed": seed,
             "route": ROUTE,
-            "soc": SOC,
+            "soc": soc,
         }
     )
     spec["tiling_key"] = tiling_key(spec["dtype"])
@@ -154,8 +154,8 @@ def _input(name, dtype, range_values, input_type="attr", shape=None):
     }
 
 
-def _case_payload(case_id: int, profile: dict, seed: int, logical_id: int) -> dict:
-    spec = _spec(profile, case_id, seed, logical_id)
+def _case_payload(case_id: int, profile: dict, seed: int, logical_id: int, soc: str = SOC) -> dict:
+    spec = _spec(profile, case_id, seed, logical_id, soc)
     inputs = [
         _input("low_precision_marker", "bf16", [0, 0], input_type="tensor", shape=[1]),
         _input("fp32_marker", "fp32", [0, 0], input_type="tensor", shape=[1]),
@@ -240,9 +240,9 @@ def _check_coverage(accuracy: list[dict], perf: list[dict], mss: list[dict]) -> 
         raise RuntimeError("missing unit-world case")
 
 
-def accuracy_cases(profiles):
+def accuracy_cases(profiles, soc=SOC):
     return [
-        _case_payload(i, profile, seed, logical_id)
+        _case_payload(i, profile, seed, logical_id, soc)
         for i, (profile, seed, logical_id) in enumerate(expand_seeds(profiles))
     ]
 
@@ -312,10 +312,10 @@ def main() -> None:
         parser.error("--smoke-arch and --output must be used together")
     if args.smoke_arch:
         sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-        from smoke_manifest import make_group, write_manifest
+        from smoke_manifest import SMOKE_TARGETS, make_group, write_manifest
 
-        platform = {"arch22": "A2", "arch35": "A5"}[args.smoke_arch]
-        rows = accuracy_cases(accuracy_profiles())
+        platform, soc = SMOKE_TARGETS[args.smoke_arch]
+        rows = accuracy_cases(accuracy_profiles(), soc)
         group = make_group(f"{OP_NAME}-{platform}-upstream", f"executor_{OP_NAME}.py", "native", rows)
         write_manifest(args.output, [group])
     else:
