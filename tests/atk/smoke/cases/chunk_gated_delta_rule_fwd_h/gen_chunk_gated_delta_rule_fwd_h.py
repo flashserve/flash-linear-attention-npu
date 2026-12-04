@@ -238,7 +238,10 @@ def main() -> None:
     parser.add_argument("--summary", action="store_true")
     parser.add_argument("--smoke-arch", choices=("arch35",),
                         help="Generate the arch35 CI groups for this operator.")
+    parser.add_argument("--retired-only", action="store_true", help="Regenerate the previously excluded smoke cases.")
     args = parser.parse_args()
+    if args.retired_only and not args.smoke_arch:
+        parser.error("--retired-only requires --smoke-arch")
     if args.smoke_arch and args.output is None:
         parser.error("--smoke-arch requires --output")
     output = args.output or Path(__file__).with_name(f"atk_{OP_NAME}.json")
@@ -247,7 +250,7 @@ def main() -> None:
         from smoke_manifest import write_manifest
         from smoke_profiles import build_smoke_groups
 
-        write_manifest(output, build_smoke_groups(MSS_STANDARD))
+        write_manifest(output, build_smoke_groups(MSS_STANDARD, retired_only=args.retired_only))
         return
 
     profiles = build_profiles()

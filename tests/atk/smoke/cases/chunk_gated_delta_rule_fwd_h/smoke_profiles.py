@@ -104,11 +104,11 @@ def _joint_specs():
                    explicit_chunk_indices=meta == 2)
 
 
-def _case(case_id, name, spec, standard, marker_dtype="bf16"):
+def _case(case_id, name, spec, standard):
     from smoke_manifest import atk_case, atk_input
 
     inputs = [
-        atk_input("low_precision_marker", marker_dtype, [0, 0], marker=True, backward=True),
+        atk_input("low_precision_marker", spec["dtype"], [0, 0], marker=True, backward=True),
         atk_input("fp32_marker", "fp32", [0, 0], marker=True, backward=True),
         atk_input("case_spec", "non_param", json.dumps(spec, separators=(",", ":"))),
     ]
@@ -118,17 +118,26 @@ def _case(case_id, name, spec, standard, marker_dtype="bf16"):
     return atk_case(case_id, name, spec["seed"], inputs, standard)
 
 
-def build_smoke_groups(standard):
+def build_smoke_groups(standard, *, retired_only=False):
     from smoke_manifest import make_group
 
     gates = [_case(i, f"{GATE_GROUP}-{i:03}", spec, standard) for i, spec in enumerate(_gate_specs())]
-    short = [_case(i, f"{OP}_increment_a5_{i:04}", spec, standard, spec["dtype"])
+    selected_gates = [case for case in gates if (case["id"] in _GATE_EXCLUSIONS) == retired_only]
+    joint = [
+        _case(i, f"{JOINT_GROUP}-{i:03}", spec, standard)
+        for i, spec in enumerate(itertools.islice(_joint_specs(), 192))
+        if (i in _JOINT_EXCLUSIONS) == retired_only
+    ]
+    gate_group = make_group(GATE_GROUP, REFERENCE, "native", selected_gates)
+    joint_group = make_group(JOINT_GROUP, REFERENCE, "native", joint)
+    if retired_only:
+        return [gate_group, joint_group]
+
+    short = [_case(i, f"{OP}_increment_a5_{i:04}", spec, standard)
              for i, spec in enumerate(_short_sequence_specs())]
-    joint = [_case(i, f"{JOINT_GROUP}-{i:03}", spec, standard)
-             for i, spec in enumerate(itertools.islice(_joint_specs(), 192)) if i not in _JOINT_EXCLUSIONS]
     return [
-        make_group(GATE_GROUP, REFERENCE, "native", [r for r in gates if r["id"] not in _GATE_EXCLUSIONS]),
+        gate_group,
         make_group(f"{OP}-A5-generated", REFERENCE, "native", short),
-        make_group(JOINT_GROUP, REFERENCE, "native", joint),
+        joint_group,
         make_group("pr50-gate-A5-0", REFERENCE, "native", [gates[20], gates[119]]),
     ]
