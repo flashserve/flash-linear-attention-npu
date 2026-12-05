@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 import zipfile
 
-from smoke_cache import digest
+from smoke_digest import digest
 
 
 def tensor_bytes(tensor):

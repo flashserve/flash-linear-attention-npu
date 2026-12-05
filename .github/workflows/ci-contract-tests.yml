@@ -20,6 +20,8 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: .github/workflows/ci-contract-tests.yml
 
       - name: 配置 Node.js
         uses: actions/setup-node@v6
@@ -28,7 +30,9 @@ jobs:
           package-manager-cache: false
 
       - name: 安装测试依赖
-        run: python -m pip install --disable-pip-version-check pyyaml
+        run: |
+          python -m pip install --disable-pip-version-check pyyaml numpy
+          python -m pip install --disable-pip-version-check --index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
 
       - name: 执行 CI 契约单元测试
         run: python -m unittest discover -s ci/tests -p 'test_*.py' -b
