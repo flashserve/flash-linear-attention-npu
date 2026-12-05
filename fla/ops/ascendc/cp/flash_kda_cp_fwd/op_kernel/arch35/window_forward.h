@@ -546,6 +546,8 @@ public:
 	GM_ADDR akk_cache_ = nullptr;
 	Chunk32PrepareCache prepare_cache_;
 	Chunk32ActivationCache activation_cache_;
+	bool state_v_first_ = false;
+	uint32_t state_export_ub_ = 0;
 	GM_ADDR h_cache_ = nullptr;
 	uint32_t h_cache_slots_ = 0;
 	uint32_t h_prefix_segment_ = 0;
@@ -558,6 +560,10 @@ public:
 
 	__ubuf__ void *g_ub[2], *q_ub[2], *k_ub[2], *v_ub[4], *b_ub[4], *dt_ub, *tmp_ub[2], *strict_tril_mask, *identity;
 
+	template <typename State, bool Nz = false>
+	__aicore__ inline void StoreVFirstHalf(const AscendC::GlobalTensor<State>& output,
+		const AscendC::LocalTensor<State>& state);
+	__aicore__ inline void SetStateVFirst(bool value) { state_v_first_ = value; }
 	__aicore__ inline void InitState(__ubuf__ void *s_ub);
 	// ===== initial_state / final_state 支持:GM fp32 ND ↔ UB bf16 NZ =====
 	// s_ub(UB slot 23)每 AIV 持 S 的 k 半幅 64×128 bf16,NZ 16×16 分形,fv-major 连续:

@@ -51,6 +51,7 @@ public:
         this->Attr("save_training").AttrType(REQUIRED).Bool(false);
         this->Attr("disable_recompute").AttrType(REQUIRED).Bool(false);
         this->Attr("saved_chunks").AttrType(REQUIRED).Int(0);
+        this->Attr("state_v_first").AttrType(REQUIRED).Bool(false);
         this->AICore().AddConfig("ascend910b");
         this->AICore().AddConfig("ascend910_93");
         this->AICore().AddConfig("ascend950");

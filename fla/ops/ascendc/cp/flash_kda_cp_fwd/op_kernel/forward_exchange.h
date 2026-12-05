@@ -49,6 +49,7 @@ struct GatherForward {
     uint32_t postNumRanks;
     float queryScale;
     float lowerBound;
+    bool stateVFirst;
     const uint64_t (*inputStrides)[3];
     ForwardCaches caches;
 

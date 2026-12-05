@@ -11,7 +11,7 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
     const aclTensor* beta, const aclTensor* aLog, const aclTensor* bias, const aclTensor* localCuSeqlens,
     const aclIntArray* preNumRanksByPart, const aclIntArray* postNumRanksByPart, const aclTensor* commContext,
     int64_t partitionLayout, int64_t frontNumSeqs, int64_t exchangeMode, int64_t epoch,
-    const char* layout, double scale, double lowerBound, bool disableRecompute,
+    const char* layout, double scale, double lowerBound, bool stateVFirst, bool disableRecompute,
     aclTensor* out, aclTensor* finalState, aclTensor* H0, aclTensor* aqk, aclTensor* akk,
     aclTensor* gk, aclTensor* w, aclTensor* qg, aclTensor* kg, aclTensor* vNew, aclTensor* h,
     aclTensor* qHat, aclTensor* kHat, aclTensor* qRstd, aclTensor* kRstd, aclTensor* betaEff,

@@ -123,6 +123,7 @@ __global__ __aicore__ void flash_kda_cp_fwd(
         gather.inputStrides = td.useInputStrides ? td.inputStrides : nullptr;
     }
     gather.saveFinal = td.saveFinal;
+    gather.stateVFirst = td.stateVFirst;
     if (td.saveTraining) {
         gather.caches = {h0, aqk, akk, td.disableRecompute ? gk : nullptr, td.disableRecompute ? w : nullptr,
                          td.disableRecompute ? qg : nullptr, td.disableRecompute ? kg : nullptr,

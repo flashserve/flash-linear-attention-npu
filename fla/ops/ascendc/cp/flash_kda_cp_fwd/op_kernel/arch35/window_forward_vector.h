@@ -195,12 +195,41 @@ template <typename T, bool IsVarlen, bool HasTail>
 		}
 	}
 
+
+template <typename T, bool IsVarlen, bool HasTail>
+template <typename State, bool Nz>
+__aicore__ inline void WindowForward<T, IsVarlen, HasTail>::StoreVFirstHalf(
+    const AscendC::GlobalTensor<State>& output, const AscendC::LocalTensor<State>& state)
+{
+    constexpr uint32_t columns = block_bytes / sizeof(State);
+    auto row = Ub(state_export_ub_).template ReinterpretCast<State>();
+    AscendC::PipeBarrier<PIPE_ALL>();
+    for (uint32_t value = 0; value < value_dim; ++value) {
+        for (uint32_t key = 0; key < state_k_half; ++key) {
+            const uint32_t index = Nz
+                ? (value / columns * state_k_half + key) * columns + value % columns
+                : key * value_dim + value;
+            row.SetValue(key, state.GetValue(index));
+        }
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(0);
+        AscendC::DataCopy(output[value * key_dim], row, state_k_half);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
+    }
+}
+
 template <typename T, bool IsVarlen, bool HasTail>
 	__aicore__ inline void WindowForward<T, IsVarlen, HasTail>::StoreInitState(
 		const AscendC::LocalTensor<float>& stage, GM_ADDR savedH0)
 	{
 		AscendC::GlobalTensor<float> saved;
-		saved.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(savedH0) + subid * state_half_elems);
+		saved.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(savedH0) +
+			subid * (state_v_first_ ? state_k_half : state_half_elems));
+		if (state_v_first_) {
+			StoreVFirstHalf(saved, stage);
+			return;
+		}
 		AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
 		AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
 		AscendC::DataCopy(saved, stage, state_half_elems);
@@ -254,7 +283,11 @@ template <typename T, bool IsVarlen, bool HasTail>
 		AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
 		AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
 		if (out_fstate) {
-			AscendC::DataCopy(fstate_gm[0], stage, state_half_elems);
+			if (state_v_first_) {
+				StoreVFirstHalf(fstate_gm, stage);
+			} else {
+				AscendC::DataCopy(fstate_gm[0], stage, state_half_elems);
+			}
 		}
 		if (outgoing != nullptr && compactOutgoing) {
 			AscendC::GlobalTensor<float> state;
@@ -369,6 +402,8 @@ template <typename T, bool IsVarlen, bool HasTail>
 		dt_ub = (__ubuf__ void *)Ub(addr).GetPhyAddr(); addr += dt_slot_bytes;
 		tmp_ub[0] = (__ubuf__ void *)Ub(addr).GetPhyAddr(); addr += tmp_slot_bytes;
 		tmp_ub[1] = (__ubuf__ void *)Ub(addr).GetPhyAddr(); addr += tmp_slot_bytes;
+		// One 64-element FP32 or BF16 row, after both live temporary slabs.
+		state_export_ub_ = static_cast<uint32_t>(addr);
 
 		strict_tril_mask = (__ubuf__ void *)((__ubuf__ uint8_t *)tmp_ub[0] + tmp_table_off);
 		identity = (__ubuf__ void *)((__ubuf__ uint8_t *)tmp_ub[1] + tmp_table_off);
@@ -516,7 +551,8 @@ template<typename Offset, bool LogAlpha>
 			istate_gm.SetGlobalBuffer((__gm__ float *)istate_base + key_dim*value_dim*fh + (uint64_t)subid*(key_dim/2)*value_dim);
 		}
 		if (out_fstate) {
-			fstate_gm.SetGlobalBuffer((__gm__ float *)fstate_base + key_dim*value_dim*fh + (uint64_t)subid*(key_dim/2)*value_dim);
+			fstate_gm.SetGlobalBuffer((__gm__ float *)fstate_base + key_dim*value_dim*fh + (uint64_t)subid *
+				(state_v_first_ ? state_k_half : state_half_elems));
 		}
 		a = a_gm.GetValue(head);
 		if constexpr (LogAlpha) {
@@ -3597,7 +3633,7 @@ template <typename T, bool IsVarlen, bool HasTail>
 		}
 		if (h_prefix_chunks_ < count) {
 			const uint64_t matrix = static_cast<uint64_t>(h_prefix_chunks_) * hv_real + head;
-			const uint64_t offset = matrix * key_dim * value_dim + subid * state_k_half * value_dim;
+			const uint64_t offset = matrix * key_dim * value_dim + subid * (state_v_first_ ? state_k_half : state_half_elems);
 			h_cache_ = h + offset * sizeof(T);
 			h_cache_slots_ = count - h_prefix_chunks_;
 		}
@@ -3624,6 +3660,10 @@ template <typename T, bool IsVarlen, bool HasTail>
 			const uint64_t offset = static_cast<uint64_t>(chunk) * hv_real * key_dim * value_dim;
 			h.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(h_cache_) + offset);
 			const auto nz = s1_ub_addr.template ReinterpretCast<T>();
+			if (state_v_first_) {
+				StoreVFirstHalf<T, true>(h, nz);
+				return;
+			}
 			constexpr uint32_t columns = block_bytes / sizeof(T);
 			const AscendC::DataCopyParams copy{state_k_half, 1, 0, value_dim / columns - 1};
 			for (uint32_t block = 0; block < value_dim / columns; ++block) {

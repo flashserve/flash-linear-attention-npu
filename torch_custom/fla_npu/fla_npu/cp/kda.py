@@ -38,12 +38,12 @@ def _agree_forward(group, options, error, *, batch_id=0, exchange_mode=0, save_p
     import torch.distributed as dist
 
     if dist.get_backend(group) == "gloo":
-        scale, save_final, heads, lower_bound = (0.0, False, 0, 0.0) if options is None else options
+        scale, save_final, heads, lower_bound = (0.0, False, 0, 0.0) if options is None else options[:4]
         # Match Python equality for the two signed zero representations.
         scale_bits, = struct.unpack("=q", struct.pack("=d", scale or 0.0))
         bound_bits, = struct.unpack("=q", struct.pack("=d", lower_bound))
         packet = [int(error is not None), scale_bits, int(save_final), heads, bound_bits,
-                  batch_id, exchange_mode, save_policy]
+                  batch_id, exchange_mode, save_policy, int(options[4]) if options and len(options) > 4 else 0]
         with torch.inference_mode(False):
             local = torch.tensor(packet, dtype=torch.int64, device="cpu")
             peers = [torch.empty_like(local) for _ in range(dist.get_world_size(group))]
@@ -87,7 +87,7 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
                  initial_state=None, scale=None, layout="BSND", use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True,
                  use_beta_sigmoid_in_kernel=True, allow_neg_eigval=False, lower_bound=-5.0,
                  output_final_state=False, return_intermediate_states=False,
-                 disable_recompute=False) -> FlashKdaCpFwdResult:
+                 disable_recompute=False, state_v_first=False) -> FlashKdaCpFwdResult:
     """Run the explicit SHMEM forward and return its fixed set of named outputs."""
     import torch
 
@@ -104,7 +104,7 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
         try:
             _require_eager(torch.npu)
             flags = (use_qk_l2norm_in_kernel, use_gate_in_kernel, use_beta_sigmoid_in_kernel,
-                     allow_neg_eigval, output_final_state, return_intermediate_states, disable_recompute)
+                     allow_neg_eigval, output_final_state, return_intermediate_states, disable_recompute, state_v_first)
             if any(type(flag) is not bool for flag in flags):
                 raise ValueError("flash_kda_cp activation and output flags must be bool")
             if (initial_state is not None or return_intermediate_states or allow_neg_eigval
@@ -140,7 +140,7 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
             struct.pack("=f", scale)
         except (TypeError, ValueError, RuntimeError, OverflowError) as exc:
             error = exc if isinstance(exc, NotImplementedError) else str(exc)
-        options = None if error is not None else (float(scale), output_final_state, heads, float(lower_bound))
+        options = None if error is not None else (float(scale), output_final_state, heads, float(lower_bound), int(state_v_first))
         _agree_forward(shmem.group, options, error, batch_id=cp_context.batch_id,
                        exchange_mode=cp_context.exchange_mode, save_policy=save_policy)
         alpha, bias = tensors[-2:]
@@ -150,7 +150,7 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
             *inputs, alpha, bias, output_final_state, cp_context,
             scale=float(scale), lower_bound=float(lower_bound),
             layout={"BNSD": 0, "BSND": 1, "TND": 2, "NTD": 3}[layout],
-            save_training=save_policy != 0, disable_recompute=save_policy == 2,
+            save_training=save_policy != 0, disable_recompute=save_policy == 2, state_v_first=state_v_first,
         )
         return FlashKdaCpFwdResult(*result)
 

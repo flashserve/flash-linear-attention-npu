@@ -24,6 +24,7 @@ struct FlashKdaCpFwdTiling {
     uint32_t saveTraining;
     uint32_t disableRecompute;
     uint32_t savedChunks;
+    uint32_t stateVFirst;
     uint64_t inputStrides[5][3];
     uint64_t systemWorkspace;
 };

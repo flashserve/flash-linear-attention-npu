@@ -65,6 +65,7 @@ __aicore__ inline void BindGatherForwardVector(
                  p.bias, p.output, p.output, nullptr, p.finalState, 0, p.saveFinal, p.tokens,
                  1, p.heads * p.segments, p.heads, p.workers, 2,
                  reinterpret_cast<uint64_t>(p.offsets), eps.bits, p.gateFlags);
+    forward.SetStateVFirst(p.stateVFirst);
     forward.queryScale = p.queryScale;
     forward.inputStrides = p.inputStrides;
     forward.template BindTaskVarlen<int32_t, true>(segment * p.heads + head);

@@ -100,12 +100,13 @@ ge::graphStatus TileFlashKdaCpFwd(gert::TilingContext* context)
     const auto* saveTraining = attrs->GetAttrPointer<bool>(8);
     const auto* disableRecompute = attrs->GetAttrPointer<bool>(9);
     const auto* savedChunks = attrs->GetAttrPointer<int64_t>(10);
+    const auto* stateVFirst = attrs->GetAttrPointer<bool>(11);
     const int64_t world = comm->GetOriginShape().GetDim(0) - kForwardWindowHeader;
     if (world < 2 || world > std::numeric_limits<int32_t>::max() ||
         !saveFinal || !epoch || *epoch < 1 || *epoch > kMaxHostEpoch ||
         !scale || !std::isfinite(*scale) || !lowerBound || !(*lowerBound >= -5.0f && *lowerBound < 0.0f) ||
         !layout || *layout < 0 || *layout > 3 || !pre || !post || !exchange ||
-        !saveTraining || !disableRecompute || !savedChunks ||
+        !saveTraining || !disableRecompute || !savedChunks || !stateVFirst ||
         *pre < 0 || *pre >= world || *post < 0 || *post >= world ||
         *exchange < kExchangeNone || *exchange > kExchangeScan ||
         (*exchange == kExchangeNone && (*pre != 0 || *post != 0))) {
@@ -211,7 +212,7 @@ ge::graphStatus TileFlashKdaCpFwd(gert::TilingContext* context)
            static_cast<uint32_t>(heads), workers, controlWorker, static_cast<uint32_t>(*epoch), gateFlags, bias != nullptr,
            *saveFinal, 0, static_cast<uint32_t>(*pre), static_cast<uint32_t>(*post),
            static_cast<uint32_t>(*exchange), *scale, *lowerBound, *saveTraining, *disableRecompute,
-           static_cast<uint32_t>(*savedChunks), {}, 0};
+           static_cast<uint32_t>(*savedChunks), *stateVFirst, {}, 0};
     for (size_t input = 1; input <= 5; ++input) {
         auto* strides = td->inputStrides[input - 1];
         if (!GatherStrides(context, input, headAxis, tokenAxis, strides)) {

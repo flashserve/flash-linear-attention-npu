@@ -100,6 +100,7 @@ class KcpContractTests(unittest.TestCase):
             self.assertEqual(state.forward(
                 tensor, tensor, tensor, tensor, tensor, tensor, None, False, batch,
                 scale=0.25, lower_bound=-5.0, layout=1, save_training=True, disable_recompute=True,
+                state_v_first=True,
             ), "out")
             with patch.object(host, "drain", side_effect=RuntimeError("stream drain timed out")):
                 with self.assertRaisesRegex(RuntimeError, "stream drain timed out"):
@@ -116,7 +117,7 @@ class KcpContractTests(unittest.TestCase):
         self.assertEqual(launch[:2], (11, 108))
         self.assertIs(launch[9], batch.local_cu_seqlens)
         self.assertEqual(launch[10:12], ((1,), (0,)))
-        self.assertEqual(launch[-3:], (True, True, 3))
+        self.assertEqual(launch[-5:], (True, False, True, True, 3))
 
     def test_forward_gloo_agreement_reports_only_on_error_or_mismatch(self):
         import torch
@@ -125,7 +126,7 @@ class KcpContractTests(unittest.TestCase):
         def gather(peers, local, *, group):
             self.assertEqual(local.dtype, torch.int64)
             self.assertEqual(local.ndim, 1)
-            self.assertEqual(local.numel(), 8)
+            self.assertEqual(local.numel(), 9)
             peers[0].copy_(local)
             peers[1].copy_(local)
             if mismatch:
@@ -263,7 +264,7 @@ class KcpContractTests(unittest.TestCase):
                                 exchange_mode=1, supports_training_caches=True)
 
         def launch(q, k, v, gate, beta, alpha, bias, save_final, batch, *,
-                   scale, lower_bound, layout, save_training, disable_recompute):
+                   scale, lower_bound, layout, save_training, disable_recompute, state_v_first):
             self.assertEqual(q.shape, (1, 5, 3, 128))
             self.assertEqual(beta.shape, (1, 5, 3))
             self.assertEqual(q.data_ptr(), features.data_ptr())
@@ -306,7 +307,7 @@ class KcpContractTests(unittest.TestCase):
             "q_hat", "k_hat", "q_rstd", "k_rstd", "beta_eff",
         ))
         self.assertIs(forward.call_args.args[-1], context)
-        agree.assert_called_once_with(state.group, (0.071, False, 3, -2.5), None,
+        agree.assert_called_once_with(state.group, (0.071, False, 3, -2.5, 0), None,
                                      batch_id=4, exchange_mode=1, save_policy=0)
         features.requires_grad_()
         with (torch.enable_grad(), patch.object(torch, "npu", npu, create=True),

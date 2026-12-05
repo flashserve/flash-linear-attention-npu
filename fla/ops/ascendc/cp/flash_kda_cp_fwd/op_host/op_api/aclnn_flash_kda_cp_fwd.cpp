@@ -15,7 +15,7 @@ extern "C" {
 aclnnStatus aclnnInnerFlashKdaCpFwdGetWorkspaceSize(
     const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*,
     const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*,
-    bool, int64_t, double, double, int64_t, int64_t, int64_t, int64_t, bool, bool, int64_t,
+    bool, int64_t, double, double, int64_t, int64_t, int64_t, int64_t, bool, bool, int64_t, bool,
     const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*,
     const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*,
     const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*,
@@ -44,14 +44,14 @@ int64_t GatherLayout(const char* layout)
 extern "C" {
 // Used by the Stable loader to distinguish this query ABI from older OPPs
 // exporting the same public symbol.
-void flaKcpNamedForwardCacheAbi() {}
+void flaKcpForwardStateLayoutAbi() {}
 
 aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
     const aclTensor* q, const aclTensor* k, const aclTensor* v, const aclTensor* gate,
     const aclTensor* beta, const aclTensor* aLog, const aclTensor* bias, const aclTensor* localCuSeqlens,
     const aclIntArray* preNumRanksByPart, const aclIntArray* postNumRanksByPart, const aclTensor* commContext,
     int64_t partitionLayout, int64_t frontNumSeqs, int64_t exchangeMode, int64_t epoch,
-    const char* layout, double scale, double lowerBound, bool disableRecompute,
+    const char* layout, double scale, double lowerBound, bool stateVFirst, bool disableRecompute,
     aclTensor* out, aclTensor* finalState, aclTensor* H0, aclTensor* aqk, aclTensor* akk,
     aclTensor* gk, aclTensor* w, aclTensor* qg, aclTensor* kg, aclTensor* vNew, aclTensor* h,
     aclTensor* qHat, aclTensor* kHat, aclTensor* qRstd, aclTensor* kRstd, aclTensor* betaEff,
@@ -167,7 +167,7 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
     const int64_t savedChunks = h ? h->GetViewShape().GetDim(0) : 0;
     const auto status = aclnnInnerFlashKdaCpFwdGetWorkspaceSize(commContext, q, k, v, gate, beta, aLog, bias,
         localCuSeqlens, finalState != nullptr, epoch, scale, lowerBound, inputLayout, pre, post,
-        exchangeMode, save, disableRecompute, savedChunks, out, finalState, H0, aqk, akk,
+        exchangeMode, save, disableRecompute, savedChunks, stateVFirst, out, finalState, H0, aqk, akk,
         gk, w, qg, kg, vNew, h, qHat, kHat, qRstd, kRstd, betaEff, workspaceSize, executor);
     if (status != ACLNN_SUCCESS) {
         const auto reason = "executor preparation returned " + std::to_string(status) +

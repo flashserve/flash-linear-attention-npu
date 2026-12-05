@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #pragma once
 
+#include <type_traits>
 #include "chunk32_prepare.h"
 
 namespace KcpStateArch22 {
@@ -90,6 +91,63 @@ public:
             PipeBarrier<PIPE_ALL>();
             DataCopy(destination[k * kColumns], row, kColumns);
             PipeBarrier<PIPE_ALL>();
+        }
+    }
+
+
+    template <typename Output>
+    __aicore__ inline void Export(const StateScratch& scratch, GM_ADDR output, uint32_t lane, bool vFirst)
+    {
+        auto state = Gm<float>(scratch.state);
+        auto destination = Gm<Output>(output);
+        auto input = fp_.Get<float>();
+        AscendC::LocalTensor<Output> packed;
+        if constexpr (std::is_same_v<Output, float>) {
+            packed = input[128];
+        } else {
+            packed = bf_.Get<bfloat16_t>();
+        }
+        constexpr uint32_t width = 8;
+        constexpr uint32_t height = 16;
+        const uint32_t firstK = lane * kHalfDim;
+        if (!vFirst) {
+            for (uint32_t key = firstK; key < firstK + kHalfDim; ++key) {
+                DataCopy(input, state[key * kDim], kDim);
+                PipeBarrier<PIPE_ALL>();
+                if constexpr (std::is_same_v<Output, float>) {
+                    DataCopy(destination[key * kDim], input, kDim);
+                } else {
+                    Cast(packed, input, RoundMode::CAST_RINT, kDim);
+                    PipeBarrier<PIPE_ALL>();
+                    DataCopy(destination[key * kDim], packed, kDim);
+                }
+                PipeBarrier<PIPE_ALL>();
+            }
+            return;
+        }
+        // Read only this AIV's K rows. Each output burst writes its own K columns.
+        const AscendC::DataCopyParams load{height, 1, kDim / width - 1, 0};
+        constexpr uint32_t rowBlocks = height * sizeof(Output) / 32;
+        const AscendC::DataCopyParams store{width, rowBlocks, 0, kDim * sizeof(Output) / 32 - rowBlocks};
+        auto transposed = input[width * height];
+        for (uint32_t key = firstK; key < firstK + kHalfDim; key += height) {
+            for (uint32_t value = 0; value < kDim; value += width) {
+                DataCopy(input, state[key * kDim + value], load);
+                PipeBarrier<PIPE_ALL>();
+                for (uint32_t i = 0; i < width; ++i) {
+                    for (uint32_t j = 0; j < height; ++j) {
+                        transposed.SetValue(i * height + j, input.GetValue(j * width + i));
+                    }
+                }
+                if constexpr (std::is_same_v<Output, float>) {
+                    DataCopy(destination[value * kDim + key], transposed, store);
+                } else {
+                    Cast(packed, transposed, RoundMode::CAST_RINT, width * height);
+                    PipeBarrier<PIPE_ALL>();
+                    DataCopy(destination[value * kDim + key], packed, store);
+                }
+                PipeBarrier<PIPE_ALL>();
+            }
         }
     }
 
@@ -231,6 +289,7 @@ struct RecurrenceLayout {
     uint32_t initialTasks = UINT32_MAX;
     uint32_t firstFinalTask = 0;
     const uint64_t (*inputStrides)[3] = nullptr;
+    bool stateVFirst = false;
 };
 
 template<bool Forward>
@@ -265,8 +324,13 @@ public:
         if (final_ != nullptr) {
             const uint64_t offset = static_cast<uint64_t>(task - layout_.firstFinalTask) *
                                     kDim * kWidth<Forward> * sizeof(float);
-            state_.End(scratch_, final_ + offset,
-                       GetSubBlockIdx());
+            if constexpr (Forward) {
+                if (layout_.stateVFirst) {
+                    state_.template Export<float>(scratch_, final_ + offset, GetSubBlockIdx(), true);
+                    return;
+                }
+            }
+            state_.End(scratch_, final_ + offset, GetSubBlockIdx());
         }
     }
 
