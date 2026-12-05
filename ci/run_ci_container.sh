@@ -378,6 +378,19 @@ mount_args=(
     -w /workspace/repo
 )
 smoke_cache_args=()
+# Older protected workflow revisions only pass the PR number during rollout.
+if [[ "${NPU_CI_PR_NUMBER:-}" =~ ^[1-9][0-9]*$ ]]; then
+    : "${CI_CPU_REFERENCE_HOST_DIR:=$cache_root/atk-reference/pr-$NPU_CI_PR_NUMBER}"
+    : "${CI_CPU_REFERENCE_HOST_BASE:=$cache_root/atk-reference/main}"
+fi
+if [[ -n "${CI_CPU_REFERENCE_HOST_DIR:-}" ]] && mkdir -p "$CI_CPU_REFERENCE_HOST_DIR"; then
+    mount_args+=(-v "$CI_CPU_REFERENCE_HOST_DIR:/ci-cpu-reference")
+    smoke_cache_args+=(-e CI_CPU_REFERENCE_DIR=/ci-cpu-reference)
+fi
+if [[ -d "${CI_CPU_REFERENCE_HOST_BASE:-}" ]]; then
+    mount_args+=(-v "$CI_CPU_REFERENCE_HOST_BASE:/ci-cpu-reference-base:ro")
+    smoke_cache_args+=(-e CI_CPU_REFERENCE_BASE=/ci-cpu-reference-base)
+fi
 runtime_image="$image"
 if [[ -n "${CI_SMOKE_CACHE_HOST_DIR:-}" ]] && mkdir -p "$CI_SMOKE_CACHE_HOST_DIR"; then
     image_id="$(docker image inspect --format '{{.Id}}' "$image")" || image_id=""
@@ -468,6 +481,7 @@ docker run --rm \
     -e CI_STAGE="${CI_STAGE:-all}" \
     -e CI_SOC="${CI_SOC:-${NPU_SOC}}" \
     -e CI_OPS="${CI_OPS:-}" \
+    -e CI_ATK_BASE_SHA="$atk_base" \
     -e CI_ATK_SMOKE_OPS="$atk_smoke_ops" \
     -e CI_JOBS="${CI_JOBS:-}" \
     -e CI_CPACK_JOBS="${CI_CPACK_JOBS:-}" \

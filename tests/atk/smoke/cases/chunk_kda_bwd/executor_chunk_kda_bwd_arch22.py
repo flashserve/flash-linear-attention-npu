@@ -1,4 +1,4 @@
-"""ATK executor and independent CPU golden for A2/A3 ``chunk_kda_bwd``.
+"""ATK executor and independent CPU golden for arch22 ``chunk_kda_bwd``.
 
 The golden follows the mathematical KDA recurrence rather than calling any
 NPU sub-operator.  It models the public saved-cache and recompute modes, Q/K
@@ -21,7 +21,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
 from _kda_profiles import case_profiles
-from gen_chunk_kda_bwd_A2 import (  # noqa: E402
+from gen_chunk_kda_bwd_arch22 import (  # noqa: E402
     ACCURACY_PROFILES,
     OP_NAME,
     validate_profiles,
@@ -612,7 +612,7 @@ except ModuleNotFoundError as exc:
     if exc.name not in {"atk", "atk.configs", "atk.tasks"}:
         raise
 else:
-    @register("executor_chunk_kda_bwd_A2")
+    @register("executor_chunk_kda_bwd_arch22")
     class FunctionApi(BaseApi):
         def __init__(self, task_result: TaskResult):
             super().__init__(task_result)
@@ -629,7 +629,7 @@ else:
             if profiles is ACCURACY_PROFILES:
                 profiles = _profiles_for(spec)
             elif (spec["K"], spec["V"], spec["implementation"]) != (128, 128, "optimized"):
-                raise ValueError("A2/A3 backward V2 requires K=V=128 and implementation=optimized")
+                raise ValueError("arch22 backward V2 requires K=V=128 and implementation=optimized")
             case_id = int(spec["case_id"])
             if not 0 <= case_id < len(profiles) or profiles[case_id] != spec:
                 raise ValueError(f"case_spec does not match frozen {spec['package']} profile")
