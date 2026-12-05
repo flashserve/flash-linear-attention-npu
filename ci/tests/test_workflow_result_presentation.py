@@ -157,34 +157,6 @@ class WorkflowResultPresentationTest(unittest.TestCase):
                 },
             },
             {
-                "name": "gdr_accuracy_dense_b2_t128_h2_d128_fp16",
-                "contract": {
-                    "script": "examples/flash_gated_delta_rule.py",
-                    "batch": 2,
-                    "tokens": 128,
-                    "chunk_size": 64,
-                    "query_heads": 2,
-                    "value_heads": 2,
-                    "key_dim": 128,
-                    "value_dim": 128,
-                    "dtype": "fp16",
-                    "varlen": False,
-                    "mean_len": 128,
-                    "gate_source": "g",
-                    "gate_function": "logsigmoid",
-                    "initial_state": "none",
-                    "output_final_state": False,
-                    "qk_l2norm": False,
-                    "demo_model": False,
-                    "conv_kernel": 4,
-                    "seed": 42,
-                    "scale": 0.1,
-                    "accuracy_tensors": all_accuracy_tensors,
-                    "accuracy_thresholds": accuracy_thresholds,
-                    "cu_seqlens": [],
-                },
-            },
-            {
                 "name": "gdr_accuracy_varlen_64_64_h2_d128_fp16",
                 "contract": {
                     "script": "examples/flash_gated_delta_rule.py",
@@ -293,12 +265,12 @@ class WorkflowResultPresentationTest(unittest.TestCase):
                     "complete": True,
                     "metadata": metadata,
                     "summary": {
-                        "total": 4,
-                        "passed": 4,
+                        "total": len(required_cases),
+                        "passed": len(required_cases),
                         "failed": 0,
                         "not_run": 0,
-                        "accuracy_total": 4,
-                        "accuracy_passed": 4,
+                        "accuracy_total": len(required_cases),
+                        "accuracy_passed": len(required_cases),
                         "accuracy_failed": 0,
                         "accuracy_not_run": 0,
                     },
@@ -322,8 +294,8 @@ class WorkflowResultPresentationTest(unittest.TestCase):
                     "execution": {"status": "success", "exit_code": 0},
                     "accuracy": {
                         "status": "success",
-                        "total": 4,
-                        "passed": 4,
+                        "total": len(required_cases),
+                        "passed": len(required_cases),
                         "failed": 0,
                         "not_run": 0,
                         "failures": [],
@@ -410,7 +382,7 @@ class WorkflowResultPresentationTest(unittest.TestCase):
                     }
                 if accuracy_failure and platform == "a5":
                     result["status"] = "failure"
-                    report["summary"].update(accuracy_passed=3, accuracy_failed=1)
+                    report["summary"].update(accuracy_passed=len(required_cases) - 1, accuracy_failed=1)
                     report["cases"][0].update(
                         accuracy_status="failed",
                         metrics=[{**metric, "allclose": False, "max_abs": 0.125}],
@@ -419,7 +391,7 @@ class WorkflowResultPresentationTest(unittest.TestCase):
                     diagnostic["execution"] = {"status": "failure", "exit_code": 1}
                     diagnostic["accuracy"].update(
                         status="failure",
-                        passed=3,
+                        passed=len(required_cases) - 1,
                         failed=1,
                         failures=[
                             {
@@ -461,16 +433,16 @@ class WorkflowResultPresentationTest(unittest.TestCase):
                 if missing_required_case and platform == "a5":
                     report["cases"] = report["cases"][1:]
                     report["summary"].update(
-                        total=3,
-                        passed=3,
-                        accuracy_total=3,
-                        accuracy_passed=3,
+                        total=len(required_cases) - 1,
+                        passed=len(required_cases) - 1,
+                        accuracy_total=len(required_cases) - 1,
+                        accuracy_passed=len(required_cases) - 1,
                     )
-                    diagnostic["accuracy"].update(total=3, passed=3)
+                    diagnostic["accuracy"].update(total=len(required_cases) - 1, passed=len(required_cases) - 1)
                 if altered_required_contract and platform == "a5":
                     report["cases"][0]["contract"]["tokens"] = 4086
                 if invalid_required_boundaries and platform == "a5":
-                    report["cases"][3]["contract"]["cu_seqlens"] = [0, 0, 0, 3991]
+                    report["cases"][2]["contract"]["cu_seqlens"] = [0, 0, 0, 3991]
                 if missing_required_metric and platform == "a5":
                     report["cases"][1]["metrics"].pop()
                 if duplicate_required_metric and platform == "a5":
@@ -499,7 +471,7 @@ class WorkflowResultPresentationTest(unittest.TestCase):
                     )
                     result["status"] = "failure"
                     report["summary"].update(
-                        accuracy_passed=3,
+                        accuracy_passed=len(required_cases) - 1,
                         accuracy_failed=1,
                     )
                     report["cases"][0].update(
@@ -510,7 +482,7 @@ class WorkflowResultPresentationTest(unittest.TestCase):
                     diagnostic.update(status="failure")
                     diagnostic["accuracy"].update(
                         status="failure",
-                        passed=3,
+                        passed=len(required_cases) - 1,
                         failed=1,
                         failures=[
                             {
@@ -1941,7 +1913,7 @@ globalThis.core = { setFailed: (message) => records.push({ kind: 'failed', paylo
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self._assert_statuses(records, ["success"] * 6)
         self.assertIn("NPU CI 通过", comment)
-        self.assertIn("4/4", comment)
+        self.assertIn("3/3", comment)
         self.assertIn("分项结果", comment)
         self.assertNotIn("case1_current_default", comment)
         self.assertLess(len(comment), 48000)

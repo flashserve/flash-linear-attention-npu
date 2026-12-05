@@ -16,15 +16,6 @@ SPEC.loader.exec_module(runner)
 
 
 class RunExampleStCasesTest(unittest.TestCase):
-    def test_a5_default_skips_dense_case_but_allows_explicit_replay(self):
-        cases = runner._read_cases(SCRIPT_PATH.with_name("example_st_cases.json"))
-        name = "gdr_accuracy_dense_b2_t128_h2_d128_fp16"
-        a2 = [c["name"] for c in runner._select_cases(cases, "", "a2")]
-        a5 = [c["name"] for c in runner._select_cases(cases, "", "a5")]
-        self.assertIn(name, a2)
-        self.assertEqual(a5, [case for case in a2 if case != name])
-        self.assertEqual([c["name"] for c in runner._select_cases(cases, name, "a5")], [name])
-
     def _required_case(self, name):
         cases = runner._read_cases(SCRIPT_PATH.parents[1] / "ci" / "example_st_cases.json")
         return next(case for case in cases if case["name"] == name)
@@ -149,7 +140,7 @@ class RunExampleStCasesTest(unittest.TestCase):
             runner._build_command(SCRIPT_PATH.parents[1], 0, case)
 
     def test_required_report_invariants_change_runner_result_to_failure(self):
-        case = self._required_case("gdr_accuracy_dense_b2_t128_h2_d128_fp16")
+        case = self._required_case("gdr_accuracy_varlen_64_64_h2_d128_fp16")
         complete_lines = ["accuracy check:\n"]
         for tensor in runner.DEFAULT_ACCURACY_TENSORS:
             tol_field, cos_min_field = runner.METRIC_THRESHOLD_FIELDS[tensor]

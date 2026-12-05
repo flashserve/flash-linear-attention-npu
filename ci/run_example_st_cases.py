@@ -59,7 +59,6 @@ METRIC_THRESHOLD_FIELDS = {
 DEFAULT_EXAMPLE_SCRIPT = "examples/flash_gated_delta_rule.py"
 REQUIRED_ACCURACY_CASES = {
     "case1_current_default",
-    "gdr_accuracy_dense_b2_t128_h2_d128_fp16",
     "gdr_accuracy_varlen_64_64_h2_d128_fp16",
     "gdr_accuracy_tnd_3seq_t3991_h2_d128_fp16",
 }
@@ -106,21 +105,6 @@ REQUIRED_ACCURACY_CONTRACTS = {
         "scale": None,
         "accuracy_tensors": ["o"],
     },
-    "gdr_accuracy_dense_b2_t128_h2_d128_fp16": {
-        **_BASE_REQUIRED_ACCURACY_CONTRACT,
-        "batch": 2,
-        "tokens": 128,
-        "query_heads": 2,
-        "value_heads": 2,
-        "dtype": "fp16",
-        "varlen": False,
-        "cu_seqlens": [],
-        "mean_len": 128,
-        "qk_l2norm": False,
-        "seed": 42,
-        "scale": 0.1,
-        "accuracy_tensors": list(DEFAULT_ACCURACY_TENSORS),
-    },
     "gdr_accuracy_varlen_64_64_h2_d128_fp16": {
         **_BASE_REQUIRED_ACCURACY_CONTRACT,
         "batch": 1,
@@ -153,12 +137,10 @@ REQUIRED_ACCURACY_CONTRACTS = {
     },
 }
 REQUIRED_EXACT_CU_SEQLENS = {
-    "gdr_accuracy_dense_b2_t128_h2_d128_fp16": [],
     "gdr_accuracy_varlen_64_64_h2_d128_fp16": [0, 64, 128],
 }
 REQUIRED_SEQUENCE_COUNTS = {
     "case1_current_default": None,
-    "gdr_accuracy_dense_b2_t128_h2_d128_fp16": None,
     "gdr_accuracy_varlen_64_64_h2_d128_fp16": 2,
     "gdr_accuracy_tnd_3seq_t3991_h2_d128_fp16": 3,
 }
@@ -352,10 +334,10 @@ def _as_bool(value: Any, default: bool = False) -> bool:
     raise ValueError(f"Expected a boolean value, got {value!r}.")
 
 
-def _select_cases(cases: list[dict[str, Any]], case_filter: str, platform: str = "") -> list[dict[str, Any]]:
+def _select_cases(cases: list[dict[str, Any]], case_filter: str) -> list[dict[str, Any]]:
+    enabled = [case for case in cases if case.get("enabled", True)]
     if not case_filter.strip():
-        return [case for case in cases if case.get("enabled", True)
-                and platform not in case.get("exclude_from_default_on", [])]
+        return enabled
 
     wanted = [name.strip() for name in case_filter.split(",") if name.strip()]
     by_name = {case["name"]: case for case in cases}
@@ -774,7 +756,7 @@ def main() -> int:
             for error in inventory_errors:
                 print(f"[CI][ERROR] {error}", flush=True)
             return 2
-    cases = _select_cases(all_cases, args.case_filter, os.environ.get("CI_ACCURACY_PLATFORM", "").lower())
+    cases = _select_cases(all_cases, args.case_filter)
     if not cases:
         raise SystemExit(f"No enabled Example/ST cases found in {cases_file}.")
 

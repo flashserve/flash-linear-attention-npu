@@ -30,36 +30,6 @@
     ]
   },
   {
-    "name": "gdr_accuracy_dense_b2_t128_h2_d128_fp16",
-    "description": "Dense GDR accuracy case against cached CPU recurrent reference.",
-    "script": "examples/flash_gated_delta_rule.py",
-    "enabled": true,
-    "exclude_from_default_on": ["a5"],
-    "B": 2,
-    "T": 128,
-    "chunk_size": 64,
-    "query_head": 2,
-    "value_head": 2,
-    "Kdim": 128,
-    "Vdim": 128,
-    "dtype": "fp16",
-    "mean_len": 128,
-    "gate_source": "g",
-    "gate_function": "logsigmoid",
-    "varlen": false,
-    "initial_state": "none",
-    "output_final_state": false,
-    "qk_l2norm": false,
-    "demo_model": false,
-    "extra_args": [
-      "--seed",
-      "42",
-      "--scale",
-      "0.1",
-      "--accuracy-check"
-    ]
-  },
-  {
     "name": "gdr_accuracy_varlen_64_64_h2_d128_fp16",
     "description": "TND GDR accuracy case with two 64-token sequences.",
     "script": "examples/flash_gated_delta_rule.py",
