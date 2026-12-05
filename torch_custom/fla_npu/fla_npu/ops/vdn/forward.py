@@ -52,7 +52,13 @@ def vdn_forward(q, k, v, beta, alpha, bounds, text_state=None, *, delta_rule="vd
     # The feature kernels use 32-bit offsets inside a tile. Include the
     # two-frame halo on either side before admitting a caller's tile limit.
     elements_per_frame = q.size(1) * q.size(2) * q.size(3)
-    safe_frames = max(1, (2**31 - 1) // elements_per_frame - 4)
+    addressable_frames = (2**31 - 1) // elements_per_frame
+    if short_conv or fuse_silu or fuse_qk_l2norm:
+        # Even the smallest tile must accommodate its real (clip-limited) halo.
+        min_span = min(q.size(0), 5) if short_conv else 1
+        if addressable_frames < min_span:
+            raise ValueError("VDN feature tile exceeds 32-bit element indexing")
+    safe_frames = max(1, addressable_frames - 4)
     if frame_tile > safe_frames:
         frame_tile = 1 << (safe_frames.bit_length() - 1)
     inverse_solver = None
