@@ -126,9 +126,25 @@ public:
             const uint64_t batch = task / td_.valueHeads;
             const uint64_t head = task % td_.valueHeads;
             const int32_t length = lengths_.GetValue(batch + 1);
-            if (length == 0) continue;
-            uint64_t start = lengths_.GetValue(0);
-            for (uint64_t b = 0; b < batch; ++b) start += lengths_.GetValue(b + 1);
+            if (length <= 0) continue;
+            // Graph replay can update metadata after host validation. Bound every
+            // token-based GM access against the captured query shape before RunHead.
+            const int32_t prefix = lengths_.GetValue(0);
+            if (prefix < 0 || static_cast<uint64_t>(prefix) > td_.totalTokens) continue;
+            uint64_t start = static_cast<uint64_t>(prefix);
+            bool valid = true;
+            for (uint64_t b = 0; b < batch; ++b) {
+                const int32_t priorLength = lengths_.GetValue(b + 1);
+                if (priorLength < 0 || static_cast<uint64_t>(priorLength) > td_.totalTokens - start) {
+                    valid = false;
+                    break;
+                }
+                start += static_cast<uint64_t>(priorLength);
+            }
+            if (!valid || static_cast<uint64_t>(length) > td_.totalTokens - start ||
+                (td_.checkpointWidth && static_cast<uint64_t>(length) > td_.checkpointWidth)) {
+                continue;
+            }
             RunHead(batch, head, start, static_cast<uint32_t>(length));
         }
         ReleaseEvents();
@@ -453,15 +469,17 @@ private:
         auto outputBf16 = ub_.GetWithOffset<bfloat16_t>(kHeadDim, kOutputBf16Offset + outBank * kBf16RowBytes);
         Cast(outputBf16, output, RoundMode::CAST_RINT, kHeadDim);
         const int32_t writeSlot = ub_.GetWithOffset<int32_t>(kWindowTokens, kWriteSlotsOffset).GetValue(token);
-        if constexpr (std::is_same<State, float>::value) {
-            CopyOutState(dst, static_cast<uint64_t>(writeSlot), head);
-        } else {
-            // Source was reclaimed on its preceding turn as a destination.
-            // All V reads above must finish before its upper half is reused.
-            PipeBarrier<PIPE_V>();
-            Cast(ub_.GetWithOffset<State>(kStateElements, src * kStateBankBytes + kSnapshotOffset), target,
-                 RoundMode::CAST_RINT, kStateElements);
-            CopyOutState(src, static_cast<uint64_t>(writeSlot), head);
+        if (writeSlot >= 0 && static_cast<uint64_t>(writeSlot) < td_.stateSlots) {
+            if constexpr (std::is_same<State, float>::value) {
+                CopyOutState(dst, static_cast<uint64_t>(writeSlot), head);
+            } else {
+                // Source was reclaimed on its preceding turn as a destination.
+                // All V reads above must finish before its upper half is reused.
+                PipeBarrier<PIPE_V>();
+                Cast(ub_.GetWithOffset<State>(kStateElements, src * kStateBankBytes + kSnapshotOffset), target,
+                     RoundMode::CAST_RINT, kStateElements);
+                CopyOutState(src, static_cast<uint64_t>(writeSlot), head);
+            }
         }
         SetFlag<HardEvent::V_MTE3>(outReady_[outBank]);
         WaitFlag<HardEvent::V_MTE3>(outReady_[outBank]);
@@ -473,8 +491,13 @@ private:
     __aicore__ inline void RunHead(uint64_t batch, uint64_t head, uint64_t start, uint32_t length)
     {
         const int32_t accepted = td_.hasAcceptedTokens ? accepted_.GetValue(batch) : 1;
+        // Validate before accepted - 1 participates in unsigned address arithmetic.
+        // Invalid metadata has no numerical result; skip this task instead of
+        // turning a bad state slot into an out-of-bounds GM access.
+        if (accepted <= 0 || static_cast<uint32_t>(accepted) > length) return;
         const uint64_t indexBase = td_.checkpointWidth ? batch * td_.checkpointWidth : start;
         const int32_t initial = indices_.GetValue(indexBase + static_cast<uint64_t>(accepted - 1));
+        if (initial < 0 || static_cast<uint64_t>(initial) >= td_.stateSlots) return;
         LoadState(static_cast<uint64_t>(initial), head);
         const float aLog = td_.hasALog ? aLog_.GetValue(head) : 0.0f;
         const float bias = td_.hasDtBias ? bias_.GetValue(head) : 0.0f;
