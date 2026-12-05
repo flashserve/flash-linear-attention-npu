@@ -8,6 +8,7 @@
 #include "register/op_impl_registry.h"
 #include "tiling/platform/platform_ascendc.h"
 #include "../../op_kernel/flash_kda_cp_fwd_tiling.h"
+#include "../../op_kernel/flash_kda_cp_fwd_tiling_key.h"
 #include "../../../../common/kcp_shmem/forward_window.h"
 
 namespace optiling {
@@ -223,7 +224,7 @@ ge::graphStatus TileFlashKdaCpFwd(gert::TilingContext* context)
     td->systemWorkspace = arch22 ? platform.GetLibApiWorkSpaceSize() : 0;
     workspace[0] = td->systemWorkspace + (arch22 ? workers * kNamedArch22WorkerBytes : 0);
     context->SetBlockDim(blocks);
-    context->SetTilingKey(0);
+    context->SetTilingKey(KcpShmem::EncodeForwardTilingKey(!arch22 && !td->useInputStrides));
     context->GetRawTilingData()->SetDataSize(sizeof(*td));
     return ge::GRAPH_SUCCESS;
 }

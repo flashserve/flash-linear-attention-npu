@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
 #include "kernel_operator.h"
 #include "flash_kda_cp_fwd_tiling.h"
+#include "flash_kda_cp_fwd_tiling_key.h"
 
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
 #ifndef CATLASS_ARCH
@@ -86,7 +87,8 @@ __aicore__ inline bool DecodeGather(GM_ADDR context, GM_ADDR meta, const FlashKd
 } // namespace
 #endif
 
-extern "C" __global__ __aicore__ void flash_kda_cp_fwd(
+template<bool CONTIGUOUS_HEAD_MAJOR>
+__global__ __aicore__ void flash_kda_cp_fwd(
     GM_ADDR commContext, GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR gate, GM_ADDR beta,
     GM_ADDR alpha, GM_ADDR bias, GM_ADDR offsets, GM_ADDR output, GM_ADDR finalState,
     GM_ADDR h0, GM_ADDR aqk, GM_ADDR akk, GM_ADDR gk, GM_ADDR w, GM_ADDR qg, GM_ADDR kg,
@@ -117,7 +119,9 @@ extern "C" __global__ __aicore__ void flash_kda_cp_fwd(
     gather.gateFlags = td.gateFlags;
     gather.queryScale = td.queryScale;
     gather.lowerBound = td.lowerBound;
-    gather.inputStrides = td.useInputStrides ? td.inputStrides : nullptr;
+    if constexpr (!CONTIGUOUS_HEAD_MAJOR) {
+        gather.inputStrides = td.useInputStrides ? td.inputStrides : nullptr;
+    }
     gather.saveFinal = td.saveFinal;
     if (td.saveTraining) {
         gather.caches = {h0, aqk, akk, td.disableRecompute ? gk : nullptr, td.disableRecompute ? w : nullptr,

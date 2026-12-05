@@ -12,8 +12,10 @@ rank 和全局序列边界确定。一个 rank 的首段可能接上游，发送
 | arch22 | 按 head 分配最多 16 组计算，有通信时预留一组。使用 Matmul 服务和每组 GM workspace。 |
 | arch35 | 按 head 分配最多 32 组，按 128 token 窗口推进 chunk32。计算占满时，末组的 AIV 在摘要、真实前向之间承担通信。 |
 
-入口解析 tiling，使用 TilingKey 0 和 MIX AIC 1:2 启动。Host tiling 选择
-工作组数、控制组和输入 stride，并算 arch22 的系统及用户 workspace。
+入口解析 tiling，以 MIX AIC 1:2 启动。Host tiling 选择工作组数、控制组和输入 stride，
+并算 arch22 的系统及用户 workspace。arch35 根据五个输入的实际 stride 选加载路径。
+符合 head-major 连续条件时用 TilingKey 1，通过编译期去掉通用 stride 分支。
+TilingKey 0 保留通用布局与 arch22 路径。两条加载路径共用分核、窗口流水和通信协议。
 
 Arch35 的本地窗口由 KCP 自己实例化。KCP 调度器确定当前本地段、head、入口状态及缓存地址，
 分别向 AIC 和 AIV 下发同一组窗口。窗口代码保留 chunk32 的 128-token 窗口和两对 chunk 的供数方式。
