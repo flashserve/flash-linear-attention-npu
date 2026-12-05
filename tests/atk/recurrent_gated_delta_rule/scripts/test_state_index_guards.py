@@ -149,17 +149,28 @@ def main() -> None:
         print("PASS graph-replay: legal replay matches eager; invalid metadata raises no device fault")
         return
 
+    if args.case == "valid-mixed":
+        # Repeat with identical inputs and a reset State to cover intermittent
+        # numerical corruption; one finite iteration alone is not sufficient.
+        for iteration in range(4):
+            state.zero_()
+            output = invoke(state)
+            torch.npu.synchronize()
+            if output.shape != (total_tokens, nv, dim):
+                raise AssertionError(f"unexpected output shape: {tuple(output.shape)}")
+            output_fp32 = output.float()
+            nan_count = int(torch.isnan(output_fp32).sum().item())
+            inf_count = int(torch.isinf(output_fp32).sum().item())
+            if nan_count or inf_count:
+                raise AssertionError(
+                    f"valid mixed iteration {iteration} produced NaN={nan_count}, Inf={inf_count}"
+                )
+            print(f"PASS valid-mixed iteration {iteration}: output shape and finite values", flush=True)
+        return
+
     output = invoke(state)
     torch.npu.synchronize()
-
-    if args.case == "valid-mixed":
-        if output.shape != (total_tokens, nv, dim):
-            raise AssertionError(f"unexpected output shape: {tuple(output.shape)}")
-        if not bool(torch.isfinite(output.float()).all()):
-            raise AssertionError("valid mixed batch produced non-finite output")
-        print(f"PASS {args.case}: output shape and finite values")
-    else:
-        print(f"PASS {args.case}: no device fault; invalid-input values are not checked")
+    print(f"PASS {args.case}: no device fault; invalid-input values are not checked")
 
 
 if __name__ == "__main__":
