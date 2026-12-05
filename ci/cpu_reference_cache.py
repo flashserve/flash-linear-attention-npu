@@ -19,11 +19,15 @@ def tensor_bytes(tensor):
 
 def input_digest(inputs):
     """Include actual ATK inputs, including directly generated tensors and nested attributes."""
+    import numpy as np
     import torch
 
     def describe(value):
         if isinstance(value, torch.Tensor):
             return [str(value.dtype), list(value.shape), hashlib.sha256(tensor_bytes(value)).hexdigest()]
+        if isinstance(value, (np.number, np.bool_, np.str_, np.bytes_)):
+            # ATK can materialize attributes such as lower_bound as NumPy scalars.
+            return {"numpy_dtype": value.dtype.str, "scalar_bytes": value.tobytes().hex()}
         if isinstance(value, dict):
             return {k: describe(v) for k, v in value.items()}
         if isinstance(value, (list, tuple)):
