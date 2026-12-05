@@ -76,6 +76,16 @@ module.exports = async function publishNpuCiStatus({ github, context, core }) {
       sequenceCount: null,
     },
     {
+      name: 'gdr_accuracy_dense_b2_t128_h2_d128_fp16',
+      contract: {
+        ...baseGdrContract,
+        batch: 2, tokens: 128, query_heads: 2, value_heads: 2,
+        dtype: 'fp16', varlen: false, mean_len: 128, qk_l2norm: false,
+        seed: 42, scale: 0.1, accuracy_tensors: allAccuracyTensors,
+      },
+      sequenceCount: null,
+    },
+    {
       name: 'gdr_accuracy_varlen_64_64_h2_d128_fp16',
       contract: {
         ...baseGdrContract,

@@ -59,6 +59,7 @@ METRIC_THRESHOLD_FIELDS = {
 DEFAULT_EXAMPLE_SCRIPT = "examples/flash_gated_delta_rule.py"
 REQUIRED_ACCURACY_CASES = {
     "case1_current_default",
+    "gdr_accuracy_dense_b2_t128_h2_d128_fp16",
     "gdr_accuracy_varlen_64_64_h2_d128_fp16",
     "gdr_accuracy_tnd_3seq_t3991_h2_d128_fp16",
 }
@@ -105,6 +106,21 @@ REQUIRED_ACCURACY_CONTRACTS = {
         "scale": None,
         "accuracy_tensors": ["o"],
     },
+    "gdr_accuracy_dense_b2_t128_h2_d128_fp16": {
+        **_BASE_REQUIRED_ACCURACY_CONTRACT,
+        "batch": 2,
+        "tokens": 128,
+        "query_heads": 2,
+        "value_heads": 2,
+        "dtype": "fp16",
+        "varlen": False,
+        "cu_seqlens": [],
+        "mean_len": 128,
+        "qk_l2norm": False,
+        "seed": 42,
+        "scale": 0.1,
+        "accuracy_tensors": list(DEFAULT_ACCURACY_TENSORS),
+    },
     "gdr_accuracy_varlen_64_64_h2_d128_fp16": {
         **_BASE_REQUIRED_ACCURACY_CONTRACT,
         "batch": 1,
@@ -137,10 +153,12 @@ REQUIRED_ACCURACY_CONTRACTS = {
     },
 }
 REQUIRED_EXACT_CU_SEQLENS = {
+    "gdr_accuracy_dense_b2_t128_h2_d128_fp16": [],
     "gdr_accuracy_varlen_64_64_h2_d128_fp16": [0, 64, 128],
 }
 REQUIRED_SEQUENCE_COUNTS = {
     "case1_current_default": None,
+    "gdr_accuracy_dense_b2_t128_h2_d128_fp16": None,
     "gdr_accuracy_varlen_64_64_h2_d128_fp16": 2,
     "gdr_accuracy_tnd_3seq_t3991_h2_d128_fp16": 3,
 }

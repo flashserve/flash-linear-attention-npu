@@ -140,7 +140,7 @@ class RunExampleStCasesTest(unittest.TestCase):
             runner._build_command(SCRIPT_PATH.parents[1], 0, case)
 
     def test_required_report_invariants_change_runner_result_to_failure(self):
-        case = self._required_case("gdr_accuracy_varlen_64_64_h2_d128_fp16")
+        case = self._required_case("gdr_accuracy_dense_b2_t128_h2_d128_fp16")
         complete_lines = ["accuracy check:\n"]
         for tensor in runner.DEFAULT_ACCURACY_TENSORS:
             tol_field, cos_min_field = runner.METRIC_THRESHOLD_FIELDS[tensor]
