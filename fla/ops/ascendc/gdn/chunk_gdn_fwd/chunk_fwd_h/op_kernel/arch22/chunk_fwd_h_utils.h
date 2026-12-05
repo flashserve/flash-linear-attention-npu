@@ -116,13 +116,14 @@ public:
     BlockEpilogue(Arch::Resource<ArchTag> &resource)
     {
 
+        // 下一 chunk 依赖本槽的 FP32 state，V1 临时区必须避开 hUpdate。
         constexpr uint32_t CALC_BUF_OFFSET = 0;
         constexpr uint32_t PING_BUF_0_OFFSET = 32 * 1024;
-        constexpr uint32_t PING_BUF_3_OFFSET = 80 * 1024;
+        constexpr uint32_t PING_BUF_3_OFFSET = 156 * 1024;
         constexpr uint32_t PONG_BUF_0_OFFSET = 96 * 1024;
-        constexpr uint32_t PONG_BUF_3_OFFSET = 144 * 1024;
-        constexpr uint32_t PING_G_INPUT_BUF_OFFSET = 164 * 1024;
-        constexpr uint32_t PONG_G_INPUT_BUF_OFFSET = 165 * 1024;
+        constexpr uint32_t PONG_BUF_3_OFFSET = 172 * 1024;
+        constexpr uint32_t PING_G_INPUT_BUF_OFFSET = 72 * 1024;
+        constexpr uint32_t PONG_G_INPUT_BUF_OFFSET = 73 * 1024;
 
         calcUbTensor = resource.ubBuf.template GetBufferByByte<float>(CALC_BUF_OFFSET);
 
@@ -186,7 +187,7 @@ public:
         } else {
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID2 + pingpongFlag);
         }
-        // fp32 存终态时全块直读 state：首块读初态，其余块读上块写入 finalState 槽，免 bf16 往返
+        // 从 BF16 H 恢复 state 会丢失 FP32 递推精度；无初态首块仍需读取预置的零 H。
         const bool directStateLoad = std::is_same<FinalStateElement, float>::value &&
             storeFinalState && (!isInitialState || useInitialState);
         if (!directStateLoad) {
@@ -229,19 +230,29 @@ public:
         Arch::CrossCoreWaitFlag(cube2Done);
         if constexpr (std::is_same<FinalStateElement, float>::value) {
             if (directStateLoad) {
-                // 须在 cube2Done 后直读：calcUb 与 V1 共用该区。本 DataCopy 是 MTE2
-                // 对 calcUb 的写，前置双保险缺一不可：上方 WaitFlag<V_S>(ID3) 已阻塞
-                // 标量发射至 V 队列整体排空（覆盖另一槽位 Vnew 的 calcUb 使用）；
-                // cube2Done→vec1Done 链保证同槽 V1 排空。
-                AscendC::GlobalTensor<FinalStateElement> stateSrc =
-                    isInitialState ? initialState[offsetH] : finalStateThisSubBlock;
-                AscendC::DataCopy(calcUbTensor, stateSrc, mActualThisSubBlock * nActual);
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2 + pingpongFlag);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2 + pingpongFlag);
+                // calcUb 仍可能被 V1 使用，须等 cube2Done 保证其经 vec1Done 完成后再复用。
+                if (isInitialState) {
+                    AscendC::GlobalTensor<FinalStateElement> stateSrc = initialState[offsetH];
+                    AscendC::DataCopy(calcUbTensor, stateSrc, mActualThisSubBlock * nActual);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2 + pingpongFlag);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2 + pingpongFlag);
+                    AscendC::Muls(calcUbTensor, calcUbTensor, muls, mActualThisSubBlock * nActual);
+                    AscendC::PipeBarrier<PIPE_V>();
+                } else {
+                    AscendC::Muls(calcUbTensor, hUpdateUbTensor, muls, mActualThisSubBlock * nActual);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    // hUpdate 随后由 MTE2 覆盖，必须先确认本次驻留 state 读取已完成。
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1 + pingpongFlag);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1 + pingpongFlag);
+                }
+            } else {
+                AscendC::Muls(calcUbTensor, calcUbTensor, muls, mActualThisSubBlock * nActual);
+                AscendC::PipeBarrier<PIPE_V>();
             }
+        } else {
+            AscendC::Muls(calcUbTensor, calcUbTensor, muls, mActualThisSubBlock * nActual);
+            AscendC::PipeBarrier<PIPE_V>();
         }
-        AscendC::Muls(calcUbTensor, calcUbTensor, muls, mActualThisSubBlock * nActual);
-        AscendC::PipeBarrier<PIPE_V>();
 
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0 + pingpongFlag);
         AscendC::DataCopy(hUpdateUbTensor, hUpdateInputThisSubBlock, mActualThisSubBlock * nActual);
@@ -258,12 +269,11 @@ public:
                 AscendC::DataCopy(finalStateThisSubBlock, hUpdateUbTensor, mActualThisSubBlock * nActual);
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0 + pingpongFlag);
             } else if (storeFinalState) {
-                // 中间块：state 落 finalState 槽传下块（事件同终块，释放改 MTE3_MTE2 等两处读完成）
+                // 即使不写中间 finalState，也须保留 ID0 信用，否则后续 V1 或空行核会一直等待。
                 AscendC::Cast(hUbTensor, hUpdateUbTensor, AscendC::RoundMode::CAST_RINT, mActualThisSubBlock * nActual);
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0 + pingpongFlag);
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0 + pingpongFlag);
-                AscendC::DataCopy(finalStateThisSubBlock, hUpdateUbTensor, mActualThisSubBlock * nActual);
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0 + pingpongFlag);
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2 + pingpongFlag);
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2 + pingpongFlag);
@@ -344,16 +354,17 @@ public:
     BlockEpilogue(Arch::Resource<ArchTag> &resource)
     {
 
+        // V1 会先于下一次 V2 执行，临时区若与 hUpdate 共址就会破坏尚未消费的 state。
         constexpr uint32_t CALC_BUF_OFFSET = 0;
-        constexpr uint32_t PING_BUF_0_OFFSET = 32 * 1024;
+        constexpr uint32_t PING_BUF_0_OFFSET = 80 * 1024;
         constexpr uint32_t PING_BUF_2_OFFSET = 64 * 1024;
-        constexpr uint32_t PONG_BUF_0_OFFSET = 96 * 1024;
+        constexpr uint32_t PONG_BUF_0_OFFSET = 140 * 1024;
         constexpr uint32_t PONG_BUF_2_OFFSET = 128 * 1024;
-        constexpr uint32_t PING_G_BUF_OFFSET = 160 * 1024;
-        constexpr uint32_t PONG_G_BUF_OFFSET = 161 * 1024;
-        constexpr uint32_t PING_G_SUB_BUF_OFFSET = 162 * 1024;
-        constexpr uint32_t PONG_G_SUB_BUF_OFFSET = 163 * 1024;
-        constexpr uint32_t SHARE_BUF_OFFSET = 166 * 1024;
+        constexpr uint32_t PING_G_BUF_OFFSET = 136 * 1024;
+        constexpr uint32_t PONG_G_BUF_OFFSET = 137 * 1024;
+        constexpr uint32_t PING_G_SUB_BUF_OFFSET = 138 * 1024;
+        constexpr uint32_t PONG_G_SUB_BUF_OFFSET = 139 * 1024;
+        constexpr uint32_t SHARE_BUF_OFFSET = 74 * 1024;
 
         calcUbTensor = resource.ubBuf.template GetBufferByByte<float>(CALC_BUF_OFFSET);
 
