@@ -37,3 +37,8 @@ No GM cast intermediate is allocated for Finalize. L0 and public ACLNN both
 require gradient descriptors to match their respective inputs. The total
 recompute branch retains its own FP32 conversions and passes original inputs
 to Finalize. A5 legacy keeps its existing dt_bias restrictions and implementation.
+
+
+## 输出约束
+
+- 输出张量不支持非连续（带 stride/offset），调用方需保证输出连续。
