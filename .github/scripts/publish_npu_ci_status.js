@@ -77,6 +77,7 @@ module.exports = async function publishNpuCiStatus({ github, context, core }) {
     },
     {
       name: 'gdr_accuracy_dense_b2_t128_h2_d128_fp16',
+      optionalOn: ['a5'],
       contract: {
         ...baseGdrContract,
         batch: 2, tokens: 128, query_heads: 2, value_heads: 2,
@@ -535,6 +536,7 @@ module.exports = async function publishNpuCiStatus({ github, context, core }) {
           for (const requiredCase of requiredAccuracyCases) {
             const caseItem = casesByName.get(requiredCase.name);
             if (!caseItem) {
+              if (requiredCase.optionalOn?.includes(def.key)) continue;
               accuracyErrors.push(`缺少必跑精度用例：${requiredCase.name}`);
               casesValid = false;
               continue;

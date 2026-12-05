@@ -70,6 +70,7 @@ class WorkflowResultPresentationTest(unittest.TestCase):
         missing_stage_report=False,
         accuracy_failure=False,
         missing_required_case=False,
+        missing_dense_on=None,
         altered_required_contract=False,
         invalid_required_boundaries=False,
         missing_required_metric=False,
@@ -458,8 +459,10 @@ class WorkflowResultPresentationTest(unittest.TestCase):
                             "exit_code": None,
                             "reason": "prerequisite gdr-example-st failed",
                         }
-                if missing_required_case and platform == "a5":
-                    report["cases"] = report["cases"][1:]
+                if (missing_required_case and platform == "a5") or platform == missing_dense_on:
+                    name = ("gdr_accuracy_dense_b2_t128_h2_d128_fp16"
+                            if platform == missing_dense_on else "case1_current_default")
+                    report["cases"] = [case for case in report["cases"] if case["name"] != name]
                     report["summary"].update(
                         total=3,
                         passed=3,
@@ -2126,6 +2129,17 @@ globalThis.core = { setFailed: (message) => records.push({ kind: 'failed', paylo
         self._assert_statuses(records, ["failure"] * 6)
         self.assertIn("分项结果未生成", comment)
         self.assertTrue(any(item["kind"] == "failed" for item in records))
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required")
+    def test_dense_accuracy_is_optional_only_on_a5(self):
+        for platform in ("a2", "a5"):
+            with self.subTest(platform=platform):
+                completed, comment, records = self._run_finalize_script(missing_dense_on=platform)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                expected = ["success"] * 6 if platform == "a5" else ["success"] * 4 + ["failure"] * 2
+                self._assert_statuses(records, expected)
+                if platform == "a2":
+                    self.assertIn("缺少必跑精度用例：gdr_accuracy_dense_b2_t128_h2_d128_fp16", comment)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required")
     def test_finalize_script_rejects_missing_required_accuracy_case(self):
