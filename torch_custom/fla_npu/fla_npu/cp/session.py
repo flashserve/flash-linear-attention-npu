@@ -9,6 +9,8 @@ from weakref import WeakKeyDictionary
 KCP_FORWARD_MODES = {
     "all_gather_em": 1,
     "ptp_scan_em": 2,
+    "ptp_direct_em": 3,
+    "all_gather_pruned_em": 4,
 }
 MAX_I32 = (1 << 31) - 1
 MAX_I64 = (1 << 63) - 1
@@ -340,7 +342,7 @@ def create_flash_kda_cp_session(*, cp_group, num_heads):
     group = _control_group(cp_group)
     rank, world = dist.get_rank(group), dist.get_world_size(group)
     mode = os.environ.get("FLA_NPU_KCP_SHMEM_ENGINE", "mte")
-    exchange_mode = KCP_FORWARD_MODES.get(os.environ.get("FLA_NPU_KCP_EXCHANGE_MODE", "all_gather_em"))
+    exchange_mode = KCP_FORWARD_MODES.get(os.environ.get("FLA_NPU_KCP_EXCHANGE_MODE", "all_gather_pruned_em"))
     transport = {"mte": 1, "rdma": 2, "mte-roce": 3}.get(mode)
     error = None
     try:

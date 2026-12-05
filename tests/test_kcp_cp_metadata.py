@@ -81,6 +81,26 @@ class KcpMetadataTests(unittest.TestCase):
                     for source in range(rank - context.pre_num_ranks, rank):
                         self.assertEqual(sources[source], 1)
 
+    def test_direct_send_and_receive_ranges_match_every_packed_sequence_edge(self):
+        tokens_per_rank = 2
+        for world in (2, 3, 4, 5):
+            total = world * tokens_per_rank
+            for mask in range(1 << (total - 1)):
+                cuts = [0, *(i for i in range(1, total) if mask & (1 << (i - 1))), total]
+                parts = [metadata.build_contiguous_metadata(cuts, rank=r, world_size=world)
+                         for r in range(world)]
+                sent = {(rank, peer) for rank, part in enumerate(parts)
+                        for peer in range(rank + 1, rank + part.post_num_ranks + 1)}
+                received = {(source, rank) for rank, part in enumerate(parts)
+                            for source in range(rank - part.pre_num_ranks, rank)}
+                expected = set()
+                for left, right in zip(cuts, cuts[1:]):
+                    first = left // tokens_per_rank
+                    last = (right - 1) // tokens_per_rank
+                    expected.update((source, peer) for source in range(first, last)
+                                    for peer in range(source + 1, last + 1))
+                self.assertEqual((sent, received), (expected, expected), (world, cuts))
+
     def test_local_three_segment_boundary_and_dependencies(self):
         cuts = [0, 320, 384, 1024]
         context = metadata.build_contiguous_metadata(cuts, rank=1, world_size=4)

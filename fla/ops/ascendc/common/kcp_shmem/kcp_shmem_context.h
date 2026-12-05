@@ -11,6 +11,8 @@ enum ExchangeMode : uint32_t {
     kExchangeNone = 0,
     kExchangeAllGather = 1,
     kExchangeScan = 2,
+    kExchangeDirect = 3,
+    kExchangeGatherPruned = 4,
 };
 constexpr int32_t kBatchOffsets = 11;
 constexpr int32_t kBatchOverhead = kBatchOffsets + 1;

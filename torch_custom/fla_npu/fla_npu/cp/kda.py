@@ -6,7 +6,7 @@ import sys
 from typing import TYPE_CHECKING, NamedTuple
 
 from .context import FlashKdaCpContext
-from .session import _agree, _require_eager
+from .session import KCP_FORWARD_MODES, _agree, _require_eager
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -136,7 +136,7 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
                               any(tensor is not None and tensor.requires_grad
                                   for tensor in (*raw_inputs, A_log, dt_bias)))
             if needs_backward:
-                if shmem.exchange_mode != 1:
+                if shmem.exchange_mode == KCP_FORWARD_MODES["ptp_scan_em"]:
                     raise NotImplementedError("KCP training caches require a SHMEM AllGather session")
                 if not shmem.supports_training_caches:
                     raise NotImplementedError("KCP training caches currently require Ascend 950")

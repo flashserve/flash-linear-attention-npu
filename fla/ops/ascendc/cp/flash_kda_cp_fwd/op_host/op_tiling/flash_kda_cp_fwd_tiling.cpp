@@ -111,7 +111,7 @@ ge::graphStatus TileFlashKdaCpFwd(gert::TilingContext* context)
         !layout || *layout < 0 || *layout > 3 || !pre || !post || !exchange ||
         !saveTraining || !disableRecompute || !savedChunks || !stateVFirst ||
         *pre < 0 || *pre >= world || *post < 0 || *post >= world ||
-        *exchange < kExchangeNone || *exchange > kExchangeScan ||
+        *exchange < kExchangeNone || *exchange > kExchangeGatherPruned ||
         (*exchange == kExchangeNone && (*pre != 0 || *post != 0))) {
         return invalid("CP tiling attributes", "ranks=" + std::to_string(world) +
             "; expected valid rank counts, a positive epoch, valid layout/scale/lower bound and exchange attributes");
@@ -198,7 +198,8 @@ ge::graphStatus TileFlashKdaCpFwd(gert::TilingContext* context)
         }
 
     }
-    const uint32_t control = *exchange != kExchangeNone;
+    const bool localDirect = *exchange == kExchangeDirect && *pre == 0 && *post == 0;
+    const uint32_t control = *exchange != kExchangeNone && !localDirect;
     const uint32_t cores = platform.GetCoreNumAic();
     auto* workspace = context->GetWorkspaceSizes(1);
     if ((arch != NpuArch::DAV_2201 && arch != NpuArch::DAV_3510) || cores <= control || !workspace ||

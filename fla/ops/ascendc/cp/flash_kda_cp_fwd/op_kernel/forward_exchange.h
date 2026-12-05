@@ -84,8 +84,11 @@ __aicore__ inline void GatherSend(const GatherForward& p)
     if (p.postNumRanks != 0) {
         TraceGather(0);
     }
+    const bool direct = p.exchangeMode == kExchangeDirect;
+    const uint32_t begin = direct ? p.rank + 1 : 0;
+    const uint32_t end = direct ? p.rank + p.postNumRanks + 1 : p.ranks;
     bool started = false;
-    for (uint32_t peer = 0; peer < p.ranks && healthy; ++peer) {
+    for (uint32_t peer = begin; peer < end && healthy; ++peer) {
         if (peer == p.rank) {
             continue;
         }
@@ -95,7 +98,10 @@ __aicore__ inline void GatherSend(const GatherForward& p)
             Mark(credit, 0U);
             aclshmem_quiet();
             const uint32_t pe = p.rankToPe[peer];
-            if (p.postNumRanks != 0) {
+            const bool needsSummary = peer > p.rank && peer - p.rank <= p.postNumRanks;
+            const bool hasPayload = p.postNumRanks != 0 &&
+                (p.exchangeMode == kExchangeAllGather || needsSummary);
+            if (hasPayload) {
                 if (!started) {
                     TraceGather(1);
                     started = true;
@@ -105,7 +111,7 @@ __aicore__ inline void GatherSend(const GatherForward& p)
             // Signal-only sends hold the same credit. The READY line itself
             // must not be overwritten before the receiver observes this epoch.
             Publish(p.arena + p.window.ready + uint64_t{p.rank} * kLine,
-                    p.arena + p.window.staging, p.epoch, pe, p.postNumRanks != 0);
+                    p.arena + p.window.staging, p.epoch, pe, hasPayload);
         }
     }
     Mark(sent, healthy ? p.epoch : kError);
@@ -117,8 +123,11 @@ __aicore__ inline void GatherReceive(const GatherForward& p)
     if (Wait(received, kError)) {
         return;
     }
+    const bool direct = p.exchangeMode == kExchangeDirect;
+    const uint32_t begin = direct ? p.firstSource : 0;
+    const uint32_t end = direct ? p.rank : p.ranks;
     bool healthy = true;
-    for (uint32_t source = 0; source < p.ranks && healthy; ++source) {
+    for (uint32_t source = begin; source < end && healthy; ++source) {
         if (source != p.rank) {
             const bool required = source >= p.firstSource && source < p.rank;
             healthy = Wait(p.arena + p.window.ready + uint64_t{source} * kLine, p.epoch, 1, required);
@@ -134,7 +143,10 @@ __aicore__ inline void GatherRelease(const GatherForward& p)
 {
     const bool received = Wait(p.arena + p.window.received, p.epoch);
     if (received) {
-        for (uint32_t source = 0; source < p.ranks; ++source) {
+        const bool direct = p.exchangeMode == kExchangeDirect;
+        const uint32_t begin = direct ? p.firstSource : 0;
+        const uint32_t end = direct ? p.rank : p.ranks;
+        for (uint32_t source = begin; source < end; ++source) {
             if (source != p.rank) {
                 Publish(p.arena + p.window.free + uint64_t{p.rank} * kLine,
                         p.arena + p.window.staging + kLine, 1U, p.rankToPe[source]);

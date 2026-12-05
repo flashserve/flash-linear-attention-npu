@@ -39,6 +39,20 @@ Arch35 的本地窗口由 KCP 自己实例化。KCP 调度器确定当前本地�
 和信号。每次成功下发推进一次 epoch，换批继续复用窗口。无跨卡依赖时执行
 本地计算并发布完成标志。关闭会话先封住后续提交，再排空 Host 队列与设备流。
 
+### 按需直发与收发槽复用
+
+连续等分下，本卡首段接收 `[rank-pre, rank)` 内的摘要，本卡尾段发送给
+`(rank, rank+post]`。完整的本地序列可以在传输期间先算。真实初态仍按逻辑来源
+从前到后合成。出站尾段和入站首段可以属于不同序列。
+
+`all_gather_pruned_em` 只裁剪载荷，保留原有全组 READY/FREE。
+`ptp_direct_em` 的发送、接收等待和归还 FREE 都只覆盖本批实际依赖边。
+本卡的 pre 和 post 都为零时，直接执行本地调度，照常写本轮完成标记。
+
+两个策略沿用 AllGather 的来源槽和信号位置，每个槽用 FREE 标记复用权，
+READY 指明当前调用代次。跳过的边不改其槽和信号，重新使用时等待已有 FREE，
+按本次 epoch 验证 READY。窗口在 session 建立时分配，按 rank 和 head 容量确定。
+
 ## 构建及运行期开关说明
 
 | 开关 | 缺省和范围 |
@@ -51,7 +65,7 @@ Arch35 的本地窗口由 KCP 自己实例化。KCP 调度器确定当前本地�
 | `FLA_KCP_SCAN_PREPARE_RECEIVER`、`FLA_KCP_SCAN_PREPARE_MTE_CONTROL` | 试验构建可提前准备接收端，后一个开关依赖前一个开启。默认关闭。 |
 | `FLA_KCP_REUSE_ZERO_TAIL` | A5 推理默认复用零初态的出站尾段。设为 0 可复测两遍路径。 |
 | `FLA_KCP_SCAN_SCORE_OVERLAP`、`FLA_KCP_SCAN_RELEASE_DELTA`、`FLA_KCP_SCAN_EARLY_WU` | A5 L1 摘要的流水选项。默认开启 SCORE 和 DELTA，AIC 提前计算下一对 chunk 的 K/K 得分，AIV 在窗口缓冲可覆盖后提前放行 Delta。设为 0 可分别关闭。EARLY_WU 默认关闭。 |
-| `FLA_NPU_KCP_EXCHANGE_MODE`、`FLA_NPU_KCP_SHMEM_ENGINE` | 建 session 时读取，默认 `all_gather_em` 和 `mte`。各 rank 需一致，非法值会报告。 |
+| `FLA_NPU_KCP_EXCHANGE_MODE`、`FLA_NPU_KCP_SHMEM_ENGINE` | 建 session 时读取，默认 `all_gather_pruned_em` 和 `mte`。默认只裁 E/M 载荷，保留全组 READY/FREE。通信策略取值见接口说明，各 rank 需一致。 |
 | `FLA_NPU_OP_API_LIBS`、`FLA_NPU_OP_API_LIB` | 既有 OPP 库定位设置，预检优先使用 wheel 的运行时库列表。 |
 
 ## 验证矩阵

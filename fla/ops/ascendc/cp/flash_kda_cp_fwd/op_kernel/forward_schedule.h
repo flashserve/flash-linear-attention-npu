@@ -100,7 +100,8 @@ template<bool Cube, class Compute>
 __aicore__ inline void RunForwardSchedule(const GatherForward& p, Compute& work, uint32_t worker, uint32_t lane)
 {
     const bool compute = worker < p.workers;
-    if (p.exchangeMode == kExchangeNone) {
+    const bool localDirect = p.exchangeMode == kExchangeDirect && p.firstSource == p.rank && p.postNumRanks == 0;
+    if (p.exchangeMode == kExchangeNone || localDirect) {
         if (compute) {
             for (uint32_t segment = 0; segment < p.segments; ++segment) {
                 work.RunSegment(segment, false);

@@ -31,11 +31,33 @@ def copy_device_bytes(destination, address, size):
 def read_gather_h0(context, descriptor, heads):
     """Read the first-segment initial state after the private window has drained."""
     base = descriptor[2] & ((1 << 64) - 1)
-    slots = context.world_size if descriptor[0] == 1 else (context.world_size - 1).bit_length() + 1
+    slots = (context.world_size - 1).bit_length() + 1 if descriptor[0] == 2 else context.world_size
     address = base + slots * context.num_heads * 2 * 128 * 128 * 4
     state = torch.empty((1, heads, 128, 128), dtype=torch.float32, device="cpu")
     copy_device_bytes(state.data_ptr(), address, state.numel() * state.element_size())
     return state
+
+
+def check_source_slots(descriptor, batch, epoch):
+    rank, world = descriptor[1], len(descriptor) - 5
+    # The source-indexed window ends with READY, FREE, two staging lines
+    # and three local completion lines. Check after every rank has drained.
+    words_per_line = 8
+    base = descriptor[2] & ((1 << 64) - 1)
+    start = base + descriptor[3] - (2 * world + 5) * 32
+    flags = (ctypes.c_uint32 * (2 * world * words_per_line))()
+    copy_device_bytes(ctypes.addressof(flags), start, ctypes.sizeof(flags))
+    first = rank - batch.metadata.pre_num_ranks
+    for source in range(world):
+        line = source * words_per_line
+        required = batch.exchange_mode != 0 and first <= source < rank
+        expected_ready = required if descriptor[0] == 3 else batch.exchange_mode != 0 and source != rank
+        if (flags[line] == epoch) != expected_ready:
+            raise AssertionError(f"epoch {epoch}, source {source}: unexpected READY {flags[line]}")
+        if expected_ready and flags[line + 1] != required:
+            raise AssertionError(f"epoch {epoch}, source {source}: unexpected payload flag {flags[line + 1]}")
+        if flags[(world + source) * words_per_line] != 1:
+            raise AssertionError(f"epoch {epoch}, peer {source}: slot credit was not returned")
 
 
 def read_farthest_scan_slot_e(context, descriptor, heads):
@@ -172,7 +194,7 @@ def run(args):
     try:
         descriptor = context._shmem.host.read_context(context._shmem.handle, world)
         if (len(descriptor) != 5 + world or descriptor[0] != context._shmem.exchange_mode
-                or descriptor[0] not in (1, 2) or descriptor[1] != rank):
+                or descriptor[0] not in (1, 2, 3, 4) or descriptor[1] != rank):
             raise AssertionError("expected the named forward arena descriptor")
         batches = [
             (65, (0, 65 * world)),
@@ -185,6 +207,13 @@ def run(args):
             batches.append((128, (0, 160, 192, 128 * world)))
             end = 65 * world
             batches.extend([(65, (0, 130, end)), (65, (0, 65, 195, end)), (65, (0, 130, end))])
+        if descriptor[0] in (3, 4) and world >= 3:
+            # Skip the 0 -> 1 slot for two epochs, then use it again.
+            t = 65
+            rank_cuts = tuple(range(0, t * (world + 1), t))
+            first_edge = (0, *rank_cuts[2:])
+            next_edge = (*rank_cuts[:2], *rank_cuts[3:])
+            batches.extend((t, cuts) for cuts in (first_edge, rank_cuts, next_edge, first_edge))
         if args.boundary_sweep:
             batches.extend((tokens, (0, tokens * world)) for tokens in (31, 32, 33, 64, 127, 128, 129))
         batches.append((65, (0, 65 * world)))
@@ -317,6 +346,16 @@ def run(args):
                         dist.all_gather_object(failures, failure)
                     if any(failures):
                         raise RuntimeError(" | ".join(reason for reason in failures if reason))
+                    if descriptor[0] in (3, 4):
+                        failure = None
+                        try:
+                            check_source_slots(descriptor, batch, epoch)
+                        except Exception as exc:
+                            failure = f"rank {rank}: {exc}"
+                        with torch.inference_mode(False):
+                            dist.all_gather_object(failures, failure)
+                        if any(failures):
+                            raise AssertionError(" | ".join(reason for reason in failures if reason))
                 if args.gather_layout in ("TND", "NTD"):
                     out = out.unsqueeze(0)
                 results.append((out, state, saved_h0, fwd.h))

@@ -96,7 +96,7 @@ int ValidateCreate(const KcpHostConfig* config, const int64_t* peers)
         config->world > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) ||
         config->rank >= config->world || !config->heads || config->heads > 128 ||
         config->transport < 1 || config->transport > 3 || config->exchange_mode < kExchangeAllGather ||
-        config->exchange_mode > kExchangeScan ||
+        config->exchange_mode > kExchangeGatherPruned ||
         !CurrentDevice(config->device)) {
         return Status("invalid KCP session configuration or current device", kArgumentError);
     }

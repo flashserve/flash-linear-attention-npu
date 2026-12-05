@@ -51,11 +51,20 @@ available. The library links to SHMEM and CANN and can also be called
 from a native C++ program.
 Stable resolves the same installed library and borrows the live device
 descriptor for ACLNN. The Host session assigns the epoch and manages the forward window.
-The named protocol uses `1=ALL_GATHER_EM` and `2=PTP_SCAN_EM` as the
-window formats. The internal configuration `FLA_NPU_KCP_EXCHANGE_MODE`
-selects `all_gather_em` (default) or `ptp_scan_em` at session creation.
+The internal configuration `FLA_NPU_KCP_EXCHANGE_MODE` selects a strategy at
+session creation. The descriptor carries the strategy value and the corresponding
+window size.
+
+| Value | Strategy | Window and exchange |
+| --- | --- | --- |
+| 1 | `all_gather_em` | Source-indexed window, full READY/FREE exchange and all active summaries sent to all peers |
+| 2 | `ptp_scan_em` | Round-indexed window and doubling scan |
+| 3 | `ptp_direct_em` | Comparison mode with payload and READY/FREE only on dependency edges |
+| 4 | `all_gather_pruned_em` (default) | Source-indexed window, payload only on dependency edges and full READY/FREE exchange |
+
 A batch without a cross-rank dependency uses `0=NONE`. The Host session
-generates `epoch` independently of the batch.
+generates `epoch` independently of the batch. The source-indexed paths use
+the same ACLNN signature and support the existing forward cache policies.
 
 The session reserves fixed-size worker scratch based on head capacity,
 with up to 32 groups at 256 KiB each. A5 schedules up to 32 groups over

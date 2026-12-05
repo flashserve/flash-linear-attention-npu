@@ -79,11 +79,11 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (epoch < 1 || epoch > kMaxHostEpoch || partitionLayout != 0 || frontNumSeqs != 0 ||
-        exchangeMode < kExchangeNone || exchangeMode > kExchangeScan) {
+        exchangeMode < kExchangeNone || exchangeMode > kExchangeGatherPruned) {
         const auto reason = "epoch=" + std::to_string(epoch) + ", partitionLayout=" +
             std::to_string(partitionLayout) + ", frontNumSeqs=" + std::to_string(frontNumSeqs) +
             ", exchangeMode=" + std::to_string(exchangeMode) +
-            "; expected positive INT32 epoch, contiguous partition (0, 0) and exchangeMode in [0, 2]";
+            "; expected positive INT32 epoch, contiguous partition (0, 0) and exchangeMode in [0, 4]";
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(kOpName, "CP attributes", reason);
         return ACLNN_ERR_PARAM_INVALID;
     }

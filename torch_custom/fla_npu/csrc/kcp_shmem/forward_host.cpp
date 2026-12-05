@@ -63,7 +63,7 @@ extern "C" int kcp_shmem_initialize_windows(const uint8_t* bytes, size_t capacit
     uint32_t pe, uint32_t world, uint32_t mode, uint32_t heads, uint32_t exchangeMode)
 {
     if (world < 2 || world > INT32_MAX || heads == 0 || heads > 128 || mode == 0 ||
-        exchangeMode < kExchangeAllGather || exchangeMode > kExchangeScan) {
+        exchangeMode < kExchangeAllGather || exchangeMode > kExchangeGatherPruned) {
         return ACLSHMEM_INVALID_VALUE;
     }
     const uint64_t bytesNeeded = BuildGatherWindow(world, heads, exchangeMode).bytes;
