@@ -1,0 +1,5 @@
+add_op_to_compiled_list()
+if(BUILD_OPEN_PROJECT)
+    target_sources(op_host_aclnn PRIVATE glm_kda_verify_fused_def.cpp)
+endif()
+add_modules_sources(OPTYPE glm_kda_verify_fused ACLNNTYPE aclnn)
