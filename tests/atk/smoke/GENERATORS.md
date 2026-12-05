@@ -33,7 +33,7 @@ cmp "$dir/$arch/cases.json" "$dest"
 
 `--smoke-arch` 选择上述历史冒烟清单。各算子原有的候选用例生成入口和对应 YAML 仍可用于扩展设计空间。
 
-`merge_fwd_bwd_kernel` 的两个平台共用 [独立 ATK 目录](../merge_fwd_bwd_kernel/)。在仓库根目录运行 `python tests/atk/merge_fwd_bwd_kernel/gen_merge_fwd_bwd_kernel.py` 可重建 84 条精度、8 条性能和 6 条 MSS 用例。冒烟直接读取其中的精度清单。
+`merge_fwd_bwd_kernel` 的两个平台共用 [独立 ATK 目录](cases/merge_fwd_bwd_kernel/)。在仓库根目录运行 `python tests/atk/smoke/cases/merge_fwd_bwd_kernel/gen_merge_fwd_bwd_kernel.py` 可重建 84 条精度、8 条性能和 6 条 MSS 用例。冒烟直接读取其中的精度清单。
 
 ## 固定种子复测（2026-12-04）
 

@@ -57,7 +57,7 @@ class AtkSmokeSelectionTests(unittest.TestCase):
         op = "merge_fwd_bwd_kernel"
         entries = [s for s in runner["load_catalog"]()[1] if s["op"] == op]
         self.assertEqual({s["platform"] for s in entries}, {"A2", "A5"})
-        frozen = json.loads((SMOKE.parent / op / f"atk_{op}.json").read_bytes())
+        frozen = json.loads((SMOKE / "cases" / op / f"atk_{op}.json").read_bytes())
         self.assertEqual([c["default_seed"] for c in frozen], list(range(20260817, 20260901)))
         for entry in entries:
             (group, cases), = runner["groups_for"](entry)

@@ -11,7 +11,7 @@ show_help() {
 运行 merge_fwd_bwd_kernel 的 cv_fused_double_benchmark 精度测试。
 
 用法：
-  bash tests/atk/merge_fwd_bwd_kernel/scripts/run_accuracy.sh [device]
+  bash tests/atk/smoke/cases/merge_fwd_bwd_kernel/scripts/run_accuracy.sh [device]
 
 环境变量：
   ATK_BIN              ATK 命令，默认 atk

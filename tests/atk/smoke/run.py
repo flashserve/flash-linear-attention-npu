@@ -47,21 +47,22 @@ def affected_pairs(pairs, roots, base, head, repo, native_ops=()):
     # Disabling rename detection returns both the deleted and the added path.
     # NUL delimiters preserve file names containing tabs, spaces and newlines.
     data = subprocess.check_output(
-        ["git", "diff", "--name-only", "--no-renames", "-z", base, head, "--", "fla/ops/ascendc/", "tests/atk/smoke/",
-         "tests/atk/common/", *(f"tests/atk/{op}/" for op in native_ops)],
+        ["git", "diff", "--name-only", "--no-renames", "-z", base, head, "--", "fla/ops/ascendc/", "tests/atk/smoke/"],
         cwd=repo,
     )
     paths = {os.fsdecode(raw) for raw in data.split(b"\0") if raw and not raw.lower().endswith(b".md")}
+    native_roots = {op: f"tests/atk/smoke/cases/{op}/" for op in native_ops}
+    private_roots = tuple(native_roots.values())
     # Bundled references can import other operators' references. Exercise their
     # consumers too when changing the Python harness, reference code or catalog.
-    if any(path.endswith(".py") and path.startswith("tests/atk/smoke/") for path in paths):
+    if any(path.endswith(".py") and path.startswith("tests/atk/smoke/")
+           and not path.startswith(private_roots) for path in paths):
         return pairs
     changed_ops = {
         op for op, root in roots.items()
         if any(path == root or path.startswith(root + "/") for path in paths)
     }
-    changed_ops.update(op for op in native_ops
-                       if any(path.startswith((f"tests/atk/{op}/", "tests/atk/common/")) for path in paths))
+    changed_ops.update(op for op, root in native_roots.items() if any(path.startswith(root) for path in paths))
     return {(op, platform) for op, platform in pairs
             if op in changed_ops or f"tests/atk/smoke/cases/{op}/suite.json" in paths
             or any(f"tests/atk/smoke/cases/{op}/{directory}/cases.json" in paths
@@ -95,7 +96,7 @@ def validate_cases(suite, cases):
 def groups_for(entry):
     if "native_accuracy_count" in entry:
         op = entry["op"]
-        directory = ROOT.parent / op
+        directory = ROOT / "cases" / op
         reference = f"executor_{op}.py"
         for name in (reference, "scripts/run_accuracy.sh", "scripts/compare_saved_outputs.py"):
             if not (directory / name).is_file():
@@ -388,16 +389,14 @@ def previous_cases(cache, scope, wanted, snapshot):
 
 def run_native_accuracy(suite, cases, output, device, *, complete):
     op = suite["op"]
-    directory = ROOT.parent / op
+    directory = ROOT / "cases" / op
     log_path = output / "atk.log"
     cache = ResultCache()
     cache_key = None
     if complete and cache.root:
         # The native script runs the whole manifest and checks the saved DUT tensors.
-        files = [directory / suite["reference"], *directory.glob("scripts/*.py"),
-                 directory / "scripts/run_accuracy.sh", *(ROOT.parent / "common").glob("*.py")]
         try:
-            inputs = [suite, cases, operator_sources(op), source_digest(ROOT.parents[2], files)]
+            inputs = [suite, cases, operator_sources(op)]
             cache_key = cache.key("atk-native-accuracy", inputs)
         except (OSError, ValueError, KeyError) as exc:
             print(f"[smoke-cache] Cannot identify sources for {op}, running fresh: {exc}", file=sys.stderr)

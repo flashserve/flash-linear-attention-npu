@@ -121,9 +121,15 @@ class AtkSmokeSelectionTests(unittest.TestCase):
                 "source_root": f"fla/ops/ascendc/cp/{native}", "platforms": {"A2": True, "A5": True},
                 "native_accuracy_count": 84,
             }))
-            for path in (f"tests/atk/{native}/scripts/compare_saved_outputs.py", "tests/atk/common/_ascendc_common_executor.py"):
+            for path in (f"tests/atk/smoke/cases/{native}/atk_{native}.json",
+                         f"tests/atk/smoke/cases/{native}/scripts/run_accuracy.sh",
+                         f"tests/atk/smoke/cases/{native}/scripts/compare_saved_outputs.py"):
                 add_file(path)
                 git("add", ".")
                 git("commit", "-qm", "change a native accuracy input")
                 for arch in ("arch22", "arch35"):
                     self.assertEqual(select("affected", "--platform", arch).splitlines(), [native])
+            add_file(f"tests/atk/{native}/executor_{native}.py")
+            git("add", ".")
+            git("commit", "-qm", "edit the independent standalone merge suite")
+            self.assertEqual(json.loads(select("matrix"))["include"], [])

@@ -20,7 +20,7 @@ python3 tests/atk/smoke/run.py run --op OP --platform arch35 --group GROUP --dev
 
 修改源码、算子登记或平台用例会触发对应的平台。修改冒烟 Python 标杆或执行框架会重新选择所有已启用的算子，以覆盖跨算子依赖。选择器忽略 Markdown。
 
-`merge_fwd_bwd_kernel` 在 `suite.json` 用 `native_accuracy_count` 登记原生精度清单的条数。两个平台直接运行[算子目录](../merge_fwd_bwd_kernel/)的 `scripts/run_accuracy.sh` 和 `scripts/compare_saved_outputs.py`。CI 检查 CPU 报告以及全部 DUT 输出文件，逐条误差写入 `atk.log`。此入口按完整清单缓存通过的比较结果，指定 `--group` 可强制实跑。
+`merge_fwd_bwd_kernel` 在 `suite.json` 用 `native_accuracy_count` 登记原生精度清单的条数。两个平台直接运行[算子目录](cases/merge_fwd_bwd_kernel/)的 `scripts/run_accuracy.sh` 和 `scripts/compare_saved_outputs.py`。CI 检查 CPU 报告以及全部 DUT 输出文件，逐条误差写入 `atk.log`。此入口按完整清单缓存通过的比较结果，指定 `--group` 可强制实跑。
 
 ## 判定、报告与缓存
 
