@@ -753,36 +753,6 @@ jobs:
           fi
           echo "[CI] Offline source validation passed: head=$fetched_head merged=$(git rev-parse HEAD)"
 
-      - name: 确定冒烟结果缓存范围
-        id: smoke_cache
-        if: needs.prepare.outputs.ops == ''
-        working-directory: repo
-        run: |
-          set -euo pipefail
-          # Isolate PR-supplied executable changes. Already-merged changes are trusted;
-          # the container also fingerprints the installed artifacts and operator references.
-          source=$(
-            {
-              git ls-tree -rz HEAD -- .github/workflows/ci.yml ci/run_checks.sh ci/run_ci_container.sh ci/smoke_cache.py &&
-              git diff --raw --no-abbrev --no-renames --no-ext-diff -z "$NPU_CI_BASE_SHA" HEAD -- . \
-                ':(exclude,icase,glob)**/*.md' \
-                ':(exclude,glob)tests/atk/smoke/cases/*/*/cases.json' \
-                ':(exclude,glob)tests/atk/smoke/cases/*/suite.json' \
-                ':(exclude,glob)ci/model_cases/*_cases.json'
-            } | sha256sum
-          )
-          echo "prefix=npu-smoke-v3-${{ matrix.platform }}-${{ runner.arch }}-${source%% *}-" >> "$GITHUB_OUTPUT"
-
-      - name: 恢复同平台的冒烟通过结果
-        id: smoke_restore
-        if: steps.smoke_cache.outputs.prefix != ''
-        continue-on-error: true
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ env.CI_CACHE_ROOT }}/npu-smoke/${{ steps.smoke_cache.outputs.prefix }}/*.json.gz
-          key: ${{ steps.smoke_cache.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: ${{ steps.smoke_cache.outputs.prefix }}
-
       - name: 运行 ${{ matrix.name }} NPU CI 容器
         id: npu_ci
         working-directory: repo
@@ -790,7 +760,8 @@ jobs:
           NPU_CI_PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           NPU_CI_TARGET_SHA: ${{ needs.prepare.outputs.head_sha }}
           NPU_CI_HEAD_POLL_SECONDS: '60'
-          CI_SMOKE_CACHE_HOST_DIR: ${{ steps.smoke_cache.outputs.prefix && format('{0}/npu-smoke/{1}', env.CI_CACHE_ROOT, steps.smoke_cache.outputs.prefix) || '' }}
+          CI_CPU_REFERENCE_HOST_DIR: ${{ env.CI_CACHE_ROOT }}/atk-reference/pr-${{ needs.prepare.outputs.pr_number }}
+          CI_CPU_REFERENCE_HOST_BASE: ${{ env.CI_CACHE_ROOT }}/atk-reference/main
         run: |
           set -euo pipefail
 
@@ -937,31 +908,6 @@ jobs:
           if-no-files-found: warn
           include-hidden-files: true
           retention-days: 7
-
-      - name: 计算已落盘的冒烟结果快照
-        id: smoke_snapshot
-        if: ${{ always() && steps.smoke_cache.outputs.prefix != '' }}
-        continue-on-error: true
-        env:
-          SNAPSHOT_DIR: ${{ env.CI_CACHE_ROOT }}/npu-smoke/${{ steps.smoke_cache.outputs.prefix }}
-        run: |
-          set -euo pipefail
-          [[ -d "$SNAPSHOT_DIR" ]] || exit 0
-          cd "$SNAPSHOT_DIR"
-          # Only finalized, atomically renamed records are eligible for sharing.
-          shopt -s nullglob
-          records=(*.json.gz)
-          (( ${#records[@]} )) || exit 0
-          checksum=$(printf '%s\0' "${records[@]}" | LC_ALL=C sort -z | xargs -0 sha256sum -- | sha256sum)
-          echo "digest=${checksum%% *}" >> "$GITHUB_OUTPUT"
-
-      - name: 缓存本次新增的冒烟通过结果
-        if: ${{ always() && steps.smoke_snapshot.outputs.digest != '' && steps.smoke_restore.outputs.cache-matched-key != format('{0}{1}', steps.smoke_cache.outputs.prefix, steps.smoke_snapshot.outputs.digest) }}
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ env.CI_CACHE_ROOT }}/npu-smoke/${{ steps.smoke_cache.outputs.prefix }}/*.json.gz
-          key: ${{ steps.smoke_cache.outputs.prefix }}${{ steps.smoke_snapshot.outputs.digest }}
 
       - name: 保存 ${{ matrix.name }} 命中算子的 ATK 冒烟报告
         id: upload_atk_1
