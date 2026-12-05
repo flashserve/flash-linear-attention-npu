@@ -17,6 +17,9 @@
 #include "arch22/chunk_fwd_h_cube.h"
 #include "arch22/chunk_fwd_h_vec.h"
 #include "arch22/chunk_fwd_h_utils.h"
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+#include "arch22/chunk_fwd_h_cp.h"
+#endif
 #endif
 
 #include "kernel_operator.h"
@@ -52,6 +55,9 @@ template <typename GateT, typename CompilePolicy, bool STATE_V_FIRST>
 __aicore__ inline void RunFwdHTyped(const FwdHKernelArgs &args)
 {
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+    if (RunFwdHCp<GateT, CompilePolicy, STATE_V_FIRST>(args)) {
+        return;
+    }
     if (RunFwdHGatedDispatch<GateT, CompilePolicy, STATE_V_FIRST>(args)) {
         return;
     }
@@ -142,6 +148,8 @@ __global__ __aicore__ void chunk_fwd_h(
     }
     args.tiling.coreBoundsGm = tilingData->coreTaskBounds;
     args.tiling.gatedEngine = static_cast<uint32_t>(tilingData->gatedEngine);
+    args.tiling.cpSegments = static_cast<uint32_t>(tilingData->cpSegments);
+    args.tiling.cpWorkspaceOffset = static_cast<uint64_t>(tilingData->cpWorkspaceOffset);
     using Traits = GDN::FwdHKernelTraits<
         D_T_G, V_DIM, USE_GK, USE_EXP2, STATE_FP32, STATE_V_FIRST, STORE_FINAL, DENSE_T16>;
     GDN::RunFwdHTyped<typename Traits::GateT, typename Traits::CompilePolicy,
