@@ -2,8 +2,14 @@
 #pragma once
 
 #if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
+#include "window_forward.h"
+
 namespace KcpWCache {
 using namespace AscendC;
+using namespace KcpShmem::Arch35;
+#if defined(__DAV_C310_VEC__)
+using namespace AscendC::MicroAPI;
+#endif
 
 struct Buffers {
     GM_ADDR w;

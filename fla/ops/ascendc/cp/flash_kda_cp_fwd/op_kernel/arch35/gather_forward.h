@@ -14,6 +14,8 @@
 
 namespace KcpShmem {
 using namespace AscendC;
+using Arch35::WindowForward;
+using Arch35::tokens_per_group;
 
 constexpr uint32_t kDim = KcpSummary32::kDim;
 constexpr uint32_t kRowsPerLane = kDim / 2;
@@ -53,7 +55,7 @@ __aicore__ inline void GatherMerge(const GatherForward& p, uint32_t worker, uint
 }
 
 #if defined(__DAV_C310_VEC__)
-using GatherForwardVector = Kernel<bfloat16_t, true, true>;
+using GatherForwardVector = WindowForward<bfloat16_t, true, true>;
 
 __aicore__ inline void BindGatherForwardVector(
     GatherForwardVector& forward, const GatherForward& p, uint32_t windows, uint32_t segment, uint32_t head)
@@ -79,7 +81,7 @@ __aicore__ inline void GatherRunSegment(
     const uint32_t windows = (length + tokens_per_group - 1) / tokens_per_group;
     const auto& cache = p.caches;
 #if defined(__DAV_C310_CUBE__)
-    Kernel<bfloat16_t> forward;
+    WindowForward<bfloat16_t> forward;
 #else
     GatherForwardVector forward;
 #endif
@@ -182,8 +184,8 @@ public:
             schedule);
     }
 
-#if defined(KCP_SHMEM_SCAN_REUSE_TAIL)
-    __aicore__ inline void ForwardScanTail(uint32_t sendSlot)
+#if defined(KCP_SHMEM_REUSE_ZERO_TAIL)
+    __aicore__ inline void ForwardZeroTail(uint32_t sendSlot)
     {
         GatherRunSegment<false>(p_, worker_, lane_, p_.segments - 1, false, false, p_.Slot(sendSlot));
     }

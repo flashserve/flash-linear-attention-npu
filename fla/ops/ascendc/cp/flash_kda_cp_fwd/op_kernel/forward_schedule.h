@@ -118,19 +118,19 @@ __aicore__ inline void RunForwardSchedule(const GatherForward& p, Compute& work,
     }
     const bool incoming = p.firstSource < p.rank;
     const bool scan = p.exchangeMode == kExchangeScan;
-#if defined(KCP_SHMEM_SCAN_REUSE_TAIL) && (defined(__DAV_C310_VEC__) || defined(__DAV_C310_CUBE__))
+#if defined(KCP_SHMEM_REUSE_ZERO_TAIL) && (defined(__DAV_C310_VEC__) || defined(__DAV_C310_CUBE__))
     // A packed rank can receive for its first sequence and start a different
     // sequence in its tail. The tail's zero-state forward already produces E.
-    const bool reuseTail = scan && p.postNumRanks != 0 && (!incoming || p.segments > 1) && p.caches.h0 == nullptr;
+    const bool reuseTail = p.postNumRanks != 0 && (!incoming || p.segments > 1) && p.caches.h0 == nullptr;
 #else
     constexpr bool reuseTail = false;
 #endif
     if (p.postNumRanks != 0) {
         if (compute) {
             const uint32_t sendSlot = scan ? p.window.signals : p.rank;
-#if defined(KCP_SHMEM_SCAN_REUSE_TAIL) && (defined(__DAV_C310_VEC__) || defined(__DAV_C310_CUBE__))
+#if defined(KCP_SHMEM_REUSE_ZERO_TAIL) && (defined(__DAV_C310_VEC__) || defined(__DAV_C310_CUBE__))
             if (reuseTail) {
-                work.ForwardScanTail(sendSlot);
+                work.ForwardZeroTail(sendSlot);
             } else
 #endif
             {
@@ -162,9 +162,10 @@ __aicore__ inline void RunForwardSchedule(const GatherForward& p, Compute& work,
         }
 #endif
     }
-    for (uint32_t phase = 0; phase <= p.segments; ++phase) {
-        const bool dependent = compute && incoming && phase + 1 == p.segments;
-        const bool last = phase == p.segments;
+    const uint32_t remainingSegments = p.segments - static_cast<uint32_t>(reuseTail);
+    for (uint32_t phase = 0; phase <= remainingSegments; ++phase) {
+        const bool dependent = compute && incoming && phase + 1 == remainingSegments;
+        const bool last = phase == remainingSegments;
         if (dependent) {
 #if !defined(__DAV_C310_CUBE__)
             if constexpr (!Cube) {

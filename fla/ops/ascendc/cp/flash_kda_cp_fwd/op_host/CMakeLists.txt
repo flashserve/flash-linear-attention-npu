@@ -10,7 +10,6 @@ if(BUILD_OPEN_PROJECT)
     target_sources(op_host_aclnnInner PRIVATE flash_kda_cp_fwd_def.cpp)
 endif()
 add_modules_sources(OPTYPE flash_kda_cp_fwd ACLNNTYPE aclnn_inner)
-set(_kcp_root "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 set(_kcp_stage_options)
 if("$ENV{FLA_KCP_PROFILE_STAGE}" STREQUAL "1")
     list(APPEND _kcp_stage_options -DASCENDC_TIME_STAMP_ON -DKCP_SHMEM_SCAN_TIMESTAMPS)
@@ -21,15 +20,16 @@ if("$ENV{FLA_KCP_SCAN_PREPARE_RECEIVER}" STREQUAL "1")
         list(APPEND _kcp_stage_options -DKCP_SHMEM_SCAN_PREPARE_MTE_CONTROL)
     endif()
 endif()
-if("$ENV{FLA_KCP_SCAN_REUSE_TAIL}" STREQUAL "1")
-    list(APPEND _kcp_stage_options -DKCP_SHMEM_SCAN_REUSE_TAIL)
+if(NOT "$ENV{FLA_KCP_REUSE_ZERO_TAIL}" STREQUAL "0")
+    list(APPEND _kcp_stage_options -DKCP_SHMEM_REUSE_ZERO_TAIL)
 endif()
 # Use the L1 summary by default. An explicit 0 selects the GM baseline.
 if("$ENV{FLA_KCP_SCAN_L1_SUMMARY}" STREQUAL "" OR "$ENV{FLA_KCP_SCAN_L1_SUMMARY}" STREQUAL "1")
     list(APPEND _kcp_stage_options -DKCP_SHMEM_SCAN_L1_SUMMARY)
-    if("$ENV{FLA_KCP_SCAN_SCORE_OVERLAP}" STREQUAL "1")
+    # Share K/K score lookahead between AllGather and Scan on the A5 L1 path.
+    if("$ENV{FLA_KCP_SCAN_SCORE_OVERLAP}" STREQUAL "" OR "$ENV{FLA_KCP_SCAN_SCORE_OVERLAP}" STREQUAL "1")
         list(APPEND _kcp_stage_options -DKCP_SHMEM_SCAN_SCORE_OVERLAP)
-        if("$ENV{FLA_KCP_SCAN_RELEASE_DELTA}" STREQUAL "1")
+        if(NOT "$ENV{FLA_KCP_SCAN_RELEASE_DELTA}" STREQUAL "0")
             list(APPEND _kcp_stage_options -DKCP_SHMEM_SCAN_RELEASE_DELTA)
         endif()
     endif()
@@ -40,7 +40,6 @@ if("$ENV{FLA_KCP_SCAN_L1_SUMMARY}" STREQUAL "" OR "$ENV{FLA_KCP_SCAN_L1_SUMMARY}
 endif()
 add_ops_compile_options(OP_NAME FlashKdaCpFwd OPTIONS
     "-I${_shmem}/include" "-I${_shmem}/src" "-I${_shmem}/src/device"
-    "-I${_kcp_root}/../kda/chunk_kda_fwd_fused/op_kernel/arch35/chunk_kda_fwd_fused"
     ${_kcp_stage_options}
     --cce-auto-sync=off -Wno-deprecated-declarations)
 include("${OPS_ADV_CMAKE_DIR}/kcp_shmem.cmake")

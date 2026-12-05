@@ -2,10 +2,17 @@
 
 #include "chunk_l1_gemm.h"
 #if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
-#include "chunk_kda_fwd_32.h"
+#include "window_forward.h"
 #endif
 
 namespace KcpSummary32 {
+#if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
+using namespace KcpShmem::Arch35;
+#endif
+#if defined(__DAV_C310_VEC__)
+using namespace AscendC::MicroAPI;
+#endif
+
 constexpr uint32_t kRows = 32;
 constexpr uint32_t kDim = 128;
 constexpr uint32_t kWidth = 2 * kDim;
@@ -194,7 +201,7 @@ __aicore__ inline void WaitInverseLane()
 #endif
 
 template <bool OverlapScores>
-__aicore__ inline void FormScores(Kernel<bfloat16_t>& original, const Inputs& input, uint32_t task, uint32_t pair)
+__aicore__ inline void FormScores(WindowForward<bfloat16_t>& original, const Inputs& input, uint32_t task, uint32_t pair)
 {
     WaitLanes<kOperandsReady>();
     Mark(input, task, pair, 4);
@@ -216,7 +223,7 @@ __aicore__ inline void FormScores(Kernel<bfloat16_t>& original, const Inputs& in
 }
 
 __aicore__ inline void FormWu(
-    Kernel<bfloat16_t>& original, KcpState::ChunkGemmTiles<kDim, kWidth, bfloat16_t>& gemm,
+    WindowForward<bfloat16_t>& original, KcpState::ChunkGemmTiles<kDim, kWidth, bfloat16_t>& gemm,
     uint32_t inverseOffset, uint32_t rhsOffset, uint32_t wOffset, uint32_t uOffset)
 {
     gemm.ComputeWithRhsInL1<kRows, kWidth, kRows, true>(nullptr, inverseOffset, rhsOffset);
@@ -235,7 +242,7 @@ __aicore__ inline void Run(const Inputs& input, const Schedule& schedule)
     const uint32_t group = AscendC::GetBlockIdx() - schedule.controlGroups;
     auto* offsets = reinterpret_cast<__gm__ const Offset*>(schedule.offsets);
     const bool bound = schedule.boundTask < schedule.tasks;
-    Kernel<bfloat16_t> original;
+    WindowForward<bfloat16_t> original;
     original.Init();
     AscendC::TPipe pipe;
     KcpState::ChunkGemmTiles<128, 256, bfloat16_t> gemm;
@@ -311,7 +318,7 @@ __aicore__ inline void Run(const Inputs& input, const Schedule& schedule)
     }
 }
 #elif defined(__DAV_C310_VEC__)
-using Original = Kernel<bfloat16_t, true, true>;
+using Original = WindowForward<bfloat16_t, true, true>;
 
 // The reused raw loader uses UB [0,16 KiB) and addresses at and above 184 KiB.
 // The remaining regions below are reserved solely by this K-only path.

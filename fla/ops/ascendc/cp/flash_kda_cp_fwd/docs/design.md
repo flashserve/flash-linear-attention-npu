@@ -15,6 +15,13 @@ rank 和全局序列边界确定。一个 rank 的首段可能接上游，发送
 入口解析 tiling，使用 TilingKey 0 和 MIX AIC 1:2 启动。Host tiling 选择
 工作组数、控制组和输入 stride，并算 arch22 的系统及用户 workspace。
 
+Arch35 的本地窗口由 KCP 自己实例化。KCP 调度器确定当前本地段、head、入口状态及缓存地址，
+分别向 AIC 和 AIV 下发同一组窗口。窗口代码保留 chunk32 的 128-token 窗口和两对 chunk 的供数方式。
+摘要和真实前向共用 KCP 的准备原语，分别推进 FP32 仿射摘要和真实状态。
+推理时，始于本 rank 且向下游延续的尾段先从零态完成真实前向，用末态作为 E，写零 M。
+下游以该段的 E 初始化前缀。当前 rank 的后续调度跳过已写输出的尾段。
+如果尾段本身接续上游，或调用要求保存反向缓存，则保留摘要阶段与真实前向阶段。
+
 ## Stage、内存与同步
 
 | Stage | 生产与消费 | 同步和缓冲 |
@@ -40,8 +47,8 @@ rank 和全局序列边界确定。一个 rank 的首段可能接上游，发送
 | `FLA_KCP_PROFILE_STAGE` | 构建时为 1 打开 Scan 打点，缺省关闭。 |
 | `FLA_KCP_SCAN_L1_SUMMARY` | 构建时缺省使用 L1 摘要，设为 0 使用 GM 摘要基线。 |
 | `FLA_KCP_SCAN_PREPARE_RECEIVER`、`FLA_KCP_SCAN_PREPARE_MTE_CONTROL` | 试验构建可提前准备接收端，后一个开关依赖前一个开启。默认关闭。 |
-| `FLA_KCP_SCAN_REUSE_TAIL` | 构建期试验，值为 1 时复用符合条件的尾段。默认关闭。 |
-| `FLA_KCP_SCAN_SCORE_OVERLAP`、`FLA_KCP_SCAN_RELEASE_DELTA`、`FLA_KCP_SCAN_EARLY_WU` | L1 摘要的试验流水选项，默认关闭。DELTA 依赖 SCORE；EARLY_WU 按现有 SCORE 开关条件生效。 |
+| `FLA_KCP_REUSE_ZERO_TAIL` | A5 推理默认复用零初态的出站尾段。设为 0 可复测两遍路径。 |
+| `FLA_KCP_SCAN_SCORE_OVERLAP`、`FLA_KCP_SCAN_RELEASE_DELTA`、`FLA_KCP_SCAN_EARLY_WU` | A5 L1 摘要的流水选项。默认开启 SCORE 和 DELTA，AIC 提前计算下一对 chunk 的 K/K 得分，AIV 在窗口缓冲可覆盖后提前放行 Delta。设为 0 可分别关闭。EARLY_WU 默认关闭。 |
 | `FLA_NPU_KCP_EXCHANGE_MODE`、`FLA_NPU_KCP_SHMEM_ENGINE` | 建 session 时读取，默认 `all_gather_em` 和 `mte`。各 rank 需一致，非法值会报告。 |
 | `FLA_NPU_OP_API_LIBS`、`FLA_NPU_OP_API_LIB` | 既有 OPP 库定位设置，预检优先使用 wheel 的运行时库列表。 |
 

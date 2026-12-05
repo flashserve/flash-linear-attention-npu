@@ -10,3 +10,6 @@
    [调度](../op_kernel/forward_schedule.h) 和 [交换](../op_kernel/forward_exchange.h)
    描述通信与计算如何串接。[窗口偏移](../../../common/kcp_shmem/forward_window.h)
    同时服务 Host 和设备。
+
+4. [A5 窗口计算](../op_kernel/arch35/window_forward.h) 由 KCP 调度器按段和 head 下发。
+   Cube、Vector 和核间同步定义位于同一目录。摘要复用窗口计算里的 K 侧准备，真实前向消费 Merge 得到的初态。
