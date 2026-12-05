@@ -70,6 +70,26 @@ class SmokeCacheTest(unittest.TestCase):
             (smoke / "cases/sibling/executor.py").write_text("changed")
             self.assertNotEqual(initial, atk.cpu_sources("probe"))
 
+    def test_literal_dynamic_imports_invalidate_only_consumed_cpu_helpers(self):
+        smoke = self.root / "tests/atk/smoke"
+        folder = smoke / "cases/probe"
+        folder.mkdir(parents=True)
+        (smoke / "cpu_dispatch.py").touch()
+        (folder / "suite.json").write_text(json.dumps({"cache_reference_dirs": []}))
+        helper = folder / "custom_golden.py"
+        for source in [
+            'import importlib\nhelper = importlib.import_module("custom_golden")',
+            'from importlib import import_module as load\nhelper = load(name=".custom_golden", package="probe")',
+        ]:
+            with self.subTest(source=source), patch.object(atk, "ROOT", smoke):
+                (folder / "executor_probe.py").write_text(source)
+                helper.write_text("def f(x): return x + 1")
+                before = atk.cpu_sources("probe", "executor_probe.py")
+                (folder / "unrelated.py").touch()
+                self.assertEqual(before, atk.cpu_sources("probe", "executor_probe.py"))
+                helper.write_text("def f(x): return x + 2")
+                self.assertNotEqual(before, atk.cpu_sources("probe", "executor_probe.py"))
+
     def test_device_dependencies_select_the_consumer_without_changing_its_cpu_key(self):
         smoke = self.root / "tests/atk/smoke"
         op = smoke / "cases/parent"

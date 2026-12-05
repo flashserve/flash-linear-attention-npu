@@ -431,6 +431,24 @@ def run_suite(suite, cases, output, device):
     return check_report(folder, cases)
 
 
+def literal_imports(module):
+    """Recognize literal dynamic imports, including aliases and relative module names."""
+    loaders = {"__import__"}
+    for node in ast.walk(module):
+        if isinstance(node, ast.ImportFrom) and node.module == "importlib":
+            loaders.update(a.asname or a.name for a in node.names if a.name == "import_module")
+    for node in ast.walk(module):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if not ((isinstance(func, ast.Attribute) and func.attr == "import_module")
+                or (isinstance(func, ast.Name) and func.id in loaders)):
+            continue
+        name = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "name"), None)
+        if isinstance(name, ast.Constant) and isinstance(name.value, str):
+            yield from name.value.split(".")
+
+
 def cpu_source_files(op, reference=None):
     cases = ROOT / "cases"
     candidates = {p for name in reference_dirs(op) for p in (cases / name).rglob("*.py")}
@@ -446,6 +464,7 @@ def cpu_source_files(op, reference=None):
         used = set()
         for path in pending:
             module = ast.parse(path.read_bytes())
+            used.update(literal_imports(module))
             for node in ast.walk(module):
                 if isinstance(node, (ast.Import, ast.ImportFrom)):
                     for name in [getattr(node, "module", "") or "", *(a.name for a in node.names)]:
