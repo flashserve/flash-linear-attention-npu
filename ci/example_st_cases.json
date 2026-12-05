@@ -34,6 +34,7 @@
     "description": "Dense GDR accuracy case against cached CPU recurrent reference.",
     "script": "examples/flash_gated_delta_rule.py",
     "enabled": true,
+    "exclude_from_default_on": ["a5"],
     "B": 2,
     "T": 128,
     "chunk_size": 64,

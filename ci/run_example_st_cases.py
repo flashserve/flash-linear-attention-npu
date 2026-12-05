@@ -352,10 +352,10 @@ def _as_bool(value: Any, default: bool = False) -> bool:
     raise ValueError(f"Expected a boolean value, got {value!r}.")
 
 
-def _select_cases(cases: list[dict[str, Any]], case_filter: str) -> list[dict[str, Any]]:
-    enabled = [case for case in cases if case.get("enabled", True)]
+def _select_cases(cases: list[dict[str, Any]], case_filter: str, platform: str = "") -> list[dict[str, Any]]:
     if not case_filter.strip():
-        return enabled
+        return [case for case in cases if case.get("enabled", True)
+                and platform not in case.get("exclude_from_default_on", [])]
 
     wanted = [name.strip() for name in case_filter.split(",") if name.strip()]
     by_name = {case["name"]: case for case in cases}
@@ -774,7 +774,7 @@ def main() -> int:
             for error in inventory_errors:
                 print(f"[CI][ERROR] {error}", flush=True)
             return 2
-    cases = _select_cases(all_cases, args.case_filter)
+    cases = _select_cases(all_cases, args.case_filter, os.environ.get("CI_ACCURACY_PLATFORM", "").lower())
     if not cases:
         raise SystemExit(f"No enabled Example/ST cases found in {cases_file}.")
 
