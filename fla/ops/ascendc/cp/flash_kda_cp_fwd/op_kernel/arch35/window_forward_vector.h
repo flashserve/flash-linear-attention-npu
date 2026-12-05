@@ -554,7 +554,7 @@ template<typename Offset, bool LogAlpha>
 			fstate_gm.SetGlobalBuffer((__gm__ float *)fstate_base + key_dim*value_dim*fh + (uint64_t)subid *
 				(state_v_first_ ? state_k_half : state_half_elems));
 		}
-		a = a_gm.GetValue(head);
+		a = a_base == 0 ? (LogAlpha ? 0.0f : 1.0f) : a_gm.GetValue(head);
 		if constexpr (LogAlpha) {
 			auto alpha = Ub(0).template ReinterpretCast<float>();
 			AscendC::Duplicate(alpha, a, 8);

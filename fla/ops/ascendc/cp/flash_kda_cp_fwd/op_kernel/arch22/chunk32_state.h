@@ -152,7 +152,7 @@ public:
     }
 
     __aicore__ inline void Run(const StateScratch& scratch, const Prepared& prepared,
-        GM_ADDR output, uint32_t rows, uint32_t lane, uint32_t outputStride)
+        GM_ADDR output, uint32_t rows, uint32_t lane, uint32_t outputStride, GM_ADDR vNew)
     {
         auto x = fp_.Get<float>();
         auto y = x[kColumns];
@@ -184,8 +184,8 @@ public:
             PipeBarrier<PIPE_ALL>();
         }
         DataCopy(Gm<bfloat16_t>(scratch.kgT)[firstK * kChunk32], transpose, kHalfDim * kChunk32);
-        CrossCoreSetFlag<2, PIPE_MTE3>(kShadowReady);
-        CrossCoreWaitFlag<2, PIPE_MTE2>(kProjectionReady);
+        PublishVector(kShadowReady);
+        WaitForCube(kProjectionReady);
 
         auto u = Gm<bfloat16_t>(prepared.u);
         auto projected = Gm<float>(scratch.projected);
@@ -204,10 +204,15 @@ public:
             Cast(bf, x, RoundMode::CAST_RINT, kColumns);
             PipeBarrier<PIPE_ALL>();
             DataCopy(innovation[t * kColumns], bf, kColumns);
+            if constexpr (Forward) {
+                if (vNew != nullptr && t < rows) {
+                    DataCopy(Gm<bfloat16_t>(vNew)[t * kDim], bf, kDim);
+                }
+            }
             PipeBarrier<PIPE_ALL>();
         }
-        CrossCoreSetFlag<2, PIPE_MTE3>(kInnovationReady);
-        CrossCoreWaitFlag<2, PIPE_MTE2>(kDeltaReady);
+        PublishVector(kInnovationReady);
+        WaitForCube(kDeltaReady);
         auto delta = Gm<float>(scratch.delta);
         for (uint32_t k = firstK; k < firstK + kHalfDim; ++k) {
             const uint32_t row = k * kColumns;
@@ -238,7 +243,7 @@ public:
                 PipeBarrier<PIPE_ALL>();
             }
         }
-        CrossCoreSetFlag<2, PIPE_MTE3>(kStateFree);
+        PublishVector(kStateFree);
     }
 
 private:
@@ -256,7 +261,7 @@ public:
     __aicore__ inline void Run(const StateScratch& scratch, const Prepared& prepared)
     {
         constexpr uint32_t columns = kWidth<Forward>;
-        CrossCoreWaitFlag<2, PIPE_MTE2>(kShadowReady);
+        WaitForVectors(kShadowReady);
         for (uint32_t c = 0; c < columns; c += kChunk32) {
             gemm_.Run<kChunk32, kChunk32, kDim, float>(scratch.projected + c * sizeof(float),
                 prepared.w, scratch.shadow + c * sizeof(bfloat16_t), kDim, columns, columns);
@@ -265,8 +270,8 @@ public:
                     prepared.qbar, scratch.shadow + c * sizeof(bfloat16_t), kDim, columns, columns);
             }
         }
-        CrossCoreSetFlag<2, PIPE_FIX>(kProjectionReady);
-        CrossCoreWaitFlag<2, PIPE_MTE2>(kInnovationReady);
+        PublishCube(kProjectionReady);
+        WaitForVectors(kInnovationReady);
         for (uint32_t c = 0; c < columns; c += kChunk32) {
             gemm_.Run<kDim, kChunk32, kChunk32, float>(scratch.delta + c * sizeof(float),
                 scratch.kgT, scratch.innovation + c * sizeof(bfloat16_t), kChunk32, columns, columns);
@@ -275,8 +280,8 @@ public:
                     prepared.aqk, scratch.innovation + c * sizeof(bfloat16_t), kChunk32, columns, columns);
             }
         }
-        CrossCoreSetFlag<2, PIPE_FIX>(kDeltaReady);
-        CrossCoreWaitFlag<2, PIPE_MTE2>(kStateFree);
+        PublishCube(kDeltaReady);
+        WaitForVectors(kStateFree);
     }
 
 private:
@@ -293,6 +298,9 @@ struct RecurrenceLayout {
     GM_ADDR chunkStates = nullptr;
     uint32_t segmentStart = 0;
     uint32_t firstChunk = 0;
+    bool saveH0 = false;
+    bool relativeScores = false;
+    const KcpShmem::ForwardCaches* caches = nullptr;
 };
 
 template<bool Forward>
@@ -310,6 +318,9 @@ public:
     {
         prepare_.Init(pipe);
         state_.Init(pipe);
+        if (layout_.caches != nullptr) {
+            pipe.InitBuffer(export_, kDim * sizeof(float));
+        }
     }
 
     __aicore__ inline void Begin(uint32_t owner, uint32_t task)
@@ -320,6 +331,12 @@ public:
             input += static_cast<uint64_t>(task) * kDim * kWidth<Forward> * sizeof(float);
         }
         state_.Begin(scratch_, input, GetSubBlockIdx());
+        if constexpr (Forward) {
+            if (layout_.saveH0) {
+                state_.template Export<float>(scratch_, layout_.caches->h0 +
+                    (task % layout_.outputHeads) * kDim * kDim * sizeof(float), GetSubBlockIdx(), layout_.stateVFirst);
+            }
+        }
     }
 
     __aicore__ inline void End(uint32_t task)
@@ -348,11 +365,19 @@ public:
                 ? KcpPreprocess::InputRows{(headBase + token) * kDim, kDim, 1}
                 : KcpPreprocess::ResolveRows(layout_.inputStrides, 2, headBase / layout_.tokens, token,
                                              layout_.tokens, kDim);
+            GM_ADDR qg = nullptr;
+            if (layout_.caches != nullptr && layout_.caches->qg != nullptr) {
+                qg = layout_.caches->qg + (headBase + token) * kDim * sizeof(bfloat16_t);
+            }
             prepare_.Run<Forward>(lane, GetPrepared(lane), v_ + values.base * sizeof(bfloat16_t),
-                                  rows, scale_, values.rowStride, values.featureStride);
+                                  rows, scale_, values.rowStride, values.featureStride, qg, layout_.relativeScores);
         }
-        CrossCoreSetFlag<2, PIPE_MTE3>(kLeavesReady + bank);
-        CrossCoreWaitFlag<2, PIPE_MTE2>(kWyReady + bank);
+        PublishVector(kLeavesReady + bank);
+        WaitForCube(kWyReady + bank);
+        if (layout_.caches != nullptr && rows != 0) {
+            const auto lane = GetLane(workspace, owner, bank, laneIndex, kLaneStride);
+            SavePrepared(lane, GetPrepared(lane), headBase + token, rows);
+        }
         for (uint32_t chunk = 0; chunk < 2; ++chunk) {
             const uint32_t begin = start + chunk * kChunk32;
             const uint32_t active = ActiveRows(begin, end);
@@ -370,13 +395,57 @@ public:
                             laneIndex, layout_.stateVFirst);
                     }
                 }
+                GM_ADDR vNew = nullptr;
+                if (layout_.caches != nullptr && layout_.caches->vNew != nullptr) {
+                    vNew = layout_.caches->vNew + (headBase + begin) * kDim * sizeof(bfloat16_t);
+                }
                 state_.Run(scratch_, GetPrepared(GetLane(workspace, owner, bank, chunk, kLaneStride)),
-                           destination, active, laneIndex, layout_.outputHeads * kDim);
+                           destination, active, laneIndex, layout_.outputHeads * kDim, vNew);
             }
         }
     }
 
 private:
+
+    __aicore__ inline void ExportRows(GM_ADDR output, uint64_t target, GM_ADDR input, uint32_t offset, uint32_t count)
+    {
+        auto bf = export_.Get<bfloat16_t>();
+        DataCopy(bf, Gm<bfloat16_t>(input)[offset], count);
+        PipeBarrier<PIPE_ALL>();
+        DataCopy(Gm<bfloat16_t>(output)[target], bf, count);
+        PipeBarrier<PIPE_ALL>();
+    }
+
+    __aicore__ inline void SavePrepared(const Lane& lane, const Prepared& prepared,
+        uint64_t first, uint32_t rows)
+    {
+        const auto& cache = *layout_.caches;
+        auto fp = export_.Get<float>();
+        for (uint32_t row = 0; row < rows; ++row) {
+            const uint64_t token = first + row;
+            const uint64_t feature = token * kDim;
+            const uint32_t local = row * kDim;
+            ExportRows(cache.qHat, feature, lane.q, local, kDim);
+            ExportRows(cache.kHat, feature, lane.k, local, kDim);
+            ExportRows(cache.aqk, token * kChunk32, prepared.aqk, row * kChunk32, kChunk32);
+            ExportRows(cache.akk, token * kChunk32, prepared.inverse, row * kChunk32, kChunk32);
+            DataCopy(fp, Gm<float>(lane.beta)[row * KcpPreprocess::kBetaStride], KcpPreprocess::kBetaStride);
+            PipeBarrier<PIPE_ALL>();
+            DataCopyPad(Gm<float>(cache.betaEff)[token], fp, DataCopyExtParams{1, sizeof(float), 0, 0, 0});
+            PipeBarrier<PIPE_ALL>();
+            if (cache.gk != nullptr) {
+                DataCopy(fp, Gm<float>(lane.g)[local], kDim);
+                PipeBarrier<PIPE_ALL>();
+                Muls(fp, fp, 0.6931471805599453f, kDim);
+                PipeBarrier<PIPE_ALL>();
+                DataCopy(Gm<float>(cache.gk)[feature], fp, kDim);
+                PipeBarrier<PIPE_ALL>();
+                ExportRows(cache.w, feature, prepared.w, local, kDim);
+                ExportRows(cache.kg, feature, prepared.kbar, local, kDim);
+            }
+        }
+    }
+
     GM_ADDR v_;
     GM_ADDR initial_;
     GM_ADDR temporary_;
@@ -387,6 +456,7 @@ private:
     StateScratch scratch_;
     PrepareVector prepare_;
     StateVector<Forward> state_;
+    TBuf<TPosition::VECCALC> export_;
 };
 
 template<bool Forward>

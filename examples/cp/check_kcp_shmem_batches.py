@@ -86,12 +86,14 @@ def layout_inputs(tensors, layout):
     return (*result, *tensors[3:])
 
 
-def check_training_caches(rank, layout, cases, oracle, owner):
+def check_training_caches(rank, layout, cases, oracle, owner, state_v_first, safe_gate):
     for index, (work, raw_inputs) in enumerate(cases):
-        epoch, batch, local, alpha, (expected_out, expected_state), expected_h0 = work
+        epoch, batch, local, alpha, expected, expected_h0 = work
+        expected_out, expected_state = expected[:2]
         inputs = layout_inputs(local, layout)
         inputs[0].requires_grad_(True)
-        options = dict(A_log=alpha, cp_context=batch, output_final_state=True, layout=layout)
+        options = dict(A_log=alpha, cp_context=batch, output_final_state=True, layout=layout,
+                       state_v_first=state_v_first, safe_gate=safe_gate, lower_bound=-5.0)
         if index == 0:
             try:
                 flash_kda_cp(*inputs, **options, disable_recompute=rank != 0)
@@ -113,6 +115,12 @@ def check_training_caches(rank, layout, cases, oracle, owner):
             full = type(full)(*(tensor.cpu() for tensor in full))
             for a, b in zip((*small[:5], *small[11:]), (*full[:5], *full[11:])):
                 torch.testing.assert_close(a.cpu(), b, atol=0, rtol=0)
+            for state in (full.H0, full.h, full.final_state):
+                if not state.is_contiguous():
+                    raise AssertionError("public states must use contiguous storage")
+            if state_v_first:
+                full = full._replace(H0=full.H0.transpose(-1, -2), h=full.h.transpose(-1, -2),
+                                     final_state=full.final_state.transpose(-1, -2))
             heads, tokens = local[0].shape[1:3]
             vector = (1, heads, tokens, 128)
             matrix = (1, heads, tokens, 32)
@@ -214,9 +222,18 @@ def run(args):
                 if epoch % 4 in (0, 3):
                     beta = beta.bfloat16()
             alpha = 0.1 * torch.randn(args.heads, generator=rng)
+            use_gate = args.forward_mode != "precomputed"
+            safe_gate = args.forward_mode in ("bounded", "no-alpha")
+            lower_bound = None if args.forward_mode == "softplus" else args.lower_bound
+            if args.forward_mode == "no-alpha" or not use_gate:
+                alpha = None
+            if args.forward_mode in ("softplus", "precomputed"):
+                gate = gate.float()
+                gate[:, :, ::7] = 110.0 if use_gate else -110.0
             start, end = rank * tokens, (rank + 1) * tokens
             expected = reference(*qkv, gate, beta, A_log=alpha, cu_seqlens=boundaries, start=start, end=end,
-                                 scale=args.scale, lower_bound=args.lower_bound)
+                                 scale=args.scale, lower_bound=lower_bound, use_gate_in_kernel=use_gate,
+                                 return_h=args.return_intermediate_states)
             if args.check_scan_slot and epoch == len(batches) and rank >= world // 2:
                 # Only inspect the last batch so the preceding calls can stay queued.
                 source_end = (rank - world // 2 + 1) * tokens
@@ -230,7 +247,7 @@ def run(args):
                 if first < start:
                     prefix = [tensor[:, :, first:start] for tensor in (*qkv, gate, beta)]
                     _, h0 = oracle["reference"](*prefix, A_log=alpha, lower_bound=args.lower_bound)
-            work.append((epoch, batch, local, alpha.to(device), expected, h0))
+            work.append((epoch, batch, local, None if alpha is None else alpha.to(device), expected, h0))
             if args.check_training_caches and (epoch <= 3 or epoch == 4 and world >= 4):
                 training.append((work[-1], (*qkv, gate, beta)))
 
@@ -246,6 +263,15 @@ def run(args):
                     raise
             else:
                 raise AssertionError("all ranks should reject a mismatched context before launch")
+            try:
+                flash_kda_cp(*layout_inputs(tensors, args.gather_layout), A_log=alpha,
+                             cp_context=work[0][1], layout=args.gather_layout,
+                             state_v_first=rank != 0)
+            except ValueError as exc:
+                if "CP ranks disagree" not in str(exc):
+                    raise
+            else:
+                raise AssertionError("all ranks should reject a mismatched state layout")
             delayed_rank = world // 2 if args.compact_scan_coverage else 1
             if args.delay_consumer and rank == delayed_rank:
                 # Add queued work on the same stream so rank 0 can submit later
@@ -261,10 +287,16 @@ def run(args):
                 failure = None
                 try:
                     fwd = flash_kda_cp(*inputs, A_log=alpha, cp_context=batch, output_final_state=True,
-                                       scale=args.scale, lower_bound=args.lower_bound, **kwargs)
+                                       scale=args.scale, lower_bound=lower_bound, safe_gate=safe_gate,
+                                       use_gate_in_kernel=use_gate, state_v_first=args.state_v_first,
+                                       return_intermediate_states=args.return_intermediate_states, **kwargs)
                     out, state = fwd.out, fwd.final_state
-                    if len(fwd) != 16 or any(cache is not None for cache in fwd[2:]):
-                        raise AssertionError("inference must return sixteen fields with empty cache slots")
+                    if len(fwd) != 16 or any(cache is not None for cache in (*fwd[2:10], *fwd[11:])):
+                        raise AssertionError("inference may only return the requested diagnostic state in the cache fields")
+                    if (fwd.h is not None) != args.return_intermediate_states:
+                        raise AssertionError("h must follow return_intermediate_states")
+                    if not state.is_contiguous() or fwd.h is not None and not fwd.h.is_contiguous():
+                        raise AssertionError("public states must use contiguous storage")
                     if args.check_h0:
                         context.check_completion()
                         if batch.metadata.pre_num_ranks:
@@ -287,7 +319,7 @@ def run(args):
                         raise RuntimeError(" | ".join(reason for reason in failures if reason))
                 if args.gather_layout in ("TND", "NTD"):
                     out = out.unsqueeze(0)
-                results.append((out, state, saved_h0))
+                results.append((out, state, saved_h0, fwd.h))
         context.check_completion()
         if expected_slot_e is not None:
             slot_e = read_farthest_scan_slot_e(context, descriptor, args.heads).double()
@@ -295,9 +327,19 @@ def run(args):
             print(f"rank={rank} farthest scan slot E_max_abs={(slot_e - expected_slot_e).abs().max().item():.6f} PASS",
                   flush=True)
         if args.check_training_caches:
-            check_training_caches(rank, args.gather_layout, training, SimpleNamespace(**oracle), context)
-        for (epoch, batch, _, _, (expected_out, expected_state), expected_h0), (out, state, saved_h0) in zip(work, results):
+            check_training_caches(rank, args.gather_layout, training, SimpleNamespace(**oracle), context,
+                                  args.state_v_first, safe_gate)
+        for (epoch, batch, _, _, expected, expected_h0), (out, state, saved_h0, h) in zip(work, results):
+            expected_out, expected_state = expected[:2]
+            if args.state_v_first:
+                expected_state = expected_state.transpose(-1, -2)
             out, state = out.cpu().double(), state.cpu().double()
+            h_error = ""
+            if h is not None:
+                expected_h = expected[2].transpose(-1, -2) if args.state_v_first else expected[2]
+                h = h.cpu().double()
+                torch.testing.assert_close(h, expected_h, atol=0.02, rtol=0.02)
+                h_error = f" h_max_abs={(h - expected_h).abs().max().item():.6f}"
             torch.testing.assert_close(out, expected_out, atol=0.005, rtol=0.005)
             torch.testing.assert_close(state, expected_state, atol=0.02, rtol=0.02)
             if saved_h0 is not None:
@@ -305,7 +347,7 @@ def run(args):
             print(f"rank={rank} epoch={epoch} offsets={batch.cu_seqlens} "
                   f"pre={batch.metadata.pre_num_ranks} post={batch.metadata.post_num_ranks} "
                   f"out_max_abs={(out - expected_out).abs().max().item():.6f} "
-                  f"state_max_abs={(state - expected_state).abs().max().item():.6f} PASS", flush=True)
+                  f"state_max_abs={(state - expected_state).abs().max().item():.6f}{h_error} PASS", flush=True)
     finally:
         context.close()
 
@@ -324,6 +366,10 @@ if __name__ == "__main__":
     parser.add_argument("--delay-consumer", action="store_true", help="queue extra device work on a receiving rank")
     parser.add_argument("--scale", type=float)
     parser.add_argument("--lower-bound", type=float, default=-5.0)
+    parser.add_argument("--forward-mode", choices=("bounded", "no-alpha", "softplus", "precomputed", "general-bounded"),
+                        default="bounded")
+    parser.add_argument("--state-v-first", action="store_true")
+    parser.add_argument("--return-intermediate-states", action="store_true")
     args = parser.parse_args()
     if args.compact_scan_coverage and args.boundary_sweep:
         parser.error("--compact-scan-coverage replaces --boundary-sweep")
@@ -331,6 +377,10 @@ if __name__ == "__main__":
         parser.error("--check-scan-slot requires --compact-scan-coverage")
     if args.check_training_caches and (not args.check_h0 or args.lower_bound != -5 or args.scale is not None):
         parser.error("--check-training-caches requires --check-h0 and the default scale and lower bound")
+    if args.forward_mode not in ("bounded", "general-bounded") and (
+        args.check_h0 or args.check_scan_slot or args.check_training_caches
+    ):
+        parser.error("this gate mode supports the output, final-state and h checks")
     if args.delay_consumer and args.check_h0:
         parser.error("--delay-consumer requires a named forward without per-batch draining")
     torch.set_num_threads(1)

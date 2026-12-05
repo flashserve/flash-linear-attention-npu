@@ -52,7 +52,8 @@ public:
 
     template<bool Forward = true>
     __aicore__ inline void Run(const Lane& lane, const Prepared& dst, GM_ADDR v, uint32_t rows, float scale,
-                              uint64_t vRowStride = kDim, uint64_t vFeatureStride = 1)
+                              uint64_t vRowStride = kDim, uint64_t vFeatureStride = 1, GM_ADDR qg = nullptr,
+                              bool relativeScores = false)
     {
         auto inverse = inverse_.Get<float>();
         auto work = fp_.Get<float>();
@@ -110,14 +111,16 @@ public:
             DataCopy(prefix, gate[feature], kDim);
             DataCopy(bf, keys[feature], kDim);
             PipeBarrier<PIPE_ALL>();
-            Sub(factor, last, prefix, kDim);
-            Cast(work, bf, RoundMode::CAST_NONE, kDim);
-            PipeBarrier<PIPE_V>();
-            Exp2(factor, factor);
-            Mul(work, work, factor, kDim);
-            Store(dst.kbar, feature, work, kDim);
-            DataCopy(bf, keys[feature], kDim);
-            PipeBarrier<PIPE_ALL>();
+            if (!relativeScores) {
+                Sub(factor, last, prefix, kDim);
+                Cast(work, bf, RoundMode::CAST_NONE, kDim);
+                PipeBarrier<PIPE_V>();
+                Exp2(factor, factor);
+                Mul(work, work, factor, kDim);
+                Store(dst.kbar, feature, work, kDim);
+                DataCopy(bf, keys[feature], kDim);
+                PipeBarrier<PIPE_ALL>();
+            }
             Cast(work, bf, RoundMode::CAST_NONE, kDim);
             Exp2(factor, prefix);
             Mul(work, work, factor, kDim);
@@ -132,6 +135,9 @@ public:
                 Mul(work, work, factor, kDim);
                 PipeBarrier<PIPE_V>();
                 Muls(work, work, scale, kDim);
+                if (qg != nullptr) {
+                    Store(qg, feature, work, kDim);
+                }
                 Store(dst.qbar, feature, work, kDim);
             }
             KcpPreprocess::ReadFeature(bf, values, row * vRowStride, vFeatureStride, kDim);
@@ -140,6 +146,29 @@ public:
             PipeBarrier<PIPE_V>();
             Muls(work, work, betaValue, kDim);
             Store(dst.u, feature, work, kDim);
+        }
+
+        if (relativeScores) {
+            auto steps = Gm<float>(lane.payload);
+            Duplicate(prefix, 0.0f, kDim);
+            PipeBarrier<PIPE_ALL>();
+            // Build the outgoing K factor from the exclusive suffix directly.
+            // Subtracting two large negative prefixes can erase a small suffix.
+            for (uint32_t row = rows; row-- > 0;) {
+                const uint32_t feature = row * kDim;
+                DataCopy(bf, keys[feature], kDim);
+                PipeBarrier<PIPE_ALL>();
+                Cast(work, bf, RoundMode::CAST_NONE, kDim);
+                Exp2(factor, prefix);
+                Mul(work, work, factor, kDim);
+                Store(dst.kbar, feature, work, kDim);
+                if (row != 0) {
+                    DataCopy(work, steps[feature], kDim);
+                    PipeBarrier<PIPE_ALL>();
+                    Add(prefix, prefix, work, kDim);
+                    PipeBarrier<PIPE_ALL>();
+                }
+            }
         }
         Duplicate(bf.ReinterpretCast<uint16_t>(), uint16_t{0}, kDim);
         PipeBarrier<PIPE_ALL>();
@@ -182,6 +211,22 @@ private:
     TBuf<TPosition::VECCALC> inverse_, fp_, bf_;
 };
 
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+class PrepareGemm {
+public:
+    __aicore__ inline void Init(TPipe& pipe) { gemm_.Init(pipe); }
+
+    template<uint16_t Rows, uint16_t Cols, uint16_t Inner, class Out = bfloat16_t>
+    __aicore__ inline void Run(GM_ADDR dst, GM_ADDR lhs, GM_ADDR rhs,
+        uint16_t lhsStride = Inner, uint16_t rhsStride = Cols, uint16_t dstStride = Cols)
+    {
+        gemm_.template Run<Rows, Cols, Inner, bfloat16_t, Out>(lhs, rhs, dst, lhsStride, rhsStride, dstStride);
+    }
+
+private:
+    KcpState::ChunkGemmTiles<32, 32, bfloat16_t> gemm_;
+};
+#else
 class PrepareGemm {
 public:
     __aicore__ inline void Init(TPipe& pipe)
@@ -266,6 +311,8 @@ private:
     TBuf<TPosition::CO1> c_;
 };
 
+#endif
+
 template<bool Forward = true>
 class PrepareCube {
 public:
@@ -279,14 +326,14 @@ public:
 
     __aicore__ inline void Run(GM_ADDR workspace, uint32_t owner, uint32_t bank, uint32_t token, uint32_t end)
     {
-        CrossCoreWaitFlag<2, PIPE_MTE2>(kLeavesReady + bank);
+        WaitForVectors(kLeavesReady + bank);
         for (uint32_t lane = 0; lane < 2; ++lane) {
             const uint32_t rows = ActiveRows(token + lane * kChunk32, end);
             if (rows != 0) {
                 Compute(GetPrepared(GetLane(workspace, owner, bank, lane, kLaneStride)), rows);
             }
         }
-        CrossCoreSetFlag<2, PIPE_FIX>(kWyReady + bank);
+        PublishCube(kWyReady + bank);
     }
 
 private:

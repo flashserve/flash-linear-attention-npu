@@ -85,9 +85,9 @@ def _gather_bnsd_inputs(layout, q, k, v, g, beta):
 
 def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
                  initial_state=None, scale=None, layout="BSND", use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True,
-                 use_beta_sigmoid_in_kernel=True, allow_neg_eigval=False, lower_bound=-5.0,
+                 use_beta_sigmoid_in_kernel=True, allow_neg_eigval=False, lower_bound=None,
                  output_final_state=False, return_intermediate_states=False,
-                 disable_recompute=False, state_v_first=False) -> FlashKdaCpFwdResult:
+                 disable_recompute=False, state_v_first=False, safe_gate=True) -> FlashKdaCpFwdResult:
     """Run the explicit SHMEM forward and return its fixed set of named outputs."""
     import torch
 
@@ -104,18 +104,22 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
         try:
             _require_eager(torch.npu)
             flags = (use_qk_l2norm_in_kernel, use_gate_in_kernel, use_beta_sigmoid_in_kernel,
-                     allow_neg_eigval, output_final_state, return_intermediate_states, disable_recompute, state_v_first)
+                     allow_neg_eigval, output_final_state, return_intermediate_states, disable_recompute, state_v_first,
+                     safe_gate)
             if any(type(flag) is not bool for flag in flags):
                 raise ValueError("flash_kda_cp activation and output flags must be bool")
             if (initial_state is not None or allow_neg_eigval
-                    or not (use_qk_l2norm_in_kernel and use_gate_in_kernel and use_beta_sigmoid_in_kernel)):
-                raise NotImplementedError("flash_kda_cp requires zero initial state and in-kernel Q/K, gate and beta activation")
+                    or not (use_qk_l2norm_in_kernel and use_beta_sigmoid_in_kernel)):
+                raise NotImplementedError("flash_kda_cp requires zero initial state and in-kernel Q/K and beta activation")
             if lower_bound is None:
-                raise NotImplementedError("flash_kda_cp currently requires SafeSigmoid gate")
-            if not isinstance(lower_bound, (float, int)) or not -5 <= lower_bound < 0 or (
-                struct.unpack("=f", struct.pack("=f", lower_bound))[0] == 0.0
-            ):
+                lower_bound = -5.0 if safe_gate else 0.0
+            elif (type(lower_bound) not in (float, int) or not -5 <= lower_bound < 0 or
+                  struct.unpack("=f", struct.pack("=f", lower_bound))[0] == 0.0):
                 raise ValueError("lower_bound must be in [-5, 0) and remain negative in FP32")
+            if not use_gate_in_kernel:
+                A_log, dt_bias = None, None
+            elif lower_bound == 0.0 and A_log is None:
+                raise ValueError("A_log is required for the raw Softplus gate")
             if shmem.stream != torch.npu.current_stream(shmem.device):
                 raise ValueError("flash_kda_cp requires the SHMEM session's creation stream")
             raw_inputs = (q, k, v, g, beta)
@@ -140,7 +144,11 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
             struct.pack("=f", scale)
         except (TypeError, ValueError, RuntimeError, OverflowError) as exc:
             error = exc if isinstance(exc, NotImplementedError) else str(exc)
-        options = None if error is not None else (float(scale), output_final_state, heads, float(lower_bound), int(state_v_first) | (int(return_intermediate_states) << 1))
+        forward_flags = (int(state_v_first is True) | (int(return_intermediate_states is True) << 1) |
+                         (int(safe_gate is True) << 2) | (int(use_gate_in_kernel is True) << 3) |
+                         (int(A_log is not None) << 4) | (int(dt_bias is not None) << 5))
+        options = None if error is not None else (float(scale), output_final_state, heads, float(lower_bound),
+                                                  forward_flags)
         _agree_forward(shmem.group, options, error, batch_id=cp_context.batch_id,
                        exchange_mode=cp_context.exchange_mode, save_policy=save_policy)
         alpha, bias = tensors[-2:]
@@ -151,7 +159,8 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
             scale=float(scale), lower_bound=float(lower_bound),
             layout={"BNSD": 0, "BSND": 1, "TND": 2, "NTD": 3}[layout],
             save_training=save_policy != 0, disable_recompute=save_policy == 2, state_v_first=state_v_first,
-            return_intermediate_states=return_intermediate_states,
+            return_intermediate_states=return_intermediate_states, safe_gate=safe_gate,
+            use_gate_in_kernel=use_gate_in_kernel,
         )
         return FlashKdaCpFwdResult(*result)
 
@@ -160,12 +169,14 @@ def _prepare_inputs(device, heads, tokens, q, k, v, g, beta, A_log, dt_bias, sca
                     allow_strided_inputs=False):
     import torch
 
-    inputs = (q, k, v, g, beta, A_log) + (() if dt_bias is None else (dt_bias,))
-    if any(not isinstance(value, torch.Tensor) for value in inputs):
-        raise TypeError("q, k, v, g, beta and A_log must be tensors")
+    inputs = (q, k, v, g, beta)
+    if (any(not isinstance(value, torch.Tensor) for value in inputs) or
+            any(value is not None and not isinstance(value, torch.Tensor) for value in (A_log, dt_bias))):
+        raise TypeError("q, k, v, g, beta must be tensors and A_log/dt_bias must be tensors or None")
     if q.shape != (1, heads, tokens, 128) or str(q.device) != str(device):
         raise ValueError("q shape and device must match the CP batch")
-    q, k, v, g, beta, A_log = (value.detach() for value in inputs[:6])
+    q, k, v, g, beta = (value.detach() for value in inputs)
+    A_log = None if A_log is None else A_log.detach()
     dt_bias = None if dt_bias is None else dt_bias.detach()
     default_scale = 128 ** -0.5
     scale = default_scale if scale is None else scale
@@ -190,16 +201,18 @@ def _forward_input_signature(q, k, v, g, beta, a_log, bias, scale, final, *,
     if tuple(beta.shape) != tuple(q.shape[:-1]):
         errors.append("beta must be BNS")
     heads = q.shape[1] if q.ndim == 4 else 0
-    if tuple(a_log.shape) != (heads,):
+    if a_log is not None and tuple(a_log.shape) != (heads,):
         errors.append("A_log must be [H]")
     if bias is not None and tuple(bias.shape) not in ((heads, 128), (heads * 128,)):
         errors.append("dt_bias must be [H,128] or [H*128]")
     for name, tensor in zip(("q", "k", "v", "g", "beta", "A_log"),
                             (q, k, v, g, beta, a_log)):
+        if tensor is None:
+            continue
         dtype = torch.bfloat16 if name in ("q", "k", "v") else torch.float32
         if tensor.dtype != dtype and not (allow_bf16_gate and name in ("g", "beta") and tensor.dtype == torch.bfloat16):
             errors.append(f"{name} has unsupported dtype")
-    tensors = (q, k, v, g, beta, a_log) + (() if bias is None else (bias,))
+    tensors = (q, k, v, g, beta) + tuple(x for x in (a_log, bias) if x is not None)
     if any(x.device != q.device for x in tensors) or q.device.type not in ("npu", "privateuseone"):
         errors.append("all tensors must be on the same NPU")
     if any(not x.is_contiguous() for x in tensors[5 if allow_strided_inputs else 0:]):
@@ -225,6 +238,6 @@ def _forward_input_signature(q, k, v, g, beta, a_log, bias, scale, final, *,
     if type(final) is not bool:
         errors.append("output_final_state must be bool")
     signature = (tuple(shapes), tuple(beta.shape), str(q.dtype), str(g.dtype),
-                 str(beta.dtype), tuple(a_log.shape), None if bias is None else tuple(bias.shape),
+                 str(beta.dtype), None if a_log is None else tuple(a_log.shape), None if bias is None else tuple(bias.shape),
                  float(scale) if isinstance(scale, (float, int)) else repr(scale), final, formats)
     return signature, errors

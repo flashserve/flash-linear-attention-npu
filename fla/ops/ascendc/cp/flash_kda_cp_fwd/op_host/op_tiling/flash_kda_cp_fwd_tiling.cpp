@@ -101,10 +101,13 @@ ge::graphStatus TileFlashKdaCpFwd(gert::TilingContext* context)
     const auto* disableRecompute = attrs->GetAttrPointer<bool>(9);
     const auto* savedChunks = attrs->GetAttrPointer<int64_t>(10);
     const auto* stateVFirst = attrs->GetAttrPointer<bool>(11);
+    const auto* safeGate = attrs->GetAttrPointer<bool>(12);
+    const auto* useGate = attrs->GetAttrPointer<bool>(13);
     const int64_t world = comm->GetOriginShape().GetDim(0) - kForwardWindowHeader;
     if (world < 2 || world > std::numeric_limits<int32_t>::max() ||
         !saveFinal || !epoch || *epoch < 1 || *epoch > kMaxHostEpoch ||
-        !scale || !std::isfinite(*scale) || !lowerBound || !(*lowerBound >= -5.0f && *lowerBound < 0.0f) ||
+        !scale || !std::isfinite(*scale) || !lowerBound || !safeGate || !useGate ||
+        !((*lowerBound >= -5.0f && *lowerBound < 0.0f) || (*lowerBound == 0.0f && (!*useGate || !*safeGate))) ||
         !layout || *layout < 0 || *layout > 3 || !pre || !post || !exchange ||
         !saveTraining || !disableRecompute || !savedChunks || !stateVFirst ||
         *pre < 0 || *pre >= world || *post < 0 || *post >= world ||
@@ -144,11 +147,12 @@ ge::graphStatus TileFlashKdaCpFwd(gert::TilingContext* context)
         }
     }
 
+    const auto* alpha = context->GetOptionalInputShape(6);
     const auto* bias = context->GetOptionalInputShape(7);
     const auto* betaShape = context->GetInputShape(5);
     const auto* outShape = context->GetOutputShape(0);
     if (!(packed ? Matches(betaShape, {first, second}, true) : Matches(betaShape, {1, first, second}, true)) ||
-        !Matches(context->GetInputShape(6), {heads}) ||
+        (alpha && !Matches(alpha, {heads})) || (*useGate && *lowerBound == 0.0f && !alpha) ||
         (bias && !Matches(bias, {heads, 128})) ||
         !(packed ? Matches(outShape, {tokens, heads, 128}) : Matches(outShape, {1, tokens, heads, 128})) ||
         (*saveFinal && !Matches(context->GetOutputShape(1), {segments, heads, 128, 128}))) {
@@ -203,6 +207,7 @@ ge::graphStatus TileFlashKdaCpFwd(gert::TilingContext* context)
             ", AIC count=" + std::to_string(cores) +
             "; expected DAV_2201 or DAV_3510, sufficient cores and a writable workspace request");
     }
+    const bool relativeScores = !*safeGate || !*useGate;
     // On A5 the control group can compute before and after the exchange.
     // Keep the arch22 Matmul service build on its dedicated-control schedule.
     const auto workerLimit = arch22 ? 16U : kForwardA5ComputeGroups;
@@ -215,7 +220,7 @@ ge::graphStatus TileFlashKdaCpFwd(gert::TilingContext* context)
            static_cast<uint32_t>(heads), workers, controlWorker, static_cast<uint32_t>(*epoch), gateFlags, bias != nullptr,
            *saveFinal, 0, static_cast<uint32_t>(*pre), static_cast<uint32_t>(*post),
            static_cast<uint32_t>(*exchange), *scale, *lowerBound, *saveTraining, *disableRecompute,
-           static_cast<uint32_t>(*savedChunks), *stateVFirst, {}, 0};
+           static_cast<uint32_t>(*savedChunks), *stateVFirst, *safeGate, *useGate, alpha != nullptr, {}, 0};
     for (size_t input = 1; input <= 5; ++input) {
         auto* strides = td->inputStrides[input - 1];
         if (!GatherStrides(context, input, headAxis, tokenAxis, strides)) {
@@ -225,10 +230,16 @@ ge::graphStatus TileFlashKdaCpFwd(gert::TilingContext* context)
         const uint64_t width = input == 5 ? 1 : 128;
         td->useInputStrides |= strides[0] != uint64_t{td->tokens} * width || strides[1] != width || strides[2] != 1;
     }
-    td->systemWorkspace = arch22 ? platform.GetLibApiWorkSpaceSize() : 0;
-    workspace[0] = td->systemWorkspace + (arch22 ? workers * kNamedArch22WorkerBytes : 0);
+    const bool usesRecurrenceWorkspace = arch22 || relativeScores;
+    // The generated A5 MIX entry advances the workspace pointer by 16 MiB.
+    // GetLibApiWorkSpaceSize describes the Matmul service and can return zero
+    // for this architecture even when the generated entry offsets the pointer.
+    constexpr uint32_t a5MixWorkspaceReserve = 16U * 1024U * 1024U;
+    td->systemWorkspace = arch22 ? platform.GetLibApiWorkSpaceSize() :
+        (relativeScores ? a5MixWorkspaceReserve : 0U);
+    workspace[0] = td->systemWorkspace + (usesRecurrenceWorkspace ? workers * kChunkRecurrenceWorkerBytes : 0);
     context->SetBlockDim(blocks);
-    context->SetTilingKey(KcpShmem::EncodeForwardTilingKey(!arch22 && !td->useInputStrides));
+    context->SetTilingKey(KcpShmem::EncodeForwardTilingKey(!arch22 && !relativeScores && !td->useInputStrides));
     context->GetRawTilingData()->SetDataSize(sizeof(*td));
     return ge::GRAPH_SUCCESS;
 }

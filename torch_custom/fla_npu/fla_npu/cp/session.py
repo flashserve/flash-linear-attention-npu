@@ -130,7 +130,7 @@ def _control_group(cp_group):
     return _companion_groups[cp_group]
 
 
-def _check_kcp_symbols(*symbols):
+def _check_kcp_forward_abi():
     from pathlib import Path
     from ..ops.ascendc import _stable
     from .._op_abi import elf_exported_symbols
@@ -138,13 +138,19 @@ def _check_kcp_symbols(*symbols):
     context = _stable._layer_context()
     paths = (context["libraries"] if context else
              (os.environ.get("FLA_NPU_OP_API_LIBS") or os.environ.get("FLA_NPU_OP_API_LIB", "")).split(os.pathsep))
-    exports = set()
+    required = ("aclnnFlashKdaCpFwdGetWorkspaceSize", "aclnnFlashKdaCpFwd", "flaKcpForwardGateAndStateAbi")
+    libraries = {}
     for path in paths:
         if path:
-            exports.update(elf_exported_symbols(Path(path)))
-    missing = {symbol + suffix for symbol in symbols for suffix in ("", "GetWorkspaceSize")} - exports
+            exports = elf_exported_symbols(Path(path), prefixes=(b"aclnn", b"flaKcpForwardGateAndStateAbi"))
+            for symbol in required:
+                if symbol in exports:
+                    libraries.setdefault(symbol, path)
+    missing = set(required) - libraries.keys()
     if missing:
-        raise RuntimeError("install a matching wheel containing KDA CP dependencies: " + ", ".join(sorted(missing)))
+        raise RuntimeError("install a matching KCP forward OPP. Missing: " + ", ".join(sorted(missing)))
+    if len(set(libraries.values())) != 1:
+        raise RuntimeError("KCP forward requires its workspace query, launch and ABI marker in the same OPP")
 
 
 def _agree(group, signature, error=None):
@@ -210,7 +216,7 @@ class _ShmemState:
         self.launch = None
 
     def forward(self, q, k, v, gate, beta, alpha, bias, save_final, batch, *,
-                       scale, lower_bound, layout, save_training, disable_recompute, state_v_first, return_intermediate_states):
+                       scale, lower_bound, layout, save_training, disable_recompute, state_v_first, return_intermediate_states, safe_gate, use_gate_in_kernel):
         import torch
 
         from ..ops.ascendc import _stable
@@ -228,7 +234,8 @@ class _ShmemState:
                 self.handle, int(self.stream.npu_stream), *tensors,
                 batch.pre_num_ranks_by_part, batch.post_num_ranks_by_part,
                 batch.partition_layout, batch.front_num_seqs, batch.exchange_mode,
-                layout, scale, lower_bound, state_v_first, save_final, save_training, disable_recompute,
+                layout, scale, lower_bound, state_v_first, safe_gate, use_gate_in_kernel,
+                save_final, save_training, disable_recompute,
                 batch.metadata.num_chunks if disable_recompute or return_intermediate_states else 0,
             )
 
@@ -345,7 +352,7 @@ def create_flash_kda_cp_session(*, cp_group, num_heads):
         if world < 2 or type(num_heads) is not int or not 1 <= num_heads <= 128:
             raise ValueError("KCP SHMEM context needs multiple ranks and 1–128 value heads")
         device = torch.device("npu", torch.npu.current_device())
-        _check_kcp_symbols("aclnnFlashKdaCpFwd")
+        _check_kcp_forward_abi()
     except (TypeError, ValueError, RuntimeError) as exc:
         error = exc if isinstance(exc, NotImplementedError) else str(exc)
     _agree(group, (mode, num_heads, exchange_mode), error)

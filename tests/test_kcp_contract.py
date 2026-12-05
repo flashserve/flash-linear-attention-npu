@@ -100,7 +100,7 @@ class KcpContractTests(unittest.TestCase):
             self.assertEqual(state.forward(
                 tensor, tensor, tensor, tensor, tensor, tensor, None, False, batch,
                 scale=0.25, lower_bound=-5.0, layout=1, save_training=True, disable_recompute=True,
-                state_v_first=True, return_intermediate_states=False,
+                state_v_first=True, return_intermediate_states=False, safe_gate=True, use_gate_in_kernel=True,
             ), "out")
             with patch.object(host, "drain", side_effect=RuntimeError("stream drain timed out")):
                 with self.assertRaisesRegex(RuntimeError, "stream drain timed out"):
@@ -117,7 +117,7 @@ class KcpContractTests(unittest.TestCase):
         self.assertEqual(launch[:2], (11, 108))
         self.assertIs(launch[9], batch.local_cu_seqlens)
         self.assertEqual(launch[10:12], ((1,), (0,)))
-        self.assertEqual(launch[-5:], (True, False, True, True, 3))
+        self.assertEqual(launch[-7:], (True, True, True, False, True, True, 3))
 
     def test_forward_gloo_agreement_reports_only_on_error_or_mismatch(self):
         import torch
@@ -265,7 +265,7 @@ class KcpContractTests(unittest.TestCase):
 
         def launch(q, k, v, gate, beta, alpha, bias, save_final, batch, *,
                    scale, lower_bound, layout, save_training, disable_recompute, state_v_first,
-                   return_intermediate_states):
+                   return_intermediate_states, safe_gate, use_gate_in_kernel):
             self.assertEqual(q.shape, (1, 5, 3, 128))
             self.assertEqual(beta.shape, (1, 5, 3))
             self.assertEqual(q.data_ptr(), features.data_ptr())
@@ -310,7 +310,7 @@ class KcpContractTests(unittest.TestCase):
             "q_hat", "k_hat", "q_rstd", "k_rstd", "beta_eff",
         ))
         self.assertIs(forward.call_args.args[-1], context)
-        agree.assert_called_once_with(state.group, (0.071, False, 3, -2.5, 0), None,
+        agree.assert_called_once_with(state.group, (0.071, False, 3, -2.5, 28), None,
                                      batch_id=4, exchange_mode=1, save_policy=0)
         features.requires_grad_()
         with (torch.enable_grad(), patch.object(torch, "npu", npu, create=True),
@@ -334,7 +334,7 @@ class KcpContractTests(unittest.TestCase):
                                                return_intermediate_states=True)
             self.assertIs(diagnostic.h, output)
             self.assertIsNone(diagnostic.H0)
-            self.assertEqual(agree.call_args.args[1][-1], 3)
+            self.assertEqual(agree.call_args.args[1][-1], 31)
         state.exchange_mode = 2
         with (torch.enable_grad(), patch.object(torch, "npu", npu, create=True),
               patch.object(flash, "_prepare_inputs", side_effect=prepare),
@@ -361,6 +361,31 @@ class KcpContractTests(unittest.TestCase):
                 flash.flash_kda_cp(*(features,) * 4, beta, A_log=torch.zeros(3), cp_context=context)
         self.assertIsInstance(agree.call_args.args[2], NotImplementedError)
         forward.assert_not_called()
+
+
+    def test_gate_modes_and_local_chunk_entry_reference(self):
+        import torch
+
+        rng = torch.Generator().manual_seed(321)
+        q, k, v, raw = (torch.randn(1, 1, 70, 128, generator=rng).double() for _ in range(4))
+        beta = torch.randn(1, 1, 70, generator=rng).double()
+        alpha = torch.tensor([0.3], dtype=torch.float64)
+        raw[:, :, ::7] = 110
+        activated = -alpha.exp().view(1, 1, 1, 1) * torch.nn.functional.softplus(raw)
+        expected = ref.reference(q, k, v, raw, beta, A_log=alpha, lower_bound=None)
+        precomputed = ref.reference(q, k, v, activated, beta, use_gate_in_kernel=False)
+        for actual, golden in zip(precomputed, expected):
+            torch.testing.assert_close(actual, golden, atol=0, rtol=0)
+        _, _, chunks = ref.packed_shard_reference(
+            q, k, v, activated, beta, A_log=None, use_gate_in_kernel=False,
+            cu_seqlens=(0, 70), start=3, end=70, return_h=True,
+        )
+        _, initial = ref.reference(q[:, :, :3], k[:, :, :3], v[:, :, :3], activated[:, :, :3],
+                                   beta[:, :, :3], use_gate_in_kernel=False)
+        torch.testing.assert_close(chunks[0], initial[0], atol=0, rtol=0)
+        self.assertEqual(chunks.shape, (3, 1, 128, 128))
+        self.assertTrue(chunks.isfinite().all())
+        self.assertFalse(torch.equal(chunks, chunks.transpose(-1, -2)))
 
     def test_public_forward_requires_cp_context_and_rejects_legacy_keywords(self):
         with self.assertRaisesRegex(TypeError, "required keyword-only argument: 'cp_context'"):

@@ -59,3 +59,20 @@ Arch35 的本地窗口由 KCP 自己实例化。KCP 调度器确定当前本地�
 连续单序列与 packed 分片，无通信和跨批次窗口复用，AllGather/Scan，
 可选末态与前向缓存，跨步 NTD，以及非整 chunk 尾部。支持范围和实际
 运行证据见 [接口](api.md) 和 [验证](validation.md)。
+
+## Gate 模式和状态导出
+
+默认有界 raw gate 保留 arch35 的窗口流水。arch22 和 arch35 的通用 gate
+共用 chunk32 WY 路径。每个工作组使用固定的 GM 槽，存活范围为一个 ping/pong
+bank 内的两块 chunk，容量约为每组 802 KiB，不随本地序列长度增长。A5 通用路径
+的 ACLNN 工作区还包含生成的 MIX 入口使用的 16 MiB 系统保留空间。连续 head-major
+的默认有界路径使用独立 tiling key，仍只使用会话已有的 scratch。相对衰减
+按有效三角元素累计 `sum(g[j+1:i+1])`，再取指数并计算 QK/KK。非正逐步 gate
+保证这个指数的实参非正，避免先求瞬时倒数指数，再乘另一个趋近零的因子。
+Softplus 使用 `max(x,0) + log1p(exp(-abs(x)))`，FP32 执行。
+
+通信和递推状态保持 K-first。V-first 写回时，两个 AIV 分别转置自己拥有的 K
+半幅并写入外部张量的不重叠列。arch35 转置使用在两个临时槽之后的一个 256 B UB 行，
+在下一行覆盖之前等待 MTE3 消费。arch22 在已分配的状态向量 UB 中按 16×8
+矩形分块转置。仅导出 `h` 的调用沿本地 chunk 入口写入，训练保存策略独立决定
+其余缓存是否写出。

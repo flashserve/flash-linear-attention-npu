@@ -10,7 +10,7 @@
 #include "lib/matmul_intf.h"
 #include "arch22/gather_forward.h"
 static_assert(KcpStateArch22::kPrepareGroupBytes + KcpStateArch22::kStateScratchBytes<false> ==
-              kNamedArch22WorkerBytes);
+              kChunkRecurrenceWorkerBytes);
 static_assert(KcpStateArch22::kStateScratchBytes<true> <= KcpStateArch22::kStateScratchBytes<false>);
 #elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 #ifndef ACLSHMEM_SOC_950
@@ -105,7 +105,7 @@ __global__ __aicore__ void flash_kda_cp_fwd(
     gather.v = v;
     gather.gate = gate;
     gather.beta = beta;
-    gather.alpha = alpha;
+    gather.alpha = td.hasAlpha ? alpha : nullptr;
     gather.bias = td.hasBias ? bias : nullptr;
     gather.output = output;
     gather.finalState = finalState;
@@ -124,6 +124,8 @@ __global__ __aicore__ void flash_kda_cp_fwd(
     }
     gather.saveFinal = td.saveFinal;
     gather.stateVFirst = td.stateVFirst;
+    gather.safeGate = td.safeGate;
+    gather.useGateInKernel = td.useGateInKernel;
     if (td.saveTraining) {
         gather.caches = {h0, aqk, akk, td.disableRecompute ? gk : nullptr, td.disableRecompute ? w : nullptr,
                          td.disableRecompute ? qg : nullptr, td.disableRecompute ? kg : nullptr,
@@ -140,7 +142,7 @@ __global__ __aicore__ void flash_kda_cp_fwd(
         }
         RunGatherForwardArch22(gather, user);
 #else
-        RunGatherForward(gather);
+        RunGatherForward<CONTIGUOUS_HEAD_MAJOR>(gather, workspace);
 #endif
 #if defined(__DAV_C310_VEC__) || (defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201)
     } else if (gather.arena != nullptr) {

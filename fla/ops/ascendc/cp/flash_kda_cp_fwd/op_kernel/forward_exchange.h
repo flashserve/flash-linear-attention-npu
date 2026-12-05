@@ -50,6 +50,8 @@ struct GatherForward {
     float queryScale;
     float lowerBound;
     bool stateVFirst;
+    bool safeGate;
+    bool useGateInKernel;
     const uint64_t (*inputStrides)[3];
     ForwardCaches caches;
 

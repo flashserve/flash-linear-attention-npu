@@ -4,7 +4,7 @@
 #include "affine_product.h"
 #include "../affine_rows.h"
 #include "../forward_schedule.h"
-#include "chunk32_state.h"
+#include "../chunk_recurrence.h"
 
 namespace KcpShmem {
 
@@ -16,18 +16,19 @@ class ForwardComputeArch22 {
 
 public:
     __aicore__ inline ForwardComputeArch22(const GatherForward& p, GM_ADDR workspace, uint32_t worker, uint32_t lane)
-        : p_(p), prepare_(workspace), state_(workspace + p.workers * KcpStateArch22::kPrepareGroupBytes),
+        : p_(p), workspace_(workspace),
           worker_(worker), lane_(lane)
     {}
 
     __aicore__ inline void Summary(uint32_t slot)
     {
-        RunRecurrence<false>(p_.segments - 1, nullptr, p_.Slot(slot));
+        RunChunkRecurrence<Cube, false>(p_, workspace_, p_.segments - 1, nullptr, p_.Slot(slot));
     }
 
     __aicore__ inline void RunSegment(uint32_t segment, bool initial)
     {
-        RunRecurrence<true>(segment, initial ? p_.State(0) : nullptr, p_.saveFinal ? p_.finalState : nullptr);
+        RunChunkRecurrence<Cube, true>(p_, workspace_, segment, initial ? p_.State(0) : nullptr,
+                                       p_.saveFinal ? p_.finalState : nullptr);
     }
 
     __aicore__ inline void Merge()
@@ -73,39 +74,8 @@ public:
     }
 
 private:
-    template<bool Forward>
-    __aicore__ inline void RunRecurrence(uint32_t segment, GM_ADDR initial, GM_ADDR end)
-    {
-        using namespace KcpStateArch22;
-        const uint32_t first = segment * p_.heads;
-        const WorkRange range{p_.offsets, p_.tokens, p_.heads, p_.workers, first, first + p_.heads};
-        if constexpr (Cube) {
-            RecurrenceCube<Forward> cube(state_);
-            RunCube(range, prepare_, cube);
-        } else {
-            const Input raw{p_.q, p_.k, p_.gate, p_.beta, p_.alpha, p_.bias,
-                            p_.gateFlags, p_.inputStrides, p_.lowerBound};
-            RecurrenceLayout layout{p_.tokens, p_.heads, p_.heads, Forward ? 0U : first,
-                                    p_.inputStrides, p_.stateVFirst};
-            if constexpr (Forward) {
-                layout.chunkStates = p_.caches.h;
-                if (layout.chunkStates != nullptr) {
-                    const auto* offsets = reinterpret_cast<__gm__ const int32_t*>(p_.offsets);
-                    layout.segmentStart = offsets[segment];
-                    for (uint32_t previous = 0; previous < segment; ++previous) {
-                        const uint32_t length = offsets[previous + 1] - offsets[previous];
-                        layout.firstChunk += (length + kChunk32 - 1) / kChunk32;
-                    }
-                }
-            }
-            RecurrenceVector<Forward> vector(p_.v, initial, state_, p_.output, end, p_.queryScale, layout);
-            RunVector(raw, range, prepare_, vector);
-        }
-    }
-
     const GatherForward& p_;
-    GM_ADDR prepare_;
-    GM_ADDR state_;
+    GM_ADDR workspace_;
     uint32_t worker_;
     uint32_t lane_;
 };

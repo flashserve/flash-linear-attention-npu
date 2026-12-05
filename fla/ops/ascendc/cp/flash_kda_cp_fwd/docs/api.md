@@ -25,7 +25,7 @@ return token-major output. Native row loads consume the view in window-sized
 tiles. The private Stable `_kcp_fwd` receives the session ID and stream,
 then the local inputs, boundaries, counts and forward options. The session
 supplies its device communication descriptor. A cached host-derived chunk
-count sizes `h` in the no-recompute path without reading back device offsets.
+count sizes `h` whenever it is requested, without reading back device offsets.
 Stable dispatches to
 `aclnnFlashKdaCpFwdGetWorkspaceSize` and `aclnnFlashKdaCpFwd`.
 The scoped operator build target for these symbols is `flash_kda_cp_fwd`.
@@ -35,7 +35,8 @@ The query receives device INT32 `localCuSeqlens`, Host aclIntArray
 `preNumRanksByPart` and `postNumRanksByPart`, and
 `partitionLayout`, `frontNumSeqs`, `exchangeMode` and `epoch`.
 The query takes `disableRecompute` and fourteen optional cache outputs.
-Use the matching Stable library and OPP, which share the cache ABI marker.
+Use the matching Stable library and OPP, which share the forward ABI marker
+`flaKcpForwardGateAndStateAbi`.
 The two arrays each contain a single local count for contiguous CP.
 The device session descriptor is `INT64[5 + ranks]` with fields
 `windowFormat, logicalRank, arenaBase, arenaBytes, headCapacity, rankToPe[]`.
@@ -76,18 +77,16 @@ to the library's `XSCALE` or `HNS_1825` backend when building the wheel.
 Deploy that same SHMEM backend with the wheel.
 See [forward validation](validation.md) for the platform test matrix.
 The query scale defaults to `1/sqrt(128)` and is finite in FP32.
-The gate lower bound defaults to `-5` and lies in `[-5, 0)`.
 The per-layer consistency check compares the batch ID and mode before
 submitting to the device. Steady-state submission without Gloo remains
 a separate acceptance item.
-It requires the in-kernel activation options and zero global initial state.
+The forward uses in-kernel Q/K normalization, beta sigmoid and a zero global initial state.
 The Python session and batch builders and the forward reject active NPU
 graph capture during collective validation when the runtime reports it.
-For inference and other calls without gradients, all cache slots are
-empty. With gradients enabled and a differentiable input, the explicit
+For inference and other calls without gradients, only an explicitly requested `h` is returned. With gradients enabled and a differentiable input, the explicit
 A5 AllGather forward saves `H0`, the two chunk matrices, normalization
 outputs and effective beta. `disable_recompute=True` also saves
-`gk, w, qg, kg, v_new, h`. Each slot uses the fixed head-major layout.
+`gk, w, qg, kg, v_new, h`. All non-state caches use their fixed layouts. State layout follows the argument below.
 The per-layer group check compares the selected save policy. The other
 device and communication paths currently support inference.
 The forward exposes caches so that an external backward implementation
@@ -110,6 +109,31 @@ ACLNN 的第一段建立 executor 和 workspace 请求，第二段在传入的 s
 属性、通信描述符、边界与缓存组合返回 `ACLNN_ERR_PARAM_INVALID`。
 查询或执行失败时记录失败阶段和返回状态。各 rank 下发前交换本地预检结果，
 任意 rank 的配置校验失败由整组报告。
+
+## 前向 gate 和状态布局
+
+| Torch | ACLNN 查询段 | 含义 |
+| --- | --- | --- |
+| `state_v_first=False` | `stateVFirst` | `final_state`、`H0` 和 `h` 的最后两轴为 `[K,V]` 或 `[V,K]`。两种布局都返回连续张量。 |
+| `safe_gate=True` | `safeGate` | 有界 raw gate 使用优化路径。关闭时使用通用的相对衰减计算。 |
+| `use_gate_in_kernel=True` | `useGateInKernel` | 关闭时，`g` 是逐 token 的对数衰减，且应为非正值。核内只做分 chunk 的累加。 |
+| `lower_bound=None` | `lowerBound` | 有界 raw gate 缺省为 `-5`，显式值须落在 `[-5,0)`。通用 raw gate 的空下界编码为原生 `0`，使用 Softplus。 |
+| `A_log=None` | 可空 `aLog` | 有界激活省略时使用单位缩放。Softplus 需要 `A_log`。预计算 gate 路径直接消费 `g`。 |
+| `return_intermediate_states=False` | 可空 `h` 输出 | 可单独申请 BF16 `[C_local,HV,K,V]` 或 `[C_local,HV,V,K]`。每个元素矩阵是该本地 chunk 开始前的真实入口状态。 |
+
+当 `use_gate_in_kernel=True` 时，有下界的激活是
+`lower_bound * sigmoid(exp(A_log) * (g + dt_bias))`，无下界的激活是
+`-exp(A_log) * softplus(g + dt_bias)`。关闭 `safe_gate` 同时显式提供负下界时，
+仍计算有界激活，并执行通用的 chunk 数学。预计算 gate 使用同一个相对衰减计算过程。
+
+`C_local = sum(ceil(segment_length / 32))`，按本地段、段内 chunk 顺序排列。
+推理请求 `h` 时，余下训练缓存保持为空。C++ 调用方按当前 ACLNN 头文件重新编译，
+并安装同一份构建产物中的 OPP。查询段参数顺序以头文件为准。
+
+原生调用可用 `useGateInKernel=false`、`safeGate=false`、`lowerBound=0`、
+`aLog=nullptr` 和 `bias=nullptr` 输入预计算 gate。提供 BF16 的 `h` 输出描述符
+即可获取逐 chunk 状态，其余训练缓存槽传空。传 `stateVFirst=true` 时，
+按 `[C_local,HV,V,K]` 分配 `h`，按 `[S_local,HV,V,K]` 分配可选 FP32 `finalState`。
 
 ## 示例
 

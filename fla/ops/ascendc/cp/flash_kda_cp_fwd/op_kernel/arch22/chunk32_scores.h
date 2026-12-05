@@ -2,6 +2,7 @@
 #pragma once
 
 #include "chunk_preprocess.h"
+#include "../forward_exchange.h"
 
 namespace KcpScoresArch22 {
 using namespace AscendC;
@@ -20,6 +21,42 @@ constexpr uint32_t kLaneBytes = kPrepareBytes + kPayloadBytes + 2 * kRawBand * s
 constexpr uint32_t kGroupBytes = 2 * kBanks * kLaneBytes;
 constexpr uint16_t kFactorsReady = 0;
 constexpr uint16_t kScoresReady = 2;
+
+__aicore__ inline void PublishVector(uint16_t event)
+{
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+    CrossCoreSetFlag<4, PIPE_MTE3>(event);
+#else
+    CrossCoreSetFlag<2, PIPE_MTE3>(event);
+#endif
+}
+__aicore__ inline void WaitForVectors(uint16_t event)
+{
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+    CrossCoreWaitFlag<4, PIPE_MTE2>(event);
+    CrossCoreWaitFlag<4, PIPE_MTE2>(event + 16);
+#else
+    CrossCoreWaitFlag<2, PIPE_MTE2>(event);
+#endif
+}
+__aicore__ inline void PublishCube(uint16_t event)
+{
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+    CrossCoreSetFlag<4, PIPE_FIX>(event);
+    CrossCoreSetFlag<4, PIPE_FIX>(event + 16);
+#else
+    CrossCoreSetFlag<2, PIPE_FIX>(event);
+#endif
+}
+__aicore__ inline void WaitForCube(uint16_t event)
+{
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+    CrossCoreWaitFlag<4, PIPE_MTE2>(event);
+#else
+    CrossCoreWaitFlag<2, PIPE_MTE2>(event);
+#endif
+}
+
 
 struct Lane {
     GM_ADDR q;
@@ -40,6 +77,9 @@ struct Input {
     uint32_t gateFlags = 3;
     const uint64_t (*strides)[3] = nullptr;
     float lowerBound = -5.0f;
+    bool useGateInKernel = true;
+    bool relativeScores = false;
+    const KcpShmem::ForwardCaches* caches = nullptr;
 };
 
 struct WorkRange {
@@ -90,7 +130,7 @@ class VectorScores {
 public:
     __aicore__ inline void Init(TPipe& pipe)
     {
-        pipe.InitBuffer(fp_, 4 * kDim * sizeof(float));
+        pipe.InitBuffer(fp_, (6 * kDim + 2 * kChunk32) * sizeof(float));
         pipe.InitBuffer(bf_, (kChunk32 + 1) * kDim * sizeof(bfloat16_t));
     }
 
@@ -107,6 +147,75 @@ public:
             }
             WriteFactor(payload + kPanel, slot.k, slot.g, anchor, first, last - first, kBand, false);
             WriteFactor(payload + 2 * kPanel, slot.k, slot.g, anchor, 0, last, first + kBand, true);
+        }
+    }
+
+
+    template<bool Forward>
+    __aicore__ inline void PrepareRelative(const Lane& slot, uint32_t rows)
+    {
+        auto tile = fp_.Get<float>();
+        auto x = tile[kDim];
+        auto y = tile[2 * kDim];
+        auto prefix = tile[3 * kDim];
+        auto decay = tile[4 * kDim];
+        auto reduction = tile[5 * kDim];
+        auto qk = reduction[kDim];
+        auto kk = qk[kChunk32];
+        auto raw = Gm<float>(slot.raw);
+        auto steps = Gm<float>(slot.payload);
+        auto keys = Gm<bfloat16_t>(slot.k);
+        auto queries = Gm<bfloat16_t>(slot.q);
+        auto bf = bf_.Get<bfloat16_t>();
+        for (uint32_t row = 0; row < rows; ++row) {
+            Duplicate(qk, 0.0f, kChunk32);
+            Duplicate(kk, 0.0f, kChunk32);
+            Duplicate(prefix, 0.0f, kDim);
+            PipeBarrier<PIPE_ALL>();
+            // Accumulate only the interval (col, row]. The exponent is non-positive.
+            for (uint32_t col = row + 1; col-- > 0;) {
+                DataCopy(bf, keys[col * kDim], kDim);
+                PipeBarrier<PIPE_ALL>();
+                Cast(y, bf, RoundMode::CAST_NONE, kDim);
+                Muls(decay, prefix, 0.6931471805599453f, kDim);
+                PipeBarrier<PIPE_V>();
+                Exp(decay, decay, kDim);
+                PipeBarrier<PIPE_V>();
+                Mul(y, y, decay, kDim);
+                DataCopy(bf, keys[row * kDim], kDim);
+                PipeBarrier<PIPE_ALL>();
+                Cast(x, bf, RoundMode::CAST_NONE, kDim);
+                PipeBarrier<PIPE_V>();
+                Mul(x, x, y, kDim);
+                PipeBarrier<PIPE_V>();
+                ReduceSum(decay, x, reduction, static_cast<int32_t>(kDim));
+                PipeBarrier<PIPE_ALL>();
+                kk.SetValue(col, decay.GetValue(0));
+                if constexpr (Forward) {
+                    DataCopy(bf, queries[row * kDim], kDim);
+                    PipeBarrier<PIPE_ALL>();
+                    Cast(x, bf, RoundMode::CAST_NONE, kDim);
+                    PipeBarrier<PIPE_V>();
+                    Mul(x, x, y, kDim);
+                    PipeBarrier<PIPE_V>();
+                    ReduceSum(decay, x, reduction, static_cast<int32_t>(kDim));
+                    PipeBarrier<PIPE_ALL>();
+                    qk.SetValue(col, decay.GetValue(0));
+                }
+                if (col != 0) {
+                    DataCopy(tile, steps[col * kDim], kDim);
+                    PipeBarrier<PIPE_ALL>();
+                    Add(prefix, prefix, tile, kDim);
+                    PipeBarrier<PIPE_ALL>();
+                }
+            }
+            const uint32_t offset = (row / kBand) * kRawBand + (row % kBand) * kChunk32;
+            PipeBarrier<PIPE_ALL>();
+            if constexpr (Forward) {
+                DataCopy(raw[offset], qk, kChunk32);
+            }
+            DataCopy(raw[offset + kBand * kChunk32], kk, kChunk32);
+            PipeBarrier<PIPE_ALL>();
         }
     }
 
@@ -177,6 +286,7 @@ private:
     TBuf<TPosition::VECCALC> fp_, bf_;
 };
 
+#if !defined(__NPU_ARCH__) || __NPU_ARCH__ != 3510
 class CubeScores {
 public:
     __aicore__ inline void Init(TPipe& pipe)
@@ -254,6 +364,8 @@ private:
     TBuf<TPosition::CO1> c_;
 };
 
+#endif
+
 struct VectorTaskHooks {
     __aicore__ inline void Begin(uint32_t, uint32_t) {}
     __aicore__ inline void End(uint32_t) {}
@@ -290,7 +402,7 @@ __aicore__ inline void FinishPair(
     uint32_t owner, uint32_t lane, uint32_t pair, uint32_t first, uint32_t end, uint64_t headBase)
 {
     const uint32_t bank = pair % kBanks;
-    CrossCoreWaitFlag<2, PIPE_MTE2>(kScoresReady + bank);
+    WaitForCube(kScoresReady + bank);
     consumer.Run(score, workspace, owner, lane, bank, first + pair * kPair, end, headBase);
 }
 
@@ -321,7 +433,11 @@ __aicore__ inline void RunVector(const Input& input, const WorkRange& work, GM_A
             if (rows != 0) {
                 const auto slot = GetLane(workspace, owner, bank, lane, Consumer::kLaneStride);
                 prep.Bind({input.q, input.k, input.g, input.beta, input.aLog, input.bias,
-                           slot.q, slot.k, slot.g, slot.beta}, Consumer::kForward, input.gateFlags, input.lowerBound);
+                           slot.q, slot.k, slot.g, slot.beta}, Consumer::kForward, input.gateFlags, input.lowerBound,
+                           input.useGateInKernel, input.relativeScores ? slot.payload : nullptr);
+                if (input.caches != nullptr) {
+                    prep.BindNormalization(input.caches->qRstd, input.caches->kRstd, headBase + token);
+                }
                 using KcpPreprocess::ResolveRows;
                 prep.PrepareRows<true>(
                     ResolveRows(input.strides, 0, head, token, work.tokens, kDim),
@@ -329,9 +445,13 @@ __aicore__ inline void RunVector(const Input& input, const WorkRange& work, GM_A
                     ResolveRows(input.strides, 3, head, token, work.tokens, kDim),
                     ResolveRows(input.strides, 4, head, token, work.tokens, 1),
                     0, rows, head, lane, Consumer::kForward);
-                score.Prepare<Consumer::kForward>(slot, rows);
+                if (input.relativeScores) {
+                    score.PrepareRelative<Consumer::kForward>(slot, rows);
+                } else {
+                    score.Prepare<Consumer::kForward>(slot, rows);
+                }
             }
-            CrossCoreSetFlag<2, PIPE_MTE3>(kFactorsReady + bank);
+            PublishVector(kFactorsReady + bank);
         }
         for (uint32_t pair = pairs > kBanks ? pairs - kBanks : 0; pair < pairs; ++pair) {
             FinishPair(score, consumer, workspace, owner, lane, pair, first, end, headBase);
@@ -341,25 +461,34 @@ __aicore__ inline void RunVector(const Input& input, const WorkRange& work, GM_A
 }
 
 template<class Consumer>
-__aicore__ inline void RunCube(const WorkRange& work, GM_ADDR workspace, Consumer& consumer)
+__aicore__ inline void RunCube(const WorkRange& work, GM_ADDR workspace, Consumer& consumer,
+                               bool relativeScores = false)
 {
     const auto* offsets = reinterpret_cast<__gm__ const int32_t*>(work.offsets);
     const uint32_t owner = GetBlockIdx() - work.firstGroup;
     TPipe pipe;
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+    (void)relativeScores;
+#else
     CubeScores score;
     score.Init(pipe);
+#endif
     consumer.Init(pipe);
     for (uint32_t task = work.firstTask + owner; task < work.endTask; task += work.groups) {
         const uint32_t segment = task / work.heads;
         const uint32_t first = offsets[segment], end = offsets[segment + 1];
         for (uint32_t token = first, pair = 0; token < end; token += kPair, ++pair) {
             const uint32_t bank = pair % kBanks;
-            CrossCoreWaitFlag<2, PIPE_MTE2>(kFactorsReady + bank);
-            for (uint32_t lane = 0; lane < 2; ++lane) {
-                score.Run<Consumer::kForward>(GetLane(workspace, owner, bank, lane, Consumer::kLaneStride),
-                                             ActiveRows(token + lane * kChunk32, end));
+            WaitForVectors(kFactorsReady + bank);
+#if !defined(__NPU_ARCH__) || __NPU_ARCH__ != 3510
+            if (!relativeScores) {
+                for (uint32_t lane = 0; lane < 2; ++lane) {
+                    score.Run<Consumer::kForward>(GetLane(workspace, owner, bank, lane, Consumer::kLaneStride),
+                                                 ActiveRows(token + lane * kChunk32, end));
+                }
             }
-            CrossCoreSetFlag<2, PIPE_FIX>(kScoresReady + bank);
+#endif
+            PublishCube(kScoresReady + bank);
             consumer.Run(workspace, owner, bank, token, end);
         }
     }

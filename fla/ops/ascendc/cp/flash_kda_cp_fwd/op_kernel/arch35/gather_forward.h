@@ -11,11 +11,19 @@
 #include "chunk32_summary.h"
 #endif
 #include "chunk32_w_cache.h"
+#include "../chunk_recurrence.h"
 
 namespace KcpShmem {
 using namespace AscendC;
 using Arch35::WindowForward;
 using Arch35::tokens_per_group;
+
+constexpr bool kIsCube =
+#if defined(__DAV_C310_CUBE__)
+    true;
+#else
+    false;
+#endif
 
 constexpr uint32_t kDim = KcpSummary32::kDim;
 constexpr uint32_t kRowsPerLane = kDim / 2;
@@ -158,14 +166,21 @@ __aicore__ inline void ApplyScanProduct(const GatherForward& p, uint32_t worker,
 #endif
 }
 
+template<bool ContiguousHeadMajor>
 class ForwardComputeArch35 {
 public:
-    __aicore__ inline ForwardComputeArch35(const GatherForward& p, uint32_t worker, uint32_t lane)
-        : p_(p), worker_(worker), lane_(lane)
+    __aicore__ inline ForwardComputeArch35(const GatherForward& p, GM_ADDR workspace, uint32_t worker, uint32_t lane)
+        : p_(p), workspace_(workspace), worker_(worker), lane_(lane)
     {}
 
     __aicore__ inline void Summary(uint32_t sendSlot)
     {
+        if constexpr (!ContiguousHeadMajor) {
+            if (!p_.safeGate || !p_.useGateInKernel) {
+                RunChunkRecurrence<kIsCube, false>(p_, workspace_, p_.segments - 1, nullptr, p_.Slot(sendSlot));
+                return;
+            }
+        }
         const uint32_t first = (p_.segments - 1) * p_.heads;
         KcpSummary32::Schedule schedule{p_.tokens, p_.heads, first + p_.heads, p_.workers, p_.offsets};
         schedule.firstTask = first;
@@ -208,6 +223,13 @@ public:
 
     __aicore__ inline void RunSegment(uint32_t segment, bool initial, bool firstPairReady = false)
     {
+        if constexpr (!ContiguousHeadMajor) {
+            if (!p_.safeGate || !p_.useGateInKernel) {
+                RunChunkRecurrence<kIsCube, true>(p_, workspace_, segment, initial ? p_.State(0) : nullptr,
+                                                 p_.saveFinal ? p_.finalState : nullptr);
+                return;
+            }
+        }
         if (p_.caches.h0 != nullptr) {
             GatherRunSegment<true>(p_, worker_, lane_, segment, initial, false);
         } else {
@@ -235,11 +257,13 @@ public:
 
 private:
     const GatherForward& p_;
+    GM_ADDR workspace_;
     uint32_t worker_;
     uint32_t lane_;
 };
 
-__aicore__ inline void RunGatherForward(const GatherForward& p)
+template<bool ContiguousHeadMajor>
+__aicore__ inline void RunGatherForward(const GatherForward& p, GM_ADDR workspace)
 {
 #if defined(__DAV_C310_CUBE__)
     constexpr bool cube = true;
@@ -250,7 +274,7 @@ __aicore__ inline void RunGatherForward(const GatherForward& p)
     const uint32_t worker = GetBlockIdx() / GetSubBlockNum();
     const uint32_t lane = GetSubBlockIdx();
 #endif
-    ForwardComputeArch35 compute(p, worker, lane);
+    ForwardComputeArch35<ContiguousHeadMajor> compute(p, workspace, worker, lane);
     RunForwardSchedule<cube>(p, compute, worker, lane);
 }
 } // namespace KcpShmem

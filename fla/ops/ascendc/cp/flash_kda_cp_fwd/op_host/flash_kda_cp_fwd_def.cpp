@@ -21,7 +21,7 @@ public:
         this->Input("v").ParamType(REQUIRED).DataType(math).Format(nd).IgnoreContiguous();
         this->Input("gate").ParamType(REQUIRED).DataType(gateTypes).Format(nd).IgnoreContiguous();
         this->Input("beta").ParamType(REQUIRED).DataType(betaTypes).Format(nd).IgnoreContiguous();
-        this->Input("a_log").ParamType(REQUIRED).DataType(fp32).Format(nd);
+        this->Input("a_log").ParamType(OPTIONAL).DataType(fp32).Format(nd);
         this->Input("bias").ParamType(OPTIONAL).DataType(fp32).Format(nd);
         this->Input("local_cu_seqlens").ParamType(REQUIRED).DataType(boundaries).Format(nd);
         this->Output("output").ParamType(REQUIRED).DataType(math).Format(nd);
@@ -52,6 +52,8 @@ public:
         this->Attr("disable_recompute").AttrType(REQUIRED).Bool(false);
         this->Attr("saved_chunks").AttrType(REQUIRED).Int(0);
         this->Attr("state_v_first").AttrType(REQUIRED).Bool(false);
+        this->Attr("safe_gate").AttrType(REQUIRED).Bool(true);
+        this->Attr("use_gate_in_kernel").AttrType(REQUIRED).Bool(true);
         this->AICore().AddConfig("ascend910b");
         this->AICore().AddConfig("ascend910_93");
         this->AICore().AddConfig("ascend950");

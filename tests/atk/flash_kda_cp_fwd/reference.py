@@ -10,37 +10,45 @@ from typing import NamedTuple
 import torch
 
 
-def reference(q, k, v, g, beta, *, A_log, dt_bias=None, scale=None,
-              initial_state=None, epsilon=1e-6, lower_bound=-5.0):
+def reference(q, k, v, g, beta, *, A_log=None, dt_bias=None, scale=None,
+              initial_state=None, epsilon=1e-6, lower_bound=-5.0, use_gate_in_kernel=True, chunk_starts=()):
     """Return BSND output and FP64 final state; preserve CPU autograd."""
-    if any(t.device.type != "cpu" for t in (q, k, v, g, beta, A_log)):
+    if any(t is not None and t.device.type != "cpu" for t in (q, k, v, g, beta, A_log, dt_bias)):
         raise ValueError("reference accepts CPU tensors only")
     if q.ndim != 4 or q.shape != k.shape or q.shape != v.shape or q.shape != g.shape:
         raise ValueError("q/k/v/g must have equal BNSD shapes")
     b, h, tokens, dim = q.shape
     if b != 1 or dim != 128 or tokens < 1 or h < 1 or beta.shape != q.shape[:-1]:
         raise ValueError("expected B=1, H,T>0, K=V=128 and BNS beta")
-    if A_log.shape != (h,):
+    if A_log is not None and A_log.shape != (h,):
         raise ValueError("A_log must be [H]")
     q, k, v, g, beta = (x.double() for x in (q, k, v, g, beta))
     q = q * torch.rsqrt(q.square().sum(-1, keepdim=True) + epsilon)
     k = k * torch.rsqrt(k.square().sum(-1, keepdim=True) + epsilon)
-    bias = 0 if dt_bias is None else dt_bias.double().reshape(1, h, 1, dim)
-    gate = lower_bound * torch.sigmoid(A_log.double().exp()[None, :, None, None] * (g + bias))
+    gate = g
+    if use_gate_in_kernel:
+        bias = 0 if dt_bias is None else dt_bias.double().reshape(1, h, 1, dim)
+        alpha = 1 if A_log is None else A_log.double().exp()[None, :, None, None]
+        gate = (-alpha * torch.nn.functional.softplus(g + bias) if lower_bound is None else
+                lower_bound * torch.sigmoid(alpha * (g + bias)))
     beta = beta.sigmoid()
     state = (q.new_zeros((b, h, dim, dim)) if initial_state is None
              else initial_state.double())
     if state.shape != (b, h, dim, dim):
         raise ValueError("invalid initial_state shape")
     scale = dim ** -0.5 if scale is None else scale
-    outputs = []
+    outputs, states = [], []
+    requested = set(chunk_starts)
     for t in range(tokens):
+        if t in requested:
+            states.append(state)
         decayed = state * gate[:, :, t].exp().unsqueeze(-1)
         key = k[:, :, t]
         error = (v[:, :, t] - (key.unsqueeze(-1) * decayed).sum(-2)) * beta[:, :, t, None]
         state = decayed + key.unsqueeze(-1) * error.unsqueeze(-2)
         outputs.append((q[:, :, t, :, None] * state).sum(-2) * scale)
-    return torch.stack(outputs, dim=1), state
+    output = torch.stack(outputs, dim=1)
+    return (output, state, torch.cat(states, dim=0)) if requested else (output, state)
 
 
 def merge_reference(summaries, rank):
@@ -182,19 +190,26 @@ def chunk32_backward(q, k, v, g, beta, *, A_log, dt_bias=None, scale=None, lower
 
 
 def packed_shard_reference(q, k, v, g, beta, *, A_log, cu_seqlens, start, end,
-                           dt_bias=None, scale=None, lower_bound=-5.0):
+                           dt_bias=None, scale=None, lower_bound=-5.0, use_gate_in_kernel=True, return_h=False):
     """Run global zero-start recurrence and keep output and states for one rank."""
     pieces = []
-    states = []
+    states, chunks = [], []
     for left, right in zip(cu_seqlens, cu_seqlens[1:]):
         if left >= end or right <= start:
             continue
         stop = min(end, right)
         inputs = [x[:, :, left:stop] for x in (q, k, v, g, beta)]
-        output, state = reference(*inputs, A_log=A_log, dt_bias=dt_bias, scale=scale, lower_bound=lower_bound)
-        pieces.append(output[:, max(0, start - left):])
+        first = max(left, start) - left
+        saved = reference(*inputs, A_log=A_log, dt_bias=dt_bias, scale=scale, lower_bound=lower_bound,
+                          use_gate_in_kernel=use_gate_in_kernel,
+                          chunk_starts=range(first, stop - left, 32) if return_h else ())
+        output, state = saved[:2]
+        pieces.append(output[:, first:])
         states.append(state)
-    return torch.cat(pieces, dim=1), torch.cat(states, dim=0)
+        if return_h:
+            chunks.append(saved[2])
+    outputs = (torch.cat(pieces, dim=1), torch.cat(states, dim=0))
+    return (*outputs, torch.cat(chunks, dim=0)) if return_h else outputs
 
 
 def check_saved_matrices(oracle, raw_inputs, a_log, boundaries, start, end, aqk, akk):

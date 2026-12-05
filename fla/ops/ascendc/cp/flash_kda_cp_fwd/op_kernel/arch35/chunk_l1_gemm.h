@@ -23,9 +23,10 @@ public:
     }
 
     template<uint16_t Rows, uint16_t Cols, uint16_t Inner, typename T = bfloat16_t, typename Out = float>
-    __aicore__ inline void Run(GM_ADDR lhs, GM_ADDR rhs, GM_ADDR dst, uint16_t lhsStride = Inner)
+    __aicore__ inline void Run(GM_ADDR lhs, GM_ADDR rhs, GM_ADDR dst, uint16_t lhsStride = Inner,
+                               uint16_t rhsStride = Cols, uint16_t dstStride = Cols)
     {
-        RunImpl<Rows, Cols, Inner, T, Out, false>(lhs, rhs, dst, lhsStride, 0);
+        RunImpl<Rows, Cols, Inner, T, Out, false>(lhs, rhs, dst, lhsStride, 0, 0, 0, rhsStride, dstStride);
     }
 
     template<uint16_t Rows, uint16_t Cols, uint16_t Inner, typename T = bfloat16_t>
@@ -109,12 +110,13 @@ private:
     template<uint16_t Rows, uint16_t Cols, uint16_t Inner, typename T, typename Out, bool ToUb,
              bool ComputeOnly = false, bool RhsInL1 = false, bool LhsInL1 = false, bool LhsTranspose = false>
     __aicore__ inline void RunImpl(GM_ADDR lhs, GM_ADDR rhs, GM_ADDR dst, uint16_t lhsStride, uint32_t ubOffset,
-                                   uint32_t rhsOffset = 0, uint32_t lhsOffset = 0)
+                                   uint32_t rhsOffset = 0, uint32_t lhsOffset = 0,
+                                   uint16_t rhsStride = Cols, uint16_t dstStride = Cols)
     {
         using namespace AscendC;
         constexpr uint16_t tileRows = Rows < MaxRows ? Rows : MaxRows;
         constexpr uint16_t tileCols = Cols < MaxCols ? Cols : MaxCols;
-        static_assert(Rows % tileRows == 0 && Cols % tileCols == 0 && Inner % 32 == 0 && Inner <= 128);
+        static_assert(Rows % tileRows == 0 && Cols % tileCols == 0 && Inner % 16 == 0 && Inner <= 128);
         static_assert(sizeof(T) <= sizeof(Operand));
         constexpr uint16_t kC0 = 32 / sizeof(T);
         GlobalTensor<T> a, b;
@@ -145,7 +147,7 @@ private:
         fix.nSize = tileCols;
         fix.mSize = tileRows;
         fix.srcStride = tileRows;
-        fix.dstStride = Cols;
+        fix.dstStride = dstStride;
         fix.params.ndNum = 1;
         if constexpr (AscendC::IsSameType<Out, bfloat16_t>::value) {
             fix.quantPre = QuantMode_t::F322BF16;
@@ -156,7 +158,7 @@ private:
                     DataCopy(a1, a[row * lhsStride], Nd2NzParams{1, tileRows, Inner, 0, lhsStride, tileRows, 1, 0});
                 }
                 if constexpr (!RhsInL1) {
-                    DataCopy(b1, b[col], Nd2NzParams{1, Inner, tileCols, 0, Cols, Inner, 1, 0});
+                    DataCopy(b1, b[col], Nd2NzParams{1, Inner, tileCols, 0, rhsStride, Inner, 1, 0});
                 }
                 if constexpr (!LhsInL1 || !RhsInL1) {
                     SetFlag<HardEvent::MTE2_MTE1>(0);
@@ -188,7 +190,7 @@ private:
                     LocalTensor<float> output(TPosition::VECCALC, ubOffset, Rows * Cols / 2);
                     Fixpipe<float, float, kFixRowMajorUb>(output, co, fix);
                 } else {
-                    Fixpipe<Out, float, CFG_ROW_MAJOR>(c[row * Cols + col], co, fix);
+                    Fixpipe<Out, float, CFG_ROW_MAJOR>(c[row * dstStride + col], co, fix);
                 }
                 PipeBarrier<PIPE_ALL>();
             }

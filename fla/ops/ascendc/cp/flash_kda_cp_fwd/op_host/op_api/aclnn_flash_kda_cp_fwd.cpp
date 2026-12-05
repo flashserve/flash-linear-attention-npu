@@ -15,7 +15,7 @@ extern "C" {
 aclnnStatus aclnnInnerFlashKdaCpFwdGetWorkspaceSize(
     const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*,
     const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*,
-    bool, int64_t, double, double, int64_t, int64_t, int64_t, int64_t, bool, bool, int64_t, bool,
+    bool, int64_t, double, double, int64_t, int64_t, int64_t, int64_t, bool, bool, int64_t, bool, bool, bool,
     const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*,
     const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*,
     const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*,
@@ -44,14 +44,15 @@ int64_t GatherLayout(const char* layout)
 extern "C" {
 // Used by the Stable loader to distinguish this query ABI from older OPPs
 // exporting the same public symbol.
-void flaKcpForwardStateLayoutAbi() {}
+void flaKcpForwardGateAndStateAbi() {}
 
 aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
     const aclTensor* q, const aclTensor* k, const aclTensor* v, const aclTensor* gate,
     const aclTensor* beta, const aclTensor* aLog, const aclTensor* bias, const aclTensor* localCuSeqlens,
     const aclIntArray* preNumRanksByPart, const aclIntArray* postNumRanksByPart, const aclTensor* commContext,
     int64_t partitionLayout, int64_t frontNumSeqs, int64_t exchangeMode, int64_t epoch,
-    const char* layout, double scale, double lowerBound, bool stateVFirst, bool disableRecompute,
+    const char* layout, double scale, double lowerBound, bool stateVFirst,
+    bool safeGate, bool useGateInKernel, bool disableRecompute,
     aclTensor* out, aclTensor* finalState, aclTensor* H0, aclTensor* aqk, aclTensor* akk,
     aclTensor* gk, aclTensor* w, aclTensor* qg, aclTensor* kg, aclTensor* vNew, aclTensor* h,
     aclTensor* qHat, aclTensor* kHat, aclTensor* qRstd, aclTensor* kRstd, aclTensor* betaEff,
@@ -59,7 +60,7 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
 {
     using namespace KcpShmem;
     const std::pair<const void*, const char*> required[] = {
-        {q, "q"}, {k, "k"}, {v, "v"}, {gate, "gate"}, {beta, "beta"}, {aLog, "aLog"},
+        {q, "q"}, {k, "k"}, {v, "v"}, {gate, "gate"}, {beta, "beta"},
         {localCuSeqlens, "localCuSeqlens"}, {preNumRanksByPart, "preNumRanksByPart"},
         {postNumRanksByPart, "postNumRanksByPart"}, {commContext, "commContext"}, {out, "out"},
         {workspaceSize, "workspaceSize"}, {executor, "executor"},
@@ -86,12 +87,17 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(kOpName, "CP attributes", reason);
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (!std::isfinite(static_cast<float>(scale)) ||
-        !(lowerBound >= -5.0 && lowerBound < 0.0 && static_cast<float>(lowerBound) < 0.0f)) {
+    const bool bounded = lowerBound >= -5.0 && lowerBound < 0.0 && static_cast<float>(lowerBound) < 0.0f;
+    const bool noBound = lowerBound == 0.0 && (!useGateInKernel || !safeGate);
+    if (!std::isfinite(static_cast<float>(scale)) || !(bounded || noBound)) {
         const auto reason = "scale=" + std::to_string(scale) + ", lowerBound=" +
-            std::to_string(lowerBound) + "; expected finite FP32 scale and FP32 lowerBound in [-5, 0)";
+            std::to_string(lowerBound) + "; expected finite FP32 scale and a bound in [-5, 0), or zero for an unbounded mode";
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(kOpName, "scale/lowerBound", reason);
         return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (useGateInKernel && noBound && aLog == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(kOpName, "aLog");
+        return ACLNN_ERR_PARAM_NULLPTR;
     }
     const auto& commShape = commContext->GetViewShape();
     const auto& boundsShape = localCuSeqlens->GetViewShape();
@@ -171,7 +177,7 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
     const int64_t savedChunks = h ? h->GetViewShape().GetDim(0) : 0;
     const auto status = aclnnInnerFlashKdaCpFwdGetWorkspaceSize(commContext, q, k, v, gate, beta, aLog, bias,
         localCuSeqlens, finalState != nullptr, epoch, scale, lowerBound, inputLayout, pre, post,
-        exchangeMode, save, disableRecompute, savedChunks, stateVFirst, out, finalState, H0, aqk, akk,
+        exchangeMode, save, disableRecompute, savedChunks, stateVFirst, safeGate, useGateInKernel, out, finalState, H0, aqk, akk,
         gk, w, qg, kg, vNew, h, qHat, kHat, qRstd, kRstd, betaEff, workspaceSize, executor);
     if (status != ACLNN_SUCCESS) {
         const auto reason = "executor preparation returned " + std::to_string(status) +

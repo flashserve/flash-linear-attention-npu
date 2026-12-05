@@ -81,7 +81,7 @@ public:
     }
 
     __aicore__ inline void Bind(const RawWindow& view, bool forward, uint32_t gateFlags = 3,
-                                float lowerBound = -5.0f)
+                                float lowerBound = -5.0f, bool useGate = true, GM_ADDR logSteps = nullptr)
     {
         if (forward) {
             q_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(view.q));
@@ -92,6 +92,10 @@ public:
         gateFp32_ = (gateFlags & 1U) != 0;
         betaFp32_ = (gateFlags & 2U) != 0;
         lowerBound_ = lowerBound;
+        useGate_ = useGate;
+        hasAlpha_ = view.aLog != nullptr;
+        steps_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(logSteps));
+        saveSteps_ = logSteps != nullptr;
         hasBias_ = view.bias != nullptr;
         if (gateFp32_) {
             g_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(view.g));
@@ -107,6 +111,13 @@ public:
         bias_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(view.bias));
         gate_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(view.gate));
         betaEff_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(view.betaEff));
+    }
+
+    __aicore__ inline void BindNormalization(GM_ADDR q, GM_ADDR k, uint64_t first)
+    {
+        qRstd_ = q;
+        kRstd_ = k;
+        baseToken_ = first;
     }
 
     // Bases express the first local token of the head. rowStride allows
@@ -127,7 +138,9 @@ public:
     {
         constexpr uint32_t cols = wholeChunk ? kDim : kHalfDim;
         const uint32_t col = wholeChunk ? 0 : lane * kHalfDim;
-        InitGate(head, col, cols);
+        if (useGate_) {
+            InitGate(head, col, cols);
+        }
         const uint32_t mid = (rows + 1) / 2;
         const uint32_t firstRow = wholeChunk || lane == 0 ? 0 : mid;
         const uint32_t lastRow = wholeChunk || lane != 0 ? rows : mid;
@@ -140,9 +153,9 @@ public:
         for (uint32_t row = firstRow; row < lastRow; ++row) {
             const uint64_t dst = (outBase + row) * kDim;
             if (forward) {
-                Normalize(q_, qhat_, q.At(row), q.featureStride, dst);
+                Normalize(q_, qhat_, q.At(row), q.featureStride, dst, qRstd_);
             }
-            Normalize(k_, khat_, k.At(row), k.featureStride, dst);
+            Normalize(k_, khat_, k.At(row), k.featureStride, dst, kRstd_);
             Beta(beta.At(row), outBase + row);
         }
     }
@@ -182,7 +195,7 @@ public:
 
 private:
     __aicore__ inline void Normalize(const AscendC::GlobalTensor<bfloat16_t>& input,
-        const AscendC::GlobalTensor<bfloat16_t>& output, uint64_t src, uint64_t stride, uint64_t dst)
+        const AscendC::GlobalTensor<bfloat16_t>& output, uint64_t src, uint64_t stride, uint64_t dst, GM_ADDR rstd)
     {
         auto bf = bf_.Get<bfloat16_t>();
         auto fp = fp_.Get<float>();
@@ -209,6 +222,12 @@ private:
         AscendC::Rsqrt(norm, norm, kBetaStride);
 #endif
         AscendC::PipeBarrier<PIPE_ALL>();
+        if (rstd != nullptr) {
+            AscendC::GlobalTensor<float> result;
+            result.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(rstd));
+            AscendC::DataCopyPad(result[baseToken_ + dst / kDim], norm,
+                                  AscendC::DataCopyExtParams{1, sizeof(float), 0, 0, 0});
+        }
         AscendC::Muls(fp, fp, norm.GetValue(0), kDim);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Cast(bf, fp, AscendC::RoundMode::CAST_RINT, kDim);
@@ -227,9 +246,13 @@ private:
         } else {
             AscendC::Duplicate(bias, 0.0f, cols);
         }
-        AscendC::Duplicate(alpha, aLog_.GetValue(head), cols);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Exp(alpha, alpha, cols);
+        if (hasAlpha_) {
+            AscendC::Duplicate(alpha, aLog_.GetValue(head), cols);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Exp(alpha, alpha, cols);
+        } else {
+            AscendC::Duplicate(alpha, 1.0f, cols);
+        }
         AscendC::PipeBarrier<PIPE_ALL>();
     }
 
@@ -252,6 +275,35 @@ private:
         AscendC::PipeBarrier<PIPE_V>();
     }
 
+    __aicore__ inline void Softplus(const AscendC::LocalTensor<float>& x, uint32_t cols)
+    {
+        // max(x, 0) + log1p(exp(-abs(x))). The correction preserves small steps.
+        auto fp = fp_.Get<float>();
+        auto u = fp[kDim];
+        auto sum = fp[2 * kDim];
+        auto residual = fp[3 * kDim];
+        AscendC::Abs(u, x, cols);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Muls(u, u, -1.0f, cols);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Exp(u, u, cols);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Adds(sum, u, 1.0f, cols);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Adds(residual, sum, -1.0f, cols);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Sub(residual, u, residual, cols);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Div(residual, residual, sum, cols);
+        AscendC::Ln(u, sum, cols);
+        AscendC::Maxs(x, x, 0.0f, cols);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Add(u, u, residual, cols);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Add(x, x, u, cols);
+        AscendC::PipeBarrier<PIPE_V>();
+    }
+
     __aicore__ inline void Gate(const AscendC::LocalTensor<float>& running, uint64_t src, uint64_t stride,
                                uint64_t dst, uint32_t cols)
     {
@@ -268,16 +320,30 @@ private:
             AscendC::Cast(fp, bf, AscendC::RoundMode::CAST_NONE, cols);
             AscendC::PipeBarrier<PIPE_V>();
         }
-        AscendC::Add(fp, fp, bias, cols);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Mul(fp, fp, alpha, cols);
-        AscendC::PipeBarrier<PIPE_V>();
-        Sigmoid(fp, cols);
-        AscendC::Muls(fp, fp, lowerBound_ * kLog2e, cols);
+        float scale = kLog2e;
+        if (useGate_) {
+            AscendC::Add(fp, fp, bias, cols);
+            AscendC::PipeBarrier<PIPE_V>();
+            if (lowerBound_ == 0.0f) {
+                Softplus(fp, cols);
+                AscendC::Mul(fp, fp, alpha, cols);
+                scale = -kLog2e;
+            } else {
+                AscendC::Mul(fp, fp, alpha, cols);
+                AscendC::PipeBarrier<PIPE_V>();
+                Sigmoid(fp, cols);
+                scale = lowerBound_ * kLog2e;
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+        AscendC::Muls(fp, fp, scale, cols);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Add(running, running, fp, cols);
         AscendC::PipeBarrier<PIPE_ALL>();
         AscendC::DataCopy(gate_[dst], running, cols);
+        if (saveSteps_) {
+            AscendC::DataCopy(steps_[dst], fp, cols);
+        }
         AscendC::PipeBarrier<PIPE_ALL>();
     }
 
@@ -307,7 +373,10 @@ private:
     AscendC::GlobalTensor<bfloat16_t> q_, k_, qhat_, khat_;
     AscendC::GlobalTensor<bfloat16_t> gBf_;
     AscendC::GlobalTensor<uint16_t> betaBits_;
-    AscendC::GlobalTensor<float> g_, beta_, aLog_, bias_, gate_, betaEff_;
-    bool gateFp32_, betaFp32_, hasBias_;
+    AscendC::GlobalTensor<float> g_, beta_, aLog_, bias_, gate_, betaEff_, steps_;
+    bool gateFp32_, betaFp32_, hasBias_, hasAlpha_, useGate_, saveSteps_;
+    GM_ADDR qRstd_ = nullptr;
+    GM_ADDR kRstd_ = nullptr;
+    uint64_t baseToken_ = 0;
 };
 } // namespace KcpPreprocess

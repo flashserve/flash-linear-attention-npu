@@ -19,3 +19,14 @@ FLA_NPU_KCP_EXCHANGE_MODE=all_gather_em \
 
 最后一条在 A5 上核对两个前向缓存档位。CPU 参考可以验证这些缓存
 重建的状态和梯度。
+
+状态布局、独立 `h` 和 gate 模式检查使用同一个 runner。
+在 AllGather 和 PTP Scan 下分别复跑以下命令，按实际空闲卡替换 0、1。
+
+```bash
+for mode in bounded no-alpha softplus precomputed general-bounded; do
+  torchrun --standalone --nproc-per-node=2 examples/cp/check_kcp_shmem_batches.py 0 1 \
+    --heads 3 --gather-layout BSND --forward-mode "$mode" \
+    --state-v-first --return-intermediate-states
+done
+```

@@ -14,7 +14,7 @@ __aicore__ inline void RunScanForward(
     const uint32_t limit = pre > post ? pre : post;
     const bool compute = worker < p.workers;
 #if defined(KCP_SHMEM_SCAN_PREPARE_RECEIVER) && defined(__DAV_C310_VEC__)
-    const bool prepareReceiver = compute && pre != 0 && post == 0 &&
+    const bool prepareReceiver = p.safeGate && p.useGateInKernel && compute && pre != 0 && post == 0 &&
         p.segments == 1 && worker < p.heads && p.heads <= p.workers && p.caches.h0 == nullptr;
     const bool prepareFirstPair = prepareReceiver && (worker != p.controlWorker
 #if defined(KCP_SHMEM_SCAN_PREPARE_MTE_CONTROL)
@@ -121,7 +121,7 @@ __aicore__ inline void RunForwardSchedule(const GatherForward& p, Compute& work,
 #if defined(KCP_SHMEM_REUSE_ZERO_TAIL) && (defined(__DAV_C310_VEC__) || defined(__DAV_C310_CUBE__))
     // A packed rank can receive for its first sequence and start a different
     // sequence in its tail. The tail's zero-state forward already produces E.
-    const bool reuseTail = p.postNumRanks != 0 && (!incoming || p.segments > 1) && p.caches.h0 == nullptr;
+    const bool reuseTail = p.safeGate && p.useGateInKernel && p.postNumRanks != 0 && (!incoming || p.segments > 1) && p.caches.h0 == nullptr;
 #else
     constexpr bool reuseTail = false;
 #endif
