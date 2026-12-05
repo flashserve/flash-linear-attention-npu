@@ -398,6 +398,7 @@ static ge::graphStatus CausalConv1dBwdTilingFunc(gert::TilingContext *context)
         bool allowTripleBuffer;
         uint32_t fastBtMax;
         uint32_t fastBtStep;
+        bool balanceIdSplit;
     };
     ArchHostPolicy archPolicy = {};
     {
@@ -412,9 +413,9 @@ static ge::graphStatus CausalConv1dBwdTilingFunc(gert::TilingContext *context)
         const auto npuArch = ascendcPlatform.GetCurNpuArch();
         isAscend910B = (npuArch == NpuArch::DAV_2201);
         if (npuArch == NpuArch::DAV_3510) {
-            archPolicy = {true, true, true, true, false, DIRECT_FAST_BT_MAX, DIRECT_FAST_BT_STEP};
+            archPolicy = {true, true, true, true, false, DIRECT_FAST_BT_MAX, DIRECT_FAST_BT_STEP, false};
         } else if (npuArch == NpuArch::DAV_9201) {
-            archPolicy = {true, true, true, true, true, 240U, 16U};
+            archPolicy = {true, true, true, true, true, 240U, 16U, true};
         }
         coreNum = ascendcPlatform.GetCoreNumAiv();
         OP_CHECK_IF(coreNum == 0,
@@ -639,6 +640,18 @@ static ge::graphStatus CausalConv1dBwdTilingFunc(gert::TilingContext *context)
             BT >>= 1U;
         }
         numChunks = CalcNumChunks(BT);
+    }
+
+    // 960(A6)：id-split 以 i_d 为基本块。当 numBlksD 不能被核数整除时（如 M=72、K=64），
+    // 余数会整块压到少数核上，最慢核背 2 份，形成约 2x 尾块。若 chunk 粒度更细、
+    // 按 chunk×i_d 切分能得到更小的单核最大任务数，就把基本块缩小到单个 chunk，
+    // 退回普通切分，使全部核的计算量尽量平均。
+    if (archPolicy.balanceIdSplit && useIdSplit && numChunks > 1U) {
+        uint64_t idSplitUnits = static_cast<uint64_t>(CeilDiv(numBlksD, coreNum)) * numChunks;
+        uint64_t chunkSplitUnits = static_cast<uint64_t>(numBlksD) * CeilDiv(numChunks, coreNum);
+        if (chunkSplitUnits < idSplitUnits) {
+            useIdSplit = false;
+        }
     }
 
     // chunk × i_d 二维切分：把 numBlksD 个 i_d 与 numChunks 个 chunk 一起铺到 AIV 核上
