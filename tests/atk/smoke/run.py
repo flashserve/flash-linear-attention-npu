@@ -4,6 +4,7 @@ import argparse
 import ast
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -11,7 +12,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parents[2] / "ci"))
-from smoke_cache import ResultCache, digest, source_digest
+from smoke_cache import digest, source_digest
 
 REFERENCE_SHA = "72d372032214b8866cd6073431b0d478e7744ba5"
 STANDARD = "cv_fused_double_benchmark"
@@ -45,26 +46,88 @@ def load_catalog():
     return roots, suites
 
 
+def repo_git(repo, *args):
+    # The CI image may run as root against the runner user's mounted checkout.
+    return subprocess.check_output(["git", "-c", f"safe.directory={repo.resolve().as_posix()}", *args], cwd=repo)
+
+
+def changed_paths(repo, base, head):
+    data = repo_git(repo, "diff", "--name-only", "--no-renames", "-z", base, head)
+    return {os.fsdecode(p) for p in data.split(b"\0") if p and not p.lower().endswith(b".md")}
+
+
+def manifest_path(entry):
+    return case_path(entry).relative_to(ROOT.parents[2]).as_posix()
+
+
+def reference_dirs(op):
+    cases = ROOT / "cases"
+    names = read(cases / op / "suite.json").get("cache_reference_dirs")
+    if names is None:
+        return {p.name for p in cases.iterdir() if p.is_dir()}
+    if not isinstance(names, list) or any(not isinstance(n, str) or not n.isidentifier() for n in names):
+        raise ValueError(f"Invalid cache_reference_dirs for {op}")
+    return {op, "common", *names}
+
+
+def device_source_roots(root):
+    # Fused operators also compile kernels from other operator directories. Follow
+    # the same repository-relative roots used by their op_host CMake configuration.
+    repo = ROOT.parents[2]
+    pending = {root}
+    seen = set()
+    while pending:
+        source = pending.pop()
+        seen.add(source)
+        cmake = repo / source / "op_host/CMakeLists.txt"
+        if cmake.is_file():
+            code = "\n".join(line.partition("#")[0] for line in cmake.read_text(encoding="utf8").splitlines())
+            paths = re.findall(r"fla/ops/ascendc/[A-Za-z0-9_/]+", code)
+            pending.update(p for p in paths if p not in seen and (repo / p / "op_host").is_dir())
+    return seen
+
+
+def selection_kind(op, platform, roots, paths):
+    manifest = manifest_path(dict(op=op, platform=platform))
+    prefix = "tests/atk/smoke/cases/"
+    local = reference_dirs(op)
+    device_roots = tuple(root + "/" for root in device_source_roots(roots[op]))
+    for path in paths:
+        if path.startswith(prefix):
+            owner, _, tail = path[len(prefix):].partition("/")
+            if owner == "common" and tail.endswith(".py"):
+                if not (ROOT / "cases" / owner / tail).exists() or ROOT / "cases" / owner / tail in cpu_source_files(op):
+                    return "all"
+                continue
+            if (owner == op and tail == "suite.json") or (owner in local and tail.endswith(".py")):
+                return "all"
+        elif path.startswith(("tests/atk/smoke/", "common/", "torch_custom/", "cmake/")) or path in {
+                "ci/cpu_reference_cache.py", "ci/run_checks.sh", "ci/run_ci_container.sh"}:
+            return "all"
+        elif path.startswith(device_roots) or (
+                path.startswith("fla/") and not path.startswith("fla/ops/ascendc/")):
+            return "all"
+    return "manifest" if manifest in paths else None
+
+
 def affected_pairs(pairs, roots, base, head, repo):
-    # Disabling rename detection returns both the deleted and the added path.
-    # NUL delimiters preserve file names containing tabs, spaces and newlines.
-    data = subprocess.check_output(
-        ["git", "diff", "--name-only", "--no-renames", "-z", base, head, "--", "fla/ops/ascendc/", "tests/atk/smoke/"],
-        cwd=repo,
-    )
-    paths = {os.fsdecode(raw) for raw in data.split(b"\0") if raw and not raw.lower().endswith(b".md")}
-    # Bundled references can import other operators' references. Exercise their
-    # consumers too when changing the Python harness, reference code or catalog.
-    if any(path.endswith(".py") and path.startswith("tests/atk/smoke/") for path in paths):
-        return pairs
-    changed_ops = {
-        op for op, root in roots.items()
-        if any(path == root or path.startswith(root + "/") for path in paths)
-    }
-    return {(op, platform) for op, platform in pairs
-            if op in changed_ops or f"tests/atk/smoke/cases/{op}/suite.json" in paths
-            or any(f"tests/atk/smoke/cases/{op}/{directory}/cases.json" in paths
-                   for directory in (PLATFORM_ARCH[platform], platform))}
+    paths = changed_paths(repo, base, head)
+    return {(op, platform) for op, platform in pairs if selection_kind(op, platform, roots, paths)}
+
+
+def prior_rows(entry, base):
+    path = manifest_path(entry)
+    repo = ROOT.parents[2]
+    if not repo_git(repo, "ls-tree", "-z", base, "--", path):
+        return {}
+    groups = json.loads(repo_git(repo, "show", f"{base}:{path}"))
+    return {(group["group"], c["id"], c["name"]): selection_signature(group, c)
+            for group in groups for c in group["cases"]}
+
+
+def selection_signature(group, case):
+    settings = {k: v for k, v in group.items() if k not in {"count", "cases", "op", "platform", "ci_enabled"}}
+    return digest([settings, case])
 
 
 def case_path(suite):
@@ -267,6 +330,7 @@ def run_suite(suite, cases, output, device):
         )
     if suite.get("mode") == "opt":
         env["CHUNK_FWD_O_A5_OPT"] = "1"
+    env.update(reference_env(suite, cases, folder))
     command = [
         "atk",
         "node",
@@ -305,115 +369,67 @@ def run_suite(suite, cases, output, device):
     with (folder / "atk.log").open("w", encoding="utf8") as log:
         run = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, check=False)
 
+    events = folder / "events.cpu-cache"
+    if events.is_file():
+        rows = [json.loads(line) for line in events.read_text().splitlines()]
+        hits = sum(hit for _, _, _, hit in rows)
+        dut = folder / "events.dut"
+        counts = dict(cpu_hits=hits, cpu_computed=len(rows) - hits,
+                      npu_executed=len(dut.read_text().splitlines()) if dut.is_file() else 0)
+        report_dir = folder / "cache/report"
+        report_dir.mkdir(parents=True, exist_ok=True)
+        (report_dir / "cpu-cache.json").write_text(json.dumps(counts), encoding="utf8")
+        print(f"[CI][ATK] {suite['group']}: {counts}", flush=True)
     run.check_returncode()
     return check_report(folder, cases)
 
 
-def operator_sources(op):
-    repo = ROOT.parents[2]
+def cpu_source_files(op, reference=None):
     cases = ROOT / "cases"
-    catalog = read(cases / op / "suite.json")
-    dependencies = catalog.get("cache_reference_dirs")
-    # Undeclared imports in older catalogs may reach into any sibling reference.
-    if dependencies is None:
-        directories = [cases]
+    candidates = {p for name in reference_dirs(op) for p in (cases / name).rglob("*.py")}
+    if reference is None:
+        pending = {p for p in candidates if not p.is_relative_to(cases / "common")}
     else:
-        if not isinstance(dependencies, list) or any(
-            not isinstance(name, str) or not name.isidentifier() for name in dependencies
-        ):
-            raise ValueError(f"Invalid cache_reference_dirs for {op}")
-        directories = [cases / name for name in (op, "common", *dependencies)]
-    implementation = repo / catalog["source_root"]
-    paths = []
-    for directory in [implementation, *directories]:
-        if not directory.is_dir():
-            raise ValueError(f"Missing cache input directory {directory}")
-        for path in directory.rglob("*"):
-            if not path.is_file() or path.suffix.lower() in {".md", ".pyc"} or "__pycache__" in path.parts:
-                continue
-            if path.is_relative_to(cases):
-                parts = path.relative_to(cases).parts
-                if len(parts) == 2 and parts[1] == "suite.json":
-                    continue
-                if len(parts) == 3 and parts[1] in (*PLATFORM_ARCH, *PLATFORM_ARCH.values()) and parts[2] == "cases.json":
-                    continue
-            paths.append(path)
-    return source_digest(repo, paths)
+        pending = {cases / op / reference}
+    # Follow bundled imports and scripts loaded by filename (e.g. via importlib).
+    # Keep all matches for ambiguous basenames in declared sibling directories.
+    sources = set()
+    while pending:
+        sources.update(pending)
+        used = set()
+        for path in pending:
+            module = ast.parse(path.read_bytes())
+            for node in ast.walk(module):
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    for name in [getattr(node, "module", "") or "", *(a.name for a in node.names)]:
+                        used.update(name.split("."))
+                elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.endswith(".py"):
+                    used.add(Path(node.value).stem)
+        pending = {p for p in candidates if p.stem in used} - sources
+    return sources
 
 
-def valid_cached_case(record, case):
-    try:
-        evidence = record["evidence"]
-        row = evidence["row"]
-        config = row["用例json信息"]
-        if isinstance(config, str):
-            config = json.loads(config)
-        return (isinstance(record["origin"], dict)
-                and (config["id"], config["name"]) == (case["id"], case["name"])
-                and bool(evidence["shapes"]) and metrics_passed(row, evidence["shapes"]))
-    except (AttributeError, IndexError, KeyError, TypeError, SyntaxError, ValueError):
-        return False
+def cpu_sources(op, reference=None):
+    return source_digest(ROOT, cpu_source_files(op, reference) | {ROOT / "executor.py"})
 
 
-def previous_cases(cache, scope, wanted, snapshot):
-    found = {}
-    # Try the exact manifest first. Older successful manifests can supply any remaining cases.
-    candidates = [snapshot, *(p.name.removesuffix(".json.gz")
-                              for p in cache.root.glob(f"{scope}-*.json.gz") if p.name != snapshot + ".json.gz")]
-    for key in candidates:
-        entry = cache.get(key)
-        if entry and isinstance(entry["value"], dict):
-            for case_key in (wanted.keys() - found.keys()) & entry["value"].keys():
-                record = entry["value"][case_key]
-                if valid_cached_case(record, wanted[case_key]):
-                    found[case_key] = record
-        if len(found) == len(wanted):
-            return found, key == snapshot
-    return found, False
+def reference_env(suite, cases, folder):
+    if not (os.getenv("CI_CPU_REFERENCE_DIR") or os.getenv("CI_CPU_REFERENCE_BASE")):
+        return {}
+    settings = {k: v for k, v in suite.items() if k not in {"count", "group", "ci_enabled"}}
+    source = cpu_sources(suite["op"], suite["reference"])
+    keys = []
+    for case in cases:
+        config = {k: v for k, v in case.items() if k not in {"standard", "uuid"}}
+        keys.append([case["id"], case["name"], digest([source, settings, config])])
+    path = folder / "cpu-keys.json"
+    path.write_text(json.dumps(keys), encoding="utf8")
+    return {"FLA_ATK_CPU_KEYS": str(path)}
 
 
-def run_operator(selected, output, device, *, complete):
-    op = selected[0][0]["op"]
-    selected = [(suite, [seeded_case(op, case) for case in cases]) for suite, cases in selected]
-    cache = ResultCache()
-    scope = None
-    if complete and cache.root:
-        try:
-            scope = cache.key("atk-operator-v2", [op, selected[0][0]["platform"], operator_sources(op)])
-        except (OSError, ValueError, KeyError) as exc:
-            print(f"[smoke-cache] Cannot identify sources for {op}, running fresh: {exc}", file=sys.stderr)
-    if not scope:
-        count = sum(len(cases) for _, cases in selected)
-        print(f"[smoke-cache] ATK {op}: 0 reused, {count} to run", flush=True)
-        for suite, cases in selected:
-            run_suite(suite, cases, output, device)
-        return
-    wanted = {}
-    groups = []
+def run_operator(selected, output, device):
     for suite, cases in selected:
-        settings = {k: v for k, v in suite.items() if k != "count"}
-        keys = [digest([settings, case]) for case in cases]
-        wanted.update(zip(keys, cases, strict=True))
-        groups.append((suite, keys))
-    snapshot = f"{scope}-{digest(sorted(wanted))}"
-    records, exact = previous_cases(cache, scope, wanted, snapshot)
-    hits = len(records)
-    print(f"[smoke-cache] ATK {op}: {hits} reused, {len(wanted) - hits} to run", flush=True)
-    for suite, keys in groups:
-        reused = [dict(id=wanted[k]["id"], name=wanted[k]["name"], key=k, **records[k])
-                  for k in keys if k in records]
-        if reused:
-            report = output / suite["group"] / "cache" / "report"
-            report.mkdir(parents=True)
-            (report / "reused.json").write_text(json.dumps(reused, ensure_ascii=False), encoding="utf8")
-        pending = [k for k in keys if k not in records]
-        if pending:
-            evidence = run_suite(suite, [wanted[k] for k in pending], output, device)
-            for key, value in zip(pending, evidence, strict=True):
-                records[key] = {"origin": cache.origin(), "evidence": value}
-    # Publish one immutable manifest only after every group's remaining cases passed.
-    if not exact and cache.put(snapshot, records):
-        print(f"[smoke-cache] ATK {op}: saved {len(records)} verified cases", flush=True)
+        run_suite(suite, [seeded_case(suite["op"], c) for c in cases], output, device)
 
 
 def main():
@@ -437,6 +453,7 @@ def main():
         "--device", type=int, default=0, help="Logical NPU in the CI container"
     )
     run.add_argument("--output", type=Path, default=Path("atk-results"))
+    run.add_argument("--case-id", type=int, action="append", help="Select ATK case IDs within the groups")
     run.add_argument("--group", help="Run a single suite for local reproduction")
     args = parser.parse_args()
     roots, suites = load_catalog()
@@ -486,7 +503,24 @@ def main():
                 prefix=f"{args.op}-{args.platform}-", dir=args.output.resolve()
             )
         )
-        run_operator(selected, output, args.device, complete=args.group is None)
+        base = os.getenv("CI_ATK_BASE_SHA")
+        entry = next(s for s in suites if s["op"] == args.op and PLATFORM_ARCH[s["platform"]] == args.platform)
+        if base:
+            kind = selection_kind(args.op, entry["platform"], roots, changed_paths(ROOT.parents[2], base, "HEAD"))
+            if not kind:
+                selected = []
+            elif kind == "manifest":
+                old = prior_rows(entry, base)
+                selected = [(g, [c for c in rows if old.get((g["group"], c["id"], c["name"]))
+                                 != selection_signature(g, c)]) for g, rows in selected]
+        if args.case_id:
+            ids = set(args.case_id)
+            if ids - {c["id"] for _, rows in selected for c in rows}:
+                parser.error("Requested case ID is absent from the selection")
+            selected = [(g, [c for c in rows if c["id"] in ids]) for g, rows in selected]
+        selected = [(g, rows) for g, rows in selected if rows]
+        print(f"[CI][ATK] {sum(len(rows) for _, rows in selected)} selected", flush=True)
+        run_operator(selected, output, args.device)
 
 
 if __name__ == "__main__":

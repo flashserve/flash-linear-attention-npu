@@ -2,5 +2,6 @@
   "source_root": "fla/ops/ascendc/kda/chunk_kda_fwd_fused",
   "platforms": {
     "arch35": true
-  }
+  },
+  "cache_reference_dirs": []
 }

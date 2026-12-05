@@ -3,5 +3,9 @@
   "platforms": {
     "arch22": true,
     "arch35": true
-  }
+  },
+  "cache_reference_dirs": [
+    "chunk_kda_fwd_fused",
+    "chunk_kda_fwd_prepare"
+  ]
 }

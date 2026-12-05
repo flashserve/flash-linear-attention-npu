@@ -3,5 +3,6 @@
   "platforms": {
     "arch22": true,
     "arch35": true
-  }
+  },
+  "cache_reference_dirs": []
 }
