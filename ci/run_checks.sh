@@ -748,11 +748,6 @@ run_gdr_example_st() {
         return 0
     fi
     export CI_ACCURACY_PLATFORM="$platform"
-    # A cache failure is a miss; precision failures still fail this stage.
-    if [[ -n "${CI_SMOKE_CACHE_DIR:-}" ]]; then
-        CI_SMOKE_RUNTIME=$(python3 ci/smoke_cache.py) || CI_SMOKE_RUNTIME=""
-        export CI_SMOKE_RUNTIME
-    fi
     run_changed_atk_smoke || return 1
 }
 

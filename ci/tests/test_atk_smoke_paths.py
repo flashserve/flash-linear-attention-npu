@@ -113,3 +113,23 @@ class AtkSmokeSelectionTests(unittest.TestCase):
             self.assertEqual(select("affected", "--platform", "arch22").splitlines(), ["chunk_kda_bwd_recompute"])
             self.assertEqual(select("affected", "--platform", "arch35"), "")
             self.assertEqual(json.loads(select("matrix"))["include"], [{"op": "chunk_kda_bwd_recompute", "platform": "arch22"}])
+
+            native = "merge_fwd_bwd_kernel"
+            registration = smoke / "cases" / native / "suite.json"
+            registration.parent.mkdir()
+            registration.write_text(json.dumps({
+                "source_root": f"fla/ops/ascendc/cp/{native}", "platforms": {"A2": True, "A5": True},
+                "native_accuracy_count": 84,
+            }))
+            for path in (f"tests/atk/smoke/cases/{native}/atk_{native}.json",
+                         f"tests/atk/smoke/cases/{native}/scripts/run_accuracy.sh",
+                         f"tests/atk/smoke/cases/{native}/scripts/compare_saved_outputs.py"):
+                add_file(path)
+                git("add", ".")
+                git("commit", "-qm", "change a native accuracy input")
+                for arch in ("arch22", "arch35"):
+                    self.assertEqual(select("affected", "--platform", arch).splitlines(), [native])
+            add_file(f"tests/atk/{native}/executor_{native}.py")
+            git("add", ".")
+            git("commit", "-qm", "edit the independent standalone merge suite")
+            self.assertEqual(json.loads(select("matrix"))["include"], [])

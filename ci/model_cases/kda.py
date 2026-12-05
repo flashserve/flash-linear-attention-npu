@@ -14,7 +14,7 @@ sys.path[:0] = [str(ROOT), str(SMOKE / "chunk_kda_fwd"), str(SMOKE / "chunk_kda_
 from examples import chunk_kda as model
 from executor_chunk_kda_fwd_v2 import PublicForwardApi
 from executor_chunk_kda_fwd import _PreparedInputs
-import executor_chunk_kda_bwd_A2 as backward
+import executor_chunk_kda_bwd_arch22 as backward
 
 THRESHOLDS = dict(max_re_ratio=5, avg_re_ratio=1.5, root_mean_squared_ratio=1.5)
 GRADIENTS = ("dq", "dk", "dv", "dbeta", "dg")

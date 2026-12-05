@@ -69,3 +69,34 @@ class AtkImageReleaseTests(unittest.TestCase):
             report.write_text(json.dumps({"statistic": []}))
             with self.assertRaisesRegex(ValueError, "1 missing"):
                 smoke.check_report(folder, [case])
+
+    def test_native_accuracy_requires_cpu_pass_and_complete_dut_outputs(self):
+        cases = [{"id": idx, "name": f"case{idx}"} for idx in (32, 37)]
+        suite = {"op": "merge_fwd_bwd_kernel", "platform": "A5"}
+        with TemporaryDirectory() as tmp, patch.object(smoke.subprocess, "run") as execute:
+            root = Path(tmp)
+            task = root / "run/atk_output/task"
+            report = task / "report/accuracy.json"
+            report.parent.mkdir(parents=True)
+            rows = [{"用例json信息": c, "cpu_cpu_lowp_精度通过": True} for c in cases]
+            report.write_text(json.dumps({"statistic": rows}))
+            execute.return_value = smoke.subprocess.CompletedProcess([], 0, stdout="")
+
+            def run():
+                smoke.run_native_accuracy(suite, cases, root, 0)
+
+            for case in cases:
+                tensor = task / "output/npu_npu_dut" / str(case["id"]) / "output_0.pt"
+                tensor.parent.mkdir(parents=True)
+                tensor.touch()
+                if case["id"] == 32:
+                    with self.assertRaisesRegex(ValueError, "Incomplete native"):
+                        run()
+            run()
+            rows[1]["cpu_cpu_lowp_精度通过"] = False
+            report.write_text(json.dumps({"statistic": rows}))
+            with self.assertRaisesRegex(ValueError, "failed CPU"):
+                run()
+            execute.return_value = smoke.subprocess.CompletedProcess([], 1, stdout="DUT failed")
+            with self.assertRaises(smoke.subprocess.CalledProcessError):
+                run()
