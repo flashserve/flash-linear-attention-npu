@@ -35,17 +35,20 @@ def load_catalog():
             if platform not in PLATFORM_ARCH or not isinstance(enabled, bool):
                 raise ValueError(f"Invalid platform configuration in {path}")
             suite = {"op": op, "platform": platform}
+            if "native_accuracy_count" in entry:
+                suite["native_accuracy_count"] = entry["native_accuracy_count"]
             if not enabled:
                 suite["ci_enabled"] = False
             suites.append(suite)
     return roots, suites
 
 
-def affected_pairs(pairs, roots, base, head, repo):
+def affected_pairs(pairs, roots, base, head, repo, native_ops=()):
     # Disabling rename detection returns both the deleted and the added path.
     # NUL delimiters preserve file names containing tabs, spaces and newlines.
     data = subprocess.check_output(
-        ["git", "diff", "--name-only", "--no-renames", "-z", base, head, "--", "fla/ops/ascendc/", "tests/atk/smoke/"],
+        ["git", "diff", "--name-only", "--no-renames", "-z", base, head, "--", "fla/ops/ascendc/", "tests/atk/smoke/",
+         "tests/atk/common/", *(f"tests/atk/{op}/" for op in native_ops)],
         cwd=repo,
     )
     paths = {os.fsdecode(raw) for raw in data.split(b"\0") if raw and not raw.lower().endswith(b".md")}
@@ -57,6 +60,8 @@ def affected_pairs(pairs, roots, base, head, repo):
         op for op, root in roots.items()
         if any(path == root or path.startswith(root + "/") for path in paths)
     }
+    changed_ops.update(op for op in native_ops
+                       if any(path.startswith((f"tests/atk/{op}/", "tests/atk/common/")) for path in paths))
     return {(op, platform) for op, platform in pairs
             if op in changed_ops or f"tests/atk/smoke/cases/{op}/suite.json" in paths
             or any(f"tests/atk/smoke/cases/{op}/{directory}/cases.json" in paths
@@ -88,6 +93,19 @@ def validate_cases(suite, cases):
 
 
 def groups_for(entry):
+    if "native_accuracy_count" in entry:
+        op = entry["op"]
+        directory = ROOT.parent / op
+        reference = f"executor_{op}.py"
+        for name in (reference, "scripts/run_accuracy.sh", "scripts/compare_saved_outputs.py"):
+            if not (directory / name).is_file():
+                raise ValueError(f"Missing native ATK entry point: {directory / name}")
+        cases = read(directory / f"atk_{op}.json")
+        suite = dict(entry, group=f"{op}-{entry['platform']}-upstream",
+                     count=entry["native_accuracy_count"], reference=reference)
+        validate_cases(suite, cases)
+        yield suite, cases
+        return
     path = case_path(entry)
     groups = read(path)
     if not isinstance(groups, list) or not groups:
@@ -368,8 +386,67 @@ def previous_cases(cache, scope, wanted, snapshot):
     return found, False
 
 
+def run_native_accuracy(suite, cases, output, device, *, complete):
+    op = suite["op"]
+    directory = ROOT.parent / op
+    log_path = output / "atk.log"
+    cache = ResultCache()
+    cache_key = None
+    if complete and cache.root:
+        # The native script runs the whole manifest and checks the saved DUT tensors.
+        files = [directory / suite["reference"], *directory.glob("scripts/*.py"),
+                 directory / "scripts/run_accuracy.sh", *(ROOT.parent / "common").glob("*.py")]
+        try:
+            inputs = [suite, cases, operator_sources(op), source_digest(ROOT.parents[2], files)]
+            cache_key = cache.key("atk-native-accuracy", inputs)
+        except (OSError, ValueError, KeyError) as exc:
+            print(f"[smoke-cache] Cannot identify sources for {op}, running fresh: {exc}", file=sys.stderr)
+        hit = cache.get(cache_key) if cache_key else None
+        if hit and isinstance(hit["value"], str):
+            report = output / "cache" / "report"
+            report.mkdir(parents=True)
+            (report / "reused.json").write_text(json.dumps(hit, ensure_ascii=False), encoding="utf8")
+            log_path.write_text(hit["value"], encoding="utf8")
+            print(f"Reused {len(cases)} verified cases: {log_path}", flush=True)
+            return
+
+    env = dict(os.environ, ATK_OUTPUT_ROOT=str(output))
+    for key in ("ACCURACY_START", "ACCURACY_END"):
+        env.pop(key, None)
+    with log_path.open("w", encoding="utf8") as log:
+        subprocess.run(["bash", str(directory / "scripts/run_accuracy.sh"), str(device)],
+                       env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
+    result, = output.glob("*/atk_output/*/output")
+    report, = (result.parent / "report").glob("*.json")
+    expected = {case["id"]: case["name"] for case in cases}
+    rows = read(report)["statistic"]
+    passed = {}
+    for row in rows:
+        case = row["用例json信息"]
+        if isinstance(case, str):
+            case = json.loads(case)
+        if row.get("cpu_cpu_lowp_精度通过") is True:
+            passed[case["id"]] = case["name"]
+    # The comparator discovers cases from DUT files. Reject incomplete runs explicitly.
+    saved_ids = [int(path.parent.name) for path in (result / "npu_npu_dut").rglob("output_0.pt")]
+    compare = subprocess.run([sys.executable, str(directory / "scripts/compare_saved_outputs.py"), str(result)],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    with log_path.open("a", encoding="utf8") as log:
+        log.write(compare.stdout)
+    print(compare.stdout, end="", flush=True)
+    compare.check_returncode()
+    if len(expected) != len(cases) or len(rows) != len(cases) or passed != expected or sorted(saved_ids) != sorted(expected):
+        raise ValueError(f"Incomplete native ATK results or failed CPU reference: {report}")
+    if cache_key:
+        cache.put(cache_key, compare.stdout)
+
+
 def run_operator(selected, output, device, *, complete):
     op = selected[0][0]["op"]
+    if "native_accuracy_count" in selected[0][0]:
+        (suite, cases), = selected
+        run_native_accuracy(suite, cases, output, device, complete=complete)
+        return
     selected = [(suite, [seeded_case(op, case) for case in cases]) for suite, cases in selected]
     cache = ResultCache()
     scope = None
@@ -436,15 +513,17 @@ def main():
     run.add_argument("--group", help="Run a single suite for local reproduction")
     args = parser.parse_args()
     roots, suites = load_catalog()
-    indexed = {case_path(s) for s in suites}
-    if len(indexed) != len(suites) or indexed != set(
+    bundled = [s for s in suites if "native_accuracy_count" not in s]
+    indexed = {case_path(s) for s in bundled}
+    if len(indexed) != len(bundled) or indexed != set(
         (ROOT / "cases").glob("*/*/*.json")
     ):
         raise ValueError("Expected one cases.json per operator and platform registered by suite.json")
     if args.action in ("matrix", "affected"):
         pairs = {(s["op"], s["platform"]) for s in suites if s.get("ci_enabled", True)}
         if args.git_range:
-            pairs = affected_pairs(pairs, roots, *args.git_range, ROOT.parents[2])
+            native_ops = {s["op"] for s in suites if "native_accuracy_count" in s}
+            pairs = affected_pairs(pairs, roots, *args.git_range, ROOT.parents[2], native_ops)
         pairs = sorted(pairs)
         if args.action == "affected":
             for op, platform in pairs:
@@ -463,7 +542,7 @@ def main():
         )
     elif args.action == "validate":
         counts = [len(cases) for entry in suites for _, cases in groups_for(entry)]
-        print(f"{sum(counts)} cases in {len(counts)} groups across {len(suites)} platform files")
+        print(f"{sum(counts)} cases in {len(counts)} groups across {len(suites)} platform suites")
     else:
         selected = [
             (suite, cases)

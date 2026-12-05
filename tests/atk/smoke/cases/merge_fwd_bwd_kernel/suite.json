@@ -4,5 +4,6 @@
     "A2": true,
     "A5": true
   },
-  "cache_reference_dirs": []
+  "cache_reference_dirs": [],
+  "native_accuracy_count": 84
 }
