@@ -20,6 +20,28 @@ torchrun --standalone --nproc-per-node=2 examples/cp/check_kcp_shmem_batches.py 
 最后一条在 A5 上核对两个前向缓存档位。CPU 参考可以验证这些缓存
 重建的状态和梯度。
 
+### 与 FLA v0.6.0 对齐的默认输入
+
+```python
+# q/k 已按模型要求预处理，g 是逐 token 的对数衰减，beta 已生效。
+fwd = flash_kda_cp(q, k, v, g, beta, cp_context=cp_context)
+
+# 延续有界 raw gate 和核内 Q/K、beta 激活的旧调用。
+fwd_raw = flash_kda_cp(
+    q_raw, k_raw, v, g_raw, beta_raw, cp_context=cp_context, A_log=A_log,
+    safe_gate=True, lower_bound=-5.0, use_gate_in_kernel=True,
+    use_qk_l2norm_in_kernel=True, use_beta_sigmoid_in_kernel=True,
+)
+```
+
+默认输入和独立 `h` 的双卡检查使用如下命令。
+
+```bash
+torchrun --standalone --nproc-per-node=2 examples/cp/check_kcp_shmem_batches.py 0 1 \
+  --heads 3 --forward-mode precomputed --pre-normalized-qk --pre-activated-beta \
+  --state-v-first --return-intermediate-states
+```
+
 状态布局、独立 `h` 和 gate 模式检查使用同一个 runner。
 在 AllGather 和 PTP Scan 下分别复跑以下命令，按实际空闲卡替换 0、1。
 

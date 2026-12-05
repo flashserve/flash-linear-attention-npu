@@ -16,6 +16,7 @@ aclnnStatus aclnnInnerFlashKdaCpFwdGetWorkspaceSize(
     const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*,
     const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*,
     bool, int64_t, double, double, int64_t, int64_t, int64_t, int64_t, bool, bool, int64_t, bool, bool, bool,
+    bool useQkL2NormInKernel, bool useBetaSigmoidInKernel,
     const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*,
     const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*,
     const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*, const aclTensor*,

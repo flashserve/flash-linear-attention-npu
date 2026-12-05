@@ -11,7 +11,8 @@ import torch
 
 
 def reference(q, k, v, g, beta, *, A_log=None, dt_bias=None, scale=None,
-              initial_state=None, epsilon=1e-6, lower_bound=-5.0, use_gate_in_kernel=True, chunk_starts=()):
+              initial_state=None, epsilon=1e-6, lower_bound=-5.0, use_gate_in_kernel=True,
+              use_qk_l2norm_in_kernel=True, use_beta_sigmoid_in_kernel=True, chunk_starts=()):
     """Return BSND output and FP64 final state; preserve CPU autograd."""
     if any(t is not None and t.device.type != "cpu" for t in (q, k, v, g, beta, A_log, dt_bias)):
         raise ValueError("reference accepts CPU tensors only")
@@ -23,15 +24,17 @@ def reference(q, k, v, g, beta, *, A_log=None, dt_bias=None, scale=None,
     if A_log is not None and A_log.shape != (h,):
         raise ValueError("A_log must be [H]")
     q, k, v, g, beta = (x.double() for x in (q, k, v, g, beta))
-    q = q * torch.rsqrt(q.square().sum(-1, keepdim=True) + epsilon)
-    k = k * torch.rsqrt(k.square().sum(-1, keepdim=True) + epsilon)
+    if use_qk_l2norm_in_kernel:
+        q = q * torch.rsqrt(q.square().sum(-1, keepdim=True) + epsilon)
+        k = k * torch.rsqrt(k.square().sum(-1, keepdim=True) + epsilon)
     gate = g
     if use_gate_in_kernel:
         bias = 0 if dt_bias is None else dt_bias.double().reshape(1, h, 1, dim)
         alpha = 1 if A_log is None else A_log.double().exp()[None, :, None, None]
         gate = (-alpha * torch.nn.functional.softplus(g + bias) if lower_bound is None else
                 lower_bound * torch.sigmoid(alpha * (g + bias)))
-    beta = beta.sigmoid()
+    if use_beta_sigmoid_in_kernel:
+        beta = beta.sigmoid()
     state = (q.new_zeros((b, h, dim, dim)) if initial_state is None
              else initial_state.double())
     if state.shape != (b, h, dim, dim):
@@ -190,7 +193,8 @@ def chunk32_backward(q, k, v, g, beta, *, A_log, dt_bias=None, scale=None, lower
 
 
 def packed_shard_reference(q, k, v, g, beta, *, A_log, cu_seqlens, start, end,
-                           dt_bias=None, scale=None, lower_bound=-5.0, use_gate_in_kernel=True, return_h=False):
+                           dt_bias=None, scale=None, lower_bound=-5.0, use_gate_in_kernel=True,
+                           use_qk_l2norm_in_kernel=True, use_beta_sigmoid_in_kernel=True, return_h=False):
     """Run global zero-start recurrence and keep output and states for one rank."""
     pieces = []
     states, chunks = [], []
@@ -201,7 +205,8 @@ def packed_shard_reference(q, k, v, g, beta, *, A_log, cu_seqlens, start, end,
         inputs = [x[:, :, left:stop] for x in (q, k, v, g, beta)]
         first = max(left, start) - left
         saved = reference(*inputs, A_log=A_log, dt_bias=dt_bias, scale=scale, lower_bound=lower_bound,
-                          use_gate_in_kernel=use_gate_in_kernel,
+                          use_gate_in_kernel=use_gate_in_kernel, use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                          use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
                           chunk_starts=range(first, stop - left, 32) if return_h else ())
         output, state = saved[:2]
         pieces.append(output[:, first:])

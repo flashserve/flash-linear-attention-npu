@@ -76,11 +76,12 @@ READY 指明当前调用代次。跳过的边不改其槽和信号，重新使�
 
 ## Gate 模式和状态导出
 
-默认有界 raw gate 保留 arch35 的窗口流水。arch22 和 arch35 的通用 gate
-共用 chunk32 WY 路径。每个工作组使用固定的 GM 槽，存活范围为一个 ping/pong
+显式开启有界 raw gate、核内 Q/K L2Norm 和 beta sigmoid 时，arch35 保留窗口流水。
+默认预计算输入和混合激活配置走 arch22、arch35 共用的 chunk32 WY 路径。
+准备阶段按各开关直接搬入 Q/K 和 beta 或在窗口内应用对应变换，出站摘要和真实前向使用同样的变换。每个工作组使用固定的 GM 槽，存活范围为一个 ping/pong
 bank 内的两块 chunk，容量约为每组 802 KiB，不随本地序列长度增长。A5 通用路径
 的 ACLNN 工作区还包含生成的 MIX 入口使用的 16 MiB 系统保留空间。连续 head-major
-的默认有界路径使用独立 tiling key，仍只使用会话已有的 scratch。相对衰减
+的显式有界路径使用独立 tiling key，仍只使用会话已有的 scratch。相对衰减
 按有效三角元素累计 `sum(g[j+1:i+1])`，再取指数并计算 QK/KK。非正逐步 gate
 保证这个指数的实参非正，避免先求瞬时倒数指数，再乘另一个趋近零的因子。
 Softplus 使用 `max(x,0) + log1p(exp(-abs(x)))`，FP32 执行。

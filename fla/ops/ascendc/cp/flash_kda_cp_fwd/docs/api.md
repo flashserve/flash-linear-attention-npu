@@ -34,9 +34,10 @@ the C++ host companion `libkcp_shmem_forward_host.so`.
 The query receives device INT32 `localCuSeqlens`, Host aclIntArray
 `preNumRanksByPart` and `postNumRanksByPart`, and
 `partitionLayout`, `frontNumSeqs`, `exchangeMode` and `epoch`.
-The query takes `disableRecompute` and fourteen optional cache outputs.
+The query takes `useQkL2NormInKernel` and `useBetaSigmoidInKernel` after
+`useGateInKernel`, then `disableRecompute` and the existing outputs.
 Use the matching Stable library and OPP, which share the forward ABI marker
-`flaKcpForwardGateAndStateAbi`.
+`flaKcpForwardPreprocessedInputsAbi`. Recompile native callers against the installed header.
 The two arrays each contain a single local count for contiguous CP.
 The device session descriptor is `INT64[5 + ranks]` with fields
 `windowFormat, logicalRank, arenaBase, arenaBytes, headCapacity, rankToPe[]`.
@@ -89,12 +90,14 @@ The query scale defaults to `1/sqrt(128)` and is finite in FP32.
 The per-layer consistency check compares the batch ID and mode before
 submitting to the device. Steady-state submission without Gloo remains
 a separate acceptance item.
-The forward uses in-kernel Q/K normalization, beta sigmoid and a zero global initial state.
+The forward uses a zero global initial state. The default consumes caller-provided Q/K, log-space gate and effective beta.
 The Python session and batch builders and the forward reject active NPU
 graph capture during collective validation when the runtime reports it.
 For inference and other calls without gradients, only an explicitly requested `h` is returned. With gradients enabled and a differentiable input, the explicit
-A5 AllGather forward saves `H0`, the two chunk matrices, normalization
-outputs and effective beta. `disable_recompute=True` also saves
+A5 AllGather forward saves `H0` and the two chunk matrices. It saves
+`q_hat/k_hat/q_rstd/k_rstd` only when in-kernel Q/K normalization is enabled, and
+`beta_eff` only when in-kernel beta sigmoid is enabled. The other slots are null.
+`disable_recompute=True` also saves
 `gk, w, qg, kg, v_new, h`. All non-state caches use their fixed layouts. State layout follows the argument below.
 The per-layer group check compares the selected save policy. The other
 device and communication paths currently support inference.
@@ -124,9 +127,11 @@ ACLNN 的第一段建立 executor 和 workspace 请求，第二段在传入的 s
 | Torch | ACLNN 查询段 | 含义 |
 | --- | --- | --- |
 | `state_v_first=False` | `stateVFirst` | `final_state`、`H0` 和 `h` 的最后两轴为 `[K,V]` 或 `[V,K]`。两种布局都返回连续张量。 |
-| `safe_gate=True` | `safeGate` | 有界 raw gate 使用优化路径。关闭时使用通用的相对衰减计算。 |
-| `use_gate_in_kernel=True` | `useGateInKernel` | 关闭时，`g` 是逐 token 的对数衰减，且应为非正值。核内只做分 chunk 的累加。 |
-| `lower_bound=None` | `lowerBound` | 有界 raw gate 缺省为 `-5`，显式值须落在 `[-5,0)`。通用 raw gate 的空下界编码为原生 `0`，使用 Softplus。 |
+| `safe_gate=False` | `safeGate` | 默认使用通用相对衰减。开启后，有界 raw gate 在其余核内预处理开关也开启时保留 A5 窗口流水。 |
+| `use_gate_in_kernel=False` | `useGateInKernel` | 默认 `g` 是逐 token 的非正对数衰减。核内按 chunk 累加。 |
+| `use_qk_l2norm_in_kernel=False` | `useQkL2NormInKernel` | 默认直接消费 Q/K。开启后核内应用 Q/K L2Norm。 |
+| `use_beta_sigmoid_in_kernel=False` | `useBetaSigmoidInKernel` | 默认直接消费有效 beta。开启后核内应用 sigmoid。 |
+| `lower_bound=None` | `lowerBound` | `safe_gate=True` 且 `use_gate_in_kernel=True` 时必须显式传 `[-5,0)` 的下界。通用 raw gate 的空下界编码为原生 `0`，使用 Softplus。 |
 | `A_log=None` | 可空 `aLog` | 有界激活省略时使用单位缩放。Softplus 需要 `A_log`。预计算 gate 路径直接消费 `g`。 |
 | `return_intermediate_states=False` | 可空 `h` 输出 | 可单独申请 BF16 `[C_local,HV,K,V]` 或 `[C_local,HV,V,K]`。每个元素矩阵是该本地 chunk 开始前的真实入口状态。 |
 
@@ -140,7 +145,8 @@ ACLNN 的第一段建立 executor 和 workspace 请求，第二段在传入的 s
 并安装同一份构建产物中的 OPP。查询段参数顺序以头文件为准。
 
 原生调用可用 `useGateInKernel=false`、`safeGate=false`、`lowerBound=0`、
-`aLog=nullptr` 和 `bias=nullptr` 输入预计算 gate。提供 BF16 的 `h` 输出描述符
+`aLog=nullptr` 和 `bias=nullptr` 输入预计算 gate。将
+`useQkL2NormInKernel` 和 `useBetaSigmoidInKernel` 一并置为 `false` 即与 Torch 默认一致。提供 BF16 的 `h` 输出描述符
 即可获取逐 chunk 状态，其余训练缓存槽传空。传 `stateVFirst=true` 时，
 按 `[C_local,HV,V,K]` 分配 `h`，按 `[S_local,HV,V,K]` 分配可选 FP32 `finalState`。
 
