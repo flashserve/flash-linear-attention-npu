@@ -79,6 +79,8 @@ struct Input {
     float lowerBound = -5.0f;
     bool useGateInKernel = true;
     bool relativeScores = false;
+    bool useQkL2Norm = true;
+    bool useBetaSigmoid = true;
     const KcpShmem::ForwardCaches* caches = nullptr;
 };
 
@@ -434,7 +436,8 @@ __aicore__ inline void RunVector(const Input& input, const WorkRange& work, GM_A
                 const auto slot = GetLane(workspace, owner, bank, lane, Consumer::kLaneStride);
                 prep.Bind({input.q, input.k, input.g, input.beta, input.aLog, input.bias,
                            slot.q, slot.k, slot.g, slot.beta}, Consumer::kForward, input.gateFlags, input.lowerBound,
-                           input.useGateInKernel, input.relativeScores ? slot.payload : nullptr);
+                           input.useGateInKernel, input.relativeScores ? slot.payload : nullptr,
+                           input.useQkL2Norm, input.useBetaSigmoid);
                 if (input.caches != nullptr) {
                     prep.BindNormalization(input.caches->qRstd, input.caches->kRstd, headBase + token);
                 }

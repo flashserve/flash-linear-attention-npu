@@ -50,8 +50,10 @@ struct GatherForward {
     float queryScale;
     float lowerBound;
     bool stateVFirst;
-    bool safeGate;
+    bool relativeScores;
     bool useGateInKernel;
+    bool useQkL2Norm;
+    bool useBetaSigmoid;
     const uint64_t (*inputStrides)[3];
     ForwardCaches caches;
 

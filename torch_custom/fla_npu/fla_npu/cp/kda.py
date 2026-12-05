@@ -84,10 +84,10 @@ def _gather_bnsd_inputs(layout, q, k, v, g, beta):
 
 
 def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
-                 initial_state=None, scale=None, layout="BSND", use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True,
-                 use_beta_sigmoid_in_kernel=True, allow_neg_eigval=False, lower_bound=None,
+                 initial_state=None, scale=None, layout="BSND", use_qk_l2norm_in_kernel=False, use_gate_in_kernel=False,
+                 use_beta_sigmoid_in_kernel=False, allow_neg_eigval=False, lower_bound=None,
                  output_final_state=False, return_intermediate_states=False,
-                 disable_recompute=False, state_v_first=False, safe_gate=True) -> FlashKdaCpFwdResult:
+                 disable_recompute=False, state_v_first=False, safe_gate=False) -> FlashKdaCpFwdResult:
     """Run the explicit SHMEM forward and return its fixed set of named outputs."""
     import torch
 
@@ -108,18 +108,19 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
                      safe_gate)
             if any(type(flag) is not bool for flag in flags):
                 raise ValueError("flash_kda_cp activation and output flags must be bool")
-            if (initial_state is not None or allow_neg_eigval
-                    or not (use_qk_l2norm_in_kernel and use_beta_sigmoid_in_kernel)):
-                raise NotImplementedError("flash_kda_cp requires zero initial state and in-kernel Q/K and beta activation")
-            if lower_bound is None:
-                lower_bound = -5.0 if safe_gate else 0.0
+            if initial_state is not None or allow_neg_eigval:
+                raise NotImplementedError("flash_kda_cp requires zero initial state and allow_neg_eigval=False")
+            if not use_gate_in_kernel:
+                A_log, dt_bias, lower_bound = None, None, 0.0
+            elif lower_bound is None:
+                if safe_gate:
+                    raise ValueError("lower_bound is required when safe_gate and use_gate_in_kernel are True")
+                if A_log is None:
+                    raise ValueError("A_log is required for the raw Softplus gate")
+                lower_bound = 0.0
             elif (type(lower_bound) not in (float, int) or not -5 <= lower_bound < 0 or
                   struct.unpack("=f", struct.pack("=f", lower_bound))[0] == 0.0):
                 raise ValueError("lower_bound must be in [-5, 0) and remain negative in FP32")
-            if not use_gate_in_kernel:
-                A_log, dt_bias = None, None
-            elif lower_bound == 0.0 and A_log is None:
-                raise ValueError("A_log is required for the raw Softplus gate")
             if shmem.stream != torch.npu.current_stream(shmem.device):
                 raise ValueError("flash_kda_cp requires the SHMEM session's creation stream")
             raw_inputs = (q, k, v, g, beta)
@@ -146,7 +147,9 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
             error = exc if isinstance(exc, NotImplementedError) else str(exc)
         forward_flags = (int(state_v_first is True) | (int(return_intermediate_states is True) << 1) |
                          (int(safe_gate is True) << 2) | (int(use_gate_in_kernel is True) << 3) |
-                         (int(A_log is not None) << 4) | (int(dt_bias is not None) << 5))
+                         (int(A_log is not None) << 4) | (int(dt_bias is not None) << 5) |
+                         (int(use_qk_l2norm_in_kernel is True) << 6) |
+                         (int(use_beta_sigmoid_in_kernel is True) << 7))
         options = None if error is not None else (float(scale), output_final_state, heads, float(lower_bound),
                                                   forward_flags)
         _agree_forward(shmem.group, options, error, batch_id=cp_context.batch_id,
@@ -160,7 +163,8 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
             layout={"BNSD": 0, "BSND": 1, "TND": 2, "NTD": 3}[layout],
             save_training=save_policy != 0, disable_recompute=save_policy == 2, state_v_first=state_v_first,
             return_intermediate_states=return_intermediate_states, safe_gate=safe_gate,
-            use_gate_in_kernel=use_gate_in_kernel,
+            use_gate_in_kernel=use_gate_in_kernel, use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
         )
         return FlashKdaCpFwdResult(*result)
 

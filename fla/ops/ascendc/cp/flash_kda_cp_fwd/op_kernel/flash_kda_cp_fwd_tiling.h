@@ -25,8 +25,10 @@ struct FlashKdaCpFwdTiling {
     uint32_t disableRecompute;
     uint32_t savedChunks;
     uint32_t stateVFirst;
-    uint32_t safeGate;
+    uint32_t relativeScores;
     uint32_t useGateInKernel;
+    uint32_t useQkL2Norm;
+    uint32_t useBetaSigmoid;
     uint32_t hasAlpha;
     uint64_t inputStrides[5][3];
     uint64_t systemWorkspace;

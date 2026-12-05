@@ -13,17 +13,17 @@ __aicore__ inline void RunChunkRecurrence(const GatherForward& p, GM_ADDR worksp
     using namespace KcpStateArch22;
     const uint32_t first = segment * p.heads;
     const WorkRange range{p.offsets, p.tokens, p.heads, p.workers, first, first + p.heads};
-    const bool relativeScores = !p.safeGate || !p.useGateInKernel;
     GM_ADDR state = workspace + p.workers * kPrepareGroupBytes;
     if constexpr (Cube) {
         RecurrenceCube<Forward> cube(state);
-        RunCube(range, workspace, cube, relativeScores);
+        RunCube(range, workspace, cube, p.relativeScores);
     } else {
         const auto* caches = Forward && p.caches.h0 != nullptr ? &p.caches : nullptr;
         const Input raw{p.q, p.k, p.gate, p.beta, p.alpha, p.bias,
-                        p.gateFlags, p.inputStrides, p.lowerBound, p.useGateInKernel, relativeScores, caches};
+                        p.gateFlags, p.inputStrides, p.lowerBound, p.useGateInKernel,
+                        p.relativeScores, p.useQkL2Norm, p.useBetaSigmoid, caches};
         RecurrenceLayout layout{p.tokens, p.heads, p.heads, Forward ? 0U : first, p.inputStrides, p.stateVFirst};
-        layout.relativeScores = relativeScores;
+        layout.relativeScores = p.relativeScores;
         if constexpr (Forward) {
             layout.caches = caches;
             layout.saveH0 = caches != nullptr && segment == 0;

@@ -425,14 +425,18 @@ private:
             const uint64_t token = first + row;
             const uint64_t feature = token * kDim;
             const uint32_t local = row * kDim;
-            ExportRows(cache.qHat, feature, lane.q, local, kDim);
-            ExportRows(cache.kHat, feature, lane.k, local, kDim);
+            if (cache.qHat != nullptr) {
+                ExportRows(cache.qHat, feature, lane.q, local, kDim);
+                ExportRows(cache.kHat, feature, lane.k, local, kDim);
+            }
             ExportRows(cache.aqk, token * kChunk32, prepared.aqk, row * kChunk32, kChunk32);
             ExportRows(cache.akk, token * kChunk32, prepared.inverse, row * kChunk32, kChunk32);
-            DataCopy(fp, Gm<float>(lane.beta)[row * KcpPreprocess::kBetaStride], KcpPreprocess::kBetaStride);
-            PipeBarrier<PIPE_ALL>();
-            DataCopyPad(Gm<float>(cache.betaEff)[token], fp, DataCopyExtParams{1, sizeof(float), 0, 0, 0});
-            PipeBarrier<PIPE_ALL>();
+            if (cache.betaEff != nullptr) {
+                DataCopy(fp, Gm<float>(lane.beta)[row * KcpPreprocess::kBetaStride], KcpPreprocess::kBetaStride);
+                PipeBarrier<PIPE_ALL>();
+                DataCopyPad(Gm<float>(cache.betaEff)[token], fp, DataCopyExtParams{1, sizeof(float), 0, 0, 0});
+                PipeBarrier<PIPE_ALL>();
+            }
             if (cache.gk != nullptr) {
                 DataCopy(fp, Gm<float>(lane.g)[local], kDim);
                 PipeBarrier<PIPE_ALL>();

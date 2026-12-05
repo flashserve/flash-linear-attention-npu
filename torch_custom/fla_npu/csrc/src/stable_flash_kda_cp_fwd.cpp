@@ -109,7 +109,7 @@ void check_kcp_named_forward_abi()
 {
     auto& runtime = fla_npu_stable::Runtime::instance();
     Dl_info marker{}, query{}, launch{};
-    if (!dladdr(runtime.symbol("flaKcpForwardGateAndStateAbi"), &marker) ||
+    if (!dladdr(runtime.symbol("flaKcpForwardPreprocessedInputsAbi"), &marker) ||
         !dladdr(runtime.symbol("aclnnFlashKdaCpFwdGetWorkspaceSize"), &query) ||
         !dladdr(runtime.symbol("aclnnFlashKdaCpFwd"), &launch) ||
         marker.dli_fbase != query.dli_fbase || marker.dli_fbase != launch.dli_fbase) {
@@ -121,7 +121,9 @@ constexpr const char* kSchema_flash_kda_cp_fwd =
     "_kcp_fwd(int session_id, int stream, Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, "
         "Tensor? a_log, Tensor? bias, Tensor local_cu_seqlens, Tensor pre_by_part, Tensor post_by_part, "
         "int partition_layout, int front_num_seqs, int exchange_mode, int layout, float scale, float lower_bound, "
-        "bool state_v_first, bool safe_gate, bool use_gate_in_kernel, bool output_final_state, bool save_training, bool disable_recompute, int saved_chunks) "
+        "bool state_v_first, bool safe_gate, bool use_gate_in_kernel, "
+        "bool use_qk_l2norm_in_kernel, bool use_beta_sigmoid_in_kernel, "
+        "bool output_final_state, bool save_training, bool disable_recompute, int saved_chunks) "
         "-> (Tensor out, Tensor? final_state, Tensor? H0, Tensor? aqk, Tensor? akk, "
         "Tensor? gk, Tensor? w, Tensor? qg, Tensor? kg, Tensor? v_new, Tensor? h, "
         "Tensor? q_hat, Tensor? k_hat, Tensor? q_rstd, Tensor? k_rstd, Tensor? beta_eff)";
@@ -137,7 +139,7 @@ NamedKcpForward run_kcp_fwd(
     Tensor local_cu_seqlens, Tensor pre_by_part, Tensor post_by_part,
     int64_t partition_layout, int64_t front_num_seqs, int64_t exchange_mode,
     int64_t layout, double scale, double lower_bound, bool state_v_first, bool safe_gate,
-    bool use_gate_in_kernel, bool output_final_state,
+    bool use_gate_in_kernel, bool use_qk_l2norm_in_kernel, bool use_beta_sigmoid_in_kernel, bool output_final_state,
     bool save_training, bool disable_recompute, int64_t saved_chunks)
 {
     const auto shape = kcp::meta_of(q);
@@ -201,11 +203,15 @@ NamedKcpForward run_kcp_fwd(
         h0 = kcp::allocate_sizes({1, heads, 128, 128}, floatType, shape);
         aqk = kcp::allocate_sizes({1, heads, tokens, 32}, mathType, shape);
         akk = kcp::allocate_sizes({1, heads, tokens, 32}, mathType, shape);
-        qHat = kcp::allocate_sizes({1, heads, tokens, 128}, mathType, shape);
-        kHat = kcp::allocate_sizes({1, heads, tokens, 128}, mathType, shape);
-        qRstd = kcp::allocate_sizes({1, heads, tokens}, floatType, shape);
-        kRstd = kcp::allocate_sizes({1, heads, tokens}, floatType, shape);
-        betaEff = kcp::allocate_sizes({1, heads, tokens}, floatType, shape);
+        if (use_qk_l2norm_in_kernel) {
+            qHat = kcp::allocate_sizes({1, heads, tokens, 128}, mathType, shape);
+            kHat = kcp::allocate_sizes({1, heads, tokens, 128}, mathType, shape);
+            qRstd = kcp::allocate_sizes({1, heads, tokens}, floatType, shape);
+            kRstd = kcp::allocate_sizes({1, heads, tokens}, floatType, shape);
+        }
+        if (use_beta_sigmoid_in_kernel) {
+            betaEff = kcp::allocate_sizes({1, heads, tokens}, floatType, shape);
+        }
         if (disable_recompute) {
             gk = kcp::allocate_sizes({1, heads, tokens, 128}, floatType, shape);
             w = kcp::allocate_sizes({1, heads, tokens, 128}, mathType, shape);
@@ -225,7 +231,8 @@ NamedKcpForward run_kcp_fwd(
         nd_optional_tensor(bias), nd_tensor(local_cu_seqlens), kcp::int_array({pre}),
         kcp::int_array({post}), nd_tensor(context), scalar(partition_layout), scalar(front_num_seqs),
         scalar(exchange_mode), scalar(epoch), kcp::CStrArg(layouts[layout]), scalar(scale), scalar(lower_bound),
-        scalar(state_v_first), scalar(safe_gate), scalar(use_gate_in_kernel), scalar(disable_recompute), nd_tensor(output), nd_optional_tensor(final),
+        scalar(state_v_first), scalar(safe_gate), scalar(use_gate_in_kernel), scalar(use_qk_l2norm_in_kernel),
+        scalar(use_beta_sigmoid_in_kernel), scalar(disable_recompute), nd_tensor(output), nd_optional_tensor(final),
         nd_optional_tensor(h0), nd_optional_tensor(aqk), nd_optional_tensor(akk),
         nd_optional_tensor(gk), nd_optional_tensor(w), nd_optional_tensor(qg), nd_optional_tensor(kg),
         nd_optional_tensor(vNew), nd_optional_tensor(h), nd_optional_tensor(qHat), nd_optional_tensor(kHat),

@@ -44,7 +44,7 @@ int64_t GatherLayout(const char* layout)
 extern "C" {
 // Used by the Stable loader to distinguish this query ABI from older OPPs
 // exporting the same public symbol.
-void flaKcpForwardGateAndStateAbi() {}
+void flaKcpForwardPreprocessedInputsAbi() {}
 
 aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
     const aclTensor* q, const aclTensor* k, const aclTensor* v, const aclTensor* gate,
@@ -52,7 +52,8 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
     const aclIntArray* preNumRanksByPart, const aclIntArray* postNumRanksByPart, const aclTensor* commContext,
     int64_t partitionLayout, int64_t frontNumSeqs, int64_t exchangeMode, int64_t epoch,
     const char* layout, double scale, double lowerBound, bool stateVFirst,
-    bool safeGate, bool useGateInKernel, bool disableRecompute,
+    bool safeGate, bool useGateInKernel, bool useQkL2NormInKernel, bool useBetaSigmoidInKernel,
+    bool disableRecompute,
     aclTensor* out, aclTensor* finalState, aclTensor* H0, aclTensor* aqk, aclTensor* akk,
     aclTensor* gk, aclTensor* w, aclTensor* qg, aclTensor* kg, aclTensor* vNew, aclTensor* h,
     aclTensor* qHat, aclTensor* kHat, aclTensor* qRstd, aclTensor* kRstd, aclTensor* betaEff,
@@ -140,23 +141,29 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
             "received null with disableRecompute=true; expected the base and full cache outputs");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    const std::pair<const aclTensor*, const char*> caches[] = {
-        {aqk, "aqk"}, {akk, "akk"}, {qHat, "qHat"}, {kHat, "kHat"},
-        {qRstd, "qRstd"}, {kRstd, "kRstd"}, {betaEff, "betaEff"},
-        {gk, "gk"}, {w, "w"}, {qg, "qg"}, {kg, "kg"}, {vNew, "vNew"},
+    const bool saveNorm = save && useQkL2NormInKernel;
+    const bool saveBeta = save && useBetaSigmoidInKernel;
+    struct CacheOutput {
+        const aclTensor* tensor;
+        const char* name;
+        bool required;
     };
-    constexpr size_t kBaseCacheCount = 7;
-    for (size_t i = 0; i < sizeof(caches) / sizeof(caches[0]); ++i) {
-        const auto& cache = caches[i];
-        const bool expected = i < kBaseCacheCount ? save : disableRecompute;
-        if ((cache.first != nullptr) != expected) {
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(kOpName, cache.second,
-                expected ? "received null; cache required by the save policy" :
-                           "received tensor; expected null for this save policy");
+    const CacheOutput caches[] = {
+        {aqk, "aqk", save}, {akk, "akk", save},
+        {qHat, "qHat", saveNorm}, {kHat, "kHat", saveNorm},
+        {qRstd, "qRstd", saveNorm}, {kRstd, "kRstd", saveNorm}, {betaEff, "betaEff", saveBeta},
+        {gk, "gk", disableRecompute}, {w, "w", disableRecompute}, {qg, "qg", disableRecompute},
+        {kg, "kg", disableRecompute}, {vNew, "vNew", disableRecompute},
+    };
+    for (const auto& cache : caches) {
+        if ((cache.tensor != nullptr) != cache.required) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(kOpName, cache.name,
+                cache.required ? "received null; cache required by the save policy" :
+                                 "received tensor; expected null for this save policy");
             return ACLNN_ERR_PARAM_INVALID;
         }
-        if (cache.first && !op::IsContiguous(cache.first)) {
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(kOpName, cache.second,
+        if (cache.tensor && !op::IsContiguous(cache.tensor)) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(kOpName, cache.name,
                 "received a strided cache; expected a contiguous output");
             return ACLNN_ERR_PARAM_INVALID;
         }
@@ -177,7 +184,8 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
     const int64_t savedChunks = h ? h->GetViewShape().GetDim(0) : 0;
     const auto status = aclnnInnerFlashKdaCpFwdGetWorkspaceSize(commContext, q, k, v, gate, beta, aLog, bias,
         localCuSeqlens, finalState != nullptr, epoch, scale, lowerBound, inputLayout, pre, post,
-        exchangeMode, save, disableRecompute, savedChunks, stateVFirst, safeGate, useGateInKernel, out, finalState, H0, aqk, akk,
+        exchangeMode, save, disableRecompute, savedChunks, stateVFirst, safeGate, useGateInKernel,
+        useQkL2NormInKernel, useBetaSigmoidInKernel, out, finalState, H0, aqk, akk,
         gk, w, qg, kg, vNew, h, qHat, kHat, qRstd, kRstd, betaEff, workspaceSize, executor);
     if (status != ACLNN_SUCCESS) {
         const auto reason = "executor preparation returned " + std::to_string(status) +

@@ -124,8 +124,10 @@ __global__ __aicore__ void flash_kda_cp_fwd(
     }
     gather.saveFinal = td.saveFinal;
     gather.stateVFirst = td.stateVFirst;
-    gather.safeGate = td.safeGate;
+    gather.relativeScores = td.relativeScores;
     gather.useGateInKernel = td.useGateInKernel;
+    gather.useQkL2Norm = td.useQkL2Norm;
+    gather.useBetaSigmoid = td.useBetaSigmoid;
     if (td.saveTraining) {
         gather.caches = {h0, aqk, akk, td.disableRecompute ? gk : nullptr, td.disableRecompute ? w : nullptr,
                          td.disableRecompute ? qg : nullptr, td.disableRecompute ? kg : nullptr,

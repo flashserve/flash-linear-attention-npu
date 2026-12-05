@@ -81,7 +81,8 @@ public:
     }
 
     __aicore__ inline void Bind(const RawWindow& view, bool forward, uint32_t gateFlags = 3,
-                                float lowerBound = -5.0f, bool useGate = true, GM_ADDR logSteps = nullptr)
+                                float lowerBound = -5.0f, bool useGate = true, GM_ADDR logSteps = nullptr,
+                                bool useQkL2Norm = true, bool useBetaSigmoid = true)
     {
         if (forward) {
             q_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(view.q));
@@ -93,6 +94,8 @@ public:
         betaFp32_ = (gateFlags & 2U) != 0;
         lowerBound_ = lowerBound;
         useGate_ = useGate;
+        useQkL2Norm_ = useQkL2Norm;
+        useBetaSigmoid_ = useBetaSigmoid;
         hasAlpha_ = view.aLog != nullptr;
         steps_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(logSteps));
         saveSteps_ = logSteps != nullptr;
@@ -153,9 +156,9 @@ public:
         for (uint32_t row = firstRow; row < lastRow; ++row) {
             const uint64_t dst = (outBase + row) * kDim;
             if (forward) {
-                Normalize(q_, qhat_, q.At(row), q.featureStride, dst, qRstd_);
+                PrepareFeature(q_, qhat_, q.At(row), q.featureStride, dst, qRstd_);
             }
-            Normalize(k_, khat_, k.At(row), k.featureStride, dst, kRstd_);
+            PrepareFeature(k_, khat_, k.At(row), k.featureStride, dst, kRstd_);
             Beta(beta.At(row), outBase + row);
         }
     }
@@ -194,7 +197,7 @@ public:
     }
 
 private:
-    __aicore__ inline void Normalize(const AscendC::GlobalTensor<bfloat16_t>& input,
+    __aicore__ inline void PrepareFeature(const AscendC::GlobalTensor<bfloat16_t>& input,
         const AscendC::GlobalTensor<bfloat16_t>& output, uint64_t src, uint64_t stride, uint64_t dst, GM_ADDR rstd)
     {
         auto bf = bf_.Get<bfloat16_t>();
@@ -204,6 +207,11 @@ private:
         auto norm = fp[3 * kDim];
         ReadFeature(bf, input, src, stride, kDim);
         AscendC::PipeBarrier<PIPE_ALL>();
+        if (!useQkL2Norm_) {
+            AscendC::DataCopy(output[dst], bf, kDim);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            return;
+        }
         AscendC::Cast(fp, bf, AscendC::RoundMode::CAST_NONE, kDim);
         AscendC::Duplicate(norm, 0.0f, kBetaStride);
         AscendC::PipeBarrier<PIPE_V>();
@@ -359,8 +367,10 @@ private:
             raw = fp32.value;
         }
         AscendC::Duplicate(fp, raw, kBetaStride);
-        AscendC::PipeBarrier<PIPE_V>();
-        Sigmoid(fp, kBetaStride);
+        if (useBetaSigmoid_) {
+            AscendC::PipeBarrier<PIPE_V>();
+            Sigmoid(fp, kBetaStride);
+        }
         AscendC::PipeBarrier<PIPE_ALL>();
         // The check output pads each scalar to its own DMA block.
         AscendC::DataCopy(betaEff_[dst * kBetaStride], fp, kBetaStride);
@@ -375,6 +385,7 @@ private:
     AscendC::GlobalTensor<uint16_t> betaBits_;
     AscendC::GlobalTensor<float> g_, beta_, aLog_, bias_, gate_, betaEff_, steps_;
     bool gateFp32_, betaFp32_, hasBias_, hasAlpha_, useGate_, saveSteps_;
+    bool useQkL2Norm_, useBetaSigmoid_;
     GM_ADDR qRstd_ = nullptr;
     GM_ADDR kRstd_ = nullptr;
     uint64_t baseToken_ = 0;

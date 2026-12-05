@@ -140,11 +140,12 @@ def _check_kcp_forward_abi():
     context = _stable._layer_context()
     paths = (context["libraries"] if context else
              (os.environ.get("FLA_NPU_OP_API_LIBS") or os.environ.get("FLA_NPU_OP_API_LIB", "")).split(os.pathsep))
-    required = ("aclnnFlashKdaCpFwdGetWorkspaceSize", "aclnnFlashKdaCpFwd", "flaKcpForwardGateAndStateAbi")
+    marker = "flaKcpForwardPreprocessedInputsAbi"
+    required = ("aclnnFlashKdaCpFwdGetWorkspaceSize", "aclnnFlashKdaCpFwd", marker)
     libraries = {}
     for path in paths:
         if path:
-            exports = elf_exported_symbols(Path(path), prefixes=(b"aclnn", b"flaKcpForwardGateAndStateAbi"))
+            exports = elf_exported_symbols(Path(path), prefixes=(b"aclnn", marker.encode("ascii")))
             for symbol in required:
                 if symbol in exports:
                     libraries.setdefault(symbol, path)
@@ -218,7 +219,9 @@ class _ShmemState:
         self.launch = None
 
     def forward(self, q, k, v, gate, beta, alpha, bias, save_final, batch, *,
-                       scale, lower_bound, layout, save_training, disable_recompute, state_v_first, return_intermediate_states, safe_gate, use_gate_in_kernel):
+                       scale, lower_bound, layout, save_training, disable_recompute, state_v_first,
+                       return_intermediate_states, safe_gate, use_gate_in_kernel, use_qk_l2norm_in_kernel,
+                       use_beta_sigmoid_in_kernel):
         import torch
 
         from ..ops.ascendc import _stable
@@ -237,7 +240,7 @@ class _ShmemState:
                 batch.pre_num_ranks_by_part, batch.post_num_ranks_by_part,
                 batch.partition_layout, batch.front_num_seqs, batch.exchange_mode,
                 layout, scale, lower_bound, state_v_first, safe_gate, use_gate_in_kernel,
-                save_final, save_training, disable_recompute,
+                use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel, save_final, save_training, disable_recompute,
                 batch.metadata.num_chunks if disable_recompute or return_intermediate_states else 0,
             )
 

@@ -103,10 +103,12 @@ ge::graphStatus TileFlashKdaCpFwd(gert::TilingContext* context)
     const auto* stateVFirst = attrs->GetAttrPointer<bool>(11);
     const auto* safeGate = attrs->GetAttrPointer<bool>(12);
     const auto* useGate = attrs->GetAttrPointer<bool>(13);
+    const auto* useQkL2Norm = attrs->GetAttrPointer<bool>(14);
+    const auto* useBetaSigmoid = attrs->GetAttrPointer<bool>(15);
     const int64_t world = comm->GetOriginShape().GetDim(0) - kForwardWindowHeader;
     if (world < 2 || world > std::numeric_limits<int32_t>::max() ||
         !saveFinal || !epoch || *epoch < 1 || *epoch > kMaxHostEpoch ||
-        !scale || !std::isfinite(*scale) || !lowerBound || !safeGate || !useGate ||
+        !scale || !std::isfinite(*scale) || !lowerBound || !safeGate || !useGate || !useQkL2Norm || !useBetaSigmoid ||
         !((*lowerBound >= -5.0f && *lowerBound < 0.0f) || (*lowerBound == 0.0f && (!*useGate || !*safeGate))) ||
         !layout || *layout < 0 || *layout > 3 || !pre || !post || !exchange ||
         !saveTraining || !disableRecompute || !savedChunks || !stateVFirst ||
@@ -169,11 +171,11 @@ ge::graphStatus TileFlashKdaCpFwd(gert::TilingContext* context)
             !Matches(context->GetOutputShape(2), {1, heads, 128, 128}) ||
             !Matches(context->GetOutputShape(3), {1, heads, tokens, 32}) ||
             !Matches(context->GetOutputShape(4), {1, heads, tokens, 32}) ||
-            !Matches(context->GetOutputShape(11), {1, heads, tokens, 128}) ||
-            !Matches(context->GetOutputShape(12), {1, heads, tokens, 128}) ||
-            !Matches(context->GetOutputShape(13), {1, heads, tokens}) ||
-            !Matches(context->GetOutputShape(14), {1, heads, tokens}) ||
-            !Matches(context->GetOutputShape(15), {1, heads, tokens})) {
+            (*useQkL2Norm && (!Matches(context->GetOutputShape(11), {1, heads, tokens, 128}) ||
+                             !Matches(context->GetOutputShape(12), {1, heads, tokens, 128}) ||
+                             !Matches(context->GetOutputShape(13), {1, heads, tokens}) ||
+                             !Matches(context->GetOutputShape(14), {1, heads, tokens}))) ||
+            (*useBetaSigmoid && !Matches(context->GetOutputShape(15), {1, heads, tokens}))) {
             return invalid("base caches", "arch=" + std::to_string(static_cast<int>(arch)) +
                 "; expected DAV_3510 and base cache shapes matching the local head and token counts");
         }
@@ -208,7 +210,7 @@ ge::graphStatus TileFlashKdaCpFwd(gert::TilingContext* context)
             ", AIC count=" + std::to_string(cores) +
             "; expected DAV_2201 or DAV_3510, sufficient cores and a writable workspace request");
     }
-    const bool relativeScores = !*safeGate || !*useGate;
+    const bool relativeScores = !*safeGate || !*useGate || !*useQkL2Norm || !*useBetaSigmoid;
     // On A5 the control group can compute before and after the exchange.
     // Keep the arch22 Matmul service build on its dedicated-control schedule.
     const auto workerLimit = arch22 ? 16U : kForwardA5ComputeGroups;
@@ -221,7 +223,8 @@ ge::graphStatus TileFlashKdaCpFwd(gert::TilingContext* context)
            static_cast<uint32_t>(heads), workers, controlWorker, static_cast<uint32_t>(*epoch), gateFlags, bias != nullptr,
            *saveFinal, 0, static_cast<uint32_t>(*pre), static_cast<uint32_t>(*post),
            static_cast<uint32_t>(*exchange), *scale, *lowerBound, *saveTraining, *disableRecompute,
-           static_cast<uint32_t>(*savedChunks), *stateVFirst, *safeGate, *useGate, alpha != nullptr, {}, 0};
+           static_cast<uint32_t>(*savedChunks), *stateVFirst, relativeScores, *useGate,
+           *useQkL2Norm, *useBetaSigmoid, alpha != nullptr, {}, 0};
     for (size_t input = 1; input <= 5; ++input) {
         auto* strides = td->inputStrides[input - 1];
         if (!GatherStrides(context, input, headAxis, tokenAxis, strides)) {

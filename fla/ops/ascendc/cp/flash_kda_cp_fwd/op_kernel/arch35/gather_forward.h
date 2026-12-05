@@ -176,7 +176,7 @@ public:
     __aicore__ inline void Summary(uint32_t sendSlot)
     {
         if constexpr (!ContiguousHeadMajor) {
-            if (!p_.safeGate || !p_.useGateInKernel) {
+            if (p_.relativeScores) {
                 RunChunkRecurrence<kIsCube, false>(p_, workspace_, p_.segments - 1, nullptr, p_.Slot(sendSlot));
                 return;
             }
@@ -224,7 +224,7 @@ public:
     __aicore__ inline void RunSegment(uint32_t segment, bool initial, bool firstPairReady = false)
     {
         if constexpr (!ContiguousHeadMajor) {
-            if (!p_.safeGate || !p_.useGateInKernel) {
+            if (p_.relativeScores) {
                 RunChunkRecurrence<kIsCube, true>(p_, workspace_, segment, initial ? p_.State(0) : nullptr,
                                                  p_.saveFinal ? p_.finalState : nullptr);
                 return;

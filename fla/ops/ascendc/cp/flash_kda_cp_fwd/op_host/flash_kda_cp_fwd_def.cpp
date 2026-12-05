@@ -43,7 +43,7 @@ public:
         this->Attr("save_final").AttrType(REQUIRED).Bool(false);
         this->Attr("epoch").AttrType(REQUIRED).Int();
         this->Attr("query_scale").AttrType(REQUIRED).Float(0.08838834764831845f);
-        this->Attr("gate_lower_bound").AttrType(REQUIRED).Float(-5.0f);
+        this->Attr("gate_lower_bound").AttrType(REQUIRED).Float(0.0f);
         this->Attr("input_layout").AttrType(REQUIRED).Int(0);
         this->Attr("pre_num_ranks").AttrType(REQUIRED).Int(0);
         this->Attr("post_num_ranks").AttrType(REQUIRED).Int(0);
@@ -52,8 +52,10 @@ public:
         this->Attr("disable_recompute").AttrType(REQUIRED).Bool(false);
         this->Attr("saved_chunks").AttrType(REQUIRED).Int(0);
         this->Attr("state_v_first").AttrType(REQUIRED).Bool(false);
-        this->Attr("safe_gate").AttrType(REQUIRED).Bool(true);
-        this->Attr("use_gate_in_kernel").AttrType(REQUIRED).Bool(true);
+        this->Attr("safe_gate").AttrType(REQUIRED).Bool(false);
+        this->Attr("use_gate_in_kernel").AttrType(REQUIRED).Bool(false);
+        this->Attr("use_qk_l2norm_in_kernel").AttrType(REQUIRED).Bool(false);
+        this->Attr("use_beta_sigmoid_in_kernel").AttrType(REQUIRED).Bool(false);
         this->AICore().AddConfig("ascend910b");
         this->AICore().AddConfig("ascend910_93");
         this->AICore().AddConfig("ascend950");
