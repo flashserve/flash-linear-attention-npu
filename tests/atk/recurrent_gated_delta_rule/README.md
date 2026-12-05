@@ -42,6 +42,8 @@ token、合法非连续视图、连续调用和跨 8-token 窗口回绕。
 被新 ABI 解释后的同形态输入，以及真实 `NPUGraph` capture/replay。graph 用例先对
 合法 replay 与 eager 的 output 和完整 State 做逐位比较，再分别重放越界 length
 和越界 prefix，最后恢复合法元数据并再次逐位比较，排除旧输出或 State 污染。
+合法 output/State 数值比较失败会分别记录，并继续执行后续独立安全检查和恢复
+replay，最后统一报错；真正的 device fault 仍会中止该用例进程。
 每个用例在独立进程中运行；非法输入只验证不发生 device fault，不检查或定义其
 output/State 数值。合法混合批仍检查输出有限性。内核防护不接管 State 池生命周期，
 调用方仍须保证 capture 和 replay 期间的 State 地址有效且与 tiling 描述一致。运行方式：

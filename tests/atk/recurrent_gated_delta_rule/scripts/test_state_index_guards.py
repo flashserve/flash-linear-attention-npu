@@ -98,7 +98,9 @@ def main() -> None:
         with torch.npu.graph(graph):
             captured_output = invoke(state)
 
-        def assert_valid_replay() -> None:
+        failures = []
+
+        def check_valid_replay(stage: str) -> None:
             state.zero_()
             reference_state = state.clone()
             graph.replay()
@@ -108,31 +110,42 @@ def main() -> None:
 
             reference_output = invoke(reference_state)
             torch.npu.synchronize()
-            torch.testing.assert_close(replay_output, reference_output, rtol=0, atol=0)
-            torch.testing.assert_close(replay_state, reference_state, rtol=0, atol=0)
+            for name, replay_value, reference_value in (
+                ("output", replay_output, reference_output),
+                ("State", replay_state, reference_state),
+            ):
+                try:
+                    torch.testing.assert_close(replay_value, reference_value, rtol=0, atol=0)
+                except AssertionError as exc:
+                    failures.append(f"{stage} {name}: {exc}")
+                    print(f"FAIL {stage} {name}: {exc}", flush=True)
+                else:
+                    print(f"PASS {stage} {name}: bitwise equal", flush=True)
+
+        def check_invalid_replay(stage: str, replay_lengths: list[int]) -> None:
+            lengths_tensor.copy_(torch.tensor(replay_lengths, dtype=torch.int32, device=device))
+            graph.replay()
+            torch.npu.synchronize()
+            print(f"PASS {stage}: no device fault; values are not checked", flush=True)
 
         # A legal capture and replay must be bitwise identical to eager execution.
-        assert_valid_replay()
+        # Record numerical failures but continue: they must not hide the independent
+        # device-safety checks below. An actual device fault still aborts the process.
+        check_valid_replay("initial legal replay")
 
         # Replay reads the updated lengths without rerunning host validation. The
         # final task starts at token 64 but claims 65 tokens with only one left.
-        lengths_tensor.copy_(
-            torch.tensor([0] + [8] * 8 + [65], dtype=torch.int32, device=device)
-        )
-        graph.replay()
-        torch.npu.synchronize()
+        check_invalid_replay("overlong length replay", [0] + [8] * 8 + [65])
 
         # An invalid prefix must be rejected before prefix-to-uint64 conversion.
-        lengths_tensor.copy_(
-            torch.tensor([66] + [8] * 8 + [1], dtype=torch.int32, device=device)
-        )
-        graph.replay()
-        torch.npu.synchronize()
+        check_invalid_replay("out-of-range prefix replay", [66] + [8] * 8 + [1])
 
         # Restore valid metadata and prove that replay still matches eager and
         # does not reuse output or State left by either invalid replay.
         lengths_tensor.copy_(torch.tensor(valid_lengths, dtype=torch.int32, device=device))
-        assert_valid_replay()
+        check_valid_replay("restored legal replay")
+        if failures:
+            raise AssertionError("graph replay checks failed:\n" + "\n".join(failures))
         print("PASS graph-replay: legal replay matches eager; invalid metadata raises no device fault")
         return
 
