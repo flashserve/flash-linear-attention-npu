@@ -32,7 +32,7 @@ script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 op_dir=$(cd -- "$script_dir/.." && pwd)
 device=${1:-0}
 atk_bin=${ATK_BIN:-atk}
-case_json=$op_dir/atk_merge_fwd_bwd_kernel.json
+case_json="${ACCURACY_CONFIG:-$op_dir/atk_merge_fwd_bwd_kernel.json}"
 start=${ACCURACY_START:-}
 end=${ACCURACY_END:-}
 

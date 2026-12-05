@@ -48,13 +48,20 @@ class SmokeCatalogTest(unittest.TestCase):
         catalog.write_text(json.dumps([{"group": "smoke", "count": 1, "reference": "executor_probe.py", "cases": [case]}]))
         with self.assertRaisesRegex(ValueError, "one cases.json"):
             self.cli("validate")
-        (op / "suite.json").write_text(json.dumps({"source_root": "fla/ops/ascendc/probe", "platforms": {"A5": True}}))
+        suite = {"source_root": "fla/ops/ascendc/probe", "platforms": {"arch35": True}}
+        (op / "suite.json").write_text(json.dumps(suite))
         with self.assertRaisesRegex(ValueError, "missing reference"):
             self.cli("validate")
         (op / "executor_probe.py").touch()
         self.assertEqual(json.loads(self.cli("matrix")), {"include": [{"op": "probe", "platform": "arch35"}]})
         self.assertEqual(self.cli("validate"), "1 cases in 1 groups across 1 platform suites")
         catalog.parent.rename(op / "A5")
+        suite["platforms"]["A5"] = True
+        (op / "suite.json").write_text(json.dumps(suite))
+        with self.assertRaisesRegex(ValueError, "Invalid platform"):
+            self.cli("validate")
+        del suite["platforms"]["arch35"]
+        (op / "suite.json").write_text(json.dumps(suite))
         self.assertEqual(self.cli("validate"), "1 cases in 1 groups across 1 platform suites")
 
     def test_cli_rejects_product_names_for_both_commands(self):

@@ -7,6 +7,9 @@ NPU DUT 走 fla_npu.ops.ascendc.npu_merge_fwd_bwd_kernel，h 原地写回。
 from __future__ import annotations
 
 import importlib.util
+import os
+import json
+from functools import lru_cache
 import sys
 from pathlib import Path
 from typing import Any
@@ -14,6 +17,8 @@ from typing import Any
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
+if os.getenv("FLA_ATK_CPU_KEYS"):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "ci"))
 
 from atk.configs.dataset_config import InputDataset
 from atk.configs.results_config import TaskResult
@@ -27,6 +32,11 @@ from _ascendc_common_executor import _case_spec, _finite_tuple, _marker_device
 OP_NAME = "merge_fwd_bwd_kernel"
 _CPU_PY = Path(__file__).resolve().parent / "scripts" / "merge_fwd_bwd_kernel_cpu.py"
 _CPU = None
+
+
+@lru_cache(maxsize=1)
+def cpu_keys(path):
+    return {(i, name): key for i, name, key in json.loads(Path(path).read_bytes())}
 
 
 def _cpu():
@@ -79,7 +89,17 @@ class FunctionApi(BaseApi):
             if hasattr(torch, "npu"):
                 torch.npu.synchronize()
         elif self.device == "cpu":
-            outputs = run_cpu(spec, self.high_precision)
+            key_file = os.getenv("FLA_ATK_CPU_KEYS")
+            if key_file:
+                from cpu_reference_cache import reference
+                case = self.task_result.case_config
+                key = [cpu_keys(key_file)[case.id, case.name], self.high_precision, spec]
+                outputs, hit = reference(key, lambda: (run_cpu(spec, self.high_precision),))
+                role = "high" if self.high_precision else "low"
+                with (Path(key_file).parent / "cpu-events.jsonl").open("a") as events:
+                    events.write(json.dumps([case.id, role, hit]) + "\n")
+            else:
+                outputs = run_cpu(spec, self.high_precision)
         else:
             raise RuntimeError(f"{OP_NAME} 仅支持 NPU DUT 与 CPU 标杆节点，当前设备：{self.device!r}")
         hosted = []

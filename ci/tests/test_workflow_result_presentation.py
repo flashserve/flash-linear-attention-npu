@@ -1108,6 +1108,7 @@ exec bash "$CI_TEST_PREPARE_SCRIPT" -s "$CI_TEST_SOURCE" -b "$CI_TEST_BUILD"
                 (root / "ci/tests").mkdir(parents=True)
                 for source in (
                     RUN_CHECKS_PATH,
+                    REPO_ROOT / "ci/installed_opp.sh",
                     REPO_ROOT / "ci/classify_changes.py",
                     REPO_ROOT / "ci/manage_npu_ci_stage_report.py",
                 ):
@@ -1124,7 +1125,8 @@ exec bash "$CI_TEST_PREPARE_SCRIPT" -s "$CI_TEST_SOURCE" -b "$CI_TEST_BUILD"
                     env["FLA_NPU_BUILD_ARGS"] = inherited_build_args
                 env.update({"CI_TEST_REAL_PYTHON3": sys.executable, "CI_TEST_BUILD_ENV_LOG": str(build_log)})
                 completed = subprocess.run(
-                    ["bash", "-c", "source() { :; }; export -f source; exec bash ci/tests/parallelism.sh"],
+                    ["bash", "-c", 'source() { case "$1" in */ci/installed_opp.sh) builtin source "$@" ;; esac; }; '
+                     'export -f source; exec bash ci/tests/parallelism.sh'],
                     cwd=root, env=env, text=True, encoding="utf-8", capture_output=True, check=False,
                 )
                 self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
@@ -1399,7 +1401,7 @@ exec bash "$CI_TEST_PREPARE_SCRIPT" -s "$CI_TEST_SOURCE" -b "$CI_TEST_BUILD"
         self.assertIn("prerequisite stage ${failed_stage} failed", script)
         self.assertIn("CI_STAGE=%q", script)
         self.assertIn("CI_OPS=%q", script)
-        self.assertIn("CI_IMAGE=%q CI_DOCKERFILE=%q CI_REQUIRE_PRELOADED_IMAGE=%q", script)
+        self.assertIn("CI_IMAGE=%q CI_DOCKERFILE=%q CI_REQUIRE_PRELOADED_IMAGE=false", script)
         self.assertIn('image="fla-npu-ci:9.1.0-950"', script)
         self.assertIn('dockerfile="ci/Dockerfile.ascend950"', script)
         self.assertIn("CI_TMPDIR=%q", script)
@@ -2067,6 +2069,7 @@ globalThis.core = { setFailed: (message) => records.push({ kind: 'failed', paylo
         self.assertEqual(statuses[0]["state"], "failure")
         self.assertIn("CI_STAGE='opp-package'", comment)
         self.assertIn("CI_OPS='chunk_fwd_o'", comment)
+        self.assertIn("CI_REQUIRE_PRELOADED_IMAGE='false'", comment)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required")
     def test_finalize_script_marks_failed_stage_and_all_downstream_checks_failed(self):

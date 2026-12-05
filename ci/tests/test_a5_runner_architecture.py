@@ -40,9 +40,11 @@ class A5RunnerArchitectureTest(unittest.TestCase):
                          "${{ matrix.pool_label }}", "${{ needs.route-runners.outputs[matrix.platform] || 'npu' }}"])
         self.assertIn("route-runners", self.job["needs"])
         self.assertIn("fla-ci-preferred", self.probe["runs-on"])
-        self.assertEqual(self.probe["steps"][-1]["env"]["CI_NPU_LOCK_DIR"], self.job["env"]["CI_NPU_LOCK_DIR"])
+        for variable in ("CI_NPU_LOCK_DIR", "CI_FULL_RESOURCE_RUNNER_IPS", "CI_IMAGE", "CI_REQUIRE_PRELOADED_IMAGE"):
+            self.assertEqual(self.probe["steps"][-1]["env"][variable], self.job["env"][variable])
+        self.assertEqual(self.job["env"]["CI_REQUIRE_PRELOADED_IMAGE"], "false")
         for probe_slot in self.probe["strategy"]["matrix"]["include"]:
-            for field in ("pool_label", "hardware_label"):
+            for field in ("pool_label", "hardware_label", "image"):
                 self.assertEqual(probe_slot[field], self.platforms[probe_slot["platform"]][field])
 
     def probe_jobs(self, a2, a5):
@@ -146,15 +148,12 @@ class A5RunnerArchitectureTest(unittest.TestCase):
         self.assertEqual(self.platforms["a2"]["soc"], "ascend910b")
         self.assertEqual(self.platforms["a2"]["image"], "fla-npu-ci:9.1.0-910b")
         self.assertEqual(self.platforms["a2"]["dockerfile"], "ci/Dockerfile")
-        self.assertEqual(self.platforms["a2"]["require_preloaded_image"], "false")
 
-    def test_a5_keeps_its_required_preloaded_native_image_policy(self):
+    def test_a5_uses_its_native_image_and_dockerfile(self):
         self.assertEqual(self.platforms["a5"]["soc"], "ascend950")
         self.assertEqual(self.platforms["a5"]["image"], "fla-npu-ci:9.1.0-950")
         self.assertEqual(self.platforms["a5"]["dockerfile"], "ci/Dockerfile.ascend950")
-        self.assertEqual(self.platforms["a5"]["require_preloaded_image"], "true")
-        for variable, field in (("CI_IMAGE", "image"), ("CI_DOCKERFILE", "dockerfile"),
-                                ("CI_REQUIRE_PRELOADED_IMAGE", "require_preloaded_image")):
+        for variable, field in (("CI_IMAGE", "image"), ("CI_DOCKERFILE", "dockerfile")):
             self.assertEqual(self.job["env"][variable], "${{ matrix." + field + " }}")
 
 

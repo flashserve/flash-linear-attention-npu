@@ -83,7 +83,7 @@ class AtkImageReleaseTests(unittest.TestCase):
             execute.return_value = smoke.subprocess.CompletedProcess([], 0, stdout="")
 
             def run():
-                smoke.run_native_accuracy(suite, cases, root, 0, complete=False)
+                smoke.run_native_accuracy(suite, cases, root, 0)
 
             for case in cases:
                 tensor = task / "output/npu_npu_dut" / str(case["id"]) / "output_0.pt"
