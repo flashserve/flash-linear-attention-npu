@@ -174,12 +174,17 @@ ge::graphStatus TileFlashKdaCpFwd(gert::TilingContext* context)
                 "; expected DAV_3510 and base cache shapes matching the local head and token counts");
         }
     }
-    if (*disableRecompute) {
-        if (!*saveTraining || *savedChunks < (tokens + 31) / 32 ||
+    if (*savedChunks != 0) {
+        if (*savedChunks < (tokens + 31) / 32 ||
             *savedChunks > (tokens + 31 * segments) / 32 || *savedChunks > tokens ||
             !Matches(context->GetOutputShape(10), {*savedChunks, heads, 128, 128})) {
             return invalid("h/savedChunks", "savedChunks=" + std::to_string(*savedChunks) +
                 "; expected the valid local chunk count and h shape [chunks, heads, 128, 128]");
+        }
+    }
+    if (*disableRecompute) {
+        if (!*saveTraining || *savedChunks == 0) {
+            return invalid("h/savedChunks", "full cache policy requires the local chunk-state output");
         }
         for (size_t output = 5; output <= 9; ++output) {
             if (!Matches(context->GetOutputShape(output), {1, heads, tokens, 128})) {
@@ -187,9 +192,7 @@ ge::graphStatus TileFlashKdaCpFwd(gert::TilingContext* context)
                     "; expected [1, heads, tokens, 128] for the full cache policy");
             }
         }
-    } else if (*savedChunks != 0) {
-        return invalid("savedChunks", "received " + std::to_string(*savedChunks) +
-            "; expected zero when full caches are disabled");
+
     }
     const uint32_t control = *exchange != kExchangeNone;
     const uint32_t cores = platform.GetCoreNumAic();

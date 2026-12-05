@@ -210,7 +210,7 @@ class _ShmemState:
         self.launch = None
 
     def forward(self, q, k, v, gate, beta, alpha, bias, save_final, batch, *,
-                       scale, lower_bound, layout, save_training, disable_recompute, state_v_first):
+                       scale, lower_bound, layout, save_training, disable_recompute, state_v_first, return_intermediate_states):
         import torch
 
         from ..ops.ascendc import _stable
@@ -229,7 +229,7 @@ class _ShmemState:
                 batch.pre_num_ranks_by_part, batch.post_num_ranks_by_part,
                 batch.partition_layout, batch.front_num_seqs, batch.exchange_mode,
                 layout, scale, lower_bound, state_v_first, save_final, save_training, disable_recompute,
-                batch.metadata.num_chunks if disable_recompute else 0,
+                batch.metadata.num_chunks if disable_recompute or return_intermediate_states else 0,
             )
 
     def check_completion(self):

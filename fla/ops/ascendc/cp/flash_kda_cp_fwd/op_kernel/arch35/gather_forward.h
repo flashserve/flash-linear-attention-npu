@@ -104,11 +104,11 @@ __aicore__ inline void GatherRunSegment(
             forward.istate_gm.SetGlobalBuffer(
                 reinterpret_cast<__gm__ float*>(p.State(head)) + lane * kRowsPerLane * kDim);
         }
+        forward.BindStateCache(cache.h, cache.chunks, segment, head);
         if constexpr (SaveTraining) {
             forward.BindMatrixCache(cache.aqk, cache.akk, head);
             forward.BindPrepareCache({cache.qHat, cache.kHat, cache.qRstd, cache.kRstd, cache.betaEff}, head);
             forward.BindActivationCache({cache.gk, cache.qg, cache.kg}, head);
-            forward.BindStateCache(cache.h, cache.chunks, segment, head);
             GM_ADDR saved = segment == 0 ? cache.h0 + head * kState : nullptr;
             forward.ProcessBoundTask(windows, false, nullptr, true, saved);
         } else {

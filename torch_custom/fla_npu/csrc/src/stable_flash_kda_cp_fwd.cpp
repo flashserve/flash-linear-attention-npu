@@ -189,8 +189,8 @@ NamedKcpForward run_kcp_fwd(
     if (output_final_state) {
         final = kcp::allocate_sizes({boundaries.sizes[0] - 1, heads, 128, 128}, kcp::at_shim::kFloat, shape);
     }
-    if ((disable_recompute && (!save_training || saved_chunks < 1 || saved_chunks > tokens)) ||
-        (!disable_recompute && saved_chunks != 0)) {
+    if (saved_chunks < 0 || saved_chunks > tokens ||
+        (disable_recompute && (!save_training || saved_chunks == 0))) {
         throw std::invalid_argument("invalid KCP forward cache policy or chunk count");
     }
     OptionalTensor h0, aqk, akk, gk, w, qg, kg, vNew, h, qHat, kHat, qRstd, kRstd, betaEff;
@@ -211,8 +211,10 @@ NamedKcpForward run_kcp_fwd(
             qg = kcp::allocate_sizes({1, heads, tokens, 128}, mathType, shape);
             kg = kcp::allocate_sizes({1, heads, tokens, 128}, mathType, shape);
             vNew = kcp::allocate_sizes({1, heads, tokens, 128}, mathType, shape);
-            h = kcp::allocate_sizes({saved_chunks, heads, 128, 128}, mathType, shape);
         }
+    }
+    if (saved_chunks != 0) {
+        h = kcp::allocate_sizes({saved_chunks, heads, 128, 128}, shape.scalar_type, shape);
     }
     using kcp::nd_optional_tensor;
     using kcp::scalar;

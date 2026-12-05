@@ -290,6 +290,9 @@ struct RecurrenceLayout {
     uint32_t firstFinalTask = 0;
     const uint64_t (*inputStrides)[3] = nullptr;
     bool stateVFirst = false;
+    GM_ADDR chunkStates = nullptr;
+    uint32_t segmentStart = 0;
+    uint32_t firstChunk = 0;
 };
 
 template<bool Forward>
@@ -359,6 +362,13 @@ public:
                     const uint64_t row = layout_.tokens == 0 ? headBase + begin :
                         static_cast<uint64_t>(begin) * layout_.outputHeads + headBase / layout_.tokens;
                     destination = output_ + row * kDim * sizeof(bfloat16_t);
+                    if (layout_.chunkStates != nullptr) {
+                        const uint64_t index = layout_.firstChunk + (begin - layout_.segmentStart) / kChunk32;
+                        const uint64_t matrix = index * layout_.outputHeads + headBase / layout_.tokens;
+                        state_.template Export<bfloat16_t>(scratch_,
+                            layout_.chunkStates + matrix * kDim * kDim * sizeof(bfloat16_t),
+                            laneIndex, layout_.stateVFirst);
+                    }
                 }
                 state_.Run(scratch_, GetPrepared(GetLane(workspace, owner, bank, chunk, kLaneStride)),
                            destination, active, laneIndex, layout_.outputHeads * kDim);

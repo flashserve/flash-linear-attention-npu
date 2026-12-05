@@ -137,7 +137,7 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
     const std::pair<const aclTensor*, const char*> caches[] = {
         {aqk, "aqk"}, {akk, "akk"}, {qHat, "qHat"}, {kHat, "kHat"},
         {qRstd, "qRstd"}, {kRstd, "kRstd"}, {betaEff, "betaEff"},
-        {gk, "gk"}, {w, "w"}, {qg, "qg"}, {kg, "kg"}, {vNew, "vNew"}, {h, "h"},
+        {gk, "gk"}, {w, "w"}, {qg, "qg"}, {kg, "kg"}, {vNew, "vNew"},
     };
     constexpr size_t kBaseCacheCount = 7;
     for (size_t i = 0; i < sizeof(caches) / sizeof(caches[0]); ++i) {
@@ -157,6 +157,10 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
     }
     if (H0 && !op::IsContiguous(H0)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(kOpName, "H0", "expected contiguous H0, received a strided view");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if ((disableRecompute && !h) || (h && (!op::IsContiguous(h) || h->GetDataType() != q->GetDataType()))) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(kOpName, "h", "expected a contiguous BF16 chunk-state output");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (h && h->GetViewShape().GetDimNum() != 4) {

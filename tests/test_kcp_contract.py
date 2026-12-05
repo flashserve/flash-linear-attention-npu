@@ -100,7 +100,7 @@ class KcpContractTests(unittest.TestCase):
             self.assertEqual(state.forward(
                 tensor, tensor, tensor, tensor, tensor, tensor, None, False, batch,
                 scale=0.25, lower_bound=-5.0, layout=1, save_training=True, disable_recompute=True,
-                state_v_first=True,
+                state_v_first=True, return_intermediate_states=False,
             ), "out")
             with patch.object(host, "drain", side_effect=RuntimeError("stream drain timed out")):
                 with self.assertRaisesRegex(RuntimeError, "stream drain timed out"):
@@ -264,7 +264,8 @@ class KcpContractTests(unittest.TestCase):
                                 exchange_mode=1, supports_training_caches=True)
 
         def launch(q, k, v, gate, beta, alpha, bias, save_final, batch, *,
-                   scale, lower_bound, layout, save_training, disable_recompute, state_v_first):
+                   scale, lower_bound, layout, save_training, disable_recompute, state_v_first,
+                   return_intermediate_states):
             self.assertEqual(q.shape, (1, 5, 3, 128))
             self.assertEqual(beta.shape, (1, 5, 3))
             self.assertEqual(q.data_ptr(), features.data_ptr())
@@ -278,6 +279,8 @@ class KcpContractTests(unittest.TestCase):
             caches = (None,) * 14
             if save_training:
                 caches = (output,) * 3 + (output if disable_recompute else None,) * 6 + (output,) * 5
+            if return_intermediate_states:
+                caches = (*caches[:8], output, *caches[9:])
             return (output, None, *caches)
 
         def prepare(device, heads, tokens, *inputs, allow_strided_inputs):
@@ -325,6 +328,13 @@ class KcpContractTests(unittest.TestCase):
                                                 scale=0.071, lower_bound=-2.5, disable_recompute=True)
             self.assertTrue(all(cache is None for cache in inference[2:]))
             self.assertEqual(agree.call_args.kwargs["save_policy"], 0)
+            with torch.inference_mode():
+                diagnostic = flash.flash_kda_cp(*(features,) * 4, beta, A_log=torch.zeros(3), cp_context=context,
+                                               scale=0.071, lower_bound=-2.5, state_v_first=True,
+                                               return_intermediate_states=True)
+            self.assertIs(diagnostic.h, output)
+            self.assertIsNone(diagnostic.H0)
+            self.assertEqual(agree.call_args.args[1][-1], 3)
         state.exchange_mode = 2
         with (torch.enable_grad(), patch.object(torch, "npu", npu, create=True),
               patch.object(flash, "_prepare_inputs", side_effect=prepare),

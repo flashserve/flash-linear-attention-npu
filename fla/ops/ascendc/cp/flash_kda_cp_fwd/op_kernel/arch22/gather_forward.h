@@ -85,8 +85,19 @@ private:
         } else {
             const Input raw{p_.q, p_.k, p_.gate, p_.beta, p_.alpha, p_.bias,
                             p_.gateFlags, p_.inputStrides, p_.lowerBound};
-            const RecurrenceLayout layout{p_.tokens, p_.heads, p_.heads, Forward ? 0U : first,
-                                          p_.inputStrides, p_.stateVFirst};
+            RecurrenceLayout layout{p_.tokens, p_.heads, p_.heads, Forward ? 0U : first,
+                                    p_.inputStrides, p_.stateVFirst};
+            if constexpr (Forward) {
+                layout.chunkStates = p_.caches.h;
+                if (layout.chunkStates != nullptr) {
+                    const auto* offsets = reinterpret_cast<__gm__ const int32_t*>(p_.offsets);
+                    layout.segmentStart = offsets[segment];
+                    for (uint32_t previous = 0; previous < segment; ++previous) {
+                        const uint32_t length = offsets[previous + 1] - offsets[previous];
+                        layout.firstChunk += (length + kChunk32 - 1) / kChunk32;
+                    }
+                }
+            }
             RecurrenceVector<Forward> vector(p_.v, initial, state_, p_.output, end, p_.queryScale, layout);
             RunVector(raw, range, prepare_, vector);
         }

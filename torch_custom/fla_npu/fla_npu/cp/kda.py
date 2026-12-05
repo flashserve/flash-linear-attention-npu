@@ -107,7 +107,7 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
                      allow_neg_eigval, output_final_state, return_intermediate_states, disable_recompute, state_v_first)
             if any(type(flag) is not bool for flag in flags):
                 raise ValueError("flash_kda_cp activation and output flags must be bool")
-            if (initial_state is not None or return_intermediate_states or allow_neg_eigval
+            if (initial_state is not None or allow_neg_eigval
                     or not (use_qk_l2norm_in_kernel and use_gate_in_kernel and use_beta_sigmoid_in_kernel)):
                 raise NotImplementedError("flash_kda_cp requires zero initial state and in-kernel Q/K, gate and beta activation")
             if lower_bound is None:
@@ -140,7 +140,7 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
             struct.pack("=f", scale)
         except (TypeError, ValueError, RuntimeError, OverflowError) as exc:
             error = exc if isinstance(exc, NotImplementedError) else str(exc)
-        options = None if error is not None else (float(scale), output_final_state, heads, float(lower_bound), int(state_v_first))
+        options = None if error is not None else (float(scale), output_final_state, heads, float(lower_bound), int(state_v_first) | (int(return_intermediate_states) << 1))
         _agree_forward(shmem.group, options, error, batch_id=cp_context.batch_id,
                        exchange_mode=cp_context.exchange_mode, save_policy=save_policy)
         alpha, bias = tensors[-2:]
@@ -151,6 +151,7 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
             scale=float(scale), lower_bound=float(lower_bound),
             layout={"BNSD": 0, "BSND": 1, "TND": 2, "NTD": 3}[layout],
             save_training=save_policy != 0, disable_recompute=save_policy == 2, state_v_first=state_v_first,
+            return_intermediate_states=return_intermediate_states,
         )
         return FlashKdaCpFwdResult(*result)
 

@@ -64,7 +64,7 @@ __aicore__ inline bool DecodeGather(GM_ADDR context, GM_ADDR meta, const FlashKd
         if (offsets[segment + 1] <= offsets[segment]) {
             return false;
         }
-        if (td.disableRecompute) {
+        if (td.savedChunks != 0) {
             chunks += (static_cast<uint32_t>(offsets[segment + 1] - offsets[segment]) + 31U) / 32U;
         }
     }
@@ -127,9 +127,11 @@ __global__ __aicore__ void flash_kda_cp_fwd(
     if (td.saveTraining) {
         gather.caches = {h0, aqk, akk, td.disableRecompute ? gk : nullptr, td.disableRecompute ? w : nullptr,
                          td.disableRecompute ? qg : nullptr, td.disableRecompute ? kg : nullptr,
-                         td.disableRecompute ? vNew : nullptr, td.disableRecompute ? h : nullptr,
-                         qHat, kHat, qRstd, kRstd, betaEff, td.savedChunks};
+                         td.disableRecompute ? vNew : nullptr, nullptr,
+                         qHat, kHat, qRstd, kRstd, betaEff, 0};
     }
+    gather.caches.h = td.savedChunks != 0 ? h : nullptr;
+    gather.caches.chunks = td.savedChunks;
     if (DecodeGather(commContext, offsets, td, gather)) {
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
         GM_ADDR user = AscendC::GetUserWorkspace(workspace);
