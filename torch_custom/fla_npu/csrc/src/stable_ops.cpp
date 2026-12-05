@@ -42,6 +42,7 @@
 #include "stable_chunk_scaled_dot_kkt.cpp"
 #include "stable_fast_gelu_custom.cpp"
 #include "stable_fast_gelu_custom_backward.cpp"
+#include "stable_glm_kda_pd_verify.cpp"
 #include "stable_kda_gate_cumsum.cpp"
 #include "stable_merge_fwd_bwd_kernel.cpp"
 #include "stable_pre_process_fwd_kernel_merged.cpp"
@@ -100,6 +101,7 @@ static void register_schemas(StableLibrary& m) {
   m.def(kSchemaRecurrentKda);
   m.def(kSchema_npu_fast_gelu_custom);
   m.def(kSchema_npu_fast_gelu_custom_backward);
+  m.def(kSchemaGlmKdaPdVerify);
   m.def(kSchema_kda_gate_cumsum);
   m.def(kSchema_chunk_kda_bwd_intra);
   m.def(kSchema_chunk_kda_bwd_prepare);
@@ -142,6 +144,7 @@ static void register_schemas(StableLibrary& m) {
 static void register_implementations(StableLibrary& m) {
   m.impl("npu_recurrent_gated_delta_rule",
          &fla_npu_stable::stable::boxed_adapter<run_recurrent_gated_delta_rule>);
+  m.impl("glm_kda_pd_verify", &fla_npu_stable::stable::boxed_adapter<run_glm_kda_pd_verify>);
   m.impl("npu_recurrent_kda", &boxed_recurrent_kda);
   m.impl("npu_fast_gelu_custom",
          &fla_npu_stable::stable::boxed_adapter<run_npu_fast_gelu_custom>);
