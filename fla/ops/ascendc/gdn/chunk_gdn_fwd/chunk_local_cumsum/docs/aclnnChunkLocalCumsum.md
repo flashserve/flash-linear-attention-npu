@@ -160,3 +160,8 @@ bash torch_custom/fla_npu/test/test.sh --device 0 --op chunk_local_cumsum
 - 固定长度模式按 `(batch * head, chunk)` 划分任务。
 - 变长模式使用 `chunkIndicesOutOptional` 中的 `(seq_id, block_id)` 定位当前序列 chunk，并通过 `cuSeqlensOptional` 获取序列边界。
 - Kernel 仅使用 AIV，输出写回 `out`。
+
+
+## 输出约束
+
+- 输出张量不支持非连续（带 stride/offset），调用方需保证输出连续。
