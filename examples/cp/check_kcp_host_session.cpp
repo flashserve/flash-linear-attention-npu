@@ -56,10 +56,13 @@ int main(int argc, char** argv)
         Require(rank < 2 && kcp_host_abi_version() == KCP_HOST_ABI_VERSION, "unexpected rank or ABI");
         Check(aclInit(nullptr), "aclInit");
         Check(aclrtSetDevice(device), "aclrtSetDevice");
+        int supportsTrainingCaches = -1;
+        Check(kcp_host_supports_training_caches(&supportsTrainingCaches), "query NPU capabilities");
+        Require(supportsTrainingCaches == 0 || supportsTrainingCaches == 1, "invalid capability result");
         aclrtStream stream = nullptr;
         Check(aclrtCreateStream(&stream), "aclrtCreateStream");
         const int64_t peers[] = {1, 0};
-        const KcpHostConfig config{device, static_cast<uint32_t>(rank), 2, 3, 1, 1, 1,
+        const KcpHostConfig config{device, static_cast<uint32_t>(rank), 2, 3, 1, 1,
             reinterpret_cast<uintptr_t>(stream)};
         const int64_t duplicatePeers[] = {0, 0};
         Require(kcp_host_preflight(&config, duplicatePeers) != 0, "accepted a duplicate PE mapping");
@@ -88,19 +91,15 @@ int main(int argc, char** argv)
             Require(kcp_host_destroy(current) != 0, "destroy accepted an active session");
 
             KcpHostSubmission submit{};
-            Check(kcp_host_begin(current, KCP_HOST_FORWARD, device, config.stream, &submit), "borrow forward");
+            Check(kcp_host_begin(current, device, config.stream, &submit), "borrow forward");
             Require(submit.words == 7 && submit.rank == rank && submit.epoch == 1, "invalid forward descriptor");
-            kcp_host_finish(current, KCP_HOST_FORWARD, 0);
-            Check(kcp_host_prepare_reverse(current), "prepare reverse");
-            std::vector<int64_t> forward(7), reverse(10);
-            Check(kcp_host_read_context(current, KCP_HOST_FORWARD, forward.data(), forward.size()), "read forward");
-            Check(kcp_host_read_context(current, KCP_HOST_REVERSE, reverse.data(), reverse.size()), "read reverse");
-            Require(forward[1] == static_cast<int64_t>(rank) && reverse[1] == static_cast<int64_t>(1 - rank) &&
-                forward[2] != reverse[2] && forward[5] == 1 && forward[6] == 0 &&
-                reverse[5] == 0 && reverse[6] == 1, "forward and reverse descriptor mismatch");
-
+            kcp_host_finish(current, 0);
+            std::vector<int64_t> forward(7);
+            Check(kcp_host_read_context(current, forward.data(), forward.size()), "read forward");
+            Require(forward[1] == static_cast<int64_t>(rank) && forward[2] != 0 &&
+                forward[5] == 1 && forward[6] == 0, "forward descriptor mismatch");
             Check(kcp_host_seal(current), "seal");
-            Require(kcp_host_begin(current, KCP_HOST_FORWARD, device, config.stream, &submit) != 0,
+            Require(kcp_host_begin(current, device, config.stream, &submit) != 0,
                 "sealed session accepted a submission");
             int completion = 0;
             Check(kcp_host_drain(current, &completion), "drain");

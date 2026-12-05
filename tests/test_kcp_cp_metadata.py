@@ -8,7 +8,7 @@ import unittest
 
 _MODULE = "kcp_cp_metadata_under_test"
 _ROOT = Path(__file__).resolve().parents[1]
-_FILE = _ROOT / "torch_custom/fla_npu/fla_npu/ops/ascendc/_kcp_cp_metadata.py"
+_FILE = _ROOT / "torch_custom/fla_npu/fla_npu/cp/context.py"
 _SPEC = importlib.util.spec_from_file_location(_MODULE, _FILE)
 metadata = importlib.util.module_from_spec(_SPEC)
 sys.modules[_MODULE] = metadata

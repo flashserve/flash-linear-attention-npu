@@ -588,14 +588,14 @@ for _name in _ASCENDC_OPS:
 validate_backend_environment()
 _prepare_direct_runtime(raise_on_error=False)
 
-from ._flash_kda_cp import (
-    FlashKdaCpBwdResult, FlashKdaCpContext, FlashKdaCpFwdResult, FlashKdaCpSession,
-    build_flash_kda_cp_context, create_flash_kda_cp_session, flash_kda_cp, flash_kda_cp_bwd,
+from ...cp import (
+    FlashKdaCpContext, FlashKdaCpFwdResult, FlashKdaCpSession,
+    build_flash_kda_cp_context, create_flash_kda_cp_session, flash_kda_cp,
 )
 
 __all__ = [
-    "FlashKdaCpBwdResult", "FlashKdaCpContext", "FlashKdaCpFwdResult", "FlashKdaCpSession",
-    "build_flash_kda_cp_context", "create_flash_kda_cp_session", "flash_kda_cp", "flash_kda_cp_bwd",
+    "FlashKdaCpContext", "FlashKdaCpFwdResult", "FlashKdaCpSession",
+    "build_flash_kda_cp_context", "create_flash_kda_cp_session", "flash_kda_cp",
     "FALLBACKS",
     "install_torch_npu_ops_compat",
     "BACKENDS",

@@ -57,8 +57,6 @@ INTERNAL_OP_ABI_OWNERS = {
     "chunk_kda_fwd_fused": "chunk_kda_fwd",
     "kda_gate_bwd_post": "chunk_kda_bwd",
     "kda_gate_bwd_post_varlen": "chunk_kda_bwd",
-    "kcp_shmem_named_fwd": "flash_kda_cp_fwd",
-    "kcp_shmem_reverse_state": "flash_kda_cp_bwd",
 }
 
 
@@ -298,7 +296,6 @@ def optional_shmem_header(symbol: str, soc: str, shmem_root: str) -> bool:
     platforms = set(re.split(r"[,;]", soc.lower())) - {""}
     supported = {
         "aclnnFlashKdaCpFwd": {"ascend910b", "ascend910_93", "ascend950"},
-        "aclnnFlashKdaCpBwd": {"ascend950"},
     }.get(symbol)
     return supported is not None and (
         not shmem_root or bool(platforms and not platforms.intersection(supported))

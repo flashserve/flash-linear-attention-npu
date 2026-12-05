@@ -31,7 +31,7 @@ def stage_kcp_libraries(repo_root: Path, package_dir: Path) -> None:
     tier = get_tier()
     if tier not in {"a2", "a3", "a5"}:
         return
-    source = repo_root / "fla" / "ops" / "ascendc" / "cp" / "chunk_kda_cp_fwd"
+    source = repo_root / "torch_custom" / "fla_npu" / "csrc" / "kcp_shmem"
     scope = os.getenv("FLA_NPU_OPS")
     all_ops = is_build_all(scope)
     ops = set(parse_ops_filter(scope))
@@ -39,8 +39,8 @@ def stage_kcp_libraries(repo_root: Path, package_dir: Path) -> None:
     if not shmem_root:
         return
     option = f"-DSHMEM_ROOT={Path(shmem_root).resolve(strict=True)}"
-    if all_ops or "kcp_shmem_named_fwd" in ops:
-        _stage_kcp_library(source / "shmem" / "forward_host", package_dir, "kcp_shmem_forward_host", option)
+    if all_ops or "flash_kda_cp_fwd" in ops:
+        _stage_kcp_library(source, package_dir, "kcp_shmem_forward_host", option)
 
 
 def validate_build_options() -> None:

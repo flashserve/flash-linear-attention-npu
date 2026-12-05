@@ -12,8 +12,10 @@ FLA_NPU_KCP_EXCHANGE_MODE=ptp_scan_em \
   torchrun --standalone --nproc-per-node=2 examples/cp/check_kcp_shmem_batches.py 0 1 \
     --heads 5 --gather-layout NTD
 
-torchrun --standalone --nproc-per-node=2 examples/cp/check_kcp_reverse32_distributed.py \
-  --devices 0 1 --heads 3 --tokens 65 --recompute
+FLA_NPU_KCP_EXCHANGE_MODE=all_gather_em \
+  torchrun --standalone --nproc-per-node=2 examples/cp/check_kcp_shmem_batches.py 0 1 \
+    --heads 5 --gather-layout BSND --check-h0 --check-training-caches
 ```
 
-把最后一项切成 `--full-cache` 验证另一档缓存策略。反向用例需要安装支持 A5 配对反向的 wheel。
+最后一条在 A5 上核对两个前向缓存档位。CPU 参考可以验证这些缓存
+重建的状态和梯度。

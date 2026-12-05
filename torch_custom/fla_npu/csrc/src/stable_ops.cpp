@@ -44,7 +44,7 @@
 #include "stable_fast_gelu_custom_backward.cpp"
 #include "stable_kda_gate_cumsum.cpp"
 #include "stable_merge_fwd_bwd_kernel.cpp"
-#include "stable_chunk_kda_cp_shmem.cpp"
+#include "stable_flash_kda_cp_fwd.cpp"
 #include "stable_pre_process_fwd_kernel_merged.cpp"
 #include "stable_prepare_wy_repr_bwd.cpp"
 #include "stable_prepare_wy_repr_bwd_da.cpp"
@@ -97,20 +97,7 @@ int64_t fla_npu_stable_last_launch_stream() {
 // therefore kept here, and in the same order (tools/stable_coverage.py pairs
 // them by position).
 static void register_schemas(StableLibrary& m) {
-  m.def("_kcp_bwd(Tensor aqk, Tensor? qg, Tensor? kg, Tensor? w, "
-        "Tensor d_output, Tensor akk, Tensor? gk, Tensor beta_eff, Tensor local_cu_seqlens, "
-        "int handle, int stream, int pre, int post, bool exchange, float scale, float lower_bound, "
-        "Tensor? v=None, Tensor? gate=None, Tensor? beta=None, Tensor? q_hat=None, Tensor? k_hat=None, "
-        "Tensor? q_rstd=None, Tensor? k_rstd=None, Tensor? alpha=None, Tensor? bias=None, "
-        "Tensor? h=None, Tensor? v_new=None, Tensor? h0=None) -> (Tensor d_value, Tensor d_query, "
-        "Tensor d_key, Tensor d_gate, Tensor d_beta, Tensor d_alpha, Tensor? d_bias)");
-  m.def("_kcp_fwd(int session_id, int stream, Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, "
-        "Tensor a_log, Tensor? bias, Tensor local_cu_seqlens, Tensor pre_by_part, Tensor post_by_part, "
-        "int partition_layout, int front_num_seqs, int exchange_mode, int layout, float scale, float lower_bound, "
-        "bool output_final_state, bool save_training, bool disable_recompute, int saved_chunks) "
-        "-> (Tensor out, Tensor? final_state, Tensor? H0, Tensor? aqk, Tensor? akk, "
-        "Tensor? gk, Tensor? w, Tensor? qg, Tensor? kg, Tensor? v_new, Tensor? h, "
-        "Tensor? q_hat, Tensor? k_hat, Tensor? q_rstd, Tensor? k_rstd, Tensor? beta_eff)");
+  m.def(kSchema_flash_kda_cp_fwd);
   m.def(kSchemaRecurrentGdr);
   m.def(kSchemaRecurrentKda);
   m.def(kSchema_npu_fast_gelu_custom);
@@ -155,7 +142,6 @@ static void register_schemas(StableLibrary& m) {
 }
 
 static void register_implementations(StableLibrary& m) {
-  m.impl("_kcp_bwd", &fla_npu_stable::stable::boxed_adapter<run_kcp_bwd>);
   m.impl("_kcp_fwd", &fla_npu_stable::stable::boxed_adapter<run_kcp_fwd>);
   m.impl("npu_recurrent_gated_delta_rule",
          &fla_npu_stable::stable::boxed_adapter<run_recurrent_gated_delta_rule>);

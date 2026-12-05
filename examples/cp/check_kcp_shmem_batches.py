@@ -158,7 +158,7 @@ def run(args):
         raise ValueError("Pass one device per rank and use at least two ranks")
     device = torch.device("npu", args.devices[rank])
     torch.npu.set_device(device)
-    oracle = runpy.run_path(str(Path(__file__).resolve().parents[2] / "tests/atk/chunk_kda_cp_fwd/reference.py"))
+    oracle = runpy.run_path(str(Path(__file__).resolve().parents[2] / "tests/atk/flash_kda_cp_fwd/reference.py"))
     reference = oracle["packed_shard_reference"]
     context = create_flash_kda_cp_session(cp_group=dist.group.WORLD, num_heads=args.heads + 1)
     try:

@@ -18,18 +18,26 @@ def load(name, relative):
     return module
 
 
-ref = load("kcp_reference", "tests/atk/chunk_kda_cp_fwd/reference.py")
+ref = load("kcp_reference", "tests/atk/flash_kda_cp_fwd/reference.py")
 test_package = ModuleType("_kcp_contract")
 test_package.__path__ = []
 sys.modules[test_package.__name__] = test_package
-flash = load("_kcp_contract._flash_kda_cp", "torch_custom/fla_npu/fla_npu/ops/ascendc/_flash_kda_cp.py")
-metadata = load("_kcp_contract._kcp_cp_metadata", "torch_custom/fla_npu/fla_npu/ops/ascendc/_kcp_cp_metadata.py")
+package = ModuleType("_kcp_contract.cp")
+package.__path__ = []
+sys.modules[package.__name__] = package
+ops = ModuleType("_kcp_contract.ops")
+ops.__path__ = []
+sys.modules[ops.__name__] = ops
+ascendc = ModuleType("_kcp_contract.ops.ascendc")
+sys.modules[ascendc.__name__] = ascendc
+_CP = "torch_custom/fla_npu/fla_npu/cp"
+shmem = load("_kcp_contract.cp.session", f"{_CP}/session.py")
+metadata = load("_kcp_contract.cp.context", f"{_CP}/context.py")
+flash = load("_kcp_contract.cp.kda", f"{_CP}/kda.py")
 
 
 class KcpContractTests(unittest.TestCase):
     def test_shmem_bootstrap_keeps_local_error_when_status_exchange_times_out(self):
-        with patch.dict(sys.modules, {test_package.__name__ + "._stable": SimpleNamespace()}):
-            shmem = load("_kcp_contract._kcp_shmem", "torch_custom/fla_npu/fla_npu/ops/ascendc/_kcp_shmem.py")
         exchange_error = RuntimeError("control group timed out")
 
         def initialize():
@@ -56,33 +64,32 @@ class KcpContractTests(unittest.TestCase):
                 return {"_kcp_fwd": "out"}.get(name, 0)
             return call
 
-        with patch.dict(sys.modules, {
-            test_package.__name__ + "._stable": SimpleNamespace(
-                _op=op, _barrier_stream_fn=lambda: lambda index: calls.append(("flush", (index,))),
-            ),
-        }):
-            shmem = load("_kcp_contract._kcp_shmem", "torch_custom/fla_npu/fla_npu/ops/ascendc/_kcp_shmem.py")
-            native = load("_kcp_contract._kcp_shmem_host",
-                          "torch_custom/fla_npu/fla_npu/ops/ascendc/_kcp_shmem_host.py")
+        import torch.distributed as dist
+
+        stable = SimpleNamespace(
+            _op=op, _barrier_stream_fn=lambda: lambda index: calls.append(("flush", (index,))),
+        )
         host = SimpleNamespace(
             preflight=op("preflight"), uid=lambda: (calls.append(("uid", ())) or uid),
+            supports_training_caches=lambda: True,
             create=lambda *args: (calls.append(("create", args)) or 11),
             seal=op("seal"), drain=op("drain"), destroy=op("destroy"),
         )
         npu = SimpleNamespace(device=lambda _: nullcontext(), current_stream=lambda _: stream)
         with (patch.object(torch, "npu", npu, create=True),
-              patch.dict(sys.modules, {native.__name__: native}),
-              patch.object(native, "host_library", return_value=host),
+              patch.object(ascendc, "_stable", stable, create=True),
+              patch.object(shmem, "host_library", return_value=host),
               patch.object(shmem, "_collective", side_effect=lambda _, devices, phase, run: run()),
               patch.object(shmem, "_reports", return_value=[0, 0]),
-              patch.object(shmem.dist, "get_global_rank", return_value=6) as global_rank,
-              patch.object(shmem.dist, "broadcast_object_list") as broadcast):
+              patch.object(dist, "get_global_rank", return_value=6) as global_rank,
+              patch.object(dist, "broadcast_object_list") as broadcast):
             state = shmem.open_shmem_session(
                 device, 1, group, ("host:1", "host:3"), heads=32, transport=1,
-                rank_to_pe=(1, 0), exchange_mode=1, reserve_reverse=False,
+                rank_to_pe=(1, 0), exchange_mode=1,
             )
             global_rank.assert_called_once_with(group, 1)
             broadcast.assert_called_once_with([uid], src=6, group=group)
+            self.assertTrue(state.supports_training_caches)
             batch = SimpleNamespace(
                 local_cu_seqlens=SimpleNamespace(record_stream=lambda _: None),
                 pre_num_ranks_by_part=(1,), post_num_ranks_by_part=(0,),
@@ -178,10 +185,10 @@ class KcpContractTests(unittest.TestCase):
         state = SimpleNamespace(handle=1, device=torch.device("cpu"), stream=stream, group=group,
                                 gather=True, exchange_mode=2)
         npu = SimpleNamespace(current_stream=lambda _: stream)
-        session = flash.FlashKdaCpSession(state, 0, 4, 8)
-        with (patch.object(torch, "npu", npu, create=True), patch.object(flash, "_agree")):
-            scan = flash.build_flash_kda_cp_context([0, 8, 32], session=session)
-            local = flash.build_flash_kda_cp_context([0, 8, 16, 24, 32], session=session)
+        session = shmem.FlashKdaCpSession(state, 0, 4, 8)
+        with (patch.object(torch, "npu", npu, create=True), patch.object(shmem, "_agree")):
+            scan = metadata.build_flash_kda_cp_context([0, 8, 32], session=session)
+            local = metadata.build_flash_kda_cp_context([0, 8, 16, 24, 32], session=session)
         self.assertEqual((scan.exchange_mode, local.exchange_mode), (2, 0))
         self.assertEqual((scan.batch_id, local.batch_id), (1, 2))
         self.assertEqual(scan.local_cu_seqlens.tolist(), [0, 8])
@@ -199,18 +206,18 @@ class KcpContractTests(unittest.TestCase):
         with (patch.object(dist, "get_world_size", return_value=2),
               patch.object(dist, "all_gather_object", side_effect=gather),
               self.assertRaisesRegex(NotImplementedError, "rank 1: zigzag is reserved")):
-            flash._agree(object(), (0, 8))
+            shmem._agree(object(), (0, 8))
 
     def test_context_cpu_mirror_validates_device_descriptor_without_readback(self):
         import torch
 
         # A meta tensor has a descriptor but cannot be copied to CPU.
         boundaries = torch.empty(3, device="meta", dtype=torch.int32)
-        self.assertEqual(flash._context_cpu_boundaries(boundaries, [0, 8, 32]), (0, 8, 32))
+        self.assertEqual(metadata._context_cpu_boundaries(boundaries, [0, 8, 32]), (0, 8, 32))
         with self.assertRaisesRegex(ValueError, "same length"):
-            flash._context_cpu_boundaries(boundaries, [0, 32])
+            metadata._context_cpu_boundaries(boundaries, [0, 32])
         with self.assertRaisesRegex(ValueError, "INT32 or INT64"):
-            flash._context_cpu_boundaries(boundaries.float(), [0, 8, 32])
+            metadata._context_cpu_boundaries(boundaries.float(), [0, 8, 32])
 
     def test_context_rejects_mismatched_cpu_mirror_collectively(self):
         import torch
@@ -218,7 +225,7 @@ class KcpContractTests(unittest.TestCase):
 
         stream = object()
         state = SimpleNamespace(handle=1, gather=True, group=object(), stream=stream, device=torch.device("cpu"))
-        session = flash.FlashKdaCpSession(state, 0, 2, 8)
+        session = shmem.FlashKdaCpSession(state, 0, 2, 8)
 
         def exchange(reports, value, *, group):
             self.assertIs(group, state.group)
@@ -229,10 +236,10 @@ class KcpContractTests(unittest.TestCase):
               patch.object(dist, "all_gather_object", side_effect=exchange) as gather):
             primary = torch.tensor([0, 8, 32], dtype=torch.int64)
             with self.assertRaisesRegex(ValueError, "rank 0: cu_seqlens_cpu must match CPU cu_seqlens"):
-                flash.build_flash_kda_cp_context(primary, session=session, cu_seqlens_cpu=[0, 12, 32])
+                metadata.build_flash_kda_cp_context(primary, session=session, cu_seqlens_cpu=[0, 12, 32])
             self.assertEqual(session._batch_id, 0)
             state.exchange_mode = 1
-            batch = flash.build_flash_kda_cp_context(primary, session=session, cu_seqlens_cpu=[0, 8, 32])
+            batch = metadata.build_flash_kda_cp_context(primary, session=session, cu_seqlens_cpu=[0, 8, 32])
             self.assertEqual((batch.batch_id, batch.cu_seqlens), (1, (0, 8, 16)))
             self.assertEqual(gather.call_count, 2)
 
@@ -253,7 +260,7 @@ class KcpContractTests(unittest.TestCase):
         post = torch.tensor([1], dtype=torch.int64)
         output = object()
         state = SimpleNamespace(handle=1, device=torch.device("cpu"), stream=stream, group=object(),
-                                gather=True, exchange_mode=1)
+                                exchange_mode=1, supports_training_caches=True)
 
         def launch(q, k, v, gate, beta, alpha, bias, save_final, batch, *,
                    scale, lower_bound, layout, save_training, disable_recompute):
@@ -279,15 +286,14 @@ class KcpContractTests(unittest.TestCase):
             return inputs[:-2], inputs[-2]
 
         state.forward = launch
-        session = flash.FlashKdaCpSession(state, 0, 2, 8)
-        context = flash.FlashKdaCpContext(
+        session = shmem.FlashKdaCpSession(state, 0, 2, 8)
+        context = metadata.FlashKdaCpContext(
             session, SimpleNamespace(num_tokens=5), local_cu_seqlens=offsets, pre_num_ranks_by_part=pre,
             post_num_ranks_by_part=post, exchange_mode=1, batch_id=4,
         )
         features = torch.zeros(1, 5, 3, 128)
         beta = torch.zeros(1, 5, 3)
-        npu = SimpleNamespace(device=lambda _: nullcontext(), current_stream=lambda _: stream,
-                              get_device_name=lambda _: "Ascend950PR")
+        npu = SimpleNamespace(device=lambda _: nullcontext(), current_stream=lambda _: stream)
         with (patch.object(torch, "npu", npu, create=True),
               patch.object(flash, "_prepare_inputs", side_effect=prepare),
               patch.object(flash, "_agree_forward") as agree,
@@ -351,72 +357,6 @@ class KcpContractTests(unittest.TestCase):
         for keyword in ("plan", "context"):
             with self.assertRaisesRegex(TypeError, f"unexpected keyword argument '{keyword}'"):
                 flash.flash_kda_cp(None, None, None, None, None, cp_context=None, **{keyword: None})
-
-    def test_public_backward_enforces_the_pairing_and_restores_output_layout(self):
-        import torch
-
-        bf16, fp32 = torch.bfloat16, torch.float32
-        stream = object()
-        state = SimpleNamespace(handle=1, device=torch.device("cpu"), stream=stream,
-                                group=object(), reserve_reverse=True, exchange_mode=1)
-        session = flash.FlashKdaCpSession(state, 0, 2, 8)
-        batch = flash.FlashKdaCpContext(
-            session, SimpleNamespace(num_tokens=33, num_chunks=2), local_cu_seqlens=None,
-            pre_num_ranks_by_part=None, post_num_ranks_by_part=None, exchange_mode=1, batch_id=4,
-        )
-        raw = torch.zeros((1, 33, 3, 128), dtype=bf16)
-        beta = torch.zeros((1, 33, 3), dtype=fp32)
-        panel = torch.zeros((1, 3, 33, 128), dtype=bf16)
-        scalars = torch.zeros((1, 3, 33), dtype=fp32)
-        mat = torch.zeros((1, 3, 33, 32), dtype=bf16)
-        base = dict(H0=torch.zeros((1, 3, 128, 128)), aqk=mat, akk=mat, q_hat=panel, k_hat=panel,
-                    q_rstd=scalars, k_rstd=scalars, beta_eff=scalars)
-        full = dict(gk=panel.float(), w=panel, qg=panel, kg=panel, v_new=panel,
-                    h=torch.zeros((2, 3, 128, 128), dtype=bf16))
-        alpha = torch.zeros(3)
-        npu = SimpleNamespace(device=lambda _: nullcontext(), current_stream=lambda _: stream)
-
-        def agree(group, signature, error):
-            self.assertIs(group, state.group)
-            if error is not None:
-                raise ValueError(error)
-            self.assertEqual(signature[:2], (4, 1))
-
-        def prepare(device, heads, tokens, *inputs, allow_strided_inputs):
-            self.assertEqual((heads, tokens), (3, 33))
-            return inputs[:-2], 0.071
-
-        def launch(context, tensors, *, full_inputs, scale, lower_bound):
-            self.assertIs(context, batch)
-            self.assertEqual((scale, lower_bound), (0.071, -5.0))
-            self.assertIs(full_inputs[-1], base["H0"])
-            self.assertEqual(full_inputs[0].shape, panel.shape)
-            self.assertEqual(tensors[4].shape, raw.shape)
-            self.assertEqual(tensors[4].count_nonzero().item(), 0)
-            for index, key in ((1, "qg"), (2, "kg"), (3, "w"), (6, "gk")):
-                self.assertIs(tensors[index], full[key] if full_inputs[-3] is not None else None)
-            return panel, panel, panel, panel, scalars, alpha, None
-
-        state._launch_reverse = launch
-        with (patch.object(torch, "npu", npu, create=True),
-              patch.object(flash, "_prepare_inputs", side_effect=prepare),
-              patch.object(flash, "_agree", side_effect=agree),
-              patch.object(state, "_launch_reverse", wraps=launch) as dispatch):
-            for save, caches in ((False, {}), (True, full)):
-                result = flash.flash_kda_cp_bwd(
-                    raw, raw, raw, raw, beta, None, cp_context=batch, A_log=alpha,
-                    disable_recompute=save, **base, **caches,
-                )
-                self.assertEqual(result.dq.shape, raw.shape)
-                self.assertEqual(result.dbeta.shape, beta.shape)
-                self.assertIsNone(result.ddt_bias)
-            with self.assertRaisesRegex(ValueError, "six recompute cache slots to be empty"):
-                flash.flash_kda_cp_bwd(raw, raw, raw, raw, beta, None, cp_context=batch, A_log=alpha,
-                                        disable_recompute=False, **base, **full)
-            with self.assertRaisesRegex(ValueError, "must match the paired forward and recompute policy"):
-                flash.flash_kda_cp_bwd(raw, raw, raw, raw, beta, None, cp_context=batch, A_log=alpha,
-                                        disable_recompute=True, **base)
-            self.assertEqual(dispatch.call_count, 2)
 
     def test_packed_oracle_keeps_one_state_per_local_segment(self):
         import torch

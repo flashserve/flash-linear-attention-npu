@@ -23,8 +23,8 @@ class StableBuildPolicyTest(unittest.TestCase):
     def test_named_kcp_wheel_stages_forward_host_on_all_supported_tiers(self):
         with tempfile.TemporaryDirectory() as staging:
             root = Path(staging)
-            env = {"FLA_NPU_OPS": "kcp_shmem_named_fwd", "SHMEM_ROOT": staging}
-            source = ROOT / "fla/ops/ascendc/cp/chunk_kda_cp_fwd/shmem/forward_host"
+            env = {"FLA_NPU_OPS": "flash_kda_cp_fwd", "SHMEM_ROOT": staging}
+            source = ROOT / "torch_custom/fla_npu/csrc/kcp_shmem"
             for tier in ("a2", "a3", "a5"):
                 with self.subTest(tier=tier), mock.patch.dict(os.environ, env, clear=True), \
                         mock.patch.object(policy, "get_tier", return_value=tier), \
