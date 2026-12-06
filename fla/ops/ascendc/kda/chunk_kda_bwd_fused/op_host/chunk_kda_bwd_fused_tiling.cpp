@@ -25,8 +25,6 @@ constexpr size_t ATTR_LAYOUT = 0;
 constexpr size_t ATTR_SCALE = 1;
 constexpr size_t ATTR_CHUNK_SIZE = 2;
 constexpr size_t ATTR_LOWER_BOUND = 3;
-constexpr size_t ATTR_USE_BETA_SIGMOID = 4;
-constexpr size_t ATTR_USE_L2_NORM = 5;
 
 uint64_t Fp32Bits(float value)
 {
@@ -47,8 +45,6 @@ ge::graphStatus Tiling4ChunkKdaBwdFused(gert::TilingContext *context)
     const char *layout = attrs->GetAttrPointer<char>(ATTR_LAYOUT);
     const int64_t chunkSize = *attrs->GetAttrPointer<int64_t>(ATTR_CHUNK_SIZE);
     const float lowerBound = *attrs->GetAttrPointer<float>(ATTR_LOWER_BOUND);
-    const bool useBetaSigmoid = *attrs->GetAttrPointer<int64_t>(ATTR_USE_BETA_SIGMOID) != 0;
-    const bool useL2Norm = *attrs->GetAttrPointer<int64_t>(ATTR_USE_L2_NORM) != 0;
     const float scale = static_cast<float>(*attrs->GetAttrPointer<double>(ATTR_SCALE));
     if (layout == nullptr || std::strcmp(layout, "BNSD") != 0 || chunkSize != 32 ||
         !std::isfinite(lowerBound) || lowerBound < -5.0f || lowerBound >= 0.0f) {
@@ -136,8 +132,6 @@ ge::graphStatus Tiling4ChunkKdaBwdFused(gert::TilingContext *context)
     tiling.set_headNum(headNum);
     tiling.set_scale(Fp32Bits(scale));
     tiling.set_lowerBound(Fp32Bits(lowerBound));
-    tiling.set_useBetaSigmoid(useBetaSigmoid ? 1 : 0);
-    tiling.set_useL2Norm(useL2Norm ? 1 : 0);
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(),
                         context->GetRawTilingData()->GetCapacity());
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());

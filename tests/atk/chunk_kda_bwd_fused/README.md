@@ -127,16 +127,19 @@ with_bias=False、with_l2=False
 
 ### 3.2 L2Norm 与普通 beta sigmoid（2026-12-06）
 
-新增测试入口：
+当前 chunk32 fused 与前向大融合对齐，**必须同时提供 q/k rstd 和 beta_eff**。无 L2、无 sigmoid、L2-only 和 sigmoid-only 调用在 Python/ACLNN 直接拒绝；chunk64 三阶段行为不变。
+
+测试入口：
 
 ```bash
 python3 tests/atk/chunk_kda_bwd_fused/test_chunk32_fused.py --device 0
 python3 tests/atk/chunk_kda_bwd_fused/test_l2_beta_accuracy.py --device 0
+python3 tests/atk/chunk_kda_bwd_fused/test_l2_beta_accuracy.py --device 0 --long
 ```
 
-`test_l2_beta_accuracy.py` 复用本文件的 executor 和公开 BF16 cache，不另建 golden。覆盖 H1/T64、H4/T256 的 L2-only、beta-sigmoid-only 和组合模式，scale 均取非默认值 `0.173`。六个 case 的全部输出均满足 ATK `max_re_ratio<=5`、`avg_re_ratio<=1.5`、`rmse_ratio<=1.5`；少量输出出现 warning 但未超过阈值。`--long` 的 combined H4/T8192 也已通过全部输出检查。公开 V2 smoke 另覆盖默认、L2-only、beta-only、组合和 chunk64 回归。最终模板分派版本再次执行默认 GM-off 19-case：执行成功 19/19、精度通过 18/19，唯一仍为 case13 dA `1.9134400128441553 > 1.5`。
+`test_l2_beta_accuracy.py` 复用本文件的 executor 和公开 BF16 cache，不另建 golden。当前正式精度集合为 combined H1/T64、combined H4/T256，scale 均取非默认值 `0.173`；`--long` 覆盖 combined H4/T8192。全部输出均满足 ATK `max_re_ratio<=5`、`avg_re_ratio<=1.5`、`rmse_ratio<=1.5`。公开 V2 smoke 另检查不支持组合的拒绝行为和 chunk64 回归。
 
-实现上，q/k L2Norm 只修改最终 dq/dk，继续使用 FP32 `dq_hat/dk_hat` 和 rstd；普通 beta sigmoid 只对 db 乘 `beta_eff*(1-beta_eff)`，其余路径继续使用有效 `beta_eff`。两种模式不新增调度 op、物理地址、同步边或 GM workspace。
+实现上，q/k L2Norm 只修改最终 dq/dk，继续使用 FP32 `dq_hat/dk_hat` 和 rstd；普通 beta sigmoid 只对 db 乘 `beta_eff*(1-beta_eff)`，其余路径继续使用有效 `beta_eff`。两种计算均无运行时开关，不新增调度 op、物理地址、同步边或 GM workspace。
 
 ## 4. 旧 BF16-cache golden 下实测结果
 

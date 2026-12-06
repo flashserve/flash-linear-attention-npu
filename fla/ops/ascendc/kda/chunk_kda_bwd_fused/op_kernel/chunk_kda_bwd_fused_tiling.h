@@ -9,6 +9,4 @@ struct ChunkKdaBwdFusedTilingData {
     uint64_t headNum;
     uint64_t scale;
     uint64_t lowerBound;
-    uint64_t useBetaSigmoid;
-    uint64_t useL2Norm;
 };

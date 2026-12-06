@@ -21,7 +21,7 @@ ChunkKdaBwdFusedOutputs ChunkKdaBwdFused(
     const aclTensor *dq, const aclTensor *dk, const aclTensor *dv,
     const aclTensor *db, const aclTensor *dg,
     const aclTensor *dA, const aclTensor *dBias,
-    aclOpExecutor *executor, const char *layout, bool useBetaSigmoid, bool useL2Norm)
+    aclOpExecutor *executor, const char *layout)
 {
     L0_DFX(ChunkKdaBwdFused, q, k, v, beta, gk, aqk, akk, qg, kg,
            vNew, h, dO, rawG, aLog, dtBias, qRstd, kRstd, scale, chunkSize, lowerBound,
@@ -32,8 +32,7 @@ ChunkKdaBwdFusedOutputs ChunkKdaBwdFused(
         OP_INPUT(q, k, v, beta, gk, aqk, akk, qg, kg, vNew, h, dO,
                  rawG, aLog, dtBias, qRstd, kRstd),
         OP_OUTPUT(dq, dk, dv, db, dg, dA, dBias),
-        OP_ATTR(layout, scale, chunkSize, static_cast<float>(lowerBound),
-                static_cast<int64_t>(useBetaSigmoid), static_cast<int64_t>(useL2Norm)));
+        OP_ATTR(layout, scale, chunkSize, static_cast<float>(lowerBound)));
     if (ret != ACLNN_SUCCESS) {
         OP_LOGE(ACLNN_ERR_PARAM_INVALID,
                 "ADD_TO_LAUNCHER_LIST_AICORE ChunkKdaBwdFused failed.");

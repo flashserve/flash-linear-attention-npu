@@ -20,7 +20,7 @@ ChunkKdaBwdFusedOutputs ChunkKdaBwdFused(
     const aclTensor *dq, const aclTensor *dk, const aclTensor *dv,
     const aclTensor *db, const aclTensor *dg,
     const aclTensor *dA, const aclTensor *dBias,
-    aclOpExecutor *executor, const char *layout = "BNSD", bool useBetaSigmoid = false, bool useL2Norm = false);
+    aclOpExecutor *executor, const char *layout = "BNSD");
 
 } // namespace l0op
 

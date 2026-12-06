@@ -64,11 +64,7 @@ def main():
     with CASES_PATH.open() as file:
         base = json.loads(json.load(file)[0]["inputs"][3]["range_values"])
     cases = [
-        ("L2_H1_T64", 64, 1, True, False, 2026120601),
-        ("beta_H1_T64", 64, 1, False, True, 2026120602),
         ("combined_H1_T64", 64, 1, True, True, 2026120603),
-        ("L2_H4_T256", 256, 4, True, False, 2026120604),
-        ("beta_H4_T256", 256, 4, False, True, 2026120605),
         ("combined_H4_T256", 256, 4, True, True, 2026120606),
     ]
     if args.long:

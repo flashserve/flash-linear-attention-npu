@@ -453,12 +453,13 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
     if (chunkSize == 32) {
         const bool supportedFused = disableRecompute && !variable && !packed &&
             layout && std::strcmp(layout, "BNSD") == 0 && B == 1 && T % 64 == 0 &&
+            qRstdOptional && kRstdOptional && useBetaSigmoidInKernel && betaEffOptional &&
             rawGOptional && rawGOptional->GetDataType() == DataType::DT_BF16 &&
             beta->GetDataType() == DataType::DT_BF16;
         if (!supportedFused) {
             OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
                 OP_NAME, "chunk32", "unsupported",
-                "fused chunk32 requires saved-cache BNSD B=1, T%64=0 and BF16 raw_g/beta");
+                "fused chunk32 requires saved-cache BNSD B=1, T%64=0, q/k rstd, beta sigmoid and BF16 raw_g/beta");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
@@ -553,10 +554,9 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
         // store_gate uses GM atomic-add for dA/dBias. Unlike the standalone
         // runner's ZeroBuffer, ACL outputs are not implicitly zero initialized.
         // Cast materializes the zero tensors in workspace; ViewCopy cannot target it.
-        // The L0 inputs are required for metadata. In non-L2 mode gk is only a
-        // placeholder: useL2Norm=0 prevents either rstd pointer from being read.
-        const auto *qRstd = qRstdOptional ? qRstdOptional : gk;
-        const auto *kRstd = kRstdOptional ? kRstdOptional : gk;
+        // rstd is mandatory for the chunk32 fused route.
+        const auto *qRstd = qRstdOptional;
+        const auto *kRstd = kRstdOptional;
         const auto *dA = dAOutOptional ? dAOutOptional : zeroTensor(MakeShape({H}), static_cast<size_t>(H));
         const auto *dBias = dBiasOutOptional ? dBiasOutOptional :
             zeroTensor(MakeShape({H,128}), static_cast<size_t>(H * 128));
@@ -573,8 +573,7 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
             q, k, v, betaHead, gk, aqk, akk, qg, kg, vNew, hFused,
             dO, rawGOptional, aLog, dtBias, qRstd, kRstd,
             scale, chunkSize, lowerBound,
-            dqOut, dkOut, dvOut, dbOut, dgOut, dA, dBias, ex, layout,
-            useBetaSigmoidInKernel, qRstdOptional != nullptr);
+            dqOut, dkOut, dvOut, dbOut, dgOut, dA, dBias, ex, layout);
         for (const auto *value : fused) {
             if (!(value)) {
                 OP_LOGE_WITHOUT_REPORT(OP_NAME, "ChunkKdaBwdFused launch failed");

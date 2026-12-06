@@ -128,6 +128,11 @@ def _validate_kda_bwd_a5_options(args):
             (args.get("beta_eff") is not None or
              optional_bool(args["use_beta_sigmoid_in_kernel"], False))):
         raise ValueError("beta sigmoid backward is only supported by the chunk32 fused route")
+    if int(args["chunk_size"]) == 32 and (args["q_rstd"] is None or args["k_rstd"] is None):
+        raise ValueError("chunk32 fused backward requires q_rstd and k_rstd")
+    if int(args["chunk_size"]) == 32 and (
+            not optional_bool(args["use_beta_sigmoid_in_kernel"], False) or args.get("beta_eff") is None):
+        raise ValueError("chunk32 fused backward requires use_beta_sigmoid_in_kernel=True and beta_eff")
     if optional_bool(args["allow_neg_eigval"], False):
         raise ValueError("allow_neg_eigval is not supported by the current backward")
     if (args.get("beta_eff") is not None and

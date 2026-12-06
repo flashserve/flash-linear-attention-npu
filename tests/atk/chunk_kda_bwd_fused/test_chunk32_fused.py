@@ -73,28 +73,22 @@ def main():
     parser.add_argument("--device", type=int, default=0)
     args = parser.parse_args()
     torch.npu.set_device(args.device)
-    outputs = invoke(device_index=args.device)
+    outputs = invoke(with_rstd=True, beta_sigmoid=True, device_index=args.device)
     if len(outputs) != 8 or outputs[5] is not None:
         raise AssertionError("unexpected backward output contract")
     for index, value in enumerate(outputs):
         if value is not None and not torch.isfinite(value.float()).all().item():
             raise AssertionError(f"non-finite output slot {index}")
-    print("chunk32 fused public-V2 smoke passed")
+    print("chunk32 fused L2Norm + beta sigmoid public-V2 smoke passed")
 
-    expect_rejection("recompute", recompute=True, device_index=args.device)
-    expect_rejection("T not divisible by 64", tokens=96, device_index=args.device)
-    expect_rejection("BSND", layout="BSND", device_index=args.device)
-    expect_rejection("varlen", layout="TND", device_index=args.device)
-    expect_rejection("FP32 raw_g", raw_g_dtype=torch.float32, device_index=args.device)
-    for name, kwargs in (("L2Norm", {"with_rstd": True}),
-                         ("beta sigmoid", {"beta_sigmoid": True}),
-                         ("L2Norm + beta sigmoid", {"with_rstd": True, "beta_sigmoid": True})):
-        outputs = invoke(device_index=args.device, **kwargs)
-        if len(outputs) != 8 or any(
-                value is not None and not torch.isfinite(value.float()).all().item()
-                for value in outputs):
-            raise AssertionError(f"{name} produced invalid outputs")
-        print(f"chunk32 fused {name} public-V2 smoke passed")
+    expect_rejection("no L2Norm and no beta sigmoid", device_index=args.device)
+    expect_rejection("L2Norm only", with_rstd=True, device_index=args.device)
+    expect_rejection("beta sigmoid only", beta_sigmoid=True, device_index=args.device)
+    expect_rejection("recompute", recompute=True, with_rstd=True, beta_sigmoid=True, device_index=args.device)
+    expect_rejection("T not divisible by 64", tokens=96, with_rstd=True, beta_sigmoid=True, device_index=args.device)
+    expect_rejection("BSND", layout="BSND", with_rstd=True, beta_sigmoid=True, device_index=args.device)
+    expect_rejection("varlen", layout="TND", with_rstd=True, beta_sigmoid=True, device_index=args.device)
+    expect_rejection("FP32 raw_g", raw_g_dtype=torch.float32, with_rstd=True, beta_sigmoid=True, device_index=args.device)
 
     regression = invoke(chunk_size=64, device_index=args.device)
     if len(regression) != 8 or any(

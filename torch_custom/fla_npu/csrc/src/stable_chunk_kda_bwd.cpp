@@ -97,6 +97,12 @@ run_npu_chunk_kda_bwd(
   if (arch35 && allow_neg_eigval) {
     throw std::runtime_error("allow_neg_eigval is not supported by the current backward");
   }
+  if (arch35 && chunk_size == 32 && (!q_rstd.has_value() || !k_rstd.has_value())) {
+    throw std::runtime_error("chunk32 fused backward requires q_rstd and k_rstd");
+  }
+  if (arch35 && chunk_size == 32 && (!use_beta_sigmoid_in_kernel || !beta_eff.has_value())) {
+    throw std::runtime_error("chunk32 fused backward requires use_beta_sigmoid_in_kernel=true and beta_eff");
+  }
   if (disable_recompute && !gk.has_value()) {
     throw std::runtime_error("saved KDA backward requires gk");
   }
