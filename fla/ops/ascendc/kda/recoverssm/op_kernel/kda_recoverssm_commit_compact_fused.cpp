@@ -1,7 +1,11 @@
 #include "kernel_tiling/kernel_tiling.h"
 #include "kda_recoverssm_commit_compact_fused_tiling.h"
 #include "kda_recoverssm_commit_compact_fused_tiling_key.h"
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#include "arch35/kda_recoverssm_commit_compact_fused.h"
+#else
 #include "kda_recoverssm_commit_compact_fused.h"
+#endif
 
 using namespace AscendC;
 using namespace KdaRecoverssm;

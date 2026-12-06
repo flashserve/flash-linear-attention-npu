@@ -4,9 +4,6 @@
 
 #include "kernel_operator.h"
 #include "kda_recoverssm_commit_compact_fused_tiling.h"
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
-#include "arch35/kda_recoverssm_replay.h"
-#endif
 
 namespace KdaRecoverssm
 {
@@ -14,12 +11,7 @@ using namespace AscendC;
 
 template <uint32_t Mode> class CommitKernel
 {
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
-    static constexpr bool SplitRows = false;
-#else
-    static constexpr bool SplitRows = true;
-#endif
-    static constexpr uint32_t RowsPerHeadTile = SplitRows ? A2A3Rows : A5Rows;
+    static constexpr uint32_t RowsPerHeadTile = A2A3Rows;
     using State = std::conditional_t<(Mode & StateBf16Mask) != 0, bfloat16_t, float>;
     using Correction = std::conditional_t<(Mode & CorrectionBf16Mask) != 0, bfloat16_t, float>;
     using Kg = std::conditional_t<(Mode & KgBf16Mask) != 0, bfloat16_t, float>;
@@ -33,10 +25,7 @@ public:
                                 GM_ADDR boundaryLens)
     {
         data_ = tiling;
-        if constexpr (!SplitRows && Mode == 0) {
-            streamStates_ =
-                data_.cacheTokens <= A5TokenTile && data_.layers >= data_.groups && data_.workCount > data_.groups;
-        }
+
         initialStateBases_.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(initialState));
         correctionBases_.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(correctionBases));
         correctionBlockStrides_.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(correctionBlockStrides));
@@ -64,42 +53,29 @@ public:
         pipe_.InitBuffer(scratch_, ScratchBytes);
         pipe_.InitBuffer(conv_, ConvUbBytes);
         pipe_.InitBuffer(strideTile_, StrideTileBytes);
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
-        if constexpr (std::is_same_v<State, float>) {
-            A5Decay::InitTable(scratch_.Get<int32_t>()[A5Decay::TableOffset]);
-            Sync<HardEvent::S_V>();
-        }
-#endif
     }
 
     __aicore__ inline void Process()
     {
         const uint64_t block = GetBlockIdx();
-        const uint64_t group = SplitRows ? block / 2 : block;
-        const uint64_t lane = SplitRows ? block % 2 : 0;
+        const uint64_t group = block / 2;
+        const uint64_t lane = block % 2;
         bool stateSlot = false;
         bool primed = false;
         uint64_t work = group;
-        if constexpr (!SplitRows) {
-            work = FindNextWork(group);
-        }
+
         while (work < data_.workCount) {
             // With enough layers, spread each request over all groups.
-            const bool layerFirst = SplitRows && data_.layers >= data_.groups;
+            const bool layerFirst = data_.layers >= data_.groups;
             const uint64_t layer = layerFirst ? work % data_.layers : work / data_.requests;
             Request current;
-            if constexpr (SplitRows) {
-                const uint64_t request = layerFirst ? work / data_.layers : work % data_.requests;
-                if (!ReadRequest(request, current)) {
-                    work += data_.groups;
-                    stateSlot = !stateSlot;
-                    continue;
-                }
-                stateLayout_ = ReadStateLayout(layer);
-            } else {
-                current = nextRequest_;
-                stateLayout_ = nextLayout_;
+            const uint64_t request = layerFirst ? work / data_.layers : work % data_.requests;
+            if (!ReadRequest(request, current)) {
+                work += data_.groups;
+                stateSlot = !stateSlot;
+                continue;
             }
+            stateLayout_ = ReadStateLayout(layer);
             const auto source = current.source;
             const auto tokens = current.tokens;
             const auto destination = current.destination;
@@ -133,21 +109,14 @@ public:
                                stagedConv && head == 0, work, stateSlot);
                 }
             }
-            if constexpr (SplitRows) {
-                work += data_.groups;
-            } else {
-                primed = true;
-                work = nextWork_;
-            }
+            work += data_.groups;
             if (!stagedConv) {
                 Compact(layer, source, destination, boundary, tokens, boundaryStep, lane);
             }
             stateSlot = !stateSlot;
         }
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
         // Repeated FP32 vector instructions use 64 lanes and clear the high mask word.
         ResetMask();
-#endif
     }
 
 private:
@@ -292,11 +261,7 @@ private:
     {
         GlobalTensor<State> source;
         source.SetGlobalBuffer(reinterpret_cast<__gm__ State *>(address));
-        if constexpr (!SplitRows && Mode == 0) {
-            if (streamStates_) {
-                source.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
-            }
-        }
+
         TransferState<true>(source, destination.template ReinterpretCast<State>(), data_.rowsPerAiv, layout);
     }
 
@@ -317,46 +282,13 @@ private:
         return ValidRequest(item.source, item.tokens, item.destination, item.boundary, item.boundaryStep);
     }
 
-    __aicore__ inline uint64_t FindNextWork(uint64_t first)
-    {
-        for (uint64_t next = first; next < data_.workCount; next += data_.groups) {
-            const uint64_t layer = next / data_.requests;
-            uint64_t request = next % data_.requests;
-            if constexpr (Mode == 0) {
-                if (streamStates_) {
-                    // Rotate the requests in each layer so grid-stride workers share long replays.
-                    const uint64_t shift = layer % data_.requests;
-                    const uint64_t wrap = data_.requests - shift;
-                    request = request < wrap ? request + shift : request - wrap;
-                }
-            }
-            if (ReadRequest(request, nextRequest_)) {
-                nextLayout_ = ReadStateLayout(layer);
-                return next;
-            }
-        }
-        return data_.workCount;
-    }
-
-    __aicore__ inline void PrefetchNextState(uint64_t work, bool stateSlot)
-    {
-        nextWork_ = FindNextWork(work + data_.groups);
-        if (nextWork_ < data_.workCount) {
-            ReadState(nextLayout_.base + static_cast<uint64_t>(nextRequest_.source) * nextLayout_.block * sizeof(State),
-                      stateSlot ? state0_.Get<float>() : state1_.Get<float>(), nextLayout_);
-        }
-    }
-
     __aicore__ inline void FinishStateLoad(LocalTensor<float> destination)
     {
         Sync<HardEvent::MTE2_V>();
         if constexpr (std::is_same_v<State, bfloat16_t>) {
             const uint32_t elements = data_.rowsPerAiv * KeyDim;
             auto packed = destination.template ReinterpretCast<State>();
-            if constexpr (!SplitRows) {
-                ExpandBf16A5(destination, elements);
-                return;
-            }
+
             for (uint32_t end = elements; end > 0;) {
                 const uint32_t count = end < 256U ? end : 256U;
                 end -= count;
@@ -374,11 +306,7 @@ private:
         if constexpr (std::is_same_v<State, float>) {
             GlobalTensor<float> destination;
             destination.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(address));
-            if constexpr (!SplitRows && Mode == 0) {
-                if (streamStates_) {
-                    destination.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
-                }
-            }
+
             Sync<HardEvent::V_MTE3>();
             TransferState<false>(destination, source, data_.rowsPerAiv, stateLayout_);
             if constexpr (WaitForWrite) {
@@ -428,30 +356,10 @@ private:
         }
     }
 
-    __aicore__ inline void ExpandBf16A5(LocalTensor<float> destination, uint32_t count)
-    {
-        auto packed = destination.template ReinterpretCast<bfloat16_t>();
-        // Expand high addresses first. Each Cast reads and writes disjoint ranges.
-        while (count > 64) {
-            const uint32_t first = ((count + 63) / 64) * 32;
-            Cast(destination[first], packed[first], RoundMode::CAST_NONE, count - first);
-            PipeBarrier<PIPE_V>();
-            count = first;
-        }
-        auto low = scratch_.Get<bfloat16_t>();
-        DataCopy(low, packed, count);
-        PipeBarrier<PIPE_V>();
-        Cast(destination, low, RoundMode::CAST_NONE, count);
-        PipeBarrier<PIPE_V>();
-    }
-
     template <typename T> __aicore__ inline void DecodeFloat(LocalTensor<float> values, uint32_t count)
     {
         if constexpr (std::is_same_v<T, bfloat16_t>) {
-            if constexpr (!SplitRows) {
-                ExpandBf16A5(values, count);
-                return;
-            }
+
             auto packed = values.template ReinterpretCast<bfloat16_t>();
             for (uint32_t end = count; end > 0;) {
                 const uint32_t part = end < 32U ? end : 32U;
@@ -504,7 +412,7 @@ private:
                                             uint64_t work, bool &stateSlot, bool primed)
     {
         layer_ = layer;
-        const uint32_t firstSlot = SplitRows ? 0U : static_cast<uint32_t>(stateSlot);
+        const uint32_t firstSlot = 0U;
         LoadShortHead(item, 0, rowStart, firstSlot, !primed);
         for (uint64_t head = 0; head < data_.heads; ++head) {
             const uint32_t slot = firstSlot ^ (head & 1U);
@@ -519,13 +427,6 @@ private:
                     Sync<HardEvent::MTE3_MTE2>();
                 }
                 LoadShortHead(item, head + 1, rowStart, slot ^ 1U, true);
-            } else if constexpr (!SplitRows) {
-                // The next work item starts in the slot opposite this last head.
-                if (head != 0) {
-                    Sync<HardEvent::MTE3_MTE2>();
-                }
-                stateSlot = slot != 0;
-                PrefetchNextState(work, stateSlot);
             }
             if (stagedConv && head == 0) {
                 StageConvWindow<true>(layer, item.source, item.tokens - 1, rowStart);
@@ -563,11 +464,7 @@ private:
         LoadBatch(source, head, 0, firstBatch, 0, rowStart);
         Sync<HardEvent::MTE2_V>();
         DecodeBatch(0, firstBatch);
-        if constexpr (!SplitRows) {
-            if (head + 1 == data_.heads) {
-                PrefetchNextState(work, stateSlot);
-            }
-        }
+
         if (stagedConv) {
             StageConvWindow<true>(layer, source, tokens - 1, rowStart);
         }
@@ -592,7 +489,7 @@ private:
             for (uint32_t token = 0; token < count; ++token) {
                 ReplayToken(live, key[token * KeyDim], gate[token * KeyDim], correction[token * data_.rowsPerAiv]);
                 if (boundary >= 0 && start + token + 1 == static_cast<uint32_t>(boundaryStep)) {
-                    if constexpr (SplitRows && std::is_same_v<State, float>) {
+                    if constexpr (std::is_same_v<State, float>) {
                         // StoreState waits for MTE3 before the next token updates live.
                         StoreState(boundary, head, rowStart, live);
                     } else {
@@ -613,14 +510,6 @@ private:
     __aicore__ inline void ReplayToken(LocalTensor<float> live, LocalTensor<float> key, LocalTensor<float> gate,
                                        LocalTensor<float> correction)
     {
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
-        ReplayTokenA5<std::is_same_v<State, float>>(
-            reinterpret_cast<__ubuf__ float *>(live.GetPhyAddr()), reinterpret_cast<__ubuf__ float *>(key.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float *>(gate.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float *>(correction.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ int32_t *>(scratch_.Get<int32_t>()[A5Decay::TableOffset].GetPhyAddr()));
-        PipeBarrier<PIPE_V>();
-#else
         auto scratch = scratch_.Get<float>();
         auto decay = scratch;
         Exp(decay, gate, KeyDim);
@@ -638,12 +527,11 @@ private:
             MulAddDst(live[col], key[col], rowFactors, lanes, A2A3Rows, {1, 1, 0, rowBlocks, 0, 1});
         }
         PipeBarrier<PIPE_V>();
-#endif
     }
 
     __aicore__ inline uint32_t ChannelsPerAiv() const
     {
-        return SplitRows ? (data_.channels + 1) / 2 : data_.channels;
+        return (data_.channels + 1) / 2;
     }
 
     // Keep one complete PCW window per owned channel in dedicated UB during replay.
@@ -695,12 +583,10 @@ private:
         }
         uint32_t channelBegin = 0;
         uint32_t channelEnd = data_.channels;
-        if constexpr (SplitRows) {
-            const uint32_t perAiv = (data_.channels + 1) / 2;
-            channelBegin = static_cast<uint32_t>(lane) * perAiv;
-            const uint32_t channelLimit = channelBegin + perAiv;
-            channelEnd = data_.channels < channelLimit ? data_.channels : channelLimit;
-        }
+        const uint32_t perAiv = (data_.channels + 1) / 2;
+        channelBegin = static_cast<uint32_t>(lane) * perAiv;
+        const uint32_t channelLimit = channelBegin + perAiv;
+        channelEnd = data_.channels < channelLimit ? data_.channels : channelLimit;
         if (channelBegin >= channelEnd) {
             return;
         }
@@ -807,10 +693,7 @@ private:
         }
     }
 
-    Request nextRequest_;
-    bool streamStates_ = false;
-    uint64_t nextWork_;
-    StateLayout nextLayout_{}, stateLayout_{};
+    StateLayout stateLayout_{};
     CommitTiling data_{};
     uint64_t layer_{};
     uint64_t correctionBlockBase_{};
