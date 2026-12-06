@@ -7,6 +7,15 @@
 
 namespace KdaRecoverssm
 {
+enum InputIndex : size_t {
+    StateRefInput = 7,
+    CorrectionRefInput,
+    ConvRefInput,
+    KeyInput,
+    GateInput,
+    StateIndicesInput
+};
+
 constexpr bool ValidConvExtent(int64_t value)
 {
     return value > 0 && value <= std::numeric_limits<int32_t>::max();

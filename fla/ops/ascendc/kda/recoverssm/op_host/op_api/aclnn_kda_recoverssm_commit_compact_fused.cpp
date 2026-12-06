@@ -1,3 +1,4 @@
+#include "../../op_kernel/kda_recoverssm_commit_compact_fused_tiling.h"
 #include "../kda_layer_tables.h"
 #include <string>
 #include <initializer_list>
@@ -96,16 +97,21 @@ namespace
 // device, dtype, shape and writable gradient flag. Its first index identifies the argument in diagnostics.
 constexpr int64_t FirstGradRole = sizeof(TensorNames) / sizeof(TensorNames[0]);
 constexpr size_t HeaderFields = 3;
+constexpr size_t DescLayer = 1;
+constexpr size_t DescDevice = 2;
+constexpr size_t DescDtype = 3;
+constexpr size_t DescRank = 4;
+constexpr size_t DescDims = 5;
 constexpr size_t DescFields = 10; // role, first index, device, ACL dtype, rank, dims[5]
 
 std::string DescriptorShape(const aclIntArray &data, size_t pos)
 {
     std::string value = "[";
-    for (int64_t i = 0; i < data[pos + 4] && i < 5; ++i) {
+    for (int64_t i = 0; i < data[pos + DescRank] && i < 5; ++i) {
         if (i) {
             value += ",";
         }
-        value += std::to_string(data[pos + 5 + i]);
+        value += std::to_string(data[pos + DescDims + i]);
     }
     return value + "]";
 }
@@ -145,7 +151,7 @@ aclnnStatus CheckLayerDescriptors(const aclIntArray *descriptors, int64_t layers
         }
     }
     size_t first[10]{};
-    const int64_t device = data[HeaderFields + 2];
+    const int64_t device = data[HeaderFields + DescDevice];
     for (size_t pos = HeaderFields; pos < data.Size(); pos += DescFields) {
         const int64_t encodedRole = data[pos];
         // An extended record carries the observed storage format in the first dimension slot.
@@ -153,13 +159,13 @@ aclnnStatus CheckLayerDescriptors(const aclIntArray *descriptors, int64_t layers
         if (encodedRole >= FormatRoleBase && encodedRole < FormatRoleBase + FirstGradRole) {
             const auto arg = encodedRole - FormatRoleBase;
             const auto name =
-                std::string(TensorNames[arg]) + (arg < 3 ? "[" + std::to_string(data[pos + 1]) + "]" : "");
+                std::string(TensorNames[arg]) + (arg < 3 ? "[" + std::to_string(data[pos + DescLayer]) + "]" : "");
             return Invalid(name, "Expected a stride-addressable base format (NCHW/ND/NCDHW/NCL), got format " +
-                                     std::to_string(data[pos + 5]));
+                                     std::to_string(data[pos + DescDims]));
         }
         const bool writableGrad = encodedRole == FirstGradRole || encodedRole == FirstGradRole + 1;
         const int64_t role = writableGrad ? encodedRole - FirstGradRole : encodedRole;
-        const int64_t index = data[pos + 1], rank = data[pos + 4], dtype = data[pos + 3];
+        const int64_t index = data[pos + DescLayer], rank = data[pos + DescRank], dtype = data[pos + DescDtype];
         if (role < 0 || role >= 10 || index < 0 || index >= (role < 3 ? layers : 1)) {
             return Invalid("layerDescriptors",
                            "Invalid role/index " + std::to_string(role) + "/" + std::to_string(index));
@@ -168,9 +174,9 @@ aclnnStatus CheckLayerDescriptors(const aclIntArray *descriptors, int64_t layers
         if (rank < 0) {
             return Invalid(name, "Expected a tensor, got a non-tensor.");
         }
-        if (device < 0 || data[pos + 2] != device) {
+        if (device < 0 || data[pos + DescDevice] != device) {
             return Invalid(name, "Expected the same NPU device as initial_state[0] (" + std::to_string(device) +
-                                     "), got device " + std::to_string(data[pos + 2]) + " (-1 means CPU).");
+                                     "), got device " + std::to_string(data[pos + DescDevice]) + " (-1 means CPU).");
         }
         const bool request = role >= 5;
         if (request ? dtype != ACL_INT32 : (dtype != ACL_FLOAT && dtype != ACL_BF16)) {
@@ -204,7 +210,7 @@ aclnnStatus CheckLayerDescriptors(const aclIntArray *descriptors, int64_t layers
             const auto &shape = input->GetViewShape();
             bool matches = shape.GetDimNum() == static_cast<size_t>(rank);
             for (int64_t axis = 0; matches && axis < rank; ++axis) {
-                matches = shape.GetDim(axis) == data[pos + 5 + axis];
+                matches = shape.GetDim(axis) == data[pos + DescDims + axis];
             }
             if (!matches) {
                 return Invalid(name, "Expected actual tensor shape " + ShapeText(input) + ", got descriptor " +
@@ -212,11 +218,11 @@ aclnnStatus CheckLayerDescriptors(const aclIntArray *descriptors, int64_t layers
             }
         }
         const size_t ref = first[role];
-        if (dtype != data[ref + 3]) {
-            return Invalid(name, "Expected layer 0 dtype " + DtypeName(data[ref + 3]) + ", got " + DtypeName(dtype));
+        if (dtype != data[ref + DescDtype]) {
+            return Invalid(name, "Expected layer 0 dtype " + DtypeName(data[ref + DescDtype]) + ", got " + DtypeName(dtype));
         }
         for (int64_t axis = 0; axis < rank; ++axis) {
-            if (data[pos + 5 + axis] != data[ref + 5 + axis]) {
+            if (data[pos + DescDims + axis] != data[ref + DescDims + axis]) {
                 return Invalid(name, "Expected layer 0 shape " + DescriptorShape(data, ref) + ", got " +
                                          DescriptorShape(data, pos));
             }
@@ -347,11 +353,11 @@ extern "C" aclnnStatus aclnnKdaRecoverssmCommitCompactFusedGetWorkspaceSize(
         std::initializer_list<int64_t> dims;
     };
     const FloatInput inputs[] = {
-        {"initial_state", initialStateRef, {blocks, heads, 128, 128}},
-        {"correction", correctionRef, {blocks, heads, cacheTokens, 128}},
+        {"initial_state", initialStateRef, {blocks, heads, KdaRecoverssm::KeyDim, KdaRecoverssm::KeyDim}},
+        {"correction", correctionRef, {blocks, heads, cacheTokens, KdaRecoverssm::KeyDim}},
         {"conv_state", convStateRef, {blocks, convLayout ? history : channels, convLayout ? channels : history}},
-        {"k", k, {layers, blocks, keyHeads, cacheTokens, 128}},
-        {"g", g, {layers, blocks, keyHeads, cacheTokens, 128}}};
+        {"k", k, {layers, blocks, keyHeads, cacheTokens, KdaRecoverssm::KeyDim}},
+        {"g", g, {layers, blocks, keyHeads, cacheTokens, KdaRecoverssm::KeyDim}}};
     for (const auto &input : inputs) {
         const auto status = CheckTensor(input.name, input.tensor, input.dims, false);
         if (status != ACLNN_SUCCESS) {
@@ -383,7 +389,7 @@ extern "C" aclnnStatus aclnnKdaRecoverssmCommitCompactFusedGetWorkspaceSize(
     }
     if (cacheTokens > 0 &&
         (k->GetStorageAddr() == nullptr || k->GetStorageAddr() != g->GetStorageAddr() ||
-         g->GetViewOffset() < k->GetViewOffset() || g->GetViewOffset() - k->GetViewOffset() != 128)) {
+         g->GetViewOffset() < k->GetViewOffset() || g->GetViewOffset() - k->GetViewOffset() != KdaRecoverssm::KeyDim)) {
         const auto reason = std::string("Expected shared packed storage with g offset 128 elements after k; shared=") +
                             (k->GetStorageAddr() == g->GetStorageAddr() ? "true" : "false") +
                             ", k offset=" + std::to_string(k->GetViewOffset()) +

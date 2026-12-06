@@ -20,10 +20,10 @@ template <uint32_t Mode> class CommitKernel
     static constexpr bool SplitRows = true;
 #endif
     static constexpr uint32_t RowsPerHeadTile = SplitRows ? A2A3Rows : A5Rows;
-    using State = std::conditional_t<(Mode & 1) != 0, bfloat16_t, float>;
-    using Correction = std::conditional_t<(Mode & 2) != 0, bfloat16_t, float>;
-    using Kg = std::conditional_t<(Mode & 4) != 0, bfloat16_t, float>;
-    using Conv = std::conditional_t<(Mode & 8) != 0, bfloat16_t, float>;
+    using State = std::conditional_t<(Mode & StateBf16Mask) != 0, bfloat16_t, float>;
+    using Correction = std::conditional_t<(Mode & CorrectionBf16Mask) != 0, bfloat16_t, float>;
+    using Kg = std::conditional_t<(Mode & KgBf16Mask) != 0, bfloat16_t, float>;
+    using Conv = std::conditional_t<(Mode & ConvBf16Mask) != 0, bfloat16_t, float>;
 
 public:
     __aicore__ inline void Init(const CommitTiling &tiling, GM_ADDR initialState, GM_ADDR correctionBases,
@@ -117,7 +117,7 @@ public:
                 data_.correctionVStride = correctionBlockStrides_.GetValue(corr + 3 * pitch);
             }
             const uint32_t prefix = data_.history - data_.cacheTokens + 1;
-            const uint64_t slotBytes = (prefix * sizeof(Conv) + 31) / 32 * 32;
+            const uint64_t slotBytes = (prefix * sizeof(Conv) + CopyBlockBytes - 1) / CopyBlockBytes * CopyBlockBytes;
             const bool stagedConv = data_.convLayout == 0 && boundary < 0 &&
                                     slotBytes * ChannelsPerAiv() <= ConvUbBytes &&
                                     convTokenStrides_.GetValue(layer * data_.tablePitch[6]) == 1;
@@ -231,8 +231,8 @@ private:
         auto slots = strideTile_.Get<T>();
         auto raw = slots.template ReinterpretCast<Bits>();
         auto values = ub.template ReinterpretCast<Bits>();
-        constexpr uint32_t perTile = StrideTileBytes / 32;
-        constexpr uint32_t slot = 32 / sizeof(T);
+        constexpr uint32_t perTile = StrideTileBytes / CopyBlockBytes;
+        constexpr uint32_t slot = CopyBlockBytes / sizeof(T);
         for (uint32_t start = 0; start < count; start += perTile) {
             const uint32_t n = count - start < perTile ? count - start : perTile;
             const bool batched = stride > 0 && stride - 1 <= UINT32_MAX / sizeof(T);
@@ -388,9 +388,9 @@ private:
             GlobalTensor<State> destination;
             destination.SetGlobalBuffer(reinterpret_cast<__gm__ State *>(address));
             auto staging = scratch_.Get<uint8_t>().template ReinterpretCast<State>();
-            for (uint32_t offset = 0; offset < elements; offset += 8 * KeyDim) {
+            for (uint32_t offset = 0; offset < elements; offset += StateCastRows * KeyDim) {
                 const uint32_t remaining = elements - offset;
-                const uint32_t count = remaining < 8 * KeyDim ? remaining : 8 * KeyDim;
+                const uint32_t count = remaining < StateCastRows * KeyDim ? remaining : StateCastRows * KeyDim;
                 Cast(staging, source[offset], RoundMode::CAST_RINT, count);
                 PipeBarrier<PIPE_V>();
                 Sync<HardEvent::V_MTE3>();
@@ -493,8 +493,8 @@ private:
         corrections.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(correctionBlockBase_) +
                                     head * data_.correctionHeadStride + rowStart * data_.correctionVStride);
         const auto count = static_cast<uint16_t>(item.tokens);
-        const DataCopyParams kgCopy{count, KeyDim / 8, KeyDim / 8, 0};
-        const DataCopyParams corrCopy{count, RowsPerHeadTile / 8, (A5Rows - RowsPerHeadTile) / 8, 0};
+        const DataCopyParams kgCopy{count, KeyDim / FloatsPerCopyBlock, KeyDim / FloatsPerCopyBlock, 0};
+        const DataCopyParams corrCopy{count, RowsPerHeadTile / FloatsPerCopyBlock, (A5Rows - RowsPerHeadTile) / FloatsPerCopyBlock, 0};
         DataCopy(slot == 0 ? k0_.Get<float>() : k1_.Get<float>(), keys, kgCopy);
         DataCopy(slot == 0 ? g0_.Get<float>() : g1_.Get<float>(), gates, kgCopy);
         DataCopy(slot == 0 ? c0_.Get<float>() : c1_.Get<float>(), corrections, corrCopy);
@@ -624,7 +624,7 @@ private:
         auto scratch = scratch_.Get<float>();
         auto decay = scratch;
         Exp(decay, gate, KeyDim);
-        constexpr uint32_t floatsPerBlock = 8;
+        constexpr uint32_t floatsPerBlock = FloatsPerCopyBlock;
         constexpr uint32_t lanes = 64;
         constexpr uint8_t rowBlocks = KeyDim / floatsPerBlock;
         auto rowFactors = scratch[KeyDim];
@@ -652,7 +652,7 @@ private:
     {
         const uint32_t prefix = data_.history - data_.cacheTokens + 1;
         const uint32_t bytes = prefix * sizeof(Conv);
-        const uint32_t pitch = (bytes + 31) / 32 * 32 / sizeof(Conv);
+        const uint32_t pitch = (bytes + CopyBlockBytes - 1) / CopyBlockBytes * CopyBlockBytes / sizeof(Conv);
         const uint32_t perLane = ChannelsPerAiv();
         const uint32_t first = rowStart == 0 ? 0 : perLane;
         const uint32_t end = first == 0 ? perLane : data_.channels;
@@ -712,7 +712,7 @@ private:
         auto finalBase = layerBase + destination * blockStride;
         auto boundaryBase = boundary >= 0 ? layerBase + boundary * blockStride : nullptr;
         const uint32_t channelTile = 16;
-        const uint32_t tokenTile = 256 / sizeof(Conv);
+        const uint32_t tokenTile = ConvTileBytes / sizeof(Conv);
         for (uint32_t channel = channelBegin; channel < channelEnd; channel += channelTile) {
             const uint32_t channelRemaining = channelEnd - channel;
             const uint32_t channels = channelTile < channelRemaining ? channelTile : channelRemaining;
@@ -769,13 +769,13 @@ private:
     {
         auto temp = conv_.Get<Conv>();
         const uint32_t elemBytes = sizeof(Conv);
-        const uint32_t pitch = 256 / elemBytes;
+        const uint32_t pitch = ConvTileBytes / elemBytes;
         GlobalTensor<Conv> src, dst;
         // In PWC, channels at the same history position are contiguous.
         // Stage the entire tile before storing, including for in-place windows.
         if (channelStride == 1 && tokenStride != 1) {
             const uint32_t bytes = channels * elemBytes;
-            const uint32_t rowPitch = (bytes + 31) / 32 * 32 / elemBytes;
+            const uint32_t rowPitch = (bytes + CopyBlockBytes - 1) / CopyBlockBytes * CopyBlockBytes / elemBytes;
             const DataCopyParams params{1, static_cast<uint16_t>(bytes), 0, 0};
             src.SetGlobalBuffer(source + channelBegin + (sourceBegin + begin) * tokenStride);
             dst.SetGlobalBuffer(destination + channelBegin + begin * tokenStride);

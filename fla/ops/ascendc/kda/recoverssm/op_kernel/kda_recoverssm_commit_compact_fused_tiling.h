@@ -4,6 +4,14 @@
 
 namespace KdaRecoverssm
 {
+constexpr uint32_t StateBf16Mask = 1U << 0;
+constexpr uint32_t CorrectionBf16Mask = 1U << 1;
+constexpr uint32_t KgBf16Mask = 1U << 2;
+constexpr uint32_t ConvBf16Mask = 1U << 3;
+constexpr uint32_t CopyBlockBytes = 32;
+constexpr uint32_t FloatsPerCopyBlock = CopyBlockBytes / sizeof(float);
+constexpr uint32_t ConvTileBytes = 256;
+constexpr uint32_t StateCastRows = 8;
 constexpr uint32_t KeyDim = 128;
 constexpr uint32_t A2A3Rows = 64;
 constexpr uint32_t A5Rows = 128;

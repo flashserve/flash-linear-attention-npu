@@ -1,3 +1,4 @@
+#include "kda_layer_tables.h"
 #include "op_common/log/log.h"
 #include "register/op_impl_registry.h"
 
@@ -5,8 +6,8 @@ namespace ops
 {
 static ge::graphStatus InferShape(gert::InferShapeContext *context)
 {
-    const auto *state = context->GetInputShape(7);
-    const auto *conv = context->GetInputShape(9);
+    const auto *state = context->GetInputShape(KdaRecoverssm::StateRefInput);
+    const auto *conv = context->GetInputShape(KdaRecoverssm::ConvRefInput);
     auto *stateOut = context->GetOutputShape(0);
     auto *convOut = context->GetOutputShape(1);
     if (state == nullptr || conv == nullptr || stateOut == nullptr || convOut == nullptr) {
@@ -26,8 +27,8 @@ static ge::graphStatus InferShape(gert::InferShapeContext *context)
 
 static ge::graphStatus InferDataType(gert::InferDataTypeContext *context)
 {
-    context->SetOutputDataType(0, context->GetInputDataType(7));
-    context->SetOutputDataType(1, context->GetInputDataType(9));
+    context->SetOutputDataType(0, context->GetInputDataType(KdaRecoverssm::StateRefInput));
+    context->SetOutputDataType(1, context->GetInputDataType(KdaRecoverssm::ConvRefInput));
     return ge::GRAPH_SUCCESS;
 }
 

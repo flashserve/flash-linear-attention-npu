@@ -29,10 +29,10 @@ constexpr const char *RequestNames[] = {"state_indices", "commit_lens", "final_s
 
 const char *InputName(size_t input)
 {
-    if (input < 7) {
+    if (input < StateRefInput) {
         return LayerTables[input].name;
     }
-    return input < 12 ? FloatingNames[input - 7] : RequestNames[input - 12];
+    return input < StateIndicesInput ? FloatingNames[input - StateRefInput] : RequestNames[input - StateIndicesInput];
 }
 
 bool IsVector(const gert::Shape &shape, int64_t length)
@@ -130,7 +130,7 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
         return Reject(context, "conv_state_layout", "Expected 0 (PCW) or 1 (PWC), got " + std::to_string(*layout));
     }
 
-    for (size_t i = 0; i < 7; ++i) {
+    for (size_t i = 0; i < StateRefInput; ++i) {
         const auto *shape = context->GetInputShape(i);
         const auto *desc = context->GetInputDesc(i);
         const auto &table = LayerTables[i];
@@ -142,7 +142,7 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
             return Reject(context, table.name, reason.c_str());
         }
     }
-    for (size_t input = 7; input <= 11; ++input) {
+    for (size_t input = StateRefInput; input <= GateInput; ++input) {
         const auto *desc = context->GetInputDesc(input);
         if (!desc || !context->GetInputShape(input)) {
             return Reject(context, InputName(input), "Expected a tensor descriptor and shape, got null.");
@@ -152,16 +152,16 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
                           "Expected FP32 or BF16, got GE dtype " + std::to_string(desc->GetDataType()));
         }
     }
-    const auto *stateDesc = context->GetInputDesc(7);
-    const auto *correctionDesc = context->GetInputDesc(8);
-    const auto *convDesc = context->GetInputDesc(9);
-    const auto *kDesc = context->GetInputDesc(10);
-    const auto *gDesc = context->GetInputDesc(11);
-    if (!CheckShape(context, 7, {*p, *h, KeyDim, KeyDim}) || !CheckShape(context, 8, {*p, *h, *s, KeyDim}) ||
-        !CheckShape(context, 9, {*p, pcw ? *c : *w, pcw ? *w : *c})) {
+    const auto *stateDesc = context->GetInputDesc(StateRefInput);
+    const auto *correctionDesc = context->GetInputDesc(CorrectionRefInput);
+    const auto *convDesc = context->GetInputDesc(ConvRefInput);
+    const auto *kDesc = context->GetInputDesc(KeyInput);
+    const auto *gDesc = context->GetInputDesc(GateInput);
+    if (!CheckShape(context, StateRefInput, {*p, *h, KeyDim, KeyDim}) || !CheckShape(context, CorrectionRefInput, {*p, *h, *s, KeyDim}) ||
+        !CheckShape(context, ConvRefInput, {*p, pcw ? *c : *w, pcw ? *w : *c})) {
         return ge::GRAPH_FAILED;
     }
-    const auto &keyShape = context->GetInputShape(10)->GetOriginShape();
+    const auto &keyShape = context->GetInputShape(KeyInput)->GetOriginShape();
     if (keyShape.GetDimNum() != 5) {
         return Reject(context, "k", "Expected [D,P,HK,S,128], got " + ActualShape(keyShape));
     }
@@ -172,8 +172,8 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
             ", HK=" + std::to_string(keyHeads);
         return Reject(context, "k", reason.c_str());
     }
-    if (!CheckShape(context, 10, {*d, *p, keyHeads, *s, KeyDim}) ||
-        !CheckShape(context, 11, {*d, *p, keyHeads, *s, KeyDim})) {
+    if (!CheckShape(context, KeyInput, {*d, *p, keyHeads, *s, KeyDim}) ||
+        !CheckShape(context, GateInput, {*d, *p, keyHeads, *s, KeyDim})) {
         return ge::GRAPH_FAILED;
     }
     if (kDesc->GetDataType() != gDesc->GetDataType()) {
@@ -181,7 +181,7 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
                       "Expected k GE dtype " + std::to_string(kDesc->GetDataType()) + ", got " +
                           std::to_string(gDesc->GetDataType()));
     }
-    const auto *firstRequest = context->GetInputShape(12);
+    const auto *firstRequest = context->GetInputShape(StateIndicesInput);
     if (!firstRequest || firstRequest->GetOriginShape().GetDimNum() != 1 ||
         firstRequest->GetOriginShape().GetDim(0) < 1) {
         return Reject(context, RequestNames[0],
@@ -190,8 +190,8 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     }
     const int64_t requests = firstRequest->GetOriginShape().GetDim(0);
     for (size_t i = 0; i < 5; ++i) {
-        const auto *shape = context->GetInputShape(12 + i);
-        const auto *desc = context->GetInputDesc(12 + i);
+        const auto *shape = context->GetInputShape(StateIndicesInput + i);
+        const auto *desc = context->GetInputDesc(StateIndicesInput + i);
         if (shape == nullptr || desc == nullptr || desc->GetDataType() != ge::DT_INT32 ||
             !IsVector(shape->GetOriginShape(), requests)) {
             const auto reason =
@@ -233,8 +233,8 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
                 " UB bytes, got " + std::to_string(ubBytes));
     }
     const uint32_t mode =
-        (stateDesc->GetDataType() == ge::DT_BF16 ? 1U : 0U) | (correctionDesc->GetDataType() == ge::DT_BF16 ? 2U : 0U) |
-        (kDesc->GetDataType() == ge::DT_BF16 ? 4U : 0U) | (convDesc->GetDataType() == ge::DT_BF16 ? 8U : 0U);
+        (stateDesc->GetDataType() == ge::DT_BF16 ? StateBf16Mask : 0U) | (correctionDesc->GetDataType() == ge::DT_BF16 ? CorrectionBf16Mask : 0U) |
+        (kDesc->GetDataType() == ge::DT_BF16 ? KgBf16Mask : 0U) | (convDesc->GetDataType() == ge::DT_BF16 ? ConvBf16Mask : 0U);
     CommitTiling tiling{static_cast<uint64_t>(*d),
                         static_cast<uint64_t>(*p),
                         static_cast<uint64_t>(*h),
@@ -264,7 +264,7 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     tiling.valueHeadsPerKeyHead = static_cast<uint64_t>(*h / keyHeads);
     tiling.stateFields = context->GetInputShape(0)->GetOriginShape().GetDimNum() == 2 ? 5 : 1;
     tiling.correctionFields = context->GetInputShape(2)->GetOriginShape().GetDimNum() == 2 ? 4 : 1;
-    for (size_t i = 0; i < 7; ++i) {
+    for (size_t i = 0; i < StateRefInput; ++i) {
         uint64_t pitch[2]{};
         if (!ReadStrides(context, i, pitch)) {
             return ge::GRAPH_FAILED;
@@ -278,15 +278,15 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
         }
     }
     for (size_t i = 0; i < 5; ++i) {
-        if (!ReadStrides(context, 12 + i, &tiling.requestPitch[i])) {
+        if (!ReadStrides(context, StateIndicesInput + i, &tiling.requestPitch[i])) {
             return ge::GRAPH_FAILED;
         }
     }
-    if (!ReadStrides(context, 10, tiling.keyPitch) || !ReadStrides(context, 11, tiling.gatePitch)) {
+    if (!ReadStrides(context, KeyInput, tiling.keyPitch) || !ReadStrides(context, GateInput, tiling.gatePitch)) {
         return ge::GRAPH_FAILED;
     }
     uint64_t statePitch[4], correctionPitch[4];
-    if (!ReadStrides(context, 7, statePitch) || !ReadStrides(context, 8, correctionPitch)) {
+    if (!ReadStrides(context, StateRefInput, statePitch) || !ReadStrides(context, CorrectionRefInput, correctionPitch)) {
         return ge::GRAPH_FAILED;
     }
     tiling.stateBlockStride = statePitch[0];
