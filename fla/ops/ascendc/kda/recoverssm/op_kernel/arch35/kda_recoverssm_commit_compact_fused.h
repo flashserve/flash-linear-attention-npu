@@ -445,7 +445,7 @@ private:
             ReadState(StateAddress(item.source, head, rowStart), state, stateLayout_);
         }
         if (data_.keyPitch[3] != 2 * KeyDim || data_.gatePitch[3] != 2 * KeyDim || data_.keyPitch[4] != 1 ||
-            data_.gatePitch[4] != 1 || data_.correctionTokenStride != A5Rows || data_.correctionVStride != 1) {
+            data_.gatePitch[4] != 1 || data_.correctionTokenStride != ValueDim || data_.correctionVStride != 1) {
             LoadBatch(item.source, head, 0, item.tokens, slot, rowStart);
             return;
         }
@@ -459,7 +459,8 @@ private:
                                     head * data_.correctionHeadStride + rowStart * data_.correctionVStride);
         const auto count = static_cast<uint16_t>(item.tokens);
         const DataCopyParams kgCopy{count, KeyDim / FloatsPerCopyBlock, KeyDim / FloatsPerCopyBlock, 0};
-        const DataCopyParams corrCopy{count, RowsPerHeadTile / FloatsPerCopyBlock, (A5Rows - RowsPerHeadTile) / FloatsPerCopyBlock, 0};
+        const DataCopyParams corrCopy{count, RowsPerHeadTile / FloatsPerCopyBlock,
+                                      (ValueDim - RowsPerHeadTile) / FloatsPerCopyBlock, 0};
         DataCopy(slot == 0 ? k0_.Get<float>() : k1_.Get<float>(), keys, kgCopy);
         DataCopy(slot == 0 ? g0_.Get<float>() : g1_.Get<float>(), gates, kgCopy);
         DataCopy(slot == 0 ? c0_.Get<float>() : c1_.Get<float>(), corrections, corrCopy);

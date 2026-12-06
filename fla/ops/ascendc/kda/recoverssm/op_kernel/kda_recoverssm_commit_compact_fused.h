@@ -61,7 +61,6 @@ public:
         const uint64_t group = block / 2;
         const uint64_t lane = block % 2;
         bool stateSlot = false;
-        bool primed = false;
         uint64_t work = group;
 
         while (work < data_.workCount) {
@@ -98,15 +97,13 @@ public:
                                     slotBytes * ChannelsPerAiv() <= ConvUbBytes &&
                                     convTokenStrides_.GetValue(layer * data_.tablePitch[6]) == 1;
             if (Mode == 0 && tokens <= data_.tokensPerSlot) {
-                ReplayShortHeads(layer, current, rowStart, stagedConv, work, stateSlot, primed);
+                ReplayShortHeads(layer, current, rowStart, stagedConv);
             } else {
                 for (uint64_t head = 0; head < data_.heads; ++head) {
-                    if (!primed || head != 0) {
-                        ReadState(StateAddress(source, head, rowStart), live, stateLayout_);
-                    }
+                    ReadState(StateAddress(source, head, rowStart), live, stateLayout_);
                     FinishStateLoad(live);
                     ReplayHead(layer, source, destination, boundary, boundaryStep, tokens, head, rowStart, live,
-                               stagedConv && head == 0, work, stateSlot);
+                               stagedConv && head == 0);
                 }
             }
             work += data_.groups;
@@ -380,15 +377,12 @@ private:
         DecodeFloat<Correction>(correction, count * data_.rowsPerAiv);
     }
 
-    __aicore__ inline void LoadShortHead(const Request &item, uint64_t head, uint32_t rowStart, uint32_t slot,
-                                         bool readState)
+    __aicore__ inline void LoadShortHead(const Request &item, uint64_t head, uint32_t rowStart, uint32_t slot)
     {
-        if (readState) {
-            auto state = slot == 0 ? state0_.Get<float>() : state1_.Get<float>();
-            ReadState(StateAddress(item.source, head, rowStart), state, stateLayout_);
-        }
+        auto state = slot == 0 ? state0_.Get<float>() : state1_.Get<float>();
+        ReadState(StateAddress(item.source, head, rowStart), state, stateLayout_);
         if (data_.keyPitch[3] != 2 * KeyDim || data_.gatePitch[3] != 2 * KeyDim || data_.keyPitch[4] != 1 ||
-            data_.gatePitch[4] != 1 || data_.correctionTokenStride != A5Rows || data_.correctionVStride != 1) {
+            data_.gatePitch[4] != 1 || data_.correctionTokenStride != ValueDim || data_.correctionVStride != 1) {
             LoadBatch(item.source, head, 0, item.tokens, slot, rowStart);
             return;
         }
@@ -402,20 +396,19 @@ private:
                                     head * data_.correctionHeadStride + rowStart * data_.correctionVStride);
         const auto count = static_cast<uint16_t>(item.tokens);
         const DataCopyParams kgCopy{count, KeyDim / FloatsPerCopyBlock, KeyDim / FloatsPerCopyBlock, 0};
-        const DataCopyParams corrCopy{count, RowsPerHeadTile / FloatsPerCopyBlock, (A5Rows - RowsPerHeadTile) / FloatsPerCopyBlock, 0};
+        const DataCopyParams corrCopy{count, RowsPerHeadTile / FloatsPerCopyBlock,
+                                      (ValueDim - RowsPerHeadTile) / FloatsPerCopyBlock, 0};
         DataCopy(slot == 0 ? k0_.Get<float>() : k1_.Get<float>(), keys, kgCopy);
         DataCopy(slot == 0 ? g0_.Get<float>() : g1_.Get<float>(), gates, kgCopy);
         DataCopy(slot == 0 ? c0_.Get<float>() : c1_.Get<float>(), corrections, corrCopy);
     }
 
-    __aicore__ inline void ReplayShortHeads(uint64_t layer, const Request &item, uint32_t rowStart, bool stagedConv,
-                                            uint64_t work, bool &stateSlot, bool primed)
+    __aicore__ inline void ReplayShortHeads(uint64_t layer, const Request &item, uint32_t rowStart, bool stagedConv)
     {
         layer_ = layer;
-        const uint32_t firstSlot = 0U;
-        LoadShortHead(item, 0, rowStart, firstSlot, !primed);
+        LoadShortHead(item, 0, rowStart, 0);
         for (uint64_t head = 0; head < data_.heads; ++head) {
-            const uint32_t slot = firstSlot ^ (head & 1U);
+            const uint32_t slot = head & 1U;
             auto live = slot == 0 ? state0_.Get<float>() : state1_.Get<float>();
             auto key = slot == 0 ? k0_.Get<float>() : k1_.Get<float>();
             auto gate = slot == 0 ? g0_.Get<float>() : g1_.Get<float>();
@@ -426,7 +419,7 @@ private:
                 if (head != 0) {
                     Sync<HardEvent::MTE3_MTE2>();
                 }
-                LoadShortHead(item, head + 1, rowStart, slot ^ 1U, true);
+                LoadShortHead(item, head + 1, rowStart, slot ^ 1U);
             }
             if (stagedConv && head == 0) {
                 StageConvWindow<true>(layer, item.source, item.tokens - 1, rowStart);
@@ -457,7 +450,7 @@ private:
 
     __aicore__ inline void ReplayHead(uint64_t layer, int32_t source, int32_t destination, int32_t boundary,
                                       uint32_t boundaryStep, uint32_t tokens, uint64_t head, uint32_t rowStart,
-                                      LocalTensor<float> live, bool stagedConv, uint64_t work, bool stateSlot)
+                                      LocalTensor<float> live, bool stagedConv)
     {
         layer_ = layer;
         const uint32_t firstBatch = data_.tokensPerSlot < tokens ? data_.tokensPerSlot : tokens;

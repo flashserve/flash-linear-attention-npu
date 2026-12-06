@@ -17,6 +17,17 @@ namespace
 {
 using namespace KdaRecoverssm;
 
+// Attribute order in the GE operator definition.
+enum AttributeIndex : size_t {
+    LayersAttr,
+    BlocksAttr,
+    HeadsAttr,
+    ChannelsAttr,
+    HistoryAttr,
+    CacheTokensAttr,
+    ConvLayoutAttr
+};
+
 ge::graphStatus Reject(gert::TilingContext *context, const char *parameter, const std::string &reason)
 {
     OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), parameter, reason.c_str());
@@ -100,13 +111,13 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     if (attrs == nullptr) {
         return Reject(context, "attributes", "All dimensions and layout are required.");
     }
-    const auto *d = attrs->GetAttrPointer<int64_t>(0);
-    const auto *p = attrs->GetAttrPointer<int64_t>(1);
-    const auto *h = attrs->GetAttrPointer<int64_t>(2);
-    const auto *c = attrs->GetAttrPointer<int64_t>(3);
-    const auto *w = attrs->GetAttrPointer<int64_t>(4);
-    const auto *s = attrs->GetAttrPointer<int64_t>(5);
-    const auto *layout = attrs->GetAttrPointer<int64_t>(6);
+    const auto *d = attrs->GetAttrPointer<int64_t>(LayersAttr);
+    const auto *p = attrs->GetAttrPointer<int64_t>(BlocksAttr);
+    const auto *h = attrs->GetAttrPointer<int64_t>(HeadsAttr);
+    const auto *c = attrs->GetAttrPointer<int64_t>(ChannelsAttr);
+    const auto *w = attrs->GetAttrPointer<int64_t>(HistoryAttr);
+    const auto *s = attrs->GetAttrPointer<int64_t>(CacheTokensAttr);
+    const auto *layout = attrs->GetAttrPointer<int64_t>(ConvLayoutAttr);
     if (d == nullptr || p == nullptr || h == nullptr || c == nullptr || w == nullptr || s == nullptr ||
         layout == nullptr) {
         return Reject(context, "attributes", "Missing required attribute.");

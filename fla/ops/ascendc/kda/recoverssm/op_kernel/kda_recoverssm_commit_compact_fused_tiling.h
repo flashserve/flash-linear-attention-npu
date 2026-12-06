@@ -13,6 +13,7 @@ constexpr uint32_t FloatsPerCopyBlock = CopyBlockBytes / sizeof(float);
 constexpr uint32_t ConvTileBytes = 256;
 constexpr uint32_t StateCastRows = 8;
 constexpr uint32_t KeyDim = 128;
+constexpr uint32_t ValueDim = 128;
 constexpr uint32_t A2A3Rows = 64;
 constexpr uint32_t A5Rows = 128;
 constexpr uint32_t A2A3TokenTile = 16;
