@@ -149,9 +149,18 @@ A2/A3 每个工作项由两个 AIV 按通道分片，A5 由一个 AIV 处理全�
 
 #### GM 地址与容量
 
-公开接口接收按同一层顺序排列的 `initial_state`、`correction` 和 `conv_state` 列表。调用层分别校验列表长度和 descriptor，提取各层逻辑首地址及 stride 并生成寻址表。寻址表共八张 INT64[D] 数组，分别保存 initial_state 的基址与块步长、correction 的基址与块步长，以及 conv_state 的基址、块步长、通道步长和 token 步长，总有效载荷为 `64*D` 字节，设备空间按运行时对齐计入 workspace。表上传与单 Stage kernel 在同一 stream 排序，executor 管理 Host 元数据直至上传完成。张量数据保留在各层原有存储中。
+Python 适配层按列表顺序提取每层张量的逻辑首地址和元素步长，通过 Stable 将七张 INT64 设备表作为输入传给 ACLNN。令 `D` 为层数，各表的形状由跨层步长决定。
 
-以 `eX` 表示浮点张量 X 的元素字节数，BF16 为 2，FP32 为 4。initial_state、correction 和 conv_state 每层独立提供基地址及 block stride。k/g 各自传逻辑首地址，host 从两个视图读取相同的块步长（P 轴 stride），写入 tiling。其他 stride 以元素计。每阶段只访问合法请求和行号。
+| 设备输入表 | 形状 | 每层内容 |
+| --- | --- | --- |
+| `stateBases` | `[D]` 或 `[D,5]` | 各层 P/H/V/K 步长相同时只传首地址，共用第 0 层参考张量的步长。任一轴步长跨层不同时，每行传首地址和四个步长。 |
+| `correctionBases` | `[D]` | correction 首地址。 |
+| `correctionBlockStrides` | `[D]` 或 `[D,4]` | 各层 H/S/V 步长相同时只传各层的 P 步长，其余三轴沿用第 0 层参考张量。否则每行传 P/H/S/V 四个步长。 |
+| `convBases`、`convBlockStrides`、`convChannelStrides`、`convTokenStrides` | 各 `[D]` | 四张表依次给出卷积状态首地址，以及块、通道、时间步长。 |
+
+所有表均为 `[D]` 时，有效数据为 `7 × D × 8` 字节。典型用例 `D=128` 时为 7168 B（7 KiB）。若 state 和 correction 均使用二维表，每层保存 14 个 INT64，`D=128` 时为 14 KiB。以上只统计表内有效数据。kernel tiling 单独设置 `workspace[0] = 0`，申请量为 **0 B**。调用 ACLNN 的一方按 `GetWorkspaceSize` 返回的大小准备执行所需工作区。[ACLNN 参数](api.md) · [Host tiling](../op_host/kda_recoverssm_commit_compact_fused_tiling.cpp)
+
+以 `eX` 表示浮点张量 X 的元素字节数，BF16 为 2，FP32 为 4。k 和 g 各自传入逻辑首地址，host 分别读取两个视图的五轴元素步长并写入 tiling。
 
 | 对象 | 地址计算 | 有效区域及容量 |
 | --- | --- | --- |
@@ -276,7 +285,7 @@ A5 静态分配 230400 B。Host 加上 2048 B 保护空间，准入门槛为 232
 | D/P/H/S/B/K/V、块步幅、Stage blockDim | host tiling | `Init` 建立地址和任务范围，`Process` 按 grid-stride 迭代 |
 | KDA initial_state dtype、卷积布局和历史长度 | 参数校验与 Stage tiling | 选择 AIV 分工、initial_state 转换路径和卷积搬运路径，K=V=128 固定 |
 | k 和 g 的逻辑首地址与五轴步长 | 两个输入视图 | Host 分别下发两套步长，kernel 依坐标计算偏移。 |
-| initial_state 和 correction 的 base address 与 block stride | 调用层从对应张量列表生成 | AIV 按层编号读取内部寻址表 |
+| initial_state 和 correction 的首地址及 P/H/V/K 或 P/H/S/V 步长 | 适配层从张量列表生成设备表，host 从第 0 层参考张量提取共用步长 | AIV 按层编号取首地址，再按表格式取逐层或共用步长 |
 | 卷积首地址、块/通道/时间 stride、C/W/F | Host 从 conv_state 描述符生成 | 融合 Stage 按层读取寻址表并按通道分片 |
 | state_indices、commit_lens、final_state_indices、boundary_state_indices、boundary_recovery_lens | 上游元数据生产方 | AIV 按 request index 读取，确定源状态、无固定上限的重放长度和两个写回位置 |
 
