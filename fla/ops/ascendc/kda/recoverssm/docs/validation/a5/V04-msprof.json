@@ -1,0 +1,113 @@
+{
+  "device": "Ascend950PR_9579",
+  "device_id": 3,
+  "cann": "9.3.0",
+  "block_dim": 40,
+  "groups": 40,
+  "rows_per_aiv": 128,
+  "tokens_per_slot": 8,
+  "metric": "msprof Task Duration(us)",
+  "kernel": "fused_0",
+  "workload": "commit + compact",
+  "remote_dir": "kda-paired.MVbBsf",
+  "layouts": {
+    "pcw": {
+      "fixture_sha256": "fdff3b11a5c84955ed3058d29523fb20ad0d36bda0c2f360a8f28025b4bb3354",
+      "device_input_sha256": "9257179a947d24ac329f1441d30e97ce26fa114e50d9e8eef351a65d971d114e",
+      "max_abs_state_error": 1.7881393432617188e-07,
+      "conv_exact": true,
+      "device_output_sha256": "a296b05bd751f018af712afaa4721f2a90a8992a20528fed1fa4a4b4475a24fd",
+      "rounds": [
+        {
+          "report": "prof-pcw-1/PROF_000001_20261204110924274_00394594EQIACDGB/mindstudio_profiler_output/op_summary_20261204110930.csv",
+          "warmup_us": [
+            1053.558,
+            955.744
+          ],
+          "samples_us": [
+            954.674,
+            953.06,
+            953.373,
+            953.051,
+            957.802,
+            951.321,
+            958.381,
+            955.204,
+            954.527,
+            952.169
+          ]
+        },
+        {
+          "report": "prof-pcw-2/PROF_000001_20261204110947366_00408150AOGPJAAG/mindstudio_profiler_output/op_summary_20261204110952.csv",
+          "warmup_us": [
+            1048.329,
+            953.68
+          ],
+          "samples_us": [
+            948.921,
+            947.903,
+            949.128,
+            947.555,
+            947.872,
+            946.63,
+            953.764,
+            948.193,
+            953.381,
+            948.48
+          ]
+        }
+      ],
+      "p50_us": 952.61,
+      "p95_us": 957.83095
+    },
+    "pwc": {
+      "fixture_sha256": "2444d097cf3fca581eeda8844282a3b173e7c751772814094b70bb44d05b2791",
+      "device_input_sha256": "4f2785dd77c471c437263b81e2798c71f26569a1776dae3fc8cad4ef0be161ea",
+      "max_abs_state_error": 1.7881393432617188e-07,
+      "conv_exact": true,
+      "device_output_sha256": "f2a57d6a26e338da5bf9f24a807f0ecdf6011b9a0dfaa29d6ab08d433d167ed3",
+      "rounds": [
+        {
+          "report": "prof-pwc-1/PROF_000001_20261204110932270_00398646MJKHOARJ/mindstudio_profiler_output/op_summary_20261204030937.csv",
+          "warmup_us": [
+            1530.785,
+            1431.107
+          ],
+          "samples_us": [
+            1431.553,
+            1437.667,
+            1437.41,
+            1432.329,
+            1443.439,
+            1427.236,
+            1431.406,
+            1438.766,
+            1435.635,
+            1432.261
+          ]
+        },
+        {
+          "report": "prof-pwc-2/PROF_000001_20261204110939368_00402347EIPLQHJG/mindstudio_profiler_output/op_summary_20261204110945.csv",
+          "warmup_us": [
+            1522.476,
+            1435.128
+          ],
+          "samples_us": [
+            1434.577,
+            1431.752,
+            1443.732,
+            1429.652,
+            1439.705,
+            1436.593,
+            1435.51,
+            1430.447,
+            1437.208,
+            1434.148
+          ]
+        }
+      ],
+      "p50_us": 1435.0435,
+      "p95_us": 1443.4536500000002
+    }
+  }
+}

@@ -696,6 +696,92 @@ def npu_recurrent_kda(
     return out, final_state
 
 
+def npu_kda_recoverssm_commit_compact_fused(
+    initial_state, conv_state, correction, k, g,
+    state_indices, commit_lens, final_state_indices,
+    boundary_state_indices, boundary_recovery_lens, *, conv_state_layout,
+):
+    """Replay accepted KDA tokens and compact convolution history in place."""
+    import torch
+
+    groups = (initial_state, conv_state, correction)
+    direct = (k, g, state_indices, commit_lens, final_state_indices,
+              boundary_state_indices, boundary_recovery_lens)
+    lengths = [len(group) if isinstance(group, (list, tuple)) else -1 for group in groups]
+    roles = [group if count > 0 else () for group, count in zip(groups, lengths)]
+    roles.extend((item,) for item in direct)
+    acl_types = {torch.float32: 0, torch.float16: 1, torch.int8: 2, torch.int32: 3,
+                 torch.uint8: 4, torch.int16: 6, torch.int64: 9, torch.float64: 11,
+                 torch.bool: 12, torch.bfloat16: 27}
+    device = next((item.device for group in roles for item in group
+                   if isinstance(item, torch.Tensor) and item.device.type == "npu"), None)
+    if device is None:
+        device = torch.device("npu", torch.npu.current_device())
+    manifest = lengths.copy()
+    fallback = None
+
+    def transport(item):
+        nonlocal fallback
+        if isinstance(item, torch.Tensor) and item.device == device and item.dtype in acl_types:
+            return item
+        # L2 reads the original descriptor before any substitute can reach the kernel.
+        if fallback is None:
+            fallback = torch.empty(0, dtype=torch.float32, device=device)
+        return fallback
+
+    for role, group in enumerate(roles):
+        seen = set()
+        for layer, item in enumerate(group):
+            tensor = isinstance(item, torch.Tensor)
+            key = (item.device, item.dtype, item.shape) if tensor else None
+            if key in seen:
+                continue
+            seen.add(key)
+            dev = (item.device.index if item.device.type == "npu" else -1) if tensor else -1
+            dims = tuple(item.shape[:5]) if tensor else ()
+            manifest.extend((role, layer, dev, acl_types.get(item.dtype, -1) if tensor else -1,
+                             item.ndim if tensor else -1, *dims, *((0,) * (5 - len(dims)))))
+
+    layout_code = {"PCW": 0, "PWC": 1}.get(conv_state_layout, -1) if isinstance(conv_state_layout, str) else -1
+    channel_axis, history_axis = (2, 1) if layout_code == 1 else (1, 2)
+    state0, conv0, correction0 = (transport(group[0] if group else None) for group in roles[:3])
+    p, heads = (*state0.shape, 0, 0)[:2]
+    conv_shape = (*conv0.shape, 0, 0, 0)
+    channels, history = conv_shape[channel_axis], conv_shape[history_axis]
+    cache_tokens = (*correction0.shape, 0, 0, 0)[2]
+
+    if any(isinstance(t, torch.Tensor) and t.requires_grad for group in roles[:2] for t in group):
+        raise RuntimeError("kda_recoverssm_commit_compact_fused mutates state tensors in place")
+    states, convs, corrections = ([transport(t) for t in group] for group in roles[:3])
+
+    def strides(tensors, rank):
+        return [(*t.stride(), *((0,) * rank))[:rank] for t in tensors]
+
+    state_strides = strides(states, 4)
+    state_bases = [t.data_ptr() for t in states]
+    if any(row != state_strides[0] for row in state_strides):
+        state_bases = [(addr, *row) for addr, row in zip(state_bases, state_strides)]
+    correction_strides = strides(corrections, 4)
+    if all(row[1:] == correction_strides[0][1:] for row in correction_strides):
+        correction_strides = [row[0] for row in correction_strides]
+    conv_strides = strides(convs, 3)
+
+    def table(values, target=device):
+        return torch.tensor(values, dtype=torch.int64, device=target)
+
+    _op("npu_kda_recoverssm_commit_compact_fused").layers(
+        table(state_bases), table([t.data_ptr() for t in corrections]), table(correction_strides),
+        table([t.data_ptr() for t in convs]), table([row[0] for row in conv_strides]),
+        table([row[channel_axis] for row in conv_strides]), table([row[history_axis] for row in conv_strides]),
+        state0, correction0, conv0, transport(k), transport(g), transport(state_indices),
+        transport(commit_lens), transport(final_state_indices), transport(boundary_state_indices),
+        transport(boundary_recovery_lens),
+        lengths[0], p, heads, channels, history, cache_tokens,
+        layout_code, table(manifest, "cpu"), _current_stream_ptr())
+    torch.autograd.graph.increment_version(tuple(initial_state) + tuple(conv_state))
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Generic plumbing for the generated wrappers.
 # ---------------------------------------------------------------------------
@@ -2330,6 +2416,7 @@ def npu_merge_fwd_bwd_kernel(
 # generic mutation wrapper on top would bump the counter twice for one call, so
 # exactly one side declares the contract for a given backend.
 for _contract_op in (
+        "npu_kda_recoverssm_commit_compact_fused",
         "npu_causal_conv1d_fn",
         "npu_causal_conv1d_update",
         "npu_recurrent_gated_delta_rule",

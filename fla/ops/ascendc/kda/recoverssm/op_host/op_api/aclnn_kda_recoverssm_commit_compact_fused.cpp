@@ -1,0 +1,293 @@
+#include <string>
+#include <initializer_list>
+#include "op_common/log/log.h"
+#include "aclnn_kda_recoverssm_commit_compact_fused.h"
+#include "aclnn_kda_recoverssm_commit_compact_fused_v2.h"
+#include "kda_recoverssm_commit_compact_fused.h"
+
+#include "aclnn_kernels/common/op_error_check.h"
+#include "opdev/make_op_executor.h"
+#include "opdev/op_dfx.h"
+#include "opdev/op_executor.h"
+#include "opdev/op_log.h"
+
+using namespace op;
+
+namespace {
+constexpr const char *OP_NAME = "aclnnKdaRecoverssmCommitCompactFused";
+
+constexpr const char *TensorNames[] = {"initial_state", "conv_state", "correction", "k", "g", "state_indices",
+    "commit_lens", "final_state_indices", "boundary_state_indices", "boundary_recovery_lens"};
+
+aclnnStatus Invalid(const std::string &name, const std::string &reason)
+{
+    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, name.c_str(), reason);
+    return ACLNN_ERR_PARAM_INVALID;
+}
+
+template <typename Dims>
+std::string ShapeText(const Dims &dims)
+{
+    std::string text = "[";
+    for (int64_t dim : dims) {
+        if (text.size() > 1) text += ",";
+        text += std::to_string(dim);
+    }
+    return text + "]";
+}
+
+std::string ShapeText(const aclTensor *tensor)
+{
+    const auto &shape = tensor->GetViewShape();
+    std::string text = "[";
+    for (size_t i = 0; i < shape.GetDimNum(); ++i) {
+        if (i) text += ",";
+        text += std::to_string(shape.GetDim(i));
+    }
+    return text + "]";
+}
+
+aclnnStatus CheckTensor(const char *name, const aclTensor *tensor, std::initializer_list<int64_t> dims, bool request)
+{
+    const auto dtype = tensor->GetDataType();
+    if (request ? dtype != DataType::DT_INT32 : (dtype != DataType::DT_FLOAT && dtype != DataType::DT_BF16)) {
+        return Invalid(name, std::string("Expected ") + (request ? "INT32" : "FP32 or BF16") +
+            ", got " + op::ToString(dtype).GetString());
+    }
+    const auto &shape = tensor->GetViewShape();
+    size_t i = 0;
+    bool matches = shape.GetDimNum() == dims.size();
+    for (int64_t dim : dims) matches = matches && shape.GetDim(i++) == dim;
+    return matches ? ACLNN_SUCCESS : Invalid(name, "Expected " + ShapeText(dims) + ", got " + ShapeText(tensor));
+}
+
+bool SameWritableView(const aclTensor *input, const aclTensor *output)
+{
+    return input->GetStorageAddr() == output->GetStorageAddr() &&
+        input->GetViewOffset() == output->GetViewOffset() && input->GetDataType() == output->GetDataType() &&
+        input->GetViewShape() == output->GetViewShape() && input->GetViewStrides() == output->GetViewStrides();
+}
+
+}
+
+extern "C" aclnnStatus aclnnKdaRecoverssmCommitCompactFusedGetWorkspaceSize(
+    const aclTensor *stateBases,
+    const aclTensor *correctionBases, const aclTensor *correctionBlockStrides,
+    const aclTensor *convBases, const aclTensor *convBlockStrides,
+    const aclTensor *convChannelStrides, const aclTensor *convTokenStrides,
+    const aclTensor *initialStateRef, const aclTensor *correctionRef,
+    const aclTensor *convStateRef, const aclTensor *k, const aclTensor *g,
+    const aclTensor *stateIndices, const aclTensor *commitLens,
+    const aclTensor *finalStateIndices, const aclTensor *boundaryStateIndices,
+    const aclTensor *boundaryRecoveryLens, int64_t layers, int64_t blocks,
+    int64_t heads, int64_t channels, int64_t history, int64_t cacheTokens,
+    int64_t convLayout,
+    const aclTensor *initialStateOut, const aclTensor *convStateOut,
+    uint64_t *workspaceSize, aclOpExecutor **executor)
+{
+    if (workspaceSize == nullptr || executor == nullptr) {
+        const char *missing = workspaceSize == nullptr ? "workspaceSize" : "executor";
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, missing, "Received null, expected a writable output pointer.");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    const aclTensor *required[] = {stateBases, correctionBases,
+        correctionBlockStrides, convBases, convBlockStrides, convChannelStrides,
+        convTokenStrides, initialStateRef, correctionRef, convStateRef, k, g,
+        stateIndices, commitLens, finalStateIndices, boundaryStateIndices,
+        boundaryRecoveryLens, initialStateOut, convStateOut};
+    const char *names[] = {"stateBases", "correctionBases", "correctionBlockStrides", "convBases",
+        "convBlockStrides", "convChannelStrides", "convTokenStrides", "initialStateRef", "correctionRef",
+        "convStateRef", "k", "g", "stateIndices", "commitLens", "finalStateIndices", "boundaryStateIndices",
+        "boundaryRecoveryLens", "initialStateOut", "convStateOut"};
+    for (size_t i = 0; i < sizeof(required) / sizeof(*required); ++i) {
+        const aclTensor *tensor = required[i];
+        if (tensor == nullptr) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, names[i], "Received null, expected a tensor descriptor.");
+            return ACLNN_ERR_PARAM_NULLPTR;
+        }
+    }
+    if (convLayout != 0 && convLayout != 1) {
+        const auto reason = std::string("Expected 0 (PCW) or 1 (PWC), got ") + std::to_string(convLayout);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "conv_state_layout", reason);
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (layers <= 0 || blocks <= 0 || heads <= 0 || channels <= 0 || history <= 0 ||
+        cacheTokens < 0 || cacheTokens > history) {
+        const auto reason = std::string("Expected positive D/P/H/C/W and 0 <= S <= W; got ") +
+            std::to_string(layers) + "/" + std::to_string(blocks) + "/" + std::to_string(heads) + "/" +
+            std::to_string(channels) + "/" + std::to_string(history) + "/" + std::to_string(cacheTokens);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "dimensions", reason);
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    struct FloatInput { const char *name; const aclTensor *tensor; std::initializer_list<int64_t> dims; };
+    const FloatInput inputs[] = {
+        {"initial_state", initialStateRef, {blocks, heads, 128, 128}},
+        {"correction", correctionRef, {blocks, heads, cacheTokens, 128}},
+        {"conv_state", convStateRef, {blocks, convLayout ? history : channels, convLayout ? channels : history}},
+        {"k", k, {layers, blocks, heads, cacheTokens, 128}}, {"g", g, {layers, blocks, heads, cacheTokens, 128}}};
+    for (const auto &input : inputs) {
+        const auto status = CheckTensor(input.name, input.tensor, input.dims, false);
+        if (status != ACLNN_SUCCESS) return status;
+    }
+    if (k->GetDataType() != g->GetDataType()) {
+        return Invalid("g", std::string("Expected k dtype ") + op::ToString(k->GetDataType()).GetString() +
+            ", got " + op::ToString(g->GetDataType()).GetString());
+    }
+    const auto &batchShape = stateIndices->GetViewShape();
+    if (batchShape.GetDimNum() != 1 || batchShape.GetDim(0) < 1)
+        return Invalid("state_indices", "Expected [B] with B>=1, got " + ShapeText(stateIndices));
+    const aclTensor *requests[] = {stateIndices, commitLens, finalStateIndices, boundaryStateIndices, boundaryRecoveryLens};
+    for (size_t i = 0; i < 5; ++i) {
+        const auto status = CheckTensor(TensorNames[5 + i], requests[i], {batchShape.GetDim(0)}, true);
+        if (status != ACLNN_SUCCESS) return status;
+    }
+    if (!SameWritableView(initialStateRef, initialStateOut) || !SameWritableView(convStateRef, convStateOut)) {
+        const char *name = SameWritableView(initialStateRef, initialStateOut) ? "convStateOut" : "initialStateOut";
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, name,
+            "Output and input differ in storage, offset, dtype, shape or stride; expected the same writable view.");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (cacheTokens > 0 && (k->GetStorageAddr() == nullptr || k->GetStorageAddr() != g->GetStorageAddr() ||
+        g->GetViewOffset() < k->GetViewOffset() || g->GetViewOffset() - k->GetViewOffset() != 128)) {
+        const auto reason = std::string("Expected shared packed storage with g offset 128 elements after k; shared=") +
+            (k->GetStorageAddr() == g->GetStorageAddr() ? "true" : "false") + ", k offset=" +
+            std::to_string(k->GetViewOffset()) + ", g offset=" + std::to_string(g->GetViewOffset());
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "k/g", reason);
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    L2_DFX_PHASE_1(aclnnKdaRecoverssmCommitCompactFused,
+        DFX_IN(stateBases, correctionBases, correctionBlockStrides,
+            convBases, convBlockStrides, convChannelStrides, convTokenStrides,
+            initialStateRef, correctionRef, convStateRef, k, g, stateIndices,
+            commitLens, finalStateIndices, boundaryStateIndices, boundaryRecoveryLens),
+        DFX_OUT(initialStateOut, convStateOut));
+    auto uniqueExecutor = CREATE_EXECUTOR();
+    if (uniqueExecutor.get() == nullptr) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "executor", "CREATE_EXECUTOR returned null, expected a valid executor.");
+        return ACLNN_ERR_INNER_CREATE_EXECUTOR;
+    }
+    const auto status = l0op::KdaRecoverssmCommitCompactFused(
+        stateBases, correctionBases, correctionBlockStrides,
+        convBases, convBlockStrides, convChannelStrides, convTokenStrides,
+        initialStateRef, correctionRef, convStateRef, k, g, stateIndices,
+        commitLens, finalStateIndices, boundaryStateIndices, boundaryRecoveryLens,
+        initialStateOut, convStateOut, layers, blocks, heads, channels, history,
+        cacheTokens, convLayout, uniqueExecutor.get());
+    if (status != ACLNN_SUCCESS) return status;
+    *workspaceSize = uniqueExecutor->GetWorkspaceSize();
+    uniqueExecutor.ReleaseTo(executor);
+    return ACLNN_SUCCESS;
+}
+
+extern "C" aclnnStatus aclnnKdaRecoverssmCommitCompactFused(
+    void *workspace, uint64_t workspaceSize, aclOpExecutor *executor, aclrtStream stream)
+{
+    L2_DFX_PHASE_2(aclnnKdaRecoverssmCommitCompactFused);
+    return CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
+}
+
+namespace {
+// Header: three list lengths. Each record represents all layers with identical
+// device, dtype and shape. Its first index identifies the argument in diagnostics.
+constexpr size_t HeaderFields = 3;
+constexpr size_t DescFields = 10;  // role, first index, device, ACL dtype, rank, dims[5]
+
+std::string DescriptorShape(const aclIntArray &data, size_t pos)
+{
+    std::string value = "[";
+    for (int64_t i = 0; i < data[pos + 4] && i < 5; ++i) {
+        if (i) value += ",";
+        value += std::to_string(data[pos + 5 + i]);
+    }
+    return value + "]";
+}
+
+std::string DtypeName(int64_t code)
+{
+    switch (code) {
+        case ACL_FLOAT: return "FP32";
+        case ACL_FLOAT16: return "FLOAT16";
+        case ACL_BF16: return "BF16";
+        case ACL_INT32: return "INT32";
+        case ACL_INT64: return "INT64";
+        case ACL_DOUBLE: return "FLOAT64";
+        default: return "ACL dtype " + std::to_string(code);
+    }
+}
+
+aclnnStatus CheckLayerDescriptors(const aclIntArray *descriptors, int64_t layers)
+{
+    if (!descriptors || descriptors->Size() < HeaderFields + DescFields ||
+        (descriptors->Size() - HeaderFields) % DescFields != 0) {
+        return Invalid("layerDescriptors", "Expected three list lengths and complete tensor descriptors.");
+    }
+    const auto &data = *descriptors;
+    for (size_t role = 0; role < 3; ++role) {
+        if (data[role] <= 0 || data[role] != layers) {
+            return Invalid(TensorNames[role], "Expected a non-empty list of D=" + std::to_string(layers) +
+                " layers, got " + (data[role] < 0 ? std::string("a non-list") : std::to_string(data[role])));
+        }
+    }
+    size_t first[10]{};
+    const int64_t device = data[HeaderFields + 2];
+    for (size_t pos = HeaderFields; pos < data.Size(); pos += DescFields) {
+        const int64_t role = data[pos], index = data[pos + 1], rank = data[pos + 4], dtype = data[pos + 3];
+        if (role < 0 || role >= 10 || index < 0 || index >= (role < 3 ? layers : 1))
+            return Invalid("layerDescriptors", "Invalid role/index " + std::to_string(role) + "/" + std::to_string(index));
+        const auto name = std::string(TensorNames[role]) + (role < 3 ? "[" + std::to_string(index) + "]" : "");
+        if (rank < 0) return Invalid(name, "Expected a tensor, got a non-tensor.");
+        if (device < 0 || data[pos + 2] != device)
+            return Invalid(name, "Expected the same NPU device as initial_state[0] (" + std::to_string(device) +
+                "), got device " + std::to_string(data[pos + 2]) + " (-1 means CPU).");
+        const bool request = role >= 5;
+        if (request ? dtype != ACL_INT32 : (dtype != ACL_FLOAT && dtype != ACL_BF16))
+            return Invalid(name, std::string("Expected ") + (request ? "INT32" : "FP32 or BF16") +
+                ", got " + DtypeName(dtype));
+        const int64_t expectedRank = request ? 1 : (role >= 3 ? 5 : (role == 1 ? 3 : 4));
+        if (rank != expectedRank)
+            return Invalid(name, "Expected rank " + std::to_string(expectedRank) + ", got " + std::to_string(rank));
+        if (index == 0 && !first[role]) first[role] = pos;
+        else if (!first[role] || role >= 3 || index == 0) return Invalid(name, "Invalid representative layer index.");
+        const size_t ref = first[role];
+        if (dtype != data[ref + 3])
+            return Invalid(name, "Expected layer 0 dtype " + DtypeName(data[ref + 3]) + ", got " + DtypeName(dtype));
+        for (int64_t axis = 0; axis < rank; ++axis) {
+            if (data[pos + 5 + axis] != data[ref + 5 + axis])
+                return Invalid(name, "Expected layer 0 shape " + DescriptorShape(data, ref) + ", got " + DescriptorShape(data, pos));
+        }
+    }
+    for (size_t role = 0; role < 10; ++role)
+        if (!first[role]) return Invalid(TensorNames[role], "Missing tensor descriptor.");
+    return ACLNN_SUCCESS;
+}
+}  // namespace
+
+extern "C" aclnnStatus aclnnKdaRecoverssmCommitCompactFusedV2GetWorkspaceSize(
+    const aclTensor *stateBases,
+    const aclTensor *correctionBases, const aclTensor *correctionBlockStrides,
+    const aclTensor *convBases, const aclTensor *convBlockStrides,
+    const aclTensor *convChannelStrides, const aclTensor *convTokenStrides,
+    const aclTensor *initialStateRef, const aclTensor *correctionRef,
+    const aclTensor *convStateRef, const aclTensor *k, const aclTensor *g,
+    const aclTensor *stateIndices, const aclTensor *commitLens,
+    const aclTensor *finalStateIndices, const aclTensor *boundaryStateIndices,
+    const aclTensor *boundaryRecoveryLens, int64_t layers, int64_t blocks,
+    int64_t heads, int64_t channels, int64_t history, int64_t cacheTokens,
+    int64_t convLayout, const aclIntArray *layerDescriptors,
+    const aclTensor *initialStateOut, const aclTensor *convStateOut,
+    uint64_t *workspaceSize, aclOpExecutor **executor)
+{
+    const auto status = CheckLayerDescriptors(layerDescriptors, layers);
+    if (status != ACLNN_SUCCESS) return status;
+    return aclnnKdaRecoverssmCommitCompactFusedGetWorkspaceSize(stateBases, correctionBases, correctionBlockStrides,
+        convBases, convBlockStrides, convChannelStrides, convTokenStrides, initialStateRef, correctionRef, convStateRef,
+        k, g, stateIndices, commitLens, finalStateIndices, boundaryStateIndices, boundaryRecoveryLens,
+        layers, blocks, heads, channels, history, cacheTokens, convLayout, initialStateOut, convStateOut,
+        workspaceSize, executor);
+}
+
+extern "C" aclnnStatus aclnnKdaRecoverssmCommitCompactFusedV2(
+    void *workspace, uint64_t workspaceSize, aclOpExecutor *executor, aclrtStream stream)
+{
+    return aclnnKdaRecoverssmCommitCompactFused(workspace, workspaceSize, executor, stream);
+}

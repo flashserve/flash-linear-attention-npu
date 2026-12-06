@@ -123,7 +123,7 @@ npu-smi info
 | `ATK_ENV`              | ATK 虚拟环境目录；设置后脚本会 source`$ATK_ENV/bin/activate`                         |
 | `CANN_ENV`             | CANN`set_env.sh` 路径；设置后脚本会 source                                           |
 | `FLA_NPU_ENV`          | `fla_npu_transformer` 的 `set_env.bash` 路径；设置后脚本会 source                  |
-| `ATK_OUTPUT_ROOT`      | ATK 输出根目录，默认是算子目录下的`./atk_output`                                     |
+| `ATK_OUTPUT_ROOT`      | 输出父目录，默认是算子目录下的 `./atk_output`。每次执行生成独立的 `run.XXXXXXXX` 子目录，四阶段报告均在该目录下                                     |
 | `ATK_GM_INIT_MODE`     | GM 数据初始化模式，默认`on`；可设 `on/off`                                        |
 | `REQUIRED_ATK_VERSION` | ATK 最低版本要求，默认`26.8.8`；一般无需修改                                         |
 | `ATK_TIMEOUT`          | 精度阶段超时时间，默认`14400`                                                        |
@@ -131,7 +131,7 @@ npu-smi info
 | `DC_TIMEOUT`           | 确定性阶段超时时间，默认`3600`                                                       |
 | `PERFORMANCE_TIMEOUT`  | 性能阶段超时时间，默认`2000`                                                         |
 | `MSS_TOOL`             | mssanitizer 工具，默认`memcheck`                                                     |
-| `MSS_LOG_PATH`         | ATK`-msl` 日志路径；默认 `${ATK_OUTPUT_ROOT}/mssanitizer_<op>_<时间戳>.log`        |
+| `MSS_LOG_PATH`         | 扫描器 `--log-file` 与 ATK `-msl` 共用的原始日志，默认位于本次运行目录的 `scanner.log`。指定路径已存在时使用带随机后缀的新文件 |
 
 ## 统一脚本
 
@@ -288,6 +288,7 @@ bash tests/atk/run_test_cpu.sh -op=<op_name> -scope=gen_cases
 | `recompute_w_u_fwd`              | `fla_npu.ops.ascendc.recompute_w_u_fwd`              | 见[`recompute_w_u_fwd/README.md`](./recompute_w_u_fwd/README.md)                           |
 | `recurrent_gated_delta_rule`     | `fla_npu.ops.ascendc.recurrent_gated_delta_rule`     | 见[`recurrent_gated_delta_rule/README.md`](./recurrent_gated_delta_rule/README.md)         |
 | `recurrent_kda`                  | `fla_npu.ops.ascendc.recurrent_kda`                  | 见[`recurrent_kda/README.md`](./recurrent_kda/README.md)                                   |
+| `kda_recoverssm_commit_compact_fused` | `fla_npu.ops.ascendc.kda_recoverssm_commit_compact_fused` | [RecoverSSM 单算子验收](./kda_recoverssm_commit_compact_fused/README.md) |
 | `solve_tri`                      | `fla_npu.ops.ascendc.solve_tri`                      | 见[`solve_tri/README.md`](./solve_tri/README.md) |
 | `pre_process_fwd_kernel_merged`   | `fla_npu.ops.ascendc.pre_process_fwd_kernel_merged`   | 见[`pre_process_fwd_kernel_merged/README.md`](./pre_process_fwd_kernel_merged/README.md)；CP 前处理（h|m 融合），`B≡1` + host `cu_seqlens`，输出 `hm[Nseq,HV,K,V+K]` |
 

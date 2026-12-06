@@ -1,0 +1,34 @@
+{
+  "baseline": {
+    "file": "baseline.npz",
+    "sha256": "1f9e572e68a6c75e453222c723f8b1f25a64b3636463859e4b83c1624d0ff631",
+    "conv_state_layout": "PWC",
+    "use_request_indices": false,
+    "lower_bound": null,
+    "align_mode": false
+  },
+  "all-features": {
+    "file": "all-features.npz",
+    "sha256": "3161fe7f47a76473c90aeaffe68ece4a3c31e4ecb14cba9e11258094f5b26bfc",
+    "conv_state_layout": "PCW",
+    "use_request_indices": true,
+    "lower_bound": -5.0,
+    "align_mode": true
+  },
+  "request-indexed": {
+    "file": "request-indexed.npz",
+    "sha256": "c228c45488ed76606f8bcf3a2e61fb592f81d540a7601f9ee0140cc631411877",
+    "conv_state_layout": "PWC",
+    "use_request_indices": true,
+    "lower_bound": -5.0,
+    "align_mode": false
+  },
+  "aligned": {
+    "file": "aligned.npz",
+    "sha256": "8bed9086fdc8cacd913b66f51527afe71e254875e4a1cf58894cf9330574c135",
+    "conv_state_layout": "PCW",
+    "use_request_indices": false,
+    "lower_bound": null,
+    "align_mode": true
+  }
+}

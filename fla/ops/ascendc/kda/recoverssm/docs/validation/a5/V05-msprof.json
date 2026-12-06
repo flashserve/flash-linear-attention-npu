@@ -1,0 +1,233 @@
+{
+  "device": {
+    "soc": "Ascend950DT_9582",
+    "device": 1,
+    "counts": {
+      "aic": {
+        "rc": 0,
+        "value": 32
+      },
+      "cube": {
+        "rc": 0,
+        "value": 32
+      },
+      "aiv": {
+        "rc": 0,
+        "value": 64
+      }
+    }
+  },
+  "toolkit": "9.3.0.P257",
+  "remote_directory": "kda-950dt.KQe5I3",
+  "kernel": "fused_0",
+  "scope": "commit + compact",
+  "metric": "msprof Task Duration(us)",
+  "dtype": "float32",
+  "kernel_header_sha256": "dd19c9bba1d75dff3a5ac780c0208c5b53344a3d4e0210b2dae2d4a351672b20",
+  "results": {
+    "pcw-32": {
+      "case": "pcw",
+      "aiv": 32,
+      "fixture_sha256": "fdff3b11a5c84955ed3058d29523fb20ad0d36bda0c2f360a8f28025b4bb3354",
+      "device_input_sha256": "9257179a947d24ac329f1441d30e97ce26fa114e50d9e8eef351a65d971d114e",
+      "device_output_sha256": "a296b05bd751f018af712afaa4721f2a90a8992a20528fed1fa4a4b4475a24fd",
+      "max_abs_state_error": 1.4901161193847656e-07,
+      "conv_exact": true,
+      "rounds": [
+        {
+          "report": "prof-pcw-32-1/PROF_000001_20261204065039251_00132355AHDFQEMI/mindstudio_profiler_output/op_summary_20261204065050.csv",
+          "warmup_us": [
+            624.254,
+            593.453
+          ],
+          "samples_us": [
+            593.189,
+            591.388,
+            589.903,
+            591.291,
+            595.05,
+            595.101,
+            589.546,
+            593.927,
+            592.456,
+            592.805
+          ]
+        },
+        {
+          "report": "prof-pcw-32-2/PROF_000001_20261204065236196_00140051OCJMJQFQ/mindstudio_profiler_output/op_summary_20261204065249.csv",
+          "warmup_us": [
+            625.441,
+            592.351
+          ],
+          "samples_us": [
+            591.232,
+            592.891,
+            588.431,
+            589.867,
+            591.795,
+            593.608,
+            594.077,
+            593.647,
+            588.805,
+            589.851
+          ]
+        }
+      ],
+      "p50_us": 592.1255,
+      "p95_us": 595.05255
+    },
+    "pcw-64": {
+      "case": "pcw",
+      "aiv": 64,
+      "fixture_sha256": "fdff3b11a5c84955ed3058d29523fb20ad0d36bda0c2f360a8f28025b4bb3354",
+      "device_input_sha256": "9257179a947d24ac329f1441d30e97ce26fa114e50d9e8eef351a65d971d114e",
+      "device_output_sha256": "a296b05bd751f018af712afaa4721f2a90a8992a20528fed1fa4a4b4475a24fd",
+      "max_abs_state_error": 1.4901161193847656e-07,
+      "conv_exact": true,
+      "rounds": [
+        {
+          "report": "prof-pcw-64-1/PROF_000001_20261204065109763_00134703PLRFBDGL/mindstudio_profiler_output/op_summary_20261204065121.csv",
+          "warmup_us": [
+            469.846,
+            445.788
+          ],
+          "samples_us": [
+            446.551,
+            446.397,
+            444.828,
+            445.91,
+            444.212,
+            445.907,
+            447.03,
+            450.022,
+            448.778,
+            447.758
+          ]
+        },
+        {
+          "report": "prof-pcw-64-2/PROF_000001_20261204065208702_00138178AGIIARJL/mindstudio_profiler_output/op_summary_20261204065218.csv",
+          "warmup_us": [
+            470.935,
+            445.852
+          ],
+          "samples_us": [
+            448.872,
+            445.782,
+            446.982,
+            443.948,
+            446.694,
+            446.597,
+            449.164,
+            447.388,
+            445.797,
+            442.755
+          ]
+        }
+      ],
+      "p50_us": 446.57399999999996,
+      "p95_us": 449.20689999999996
+    },
+    "pwc-32": {
+      "case": "pwc",
+      "aiv": 32,
+      "fixture_sha256": "2444d097cf3fca581eeda8844282a3b173e7c751772814094b70bb44d05b2791",
+      "device_input_sha256": "4f2785dd77c471c437263b81e2798c71f26569a1776dae3fc8cad4ef0be161ea",
+      "device_output_sha256": "f2a57d6a26e338da5bf9f24a807f0ecdf6011b9a0dfaa29d6ab08d433d167ed3",
+      "max_abs_state_error": 1.4901161193847656e-07,
+      "conv_exact": true,
+      "rounds": [
+        {
+          "report": "prof-pwc-32-1/PROF_000001_20261204065123028_00135517QOGOPPRH/mindstudio_profiler_output/op_summary_20261204065144.csv",
+          "warmup_us": [
+            815.962,
+            764.018
+          ],
+          "samples_us": [
+            764.89,
+            765.055,
+            761.737,
+            766.039,
+            765.747,
+            766.63,
+            770.426,
+            766.358,
+            766.214,
+            768.206
+          ]
+        },
+        {
+          "report": "prof-pwc-32-2/PROF_000001_20261204065146291_00137057LOENDBEF/mindstudio_profiler_output/op_summary_20261204065206.csv",
+          "warmup_us": [
+            817.607,
+            762.786
+          ],
+          "samples_us": [
+            764.089,
+            763.217,
+            765.032,
+            765.478,
+            763.812,
+            765.199,
+            765.037,
+            764.389,
+            762.787,
+            761.564
+          ]
+        }
+      ],
+      "p50_us": 765.046,
+      "p95_us": 768.317
+    },
+    "pwc-64": {
+      "case": "pwc",
+      "aiv": 64,
+      "fixture_sha256": "2444d097cf3fca581eeda8844282a3b173e7c751772814094b70bb44d05b2791",
+      "device_input_sha256": "4f2785dd77c471c437263b81e2798c71f26569a1776dae3fc8cad4ef0be161ea",
+      "device_output_sha256": "f2a57d6a26e338da5bf9f24a807f0ecdf6011b9a0dfaa29d6ab08d433d167ed3",
+      "max_abs_state_error": 1.4901161193847656e-07,
+      "conv_exact": true,
+      "rounds": [
+        {
+          "report": "prof-pwc-64-1/PROF_000001_20261204065052510_00133135QKJKMOGC/mindstudio_profiler_output/op_summary_20261204065107.csv",
+          "warmup_us": [
+            677.626,
+            669.933
+          ],
+          "samples_us": [
+            659.753,
+            660.617,
+            663.104,
+            663.934,
+            662.368,
+            658.249,
+            669.404,
+            660.66,
+            665.087,
+            661.325
+          ]
+        },
+        {
+          "report": "prof-pwc-64-2/PROF_000001_20261204065220955_00138960HEKKOMDA/mindstudio_profiler_output/op_summary_20261204065234.csv",
+          "warmup_us": [
+            676.907,
+            663.118
+          ],
+          "samples_us": [
+            660.808,
+            660.15,
+            662.546,
+            660.932,
+            661.483,
+            658.762,
+            666.074,
+            658.573,
+            663.139,
+            661.805
+          ]
+        }
+      ],
+      "p50_us": 661.404,
+      "p95_us": 666.2405
+    }
+  }
+}

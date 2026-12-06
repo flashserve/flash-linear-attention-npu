@@ -668,6 +668,10 @@ class StableOnlyCoverageTest(unittest.TestCase):
     def test_missing_implementation(self):
         self.assert_mutation("stable_ops.cpp", 'm.impl("npu_new_op", &boxed_adapter<run_npu_new_op>);', "", "missing its impl")
 
+    def test_unknown_dispatch_overload_is_reported(self):
+        self.assert_mutation("_stable.py", '_op("npu_new_op")(', '_op("npu_new_op").other(',
+                             "npu_new_op.other: dispatcher call has no schema")
+
     def test_wrong_implementation_name(self):
         self.assert_mutation("stable_ops.cpp", 'm.impl("npu_new_op"', 'm.impl("npu_wrong_op"', "implementation has no registered schema")
 

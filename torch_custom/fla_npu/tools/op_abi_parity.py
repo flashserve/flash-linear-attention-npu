@@ -70,7 +70,7 @@ _OWNERSHIP_VIOLATION_RE = re.compile(
     r"to<\s*AtenTensorHandle\s*>\(\s*stack\s*\[")
 _OWNERSHIP_CONSUME_RE = re.compile(r"to<\s*Tensor\s*>\(\s*stack\s*\[")
 _BOXED_REGISTRATION_RE = re.compile(
-    r'm\.impl\(\s*"([a-z0-9_]+)"\s*,\s*&(?:\w+::)*'
+    r'm\.impl\(\s*"([a-z0-9_]+(?:\.[a-z0-9_]+)?)"\s*,\s*&(?:\w+::)*'
     r'boxed_adapter<\s*(run_[a-z0-9_]+)\s*>\s*\)', re.S)
 
 
@@ -211,6 +211,8 @@ def evaluate() -> dict:
             candidates = [name for name in signatures
                           if name.startswith("run_")
                           and (name.endswith(op) or name.endswith(op[4:]))]
+            if op in generic_adapters and generic_adapters[op] in signatures:
+                candidates = [generic_adapters[op]]
             if not candidates:
                 problems.append(
                     f"{op}: no adapter signature found in {source.name}")
