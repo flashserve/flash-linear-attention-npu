@@ -1,3 +1,4 @@
+#include "kda_layer_tables.h"
 #include <algorithm>
 #include <cstring>
 #include <initializer_list>
@@ -78,11 +79,13 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     for (size_t i = 0; i < 7; ++i) {
         const auto *shape = context->GetInputShape(i);
         const auto *desc = context->GetInputDesc(i);
-        if (shape == nullptr || desc == nullptr || desc->GetDataType() != ge::DT_INT64 ||
-            (!IsVector(shape->GetOriginShape(), *d) &&
-             !(i == 0 && IsShape(shape->GetOriginShape(), {*d, 5})) &&
-             !(i == 2 && IsShape(shape->GetOriginShape(), {*d, 4})))) {
-            return Reject(context, "address_stride_tables", "Expected INT64 layer tables, state [D] or [D,5], correction strides [D] or [D,4].");
+        const auto &table = LayerTables[i];
+        if (!shape || !desc || desc->GetDataType() != ge::DT_INT64 ||
+            !MatchesLayerTable(shape->GetOriginShape(), *d, table)) {
+            const std::string reason = "Expected INT64 " + LayerTableShape(*d, table) + ", got GE dtype " +
+                (desc ? std::to_string(desc->GetDataType()) : "missing") + " and shape " +
+                (shape ? ActualShape(shape->GetOriginShape()) : "missing");
+            return Reject(context, table.name, reason.c_str());
         }
     }
     const auto *stateShape = context->GetInputShape(7);
@@ -106,10 +109,18 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
               !IsShape(convShape->GetOriginShape(), {*p, *w, *c})) {
         return Reject(context, "conv_state", "Shape does not match selected physical layout.");
     }
-    if (!IsShape(kShape->GetOriginShape(), {*d, *p, *h, *s, KeyDim}) ||
-        !IsShape(gShape->GetOriginShape(), {*d, *p, *h, *s, KeyDim}) ||
+    const auto &keyShape = kShape->GetOriginShape();
+    if (keyShape.GetDimNum() != 5) return Reject(context, "k", "Expected rank 5 [D,P,HK,S,128].");
+    const int64_t keyHeads = keyShape.GetDim(2);
+    if (keyHeads <= 0 || *h % keyHeads != 0) {
+        const std::string reason = "Expected HV to be a positive multiple of HK with HK > 0, got HV=" +
+            std::to_string(*h) + ", HK=" + std::to_string(keyHeads);
+        return Reject(context, "k", reason.c_str());
+    }
+    if (!IsShape(kShape->GetOriginShape(), {*d, *p, keyHeads, *s, KeyDim}) ||
+        !IsShape(gShape->GetOriginShape(), {*d, *p, keyHeads, *s, KeyDim}) ||
         kDesc->GetDataType() != gDesc->GetDataType()) {
-        return Reject(context, "k/g", "k and g must have equal dtype and shape [D,P,H,S,128].");
+        return Reject(context, "k/g", "k and g must have equal dtype and shape [D,P,HK,S,128].");
     }
     for (size_t input = 7; input <= 11; ++input) {
         const auto *desc = context->GetInputDesc(input);
@@ -166,11 +177,22 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
         pcw ? 0U : 1U, stateDesc->GetDataType() == ge::DT_BF16,
         correctionDesc->GetDataType() == ge::DT_BF16, kDesc->GetDataType() == ge::DT_BF16,
         convDesc->GetDataType() == ge::DT_BF16};
+    tiling.valueHeadsPerKeyHead = static_cast<uint64_t>(*h / keyHeads);
     tiling.stateFields = context->GetInputShape(0)->GetOriginShape().GetDimNum() == 2 ? 5 : 1;
     tiling.correctionFields = context->GetInputShape(2)->GetOriginShape().GetDimNum() == 2 ? 4 : 1;
     for (size_t i = 0; i < 7; ++i) {
         uint64_t pitch[2]{};
-        if (!ReadStrides(context, i, pitch)) return Reject(context, "layer_tables", "Invalid table strides.");
+        if (!ReadStrides(context, i, pitch)) {
+            const auto *strides = context->GetInputStride(i);
+            std::string actual = "[";
+            if (strides) for (size_t axis = 0; axis < strides->GetDimNum(); ++axis) {
+                if (axis) actual += ",";
+                actual += std::to_string(strides->GetStride(axis));
+            }
+            const auto reason = "Expected representable non-negative strides for shape " +
+                ActualShape(context->GetInputShape(i)->GetOriginShape()) + ", got " + actual + "]";
+            return Reject(context, LayerTables[i].name, reason.c_str());
+        }
         tiling.tablePitch[i] = pitch[0];
         if (i == 0) tiling.stateFieldPitch = pitch[1];
         if (i == 2) tiling.correctionFieldPitch = pitch[1];

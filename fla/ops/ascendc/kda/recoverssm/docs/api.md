@@ -13,7 +13,7 @@
 
 ## 支持范围
 
-`D` 为层数，`P` 为状态块容量，`H` 为每层 head 数，`V` 和 `K` 为状态矩阵行数和列数，`S` 为每块缓存的 token 容量，`B` 为请求数。A2/A3/A5 使用同一接口，支持 FP32 和 BF16，固定 `K=V=128`。K/G 视图可以共用紧密存储，也可以在相邻块间留有填充。
+`D` 为层数，`P` 为状态块容量，`HV` 为状态和 correction 的 head 数，`HK` 为 K/G 的 head 数，`V` 和 `K` 为状态矩阵行数和列数，`S` 为每块缓存的 token 容量，`B` 为请求数。A2/A3/A5 使用同一接口，支持 FP32 和 BF16，固定 `K=V=128`。K/G 视图可以共用紧密存储，也可以在相邻块间留有填充。
 
 ## 主 case
 
@@ -27,20 +27,20 @@ Commit 按请求读取五个长度为 16 的元数据数组。每个有效请求
 
 | 参数 | Shape | Dtype | 语义 |
 | --- | --- | --- | --- |
-| `initial_state` | 长度为 `D` 的张量列表，每项 `[P,H,V,K]` | FP32 / BF16 | `initial_state[d]` 是第 `d` 层可原位更新的状态池。 |
+| `initial_state` | 长度为 `D` 的张量列表，每项 `[P,HV,V,K]` | FP32 / BF16 | `initial_state[d]` 是第 `d` 层可原位更新的状态池。 |
 | `conv_state` | 长度为 `D` 的张量列表，每项逻辑形状 `[P,C,W]` | FP32 / BF16 | 第 `d` 层可原位更新的卷积状态池，`C` 为通道数，`W` 为时间轴容量。 |
-| `correction` | 长度为 `D` 的张量列表，每项 `[P,H,S,V]` | FP32 / BF16 | `correction[d]` 是第 `d` 层 Verify 生成的校正向量，已应用 beta。 |
-| `k` | `[D,P,H,S,K]` 视图 | FP32 / BF16 | 拼接缓存中 k 的逻辑首地址。 |
-| `g` | `[D,P,H,S,K]` 视图 | FP32 / BF16 | 同一拼接缓存中 g 的逻辑首地址。 |
+| `correction` | 长度为 `D` 的张量列表，每项 `[P,HV,S,V]` | FP32 / BF16 | `correction[d]` 是第 `d` 层 Verify 生成的校正向量，已应用 beta。 |
+| `k` | `[D,P,HK,S,K]` 视图 | FP32 / BF16 | 拼接缓存中 k 的逻辑首地址。 |
+| `g` | `[D,P,HK,S,K]` 视图 | FP32 / BF16 | 同一拼接缓存中 g 的逻辑首地址。 |
 | `state_indices` | `[B]` | INT32 | 每个请求的源状态块编号。 |
 | `commit_lens` | `[B]` | INT32 | 每个请求重放的有效 token 数。 |
 | `final_state_indices` | `[B]` | INT32 | 每个请求最终状态的目标块编号。 |
 | `boundary_state_indices` | `[B]` | INT32 | 每个请求边界快照的目标块编号；无边界时为无效块哨兵。 |
 | `boundary_recovery_lens` | `[B]` | INT32 | 从源状态重放到边界快照所需 token 数；无边界时为 0。 |
 
-initial_state、correction 和 conv_state 按层分开存储，列表长度均为 `D`，同类张量各层的 shape 和 dtype 一致。initial_state、correction 和 conv_state 的每一层均使用该视图各轴的元素步长。可写视图的不同逻辑元素必须对应不同存储位置；调用方须保证跨层和跨请求没有读写冲突。五个请求向量各自使用 stride(0)。调用层从每个张量提取地址和 stride，生成内部寻址表。initial_state 输入输出 dtype 相同；递推 FP32。correction、k、g 各自可为 FP32 或 BF16，k/g dtype 相同。所有张量位于同一设备。拟定首版支持 `D,P,H>=1`、`B>=1`、固定 `K=V=128` 和 `S>=0`，不设固定 token 重放长度上限；实际 T 受输入缓存容量、INT32 元数据和地址可表示范围约束。A2/A3 每个任务的两个 AIV 各处理 64 行，A5 一个 AIV 处理完整状态。请求元数据由上游提交计划阶段生成，kernel 不接收 packed plan。
+initial_state、correction 和 conv_state 按层分开存储，列表长度均为 `D`，同类张量各层的 shape 和 dtype 一致。initial_state、correction 和 conv_state 的每一层均使用该视图各轴的元素步长。可写视图的不同逻辑元素必须对应不同存储位置；调用方须保证跨层和跨请求没有读写冲突。五个请求向量各自使用 stride(0)。调用层从每个张量提取地址和 stride，生成内部寻址表。initial_state 输入输出 dtype 相同；递推 FP32。correction、k、g 各自可为 FP32 或 BF16，k/g dtype 相同。所有张量位于同一设备。支持 `D,P,HK,HV>=1`、`HV % HK == 0`、`B>=1`、固定 `K=V=128` 和 `S>=0`，不设固定 token 重放长度上限；实际 T 受输入缓存容量、INT32 元数据和地址可表示范围约束。A2/A3 每个任务的两个 AIV 各处理 64 行，A5 一个 AIV 处理完整状态。请求元数据由上游提交计划阶段生成，kernel 不接收 packed plan。
 
-`k` 和 `g` 是同一块 `[k | g]` 存储的两个视图，二者逻辑首地址分别作为参数传入。非空缓存要求同一底层存储且 g 的逻辑首元素在 k 后方 K 个元素。Host 分别读取两个视图的 D/P/H/S/K 轴步长。对于视图 x，坐标的地址为 x 的逻辑首地址加各轴「索引 × stride」之和，再按元素大小换算。S=0 时没有缓存元素需要寻址。
+`k` 和 `g` 是同一块 `[k | g]` 存储的两个视图，二者逻辑首地址分别作为参数传入。非空缓存要求同一底层存储且 g 的逻辑首元素在 k 后方 K 个元素。Host 分别读取两个视图的 D/P/HK/S/K 轴步长。对于视图 x，坐标的地址为 x 的逻辑首地址加各轴「索引 × stride」之和，再按元素大小换算。S=0 时没有缓存元素需要寻址。
 
 `conv_state` 与 `state`、`correction` 按相同层顺序提供。`conv_state_layout` 统一指定各层物理轴序，`PCW` 对应 `[P,C,W]`，`PWC` 对应 `[P,W,C]`。各层共享 `P,C,W`，三轴 stride 均可逐层变化。Host 按轴序从 descriptor 读取块、通道和时间 stride。`S` 是 Verify 缓存容量，允许为 0；每个目标保留的历史长度为 `F=W-S+1`，须满足 `F>0`。当 `S=0` 时只能提交 `T=0` 的空请求，不访问缓存或执行卷积窗口整理。`T=0` 的请求跳过状态与卷积写入。提交长度满足 `0<=T<=S`，S 和 T 不设固定上限，实际范围受张量容量、INT32 元数据和地址可表示范围约束。
 
@@ -57,7 +57,7 @@ initial_state、correction 和 conv_state 按层分开存储，列表长度均�
 
 ### 2.4 数学语义
 
-对每个有效请求的每层每 head，将源块解码为 FP32 状态 `S0[V,K]`，按本地 token 序号从 0 重放 `commit_len` 个 token。Verify 将归一化 key 和逐列 log-decay 分别写入同一 token 存储的前后半段，并将 beta 已应用的校正向量写入 `correction`。
+对每个有效请求的每层每个 value head `hv`，取 `hk = hv // (HV // HK)`。同组相邻 value head 共享 `k[hk]` 和 `g[hk]`，并各自使用 `correction[hv]`。对该 value head，将源块解码为 FP32 状态 `S0[V,K]`，按本地 token 序号从 0 重放 `commit_len` 个 token。Verify 将归一化 key 和逐列 log-decay 分别写入同一 token 存储的前后半段，并将 beta 已应用的校正向量写入 `correction`。
 
 ```text
 decay[t,j] = exp(g[t,j])
@@ -101,18 +101,18 @@ aclnnStatus aclnnKdaRecoverssmCommitCompactFused(
 
 Python 适配层从逐层列表生成七张设备地址与步长表，Stable ABI 将这些表和第 0 层参考张量传给 ACLNN。布局编码为 PCW=0、PWC=1。`GetWorkspaceSize` 创建 executor 并返回所需 workspace 大小，执行入口在指定 stream 上提交融合 kernel。调用方需保持设备表、各层张量及 workspace 有效至执行结束。[ACLNN 声明](../op_host/op_api/aclnn_kda_recoverssm_commit_compact_fused.h)
 
-公开 Python 签名见上文。原有两段式 ACLNN 接口继续接收七张设备表，直接调用者负责确保每层张量与参考描述相符。Python 使用成对的 `aclnnKdaRecoverssmCommitCompactFusedV2GetWorkspaceSize` 和 `aclnnKdaRecoverssmCommitCompactFusedV2`。V2 查询入口在 `convLayout` 后接收 `const aclIntArray *layerDescriptors`。前三个整数依次为 state、conv、correction 的列表长度，后续每条记录为角色、该描述首次出现的层号、设备号、ACL dtype、rank 和五个元素维度（空余维填 0）。角色 0–9 依次对应公开签名的十个位置参数；K/G 和请求的层号均为 0。[V2 接口声明](../op_host/op_api/aclnn_kda_recoverssm_commit_compact_fused_v2.h)
+公开 Python 签名见上文。原有两段式 ACLNN 接口继续接收七张设备表，直接调用者负责确保每层张量与参考描述相符。Python 使用成对的 `aclnnKdaRecoverssmCommitCompactFusedV2GetWorkspaceSize` 和 `aclnnKdaRecoverssmCommitCompactFusedV2`。V2 查询入口在 `convLayout` 后接收 `const aclIntArray *layerDescriptors`。前三个整数依次为 state、conv、correction 的列表长度，后续每条记录为角色、该描述首次出现的层号、设备号、ACL dtype、rank 和五个元素维度（空余维填 0）。角色 10、11 分别标识 `requires_grad=True` 的 initial_state 和 conv_state。旧版 V2 会将这两个角色作为非法描述拒绝。可写状态要求 `requires_grad=False`，否则 V2 返回 `161002` 并报告角色及首个违规层号。角色 0–9 依次对应公开签名的十个位置参数；K/G 和请求的层号均为 0。[V2 接口声明](../op_host/op_api/aclnn_kda_recoverssm_commit_compact_fused_v2.h)
 
 
 | `GetWorkspaceSize` 参数（按实参顺序） | 类型、形状与含义 |
 | --- | --- |
-| `stateBases` | 设备 INT64[D,5]，每行是该层逻辑首地址及 P/H/V/K 四轴元素步长。兼容 INT64[D] 首地址表，此形式所有层沿用 initialStateRef 的四轴步长。 |
-| `correctionBases`、`correctionBlockStrides` | 前者为 INT64[D] 逻辑首地址，后者为 INT64[D,4] 的 P/H/S/V 元素步长。兼容 INT64[D] 的 P 轴步长表，此形式其余三轴沿用 correctionRef。 |
+| `stateBases` | 设备 INT64[D,5]，每行是该层逻辑首地址及 P/HV/V/K 四轴元素步长。兼容 INT64[D] 首地址表，此形式所有层沿用 initialStateRef 的四轴步长。 |
+| `correctionBases`、`correctionBlockStrides` | 前者为 INT64[D] 逻辑首地址，后者为 INT64[D,4] 的 P/HV/S/V 元素步长。兼容 INT64[D] 的 P 轴步长表，此形式其余三轴沿用 correctionRef。 |
 | `convBases`、`convBlockStrides`、`convChannelStrides`、`convTokenStrides` | 四张设备 INT64[D] 表。依次为各层卷积池首地址，以及沿块、通道、时间轴移动一步的元素数。 |
 | `initialStateRef`、`correctionRef`、`convStateRef` | 第 0 层的三个张量，分别提供形状和 dtype。 |
-| `k`、`g` | 拼接缓存的两个 `[D,P,H,S,K]` 视图，dtype 相同。 |
+| `k`、`g` | 拼接缓存的两个 `[D,P,HK,S,K]` 视图，dtype 相同。 |
 | `stateIndices`、`commitLens`、`finalStateIndices`、`boundaryStateIndices`、`boundaryRecoveryLens` | 五个设备 INT32[B] 数组，每个请求分别给出源块、提交长度、最终目标、边界目标和边界重放长度。 |
-| `layers`、`blocks`、`heads`、`channels`、`history`、`cacheTokens` | 六个 INT64 标量，依次是 D、P、H、C、W、S。 |
+| `layers`、`blocks`、`heads`、`channels`、`history`、`cacheTokens` | 六个 INT64 标量，依次是 D、P、HV、C、W、S。HK 取自 `k.shape[2]`。 |
 | `convLayout` | INT64 布局码，PCW 为 0，PWC 为 1。 |
 | `initialStateOut`、`convStateOut` | 两个输出 descriptor。Stable ABI 分别传入 `initialStateRef` 和 `convStateRef`，各层的实际更新通过地址表原位写入。 |
 | `workspaceSize`、`executor` | host 输出参数。`uint64_t*` 接收所需工作区字节数，`aclOpExecutor**` 接收执行计划。 |
@@ -162,7 +162,7 @@ fla_npu.ops.ascendc.kda_recoverssm_commit_compact_fused(
 import torch
 from fla_npu.ops.ascendc import kda_recoverssm_commit_compact_fused
 
-# kg 是 Verify 已写好的 [D,P,H,S,2,K] 缓存。
+# kg 是 Verify 已写好的 [D,P,HK,S,2,K] 缓存。
 k, g = kg.unbind(dim=-2)
 device = initial_state[0].device
 state_indices = torch.tensor([1], dtype=torch.int32, device=device)
@@ -196,7 +196,7 @@ KDA 块 2 保存第 2 步后的状态，块 1 保存第 4 步后的状态。卷�
 
 请求数组始终传入且 `B>=1`。`T=0` 为空请求，融合 Stage 跳过并忽略其余索引。ACLNN 返回的错误通过公开 Python 入口以 `RuntimeError` 上报。`conv_state_layout` 为必传关键字，仅接受 `PCW`、`PWC`。其他布局值转为内部码 `-1`，ACLNN 对非法布局码返回 `ACLNN_ERR_PARAM_INVALID`（`161002`），诊断包含 `conv_state_layout`、实际布局码及合法取值。`S>W` 同样由 ACLNN 报 `161002`，参数名为 `dimensions`。
 
-Python 组装地址表时记录每个列表的长度，以及每组不同 shape、dtype 和设备首次出现的层号。Stable 通过 V2 将这份 CPU 描述表传给 ACLNN。V2 在创建 executor 前检查逐层约束、K/G 和五个请求张量，随后使用同一融合 kernel。违反这些参数约束时，Python 收到带 `161002`、参数名和失败原因的 `RuntimeError`。
+Python 组装地址表时记录每个列表的长度，以及每组不同 shape、dtype、设备和可写状态梯度标志首次出现的层号。Stable 通过 V2 将这份 CPU 描述表传给 ACLNN。V2 在创建 executor 前检查逐层约束、K/G 和五个请求张量，随后使用同一融合 kernel。违反这些参数约束时，Python 收到带 `161002`、参数名和失败原因的 `RuntimeError`。
 
 融合 kernel 在计算状态和缓存地址前检查记录的有效长度、索引和边界关系，各自跳过非法请求。设备端只返回整体执行状态。跨请求约束及有限值域由调用方保证，违反该前提的调用行为未定义。
 
@@ -229,7 +229,7 @@ Python 组装地址表时记录每个列表的长度，以及每组不同 shape�
 | 编号 | 公式未规定 | 参考实现与测试依据 | A2/A3/A5 首版假设 |
 | --- | --- | --- | --- |
 | A1 | 算子入口、调用边界、多层组织 | `KDARecoverSSMCommitContext.commit` 准备请求元数据，再提交 KDA 状态并压缩卷积缓存。Verify 单独运行并写出 correction、normalized k 和 log-decay g。[实现](../recoverssm.py2#L1058) · [测试](../test_kda.py#L731) | 一次调用按同一 stream 顺序原位更新 state 和 conv_state。上游负责 Verify 和五个请求数组的生成。 |
-| A2 | shape、layout、stride、head 对应与目标型号 | 提交 kernel 按层、head 和 V 行片寻址，覆盖完整 K。上下文支持各层独立基址及块步长。测试使用两层、两请求、四 head、K=V=128、每块缓存 8 个 token。[实现](../recoverssm.py2#L560) · [测试](../test_kda.py#L605) | 目标为 `ascend910b`、`ascend910_93` 和 `ascend950`。KDA 采用 V-first 和一一对应的 key/value head，按层传入独立状态张量。A2/A3 每个任务由两个 AIV 各处理 64 行，A5 每个任务由一个 AIV 处理完整 state，卷积按通道分核并支持 PCW 和 PWC。拟定范围为 K=V=128、S>=0，不设固定 token 重放上限；A2/A3 两个 16-token 输入槽，A5 A2/A3 两个 16-token 输入槽、A5 两个 8-token 输入槽循环处理任意长度，实际 T 受输入缓存容量和元数据范围约束。参考测试覆盖 S=8；更长缓存及长序列分批尚待验证。三份列表的 descriptor 接入待验证。 |
+| A2 | shape、layout、stride、head 对应与目标型号 | 提交 kernel 按层、head 和 V 行片寻址，覆盖完整 K。上下文支持各层独立基址及块步长。测试使用两层、两请求、四 head、K=V=128、每块缓存 8 个 token。[实现](../recoverssm.py2#L560) · [测试](../test_kda.py#L605) | 目标为 `ascend910b`、`ascend910_93` 和 `ascend950`。KDA 采用 V-first 和按 `HV/HK` 分组的 key/value head，按层传入独立状态张量。A2/A3 每个任务由两个 AIV 各处理 64 行，A5 每个任务由一个 AIV 处理完整 state，卷积按通道分核并支持 PCW 和 PWC。拟定范围为 K=V=128、S>=0，不设固定 token 重放上限；A2/A3 两个 16-token 输入槽，A5 A2/A3 两个 16-token 输入槽、A5 两个 8-token 输入槽循环处理任意长度，实际 T 受输入缓存容量和元数据范围约束。参考测试覆盖 S=8；更长缓存及长序列分批尚待验证。三份列表的 descriptor 接入待验证。 |
 | A3 | 缓存坐标、接受长度、空请求和边界块计算 | 元数据准备阶段将接受数裁剪到请求长度及 speculative window；replay 从源块 token 0 开始。测试接受长度为 2/8。对齐时已计算 4 个 token、块长为 8，第二个请求提交第 4 步快照。[实现](../recoverssm.py2#L250) · [测试](../test_kda.py#L764) | 五个请求数组分别传递 source、commit length、final target、boundary target 和 boundary prefix length。commit_len=0 跳过；无边界由哨兵索引和 recovery length 0 表示。 |
 | A4 | 状态别名、非法元数据、跨请求冲突与并发 | 普通模式把最终状态写回源块。对齐测试中第二个请求仍把最终状态写回源块，同时写入独立边界块。参考提交 kernel 会跳过无效源、无效最终目标或零长度，边界 store 缺少显式目标校验。[实现](../recoverssm.py2#L569) · [测试](../test_kda.py#L782) | 同请求允许源与某个目标重合，边界与最终目标须不同。调用方排除跨请求读写及写写冲突。融合 Stage 验证五个元数据字段，再访问对应状态池和缓存。Verify 缓存、元数据、提交和状态消费按 stream 顺序或 event 排序。 |
 | A5 | 缓存 dtype、有限值域和非有限值处理 | Verify 输出 correction/k/g 的 FP32 缓存。原始 q/k/v/g/beta 仍可为 BF16；state 输入为 FP32 或 BF16，提交递推为 FP32 并在快照写回时转换为 state dtype。Verify 的门控仍支持 None 与 -5.0。[实现](../recoverssm.py2#L647) · [测试](../test_kda.py#L579) · [测试张量](../test_kda.py#L677) | commit 不接收 A_log、dt_bias 或 lower_bound，也不重算 key 归一化及门控。 |

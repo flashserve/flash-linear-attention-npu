@@ -198,6 +198,11 @@ private:
             (block * stateLayout_.block + head * stateLayout_.head + rowStart * stateLayout_.row);
     }
 
+    __aicore__ inline uint64_t KeyHead(uint64_t valueHead) const
+    {
+        return data_.valueHeadsPerKeyHead == 1 ? valueHead : valueHead / data_.valueHeadsPerKeyHead;
+    }
+
     __aicore__ inline uint64_t CacheOffset(const uint64_t *pitch, int32_t block, uint64_t head, uint32_t token) const
     {
         return layer_ * pitch[0] + block * pitch[1] + head * pitch[2] + token * pitch[3];
@@ -375,12 +380,13 @@ private:
         auto key = slot == 0 ? k0_.Get<float>() : k1_.Get<float>();
         auto gate = slot == 0 ? g0_.Get<float>() : g1_.Get<float>();
         auto correction = slot == 0 ? c0_.Get<float>() : c1_.Get<float>();
+        const uint64_t keyHead = KeyHead(head);
         const uint64_t firstCorrection = correctionBlockBase_ + sizeof(Correction) *
             (head * data_.correctionHeadStride + tokenStart * data_.correctionTokenStride +
              rowStart * data_.correctionVStride);
         for (uint32_t token = 0; token < count; ++token) {
-            auto kSource = k_[CacheOffset(data_.keyPitch, source, head, tokenStart + token)];
-            auto gSource = g_[CacheOffset(data_.gatePitch, source, head, tokenStart + token)];
+            auto kSource = k_[CacheOffset(data_.keyPitch, source, keyHead, tokenStart + token)];
+            auto gSource = g_[CacheOffset(data_.gatePitch, source, keyHead, tokenStart + token)];
             const uint32_t keyOffset = std::is_same_v<Kg, bfloat16_t> ? token * KeyDim / 2 : token * KeyDim;
             TransferVector<true>(kSource, key[keyOffset].template ReinterpretCast<Kg>(), KeyDim, data_.keyPitch[4]);
             TransferVector<true>(gSource, gate[keyOffset].template ReinterpretCast<Kg>(), KeyDim, data_.gatePitch[4]);
@@ -452,11 +458,12 @@ private:
             LoadBatch(item.source, head, 0, item.tokens, slot, rowStart);
             return;
         }
+        const uint64_t keyHead = KeyHead(head);
         GlobalTensor<float> keys, gates, corrections;
         keys.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(reinterpret_cast<uint64_t>(k_.GetPhyAddr())) +
-                             CacheOffset(data_.keyPitch, item.source, head, 0));
+                             CacheOffset(data_.keyPitch, item.source, keyHead, 0));
         gates.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(reinterpret_cast<uint64_t>(g_.GetPhyAddr())) +
-                              CacheOffset(data_.gatePitch, item.source, head, 0));
+                              CacheOffset(data_.gatePitch, item.source, keyHead, 0));
         corrections.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(correctionBlockBase_) +
             head * data_.correctionHeadStride + rowStart * data_.correctionVStride);
         const auto count = static_cast<uint16_t>(item.tokens);

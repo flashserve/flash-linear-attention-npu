@@ -29,7 +29,14 @@ def replay_layer(initial_state, conv_state, correction, packed_kg, requests, lay
     target_history = conv_out if layout == "pcw" else conv_out.transpose(1, 2)
     width = source_history.size(2) - correction.size(2) + 1
     key, log_decay = packed_kg.float().unbind(dim=-2)
+    value_heads, key_heads = initial_state.size(1), key.size(1)
+    if key_heads < 1 or value_heads < 1 or value_heads % key_heads:
+        raise ValueError(f"Expected HV to be a positive multiple of HK, got HV={value_heads}, HK={key_heads}")
     decay = log_decay.exp()
+    if value_heads != key_heads:
+        group = value_heads // key_heads
+        key = key.repeat_interleave(group, dim=1)
+        decay = decay.repeat_interleave(group, dim=1)
     correction = correction.float()
 
     blocks, _, tokens, _ = correction.shape

@@ -733,13 +733,16 @@ def npu_kda_recoverssm_commit_compact_fused(
         seen = set()
         for layer, item in enumerate(group):
             tensor = isinstance(item, torch.Tensor)
-            key = (item.device, item.dtype, item.shape) if tensor else None
+            writable_grad = tensor and role < 2 and item.requires_grad
+            key = (item.device, item.dtype, item.shape, writable_grad) if tensor else None
             if key in seen:
                 continue
             seen.add(key)
             dev = (item.device.index if item.device.type == "npu" else -1) if tensor else -1
             dims = tuple(item.shape[:5]) if tensor else ()
-            manifest.extend((role, layer, dev, acl_types.get(item.dtype, -1) if tensor else -1,
+            # Older V2 readers reject unknown roles before launching the kernel.
+            desc_role = len(roles) + role if writable_grad else role
+            manifest.extend((desc_role, layer, dev, acl_types.get(item.dtype, -1) if tensor else -1,
                              item.ndim if tensor else -1, *dims, *((0,) * (5 - len(dims)))))
 
     layout_code = {"PCW": 0, "PWC": 1}.get(conv_state_layout, -1) if isinstance(conv_state_layout, str) else -1
@@ -750,8 +753,6 @@ def npu_kda_recoverssm_commit_compact_fused(
     channels, history = conv_shape[channel_axis], conv_shape[history_axis]
     cache_tokens = (*correction0.shape, 0, 0, 0)[2]
 
-    if any(isinstance(t, torch.Tensor) and t.requires_grad for group in roles[:2] for t in group):
-        raise RuntimeError("kda_recoverssm_commit_compact_fused mutates state tensors in place")
     states, convs, corrections = ([transport(t) for t in group] for group in roles[:3])
 
     def strides(tensors, rank):

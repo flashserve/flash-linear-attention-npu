@@ -61,6 +61,7 @@ struct CommitTiling {
     uint64_t requestPitch[5];
     uint64_t keyPitch[5];
     uint64_t gatePitch[5];
+    uint64_t valueHeadsPerKeyHead;
 };
 
 struct CommitCompileInfo {};

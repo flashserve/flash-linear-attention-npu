@@ -40,6 +40,22 @@ def check_descriptor_tables(device):
         torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
     print("PASS strided ACLNN address and stride tables", flush=True)
 
+    names = ("stateBases", "correctionBases", "correctionBlockStrides", "convBases",
+             "convBlockStrides", "convChannelStrides", "convTokenStrides")
+    for index, name in enumerate(names):
+        for invalid in ("dtype", "shape"):
+            def bad_table(*args):
+                tables = list(args[:7])
+                table = tables[index]
+                tables[index] = (table.int() if invalid == "dtype" else
+                                 torch.empty((2, 3), dtype=table.dtype, device=table.device))
+                return dispatcher(*tables, *args[7:-2], args[-1])
+
+            bad_table.layers = bad_table
+            with patch.object(_stable, "_op", return_value=bad_table):
+                expect_parameter_error(spec, device, name, "INT64", "got", "INT32" if invalid == "dtype" else "[2,3]")
+    print("PASS all seven ACLNN tables reject wrong dtype and shape (14 checks)", flush=True)
+
     def split_cache(*args):
         return dispatcher(*args[:11], args[11].clone(), *args[12:-2], args[-1])
 
@@ -139,6 +155,15 @@ def check_request_and_layer_contracts(device):
     rejected(lambda: invoke(c=[conv]), "conv_state[0]", "device", "-1")
     rejected(lambda: invoke(s=[None]), "initial_state[0]", "non-tensor")
     rejected(lambda: invoke(c=[cv[0].squeeze(-1)]), "conv_state[0]", "rank 3", "got 2")
+    for role, index in (("initial_state", 1), ("conv_state", 0)):
+        states, convs = list(st * 2), list(cv * 2)
+        writable = states if role == "initial_state" else convs
+        writable[index] = writable[index].detach().requires_grad_()
+        versions = [tensor._version for tensor in states + convs]
+        rejected(lambda: invoke(s=states, c=convs, correction=co * 2),
+                 f"{role}[{index}]", "requires_grad=False", "requires_grad=True")
+        assert versions == [tensor._version for tensor in states + convs]
+    print("PASS writable gradients reach ACLNN before mutation (161002)", flush=True)
     print("PASS public and direct dtype, empty list and heterogeneous later layers", flush=True)
 
 
@@ -152,6 +177,8 @@ def main():
     for layout in ("pcw", "pwc"):
         cases = [dict(strided=name) for name in ("state", "correction", "conv", "kg", "0", "1", "2", "3", "4", "all")]
         cases += [dict(strided="all", bf16=True), dict(strided="all", tokens=0), dict(strided="all", broadcast=True)]
+        cases.extend([dict(strided="none", key_heads=2, value_heads=4),
+                      dict(strided="all", key_heads=2, value_heads=6, tokens=17, history=20, bf16=True)])
         if layout == "pcw":
             cases.append(dict(strided="all", layers=33))  # More tasks than the 950PR AIV count.
         for case in cases:
@@ -164,6 +191,10 @@ def main():
             print("PASS", spec, flush=True)
     check_descriptor_tables(f"npu:{args.device}")
     check_layout_errors(f"npu:{args.device}")
+    for hk, hv in ((2, 3), (0, 2), (4, 2)):
+        expect_parameter_error(dict(layout="pcw", key_heads=hk, value_heads=hv), f"npu:{args.device}",
+                               "multiple", f"HV={hv}", f"HK={hk}")
+    print("PASS invalid head groups (161002)", flush=True)
 
 
 if __name__ == "__main__":

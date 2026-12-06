@@ -22,32 +22,33 @@ kda_recoverssm_commit_compact_fused(
 
 #### 参数、形状与存储布局
 
-`D` 是层数，`P` 是每层状态块容量，`H` 是每层 head 数，`S` 是每块缓存的 token 容量，`B` 是请求数。状态矩阵采用 V-first，`V` 是行数，`K` 是列数。同层 key 和 value 的 head 一一对应。当前支持范围为 `D,P,H >= 1`、`B >= 1`、`S >= 0` 和固定 `K=V=128`。不设固定 token 重放长度上限，两个 token 输入槽循环处理所有 token，实际 T 受输入缓存容量、INT32 元数据和地址可表示范围约束。
+`D` 是层数，`P` 是每层状态块容量，`H=HV` 是每层状态和 correction 的 head 数，`HK` 是打包 K/G 的 head 数，`S` 是每块缓存的 token 容量，`B` 是请求数。状态矩阵采用 V-first，`V` 是行数，`K` 是列数。每组相邻的 `HV/HK` 个 value head 共用一个 key head 及其逐列 gate。要求 `HK>=1` 且 `HV % HK == 0`。当前支持范围为 `D,P,H >= 1`、`B >= 1`、`S >= 0` 和固定 `K=V=128`。不设固定 token 重放长度上限，两个 token 输入槽循环处理所有 token，实际 T 受输入缓存容量、INT32 元数据和地址可表示范围约束。
 
 | 参数 | 形状及 dtype | 含义 |
 | --- | --- | --- |
-| `initial_state` | 长度为 D 的张量列表，每项 `[P,H,V,K]`，FP32 或 BF16 | 按层提供可写状态池，每个块、每个 head 对应一张 `[V,K]` 矩阵 |
+| `initial_state` | 长度为 D 的张量列表，每项 `[P,HV,V,K]`，FP32 或 BF16 | 按层提供可写状态池，每个块、每个 head 对应一张 `[V,K]` 矩阵 |
 | `conv_state` | 长度为 D 的张量列表，每项逻辑形状 `[P,C,W]`，FP32 或 BF16 | 各层可写卷积状态池，C 为通道数，W 为历史缓存长度 |
-| `correction` | 长度为 D 的张量列表，每项 `[P,H,S,V]`，FP32 或 BF16 | Verify 已应用 beta 的校正向量 |
-| `k` | `[D,P,H,S,K]` 视图，FP32 或 BF16 | 每个 token 的归一化 key |
-| `g` | `[D,P,H,S,K]` 视图，FP32 或 BF16 | 每个 token 的逐列 log-decay |
+| `correction` | 长度为 D 的张量列表，每项 `[P,HV,S,V]`，FP32 或 BF16 | Verify 已应用 beta 的校正向量 |
+| `k` | `[D,P,HK,S,K]` 视图，FP32 或 BF16 | 每个 token 的归一化 key |
+| `g` | `[D,P,HK,S,K]` 视图，FP32 或 BF16 | 每个 token 的逐列 log-decay |
 | `state_indices` | `[B]`，INT32 | 每个请求的源状态块 |
 | `commit_lens` | `[B]`，INT32 | 每个请求的有效重放长度 T |
 | `final_state_indices` | `[B]`，INT32 | 第 T 步状态的目标块 |
 | `boundary_state_indices` | `[B]`，INT32 | 边界快照目标块，无边界时使用无效块哨兵 |
 | `boundary_recovery_lens` | `[B]`，INT32 | 从源块重放到边界所需的长度 L，无边界时为 0 |
 
-所有张量位于同一设备。按层提供的列表使用相同层顺序，同类张量层内 shape 和 dtype 一致，各轴 stride 可逐层不同。调用层提取各层首地址和块 stride，准备设备端寻址表。k 和 g 共享按 token 排列的 `[k | g]` 存储，二者 dtype 相同且为 FP32 或 BF16；g 的逻辑首地址相对 k 偏移 K 个该 dtype 的元素。D 来自列表长度，P/H/V/K 来自 initial_state 的层张量形状，S 来自缓存形状，B 来自请求数组长度。
+所有张量位于同一设备。按层提供的列表使用相同层顺序，同类张量层内 shape 和 dtype 一致，各轴 stride 可逐层不同。调用层提取各层首地址和块 stride，准备设备端寻址表。k 和 g 共享按 token 排列的 `[k | g]` 存储，二者 dtype 相同且为 FP32 或 BF16；g 的逻辑首地址相对 k 偏移 K 个该 dtype 的元素。D 来自列表长度，P/HV/V/K 来自 initial_state 的层张量形状，S 来自缓存形状，B 来自请求数组长度。
 
 卷积状态统一按逻辑 `[P,C,W]` 寻址。`conv_state_layout` 取 `PCW` 时物理轴序为 `[P,C,W]`，取 `PWC` 时为 `[P,W,C]`。所有层共享 P、C、W 和物理轴序，Host 按轴序从各层描述符读取实际 stride。
 
 #### 重放与写回
 
-对每条有效请求，在每层每个 head 上从源块取出 FP32 初态 `X[0]`，读取该源块从 token 0 开始的前 T 项缓存。Verify 已在 k 和 g 中完成归一化和门控，Commit 接口只需要缓存值。
+对每条有效请求，在每层每个 value head `hv` 上从源块取出 FP32 初态 `X[0]`，读取该源块从 token 0 开始的前 T 项缓存。Verify 已在 k 和 g 中完成归一化和门控，Commit 接口只需要缓存值。
 
 ```text
-decay[t,k] = exp(g[t,k])
-X[t+1,v,k] = X[t,v,k] * decay[t,k] + correction[t,v] * k[t,k]
+hk = hv // (HV // HK)
+decay[t,j] = exp(g[hk,t,j])
+X[t+1,v,j] = X[t,v,j] * decay[t,j] + correction[hv,t,v] * k[hk,t,j]
 ```
 
 最终目标块接收 `X[T]`，有效边界目标块接收 `X[L]`。两处输出按 initial_state dtype 写回，BF16 使用最近偶数舍入。保存边界后，仍用 FP32 递推状态继续计算。L=T 时两个目标写入同一时刻的状态。未写块逐位保留。
@@ -85,7 +86,7 @@ flowchart LR
     Compact --> Output[卷积最终历史与可选边界历史]
 ```
 
-`D` 为层数，`B` 为请求数，`H` 为每层 head 数，`P` 为状态块容量，`S` 为每块缓存 token 容量，`T=commit_len` 为重放长度，`L=boundary_recovery_len` 为边界前缀长度。固定 `K=V=128`，同层 `hv=hk=h`。一个逻辑工作项对应 `(d,b)`，KDA 状态递推和卷积历史整理在该任务内并行推进。
+`D` 为层数，`B` 为请求数，`H` 为每层 head 数，`P` 为状态块容量，`S` 为每块缓存 token 容量，`T=commit_len` 为重放长度，`L=boundary_recovery_len` 为边界前缀长度。固定 `K=V=128`，value head `h` 访问 `hk = h // (HV // HK)` 的 K/G。一个逻辑工作项对应 `(d,b)`，KDA 状态递推和卷积历史整理在该任务内并行推进。
 
 A2、A3、A5 均采用 Vector-only launcher，AIC 空闲。A2/A3 每个逻辑工作项由两个 AIV 协同完成，分别处理 initial_state 的 V 行区间 `[0,64)` 和 `[64,128)`，对应的逻辑 boundary_state 槽也按相同区间分置于两个 AIV 的本地 UB。两个 AIV 各自按 head 顺序完成负责的 KDA 行，并分担不重叠的卷积通道片。A5 每个逻辑工作项由一个 AIV 完成全部 128 行和全部卷积通道。该分工由 UB 峰值决定：单 AIV 在 A2/A3 上容纳不下完整状态双缓冲及 65536 B boundary_state。
 
@@ -153,9 +154,9 @@ Python 适配层按列表顺序提取每层张量的逻辑首地址和元素步�
 
 | 设备输入表 | 形状 | 每层内容 |
 | --- | --- | --- |
-| `stateBases` | `[D]` 或 `[D,5]` | 各层 P/H/V/K 步长相同时只传首地址，共用第 0 层参考张量的步长。任一轴步长跨层不同时，每行传首地址和四个步长。 |
+| `stateBases` | `[D]` 或 `[D,5]` | 各层 P/HV/V/K 步长相同时只传首地址，共用第 0 层参考张量的步长。任一轴步长跨层不同时，每行传首地址和四个步长。 |
 | `correctionBases` | `[D]` | correction 首地址。 |
-| `correctionBlockStrides` | `[D]` 或 `[D,4]` | 各层 H/S/V 步长相同时只传各层的 P 步长，其余三轴沿用第 0 层参考张量。否则每行传 P/H/S/V 四个步长。 |
+| `correctionBlockStrides` | `[D]` 或 `[D,4]` | 各层 H/S/V 步长相同时只传各层的 P 步长，其余三轴沿用第 0 层参考张量。否则每行传 P/HV/S/V 四个步长。 |
 | `convBases`、`convBlockStrides`、`convChannelStrides`、`convTokenStrides` | 各 `[D]` | 四张表依次给出卷积状态首地址，以及块、通道、时间步长。 |
 
 所有表均为 `[D]` 时，有效数据为 `7 × D × 8` 字节。典型用例 `D=128` 时为 7168 B（7 KiB）。若 state 和 correction 均使用二维表，每层保存 14 个 INT64，`D=128` 时为 14 KiB。以上只统计表内有效数据。kernel tiling 单独设置 `workspace[0] = 0`，申请量为 **0 B**。调用 ACLNN 的一方按 `GetWorkspaceSize` 返回的大小准备执行所需工作区。[ACLNN 参数](api.md) · [Host tiling](../op_host/kda_recoverssm_commit_compact_fused_tiling.cpp)
@@ -164,17 +165,17 @@ Python 适配层按列表顺序提取每层张量的逻辑首地址和元素步�
 
 | 对象 | 地址计算 | 有效区域及容量 |
 | --- | --- | --- |
-| initial_state | `baseInitialState[d] + state_index[b]*initialStateBlockStride[d] + h*initialStateHeadStride[d] + v*initialStateVStride[d] + k*initialStateKStride[d]` | 每层独立 `[P,H,V,K]`；A2/A3 每 AIV 读取 64×K 行元素，A5 读取 V×K |
+| initial_state | `baseInitialState[d] + state_index[b]*initialStateBlockStride[d] + h*initialStateHeadStride[d] + v*initialStateVStride[d] + k*initialStateKStride[d]` | 每层独立 `[P,HV,V,K]`；A2/A3 每 AIV 读取 64×K 行元素，A5 读取 V×K |
 | correction | `baseCorrection[d] + state_index[b]*correctionBlockStride[d] + h*correctionHeadStride[d] + t*correctionPosStride[d] + v*correctionDimStride[d]` | 每层独立；A2/A3 每 AIV 读取 T×64 个元素，A5 读取 T×128；FP32/BF16 输入均转换到 FP32 UB |
-| k / g | 对 x=k 或 g，`offset = d*sD + p*sP + h*sH + t*sT + col*sK` | 五个元素步长分别来自该视图。 |
+| k / g | 对 x=k 或 g，`offset = d*sD + p*sP + hk*sH + t*sT + col*sK` | 五个元素步长分别来自该视图。 |
 | conv_state | `elementOffset = p*convBlockStride[d] + c*convChannelStride[d] + u*convTokenStride[d]` | 每层逻辑形状为 `[P,C,W]`，每个有效目标块写回 `C*F*eConv` B。 |
 
 上表中的张量 stride 和 k/g 的 `offset` 都以元素为单位。要得到字节地址，需将元素偏移乘以对应元素字节数 `eX`，再加张量逻辑首地址。initial_state、correction 和 conv_state 的 `base...` 各自是第 `d` 层张量的逻辑首地址；首地址已包含 view 的 storage offset，不要再次累加。
 
 - **请求元数据**：每个数组独立存放 B 个 INT32，读请求 b 的字节地址为 `arrayBase + 4*b*arrayStride`。先从 `state_indices[b]` 读源块，再读 `commit_lens[b]`、两个目标块和边界长度。它们都是元数据数组索引，不是缓存 token 下标。
-- **initial_state**：`state_index[b]` 是源状态块号，`h` 是 head，`v` 是状态行，`k` 是连续 K 列的下标。乘 stride 的四项分别跨状态块、head、V 行和 K 列。若 initial_state 连续为 `[P,H,V,K]`，stride 依次为 `[H*V*K,V*K,K,1]`。该元素的字节地址为 `baseInitialState[d] + elementOffset*eState`。
-- **correction**：`t` 是从源缓存块开始的本地 token 序号，范围为 `[0,T)`。若 correction 连续为 `[P,H,S,V]`，其物理 dtype 可为 FP32 或 BF16，计算时转换为 FP32，stride 为 `[H*S*V,S*V,V,1]`。连续布局中，一个 token 的 V 个 correction 值相邻。每个工作项对每个 token 读取完整 V 个值。
-- **k/g**：每个视图独立寻址。紧密拼接缓存的步长为 `[P*H*S*2K,H*S*2K,S*2K,2K,1]`。
+- **initial_state**：`state_index[b]` 是源状态块号，`h` 是 head，`v` 是状态行，`k` 是连续 K 列的下标。乘 stride 的四项分别跨状态块、head、V 行和 K 列。若 initial_state 连续为 `[P,HV,V,K]`，stride 依次为 `[H*V*K,V*K,K,1]`。该元素的字节地址为 `baseInitialState[d] + elementOffset*eState`。
+- **correction**：`t` 是从源缓存块开始的本地 token 序号，范围为 `[0,T)`。若 correction 连续为 `[P,HV,S,V]`，其物理 dtype 可为 FP32 或 BF16，计算时转换为 FP32，stride 为 `[H*S*V,S*V,V,1]`。连续布局中，一个 token 的 V 个 correction 值相邻。每个工作项对每个 token 读取完整 V 个值。
+- **k/g**：每个视图独立寻址。紧密拼接缓存的步长为 `[P*HK*S*2K,HK*S*2K,S*2K,2K,1]`。
 
 **conv_state 寻址**
 
@@ -285,7 +286,7 @@ A5 静态分配 230400 B。Host 加上 2048 B 保护空间，准入门槛为 232
 | D/P/H/S/B/K/V、块步幅、Stage blockDim | host tiling | `Init` 建立地址和任务范围，`Process` 按 grid-stride 迭代 |
 | KDA initial_state dtype、卷积布局和历史长度 | 参数校验与 Stage tiling | 选择 AIV 分工、initial_state 转换路径和卷积搬运路径，K=V=128 固定 |
 | k 和 g 的逻辑首地址与五轴步长 | 两个输入视图 | Host 分别下发两套步长，kernel 依坐标计算偏移。 |
-| initial_state 和 correction 的首地址及 P/H/V/K 或 P/H/S/V 步长 | 适配层从张量列表生成设备表，host 从第 0 层参考张量提取共用步长 | AIV 按层编号取首地址，再按表格式取逐层或共用步长 |
+| initial_state 和 correction 的首地址及 P/HV/V/K 或 P/HV/S/V 步长 | 适配层从张量列表生成设备表，host 从第 0 层参考张量提取共用步长 | AIV 按层编号取首地址，再按表格式取逐层或共用步长 |
 | 卷积首地址、块/通道/时间 stride、C/W/F | Host 从 conv_state 描述符生成 | 融合 Stage 按层读取寻址表并按通道分片 |
 | state_indices、commit_lens、final_state_indices、boundary_state_indices、boundary_recovery_lens | 上游元数据生产方 | AIV 按 request index 读取，确定源状态、无固定上限的重放长度和两个写回位置 |
 

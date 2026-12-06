@@ -8,11 +8,32 @@ from pathlib import Path
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from reference import snapshot_errors
+from reference import replay_layer, snapshot_errors
 from gpu_validation import Comparison, read_layer, save_layer, storage
 
 
 class SnapshotPrecisionTest(unittest.TestCase):
+    def test_grouped_final_and_boundary(self):
+        for dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                state = torch.full((3, 6, 128, 128), 8, dtype=dtype)
+                conv = torch.arange(9, dtype=dtype).reshape(3, 1, 3)
+                corr = torch.arange(1, 7).reshape(1, 6, 1, 1).expand(3, 6, 2, 128).to(dtype)
+                cache = torch.zeros(3, 2, 2, 2, 128)
+                cache[:, 0, :, 0] = 1
+                cache[:, 1, :, 0] = 2
+                cache[:, 1, :, 1] = torch.tensor(0.5).log()
+                result, history = replay_layer(state, conv, corr, cache, [(0, 2, 1, 2, 1)], "pcw")
+                for hv in range(6):
+                    decay, key = (1, 1) if hv < 3 else (0.5, 2)
+                    boundary = 8 * decay + (hv + 1) * key
+                    final = boundary * decay + (hv + 1) * key
+                    self.assertTrue(torch.all(result[2, hv] == boundary))
+                    self.assertTrue(torch.all(result[1, hv] == final))
+                self.assertTrue(torch.equal(result[0], state[0]))
+                self.assertTrue(torch.equal(history[1, :, :2], conv[0, :, 1:]))
+                self.assertTrue(torch.equal(history[2, :, :2], conv[0, :, :2]))
+
     def test_threshold_and_absolute_limit(self):
         for dtype, threshold, err in ((torch.float32, 2**-14, 2**-14),
                                       (torch.bfloat16, 2**-8, 2**-8 + 2**-14)):

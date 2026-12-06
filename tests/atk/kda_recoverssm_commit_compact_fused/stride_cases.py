@@ -27,8 +27,9 @@ def prepare_case(spec, device, reference, *, reset_on_reuse=False):
     layout = spec["layout"]
     active = spec.get("strided", "all")
     strided = lambda name: active in ("all", name)
-    layers, blocks, heads = spec.get("layers", 2), 4, 2
-    steps, channels, history = spec.get("tokens", 3), 3, 8
+    layers, blocks = spec.get("layers", 2), 4
+    heads, key_heads = spec.get("value_heads", 2), spec.get("key_heads", 2)
+    steps, channels, history = spec.get("tokens", 3), 3, spec.get("history", 8)
     gen = torch.Generator().manual_seed(74)
     def values(shape, bit):
         dtype = torch.bfloat16 if mode & bit else torch.float32
@@ -56,13 +57,13 @@ def prepare_case(spec, device, reference, *, reset_on_reuse=False):
         saved.append((st_cpu, st_dev, cv_cpu, cv_dev))
         logical.append((initial, history_values, correction))
 
-    shape = (layers, blocks, heads, steps, 128)
+    shape = (layers, blocks, key_heads, steps, 128)
     key = values(shape, 4)
     gate = torch.where(values(shape, 4) < 0, -128.0, 0.0).to(key.dtype)
     # g starts K elements after k. Column stride 3 interleaves the two vectors without overlap.
     width = 576 if strided("kg") else 256
     token_count = max(1, steps)
-    pitch = (blocks*heads*token_count*width, heads*token_count*width, token_count*width,
+    pitch = (blocks*key_heads*token_count*width, key_heads*token_count*width, token_count*width,
              width, 3 if strided("kg") else 1)
     packed = torch.full((layers*pitch[0]+137,), 71, dtype=key.dtype)
     gate_pitch = (pitch[1], layers * pitch[1], *pitch[2:]) if strided("kg") else pitch

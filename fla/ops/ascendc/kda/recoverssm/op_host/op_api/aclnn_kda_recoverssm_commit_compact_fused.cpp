@@ -1,3 +1,4 @@
+#include "../kda_layer_tables.h"
 #include <string>
 #include <initializer_list>
 #include "op_common/log/log.h"
@@ -119,12 +120,28 @@ extern "C" aclnnStatus aclnnKdaRecoverssmCommitCompactFusedGetWorkspaceSize(
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "dimensions", reason);
         return ACLNN_ERR_PARAM_INVALID;
     }
+    for (size_t i = 0; i < sizeof(KdaRecoverssm::LayerTables) / sizeof(KdaRecoverssm::LayerTables[0]); ++i) {
+        const auto &table = KdaRecoverssm::LayerTables[i];
+        const auto *tensor = required[i];
+        if (tensor->GetDataType() != DataType::DT_INT64 ||
+            !KdaRecoverssm::MatchesLayerTable(tensor->GetViewShape(), layers, table)) {
+            return Invalid(table.name, "Expected INT64 " + KdaRecoverssm::LayerTableShape(layers, table) +
+                ", got " + op::ToString(tensor->GetDataType()).GetString() + " " + ShapeText(tensor));
+        }
+    }
+    const auto &keyShape = k->GetViewShape();
+    if (keyShape.GetDimNum() != 5) return Invalid("k", "Expected [D,P,HK,S,128], got " + ShapeText(k));
+    const int64_t keyHeads = keyShape.GetDim(2);
+    if (keyHeads <= 0 || heads % keyHeads != 0) {
+        return Invalid("k", "Expected HV to be a positive multiple of HK with HK > 0, got HV=" +
+            std::to_string(heads) + ", HK=" + std::to_string(keyHeads));
+    }
     struct FloatInput { const char *name; const aclTensor *tensor; std::initializer_list<int64_t> dims; };
     const FloatInput inputs[] = {
         {"initial_state", initialStateRef, {blocks, heads, 128, 128}},
         {"correction", correctionRef, {blocks, heads, cacheTokens, 128}},
         {"conv_state", convStateRef, {blocks, convLayout ? history : channels, convLayout ? channels : history}},
-        {"k", k, {layers, blocks, heads, cacheTokens, 128}}, {"g", g, {layers, blocks, heads, cacheTokens, 128}}};
+        {"k", k, {layers, blocks, keyHeads, cacheTokens, 128}}, {"g", g, {layers, blocks, keyHeads, cacheTokens, 128}}};
     for (const auto &input : inputs) {
         const auto status = CheckTensor(input.name, input.tensor, input.dims, false);
         if (status != ACLNN_SUCCESS) return status;
@@ -188,7 +205,8 @@ extern "C" aclnnStatus aclnnKdaRecoverssmCommitCompactFused(
 
 namespace {
 // Header: three list lengths. Each record represents all layers with identical
-// device, dtype and shape. Its first index identifies the argument in diagnostics.
+// device, dtype, shape and writable gradient flag. Its first index identifies the argument in diagnostics.
+constexpr int64_t FirstGradRole = sizeof(TensorNames) / sizeof(TensorNames[0]);
 constexpr size_t HeaderFields = 3;
 constexpr size_t DescFields = 10;  // role, first index, device, ACL dtype, rank, dims[5]
 
@@ -231,7 +249,10 @@ aclnnStatus CheckLayerDescriptors(const aclIntArray *descriptors, int64_t layers
     size_t first[10]{};
     const int64_t device = data[HeaderFields + 2];
     for (size_t pos = HeaderFields; pos < data.Size(); pos += DescFields) {
-        const int64_t role = data[pos], index = data[pos + 1], rank = data[pos + 4], dtype = data[pos + 3];
+        const int64_t encodedRole = data[pos];
+        const bool writableGrad = encodedRole == FirstGradRole || encodedRole == FirstGradRole + 1;
+        const int64_t role = writableGrad ? encodedRole - FirstGradRole : encodedRole;
+        const int64_t index = data[pos + 1], rank = data[pos + 4], dtype = data[pos + 3];
         if (role < 0 || role >= 10 || index < 0 || index >= (role < 3 ? layers : 1))
             return Invalid("layerDescriptors", "Invalid role/index " + std::to_string(role) + "/" + std::to_string(index));
         const auto name = std::string(TensorNames[role]) + (role < 3 ? "[" + std::to_string(index) + "]" : "");
@@ -246,6 +267,8 @@ aclnnStatus CheckLayerDescriptors(const aclIntArray *descriptors, int64_t layers
         const int64_t expectedRank = request ? 1 : (role >= 3 ? 5 : (role == 1 ? 3 : 4));
         if (rank != expectedRank)
             return Invalid(name, "Expected rank " + std::to_string(expectedRank) + ", got " + std::to_string(rank));
+        if (writableGrad)
+            return Invalid(name, "Expected requires_grad=False for writable state, got requires_grad=True.");
         if (index == 0 && !first[role]) first[role] = pos;
         else if (!first[role] || role >= 3 || index == 0) return Invalid(name, "Invalid representative layer index.");
         const size_t ref = first[role];

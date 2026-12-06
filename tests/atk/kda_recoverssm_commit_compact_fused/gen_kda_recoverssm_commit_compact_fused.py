@@ -49,6 +49,9 @@ if GENERATOR_REGISTRY is not None:
 
             layers = len(state)
             blocks, heads, value_dim, key_dim = state[0].shape
+            key_heads = heads
+            if stride_count <= index < matrix_end and mode in (0, modes - 1):
+                heads, key_heads = 2, 1
             # Sample capacity from YAML; reserve the first tail case per layout for S=0.
             capacities = self.config.inputs[2].shapes.dim_values[2].values
             tokens = capacities[index % len(capacities)] if index < matrix_end else correction[0].shape[2]
@@ -68,7 +71,7 @@ if GENERATOR_REGISTRY is not None:
                 layer.dtype = dtypes[int(bool(mode & bit))]
                 case.inputs[slot] = [deepcopy(layer) for _ in range(layers)]
             for item in (k, g):
-                item.shape = [layers, blocks, heads, tokens, key_dim]
+                item.shape = [layers, blocks, key_heads, tokens, key_dim]
                 item.dtype = dtypes[int(bool(mode & 4))]
             # Reserve two blocks per request. The executor adds each request's block base.
             batch = min(requests[0].shape[0], blocks // 2)
