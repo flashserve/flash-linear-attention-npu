@@ -1,5 +1,25 @@
 # KDA RecoverSSM 融合算子代码检视
 
+## 2026-12-06 · N1–N4 修复复检
+
+`02fb6739` 修复了 N1–N3，N4 的设备表与 workspace 文档已随 `97a47ff1` 修正。本轮按功能、工程结构、DFX 和文档四层复查了分组寻址、逐层契约，以及下列验证入口。
+
+| 编号 | 修复与复验 |
+| --- | --- |
+| N1 · 分组 head | state 和 correction 按 HV 寻址，K/G 按 `hk = hv // (HV // HK)` 共享。两种卷积布局均验证了 HK/HV=2/4 的 FP32 短前缀、2/6 的 BF16 17-token 跨槽重放。完整写回存储含 stride 间隙，与独立 CPU 标杆逐位一致。HK/HV 为 0/2、2/3、4/2 的输入均触发 161002。 |
+| N2 · 可写梯度状态 | Python 把角色和首个违规层号传给 ACLNN V2。initial_state 的非首层和 conv_state 的首层均在执行前返回 161002，诊断包含实际和期望梯度标志，版本计数保持不变。新版 Python 配旧版 V2 时，两个新增描述角色同样在创建 executor 前被拒绝。 |
+| N3 · 七张地址及步长表 | ACLNN 与 tiling 共用表名和有效形状。直调 GetWorkspaceSize 对七张表分别注入非法 dtype、非法 shape 和空指针。14 个类型或形状错误返回 161002 并报告表名、实际值和期望值，7 个空指针返回 161001 并报告表名。合法的非连续设备表仍能执行。 |
+| N4 · 表与 workspace | 共七张设备输入表，state 和 correction 步长表按需扩展。两种架构的 tiling 用户 workspace 均为 0 B。 |
+
+| 设备 | ATK 精度 | 确定性 | memcheck | 性能用例 | PCW 中位数 | PWC 中位数 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 910B3 | 52/52 | 32/32 | 32/32 | 2/2 | 1.2955 ms | 1.7771 ms |
+| 950PR | 52/52 | 32/32 | 32/32 | 2/2 | 1.0101 ms | 1.4956 ms |
+
+每台设备的两个性能用例分别采集 20 次融合 kernel 时间，包含 commit 和 compact。msprof 原始列为 `Task Duration(us)`。每台设备的 scanner 日志均记录 32 次启动和 32 次正常结束，错误和告警计数均为 0。另在两台设备上分别通过 42 项定向检查，分组 kernel 直调在两种布局均通过。定向用例和 ATK 生成矩阵均保留在仓库。[定向验证脚本](../../../../../../tests/atk/kda_recoverssm_commit_compact_fused/scripts/run_strides.py) · [用例设计](../../../../../../tests/atk/kda_recoverssm_commit_compact_fused/test_case_design_report.md)
+
+限定范围的 operator-review 静态扫描为 0 错误、0 告警。以上耗时覆盖 910B3 和 950PR 的冻结典型用例。需求中的 ascend910_93、950DT 同输入原生拼接对照仍待采集。 本轮复核沿用既有分核和流水设计，CANNBot 新版状态记录已核对接口和 CPU 标杆。整算子性能目标尚待上述对照验收。
+
 ## 2026-12-06 · R1–R8 修复与四层复检
 
 上一轮的 5 项 P2、3 项 P3 均已修复。复检覆盖当前工作区的公开 Python 入口、Stable、ACLNN V1/V2、tiling、A2/A5 kernel、独立 CPU 标杆、ATK 验收脚本和文档。基点为 `f644f2f9b163`。本轮按 `operator-review` 完成功能、工程结构、DFX 和文档检查。

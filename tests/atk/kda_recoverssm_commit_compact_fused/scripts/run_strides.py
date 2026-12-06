@@ -1,6 +1,7 @@
 """Compare complete NPU backing storages (including holes) against CPU replay."""
 
 import argparse
+import ctypes
 import inspect
 import sys
 from pathlib import Path
@@ -55,6 +56,26 @@ def check_descriptor_tables(device):
             with patch.object(_stable, "_op", return_value=bad_table):
                 expect_parameter_error(spec, device, name, "INT64", "got", "INT32" if invalid == "dtype" else "[2,3]")
     print("PASS all seven ACLNN tables reject wrong dtype and shape (14 checks)", flush=True)
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "common"))
+    from aclnn_error_probe import reject_workspace
+
+    # Stable takes required tensors. Only the raw workspace query can express a missing descriptor.
+    sample = torch.zeros(1, dtype=torch.int64, device=device)
+    for missing, name in enumerate(names):
+        def arguments(context):
+            handle = context.tensor(sample, "present")
+            tensors = [handle] * 17
+            tensors[missing] = None
+            return [*tensors, *map(ctypes.c_int64, (1, 1, 1, 1, 1, 1, 0)), handle, handle]
+
+        try:
+            reject_workspace("aclnnKdaRecoverssmCommitCompactFused", arguments)
+        except RuntimeError as exc:
+            assert "161001" in str(exc) and name in str(exc) and "null" in str(exc), str(exc)
+        else:
+            raise AssertionError(f"Missing {name} was accepted")
+    print("PASS all seven null ACLNN tables report their names (161001)", flush=True)
 
     def split_cache(*args):
         return dispatcher(*args[:11], args[11].clone(), *args[12:-2], args[-1])
