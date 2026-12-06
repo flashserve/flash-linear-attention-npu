@@ -1,7 +1,8 @@
 #include "op_common/log/log.h"
 #include "register/op_impl_registry.h"
 
-namespace ops {
+namespace ops
+{
 static ge::graphStatus InferShape(gert::InferShapeContext *context)
 {
     const auto *state = context->GetInputShape(7);
@@ -9,9 +10,12 @@ static ge::graphStatus InferShape(gert::InferShapeContext *context)
     auto *stateOut = context->GetOutputShape(0);
     auto *convOut = context->GetOutputShape(1);
     if (state == nullptr || conv == nullptr || stateOut == nullptr || convOut == nullptr) {
-        const char *name = !state ? "initialStateRef" : !conv ? "convStateRef" :
-                           !stateOut ? "initialStateOut" : "convStateOut";
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), name,
+        const char *name = !state      ? "initialStateRef"
+                           : !conv     ? "convStateRef"
+                           : !stateOut ? "initialStateOut"
+                                       : "convStateOut";
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), name,
             "InferShape received a null shape pointer, expected an input or writable output shape.");
         return ge::GRAPH_FAILED;
     }

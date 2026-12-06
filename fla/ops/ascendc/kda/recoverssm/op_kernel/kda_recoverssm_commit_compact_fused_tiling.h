@@ -2,7 +2,8 @@
 
 #include <stdint.h>
 
-namespace KdaRecoverssm {
+namespace KdaRecoverssm
+{
 constexpr uint32_t KeyDim = 128;
 constexpr uint32_t A2A3Rows = 64;
 constexpr uint32_t A5Rows = 128;
@@ -64,5 +65,6 @@ struct CommitTiling {
     uint64_t valueHeadsPerKeyHead;
 };
 
-struct CommitCompileInfo {};
+struct CommitCompileInfo {
+};
 } // namespace KdaRecoverssm

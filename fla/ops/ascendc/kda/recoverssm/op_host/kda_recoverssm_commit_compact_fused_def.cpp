@@ -2,8 +2,10 @@
 
 #include <initializer_list>
 
-namespace ops {
-class KdaRecoverssmCommitCompactFused : public OpDef {
+namespace ops
+{
+class KdaRecoverssmCommitCompactFused : public OpDef
+{
 public:
     explicit KdaRecoverssmCommitCompactFused(const char *name) : OpDef(name)
     {
@@ -12,13 +14,33 @@ public:
         const std::initializer_list<ge::DataType> floatTypes = {ge::DT_FLOAT, ge::DT_BF16};
         const std::initializer_list<ge::Format> nd = {ge::FORMAT_ND};
 
-        this->Input("initial_state_bases").ParamType(REQUIRED).DataTypeList(int64Types).FormatList(nd).IgnoreContiguous();
+        this->Input("initial_state_bases")
+            .ParamType(REQUIRED)
+            .DataTypeList(int64Types)
+            .FormatList(nd)
+            .IgnoreContiguous();
         this->Input("correction_bases").ParamType(REQUIRED).DataTypeList(int64Types).FormatList(nd).IgnoreContiguous();
-        this->Input("correction_block_strides").ParamType(REQUIRED).DataTypeList(int64Types).FormatList(nd).IgnoreContiguous();
+        this->Input("correction_block_strides")
+            .ParamType(REQUIRED)
+            .DataTypeList(int64Types)
+            .FormatList(nd)
+            .IgnoreContiguous();
         this->Input("conv_state_bases").ParamType(REQUIRED).DataTypeList(int64Types).FormatList(nd).IgnoreContiguous();
-        this->Input("conv_block_strides").ParamType(REQUIRED).DataTypeList(int64Types).FormatList(nd).IgnoreContiguous();
-        this->Input("conv_channel_strides").ParamType(REQUIRED).DataTypeList(int64Types).FormatList(nd).IgnoreContiguous();
-        this->Input("conv_token_strides").ParamType(REQUIRED).DataTypeList(int64Types).FormatList(nd).IgnoreContiguous();
+        this->Input("conv_block_strides")
+            .ParamType(REQUIRED)
+            .DataTypeList(int64Types)
+            .FormatList(nd)
+            .IgnoreContiguous();
+        this->Input("conv_channel_strides")
+            .ParamType(REQUIRED)
+            .DataTypeList(int64Types)
+            .FormatList(nd)
+            .IgnoreContiguous();
+        this->Input("conv_token_strides")
+            .ParamType(REQUIRED)
+            .DataTypeList(int64Types)
+            .FormatList(nd)
+            .IgnoreContiguous();
         this->Input("initial_state_ref").ParamType(REQUIRED).DataTypeList(floatTypes).FormatList(nd).IgnoreContiguous();
         this->Input("correction_ref").ParamType(REQUIRED).DataTypeList(floatTypes).FormatList(nd).IgnoreContiguous();
         this->Input("conv_state_ref").ParamType(REQUIRED).DataTypeList(floatTypes).FormatList(nd).IgnoreContiguous();
@@ -26,10 +48,26 @@ public:
         this->Input("g").ParamType(REQUIRED).DataTypeList(floatTypes).FormatList(nd).IgnoreContiguous();
         this->Input("state_indices").ParamType(REQUIRED).DataTypeList(int32Types).FormatList(nd).IgnoreContiguous();
         this->Input("commit_lens").ParamType(REQUIRED).DataTypeList(int32Types).FormatList(nd).IgnoreContiguous();
-        this->Input("final_state_indices").ParamType(REQUIRED).DataTypeList(int32Types).FormatList(nd).IgnoreContiguous();
-        this->Input("boundary_state_indices").ParamType(REQUIRED).DataTypeList(int32Types).FormatList(nd).IgnoreContiguous();
-        this->Input("boundary_recovery_lens").ParamType(REQUIRED).DataTypeList(int32Types).FormatList(nd).IgnoreContiguous();
-        this->Output("initial_state_out").ParamType(REQUIRED).DataTypeList(floatTypes).FormatList(nd).IgnoreContiguous();
+        this->Input("final_state_indices")
+            .ParamType(REQUIRED)
+            .DataTypeList(int32Types)
+            .FormatList(nd)
+            .IgnoreContiguous();
+        this->Input("boundary_state_indices")
+            .ParamType(REQUIRED)
+            .DataTypeList(int32Types)
+            .FormatList(nd)
+            .IgnoreContiguous();
+        this->Input("boundary_recovery_lens")
+            .ParamType(REQUIRED)
+            .DataTypeList(int32Types)
+            .FormatList(nd)
+            .IgnoreContiguous();
+        this->Output("initial_state_out")
+            .ParamType(REQUIRED)
+            .DataTypeList(floatTypes)
+            .FormatList(nd)
+            .IgnoreContiguous();
         this->Output("conv_state_out").ParamType(REQUIRED).DataTypeList(floatTypes).FormatList(nd).IgnoreContiguous();
 
         this->Attr("D").AttrType(REQUIRED).Int();

@@ -12,4 +12,7 @@ static_assert(!HasCommitUb(232447, true) && HasCommitUb(232448, true), "A5 UB bo
 static_assert(!ValidConvExtent(0) && ValidConvExtent(1), "convolution extent lower bound");
 static_assert(ValidConvExtent(INT32_MAX) && !ValidConvExtent(int64_t{INT32_MAX} + 1), "convolution extent upper bound");
 
-int main() { return 0; }
+int main()
+{
+    return 0;
+}

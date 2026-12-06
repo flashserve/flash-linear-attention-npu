@@ -4,10 +4,11 @@
 #include "kda_recoverssm_exp_a5.h"
 #include "../kda_recoverssm_commit_compact_fused_tiling.h"
 
-namespace KdaRecoverssm {
+namespace KdaRecoverssm
+{
 template <bool Fp32State>
-__simd_vf__ inline void ReplayTokenA5(__ubuf__ float *state, __ubuf__ float *key,
-    __ubuf__ float *gate, __ubuf__ float *correction, __ubuf__ int32_t *expTable)
+__simd_vf__ inline void ReplayTokenA5(__ubuf__ float *state, __ubuf__ float *key, __ubuf__ float *gate,
+                                      __ubuf__ float *correction, __ubuf__ int32_t *expTable)
 {
     using namespace AscendC::MicroAPI;
     constexpr uint16_t lanes = 64;
@@ -26,7 +27,7 @@ __simd_vf__ inline void ReplayTokenA5(__ubuf__ float *state, __ubuf__ float *key
         Exp(decay1, decay1, mask);
     }
 
-    #pragma unroll 1
+#pragma unroll 1
     for (uint16_t row = 0; row < A5Rows; ++row) {
         auto rowPtr = state + row * KeyDim;
         RegTensor<float> value0, value1, factor, update0, update1;
