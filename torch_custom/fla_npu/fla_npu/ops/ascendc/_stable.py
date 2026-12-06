@@ -751,7 +751,6 @@ def npu_kda_recoverssm_commit_compact_fused(
             seen.add(key)
             dev = (item.device.index if item.device.type == "npu" else -1) if tensor else -1
             dims = tuple(item.shape[:5]) if tensor else ()
-            # Older V2 readers reject unknown roles before launching the kernel.
             desc_role = len(roles) + role if writable_grad else role
             if fmt is not None and fmt not in (0, 2, 30, 47):
                 desc_role = 2 * len(roles) + role
@@ -784,7 +783,7 @@ def npu_kda_recoverssm_commit_compact_fused(
     def table(values, target=device):
         return torch.tensor(values, dtype=torch.int64, device=target)
 
-    _op("npu_kda_recoverssm_commit_compact_fused").layers(
+    _op("npu_kda_recoverssm_commit_compact_fused")(
         table(state_bases), table([t.data_ptr() for t in corrections]), table(correction_strides),
         table([t.data_ptr() for t in convs]), table([row[0] for row in conv_strides]),
         table([row[channel_axis] for row in conv_strides]), table([row[history_axis] for row in conv_strides]),

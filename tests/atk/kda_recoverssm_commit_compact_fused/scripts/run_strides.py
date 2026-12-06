@@ -32,9 +32,8 @@ def check_descriptor_tables(device):
 
     def invoke(*args):
         tables = [make_view(x.cpu(), (2,) * x.ndim, 3, device)[0] for x in args[:7]]
-        return dispatcher(*tables, *args[7:-2], args[-1])
+        return dispatcher(*tables, *args[7:])
 
-    invoke.layers = invoke
     with patch.object(_stable, "_op", return_value=invoke):
         actual = run_case(spec, device, False)
     for result, expected in zip(actual, run_case(spec, "cpu", True)):
@@ -50,9 +49,8 @@ def check_descriptor_tables(device):
                 table = tables[index]
                 tables[index] = (table.int() if invalid == "dtype" else
                                  torch.empty((2, 3), dtype=table.dtype, device=table.device))
-                return dispatcher(*tables, *args[7:-2], args[-1])
+                return dispatcher(*tables, *args[7:])
 
-            bad_table.layers = bad_table
             with patch.object(_stable, "_op", return_value=bad_table):
                 expect_parameter_error(spec, device, name, "INT64", "got", "INT32" if invalid == "dtype" else "[2,3]")
     print("PASS all seven ACLNN tables reject wrong dtype and shape (14 checks)", flush=True)
@@ -67,7 +65,7 @@ def check_descriptor_tables(device):
             handle = context.tensor(sample, "present")
             tensors = [handle] * 17
             tensors[missing] = None
-            return [*tensors, *map(ctypes.c_int64, (1, 1, 1, 1, 1, 1, 0)), handle, handle]
+            return [*tensors, *map(ctypes.c_int64, (1, 1, 1, 1, 1, 1, 0)), None, handle, handle]
 
         try:
             reject_workspace("aclnnKdaRecoverssmCommitCompactFused", arguments)
@@ -90,20 +88,18 @@ def check_descriptor_tables(device):
             else:
                 attrs[3 if field == "channels" else 4] = 2**31
             return [*tensors, *map(ctypes.c_int64, attrs), context.int_array(descriptors), tensors[7], tensors[9]]
-        reject_workspace("aclnnKdaRecoverssmCommitCompactFusedV2", raw)
+        reject_workspace("aclnnKdaRecoverssmCommitCompactFused", raw)
 
-    query_only.layers = query_only
     with patch.object(_stable, "_op", return_value=query_only):
         for field, detail in (("dtype", "initial_state[0]"), ("HK", "tensor shape"),
                               ("channels", "channels"), ("history", "history")):
             expected = ("2147483647", "2147483648") if field in ("channels", "history") else ("descriptor",)
             expect_parameter_error(spec, device, detail, *expected)
-    print("PASS V2 descriptor contradictions and INT32 convolution limits (4 workspace queries)", flush=True)
+    print("PASS ACLNN descriptor contradictions and INT32 convolution limits (4 workspace queries)", flush=True)
 
     def split_cache(*args):
-        return dispatcher(*args[:11], args[11].clone(), *args[12:-2], args[-1])
+        return dispatcher(*args[:11], args[11].clone(), *args[12:])
 
-    split_cache.layers = split_cache
     with patch.object(_stable, "_op", return_value=split_cache):
         expect_parameter_error(spec, device, "k/g", "shared=false")
     print("PASS ACLNN rejects separate K/G storage (161002)", flush=True)
@@ -119,9 +115,8 @@ def check_layout_errors(device):
     dispatcher = _stable._op("npu_kda_recoverssm_commit_compact_fused")
 
     def invalid_layout_code(*args):
-        return dispatcher(*args[:-3], 7, args[-1])
+        return dispatcher(*args[:-3], 7, *args[-2:])
 
-    invalid_layout_code.layers = invalid_layout_code
     with patch.object(_stable, "_op", return_value=invalid_layout_code):
         expect_parameter_error(dict(layout="pwc"), device, *details, "got 7")
     print("PASS ACLNN rejects layout code 7 (161002)", flush=True)
@@ -186,8 +181,7 @@ def check_request_and_layer_contracts(device):
     # Bypass the public wrapper and inject the same bad descriptor into ACLNN.
     dispatcher = _stable._op("npu_kda_recoverssm_commit_compact_fused")
     def wrong_direct(*args):
-        return dispatcher(*args[:13], wrong[1], *args[14:-2], args[-1])
-    wrong_direct.layers = wrong_direct
+        return dispatcher(*args[:13], wrong[1], *args[14:])
     with patch.object(_stable, "_op", return_value=wrong_direct):
         rejected(invoke, "commit_lens", "INT64", "INT32")
     rejected(lambda: invoke(c=[]), "conv_state", "got 0")

@@ -92,6 +92,7 @@ aclnnStatus aclnnKdaRecoverssmCommitCompactFusedGetWorkspaceSize(
     const aclTensor *boundaryRecoveryLens,
     int64_t layers, int64_t blocks, int64_t heads, int64_t channels,
     int64_t history, int64_t cacheTokens, int64_t convLayout,
+    const aclIntArray *layerDescriptors,
     const aclTensor *initialStateOut, const aclTensor *convStateOut,
     uint64_t *workspaceSize, aclOpExecutor **executor);
 aclnnStatus aclnnKdaRecoverssmCommitCompactFused(
@@ -101,7 +102,7 @@ aclnnStatus aclnnKdaRecoverssmCommitCompactFused(
 
 Python 适配层从逐层列表生成七张设备地址与步长表，Stable ABI 将这些表和第 0 层参考张量传给 ACLNN。布局编码为 PCW=0、PWC=1。`GetWorkspaceSize` 创建 executor 并返回所需 workspace 大小，执行入口在指定 stream 上提交融合 kernel。调用方需保持设备表、各层张量及 workspace 有效至执行结束。[ACLNN 声明](../op_host/op_api/aclnn_kda_recoverssm_commit_compact_fused.h)
 
-公开 Python 签名见上文。原有两段式 ACLNN 接口继续接收七张设备表，直接调用者负责确保每层张量与参考描述相符。Python 使用成对的 `aclnnKdaRecoverssmCommitCompactFusedV2GetWorkspaceSize` 和 `aclnnKdaRecoverssmCommitCompactFusedV2`。V2 查询入口在 `convLayout` 后接收 `const aclIntArray *layerDescriptors`。前三个整数依次为 state、conv、correction 的列表长度，后续每条记录为角色、该描述首次出现的层号、设备号、ACL dtype、rank 和五个元素维度（空余维填 0）。角色 10、11 分别标识 `requires_grad=True` 的 initial_state 和 conv_state。旧版 V2 会将这两个角色作为非法描述拒绝。可写状态要求 `requires_grad=False`，否则 V2 返回 `161002` 并报告角色及首个违规层号。角色 20–29 用于逐层传递基础格式范围外或无法识别的存储格式，首个维度字段保存实际格式编号（未知为 -1）。ACLNN 在提交前报告参数、层号和格式并返回 `161002`。原角色编码及合法基础格式记录保持兼容。V2 还将每个角色的首条记录与实际输入张量对照，检查 dtype、rank 和 shape。通过设备地址表直调的 V1 调用方需保证非首层也满足格式限制。角色 0–9 依次对应公开签名的十个位置参数；K/G 和请求的层号均为 0。[V2 接口声明](../op_host/op_api/aclnn_kda_recoverssm_commit_compact_fused_v2.h)
+查询接口通过 `layerDescriptors` 接收逐层描述。前三个整数依次为 state、conv、correction 的列表长度，后续每条记录为角色、该描述首次出现的层号、设备号、ACL dtype、rank 和五个元素维度（空余维填 0）。角色 10、11 分别标识 `requires_grad=True` 的 initial_state 和 conv_state。可写状态要求 `requires_grad=False`，否则 ACLNN 返回 `161002` 并报告角色及首个违规层号。角色 20–29 用于逐层传递基础格式范围外或无法识别的存储格式，首个维度字段保存实际格式编号（未知为 -1）。ACLNN 在提交前报告参数、层号和格式并返回 `161002`。原角色编码及合法基础格式记录保持兼容。ACLNN 还将每个角色的首条记录与实际输入张量对照，检查 dtype、rank 和 shape。通过设备地址表直调的调用方需保证非首层也满足格式限制。角色 0–9 依次对应公开签名的十个位置参数；K/G 和请求的层号均为 0。[ACLNN 接口声明](../op_host/op_api/aclnn_kda_recoverssm_commit_compact_fused.h)
 
 
 | `GetWorkspaceSize` 参数（按实参顺序） | 类型、形状与含义 |
@@ -132,7 +133,7 @@ ACLNN_CHECK(aclnnKdaRecoverssmCommitCompactFusedGetWorkspaceSize(
     initialStateRef, correctionRef, convStateRef, k, g,
     stateIndices, commitLens, finalStateIndices, boundaryStateIndices,
     boundaryRecoveryLens, layers, blocks, heads, channels, history, cacheTokens,
-    0 /* PCW */, initialStateRef, convStateRef, &workspaceSize, &executor));
+    0 /* PCW */, layerDescriptors, initialStateRef, convStateRef, &workspaceSize, &executor));
 void *workspace = AllocateWorkspace(workspaceSize);
 ACLNN_CHECK(aclnnKdaRecoverssmCommitCompactFused(workspace, workspaceSize, executor, stream));
 ACL_CHECK(aclrtSynchronizeStream(stream));
@@ -196,7 +197,7 @@ KDA 块 2 保存第 2 步后的状态，块 1 保存第 4 步后的状态。卷�
 
 请求数组始终传入且 `B>=1`。`T=0` 为空请求，融合 Stage 跳过并忽略其余索引。ACLNN 返回的错误通过公开 Python 入口以 `RuntimeError` 上报。`conv_state_layout` 为必传关键字，仅接受 `PCW`、`PWC`。其他布局值转为内部码 `-1`，ACLNN 对非法布局码返回 `ACLNN_ERR_PARAM_INVALID`（`161002`），诊断包含 `conv_state_layout`、实际布局码及合法取值。`S>W` 同样由 ACLNN 报 `161002`，参数名为 `dimensions`。
 
-Python 组装地址表时记录每个列表的长度，以及每组不同 shape、dtype、设备和可写状态梯度标志首次出现的层号。Stable 通过 V2 将这份 CPU 描述表传给 ACLNN。V2 在创建 executor 前检查逐层约束、K/G 和五个请求张量，随后使用同一融合 kernel。违反这些参数约束时，Python 收到带 `161002`、参数名和失败原因的 `RuntimeError`。
+Python 组装地址表时记录每个列表的长度，以及每组不同 shape、dtype、设备和可写状态梯度标志首次出现的层号。Stable 将这份 CPU 描述表传给 ACLNN。ACLNN 在创建 executor 前检查逐层约束、K/G 和五个请求张量，随后使用同一融合 kernel。违反这些参数约束时，Python 收到带 `161002`、参数名和失败原因的 `RuntimeError`。
 
 融合 kernel 在计算状态和缓存地址前检查记录的有效长度、索引和边界关系，各自跳过非法请求。设备端只返回整体执行状态。跨请求约束及有限值域由调用方保证，违反该前提的调用行为未定义。
 

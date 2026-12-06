@@ -98,7 +98,6 @@ int64_t fla_npu_stable_last_launch_stream() {
 // them by position).
 static void register_schemas(StableLibrary& m) {
   m.def(kSchema_kda_recoverssm_commit_compact_fused);
-  m.def(kSchemaRecoverLayers);
   m.def(kSchemaRecurrentGdr);
   m.def(kSchemaRecurrentKda);
   m.def(kSchema_npu_fast_gelu_custom);
@@ -145,8 +144,6 @@ static void register_schemas(StableLibrary& m) {
 static void register_implementations(StableLibrary& m) {
   m.impl("npu_kda_recoverssm_commit_compact_fused",
          &fla_npu_stable::stable::boxed_adapter<run_kda_recoverssm_commit_compact_fused>);
-  m.impl("npu_kda_recoverssm_commit_compact_fused.layers",
-         &fla_npu_stable::stable::boxed_adapter<run_recoverssm_layers>);
   m.impl("npu_recurrent_gated_delta_rule",
          &fla_npu_stable::stable::boxed_adapter<run_recurrent_gated_delta_rule>);
   m.impl("npu_recurrent_kda", &boxed_recurrent_kda);
