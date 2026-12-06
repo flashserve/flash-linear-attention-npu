@@ -22,7 +22,15 @@ python tests/atk/kda_recoverssm_commit_compact_fused/scripts/run_strides.py --de
 
 [YAML](kda_recoverssm_commit_compact_fused.yaml) 与 Python 入口使用相同的参数名和顺序。前三项 `initial_state`、`conv_state`、`correction` 是逐层张量列表，随后是共享存储的 `k`、`g` 和五个长度为 B 的 INT32 请求向量。最后一项是必传关键字属性 `conv_state_layout`。算子返回 `None`，执行器收集两组原位更新的存储供 ATK 比较。
 
-CPU 节点通过 runner 导出的 `FLA_ATK_SOC` 获取目标芯片。独立运行 ATK 的 A5 CPU 节点时设 `FLA_ATK_SOC=ascend950`；直接调用 `replay_layer` 时传 `fused_fp32=True`。A2/A3 使用默认舍入方式。
+ATK CPU 标杆通过环境变量 `FLA_ATK_SOC` 选择目标芯片的 FP32 舍入顺序。runner 根据 `-soc` 或自动探测结果为本次进程设置该变量，覆盖继承值。它只影响 RecoverSSM 的 CPU 标杆，不改变设备 kernel、输入或容差。
+
+| 运行场景 | CPU 标杆行为 |
+| --- | --- |
+| `ascend910b`、`ascend910_93` | A2/A3 的修正项乘法和加法分别舍入。独立启动 CPU 节点且未设置变量时，默认值是 `ascend910b`。 |
+| `ascend950` | A5 的 FP32 状态使用融合乘加。BF16 状态沿用分别舍入。独立启动 A5 验证时显式设置此值。 |
+| 其他值 | CPU executor 上报含实际值和允许值的配置错误，停止该用例。 |
+
+直接使用 CPU 函数可用 `replay_layer(..., fused_fp32=True)` 复核 A5 口径。恢复独立执行的默认设置用 `unset FLA_ATK_SOC`。
 
 从仓库根目录执行以下命令。第一步用 ATK 生成 200 个候选，第二步按用例名中的固定序号筛选，同时从 `benchmark_inputs/pcw.npz` 和 `pwc.npz` 生成模型参数描述。相同种子和冻结输入可重建三份正式 JSON。
 

@@ -80,7 +80,10 @@ def prepare_strided(data, configs, view_name, device, reference, memcheck):
 
 def cpu_result(states, convs, corrections, key, gate, requests, layout, backing):
     plan = list(zip(*(x.tolist() for x in requests)))
-    fused_fp32 = os.environ.get("FLA_ATK_SOC") == "ascend950"
+    target_soc = os.environ.get("FLA_ATK_SOC", "ascend910b")
+    if target_soc not in ("ascend910b", "ascend910_93", "ascend950"):
+        raise ValueError(f"FLA_ATK_SOC expected ascend910b, ascend910_93 or ascend950, got {target_soc!r}")
+    fused_fp32 = target_soc == "ascend950"
     for layer, (state, conv, corr) in enumerate(zip(states, convs, corrections)):
         cache = torch.stack((key[layer], gate[layer]), dim=-2)
         result, history = replay_layer(state, conv, corr, cache, plan, layout.lower(), fused_fp32=fused_fp32)
