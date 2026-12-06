@@ -1,0 +1,58 @@
+name: 更新主分支 ATK CPU 标杆
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - tests/atk/smoke/**
+      - ci/cpu_reference_cache.py
+      - ci/smoke_digest.py
+      - .github/workflows/atk-reference.yml
+
+permissions:
+  contents: read
+
+jobs:
+  populate:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: a2
+            soc: ascend910b
+            pool: flash-linear-attention-npu
+            hardware: arm64
+            image: fla-npu-ci:9.1.0-910b
+          - platform: a5
+            soc: ascend950
+            pool: flash-linear-attention-npu-a5
+            hardware: ascend950
+            image: fla-npu-ci:9.1.0-950
+    runs-on: [self-hosted, linux, npu, "${{ matrix.pool }}", "${{ matrix.hardware }}"]
+    timeout-minutes: 960
+    env:
+      CI_CACHE_ROOT: /home/huangjunzhe/ci/cache_root
+      CI_NPU_LOCK_DIR: /home/huangjunzhe/ci/tmp/npu-locks
+      CI_TMPDIR: /tmp/fla-npu-ci
+      CI_ACCURACY_PLATFORM: ${{ matrix.platform }}
+      CI_SOC: ${{ matrix.soc }}
+      CI_IMAGE: ${{ matrix.image }}
+      CI_REQUIRE_PRELOADED_IMAGE: 'true'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 使用主分支用例填充共享标杆
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          base="$BEFORE"
+          if [[ -z "$base" || "$base" =~ ^0+$ ]] || ! git cat-file -e "$base^{commit}"; then
+            base=$(git hash-object -w -t tree /dev/null)
+          fi
+          export CI_ATK_BASE_SHA="$base"
+          export CI_CPU_REFERENCE_HOST_DIR="$CI_CACHE_ROOT/atk-reference/main"
+          bash ci/run_ci_container.sh

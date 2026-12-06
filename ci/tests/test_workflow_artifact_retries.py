@@ -90,7 +90,7 @@ class ArtifactRetryTest(unittest.TestCase):
                         self.assertEqual(waits, [10, 30, 60][:count - 1])
                         self.assertEqual(failed, already_failed or success_at is None)
 
-    def test_atk_upload_before_cleanup_and_warning_only_cache_save(self):
+    def test_atk_upload_before_cleanup(self):
         uploads = [step for step in ATK_UPLOAD_STEPS if 'uses' in step]
         self.assertEqual(len(uploads), 4)
         for step in uploads:
@@ -101,8 +101,15 @@ class ArtifactRetryTest(unittest.TestCase):
         self.assertEqual(uploads[0]['with']['name'], 'atk-smoke-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}')
         self.assertEqual(self.run_transfers(ATK_UPLOAD_STEPS, lambda *_: self.fail('unexpected upload'),
                                             npu_outcome='skipped'), ([], [], False))
-        cache_save, = [step for step in DEVICE_STEPS if step.get('uses') == 'actions/cache/save@v4']
-        self.assertTrue(cache_save['continue-on-error'])
+
+    def test_npu_job_uses_runner_local_cpu_references(self):
+        env = next(step['env'] for step in DEVICE_STEPS if step.get('id') == 'npu_ci')
+        root = '${{ env.CI_CACHE_ROOT }}/atk-reference'
+        self.assertEqual(env['CI_CPU_REFERENCE_HOST_BASE'], f'{root}/main')
+        self.assertEqual(env['CI_CPU_REFERENCE_HOST_DIR'], root + '/pr-${{ needs.prepare.outputs.pr_number }}')
+        for step in DEVICE_STEPS:
+            if step.get('uses', '').startswith('actions/cache/'):
+                self.assertNotIn('/npu-smoke/', step.get('with', {}).get('path', ''))
 
     def test_retries_reuse_the_same_artifact_and_only_transfer_reports(self):
         uploads = [step for step in UPLOAD_STEPS if 'uses' in step]
