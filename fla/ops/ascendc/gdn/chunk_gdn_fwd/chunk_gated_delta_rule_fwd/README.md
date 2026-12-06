@@ -13,10 +13,15 @@
 
 | 路径 | 设备 | 选择条件 |
 | --- | --- | --- |
-| 三段式路径 | A2/A3 | BF16、`K=V=128`、`chunkSize=64`、四维输入、layout `BNSD/NTD/BSND/TND`、`Hv` 能被 `Hk` 整除、变长序列无空序列。扩展开关（`useQkL2norm`、gate-in-kernel、beta sigmoid、`allowNegEigval`、`hOut`、`stateVFirst`）由该路径承载；`useExp2=true`、`allowNegEigval=true` 且未提供 `betaEffOutOptional` 均返回参数错误；契约不满足时携带任何开关直接返回参数错误 |
+| 三段式路径 | A2/A3 | BF16、`K=V=128`、`chunkSize=64`、四维输入、layout `BNSD/NTD/BSND/TND`、`Hv` 能被 `Hk` 整除、变长序列无空序列。扩展开关（`useQkL2norm`、gate-in-kernel、beta sigmoid、`allowNegEigval`、`hOut`、`stateVFirst`）由该路径承载；`useExp2=true`、`allowNegEigval=true` 且未提供 `betaEffOutOptional` 均返回参数错误；契约不满足时携带任何开关直接返回参数错误。稠密且无扩展开关、`B*Hv<=32`、`T<=8192` 时改走原 Phase6 kernel |
 | 三段式路径 | A5 | BF16、`K=V=128`、`chunkSize=64`、四维输入、`Hv/Hk in [1,16]`；layout 与扩展开关不参与选择，`useExp2=true/false`、`useQkL2norm=true/false` 均支持 |
-| 原 Phase6 kernel | A2/A3 | 不满足三段式路径契约、未携带任何扩展开关、layout `BNSD/NTD/BSND/TND`；`BSND/TND` 由 kernel 按 token-major 直读 |
+| 原 Phase6 kernel | A2/A3 | 稠密小规模调用（未携带扩展开关、`B*Hv<=32`、`T<=8192`）优先选择；不满足三段式路径契约但未携带任何扩展开关时也回退到该路径。layout `BNSD/NTD/BSND/TND`；`BSND/TND` 由 kernel 按 token-major 直读 |
 | 原 Phase6 kernel | A5 | 不满足三段式路径形状契约（如 FP16、`V=256`、`chunkSize=128`、`Hv/Hk>16`）、layout `BNSD/NTD`；布尔开关与 aLog/dtBias 落入该回退路径时被忽略且不报错，扩展输出（q_hat/k_hat/两个 rstd/beta_eff/h）非空时仍返回参数错误 |
+
+A2/A3 的稠密小规模路由来自 910B3 实测：当 `B*Hv<=32` 且 `T<=8192` 时，单 kernel
+Phase6 比 Prepare/H/O 三段式少 3 次 kernel 启动和输入转置，实测快 1%~19%；规模更大时
+三段式摊薄启动开销后反超。测量条件、逐 stage profiling 和精度结论见
+[A2 路由性能记录](docs/a2-routing-perf.md)。
 
 用于精度对比的公开算子链依次由以下算子组成：
 
