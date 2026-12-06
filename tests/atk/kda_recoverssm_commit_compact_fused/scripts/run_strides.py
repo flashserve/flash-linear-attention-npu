@@ -77,6 +77,29 @@ def check_descriptor_tables(device):
             raise AssertionError(f"Missing {name} was accepted")
     print("PASS all seven null ACLNN tables report their names (161001)", flush=True)
 
+    def query_only(*args):
+        def raw(context):
+            tensors = [context.tensor(t, str(i)) for i, t in enumerate(args[:17])]
+            attrs = list(args[17:24])
+            descriptors = args[24].tolist()
+            if field == "dtype":
+                descriptors[3 + 3] = 27  # Actual initial_state[0] is FP32.
+            elif field == "HK":
+                pos = next(i for i in range(3, len(descriptors), 10) if descriptors[i] == 3)
+                descriptors[pos + 7] += 1
+            else:
+                attrs[3 if field == "channels" else 4] = 2**31
+            return [*tensors, *map(ctypes.c_int64, attrs), context.int_array(descriptors), tensors[7], tensors[9]]
+        reject_workspace("aclnnKdaRecoverssmCommitCompactFusedV2", raw)
+
+    query_only.layers = query_only
+    with patch.object(_stable, "_op", return_value=query_only):
+        for field, detail in (("dtype", "initial_state[0]"), ("HK", "tensor shape"),
+                              ("channels", "channels"), ("history", "history")):
+            expected = ("2147483647", "2147483648") if field in ("channels", "history") else ("descriptor",)
+            expect_parameter_error(spec, device, detail, *expected)
+    print("PASS V2 descriptor contradictions and INT32 convolution limits (4 workspace queries)", flush=True)
+
     def split_cache(*args):
         return dispatcher(*args[:11], args[11].clone(), *args[12:-2], args[-1])
 
@@ -188,12 +211,62 @@ def check_request_and_layer_contracts(device):
     print("PASS public and direct dtype, empty list and heterogeneous later layers", flush=True)
 
 
+def check_rounding_and_formats(device):
+    from fla_npu.ops.ascendc import kda_recoverssm_commit_compact_fused as commit
+    from reference import replay_layer, snapshot_errors
+
+    a5 = "950" in torch.npu.get_device_name(device)
+    state = torch.zeros((1, 2, 128, 128))
+    state[..., 0] = -0.6230200529098511
+    corr = torch.full((1, 2, 1, 128), 0.93)
+    conv = torch.zeros((1, 2, 1))
+    packed = torch.zeros((2, 1, 2, 1, 2, 128))
+    packed[..., 0, 0] = 0.67
+    packed[..., 0, 1] = (1 - 0.67**2)**0.5
+    plan = [(0, 1, 0, -1, 0)]
+    expected, _ = replay_layer(state, conv, corr, packed[0], plan, "pcw", fused_fp32=a5)
+    golden_col = 7.996740168891847e-05 if a5 else 7.998943328857422e-05
+    assert expected[0, 0, 0, 0].item() == golden_col
+    req = [torch.tensor([v], dtype=torch.int32, device=device) for v in plan[0]]
+    k, g = packed.to(device).unbind(-2)
+    convs = [conv.to(device) for _ in range(2)]
+    corrs = [corr.to(device) for _ in range(2)]
+    states = [state.to(device) for _ in range(2)]
+    commit(states, convs, corrs, k, g, *req, conv_state_layout="PCW")
+    for tensor in states:
+        _, bad = snapshot_errors(tensor.cpu(), expected)
+        assert not bad.any(), f"FP32 cancellation failures: {bad.sum().item()}"
+    print("PASS FP32 cancellation against the selected rounding contract", flush=True)
+    if a5:
+        return  # This backend only permits base formats.
+    previous = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") == b"enable"
+    try:
+        torch.npu.config.allow_internal_format = True
+        for layer in (0, 1):
+            states = [state.to(device) for _ in range(2)]
+            states[layer] = torch_npu.npu_format_cast(states[layer], 29)
+            backups = [x.cpu().clone() for x in states + convs]
+            versions = [x._version for x in states + convs]
+            try:
+                commit(states, convs, corrs, k, g, *req, conv_state_layout="PCW")
+            except RuntimeError as exc:
+                assert all(s in str(exc) for s in ("161002", f"initial_state[{layer}]", "format 29")), str(exc)
+            else:
+                raise AssertionError("FRACTAL_NZ was accepted")
+            for actual, saved, version in zip(states + convs, backups, versions):
+                assert actual._version == version and torch.equal(actual.cpu(), saved)
+        print("PASS first and second FRACTAL_NZ states rejected before mutation", flush=True)
+    finally:
+        torch.npu.config.allow_internal_format = previous
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", type=int, default=0)
     args = parser.parse_args()
     torch.npu.set_device(args.device)
     torch.set_num_threads(2)
+    check_rounding_and_formats(f"npu:{args.device}")
     check_request_and_layer_contracts(f"npu:{args.device}")
     for layout in ("pcw", "pwc"):
         cases = [dict(strided=name) for name in ("state", "correction", "conv", "kg", "0", "1", "2", "3", "4", "all")]
@@ -203,7 +276,7 @@ def main():
         if layout == "pcw":
             cases.append(dict(strided="all", layers=33))  # More tasks than the 950PR AIV count.
         for case in cases:
-            spec = dict(layout=layout, **case)
+            spec = dict(layout=layout, fused_fp32="950" in torch.npu.get_device_name(args.device), **case)
             expected = run_case(spec, "cpu", True)
             actual = run_case(spec, f"npu:{args.device}", False)
             for a, e in zip(actual, expected):

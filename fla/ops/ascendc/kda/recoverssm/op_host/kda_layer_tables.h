@@ -3,8 +3,19 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <limits>
 
 namespace KdaRecoverssm {
+constexpr bool ValidConvExtent(int64_t value)
+{
+    return value > 0 && value <= std::numeric_limits<int32_t>::max();
+}
+
+inline std::string ConvExtentError(int64_t value)
+{
+    return "Expected a dimension in [1, 2147483647], got " + std::to_string(value);
+}
+
 struct LayerTable {
     const char *name;
     int64_t width;

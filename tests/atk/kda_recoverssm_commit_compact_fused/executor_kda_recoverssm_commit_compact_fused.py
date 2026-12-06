@@ -1,6 +1,7 @@
 """Run the public in-place operator and the independent per-layer CPU reference."""
 
 import ctypes
+import os
 import sys
 from pathlib import Path
 
@@ -79,9 +80,10 @@ def prepare_strided(data, configs, view_name, device, reference, memcheck):
 
 def cpu_result(states, convs, corrections, key, gate, requests, layout, backing):
     plan = list(zip(*(x.tolist() for x in requests)))
+    fused_fp32 = os.environ.get("FLA_ATK_SOC") == "ascend950"
     for layer, (state, conv, corr) in enumerate(zip(states, convs, corrections)):
         cache = torch.stack((key[layer], gate[layer]), dim=-2)
-        result, history = replay_layer(state, conv, corr, cache, plan, layout.lower())
+        result, history = replay_layer(state, conv, corr, cache, plan, layout.lower(), fused_fp32=fused_fp32)
         state.copy_(result)
         conv.copy_(history)
     return lambda: tuple(backing)

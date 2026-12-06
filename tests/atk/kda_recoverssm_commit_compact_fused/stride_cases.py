@@ -102,7 +102,7 @@ def prepare_case(spec, device, reference, *, reset_on_reuse=False):
     for d, (st_cpu, st_dev, cv_cpu, cv_dev) in enumerate(saved):
         initial, history_values, correction = logical[d]
         expected = replay_layer(initial, history_values, correction, torch.stack((key[d], gate[d]), -2),
-                                requests, layout)
+                                requests, layout, fused_fp32=spec.get("fused_fp32", False))
         for backing, view, result in zip((st_cpu, cv_cpu), (state[d], conv[d]), expected):
             backing.as_strided(view.shape, view.stride(), view.storage_offset()).copy_(result)
         outputs.extend((st_cpu, cv_cpu))

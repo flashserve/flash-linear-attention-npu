@@ -62,6 +62,12 @@ aclnnStatus CheckTensor(const char *name, const aclTensor *tensor, std::initiali
     return matches ? ACLNN_SUCCESS : Invalid(name, "Expected " + ShapeText(dims) + ", got " + ShapeText(tensor));
 }
 
+bool IsStrideFormat(Format format)
+{
+    return format == Format::FORMAT_NCHW || format == Format::FORMAT_ND ||
+        format == Format::FORMAT_NCDHW || format == Format::FORMAT_NCL;
+}
+
 bool SameWritableView(const aclTensor *input, const aclTensor *output)
 {
     return input->GetStorageAddr() == output->GetStorageAddr() &&
@@ -106,13 +112,20 @@ extern "C" aclnnStatus aclnnKdaRecoverssmCommitCompactFusedGetWorkspaceSize(
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, names[i], "Received null, expected a tensor descriptor.");
             return ACLNN_ERR_PARAM_NULLPTR;
         }
+        if (!IsStrideFormat(tensor->GetStorageFormat()) || !IsStrideFormat(tensor->GetViewFormat())) {
+            return Invalid(names[i], "Expected a base storage/view format, got " +
+                std::to_string(static_cast<int64_t>(tensor->GetStorageFormat())) + "/" +
+                std::to_string(static_cast<int64_t>(tensor->GetViewFormat())));
+        }
     }
     if (convLayout != 0 && convLayout != 1) {
         const auto reason = std::string("Expected 0 (PCW) or 1 (PWC), got ") + std::to_string(convLayout);
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "conv_state_layout", reason);
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (layers <= 0 || blocks <= 0 || heads <= 0 || channels <= 0 || history <= 0 ||
+    if (!KdaRecoverssm::ValidConvExtent(channels)) return Invalid("channels", KdaRecoverssm::ConvExtentError(channels));
+    if (!KdaRecoverssm::ValidConvExtent(history)) return Invalid("history", KdaRecoverssm::ConvExtentError(history));
+    if (layers <= 0 || blocks <= 0 || heads <= 0 ||
         cacheTokens < 0 || cacheTokens > history) {
         const auto reason = std::string("Expected positive D/P/H/C/W and 0 <= S <= W; got ") +
             std::to_string(layers) + "/" + std::to_string(blocks) + "/" + std::to_string(heads) + "/" +
@@ -233,7 +246,8 @@ std::string DtypeName(int64_t code)
     }
 }
 
-aclnnStatus CheckLayerDescriptors(const aclIntArray *descriptors, int64_t layers)
+aclnnStatus CheckLayerDescriptors(const aclIntArray *descriptors, int64_t layers,
+                                  const aclTensor *const (&inputs)[10])
 {
     if (!descriptors || descriptors->Size() < HeaderFields + DescFields ||
         (descriptors->Size() - HeaderFields) % DescFields != 0) {
@@ -250,6 +264,15 @@ aclnnStatus CheckLayerDescriptors(const aclIntArray *descriptors, int64_t layers
     const int64_t device = data[HeaderFields + 2];
     for (size_t pos = HeaderFields; pos < data.Size(); pos += DescFields) {
         const int64_t encodedRole = data[pos];
+        // An extended record carries the observed storage format in the first dimension slot.
+        constexpr int64_t FormatRoleBase = 2 * FirstGradRole;
+        if (encodedRole >= FormatRoleBase && encodedRole < FormatRoleBase + FirstGradRole) {
+            const auto arg = encodedRole - FormatRoleBase;
+            const auto name = std::string(TensorNames[arg]) +
+                (arg < 3 ? "[" + std::to_string(data[pos + 1]) + "]" : "");
+            return Invalid(name, "Expected a stride-addressable base format (NCHW/ND/NCDHW/NCL), got format " +
+                std::to_string(data[pos + 5]));
+        }
         const bool writableGrad = encodedRole == FirstGradRole || encodedRole == FirstGradRole + 1;
         const int64_t role = writableGrad ? encodedRole - FirstGradRole : encodedRole;
         const int64_t index = data[pos + 1], rank = data[pos + 4], dtype = data[pos + 3];
@@ -271,6 +294,21 @@ aclnnStatus CheckLayerDescriptors(const aclIntArray *descriptors, int64_t layers
             return Invalid(name, "Expected requires_grad=False for writable state, got requires_grad=True.");
         if (index == 0 && !first[role]) first[role] = pos;
         else if (!first[role] || role >= 3 || index == 0) return Invalid(name, "Invalid representative layer index.");
+        if (index == 0) {
+            const auto *input = inputs[role];
+            if (input == nullptr) {
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, name.c_str(), "Expected a tensor descriptor, got null.");
+                return ACLNN_ERR_PARAM_NULLPTR;
+            }
+            if (static_cast<int64_t>(input->GetDataType()) != dtype)
+                return Invalid(name, std::string("Expected actual tensor dtype ") +
+                    op::ToString(input->GetDataType()).GetString() + ", got descriptor " + DtypeName(dtype));
+            const auto &shape = input->GetViewShape();
+            bool matches = shape.GetDimNum() == static_cast<size_t>(rank);
+            for (int64_t axis = 0; matches && axis < rank; ++axis) matches = shape.GetDim(axis) == data[pos + 5 + axis];
+            if (!matches) return Invalid(name, "Expected actual tensor shape " + ShapeText(input) +
+                ", got descriptor " + DescriptorShape(data, pos));
+        }
         const size_t ref = first[role];
         if (dtype != data[ref + 3])
             return Invalid(name, "Expected layer 0 dtype " + DtypeName(data[ref + 3]) + ", got " + DtypeName(dtype));
@@ -300,7 +338,9 @@ extern "C" aclnnStatus aclnnKdaRecoverssmCommitCompactFusedV2GetWorkspaceSize(
     const aclTensor *initialStateOut, const aclTensor *convStateOut,
     uint64_t *workspaceSize, aclOpExecutor **executor)
 {
-    const auto status = CheckLayerDescriptors(layerDescriptors, layers);
+    const aclTensor *inputs[] = {initialStateRef, convStateRef, correctionRef, k, g, stateIndices,
+        commitLens, finalStateIndices, boundaryStateIndices, boundaryRecoveryLens};
+    const auto status = CheckLayerDescriptors(layerDescriptors, layers, inputs);
     if (status != ACLNN_SUCCESS) return status;
     return aclnnKdaRecoverssmCommitCompactFusedGetWorkspaceSize(stateBases, correctionBases, correctionBlockStrides,
         convBases, convBlockStrides, convChannelStrides, convTokenStrides, initialStateRef, correctionRef, convStateRef,

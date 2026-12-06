@@ -34,6 +34,27 @@ class SnapshotPrecisionTest(unittest.TestCase):
                 self.assertTrue(torch.equal(history[1, :, :2], conv[0, :, 1:]))
                 self.assertTrue(torch.equal(history[2, :, :2], conv[0, :, :2]))
 
+    def test_fp32_cancellation_rounding(self):
+        state = torch.full((1, 1, 1, 1), -0.6230200529098511)
+        corr = torch.full_like(state, 0.93)
+        cache = torch.tensor([0.67, 0.0]).reshape(1, 1, 1, 2, 1)
+        for fused, expected in ((False, 7.998943328857422e-05), (True, 7.996740168891847e-05)):
+            output, _ = replay_layer(state, torch.zeros(1, 1, 1), corr, cache,
+                                     [(0, 1, 0, -1, 0)], "pcw", fused_fp32=fused)
+            self.assertEqual(output.item(), expected)
+
+    def test_fused_fp32_midpoint(self):
+        # The exact product is halfway between FP32 values. Even a 2^-80
+        # state term must select its side of the midpoint.
+        corr = torch.full((1, 1, 1, 1), 1.5)
+        key = 1 + 2**-23
+        cache = torch.tensor([key, 0.0]).reshape(1, 1, 1, 2, 1)
+        for sign, answer in ((1, 1.5 + 2**-22), (-1, 1.5 + 2**-23)):
+            state = torch.full_like(corr, sign * 2**-80)
+            output, _ = replay_layer(state, torch.zeros(1, 1, 1), corr, cache,
+                                     [(0, 1, 0, -1, 0)], "pcw", fused_fp32=True)
+            self.assertEqual(output.item(), answer)
+
     def test_threshold_and_absolute_limit(self):
         for dtype, threshold, err in ((torch.float32, 2**-14, 2**-14),
                                       (torch.bfloat16, 2**-8, 2**-8 + 2**-14)):

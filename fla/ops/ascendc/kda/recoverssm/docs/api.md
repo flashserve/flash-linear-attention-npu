@@ -38,11 +38,11 @@ Commit 按请求读取五个长度为 16 的元数据数组。每个有效请求
 | `boundary_state_indices` | `[B]` | INT32 | 每个请求边界快照的目标块编号；无边界时为无效块哨兵。 |
 | `boundary_recovery_lens` | `[B]` | INT32 | 从源状态重放到边界快照所需 token 数；无边界时为 0。 |
 
-initial_state、correction 和 conv_state 按层分开存储，列表长度均为 `D`，同类张量各层的 shape 和 dtype 一致。initial_state、correction 和 conv_state 的每一层均使用该视图各轴的元素步长。可写视图的不同逻辑元素必须对应不同存储位置；调用方须保证跨层和跨请求没有读写冲突。五个请求向量各自使用 stride(0)。调用层从每个张量提取地址和 stride，生成内部寻址表。initial_state 输入输出 dtype 相同；递推 FP32。correction、k、g 各自可为 FP32 或 BF16，k/g dtype 相同。所有张量位于同一设备。支持 `D,P,HK,HV>=1`、`HV % HK == 0`、`B>=1`、固定 `K=V=128` 和 `S>=0`，不设固定 token 重放长度上限；实际 T 受输入缓存容量、INT32 元数据和地址可表示范围约束。A2/A3 每个任务的两个 AIV 各处理 64 行，A5 一个 AIV 处理完整状态。请求元数据由上游提交计划阶段生成，kernel 不接收 packed plan。
+initial_state、correction 和 conv_state 按层分开存储，列表长度均为 `D`，同类张量各层的 shape 和 dtype 一致。initial_state、correction 和 conv_state 的每一层均使用该视图各轴的元素步长。可写视图的不同逻辑元素必须对应不同存储位置；调用方须保证跨层和跨请求没有读写冲突。五个请求向量各自使用 stride(0)。调用层从每个张量提取地址和 stride，生成内部寻址表。initial_state 输入输出 dtype 相同；递推 FP32。correction、k、g 各自可为 FP32 或 BF16，k/g dtype 相同。所有张量位于同一设备，使用可按元素 stride 寻址的基础存储格式（ND、NCHW、NCDHW、NCL）。每层都执行格式校验。支持 `D,P,HK,HV>=1`、`HV % HK == 0`、`B>=1`、固定 `K=V=128` 和 `S>=0`，不设固定 token 重放长度上限；实际 T 受输入缓存容量、INT32 元数据和地址可表示范围约束。A2/A3 每个任务的两个 AIV 各处理 64 行，A5 一个 AIV 处理完整状态。请求元数据由上游提交计划阶段生成，kernel 不接收 packed plan。
 
 `k` 和 `g` 是同一块 `[k | g]` 存储的两个视图，二者逻辑首地址分别作为参数传入。非空缓存要求同一底层存储且 g 的逻辑首元素在 k 后方 K 个元素。Host 分别读取两个视图的 D/P/HK/S/K 轴步长。对于视图 x，坐标的地址为 x 的逻辑首地址加各轴「索引 × stride」之和，再按元素大小换算。S=0 时没有缓存元素需要寻址。
 
-`conv_state` 与 `state`、`correction` 按相同层顺序提供。`conv_state_layout` 统一指定各层物理轴序，`PCW` 对应 `[P,C,W]`，`PWC` 对应 `[P,W,C]`。各层共享 `P,C,W`，三轴 stride 均可逐层变化。Host 按轴序从 descriptor 读取块、通道和时间 stride。`S` 是 Verify 缓存容量，允许为 0；每个目标保留的历史长度为 `F=W-S+1`，须满足 `F>0`。当 `S=0` 时只能提交 `T=0` 的空请求，不访问缓存或执行卷积窗口整理。`T=0` 的请求跳过状态与卷积写入。提交长度满足 `0<=T<=S`，S 和 T 不设固定上限，实际范围受张量容量、INT32 元数据和地址可表示范围约束。
+`conv_state` 与 `state`、`correction` 按相同层顺序提供。`conv_state_layout` 统一指定各层物理轴序，`PCW` 对应 `[P,C,W]`，`PWC` 对应 `[P,W,C]`。各层共享 `P,C,W`，其中 `1 ≤ C,W ≤ 2147483647`，三轴 stride 均可逐层变化。channels 或 history 超限时，ACLNN 返回 `161002`，错误信息包含实际值和允许上限。Host 按轴序从 descriptor 读取块、通道和时间 stride。`S` 是 Verify 缓存容量，允许为 0；每个目标保留的历史长度为 `F=W-S+1`，须满足 `F>0`。当 `S=0` 时只能提交 `T=0` 的空请求，不访问缓存或执行卷积窗口整理。`T=0` 的请求跳过状态与卷积写入。提交长度满足 `0<=T<=S`，S 和 T 不设固定上限，实际范围受张量容量、INT32 元数据和地址可表示范围约束。
 
 ### 2.2 输出
 
@@ -64,7 +64,7 @@ decay[t,j] = exp(g[d,src,hk,t,j])
 S[t+1,v,j] = S[t,v,j]*decay[t,j] + correction[d][src,hv,t,v]*k[d,src,hk,t,j]
 ```
 
-key 归一化和门控在 Verify 阶段完成，commit 不再重算。递推全程 FP32，边界状态在处理满 `boundary_recovery_len` 个 token 后取样，最终状态在处理满 `commit_len` 个 token 后取样。两个取样分别写入对应目标块，写回 dtype 与 state 一致。BF16 输出在各快照写回时按最近偶数舍入，后续递推继续使用 FP32 状态。未写块保持原字节。
+key 归一化和门控在 Verify 阶段完成，commit 不再重算。递推全程 FP32，边界状态在处理满 `boundary_recovery_len` 个 token 后取样，最终状态在处理满 `commit_len` 个 token 后取样。A2/A3 对修正项乘法与加法分别舍入；A5 的 FP32 状态使用融合乘加，BF16 状态使用分别舍入。两个取样分别写入对应目标块，写回 dtype 与 state 一致。BF16 输出在各快照写回时按最近偶数舍入，后续递推继续使用 FP32 状态。未写块保持原字节。
 
 KDA 状态写回完成后，卷积阶段按同一请求的 `src`、`dst`、`boundary`、有效提交长度 `T` 和边界长度 `L` 复制卷积历史，保持输入 dtype 和元素位模式。对每层、每个通道 `c` 和 `0<=u<F`，执行以下复制。
 
@@ -101,7 +101,7 @@ aclnnStatus aclnnKdaRecoverssmCommitCompactFused(
 
 Python 适配层从逐层列表生成七张设备地址与步长表，Stable ABI 将这些表和第 0 层参考张量传给 ACLNN。布局编码为 PCW=0、PWC=1。`GetWorkspaceSize` 创建 executor 并返回所需 workspace 大小，执行入口在指定 stream 上提交融合 kernel。调用方需保持设备表、各层张量及 workspace 有效至执行结束。[ACLNN 声明](../op_host/op_api/aclnn_kda_recoverssm_commit_compact_fused.h)
 
-公开 Python 签名见上文。原有两段式 ACLNN 接口继续接收七张设备表，直接调用者负责确保每层张量与参考描述相符。Python 使用成对的 `aclnnKdaRecoverssmCommitCompactFusedV2GetWorkspaceSize` 和 `aclnnKdaRecoverssmCommitCompactFusedV2`。V2 查询入口在 `convLayout` 后接收 `const aclIntArray *layerDescriptors`。前三个整数依次为 state、conv、correction 的列表长度，后续每条记录为角色、该描述首次出现的层号、设备号、ACL dtype、rank 和五个元素维度（空余维填 0）。角色 10、11 分别标识 `requires_grad=True` 的 initial_state 和 conv_state。旧版 V2 会将这两个角色作为非法描述拒绝。可写状态要求 `requires_grad=False`，否则 V2 返回 `161002` 并报告角色及首个违规层号。角色 0–9 依次对应公开签名的十个位置参数；K/G 和请求的层号均为 0。[V2 接口声明](../op_host/op_api/aclnn_kda_recoverssm_commit_compact_fused_v2.h)
+公开 Python 签名见上文。原有两段式 ACLNN 接口继续接收七张设备表，直接调用者负责确保每层张量与参考描述相符。Python 使用成对的 `aclnnKdaRecoverssmCommitCompactFusedV2GetWorkspaceSize` 和 `aclnnKdaRecoverssmCommitCompactFusedV2`。V2 查询入口在 `convLayout` 后接收 `const aclIntArray *layerDescriptors`。前三个整数依次为 state、conv、correction 的列表长度，后续每条记录为角色、该描述首次出现的层号、设备号、ACL dtype、rank 和五个元素维度（空余维填 0）。角色 10、11 分别标识 `requires_grad=True` 的 initial_state 和 conv_state。旧版 V2 会将这两个角色作为非法描述拒绝。可写状态要求 `requires_grad=False`，否则 V2 返回 `161002` 并报告角色及首个违规层号。角色 20–29 用于逐层传递基础格式范围外或无法识别的存储格式，首个维度字段保存实际格式编号（未知为 -1）。ACLNN 在提交前报告参数、层号和格式并返回 `161002`。原角色编码及合法基础格式记录保持兼容。V2 还将每个角色的首条记录与实际输入张量对照，检查 dtype、rank 和 shape。通过设备地址表直调的 V1 调用方需保证非首层也满足格式限制。角色 0–9 依次对应公开签名的十个位置参数；K/G 和请求的层号均为 0。[V2 接口声明](../op_host/op_api/aclnn_kda_recoverssm_commit_compact_fused_v2.h)
 
 
 | `GetWorkspaceSize` 参数（按实参顺序） | 类型、形状与含义 |

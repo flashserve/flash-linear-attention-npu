@@ -15,10 +15,20 @@ namespace optiling {
 namespace {
 using namespace KdaRecoverssm;
 
-ge::graphStatus Reject(gert::TilingContext *context, const char *parameter, const char *reason)
+ge::graphStatus Reject(gert::TilingContext *context, const char *parameter, const std::string &reason)
 {
-    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), parameter, reason);
+    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), parameter, reason.c_str());
     return ge::GRAPH_FAILED;
+}
+
+constexpr const char *FloatingNames[] = {"initial_state", "correction", "conv_state", "k", "g"};
+constexpr const char *RequestNames[] = {"state_indices", "commit_lens", "final_state_indices",
+    "boundary_state_indices", "boundary_recovery_lens"};
+
+const char *InputName(size_t input)
+{
+    if (input < 7) return LayerTables[input].name;
+    return input < 12 ? FloatingNames[input - 7] : RequestNames[input - 12];
 }
 
 bool IsVector(const gert::Shape &shape, int64_t length)
@@ -26,12 +36,21 @@ bool IsVector(const gert::Shape &shape, int64_t length)
     return shape.GetDimNum() == 1 && shape.GetDim(0) == length;
 }
 
-bool IsShape(const gert::Shape &shape, std::initializer_list<int64_t> expected)
+bool CheckShape(gert::TilingContext *context, size_t input, std::initializer_list<int64_t> expected)
 {
-    if (shape.GetDimNum() != expected.size()) return false;
+    const auto &shape = context->GetInputShape(input)->GetOriginShape();
     size_t axis = 0;
-    for (int64_t dim : expected) if (shape.GetDim(axis++) != dim) return false;
-    return true;
+    bool matches = shape.GetDimNum() == expected.size();
+    for (int64_t dim : expected) matches = matches && shape.GetDim(axis++) == dim;
+    if (!matches) {
+        std::string dims = "[";
+        for (int64_t dim : expected) {
+            if (dims.size() > 1) dims += ",";
+            dims += std::to_string(dim);
+        }
+        Reject(context, InputName(input), "Expected " + dims + "], got " + ActualShape(shape));
+    }
+    return matches;
 }
 
 // GE omits strides for a contiguous view. Reconstruct only in that case.
@@ -41,14 +60,22 @@ bool ReadStrides(gert::TilingContext *context, size_t input, uint64_t *pitch)
     const auto rank = shape.GetDimNum();
     const auto *strides = context->GetInputStride(input);
     const bool dense = strides == nullptr || strides->GetDimNum() == 0;
-    if (!dense && strides->GetDimNum() != rank) return false;
+    const auto reject = [&](const std::string &why) {
+        Reject(context, InputName(input), "Expected representable non-negative element strides for " +
+            ActualShape(shape) + ", " + why);
+        return false;
+    };
+    if (!dense && strides->GetDimNum() != rank)
+        return reject("got stride rank " + std::to_string(strides->GetDimNum()));
     uint64_t next = 1;
     for (size_t n = rank; n > 0; --n) {
         const size_t i = n - 1;
-        if (!dense && strides->GetStride(i) < 0) return false;
+        if (!dense && strides->GetStride(i) < 0)
+            return reject("got " + std::to_string(strides->GetStride(i)) + " on axis " + std::to_string(i));
         pitch[i] = dense ? next : static_cast<uint64_t>(strides->GetStride(i));
         const uint64_t size = std::max<int64_t>(1, shape.GetDim(i));
-        if (dense && next > std::numeric_limits<uint64_t>::max() / size) return false;
+        if (dense && next > std::numeric_limits<uint64_t>::max() / size)
+            return reject("dense stride overflows on axis " + std::to_string(i));
         if (dense) next *= size;
     }
     return true;
@@ -67,14 +94,17 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     const auto *layout = attrs->GetAttrPointer<int64_t>(6);
     if (d == nullptr || p == nullptr || h == nullptr || c == nullptr || w == nullptr || s == nullptr ||
         layout == nullptr) return Reject(context, "attributes", "Missing required attribute.");
-    if (*d <= 0 || *p <= 0 || *h <= 0 || *c <= 0 || *w <= 0 || *s < 0 || *s > *w ||
-        *c > std::numeric_limits<int32_t>::max() || *w > std::numeric_limits<int32_t>::max() ||
+    if (!ValidConvExtent(*c)) return Reject(context, "channels", ConvExtentError(*c).c_str());
+    if (!ValidConvExtent(*w)) return Reject(context, "history", ConvExtentError(*w).c_str());
+    if (*d <= 0 || *p <= 0 || *h <= 0 || *s < 0 || *s > *w ||
         static_cast<uint64_t>(*h) > std::numeric_limits<uint64_t>::max() / (KeyDim * KeyDim)) {
-        return Reject(context, "dimensions", "Invalid D/P/H/C/W/S.");
+        return Reject(context, "dimensions", "Expected D,P,H > 0, H*128*128 representable and 0 <= S <= W, got D/P/H/S/W=" +
+            std::to_string(*d) + "/" + std::to_string(*p) + "/" + std::to_string(*h) + "/" +
+            std::to_string(*s) + "/" + std::to_string(*w));
     }
     const bool pcw = *layout == 0;
     const bool pwc = *layout == 1;
-    if (!pcw && !pwc) return Reject(context, "conv_state_layout", "Expected layout code 0 (PCW) or 1 (PWC).");
+    if (!pcw && !pwc) return Reject(context, "conv_state_layout", "Expected 0 (PCW) or 1 (PWC), got " + std::to_string(*layout));
 
     for (size_t i = 0; i < 7; ++i) {
         const auto *shape = context->GetInputShape(i);
@@ -88,50 +118,39 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
             return Reject(context, table.name, reason.c_str());
         }
     }
-    const auto *stateShape = context->GetInputShape(7);
-    const auto *correctionShape = context->GetInputShape(8);
-    const auto *convShape = context->GetInputShape(9);
-    const auto *kShape = context->GetInputShape(10);
-    const auto *gShape = context->GetInputShape(11);
+    for (size_t input = 7; input <= 11; ++input) {
+        const auto *desc = context->GetInputDesc(input);
+        if (!desc || !context->GetInputShape(input))
+            return Reject(context, InputName(input), "Expected a tensor descriptor and shape, got null.");
+        if (desc->GetDataType() != ge::DT_FLOAT && desc->GetDataType() != ge::DT_BF16)
+            return Reject(context, InputName(input), "Expected FP32 or BF16, got GE dtype " +
+                std::to_string(desc->GetDataType()));
+    }
     const auto *stateDesc = context->GetInputDesc(7);
     const auto *correctionDesc = context->GetInputDesc(8);
     const auto *convDesc = context->GetInputDesc(9);
     const auto *kDesc = context->GetInputDesc(10);
     const auto *gDesc = context->GetInputDesc(11);
-    if (stateShape == nullptr || correctionShape == nullptr || convShape == nullptr || kShape == nullptr ||
-        gShape == nullptr || stateDesc == nullptr || correctionDesc == nullptr || convDesc == nullptr ||
-        kDesc == nullptr || gDesc == nullptr) return Reject(context, "tensor_descriptors", "Required tensor is missing.");
-    if (!IsShape(stateShape->GetOriginShape(), {*p, *h, KeyDim, KeyDim}) ||
-        !IsShape(correctionShape->GetOriginShape(), {*p, *h, *s, KeyDim})) {
-        return Reject(context, "initial_state/correction", "Expected [P,H,128,128] and [P,H,S,128].");
-    }
-    if (pcw ? !IsShape(convShape->GetOriginShape(), {*p, *c, *w}) :
-              !IsShape(convShape->GetOriginShape(), {*p, *w, *c})) {
-        return Reject(context, "conv_state", "Shape does not match selected physical layout.");
-    }
-    const auto &keyShape = kShape->GetOriginShape();
-    if (keyShape.GetDimNum() != 5) return Reject(context, "k", "Expected rank 5 [D,P,HK,S,128].");
+    if (!CheckShape(context, 7, {*p, *h, KeyDim, KeyDim}) ||
+        !CheckShape(context, 8, {*p, *h, *s, KeyDim}) ||
+        !CheckShape(context, 9, {*p, pcw ? *c : *w, pcw ? *w : *c})) return ge::GRAPH_FAILED;
+    const auto &keyShape = context->GetInputShape(10)->GetOriginShape();
+    if (keyShape.GetDimNum() != 5) return Reject(context, "k", "Expected [D,P,HK,S,128], got " + ActualShape(keyShape));
     const int64_t keyHeads = keyShape.GetDim(2);
     if (keyHeads <= 0 || *h % keyHeads != 0) {
         const std::string reason = "Expected HV to be a positive multiple of HK with HK > 0, got HV=" +
             std::to_string(*h) + ", HK=" + std::to_string(keyHeads);
         return Reject(context, "k", reason.c_str());
     }
-    if (!IsShape(kShape->GetOriginShape(), {*d, *p, keyHeads, *s, KeyDim}) ||
-        !IsShape(gShape->GetOriginShape(), {*d, *p, keyHeads, *s, KeyDim}) ||
-        kDesc->GetDataType() != gDesc->GetDataType()) {
-        return Reject(context, "k/g", "k and g must have equal dtype and shape [D,P,HK,S,128].");
-    }
-    for (size_t input = 7; input <= 11; ++input) {
-        const auto *desc = context->GetInputDesc(input);
-        if (desc->GetDataType() != ge::DT_FLOAT && desc->GetDataType() != ge::DT_BF16)
-            return Reject(context, "dtype", "Floating inputs must use FP32 or BF16.");
-    }
-    const char *requestNames[] = {"state_indices", "commit_lens", "final_state_indices",
-        "boundary_state_indices", "boundary_recovery_lens"};
+    if (!CheckShape(context, 10, {*d, *p, keyHeads, *s, KeyDim}) ||
+        !CheckShape(context, 11, {*d, *p, keyHeads, *s, KeyDim})) return ge::GRAPH_FAILED;
+    if (kDesc->GetDataType() != gDesc->GetDataType())
+        return Reject(context, "g", "Expected k GE dtype " + std::to_string(kDesc->GetDataType()) +
+            ", got " + std::to_string(gDesc->GetDataType()));
     const auto *firstRequest = context->GetInputShape(12);
-    if (firstRequest == nullptr || firstRequest->GetOriginShape().GetDimNum() != 1 || firstRequest->GetOriginShape().GetDim(0) < 1)
-        return Reject(context, requestNames[0], "Expected [B] with B>=1.");
+    if (!firstRequest || firstRequest->GetOriginShape().GetDimNum() != 1 || firstRequest->GetOriginShape().GetDim(0) < 1)
+        return Reject(context, RequestNames[0], "Expected [B] with B>=1, got " +
+            (firstRequest ? ActualShape(firstRequest->GetOriginShape()) : "null"));
     const int64_t requests = firstRequest->GetOriginShape().GetDim(0);
     for (size_t i = 0; i < 5; ++i) {
         const auto *shape = context->GetInputShape(12 + i);
@@ -143,7 +162,7 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
                 ", rank " + (shape ? std::to_string(shape->GetOriginShape().GetDimNum()) : "missing") +
                 ", length " + (shape && shape->GetOriginShape().GetDimNum() == 1 ?
                     std::to_string(shape->GetOriginShape().GetDim(0)) : "unavailable");
-            return Reject(context, requestNames[i], reason.c_str());
+            return Reject(context, RequestNames[i], reason.c_str());
         }
     }
     if (static_cast<uint64_t>(*d) > std::numeric_limits<uint64_t>::max() / requests)
@@ -157,11 +176,14 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     const bool a5 = arch == NpuArch::DAV_3510;
     const uint64_t workCount = static_cast<uint64_t>(*d) * requests;
     const uint64_t groups = std::min<uint64_t>(a5 ? platform.GetCoreNumAiv() : platform.GetCoreNumAiv() / 2, workCount);
-    if (workCount != 0 && groups == 0) return Reject(context, "platform", "A2/A3 requires two available AIVs.");
+    if (groups == 0) return Reject(context, "platform", "Expected at least " + std::to_string(a5 ? 1 : 2) +
+        " AIVs, got " + std::to_string(platform.GetCoreNumAiv()));
     uint64_t ubBytes = 0;
     platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubBytes);
     if (!HasCommitUb(ubBytes, a5))
-        return Reject(context, "platform", "AIV UB is below the Stage 0 budget.");
+        return Reject(context, "platform", "Expected at least " +
+            std::to_string((a5 ? CommitUbBytes(A5Rows, A5TokenTile) : CommitUbBytes(A2A3Rows, A2A3TokenTile)) +
+                UbGuard) + " UB bytes, got " + std::to_string(ubBytes));
     const uint32_t mode = (stateDesc->GetDataType() == ge::DT_BF16 ? 1U : 0U) |
         (correctionDesc->GetDataType() == ge::DT_BF16 ? 2U : 0U) |
         (kDesc->GetDataType() == ge::DT_BF16 ? 4U : 0U) |
@@ -182,30 +204,20 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     tiling.correctionFields = context->GetInputShape(2)->GetOriginShape().GetDimNum() == 2 ? 4 : 1;
     for (size_t i = 0; i < 7; ++i) {
         uint64_t pitch[2]{};
-        if (!ReadStrides(context, i, pitch)) {
-            const auto *strides = context->GetInputStride(i);
-            std::string actual = "[";
-            if (strides) for (size_t axis = 0; axis < strides->GetDimNum(); ++axis) {
-                if (axis) actual += ",";
-                actual += std::to_string(strides->GetStride(axis));
-            }
-            const auto reason = "Expected representable non-negative strides for shape " +
-                ActualShape(context->GetInputShape(i)->GetOriginShape()) + ", got " + actual + "]";
-            return Reject(context, LayerTables[i].name, reason.c_str());
-        }
+        if (!ReadStrides(context, i, pitch)) return ge::GRAPH_FAILED;
         tiling.tablePitch[i] = pitch[0];
         if (i == 0) tiling.stateFieldPitch = pitch[1];
         if (i == 2) tiling.correctionFieldPitch = pitch[1];
     }
     for (size_t i = 0; i < 5; ++i) {
         if (!ReadStrides(context, 12 + i, &tiling.requestPitch[i]))
-            return Reject(context, requestNames[i], "Invalid request stride.");
+            return ge::GRAPH_FAILED;
     }
     if (!ReadStrides(context, 10, tiling.keyPitch) || !ReadStrides(context, 11, tiling.gatePitch))
-        return Reject(context, "k/g", "Invalid cache strides.");
+        return ge::GRAPH_FAILED;
     uint64_t statePitch[4], correctionPitch[4];
     if (!ReadStrides(context, 7, statePitch) || !ReadStrides(context, 8, correctionPitch))
-        return Reject(context, "initial_state/correction", "Invalid reference strides.");
+        return ge::GRAPH_FAILED;
     tiling.stateBlockStride = statePitch[0];
     tiling.stateHeadStride = statePitch[1];
     tiling.stateVStride = statePitch[2];

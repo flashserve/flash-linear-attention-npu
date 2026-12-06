@@ -21,7 +21,21 @@ def snapshot_errors(actual, expected):
     return difference, ~torch.isfinite(difference) | (difference > limit)
 
 
-def replay_layer(initial_state, conv_state, correction, packed_kg, requests, layout):
+def _fused_fp32_sum(product, decayed):
+    """Round an exact FP64 product plus an FP32 accumulator once to FP32."""
+    addend = decayed.double()
+    total = product + addend
+    # TwoSum recovers the signed error when the FP64 addition itself rounded.
+    part = total - product
+    error = (product - (total - part)) + (addend - part)
+    # Round an inexact FP64 sum to odd before narrowing. This preserves which
+    # side of an FP32 midpoint the exact sum lies on, including subnormals.
+    adjust = ((total.view(torch.int64) & 1) == 0) & (error != 0) & total.isfinite()
+    direction = torch.copysign(torch.full_like(total, torch.inf), error)
+    return torch.where(adjust, torch.nextafter(total, direction), total).float()
+
+
+def replay_layer(initial_state, conv_state, correction, packed_kg, requests, layout, *, fused_fp32=False):
     """Replay the input dtype's values in FP32, rounding only when a snapshot is stored."""
     state_out = initial_state.clone()
     conv_out = conv_state.clone()
@@ -38,6 +52,10 @@ def replay_layer(initial_state, conv_state, correction, packed_kg, requests, lay
         key = key.repeat_interleave(group, dim=1)
         decay = decay.repeat_interleave(group, dim=1)
     correction = correction.float()
+    fused = fused_fp32 and initial_state.dtype == torch.float32
+    if fused:
+        # FP32 operands multiply exactly in FP64. Round the correction term only after adding the decayed state.
+        correction, key = correction.double(), key.double()
 
     blocks, _, tokens, _ = correction.shape
     for src, steps, dst, boundary, cut in requests:
@@ -50,8 +68,9 @@ def replay_layer(initial_state, conv_state, correction, packed_kg, requests, lay
             continue
         live = initial_state[src].float()
         for t in range(steps):
-            live = (live * decay[src, :, t].unsqueeze(-2)
-                    + correction[src, :, t].unsqueeze(-1) * key[src, :, t].unsqueeze(-2))
+            decayed = live * decay[src, :, t].unsqueeze(-2)
+            update = correction[src, :, t].unsqueeze(-1) * key[src, :, t].unsqueeze(-2)
+            live = _fused_fp32_sum(update, decayed) if fused else decayed + update
             if boundary >= 0 and t + 1 == cut:
                 state_out[boundary].copy_(live)
         state_out[dst].copy_(live)

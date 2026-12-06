@@ -72,12 +72,17 @@ print_result_summary() {
   [[ -f "$RESULT_CHECK_PY" ]] || die "找不到测试结果检查器：${RESULT_CHECK_PY}"
   local pass=0
   for t in "${RAN_TYPES[@]}"; do
-    local scan_args=()
-    if [[ "$t" == "mssanitizer" ]]; then
-      scan_args=(--scanner-log "$MSS_LOG_PATH" --scanner-tool "$MSS_TOOL" --case-file "$MSS_CASE_FILE")
-      if [[ -n "$MSS_START" ]]; then scan_args+=(--case-start "$MSS_START" --case-end "$MSS_END"); fi
-    fi
-    if python3 "$RESULT_CHECK_PY" --type "$t" --require-report "${scan_args[@]}" \
+    local file start end
+    local args=()
+    case "$t" in
+      accuracy) file=$CASE_FILE; start=$ACCURACY_START; end=$ACCURACY_END ;;
+      performance) file=$PERFORMANCE_CASE_FILE; start=$PERFORMANCE_START; end=$PERFORMANCE_END ;;
+      determinism) file=$MSS_CASE_FILE; start=$DETERMINISM_START; end=$DETERMINISM_END ;;
+      mssanitizer) file=$MSS_CASE_FILE; start=$MSS_START; end=$MSS_END
+        args+=(--scanner-log "$MSS_LOG_PATH" --scanner-tool "$MSS_TOOL") ;;
+    esac
+    if [[ -n "$start" ]]; then args+=(--case-start "$start" --case-end "$end"); fi
+    if python3 "$RESULT_CHECK_PY" --type "$t" --require-report --case-file "$file" "${args[@]}" \
         --output-root "$ATK_OUTPUT_ROOT" --op "$OP"; then
       pass=$((pass + 1))
     else
@@ -339,6 +344,8 @@ if [[ "$SOC" == "auto" ]]; then
     SOC="ascend910b"
   fi
 fi
+
+export FLA_ATK_SOC="$SOC"
 
 ACCURACY_START="${ACCURACY_START:-$CASE_START}"
 ACCURACY_END="${ACCURACY_END:-$CASE_END}"

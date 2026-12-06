@@ -729,12 +729,23 @@ def npu_kda_recoverssm_commit_compact_fused(
             fallback = torch.empty(0, dtype=torch.float32, device=device)
         return fallback
 
+    get_format = getattr(sys.modules.get("torch_npu"), "get_npu_format", None)
+
+    def storage_format(tensor):
+        if tensor.device.type != "npu":
+            return None
+        try:
+            return int(get_format(tensor)) if get_format is not None else -1
+        except (RuntimeError, TypeError, ValueError):
+            return -1
+
     for role, group in enumerate(roles):
         seen = set()
         for layer, item in enumerate(group):
             tensor = isinstance(item, torch.Tensor)
             writable_grad = tensor and role < 2 and item.requires_grad
-            key = (item.device, item.dtype, item.shape, writable_grad) if tensor else None
+            fmt = storage_format(item) if tensor else None
+            key = (item.device, item.dtype, item.shape, writable_grad, fmt) if tensor else None
             if key in seen:
                 continue
             seen.add(key)
@@ -742,6 +753,9 @@ def npu_kda_recoverssm_commit_compact_fused(
             dims = tuple(item.shape[:5]) if tensor else ()
             # Older V2 readers reject unknown roles before launching the kernel.
             desc_role = len(roles) + role if writable_grad else role
+            if fmt is not None and fmt not in (0, 2, 30, 47):
+                desc_role = 2 * len(roles) + role
+                dims = (fmt,)
             manifest.extend((desc_role, layer, dev, acl_types.get(item.dtype, -1) if tensor else -1,
                              item.ndim if tensor else -1, *dims, *((0,) * (5 - len(dims)))))
 

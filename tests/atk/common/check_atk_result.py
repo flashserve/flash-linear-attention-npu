@@ -263,6 +263,40 @@ def check_mssanitizer(output_root, op):
             "xlsx": None, "detail": "未找到 mssanitizer 报告"}
 
 
+def verify_case_rows(stage, case_file, start, end, report):
+    """Match the executed IDs and row outcomes to the selected ATK cases."""
+    with open(case_file, encoding="utf-8") as stream:
+        cases = json.load(stream)[start:end]
+    expected = {case["id"]: case for case in cases}
+    if not expected or len(expected) != len(cases):
+        raise ValueError("所选用例为空或编号重复")
+    book = openpyxl.load_workbook(report, read_only=True, data_only=True)
+    try:
+        rows = book["statistic"].values
+        header = next(rows)
+        id_col, status_col = header.index("编号"), header.index("运行结果")
+        flag_suffix = {"accuracy": "_精度通过", "determinism": "确定性计算结果",
+                       "mssanitizer": "_内存检测通过"}.get(stage)
+        cols = [i for i, title in enumerate(header) if flag_suffix and str(title).endswith(flag_suffix)]
+        seen = set()
+        for row in rows:
+            case_id = row[id_col]
+            if case_id not in expected or case_id in seen:
+                raise ValueError(f"报告含未选或重复用例 {case_id}")
+            seen.add(case_id)
+            if row[status_col] != "SUCCESS":
+                raise ValueError(f"用例 {case_id} 运行结果为 {row[status_col]}")
+            if flag_suffix and not (stage == "accuracy" and expected[case_id].get("expected_error_msg")):
+                flags = [row[i] for i in cols if row[i] is not None]
+                if not flags or not all(value is True for value in flags):
+                    raise ValueError(f"用例 {case_id} 缺少通过的 {flag_suffix} 结果")
+        if seen != expected.keys():
+            raise ValueError(f"报告缺少用例 {sorted(expected.keys() - seen)}")
+    finally:
+        book.close()
+    return len(cases)
+
+
 def verify_scanner(log_path, tool, case_file, start, end, op, report):
     """Match completions to starts in this run. RecoverSSM launches once per selected case."""
     pending = Counter()
@@ -288,29 +322,12 @@ def verify_scanner(log_path, tool, case_file, start, end, op, report):
                 completed[kernel] += 1
     if not completed or any(pending.values()):
         raise ValueError(f"扫描不完整：完成 {sum(completed.values())} 次，尚有 {sum(pending.values())} 次未结束")
+    selected = verify_case_rows("mssanitizer", case_file, start, end, report) if case_file else None
     if op == "kda_recoverssm_commit_compact_fused":
-        with open(case_file, encoding="utf-8") as cases:
-            selected = [case["id"] for case in json.load(cases)[start:end]]
-        with_report = openpyxl.load_workbook(report, read_only=True, data_only=True)
-        try:
-            rows = with_report["statistic"].values
-            header = next(rows)
-            id_column = header.index("编号")
-            status_column = header.index("运行结果")
-            flags = [i for i, name in enumerate(header) if str(name).endswith("_内存检测通过")]
-            if not flags:
-                raise ValueError("扫描报表缺少逐用例内存检测结果")
-            actual = []
-            for row in rows:
-                case_id = row[id_column]
-                if row[status_column] != "SUCCESS" or not all(row[i] is True for i in flags):
-                    raise ValueError(f"用例 {case_id} 缺少成功的执行或内存检测结果")
-                actual.append(case_id)
-        finally:
-            with_report.close()
         fused = sum(n for name, n in completed.items() if name.startswith("KdaRecoverssmCommitCompactFused_"))
-        if not selected or Counter(actual) != Counter(selected) or fused != len(selected):
-            raise ValueError(f"预期用例 {selected}，报表用例 {actual}，融合 kernel 完成 {fused} 次")
+        if fused != selected:
+            raise ValueError(f"预期 {selected} 个用例，融合 kernel 完成 {fused} 次")
+    return selected
 
 
 CHECKERS = {
@@ -358,13 +375,18 @@ def main():
             any_fail |= args.require_report
             print(f"[ATK结果检查] {label}: 未找到报告（{'失败' if args.require_report else '跳过'}）")
             continue
-        if t == "mssanitizer" and args.scanner_log:
-            try:
-                verify_scanner(args.scanner_log, args.scanner_tool, args.case_file, args.case_start,
-                               args.case_end, args.op, r["xlsx"])
-            except (OSError, ValueError, KeyError, TypeError, StopIteration) as exc:
-                print(f"[ATK结果检查] 扫描器原始日志校验失败：{exc} ({args.scanner_log})")
-                r["all_pass"] = False
+        try:
+            count = None
+            if t == "mssanitizer" and args.scanner_log:
+                count = verify_scanner(args.scanner_log, args.scanner_tool, args.case_file, args.case_start,
+                                       args.case_end, args.op, r["xlsx"])
+            elif args.case_file:
+                count = verify_case_rows(t, args.case_file, args.case_start, args.case_end, r["xlsx"])
+            if count is not None and r["total"] != count:
+                raise ValueError(f"报表汇总 {r['total']}，所选用例 {count}")
+        except (OSError, ValueError, KeyError, TypeError, StopIteration) as exc:
+            print(f"[ATK结果检查] 验收证据校验失败：{exc}")
+            r["all_pass"] = False
         passed = r["all_pass"] = r["all_pass"] and r["total"] > 0
         status = "Pass" if passed else "Failed"
         if not passed:

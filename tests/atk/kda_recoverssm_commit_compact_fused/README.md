@@ -22,6 +22,8 @@ python tests/atk/kda_recoverssm_commit_compact_fused/scripts/run_strides.py --de
 
 [YAML](kda_recoverssm_commit_compact_fused.yaml) 与 Python 入口使用相同的参数名和顺序。前三项 `initial_state`、`conv_state`、`correction` 是逐层张量列表，随后是共享存储的 `k`、`g` 和五个长度为 B 的 INT32 请求向量。最后一项是必传关键字属性 `conv_state_layout`。算子返回 `None`，执行器收集两组原位更新的存储供 ATK 比较。
 
+CPU 节点通过 runner 导出的 `FLA_ATK_SOC` 获取目标芯片。独立运行 ATK 的 A5 CPU 节点时设 `FLA_ATK_SOC=ascend950`；直接调用 `replay_layer` 时传 `fused_fp32=True`。A2/A3 使用默认舍入方式。
+
 从仓库根目录执行以下命令。第一步用 ATK 生成 200 个候选，第二步按用例名中的固定序号筛选，同时从 `benchmark_inputs/pcw.npz` 和 `pwc.npz` 生成模型参数描述。相同种子和冻结输入可重建三份正式 JSON。
 
 ```bash

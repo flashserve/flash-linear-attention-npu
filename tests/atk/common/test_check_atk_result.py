@@ -9,7 +9,7 @@ import unittest
 
 from openpyxl import Workbook
 
-from check_atk_result import verify_scanner
+from check_atk_result import verify_case_rows, verify_scanner
 
 
 OP = "kda_recoverssm_commit_compact_fused"
@@ -39,6 +39,27 @@ class ScannerEvidence(unittest.TestCase):
         path = self.root / "scanner.log"
         path.write_text(log, encoding="utf-8")
         verify_scanner(path, "memcheck", self.cases, start, end, OP, report)
+
+    def test_stage_must_cover_selected_cases(self):
+        report = self.root / "stage.xlsx"
+        for stage, flag in (("accuracy", "cpu_精度通过"), ("determinism", "确定性计算结果"),
+                            ("performance", None)):
+            for ids, start, end, success in (([2], None, None, False), ([2], 2, 3, True),
+                                              ([2, 2], 2, 4, False), ([2, 3], 2, 4, True)):
+                book = Workbook()
+                sheet = book.active
+                sheet.title = "statistic"
+                sheet.append(["编号", "运行结果"] + ([flag] if flag else []))
+                for case_id in ids:
+                    sheet.append([case_id, "SUCCESS"] + ([True] if flag else []))
+                book.save(report)
+                book.close()
+                with self.subTest(stage=stage, ids=ids, start=start):
+                    if success:
+                        self.assertEqual(verify_case_rows(stage, self.cases, start, end, report), len(ids))
+                    else:
+                        with self.assertRaises(ValueError):
+                            verify_case_rows(stage, self.cases, start, end, report)
 
     def test_complete_and_slice(self):
         self.check((START + END) * 32)
@@ -71,8 +92,9 @@ cp "$FIXTURE" "$out/perf.xlsx"
         stub.chmod(0o755)
         book = Workbook()
         book.active.title = "statistic"
-        book.active.append(["运行结果"])
-        book.active.append(["SUCCESS"])
+        book.active.append(["编号", "运行结果"])
+        book.active.append([0, "SUCCESS"])
+        book.active.append([1, "SUCCESS"])
         fixture = self.root / "fixture.xlsx"
         book.save(fixture)
         book.close()
