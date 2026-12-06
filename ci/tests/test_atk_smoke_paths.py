@@ -23,7 +23,7 @@ class AtkSmokeSelectionTests(unittest.TestCase):
             ci = Path(fixture) / "ci"
             ci.mkdir()
             shutil.copy(SMOKE / "run.py", smoke)
-            shutil.copy(REPO / "ci/smoke_cache.py", ci)
+            shutil.copy(REPO / "ci/smoke_digest.py", ci)
             platforms = {
                 "chunk_fwd_h": {"A2": True, "A5": True},
                 "chunk_gated_delta_rule_bwd_dhu": {"A5": True},
@@ -113,3 +113,17 @@ class AtkSmokeSelectionTests(unittest.TestCase):
             self.assertEqual(select("affected", "--platform", "arch22").splitlines(), ["chunk_kda_bwd_recompute"])
             self.assertEqual(select("affected", "--platform", "arch35"), "")
             self.assertEqual(json.loads(select("matrix"))["include"], [{"op": "chunk_kda_bwd_recompute", "platform": "arch22"}])
+
+            cmake = add_file("CMakeLists.txt")
+            cmake.write_text('set(COMPILE_OP_MODE "-O2")\n')
+            git("add", ".")
+            git("commit", "-qm", "add global build parameters")
+            self.assertCountEqual(json.loads(select("matrix"))["include"], enabled)
+            cmake.write_text('# Updated comment\nset(COMPILE_OP_MODE "-O2")\n')
+            git("add", ".")
+            git("commit", "-qm", "document build parameters")
+            self.assertEqual(json.loads(select("matrix")), {"include": []})
+            cmake.write_text('set(COMPILE_OP_MODE "-O0")\n')
+            git("add", ".")
+            git("commit", "-qm", "change global build parameters")
+            self.assertCountEqual(json.loads(select("matrix"))["include"], enabled)

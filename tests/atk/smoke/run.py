@@ -12,7 +12,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parents[2] / "ci"))
-from smoke_cache import digest, source_digest
+from smoke_digest import digest, source_digest
 
 REFERENCE_SHA = "72d372032214b8866cd6073431b0d478e7744ba5"
 STANDARD = "cv_fused_double_benchmark"
@@ -32,6 +32,10 @@ def load_catalog():
         entry = read(path)
         if not entry["platforms"]:
             raise ValueError(f"No platforms registered in {path}")
+        for field, pattern in (("stable_adapters", r"[a-z][a-z0-9_]*"), ("kernel_arch_dirs", r"arch[0-9]+")):
+            values = entry.get(field, [])
+            if not isinstance(values, list) or any(not isinstance(v, str) or not re.fullmatch(pattern, v) for v in values):
+                raise ValueError(f"Invalid {field} in {path}")
         roots[op] = entry["source_root"]
         seen = set()
         for name, enabled in entry["platforms"].items():
@@ -53,7 +57,25 @@ def repo_git(repo, *args):
 
 def changed_paths(repo, base, head):
     data = repo_git(repo, "diff", "--name-only", "--no-renames", "-z", base, head)
-    return {os.fsdecode(p) for p in data.split(b"\0") if p and not p.lower().endswith(b".md")}
+    paths = {os.fsdecode(p) for p in data.split(b"\0") if p and not p.lower().endswith(b".md")}
+    root_build = "CMakeLists.txt"
+    if root_build in paths and all(repo_git(repo, "ls-tree", rev, "--", root_build) for rev in (base, head)):
+        if cmake_contents(repo_git(repo, "show", f"{base}:{root_build}")) == cmake_contents(
+            repo_git(repo, "show", f"{head}:{root_build}")
+        ):
+            paths.remove(root_build)
+    return paths
+
+
+def cmake_contents(data):
+    # Drop ordinary comments. Quoted and bracket arguments can contain literal
+    # newlines and '#' characters (e.g. when CMake generates a source file).
+    tokens = (
+        rb'\\.|"(?:\\.|[^"\\])*"'          # escaped characters and quoted arguments
+        rb'|#?\[(=*)\[.*?\]\1\]'           # preserve bracket literals and block comments
+        rb'|(?P<comment>^[ \t]*#(?!\[=*\[)[^\n]*(?:\n|$)|#[^\n]*)'
+    )
+    return re.sub(tokens, lambda m: b"" if m["comment"] is not None else m[0], data, flags=re.M | re.S)
 
 
 def manifest_path(entry):
@@ -87,11 +109,32 @@ def device_source_roots(root):
     return seen
 
 
-def selection_kind(op, platform, roots, paths):
+def stable_consumers(roots):
+    consumers = {}
+    unknown = set()
+    for op in roots:
+        adapters = read(ROOT / "cases" / op / "suite.json").get("stable_adapters")
+        if adapters is None:
+            unknown.add(op)
+            continue
+        for adapter in adapters:
+            path = f"torch_custom/fla_npu/csrc/src/stable_{adapter}.cpp"
+            consumers.setdefault(path, set()).add(op)
+    return {path: ops | unknown for path, ops in consumers.items()}
+
+
+def selection_kind(op, platform, roots, paths, adapters=None):
     manifest = manifest_path(dict(op=op, platform=platform))
     prefix = "tests/atk/smoke/cases/"
     local = reference_dirs(op)
     device_roots = tuple(root + "/" for root in device_source_roots(roots[op]))
+    # A dependent operator may compile sources under different architecture
+    # switches. Narrow only the suite's own verified platform directories.
+    entry = read(ROOT / "cases" / op / "suite.json")
+    other_arch_dirs = tuple(
+        f"{roots[op]}/op_kernel/{arch}/" for arch in entry.get("kernel_arch_dirs", [])
+        if arch != PLATFORM_ARCH[platform]
+    )
     for path in paths:
         if path.startswith(prefix):
             owner, _, tail = path[len(prefix):].partition("/")
@@ -101,9 +144,16 @@ def selection_kind(op, platform, roots, paths):
                 continue
             if (owner == op and tail == "suite.json") or (owner in local and tail.endswith(".py")):
                 return "all"
+        elif path.startswith("torch_custom/fla_npu/csrc/src/stable_") and path.endswith(".cpp"):
+            if adapters is None:
+                adapters = stable_consumers(roots)
+            if path not in adapters or op in adapters[path]:
+                return "all"
         elif path.startswith(("tests/atk/smoke/", "common/", "torch_custom/", "cmake/")) or path in {
-                "ci/cpu_reference_cache.py", "ci/run_checks.sh", "ci/run_ci_container.sh"}:
+                "CMakeLists.txt", "ci/smoke_digest.py", "ci/cpu_reference_cache.py", "ci/run_checks.sh", "ci/run_ci_container.sh"}:
             return "all"
+        elif path.startswith(other_arch_dirs):
+            continue
         elif path.startswith(device_roots) or (
                 path.startswith("fla/") and not path.startswith("fla/ops/ascendc/")):
             return "all"
@@ -112,7 +162,8 @@ def selection_kind(op, platform, roots, paths):
 
 def affected_pairs(pairs, roots, base, head, repo):
     paths = changed_paths(repo, base, head)
-    return {(op, platform) for op, platform in pairs if selection_kind(op, platform, roots, paths)}
+    adapters = stable_consumers(roots)
+    return {(op, platform) for op, platform in pairs if selection_kind(op, platform, roots, paths, adapters)}
 
 
 def prior_rows(entry, base):
@@ -384,6 +435,24 @@ def run_suite(suite, cases, output, device):
     return check_report(folder, cases)
 
 
+def literal_imports(module):
+    """Recognize literal dynamic imports, including aliases and relative module names."""
+    loaders = {"__import__"}
+    for node in ast.walk(module):
+        if isinstance(node, ast.ImportFrom) and node.module == "importlib":
+            loaders.update(a.asname or a.name for a in node.names if a.name == "import_module")
+    for node in ast.walk(module):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if not ((isinstance(func, ast.Attribute) and func.attr == "import_module")
+                or (isinstance(func, ast.Name) and func.id in loaders)):
+            continue
+        name = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "name"), None)
+        if isinstance(name, ast.Constant) and isinstance(name.value, str):
+            yield from name.value.split(".")
+
+
 def cpu_source_files(op, reference=None):
     cases = ROOT / "cases"
     candidates = {p for name in reference_dirs(op) for p in (cases / name).rglob("*.py")}
@@ -399,6 +468,7 @@ def cpu_source_files(op, reference=None):
         used = set()
         for path in pending:
             module = ast.parse(path.read_bytes())
+            used.update(literal_imports(module))
             for node in ast.walk(module):
                 if isinstance(node, (ast.Import, ast.ImportFrom)):
                     for name in [getattr(node, "module", "") or "", *(a.name for a in node.names)]:
@@ -410,7 +480,7 @@ def cpu_source_files(op, reference=None):
 
 
 def cpu_sources(op, reference=None):
-    return source_digest(ROOT, cpu_source_files(op, reference) | {ROOT / "executor.py"})
+    return source_digest(ROOT, cpu_source_files(op, reference) | {ROOT / "cpu_dispatch.py"})
 
 
 def reference_env(suite, cases, folder):
