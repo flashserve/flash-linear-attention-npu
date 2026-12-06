@@ -1,5 +1,7 @@
 # KDA RecoverSSM 组提交测试
 
+以 `--require-report` 独立执行公共检查器时，检查器默认读取仓内该阶段的用例 JSON，逐项核对选中编号与结果。检查自定义子集可传 `--case-file` 及半开区间 `--case-start/--case-end`。
+
 公开入口为 `kda_recoverssm_commit_compact_fused`，支持 A2/A3 和 A5、K=V=128。跨设备精度检查以 CUDA 两个 kernel 的实际写回为标杆。ATK 的独立 CPU 数学参考位于 [reference.py](reference.py)。状态池和卷积池原位更新，测试同时核对逻辑元素、未写块和 backing storage 中的填充。
 
 | 资产 | 覆盖 |

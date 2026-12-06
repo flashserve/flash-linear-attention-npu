@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -60,6 +61,21 @@ class ScannerEvidence(unittest.TestCase):
                     else:
                         with self.assertRaises(ValueError):
                             verify_case_rows(stage, self.cases, start, end, report)
+
+    def test_standalone_required_report_uses_frozen_cases(self):
+        folder = self.root / "perf" / "atk_output" / f"atk_{OP}_perf_fixture" / "report"
+        folder.mkdir(parents=True)
+        book = Workbook()
+        sheet = book.active
+        sheet.title = "statistic"
+        sheet.append(["编号", "运行结果"])
+        sheet.append([0, "SUCCESS"])
+        book.save(folder / "one.xlsx")
+        book.close()
+        cmd = [sys.executable, str(Path(__file__).with_name("check_atk_result.py")), "--op", OP,
+               "--output-root", str(self.root), "--type", "performance", "--require-report"]
+        self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 1)
+        self.assertEqual(subprocess.run(cmd + ["--case-start", "0", "--case-end", "1"], capture_output=True).returncode, 0)
 
     def test_complete_and_slice(self):
         self.check((START + END) * 32)

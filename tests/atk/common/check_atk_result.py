@@ -19,6 +19,7 @@ import json
 import os
 import re
 import sys
+from pathlib import Path
 
 try:
     import openpyxl
@@ -376,12 +377,16 @@ def main():
             print(f"[ATK结果检查] {label}: 未找到报告（{'失败' if args.require_report else '跳过'}）")
             continue
         try:
+            case_file = args.case_file
+            if case_file is None and args.require_report:
+                suffix = {"accuracy": "", "performance": "_perf", "determinism": "_mss", "mssanitizer": "_mss"}[t]
+                case_file = Path(__file__).resolve().parents[1] / args.op / f"atk_{args.op}{suffix}.json"
             count = None
             if t == "mssanitizer" and args.scanner_log:
-                count = verify_scanner(args.scanner_log, args.scanner_tool, args.case_file, args.case_start,
+                count = verify_scanner(args.scanner_log, args.scanner_tool, case_file, args.case_start,
                                        args.case_end, args.op, r["xlsx"])
-            elif args.case_file:
-                count = verify_case_rows(t, args.case_file, args.case_start, args.case_end, r["xlsx"])
+            elif case_file:
+                count = verify_case_rows(t, case_file, args.case_start, args.case_end, r["xlsx"])
             if count is not None and r["total"] != count:
                 raise ValueError(f"报表汇总 {r['total']}，所选用例 {count}")
         except (OSError, ValueError, KeyError, TypeError, StopIteration) as exc:
