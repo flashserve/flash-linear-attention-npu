@@ -136,7 +136,7 @@ work 和地址用 64 位计算，除法向下取整。请求数组始终存在�
 
 k、g 和 correction 使用双缓冲 token 输入槽。A2/A3 每槽容纳 16 个 token；A5 每槽容纳 8 个 token。每个 token 计算 `decay=exp(g)`，逐行广播 `correction[t,v]`，更新负责的 V 行及完整 128 列。按输入槽容量分批加载并递推，循环复用输入槽，不限制总 token 数。A2/A3 对单个 token 使用 Brcb 将 64 个 correction 行系数各自广播到一个 32 B 块。两组 64 列的向量指令沿 64 行重复，先用 Mul 就地计算衰减后的状态，再用 MulAddDst 将校正系数与 key 的乘积累加到 live 状态。到达第 L 步时写回边界快照；A2/A3 的通用重放路径对 FP32 状态直接从 live 槽写出并等待 MTE3 完成，短请求路径见下文，其余路径先复制到 boundary_state 槽；第 T 步完成后写最终状态。L=T 时两个目标接收同一状态。
 
-A5 的 FP32 状态按 CUDA 写回顺序递推。先将 `state * decay` 舍入为 FP32，再用 `MulAddDst` 一次舍入地累加 `correction * k`。每个 token 的 128 个 gate 在行循环前计算一次，供该 head 的全部 V 行复用。正常指数范围采用 FP32 的 `g * log2(e)`、64 段固定点二次近似和逐项截断，与 GPU 的 EX2 数值路径对齐。超出正常指数范围或遇到 NaN 时使用平台 Exp。A5 FP32 状态使用的三组 64 项系数占用现有 scratch 偏移 2048 起的 768 B，每个 AIV 初始化一次并同步到 Vector。BF16 输入扩展使用 scratch 的低地址区。实现和同输入验证见 [V07](validation/a5/V07.md)。
+A5 的 FP32 状态按 CUDA 写回顺序递推。先将 `state * decay` 舍入为 FP32，再用 `MulAddDst` 一次舍入地累加 `correction * k`。每个 token 的 128 个 gate 在行循环前计算一次，供该 head 的全部 V 行复用。正常指数范围采用 FP32 的 `g * log2(e)`、64 段固定点二次近似和逐项截断，与 GPU 的 EX2 数值路径对齐。超出正常指数范围或遇到 NaN 时使用平台 Exp。A5 FP32 状态使用的三组 64 项系数占用现有 scratch 偏移 2048 起的 768 B，每个 AIV 初始化一次并同步到 Vector。BF16 输入扩展使用 scratch 的低地址区。
 
 全 FP32 请求的接受长度能放进一个输入槽时（A2/A3 为 1–16，A5 为 1–8），以 head 为单位交替使用两组 live、k、g 和 correction 槽。Vector 递推当前 head 时，MTE2 可以向另一组槽预取下一个 head。k/g 的 token 步长为 256 且 correction 的 token 步长为 128 时，三组输入各用一条 DMA。A2/A3 每个 token 只搬本核的 64 行 correction，A5 搬连续的全部 128 行。其它步长按实际视图逐 token 搬运。当前 head 最终状态的写回可以延续到下一 head，MTE3→MTE2 保护 live 槽复用。各 head 共用一个 boundary_state 槽，L<T 时先等待上一份快照写完，再复制当前状态并异步写回；L=T 时直接从 live 槽写两个目标。工作项末尾统一等待写回。A5 以最后一个 head 实际使用的槽决定下一项的起始槽，支持奇数、偶数 head 以及短、长请求交替。
 

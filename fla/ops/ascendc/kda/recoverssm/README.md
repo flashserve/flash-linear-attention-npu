@@ -7,4 +7,3 @@
 - [Python 与 ACLNN 参数、步长、别名及精度约定](docs/api.md)
 - [工作项、地址计算及流水](docs/design.md)
 - [测试脚本与验收用例](../../../../../tests/atk/kda_recoverssm_commit_compact_fused/README.md)
-- [设备验证记录](docs/validation.md)

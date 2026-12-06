@@ -221,22 +221,3 @@ Python 组装地址表时记录每个列表的长度，以及每组不同 shape�
 - 当 `r < threshold` 时，要求 `d <= err`。
 
 每个有限值元素均须满足对应条件。未写状态块和整个卷积池（含窗口外区域）逐位比较。
-
-## 8. 设计假设与依据
-
-以下 A1–A6 是从参考实现与测试推导的 A2/A3/A5 首版建议，均待确认。测试列描述用例及其断言。
-
-| 编号 | 公式未规定 | 参考实现与测试依据 | A2/A3/A5 首版假设 |
-| --- | --- | --- | --- |
-| A1 | 算子入口、调用边界、多层组织 | `KDARecoverSSMCommitContext.commit` 准备请求元数据，再提交 KDA 状态并压缩卷积缓存。Verify 单独运行并写出 correction、normalized k 和 log-decay g。[实现](../recoverssm.py2#L1058) · [测试](../test_kda.py#L731) | 一次调用按同一 stream 顺序原位更新 state 和 conv_state。上游负责 Verify 和五个请求数组的生成。 |
-| A2 | shape、layout、stride、head 对应与目标型号 | 提交 kernel 按层、head 和 V 行片寻址，覆盖完整 K。上下文支持各层独立基址及块步长。测试使用两层、两请求、四 head、K=V=128、每块缓存 8 个 token。[实现](../recoverssm.py2#L560) · [测试](../test_kda.py#L605) | 目标为 `ascend910b`、`ascend910_93` 和 `ascend950`。KDA 采用 V-first 和按 `HV/HK` 分组的 key/value head，按层传入独立状态张量。A2/A3 每个任务由两个 AIV 各处理 64 行，A5 每个任务由一个 AIV 处理完整 state，卷积按通道分核并支持 PCW 和 PWC。K=V=128，S>=0。A2/A3 使用两个 16-token 输入槽，A5 使用两个 8-token 输入槽。参考测试覆盖 S=8，定向回归覆盖 `HK/HV=2/6` 的 17-token 跨槽重放、两种卷积布局和逐层 descriptor。 |
-| A3 | 缓存坐标、接受长度、空请求和边界块计算 | 元数据准备阶段将接受数裁剪到请求长度及 speculative window；replay 从源块 token 0 开始。测试接受长度为 2/8。对齐时已计算 4 个 token、块长为 8，第二个请求提交第 4 步快照。[实现](../recoverssm.py2#L250) · [测试](../test_kda.py#L764) | 五个请求数组分别传递 source、commit length、final target、boundary target 和 boundary prefix length。commit_len=0 跳过；无边界由哨兵索引和 recovery length 0 表示。 |
-| A4 | 状态别名、非法元数据、跨请求冲突与并发 | 普通模式把最终状态写回源块。对齐测试中第二个请求仍把最终状态写回源块，同时写入独立边界块。参考提交 kernel 会跳过无效源、无效最终目标或零长度，边界 store 缺少显式目标校验。[实现](../recoverssm.py2#L569) · [测试](../test_kda.py#L782) | 同请求允许源与某个目标重合，边界与最终目标须不同。调用方排除跨请求读写及写写冲突。融合 Stage 验证五个元数据字段，再访问对应状态池和缓存。Verify 缓存、元数据、提交和状态消费按 stream 顺序或 event 排序。 |
-| A5 | 缓存 dtype、有限值域和非有限值处理 | Verify 输出 correction/k/g 的 FP32 缓存。原始 q/k/v/g/beta 仍可为 BF16；state 输入为 FP32 或 BF16，提交递推为 FP32 并在快照写回时转换为 state dtype。Verify 的门控仍支持 None 与 -5.0。[实现](../recoverssm.py2#L647) · [测试](../test_kda.py#L579) · [测试张量](../test_kda.py#L677) | commit 不接收 A_log、dt_bias 或 lower_bound，也不重算 key 归一化及门控。 |
-| A6 | 精度口径、确定性、模型范围和时延目标 | 组提交测试使用固定种子，从原始输入独立重算递推，将预期状态转为 V-first，并对每层完整 checkpoint 使用 `atol=rtol=3e-3`。Verify 输出另用 `3e-2`。[测试输入](../test_kda.py#L605) · [测试断言](../test_kda.py#L744) | KDA 边界及最终状态使用 §7 的验收容差，卷积窗口和未触及区域逐位比较。以相同缓存做独立 CPU replay，校准输入值域并验证重复运行确定性。模型 shape 与时延指标待提供。 |
-
-### 参考资料
-
-- [Triton 参考](../recoverssm.py2) 中的 `_kda_recurrent_step`、`_prepare_commit_plan_kernel` 、`_commit_kda_state_kernel` 和 `_compact_conv_state_kernel` 对应 correction 来源、计划、KDA 提交和卷积历史整理。原参考的边界 store 缺少显式目标与尾部掩码，拟定契约要求先检查目标和范围。
-- [测试标杆](../test_kda.py) 使用两层、两请求、四 head、K=V=128、S=8、接受长度 2/8；align 用例在已计算长度 4、块长 8 时保存第 4 个 token 后的状态。短窗口仍待验证。
-- 两份本地 Python 和公式原稿为任务快照，来源 commit 与复用许可待确认。接口层级和目录组织参考 [RecurrentKda API](../../recurrent_kda/docs/api.md)。

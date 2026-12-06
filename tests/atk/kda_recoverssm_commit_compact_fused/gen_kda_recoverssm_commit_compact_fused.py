@@ -149,7 +149,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--freeze", type=Path, metavar="ATK_CANDIDATES")
     parser.add_argument("--output-dir", type=Path, default=HERE)
-    parser.add_argument("--input-dir", type=Path, default=HERE.parents[2] / "fla/ops/ascendc/kda/recoverssm/benchmark_inputs")
+    parser.add_argument("--input-dir", type=Path, default=HERE / "benchmark_inputs")
     parser.add_argument("--summary", action="store_true")
     args = parser.parse_args()
     if args.freeze:

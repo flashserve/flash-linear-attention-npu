@@ -1,6 +1,0 @@
-# Local benchmark captures retained independently of the operator sources.
-/msprof_raw/
-/ascendc_outputs/
-/cuda/
-/__pycache__/
-*.zip
