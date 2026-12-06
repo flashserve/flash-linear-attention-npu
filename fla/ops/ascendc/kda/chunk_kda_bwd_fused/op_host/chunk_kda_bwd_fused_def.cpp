@@ -5,14 +5,15 @@ class ChunkKdaBwdFused : public OpDef {
 public:
     explicit ChunkKdaBwdFused(const char *name) : OpDef(name)
     {
-        const std::initializer_list<ge::DataType> bf16 = {ge::DT_BF16};
-        const std::initializer_list<ge::DataType> fp32 = {ge::DT_FLOAT};
-        const std::initializer_list<ge::Format> nd = {ge::FORMAT_ND};
+        const std::initializer_list<ge::DataType> bf16 = {ge::DT_BF16, ge::DT_BF16};
+        const std::initializer_list<ge::DataType> fp32 = {ge::DT_FLOAT, ge::DT_FLOAT};
+        const std::initializer_list<ge::DataType> betaTypes = {ge::DT_BF16, ge::DT_FLOAT};
+        const std::initializer_list<ge::Format> nd = {ge::FORMAT_ND, ge::FORMAT_ND};
 
         this->Input("q").ParamType(REQUIRED).DataType(bf16).Format(nd).UnknownShapeFormat(nd);
         this->Input("k").ParamType(REQUIRED).DataType(bf16).Format(nd).UnknownShapeFormat(nd);
         this->Input("v").ParamType(REQUIRED).DataType(bf16).Format(nd).UnknownShapeFormat(nd);
-        this->Input("beta").ParamType(REQUIRED).DataType(bf16).Format(nd).UnknownShapeFormat(nd);
+        this->Input("beta").ParamType(REQUIRED).DataType(betaTypes).Format(nd).UnknownShapeFormat(nd);
         this->Input("gk").ParamType(REQUIRED).DataType(fp32).Format(nd).UnknownShapeFormat(nd);
         this->Input("aqk").ParamType(REQUIRED).DataType(bf16).Format(nd).UnknownShapeFormat(nd);
         this->Input("akk").ParamType(REQUIRED).DataType(bf16).Format(nd).UnknownShapeFormat(nd);
@@ -24,6 +25,8 @@ public:
         this->Input("raw_g").ParamType(REQUIRED).DataType(bf16).Format(nd).UnknownShapeFormat(nd);
         this->Input("a_log").ParamType(REQUIRED).DataType(fp32).Format(nd).UnknownShapeFormat(nd);
         this->Input("dt_bias").ParamType(REQUIRED).DataType(fp32).Format(nd).UnknownShapeFormat(nd);
+        this->Input("q_rstd").ParamType(REQUIRED).DataType(fp32).Format(nd).UnknownShapeFormat(nd);
+        this->Input("k_rstd").ParamType(REQUIRED).DataType(fp32).Format(nd).UnknownShapeFormat(nd);
 
         this->Output("dq").ParamType(REQUIRED).DataType(bf16).Format(nd).UnknownShapeFormat(nd);
         this->Output("dk").ParamType(REQUIRED).DataType(bf16).Format(nd).UnknownShapeFormat(nd);
@@ -37,6 +40,8 @@ public:
         this->Attr("scale").AttrType(REQUIRED).Float(1.0f);
         this->Attr("chunk_size").AttrType(REQUIRED).Int(32);
         this->Attr("lower_bound").AttrType(OPTIONAL).Float(-5.0f);
+        this->Attr("use_beta_sigmoid").AttrType(OPTIONAL).Int(0);
+        this->Attr("use_l2_norm").AttrType(OPTIONAL).Int(0);
 
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true)

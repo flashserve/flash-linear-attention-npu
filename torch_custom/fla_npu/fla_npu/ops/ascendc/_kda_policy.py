@@ -124,10 +124,15 @@ def _validate_kda_bwd_a5_options(args):
 
     if args["implementation"] not in ("auto", "optimized"):
         raise ValueError("A5 single-layout backward supports auto/optimized; legacy is not supported")
-    if (args.get("beta_eff") is not None or
-            optional_bool(args["use_beta_sigmoid_in_kernel"], False) or
-            optional_bool(args["allow_neg_eigval"], False)):
-        raise ValueError("A5 beta sigmoid backward is reserved: beta_eff=None and both flags False required")
+    if (int(args["chunk_size"]) != 32 and
+            (args.get("beta_eff") is not None or
+             optional_bool(args["use_beta_sigmoid_in_kernel"], False))):
+        raise ValueError("beta sigmoid backward is only supported by the chunk32 fused route")
+    if optional_bool(args["allow_neg_eigval"], False):
+        raise ValueError("allow_neg_eigval is not supported by the current backward")
+    if (args.get("beta_eff") is not None and
+            not optional_bool(args["use_beta_sigmoid_in_kernel"], False)):
+        raise ValueError("beta_eff requires use_beta_sigmoid_in_kernel=True")
 
 
 def _prepare_kda_bwd_arch22(args, allow_chunk32=False):

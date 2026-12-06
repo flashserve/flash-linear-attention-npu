@@ -44,7 +44,7 @@ if not high:
 
 - chunk64 改为 chunk32，同步 cache shape、chunk 遍历和 metadata；
 - DUT 的 `qg` 改为 `BF16(FP32(qg) × scale)`，即 qgScaled；
-- DUT 的 W slot 可传 `None`，CPU reference 仍使用原 qg/W 独立数学公式；
+- DUT 的 W slot 可传 `None`，CPU golden/benchmark 与 DUT 都使用无-W、经过 P 的公式；
 - executor 直接读取当前 JSON 的完整 `case_spec`，不依赖旧 `PROFILES/gen` 和 standalone self-test。
 
 W slot 在 chunk32 中不是必须传 `None`：Python wrapper 和 ACLNN host 都跳过 W 检查。已实测传 W 或 `None` 时输出逐位一致，这里置空只是让 W-free 语义更明确。
@@ -124,6 +124,19 @@ with_bias=False、with_l2=False
 输出通过数：dq 19/19、dk 19/19、dv 19/19、db 19/19、dg 19/19、dA 18/19、dBias 5/5。
 
 报告保存在 `analysis/no_w_all_bf16_mm_full19_output`。DUT object 未改变，18/19 不能被描述为 kernel 提升，而是将低精度 benchmark 的所有反向 MM 操作数改为 BF16 后的参考结果。
+
+### 3.2 L2Norm 与普通 beta sigmoid（2026-12-06）
+
+新增测试入口：
+
+```bash
+python3 tests/atk/chunk_kda_bwd_fused/test_chunk32_fused.py --device 0
+python3 tests/atk/chunk_kda_bwd_fused/test_l2_beta_accuracy.py --device 0
+```
+
+`test_l2_beta_accuracy.py` 复用本文件的 executor 和公开 BF16 cache，不另建 golden。覆盖 H1/T64、H4/T256 的 L2-only、beta-sigmoid-only 和组合模式，scale 均取非默认值 `0.173`。六个 case 的全部输出均满足 ATK `max_re_ratio<=5`、`avg_re_ratio<=1.5`、`rmse_ratio<=1.5`；少量输出出现 warning 但未超过阈值。`--long` 的 combined H4/T8192 也已通过全部输出检查。公开 V2 smoke 另覆盖默认、L2-only、beta-only、组合和 chunk64 回归。最终模板分派版本再次执行默认 GM-off 19-case：执行成功 19/19、精度通过 18/19，唯一仍为 case13 dA `1.9134400128441553 > 1.5`。
+
+实现上，q/k L2Norm 只修改最终 dq/dk，继续使用 FP32 `dq_hat/dk_hat` 和 rstd；普通 beta sigmoid 只对 db 乘 `beta_eff*(1-beta_eff)`，其余路径继续使用有效 `beta_eff`。两种模式不新增调度 op、物理地址、同步边或 GM workspace。
 
 ## 4. 旧 BF16-cache golden 下实测结果
 

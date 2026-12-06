@@ -153,13 +153,16 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
             "V2 requires NpuArch::DAV_3510");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (betaEffOptional != nullptr || useBetaSigmoidInKernel || allowNegEigval) {
-        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-            OP_NAME, "beta_eff,useBetaSigmoidInKernel,allowNegEigval",
-            std::string(betaEffOptional != nullptr ? "beta_eff=present" : "beta_eff=absent") + "," +
-                (useBetaSigmoidInKernel ? "useBetaSigmoid=true" : "useBetaSigmoid=false") + "," +
-                (allowNegEigval ? "allowNegEigval=true" : "allowNegEigval=false"),
-            "A5 beta sigmoid backward is reserved: beta_eff must be null and both flags false");
+    if (chunkSize != 32 && (betaEffOptional != nullptr || useBetaSigmoidInKernel)) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+            OP_NAME, "chunkSize", std::to_string(chunkSize),
+            "beta sigmoid backward is only supported by the chunk32 fused route");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (allowNegEigval) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+            OP_NAME, "allowNegEigval", "true",
+            "allow_neg_eigval is not supported by the current backward");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!(lowerBound >= -5.0 && lowerBound < 0.0)) {
@@ -450,13 +453,12 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
     if (chunkSize == 32) {
         const bool supportedFused = disableRecompute && !variable && !packed &&
             layout && std::strcmp(layout, "BNSD") == 0 && B == 1 && T % 64 == 0 &&
-            qRstdOptional == nullptr && kRstdOptional == nullptr &&
             rawGOptional && rawGOptional->GetDataType() == DataType::DT_BF16 &&
             beta->GetDataType() == DataType::DT_BF16;
         if (!supportedFused) {
             OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
                 OP_NAME, "chunk32", "unsupported",
-                "fused chunk32 requires saved-cache BNSD B=1, T%64=0, BF16 raw_g/beta, no varlen/rstd and -5<=lower_bound<0");
+                "fused chunk32 requires saved-cache BNSD B=1, T%64=0 and BF16 raw_g/beta");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
@@ -551,10 +553,14 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
         // store_gate uses GM atomic-add for dA/dBias. Unlike the standalone
         // runner's ZeroBuffer, ACL outputs are not implicitly zero initialized.
         // Cast materializes the zero tensors in workspace; ViewCopy cannot target it.
+        // The L0 inputs are required for metadata. In non-L2 mode gk is only a
+        // placeholder: useL2Norm=0 prevents either rstd pointer from being read.
+        const auto *qRstd = qRstdOptional ? qRstdOptional : gk;
+        const auto *kRstd = kRstdOptional ? kRstdOptional : gk;
         const auto *dA = dAOutOptional ? dAOutOptional : zeroTensor(MakeShape({H}), static_cast<size_t>(H));
         const auto *dBias = dBiasOutOptional ? dBiasOutOptional :
             zeroTensor(MakeShape({H,128}), static_cast<size_t>(H * 128));
-        if (!(hFused && dA && dBias)) {
+        if (!(hFused && qRstd && kRstd && dA && dBias)) {
             OP_LOGE_WITHOUT_REPORT(OP_NAME, "failed to allocate fused chunk32 tensors");
             return ACLNN_ERR_INNER_NULLPTR;
         }
@@ -565,8 +571,10 @@ extern "C" aclnnStatus aclnnChunkKdaBwdV2GetWorkspaceSize(
         }
         const auto fused = l0op::ChunkKdaBwdFused(
             q, k, v, betaHead, gk, aqk, akk, qg, kg, vNew, hFused,
-            dO, rawGOptional, aLog, dtBias, scale, chunkSize, lowerBound,
-            dqOut, dkOut, dvOut, dbOut, dgOut, dA, dBias, ex, layout);
+            dO, rawGOptional, aLog, dtBias, qRstd, kRstd,
+            scale, chunkSize, lowerBound,
+            dqOut, dkOut, dvOut, dbOut, dgOut, dA, dBias, ex, layout,
+            useBetaSigmoidInKernel, qRstdOptional != nullptr);
         for (const auto *value : fused) {
             if (!(value)) {
                 OP_LOGE_WITHOUT_REPORT(OP_NAME, "ChunkKdaBwdFused launch failed");

@@ -91,8 +91,11 @@ run_npu_chunk_kda_bwd(
   if (!arch22 && (!arch35 || !optimized)) {
     throw std::runtime_error("Single-layout backward requires A2/A3 or A5 V2 (optimized=true)");
   }
-  if (arch35 && (beta_eff.has_value() || use_beta_sigmoid_in_kernel || allow_neg_eigval)) {
-    throw std::runtime_error("A5 beta sigmoid backward is reserved: beta_eff=None and both flags False required");
+  if (arch35 && chunk_size != 32 && (beta_eff.has_value() || use_beta_sigmoid_in_kernel)) {
+    throw std::runtime_error("beta sigmoid backward is only supported by the chunk32 fused route");
+  }
+  if (arch35 && allow_neg_eigval) {
+    throw std::runtime_error("allow_neg_eigval is not supported by the current backward");
   }
   if (disable_recompute && !gk.has_value()) {
     throw std::runtime_error("saved KDA backward requires gk");

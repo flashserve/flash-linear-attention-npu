@@ -343,7 +343,11 @@ public:
 
 	}
 	__aicore__ inline void dhu_bke_compute(int loop_id, uint32_t fin_bke_nz, uint32_t fin_vec_in) {
-        dhu_bke_compute_impl<0>(loop_id, fin_bke_nz, fin_vec_in);
+        if (useBetaSigmoid) {
+            dhu_bke_compute_impl<0, true>(loop_id, fin_bke_nz, fin_vec_in);
+        } else {
+            dhu_bke_compute_impl<0, false>(loop_id, fin_bke_nz, fin_vec_in);
+        }
 #ifdef KDA_DEBUG_ALL
     AscendC::DumpTensor(KdaUB<float>(fin_bke_nz, 4096), 41000, 32);
 #endif
@@ -357,7 +361,11 @@ public:
 
 	}
 	__aicore__ inline void fin_base_vec(int loop_id, uint32_t fin_dv, uint32_t fin_dk_base, uint32_t fin_db_base, uint32_t fin_dg_base, uint32_t fin_gate_state, uint32_t fin_kneg, uint32_t fin_qpos, uint32_t fin_bkpos, uint32_t fin_kneg_b1, uint32_t fin_qpos_b1, uint32_t fin_bkpos_b1, uint32_t fin_dvb, uint32_t fin_dks, uint32_t fin_dkgb, uint32_t fin_vec_in, uint32_t dhu_rh_full) {
-        fin_base_vec_impl<0>(loop_id, fin_dv, fin_dk_base, fin_db_base, fin_dg_base, fin_gate_state, fin_kneg, fin_qpos, fin_bkpos, fin_kneg_b1, fin_qpos_b1, fin_bkpos_b1, fin_dvb, fin_dks, fin_dkgb, fin_vec_in, dhu_rh_full);
+        if (useBetaSigmoid) {
+            fin_base_vec_impl<0, true>(loop_id, fin_dv, fin_dk_base, fin_db_base, fin_dg_base, fin_gate_state, fin_kneg, fin_qpos, fin_bkpos, fin_kneg_b1, fin_qpos_b1, fin_bkpos_b1, fin_dvb, fin_dks, fin_dkgb, fin_vec_in, dhu_rh_full);
+        } else {
+            fin_base_vec_impl<0, false>(loop_id, fin_dv, fin_dk_base, fin_db_base, fin_dg_base, fin_gate_state, fin_kneg, fin_qpos, fin_bkpos, fin_kneg_b1, fin_qpos_b1, fin_bkpos_b1, fin_dvb, fin_dks, fin_dkgb, fin_vec_in, dhu_rh_full);
+        }
 #ifdef KDA_DEBUG_ALL
     AscendC::DumpTensor(KdaUB<bfloat16_t>(fin_dv, 4096), 50000, 32);
 #endif
@@ -411,7 +419,11 @@ public:
 
 	}
 	__aicore__ inline void fin_intra_x(int loop_id, uint32_t fin_dq, uint32_t fin_dg_x, uint32_t fin_x_ub, uint32_t prep_da_vec, uint32_t prep_dq_ub, uint32_t fin_dg_base, uint32_t fin_vec_in, uint32_t fin_gate_state_remote) {
-        fin_intra_x_impl<0>(loop_id, fin_dq, fin_dg_x, fin_x_ub, prep_da_vec, prep_dq_ub, fin_dg_base, fin_vec_in, fin_gate_state_remote);
+        if (useL2Norm) {
+            fin_intra_x_impl<0, true>(loop_id, fin_dq, fin_dg_x, fin_x_ub, prep_da_vec, prep_dq_ub, fin_dg_base, fin_vec_in, fin_gate_state_remote);
+        } else {
+            fin_intra_x_impl<0, false>(loop_id, fin_dq, fin_dg_x, fin_x_ub, prep_da_vec, prep_dq_ub, fin_dg_base, fin_vec_in, fin_gate_state_remote);
+        }
 #ifdef KDA_DEBUG_ALL
     AscendC::DumpTensor(KdaUB<bfloat16_t>(fin_dq, 4096), 84000, 32);
 #endif
@@ -422,7 +434,11 @@ public:
 
 	}
 	__aicore__ inline void fin_intra_y(int loop_id, uint32_t fin_dk_y, uint32_t fin_db, uint32_t fin_dg_y, uint32_t fin_y_ub, uint32_t fin_dg_x, uint32_t fin_dk_base, uint32_t fin_db_base, uint32_t fin_vec_in, uint32_t prep_da_vec) {
-        fin_intra_y_impl<0>(loop_id, fin_dk_y, fin_db, fin_dg_y, fin_y_ub, fin_dg_x, fin_dk_base, fin_db_base, fin_vec_in, prep_da_vec);
+        if (useBetaSigmoid) {
+            fin_intra_y_impl<0, true>(loop_id, fin_dk_y, fin_db, fin_dg_y, fin_y_ub, fin_dg_x, fin_dk_base, fin_db_base, fin_vec_in, prep_da_vec);
+        } else {
+            fin_intra_y_impl<0, false>(loop_id, fin_dk_y, fin_db, fin_dg_y, fin_y_ub, fin_dg_x, fin_dk_base, fin_db_base, fin_vec_in, prep_da_vec);
+        }
 #ifdef KDA_DEBUG_ALL
     AscendC::DumpTensor(KdaUB<bfloat16_t>(fin_dk_y, 4096), 85000, 32);
 #endif
@@ -437,7 +453,11 @@ public:
 
 	}
 	__aicore__ inline void fin_intra_z(int loop_id, uint32_t fin_dk, uint32_t fin_dg_intra, uint32_t fin_z_ub, uint32_t fin_dg_y, uint32_t fin_dk_y, uint32_t fin_vec_in) {
-        fin_intra_z_impl<0>(loop_id, fin_dk, fin_dg_intra, fin_z_ub, fin_dg_y, fin_dk_y, fin_vec_in);
+        if (useL2Norm) {
+            fin_intra_z_impl<0, true>(loop_id, fin_dk, fin_dg_intra, fin_z_ub, fin_dg_y, fin_dk_y, fin_vec_in);
+        } else {
+            fin_intra_z_impl<0, false>(loop_id, fin_dk, fin_dg_intra, fin_z_ub, fin_dg_y, fin_dk_y, fin_vec_in);
+        }
 #ifdef KDA_DEBUG_ALL
     AscendC::DumpTensor(KdaUB<bfloat16_t>(fin_dk, 4096), 86000, 32);
 #endif
@@ -513,7 +533,11 @@ public:
 
 	}
 	__aicore__ inline void dhu_bke_compute_auto_unroll_id_1(int loop_id, uint32_t fin_bke_nz_auto_unroll_id_1, uint32_t fin_vec_in_auto_unroll_id_1) {
-        dhu_bke_compute_impl<1>(loop_id, fin_bke_nz_auto_unroll_id_1, fin_vec_in_auto_unroll_id_1);
+        if (useBetaSigmoid) {
+            dhu_bke_compute_impl<1, true>(loop_id, fin_bke_nz_auto_unroll_id_1, fin_vec_in_auto_unroll_id_1);
+        } else {
+            dhu_bke_compute_impl<1, false>(loop_id, fin_bke_nz_auto_unroll_id_1, fin_vec_in_auto_unroll_id_1);
+        }
 #ifdef KDA_DEBUG_ALL
     AscendC::DumpTensor(KdaUB<float>(fin_bke_nz_auto_unroll_id_1, 4096), 41100, 32);
 #endif
@@ -527,7 +551,11 @@ public:
 
 	}
 	__aicore__ inline void fin_base_vec_auto_unroll_id_1(int loop_id, uint32_t fin_dv_auto_unroll_id_1, uint32_t fin_dk_base_auto_unroll_id_1, uint32_t fin_db_base_auto_unroll_id_1, uint32_t fin_dg_base_auto_unroll_id_1, uint32_t fin_gate_state_auto_unroll_id_1, uint32_t fin_kneg_auto_unroll_id_1, uint32_t fin_qpos_auto_unroll_id_1, uint32_t fin_bkpos_auto_unroll_id_1, uint32_t fin_kneg_b1_auto_unroll_id_1, uint32_t fin_qpos_b1_auto_unroll_id_1, uint32_t fin_bkpos_b1_auto_unroll_id_1, uint32_t fin_dvb_auto_unroll_id_1, uint32_t fin_dks_auto_unroll_id_1, uint32_t fin_dkgb_auto_unroll_id_1, uint32_t fin_vec_in_auto_unroll_id_1, uint32_t dhu_rh_full_auto_unroll_id_1) {
-        fin_base_vec_impl<1>(loop_id, fin_dv_auto_unroll_id_1, fin_dk_base_auto_unroll_id_1, fin_db_base_auto_unroll_id_1, fin_dg_base_auto_unroll_id_1, fin_gate_state_auto_unroll_id_1, fin_kneg_auto_unroll_id_1, fin_qpos_auto_unroll_id_1, fin_bkpos_auto_unroll_id_1, fin_kneg_b1_auto_unroll_id_1, fin_qpos_b1_auto_unroll_id_1, fin_bkpos_b1_auto_unroll_id_1, fin_dvb_auto_unroll_id_1, fin_dks_auto_unroll_id_1, fin_dkgb_auto_unroll_id_1, fin_vec_in_auto_unroll_id_1, dhu_rh_full_auto_unroll_id_1);
+        if (useBetaSigmoid) {
+            fin_base_vec_impl<1, true>(loop_id, fin_dv_auto_unroll_id_1, fin_dk_base_auto_unroll_id_1, fin_db_base_auto_unroll_id_1, fin_dg_base_auto_unroll_id_1, fin_gate_state_auto_unroll_id_1, fin_kneg_auto_unroll_id_1, fin_qpos_auto_unroll_id_1, fin_bkpos_auto_unroll_id_1, fin_kneg_b1_auto_unroll_id_1, fin_qpos_b1_auto_unroll_id_1, fin_bkpos_b1_auto_unroll_id_1, fin_dvb_auto_unroll_id_1, fin_dks_auto_unroll_id_1, fin_dkgb_auto_unroll_id_1, fin_vec_in_auto_unroll_id_1, dhu_rh_full_auto_unroll_id_1);
+        } else {
+            fin_base_vec_impl<1, false>(loop_id, fin_dv_auto_unroll_id_1, fin_dk_base_auto_unroll_id_1, fin_db_base_auto_unroll_id_1, fin_dg_base_auto_unroll_id_1, fin_gate_state_auto_unroll_id_1, fin_kneg_auto_unroll_id_1, fin_qpos_auto_unroll_id_1, fin_bkpos_auto_unroll_id_1, fin_kneg_b1_auto_unroll_id_1, fin_qpos_b1_auto_unroll_id_1, fin_bkpos_b1_auto_unroll_id_1, fin_dvb_auto_unroll_id_1, fin_dks_auto_unroll_id_1, fin_dkgb_auto_unroll_id_1, fin_vec_in_auto_unroll_id_1, dhu_rh_full_auto_unroll_id_1);
+        }
 #ifdef KDA_DEBUG_ALL
     AscendC::DumpTensor(KdaUB<float>(fin_dv_auto_unroll_id_1, 4096), 50100, 32);
 #endif
@@ -581,7 +609,11 @@ public:
 
 	}
 	__aicore__ inline void fin_intra_x_auto_unroll_id_1(int loop_id, uint32_t fin_dq_auto_unroll_id_1, uint32_t fin_dg_x_auto_unroll_id_1, uint32_t fin_x_ub_auto_unroll_id_1, uint32_t prep_da_vec_auto_unroll_id_1, uint32_t prep_dq_ub_auto_unroll_id_1, uint32_t fin_dg_base_auto_unroll_id_1, uint32_t fin_vec_in_auto_unroll_id_1, uint32_t fin_gate_state_remote_auto_unroll_id_1) {
-        fin_intra_x_impl<1>(loop_id, fin_dq_auto_unroll_id_1, fin_dg_x_auto_unroll_id_1, fin_x_ub_auto_unroll_id_1, prep_da_vec_auto_unroll_id_1, prep_dq_ub_auto_unroll_id_1, fin_dg_base_auto_unroll_id_1, fin_vec_in_auto_unroll_id_1, fin_gate_state_remote_auto_unroll_id_1);
+        if (useL2Norm) {
+            fin_intra_x_impl<1, true>(loop_id, fin_dq_auto_unroll_id_1, fin_dg_x_auto_unroll_id_1, fin_x_ub_auto_unroll_id_1, prep_da_vec_auto_unroll_id_1, prep_dq_ub_auto_unroll_id_1, fin_dg_base_auto_unroll_id_1, fin_vec_in_auto_unroll_id_1, fin_gate_state_remote_auto_unroll_id_1);
+        } else {
+            fin_intra_x_impl<1, false>(loop_id, fin_dq_auto_unroll_id_1, fin_dg_x_auto_unroll_id_1, fin_x_ub_auto_unroll_id_1, prep_da_vec_auto_unroll_id_1, prep_dq_ub_auto_unroll_id_1, fin_dg_base_auto_unroll_id_1, fin_vec_in_auto_unroll_id_1, fin_gate_state_remote_auto_unroll_id_1);
+        }
 #ifdef KDA_DEBUG_ALL
     AscendC::DumpTensor(KdaUB<float>(fin_dq_auto_unroll_id_1, 4096), 84100, 32);
 #endif
@@ -592,7 +624,11 @@ public:
 
 	}
 	__aicore__ inline void fin_intra_y_auto_unroll_id_1(int loop_id, uint32_t fin_dk_y_auto_unroll_id_1, uint32_t fin_db_auto_unroll_id_1, uint32_t fin_dg_y_auto_unroll_id_1, uint32_t fin_y_ub_auto_unroll_id_1, uint32_t fin_dg_x_auto_unroll_id_1, uint32_t fin_dk_base_auto_unroll_id_1, uint32_t fin_db_base_auto_unroll_id_1, uint32_t fin_vec_in_auto_unroll_id_1, uint32_t prep_da_vec_auto_unroll_id_1) {
-        fin_intra_y_impl<1>(loop_id, fin_dk_y_auto_unroll_id_1, fin_db_auto_unroll_id_1, fin_dg_y_auto_unroll_id_1, fin_y_ub_auto_unroll_id_1, fin_dg_x_auto_unroll_id_1, fin_dk_base_auto_unroll_id_1, fin_db_base_auto_unroll_id_1, fin_vec_in_auto_unroll_id_1, prep_da_vec_auto_unroll_id_1);
+        if (useBetaSigmoid) {
+            fin_intra_y_impl<1, true>(loop_id, fin_dk_y_auto_unroll_id_1, fin_db_auto_unroll_id_1, fin_dg_y_auto_unroll_id_1, fin_y_ub_auto_unroll_id_1, fin_dg_x_auto_unroll_id_1, fin_dk_base_auto_unroll_id_1, fin_db_base_auto_unroll_id_1, fin_vec_in_auto_unroll_id_1, prep_da_vec_auto_unroll_id_1);
+        } else {
+            fin_intra_y_impl<1, false>(loop_id, fin_dk_y_auto_unroll_id_1, fin_db_auto_unroll_id_1, fin_dg_y_auto_unroll_id_1, fin_y_ub_auto_unroll_id_1, fin_dg_x_auto_unroll_id_1, fin_dk_base_auto_unroll_id_1, fin_db_base_auto_unroll_id_1, fin_vec_in_auto_unroll_id_1, prep_da_vec_auto_unroll_id_1);
+        }
 #ifdef KDA_DEBUG_ALL
     AscendC::DumpTensor(KdaUB<float>(fin_dk_y_auto_unroll_id_1, 4096), 85100, 32);
 #endif
@@ -607,7 +643,11 @@ public:
 
 	}
 	__aicore__ inline void fin_intra_z_auto_unroll_id_1(int loop_id, uint32_t fin_dk_auto_unroll_id_1, uint32_t fin_dg_intra_auto_unroll_id_1, uint32_t fin_z_ub_auto_unroll_id_1, uint32_t fin_dg_y_auto_unroll_id_1, uint32_t fin_dk_y_auto_unroll_id_1, uint32_t fin_vec_in_auto_unroll_id_1) {
-        fin_intra_z_impl<1>(loop_id, fin_dk_auto_unroll_id_1, fin_dg_intra_auto_unroll_id_1, fin_z_ub_auto_unroll_id_1, fin_dg_y_auto_unroll_id_1, fin_dk_y_auto_unroll_id_1, fin_vec_in_auto_unroll_id_1);
+        if (useL2Norm) {
+            fin_intra_z_impl<1, true>(loop_id, fin_dk_auto_unroll_id_1, fin_dg_intra_auto_unroll_id_1, fin_z_ub_auto_unroll_id_1, fin_dg_y_auto_unroll_id_1, fin_dk_y_auto_unroll_id_1, fin_vec_in_auto_unroll_id_1);
+        } else {
+            fin_intra_z_impl<1, false>(loop_id, fin_dk_auto_unroll_id_1, fin_dg_intra_auto_unroll_id_1, fin_z_ub_auto_unroll_id_1, fin_dg_y_auto_unroll_id_1, fin_dk_y_auto_unroll_id_1, fin_vec_in_auto_unroll_id_1);
+        }
 #ifdef KDA_DEBUG_ALL
     AscendC::DumpTensor(KdaUB<float>(fin_dk_auto_unroll_id_1, 4096), 86100, 32);
 #endif
@@ -868,6 +908,9 @@ uint64_t aqk_gm = 0, vNew_gm = 0, dO_gm = 0, h_gm = 0;
 uint64_t qg_scaled_gm = 0, kg_gm = 0, gk_gm = 0;
 uint64_t q_gm = 0, k_gm = 0, v_gm = 0, akk_gm = 0;
 uint64_t rawG_gm = 0, beta_gm = 0, aLog_gm = 0, dtBias_gm = 0;
+uint64_t q_rstd_gm = 0, k_rstd_gm = 0;
+uint32_t useBetaSigmoid = 0;
+uint32_t useL2Norm = 0;
 uint64_t dq_gm = 0, dk_gm = 0, dv_gm = 0, db_gm = 0, dg_gm = 0;
 uint64_t dA_gm = 0, dBias_gm = 0;
 
@@ -1395,6 +1438,10 @@ static constexpr uint32_t FA = 24640;
 static constexpr uint32_t FD = 24672;
 static constexpr uint32_t FL = 25184;
 static constexpr uint32_t FV_BYTES = 27232;
+static constexpr uint32_t FQ_RSTD = 27232;
+static constexpr uint32_t FK_RSTD = 27296;
+static constexpr uint32_t FV_RSTD_BYTES = 27360;
+static_assert(FV_RSTD_BYTES <= 27 * 1024, "rstd must fit the existing fin_vec_in slot");
 
 template <typename T>
 __aicore__ inline __ubuf__ T *KdaVecPtr(
@@ -1483,9 +1530,9 @@ __aicore__ inline void fin_load_vec_impl(int loop_id, uint32_t fin_vec_in)
 {
     const int64_t chunk = KdaChunk(loop_id, LANE);
     const uint32_t sub = KdaSubBlock();
-    auto base = KdaUB<uint8_t>(fin_vec_in, FV_BYTES);
+    auto base = KdaUB<uint8_t>(fin_vec_in, FV_RSTD_BYTES);
     const int64_t token = KdaTokenOffset(chunk, 128);
-    AscendC::GlobalTensor<bfloat16_t> q, k, v, raw, beta;
+    AscendC::GlobalTensor<bfloat16_t> q, k, v, raw;
     AscendC::GlobalTensor<float> gk, aLog, dtBias, gkLast, gkFirst, gkMid31, gkMid32;
     q.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(q_gm) + token + sub * 16 * 128);
     k.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(k_gm) + token + sub * 16 * 128);
@@ -1493,7 +1540,16 @@ __aicore__ inline void fin_load_vec_impl(int loop_id, uint32_t fin_vec_in)
     raw.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(rawG_gm) +
                         KdaGateOffset(chunk) + sub * 16 * headNum * 128);
     gk.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(gk_gm) + token + sub * 16 * 128);
-    beta.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(beta_gm) + KdaHead() * seqlen + chunk * 32);
+    if (useBetaSigmoid) {
+        AscendC::GlobalTensor<float> betaEff;
+        betaEff.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(beta_gm) +
+                                KdaHead() * seqlen + chunk * 32 + sub * 16);
+        AscendC::DataCopy(base[FB].template ReinterpretCast<float>(), betaEff, 16);
+    } else {
+        AscendC::GlobalTensor<bfloat16_t> beta;
+        beta.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(beta_gm) + KdaHead() * seqlen + chunk * 32);
+        AscendC::DataCopy(base[FB].template ReinterpretCast<bfloat16_t>(), beta, 32);
+    }
     aLog.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(aLog_gm) + KdaHead());
     dtBias.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(dtBias_gm) + KdaHead() * 128);
     gkLast.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(gk_gm) + KdaTokenOffset(chunk, 128) + 31 * 128);
@@ -1507,7 +1563,6 @@ __aicore__ inline void fin_load_vec_impl(int loop_id, uint32_t fin_vec_in)
     AscendC::DataCopy(
         base[FR].template ReinterpretCast<bfloat16_t>(), raw,
         AscendC::DataCopyParams{16, 8, static_cast<uint16_t>((headNum - 1) * 8), 0});
-    AscendC::DataCopy(base[FB].template ReinterpretCast<bfloat16_t>(), beta, 32);
     AscendC::DataCopyPad(
         base[FA].template ReinterpretCast<float>(), aLog,
         AscendC::DataCopyExtParams{1, sizeof(float), 0, 0, 0},
@@ -1517,6 +1572,15 @@ __aicore__ inline void fin_load_vec_impl(int loop_id, uint32_t fin_vec_in)
     AscendC::DataCopy(base[FL + 512].template ReinterpretCast<float>(), gkFirst, 128);
     AscendC::DataCopy(base[FL + 1024].template ReinterpretCast<float>(), gkMid31, 128);
     AscendC::DataCopy(base[FL + 1536].template ReinterpretCast<float>(), gkMid32, 128);
+    if (useL2Norm) {
+        AscendC::GlobalTensor<float> qRstd, kRstd;
+        qRstd.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(q_rstd_gm) +
+                              KdaHead() * seqlen + chunk * 32 + sub * 16);
+        kRstd.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(k_rstd_gm) +
+                              KdaHead() * seqlen + chunk * 32 + sub * 16);
+        AscendC::DataCopy(base[FQ_RSTD].template ReinterpretCast<float>(), qRstd, 16);
+        AscendC::DataCopy(base[FK_RSTD].template ReinterpretCast<float>(), kRstd, 16);
+    }
 }
 
 template <int LANE>
@@ -1680,7 +1744,7 @@ __aicore__ inline void fin_gate_state_load_impl(
 }
 
 
-template <int LANE>
+template <int LANE, bool USE_BETA_SIGMOID>
 __aicore__ inline void dhu_bke_compute_impl(
     int loop_id, uint32_t fin_bke_nz, uint32_t fin_vec_in)
 {
@@ -1688,7 +1752,6 @@ __aicore__ inline void dhu_bke_compute_impl(
     auto *bkeNz = KdaUBPtr<bfloat16_t>(fin_bke_nz, 4 * 1024);
     auto k = KdaVecPtr<bfloat16_t>(base, FK);
     auto g = KdaVecPtr<float>(base, FG);
-    auto beta = KdaVecPtr<bfloat16_t>(base, FB);
     const uint32_t sub = KdaSubBlock();
     __VEC_SCOPE__ {
     MaskReg full = CreateMask<float, MaskPattern::ALL>();
@@ -1709,10 +1772,17 @@ __aicore__ inline void dhu_bke_compute_impl(
         Exp(g1, g1, full);
         Mul(k0, k0, g0, full);
         Mul(k1, k1, g1, full);
-        RegTensor<bfloat16_t> betaRaw;
-        LoadIn<bfloat16_t, true>(betaRaw, beta + sub * 16 + row);
         RegTensor<float> b0, b1;
-        CastHalf2Float<bfloat16_t>(b0, b1, betaRaw, bfMask);
+        if constexpr (USE_BETA_SIGMOID) {
+            auto betaEff = KdaVecPtr<float>(base, FB);
+            LoadIn<float, true>(b0, betaEff + row);
+            LoadIn<float, true>(b1, betaEff + row);
+        } else {
+            auto beta = KdaVecPtr<bfloat16_t>(base, FB);
+            RegTensor<bfloat16_t> betaRaw;
+            LoadIn<bfloat16_t, true>(betaRaw, beta + sub * 16 + row);
+            CastHalf2Float<bfloat16_t>(b0, b1, betaRaw, bfMask);
+        }
         Mul(k0, k0, b0, full);
         Mul(k1, k1, b1, full);
         KdaStoreSingleNz128(bkeNz, row, k0, k1, nzIndex, full);
@@ -1728,7 +1798,7 @@ __aicore__ inline void dhu_bke_publish_impl(
                     KdaUB<bfloat16_t>(fin_bke_nz, 4 * 1024), 2048, false, 16);
 }
 
-template <int LANE>
+template <int LANE, bool USE_BETA_SIGMOID>
 __aicore__ inline void fin_base_vec_impl(
     int loop_id, uint32_t fin_dv, uint32_t fin_dk_base, uint32_t fin_db_base,
     uint32_t fin_dg_base, uint32_t fin_gate_state,
@@ -1770,7 +1840,6 @@ __aicore__ inline void fin_base_vec_impl(
     auto k = KdaVecPtr<bfloat16_t>(base, FK);
     auto v = KdaVecPtr<bfloat16_t>(base, FV);
     auto g = KdaVecPtr<float>(base, FG);
-    auto beta = KdaVecPtr<bfloat16_t>(base, FB);
     auto last = KdaVecPtr<float>(base, FL);
 #ifdef KDA_DEBUG_FIN
     const uint32_t debugTag = 50000 + LANE * 1000 + KdaSubBlock() * 100;
@@ -1814,9 +1883,16 @@ __aicore__ inline void fin_base_vec_impl(
         KdaLoadBF16(k0, k1, k + offset, full);
         KdaLoadBF16(q0, q1, q + offset, full);
         KdaLoadBF16(v0, v1, v + offset, full);
-        RegTensor<bfloat16_t> betaRaw;
-        LoadIn<bfloat16_t, true>(betaRaw, beta + sub * 16 + row);
-        CastHalf2Float<bfloat16_t>(b0, b1, betaRaw, indexMask);
+        if constexpr (USE_BETA_SIGMOID) {
+            auto betaEff = KdaVecPtr<float>(base, FB);
+            LoadIn<float, true>(b0, betaEff + row);
+            LoadIn<float, true>(b1, betaEff + row);
+        } else {
+            auto beta = KdaVecPtr<bfloat16_t>(base, FB);
+            RegTensor<bfloat16_t> betaRaw;
+            LoadIn<bfloat16_t, true>(betaRaw, beta + sub * 16 + row);
+            CastHalf2Float<bfloat16_t>(b0, b1, betaRaw, indexMask);
+        }
         RegTensor<float> dvb0, dvb1, dks0, dks1, dkg0, dkg1;
         KdaLoadF32(dvb0, dvb1, dvb + offset, full);
         KdaLoadF32(dks0, dks1, dks + offset, full);
@@ -1917,10 +1993,18 @@ __aicore__ inline void fin_base_vec_impl(
         KdaLoadF32(g0, g1, g + offset, full);
         KdaLoadBF16(k0, k1, k + offset, full);
         KdaLoadBF16(q0, q1, q + offset, full);
-        RegTensor<bfloat16_t> betaRaw;
         RegTensor<float> betaFp;
-        LoadIn<bfloat16_t, true>(betaRaw, beta + sub * 16 + row);
-        Cast<float, bfloat16_t, ctHalf2Fp32Zero>(betaFp, betaRaw, bfMask);
+        if constexpr (USE_BETA_SIGMOID) {
+            auto betaEff = reinterpret_cast<__ubuf__ float *>(
+            reinterpret_cast<uint64_t>(base.GetPhyAddr()) + FB);
+            LoadIn<float, true>(betaFp, betaEff + row);
+        } else {
+            auto beta = reinterpret_cast<__ubuf__ bfloat16_t *>(
+            reinterpret_cast<uint64_t>(base.GetPhyAddr()) + FB);
+            RegTensor<bfloat16_t> betaRaw;
+            LoadIn<bfloat16_t, true>(betaRaw, beta + sub * 16 + row);
+            Cast<float, bfloat16_t, ctHalf2Fp32Zero>(betaFp, betaRaw, bfMask);
+        }
 #pragma unroll 2
         for (uint16_t band = 0; band < 2; ++band) {
             RegTensor<float> &center0 = band == 0 ? center00 : center10;
@@ -2000,7 +2084,7 @@ __aicore__ inline void fin_base_vec_impl(
 }
 
 // Intra x/y/z streamed from L1 through one shared UB work buffer.
-template <int LANE>
+template <int LANE, bool USE_L2_NORM>
 __aicore__ inline void fin_intra_x_impl(
     int loop_id, uint32_t fin_dq, uint32_t fin_dg_x, uint32_t fin_x_ub,
     uint32_t prep_da_vec, uint32_t prep_dq_ub,
@@ -2060,10 +2144,6 @@ __aicore__ inline void fin_intra_x_impl(
         Add(out1, out1, dqb1, full);
         Add(out0, out0, x0, full);
         Add(out1, out1, x1, full);
-        RegTensor<bfloat16_t> packed, unused;
-        Cast<bfloat16_t, float, KDA_FP32_TO_BF16_RNE_ONE>(packed, out1, full);
-        Cast<bfloat16_t, float, KDA_FP32_TO_BF16_RNE>(packed, out0, full);
-        StoreAlign(dq + offset, packed, bfMask);
         RegTensor<float> dg0, dg1, base0, base1, p0, p1;
         KdaLoadF32(base0, base1, dgBase + offset, full);
         if (sub == 1 && row == 15) {
@@ -2081,6 +2161,26 @@ __aicore__ inline void fin_intra_x_impl(
         Add(dg0, dg0, p0, full);
         Add(dg1, dg1, p1, full);
         KdaStoreF32(dg + offset, dg0, dg1, full);
+        if constexpr (USE_L2_NORM) {
+            auto qRstd = KdaVecPtr<float>(base, FQ_RSTD);
+            RegTensor<float> dot, broadcast, p0, p1, r;
+            Mul(p0, out0, q0, full);
+            Mul(p1, out1, q1, full);
+            Add(p0, p0, p1, full);
+            ReduceSum(dot, p0, full);
+            Duplicate(broadcast, dot, full);
+            Mul(p0, q0, broadcast, full);
+            Mul(p1, q1, broadcast, full);
+            Sub(out0, out0, p0, full);
+            Sub(out1, out1, p1, full);
+            LoadIn<float, true>(r, qRstd + row);
+            Mul(out0, out0, r, full);
+            Mul(out1, out1, r, full);
+        }
+        RegTensor<bfloat16_t> packed, unused;
+        Cast<bfloat16_t, float, KDA_FP32_TO_BF16_RNE_ONE>(packed, out1, full);
+        Cast<bfloat16_t, float, KDA_FP32_TO_BF16_RNE>(packed, out0, full);
+        StoreAlign(dq + offset, packed, bfMask);
     }
     }
 #ifdef KDA_DEBUG_TRACE_FIN
@@ -2094,7 +2194,7 @@ __aicore__ inline void fin_intra_x_impl(
 #endif
 }
 
-template <int LANE>
+template <int LANE, bool USE_BETA_SIGMOID>
 __aicore__ inline void fin_intra_y_impl(
     int loop_id, uint32_t fin_dk_y, uint32_t fin_db, uint32_t fin_dg_y,
     uint32_t fin_y_ub, uint32_t fin_dg_x, uint32_t fin_dk_base,
@@ -2113,7 +2213,6 @@ __aicore__ inline void fin_intra_y_impl(
     auto q = KdaVecPtr<bfloat16_t>(base, FQ);
     auto k = KdaVecPtr<bfloat16_t>(base, FK);
     auto g = KdaVecPtr<float>(base, FG);
-    auto beta = KdaVecPtr<bfloat16_t>(base, FB);
     __VEC_SCOPE__ {
     LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
     MaskReg full = CreateMask<float, MaskPattern::ALL>();
@@ -2136,9 +2235,16 @@ __aicore__ inline void fin_intra_y_impl(
         KdaLoadF32(y0, y1, y + offset, full);
         KdaLoadBF16(q0, q1, q + offset, full);
         KdaLoadBF16(k0, k1, k + offset, full);
-        RegTensor<bfloat16_t> betaRaw;
-        LoadIn<bfloat16_t, true>(betaRaw, beta + sub * 16 + row);
-        CastHalf2Float<bfloat16_t>(b0, b1, betaRaw, bfMask);
+        if constexpr (USE_BETA_SIGMOID) {
+            auto betaEff = KdaVecPtr<float>(base, FB);
+            LoadIn<float, true>(b0, betaEff + row);
+            LoadIn<float, true>(b1, betaEff + row);
+        } else {
+            auto beta = KdaVecPtr<bfloat16_t>(base, FB);
+            RegTensor<bfloat16_t> betaRaw;
+            LoadIn<bfloat16_t, true>(betaRaw, beta + sub * 16 + row);
+            CastHalf2Float<bfloat16_t>(b0, b1, betaRaw, bfMask);
+        }
         LoadIn<float, true>(diag, da + row);
         Mul(y0, y0, e0, full);
         Mul(y1, y1, e1, full);
@@ -2151,6 +2257,13 @@ __aicore__ inline void fin_intra_y_impl(
         ReduceSum(sum, p0, full);
         LoadIn<float, true>(dbValue, dbBase + row);
         Add(dbValue, dbValue, sum, full);
+        if constexpr (USE_BETA_SIGMOID) {
+            RegTensor<float> factor;
+            Duplicate(factor, 1.0f, full);
+            Sub(factor, factor, b0, full);
+            Mul(factor, factor, b0, full);
+            Mul(dbValue, dbValue, factor, full);
+        }
         Mul(y0, y0, b0, full);
         Mul(y1, y1, b1, full);
         RegTensor<float> dk0, dk1, out0, out1;
@@ -2185,7 +2298,7 @@ __aicore__ inline void fin_intra_y_impl(
 #endif
 }
 
-template <int LANE>
+template <int LANE, bool USE_L2_NORM>
 __aicore__ inline void fin_intra_z_impl(
     int loop_id, uint32_t fin_dk, uint32_t fin_dg_intra, uint32_t fin_z_ub,
     uint32_t fin_dg_y, uint32_t fin_dk_y, uint32_t fin_vec_in)
@@ -2225,6 +2338,22 @@ __aicore__ inline void fin_intra_z_impl(
         KdaLoadF32(dk0, dk1, dk + offset, full);
         Add(dk0, dk0, z0, full);
         Add(dk1, dk1, z1, full);
+        if constexpr (USE_L2_NORM) {
+            auto kRstd = KdaVecPtr<float>(base, FK_RSTD);
+            RegTensor<float> dot, broadcast, p0, p1, r;
+            Mul(p0, dk0, k0, full);
+            Mul(p1, dk1, k1, full);
+            Add(p0, p0, p1, full);
+            ReduceSum(dot, p0, full);
+            Duplicate(broadcast, dot, full);
+            Mul(p0, k0, broadcast, full);
+            Mul(p1, k1, broadcast, full);
+            Sub(dk0, dk0, p0, full);
+            Sub(dk1, dk1, p1, full);
+            LoadIn<float, true>(r, kRstd + row);
+            Mul(dk0, dk0, r, full);
+            Mul(dk1, dk1, r, full);
+        }
         RegTensor<bfloat16_t> packed, unused;
         MaskReg bfMask = CreateMask<half, MaskPattern::ALL>();
         Cast<bfloat16_t, float, KDA_FP32_TO_BF16_RNE_ONE>(packed, dk1, full);

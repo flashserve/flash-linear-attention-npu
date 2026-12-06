@@ -25,10 +25,10 @@ namespace {
 template <typename KernelT>
 __aicore__ inline void RunSide(
     KernelT &kernel, uint64_t seqLen, uint64_t chunkNum, uint64_t headNum,
-    uint64_t scaleBits, uint64_t lowerBoundBits, GM_ADDR aqk, GM_ADDR vNew, GM_ADDR dO, GM_ADDR h,
+    uint64_t scaleBits, uint64_t lowerBoundBits, uint64_t useBetaSigmoid, uint64_t useL2Norm, GM_ADDR aqk, GM_ADDR vNew, GM_ADDR dO, GM_ADDR h,
     GM_ADDR qgScaled, GM_ADDR kg, GM_ADDR gk, GM_ADDR q, GM_ADDR k,
     GM_ADDR v, GM_ADDR akk, GM_ADDR rawG, GM_ADDR beta, GM_ADDR aLog,
-    GM_ADDR dtBias, GM_ADDR dq, GM_ADDR dk, GM_ADDR dv, GM_ADDR db, GM_ADDR dg,
+    GM_ADDR dtBias, GM_ADDR qRstd, GM_ADDR kRstd, GM_ADDR dq, GM_ADDR dk, GM_ADDR dv, GM_ADDR db, GM_ADDR dg,
     GM_ADDR dA, GM_ADDR dBias)
 {
     kernel.seqlen = seqLen;
@@ -36,6 +36,8 @@ __aicore__ inline void RunSide(
     kernel.headNum = headNum;
     kernel.scale = *reinterpret_cast<float *>(&scaleBits);
     kernel.lowerBound = *reinterpret_cast<float *>(&lowerBoundBits);
+    kernel.useBetaSigmoid = static_cast<uint32_t>(useBetaSigmoid);
+    kernel.useL2Norm = static_cast<uint32_t>(useL2Norm);
     kernel.aqk_gm = reinterpret_cast<uint64_t>(aqk);
     kernel.vNew_gm = reinterpret_cast<uint64_t>(vNew);
     kernel.dO_gm = reinterpret_cast<uint64_t>(dO);
@@ -51,6 +53,8 @@ __aicore__ inline void RunSide(
     kernel.beta_gm = reinterpret_cast<uint64_t>(beta);
     kernel.aLog_gm = reinterpret_cast<uint64_t>(aLog);
     kernel.dtBias_gm = reinterpret_cast<uint64_t>(dtBias);
+    kernel.q_rstd_gm = reinterpret_cast<uint64_t>(qRstd);
+    kernel.k_rstd_gm = reinterpret_cast<uint64_t>(kRstd);
     kernel.dq_gm = reinterpret_cast<uint64_t>(dq);
     kernel.dk_gm = reinterpret_cast<uint64_t>(dk);
     kernel.dv_gm = reinterpret_cast<uint64_t>(dv);
@@ -76,7 +80,7 @@ extern "C" __global__ __aicore__ void chunk_kda_bwd_fused(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR beta, GM_ADDR gk,
     GM_ADDR aqk, GM_ADDR akk, GM_ADDR qg, GM_ADDR kg,
     GM_ADDR vNew, GM_ADDR h, GM_ADDR dO, GM_ADDR rawG, GM_ADDR aLog,
-    GM_ADDR dtBias, GM_ADDR dq, GM_ADDR dk, GM_ADDR dv, GM_ADDR db,
+    GM_ADDR dtBias, GM_ADDR qRstd, GM_ADDR kRstd, GM_ADDR dq, GM_ADDR dk, GM_ADDR dv, GM_ADDR db,
     GM_ADDR dg, GM_ADDR dA, GM_ADDR dBias, GM_ADDR workspace, GM_ADDR tiling)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
@@ -93,14 +97,14 @@ extern "C" __global__ __aicore__ void chunk_kda_bwd_fused(
     if ASCEND_IS_AIC {
         KdaBwdFusedAicKernel kernel;
         RunSide(kernel, tilingData.seqLen, tilingData.chunkNum, tilingData.headNum,
-                scaleBits, lowerBoundBits, aqk, vNew, dO, h, qg, kg, gk, q, k, v, akk,
-                rawG, beta, aLog, dtBias, dq, dk, dv, db, dg, dA, dBias);
+                scaleBits, lowerBoundBits, tilingData.useBetaSigmoid, tilingData.useL2Norm, aqk, vNew, dO, h, qg, kg, gk, q, k, v, akk,
+                rawG, beta, aLog, dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
     }
     if ASCEND_IS_AIV {
         KdaBwdFusedAivKernel kernel;
         RunSide(kernel, tilingData.seqLen, tilingData.chunkNum, tilingData.headNum,
-                scaleBits, lowerBoundBits, aqk, vNew, dO, h, qg, kg, gk, q, k, v, akk,
-                rawG, beta, aLog, dtBias, dq, dk, dv, db, dg, dA, dBias);
+                scaleBits, lowerBoundBits, tilingData.useBetaSigmoid, tilingData.useL2Norm, aqk, vNew, dO, h, qg, kg, gk, q, k, v, akk,
+                rawG, beta, aLog, dtBias, qRstd, kRstd, dq, dk, dv, db, dg, dA, dBias);
     }
 #else
     (void)tilingData;
