@@ -78,6 +78,7 @@ def prepare_case(spec, device, reference, *, reset_on_reuse=False):
         g = g[..., :1].expand_as(g)
         key = key[..., :1].expand_as(key)
         gate = gate[..., :1].expand_as(gate)
+    if spec.get("broadcast") or spec.get("omit_boundary"):
         columns = (*columns[:3], [-1, -1], [0, 0])
     requests = list(zip(*columns))
     meta = [make_view(torch.tensor(col, dtype=torch.int32), (i + 2 if strided(str(i)) else 1,),
@@ -95,7 +96,8 @@ def prepare_case(spec, device, reference, *, reset_on_reuse=False):
                 for backing, original in originals:
                     backing.copy_(original)
             used = True
-            kda_recoverssm_commit_compact_fused(state, conv, corr, k, g, *meta, conv_state_layout=layout.upper())
+            request_args = meta[:3] if spec.get("omit_boundary") else meta
+            kda_recoverssm_commit_compact_fused(state, conv, corr, k, g, *request_args, conv_state_layout=layout.upper())
             return tuple(storage for _, state_storage, _, conv_storage in saved for storage in (state_storage, conv_storage))
         return launch
     outputs = []

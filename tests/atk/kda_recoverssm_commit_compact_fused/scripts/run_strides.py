@@ -265,6 +265,7 @@ def main():
     for layout in ("pcw", "pwc"):
         cases = [dict(strided=name) for name in ("state", "correction", "conv", "kg", "0", "1", "2", "3", "4", "all")]
         cases += [dict(strided="all", bf16=True), dict(strided="all", tokens=0), dict(strided="all", broadcast=True)]
+        cases.append(dict(strided="all", omit_boundary=True))
         cases.extend([dict(strided="none", key_heads=2, value_heads=4),
                       dict(strided="all", key_heads=2, value_heads=6, tokens=17, history=20, bf16=True)])
         if layout == "pcw":

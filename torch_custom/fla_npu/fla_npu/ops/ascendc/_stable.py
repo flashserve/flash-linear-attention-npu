@@ -699,10 +699,14 @@ def npu_recurrent_kda(
 def npu_kda_recoverssm_commit_compact_fused(
     initial_state, conv_state, correction, k, g,
     state_indices, commit_lens, final_state_indices,
-    boundary_state_indices, boundary_recovery_lens, *, conv_state_layout,
+    boundary_state_indices=None, boundary_recovery_lens=None, *, conv_state_layout,
 ):
     """Replay accepted KDA tokens and compact convolution history in place."""
     import torch
+
+    if boundary_state_indices is None and boundary_recovery_lens is None and isinstance(state_indices, torch.Tensor):
+        boundary_state_indices = torch.full_like(state_indices, -1, dtype=torch.int32)
+        boundary_recovery_lens = torch.zeros_like(state_indices, dtype=torch.int32)
 
     groups = (initial_state, conv_state, correction)
     direct = (k, g, state_indices, commit_lens, final_state_indices,

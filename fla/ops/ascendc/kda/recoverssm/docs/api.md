@@ -148,10 +148,12 @@ fla_npu.ops.ascendc.kda_recoverssm_commit_compact_fused(
     correction,
     k, g,
     state_indices, commit_lens,
-    final_state_indices, boundary_state_indices, boundary_recovery_lens,
+    final_state_indices, boundary_state_indices=None, boundary_recovery_lens=None,
     *, conv_state_layout,
 ) -> None
 ```
+
+Python 的两个边界参数成对使用。同时省略或同时传 `None` 时，所有请求只写最终状态和最终卷积历史，等价于边界块号全为 `-1`、边界恢复长度全为 `0`。若只有部分请求需要快照，显式传入两个向量，并对其余请求使用 `(-1, 0)`。
 
 调用前应将当前线程的 NPU 设备设为输入张量所在设备，适配层从该设备取得当前 stream。多卡约定见[设备与 stream](../../../../../../docs/architecture/torch-npu-decoupled-architecture.md)。Python 异步入队并返回 `None`。同一 stream 的后续操作按顺序看到两类状态的更新。跨 stream 消费者须等待融合 Stage 完成事件。
 

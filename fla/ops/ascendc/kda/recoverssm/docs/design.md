@@ -16,11 +16,13 @@ Group Commit 按同一份请求元数据原位提交两类状态。单个 Stage 
 kda_recoverssm_commit_compact_fused(
     initial_state, conv_state, correction, k, g,
     state_indices, commit_lens, final_state_indices,
-    boundary_state_indices, boundary_recovery_lens, *, conv_state_layout,
+    boundary_state_indices=None, boundary_recovery_lens=None, *, conv_state_layout,
 ) -> None
 ```
 
 #### 参数、形状与存储布局
+
+两个边界参数同时省略或同时为 `None` 时，Python 适配层在请求向量所在设备上补齐长度为 B 的 INT32 向量，边界索引为 `-1`、边界恢复长度为 `0`。Kernel 按仅写最终状态和卷积历史的路径执行。
 
 `D` 是层数，`P` 是每层状态块容量，`H=HV` 是每层状态和 correction 的 head 数，`HK` 是打包 K/G 的 head 数，`S` 是每块缓存的 token 容量，`B` 是请求数。状态矩阵采用 V-first，`V` 是行数，`K` 是列数。每组相邻的 `HV/HK` 个 value head 共用一个 key head 及其逐列 gate。要求 `HK>=1` 且 `HV % HK == 0`。当前支持范围为 `D,P,H >= 1`、`B >= 1`、`S >= 0` 和固定 `K=V=128`。不设固定 token 重放长度上限，两个 token 输入槽循环处理所有 token，实际 T 受输入缓存容量、INT32 元数据和地址可表示范围约束。
 
