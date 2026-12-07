@@ -367,8 +367,6 @@ static aclnnStatus CheckShape(ChunkGatedDeltaRuleBwdDhuParams params)
 
 static aclnnStatus CheckDtype(ChunkGatedDeltaRuleBwdDhuParams params)
 {
-    // 与 def.cpp 动态 dtype 组一致）：
-    // q/k/w/dO/dv/h0/dht/dhOut/dh0Out/dv2Out 与 q 同 dtype ∈ {BF16, FP16}；g/gk ∈ {FP32, 与 q 同}
     const ge::DataType inputDtype = params.q->GetDataType();
     if (!(inputDtype == ge::DT_BF16 || inputDtype == ge::DT_FLOAT16)) {
         OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
@@ -423,6 +421,17 @@ static aclnnStatus CheckDtype(ChunkGatedDeltaRuleBwdDhuParams params)
                 ge::TypeUtils::DataTypeToSerialString(inputDtype));
         return ACLNN_ERR_PARAM_INVALID;
     }
+    // The mixed-state signatures in the operator definition require an FP32 gate.
+    const bool hasFp32State =
+        (params.h0Optional != nullptr && params.h0Optional->GetDataType() == DataType::DT_FLOAT) ||
+        (params.dhtOptional != nullptr && params.dhtOptional->GetDataType() == DataType::DT_FLOAT);
+    if (hasFp32State && gateDtype != DataType::DT_FLOAT) {
+        OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
+            OP_NAME, "g/gk", ge::TypeUtils::DataTypeToSerialString(gateDtype),
+            "g/gk must be float32 when h0 or dht is float32");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+
     const bool allowFp32State = inputDtype == DataType::DT_FLOAT16 && !params.stateVFirst &&
         op::GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2201;
     const auto validStateType = [inputDtype, allowFp32State](DataType stateType) {
