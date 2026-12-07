@@ -16,7 +16,7 @@ def gdn():
 
     device = torch.device(device_name)
     if not torch.npu.get_device_name(device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93")):
-        pytest.skip("targets the DAV_2201 FP16 C64 L2Norm route")
+        pytest.skip("targets DAV_2201 FP16 C64")
     example = Path(__file__).resolve().parents[3] / "examples/flash_gated_delta_rule.py"
     parallel = os.environ.get("TRITON_ALL_BLOCKS_PARALLEL")
     entry = runpy.run_path(str(example))["flash_gated_delta_rule"]
@@ -27,20 +27,31 @@ def gdn():
     return entry, device
 
 
-@pytest.mark.parametrize(("bounds", "width", "state_dtype", "return_state", "state_loss"), [
-    ((0, 15, 15, 65), 128, torch.float32, True, True),
-    ((0, 0, 15, 65, 65), 60, torch.float16, True, True),
-    ((0, 15, 15, 15, 81), 128, None, True, True),
-    ((0, 15, 15, 65), 60, torch.float32, False, False),
-    ((0, 0, 65), 128, torch.float32, True, False),
-])
-def test_c64_l2norm_packed_empty_sequences(gdn, bounds, width, state_dtype, return_state, state_loss):
+@pytest.mark.parametrize(
+    ("bounds", "width", "state_dtype", "return_state", "state_loss", "norm", "v_first"),
+    [
+        ((0, 15, 15, 65), 128, torch.float32, True, True, True, False),
+        ((0, 0, 15, 65, 65), 60, torch.float16, True, True, True, False),
+        ((0, 15, 15, 15, 81), 128, None, True, True, True, False),
+        ((0, 15, 15, 65), 60, torch.float32, False, False, True, False),
+        ((0, 0, 65), 128, torch.float32, True, False, True, False),
+        ((0, 15, 15, 80), 128, torch.float32, True, True, False, False),
+        ((0, 0, 15, 80, 80), 60, torch.float16, True, True, False, False),
+        ((0, 15, 15, 80), 128, torch.float32, True, True, True, True),
+        ((0, 0, 15, 80, 80), 60, torch.float16, True, True, True, True),
+        ((0, 15, 15, 80), 128, torch.float32, True, True, False, True),
+        ((0, 0, 15, 80, 80), 60, torch.float16, True, True, False, True),
+    ],
+)
+def test_c64_packed_empty_sequences(gdn, bounds, width, state_dtype, return_state, state_loss, norm, v_first):
     op, device = gdn
     live = [i for i, (start, end) in enumerate(zip(bounds, bounds[1:])) if start < end]
     compact = (0, *(bounds[i + 1] for i in live))
     seqs, tokens = len(bounds) - 1, bounds[-1]
     torch.manual_seed(42)
     qkv = [torch.rand((1, 2, tokens, width), dtype=torch.float16, device=device) for _ in range(3)]
+    if not norm:
+        qkv = [x * 0.15 for x in qkv]
     gate = -torch.rand((1, tokens, 2), device=device)
     beta = torch.rand_like(gate).sigmoid()
     h0 = None
@@ -56,7 +67,7 @@ def test_c64_l2norm_packed_empty_sequences(gdn, bounds, width, state_dtype, retu
         args = tuple(work) + ((state.requires_grad_(),) if state is not None else ())
         o, ht = op(*work, initial_state=state, output_final_state=return_state,
                    cu_seqlens=torch.tensor(offsets, device=device), chunk_size=64,
-                   use_qk_l2norm_in_kernel=True)
+                   use_qk_l2norm_in_kernel=norm, state_v_first=v_first)
         gradients = torch.autograd.grad((o, ht), args, (do, state_grad)) if state_loss else (
             torch.autograd.grad(o, args, do))
         return o, ht, gradients

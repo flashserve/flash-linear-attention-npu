@@ -1321,7 +1321,7 @@ def _canonical_chunk_indices(cu_seqlens, chunk_size):
     return indices
 
 
-def _compact_gdn_packed_l2norm(q, cu_seqlens, chunk_indices, chunk_size):
+def _compact_gdn_packed_fp16(q, cu_seqlens, chunk_indices, chunk_size):
     """Drop empty sequences without moving tokens and return their state mapping."""
     if cu_seqlens is None or q.device.type != "npu" or q.dtype != _modules()[0].float16:
         return cu_seqlens, chunk_indices, None, 0
@@ -1337,11 +1337,11 @@ def _compact_gdn_packed_l2norm(q, cu_seqlens, chunk_indices, chunk_size):
         raise ValueError("GDN packed offsets must start at zero and be nondecreasing.")
     live = [i for i, (a, b) in enumerate(zip(offsets, offsets[1:])) if a < b]
     if not live:
-        raise ValueError("GDN packed L2Norm requires at least one non-empty sequence.")
+        raise ValueError("FP16 C64 GDN packed input requires at least one non-empty sequence.")
     if chunk_indices is not None:
         _, entries = _normalize_chunk_metadata(None, chunk_indices)
         if list(entries) != _canonical_chunk_indices(offsets, chunk_size):
-            raise ValueError("GDN packed L2Norm requires canonical chunk indices with empty sequences.")
+            raise ValueError("FP16 C64 GDN packed input requires canonical chunk indices with empty sequences.")
     compact = [0, *(offsets[i + 1] for i in live)]
     indices = torch.tensor(live, device=q.device, dtype=torch.int64)
     return compact, _canonical_chunk_indices(compact, chunk_size), indices, len(offsets) - 1
@@ -1854,8 +1854,8 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
             "while gate-in-kernel is unsupported.")
     original_state = initial_state
     live, sequence_count = None, 0
-    if chunk_size == 64 and use_qk_l2norm_in_kernel and not state_v_first:
-        cu_seqlens, chunk_indices, live, sequence_count = _compact_gdn_packed_l2norm(
+    if chunk_size == 64:
+        cu_seqlens, chunk_indices, live, sequence_count = _compact_gdn_packed_fp16(
             q, cu_seqlens, chunk_indices, chunk_size)
         if live is not None:
             initial_state = _select_gdn_packed_state(initial_state, live, sequence_count)
@@ -2106,8 +2106,8 @@ def npu_chunk_gated_delta_rule_bwd(
     cu_seqlens, chunk_indices = _normalize_chunk_metadata(cu_seqlens, chunk_indices)
     original_dht = dht
     live, sequence_count = None, 0
-    if chunk_size == 64 and use_qk_l2norm_in_kernel and not state_v_first:
-        cu_seqlens, chunk_indices, live, sequence_count = _compact_gdn_packed_l2norm(
+    if chunk_size == 64:
+        cu_seqlens, chunk_indices, live, sequence_count = _compact_gdn_packed_fp16(
             q, cu_seqlens, chunk_indices, chunk_size)
         if live is not None:
             initial_state = _select_gdn_packed_state(initial_state, live, sequence_count)
