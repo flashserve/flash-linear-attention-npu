@@ -1,6 +1,6 @@
 # experimental 实验算子
 
-用于仓内共同开发、尚未进入正式算子集合的实现。当前只包含从 [PR #446](https://github.com/flashserve/flash-linear-attention-npu/pull/446) 迁入的 `fused_recurrent_rwkv8`。
+用于仓内共同开发、尚未进入正式算子集合的实现。当前包含从 [PR #446](https://github.com/flashserve/flash-linear-attention-npu/pull/446) 迁入的 `fused_recurrent_rwkv8`，以及 [FlashKdaFwdC32](ops/flash_kda_fwd_c32/README.md)（仅A2/A3，支持范围与验证结果见其测试记录）。
 
 - [构建、安装与装载设计](docs/architecture/experimental%20构建适配设计.md)
 - [当前验证记录](validation.md)
@@ -69,7 +69,7 @@ python -m pip install --no-deps /absolute/development-wheels/*.whl
 只改 kernel 也会生成新版本，普通 `pip install <新wheel>` 会安装更新；内容完全相同的包仍可能被 pip 跳过。
 管理器 `--source` 不按相同版本跳过安装；`pip install --force-reinstall` 继续用于强制重装。
 
-算子放在 `experimental/ops/<op>/`，必须有 `CMakeLists.txt`、`op_host/`、`op_kernel/` 和 wheel 所需 adapter。只扫描 `experimental/ops/` 的直接子目录，其他实验目录不参与算子发现；`ops/` 内仍保留原有的名称限制。实验依赖必须闭合在实验树内；多算子发现和依赖规则有临时夹具测试。当前真实算子只有 RWKV8；新增算子需在 `_framework/build.py` 登记 wrapper，补充手动精度用例。
+算子放在 `experimental/ops/<op>/`，必须有 `CMakeLists.txt`、`op_host/`、`op_kernel/` 和 wheel 所需 adapter。只扫描 `experimental/ops/` 的直接子目录，其他实验目录不参与算子发现；`ops/` 内仍保留原有的名称限制。实验依赖必须闭合在实验树内；多算子发现和依赖规则有临时夹具测试。当前算子为 RWKV8 和 A2/A3 FlashKdaFwdC32；新增算子需在 `_framework/build.py` 登记 wrapper，补充手动精度用例。
 
 构建参数的支持范围见[设计 §3.1](docs/architecture/experimental%20构建适配设计.md#31-buildsh-参数兼容边界)。不把已有构建选项全部视为已实测。
 
