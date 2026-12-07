@@ -14,7 +14,7 @@
 | 路径 | 设备 | 选择条件 |
 | --- | --- | --- |
 | 三段式路径 | A2/A3 | BF16、`K=V=128`、`chunkSize=64`、四维输入、layout `BNSD/NTD/BSND/TND`、`Hv` 能被 `Hk` 整除（GVA 规格见[支持范围](#支持范围)）、变长序列无空序列。扩展开关（`useQkL2norm`、gate-in-kernel、beta sigmoid、`allowNegEigval`、`hOut`、`stateVFirst`）由该路径承载；`useExp2=true`、`allowNegEigval=true` 且未提供 `betaEffOutOptional` 均返回参数错误；契约不满足时携带任何开关直接返回参数错误 |
-| 三段式路径 | A5 | BF16、`K=V=128`、`chunkSize=64`、四维输入、`Hv/Hk in [1,16]`；layout 与扩展开关不参与选择，`useExp2=true/false`、`useQkL2norm=true/false` 均支持。其中 `Hv/Hk in [1,4]` 且输出连续时由 key64 sparse 单 kernel 融合路径承载，更宽的头数比或非连续输出保留 prepare/H/O 组合 |
+| 三段式路径 | A5 | BF16、`K=V=128`、`chunkSize=64`、四维输入、`Hv/Hk in [1,16]`；layout 与扩展开关不参与选择，`useExp2=true/false`、`useQkL2norm=true/false` 均支持。其中 `Hv/Hk in [1,4]`、`a_log`/`dt_bias` 均为空且输出连续时由 key64 sparse 单 kernel 融合路径承载；更宽的头数比、非连续输出或非空 `a_log`/`dt_bias` 保留 prepare/H/O 组合 |
 | 原 Phase6 kernel | A2/A3 | 不满足三段式路径契约、未携带任何扩展开关、layout `BNSD/NTD/BSND/TND`；`BSND/TND` 由 kernel 按 token-major 直读 |
 | 原 Phase6 kernel | A5 | 不满足三段式路径形状契约（如 FP16、`V=256`、`chunkSize=128`、`Hv/Hk>16`）、layout `BNSD/NTD`；布尔开关与 aLog/dtBias 落入该回退路径时被忽略且不报错，扩展输出（q_hat/k_hat/两个 rstd/beta_eff/h）非空时仍返回参数错误 |
 

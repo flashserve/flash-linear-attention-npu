@@ -17,10 +17,6 @@ struct ChunkGatedDeltaRuleFwdPrepareArgs {
     const aclTensor *kRstd;
     const aclTensor *betaEff;
     const aclTensor *h;
-    const aclTensor *w;
-    const aclTensor *u;
-    const aclTensor *vNew;
-    const aclTensor *gCumsumBht;
     bool useQkL2norm;
     bool useExp2;
     bool useBetaSigmoid;

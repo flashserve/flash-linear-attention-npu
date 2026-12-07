@@ -1556,7 +1556,7 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
 
         const l0op::ChunkGatedDeltaRuleFwdPrepareArgs prepareArgs{
             qHat, kHat, qRstd, kRstd,
-            betaEffBht, h, nullptr, nullptr, nullptr, gCumsumBht, params.useQkL2norm,
+            betaEffBht, h, params.useQkL2norm,
             params.useExp2, params.betaEffOutOptional != nullptr,
             params.aOutOptional != nullptr, params.hOutOptional != nullptr,
             params.qHatOutOptional != nullptr || params.kHatOutOptional != nullptr ||

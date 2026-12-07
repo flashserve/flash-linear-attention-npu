@@ -10,7 +10,6 @@
 #include "tiling_base/tiling_templates_registry.h"
 #include "securec.h"
 #include <cstddef>
-#include <cstdlib>
 #include <initializer_list>
 #include <limits>
 
@@ -241,10 +240,7 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdSparse(gert::TilingContext *conte
     td.varlen = varlen;
     td.hasALog = 0;
     td.hasDtBias = 0;
-    td.reserved = std::getenv("GDN_SPARSE_DEBUG_APRIME") != nullptr ? 1U
-                  : (std::getenv("GDN_SPARSE_DEBUG_OL") != nullptr ? 2U
-                  : (std::getenv("GDN_SPARSE_DEBUG_OS") != nullptr ? 3U
-                  : (std::getenv("GDN_SPARSE_DEBUG_SCALARS") != nullptr ? 4U : 0U)));
+    td.reserved = 0;
     const double *scale = attrs->GetAttrPointer<double>(2);
     td.scale = scale == nullptr ? 1.0f : static_cast<float>(*scale);
     const auto *initialDesc = context->GetOptionalInputDesc(7);

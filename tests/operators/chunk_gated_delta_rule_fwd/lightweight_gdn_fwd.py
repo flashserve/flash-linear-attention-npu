@@ -29,8 +29,7 @@ if str(TEST_DIR) not in sys.path:
     sys.path.insert(0, str(TEST_DIR))
 from compare_contract import data_compare
 
-OPERATOR_DIR = TEST_DIR.parent
-REPO_ROOT = OPERATOR_DIR.parents[5]
+REPO_ROOT = TEST_DIR.parents[2]
 DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16}
 
 
