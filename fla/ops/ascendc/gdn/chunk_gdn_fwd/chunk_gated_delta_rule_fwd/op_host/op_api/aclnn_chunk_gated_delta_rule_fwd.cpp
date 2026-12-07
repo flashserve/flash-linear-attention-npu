@@ -6,6 +6,7 @@
 #include "graph/utils/type_utils.h"
 #include "aclnn_chunk_gated_delta_rule_fwd.h"
 
+#include "../gdn_dfx_report.h"
 #include "chunk_gated_delta_rule_fwd.h"
 #include "../../../chunk_fwd_h/op_host/op_api/chunk_fwd_h.h"
 #include "../../../chunk_fwd_o/op_host/op_api/chunk_fwd_o.h"
@@ -1474,6 +1475,147 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
     const aclTensor *betaBht = betaUsed == nullptr ? nullptr
                                  : TransposeContiguous(betaUsed, {0, 2, 1}, executorPtr);
     GDN_STAGE_CHECK(gRaw != nullptr && betaBht != nullptr, 169102);
+
+    // Ascend950 fused key64: one self-contained kernel replaces the
+    // Prepare + FwdH + FwdO composition for the chunk64 contract. A2/A3 and
+    // A6 (DAV_2201/DAV_9201) keep the existing composition unchanged.
+    const bool fusedGateDtypes =
+        (params.aLogOptional == nullptr || params.aLogOptional->GetDataType() == DataType::DT_FLOAT) &&
+        (params.dtBiasOptional == nullptr || params.dtBiasOptional->GetDataType() == DataType::DT_FLOAT);
+    // The fused kernel writes `o` directly; keep the composition for strided
+    // public outputs that would need a separate contiguous staging tensor.
+    const bool fusedOutputDirect = IsContiguous(params.oOut) && params.oOut->GetViewOffset() == 0;
+    // Sparse key64 supports Hv/Hk in [1,4]; main's Prepare path covers the
+    // wider [1,16] range, so larger ratios keep the existing composition.
+    const bool fusedHeadRatio = hq > 0 && hv <= hq * 4;
+    if (UsePreparePath(params) && IsAscend950() && fusedGateDtypes && fusedOutputDirect &&
+        fusedHeadRatio && params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64) {
+        const aclTensor *gFused = params.g->GetDataType() == DataType::DT_FLOAT
+                                      ? params.g
+                                      : l0op::Cast(params.g, DataType::DT_FLOAT, executorPtr);
+        const aclTensor *betaFused = params.beta->GetDataType() == DataType::DT_FLOAT
+                                         ? params.beta
+                                         : l0op::Cast(params.beta, DataType::DT_FLOAT, executorPtr);
+        const aclTensor *gRawFused = gFused == nullptr
+                                         ? nullptr
+                                         : TransposeContiguous(gFused, {0, 2, 1}, executorPtr);
+        const aclTensor *betaBhtFused = betaFused == nullptr
+                                            ? nullptr
+                                            : TransposeContiguous(betaFused, {0, 2, 1}, executorPtr);
+        GDN_STAGE_CHECK(gRawFused != nullptr && betaBhtFused != nullptr, 169102);
+
+        const op::Shape qkShape = MakeShape({batch, hq, seqlen, kDim});
+        const op::Shape scalarQkShape = MakeShape({batch, hq, seqlen});
+        const op::Shape scalarHvShape = MakeShape({batch, hv, seqlen});
+        const op::Shape aShape = MakeShape({batch, hv, seqlen, params.chunkSize});
+        const int64_t stateDim0 = params.stateVFirst ? vDim : kDim;
+        const int64_t stateDim1 = params.stateVFirst ? kDim : vDim;
+        const op::Shape hShape = MakeShape({batch, ExpectedChunks(params, seqlen), hv, stateDim0, stateDim1});
+        const op::Shape stateShape = MakeShape({seqNum, hv, stateDim0, stateDim1});
+        const DataType dtype = params.q->GetDataType();
+        const DataType stateDtype = params.initialStateOptional == nullptr
+                                        ? DataType::DT_FLOAT
+                                        : params.initialStateOptional->GetDataType();
+
+        const aclTensor *gCumsumBht = executorPtr->AllocTensor(scalarHvShape, DataType::DT_FLOAT, Format::FORMAT_ND);
+        const aclTensor *a = executorPtr->AllocTensor(aShape, dtype, Format::FORMAT_ND);
+        const aclTensor *qHat = params.useQkL2norm
+                                    ? executorPtr->AllocTensor(qkShape, dtype, Format::FORMAT_ND)
+                                    : nullptr;
+        const aclTensor *kHat = params.useQkL2norm
+                                    ? executorPtr->AllocTensor(qkShape, dtype, Format::FORMAT_ND)
+                                    : nullptr;
+        const aclTensor *qRstd = params.useQkL2norm
+                                     ? executorPtr->AllocTensor(scalarQkShape, DataType::DT_FLOAT, Format::FORMAT_ND)
+                                     : nullptr;
+        const aclTensor *kRstd = params.useQkL2norm
+                                     ? executorPtr->AllocTensor(scalarQkShape, DataType::DT_FLOAT, Format::FORMAT_ND)
+                                     : nullptr;
+        const aclTensor *betaEffBht = params.betaEffOutOptional == nullptr
+                                          ? nullptr
+                                          : executorPtr->AllocTensor(scalarHvShape, DataType::DT_FLOAT,
+                                                                     Format::FORMAT_ND);
+        const aclTensor *h = params.hOutOptional == nullptr
+                                 ? executorPtr->AllocTensor(MakeShape({1}), dtype, Format::FORMAT_ND)
+                                 : executorPtr->AllocTensor(hShape, dtype, Format::FORMAT_ND);
+        const aclTensor *finalState = params.finalStateOutOptional == nullptr
+                                          ? executorPtr->AllocTensor(stateShape, stateDtype, Format::FORMAT_ND)
+                                          : params.finalStateOutOptional;
+        GDN_STAGE_CHECK(gCumsumBht != nullptr && a != nullptr && h != nullptr && finalState != nullptr &&
+                            (!params.useQkL2norm ||
+                             (qHat != nullptr && kHat != nullptr && qRstd != nullptr && kRstd != nullptr)) &&
+                            (params.betaEffOutOptional == nullptr || betaEffBht != nullptr),
+                        169103);
+
+        const aclTensor *qHead = params.q;
+        const aclTensor *kHead = params.k;
+        const aclTensor *vHead = params.v;
+        if (info.isSequenceMajor) {
+            qHead = TransposeContiguous(params.q, {0, 2, 1, 3}, executorPtr);
+            kHead = TransposeContiguous(params.k, {0, 2, 1, 3}, executorPtr);
+            vHead = TransposeContiguous(params.v, {0, 2, 1, 3}, executorPtr);
+        }
+        GDN_STAGE_CHECK(qHead != nullptr && kHead != nullptr && vHead != nullptr, 169108);
+
+        const l0op::ChunkGatedDeltaRuleFwdPrepareArgs prepareArgs{
+            params.aLogOptional, params.dtBiasOptional, qHat, kHat, qRstd, kRstd,
+            betaEffBht, h, nullptr, nullptr, nullptr, gCumsumBht, params.useQkL2norm,
+            params.useExp2, params.betaEffOutOptional != nullptr,
+            params.aOutOptional != nullptr, params.hOutOptional != nullptr,
+            params.qHatOutOptional != nullptr || params.kHatOutOptional != nullptr ||
+                params.qRstdOutOptional != nullptr || params.kRstdOutOptional != nullptr};
+        const auto result = l0op::ChunkGatedDeltaRuleFwd(
+            qHead, kHead, vHead, betaBhtFused, a, gRawFused, nullptr,
+            params.initialStateOptional, params.cuSeqlensOptional, params.chunkIndicesOptional,
+            outputFinalState, params.chunkSize, params.scale,
+            params.gCumsumOutOptional != nullptr,
+            params.oOut, finalState, gCumsumBht, a, 0, 0, 1,
+            params.stateVFirst, params.allowNegEigval, executorPtr, &prepareArgs);
+        GDN_STAGE_CHECK(result[0] != nullptr, 169104);
+
+        if (params.qHatOutOptional != nullptr) {
+            const aclTensor *qHatExport = qHat;
+            if (info.isSequenceMajor) {
+                qHatExport = TransposeContiguous(qHatExport, {0, 2, 1, 3}, executorPtr);
+            }
+            GDN_CHECK_RET(ViewCopyIfPresent(qHatExport, params.qHatOutOptional, executorPtr) == ACLNN_SUCCESS,
+                      ACLNN_ERR_INNER_NULLPTR);
+        }
+        if (params.kHatOutOptional != nullptr) {
+            const aclTensor *kHatExport = kHat;
+            if (info.isSequenceMajor) {
+                kHatExport = TransposeContiguous(kHatExport, {0, 2, 1, 3}, executorPtr);
+            }
+            GDN_CHECK_RET(ViewCopyIfPresent(kHatExport, params.kHatOutOptional, executorPtr) == ACLNN_SUCCESS,
+                      ACLNN_ERR_INNER_NULLPTR);
+        }
+        if (params.qRstdOutOptional != nullptr) {
+            GDN_CHECK_RET(ViewCopyIfPresent(qRstd, params.qRstdOutOptional, executorPtr) == ACLNN_SUCCESS,
+                      ACLNN_ERR_INNER_NULLPTR);
+        }
+        if (params.kRstdOutOptional != nullptr) {
+            GDN_CHECK_RET(ViewCopyIfPresent(kRstd, params.kRstdOutOptional, executorPtr) == ACLNN_SUCCESS,
+                      ACLNN_ERR_INNER_NULLPTR);
+        }
+        GDN_CHECK_RET(ViewCopyIfPresent(a, params.aOutOptional, executorPtr) == ACLNN_SUCCESS,
+                  ACLNN_ERR_INNER_NULLPTR);
+        GDN_CHECK_RET(ViewCopyIfPresent(h, params.hOutOptional, executorPtr) == ACLNN_SUCCESS,
+                  ACLNN_ERR_INNER_NULLPTR);
+        if (params.gCumsumOutOptional != nullptr) {
+            const aclTensor *gCumsumBth = TransposeContiguous(gCumsumBht, {0, 2, 1}, executorPtr);
+            GDN_CHECK_RET(ViewCopyIfPresent(gCumsumBth, params.gCumsumOutOptional, executorPtr) == ACLNN_SUCCESS,
+                      ACLNN_ERR_INNER_NULLPTR);
+        }
+        if (params.betaEffOutOptional != nullptr) {
+            const aclTensor *betaEffBth = TransposeContiguous(betaEffBht, {0, 2, 1}, executorPtr);
+            GDN_CHECK_RET(ViewCopyIfPresent(betaEffBth, params.betaEffOutOptional, executorPtr) == ACLNN_SUCCESS,
+                      ACLNN_ERR_INNER_NULLPTR);
+        }
+
+        *workspaceSize = uniqueExecutor->GetWorkspaceSize();
+        uniqueExecutor.ReleaseTo(executor);
+        return ACLNN_SUCCESS;
+    }
 
     if (UsePreparePath(params)) {
         const op::Shape qkShape = MakeShape({batch, hq, seqlen, kDim});

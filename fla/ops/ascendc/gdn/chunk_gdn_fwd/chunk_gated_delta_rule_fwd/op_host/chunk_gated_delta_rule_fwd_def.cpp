@@ -41,6 +41,13 @@ public:
             .Format(formats).UnknownShapeFormat(formats).AutoContiguous();
         this->Input("chunk_indices").ParamType(OPTIONAL).ValueDepend(OPTIONAL).DataType(indexTypes)
             .Format(formats).UnknownShapeFormat(formats).AutoContiguous();
+        // Sparse key64 does Prepare/H/O inside one kernel, so the optional
+        // gate-in-kernel inputs live on this OpDef as well. Existing callers
+        // pass nullptr; the launcher keeps the slots.
+        this->Input("a_log").ParamType(OPTIONAL).DataType(gateTypes).Format(formats)
+            .UnknownShapeFormat(formats).AutoContiguous();
+        this->Input("dt_bias").ParamType(OPTIONAL).DataType(gateTypes).Format(formats)
+            .UnknownShapeFormat(formats).AutoContiguous();
 
         this->Output("o").ParamType(REQUIRED).DataType(inputTypes).Format(formats)
             .UnknownShapeFormat(formats);
@@ -83,6 +90,12 @@ public:
         this->Attr("is_out_l2norm").AttrType(OPTIONAL).Bool(false);
         this->Attr("output_h").AttrType(OPTIONAL).Bool(false);
         this->Attr("output_beta_eff").AttrType(OPTIONAL).Bool(false);
+        // Sparse key64-private attributes follow main's 12-entry prefix.
+        this->Attr("fused_prepare").AttrType(OPTIONAL).Bool(false);
+        this->Attr("use_qk_l2norm").AttrType(OPTIONAL).Bool(false);
+        this->Attr("use_exp2").AttrType(OPTIONAL).Bool(false);
+        this->Attr("use_beta_sigmoid").AttrType(OPTIONAL).Bool(false);
+        this->Attr("output_a").AttrType(OPTIONAL).Bool(false);
 
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true)

@@ -26,6 +26,7 @@ static constexpr const char *OP_NAME = "ChunkGatedDeltaRuleFwdArch35";
 
 ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35StateOutput(gert::TilingContext *context);
 ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *context);
+ge::graphStatus TilingForChunkGatedDeltaRuleFwdSparse(gert::TilingContext *context);
 
 namespace {
 
@@ -43,6 +44,7 @@ constexpr size_t OUTPUT_G_CUMSUM = 2;
 
 constexpr size_t ATTR_OUTPUT_FINAL_STATE = 0;
 constexpr size_t ATTR_CHUNK_SIZE = 1;
+constexpr size_t ATTR_FUSED_PREPARE = 12;
 
 constexpr int64_t SUPPORTED_K_DIM = 128;
 constexpr int64_t SUPPORTED_V_DIM_128 = 128;
@@ -142,6 +144,11 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35(gert::TilingContext *context
         context->GetAttrs()->GetAttrPointer<int64_t>(ATTR_CHUNK_SIZE);
     if (requestedChunkSize != nullptr && *requestedChunkSize == CHUNK_32) {
         return TilingForChunkGatedDeltaRuleFwdChunk32(context);
+    }
+    const bool *fusedPrepare =
+        context->GetAttrs()->GetAttrPointer<bool>(ATTR_FUSED_PREPARE);
+    if (fusedPrepare != nullptr && *fusedPrepare) {
+        return TilingForChunkGatedDeltaRuleFwdSparse(context);
     }
     const auto *qShape = context->GetOptionalInputShape(INPUT_Q);
     const auto *kShape = context->GetOptionalInputShape(INPUT_K);

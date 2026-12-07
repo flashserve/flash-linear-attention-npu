@@ -4,6 +4,7 @@
  */
 #include "chunk_gated_delta_rule_fwd_arch35_struct.h"
 #include "ho_pipeline_context.h"
+#include "chunk_64_sparse/sparse_pipeline.h"
 #include "chunk_gated_delta_rule_fwd_chunk32/chunk_gated_delta_rule_fwd_32.h"
 #include <type_traits>
 
@@ -473,15 +474,38 @@ __aicore__ inline void RunPhase6(
 } // namespace
 } // namespace GDN
 
+namespace GDN {
+namespace {
+
+__attribute__((always_inline)) __aicore__ inline void RunSparseKey64(
+    const GdnChunk64Sparse::PhaseArgs &args, GM_ADDR tiling)
+{
+    GET_TILING_DATA_WITH_STRUCT(GdnChunk64Sparse::FusedTilingData, fusedTiling, tiling);
+    GdnChunk64Sparse::RunSparsePipeline(args, fusedTiling);
+}
+
+} // namespace
+} // namespace GDN
+
 extern "C" __global__ __aicore__ void chunk_gated_delta_rule_fwd(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR beta, GM_ADDR a_storage, GM_ADDR raw_g,
     GM_ADDR gk, GM_ADDR initial_state, GM_ADDR cu_seqlens, GM_ADDR chunk_indices,
+    GM_ADDR a_log, GM_ADDR dt_bias,
     GM_ADDR o, GM_ADDR final_state, GM_ADDR g_cumsum_bth, GM_ADDR A,
     GM_ADDR q_hat, GM_ADDR k_hat, GM_ADDR q_rstd, GM_ADDR k_rstd, GM_ADDR h, GM_ADDR beta_eff,
     GM_ADDR workspace, GM_ADDR tiling)
 {
     REGISTER_TILING_DEFAULT(GDN::Arch35ChunkGatedDeltaRuleFwdTrailer);
-    if (TILING_KEY_IS(32)) {
+    if (TILING_KEY_IS(64)) {
+        KERNEL_TASK_TYPE(64, KERNEL_TYPE_MIX_AIC_1_2);
+        const GdnChunk64Sparse::PhaseArgs args{
+            q, k, v, raw_g, beta, a_log, dt_bias, cu_seqlens, chunk_indices,
+            g_cumsum_bth, nullptr, nullptr, A, q_hat, k_hat, q_rstd, k_rstd, beta_eff,
+            h, nullptr, o, initial_state, final_state, workspace};
+        // One producer and one consumer group per chain, paired on adjacent
+        // cores (2g, 2g+1) for L2 locality.
+        GDN::RunSparseKey64(args, tiling);
+    } else if (TILING_KEY_IS(32)) {
         KERNEL_TASK_TYPE(32, KERNEL_TYPE_MIX_AIC_1_2);
         GET_TILING_DATA_WITH_STRUCT(
             ChunkGatedDeltaRuleFwd32TilingData, chunk32Tiling, tiling);
