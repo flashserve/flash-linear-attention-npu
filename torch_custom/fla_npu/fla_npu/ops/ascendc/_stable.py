@@ -1862,17 +1862,22 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
     logical_dim = int(k.shape[-1]) if getattr(k, "ndim", 0) == 4 else 0
     native_fp32 = logical_dim in (32, 60, 64, 100) and q.dtype == _modules()[0].float32
     aligned_dim = {60: 64, 100: 128}.get(logical_dim)
-    uses_prepare_feature = use_qk_l2norm_in_kernel or use_beta_sigmoid_in_kernel or use_gate_in_kernel
+    uses_prepare_feature = (use_qk_l2norm_in_kernel or use_beta_sigmoid_in_kernel
+                            or use_gate_in_kernel or return_intermediate_states)
     if (uses_prepare_feature or native_fp32) and logical_dim in (32, 60, 64, 100):
         # DAV_2201 Prepare consumes 128 feature columns; padding adds zero feature tails.
         aligned_dim = 128
+    if chunk_size == 64 and cu_seqlens is not None:
+        cu_seqlens, chunk_indices = _normalize_chunk_metadata(cu_seqlens, chunk_indices)
+        if chunk_indices is None:
+            chunk_indices = _canonical_chunk_indices(cu_seqlens, chunk_size)
     original_q, original_k = q, k
     transpose_state = False
     if (
         (aligned_dim is not None or (state_v_first and logical_dim in (32, 64, 128)))
         and chunk_size == 64 and q.shape == k.shape
         and v.ndim == 4 and v.shape[-1] == logical_dim and q.device.type == "npu"
-        and not (use_exp2 or return_intermediate_states)
+        and not use_exp2
         and (initial_state is None or initial_state.shape[-2:] == (logical_dim, logical_dim))
     ):
         torch = _modules()[0]
@@ -1883,7 +1888,6 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
                 q.dtype == torch.float16 or (q.dtype == torch.bfloat16 and logical_dim != 128)
             )
             if transpose_state and cu_seqlens is not None:
-                cu_seqlens, chunk_indices = _normalize_chunk_metadata(cu_seqlens, chunk_indices)
                 cu_seqlens = tuple(cu_seqlens)
                 if any(start == end for start, end in zip(cu_seqlens, cu_seqlens[1:])):
                     raise RuntimeError("V-first C64 forward requires non-empty packed sequences.")
@@ -1919,6 +1923,8 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
         o = o[..., :logical_dim].contiguous()
         if ht is not None:
             ht = ht[..., :logical_dim, :logical_dim]
+        if h is not None:
+            h = h[..., :logical_dim, :logical_dim]
         if q_hat is not None:
             q_hat = q_hat[..., :logical_dim].contiguous() if use_qk_l2norm_in_kernel else original_q
         if k_hat is not None:
@@ -1928,6 +1934,10 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
             ht = ht.transpose(-1, -2)
         ht = ht.contiguous()
     ht = _restore_gdn_packed_state(ht, original_state, live, sequence_count)
+    if h is not None:
+        if transpose_state:
+            h = h.transpose(-1, -2)
+        h = h.contiguous()
     return o, ht, g_cumsum, a, beta_eff, h, q_hat, k_hat, q_rstd, k_rstd
 
 
