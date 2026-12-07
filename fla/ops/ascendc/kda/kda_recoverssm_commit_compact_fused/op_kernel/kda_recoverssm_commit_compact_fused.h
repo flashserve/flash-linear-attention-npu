@@ -3,6 +3,7 @@
 #include <type_traits>
 
 #include "kernel_operator.h"
+#include "kda_recoverssm_bf16.h"
 #include "kda_recoverssm_commit_compact_fused_tiling.h"
 
 namespace KdaRecoverssm
@@ -96,7 +97,7 @@ public:
             const bool stagedConv = data_.convLayout == 0 && boundary < 0 &&
                                     slotBytes * ChannelsPerAiv() <= ConvUbBytes &&
                                     convTokenStrides_.GetValue(layer * data_.tablePitch[6]) == 1;
-            if (Mode == 0 && tokens <= data_.tokensPerSlot) {
+            if (tokens <= data_.tokensPerSlot) {
                 ReplayShortHeads(layer, current, rowStart, stagedConv);
             } else {
                 for (uint64_t head = 0; head < data_.heads; ++head) {
@@ -283,15 +284,7 @@ private:
     {
         Sync<HardEvent::MTE2_V>();
         if constexpr (std::is_same_v<State, bfloat16_t>) {
-            const uint32_t elements = data_.rowsPerAiv * KeyDim;
-            auto packed = destination.template ReinterpretCast<State>();
-
-            for (uint32_t end = elements; end > 0;) {
-                const uint32_t count = end < 256U ? end : 256U;
-                end -= count;
-                Cast(destination[end], packed[end], RoundMode::CAST_NONE, count);
-                PipeBarrier<PIPE_V>();
-            }
+            ExpandBf16(destination, data_.rowsPerAiv * KeyDim, scratch_.Get<bfloat16_t>());
         }
     }
 
@@ -312,17 +305,12 @@ private:
         } else {
             GlobalTensor<State> destination;
             destination.SetGlobalBuffer(reinterpret_cast<__gm__ State *>(address));
-            auto staging = scratch_.Get<uint8_t>().template ReinterpretCast<State>();
-            for (uint32_t offset = 0; offset < elements; offset += StateCastRows * KeyDim) {
-                const uint32_t remaining = elements - offset;
-                const uint32_t count = remaining < StateCastRows * KeyDim ? remaining : StateCastRows * KeyDim;
-                Cast(staging, source[offset], RoundMode::CAST_RINT, count);
-                PipeBarrier<PIPE_V>();
-                Sync<HardEvent::V_MTE3>();
-                TransferState<false>(destination[(offset / KeyDim) * stateLayout_.row], staging, count / KeyDim,
-                                     stateLayout_);
-                Sync<HardEvent::MTE3_S>();
-            }
+            // Pack the snapshot separately so live stays FP32 for the next token.
+            auto packed = boundary_.Get<State>();
+            Cast(packed, source, RoundMode::CAST_RINT, elements);
+            Sync<HardEvent::V_MTE3>();
+            TransferState<false>(destination, packed, data_.rowsPerAiv, stateLayout_);
+            Sync<HardEvent::MTE3_V>();
         }
     }
 
@@ -356,14 +344,7 @@ private:
     template <typename T> __aicore__ inline void DecodeFloat(LocalTensor<float> values, uint32_t count)
     {
         if constexpr (std::is_same_v<T, bfloat16_t>) {
-
-            auto packed = values.template ReinterpretCast<bfloat16_t>();
-            for (uint32_t end = count; end > 0;) {
-                const uint32_t part = end < 32U ? end : 32U;
-                end -= part;
-                Cast(values[end], packed[end], RoundMode::CAST_NONE, part);
-                PipeBarrier<PIPE_V>();
-            }
+            ExpandBf16(values, count, scratch_.Get<bfloat16_t>());
         }
     }
 
@@ -387,20 +368,20 @@ private:
             return;
         }
         const uint64_t keyHead = KeyHead(head);
-        GlobalTensor<float> keys, gates, corrections;
-        keys.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(reinterpret_cast<uint64_t>(k_.GetPhyAddr())) +
-                             CacheOffset(data_.keyPitch, item.source, keyHead, 0));
-        gates.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(reinterpret_cast<uint64_t>(g_.GetPhyAddr())) +
-                              CacheOffset(data_.gatePitch, item.source, keyHead, 0));
-        corrections.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(correctionBlockBase_) +
-                                    head * data_.correctionHeadStride + rowStart * data_.correctionVStride);
+        GlobalTensor<Correction> corrections;
+        corrections.SetGlobalBuffer(reinterpret_cast<__gm__ Correction *>(correctionBlockBase_) +
+            head * data_.correctionHeadStride + rowStart * data_.correctionVStride);
         const auto count = static_cast<uint16_t>(item.tokens);
-        const DataCopyParams kgCopy{count, KeyDim / FloatsPerCopyBlock, KeyDim / FloatsPerCopyBlock, 0};
-        const DataCopyParams corrCopy{count, RowsPerHeadTile / FloatsPerCopyBlock,
-                                      (ValueDim - RowsPerHeadTile) / FloatsPerCopyBlock, 0};
-        DataCopy(slot == 0 ? k0_.Get<float>() : k1_.Get<float>(), keys, kgCopy);
-        DataCopy(slot == 0 ? g0_.Get<float>() : g1_.Get<float>(), gates, kgCopy);
-        DataCopy(slot == 0 ? c0_.Get<float>() : c1_.Get<float>(), corrections, corrCopy);
+        constexpr uint16_t kgBlocks = KeyDim * sizeof(Kg) / CopyBlockBytes;
+        constexpr uint16_t corrBlocks = RowsPerHeadTile * sizeof(Correction) / CopyBlockBytes;
+        constexpr uint16_t corrGap = (ValueDim - RowsPerHeadTile) * sizeof(Correction) / CopyBlockBytes;
+        const DataCopyParams kgCopy{count, kgBlocks, kgBlocks, 0};
+        const DataCopyParams corrCopy{count, corrBlocks, corrGap, 0};
+        DataCopy(slot == 0 ? k0_.Get<Kg>() : k1_.Get<Kg>(),
+                 k_[CacheOffset(data_.keyPitch, item.source, keyHead, 0)], kgCopy);
+        DataCopy(slot == 0 ? g0_.Get<Kg>() : g1_.Get<Kg>(),
+                 g_[CacheOffset(data_.gatePitch, item.source, keyHead, 0)], kgCopy);
+        DataCopy(slot == 0 ? c0_.Get<Correction>() : c1_.Get<Correction>(), corrections, corrCopy);
     }
 
     __aicore__ inline void ReplayShortHeads(uint64_t layer, const Request &item, uint32_t rowStart, bool stagedConv)
@@ -421,13 +402,17 @@ private:
                 }
                 LoadShortHead(item, head + 1, rowStart, slot ^ 1U);
             }
+            if constexpr (std::is_same_v<State, bfloat16_t>) {
+                ExpandBf16(live, RowsPerHeadTile * KeyDim, scratch_.Get<bfloat16_t>());
+            }
+            DecodeBatch(slot, item.tokens);
             if (stagedConv && head == 0) {
                 StageConvWindow<true>(layer, item.source, item.tokens - 1, rowStart);
             }
             for (uint32_t t = 0; t < static_cast<uint32_t>(item.tokens); ++t) {
                 ReplayToken(live, key[t * KeyDim], gate[t * KeyDim], correction[t * RowsPerHeadTile]);
                 if (item.boundary >= 0 && t + 1 == static_cast<uint32_t>(item.boundaryStep)) {
-                    if (item.boundaryStep == item.tokens) {
+                    if (std::is_same_v<State, bfloat16_t> || item.boundaryStep == item.tokens) {
                         StoreState<false>(item.boundary, head, rowStart, live);
                     } else {
                         auto snapshot = boundary_.Get<float>();
@@ -482,14 +467,7 @@ private:
             for (uint32_t token = 0; token < count; ++token) {
                 ReplayToken(live, key[token * KeyDim], gate[token * KeyDim], correction[token * data_.rowsPerAiv]);
                 if (boundary >= 0 && start + token + 1 == static_cast<uint32_t>(boundaryStep)) {
-                    if constexpr (std::is_same_v<State, float>) {
-                        // StoreState waits for MTE3 before the next token updates live.
-                        StoreState(boundary, head, rowStart, live);
-                    } else {
-                        DataCopy(boundary_.Get<float>(), live, data_.rowsPerAiv * KeyDim);
-                        PipeBarrier<PIPE_V>();
-                        StoreState(boundary, head, rowStart, boundary_.Get<float>());
-                    }
+                    StoreState(boundary, head, rowStart, live);
                 }
             }
             Sync<HardEvent::V_MTE2>();

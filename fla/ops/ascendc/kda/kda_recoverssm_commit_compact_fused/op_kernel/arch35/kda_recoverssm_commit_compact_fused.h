@@ -3,11 +3,50 @@
 #include <type_traits>
 
 #include "kernel_operator.h"
+#include "../kda_recoverssm_bf16.h"
 #include "../kda_recoverssm_commit_compact_fused_tiling.h"
-#include "kda_recoverssm_replay.h"
 
 namespace KdaRecoverssm
 {
+template <bool FusedUpdate>
+__simd_vf__ inline void ReplayToken(__ubuf__ float *state, __ubuf__ float *key, __ubuf__ float *gate,
+                                    __ubuf__ float *correction)
+{
+    using namespace AscendC::MicroAPI;
+    constexpr uint16_t lanes = 64;
+    static_assert(KeyDim == 2 * lanes);
+    MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+    RegTensor<float> k0, k1, decay0, decay1;
+    LoadAlign(k0, key);
+    LoadAlign(k1, key + lanes);
+    LoadAlign(decay0, gate);
+    LoadAlign(decay1, gate + lanes);
+    Exp(decay0, decay0, mask);
+    Exp(decay1, decay1, mask);
+
+#pragma unroll 1
+    for (uint16_t row = 0; row < A5Rows; ++row) {
+        auto rowPtr = state + row * KeyDim;
+        RegTensor<float> value0, value1, factor, update0, update1;
+        LoadAlign(value0, rowPtr);
+        LoadAlign(value1, rowPtr + lanes);
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(factor, correction + row);
+        Mul(value0, value0, decay0, mask);
+        Mul(value1, value1, decay1, mask);
+        if constexpr (FusedUpdate) {
+            MulAddDst(value0, factor, k0, mask);
+            MulAddDst(value1, factor, k1, mask);
+        } else {
+            Mul(update0, factor, k0, mask);
+            Mul(update1, factor, k1, mask);
+            Add(value0, value0, update0, mask);
+            Add(value1, value1, update1, mask);
+        }
+        StoreAlign(rowPtr, value0, mask);
+        StoreAlign(rowPtr + lanes, value1, mask);
+    }
+}
+
 using namespace AscendC;
 
 template <uint32_t Mode> class CommitKernel
@@ -18,6 +57,7 @@ template <uint32_t Mode> class CommitKernel
     using Kg = std::conditional_t<(Mode & KgBf16Mask) != 0, bfloat16_t, float>;
     using Conv = std::conditional_t<(Mode & ConvBf16Mask) != 0, bfloat16_t, float>;
 
+
 public:
     __aicore__ inline void Init(const CommitTiling &tiling, GM_ADDR initialState, GM_ADDR correctionBases,
                                 GM_ADDR correctionBlockStrides, GM_ADDR convBases, GM_ADDR convBlockStrides,
@@ -26,10 +66,8 @@ public:
                                 GM_ADDR boundaryLens)
     {
         data_ = tiling;
-        if constexpr (Mode == 0) {
-            streamStates_ =
-                data_.cacheTokens <= A5TokenTile && data_.layers >= data_.groups && data_.workCount > data_.groups;
-        }
+        streamStates_ =
+            data_.cacheTokens <= A5TokenTile && data_.layers >= data_.groups && data_.workCount > data_.groups;
         initialStateBases_.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(initialState));
         correctionBases_.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(correctionBases));
         correctionBlockStrides_.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(correctionBlockStrides));
@@ -57,10 +95,6 @@ public:
         pipe_.InitBuffer(scratch_, ScratchBytes);
         pipe_.InitBuffer(conv_, ConvUbBytes);
         pipe_.InitBuffer(strideTile_, StrideTileBytes);
-        if constexpr (std::is_same_v<State, float>) {
-            A5Decay::InitTable(scratch_.Get<int32_t>()[A5Decay::TableOffset]);
-            Sync<HardEvent::S_V>();
-        }
     }
 
     __aicore__ inline void Process()
@@ -98,7 +132,7 @@ public:
             const bool stagedConv = data_.convLayout == 0 && boundary < 0 &&
                                     slotBytes * ChannelsPerAiv() <= ConvUbBytes &&
                                     convTokenStrides_.GetValue(layer * data_.tablePitch[6]) == 1;
-            if (Mode == 0 && tokens <= data_.tokensPerSlot) {
+            if (tokens <= data_.tokensPerSlot) {
                 ReplayShortHeads(layer, current, rowStart, stagedConv, work, stateSlot, primed);
             } else {
                 for (uint64_t head = 0; head < data_.heads; ++head) {
@@ -261,10 +295,8 @@ private:
     {
         GlobalTensor<State> source;
         source.SetGlobalBuffer(reinterpret_cast<__gm__ State *>(address));
-        if constexpr (Mode == 0) {
-            if (streamStates_) {
-                source.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
-            }
+        if (streamStates_) {
+            source.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         }
         TransferState<true>(source, destination.template ReinterpretCast<State>(), data_.rowsPerAiv, layout);
     }
@@ -291,13 +323,11 @@ private:
         for (uint64_t next = first; next < data_.workCount; next += data_.groups) {
             const uint64_t layer = next / data_.requests;
             uint64_t request = next % data_.requests;
-            if constexpr (Mode == 0) {
-                if (streamStates_) {
-                    // Rotate the requests in each layer so grid-stride workers share long replays.
-                    const uint64_t shift = layer % data_.requests;
-                    const uint64_t wrap = data_.requests - shift;
-                    request = request < wrap ? request + shift : request - wrap;
-                }
+            if (streamStates_) {
+                // Rotate the requests in each layer so grid-stride workers share long replays.
+                const uint64_t shift = layer % data_.requests;
+                const uint64_t wrap = data_.requests - shift;
+                request = request < wrap ? request + shift : request - wrap;
             }
             if (ReadRequest(request, nextRequest_)) {
                 nextLayout_ = ReadStateLayout(layer);
@@ -320,16 +350,7 @@ private:
     {
         Sync<HardEvent::MTE2_V>();
         if constexpr (std::is_same_v<State, bfloat16_t>) {
-            const uint32_t elements = data_.rowsPerAiv * KeyDim;
-            auto packed = destination.template ReinterpretCast<State>();
-            ExpandBf16A5(destination, elements);
-            return;
-            for (uint32_t end = elements; end > 0;) {
-                const uint32_t count = end < 256U ? end : 256U;
-                end -= count;
-                Cast(destination[end], packed[end], RoundMode::CAST_NONE, count);
-                PipeBarrier<PIPE_V>();
-            }
+            ExpandBf16(destination, data_.rowsPerAiv * KeyDim, scratch_.Get<bfloat16_t>());
         }
     }
 
@@ -341,10 +362,8 @@ private:
         if constexpr (std::is_same_v<State, float>) {
             GlobalTensor<float> destination;
             destination.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(address));
-            if constexpr (Mode == 0) {
-                if (streamStates_) {
-                    destination.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
-                }
+            if (streamStates_) {
+                destination.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
             }
             Sync<HardEvent::V_MTE3>();
             TransferState<false>(destination, source, data_.rowsPerAiv, stateLayout_);
@@ -354,17 +373,15 @@ private:
         } else {
             GlobalTensor<State> destination;
             destination.SetGlobalBuffer(reinterpret_cast<__gm__ State *>(address));
-            auto staging = scratch_.Get<uint8_t>().template ReinterpretCast<State>();
-            for (uint32_t offset = 0; offset < elements; offset += StateCastRows * KeyDim) {
-                const uint32_t remaining = elements - offset;
-                const uint32_t count = remaining < StateCastRows * KeyDim ? remaining : StateCastRows * KeyDim;
-                Cast(staging, source[offset], RoundMode::CAST_RINT, count);
-                PipeBarrier<PIPE_V>();
-                Sync<HardEvent::V_MTE3>();
-                TransferState<false>(destination[(offset / KeyDim) * stateLayout_.row], staging, count / KeyDim,
-                                     stateLayout_);
-                Sync<HardEvent::MTE3_S>();
+            if (streamStates_) {
+                destination.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
             }
+            // Pack the snapshot separately so live stays FP32 for the next token.
+            auto packed = boundary_.Get<State>();
+            Cast(packed, source, RoundMode::CAST_RINT, elements);
+            Sync<HardEvent::V_MTE3>();
+            TransferState<false>(destination, packed, data_.rowsPerAiv, stateLayout_);
+            Sync<HardEvent::MTE3_V>();
         }
     }
 
@@ -395,35 +412,10 @@ private:
         }
     }
 
-    __aicore__ inline void ExpandBf16A5(LocalTensor<float> destination, uint32_t count)
-    {
-        auto packed = destination.template ReinterpretCast<bfloat16_t>();
-        // Expand high addresses first. Each Cast reads and writes disjoint ranges.
-        while (count > 64) {
-            const uint32_t first = ((count + 63) / 64) * 32;
-            Cast(destination[first], packed[first], RoundMode::CAST_NONE, count - first);
-            PipeBarrier<PIPE_V>();
-            count = first;
-        }
-        auto low = scratch_.Get<bfloat16_t>();
-        DataCopy(low, packed, count);
-        PipeBarrier<PIPE_V>();
-        Cast(destination, low, RoundMode::CAST_NONE, count);
-        PipeBarrier<PIPE_V>();
-    }
-
     template <typename T> __aicore__ inline void DecodeFloat(LocalTensor<float> values, uint32_t count)
     {
         if constexpr (std::is_same_v<T, bfloat16_t>) {
-            ExpandBf16A5(values, count);
-            return;
-            auto packed = values.template ReinterpretCast<bfloat16_t>();
-            for (uint32_t end = count; end > 0;) {
-                const uint32_t part = end < 32U ? end : 32U;
-                end -= part;
-                Cast(values[end], packed[end], RoundMode::CAST_NONE, part);
-                PipeBarrier<PIPE_V>();
-            }
+            ExpandBf16(values, count, scratch_.Get<bfloat16_t>());
         }
     }
 
@@ -450,20 +442,20 @@ private:
             return;
         }
         const uint64_t keyHead = KeyHead(head);
-        GlobalTensor<float> keys, gates, corrections;
-        keys.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(reinterpret_cast<uint64_t>(k_.GetPhyAddr())) +
-                             CacheOffset(data_.keyPitch, item.source, keyHead, 0));
-        gates.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(reinterpret_cast<uint64_t>(g_.GetPhyAddr())) +
-                              CacheOffset(data_.gatePitch, item.source, keyHead, 0));
-        corrections.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(correctionBlockBase_) +
-                                    head * data_.correctionHeadStride + rowStart * data_.correctionVStride);
+        GlobalTensor<Correction> corrections;
+        corrections.SetGlobalBuffer(reinterpret_cast<__gm__ Correction *>(correctionBlockBase_) +
+            head * data_.correctionHeadStride + rowStart * data_.correctionVStride);
         const auto count = static_cast<uint16_t>(item.tokens);
-        const DataCopyParams kgCopy{count, KeyDim / FloatsPerCopyBlock, KeyDim / FloatsPerCopyBlock, 0};
-        const DataCopyParams corrCopy{count, RowsPerHeadTile / FloatsPerCopyBlock,
-                                      (ValueDim - RowsPerHeadTile) / FloatsPerCopyBlock, 0};
-        DataCopy(slot == 0 ? k0_.Get<float>() : k1_.Get<float>(), keys, kgCopy);
-        DataCopy(slot == 0 ? g0_.Get<float>() : g1_.Get<float>(), gates, kgCopy);
-        DataCopy(slot == 0 ? c0_.Get<float>() : c1_.Get<float>(), corrections, corrCopy);
+        constexpr uint16_t kgBlocks = KeyDim * sizeof(Kg) / CopyBlockBytes;
+        constexpr uint16_t corrBlocks = RowsPerHeadTile * sizeof(Correction) / CopyBlockBytes;
+        constexpr uint16_t corrGap = (ValueDim - RowsPerHeadTile) * sizeof(Correction) / CopyBlockBytes;
+        const DataCopyParams kgCopy{count, kgBlocks, kgBlocks, 0};
+        const DataCopyParams corrCopy{count, corrBlocks, corrGap, 0};
+        DataCopy(slot == 0 ? k0_.Get<Kg>() : k1_.Get<Kg>(),
+                 k_[CacheOffset(data_.keyPitch, item.source, keyHead, 0)], kgCopy);
+        DataCopy(slot == 0 ? g0_.Get<Kg>() : g1_.Get<Kg>(),
+                 g_[CacheOffset(data_.gatePitch, item.source, keyHead, 0)], kgCopy);
+        DataCopy(slot == 0 ? c0_.Get<Correction>() : c1_.Get<Correction>(), corrections, corrCopy);
     }
 
     __aicore__ inline void ReplayShortHeads(uint64_t layer, const Request &item, uint32_t rowStart, bool stagedConv,
@@ -493,13 +485,17 @@ private:
                 stateSlot = slot != 0;
                 PrefetchNextState(work, stateSlot);
             }
+            if constexpr (std::is_same_v<State, bfloat16_t>) {
+                ExpandBf16(live, RowsPerHeadTile * KeyDim, scratch_.Get<bfloat16_t>());
+            }
+            DecodeBatch(slot, item.tokens);
             if (stagedConv && head == 0) {
                 StageConvWindow<true>(layer, item.source, item.tokens - 1, rowStart);
             }
             for (uint32_t t = 0; t < static_cast<uint32_t>(item.tokens); ++t) {
                 ReplayToken(live, key[t * KeyDim], gate[t * KeyDim], correction[t * RowsPerHeadTile]);
                 if (item.boundary >= 0 && t + 1 == static_cast<uint32_t>(item.boundaryStep)) {
-                    if (item.boundaryStep == item.tokens) {
+                    if (std::is_same_v<State, bfloat16_t> || item.boundaryStep == item.tokens) {
                         StoreState<false>(item.boundary, head, rowStart, live);
                     } else {
                         auto snapshot = boundary_.Get<float>();
@@ -556,9 +552,7 @@ private:
             for (uint32_t token = 0; token < count; ++token) {
                 ReplayToken(live, key[token * KeyDim], gate[token * KeyDim], correction[token * data_.rowsPerAiv]);
                 if (boundary >= 0 && start + token + 1 == static_cast<uint32_t>(boundaryStep)) {
-                    DataCopy(boundary_.Get<float>(), live, data_.rowsPerAiv * KeyDim);
-                    PipeBarrier<PIPE_V>();
-                    StoreState(boundary, head, rowStart, boundary_.Get<float>());
+                    StoreState(boundary, head, rowStart, live);
                 }
             }
             Sync<HardEvent::V_MTE2>();
@@ -572,11 +566,11 @@ private:
     __aicore__ inline void ReplayToken(LocalTensor<float> live, LocalTensor<float> key, LocalTensor<float> gate,
                                        LocalTensor<float> correction)
     {
-        ReplayTokenA5<std::is_same_v<State, float>>(
+        constexpr bool fp32State = std::is_same_v<State, float>;
+        KdaRecoverssm::ReplayToken<fp32State>(
             reinterpret_cast<__ubuf__ float *>(live.GetPhyAddr()), reinterpret_cast<__ubuf__ float *>(key.GetPhyAddr()),
             reinterpret_cast<__ubuf__ float *>(gate.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float *>(correction.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ int32_t *>(scratch_.Get<int32_t>()[A5Decay::TableOffset].GetPhyAddr()));
+            reinterpret_cast<__ubuf__ float *>(correction.GetPhyAddr()));
         PipeBarrier<PIPE_V>();
     }
 

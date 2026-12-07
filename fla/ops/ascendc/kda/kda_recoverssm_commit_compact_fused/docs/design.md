@@ -110,7 +110,7 @@ blockDim = min(availableAiv, Nwork)
 work = aivId + iteration*blockDim, work < Nwork
 d = work/B
 b = work % B
-if all_fp32 and S <= 8 and D >= blockDim and Nwork > blockDim:
+if (all_fp32 or all_bf16) and S <= 8 and D >= blockDim and Nwork > blockDim:
     b = (b + d) % B
 v in [0,128), k in [0,K)
 ```
@@ -118,7 +118,7 @@ v in [0,128), k in [0,K)
 这段伪代码把层和请求组成融合任务。总任务数 `Nwork=D*B`，任务编号 `work` 从 0 到 `Nwork-1`。A2/A3 在层数不小于 group 数时，把同一请求的连续层分派给不同 group，避免短请求和长请求长期固定在不同核上。其余情况下按请求号先递增；每个任务处理该层的全部 `H` 个 head。卷积历史整理使用相同的 `(d,b)`，可与这些 head 的 KDA 重放并行执行。
 
 - **A2/A3**：两个相邻的 block 组成一个 group，`aivId/2` 得到 group 编号，`aivId%2` 得到组内 AIV 编号。组内 AIV 0 负责状态行 `[0,64)`，AIV 1 负责 `[64,128)`。每个 AIV 以 `groups` 为步长处理后续任务，所以 AIV 数量少于任务数时仍能覆盖全部任务。
-- **A5**：一个 block 对应一个 AIV。AIV 以 `blockDim` 为步长处理任务，负责完整的状态行 `[0,128)`。上述多层 FP32 短请求路径按层循环平移请求编号，分散各 AIV 长期处理同一组接受长度的情况。每层仍遍历全部请求一次；初态预取和卷积整理都使用平移后的请求元数据。在这条路径上，初态读和最终、边界状态写设置 `CACHE_MODE_DISABLE`，用于流式访问状态池。
+- **A5**：一个 block 对应一个 AIV。AIV 以 `blockDim` 为步长处理任务，负责完整的状态行 `[0,128)`。上述多层短请求路径按层循环平移请求编号，分散各 AIV 长期处理同一组接受长度的情况。每层仍遍历全部请求一次；初态预取和卷积整理都使用平移后的请求元数据。在这条路径上，初态读和最终、边界状态写设置 `CACHE_MODE_DISABLE`，用于流式访问状态池。
 - `blockDim` 是启动的逻辑 block 数。A2/A3 每个 group 启动 2 个 block，因此 `blockDim=2*groups`；A5 每个任务最多启动一个 block。
 - `k` 是 K 维列下标，范围为 `[0,K)`。它与行下标 `v` 一起定位当前状态矩阵中的元素。
 
@@ -136,11 +136,13 @@ work 和地址用 64 位计算，除法向下取整。请求数组始终存在�
 #### Stage 0 KDA 重放与卷积整理
 每个 AIV 有两个 live initial_state 槽，A2/A3 每槽容纳本核负责的 64×128 FP32 行片，A5 每槽容纳完整 128×128 状态。跨请求的源与写目标互斥由接口契约保证。A5 在当前工作项最后一个 head 的首批 token 就绪后，将下一有效工作项 head 0 的初态预取到另一个 live 槽。查找时先读取接受长度，空请求直接跳过。AIV 同时保留下一项的编号、五个请求字段和状态层基址。进入下一项后，首个 head 直接使用预取槽，等待 MTE2 完成，再按状态 dtype 解码。
 
-k、g 和 correction 使用双缓冲 token 输入槽。A2/A3 每槽容纳 16 个 token；A5 每槽容纳 8 个 token。每个 token 计算 `decay=exp(g)`，逐行广播 `correction[t,v]`，更新负责的 V 行及完整 128 列。按输入槽容量分批加载并递推，循环复用输入槽，不限制总 token 数。A2/A3 对单个 token 使用 Brcb 将 64 个 correction 行系数各自广播到一个 32 B 块。两组 64 列的向量指令沿 64 行重复，先用 Mul 就地计算衰减后的状态，再用 MulAddDst 将校正系数与 key 的乘积累加到 live 状态。到达第 L 步时写回边界快照；A2/A3 的通用重放路径对 FP32 状态直接从 live 槽写出并等待 MTE3 完成，短请求路径见下文，其余路径先复制到 boundary_state 槽；第 T 步完成后写最终状态。L=T 时两个目标接收同一状态。
+k、g 和 correction 使用双缓冲 token 输入槽。A2/A3 每槽容纳 16 个 token；A5 每槽容纳 8 个 token。每个 token 计算 `decay=exp(g)`，逐行广播 `correction[t,v]`，更新负责的 V 行及完整 128 列。按输入槽容量分批加载并递推，循环复用输入槽，不限制总 token 数。A2/A3 对单个 token 使用 Brcb 将 64 个 correction 行系数各自广播到一个 32 B 块。两组 64 列的向量指令沿 64 行重复，先用 Mul 就地计算衰减后的状态，再用 MulAddDst 将校正系数与 key 的乘积累加到 live 状态。到达第 L 步时写回边界快照；通用重放路径直接从 live 写出 FP32 状态，或将 BF16 快照转换到 boundary_state 槽后写回。第 T 步完成后写最终状态。L=T 时两个目标接收同一状态。
 
-A5 的 FP32 状态按 CUDA 写回顺序递推。先将 `state * decay` 舍入为 FP32，再用 `MulAddDst` 一次舍入地累加 `correction * k`。每个 token 的 128 个 gate 在行循环前计算一次，供该 head 的全部 V 行复用。正常指数范围采用 FP32 的 `g * log2(e)`、64 段固定点二次近似和逐项截断，与 GPU 的 EX2 数值路径对齐。超出正常指数范围或遇到 NaN 时使用平台 Exp。A5 FP32 状态使用的三组 64 项系数占用现有 scratch 偏移 2048 起的 768 B，每个 AIV 初始化一次并同步到 Vector。BF16 输入扩展使用 scratch 的低地址区。
+A2 和 A5 的所有 dtype 组合均使用平台原生 Exp 计算每个 token 的 128 个 gate 衰减因子，供该 head 的全部 V 行复用。A5 先以 FP32 计算 state × decay，FP32 状态通过 MulAddDst 融合累加 correction × k，BF16 状态则分别计算乘法与加法。conv 的 dtype 只影响卷积历史池。BF16 输入扩展仍使用 scratch 的低地址区。
 
-全 FP32 请求的接受长度能放进一个输入槽时（A2/A3 为 1–16，A5 为 1–8），以 head 为单位交替使用两组 live、k、g 和 correction 槽。Vector 递推当前 head 时，MTE2 可以向另一组槽预取下一个 head。k/g 的 token 步长为 256 且 correction 的 token 步长为 128 时，三组输入各用一条 DMA。A2/A3 每个 token 只搬本核的 64 行 correction，A5 搬连续的全部 128 行。其它步长按实际视图逐 token 搬运。当前 head 最终状态的写回可以延续到下一 head，MTE3→MTE2 保护 live 槽复用。各 head 共用一个 boundary_state 槽，L<T 时先等待上一份快照写完，再复制当前状态并异步写回；L=T 时直接从 live 槽写两个目标。工作项末尾统一等待写回。A5 以最后一个 head 实际使用的槽决定下一项的起始槽，支持奇数、偶数 head 以及短、长请求交替。
+任一 dtype 组合的请求的接受长度能放进一个输入槽时（A2/A3 为 1–16，A5 为 1–8），以 head 为单位交替使用两组 live、k、g 和 correction 槽。Vector 递推当前 head 时，MTE2 可以向另一组槽预取下一个 head。k/g 的 token 步长为 256 且 correction 的 token 步长为 128 时，三组输入各用一条 DMA。A2/A3 每个 token 只搬本核的 64 行 correction，A5 搬连续的全部 128 行。其它步长按实际视图逐 token 搬运。当前 head 最终状态的写回可以延续到下一 head，MTE3→MTE2 保护 live 槽复用。FP32 状态的各 head 共用一个 boundary_state 槽，L<T 时先等待上一份快照写完，再复制当前状态并异步写回；L=T 时直接从 live 槽写两个目标。工作项末尾统一等待写回。A5 以最后一个 head 实际使用的槽决定下一项的起始槽，支持奇数、偶数 head 以及短、长请求交替。
+
+状态、correction 和 K/G 分别按自身元素宽度搬入对应槽。BF16 输入在 MTE2 完成后展开为 FP32。对 BF16 状态，边界和最终快照均在已有 boundary_state 槽整块舍入，再按目标步长写回。A2/A3 每核转换 64×128 个元素，A5 转换 128×128 个元素。MTE3→V 保护该槽复用，跨槽长请求也采用相同的写回方式。
 
 A5 每个 token 调用一次向量函数，将 128 列拆成两个 64 元素 FP32 寄存器向量。key 和 exp(g) 在行循环外准备一次，跨 128 行复用。每行直接从 UB 广播一个 correction 系数，在寄存器中分别计算两项乘积再相加，写回 live 状态。边界快照和最终写回沿用上述时序。
 
@@ -201,7 +203,7 @@ Host 对 PCW 按轴 `(0,1,2)` 提取块、通道、时间 stride，对 PWC 按�
 
 #### Stage 0 统一 UB 分配
 
-本节将同一 Stage 的常驻槽和可重叠搬运槽一起核算。所有分配起点按 32 B 对齐，请求元数据放在标量寄存器。Vector 输入槽统一存 FP32，FP32 输入直接搬入；A2/A3 的 BF16 correction 或 k/g 先经 2048 B 临时槽分段解码，再写入 FP32 输入槽；A5 在输入槽内原位展开。k 与 g 共享缓存且 dtype 相同。卷积时间片使用独立 4096 B UB，在 KDA Vector 运算期间可由 MTE2 预取，避免覆盖 k 输入槽。
+本节将同一 Stage 的常驻槽和可重叠搬运槽一起核算。所有分配起点按 32 B 对齐，请求元数据放在标量寄存器。Vector 输入槽统一存 FP32，FP32 输入直接搬入；BF16 输入在槽内从高地址向低地址展开，末段借用 scratch 避免覆盖源值。k 与 g 共享缓存且 dtype 相同。卷积时间片使用独立 4096 B UB，在 KDA Vector 运算期间可由 MTE2 预取，避免覆盖 k 输入槽。
 
 #### A2/A3，每个 AIV 处理 64 行
 
@@ -297,7 +299,7 @@ A5 静态分配 230400 B。Host 加上 2048 B 保护空间，准入门槛为 232
 
 Stage 0 在本 AIV 内使用 MTE2→V 等待输入就绪。FP32 initial_state、correction、k 和 g 直接搬入各自 FP32 UB 槽；BF16 值搬入对应槽的低地址，再由 Vector 从高地址向低地址原位扩展，避免覆盖尚未读取的值。输入槽消费结束后用 V→MTE2 释放以供下一批复用。A2/A3 两个 AIV 处理互斥的 initial_state 行和卷积通道区间，因此任务数据不需要跨 AIV 交换。
 
-V→MTE3 发布 boundary_state 或最终状态写回数据，MTE3→S 等待 DMA 完成。BF16 输出使用复用的 Vector scratch 分片转换后写回，不分配 initial_state 转换暂存。卷积窗口使用独立时间片，由 MTE2 填充后交给 MTE3 写回。MTE3 完成后释放卷积时间片供下一窗口复用。卷积时间片与 KDA 输入槽地址独立，可在 KDA Vector 运算期间预取；复用前须完成当前卷积写回。
+V→MTE3 发布 boundary_state 或最终状态写回数据，MTE3→S 等待 DMA 完成。BF16 状态输出在 boundary_state 槽内整块转换，MTE3 完成后才复用。卷积窗口使用独立时间片，由 MTE2 填充后交给 MTE3 写回。MTE3 完成后释放卷积时间片供下一窗口复用。卷积时间片与 KDA 输入槽地址独立，可在 KDA Vector 运算期间预取；复用前须完成当前卷积写回。
 
 同一 stream 先完成寻址表上传，再执行一个融合 Stage 0 kernel。每个卷积时间片须在源窗口就绪后启动写回，并在写回完成后复用 UB。调用方在 Stage 0 kernel 之后记录整次提交的完成 event。KDA 和卷积整理共用请求校验结果，跳过空请求或非法记录，地址计算前核对 T、L 及源和目标块范围。
 
