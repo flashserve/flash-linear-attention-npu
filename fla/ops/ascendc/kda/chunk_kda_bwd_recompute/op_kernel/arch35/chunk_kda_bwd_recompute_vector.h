@@ -630,9 +630,9 @@ private:
         PipeBarrier<PIPE_V>();
 
         if (hasALog_) {
-            Duplicate(expAVec, aLogAll.GetValue(h), K_);
-            PipeBarrier<PIPE_V>();
-            Exp(expAVec, expAVec, K_);
+            KdaBwdRecomputeArch35::ExpALog128Regbase(
+                (__ubuf__ float *)expAVec.GetPhyAddr(),
+                (__ubuf__ float *)aLogAll.GetPhyAddr() + static_cast<uint32_t>(h));
             PipeBarrier<PIPE_V>();
         }
         if (useGate_) {
@@ -640,6 +640,10 @@ private:
         }
         CumsumRows(gFp32, accFp32, curChunkSize);
         PipeBarrier<PIPE_V>();
+        if (!useGate_ && useExp2_) {
+            Muls(gFp32, gFp32, KDA_BWD_RECOMPUTE_RCP_LN2, rowElems);
+            PipeBarrier<PIPE_V>();
+        }
         DataCopy(gkLast, gFp32[(curChunkSize - 1) * K_], K_);
         PipeBarrier<PIPE_V>();
 
