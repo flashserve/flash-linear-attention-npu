@@ -22,7 +22,7 @@ kda_recoverssm_commit_compact_fused(
 
 #### 参数、形状与存储布局
 
-两个边界参数同时省略或同时为 `None` 时，Python 适配层在算子执行设备上生成 INT32 常量 `-1` 和 `0`，分别广播为长度为 B 的只读边界索引和边界恢复长度。ACLNN 仍校验原始请求描述符。Kernel 按仅写最终状态和卷积历史的路径执行。
+两个边界参数同时省略或同时为 `None` 时，Python 适配层在算子执行设备上生成 INT32 常量 `-1` 和 `0`，分别广播为长度为 B 的只读边界索引和边界恢复长度。ACLNN 仍校验原始请求描述符。此时只写最终状态和最终卷积历史。Python 只收到一个边界张量时，将缺参信息传给 ACLNN，由 ACLNN 通过 errmsg 指出缺少的参数并返回 161002。ACLNN 直调需要五个请求张量：仅一个边界指针为空时返回 ACLNN_ERR_PARAM_INVALID，两个均为空时返回 ACLNN_ERR_PARAM_NULLPTR。
 
 `D` 是层数，`P` 是每层状态块容量，`H=HV` 是每层状态和 correction 的 head 数，`HK` 是打包 K/G 的 head 数，`S` 是每块缓存的 token 容量，`B` 是请求数。状态矩阵采用 V-first，`V` 是行数，`K` 是列数。每组相邻的 `HV/HK` 个 value head 共用一个 key head 及其逐列 gate。要求 `HK>=1` 且 `HV % HK == 0`。当前支持范围为 `D,P,H >= 1`、`B >= 1`、`S >= 0` 和固定 `K=V=128`。不设固定 token 重放长度上限，两个 token 输入槽循环处理所有 token，实际 T 受输入缓存容量、INT32 元数据和地址可表示范围约束。
 
@@ -39,9 +39,9 @@ kda_recoverssm_commit_compact_fused(
 | `boundary_state_indices` | `[B]`，INT32 | 边界快照目标块，无边界时使用无效块哨兵 |
 | `boundary_recovery_lens` | `[B]`，INT32 | 从源块重放到边界所需的长度 L，无边界时为 0 |
 
-所有张量位于同一设备。按层提供的列表使用相同层顺序，同类张量层内 shape 和 dtype 一致，各轴 stride 可逐层不同。调用层提取各层首地址和块 stride，准备设备端寻址表。k 和 g 共享按 token 排列的 `[k | g]` 存储，二者 dtype 相同且为 FP32 或 BF16；g 的逻辑首地址相对 k 偏移 K 个该 dtype 的元素。D 来自列表长度，P/HV/V/K 来自 initial_state 的层张量形状，S 来自缓存形状，B 来自请求数组长度。
+所有输入张量位于同一设备，支持 ND、NCHW、NCDHW 和 NCL 基础格式。initial_state 和 conv_state 要求 requires_grad=False，可写视图内部的不同元素必须对应不同存储位置。两类状态池互相独立，可写区域还须与缓存及请求元数据分离。按层提供的列表使用相同层顺序，同类张量跨层 shape 和 dtype 一致，各轴 stride 可逐层不同。调用层提取各层首地址和块 stride，准备设备端寻址表。k 和 g 的 dtype 相同，均为 FP32 或均为 BF16。S>0 时两者共享按 token 排列的 `[k | g]` 存储，g 的首元素在 k 的首元素后 K 个元素处。S=0 时没有缓存元素需要寻址。D 来自列表长度，P/HV/V/K 来自 initial_state 的层张量形状，S 来自缓存形状，B 来自请求数组长度。
 
-卷积状态统一按逻辑 `[P,C,W]` 寻址。`conv_state_layout` 取 `PCW` 时物理轴序为 `[P,C,W]`，取 `PWC` 时为 `[P,W,C]`。所有层共享 P、C、W 和物理轴序，Host 按轴序从各层描述符读取实际 stride。
+卷积状态统一按逻辑 `[P,C,W]` 寻址。`conv_state_layout` 取 `PCW` 时物理轴序为 `[P,C,W]`，取 `PWC` 时为 `[P,W,C]`。所有层共享 P、C、W 和物理轴序。C 和 W 的范围均为 [1, 2147483647]。保留窗口长度 F=W-S+1 必须大于零，S>W 时 ACLNN 返回 161002。Python 适配层按物理轴序读取各层卷积视图的实际 stride。
 
 #### 重放与写回
 
@@ -96,8 +96,8 @@ A2、A3、A5 均采用 Vector-only launcher，AIC 空闲。A2/A3 每个逻辑工
 Nwork = D*B
 groups = min(floor(availableAiv/2), Nwork)   # A2/A3
 blockDim = 2*groups
-group = aivId/2 + iteration*groups
-work = group, work < Nwork
+group = aivId/2
+work = group + iteration*groups, work < Nwork
 if D >= groups:
     d, b = work % D, work / D
 else:
@@ -110,7 +110,7 @@ blockDim = min(availableAiv, Nwork)
 work = aivId + iteration*blockDim, work < Nwork
 d = work/B
 b = work % B
-if (all_fp32 or all_bf16) and S <= 8 and D >= blockDim and Nwork > blockDim:
+if S <= 8 and D >= blockDim and Nwork > blockDim:
     b = (b + d) % B
 v in [0,128), k in [0,K)
 ```
@@ -118,7 +118,7 @@ v in [0,128), k in [0,K)
 这段伪代码把层和请求组成融合任务。总任务数 `Nwork=D*B`，任务编号 `work` 从 0 到 `Nwork-1`。A2/A3 在层数不小于 group 数时，把同一请求的连续层分派给不同 group，避免短请求和长请求长期固定在不同核上。其余情况下按请求号先递增；每个任务处理该层的全部 `H` 个 head。卷积历史整理使用相同的 `(d,b)`，可与这些 head 的 KDA 重放并行执行。
 
 - **A2/A3**：两个相邻的 block 组成一个 group，`aivId/2` 得到 group 编号，`aivId%2` 得到组内 AIV 编号。组内 AIV 0 负责状态行 `[0,64)`，AIV 1 负责 `[64,128)`。每个 AIV 以 `groups` 为步长处理后续任务，所以 AIV 数量少于任务数时仍能覆盖全部任务。
-- **A5**：一个 block 对应一个 AIV。AIV 以 `blockDim` 为步长处理任务，负责完整的状态行 `[0,128)`。上述多层短请求路径按层循环平移请求编号，分散各 AIV 长期处理同一组接受长度的情况。每层仍遍历全部请求一次；初态预取和卷积整理都使用平移后的请求元数据。在这条路径上，初态读和最终、边界状态写设置 `CACHE_MODE_DISABLE`，用于流式访问状态池。
+- **A5**：一个 block 对应一个 AIV。AIV 以 `blockDim` 为步长处理任务，负责完整的状态行 `[0,128)`。上面的 work 公式枚举候选任务。FindNextWork 从本 AIV 的起始编号或当前 work 加 blockDim 开始，沿同一步长跳过无效或空请求，返回下一有效 work，或在遍历结束时返回 Nwork。所有支持的 dtype 组合均按上述尺寸条件决定是否按层循环平移请求编号，分散各 AIV 长期处理同一组接受长度的情况。每层仍遍历全部请求一次；初态预取和卷积整理都使用平移后的请求元数据。在这条路径上，初态读和最终、边界状态写设置 `CACHE_MODE_DISABLE`，用于流式访问状态池。
 - `blockDim` 是启动的逻辑 block 数。A2/A3 每个 group 启动 2 个 block，因此 `blockDim=2*groups`；A5 每个任务最多启动一个 block。
 - `k` 是 K 维列下标，范围为 `[0,K)`。它与行下标 `v` 一起定位当前状态矩阵中的元素。
 
@@ -176,21 +176,21 @@ Python 适配层按列表顺序提取每层张量的逻辑首地址和元素步�
 
 上表中的张量 stride 和 k/g 的 `offset` 都以元素为单位。要得到字节地址，需将元素偏移乘以对应元素字节数 `eX`，再加张量逻辑首地址。initial_state、correction 和 conv_state 的 `base...` 各自是第 `d` 层张量的逻辑首地址；首地址已包含 view 的 storage offset，不要再次累加。
 
-- **请求元数据**：每个数组独立存放 B 个 INT32，读请求 b 的字节地址为 `arrayBase + 4*b*arrayStride`。先从 `state_indices[b]` 读源块，再读 `commit_lens[b]`、两个目标块和边界长度。它们都是元数据数组索引，不是缓存 token 下标。
+- **请求元数据**：每个数组独立存放 B 个 INT32，读请求 b 的字节地址为 `arrayBase + 4*b*arrayStride`。先读 `commit_lens[b]`。长度为零时立即跳过该请求；有效长度才继续读取源块、目标块和边界长度。它们都是元数据数组索引，不是缓存 token 下标。
 - **initial_state**：`state_index[b]` 是源状态块号，`h` 是 head，`v` 是状态行，`k` 是连续 K 列的下标。乘 stride 的四项分别跨状态块、head、V 行和 K 列。若 initial_state 连续为 `[P,HV,V,K]`，stride 依次为 `[H*V*K,V*K,K,1]`。该元素的字节地址为 `baseInitialState[d] + elementOffset*eState`。
 - **correction**：`t` 是从源缓存块开始的本地 token 序号，范围为 `[0,T)`。若 correction 连续为 `[P,HV,S,V]`，其物理 dtype 可为 FP32 或 BF16，计算时转换为 FP32，stride 为 `[H*S*V,S*V,V,1]`。连续布局中，一个 token 的 V 个 correction 值相邻。每个工作项对每个 token 读取完整 V 个值。
 - **k/g**：每个视图独立寻址。紧密拼接缓存的步长为 `[P*HK*S*2K,HK*S*2K,S*2K,2K,1]`。
 
 **conv_state 寻址**
 
-设 `p`、`c`、`u` 分别为层内块号、通道下标和时间下标。元素的 GM 字节地址为 `baseConv[d] + elementOffset*eConv`。`baseConv[d]` 是第 `d` 层卷积张量的逻辑首地址，已包含 storage offset。`eConv` 是卷积状态的元素字节数。Host 按物理布局从 descriptor 提取实际 stride，紧密连续时取值如下。
+设 `p`、`c`、`u` 分别为层内块号、通道下标和时间下标。元素的 GM 字节地址为 `baseConv[d] + elementOffset*eConv`。`baseConv[d]` 是第 `d` 层卷积张量的逻辑首地址，已包含 storage offset。`eConv` 是卷积状态的元素字节数。Python 适配层从每层卷积视图提取实际 stride，紧密连续时取值如下。
 
 | 物理布局 | block stride | channel stride | token stride | 连续布局的元素偏移 |
 | --- | --- | --- | --- | --- |
 | `[P,C,W]` | `C*W` | `W` | `1` | `(p*C+c)*W+u` |
 | `[P,W,C]` | `W*C` | `1` | `C` | `(p*W+u)*C+c` |
 
-Host 对 PCW 按轴 `(0,1,2)` 提取块、通道、时间 stride，对 PWC 按轴 `(0,2,1)` 提取。在紧密连续的 PWC 布局中，Stage 0 的卷积整理每个位置搬运当前通道片的 `Nc` 个连续元素，相邻位置的行首相隔 `C` 个元素。
+Python 适配层对 PCW 按轴 `(0,1,2)` 提取块、通道、时间 stride，对 PWC 按轴 `(0,2,1)` 提取。在紧密连续的 PWC 布局中，Stage 0 的卷积整理每个位置搬运当前通道片的 `Nc` 个连续元素，相邻位置的行首相隔 `C` 个元素。
 
 对同一层和通道，设 `i` 是写回历史前缀的位置，范围为 `[0,F)`，其中 `F=W-S+1`。将下表的块号和下标代入同一个地址公式。
 
@@ -217,8 +217,8 @@ boundary_state 的逻辑总容量为 65536 B，分成两个本地 32768 B 行片
 | `[20480,28672)` | k 输入槽 1，FP32[16,128] | 8192 | 槽 0 计算时预取下一批 |
 | `[28672,36864)` | g 输入槽 1，FP32[16,128] | 8192 | 与 k 槽 1 配对 |
 | `[36864,40960)` | correction 输入槽 1，FP32[16,64] | 4096 | 槽 0 计算时预取下一批 |
-| `[40960,73728)` | live initial_state 槽 0，FP32[64,128] | 32768 | 当前任务的初始状态和递推状态 |
-| `[73728,106496)` | live initial_state 槽 1，FP32[64,128] | 32768 | 下一任务初态，随后交换槽角色 |
+| `[40960,73728)` | live initial_state 槽 0，FP32[64,128] | 32768 | 短重放处理偶数 head，从 head 0 开始。长重放在 stateSlot 为 0 时用此槽逐个处理当前任务的 head。 |
+| `[73728,106496)` | live initial_state 槽 1，FP32[64,128] | 32768 | 短重放处理奇数 head，可在前一 head 计算时预取。长重放在 stateSlot 为 1 时用此槽逐个处理当前任务的 head。 |
 | `[106496,139264)` | boundary_state，FP32[64,128] | 32768 | 第 L 步快照，写回完成后释放 |
 | `[139264,143360)` | Vector scratch，FP32[8,128] | 4096 | KDA 递推期间复用 |
 | `[143360,147456)` | 卷积时间片 | 4096 | 独立槽，可与 KDA Vector 运算并行搬运 |
@@ -291,7 +291,7 @@ A5 静态分配 230400 B。Host 加上 2048 B 保护空间，准入门槛为 232
 | KDA initial_state dtype、卷积布局和历史长度 | 参数校验与 Stage tiling | 选择 AIV 分工、initial_state 转换路径和卷积搬运路径，K=V=128 固定 |
 | k 和 g 的逻辑首地址与五轴步长 | 两个输入视图 | Host 分别下发两套步长，kernel 依坐标计算偏移。 |
 | initial_state 和 correction 的首地址及 P/HV/V/K 或 P/HV/S/V 步长 | 适配层从张量列表生成设备表，host 从第 0 层参考张量提取共用步长 | AIV 按层编号取首地址，再按表格式取逐层或共用步长 |
-| 卷积首地址、块/通道/时间 stride、C/W/F | Host 从 conv_state 描述符生成 | 融合 Stage 按层读取寻址表并按通道分片 |
+| 卷积首地址、块/通道/时间 stride、C/W/F | Python 适配层生成逐层地址和步长表，host tiling 下发 C/W/F | 融合 Stage 按层读取寻址表并按通道分片 |
 | state_indices、commit_lens、final_state_indices、boundary_state_indices、boundary_recovery_lens | 上游元数据生产方 | AIV 按 request index 读取，确定源状态、无固定上限的重放长度和两个写回位置 |
 
 `blockDim`、TilingKey 和序列化 tiling data 由同一次 host tiling 产生。直调验证采用同一组结果。绝对 GM 偏移用 64 位计算，请求元数据字段为独立 INT32 数组。
