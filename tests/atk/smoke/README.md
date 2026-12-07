@@ -4,13 +4,13 @@
 
 ## 接入算子
 
-在 `cases/<算子>/` 下放置 CPU 标杆、所需辅助文件和 `suite.json`。同一个算子可为 A2、A5 分别登记用例。下面是登记格式，其中 `source_root` 指向算子的独立源码目录。
+在 `cases/<算子>/` 下放置 CPU 标杆、所需辅助文件和 `suite.json`。同一个算子可为 arch22、arch35 分别登记用例。下面是登记格式，其中 `source_root` 指向算子的独立源码目录。
 
 ```json
-{"source_root":"fla/ops/ascendc/<分类>/<算子>","platforms":{"A2":true,"A5":false}}
+{"source_root":"fla/ops/ascendc/<分类>/<算子>","platforms":{"arch22":true,"arch35":false}}
 ```
 
-A2 用例放在 `arch22/cases.json`，A5 用例放在 `arch35/cases.json`。命令行参数 `--platform` 使用与用例目录相同的架构名 `arch22`、`arch35`；`matrix` 输出相同的架构名。`suite.json` 按产品平台登记。文件包含一个组列表。每组的 `group` 为组名，`count` 等于 `cases` 条数，`reference` 指定本算子目录下的 `executor_*.py`。组可通过 `require_fp64_golden` 要求高精度标杆输出 FP64。平台设为 `false` 时仍可本地复测。用以下命令校验完整清单、预览变更命中范围、或在已安装 FLA 和 ATK 的对应 NPU 容器中运行指定组。
+A2 用例放在 `arch22/cases.json`，A5 用例放在 `arch35/cases.json`。命令行参数 `--platform` 使用与用例目录相同的架构名 `arch22`、`arch35`；`matrix` 输出相同的架构名。`suite.json` 支持按架构名登记，已有的产品平台键也能读取。文件包含一个组列表。每组的 `group` 为组名，`count` 等于 `cases` 条数，`reference` 指定本算子目录下的 `executor_*.py`。组可通过 `require_fp64_golden` 要求高精度标杆输出 FP64。平台设为 `false` 时仍可本地复测。用以下命令校验完整清单、预览变更命中范围、或在已安装 FLA 和 ATK 的对应 NPU 容器中运行指定组。
 
 ```bash
 python3 tests/atk/smoke/run.py validate
