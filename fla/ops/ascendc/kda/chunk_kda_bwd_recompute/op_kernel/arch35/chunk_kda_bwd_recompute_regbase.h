@@ -19,10 +19,7 @@ namespace KdaBwdRecomputeArch35 {
 constexpr float kLn2 = 0.69314718055994530942f;
 constexpr float kExpInputMax = 80.0f * kLn2;
 constexpr float kExpInputMin = -80.0f * kLn2;
-// fp16 Exp saturates beyond ~exp(±11). Pass-2 qg/kg write bf16 so this matches
-// the output dtype; gk cumsum stays fp32 Exp.
-constexpr float kHalfExpInputMax = 11.0f;
-constexpr float kHalfExpInputMin = -11.0f;
+// Pass-2 exponentials remain FP32 until final BF16 cache stores.
 
 // Keep A_log on the vector pipe: MTE2_V does not order scalar GetValue.
 static __simd_vf__ inline void ExpALog128Regbase(__ubuf__ float *dst, __ubuf__ float *src)
@@ -160,19 +157,6 @@ __simd_callee__ inline void StoreGateRegbasePair(
     }
 }
 
-__simd_callee__ inline void ExpPairViaHalf(
-    AscendC::MicroAPI::RegTensor<float> &zeroReg,
-    AscendC::MicroAPI::RegTensor<float> &oneReg,
-    AscendC::MicroAPI::RegTensor<half> &halfReg,
-    AscendC::MicroAPI::MaskReg &floatMask,
-    AscendC::MicroAPI::MaskReg &halfMask)
-{
-    using namespace AscendC::MicroAPI;
-    CastFloat2Half<half>(halfReg, zeroReg, oneReg, floatMask);
-    Exp(halfReg, halfReg, halfMask);
-    CastHalf2Float<half>(zeroReg, oneReg, halfReg, halfMask);
-}
-
 // Safe-gate cumsum only. Stores K-contiguous gk[row] = acc{Zero,One}.
 template <typename GateT, bool HAS_BIAS, bool HAS_ALOG>
 static __simd_vf__ inline void SafeGateCumsumChunk128Vf(
@@ -256,12 +240,10 @@ static __simd_vf__ inline void ExpQgKbgKgFromStoredGkVf(
     MaskReg floatMask = CreateMask<float, MaskPattern::ALL>();
     MaskReg inputMask = CreateMask<InputT, MaskPattern::ALL>();
     MaskReg betaMask = CreateMask<BetaT, MaskPattern::ALL>();
-    MaskReg halfMask = CreateMask<half, MaskPattern::ALL>();
     RegTensor<float> lastZeroReg;
     RegTensor<float> lastOneReg;
     RegTensor<float> gateZeroReg;
     RegTensor<float> gateOneReg;
-    RegTensor<half> expHalfReg;
     RegTensor<float> betaReg;
     RegTensor<BetaT> betaRawReg;
     RegTensor<float> expZeroReg;
@@ -411,8 +393,6 @@ static __simd_vf__ inline void FusedRecomputeChunk128Fixed64Vf(
         Adds(lastOneReg, accOneReg, 0.0f, floatMask);
     }
 
-    MaskReg halfMask = CreateMask<half, MaskPattern::ALL>();
-    RegTensor<half> expHalfReg;
     RegTensor<float> betaReg;
     RegTensor<BetaT> betaRawReg;
     RegTensor<float> expZeroReg;

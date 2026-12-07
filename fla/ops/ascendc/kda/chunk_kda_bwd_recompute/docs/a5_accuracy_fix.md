@@ -30,5 +30,11 @@ gate/exp2/bias enabled and lower_bound=-5.
 
 The PR is rebased onto current main and preserves main's newer BF16
 round-to-even cache casts. The historical device results above are evidence
-for the corrections, not a device-test claim for the rebased commit. Current
-commit A2/A3/A5 build and end-to-end CI remain pending.
+for the corrections, not a device-test claim for the rebased commit. A2/A3 builds and end-to-end CI remain pending.
+
+On 2026-12-07 the reviewed source was rebuilt for A5 after removing the
+unused FP16 exponential implementation and committing the regression suites.
+The committed executor and 200-case accuracy / 20-case memory JSONs passed
+200/200 accuracy, 20/20 determinism (three loops), and 20/20 instrumented
+memcheck with no ERROR/WARNING. See the operator ATK README for coverage
+and reproduction. This revalidation includes main's newer BF16 cache casts.

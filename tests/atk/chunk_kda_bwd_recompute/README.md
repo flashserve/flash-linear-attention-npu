@@ -272,3 +272,35 @@ bash tests/atk/run_test_cpu.sh -op=chunk_kda_bwd_recompute -npu_device_id=0 -sco
 - 精度 JSON：`atk_chunk_kda_bwd_recompute.json`
 - 性能 JSON：`atk_chunk_kda_bwd_recompute_perf.json`（`B=1 HK=HV=4 T=512`，比模型 8K 小，只做 ATK 看护）
 - 8K/16K 正式性能用第 5 节的 Event 脚本，不要用这条 ATK case 代替
+
+## A5 accuracy regression coverage (2026-12-07)
+
+The frozen accuracy suite now contains 200 cases (13 direct and 187 grouped),
+including fixed/packed tails and independent gate/beta BF16/FP32 combinations.
+It imports the previously validated input ranges and unchanged thresholds.
+`seq_lengths` is the executor's packed-sequence metadata field.
+
+| Regression | Case IDs | Trigger |
+|---|---|---|
+| FP32 exponential without -11 floor | 0, 1, 2, 3 and full/tail profiles | gate+exp2 enabled, decaying exponent below -11 |
+| Log2 scaling without fused gate | 128, 134, 140 | gate disabled, exp2 enabled, nonzero accumulated gate |
+| A_log vector broadcast ordering | 163, 169, 183 | gate enabled, natural exponential, distinct per-head A_log |
+
+The 20-case `_mss.json` retains four gate/beta dtype combinations, direct/grouped
+heads and packed tails. It is also the determinism input. The generator cycles
+through the same 200 profiles with fixed seeds. CPU mathematics is unchanged.
+
+### Revalidation after review fixes
+
+2026-12-07, Ascend950PR / CANN 9.2.0-beta.2: rebuilt ordinary and
+instrumented packages from the reviewed PR source. Accuracy 200/200;
+determinism 20/20 with three loops; memcheck 20/20, 20 target kernel
+completions and zero ERROR/WARNING. Tests use the committed executor and
+JSONs, with unchanged CPU mathematics and acceptance thresholds.
+
+Reproduction: load the matching ordinary OPP/Python package, then run
+`bash tests/atk/run_test_cpu.sh -op=chunk_kda_bwd_recompute -soc=ascend950 -scope=accuracy`;
+use `DC_LOOP_NUMS=3` with `-scope=determinism`, and load the separately
+instrumented package for `-scope=mssanitizer`. Device selection is supplied
+with `-npu_device_id`. Full Example/ST and A2/A3 validation are not covered
+by these single-operator A5 results.
