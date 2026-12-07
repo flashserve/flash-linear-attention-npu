@@ -17,7 +17,7 @@ kda_recoverssm_commit_compact_fused(
     initial_state, conv_state, correction, k, g,
     state_indices, commit_lens, final_state_indices,
     boundary_state_indices=None, boundary_recovery_lens=None, *, conv_state_layout,
-) -> None
+)  # returns (initial_state, conv_state)
 ```
 
 #### 参数、形状与存储布局
@@ -144,7 +144,7 @@ A2 和 A5 的所有 dtype 组合均使用平台原生 Exp 计算每个 token 的
 
 状态、correction 和 K/G 分别按自身元素宽度搬入对应槽。BF16 输入在 MTE2 完成后展开为 FP32。对 BF16 状态，边界和最终快照均在已有 boundary_state 槽整块舍入，再按目标步长写回。A2/A3 每核转换 64×128 个元素，A5 转换 128×128 个元素。MTE3→V 保护该槽复用，跨槽长请求也采用相同的写回方式。
 
-A5 每个 token 调用一次向量函数，将 128 列拆成两个 64 元素 FP32 寄存器向量。key 和 exp(g) 在行循环外准备一次，跨 128 行复用。每行直接从 UB 广播一个 correction 系数，在寄存器中分别计算两项乘积再相加，写回 live 状态。边界快照和最终写回沿用上述时序。
+A5 每个 token 调用一次向量函数，将 128 列拆成两个 64 元素 FP32 寄存器向量。key 和 exp(g) 在行循环外准备一次，跨 128 行复用。每行直接从 UB 广播一个 correction 系数，在寄存器中先计算状态与衰减因子的乘积，再用 MulAddDst 累加 correction 与 key 的乘积，写回 live 状态。边界快照和最终写回沿用上述时序。
 
 A2/A3 每个工作项由两个 AIV 按通道分片，A5 由一个 AIV 处理全部通道。PCW 的时间 stride 为 1、当前请求无边界快照，且本 AIV 的全部最终窗口按每通道 32 B 对齐后能放入 4096 B 卷积 UB 时，采用整窗口预取。首个 head 的第一批 KDA 输入就绪后发出卷积 MTE2，随后重放该 head；重放结束时通过 MTE2→MTE3 交接窗口，写回最终块，并以 MTE3→MTE2 保护卷积 UB 复用。紧密 PWC（通道步长为 1、时间步长为 C）在重放后检查窗口大小。若全部输出窗口能同时放入卷积 UB，组内 AIV 0 负责完整窗口搬运；有边界时最终窗口与边界窗口各用 2048 B，在任何 GM 写回前读齐两者。无边界时最终窗口可用全部 4096 B。其余请求在 KDA 重放后按下文的窗口分片方案整理卷积。KDA 输入的下一 token 批（如有）仍通过双缓冲预取。
 

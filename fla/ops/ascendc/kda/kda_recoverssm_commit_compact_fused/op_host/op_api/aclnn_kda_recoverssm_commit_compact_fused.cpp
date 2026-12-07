@@ -101,6 +101,9 @@ constexpr size_t DescLayer = 1;
 constexpr size_t DescDevice = 2;
 constexpr size_t DescDtype = 3;
 constexpr size_t DescRank = 4;
+constexpr int64_t BoundaryIndicesRole = 8;
+constexpr int64_t BoundaryLensRole = 9;
+constexpr int64_t OmittedBoundaryRank = -2;
 constexpr size_t DescDims = 5;
 constexpr size_t DescFields = 10; // role, first index, device, ACL dtype, rank, dims[5]
 
@@ -171,6 +174,10 @@ aclnnStatus CheckLayerDescriptors(const aclIntArray *descriptors, int64_t layers
                            "Invalid role/index " + std::to_string(role) + "/" + std::to_string(index));
         }
         const auto name = std::string(TensorNames[role]) + (role < 3 ? "[" + std::to_string(index) + "]" : "");
+        if ((role == BoundaryIndicesRole || role == BoundaryLensRole) && rank == OmittedBoundaryRank) {
+            return Invalid(name, "boundary_state_indices and boundary_recovery_lens must be provided together "
+                                 "or both omitted. Got " + name + "=None.");
+        }
         if (rank < 0) {
             return Invalid(name, "Expected a tensor, got a non-tensor.");
         }
@@ -291,6 +298,11 @@ extern "C" aclnnStatus aclnnKdaRecoverssmCommitCompactFusedGetWorkspaceSize(
                            "boundaryRecoveryLens",
                            "initialStateOut",
                            "convStateOut"};
+    if ((boundaryStateIndices == nullptr) != (boundaryRecoveryLens == nullptr)) {
+        const char *missing = boundaryStateIndices == nullptr ? "boundary_state_indices" : "boundary_recovery_lens";
+        return Invalid(missing, std::string("Received null for ") + missing +
+                                    "; expected both boundary tensors. Use (-1, 0) for requests without snapshots.");
+    }
     for (size_t i = 0; i < sizeof(required) / sizeof(*required); ++i) {
         const aclTensor *tensor = required[i];
         if (tensor == nullptr) {

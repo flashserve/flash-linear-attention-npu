@@ -701,7 +701,7 @@ def npu_kda_recoverssm_commit_compact_fused(
     state_indices, commit_lens, final_state_indices,
     boundary_state_indices=None, boundary_recovery_lens=None, *, conv_state_layout,
 ):
-    """Replay accepted KDA tokens and compact convolution history in place."""
+    """Replay accepted KDA tokens and return the updated (initial_state, conv_state) in place."""
     import torch
 
     groups = (initial_state, conv_state, correction)
@@ -721,13 +721,16 @@ def npu_kda_recoverssm_commit_compact_fused(
         count = state_indices.size(0) if isinstance(state_indices, torch.Tensor) and state_indices.ndim == 1 else 0
         boundary_state_indices = torch.full((1,), -1, dtype=torch.int32, device=device).expand(count)
         boundary_recovery_lens = torch.zeros(1, dtype=torch.int32, device=device).expand(count)
+    first_boundary_role = len(roles)
+    omitted_boundary_rank = -2
     roles.extend(((boundary_state_indices,), (boundary_recovery_lens,)))
     manifest = lengths.copy()
     fallback = None
 
     def transport(item):
         nonlocal fallback
-        if isinstance(item, torch.Tensor) and item.device == device and item.dtype in acl_types:
+        if (isinstance(item, torch.Tensor) and item.layout == torch.strided
+                and item.device == device and item.dtype in acl_types):
             return item
         # L2 reads the original descriptor before any substitute can reach the kernel.
         if fallback is None:
@@ -739,6 +742,8 @@ def npu_kda_recoverssm_commit_compact_fused(
     def storage_format(tensor):
         if tensor.device.type != "npu":
             return None
+        if tensor.layout != torch.strided:
+            return -1
         try:
             return int(get_format(tensor)) if get_format is not None else -1
         except (RuntimeError, TypeError, ValueError):
@@ -760,8 +765,11 @@ def npu_kda_recoverssm_commit_compact_fused(
             if fmt is not None and fmt not in (0, 2, 30, 47):
                 desc_role = 2 * len(roles) + role
                 dims = (fmt,)
+            rank = item.ndim if tensor else -1
+            if role >= first_boundary_role and item is None:
+                rank = omitted_boundary_rank
             manifest.extend((desc_role, layer, dev, acl_types.get(item.dtype, -1) if tensor else -1,
-                             item.ndim if tensor else -1, *dims, *((0,) * (5 - len(dims)))))
+                             rank, *dims, *((0,) * (5 - len(dims)))))
 
     layout_code = {"PCW": 0, "PWC": 1}.get(conv_state_layout, -1) if isinstance(conv_state_layout, str) else -1
     channel_axis, history_axis = (2, 1) if layout_code == 1 else (1, 2)
@@ -798,7 +806,7 @@ def npu_kda_recoverssm_commit_compact_fused(
         lengths[0], p, heads, channels, history, cache_tokens,
         layout_code, table(manifest, "cpu"), _current_stream_ptr())
     torch.autograd.graph.increment_version(tuple(initial_state) + tuple(conv_state))
-    return None
+    return initial_state, conv_state
 
 
 # ---------------------------------------------------------------------------

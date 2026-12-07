@@ -102,7 +102,7 @@ aclnnStatus aclnnKdaRecoverssmCommitCompactFused(
 
 Python 适配层从逐层列表生成七张设备地址与步长表，Stable ABI 将这些表和第 0 层参考张量传给 ACLNN。布局编码为 PCW=0、PWC=1。`GetWorkspaceSize` 创建 executor 并返回所需 workspace 大小，执行入口在指定 stream 上提交融合 kernel。调用方需保持设备表、各层张量及 workspace 有效至执行结束。[ACLNN 声明](../op_host/op_api/aclnn_kda_recoverssm_commit_compact_fused.h)
 
-查询接口通过 `layerDescriptors` 接收逐层描述。前三个整数依次为 state、conv、correction 的列表长度，后续每条记录为角色、该描述首次出现的层号、设备号、ACL dtype、rank 和五个元素维度（空余维填 0）。角色 10、11 分别标识 `requires_grad=True` 的 initial_state 和 conv_state。可写状态要求 `requires_grad=False`，否则 ACLNN 返回 `161002` 并报告角色及首个违规层号。角色 20–29 用于逐层传递基础格式范围外或无法识别的存储格式，首个维度字段保存实际格式编号（未知为 -1）。ACLNN 在提交前报告参数、层号和格式并返回 `161002`。原角色编码及合法基础格式记录保持兼容。ACLNN 还将每个角色的首条记录与实际输入张量对照，检查 dtype、rank 和 shape。通过设备地址表直调的调用方需保证非首层也满足格式限制。角色 0–9 依次对应公开签名的十个位置参数；K/G 和请求的层号均为 0。[ACLNN 接口声明](../op_host/op_api/aclnn_kda_recoverssm_commit_compact_fused.h)
+查询接口通过 `layerDescriptors` 接收逐层描述。前三个整数依次为 state、conv、correction 的列表长度，后续每条记录为角色、该描述首次出现的层号、设备号、ACL dtype、rank 和五个元素维度（空余维填 0）。角色 10、11 分别标识 `requires_grad=True` 的 initial_state 和 conv_state。可写状态要求 `requires_grad=False`，否则 ACLNN 返回 `161002` 并报告角色及首个违规层号。角色 20–29 用于逐层传递基础格式范围外或无法识别的存储格式，首个维度字段保存实际格式编号（未知为 -1）。ACLNN 在提交前报告参数、层号和格式并返回 `161002`。原角色编码及合法基础格式记录保持兼容。ACLNN 还将每个角色的首条记录与实际输入张量对照，检查 dtype、rank 和 shape。通过设备地址表直调的调用方需保证非首层也满足格式限制。角色 0–9 依次对应公开签名的十个位置参数；K/G 和请求的层号均为 0。边界参数只提供一个时，Python 为缺少的参数记录 rank=-2，ACLNN 返回 161002 并指出缺少的参数。[ACLNN 接口声明](../op_host/op_api/aclnn_kda_recoverssm_commit_compact_fused.h)
 
 
 | `GetWorkspaceSize` 参数（按实参顺序） | 类型、形状与含义 |
@@ -150,12 +150,12 @@ fla_npu.ops.ascendc.kda_recoverssm_commit_compact_fused(
     state_indices, commit_lens,
     final_state_indices, boundary_state_indices=None, boundary_recovery_lens=None,
     *, conv_state_layout,
-) -> None
+)  # returns (initial_state, conv_state)
 ```
 
 Python 的两个边界参数成对使用。同时省略或同时传 `None` 时，所有请求只写最终状态和最终卷积历史，等价于边界块号全为 `-1`、边界恢复长度全为 `0`。若只有部分请求需要快照，显式传入两个向量，并对其余请求使用 `(-1, 0)`。
 
-调用前应将当前线程的 NPU 设备设为输入张量所在设备，适配层从该设备取得当前 stream。多卡约定见[设备与 stream](../../../../../../docs/architecture/torch-npu-decoupled-architecture.md)。Python 异步入队并返回 `None`。同一 stream 的后续操作按顺序看到两类状态的更新。跨 stream 消费者须等待融合 Stage 完成事件。
+调用前应将当前线程的 NPU 设备设为输入张量所在设备，适配层从该设备取得当前 stream。多卡约定见[设备与 stream](../../../../../../docs/architecture/torch-npu-decoupled-architecture.md)。Python 异步入队并返回二元组 `(initial_state, conv_state)`，两项分别是调用方传入的原对象。同一 stream 的后续操作按顺序看到两类状态的更新。跨 stream 消费者须等待融合 Stage 完成事件。
 
 ### 4.2 调用示例
 
@@ -197,7 +197,7 @@ KDA 块 2 保存第 2 步后的状态，块 1 保存第 4 步后的状态。卷�
 
 首版目标为 A2 `ascend910b`、A3 `ascend910_93` 与 A5 `ascend950` 前向推理。A5 的输入 dtype 和精度组合须通过 A5 验证矩阵后方可声明支持。所有张量使用同一设备。Python Stable-ABI 以逐层列表接收状态、correction 和 conv_state，并在调用层提取地址及 stride。A2/A3 每 AIV 的静态 UB 分配为 148480 B，A5 为 230400 B，目标 UB 上限为 248 KiB。最终资源以各平台编译报告为准。[UB 详设](design.md#stage-0-统一-ub-分配)
 
-请求数组始终传入且 `B>=1`。`T=0` 为空请求，融合 Stage 跳过并忽略其余索引。ACLNN 返回的错误通过公开 Python 入口以 `RuntimeError` 上报。`conv_state_layout` 为必传关键字，仅接受 `PCW`、`PWC`。其他布局值转为内部码 `-1`，ACLNN 对非法布局码返回 `ACLNN_ERR_PARAM_INVALID`（`161002`），诊断包含 `conv_state_layout`、实际布局码及合法取值。`S>W` 同样由 ACLNN 报 `161002`，参数名为 `dimensions`。
+ACLNN 直调要求五个非空请求张量且 `B>=1`。仅一个边界指针为空时返回 `ACLNN_ERR_PARAM_INVALID`，两者都为空时返回 `ACLNN_ERR_PARAM_NULLPTR`。无需快照的直调请求传入值为 -1、0 的两个边界张量。Python 调用可成对省略两个边界数组。`T=0` 为空请求，融合 Stage 跳过并忽略其余索引。ACLNN 返回的错误通过公开 Python 入口以 `RuntimeError` 上报。`conv_state_layout` 为必传关键字，仅接受 `PCW`、`PWC`。其他布局值转为内部码 `-1`，ACLNN 对非法布局码返回 `ACLNN_ERR_PARAM_INVALID`（`161002`），诊断包含 `conv_state_layout`、实际布局码及合法取值。`S>W` 同样由 ACLNN 报 `161002`，参数名为 `dimensions`。
 
 Python 组装地址表时记录每个列表的长度，以及每组不同 shape、dtype、设备和可写状态梯度标志首次出现的层号。Stable 将这份 CPU 描述表传给 ACLNN。ACLNN 在创建 executor 前检查逐层约束、K/G 和五个请求张量，随后使用同一融合 kernel。违反这些参数约束时，Python 收到带 `161002`、参数名和失败原因的 `RuntimeError`。
 
