@@ -402,6 +402,7 @@ if [[ -n "${CI_SMOKE_CACHE_HOST_DIR:-}" ]] && mkdir -p "$CI_SMOKE_CACHE_HOST_DIR
     fi
 fi
 atk_smoke_ops=""
+model_ids=""
 # The workflow supplies the first parent of the merge actually being tested.
 # ops=... diagnostics only compile and do not enter the runtime stage.
 atk_base="${CI_ATK_BASE_SHA:-${NPU_CI_BASE_SHA:-}}"
@@ -414,6 +415,8 @@ if [[ -n "$atk_base" && "${CI_STAGE:-all}" == "all" && -z "${CI_OPS:-}" ]]; then
     esac
     atk_smoke_ops="$(python3 tests/atk/smoke/run.py affected --platform "$atk_arch" \
         --git-range "$atk_base" HEAD)"
+    model_ids="$(python3 ci/model_cases/affected.py --base "$atk_base" --platform "$platform")"
+    echo "[CI][MODELS] Selected on ${platform^^}: ${model_ids//$'\n'/ }"
     if [[ -n "$atk_smoke_ops" ]]; then
         echo "[CI][ATK] ${platform^^}: ${atk_smoke_ops//$'\n'/ }"
     else
@@ -482,6 +485,7 @@ docker run --rm \
     -e CI_SOC="${CI_SOC:-${NPU_SOC}}" \
     -e CI_OPS="${CI_OPS:-}" \
     -e CI_ATK_BASE_SHA="$atk_base" \
+    -e CI_MODEL_CASES="$model_ids" \
     -e CI_ATK_SMOKE_OPS="$atk_smoke_ops" \
     -e CI_JOBS="${CI_JOBS:-}" \
     -e CI_CPACK_JOBS="${CI_CPACK_JOBS:-}" \

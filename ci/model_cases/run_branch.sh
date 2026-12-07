@@ -43,9 +43,5 @@ configure_installed_fla_npu_opp
 export ATEN_CPU_CAPABILITY=default OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 KDA_BWD_ATK_CPU_THREADS=1
 export ATK_TASK_OUTPUT_PATH="${CI_TMPDIR}/model-atk"
 mkdir -p "$ATK_TASK_OUTPUT_PATH"
-if [[ -n "${CI_SMOKE_CACHE_DIR:-}" ]]; then
-    CI_SMOKE_RUNTIME="$(python3 ci/smoke_cache.py)" || CI_SMOKE_RUNTIME=""
-    export CI_SMOKE_RUNTIME
-fi
 python3 ci/model_cases/run.py --date "$(TZ=Asia/Shanghai date +%F)" \
     --platform "$CI_ACCURACY_PLATFORM" --device 0 --report-dir "$report"
