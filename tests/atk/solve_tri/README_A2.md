@@ -57,6 +57,12 @@ atk node --name npu_contract --backend npu --devices 0 \
 
 契约测试直接调用 ACLNN 第一阶段，每条负例检查返回码 161002、结构化错误码、参数名、实际值和期望值，拒绝后不得返回 workspace/executor。正向项通过 Stable 入口检查 TND/NTD 空序列、合法索引重排和压缩元数据的输出一致。必须核对全部 32 项成功，不能只看 ATK 退出码。
 
+在 A2/A3/A5 上检查 ACLNN 输出指针为空时的返回码：
+
+```bash
+python scripts/check_aclnn_contract.py --check-output-pointers --device 0
+```
+
 ## 性能与显存
 
 先以 `atk_solve_tri_a2_perf.json` 和 `executor_solve_tri_a2.py` 执行 CPU golden 的 `accuracy`，随后使用相同输入种子测性能：

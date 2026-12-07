@@ -1,6 +1,6 @@
 # SolveTri 接口契约
 
-本文记录当前独立 SolveTri 的公开参数与边界。调用方式见 [aclnnSolveTri.md](aclnnSolveTri.md)，内部实现见 [design.md](design.md)。
+本文记录当前独立 SolveTri 的公开参数与边界。内部实现见 [design.md](design.md)。
 
 ## 接口与计算
 
@@ -10,9 +10,32 @@ ACLNN 分两步调用：`aclnnSolveTriGetWorkspaceSize(x, cuSeqlens, chunkIndice
 
 ## 平台隔离
 
-本次新增的参数及变长元数据校验、结构化错误、workspace 计算和 kernel 优化仅用于 A2/A3。A5 沿用当前上游的 host 检查、workspace 计算和 kernel 行为；下述合法输入约束仍须满足，A2/A3 的非法输入拦截结果不代表 A5 的行为。
+各平台的 workspace 和执行方式见 [设计文档](design.md)。参数表列出所有平台的合法输入。部分 shape 和变长索引检查在 A2/A3 的 ACLNN 入口完成。
 
 注册配置使用独立的 `OpAICoreConfig`：A2/A3 的 `PrecisionReduceFlag` 为 `false`，A5 保留基线的 `true`。该字段属于混合精度类型选择策略，不是内部 FP32 运算开关。
+
+## 函数原型
+
+每个算子分为两段式接口，必须先调用 `aclnnSolveTriGetWorkspaceSize` 接口获取计算所需 workspace 大小以及包含了算子计算流程的执行器，再调用 `aclnnSolveTri` 接口执行计算。
+
+```cpp
+// 获取执行所需的 workspace 大小
+aclnnStatus aclnnSolveTriGetWorkspaceSize(
+    const aclTensor *x,
+    const aclIntArray *cuSeqlens,
+    const aclIntArray *chunkIndices,
+    const char *layout,
+    const aclTensor *xOut,
+    uint64_t *workspaceSize,
+    aclOpExecutor **executor);
+
+// 执行算子计算
+aclnnStatus aclnnSolveTri(
+    void *workspace,
+    uint64_t workspaceSize,
+    aclOpExecutor *executor,
+    aclrtStream stream);
+```
 
 ## 输入和输出
 
@@ -40,6 +63,31 @@ ACLNN 分两步调用：`aclnnSolveTriGetWorkspaceSize(x, cuSeqlens, chunkIndice
 
 序列 `i` 长度为 `L = cuSeqlens[i+1] - cuSeqlens[i]`，其 chunk 个数为 `L / C + (L % C != 0)`。`chunkIndices` 包含全部非空 chunk 各一次，`seq_id` 为 `cuSeqlens` 中的原始序列下标，`chunk_id` 从 0 开始；各对允许重排。示例：`cuSeqlens=[0, 0, 65]` 且 `C=64` 时，索引可为 `[1, 0, 1, 1]`，也可为 `[1, 1, 1, 0]`。
 
-## 异常
+## 返回状态
 
-A2/A3 的新增校验在调度计算前对必选指针为空或参数不满足约束返回对应的参数错误。A5 使用当前上游的检查范围和错误映射。返回状态分类见 [aclnnSolveTri.md](aclnnSolveTri.md)。设备执行错误和异步错误由 ACL 运行时返回或报告。
+| 状态 | 含义 |
+| --- | --- |
+| `ACLNN_SUCCESS` | 成功获取执行器或成功提交计算。 |
+| `ACLNN_ERR_PARAM_NULLPTR` | 必选指针为空。 |
+| `ACLNN_ERR_PARAM_INVALID` | dtype、shape、layout、连续性或变长元数据不满足要求。 |
+| 其他状态 | 执行器创建、调度或设备执行失败。 |
+
+调用失败时可通过 `aclGetRecentErrMsg()` 查看参数和原因。异步设备错误由 ACL 运行时报告。Python 入口通过异常报告调用失败。
+
+## 调用示例
+
+```python
+import torch
+import torch_npu
+from fla_npu.ops.ascendc import npu_solve_tri
+
+# 两个定长 chunk。每个 chunk 的输入为严格下三角矩阵。
+x = torch.zeros((1, 128, 1, 64), dtype=torch.float16, device="npu")
+y = npu_solve_tri(x, layout="bsnd")
+
+# 两个变长序列，第二个序列从不对齐的位置 61 开始。
+packed = torch.zeros((119, 1, 64), dtype=torch.float16, device="npu")
+y_packed = npu_solve_tri(
+    packed, layout="tnd", cu_seqlens=[0, 61, 119], chunk_indices=[0, 0, 1, 0]
+)
+```

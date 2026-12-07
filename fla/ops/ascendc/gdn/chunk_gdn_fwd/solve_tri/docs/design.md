@@ -50,3 +50,9 @@ A5 沿用当前上游按运行时 `DAV_3510` 分配的公式：C=16 为零，C=3
 ## 尚需设备证据
 
 完整 V2 设计评审仍需补齐各路径 L1/UB 绝对地址、活跃区间和容量、逐 stage 搬运量与同步资源闭环，以及目标 shape 的同口径性能和额外显存测量。没有这些数据时，不应将本文视作资源、性能或同步正确性的设备验证结论。
+
+## TilingKey 与 A5 chunk128 同步
+
+`op_kernel/solve_tri_tiling_key.h` 声明 Host 和 Kernel 共用的实例。常规 key 与末维 chunk 大小相同，A2/A3 另保留 key 1 作为旧的运行时矩阵大小分派入口。
+
+A5 chunk128 中，Cube 用 `kWorkspaceReady` 交接可写的 L1，两个 AIV 通过 `kLeavesReady` 发布叶子结果，辅助矩阵由单个 AIV 通过 `kAuxReady` 发布。核内事件以生产与消费流水命名，独立的叶子写回事件与复用事件使用不同槽位。
