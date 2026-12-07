@@ -1,0 +1,53 @@
+"""Build an optional CANN-only direct stage library (no PyTorch C++ ABI)."""
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+from generate import ENTRIES, ROOT, generate
+from check_tiling_abi import check_tiling_abi
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stage", choices=ENTRIES, required=True)
+    parser.add_argument("--soc", choices=("ascend910b", "ascend950"), required=True)
+    parser.add_argument("--beta", choices=("bf16", "fp32"), default="fp32")
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+    cann_home = os.environ.get("ASCEND_HOME_PATH")
+    if not cann_home:
+        parser.error("Source CANN set_env.sh first: ASCEND_HOME_PATH is not set")
+    if args.out.suffix != ".so":
+        parser.error("--out must name a .so library, separate from generated source")
+    cann = Path(cann_home)
+    compiler = shutil.which("bisheng")
+    if compiler is None:
+        parser.error("Source CANN set_env.sh first: bisheng is not on PATH")
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    check_tiling_abi(args.stage, args.out.parent)
+    source = args.out.with_suffix(".cpp")
+    source.write_text(generate(args.stage, args.beta), encoding="utf-8")
+    include = [ROOT, ROOT / "common/include", ROOT / "fla/ops/ascendc/common",
+               ROOT / "third_party/catlass/include", cann / "include",
+               cann / "include/ascendc", cann / "pkg_inc",
+               cann / "pkg_inc/op_common", cann / "pkg_inc/op_common/op_host"]
+    # A failed compile must not replace a previously working shared object.
+    with tempfile.TemporaryDirectory(prefix=".fla-direct-", dir=args.out.parent) as tmp:
+        library = Path(tmp) / args.out.name
+        command = [compiler, "-xasc", "-std=c++17", "-O3", "-fPIC", "-shared",
+                   "--cce-auto-sync=off",
+                   "--npu-arch=" + ("dav-3510" if args.soc == "ascend950" else "dav-2201"),
+                   *["-I" + str(path) for path in include], str(source),
+                   "-L" + str(cann / "lib64"), "-lascendcl", "-lruntime",
+                   "-o", str(library)]
+        subprocess.run(command, check=True)
+        os.replace(library, args.out)
+
+
+if __name__ == "__main__":
+    main()
