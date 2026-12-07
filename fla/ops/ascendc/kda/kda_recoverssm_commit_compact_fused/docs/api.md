@@ -64,7 +64,7 @@ decay[t,j] = exp(g[d,src,hk,t,j])
 S[t+1,v,j] = S[t,v,j]*decay[t,j] + correction[d][src,hv,t,v]*k[d,src,hk,t,j]
 ```
 
-key 归一化和门控在 Verify 阶段完成，commit 不再重算。递推全程 FP32，边界状态在处理满 `boundary_recovery_len` 个 token 后取样，最终状态在处理满 `commit_len` 个 token 后取样。A2/A3 对修正项乘法与加法分别舍入；A5 的 FP32 状态使用融合乘加，BF16 状态使用分别舍入。两个取样分别写入对应目标块，写回 dtype 与 state 一致。BF16 输出在各快照写回时按最近偶数舍入，后续递推继续使用 FP32 状态。未写块保持原字节。
+key 归一化和门控在 Verify 阶段完成，commit 不再重算。递推全程 FP32，边界状态在处理满 `boundary_recovery_len` 个 token 后取样，最终状态在处理满 `commit_len` 个 token 后取样。A2/A3 对修正项乘法与加法分别舍入；A5 对所有状态类型均使用 FP32 融合乘加。两个取样分别写入对应目标块，写回 dtype 与 state 一致。BF16 输出在各快照写回时按最近偶数舍入，后续递推继续使用 FP32 状态。未写块保持原字节。
 
 KDA 状态写回完成后，卷积阶段按同一请求的 `src`、`dst`、`boundary`、有效提交长度 `T` 和边界长度 `L` 复制卷积历史，保持输入 dtype 和元素位模式。对每层、每个通道 `c` 和 `0<=u<F`，执行以下复制。
 

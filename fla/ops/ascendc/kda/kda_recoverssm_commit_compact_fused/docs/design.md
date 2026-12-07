@@ -53,7 +53,7 @@ decay[t,j] = exp(g[hk,t,j])
 X[t+1,v,j] = X[t,v,j] * decay[t,j] + correction[hv,t,v] * k[hk,t,j]
 ```
 
-最终目标块接收 `X[T]`，有效边界目标块接收 `X[L]`。CPU 标杆按目标平台选择修正项的舍入方式。A2/A3 及 A5 的 BF16 状态使用分别舍入的 FP32 乘法和加法。A5 的 FP32 状态先将旧状态乘衰减舍入为 FP32，再将修正项乘积与衰减后的状态相加。标杆用 FP64 保存这项乘积及求和中间值，再转回 FP32。两处输出按 initial_state dtype 写回，BF16 使用最近偶数舍入。保存边界后，仍用 FP32 递推状态继续计算。L=T 时两个目标写入同一时刻的状态。未写块逐位保留。
+最终目标块接收 `X[T]`，有效边界目标块接收 `X[L]`。CPU 标杆按目标平台选择修正项的舍入方式。A2/A3 使用分别舍入的 FP32 乘法和加法。A5 的所有状态类型先将旧状态乘衰减舍入为 FP32，再将修正项乘积与衰减后的状态相加。标杆用 FP64 保存这项乘积及求和中间值，再转回 FP32。两处输出按 initial_state dtype 写回，BF16 使用最近偶数舍入。保存边界后，仍用 FP32 递推状态继续计算。L=T 时两个目标写入同一时刻的状态。未写块逐位保留。
 
 上游将接受数量限制在非负值、请求实际 query 长度和 speculative window 内。合法块号属于 `[0,P)`，有效长度满足 `0 <= T <= S`，S 不设固定上限。存在边界时须满足 `1 <= L <= T`，且边界与最终目标不同。同一请求的源块可与其中一个目标重合。多个请求可共享只读源块，各自写入范围必须互斥，并避开其他请求的源块。调用方负责保证这些跨请求约束及输入值域。
 
@@ -138,7 +138,7 @@ work 和地址用 64 位计算，除法向下取整。请求数组始终存在�
 
 k、g 和 correction 使用双缓冲 token 输入槽。A2/A3 每槽容纳 16 个 token；A5 每槽容纳 8 个 token。每个 token 计算 `decay=exp(g)`，逐行广播 `correction[t,v]`，更新负责的 V 行及完整 128 列。按输入槽容量分批加载并递推，循环复用输入槽，不限制总 token 数。A2/A3 对单个 token 使用 Brcb 将 64 个 correction 行系数各自广播到一个 32 B 块。两组 64 列的向量指令沿 64 行重复，先用 Mul 就地计算衰减后的状态，再用 MulAddDst 将校正系数与 key 的乘积累加到 live 状态。到达第 L 步时写回边界快照；通用重放路径直接从 live 写出 FP32 状态，或将 BF16 快照转换到 boundary_state 槽后写回。第 T 步完成后写最终状态。L=T 时两个目标接收同一状态。
 
-A2 和 A5 的所有 dtype 组合均使用平台原生 Exp 计算每个 token 的 128 个 gate 衰减因子，供该 head 的全部 V 行复用。A5 先以 FP32 计算 state × decay，FP32 状态通过 MulAddDst 融合累加 correction × k，BF16 状态则分别计算乘法与加法。conv 的 dtype 只影响卷积历史池。BF16 输入扩展仍使用 scratch 的低地址区。
+A2 和 A5 的所有 dtype 组合均使用平台原生 Exp 计算每个 token 的 128 个 gate 衰减因子，供该 head 的全部 V 行复用。A5 先以 FP32 计算 state × decay，所有状态类型均通过 MulAddDst 在 FP32 中融合累加 correction × k。conv 的 dtype 只影响卷积历史池。BF16 输入扩展仍使用 scratch 的低地址区。
 
 任一 dtype 组合的请求的接受长度能放进一个输入槽时（A2/A3 为 1–16，A5 为 1–8），以 head 为单位交替使用两组 live、k、g 和 correction 槽。Vector 递推当前 head 时，MTE2 可以向另一组槽预取下一个 head。k/g 的 token 步长为 256 且 correction 的 token 步长为 128 时，三组输入各用一条 DMA。A2/A3 每个 token 只搬本核的 64 行 correction，A5 搬连续的全部 128 行。其它步长按实际视图逐 token 搬运。当前 head 最终状态的写回可以延续到下一 head，MTE3→MTE2 保护 live 槽复用。FP32 状态的各 head 共用一个 boundary_state 槽，L<T 时先等待上一份快照写完，再复制当前状态并异步写回；L=T 时直接从 live 槽写两个目标。工作项末尾统一等待写回。A5 以最后一个 head 实际使用的槽决定下一项的起始槽，支持奇数、偶数 head 以及短、长请求交替。
 

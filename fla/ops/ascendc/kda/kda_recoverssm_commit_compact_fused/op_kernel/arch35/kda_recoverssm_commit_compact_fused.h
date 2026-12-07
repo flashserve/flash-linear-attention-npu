@@ -8,9 +8,8 @@
 
 namespace KdaRecoverssm
 {
-template <bool FusedUpdate>
-__simd_vf__ inline void ReplayToken(__ubuf__ float *state, __ubuf__ float *key, __ubuf__ float *gate,
-                                    __ubuf__ float *correction)
+__simd_vf__ inline void UpdateStateVector(__ubuf__ float *state, __ubuf__ float *key, __ubuf__ float *gate,
+                                          __ubuf__ float *correction)
 {
     using namespace AscendC::MicroAPI;
     constexpr uint16_t lanes = 64;
@@ -27,21 +26,14 @@ __simd_vf__ inline void ReplayToken(__ubuf__ float *state, __ubuf__ float *key, 
 #pragma unroll 1
     for (uint16_t row = 0; row < A5Rows; ++row) {
         auto rowPtr = state + row * KeyDim;
-        RegTensor<float> value0, value1, factor, update0, update1;
+        RegTensor<float> value0, value1, factor;
         LoadAlign(value0, rowPtr);
         LoadAlign(value1, rowPtr + lanes);
         LoadAlign<float, LoadDist::DIST_BRC_B32>(factor, correction + row);
         Mul(value0, value0, decay0, mask);
         Mul(value1, value1, decay1, mask);
-        if constexpr (FusedUpdate) {
-            MulAddDst(value0, factor, k0, mask);
-            MulAddDst(value1, factor, k1, mask);
-        } else {
-            Mul(update0, factor, k0, mask);
-            Mul(update1, factor, k1, mask);
-            Add(value0, value0, update0, mask);
-            Add(value1, value1, update1, mask);
-        }
+        MulAddDst(value0, factor, k0, mask);
+        MulAddDst(value1, factor, k1, mask);
         StoreAlign(rowPtr, value0, mask);
         StoreAlign(rowPtr + lanes, value1, mask);
     }
@@ -566,8 +558,7 @@ private:
     __aicore__ inline void ReplayToken(LocalTensor<float> live, LocalTensor<float> key, LocalTensor<float> gate,
                                        LocalTensor<float> correction)
     {
-        constexpr bool fp32State = std::is_same_v<State, float>;
-        KdaRecoverssm::ReplayToken<fp32State>(
+        UpdateStateVector(
             reinterpret_cast<__ubuf__ float *>(live.GetPhyAddr()), reinterpret_cast<__ubuf__ float *>(key.GetPhyAddr()),
             reinterpret_cast<__ubuf__ float *>(gate.GetPhyAddr()),
             reinterpret_cast<__ubuf__ float *>(correction.GetPhyAddr()));
