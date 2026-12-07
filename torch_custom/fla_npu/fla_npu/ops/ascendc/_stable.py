@@ -1321,6 +1321,50 @@ def _canonical_chunk_indices(cu_seqlens, chunk_size):
     return indices
 
 
+def _compact_gdn_packed_l2norm(q, cu_seqlens, chunk_indices, chunk_size):
+    """Drop empty sequences without moving tokens and return their state mapping."""
+    if cu_seqlens is None or q.device.type != "npu" or q.dtype != _modules()[0].float16:
+        return cu_seqlens, chunk_indices, None, 0
+    offsets, _ = _normalize_chunk_metadata(cu_seqlens, None)
+    if not any(start == end for start, end in zip(offsets, offsets[1:])):
+        return cu_seqlens, chunk_indices, None, 0
+    torch = _modules()[0]
+    if not str(torch.npu.get_device_name(q.device)).startswith(
+            ("Ascend910B", "Ascend910C", "Ascend910_93")):
+        return cu_seqlens, chunk_indices, None, 0
+
+    if not offsets or offsets[0] != 0 or any(a > b for a, b in zip(offsets, offsets[1:])):
+        raise ValueError("GDN packed offsets must start at zero and be nondecreasing.")
+    live = [i for i, (a, b) in enumerate(zip(offsets, offsets[1:])) if a < b]
+    if not live:
+        raise ValueError("GDN packed L2Norm requires at least one non-empty sequence.")
+    if chunk_indices is not None:
+        _, entries = _normalize_chunk_metadata(None, chunk_indices)
+        if list(entries) != _canonical_chunk_indices(offsets, chunk_size):
+            raise ValueError("GDN packed L2Norm requires canonical chunk indices with empty sequences.")
+    compact = [0, *(offsets[i + 1] for i in live)]
+    indices = torch.tensor(live, device=q.device, dtype=torch.int64)
+    return compact, _canonical_chunk_indices(compact, chunk_size), indices, len(offsets) - 1
+
+
+def _select_gdn_packed_state(state, live, sequence_count):
+    if state is None:
+        return None
+    if state.ndim != 4 or state.shape[0] != sequence_count:
+        raise ValueError("GDN packed state must have one row per original sequence.")
+    return state.index_select(0, live)
+
+
+def _restore_gdn_packed_state(state, empty_values, live, sequence_count):
+    if state is None or live is None:
+        return state
+    if empty_values is None:
+        result = state.new_zeros((sequence_count, *state.shape[1:]))
+    else:
+        result = empty_values.to(state.dtype).clone()
+    return result.index_copy_(0, live, state)
+
+
 def npu_chunk_fwd_h(k, w, u, *, g=None, gk=None, initial_state=None,
                     output_final_state=False, chunk_size=64,
                     save_new_value=True, cu_seqlens=None, chunk_indices=None,
@@ -1808,6 +1852,13 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
         raise RuntimeError(
             "npu_chunk_gated_delta_rule_fwd: a_log and dt_bias must be None "
             "while gate-in-kernel is unsupported.")
+    original_state = initial_state
+    live, sequence_count = None, 0
+    if chunk_size == 64 and use_qk_l2norm_in_kernel and not state_v_first:
+        cu_seqlens, chunk_indices, live, sequence_count = _compact_gdn_packed_l2norm(
+            q, cu_seqlens, chunk_indices, chunk_size)
+        if live is not None:
+            initial_state = _select_gdn_packed_state(initial_state, live, sequence_count)
     if scale is None:
         scale = float(k.shape[-1]) ** -0.5
     # DAV_2201 Cube and Vector buffers require a 32-byte feature stride.
@@ -1864,7 +1915,7 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
         bool(return_intermediate_states), bool(state_v_first),
         _current_stream_ptr(),
     )
-    if q is original_q and not transpose_state:
+    if q is original_q and not transpose_state and live is None:
         return outputs
     o, ht, g_cumsum, a, beta_eff, h, q_hat, k_hat, q_rstd, k_rstd = outputs
     if q is not original_q:
@@ -1879,6 +1930,7 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
         if transpose_state:
             ht = ht.transpose(-1, -2)
         ht = ht.contiguous()
+    ht = _restore_gdn_packed_state(ht, original_state, live, sequence_count)
     return o, ht, g_cumsum, a, beta_eff, h, q_hat, k_hat, q_rstd, k_rstd
 
 
@@ -2052,6 +2104,14 @@ def npu_chunk_gated_delta_rule_bwd(
             "npu_chunk_gated_delta_rule_bwd: use_gate_in_kernel=True is not "
             "supported.")
     cu_seqlens, chunk_indices = _normalize_chunk_metadata(cu_seqlens, chunk_indices)
+    original_dht = dht
+    live, sequence_count = None, 0
+    if chunk_size == 64 and use_qk_l2norm_in_kernel and not state_v_first:
+        cu_seqlens, chunk_indices, live, sequence_count = _compact_gdn_packed_l2norm(
+            q, cu_seqlens, chunk_indices, chunk_size)
+        if live is not None:
+            initial_state = _select_gdn_packed_state(initial_state, live, sequence_count)
+            dht = _select_gdn_packed_state(dht, live, sequence_count)
     if cu_seqlens and not chunk_indices:
         chunk_indices = _canonical_chunk_indices(cu_seqlens, chunk_size)
     logical_dim = k.shape[-1] if getattr(k, "ndim", 0) == 4 else 0
@@ -2107,7 +2167,7 @@ def npu_chunk_gated_delta_rule_bwd(
         bool(state_v_first),
         _current_stream_ptr(),
     )
-    if not (aligned or transpose_state):
+    if not (aligned or transpose_state or live is not None):
         return outputs
     dq, dk, dv, d_beta, d_g, dh0, d_a_log, d_dt_bias = outputs
     if aligned:
@@ -2118,6 +2178,7 @@ def npu_chunk_gated_delta_rule_bwd(
         if transpose_state:
             dh0 = dh0.transpose(-1, -2)
         dh0 = dh0.contiguous()
+    dh0 = _restore_gdn_packed_state(dh0, original_dht, live, sequence_count)
     return dq, dk, dv, d_beta, d_g, dh0, d_a_log, d_dt_bias
 
 
