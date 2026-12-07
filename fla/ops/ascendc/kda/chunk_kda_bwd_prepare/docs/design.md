@@ -319,3 +319,12 @@ HV-flat four-head scheduling and exclusive output ownership. No scratch, buffer,
 event or arithmetic change is introduced; A2 scratch remains 65536*blockDim bytes.
 The GVA entry checks the ratio/head invariant before processing shared helpers.
 A5 source is adapted but only A2 910B3 can be validated on this server.
+
+## A5 dq_raw 补偿归约修复（2026-12-04）
+
+BF16 dO/h 的 K=128 点积原先使用一次 FP32 Cube 累加。抵消后接近零的输出对舍入顺序敏感，固定回归 seed20261317 出现小值域错误计数3对1、超过原阈值2。
+A5 Q 路径改为四个 K32 独立 FP32 部分和，AIV 按固定顺序做 Kahan 补偿合并，最终仅一次 FP32 GM 写回。A/D、数学公式、阈值、输入、其它架构不变。
+
+每段从同一份 L1 dO/h 子块重新打包到紧凑 L0：不能直接将完整 L0 矩阵子视图交给忽略逻辑stride的 MMAD。段间通过 M_MTE1 确认读取结束，L0C 经既有 M_FIX/FIX_M 复用。每段复用 Q READY/FREE；前三段由 PIPE_V 消费后发布FREE，最后一段在 qSum 的 MTE3 完成后发布FREE，保护下一task的sum/comp复用。
+
+每个AIV新增 qSum/qComp 各32KiB，放在原dRaw之后，原AIC handoff偏移不变；总UB为192KiB，有编译期容量断言。无新增GM workspace/原子归约。L1/L0容量不变；Q多三次MMAD与L0C→UB传输并重载L0，存在性能成本，必须按原模型shape实测，不宣称优化性能。

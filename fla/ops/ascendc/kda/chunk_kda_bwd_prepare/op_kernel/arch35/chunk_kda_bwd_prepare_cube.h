@@ -167,7 +167,8 @@ public:
     }
 
 private:
-    // DA keeps dO in L0A; DQ reuses and releases it; DV releases the L1 head slot.
+    // DA keeps dO in L0A; DQ repacks reduction tiles and releases it;
+    // DV releases the L1 head slot.
     enum class Formula { DA, DQ, DV };
 
     using ArchTag = Catlass::Arch::Ascend950;
@@ -404,31 +405,56 @@ private:
         // L0C ownership is already protected by the explicit M_FIX/FIX_M
         // events below. Keep MMAD/FixPipe unit-flag synchronization disabled
         // so the two mechanisms do not serialize the same dependency twice.
-        tileMmad(tileL0C, tileL0A, tileL0B, m, n, k, true, 0);
+        constexpr uint32_t PARTS = FORMULA == Formula::DQ ? 4U : 1U;
+        for (uint32_t part = 0; part < PARTS; ++part) {
+            const uint32_t partK = k / PARTS;
+            if (part != 0U) {
+                AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(l0cFree_[slot]);
+            }
+            if constexpr (FORMULA == Formula::DQ) {
+                // MMAD consumes compact L0 matrices: a subview of the full
+                // reduction has the wrong fractal pitch, so repack each tile.
+                auto srcA = tla::GetTile(tensorL1A, tla::MakeCoord(0, part * partK), tla::MakeShape(m, partK));
+                auto srcB = tla::GetTile(tensorL1B, tla::MakeCoord(part * partK, 0), tla::MakeShape(partK, n));
+                auto dstA = tla::MakeTensor(l0A, tla::MakeLayout<DT, LayoutL0A>(m, partK), Catlass::Arch::PositionL0A{});
+                auto dstB = tla::MakeTensor(l0B, tla::MakeLayout<DT, LayoutL0B>(partK, n), Catlass::Arch::PositionL0B{});
+                auto compactA = tla::GetTile(dstA, tla::MakeCoord(0, 0), tla::MakeShape(m, partK));
+                auto compactB = tla::GetTile(dstB, tla::MakeCoord(0, 0), tla::MakeShape(partK, n));
+                copyL1ToL0A(compactA, srcA);
+                copyL1ToL0B(compactB, srcB);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0Ready_[slot]);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0Ready_[slot]);
+                tileMmad(tileL0C, compactA, compactB, m, n, partK, true, 0);
+                AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0BFree_[slot]);
+                AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BFree_[slot]);
+            } else {
+                tileMmad(tileL0C, tileL0A, tileL0B, m, n, k, true, 0);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::M_FIX>(l0cReady_[slot]);
+            AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(l0cReady_[slot]);
+            const uint64_t flagOffset =
+                static_cast<uint64_t>(aivIdx) * KDA_PREPARE_SUBBLOCK_FLAG_STRIDE;
+            AscendC::CrossCoreWaitFlag<KDA_PREPARE_CROSS_CORE_MODE, PIPE_FIX>(
+                freeFlag + flagOffset);
+            auto aivUb = resource.ubBuf.template GetBufferByByte<OutT>(aivUbOffset);
+            auto tensorC = tla::MakeTensor(
+                aivUb, tla::MakeLayout<OutT, LayoutC>(m, cStride), Catlass::Arch::PositionUB{});
+            auto blockC = tla::GetTile(
+                tensorC, tla::MakeCoord(0, 0), tla::MakeShape(m, n));
+            using CopyL0CToUB =
+                typename DirectTileCopy::template CopyL0CToDst<decltype(blockC)>;
+            // Direct handoff to the target AIV: L0C is reusable as soon as FixPipe has
+            // filled UB; the target AIV publishes FREE only after its last use.
+            CopyL0CToUB{}(blockC, tileL0C, static_cast<uint8_t>(aivIdx), 0);
+            AscendC::CrossCoreSetFlag<KDA_PREPARE_CROSS_CORE_MODE, PIPE_FIX>(
+                readyFlag + flagOffset);
+            AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0cFree_[slot]);
+        }
         if constexpr (FORMULA != Formula::DA) {
             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AFree_[l0ASlot]);
         }
         AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0BFree_[slot]);
-        AscendC::SetFlag<AscendC::HardEvent::M_FIX>(l0cReady_[slot]);
-        AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(l0cReady_[slot]);
 
-        const uint64_t flagOffset =
-            static_cast<uint64_t>(aivIdx) * KDA_PREPARE_SUBBLOCK_FLAG_STRIDE;
-        AscendC::CrossCoreWaitFlag<KDA_PREPARE_CROSS_CORE_MODE, PIPE_FIX>(
-            freeFlag + flagOffset);
-        auto aivUb = resource.ubBuf.template GetBufferByByte<OutT>(aivUbOffset);
-        auto tensorC = tla::MakeTensor(
-            aivUb, tla::MakeLayout<OutT, LayoutC>(m, cStride), Catlass::Arch::PositionUB{});
-        auto blockC = tla::GetTile(
-            tensorC, tla::MakeCoord(0, 0), tla::MakeShape(m, n));
-        using CopyL0CToUB =
-            typename DirectTileCopy::template CopyL0CToDst<decltype(blockC)>;
-        // Direct handoff to the target AIV: L0C is reusable as soon as FixPipe has
-        // filled UB; the target AIV publishes FREE only after its last use.
-        CopyL0CToUB{}(blockC, tileL0C, static_cast<uint8_t>(aivIdx), 0);
-        AscendC::CrossCoreSetFlag<KDA_PREPARE_CROSS_CORE_MODE, PIPE_FIX>(
-            readyFlag + flagOffset);
-        AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0cFree_[slot]);
     }
 
     __aicore__ inline void InitEvents()

@@ -28,3 +28,5 @@ MSS retains 690 FFTS_BASE_ADDR register warnings; no memory errors were reported
 Model-shape accuracy: M1 and M2 authorized probe both pass all three outputs using the performance seeds and attributes. See model_accuracy_report.md.
 
 PR preparation (2026-11-25): ported onto upstream main fc0bc08e, retaining upstream A6 support and structured diagnostics. Host ratio/key test and 200/20/2 manifest checks passed after port. Full NPU rebuild/regression has not been repeated on the ported tree; device results above belong to the original isolated implementation based on c4ca9684.
+
+2026-12-04 A5 precision repair: ordinary dense BNSD / variable NTD independent matrix 200/200 accuracy,20/20 determinism,20/20 final sanitizer; fixed-seed old193 regression passes unchanged thresholds. A5 DQ uses four compact K32 partials and compensated FP32 merge;192KiB AIV UB. M1/M2 model accuracy2/2. Performance medians2102.629us /3060.1375us,5x20 samples; M2 max7096.821us retained. No native baseline or DO_TOKEN_MAJOR compatibility acceptance claimed. Original200 mixed-layout suite remains preserved separately.
