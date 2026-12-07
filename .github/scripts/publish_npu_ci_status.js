@@ -176,13 +176,13 @@ module.exports = async function publishNpuCiStatus({ github, context, core }) {
       ['CI_SOC', platform.soc],
       ['FLA_NPU_SOC', platform.soc],
       ['CI_RUN_STANDALONE_WHEEL_LAYOUT_CHECK', 'true'],
+      ['CI_REQUIRE_PRELOADED_IMAGE', 'false'],
       ['CI_STAGE', failedStage || 'all'],
     ];
     if (platform.key === 'a5') {
       assignments.push(
         ['CI_IMAGE', 'fla-npu-ci:9.1.0-950'],
-        ['CI_DOCKERFILE', 'ci/Dockerfile.ascend950'],
-        ['CI_REQUIRE_PRELOADED_IMAGE', 'true']
+        ['CI_DOCKERFILE', 'ci/Dockerfile.ascend950']
       );
     } else {
       assignments.push(
