@@ -100,7 +100,7 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdSparse(gert::TilingContext *conte
                     GDN_OP_LOGE("ChunkGatedDeltaRuleFwd", "Sparse key64 requires BF16 q/k/v."),
                     return ge::GRAPH_FAILED);
     }
-    for (size_t index : {size_t(3), size_t(5), size_t(10), size_t(11)}) {
+    for (size_t index : {size_t(3), size_t(5)}) {
         const auto *desc = context->GetOptionalInputDesc(index);
         OP_CHECK_IF((index < 6 && desc == nullptr) ||
                         (desc != nullptr && desc->GetDataType() != ge::DT_FLOAT),
@@ -113,13 +113,6 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdSparse(gert::TilingContext *conte
                     (oLayout != nullptr && *oLayout != 1),
                 GDN_OP_LOGE("ChunkGatedDeltaRuleFwd", "Sparse key64 requires BNSD input and BSND output."),
                 return ge::GRAPH_FAILED);
-    for (size_t index : {size_t(10), size_t(11)}) {
-        const auto *shape = context->GetOptionalInputShape(index);
-        OP_CHECK_IF(shape != nullptr && !SparseShape(shape, {hv}),
-                    GDN_OP_LOGE("ChunkGatedDeltaRuleFwd", "Invalid optional gate input %zu.", index),
-                    return ge::GRAPH_FAILED);
-    }
-
     const auto *cu = context->GetOptionalInputShape(8);
     const auto *indices = context->GetOptionalInputShape(9);
     const bool varlen = cu != nullptr;
@@ -233,8 +226,7 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdSparse(gert::TilingContext *conte
     td.chainCount = static_cast<uint32_t>(totalChains);
     td.maxChunks = plan.maxChunks;
     td.launchGroups = plan.launchGroups;
-    td.gateSoftplus = context->GetOptionalInputShape(10) != nullptr ||
-                      context->GetOptionalInputShape(11) != nullptr;
+    td.gateSoftplus = 0;
     td.betaSigmoid = betaSigmoid;
     td.allowNegEigval = SparseBool(attrs, 8);
     td.useExp2 = SparseBool(attrs, 14);
@@ -247,8 +239,8 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdSparse(gert::TilingContext *conte
     td.storeFinalState = SparseBool(attrs, 0);
     td.stateVFirst = SparseBool(attrs, 7);
     td.varlen = varlen;
-    td.hasALog = context->GetOptionalInputShape(10) != nullptr;
-    td.hasDtBias = context->GetOptionalInputShape(11) != nullptr;
+    td.hasALog = 0;
+    td.hasDtBias = 0;
     td.reserved = std::getenv("GDN_SPARSE_DEBUG_APRIME") != nullptr ? 1U
                   : (std::getenv("GDN_SPARSE_DEBUG_OL") != nullptr ? 2U
                   : (std::getenv("GDN_SPARSE_DEBUG_OS") != nullptr ? 3U

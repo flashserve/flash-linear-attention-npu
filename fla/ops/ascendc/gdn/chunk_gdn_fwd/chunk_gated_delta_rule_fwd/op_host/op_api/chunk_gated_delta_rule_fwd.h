@@ -11,8 +11,6 @@
 namespace l0op {
 
 struct ChunkGatedDeltaRuleFwdPrepareArgs {
-    const aclTensor *aLog;
-    const aclTensor *dtBias;
     const aclTensor *qHat;
     const aclTensor *kHat;
     const aclTensor *qRstd;

@@ -1476,19 +1476,16 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
                                  : TransposeContiguous(betaUsed, {0, 2, 1}, executorPtr);
     GDN_STAGE_CHECK(gRaw != nullptr && betaBht != nullptr, 169102);
 
-    // Ascend950 fused key64: one self-contained kernel replaces the
-    // Prepare + FwdH + FwdO composition for the chunk64 contract. A2/A3 and
-    // A6 (DAV_2201/DAV_9201) keep the existing composition unchanged.
-    const bool fusedGateDtypes =
-        (params.aLogOptional == nullptr || params.aLogOptional->GetDataType() == DataType::DT_FLOAT) &&
-        (params.dtBiasOptional == nullptr || params.dtBiasOptional->GetDataType() == DataType::DT_FLOAT);
+    // Fused key64 has no a_log/dt_bias inputs; non-null gate-in-kernel
+    // parameters keep main's Prepare/H/O composition.
+    const bool fusedGateAbsent = params.aLogOptional == nullptr && params.dtBiasOptional == nullptr;
     // The fused kernel writes `o` directly; keep the composition for strided
     // public outputs that would need a separate contiguous staging tensor.
     const bool fusedOutputDirect = IsContiguous(params.oOut) && params.oOut->GetViewOffset() == 0;
     // Sparse key64 supports Hv/Hk in [1,4]; main's Prepare path covers the
     // wider [1,16] range, so larger ratios keep the existing composition.
     const bool fusedHeadRatio = hq > 0 && hv <= hq * 4;
-    if (UsePreparePath(params) && IsAscend950() && fusedGateDtypes && fusedOutputDirect &&
+    if (UsePreparePath(params) && IsAscend950() && fusedGateAbsent && fusedOutputDirect &&
         fusedHeadRatio && params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64) {
         const aclTensor *gFused = params.g->GetDataType() == DataType::DT_FLOAT
                                       ? params.g
@@ -1558,7 +1555,7 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
         GDN_STAGE_CHECK(qHead != nullptr && kHead != nullptr && vHead != nullptr, 169108);
 
         const l0op::ChunkGatedDeltaRuleFwdPrepareArgs prepareArgs{
-            params.aLogOptional, params.dtBiasOptional, qHat, kHat, qRstd, kRstd,
+            qHat, kHat, qRstd, kRstd,
             betaEffBht, h, nullptr, nullptr, nullptr, gCumsumBht, params.useQkL2norm,
             params.useExp2, params.betaEffOutOptional != nullptr,
             params.aOutOptional != nullptr, params.hOutOptional != nullptr,

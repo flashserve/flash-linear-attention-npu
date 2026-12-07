@@ -41,13 +41,6 @@ public:
             .Format(formats).UnknownShapeFormat(formats).AutoContiguous();
         this->Input("chunk_indices").ParamType(OPTIONAL).ValueDepend(OPTIONAL).DataType(indexTypes)
             .Format(formats).UnknownShapeFormat(formats).AutoContiguous();
-        // Sparse key64 does Prepare/H/O inside one kernel, so the optional
-        // gate-in-kernel inputs live on this OpDef as well. Existing callers
-        // pass nullptr; the launcher keeps the slots.
-        this->Input("a_log").ParamType(OPTIONAL).DataType(gateTypes).Format(formats)
-            .UnknownShapeFormat(formats).AutoContiguous();
-        this->Input("dt_bias").ParamType(OPTIONAL).DataType(gateTypes).Format(formats)
-            .UnknownShapeFormat(formats).AutoContiguous();
 
         this->Output("o").ParamType(REQUIRED).DataType(inputTypes).Format(formats)
             .UnknownShapeFormat(formats);

@@ -13,21 +13,20 @@ arguments, not chunk size alone:
 - `chunk_size == 64`
 - Ascend 950 / arch35
 - BF16 q/k/v/output; FP32 gate and beta after the wrapper's existing casts
-- optional `a_log`/`dt_bias` must be FP32
+- `a_log`/`dt_bias` must be absent (non-null keeps the existing Prepare composition)
 - `K == V == 128`, `Hv % Hk == 0`, `Hv/Hk` in `[1,4]`
 - contiguous `o`
 
 Calls that do not match this predicate keep the existing Prepare/H/O composition; A2/A3 and A6 are
-unchanged. Low-precision `a_log`/`dt_bias` also use the existing fallback. The stable Python API
-continues to expose `use_qk_l2norm_in_kernel` and `use_beta_sigmoid_in_kernel` as the selectors for
-those semantics; no new public argument is proposed.
+unchanged. The stable Python API continues to expose `use_qk_l2norm_in_kernel` and
+`use_beta_sigmoid_in_kernel` as the selectors for those semantics; no new public argument is proposed.
 
 ## Inputs
 
 The public ACLNN ABI is unchanged. Internally the operator keeps upstream/main's input/output prefix,
-including `h` at output 8 and `beta_eff` at output 9, and appends `a_log`/`dt_bias` inputs and five
-attributes (`fused_prepare`, `use_qk_l2norm`, `use_exp2`, `use_beta_sigmoid`, `output_a`). Main's
-`is_out_l2norm`, `output_h` and `output_beta_eff` remain at attribute indices 9/10/11.
+including `h` at output 8 and `beta_eff` at output 9, and appends five attributes (`fused_prepare`,
+`use_qk_l2norm`, `use_exp2`, `use_beta_sigmoid`, `output_a`). Main's `is_out_l2norm`, `output_h` and
+`output_beta_eff` remain at attribute indices 9/10/11.
 
 The fused route accepts dense head-major or packed BF16 input, `K=V=128`, chunk64 and `Hv/Hk` in
 `[1,4]`. Existing optional outputs retain their shapes, dtypes and layouts. The ACLNN composite ties

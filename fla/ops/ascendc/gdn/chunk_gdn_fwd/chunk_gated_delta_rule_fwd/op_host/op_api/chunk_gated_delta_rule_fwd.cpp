@@ -84,8 +84,6 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwdFused(
     const bool useBetaSigmoid = fusedPrepare && prepare->useBetaSigmoid;
     const bool outputA = fusedPrepare && prepare->outputA;
     const bool outputH = fusedPrepare && prepare->outputH;
-    const aclTensor *aLog = fusedPrepare ? prepare->aLog : nullptr;
-    const aclTensor *dtBias = fusedPrepare ? prepare->dtBias : nullptr;
     const aclTensor *qHat = fusedPrepare ? prepare->qHat : nullptr;
     const aclTensor *kHat = fusedPrepare ? prepare->kHat : nullptr;
     const aclTensor *qRstd = fusedPrepare ? prepare->qRstd : nullptr;
@@ -124,7 +122,7 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwdFused(
     const aclError ret = ADD_TO_LAUNCHER_LIST_AICORE(
         ChunkGatedDeltaRuleFwd,
         OP_INPUT(q, k, v, beta, aStorage, rawG, gkOptional, initialStateOptional,
-                 cuSeqlens, chunkIndices, aLog, dtBias),
+                 cuSeqlens, chunkIndices),
         OP_OUTPUT(oOut, finalStateOut, gCumsumBthOut, aOut,
                   qHat, kHat, qRstd, kRstd, h, betaEff),
         OP_ATTR(outputFinalState, chunkSize, scale, outputGCumsum, rawGLayout, qkvLayout, oLayout,
@@ -175,7 +173,7 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
     const aclError ret = ADD_TO_LAUNCHER_LIST_AICORE(
         ChunkGatedDeltaRuleFwd,
         OP_INPUT(q, k, v, beta, aStorage, rawG, gkOptional, initialStateOptional,
-                 cuSeqlens, chunkIndices, nullptr, nullptr),
+                 cuSeqlens, chunkIndices),
         OP_OUTPUT(oOut, finalStateOut, gCumsumBthOut, aOut, qHatOut, kHatOut, qRstdOut, kRstdOut,
                   hOut, betaEffOut),
         OP_ATTR(outputFinalState, chunkSize, scale, outputGCumsum, rawGLayout, qkvLayout, oLayout,
