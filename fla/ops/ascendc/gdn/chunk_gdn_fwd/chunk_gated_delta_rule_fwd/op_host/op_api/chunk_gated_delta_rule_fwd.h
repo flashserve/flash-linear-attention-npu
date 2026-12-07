@@ -31,7 +31,8 @@ struct ChunkGatedDeltaRuleFwdPrepareArgs {
     bool isOutL2norm;
 };
 
-const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
+// Fused key64 L0 entry, used only by the Ascend950 Prepare path.
+const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwdFused(
     const aclTensor *q,
     const aclTensor *k,
     const aclTensor *v,
@@ -56,9 +57,9 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
     bool stateVFirst,
     bool allowNegEigval,
     aclOpExecutor *executor,
-    const ChunkGatedDeltaRuleFwdPrepareArgs *prepare = nullptr);
+    const ChunkGatedDeltaRuleFwdPrepareArgs *prepare);
 
-// upstream/main-compatible overload used by the chunk32 ACLNN path.
+// Main-compatible L0 entry used by the chunk32 and legacy Phase6 ACLNN paths.
 const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
     const aclTensor *q, const aclTensor *k, const aclTensor *v,
     const aclTensor *beta, const aclTensor *aStorage, const aclTensor *rawG,

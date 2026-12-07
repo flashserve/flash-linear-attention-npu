@@ -36,7 +36,8 @@ const aclTensor *ConvertMetadata(const aclIntArray *values, aclOpExecutor *execu
 
 } // namespace
 
-const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
+// Fused key64 L0 entry, used only by the Ascend950 Prepare path.
+const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwdFused(
     const aclTensor *q,
     const aclTensor *k,
     const aclTensor *v,
@@ -63,7 +64,7 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
     aclOpExecutor *executor,
     const ChunkGatedDeltaRuleFwdPrepareArgs *prepare)
 {
-    L0_DFX(ChunkGatedDeltaRuleFwd, q, k, v, beta, aStorage, rawG, gkOptional, initialStateOptional,
+    L0_DFX(ChunkGatedDeltaRuleFwdFused, q, k, v, beta, aStorage, rawG, gkOptional, initialStateOptional,
            cuSeqlensOptional, chunkIndicesOptional, outputFinalState, chunkSize, scale, outputGCumsum,
            oOut, finalStateOut, gCumsumBthOut, aOut, rawGLayout, qkvLayout, oLayout, stateVFirst,
            allowNegEigval);

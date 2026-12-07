@@ -1564,7 +1564,7 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
             params.aOutOptional != nullptr, params.hOutOptional != nullptr,
             params.qHatOutOptional != nullptr || params.kHatOutOptional != nullptr ||
                 params.qRstdOutOptional != nullptr || params.kRstdOutOptional != nullptr};
-        const auto result = l0op::ChunkGatedDeltaRuleFwd(
+        const auto result = l0op::ChunkGatedDeltaRuleFwdFused(
             qHead, kHead, vHead, betaBhtFused, a, gRawFused, nullptr,
             params.initialStateOptional, params.cuSeqlensOptional, params.chunkIndicesOptional,
             outputFinalState, params.chunkSize, params.scale,
