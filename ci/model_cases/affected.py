@@ -18,7 +18,7 @@ OPERATORS = {
 }
 REFERENCE_FILES = {
     "kda-forward": ("chunk_kda_fwd/executor_chunk_kda_fwd_v2.py",),
-    "kda-backward": ("chunk_kda_bwd/executor_chunk_kda_bwd_A2.py",),
+    "kda-backward": ("chunk_kda_bwd/executor_chunk_kda_bwd_arch22.py",),
     "prefill": ("chunk_gated_delta_rule_fwd/gdn_reference.py",),
     "decode": (),
 }
