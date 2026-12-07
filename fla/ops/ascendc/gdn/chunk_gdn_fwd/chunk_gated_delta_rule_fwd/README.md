@@ -13,7 +13,7 @@
 
 | 路径 | 设备 | 选择条件 |
 | --- | --- | --- |
-| 三段式路径 | A2/A3 | BF16、`K=V=128`、`chunkSize=64`、四维输入、layout `BNSD/NTD/BSND/TND`、`Hv` 能被 `Hk` 整除、变长序列无空序列。扩展开关（`useQkL2norm`、gate-in-kernel、beta sigmoid、`allowNegEigval`、`hOut`、`stateVFirst`）由该路径承载；`useExp2=true`、`allowNegEigval=true` 且未提供 `betaEffOutOptional` 均返回参数错误；契约不满足时携带任何开关直接返回参数错误 |
+| 三段式路径 | A2/A3 | BF16、`K=V=128`、`chunkSize=64`、四维输入、layout `BNSD/NTD/BSND/TND`、`Hv` 能被 `Hk` 整除（GVA 规格见[支持范围](#支持范围)）、变长序列无空序列。扩展开关（`useQkL2norm`、gate-in-kernel、beta sigmoid、`allowNegEigval`、`hOut`、`stateVFirst`）由该路径承载；`useExp2=true`、`allowNegEigval=true` 且未提供 `betaEffOutOptional` 均返回参数错误；契约不满足时携带任何开关直接返回参数错误 |
 | 三段式路径 | A5 | BF16、`K=V=128`、`chunkSize=64`、四维输入、`Hv/Hk in [1,16]`；layout 与扩展开关不参与选择，`useExp2=true/false`、`useQkL2norm=true/false` 均支持 |
 | 原 Phase6 kernel | A2/A3 | 不满足三段式路径契约、未携带任何扩展开关、layout `BNSD/NTD/BSND/TND`；`BSND/TND` 由 kernel 按 token-major 直读 |
 | 原 Phase6 kernel | A5 | 不满足三段式路径形状契约（如 FP16、`V=256`、`chunkSize=128`、`Hv/Hk>16`）、layout `BNSD/NTD`；布尔开关与 aLog/dtBias 落入该回退路径时被忽略且不报错，扩展输出（q_hat/k_hat/两个 rstd/beta_eff/h）非空时仍返回参数错误 |
@@ -107,7 +107,7 @@ Python 接受 `a_log=None, dt_bias=None` 预留参数；当前仅支持
 - A2（`ascend910b`）、A3（`ascend910_93`）、A5（`ascend950`）。
 - 原 Phase6 路径支持 FP16、BF16，`K=128`、`V=128/256`、`chunkSize=64/128`。
 - A5 三段式路径支持 `useExp2=true/false`、`useQkL2norm=true/false`、gate-in-kernel（`aLogOptional`/`dtBiasOptional`）、BF16、`K=V=128`、`chunkSize=64`、`Hv/Hk in [1,16]`。
-- A2/A3 三段式路径支持 BF16、`K=V=128`、`chunkSize=64`、`Hv` 能被 `Hk` 整除、变长序列无空序列；`useQkL2norm`、gate-in-kernel（`aLogOptional`/`dtBiasOptional`）、beta sigmoid（`betaEffOutOptional`）、`allowNegEigval`（须提供 `betaEffOutOptional`）、`hOutOptional`、`stateVFirst` 均支持；`useExp2` 仅支持 `false`。
+- A2/A3 三段式路径支持 BF16、`K=V=128`、`chunkSize=64`，变长序列要求无空序列。GVA 需求覆盖整数比例 `1 ≤ Hv/Hk ≤ 16`。路由时按上表的整除条件判断头数比。`useQkL2norm`、gate-in-kernel（`aLogOptional`/`dtBiasOptional`）、beta sigmoid（`betaEffOutOptional`）、`allowNegEigval`（须提供 `betaEffOutOptional`）、`hOutOptional`、`stateVFirst` 均支持；`useExp2` 仅支持 `false`。
 - `chunkSize=32` 仅 A5，走独立融合 kernel。限制为 BF16 的 q/k/v/beta/o、FP32 的 g、`K=V=128`，并且必须 `useExp2=false`、`useQkL2norm=true`、核内 beta sigmoid。`allowNegEigval` 与 `stateVFirst` 均可为 true/false；前者为 true 时使用 `2*sigmoid(beta)`。layout 支持 `BNSD/BSND/NTD/TND`：BSND/TND 的 q/k/v 在 ACLNN 转为 head-major 后进核，g/beta 由 `[B,T,Hv]` 转为 `[B,Hv,T]` 后进核，o 固定 BSND。aLog/dtBias 必须为空。稳定入口仍返回十元组。支持 MHA、GVA（`Hv` 能被 `Hk` 整除）、定长和变长，变长要求物理 `B=1`。初始状态可选，dtype 为 BF16 或 FP32：无初始状态或 FP32 初始状态时最终状态为 FP32，BF16 初始状态时最终状态为 BF16。
 - 支持 MHA、GVA、定长和变长序列。
 - A2/A3 使用 `arch22` 私有实现，A5 使用 `arch35` 私有实现；两套架构代码隔离维护。
