@@ -178,6 +178,11 @@ def check_request_and_layer_contracts(device):
     wrong = [*requests]
     wrong[1] = requests[1].long()
     rejected(lambda: invoke(args=wrong), "commit_lens", "INT64", "INT32")
+    sparse_cpu = requests[0].cpu().to_sparse()
+    rejected(lambda: invoke(args=[sparse_cpu, *requests[1:3]]), "state_indices", "device")
+    rejected(lambda: invoke(args=[requests[0].unsqueeze(0), *requests[1:3]]), "state_indices")
+    rejected(lambda: invoke(args=requests[:4]), "boundary_recovery_lens")
+    rejected(lambda: invoke(args=[*requests[:3], None, requests[4]]), "boundary_state_indices")
     # Bypass the public wrapper and inject the same bad descriptor into ACLNN.
     dispatcher = _stable._op("npu_kda_recoverssm_commit_compact_fused")
     def wrong_direct(*args):

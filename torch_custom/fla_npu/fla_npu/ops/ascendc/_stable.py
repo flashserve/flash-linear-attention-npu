@@ -704,23 +704,24 @@ def npu_kda_recoverssm_commit_compact_fused(
     """Replay accepted KDA tokens and compact convolution history in place."""
     import torch
 
-    if boundary_state_indices is None and boundary_recovery_lens is None and isinstance(state_indices, torch.Tensor):
-        boundary_state_indices = torch.full_like(state_indices, -1, dtype=torch.int32)
-        boundary_recovery_lens = torch.zeros_like(state_indices, dtype=torch.int32)
-
     groups = (initial_state, conv_state, correction)
-    direct = (k, g, state_indices, commit_lens, final_state_indices,
-              boundary_state_indices, boundary_recovery_lens)
+    direct = (k, g, state_indices, commit_lens, final_state_indices)
     lengths = [len(group) if isinstance(group, (list, tuple)) else -1 for group in groups]
     roles = [group if count > 0 else () for group, count in zip(groups, lengths)]
     roles.extend((item,) for item in direct)
     acl_types = {torch.float32: 0, torch.float16: 1, torch.int8: 2, torch.int32: 3,
                  torch.uint8: 4, torch.int16: 6, torch.int64: 9, torch.float64: 11,
                  torch.bool: 12, torch.bfloat16: 27}
-    device = next((item.device for group in roles for item in group
+    device = next((item.device for group in (*roles, (boundary_state_indices, boundary_recovery_lens)) for item in group
                    if isinstance(item, torch.Tensor) and item.device.type == "npu"), None)
     if device is None:
         device = torch.device("npu", torch.npu.current_device())
+    if boundary_state_indices is None and boundary_recovery_lens is None:
+        # Broadcast read-only sentinels. ACLNN validates the original state_indices descriptor.
+        count = state_indices.size(0) if isinstance(state_indices, torch.Tensor) and state_indices.ndim == 1 else 0
+        boundary_state_indices = torch.full((1,), -1, dtype=torch.int32, device=device).expand(count)
+        boundary_recovery_lens = torch.zeros(1, dtype=torch.int32, device=device).expand(count)
+    roles.extend(((boundary_state_indices,), (boundary_recovery_lens,)))
     manifest = lengths.copy()
     fallback = None
 
