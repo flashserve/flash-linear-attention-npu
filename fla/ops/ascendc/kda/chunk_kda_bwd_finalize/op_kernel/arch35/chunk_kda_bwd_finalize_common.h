@@ -201,6 +201,14 @@ __aicore__ inline int64_t FinalizeTokenOffset(
     return ((chunk.b * tiling.NV + head) * tiling.T + chunk.tokenStart) * width;
 }
 
+__aicore__ inline int64_t FinalizeQkOffset(
+    const ChunkKdaBwdFinalizeTilingData &t, const FinalizeChunkInfo &c,
+    int64_t hv, int64_t width)
+{
+    const int64_t hk = hv / (t.NV / t.NQ);
+    return ((c.b * t.NQ + hk) * t.T + c.tokenStart) * width;
+}
+
 // Rank changes tensor descriptors, not flattened addresses. Variable inputs have B=1.
 __aicore__ inline uint64_t FinalizeOutputOffset(
     const ChunkKdaBwdFinalizeTilingData &tiling, const FinalizeChunkInfo &chunk,

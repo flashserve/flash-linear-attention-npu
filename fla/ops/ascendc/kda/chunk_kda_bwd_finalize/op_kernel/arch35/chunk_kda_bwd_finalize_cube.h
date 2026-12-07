@@ -62,11 +62,15 @@ public:
         uint64_t groupGeneration = 0;
         uint64_t headGeneration = 0;
         for (int64_t workTask = coreIdx; workTask < tiling_->workTaskNum;
-             workTask += coreNum, ++groupGeneration) {
+             workTask += coreNum) {
             const int64_t headWindow = workTask / tiling_->chunkTaskNum;
             const int64_t chunkTask = workTask - headWindow * tiling_->chunkTaskNum;
-            const int64_t headBegin = headWindow * KDA_FINALIZE_HEADS_PER_WINDOW;
-            const int64_t headEnd = FinalizeMin(
+            const bool gva = tiling_->NQ != tiling_->NV;
+            const int64_t ratio = gva ? tiling_->NV / tiling_->NQ : 1;
+            for (int64_t r = 0; r < ratio; ++r, ++groupGeneration) {
+            const int64_t headBegin = gva ? headWindow * ratio + r :
+                headWindow * KDA_FINALIZE_HEADS_PER_WINDOW;
+            const int64_t headEnd = gva ? headBegin + 1 : FinalizeMin(
                 headBegin + KDA_FINALIZE_HEADS_PER_WINDOW, tiling_->NV);
             FinalizeChunkInfo chunk;
             ResolveFinalizeChunk(chunkTask, cuSeqlens_, chunkIndices_, *tiling_, chunk);
@@ -87,7 +91,7 @@ public:
             }
             for (int64_t head = headBegin; head < headEnd; ++head, ++headGeneration) {
                 const uint32_t owner = static_cast<uint32_t>(head - headBegin);
-                const uint32_t aiv = static_cast<uint32_t>(headGeneration & 1U);
+                const uint32_t aiv = static_cast<uint32_t>(gva ? 0U : (headGeneration & 1U));
                 const uint32_t slot = static_cast<uint32_t>((headGeneration >> 1U) & 1U);
                 ComputeStage0(resource, chunk, owner, aiv, slot,
                               coreIdx, groupGeneration);
@@ -103,7 +107,7 @@ public:
             // does not wait for a group-wide Vector barrier.
             for (int64_t head = headBegin; head < headEnd; ++head, ++headGeneration) {
                 const uint32_t owner = static_cast<uint32_t>(head - headBegin);
-                const uint32_t aiv = static_cast<uint32_t>(headGeneration & 1U);
+                const uint32_t aiv = static_cast<uint32_t>(gva ? 0U : (headGeneration & 1U));
                 const uint32_t slot = static_cast<uint32_t>((headGeneration >> 1U) & 1U);
                 RunStage1(resource, chunk, owner, aiv, slot,
                           coreIdx, groupGeneration);
@@ -113,7 +117,7 @@ public:
             // L1 slot.  Akk^T is the same nZ resident copy loaded by Stage0.
             for (int64_t head = headBegin; head < headEnd; ++head, ++headGeneration) {
                 const uint32_t owner = static_cast<uint32_t>(head - headBegin);
-                const uint32_t aiv = static_cast<uint32_t>(headGeneration & 1U);
+                const uint32_t aiv = static_cast<uint32_t>(gva ? 0U : (headGeneration & 1U));
                 const uint32_t slot = static_cast<uint32_t>((headGeneration >> 1U) & 1U);
                 RunStage3(resource, chunk, owner, aiv, slot);
             }
@@ -123,7 +127,7 @@ public:
             // independently executes BaseFinalize.
             for (int64_t head = headBegin; head < headEnd; ++head, ++headGeneration) {
                 const uint32_t owner = static_cast<uint32_t>(head - headBegin);
-                const uint32_t aiv = static_cast<uint32_t>(headGeneration & 1U);
+                const uint32_t aiv = static_cast<uint32_t>(gva ? 0U : (headGeneration & 1U));
                 const uint32_t slot = static_cast<uint32_t>((headGeneration >> 1U) & 1U);
                 RunStage4(resource, chunk, owner, aiv, slot);
             }
@@ -134,14 +138,14 @@ public:
                 headGeneration -= static_cast<uint64_t>(headEnd - headBegin);
                 for (int64_t head = headBegin; head < headEnd; ++head, ++headGeneration) {
                     const uint32_t owner = static_cast<uint32_t>(head - headBegin);
-                    const uint32_t aiv = static_cast<uint32_t>(headGeneration & 1U);
+                    const uint32_t aiv = static_cast<uint32_t>(gva ? 0U : (headGeneration & 1U));
                     const uint32_t slot = static_cast<uint32_t>((headGeneration >> 1U) & 1U);
                     RunStage6(resource, chunk, owner, aiv, slot, rowBegin);
                 }
                 headGeneration -= static_cast<uint64_t>(headEnd - headBegin);
                 for (int64_t head = headBegin; head < headEnd; ++head, ++headGeneration) {
                     const uint32_t owner = static_cast<uint32_t>(head - headBegin);
-                    const uint32_t aiv = static_cast<uint32_t>(headGeneration & 1U);
+                    const uint32_t aiv = static_cast<uint32_t>(gva ? 0U : (headGeneration & 1U));
                     const uint32_t slot = static_cast<uint32_t>((headGeneration >> 1U) & 1U);
                     RunStage8(resource, chunk, owner, aiv, slot, rowBegin);
                 }
@@ -150,6 +154,7 @@ public:
             AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(2);
             ReleaseTaskL1();
         }
+        } // value heads in this HK group
         DrainEvents();
         AscendC::SetMMLayoutTransform(false);
     }

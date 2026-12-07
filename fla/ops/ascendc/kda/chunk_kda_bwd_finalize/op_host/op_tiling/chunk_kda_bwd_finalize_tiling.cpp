@@ -88,12 +88,12 @@ ge::graphStatus ValidateFinalize(
 
         return ge::GRAPH_FAILED;
     }
-    if (!arch22 && useBetaSigmoid) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx.nodeName, "use_beta_sigmoid_in_kernel", "true", "A5/A6 finalize: use_beta_sigmoid_in_kernel=true is reserved but not supported");
 
-        return ge::GRAPH_FAILED;
+    if (!arch22 && useBetaSigmoid &&
+        platform_ascendc::PlatformAscendC(context->GetPlatformInfo()).GetCurNpuArch() != NpuArch::DAV_3510) {
+        return FailValue(ctx.nodeName, "use_beta_sigmoid_in_kernel", "true",
+            "saved-beta sigmoid is not supported on this architecture");
     }
-
     const bool variable = shape.isVariable != 0;
     const size_t rank = ctx.q->GetStorageShape().GetDimNum();
     const size_t base = rank == 3 ? 0 : 1;
@@ -560,7 +560,7 @@ ge::graphStatus Tiling4ChunkKdaBwdFinalize(gert::TilingContext *context)
                          *allowNegEigval, outputLayout) != ge::GRAPH_SUCCESS) return ge::GRAPH_FAILED;
     if (arch22) return TilingFinalizeArch22(context, ctx, shape);
     // A5 retains its original ABI; GVA has an architecture-specific implementation.
-    if (shape.NQ != shape.NV) return fail();
+    if (npuArch == NpuArch::DAV_9201 && shape.NQ != shape.NV) return fail();
     auto *tiling = context->GetTilingData<KDA::ChunkKdaBwdFinalizeTilingData>();
     OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
     *tiling = shape;

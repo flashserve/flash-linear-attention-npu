@@ -117,3 +117,19 @@ A6（DAV_9201）沿用 A5 的公式、Stage 依赖和 CG=2 任务粒度，核组
 A6 在 arch92 中独立维护 kernel 和 VF，保留 A5 的 FP32 块内梯度及稳定 gate 导数修复，
 适配 A6 的向量访存宽度与循环边界；A5 的 arch35 实现保持不变。Host 复用现有 tiling
 结构与 key 1–4，A6 入口使用 MIX_AIC_1_1。
+
+## A5 GVA correction, 2026-12-04
+One work item owns (HK head, canonical chunk). It consumes its R value heads in
+ascending order using one AIV (lane 0); the other AIV consumes task credits.
+The existing Cube/Vector stages and their ready/free protocols are retained.
+Q/K and rstd addresses use HK; all remaining inputs and gate gradients use HV.
+Per-head gate derivatives consume unnormalized per-HV contributions.
+Stage7/10 retain Q/K contributions in FP32. The unused owner-1 workspace slot
+stores two 64x128 FP32 sums (64 KiB/core); no allocation or tiling ABI expansion.
+Only lane 0 touches these sums. The first value head initializes them and the
+last applies norm backward once and writes BF16 outputs with HK strides.
+The main task loop closes the existing DMA events before workspace/UB reuse.
+R=1 keeps its existing two-head scheduling and ABI.
+A5 beta sigmoid derivative is applied to d_beta using saved effective beta.
+Validation uses the frozen independent FP32/FP64 GVA manifests, original seeds
+and thresholds, plus legacy R=1 coverage. Performance follows all correctness gates.

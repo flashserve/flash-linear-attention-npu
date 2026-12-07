@@ -157,14 +157,7 @@ extern "C" aclnnStatus aclnnChunkKdaBwdFinalizeGetWorkspaceSize(
             "allowNegEigval=true requires useBetaSigmoidInKernel=true");
         return ACLNN_ERR_PARAM_INVALID;
     }
-#ifndef KDA_BWD_STAGES_ARCH22
-    if (useBetaSigmoidInKernel) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-            OP_NAME, "useBetaSigmoidInKernel", "true",
-            "A5/A6 finalize: useBetaSigmoidInKernel=true is reserved but not supported");
-        return ACLNN_ERR_PARAM_INVALID;
-    }
-#endif
+
     for (const auto &item : {
              std::pair<const aclTensor *, const char *>(q, "q"),
              {k, "k"}, {v, "v"}, {akk, "akk"},

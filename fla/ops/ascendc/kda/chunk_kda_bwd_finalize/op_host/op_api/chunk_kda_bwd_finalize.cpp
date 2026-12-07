@@ -44,14 +44,7 @@ const std::array<const aclTensor *, 7> ChunkKdaBwdFinalize(
             "actual=true; expected false unless use_beta_sigmoid_in_kernel=true");
             return empty;
     }
-#ifndef KDA_BWD_STAGES_ARCH22
-    if (useBetaSigmoidInKernel) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            "ChunkKdaBwdFinalize", "use_beta_sigmoid_in_kernel",
-            "actual=true; expected false (reserved but not supported on the current platform)");
-        return empty;
-    }
-#endif
+
     if (!q || !k || !v || !gk || !beta || !h || !outputLayout ||
         (!cuSeqlensOptional && chunkIndicesOptional)) return empty;
     const size_t rank = q->GetViewShape().GetDimNum();

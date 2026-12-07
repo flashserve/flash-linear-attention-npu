@@ -52,6 +52,6 @@ Q/K contributions are summed in FP32 in ascending value-head order before
 optional q/k norm backward and final BF16 conversion. Gate gradients consume
 individual value-head contributions. No floating atomic accumulation or full
 Q/K repeat is used. R=1 retains keys 101/102 and legacy tiling data; R>1 uses
-one independent key 103. A5 GVA is not implemented and remains rejected.
+one independent key 103. A5 direct Finalize supports the same HK/HV mapping with deterministic FP32 group reduction; device validation is recorded separately. A5 does not use arch22 key103; it retains keys1-4 and its 192-byte raw tiling ABI.
 Device validation records define accepted coverage; compilation alone does
 not establish platform or performance acceptance.
