@@ -8,6 +8,8 @@ Prepare 将每个 chunk 的 Q/K 归一化、门控前缀和、下三角求逆和
 
 kernel 入口在 `__NPU_ARCH__ == 9201` 时选择 arch92 的 MIX 1:1。arch35 使用 MIX 1:2，按任务奇偶分给两个 AIV，通常每包四个任务，GVA 比例为 3 时每包三个。以下描述 arch92 的单 AIV 三槽实现。
 
+`op_kernel/chunk_gated_delta_rule_fwd_prepare_tiling_key.h` 统一声明分派实例。A2/A3 的独立实现使用 key 22，A5/A6 的阶段实现使用 key 0。A2/A3 双槽同步中，Vector 就绪、Cube 完成和槽位释放各有独立的 flag 区间，信号生产和消费共用同一组基址。
+
 ## 2. Stage 0–7 完整详设
 
 ### 任务与分核

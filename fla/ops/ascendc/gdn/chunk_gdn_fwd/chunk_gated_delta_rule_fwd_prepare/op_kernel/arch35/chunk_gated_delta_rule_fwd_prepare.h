@@ -540,7 +540,7 @@ public:
         if (nThis <= 0) {
             return;
         }
-        WaitFlag<HardEvent::M_MTE1>(0);
+        WaitFlag<HardEvent::M_MTE1>(kCubeBank0Event);
         LoadL1NzToL0AB<float>(l1I, l1I, l0Af[0], l0Bf[0], bt, bt, bt, true, false, 0);
         for (int64_t t = 0; t < nThis; ++t) {
             const uint8_t bank = static_cast<uint8_t>(t & 1);
@@ -549,7 +549,7 @@ public:
             WaitFlag<HardEvent::M_FIX>(bank);
             SetFlag<HardEvent::FIX_M>(bank);
         }
-        SetFlag<HardEvent::M_MTE1>(0);
+        SetFlag<HardEvent::M_MTE1>(kCubeBank0Event);
     }
 
     __aicore__ inline void Stage4_AccIssue(int64_t taskIdx)
@@ -703,45 +703,45 @@ public:
         wuFixpipeParams.params.ndNum = 1;
         wuFixpipeParams.params.srcNdStride = 0;
         wuFixpipeParams.params.dstNdStride = 0;
-        WaitFlag<HardEvent::M_MTE1>(0);
+        WaitFlag<HardEvent::M_MTE1>(kCubeBank0Event);
         WuMatmulToL0C<InDtype>(l1A[taskIdx], l1Kbg[taskIdx], l0AS7[0], l0BS7[0], l0CS7[0], bt, static_cast<int32_t>(nK),
                                bt, 0);
-        SetFlag<HardEvent::M_FIX>(0);
-        WaitFlag<HardEvent::M_FIX>(0);
+        SetFlag<HardEvent::M_FIX>(kCubeBank0Event);
+        WaitFlag<HardEvent::M_FIX>(kCubeBank0Event);
         Fixpipe<InDtype, float, CFG_ROW_MAJOR_UB>(ubS7W[db], l0CS7[0], wuFixpipeParams);
-        SetFlag<HardEvent::FIX_M>(0);
-        SetFlag<HardEvent::M_MTE1>(0);
+        SetFlag<HardEvent::FIX_M>(kCubeBank0Event);
+        SetFlag<HardEvent::M_MTE1>(kCubeBank0Event);
 
         wuFixpipeParams.nSize = kGdnHeadDimK;
         wuFixpipeParams.dstStride = nV;
-        WaitFlag<HardEvent::M_MTE1>(1);
+        WaitFlag<HardEvent::M_MTE1>(kCubeBank1Event);
         WuMatmulToL0C<InDtype>(l1A[taskIdx], l1Vb[taskIdx], l0AS7[1], l0BS7[1], l0CS7[1], bt,
                                static_cast<int32_t>(kGdnHeadDimK), bt, 1);
-        SetFlag<HardEvent::M_FIX>(1);
-        SetFlag<HardEvent::M_MTE1>(1);
-        WaitFlag<HardEvent::M_FIX>(1);
+        SetFlag<HardEvent::M_FIX>(kCubeBank1Event);
+        SetFlag<HardEvent::M_MTE1>(kCubeBank1Event);
+        WaitFlag<HardEvent::M_FIX>(kCubeBank1Event);
         // V=128 U is 16 KiB and stays in ubS7U until the next pack drains.
         // V=256 U is 32 KiB; UB is 248 KiB and the retain window [204, 248)
         // cannot hold two 32 KiB tiles, so both 128-col halves go to GM.
         if (nV > kGdnHeadDimK) {
             const int64_t offU = OffsetBHTD(chunk.batch, hv, chunk.tokenStart, HV, T, V);
             FixpipeL0cToGmNd<InDtype>(gmU[offU], l0CS7[1], rows, kGdnHeadDimK, nV);
-            SetFlag<HardEvent::FIX_MTE2>(1);
-            WaitFlag<HardEvent::FIX_MTE2>(1);
-            SetFlag<HardEvent::FIX_M>(1);
-            WaitFlag<HardEvent::M_MTE1>(1);
+            SetFlag<HardEvent::FIX_MTE2>(kCubeBank1Event);
+            WaitFlag<HardEvent::FIX_MTE2>(kCubeBank1Event);
+            SetFlag<HardEvent::FIX_M>(kCubeBank1Event);
+            WaitFlag<HardEvent::M_MTE1>(kCubeBank1Event);
             WuMatmulToL0C<InDtype>(l1A[taskIdx], l1Vb1[taskIdx], l0AS7[1], l0BS7[1], l0CS7[1], bt,
                                    static_cast<int32_t>(kGdnHeadDimK), bt, 1);
-            SetFlag<HardEvent::M_FIX>(1);
-            SetFlag<HardEvent::M_MTE1>(1);
-            WaitFlag<HardEvent::M_FIX>(1);
+            SetFlag<HardEvent::M_FIX>(kCubeBank1Event);
+            SetFlag<HardEvent::M_MTE1>(kCubeBank1Event);
+            WaitFlag<HardEvent::M_FIX>(kCubeBank1Event);
             FixpipeL0cToGmNd<InDtype>(gmU[offU + kGdnHeadDimK], l0CS7[1], rows, kGdnHeadDimK, nV);
-            SetFlag<HardEvent::FIX_MTE2>(1);
-            WaitFlag<HardEvent::FIX_MTE2>(1);
-            SetFlag<HardEvent::FIX_M>(1);
+            SetFlag<HardEvent::FIX_MTE2>(kCubeBank1Event);
+            WaitFlag<HardEvent::FIX_MTE2>(kCubeBank1Event);
+            SetFlag<HardEvent::FIX_M>(kCubeBank1Event);
         } else {
             Fixpipe<InDtype, float, CFG_ROW_MAJOR_UB>(ubS7U[db], l0CS7[1], wuFixpipeParams);
-            SetFlag<HardEvent::FIX_M>(1);
+            SetFlag<HardEvent::FIX_M>(kCubeBank1Event);
         }
     }
 
@@ -849,11 +849,11 @@ public:
 
     __aicore__ inline void ProcessAic()
     {
-        SetFlag<HardEvent::M_MTE1>(0);
-        SetFlag<HardEvent::M_MTE1>(1);
-        SetFlag<HardEvent::FIX_M>(0);
-        SetFlag<HardEvent::FIX_M>(1);
-        SetFlag<HardEvent::FIX_MTE1>(0);
+        SetFlag<HardEvent::M_MTE1>(kCubeBank0Event);
+        SetFlag<HardEvent::M_MTE1>(kCubeBank1Event);
+        SetFlag<HardEvent::FIX_M>(kCubeBank0Event);
+        SetFlag<HardEvent::FIX_M>(kCubeBank1Event);
+        SetFlag<HardEvent::FIX_MTE1>(kPackWorkspaceReuseEvent);
         const int64_t packSize = TasksPerPack();
         for (int64_t t = 0; t < packSize; ++t) {
             NotifyAivStage4Done(t);
@@ -861,7 +861,7 @@ public:
         const int64_t nPacks = NumPacks();
         for (int64_t pack = coreIdx; pack < nPacks; pack += numCore) {
             const PackWalk cur = MakePackWalk(pack, packSize);
-            WaitFlag<HardEvent::FIX_MTE1>(0);
+            WaitFlag<HardEvent::FIX_MTE1>(kPackWorkspaceReuseEvent);
             // G>4 walks a (chunk, hk) unit as several sub-packs; only the
             // unit's first sub-pack owns the kkt. Detect the owner-free packs
             // so they skip the GEMM and just echo the shared kkt.
@@ -938,7 +938,7 @@ public:
             } else {
                 NotifyAivStage7Done();
             }
-            SetFlag<HardEvent::FIX_MTE1>(0);
+            SetFlag<HardEvent::FIX_MTE1>(kPackWorkspaceReuseEvent);
         }
     }
 

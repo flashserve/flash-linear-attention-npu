@@ -5,6 +5,7 @@
 
 #include "graph/utils/type_utils.h"
 #include "chunk_gated_delta_rule_fwd_prepare_tiling.h"
+#include "../op_kernel/chunk_gated_delta_rule_fwd_prepare_tiling_key.h"
 
 #include "op_common/log/log.h"
 #include "register/op_impl_registry.h"
@@ -249,7 +250,7 @@ static ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdPrepare(gert::TilingContext 
     const size_t tilingBytes = tiling.GetDataSize();
     const size_t tilingBytesDevice = tilingBytes + 8;
     context->GetRawTilingData()->SetDataSize(tilingBytesDevice);
-    context->SetTilingKey(0);
+    context->SetTilingKey(GET_TPL_TILING_KEY(GDN_PREPARE_STAGE_KEY));
     context->SetBlockDim(static_cast<uint32_t>(coreNum > 0 ? coreNum : 1));
 
     uint32_t sysWorkspaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
