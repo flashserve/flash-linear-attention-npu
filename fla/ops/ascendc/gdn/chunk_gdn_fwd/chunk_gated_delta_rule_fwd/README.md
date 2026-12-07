@@ -29,7 +29,7 @@
 
 融合 kernel（原 Phase6 kernel 与 `chunkSize=32` 独立 kernel）内部实现上述等价计算阶段，
 不调用或链接这些公开算子的 ACLNN 实现；三段式路径中的 `ChunkFwdH`、`ChunkFwdO` 直接复用
-对应公开算子。公开算子链整体只作为 ATK 精度标杆使用。
+对应公开算子。公开算子链仅作为参考实现使用。
 
 ## 输入
 
@@ -118,12 +118,6 @@ Python 接受 `a_log=None, dt_bias=None` 预留参数；当前仅支持
 
 - `chunkSize=32` 不能关闭核内 L2。`false` 时 g_cumsum、A、q_hat、k_hat 和两个 rstd 为 None；`true` 时这些都是新分配的张量。
 - `chunkSize=64/128`：`false` 时同样为 None。`true` 时交出 g_cumsum 和 A；`useQkL2norm=true` 时 q_hat、k_hat 和两个 rstd 新分配，`useQkL2norm=false` 时 q_hat、k_hat 是输入 q、k 的别名，两个 rstd 为 None。
-
-## 验证
-
-ATK 用例和执行说明位于
-[`tests/atk/chunk_gated_delta_rule_fwd`](../../../../../../tests/atk/chunk_gated_delta_rule_fwd/README.md)。
-精度双标杆分别使用融合算子、上述公开算子链和 FP64 recurrence，并在相同冻结输入上比较结果。
 
 ## 归一化结果导出与反向复用
 
