@@ -1,8 +1,12 @@
 import math
 import torch
+from fla_npu.ops import ascendc as ascendc_ops
 import torch_npu
 from typing import Optional, Tuple, List
-import ct
+try:
+    import ct
+except ModuleNotFoundError:  # CPU reference users do not need CT visualization.
+    ct = None
 import fla_npu
 
 # fp16/bf16：在尽量无 NaN 的前提下抬高输出数量级（dv2 中位 ~1e-3；dh 非零元 |x| 最大可至 ~1e-3 量级）
@@ -486,7 +490,7 @@ def test_fix(
     dv_npu = dv.npu()
     g_npu = g.npu()
 
-    dh_npu, dh0_npu, dv2_npu = torch.ops.npu.npu_chunk_gated_delta_rule_bwd_dhu(
+    dh_npu, dh0_npu, dv2_npu = ascendc_ops.npu_chunk_gated_delta_rule_bwd_dhu(
         q_npu, k_npu, w_npu, d_o_npu, dv_npu, 
         scale=scale, 
         chunk_size=chunk_size,
@@ -553,7 +557,7 @@ def test_variable(
     dv_npu = dv.npu()
     g_npu = g.npu()
 
-    dh_npu, dh0_npu, dv2_npu = torch.ops.npu.npu_chunk_gated_delta_rule_bwd_dhu(
+    dh_npu, dh0_npu, dv2_npu = ascendc_ops.npu_chunk_gated_delta_rule_bwd_dhu(
         q_npu, k_npu, w_npu, d_o_npu, dv_npu, 
         scale=scale, 
         chunk_size=chunk_size,

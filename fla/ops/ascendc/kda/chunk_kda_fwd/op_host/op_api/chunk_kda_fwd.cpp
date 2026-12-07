@@ -7,6 +7,7 @@
  * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
  */
 
+#include "op_common/log/log.h"
 #include "chunk_kda_fwd.h"
 
 #include "opdev/make_op_executor.h"
@@ -70,8 +71,10 @@ KdaCoreOutputs KdaChunkForward(
     if (chunkIndicesOptional != nullptr) {
         actualChunkIndices = executor->ConvertToTensor(chunkIndicesOptional, DataType::DT_INT64);
         if (actualChunkIndices == nullptr) {
-            OP_LOGE(ACLNN_ERR_INNER_NULLPTR, "failed to convert chunk metadata to tensor.");
-            return {};
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                "ChunkKdaFwd", "chunk metadata to tensor",
+                "internal stage execution failed");
+                return {};
         }
         const_cast<aclTensor *>(actualChunkIndices)->SetStorageFormat(Format::FORMAT_ND);
         const_cast<aclTensor *>(actualChunkIndices)->SetViewFormat(Format::FORMAT_ND);
@@ -88,8 +91,9 @@ KdaCoreOutputs KdaChunkForward(
                 safeGate, static_cast<float>(lowerBound), useGateInKernel,
                 false, stage));
     if (ret != ACLNN_SUCCESS) {
-        OP_LOGE(ACLNN_ERR_PARAM_INVALID,
-                "ADD_TO_LAUNCHER_LIST_AICORE ChunkKdaFwd failed.");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "ChunkKdaFwd", "Kernel Launch",
+            "kernel launch failed");
         return {};
     }
     return {attnOut, finalStateOut, gkOut, aqkOut, akkOut, wOut, uOut,

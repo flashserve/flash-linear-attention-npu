@@ -11,25 +11,36 @@
 namespace KDA {
 using namespace AscendC::MicroAPI;
 
-template <typename LogT>
+template <typename T>
+__simd_callee__ inline void LoadGatePair(RegTensor<float> &even, RegTensor<float> &odd,
+                                        __ubuf__ T *input, MaskReg &mask)
+{
+    if constexpr (AscendC::IsSameType<T, float>::value) {
+        LoadAlign<float, LoadDist::DIST_DINTLV_B32>(even, odd, input);
+    } else {
+        RegTensor<bfloat16_t> packed;
+        LoadIn(packed, input);
+        // Cast both interleaved BF16 halves; a float mask covers only half
+        // the BF16 lanes and silently zeros part of raw_g.
+        MaskReg bf16Mask = CreateMask<bfloat16_t, MaskPattern::ALL>();
+        CastHalf2Float(even, odd, packed, bf16Mask);
+    }
+}
+
+template <typename RawT>
 __simd_vf__ inline void FinalizeStage11VF(
-    __ubuf__ float *dg, __ubuf__ float *raw, __ubuf__ float *bias,
-    __ubuf__ LogT *aLog, __ubuf__ float *da, __ubuf__ float *db,
+    __ubuf__ float *dg, __ubuf__ RawT *raw, __ubuf__ float *bias,
+    __ubuf__ float *aLog, __ubuf__ float *da, __ubuf__ float *db,
     uint16_t rows, float lowerBound)
 {
     LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
     MaskReg mask = CreateMask<float, MaskPattern::ALL>();
     RegTensor<float> e;
-    if constexpr (AscendC::IsSameType<LogT, float>::value) {
-        LoadIn<float, true>(e, aLog);
-    } else {
-        RegTensor<bfloat16_t> packed;
-        LoadIn<bfloat16_t, true>(packed, aLog);
-        Cast<float, bfloat16_t, ctHalf2Fp32Zero>(e, packed, mask);
-    }
+    LoadIn<float, true>(e, aLog);
     Exp(e, e, mask);
-    RegTensor<float> one, sum0, sum1, da0, da1, db0, db1, bias0, bias1;
-    Duplicate(one, 1.0f, mask);
+    RegTensor<float> chainScale;
+    Muls(chainScale, e, lowerBound, mask);
+    RegTensor<float> sum0, sum1, da0, da1, db0, db1, bias0, bias1;
     Duplicate(sum0, 0.0f, mask);
     Duplicate(sum1, 0.0f, mask);
     Duplicate(da0, 0.0f, mask);
@@ -44,29 +55,28 @@ __simd_vf__ inline void FinalizeStage11VF(
         LoadAlign<float, LoadDist::DIST_DINTLV_B32>(g0, g1, dg + offset);
         Add(sum0, sum0, g0, mask);
         Add(sum1, sum1, g1, mask);
-        LoadAlign<float, LoadDist::DIST_DINTLV_B32>(x0, x1, raw + offset);
+        LoadGatePair(x0, x1, raw + offset, mask);
         Add(x0, x0, bias0, mask);
         Add(x1, x1, bias1, mask);
         Mul(s0, x0, e, mask);
         Mul(s1, x1, e, mask);
+        // Evaluate sigmoid' with exp(-abs(x)) to retain small gradients.
+        Abs(s0, s0, mask);
+        Abs(s1, s1, mask);
         Muls(s0, s0, -1.0f, mask);
         Muls(s1, s1, -1.0f, mask);
         Exp(s0, s0, mask);
         Exp(s1, s1, mask);
-        Adds(s0, s0, 1.0f, mask);
-        Adds(s1, s1, 1.0f, mask);
-        Div(s0, one, s0, mask);
-        Div(s1, one, s1, mask);
-        Muls(g0, sum0, lowerBound, mask);
-        Muls(g1, sum1, lowerBound, mask);
-        Mul(g0, g0, e, mask);
-        Mul(g1, g1, e, mask);
+        Adds(tmp0, s0, 1.0f, mask);
+        Adds(tmp1, s1, 1.0f, mask);
+        Mul(tmp0, tmp0, tmp0, mask);
+        Div(s0, s0, tmp0, mask);
+        Mul(tmp1, tmp1, tmp1, mask);
+        Div(s1, s1, tmp1, mask);
+        Mul(g0, sum0, chainScale, mask);
+        Mul(g1, sum1, chainScale, mask);
         Mul(g0, g0, s0, mask);
         Mul(g1, g1, s1, mask);
-        Sub(tmp0, one, s0, mask);
-        Sub(tmp1, one, s1, mask);
-        Mul(g0, g0, tmp0, mask);
-        Mul(g1, g1, tmp1, mask);
         StoreAlign<float, StoreDist::DIST_INTLV_B32>(dg + offset, g0, g1, mask);
         Add(db0, db0, g0, mask);
         Add(db1, db1, g1, mask);

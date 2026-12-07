@@ -42,9 +42,9 @@ public:
         agHmTensor_.SetGlobalBuffer((__gm__ T *)agHm_);
         hTensor_.SetGlobalBuffer((__gm__ T *)h_);
         scratchTensor_.SetGlobalBuffer((__gm__ float *)scratch_);
-        agHmTensor_.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
-        hTensor_.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
-        scratchTensor_.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+        agHmTensor_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        hTensor_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        scratchTensor_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
 
         pipe_->InitBuffer(fp32Buf_, kKvElems * sizeof(float));
         pipe_->InitBuffer(hmmBuf_, kKvElems * sizeof(float));
@@ -53,7 +53,7 @@ public:
         vToMte3_ = pipe_->AllocEventID<HardEvent::V_MTE3>();
         mte2ToMte3_ = pipe_->AllocEventID<HardEvent::MTE2_MTE3>();
         mte3ToMte2_ = pipe_->AllocEventID<HardEvent::MTE3_MTE2>();
-#if !(defined(__CCE_AICORE__) && __CCE_AICORE__ == 310)
+#if !(defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510))
         vToMte2_ = pipe_->AllocEventID<HardEvent::V_MTE2>();
 #endif
         SetFlag<HardEvent::MTE3_MTE2>(mte3ToMte2_);
@@ -79,7 +79,7 @@ public:
             ReleaseEvents();
             return;
         }
-#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
         bool ownsHead = false;
         for (uint64_t h = hBegin; h < hEnd; ++h) {
             if ((h & 1U) == subIdx) {
@@ -87,9 +87,8 @@ public:
                 break;
             }
         }
-        if (ownsHead) {
-            VecSetCUbFree(subIdx);
-        }
+        // One fp32Buf per AIV. Pack every owned head before the first Fixpipe;
+        // an early CUbFree lets Cube overwrite a later head's He.
         for (uint64_t h = hBegin; h < hEnd; ++h) {
             if ((h & 1U) != subIdx) {
                 continue;
@@ -98,6 +97,9 @@ public:
             StoreScratchH(static_cast<int64_t>(h), true);
             StoreScratchM(SrcRank(rank_, n_, 1, forward_, s_), static_cast<int64_t>(h), 0U);
             VecSetVc(subIdx);
+        }
+        if (ownsHead) {
+            VecSetCUbFree(subIdx);
         }
         for (int64_t i = 1; i < n_; ++i) {
             for (uint64_t h = hBegin; h < hEnd; ++h) {
@@ -189,7 +191,7 @@ private:
         pipe_->ReleaseEventID<HardEvent::V_MTE3>(vToMte3_);
         pipe_->ReleaseEventID<HardEvent::MTE2_MTE3>(mte2ToMte3_);
         pipe_->ReleaseEventID<HardEvent::MTE3_MTE2>(mte3ToMte2_);
-#if !(defined(__CCE_AICORE__) && __CCE_AICORE__ == 310)
+#if !(defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510))
         pipe_->ReleaseEventID<HardEvent::V_MTE2>(vToMte2_);
 #endif
     }

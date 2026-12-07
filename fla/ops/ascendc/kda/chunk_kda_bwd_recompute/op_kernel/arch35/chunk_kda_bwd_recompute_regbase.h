@@ -5,7 +5,7 @@
 #ifndef CHUNK_KDA_BWD_RECOMPUTE_ARCH35_REGBASE_H
 #define CHUNK_KDA_BWD_RECOMPUTE_ARCH35_REGBASE_H
 
-#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 
 #ifndef FLA_NPU_REGBASE_HPP_INCLUDED
 #define FLA_NPU_REGBASE_HPP_INCLUDED
@@ -117,6 +117,12 @@ __simd_callee__ inline void LoadGateRegbasePair(
     }
 }
 
+// BF16 cache writes round halfway products to even, including beta * v.
+template <typename OutputT>
+constexpr CastTrait kCacheCast = {
+    RegLayout::ZERO, SatMode::NO_SAT, MaskMergeMode::MERGING,
+    std::is_same<OutputT, bfloat16_t>::value ? AscendC::RoundMode::CAST_RINT : AscendC::RoundMode::CAST_ROUND};
+
 template <typename OutputT>
 __simd_callee__ inline void StoreGateRegbasePair(
     __ubuf__ OutputT *dst,
@@ -134,9 +140,9 @@ __simd_callee__ inline void StoreGateRegbasePair(
         (void)inputMask;
         (void)outputReg;
     } else {
-        Cast<OutputT, float, ctFp322HalfZero>(outputReg, zeroReg, floatMask);
+        Cast<OutputT, float, kCacheCast<OutputT>>(outputReg, zeroReg, floatMask);
         StoreAlign<OutputT, StoreDist::DIST_PACK_B32>(dst, outputReg, floatMask);
-        Cast<OutputT, float, ctFp322HalfZero>(outputReg, oneReg, floatMask);
+        Cast<OutputT, float, kCacheCast<OutputT>>(outputReg, oneReg, floatMask);
         StoreAlign<OutputT, StoreDist::DIST_PACK_B32>(dst + FLOAT_ELEMENTS_PER_REG, outputReg, floatMask);
         (void)inputMask;
     }
@@ -603,6 +609,6 @@ static __simd_vf__ inline void ComputeVbRegbase(
 
 } // namespace KdaBwdRecomputeArch35
 
-#endif // __CCE_AICORE__ == 310
+#endif // __NPU_ARCH__ == 3510
 
 #endif // CHUNK_KDA_BWD_RECOMPUTE_ARCH35_REGBASE_H

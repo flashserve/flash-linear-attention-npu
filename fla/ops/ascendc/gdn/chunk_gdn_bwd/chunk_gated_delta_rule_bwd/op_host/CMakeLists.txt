@@ -1,6 +1,19 @@
 add_op_to_compiled_list()
+
+# Host 对象按 NpuArch 运行期分派，必须同时保留 A2/A3 与 A5 所需的前序算子。
+set(_gdn_bwd_depends
+    "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gdn_bwd_intra"
+    "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h"
+    "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu"
+    "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_finalize")
+# 这两个依赖未注册 ascend960dt，A6 构建时跳过。
+if (NOT "${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend960dt")
+    list(APPEND _gdn_bwd_depends
+        "fla/ops/ascendc/gdn/chunk_gdn_fwd/recompute_w_u_fwd"
+        "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_bwd_dv_local")
+endif()
 set(chunk_gated_delta_rule_bwd_depends
-    "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gdn_bwd_intra;fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h;fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu;fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_finalize"
+    "${_gdn_bwd_depends}"
     CACHE STRING "Kernel source dependencies for chunk_gated_delta_rule_bwd" FORCE)
 
 # 上面只解决了"依赖算子的 kernel 源码参与编译"（libcust_opapi.so 的符号）。

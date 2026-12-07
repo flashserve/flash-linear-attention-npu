@@ -12,10 +12,8 @@ Disagreement is not a theoretical concern: when the OPP grew a
 as a bare ``161001`` on 910B.  Comparing against the header turns that into an
 offline check.
 
-Tensor and int[] parameters are both pointers at this level, so those kinds
-are compared as "wildcard": a wrong *order*, a missing scalar parameter or a
-parameter count change still shows up, which is what actually happens in
-practice.
+Header parsing is shared with the installation/runtime contract validator.
+Descriptor kinds and pointer levels are distinct; unsupported declarations fail.
 
 Usage::
 
@@ -32,6 +30,7 @@ Exits non-zero when a call site disagrees with the header.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import re
 import sys
@@ -41,135 +40,47 @@ HERE = Path(__file__).resolve().parent
 PACKAGE = HERE.parent
 SRC_DIR = PACKAGE / "csrc" / "src"
 
-# Kind of a parameter as far as a mismatch is concerned.  Tensor and int[]
-# descriptors are both plain pointers here, so both sides report WILDCARD and
-# only the scalars (and the count) carry information.
+# Load the pure contract helper without importing fla_npu (which loads CANN).
+_spec = importlib.util.spec_from_file_location("fla_npu_op_abi", PACKAGE / "fla_npu" / "_op_abi.py")
+_abi = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_abi)
 WILDCARD = "?"
+TENSOR, INT_ARRAY, ACL_SCALAR = _abi.TENSOR, _abi.INT_ARRAY, _abi.ACL_SCALAR
+strip_comments, split_params = _abi.strip_comments, _abi.split_params
+header_kind = _abi.parameter_kind
+KNOWN_HEADER_GAPS = {}  # Legacy gaps now have explicit contracts in _op_abi.
 
-_HEADER_KINDS = (
-    (re.compile(r"\bconst\s+aclTensor\s*\*|\baclTensor\s*\*"), WILDCARD),
-    (re.compile(r"\bconst\s+aclIntArray\s*\*|\baclIntArray\s*\*"), WILDCARD),
-    (re.compile(r"\bconst\s+aclScalar\s*\*|\baclScalar\s*\*"), WILDCARD),
-    (re.compile(r"\b(?:const\s+)?char\s*\*"), "char_ptr"),
-    (re.compile(r"\bdouble\b"), "double"),
-    (re.compile(r"\bfloat\b"), "float"),
-    (re.compile(r"\bint64_t\b"), "int64"),
-    (re.compile(r"\bint32_t\b"), "int32"),
-    (re.compile(r"\bbool\b"), "bool"),
-)
-
-# The two out-parameters every GetWorkspaceSize prototype ends with.  The
-# generic executor owns them, so they are not part of the comparison.
-_TRAILING = ("workspaceSize", "executor")
-
-# Entry points this tree calls that the OPP publishes no public header for.
-# Each one is a reason to check by hand rather than a silent pass, so the list
-# is a constant instead of a command-line escape hatch.
-KNOWN_HEADER_GAPS = {
-    "aclnnSolveTri": "the OPP header declares only the l0op::SolveTri "
-                     "prototype, not aclnnSolveTriGetWorkspaceSize",
+# Internal build targets are checked through their public ACLNN owner.  This
+# affects only ABI selection; the scoped build must still compile these targets.
+INTERNAL_OP_ABI_OWNERS = {
+    "chunk_kda_fwd_fused": "chunk_kda_fwd",
+    "kda_gate_bwd_post": "chunk_kda_bwd",
+    "kda_gate_bwd_post_varlen": "chunk_kda_bwd",
 }
 
 
-def strip_comments(text: str) -> str:
-    """Drop C comments, leaving string literals alone.
-
-    An adapter may put a line comment between two arguments (`// the fused
-    kernel takes no cu_seqlens/chunk_indices`).  Those comments routinely carry
-    a comma, and counting one as a separator adds a phantom parameter -- which
-    is exactly how this gate started reporting
-    `aclnnChunkGatedDeltaRuleBwdDhu` as one argument too long.
-    """
-
-    out: list[str] = []
-    index, size = 0, len(text)
-    quote = ""
-    while index < size:
-        char = text[index]
-        if quote:
-            out.append(char)
-            if char == "\\" and index + 1 < size:
-                out.append(text[index + 1])
-                index += 2
-                continue
-            if char == quote:
-                quote = ""
-            index += 1
-            continue
-        if char in "\"'":
-            quote = char
-            out.append(char)
-            index += 1
-            continue
-        if char == "/" and text.startswith("//", index):
-            while index < size and text[index] != "\n":
-                index += 1
-            continue
-        if char == "/" and text.startswith("/*", index):
-            end = text.find("*/", index + 2)
-            index = size if end < 0 else end + 2
-            continue
-        out.append(char)
-        index += 1
-    return "".join(out)
+def parse_headers(include_dir: Path, wanted: set[str], *, inner_symbols=None) -> dict[str, list[str]]:
+    signatures = _abi.parse_aclnn_signatures(include_dir, wanted, inner_symbols=inner_symbols)
+    if (include_dir / "aclnn_solve_tri.h").is_file() and "aclnnSolveTri" in wanted:
+        signatures.setdefault("aclnnSolveTri", _abi.KNOWN_CONTRACTS["aclnnSolveTriGetWorkspaceSize"][:-2])
+    return {s: list(kinds) for s, kinds in signatures.items()}
 
 
-def split_params(text: str) -> list[str]:
-    """Split a C parameter list on top-level commas."""
+_EXEC_CALL = re.compile(r'\bFLA_STABLE_EXEC\s*\(\s*"(\w+)"\s*,(.*?)\)\s*;', re.S)
 
-    text = strip_comments(text)
-
-    parts: list[str] = []
-    depth = 0
-    current: list[str] = []
-    for ch in text:
-        if ch in "([{<":
-            depth += 1
-        elif ch in ")]}>":
-            depth -= 1
-        if ch == "," and depth == 0:
-            parts.append("".join(current).strip())
-            current = []
-            continue
-        current.append(ch)
-    tail = "".join(current).strip()
-    if tail:
-        parts.append(tail)
-    return [part for part in parts if part]
-
-
-def header_kind(param: str) -> str:
-    for pattern, kind in _HEADER_KINDS:
-        if pattern.search(param):
-            return kind
-    raise RuntimeError(f"unrecognised header parameter: {param!r}")
-
-
-def parse_headers(include_dir: Path, wanted: set[str]) -> dict[str, list[str]]:
-    """symbol -> parameter kinds, for the *wanted* entry points declared there.
-
-    Only the wanted prototypes are parsed.  A CANN include directory holds
-    thousands of operators whose parameters use types this comparison has no
-    opinion about, and reading them all would turn an unrelated header into a
-    gate failure.
-    """
-
-    found: dict[str, list[str]] = {}
-    for header in sorted(include_dir.glob("aclnn_*.h")):
-        text = header.read_text(encoding="utf-8", errors="replace")
-        for match in re.finditer(
-                r"aclnnStatus\s+(\w+)GetWorkspaceSize\s*\((.*?)\)\s*;",
-                text, re.S):
-            symbol, params = match.group(1), split_params(match.group(2))
-            if symbol not in wanted:
-                continue
-            while params and any(token in params[-1] for token in _TRAILING):
-                params.pop()
-            found[symbol] = [header_kind(param) for param in params]
-    return found
-
-
-_EXEC_CALL = re.compile(r"FLA_STABLE_EXEC\(\s*\"(\w+)\"\s*,(.*?)\)\s*;", re.S)
+_TENSOR_HOLDERS = {
+    "TensorArg",
+    "tensor",
+    "optional_tensor",
+    "out_tensor",
+    "nd_tensor",
+    "nd_optional_tensor",
+    "nd_out_tensor",
+    "nd_logical_out_tensor",
+    "logical_tensor",
+    "logical_optional_tensor",
+    "logical_out_tensor",
+}
 
 # The two oldest adapters predate the macro: they call the entry point
 # themselves (`get_ws(...)` on a `Runtime::symbol(...)` pointer) and build their
@@ -236,26 +147,36 @@ def _enclosing_params(text: str, position: int) -> dict[str, str]:
     return params
 
 
+_SCALAR_TYPES = {
+    "bool": "bool", "float": "float", "double": "double",
+    "int32_t": "int32", "int64_t": "int64", "uint32_t": "uint32", "uint64_t": "uint64",
+    "size_t": "uint64",  # Supported Linux targets are LP64.
+}
+_FLOAT_LITERAL = re.compile(r"[-+]?(?:(?:\d+\.\d*|\.\d+)(?:[eE][-+]?\d+)?|\d+[eE][-+]?\d+)[fF]?")
+
+
 def _scalar_kind(expression: str, params: dict[str, str]) -> str:
     expression = expression.strip()
-    declared = params.get(expression, "")
-    for token, kind in (("bool", "bool"), ("double", "double"),
-                        ("float", "float"), ("int64_t", "int64"),
-                        ("size_t", "int64"), ("int32_t", "int32")):
-        if token in declared:
-            return kind
-    cast = re.match(r"(?:static_cast\s*<\s*|[\(])(\w+_t|bool|double|float)",
-                    expression)
+    declared = re.sub(r"\b(?:const|volatile)\b", "", params.get(expression, "")).strip()
+    if declared in _SCALAR_TYPES:
+        return _SCALAR_TYPES[declared]
+    # Only accept casts covering the whole expression. A trailing operation can
+    # promote the cast result, e.g. static_cast<float>(scale) + 1.0.
+    cast = re.fullmatch(r"static_cast\s*<\s*(\w+)\s*>\s*\([^()]*\)", expression)
+    if not cast:
+        cast = re.fullmatch(r"\(\s*(\w+)\s*\)\s*(?:[A-Za-z_]\w*|[-+]?\d+(?:\.\d*)?)", expression)
     if cast:
-        return {"int64_t": "int64", "int32_t": "int32", "size_t": "int64",
-                "bool": "bool", "double": "double", "float": "float"}.get(
-                    cast.group(1), WILDCARD)
+        return _SCALAR_TYPES.get(cast[1], WILDCARD)
     if re.fullmatch(r"true|false", expression):
         return "bool"
-    if re.fullmatch(r"[-+]?\d+", expression):
-        return "int64"
-    if re.fullmatch(r"[-+]?[\d.]+(?:[eE][-+]?\d+)?[fF]?", expression):
-        return "double"
+    if re.fullmatch(r"[-+]?(?:0|[1-9][0-9]{0,18})", expression):
+        magnitude = abs(int(expression))
+        if magnitude < 2**31:
+            return "int32"
+        if magnitude < 2**63:
+            return "int64"
+    if _FLOAT_LITERAL.fullmatch(expression):
+        return "float" if expression.endswith(("f", "F")) else "double"
     return WILDCARD
 
 
@@ -264,7 +185,7 @@ def adapter_calls(src_dir: Path) -> dict[str, tuple[Path, list[str]]]:
 
     calls: dict[str, tuple[Path, list[str]]] = {}
     for source in sorted(src_dir.glob("stable_*.cpp")):
-        text = source.read_text(encoding="utf-8", errors="replace")
+        text = strip_comments(source.read_text(encoding="utf-8", errors="replace"))
         for match in _EXEC_CALL.finditer(text):
             symbol, arguments = match.group(1), match.group(2)
             # The api string is outside the capture, so the list starts at the
@@ -282,9 +203,13 @@ def adapter_calls(src_dir: Path) -> dict[str, tuple[Path, list[str]]]:
                 callee, inner = call.group(1), call.group(2)
                 if callee == "scalar":
                     kinds.append(_scalar_kind(inner, owner))
-                elif callee == "cstr":
+                elif callee in {"cstr", "CStrArg"}:
                     kinds.append("char_ptr")
-                else:  # tensor / optional_tensor / out_tensor / int_array
+                elif callee == "int_array":
+                    kinds.append(INT_ARRAY)
+                elif callee in _TENSOR_HOLDERS:
+                    kinds.append(TENSOR)
+                else:
                     kinds.append(WILDCARD)
             calls[symbol] = (source, kinds)
     return calls
@@ -299,8 +224,9 @@ def hand_written_calls(src_dir: Path) -> dict[str, tuple[Path, list[str]]]:
 
     calls: dict[str, tuple[Path, list[str]]] = {}
     for source in sorted(src_dir.glob("stable_*.cpp")):
-        text = source.read_text(encoding="utf-8")
-        if "FLA_STABLE_EXEC" in text:
+        text = strip_comments(source.read_text(encoding="utf-8"))
+        # Classify actual macro calls, not mentions in comments or messages.
+        if _EXEC_CALL.search(text):
             continue
         symbol = _SYMBOL_RE.search(text)
         call = _HAND_WRITTEN_CALL.search(text)
@@ -322,16 +248,47 @@ def hand_written_calls(src_dir: Path) -> dict[str, tuple[Path, list[str]]]:
     return calls
 
 
-def compare(expected: list[str], actual: list[str]) -> list[str]:
+def compare(expected: list[str], actual: list[str], *, require_known: bool = False) -> list[str]:
     problems: list[str] = []
     if len(expected) != len(actual):
         problems.append(
             f"parameter count {len(actual)} != header {len(expected)}")
     for index, (want, got) in enumerate(zip(expected, actual)):
+        if require_known and got == WILDCARD:
+            problems.append(f"param {index}: cannot determine call-site type (header {want})")
+            continue
         if WILDCARD in (want, got) or want == got:
             continue
         problems.append(f"param {index}: header {want} != call site {got}")
     return problems
+
+
+def filter_adapters(
+    adapters: dict[str, tuple[Path, list[str]]], raw_ops: str
+) -> dict[str, tuple[Path, list[str]]]:
+    """Check public adapters for ``--ops``, resolving internal targets to owners."""
+
+    selected = {
+        name.removeprefix("npu_")
+        for entry in raw_ops.split(",")
+        if (name := entry.strip())
+    }
+    if not selected:
+        return adapters
+    matches = {}
+    for name in sorted(selected):
+        owner = INTERNAL_OP_ABI_OWNERS.get(name, name)
+        # Shared implementations need not be named stable_<operator>.cpp.
+        normalized = owner.replace("_", "").lower()
+        owned = {
+            symbol: value for symbol, value in adapters.items()
+            if symbol.removeprefix("aclnn").replace("_", "").lower() == normalized
+            or value[0].stem.removeprefix("stable_") == owner
+        }
+        if not owned:
+            raise RuntimeError(f"No ABI call sites found for selected operator {name!r}")
+        matches.update(owned)
+    return matches
 
 
 def main() -> int:
@@ -341,16 +298,24 @@ def main() -> int:
                              "the vendor OPP's, and CANN's for the built-in "
                              "operators (FastGelu)")
     parser.add_argument("--src-dir", default=str(SRC_DIR))
+    parser.add_argument(
+        "--ops",
+        default="",
+        help="comma-separated scoped build operator names; checks their public "
+        "Stable-ABI adapters (internal targets use their public owners)",
+    )
     parser.add_argument("--json", default="")
     args = parser.parse_args()
 
     adapters = adapter_calls(Path(args.src_dir))
     adapters.update(hand_written_calls(Path(args.src_dir)))
+    adapters = filter_adapters(adapters, args.ops)
     wanted = set(adapters)
 
     headers: dict[str, list[str]] = {}
+    inner_symbols: set[str] = set()
     for include_dir in args.opp_include:
-        for symbol, kinds in parse_headers(Path(include_dir), wanted).items():
+        for symbol, kinds in parse_headers(Path(include_dir), wanted, inner_symbols=inner_symbols).items():
             headers.setdefault(symbol, kinds)
 
     report: dict[str, dict] = {}
@@ -368,7 +333,7 @@ def main() -> int:
             if symbol not in KNOWN_HEADER_GAPS:
                 failures += 1
             continue
-        problems = compare(headers[symbol], kinds)
+        problems = compare(headers[symbol], kinds, require_known=symbol in inner_symbols)
         report[f"adapter:{symbol}"] = {
             "source": source_name,
             "status": "ok" if not problems else "mismatch",
