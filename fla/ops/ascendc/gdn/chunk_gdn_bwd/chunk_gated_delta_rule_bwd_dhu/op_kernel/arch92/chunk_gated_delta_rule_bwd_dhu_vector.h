@@ -418,8 +418,11 @@ public:
                     const int64_t hq = hv / HRatio_;
                     const int64_t workspaceBase = WorkspaceBase(coreIdx, workspaceSlot);
                     const int64_t stateBase = StateWorkspaceFloatOffset(workspaceBase, 0);
-                    const int64_t qBase =
-                        ((chunkInfo.bIdx * HK_ + hq) * T_ + chunkInfo.tokenStart) * K_;
+                    const int64_t qRowStride =
+                        (tiling_->layout == GDN::DhuLayout::BSND) ? HK_ * K_ : K_;
+                    const int64_t qBase = (tiling_->layout == GDN::DhuLayout::BSND)
+                        ? ((chunkInfo.bIdx * T_ + chunkInfo.tokenStart) * HK_ + hq) * K_
+                        : ((chunkInfo.bIdx * HK_ + hq) * T_ + chunkInfo.tokenStart) * K_;
                     const int64_t dhBase = DhOffset(chunkInfo.bIdx, hv, chunkInfo.outputChunkIdx);
                     AscendC::LocalTensor<float> gateFactor =
                         gateFactorAllFp32_.template Get<float>()[headOffset * DhuArch92::GATE_ELEMENTS];
@@ -529,8 +532,8 @@ public:
                         for (int64_t rowOffset = 0; rowOffset < chunkInfo.chunkLen; rowOffset += vecRow_) {
                             const int64_t curRows = Min(vecRow_, chunkInfo.chunkLen - rowOffset);
                             const uint32_t qIdx = CopyInRows(
-                                qGm_, qInputBuf_[curQInputPingPong_], qBase + rowOffset * K_,
-                                static_cast<uint32_t>(curRows * K_));
+                                qGm_, qInputBuf_[curQInputPingPong_], qBase + rowOffset * qRowStride,
+                                static_cast<uint32_t>(curRows * K_), qRowStride);
                             AscendC::LocalTensor<float> qFp32 = qFp32Buf_.template Get<float>();
                             CastInputRows(qFp32, qInputBuf_[qIdx], static_cast<uint32_t>(curRows * K_), qIdx);
                             AscendC::PipeBarrier<PIPE_V>();
@@ -848,11 +851,20 @@ private:
     template <typename CopyType>
     __aicore__ inline uint32_t CopyInRows(AscendC::GlobalTensor<CopyType> &inputTensor,
                                           AscendC::LocalTensor<CopyType> dstTensor, int64_t inputOffset,
-                                          uint32_t elements)
+                                          uint32_t elements, int64_t rowStride = 0)
     {
         const uint32_t inputIdx = curQInputPingPong_;
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(qVToMte2Event_[inputIdx]);
-        AscendC::DataCopy(dstTensor, inputTensor[inputOffset], elements);
+        if (rowStride > K_) {
+            const uint32_t rows = elements / static_cast<uint32_t>(K_);
+            const AscendC::DataCopyExtParams copy{static_cast<uint16_t>(rows),
+                static_cast<uint32_t>(K_ * sizeof(CopyType)),
+                static_cast<uint32_t>((rowStride - K_) * sizeof(CopyType)), 0, 0};
+            const AscendC::DataCopyPadExtParams<CopyType> pad{false, 0, 0, 0};
+            AscendC::DataCopyPad(dstTensor, inputTensor[inputOffset], copy, pad);
+        } else {
+            AscendC::DataCopy(dstTensor, inputTensor[inputOffset], elements);
+        }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(qMte2ToVEvent_[inputIdx]);
         curQInputPingPong_ = DhuNextSlot(curQInputPingPong_);
         return inputIdx;
