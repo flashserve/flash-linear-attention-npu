@@ -86,9 +86,29 @@ public:
             headsPerPartition = 2;
             partitionCount = context_.valueHeadNum / 2 + context_.valueHeadNum % 2;
         } else if (chunkWorkItems < context_.aicCoreNum && context_.qkHeadNum > 1) {
-            // Preserve A5's complete QK-group partition policy.
-            headsPerPartition = context_.valueHeadNum / context_.qkHeadNum;
-            partitionCount = context_.qkHeadNum;
+            if (context_.isArch92) {
+                // A6 的 AIV 每轮按 kHeadsPerGroup=3 个 head 铺满 3 个计算槽。
+                // 按 QK 组全切会让每个 work item 只剩 1 个 head，槽位与流水
+                // 深度同时退化为 1，跨核旗失去遮盖。这里只切到刚好填满 AIC
+                // 的最少份数（且必须整除 qkHeadNum 以对齐 QK 组）。
+                const uint64_t needPartitionCount =
+                    (context_.aicCoreNum + chunkWorkItems - 1) / chunkWorkItems;
+                partitionCount =
+                    Arch92PartitionCount(context_.qkHeadNum, needPartitionCount);
+                headsPerPartition = context_.valueHeadNum / partitionCount;
+                constexpr uint64_t kMinHeadsPerPartition =
+                    CHUNK_KDA_FWD_PREPARE_ARCH92_SLOTS_PER_WORKGROUP;
+                if (partitionCount > 1 &&
+                    headsPerPartition < kMinHeadsPerPartition) {
+                    // 切分后连一个完整 head 组都放不满时，反而只剩同步开销。
+                    partitionCount = 1;
+                    headsPerPartition = context_.valueHeadNum;
+                }
+            } else {
+                // Preserve A5's complete QK-group partition policy.
+                headsPerPartition = context_.valueHeadNum / context_.qkHeadNum;
+                partitionCount = context_.qkHeadNum;
+            }
         }
 
         uint64_t totalWorkItems = 0;
@@ -123,6 +143,18 @@ public:
     }
 
 private:
+    // 返回能覆盖 need 的最小 QK 组分份数：必须是 qkHeadNum 的因子，
+    // 保证每个 partition 覆盖整数个 QK 组且 head 范围无空洞。
+    static uint64_t Arch92PartitionCount(uint64_t qkHeadNum, uint64_t need)
+    {
+        for (uint64_t count = need < 2 ? 2 : need; count <= qkHeadNum; ++count) {
+            if (qkHeadNum % count == 0) {
+                return count;
+            }
+        }
+        return qkHeadNum;
+    }
+
     static bool CheckedMultiply(uint64_t lhs, uint64_t rhs, uint64_t &result)
     {
         if (lhs != 0 && rhs > std::numeric_limits<uint64_t>::max() / lhs) {
