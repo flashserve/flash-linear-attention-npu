@@ -413,29 +413,32 @@ __simd_callee__ inline void ComputeStageV1KMinusBand(
                                      ? validRows
                                      : prefixRows;
     const uint16_t computeRows = bandBegin < validRows ? rowsInChunk : 0;
+    // gRef 的 band 参考行与 row 无关：每 chunk-head 由 2xN 次装载降为 2 次。
+    RegTensor<float> refLow;
+    RegTensor<float> refHigh;
+    LoadAlign(refLow, gRef + BAND * Shape::kHeadDim);
+    LoadAlign(refHigh, gRef + BAND * Shape::kHeadDim + 64);
     for (uint16_t row = 0; row < computeRows; ++row) {
         RegTensor<float> gateLow;
         RegTensor<float> gateHigh;
-        RegTensor<float> refLow;
-        RegTensor<float> refHigh;
+        RegTensor<float> expLow;
+        RegTensor<float> expHigh;
         RegTensor<float> kLow;
         RegTensor<float> kHigh;
         RegTensor<float> outLow;
         RegTensor<float> outHigh;
         LoadAlign<float, LoadDist::DIST_DINTLV_B32>(
             gateLow, gateHigh, g + row * Shape::kHeadDim);
-        LoadAlign(refLow, gRef + BAND * Shape::kHeadDim);
-        LoadAlign(refHigh, gRef + BAND * Shape::kHeadDim + 64);
-        Sub(refLow, refLow, gateLow, mask);
-        Sub(refHigh, refHigh, gateHigh, mask);
+        Sub(expLow, refLow, gateLow, mask);
+        Sub(expHigh, refHigh, gateHigh, mask);
         constexpr float lower =
             Domain::StoredBound(ExpDomain::kV1Bf16LowerBase2);
         constexpr float upper =
             Domain::StoredBound(ExpDomain::kV1Bf16UpperBase2);
-        ExpPair<CompilePolicy::useExp2>(refLow, refHigh, lower, upper);
+        ExpPair<CompilePolicy::useExp2>(expLow, expHigh, lower, upper);
         Load128AsFp32(kLow, kHigh, kHat + row * Shape::kHeadDim);
-        Mul(outLow, kLow, refLow, mask);
-        Mul(outHigh, kHigh, refHigh, mask);
+        Mul(outLow, kLow, expLow, mask);
+        Mul(outHigh, kHigh, expHigh, mask);
         Store128FromFp32(
             kMinus + prefixBase + row * Shape::kHeadDim,
             outLow, outHigh);
@@ -464,6 +467,11 @@ __simd_callee__ inline void ComputeStageV1PlusBand(
     const uint16_t computeRows = validRows > kBandBegin
                                      ? bandEnd - kBandBegin
                                      : 0;
+    // gRef 的 band 参考行与 row 无关：每 chunk-head 由 2xN 次装载降为 2 次。
+    RegTensor<float> refLow;
+    RegTensor<float> refHigh;
+    LoadAlign(refLow, gRef + BAND * Shape::kHeadDim);
+    LoadAlign(refHigh, gRef + BAND * Shape::kHeadDim + 64);
     for (uint16_t bandRow = 0; bandRow < computeRows; ++bandRow) {
         constexpr float lower =
             Domain::StoredBound(ExpDomain::kV1Bf16LowerBase2);
@@ -476,12 +484,8 @@ __simd_callee__ inline void ComputeStageV1PlusBand(
         RegTensor<float> kHigh;
         RegTensor<float> expLow;
         RegTensor<float> expHigh;
-        RegTensor<float> refLow;
-        RegTensor<float> refHigh;
         LoadAlign<float, LoadDist::DIST_DINTLV_B32>(
             expLow, expHigh, g + row * Shape::kHeadDim);
-        LoadAlign(refLow, gRef + BAND * Shape::kHeadDim);
-        LoadAlign(refHigh, gRef + BAND * Shape::kHeadDim + 64);
         Sub(expLow, expLow, refLow, mask);
         Sub(expHigh, expHigh, refHigh, mask);
         ExpPair<CompilePolicy::useExp2>(expLow, expHigh, lower, upper);
