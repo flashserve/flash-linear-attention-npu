@@ -356,14 +356,6 @@ def optype_snake_ex(s):
     return snake_case
 
 
-def optype_kernel_dirs(op_type):
-    # RecoverSSM keeps its implementation under the existing KDA operator
-    # directory while exposing a distinct operator type to CANN.
-    if op_type == "KdaRecoverssmCommitCompactFused":
-        return "recoverssm", "recoverssm"
-    return optype_snake_ex(op_type), optype_snake(op_type)
-
-
 class AdpBuilder(opdesc_parser.OpDesc):
     def __init__(self: any, op_type: str):
         self.argsdefv = []
@@ -636,7 +628,7 @@ class AdpBuilder(opdesc_parser.OpDesc):
         fd.write(IMPL_API.format(self.op_type, pchk, \
                                  self.op_intf, argsdef, kern_name, self.impl_mode, virt_exprs, argsval,\
                                  self.custom_compile_options, self.custom_all_compile_options, self.op_intf,\
-                                 *optype_kernel_dirs(self.op_type), src))
+                                 optype_snake_ex(self.op_type), optype_snake(self.op_type), src))
         if self.op_replay_flag:
             fd.write(REPLAY_OP_API.format(self.op_type, kern_name, self.op_file,\
                 self.op_type, self.op_file, self.param_type_dynamic, self.op_compile_option))

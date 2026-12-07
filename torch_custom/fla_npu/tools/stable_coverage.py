@@ -174,9 +174,6 @@ def wrapper_dispatches() -> dict[str, list[dict]]:
     functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
 
     def dispatch_name(node):
-        if isinstance(node, ast.Attribute):
-            packet = dispatch_name(node.value)
-            return f"{packet}.{node.attr}" if packet else None
         if not isinstance(node, ast.Call) or not node.args or not isinstance(node.args[0], ast.Constant):
             return None
         if isinstance(node.func, ast.Name) and node.func.id == "_op":
@@ -275,7 +272,7 @@ _SCHEMA_RE = re.compile(
 # the order they were written, because ``registrations`` pairs the `m.def` and
 # `m.impl` lists positionally.
 _IMPL_RE = re.compile(
-    r'm\.impl\(\s*"([a-z0-9_]+(?:\.[a-z0-9_]+)?)"\s*,\s*&[\w:]*'
+    r'm\.impl\(\s*"([a-z0-9_]+)"\s*,\s*&[\w:]*'
     r'(?:boxed_adapter<\s*(run_[a-z0-9_]+)\s*>'
     r'|(boxed_[a-z0-9_]+)\))',
     re.S)
@@ -544,12 +541,10 @@ def evaluate() -> dict:
         if not dispatches.get(name):
             blockers.append(f"{name}: wrapper never reaches a Stable dispatcher call")
         for dispatch in dispatches.get(name, []):
-            target = dispatch["op"]
-            if target.partition(".")[0] == name:
-                if target not in schema_by_op:
-                    blockers.append(f"{target}: dispatcher call has no schema")
-                else:
-                    blockers.extend(_wrapper_problems(target, schema_by_op[target], dispatch))
+            if dispatch["op"] == name:
+                blockers.extend(
+                    _wrapper_problems(name, schema_by_op.get(name, []),
+                                      dispatch))
 
         for argument, info in adapter_info.get(name, {}).get("enums", {}).items():
             package_table = enums.get(name, {})
@@ -568,15 +563,7 @@ def evaluate() -> dict:
                     f"indexes {list(range(len(info['names'])))}")
 
     for name in sorted(set(adapter_info) - set(published)):
-        base, dot, _ = name.partition(".")
-        if not dot or base not in published:
-            blockers.append(f"{name}: adapter exists but is not published")
-            continue
-        for key in ("schema", "run", "def", "impl"):
-            if not adapter_info[name].get(key):
-                blockers.append(f"{name}: overload adapter is missing its {key}")
-        if adapter_info[name].get("run") != expected_source(base):
-            blockers.append(f"{name}: overload must be defined with its base operator")
+        blockers.append(f"{name}: adapter exists but is not published")
 
     unit = (SRC_DIR / "stable_ops.cpp").read_text(encoding="utf-8")
     definitions = re.findall(r"m\.def\((kSchema\w*)\)", unit)
@@ -628,7 +615,7 @@ def evaluate() -> dict:
                     "do not match C++ table indexes")
 
     return {"rows": rows, "blockers": blockers,
-            "adapter_count": len({name.partition(".")[0] for name in adapter_info}),
+            "adapter_count": len(adapter_info),
             "public_count": len(published)}
 
 

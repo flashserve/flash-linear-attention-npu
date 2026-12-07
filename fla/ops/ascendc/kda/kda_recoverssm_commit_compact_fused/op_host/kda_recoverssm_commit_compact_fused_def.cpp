@@ -87,7 +87,7 @@ public:
             .PrecisionReduceFlag(false)
             .ExtendCfgInfo("prebuildPattern.value", "Opaque")
             .ExtendCfgInfo("coreType.value", "AiCore")
-            .ExtendCfgInfo("opFile.value", "recoverssm")
+            .ExtendCfgInfo("opFile.value", "kda_recoverssm_commit_compact_fused")
             .ExtendCfgInfo("opInterface.value", "kda_recoverssm_commit_compact_fused")
             .ExtendCfgInfo("aclnnSupport.value", "support_aclnn");
         this->AICore().AddConfig("ascend910b", config);

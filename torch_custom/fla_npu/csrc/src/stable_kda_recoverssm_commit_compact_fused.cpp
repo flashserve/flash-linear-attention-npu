@@ -18,7 +18,7 @@ using fla_npu_stable::stable::tensor;
 using fla_npu_stable::stable::TensorMeta;
 using torch::stable::Tensor;
 
-constexpr const char *kSchema_kda_recoverssm_commit_compact_fused =
+constexpr const char* kSchema_kda_recoverssm_commit_compact_fused =
     "npu_kda_recoverssm_commit_compact_fused(Tensor state_bases, "
     "Tensor correction_bases, Tensor correction_block_strides, Tensor conv_bases, "
     "Tensor conv_block_strides, Tensor conv_channel_strides, Tensor conv_token_strides, "

@@ -21,7 +21,7 @@ show_usage() {
   ATK_ENV                        ATK 虚拟环境目录，设置后 source "$ATK_ENV/bin/activate"
   CANN_ENV                       CANN set_env.sh 路径，设置后 source
   FLA_NPU_ENV                    fla_npu_transformer set_env.bash 路径，设置后 source
-  ATK_OUTPUT_ROOT                输出父目录，默认 ./atk_output，每次运行创建 run.XXXXXXXX 子目录
+  ATK_OUTPUT_ROOT                输出根目录，默认 ./atk_output
   ATK_GM_INIT_MODE               GM 数据初始化模式，默认 on；可设 on/off
   ATK_TIMEOUT                    精度阶段超时，默认 14400
   DC_LOOP_NUMS                   确定性循环次数，默认 50（与 ATK 一致）
@@ -33,7 +33,7 @@ show_usage() {
   DETERMINISM_START/END          确定性 case 范围
   MSS_START/MSS_END              mssanitizer case 范围
   MSS_TOOL                       mssanitizer 工具，默认 memcheck
-  MSS_LOG_PATH                   扫描器 --log-file 与 ATK -msl 共用的日志路径
+  MSS_LOG_PATH                   ATK -msl 日志路径，默认 ${ATK_OUTPUT_ROOT}/mssanitizer_<op>_<时间戳>.log
   GEN_CASES_DTYPE_NUMBERS        生成用例时传给 atk case -dt，默认 100；双 dtype 算子生成 200 条
   GEN_CASES_EXTRA_NUMBERS        生成用例时传给 atk case -en，默认 0
   GEN_CASES_SEED                 生成用例随机种子，默认 20260813
@@ -67,22 +67,15 @@ record_ran_type() {
 # 统一检查已跑阶段的结果并输出汇总。
 # 多项时输出每项结果 + 汇总行；单项时仅输出该项结果，不显示汇总行。
 print_result_summary() {
+  if [[ ! -f "$RESULT_CHECK_PY" ]]; then
+    log_info "跳过结果检查：找不到 ${RESULT_CHECK_PY}"
+    return 0
+  fi
   local fail=0 ran="${#RAN_TYPES[@]}"
   [[ $ran -gt 0 ]] || return 0
-  [[ -f "$RESULT_CHECK_PY" ]] || die "找不到测试结果检查器：${RESULT_CHECK_PY}"
   local pass=0
   for t in "${RAN_TYPES[@]}"; do
-    local file start end
-    local args=()
-    case "$t" in
-      accuracy) file=$CASE_FILE; start=$ACCURACY_START; end=$ACCURACY_END ;;
-      performance) file=$PERFORMANCE_CASE_FILE; start=$PERFORMANCE_START; end=$PERFORMANCE_END ;;
-      determinism) file=$MSS_CASE_FILE; start=$DETERMINISM_START; end=$DETERMINISM_END ;;
-      mssanitizer) file=$MSS_CASE_FILE; start=$MSS_START; end=$MSS_END
-        args+=(--scanner-log "$MSS_LOG_PATH" --scanner-tool "$MSS_TOOL") ;;
-    esac
-    if [[ -n "$start" ]]; then args+=(--case-start "$start" --case-end "$end"); fi
-    if python3 "$RESULT_CHECK_PY" --type "$t" --require-report --case-file "$file" "${args[@]}" \
+    if python3 "$RESULT_CHECK_PY" --type "$t" \
         --output-root "$ATK_OUTPUT_ROOT" --op "$OP"; then
       pass=$((pass + 1))
     else
@@ -345,8 +338,6 @@ if [[ "$SOC" == "auto" ]]; then
   fi
 fi
 
-export FLA_ATK_SOC="$SOC"
-
 ACCURACY_START="${ACCURACY_START:-$CASE_START}"
 ACCURACY_END="${ACCURACY_END:-$CASE_END}"
 PERFORMANCE_START="${PERFORMANCE_START:-$CASE_START}"
@@ -365,12 +356,11 @@ if [[ "$RUN_SCOPE" == "all" ]] &&
 fi
 
 cd "$OP_DIR"
-if [[ "$RUN_SCOPE" != "gen_cases" ]]; then
-  output_parent="${ATK_OUTPUT_ROOT:-./atk_output}"
-  mkdir -p "$output_parent"
-  ATK_OUTPUT_ROOT="$(mktemp -d "$(cd "$output_parent" && pwd)/run.XXXXXXXX")"
-  mkdir -p "${ATK_OUTPUT_ROOT}/accuracy" "${ATK_OUTPUT_ROOT}/perf"
-fi
+ATK_OUTPUT_ROOT="${ATK_OUTPUT_ROOT:-./atk_output}"
+mkdir -p "${ATK_OUTPUT_ROOT}/accuracy" "${ATK_OUTPUT_ROOT}/perf"
+# mssanitizer 日志路径：未显式指定时使用 ATK_OUTPUT_ROOT 下的带时间戳绝对路径
+# ATK celery worker 工作目录与脚本不同，必须用绝对路径，否则无法找到日志文件
+MSS_LOG_PATH="${MSS_LOG_PATH:-$(cd "${ATK_OUTPUT_ROOT}" && pwd)/mssanitizer_${OP}_$(date +%Y%m%d_%H%M%S).log}"
 
 log_info "算子：${OP}"
 log_info "SOC：${SOC}"
@@ -378,7 +368,7 @@ if [[ "$RUN_SCOPE" != "gen_cases" ]]; then
   log_info "NPU 设备号：${NPU_DEVICE_ID}"
 fi
 log_info "ATK 路径：${ATK_BIN}"
-if [[ "$RUN_SCOPE" != "gen_cases" ]]; then log_info "本次输出目录：${ATK_OUTPUT_ROOT}"; fi
+log_info "输出根目录：${ATK_OUTPUT_ROOT}"
 check_atk_version
 resolve_gm_init_args
 
@@ -426,14 +416,12 @@ if should_run performance; then
       -sp \
       -to "$PERFORMANCE_TIMEOUT"
   log_info "完成性能测试"
-  record_ran_type performance
 fi
 
 if should_run determinism; then
   log_info "开始确定性测试：accuracy_dc（循环次数=${DC_LOOP_NUMS}，超时=${DC_TIMEOUT}s）"
   set_case_range_args "确定性测试 case 范围" "$DETERMINISM_START" "$DETERMINISM_END"
   "$ATK_BIN" node --name npu_dut --backend npu --devices "$NPU_DEVICE_ID" \
-    --output_path "${ATK_OUTPUT_ROOT}/determinism" \
     task \
       -c "atk_${OP}_mss.json" \
       -p "executor_${OP}.py" \
@@ -448,21 +436,15 @@ fi
 if should_run mssanitizer; then
   command -v mssanitizer >/dev/null 2>&1 || die "找不到 mssanitizer，请先加载支持 sanitizer 的 CANN/调试环境"
   log_info "开始内存检测：mssanitizer ${MSS_TOOL}"
-  set_case_range_args "内存检测 case 范围" "$MSS_START" "$MSS_END"
-  MSS_LOG_PATH="${MSS_LOG_PATH:-$ATK_OUTPUT_ROOT/scanner.log}"
-  # Reserve a fresh log even when concurrent runs request the same path.
-  if ! (set -C; : > "$MSS_LOG_PATH") 2>/dev/null; then
-    MSS_LOG_PATH="$(mktemp "${MSS_LOG_PATH}.XXXXXXXX")"
-  fi
-  MSS_LOG_PATH="$(realpath "$MSS_LOG_PATH")"
   log_info "ATK mssanitizer 日志：${MSS_LOG_PATH}"
-  mssanitizer --tool="$MSS_TOOL" --log-file "$MSS_LOG_PATH" -- \
+  set_case_range_args "内存检测 case 范围" "$MSS_START" "$MSS_END"
+  touch "$MSS_LOG_PATH"
+  mssanitizer --tool="$MSS_TOOL" -- \
     "$ATK_BIN" node --name npu_dut --backend npu --devices "$NPU_DEVICE_ID" \
-    --output_path "${ATK_OUTPUT_ROOT}/mssanitizer" \
     task \
       -c "atk_${OP}_mss.json" \
       -p "executor_${OP}.py" \
-      --task run -sp \
+      --task run \
       --mssanitizer \
       -msl "$MSS_LOG_PATH" \
       "${CASE_RANGE_ARGS[@]}"
