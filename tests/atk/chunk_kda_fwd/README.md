@@ -41,6 +41,19 @@ ATK accuracy task
 bash tests/atk/run_test_cpu.sh -op=chunk_kda_fwd -npu_device_id=0 -scope=accuracy
 ```
 
+### chunk32 一键执行
+
+准备好 ATK、CANN、OPP 和 Python 包后，可直接执行：
+
+```bash
+bash tests/atk/chunk_kda_fwd/run_chunk32_atk.sh
+```
+
+该脚本默认运行 ID 508–551 的全部 44 个 chunk32 case，内置
+`KDA_ATK_KERNEL_SEMANTICS=state`、`KDA_ATK_VISIBLE_OUTPUTS=attn_out,final_state`、
+reference worker/cache 和 `ATK_GM_INIT_MODE=off` 等默认值，无需再手动 export。
+设备号和调试 case 范围均为可选参数/覆盖项；未指定时使用 device 0 和全量 44 case。
+
 只验证前 5 个 case：
 
 ```bash
