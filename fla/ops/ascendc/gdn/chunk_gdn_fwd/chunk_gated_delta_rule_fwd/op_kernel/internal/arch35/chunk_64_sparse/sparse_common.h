@@ -6,7 +6,7 @@
 #define GDN_CHUNK64_SPARSE_COMMON_H
 
 #include "kernel_operator.h"
-#include "sparse_fused_tiling.h"
+#include "../chunk_gated_delta_rule_fwd_arch35_struct.h"
 #include "../../gdn_onchip_types.h"
 
 namespace GdnChunk64Sparse {
@@ -91,15 +91,12 @@ __aicore__ inline int64_t OffsetMatrixTile(int64_t tile, int64_t head, int64_t h
     return (tile * heads + head) * kMatrixElems;
 }
 
-__aicore__ inline int64_t OffsetStateTile(int64_t tile, int64_t head, int64_t heads)
+__aicore__ inline int64_t NormalizedQKChunkOffset(const ChainLoc &loc,
+                                                  const FusedTilingData &td,
+                                                  int64_t chunk)
 {
-    return (tile * heads + head) * kStateElems;
-}
-
-__aicore__ inline int64_t OffsetOutput(int64_t batch, int64_t token, int64_t head,
-                                       int64_t heads, int64_t tokens)
-{
-    return ((batch * tokens + token) * heads + head) * kDim;
+    const int64_t tile = TileIndex(loc, chunk, td.chunksPerBatch, td.varlen != 0);
+    return (tile * td.keyHeads + loc.kh) * kChunkElems;
 }
 
 __aicore__ inline ChainLoc ResolveChain(const FusedTilingData &td, GM_ADDR cuSeqlens,
@@ -199,14 +196,6 @@ __aicore__ inline void CopyUbToGm(GlobalTensor<T> dst, int64_t offset,
     DataCopyPad(dst[offset], src, params);
 }
 
-__aicore__ inline void UploadNzStateToL1(LocalTensor<bfloat16_t> l1,
-                                         LocalTensor<bfloat16_t> ub,
-                                         uint32_t rowOffset)
-{
-    // Eight contiguous local panels; skip the other AIV's 64 rows in L1.
-    DataCopy(l1[rowOffset * 16], ub, DataCopyParams(8, 64, 0, 64));
-}
-
 __aicore__ inline void CopyNzToL1(LocalTensor<bfloat16_t> l1,
                                   LocalTensor<bfloat16_t> nz,
                                   uint32_t rows, uint32_t cols,
@@ -219,21 +208,6 @@ __aicore__ inline void CopyNzToL1(LocalTensor<bfloat16_t> l1,
     // Source panels are contiguous. One multi-block copy skips only the other
     // AIV's row band after each destination panel.
     DataCopy(l1[rowOffset * 16], nz, DataCopyParams(panels, burst, 0, gap));
-}
-
-__aicore__ inline void UploadNdToL1(LocalTensor<bfloat16_t> l1,
-                                    LocalTensor<bfloat16_t> ub,
-                                    uint32_t rows, uint32_t cols,
-                                    uint32_t totalRows, uint32_t rowOffset,
-                                    uint32_t colOffset = 0)
-{
-    const uint32_t panels = cols / 16;
-    const uint16_t srcGap = static_cast<uint16_t>(panels - 1);
-    const uint32_t firstPanel = colOffset / 16;
-    for (uint32_t panel = 0; panel < panels; ++panel) {
-        DataCopy(l1[(firstPanel + panel) * totalRows * 16 + rowOffset * 16], ub[panel * 16],
-                 DataCopyParams(static_cast<uint16_t>(rows), 1, srcGap, 0));
-    }
 }
 
 } // namespace GdnChunk64Sparse

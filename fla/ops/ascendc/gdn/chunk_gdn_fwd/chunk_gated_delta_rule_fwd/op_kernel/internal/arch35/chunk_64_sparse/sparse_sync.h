@@ -6,7 +6,7 @@
 #define GDN_CHUNK64_SPARSE_SYNC_H
 
 #include "kernel_operator.h"
-#include "sparse_fused_tiling.h"
+#include "../chunk_gated_delta_rule_fwd_arch35_struct.h"
 
 namespace GdnChunk64Sparse {
 using namespace AscendC;
@@ -67,16 +67,6 @@ __aicore__ inline uint16_t IterationBarrierFlag(int64_t iteration)
 __aicore__ inline uint16_t IterationAPrimeFlag(int64_t iteration)
 {
     return kSparseAPrimeBarrierFlagIds[iteration & 1];
-}
-
-// Producer-only: the FIX-pipe set stays ordered behind the kProdAPairDoneFlag
-// FIX wait (both AIVs' APrime stores retired). Consumers must not use this
-// wrapper; their publish is the templated one below.
-__aicore__ inline void SetAPrimeAic(int64_t iteration)
-{
-    if ASCEND_IS_AIC {
-        SetMode0Flag<PIPE_FIX>(IterationAPrimeFlag(iteration));
-    }
 }
 
 template <pipe_t WaitPipe>
@@ -162,11 +152,6 @@ __aicore__ inline void AivPublish(uint16_t id)
 __aicore__ inline void AivWait(uint16_t id)
 {
     CrossCoreWaitFlag<0x4, PIPE_V>(id);
-}
-
-__aicore__ inline void AivWaitMte3(uint16_t id)
-{
-    CrossCoreWaitFlag<0x4, PIPE_MTE3>(id);
 }
 
 __aicore__ inline void AicPublishToOwner(int64_t chunk, uint16_t id)

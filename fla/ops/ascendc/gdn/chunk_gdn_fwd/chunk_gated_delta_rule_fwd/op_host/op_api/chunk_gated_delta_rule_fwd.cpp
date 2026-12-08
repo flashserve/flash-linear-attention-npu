@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Tianjin University, Ltd.
  * CANN Open Software License Agreement Version 2.0.
  */
-#include "../gdn_dfx_report.h"
+#include "op_common/log/log.h"
 #include "chunk_gated_delta_rule_fwd.h"
 
 #include <string>
@@ -18,6 +18,8 @@ namespace l0op {
 OP_TYPE_REGISTER(ChunkGatedDeltaRuleFwd);
 
 namespace {
+
+constexpr const char *OP_NAME = "ChunkGatedDeltaRuleFwd";
 
 const aclTensor *ConvertMetadata(const aclIntArray *values, aclOpExecutor *executor)
 {
@@ -73,7 +75,7 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwdFused(
     if ((cuSeqlensOptional != nullptr && cuSeqlens == nullptr) ||
         (chunkIndicesOptional != nullptr && chunkIndices == nullptr)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            GDN_OP_NAME, "ConvertMetadata",
+            OP_NAME, "ConvertMetadata",
             "cu_seqlens/chunk_indices conversion returned null; expected valid metadata tensors");
         return {nullptr, nullptr, nullptr, nullptr};
     }
@@ -112,7 +114,7 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwdFused(
         if (qHat == nullptr || kHat == nullptr || qRstd == nullptr || kRstd == nullptr ||
             betaEff == nullptr || h == nullptr) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-                GDN_OP_NAME, "optional output allocation",
+                OP_NAME, "optional output allocation",
                 "AllocTensor returned null for q_hat/k_hat/q_rstd/k_rstd/beta_eff/h placeholder");
             return {nullptr, nullptr, nullptr, nullptr};
         }
@@ -130,7 +132,7 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwdFused(
                 fusedPrepare, useQkL2norm, useExp2, useBetaSigmoid, outputA));
     if (ret != ACLNN_SUCCESS) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            GDN_OP_NAME, "ADD_TO_LAUNCHER_LIST_AICORE",
+            OP_NAME, "ADD_TO_LAUNCHER_LIST_AICORE",
             ("actual status=" + std::to_string(ret) + "; expected ACLNN_SUCCESS").c_str());
         return {nullptr, nullptr, nullptr, nullptr};
     }
@@ -166,7 +168,7 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
     if ((cuSeqlensOptional != nullptr && cuSeqlens == nullptr) ||
         (chunkIndicesOptional != nullptr && chunkIndices == nullptr)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            GDN_OP_NAME, "ConvertMetadata",
+            OP_NAME, "ConvertMetadata",
             "cu_seqlens/chunk_indices conversion returned null; expected valid metadata tensors");
         return {nullptr, nullptr, nullptr, nullptr};
     }
@@ -181,7 +183,7 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
                 false, false, false, false, false));
     if (ret != ACLNN_SUCCESS) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            GDN_OP_NAME, "ADD_TO_LAUNCHER_LIST_AICORE",
+            OP_NAME, "ADD_TO_LAUNCHER_LIST_AICORE",
             ("actual status=" + std::to_string(ret) + "; expected ACLNN_SUCCESS").c_str());
         return {nullptr, nullptr, nullptr, nullptr};
     }

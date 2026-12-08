@@ -125,7 +125,8 @@ public:
                 SetMode0Flag<PIPE_MTE2>(IterationNormalizedQFlag(1));
             }
             if (loc_.chunks == 0 && !idle_) {
-                InitState();
+                LoadInitialState(0);
+                ConvertInitialState(0);
             }
         }
     }
@@ -166,12 +167,6 @@ public:
         }
     }
 
-    __aicore__ inline void RunChunk(int64_t chunk)
-    {
-        RunPrepare(chunk);
-        RunAfterWu(chunk);
-    }
-
     __aicore__ inline void JoinNormalizedQKGeneration(int64_t chunk)
     {
         if ASCEND_IS_AIV {
@@ -205,7 +200,7 @@ public:
             WaitUbRelease(ubRightArmed_, 4);
             WaitUbRelease(ubStateBArmed_, 5);
             if constexpr (WriteH) {
-                DrainDeferredExports();
+                WaitHExportRelease();
             }
             if (!idle_ && td_.storeFinalState != 0) {
                 const int64_t offset = StateOffset();
@@ -351,33 +346,6 @@ private:
         hExportReleaseArmed_ = true;
     }
 
-    __aicore__ inline void DrainDeferredExports()
-    {
-        WaitHExportRelease();
-    }
-
-    __aicore__ inline void InitState()
-    {
-        if (hasInitial_) {
-            if (td_.stateFp32 != 0) {
-                DataCopy(ubStateF_, gmInitF_[StateOffset()], kStateElems / 2);
-                SetFlag<HardEvent::MTE2_V>(0);
-                WaitFlag<HardEvent::MTE2_V>(0);
-                StateMirrorVF(ubStateF_, ubStateB_);
-            } else {
-                DataCopy(ubInitB_, gmInitB_[StateOffset()], kStateElems / 2);
-                SetFlag<HardEvent::MTE2_V>(0);
-                WaitFlag<HardEvent::MTE2_V>(0);
-                StateWidenVF(ubInitB_, ubStateF_, ubStateB_);
-            }
-        } else {
-            Duplicate(ubStateF_, 0.0f, kStateElems / 2);
-            Duplicate(ubStateB_, static_cast<bfloat16_t>(0), kStateElems / 2);
-        }
-        SetFlag<HardEvent::V_MTE3>(0);
-        WaitFlag<HardEvent::V_MTE3>(0);
-    }
-
     __aicore__ inline void LoadInitialState(int32_t eventId = 2)
     {
         if (hasInitial_) {
@@ -425,10 +393,16 @@ private:
             IssueGateInputs(1);
             IssueV(1);
         }
-        PrepareNextVb(0);
-        PrepareNormalizedQK(0);
+        ComputeNextVb(0);
+        UploadNextVb(0);
+        PrepareNormalizedQKLoad(0);
+        ComputeNormalizedK(0);
+        UploadNormalizedK(0);
+        ConsumeNormalizedQ(0);
         ConvertInitialState();
-        PrepareCurrentState(0, false);
+        PrepareTailT(0);
+        PrepareCurrentStateHalf(0, 0, false);
+        PrepareCurrentStateHalf(0, 1, false);
         // chunkDecay_ is produced from the gate energy. H was already published,
         // so this decay cannot change the S used by QS/W@S.
         StateDecayVF(ubStateF_, chunkDecay_[0]);
@@ -502,11 +476,7 @@ private:
         SetFlag<HardEvent::V_MTE3>(4);
         WaitFlag<HardEvent::V_MTE3>(4);
         const int64_t tile = TileIndex(loc_, chunk, td_.chunksPerBatch, td_.varlen != 0);
-        const int64_t batchIdx = td_.varlen != 0 ? 0 : loc_.batch;
-        const int64_t chunksPerBatch = td_.varlen != 0 ? td_.totalChunks : td_.chunksPerBatch;
-        const int64_t chunkIdx = td_.varlen != 0 ? tile : chunk;
-        const int64_t base =
-            ((batchIdx * chunksPerBatch + chunkIdx) * td_.valueHeads + loc_.hv) * kStateElems +
+        const int64_t base = (tile * td_.valueHeads + loc_.hv) * kStateElems +
             sub_ * (kStateElems / 2) + half * kHalfDim;
         DataCopyExtParams params{};
         params.blockCount = static_cast<uint16_t>(kHalfDim);
@@ -536,13 +506,6 @@ private:
         AivPublish(kConsTailT);
     }
 
-    __aicore__ inline void PrepareCurrentState(int64_t chunk, bool applyDecay = true)
-    {
-        PrepareTailT(chunk);
-        PrepareCurrentStateHalf(chunk, 0, applyDecay);
-        PrepareCurrentStateHalf(chunk, 1, applyDecay);
-    }
-
     __aicore__ inline void StoreOutput(int64_t token, uint32_t rows)
     {
         if (rows == 0) {
@@ -554,8 +517,9 @@ private:
         params.srcStride = 0;
         params.dstStride = (td_.valueHeads - 1) * kDim * sizeof(bfloat16_t);
         params.rsv = 0;
-        DataCopyPad(gmO_[OffsetOutput(loc_.batch, token, loc_.hv, td_.valueHeads, td_.tokens)],
-                    ubO_, params);
+        const int64_t offset =
+            ((loc_.batch * td_.tokens + token) * td_.valueHeads + loc_.hv) * kDim;
+        DataCopyPad(gmO_[offset], ubO_, params);
     }
 
     __aicore__ inline void RunAivAfterWu(int64_t chunk)
@@ -611,7 +575,7 @@ private:
         if (chunk + 1 < loc_.chunks) {
             PrepareCurrentStateHalf(chunk + 1, 1, true);
         }
-        AivWaitMte3(kConsOL);
+        CrossCoreWaitFlag<0x4, PIPE_MTE3>(kConsOL);
         StoreOutput(window.tokenStart + firstRow, rows);
     }
 
@@ -640,12 +604,6 @@ private:
         }
     }
 
-    __aicore__ inline int64_t NormalizedQKChunkOffset(int64_t chunk) const
-    {
-        const int64_t tile = TileIndex(loc_, chunk, td_.chunksPerBatch, td_.varlen != 0);
-        return (tile * td_.keyHeads + loc_.kh) * kChunkElems;
-    }
-
     __aicore__ inline void CopyNormalizedGmToUb(LocalTensor<bfloat16_t> dst,
                                                 GlobalTensor<bfloat16_t> src,
                                                 int64_t offset, uint32_t firstRow)
@@ -666,7 +624,7 @@ private:
         // Wait for this slot's primed flag or previous K L1 upload before the
         // new GM load overwrites its UB. The other slot remains independent.
         WaitFlag<HardEvent::MTE3_MTE2>(1 + slot);
-        const int64_t offset = NormalizedQKChunkOffset(chunk);
+        const int64_t offset = NormalizedQKChunkOffset(loc_, td_, chunk);
         if ((chunk & 1) == 0) {
             // Join K and Q independently so the K GM read can overlap Q compute.
             WaitNormalizedK(chunk);
@@ -713,12 +671,6 @@ private:
         AivPublish(kConsW);
     }
 
-    __aicore__ inline void ConsumeNormalizedK(int64_t chunk)
-    {
-        ComputeNormalizedK(chunk);
-        UploadNormalizedK(chunk);
-    }
-
     __aicore__ inline void ConsumeNormalizedQ(int64_t chunk)
     {
         const uint32_t slot = static_cast<uint32_t>(chunk & 1);
@@ -738,12 +690,6 @@ private:
         AivPublish(kConsQExp);
     }
 
-    __aicore__ inline void ConsumeNormalizedQK(int64_t chunk)
-    {
-        ConsumeNormalizedK(chunk);
-        ConsumeNormalizedQ(chunk);
-    }
-
     __aicore__ inline void PrepareNormalizedQKLoad(int64_t chunk)
     {
         if ((chunk & 1) == 0) {
@@ -753,12 +699,6 @@ private:
                 IssueNormalizedQKLoad(chunk + 1);
             }
         }
-    }
-
-    __aicore__ inline void PrepareNormalizedQK(int64_t chunk)
-    {
-        PrepareNormalizedQKLoad(chunk);
-        ConsumeNormalizedQK(chunk);
     }
 
     __aicore__ inline void IssueGateInputs(int64_t chunk)
@@ -881,12 +821,6 @@ private:
         CopyNzToL1(l1U_[slot], ubU_, kHalfRows, kDim, kChunk, firstRow);
         SetUbRelease(ubUArmed_, 3);
         AivPublish(kConsU);
-    }
-
-    __aicore__ inline void PrepareNextVb(int64_t chunk)
-    {
-        ComputeNextVb(chunk);
-        UploadNextVb(chunk);
     }
 
     __aicore__ inline void LoadT(int64_t chunk)

@@ -1,10 +1,6 @@
 #include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd/op_host/op_tiling/arch35/chunk_64_sparse/chunk_gated_delta_rule_fwd_sparse_tiling.h"
 
-#include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd/op_kernel/internal/arch35/chunk_64_sparse/sparse_fused_tiling.h"
-#ifndef __aicore__
-#define __aicore__
-#endif
-#include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd/op_kernel/internal/arch35/chunk_64_sparse/sparse_state_layout.h"
+#include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd/op_kernel/internal/arch35/chunk_gated_delta_rule_fwd_arch35_struct.h"
 
 #include <cassert>
 #include <cstdint>
@@ -135,50 +131,6 @@ void CheckChainAssignment(uint32_t chains, uint32_t launchGroups)
     assert(idlePairs == passes * pairs - chains);
 }
 
-void CheckStateVFirstLoadContract()
-{
-    using GdnChunk64Sparse::MakeStateVFirstLoadParams;
-    constexpr uint32_t rows = 128;
-    constexpr uint32_t cols = 128;
-    constexpr uint32_t validRows = 64;
-    constexpr uint32_t fractalRows = 16;
-
-    for (uint32_t half = 0; half < 2; ++half) {
-        const auto params = MakeStateVFirstLoadParams(half * validRows, rows, validRows, cols);
-        assert(params.mStartPosition == half * 4);
-        assert(params.kStartPosition == 0);
-        assert(params.mStep == 4);
-        assert(params.kStep == 8);
-        assert(params.srcStride == 8);
-        assert(params.dstStride == 4);
-        assert(!params.ifTranspose);
-
-        // Reproduce the documented NZ start-fractal calculation. Each selected
-        // 16x16 fractal must belong to this V-row half and cover every K panel
-        // exactly once; the old K-panel-offset mapping cannot satisfy this.
-        uint32_t covered[rows * cols]{};
-        for (uint32_t m = params.mStartPosition; m < params.mStartPosition + params.mStep; ++m) {
-            for (uint32_t k = params.kStartPosition; k < params.kStartPosition + params.kStep; ++k) {
-                const uint32_t fractal = k * params.srcStride + m;
-                assert(fractal < (rows / fractalRows) * (cols / fractalRows));
-                const uint32_t rowBegin = (fractal % (rows / fractalRows)) * fractalRows;
-                const uint32_t colBegin = (fractal / (rows / fractalRows)) * fractalRows;
-                assert(rowBegin >= half * validRows && rowBegin < (half + 1) * validRows);
-                for (uint32_t row = rowBegin; row < rowBegin + fractalRows; ++row) {
-                    for (uint32_t col = colBegin; col < colBegin + fractalRows; ++col) {
-                        ++covered[row * cols + col];
-                    }
-                }
-            }
-        }
-        for (uint32_t row = half * validRows; row < (half + 1) * validRows; ++row) {
-            for (uint32_t col = 0; col < cols; ++col) {
-                assert(covered[row * cols + col] == 1);
-            }
-        }
-    }
-}
-
 } // namespace
 
 int main()
@@ -187,7 +139,6 @@ int main()
     static_assert(std::is_standard_layout<GdnChunk64Sparse::FusedTilingData>::value);
     static_assert(std::is_trivially_copyable<GdnChunk64Sparse::FusedTilingData>::value);
     static_assert(sizeof(GdnChunk64Sparse::FusedTilingData) % sizeof(uint64_t) == 0);
-    CheckStateVFirstLoadContract();
 
     ChunkGatedDeltaRuleFwdPipelinePlan exact{};
     assert(BuildChunkGatedDeltaRuleFwdPipelinePlan(2, 4, 130, 2, 6, false, 16, 512, &exact));

@@ -28,26 +28,6 @@ inline bool CheckedMulU64(uint64_t lhs, uint64_t rhs, uint64_t *result)
     return true;
 }
 
-inline bool AlignSparseWorkspace(uint64_t value, uint64_t alignment, uint64_t *result)
-{
-    if (alignment == 0 || result == nullptr) {
-        return false;
-    }
-    const uint64_t remainder = value % alignment;
-    return remainder == 0 ? (*result = value, true)
-                          : CheckedAddU64(value, alignment - remainder, result);
-}
-
-inline bool PlaceSparseWorkspaceRegion(uint64_t size, uint64_t alignment,
-                                      uint64_t *cursor, uint64_t *offset)
-{
-    if (cursor == nullptr || offset == nullptr ||
-        !AlignSparseWorkspace(*cursor, alignment, offset)) {
-        return false;
-    }
-    return CheckedAddU64(*offset, size, cursor);
-}
-
 // Producer/consumer plan for the fused path. One chain = one (b,hv) pair.
 // The launch uses adjacent producer/consumer pairs. If chains outnumber the
 // available pairs, the device processes successive chain sets on those pairs.
@@ -55,17 +35,7 @@ struct ChunkGatedDeltaRuleFwdPipelinePlan {
     uint32_t chainCount;
     uint32_t maxChunks;
     uint32_t launchGroups;
-    uint32_t producerGroups;
-    uint32_t consumerGroups;
-    uint64_t workspaceOffset;
-    uint64_t workspaceBytes;
-    uint64_t totalWorkspaceBytes;
 };
-
-// Each producer group may spill one 64 KiB intermediate tile; consumer groups
-// keep their recurrent state on chip.
-inline constexpr uint64_t kChunkGatedDeltaRuleFwdPipelineBytesPerChain = 64 * 1024;
-inline constexpr uint64_t kChunkGatedDeltaRuleFwdPipelineMinWorkspace = 1024 * 1024;
 
 inline bool BuildChunkGatedDeltaRuleFwdPipelinePlan(
     uint64_t batch, uint64_t valueHeads, uint64_t tokens,
@@ -98,24 +68,9 @@ inline bool BuildChunkGatedDeltaRuleFwdPipelinePlan(
     if (maxChunks == 0 || maxChunks > std::numeric_limits<uint32_t>::max()) {
         return false;
     }
-    uint64_t scratch = 0;
-    if (!CheckedMulU64(chains, kChunkGatedDeltaRuleFwdPipelineBytesPerChain, &scratch)) {
-        return false;
-    }
-    if (scratch < kChunkGatedDeltaRuleFwdPipelineMinWorkspace) {
-        scratch = kChunkGatedDeltaRuleFwdPipelineMinWorkspace;
-    }
-    uint64_t cursor = 0;
-    if (!PlaceSparseWorkspaceRegion(scratch, alignment, &cursor, &plan->workspaceOffset)) {
-        return false;
-    }
     plan->chainCount = static_cast<uint32_t>(chains);
     plan->maxChunks = static_cast<uint32_t>(maxChunks);
     plan->launchGroups = static_cast<uint32_t>(2 * launchChains);
-    plan->producerGroups = static_cast<uint32_t>(chains);
-    plan->consumerGroups = static_cast<uint32_t>(chains);
-    plan->workspaceBytes = scratch;
-    plan->totalWorkspaceBytes = cursor;
     return true;
 }
 

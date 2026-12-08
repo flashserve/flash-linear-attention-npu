@@ -87,11 +87,6 @@ public:
         loc_ = idle ? ChainLoc{} : ResolveChain(td_, args.cuSeqlens, chain);
     }
 
-    __aicore__ inline int64_t ChunkCount() const
-    {
-        return loc_.chunks;
-    }
-
     __aicore__ inline void Run()
     {
         if ASCEND_IS_AIV {
@@ -152,13 +147,17 @@ public:
                 for (uint32_t lane = 0; lane < 2; ++lane) {
                     const int64_t chunk = 2 * pair + lane;
                     if (chunk < loc_.chunks) {
-                        RunKkt(chunk);
+                        const uint32_t l1Slot = ProducerL1Slot(chunk);
+                        RunProduct(chunk, l1K_[l1Slot], l1K_[l1Slot], l0B0_, l0C0_,
+                                   ubKkt_, kProdK, kProdKkt);
                     }
                 }
                 for (uint32_t lane = 0; lane < 2; ++lane) {
                     const int64_t chunk = 2 * pair + lane;
                     if (chunk < loc_.chunks) {
-                        RunQK(chunk);
+                        const uint32_t l1Slot = ProducerL1Slot(chunk);
+                        RunProduct(chunk, l1QHat_[l1Slot], l1K_[l1Slot], l0B1_, l0C1_,
+                                   ubQk_, kProdQ, kProdQK);
                     }
                 }
                 if (pair < localPairs) {
@@ -174,7 +173,7 @@ public:
                     // AIVs' KKT/QK consumption; it must not move off FIX.
                     CrossCoreWaitFlag<0x2, PIPE_FIX>(kProdAPairDoneFlag);
                 }
-                SetAPrimeAic(pair);
+                SetMode0Flag<PIPE_FIX>(IterationAPrimeFlag(pair));
             }
             if (pairs >= 2) {
                 WaitIterationAic<PIPE_MTE2>(pairs - 2);
@@ -258,12 +257,6 @@ private:
         for (uint32_t row = 0; row < kChunk; ++row) {
             ubEye_.SetValue(row * (kChunk + 1), 1.0f);
         }
-    }
-
-    __aicore__ inline int64_t NormalizedQKChunkOffset(int64_t chunk) const
-    {
-        const int64_t tile = TileIndex(loc_, chunk, td_.chunksPerBatch, td_.varlen != 0);
-        return (tile * td_.keyHeads + loc_.kh) * kChunkElems;
     }
 
     __aicore__ inline void PublishNormalizedKPair(int64_t pair)
@@ -480,9 +473,15 @@ private:
                               td_.gateSoftplus != 0, td_.betaSigmoid != 0,
                               td_.allowNegEigval != 0 ? 2.0f : 1.0f);
         }
-        const bool useEnergyRatio = td_.useExp2 != 0
-            ? PrepareCumsumAndCheckRatio<true>(gateSlot, window.rows)
-            : PrepareCumsumAndCheckRatio<false>(gateSlot, window.rows);
+        if (td_.useExp2 != 0) {
+            CumsumEnergyVF<true>(ubG_[gateSlot], ubEnergy_[gateSlot],
+                                 ubEnergyRecip_[gateSlot], ubShift_);
+        } else {
+            CumsumEnergyVF<false>(ubG_[gateSlot], ubEnergy_[gateSlot],
+                                  ubEnergyRecip_[gateSlot], ubShift_);
+        }
+        const bool useEnergyRatio = GateRatioSafe(
+            ubG_[gateSlot], ubScratch_, static_cast<uint32_t>(window.rows));
         if (td_.useExp2 != 0) {
             GateRatioVF<true>(ubRatio_[ratioSlot], ubG_[gateSlot], ubEnergy_[gateSlot],
                               ubEnergyRecip_[gateSlot], useEnergyRatio);
@@ -490,14 +489,6 @@ private:
             GateRatioVF<false>(ubRatio_[ratioSlot], ubG_[gateSlot], ubEnergy_[gateSlot],
                                ubEnergyRecip_[gateSlot], useEnergyRatio);
         }
-    }
-
-    template <bool UseExp2>
-    __aicore__ inline bool PrepareCumsumAndCheckRatio(uint32_t gateSlot, int64_t rows)
-    {
-        CumsumEnergyVF<UseExp2>(ubG_[gateSlot], ubEnergy_[gateSlot],
-                                ubEnergyRecip_[gateSlot], ubShift_);
-        return GateRatioSafe(ubG_[gateSlot], ubScratch_, static_cast<uint32_t>(rows));
     }
 
     __aicore__ inline void PrepareQInputs(int64_t chunk)
@@ -510,10 +501,6 @@ private:
         WaitFlag<HardEvent::MTE2_V>(eventBase + 2);
         if (td_.useQkL2norm != 0) {
             NormalizeRowsNzVF(ubQ_[slot], ubQHat_[slot], ubKRstd_[gateSlot]);
-            if (td_.writeQHat != 0) {
-                // Public ND export is optional; the default path only builds NZ.
-                Bf16PanelsToNd(ubQ_[slot], ubQHat_[slot]);
-            }
         } else {
             Bf16NdToPanels(ubQHat_[slot], ubQ_[slot]);
         }
@@ -521,7 +508,7 @@ private:
         WaitFlag<HardEvent::V_MTE3>(1);
         CopyNzToL1(l1QHat_[l1Slot], ubQHat_[slot], kChunk, kDim, kChunk, 0);
         AivPublish(kProdQ);
-        DataCopy(gmNormQ_[NormalizedQKChunkOffset(chunk)], ubQHat_[slot], kChunkElems);
+        DataCopy(gmNormQ_[NormalizedQKChunkOffset(loc_, td_, chunk)], ubQHat_[slot], kChunkElems);
         // Consumer readiness only depends on the internal NZ record; do not
         // delay it behind the optional public ND export.
         PublishNormalizedQPair(pair);
@@ -540,9 +527,6 @@ private:
         WaitFlag<HardEvent::MTE2_V>(eventBase);
         if (td_.useQkL2norm != 0) {
             NormalizeRowsNzVF(ubK_[slot], ubKHat_[slot], ubKRstd_[gateSlot]);
-            if (td_.writeQHat != 0) {
-                Bf16PanelsToNd(ubK_[slot], ubKHat_[slot]);
-            }
         } else {
             Bf16NdToPanels(ubKHat_[slot], ubK_[slot]);
         }
@@ -550,7 +534,7 @@ private:
         WaitFlag<HardEvent::V_MTE3>(0);
         CopyNzToL1(l1K_[l1Slot], ubKHat_[slot], kChunk, kDim, kChunk, 0);
         AivPublish(kProdK);
-        DataCopy(gmNormK_[NormalizedQKChunkOffset(chunk)], ubKHat_[slot], kChunkElems);
+        DataCopy(gmNormK_[NormalizedQKChunkOffset(loc_, td_, chunk)], ubKHat_[slot], kChunkElems);
         PublishNormalizedKPair(pair);
         if (td_.writeQHat != 0) {
             ExportKHat(chunk, slot, gateSlot);
@@ -648,42 +632,29 @@ private:
         CrossCoreSetFlag<0x2, PIPE_MTE3>(kProdAPairDoneFlag);
     }
 
-    __aicore__ inline void RunQK(int64_t chunk)
+    __aicore__ inline void RunProduct(int64_t chunk,
+                                      LocalTensor<bfloat16_t> l1A,
+                                      LocalTensor<bfloat16_t> l1B,
+                                      LocalTensor<bfloat16_t> l0B,
+                                      LocalTensor<float> l0C,
+                                      LocalTensor<float> ubOut,
+                                      uint16_t readyFlag,
+                                      uint16_t doneFlag)
     {
-        const uint32_t l1Slot = ProducerL1Slot(chunk);
-        AicWaitOwner(chunk, kProdQ);
+        AicWaitOwner(chunk, readyFlag);
         WaitFlag<HardEvent::M_MTE1>(0);
-        LoadA(l0A0_, l1QHat_[l1Slot], 64, 128, false);
-        LoadB(l0B1_, l1K_[l1Slot], 64, 128, false);
+        LoadA(l0A0_, l1A, 64, 128, false);
+        LoadB(l0B, l1B, 64, 128, false);
         SetFlag<HardEvent::MTE1_M>(0);
         WaitFlag<HardEvent::MTE1_M>(0);
         WaitFlag<HardEvent::FIX_M>(0);
-        IssueMm(l0A0_, l0B1_, l0C1_, 64, 64, 128, true);
+        IssueMm(l0A0_, l0B, l0C, 64, 64, 128, true);
         SetFlag<HardEvent::M_MTE1>(0);
         SetFlag<HardEvent::M_FIX>(0);
         WaitFlag<HardEvent::M_FIX>(0);
-        FixF32(ubQk_, l0C1_, 64, 64, (chunk & 1) != 0);
+        FixF32(ubOut, l0C, 64, 64, (chunk & 1) != 0);
         SetFlag<HardEvent::FIX_M>(0);
-        AicPublishToOwner(chunk, kProdQK);
-    }
-
-    __aicore__ inline void RunKkt(int64_t chunk)
-    {
-        const uint32_t l1Slot = ProducerL1Slot(chunk);
-        AicWaitOwner(chunk, kProdK);
-        WaitFlag<HardEvent::M_MTE1>(0);
-        LoadA(l0A0_, l1K_[l1Slot], 64, 128, false);
-        LoadB(l0B0_, l1K_[l1Slot], 64, 128, false);
-        SetFlag<HardEvent::MTE1_M>(0);
-        WaitFlag<HardEvent::MTE1_M>(0);
-        WaitFlag<HardEvent::FIX_M>(0);
-        IssueMm(l0A0_, l0B0_, l0C0_, 64, 64, 128, true);
-        SetFlag<HardEvent::M_MTE1>(0);
-        SetFlag<HardEvent::M_FIX>(0);
-        WaitFlag<HardEvent::M_FIX>(0);
-        FixF32(ubKkt_, l0C0_, 64, 64, (chunk & 1) != 0);
-        SetFlag<HardEvent::FIX_M>(0);
-        AicPublishToOwner(chunk, kProdKkt);
+        AicPublishToOwner(chunk, doneFlag);
     }
 
     FusedTilingData td_{};

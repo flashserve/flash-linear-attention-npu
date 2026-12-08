@@ -6,7 +6,6 @@
 #include "graph/utils/type_utils.h"
 #include "aclnn_chunk_gated_delta_rule_fwd.h"
 
-#include "../gdn_dfx_report.h"
 #include "chunk_gated_delta_rule_fwd.h"
 #include "../../../chunk_fwd_h/op_host/op_api/chunk_fwd_h.h"
 #include "../../../chunk_fwd_o/op_host/op_api/chunk_fwd_o.h"
@@ -1458,24 +1457,6 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
     const bool outputFinalState = params.finalStateOutOptional != nullptr;
     const bool usePreparedCumsum = UsePreparedCumsum(params, info);
 
-    const aclTensor *betaUsed = params.beta;
-    const aclTensor *gUsed = params.g;
-    // Preserve the native BF16 gate/beta combination for A5/A6 Prepare.
-    if (!(IsAscend950() || IsAscend960DT()) || params.beta->GetDataType() == DataType::DT_FLOAT ||
-        params.g->GetDataType() == DataType::DT_FLOAT) {
-        betaUsed = params.beta->GetDataType() == DataType::DT_FLOAT
-                       ? params.beta : l0op::Cast(params.beta, DataType::DT_FLOAT, executorPtr);
-        gUsed = params.g->GetDataType() == DataType::DT_FLOAT
-                    ? params.g : l0op::Cast(params.g, DataType::DT_FLOAT, executorPtr);
-    }
-    const aclTensor *gRaw = usePreparedCumsum
-                               ? gUsed
-                               : (gUsed == nullptr ? nullptr
-                                  : TransposeContiguous(gUsed, {0, 2, 1}, executorPtr));
-    const aclTensor *betaBht = betaUsed == nullptr ? nullptr
-                                 : TransposeContiguous(betaUsed, {0, 2, 1}, executorPtr);
-    GDN_STAGE_CHECK(gRaw != nullptr && betaBht != nullptr, 169102);
-
     // Fused key64 has no a_log/dt_bias inputs; non-null gate-in-kernel
     // parameters keep main's Prepare/H/O composition.
     const bool fusedGateAbsent = params.aLogOptional == nullptr && params.dtBiasOptional == nullptr;
@@ -1575,44 +1556,78 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
             if (info.isSequenceMajor) {
                 qHatExport = TransposeContiguous(qHatExport, {0, 2, 1, 3}, executorPtr);
             }
-            GDN_CHECK_RET(ViewCopyIfPresent(qHatExport, params.qHatOutOptional, executorPtr) == ACLNN_SUCCESS,
-                      ACLNN_ERR_INNER_NULLPTR);
+            OP_CHECK_IF(ViewCopyIfPresent(qHatExport, params.qHatOutOptional, executorPtr) != ACLNN_SUCCESS,
+                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                            OP_NAME, "qHatOutOptional", "output tensor conversion failed"),
+                        return ACLNN_ERR_INNER_NULLPTR);
         }
         if (params.kHatOutOptional != nullptr) {
             const aclTensor *kHatExport = kHat;
             if (info.isSequenceMajor) {
                 kHatExport = TransposeContiguous(kHatExport, {0, 2, 1, 3}, executorPtr);
             }
-            GDN_CHECK_RET(ViewCopyIfPresent(kHatExport, params.kHatOutOptional, executorPtr) == ACLNN_SUCCESS,
-                      ACLNN_ERR_INNER_NULLPTR);
+            OP_CHECK_IF(ViewCopyIfPresent(kHatExport, params.kHatOutOptional, executorPtr) != ACLNN_SUCCESS,
+                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                            OP_NAME, "kHatOutOptional", "output tensor conversion failed"),
+                        return ACLNN_ERR_INNER_NULLPTR);
         }
         if (params.qRstdOutOptional != nullptr) {
-            GDN_CHECK_RET(ViewCopyIfPresent(qRstd, params.qRstdOutOptional, executorPtr) == ACLNN_SUCCESS,
-                      ACLNN_ERR_INNER_NULLPTR);
+            OP_CHECK_IF(ViewCopyIfPresent(qRstd, params.qRstdOutOptional, executorPtr) != ACLNN_SUCCESS,
+                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                            OP_NAME, "qRstdOutOptional", "output tensor conversion failed"),
+                        return ACLNN_ERR_INNER_NULLPTR);
         }
         if (params.kRstdOutOptional != nullptr) {
-            GDN_CHECK_RET(ViewCopyIfPresent(kRstd, params.kRstdOutOptional, executorPtr) == ACLNN_SUCCESS,
-                      ACLNN_ERR_INNER_NULLPTR);
+            OP_CHECK_IF(ViewCopyIfPresent(kRstd, params.kRstdOutOptional, executorPtr) != ACLNN_SUCCESS,
+                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                            OP_NAME, "kRstdOutOptional", "output tensor conversion failed"),
+                        return ACLNN_ERR_INNER_NULLPTR);
         }
-        GDN_CHECK_RET(ViewCopyIfPresent(a, params.aOutOptional, executorPtr) == ACLNN_SUCCESS,
-                  ACLNN_ERR_INNER_NULLPTR);
-        GDN_CHECK_RET(ViewCopyIfPresent(h, params.hOutOptional, executorPtr) == ACLNN_SUCCESS,
-                  ACLNN_ERR_INNER_NULLPTR);
+        OP_CHECK_IF(ViewCopyIfPresent(a, params.aOutOptional, executorPtr) != ACLNN_SUCCESS,
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "aOutOptional", "output tensor conversion failed"),
+                    return ACLNN_ERR_INNER_NULLPTR);
+        OP_CHECK_IF(ViewCopyIfPresent(h, params.hOutOptional, executorPtr) != ACLNN_SUCCESS,
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "hOutOptional", "output tensor conversion failed"),
+                    return ACLNN_ERR_INNER_NULLPTR);
         if (params.gCumsumOutOptional != nullptr) {
             const aclTensor *gCumsumBth = TransposeContiguous(gCumsumBht, {0, 2, 1}, executorPtr);
-            GDN_CHECK_RET(ViewCopyIfPresent(gCumsumBth, params.gCumsumOutOptional, executorPtr) == ACLNN_SUCCESS,
-                      ACLNN_ERR_INNER_NULLPTR);
+            OP_CHECK_IF(ViewCopyIfPresent(gCumsumBth, params.gCumsumOutOptional, executorPtr) != ACLNN_SUCCESS,
+                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                            OP_NAME, "gCumsumOutOptional", "output tensor conversion failed"),
+                        return ACLNN_ERR_INNER_NULLPTR);
         }
         if (params.betaEffOutOptional != nullptr) {
             const aclTensor *betaEffBth = TransposeContiguous(betaEffBht, {0, 2, 1}, executorPtr);
-            GDN_CHECK_RET(ViewCopyIfPresent(betaEffBth, params.betaEffOutOptional, executorPtr) == ACLNN_SUCCESS,
-                      ACLNN_ERR_INNER_NULLPTR);
+            OP_CHECK_IF(ViewCopyIfPresent(betaEffBth, params.betaEffOutOptional, executorPtr) != ACLNN_SUCCESS,
+                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                            OP_NAME, "betaEffOutOptional", "output tensor conversion failed"),
+                        return ACLNN_ERR_INNER_NULLPTR);
         }
 
         *workspaceSize = uniqueExecutor->GetWorkspaceSize();
         uniqueExecutor.ReleaseTo(executor);
         return ACLNN_SUCCESS;
     }
+
+    const aclTensor *betaUsed = params.beta;
+    const aclTensor *gUsed = params.g;
+    // Preserve the native BF16 gate/beta combination for A5/A6 Prepare.
+    if (!(IsAscend950() || IsAscend960DT()) || params.beta->GetDataType() == DataType::DT_FLOAT ||
+        params.g->GetDataType() == DataType::DT_FLOAT) {
+        betaUsed = params.beta->GetDataType() == DataType::DT_FLOAT
+                       ? params.beta : l0op::Cast(params.beta, DataType::DT_FLOAT, executorPtr);
+        gUsed = params.g->GetDataType() == DataType::DT_FLOAT
+                    ? params.g : l0op::Cast(params.g, DataType::DT_FLOAT, executorPtr);
+    }
+    const aclTensor *gRaw = usePreparedCumsum
+                               ? gUsed
+                               : (gUsed == nullptr ? nullptr
+                                  : TransposeContiguous(gUsed, {0, 2, 1}, executorPtr));
+    const aclTensor *betaBht = betaUsed == nullptr ? nullptr
+                                 : TransposeContiguous(betaUsed, {0, 2, 1}, executorPtr);
+    GDN_STAGE_CHECK(gRaw != nullptr && betaBht != nullptr, 169102);
 
     if (UsePreparePath(params)) {
         const op::Shape qkShape = MakeShape({batch, hq, seqlen, kDim});
