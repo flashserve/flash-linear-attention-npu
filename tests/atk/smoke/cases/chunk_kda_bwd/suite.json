@@ -4,5 +4,8 @@
     "arch22": true,
     "arch35": true
   },
-  "cache_reference_dirs": []
+  "cache_reference_dirs": [],
+  "stable_adapters": [
+    "chunk_kda_bwd"
+  ]
 }

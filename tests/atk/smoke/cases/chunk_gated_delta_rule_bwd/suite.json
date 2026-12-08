@@ -8,5 +8,8 @@
     "chunk_gated_delta_rule_bwd_dhu",
     "chunk_gated_delta_rule_bwd_finalize",
     "chunk_gdn_bwd_intra"
+  ],
+  "stable_adapters": [
+    "chunk_gated_delta_rule_bwd"
   ]
 }

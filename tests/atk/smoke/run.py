@@ -12,7 +12,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parents[2] / "ci"))
-from smoke_cache import digest, source_digest
+from smoke_changes import changed_paths, cmake_contents, device_source_roots, python_dependencies, repo_git
+from smoke_digest import digest, source_digest
 
 REFERENCE_SHA = "72d372032214b8866cd6073431b0d478e7744ba5"
 STANDARD = "cv_fused_double_benchmark"
@@ -32,6 +33,10 @@ def load_catalog():
         entry = read(path)
         if not entry["platforms"]:
             raise ValueError(f"No platforms registered in {path}")
+        for field, pattern in (("stable_adapters", r"[a-z][a-z0-9_]*"), ("kernel_arch_dirs", r"arch[0-9]+")):
+            values = entry.get(field, [])
+            if not isinstance(values, list) or any(not isinstance(v, str) or not re.fullmatch(pattern, v) for v in values):
+                raise ValueError(f"Invalid {field} in {path}")
         roots[op] = entry["source_root"]
         seen = set()
         for name, enabled in entry["platforms"].items():
@@ -46,16 +51,6 @@ def load_catalog():
                 suite["ci_enabled"] = False
             suites.append(suite)
     return roots, suites
-
-
-def repo_git(repo, *args):
-    # The CI image may run as root against the runner user's mounted checkout.
-    return subprocess.check_output(["git", "-c", f"safe.directory={repo.resolve().as_posix()}", *args], cwd=repo)
-
-
-def changed_paths(repo, base, head):
-    data = repo_git(repo, "diff", "--name-only", "--no-renames", "-z", base, head)
-    return {os.fsdecode(p) for p in data.split(b"\0") if p and not p.lower().endswith(b".md")}
 
 
 def manifest_path(entry):
@@ -75,28 +70,32 @@ def reference_dirs(op):
     return {op, "common", *names}
 
 
-def device_source_roots(root):
-    # Fused operators also compile kernels from other operator directories. Follow
-    # the same repository-relative roots used by their op_host CMake configuration.
-    repo = ROOT.parents[2]
-    pending = {root}
-    seen = set()
-    while pending:
-        source = pending.pop()
-        seen.add(source)
-        cmake = repo / source / "op_host/CMakeLists.txt"
-        if cmake.is_file():
-            code = "\n".join(line.partition("#")[0] for line in cmake.read_text(encoding="utf8").splitlines())
-            paths = re.findall(r"fla/ops/ascendc/[A-Za-z0-9_/]+", code)
-            pending.update(p for p in paths if p not in seen and (repo / p / "op_host").is_dir())
-    return seen
+def stable_consumers(roots):
+    consumers = {}
+    unknown = set()
+    for op in roots:
+        adapters = read(ROOT / "cases" / op / "suite.json").get("stable_adapters")
+        if adapters is None:
+            unknown.add(op)
+            continue
+        for adapter in adapters:
+            path = f"torch_custom/fla_npu/csrc/src/stable_{adapter}.cpp"
+            consumers.setdefault(path, set()).add(op)
+    return {path: ops | unknown for path, ops in consumers.items()}
 
 
-def selection_kind(op, platform, roots, paths):
+def selection_kind(op, platform, roots, paths, adapters=None):
     manifest = manifest_path(dict(op=op, platform=platform))
     prefix = "tests/atk/smoke/cases/"
     local = reference_dirs(op)
-    device_roots = tuple(root + "/" for root in device_source_roots(roots[op]))
+    device_roots = tuple(root + "/" for root in device_source_roots(ROOT.parents[2], roots[op]))
+    # A dependent operator may compile sources under different architecture
+    # switches. Narrow only the suite's own verified platform directories.
+    entry = read(ROOT / "cases" / op / "suite.json")
+    other_arch_dirs = tuple(
+        f"{roots[op]}/op_kernel/{arch}/" for arch in entry.get("kernel_arch_dirs", [])
+        if arch != PLATFORM_ARCH[platform]
+    )
     for path in paths:
         if path.startswith(prefix):
             owner, _, tail = path[len(prefix):].partition("/")
@@ -110,9 +109,16 @@ def selection_kind(op, platform, roots, paths):
                 continue
             if (owner == op and tail == "suite.json") or (owner in local and tail.endswith(".py")):
                 return "all"
+        elif path.startswith("torch_custom/fla_npu/csrc/src/stable_") and path.endswith(".cpp"):
+            if adapters is None:
+                adapters = stable_consumers(roots)
+            if path not in adapters or op in adapters[path]:
+                return "all"
         elif path.startswith(("tests/atk/smoke/", "common/", "torch_custom/", "cmake/")) or path in {
-                "ci/cpu_reference_cache.py", "ci/run_checks.sh", "ci/run_ci_container.sh"}:
+                "CMakeLists.txt", "ci/smoke_changes.py", "ci/smoke_digest.py", "ci/cpu_reference_cache.py", "ci/run_checks.sh", "ci/run_ci_container.sh"}:
             return "all"
+        elif path.startswith(other_arch_dirs):
+            continue
         elif path.startswith(device_roots) or (
                 path.startswith("fla/") and not path.startswith("fla/ops/ascendc/")):
             return "all"
@@ -121,7 +127,8 @@ def selection_kind(op, platform, roots, paths):
 
 def affected_pairs(pairs, roots, base, head, repo):
     paths = changed_paths(repo, base, head)
-    return {(op, platform) for op, platform in pairs if selection_kind(op, platform, roots, paths)}
+    adapters = stable_consumers(roots)
+    return {(op, platform) for op, platform in pairs if selection_kind(op, platform, roots, paths, adapters)}
 
 
 def prior_rows(entry, base):
@@ -418,24 +425,11 @@ def cpu_source_files(op, reference=None):
         pending = {cases / op / reference}
     # Follow bundled imports and scripts loaded by filename (e.g. via importlib).
     # Keep all matches for ambiguous basenames in declared sibling directories.
-    sources = set()
-    while pending:
-        sources.update(pending)
-        used = set()
-        for path in pending:
-            module = ast.parse(path.read_bytes())
-            for node in ast.walk(module):
-                if isinstance(node, (ast.Import, ast.ImportFrom)):
-                    for name in [getattr(node, "module", "") or "", *(a.name for a in node.names)]:
-                        used.update(name.split("."))
-                elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.endswith(".py"):
-                    used.add(Path(node.value).stem)
-        pending = {p for p in candidates if p.stem in used} - sources
-    return sources
+    return python_dependencies(candidates, pending)
 
 
 def cpu_sources(op, reference=None):
-    return source_digest(ROOT, cpu_source_files(op, reference) | {ROOT / "executor.py"})
+    return source_digest(ROOT, cpu_source_files(op, reference) | {ROOT / "cpu_dispatch.py"})
 
 
 def reference_env(suite, cases, folder):

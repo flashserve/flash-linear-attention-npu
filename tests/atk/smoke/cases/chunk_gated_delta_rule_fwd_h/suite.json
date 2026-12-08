@@ -3,5 +3,8 @@
   "platforms": {
     "A5": true
   },
-  "cache_reference_dirs": []
+  "cache_reference_dirs": [],
+  "stable_adapters": [
+    "chunk_gated_delta_rule_fwd_h"
+  ]
 }

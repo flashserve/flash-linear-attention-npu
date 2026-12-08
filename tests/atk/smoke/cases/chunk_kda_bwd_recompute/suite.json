@@ -4,5 +4,12 @@
     "A2": true,
     "A5": false
   },
-  "cache_reference_dirs": []
+  "cache_reference_dirs": [],
+  "stable_adapters": [
+    "chunk_kda_bwd_recompute"
+  ],
+  "kernel_arch_dirs": [
+    "arch35",
+    "arch92"
+  ]
 }

@@ -92,7 +92,7 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdFinalize(
 
 | 平台 | V | BT（chunk_size） | HV/HK | g/beta dtype |
 | --- | --- | --- | --- | --- |
-| A2 / A3 | 128、256 | 64、128 | 正整数 | 同为 BF16 或同为 FP32 |
+| A2 / A3 | 128、256 | 64、128 | 1 到 16 | 同为 BF16 或同为 FP32 |
 | A5 | 128 | 64 | 1 到 16 | 同为 BF16 或同为 FP32 |
 
 定长模式下 `NT=ceil(T/BT)`；变长模式下 `B=1`，`NT` 为所有序列的 chunk 总数。
@@ -109,7 +109,7 @@ host 同时检查内部地址乘积和 workspace 大小，溢出时返回参数�
 `chunk_indices` 必须完整、唯一地列出所有非空序列的 chunk；每个 pair 的序列编号
 及该序列内 chunk 编号均须有效。pair 顺序可以打乱，`h/dh` 的 NT 轴须与此顺序一致，
 不能只打乱 pair 而沿用旧顺序的 state。重复、缺漏、越界或指向空序列的 pair 返回
-`ACLNN_ERR_PARAM_INVALID`，不进入设备 kernel。A5 的 `HV/HK` 非整数或超过 16 时也返回该错误码，
+`ACLNN_ERR_PARAM_INVALID`，不进入设备 kernel。各平台的 `HV/HK` 非整数或超过 16 时也返回该错误码，
 消息包含实际 `HK/HV` 和允许范围。
 
 `cu_seqlens` 和 `chunk_indices` 必须同时为空或同时提供。普通稠密格式的非连续输入

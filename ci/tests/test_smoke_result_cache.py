@@ -52,7 +52,7 @@ class SmokeCacheTest(unittest.TestCase):
             folder = smoke / "cases" / name
             folder.mkdir(parents=True)
             (folder / "executor.py").write_text(name)
-        (smoke / "executor.py").touch()
+        (smoke / "cpu_dispatch.py").touch()
         (smoke / "cases/common/unused.py").touch()
         folder = smoke / "cases/probe"
         (folder / "suite.json").write_text(json.dumps({"cache_reference_dirs": ["sibling"]}))
@@ -62,9 +62,33 @@ class SmokeCacheTest(unittest.TestCase):
             (smoke / "cases/unrelated/executor.py").write_text("new")
             (smoke / "cases/common/unused.py").write_text("changed")
             (self.root / "kernel.cpp").touch()
+            (smoke / "executor.py").write_text("changed DUT logging")
             self.assertEqual(initial, atk.cpu_sources("probe"))
+            (smoke / "cpu_dispatch.py").write_text("changed CPU rounding")
+            self.assertNotEqual(initial, atk.cpu_sources("probe"))
+            (smoke / "cpu_dispatch.py").write_text("")
             (smoke / "cases/sibling/executor.py").write_text("changed")
             self.assertNotEqual(initial, atk.cpu_sources("probe"))
+
+    def test_literal_dynamic_imports_invalidate_only_consumed_cpu_helpers(self):
+        smoke = self.root / "tests/atk/smoke"
+        folder = smoke / "cases/probe"
+        folder.mkdir(parents=True)
+        (smoke / "cpu_dispatch.py").touch()
+        (folder / "suite.json").write_text(json.dumps({"cache_reference_dirs": []}))
+        helper = folder / "custom_golden.py"
+        for source in [
+            'import importlib\nhelper = importlib.import_module("custom_golden")',
+            'from importlib import import_module as load\nhelper = load(name=".custom_golden", package="probe")',
+        ]:
+            with self.subTest(source=source), patch.object(atk, "ROOT", smoke):
+                (folder / "executor_probe.py").write_text(source)
+                helper.write_text("def f(x): return x + 1")
+                before = atk.cpu_sources("probe", "executor_probe.py")
+                (folder / "unrelated.py").touch()
+                self.assertEqual(before, atk.cpu_sources("probe", "executor_probe.py"))
+                helper.write_text("def f(x): return x + 2")
+                self.assertNotEqual(before, atk.cpu_sources("probe", "executor_probe.py"))
 
     def test_device_dependencies_select_the_consumer_without_changing_its_cpu_key(self):
         smoke = self.root / "tests/atk/smoke"
@@ -79,6 +103,31 @@ class SmokeCacheTest(unittest.TestCase):
         (host / "CMakeLists.txt").write_text(f'set(parent_depends "{child}")')
         with patch.object(atk, "ROOT", smoke):
             self.assertEqual(atk.selection_kind("parent", "A2", {"parent": root}, {child + "/op_kernel/x.cpp"}), "all")
+
+    def test_private_stable_and_kernel_changes_select_only_registered_consumers(self):
+        roots, catalog = atk.load_catalog()
+        enabled = {(s["op"], s["platform"]) for s in catalog if s.get("ci_enabled", True)}
+        adapters = atk.stable_consumers(roots)
+
+        def selected(path):
+            return {pair for pair in enabled if atk.selection_kind(*pair, roots, {path}, adapters)}
+
+        stable = "torch_custom/fla_npu/csrc/src/stable_"
+        for adapter, op in [("causal_conv1d_bwd", "causal_conv1d_bwd"), ("causal_conv1d_fn", "causal_conv1d")]:
+            self.assertIn((op, "A2"), selected(stable + adapter + ".cpp"))
+            self.assertNotIn(("recurrent_kda", "A5"), selected(stable + adapter + ".cpp"))
+        kernel = roots["chunk_fwd_o"] + "/op_kernel/"
+        self.assertNotIn(("chunk_fwd_o", "A2"), selected(kernel + "arch35/chunk_fwd_o_a5.h"))
+        self.assertIn(("chunk_fwd_o", "A5"), selected(kernel + "arch35/chunk_fwd_o_a5.h"))
+        self.assertIn(("chunk_fwd_o", "A2"), selected(kernel + "chunk_fwd_o.cpp"))
+        self.assertEqual(selected(stable + "ops.cpp"), enabled)
+        self.assertEqual(selected("ci/smoke_digest.py"), enabled)
+        self.assertEqual(selected("ci/smoke_cache.py"), set())
+
+    def test_cmake_hash_inside_a_literal_is_significant(self):
+        for quoted in [b'"before\n#value\nafter"', b"[=[before\n#value\nafter]=]"]:
+            before = b"set(payload " + quoted + b")\n"
+            self.assertNotEqual(atk.cmake_contents(before), atk.cmake_contents(before.replace(b"#value", b"#new")))
 
     def test_changed_row_ignores_group_count_but_selects_thresholds(self):
         group = {"group": "a", "reference": "ref.py", "count": 1}

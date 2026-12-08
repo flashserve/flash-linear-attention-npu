@@ -1,6 +1,6 @@
 # A2 / A5 算子 ATK 冒烟
 
-常规 NPU CI 在 Example/ST 后运行变更命中的算子。模型用例由[分支模型回归任务](../../../ci/model_cases/README.md)手动执行。注册表为空时，两个平台均可执行现有的 Example/ST。显式指定 `ops=...` 的编译任务沿用原流程。
+常规 NPU CI 在 Example/ST 后运行变更命中的算子。随后运行变更命中的模型用例。完整模型清单也可通过[分支模型回归任务](../../../ci/model_cases/README.md)手动执行。注册表为空时，两个平台均可执行现有的 Example/ST。显式指定 `ops=...` 的编译任务沿用原流程。
 
 ## 接入算子
 
@@ -20,6 +20,8 @@ python3 tests/atk/smoke/run.py run --op OP --platform arch35 --group GROUP --dev
 
 修改源码、算子登记或平台用例会触发对应的平台。私有 Python 标杆或共享 helper 变更选择其消费者，公共执行框架变更覆盖全部已启用的算子。组合算子同时跟踪 op_host CMake 声明的依赖源码目录。选择器忽略 Markdown。
 
+`suite.json` 的 `stable_adapters` 列出本套件实际调用的独立 Stable 适配文件名（省略 `stable_` 和 `.cpp`）。同一文件可有多个消费者。未登记这个字段的套件保守参与适配文件变更的验证。修改公共注册文件或未识别的适配路径会验证全部套件。`kernel_arch_dirs` 只登记本算子确认按架构独立编译的 `op_kernel` 子目录，如 `arch35`。共用源码和间接编译依赖仍覆盖全部已启用的平台。根 CMake 构建参数变更会验证全部套件，普通注释单独变化会跳过。
+
 `merge_fwd_bwd_kernel` 在 `suite.json` 用 `native_accuracy_count` 登记原生精度清单的条数。两个平台直接运行[算子目录](cases/merge_fwd_bwd_kernel/)的 `scripts/run_accuracy.sh` 和 `scripts/compare_saved_outputs.py`。CI 检查 CPU 报告以及全部 DUT 输出文件，逐条误差写入 `atk.log`。该入口按选中的 case ID 运行 DUT，分别复用同精度和高精度 CPU 张量。使用 `--case-id` 可复测单条。
 
 ## 判定、报告与缓存
@@ -33,3 +35,14 @@ PR 按实际合并差异选择平台和算子。若只编辑某个平台的 case
 同精度和高精度 CPU 张量分别写入内容寻址的缓存。键覆盖有效 case 配置、固定种子、实际输入、标杆代码与执行模式。修改 kernel 或阈值可以复用 CPU 输出。声明跨算子依赖时，请将直接和间接标杆目录填入套件的 cache_reference_dirs。组日志和报告记录 CPU 命中、实算和 NPU 执行数量。
 
 主分支工作流在标杆改动后填充 runner 的共享目录，也支持手动全量预热。PR 只读主分支标杆，新记录写入该 PR 的可写目录；多个 runner 挂载同一缓存卷时可共享。缓存文件原子发布，缺失或校验失败会单条补算。调试时用 CI_CPU_REFERENCE_DIR 指定本地可写缓存，可选 CI_CPU_REFERENCE_BASE 指定已有的共享缓存；通过 --group 和可重复的 --case-id 缩小实跑范围。
+
+公共 CPU 计算分发在 `cpu_dispatch.py`。变更输入准备或标杆数值逻辑时，应将实现放在这个模块或已纳入摘要的算子标杆文件中。仅修改公共 DUT 日志或同步代码可继续命中已有 CPU 张量。
+
+标杆依赖扫描识别 Python import、以字符串常量指定模块名的 `importlib.import_module` 以及以 `.py` 文件名加载的辅助模块。CPU 标杆在运行时选择实现时，应显式导入候选模块再进行分发；跨算子目录的模块还需在 `cache_reference_dirs` 登记。
+
+| 环境变量 | 默认值与作用 |
+| --- | --- |
+| `CI_ATK_BASE_SHA` | CI 使用被测合并提交的基线；本地不设时运行手动选中的用例。无效的 Git 对象会报错。 |
+| `CI_CPU_REFERENCE_HOST_DIR`、`CI_CPU_REFERENCE_HOST_BASE` | 宿主机上的可写目录和只读目录。PR 作业默认分别使用 `atk-reference/pr-<编号>` 和 `atk-reference/main`。主分支预热任务写入 `main`。部署时应给 PR 作业身份授予共享存储的读权限，并将发布权限授予预热任务。 |
+| `CI_CPU_REFERENCE_BASE`、`CI_CPU_REFERENCE_DIR` | 容器内先查共享目录，再查可写目录。两者都不设时直接计算 CPU；只设共享目录时，未命中的结果仅用于本次比较。 |
+| `FLA_ATK_CPU_KEYS` | 由 runner 按组传给 ATK 的内部键文件路径，手动复现时由 runner 自动生成。 |

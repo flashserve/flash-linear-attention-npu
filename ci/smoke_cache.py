@@ -1,6 +1,5 @@
 """Reusable smoke evidence. The runtime fingerprint is calculated once after the OPP is configured."""
 import gzip
-import hashlib
 from importlib import metadata, util
 import json
 import os
@@ -12,21 +11,7 @@ import sys
 import tempfile
 import zlib
 
-
-def digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
-
-
-def file_hash(path):
-    with path.open("rb") as f:
-        h = hashlib.sha256()
-        for block in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(block)
-    return h.hexdigest()
-
-
-def source_digest(root, paths):
-    return digest({path.relative_to(root).as_posix(): file_hash(path) for path in set(paths)})
+from smoke_digest import digest, file_hash, source_digest
 
 
 def runtime_fingerprint():
@@ -74,7 +59,8 @@ def runtime_fingerprint():
                 scan(p)
     for p in (root / "fla").rglob("*.py"):
         add(p)
-    for name in ("tests/atk/smoke/executor.py", "tests/atk/smoke/run.py", "ci/run_checks.sh", "ci/run_ci_container.sh"):
+    for name in ("tests/atk/smoke/executor.py", "tests/atk/smoke/run.py", "ci/run_checks.sh",
+                 "ci/run_ci_container.sh", "ci/smoke_digest.py"):
         add(root / name)
     add(Path(__file__).resolve())
     add(Path("/usr/local/Ascend/driver/version.info"))

@@ -6,6 +6,9 @@ on:
     paths:
       - tests/atk/smoke/**
       - ci/cpu_reference_cache.py
+      - ci/smoke_digest.py
+      - ci/smoke_changes.py
+      - ci/model_cases/**
       - .github/workflows/atk-reference.yml
 
 permissions:

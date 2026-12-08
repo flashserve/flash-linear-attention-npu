@@ -4,5 +4,8 @@
     "A2": true,
     "A5": true
   },
-  "cache_reference_dirs": []
+  "cache_reference_dirs": [],
+  "stable_adapters": [
+    "pre_process_bwd_kernel_merged"
+  ]
 }

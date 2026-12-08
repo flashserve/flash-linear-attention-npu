@@ -80,6 +80,8 @@ python3() {
         printf '%s\n' "$CI_TEST_FAKE_PACKAGE_DIR"
     elif [[ "$entrypoint" == "tests/atk/smoke/run.py" && "${CI_TEST_FAIL_STAGE:-}" == "atk-smoke" ]]; then
         return 27
+    elif [[ "$entrypoint" == "ci/model_cases/run.py" && "${CI_TEST_FAIL_STAGE:-}" == "model-smoke" ]]; then
+        return 28
     elif [[ "$entrypoint" == "ci/run_example_st_cases.py" ]]; then
         mkdir -p "$(dirname "$CI_ACCURACY_REPORT_FILE")"
         printf '{}\n' >"$CI_ACCURACY_REPORT_FILE"
@@ -342,8 +344,20 @@ CI_ACCURACY_PLATFORM=a5 CI_ATK_DEVICE_COUNT=0 CI_ATK_SMOKE_OPS=op_a \
 grep -Fq 'CI_ATK_DEVICE_COUNT must be a positive integer' "$test_root/atk-invalid-count/output.log"
 
 if grep -F 'ci/model_cases/run.py' "$test_root"/*/commands.log; then
-    echo "PR stages unexpectedly invoked model regression" >&2
+    echo "Unselected model cases were invoked" >&2
     exit 1
 fi
+CI_MODEL_CASES=case1 CI_ACCURACY_PLATFORM=a2 \
+    run_case model-only all false 0 success success,success,success,success,success true
+grep -q 'ci/model_cases/run.py .*--selected case1' "$test_root/model-only/commands.log"
+CI_MODEL_CASES=case1 CI_ACCURACY_PLATFORM=a2 CI_ATK_SMOKE_OPS=chunk_fwd_h \
+    run_case model-after-atk all false 1 failure success,success,success,success,failure true model-smoke
+log="$test_root/model-after-atk/commands.log"
+atk_line=$(grep -n -m1 'tests/atk/smoke/run.py run' "$log" | cut -d: -f1)
+model_line=$(grep -n -m1 'ci/model_cases/run.py .*--selected case1' "$log" | cut -d: -f1)
+(( atk_line < model_line ))
+CI_MODEL_CASES=case1 CI_ACCURACY_PLATFORM=a2 CI_ATK_SMOKE_OPS=chunk_fwd_h \
+    run_case atk-failed-model-selected all false 1 failure success,success,success,success,failure true atk-smoke
+grep -q 'ci/model_cases/run.py .*--selected case1' "$test_root/atk-failed-model-selected/commands.log"
 
 echo "run_checks stage pipeline integration tests passed"
