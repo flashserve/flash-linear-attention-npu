@@ -7,6 +7,11 @@ endif()
 # FlashGdnFwd 的框架生成名为 flash_gdn_fwd；目录及 --ops 仍用 flashgdn_fwd。
 add_modules_sources(OPTYPE flash_gdn_fwd ACLNNTYPE aclnn_exclude)
 
+# ACLNN Mix context 缺失核数时，tiling 查询当前设备的有效资源。
+if (TARGET cust_opmaster)
+    target_link_libraries(cust_opmaster PRIVATE nnopbase)
+endif()
+
 # 单 op 包不编译旧入口；只生成同版本 Prepare/H/O 的头文件依赖。
 # binary/src 中 op_kernel 保留一层，安装时框架将其展开，因此依赖放在
 # 新入口内部，避免包离开源码树后仍引用 ../../chunk_gdn_fwd。

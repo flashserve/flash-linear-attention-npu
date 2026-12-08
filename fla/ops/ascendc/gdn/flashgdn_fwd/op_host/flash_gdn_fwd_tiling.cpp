@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "flash_gdn_fwd_plan.h"
+#include "opdev/platform.h"
 namespace optiling {
 namespace {
 struct FlashGdnFwdCompileInfo {};
@@ -53,11 +54,30 @@ ge::graphStatus Tile(gert::TilingContext *ctx)
     platform_ascendc::PlatformAscendC plat(ctx->GetPlatformInfo());
     FlashGdn::FlashGdnFwdTilingData t{};
     auto sys=plat.GetLibApiWorkSpaceSize();
+    uint32_t cubes=plat.GetCoreNumAic(), vectors=plat.GetCoreNumAiv();
+    if (!cubes || !vectors) {
+        // Some ACLNN Mix contexts omit resource counts. Use this device's
+        // effective runtime resources; a valid zero remains unavailable.
+        const auto &runtime=op::GetCurrentPlatformInfo();
+        if (runtime.Valid()) {
+            if (!cubes) cubes=runtime.GetCubeCoreNum();
+            if (!vectors) vectors=runtime.GetVectorCoreNum();
+        } else {
+            // Same fallback as ChunkKdaBwdRecompute: SDK resolves the actual SoC.
+            auto *fallback=platform_ascendc::PlatformAscendCManager::GetInstance();
+            if (fallback) {
+                if (!cubes) cubes=fallback->GetCoreNumAic();
+                if (!vectors) vectors=fallback->GetCoreNumAiv();
+            }
+        }
+        OP_LOGI(ctx->GetNodeName(), "FlashGdnFwd resources context=%u/%u effective=%u/%u runtimeValid=%d",
+                plat.GetCoreNumAic(),plat.GetCoreNumAiv(),cubes,vectors,runtime.Valid());
+    }
     if (!flashgdn_detail::BuildPlan(t,b,tokens,n,hk,hv,cu!=nullptr,ctx->GetOptionalInputShape(6)!=nullptr,
-                                   *scale,plat.GetCoreNumAic(),plat.GetCoreNumAiv(),sys,ctx->GetNodeName())) {
+                                   *scale,cubes,vectors,sys,ctx->GetNodeName())) {
         OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd BuildPlan failed B=%ld N=%ld T=%ld Hk=%ld Hv=%ld cu=%p h0=%p "
                 "aic=%u aiv=%u sys=%lu slots=%lu window=%lu workspace=%lu", b, n, tokens, hk, hv,
-                cu, ctx->GetOptionalInputShape(6), plat.GetCoreNumAic(), plat.GetCoreNumAiv(),
+                cu, ctx->GetOptionalInputShape(6), cubes, vectors,
                 sys, t.slots, t.windowTokens, t.userWorkspaceBytes);
         return ge::GRAPH_FAILED;
     }
