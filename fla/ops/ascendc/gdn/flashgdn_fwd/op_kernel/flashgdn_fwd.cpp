@@ -21,16 +21,19 @@ __aicore__ inline void FinishStage()
 __aicore__ inline bool ValidContract(const __gm__ FlashGdnFwdTilingData &t)
 {
     if (t.abiVersion != kAbiVersion || t.keyHeads == 0 || t.valueHeads == 0 ||
-        t.valueHeads % t.keyHeads != 0 || t.slots == 0 || t.windowTokens == 0 ||
+        t.valueHeads % t.keyHeads != 0 || t.slots == 0 || t.keySlots == 0 ||
+        t.keySlots > t.slots || t.slots % t.keySlots != 0 || t.windowTokens == 0 ||
         t.windowTokens % kChunkSize != 0 || t.cubeCores != AscendC::GetBlockNum() ||
         t.slots > UINT32_MAX || t.windowTokens > UINT32_MAX ||
         (t.isVarlen == 0 && t.sequenceCount != t.batch) || t.stageLimit > 3) return false;
+    const uint64_t group=t.slots/t.keySlots;
+    if ((t.valueHeads/t.keyHeads)%group != 0) return false;
     const auto &h = t.hTiling;
     const auto &o = t.oTiling;
     // 所有参与核基于相同只读 tiling 得出同一结论；无核可单独越过阶段 barrier。
     return h.batch == 1 && h.shapeBatch == 1 && h.tokenBatch == 1 && h.isVariedLen == 0 &&
         h.seqlen == static_cast<int64_t>(t.windowTokens) &&
-        h.kNumHead == static_cast<int64_t>(t.slots) && h.vNumHead == h.kNumHead &&
+        h.kNumHead == static_cast<int64_t>(t.keySlots) && h.vNumHead == static_cast<int64_t>(t.slots) &&
         h.kHeadDim == kHeadDim && h.vHeadDim == kHeadDim && h.chunkSize == kChunkSize &&
         h.useInitialState && h.storeFinalState && h.layout == GDN::FwdHLayout::BNSD &&
         (h.gatedEngine == 0 || h.gatedEngine == 1) &&
@@ -54,7 +57,7 @@ __aicore__ inline void PrepareWindow(const __gm__ FlashGdnFwdTilingData &t, GM_A
     args.u = user + t.uOffset;
     args.scratch = user + t.scratchOffset;
     args.batch = 1;
-    args.hk = t.slots;
+    args.hk = t.keySlots;
     args.hv = t.slots;
     args.tokens = t.windowTokens;
     args.nt = t.windowTokens / kChunkSize;

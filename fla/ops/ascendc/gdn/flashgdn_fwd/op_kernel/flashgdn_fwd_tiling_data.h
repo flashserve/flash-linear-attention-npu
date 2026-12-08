@@ -10,7 +10,7 @@
 
 namespace FlashGdn {
 
-constexpr uint64_t kAbiVersion = 2;
+constexpr uint64_t kAbiVersion = 3;
 constexpr uint64_t kChunkSize = 64;
 constexpr uint64_t kHeadDim = 128;
 
@@ -42,8 +42,8 @@ struct FlashGdnFwdTilingData {
     InputStrides betaStrides;
 
     // 以下偏移均相对于 GetUserWorkspace(workspace)，全部按 512 字节对齐。
-    // Q/K 按槽复制原 key head，局部 HK=HV=slots；W/U/A 保留原生 BF16 舍入。
-    uint64_t qOffset;            // BF16 [slots, windowTokens, 128]
+    // Q/K 按 keySlots 收集，同组 value slot 共享；W/U/A 保留原生 BF16 舍入。
+    uint64_t qOffset;            // BF16 [keySlots, windowTokens, 128]
     uint64_t kOffset;
     uint64_t vOffset;
     uint64_t rawGOffset;         // FP32 [slots, windowTokens]
@@ -64,8 +64,9 @@ struct FlashGdnFwdTilingData {
     // 仅组件验收使用：0=完整；1=收集后；2=Prepare 后；3=H 后。
     // 非零时只处理首个 wave/window，正式调用固定为 0。
     uint64_t stageLimit;
+    uint64_t keySlots;          // 局部 HK；slots/keySlots 整除原始 HV/HK。
 
-    // 原生阶段均按局部 dense B=1、HK=HV=slots、T=windowTokens 构造。
+    // 原生阶段均按局部 dense B=1、HK=keySlots、HV=slots、T=windowTokens 构造。
     // H 固定使用/写回 FP32 状态，O 输出局部 BNSD；两个阶段的 workspace
     // offset 相对于 scratchOffset，libApiWorkSpaceSize 传 0 后复用原处理器。
     ChunkFwdHPlainTilingData hTiling;

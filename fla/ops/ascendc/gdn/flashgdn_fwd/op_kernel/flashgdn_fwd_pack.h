@@ -281,6 +281,22 @@ __aicore__ inline void CollectWindow(const __gm__ FlashGdnFwdTilingData &t,
         const InputStrides vs{t.vStrides.batch, t.vStrides.token, t.vStrides.head};
         const InputStrides gs{t.gStrides.batch, t.gStrides.token, t.gStrides.head};
         const InputStrides bs{t.betaStrides.batch, t.betaStrides.token, t.betaStrides.head};
+        const uint64_t headGroup=t.slots/t.keySlots;
+        // 同一局部组完整属于一个 sequence/key head，代表 slot 只收集一次 Q/K。
+        for (uint64_t keySlot = GroupIndex(); keySlot < t.keySlots; keySlot += GetBlockNum()) {
+            const Chain chain = DecodeChain(t, cuSeqlens, wave + keySlot * headGroup);
+            for (uint64_t row = GetSubBlockIdx() * kChunkSize; row < t.windowTokens;
+                 row += GetSubBlockNum() * kChunkSize) {
+                const uint64_t position = window + row;
+                const uint32_t valid = chain.active && position < chain.length
+                    ? static_cast<uint32_t>(Smaller(kChunkSize, chain.length - position)) : 0;
+                const uint64_t matrixOffset = (keySlot * t.windowTokens + row) * kHeadDim;
+                transfer.CollectMatrix(q, SourceOffset(chain, qs, position, chain.keyHead), qs.token,
+                                       user + t.qOffset, matrixOffset, valid);
+                transfer.CollectMatrix(k, SourceOffset(chain, ks, position, chain.keyHead), ks.token,
+                                       user + t.kOffset, matrixOffset, valid);
+            }
+        }
         for (uint64_t slot = GroupIndex(); slot < t.slots; slot += GetBlockNum()) {
             const Chain chain = DecodeChain(t, cuSeqlens, wave + slot);
             for (uint64_t row = GetSubBlockIdx() * kChunkSize; row < t.windowTokens;
@@ -290,10 +306,6 @@ __aicore__ inline void CollectWindow(const __gm__ FlashGdnFwdTilingData &t,
                     ? static_cast<uint32_t>(Smaller(kChunkSize, chain.length - position)) : 0;
                 const uint64_t matrixOffset = (slot * t.windowTokens + row) * kHeadDim;
                 const uint64_t scalarOffset = slot * t.windowTokens + row;
-                transfer.CollectMatrix(q, SourceOffset(chain, qs, position, chain.keyHead), qs.token,
-                                       user + t.qOffset, matrixOffset, valid);
-                transfer.CollectMatrix(k, SourceOffset(chain, ks, position, chain.keyHead), ks.token,
-                                       user + t.kOffset, matrixOffset, valid);
                 transfer.CollectMatrix(v, SourceOffset(chain, vs, position, chain.head), vs.token,
                                        user + t.vOffset, matrixOffset, valid);
                 transfer.CollectScalar(g, SourceOffset(chain, gs, position, chain.head), gs.token,
