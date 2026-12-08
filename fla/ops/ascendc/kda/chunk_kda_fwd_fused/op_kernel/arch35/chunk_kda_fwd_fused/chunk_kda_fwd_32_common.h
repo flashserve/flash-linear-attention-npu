@@ -4,9 +4,6 @@
 
 #include "kernel_operator.h"
 
-// 与 host 侧 tiling 布局共享的 cu_seqlens 容量。
-constexpr uint32_t cu_data_capacity = 1025;
-
 // 与 op_host/chunk_kda_fwd_fused_tiling.h 的 ChunkKdaFwdFusedTilingData 一致。
 struct KdaFd32TilingData {
     uint64_t nChunks;
@@ -24,7 +21,6 @@ struct KdaFd32TilingData {
     uint64_t outTokenMajor;
     uint64_t epsilonBits;
     uint64_t gateFlags;
-    uint64_t cuData[cu_data_capacity];
 };
 
 // C/V 共享形状和地址单位；各侧独有常量仍留在对应实现头。
