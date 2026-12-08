@@ -283,10 +283,16 @@ __aicore__ inline void CollectWindow(const __gm__ FlashGdnFwdTilingData &t,
         const InputStrides bs{t.betaStrides.batch, t.betaStrides.token, t.betaStrides.head};
         const uint64_t headGroup=t.slots/t.keySlots;
         // 同一局部组完整属于一个 sequence/key head，代表 slot 只收集一次 Q/K。
-        for (uint64_t keySlot = GroupIndex(); keySlot < t.keySlots; keySlot += GetBlockNum()) {
+        // 同组各核沿 token 分担这个 key head，保持每个 Q/K tile 恰好搬一次。
+        const uint64_t groupId = GroupIndex();
+        const uint64_t groupCount = GetBlockNum();
+        const uint64_t firstKey = groupId % t.keySlots;
+        const uint64_t teams = 1 + (groupCount - 1 - firstKey) / t.keySlots;
+        const uint64_t lane = (groupId / t.keySlots) * GetSubBlockNum() + GetSubBlockIdx();
+        for (uint64_t keySlot = firstKey; keySlot < t.keySlots; keySlot += groupCount) {
             const Chain chain = DecodeChain(t, cuSeqlens, wave + keySlot * headGroup);
-            for (uint64_t row = GetSubBlockIdx() * kChunkSize; row < t.windowTokens;
-                 row += GetSubBlockNum() * kChunkSize) {
+            for (uint64_t row = lane * kChunkSize; row < t.windowTokens;
+                 row += teams * GetSubBlockNum() * kChunkSize) {
                 const uint64_t position = window + row;
                 const uint32_t valid = chain.active && position < chain.length
                     ? static_cast<uint32_t>(Smaller(kChunkSize, chain.length - position)) : 0;
