@@ -80,7 +80,7 @@ aclnnStatus aclnnFlashGdnFwdGetWorkspaceSize(
     const auto &qs=q->GetViewShape(), &vs=v->GetViewShape(), &gs=g->GetViewShape();
     const auto rank=qs.GetDimNum();
     if (rank != (cu ? 3U : 4U) || k->GetViewShape()!=qs || vs.GetDimNum()!=rank ||
-        gs.GetDimNum()!=rank-1 || beta->GetViewShape()!=gs || o->GetViewShape()!=vs)
+        gs.GetDimNum()!=rank-1 || beta->GetViewShape()!=gs)
         return Invalid("shapes", "expected BSND or packed TND tensors with matching q/k and gates");
     for (size_t d=0; d<rank-2; ++d) {
         if (qs.GetDim(d)<=0 || qs.GetDim(d)!=vs.GetDim(d) || vs.GetDim(d)!=gs.GetDim(d))
@@ -97,6 +97,7 @@ aclnnStatus aclnnFlashGdnFwdGetWorkspaceSize(
         return Invalid("cu_seqlens","expected boundaries from zero to T");
     if (cu) for (size_t i=1;i<cu->Size();++i)
         if ((*cu)[i]<(*cu)[i-1]) return Invalid("cu_seqlens","boundaries must be nondecreasing");
+    if (o->GetViewShape()!=vs) return Invalid("o","output shape must match v");
     const int64_t n=cu ? static_cast<int64_t>(cu->Size()-1) : qs.GetDim(0);
     if (!IsState(ht,n,hv) || (h0 && !IsState(h0,n,hv)) || !IsContiguous(o) || !IsContiguous(ht))
         return Invalid("state/output","expected FP32 [N,Hv,128,128] state and contiguous destinations");
