@@ -5,12 +5,12 @@
 
 #include <cstddef>
 #include <cstdint>
-#include "../../chunk_gdn_fwd/chunk_gated_delta_rule_fwd_h/op_kernel/chunk_gated_delta_rule_fwd_h_struct.h"
+#include "../../chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_struct.h"
 #include "../../chunk_gdn_fwd/chunk_fwd_o/op_kernel/chunk_fwd_o_struct.h"
 
 namespace FlashGdn {
 
-constexpr uint64_t kAbiVersion = 1;
+constexpr uint64_t kAbiVersion = 2;
 constexpr uint64_t kChunkSize = 64;
 constexpr uint64_t kHeadDim = 128;
 
@@ -68,7 +68,7 @@ struct FlashGdnFwdTilingData {
     // 原生阶段均按局部 dense B=1、HK=HV=slots、T=windowTokens 构造。
     // H 固定使用/写回 FP32 状态，O 输出局部 BNSD；两个阶段的 workspace
     // offset 相对于 scratchOffset，libApiWorkSpaceSize 传 0 后复用原处理器。
-    ChunkGatedDeltaRuleFwdHTilingData hTiling;
+    ChunkFwdHPlainTilingData hTiling;
     GDN::ChunkFwdOTilingData oTiling;
 };
 

@@ -8,7 +8,7 @@
 #include "register/op_impl_registry.h"
 #include "../op_kernel/flashgdn_fwd_tiling_data.h"
 #include "../../chunk_gdn_fwd/chunk_fwd_o/op_host/chunk_fwd_o_tiling_processor.h"
-#include "../../chunk_gdn_fwd/chunk_gated_delta_rule_fwd_h/op_host/chunk_gated_delta_rule_fwd_h_tiling_processor.h"
+#include "../../chunk_gdn_fwd/chunk_fwd_h/op_host/chunk_fwd_h_tiling_processor.h"
 #include "../../chunk_gdn_fwd/chunk_gated_delta_rule_fwd_prepare/op_kernel/arch22/chunk_gated_delta_rule_fwd_prepare_standalone_tiling.h"
 
 namespace optiling {
@@ -26,11 +26,14 @@ inline bool PlanWindow(FlashGdnFwdTilingData &t, uint64_t sys, float scale, cons
                                               t.cubeCores*2,true,prep)) return false;
     size_t hScratch=0;
     uint32_t blocks=0;
-    ChunkGatedDeltaRuleFwdHTilingContext hc{};
+    ChunkFwdHTilingContext hc{};
     hc.seqlen=w; hc.kNumHead=hc.vNumHead=s; hc.kHeadDim=hc.vHeadDim=128; hc.shapeBatchDim=1;
-    hc.dataType=GDN_FWD_H_DTYPE_BF16; hc.gDataType=hc.stateDataType=GDN_FWD_H_DTYPE_FP32;
-    hc.useInitialState=hc.storeFinalState=hc.useG=true; hc.chunkSize=64; hc.aicCoreNum=t.cubeCores;
-    ChunkGatedDeltaRuleFwdHTilingProcessor(hc).Process(t.hTiling,blocks,hScratch);
+    hc.useInitialState=hc.storeFinalState=true; hc.chunkSize=64; hc.aicCoreNum=t.cubeCores;
+    hc.layout=GDN::FwdHLayout::BNSD;
+    // 新入口仅实例化 DAV_2201 的 scalar-g，遵从实际 ChunkFwdH 的同源 gated 决策。
+    hc.gatedEligible=true; hc.spreadChainsAllowed=true;
+    ChunkFwdHTilingProcessor(hc).Process(t.hTiling,blocks,hScratch);
+    if (blocks!=t.cubeCores) return false;
     const gert::StorageShape q({1,s,w,128},{1,s,w,128}), h({1,nt,s,128,128},{1,nt,s,128,128}),
                              g({1,s,w},{1,s,w});
     ChunkFwdOTilingContext oc{name,&q,&q,&q,&h,&g,nullptr,nullptr,scale,64,CHUNK_FWD_O_DTYPE_BF16,

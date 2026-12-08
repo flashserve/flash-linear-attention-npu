@@ -1,0 +1,98 @@
+// Copyright (c) 2026 Huawei Technologies Co., Ltd.
+// BSD-3-Clause. 复用实际 ChunkFwdH 的 A2 分派与计算核心。
+#ifndef FLA_FLASHGDN_FWD_H_H
+#define FLA_FLASHGDN_FWD_H_H
+
+#include "flashgdn_fwd_tiling_data.h"
+#include "../../chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_policy.h"
+#include "../../chunk_gdn_fwd/chunk_fwd_h/op_kernel/arch22/chunk_fwd_h_cube.h"
+#include "../../chunk_gdn_fwd/chunk_fwd_h/op_kernel/arch22/chunk_fwd_h_vec.h"
+
+// 原 gated 工具头用 #ifndef 检查宏，但 O 已定义同名的 constexpr。
+// 仅在此 include 内把其固定的两路 preload 常量展开为 2，避免重复定义。
+#ifndef PING_PONG_STAGES
+#define PING_PONG_STAGES 2
+#define FLA_FLASHGDN_LOCAL_PING_PONG_STAGES
+#endif
+#include "../../chunk_gdn_fwd/chunk_fwd_h/op_kernel/arch22/chunk_fwd_h_utils.h"
+#ifdef FLA_FLASHGDN_LOCAL_PING_PONG_STAGES
+#undef PING_PONG_STAGES
+#undef FLA_FLASHGDN_LOCAL_PING_PONG_STAGES
+#endif
+
+namespace FlashGdn {
+
+// 与 chunk_fwd_h.cpp 的 RunFwdHTyped 在 arch22 上保持同一分派顺序。
+// 仅编排模板，不复制 Prepare/H/O 中的计算、舍入或同步实现。
+template <bool DenseT16>
+__aicore__ inline void RunChunkFwdHCore(const GDN::FwdHKernelArgs &args)
+{
+    using Policy = GDN::FwdHCompilePolicy<GDN::FwdHGateMode::SCALAR_G, false, true, true, DenseT16>;
+    if (GDN::RunFwdHGatedDispatch<float, Policy, false>(args)) {
+        return;
+    }
+    if ASCEND_IS_AIC {
+        const bool hasCubeWork = args.tiling.useInitialState || Policy::STORE_FINAL ||
+            args.tiling.seqlen > static_cast<uint32_t>(GDN::FWD_H_CHUNK);
+        if (!hasCubeWork) {
+            return;
+        }
+        AscendC::TPipe pipe;
+        GDN::ChunkFwdHCubeArch22<Policy, false> cube;
+        cube.Init(args);
+        cube.Process();
+    }
+    if ASCEND_IS_AIV {
+        AscendC::TPipe pipe;
+        GDN::ChunkFwdHVecArch22<float, Policy, false> vec;
+        vec.Init(args);
+        vec.Process();
+    }
+}
+
+__aicore__ inline void StateWindow(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR user,
+                                  GM_ADDR stateIn, GM_ADDR stateOut, GM_ADDR)
+{
+    const auto &h = t.hTiling;
+    GDN::FwdHKernelArgs args{};
+    args.k = user + t.kOffset;
+    args.w = user + t.wOffset;
+    args.u = user + t.uOffset;
+    args.g = user + t.gCumsumOffset;
+    args.initialState = stateIn;
+    args.h = user + t.hOffset;
+    args.vNew = user + t.vNewOffset;
+    args.finalState = stateOut;
+    args.workspace = user + t.scratchOffset;
+    args.tiling.batch = static_cast<uint32_t>(h.batch);
+    args.tiling.seqlen = static_cast<uint32_t>(h.seqlen);
+    args.tiling.kNumHead = static_cast<uint32_t>(h.kNumHead);
+    args.tiling.vNumHead = static_cast<uint32_t>(h.vNumHead);
+    args.tiling.kHeadDim = static_cast<uint32_t>(h.kHeadDim);
+    args.tiling.vHeadDim = static_cast<uint32_t>(h.vHeadDim);
+    args.tiling.chunkSize = static_cast<uint32_t>(h.chunkSize);
+    args.tiling.useInitialState = h.useInitialState;
+    args.tiling.storeFinalState = h.storeFinalState;
+    args.tiling.isVariedLen = h.isVariedLen;
+    args.tiling.layout = h.layout;
+    args.tiling.shapeBatch = static_cast<uint32_t>(h.shapeBatch);
+    args.tiling.tokenBatch = static_cast<uint32_t>(h.tokenBatch);
+    args.tiling.vWorkspaceOffset = static_cast<uint64_t>(h.vWorkspaceOffset);
+    args.tiling.vUpdateWorkspaceOffset = static_cast<uint64_t>(h.vUpdateWorkspaceOffset);
+    args.tiling.kDecayWorkspaceOffset = static_cast<uint64_t>(h.kDecayWorkspaceOffset);
+    args.tiling.hWorkspaceOffset = static_cast<uint64_t>(h.hWorkspaceOffset);
+    args.tiling.coreBoundCount = static_cast<uint32_t>(h.coreBoundCount);
+    if (args.tiling.coreBoundCount > GDN::FWD_H_MAX_CORE_BOUNDS) args.tiling.coreBoundCount = 0;
+    args.tiling.coreBoundsGm = h.coreTaskBounds;
+    args.tiling.gatedEngine = static_cast<uint32_t>(h.gatedEngine);
+    // 与原 ChunkFwdH tiling 的 dense-T16 条件相同；gated 分支先于该通用模板生效。
+    const uint64_t tasks = static_cast<uint64_t>(args.tiling.batch) * args.tiling.vNumHead;
+    if (!args.tiling.isVariedLen && tasks <= 2ULL * AscendC::GetBlockNum()) {
+        RunChunkFwdHCore<true>(args);
+    } else {
+        RunChunkFwdHCore<false>(args);
+    }
+}
+
+} // namespace FlashGdn
+#endif

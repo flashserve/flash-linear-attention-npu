@@ -4,9 +4,8 @@
 #include "flashgdn_fwd_tiling_data.h"
 
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
-// O 头提供公共的 PING_PONG_STAGES/AlignUp 等；H preload 无需重复包含 general H。
 #include "../../chunk_gdn_fwd/chunk_fwd_o/op_kernel/gemm/kernel/gdn_fwd_o_kernel.hpp"
-#include "../../chunk_gdn_fwd/chunk_gated_delta_rule_fwd_h/op_kernel/gemm/kernel/gdn_fwd_h_kernel_preload.hpp"
+#include "flashgdn_fwd_h.h"
 #include "lib/matmul_intf.h"
 #include "../../chunk_gdn_fwd/chunk_gated_delta_rule_fwd_prepare/op_kernel/arch22/chunk_gated_delta_rule_fwd_prepare.h"
 #include "flashgdn_fwd_pack.h"
@@ -33,8 +32,8 @@ __aicore__ inline bool ValidContract(const __gm__ FlashGdnFwdTilingData &t)
         h.seqlen == static_cast<int64_t>(t.windowTokens) &&
         h.kNumHead == static_cast<int64_t>(t.slots) && h.vNumHead == h.kNumHead &&
         h.kHeadDim == kHeadDim && h.vHeadDim == kHeadDim && h.chunkSize == kChunkSize &&
-        h.useInitialState && h.storeFinalState && h.dataType == 1 && h.gDataType == 2 &&
-        h.stateDataType == 2 && h.useG && !h.useGk &&
+        h.useInitialState && h.storeFinalState && h.layout == GDN::FwdHLayout::BNSD &&
+        (h.gatedEngine == 0 || h.gatedEngine == 1) &&
         o.shapeBatch == 1 && o.tokenBatch == 1 && o.isVariedLen == 0 &&
         o.seqlen == h.seqlen && o.kNumHead == h.kNumHead && o.vNumHead == h.vNumHead &&
         o.kHeadDim == kHeadDim && o.vHeadDim == kHeadDim && o.chunkSize == kChunkSize &&
@@ -61,18 +60,6 @@ __aicore__ inline void PrepareWindow(const __gm__ FlashGdnFwdTilingData &t, GM_A
     args.nt = t.windowTokens / kChunkSize;
     // 复用当前 A2 Prepare 的完整 BF16 舍入路径，仅改变其有限工作域。
     GdnUnifiedPrepare::Run<bfloat16_t, false, 128, 64, 0, false>(args);
-}
-
-__aicore__ inline void StateWindow(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR user,
-                                  GM_ADDR stateIn, GM_ADDR stateOut, GM_ADDR tiling)
-{
-    using Kernel = Catlass::Gemm::Kernel::GDNFwdHKernelPreload<bfloat16_t, float, float, float>;
-    Kernel kernel;
-    kernel.Init(user + t.kOffset, user + t.wOffset, user + t.uOffset, user + t.gCumsumOffset,
-                stateIn, nullptr, nullptr, user + t.hOffset, user + t.vNewOffset, stateOut,
-                tiling + offsetof(FlashGdnFwdTilingData, hTiling), user + t.scratchOffset);
-    // 原生 H 内部也有 SyncAll：没有 H 任务的物理核仍执行 Init/Process。
-    kernel.Process();
 }
 
 __aicore__ inline void OutputWindow(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR user)
