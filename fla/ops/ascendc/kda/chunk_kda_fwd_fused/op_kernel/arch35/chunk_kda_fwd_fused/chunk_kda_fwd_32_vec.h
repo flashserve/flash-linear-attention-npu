@@ -134,70 +134,68 @@ constexpr uint16_t bf16_negative_inf_bits = 0xFF80u;
 
 template <typename T, bool IsVarlen, bool HasTail>
 template <typename U>
-	__aicore__ inline uint32_t Kernel<T, IsVarlen, HasTail>::KdaAddrV(U *p)
-	{
-		return static_cast<uint32_t>(reinterpret_cast<uint64_t>(p));
-	}
+__aicore__ inline uint32_t Kernel<T, IsVarlen, HasTail>::KdaAddrV(U *p)
+{
+    return static_cast<uint32_t>(reinterpret_cast<uint64_t>(p));
+}
 
 template <typename T, bool IsVarlen, bool HasTail>
-	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::InitState(__ubuf__ void *s_ub)
-	{
-		__VEC_SCOPE__{
-			MaskReg preg_all = CreateMask<uint16_t, MaskPattern::ALL>();
-			RegTensor<uint16_t> vreg;
-			Duplicate(vreg, (uint16_t)0);
-			for (uint16_t i = 0; i < (uint16_t)state_k_half; i += state_fill_unroll) {
-				DataCopy((__ubuf__ uint16_t *)s_ub + (i + 0)*value_dim, vreg, preg_all);
-				DataCopy((__ubuf__ uint16_t *)s_ub + (i + 1)*value_dim, vreg, preg_all);
-				DataCopy((__ubuf__ uint16_t *)s_ub + (i + 2)*value_dim, vreg, preg_all);
-				DataCopy((__ubuf__ uint16_t *)s_ub + (i + 3)*value_dim, vreg, preg_all);
-			}
-		}
-	}
-
-    template <typename T, bool IsVarlen, bool HasTail>
-    __aicore__ inline void Kernel<T, IsVarlen, HasTail>::LoadStateNdScatter(__ubuf__ void *s_ub,
-                                                                            __ubuf__ void *stage_f32)
+__aicore__ inline void Kernel<T, IsVarlen, HasTail>::InitState(__ubuf__ void *s_ub)
+{
+    __VEC_SCOPE__
     {
-        __VEC_SCOPE__
-        {
-            MaskReg preg_f32 = CreateMask<uint8_t, MaskPattern::ALL>();
-            MaskReg preg_bf16 = CreateMask<uint16_t, MaskPattern::ALL>();
-            for (uint16_t r = 0; r < (uint16_t)state_k_half; r++) {
-                RegTensor<float> vreg_f0, vreg_f1;
-                RegTensor<T> vreg_b;
-                DataCopy<float, LoadDist::DIST_DINTLV_B32>(vreg_f0, vreg_f1,
-                                                           (__ubuf__ float *)stage_f32 + r * value_dim);
-                Cast<T, float, f2bfZero>((RegTensor<T> &)vreg_f0, vreg_f0, preg_f32);
-                Cast<T, float, f2bfOne>((RegTensor<T> &)vreg_f1, vreg_f1, preg_f32);
-                Or((RegTensor<uint16_t> &)vreg_b, (RegTensor<uint16_t> &)vreg_f0, (RegTensor<uint16_t> &)vreg_f1,
-                   preg_bf16);
-                DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>((__ubuf__ T *)s_ub + r * fractal_len, vreg_b,
-                                                                     fv_block_bytes / block_bytes, preg_bf16);
-            }
+        MaskReg preg_all = CreateMask<uint16_t, MaskPattern::ALL>();
+        RegTensor<uint16_t> vreg;
+        Duplicate(vreg, (uint16_t)0);
+        for (uint16_t i = 0; i < (uint16_t)state_k_half; i += state_fill_unroll) {
+            DataCopy((__ubuf__ uint16_t *)s_ub + (i + 0) * value_dim, vreg, preg_all);
+            DataCopy((__ubuf__ uint16_t *)s_ub + (i + 1) * value_dim, vreg, preg_all);
+            DataCopy((__ubuf__ uint16_t *)s_ub + (i + 2) * value_dim, vreg, preg_all);
+            DataCopy((__ubuf__ uint16_t *)s_ub + (i + 3) * value_dim, vreg, preg_all);
         }
     }
+}
 
-    template <typename T, bool IsVarlen, bool HasTail>
-    __aicore__ inline void Kernel<T, IsVarlen, HasTail>::StoreStateGatherCast(__ubuf__ void *stage_f32,
-                                                                              __ubuf__ void *s_ub)
+template <typename T, bool IsVarlen, bool HasTail>
+__aicore__ inline void Kernel<T, IsVarlen, HasTail>::LoadStateNdScatter(__ubuf__ void *s_ub, __ubuf__ void *stage_f32)
+{
+    __VEC_SCOPE__
     {
-        __VEC_SCOPE__
-        {
-            MaskReg preg_f32 = CreateMask<uint8_t, MaskPattern::ALL>();
-            MaskReg preg_bf16 = CreateMask<uint16_t, MaskPattern::ALL>();
-            for (uint16_t r = 0; r < (uint16_t)state_k_half; r++) {
-                RegTensor<T> vreg_b;
-                RegTensor<float> vreg_f0, vreg_f1;
-                DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(vreg_b, (__ubuf__ T *)s_ub + r * fractal_len,
-                                                                     fv_block_bytes / block_bytes, preg_bf16);
-                Cast<float, T, bf2fZero>(vreg_f0, vreg_b, preg_f32);
-                Cast<float, T, bf2fOne>(vreg_f1, vreg_b, preg_f32);
-                DataCopy<float, StoreDist::DIST_INTLV_B32>((__ubuf__ float *)stage_f32 + r * value_dim, vreg_f0,
-                                                           vreg_f1, preg_f32);
-            }
+        MaskReg preg_f32 = CreateMask<uint8_t, MaskPattern::ALL>();
+        MaskReg preg_bf16 = CreateMask<uint16_t, MaskPattern::ALL>();
+        for (uint16_t r = 0; r < (uint16_t)state_k_half; r++) {
+            RegTensor<float> vreg_f0, vreg_f1;
+            RegTensor<T> vreg_b;
+            DataCopy<float, LoadDist::DIST_DINTLV_B32>(vreg_f0, vreg_f1, (__ubuf__ float *)stage_f32 + r * value_dim);
+            Cast<T, float, f2bfZero>((RegTensor<T> &)vreg_f0, vreg_f0, preg_f32);
+            Cast<T, float, f2bfOne>((RegTensor<T> &)vreg_f1, vreg_f1, preg_f32);
+            Or((RegTensor<uint16_t> &)vreg_b, (RegTensor<uint16_t> &)vreg_f0, (RegTensor<uint16_t> &)vreg_f1,
+               preg_bf16);
+            DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>((__ubuf__ T *)s_ub + r * fractal_len, vreg_b,
+                                                                 fv_block_bytes / block_bytes, preg_bf16);
         }
     }
+}
+
+template <typename T, bool IsVarlen, bool HasTail>
+__aicore__ inline void Kernel<T, IsVarlen, HasTail>::StoreStateGatherCast(__ubuf__ void *stage_f32, __ubuf__ void *s_ub)
+{
+    __VEC_SCOPE__
+    {
+        MaskReg preg_f32 = CreateMask<uint8_t, MaskPattern::ALL>();
+        MaskReg preg_bf16 = CreateMask<uint16_t, MaskPattern::ALL>();
+        for (uint16_t r = 0; r < (uint16_t)state_k_half; r++) {
+            RegTensor<T> vreg_b;
+            RegTensor<float> vreg_f0, vreg_f1;
+            DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(vreg_b, (__ubuf__ T *)s_ub + r * fractal_len,
+                                                                 fv_block_bytes / block_bytes, preg_bf16);
+            Cast<float, T, bf2fZero>(vreg_f0, vreg_b, preg_f32);
+            Cast<float, T, bf2fOne>(vreg_f1, vreg_b, preg_f32);
+            DataCopy<float, StoreDist::DIST_INTLV_B32>((__ubuf__ float *)stage_f32 + r * value_dim, vreg_f0, vreg_f1,
+                                                       preg_f32);
+        }
+    }
+}
 
 template <typename T, bool IsVarlen, bool HasTail>
 	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::LoadInitState(__ubuf__ void *s_ub)
@@ -495,60 +493,65 @@ template <bool varlen>
 		gqkdb_cnt = 0; v_cnt = 0; out_cnt = 0; arrive_cnt = 0;
 	}
 
-template <typename T, bool IsVarlen, bool HasTail>
-template <uint64_t m, uint64_t n, uint64_t element_size>
-	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::ub_l1_single(const AscendC::LocalTensor<uint8_t> &ub, const AscendC::LocalTensor<uint8_t> &l1)
-	{
-		using EleT = typename AscendC::Std::conditional<element_size == 4, float, T>::type;
-		AscendC::LocalTensor<EleT> dst = l1.template ReinterpretCast<EleT>();
-		AscendC::LocalTensor<EleT> src = ub.template ReinterpretCast<EleT>();
-		AscendC::DataCopy(dst, src, m * n);   // 原 copy_ubuf_to_cbuf 1 burst
-	}
+    template <typename T, bool IsVarlen, bool HasTail>
+    template <uint64_t m, uint64_t n, uint64_t element_size>
+    __aicore__ inline void Kernel<T, IsVarlen, HasTail>::ub_l1_single(const AscendC::LocalTensor<uint8_t> &ub,
+                                                                      const AscendC::LocalTensor<uint8_t> &l1)
+    {
+        using EleT = typename AscendC::Std::conditional<element_size == 4, float, T>::type;
+        AscendC::LocalTensor<EleT> dst = l1.template ReinterpretCast<EleT>();
+        AscendC::LocalTensor<EleT> src = ub.template ReinterpretCast<EleT>();
+        AscendC::DataCopy(dst, src, m * n); // 原 copy_ubuf_to_cbuf 1 burst
+    }
 
-template <typename T, bool IsVarlen, bool HasTail>
-template <uint64_t m, uint64_t n, uint64_t element_size>
-	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::ub_l1_src_strided_nz(const AscendC::LocalTensor<uint8_t> &ub, const AscendC::LocalTensor<uint8_t> &l1)
-	{
-		using EleT = typename AscendC::Std::conditional<element_size == 4, float, T>::type;
-		AscendC::LocalTensor<EleT> dst = l1.template ReinterpretCast<EleT>();
-		AscendC::LocalTensor<EleT> src = ub.template ReinterpretCast<EleT>();
-    AscendC::DataCopyParams p;   // 原 cfg:bursts=(n*es)/block_bytes, len=m(32B), srcGap=1, dstGap=0
-    p.blockCount = (n * element_size) / block_bytes;
-		p.blockLen = m;
-		p.srcStride = 1;
-		p.dstStride = 0;
-		AscendC::DataCopy(dst, src, p);
-	}
+    template <typename T, bool IsVarlen, bool HasTail>
+    template <uint64_t m, uint64_t n, uint64_t element_size>
+    __aicore__ inline void Kernel<T, IsVarlen, HasTail>::ub_l1_src_strided_nz(const AscendC::LocalTensor<uint8_t> &ub,
+                                                                              const AscendC::LocalTensor<uint8_t> &l1)
+    {
+        using EleT = typename AscendC::Std::conditional<element_size == 4, float, T>::type;
+        AscendC::LocalTensor<EleT> dst = l1.template ReinterpretCast<EleT>();
+        AscendC::LocalTensor<EleT> src = ub.template ReinterpretCast<EleT>();
+        AscendC::DataCopyParams p; // 原 cfg:bursts=(n*es)/block_bytes, len=m(32B), srcGap=1, dstGap=0
+        p.blockCount = (n * element_size) / block_bytes;
+        p.blockLen = m;
+        p.srcStride = 1;
+        p.dstStride = 0;
+        AscendC::DataCopy(dst, src, p);
+    }
 
-template <typename T, bool IsVarlen, bool HasTail>
-template <uint64_t m, uint64_t n, uint64_t element_size>
-	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::ub_l1_dst_strided_nz(const AscendC::LocalTensor<uint8_t> &ub, const AscendC::LocalTensor<uint8_t> &l1)
-	{
-		using EleT = typename AscendC::Std::conditional<element_size == 4, float, T>::type;
-		AscendC::LocalTensor<EleT> dst = l1.template ReinterpretCast<EleT>();
-		AscendC::LocalTensor<EleT> src = ub.template ReinterpretCast<EleT>();
-    AscendC::DataCopyParams p;   // 原 cfg:bursts=(n*es)/block_bytes, len=m, srcGap=0, dstGap=m
-    p.blockCount = (n * element_size) / block_bytes;
-		p.blockLen = m;
-		p.srcStride = 0;
-		p.dstStride = m;
-		AscendC::DataCopy(dst, src, p);
-	}
+    template <typename T, bool IsVarlen, bool HasTail>
+    template <uint64_t m, uint64_t n, uint64_t element_size>
+    __aicore__ inline void Kernel<T, IsVarlen, HasTail>::ub_l1_dst_strided_nz(const AscendC::LocalTensor<uint8_t> &ub,
+                                                                              const AscendC::LocalTensor<uint8_t> &l1)
+    {
+        using EleT = typename AscendC::Std::conditional<element_size == 4, float, T>::type;
+        AscendC::LocalTensor<EleT> dst = l1.template ReinterpretCast<EleT>();
+        AscendC::LocalTensor<EleT> src = ub.template ReinterpretCast<EleT>();
+        AscendC::DataCopyParams p; // 原 cfg:bursts=(n*es)/block_bytes, len=m, srcGap=0, dstGap=m
+        p.blockCount = (n * element_size) / block_bytes;
+        p.blockLen = m;
+        p.srcStride = 0;
+        p.dstStride = m;
+        AscendC::DataCopy(dst, src, p);
+    }
 
-template <typename T, bool IsVarlen, bool HasTail>
-template <uint64_t m, uint64_t n, uint64_t element_size>
-	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::ub_l1_src_strided_dst_strided_nz(const AscendC::LocalTensor<uint8_t> &ub, const AscendC::LocalTensor<uint8_t> &l1)
-	{
-		using EleT = typename AscendC::Std::conditional<element_size == 4, float, T>::type;
-		AscendC::LocalTensor<EleT> dst = l1.template ReinterpretCast<EleT>();
-		AscendC::LocalTensor<EleT> src = ub.template ReinterpretCast<EleT>();
-    AscendC::DataCopyParams p;   // 原 cfg:bursts=(n*es)/block_bytes, len=m, srcGap=1, dstGap=m
-    p.blockCount = (n * element_size) / block_bytes;
-		p.blockLen = m;
-		p.srcStride = 1;
-		p.dstStride = m;
-		AscendC::DataCopy(dst, src, p);
-	}
+    template <typename T, bool IsVarlen, bool HasTail>
+    template <uint64_t m, uint64_t n, uint64_t element_size>
+    __aicore__ inline void
+    Kernel<T, IsVarlen, HasTail>::ub_l1_src_strided_dst_strided_nz(const AscendC::LocalTensor<uint8_t> &ub,
+                                                                   const AscendC::LocalTensor<uint8_t> &l1)
+    {
+        using EleT = typename AscendC::Std::conditional<element_size == 4, float, T>::type;
+        AscendC::LocalTensor<EleT> dst = l1.template ReinterpretCast<EleT>();
+        AscendC::LocalTensor<EleT> src = ub.template ReinterpretCast<EleT>();
+        AscendC::DataCopyParams p; // 原 cfg:bursts=(n*es)/block_bytes, len=m, srcGap=1, dstGap=m
+        p.blockCount = (n * element_size) / block_bytes;
+        p.blockLen = m;
+        p.srcStride = 1;
+        p.dstStride = m;
+        AscendC::DataCopy(dst, src, p);
+    }
 
 template <typename T, bool IsVarlen, bool HasTail>
 template <uint32_t id, bool gate_f32, bool beta_f32, bool varlen, bool tail>
