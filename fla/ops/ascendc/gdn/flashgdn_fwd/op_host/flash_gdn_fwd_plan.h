@@ -97,6 +97,17 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
         if (t.slots>=originalGroup) t.slots-=t.slots%originalGroup;
         t.cubeCores=std::min(t.cubeCores,t.slots);
     }
+    if (!packed) {
+        // 保持窗口个数，用相同容量内的均匀窗口减少末窗中性填充。
+        const uint64_t chunks=GdnUnifiedPrepare::CeilDiv(t.tokens,64);
+        const uint64_t windows=GdnUnifiedPrepare::CeilDiv(chunks,maxChunks);
+        const uint64_t balancedChunks=GdnUnifiedPrepare::CeilDiv(chunks,windows);
+        if (balancedChunks<maxChunks) {
+            auto balanced=t;
+            balanced.windowTokens=balancedChunks*64;
+            if (PlanWindow(balanced,sys,scale,name)) t=balanced;
+        }
+    }
     return true;
 }
 } // namespace flashgdn_detail
