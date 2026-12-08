@@ -5,7 +5,8 @@
     "A5": true
   },
   "cache_reference_dirs": [],
-  "native_accuracy_count": 84,
+  "shared_accuracy_count": 84,
+  "verify_saved_outputs": true,
   "stable_adapters": [
     "merge_fwd_bwd_kernel"
   ]

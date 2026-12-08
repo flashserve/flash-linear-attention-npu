@@ -52,7 +52,7 @@ class AtkSmokeSelectionTests(unittest.TestCase):
                                     self.assertEqual(values["soc"], soc)
                                     self.assertEqual(json.loads(values["case_spec"])["soc"], soc)
 
-    def test_merge_both_platforms_use_the_native_accuracy_manifest(self):
+    def test_merge_both_platforms_use_the_shared_accuracy_manifest(self):
         runner = runpy.run_path(str(SMOKE / "run.py"))
         op = "merge_fwd_bwd_kernel"
         entries = [s for s in runner["load_catalog"]()[1] if s["op"] == op]
@@ -61,8 +61,22 @@ class AtkSmokeSelectionTests(unittest.TestCase):
         self.assertEqual([c["default_seed"] for c in frozen], list(range(20260817, 20260901)))
         for entry in entries:
             (group, cases), = runner["groups_for"](entry)
-            self.assertEqual(group["native_accuracy_count"], 84)
+            self.assertEqual(group["shared_accuracy_count"], 84)
+            self.assertTrue(group["verify_saved_outputs"])
             self.assertEqual(cases, frozen)
+
+    def test_shared_gdn_references_select_only_their_consumers_and_enter_cpu_keys(self):
+        runner = runpy.run_path(str(SMOKE / "run.py"))
+        roots, entries = runner["load_catalog"]()
+        for module, stage in (("gdn_finalize_reference", "chunk_gated_delta_rule_bwd_finalize"),
+                              ("gdn_intra_reference", "chunk_gdn_bwd_intra")):
+            path = SMOKE / "cases/common" / f"{module}.py"
+            consumers = {stage, "chunk_gated_delta_rule_bwd"}
+            selected = {e["op"] for e in entries if runner["selection_kind"](
+                e["op"], e["platform"], roots, {path.relative_to(REPO).as_posix()})}
+            self.assertEqual(selected, consumers)
+            for op in consumers:
+                self.assertIn(path, runner["cpu_source_files"](op, f"executor_{op}.py"))
 
     def test_registered_roots_are_independent_operator_directories(self):
         for path in sorted((SMOKE / "cases").glob("*/suite.json")):

@@ -49,7 +49,7 @@ Host 只按 dtype 选择模板参数 `D_T`，再交给 `GET_TPL_TILING_KEY`。�
 
 ## 标杆与值域
 
-CPU 标杆在 `scripts/merge_fwd_bwd_kernel_cpu.py`。Executor 忽略 ATK 对 `h` / `ag_hm` 的默认物化，按 `case_spec` 自己构造输入，避免 YAML 值域把长链 GEMM 撑爆。
+CPU 标杆在 `merge_fwd_bwd_kernel_cpu.py`。Executor 忽略 ATK 对 `h` / `ag_hm` 的默认物化，按 `case_spec` 自己构造输入，避免 YAML 值域把长链 GEMM 撑爆。
 
 | 角色 | 计算 |
 | --- | --- |
@@ -61,12 +61,12 @@ CPU 标杆在 `scripts/merge_fwd_bwd_kernel_cpu.py`。Executor 忽略 ATK 对 `h
 
 精度标准用 `cv_fused_double_benchmark`：`max_re_ratio = 5`，`avg_re_ratio = 1.5`，`root_mean_squared_ratio = 1.5`。Cube 把 K 切成两段 64 累加，和 `torch.matmul` 顺序不同；缩放后的值域使正确 FP32 链通过混合容差，代表性错误（全零、漏最后一步 `He`、`M` 错 scale、反方向合并）会被混合容差抓住。旧 YAML `[-5, 5]` 在 `N=7` FP32 上，即使完美 `torch.matmul(FP32)` 也会对 FP64 超差，因此不再作为精度基线。
 
-值域校准命令：`python scripts/check_shapes.py`（含解析检查和值域对/错分离）。2026-11-26 在 CPU 上对 `N=7` FP32 前向链确认：缩放后 mixed_fail=0、幅度约 0.25；`[-5, 5]` 长链 mixed_fail=1819、幅度约 `1.4e10`。全零、漏最后一步 `He`、`M` 错 scale、反方向合并均被混合容差抓住。
+值域校准命令：`python ../../../merge_fwd_bwd_kernel/scripts/check_shapes.py`（含解析检查和值域对/错分离）。2026-11-26 在 CPU 上对 `N=7` FP32 前向链确认：缩放后 mixed_fail=0、幅度约 0.25；`[-5, 5]` 长链 mixed_fail=1819、幅度约 `1.4e10`。全零、漏最后一步 `He`、`M` 错 scale、反方向合并均被混合容差抓住。
 
 2026-11-27 在 A2（910B3）+ ATK 26.11.11 + CANN 9.2.1 上跑完全量 84 条
-`scripts/run_accuracy.sh`（约 50 min）。ATK 汇总表 `cpu_cpu_lowp` 84/84 Pass；
+（当时使用独立脚本，约 50 min）。ATK 汇总表 `cpu_cpu_lowp` 84/84 Pass；
 `npu_npu_dut` 精度列仍是 `-`。DUT 以 `--save_data output` 的三路 `output_0.pt` 为准：
-`python scripts/compare_saved_outputs.py <output/>` 得到 84/84 通过，幅度约 0.04。
+逐条对比得到 84/84 通过，幅度约 0.04。
 N=1 拷贝与 FP64 一致；带 Cube 的 FP32 链对 FP64 的误差不大于 `torch.matmul` 同精度链。
 结果目录：`atk_output/double_benchmark/20261127_111615`。
 
@@ -148,10 +148,10 @@ YAML 的 marker 保留 BF16 / FP16 两路，生成器把 FP16 marker 改回 BF16
 ```bash
 cd tests/atk/smoke/cases/merge_fwd_bwd_kernel
 python gen_merge_fwd_bwd_kernel.py --summary
-python scripts/check_shapes.py
-python scripts/merge_fwd_bwd_kernel_cpu.py
+python ../../../merge_fwd_bwd_kernel/scripts/check_shapes.py
+python merge_fwd_bwd_kernel_cpu.py
 
-bash scripts/run_accuracy.sh 0
+python ../../run.py run --op merge_fwd_bwd_kernel --platform arch22 --device 0
 
 op=merge_fwd_bwd_kernel
 npu=(atk node --name npu_dut --backend npu --devices 0 task)
@@ -160,11 +160,6 @@ npu=(atk node --name npu_dut --backend npu --devices 0 task)
 mssanitizer --tool=memcheck -- "${npu[@]}" -c "atk_${op}_mss.json" -p "executor_${op}.py" --task run --mssanitizer -msl "$PWD/mssanitizer.log"
 ```
 
-精度必须走 `scripts/run_accuracy.sh`：`npu_dut` + `cpu_lowp` + `--bm_device cpu` 三路
-`cv_fused_double_benchmark`，并 `--save_data output`。`run_test_cpu.sh -scope=accuracy`
-只有 DUT 和 `cpu_golden`，会退化成 golden 的 `nan_check`，不能当作验收。ATK 汇总表即使
-在三路运行里也常常只显示 `cpu_cpu_lowp` 通过、DUT 为 `-`；用
-`python scripts/compare_saved_outputs.py <atk_output/.../output>` 核 NPU。
-`ACCURACY_START` / `ACCURACY_END` 可截一段 JSON。`performance` 用 `_perf.json`。
-`determinism` 和 `mssanitizer` 用 `_mss.json`。YAML 的 `atk case` 生成只用于 marker 校验，
-不要覆盖冻结 JSON。
+通用 runner 在 `arch22` 和 `arch35` 上分别执行 NPU DUT、CPU 普通精度对照和 CPU FP64 真值。它核验三路执行记录和 ATK 报告，再读取每条用例保存的张量，按 JSON 中的三项阈值复核 DUT。可重复传入 `--case-id` 选择多条用例。
+
+性能使用 `_perf.json`，确定性及内存检查使用 `_mss.json`。YAML 生成的 marker 可单独校验，冻结的精度 JSON 由本目录的生成器维护。

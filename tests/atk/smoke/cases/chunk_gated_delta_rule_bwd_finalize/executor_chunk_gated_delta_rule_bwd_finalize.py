@@ -14,7 +14,7 @@ sys.path[:0] = [
 
 from _ascendc_common_executor import _num_chunks, _orig_dtype
 from gdn_atk import GdnApi, packed_metadata, uniform
-from chunk_gated_delta_rule_bwd_finalize.scripts.cpu_reference import (
+from gdn_finalize_reference import (
     chunk_gated_delta_rule_bwd_finalize_golden,
     saved_l2norm_input,
 )

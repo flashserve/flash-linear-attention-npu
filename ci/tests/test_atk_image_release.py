@@ -70,33 +70,28 @@ class AtkImageReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "1 missing"):
                 smoke.check_report(folder, [case])
 
-    def test_native_accuracy_requires_cpu_pass_and_complete_dut_outputs(self):
-        cases = [{"id": idx, "name": f"case{idx}"} for idx in (32, 37)]
-        suite = {"op": "merge_fwd_bwd_kernel", "platform": "A5"}
-        with TemporaryDirectory() as tmp, patch.object(smoke.subprocess, "run") as execute:
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "requires CPU torch")
+    def test_saved_outputs_reject_incomplete_or_inaccurate_dut(self):
+        import torch
+
+        spec = importlib.util.spec_from_file_location("saved_outputs", smoke.ROOT / "saved_outputs.py")
+        verifier = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(verifier)
+        limits = {"max_re_ratio": 5, "avg_re_ratio": 1.5, "root_mean_squared_ratio": 1.5}
+        cases = [{"id": 32, "standard": {"acc": {smoke.STANDARD: limits}}}]
+        evidence = [{"shapes": [[1], [1]]}]
+        with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            task = root / "run/atk_output/task"
-            report = task / "report/accuracy.json"
-            report.parent.mkdir(parents=True)
-            rows = [{"用例json信息": c, "cpu_cpu_lowp_精度通过": True} for c in cases]
-            report.write_text(json.dumps({"statistic": rows}))
-            execute.return_value = smoke.subprocess.CompletedProcess([], 0, stdout="")
-
-            def run():
-                smoke.run_native_accuracy(suite, cases, root, 0)
-
-            for case in cases:
-                tensor = task / "output/npu_npu_dut" / str(case["id"]) / "output_0.pt"
-                tensor.parent.mkdir(parents=True)
-                tensor.touch()
-                if case["id"] == 32:
-                    with self.assertRaisesRegex(ValueError, "Incomplete native"):
-                        run()
-            run()
-            rows[1]["cpu_cpu_lowp_精度通过"] = False
-            report.write_text(json.dumps({"statistic": rows}))
-            with self.assertRaisesRegex(ValueError, "failed CPU"):
-                run()
-            execute.return_value = smoke.subprocess.CompletedProcess([], 1, stdout="DUT failed")
-            with self.assertRaises(smoke.subprocess.CalledProcessError):
-                run()
+            for role, value in (("cpu_benchmark", 1.), ("cpu_cpu_golden", 2.), ("npu_npu_dut", 2.)):
+                directory = root / role / "32"
+                directory.mkdir(parents=True)
+                for i in range(2):
+                    torch.save(torch.tensor([value]), directory / f"output_{i}.pt", pickle_protocol=4)
+            verifier.check_saved_outputs(root, cases, evidence)
+            dut = root / "npu_npu_dut/32/output_1.pt"
+            torch.save(torch.tensor([7.]), dut)
+            with self.assertRaisesRegex(ValueError, "case IDs .*32"):
+                verifier.check_saved_outputs(root, cases, evidence)
+            dut.unlink()
+            with self.assertRaisesRegex(ValueError, "Incomplete saved"):
+                verifier.check_saved_outputs(root, cases, evidence)

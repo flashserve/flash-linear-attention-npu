@@ -10,7 +10,7 @@
 | `chunk_kda_bwd_prepare` | `chunk_kda_bwd_prepare_a3/` |
 | `recurrent_gated_delta_rule` | `recurrent_gated_delta_rule/rgdn_A5/` |
 
-`merge_fwd_bwd_kernel` 两个平台均使用 [PR 1424 的原生 ATK 工程](cases/merge_fwd_bwd_kernel/README.md)。其余标杆保留上游算子目录名和文件名。`chunk_gated_delta_rule_fwd_h` 的所有 A5 用例统一使用 `executor_gdn_fwd_h_state.py`。KDA Forward V2 和 GDN 反向整链的导入路径已适配仓内布局。
+`merge_fwd_bwd_kernel` 两个平台均使用 [PR 1424 的精度用例和 CPU 标杆](cases/merge_fwd_bwd_kernel/README.md)。Finalize 和 Intra 的 CPU 标杆位于 `cases/common/gdn_finalize_reference.py` 和 `cases/common/gdn_intra_reference.py`，供对应算子和完整 GDN 反向共用。`chunk_gated_delta_rule_fwd_h` 的所有 A5 用例统一使用 `executor_gdn_fwd_h_state.py`。KDA Forward V2 和 GDN 反向整链的导入路径已适配仓内布局。
 
 ## 拆分前全量基线的入选依据
 

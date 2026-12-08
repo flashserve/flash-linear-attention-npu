@@ -5,8 +5,8 @@
 输出 `hm[Nseq, HV, K, V+K]`（左 `[0,V)` 为 `h`，右 `[V,V+K)` 为 `m`）。
 
 输入布局：**BNSD `[B,H,T,D]`**（与仓内其它 AscendC 算子一致），`B ≡ 1`。
-CPU 标杆：本目录 `scripts/pre_process_fwd_kernel_merged_cpu.py`
-（纯 PyTorch，token-major `[T,H,D]`），本文件只做布局搬运与逐段调用。
+CPU 标杆：本文件的 `pre_process_fwd_kernel_merged`
+（纯 PyTorch，token-major `[T,H,D]`），executor 按布局逐段调用。
 
 本 executor 支持三种 ATK 节点角色：
 
@@ -34,7 +34,7 @@ root_mean_squared_ratio=1.5`），判据为
 使用上游 `input_precision="ieee"` 契约（m 链全程 FP32）。
 后者会把"bf16 实现 vs ieee 契约"的固定倍数当成误差报出来（`gk` 档 11 个逻辑用例全灭），
 只用于量化"m 链未达 ieee"这一事实，不作为验收判据。
-`scripts/pre_process_fwd_kernel_merged_cpu.py` 的模块文档写明：kernel 的 h/m 累加器是 FP32，
+kernel 的 h/m 累加器是 FP32，
 用 FP64 直接当逐元素判据会让任何忠实实现平白多出 ~9.4e-3 的绝对偏差（与 H20 `ieee` 对齐时实测），
 所以 FP64 只作 `cv_fused_double_benchmark` 里的**真值**一极（ATK golden 节点），
 判据由 DUT 与"同精度对照"相对真值的比值给出。
@@ -45,12 +45,11 @@ root_mean_squared_ratio=1.5`），判据为
 from __future__ import annotations
 
 import importlib
-import importlib.util
 import json
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional, Sequence
 
 import torch
 
@@ -85,10 +84,174 @@ _TRITON_CALLABLE_ENV = "PPFM_ATK_TRITON_CALLABLE"
 # 同精度对照的 m 链口径：`kernel`(默认，复刻内核的模型 dtype 舍入) / `contract`(上游 ieee 契约)。
 _CHAIN_ENV = "PPFM_ATK_CHAIN"
 
-# CPU 标杆放在本算子 ATK 目录的 scripts/ 下（与仓内其它算子的约定一致）。
-_REFERENCE_PY = (
-    Path(__file__).resolve().parent / "scripts" / "pre_process_fwd_kernel_merged_cpu.py"
-)
+REFERENCE_CONTRACT = {
+    "source": "fla-org/flash-linear-attention@e52dbc0e "
+              "fla/ops/cp/chunk_delta_h.py::pre_process_fwd_kernel_merged",
+    "layout": "token-major [T, H, D]",
+    "gate_units": "log2 (exp2 衰减, chunk 内累积)",
+    "rounding_points": [
+        "accumulation in float32 (kernel's h/m accumulators are tl.float32)",
+        "h -> input dtype before w @ h",
+        "v_new -> input dtype before k^T @ v_new",
+        "M_c @ m rounded back to float32 per chunk",
+    ],
+    "outputs": ["hm[HV, K, V+K] = [h | m]"],
+}
+
+
+def _check(cond: bool, message: str) -> None:
+    if not cond:
+        raise ValueError(message)
+
+
+@torch.no_grad()
+def pre_process_fwd_kernel_merged(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    w: torch.Tensor,
+    *,
+    g: Optional[torch.Tensor] = None,
+    gk: Optional[torch.Tensor] = None,
+    bg: Optional[torch.Tensor] = None,
+    u: Optional[torch.Tensor] = None,
+    chunk_size: int = 64,
+    cu_seqlens: Optional[Sequence[int]] = None,
+    accum_dtype: torch.dtype = torch.float32,
+    round_h_to_input_dtype: bool = True,
+    round_v_new_to_input_dtype: bool = True,
+    round_affine_chain_to_float32: bool = True,
+    mirror_kernel_affine_chain: bool = False,
+) -> torch.Tensor:
+    """返回 hm, shape [HV, K, V+K], dtype = accum_dtype。
+
+    参数含义见模块文档。`u` 缺省等于 `v`(GDN/KDA 路径下两者是同一个张量);
+    DPLR 路径(bg 存在)必须显式给出 `u`。
+
+    `mirror_kernel_affine_chain=True` 时，m 链按**内核的实现**复刻（而不是按上游
+    `input_precision="ieee"` 的契约）：`T2 = leftᵀ @ bf16(W_c @ bf16(m))`，即 `m` 状态与
+    中间量 `t1` 各被量化到输入 dtype（bf16）一次。这是 ATK 双标杆里**同精度对照**必须
+    采用的形态 —— 口径要求"对照复刻算子的模型 dtype 链上舍入"，否则 DUT/对照的比值没有
+    物理意义（会退化成"bf16 实现 vs ieee 契约"的固定倍数）。
+    """
+
+    _check(k.dim() == 3, "k must be [T, HK, K]")
+    _check(v.dim() == 3, "v must be [T, HV, V]")
+    _check(w.dim() == 3, "w must be [T, H, K]")
+    _check((g is None) != (gk is None), "exactly one of g / gk must be given")
+    use_bg = bg is not None
+    if use_bg:
+        _check(gk is not None, "DPLR (bg given) requires gk")
+        _check(bg.dim() == 3, "bg must be [T, HK, K]")
+        _check(u is not None, "DPLR requires u")
+    if u is None:
+        u = v
+
+    T, HK, K = k.shape
+    _, HV, V = v.shape
+    _check(HV % HK == 0, "HV must be a multiple of HK")
+    _check(w.shape[2] == K, "w's last dim must equal K")
+    _check(v.shape[0] == T and w.shape[0] == T, "k/v/w must share T")
+    _check(u.shape == v.shape, "u must have v's shape")
+    # 只要求 chunk_size 为正：本算子允许 **T < chunk_size** 的尾块窗口
+    # （如 ATK 的 T=1 用例；tiling 侧同样按尾块处理）。
+    _check(0 < chunk_size, "chunk_size must be positive (tail windows allow T < chunk_size)")
+
+    BT = int(chunk_size)
+    ratio = HV // HK
+    head_of_k = torch.arange(HV) // ratio
+
+    if cu_seqlens is None:
+        bos, eos = 0, T
+    else:
+        _check(len(cu_seqlens) == 2, "this operator consumes one window: cu_seqlens must be [bos, eos]")
+        bos, eos = int(cu_seqlens[0]), int(cu_seqlens[1])
+        _check(0 <= bos < eos <= T, "cu_seqlens must satisfy 0 <= bos < eos <= T")
+    length = eos - bos
+
+    dt = accum_dtype
+    src = k.dtype
+
+    def cast_operand(x: torch.Tensor, enabled: bool) -> torch.Tensor:
+        """按契约把操作数降到输入 dtype 后再升回累加 dtype。"""
+        if not enabled:
+            return x.to(dt)
+        return x.to(src).to(dt)
+
+    h = torch.zeros(HV, K, V, dtype=dt, device=k.device)
+    m = torch.eye(K, dtype=dt, device=k.device).repeat(HV, 1, 1)
+
+    n_chunks = -(-length // BT)
+    for c in range(n_chunks):
+        lo = bos + c * BT
+        hi = min(bos + (c + 1) * BT, eos)
+        idx = torch.arange(lo, hi, device=k.device)
+        last = hi - 1
+
+        kc = k[idx][:, head_of_k, :].to(dt)                    # (bt,HV,K)
+        wc = w[idx].to(dt)
+        if use_bg:
+            wc = wc[:, head_of_k, :]                           # (bt,HV,K)
+        vc = v[idx].to(dt)                                     # (bt,HV,V)
+        uc = u[idx].to(dt)
+
+        # ------------------------------- h 半边
+        h_dot = cast_operand(h, round_h_to_input_dtype)
+        v_decay = torch.einsum("thk,hkv->thv", wc, h_dot)
+        v_new = (v_decay + uc) if use_bg else (vc - v_decay)
+
+        if g is not None:
+            gl = g[last].to(dt)                                # (HV,)
+            gs = g[idx].to(dt)                                 # (bt,HV)
+            v_new = v_new * torch.exp2(gl[None, :] - gs).unsqueeze(-1)
+            h = h * torch.exp2(gl)[:, None, None]
+        if gk is not None:
+            h = h * torch.exp2(gk[last].to(dt))[:, :, None]
+
+        v_dot = cast_operand(v_new, round_v_new_to_input_dtype)
+        h = h + torch.einsum("thk,thv->hkv", kc, v_dot)
+        if use_bg:
+            bgc = bg[idx][:, head_of_k, :].to(dt)
+            h = h + torch.einsum("thk,thv->hkv", bgc,
+                                 cast_operand(vc, round_v_new_to_input_dtype))
+
+        # ------------------------------- m 半边
+        left = bg[idx][:, head_of_k, :].to(dt) if use_bg else kc
+        if g is not None:
+            gl = g[last].to(dt)
+            gs = g[idx].to(dt)
+            left = left * torch.exp2(gl[None, :] - gs).unsqueeze(-1)
+        if mirror_kernel_affine_chain:
+            _check(not use_bg, "mirror_kernel_affine_chain 不支持 DPLR 路径")
+            operand = round_v_new_to_input_dtype
+            # 内核：t1 = W_c @ bf16(m)（bf16 操作数 + FP32 累加），t1 再降一次 bf16；
+            #       T2 = leftᵀ @ bf16(t1)；m ← scale·m − T2（`scale·m` 用 FP32 的 m，不量化）
+            t1 = torch.einsum("thk,hkj->thj",
+                              cast_operand(wc, operand), cast_operand(m, operand))
+            t2 = torch.einsum("thk,thj->hkj",
+                              cast_operand(left, operand), cast_operand(t1, operand))
+            if g is not None:
+                scale = torch.exp2(g[last].to(dt))[:, None, None]
+            else:  # gk
+                scale = torch.exp2(gk[last].to(dt))[:, :, None]
+            m = m * scale - t2
+        else:
+            kw = torch.einsum("thk,thj->hkj",
+                              cast_operand(left, round_v_new_to_input_dtype),
+                              cast_operand(wc, round_v_new_to_input_dtype))
+            if g is not None:
+                diag = torch.eye(K, dtype=dt, device=k.device) \
+                    * torch.exp2(g[last].to(dt))[:, None, None]
+            elif gk is not None:
+                diag = torch.diag_embed(torch.exp2(gk[last].to(dt)))
+            else:  # pragma: no cover - g/gk 二选一, 不会走到
+                diag = torch.eye(K, dtype=dt, device=k.device).repeat(HV, 1, 1)
+            M = (diag + kw) if use_bg else (diag - kw)
+            m = M @ m
+        if round_affine_chain_to_float32:
+            m = m.to(torch.float32).to(dt)
+
+    hm = torch.cat([h, m], dim=-1)
+    return hm
 
 
 def _cuda_device() -> torch.device:
@@ -113,19 +276,8 @@ def _load_triton_callable():
     return callable_obj if callable(callable_obj) else None
 
 
-def _load_reference():
-    """加载本目录 scripts/ 下的 CPU 标杆。"""
-    if not _REFERENCE_PY.is_file():
-        raise FileNotFoundError(f"找不到 CPU 标杆：{_REFERENCE_PY}")
-    spec = importlib.util.spec_from_file_location("_ppfm_reference", _REFERENCE_PY)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["_ppfm_reference"] = module
-    spec.loader.exec_module(module)
-    return module.pre_process_fwd_kernel_merged
-
-
 def build_inputs(spec: dict[str, Any], device: torch.device, high_precision: bool = False) -> dict[str, Any]:
-    """按 **token-major** 构造本算子的输入（与 `scripts/pre_process_fwd_kernel_merged_cpu.py` 同分布）。
+    """按 **token-major** 构造本算子的输入。
 
     spec 字段：dtype / B(=1) / HK / HV / T / K(=128) / V(=128) / chunk_size(=64)
               / cu_seqlens(可选, list[int]) / gate(g|gk) / gate_dtype(fp32|bf16) / route / soc
@@ -298,7 +450,6 @@ def _reference_hm(inputs: dict[str, Any], *, high_precision: bool) -> torch.Tens
     与算子契约一一对应：算子的 `hm[i]` == 标杆对第 i 段单独调用一次的结果。
     设备无关：同一份实现同时服务 CPU/GPU 的 golden 与 benchmark 角色。
     """
-    ref = _load_reference()
     cu = [int(x) for x in inputs["cu_seqlens"]]
     chunk_size = int(inputs["chunk_size"])
 
@@ -320,7 +471,7 @@ def _reference_hm(inputs: dict[str, Any], *, high_precision: bool) -> torch.Tens
     outs = []
     for i in range(len(cu) - 1):
         outs.append(
-            ref(
+            pre_process_fwd_kernel_merged(
                 inputs["k"], inputs["v"], inputs["w"],
                 g=inputs["g"], gk=inputs["gk"], bg=None, u=inputs["u"],
                 chunk_size=chunk_size,
@@ -459,3 +610,25 @@ class FunctionApi(BaseApi):
                 f"benchmark={self.is_benchmark_task}"
             )
         return _finite_tuple(outputs)
+
+
+def _self_test() -> None:
+    gen = torch.Generator().manual_seed(0)
+    T, HK, HV, K, V, BT = 256, 4, 4, 128, 128, 64
+    k = torch.nn.functional.normalize(torch.randn(T, HK, K, generator=gen), dim=-1).bfloat16()
+    beta = torch.rand(T, HV, 1, generator=gen) * 0.02
+    w = (beta * k[:, torch.arange(HV)]) .bfloat16()
+    v = torch.randn(T, HV, V, generator=gen).bfloat16()
+    n = -(-T // BT)
+    g = (-0.013 / BT * (1 + torch.rand(T, HV, generator=gen) * 0.5))
+    g = g.view(n, BT, HV).cumsum(1).reshape(-1, HV)[:T].contiguous()
+    hm = pre_process_fwd_kernel_merged(k, v, w, g=g)
+    assert hm.shape == (HV, K, V + K), hm.shape
+    assert torch.isfinite(hm).all(), "self test produced non-finite values"
+    assert hm.dtype == torch.float32, "default accum_dtype must match the kernel (fp32)"
+    print(f"self test OK: {tuple(hm.shape)} {hm.dtype} "
+          f"|h|max={hm[:, :, :V].abs().max():.4e} |m|max={hm[:, :, V:].abs().max():.4e}")
+
+
+if __name__ == "__main__":
+    _self_test()

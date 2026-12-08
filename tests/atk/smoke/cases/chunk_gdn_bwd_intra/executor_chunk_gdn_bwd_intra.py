@@ -14,7 +14,7 @@ sys.path[:0] = [
 
 from _ascendc_common_executor import _orig_dtype, _randn
 from gdn_atk import GdnApi, gate_values, packed_metadata, uniform
-from chunk_gdn_bwd_intra.scripts.cpu_reference import _cpu_ref
+from gdn_intra_reference import _cpu_ref
 
 OP = "chunk_gdn_bwd_intra"
 

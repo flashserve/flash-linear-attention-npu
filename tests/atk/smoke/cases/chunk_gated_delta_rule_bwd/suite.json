@@ -5,9 +5,7 @@
   },
   "cache_reference_dirs": [
     "chunk_fwd_h",
-    "chunk_gated_delta_rule_bwd_dhu",
-    "chunk_gated_delta_rule_bwd_finalize",
-    "chunk_gdn_bwd_intra"
+    "chunk_gated_delta_rule_bwd_dhu"
   ],
   "stable_adapters": [
     "chunk_gated_delta_rule_bwd"

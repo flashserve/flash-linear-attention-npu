@@ -45,8 +45,10 @@ def load_catalog():
                 raise ValueError(f"Invalid platform configuration in {path}")
             seen.add(platform)
             suite = {"op": op, "platform": platform}
-            if "native_accuracy_count" in entry:
-                suite["native_accuracy_count"] = entry["native_accuracy_count"]
+            if "shared_accuracy_count" in entry:
+                suite["shared_accuracy_count"] = entry["shared_accuracy_count"]
+            if entry.get("verify_saved_outputs"):
+                suite["verify_saved_outputs"] = True
             if not enabled:
                 suite["ci_enabled"] = False
             suites.append(suite)
@@ -55,7 +57,7 @@ def load_catalog():
 
 def manifest_path(entry):
     op = entry["op"]
-    if "native_accuracy_count" in read(ROOT / "cases" / op / "suite.json"):
+    if "shared_accuracy_count" in read(ROOT / "cases" / op / "suite.json"):
         return f"tests/atk/smoke/cases/{op}/atk_{op}.json"
     return case_path(entry).relative_to(ROOT.parents[2]).as_posix()
 
@@ -99,15 +101,14 @@ def selection_kind(op, platform, roots, paths, adapters=None):
     for path in paths:
         if path.startswith(prefix):
             owner, _, tail = path[len(prefix):].partition("/")
-            if tail in {"scripts/run_accuracy.sh", "scripts/compare_saved_outputs.py"}:
-                if owner == op:
-                    return "all"
-                continue
             if owner == "common" and tail.endswith(".py"):
                 if not (ROOT / "cases" / owner / tail).exists() or ROOT / "cases" / owner / tail in cpu_source_files(op):
                     return "all"
                 continue
             if (owner == op and tail == "suite.json") or (owner in local and tail.endswith(".py")):
+                return "all"
+        elif path == "tests/atk/smoke/saved_outputs.py":
+            if entry.get("verify_saved_outputs"):
                 return "all"
         elif path.startswith("torch_custom/fla_npu/csrc/src/stable_") and path.endswith(".cpp"):
             if adapters is None:
@@ -137,7 +138,7 @@ def prior_rows(entry, base):
     if not repo_git(repo, "ls-tree", "-z", base, "--", path):
         return {}
     groups = json.loads(repo_git(repo, "show", f"{base}:{path}"))
-    if "native_accuracy_count" in entry:
+    if "shared_accuracy_count" in entry:
         group = next(groups_for(entry))[0]
         return {(group["group"], c["id"], c["name"]): selection_signature(group, c) for c in groups}
     return {(group["group"], c["id"], c["name"]): selection_signature(group, c)
@@ -145,7 +146,7 @@ def prior_rows(entry, base):
 
 
 def selection_signature(group, case):
-    settings = {k: v for k, v in group.items() if k not in {"count", "cases", "op", "platform", "ci_enabled", "native_accuracy_count"}}
+    settings = {k: v for k, v in group.items() if k not in {"count", "cases", "op", "platform", "ci_enabled", "shared_accuracy_count"}}
     return digest([settings, case])
 
 
@@ -174,16 +175,16 @@ def validate_cases(suite, cases):
 
 
 def groups_for(entry):
-    if "native_accuracy_count" in entry:
+    if "shared_accuracy_count" in entry:
         op = entry["op"]
         directory = ROOT / "cases" / op
         reference = f"executor_{op}.py"
-        for name in (reference, "scripts/run_accuracy.sh", "scripts/compare_saved_outputs.py"):
-            if not (directory / name).is_file():
-                raise ValueError(f"Missing native ATK entry point: {directory / name}")
+        if not (directory / reference).is_file():
+            raise ValueError(f"Missing ATK executor: {directory / reference}")
         cases = read(directory / f"atk_{op}.json")
         suite = dict(entry, group=f"{op}-{entry['platform']}-upstream",
-                     count=entry["native_accuracy_count"], reference=reference)
+                     count=entry["shared_accuracy_count"], reference=reference, output="native",
+                     require_fp64_golden=True)
         validate_cases(suite, cases)
         yield suite, cases
         return
@@ -397,6 +398,8 @@ def run_suite(suite, cases, output, device):
         "cpu",
         "--save_report_json",
     ]
+    if suite.get("verify_saved_outputs"):
+        command.extend(["--save_data", "output", "--syc_dataset"])
     print(f"Running {suite['group']} ({len(cases)} cases): {folder}", flush=True)
     with (folder / "atk.log").open("w", encoding="utf8") as log:
         run = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, check=False)
@@ -413,7 +416,13 @@ def run_suite(suite, cases, output, device):
         (report_dir / "cpu-cache.json").write_text(json.dumps(counts), encoding="utf8")
         print(f"[CI][ATK] {suite['group']}: {counts}", flush=True)
     run.check_returncode()
-    return check_report(folder, cases)
+    evidence = check_report(folder, cases)
+    if suite.get("verify_saved_outputs"):
+        from saved_outputs import check_saved_outputs
+
+        output_root, = folder.glob("atk_output/*/output")
+        check_saved_outputs(output_root, cases, evidence)
+    return evidence
 
 
 def cpu_source_files(op, reference=None):
@@ -435,7 +444,7 @@ def cpu_sources(op, reference=None):
 def reference_env(suite, cases, folder):
     if not (os.getenv("CI_CPU_REFERENCE_DIR") or os.getenv("CI_CPU_REFERENCE_BASE")):
         return {}
-    settings = {k: v for k, v in suite.items() if k not in {"count", "group", "ci_enabled", "native_accuracy_count"}}
+    settings = {k: v for k, v in suite.items() if k not in {"count", "group", "ci_enabled", "shared_accuracy_count", "verify_saved_outputs"}}
     source = cpu_sources(suite["op"], suite["reference"])
     keys = []
     for case in cases:
@@ -446,57 +455,8 @@ def reference_env(suite, cases, folder):
     return {"FLA_ATK_CPU_KEYS": str(path)}
 
 
-def run_native_accuracy(suite, cases, output, device):
-    op = suite["op"]
-    directory = ROOT / "cases" / op
-    log_path = output / "atk.log"
-    config = output / "pending.json"
-    config.write_text(json.dumps(cases), encoding="utf8")
-    env = dict(os.environ, ATK_OUTPUT_ROOT=str(output), ACCURACY_CONFIG=str(config))
-    env.update(reference_env(suite, cases, output))
-    for key in ("ACCURACY_START", "ACCURACY_END"):
-        env.pop(key, None)
-    with log_path.open("w", encoding="utf8") as log:
-        subprocess.run(["bash", str(directory / "scripts/run_accuracy.sh"), str(device)],
-                       env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
-    result, = output.glob("*/atk_output/*/output")
-    report, = (result.parent / "report").glob("*.json")
-    expected = {case["id"]: case["name"] for case in cases}
-    rows = read(report)["statistic"]
-    passed = {}
-    for row in rows:
-        case = row["用例json信息"]
-        if isinstance(case, str):
-            case = json.loads(case)
-        if row.get("cpu_cpu_lowp_精度通过") is True:
-            passed[case["id"]] = case["name"]
-    # The comparator discovers cases from DUT files. Reject incomplete runs explicitly.
-    saved_ids = [int(path.parent.name) for path in (result / "npu_npu_dut").rglob("output_0.pt")]
-    compare = subprocess.run([sys.executable, str(directory / "scripts/compare_saved_outputs.py"), str(result)],
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    with log_path.open("a", encoding="utf8") as log:
-        log.write(compare.stdout)
-    print(compare.stdout, end="", flush=True)
-    compare.check_returncode()
-    if len(expected) != len(cases) or len(rows) != len(cases) or passed != expected or sorted(saved_ids) != sorted(expected):
-        raise ValueError(f"Incomplete native ATK results or failed CPU reference: {report}")
-    events = output / "cpu-events.jsonl"
-    if events.exists():
-        rows = [json.loads(line) for line in events.read_text().splitlines()]
-        expected_roles = {(c["id"], role) for c in cases for role in ("low", "high")}
-        if {(i, role) for i, role, _ in rows} != expected_roles or len(rows) != len(expected_roles):
-            raise ValueError("Incomplete native CPU reference trace")
-        hits = sum(hit for _, _, hit in rows)
-        counts = dict(cpu_hits=hits, cpu_computed=len(rows) - hits, npu_executed=len(saved_ids))
-        (report.parent / "cpu-cache.json").write_text(json.dumps(counts), encoding="utf8")
-        print(f"[CI][ATK] {op}: {counts}", flush=True)
-
-
 def run_operator(selected, output, device):
     for suite, cases in selected:
-        if "native_accuracy_count" in suite:
-            run_native_accuracy(suite, cases, output, device)
-            continue
         run_suite(suite, [seeded_case(suite["op"], c) for c in cases], output, device)
 
 
@@ -525,7 +485,7 @@ def main():
     run.add_argument("--group", help="Run a single suite for local reproduction")
     args = parser.parse_args()
     roots, suites = load_catalog()
-    bundled = [s for s in suites if "native_accuracy_count" not in s]
+    bundled = [s for s in suites if "shared_accuracy_count" not in s]
     indexed = {case_path(s) for s in bundled}
     if len(indexed) != len(bundled) or indexed != set(
         (ROOT / "cases").glob("*/*/*.json")

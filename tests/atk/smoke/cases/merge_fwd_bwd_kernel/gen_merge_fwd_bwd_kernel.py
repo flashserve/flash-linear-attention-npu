@@ -45,7 +45,7 @@ STANDARD = {
     "perf": "not_key",
 }
 
-_CPU_PY = Path(__file__).resolve().parent / "scripts" / "merge_fwd_bwd_kernel_cpu.py"
+_CPU_PY = Path(__file__).with_name("merge_fwd_bwd_kernel_cpu.py")
 
 
 def _cpu():
