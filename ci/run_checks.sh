@@ -708,7 +708,7 @@ build_pytorch_adapter() {
 run_tests_only() {
     # tests-only changes use the latest architecture wheel as the runtime
     # base. The existing GDR/Example-ST stage below remains the test entry
-    # point; this preparation stage must not add a new torch_custom test set.
+    # point after the selected platform wheel has been installed.
     install_latest_arch_wheel
     configure_installed_fla_npu_opp
     check_example_python_deps
@@ -736,7 +736,6 @@ run_gdr_example_st() {
         echo "[CI][ERROR] Accuracy report was not generated: $accuracy_report_file" >&2
         return 1
     fi
-    [[ -n "${CI_ATK_SMOKE_OPS:-}${CI_MODEL_CASES:-}" ]] || return 0
     local platform="${CI_ACCURACY_PLATFORM:-}"
     if [[ -z "$platform" ]]; then
         case "$ci_soc" in
@@ -749,6 +748,10 @@ run_gdr_example_st() {
     fi
     export CI_ACCURACY_PLATFORM="$platform"
     local smoke_status=0
+    if [[ -n "${CI_ATK_BASE_SHA:-}" && -z "${CI_OPS:-}" && "$requested_stage" == all ]]; then
+        python3 ci/run_operator_checks.py --git-range "$CI_ATK_BASE_SHA" HEAD \
+            --platform "$platform" --device "$ci_test_device" || smoke_status=1
+    fi
     if [[ -n "${CI_ATK_SMOKE_OPS:-}" ]]; then
         run_changed_atk_smoke || smoke_status=1
     fi

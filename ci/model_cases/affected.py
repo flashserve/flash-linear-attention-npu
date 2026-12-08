@@ -9,7 +9,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(HERE.parent))
-from smoke_changes import changed_paths, device_source_roots, python_dependencies, repo_git
+from smoke_changes import TORCH_TEST_DIR, changed_paths, device_source_roots, python_dependencies, repo_git
 
 OPERATORS = {
     "kda": ("kda/chunk_kda_fwd", "kda/chunk_kda_bwd"),
@@ -50,8 +50,12 @@ def affects_route(route, paths, platform):
                                        "daily_plan.py", "recurrent_reference.py", "run_branch.sh"}:
                 return True
             continue
-        if path.startswith("tests/atk/smoke/cases/"):
+        if path.startswith(("tests/atk/smoke/cases/", TORCH_TEST_DIR)):
             continue
+        # The arch22 fused prefill pipeline includes this standalone kernel header.
+        if (route == "prefill" and platform == "a2" and
+                path == "fla/ops/ascendc/gdn/chunk_gdn_fwd/solve_tri/op_kernel/solve_tri_fp32.h"):
+            return True
         if path.startswith("torch_custom/fla_npu/csrc/src/stable_") and path.endswith(".cpp"):
             if Path(path).stem.removeprefix("stable_") in adapters:
                 return True

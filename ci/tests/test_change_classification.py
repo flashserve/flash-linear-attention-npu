@@ -75,6 +75,13 @@ class ChangeClassificationTests(unittest.TestCase):
             ("partial", ["chunk_kda_bwd"]),
         )
 
+    def test_standalone_torch_test_is_neutral_for_operator_builds(self):
+        test = "torch_custom/fla_npu/test/test_npu_solve_tri_ascend950.py"
+        self.assertEqual(self.classify(test), ("tests-only", []))
+        self.assertEqual(self.classify(test, "tests/atk/solve_tri/scripts/check_layout_metadata.py",
+                                      "fla/ops/ascendc/gdn/chunk_gdn_fwd/solve_tri/op_host/solve_tri_tiling.cpp"),
+                         ("partial", ["solve_tri"]))
+
     def test_documentation_and_unrelated_source_are_full(self):
         self.assertEqual(
             self.classify("docs/开发者指南.md", "torch_custom/fla_npu/fla_npu.py"),
