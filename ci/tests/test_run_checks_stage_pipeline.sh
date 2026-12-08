@@ -78,6 +78,8 @@ python3() {
         return 0
     elif [[ "$entrypoint" == "-" && -n "${CI_TEST_FAKE_PACKAGE_DIR:-}" ]]; then
         printf '%s\n' "$CI_TEST_FAKE_PACKAGE_DIR"
+    elif [[ "$entrypoint" == "ci/run_operator_checks.py" && "${CI_TEST_FAIL_STAGE:-}" == "operator-check" ]]; then
+        return 29
     elif [[ "$entrypoint" == "tests/atk/smoke/run.py" && "${CI_TEST_FAIL_STAGE:-}" == "atk-smoke" ]]; then
         return 27
     elif [[ "$entrypoint" == "ci/model_cases/run.py" && "${CI_TEST_FAIL_STAGE:-}" == "model-smoke" ]]; then
@@ -359,5 +361,10 @@ model_line=$(grep -n -m1 'ci/model_cases/run.py .*--selected case1' "$log" | cut
 CI_MODEL_CASES=case1 CI_ACCURACY_PLATFORM=a2 CI_ATK_SMOKE_OPS=chunk_fwd_h \
     run_case atk-failed-model-selected all false 1 failure success,success,success,success,failure true atk-smoke
 grep -q 'ci/model_cases/run.py .*--selected case1' "$test_root/atk-failed-model-selected/commands.log"
+
+CI_ATK_BASE_SHA=tested-base CI_ACCURACY_PLATFORM=a5 \
+    run_case direct-op-failed all false 1 failure success,success,success,success,failure true operator-check
+grep -q 'ci/run_operator_checks.py --git-range tested-base HEAD --platform a5 --device 0' \
+    "$test_root/direct-op-failed/commands.log"
 
 echo "run_checks stage pipeline integration tests passed"

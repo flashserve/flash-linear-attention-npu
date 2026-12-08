@@ -1,5 +1,7 @@
 # A2 / A5 算子 ATK 冒烟
 
+`torch_custom/fla_npu/test/` 下的单算子测试按算子名和平台标记选择。没有平台标记的测试在两个平台验证，有标记的测试只在对应平台执行，并运行该平台已登记且启用的相关 ATK 套件。修改独立测试文件时，模型清单为空；同一 PR 同时修改模型调用的代码时，按对应的调用路径选择模型。例如 `solve_tri` 公共接口或 host tiling 改动会触发两台设备各自的算子检查，A2 融合 prefill 引用的 `solve_tri_fp32.h` 改动还会触发 A2 prefill。可用 `python3 ci/run_operator_checks.py --git-range BASE HEAD --platform a5 --list` 查看独立测试清单。
+
 常规 NPU CI 在 Example/ST 后运行变更命中的算子。随后运行变更命中的模型用例。完整模型清单也可通过[分支模型回归任务](../../../ci/model_cases/README.md)手动执行。注册表为空时，两个平台均可执行现有的 Example/ST。显式指定 `ops=...` 的编译任务沿用原流程。
 
 ## 接入算子

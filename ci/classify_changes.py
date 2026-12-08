@@ -18,7 +18,7 @@ from typing import Iterable, Sequence
 
 
 ASCENDC_PREFIX = "fla/ops/ascendc/"
-TEST_PREFIXES = ("tests/", "examples/", "ci/", ".github/")
+TEST_PREFIXES = ("tests/", "examples/", "ci/", ".github/", "torch_custom/fla_npu/test/")
 
 
 def _normalise(path: str) -> str:

@@ -101,6 +101,13 @@ class AtkSmokeSelectionTests(unittest.TestCase):
             self.assertEqual(select("affected", "--platform", "arch22").splitlines(), ["causal_conv1d"])
             self.assertEqual(select("affected", "--platform", "arch35").splitlines(), ["causal_conv1d"])
 
+            add_file("torch_custom/fla_npu/test/test_npu_causal_conv1d_ascend950.py")
+            add_file("torch_custom/fla_npu/test/test_npu_solve_tri_ascend950.py")
+            git("add", ".")
+            git("commit", "-qm", "platform-specific torch operator tests")
+            self.assertEqual(select("affected", "--platform", "arch22"), "")
+            self.assertEqual(select("affected", "--platform", "arch35").splitlines(), ["causal_conv1d"])
+
             add_file("tests/atk/smoke/executor.py")
             git("add", ".")
             git("commit", "-qm", "shared ATK test harness")

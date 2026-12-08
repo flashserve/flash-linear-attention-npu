@@ -45,6 +45,19 @@ class ModelSmokeTest(unittest.TestCase):
         new["cases"].append({"id": "new-shape", "B": 1, "T": 64, "H": 4})
         self.assertEqual(models.daily_plan(new, date.today())["cases"][:-1], old_rows)
 
+    def test_standalone_solve_tri_host_and_test_do_not_select_models(self):
+        solve = "fla/ops/ascendc/gdn/chunk_gdn_fwd/solve_tri/"
+        test = "torch_custom/fla_npu/test/test_npu_solve_tri_ascend950.py"
+        host = [solve + "op_host/op_api/aclnn_solve_tri.cpp", solve + "op_host/solve_tri_tiling.cpp"]
+        probe = "tests/atk/solve_tri/scripts/check_layout_metadata.py"
+        for platform in ("a2", "a5"):
+            self.assertEqual(self.select(test, probe, *host, platform=platform), [])
+        shared = solve + "op_kernel/solve_tri_fp32.h"
+        self.assertEqual(len(self.select(test, shared)), 3)  # A2 fused prefill includes this header.
+        self.assertEqual(self.select(test, shared, platform="a5"), [])
+        decode = "torch_custom/fla_npu/csrc/src/stable_recurrent_gated_delta_rule.cpp"
+        self.assertEqual(len(self.select(test, decode, platform="a5")), 2)
+
     def test_cpu_hit_recomputes_for_changed_forward_intermediate(self):
         import torch
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CI_CPU_REFERENCE_BASE="", CI_CPU_REFERENCE_DIR=tmp):

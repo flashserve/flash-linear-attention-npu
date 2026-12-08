@@ -12,7 +12,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parents[2] / "ci"))
-from smoke_changes import changed_paths, cmake_contents, device_source_roots, python_dependencies, repo_git
+from smoke_changes import (changed_paths, cmake_contents, device_source_roots, python_dependencies,
+                           repo_git, torch_test_target)
 from smoke_digest import digest, source_digest
 
 REFERENCE_SHA = "72d372032214b8866cd6073431b0d478e7744ba5"
@@ -99,6 +100,10 @@ def selection_kind(op, platform, roots, paths, adapters=None):
                     return "all"
                 continue
             if (owner == op and tail == "suite.json") or (owner in local and tail.endswith(".py")):
+                return "all"
+        elif (target := torch_test_target(path)) is not None:
+            test_op, test_platform = target
+            if test_op in {op, *entry.get("stable_adapters", ())} and test_platform in (None, platform.lower()):
                 return "all"
         elif path.startswith("torch_custom/fla_npu/csrc/src/stable_") and path.endswith(".cpp"):
             if adapters is None:

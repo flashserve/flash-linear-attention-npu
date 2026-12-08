@@ -1,9 +1,54 @@
 """Shared Git change, device dependency and CPU reference source discovery for CI smoke tests."""
 import ast
+from functools import lru_cache
 import os
 from pathlib import Path
 import re
 import subprocess
+
+
+TORCH_TEST_DIR = "torch_custom/fla_npu/test/"
+# Legacy entry names that differ from their registered operator.
+TORCH_TEST_ALIASES = {
+    "fwd_h": "chunk_gated_delta_rule_fwd_h", "fwd_o": "chunk_fwd_o", "fwd_o_generalization": "chunk_fwd_o",
+    "bwd_dhu": "chunk_gated_delta_rule_bwd_dhu", "bwd_dhu_gva": "chunk_gated_delta_rule_bwd_dhu",
+    "chunk_kda": "chunk_kda_fwd", "chunk_kda_staging": "chunk_kda_fwd",
+    "chunk_kda_bwd_intra_wrapper": "chunk_kda_bwd_intra",
+    "solve_tri_tnd": "solve_tri", "solve_tri_triton_bsnd": "solve_tri",
+}
+TEST_PLATFORMS = {"ascend910b": "a2", "arch22": "a2", "a2": "a2", "ascend950": "a5",
+                  "arch35": "a5", "a5": "a5", "ascend910_93": "a3", "a3": "a3"}
+TORCH_TEST_DRIVERS = {"run_gdn_fwd_h.sh": "fwd_h", "run_gdn_fwd_o.sh": "fwd_o",
+                      "run_bwd_dhu_gva_cases.sh": "bwd_dhu_gva"}
+
+
+@lru_cache(maxsize=1)
+def operator_names():
+    sources = Path(__file__).resolve().parents[1] / "fla/ops/ascendc"
+    return {p.parent.name for p in sources.rglob("op_host") if p.is_dir()}
+
+
+def torch_test_target(path):
+    """Return (operator, required platform or None) for a standalone operator test."""
+    if not path.startswith(TORCH_TEST_DIR):
+        return None
+    filename = path[len(TORCH_TEST_DIR):]
+    if filename in TORCH_TEST_DRIVERS:
+        return TORCH_TEST_ALIASES[TORCH_TEST_DRIVERS[filename]], None
+    match = re.fullmatch(r"test_(npu_)?([a-z0-9_]+)\.py", filename)
+    if not match:
+        return None
+    name = match[2]
+    platform = None
+    for token, target in TEST_PLATFORMS.items():
+        marker = re.search(rf"(?:^|_){token}(?=_|$)", name)
+        if marker:
+            platform = target
+            name = (name[:marker.start()] + name[marker.end():]).strip("_")
+            break
+    if match[1] or name in TORCH_TEST_ALIASES or name in operator_names():
+        return TORCH_TEST_ALIASES.get(name, name), platform
+    return None
 
 
 def repo_git(repo, *args):
