@@ -2722,47 +2722,58 @@ template <uint16_t unroll_id, uint16_t iter_id, bool varlen, bool tail>
 			AscendC::Duplicate<T>(v_t[valid_rows*value_dim], (T)0, (chunk_half_rows-valid_rows)*value_dim);
 		}
 
-		__VEC_SCOPE__{
-			MaskReg preg_all = CreateMask<uint8_t, MaskPattern::ALL>();
-        for (uint16_t i = 0; i < (uint16_t)(chunk_half_rows / row_pair); i++) {
-            RegTensor<T> vreg_v1, vreg_v2, vreg_kplus_score1, vreg_kplus_score2, vreg_v_corr1, vreg_v_corr2;
-            // v_corr=(v−kds)·beta:beta_eff 保持 FP32,sub/mul 全程 FP32,仅写回时转 BF16。
-				RegTensor<float> vreg_v1l, vreg_v1h, vreg_v2l, vreg_v2h;
-				RegTensor<float> vreg_s1l, vreg_s1h, vreg_s2l, vreg_s2h;
-				RegTensor<float> vreg_beta1f, vreg_beta2f;
-				DataCopy(vreg_kplus_score1, (__ubuf__ T *)kplus_score_ub + i*(row_pair*value_dim));
-				DataCopy(vreg_kplus_score2, (__ubuf__ T *)kplus_score_ub + i*(row_pair*value_dim) + value_dim);
-				DataCopy(vreg_v1, (__ubuf__ T *)v_ub[vid] + i*(row_pair*value_dim));
-				DataCopy(vreg_v2, (__ubuf__ T *)v_ub[vid] + i*(row_pair*value_dim) + value_dim);
-				DataCopy<float, LoadDist::DIST_BRC_B32>(vreg_beta1f, (__ubuf__ float *)beta_ub + i*row_pair + iter_id*chunk_size + subid*chunk_half_rows);
-				DataCopy<float, LoadDist::DIST_BRC_B32>(vreg_beta2f, (__ubuf__ float *)beta_ub + i*row_pair + 1 + iter_id*chunk_size + subid*chunk_half_rows);
-				Cast<float, T, bf2fZero>(vreg_v1l, vreg_v1, preg_all);
-            Cast<float, T, bf2fOne>(vreg_v1h, vreg_v1, preg_all);
-				Cast<float, T, bf2fZero>(vreg_s1l, vreg_kplus_score1, preg_all);
-				Cast<float, T, bf2fOne >(vreg_s1h, vreg_kplus_score1, preg_all);
-				Sub(vreg_v1l, vreg_v1l, vreg_s1l, preg_all);
-				Sub(vreg_v1h, vreg_v1h, vreg_s1h, preg_all);
-				Mul(vreg_v1l, vreg_v1l, vreg_beta1f, preg_all);
-				Mul(vreg_v1h, vreg_v1h, vreg_beta1f, preg_all);
-				Cast<T, float, f2bfZero>((RegTensor<T> &)vreg_v1l, vreg_v1l, preg_all);
-            Cast<T, float, f2bfOne>((RegTensor<T> &)vreg_v1h, vreg_v1h, preg_all);
-				Or((RegTensor<uint16_t> &)vreg_v_corr1, (RegTensor<uint16_t> &)vreg_v1l, (RegTensor<uint16_t> &)vreg_v1h, preg_all);
-				Cast<float, T, bf2fZero>(vreg_v2l, vreg_v2, preg_all);
-            Cast<float, T, bf2fOne>(vreg_v2h, vreg_v2, preg_all);
-				Cast<float, T, bf2fZero>(vreg_s2l, vreg_kplus_score2, preg_all);
-				Cast<float, T, bf2fOne >(vreg_s2h, vreg_kplus_score2, preg_all);
-				Sub(vreg_v2l, vreg_v2l, vreg_s2l, preg_all);
-				Sub(vreg_v2h, vreg_v2h, vreg_s2h, preg_all);
-				Mul(vreg_v2l, vreg_v2l, vreg_beta2f, preg_all);
-				Mul(vreg_v2h, vreg_v2h, vreg_beta2f, preg_all);
-				Cast<T, float, f2bfZero>((RegTensor<T> &)vreg_v2l, vreg_v2l, preg_all);
-            Cast<T, float, f2bfOne>((RegTensor<T> &)vreg_v2h, vreg_v2h, preg_all);
-				Or((RegTensor<uint16_t> &)vreg_v_corr2, (RegTensor<uint16_t> &)vreg_v2l, (RegTensor<uint16_t> &)vreg_v2h, preg_all);
-				DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>((__ubuf__ T *)v_corr_ub + i*(row_pair*block_elems_16b), (RegTensor<T> &)vreg_v_corr1, 17, preg_all);
-				DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>((__ubuf__ T *)v_corr_ub + i*(row_pair*block_elems_16b) + block_elems_16b, (RegTensor<T> &)vreg_v_corr2, 17, preg_all);
-			}
-		}
-		AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(vid + 2);
+        __VEC_SCOPE__
+        {
+            MaskReg preg_all = CreateMask<uint8_t, MaskPattern::ALL>();
+            for (uint16_t i = 0; i < (uint16_t)(chunk_half_rows / row_pair); i++) {
+                RegTensor<T> vreg_v1, vreg_v2, vreg_kplus_score1, vreg_kplus_score2, vreg_v_corr1, vreg_v_corr2;
+                // v_corr=(v−kds)·beta:beta_eff 保持 FP32,sub/mul 全程 FP32,仅写回时转 BF16。
+                RegTensor<float> vreg_v1l, vreg_v1h, vreg_v2l, vreg_v2h;
+                RegTensor<float> vreg_s1l, vreg_s1h, vreg_s2l, vreg_s2h;
+                RegTensor<float> vreg_beta1f, vreg_beta2f;
+                DataCopy(vreg_kplus_score1, (__ubuf__ T *)kplus_score_ub + i * (row_pair * value_dim));
+                DataCopy(vreg_kplus_score2, (__ubuf__ T *)kplus_score_ub + i * (row_pair * value_dim) + value_dim);
+                DataCopy(vreg_v1, (__ubuf__ T *)v_ub[vid] + i * (row_pair * value_dim));
+                DataCopy(vreg_v2, (__ubuf__ T *)v_ub[vid] + i * (row_pair * value_dim) + value_dim);
+                DataCopy<float, LoadDist::DIST_BRC_B32>(vreg_beta1f, (__ubuf__ float *)beta_ub + i * row_pair +
+                                                                         iter_id * chunk_size +
+                                                                         subid * chunk_half_rows);
+                DataCopy<float, LoadDist::DIST_BRC_B32>(vreg_beta2f, (__ubuf__ float *)beta_ub + i * row_pair + 1 +
+                                                                         iter_id * chunk_size +
+                                                                         subid * chunk_half_rows);
+                Cast<float, T, bf2fZero>(vreg_v1l, vreg_v1, preg_all);
+                Cast<float, T, bf2fOne>(vreg_v1h, vreg_v1, preg_all);
+                Cast<float, T, bf2fZero>(vreg_s1l, vreg_kplus_score1, preg_all);
+                Cast<float, T, bf2fOne>(vreg_s1h, vreg_kplus_score1, preg_all);
+                Sub(vreg_v1l, vreg_v1l, vreg_s1l, preg_all);
+                Sub(vreg_v1h, vreg_v1h, vreg_s1h, preg_all);
+                Mul(vreg_v1l, vreg_v1l, vreg_beta1f, preg_all);
+                Mul(vreg_v1h, vreg_v1h, vreg_beta1f, preg_all);
+                Cast<T, float, f2bfZero>((RegTensor<T> &)vreg_v1l, vreg_v1l, preg_all);
+                Cast<T, float, f2bfOne>((RegTensor<T> &)vreg_v1h, vreg_v1h, preg_all);
+                Or((RegTensor<uint16_t> &)vreg_v_corr1, (RegTensor<uint16_t> &)vreg_v1l,
+                   (RegTensor<uint16_t> &)vreg_v1h, preg_all);
+                Cast<float, T, bf2fZero>(vreg_v2l, vreg_v2, preg_all);
+                Cast<float, T, bf2fOne>(vreg_v2h, vreg_v2, preg_all);
+                Cast<float, T, bf2fZero>(vreg_s2l, vreg_kplus_score2, preg_all);
+                Cast<float, T, bf2fOne>(vreg_s2h, vreg_kplus_score2, preg_all);
+                Sub(vreg_v2l, vreg_v2l, vreg_s2l, preg_all);
+                Sub(vreg_v2h, vreg_v2h, vreg_s2h, preg_all);
+                Mul(vreg_v2l, vreg_v2l, vreg_beta2f, preg_all);
+                Mul(vreg_v2h, vreg_v2h, vreg_beta2f, preg_all);
+                Cast<T, float, f2bfZero>((RegTensor<T> &)vreg_v2l, vreg_v2l, preg_all);
+                Cast<T, float, f2bfOne>((RegTensor<T> &)vreg_v2h, vreg_v2h, preg_all);
+                Or((RegTensor<uint16_t> &)vreg_v_corr2, (RegTensor<uint16_t> &)vreg_v2l,
+                   (RegTensor<uint16_t> &)vreg_v2h, preg_all);
+                DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>((__ubuf__ T *)v_corr_ub +
+                                                                         i * (row_pair * block_elems_16b),
+                                                                     (RegTensor<T> &)vreg_v_corr1, 17, preg_all);
+                DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(
+                    (__ubuf__ T *)v_corr_ub + i * (row_pair * block_elems_16b) + block_elems_16b,
+                    (RegTensor<T> &)vreg_v_corr2, 17, preg_all);
+            }
+        }
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(vid + 2);
 
 	}
 
