@@ -80,7 +80,7 @@ outputs = chunk_kda_fwd(
 - q/k/v 为 BF16，`K=V=128`；g/beta 各自可为 BF16 或 FP32，任一为 FP32 时 host 将两者
   统一上转 FP32；`A_log`、`dt_bias` 和 state 为 FP32。
 - `T>0`，kernel 处理非 128 对齐尾块；支持 dense batch、varlen，以及 `HV` 为 `H` 正整数倍的 GVA。
-  varlen 支持 BSND（`B=1`）、BNSD（`B=1`）、TND、NTD；不设置 1024 条逻辑序列上限，允许空序列。
+  varlen 支持 BSND（`B=1`）、BNSD（`B=1`）、TND、NTD，允许空序列。
 - 支持可选 `initial_state` 和 `output_final_state`；`state_v_first=true` 由 host 转置适配。
 - 必须 `safe_gate=true`、`use_gate_in_kernel=true` 并提供 `A_log`；`dt_bias=None` 等价于零偏置。
   gate 语义为 `lower_bound * sigmoid(exp(A_log) * (g + dt_bias))`。
