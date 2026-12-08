@@ -105,7 +105,6 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
     }
 
     uint64_t nSeq = 0;
-    uint64_t cuData[KDA_FD32_MAX_VARLEN_SEQ + 1] = {};
     if (isVarlen) {
         nSeq = static_cast<uint64_t>(cuTensor->GetStorageShape().GetDim(0)) - 1;
         const int64_t *cu = cuTensor->GetData<int64_t>();
@@ -124,7 +123,6 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
                     "decreasing at index " + std::to_string(i), "must be nondecreasing");
                 return ge::GRAPH_FAILED;
             }
-            cuData[i] = static_cast<uint64_t>(cu[i]);
         }
     }
     const uint64_t stateHeads = isVarlen ? nSeq * hvNum : hvNum;
@@ -195,7 +193,6 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
     const uint64_t gateFlags = (context->GetInputDesc(INPUT_G_IDX)->GetDataType() == ge::DT_FLOAT ? 1 : 0) |
                                (context->GetInputDesc(INPUT_BETA_IDX)->GetDataType() == ge::DT_FLOAT ? 2 : 0);
     tiling.set_gateFlags(gateFlags);
-    tiling.set_cuData(cuData);
     if (isVarlen) {
         tiling.set_nChunks(0);
     }
