@@ -155,42 +155,49 @@ template <typename T, bool IsVarlen, bool HasTail>
 		}
 	}
 
-template <typename T, bool IsVarlen, bool HasTail>
-	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::LoadStateNdScatter(__ubuf__ void *s_ub, __ubuf__ void *stage_f32)
-	{
-		__VEC_SCOPE__{
-			MaskReg preg_f32 = CreateMask<uint8_t, MaskPattern::ALL>();
-			MaskReg preg_bf16 = CreateMask<uint16_t, MaskPattern::ALL>();
-        for (uint16_t r = 0; r < (uint16_t)state_k_half; r++) {
-				RegTensor<float> vreg_f0, vreg_f1;
-				RegTensor<T> vreg_b;
-				DataCopy<float, LoadDist::DIST_DINTLV_B32>(vreg_f0, vreg_f1, (__ubuf__ float *)stage_f32 + r*value_dim);
-				Cast<T, float, f2bfZero>((RegTensor<T> &)vreg_f0, vreg_f0, preg_f32);
-            Cast<T, float, f2bfOne>((RegTensor<T> &)vreg_f1, vreg_f1, preg_f32);
-				Or((RegTensor<uint16_t> &)vreg_b, (RegTensor<uint16_t> &)vreg_f0, (RegTensor<uint16_t> &)vreg_f1, preg_bf16);
-				DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(
-					(__ubuf__ T *)s_ub + r * fractal_len, vreg_b, fv_block_bytes / block_bytes, preg_bf16);
-			}
-		}
-	}
+    template <typename T, bool IsVarlen, bool HasTail>
+    __aicore__ inline void Kernel<T, IsVarlen, HasTail>::LoadStateNdScatter(__ubuf__ void *s_ub,
+                                                                            __ubuf__ void *stage_f32)
+    {
+        __VEC_SCOPE__
+        {
+            MaskReg preg_f32 = CreateMask<uint8_t, MaskPattern::ALL>();
+            MaskReg preg_bf16 = CreateMask<uint16_t, MaskPattern::ALL>();
+            for (uint16_t r = 0; r < (uint16_t)state_k_half; r++) {
+                RegTensor<float> vreg_f0, vreg_f1;
+                RegTensor<T> vreg_b;
+                DataCopy<float, LoadDist::DIST_DINTLV_B32>(vreg_f0, vreg_f1,
+                                                           (__ubuf__ float *)stage_f32 + r * value_dim);
+                Cast<T, float, f2bfZero>((RegTensor<T> &)vreg_f0, vreg_f0, preg_f32);
+                Cast<T, float, f2bfOne>((RegTensor<T> &)vreg_f1, vreg_f1, preg_f32);
+                Or((RegTensor<uint16_t> &)vreg_b, (RegTensor<uint16_t> &)vreg_f0, (RegTensor<uint16_t> &)vreg_f1,
+                   preg_bf16);
+                DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>((__ubuf__ T *)s_ub + r * fractal_len, vreg_b,
+                                                                     fv_block_bytes / block_bytes, preg_bf16);
+            }
+        }
+    }
 
-template <typename T, bool IsVarlen, bool HasTail>
-	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::StoreStateGatherCast(__ubuf__ void *stage_f32, __ubuf__ void *s_ub)
-	{
-		__VEC_SCOPE__{
-			MaskReg preg_f32 = CreateMask<uint8_t, MaskPattern::ALL>();
-			MaskReg preg_bf16 = CreateMask<uint16_t, MaskPattern::ALL>();
-        for (uint16_t r = 0; r < (uint16_t)state_k_half; r++) {
-				RegTensor<T> vreg_b;
-				RegTensor<float> vreg_f0, vreg_f1;
-				DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(
-					vreg_b, (__ubuf__ T *)s_ub + r * fractal_len, fv_block_bytes / block_bytes, preg_bf16);
-				Cast<float, T, bf2fZero>(vreg_f0, vreg_b, preg_f32);
-            Cast<float, T, bf2fOne>(vreg_f1, vreg_b, preg_f32);
-				DataCopy<float, StoreDist::DIST_INTLV_B32>((__ubuf__ float *)stage_f32 + r*value_dim, vreg_f0, vreg_f1, preg_f32);
-			}
-		}
-	}
+    template <typename T, bool IsVarlen, bool HasTail>
+    __aicore__ inline void Kernel<T, IsVarlen, HasTail>::StoreStateGatherCast(__ubuf__ void *stage_f32,
+                                                                              __ubuf__ void *s_ub)
+    {
+        __VEC_SCOPE__
+        {
+            MaskReg preg_f32 = CreateMask<uint8_t, MaskPattern::ALL>();
+            MaskReg preg_bf16 = CreateMask<uint16_t, MaskPattern::ALL>();
+            for (uint16_t r = 0; r < (uint16_t)state_k_half; r++) {
+                RegTensor<T> vreg_b;
+                RegTensor<float> vreg_f0, vreg_f1;
+                DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(vreg_b, (__ubuf__ T *)s_ub + r * fractal_len,
+                                                                     fv_block_bytes / block_bytes, preg_bf16);
+                Cast<float, T, bf2fZero>(vreg_f0, vreg_b, preg_f32);
+                Cast<float, T, bf2fOne>(vreg_f1, vreg_b, preg_f32);
+                DataCopy<float, StoreDist::DIST_INTLV_B32>((__ubuf__ float *)stage_f32 + r * value_dim, vreg_f0,
+                                                           vreg_f1, preg_f32);
+            }
+        }
+    }
 
 template <typename T, bool IsVarlen, bool HasTail>
 	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::LoadInitState(__ubuf__ void *s_ub)
