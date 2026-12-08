@@ -31,8 +31,8 @@ enum FlaDirectStageStatus {
     FLA_DIRECT_STAGE_UNSUPPORTED = 2
 };
 
-// One shared object per dtype specialization exports this same symbol. Its
-// filename identifies the stage and the specialization; no process-global
+// One shared object per stage/key/template/dtype specialization exports this
+// same symbol. Its filename identifies the complete specialization; no global
 // device, stream or argument pointers are retained by the library.
 int FlaDirectLaunchStage(const FlaDirectStage* stage);
 

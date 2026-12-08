@@ -109,6 +109,28 @@ public:
     ~BlockEpilogue()
     {}
 
+    // Suppress unused future exponents without clamping valid positive gates.
+    CATLASS_DEVICE
+    void MaskBeforeExp(uint32_t rows, uint32_t columns, uint32_t start)
+    {
+        const uint32_t first = start & ~7U;
+        const uint32_t last = CeilDiv(start + rows, 8) * 8;
+        AscendC::Mul(gbrcUpUbTensor[first], gbrcUpUbTensor[first],
+                    maskUbTensor[(start - first) * 64], last - first, rows,
+                    {1, 1, 1, static_cast<uint8_t>(columns / 8),
+                     static_cast<uint8_t>(columns / 8), 8});
+        uint32_t remaining = columns - last;
+        uint32_t offset = last;
+        while (remaining > 0) {
+            const uint32_t width = remaining > 64 ? 64 : remaining;
+            AscendC::Muls(gbrcUpUbTensor[offset], gbrcUpUbTensor[offset], 0.0f, width, rows,
+                         {1, 1, static_cast<uint8_t>(columns / 8),
+                          static_cast<uint8_t>(columns / 8)});
+            remaining -= width;
+            offset += width;
+        }
+    }
+
     CATLASS_DEVICE
     void operator()(
         AscendC::GlobalTensor<AElementOutput> maskOutput,
@@ -212,7 +234,7 @@ public:
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Sub(gbrcUpUbTensor, gbrcLeftcastUbTensor[gbrcEffStart*alignedNActual], gbrcUpUbTensor, mActualThisSubBlock * alignedNActual);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Mins(gbrcUpUbTensor, gbrcUpUbTensor, (float)0.0, mActualThisSubBlock * alignedNActual);
+            MaskBeforeExp(mActualThisSubBlock, alignedNActual, gbrcStart);
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Exp(gbrcUpUbTensor, gbrcUpUbTensor, mActualThisSubBlock * alignedNActual);
             AscendC::PipeBarrier<PIPE_V>();
@@ -360,7 +382,7 @@ public:
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Sub(gbrcUpUbTensor, gbrcLeftcastUbTensor[gbrcEffStart*alignedNActual], gbrcUpUbTensor, mActualThisStage * alignedNActual);
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Mins(gbrcUpUbTensor, gbrcUpUbTensor, (float)0.0, mActualThisStage * alignedNActual);
+                MaskBeforeExp(mActualThisStage, alignedNActual, gbrcStart);
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Exp(gbrcUpUbTensor, gbrcUpUbTensor, mActualThisStage * alignedNActual);
                 AscendC::PipeBarrier<PIPE_V>();

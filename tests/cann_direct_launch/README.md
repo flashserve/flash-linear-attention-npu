@@ -1,6 +1,6 @@
-# KDA direct launcher 开发冒烟
+# KDA / GDN direct launcher 开发诊断
 
-本目录只验证独立 KDA forward 原型能够启动，并检查三个输出全部有限。
+本目录验证独立 KDA/GDN forward/backward stage 的最小启动，并记录完整输出的原始误差。
 不运行公开 `fla_npu.ops.ascendc`，不建立精度、性能、显存峰值或确定性验收结论。
 正式验收仍须使用已有 ATK 资产和公开入口，不替换其输入值域或精度标准。
 
@@ -53,3 +53,53 @@ Host fixture 加载并运行原 production tiler，不手写 workspace offsets�
 绕过了 L2 校验，且需要按原 tiler 预期保留 double scale 的八字节 payload；它不能用于
 生产参数整理。输出为完整序列的原 workspace 规划；小 case 的分配字节数不能证明
 目标模型的 200M 峰值要求。
+
+## GDN forward 与 backward
+
+两个 `*_tiling_smoke.cpp` 从同一次源码构建的 `libcust_opmaster_rt2.0.so` 加载原 tiler。
+`liboptiling.so` 的兼容 stub 不提供此 registry。先按上文的 g++ 链接参数编译 fixture，
+GDN forward 的 fixture 另加 `-I.`；为每组 tiling 单独创建输出目录。
+
+```bash
+mkdir -p "$BUILD_DIR/gdn-fwd-tiling" "$BUILD_DIR/gdn-bwd-tiling"
+"$BUILD_DIR/gdn_tiling_smoke" "$TILING_LIBRARY" "$SOC_INSTANCE" \
+  "$BUILD_DIR/gdn-fwd-tiling/tiling.bin" "$BUILD_DIR/gdn-fwd-tiling/metadata.json"
+python tests/cann_direct_launch/gdn_smoke.py --device 0 \
+  --library "$BUILD_DIR/libgdn_fwd_arch35.so" \
+  --tiling "$BUILD_DIR/gdn-fwd-tiling/tiling.bin" \
+  --metadata "$BUILD_DIR/gdn-fwd-tiling/metadata.json" --report "$BUILD_DIR/gdn-fwd.json"
+"$BUILD_DIR/gdn_bwd_tiling_smoke" "$TILING_LIBRARY" "$SOC_INSTANCE" \
+  "$BUILD_DIR/gdn-bwd-tiling"
+python tests/cann_direct_launch/gdn_bwd_smoke.py --device 0 \
+  --libraries "$BUILD_DIR" --tiling "$BUILD_DIR/gdn-bwd-tiling" \
+  --forward-data "$BUILD_DIR/gdn-fwd.pt" --report "$BUILD_DIR/gdn-bwd.json"
+```
+
+`TILING_LIBRARY` 必须指向当前源码正常构建的 tiling registry 库。库名分别为
+`libgdn_bwd_intra.so`、`libfwd_h.so`、`libbwd_dhu.so`、
+`libgdn_bwd_finalize_arch35.so`。Intra/Dhu 使用默认参数，FwdH 和 Finalize 均以
+`--param USE_EXP2=0` 编译，与 fixture 的自然指数约定一致。四段在同一 current stream
+依次提交，workspace 分配为各 stage 需求的最大值，tiling 和库保留到流完成。
+
+固定 B=HK=HV=1、T=64、K=V=128、BNSD；forward 的 QKV/beta 为 BF16，g 为 FP32。
+seed=20260810；QKV 为 [-0.05,0.05)，g/beta 为 [-1,1)。forward 复用原 FP64
+递推标杆；backward 使用相同输入和 seed=20260811 的 BF16 dO，对 FP64 递推自动求导。
+所有已请求输出完整比较，保存 `.json` 原始误差及 `.pt` 输入/输出/中间量。
+当前只在非有限值或未写入输出时失败，没有自定义精度 PASS 阈值。
+
+## KDA backward
+
+```bash
+mkdir -p "$BUILD_DIR/kda-bwd-tiling"
+"$BUILD_DIR/kda_bwd_tiling_smoke" "$TILING_LIBRARY" "$SOC_INSTANCE" \
+  "$BUILD_DIR/kda-bwd-tiling"
+python tests/cann_direct_launch/kda_bwd_smoke.py --device 0 \
+  --library "$BUILD_DIR/libkda_bwd.so" --tiling "$BUILD_DIR/kda-bwd-tiling" \
+  --report "$BUILD_DIR/kda-bwd.json"
+```
+
+此 fixture 为 dense/saved-cache、B=HK=HV=1、T=64，key=1，FP32 beta/raw_g，
+safe gate、lower_bound=-0.1。复用既有 `bwd_reference.py` 构造一致的 CPU caches，
+并用独立 FP64 递推自动求导产生七项梯度；不调用 NPU forward。
+固定 seed=20260812，输入生成与值域完整沿用该开发标杆；这不是正式 ATK profile。
+当前未覆盖 GVA、varlen、重算、初态、norm 或 dtype 全组合。

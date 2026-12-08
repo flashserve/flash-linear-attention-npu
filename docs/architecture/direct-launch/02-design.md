@@ -1,6 +1,6 @@
 # KDA / GDN 大融合直调：修改方案与详细设计
 
-> 实施状态：设计提案。`launch_backend`、四项完整 C SDK 与 Stable direct bridge 尚未实现；目前仅有独立 KDA forward launcher 原型。不能据此认定 #675—#678 已解决或已通过验收。
+> 实施状态：完整 SDK 为设计提案。现有代码可构建四算子所需的独立 stage launcher，并已在 A5 做最小设备诊断；`launch_backend`、完整 C SDK、Stable direct bridge、有界 workspace 和完整 GVA 尚未实现。不能据此认定 #675—#678 已解决或已通过验收。
 
 接口先读 [01-interface.md](01-interface.md)，底层声明见 [api-proposal.h](api-proposal.h)。本文件只展开实现和验收，不重新定义公开参数。方案设计规则版本参考仓库 V2；现有数学子 kernel 的片上布局与事件协议优先复用，新增路径单独说明。
 
@@ -513,6 +513,19 @@ GVA、checkpoint 与分核是数学/实现变化，不能捆绑在“仅调用�
 当前设计的主要待实测风险是：有界重算的额外计算、R 大时 group owner 的并行度、A2/A3 GDN 全部子 kernel 的 R=5…16 行为、现有 norm/gate 路径的 UB 连续空间，以及默认 wheel 的 direct 构建适配。没有这些设备数据时，不给出加速百分比、最终窗口参数或“200M 已通过”的结论。
 
 ## 8. 源码证据索引
+
+### 开发期 GDN O 阶段精度定位（2026-12-08）
+
+固定 seed=20260810，B=HK=HV=1、T=64、K=V=128、BF16 QKV/beta、FP32 g。
+输入范围沿用现有 GDN 标杆：QKV 为 [-0.05, 0.05)，g/beta 为 [-1, 1)。
+独立 direct 诊断的 W/U/v_new 与 FP64 分块计算接近，O relative L2 为 0.91419；
+把 CPU O 的指数改为 `exp(min(g_i-g_j, 0))` 后，与设备的 relative L2 降至 0.00338。
+这证明已有 O epilogue 把合法的正 gate 差值截断，改变了递推数学语义。
+
+修复保持完整 gate 差值，只在指数计算前将因果掩码外的差值置零，指数后再清零。
+这样保留有效位置的 `exp(g_i-g_j)`，同时避免未来位置无用的指数溢出。
+按同一 seed、原输入及 FP64 标杆重跑，逐一保存 O/g_cumsum/A 和 W/U/h/v_new；
+不得通过调整输入符号或阈值规避该问题。独立 stage 诊断不能替代公开 Python 全量 ATK。
 
 - [现有 KDA direct 样例：scratch 规划和同步](https://github.com/flashserve/flash-linear-attention-npu/blob/da487f99bcdcc73a65ffb61773eb45d41d2a91c2/examples/fast_kernel_launch_example/csrc/chunk_kda_fwd/chunk_kda_fwd_direct.cpp#L403)
 - [KDA 正向主线设计与多阶段路由](https://github.com/flashserve/flash-linear-attention-npu/blob/da487f99bcdcc73a65ffb61773eb45d41d2a91c2/fla/ops/ascendc/kda/chunk_kda_fwd/docs/design.md)

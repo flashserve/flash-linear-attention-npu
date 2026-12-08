@@ -16,12 +16,20 @@ def check_tiling_abi(stage: str, directory: Path) -> None:
         return
     header_path = Path("fla/ops/ascendc") / entry.tiling_header
     header = (ROOT / header_path).read_text(encoding="utf-8")
-    wire = plain_tiling(header)
     name = re.search(r"BEGIN_TILING_DATA_DEF\((\w+)\)", header).group(1)
-    wire = wire.replace(name, "FlaWireRecord")
+    if entry.wire_header:
+        wire = (f'#include "fla/ops/ascendc/{entry.wire_header}"\n'
+                f'using FlaWireRecord = {entry.wire_type};\n')
+    else:
+        wire = plain_tiling(header).replace(name, "FlaWireRecord")
     fields = re.findall(r"TILING_DATA_FIELD_DEF\((\w+),\s*(\w+)\)", header)
     assignments = []
     comparisons = []
+    arrays = re.findall(r"TILING_DATA_FIELD_DEF_ARR\((\w+),\s*(\d+),\s*(\w+)\)", header)
+    if "TILING_DATA_FIELD_DEF_STRUCT" in header:
+        raise ValueError("Nested tiling requires an explicit field ABI checker")
+    if header.count("TILING_DATA_FIELD_DEF_ARR(") != len(arrays):
+        raise ValueError("Array tiling requires a literal length for the field ABI checker")
     for index, (dtype, field) in enumerate(fields, 1):
         value = (f"bool({index} % 2)" if dtype == "bool" else
                  f"{index}.25f" if dtype == "float" else
@@ -30,6 +38,16 @@ def check_tiling_abi(stage: str, directory: Path) -> None:
         comparisons.append(f'''if (record.{field} != host.get_{field}()) {{
             std::fprintf(stderr, "Tiling ABI mismatch: {field}\\n"); return 2;
         }}''')
+    if entry.wire_header:
+        for dtype, length, field in arrays:
+            assignments.append(f'''{dtype} {field}[{length}];
+                for (int i = 0; i < {length}; ++i) {field}[i] = 0x10203LL * (i + 1);
+                host.set_{field}({field});''')
+            comparisons.append(f'''for (int i = 0; i < {length}; ++i) {{
+                if (record.{field}[i] != host.get_{field}()[i]) {{
+                    std::fprintf(stderr, "Tiling ABI mismatch: {field}[%d]\\n", i); return 2;
+                }}
+            }}''')
     source = directory / (stage + "_tiling_abi.cpp")
     executable = directory / (stage + "_tiling_abi")
     source.write_text(f'''#include <cstdint>

@@ -24,7 +24,8 @@
 #include "kernel_utils/vector/regbase.hpp"
 #endif
 
-// RegBase VF 函数：Mins(0) → Exp → Mul(maskUbTensor) + 置零，全融合
+// Mask before Exp to suppress unused future exponents, then mask the result.
+// Positive gate differences in the causal region must remain unchanged.
 // 按对角线所在 64 列 tile 分两个循环处理：
 //   absRow < 64:  列 [0,64) 乘 maskUbTensor[absRow]，列 [64,128) 置零
 //   absRow >= 64: 列 [0,64) 保留 Exp，列 [64,128) 乘 maskUbTensor[absRow-64]
@@ -54,7 +55,7 @@ __simd_vf__ inline void QkmaskCausalMaskVf(
     uint32_t gbrcEnd = gbrcStart + mActualThisStage;
 
     // 第一个循环：absRow < 64，对角线在第一个 64 列 tile 内
-    //   列 [0, 64):   Mins(0)→Exp→Mul(maskUbTensor[absRow]) 因果掩码
+    //   列 [0, 64):   Mul(mask)→Exp→Mul(mask) 因果掩码
     //   列 [64, 128): 置零（远未来区域）
     for (uint32_t absRow = gbrcStart; absRow < (gbrcEnd > 64 ? 64 : gbrcEnd); ++absRow) {
         uint32_t row = absRow - gbrcStart;
@@ -63,7 +64,7 @@ __simd_vf__ inline void QkmaskCausalMaskVf(
 
         LoadAlign<float, LoadDist::DIST_NORM>(vregUp, rowAddr);
         LoadAlign<float, LoadDist::DIST_NORM>(vregMask, maskRowAddr);
-        Mins(vregUp, vregUp, 0.0f, maskFull);
+        Mul(vregUp, vregUp, vregMask, maskFull);
         Exp(vregUp, vregUp, maskFull);
         Mul(vregUp, vregUp, vregMask, maskFull);
         StoreAlign(rowAddr, vregUp, maskFull);
@@ -71,8 +72,8 @@ __simd_vf__ inline void QkmaskCausalMaskVf(
         StoreAlign(rowAddr + VL, vregZero, maskFull);
     }
     // 第二个循环：absRow >= 64，对角线在第二个 64 列 tile 内
-    //   列 [0, 64):   Mins(0)→Exp 保留（全部 j < 64 <= absRow，无需 mask）
-    //   列 [64, 128): Mins(0)→Exp→Mul(maskUbTensor[absRow-64]) 因果掩码
+    //   列 [0, 64):   Exp 保留（全部 j < 64 <= absRow，无需 mask）
+    //   列 [64, 128): Mul(mask)→Exp→Mul(mask) 因果掩码
     const uint32_t secondLoopBegin = gbrcStart > VL ? gbrcStart : VL;
     for (uint32_t absRow = secondLoopBegin; absRow < gbrcEnd; ++absRow) {
         uint32_t row = absRow - gbrcStart;
@@ -80,14 +81,13 @@ __simd_vf__ inline void QkmaskCausalMaskVf(
         __ubuf__ float* maskRowAddr = maskBase + (absRow - 64) * VL;
 
         LoadAlign<float, LoadDist::DIST_NORM>(vregUp, rowAddr);
-        Mins(vregUp, vregUp, 0.0f, maskFull);
         Exp(vregUp, vregUp, maskFull);
         StoreAlign(rowAddr, vregUp, maskFull);
 
         LoadAlign<float, LoadDist::DIST_NORM>(vregUp, rowAddr + VL);
-        Mins(vregUp, vregUp, 0.0f, maskFull);
-        Exp(vregUp, vregUp, maskFull);
         LoadAlign<float, LoadDist::DIST_NORM>(vregMask, maskRowAddr);
+        Mul(vregUp, vregUp, vregMask, maskFull);
+        Exp(vregUp, vregUp, maskFull);
         Mul(vregUp, vregUp, vregMask, maskFull);
         StoreAlign(rowAddr + VL, vregUp, maskFull);
     }
@@ -129,7 +129,7 @@ __simd_vf__ inline void QkmaskCausalMaskVfTail(
     MaskReg maskTail2 = UpdateMask<float>(tailWidth2);
 
     // 第一个循环：absRow < 64，对角线在第一个 64 列 tile 内
-    //   列 [0, 64):      Mins(0)→Exp→Mul(mask[absRow])
+    //   列 [0, 64):      Mul(mask)→Exp→Mul(mask)
     //   列 [64, N):       置零（tailWidth 个）
     for (uint32_t absRow = gbrcStart; absRow < (gbrcEnd > 64 ? 64 : gbrcEnd); ++absRow) {
         uint32_t row = absRow - gbrcStart;
@@ -138,15 +138,15 @@ __simd_vf__ inline void QkmaskCausalMaskVfTail(
 
         LoadAlign<float, LoadDist::DIST_NORM>(vregUp, rowAddr);
         LoadAlign<float, LoadDist::DIST_NORM>(vregMask, maskRowAddr);
-        Mins(vregUp, vregUp, 0.0f, maskTail1);
+        Mul(vregUp, vregUp, vregMask, maskTail1);
         Exp(vregUp, vregUp, maskTail1);
         Mul(vregUp, vregUp, vregMask, maskTail1);
         StoreAlign(rowAddr, vregUp, maskTail1);
         StoreAlign(rowAddr + VL, vregZero, maskTail2);
     }
     // 第二个循环：absRow >= 64，对角线在第二个 64 列 tile 内
-    //   列 [0, 64):      Mins(0)→Exp 保留
-    //   列 [64, N):       Mins(0)→Exp→Mul(mask[absRow-64])（tailWidth 个）
+    //   列 [0, 64):      Exp 保留
+    //   列 [64, N):       Mul(mask)→Exp→Mul(mask)（tailWidth 个）
     const uint32_t secondLoopBegin = gbrcStart > VL ? gbrcStart : VL;
     for (uint32_t absRow = secondLoopBegin; absRow < gbrcEnd; ++absRow) {
         uint32_t row = absRow - gbrcStart;
@@ -154,14 +154,13 @@ __simd_vf__ inline void QkmaskCausalMaskVfTail(
         __ubuf__ float* maskRowAddr = maskBase + (absRow - 64) * VL;
 
         LoadAlign<float, LoadDist::DIST_NORM>(vregUp, rowAddr);
-        Mins(vregUp, vregUp, 0.0f, maskTail1);
         Exp(vregUp, vregUp, maskTail1);
         StoreAlign(rowAddr, vregUp, maskTail1);
 
         LoadAlign<float, LoadDist::DIST_NORM>(vregUp, rowAddr + VL);
-        Mins(vregUp, vregUp, 0.0f, maskTail2);
-        Exp(vregUp, vregUp, maskTail2);
         LoadAlign<float, LoadDist::DIST_NORM>(vregMask, maskRowAddr);
+        Mul(vregUp, vregUp, vregMask, maskTail2);
+        Exp(vregUp, vregUp, maskTail2);
         Mul(vregUp, vregUp, vregMask, maskTail2);
         StoreAlign(rowAddr + VL, vregUp, maskTail2);
     }
@@ -364,7 +363,7 @@ public:
             AscendC::Sub(gbrcUpUbTensor, gbrcLeftcastUbTensor[gbrcEffStart*alignedNActual], gbrcUpUbTensor, mActualThisSubBlock * alignedNActual);
             AscendC::PipeBarrier<PIPE_V>();
             gbrcRealEnd = CeilDiv(gbrcStart + mActualThisSubBlock, 8) * 8;
-            // [RegBase] Mins(0) → Exp → Mul(maskUbTensor) + 置零 全融合为单个 VF 函数。
+            // [RegBase] Mask → Exp → Mask + 置零，全融合为单个 VF 函数。
             // 本分支 mActualThisSubBlock<=32 ⇒ chunkSize<=65 ⇒ alignedNActual∈{64,80}，
             // 永远 < 128，直接走 QkmaskCausalMaskVfTail（alignedNActual==64 时 tailWidth2=0，第二段为 no-op）。
             {
@@ -507,7 +506,7 @@ public:
                 AscendC::PipeBarrier<PIPE_V>();
 
                 gbrcRealEnd = CeilDiv(gbrcStart + mActualThisStage, 8) * 8;
-                // [RegBase] Mins(0) → Exp → Mul(maskUbTensor) + 置零 全融合为单个 VF 函数。
+                // [RegBase] Mask → Exp → Mask + 置零，全融合为单个 VF 函数。
                 // 满块 (alignedNActual==128) 走 QkmaskCausalMaskVf，尾块 (>64,<128) 走 QkmaskCausalMaskVfTail。
                 {
                     auto upAddr = reinterpret_cast<uint64_t>(gbrcUpUbTensor.GetPhyAddr());

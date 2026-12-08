@@ -62,6 +62,85 @@ extern "C" __global__ __aicore__ void real(
             "akk", "w", "u", "qg", "kg", "v_new", "h", "qg_scaled", "u_seed",
             "workspace", "tiling"])
 
+    def test_specializations_do_not_accept_another_tiling_key(self):
+        for stage, entry in generator.ENTRIES.items():
+            if entry.parameters:
+                with self.assertRaisesRegex(ValueError, "CANN encoder"):
+                    generator.generate(stage)
+                with self.assertRaisesRegex(ValueError, "uint64"):
+                    generator.generate(stage, key=2**64)
+                continue
+            for key in entry.keys:
+                with self.subTest(stage=stage, key=key):
+                    generated = generator.generate(stage, key=key)
+                    self.assertIn(f"#define TILING_KEY_VAR {key}UL", generated)
+                    self.assertIn(f"stage->tiling_key != {key}ULL", generated)
+            with self.assertRaisesRegex(ValueError, "Unsupported"):
+                generator.generate(stage, key=999999)
+            if len(entry.keys) > 1:
+                with self.assertRaisesRegex(ValueError, "explicit key"):
+                    generator.generate(stage)
+
+    def test_additional_device_argument_orders(self):
+        expected = {
+            "kda_bwd": (
+                "q k v beta gk Aqk Akk w qg kg v_new h d_o raw_g a_log dt_bias "
+                "cu_seqlens chunk_indices dq dk dv db dg dA dbias workspace tiling"),
+            "gdn_fwd_arch35": (
+                "q k v beta a_storage raw_g gk initial_state cu_seqlens chunk_indices "
+                "o final_state g_cumsum_bth A q_hat k_hat q_rstd k_rstd h beta_eff "
+                "workspace tiling"),
+        }
+        expected["gdn_fwd_arch22"] = expected["gdn_fwd_arch35"]
+        expected.update({
+            "gdn_bwd_intra": (
+                "q k v g beta a dO cuSeqlens chunkIndices w u dvLocal workspace tiling"),
+            "fwd_h": (
+                "k w u g gk initial_state cu_seqlens chunk_indices h v_new final_state "
+                "workspace tiling"),
+            "bwd_dhu": (
+                "q k w d_o dv g gk h0 dht cu_seqlens chunk_indices dh dh0 dv2 workspace tiling"),
+            "gdn_bwd_finalize_arch35": (
+                "q k v v_new dO du g beta h dh A q_rstd k_rstd beta_raw "
+                "cu_seqlens chunk_indices dq dk dv dbeta dg workspace tiling"),
+        })
+        expected["gdn_bwd_finalize_arch22"] = expected["gdn_bwd_finalize_arch35"]
+        for stage, arguments in expected.items():
+            with self.subTest(stage=stage):
+                source = ROOT / "fla/ops/ascendc" / generator.ENTRIES[stage].source
+                self.assertEqual(generator.extract_entry(source.read_text(encoding="utf-8"))[2],
+                                 arguments.split())
+
+    def test_template_bindings_are_bounded_integers(self):
+        for stage, entry in generator.ENTRIES.items():
+            if not entry.parameters:
+                continue
+            with self.subTest(stage=stage):
+                generated = generator.generate(stage, key=1234)
+                for parameter, _, default in entry.parameters:
+                    self.assertIn(f"constexpr auto {parameter} = {default};", generated)
+                with self.assertRaisesRegex(ValueError, "Unknown"):
+                    generator.generate(stage, key=1234, parameters={"INJECTED": 1})
+                parameter = entry.parameters[0][0]
+                for invalid in (999999, "10; run()", True):
+                    with self.assertRaises(ValueError):
+                        generator.generate(stage, key=1234, parameters={parameter: invalid})
+        with self.assertRaises(ValueError):
+            generator.parse_parameters(["D_T_Q=10", "D_T_Q=30"])
+
+    def test_unregistered_combinations_and_unused_dtype_flags(self):
+        with self.assertRaisesRegex(ValueError, "registered only"):
+            generator.parameter_values("gdn_bwd_intra", {"STRATEGY_KEY": 1, "G_KEY": 5})
+        self.assertEqual(generator.parameter_values("gdn_bwd_intra", {
+            "STRATEGY_KEY": 1, "G_KEY": 0})["G_KEY"], 0)
+        for key in (True, -1, 2**64, 1.0):
+            with self.assertRaisesRegex(ValueError, "uint64"):
+                generator.select_key("kda_bwd", key)
+        with self.assertRaisesRegex(ValueError, "--beta"):
+            generator.generate("gdn_fwd_arch35", beta="bf16")
+        with self.assertRaisesRegex(ValueError, "--raw-g"):
+            generator.generate("kda_fwd", raw_g="bf16")
+
 
 if __name__ == "__main__":
     unittest.main()

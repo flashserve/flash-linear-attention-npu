@@ -1,6 +1,6 @@
 # KDA / GDN 大融合直调：接口定义
 
-> 实施状态：设计提案。`launch_backend`、四项完整 C SDK 与 Stable direct bridge 尚未实现；目前仅有独立 KDA forward launcher 原型。不能据此认定 #675—#678 已解决或已通过验收。
+> 实施状态：完整 SDK 为设计提案。现有代码可构建四算子所需的独立 stage launcher，并已在 A5 做最小设备诊断；`launch_backend`、完整 C SDK、Stable direct bridge、有界 workspace 和完整 GVA 尚未实现。不能据此认定 #675—#678 已解决或已通过验收。
 
 适用需求：[KDA 正向 #675](https://github.com/flashserve/flash-linear-attention-npu/issues/675)、[KDA 反向 #676](https://github.com/flashserve/flash-linear-attention-npu/issues/676)、[GDN 正向 #677](https://github.com/flashserve/flash-linear-attention-npu/issues/677)、[GDN 反向 #678](https://github.com/flashserve/flash-linear-attention-npu/issues/678)。
 
