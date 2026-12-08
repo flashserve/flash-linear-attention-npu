@@ -4,10 +4,10 @@
 #include "flashgdn_fwd_tiling_data.h"
 
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
-#include "../../chunk_gdn_fwd/chunk_fwd_o/op_kernel/gemm/kernel/gdn_fwd_o_kernel.hpp"
+#include FLA_FLASHGDN_DEPENDENCY(chunk_fwd_o/op_kernel/gemm/kernel/gdn_fwd_o_kernel.hpp)
 #include "flashgdn_fwd_h.h"
 #include "lib/matmul_intf.h"
-#include "../../chunk_gdn_fwd/chunk_gated_delta_rule_fwd_prepare/op_kernel/arch22/chunk_gated_delta_rule_fwd_prepare.h"
+#include FLA_FLASHGDN_DEPENDENCY(chunk_gated_delta_rule_fwd_prepare/op_kernel/arch22/chunk_gated_delta_rule_fwd_prepare.h)
 #include "flashgdn_fwd_pack.h"
 
 namespace FlashGdn {

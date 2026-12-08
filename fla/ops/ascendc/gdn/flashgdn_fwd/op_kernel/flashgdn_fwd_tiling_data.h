@@ -5,8 +5,9 @@
 
 #include <cstddef>
 #include <cstdint>
-#include "../../chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_struct.h"
-#include "../../chunk_gdn_fwd/chunk_fwd_o/op_kernel/chunk_fwd_o_struct.h"
+#include "flashgdn_fwd_dependency.h"
+#include FLA_FLASHGDN_DEPENDENCY(chunk_fwd_h/op_kernel/chunk_fwd_h_struct.h)
+#include FLA_FLASHGDN_DEPENDENCY(chunk_fwd_o/op_kernel/chunk_fwd_o_struct.h)
 
 namespace FlashGdn {
 

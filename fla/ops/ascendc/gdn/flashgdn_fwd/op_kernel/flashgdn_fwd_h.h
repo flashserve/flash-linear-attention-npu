@@ -4,9 +4,9 @@
 #define FLA_FLASHGDN_FWD_H_H
 
 #include "flashgdn_fwd_tiling_data.h"
-#include "../../chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_policy.h"
-#include "../../chunk_gdn_fwd/chunk_fwd_h/op_kernel/arch22/chunk_fwd_h_cube.h"
-#include "../../chunk_gdn_fwd/chunk_fwd_h/op_kernel/arch22/chunk_fwd_h_vec.h"
+#include FLA_FLASHGDN_DEPENDENCY(chunk_fwd_h/op_kernel/chunk_fwd_h_policy.h)
+#include FLA_FLASHGDN_DEPENDENCY(chunk_fwd_h/op_kernel/arch22/chunk_fwd_h_cube.h)
+#include FLA_FLASHGDN_DEPENDENCY(chunk_fwd_h/op_kernel/arch22/chunk_fwd_h_vec.h)
 
 // 原 gated 工具头用 #ifndef 检查宏，但 O 已定义同名的 constexpr。
 // 仅在此 include 内把其固定的两路 preload 常量展开为 2，避免重复定义。
@@ -17,7 +17,7 @@
 // actual H 自带同名的 MMAD primary，O 已引入 CATLASS 公共 primary。
 // 仅改此本地副本的标识及其引用，使 H 保留自身策略实现，O 继续使用公共块。
 #define BlockMmadTla FlashGdnHBlockMmadTla
-#include "../../chunk_gdn_fwd/chunk_fwd_h/op_kernel/arch22/chunk_fwd_h_utils.h"
+#include FLA_FLASHGDN_DEPENDENCY(chunk_fwd_h/op_kernel/arch22/chunk_fwd_h_utils.h)
 #undef BlockMmadTla
 #ifdef FLA_FLASHGDN_LOCAL_PING_PONG_STAGES
 #undef PING_PONG_STAGES
