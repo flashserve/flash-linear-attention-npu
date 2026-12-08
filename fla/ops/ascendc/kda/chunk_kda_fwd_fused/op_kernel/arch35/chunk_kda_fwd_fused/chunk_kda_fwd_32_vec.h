@@ -746,8 +746,6 @@ __aicore__ inline void Kernel<T, IsVarlen, HasTail>::vec_prepare_g3(__ubuf__ voi
                 RegTensor<T> vreg_g1, vreg_g2, vreg_q1, vreg_q2, vreg_k1, vreg_k2;
                 RegTensor<float> vreg_gg1, vreg_gg2, vreg_gg3, vreg_gg4, vreg_qq1, vreg_qq2, vreg_qq3, vreg_qq4,
                     vreg_kk1, vreg_kk2, vreg_kk3, vreg_kk4;
-                // DataCopy<T, LoadDist::DIST_DINTLV_B16>(vreg_g1, vreg_g2, (__ubuf__ T *)g_ub[id] +
-                // i*(row_pair*key_dim) + offset_id*(chunk_half_rows*key_dim)*2);
                 if constexpr (gate_f32) {
                     DataCopy<float, LoadDist::DIST_DINTLV_B32>(vreg_gg1, vreg_gg2,
                                                                (__ubuf__ float *)g_ub[id] + i * (row_pair * key_dim) +
@@ -900,8 +898,6 @@ __aicore__ inline void Kernel<T, IsVarlen, HasTail>::vec_prepare_g3(__ubuf__ voi
                 RegTensor<T> vreg_g1, vreg_g2, vreg_q1, vreg_q2, vreg_k1, vreg_k2;
                 RegTensor<float> vreg_gg1, vreg_gg2, vreg_gg3, vreg_gg4, vreg_qq1, vreg_qq2, vreg_qq3, vreg_qq4,
                     vreg_kk1, vreg_kk2, vreg_kk3, vreg_kk4;
-                // DataCopy<T, LoadDist::DIST_DINTLV_B16>(vreg_g1, vreg_g2, (__ubuf__ T *)g_ub[id] +
-                // i*(row_pair*key_dim) + offset_id*(chunk_half_rows*key_dim)*2);
                 if constexpr (gate_f32) {
                     DataCopy<float, LoadDist::DIST_DINTLV_B32>(vreg_gg1, vreg_gg2,
                                                                (__ubuf__ float *)g_ub[id] + i * (row_pair * key_dim) +
@@ -915,12 +911,6 @@ __aicore__ inline void Kernel<T, IsVarlen, HasTail>::vec_prepare_g3(__ubuf__ voi
                     DataCopy(vreg_g2, (__ubuf__ T *)g_ub[id] + i * (row_pair * key_dim) +
                                           offset_id * (chunk_half_rows * key_dim) + key_dim);
                 }
-                // DataCopy<float, LoadDist::DIST_BRC_B32>(vreg_dt1, (__ubuf__ float *)dt_ub[id] + i*2 + offset_id*16);
-                // DataCopy<float, LoadDist::DIST_BRC_B32>(vreg_dt2, (__ubuf__ float *)dt_ub[id] + i*2 + offset_id*16 +
-                // 1); DataCopy<T, LoadDist::DIST_DINTLV_B16>(vreg_q1, vreg_q2, (__ubuf__ T *)q_ub[id] +
-                // i*(row_pair*key_dim) + offset_id*(chunk_half_rows*key_dim)*2); DataCopy<T,
-                // LoadDist::DIST_DINTLV_B16>(vreg_k1, vreg_k2, (__ubuf__ T *)k_ub[id] + i*(row_pair*key_dim) +
-                // offset_id*(chunk_half_rows*key_dim)*2);
                 DataCopy(vreg_q1,
                          (__ubuf__ T *)q_ub[id] + i * (row_pair * key_dim) + offset_id * (chunk_half_rows * key_dim));
                 DataCopy(vreg_q2, (__ubuf__ T *)q_ub[id] + i * (row_pair * key_dim) +
