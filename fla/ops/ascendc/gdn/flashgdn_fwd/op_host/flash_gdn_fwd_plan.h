@@ -56,7 +56,7 @@ inline bool PlanWindow(FlashGdnFwdTilingData &t, uint64_t sys, float scale, cons
     region(t.qOffset,keyVec); region(t.kOffset,keyVec); region(t.vOffset,vec);
     region(t.rawGOffset,gate); region(t.betaOffset,gate); region(t.gCumsumOffset,gate);
     region(t.aOffset,rows*64*2); region(t.wOffset,vec); region(t.uOffset,vec);
-    region(t.hOffset,(rows/64)*128*128*2); region(t.vNewOffset,vec); region(t.oOffset,vec);
+    region(t.hOffset,(rows/64)*128*128*2); region(t.vNewOffset,vec); region(t.oOffset,0);
     region(t.state0Offset,t.slots*128*128*4); region(t.state1Offset,t.slots*128*128*4);
     region(t.scratchOffset,t.scratchBytes); t.userWorkspaceBytes=end;
     return sys<=kBudget && end<=kBudget-sys;

@@ -9,6 +9,7 @@
 #include "lib/matmul_intf.h"
 #include FLA_FLASHGDN_DEPENDENCY(chunk_gated_delta_rule_fwd_prepare/op_kernel/arch22/chunk_gated_delta_rule_fwd_prepare.h)
 #include "flashgdn_fwd_pack.h"
+#include "flashgdn_fwd_output.h"
 
 namespace FlashGdn {
 
@@ -65,18 +66,19 @@ __aicore__ inline void PrepareWindow(const __gm__ FlashGdnFwdTilingData &t, GM_A
     GdnUnifiedPrepare::Run<bfloat16_t, false, 128, 64, 0, false>(args);
 }
 
-__aicore__ inline void OutputWindow(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR user)
+__aicore__ inline void OutputWindow(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR user,
+                                   GM_ADDR cu, GM_ADDR output, uint64_t wave, uint64_t window)
 {
     GDN::ChunkFwdOTilingData local{};
     static_assert(sizeof(local) % sizeof(uint32_t) == 0, "Copy native O tiling in complete words");
     const auto *source = reinterpret_cast<const __gm__ uint32_t *>(&t.oTiling);
     auto *destination = reinterpret_cast<uint32_t *>(&local);
     for (uint32_t i = 0; i < sizeof(local) / sizeof(uint32_t); ++i) destination[i] = source[i];
-    using Kernel = Catlass::Gemm::Kernel::GDNFwdOKernel<bfloat16_t, float, float, false>;
-    Kernel kernel;
+    DirectOutputKernel kernel;
     kernel.Init(user + t.qOffset, user + t.kOffset, user + t.vNewOffset, user + t.hOffset,
-                user + t.gCumsumOffset, nullptr, nullptr, user + t.oOffset,
+                user + t.gCumsumOffset, nullptr, nullptr, output,
                 &local, user + t.scratchOffset);
+    kernel.SetOutput(t, cu, output, wave, window);
     kernel.Process();
 }
 
@@ -107,10 +109,8 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR b
             StateWindow(t, user, stateIn, stateOut, tiling);
             FinishStage();
             if (t.stageLimit == 3) return;
-            OutputWindow(t, user);
-            FinishStage();
-            ScatterOutput(t, cuSeqlens, user + t.oOffset, output, wave, window);
-            // O 槽的全部读者释放后，下一窗口才覆盖 Q/K/V/W/U/H/Vnew/O 和 scratch。
+            OutputWindow(t, user, cuSeqlens, output, wave, window);
+            // O 已按真实序列长度直接写回；全部写者完成后，下一窗口才覆盖中间量。
             FinishStage();
             GM_ADDR previous = stateIn;
             stateIn = stateOut;

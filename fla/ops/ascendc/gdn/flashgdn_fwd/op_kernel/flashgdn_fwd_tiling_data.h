@@ -11,7 +11,7 @@
 
 namespace FlashGdn {
 
-constexpr uint64_t kAbiVersion = 3;
+constexpr uint64_t kAbiVersion = 4;
 constexpr uint64_t kChunkSize = 64;
 constexpr uint64_t kHeadDim = 128;
 
@@ -55,7 +55,7 @@ struct FlashGdnFwdTilingData {
     uint64_t uOffset;
     uint64_t hOffset;            // BF16 [windowTokens/64, slots, 128, 128]
     uint64_t vNewOffset;
-    uint64_t oOffset;            // BF16 [slots, windowTokens, 128]
+    uint64_t oOffset;            // ABI 保留字段，直写用户 O，不分配中间缓冲。
     uint64_t state0Offset;       // FP32 [slots, 128, 128]
     uint64_t state1Offset;
     uint64_t scratchOffset;      // 三阶段串行复用，容量取各自 scratch 的最大值。
