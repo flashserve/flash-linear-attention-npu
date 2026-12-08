@@ -131,9 +131,36 @@ ATK 26.11.11 虽满足脚本的最低版本检查，但没有 `mixed_tolerance_b
 GDN forward 原生三路测试必须含真实六 ACLNN 小算子 benchmark。首次构建的四大算子
 wheel 缺少 ChunkLocalCumsum/ChunkScaledDotKkt/SolveTri，故首条测试在 benchmark 处报缺符号，
 未形成有效精度报告；已另外构建这三项依赖并按正常 overlay 流程补入隔离环境。
-后续实际结果应与初次失败分别记录。
+修正 benchmark 对公开 `solve_tri` 的布局拼写 `bhtd` → `bnsd` 后，原 case 0 三路均执行成功，
+报告 `expected_cases=1`、`case_ids=[0]`、`passed=true`，脚本 exit 0。使用 ATK 26.11.11 的
+`cv_fused_double_benchmark`，沿用最大/平均/RMS 比值阈值 5/1.5/1.5；输入 JSON、值域、
+CPU 标杆和阈值未修改。该首条使用修复前 wheel，只验证测试入口及 benchmark 链可用。
+修复后 wheel 的完整原 500 条矩阵另行执行、单独记账。
 
-## 4. 环境与历史失败
+KDA backward 原 ATK 工程仍标注为 Phase A 形状占位，CPU 返回全零，不能作为数学精度标杆。
+其唯一归档 case 固定 `implementation="legacy"`；本次在 A5 公开入口执行时，提交前报
+`A5/A6 single-layout backward supports auto/optimized; legacy is not supported`。
+因此记录为 **1 条尝试、0 条有效数值比较、1 条入口错误**，不记为通过。
+独立 CPU recurrent/autograd 的开发比较见第 2 节，但尚未替代或校准正式 ATK 工程。
+
+## 4. 四层检视
+
+按仓内 operator-review skill 检查功能、工程、DFX 和文档；完整 SDK 不在已实现范围内。
+
+- 功能：生成器逐项核对九个原 device 入口的参数顺序；scalar/array wire 均与真实 CANN
+  serializer 全字段核对。GDN O 因果区保持完整 gate 差值，非因果区在 Exp 前后清零。
+  只覆盖已列出的最小设备诊断，不能推断全部 key、tail、GVA 或产品已通过。
+- 工程：复用原 helper 与函数体，不维护算法副本；CANN-only 动态库不含 ATen、torch_npu
+  C++ ABI 或 CPython。四个已发布 Python 签名与基线一致，默认 wheel 路由保持既有实现。
+- DFX：内部 stage envelope 校验大小、reserved、参数数量、非空 workspace/tiling/stream
+  与编译 key；它不提供完整 tensor/L2 校验，不接受据此声称完整 SDK 参数检查已实现。
+- 文档：区分提案、内部 stage、开发误差统计与公开入口 ATK；明确剩余范围。
+
+Issue corpus 检查为 188 个 completed issue / 21 条规则，覆盖检查通过。对当前 production
+目录运行静态脚本得到 **45 errors / 0 warnings**；逐项与 `upstream/main` 核对，45 项均为
+基线中已存在的通用日志/目录资产问题，本次扫描范围没有新增项。整体静态门禁仍不记通过。
+
+## 5. 环境与历史失败
 
 - 当前 A5 验证：Ascend950PR_957c / DAV_3510，Docker 镜像内实际 CANN **9.2.1**，
   PyTorch **2.12.0+cpu**、torch_npu **2.12.0**。隔离构建和安装，不修改共享环境。
@@ -146,7 +173,7 @@ wheel 缺少 ChunkLocalCumsum/ChunkScaledDotKkt/SolveTri，故首条测试在 be
   按用户要求再次执行 hostname，20 秒内没有输出。未执行任何 A2 设备用例。
 - 其他用户任务占用设备，未进行可据以判断“不劣化”的性能测试，未重置设备或中断他人任务。
 
-## 5. 仍需完成的验收条件
+## 6. 仍需完成的验收条件
 
 1. 实现完整 C SDK、共享 Host 校验/tiling、常量准备和异步/图捕获所有权。
 2. 接入 Stable 和公开 Python direct 路由；显式 direct 不得静默回退 ACLNN。

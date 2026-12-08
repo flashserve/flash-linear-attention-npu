@@ -22,6 +22,8 @@
 3. CPU golden：相同冻结输入上的 FP64 recurrence。
 
 公开 `solve_tri` 来自 main 已合入的 PR 398；融合 kernel 不引用该公开实现，只有双标杆链路调用它。
+benchmark 使用公开 Python 接口的 `layout="bnsd"`。`bhtd` 是底层 ACLNN 的别名，
+不能直接传给该 Python wrapper；二者均表示此处的 head-major 张量，修改调用拼写不改变数据布局。
 比较阈值为最大相对误差比例 5、平均相对误差比例 1.5、均方根误差比例 1.5。
 
 ## 用例
