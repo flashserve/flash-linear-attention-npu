@@ -37,6 +37,10 @@ def load_catalog():
             values = entry.get(field, [])
             if not isinstance(values, list) or any(not isinstance(v, str) or not re.fullmatch(pattern, v) for v in values):
                 raise ValueError(f"Invalid {field} in {path}")
+        exclusions = entry.get("excluded_case_ids", {})
+        if (not isinstance(exclusions, dict) or exclusions.keys() - entry["platforms"].keys()
+                or (exclusions and "shared_accuracy_count" not in entry)):
+            raise ValueError(f"Invalid platform exclusions in {path}")
         roots[op] = entry["source_root"]
         seen = set()
         for name, enabled in entry["platforms"].items():
@@ -47,6 +51,8 @@ def load_catalog():
             suite = {"op": op, "platform": platform}
             if "shared_accuracy_count" in entry:
                 suite["shared_accuracy_count"] = entry["shared_accuracy_count"]
+            if name in exclusions:
+                suite["excluded_case_ids"] = exclusions[name]
             if entry.get("verify_saved_outputs"):
                 suite["verify_saved_outputs"] = True
             if not enabled:
@@ -186,6 +192,17 @@ def groups_for(entry):
                      count=entry["shared_accuracy_count"], reference=reference, output="native",
                      require_fp64_golden=True)
         validate_cases(suite, cases)
+        excluded = suite.pop("excluded_case_ids", [])
+        if not isinstance(excluded, list) or any(type(i) is not int for i in excluded):
+            raise ValueError(f"Expected integer case IDs to exclude in {suite['group']}")
+        if excluded:
+            ids = set(excluded)
+            if len(ids) != len(excluded) or not ids <= {c["id"] for c in cases}:
+                raise ValueError(f"Duplicate or unknown excluded case IDs in {suite['group']}")
+            cases = [c for c in cases if c["id"] not in ids]
+            if not cases:
+                raise ValueError(f"No enabled cases in {suite['group']}")
+            suite["count"] = len(cases)
         yield suite, cases
         return
     path = case_path(entry)

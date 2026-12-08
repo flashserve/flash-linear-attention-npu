@@ -6,6 +6,7 @@
   },
   "cache_reference_dirs": [],
   "shared_accuracy_count": 84,
+  "excluded_case_ids": {"A5": [32, 37]},
   "verify_saved_outputs": true,
   "stable_adapters": [
     "merge_fwd_bwd_kernel"

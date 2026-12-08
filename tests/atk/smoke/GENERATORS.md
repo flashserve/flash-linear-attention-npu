@@ -19,11 +19,11 @@ cmp "$dir/$arch/cases.json" "$dest"
 | `chunk_gated_delta_rule_bwd_finalize` | — | 64 |
 | `chunk_gated_delta_rule_fwd_h` | — | 506 |
 | `chunk_gdn_bwd_intra` | — | 128 |
-| `merge_fwd_bwd_kernel` | 84 | 84 |
+| `merge_fwd_bwd_kernel` | 84 | 82 |
 | `pre_process_bwd_kernel_merged` | 200 | 200 |
 | `pre_process_fwd_kernel_merged` | 206 | 206 |
 | `recurrent_gated_delta_rule` | 190 | 192 |
-| **合计** | **680** | **1,508** |
+| **合计** | **680** | **1,506** |
 
 上述按架构生成的冒烟组设置 `require_fp64_golden: true`。ATK 比较 NPU 实测结果、CPU 普通精度对照及 CPU FP64 真值，冒烟执行器在输出转换前检查高精度分支所有浮点张量的 dtype。完整 GDN 反向标杆重用第一批的 `chunk_fwd_h/fwd_h_cpu.py` 和 `chunk_gated_delta_rule_bwd_dhu/scripts/cpu_reference.py`。
 
@@ -33,7 +33,7 @@ cmp "$dir/$arch/cases.json" "$dest"
 
 `--smoke-arch` 选择上述历史冒烟清单。各算子原有的候选用例生成入口和对应 YAML 仍可用于扩展设计空间。
 
-`merge_fwd_bwd_kernel` 的两个平台共用 [独立 ATK 目录](cases/merge_fwd_bwd_kernel/)。在仓库根目录运行 `python tests/atk/smoke/cases/merge_fwd_bwd_kernel/gen_merge_fwd_bwd_kernel.py` 可重建 84 条精度、8 条性能和 6 条 MSS 用例。冒烟直接读取其中的精度清单。
+`merge_fwd_bwd_kernel` 的两个平台共用 [独立 ATK 目录](cases/merge_fwd_bwd_kernel/)。在仓库根目录运行 `python tests/atk/smoke/cases/merge_fwd_bwd_kernel/gen_merge_fwd_bwd_kernel.py` 可重建 84 条精度、8 条性能和 6 条 MSS 用例。arch22 冒烟运行全部 84 条，arch35 按 `suite.json` 排除 ID 32、37，执行其余 82 条。
 
 ## 固定种子复测（2026-12-04）
 

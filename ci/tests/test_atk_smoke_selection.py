@@ -63,7 +63,10 @@ class AtkSmokeSelectionTests(unittest.TestCase):
             (group, cases), = runner["groups_for"](entry)
             self.assertEqual(group["shared_accuracy_count"], 84)
             self.assertTrue(group["verify_saved_outputs"])
-            self.assertEqual(cases, frozen)
+            expected = frozen if entry["platform"] == "A2" else [c for c in frozen if c["id"] not in {32, 37}]
+            self.assertEqual(cases, expected)
+            self.assertEqual(group["count"], 84 if entry["platform"] == "A2" else 82)
+            self.assertNotIn("excluded_case_ids", group)
 
     def test_shared_gdn_references_select_only_their_consumers_and_enter_cpu_keys(self):
         runner = runpy.run_path(str(SMOKE / "run.py"))

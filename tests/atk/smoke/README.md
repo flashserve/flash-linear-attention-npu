@@ -22,7 +22,7 @@ python3 tests/atk/smoke/run.py run --op OP --platform arch35 --group GROUP --dev
 
 `suite.json` 的 `stable_adapters` 列出本套件实际调用的独立 Stable 适配文件名（省略 `stable_` 和 `.cpp`）。同一文件可有多个消费者。未登记这个字段的套件保守参与适配文件变更的验证。修改公共注册文件或未识别的适配路径会验证全部套件。`kernel_arch_dirs` 只登记本算子确认按架构独立编译的 `op_kernel` 子目录，如 `arch35`。共用源码和间接编译依赖仍覆盖全部已启用的平台。根 CMake 构建参数变更会验证全部套件，普通注释单独变化会跳过。
 
-`merge_fwd_bwd_kernel` 的两种架构共用 84 条精度用例，条数登记在 `suite.json` 的 `shared_accuracy_count`。通用冒烟入口按所选 ID 运行 NPU，分别缓存普通和高精度 CPU 输出。`verify_saved_outputs` 开启三路张量复核，按每条用例的阈值检查 DUT，并将误差比写入运行日志。可用 `--case-id` 复测单条。
+`merge_fwd_bwd_kernel` 的两种架构共用 84 条精度用例，条数登记在 `suite.json` 的 `shared_accuracy_count`。A2 全部执行，A5 按 `excluded_case_ids` 跳过 ID 32、37。通用冒烟入口按所选 ID 运行 NPU，分别缓存普通和高精度 CPU 输出。`verify_saved_outputs` 开启三路张量复核，按每条用例的阈值检查 DUT，并将误差比写入运行日志。可用 `--case-id` 复测单条。
 
 ## 判定、报告与缓存
 
