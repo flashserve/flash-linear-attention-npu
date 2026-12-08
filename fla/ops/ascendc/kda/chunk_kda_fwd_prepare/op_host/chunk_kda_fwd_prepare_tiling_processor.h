@@ -89,21 +89,15 @@ public:
             if (context_.isArch92) {
                 // A6 的 AIV 每轮按 kHeadsPerGroup=3 个 head 铺满 3 个计算槽。
                 // 按 QK 组全切会让每个 work item 只剩 1 个 head，槽位与流水
-                // 深度同时退化为 1，跨核旗失去遮盖。这里只切到刚好填满 AIC
-                // 的最少份数（且必须整除 qkHeadNum 以对齐 QK 组）。
+                // 深度同时退化为 1，跨核旗失去遮盖。这里取刚好填满 AIC 的
+                // 最少 QK 组分份数：份数越少，每组 head 越多、流水越深。
+                // 若所有因子都无法填满 AIC（极小 chunkWork），则退回 QK 全切，
+                // 优先保住核数，与旧行为一致。
                 const uint64_t needPartitionCount =
                     (context_.aicCoreNum + chunkWorkItems - 1) / chunkWorkItems;
                 partitionCount =
                     Arch92PartitionCount(context_.qkHeadNum, needPartitionCount);
                 headsPerPartition = context_.valueHeadNum / partitionCount;
-                constexpr uint64_t kMinHeadsPerPartition =
-                    CHUNK_KDA_FWD_PREPARE_ARCH92_SLOTS_PER_WORKGROUP;
-                if (partitionCount > 1 &&
-                    headsPerPartition < kMinHeadsPerPartition) {
-                    // 切分后连一个完整 head 组都放不满时，反而只剩同步开销。
-                    partitionCount = 1;
-                    headsPerPartition = context_.valueHeadNum;
-                }
             } else {
                 // Preserve A5's complete QK-group partition policy.
                 headsPerPartition = context_.valueHeadNum / context_.qkHeadNum;
