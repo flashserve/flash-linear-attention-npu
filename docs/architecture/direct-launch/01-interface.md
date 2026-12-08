@@ -133,8 +133,10 @@ int FlaDirectLaunchStage(const FlaDirectStage* stage);
 ```
 
 调用方显式提供 `block_dim`、编译 key、原 device 顺序的参数数组、设备 workspace、
-设备 tiling 和 stream；库不分配、不复制、不同步。返回 0 表示提交，1 表示 envelope
-不合法，2 表示该库未编译所给 key。完整九项参数顺序见 [stage 接口说明](../../../fla/ops/ascendc/common/direct_launch/README.md)。
+设备 tiling 和 stream；库不分配、不复制、不同步。返回 0 表示 envelope/key 检查通过且
+启动表达式已返回，1 表示 envelope 不合法，2 表示该库未编译所给 key；该原型没有
+单独传回 CANN enqueue 状态，调用方还须检查运行时错误及 stream/event 完成状态。
+完整九项参数顺序见 [stage 接口说明](../../../fla/ops/ascendc/common/direct_launch/README.md)。
 这是依赖可信 Host tiling 的内部边界，不是下面的完整 SDK；原 KDA backward fused
 stage 的部分梯度固定 FP32，不能直接使用公开 A5 V2 的 BF16 输出存储。
 

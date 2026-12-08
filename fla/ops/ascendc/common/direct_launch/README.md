@@ -5,7 +5,8 @@
 [`FlaDirectLaunchStage`](stage_api.h) 接收 `block_dim`、TilingKey、设备参数数组、
 含 CANN 系统前缀的 workspace、设备 tiling 地址和 stream。envelope 与参数数组为
 调用期间有效的 Host 内存；数组中的设备存储必须保留到 stream 执行完成。
-返回 0 表示提交成功，异步设备错误由调用方在流/事件同步时获取。
+返回 0 表示 envelope/key 检查通过且启动表达式已返回；原型没有单独传回 CANN
+enqueue 状态，调用方还须检查运行时错误及流/事件完成状态。
 
 `struct_size=sizeof(FlaDirectStage)`、`reserved=0`；workspace、tiling、stream
 必须非空。非法 envelope 返回 1，未编译的 key 返回 2。库不分配、不复制、不同步，
@@ -26,8 +27,10 @@
 | `gdn_bwd_finalize_arch35` | 21 | Q/g dtype、norm、sigmoid、exp2 | DAV_3510 |
 | `gdn_bwd_finalize_arch22` | 21 | 上述参数及 MHA owner | DAV_2201 |
 
-QKV 固定 BF16、K=V=128。KDA 的 `--beta` 选择 BF16/FP32；KDA backward 的
-`--raw-g` 选择 BF16/FP32。本 catalog 的 GDN forward numeric-key 实例读取 FP32
+QKV 固定 BF16、K=V=128。KDA forward 的 `g` 固定 FP32，KDA backward 的 `gk`
+也为 FP32；公开入口需要的 BF16 gate 转换不在该 stage 中完成。
+KDA 的 `--beta` 选择 BF16/FP32；KDA backward 的 `--raw-g` 选择 BF16/FP32。
+本 catalog 的 GDN forward numeric-key 实例读取 FP32
 `beta/raw_g`，其中 beta 为 `[B,HV,T]`；raw_g 在 arch35 key=1 和 arch22 key=1
 为 `[B,HV,T]`，在 arch22 key=3/100/101/102/103 为 `[B,T,HV]`。
 不能把公开入口的 BF16 beta/g 地址直接传入这些实例；公开 L2 的转换不在此 launcher 中。

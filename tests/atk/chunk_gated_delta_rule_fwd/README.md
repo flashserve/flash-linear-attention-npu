@@ -125,7 +125,7 @@ bash tests/atk/run_test_cpu.sh -op=chunk_gated_delta_rule_fwd -npu_device_id=0 -
 
 CANN 9.2.1、PyTorch/torch_npu 2.12、ATK 26.11.11；使用正常 wheel 的公开
 ACLNN 路径和六 ACLNN benchmark，未接入生产 direct 后端。
-修复 GDN O 因果 gate 指数后，四算子 wheel 构建、隔离安装成功，SHA-256 为
+修复大融合内部 O 的因果 gate 指数后，四算子 wheel 构建、隔离安装成功，SHA-256 为
 `0f04901c51e87bf84521f671516c787e727dd691eee5d3d59adb975ebf370b5a`。
 原始 500 条 JSON、输入值域、CPU 标杆、比较区域和 5/1.5/1.5 阈值均未修改。
 
@@ -136,6 +136,10 @@ ACLNN 路径和六 ACLNN benchmark，未接入生产 direct 后端。
 另有 case 160/176 的 CPU FP64 结果超出既定 FP16 输出可表示范围，转换后 golden
 也非有限。完整覆盖与后续逐 case 结果见
 [本次验证记录](../../../docs/architecture/direct-launch/validation.md)。
+
+补充续跑已逐项核对 500/500 均有三角色尝试记录：正式 summary 通过 75 条、精度失败 0 条，
+执行错误 134 条（均为 FP16），另 291 条所在错误分片未形成完整 summary，不计正式通过。
+原矩阵脚本退出 1；覆盖采集脚本退出 0 只表示完成尝试，不表示精度通过。
 
 **本轮原 500 条矩阵未通过**；没有过滤 FP16、收窄值域、允许非有限值或放宽阈值。
 这些默认 ACLNN 路径结果也不能替代 `<<<>>>` 公开入口的精度、显存或性能验收。

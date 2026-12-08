@@ -145,6 +145,10 @@ wheel 缺少 ChunkLocalCumsum/ChunkScaledDotKkt/SolveTri，故首条测试在 be
 报告 `expected_cases=1`、`case_ids=[0]`、`passed=true`，脚本 exit 0。使用 ATK 26.11.11 的
 `cv_fused_double_benchmark`，沿用最大/平均/RMS 比值阈值 5/1.5/1.5；输入 JSON、值域、
 CPU 标杆和阈值未修改。该首条使用修复前 wheel，只验证测试入口及 benchmark 链可用。
+本次指数修复位于大融合内部的 O epilogue；六小算子 benchmark 使用的公开
+`chunk_fwd_o` epilogue 源码仍保留 `Mins(0)`。因此 CV 通过只代表相对现存 benchmark
+的既定比值检查，不证明该 benchmark 在正 gate 上已独立校准；不能用它替代独立
+FP64 数学对齐。该公开小算子的数值代码未在本次原型中修改。
 修复后 wheel 执行原 500 条矩阵时，`0:25` 和 `25:50` 两个分片均通过，
 随后 `50:75` 在 case 64 因 DUT 和六 ACLNN benchmark 的输出含 NaN/Inf 终止，
 角色合同检查也因此失败；不是 500/500 通过。首次并发测试还曾在 driver 初始化时
@@ -158,12 +162,34 @@ K=V=128、C=128、zero initial state 和 final state 输出；CPU golden 的四�
 修复前 wheel 对同一输入重放也出现相同数量的非有限值；该问题尚未修复。
 不能通过收窄 g/beta 值域、过滤 FP16、改阈值或允许非有限值形成通过结论。
 
+进一步用相同设备 A/cumsum 和冻结输入重放 W 的 FP64 数学式（仅用于定位，
+不作为 golden）：264,192 个元素均有限，最大绝对值为 126,325.36，转 FP16 后
+166 个元素非有限。设备 W 有 13,825 个非有限值；两个数量不同，
+仍需进一步定位中间计算，尚未完成 W kernel 的修复。
+
 后续失败也包含 public dtype 可表示范围问题：相同保存输入的 case 160，CPU FP64
 o 最大绝对值为 106,738,791.41，全部 FP64 元素有限，但按既定 FP16 输出契约转换后
 有 12,945 个非有限值；case 176 的 FP64 o 最大值为 310,529.00，A 最大值为
 115,027.93，转 FP16 后分别有 311 和 1 个非有限值。故不能把所有失败归为
 同一处 kernel bug，也不能声称仅修改启动方式即可令这批原始 FP16 用例全部通过。
 该诊断复用未修改的 CPU 数学函数，只另行采数，未改正式 golden 的 dtype 或计算。
+
+补充覆盖采集继续使用原三路 harness，未修改 JSON、标杆、阈值或比较区域；
+遇到已记录的非有限值错误后，以 fresh 进程执行后续原始 case。
+最终逐项核对 **500/500 均已尝试**，ID 恰好为 0…499，无重复或遗漏：
+
+| 分类 | 数量 | 计数依据 |
+| --- | ---: | --- |
+| 有完整正式 summary 且通过 | 75 | 原 harness 生成的 summary 与 case ID |
+| 有完整正式 summary 的精度失败 | 0 | 原 harness 生成的逐 case 精度状态 |
+| 执行错误 | 134 | 原 executor 拒绝 NaN/Inf；均为 FP16 QKV 用例 |
+| 已尝试但未形成完整分片 summary | 291 | DUT/benchmark/golden 三角色均有执行记录；不计为正式通过 |
+| 未尝试 | 0 | 原 500 个 ID 全集核对 |
+
+原 `run_matrix.sh` 因执行错误退出 1，**完整精度矩阵未通过**。
+补充覆盖采集脚本的 exit 0 只表示所有 case 均已尝试，不表示精度通过。
+同一错误分片中先完成的比较，没有因日志出现成功行便提升为正式 PASS。
+原始报告、逐 case 覆盖清单及三份冻结输入随本次任务的验证附件保存。
 
 KDA backward 原 ATK 工程仍标注为 Phase A 形状占位，CPU 返回全零，不能作为数学精度标杆。
 其唯一归档 case 固定 `implementation="legacy"`；本次在 A5 公开入口执行时，提交前报
