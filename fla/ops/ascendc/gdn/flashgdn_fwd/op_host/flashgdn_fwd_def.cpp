@@ -46,6 +46,8 @@ public:
             .NeedCheckSupportFlag(false)
             .ExtendCfgInfo("prebuildPattern.value", "Opaque")
             .ExtendCfgInfo("coreType.value", "AiCore")
+            .ExtendCfgInfo("opFile.value", "flashgdn_fwd")
+            .ExtendCfgInfo("opInterface.value", "flashgdn_fwd")
             .ExtendCfgInfo("jitCompile.flag", "static_false,dynamic_false");
         this->AICore().AddConfig("ascend910b", config);
     }
