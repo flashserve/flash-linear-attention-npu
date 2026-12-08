@@ -21,9 +21,10 @@ std::tuple<Tensor, Tensor> run_npu_flashgdn_fwd(
   const auto shapes = flashgdn_output_shapes(vm.sizes, boundaries, cu_seqlens.has_value());
   auto o = allocate_sizes(shapes.o, vm.scalar_type, vm);
   auto ht = allocate_sizes(shapes.ht, at_shim::kFloat, vm);
-  FLA_STABLE_EXEC("aclnnFlashGdnFwd", vm, stream, tensor(meta_of(q)), tensor(meta_of(k)),
-                  tensor(vm), tensor(meta_of(g)), tensor(meta_of(beta)), int_array(boundaries),
-                  optional_tensor(initial_state), scalar(scale), out_tensor(meta_of(o)), out_tensor(meta_of(ht)));
+  FLA_STABLE_EXEC("aclnnFlashGdnFwd", vm, stream, nd_tensor(meta_of(q)), nd_tensor(meta_of(k)),
+                  nd_tensor(vm), nd_tensor(meta_of(g)), nd_tensor(meta_of(beta)), int_array(boundaries),
+                  nd_optional_tensor(initial_state), scalar(scale),
+                  nd_logical_out_tensor(meta_of(o)), nd_logical_out_tensor(meta_of(ht)));
   return {o,ht};
 }
 }
