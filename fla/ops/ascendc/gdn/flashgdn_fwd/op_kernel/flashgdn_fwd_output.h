@@ -49,6 +49,8 @@ class DirectOutputKernel : public Catlass::Gemm::Kernel::GDNFwdOKernel<bfloat16_
     }
 
 public:
+    __aicore__ inline DirectOutputKernel() : Base() {}
+
     __aicore__ inline void SetOutput(const __gm__ FlashGdnFwdTilingData &tiling,
                                      GM_ADDR cu, GM_ADDR output, uint64_t wave, uint64_t window)
     {
