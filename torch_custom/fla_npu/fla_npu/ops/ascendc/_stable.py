@@ -1048,6 +1048,13 @@ def npu_causal_conv1d_bwd(x, y, weight, dy, initial_state=None, dht=None, *,
     )
 
 
+def npu_flashgdn_fwd(q, k, v, g, beta, *, cu_seqlens=None, initial_state=None, scale=128 ** -0.5):
+    """按序列和 head 计算原生 GDN 前向，返回 O 和 FP32 KV 末状态。"""
+    return _op("npu_flashgdn_fwd")(
+        q, k, v, g, beta, _host_ints(cu_seqlens), initial_state, scale, _current_stream_ptr(),
+    )
+
+
 def npu_chunk_fwd_o(q, k, v, h, scale, *, g=None, g_gamma=None,
                     cu_seqlens=None, chunk_indices=None, chunk_size=None,
                     transpose_state_layout=False, use_exp2=False,
