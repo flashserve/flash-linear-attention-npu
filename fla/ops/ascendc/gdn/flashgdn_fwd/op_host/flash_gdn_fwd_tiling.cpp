@@ -2,6 +2,14 @@
 #include "flash_gdn_fwd_plan.h"
 namespace optiling {
 namespace {
+struct FlashGdnFwdCompileInfo {};
+
+ge::graphStatus Parse(gert::TilingParseContext *ctx)
+{
+    (void)ctx;
+    return ge::GRAPH_SUCCESS;
+}
+
 ge::graphStatus Tile(gert::TilingContext *ctx)
 {
     if (!ctx || !ctx->GetPlatformInfo() || !ctx->GetAttrs()) return ge::GRAPH_FAILED;
@@ -29,9 +37,9 @@ ge::graphStatus Tile(gert::TilingContext *ctx)
     if (!ws || !raw || raw->GetCapacity()<sizeof(t) ||
         memcpy_s(raw->GetData(),raw->GetCapacity(),&t,sizeof(t))!=EOK) return ge::GRAPH_FAILED;
     raw->SetDataSize(sizeof(t)); ws[0]=sys+t.userWorkspaceBytes;
-    ctx->SetBlockDim(t.cubeCores); ctx->SetTilingKey(1);
+    ctx->SetBlockDim(t.cubeCores); ctx->SetTilingKey(0);
     return ge::GRAPH_SUCCESS;
 }
 }
-IMPL_OP_OPTILING(FlashGdnFwd).Tiling(Tile);
+IMPL_OP_OPTILING(FlashGdnFwd).Tiling(Tile).TilingParse<FlashGdnFwdCompileInfo>(Parse);
 }
