@@ -23,20 +23,22 @@ ge::graphStatus Tile(gert::TilingContext *ctx)
         OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd missing q shape=%p or v shape=%p", qs, vs);
         return ge::GRAPH_FAILED;
     }
-    const auto &q=qs->GetStorageShape(), &v=vs->GetStorageShape();
+    // Stable/ACL tensors may retain a flat storage shape for a contiguous ND view.
+    // The kernel indexes the logical BSND/TND axes validated by the public API.
+    const auto &q=qs->GetOriginShape(), &v=vs->GetOriginShape();
     const size_t rank=q.GetDimNum();
     const auto *cu=ctx->GetOptionalInputShape(5);
     if (rank!=(cu?3U:4U) || v.GetDimNum()!=rank) {
         OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd invalid ranks q=%zu v=%zu cu=%p cuRank=%zu",
-                rank, v.GetDimNum(), cu, cu ? cu->GetStorageShape().GetDimNum() : 0);
+                rank, v.GetDimNum(), cu, cu ? cu->GetOriginShape().GetDimNum() : 0);
         return ge::GRAPH_FAILED;
     }
     const int64_t b=cu?1:q.GetDim(0), tokens=q.GetDim(rank-3), hk=q.GetDim(rank-2),hv=v.GetDim(rank-2);
-    if (cu && cu->GetStorageShape().GetDimNum()!=1) {
-        OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd invalid cu rank=%zu", cu->GetStorageShape().GetDimNum());
+    if (cu && cu->GetOriginShape().GetDimNum()!=1) {
+        OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd invalid cu rank=%zu", cu->GetOriginShape().GetDimNum());
         return ge::GRAPH_FAILED;
     }
-    const int64_t n=cu?cu->GetStorageShape().GetDim(0)-1:b;
+    const int64_t n=cu?cu->GetOriginShape().GetDim(0)-1:b;
     if (b<=0 || n<=0 || tokens<=0 || hk<=0 || hv<=0 || hv%hk || q.GetDim(rank-1)!=128 ||
         v.GetDim(rank-1)!=128 || tokens!=v.GetDim(rank-3)) {
         OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd invalid dims B=%ld N=%ld T=%ld Hk=%ld Hv=%ld K=%ld V=%ld Tv=%ld",
