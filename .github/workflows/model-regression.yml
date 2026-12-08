@@ -91,26 +91,12 @@ jobs:
           ref: ${{ needs.resolve.outputs.sha }}
           path: control/target
           persist-credentials: false
-      - name: 恢复已通过的模型用例
-        id: cache
-        continue-on-error: true
-        uses: actions/cache/restore@v4
-        with:
-          path: control/.ci-tmp/model-cache/*.json.gz
-          key: model-v1-${{ matrix.arch }}-${{ runner.arch }}-${{ needs.resolve.outputs.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: model-v1-${{ matrix.arch }}-${{ runner.arch }}-${{ needs.resolve.outputs.sha }}-
       - name: 编译目标分支并执行模型回归
         working-directory: control
         env:
-          CI_SMOKE_CACHE_HOST_DIR: ${{ github.workspace }}/control/.ci-tmp/model-cache
+          CI_CPU_REFERENCE_HOST_BASE: ${{ env.CI_CACHE_ROOT }}/atk-reference/main
+          CI_CPU_REFERENCE_HOST_DIR: ${{ env.CI_CACHE_ROOT }}/atk-reference/manual-${{ needs.resolve.outputs.sha }}
         run: bash ci/run_ci_container.sh
-      - name: 保存新通过的模型结果
-        if: ${{ !cancelled() && hashFiles('control/.ci-tmp/smoke-cache-dirty') != '' }}
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: control/.ci-tmp/model-cache/*.json.gz
-          key: ${{ steps.cache.outputs.cache-primary-key }}
       - name: 上传逐例报告
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v6

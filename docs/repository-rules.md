@@ -61,7 +61,7 @@ required Code Owners review 保证每个 PR 至少获得一名 Code Owner approv
 
 ## NPU CI 门禁
 
-常规 NPU 冒烟在第 05 项依次执行 Example/ST和变更命中的算子 ATK。各平台按用例输入和运行环境复用通过结果，失败或缺失的结果重新实测。[登记、缓存与复现](../tests/atk/smoke/README.md)；分支的 KDA/GDN 模型回归在 Actions 中手动启动，见[模型任务](../ci/model_cases/README.md)。
+常规 NPU 冒烟在第 05 项依次执行 Example/ST、变更命中的算子 ATK 和模型用例。选中的用例重新执行 NPU，并按有效输入复用 CPU 标杆。[登记、缓存与复现](../tests/atk/smoke/README.md)；分支的 KDA/GDN 模型回归在 Actions 中手动启动，见[模型任务](../ci/model_cases/README.md)。
 
 检查项的 context 名称、顺序和阶段映射统一维护在 `.github/scripts/npu_ci_checks.json`；触发、默认状态、结果发布、异常收敛和分支保护配置均读取这份定义。非默认目标分支按固定 base commit 读取其定义，尚未迁移的旧分支兼容读取原 workflow 中的 context。默认状态检查或写入异常时，workflow 失败，并尽力将当前及历史 NPU 状态写为 failure，使旧成功结果失效。
 
@@ -79,6 +79,10 @@ NPU 资源有限，`NPU CI` 不会由 PR 新建、重开或 push 新 commit 自�
 A5 job 使用 `self-hosted,linux,npu,ascend950,flash-linear-attention-npu-a5` 标签，不限制 CPU 架构，可由 x64 或 ARM64 原生 A5 runner 承接。一次触发仍只有 A2、A5 两个设备 job；A5 只选择一台匹配 runner，不增加第三项架构门禁。缺镜像时，首选 runner 的宿主机探测须找到至少一张健康、无进程且能取得 CI 锁的卡。两平台都复用本机镜像，镜像缺失时由正式任务按对应 Dockerfile 构建。A5 使用本机原生架构的 `fla-npu-ci:9.1.0-950` 镜像，配套 CANN 9.2.1、Python 3.12、PyTorch/torch_npu 2.12.0。
 
 A2/A5 共用 Git 源码获取流程：首次 checkout 直连，失败后启用主机 `CI_PROXY_SCRIPT` 的 `proxyon` 并重试；fetch 目标分支和 PR head、补充浅克隆历史也有有限超时及代理重试。源码现场合并后、启动容器前，设备只读取本地 Git，核对 prepare 固定的 base/head SHA、已获取的分支 ref 及两个 commit 的合并祖先关系，不调用 GitHub API。运行中的远程 head 监控通过 Git ref 尽力查询，连接失败只告警并继续。PR 是否仍 open、非草稿、未合并及目标分支是否变化，由 GitHub-hosted prepare/finalize 检查；本地 Git 无法证明这些实时元数据，finalize 无法确认时不发布成功。
+
+ATK 冒烟报告和平台结果 artifact 各自最多上传 4 次。上传失败后依次等待 10、30、60 秒，再用同名 artifact 重传已有文件。任意一次成功即继续，4 次均失败则该平台任务失败。ATK 冒烟报告的重试在清理临时文件前完成。保存冒烟缓存失败只记录告警，后续报告上传照常执行。
+
+汇总端下载失败或双平台报告文件不齐全时采用相同重试策略，兼容仅重跑失败 job 时复用同一次 run 中另一平台的已有报告。汇总端仍校验报告内容、身份、精度和执行矩阵。
 
 PR 合入前，当前 head commit 的 6 个 NPU 状态和自动执行的 `CI 契约测试` 必须全部成功；当 PR 更新 commit 后，旧 commit 上的 CI 成功状态自动失效，需要 CI 触发名单中的账号重新触发 NPU CI。
 

@@ -516,7 +516,7 @@ def _special_cube_inverse(
     use_exp2: bool,
     quantize,
 ) -> torch.Tensor:
-    """CPU replay of the A2 L2+in-kernel-gate inverse for nonfinite work.
+    """CPU replay of the arch22 L2+in-kernel-gate inverse for nonfinite work.
 
     Return raw inverse entries, never special-value summaries. All operations
     use the role's FP64 or FP32 compute dtype; only CONTROL rounds BF16 relays.
@@ -526,7 +526,7 @@ def _special_cube_inverse(
     dtype, device = k_block.dtype, k_block.device
     k = torch.zeros((batch, CHUNK_SIZE, dim), dtype=dtype, device=device)
     k[:, :rows] = k_block
-    # A2 scans natural gate steps through the zero-padded 64-row chunk, then
+    # arch22 scans natural gate steps through the zero-padded 64-row chunk, then
     # converts only valid rows to base2. Padded scan rows retain natural units.
     last = gate_block[:, -1:]
     if use_exp2:
@@ -693,7 +693,7 @@ def _reference(
                 use_exp2,
                 quantize,
             )
-            # Only A2's Cube-leaf path has this nonfinite evaluation order.
+            # Only arch22's Cube-leaf path has this nonfinite evaluation order.
             # Finite work keeps the independent triangular-solve reference.
             cube_leaf = (_as_bool(spec["use_qk_l2norm_in_kernel"])
                          and _as_bool(spec["use_gate_in_kernel"]))
@@ -914,7 +914,7 @@ def _validate_output_contract(
 
 
 @register("executor_chunk_kda_fwd_prepare_abnormal")
-@register("executor_chunk_kda_fwd_prepare_a2")
+@register("executor_chunk_kda_fwd_prepare_arch22")
 class FunctionApi(BaseApi):
     """直接消费 ATK tensor，经安装包选择的公开入口执行 Prepare。"""
 

@@ -12,6 +12,9 @@
 namespace GDN {
 namespace FinalizeHostArch22 {
 
+// 公开 GVA 上限：A2/A3 arch22 与 A5/A6 共用同一发布边界（16）。
+constexpr int64_t kMaxHeadRatio = 16;
+
 template <typename Shape>
 std::string ShapeString(const Shape &shape)
 {
