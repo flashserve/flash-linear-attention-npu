@@ -73,6 +73,17 @@ class SmokeCatalogTest(unittest.TestCase):
                     self.assertEqual(exit_status.exception.code, 2)
                     self.assertIn("invalid choice", err.getvalue())
 
+    def test_failed_group_finishes_the_operator_before_reporting_failure(self):
+        groups = [({"op": "probe", "group": name}, [{"id": 1, "name": "case"}])
+                  for name in ("first", "second", "third")]
+        with patch.object(smoke, "run_suite", side_effect=[ValueError("bad report"), None, OSError("missing")]) as run:
+            with redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit) as result:
+                smoke.run_operator(groups, self.root, 0)
+        self.assertEqual([call.args[0]["group"] for call in run.call_args_list], ["first", "second", "third"])
+        self.assertIn("probe failed groups: first, third", str(result.exception))
+        self.assertIn("bad report", errors.getvalue())
+        self.assertIn("missing", errors.getvalue())
+
     def test_empty_and_partial_model_catalogs(self):
         with patch.object(models, "HERE", self.root):
             self.assertEqual(models.plan(date(2026, 11, 28)), [])

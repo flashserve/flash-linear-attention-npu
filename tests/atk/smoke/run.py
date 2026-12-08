@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import traceback
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parents[2] / "ci"))
@@ -473,8 +474,18 @@ def reference_env(suite, cases, folder):
 
 
 def run_operator(selected, output, device):
+    failed = []
     for suite, cases in selected:
-        run_suite(suite, [seeded_case(suite["op"], c) for c in cases], output, device)
+        try:
+            run_suite(suite, [seeded_case(suite["op"], c) for c in cases], output, device)
+        except Exception:
+            # Each group has its own ATK invocation and report directory.
+            failed.append(suite["group"])
+            print(f"[CI][ATK] Failed {suite['op']}/{suite['group']} (logs: {output / suite['group']})",
+                  file=sys.stderr, flush=True)
+            traceback.print_exc()
+    if failed:
+        raise SystemExit(f"[CI][ATK] {suite['op']} failed groups: {', '.join(failed)}")
 
 
 def main():
