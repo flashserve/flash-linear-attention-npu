@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Shared entry for Actions and the SSH skill. Requires an isolated harness checkout.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+: "${CI_ACCURACY_PLATFORM:?Set a2 or a5}"
+: "${CI_MODEL_PACKAGE_VERSION:?Set the complete published version}"
+ci_root="${CI_ROOT:-/home/huangjunzhe/ci}"
+[[ "$ci_root" == /* && "$ci_root" != / ]] || { echo 'CI_ROOT must be an absolute working directory' >&2; exit 2; }
+export CI_CACHE_ROOT="$ci_root/cache_root" CI_NPU_LOCK_DIR="$ci_root/tmp/npu-locks"
+export CI_TMPDIR=/tmp/fla-model-regression
+export CI_MODEL_CHANNEL="${CI_MODEL_CHANNEL:-nightly}" CI_MODEL_CACHE_MODE="${CI_MODEL_CACHE_MODE:-auto}"
+export CI_ACCURACY_HEAD_SHA="${CI_MODEL_HARNESS_SHA:-$(git rev-parse HEAD)}"
+export CI_ACCURACY_RUN_ID="${GITHUB_RUN_ID:-${CI_ACCURACY_RUN_ID:-local-$(date +%Y%m%d-%H%M%S)-$$}}"
+export CI_ACCURACY_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-${CI_ACCURACY_RUN_ATTEMPT:-1}}"
+[[ "$CI_ACCURACY_RUN_ID" =~ ^[a-zA-Z0-9_-]+$ && "$CI_ACCURACY_RUN_ATTEMPT" =~ ^[0-9]+$ ]] || exit 2
+export CI_HOST_TMPDIR="$ci_root/results/model-regression/$CI_ACCURACY_RUN_ID-$CI_ACCURACY_RUN_ATTEMPT/$CI_ACCURACY_PLATFORM"
+case "$CI_ACCURACY_PLATFORM" in
+    a2) export CI_SOC=ascend910b CI_IMAGE="${CI_IMAGE:-fla-npu-ci:9.1.0-910b}" ;;
+    a5) export CI_SOC=ascend950 CI_IMAGE="${CI_IMAGE:-fla-npu-ci:9.1.0-950}" ;;
+    *) exit 2 ;;
+esac
+case "$CI_MODEL_CACHE_MODE" in
+    auto) export CI_CPU_REFERENCE_HOST_DIR="$CI_CACHE_ROOT/atk-reference/main" ;;
+    require) unset CI_CPU_REFERENCE_HOST_DIR ;;
+    *) echo 'Cache mode must be auto or require' >&2; exit 2 ;;
+esac
+export CI_CPU_REFERENCE_HOST_BASE="$CI_CACHE_ROOT/atk-reference/main"
+export CI_REQUIRE_PRELOADED_IMAGE=true CI_REQUIRE_HEALTHY_NPU=true
+export CI_CONTAINER_NAME="fla-model-$CI_ACCURACY_PLATFORM-$CI_ACCURACY_RUN_ID-$CI_ACCURACY_RUN_ATTEMPT"
+export CI_CONTAINER_COMMAND='bash ci/model_cases/run_package.sh'
+# This entry never selects PR/ATK cases or takes all cards on a preferred CI host.
+unset NPU_CI_PR_NUMBER CI_ATK_BASE_SHA NPU_CI_BASE_SHA CI_OPS CI_FULL_RESOURCE_RUNNER_IPS
+mkdir -p "$CI_HOST_TMPDIR"
+python3 ci/model_cases/package.py --platform "$CI_ACCURACY_PLATFORM" --version "$CI_MODEL_PACKAGE_VERSION" \
+    --channel "$CI_MODEL_CHANNEL" --report "$CI_HOST_TMPDIR/resolved-package.json"
+if [[ -n "${GITHUB_ENV:-}" ]]; then echo "MODEL_REPORT_DIR=$CI_HOST_TMPDIR" >> "$GITHUB_ENV"; fi
+set +e
+bash ci/run_ci_container.sh 2>&1 | tee "$CI_HOST_TMPDIR/execution.log"
+status=${PIPESTATUS[0]}
+set -e
+exit "$status"

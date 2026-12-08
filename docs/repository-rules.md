@@ -61,7 +61,7 @@ required Code Owners review 保证每个 PR 至少获得一名 Code Owner approv
 
 ## NPU CI 门禁
 
-常规 NPU 冒烟在第 05 项依次执行 Example/ST、变更命中的算子 ATK 和模型用例。选中的用例重新执行 NPU，并按有效输入复用 CPU 标杆。[登记、缓存与复现](../tests/atk/smoke/README.md)；分支的 KDA/GDN 模型回归在 Actions 中手动启动，见[模型任务](../ci/model_cases/README.md)。
+常规 NPU 冒烟在第 05 项执行 Example/ST 和变更命中的单算子 ATK，不执行 GDN/KDA 模型用例或查询模型 CPU 标杆。ATK 只读本机 `atk-reference/main`，未命中时仅在内存计算，不创建 PR 缓存目录。[登记、缓存与复现](../tests/atk/smoke/README.md)。完整模型清单通过 Actions 的独立[模型回归任务](../ci/model_cases/README.md)手动执行，支持精确发布包版本及源码分支。
 
 检查项的 context 名称、顺序和阶段映射统一维护在 `.github/scripts/npu_ci_checks.json`；触发、默认状态、结果发布、异常收敛和分支保护配置均读取这份定义。非默认目标分支按固定 base commit 读取其定义，尚未迁移的旧分支兼容读取原 workflow 中的 context。默认状态检查或写入异常时，workflow 失败，并尽力将当前及历史 NPU 状态写为 failure，使旧成功结果失效。
 

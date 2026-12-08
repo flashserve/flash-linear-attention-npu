@@ -17,10 +17,9 @@ class BranchModelWorkflowTest(unittest.TestCase):
         self.assertEqual(inputs["target_branch"]["type"], "string")
         job = workflow["jobs"]["models"]
         self.assertEqual(job["needs"], "resolve")
-        self.assertEqual(
-            {row["arch"] for row in job["strategy"]["matrix"]["include"]},
-            {"arch22", "arch35"},
-        )
+        self.assertEqual(job["strategy"]["matrix"], "${{ fromJSON(needs.resolve.outputs.matrix) }}")
+        self.assertEqual(inputs["source"]["default"], "package")
+        self.assertEqual(inputs["cache_mode"]["default"], "auto")
         checkouts = {step["with"]["path"]: step["with"]["ref"] for step in job["steps"]
                      if step.get("uses", "").startswith("actions/checkout@")}
         self.assertEqual(checkouts["control"], "${{ github.workflow_sha }}")
