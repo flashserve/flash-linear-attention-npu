@@ -1217,8 +1217,6 @@ __aicore__ inline void Kernel<T, IsVarlen, HasTail>::vec_prepare_qplus_kplus_kmi
 
             Add(vreg_gs1, vreg_gg1, vreg_gs1, preg_all);
             Add(vreg_gs2, vreg_gg2, vreg_gs2, preg_all);
-            // Add(vreg_gs3, vreg_gg3, vreg_gs3, preg_all);
-            // Add(vreg_gs4, vreg_gg4, vreg_gs4, preg_all);
             Add(vreg_gss3, vreg_gg3, vreg_gss3, preg_all);
             Add(vreg_gss4, vreg_gg4, vreg_gss4, preg_all);
 
@@ -1228,8 +1226,6 @@ __aicore__ inline void Kernel<T, IsVarlen, HasTail>::vec_prepare_qplus_kplus_kmi
             FusedExpSub(vreg_ngss4_exp, vreg_zero, vreg_gss4, preg_all);
             Exp(vreg_gs1_exp, vreg_gs1, preg_all);
             Exp(vreg_gs2_exp, vreg_gs2, preg_all);
-            // Exp(vreg_gs3, vreg_gs3, preg_all);
-            // Exp(vreg_gs4, vreg_gs4, preg_all);
             Exp(vreg_gss3_exp, vreg_gss3, preg_all);
             Exp(vreg_gss4_exp, vreg_gss4, preg_all);
 
