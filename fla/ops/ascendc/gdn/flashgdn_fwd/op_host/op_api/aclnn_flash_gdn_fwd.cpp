@@ -4,6 +4,7 @@
 #include "aclnn_flash_gdn_fwd.h"
 #include "aclnn_kernels/contiguous.h"
 #include "opdev/common_types.h"
+#include "opdev/format_utils.h"
 #include "opdev/make_op_executor.h"
 #include "opdev/op_executor.h"
 #include "opdev/op_log.h"
@@ -34,6 +35,37 @@ bool IsState(const aclTensor *s, int64_t n, int64_t hv)
     const auto &v = s->GetViewShape();
     return s->GetDataType() == DataType::DT_FLOAT && v.GetDimNum() == 4 &&
         v.GetDim(0) == n && v.GetDim(1) == hv && v.GetDim(2) == 128 && v.GetDim(3) == 128;
+}
+
+aclTensor *DenseView(const aclTensor *tensor, aclOpExecutor *executor)
+{
+    if (!tensor || !IsContiguous(tensor) || IsPrivateFormat(tensor->GetStorageFormat()) ||
+        IsPrivateFormat(tensor->GetViewFormat())) return nullptr;
+    auto elements=[](const op::Shape &shape, uint64_t &count) {
+        count=1;
+        if (!shape.GetDimNum()) return false;
+        for (size_t axis=0; axis<shape.GetDimNum(); ++axis) {
+            const int64_t dim=shape.GetDim(axis);
+            if (dim<=0 || count>static_cast<uint64_t>(INT64_MAX)/static_cast<uint64_t>(dim)) return false;
+            count*=static_cast<uint64_t>(dim);
+        }
+        return true;
+    };
+    uint64_t count=0, storage=0;
+    const int64_t offset=tensor->GetViewOffset();
+    if (!elements(tensor->GetViewShape(),count) || !elements(tensor->GetStorageShape(),storage) ||
+        offset<0 || static_cast<uint64_t>(offset)>storage || count>storage-static_cast<uint64_t>(offset))
+        return nullptr;
+    // Use executor-owned metadata, preserving the caller's descriptor and backing allocation.
+    auto *view=executor->CreateView(tensor,tensor->GetViewShape(),offset);
+    if (view) {
+        view->SetStorageShape(tensor->GetViewShape());
+        view->SetOriginalShape(tensor->GetViewShape());
+        view->SetStorageFormat(Format::FORMAT_ND);
+        view->SetViewFormat(Format::FORMAT_ND);
+        view->SetOriginalFormat(Format::FORMAT_ND);
+    }
+    return view;
 }
 }
 aclnnStatus aclnnFlashGdnFwdGetWorkspaceSize(
@@ -75,14 +107,18 @@ aclnnStatus aclnnFlashGdnFwdGetWorkspaceSize(
     auto *ex=owner.get();
     const aclTensor *inputs[]={q,k,v,g,beta,h0};
     for (auto &x:inputs) {
-        if (!x || IsContiguous(x)) continue;
+        if (!x) continue;
         x=l0op::Contiguous(x,ex);
         if (!x) return ACLNN_ERR_INNER_NULLPTR;
+        x=DenseView(x,ex);
+        if (!x) return Invalid("input storage","requires a contiguous logical view within declared storage");
     }
     const aclTensor *c=cu ? ex->ConvertToTensor(cu,DataType::DT_INT64) : nullptr;
     if (cu && !c) return ACLNN_ERR_INNER_NULLPTR;
+    auto *oView=DenseView(o,ex), *htView=DenseView(ht,ex);
+    if (!oView || !htView) return Invalid("output storage","requires a contiguous logical view within declared storage");
     auto rc=l0op::Launch(inputs[0],inputs[1],inputs[2],inputs[3],inputs[4],c,inputs[5],
-                         static_cast<float>(scale),o,ht,ex);
+                         static_cast<float>(scale),oView,htView,ex);
     if (rc!=ACLNN_SUCCESS) return rc;
     *workspaceSize=ex->GetWorkspaceSize();
     owner.ReleaseTo(executor);
