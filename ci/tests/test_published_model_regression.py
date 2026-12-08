@@ -1,6 +1,7 @@
 """Published-version identity, selection and complete model-report contracts."""
 from datetime import date
 import importlib.util
+import io
 import json
 from pathlib import Path
 import sys
@@ -8,6 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import zipfile
+from urllib.error import HTTPError, URLError
 
 HERE = Path(__file__).resolve().parents[1] / "model_cases"
 sys.path.insert(0, str(HERE))
@@ -68,9 +70,76 @@ class PublishedModelsTest(unittest.TestCase):
                 self.assertFalse(aggregate())
 
     def test_invalid_custom_server_selection_fails_before_dispatch(self):
-        self.assertEqual(len(workflow.matrix("both")["include"]), 2)
+        config = self.servers()
+        self.assertEqual(len(workflow.matrix("both", defaults=json.dumps(config))["include"]), 2)
         with self.assertRaises(ValueError):
-            workflow.matrix("a2", json.dumps({"a2": dict(host="179.184.3.3", arch="aarch64", labels=[])}))
+            workflow.matrix("both")
+        with self.assertRaises(ValueError):
+            workflow.matrix("a2", json.dumps({"a2": dict(config["a2"], labels=[])}))
+        custom = {"a2": dict(config["a2"], host="192.0.2.30")}
+        self.assertEqual(workflow.matrix("a2", json.dumps(custom), json.dumps(config))["include"][0]["host"], "192.0.2.30")
+        for changes in ({"ci_root": "/"}, {"ci_root": "/srv/../tmp"}, {"host": "not-an-ip"},
+                        {"arch": "unknown"}, {"labels": ["self-hosted", "linux", "X64"]}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                workflow.matrix("a2", json.dumps({"a2": dict(config["a2"], **changes)}))
+
+    def servers(self):
+        return {tier: dict(host=f"192.0.2.{number}", arch=arch, ci_root="/srv/fla-ci",
+                           labels=["self-hosted", "linux", cpu, "model-" + tier])
+                for tier, number, arch, cpu in (("a2", 10, "aarch64", "ARM64"), ("a5", 20, "x86_64", "X64"))}
+
+    def runners(self):
+        return [dict(id=i, status="online", busy=True, labels=[{"name": label.upper()} for label in server["labels"]])
+                for i, server in enumerate(self.servers().values(), 1)]
+
+    def test_runner_labels_must_match_exactly_one_online_registered_node(self):
+        def result():
+            return workflow.matrix("both", defaults=json.dumps(self.servers()))
+        runners = self.runners()
+        self.assertEqual([r["runner_id"] for r in workflow.bind_runners(result(), runners)["include"]], [1, 2])
+        # Offline duplicates count too; otherwise routing changes when they reconnect.
+        for inventory in ([], runners[1:], [dict(runners[0], status="offline"), runners[1]],
+                          runners + [dict(runners[0], id=3, status="offline")]):
+            with self.subTest(inventory=inventory), self.assertRaises(ValueError):
+                workflow.bind_runners(result(), inventory)
+
+    def test_runner_inventory_reads_every_page_and_fails_closed(self):
+        runners = self.runners()
+        pages = [io.BytesIO(json.dumps(dict(total_count=2, runners=[r])).encode()) for r in runners]
+        with patch.object(workflow, "urlopen", side_effect=pages) as request:
+            self.assertEqual(workflow.registered_runners("owner/repo", "test-credential"), runners)
+            self.assertIn("page=2", request.call_args_list[1].args[0].full_url)
+        with self.assertRaises(ValueError):
+            workflow.registered_runners("owner/repo", "")
+        for error in (HTTPError("https://api.github.com", 403, "denied", {}, None), URLError("unreachable")):
+            with patch.object(workflow, "urlopen", side_effect=error), self.assertRaises(ValueError) as caught:
+                workflow.registered_runners("owner/repo", "test-credential")
+            self.assertNotIn("test-credential", str(caught.exception))
+        for inventory in ([], [runners[0], runners[0]]):
+            with patch.object(workflow, "urlopen", return_value=io.BytesIO(json.dumps(dict(total_count=2, runners=inventory)).encode())), \
+                    self.assertRaises(ValueError):
+                workflow.registered_runners("owner/repo", "test-credential")
+
+    def test_prepare_rejects_ambiguous_routing_before_resolving_packages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            env = dict(MODEL_PLATFORMS="both", MODEL_SOURCE="package", MODEL_DEFAULT_SERVERS=json.dumps(self.servers()),
+                       MODEL_SERVERS="", MODEL_RUNNER_READ_TOKEN="test-credential", GITHUB_REPOSITORY="owner/repo",
+                       GITHUB_OUTPUT=str(output), CI_MODEL_PACKAGE_VERSION="26.11.0", CI_MODEL_CHANNEL="release")
+            runners = self.runners()
+            with patch.dict(workflow.os.environ, env), patch.object(sys, "argv", ["workflow.py", "prepare"]), \
+                    patch.object(workflow, "registered_runners", return_value=runners + [dict(runners[0], id=3)]), \
+                    patch.object(workflow, "resolve") as resolve, self.assertRaises(ValueError):
+                workflow.main()
+            self.assertFalse(output.exists())
+            resolve.assert_not_called()
+            with patch.dict(workflow.os.environ, env), patch.object(sys, "argv", ["workflow.py", "prepare"]), \
+                    patch.object(workflow, "registered_runners", return_value=runners), patch.object(workflow, "resolve") as resolve:
+                workflow.main()
+            rows = json.loads(output.read_text().removeprefix("matrix="))["include"]
+            self.assertEqual([r["runner_id"] for r in rows], [1, 2])
+            self.assertEqual(resolve.call_count, 2)
+            self.assertNotIn("test-credential", output.read_text())
 
     def test_case_timeout_is_recorded_and_later_case_runs(self):
         from types import SimpleNamespace

@@ -4,24 +4,20 @@ from datetime import date
 import ipaddress
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import sys
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 from package import resolve, validate_version
 from run import plan
 
-DEFAULT_SERVERS = {
-    "a2": {"host": "179.184.3.3", "arch": "aarch64", "labels":
-           ["self-hosted", "linux", "ARM64", "npu", "flash-linear-attention-npu", "fla-ci-standby"]},
-    "a5": {"host": "179.228.2.2", "arch": "x86_64", "labels":
-           ["self-hosted", "linux", "X64", "npu", "ascend950", "flash-linear-attention-npu-a5", "fla-ci-preferred"]},
-}
-
-
-def matrix(platforms, custom=""):
+def matrix(platforms, custom="", defaults=""):
     if platforms not in ("both", "a2", "a5"):
         raise ValueError("Platforms must be both, a2 or a5")
-    servers = json.loads(custom) if custom else DEFAULT_SERVERS
+    if not (custom or defaults):
+        raise ValueError("Configure MODEL_REGRESSION_SERVERS or supply the servers input")
+    servers = json.loads(custom or defaults)
     rows = []
     for tier in (("a2", "a5") if platforms == "both" else (platforms,)):
         server = servers[tier]
@@ -31,11 +27,61 @@ def matrix(platforms, custom=""):
             raise ValueError("Each selected server needs a non-empty runner label array")
         if server["arch"] not in ("aarch64", "x86_64"):
             raise ValueError("Unsupported server CPU architecture")
+        cpu_label = "arm64" if server["arch"] == "aarch64" else "x64"
+        if not {"self-hosted", "linux", cpu_label} <= {label.lower() for label in labels}:
+            raise ValueError("Runner labels must include self-hosted, Linux and the selected CPU architecture")
+        root = PurePosixPath(server["ci_root"])
+        if (not root.is_absolute() or ".." in root.parts or str(root) in ("/", "/home", "/tmp")
+                or any(c in str(root) for c in "\r\n")):
+            raise ValueError("ci_root must be a dedicated absolute CI directory")
         rows.append(dict(platform=tier, arch="arch22" if tier == "a2" else "arch35",
-                         host=server["host"], cpu=server["arch"], labels=labels,
+                         host=server["host"], cpu=server["arch"], labels=labels, ci_root=str(root),
                          soc="ascend910b" if tier == "a2" else "ascend950",
                          image="fla-npu-ci:9.1.0-910b" if tier == "a2" else "fla-npu-ci:9.1.0-950"))
     return {"include": rows}
+
+
+def registered_runners(repository, token):
+    """Read all pages with a preparation-only credential; never send it to a runner."""
+    if not token:
+        raise ValueError("MODEL_RUNNER_READ_TOKEN is required for live runner selection checks")
+    if len(repository.split("/")) != 2 or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._/" for c in repository):
+        raise ValueError("Invalid GitHub repository name")
+    runners = []
+    page = 1
+    while True:
+        request = Request(f"https://api.github.com/repos/{repository}/actions/runners?per_page=100&page={page}",
+                          headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"})
+        try:
+            with urlopen(request, timeout=30) as response:
+                data = json.load(response)
+        except HTTPError as exc:
+            raise ValueError(f"Runner inventory request failed (HTTP {exc.code}); check Administration: read permission") from None
+        except URLError:
+            raise ValueError("Runner inventory request failed; no model jobs will be dispatched") from None
+        batch = data["runners"]
+        runners.extend(batch)
+        if len(runners) == data["total_count"]:
+            if len({r["id"] for r in runners}) != len(runners):
+                raise ValueError("Runner inventory contains duplicate IDs; retry preparation")
+            return runners
+        if not batch or len(runners) > data["total_count"]:
+            raise ValueError("Runner inventory changed or is incomplete; retry preparation")
+        page += 1
+
+
+def bind_runners(result, runners):
+    """Count offline matches too: coming back online must not change the route."""
+    for row in result["include"]:
+        wanted = {label.lower() for label in row["labels"]}
+        matches = [r for r in runners if wanted <= {label["name"].lower() for label in r["labels"]}]
+        if len(matches) != 1:
+            raise ValueError(f"{row['platform']}: expected exactly one registered runner, found {len(matches)}; use a unique label")
+        runner = matches[0]
+        if runner["status"] != "online":
+            raise ValueError(f"{row['platform']}: the selected runner is offline")
+        row["runner_id"] = runner["id"]
+    return result
 
 
 def aggregate(root, platforms, version, head_sha, run_id, attempt):
@@ -73,7 +119,8 @@ def main():
     selected = os.getenv("MODEL_PLATFORMS", "both")
     version = os.getenv("CI_MODEL_PACKAGE_VERSION", "")
     if args.action == "prepare":
-        result = matrix(selected, os.getenv("MODEL_SERVERS", ""))
+        result = matrix(selected, os.getenv("MODEL_SERVERS", ""), os.getenv("MODEL_DEFAULT_SERVERS", ""))
+        bind_runners(result, registered_runners(os.environ["GITHUB_REPOSITORY"], os.getenv("MODEL_RUNNER_READ_TOKEN", "")))
         if os.environ["MODEL_SOURCE"] == "package":
             channel = os.environ["CI_MODEL_CHANNEL"]
             validate_version(version, channel)

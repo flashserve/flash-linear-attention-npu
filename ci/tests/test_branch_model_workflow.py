@@ -25,3 +25,10 @@ class BranchModelWorkflowTest(unittest.TestCase):
         self.assertEqual(checkouts["control"], "${{ github.workflow_sha }}")
         self.assertEqual(checkouts["control/target"], "${{ needs.resolve.outputs.sha }}")
         self.assertEqual(job["env"]["CI_ACCURACY_HEAD_SHA"], checkouts["control/target"])
+        self.assertEqual(job["env"]["CI_ROOT"], "${{ matrix.ci_root }}")
+        prepare = workflow["jobs"]["resolve"]
+        self.assertEqual(prepare["environment"], "model-regression-control")
+        selection = next(step for step in prepare["steps"] if step.get("id") == "matrix")
+        self.assertEqual(selection["env"]["MODEL_DEFAULT_SERVERS"], "${{ vars.MODEL_REGRESSION_SERVERS }}")
+        self.assertIn("secrets.MODEL_RUNNER_READ_TOKEN", selection["env"]["MODEL_RUNNER_READ_TOKEN"])
+        self.assertNotIn("MODEL_RUNNER_READ_TOKEN", str(job))

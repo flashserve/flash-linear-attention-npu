@@ -20,7 +20,7 @@ gh workflow run model-regression.yml --ref main \
 
 ```mermaid
 flowchart TD
-    A[手动填写完整版本] --> B[校验双平台包与服务器]
+    A[手动填写完整版本] --> B[检查唯一且在线的 runner 与双平台包]
     B --> C[A2 安装 wheel 并执行 44 条模型]
     B --> D[A5 安装 wheel 并执行 44 条模型]
     C --> E[校验完整性并汇总]
@@ -29,23 +29,56 @@ flowchart TD
 
 ## 服务器与本机入口
 
-默认 A2 为 `ubuntu@179.184.3.3`（ARM64），A5 为 `cann@179.228.2.2`（x86_64）。CI 根目录统一 `/home/huangjunzhe/ci`。Actions 按 runner 标签路由，并核对宿主 IP 与 CPU 架构；不会在错误机器上继续执行。使用其他机器时填写 `servers` JSON，包括所选平台的 host、arch 和 runner labels，例如：
+真实服务器地址、账号和工作目录保留在部署配置及本地 skill 中。仓库 Actions Variable `MODEL_REGRESSION_SERVERS` 保存默认服务器 JSON；`servers` 输入非空时完整覆盖默认配置，只需包含所选平台。每个平台提供 `host`（IP）、`arch`、`ci_root`（专用绝对目录）及 `labels`，匿名示例如下：
 
 ```json
-{"a2":{"host":"192.0.2.10","arch":"aarch64","labels":["self-hosted","linux","my-model-a2"]}}
+{"a2":{"host":"192.0.2.10","arch":"aarch64","ci_root":"/srv/fla-ci","labels":["self-hosted","linux","ARM64","fla-model-a2"]},"a5":{"host":"192.0.2.20","arch":"x86_64","ci_root":"/srv/fla-ci","labels":["self-hosted","linux","X64","fla-model-a5"]}}
 ```
 
-建议部署时为每台机器配置唯一自定义标签；默认标签匹配现有 CI 池，IP 守卫拒绝池内其他机器。runner 需预置对应 CI 镜像；任务不修改服务或临时构建镜像。任务复用 CI 的物理 NPU 锁，避免抢同一卡。
+部署时只给选定 A2 runner 添加 `fla-model-a2`，只给选定 A5 runner 添加 `fla-model-a5`，保留原有 CI 标签。准备阶段通过 GitHub API 分页读取全部仓库 runner，按大小写不敏感的完整标签集合匹配：零匹配、多匹配（包括离线节点）、唯一节点离线、API 不可访问均在分派前失败；在线但繁忙的唯一节点正常排队。执行时仍核对宿主 IP 和 CPU 架构，以拦截预检后配置漂移。
+
+准备 job 使用 `model-regression-control` Environment，该环境的部署分支规则应只允许默认分支。环境 Secret `MODEL_RUNNER_READ_TOKEN` 提供 runner 清单读取凭据；推荐仅授予目标仓库 `Administration: read` 的 fine-grained token，普通工作流 `GITHUB_TOKEN` 不具备此权限。该凭据只进入 GitHub-hosted 准备步骤，不进入 matrix、artifact、容器或 NPU job。账号、IP 和目录不是凭据，仍不应写入公开教程。
+
+runner 需预置对应 CI 镜像；任务不修改服务或临时构建镜像。任务复用 CI 的物理 NPU 锁，避免抢同一卡。
 
 在独立测试代码 checkout 中，SSH skill 和 Actions 共用以下入口：
 
 ```bash
-CI_ACCURACY_PLATFORM=a2 CI_MODEL_CHANNEL=nightly \
+CI_ROOT="$MODEL_CI_ROOT" CI_ACCURACY_PLATFORM=a2 CI_MODEL_CHANNEL=nightly \
 CI_MODEL_PACKAGE_VERSION=0.dev20261208+main.da487f9 \
 bash ci/model_cases/run_host.sh
 ```
 
-可通过 `CI_ROOT` 和 `CI_IMAGE` 设置自定义根目录、平台镜像。源码归档调用还需传入归档对应的 `CI_MODEL_HARNESS_SHA`。报告位于 `<CI_ROOT>/results/model-regression/<run>-<attempt>/<platform>/`。
+先将示例中的 `MODEL_CI_ROOT` 设置为部署配置中的专用根目录；`CI_ROOT` 必填，无机器路径回退。`CI_IMAGE` 可覆盖平台默认镜像。源码归档调用还需传入归档对应的 `CI_MODEL_HARNESS_SHA`。报告位于 `<CI_ROOT>/results/model-regression/<run>-<attempt>/<platform>/`。
+
+## 环境变量契约
+
+下表中的新增开关只影响手动模型回归，不改变普通 PR 的模型执行策略。Actions 由显式输入覆盖默认值；SSH skill 将用户选择写入独立 launcher 的环境，不修改宿主登录环境。
+
+| 环境变量 | 默认值与来源 | 消费方、优先级 | 缺失或非法值 |
+|---|---|---|---|
+| `CI_MODEL_CACHE_MODE` | `auto`，Actions `cache_mode` / skill 参数 | `run_host.sh` 选择 main 读写挂载，`cpu_refs.py` 执行策略；显式值优先 | 仅 `auto`、`require`；其他值失败，不能自动降级 |
+| `CI_MODEL_CASE_TIMEOUT` | 3600 秒；Actions 固定为 3600 | `run.py`；直接调用时 `--case-timeout` 高于环境变量 | 必须是正整数，否则参数解析失败 |
+| `CI_MODEL_PACKAGE_VERSION` | 包模式无默认值；分支模式为空 | `run_host.sh` / `package.py` / 报告汇总；Actions `package_version` 或 skill `--version` | 包模式必须完整版本号，缺失、范围和通配符均失败 |
+| `CI_MODEL_CHANNEL` | `nightly` | `package.py` 选镜像目录；显式 `nightly/release` 优先 | 其他值失败；渠道内不存在精确 wheel 也失败 |
+| `MODEL_PLATFORMS` | `both` | `workflow.py` 准备和汇总；来自 Actions `platforms` | 仅 `both`、`a2`、`a5`，非法值失败 |
+| `MODEL_SERVERS` | 空串 | `workflow.py`；非空时整份覆盖 `MODEL_DEFAULT_SERVERS` | JSON、IP、架构、标签或专用目录非法均失败，不回退默认服务器 |
+| `MODEL_DEFAULT_SERVERS` | Actions Variable `MODEL_REGRESSION_SERVERS`；无内置机器 | `workflow.py`；仅 `MODEL_SERVERS` 为空时使用 | 两者均为空、缺所选平台时失败 |
+| `MODEL_RUNNER_READ_TOKEN` | 同名 Environment Secret；无默认值 | 仅 `workflow.py` 准备阶段调用 runner 只读 API | 缺失、权限不足、网络异常或清单不完整均失败，不跳过唯一性检查 |
+
+生命周期：workflow 输入只作用于当前 run，重跑使用本次输入；准备阶段凭据随该步骤结束释放。容器只接收四个 `CI_MODEL_*` 执行参数，不接收 `MODEL_RUNNER_READ_TOKEN`。skill 的 launcher 环境随远端任务退出结束，本地状态文件仅保存所选配置和报告身份，不保存密码或 token。回退到默认策略时删除可选覆盖，保留必需的版本号、服务器部署配置和读取凭据；禁用独立回归时停止手动分派，无需删除 main CPU 缓存。
+
+沿用的内部变量按职责传递，未引入第二套配置来源：
+
+| 变量 | 本入口中的职责 |
+|---|---|
+| `CI_ROOT`、`CI_CACHE_ROOT`、`CI_HOST_TMPDIR`、`CI_TMPDIR` | 根目录来自部署配置；host 入口派生缓存和本次报告目录，后两项分别为宿主/容器路径 |
+| `CI_CPU_REFERENCE_HOST_DIR`、`CI_CPU_REFERENCE_HOST_BASE`、`CI_CPU_REFERENCE_DIR`、`CI_CPU_REFERENCE_BASE` | host 与容器两侧的 main 缓存路径；auto 可写，require 只读，PR 写参数被强制清空 |
+| `CI_ACCURACY_HEAD_SHA`、`CI_ACCURACY_RUN_ID`、`CI_ACCURACY_RUN_ATTEMPT` | 固定代码和运行身份；Actions run/attempt 优先于 host 自定义值，SSH 使用状态文件中的标识 |
+| `CI_CONTAINER_COMMAND`、`CI_CONTAINER_NAME`、`CI_REQUIRE_PRELOADED_IMAGE`、`CI_SOC` | host 固定包模式入口、独立容器名、要求已有镜像及平台；不允许通过前一任务残留参数改变运行内容 |
+| `ASCEND_HOME_PATH`、`ATEN_CPU_CAPABILITY`、`ATK_TASK_OUTPUT_PATH` | CANN 初始化提供环境来源；模型入口固定 CPU 计算能力设置，并派生当前任务的 ATK 输出目录 |
+
+验证矩阵覆盖 A2/A5、默认/自定义服务器、未设置与非法参数、分页读取、零/多/离线匹配和 API 权限失败；主机入口检查 auto/require 挂载、运行身份和 PR 环境隔离。A3 不在本任务支持范围。首次 NPU 全量回归独立触发，CPU 合约测试不代表模型精度验收。
 
 ## 唯一 main CPU 缓存
 

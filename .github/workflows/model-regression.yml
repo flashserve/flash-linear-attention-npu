@@ -32,7 +32,7 @@ on:
         type: string
         default: main
       servers:
-        description: 留空使用 A2 184.3.3 与 A5 228.2.2；自定义 JSON 见模型 README
+        description: 留空使用部署配置中的默认服务器；自定义 JSON 见模型 README
         type: string
         default: ''
 
@@ -47,6 +47,7 @@ jobs:
   resolve:
     name: 确认待测版本和服务器
     runs-on: ubuntu-latest
+    environment: model-regression-control
     outputs:
       sha: ${{ steps.version.outputs.sha }}
       matrix: ${{ steps.matrix.outputs.matrix }}
@@ -83,6 +84,8 @@ jobs:
           MODEL_SOURCE: ${{ inputs.source }}
           MODEL_PLATFORMS: ${{ inputs.platforms }}
           MODEL_SERVERS: ${{ inputs.servers }}
+          MODEL_DEFAULT_SERVERS: ${{ vars.MODEL_REGRESSION_SERVERS }}
+          MODEL_RUNNER_READ_TOKEN: ${{ secrets.MODEL_RUNNER_READ_TOKEN }}
           CI_MODEL_PACKAGE_VERSION: ${{ inputs.package_version }}
           CI_MODEL_CHANNEL: ${{ inputs.channel }}
         run: python3 ci/model_cases/workflow.py prepare
@@ -96,9 +99,9 @@ jobs:
     runs-on: ${{ matrix.labels }}
     timeout-minutes: 960
     env:
-      CI_ROOT: /home/huangjunzhe/ci
-      CI_CACHE_ROOT: /home/huangjunzhe/ci/cache_root
-      CI_NPU_LOCK_DIR: /home/huangjunzhe/ci/tmp/npu-locks
+      CI_ROOT: ${{ matrix.ci_root }}
+      CI_CACHE_ROOT: ${{ matrix.ci_root }}/cache_root
+      CI_NPU_LOCK_DIR: ${{ matrix.ci_root }}/tmp/npu-locks
       CI_ACCURACY_PLATFORM: ${{ matrix.platform }}
       CI_ACCURACY_HEAD_SHA: ${{ needs.resolve.outputs.sha }}
       CI_SOC: ${{ matrix.soc }}
@@ -110,7 +113,7 @@ jobs:
       CI_MODEL_CHANNEL: ${{ inputs.channel }}
       CI_MODEL_CACHE_MODE: ${{ inputs.cache_mode }}
       CI_MODEL_CASE_TIMEOUT: '3600'
-      MODEL_REPORT_DIR: /home/huangjunzhe/ci/results/model-regression/${{ github.run_id }}-${{ github.run_attempt }}/${{ matrix.platform }}
+      MODEL_REPORT_DIR: ${{ matrix.ci_root }}/results/model-regression/${{ github.run_id }}-${{ github.run_attempt }}/${{ matrix.platform }}
     steps:
       - name: 核对所选服务器
         env:
@@ -118,7 +121,7 @@ jobs:
           EXPECTED_CPU: ${{ matrix.cpu }}
         run: |
           set -euo pipefail
-          hostname -I | tr ' ' '\n' | grep -Fx -- "$EXPECTED_HOST"
+          hostname -I | tr ' ' '\n' | grep -Fxq -- "$EXPECTED_HOST"
           test "$(uname -m)" = "$EXPECTED_CPU"
       - name: 检出固定测试代码
         uses: actions/checkout@v5

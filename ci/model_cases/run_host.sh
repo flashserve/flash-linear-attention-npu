@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 : "${CI_ACCURACY_PLATFORM:?Set a2 or a5}"
 : "${CI_MODEL_PACKAGE_VERSION:?Set the complete published version}"
-ci_root="${CI_ROOT:-/home/huangjunzhe/ci}"
+ci_root="${CI_ROOT:?Set the dedicated CI root from the deployment configuration}"
 [[ "$ci_root" == /* && "$ci_root" != / ]] || { echo 'CI_ROOT must be an absolute working directory' >&2; exit 2; }
 export CI_CACHE_ROOT="$ci_root/cache_root" CI_NPU_LOCK_DIR="$ci_root/tmp/npu-locks"
 export CI_TMPDIR=/tmp/fla-model-regression

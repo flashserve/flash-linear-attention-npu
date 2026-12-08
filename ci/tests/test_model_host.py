@@ -27,7 +27,7 @@ class ModelHostTest(unittest.TestCase):
                 env = dict(os.environ, CI_ROOT=str(root / "ci root"), CI_ACCURACY_PLATFORM="a2",
                     CI_MODEL_PACKAGE_VERSION="0.dev20261208+main.da487f9", CI_MODEL_HARNESS_SHA="a" * 40,
                     CI_MODEL_CACHE_MODE=mode, CI_ACCURACY_RUN_ID="test", CI_ACCURACY_RUN_ATTEMPT="1",
-                    NPU_CI_PR_NUMBER="1532", CI_FULL_RESOURCE_RUNNER_IPS="179.184.3.3", RECORD=str(record))
+                    NPU_CI_PR_NUMBER="1532", CI_FULL_RESOURCE_RUNNER_IPS="192.0.2.10", RECORD=str(record))
                 for name in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_ENV"):
                     env.pop(name, None)
                 result = subprocess.run(["bash", str(scripts / "run_host.sh")], env=env, capture_output=True, text=True)
@@ -43,6 +43,12 @@ class ModelHostTest(unittest.TestCase):
                 self.assertNotIn("NPU_CI_PR_NUMBER", actual)
                 self.assertNotIn("CI_FULL_RESOURCE_RUNNER_IPS", actual)
                 self.assertTrue(Path(actual["CI_HOST_TMPDIR"]).is_relative_to(root / "ci root/results/model-regression"))
+                record.unlink()
+                env.pop("CI_ROOT")
+                missing_root = subprocess.run(["bash", str(scripts / "run_host.sh")], env=env, capture_output=True, text=True)
+                self.assertNotEqual(missing_root.returncode, 0)
+                self.assertIn("CI_ROOT", missing_root.stderr)
+                self.assertFalse(record.exists())
 
 
 if __name__ == "__main__":
