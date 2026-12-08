@@ -136,8 +136,12 @@ public:
                                          uint64_t destinationOffset, uint32_t validRows)
     {
         auto data = Local<bfloat16_t>();
-        Duplicate(data.template ReinterpretCast<uint32_t>(), uint32_t{0}, kRows * kHeadDim / 2);
-        Fence<HardEvent::V_MTE2>();
+        // 完整行由 DMA 全量覆盖；仅尾块缺少的行需要初始化。
+        if (validRows < kRows) {
+            Duplicate(data[validRows * kHeadDim].template ReinterpretCast<uint32_t>(), uint32_t{0},
+                      (kRows - validRows) * kHeadDim / 2);
+            Fence<HardEvent::V_MTE2>();
+        }
         if (validRows != 0) {
             auto src = Global<bfloat16_t>(source);
             const DataCopyPadExtParams<bfloat16_t> padding{false, 0, 0, 0};
@@ -167,8 +171,10 @@ public:
     {
         auto padded = Local<float>(kScalarBase);
         auto dense = Local<float>(kDenseBase);
-        Duplicate(padded, 0.0f, kRows * 8);
-        Fence<HardEvent::V_MTE2>();
+        if (validRows < kRows) {
+            Duplicate(padded[validRows * 8], 0.0f, (kRows - validRows) * 8);
+            Fence<HardEvent::V_MTE2>();
+        }
         if (validRows != 0) {
             auto src = Global<float>(source);
             const DataCopyPadExtParams<float> padding{true, 0, 7, 0.0f};
