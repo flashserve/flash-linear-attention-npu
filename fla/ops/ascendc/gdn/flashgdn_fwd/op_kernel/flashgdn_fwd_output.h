@@ -63,7 +63,26 @@ public:
 
     __aicore__ inline void Process()
     {
-        if ASCEND_IS_AIC { Base::Process(); }
+        if ASCEND_IS_AIC {
+            // 原 overlap 只消费 scheduler 的 offset，不依赖 cu/变长元数据。
+            // 局部 BNSD 池的 BT64/K128/V128 也满足每个乘法仅一个 L1 K tile。
+            constexpr uint32_t part = BlockMmadQKOvl::L1A_TILE_SIZE + BlockMmadQKOvl::L1B_TILE_SIZE;
+            constexpr uint32_t qhOffset = BlockMmadQKOvl::L0C_TILE_SIZE;
+            constexpr uint32_t avOffset = 2 * BlockMmadQKOvl::L0C_TILE_SIZE;
+            static_assert(3 * part <= ArchTag::L1_SIZE, "Three O overlap instances must fit L1");
+            static_assert(BlockMmadQHOvl::L1A_TILE_SIZE + BlockMmadQHOvl::L1B_TILE_SIZE <= part &&
+                          BlockMmadAttenVNEWOvl::L1A_TILE_SIZE + BlockMmadAttenVNEWOvl::L1B_TILE_SIZE <= part,
+                          "Each O overlap instance must fit its L1 partition");
+            static_assert(FlashGdn::kHeadDim <= BlockMmadQKOvl::L1_TILE_K &&
+                          FlashGdn::kHeadDim <= BlockMmadQHOvl::L1_TILE_K &&
+                          FlashGdn::kChunkSize <= BlockMmadAttenVNEWOvl::L1_TILE_K,
+                          "Split preload/compute requires one L1 K tile");
+            static_assert(qhOffset + BlockMmadQHOvl::L0C_TILE_SIZE <= avOffset &&
+                          avOffset + BlockMmadAttenVNEWOvl::L0C_TILE_SIZE <= ArchTag::L0C_SIZE,
+                          "QK/QH/AV must own disjoint L0C slots");
+            Base::ProcessOverlapVarlen<BlockMmadQKOvl, BlockMmadQHOvl, BlockMmadAttenVNEWOvl,
+                part, qhOffset, avOffset>(AscendC::GetBlockIdx(), AscendC::GetBlockNum());
+        }
         if ASCEND_IS_AIV {
             // 与原 O Process 的 AIV 编排保持同一 stream/flag 顺序。
             const uint32_t coreIdx = AscendC::GetBlockIdx();
