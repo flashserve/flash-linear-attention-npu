@@ -347,17 +347,12 @@ if grep -F 'ci/model_cases/run.py' "$test_root"/*/commands.log; then
     echo "Unselected model cases were invoked" >&2
     exit 1
 fi
-CI_MODEL_CASES=case1 CI_ACCURACY_PLATFORM=a2 \
-    run_case model-only all false 0 success success,success,success,success,success true
-grep -q 'ci/model_cases/run.py .*--selected case1' "$test_root/model-only/commands.log"
+# A stale caller must not re-enable model cases in the PR pipeline.
 CI_MODEL_CASES=case1 CI_ACCURACY_PLATFORM=a2 CI_ATK_SMOKE_OPS=chunk_fwd_h \
-    run_case model-after-atk all false 1 failure success,success,success,success,failure true model-smoke
-log="$test_root/model-after-atk/commands.log"
-atk_line=$(grep -n -m1 'tests/atk/smoke/run.py run' "$log" | cut -d: -f1)
-model_line=$(grep -n -m1 'ci/model_cases/run.py .*--selected case1' "$log" | cut -d: -f1)
-(( atk_line < model_line ))
-CI_MODEL_CASES=case1 CI_ACCURACY_PLATFORM=a2 CI_ATK_SMOKE_OPS=chunk_fwd_h \
-    run_case atk-failed-model-selected all false 1 failure success,success,success,success,failure true atk-smoke
-grep -q 'ci/model_cases/run.py .*--selected case1' "$test_root/atk-failed-model-selected/commands.log"
+    run_case stale-model-input all false 0 success success,success,success,success,success true
+if grep -F 'ci/model_cases/run.py' "$test_root"/*/commands.log; then
+    echo "PR pipeline invoked model cases" >&2
+    exit 1
+fi
 
 echo "run_checks stage pipeline integration tests passed"

@@ -378,17 +378,23 @@ mount_args=(
     -w /workspace/repo
 )
 smoke_cache_args=()
-# Older protected workflow revisions only pass the PR number during rollout.
+# PRs only read the shared main cache, including during protected-workflow rollout.
+# Only trusted cache-maintenance/model jobs may opt into writing this same directory.
+reference_main="$cache_root/atk-reference/main"
 if [[ "${NPU_CI_PR_NUMBER:-}" =~ ^[1-9][0-9]*$ ]]; then
-    : "${CI_CPU_REFERENCE_HOST_DIR:=$cache_root/atk-reference/pr-$NPU_CI_PR_NUMBER}"
-    : "${CI_CPU_REFERENCE_HOST_BASE:=$cache_root/atk-reference/main}"
+    CI_CPU_REFERENCE_HOST_DIR=""
+    CI_CPU_REFERENCE_HOST_BASE="$reference_main"
 fi
-if [[ -n "${CI_CPU_REFERENCE_HOST_DIR:-}" ]] && mkdir -p "$CI_CPU_REFERENCE_HOST_DIR"; then
-    mount_args+=(-v "$CI_CPU_REFERENCE_HOST_DIR:/ci-cpu-reference")
+if [[ -n "${CI_CPU_REFERENCE_HOST_DIR:-}" ]]; then
+    if [[ "$(realpath -m "$CI_CPU_REFERENCE_HOST_DIR")" != "$(realpath -m "$reference_main")" ]]; then
+        echo "[CI][ERROR] Persistent CPU references must use $reference_main" >&2
+        exit 2
+    fi
+    mkdir -p "$reference_main"
+    mount_args+=(-v "$reference_main:/ci-cpu-reference")
     smoke_cache_args+=(-e CI_CPU_REFERENCE_DIR=/ci-cpu-reference)
-fi
-if [[ -d "${CI_CPU_REFERENCE_HOST_BASE:-}" ]]; then
-    mount_args+=(-v "$CI_CPU_REFERENCE_HOST_BASE:/ci-cpu-reference-base:ro")
+elif [[ -d "$reference_main" ]]; then
+    mount_args+=(-v "$reference_main:/ci-cpu-reference-base:ro")
     smoke_cache_args+=(-e CI_CPU_REFERENCE_BASE=/ci-cpu-reference-base)
 fi
 runtime_image="$image"
@@ -402,7 +408,6 @@ if [[ -n "${CI_SMOKE_CACHE_HOST_DIR:-}" ]] && mkdir -p "$CI_SMOKE_CACHE_HOST_DIR
     fi
 fi
 atk_smoke_ops=""
-model_ids=""
 # The workflow supplies the first parent of the merge actually being tested.
 # ops=... diagnostics only compile and do not enter the runtime stage.
 atk_base="${CI_ATK_BASE_SHA:-${NPU_CI_BASE_SHA:-}}"
@@ -415,8 +420,6 @@ if [[ -n "$atk_base" && "${CI_STAGE:-all}" == "all" && -z "${CI_OPS:-}" ]]; then
     esac
     atk_smoke_ops="$(python3 tests/atk/smoke/run.py affected --platform "$atk_arch" \
         --git-range "$atk_base" HEAD)"
-    model_ids="$(python3 ci/model_cases/affected.py --base "$atk_base" --platform "$platform")"
-    echo "[CI][MODELS] Selected on ${platform^^}: ${model_ids//$'\n'/ }"
     if [[ -n "$atk_smoke_ops" ]]; then
         echo "[CI][ATK] ${platform^^}: ${atk_smoke_ops//$'\n'/ }"
     else
@@ -485,8 +488,11 @@ docker run --rm \
     -e CI_SOC="${CI_SOC:-${NPU_SOC}}" \
     -e CI_OPS="${CI_OPS:-}" \
     -e CI_ATK_BASE_SHA="$atk_base" \
-    -e CI_MODEL_CASES="$model_ids" \
     -e CI_ATK_SMOKE_OPS="$atk_smoke_ops" \
+    -e CI_MODEL_PACKAGE_VERSION="${CI_MODEL_PACKAGE_VERSION:-}" \
+    -e CI_MODEL_CHANNEL="${CI_MODEL_CHANNEL:-nightly}" \
+    -e CI_MODEL_CACHE_MODE="${CI_MODEL_CACHE_MODE:-auto}" \
+    -e CI_MODEL_CASE_TIMEOUT="${CI_MODEL_CASE_TIMEOUT:-3600}" \
     -e CI_JOBS="${CI_JOBS:-}" \
     -e CI_CPACK_JOBS="${CI_CPACK_JOBS:-}" \
     -e CI_FORCE_CLEAN_CACHE="${CI_FORCE_CLEAN_CACHE:-false}" \

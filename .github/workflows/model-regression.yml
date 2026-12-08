@@ -1,107 +1,189 @@
 name: NPU 模型回归
-run-name: 模型回归 · ${{ inputs.target_branch }}
+run-name: 模型回归 · ${{ inputs.source == 'package' && inputs.package_version || inputs.target_branch }}
 
 on:
   workflow_dispatch:
     inputs:
-      target_branch:
-        description: "本仓库的目标分支名（支持 release 和带 / 的分支）"
+      source:
+        description: 待测来源（周度回归选择 package）
+        type: choice
+        options: [package, branch]
+        default: package
+      package_version:
+        description: 完整发布版本号（Daily 必须包含日期和提交号）
         type: string
-        required: true
+      channel:
+        description: 镜像发布渠道
+        type: choice
+        options: [nightly, release]
+        default: nightly
+      platforms:
+        description: 验证平台
+        type: choice
+        options: [both, a2, a5]
+        default: both
+      cache_mode:
+        description: auto 复用并补齐；require 仅复用，缺失时报错
+        type: choice
+        options: [auto, require]
+        default: auto
+      target_branch:
+        description: 仅 branch 模式使用的本仓分支
+        type: string
         default: main
+      servers:
+        description: 留空使用部署配置中的默认服务器；自定义 JSON 见模型 README
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
+concurrency:
+  group: model-regression-${{ github.repository }}
+  cancel-in-progress: false
+
 jobs:
   resolve:
-    name: 确认分支与测试版本
+    name: 确认待测版本和服务器
     runs-on: ubuntu-latest
+    environment: model-regression-control
     outputs:
-      sha: ${{ steps.branch.outputs.sha }}
+      sha: ${{ steps.version.outputs.sha }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.workflow_sha }}
-          sparse-checkout: .github/scripts
           persist-credentials: false
-      - id: branch
+      - id: version
         uses: actions/github-script@v8
         env:
+          MODEL_SOURCE: ${{ inputs.source }}
           TARGET_BRANCH: ${{ inputs.target_branch }}
+          HARNESS_SHA: ${{ github.workflow_sha }}
         with:
           script: |
             if (context.ref !== 'refs/heads/' + context.payload.repository.default_branch) {
-              throw new Error('请从默认分支启动工作流，在 target_branch 中填写待测分支名。');
+              throw new Error('请从默认分支启动工作流。');
             }
             const auth = require('./.github/scripts/npu_ci_authorization.js');
             await auth.requireAuthorizedCiUser({ github, context, username: context.actor });
-            const name = process.env.TARGET_BRANCH;
-            const { data: branch } = await github.rest.repos.getBranch({ ...context.repo, branch: name });
-            if (branch.name !== name) throw new Error('请输入本仓库当前存在的完整分支名。');
-            core.setOutput('sha', branch.commit.sha);
-            core.info(`验证 ${branch.name} @ ${branch.commit.sha}`);
+            if (process.env.MODEL_SOURCE === 'branch') {
+              const name = process.env.TARGET_BRANCH;
+              const { data: branch } = await github.rest.repos.getBranch({ ...context.repo, branch: name });
+              if (branch.name !== name) throw new Error('请输入完整分支名。');
+              core.setOutput('sha', branch.commit.sha);
+            } else if (process.env.MODEL_SOURCE === 'package') {
+              core.setOutput('sha', process.env.HARNESS_SHA);
+            } else {
+              throw new Error('不支持的待测来源。');
+            }
+      - id: matrix
+        env:
+          MODEL_SOURCE: ${{ inputs.source }}
+          MODEL_PLATFORMS: ${{ inputs.platforms }}
+          MODEL_SERVERS: ${{ inputs.servers }}
+          MODEL_DEFAULT_SERVERS: ${{ vars.MODEL_REGRESSION_SERVERS }}
+          MODEL_RUNNER_READ_TOKEN: ${{ secrets.MODEL_RUNNER_READ_TOKEN }}
+          CI_MODEL_PACKAGE_VERSION: ${{ inputs.package_version }}
+          CI_MODEL_CHANNEL: ${{ inputs.channel }}
+        run: python3 ci/model_cases/workflow.py prepare
 
   models:
-    name: 模型回归 (${{ matrix.arch }})
+    name: 模型回归 (${{ matrix.platform }})
     needs: resolve
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - arch: arch22
-            platform: a2
-            hardware: arm64
-            pool: flash-linear-attention-npu
-            soc: ascend910b
-            image: fla-npu-ci:9.1.0-910b
-          - arch: arch35
-            platform: a5
-            hardware: ascend950
-            pool: flash-linear-attention-npu-a5
-            soc: ascend950
-            image: fla-npu-ci:9.1.0-950
-    runs-on: [self-hosted, linux, npu, "${{ matrix.hardware }}", "${{ matrix.pool }}"]
+      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    runs-on: ${{ matrix.labels }}
     timeout-minutes: 960
     env:
-      CI_ACCURACY_HEAD_SHA: ${{ needs.resolve.outputs.sha }}
+      CI_ROOT: ${{ matrix.ci_root }}
+      CI_CACHE_ROOT: ${{ matrix.ci_root }}/cache_root
+      CI_NPU_LOCK_DIR: ${{ matrix.ci_root }}/tmp/npu-locks
       CI_ACCURACY_PLATFORM: ${{ matrix.platform }}
+      CI_ACCURACY_HEAD_SHA: ${{ needs.resolve.outputs.sha }}
       CI_SOC: ${{ matrix.soc }}
       CI_IMAGE: ${{ matrix.image }}
       CI_REQUIRE_PRELOADED_IMAGE: 'true'
       CI_REQUIRE_HEALTHY_NPU: 'true'
-      CI_CACHE_ROOT: /home/huangjunzhe/ci/cache_root
-      CI_NPU_LOCK_DIR: /home/huangjunzhe/ci/tmp/npu-locks
-      CI_TMPDIR: /tmp/fla-npu-ci
-      CI_CONTAINER_COMMAND: bash ci/model_cases/run_branch.sh
+      CI_TMPDIR: /tmp/fla-model-regression
+      CI_MODEL_PACKAGE_VERSION: ${{ inputs.source == 'package' && inputs.package_version || '' }}
+      CI_MODEL_CHANNEL: ${{ inputs.channel }}
+      CI_MODEL_CACHE_MODE: ${{ inputs.cache_mode }}
+      CI_MODEL_CASE_TIMEOUT: '3600'
+      MODEL_REPORT_DIR: ${{ matrix.ci_root }}/results/model-regression/${{ github.run_id }}-${{ github.run_attempt }}/${{ matrix.platform }}
     steps:
-      - name: 检出固定版本的模型用例与标杆
+      - name: 核对所选服务器
+        env:
+          EXPECTED_HOST: ${{ matrix.host }}
+          EXPECTED_CPU: ${{ matrix.cpu }}
+        run: |
+          set -euo pipefail
+          hostname -I | tr ' ' '\n' | grep -Fxq -- "$EXPECTED_HOST"
+          test "$(uname -m)" = "$EXPECTED_CPU"
+      - name: 检出固定测试代码
         uses: actions/checkout@v5
         with:
           ref: ${{ github.workflow_sha }}
           path: control
-          sparse-checkout: |
-            ci
-            examples
-            tests/atk/smoke
           persist-credentials: false
-      - name: 检出待测分支的源码
+      - name: 检出待测分支（仅源码模式）
+        if: inputs.source == 'branch'
         uses: actions/checkout@v5
         with:
           ref: ${{ needs.resolve.outputs.sha }}
           path: control/target
           persist-credentials: false
-      - name: 编译目标分支并执行模型回归
+      - name: 安装发布包并执行完整模型清单
+        if: inputs.source == 'package'
+        working-directory: control
+        run: bash ci/model_cases/run_host.sh
+      - name: 构建分支并执行完整模型清单
+        if: inputs.source == 'branch'
         working-directory: control
         env:
-          CI_CPU_REFERENCE_HOST_BASE: ${{ env.CI_CACHE_ROOT }}/atk-reference/main
-          CI_CPU_REFERENCE_HOST_DIR: ${{ env.CI_CACHE_ROOT }}/atk-reference/manual-${{ needs.resolve.outputs.sha }}
-        run: bash ci/run_ci_container.sh
-      - name: 上传逐例报告
-        if: ${{ !cancelled() }}
+          CI_CONTAINER_COMMAND: bash ci/model_cases/run_branch.sh
+        run: |
+          set -euo pipefail
+          export CI_HOST_TMPDIR="$MODEL_REPORT_DIR"
+          export CI_CPU_REFERENCE_HOST_BASE="$CI_CACHE_ROOT/atk-reference/main"
+          if [[ "$CI_MODEL_CACHE_MODE" == auto ]]; then
+            export CI_CPU_REFERENCE_HOST_DIR="$CI_CPU_REFERENCE_HOST_BASE"
+          fi
+          mkdir -p "$MODEL_REPORT_DIR"
+          bash ci/run_ci_container.sh 2>&1 | tee "$MODEL_REPORT_DIR/execution.log"
+      - name: 上传逐例报告和日志
+        if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: model-cases-${{ matrix.arch }}-${{ needs.resolve.outputs.sha }}
-          path: control/.ci-tmp/container-tmp/model-cases/*.json
-          include-hidden-files: true
+          name: model-cases-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.MODEL_REPORT_DIR }}/model-cases/*.json
+            ${{ env.MODEL_REPORT_DIR }}/execution.log
+            ${{ env.MODEL_REPORT_DIR }}/resolved-package.json
           if-no-files-found: warn
+          retention-days: 30
+
+  summarize:
+    name: 模型回归汇总
+    if: always() && needs.resolve.result == 'success'
+    needs: [resolve, models]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v6
+        continue-on-error: true
+        with:
+          pattern: model-cases-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: model-results
+      - name: 校验完整性并汇总
+        env:
+          MODEL_PLATFORMS: ${{ inputs.platforms }}
+          CI_MODEL_PACKAGE_VERSION: ${{ inputs.source == 'package' && inputs.package_version || '' }}
+          CI_ACCURACY_HEAD_SHA: ${{ needs.resolve.outputs.sha }}
+        run: python3 ci/model_cases/workflow.py summarize

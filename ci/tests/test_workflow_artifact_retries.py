@@ -106,7 +106,7 @@ class ArtifactRetryTest(unittest.TestCase):
         env = next(step['env'] for step in DEVICE_STEPS if step.get('id') == 'npu_ci')
         root = '${{ env.CI_CACHE_ROOT }}/atk-reference'
         self.assertEqual(env['CI_CPU_REFERENCE_HOST_BASE'], f'{root}/main')
-        self.assertEqual(env['CI_CPU_REFERENCE_HOST_DIR'], root + '/pr-${{ needs.prepare.outputs.pr_number }}')
+        self.assertNotIn('CI_CPU_REFERENCE_HOST_DIR', env)
         for step in DEVICE_STEPS:
             if step.get('uses', '').startswith('actions/cache/'):
                 self.assertNotIn('/npu-smoke/', step.get('with', {}).get('path', ''))

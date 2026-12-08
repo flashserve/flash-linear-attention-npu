@@ -19,7 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 class RunCiContainerTests(unittest.TestCase):
     def run_ci(self, root, *, run_status=0, cleanup_status=0, write_id=True, interrupt=False,
                broad_tmp=False, host_arch="x86_64", image_platform="linux/amd64", image_present=True,
-               smoke=False, allowlist="", devices=((0, "OK"),), idle=(), soc="ascend910b", probe=False,
+               smoke=False, pr_number="", reference_write="", allowlist="", devices=((0, "OK"),), idle=(), soc="ascend910b", probe=False,
                image_user="", driver_errors=None, require_preloaded=False, container_device="",
                lock_wait_seconds=1, lock_retry_seconds=1, share_query="echo 'Device-share Status : False'",
                npu_smi='printf "%s\\n" "$TEST_NPU_INFO"'):
@@ -133,6 +133,13 @@ class RunCiContainerTests(unittest.TestCase):
             RUN_WAIT=str(interrupt).lower(),
             WAIT_PID=str(root / "waiting-pid"),
         )
+        main_cache = root / "storage/cache/atk-reference/main"
+        main_cache.mkdir(parents=True)
+        env["NPU_CI_PR_NUMBER"] = pr_number
+        if reference_write:
+            env["CI_CPU_REFERENCE_HOST_DIR"] = str(main_cache.parent / reference_write)
+        else:
+            env.pop("CI_CPU_REFERENCE_HOST_DIR", None)
         if smoke:
             selector = repo / "tests/atk/smoke/run.py"
             selector.parent.mkdir(parents=True)
@@ -143,11 +150,7 @@ class RunCiContainerTests(unittest.TestCase):
             )
             model = repo / "ci/model_cases/affected.py"
             model.parent.mkdir(parents=True, exist_ok=True)
-            model.write_text(
-                'import sys\n'
-                'assert sys.argv[1:] == ["--base", "tested-base", "--platform", "a5"]\n'
-                'print("case1")\n'
-            )
+            model.write_text('raise AssertionError("PR must never select model cases")\n')
             # The protected target-branch workflow publishes the actual merge base parent here.
             env.pop("CI_ATK_BASE_SHA", None)
             env.update(NPU_CI_BASE_SHA="tested-base", CI_ACCURACY_PLATFORM="a5", CI_STAGE="all", CI_OPS="")
@@ -239,8 +242,31 @@ class RunCiContainerTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             job = next(call for call in calls if "--cidfile" in call)
             self.assertIn("CI_ATK_SMOKE_OPS=chunk_fwd_h\nrecurrent_kda", job)
-            self.assertIn("CI_MODEL_CASES=case1", job)
+            self.assertFalse(any(arg.startswith("CI_MODEL_CASES=") for arg in job))
             self.assertFalse(any("fla-atk-smoke-cp312" in arg for arg in job))
+
+    def test_pr_cache_is_readonly_even_with_a_stale_workflow_write_path(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            result, calls, _ = self.run_ci(root, pr_number="1532", reference_write="pr-1532")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            job = next(call for call in calls if "--cidfile" in call)
+            main = root / "storage/cache/atk-reference/main"
+            self.assertIn(f"{main}:/ci-cpu-reference-base:ro", job)
+            self.assertFalse(any(arg.startswith("CI_CPU_REFERENCE_DIR=") for arg in job))
+            self.assertFalse((main.parent / "pr-1532").exists())
+
+    def test_maintenance_only_writes_main(self):
+        for destination, expected in (("main", 0), ("manual-sha", 2)):
+            with self.subTest(destination=destination), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                result, calls, _ = self.run_ci(root, reference_write=destination)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                jobs = [call for call in calls if "--cidfile" in call]
+                if expected == 0:
+                    self.assertIn("CI_CPU_REFERENCE_DIR=/ci-cpu-reference", jobs[0])
+                else:
+                    self.assertEqual(jobs, [])
 
     def test_only_exact_allowlist_match_gets_all_healthy_devices_and_host_cpu_count(self):
         devices = ((0, "Warning"), (1, "OK"), (2, "Alarm"), (4, "OK"))

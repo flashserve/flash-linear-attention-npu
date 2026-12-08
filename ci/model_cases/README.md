@@ -1,34 +1,107 @@
 # KDA/GDN 模型回归
 
-在 GitHub **Actions → NPU 模型回归 → Run workflow** 中，工作流版本选默认分支，在 `target_branch` 填写本仓库任一现存分支的完整名称，例如 `main`、`v26.11.0` 或 `feat/fla-compat`。也可以用 `gh workflow run model-regression.yml --ref main -f target_branch=v26.11.0`。任务使用现有 NPU CI 授权名单。
+PR CI 只执行 Example/ST 和单算子 ATK；模型回归独立运行，不参与 PR 必需状态。进入 **Actions → NPU 模型回归 → Run workflow**，工作流分支选择默认分支。
 
-任务将目标分支解析为提交 SHA。arch22 和 arch35 分别在 GitHub Actions 的自托管 Ascend runner 上从这个 SHA 构建并安装 wheel，验证其中的算子和 OPP。两台机器使用来自同一工作流版本的 44 条模型用例与标杆，因此历史分支无需包含此工作流或模型清单。缺少对应打包入口、模型接口或算子的分支会报告构建或验证失败。普通 PR 的 quick/full 冒烟在第 05 项依次执行 Example/ST、命中的算子 ATK、命中的模型用例。独立 runner 每次执行完整模型清单。
+## 已发布包验证
 
-| 每个平台的用例 | 验证内容 |
-| --- | --- |
-| KDA，7 条模型形状 + 32 条变长形状 | 每条验证前向输出、逐序列终态及反向的 dq、dk、dv、dbeta、dg。A2 和 A5 共用反向标杆，均关闭 beta sigmoid。 |
-| GDN，3 条 Qwen Prefill | 验证分组头的输出。A5 还通过 profiler 核对 Prepare → H → O 三段调用。 |
-| GDN，2 条 Qwen Decode | 验证输出和原地更新的状态。每个请求解码一个 token，使用独立状态槽。 |
-
-KDA 的 `safe_gate=True`。三条用例沿用指定的 `lower_bound`，其余 36 条用固定种子 `20261118` 分层抽样。每条用例在 A2、A5 以及跨天复跑时使用相同的 `lower_bound` 和张量种子。报告记录两者的实际取值。
-
-在对应架构的 `model-cases-<arch>-<目标 SHA>` 附件中查看逐条精度和 `summary.json`。任一模型用例失败都会使该架构的模型任务失败。
-
-## PR 选例与 CPU 标杆缓存
-
-A2、A5 使用算子 ATK 的同一个 Git 比较区间。KDA 跟踪前向与反向链，GDN 分别跟踪 prefill 和 decode。公共构建或适配层变更覆盖相关模型，平台专属 kernel 仅触发对应平台。只改模型清单时按 ID 比较展开后的有效参数，运行新增或变化的用例。仅改文档或无关算子时跳过模型。
-
-命中的用例每次执行 NPU 和精度比较。CPU 输出复用算子 ATK 的只读共享目录和独立可写目录，按实际输入和标杆依赖匹配。KDA 反向额外校验本次 NPU 前向产生的中间张量。损坏或缺失的记录重新计算。逐例结果记录各标杆的命中情况，`summary.json` 汇总 `executed`、`cpu_cache_hits` 和 `cpu_computed`。PR 的模型报告附件为 `model-cases-<平台>-<run_id>-<attempt>`。
-
-在已经安装该平台 wheel、配置好 OPP 和 ATK 的 CI 容器内，可以用报告中的平台和用例 ID 复现一条失败用例。`--date` 用于标记运行日期，设备号使用容器内的逻辑编号。
+- `source=package`（默认），填写 `channel=nightly/release` 和完整 `package_version`。
+- Daily 必须包含日期及提交号，如 `0.dev20261208+main.da487f9`；Release 如 `26.11.0`。示例不保证始终在镜像保留。
+- `platforms=both/a2/a5`，默认双平台。每个平台完整执行当前清单的 39 条 KDA 和 5 条 GDN。
+- `cache_mode=auto` 默认复用并补齐；`require` 仅复用，缺失或损坏时报 cache_miss，不能通过。该模式由用户选择，不会自动切换。
+- 任务从镜像下载精确 wheel，检查内部版本及实际导入/OPP 路径，不重新编译 DUT。来源规则见[发布与安装说明](../../docs/Daily和Release包发布与安装说明.md)。
 
 ```bash
-ATEN_CPU_CAPABILITY=default OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 KDA_BWD_ATK_CPU_THREADS=1 \
-python3 ci/model_cases/run.py --date 2026-11-26 --platform a5 --device 0 \
-  --case glm-flash --report-dir /tmp/fla-model-results
+gh workflow run model-regression.yml --ref main \
+  -f source=package -f channel=nightly -f package_version=0.dev20261208+main.da487f9 \
+  -f platforms=both -f cache_mode=auto
 ```
 
-省略 `--case` 可运行全部 44 条。用例清单见 [KDA](kda_cases.json) 和 [GDN](gdn_cases.json)。
+两平台独立执行，一方失败不取消另一方。平台内逐例串行，单例默认超时 3600 秒，平台任务超时 960 分钟；单例失败或超时后继续收集其余结果。逐例 JSON、包来源/SHA256、运行环境和日志随任务保存 30 天。汇总校验平台、run/attempt、测试代码 SHA、包版本与完整用例集合，缺失结果不能通过。
+
+```mermaid
+flowchart TD
+    A[手动填写完整版本] --> B[检查唯一且在线的 runner 与双平台包]
+    B --> C[A2 安装 wheel 并执行 44 条模型]
+    B --> D[A5 安装 wheel 并执行 44 条模型]
+    C --> E[校验完整性并汇总]
+    D --> E
+```
+
+## 服务器与本机入口
+
+真实服务器地址、账号和工作目录保留在部署配置及本地 skill 中。仓库 Actions Variable `MODEL_REGRESSION_SERVERS` 保存默认服务器 JSON；`servers` 输入非空时完整覆盖默认配置，只需包含所选平台。每个平台提供 `host`（IP）、`arch`、`ci_root`（专用绝对目录）及 `labels`，匿名示例如下：
+
+```json
+{"a2":{"host":"192.0.2.10","arch":"aarch64","ci_root":"/srv/fla-ci","labels":["self-hosted","linux","ARM64","fla-model-a2"]},"a5":{"host":"192.0.2.20","arch":"x86_64","ci_root":"/srv/fla-ci","labels":["self-hosted","linux","X64","fla-model-a5"]}}
+```
+
+部署时只给选定 A2 runner 添加 `fla-model-a2`，只给选定 A5 runner 添加 `fla-model-a5`，保留原有 CI 标签。准备阶段通过 GitHub API 分页读取全部仓库 runner，按大小写不敏感的完整标签集合匹配：零匹配、多匹配（包括离线节点）、唯一节点离线、API 不可访问均在分派前失败；在线但繁忙的唯一节点正常排队。执行时仍核对宿主 IP 和 CPU 架构，以拦截预检后配置漂移。
+
+准备 job 使用 `model-regression-control` Environment，该环境的部署分支规则应只允许默认分支。环境 Secret `MODEL_RUNNER_READ_TOKEN` 提供 runner 清单读取凭据；推荐仅授予目标仓库 `Administration: read` 的 fine-grained token，普通工作流 `GITHUB_TOKEN` 不具备此权限。该凭据只进入 GitHub-hosted 准备步骤，不进入 matrix、artifact、容器或 NPU job。账号、IP 和目录不是凭据，仍不应写入公开教程。
+
+runner 需预置对应 CI 镜像；任务不修改服务或临时构建镜像。任务复用 CI 的物理 NPU 锁，避免抢同一卡。
+
+在独立测试代码 checkout 中，SSH skill 和 Actions 共用以下入口：
+
+```bash
+CI_ROOT="$MODEL_CI_ROOT" CI_ACCURACY_PLATFORM=a2 CI_MODEL_CHANNEL=nightly \
+CI_MODEL_PACKAGE_VERSION=0.dev20261208+main.da487f9 \
+bash ci/model_cases/run_host.sh
+```
+
+先将示例中的 `MODEL_CI_ROOT` 设置为部署配置中的专用根目录；`CI_ROOT` 必填，无机器路径回退。`CI_IMAGE` 可覆盖平台默认镜像。源码归档调用还需传入归档对应的 `CI_MODEL_HARNESS_SHA`。报告位于 `<CI_ROOT>/results/model-regression/<run>-<attempt>/<platform>/`。
+
+## 环境变量契约
+
+下表中的新增开关只影响手动模型回归，不改变普通 PR 的模型执行策略。Actions 由显式输入覆盖默认值；SSH skill 将用户选择写入独立 launcher 的环境，不修改宿主登录环境。
+
+| 环境变量 | 默认值与来源 | 消费方、优先级 | 缺失或非法值 |
+|---|---|---|---|
+| `CI_MODEL_CACHE_MODE` | `auto`，Actions `cache_mode` / skill 参数 | `run_host.sh` 选择 main 读写挂载，`cpu_refs.py` 执行策略；显式值优先 | 仅 `auto`、`require`；其他值失败，不能自动降级 |
+| `CI_MODEL_CASE_TIMEOUT` | 3600 秒；Actions 固定为 3600 | `run.py`；直接调用时 `--case-timeout` 高于环境变量 | 必须是正整数，否则参数解析失败 |
+| `CI_MODEL_PACKAGE_VERSION` | 包模式无默认值；分支模式为空 | `run_host.sh` / `package.py` / 报告汇总；Actions `package_version` 或 skill `--version` | 包模式必须完整版本号，缺失、范围和通配符均失败 |
+| `CI_MODEL_CHANNEL` | `nightly` | `package.py` 选镜像目录；显式 `nightly/release` 优先 | 其他值失败；渠道内不存在精确 wheel 也失败 |
+| `MODEL_PLATFORMS` | `both` | `workflow.py` 准备和汇总；来自 Actions `platforms` | 仅 `both`、`a2`、`a5`，非法值失败 |
+| `MODEL_SERVERS` | 空串 | `workflow.py`；非空时整份覆盖 `MODEL_DEFAULT_SERVERS` | JSON、IP、架构、标签或专用目录非法均失败，不回退默认服务器 |
+| `MODEL_DEFAULT_SERVERS` | Actions Variable `MODEL_REGRESSION_SERVERS`；无内置机器 | `workflow.py`；仅 `MODEL_SERVERS` 为空时使用 | 两者均为空、缺所选平台时失败 |
+| `MODEL_RUNNER_READ_TOKEN` | 同名 Environment Secret；无默认值 | 仅 `workflow.py` 准备阶段调用 runner 只读 API | 缺失、权限不足、网络异常或清单不完整均失败，不跳过唯一性检查 |
+
+生命周期：workflow 输入只作用于当前 run，重跑使用本次输入；准备阶段凭据随该步骤结束释放。容器只接收四个 `CI_MODEL_*` 执行参数，不接收 `MODEL_RUNNER_READ_TOKEN`。skill 的 launcher 环境随远端任务退出结束，本地状态文件仅保存所选配置和报告身份，不保存密码或 token。回退到默认策略时删除可选覆盖，保留必需的版本号、服务器部署配置和读取凭据；禁用独立回归时停止手动分派，无需删除 main CPU 缓存。
+
+沿用的内部变量按职责传递，未引入第二套配置来源：
+
+| 变量 | 本入口中的职责 |
+|---|---|
+| `CI_ROOT`、`CI_CACHE_ROOT`、`CI_HOST_TMPDIR`、`CI_TMPDIR` | 根目录来自部署配置；host 入口派生缓存和本次报告目录，后两项分别为宿主/容器路径 |
+| `CI_CPU_REFERENCE_HOST_DIR`、`CI_CPU_REFERENCE_HOST_BASE`、`CI_CPU_REFERENCE_DIR`、`CI_CPU_REFERENCE_BASE` | host 与容器两侧的 main 缓存路径；auto 可写，require 只读，PR 写参数被强制清空 |
+| `CI_ACCURACY_HEAD_SHA`、`CI_ACCURACY_RUN_ID`、`CI_ACCURACY_RUN_ATTEMPT` | 固定代码和运行身份；Actions run/attempt 优先于 host 自定义值，SSH 使用状态文件中的标识 |
+| `CI_CONTAINER_COMMAND`、`CI_CONTAINER_NAME`、`CI_REQUIRE_PRELOADED_IMAGE`、`CI_SOC` | host 固定包模式入口、独立容器名、要求已有镜像及平台；不允许通过前一任务残留参数改变运行内容 |
+| `ASCEND_HOME_PATH`、`ATEN_CPU_CAPABILITY`、`ATK_TASK_OUTPUT_PATH` | CANN 初始化提供环境来源；模型入口固定 CPU 计算能力设置，并派生当前任务的 ATK 输出目录 |
+
+验证矩阵覆盖 A2/A5、默认/自定义服务器、未设置与非法参数、分页读取、零/多/离线匹配和 API 权限失败；主机入口检查 auto/require 挂载、运行身份和 PR 环境隔离。A3 不在本任务支持范围。首次 NPU 全量回归独立触发，CPU 合约测试不代表模型精度验收。
+
+## 唯一 main CPU 缓存
+
+每台机器仅维护 `<CI_ROOT>/cache_root/atk-reference/main`，ATK 与模型记录通过内容键区分，不按 PR、包版本或 run 复制目录。PR 仅只读；可信主分支预热任务及手动模型任务可补齐。旧 PR 工作流的写目录参数会被容器入口覆盖为只读 main，避免迁移期间重新生成 pr-*。
+
+每条 KDA 使用前向同精度/高精度和反向同精度/高精度 4 份记录，GDN 每条 1 份；当前模型清单每平台预期 161 份。逐例报告记录实际引用键、命中/补算、存储是否成功、字节数和读/计算耗时。summary 记录预期与实际覆盖、NPU/比较耗时保存在逐例结果中。首次启用用 auto 全量补齐，再检查覆盖；目录存在不代表缓存齐全。
+
+CPU 键沿用实际输入、用例参数、torch 版本和标杆源代码。KDA 反向还匹配本次 NPU 前向中间张量，所以换包可能需要补算。缓存不包含历史 PASS，每次仍执行 NPU 和完整精度比较。并发写同一键使用文件锁，记录采用原子替换；报告与大张量分开，CPU 缓存不上传 GitHub。
+
+```mermaid
+flowchart TD
+    A[固定输入与本次 NPU 执行] --> B{CPU 缓存匹配且有效}
+    B -- 是 --> C[读取标杆]
+    B -- 否 --> D{缓存模式}
+    D -- auto --> E[计算并原子保存到 main]
+    D -- require --> F[记录 cache_miss]
+    E --> C
+    C --> G[完整精度比较与报告]
+```
+
+## 保留的源码分支模式
+
+使用 `source=branch` 和 `target_branch` 可验证本仓库分支。目标解析为固定 SHA，与固定工作流版本的测试代码分离，构建安装后执行相同模型清单。该模式同样只维护 main 缓存。
 
 ## 数值标杆
 
