@@ -13,7 +13,7 @@ Ascend950 专用的 KDA 前向 chunk32 单 kernel 大融合算子（L0）。由
   HV % H == 0；a_log [HV_real] 且 HV % HV_real == 0；T > 0 任意（尾块核内钳制）。
 - 布局：dense 由路由侧统一转置到头连续后传入；varlen 支持 BSND（`B=1`）、
   BNSD（`B=1`）、TND、NTD，经 cu_seqlens（int64，host ValueDepend 进 tiling）驱动，（int64，host ValueDepend 进 tiling）驱动，
-  序列数 1..1024，允许空序列。
+  序列数由输入元数据决定，允许空序列；kernel 直接从 GM 读取 `cu_seqlens`，不使用固定容量的 tiling 元数据表。
 - 语义固定：chunk_size=32、核内 q/k L2 归一（epsilon 固定 1e-6，由 tiling 写入）、
   核内 beta sigmoid、safe_gate（lower_bound 经 sigmoid 下界）、exp2 gate。
 - 状态：可选 initial_state / final_state（FP32，[任务头数,128,128] 拍平视图，

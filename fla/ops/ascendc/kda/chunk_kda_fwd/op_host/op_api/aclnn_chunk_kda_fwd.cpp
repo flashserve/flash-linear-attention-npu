@@ -48,8 +48,6 @@ constexpr int64_t KDA_STAGE_FULL = -1;
 constexpr int64_t KDA_STAGE_GATE_PREPARE = 0;
 constexpr int64_t KDA_STAGE_COUNT = 4;
 
-constexpr int64_t MAX_KDA_VARLEN_SEQUENCES = 1024;
-
 enum class KdaFwdLayout {
     BSND,
     BNSD,
