@@ -125,7 +125,20 @@ def chunk_gated_delta_rule_bwd(
 
 带 `npu_` 前缀的现有别名与无前缀入口应使用相同参数整理和后端选择。GDN 反向最后两个返回槽保留为 `None`。
 
-### 1.3 C/C++：plan + 四个显式 launcher
+### 1.3 已实现的内部 C stage 接口
+
+```c
+#include "fla/ops/ascendc/common/direct_launch/stage_api.h"
+int FlaDirectLaunchStage(const FlaDirectStage* stage);
+```
+
+调用方显式提供 `block_dim`、编译 key、原 device 顺序的参数数组、设备 workspace、
+设备 tiling 和 stream；库不分配、不复制、不同步。返回 0 表示提交，1 表示 envelope
+不合法，2 表示该库未编译所给 key。完整九项参数顺序见 [stage 接口说明](../../../fla/ops/ascendc/common/direct_launch/README.md)。
+这是依赖可信 Host tiling 的内部边界，不是下面的完整 SDK；原 KDA backward fused
+stage 的部分梯度固定 FP32，不能直接使用公开 A5 V2 的 BF16 输出存储。
+
+### 1.4 C/C++ SDK 提案：plan + 四个显式 launcher
 
 完整、可独立包含的声明见 [api-proposal.h](api-proposal.h)。这是一份接口草案，尚无对应实现。
 

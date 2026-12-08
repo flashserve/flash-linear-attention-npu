@@ -27,11 +27,44 @@
 | `gdn_bwd_finalize_arch22` | 21 | 上述参数及 MHA owner | DAV_2201 |
 
 QKV 固定 BF16、K=V=128。KDA 的 `--beta` 选择 BF16/FP32；KDA backward 的
-`--raw-g` 选择 BF16/FP32。GDN 的 dtype 由相应 template 参数决定；对 GDN 指定
-非默认 `--beta` 会报错，不能用一个被忽略的选项表达 dtype。
+`--raw-g` 选择 BF16/FP32。本 catalog 的 GDN forward numeric-key 实例读取 FP32
+`beta/raw_g`，其中 beta 为 `[B,HV,T]`；raw_g 在 arch35 key=1 和 arch22 key=1
+为 `[B,HV,T]`，在 arch22 key=3/100/101/102/103 为 `[B,T,HV]`。
+不能把公开入口的 BF16 beta/g 地址直接传入这些实例；公开 L2 的转换不在此 launcher 中。
+GDN backward 的 dtype 由对应 template 参数决定；对 GDN 指定非默认 `--beta`
+会报错，不能用一个被忽略的选项表达 dtype。
 完整参数顺序和编译参数合法值在 [`generate.py`](generate.py) 的显式 catalog；
 [`tests/test_cann_direct_launcher.py`](../../../../../tests/test_cann_direct_launcher.py)
 独立核对九项原入口的参数顺序。可选设备指针必须与匹配 tiling 的标志一致。
+
+`arguments` 的完整位置契约如下；`workspace` 和 `tiling` 单独放在 envelope 中：
+
+```text
+kda_fwd:
+  q,k,v,g,beta,a_log,dt_bias,initial_state,cu_seqlens,chunk_indices,
+  attn_out,final_state,gk,aqk,akk,w,u,qg,kg,v_new,h,qg_scaled,u_seed
+kda_bwd:
+  q,k,v,beta,gk,Aqk,Akk,w,qg,kg,v_new,h,d_o,raw_g,a_log,dt_bias,
+  cu_seqlens,chunk_indices,dq,dk,dv,db,dg,dA,dbias
+gdn_fwd_arch22 / gdn_fwd_arch35:
+  q,k,v,beta,a_storage,raw_g,gk,initial_state,cu_seqlens,chunk_indices,
+  o,final_state,g_cumsum_bth,A,q_hat,k_hat,q_rstd,k_rstd,h,beta_eff
+gdn_bwd_intra:
+  q,k,v,g,beta,a,dO,cuSeqlens,chunkIndices,w,u,dvLocal
+fwd_h:
+  k,w,u,g,gk,initial_state,cu_seqlens,chunk_indices,h,v_new,final_state
+bwd_dhu:
+  q,k,w,d_o,dv,g,gk,h0,dht,cu_seqlens,chunk_indices,dh,dh0,dv2
+gdn_bwd_finalize_arch22 / gdn_bwd_finalize_arch35:
+  q,k,v,v_new,dO,du,g,beta,h,dh,A,q_rstd,k_rstd,beta_raw,
+  cu_seqlens,chunk_indices,dq,dk,dv,dbeta,dg
+```
+
+这些是原 L0 device 参数，不能按同名 Python Tensor 直接套用。尤其原 KDA backward
+fused stage 的 `dq/dk/db/dg/dA/dbias` 地址存放 FP32，`dv` 为 BF16；A5 公开 V2 的
+dtype/layout 整理由其 L2 组合链完成，不能直接把 BF16 输出地址传给该 fused stage。
+KDA forward 的 `qg_scaled/u_seed` 和 GDN forward 的 `a_storage` 属于内部计算存储，
+是否可为空及容量必须按原 tiling 对应分支确定；该原型不会自动生成这些缓冲。
 
 这仍是内部启动边界：需要可信且匹配的原 Host tiling，不包含完整 L2 校验、缓冲区
 容量检查、完整算子 SDK 或有界 workspace planner。完整提案先读

@@ -36,6 +36,18 @@ bash tests/atk/run_test_cpu.sh \
   -op=chunk_gated_delta_rule_bwd -soc=ascend950 -npu_device_id=0 -scope=accuracy
 ```
 
+## A5 公开入口基线复检（2026-12-08）
+
+在 CANN 9.2.1、PyTorch 2.12.0+cpu / torch_npu 2.12.0、ATK 26.9.8 的隔离环境，
+按上述精度入口运行原 12 条冻结用例：**total=12、executed=12、pass=12、fail=0**，
+脚本 exit 0。正常四算子 wheel SHA-256 为
+`9d0e41e74c3c3e68299fe96d07a3b572b1e2fe89df02900ebaf8198029afb22a`。
+
+JSON、输入值域、CPU 标杆及混合容差未修改。ATK 26.11.11 环境缺少
+`mixed_tolerance_bm` 时的后处理错误保留为无效尝试，未计为精度通过。
+本记录仅证明原 12 条在默认 ACLNN 公开入口通过；没有覆盖新增 direct 后端、
+GVA 5…16、模型性能、峰值显存、确定性或 mssanitizer。
+
 ## A2 布局归一化与恢复修复抽样回归（2026-11-18）
 
 Ascend 910B3，BF16，`K=V=128`、`chunk_size=64`。从既有 140 条冻结矩阵使用

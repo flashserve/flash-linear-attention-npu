@@ -65,3 +65,14 @@ python3 tests/atk/chunk_kda_fwd/negative_chunk32_guards.py
 ```
 
 性能、确定性、mssanitizer 和用例生成均通过统一脚本的对应 `-scope` 执行。
+
+## A5 公开入口基线复检（2026-12-08）
+
+在 CANN 9.2.1、PyTorch 2.12.0+cpu / torch_npu 2.12.0、ATK 26.9.8 的隔离环境，
+按上述 `-scope=accuracy` 入口运行原 92 条冻结用例：**total=92、executed=92、pass=92、fail=0**，
+脚本 exit 0。使用正常四算子 wheel，SHA-256 为
+`9d0e41e74c3c3e68299fe96d07a3b572b1e2fe89df02900ebaf8198029afb22a`。
+
+运行中核对输出筛选、允许非有限值和 case 范围环境变量均未设置；JSON、值域、
+CPU 标杆、原混合容差和全部可见输出比较保持原样。这是默认 ACLNN 路径的公开入口
+基线，不是新增 direct stage 的正式验收，也未包含性能、确定性或 mssanitizer 结论。

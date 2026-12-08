@@ -121,6 +121,25 @@ bash tests/atk/run_test_cpu.sh -op=chunk_gated_delta_rule_fwd -npu_device_id=0 -
 
 正式结论必须记录代码 commit、ATK/CANN 版本、SoC、实际加载的 OPP、case JSON 哈希和原始报告。
 
+## 2026-12-08 A5 原矩阵执行记录
+
+CANN 9.2.1、PyTorch/torch_npu 2.12、ATK 26.11.11；使用正常 wheel 的公开
+ACLNN 路径和六 ACLNN benchmark，未接入生产 direct 后端。
+修复 GDN O 因果 gate 指数后，四算子 wheel 构建、隔离安装成功，SHA-256 为
+`0f04901c51e87bf84521f671516c787e727dd691eee5d3d59adb975ebf370b5a`。
+原始 500 条 JSON、输入值域、CPU 标杆、比较区域和 5/1.5/1.5 阈值均未修改。
+
+原分片入口的前 50 条通过，随后 case 64 因 DUT/benchmark 输出非有限值而终止。
+该例是 FP16、B=1、HK=4、HV=16、T=129、C=128、zero initial/final state；
+同一保存输入的 CPU golden 四项输出有限。逐阶段采数首先在 FP16 w 中出现非有限值，
+之后传到 h/v_new/final_state/o；修复前 wheel 对同一输入也复现。
+另有 case 160/176 的 CPU FP64 结果超出既定 FP16 输出可表示范围，转换后 golden
+也非有限。完整覆盖与后续逐 case 结果见
+[本次验证记录](../../../docs/architecture/direct-launch/validation.md)。
+
+**本轮原 500 条矩阵未通过**；没有过滤 FP16、收窄值域、允许非有限值或放宽阈值。
+这些默认 ACLNN 路径结果也不能替代 `<<<>>>` 公开入口的精度、显存或性能验收。
+
 ## 十项返回接口回归
 
 历史测试文件名保留，当前内容验证 Stable 参数转发和实际输出契约；ACLNN 原型由共享 ABI 检查器验证。

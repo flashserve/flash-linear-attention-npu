@@ -20,6 +20,7 @@
 | A5 新增六个 stage 编译 | 6/6 成功 | CANN 9.2.1、DAV_3510；仅下述选择的 key/template |
 | A2 七个 stage 交叉编译 | 7/7 成功 | 在 A5 Host 上以 DAV_2201 编译；没有 A2 设备执行结论 |
 | A5 原基线四大算子及依赖的 wheel | 构建成功、隔离安装和四公开导入成功 | CANN 9.2.1；不包含 direct SDK，GDN O 仍为修复前源码 |
+| A5 GDN O 修复后的四大算子及依赖 wheel | 构建成功，隔离安装成功 | CANN 9.2.1；公开路由仍为 ACLNN |
 
 A5 编译选择：`kda_bwd(key=1)`、`gdn_fwd_arch35(key=1)`、`gdn_bwd_intra`、
 `fwd_h`、`bwd_dhu`、`gdn_bwd_finalize_arch35`。KDA fwd/key=2 的独立编译和设备冒烟
@@ -38,6 +39,10 @@ standalone 仍有现有 Catlass duplicate inline、GM_ADDR Host cast 等 warning
 `9d0e41e74c3c3e68299fe96d07a3b572b1e2fe89df02900ebaf8198029afb22a`。
 三项小算子 benchmark 依赖另行构建成功，SHA-256：
 `401719cf90f7fd055100db1f9456b602d38ebbe08eddfaaa72fdb0e54271d3e4`。
+GDN O 修复后 wheel SHA-256：
+`0f04901c51e87bf84521f671516c787e727dd691eee5d3d59adb975ebf370b5a`。
+20 份设备构建/诊断相关源文件，以及修复 wheel 使用的两个 O epilogue 头文件，
+与当前本地源码按 LF 归一化后 SHA-256 逐项一致。
 
 ## 2. A5 最小 direct 设备诊断
 
@@ -90,8 +95,9 @@ O epilogue 错误截断了合法正 gate 差值。修复仅对因果区域外先
 | g_cumsum | 64 | 0 | 9.5367432e-07 | 1.359731e-07 | 6.5248197e-08 |
 | A | 4096 | 0 | 0.00390625 | 3.5467021e-06 | 0.0006963677 |
 
-当前设备诊断只覆盖 A5 私有融合 O 的 C64 路径。generic epilogue 对应其他产品/分支的
-运行、C128 和尾块，以及完整公开入口回归仍需补齐，不能从这个小 case 推断已通过。
+这组设备诊断只覆盖 A5 私有融合 O 的 C64 路径。后续公开矩阵已包含 C128 和尾块，
+结果单独记录在第 3 节。generic epilogue 对应 A2 的实际运行仍需补齐，
+不能从这个小 case 推断完整公开回归已通过。
 
 ### GDN backward 四段链
 
@@ -123,6 +129,10 @@ scratch 复用最大容量 **51,052,544 bytes**，不把四个互不并发阶段
 ## 3. 公开入口原 ATK 基线
 
 运行正常 wheel 的 `fla_npu.ops.ascendc`，执行后端仍为默认 ACLNN。
+KDA forward 使用 ATK 26.9.8 和原始 92 条用例，从公开入口执行完整精度阶段，
+结果 **total=92、executed=92、pass=92、fail=0**，脚本 exit 0。
+运行中检查 `KDA_ATK_VISIBLE_OUTPUTS`、`KDA_ATK_ALLOW_NONFINITE_OUTPUT`、
+`CASE_START/END` 和 `ACCURACY_START/END` 均未设置，未筛选输出或限制 case。
 ATK 26.11.11 虽满足脚本的最低版本检查，但没有 `mixed_tolerance_bm` 比较器；GDN backward
 12 条后处理均报 KeyError，不能算数值失败或通过。使用镜像自带的 ATK 26.9.8 隔离安装后，
 保留原 JSON、输入、比较器和阈值，重跑结果为 **total=12、pass=12、fail=0**。
@@ -135,7 +145,25 @@ wheel 缺少 ChunkLocalCumsum/ChunkScaledDotKkt/SolveTri，故首条测试在 be
 报告 `expected_cases=1`、`case_ids=[0]`、`passed=true`，脚本 exit 0。使用 ATK 26.11.11 的
 `cv_fused_double_benchmark`，沿用最大/平均/RMS 比值阈值 5/1.5/1.5；输入 JSON、值域、
 CPU 标杆和阈值未修改。该首条使用修复前 wheel，只验证测试入口及 benchmark 链可用。
-修复后 wheel 的完整原 500 条矩阵另行执行、单独记账。
+修复后 wheel 执行原 500 条矩阵时，`0:25` 和 `25:50` 两个分片均通过，
+随后 `50:75` 在 case 64 因 DUT 和六 ACLNN benchmark 的输出含 NaN/Inf 终止，
+角色合同检查也因此失败；不是 500/500 通过。首次并发测试还曾在 driver 初始化时
+报 Resource_Busy；其未形成有效比较，改为设备任务串行后才得到上述数值结果。
+
+case 64 的原始保存输入为 FP16 QKV/beta、FP32 g，B=1、HK=4、HV=16、T=129、
+K=V=128、C=128、zero initial state 和 final state 输出；CPU golden 的四个输出
+均有限。复用这份输入逐阶段采数，首个非有限值出现在六小算子的
+`recompute_w_u_fwd.w`（13,825 个）；u 尚有限。后续 h、v_new、final_state 和 o
+受其传播影响。融合 DUT 的 o 有 16,512 个非有限值，final_state 有 16,384 个。
+修复前 wheel 对同一输入重放也出现相同数量的非有限值；该问题尚未修复。
+不能通过收窄 g/beta 值域、过滤 FP16、改阈值或允许非有限值形成通过结论。
+
+后续失败也包含 public dtype 可表示范围问题：相同保存输入的 case 160，CPU FP64
+o 最大绝对值为 106,738,791.41，全部 FP64 元素有限，但按既定 FP16 输出契约转换后
+有 12,945 个非有限值；case 176 的 FP64 o 最大值为 310,529.00，A 最大值为
+115,027.93，转 FP16 后分别有 311 和 1 个非有限值。故不能把所有失败归为
+同一处 kernel bug，也不能声称仅修改启动方式即可令这批原始 FP16 用例全部通过。
+该诊断复用未修改的 CPU 数学函数，只另行采数，未改正式 golden 的 dtype 或计算。
 
 KDA backward 原 ATK 工程仍标注为 Phase A 形状占位，CPU 返回全零，不能作为数学精度标杆。
 其唯一归档 case 固定 `implementation="legacy"`；本次在 A5 公开入口执行时，提交前报
@@ -170,7 +198,9 @@ Issue corpus 检查为 188 个 completed issue / 21 条规则，覆盖检查通�
 - 早期 KDA standalone 的 507015 和未写入输出分别定位到 workspace/key 问题，
   key 在 CANN 头前固定后，干净构建的设备诊断完成。原失败未计入通过数。
 - A2 新节点：直接连接和经 A5 连接均完成密钥认证，但打开命令 session 超时；
-  按用户要求再次执行 hostname，20 秒内没有输出。未执行任何 A2 设备用例。
+  按用户要求再次执行 hostname，20 秒内没有输出，PTY 重试仍报服务器无响应；
+  另一次延长 session 等待的密钥重试约 179 秒后仍报服务器无响应，hostname 未执行成功。
+  旧 A2 地址也在 22 秒总超时内没有完成命令。未执行任何 A2 设备用例。
 - 其他用户任务占用设备，未进行可据以判断“不劣化”的性能测试，未重置设备或中断他人任务。
 
 ## 6. 仍需完成的验收条件
