@@ -23,7 +23,8 @@ class AtkSmokeSelectionTests(unittest.TestCase):
             ci = Path(fixture) / "ci"
             ci.mkdir()
             shutil.copy(SMOKE / "run.py", smoke)
-            shutil.copy(REPO / "ci/smoke_digest.py", ci)
+            for helper in ("smoke_digest.py", "smoke_changes.py"):
+                shutil.copy(REPO / "ci" / helper, ci)
             platforms = {
                 "chunk_fwd_h": {"A2": True, "A5": True},
                 "chunk_gated_delta_rule_bwd_dhu": {"A5": True},

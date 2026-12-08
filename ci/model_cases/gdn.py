@@ -8,6 +8,7 @@ import sys
 import tempfile
 
 import torch
+from cpu_refs import outputs
 import torch.nn.functional as F
 import torch_npu
 from fla_npu.ops.ascendc import chunk_gated_delta_rule_fwd, recurrent_gated_delta_rule
@@ -85,7 +86,10 @@ def run_prefill(case, dim, chunk, device, platform, result):
     else:
         values = forward()
     shape = GdnCase(1, hk, hv, t, dim, dim, chunk, scale, "dense")
-    output = run_golden_reference(q, k, v, g, beta, shape, q.dtype)[0]
+    def cpu_prefill():
+        return (run_golden_reference(q, k, v, g, beta, shape, q.dtype)[0],)
+
+    output, = outputs("prefill", case, (q, k, v, g, beta), vars(shape), cpu_prefill, result)
     result["output"] = compare(values[0].cpu(), output.transpose(1, 2).bfloat16())
     return result["output"]["passed"] and (platform != "a5" or result["route"]["passed"])
 
@@ -109,7 +113,7 @@ def run_decode(case, dim, device, result):
     inputs = _prepare_inputs(dict(query=q, key=k, value=v, state=state, beta=beta, scale=scale,
                                   actual_seq_lengths=lengths, ssm_state_indices=slots, g=gate),
                              high_precision=True)
-    expected, updated = _run_fp64_composed(inputs)
+    expected, updated = outputs("decode", case, inputs, {}, lambda: _run_fp64_composed(inputs), result)
     result["output"] = compare(actual.cpu(), expected.to(v.dtype))
     result["state"] = compare(actual_state.cpu(), updated.to(state.dtype))
     return result["output"]["passed"] and result["state"]["passed"]

@@ -141,6 +141,13 @@ class RunCiContainerTests(unittest.TestCase):
                 'assert sys.argv[1:] == ["affected", "--platform", "arch35", "--git-range", "tested-base", "HEAD"]\n'
                 'print("chunk_fwd_h")\nprint("recurrent_kda")\n'
             )
+            model = repo / "ci/model_cases/affected.py"
+            model.parent.mkdir(parents=True, exist_ok=True)
+            model.write_text(
+                'import sys\n'
+                'assert sys.argv[1:] == ["--base", "tested-base", "--platform", "a5"]\n'
+                'print("case1")\n'
+            )
             # The protected target-branch workflow publishes the actual merge base parent here.
             env.pop("CI_ATK_BASE_SHA", None)
             env.update(NPU_CI_BASE_SHA="tested-base", CI_ACCURACY_PLATFORM="a5", CI_STAGE="all", CI_OPS="")
@@ -232,6 +239,7 @@ class RunCiContainerTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             job = next(call for call in calls if "--cidfile" in call)
             self.assertIn("CI_ATK_SMOKE_OPS=chunk_fwd_h\nrecurrent_kda", job)
+            self.assertIn("CI_MODEL_CASES=case1", job)
             self.assertFalse(any("fla-atk-smoke-cp312" in arg for arg in job))
 
     def test_only_exact_allowlist_match_gets_all_healthy_devices_and_host_cpu_count(self):

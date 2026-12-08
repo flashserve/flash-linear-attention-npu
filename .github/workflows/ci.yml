@@ -909,6 +909,15 @@ jobs:
           include-hidden-files: true
           retention-days: 7
 
+      - name: 保存 ${{ matrix.name }} 模型逐例报告
+        if: always() && needs.prepare.outputs.ops == '' && steps.npu_ci.outcome != 'skipped'
+        uses: actions/upload-artifact@v6
+        with:
+          name: model-cases-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.CI_HOST_TMPDIR }}/model-cases/*.json
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: 保存 ${{ matrix.name }} 命中算子的 ATK 冒烟报告
         id: upload_atk_1
         if: always() && steps.npu_ci.outcome != 'skipped'
