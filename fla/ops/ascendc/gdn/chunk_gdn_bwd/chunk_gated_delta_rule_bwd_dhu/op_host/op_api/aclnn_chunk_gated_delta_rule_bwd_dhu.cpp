@@ -23,6 +23,7 @@
 #include "opdev/op_dfx.h"
 #include "opdev/op_executor.h"
 #include "opdev/op_log.h"
+#include "opdev/platform.h"
 #include "opdev/shape_utils.h"
 #include "opdev/tensor_view_utils.h"
 #include <string>
@@ -366,8 +367,6 @@ static aclnnStatus CheckShape(ChunkGatedDeltaRuleBwdDhuParams params)
 
 static aclnnStatus CheckDtype(ChunkGatedDeltaRuleBwdDhuParams params)
 {
-    // 与 def.cpp 动态 dtype 组一致）：
-    // q/k/w/dO/dv/h0/dht/dhOut/dh0Out/dv2Out 与 q 同 dtype ∈ {BF16, FP16}；g/gk ∈ {FP32, 与 q 同}
     const ge::DataType inputDtype = params.q->GetDataType();
     if (!(inputDtype == ge::DT_BF16 || inputDtype == ge::DT_FLOAT16)) {
         OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
@@ -422,18 +421,34 @@ static aclnnStatus CheckDtype(ChunkGatedDeltaRuleBwdDhuParams params)
                 ge::TypeUtils::DataTypeToSerialString(inputDtype));
         return ACLNN_ERR_PARAM_INVALID;
     }
+    // The mixed-state signatures in the operator definition require an FP32 gate.
+    const bool hasFp32State =
+        (params.h0Optional != nullptr && params.h0Optional->GetDataType() == DataType::DT_FLOAT) ||
+        (params.dhtOptional != nullptr && params.dhtOptional->GetDataType() == DataType::DT_FLOAT);
+    if (hasFp32State && gateDtype != DataType::DT_FLOAT) {
+        OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
+            OP_NAME, "g/gk", ge::TypeUtils::DataTypeToSerialString(gateDtype),
+            "g/gk must be float32 when h0 or dht is float32");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+
+    const bool allowFp32State = inputDtype == DataType::DT_FLOAT16 && !params.stateVFirst &&
+        op::GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2201;
+    const auto validStateType = [inputDtype, allowFp32State](DataType stateType) {
+        return stateType == inputDtype || (allowFp32State && stateType == DataType::DT_FLOAT);
+    };
     if (params.h0Optional != nullptr) {
-        if (params.h0Optional->GetDataType() != inputDtype) {
+        if (!validStateType(params.h0Optional->GetDataType())) {
             OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
                 OP_NAME, "h0", ge::TypeUtils::DataTypeToSerialString(params.h0Optional->GetDataType()),
                 "dtype should be the same as q: " + ge::TypeUtils::DataTypeToSerialString(inputDtype));
             return ACLNN_ERR_PARAM_INVALID;
         }
         if (params.dh0Out != nullptr) {
-            if (params.dh0Out->GetDataType() != inputDtype) {
+            if (params.dh0Out->GetDataType() != params.h0Optional->GetDataType()) {
                 OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
                     OP_NAME, "dh0Out", ge::TypeUtils::DataTypeToSerialString(params.dh0Out->GetDataType()),
-                    "dtype should be the same as q: " + ge::TypeUtils::DataTypeToSerialString(inputDtype));
+                    "dtype must match h0");
                 return ACLNN_ERR_PARAM_INVALID;
             }
         }
@@ -446,7 +461,7 @@ static aclnnStatus CheckDtype(ChunkGatedDeltaRuleBwdDhuParams params)
         }
     }
     if (params.dhtOptional != nullptr) {
-        if (params.dhtOptional->GetDataType() != inputDtype) {
+        if (!validStateType(params.dhtOptional->GetDataType())) {
             OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
                 OP_NAME, "dht", ge::TypeUtils::DataTypeToSerialString(params.dhtOptional->GetDataType()),
                 "dtype should be the same as q: " + ge::TypeUtils::DataTypeToSerialString(inputDtype));

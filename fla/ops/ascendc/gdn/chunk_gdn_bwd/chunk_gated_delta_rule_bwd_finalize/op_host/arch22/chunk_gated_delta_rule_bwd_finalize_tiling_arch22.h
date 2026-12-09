@@ -76,6 +76,9 @@ int DTypeKey(ge::DataType dtype)
     if (dtype == ge::DT_BF16) {
         return TPL_BF16;
     }
+    if (dtype == ge::DT_FLOAT16) {
+        return TPL_FP16;
+    }
     if (dtype == ge::DT_FLOAT) {
         return TPL_FP32;
     }
@@ -412,15 +415,21 @@ ge::graphStatus Tiling(gert::TilingContext *context,
     }
     const int qKey = DTypeKey(qDesc->GetDataType());
     const int gKey = DTypeKey(gDesc->GetDataType());
+    if (qKey != TPL_BF16 && (qKey != TPL_FP16 || gKey != TPL_FP32 ||
+        tiling->V != V_SIZE_128 || tiling->chunkSize != CHUNK_SIZE_64 ||
+        useL2NormValue || useBetaSigmoidValue || stateVFirstValue)) {
+        OP_LOGE_FOR_INVALID_DTYPE(OP_NAME, "q", "FP16", "basic C64/V128 with FP32 gate and K-first state");
+        return ge::GRAPH_FAILED;
+    }
     decltype(qDesc) mainDescs[] = {qDesc, kDesc, vDesc, vNewDesc, dODesc, duDesc,
                                                       hDesc, dhDesc, aDesc};
     const char *mainNames[] = {"q", "k", "v", "v_new", "do", "du", "h", "dh", "a"};
     for (size_t index = 0; index < 9; ++index) {
-        if (mainDescs[index]->GetDataType() != ge::DT_BF16) {
+        if (mainDescs[index]->GetDataType() != qDesc->GetDataType()) {
             OP_LOGE_FOR_INVALID_DTYPE(
                 OP_NAME, mainNames[index],
                 ge::TypeUtils::DataTypeToSerialString(mainDescs[index]->GetDataType()).c_str(),
-                "BF16");
+                "same dtype as q");
             return ge::GRAPH_FAILED;
         }
     }

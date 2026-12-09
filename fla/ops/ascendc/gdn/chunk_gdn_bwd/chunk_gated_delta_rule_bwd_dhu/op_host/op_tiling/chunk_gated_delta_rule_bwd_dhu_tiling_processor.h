@@ -96,6 +96,8 @@ struct ChunkGatedDeltaRuleBwdDhuTilingContext {
     uint32_t aicCoreNum;
     size_t sysWorkspaceSize;
     bool isArch92 = false;
+    bool dhtFp32 = false;
+    bool dh0Fp32 = false;
 };
 
 class ChunkGatedDeltaRuleBwdDhuTilingProcessor {
@@ -481,6 +483,8 @@ private:
         }
         tiling_.HRatio = tiling_.HV / tiling_.HK;
         tiling_.hasDh0 = ctx_.hasDh0 ? 1 : 0;
+        tiling_.dhtFp32 = ctx_.dhtFp32;
+        tiling_.dh0Fp32 = ctx_.dh0Fp32;
         tiling_.hasGk = ctx_.hasGk ? 1 : 0;
         if (ctx_.hasGk && !ctx_.useExp2) {
             OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
@@ -578,7 +582,8 @@ private:
             const uint64_t dh0Elems =
                 static_cast<uint64_t>(tiling_.seqNum) * static_cast<uint64_t>(tiling_.HV) *
                 static_cast<uint64_t>(tiling_.K) * static_cast<uint64_t>(tiling_.V);
-            const uint64_t dh0Bytes = dh0Elems * qSize;
+            const uint64_t dh0Size = ctx_.dh0Fp32 ? sizeof(float) : qSize;
+            const uint64_t dh0Bytes = dh0Elems * dh0Size;
             if (dh0Bytes > 0) {
                 const uint64_t maxVecCoreNum =
                     static_cast<uint64_t>(blockDim_) * VECTOR_SUB_BLOCK_NUM;
@@ -596,8 +601,8 @@ private:
                 }
                 const uint64_t clearTailBytes = dh0Bytes - clearBytesPerCore * (clearCoreNum - 1);
                 tiling_.dh0ClearCoreNum = static_cast<int64_t>(clearCoreNum);
-                tiling_.dh0ClearElemsPerCore = static_cast<int64_t>(clearBytesPerCore / qSize);
-                tiling_.dh0ClearTailElems = static_cast<int64_t>(clearTailBytes / qSize);
+                tiling_.dh0ClearElemsPerCore = static_cast<int64_t>(clearBytesPerCore / dh0Size);
+                tiling_.dh0ClearTailElems = static_cast<int64_t>(clearTailBytes / dh0Size);
             }
         }
         bool stateResident = false;
