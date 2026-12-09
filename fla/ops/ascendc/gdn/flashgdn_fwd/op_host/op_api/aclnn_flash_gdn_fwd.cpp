@@ -3,6 +3,9 @@
 #include "op_common/log/log.h"
 #include "aclnn_flash_gdn_fwd.h"
 #include "aclnn_kernels/contiguous.h"
+#include "aclnn_kernels/transpose.h"
+#include "aclnn_kernels/reshape.h"
+#include <vector>
 #include "opdev/common_types.h"
 #include "opdev/format_utils.h"
 #include "opdev/make_op_executor.h"
@@ -17,11 +20,12 @@ using namespace op;
 namespace l0op {
 OP_TYPE_REGISTER(FlashGdnFwd);
 static aclnnStatus Launch(const aclTensor *q, const aclTensor *k, const aclTensor *v, const aclTensor *g,
-                          const aclTensor *beta, const aclTensor *cu, const aclTensor *h0, float scale,
-                          aclTensor *o, aclTensor *ht, aclOpExecutor *executor)
+                          const aclTensor *beta, const aclTensor *cu, const aclTensor *h0, const aclTensor *indices,
+                          float scale, const aclIntArray *counts, const aclTensor *o, const aclTensor *ht,
+                          aclOpExecutor *executor)
 {
-    return ADD_TO_LAUNCHER_LIST_AICORE(FlashGdnFwd, OP_INPUT(q,k,v,g,beta,cu,h0),
-                                        OP_OUTPUT(o,ht), OP_ATTR(scale));
+    return ADD_TO_LAUNCHER_LIST_AICORE(FlashGdnFwd, OP_INPUT(q,k,v,g,beta,cu,h0,indices),
+                                        OP_OUTPUT(o,ht), OP_ATTR(scale,counts));
 }
 }
 namespace {
@@ -66,6 +70,55 @@ aclTensor *DenseView(const aclTensor *tensor, aclOpExecutor *executor)
         view->SetOriginalFormat(Format::FORMAT_ND);
     }
     return view;
+}
+
+const aclTensor *BatchView(const aclTensor *tensor, bool packed, aclOpExecutor *ex)
+{
+    if (!packed) return tensor;
+    op::Shape shape;
+    shape.AppendDim(1);
+    const auto &old = tensor->GetViewShape();
+    for (size_t i = 0; i < old.GetDimNum(); ++i) shape.AppendDim(old.GetDim(i));
+    auto *view = ex->CreateView(tensor, shape, tensor->GetViewOffset());
+    if (view) {
+        view->SetStorageShape(shape);
+        view->SetOriginalShape(shape);
+    }
+    return view;
+}
+
+// The three native stages consume dense head-major tensors. External inputs stay token-major.
+const aclTensor *HeadMajor(const aclTensor *input, bool packed, aclOpExecutor *ex)
+{
+    const auto *batched = BatchView(input, packed, ex);
+    if (!batched) return nullptr;
+    const int64_t axes[] = {0, 2, 1, 3};
+    const auto *perm = ex->AllocIntArray(axes, batched->GetViewShape().GetDimNum());
+    const auto *view = perm ? l0op::Transpose(batched, perm, ex) : nullptr;
+    const auto *dense = view ? l0op::Contiguous(view, ex) : nullptr;
+    auto *logical = dense ? l0op::Reshape(dense, view->GetViewShape(), ex) : nullptr;
+    if (logical) {
+        logical->SetStorageShape(logical->GetViewShape());
+        logical->SetOriginalShape(logical->GetViewShape());
+    }
+    return logical;
+}
+
+const aclTensor *ChunkIndices(const aclIntArray *cu, std::vector<int64_t> &counts, aclOpExecutor *ex)
+{
+    std::vector<int64_t> pairs;
+    for (size_t i = 1; i < cu->Size(); ++i) {
+        const int64_t len = (*cu)[i] - (*cu)[i - 1];
+        const int64_t chunks = len / 64 + (len % 64 != 0);
+        counts.push_back(chunks);
+        if (static_cast<uint64_t>(chunks) > (pairs.max_size() - pairs.size()) / 2) return nullptr;
+        for (int64_t chunk = 0; chunk < chunks; ++chunk) {
+            pairs.push_back(static_cast<int64_t>(i - 1));
+            pairs.push_back(chunk);
+        }
+    }
+    const auto *array = ex->AllocIntArray(pairs.data(), pairs.size());
+    return array ? ex->ConvertToTensor(array, DataType::DT_INT64) : nullptr;
 }
 }
 aclnnStatus aclnnFlashGdnFwdGetWorkspaceSize(
@@ -114,12 +167,24 @@ aclnnStatus aclnnFlashGdnFwdGetWorkspaceSize(
         x=DenseView(x,ex);
         if (!x) return Invalid("input storage","requires a contiguous logical view within declared storage");
     }
+    for (size_t i = 0; i < 5; ++i) {
+        inputs[i] = HeadMajor(inputs[i], cu != nullptr, ex);
+        if (!inputs[i]) return ACLNN_ERR_INNER_NULLPTR;
+    }
+    std::vector<int64_t> counts;
+    const auto *indices = cu ? ChunkIndices(cu, counts, ex) : nullptr;
+    if (cu && !indices) return ACLNN_ERR_INNER_NULLPTR;
+    const int64_t empty = 0;
+    const auto *countsAttr = ex->AllocIntArray(counts.empty() ? &empty : counts.data(), counts.size());
+    if (!countsAttr) return ACLNN_ERR_INNER_NULLPTR;
     const aclTensor *c=cu ? ex->ConvertToTensor(cu,DataType::DT_INT64) : nullptr;
     if (cu && !c) return ACLNN_ERR_INNER_NULLPTR;
     auto *oView=DenseView(o,ex), *htView=DenseView(ht,ex);
     if (!oView || !htView) return Invalid("output storage","requires a contiguous logical view within declared storage");
-    auto rc=l0op::Launch(inputs[0],inputs[1],inputs[2],inputs[3],inputs[4],c,inputs[5],
-                         static_cast<float>(scale),oView,htView,ex);
+    const auto *oBatch = BatchView(oView, cu != nullptr, ex);
+    if (!oBatch) return ACLNN_ERR_INNER_NULLPTR;
+    auto rc=l0op::Launch(inputs[0],inputs[1],inputs[2],inputs[3],inputs[4],c,inputs[5],indices,
+                         static_cast<float>(scale),countsAttr,oBatch,htView,ex);
     if (rc!=ACLNN_SUCCESS) return rc;
     *workspaceSize=ex->GetWorkspaceSize();
     owner.ReleaseTo(executor);
