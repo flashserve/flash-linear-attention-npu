@@ -4,6 +4,10 @@
 [修改方案与详细设计](02-design.md)。四份既有算子的 `docs/api.md` 继续定义其已发布
 Python/ACLNN 接口；本次复用这些签名和原生产计算链，补充 `<<<>>>` 启动适配。
 
+详设按仓内 V2 规则组织：目标与模型 case、四条实际调用链、Host / device ABI、
+TilingKey 与构建、布局与可选输出、stream 同步、GM/workspace 生命周期、容量与搬运推导，
+最后列出原 ACLNN 同输入对照、性能/显存证据以及未完成门禁。
+
 关联需求：[#675](https://github.com/flashserve/flash-linear-attention-npu/issues/675)、
 [#676](https://github.com/flashserve/flash-linear-attention-npu/issues/676)、
 [#677](https://github.com/flashserve/flash-linear-attention-npu/issues/677)、
