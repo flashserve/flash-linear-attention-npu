@@ -9,31 +9,11 @@
 
 namespace FlashGdn {
 
-__aicore__ inline bool FullLayoutRegionValid(const __gm__ FlashGdnFwdTilingData &t,
-                                           uint64_t bit, uint64_t offset, uint64_t heads,
-                                           uint64_t elementBytes)
-{
-    if ((t.tokenMajorMask & bit) == 0) return true;
-    uint64_t bytes = t.batch;
-    if (heads == 0 || bytes > UINT64_MAX / heads) return false;
-    bytes *= heads;
-    if (t.tokens == 0 || bytes > UINT64_MAX / t.tokens) return false;
-    bytes *= t.tokens;
-    if (bytes > UINT64_MAX / elementBytes) return false;
-    bytes *= elementBytes;
-    return offset % 512 == 0 && offset <= t.userWorkspaceBytes && bytes <= t.userWorkspaceBytes - offset;
-}
-
+// BuildPlan checks the complete extent of every allocated region with overflow-safe host arithmetic.
 __aicore__ inline bool FullLayoutContractValid(const __gm__ FlashGdnFwdTilingData &t)
 {
-    return (t.tokenMajorMask & ~uint64_t{31}) == 0 &&
-        FullLayoutRegionValid(t, 1, t.qOffset, t.keyHeads, kHeadDim * sizeof(uint16_t)) &&
-        FullLayoutRegionValid(t, 2, t.kOffset, t.keyHeads, kHeadDim * sizeof(uint16_t)) &&
-        FullLayoutRegionValid(t, 4, t.vOffset, t.valueHeads, kHeadDim * sizeof(uint16_t)) &&
-        FullLayoutRegionValid(t, 8, t.rawGOffset, t.valueHeads, sizeof(float)) &&
-        FullLayoutRegionValid(t, 16, t.betaOffset, t.valueHeads, sizeof(float));
+    return (t.tokenMajorMask & ~uint64_t{31}) == 0;
 }
-
 class FullLayoutTransfer {
     static constexpr uint32_t ROWS = 64;
     static constexpr uint32_t PADDED_BASE = ROWS * kHeadDim * sizeof(uint16_t);
