@@ -53,8 +53,8 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
     const aclTensor *qRstdOut, const aclTensor *kRstdOut,
     bool isOutL2norm, const aclTensor *hOut, bool outputH,
     const aclTensor *betaEffOut, bool outputBetaEff,
-    bool fusedPrepare, bool useQkL2norm, bool useExp2, bool outputA,
-    aclOpExecutor *executor)
+    aclOpExecutor *executor,
+    bool fusedPrepare, bool useQkL2norm, bool useExp2, bool outputA)
 {
     L0_DFX(ChunkGatedDeltaRuleFwd, q, k, v, beta, aStorage, rawG, gkOptional, initialStateOptional,
            cuSeqlensOptional, chunkIndicesOptional, outputFinalState, chunkSize, scale, outputGCumsum,

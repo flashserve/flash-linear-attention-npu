@@ -25,8 +25,8 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
     const aclTensor *qRstdOut, const aclTensor *kRstdOut,
     bool isOutL2norm, const aclTensor *hOut, bool outputH,
     const aclTensor *betaEffOut, bool outputBetaEff,
-    bool fusedPrepare, bool useQkL2norm, bool useExp2, bool outputA,
-    aclOpExecutor *executor);
+    aclOpExecutor *executor,
+    bool fusedPrepare = false, bool useQkL2norm = false, bool useExp2 = false, bool outputA = false);
 
 } // namespace l0op
 
