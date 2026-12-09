@@ -1824,6 +1824,11 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
     ``use_beta_sigmoid_in_kernel=True``, so ``beta_eff`` is always returned.
     """
 
+    if int(chunk_size) == 64 and return_intermediate_states and _modules()[0].is_grad_enabled():
+        raise RuntimeError(
+            "npu_chunk_gated_delta_rule_fwd: return_intermediate_states requires "
+            "torch.no_grad() or torch.inference_mode().")
+
     if use_gate_in_kernel:
         if a_log is None:
             raise RuntimeError("npu_chunk_gated_delta_rule_fwd: a_log is required for raw gate.")

@@ -5,11 +5,20 @@ import pytest
 import torch
 
 
+def test_c64_intermediate_states_rejects_grad_mode():
+    from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_fwd
+
+    with torch.enable_grad(), pytest.raises(RuntimeError, match="return_intermediate_states requires"):
+        npu_chunk_gated_delta_rule_fwd(
+            None, None, None, None, None, return_intermediate_states=True,
+        )
+
+
 @pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="set GDN_TEST_DEVICE for NPU execution")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize("packed", [False, True])
-@torch.no_grad()
-def test_c64_intermediate_states(dtype, packed):
+@pytest.mark.parametrize("grad_context", [torch.no_grad, torch.inference_mode])
+def test_c64_intermediate_states(dtype, packed, grad_context):
     import torch_npu  # noqa: F401
     from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_fwd
 
@@ -32,10 +41,11 @@ def test_c64_intermediate_states(dtype, packed):
         chunk_lengths = [0, 0, 64]
         metadata = {"layout": "NTD", "cu_seqlens": torch.tensor([0, 1, 66], device=device)}
 
-    o, ht, _, _, _, h, *_ = npu_chunk_gated_delta_rule_fwd(
-        qkv, qkv, qkv, gate, beta, initial_state=h0.to(device), output_final_state=True,
-        state_v_first=packed, disable_recompute=False, return_intermediate_states=True, **metadata,
-    )
+    with grad_context():
+        o, ht, _, _, _, h, *_ = npu_chunk_gated_delta_rule_fwd(
+            qkv, qkv, qkv, gate, beta, initial_state=h0.to(device), output_final_state=True,
+            state_v_first=packed, disable_recompute=False, return_intermediate_states=True, **metadata,
+        )
 
     # With zero keys and values the state only decays. Start each segment
     # from its own initial state, including the one-token packed segment.

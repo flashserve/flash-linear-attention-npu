@@ -45,10 +45,12 @@ class StableAbiContractTest(unittest.TestCase):
                 ("BSND", "BNSD", "TND", "NTD"), (False, True), (False, True), (False, True), (False, True)):
             with self.subTest(layout=layout, norm=norm, training=training, final=final, intermediate=intermediate):
                 self.launch.reset_mock()
-                result = STABLE.npu_chunk_gated_delta_rule_fwd(
-                    *tensors, layout=layout, disable_recompute=training,
-                    use_qk_l2norm_in_kernel=norm, output_final_state=final,
-                    return_intermediate_states=intermediate)
+                torch = types.SimpleNamespace(is_grad_enabled=lambda: False)
+                with mock.patch.object(STABLE, "_modules", return_value=(torch, None)):
+                    result = STABLE.npu_chunk_gated_delta_rule_fwd(
+                        *tensors, layout=layout, disable_recompute=training,
+                        use_qk_l2norm_in_kernel=norm, output_final_state=final,
+                        return_intermediate_states=intermediate)
                 self.assertIs(result, outputs)
                 args = self.launch.call_args.args
                 self.assertEqual(args[:5], tuple(tensors))
