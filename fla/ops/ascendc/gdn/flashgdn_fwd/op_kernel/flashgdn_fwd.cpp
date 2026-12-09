@@ -4,6 +4,7 @@
 #include "flashgdn_fwd_tiling_data.h"
 
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+#include "flashgdn_fwd_full_layout.h"
 #include FLA_FLASHGDN_DEPENDENCY(chunk_fwd_o/op_kernel/gemm/kernel/gdn_fwd_o_kernel.hpp)
 #include "flashgdn_fwd_h.h"
 #include "lib/matmul_intf.h"
@@ -28,6 +29,7 @@ __aicore__ inline bool ValidContract(const __gm__ FlashGdnFwdTilingData &t)
         (t.isVarlen ? t.batch != 1 : t.sequenceCount != t.batch || t.hasEmptySequences != 0) ||
         t.stageLimit > 2 || t.scratchOffset > t.userWorkspaceBytes ||
         t.scratchBytes > t.userWorkspaceBytes - t.scratchOffset) return false;
+    if (!FullLayoutContractValid(t)) return false;
     const auto &p = t.prepareTiling;
     const auto &h = t.hTiling;
     const auto &o = t.oTiling;
@@ -154,14 +156,23 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR b
     if ((t.isVarlen && (cuSeqlens == nullptr || indices == nullptr)) ||
         (t.hasInitialState && initialState == nullptr)) return;
     GM_ADDR user = AscendC::GetUserWorkspace(workspace);
-    PrepareFullDomain(t, user, k, v, g, beta, cuSeqlens, indices);
+    if (t.tokenMajorMask != 0) {
+        MaterializeFullInputs(t, user, q, k, v, g, beta);
+        FinishStage();
+    }
+    GM_ADDR qHead = (t.tokenMajorMask & 1) ? user + t.qOffset : q;
+    GM_ADDR kHead = (t.tokenMajorMask & 2) ? user + t.kOffset : k;
+    GM_ADDR vHead = (t.tokenMajorMask & 4) ? user + t.vOffset : v;
+    GM_ADDR gHead = (t.tokenMajorMask & 8) ? user + t.rawGOffset : g;
+    GM_ADDR betaHead = (t.tokenMajorMask & 16) ? user + t.betaOffset : beta;
+    PrepareFullDomain(t, user, kHead, vHead, gHead, betaHead, cuSeqlens, indices);
     if (t.stageLimit == 1) { AscendC::PipeBarrier<PIPE_ALL>(); return; }
     FinishStage();
     if (t.hasEmptySequences) StoreEmptyStates(t, cuSeqlens, initialState, finalState);
-    StateFullDomain(t, user, k, cuSeqlens, indices, initialState, finalState);
+    StateFullDomain(t, user, kHead, cuSeqlens, indices, initialState, finalState);
     if (t.stageLimit == 2) { AscendC::PipeBarrier<PIPE_ALL>(); return; }
     FinishStage();
-    OutputFullDomain(t, user, q, k, cuSeqlens, indices, output);
+    OutputFullDomain(t, user, qHead, kHead, cuSeqlens, indices, output);
     // 无后续共享 workspace 消费者；保留本核退休，内核完成负责全部物理核的完成。
     AscendC::PipeBarrier<PIPE_ALL>();
 }

@@ -53,7 +53,7 @@ struct FlashGdnFwdTilingData {
 };
 
 static_assert(offsetof(FlashGdnFwdTilingData, prepareTiling) == 26 * sizeof(uint64_t),
-              "ABI5 metadata consists of twenty-six uint64 fields before native tilings");
+              "ABI6 metadata consists of twenty-six uint64 fields before native tilings");
 
 static_assert(offsetof(FlashGdnFwdTilingData, hTiling) % 8 == 0,
               "H tiling must retain its native alignment");
