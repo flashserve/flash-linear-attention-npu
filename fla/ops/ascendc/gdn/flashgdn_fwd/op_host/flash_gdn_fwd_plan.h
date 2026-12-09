@@ -114,7 +114,9 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
     hc.storeFinalState = true;
     hc.chunkSize = bt;
     hc.aicCoreNum = launchCores;
-    hc.layout = GDN::FwdHLayout::BNSD;
+    // H 的 W/U/g 仍为原生 head-major 中间量；layout 仅描述它读取的原始 K。
+    // actual ChunkFwdH 的 gated preload 和普通 arch22 Cube 都已有 BSND K 读路径。
+    hc.layout = (tokenMajorMask & 2) ? GDN::FwdHLayout::BSND : GDN::FwdHLayout::BNSD;
     hc.gatedEligible = true;
     hc.spreadChainsAllowed = true;
     hc.seqChunkCounts = packed ? seqChunkCounts : nullptr;
@@ -157,9 +159,15 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
     uint64_t keyBytes = 0;
     if (!StandaloneMul(b, tokens, keyBytes) || !StandaloneMul(keyBytes, hk, keyBytes) ||
         !StandaloneMul(keyBytes, dim * sizeof(uint16_t), keyBytes)) return false;
-    if ((tokenMajorMask & 1) && !AppendRegion(end, t.qOffset, keyBytes)) return false;
-    if ((tokenMajorMask & 2) && !AppendRegion(end, t.kOffset, keyBytes)) return false;
-    if ((tokenMajorMask & 4) && !AppendRegion(end, t.vOffset, vectorBytes)) return false;
+    // Q 仅由 O 消费，始终直接读取用户物理布局，不分配搬运区域。
+    // Prepare 只有单一 QkvLayout 模板参数：K/V 同为 token-major 时原位走 layout1；
+    // 混合布局走 layout0，仅把其中的 token-major K 或 V 补为 head-major。
+    // H/O 继续使用原始 K，不能用 Prepare 的可选转换地址替代。
+    const bool prepareTokenMajor = (tokenMajorMask & 6) == 6;
+    if (!prepareTokenMajor && (tokenMajorMask & 2) &&
+        !AppendRegion(end, t.kOffset, keyBytes)) return false;
+    if (!prepareTokenMajor && (tokenMajorMask & 4) &&
+        !AppendRegion(end, t.vOffset, vectorBytes)) return false;
     if ((tokenMajorMask & 8) && !AppendRegion(end, t.rawGOffset, gateBytes)) return false;
     if ((tokenMajorMask & 16) && !AppendRegion(end, t.betaOffset, gateBytes)) return false;
     if (!AppendRegion(end, t.gCumsumOffset, gateBytes) ||

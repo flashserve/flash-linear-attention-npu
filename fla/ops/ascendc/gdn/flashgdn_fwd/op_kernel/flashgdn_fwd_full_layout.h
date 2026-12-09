@@ -177,17 +177,17 @@ public:
 
 // 仅 AIV 搬运，所有转换完成后由调用方统一执行一次跨核同步，再进入 Prepare。
 __aicore__ inline void MaterializeFullInputs(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR user,
-                                           GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta)
+                                           uint64_t copies, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta)
 {
     if ASCEND_IS_AIV {
         const uint64_t worker = AscendC::GetBlockIdx();
         const uint64_t workers = static_cast<uint64_t>(AscendC::GetBlockNum()) * AscendC::GetSubBlockNum();
         FullLayoutTransfer transfer;
-        if (t.tokenMajorMask & 1) transfer.Matrix(q, user + t.qOffset, t.batch, t.keyHeads, t.tokens, worker, workers);
-        if (t.tokenMajorMask & 2) transfer.Matrix(k, user + t.kOffset, t.batch, t.keyHeads, t.tokens, worker, workers);
-        if (t.tokenMajorMask & 4) transfer.Matrix(v, user + t.vOffset, t.batch, t.valueHeads, t.tokens, worker, workers);
-        if (t.tokenMajorMask & 8) transfer.Scalar(g, user + t.rawGOffset, t.batch, t.valueHeads, t.tokens, worker, workers);
-        if (t.tokenMajorMask & 16) transfer.Scalar(beta, user + t.betaOffset, t.batch, t.valueHeads, t.tokens, worker, workers);
+
+        if (copies & 2) transfer.Matrix(k, user + t.kOffset, t.batch, t.keyHeads, t.tokens, worker, workers);
+        if (copies & 4) transfer.Matrix(v, user + t.vOffset, t.batch, t.valueHeads, t.tokens, worker, workers);
+        if (copies & 8) transfer.Scalar(g, user + t.rawGOffset, t.batch, t.valueHeads, t.tokens, worker, workers);
+        if (copies & 16) transfer.Scalar(beta, user + t.betaOffset, t.batch, t.valueHeads, t.tokens, worker, workers);
     }
 }
 

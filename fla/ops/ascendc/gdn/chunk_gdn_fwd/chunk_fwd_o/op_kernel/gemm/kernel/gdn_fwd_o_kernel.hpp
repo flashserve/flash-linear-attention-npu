@@ -80,11 +80,38 @@ using namespace tla;
 // template <>
 namespace Catlass::Gemm::Kernel {
 
+// 原有实例默认使用同一 packed head-major 地址与 layout 表达式。
+// 新入口可仅替换 Q/K 的 GM 视图，复用本类的 MMAD、流水、同步及 epilogue。
+struct GDNFwdOHeadMajorQkLayout {
+    template <typename Element, typename Layout>
+    __aicore__ static inline auto MakeQLayout(uint32_t batch, uint32_t heads, uint32_t tokens, uint32_t width)
+    {
+        return tla::MakeLayout<Element, Layout>(batch * heads * tokens, width);
+    }
+
+    template <typename Element, typename Layout>
+    __aicore__ static inline auto MakeKLayout(uint32_t batch, uint32_t heads, uint32_t tokens, uint32_t width)
+    {
+        return tla::MakeLayout<Element, Layout>(width, batch * heads * tokens);
+    }
+
+    __aicore__ static inline int64_t QOffset(int64_t offset, uint32_t, uint32_t, uint32_t)
+    {
+        return offset;
+    }
+
+    __aicore__ static inline int64_t KOffset(int64_t offset, uint32_t, uint32_t, uint32_t)
+    {
+        return offset;
+    }
+};
+
 template<
     typename INPUT_TYPE,
     typename G_TYPE,
     typename WORKSPACE_TYPE,
-    bool OutputTokenFirst = false
+    bool OutputTokenFirst = false,
+    typename QkInputLayout = GDNFwdOHeadMajorQkLayout
 >
 class GDNFwdOKernel {
 public:
@@ -297,8 +324,8 @@ public:
         BlockQHT blockMmadQHOvl(resource, PART_BYTES, qhL1AEventId, qhL1BEventId, 0, L0C_QH_OFFSET);
         BlockAVT blockMmadAttenVNEWOvl(resource, PART_BYTES * 2, avL1AEventId, avL1BEventId, 0, L0C_AV_OFFSET);
 
-        auto qLayout = tla::MakeLayout<ElementQ, LayoutQ>(shapeBatch * kNumHead * seqlen, kHeadDim);
-        auto kLayout = tla::MakeLayout<ElementK, LayoutK>(kHeadDim, shapeBatch * kNumHead * seqlen);
+        auto qLayout = QkInputLayout::template MakeQLayout<ElementQ, LayoutQ>(shapeBatch, kNumHead, seqlen, kHeadDim);
+        auto kLayout = QkInputLayout::template MakeKLayout<ElementK, LayoutK>(shapeBatch, kNumHead, seqlen, kHeadDim);
         auto hLayout = tla::MakeLayout<ElementH, LayoutH>(shapeBatch * vNumHead * seqlen * kHeadDim, vHeadDim);
         auto ointerLayout = tla::MakeLayout<ElementOinter, LayoutOinter>(coreNum * chunkSize * PING_PONG_STAGES, cubeBlockScheduler.vBlockSize);
         auto vnewLayout = tla::MakeLayout<ElementVNEW, LayoutVNEW>(shapeBatch * vNumHead * seqlen, vHeadDim);
@@ -312,8 +339,8 @@ public:
             if (cubeBlockScheduler.isRunning && coreIdx < coreNum) {
                 uint32_t streamId = cubeBlockScheduler.GetCurStageId();
                 GDNFwdOOffsets& cube1Offsets = cubeBlockScheduler.GetCube1Offsets();
-                int64_t cube1OffsetQ = cube1Offsets.qkOffset;
-                int64_t cube1OffsetK = cube1Offsets.qkOffset;
+                int64_t cube1OffsetQ = QkInputLayout::QOffset(cube1Offsets.qkOffset, kNumHead, seqlen, kHeadDim);
+                int64_t cube1OffsetK = QkInputLayout::KOffset(cube1Offsets.qkOffset, kNumHead, seqlen, kHeadDim);
                 int64_t cube1OffsetAttn = cube1Offsets.attnWorkOffset;
                 auto attenLayout = tla::MakeLayout<ElementAtten, LayoutAtten>(coreNum * chunkSize * PING_PONG_STAGES, cube1Offsets.blockTokens);
                 auto tensorQ = tla::MakeTensor(gmQ[cube1OffsetQ], qLayout, Catlass::Arch::PositionGM{});
@@ -331,7 +358,7 @@ public:
             // === Phase 1b: Cube2 GM→L1（Q/H 纯 GM 输入），与 Cube1 在飞的 L0 Mmad 重叠 ===
             if (needRun && coreIdx < coreNum) {
                 GDNFwdOOffsets& cube2Offsets = cubeBlockScheduler.GetCube23Offsets();
-                int64_t cube2OffsetQ = cube2Offsets.qkOffset;
+                int64_t cube2OffsetQ = QkInputLayout::QOffset(cube2Offsets.qkOffset, kNumHead, seqlen, kHeadDim);
                 int64_t cube2OffsetH = cube2Offsets.hOffset;
                 auto tensorQ2 = tla::MakeTensor(gmQ[cube2OffsetQ], qLayout, Catlass::Arch::PositionGM{});
                 auto tensorH = tla::MakeTensor(gmH[cube2OffsetH], hLayout, Catlass::Arch::PositionGM{});
@@ -436,8 +463,8 @@ public:
             BlockMmadAttenVNEW128 blockMmadAttenVNEW128(resource);
             BlockMmadAttenVNEW256 blockMmadAttenVNEW256(resource);
 
-            auto qLayout = tla::MakeLayout<ElementQ, LayoutQ>(shapeBatch * kNumHead * seqlen, kHeadDim);
-            auto kLayout = tla::MakeLayout<ElementK, LayoutK>(kHeadDim, shapeBatch * kNumHead * seqlen);
+            auto qLayout = QkInputLayout::template MakeQLayout<ElementQ, LayoutQ>(shapeBatch, kNumHead, seqlen, kHeadDim);
+            auto kLayout = QkInputLayout::template MakeKLayout<ElementK, LayoutK>(shapeBatch, kNumHead, seqlen, kHeadDim);
             auto hLayout = tla::MakeLayout<ElementH, LayoutH>(shapeBatch * vNumHead * seqlen * kHeadDim, vHeadDim);
             auto ointerLayout = tla::MakeLayout<ElementOinter, LayoutOinter>(coreNum * chunkSize * PING_PONG_STAGES, cubeBlockScheduler.vBlockSize);
             auto vnewLayout = tla::MakeLayout<ElementVNEW, LayoutVNEW>(shapeBatch * vNumHead * seqlen, vHeadDim);
@@ -467,8 +494,8 @@ public:
                     uint32_t streamId = cubeBlockScheduler.GetCurStageId();
 
                     GDNFwdOOffsets& cube1Offsets = cubeBlockScheduler.GetCube1Offsets();
-                    int64_t cube1OffsetQ = cube1Offsets.qkOffset;
-                    int64_t cube1OffsetK = cube1Offsets.qkOffset;
+                    int64_t cube1OffsetQ = QkInputLayout::QOffset(cube1Offsets.qkOffset, kNumHead, seqlen, kHeadDim);
+                    int64_t cube1OffsetK = QkInputLayout::KOffset(cube1Offsets.qkOffset, kNumHead, seqlen, kHeadDim);
                     int64_t cube1OffsetAttn = cube1Offsets.attnWorkOffset;
                     auto attenLayout = tla::MakeLayout<ElementAtten, LayoutAtten>(coreNum * chunkSize * PING_PONG_STAGES, cube1Offsets.blockTokens);
                     auto tensorQ = tla::MakeTensor(gmQ[cube1OffsetQ], qLayout, Catlass::Arch::PositionGM{});
@@ -495,7 +522,7 @@ public:
                     // vec2Done protects the H/V workspace consumed by Cube2/3; Cube1 uses a separate slot.
                     Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec2Done[streamId]);
                     GDNFwdOOffsets& cube2Offsets = cubeBlockScheduler.GetCube23Offsets();
-                    int64_t cube2OffsetQ = cube2Offsets.qkOffset;
+                    int64_t cube2OffsetQ = QkInputLayout::QOffset(cube2Offsets.qkOffset, kNumHead, seqlen, kHeadDim);
                     int64_t cube2OffsetH = cube2Offsets.hOffset;
                     int64_t cube2OffsetHWork = cube2Offsets.hvWorkOffset;
                     auto tensorQ = tla::MakeTensor(gmQ[cube2OffsetQ], qLayout, Catlass::Arch::PositionGM{});
@@ -507,7 +534,7 @@ public:
                     auto tensorBlockHWork = GetTile(tensorHWork, tla::MakeCoord(0, 0), tla::MakeShape(cube2Shape.m(), cube2Shape.n()));
                     // Q 复用仅支持单 k-block（kHeadDim<=128）；更大 K 时多 k-block
                     // 的槽推进不再同步，必须正常装载
-                    if (enableQReuse && kHeadDim <= 128 && cube2Offsets.qkOffset == cube1QOffsetSlot[streamId] &&
+                    if (enableQReuse && kHeadDim <= 128 && cube2OffsetQ == cube1QOffsetSlot[streamId] &&
                         cube2Offsets.blockTokens == cube1QRowsSlot[streamId]) {
                         if (cube2Offsets.vBlockDim <= 128) {
                             blockMmadQH128.SkipNextADataCopy();

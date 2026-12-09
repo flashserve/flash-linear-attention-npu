@@ -6,6 +6,7 @@
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
 #include "flashgdn_fwd_full_layout.h"
 #include FLA_FLASHGDN_DEPENDENCY(chunk_fwd_o/op_kernel/gemm/kernel/gdn_fwd_o_kernel.hpp)
+#include "flashgdn_fwd_physical_o.h"
 #include "flashgdn_fwd_h.h"
 #include "lib/matmul_intf.h"
 #include FLA_FLASHGDN_DEPENDENCY(chunk_gated_delta_rule_fwd_prepare/op_kernel/arch22/chunk_gated_delta_rule_fwd_prepare.h)
@@ -50,7 +51,7 @@ __aicore__ inline bool ValidContract(const __gm__ FlashGdnFwdTilingData &t)
         h.kNumHead == static_cast<int64_t>(t.keyHeads) && h.vNumHead == static_cast<int64_t>(t.valueHeads) &&
         h.kHeadDim == kHeadDim && h.vHeadDim == kHeadDim && h.chunkSize == kChunkSize &&
         h.useInitialState == static_cast<bool>(t.hasInitialState) && h.storeFinalState &&
-        h.layout == GDN::FwdHLayout::BNSD &&
+        h.layout == ((t.tokenMajorMask & 2) ? GDN::FwdHLayout::BSND : GDN::FwdHLayout::BNSD) &&
         (h.gatedEngine == 0 || h.gatedEngine == 1) &&
         o.shapeBatch == h.shapeBatch && o.tokenBatch == h.tokenBatch && o.isVariedLen == h.isVariedLen &&
         o.seqlen == h.seqlen && o.kNumHead == h.kNumHead && o.vNumHead == h.vNumHead &&
@@ -83,7 +84,11 @@ __aicore__ inline void PrepareFullDomain(const __gm__ FlashGdnFwdTilingData &t, 
     args.nt = p.nt;
     args.isVarlen = p.isVarlen;
     // 与独立 Prepare 相同：有效 FP32 beta、自然对数增量 g、无额外激活或归一化。
-    GdnUnifiedPrepare::Run<bfloat16_t, false, 128, 64, 0, false>(args);
+    if ((t.tokenMajorMask & 6) == 6) {
+        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, 64, 1, false>(args);
+    } else {
+        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, 64, 0, false>(args);
+    }
 }
 
 __aicore__ inline void OutputFullDomain(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR user,
@@ -95,6 +100,19 @@ __aicore__ inline void OutputFullDomain(const __gm__ FlashGdnFwdTilingData &t, G
     const auto *source = reinterpret_cast<const __gm__ uint32_t *>(&t.oTiling);
     auto *destination = reinterpret_cast<uint32_t *>(&local);
     for (uint32_t i = 0; i < sizeof(local) / sizeof(uint32_t); ++i) destination[i] = source[i];
+    const uint64_t qkLayout = t.tokenMajorMask & 3;
+    if (qkLayout == 3) {
+        RunPhysicalO<true, true>(t, user, q, k, cu, indices, output, local);
+        return;
+    }
+    if (qkLayout == 1) {
+        RunPhysicalO<true, false>(t, user, q, k, cu, indices, output, local);
+        return;
+    }
+    if (qkLayout == 2) {
+        RunPhysicalO<false, true>(t, user, q, k, cu, indices, output, local);
+        return;
+    }
     Catlass::Gemm::Kernel::GDNFwdOKernel<bfloat16_t, float, float, true> kernel;
     kernel.Init(q, k, user + t.vNewOffset, user + t.hOffset,
                 user + t.gCumsumOffset, t.isVarlen ? cu : nullptr, t.isVarlen ? indices : nullptr, output,
@@ -156,23 +174,26 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR b
     if ((t.isVarlen && (cuSeqlens == nullptr || indices == nullptr)) ||
         (t.hasInitialState && initialState == nullptr)) return;
     GM_ADDR user = AscendC::GetUserWorkspace(workspace);
-    if (t.tokenMajorMask != 0) {
-        MaterializeFullInputs(t, user, q, k, v, g, beta);
+    // Prepare has a native token-major K/V implementation. Only mixed K/V storage
+    // or original token-major scalar gates need workspace conversion.
+    const uint64_t kvMask = t.tokenMajorMask & 6;
+    const uint64_t copies = (t.tokenMajorMask & 24) | (kvMask == 6 ? 0 : kvMask);
+    if (copies) {
+        MaterializeFullInputs(t, user, copies, k, v, g, beta);
         FinishStage();
     }
-    GM_ADDR qHead = (t.tokenMajorMask & 1) ? user + t.qOffset : q;
-    GM_ADDR kHead = (t.tokenMajorMask & 2) ? user + t.kOffset : k;
-    GM_ADDR vHead = (t.tokenMajorMask & 4) ? user + t.vOffset : v;
-    GM_ADDR gHead = (t.tokenMajorMask & 8) ? user + t.rawGOffset : g;
-    GM_ADDR betaHead = (t.tokenMajorMask & 16) ? user + t.betaOffset : beta;
-    PrepareFullDomain(t, user, kHead, vHead, gHead, betaHead, cuSeqlens, indices);
+    GM_ADDR kForPrepare = (copies & 2) ? user + t.kOffset : k;
+    GM_ADDR vForPrepare = (copies & 4) ? user + t.vOffset : v;
+    GM_ADDR gHead = (copies & 8) ? user + t.rawGOffset : g;
+    GM_ADDR betaHead = (copies & 16) ? user + t.betaOffset : beta;
+    PrepareFullDomain(t, user, kForPrepare, vForPrepare, gHead, betaHead, cuSeqlens, indices);
     if (t.stageLimit == 1) { AscendC::PipeBarrier<PIPE_ALL>(); return; }
     FinishStage();
     if (t.hasEmptySequences) StoreEmptyStates(t, cuSeqlens, initialState, finalState);
-    StateFullDomain(t, user, kHead, cuSeqlens, indices, initialState, finalState);
+    StateFullDomain(t, user, k, cuSeqlens, indices, initialState, finalState);
     if (t.stageLimit == 2) { AscendC::PipeBarrier<PIPE_ALL>(); return; }
     FinishStage();
-    OutputFullDomain(t, user, qHead, kHead, cuSeqlens, indices, output);
+    OutputFullDomain(t, user, q, k, cuSeqlens, indices, output);
     // 无后续共享 workspace 消费者；保留本核退休，内核完成负责全部物理核的完成。
     AscendC::PipeBarrier<PIPE_ALL>();
 }

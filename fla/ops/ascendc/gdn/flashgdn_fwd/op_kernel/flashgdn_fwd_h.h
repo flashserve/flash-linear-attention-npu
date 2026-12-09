@@ -60,6 +60,7 @@ __aicore__ inline void StateFullDomain(const __gm__ FlashGdnFwdTilingData &t, GM
 {
     const auto &h = t.hTiling;
     GDN::FwdHKernelArgs args{};
+    // 始终是用户原始 K；Prepare 在混合 K/V 布局下的临时转换不改变此地址。
     args.k = k;
     args.w = user + t.wOffset;
     args.u = user + t.uOffset;
@@ -81,6 +82,8 @@ __aicore__ inline void StateFullDomain(const __gm__ FlashGdnFwdTilingData &t, GM
     args.tiling.useInitialState = h.useInitialState;
     args.tiling.storeFinalState = h.storeFinalState;
     args.tiling.isVariedLen = h.isVariedLen;
+    // layout 只描述 K 的物理顺序。原生 gated 路径将其传给 preload 的 kStride/
+    // cube2OffsetK；普通 Cube 使用 FwdHKOffset/kRowStride。W/U/g 仍为 head-major。
     args.tiling.layout = h.layout;
     args.tiling.shapeBatch = static_cast<uint32_t>(h.shapeBatch);
     args.tiling.tokenBatch = static_cast<uint32_t>(h.tokenBatch);
