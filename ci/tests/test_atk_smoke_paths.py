@@ -128,3 +128,22 @@ class AtkSmokeSelectionTests(unittest.TestCase):
             git("add", ".")
             git("commit", "-qm", "change global build parameters")
             self.assertCountEqual(json.loads(select("matrix"))["include"], enabled)
+
+            native = "merge_fwd_bwd_kernel"
+            registration = smoke / "cases" / native / "suite.json"
+            registration.parent.mkdir()
+            registration.write_text(json.dumps({
+                "source_root": f"fla/ops/ascendc/cp/{native}", "platforms": {"A2": True, "A5": True},
+                "shared_accuracy_count": 84, "verify_saved_outputs": True, "cache_reference_dirs": [],
+            }))
+            for path in (f"tests/atk/smoke/cases/{native}/atk_{native}.json",
+                         "tests/atk/smoke/saved_outputs.py"):
+                add_file(path)
+                git("add", ".")
+                git("commit", "-qm", "change a native accuracy input")
+                for arch in ("arch22", "arch35"):
+                    self.assertEqual(select("affected", "--platform", arch).splitlines(), [native])
+            add_file(f"tests/atk/{native}/executor_{native}.py")
+            git("add", ".")
+            git("commit", "-qm", "edit the independent standalone merge suite")
+            self.assertEqual(json.loads(select("matrix"))["include"], [])

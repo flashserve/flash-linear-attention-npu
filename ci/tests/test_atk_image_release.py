@@ -69,3 +69,29 @@ class AtkImageReleaseTests(unittest.TestCase):
             report.write_text(json.dumps({"statistic": []}))
             with self.assertRaisesRegex(ValueError, "1 missing"):
                 smoke.check_report(folder, [case])
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "requires CPU torch")
+    def test_saved_outputs_reject_incomplete_or_inaccurate_dut(self):
+        import torch
+
+        spec = importlib.util.spec_from_file_location("saved_outputs", smoke.ROOT / "saved_outputs.py")
+        verifier = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(verifier)
+        limits = {"max_re_ratio": 5, "avg_re_ratio": 1.5, "root_mean_squared_ratio": 1.5}
+        cases = [{"id": 32, "standard": {"acc": {smoke.STANDARD: limits}}}]
+        evidence = [{"shapes": [[1], [1]]}]
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for role, value in (("cpu_benchmark", 1.), ("cpu_cpu_golden", 2.), ("npu_npu_dut", 2.)):
+                directory = root / role / "32"
+                directory.mkdir(parents=True)
+                for i in range(2):
+                    torch.save(torch.tensor([value]), directory / f"output_{i}.pt", pickle_protocol=4)
+            verifier.check_saved_outputs(root, cases, evidence)
+            dut = root / "npu_npu_dut/32/output_1.pt"
+            torch.save(torch.tensor([7.]), dut)
+            with self.assertRaisesRegex(ValueError, "case IDs .*32"):
+                verifier.check_saved_outputs(root, cases, evidence)
+            dut.unlink()
+            with self.assertRaisesRegex(ValueError, "Incomplete saved"):
+                verifier.check_saved_outputs(root, cases, evidence)

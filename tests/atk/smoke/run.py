@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import traceback
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parents[2] / "ci"))
@@ -37,6 +38,10 @@ def load_catalog():
             values = entry.get(field, [])
             if not isinstance(values, list) or any(not isinstance(v, str) or not re.fullmatch(pattern, v) for v in values):
                 raise ValueError(f"Invalid {field} in {path}")
+        exclusions = entry.get("excluded_case_ids", {})
+        if (not isinstance(exclusions, dict) or exclusions.keys() - entry["platforms"].keys()
+                or (exclusions and "shared_accuracy_count" not in entry)):
+            raise ValueError(f"Invalid platform exclusions in {path}")
         roots[op] = entry["source_root"]
         seen = set()
         for name, enabled in entry["platforms"].items():
@@ -45,6 +50,12 @@ def load_catalog():
                 raise ValueError(f"Invalid platform configuration in {path}")
             seen.add(platform)
             suite = {"op": op, "platform": platform}
+            if "shared_accuracy_count" in entry:
+                suite["shared_accuracy_count"] = entry["shared_accuracy_count"]
+            if name in exclusions:
+                suite["excluded_case_ids"] = exclusions[name]
+            if entry.get("verify_saved_outputs"):
+                suite["verify_saved_outputs"] = True
             if not enabled:
                 suite["ci_enabled"] = False
             suites.append(suite)
@@ -52,6 +63,9 @@ def load_catalog():
 
 
 def manifest_path(entry):
+    op = entry["op"]
+    if "shared_accuracy_count" in read(ROOT / "cases" / op / "suite.json"):
+        return f"tests/atk/smoke/cases/{op}/atk_{op}.json"
     return case_path(entry).relative_to(ROOT.parents[2]).as_posix()
 
 
@@ -100,6 +114,9 @@ def selection_kind(op, platform, roots, paths, adapters=None):
                 continue
             if (owner == op and tail == "suite.json") or (owner in local and tail.endswith(".py")):
                 return "all"
+        elif path == "tests/atk/smoke/saved_outputs.py":
+            if entry.get("verify_saved_outputs"):
+                return "all"
         elif path.startswith("torch_custom/fla_npu/csrc/src/stable_") and path.endswith(".cpp"):
             if adapters is None:
                 adapters = stable_consumers(roots)
@@ -128,12 +145,15 @@ def prior_rows(entry, base):
     if not repo_git(repo, "ls-tree", "-z", base, "--", path):
         return {}
     groups = json.loads(repo_git(repo, "show", f"{base}:{path}"))
+    if "shared_accuracy_count" in entry:
+        group = next(groups_for(entry))[0]
+        return {(group["group"], c["id"], c["name"]): selection_signature(group, c) for c in groups}
     return {(group["group"], c["id"], c["name"]): selection_signature(group, c)
             for group in groups for c in group["cases"]}
 
 
 def selection_signature(group, case):
-    settings = {k: v for k, v in group.items() if k not in {"count", "cases", "op", "platform", "ci_enabled"}}
+    settings = {k: v for k, v in group.items() if k not in {"count", "cases", "op", "platform", "ci_enabled", "shared_accuracy_count"}}
     return digest([settings, case])
 
 
@@ -162,6 +182,30 @@ def validate_cases(suite, cases):
 
 
 def groups_for(entry):
+    if "shared_accuracy_count" in entry:
+        op = entry["op"]
+        directory = ROOT / "cases" / op
+        reference = f"executor_{op}.py"
+        if not (directory / reference).is_file():
+            raise ValueError(f"Missing ATK executor: {directory / reference}")
+        cases = read(directory / f"atk_{op}.json")
+        suite = dict(entry, group=f"{op}-{entry['platform']}-upstream",
+                     count=entry["shared_accuracy_count"], reference=reference, output="native",
+                     require_fp64_golden=True)
+        validate_cases(suite, cases)
+        excluded = suite.pop("excluded_case_ids", [])
+        if not isinstance(excluded, list) or any(type(i) is not int for i in excluded):
+            raise ValueError(f"Expected integer case IDs to exclude in {suite['group']}")
+        if excluded:
+            ids = set(excluded)
+            if len(ids) != len(excluded) or not ids <= {c["id"] for c in cases}:
+                raise ValueError(f"Duplicate or unknown excluded case IDs in {suite['group']}")
+            cases = [c for c in cases if c["id"] not in ids]
+            if not cases:
+                raise ValueError(f"No enabled cases in {suite['group']}")
+            suite["count"] = len(cases)
+        yield suite, cases
+        return
     path = case_path(entry)
     groups = read(path)
     if not isinstance(groups, list) or not groups:
@@ -372,6 +416,8 @@ def run_suite(suite, cases, output, device):
         "cpu",
         "--save_report_json",
     ]
+    if suite.get("verify_saved_outputs"):
+        command.extend(["--save_data", "output", "--syc_dataset"])
     print(f"Running {suite['group']} ({len(cases)} cases): {folder}", flush=True)
     with (folder / "atk.log").open("w", encoding="utf8") as log:
         run = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, check=False)
@@ -388,7 +434,13 @@ def run_suite(suite, cases, output, device):
         (report_dir / "cpu-cache.json").write_text(json.dumps(counts), encoding="utf8")
         print(f"[CI][ATK] {suite['group']}: {counts}", flush=True)
     run.check_returncode()
-    return check_report(folder, cases)
+    evidence = check_report(folder, cases)
+    if suite.get("verify_saved_outputs"):
+        from saved_outputs import check_saved_outputs
+
+        output_root, = folder.glob("atk_output/*/output")
+        check_saved_outputs(output_root, cases, evidence)
+    return evidence
 
 
 def cpu_source_files(op, reference=None):
@@ -410,7 +462,7 @@ def cpu_sources(op, reference=None):
 def reference_env(suite, cases, folder):
     if not (os.getenv("CI_CPU_REFERENCE_DIR") or os.getenv("CI_CPU_REFERENCE_BASE")):
         return {}
-    settings = {k: v for k, v in suite.items() if k not in {"count", "group", "ci_enabled"}}
+    settings = {k: v for k, v in suite.items() if k not in {"count", "group", "ci_enabled", "shared_accuracy_count", "verify_saved_outputs"}}
     source = cpu_sources(suite["op"], suite["reference"])
     keys = []
     for case in cases:
@@ -422,8 +474,18 @@ def reference_env(suite, cases, folder):
 
 
 def run_operator(selected, output, device):
+    failed = []
     for suite, cases in selected:
-        run_suite(suite, [seeded_case(suite["op"], c) for c in cases], output, device)
+        try:
+            run_suite(suite, [seeded_case(suite["op"], c) for c in cases], output, device)
+        except Exception:
+            # Each group has its own ATK invocation and report directory.
+            failed.append(suite["group"])
+            print(f"[CI][ATK] Failed {suite['op']}/{suite['group']} (logs: {output / suite['group']})",
+                  file=sys.stderr, flush=True)
+            traceback.print_exc()
+    if failed:
+        raise SystemExit(f"[CI][ATK] {suite['op']} failed groups: {', '.join(failed)}")
 
 
 def main():
@@ -451,8 +513,9 @@ def main():
     run.add_argument("--group", help="Run a single suite for local reproduction")
     args = parser.parse_args()
     roots, suites = load_catalog()
-    indexed = {case_path(s) for s in suites}
-    if len(indexed) != len(suites) or indexed != set(
+    bundled = [s for s in suites if "shared_accuracy_count" not in s]
+    indexed = {case_path(s) for s in bundled}
+    if len(indexed) != len(bundled) or indexed != set(
         (ROOT / "cases").glob("*/*/*.json")
     ):
         raise ValueError("Expected one cases.json per operator and platform registered by suite.json")
@@ -478,7 +541,7 @@ def main():
         )
     elif args.action == "validate":
         counts = [len(cases) for entry in suites for _, cases in groups_for(entry)]
-        print(f"{sum(counts)} cases in {len(counts)} groups across {len(suites)} platform files")
+        print(f"{sum(counts)} cases in {len(counts)} groups across {len(suites)} platform suites")
     else:
         selected = [
             (suite, cases)
