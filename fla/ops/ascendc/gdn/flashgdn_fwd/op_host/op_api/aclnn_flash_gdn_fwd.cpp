@@ -3,7 +3,7 @@
 #include "op_common/log/log.h"
 #include "aclnn_flash_gdn_fwd.h"
 #include "aclnn_kernels/contiguous.h"
-#include "aclnn_kernels/transpose.h"
+// Transpose the logical view before materializing it in head-major order.
 #include "aclnn_kernels/reshape.h"
 #include <vector>
 #include "opdev/common_types.h"
@@ -92,9 +92,16 @@ const aclTensor *HeadMajor(const aclTensor *input, bool packed, aclOpExecutor *e
 {
     const auto *batched = BatchView(input, packed, ex);
     if (!batched) return nullptr;
-    const int64_t axes[] = {0, 2, 1, 3};
-    const auto *perm = ex->AllocIntArray(axes, batched->GetViewShape().GetDimNum());
-    const auto *view = perm ? l0op::Transpose(batched, perm, ex) : nullptr;
+    auto shape = batched->GetViewShape();
+    auto strides = batched->GetViewStrides();
+    const int64_t tokens = shape.GetDim(1);
+    shape.SetDim(1, shape.GetDim(2));
+    shape.SetDim(2, tokens);
+    const int64_t tokenStride = strides[1];
+    strides[1] = strides[2];
+    strides[2] = tokenStride;
+    const auto *view = ex->CreateView(batched, shape, batched->GetStorageShape(),
+                                      strides, batched->GetViewOffset());
     const auto *dense = view ? l0op::Contiguous(view, ex) : nullptr;
     auto *logical = dense ? l0op::Reshape(dense, view->GetViewShape(), ex) : nullptr;
     if (logical) {

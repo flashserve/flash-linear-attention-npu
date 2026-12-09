@@ -154,10 +154,10 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR b
     if ((t.isVarlen && (cuSeqlens == nullptr || indices == nullptr)) ||
         (t.hasInitialState && initialState == nullptr)) return;
     GM_ADDR user = AscendC::GetUserWorkspace(workspace);
-    if (t.hasEmptySequences) StoreEmptyStates(t, cuSeqlens, initialState, finalState);
     PrepareFullDomain(t, user, k, v, g, beta, cuSeqlens, indices);
     if (t.stageLimit == 1) { AscendC::PipeBarrier<PIPE_ALL>(); return; }
     FinishStage();
+    if (t.hasEmptySequences) StoreEmptyStates(t, cuSeqlens, initialState, finalState);
     StateFullDomain(t, user, k, cuSeqlens, indices, initialState, finalState);
     if (t.stageLimit == 2) { AscendC::PipeBarrier<PIPE_ALL>(); return; }
     FinishStage();
