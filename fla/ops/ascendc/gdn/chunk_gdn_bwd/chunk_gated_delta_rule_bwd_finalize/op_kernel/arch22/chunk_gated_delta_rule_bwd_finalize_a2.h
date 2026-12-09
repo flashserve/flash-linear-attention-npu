@@ -226,10 +226,11 @@ __aicore__ inline void A2FinalizeGateTail(
     constexpr uint32_t TRANSPOSE_OFFSET = SCAN_OFFSET + REGION_BYTES;
     constexpr uint32_t OUTPUT_OFFSET = TRANSPOSE_OFFSET + REGION_BYTES;
     constexpr uint32_t RESULT_OFFSET = SCAN_OFFSET;
-    // DG 的 MTE3/PIPE_ALL 后，DBeta 仅占 values 首 S 字节，三个小向量取其后方。
+    // DG 的 MTE3/PIPE_ALL 后，DBeta 仅占 values 首 S 字节，四个小向量取其后方。
     constexpr uint32_t RAW_OFFSET = VALUES_OFFSET + SCALAR_BYTES;
     constexpr uint32_t SIGMOID_OFFSET = RAW_OFFSET + SCALAR_BYTES;
     constexpr uint32_t ONES_OFFSET = SIGMOID_OFFSET + SCALAR_BYTES;
+    constexpr uint32_t BETA_EFF_OFFSET = ONES_OFFSET + SCALAR_BYTES;
     // 正向 Gather/PIPE_V 后旧 values 已死；seed 只供首轮 scan Add，逆 Gather 才覆盖。
     constexpr uint32_t SEED_OFFSET = VALUES_OFFSET;
     constexpr uint32_t END_OFFSET = OUTPUT_OFFSET + REGION_BYTES;
@@ -238,7 +239,7 @@ __aicore__ inline void A2FinalizeGateTail(
     static_assert(REGION_BYTES % 32 == 0 && SCALAR_BYTES % 32 == 0 &&
                   (HEAD_BATCH * sizeof(float)) % 32 == 0, "GateTail UB regions must be block aligned");
     static_assert(END_OFFSET <= BUFFER_BYTES, "GateTail UB regions exceed buffer capacity");
-    static_assert(4 * SCALAR_BYTES <= REGION_BYTES && HEAD_BATCH * sizeof(float) <= SCALAR_BYTES,
+    static_assert(5 * SCALAR_BYTES <= REGION_BYTES && HEAD_BATCH * sizeof(float) <= SCALAR_BYTES,
                   "GateTail temporary aliases exceed values region");
     pipe.InitBuffer(buf, BUFFER_BYTES);
     auto left = buf.GetWithOffset<float>(MAX_ELEMENTS, LEFT_OFFSET);
@@ -251,6 +252,7 @@ __aicore__ inline void A2FinalizeGateTail(
     auto raw = buf.GetWithOffset<GT>(128, RAW_OFFSET);
     auto sigmoid = buf.GetWithOffset<float>(128, SIGMOID_OFFSET);
     auto ones = buf.GetWithOffset<float>(128, ONES_OFFSET);
+    auto betaEff = buf.GetWithOffset<float>(128, BETA_EFF_OFFSET);
     auto seed = buf.GetWithOffset<float>(HEAD_BATCH, SEED_OFFSET);
     const uint32_t chunkSize = static_cast<uint32_t>(t.chunkSize);
     AscendC::SetMaskNorm();
@@ -299,7 +301,7 @@ __aicore__ inline void A2FinalizeGateTail(
     pipe.ReleaseEventID<AscendC::HardEvent::V_MTE2>(indexScratchFree);
     AscendC::SetMaskNorm();
     AscendC::ResetMask();
-    AscendC::GlobalTensor<float> dg1Gm, dg2Gm, dbetaGm;
+    AscendC::GlobalTensor<float> dg1Gm, dg2Gm, dbetaGm, betaEffGm;
     AscendC::GlobalTensor<GT> dbetaOutGm, dgOutGm, betaRawGm;
     dg1Gm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(
         std::is_same<GT, float>::value ? dg : workspace + layout.dgDqOffset));
@@ -310,6 +312,7 @@ __aicore__ inline void A2FinalizeGateTail(
     dbetaOutGm.SetGlobalBuffer(reinterpret_cast<__gm__ GT *>(dbeta));
     if constexpr (USE_BETA_SIGMOID) {
         betaRawGm.SetGlobalBuffer(reinterpret_cast<__gm__ GT *>(betaRaw));
+        betaEffGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(workspace + layout.betaOffset));
     }
     const auto wyTiling = A2FinalizeWyTiling(t);
     const int64_t aivNum = AscendC::GetBlockNum() * 2;
@@ -376,6 +379,7 @@ __aicore__ inline void A2FinalizeGateTail(
                 A2FinalizeCopyIn(values, dbetaGm, base, rows);
                 if constexpr (USE_BETA_SIGMOID) {
                     A2FinalizeCopyIn(raw, betaRawGm, base, rows);
+                    A2FinalizeCopyIn(betaEff, betaEffGm, base, rows);
                 }
                 AscendC::PipeBarrier<PIPE_ALL>();
                 if constexpr (USE_BETA_SIGMOID) {
@@ -385,8 +389,8 @@ __aicore__ inline void A2FinalizeGateTail(
                         AscendC::Cast(sigmoid, raw, AscendC::RoundMode::CAST_NONE, rows);
                     }
                     AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Muls(sigmoid, sigmoid, -1.0f, rows);
-                    AscendC::PipeBarrier<PIPE_V>();
+                    // d(beta_eff)/d(logit) = beta_eff * sigmoid(-logit).
+                    // The saved beta includes the forward scale (1 or 2).
                     AscendC::Exp(sigmoid, sigmoid, rows);
                     AscendC::PipeBarrier<PIPE_V>();
                     AscendC::Adds(sigmoid, sigmoid, 1.0f, rows);
@@ -394,10 +398,9 @@ __aicore__ inline void A2FinalizeGateTail(
                     AscendC::PipeBarrier<PIPE_V>();
                     AscendC::Div(sigmoid, ones, sigmoid, rows);
                     AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Sub(ones, ones, sigmoid, rows);
-                    AscendC::Mul(values, values, sigmoid, rows);
+                    AscendC::Mul(sigmoid, sigmoid, betaEff, rows);
                     AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Mul(values, values, ones, rows);
+                    AscendC::Mul(values, values, sigmoid, rows);
                     AscendC::PipeBarrier<PIPE_V>();
                 }
                 if constexpr (std::is_same<GT, float>::value) {

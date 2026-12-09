@@ -110,11 +110,9 @@ Python 接受 `a_log=None, dt_bias=None` 预留参数；当前仅支持
 - A5 三段式路径支持 `useExp2=true/false`、`useQkL2norm=true/false`、gate-in-kernel（`aLogOptional`/`dtBiasOptional`）、BF16、`K=V=128`、`chunkSize=64`、`Hv/Hk in [1,16]`。
 - DAV_2201 的 Python 稳定入口支持 C64 基础 FP16/BF16 等宽 `K=V=32/60/64/100/128` 的 V-first 初态和末态。内部沿用状态布局适配，返回的 A 和累计 gate 与 K-first 合同一致。新增布局适配路径的 packed 前向要求各段非空。
 - A2/A3 三段式路径支持 BF16、`K=V=128`、`chunkSize=64`、`Hv` 能被 `Hk` 整除、变长序列无空序列；`useQkL2norm`、gate-in-kernel（`aLogOptional`/`dtBiasOptional`）、beta sigmoid（`betaEffOutOptional`）、`allowNegEigval`（须提供 `betaEffOutOptional`）、`hOutOptional`、`stateVFirst` 均支持；`useExp2` 仅支持 `false`。
-- DAV_2201 C64 三段式路径支持 FP16 Q/K/V 和核内 Q/K L2Norm。使用自然指数，packed 各段非空。Python 稳定入口支持 `K=V=32/60/64/100/128` 及 K-first、V-first 状态。小宽度在计算前补零到 128，输出和归一化 Q/K 裁回逻辑宽度，FP32 rstd 保持 `[B,Hk,T]`。
+- DAV_2201 C64 三段式路径支持 FP16 Q/K/V 搭配核内 Q/K L2Norm 或 beta sigmoid。两项可同时开启。使用自然指数，packed 各段非空。Python 稳定入口支持 `K=V=32/60/64/100/128` 及 K-first、V-first 状态。小宽度在计算前补零到 128，输出和归一化 Q/K 裁回逻辑宽度，FP32 rstd 保持 `[B,Hk,T]`。
+- DAV_2201 的 C64 稳定入口对上述等宽 FP16/BF16 规格可接收 FP32 beta logits。开启 sigmoid 时返回 FP32 有效 beta，形状为 `[B,T,Hv]`。它包含 `allow_neg_eigval` 选择的倍数，且不受 `disable_recompute` 影响。
 - DAV_2201 的 Python 稳定入口支持 FP16 C64 混合空段 packed 输入，至少保留一个非空段。
-  支持 K-first、V-first 和核内 Q/K L2Norm 开关的组合。
-  设备侧只计算非空段，Python 返回原序列数的末态。空段的末态等于对应初态，未提供初态时为零。
-  训练反向在空段将末态梯度直接传给初态，未提供末态梯度时为空段返回零初态梯度。
 - `chunkSize=32` 仅 A5，走独立融合 kernel。限制为 BF16 的 q/k/v/beta/o、FP32 的 g、`K=V=128`，并且必须 `useExp2=false`、`useQkL2norm=true`、核内 beta sigmoid。`allowNegEigval` 与 `stateVFirst` 均可为 true/false；前者为 true 时使用 `2*sigmoid(beta)`。layout 支持 `BNSD/BSND/NTD/TND`：BSND/TND 的 q/k/v 在 ACLNN 转为 head-major 后进核，g/beta 由 `[B,T,Hv]` 转为 `[B,Hv,T]` 后进核，o 固定 BSND。aLog/dtBias 必须为空。稳定入口仍返回十元组。支持 MHA、GVA（`Hv` 能被 `Hk` 整除）、定长和变长，变长要求物理 `B=1`。初始状态可选，dtype 为 BF16 或 FP32：无初始状态或 FP32 初始状态时最终状态为 FP32，BF16 初始状态时最终状态为 BF16。
 - 支持 MHA、GVA、定长和变长序列。
 - A2/A3 使用 `arch22` 私有实现，A5 使用 `arch35` 私有实现；两套架构代码隔离维护。

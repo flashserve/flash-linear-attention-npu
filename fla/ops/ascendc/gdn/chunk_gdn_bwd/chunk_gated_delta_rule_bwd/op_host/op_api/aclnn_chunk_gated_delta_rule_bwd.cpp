@@ -619,11 +619,10 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
             "main tensors must all match q dtype");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (fp16 && (params.useExp2 || params.stateVFirst ||
-                 params.useBetaSigmoidInKernel)) {
+    if (fp16 && (params.useExp2 || params.stateVFirst)) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "FP16 flags", "enabled",
-            "FP16 requires natural exponential, K-first state, and preprocessed beta");
+            "FP16 requires natural exponential and K-first state");
         return ACLNN_ERR_PARAM_INVALID;
     }
     const bool validGType = params.g->GetDataType() == DataType::DT_BF16 ||

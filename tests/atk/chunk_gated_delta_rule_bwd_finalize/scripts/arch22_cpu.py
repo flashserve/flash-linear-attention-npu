@@ -134,8 +134,8 @@ def finalize_cpu_fp64(case,data):
     outputs=finalize_fp64(case,actual)
     if case.beta_sigmoid:
         raw=data['beta_raw'].astype(np.float64)
-        sigmoid=1.0/(1.0+np.exp(-raw))
-        outputs['dbeta']=outputs['dbeta']*sigmoid*(1.0-sigmoid)
+        complement=1.0/(1.0+np.exp(raw))
+        outputs['dbeta']=outputs['dbeta']*data['beta']*complement
     return outputs
 
 
@@ -479,7 +479,7 @@ def cpu_chunk_wy(k, v, p, g, beta, a, dw, kkt, bt):
     return dk_local, dv, cpu_add(dbeta, np.float32(0)), cpu_add(dg, np.float32(0))
 
 
-def cpu_gate_tail(dg_dq, dg_wy, dbeta, beta_raw, gate_dtype):
+def cpu_gate_tail(dg_dq, dg_wy, dbeta, beta_raw, beta_eff, gate_dtype):
     # a2.h:318-355：两个 FP32 工作区相加；严格反向串行 scan，独立 +0 种子。
     merged = cpu_add(dg_dq, dg_wy)
     scan = np.empty_like(merged, dtype=np.float32)
@@ -488,12 +488,10 @@ def cpu_gate_tail(dg_dq, dg_wy, dbeta, beta_raw, gate_dtype):
         acc = cpu_add(acc, merged[row])
         scan[row] = acc
     if beta_raw is not None:
-        # a2.h:363-382：-raw -> Exp -> +1 -> 1/x -> (1-s)，依次乘 dbeta*s*(1-s)。
         raw = cpu_add(beta_raw, np.float32(0)) if gate_dtype == "fp32" else cpu_f32(beta_raw)
-        denom = cpu_add(cpu_exp(cpu_mul(raw, np.float32(-1))), np.float32(1))
-        sigmoid = np.divide(np.ones_like(denom, dtype=np.float32), denom, dtype=np.float32)
-        one_minus = cpu_sub(np.float32(1), sigmoid)
-        dbeta = cpu_mul(cpu_mul(dbeta, sigmoid), one_minus)
+        denom = cpu_add(cpu_exp(raw), np.float32(1))
+        complement = np.divide(np.ones_like(denom, dtype=np.float32), denom, dtype=np.float32)
+        dbeta = cpu_mul(dbeta, cpu_mul(beta_eff, complement))
     if gate_dtype == "bf16":
         return cpu_bf16(dbeta), cpu_bf16(scan)
     return cpu_f32(dbeta), scan
@@ -608,7 +606,7 @@ def finalize_cpu_lowp(case, data):
                     beta_raw = values["beta_raw"][batch, head, sl]
                     if gate_dtype == "bf16":
                         beta_raw = cpu_bf16(beta_raw)
-                dbeta, dg = cpu_gate_tail(dg_dq, dg_wy, dbeta, beta_raw, gate_dtype)
+                dbeta, dg = cpu_gate_tail(dg_dq, dg_wy, dbeta, beta_raw, beta, gate_dtype)
                 outputs["dv"][batch, head, sl] = dv
                 outputs["dbeta"][batch, head, sl] = dbeta
                 outputs["dg"][batch, head, sl] = dg

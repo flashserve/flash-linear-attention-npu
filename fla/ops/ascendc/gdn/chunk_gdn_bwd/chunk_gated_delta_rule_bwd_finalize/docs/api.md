@@ -125,7 +125,7 @@ A5 保留原有的连续化、输出分配和描述符处理，本次不增加�
 | `scale` | Python: `1/sqrt(128)` | 有限值；A2/A3 Host 显式检查 FP32 可表示范围 |
 | `chunk_size` | `64` | A2/A3 支持 64/128；A5 支持 64；必须等于 A 的末维 |
 | `use_qk_l2_norm_in_kernel` | `false` | `true` 时必须提供 `q_rstd/k_rstd` |
-| `use_beta_sigmoid_in_kernel` | `false` | `true` 时必须提供 `beta_raw` |
+| `use_beta_sigmoid_in_kernel` | `false` | `true` 时必须提供 `beta_raw`，`beta` 传前向保存的有效值。导数为 `beta * sigmoid(-beta_raw)`。 |
 | `use_gate_in_kernel` | `false` | 只支持 `false` |
 | `state_v_first` | `false` | 支持 `false/true`，控制 `h/dh` 末两维的存储顺序 |
 | `use_exp2` | `true` | 支持 `true` 和 `false` |

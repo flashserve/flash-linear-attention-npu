@@ -1866,8 +1866,8 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
     # tied to the original dimension.
     logical_dim = int(k.shape[-1]) if getattr(k, "ndim", 0) == 4 else 0
     aligned_dim = {60: 64, 100: 128}.get(logical_dim)
-    if use_qk_l2norm_in_kernel and logical_dim in (32, 60, 64, 100):
-        # DAV_2201 Prepare consumes 128 feature columns; zero tails are neutral to the norm.
+    if (use_qk_l2norm_in_kernel or use_beta_sigmoid_in_kernel) and logical_dim in (32, 60, 64, 100):
+        # DAV_2201 Prepare consumes 128 feature columns; padding adds zero feature tails.
         aligned_dim = 128
     original_q, original_k = q, k
     transpose_state = False
@@ -1875,8 +1875,7 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
         (aligned_dim is not None or (state_v_first and logical_dim in (32, 64, 128)))
         and chunk_size == 64 and q.shape == k.shape
         and v.ndim == 4 and v.shape[-1] == logical_dim and q.device.type == "npu"
-        and not (use_exp2 or use_beta_sigmoid_in_kernel
-                 or allow_neg_eigval or return_intermediate_states)
+        and not (use_exp2 or return_intermediate_states)
         and (initial_state is None or initial_state.shape[-2:] == (logical_dim, logical_dim))
     ):
         torch = _modules()[0]
@@ -2090,11 +2089,14 @@ def npu_chunk_gated_delta_rule_bwd(
 
     Returns `(dq, dk, dv, d_beta, d_g, dh0, d_a_log, d_dt_bias)`; the last two
     are reserved slots the operator does not fill yet and come back as None,
-    exactly like the reference.  `return_intermediate_states` is accepted for
-    ABI compatibility and has no effect, again like the reference -- and so is
-    `allow_neg_eigval`, which the reference keeps in its public signature for
-    the same reason without forwarding it to the kernel.
+    exactly like the reference. `return_intermediate_states` has no effect.
+    With fused beta sigmoid, pass the forward's effective beta cache as
+    `beta` and the original logits as `beta_raw`. The cache already includes
+    the scale selected by `allow_neg_eigval`, so the kernel uses that scale
+    directly from the cache.
     """
+    if allow_neg_eigval and not use_beta_sigmoid_in_kernel:
+        raise ValueError("allow_neg_eigval=True requires use_beta_sigmoid_in_kernel=True.")
 
     # Gate-in-kernel is the one spelling the composite backward still does not
     # implement, and it receives the value, so the reference's refusal has to
@@ -2123,7 +2125,6 @@ def npu_chunk_gated_delta_rule_bwd(
         and q.ndim == v.ndim == d_o.ndim == 4
         and layout in ("BSND", "BNSD", "TND", "NTD")
         and q.device.type == "npu"
-        and not use_beta_sigmoid_in_kernel
     ):
         torch = _modules()[0]
         supported = (
