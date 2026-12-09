@@ -558,16 +558,44 @@ public:
         }
         Duplicate(prefix, 0.0f, BT * 8);
         Duplicate(acc, 0.0f, 8);
+        if constexpr (RawBthPrefix) {
+            static_assert(!Prepared && BT == 64,
+                "Raw BTH prefix pair reuses the BT64 input staging area");
+            // beta 的两槽 Gather 读取整个 BT，未 DMA 的真实尾行须与单窗路径同为零。
+            Duplicate(input, 0.0f, BT * 8);
+        }
         PipeBarrier<PIPE_V>();
         r_.template Fence<HardEvent::V_MTE2>();
-        for (uint32_t i = 0; i < 2; ++i) {
-            const uint32_t count = Heads(activeHeads - i * kHeadsPerWindow);
-            if (count == 0) {
-                continue;
+        if constexpr (RawBthPrefix) {
+            auto rawBeta = Gm<float>(a_.beta, a_.batch * a_.tokens * a_.hv);
+            DataCopyExtParams load{static_cast<uint16_t>(c.valid), activeHeads * 4,
+                static_cast<uint32_t>((a_.hv - activeHeads) * 4), 0, 0};
+            DataCopyPadExtParams<float> pad{true, 0, static_cast<uint8_t>(8 - activeHeads), 0};
+            DataCopyPad(input, rawBeta[(c.batch * a_.tokens + c.row) * a_.hv + headBegin], load, pad);
+            r_.template Fence<HardEvent::MTE2_V>();
+            for (uint32_t i = 0; i < 2; ++i) {
+                const uint32_t count = Heads(activeHeads - i * kHeadsPerWindow);
+                if (count == 0) {
+                    continue;
+                }
+                const uint32_t slot = (firstSlot + i) & 1;
+                const uint32_t base = (i * kHeadsPerWindow + sub_ * Half) * sizeof(float);
+                Gather(r_.template UB<float>(Local::kBeta + slot * ContextBytes), input,
+                    r_.template UB<uint32_t>(HeadIndices), base, Half * BT);
+                PipeBarrier<PIPE_V>();
             }
-            const uint32_t slot = (firstSlot + i) & 1;
-            LoadHeadMajor(r_.template UB<float>(Local::kBeta + slot * ContextBytes), a_.beta,
-                c, headBegin + i * kHeadsPerWindow + sub_ * Half, count);
+            // 两个 beta Gather 的读者均退出，再让 raw g 的 DMA 换义 InputBth。
+            r_.template Fence<HardEvent::V_MTE2>();
+        } else {
+            for (uint32_t i = 0; i < 2; ++i) {
+                const uint32_t count = Heads(activeHeads - i * kHeadsPerWindow);
+                if (count == 0) {
+                    continue;
+                }
+                const uint32_t slot = (firstSlot + i) & 1;
+                LoadHeadMajor(r_.template UB<float>(Local::kBeta + slot * ContextBytes), a_.beta,
+                    c, headBegin + i * kHeadsPerWindow + sub_ * Half, count);
+            }
         }
         auto raw = Gm<float>(a_.rawG, a_.batch * a_.tokens * a_.hv);
         DataCopyExtParams load{static_cast<uint16_t>(c.valid), activeHeads * 4,
@@ -625,34 +653,36 @@ public:
                 static_cast<uint32_t>((a_.hv - activeHeads) * 4), 0};
             DataCopyPad(publicG[(c.batch * a_.tokens + c.row) * a_.hv + headBegin], prefix, cp);
         }
-        Duplicate(input, c.valid == 1 ? 1.0f : 0.0f, BT * 8);
-        PipeBarrier<PIPE_V>();
-        if (c.valid > 1) {
-            for (uint32_t row = 0; row < c.valid; ++row) Sub(input[row * 8], acc, prefix[row * 8], activeHeads);
+        if constexpr (Prepared) {
+            Duplicate(input, c.valid == 1 ? 1.0f : 0.0f, BT * 8);
             PipeBarrier<PIPE_V>();
-            PrepareExp(a_, input, input, static_cast<uint32_t>(c.valid * 8));
-            PipeBarrier<PIPE_V>();
-        }
-        PrepareExp(a_, acc, acc, activeHeads);
-        PipeBarrier<PIPE_V>();
-        r_.template Fence<HardEvent::V_MTE3>();
-        if (sub_ == 0) {
-            auto last = Gm<float>(a_.gLastExp, a_.batch * a_.nt * ((a_.hv + 7) / 8 * 8));
-            DataCopyExtParams cp{1, activeHeads * 4, 0, 0, 0};
-            DataCopyPad(last[(c.batch * a_.nt + c.index) * ((a_.hv + 7) / 8 * 8) + headBegin], acc, cp);
-        }
-        r_.template Fence<HardEvent::MTE3_V>(); // 公开 BTH 的最后 Prefix 读者退出。
-        for (uint32_t i = 0; i < 2; ++i) {
-            const uint32_t count = Heads(activeHeads - i * kHeadsPerWindow);
-            if (count == 0) {
-                continue;
+            if (c.valid > 1) {
+                for (uint32_t row = 0; row < c.valid; ++row) Sub(input[row * 8], acc, prefix[row * 8], activeHeads);
+                PipeBarrier<PIPE_V>();
+                PrepareExp(a_, input, input, static_cast<uint32_t>(c.valid * 8));
+                PipeBarrier<PIPE_V>();
             }
-            auto decay = r_.template UB<float>(PrefixBth + i * ContextBytes);
-            const uint32_t base = (i * kHeadsPerWindow + sub_ * Half) * sizeof(float);
-            Gather(decay, input, r_.template UB<uint32_t>(HeadIndices), base, Half * BT);
+            PrepareExp(a_, acc, acc, activeHeads);
             PipeBarrier<PIPE_V>();
             r_.template Fence<HardEvent::V_MTE3>();
-            StoreHeadMajor(a_.gDecay, decay, c, headBegin + i * kHeadsPerWindow + sub_ * Half, count);
+            if (sub_ == 0) {
+                auto last = Gm<float>(a_.gLastExp, a_.batch * a_.nt * ((a_.hv + 7) / 8 * 8));
+                DataCopyExtParams cp{1, activeHeads * 4, 0, 0, 0};
+                DataCopyPad(last[(c.batch * a_.nt + c.index) * ((a_.hv + 7) / 8 * 8) + headBegin], acc, cp);
+            }
+            r_.template Fence<HardEvent::MTE3_V>(); // 公开 BTH 的最后 Prefix 读者退出。
+            for (uint32_t i = 0; i < 2; ++i) {
+                const uint32_t count = Heads(activeHeads - i * kHeadsPerWindow);
+                if (count == 0) {
+                    continue;
+                }
+                auto decay = r_.template UB<float>(PrefixBth + i * ContextBytes);
+                const uint32_t base = (i * kHeadsPerWindow + sub_ * Half) * sizeof(float);
+                Gather(decay, input, r_.template UB<uint32_t>(HeadIndices), base, Half * BT);
+                PipeBarrier<PIPE_V>();
+                r_.template Fence<HardEvent::V_MTE3>();
+                StoreHeadMajor(a_.gDecay, decay, c, headBegin + i * kHeadsPerWindow + sub_ * Half, count);
+            }
         }
     }
 

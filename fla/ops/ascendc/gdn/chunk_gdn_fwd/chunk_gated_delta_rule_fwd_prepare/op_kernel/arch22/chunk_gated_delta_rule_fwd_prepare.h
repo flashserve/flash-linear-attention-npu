@@ -258,7 +258,8 @@ __aicore__ inline void Run(const Args &args)
             }
             for (uint64_t begin = c.headBegin; begin < c.headEnd;) {
                 const uint32_t windows = static_cast<uint32_t>(Min(2, CeilDiv(c.headEnd - begin, Window)));
-                const bool prefixPair = Prepared && windows == 2 && vector.CanPrefixPair();
+                const bool prefixPair = windows == 2 &&
+                    ((Prepared && vector.CanPrefixPair()) || (RawBthPrefix && BT == 64));
                 for (uint32_t i = 0; i < windows; ++i) {
                     const uint64_t head = begin + i * Window;
                     const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
