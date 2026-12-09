@@ -31,12 +31,16 @@ public:
             .DataType(indices).Format(nd).UnknownShapeFormat(nd).AutoContiguous();
         this->Input("initial_state").ParamType(OPTIONAL).DataType(fp32).Format(nd)
             .UnknownShapeFormat(nd).AutoContiguous();
+        this->Input("chunk_indices").ParamType(OPTIONAL).ValueDepend(OPTIONAL)
+            .DataType(indices).Format(nd).UnknownShapeFormat(nd).AutoContiguous();
 
         this->Output("o").ParamType(REQUIRED).DataType(bf16).Format(nd)
             .UnknownShapeFormat(nd);
         this->Output("ht").ParamType(REQUIRED).DataType(fp32).Format(nd)
             .UnknownShapeFormat(nd);
         this->Attr("scale").AttrType(REQUIRED).Float(1.0);
+        // ACLNN 由真实 host cu_seqlens 构造；与 chunk_indices 的 NT 交叉核验。
+        this->Attr("seq_chunk_counts").AttrType(OPTIONAL).ListInt({});
 
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true)

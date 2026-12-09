@@ -1,28 +1,23 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd.
-// BSD-3-Clause. flashgdn_fwd 有限槽原生融合的 host/device 合同。
+// BSD-3-Clause. 整域原生 Prepare -> actual ChunkFwdH -> ChunkFwdO 的 host/device 合同。
 #ifndef FLA_FLASHGDN_FWD_TILING_DATA_H
 #define FLA_FLASHGDN_FWD_TILING_DATA_H
 
 #include <cstddef>
 #include <cstdint>
 #include "flashgdn_fwd_dependency.h"
+#include FLA_FLASHGDN_DEPENDENCY(chunk_gated_delta_rule_fwd_prepare/op_kernel/arch22/chunk_gated_delta_rule_fwd_prepare_standalone_tiling.h)
 #include FLA_FLASHGDN_DEPENDENCY(chunk_fwd_h/op_kernel/chunk_fwd_h_struct.h)
 #include FLA_FLASHGDN_DEPENDENCY(chunk_fwd_o/op_kernel/chunk_fwd_o_struct.h)
 
 namespace FlashGdn {
 
-constexpr uint64_t kAbiVersion = 4;
+constexpr uint64_t kAbiVersion = 5;
 constexpr uint64_t kChunkSize = 64;
 constexpr uint64_t kHeadDim = 128;
 
-// 所有 stride 均以元素计；Q/K/V 的 feature stride 已由 host 保证为 1。
-// TND 的 batch stride 为 0，token stride 对应拼接后的总 token 轴。
-struct InputStrides {
-    uint64_t batch;
-    uint64_t token;
-    uint64_t head;
-};
-
+// 内部输入为连续 BNSD/BHT；packed 的物理 B=1，逻辑序列数为 sequenceCount。
+// cu 为真实原生 CU；indices 为连续 int64 [prepareTiling.nt,2]，每项为 sequence/local chunk。
 struct FlashGdnFwdTilingData {
     uint64_t abiVersion;
     uint64_t batch;
@@ -33,46 +28,29 @@ struct FlashGdnFwdTilingData {
     uint64_t isVarlen;
     uint64_t hasInitialState;
     uint64_t cubeCores;
-    uint64_t slots;
-    uint64_t windowTokens;       // 正的 64 倍数；与 H/O 局部 dense tiling 一致。
-    uint64_t cuSeqlensStride;    // int64 cu_seqlens 的元素步长。
-    InputStrides qStrides;
-    InputStrides kStrides;
-    InputStrides vStrides;
-    InputStrides gStrides;
-    InputStrides betaStrides;
+    uint64_t stageLimit;         // 0=完整；1=Prepare 后；2=H 后，仅供组件诊断。
 
-    // 以下偏移均相对于 GetUserWorkspace(workspace)，全部按 512 字节对齐。
-    // Q/K 按 keySlots 收集，同组 value slot 共享；W/U/A 保留原生 BF16 舍入。
-    uint64_t qOffset;            // BF16 [keySlots, windowTokens, 128]
-    uint64_t kOffset;
-    uint64_t vOffset;
-    uint64_t rawGOffset;         // FP32 [slots, windowTokens]
-    uint64_t betaOffset;
+    // 相对于 GetUserWorkspace(workspace)，按 512 字节对齐；不设置 200M 容量上限。
     uint64_t gCumsumOffset;
-    uint64_t aOffset;            // BF16 [slots, windowTokens, 64]
+    uint64_t aOffset;            // 内部 A 的实际地址；outputA=false 时位于共享 scratch。
     uint64_t wOffset;
     uint64_t uOffset;
-    uint64_t hOffset;            // BF16 [windowTokens/64, slots, 128, 128]
+    uint64_t hOffset;            // BF16 [B,nt,Hv,128,128]；packed nt 为真实 sum(ceil(length/64))。
     uint64_t vNewOffset;
-    uint64_t oOffset;            // ABI 保留字段，直写用户 O，不分配中间缓冲。
-    uint64_t state0Offset;       // FP32 [slots, 128, 128]
-    uint64_t state1Offset;
     uint64_t scratchOffset;      // 三阶段串行复用，容量取各自 scratch 的最大值。
     uint64_t scratchBytes;
     uint64_t userWorkspaceBytes;
+    uint64_t hasEmptySequences;  // host 对 packed counts 单次求得；普通路径无需额外扫描 CU。
 
-    // 仅组件验收使用：0=完整；1=收集后；2=Prepare 后；3=H 后。
-    // 非零时只处理首个 wave/window，正式调用固定为 0。
-    uint64_t stageLimit;
-    uint64_t keySlots;          // 局部 HK；slots/keySlots 整除原始 HV/HK。
-
-    // 原生阶段均按局部 dense B=1、HK=keySlots、HV=slots、T=windowTokens 构造。
-    // H 固定使用/写回 FP32 状态，O 输出局部 BNSD；两个阶段的 workspace
-    // offset 相对于 scratchOffset，libApiWorkSpaceSize 传 0 后复用原处理器。
+    // 各阶段保留真实 B/N/T/H，均按 cubeCores 个实际 AIC 配套资源。
+    // 原生阶段内部的 workspace offset 相对于 scratchOffset。
+    GdnUnifiedPrepare::StandaloneTiling prepareTiling;
     ChunkFwdHPlainTilingData hTiling;
     GDN::ChunkFwdOTilingData oTiling;
 };
+
+static_assert(offsetof(FlashGdnFwdTilingData, prepareTiling) == 20 * sizeof(uint64_t),
+              "ABI5 metadata consists of twenty uint64 fields before native tilings");
 
 static_assert(offsetof(FlashGdnFwdTilingData, hTiling) % 8 == 0,
               "H tiling must retain its native alignment");

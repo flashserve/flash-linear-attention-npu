@@ -14,101 +14,152 @@
 namespace optiling {
 namespace flashgdn_detail {
 using FlashGdn::FlashGdnFwdTilingData;
-constexpr uint64_t kBudget = 200000000; // 含系统区，字节
+using GdnUnifiedPrepare::StandaloneAdd;
 using GdnUnifiedPrepare::StandaloneMul;
 
-inline bool PlanWindow(FlashGdnFwdTilingData &t, uint64_t sys, float scale, const char *name)
+inline bool AppendRegion(uint64_t &end, uint64_t &offset, uint64_t bytes)
 {
-    const int64_t w=t.windowTokens, s=t.slots;
-    // 两个整除关系保证每个局部组不跨原 key head 或 sequence；尾 wave 也保完整组。
-    uint64_t group=t.valueHeads/t.keyHeads, divisor=t.slots;
-    while (divisor) {const uint64_t remainder=group%divisor; group=divisor; divisor=remainder;}
-    t.keySlots=t.slots/group;
-    const int64_t ks=t.keySlots;
-    const int64_t nt=w/64;
-    GdnUnifiedPrepare::StandaloneTiling prep{};
-    if (!GdnUnifiedPrepare::MakeStandalonePlan(1,ks,s,w,64,128,nt,false,t.cubeCores,
-                                              t.cubeCores*2,true,prep)) return false;
-    size_t hScratch=0;
-    uint32_t blocks=0;
-    ChunkFwdHTilingContext hc{};
-    hc.seqlen=w; hc.kNumHead=ks; hc.vNumHead=s; hc.kHeadDim=hc.vHeadDim=128; hc.shapeBatchDim=1;
-    hc.useInitialState=hc.storeFinalState=true; hc.chunkSize=64; hc.aicCoreNum=t.cubeCores;
-    hc.layout=GDN::FwdHLayout::BNSD;
-    // 新入口仅实例化 DAV_2201 的 scalar-g，遵从实际 ChunkFwdH 的同源 gated 决策。
-    hc.gatedEligible=true; hc.spreadChainsAllowed=true;
-    ChunkFwdHTilingProcessor(hc).Process(t.hTiling,blocks,hScratch);
-    if (blocks!=t.cubeCores) return false;
-    const gert::StorageShape q({1,ks,w,128},{1,ks,w,128}), v({1,s,w,128},{1,s,w,128}),
-                             h({1,nt,s,128,128},{1,nt,s,128,128}),
-                             g({1,s,w},{1,s,w});
-    ChunkFwdOTilingContext oc{name,&q,&q,&v,&h,&g,nullptr,nullptr,scale,64,CHUNK_FWD_O_DTYPE_BF16,
-                                CHUNK_FWD_O_DTYPE_FP32,false,false,"BNSD",false,blocks,0,false,true};
-    ChunkFwdOTilingProcessor op(oc,t.oTiling);
-    if (op.Process()!=ge::GRAPH_SUCCESS) return false;
-    t.scratchBytes=std::max<uint64_t>({prep.scratchBytes,hScratch,op.GetWorkspaceSize()});
-    const uint64_t rows=t.slots*t.windowTokens, vec=rows*128*2, gate=rows*4;
-    const uint64_t keyVec=t.keySlots*t.windowTokens*128*2;
-    uint64_t end=0;
-    auto region=[&end](uint64_t &offset, uint64_t bytes) {
-        offset=end; end+=GdnUnifiedPrepare::Align512(bytes);
-    };
-    region(t.qOffset,keyVec); region(t.kOffset,keyVec); region(t.vOffset,vec);
-    region(t.rawGOffset,gate); region(t.betaOffset,gate); region(t.gCumsumOffset,gate);
-    region(t.aOffset,rows*64*2); region(t.wOffset,vec); region(t.uOffset,vec);
-    region(t.hOffset,(rows/64)*128*128*2); region(t.vNewOffset,vec); region(t.oOffset,0);
-    region(t.state0Offset,t.slots*128*128*4); region(t.state1Offset,t.slots*128*128*4);
-    region(t.scratchOffset,t.scratchBytes); t.userWorkspaceBytes=end;
-    return sys<=kBudget && end<=kBudget-sys;
+    uint64_t aligned = 0;
+    if (!StandaloneAdd(bytes, 511, aligned)) return false;
+    aligned = aligned / 512 * 512;
+    offset = end;
+    return StandaloneAdd(end, aligned, end);
 }
 
+// seqChunkCounts 由 ACLNN 从真实 host cu_seqlens 产生；totalChunks 是 slot7 的 pair 数。
+// 三段均在同一次 MIX launch 的全部核上运行，workspace 按该核数计算。
 inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64_t n,
                       int64_t hk, int64_t hv, bool packed, bool hasInitial, float scale,
-                      uint32_t cubes, uint32_t vectors, uint64_t sys, const char *name)
+                      uint32_t cubes, uint32_t vectors, uint64_t sys, const char *name,
+                      const int64_t *seqChunkCounts = nullptr, int64_t seqCount = 0,
+                      uint64_t totalChunks = 0)
 {
-    if (b<=0 || tokens<=0 || n<=0 || hk<=0 || hv<=0 || hv%hk ||
-        (packed ? b!=1 : n!=b) || !std::isfinite(scale)) return false;
     t = {};
-    t.abiVersion=FlashGdn::kAbiVersion; t.isVarlen=packed; t.hasInitialState=hasInitial;
-    t.batch=b; t.tokens=tokens; t.sequenceCount=n; t.keyHeads=hk; t.valueHeads=hv; t.cuSeqlensStride=1;
-    uint64_t chains=0, count=0;
-    if (!StandaloneMul(n,hv,chains) || !StandaloneMul(chains,128*128*4,count) ||
-        !StandaloneMul(b,tokens,count) || !StandaloneMul(count,hv,count) || !StandaloneMul(count,128*2,count))
-        return false;
-    auto stride=[&](uint64_t heads,uint64_t d) {
-        return FlashGdn::InputStrides{packed?0:t.tokens*heads*d,heads*d,d};
-    };
-    t.qStrides=t.kStrides=stride(hk,128); t.vStrides=stride(hv,128); t.gStrides=t.betaStrides=stride(hv,1);
-    t.cubeCores=std::min<uint64_t>({chains,cubes,vectors/2});
-    if (!t.cubeCores) return false;
-    t.slots=std::min<uint64_t>(chains,2*t.cubeCores);
-    const uint64_t originalGroup=t.valueHeads/t.keyHeads;
-    if (t.slots>=originalGroup) t.slots-=t.slots%originalGroup;
-    // 初始窗口上界由剩余字节和每行最小占用推得，按实际三段 tiling 缩小。
-    if (sys>=kBudget) return false;
-    uint64_t maxChunks=std::min<uint64_t>(GdnUnifiedPrepare::CeilDiv(tokens,64),
-                                      std::max<uint64_t>(1,(kBudget-sys)/(t.slots*64*7*128*2)));
-    for (;;) {
-        t.windowTokens=64*maxChunks;
-        if (PlanWindow(t,sys,scale,name)) break;
-        if (maxChunks>1) {maxChunks=(maxChunks+1)/2; continue;}
-        if (t.slots==1) return false;
-        t.slots=(t.slots+1)/2;
-        if (t.slots>=originalGroup) t.slots-=t.slots%originalGroup;
-        t.cubeCores=std::min(t.cubeCores,t.slots);
-    }
-    if (!packed) {
-        // 保持窗口个数，用相同容量内的均匀窗口减少末窗中性填充。
-        const uint64_t chunks=GdnUnifiedPrepare::CeilDiv(t.tokens,64);
-        const uint64_t windows=GdnUnifiedPrepare::CeilDiv(chunks,maxChunks);
-        const uint64_t balancedChunks=GdnUnifiedPrepare::CeilDiv(chunks,windows);
-        if (balancedChunks<maxChunks) {
-            auto balanced=t;
-            balanced.windowTokens=balancedChunks*64;
-            if (PlanWindow(balanced,sys,scale,name)) t=balanced;
+    if (b <= 0 || tokens <= 0 || n <= 0 || hk <= 0 || hv <= 0 || hv % hk ||
+        (packed ? b != 1 : n != b) || !std::isfinite(scale) ||
+        sys > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
+    const uint32_t launchCores = std::min(cubes, vectors / 2);
+    if (!launchCores) return false;
+
+    const uint64_t bt = FlashGdn::kChunkSize;
+    const uint64_t dim = FlashGdn::kHeadDim;
+    const uint64_t chunksPerBatch = GdnUnifiedPrepare::CeilDiv(static_cast<uint64_t>(tokens), bt);
+    uint64_t nt = chunksPerBatch;
+    if (packed) {
+        if (!seqChunkCounts || seqCount != n || !totalChunks) return false;
+        uint64_t sum = 0;
+        for (int64_t seq = 0; seq < seqCount; ++seq) {
+            if (seqChunkCounts[seq] < 0 ||
+                static_cast<uint64_t>(seqChunkCounts[seq]) > chunksPerBatch ||
+                !StandaloneAdd(sum, static_cast<uint64_t>(seqChunkCounts[seq]), sum)) return false;
+            if (seqChunkCounts[seq] == 0) t.hasEmptySequences = 1;
         }
+        if (sum != totalChunks || sum < chunksPerBatch) return false;
+        nt = totalChunks;
+    } else if (seqCount != 0 || totalChunks != 0) {
+        return false;
     }
-    return true;
+
+    uint64_t globalChunks = 0, headTasks = 0, chunkHeadTasks = 0;
+    if (!StandaloneMul(b, nt, globalChunks) || !StandaloneMul(n, hv, headTasks) ||
+        !StandaloneMul(globalChunks, hv, chunkHeadTasks)) return false;
+    // 原生 H/O 的 token、head 和 task 游标为 uint32；预留其 ceil/轮转加法所需空间。
+    const uint64_t counterMax = std::numeric_limits<uint32_t>::max();
+    if (static_cast<uint64_t>(tokens) > counterMax - (bt - 1) ||
+        headTasks > counterMax - launchCores ||
+        chunkHeadTasks > counterMax - 2ULL * launchCores) return false;
+    // A2 BSND 写回用 DataCopyExtParams 的 uint32 字节 dstStride 表示相邻 token 的 gap。
+    if (static_cast<uint64_t>(hv - 1) > counterMax / (dim * sizeof(uint16_t))) return false;
+
+    uint64_t rows = 0, vectorBytes = 0, gateBytes = 0, hBytes = 0, count = 0;
+    if (!StandaloneMul(b, hv, rows) || !StandaloneMul(rows, tokens, rows) ||
+        !StandaloneMul(rows, dim * sizeof(uint16_t), vectorBytes) ||
+        !StandaloneMul(rows, sizeof(float), gateBytes) ||
+        !StandaloneMul(chunkHeadTasks, dim * dim * sizeof(uint16_t), hBytes) ||
+        !StandaloneMul(b, hk, count) || !StandaloneMul(count, tokens, count) ||
+        !StandaloneMul(count, dim * sizeof(uint16_t), count) ||
+        !StandaloneMul(headTasks, dim * dim * sizeof(float), count)) return false;
+
+    t.abiVersion = FlashGdn::kAbiVersion;
+    t.batch = static_cast<uint64_t>(b);
+    t.tokens = static_cast<uint64_t>(tokens);
+    t.sequenceCount = static_cast<uint64_t>(n);
+    t.keyHeads = static_cast<uint64_t>(hk);
+    t.valueHeads = static_cast<uint64_t>(hv);
+    t.isVarlen = packed;
+    t.hasInitialState = hasInitial;
+    t.cubeCores = launchCores;
+
+    auto &prep = t.prepareTiling;
+    if (!GdnUnifiedPrepare::MakeStandalonePlan(b, hk, hv, tokens, bt, dim, nt, packed,
+                                              launchCores, 2ULL * launchCores, false, prep)) return false;
+    // 独立 Prepare 会按 task 数缩核；融合 launch 的 GetBlockNum() 恒为 launchCores。
+    const auto prepLayout = GdnUnifiedPrepare::MakeWorkspaceLayout(bt, dim, hv / hk);
+    prep.cores = launchCores;
+    if (!StandaloneMul(prepLayout.coreBytes, launchCores, prep.scratchBytes)) return false;
+    prep.internalAOffset = prep.scratchBytes;
+    if (!StandaloneAdd(prep.scratchBytes, prep.internalABytes, prep.userWorkspaceBytes)) return false;
+
+    ChunkFwdHTilingContext hc{};
+    hc.seqlen = tokens;
+    hc.kNumHead = hk;
+    hc.vNumHead = hv;
+    hc.kHeadDim = hc.vHeadDim = dim;
+    hc.shapeBatchDim = b;
+    hc.hasCuSeqlens = packed;
+    hc.cuSeqlensDim0 = packed ? n + 1 : 0;
+    hc.useInitialState = hasInitial;
+    hc.storeFinalState = true;
+    hc.chunkSize = bt;
+    hc.aicCoreNum = launchCores;
+    hc.layout = GDN::FwdHLayout::BNSD;
+    hc.gatedEligible = true;
+    hc.spreadChainsAllowed = true;
+    hc.seqChunkCounts = packed ? seqChunkCounts : nullptr;
+    hc.seqCount = packed ? seqCount : 0;
+    uint32_t hBlocks = 0;
+    size_t hScratch = 0;
+    ChunkFwdHTilingProcessor(hc).Process(t.hTiling, hBlocks, hScratch);
+    if (hBlocks != launchCores) return false;
+
+    const gert::StorageShape q({b, hk, tokens, static_cast<int64_t>(dim)},
+                               {b, hk, tokens, static_cast<int64_t>(dim)});
+    const gert::StorageShape v({b, hv, tokens, static_cast<int64_t>(dim)},
+                               {b, hv, tokens, static_cast<int64_t>(dim)});
+    const gert::StorageShape h({b, static_cast<int64_t>(nt), hv, static_cast<int64_t>(dim), static_cast<int64_t>(dim)},
+                               {b, static_cast<int64_t>(nt), hv, static_cast<int64_t>(dim), static_cast<int64_t>(dim)});
+    const gert::StorageShape g({b, hv, tokens}, {b, hv, tokens});
+    const gert::StorageShape cu({packed ? n + 1 : 0}, {packed ? n + 1 : 0});
+    const gert::StorageShape indices({packed ? static_cast<int64_t>(2 * nt) : 0},
+                                     {packed ? static_cast<int64_t>(2 * nt) : 0});
+    ChunkFwdOTilingContext oc{};
+    oc.nodeName = name;
+    oc.qShape = oc.kShape = &q;
+    oc.vShape = &v;
+    oc.hShape = &h;
+    oc.gShape = &g;
+    oc.cuSeqlensShape = packed ? &cu : nullptr;
+    oc.chunkOffsetsShape = packed ? &indices : nullptr;
+    oc.scale = scale;
+    oc.chunkSize = bt;
+    oc.dataType = CHUNK_FWD_O_DTYPE_BF16;
+    oc.gDataType = CHUNK_FWD_O_DTYPE_FP32;
+    oc.outputLayout = GDN::kFusedA2BsndOutput;
+    oc.aicCoreNum = launchCores;
+    oc.isA2 = true;
+    ChunkFwdOTilingProcessor op(oc, t.oTiling);
+    if (op.Process() != ge::GRAPH_SUCCESS) return false;
+    t.scratchBytes = std::max<uint64_t>({prep.userWorkspaceBytes, hScratch, op.GetWorkspaceSize()});
+
+    uint64_t end = 0;
+    if (!AppendRegion(end, t.gCumsumOffset, gateBytes) ||
+        !AppendRegion(end, t.wOffset, vectorBytes) || !AppendRegion(end, t.uOffset, vectorBytes) ||
+        !AppendRegion(end, t.hOffset, hBytes) || !AppendRegion(end, t.vNewOffset, vectorBytes) ||
+        !AppendRegion(end, t.scratchOffset, t.scratchBytes) ||
+        !StandaloneAdd(t.scratchOffset, prep.internalAOffset, t.aOffset)) return false;
+    t.userWorkspaceBytes = end;
+    uint64_t totalWorkspace = 0;
+    return StandaloneAdd(sys, end, totalWorkspace) && totalWorkspace <= std::numeric_limits<size_t>::max();
 }
 } // namespace flashgdn_detail
 } // namespace optiling

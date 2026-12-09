@@ -4,6 +4,7 @@
  */
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 
 #include "err/ops_err.h"
 #include "exe_graph/runtime/infer_shape_context.h"
@@ -19,6 +20,7 @@ constexpr size_t IN_G = 3;
 constexpr size_t IN_BETA = 4;
 constexpr size_t IN_CU = 5;
 constexpr size_t IN_INITIAL = 6;
+constexpr size_t IN_INDICES = 7;
 constexpr size_t OUT_O = 0;
 constexpr size_t OUT_HT = 1;
 constexpr int64_t HEAD_DIM = 128;
@@ -60,26 +62,25 @@ ge::graphStatus InferShapeFlashGdnFwd(gert::InferShapeContext *context)
                                                "required shape must not be nullptr");
         return ge::GRAPH_FAILED;
     }
-    const size_t rank = q->GetDimNum();
-    if ((rank != 3 && rank != 4) || !SameShape(*q, *k) || v->GetDimNum() != rank ||
-        g->GetDimNum() != rank - 1 || !SameShape(*g, *beta)) {
+    if (q->GetDimNum() != 4 || !SameShape(*q, *k) || v->GetDimNum() != 4 ||
+        g->GetDimNum() != 3 || !SameShape(*g, *beta)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "q/k/v/g/beta",
-                                               "requires matching BSND or TND ranks and q/k shapes");
+                                               "requires q/k/v [B,H,T,128], g/beta [B,Hv,T] and matching q/k shapes");
         return ge::GRAPH_FAILED;
     }
-    for (size_t dim = 0; dim + 2 < rank; ++dim) {
+    for (size_t dim : {size_t{0}, size_t{2}}) {
         if (!KnownEqual(q->GetDim(dim), v->GetDim(dim)) ||
-            !KnownEqual(q->GetDim(dim), g->GetDim(dim))) {
+            !KnownEqual(q->GetDim(dim), g->GetDim(dim)) ||
+            q->GetDim(dim) == 0 || v->GetDim(dim) == 0 || g->GetDim(dim) == 0) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "q/v/g",
-                                                   "batch and token dimensions must match");
+                                                   "batch and token dimensions must match and be positive");
             return ge::GRAPH_FAILED;
         }
     }
-    const int64_t hk = q->GetDim(rank - 2);
-    const int64_t hv = v->GetDim(rank - 2);
-    if (!KnownEqual(q->GetDim(rank - 1), HEAD_DIM) ||
-        !KnownEqual(v->GetDim(rank - 1), HEAD_DIM) ||
-        !KnownEqual(g->GetDim(rank - 2), hv) || hk == 0 || hv == 0 ||
+    const int64_t hk = q->GetDim(1);
+    const int64_t hv = v->GetDim(1);
+    if (!KnownEqual(q->GetDim(3), HEAD_DIM) || !KnownEqual(v->GetDim(3), HEAD_DIM) ||
+        !KnownEqual(g->GetDim(1), hv) || hk == 0 || hv == 0 || g->GetDim(1) == 0 ||
         (hk > 0 && hv > 0 && hv % hk != 0)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "q/v/g",
                                                "requires K=V=128, positive heads and Hv divisible by Hk");
@@ -87,19 +88,22 @@ ge::graphStatus InferShapeFlashGdnFwd(gert::InferShapeContext *context)
     }
 
     const auto *cu = context->GetOptionalInputShape(IN_CU);
-    int64_t sequences = rank == 4 ? q->GetDim(0) : -1;
+    const auto *indices = context->GetOptionalInputShape(IN_INDICES);
+    if ((cu != nullptr) != (indices != nullptr)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "cu_seqlens/chunk_indices",
+                                               "packed input requires both metadata tensors");
+        return ge::GRAPH_FAILED;
+    }
+    int64_t sequences = q->GetDim(0);
     if (cu != nullptr) {
         if (cu->GetDimNum() != 1 || (cu->GetDim(0) >= 0 && cu->GetDim(0) < 2) ||
-            (rank == 4 && !KnownEqual(q->GetDim(0), 1))) {
+            !KnownEqual(q->GetDim(0), 1) || indices->GetDimNum() != 1 ||
+            (indices->GetDim(0) >= 0 && (indices->GetDim(0) == 0 || indices->GetDim(0) % 2 != 0))) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "cu_seqlens",
-                                                   "requires a vector with at least two entries and physical B=1");
+                                                   "requires cu[N+1], flat chunk_indices[2*NT] and physical B=1");
             return ge::GRAPH_FAILED;
         }
         sequences = cu->GetDim(0) < 0 ? -1 : cu->GetDim(0) - 1;
-    } else if (rank == 3) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "cu_seqlens",
-                                               "is required for TND input");
-        return ge::GRAPH_FAILED;
     }
     const auto *initial = context->GetOptionalInputShape(IN_INITIAL);
     if (initial != nullptr &&
@@ -111,7 +115,11 @@ ge::graphStatus InferShapeFlashGdnFwd(gert::InferShapeContext *context)
         return ge::GRAPH_FAILED;
     }
 
-    *o = *v;
+    o->SetDimNum(4);
+    o->SetDim(0, v->GetDim(0));
+    o->SetDim(1, v->GetDim(2));
+    o->SetDim(2, hv);
+    o->SetDim(3, HEAD_DIM);
     ht->SetDimNum(4);
     ht->SetDim(0, sequences);
     ht->SetDim(1, hv);

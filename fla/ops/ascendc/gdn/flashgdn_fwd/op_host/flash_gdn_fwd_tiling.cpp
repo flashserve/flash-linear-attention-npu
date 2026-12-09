@@ -1,9 +1,29 @@
 // SPDX-License-Identifier: BSD-3-Clause
+#include <initializer_list>
 #include "flash_gdn_fwd_plan.h"
 #include "opdev/platform.h"
 namespace optiling {
 namespace {
 struct FlashGdnFwdCompileInfo {};
+
+const gert::Shape &LogicalShape(const gert::StorageShape &shape)
+{
+    const auto &origin = shape.GetOriginShape();
+    const auto &storage = shape.GetStorageShape();
+    return origin.GetDimNum() >= storage.GetDimNum() ? origin : storage;
+}
+
+bool HasShape(const gert::StorageShape *shape, std::initializer_list<int64_t> dims)
+{
+    if (!shape) return false;
+    const auto &logical = LogicalShape(*shape);
+    if (logical.GetDimNum() != dims.size()) return false;
+    size_t axis = 0;
+    for (int64_t dim : dims) {
+        if (logical.GetDim(axis++) != dim) return false;
+    }
+    return true;
+}
 
 ge::graphStatus Parse(gert::TilingParseContext *ctx)
 {
@@ -19,31 +39,50 @@ ge::graphStatus Tile(gert::TilingContext *ctx)
                 ctx->GetPlatformInfo(), ctx->GetAttrs());
         return ge::GRAPH_FAILED;
     }
-    const auto *qs=ctx->GetInputShape(0), *vs=ctx->GetInputShape(2);
-    if (!qs || !vs) {
-        OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd missing q shape=%p or v shape=%p", qs, vs);
+    const auto *qs = ctx->GetInputShape(0), *vs = ctx->GetInputShape(2);
+    if (!qs || !vs || LogicalShape(*qs).GetDimNum() != 4 || LogicalShape(*vs).GetDimNum() != 4) {
+        OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd q/v must be head-major [B,H,T,128]");
         return ge::GRAPH_FAILED;
     }
-    // Stable/ACL tensors may retain a flat storage shape for a contiguous ND view.
-    // The kernel indexes the logical BSND/TND axes validated by the public API.
-    const auto &q=qs->GetOriginShape(), &v=vs->GetOriginShape();
-    const size_t rank=q.GetDimNum();
-    const auto *cu=ctx->GetOptionalInputShape(5);
-    if (rank!=(cu?3U:4U) || v.GetDimNum()!=rank) {
-        OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd invalid ranks q=%zu v=%zu cu=%p cuRank=%zu",
-                rank, v.GetDimNum(), cu, cu ? cu->GetOriginShape().GetDimNum() : 0);
+    // ACLNN 已将公开 BSND/TND 连续化为统一的 head-major 逻辑张量。
+    const auto &q = LogicalShape(*qs), &v = LogicalShape(*vs);
+    const int64_t b = q.GetDim(0), tokens = q.GetDim(2), hk = q.GetDim(1), hv = v.GetDim(1);
+    const auto *cu = ctx->GetOptionalInputShape(5);
+    const auto *initial = ctx->GetOptionalInputShape(6);
+    const auto *indices = ctx->GetOptionalInputShape(7);
+    if ((cu != nullptr) != (indices != nullptr) ||
+        (cu && (LogicalShape(*cu).GetDimNum() != 1 || LogicalShape(*cu).GetDim(0) < 2 || b != 1)) ||
+        (indices && (LogicalShape(*indices).GetDimNum() != 1 || LogicalShape(*indices).GetDim(0) <= 0 ||
+                     LogicalShape(*indices).GetDim(0) % 2))) {
+        OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd packed input requires B=1, cu[N+1] and flat int64 indices[2*NT]");
         return ge::GRAPH_FAILED;
     }
-    const int64_t b=cu?1:q.GetDim(0), tokens=q.GetDim(rank-3), hk=q.GetDim(rank-2),hv=v.GetDim(rank-2);
-    if (cu && cu->GetOriginShape().GetDimNum()!=1) {
-        OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd invalid cu rank=%zu", cu->GetOriginShape().GetDimNum());
+    const int64_t n = cu ? LogicalShape(*cu).GetDim(0) - 1 : b;
+    if (b <= 0 || n <= 0 || tokens <= 0 || hk <= 0 || hv <= 0 || hv % hk || q.GetDim(3) != 128 ||
+        !HasShape(ctx->GetInputShape(1), {b, hk, tokens, 128}) ||
+        !HasShape(vs, {b, hv, tokens, 128}) || !HasShape(ctx->GetInputShape(3), {b, hv, tokens}) ||
+        !HasShape(ctx->GetInputShape(4), {b, hv, tokens}) ||
+        (initial && !HasShape(initial, {n, hv, 128, 128})) ||
+        !HasShape(ctx->GetOutputShape(0), {b, tokens, hv, 128}) ||
+        !HasShape(ctx->GetOutputShape(1), {n, hv, 128, 128})) {
+        OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd invalid head-major shapes B=%ld N=%ld T=%ld Hk=%ld Hv=%ld",
+                b, n, tokens, hk, hv);
         return ge::GRAPH_FAILED;
     }
-    const int64_t n=cu?cu->GetOriginShape().GetDim(0)-1:b;
-    if (b<=0 || n<=0 || tokens<=0 || hk<=0 || hv<=0 || hv%hk || q.GetDim(rank-1)!=128 ||
-        v.GetDim(rank-1)!=128 || tokens!=v.GetDim(rank-3)) {
-        OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd invalid dims B=%ld N=%ld T=%ld Hk=%ld Hv=%ld K=%ld V=%ld Tv=%ld",
-                b, n, tokens, hk, hv, q.GetDim(rank-1), v.GetDim(rank-1), v.GetDim(rank-3));
+    for (size_t input = 0; input < 8; ++input) {
+        const auto *desc = ctx->GetInputDesc(input);
+        if (input >= 5 && !ctx->GetOptionalInputShape(input)) continue;
+        const auto expected = input < 3 ? ge::DT_BF16 :
+            ((input == 5 || input == 7) ? ge::DT_INT64 : ge::DT_FLOAT);
+        if (!desc || desc->GetDataType() != expected) {
+            OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd invalid dtype for input %zu", input);
+            return ge::GRAPH_FAILED;
+        }
+    }
+    const auto *seqChunks = ctx->GetAttrs()->GetListInt(1);
+    const size_t seqCount = seqChunks ? seqChunks->GetSize() : 0;
+    if ((cu && seqCount != static_cast<uint64_t>(n)) || (!cu && seqCount != 0)) {
+        OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd seq_chunk_counts requires N entries for packed input and empty for dense");
         return ge::GRAPH_FAILED;
     }
     auto *scale=ctx->GetAttrs()->GetAttrPointer<float>(0);
@@ -73,17 +112,18 @@ ge::graphStatus Tile(gert::TilingContext *ctx)
         OP_LOGI(ctx->GetNodeName(), "FlashGdnFwd resources context=%u/%u effective=%u/%u runtimeValid=%d",
                 plat.GetCoreNumAic(),plat.GetCoreNumAiv(),cubes,vectors,runtime.Valid());
     }
-    if (!flashgdn_detail::BuildPlan(t,b,tokens,n,hk,hv,cu!=nullptr,ctx->GetOptionalInputShape(6)!=nullptr,
-                                   *scale,cubes,vectors,sys,ctx->GetNodeName())) {
+    if (!flashgdn_detail::BuildPlan(t,b,tokens,n,hk,hv,cu!=nullptr,initial!=nullptr,
+                                   *scale,cubes,vectors,sys,ctx->GetNodeName(),
+                                   seqChunks ? seqChunks->GetData() : nullptr, static_cast<int64_t>(seqCount),
+                                   indices ? static_cast<uint64_t>(LogicalShape(*indices).GetDim(0) / 2) : 0)) {
         OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd BuildPlan failed B=%ld N=%ld T=%ld Hk=%ld Hv=%ld cu=%p h0=%p "
-                "aic=%u aiv=%u sys=%lu slots=%lu window=%lu workspace=%lu", b, n, tokens, hk, hv,
-                cu, ctx->GetOptionalInputShape(6), cubes, vectors,
-                sys, t.slots, t.windowTokens, t.userWorkspaceBytes);
+                "aic=%u aiv=%u sys=%lu workspace=%lu; native H/O use uint32 counters and BSND DMA byte stride", b, n, tokens, hk, hv,
+                cu, initial, cubes, vectors, sys, t.userWorkspaceBytes);
         return ge::GRAPH_FAILED;
     }
     auto *raw=ctx->GetRawTilingData();
     auto *ws=ctx->GetWorkspaceSizes(1);
-    if (!ws || !raw || raw->GetCapacity()<sizeof(t) ||
+    if (!ws || !raw || !raw->GetData() || raw->GetCapacity()<sizeof(t) ||
         memcpy_s(raw->GetData(),raw->GetCapacity(),&t,sizeof(t))!=EOK) {
         OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd tiling buffer failed ws=%p raw=%p data=%p capacity=%zu required=%zu "
                 "aic=%u aiv=%u sys=%lu", ws, raw, raw ? raw->GetData() : nullptr,
@@ -91,7 +131,7 @@ ge::graphStatus Tile(gert::TilingContext *ctx)
         return ge::GRAPH_FAILED;
     }
     raw->SetDataSize(sizeof(t)); ws[0]=sys+t.userWorkspaceBytes;
-    ctx->SetBlockDim(t.cubeCores); ctx->SetTilingKey(0);
+    ctx->SetBlockDim(static_cast<uint32_t>(t.cubeCores)); ctx->SetTilingKey(0);
     return ge::GRAPH_SUCCESS;
 }
 }
