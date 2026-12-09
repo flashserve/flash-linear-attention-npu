@@ -5,7 +5,11 @@
 | 冒烟算子 | 上游 FLA_ATK 路径 |
 |---|---|
 | `chunk_fwd_h` | `chunk_gated_delta_rule_bwd/scripts/fwd_h_cpu.py`，数学实现位于 [fwd_h_cpu.py](cases/chunk_fwd_h/fwd_h_cpu.py)，由前向和 GDN 反向标杆共用 |
-| `chunk_kda_fwd`、`chunk_kda_fwd_fused` | `chunk_kda_fwd/executor_chunk_kda_fwd_v2.py`、`chunk_kda_fwd/executor_chunk_kda_fwd.py` |
+| `chunk_kda_fwd` | `chunk_kda_fwd/executor_chunk_kda_fwd_v2.py`（仍依赖历史 `executor_chunk_kda_fwd.py`） |
+| `chunk_kda_fwd_fused` | [PR53](https://gitcode.com/chen-linxin4/work_tool/pull/53) 的 `chunk32_gate200.json`、`executor_chunk_kda_fwd_chunk32.py`，固定 head `e0f832a412cf472aa3934d1a1e332590777112bc` |
+| `chunk_gated_delta_rule_fwd` | `chunk_gated_delta_rule_fwd/smoke.json` 与同目录 executor、`gdn_reference.py` |
+| `chunk_gated_delta_rule_fwd_prepare` | `chunk_gated_delta_rule_fwd_prepare/atk_chunk_gated_delta_rule_fwd_prepare.json` 与同目录 executor、CPU helper |
+| `solve_tri` | `solve_tri/atk_solve_tri.json` 与同目录 executor |
 | `chunk_kda_fwd_prepare`、`chunk_kda_fwd_finalize` | `chunk_kda_fwd_prepare_a2/`、`chunk_fwd_finalize/` |
 | `chunk_kda_bwd_prepare` | `chunk_kda_bwd_prepare_a3/` |
 | `recurrent_gated_delta_rule` | `recurrent_gated_delta_rule/rgdn_A5/` |
@@ -44,13 +48,10 @@ cd tests/atk/smoke/cases/chunk_kda_bwd_recompute
 atk case -f chunk_kda_bwd_recompute.yaml -p gen_chunk_kda_bwd_recompute.py -dt 100 -en 0 -s 20260813
 ```
 
-A5 的 `chunk_gated_delta_rule_fwd_h` 用例 `pr50-joint` ID 91 在本次入口抽查时超差，已从清单移出。以下五个守护算子暂缺可纳入的 CPU 双标杆通过用例，补齐后可按相同流程登记。
-
-- `chunk_gated_delta_rule_fwd`
-- `chunk_gated_delta_rule_fwd_prepare`
-- `kda_gate_bwd_post`
-- `kda_gate_bwd_post_varlen`
-- `solve_tri`
+A5 的 `chunk_gated_delta_rule_fwd_h` 用例 `pr50-joint` ID 91 在本次入口抽查时超差，已从清单移出。三个前向入口已移植为 A5 CPU 双标杆套件，来源差异和验证状态见
+[本轮移植说明](MIGRATION-20261209.md)。GDN A2 不在本轮守护范围内。
+`kda_gate_bwd_post` 和 `kda_gate_bwd_post_varlen` 是未单列守护的内部后处理入口。
+本轮按要求保留 A5 recompute 的 711 条遗留，不复测、不恢复其 CI 登记。
 
 ## KDA 历史失败用例复测（2026-12-04）
 
