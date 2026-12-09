@@ -62,8 +62,8 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdDhu(
 | `dv` | 输入 | 必选 | Value 的上游梯度张量 | 将与来自 `dh` 的贡献叠加后输出为 `dv2` | `FLOAT16`、`BFLOAT16` | `ND` | `[B, HV, T, V]` | 支持 |
 | `gOptional` | 输入 | 可选 | Gate 张量 | 对隐藏状态递推施加指数门控 `exp(g)`，与输入`gkOptional`二选一 | `FLOAT16`、`BFLOAT16`、`FLOAT` | `ND` | `[B, HV, T]` | 支持 |
 | `gkOptional` | 输入 | 可选 | Key-wise Gate 张量 | 对每个 Key 维度施加额外门控，与输入`gOptional`二选一 | `FLOAT16`、`BFLOAT16`、`FLOAT` | `ND` | `[B, HV, T, K]` | 支持 |
-| `h0Optional` | 输入 | 可选 | 初始隐藏状态张量 | `stateVFirst=false` 时为 `[N,HV,K,V]`，否则为 `[N,HV,V,K]` | `FLOAT16`、`BFLOAT16` | `ND` | 4 维 | 支持 |
-| `dhtOptional` | 输入 | 可选 | 末尾隐藏状态的梯度张量 | `stateVFirst=false` 时为 `[N,HV,K,V]`，否则为 `[N,HV,V,K]` | `FLOAT16`、`BFLOAT16` | `ND` | 4 维 | 支持 |
+| `h0Optional` | 输入 | 可选 | 初始隐藏状态张量 | `stateVFirst=false` 时为 `[N,HV,K,V]`，否则为 `[N,HV,V,K]` | `FLOAT16`、`BFLOAT16`、`FLOAT`（见 3.4） | `ND` | 4 维 | 支持 |
+| `dhtOptional` | 输入 | 可选 | 末尾隐藏状态的梯度张量 | `stateVFirst=false` 时为 `[N,HV,K,V]`，否则为 `[N,HV,V,K]` | `FLOAT16`、`BFLOAT16`、`FLOAT`（见 3.4） | `ND` | 4 维 | 支持 |
 | `cuSeqlensOptional` | 输入 | 可选 | 变长序列的累计长度信息 | 变长模式输入，形状为 `[N+1]` | `INT64` | `ND` | 1 维 | - |
 | `chunkIndicesOptional` | 输入 | 可选 | 分块索引信息 | 变长模式输入，扁平化存储 `[seqIdx0, chunkIdx0, ...]`，长度为 `2 * numChunks` | `INT64` | `ND` | 1 维 | - |
 
@@ -81,7 +81,7 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdDhu(
 | 参数名 | 输入/输出 | 描述 | 数据类型 | 数据格式 | 维度（Shape） | 非连续 Tensor |
 |---|---|---|---|---|---|---|
 | `dhOut` | 输出 | 各 chunk 起始时刻的隐藏状态梯度 | `FLOAT16`、`BFLOAT16` | `ND` | `[B,NT,HV,K,V]` | 支持 |
-| `dh0Out` | 输出 | 初始隐藏状态 `h0` 的梯度（仅当 `h0Optional` 非空时有意义）| `FLOAT16`、`BFLOAT16` | `ND` | `[N,HV,K,V]` 或 `[N,HV,V,K]` | 支持 |
+| `dh0Out` | 输出 | 初始隐藏状态 `h0` 的梯度（仅当 `h0Optional` 非空时有意义）| `FLOAT16`、`BFLOAT16`、`FLOAT`（见 3.4） | `ND` | `[N,HV,K,V]` 或 `[N,HV,V,K]` | 支持 |
 | `dv2Out` | 输出 | 融合了隐藏状态贡献后的 Value 梯度 | `FLOAT16`、`BFLOAT16` | `ND` | `[B, HV, T, V]` | 支持 |
 | `workspaceSize` | 输出 | Device 侧所需 workspace 大小 | `uint64_t` | - | 标量 | - |
 | `executor` | 输出 | 算子执行器，封装了计算流程 | `aclOpExecutor*` | - | - | - |
@@ -98,7 +98,8 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdDhu(
 - `gkOptional` 的形状必须为 `[B, HV, T, K]`（若提供）。
 - `h0Optional`、`dhtOptional` 和 `dh0Out` 的状态布局由 `stateVFirst` 指定；定长时 `N=B`，变长时 `N=cuSeqlens.size()-1`。
 - `dhOut` 固定使用 `[B,NT,HV,K,V]`；`stateVFirst` 仅控制 `h0Optional`、`dhtOptional` 和 `dh0Out` 的状态布局。
-- `q`、`k`、`w`、`dO`、`dv`、`dhOut`、`dv2Out` 必须使用相同 dtype（`FLOAT16` 或 `BFLOAT16` 之一）；`h0Optional`、`dhtOptional`、`dh0Out`（若提供）也必须与 `q` 同 dtype。
+- `q`、`k`、`w`、`dO`、`dv`、`dhOut`、`dv2Out` 必须使用相同 dtype（`FLOAT16` 或 `BFLOAT16` 之一）。`h0Optional`、`dhtOptional`（若提供）通常与 `q` 同 dtype，`dh0Out` 与 `h0Optional` 同 dtype。
+- DAV_2201 上，FP16 主输入使用 K-first 布局时，ACLNN 的 `h0Optional` 和 `dhtOptional` 可各自使用 FP32。任一为 FP32 时，传入的 `g` 或 `gk` 必须为 FP32。
 - `g`/`gk` 的 dtype 可为 `FLOAT` 或与 `q` 相同，即 `q=BFLOAT16` 时 `g`/`gk` ∈ {FLOAT, BF16}，`q=FLOAT16` 时 `g`/`gk` ∈ {FLOAT, FLOAT16}。
 - 当 `h0Optional` 非空时 `dh0Out` 不能为空，当 `h0Optional` 为空时 `dh0Out` 可传空指针。
 - **GVA 约束**：`HV % HK == 0`；读 `q`/`k` 时使用 `hq = hv / (HV / HK)`，读/写 `w`/`dO`/`dv`/`g`/`dh`/`dv2` 使用 value head 索引 `hv`。
