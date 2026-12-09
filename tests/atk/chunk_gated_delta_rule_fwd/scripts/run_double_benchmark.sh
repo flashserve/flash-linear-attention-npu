@@ -126,20 +126,43 @@ set +e
 task_rc=$?
 set -e
 
+# A failed ATK task can still produce a complete XLSX report. Collect both
+# audits before returning the failure, so attempted cases are not lost and
+# successful rows in a failed shard are not inferred from progress logs.
+role_rc=0
+python3 "$script_dir/validate_runtime_roles.py" "$task_log" \
+    --expected-cases "$expected_cases" \
+    --json-out "$run_dir/runtime_role_contract.json" || role_rc=$?
+
+report_file=$(find "$run_dir/atk_output" -type f -name '*.xlsx' -print -quit 2>/dev/null || true)
+report_rc=97
+if [[ -n "$report_file" ]]; then
+    report_rc=0
+    python3 "$script_dir/summarize_atk_report.py" "$report_file" \
+        --json-out "$run_dir/summary.json" \
+        --expected-cases "$expected_cases" || report_rc=$?
+else
+    echo "ATK 未生成 XLSX 报告：$run_dir" >&2
+fi
+
+python3 - "$run_dir/execution_status.json" "$task_rc" "$role_rc" "$report_rc" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+task_rc, role_rc, report_rc = map(int, sys.argv[2:])
+Path(sys.argv[1]).write_text(json.dumps({
+    "atk_exit": task_rc, "runtime_roles_exit": role_rc, "report_exit": report_rc,
+    "passed": task_rc == role_rc == report_rc == 0,
+}, indent=2) + "\n", encoding="utf-8")
+PY
+
 if (( task_rc != 0 )); then
     echo "ATK 执行失败，rc=$task_rc，日志：$task_log" >&2
     tail -120 "$task_log" >&2 || true
     exit "$task_rc"
 fi
-
-python3 "$script_dir/validate_runtime_roles.py" "$task_log" \
-    --expected-cases "$expected_cases" \
-    --json-out "$run_dir/runtime_role_contract.json"
-
-report_file=$(find "$run_dir/atk_output" -type f -name '*.xlsx' -print -quit 2>/dev/null || true)
-[[ -n "$report_file" ]] || { echo "ATK 未生成 XLSX 报告：$run_dir" >&2; exit 97; }
-python3 "$script_dir/summarize_atk_report.py" "$report_file" \
-    --json-out "$run_dir/summary.json" \
-    --expected-cases "$expected_cases"
+(( role_rc == 0 )) || exit "$role_rc"
+(( report_rc == 0 )) || exit "$report_rc"
 
 echo "双标杆精度测试完成：$run_dir"

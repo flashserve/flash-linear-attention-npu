@@ -65,3 +65,12 @@ atk node -b cpu task -c atk_chunk_kda_bwd.json -p executor_chunk_kda_bwd.py -s 0
 
 ATK CPU 单条实际执行：`success 1, failed 0`（仅 CPU 执行，不含 NPU 对比）。
 正式生成后运行 `python scripts/archive_cases.py` 可重现种子固定、静态去重和编号归档。
+
+## A2 公开入口复检（2026-12-09）
+
+Ascend910B3、CANN 9.2.1、PyTorch 2.7.1 / torch_npu 2.7.1.post5、ATK 26.9.8。
+原唯一归档用例按固定 legacy 属性执行成功，但与全零 CPU 占位对比失败：total=1、
+execution_success=1、accuracy_passed=0，统一脚本 exit 1。没有将实现切到 auto，
+没有改变输入、dtype、值域或阈值。该占位工程尚不能提供数学精度验收结论。
+独立 FP64 递推梯度的开发诊断和真实 gate-post 链另见
+[验证记录](../../../docs/architecture/direct-launch/validation.md)。

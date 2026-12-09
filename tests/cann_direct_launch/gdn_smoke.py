@@ -23,22 +23,26 @@ def main():
     from gdn_reference import GdnCase, run_golden_reference
 
     metadata = json.loads(args.metadata.read_text())
+    key_heads, value_heads = metadata.get("key_heads", 1), metadata.get("value_heads", 1)
+    if key_heads <= 0 or value_heads <= 0 or value_heads % key_heads or value_heads // key_heads > 16:
+        raise ValueError("Diagnostic expects an integer HV/HK in [1,16]")
     payload = args.tiling.read_bytes()
     if len(payload) != metadata["tiling_bytes"] or metadata["tiling_key"] != 1:
         raise ValueError("Smoke expects the GDN V128 key=1 record")
     torch.npu.set_device(args.device)
     torch.manual_seed(20260810)
-    q, k, v = [torch.rand(1, 1, 64, 128).mul(0.1).sub(0.05).bfloat16() for _ in range(3)]
-    g = torch.rand(1, 64, 1).mul(2).sub(1)
-    beta = torch.rand(1, 64, 1).mul(2).sub(1).bfloat16()
-    case = GdnCase(1, 1, 1, 64, 128, 128, 64, 128 ** -0.5, "dense")
+    q, k, v = [torch.rand(1, heads, 64, 128).mul(0.1).sub(0.05).bfloat16()
+               for heads in (key_heads, key_heads, value_heads)]
+    g = torch.rand(1, 64, value_heads).mul(2).sub(1)
+    beta = torch.rand(1, 64, value_heads).mul(2).sub(1).bfloat16()
+    case = GdnCase(1, key_heads, value_heads, 64, 128, 128, 64, 128 ** -0.5, "dense")
     reference = run_golden_reference(q, k, v, g, beta, case, torch.bfloat16)
     inputs = [q.npu(), k.npu(), v.npu(), beta.transpose(1, 2).float().contiguous().npu(),
-              torch.empty(1, 1, 64, 64, dtype=torch.bfloat16, device="npu"),
+              torch.empty(1, value_heads, 64, 64, dtype=torch.bfloat16, device="npu"),
               g.transpose(1, 2).contiguous().npu()]
-    output = torch.full_like(inputs[0], float("nan"))
-    cumsum = torch.full((1, 64, 1), float("nan"), device="npu")
-    a = torch.full((1, 1, 64, 64), float("nan"), dtype=torch.bfloat16, device="npu")
+    output = torch.full_like(inputs[2], float("nan"))
+    cumsum = torch.full((1, 64, value_heads), float("nan"), device="npu")
+    a = torch.full((1, value_heads, 64, 64), float("nan"), dtype=torch.bfloat16, device="npu")
     values = inputs + [None] * 4 + [output, None, cumsum, a] + [None] * 6
     addresses = (ctypes.c_void_p * len(values))(*[x.data_ptr() if x is not None else 0 for x in values])
     workspace = torch.empty(metadata["workspace_bytes"], dtype=torch.uint8, device="npu")
@@ -54,7 +58,8 @@ def main():
     if status:
         raise RuntimeError(f"Direct stage rejected fixture: {status}")
     torch.npu.synchronize()
-    report = {"kind": "development_diagnostic", "workspace_bytes": workspace.numel(), "outputs": {}}
+    report = {"kind": "development_diagnostic", "key_heads": key_heads, "value_heads": value_heads,
+              "workspace_bytes": workspace.numel(), "outputs": {}}
     for name, actual, expected in zip(("o", "g_cumsum", "A"), (output, cumsum, a), reference):
         actual, expected = actual.cpu().double(), expected.double()
         error = (actual - expected).abs()
@@ -67,6 +72,7 @@ def main():
     for base in (0, 16 * 1024 * 1024):
         for name, count in (("w", 8192), ("u", 8192), ("h", 16384), ("v_new", 8192)):
             offset = base + metadata[f"{name}_offset"]
+            count *= value_heads
             intermediate[f"{base}_{name}"] = workspace[offset:offset + count * 2].view(
                 torch.bfloat16).cpu()
     torch.save({"q": q, "k": k, "v": v, "g": g, "beta": beta,

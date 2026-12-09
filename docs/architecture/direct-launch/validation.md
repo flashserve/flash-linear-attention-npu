@@ -3,6 +3,8 @@
 接口/实现依据：`da487f99bcdcc73a65ffb61773eb45d41d2a91c2`。
 2026-12-08 同步查询的 upstream main 为 `1358c20accd3abf6104938bb1e40c4fa0ddc7a61`，
 相对该依据仅增加 CI 变更，未合并到当前分支。
+2026-12-09 再次查询为 `b5397b52ed36c643166ebc69a8ff5a954e1bca9d`，新增 CI/模型回归基础设施变更，
+没有修改这四个算子的生产实现；当前分支仍以固定源码依据开发。
 
 现有代码为独立 stage launcher。完整 C SDK、共享 Host planner、Stable direct bridge、
 公开 Python direct 后端、有界 workspace 和完整 GVA 尚未交付。
@@ -14,14 +16,18 @@
 | --- | --- | --- |
 | 四函数签名与固定基线 AST 比较 | 4/4 一致 | 公开函数未改动 |
 | `python tests/test_cann_direct_launcher.py` | 10/10 通过 | 解析、key/参数拒绝、十项 device 参数顺序 |
+| `python tests/test_gdn_atk_summary.py` | 5/5 通过 | 完整 ID 集合不能掩盖失败的 ATK、summary 或缺失/错配角色审计 |
 | 新增/修改 Python 文件语法检查 | 通过 | 不替代设备运行 |
 | C11/C++17 header 编译 | 通过 | stage envelope 56 字节；不是完整 SDK 实现 |
 | CANN serializer 全字段对照 | KDA fwd 328 字节、FwdH 400 字节通过 | FwdH 包括 32 项数组；其他 stage 直接复用原 plain struct |
 | A5 新增六个 stage 编译 | 6/6 成功 | CANN 9.2.1、DAV_3510；仅下述选择的 key/template |
+| A5 gate-post / Host fixture 补验 | 4/4 stage 编译、2/2 fixture 编译及 tiling 成功 | 当前代码；key=1/3 × FP32/BF16 raw_g；此项没有新增 A5 设备执行 |
 | A2 七个 stage 交叉编译 | 7/7 成功 | 在 A5 Host 上以 DAV_2201 编译；没有 A2 设备执行结论 |
 | A2 实机基础运算（2026-12-09） | 成功 | Ascend910B3 / aarch64 / CANN 9.2.1；验证 Tensor 运算、设备同步与 Host 回读；四算子诊断另列于第 3 节 |
-| A2 原生四算子 wheel 构建 | 修正依赖后重建中 | 首轮 Catlass revision 不匹配而失败；未把进行中的构建计为通过 |
+| A2 原生四算子 wheel 构建 | 构建成功、隔离安装成功 | 构建汇总 wheel=0、stages=0；首轮 Catlass revision 失败记录保留 |
 | A2 原生独立 stage 编译 | 11/11 编译实例成功 | 8 个 A2 相关 stage，包含 gate-post、生产 A2 模板及修复后 Finalize；不覆盖全部模板 |
+| A2 benchmark 依赖 / Finalize 正常包 | 构建成功、正常 overlay 安装成功 | 与四算子 base wheel 分层安装；公开入口原 ATK 结果单列 |
+| GDN GVA Host fixture | A2/A5 编译和 tiling 成功 | 支持显式 HK/HV；A5 补验 HK=3/HV=9，未新增 A5 数值执行 |
 | A5 原基线四大算子及依赖的 wheel | 构建成功、隔离安装和四公开导入成功 | CANN 9.2.1；不包含 direct SDK，GDN O 仍为修复前源码 |
 | A5 GDN O 修复后的四大算子及依赖 wheel | 构建成功，隔离安装成功 | CANN 9.2.1；公开路由仍为 ACLNN |
 
@@ -47,6 +53,10 @@ GDN O 修复后 wheel SHA-256：
 20 份设备构建/诊断相关源文件，以及修复 wheel 使用的两个 O epilogue 头文件，
 与 A5 已验证提交 `393fa361531dd21ec30dec8c55ed96bc949d7f2e` 的源码按 LF 归一化后 SHA-256 逐项一致。
 本轮新增 arch22 专用修复与 gate-post 诊断在 A2 验证，不把此前 A5 结果冒充为本轮全部源码的验证。
+当前 gate-post 的 A5 四个编译组合及更新后的两份 Host fixture，使用
+`06a6a28938af82a331303c883fbe88f501a4fd60` 的源码归档补验成功。
+GDN fixture 得到 DAV_3510/wire=944；KDA fused/post 分别得到 wire=276/40。
+该项仅验证 CANN 编译与 Host tiling；A5 四条数值诊断仍对应此前所列的实际执行源码。
 
 ## 2. A5 最小 direct 设备诊断
 
@@ -221,8 +231,64 @@ dq 在 Exp 前按行仅清理未来列，Exp 后继续使用原来含 scale 的�
 | dg | 64 | 0 | 5.48496815e-05 | 7.5999508e-06 | 0.00497127882 |
 
 以上 workspace 是这组小 case 的容量，不是峰值显存实测。
-正常四算子 wheel 和更新后的 Finalize overlay 正在原生构建；公开入口原 ATK 已排队，
-尚未生成结果的阶段不计为成功。A5 的正式基线结果在下一节单列，不算作 A2 结果。
+正常四算子 wheel、三项 benchmark 依赖及修复后的 Finalize 正常包均已构建成功，
+按正常 wheel overlay 机制隔离安装。实际运行组合为四算子 base wheel 加两层正常 `.run`，
+不是一份包含全部最新源码的单体 wheel；实际载入次序与产物哈希已保存。
+
+| A2 运行产物 | SHA-256 |
+| --- | --- |
+| 四算子 base wheel | `f8b338a149cd12495e72a9ed04e94b860e83737a8ef9f24459214583fdc3b1c1` |
+| 三项 benchmark 依赖 .run | `1a5d3fbe41f876bbac7909d92e4852a8e7ab868bff50a8b7654b923a3ea75498` |
+| 修复后的 Finalize .run | `5bfdc54ddb166b2fb2a519460ceee191730cc410b12ab299ca8960e4b71eb50b` |
+
+### A2 GDN forward：GVA 开发诊断
+
+Host fixture 可显式指定 HK/HV，其他 shape、seed、值域、dtype 和数学函数沿用本节单头诊断。
+在 B=1、T=C=64、K=V=128 下执行 HK=1/HV=1…16，并补充 HK=3/HV=9，共 17 组，
+实际均为 arch22/key=1。完整比较每组 o、g_cumsum、A，共 51 份输出，均有限；
+最大 relative L2 分别为 0.00396672、1.74115e-7、0.00403895。
+默认单头输入和输出与此前诊断逐元素一致。
+这仍只有原始误差，没有自定义精度 PASS 阈值，也没有覆盖 packed、state、BF16 gate
+或所有 dtype 组合；不能等同于全部 GVA 路径或公开 direct 验收。
+
+首次脚本搬移缺少 reference 模块搜索路径而失败；修正后，逐进程运行到 R=8 时，设备初始化
+报 507033 / AICPU package 加载失败，该次尚未进入算子。设备健康检查为 OK；保留原日志，
+改为在一个进程复用设备上下文后，17 组全部执行完成。没有重置设备或把初始化失败计作精度失败。
+
+### A2 公开入口原 ATK 回归
+
+以下均为 `fla_npu.ops.ascendc` 的默认 ACLNN 路径。JSON、值域、CPU 标杆、比较器、阈值
+及比较区域未修改。KDA fwd/bwd 和 GDN bwd 使用隔离的 ATK 26.9.8；GDN fwd 使用
+原生三路的 ATK 26.11.11。各整体阶段均返回非零，不能报告四项验收通过。
+
+| 算子 | 原用例 / 实际执行 | 正式通过 | 精度失败 | 执行错误 |
+| --- | ---: | ---: | ---: | ---: |
+| KDA forward | 92 / 92 | 48 | 0 | 44 |
+| KDA backward | 1 / 1 | 0 | 1 | 0 |
+| GDN forward | 500 / 500 | 365 | 1 | 134 |
+| GDN backward | 12 / 12 | 11 | 1 | 0 |
+
+KDA forward 的 44 条错误均为原矩阵中的 chunk_size=32，被现有 A2 平台限制拒绝；
+其余 48 条通过。KDA backward 的原 CPU 仍为全零占位，该条失败不能用作可靠数学精度结论。
+GDN forward 逐项核对 ID=0…499，无重复、遗漏或跳过；134 条错误均为 FP16 NaN/Inf。
+唯一精度失败为 BF16 case 311，B=3、HK=1/HV=16、T=385、C=128。
+原矩阵中 BF16、C=64、V=128 的 68 条全部执行且通过；整体 500 条仍未通过。
+
+GDN backward 的 case 11 为 TND、HK=1/HV=4、T=131、seqlens=[1,65,65]、初态和
+state_v_first 组合。六个有效输出中仅 d_g 未通过，原混合容差的元素匹配率为
+0.967557251，低于 0.99。冻结相同输入，公开大融合与四个公开 stage 的六份输出逐元素一致；
+不是两条调用链之间的布局差异。d_g 对原 CPU 标杆 relative L2 为 0.00285414，最大绝对误差
+0.000115727；现有 A2 CPU 数值模型对原标杆也有接近的偏差（relative L2=0.00266019），
+但这不足以证明失败只来自舍入。该精度问题尚未修复，原失败报告继续保留。
+
+第三个 GDN forward 分片曾因覆盖采集脚本假定“首个错误之后没有其他 case”而停止；
+实际 ATK 已生成完整 XLSX。修正采集后复用前三个正式报告，再执行后续分片，最终全部有报告。
+仓内三路入口现会在角色检查失败后继续采集 XLSX，分别记录 ATK、角色和报告退出码；
+矩阵聚合也检查这些状态与角色 ID，避免完整覆盖被误判为通过。
+真实设备验证：原 case 0 返回 0，三项检查均通过；原 case 64 返回 1，同时保存角色失败和
+精度失败报告。5 个 Host 单元测试覆盖失败状态及缺失/错配角色证据的聚合拒绝。
+
+A5 的正式基线结果在下一节单列，不算作 A2 结果。
 
 ## 4. 公开入口原 ATK 基线（A5）
 

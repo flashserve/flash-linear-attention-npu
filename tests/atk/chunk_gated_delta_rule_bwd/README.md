@@ -86,3 +86,14 @@ CT Tool v0.9.1 执行 `ct dual analyze <accuracy_lt_report.xlsx>`，17 条全部
 未修改标杆、输入值域或精度阈值。
 
 上述 A2 精度结果对应原 layout 分支的 `8689b067` 及其安装产物。移植到 `upstream/main` 的 `56984e51` 后，已完成离线 Stable 门禁、HostProbe、Intra 参数拒绝与 head 映射回归、CPU 标杆回归；新基线尚未重新编译或执行 NPU 精度测试。
+
+## 当前分支 A2 公开入口回归（2026-12-09）
+
+Ascend910B3、CANN 9.2.1、PyTorch 2.7.1 / torch_npu 2.7.1.post5、ATK 26.9.8。
+正常四算子 base wheel 加修复后的 Finalize 正常 overlay，原 12 条全部执行：
+11 条精度通过，case 11 的 d_g 失败，其余五个有效输出通过；统一脚本 exit 1。
+该例的 TND、G4、seqlens=[1,65,65]、初态及 state_v_first 保持原样。
+d_g 原混合容差匹配率为 0.967557251，低于 0.99，未放宽阈值。
+冻结输入复检中，大融合和四个公开 stage 的六份输出逐元素一致；尚未修复该精度问题。
+运行产物哈希和原始误差见[验证记录](../../../docs/architecture/direct-launch/validation.md)。
+这不是公开 direct 验收，也不替代此处历史 CT 统计测试。

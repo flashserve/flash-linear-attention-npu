@@ -104,6 +104,13 @@ bash tests/atk/chunk_gated_delta_rule_fwd/scripts/run_matrix.sh 0
 bash tests/atk/chunk_gated_delta_rule_fwd/scripts/run_double_benchmark.sh 0
 ```
 
+入口在 ATK 执行或三角色检查失败后仍尝试解析已生成的 XLSX，分别保存
+`summary.json`、`runtime_role_contract.json` 和 `execution_status.json`。
+最后一份记录 ATK、角色检查和报告检查各自的退出码；整体只有三项均为 0 才通过。
+失败分片的正式逐 case 结果可用于定位，不能把分片完成或报告存在当作精度通过。
+矩阵聚合同时核对每个 summary、对应 case ID 的角色检查及新增的执行状态；完整 ID 集合
+仍有任一检查失败或缺角色证据时，矩阵不会判为通过。
+
 复跑历史矩阵：
 
 ```bash
@@ -143,6 +150,16 @@ ACLNN 路径和六 ACLNN benchmark，未接入生产 direct 后端。
 
 **本轮原 500 条矩阵未通过**；没有过滤 FP16、收窄值域、允许非有限值或放宽阈值。
 这些默认 ACLNN 路径结果也不能替代 `<<<>>>` 公开入口的精度、显存或性能验收。
+
+## 2026-12-09 A2 原矩阵执行记录
+
+Ascend910B3、CANN 9.2.1、PyTorch 2.7.1 / torch_npu 2.7.1.post5、ATK 26.11.11。
+正常四算子 base wheel 与 benchmark 正常 overlay，原始 500 条全部执行并核对 XLSX：
+365 条通过、1 条精度失败、134 条执行错误，整体 exit 1。134 条错误均为 FP16 NaN/Inf；
+精度失败为 BF16 case 311（B3、HK1/HV16、T385、C128）。原 BF16/C64/V128 的 68 条全部通过。
+复用已完成分片后续跑，无重复、遗漏或跳过；输入、标杆、5/1.5/1.5 阈值及比较区域未改。
+失败分片的报告经原 XLSX 解析器读取，逐项核对覆盖 ID；完整矩阵仍未通过。
+产物哈希、失败与开发直调诊断见[验证记录](../../../docs/architecture/direct-launch/validation.md)。
 
 ## 十项返回接口回归
 

@@ -76,3 +76,12 @@ python3 tests/atk/chunk_kda_fwd/negative_chunk32_guards.py
 运行中核对输出筛选、允许非有限值和 case 范围环境变量均未设置；JSON、值域、
 CPU 标杆、原混合容差和全部可见输出比较保持原样。这是默认 ACLNN 路径的公开入口
 基线，不是新增 direct stage 的正式验收，也未包含性能、确定性或 mssanitizer 结论。
+
+## A2 公开入口回归（2026-12-09）
+
+Ascend910B3、CANN 9.2.1、PyTorch 2.7.1 / torch_npu 2.7.1.post5、ATK 26.9.8。
+正常四算子 wheel 隔离安装后，原 92 条全部尝试：48 条通过、44 条执行错误、0 条数值失败，
+脚本 exit 1。44 条均为现有 A2 不支持的 chunk_size=32（ID 508…551），其余 48 条通过。
+JSON、输入、CPU 标杆、原混合容差和比较区域未改。
+运行产物哈希及完整边界见[验证记录](../../../docs/architecture/direct-launch/validation.md)；
+此为默认 ACLNN 回归，不能写成 92/92 或公开 direct 验收通过。

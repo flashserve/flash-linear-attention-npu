@@ -8,13 +8,24 @@
 #include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd/op_kernel/internal/operators/chunk_fwd_o/op_kernel/chunk_fwd_o_struct.h"
 #include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd/op_kernel/internal/gated_delta_rule_state_update_output/chunk_gated_delta_rule_state_update_output_struct.h"
 #include <cinttypes>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <string>
 
 int main(int argc, char** argv)
 {
-    if (argc != 5) return 1;
+    if (argc != 5 && argc != 7) return 1;
+    int64_t keyHeads = 1;
+    int64_t valueHeads = 1;
+    if (argc == 7) {
+        const auto keyResult = std::from_chars(argv[5], argv[5] + std::strlen(argv[5]), keyHeads);
+        const auto valueResult = std::from_chars(argv[6], argv[6] + std::strlen(argv[6]), valueHeads);
+        if (keyResult.ec != std::errc{} || *keyResult.ptr != '\0' ||
+            valueResult.ec != std::errc{} || *valueResult.ptr != '\0' ||
+            keyHeads <= 0 || valueHeads <= 0 || valueHeads % keyHeads != 0 ||
+            valueHeads / keyHeads > 16) return 1;
+    }
     context_ascendc::OpTilingRegistry registry;
     if (!registry.LoadTilingLibrary(argv[1])) return 2;
     auto tiler = registry.GetTilingFunc("ChunkGatedDeltaRuleFwd");
@@ -23,8 +34,9 @@ int main(int argc, char** argv)
     builder.SetOpNameType("gdn_direct_smoke", "ChunkGatedDeltaRuleFwd")
         .NodeIoNum(6, 4).IrInstanceNum({1, 1, 1, 1, 1, 1, 0, 0, 0, 0});
     for (int i = 0; i < 6; ++i) {
-        const gert::Shape shape = i == 3 || i == 5 ? gert::Shape{1, 1, 64} :
-            i == 4 ? gert::Shape{1, 1, 64, 64} : gert::Shape{1, 1, 64, 128};
+        const gert::Shape shape = i == 3 || i == 5 ? gert::Shape{1, valueHeads, 64} :
+            i == 4 ? gert::Shape{1, valueHeads, 64, 64} :
+            gert::Shape{1, i < 2 ? keyHeads : valueHeads, 64, 128};
         gert::StorageShape storage;
         storage.MutableOriginShape() = shape;
         storage.MutableStorageShape() = shape;
@@ -32,9 +44,9 @@ int main(int argc, char** argv)
                            ge::FORMAT_ND, ge::FORMAT_ND, storage);
     }
     for (int i = 0; i < 4; ++i) {
-        const gert::Shape shape = i == 0 ? gert::Shape{1, 1, 64, 128} :
-            i == 1 ? gert::Shape{1} : i == 2 ? gert::Shape{1, 64, 1} :
-            gert::Shape{1, 1, 64, 64};
+        const gert::Shape shape = i == 0 ? gert::Shape{1, valueHeads, 64, 128} :
+            i == 1 ? gert::Shape{1} : i == 2 ? gert::Shape{1, 64, valueHeads} :
+            gert::Shape{1, valueHeads, 64, 64};
         gert::StorageShape storage;
         storage.MutableOriginShape() = shape;
         storage.MutableStorageShape() = shape;
@@ -96,9 +108,10 @@ int main(int argc, char** argv)
         return 11;
     }
     const int result = std::fprintf(metadata,
-        "{\"npu_arch\":%u,\"block_dim\":%u,\"tiling_key\":%" PRIu64 ",\"tiling_bytes\":%zu,\"workspace_bytes\":%zu,"
+        "{\"npu_arch\":%u,\"key_heads\":%" PRId64 ",\"value_heads\":%" PRId64 ","
+        "\"block_dim\":%u,\"tiling_key\":%" PRIu64 ",\"tiling_bytes\":%zu,\"workspace_bytes\":%zu,"
         "\"w_offset\":%" PRId64 ",\"u_offset\":%" PRId64 ",\"h_offset\":%" PRId64 ",\"v_new_offset\":%" PRId64 "}\n",
-        arch, context->GetBlockDim(), context->GetTilingKey(), raw->GetDataSize(), context->GetWorkspaceSizes(1)[0],
+        arch, keyHeads, valueHeads, context->GetBlockDim(), context->GetTilingKey(), raw->GetDataSize(), context->GetWorkspaceSizes(1)[0],
         wOffset, uOffset, hOffset, vNewOffset);
     const int metadataClosed = std::fclose(metadata);
     return result < 0 || metadataClosed != 0 ? 9 : 0;

@@ -27,6 +27,21 @@ def aggregate(root: Path, expected_cases: int) -> dict:
         case_ids.extend(ids)
         execution_failed.extend(execution)
         accuracy_failed.extend(accuracy)
+        audit_errors = []
+        if summary.get("passed") is not True:
+            audit_errors.append("summary_failed")
+        role_path = path.parent / "runtime_role_contract.json"
+        roles = json.loads(role_path.read_text(encoding="utf-8")) if role_path.exists() else {}
+        if (roles.get("passed") is not True or
+                sorted(roles.get("observed_case_ids", [])) != sorted(ids) or
+                roles.get("expected_cases") != len(ids)):
+            audit_errors.append("runtime_roles_missing_or_failed")
+        status_path = path.parent / "execution_status.json"
+        if status_path.exists():
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            if (status.get("passed") is not True or any(
+                    status.get(name) != 0 for name in ("atk_exit", "runtime_roles_exit", "report_exit"))):
+                audit_errors.append("execution_status_failed")
         shards.append(
             {
                 "path": str(path.parent.relative_to(root)),
@@ -34,6 +49,8 @@ def aggregate(root: Path, expected_cases: int) -> dict:
                 "case_ids": ids,
                 "execution_failed_case_ids": execution,
                 "accuracy_failed_case_ids": accuracy,
+                "passed": not audit_errors,
+                "audit_errors": audit_errors,
             }
         )
 
@@ -51,7 +68,8 @@ def aggregate(root: Path, expected_cases: int) -> dict:
         and not duplicate_ids
         and sum(shard["expected_cases"] for shard in shards) == expected_cases
     )
-    passed = complete and not execution_failed and not accuracy_failed
+    passed = (complete and not execution_failed and not accuracy_failed
+              and all(shard["passed"] for shard in shards))
     return {
         "schema": "gdn-core-double-benchmark-matrix-aggregate/v1",
         "expected_cases": expected_cases,

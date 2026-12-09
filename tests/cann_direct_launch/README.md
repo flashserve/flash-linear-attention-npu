@@ -87,6 +87,18 @@ seed=20260810；QKV 为 [-0.05,0.05)，g/beta 为 [-1,1)。forward 复用原 FP6
 所有已请求输出完整比较，保存 `.json` 原始误差及 `.pt` 输入/输出/中间量。
 当前只在非有限值或未写入输出时失败，没有自定义精度 PASS 阈值。
 
+GDN forward 的 Host fixture 还可在四个原参数后增加 `HK HV`，例如：
+
+```bash
+"$BUILD_DIR/gdn_tiling_smoke" "$TILING_LIBRARY" "$SOC_INSTANCE" \
+  "$BUILD_DIR/tiling.bin" "$BUILD_DIR/metadata.json" 3 9
+```
+
+省略时仍为 HK=HV=1。metadata 显式记录两个头数，`gdn_smoke.py` 按它们分配 Q/K、V
+及全部请求输出，并使用原独立 FP64 GVA 递推完整比较。参数只扩展开发诊断的头映射覆盖，
+其余 shape、seed、值域、dtype 和误差记录方法沿用上述设置；没有新增精度通过阈值。
+backward fixture 仍固定 HK=HV=1，应使用其原单头 forward 保存值。
+
 ### A2 使用方式
 
 A2 必须在原生 Host 架构上重新构建共享库；x86_64 Host 的 DAV_2201 交叉编译产物
