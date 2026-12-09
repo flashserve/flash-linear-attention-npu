@@ -87,7 +87,7 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwd(
 融合路径的选择条件如下；任一条不满足时按 main 既有逻辑回退到 prepare/H/O 或 Phase6：
 
 - `chunk_size == 64`，SoC 为 Ascend 950 / arch35；
-- `q/k/v` 为 BF16，`K=V=128`，`Hv % Hk == 0` 且 `Hv/Hk in [1,4]`；
+- `q/k/v` 为 BF16，`K=V=128`，`Hv % Hk == 0` 且 `Hv/Hk` 为任意正整数；
 - `a_log`、`dt_bias` 均为空；
 - `o` 为连续 ND 且 view offset 为 0。
 

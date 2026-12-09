@@ -151,25 +151,45 @@ static bool UseA2PreparePath(const ChunkGatedDeltaRuleFwdParams &params)
            params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64 && hk > 0 && hv > 0 && hv % hk == 0;
 }
 
+static bool GetA5Chunk64Heads(const ChunkGatedDeltaRuleFwdParams &params,
+                              int64_t &hq, int64_t &hv)
+{
+    if (params.q == nullptr || params.k == nullptr || params.v == nullptr || params.layout == nullptr ||
+        params.q->GetViewShape().GetDimNum() != 4 || params.k->GetViewShape().GetDimNum() != 4 ||
+        params.v->GetViewShape().GetDimNum() != 4) {
+        return false;
+    }
+    const bool sequenceMajor = std::strcmp(params.layout, "BSND") == 0 ||
+                               std::strcmp(params.layout, "TND") == 0;
+    const size_t headDim = sequenceMajor ? 2 : 1;
+    hq = params.q->GetViewShape().GetDim(headDim);
+    hv = params.v->GetViewShape().GetDim(headDim);
+    return params.q->GetDataType() == DataType::DT_BF16 &&
+           params.k->GetDataType() == DataType::DT_BF16 && params.v->GetDataType() == DataType::DT_BF16 &&
+           params.q->GetViewShape().GetDim(3) == HEAD_DIM_128 &&
+           params.v->GetViewShape().GetDim(3) == HEAD_DIM_128 &&
+           params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64 && hq > 0;
+}
+
+static bool UseChunk64FusedPath(const ChunkGatedDeltaRuleFwdParams &params)
+{
+    int64_t hq = 0;
+    int64_t hv = 0;
+    // Match chunk32: every positive integer Hv/Hk is accepted. Physical tensor
+    // sizes and the tiling task-count checks still bound representable shapes.
+    // The fused kernel has no gate-in-kernel inputs and writes o directly.
+    return IsAscend950() && GetA5Chunk64Heads(params, hq, hv) && hv >= hq && hv % hq == 0 &&
+           params.aLogOptional == nullptr && params.dtBiasOptional == nullptr &&
+           params.oOut != nullptr && IsContiguous(params.oOut) && params.oOut->GetViewOffset() == 0;
+}
+
 static bool UsePreparePath(const ChunkGatedDeltaRuleFwdParams &params)
 {
     if (IsAscend950() || IsAscend960DT()) {
         // A5 and A6 use the same shape contract to select Prepare/H/O.
-        if (params.q == nullptr || params.k == nullptr || params.v == nullptr || params.layout == nullptr ||
-            params.q->GetViewShape().GetDimNum() != 4 || params.k->GetViewShape().GetDimNum() != 4 ||
-            params.v->GetViewShape().GetDimNum() != 4) {
-            return false;
-        }
-        const bool sequenceMajor = std::strcmp(params.layout, "BSND") == 0 ||
-                                   std::strcmp(params.layout, "TND") == 0;
-        const size_t headDim = sequenceMajor ? 2 : 1;
-        const int64_t hq = params.q->GetViewShape().GetDim(headDim);
-        const int64_t hv = params.v->GetViewShape().GetDim(headDim);
-        return params.q->GetDataType() == DataType::DT_BF16 &&
-               params.k->GetDataType() == DataType::DT_BF16 && params.v->GetDataType() == DataType::DT_BF16 &&
-               params.q->GetViewShape().GetDim(3) == HEAD_DIM_128 &&
-               params.v->GetViewShape().GetDim(3) == HEAD_DIM_128 &&
-               params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64 && hq > 0 &&
+        int64_t hq = 0;
+        int64_t hv = 0;
+        return GetA5Chunk64Heads(params, hq, hv) &&
                hv / hq <= PREPARE_PATH_MAX_HV_PER_HK;
     }
     if (UseA2PreparePath(params)) {
@@ -609,7 +629,7 @@ static aclnnStatus CheckSupportedL2Contract(const ChunkGatedDeltaRuleFwdParams &
         }
     }
     const bool isAscend960DT = IsAscend960DT();
-    const bool usePrepare = UsePreparePath(params);
+    const bool usePrepare = UsePreparePath(params) || UseChunk64FusedPath(params);
     if (isAscend960DT && !usePrepare) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "q,k,v,chunkSize", "unsupported combination",
@@ -1457,17 +1477,7 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
     const bool outputFinalState = params.finalStateOutOptional != nullptr;
     const bool usePreparedCumsum = UsePreparedCumsum(params, info);
 
-    // Fused key64 has no a_log/dt_bias inputs; non-null gate-in-kernel
-    // parameters keep main's Prepare/H/O composition.
-    const bool fusedGateAbsent = params.aLogOptional == nullptr && params.dtBiasOptional == nullptr;
-    // The fused kernel writes `o` directly; keep the composition for strided
-    // public outputs that would need a separate contiguous staging tensor.
-    const bool fusedOutputDirect = IsContiguous(params.oOut) && params.oOut->GetViewOffset() == 0;
-    // Sparse key64 supports Hv/Hk in [1,4]; main's Prepare path covers the
-    // wider [1,16] range, so larger ratios keep the existing composition.
-    const bool fusedHeadRatio = hq > 0 && hv <= hq * 4;
-    if (UsePreparePath(params) && IsAscend950() && fusedGateAbsent && fusedOutputDirect &&
-        fusedHeadRatio && params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64) {
+    if (UseChunk64FusedPath(params)) {
         const aclTensor *gFused = params.g->GetDataType() == DataType::DT_FLOAT
                                       ? params.g
                                       : l0op::Cast(params.g, DataType::DT_FLOAT, executorPtr);

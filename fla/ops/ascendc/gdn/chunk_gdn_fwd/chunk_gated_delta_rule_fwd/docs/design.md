@@ -5,7 +5,7 @@
 ## 1. 目标
 
 本实现只覆盖 Ascend 950 / arch35 的 chunk64 融合路径：BF16 Q/K/V，FP32 gate/beta，
-`K=V=128`，`Hv/Hk in [1,4]`，`a_log`/`dt_bias` 为空，`o` 连续。公开 ACLNN ABI 和
+`K=V=128`，`Hv/Hk` 为任意正整数，`a_log`/`dt_bias` 为空，`o` 连续。公开 ACLNN ABI 和
 Python 十元组返回不变；不匹配条件的调用保留 main 的 prepare/H/O 或 Phase6 分派。
 
 调用链为 `npu_chunk_gated_delta_rule_fwd` → `aclnnChunkGatedDeltaRuleFwd` →

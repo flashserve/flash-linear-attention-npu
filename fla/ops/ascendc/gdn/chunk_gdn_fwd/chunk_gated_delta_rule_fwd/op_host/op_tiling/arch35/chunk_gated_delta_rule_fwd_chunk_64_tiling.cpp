@@ -86,10 +86,10 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *cont
     const int64_t hv = v->GetStorageShape().GetDim(1);
     const int64_t *chunkSize = attrs->GetAttrPointer<int64_t>(1);
     OP_CHECK_IF(batch <= 0 || hk <= 0 || hv <= 0 || tokens <= 0 || hk > hv || hv % hk != 0 ||
-                    hv / hk > 4 || qs.GetDim(3) != 128 || chunkSize == nullptr || *chunkSize != 64,
+                    qs.GetDim(3) != 128 || chunkSize == nullptr || *chunkSize != 64,
                 OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
                     OP_NAME, "B,Hk,Hv,T,K,chunkSize", "invalid dimension/head-ratio/chunk combination",
-                    "Sparse key64 requires B/Hk/Hv/T>0, Hv/Hk<=4, K=V=128, chunk=64."),
+                    "Sparse key64 requires B/Hk/Hv/T>0, Hk<=Hv, Hv%Hk==0, K=V=128, chunk=64."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(!SparseShape(context->GetOptionalInputShape(1), {batch, hk, tokens, 128}) ||
                     !SparseShape(v, {batch, hv, tokens, 128}) ||
