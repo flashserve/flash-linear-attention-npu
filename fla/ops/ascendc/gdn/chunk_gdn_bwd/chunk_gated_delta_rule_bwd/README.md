@@ -137,6 +137,7 @@ executor cache 的隔离方式见[设计说明](../chunk_gated_delta_rule_bwd_fi
 - DAV_2201 基础 C64 反向支持 FP16 Q/K/V、前向 FP16 A 和 FP16 dO。FP16 路径使用自然指数、K-first 状态和已处理的 Q/K 与 beta。
   可选 h0、dht 各自支持 FP16/FP32，dh0 沿用 h0 的 dtype。g 和 beta 在核内按 FP32 计算，输出梯度沿用对应输入的 dtype。
   ACLNN 使用物理 K/V=128，Python 稳定入口复用等宽 32/60/64/100 的特征补齐和梯度裁剪。
+- DAV_2201 C64 支持 FP16 核内 Q/K L2Norm 反向。Q/K 输入为前向保存的 `q_hat/k_hat`，同时传入配对的 FP32 `[B,Hk,T]` rstd 和前向的 A。Finalize 返回对原始 Q/K 的梯度。Python 稳定入口覆盖 `K=V=32/60/64/100/128`。
 - Python 稳定入口支持上述 C64 等宽 FP16/BF16 组合的 V-first 状态。`h0`、`dht` 和 `dh0` 末两维为 `[V,K]`，原始状态 dtype 和 packed 序列号保持一致。FP16 调用在公开入口适配到 K-first 状态计算。
 - 支持 `Hv/Hk` 为 1～16 的整数，覆盖 MHA 和 GVA。
 - 支持固定长度和变长序列；变长模式要求物理 `B=1`。

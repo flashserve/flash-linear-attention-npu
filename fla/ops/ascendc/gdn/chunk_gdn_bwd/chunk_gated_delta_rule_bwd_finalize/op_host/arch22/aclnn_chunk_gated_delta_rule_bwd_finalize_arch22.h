@@ -247,7 +247,7 @@ aclnnStatus GetWorkspaceSize(
     const auto mainType = q->GetDataType();
     if (mainType != DataType::DT_BF16 && (mainType != DataType::DT_FLOAT16 ||
         dO->GetViewShape().GetDim(3) != 128 || chunkSize != 64 ||
-        g->GetDataType() != DataType::DT_FLOAT || useQkL2NormInKernel ||
+        g->GetDataType() != DataType::DT_FLOAT || (useQkL2NormInKernel && useExp2) ||
         useBetaSigmoidInKernel || stateVFirst)) {
         const std::string dtype = std::to_string(static_cast<int>(mainType));
         OP_LOGE_FOR_INVALID_DTYPE(OP_NAME, "q", dtype.c_str(), "BF16 or basic FP16 C64/V128");
