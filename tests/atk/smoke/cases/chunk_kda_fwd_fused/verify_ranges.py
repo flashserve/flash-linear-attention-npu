@@ -8,6 +8,7 @@ import copy
 from importlib.metadata import version
 import json
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 import tempfile
 
@@ -20,6 +21,7 @@ from atk.tasks.dataset.base_dataset import OpsDataset
 from atk.tasks.executors.dataset_executor import DatasetExecutor
 from atk.tasks.post_process.cv_fused_double_benchmark_compare import CvFusedDoubleBenchmarkAccuracyCompare
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from cpu_dispatch import load_reference, tensors
 
 
@@ -28,9 +30,8 @@ def main():
         raise RuntimeError("This diagnostic requires the official ATK 26.11.11 wheel")
     torch.set_num_threads(1)
     init_registry()
-    root = Path(__file__).resolve().parent / "cases"
-    for op, case_id in (("chunk_gated_delta_rule_fwd", 199),
-                        ("chunk_kda_fwd_fused", 73)):
+    root = Path(__file__).resolve().parent.parent
+    for op, case_id in (("chunk_kda_fwd_fused", 73),):
         group, = json.loads((root / op / "arch35/cases.json").read_text())
         case, = [item for item in group["cases"] if item["id"] == case_id]
         config = CaseConfig(**case)

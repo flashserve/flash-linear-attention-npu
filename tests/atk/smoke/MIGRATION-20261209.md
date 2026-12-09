@@ -24,14 +24,16 @@ gate200 替换原禁用的 3316 条 fused 资产；旧通用 executor 仍是 KDA
 
 GDN 的 CPU FP32 对照不等价于原六个 NPU 小算子的舍入误差，已重新实跑验证。
 KDA 的输入构造和数学实现均保留在原文件，`executor_smoke_chunk32.py` 只绕过高精度结果返回时的 FP32 转型。
-PR53 executor 与固定 head 逐字节一致，摘要见 [来源清单](migration_sources.json)。
+PR53 executor 与固定 head 逐字节一致，摘要分别见 [GDN 来源](cases/chunk_gated_delta_rule_fwd/source-20261209.json)和 [KDA 来源](cases/chunk_kda_fwd_fused/source-20261209.json)。
 
 ## 验证
 
 ```bash
 python tests/atk/smoke/run.py validate
-python tests/atk/smoke/test_cpu_migration.py
-python tests/atk/smoke/verify_migration_ranges.py
+python tests/atk/smoke/cases/chunk_gated_delta_rule_fwd/test_cpu_reference.py
+python tests/atk/smoke/cases/chunk_kda_fwd_fused/test_cpu_reference.py
+python tests/atk/smoke/cases/chunk_gated_delta_rule_fwd/verify_ranges.py
+python tests/atk/smoke/cases/chunk_kda_fwd_fused/verify_ranges.py
 python tests/atk/smoke/run.py run --op chunk_gated_delta_rule_fwd --platform arch35 --device 0
 python tests/atk/smoke/run.py run --op chunk_kda_fwd_fused --platform arch35 --device 0
 ```
@@ -45,7 +47,7 @@ Python 3.12.15、torch 2.13.0+cpu、torch-npu 2.13.0。
 | GDN fwd | 3 | 3 | 0 |
 | KDA fused gate200 | 200 | 200 | 0 |
 
-全部三路执行记录齐全，输出 shape 一致，golden 确认为 FP64。原始报告摘要见 [验证记录](validation-20261209.json)。
+全部三路执行记录齐全，输出 shape 一致，golden 确认为 FP64。原始报告摘要分别见 [GDN 验证记录](cases/chunk_gated_delta_rule_fwd/validation-20261209.json)和 [KDA 验证记录](cases/chunk_kda_fwd_fused/validation-20261209.json)。
 源码对应的 OPP / wheel 构建及 11 个 ACLNN 调用点 ABI 检查通过。
 wheel SHA256 为 `40724453fc0e3a703bea7b9130d44c7069078a704855307c704ee33aaef4b2c1`；文件名中的 `26.10.0+unknown` 为无 `.git` 归档构建的版本回退值，不是镜像站发布版本。
 

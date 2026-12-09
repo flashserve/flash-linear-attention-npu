@@ -1,0 +1,36 @@
+{
+  "date": "2026-12-09",
+  "source_base": "79a52793f4eb5f70fb68e87eeedfadd221f4bc29",
+  "test_commit": "a010bc87316d40feb1bd22aa91036121d8977eb7",
+  "platform": "Ascend 950 / arch35",
+  "cann": "9.2.0",
+  "python": "3.12.15",
+  "packages": {
+    "torch": "2.13.0+cpu",
+    "torch-npu": "2.13.0",
+    "ATK": "26.11.11",
+    "ct-tool": "0.9.1"
+  },
+  "wheel_filename": "flash_linear_attention_npu_a5-26.10.0+unknown-py3-none-manylinux_2_34_x86_64.whl",
+  "wheel_sha256": "40724453fc0e3a703bea7b9130d44c7069078a704855307c704ee33aaef4b2c1",
+  "historical_record": "Numbers refer to unchanged case/reference files executed before the scope-only revision.",
+  "run": {
+    "op": "chunk_kda_fwd_fused",
+    "run": "final-kda",
+    "cases": 200,
+    "passed": 200,
+    "failed": 0,
+    "failed_ids": [],
+    "role_counts": {
+      "dut": 200,
+      "low": 200,
+      "high": 200
+    },
+    "missing_role_ids": {
+      "dut": [],
+      "low": [],
+      "high": []
+    },
+    "report_sha256": "6a233b388d879c6b3bdb33ce1a0b87cee101e6f3b0cdfe09009b70e24e13b78b"
+  }
+}
