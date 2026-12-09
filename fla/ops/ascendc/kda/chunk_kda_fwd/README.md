@@ -137,7 +137,7 @@ Python 入口 `fla_npu.ops.ascendc.chunk_kda_fwd` 通过关键字参数
   BF16 q/k/v、`K=V=128`、safe gate、核内 q/k L2 normalization 和 beta sigmoid；
   支持 GVA、dense/varlen、尾块及 initial/final state，不导出 recompute 中间态。
 - TND/NTD 均支持多 head。
-- 变长调用最多 1024 条逻辑序列，rank-4 变长输入要求 B=1。
+- rank-4 变长输入要求 B=1。
 - 空 tensor 不支持：`B` 或序列长度（TND/NTD 为总 token 数）为 0 时，参数校验阶段
   返回 `ACLNN_ERR_PARAM_INVALID`，报错文本会指明是哪个逻辑维为 0，不会下沉到 tiling
   后只回传无上下文的 561103。

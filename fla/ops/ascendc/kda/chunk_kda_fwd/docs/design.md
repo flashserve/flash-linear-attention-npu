@@ -160,7 +160,7 @@ fla_npu.ops.ascendc.chunk_kda_fwd(chunk_size=32)
 
 host 负责连续化、公开 layout 转换、g/beta dtype 统一、state 形状适配和可选输出占位。
 dense BSND 将等长 batch 合成整齐 `cu_seqlens` 后走 packed varlen 直读；dense BNSD 拍平
-batch/head 后保持头连续。varlen 支持 BSND（要求 `B=1`）、TND 和 NTD，拒绝 BNSD。
+batch/head 后保持头连续。varlen 支持 BSND（`B=1`）、BNSD（`B=1`）、TND、NTD。
 `A_log` 的指数由 L0 host 的 `l0op::Exp` 完成，不是 fused kernel 内的 GM 预处理。
 
 TilingKey 必须按实际 L0 区分：
@@ -192,8 +192,7 @@ host 以“一个 batch/sequence 的一个 value head”为一个任务：dense 
 除以 `qkGroup=HV/H` 映射；`A_log/dt_bias` 始终按真实 `HV` 寻址，batch 间共享参数。
 
 dense、TND varlen、NTD varlen 分别使用 tiling `varlenMode=0/1/2`。varlen 的
-`cu_seqlens` 由 host 校验并非递减、首项为 0、末项为 `T_total`，最多 1024 个序列，打包到
-tiling `cuData`；kernel 逐任务解析 `[tok0,tok1)`，所以 varlen 的 group 数不由 host 的
+`cu_seqlens` 由 host 校验并非递减、首项为 0、末项为 `T_total`；kernel 直接从 GM 逐任务解析 `[tok0,tok1)`，所以 varlen 的 group 数不由 host 的
 `nChunks` 指定。空序列不进计算流水；请求 final state 时，有 initial state 的由 host 预填
 `final=initial`，无 initial state 的由 kernel 写零。
 
@@ -279,8 +278,8 @@ AIC 向两个 AIV 分别 set 基础 id 与 id+16，并在反向等待两个 id�
 | --- | --- |
 | 平台与 L0 | Ascend950；独立算子 `ChunkKdaFwdFused`，一次 mix launch。 |
 | dtype | q/k/v/o BF16；公开 V2 的 g/beta 各自可为 BF16/FP32，任一 FP32 时 host 将两者统一上转 FP32；A_log/dt_bias/state FP32。 |
-| layout | dense BSND/BNSD；varlen BSND(B=1)/TND/NTD；NTD 原生 head-major 寻址，输出仍 TND。 |
-| shape | K=V=128，T>0，128-token group 尾块，GVA `HV%H==0`；varlen 最多 1024 序列并覆盖空序列。 |
+| layout | dense BSND/BNSD；varlen BSND(B=1)/BNSD(B=1)/TND/NTD，输出仍 TND。 |
+| shape | K=V=128，T>0，128-token group 尾块，GVA `HV%H==0`；varlen 支持空序列。 |
 | state | 无 state、initial/final state、dense/varlen state；Python 覆盖 K-first/V-first 适配。 |
 | gate/norm | safe gate、核内 gate/L2 norm/beta sigmoid、BF16 与 FP32 g/beta；chunk32 epsilon 固定为 `1e-6`。 |
 | ATK 用例 | accuracy 135（id 0–134，覆盖 layout/长序列/尾块/state、FP32 g/beta+GVA、TND/NTD varlen/空序列）；performance 2；mss 5。 |
@@ -311,6 +310,6 @@ AIC 向两个 AIV 分别 set 基础 id 与 id+16，并在反向等待两个 id�
 
 ## V2 chunk64 序列数限制移除（规则 V2，局部复核）
 
-本次仅删除 CheckParams 的 seqNum<=1024 校验，Stage、tiling、workspace 与同步协议不变。V2 的 Prepare/ChunkFwdH/Finalize 使用动态序列元数据；ChunkFwdH 当前独立校验上限为 65536，本次专项验证通过至 4096，不声明无限序列支持。chunk32 使用独立校验，仍保留 1024 条限制。验证采用用户指定 GitCode executor，CPU FP64 golden 与同精度 control 保持不变；测试副本删除旧序列数拦截，DUT 经当前 Stable Python 包装调用；双标杆算法不变。
+本次仅删除 CheckParams 的 seqNum<=1024 校验，Stage、tiling、workspace 与同步协议不变。V2 的 Prepare/ChunkFwdH/Finalize 使用动态序列元数据；ChunkFwdH 当前独立校验上限为 65536，本次专项验证通过至 4096，不声明无限序列支持。chunk32 的独立 1024 条限制也一并移除，varlen 元数据直接由 GM 读取。验证采用用户指定 GitCode executor，CPU FP64 golden 与同精度 control 保持不变；测试副本删除旧序列数拦截，DUT 经当前 Stable Python 包装调用；双标杆算法不变。
 
 上述 1024–4096 条序列专项结果来自主线修复的 A2 测量；本发布基线仅完成移植核对，尚未单独重跑该专项。
