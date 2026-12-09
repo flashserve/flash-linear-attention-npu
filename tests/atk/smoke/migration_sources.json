@@ -7,20 +7,6 @@
     "source_commit": "72d372032214b8866cd6073431b0d478e7744ba5"
   },
   {
-    "op": "chunk_gated_delta_rule_fwd_prepare",
-    "cases": 2608,
-    "inputs_identical": true,
-    "original_sha256": "c7c81a3d26034f632ce34150410236ee470337796cc413902181fcefa4c4c916",
-    "source_commit": "72d372032214b8866cd6073431b0d478e7744ba5"
-  },
-  {
-    "op": "solve_tri",
-    "cases": 200,
-    "inputs_identical": true,
-    "original_sha256": "4b5bf4da4d68a8907595168fc951a7d69fe61acfa159349e402e413c6af714da",
-    "source_commit": "72d372032214b8866cd6073431b0d478e7744ba5"
-  },
-  {
     "op": "chunk_kda_fwd_fused",
     "cases": 200,
     "inputs_identical": true,

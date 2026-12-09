@@ -6,7 +6,8 @@
 
 GDN 本轮只复核 A5；A2 的 GDN 入口不计入缺口，也不新增其平台套件。
 共享算子用于 KDA 的既有 A2 守护及其它已登记 A2 用例继续保留。
-三个新增入口和 KDA chunk32 的来源、CPU 双标杆差异及验证记录见
+本次只接入 GDN fwd 的 3 条和 KDA fused gate200 的 200 条；Prepare 和 SolveTri 的移植资产另行打包复核，不纳入本 PR。
+两个接入入口的来源、CPU 双标杆差异及验证记录见
 [本轮移植说明](MIGRATION-20261209.md)。
 `chunk_kda_bwd_recompute` 的 A5 711 条保持遗留、禁用状态。
 

@@ -30,8 +30,7 @@ def main():
     init_registry()
     root = Path(__file__).resolve().parent / "cases"
     for op, case_id in (("chunk_gated_delta_rule_fwd", 199),
-                        ("chunk_gated_delta_rule_fwd_prepare", 888),
-                        ("solve_tri", 193), ("chunk_kda_fwd_fused", 73)):
+                        ("chunk_kda_fwd_fused", 73)):
         group, = json.loads((root / op / "arch35/cases.json").read_text())
         case, = [item for item in group["cases"] if item["id"] == case_id]
         config = CaseConfig(**case)
