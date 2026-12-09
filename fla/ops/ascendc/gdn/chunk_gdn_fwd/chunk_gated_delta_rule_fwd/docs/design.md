@@ -9,7 +9,7 @@
 Python 十元组返回不变；不匹配条件的调用保留 main 的 prepare/H/O 或 Phase6 分派。
 
 调用链为 `npu_chunk_gated_delta_rule_fwd` → `aclnnChunkGatedDeltaRuleFwd` →
-`l0op::ChunkGatedDeltaRuleFwd`（`fused_prepare=true`）→ TilingKey 64。每个 `(sequence, hv)` 是一条 chain：
+`l0op::ChunkGatedDeltaRuleFwdFused` → TilingKey 64。每个 `(sequence, hv)` 是一条 chain：
 Producer group 计算 KKT、完整 64x64 Vector 逆、QKT 和 APrime；Consumer group 重算 W/U，
 在 L0C 内融合 `U - trueW @ S`，并完成 O、状态衰减和可选导出。内部 T、normalized Q/K、
 APrime 走 GM workspace。

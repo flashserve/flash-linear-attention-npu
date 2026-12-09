@@ -1553,19 +1553,19 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
                         OP_NAME, "qHead,kHead,vHead", "QKV tensor preparation failed"),
                     return static_cast<aclnnStatus>(169108));
 
-        const auto result = l0op::ChunkGatedDeltaRuleFwd(
+        const auto result = l0op::ChunkGatedDeltaRuleFwdFused(
             qHead, kHead, vHead, betaBhtFused, a, gRawFused, nullptr,
             params.initialStateOptional, params.cuSeqlensOptional, params.chunkIndicesOptional,
             outputFinalState, params.chunkSize, params.scale,
             params.gCumsumOutOptional != nullptr,
             params.oOut, finalState, gCumsumBht, a, 0, 0, 1,
             params.stateVFirst, params.allowNegEigval,
-            qHat, kHat, qRstd, kRstd,
+            qHat, kHat, qRstd, kRstd, h, betaEffBht,
+            params.useQkL2norm, params.useExp2, params.betaEffOutOptional != nullptr,
+            params.aOutOptional != nullptr, params.hOutOptional != nullptr,
             params.qHatOutOptional != nullptr || params.kHatOutOptional != nullptr ||
                 params.qRstdOutOptional != nullptr || params.kRstdOutOptional != nullptr,
-            h, params.hOutOptional != nullptr,
-            betaEffBht, params.betaEffOutOptional != nullptr,
-            executorPtr, true, params.useQkL2norm, params.useExp2, params.aOutOptional != nullptr);
+            executorPtr);
         OP_CHECK_IF(result[0] == nullptr,
                     OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
                         OP_NAME, "fusedResult", "fused kernel returned a null output"),

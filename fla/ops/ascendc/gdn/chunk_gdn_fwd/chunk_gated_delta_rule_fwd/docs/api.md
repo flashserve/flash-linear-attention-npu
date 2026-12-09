@@ -56,8 +56,8 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwd(
     aclOpExecutor *executor, aclrtStream stream);
 ```
 
-统一内部 L0 入口 `l0op::ChunkGatedDeltaRuleFwd` 只由本 ACLNN 入口调用，不属于公开 ABI；
-`fused_prepare` 属性区分 key64 sparse 与 chunk32/Phase6 路径。
+内部 L0 入口 `l0op::ChunkGatedDeltaRuleFwdFused` 只由本 ACLNN 入口调用，不属于公开 ABI；
+`l0op::ChunkGatedDeltaRuleFwd` 保持 main 的签名，供 chunk32 和 Phase6 路径使用。
 
 ## 参数
 

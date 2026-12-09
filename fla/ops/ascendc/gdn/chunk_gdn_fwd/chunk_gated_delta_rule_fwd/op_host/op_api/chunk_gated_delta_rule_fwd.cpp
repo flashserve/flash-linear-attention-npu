@@ -38,7 +38,108 @@ const aclTensor *ConvertMetadata(const aclIntArray *values, aclOpExecutor *execu
 
 } // namespace
 
-// Shared L0 entry for chunk32, key64 fused and legacy Phase6 paths.
+// Fused key64 L0 entry, used only by the Ascend950 Prepare path.
+const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwdFused(
+    const aclTensor *q,
+    const aclTensor *k,
+    const aclTensor *v,
+    const aclTensor *beta,
+    const aclTensor *aStorage,
+    const aclTensor *rawG,
+    const aclTensor *gkOptional,
+    const aclTensor *initialStateOptional,
+    const aclIntArray *cuSeqlensOptional,
+    const aclIntArray *chunkIndicesOptional,
+    bool outputFinalState,
+    int64_t chunkSize,
+    double scale,
+    bool outputGCumsum,
+    const aclTensor *oOut,
+    const aclTensor *finalStateOut,
+    const aclTensor *gCumsumBthOut,
+    const aclTensor *aOut,
+    int64_t rawGLayout,
+    int64_t qkvLayout,
+    int64_t oLayout,
+    bool stateVFirst,
+    bool allowNegEigval,
+    const aclTensor *qHatOut,
+    const aclTensor *kHatOut,
+    const aclTensor *qRstdOut,
+    const aclTensor *kRstdOut,
+    const aclTensor *hOut,
+    const aclTensor *betaEffOut,
+    bool useQkL2norm,
+    bool useExp2,
+    bool useBetaSigmoid,
+    bool outputA,
+    bool outputH,
+    bool isOutL2norm,
+    aclOpExecutor *executor)
+{
+    L0_DFX(ChunkGatedDeltaRuleFwdFused, q, k, v, beta, aStorage, rawG, gkOptional, initialStateOptional,
+           cuSeqlensOptional, chunkIndicesOptional, outputFinalState, chunkSize, scale, outputGCumsum,
+           oOut, finalStateOut, gCumsumBthOut, aOut, rawGLayout, qkvLayout, oLayout, stateVFirst,
+           allowNegEigval, qHatOut, kHatOut, qRstdOut, kRstdOut, hOut, betaEffOut,
+           useQkL2norm, useExp2, useBetaSigmoid, outputA, outputH, isOutL2norm);
+    const aclTensor *cuSeqlens = ConvertMetadata(cuSeqlensOptional, executor);
+    const aclTensor *chunkIndices = ConvertMetadata(chunkIndicesOptional, executor);
+    if ((cuSeqlensOptional != nullptr && cuSeqlens == nullptr) ||
+        (chunkIndicesOptional != nullptr && chunkIndices == nullptr)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "ConvertMetadata",
+            "cu_seqlens/chunk_indices conversion returned null; expected valid metadata tensors");
+        return {nullptr, nullptr, nullptr, nullptr};
+    }
+
+    // Save the output flag before null optional outputs are replaced by dummies.
+    const bool outputBetaEff = betaEffOut != nullptr;
+    // GE packs null optional outputs into earlier slots. Occupy every null
+    // optional slot with a dummy so h/beta_eff remain at main indices 8/9.
+    op::Shape dummyShape;
+    dummyShape.SetDimNum(1);
+    dummyShape.SetDim(0, 1);
+    const DataType ioDtype = q->GetDataType();
+    const aclTensor **slots[] = {&qHatOut, &kHatOut, &hOut};
+    for (const aclTensor **slot : slots) {
+        if (*slot == nullptr) {
+            *slot = executor->AllocTensor(dummyShape, ioDtype, Format::FORMAT_ND);
+        }
+    }
+    const aclTensor **fp32Slots[] = {&qRstdOut, &kRstdOut, &betaEffOut};
+    for (const aclTensor **slot : fp32Slots) {
+        if (*slot == nullptr) {
+            *slot = executor->AllocTensor(dummyShape, DataType::DT_FLOAT, Format::FORMAT_ND);
+        }
+    }
+    if (qHatOut == nullptr || kHatOut == nullptr || qRstdOut == nullptr || kRstdOut == nullptr ||
+        betaEffOut == nullptr || hOut == nullptr) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "optional output allocation",
+            "AllocTensor returned null for q_hat/k_hat/q_rstd/k_rstd/beta_eff/h placeholder");
+        return {nullptr, nullptr, nullptr, nullptr};
+    }
+    const aclError ret = ADD_TO_LAUNCHER_LIST_AICORE(
+        ChunkGatedDeltaRuleFwd,
+        OP_INPUT(q, k, v, beta, aStorage, rawG, gkOptional, initialStateOptional,
+                 cuSeqlens, chunkIndices),
+        OP_OUTPUT(oOut, finalStateOut, gCumsumBthOut, aOut,
+                  qHatOut, kHatOut, qRstdOut, kRstdOut, hOut, betaEffOut),
+        OP_ATTR(outputFinalState, chunkSize, scale, outputGCumsum, rawGLayout, qkvLayout, oLayout,
+                stateVFirst, allowNegEigval, isOutL2norm, outputH, outputBetaEff,
+                true, useQkL2norm, useExp2, useBetaSigmoid, outputA));
+    if (ret != ACLNN_SUCCESS) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "ADD_TO_LAUNCHER_LIST_AICORE",
+            ("actual status=" + std::to_string(ret) + "; expected ACLNN_SUCCESS").c_str());
+        return {nullptr, nullptr, nullptr, nullptr};
+    }
+    return {oOut, finalStateOut, gCumsumBthOut, aOut};
+}
+
+// Main-shaped call used by the non-fused chunk32 and legacy Phase6 paths.
+// fused_prepare stays false so the host dispatcher cannot select the sparse
+// key64 tiling for these calls.
 const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
     const aclTensor *q, const aclTensor *k, const aclTensor *v,
     const aclTensor *beta, const aclTensor *aStorage, const aclTensor *rawG,
@@ -53,14 +154,13 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
     const aclTensor *qRstdOut, const aclTensor *kRstdOut,
     bool isOutL2norm, const aclTensor *hOut, bool outputH,
     const aclTensor *betaEffOut, bool outputBetaEff,
-    aclOpExecutor *executor,
-    bool fusedPrepare, bool useQkL2norm, bool useExp2, bool outputA)
+    aclOpExecutor *executor)
 {
     L0_DFX(ChunkGatedDeltaRuleFwd, q, k, v, beta, aStorage, rawG, gkOptional, initialStateOptional,
            cuSeqlensOptional, chunkIndicesOptional, outputFinalState, chunkSize, scale, outputGCumsum,
            oOut, finalStateOut, gCumsumBthOut, aOut, rawGLayout, qkvLayout, oLayout, stateVFirst,
            allowNegEigval, qHatOut, kHatOut, qRstdOut, kRstdOut, isOutL2norm, hOut, outputH,
-           betaEffOut, outputBetaEff, fusedPrepare, useQkL2norm, useExp2, outputA);
+           betaEffOut, outputBetaEff);
     const aclTensor *cuSeqlens = ConvertMetadata(cuSeqlensOptional, executor);
     const aclTensor *chunkIndices = ConvertMetadata(chunkIndicesOptional, executor);
     if ((cuSeqlensOptional != nullptr && cuSeqlens == nullptr) ||
@@ -70,48 +170,15 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
             "cu_seqlens/chunk_indices conversion returned null; expected valid metadata tensors");
         return {nullptr, nullptr, nullptr, nullptr};
     }
-
-    // The public fused path binds beta sigmoid to betaEffOut. Save the flag
-    // before null optional outputs are replaced by physical dummy tensors.
-    const bool useBetaSigmoid = fusedPrepare && outputBetaEff;
-    if (fusedPrepare) {
-        // GE packs null optional outputs into earlier slots. Occupy every null
-        // optional slot with a dummy so h/beta_eff remain at main indices 8/9.
-        op::Shape dummyShape;
-        dummyShape.SetDimNum(1);
-        dummyShape.SetDim(0, 1);
-        const DataType ioDtype = q->GetDataType();
-        const aclTensor **slots[] = {&qHatOut, &kHatOut, &hOut};
-        for (const aclTensor **slot : slots) {
-            if (*slot == nullptr) {
-                *slot = executor->AllocTensor(dummyShape, ioDtype, Format::FORMAT_ND);
-            }
-        }
-        const aclTensor **fp32Slots[] = {&qRstdOut, &kRstdOut, &betaEffOut};
-        for (const aclTensor **slot : fp32Slots) {
-            if (*slot == nullptr) {
-                *slot = executor->AllocTensor(dummyShape, DataType::DT_FLOAT, Format::FORMAT_ND);
-            }
-        }
-        if (qHatOut == nullptr || kHatOut == nullptr || qRstdOut == nullptr || kRstdOut == nullptr ||
-            betaEffOut == nullptr || hOut == nullptr) {
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-                OP_NAME, "optional output allocation",
-                "AllocTensor returned null for q_hat/k_hat/q_rstd/k_rstd/beta_eff/h placeholder");
-            return {nullptr, nullptr, nullptr, nullptr};
-        }
-    }
-
     const aclError ret = ADD_TO_LAUNCHER_LIST_AICORE(
         ChunkGatedDeltaRuleFwd,
         OP_INPUT(q, k, v, beta, aStorage, rawG, gkOptional, initialStateOptional,
                  cuSeqlens, chunkIndices),
-        OP_OUTPUT(oOut, finalStateOut, gCumsumBthOut, aOut,
-                  qHatOut, kHatOut, qRstdOut, kRstdOut, hOut, betaEffOut),
+        OP_OUTPUT(oOut, finalStateOut, gCumsumBthOut, aOut, qHatOut, kHatOut, qRstdOut, kRstdOut,
+                  hOut, betaEffOut),
         OP_ATTR(outputFinalState, chunkSize, scale, outputGCumsum, rawGLayout, qkvLayout, oLayout,
                 stateVFirst, allowNegEigval, isOutL2norm, outputH, outputBetaEff,
-                fusedPrepare, fusedPrepare && useQkL2norm, fusedPrepare && useExp2,
-                useBetaSigmoid, fusedPrepare && outputA));
+                false, false, false, false, false));
     if (ret != ACLNN_SUCCESS) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
             OP_NAME, "ADD_TO_LAUNCHER_LIST_AICORE",
