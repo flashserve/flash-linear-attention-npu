@@ -5,12 +5,15 @@ Run with the same torch / ATK environment as smoke:
 """
 
 import importlib.util
+import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import torch
+from atk.configs.case_config import CaseConfig
 
 
 CASES = Path(__file__).resolve().parent / "cases"
@@ -34,6 +37,26 @@ class CpuMigrationTest(unittest.TestCase):
         cls.prepare = load("chunk_gated_delta_rule_fwd_prepare", "executor_chunk_gated_delta_rule_fwd_prepare.py")
         cls.gdn = load("chunk_gated_delta_rule_fwd", "cpu_reference.py")
         cls.kda = load("chunk_kda_fwd_fused", "executor_smoke_chunk32.py")
+
+    def test_non_param_case_spec_survives_atk_runtime_omission(self):
+        for op, reference in (("solve_tri", self.solve),
+                              ("chunk_gated_delta_rule_fwd_prepare", self.prepare)):
+            group, = json.loads((CASES / op / "arch35/cases.json").read_text())
+            for case in group["cases"]:
+                config = CaseConfig(**case)
+                expected = json.loads(config.get_input_data_config(name="case_spec").range_values)
+                # non_param fields are absent after ATK input serialization.
+                kwargs = {item["name"]: item["range_values"] for item in case["inputs"]
+                          if item["type"] == "attr" and item["dtype"] != "non_param"}
+                task = SimpleNamespace(case_config=config, backend="cpu", device_id=0,
+                                       name="cpu_golden", is_benchmark_task=True,
+                                       task_type=["accuracy"], disable_id_seed=False)
+                api = reference.FunctionApi(task)
+                with patch.object(reference, "run_cpu", return_value=(torch.ones(1),)) as run:
+                    api(SimpleNamespace(kwargs=kwargs), True)
+                actual = run.call_args.args[0]
+                for key, value in expected.items():
+                    self.assertEqual(actual.get(key), value, (op, case["id"], key))
 
     def test_solve_inverse_residual_and_input_identity(self):
         for layout in ("bsnd", "bnsd", "tnd", "ntd"):

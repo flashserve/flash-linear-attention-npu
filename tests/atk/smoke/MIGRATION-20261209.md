@@ -35,6 +35,10 @@ GDN FP32 对照用于衡量 CPU 数值误差，不等价于原六个 NPU 小算�
 输入不变不代表新旧比较结论必然相同，实跑结果必须重新确认。
 所有新增组使用 `output=native` 和 `require_fp64_golden=true`；仅无定义的尾块 padding 沿用上游 mask。
 
+ATK26.11.11 不将 `dtype=non_param` 的 `case_spec` 放入运行时 kwargs。
+Prepare 和 SolveTri 从 `TaskResult.case_config` 恢复原始 JSON，避免 norm、gate、sigmoid、负特征值、exp2、输出 A、gate dtype 和变长配置落到默认值。
+配置恢复检查覆盖这两个套件的全部 2808 条，逐字段与原始 `case_spec` 对照。
+
 PR53 的数学实现和输入构造保留在原文件，来源文件摘要见 `migration_sources.json`，`executor_smoke_chunk32.py` 只在高精度路径返回上游计算产生的 FP64 张量。
 旧执行器 direct-input 分支实际上将 chunk32 的 norm/beta sigmoid 默认置为 true；此前“全部缺失导致默认 false”的分析已撤回。
 
@@ -54,7 +58,7 @@ python tests/atk/smoke/run.py run --op chunk_kda_fwd_fused --platform arch35 --d
 
 - 3011 条输入逐项核对通过，PR53 executor 与固定 head 逐字节一致。
 - 清单校验通过：11990 条、87 组、41 个平台套件（含禁用套件）。
-- CPU 数学检查 5 项通过：四 layout 三角逆残差、Prepare 量化输入一致性、Prepare 单 token 公式、GDN 单 token 状态与输出、KDA PR53 FP64 输出与单 token 公式。
+- CPU 检查 6 项通过：全部 2808 条 `case_spec` 恢复、四 layout 三角逆残差、Prepare 量化输入一致性、Prepare 单 token 公式、GDN 单 token 状态与输出、KDA PR53 FP64 输出与单 token 公式。
 - 仓库现有清单、变更选择及路径检查 11 项通过。
-- ATK26.11.11 值域辨识：GDN ID199、Prepare ID888、SolveTri ID193、KDA fused ID73 的 15 个可见输出，均能拒绝全零和错误 1.5 倍缩放（共 30 项）。这项检查不替代 NPU 验收。
-- A5 NPU 实跑：待记录。本文件不以静态用例条数代替真卡通过数。
+- ATK26.11.11 值域辨识：使用官方比较器的实际判定路径（包含小值域处理），GDN ID199、Prepare ID888、SolveTri ID193、KDA fused ID73 的 15 个可见输出，均能拒绝全零和错误 1.5 倍缩放（共 30 项）。这项检查不替代 NPU 验收。
+- A5 / CANN9.2.0：基线源码对应的 OPP 和 wheel 构建通过，11 个 ACLNN 调用点的 ABI 检查通过。GDN fwd 3/3、SolveTri 200/200、KDA gate200 200/200 通过；Prepare 完整 2608 条正在验证，尚不作通过结论。

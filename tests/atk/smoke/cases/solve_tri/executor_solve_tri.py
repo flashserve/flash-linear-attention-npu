@@ -78,9 +78,11 @@ def _normalize_spec(spec: dict[str, Any], op_name: str) -> dict[str, Any]:
     return spec
 
 
-def _case_spec(input_data, op_name: str):
+def _case_spec(input_data, op_name: str, case_config=None):
     """读取 case_spec；ATK 常丢掉 non_param，这时用散字段拼回。"""
     raw = _to_python(input_data.kwargs.get("case_spec"))
+    if not raw and case_config is not None:
+        raw = case_config.get_input_data_config(name="case_spec").range_values
     spec: dict[str, Any] = {}
     if raw:
         if isinstance(raw, str):
@@ -400,7 +402,7 @@ class FunctionApi(BaseApi):
         self.task_result = task_result
 
     def __call__(self, input_data: InputDataset, with_output: bool = False):
-        spec = _case_spec(input_data, OP_NAME)
+        spec = _case_spec(input_data, OP_NAME, self.task_result.case_config)
         if self.device == "npu":
             output = run_npu(spec, input_data)
         elif self.device == "cpu":
