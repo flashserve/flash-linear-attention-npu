@@ -3,8 +3,8 @@
 #include "op_common/log/log.h"
 #include "aclnn_flash_gdn_fwd.h"
 #include "aclnn_kernels/contiguous.h"
-// Transpose the logical view before materializing it in head-major order.
-#include "aclnn_kernels/reshape.h"
+
+
 #include <vector>
 #include "opdev/common_types.h"
 #include "opdev/format_utils.h"
@@ -21,11 +21,11 @@ namespace l0op {
 OP_TYPE_REGISTER(FlashGdnFwd);
 static aclnnStatus Launch(const aclTensor *q, const aclTensor *k, const aclTensor *v, const aclTensor *g,
                           const aclTensor *beta, const aclTensor *cu, const aclTensor *h0, const aclTensor *indices,
-                          float scale, const aclIntArray *counts, const aclTensor *o, const aclTensor *ht,
+                          float scale, const aclIntArray *counts, int64_t tokenMajorMask, const aclTensor *o, const aclTensor *ht,
                           aclOpExecutor *executor)
 {
     return ADD_TO_LAUNCHER_LIST_AICORE(FlashGdnFwd, OP_INPUT(q,k,v,g,beta,cu,h0,indices),
-                                        OP_OUTPUT(o,ht), OP_ATTR(scale,counts));
+                                        OP_OUTPUT(o,ht), OP_ATTR(scale,counts,tokenMajorMask));
 }
 }
 namespace {
@@ -87,30 +87,50 @@ const aclTensor *BatchView(const aclTensor *tensor, bool packed, aclOpExecutor *
     return view;
 }
 
-// The three native stages consume dense head-major tensors. External inputs stay token-major.
-const aclTensor *HeadMajor(const aclTensor *input, bool packed, aclOpExecutor *ex)
+// Describe the physical storage to the fused kernel. Contiguous BSND/TND and
+// token-major views backed by contiguous head-major storage never need a separate transpose.
+const aclTensor *InputStorage(const aclTensor *input, bool packed, bool matrix,
+                              int64_t bit, int64_t &mask, aclOpExecutor *ex)
 {
-    const auto *batched = BatchView(input, packed, ex);
-    if (!batched) return nullptr;
-    auto shape = batched->GetViewShape();
-    auto strides = batched->GetViewStrides();
-    const int64_t tokens = shape.GetDim(1);
-    shape.SetDim(1, shape.GetDim(2));
-    shape.SetDim(2, tokens);
-    const int64_t tokenStride = strides[1];
-    strides[1] = strides[2];
-    strides[2] = tokenStride;
-    const auto *view = ex->CreateView(batched, shape, batched->GetStorageShape(),
-                                      strides, batched->GetViewOffset());
-    const auto *dense = view ? l0op::Contiguous(view, ex) : nullptr;
-    auto *logical = dense ? l0op::Reshape(dense, view->GetViewShape(), ex) : nullptr;
-    if (logical) {
-        logical->SetStorageShape(logical->GetViewShape());
-        logical->SetOriginalShape(logical->GetViewShape());
+    if (IsPrivateFormat(input->GetStorageFormat()) || IsPrivateFormat(input->GetViewFormat())) return nullptr;
+    const auto &dims = input->GetViewShape();
+    size_t tAxis = packed ? 0 : 1;
+    const int64_t b = packed ? 1 : dims.GetDim(0);
+    const int64_t t = dims.GetDim(tAxis), h = dims.GetDim(tAxis + 1), d = matrix ? 128 : 1;
+    if (t > INT64_MAX / d || h > INT64_MAX / (t * d) || b > INT64_MAX / (t * h * d)) return nullptr;
+    const auto &strides = input->GetViewStrides();
+    const bool headMajor = strides.size() == dims.GetDimNum() &&
+        (packed || b == 1 || strides[0] == t*h*d) && (t == 1 || strides[tAxis] == d) &&
+        (h == 1 || strides[tAxis+1] == t*d) && (!matrix || strides[tAxis+2] == 1);
+    const auto *storage = input;
+    if (!headMajor && !IsContiguous(input)) {
+        storage = l0op::Contiguous(input, ex);
+        if (!storage) return nullptr;
     }
-    return logical;
+    if (!headMajor) mask |= bit;
+    op::Shape native;
+    native.AppendDim(b); native.AppendDim(h); native.AppendDim(t);
+    if (matrix) native.AppendDim(d);
+    // Both supported physical orders occupy the same dense storage span. The mask specifies its order.
+    int64_t elements = 1;
+    const auto &physical = storage->GetStorageShape();
+    for (size_t i=0; i<physical.GetDimNum(); ++i) {
+        const auto n=physical.GetDim(i);
+        if (n<=0 || elements>INT64_MAX/n) return nullptr;
+        elements *= n;
+    }
+    const auto offset=storage->GetViewOffset();
+    if (offset<0 || offset>elements || b*t*h*d>elements-offset) return nullptr;
+    auto *view = ex->CreateView(storage, native, offset);
+    if (view) {
+        view->SetOriginalShape(native);
+        view->SetStorageShape(native);
+        view->SetViewFormat(Format::FORMAT_ND);
+        view->SetOriginalFormat(Format::FORMAT_ND);
+        view->SetStorageFormat(Format::FORMAT_ND);
+    }
+    return view;
 }
-
 const aclTensor *ChunkIndices(const aclIntArray *cu, std::vector<int64_t> &counts, aclOpExecutor *ex)
 {
     std::vector<int64_t> pairs;
@@ -167,16 +187,15 @@ aclnnStatus aclnnFlashGdnFwdGetWorkspaceSize(
     if (owner.get() == nullptr) return ACLNN_ERR_INNER_CREATE_EXECUTOR;
     auto *ex=owner.get();
     const aclTensor *inputs[]={q,k,v,g,beta,h0};
-    for (auto &x:inputs) {
-        if (!x) continue;
-        x=l0op::Contiguous(x,ex);
-        if (!x) return ACLNN_ERR_INNER_NULLPTR;
-        x=DenseView(x,ex);
-        if (!x) return Invalid("input storage","requires a contiguous logical view within declared storage");
+    int64_t mask = 0;
+    for (size_t i=0; i<5; ++i) {
+        inputs[i] = InputStorage(inputs[i], cu != nullptr, i < 3, int64_t{1} << i, mask, ex);
+        if (!inputs[i]) return Invalid("input storage","invalid logical or physical input span");
     }
-    for (size_t i = 0; i < 5; ++i) {
-        inputs[i] = HeadMajor(inputs[i], cu != nullptr, ex);
-        if (!inputs[i]) return ACLNN_ERR_INNER_NULLPTR;
+    if (h0) {
+        const auto *state = l0op::Contiguous(h0, ex);
+        inputs[5] = state ? DenseView(state, ex) : nullptr;
+        if (!inputs[5]) return ACLNN_ERR_INNER_NULLPTR;
     }
     std::vector<int64_t> counts;
     const auto *indices = cu ? ChunkIndices(cu, counts, ex) : nullptr;
@@ -191,7 +210,7 @@ aclnnStatus aclnnFlashGdnFwdGetWorkspaceSize(
     const auto *oBatch = BatchView(oView, cu != nullptr, ex);
     if (!oBatch) return ACLNN_ERR_INNER_NULLPTR;
     auto rc=l0op::Launch(inputs[0],inputs[1],inputs[2],inputs[3],inputs[4],c,inputs[5],indices,
-                         static_cast<float>(scale),countsAttr,oBatch,htView,ex);
+                         static_cast<float>(scale),countsAttr,mask,oBatch,htView,ex);
     if (rc!=ACLNN_SUCCESS) return rc;
     *workspaceSize=ex->GetWorkspaceSize();
     owner.ReleaseTo(executor);

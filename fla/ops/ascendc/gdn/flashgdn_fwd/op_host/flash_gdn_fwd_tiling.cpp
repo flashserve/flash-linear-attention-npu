@@ -112,10 +112,12 @@ ge::graphStatus Tile(gert::TilingContext *ctx)
         OP_LOGI(ctx->GetNodeName(), "FlashGdnFwd resources context=%u/%u effective=%u/%u runtimeValid=%d",
                 plat.GetCoreNumAic(),plat.GetCoreNumAiv(),cubes,vectors,runtime.Valid());
     }
+    const auto *mask = ctx->GetAttrs()->GetAttrPointer<int64_t>(2);
     if (!flashgdn_detail::BuildPlan(t,b,tokens,n,hk,hv,cu!=nullptr,initial!=nullptr,
                                    *scale,cubes,vectors,sys,ctx->GetNodeName(),
                                    seqChunks ? seqChunks->GetData() : nullptr, static_cast<int64_t>(seqCount),
-                                   indices ? static_cast<uint64_t>(LogicalShape(*indices).GetDim(0) / 2) : 0)) {
+                                   indices ? static_cast<uint64_t>(LogicalShape(*indices).GetDim(0) / 2) : 0,
+                                   mask ? static_cast<uint64_t>(*mask) : 0)) {
         OP_LOGE(ctx->GetNodeName(), "FlashGdnFwd BuildPlan failed B=%ld N=%ld T=%ld Hk=%ld Hv=%ld cu=%p h0=%p "
                 "aic=%u aiv=%u sys=%lu workspace=%lu; native H/O use uint32 counters and BSND DMA byte stride", b, n, tokens, hk, hv,
                 cu, initial, cubes, vectors, sys, t.userWorkspaceBytes);

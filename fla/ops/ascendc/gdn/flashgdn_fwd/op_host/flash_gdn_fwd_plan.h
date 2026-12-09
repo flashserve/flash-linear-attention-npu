@@ -32,12 +32,14 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
                       int64_t hk, int64_t hv, bool packed, bool hasInitial, float scale,
                       uint32_t cubes, uint32_t vectors, uint64_t sys, const char *name,
                       const int64_t *seqChunkCounts = nullptr, int64_t seqCount = 0,
-                      uint64_t totalChunks = 0)
+                      uint64_t totalChunks = 0, uint64_t tokenMajorMask = 0)
 {
     t = {};
     if (b <= 0 || tokens <= 0 || n <= 0 || hk <= 0 || hv <= 0 || hv % hk ||
         (packed ? b != 1 : n != b) || !std::isfinite(scale) ||
         sys > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
+    if (tokenMajorMask > 31) return false;
+    t.tokenMajorMask = tokenMajorMask;
     const uint32_t launchCores = std::min(cubes, vectors / 2);
     if (!launchCores) return false;
 
@@ -152,6 +154,14 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
     t.scratchBytes = std::max<uint64_t>({prep.userWorkspaceBytes, hScratch, op.GetWorkspaceSize()});
 
     uint64_t end = 0;
+    uint64_t keyBytes = 0;
+    if (!StandaloneMul(b, tokens, keyBytes) || !StandaloneMul(keyBytes, hk, keyBytes) ||
+        !StandaloneMul(keyBytes, dim * sizeof(uint16_t), keyBytes)) return false;
+    if ((tokenMajorMask & 1) && !AppendRegion(end, t.qOffset, keyBytes)) return false;
+    if ((tokenMajorMask & 2) && !AppendRegion(end, t.kOffset, keyBytes)) return false;
+    if ((tokenMajorMask & 4) && !AppendRegion(end, t.vOffset, vectorBytes)) return false;
+    if ((tokenMajorMask & 8) && !AppendRegion(end, t.rawGOffset, gateBytes)) return false;
+    if ((tokenMajorMask & 16) && !AppendRegion(end, t.betaOffset, gateBytes)) return false;
     if (!AppendRegion(end, t.gCumsumOffset, gateBytes) ||
         !AppendRegion(end, t.wOffset, vectorBytes) || !AppendRegion(end, t.uOffset, vectorBytes) ||
         !AppendRegion(end, t.hOffset, hBytes) || !AppendRegion(end, t.vNewOffset, vectorBytes) ||

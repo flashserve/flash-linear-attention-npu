@@ -12,7 +12,7 @@
 
 namespace FlashGdn {
 
-constexpr uint64_t kAbiVersion = 5;
+constexpr uint64_t kAbiVersion = 6;
 constexpr uint64_t kChunkSize = 64;
 constexpr uint64_t kHeadDim = 128;
 
@@ -42,6 +42,9 @@ struct FlashGdnFwdTilingData {
     uint64_t userWorkspaceBytes;
     uint64_t hasEmptySequences;  // host 对 packed counts 单次求得；普通路径无需额外扫描 CU。
 
+    uint64_t tokenMajorMask;
+    uint64_t qOffset, kOffset, vOffset, rawGOffset, betaOffset;
+
     // 各阶段保留真实 B/N/T/H，均按 cubeCores 个实际 AIC 配套资源。
     // 原生阶段内部的 workspace offset 相对于 scratchOffset。
     GdnUnifiedPrepare::StandaloneTiling prepareTiling;
@@ -49,8 +52,8 @@ struct FlashGdnFwdTilingData {
     GDN::ChunkFwdOTilingData oTiling;
 };
 
-static_assert(offsetof(FlashGdnFwdTilingData, prepareTiling) == 20 * sizeof(uint64_t),
-              "ABI5 metadata consists of twenty uint64 fields before native tilings");
+static_assert(offsetof(FlashGdnFwdTilingData, prepareTiling) == 26 * sizeof(uint64_t),
+              "ABI5 metadata consists of twenty-six uint64 fields before native tilings");
 
 static_assert(offsetof(FlashGdnFwdTilingData, hTiling) % 8 == 0,
               "H tiling must retain its native alignment");
