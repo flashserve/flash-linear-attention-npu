@@ -820,6 +820,7 @@ def flash_chunk_gated_delta_rule_fwd(
     chunk_indices_list: Optional[Dict[str, Optional[list[int]]]] = None,
     chunk_size: int = 64,
     use_composite_core: bool = True,
+    state_v_first: bool = False,
 ):
     cu_list = cu_seqlens_list
     chunk_list = _chunk_list(chunk_indices_list, chunk_size)
@@ -838,6 +839,7 @@ def flash_chunk_gated_delta_rule_fwd(
             scale=scale,
             disable_recompute=True,
             return_intermediate_states=False,
+            state_v_first=state_v_first,
         )
         if not output_final_state:
             final_state = None
@@ -1086,6 +1088,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         use_qk_l2norm_in_kernel: bool = False,
         chunk_size: int = 64,
         use_composite_core: bool = True,
+        state_v_first: bool = False,
     ):
         if use_qk_l2norm_in_kernel:
             q, q_rstd = l2norm_fwd(q)
@@ -1097,6 +1100,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             q, v, chunk_size, use_composite_core, use_qk_l2norm_in_kernel
         )
         ctx.g_dtype = g.dtype
+        ctx.state_v_first = state_v_first
         g, o, A, final_state = flash_chunk_gated_delta_rule_fwd(
             q=q,
             k=k,
@@ -1112,6 +1116,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             chunk_indices_list=chunk_indices_list,
             chunk_size=chunk_size,
             use_composite_core=use_composite_core,
+            state_v_first=state_v_first,
         )
 
         ctx.save_for_backward(q, k, v, g, beta, A)
@@ -1139,6 +1144,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
                 cu_seqlens=ctx.cu_seqlens_list,
                 chunk_indices=_chunk_list(ctx.chunk_indices_list, ctx.chunk_size),
                 chunk_size=ctx.chunk_size,
+                state_v_first=ctx.state_v_first,
             )
         else:
             dq, dk, dv, db, dg, dh0 = flash_chunk_gated_delta_rule_bwd(
@@ -1177,6 +1183,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
 
 
@@ -1198,6 +1205,7 @@ def flash_gated_delta_rule(
     chunk_size: int = 64,
     head_first: bool = False,
     use_composite_core: bool = True,
+    state_v_first: bool = False,
 ):
     r"""
     Flash-linear-attention NPU port of xtuner's GDN entry.
@@ -1210,7 +1218,8 @@ def flash_gated_delta_rule(
 
     It returns:
         o: [B, T, H, V]
-        final_state: [N, H, K, V] when output_final_state=True, else None
+        final_state: [N, Hv, K, V], or [N, Hv, V, K] with state_v_first=True.
+        The initial state uses the same state axis order.
     """
     if q.dtype != k.dtype or k.dtype != v.dtype:
         raise ValueError(
@@ -1237,6 +1246,11 @@ def flash_gated_delta_rule(
             "Expected q/k/v in [B, H, T, D] and g/beta in [B, T, H]; "
             f"got q={tuple(q.shape)}, g={tuple(g.shape)}."
         )
+
+    if state_v_first and not _use_fp16_chunk_backward(
+        q, v, chunk_size, use_composite_core, use_qk_l2norm_in_kernel
+    ):
+        raise ValueError("state_v_first requires the basic FP16 C64 Ascend 910B/910C path.")
 
     if head_first:
         warnings.warn(
@@ -1289,6 +1303,7 @@ def flash_gated_delta_rule(
         use_qk_l2norm_in_kernel,
         chunk_size,
         use_composite_core,
+        state_v_first,
     )
     return o, final_state
 
