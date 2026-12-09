@@ -13,6 +13,8 @@ def main():
     parser.add_argument("--tiling", type=Path, required=True)
     parser.add_argument("--forward-data", type=Path, required=True)
     parser.add_argument("--device", type=int, required=True)
+    parser.add_argument("--finalize-stage", choices=("gdn_bwd_finalize_arch22", "gdn_bwd_finalize_arch35"),
+                        default="gdn_bwd_finalize_arch35")
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     import torch
@@ -49,7 +51,7 @@ def main():
         ("gdn_bwd_intra", [q,k,v,g,beta,a,d_o,None,None,w,u,dv_local]),
         ("fwd_h", [k,w,u,g,None,None,None,None,h,v_new,None]),
         ("bwd_dhu", [q,k,w,d_o,dv_local,g,None,None,None,None,None,dh,None,dv2]),
-        ("gdn_bwd_finalize_arch35", [q,k,v,v_new,d_o,dv2,g,beta,h,dh,a,
+        (args.finalize_stage, [q,k,v,v_new,d_o,dv2,g,beta,h,dh,a,
                                     None,None,None,None,None,dq,dk,dv,dbeta,dg]),
     ]
     metadata = json.loads((args.tiling / "metadata.json").read_text())
@@ -76,7 +78,8 @@ def main():
         keepalive.append((library, tiling))
     torch.npu.synchronize()
     actual = [dq.cpu(), dk.cpu(), dv.cpu(), dbeta.cpu().transpose(1, 2), dg.cpu().transpose(1, 2)]
-    report = {"kind": "development_diagnostic", "workspace_bytes": workspace.numel(),
+    report = {"kind": "development_diagnostic", "finalize_stage": args.finalize_stage,
+              "workspace_bytes": workspace.numel(),
               "outputs": {}}
     for name, result, expected in zip(("dq","dk","dv","dbeta","dg"), actual, golden):
         result, expected = result.double(), expected.detach().double()

@@ -38,6 +38,8 @@ ENTRIES = {
         tiling_header="kda/chunk_kda_fwd/op_host/chunk_kda_fwd_tiling.h"),
     "kda_bwd": Entry(
         "kda/chunk_kda_bwd/op_kernel/chunk_kda_bwd.cpp", (1, 2, 3, 4)),
+    "kda_gate_bwd_post": Entry(
+        "kda/chunk_kda_bwd/op_kernel/kda_gate_bwd_post.cpp", (1, 3)),
     "gdn_fwd_arch35": Entry(
         "gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd/op_kernel/internal/arch35/"
         "chunk_gated_delta_rule_fwd_arch35.cpp", (1,), soc="ascend950"),
@@ -190,7 +192,7 @@ def generate(name: str, beta: str = "fp32", *, key: int | None = None,
         raise ValueError("beta and raw_g must be bf16 or fp32")
     if beta != "fp32" and name not in ("kda_fwd", "kda_bwd"):
         raise ValueError("--beta is a KDA specialization; GDN dtype is fixed or selected by --param")
-    if raw_g != "fp32" and name != "kda_bwd":
+    if raw_g != "fp32" and name not in ("kda_bwd", "kda_gate_bwd_post"):
         raise ValueError("--raw-g is a KDA backward specialization")
     entry = ENTRIES[name]
     key = select_key(name, key)

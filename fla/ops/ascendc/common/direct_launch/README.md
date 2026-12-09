@@ -18,7 +18,8 @@ enqueue 状态，调用方还须检查运行时错误及流/事件完成状态�
 | `--stage` | 参数数量 | key / template | 目标架构 |
 | --- | ---: | --- | --- |
 | `kda_fwd` | 23 | key=2 | DAV_2201 / DAV_3510 |
-| `kda_bwd` | 25 | 显式选择 key=1/2/3/4 | 同上；A2 仅编译过，生产 A2 路由另有组合阶段 |
+| `kda_bwd` | 25 | 显式选择 key=1/2/3/4 | 同上；需按生产 L0 选择 gate-post 链 |
+| `kda_gate_bwd_post` | 9 | 显式选择 key=1/3 | DAV_2201 / DAV_3510 |
 | `gdn_fwd_arch35` | 20 | key=1 | DAV_3510 |
 | `gdn_fwd_arch22` | 20 | 显式选择 key=1/3/100/101/102/103 | DAV_2201 |
 | `gdn_bwd_intra` | 12 | STRATEGY/G/MAIN/GATE/BETA | DAV_2201 / DAV_3510 |
@@ -29,7 +30,7 @@ enqueue 状态，调用方还须检查运行时错误及流/事件完成状态�
 
 QKV 固定 BF16、K=V=128。KDA forward 的 `g` 固定 FP32，KDA backward 的 `gk`
 也为 FP32；公开入口需要的 BF16 gate 转换不在该 stage 中完成。
-KDA 的 `--beta` 选择 BF16/FP32；KDA backward 的 `--raw-g` 选择 BF16/FP32。
+KDA 的 `--beta` 选择 BF16/FP32；KDA backward 及 gate-post 的 `--raw-g` 选择 BF16/FP32。
 本 catalog 的 GDN forward numeric-key 实例读取 FP32
 `beta/raw_g`，其中 beta 为 `[B,HV,T]`；raw_g 在 arch35 key=1 和 arch22 key=1
 为 `[B,HV,T]`，在 arch22 key=3/100/101/102/103 为 `[B,T,HV]`。
@@ -38,7 +39,7 @@ GDN backward 的 dtype 由对应 template 参数决定；对 GDN 指定非默认
 会报错，不能用一个被忽略的选项表达 dtype。
 完整参数顺序和编译参数合法值在 [`generate.py`](generate.py) 的显式 catalog；
 [`tests/test_cann_direct_launcher.py`](../../../../../tests/test_cann_direct_launcher.py)
-独立核对九项原入口的参数顺序。可选设备指针必须与匹配 tiling 的标志一致。
+独立核对十项原入口的参数顺序。可选设备指针必须与匹配 tiling 的标志一致。
 
 `arguments` 的完整位置契约如下；`workspace` 和 `tiling` 单独放在 envelope 中：
 
@@ -49,6 +50,8 @@ kda_fwd:
 kda_bwd:
   q,k,v,beta,gk,Aqk,Akk,w,qg,kg,v_new,h,d_o,raw_g,a_log,dt_bias,
   cu_seqlens,chunk_indices,dq,dk,dv,db,dg,dA,dbias
+kda_gate_bwd_post:
+  dg_act,raw_g,a_log,dt_bias,cu_seqlens,chunk_indices,dg,dA,dbias
 gdn_fwd_arch22 / gdn_fwd_arch35:
   q,k,v,beta,a_storage,raw_g,gk,initial_state,cu_seqlens,chunk_indices,
   o,final_state,g_cumsum_bth,A,q_hat,k_hat,q_rstd,k_rstd,h,beta_eff
@@ -68,6 +71,11 @@ fused stage 的 `dq/dk/db/dg/dA/dbias` 地址存放 FP32，`dv` 为 BF16；A5 �
 dtype/layout 整理由其 L2 组合链完成，不能直接把 BF16 输出地址传给该 fused stage。
 KDA forward 的 `qg_scaled/u_seed` 和 GDN forward 的 `a_storage` 属于内部计算存储，
 是否可为空及容量必须按原 tiling 对应分支确定；该原型不会自动生成这些缓冲。
+
+KDA backward 在 A2 的 gate 链需复用生产 L0 的两段调度：fused tiling 设置
+`use_gate_in_kernel=false,defer_gate_post=true`，随后以相同 stream 提交
+`kda_gate_bwd_post`，`input_scanned=false`，dg 原地读写。只启动 fused stage
+不能保证 raw-g、A_log、dt_bias 的梯度完整。post stage 使用原 production plain tiling。
 
 这仍是内部启动边界：需要可信且匹配的原 Host tiling，不包含完整 L2 校验、缓冲区
 容量检查、完整算子 SDK 或有界 workspace planner。完整提案先读

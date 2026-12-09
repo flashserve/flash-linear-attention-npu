@@ -13,12 +13,15 @@
 | 检查 | 实际结果 | 边界 |
 | --- | --- | --- |
 | 四函数签名与固定基线 AST 比较 | 4/4 一致 | 公开函数未改动 |
-| `python tests/test_cann_direct_launcher.py` | 10/10 通过 | 解析、key/参数拒绝、九项 device 参数顺序 |
+| `python tests/test_cann_direct_launcher.py` | 10/10 通过 | 解析、key/参数拒绝、十项 device 参数顺序 |
 | 新增/修改 Python 文件语法检查 | 通过 | 不替代设备运行 |
 | C11/C++17 header 编译 | 通过 | stage envelope 56 字节；不是完整 SDK 实现 |
 | CANN serializer 全字段对照 | KDA fwd 328 字节、FwdH 400 字节通过 | FwdH 包括 32 项数组；其他 stage 直接复用原 plain struct |
 | A5 新增六个 stage 编译 | 6/6 成功 | CANN 9.2.1、DAV_3510；仅下述选择的 key/template |
 | A2 七个 stage 交叉编译 | 7/7 成功 | 在 A5 Host 上以 DAV_2201 编译；没有 A2 设备执行结论 |
+| A2 实机基础运算（2026-12-09） | 成功 | Ascend910B3 / aarch64 / CANN 9.2.1；验证 Tensor 运算、设备同步与 Host 回读；四算子诊断另列于第 3 节 |
+| A2 原生四算子 wheel 构建 | 修正依赖后重建中 | 首轮 Catlass revision 不匹配而失败；未把进行中的构建计为通过 |
+| A2 原生独立 stage 编译 | 11/11 编译实例成功 | 8 个 A2 相关 stage，包含 gate-post、生产 A2 模板及修复后 Finalize；不覆盖全部模板 |
 | A5 原基线四大算子及依赖的 wheel | 构建成功、隔离安装和四公开导入成功 | CANN 9.2.1；不包含 direct SDK，GDN O 仍为修复前源码 |
 | A5 GDN O 修复后的四大算子及依赖 wheel | 构建成功，隔离安装成功 | CANN 9.2.1；公开路由仍为 ACLNN |
 
@@ -42,7 +45,8 @@ standalone 仍有现有 Catlass duplicate inline、GM_ADDR Host cast 等 warning
 GDN O 修复后 wheel SHA-256：
 `0f04901c51e87bf84521f671516c787e727dd691eee5d3d59adb975ebf370b5a`。
 20 份设备构建/诊断相关源文件，以及修复 wheel 使用的两个 O epilogue 头文件，
-与当前本地源码按 LF 归一化后 SHA-256 逐项一致。
+与 A5 已验证提交 `393fa361531dd21ec30dec8c55ed96bc949d7f2e` 的源码按 LF 归一化后 SHA-256 逐项一致。
+本轮新增 arch22 专用修复与 gate-post 诊断在 A2 验证，不把此前 A5 结果冒充为本轮全部源码的验证。
 
 ## 2. A5 最小 direct 设备诊断
 
@@ -96,8 +100,9 @@ O epilogue 错误截断了合法正 gate 差值。修复仅对因果区域外先
 | A | 4096 | 0 | 0.00390625 | 3.5467021e-06 | 0.0006963677 |
 
 这组设备诊断只覆盖 A5 私有融合 O 的 C64 路径。后续公开矩阵已包含 C128 和尾块，
-结果单独记录在第 3 节。generic epilogue 对应 A2 的实际运行仍需补齐，
-不能从这个小 case 推断完整公开回归已通过。
+结果单独记录在第 4 节。2026-12-09 检查发现 arch22 使用单独的私有 epilogue 副本，
+此前 generic 文件的修改没有覆盖该副本。本轮补齐两处分支并完成 A2 原生编译和设备诊断；
+同一保存输入的前后对比见第 3 节，不能据此推断完整公开回归已通过。
 
 ### GDN backward 四段链
 
@@ -126,7 +131,100 @@ scratch 复用最大容量 **51,052,544 bytes**，不把四个互不并发阶段
 四组诊断尚未覆盖完整 GVA 1…16、packed、初态、dtype/norm/sigmoid 组合、并发或 capture。
 完整复现命令见 [开发诊断 README](../../../tests/cann_direct_launch/README.md)。
 
-## 3. 公开入口原 ATK 基线
+## 3. A2 原生构建与四条开发诊断（2026-12-09）
+
+Ascend910B3 / DAV_2201，aarch64 Host，CANN 9.2.1，PyTorch 2.7.1 / torch_npu 2.7.1.post5。
+原生构建使用锁定的 Catlass `3a6b66970ea1469fb566eb5f50afa9a469606e92`，没有绕过 revision 检查。
+先前 x86_64 Host 的交叉编译结果没有作为本轮加载产物。
+
+原生独立编译包括七项初始 stage、gate-post、匹配 A2 生产 tiler 的 FwdH/Finalize 模板，
+以及本轮数值修复后的 Finalize，共 **11/11 编译实例成功、8 个不同 stage**。
+实际模板是 FwdH `USE_EXP2=0,DENSE_T16=1` 和 Finalize arch22
+`USE_EXP2=0,ENABLE_MHA_OWNER=1`；不能把 A5 的默认模板强用于 A2。
+
+四条诊断沿用第 2 节的开发输入、种子和独立 FP64 标杆，B=HK=HV=1、T=C=64、K=V=128。
+所有已请求输出完整比较并保存数组；只对非有限值/未写入输出设失败条件，没有精度 PASS 阈值。
+这不是公开 Python direct ATK，也不覆盖 GVA、模型 shape 或显存验收。
+
+### A2 KDA forward
+
+原生产 tiler：blockDim=20、key=2、wire=328、workspace=29,262,848 bytes。
+
+| 输出 | 元素数 | 非有限值 | 最大绝对误差 | 平均绝对误差 | relative L2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| o | 8192 | 0 | 1.31385506e-05 | 1.76712198e-06 | 0.00372677656 |
+| aqk | 4096 | 0 | 4.71390662e-05 | 4.34233882e-06 | 0.00283105406 |
+| akk | 4096 | 0 | 0.000201808807 | 1.64188426e-05 | 0.000239863581 |
+
+### A2 KDA backward：补齐生产 gate-post 链
+
+首轮只启动 fused stage 时，dA/dbias 仍为预填 NaN，dg relative L2 为 125.6；该轮没有通过。
+生产 A2 L0 会将 gate 导数后处理推迟到 `KdaGateBwdPost`。诊断 fixture 现从原 tiling registry
+同时取得两个 stage 的 tiling，将 fused 设为 `use_gate_in_kernel=false,defer_gate_post=true`，
+再以 `input_scanned=false` 在同一 current stream 启动 post。dg 原位后处理，tiling、库和
+缓冲均保留至最终同步；没有用 CPU 计算填补设备输出。
+
+fused：blockDim=20、key=1、wire=276、workspace=54,722,560 bytes；
+post：blockDim=1、key=1、wire=40、workspace=16,777,216 bytes。
+生成器增加生产 post 入口（9 个地址参数、key=1/3、FP32/BF16 raw_g）；本次设备只验证 key=1/FP32。
+七项输出均有限，**dA relative L2 为 0.02490945**，不能只报告其他六项较小误差。
+
+| 输出 | 元素数 | 非有限值 | 最大绝对误差 | 平均绝对误差 | relative L2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| dq | 8192 | 0 | 6.62401231e-06 | 1.10141325e-06 | 0.00237476878 |
+| dk | 8192 | 0 | 8.11366072e-06 | 1.08685273e-06 | 0.00239602132 |
+| dv | 8192 | 0 | 1.54368994e-05 | 1.24708684e-06 | 0.00289174487 |
+| db | 64 | 0 | 2.11288708e-05 | 6.18132038e-06 | 0.00269558478 |
+| dg | 8192 | 0 | 1.66305728e-08 | 2.64364509e-09 | 0.00246848073 |
+| dA | 1 | 0 | 4.92847767e-07 | 4.92847767e-07 | 0.024909451 |
+| dbias | 128 | 0 | 3.00672934e-07 | 9.60357427e-08 | 0.00246073315 |
+
+### A2 GDN forward：修复独立 arch22 O epilogue
+
+原生产 tiler：blockDim=20、key=1、wire=1040、workspace=77,044,736 bytes。
+arch22 有独立私有 epilogue，本轮修复其两处 `Mins(0)`，只在 Exp 前清理非因果列，
+保留合法正 gate 差值，并保留现有事件和 MTE3 drain 协议。
+修复前后使用相同 CPU 种子构造并保存输入；O relative L2 为 **0.91418788 → 0.00373343**。
+
+| 输出 | 元素数 | 非有限值 | 最大绝对误差 | 平均绝对误差 | relative L2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| o | 8192 | 0 | 1.52587891e-05 | 2.25804436e-07 | 0.00373343069 |
+| g_cumsum | 64 | 0 | 9.53674316e-07 | 1.35973096e-07 | 6.52481973e-08 |
+| A | 4096 | 0 | 0.00390625 | 3.54670209e-06 | 0.000696367698 |
+
+### A2 GDN backward：修复 Finalize 的合法正 gate 差值
+
+首轮 FwdH key 与生产 tiler 不匹配，launcher 返回 2，未形成完整链；按生产模板重编后，
+输出虽然有限，但 dq/dk/dg relative L2 分别为 0.88453/0.88536/0.82545，不能算精度通过。
+进一步定位到 arch22 Finalize 的 dq 和 WY 分支仍将合法 `g_i-g_j` 截到零。
+dq 在 Exp 前按行仅清理未来列，Exp 后继续使用原来含 scale 的三角 mask；WY 使用与
+原结果相同的 upper-triangle Select 在 Exp 前清理无效项。没有提前乘入 scale 或改变公式。
+
+四段在同一流运行并复用最大 workspace **64,749,568 bytes**：
+
+| stage | blockDim | CANN key | tiling 字节 | workspace 字节 |
+| --- | ---: | ---: | ---: | ---: |
+| Intra | 1 | 98 | 144 | 16,973,824 |
+| FwdH | 20 | 18462 | 400 | 64,749,568 |
+| Dhu | 1 | 7690 | 320 | 18,087,936 |
+| Finalize arch22 | 1 | 531978 | 144 | 17,483,264 |
+
+修复后五项梯度完整比较如下；其中 dq/dk/dg relative L2 降为 0.00306/0.00343/0.00497。
+修复前后 dO、forward 保存值和 FP64 标杆相同，原始失败与新结果均保留。
+
+| 输出 | 元素数 | 非有限值 | 最大绝对误差 | 平均绝对误差 | relative L2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| dq | 8192 | 0 | 0.000110134302 | 5.57931283e-06 | 0.00305868045 |
+| dk | 8192 | 0 | 0.000147899831 | 5.82502639e-06 | 0.00342709866 |
+| dv | 8192 | 0 | 0.000432148415 | 5.96886309e-06 | 0.00460577038 |
+| dbeta | 64 | 0 | 6.35904876e-05 | 5.08827217e-06 | 0.00574988703 |
+| dg | 64 | 0 | 5.48496815e-05 | 7.5999508e-06 | 0.00497127882 |
+
+以上 workspace 是这组小 case 的容量，不是峰值显存实测。
+正常四算子 wheel 和更新后的 Finalize overlay 正在原生构建；公开入口原 ATK 已排队，
+尚未生成结果的阶段不计为成功。A5 的正式基线结果在下一节单列，不算作 A2 结果。
+
+## 4. 公开入口原 ATK 基线（A5）
 
 运行正常 wheel 的 `fla_npu.ops.ascendc`，执行后端仍为默认 ACLNN。
 KDA forward 使用 ATK 26.9.8 和原始 92 条用例，从公开入口执行完整精度阶段，
@@ -197,11 +295,11 @@ KDA backward 原 ATK 工程仍标注为 Phase A 形状占位，CPU 返回全零�
 因此记录为 **1 条尝试、0 条有效数值比较、1 条入口错误**，不记为通过。
 独立 CPU recurrent/autograd 的开发比较见第 2 节，但尚未替代或校准正式 ATK 工程。
 
-## 4. 四层检视
+## 5. 四层检视
 
 按仓内 operator-review skill 检查功能、工程、DFX 和文档；完整 SDK 不在已实现范围内。
 
-- 功能：生成器逐项核对九个原 device 入口的参数顺序；scalar/array wire 均与真实 CANN
+- 功能：生成器逐项核对十个原 device 入口的参数顺序；scalar/array wire 均与真实 CANN
   serializer 全字段核对。GDN O 因果区保持完整 gate 差值，非因果区在 Exp 前后清零。
   只覆盖已列出的最小设备诊断，不能推断全部 key、tail、GVA 或产品已通过。
 - 工程：复用原 helper 与函数体，不维护算法副本；CANN-only 动态库不含 ATen、torch_npu
@@ -214,7 +312,7 @@ Issue corpus 检查为 188 个 completed issue / 21 条规则，覆盖检查通�
 目录运行静态脚本得到 **45 errors / 0 warnings**；逐项与 `upstream/main` 核对，45 项均为
 基线中已存在的通用日志/目录资产问题，本次扫描范围没有新增项。整体静态门禁仍不记通过。
 
-## 5. 环境与历史失败
+## 6. 环境与历史失败
 
 - 当前 A5 验证：Ascend950PR_957c / DAV_3510，Docker 镜像内实际 CANN **9.2.1**，
   PyTorch **2.12.0+cpu**、torch_npu **2.12.0**。隔离构建和安装，不修改共享环境。
@@ -223,13 +321,22 @@ Issue corpus 检查为 188 个 completed issue / 21 条规则，覆盖检查通�
   `14368 > 6144`。该构建失败不外推到 9.2.1；后者原基线 wheel 已成功。
 - 早期 KDA standalone 的 507015 和未写入输出分别定位到 workspace/key 问题，
   key 在 CANN 头前固定后，干净构建的设备诊断完成。原失败未计入通过数。
-- A2 新节点：直接连接和经 A5 连接均完成密钥认证，但打开命令 session 超时；
+- 2026-12-08 的 A2 节点尝试：直接连接和经 A5 连接均完成密钥认证，但打开命令 session 超时；
   按用户要求再次执行 hostname，20 秒内没有输出，PTY 重试仍报服务器无响应；
   另一次延长 session 等待的密钥重试约 179 秒后仍报服务器无响应，hostname 未执行成功。
-  旧 A2 地址也在 22 秒总超时内没有完成命令。未执行任何 A2 设备用例。
+  旧 A2 地址也在 22 秒总超时内没有完成命令。该轮未执行任何 A2 设备用例。
+- 2026-12-09 新增十节点检查：六台通过密码认证并能执行 hostname，两台认证后 session 超时，
+  两台密码被拒绝。选定的 Ascend910B3 卡健康、无错误码；隔离容器只映射这一张卡。
+  CANN 9.2.1、PyTorch 2.7.1、torch_npu 2.7.1.post5 环境成功执行 arange/add、
+  CPU 回读和 stream 同步，输出为 `[0,2,4,6,8,10,12,14]`。
+  本机构建发现镜像 Catlass revision 为 `41bf90da655bba3c66d0acd7e00abe33960ecfd6`，
+  与仓库锁定的 `3a6b66970ea1469fb566eb5f50afa9a469606e92` 不匹配；原生 wheel 构建因此失败。
+  传输期间曾因机房网络中断而停止；用户确认网络恢复后，头文件传输及原生重建已恢复。
+  七项初始 stage、后续生产模板/post 和修复后 Finalize 的独立编译均成功；四条设备诊断见第 3 节。
+  正常 wheel 与公开回归的实际状态单列，不将独立编译等同于全部产品验收。
 - 其他用户任务占用设备，未进行可据以判断“不劣化”的性能测试，未重置设备或中断他人任务。
 
-## 6. 仍需完成的验收条件
+## 7. 仍需完成的验收条件
 
 1. 实现完整 C SDK、共享 Host 校验/tiling、常量准备和异步/图捕获所有权。
 2. 接入 Stable 和公开 Python direct 路由；显式 direct 不得静默回退 ACLNN。

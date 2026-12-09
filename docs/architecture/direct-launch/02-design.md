@@ -1,6 +1,6 @@
 # KDA / GDN 大融合直调：修改方案与详细设计
 
-> 实施状态：完整 SDK 为设计提案。现有代码可构建四算子所需的独立 stage launcher，并已在 A5 做最小设备诊断；`launch_backend`、完整 C SDK、Stable direct bridge、有界 workspace 和完整 GVA 尚未实现。不能据此认定 #675—#678 已解决或已通过验收。
+> 实施状态：完整 SDK 为设计提案。现有代码可构建四算子所需的独立 stage launcher，并已在 A2/A5 做最小设备诊断；`launch_backend`、完整 C SDK、Stable direct bridge、有界 workspace 和完整 GVA 尚未实现。不能据此认定 #675—#678 已解决或已通过验收。
 
 接口先读 [01-interface.md](01-interface.md)，底层声明见 [api-proposal.h](api-proposal.h)。本文件只展开实现和验收，不重新定义公开参数。方案设计规则版本参考仓库 V2；现有数学子 kernel 的片上布局与事件协议优先复用，新增路径单独说明。
 

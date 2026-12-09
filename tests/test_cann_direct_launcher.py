@@ -86,6 +86,8 @@ extern "C" __global__ __aicore__ void real(
             "kda_bwd": (
                 "q k v beta gk Aqk Akk w qg kg v_new h d_o raw_g a_log dt_bias "
                 "cu_seqlens chunk_indices dq dk dv db dg dA dbias workspace tiling"),
+            "kda_gate_bwd_post": (
+                "dg_act raw_g a_log dt_bias cu_seqlens chunk_indices dg dA dbias workspace tiling"),
             "gdn_fwd_arch35": (
                 "q k v beta a_storage raw_g gk initial_state cu_seqlens chunk_indices "
                 "o final_state g_cumsum_bth A q_hat k_hat q_rstd k_rstd h beta_eff "

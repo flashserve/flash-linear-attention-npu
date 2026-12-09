@@ -895,7 +895,14 @@ __aicore__ inline void PrepareWyReprBwdVectorProcess<kType, gType, V_DIM, CHUNK_
                 PREPARE_WY_REPR_BWD_FP32_PER_REPEAT, curRow_, {1, 1, 0, repeatStride_, repeatStride_, 1});
         }
         PipeBarrier<PIPE_V>();
-        Mins(calcFp32BTensor_, calcFp32BTensor_, 0.0f, curRow_ * CHUNK_SIZE);
+        // Preserve positive causal differences; use the same invalid-region
+        // mask as the result below to suppress unused exponents before Exp.
+        AscendC::BinaryRepeatParams exponentMaskParams = {1, 0, 1, 8, 0, 8};
+        Select(calcFp32BTensor_,
+               upperTriMaskTensor_[rowOffset_ * CHUNK_SIZE / PREPARE_WY_REPR_BWD_MASK_BITS_PER_BYTE],
+               zeroFp32Tensor_, calcFp32BTensor_, AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE,
+               PREPARE_WY_REPR_BWD_FP32_PER_REPEAT,
+               curRow_ * CHUNK_SIZE / PREPARE_WY_REPR_BWD_FP32_PER_REPEAT, exponentMaskParams);
         PipeBarrier<PIPE_V>();
         Exp(calcFp32BTensor_, calcFp32BTensor_, curRow_ * CHUNK_SIZE);
         PipeBarrier<PIPE_V>();

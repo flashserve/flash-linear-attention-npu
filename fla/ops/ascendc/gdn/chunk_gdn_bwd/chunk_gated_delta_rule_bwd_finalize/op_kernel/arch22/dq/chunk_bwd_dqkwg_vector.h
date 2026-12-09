@@ -388,6 +388,21 @@ ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::CopyGateWithPad(const Loca
 // mul1 一个 row-half 的计算: 输出 fp32 因果掩码 exp 到 outFp32 (该 half 的 [real_BT, BT], 行优先)。
 // 内核与 ProcessAVector Part2 完全一致 (同 buffer: inQue3 g / calcBuf1 brcb / calcBuf2,3 g±)。
 // 调用方需先 InitBuffer 这些 buffer 并构建 tensorMaskA。outFp32 必须指向该 half 的行起点。
+__aicore__ inline void A2FinalizeMaskFutureExponents(
+    const LocalTensor<float> &values, uint32_t columns, uint32_t rowStart, uint32_t rows)
+{
+    // Keep legal positive g_i-g_j. Neutralize only future columns before Exp;
+    // the existing scale-bearing triangular mask is applied afterwards.
+    for (uint32_t row = 0; row < rows; ++row) {
+        const uint32_t firstFuture = rowStart + row + 1;
+        for (uint32_t column = firstFuture / 64 * 64; column < columns; column += 64) {
+            const uint32_t bit = firstFuture > column ? firstFuture - column : 0;
+            uint64_t mask[2] = {~0ULL << bit, 0};
+            Duplicate(values[row * columns + column], 0.0f, mask, 1, 1, 8);
+        }
+    }
+}
+
 template <typename DataType, typename GType, bool IS_BSND>
 __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::ComputeMul1HalfFp32(
     const LocalTensor<float> &outFp32, const LocalTensor<float> &tensorMaskA,
@@ -414,7 +429,7 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Com
     if (BT == 64) {
         AscendC::Add(outFp32, tensorGFp32Right, tensorGTmpFp32, CAL_NUM_FLOAT, real_BT, {1, 1, 0, 8, 0, 1});
         PipeBarrier<PIPE_V>();
-        Mins(outFp32, outFp32, static_cast<float>(0.0), real_BT * BT);
+        A2FinalizeMaskFutureExponents(outFp32, BT, BT_sub_start, real_BT);
         PipeBarrier<PIPE_V>();
         Exp(outFp32, outFp32, real_BT * BT);
         PipeBarrier<PIPE_V>();
@@ -430,7 +445,7 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Com
         AscendC::Add(outFp32[CAL_NUM_FLOAT], outFp32[CAL_NUM_FLOAT], tensorGTmpFp32, CAL_NUM_FLOAT, real_BT,
                      {1, 1, 0, 16, 16, 1});
         PipeBarrier<PIPE_V>();
-        Mins(outFp32, outFp32, static_cast<float>(0.0), real_BT * BT);
+        A2FinalizeMaskFutureExponents(outFp32, BT, BT_sub_start, real_BT);
         PipeBarrier<PIPE_V>();
         Exp(outFp32, outFp32, real_BT * BT);
         PipeBarrier<PIPE_V>();

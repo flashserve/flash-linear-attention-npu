@@ -11,6 +11,7 @@ from smoke import Stage
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path, required=True)
+    parser.add_argument("--gate-post-library", type=Path)
     parser.add_argument("--tiling", type=Path, required=True)
     parser.add_argument("--device", type=int, required=True)
     parser.add_argument("--report", type=Path, required=True)
@@ -46,6 +47,8 @@ def main():
                    ("dbias","dt_bias",torch.float32))}
     values = [tensors[name] for name in names] + [None, None] + list(outputs.values())
     metadata = json.loads((args.tiling / "metadata.json").read_text())
+    if metadata.get("gate_post", False) != bool(args.gate_post_library):
+        raise ValueError("Gate-post library and production tiling must select the same chain")
     payload = (args.tiling / "tiling.bin").read_bytes()
     if len(payload) != metadata["tiling_bytes"]:
         raise ValueError("Mismatched tiling bytes")
@@ -63,6 +66,26 @@ def main():
     result = library.FlaDirectLaunchStage(ctypes.byref(stage))
     if result:
         raise RuntimeError(f"Launcher status {result}")
+    if args.gate_post_library:
+        post_metadata = json.loads((args.tiling / "gate-post.json").read_text())
+        post_payload = (args.tiling / "gate-post.bin").read_bytes()
+        if len(post_payload) != post_metadata["tiling_bytes"]:
+            raise ValueError("Mismatched gate-post tiling bytes")
+        post_tiling = torch.tensor(list(post_payload), dtype=torch.uint8).npu()
+        post_workspace = torch.empty(post_metadata["workspace_bytes"], dtype=torch.uint8, device="npu")
+        post_values = [outputs["dg"], tensors["raw_g"], tensors["A_log"], tensors["dt_bias"],
+                       None, None, outputs["dg"], outputs["dA"], outputs["dbias"]]
+        post_addresses = (ctypes.c_void_p * len(post_values))(*[
+            value.data_ptr() if value is not None else 0 for value in post_values])
+        post_library = ctypes.CDLL(str(args.gate_post_library.resolve()))
+        post_library.FlaDirectLaunchStage.argtypes = [ctypes.POINTER(Stage)]
+        post_library.FlaDirectLaunchStage.restype = ctypes.c_int
+        post_stage = Stage(ctypes.sizeof(Stage), post_metadata["block_dim"], post_metadata["tiling_key"],
+                           len(post_values), 0, post_addresses, post_workspace.data_ptr(),
+                           post_tiling.data_ptr(), torch.npu.current_stream().npu_stream)
+        result = post_library.FlaDirectLaunchStage(ctypes.byref(post_stage))
+        if result:
+            raise RuntimeError(f"Gate-post launcher status {result}")
     torch.npu.synchronize()
     actual = {name: value.cpu() for name, value in outputs.items()}
     report = {"kind": "development_diagnostic", "metadata": metadata, "outputs": {}}

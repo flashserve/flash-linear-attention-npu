@@ -6,7 +6,8 @@
 
 int main(int argc, char** argv)
 {
-    if (argc != 4) return 1;
+    if (argc != 4 && (argc != 5 || std::string(argv[4]) != "--gate-post")) return 1;
+    const bool gatePost = argc == 5;
     context_ascendc::OpTilingRegistry registry;
     if (!registry.LoadTilingLibrary(argv[1])) return 2;
     const auto tiler = registry.GetTilingFunc("ChunkKdaBwd");
@@ -39,9 +40,9 @@ int main(int argc, char** argv)
     }
     builder.AddAttr("scale", float(0.08838834764831843))
         .AddAttr("chunk_size", int64_t(64)).AddAttr("safe_gate", true)
-        .AddAttr("use_gate_in_kernel", true).AddAttr("lower_bound", -0.1f)
+        .AddAttr("use_gate_in_kernel", !gatePost).AddAttr("lower_bound", -0.1f)
         .AddAttr("disable_recompute", true).AddAttr("use_exp2", true)
-        .AddAttr("state_v_first", false).AddAttr("defer_gate_post", false)
+        .AddAttr("state_v_first", false).AddAttr("defer_gate_post", gatePost)
         .AddPlatformInfo(argv[2]);
     auto data = gert::TilingData::CreateCap(16384);
     auto workspace = gert::ContinuousVector::Create<size_t>(16);
@@ -59,6 +60,50 @@ int main(int argc, char** argv)
     metadata << "{\"block_dim\":" << context->GetBlockDim()
         << ",\"tiling_key\":" << context->GetTilingKey()
         << ",\"tiling_bytes\":" << raw->GetDataSize()
-        << ",\"workspace_bytes\":" << context->GetWorkspaceSizes(1)[0] << "}\n";
-    return binary && metadata ? 0 : 7;
+        << ",\"workspace_bytes\":" << context->GetWorkspaceSizes(1)[0]
+        << ",\"gate_post\":" << (gatePost ? "true" : "false") << "}\n";
+    if (!binary || !metadata) return 7;
+    if (!gatePost) return 0;
+
+    // Mirror the production L0 gate-post stage, using its registered tiler.
+    const auto postTiler = registry.GetTilingFunc("KdaGateBwdPost");
+    if (!postTiler) return 8;
+    context_ascendc::ContextBuilder post;
+    post.SetOpNameType("kda_backward_gate_post_smoke", "KdaGateBwdPost")
+        .NodeIoNum(4, 3).IrInstanceNum({1,1,1,1,0,0});
+    for (int i = 0; i < 4; ++i) {
+        const auto shape = i < 2 ? token : i == 2 ? gert::Shape{1} : gert::Shape{1,128};
+        gert::StorageShape storage;
+        storage.MutableOriginShape() = shape;
+        storage.MutableStorageShape() = shape;
+        post.AddInputTd(i, ge::DT_FLOAT, ge::FORMAT_ND, ge::FORMAT_ND, storage);
+    }
+    for (int i = 0; i < 3; ++i) {
+        const auto shape = i == 0 ? token : i == 1 ? gert::Shape{1} : gert::Shape{1,128};
+        gert::StorageShape storage;
+        storage.MutableOriginShape() = shape;
+        storage.MutableStorageShape() = shape;
+        post.AddOutputTd(i, ge::DT_FLOAT, ge::FORMAT_ND, ge::FORMAT_ND, storage);
+    }
+    post.AddAttr("chunk_size", int64_t(64)).AddAttr("safe_gate", true)
+        .AddAttr("lower_bound", -0.1f).AddAttr("input_scanned", false)
+        .AddPlatformInfo(argv[2]);
+    auto postData = gert::TilingData::CreateCap(16384);
+    auto postWorkspace = gert::ContinuousVector::Create<size_t>(16);
+    if (!postData || !postWorkspace) return 9;
+    post.TilingData(postData.get()).Workspace(
+        reinterpret_cast<gert::ContinuousVector*>(postWorkspace.get()));
+    auto postHolder = post.BuildTilingContext();
+    if (!postHolder) return 10;
+    auto* postContext = postHolder->GetContext<gert::TilingContext>();
+    if (postTiler(postContext) != ge::GRAPH_SUCCESS) return 11;
+    auto* postRaw = postContext->GetRawTilingData();
+    std::ofstream postBinary(std::string(argv[3]) + "/gate-post.bin", std::ios::binary);
+    postBinary.write(static_cast<const char*>(postRaw->GetData()), postRaw->GetDataSize());
+    std::ofstream postMetadata(std::string(argv[3]) + "/gate-post.json");
+    postMetadata << "{\"block_dim\":" << postContext->GetBlockDim()
+        << ",\"tiling_key\":" << postContext->GetTilingKey()
+        << ",\"tiling_bytes\":" << postRaw->GetDataSize()
+        << ",\"workspace_bytes\":" << postContext->GetWorkspaceSizes(1)[0] << "}\n";
+    return postBinary && postMetadata ? 0 : 12;
 }

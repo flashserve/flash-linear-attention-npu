@@ -1,5 +1,9 @@
 // Development fixture only: no public L2 validation and no acceptance claim.
 #include "tiling/context/context_builder.h"
+#include "tiling/platform/platform_ascendc.h"
+#include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd/op_kernel/internal/arch22/stages/fwd_h/op_kernel/chunk_gated_delta_rule_fwd_h_struct.h"
+#include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd/op_kernel/internal/arch22/stages/fwd_o/op_kernel/chunk_fwd_o_struct.h"
+#include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd/op_kernel/internal/arch22/pipeline/wu_ho/chunk_recompute_wu_fwd_ho_struct.h"
 #include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd/op_kernel/internal/operators/chunk_gated_delta_rule_fwd_h/op_kernel/chunk_gated_delta_rule_fwd_h_struct.h"
 #include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd/op_kernel/internal/operators/chunk_fwd_o/op_kernel/chunk_fwd_o_struct.h"
 #include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd/op_kernel/internal/gated_delta_rule_state_update_output/chunk_gated_delta_rule_state_update_output_struct.h"
@@ -63,16 +67,39 @@ int main(int argc, char** argv)
     if (!written || closed != 0) return 7;
     FILE* metadata = std::fopen(argv[4], "w");
     if (!metadata) return 8;
-    const size_t stateOffset = (sizeof(GdnMegaArch35FwdHTilingData) + 7) / 8 * 8 +
-        sizeof(GDN::GdnMegaArch35FwdOTilingData);
-    GDN::ChunkGatedDeltaRuleStateOutputTrailer trailer;
-    std::memcpy(&trailer, static_cast<const char*>(raw->GetData()) + stateOffset, sizeof(trailer));
+    const platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
+    int64_t wOffset, uOffset, hOffset, vNewOffset;
+    uint32_t arch;
+    if (platform.GetCurNpuArch() == NpuArch::DAV_2201) {
+        arch = 2201;
+        const size_t stateOffset = (sizeof(GdnMegaArch22FwdHTilingData) + 7) / 8 * 8 +
+            sizeof(GDN::GdnMegaArch22FwdOTilingData);
+        GDN::ChunkRecomputeWUFwdHOTrailer trailer;
+        if (stateOffset + sizeof(trailer) > raw->GetDataSize()) return 10;
+        std::memcpy(&trailer, static_cast<const char*>(raw->GetData()) + stateOffset, sizeof(trailer));
+        wOffset = trailer.wIntermediateOffset;
+        uOffset = trailer.uIntermediateOffset;
+        hOffset = trailer.hIntermediateOffset;
+        vNewOffset = trailer.vNewIntermediateOffset;
+    } else if (platform.GetCurNpuArch() == NpuArch::DAV_3510) {
+        arch = 3510;
+        const size_t stateOffset = (sizeof(GdnMegaArch35FwdHTilingData) + 7) / 8 * 8 +
+            sizeof(GDN::GdnMegaArch35FwdOTilingData);
+        GDN::ChunkGatedDeltaRuleStateOutputTrailer trailer;
+        if (stateOffset + sizeof(trailer) > raw->GetDataSize()) return 10;
+        std::memcpy(&trailer, static_cast<const char*>(raw->GetData()) + stateOffset, sizeof(trailer));
+        wOffset = trailer.wIntermediateOffset;
+        uOffset = trailer.uIntermediateOffset;
+        hOffset = trailer.hIntermediateOffset;
+        vNewOffset = trailer.vNewIntermediateOffset;
+    } else {
+        return 11;
+    }
     const int result = std::fprintf(metadata,
-        "{\"block_dim\":%u,\"tiling_key\":%" PRIu64 ",\"tiling_bytes\":%zu,\"workspace_bytes\":%zu,"
+        "{\"npu_arch\":%u,\"block_dim\":%u,\"tiling_key\":%" PRIu64 ",\"tiling_bytes\":%zu,\"workspace_bytes\":%zu,"
         "\"w_offset\":%" PRId64 ",\"u_offset\":%" PRId64 ",\"h_offset\":%" PRId64 ",\"v_new_offset\":%" PRId64 "}\n",
-        context->GetBlockDim(), context->GetTilingKey(), raw->GetDataSize(), context->GetWorkspaceSizes(1)[0],
-        trailer.wIntermediateOffset, trailer.uIntermediateOffset, trailer.hIntermediateOffset,
-        trailer.vNewIntermediateOffset);
+        arch, context->GetBlockDim(), context->GetTilingKey(), raw->GetDataSize(), context->GetWorkspaceSizes(1)[0],
+        wOffset, uOffset, hOffset, vNewOffset);
     const int metadataClosed = std::fclose(metadata);
     return result < 0 || metadataClosed != 0 ? 9 : 0;
 }

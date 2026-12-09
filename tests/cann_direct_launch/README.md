@@ -87,6 +87,28 @@ seed=20260810；QKV 为 [-0.05,0.05)，g/beta 为 [-1,1)。forward 复用原 FP6
 所有已请求输出完整比较，保存 `.json` 原始误差及 `.pt` 输入/输出/中间量。
 当前只在非有限值或未写入输出时失败，没有自定义精度 PASS 阈值。
 
+### A2 使用方式
+
+A2 必须在原生 Host 架构上重新构建共享库；x86_64 Host 的 DAV_2201 交叉编译产物
+不能直接在 aarch64 Host 加载。使用 CANN 9.2.1 和仓库锁定的 Catlass commit
+`3a6b66970ea1469fb566eb5f50afa9a469606e92`，并检查健康、空闲的物理卡。
+
+GDN forward 构建改用 `--stage gdn_fwd_arch22 --soc ascend910b --key 1`。
+同一个 `gdn_tiling_smoke.cpp` 根据 Host platform 的 `GetCurNpuArch()` 读取对应的
+H/O/trailer 结构，并在 metadata 中记录 `npu_arch`；不能套用 A5 的结构偏移。
+`SOC_INSTANCE` 使用当前设备对应的平台库实例名。
+
+GDN backward 的 Intra、FwdH、Dhu 均以 `--soc ascend910b` 重建；最后一段使用
+`--stage gdn_bwd_finalize_arch22 --soc ascend910b --param USE_EXP2=0`。
+FwdH 同样设置 `--param USE_EXP2=0`。运行时增加
+`gdn_bwd_smoke.py --finalize-stage gdn_bwd_finalize_arch22`，其余 fixture 输入与
+FP64 标杆保持相同。这些命令是开发诊断，实际执行状态见
+[validation.md](../../docs/architecture/direct-launch/validation.md)。
+
+本 dense T64 A2 case 的生产 tiler 选择 FwdH `DENSE_T16=1` 和 Finalize
+`ENABLE_MHA_OWNER=1`，因此还需分别添加对应 `--param`。以实际 metadata 和
+CANN encoder 核对 key，不可将 A5 的默认模板用于 A2 tiling。
+
 ## KDA backward
 
 ```bash
@@ -103,3 +125,10 @@ safe gate、lower_bound=-0.1。复用既有 `bwd_reference.py` 构造一致的 C
 并用独立 FP64 递推自动求导产生七项梯度；不调用 NPU forward。
 固定 seed=20260812，输入生成与值域完整沿用该开发标杆；这不是正式 ATK profile。
 当前未覆盖 GVA、varlen、重算、初态、norm 或 dtype 全组合。
+
+A2 使用生产 L0 的 gate-post 链：编译
+`--stage kda_gate_bwd_post --soc ascend910b --key 1 --raw-g fp32`；运行
+`kda_bwd_tiling_smoke ... --gate-post`，再向 `kda_bwd_smoke.py` 传入
+`--gate-post-library "$BUILD_DIR/libkda_gate_bwd_post.so"`。fixture 从原 registry
+分别取得 fused 和 post tiling，按生产属性设置 deferred gate，两个 stage 在相同
+current stream 提交并保留所有存储至同步。默认不传该参数的 A5 诊断保持原调度。
