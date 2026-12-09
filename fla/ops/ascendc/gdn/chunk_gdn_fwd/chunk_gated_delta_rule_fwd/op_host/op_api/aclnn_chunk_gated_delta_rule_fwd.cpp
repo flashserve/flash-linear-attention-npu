@@ -486,13 +486,6 @@ static aclnnStatus ViewCopyIfPresent(const aclTensor *src, const aclTensor *dst,
     return ACLNN_SUCCESS;
 }
 
-#define GDN_STAGE_CHECK(condition, code) \
-    do {                                  \
-        if (!(condition)) {               \
-            return static_cast<aclnnStatus>(code); \
-        }                                 \
-    } while (false)
-
 static aclnnStatus CheckRank(const aclTensor *tensor, size_t rank, const char *name)
 {
     if (tensor == nullptr) {
@@ -1376,12 +1369,13 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
         const aclTensor *aArg = exportGA
             ? params.aOutOptional
             : executorPtr->AllocTensor(MakeShape({1}), DataType::DT_BF16, Format::FORMAT_ND);
-        GDN_STAGE_CHECK(qHead != nullptr && kHead != nullptr && vHead != nullptr &&
-                            gBht != nullptr && betaBht != nullptr &&
-                            params.oOut != nullptr && finalState != nullptr &&
-                            gCumsumArg != nullptr &&
-                            aArg != nullptr,
-                        169114);
+        OP_CHECK_IF(!(qHead != nullptr && kHead != nullptr && vHead != nullptr &&
+                      gBht != nullptr && betaBht != nullptr &&
+                      params.oOut != nullptr && finalState != nullptr &&
+                      gCumsumArg != nullptr && aArg != nullptr),
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "chunk32Inputs", "required intermediate tensor is null"),
+                    return static_cast<aclnnStatus>(169114));
 
         // The public beta slot is FP32. Chunk32 keeps its BF16 beta in the
         // unused a_storage slot and its FP32 g in raw_g. oOut stays BSND.
@@ -1419,7 +1413,8 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
             qHatHead, kHatHead, qRstdArg, kRstdArg, exportL2,
             exportH ? params.hOutOptional
                     : executorPtr->AllocTensor(MakeShape({1}), DataType::DT_BF16, Format::FORMAT_ND),
-            exportH, betaArg, exportBeta, executorPtr);
+            exportH, betaArg, exportBeta,
+            false, false, false, false, executorPtr);
         if (exportL2 && sequenceMajor) {
             const aclTensor *qHatBsnd = TransposeContiguous(qHatHead, {0, 2, 1, 3}, executorPtr);
             const aclTensor *kHatBsnd = TransposeContiguous(kHatHead, {0, 2, 1, 3}, executorPtr);
@@ -1454,9 +1449,10 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
                 return ACLNN_ERR_INNER_NULLPTR;
             }
         }
-        GDN_STAGE_CHECK(chunk32Result[0] != nullptr &&
-                            chunk32Result[1] != nullptr,
-                        169115);
+        OP_CHECK_IF(!(chunk32Result[0] != nullptr && chunk32Result[1] != nullptr),
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "chunk32Result", "kernel returned a null output"),
+                    return static_cast<aclnnStatus>(169115));
 
         *workspaceSize = uniqueExecutor->GetWorkspaceSize();
         uniqueExecutor.ReleaseTo(executor);
@@ -1490,7 +1486,10 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
         const aclTensor *betaBhtFused = betaFused == nullptr
                                             ? nullptr
                                             : TransposeContiguous(betaFused, {0, 2, 1}, executorPtr);
-        GDN_STAGE_CHECK(gRawFused != nullptr && betaBhtFused != nullptr, 169102);
+        OP_CHECK_IF(gRawFused == nullptr || betaBhtFused == nullptr,
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "gRawFused,betaBhtFused", "gate tensor preparation failed"),
+                    return static_cast<aclnnStatus>(169102));
 
         const op::Shape qkShape = MakeShape({batch, hq, seqlen, kDim});
         const op::Shape scalarQkShape = MakeShape({batch, hq, seqlen});
@@ -1529,11 +1528,13 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
         const aclTensor *finalState = params.finalStateOutOptional == nullptr
                                           ? executorPtr->AllocTensor(stateShape, stateDtype, Format::FORMAT_ND)
                                           : params.finalStateOutOptional;
-        GDN_STAGE_CHECK(gCumsumBht != nullptr && a != nullptr && h != nullptr && finalState != nullptr &&
-                            (!params.useQkL2norm ||
-                             (qHat != nullptr && kHat != nullptr && qRstd != nullptr && kRstd != nullptr)) &&
-                            (params.betaEffOutOptional == nullptr || betaEffBht != nullptr),
-                        169103);
+        OP_CHECK_IF(!(gCumsumBht != nullptr && a != nullptr && h != nullptr && finalState != nullptr &&
+                      (!params.useQkL2norm ||
+                       (qHat != nullptr && kHat != nullptr && qRstd != nullptr && kRstd != nullptr)) &&
+                      (params.betaEffOutOptional == nullptr || betaEffBht != nullptr)),
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "fusedIntermediate", "required intermediate tensor allocation failed"),
+                    return static_cast<aclnnStatus>(169103));
 
         const aclTensor *qHead = params.q;
         const aclTensor *kHead = params.k;
@@ -1543,23 +1544,29 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
             kHead = TransposeContiguous(params.k, {0, 2, 1, 3}, executorPtr);
             vHead = TransposeContiguous(params.v, {0, 2, 1, 3}, executorPtr);
         }
-        GDN_STAGE_CHECK(qHead != nullptr && kHead != nullptr && vHead != nullptr, 169108);
+        OP_CHECK_IF(qHead == nullptr || kHead == nullptr || vHead == nullptr,
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "qHead,kHead,vHead", "QKV tensor preparation failed"),
+                    return static_cast<aclnnStatus>(169108));
 
-        const l0op::ChunkGatedDeltaRuleFwdPrepareArgs prepareArgs{
-            qHat, kHat, qRstd, kRstd,
-            betaEffBht, h, params.useQkL2norm,
-            params.useExp2, params.betaEffOutOptional != nullptr,
-            params.aOutOptional != nullptr, params.hOutOptional != nullptr,
-            params.qHatOutOptional != nullptr || params.kHatOutOptional != nullptr ||
-                params.qRstdOutOptional != nullptr || params.kRstdOutOptional != nullptr};
-        const auto result = l0op::ChunkGatedDeltaRuleFwdFused(
+        const auto result = l0op::ChunkGatedDeltaRuleFwd(
             qHead, kHead, vHead, betaBhtFused, a, gRawFused, nullptr,
             params.initialStateOptional, params.cuSeqlensOptional, params.chunkIndicesOptional,
             outputFinalState, params.chunkSize, params.scale,
             params.gCumsumOutOptional != nullptr,
             params.oOut, finalState, gCumsumBht, a, 0, 0, 1,
-            params.stateVFirst, params.allowNegEigval, executorPtr, &prepareArgs);
-        GDN_STAGE_CHECK(result[0] != nullptr, 169104);
+            params.stateVFirst, params.allowNegEigval,
+            qHat, kHat, qRstd, kRstd,
+            params.qHatOutOptional != nullptr || params.kHatOutOptional != nullptr ||
+                params.qRstdOutOptional != nullptr || params.kRstdOutOptional != nullptr,
+            h, params.hOutOptional != nullptr,
+            betaEffBht, params.betaEffOutOptional != nullptr,
+            true, params.useQkL2norm, params.useExp2, params.aOutOptional != nullptr,
+            executorPtr);
+        OP_CHECK_IF(result[0] == nullptr,
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "fusedResult", "fused kernel returned a null output"),
+                    return static_cast<aclnnStatus>(169104));
 
         if (params.qHatOutOptional != nullptr) {
             const aclTensor *qHatExport = qHat;
@@ -1637,7 +1644,10 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
                                   : TransposeContiguous(gUsed, {0, 2, 1}, executorPtr));
     const aclTensor *betaBht = betaUsed == nullptr ? nullptr
                                  : TransposeContiguous(betaUsed, {0, 2, 1}, executorPtr);
-    GDN_STAGE_CHECK(gRaw != nullptr && betaBht != nullptr, 169102);
+    OP_CHECK_IF(gRaw == nullptr || betaBht == nullptr,
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    OP_NAME, "gRaw,betaBht", "gate tensor preparation failed"),
+                return static_cast<aclnnStatus>(169102));
 
     if (UsePreparePath(params)) {
         const op::Shape qkShape = MakeShape({batch, hq, seqlen, kDim});
@@ -1680,12 +1690,14 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
         const aclTensor *finalState = params.finalStateOutOptional == nullptr || IsDav2201Device()
                                           ? executorPtr->AllocTensor(stateShape, stateDtype, Format::FORMAT_ND)
                                           : params.finalStateOutOptional;
-        GDN_STAGE_CHECK(gCumsumBht != nullptr && w != nullptr && u != nullptr && a != nullptr &&
-                            (!params.useQkL2norm ||
-                             (qHat != nullptr && kHat != nullptr && qRstd != nullptr && kRstd != nullptr)) &&
-                            h != nullptr && vNew != nullptr && finalState != nullptr &&
-                            (params.betaEffOutOptional == nullptr || betaEffBht != nullptr),
-                        169103);
+        OP_CHECK_IF(!(gCumsumBht != nullptr && w != nullptr && u != nullptr && a != nullptr &&
+                      (!params.useQkL2norm ||
+                       (qHat != nullptr && kHat != nullptr && qRstd != nullptr && kRstd != nullptr)) &&
+                      h != nullptr && vNew != nullptr && finalState != nullptr &&
+                      (params.betaEffOutOptional == nullptr || betaEffBht != nullptr)),
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "prepareIntermediate", "required intermediate tensor allocation failed"),
+                    return static_cast<aclnnStatus>(169103));
 
         const aclTensor *qHead = params.q;
         const aclTensor *kHead = params.k;
@@ -1695,13 +1707,19 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
             kHead = A2PrepareTensorView(kHead, executorPtr);
             vHead = A2PrepareTensorView(vHead, executorPtr);
         }
-        GDN_STAGE_CHECK(qHead != nullptr && kHead != nullptr && vHead != nullptr, 169108);
+        OP_CHECK_IF(qHead == nullptr || kHead == nullptr || vHead == nullptr,
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "qHead,kHead,vHead", "QKV tensor preparation failed"),
+                    return static_cast<aclnnStatus>(169108));
         if (info.isSequenceMajor) {
             qHead = TransposeContiguous(qHead, {0, 2, 1, 3}, executorPtr);
             kHead = TransposeContiguous(kHead, {0, 2, 1, 3}, executorPtr);
             vHead = TransposeContiguous(vHead, {0, 2, 1, 3}, executorPtr);
         }
-        GDN_STAGE_CHECK(qHead != nullptr && kHead != nullptr && vHead != nullptr, 169108);
+        OP_CHECK_IF(qHead == nullptr || kHead == nullptr || vHead == nullptr,
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "qHead,kHead,vHead", "QKV tensor preparation failed"),
+                    return static_cast<aclnnStatus>(169108));
         const aclTensor *qCompute = params.useQkL2norm ? qHat : qHead;
         const aclTensor *kCompute = params.useQkL2norm ? kHat : kHead;
         const aclTensor *aLog = params.aLogOptional;
@@ -1725,10 +1743,12 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
             aLog = A2PrepareTensorView(aLog, executorPtr);
             dtBias = A2PrepareTensorView(dtBias, executorPtr);
             initialState = A2PrepareTensorView(initialState, executorPtr);
-            GDN_STAGE_CHECK((params.aLogOptional == nullptr || aLog != nullptr) &&
-                                (params.dtBiasOptional == nullptr || dtBias != nullptr) &&
-                                (params.initialStateOptional == nullptr || initialState != nullptr),
-                            169109);
+            OP_CHECK_IF(!((params.aLogOptional == nullptr || aLog != nullptr) &&
+                          (params.dtBiasOptional == nullptr || dtBias != nullptr) &&
+                          (params.initialStateOptional == nullptr || initialState != nullptr)),
+                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                            OP_NAME, "aLog,dtBias,initialState", "A2 input tensor preparation failed"),
+                        return static_cast<aclnnStatus>(169109));
         }
 
         auto prepareResult = l0op::ChunkGatedDeltaRuleFwdPrepare(
@@ -1738,17 +1758,22 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
             params.aLogOptional != nullptr || params.dtBiasOptional != nullptr, betaEffBht != nullptr,
             params.aOutOptional != nullptr, gCumsumBht, w, u, a, qHat, kHat, qRstd,
             kRstd, betaEffBht, executorPtr);
-        GDN_STAGE_CHECK(prepareResult[0] != nullptr && prepareResult[1] != nullptr &&
-                            prepareResult[2] != nullptr &&
-                            (!params.useQkL2norm ||
-                             (prepareResult[4] != nullptr && prepareResult[5] != nullptr)),
-                        169104);
+        OP_CHECK_IF(!(prepareResult[0] != nullptr && prepareResult[1] != nullptr &&
+                      prepareResult[2] != nullptr &&
+                      (!params.useQkL2norm ||
+                       (prepareResult[4] != nullptr && prepareResult[5] != nullptr))),
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "prepareResult", "Prepare returned a null output"),
+                    return static_cast<aclnnStatus>(169104));
 
         auto hResult = l0op::ChunkFwdH(
             kCompute, w, u, gCumsumBht, nullptr, initialState,
             params.cuSeqlensOptional, params.chunkIndicesOptional, outputFinalState,
             params.chunkSize, true, params.useExp2, params.stateVFirst, h, vNew, finalState, executorPtr);
-        GDN_STAGE_CHECK(hResult[0] != nullptr && hResult[1] != nullptr, 169105);
+        OP_CHECK_IF(hResult[0] == nullptr || hResult[1] == nullptr,
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "hResult", "ChunkFwdH returned a null output"),
+                    return static_cast<aclnnStatus>(169105));
         if (IsDav2201Device()) {
             if (!(ViewCopyIfPresent(finalState, params.finalStateOutOptional, executorPtr) == ACLNN_SUCCESS)) {
                 OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
@@ -1781,16 +1806,25 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
                 oLayout = "BNSD";
                 oCompute = executorPtr->AllocTensor(vShape, dtype, Format::FORMAT_ND);
             }
-            GDN_STAGE_CHECK(hForO != nullptr && oCompute != nullptr, 169110);
+            OP_CHECK_IF(hForO == nullptr || oCompute == nullptr,
+                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                            OP_NAME, "hForO,oCompute", "ChunkFwdO input preparation failed"),
+                        return static_cast<aclnnStatus>(169110));
         }
         auto oResult = l0op::ChunkFwdO(
             qCompute, kCompute, vNew, hForO, gCumsumBht, params.cuSeqlensOptional,
             params.chunkIndicesOptional, params.scale, params.chunkSize, params.useExp2,
             a2Prepare ? false : params.stateVFirst, oLayout, oCompute, executorPtr);
-        GDN_STAGE_CHECK(oResult[0] != nullptr, 169106);
+        OP_CHECK_IF(oResult[0] == nullptr,
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "oResult", "ChunkFwdO returned a null output"),
+                    return static_cast<aclnnStatus>(169106));
         if (a2Prepare && oDirect == nullptr) {
             const aclTensor *oExport = TransposeContiguous(oCompute, {0, 2, 1, 3}, executorPtr);
-            GDN_STAGE_CHECK(oExport != nullptr, 169111);
+            OP_CHECK_IF(oExport == nullptr,
+                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                            OP_NAME, "oExport", "output tensor transpose failed"),
+                        return static_cast<aclnnStatus>(169111));
             if (!(ViewCopyIfPresent(oExport, params.oOut, executorPtr) == ACLNN_SUCCESS)) {
                 OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
                     OP_NAME, "o",
@@ -1909,20 +1943,28 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
         aCompute = executorPtr->AllocTensor(MakeShape({batch, hv, seqlen, params.chunkSize}), params.q->GetDataType(),
                                             Format::FORMAT_ND);
     }
-    GDN_STAGE_CHECK(aStorageBhtc != nullptr && finalState != nullptr &&
-                        gCumsumCompute != nullptr && aCompute != nullptr,
-                    169101);
+    OP_CHECK_IF(!(aStorageBhtc != nullptr && finalState != nullptr &&
+                  gCumsumCompute != nullptr && aCompute != nullptr),
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    OP_NAME, "phase6Intermediate", "required intermediate tensor allocation failed"),
+                return static_cast<aclnnStatus>(169101));
 
     const bool sequenceMajorOutput = IsDav2201Device();
     const aclTensor *oCompute = executorPtr->AllocTensor(
         sequenceMajorOutput ? MakeShape({batch, seqlen, hv, vDim}) : MakeShape({batch, hv, seqlen, vDim}),
         params.q->GetDataType(), Format::FORMAT_ND);
-    GDN_STAGE_CHECK(oCompute != nullptr, 169109);
+    OP_CHECK_IF(oCompute == nullptr,
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    OP_NAME, "oCompute", "output tensor allocation failed"),
+                return static_cast<aclnnStatus>(169109));
     const bool nativeQkv = IsNativeQkvLayout(params);
     const aclTensor *qInput = nativeQkv ? DenseQkvView(params.q, executorPtr) : params.q;
     const aclTensor *kInput = nativeQkv ? DenseQkvView(params.k, executorPtr) : params.k;
     const aclTensor *vInput = nativeQkv ? DenseQkvView(params.v, executorPtr) : params.v;
-    GDN_STAGE_CHECK(qInput != nullptr && kInput != nullptr && vInput != nullptr, 169113);
+    OP_CHECK_IF(qInput == nullptr || kInput == nullptr || vInput == nullptr,
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    OP_NAME, "qInput,kInput,vInput", "QKV tensor preparation failed"),
+                return static_cast<aclnnStatus>(169113));
     auto phase6Result = l0op::ChunkGatedDeltaRuleFwd(
         qInput, kInput, vInput, betaBht, aStorageBhtc, gRaw, nullptr,
         params.initialStateOptional, params.cuSeqlensOptional, params.chunkIndicesOptional,
@@ -1938,15 +1980,19 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
         executorPtr->AllocTensor(MakeShape({1}), DataType::DT_BF16, Format::FORMAT_ND),
         false,
         executorPtr->AllocTensor(MakeShape({1}), DataType::DT_FLOAT, Format::FORMAT_ND),
-        false, executorPtr);
-    GDN_STAGE_CHECK(phase6Result[0] != nullptr && phase6Result[2] != nullptr &&
-                        phase6Result[3] != nullptr,
-                        169112);
+        false, false, false, false, false, executorPtr);
+    OP_CHECK_IF(!(phase6Result[0] != nullptr && phase6Result[2] != nullptr &&
+                  phase6Result[3] != nullptr),
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    OP_NAME, "phase6Result", "Phase6 kernel returned a null output"),
+                return static_cast<aclnnStatus>(169112));
     // ViewCopy binds a dense output or materializes the caller's strided view.
     const aclTensor *oSequence = sequenceMajorOutput ? oCompute :
         TransposeContiguous(oCompute, {0, 2, 1, 3}, executorPtr);
-    GDN_STAGE_CHECK(oSequence != nullptr && l0op::ViewCopy(oSequence, params.oOut, executorPtr) != nullptr,
-                    169107);
+    OP_CHECK_IF(oSequence == nullptr || l0op::ViewCopy(oSequence, params.oOut, executorPtr) == nullptr,
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    OP_NAME, "oOut", "output tensor conversion failed"),
+                return static_cast<aclnnStatus>(169107));
 
     *workspaceSize = uniqueExecutor->GetWorkspaceSize();
     uniqueExecutor.ReleaseTo(executor);
