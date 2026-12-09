@@ -648,10 +648,12 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
     const bool validBetaType = params.beta->GetDataType() == DataType::DT_BF16 ||
                                params.beta->GetDataType() == DataType::DT_FLOAT ||
                                (fp16 && params.beta->GetDataType() == DataType::DT_FLOAT16);
+    const auto betaGradType = params.useBetaSigmoidInKernel
+        ? params.betaRaw->GetDataType() : params.beta->GetDataType();
     if (!(validGType && validBetaType &&
           params.dGOut->GetDataType() ==
               (params.useGateInKernel ? params.gRaw->GetDataType() : params.g->GetDataType()) &&
-          params.dBetaOut->GetDataType() == params.beta->GetDataType())) {
+          params.dBetaOut->GetDataType() == betaGradType)) {
         OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
             OP_NAME, "g,beta,dG,dBeta",
             std::string("g=") + ge::TypeUtils::DataTypeToSerialString(params.g->GetDataType()) +
@@ -684,10 +686,14 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
         }
     }
     if (params.betaRaw != nullptr) {
-        if (params.betaRaw->GetDataType() != params.beta->GetDataType()) {
+        const auto rawType = params.betaRaw->GetDataType();
+        const auto cacheType = params.beta->GetDataType();
+        const bool mixedBeta = IsDav2201Device() && params.chunkSize == 64 &&
+            cacheType == DataType::DT_FLOAT && rawType == dtype;
+        if (rawType != cacheType && !mixedBeta) {
             OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
                 OP_NAME, "betaRaw", ge::TypeUtils::DataTypeToSerialString(params.betaRaw->GetDataType()),
-                "beta_raw must use the same BF16 or FP32 dtype as beta");
+                "beta_raw must match beta, or match q with a FP32 beta cache on DAV_2201 C64");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }

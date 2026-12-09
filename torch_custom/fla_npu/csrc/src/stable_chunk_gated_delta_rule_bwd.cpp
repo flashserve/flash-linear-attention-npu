@@ -82,9 +82,9 @@ run_npu_chunk_gated_delta_rule_bwd(
   Tensor out_dk = allocate_sizes(meta_of(k).sizes, meta_of(k).scalar_type,
                                  meta_of(k));
   Tensor out_dv = allocate_sizes(v_meta.sizes, v_meta.scalar_type, v_meta);
-  Tensor out_d_beta =
-      allocate_sizes({batch, tokens, heads}, meta_of(beta).scalar_type,
-                     meta_of(beta));
+  const auto beta_grad_type = use_beta_sigmoid_in_kernel && beta_raw.has_value()
+      ? meta_of(*beta_raw).scalar_type : meta_of(beta).scalar_type;
+  Tensor out_d_beta = allocate_sizes({batch, tokens, heads}, beta_grad_type, meta_of(beta));
   Tensor out_d_g = allocate_sizes({batch, tokens, heads},
       g_raw.has_value() ? meta_of(*g_raw).scalar_type : meta_of(g).scalar_type, meta_of(g));
   std::optional<Tensor> out_dh0;

@@ -2100,7 +2100,9 @@ def npu_chunk_gated_delta_rule_bwd(
     cumulative `g` from forward and the original logits in `g_raw`.
     `return_intermediate_states` has no effect.
     With fused beta sigmoid, pass the forward's effective beta cache as
-    `beta` and the original logits as `beta_raw`. The cache already includes
+    `beta` and the original logits as `beta_raw`. On DAV_2201 C64 the FP32
+    cache can be paired with logits of the Q dtype. `d_beta` follows the
+    original logits' dtype. The cache already includes
     the scale selected by `allow_neg_eigval`, so the kernel uses that scale
     directly from the cache.
     """
