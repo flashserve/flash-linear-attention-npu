@@ -2,15 +2,15 @@
  * Copyright (c) 2026 Tianjin University, Ltd.
  * CANN Open Software License Agreement Version 2.0.
  */
-#ifndef GDN_CHUNK64_SPARSE_CUBE_H
-#define GDN_CHUNK64_SPARSE_CUBE_H
+#ifndef CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64_CUBE_H
+#define CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64_CUBE_H
 
-#include "sparse_common.h"
+#include "../gdn_common.h"
 
-namespace GdnChunk64Sparse {
+namespace ChunkGatedDeltaRuleFwdChunk64 {
 
-constexpr FixpipeConfig kSparseFixUb = {CO2Layout::ROW_MAJOR, true};
-constexpr FixpipeConfig kSparseFixL1 = {CO2Layout::NZ, false};
+constexpr FixpipeConfig kChunk64FixUb = {CO2Layout::ROW_MAJOR, true};
+constexpr FixpipeConfig kChunk64FixL1 = {CO2Layout::NZ, false};
 
 __aicore__ inline void LoadA(LocalTensor<bfloat16_t> l0, LocalTensor<bfloat16_t> l1,
                              int32_t m, int32_t k, bool transpose)
@@ -53,8 +53,7 @@ __aicore__ inline void LoadBStateVFirst(LocalTensor<bfloat16_t> l0, LocalTensor<
     LoadData(l0, l1, p);
 }
 
-// Pure Matrix issue. Operand readiness and releases are orchestrated by the
-// Producer/Consumer pipeline around this primitive.
+// Pure Matrix issue.
 __aicore__ inline void IssueMm(LocalTensor<bfloat16_t> l0A,
                                LocalTensor<bfloat16_t> l0B,
                                LocalTensor<float> l0C,
@@ -70,8 +69,7 @@ __aicore__ inline void IssueMm(LocalTensor<bfloat16_t> l0A,
     Mmad(l0C, l0A, l0B, p);
 }
 
-// Full BF16 Neumann matrix in L1. L0C keeps the FP32 accumulator live so the
-// next S update can accumulate with initC=false after this store retires.
+// Full BF16 Neumann matrix in L1.
 __aicore__ inline void FixB16L1Matrix(LocalTensor<bfloat16_t> l1, LocalTensor<float> l0C,
                                       uint32_t m, uint32_t n, uint32_t totalRows)
 {
@@ -83,7 +81,7 @@ __aicore__ inline void FixB16L1Matrix(LocalTensor<bfloat16_t> l1, LocalTensor<fl
     p.quantPre = QuantMode_t::F322BF16;
     p.isChannelSplit = false;
     p.unitFlag = 0;
-    Fixpipe<bfloat16_t, float, kSparseFixL1>(l1, l0C, p);
+    Fixpipe<bfloat16_t, float, kChunk64FixL1>(l1, l0C, p);
 }
 
 __aicore__ inline void FixF32(LocalTensor<float> ub, LocalTensor<float> l0C,
@@ -99,7 +97,7 @@ __aicore__ inline void FixF32(LocalTensor<float> ub, LocalTensor<float> l0C,
     p.isChannelSplit = false;
     p.params.ndNum = 1;
     p.subBlockId = aiv1;
-    Fixpipe<float, float, kSparseFixUb>(ub, l0C, p);
+    Fixpipe<float, float, kChunk64FixUb>(ub, l0C, p);
 }
 
 __aicore__ inline void FixF32Halves(LocalTensor<float> ub, LocalTensor<float> l0C,
@@ -115,9 +113,9 @@ __aicore__ inline void FixF32Halves(LocalTensor<float> ub, LocalTensor<float> l0
     p.isChannelSplit = false;
     p.params.ndNum = 1;
     p.subBlockId = false;
-    Fixpipe<float, float, kSparseFixUb>(ub, l0C, p);
+    Fixpipe<float, float, kChunk64FixUb>(ub, l0C, p);
     p.subBlockId = true;
-    Fixpipe<float, float, kSparseFixUb>(ub, l0C[(fullM / 2) * 16], p);
+    Fixpipe<float, float, kChunk64FixUb>(ub, l0C[(fullM / 2) * 16], p);
 }
 
 __aicore__ inline void FixB16Halves(LocalTensor<bfloat16_t> ub,
@@ -134,9 +132,9 @@ __aicore__ inline void FixB16Halves(LocalTensor<bfloat16_t> ub,
     p.isChannelSplit = false;
     p.params.ndNum = 1;
     p.subBlockId = false;
-    Fixpipe<bfloat16_t, float, kSparseFixUb>(ub, l0C, p);
+    Fixpipe<bfloat16_t, float, kChunk64FixUb>(ub, l0C, p);
     p.subBlockId = true;
-    Fixpipe<bfloat16_t, float, kSparseFixUb>(ub, l0C[(fullM / 2) * 16], p);
+    Fixpipe<bfloat16_t, float, kChunk64FixUb>(ub, l0C[(fullM / 2) * 16], p);
 }
 
 __aicore__ inline void FixB16ScaledHalves(LocalTensor<bfloat16_t> ub,
@@ -160,11 +158,11 @@ __aicore__ inline void FixB16ScaledHalves(LocalTensor<bfloat16_t> ub,
     p.isChannelSplit = false;
     p.params.ndNum = 1;
     p.subBlockId = false;
-    Fixpipe<bfloat16_t, float, kSparseFixUb>(ub, l0C, p);
+    Fixpipe<bfloat16_t, float, kChunk64FixUb>(ub, l0C, p);
     p.subBlockId = true;
-    Fixpipe<bfloat16_t, float, kSparseFixUb>(ub, l0C[(fullM / 2) * 16], p);
+    Fixpipe<bfloat16_t, float, kChunk64FixUb>(ub, l0C[(fullM / 2) * 16], p);
 }
 
-} // namespace GdnChunk64Sparse
+} // namespace ChunkGatedDeltaRuleFwdChunk64
 
-#endif // GDN_CHUNK64_SPARSE_CUBE_H
+#endif // CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64_CUBE_H

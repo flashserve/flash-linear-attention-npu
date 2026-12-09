@@ -26,7 +26,7 @@ static constexpr const char *OP_NAME = "ChunkGatedDeltaRuleFwdArch35";
 
 ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35StateOutput(gert::TilingContext *context);
 ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *context);
-ge::graphStatus TilingForChunkGatedDeltaRuleFwdSparse(gert::TilingContext *context);
+ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *context);
 
 namespace {
 
@@ -148,7 +148,7 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35(gert::TilingContext *context
     const bool *fusedPrepare =
         context->GetAttrs()->GetAttrPointer<bool>(ATTR_FUSED_PREPARE);
     if (fusedPrepare != nullptr && *fusedPrepare) {
-        return TilingForChunkGatedDeltaRuleFwdSparse(context);
+        return TilingForChunkGatedDeltaRuleFwdChunk64(context);
     }
     const auto *qShape = context->GetOptionalInputShape(INPUT_Q);
     const auto *kShape = context->GetOptionalInputShape(INPUT_K);

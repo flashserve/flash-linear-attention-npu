@@ -8,7 +8,7 @@
 #include <cstdint>
 #include "kernel_tiling/kernel_tiling.h"
 
-namespace GdnChunk64Sparse {
+namespace ChunkGatedDeltaRuleFwdChunk64 {
 
 // Host/device contract for the chunk64 two-group implementation. Field order
 // and alignment are part of the serialized internal tiling ABI.
@@ -50,7 +50,7 @@ struct FusedTilingData {
 static_assert(sizeof(FusedTilingData) % sizeof(uint64_t) == 0,
               "sparse tiling must preserve 64-bit alignment");
 
-} // namespace GdnChunk64Sparse
+} // namespace ChunkGatedDeltaRuleFwdChunk64
 
 namespace GDN {
 

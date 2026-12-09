@@ -2,8 +2,8 @@
  * Copyright (c) 2026 Tianjin University, Ltd.
  * CANN Open Software License Agreement Version 2.0.
  */
-#ifndef GDN_CHUNK64_SPARSE_TILING_H
-#define GDN_CHUNK64_SPARSE_TILING_H
+#ifndef CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64_TILING_H
+#define CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64_TILING_H
 
 #include <cstdint>
 #include <limits>
@@ -28,9 +28,7 @@ inline bool CheckedMulU64(uint64_t lhs, uint64_t rhs, uint64_t *result)
     return true;
 }
 
-// Producer/consumer plan for the fused path. One chain = one (b,hv) pair.
-// The launch uses adjacent producer/consumer pairs. If chains outnumber the
-// available pairs, the device processes successive chain sets on those pairs.
+// Producer/consumer plan for the fused path.
 struct ChunkGatedDeltaRuleFwdPipelinePlan {
     uint32_t chainCount;
     uint32_t maxChunks;
@@ -76,4 +74,4 @@ inline bool BuildChunkGatedDeltaRuleFwdPipelinePlan(
 
 } // namespace optiling
 
-#endif // GDN_CHUNK64_SPARSE_TILING_H
+#endif // CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64_TILING_H

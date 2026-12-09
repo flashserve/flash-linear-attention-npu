@@ -3,8 +3,8 @@
  * CANN Open Software License Agreement Version 2.0.
  */
 #include "op_common/log/log.h"
-#include "chunk_gated_delta_rule_fwd_sparse_tiling.h"
-#include "../../../../op_kernel/internal/arch35/chunk_gated_delta_rule_fwd_arch35_struct.h"
+#include "chunk_gated_delta_rule_fwd_chunk_64_tiling.h"
+#include "../../../op_kernel/internal/arch35/chunk_gated_delta_rule_fwd_arch35_struct.h"
 #include "register/op_impl_registry.h"
 #include "tiling/platform/platform_ascendc.h"
 #include "tiling_base/tiling_templates_registry.h"
@@ -66,7 +66,7 @@ bool SparseShapeTolerant(const gert::StorageShape *shape, std::initializer_list<
 }
 } // namespace
 
-ge::graphStatus TilingForChunkGatedDeltaRuleFwdSparse(gert::TilingContext *context)
+ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *context)
 {
     OP_CHECK_IF(context == nullptr,
                 OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "context"),
@@ -180,12 +180,10 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdSparse(gert::TilingContext *conte
                     OP_NAME, "aicCoreNum", "0", "Sparse key64 requires AIC cores."),
                 return ge::GRAPH_FAILED);
 
-    // Match upstream/main's public switches without exporting anything in the
-    // default o/final_state path. Sparse-only attributes follow the main prefix.
+    // Match upstream/main's public switches without exporting anything in the default o/final_state path.
     const bool betaSigmoid = SparseBool(attrs, 15);
     const bool *useQkL2normAttr = attrs->GetAttrPointer<bool>(13);
-    // Historical fused calls always normalized Q/K; only an explicit false
-    // selects raw operands.
+    // Historical fused calls always normalized Q/K; only an explicit false selects raw operands.
     const bool useQkL2norm = useQkL2normAttr == nullptr || *useQkL2normAttr;
     const bool writeQHat = SparseBool(attrs, 9);
     const bool writeH = SparseBool(attrs, 10);
@@ -253,7 +251,7 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdSparse(gert::TilingContext *conte
                     "chainCount must be nonzero and fit uint32."),
                 return ge::GRAPH_FAILED);
 
-    GdnChunk64Sparse::FusedTilingData td{};
+    ChunkGatedDeltaRuleFwdChunk64::FusedTilingData td{};
     td.batch = batch;
     td.sequenceCount = sequenceCount;
     td.keyHeads = hk;
@@ -307,8 +305,7 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdSparse(gert::TilingContext *conte
         }
     }
 
-    // The owner AIV writes the complete inverse T. APrime is produced on the
-    // Producer groups and consumed through a separate GM buffer.
+    // The owner AIV writes the complete inverse T.
     uint64_t cursor = 0;
     uint64_t aPrimeTiles = 0;
     uint64_t aPrimeBytes = 0;
@@ -323,9 +320,7 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdSparse(gert::TilingContext *conte
                     OP_NAME, "workspace", "APrime workspace allocation failed."),
                 return ge::GRAPH_FAILED);
 
-    // Full-chunk BF16 NZ QHat/KHat exchanged from Producer to Consumer. Each
-    // tensor owns independent storage for every chunk, so Producer slot reuse
-    // never depends on a Consumer consumption acknowledgement.
+    // Each tensor owns independent storage for every chunk, so Producer slot reuse never depends on a Consumer consumption acknowledgement.
     uint64_t normalizedQKElements = 0;
     uint64_t normalizedQKBytes = 0;
     uint64_t normalizedQKTensorsBytes = 0;

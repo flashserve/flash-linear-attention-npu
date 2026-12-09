@@ -4,7 +4,7 @@
  */
 #include "chunk_gated_delta_rule_fwd_arch35_struct.h"
 #include "ho_pipeline_context.h"
-#include "chunk_64_sparse/sparse_pipeline.h"
+#include "chunk_gated_delta_rule_fwd_chunk_64_pipeline.h"
 #include "chunk_gated_delta_rule_fwd_chunk32/chunk_gated_delta_rule_fwd_32.h"
 #include <type_traits>
 
@@ -484,14 +484,20 @@ extern "C" __global__ __aicore__ void chunk_gated_delta_rule_fwd(
     REGISTER_TILING_DEFAULT(GDN::Arch35ChunkGatedDeltaRuleFwdTrailer);
     if (TILING_KEY_IS(64)) {
         KERNEL_TASK_TYPE(64, KERNEL_TYPE_MIX_AIC_1_2);
-        const GdnChunk64Sparse::PhaseArgs args{
-            q, k, v, raw_g, beta, nullptr, nullptr, cu_seqlens, chunk_indices,
-            g_cumsum_bth, nullptr, nullptr, A, q_hat, k_hat, q_rstd, k_rstd, beta_eff,
-            h, nullptr, o, initial_state, final_state, workspace};
         // One producer and one consumer group per chain, paired on adjacent
         // cores (2g, 2g+1) for L2 locality.
-        GET_TILING_DATA_WITH_STRUCT(GdnChunk64Sparse::FusedTilingData, fusedTiling, tiling);
-        GdnChunk64Sparse::RunSparsePipeline(args, fusedTiling);
+        GET_TILING_DATA_WITH_STRUCT(ChunkGatedDeltaRuleFwdChunk64::FusedTilingData, fusedTiling, tiling);
+        if ASCEND_IS_AIC {
+            ChunkGatedDeltaRuleFwdChunk64::RunChunk64PipelineAic(
+                q, k, v, raw_g, beta, nullptr, nullptr, cu_seqlens, g_cumsum_bth, A,
+                q_hat, k_hat, q_rstd, k_rstd, beta_eff, h, o, initial_state, final_state,
+                workspace, fusedTiling);
+        } else {
+            ChunkGatedDeltaRuleFwdChunk64::RunChunk64PipelineAiv(
+                q, k, v, raw_g, beta, nullptr, nullptr, cu_seqlens, g_cumsum_bth, A,
+                q_hat, k_hat, q_rstd, k_rstd, beta_eff, h, o, initial_state, final_state,
+                workspace, fusedTiling);
+        }
     } else if (TILING_KEY_IS(32)) {
         KERNEL_TASK_TYPE(32, KERNEL_TYPE_MIX_AIC_1_2);
         GET_TILING_DATA_WITH_STRUCT(
