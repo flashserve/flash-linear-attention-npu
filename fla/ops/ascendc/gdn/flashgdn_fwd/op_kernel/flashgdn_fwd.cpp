@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd.
-// BSD-3-Clause. A2/A3 有限槽原生 Prepare -> H -> O 单入口。
+// BSD-3-Clause. A2/A3 整域原生 Prepare -> actual ChunkFwdH -> ChunkFwdO 单入口。
 #include "kernel_operator.h"
 #include "flashgdn_fwd_tiling_data.h"
 
@@ -8,8 +8,6 @@
 #include "flashgdn_fwd_h.h"
 #include "lib/matmul_intf.h"
 #include FLA_FLASHGDN_DEPENDENCY(chunk_gated_delta_rule_fwd_prepare/op_kernel/arch22/chunk_gated_delta_rule_fwd_prepare.h)
-#include "flashgdn_fwd_pack.h"
-#include "flashgdn_fwd_output.h"
 
 namespace FlashGdn {
 
@@ -21,104 +19,151 @@ __aicore__ inline void FinishStage()
 
 __aicore__ inline bool ValidContract(const __gm__ FlashGdnFwdTilingData &t)
 {
-    if (t.abiVersion != kAbiVersion || t.keyHeads == 0 || t.valueHeads == 0 ||
-        t.valueHeads % t.keyHeads != 0 || t.slots == 0 || t.keySlots == 0 ||
-        t.keySlots > t.slots || t.slots % t.keySlots != 0 || t.windowTokens == 0 ||
-        t.windowTokens % kChunkSize != 0 || t.cubeCores != AscendC::GetBlockNum() ||
-        t.slots > UINT32_MAX || t.windowTokens > UINT32_MAX ||
-        (t.isVarlen == 0 && t.sequenceCount != t.batch) || t.stageLimit > 3) return false;
-    const uint64_t group=t.slots/t.keySlots;
-    if ((t.valueHeads/t.keyHeads)%group != 0) return false;
+    if (t.abiVersion != kAbiVersion || t.batch == 0 || t.tokens == 0 ||
+        t.sequenceCount == 0 || t.keyHeads == 0 || t.valueHeads == 0 ||
+        t.batch > UINT32_MAX || t.tokens > UINT32_MAX || t.sequenceCount > UINT32_MAX ||
+        t.keyHeads > UINT32_MAX || t.valueHeads > UINT32_MAX ||
+        t.valueHeads % t.keyHeads != 0 || t.isVarlen > 1 || t.hasInitialState > 1 ||
+        t.hasEmptySequences > 1 || t.cubeCores != AscendC::GetBlockNum() ||
+        (t.isVarlen ? t.batch != 1 : t.sequenceCount != t.batch || t.hasEmptySequences != 0) ||
+        t.stageLimit > 2 || t.scratchOffset > t.userWorkspaceBytes ||
+        t.scratchBytes > t.userWorkspaceBytes - t.scratchOffset) return false;
+    const auto &p = t.prepareTiling;
     const auto &h = t.hTiling;
     const auto &o = t.oTiling;
-    // 所有参与核基于相同只读 tiling 得出同一结论；无核可单独越过阶段 barrier。
-    return h.batch == 1 && h.shapeBatch == 1 && h.tokenBatch == 1 && h.isVariedLen == 0 &&
-        h.seqlen == static_cast<int64_t>(t.windowTokens) &&
-        h.kNumHead == static_cast<int64_t>(t.keySlots) && h.vNumHead == static_cast<int64_t>(t.slots) &&
+    if (p.batch != t.batch || p.hk != t.keyHeads || p.hv != t.valueHeads || p.tokens != t.tokens ||
+        p.bt != kChunkSize || p.valueDim != kHeadDim || p.nt == 0 || p.nt > UINT32_MAX ||
+        p.isVarlen != t.isVarlen || p.cores != t.cubeCores || p.userWorkspaceBytes > t.scratchBytes ||
+        p.useQkNorm || p.useGate || p.useDtBias || p.useBetaSigmoid || p.allowNegEigval || p.useExp2 ||
+        (!t.isVarlen && p.nt != (t.tokens / kChunkSize + (t.tokens % kChunkSize != 0)))) return false;
+    // 原生 H/O 的 task 计数为 uint32；逐项限界，避免乘积在检查前回绕。
+    if (t.sequenceCount > UINT32_MAX / t.valueHeads ||
+        t.batch > UINT32_MAX / p.nt || t.batch * p.nt > UINT32_MAX / t.valueHeads) return false;
+    const uint64_t sequences = t.isVarlen ? t.sequenceCount : t.batch;
+    const uint64_t tokenBatch = t.isVarlen ? t.sequenceCount : 1;
+    // 所有物理核均从同一只读 tiling 决定；随后原生阶段按真实任务数自然闲置。
+    return h.batch == static_cast<int64_t>(sequences) && h.shapeBatch == static_cast<int64_t>(t.batch) &&
+        h.tokenBatch == static_cast<int64_t>(tokenBatch) && h.isVariedLen == static_cast<int64_t>(t.isVarlen) &&
+        h.seqlen == static_cast<int64_t>(t.tokens) &&
+        h.kNumHead == static_cast<int64_t>(t.keyHeads) && h.vNumHead == static_cast<int64_t>(t.valueHeads) &&
         h.kHeadDim == kHeadDim && h.vHeadDim == kHeadDim && h.chunkSize == kChunkSize &&
-        h.useInitialState && h.storeFinalState && h.layout == GDN::FwdHLayout::BNSD &&
+        h.useInitialState == static_cast<bool>(t.hasInitialState) && h.storeFinalState &&
+        h.layout == GDN::FwdHLayout::BNSD &&
         (h.gatedEngine == 0 || h.gatedEngine == 1) &&
-        o.shapeBatch == 1 && o.tokenBatch == 1 && o.isVariedLen == 0 &&
+        o.shapeBatch == h.shapeBatch && o.tokenBatch == h.tokenBatch && o.isVariedLen == h.isVariedLen &&
         o.seqlen == h.seqlen && o.kNumHead == h.kNumHead && o.vNumHead == h.vNumHead &&
         o.kHeadDim == kHeadDim && o.vHeadDim == kHeadDim && o.chunkSize == kChunkSize &&
         o.dataType == 1 && o.gDataType == 2 && o.stateVFirst == 0 &&
-        o.outputLayout == GDN::CHUNK_FWD_O_LAYOUT_BNSD;
+        o.outputLayout == GDN::CHUNK_FWD_O_LAYOUT_BSND;
 }
 
-__aicore__ inline void PrepareWindow(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR user)
+__aicore__ inline void PrepareFullDomain(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR user,
+                                       GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta,
+                                       GM_ADDR cu, GM_ADDR indices)
 {
+    const auto &p = t.prepareTiling;
     GdnUnifiedPrepare::Args args{};
-    args.k = user + t.kOffset;
-    args.v = user + t.vOffset;
-    args.beta = user + t.betaOffset;
-    args.rawG = user + t.rawGOffset;
+    args.k = k;
+    args.v = v;
+    args.beta = beta;
+    args.rawG = g;
+    args.cuSeqlens = t.isVarlen ? cu : nullptr;
+    args.chunkIndices = t.isVarlen ? indices : nullptr;
     args.gBht = user + t.gCumsumOffset;
-    args.a = user + t.aOffset;
+    args.a = p.outputA ? user + t.aOffset : user + t.scratchOffset + p.internalAOffset;
     args.w = user + t.wOffset;
     args.u = user + t.uOffset;
     args.scratch = user + t.scratchOffset;
-    args.batch = 1;
-    args.hk = t.keySlots;
-    args.hv = t.slots;
-    args.tokens = t.windowTokens;
-    args.nt = t.windowTokens / kChunkSize;
-    // 复用当前 A2 Prepare 的完整 BF16 舍入路径，仅改变其有限工作域。
+    args.batch = p.batch;
+    args.hk = p.hk;
+    args.hv = p.hv;
+    args.tokens = p.tokens;
+    args.nt = p.nt;
+    args.isVarlen = p.isVarlen;
+    // 与独立 Prepare 相同：有效 FP32 beta、自然对数增量 g、无额外激活或归一化。
     GdnUnifiedPrepare::Run<bfloat16_t, false, 128, 64, 0, false>(args);
 }
 
-__aicore__ inline void OutputWindow(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR user,
-                                   GM_ADDR cu, GM_ADDR output, uint64_t wave, uint64_t window)
+__aicore__ inline void OutputFullDomain(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR user,
+                                      GM_ADDR q, GM_ADDR k, GM_ADDR cu, GM_ADDR indices,
+                                      GM_ADDR output)
 {
     GDN::ChunkFwdOTilingData local{};
     static_assert(sizeof(local) % sizeof(uint32_t) == 0, "Copy native O tiling in complete words");
     const auto *source = reinterpret_cast<const __gm__ uint32_t *>(&t.oTiling);
     auto *destination = reinterpret_cast<uint32_t *>(&local);
     for (uint32_t i = 0; i < sizeof(local) / sizeof(uint32_t); ++i) destination[i] = source[i];
-    DirectOutputKernel kernel;
-    kernel.Init(user + t.qOffset, user + t.kOffset, user + t.vNewOffset, user + t.hOffset,
-                user + t.gCumsumOffset, nullptr, nullptr, output,
+    Catlass::Gemm::Kernel::GDNFwdOKernel<bfloat16_t, float, float, true> kernel;
+    kernel.Init(q, k, user + t.vNewOffset, user + t.hOffset,
+                user + t.gCumsumOffset, t.isVarlen ? cu : nullptr, t.isVarlen ? indices : nullptr, output,
                 &local, user + t.scratchOffset);
-    kernel.SetOutput(t, cu, output, wave, window);
     kernel.Process();
 }
 
+// 原生 H 只调度非空序列。保持空序列的 FP32 末态，普通输入由 host 标志直接跳过。
+__aicore__ inline void StoreEmptyStates(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR cu,
+                                      GM_ADDR initialState, GM_ADDR finalState)
+{
+    if ASCEND_IS_AIV {
+        const uint64_t aiv = AscendC::GetBlockIdx();
+        const uint64_t aivs = static_cast<uint64_t>(AscendC::GetBlockNum()) * AscendC::GetSubBlockNum();
+        AscendC::GlobalTensor<int64_t> lengths;
+        lengths.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(cu));
+        AscendC::GlobalTensor<float> source, destination;
+        if (t.hasInitialState) source.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(initialState));
+        destination.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(finalState));
+        AscendC::TPipe pipe;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> storage;
+        constexpr uint32_t TILE = 1024;
+        pipe.InitBuffer(storage, TILE * sizeof(float));
+        auto state = storage.Get<float>();
+        const uint64_t tasks = t.sequenceCount * t.valueHeads;
+        for (uint64_t task = aiv; task < tasks; task += aivs) {
+            const uint64_t sequence = task / t.valueHeads;
+            if (lengths.GetValue(sequence) != lengths.GetValue(sequence + 1)) continue;
+            for (uint32_t row = 0; row < kHeadDim * kHeadDim; row += TILE) {
+                const uint64_t offset = task * kHeadDim * kHeadDim + row;
+                if (t.hasInitialState) {
+                    AscendC::DataCopy(state, source[offset], TILE);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+                } else {
+                    AscendC::Duplicate(state, 0.0f, TILE);
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                }
+                AscendC::DataCopy(destination[offset], state, TILE);
+                if (t.hasInitialState) {
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+                } else {
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+                }
+            }
+        }
+    }
+}
+
 __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta,
-                          GM_ADDR cuSeqlens, GM_ADDR initialState, GM_ADDR output,
+                          GM_ADDR cuSeqlens, GM_ADDR initialState, GM_ADDR indices, GM_ADDR output,
                           GM_ADDR finalState, GM_ADDR workspace, GM_ADDR tiling)
 {
     const auto &t = *reinterpret_cast<const __gm__ FlashGdnFwdTilingData *>(tiling);
     if (!ValidContract(t)) return;
+    if ((t.isVarlen && (cuSeqlens == nullptr || indices == nullptr)) ||
+        (t.hasInitialState && initialState == nullptr)) return;
     GM_ADDR user = AscendC::GetUserWorkspace(workspace);
-    const uint64_t chains = t.sequenceCount * t.valueHeads;
-    for (uint64_t wave = 0; wave < chains; wave += t.slots) {
-        InitializeStates(t, cuSeqlens, initialState, user + t.state0Offset, wave);
-        FinishStage();
-        const uint64_t length = WaveLength(t, cuSeqlens, wave);
-        GM_ADDR stateIn = user + t.state0Offset;
-        GM_ADDR stateOut = user + t.state1Offset;
-        // 所有核使用相同 wave 长度。短序列及无效槽以中性填充参与完整窗口。
-        // 组件验收遇到全空 wave 也收集一次，便于检查 padding 和初态。
-        const uint64_t end = t.stageLimit != 0 && length == 0 ? t.windowTokens : length;
-        for (uint64_t window = 0; window < end; window += t.windowTokens) {
-            CollectWindow(t, q, k, v, g, beta, cuSeqlens, user, wave, window);
-            FinishStage();
-            if (t.stageLimit == 1) return;
-            PrepareWindow(t, user);
-            FinishStage();
-            if (t.stageLimit == 2) return;
-            StateWindow(t, user, stateIn, stateOut, tiling);
-            FinishStage();
-            if (t.stageLimit == 3) return;
-            OutputWindow(t, user, cuSeqlens, output, wave, window);
-            // O 已按真实序列长度直接写回；全部写者完成后，下一窗口才覆盖中间量。
-            FinishStage();
-            GM_ADDR previous = stateIn;
-            stateIn = stateOut;
-            stateOut = previous;
-        }
-        ScatterStates(t, cuSeqlens, stateIn, finalState, wave);
-        FinishStage();
-    }
+    if (t.hasEmptySequences) StoreEmptyStates(t, cuSeqlens, initialState, finalState);
+    PrepareFullDomain(t, user, k, v, g, beta, cuSeqlens, indices);
+    if (t.stageLimit == 1) { AscendC::PipeBarrier<PIPE_ALL>(); return; }
+    FinishStage();
+    StateFullDomain(t, user, k, cuSeqlens, indices, initialState, finalState);
+    if (t.stageLimit == 2) { AscendC::PipeBarrier<PIPE_ALL>(); return; }
+    FinishStage();
+    OutputFullDomain(t, user, q, k, cuSeqlens, indices, output);
+    // 无后续共享 workspace 消费者；保留本核退休，内核完成负责全部物理核的完成。
+    AscendC::PipeBarrier<PIPE_ALL>();
 }
 
 } // namespace FlashGdn
@@ -126,10 +171,10 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR b
 REGISTER_TILING_DEFAULT(FlashGdn::FlashGdnFwdTilingData);
 extern "C" __global__ __aicore__ void flashgdn_fwd(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta,
-    GM_ADDR cu_seqlens, GM_ADDR initial_state, GM_ADDR o, GM_ADDR final_state,
+    GM_ADDR cu_seqlens, GM_ADDR initial_state, GM_ADDR chunk_indices, GM_ADDR o, GM_ADDR final_state,
     GM_ADDR workspace, GM_ADDR tiling)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    FlashGdn::Run(q, k, v, g, beta, cu_seqlens, initial_state, o, final_state, workspace, tiling);
+    FlashGdn::Run(q, k, v, g, beta, cu_seqlens, initial_state, chunk_indices, o, final_state, workspace, tiling);
 }
 #endif

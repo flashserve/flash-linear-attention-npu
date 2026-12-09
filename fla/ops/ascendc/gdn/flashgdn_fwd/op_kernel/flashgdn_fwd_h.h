@@ -54,19 +54,22 @@ __aicore__ inline void RunChunkFwdHCore(const GDN::FwdHKernelArgs &args)
     }
 }
 
-__aicore__ inline void StateWindow(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR user,
-                                  GM_ADDR stateIn, GM_ADDR stateOut, GM_ADDR)
+__aicore__ inline void StateFullDomain(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR user,
+                                     GM_ADDR k, GM_ADDR cu, GM_ADDR indices,
+                                     GM_ADDR initialState, GM_ADDR finalState)
 {
     const auto &h = t.hTiling;
     GDN::FwdHKernelArgs args{};
-    args.k = user + t.kOffset;
+    args.k = k;
     args.w = user + t.wOffset;
     args.u = user + t.uOffset;
     args.g = user + t.gCumsumOffset;
-    args.initialState = stateIn;
+    args.initialState = t.hasInitialState ? initialState : nullptr;
+    args.cuSeqlens = t.isVarlen ? cu : nullptr;
+    args.chunkIndices = t.isVarlen ? indices : nullptr;
     args.h = user + t.hOffset;
     args.vNew = user + t.vNewOffset;
-    args.finalState = stateOut;
+    args.finalState = finalState;
     args.workspace = user + t.scratchOffset;
     args.tiling.batch = static_cast<uint32_t>(h.batch);
     args.tiling.seqlen = static_cast<uint32_t>(h.seqlen);

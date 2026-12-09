@@ -70,8 +70,8 @@ ge::graphStatus Tile(gert::TilingContext *ctx)
         return ge::GRAPH_FAILED;
     }
     for (size_t input = 0; input < 8; ++input) {
-        const auto *desc = ctx->GetInputDesc(input);
         if (input >= 5 && !ctx->GetOptionalInputShape(input)) continue;
+        const auto *desc = input < 5 ? ctx->GetInputDesc(input) : ctx->GetOptionalInputDesc(input);
         const auto expected = input < 3 ? ge::DT_BF16 :
             ((input == 5 || input == 7) ? ge::DT_INT64 : ge::DT_FLOAT);
         if (!desc || desc->GetDataType() != expected) {
@@ -92,7 +92,7 @@ ge::graphStatus Tile(gert::TilingContext *ctx)
     }
     platform_ascendc::PlatformAscendC plat(ctx->GetPlatformInfo());
     FlashGdn::FlashGdnFwdTilingData t{};
-    auto sys=plat.GetLibApiWorkSpaceSize();
+    const uint64_t sys=plat.GetLibApiWorkSpaceSize();
     uint32_t cubes=plat.GetCoreNumAic(), vectors=plat.GetCoreNumAiv();
     if (!cubes || !vectors) {
         // Some ACLNN Mix contexts omit resource counts. Use this device's
