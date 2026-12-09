@@ -7,7 +7,8 @@
 #include "chunk_gated_delta_rule_fwd_prepare_activation.h"
 
 namespace GdnUnifiedPrepare {
-template <typename InputT, bool Prepared, int V, int BT, int QkvLayout, bool QkNorm = false>
+template <typename InputT, bool Prepared, int V, int BT, int QkvLayout, bool QkNorm = false,
+          bool RawBthPrefix = false>
 class Vector {
     static constexpr uint32_t Half = kHeadsPerWindow / 2;
     static constexpr uint32_t KktRows = BT == 64 ? 64 : 32;
@@ -763,10 +764,30 @@ public:
         Duplicate(beta, 0.0f, Half * BT);
         Duplicate(prefix, 0.0f, BT * 8);
         Duplicate(acc, 0.0f, 8);
+        if constexpr (RawBthPrefix) {
+            // BTH beta 的 Gather 覆盖整个 BT；未 DMA 的尾行必须与原 BHT 路径同为零。
+            static_assert(InputBth + BT * 8 * sizeof(float) <= PrefixBth,
+                "Raw BTH prefix must fit the existing context staging area");
+            Duplicate(input, 0.0f, BT * 8);
+        }
         PipeBarrier<PIPE_V>();
         r_.template Fence<HardEvent::V_MTE2>();
-        LoadHeadMajor(beta, a_.beta, c, begin, count);
-        if constexpr (Prepared) {
+        if constexpr (RawBthPrefix) {
+            // 仅布局搬运：BTH -> [valid,8] -> 原 beta[head,BT] 常驻槽。
+            auto rawBeta = Gm<float>(a_.beta, a_.batch * a_.tokens * a_.hv);
+            DataCopyExtParams cp{static_cast<uint16_t>(c.valid), count * 4,
+                static_cast<uint32_t>((a_.hv - count) * 4), 0, 0};
+            DataCopyPadExtParams<float> pad{true, 0, static_cast<uint8_t>(8 - count), 0};
+            DataCopyPad(input, rawBeta[(c.batch * a_.tokens + c.row) * a_.hv + begin], cp, pad);
+            r_.template Fence<HardEvent::MTE2_V>();
+            Gather(beta, input, r_.template UB<uint32_t>(HeadIndices), 0, Half * BT);
+            PipeBarrier<PIPE_V>();
+            // input 的 Gather 读者退出后，才允许下一条 g DMA 换义同一暂存区。
+            r_.template Fence<HardEvent::V_MTE2>();
+        } else {
+            LoadHeadMajor(beta, a_.beta, c, begin, count);
+        }
+        if constexpr (Prepared || RawBthPrefix) {
             auto raw = Gm<float>(a_.rawG, a_.batch * a_.tokens * a_.hv);
             DataCopyExtParams cp{static_cast<uint16_t>(c.valid), count * 4,
                 static_cast<uint32_t>((a_.hv - count) * 4), 0, 0};

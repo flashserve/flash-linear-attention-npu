@@ -168,8 +168,9 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
         !AppendRegion(end, t.kOffset, keyBytes)) return false;
     if (!prepareTokenMajor && (tokenMajorMask & 4) &&
         !AppendRegion(end, t.vOffset, vectorBytes)) return false;
-    if ((tokenMajorMask & 8) && !AppendRegion(end, t.rawGOffset, gateBytes)) return false;
-    if ((tokenMajorMask & 16) && !AppendRegion(end, t.betaOffset, gateBytes)) return false;
+    const bool loadGatesInPrepare = (tokenMajorMask & 30) == 30;
+    if (!loadGatesInPrepare && (tokenMajorMask & 8) && !AppendRegion(end, t.rawGOffset, gateBytes)) return false;
+    if (!loadGatesInPrepare && (tokenMajorMask & 16) && !AppendRegion(end, t.betaOffset, gateBytes)) return false;
     if (!AppendRegion(end, t.gCumsumOffset, gateBytes) ||
         !AppendRegion(end, t.wOffset, vectorBytes) || !AppendRegion(end, t.uOffset, vectorBytes) ||
         !AppendRegion(end, t.hOffset, hBytes) || !AppendRegion(end, t.vNewOffset, vectorBytes) ||

@@ -145,13 +145,16 @@ public:
     }
 };
 
-template <typename InputT, bool Prepared, int V, int BT, int QkvLayout, bool QkNorm = false>
+template <typename InputT, bool Prepared, int V, int BT, int QkvLayout, bool QkNorm = false,
+          bool RawBthPrefix = false>
 __aicore__ inline void Run(const Args &args)
 {
     static_assert(sizeof(InputT) == 2, "GDN preserves its FP16/BF16 intermediate rounding");
     static_assert(V == 128 || V == 256);
     static_assert(BT == 64 || BT == 128);
     static_assert(QkvLayout == 0 || QkvLayout == 1);
+    static_assert(!RawBthPrefix || (!Prepared && QkvLayout == 1),
+        "Raw BTH prefix is an unprepared token-major input path");
     constexpr uint32_t Window = kHeadsPerWindow;
     const uint64_t g = args.hv / args.hk;
     const auto p = MakeWorkspaceLayout(BT, V, g);
@@ -243,7 +246,7 @@ __aicore__ inline void Run(const Args &args)
         }
     }
     if ASCEND_IS_AIV {
-        Vector<InputT, Prepared, V, BT, QkvLayout, QkNorm> vector(owner, args, p);
+        Vector<InputT, Prepared, V, BT, QkvLayout, QkNorm, RawBthPrefix> vector(owner, args, p);
         uint64_t wave = 0;
         for (uint64_t work = group; work < total; work += GetBlockNum()) {
             const Chunk c = Decode<BT>(args, work, p.hkPerTask);
