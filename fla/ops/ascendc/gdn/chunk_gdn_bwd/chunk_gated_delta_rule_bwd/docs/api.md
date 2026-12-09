@@ -67,8 +67,8 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwd(
 | `beta` | `beta` | 必选，BSN `[B,T,Hv]`，BF16 或 FP32，传前向实际使用的 Delta 系数。核内 sigmoid 开启时传前向的有效 beta（含普通或两倍 sigmoid 的系数）。 |
 | `A` | `a` | 必选，`[B,Hv,T,64]`，BF16，传前向保存的块内系数矩阵。 |
 | `d_o` | `dO` | 必选，BSND `[B,T,Hv,V]`，BF16，前向输出的上游梯度。 |
-| `initial_state` | `initialStateOptional` | 可选，BF16，前向初始状态。ACLNN 中与 `dh0OutOptional` 成对提供。 |
-| `dht` | `dhtOptional` | 可选，BF16，末状态的上游梯度。缺省时按零末状态梯度计算。 |
+| `initial_state` | `initialStateOptional` | 可选，前向初始状态。A2/A3 的 C64 K-first BF16 路径也可接收 FP32。ACLNN 中与 `dh0OutOptional` 成对提供。 |
+| `dht` | `dhtOptional` | 可选，末状态的上游梯度。A2/A3 的 C64 K-first BF16 路径也可接收 FP32。缺省时按零末状态梯度计算。 |
 | `q_rstd`、`k_rstd` | `qRstdOptional`、`kRstdOptional` | BNS `[B,Hk,T]`，FP32。开启 Q/K L2Norm 反向时传前向保存的两项 rstd，关闭时两项传空。 |
 | `beta_raw` | `betaRawOptional` | BSN `[B,T,Hv]`，与 `beta` 同 dtype。开启 beta sigmoid 反向时传 sigmoid 前的值，关闭时传空。 |
 | `g_raw` | `gRaw` | BSN `[B,T,Hv]`。raw gate 时传前向原始 logits，`g` 仍传 FP32 累计门控。 |

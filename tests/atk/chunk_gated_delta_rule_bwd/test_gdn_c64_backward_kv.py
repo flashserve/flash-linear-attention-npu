@@ -75,7 +75,24 @@ def test_backward_c64_fp16_kv(dim, layout, tokens, hk, hv, boundaries, has_state
                    torch.float16, state_dtype, dht_dtype)
 
 
-def check_backward(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht, dtype, state_dtype, dht_dtype):
+@pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="set GDN_TEST_DEVICE for NPU execution")
+@pytest.mark.parametrize(
+    ("state_dtype", "dht_dtype", "hv", "boundaries"),
+    [
+        (torch.float32, torch.float32, 2, None),
+        (None, torch.float32, 4, None),
+        (torch.float32, None, 2, None),
+        (torch.bfloat16, torch.float32, 4, (0, 15, 128)),
+        (torch.float32, torch.bfloat16, 2, None),
+    ],
+)
+def test_backward_c64_bf16_fp32_state(state_dtype, dht_dtype, hv, boundaries):
+    check_backward(64, "TND" if boundaries else "BSND", 128, 2, hv, boundaries,
+                   state_dtype is not None, dht_dtype is not None, torch.bfloat16, state_dtype, dht_dtype)
+
+
+def check_backward(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht,
+                   dtype, state_dtype, dht_dtype):
     import torch_npu
     from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_bwd
 

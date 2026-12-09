@@ -439,8 +439,10 @@ static aclnnStatus CheckDtype(ChunkGatedDeltaRuleBwdDhuParams params)
         return ACLNN_ERR_PARAM_INVALID;
     }
 
-    const bool allowFp32State = inputDtype == DataType::DT_FLOAT16 && !params.stateVFirst &&
-        op::GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2201;
+    const bool allowFp32State = !params.stateVFirst &&
+        op::GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2201 &&
+        (inputDtype == DataType::DT_FLOAT16 ||
+         (inputDtype == DataType::DT_BF16 && params.chunkSize == CHUNK_BWD_DHU_CHUNK_SIZE_64));
     const auto validStateType = [inputDtype, allowFp32State](DataType stateType) {
         return stateType == inputDtype || (allowFp32State && stateType == DataType::DT_FLOAT);
     };

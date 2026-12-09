@@ -692,8 +692,10 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
         }
     }
 
-    const auto validStateType = [dtype, fp16](DataType stateType) {
-        return stateType == dtype || (fp16 && stateType == DataType::DT_FLOAT);
+    const bool allowFp32State = fp16 || (dtype == DataType::DT_BF16 && IsDav2201Device() &&
+        params.chunkSize == 64 && !params.stateVFirst);
+    const auto validStateType = [dtype, allowFp32State](DataType stateType) {
+        return stateType == dtype || (allowFp32State && stateType == DataType::DT_FLOAT);
     };
     if (params.initialState != nullptr) {
         const auto stateType = params.initialState->GetDataType();
@@ -701,7 +703,7 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
             OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
                 OP_NAME, "initialState,dh0",
                 ge::TypeUtils::DataTypeToSerialString(params.initialState->GetDataType()),
-                "dh0 must match initial_state, which can also be FP32 on the FP16 path");
+                "dh0 must match initial_state, which can also be FP32 on supported DAV_2201 paths");
             return ACLNN_ERR_PARAM_INVALID;
         }
     } else {
@@ -715,7 +717,7 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
         if (!validStateType(params.dht->GetDataType())) {
             OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
                 OP_NAME, "dht", ge::TypeUtils::DataTypeToSerialString(params.dht->GetDataType()),
-                "dht must use the main dtype or FP32 on the FP16 path");
+                "dht must use the main dtype or FP32 on supported DAV_2201 paths");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
@@ -936,7 +938,10 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
     const aclTensor *kHead = params.k;
     const aclTensor *vHead = params.v;
     const bool usePreloadState = qHead->GetDataType() != DataType::DT_BF16;
-    const bool useFp32Gate = usePreloadState || params.g->GetDataType() == DataType::DT_FLOAT ||
+    const bool fp32State =
+        (params.initialState != nullptr && params.initialState->GetDataType() == DataType::DT_FLOAT) ||
+        (params.dht != nullptr && params.dht->GetDataType() == DataType::DT_FLOAT);
+    const bool useFp32Gate = usePreloadState || fp32State || params.g->GetDataType() == DataType::DT_FLOAT ||
                              params.beta->GetDataType() == DataType::DT_FLOAT;
     const DataType gateType = useFp32Gate ? DataType::DT_FLOAT : DataType::DT_BF16;
     const aclTensor *initialStateKv = params.initialState;
