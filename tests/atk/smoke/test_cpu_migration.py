@@ -132,6 +132,28 @@ class CpuMigrationTest(unittest.TestCase):
         torch.testing.assert_close(a[..., 0], torch.ones_like(a[..., 0]), rtol=0, atol=0)
         self.assertEqual(a[..., 1:].count_nonzero().item(), 0)
 
+    def test_prepare_fp32_accumulation_and_bf16_stage_boundaries(self):
+        cpu = sys.modules[self.prepare.cpu_gdn_fwd_l2norm_to_recompute.__module__]
+        x = torch.tensor([1e8, 1., -1e8]).reshape(1, 3, 1)
+        self.assertEqual(cpu.cpu_chunk_local_cumsum(x, 4, scale=1)[0, 2, 0].item(), 0.)
+        self.assertEqual(cpu.cpu_chunk_local_cumsum(x.double(), 4, scale=1)[0, 2, 0].item(), 1.)
+        k = torch.tensor([.12, .23, -.34, .45], dtype=torch.bfloat16).reshape(1, 2, 1, 2)
+        v = torch.tensor([-.31, .41], dtype=torch.bfloat16).reshape(1, 2, 1, 1)
+        beta = torch.tensor([.37, .61]).reshape(1, 2, 1)
+        g = torch.tensor([-.17, -.29]).reshape(1, 2, 1)
+        a = cpu.cpu_chunk_kkt_solve(k, g, beta, 2, use_exp2=False)
+        dot = (k[0, 1, 0].float() * k[0, 0, 0].float()).sum()
+        off_diagonal = (-beta[0, 1, 0] * (g[0, 1, 0] - g[0, 0, 0]).exp() * dot).bfloat16()
+        self.assertEqual(a.dtype, torch.bfloat16)
+        self.assertEqual(a[0, 1, 0, 0], off_diagonal)
+        w, u = cpu.cpu_recompute_w_u(k, v, beta, a, g, use_exp2=False)
+        vb = (v.float() * beta.unsqueeze(-1)).bfloat16().float()
+        kbg = (k.float() * beta.unsqueeze(-1) * g.exp().unsqueeze(-1)).bfloat16().float()
+        for output, operand in ((w, kbg), (u, vb)):
+            torch.testing.assert_close(output[:, 0], operand[:, 0], rtol=0, atol=0)
+            expected = off_diagonal.float() * operand[:, 0] + operand[:, 1]
+            torch.testing.assert_close(output[:, 1], expected, rtol=0, atol=0)
+
     def test_gdn_one_token_state_and_output(self):
         ref = self.gdn
         case = ref.GdnCase(1, 1, 1, 1, 128, 128, 64, 0.125, "state_zero_final")

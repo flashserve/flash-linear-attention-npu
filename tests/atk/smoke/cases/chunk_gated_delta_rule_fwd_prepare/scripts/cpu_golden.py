@@ -78,10 +78,20 @@ def cpu_chunk_local_cumsum(
     g_f = _pad_time(_compute(g), pad, time_dim=1)
     nt = g_f.shape[1] // bt
     chunks = g_f.reshape(b, nt, bt, g_f.shape[-1])
-    if reverse:
-        out = chunks.flip(2).cumsum(dim=2).flip(2)
+    work = chunks.flip(2) if reverse else chunks
+    if work.dtype == torch.float64:
+        out = work.cumsum(dim=2)
     else:
-        out = chunks.cumsum(dim=2)
+        # CPU torch.cumsum(float32) uses a wider accumulator. The control
+        # explicitly rounds each addition to FP32; golden keeps FP64 above.
+        accumulator = torch.zeros_like(work[:, :, 0])
+        prefix = []
+        for index in range(bt):
+            accumulator = accumulator + work[:, :, index]
+            prefix.append(accumulator)
+        out = torch.stack(prefix, dim=2)
+    if reverse:
+        out = out.flip(2)
     return (out * scale).reshape(b, nt * bt, g_f.shape[-1])[:, :t]
 
 
@@ -128,7 +138,9 @@ def cpu_chunk_kkt_solve(
         L[i, j] = beta[i] * <k[i], k[j]> * exp*(g[i] - g[j])   if i > j
         L[i, j] = 0                                              if i <= j
 
-    Returns ``A`` of shape ``[B, T, HV, BT]`` (fp32).
+    Returns ``A`` of shape ``[B, T, HV, BT]`` in the input dtype.
+    The low-precision control materializes the documented BF16 S5 boundary;
+    the FP64 golden retains its full precision.
     """
     b, t, _h, _k = k.shape
     hv = beta.shape[2]
@@ -154,7 +166,7 @@ def cpu_chunk_kkt_solve(
     eye = torch.eye(bt, device=k.device, dtype=k_f.dtype)
     a_c = torch.linalg.inv(eye + l_mat)
     a_out = a_c.permute(0, 2, 3, 1, 4).reshape(b, t_pad, hv, bt)
-    return a_out[:, :t]
+    return a_out[:, :t].to(k.dtype)
 
 
 def cpu_recompute_w_u(
@@ -184,9 +196,12 @@ def cpu_recompute_w_u(
     nt = t_pad // bt
 
     a_c = a_f.reshape(b, nt, bt, hv, bt).permute(0, 3, 1, 2, 4)
-    v_c = (v_f * beta_f.unsqueeze(-1)).reshape(b, nt, bt, hv, v_dim).permute(0, 3, 1, 2, 4)
+    # S6 publishes BF16 Vb/Kbg for the S7 matrix products. Accumulation remains
+    # FP32 in the control; FP64 inputs preserve the mathematical golden path.
+    v_c = (v_f * beta_f.unsqueeze(-1)).to(v.dtype).to(v_f.dtype)
+    v_c = v_c.reshape(b, nt, bt, hv, v_dim).permute(0, 3, 1, 2, 4)
     k_c = k_f * beta_f.unsqueeze(-1) * _gate_exp(g_f, use_exp2).unsqueeze(-1)
-    k_c = k_c.reshape(b, nt, bt, hv, k_dim).permute(0, 3, 1, 2, 4)
+    k_c = k_c.to(k.dtype).to(k_f.dtype).reshape(b, nt, bt, hv, k_dim).permute(0, 3, 1, 2, 4)
 
     u = torch.matmul(a_c, v_c).permute(0, 2, 3, 1, 4).reshape(b, t_pad, hv, v_dim)[:, :t]
     w = torch.matmul(a_c, k_c).permute(0, 2, 3, 1, 4).reshape(b, t_pad, hv, k_dim)[:, :t]

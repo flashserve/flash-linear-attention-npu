@@ -30,7 +30,10 @@ KDA gate200 四种 layout 各 50 条，保留 PR53 的 state 语义和 `attn_out
 四组使用阈值 `max_re_ratio=5`、`avg_re_ratio=1.5`、`root_mean_squared_ratio=1.5`，不按测试结果放宽。
 
 Prepare 先构造并量化原输入，再统一升到 FP64；归一化关闭时，也只归一化一次，避免两路在量化边界得到不同输入。
-CPU helper 的 FP32 强制转换按计算路径改为保留 FP64；FP32 对照的公式与原上游一致，并按公开输出 ABI 将 hats/W/U/A 返回为 BF16，rstd/beta/cumsum 返回为 FP32。
+CPU helper 的 FP32 强制转换按计算路径改为保留 FP64；数学公式沿用上游。
+低精度对照按[源码设计的 S5–S7 边界](../../../../fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd_prepare/docs/design.md)将 A、K×β×exp(g)、V×β 量化为 BF16，再以 FP32 累加矩阵乘法；公开输出 hats/W/U/A 为 BF16，rstd/beta/cumsum 为 FP32。
+CPU `torch.cumsum(float32)` 使用更宽的累加器，低精度对照改为显式 FP32 顺序累加；其舍入顺序可能与 NPU 扫描不同。FP64 路径保留完整计算精度。
+这两项是低精度对照与上游 mixed-tolerance CPU helper 的差异，不改变数学 golden、输入、种子或阈值；独立小例检查验证 FP32 累加和 BF16 阶段量化。
 GDN FP32 对照用于衡量 CPU 数值误差，不等价于原六个 NPU 小算子的舍入误差；SolveTri 亦不再声称与 GPU Triton 对照等价。
 输入不变不代表新旧比较结论必然相同，实跑结果必须重新确认。
 所有新增组使用 `output=native` 和 `require_fp64_golden=true`；仅无定义的尾块 padding 沿用上游 mask。
@@ -58,7 +61,7 @@ python tests/atk/smoke/run.py run --op chunk_kda_fwd_fused --platform arch35 --d
 
 - 3011 条输入逐项核对通过，PR53 executor 与固定 head 逐字节一致。
 - 清单校验通过：11990 条、87 组、41 个平台套件（含禁用套件）。
-- CPU 检查 6 项通过：全部 2808 条 `case_spec` 恢复、四 layout 三角逆残差、Prepare 量化输入一致性、Prepare 单 token 公式、GDN 单 token 状态与输出、KDA PR53 FP64 输出与单 token 公式。
+- CPU 检查 7 项通过：全部 2808 条 `case_spec` 恢复、四 layout 三角逆残差、Prepare 量化输入一致性、Prepare 单 token 公式、Prepare FP32 累加和 BF16 阶段边界、GDN 单 token 状态与输出、KDA PR53 FP64 输出与单 token 公式。
 - 仓库现有清单、变更选择及路径检查 11 项通过。
 - ATK26.11.11 值域辨识：使用官方比较器的实际判定路径（包含小值域处理），GDN ID199、Prepare ID888、SolveTri ID193、KDA fused ID73 的 15 个可见输出，均能拒绝全零和错误 1.5 倍缩放（共 30 项）。这项检查不替代 NPU 验收。
 - A5 / CANN9.2.0：基线源码对应的 OPP 和 wheel 构建通过，11 个 ACLNN 调用点的 ABI 检查通过。GDN fwd 3/3、SolveTri 200/200、KDA gate200 200/200 通过；Prepare 完整 2608 条正在验证，尚不作通过结论。
