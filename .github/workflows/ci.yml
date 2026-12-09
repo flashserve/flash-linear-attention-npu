@@ -760,7 +760,6 @@ jobs:
           NPU_CI_PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           NPU_CI_TARGET_SHA: ${{ needs.prepare.outputs.head_sha }}
           NPU_CI_HEAD_POLL_SECONDS: '60'
-          CI_CPU_REFERENCE_HOST_DIR: ${{ env.CI_CACHE_ROOT }}/atk-reference/pr-${{ needs.prepare.outputs.pr_number }}
           CI_CPU_REFERENCE_HOST_BASE: ${{ env.CI_CACHE_ROOT }}/atk-reference/main
         run: |
           set -euo pipefail
@@ -907,15 +906,6 @@ jobs:
             repo/dist/fla-npu-build.log
           if-no-files-found: warn
           include-hidden-files: true
-          retention-days: 7
-
-      - name: 保存 ${{ matrix.name }} 模型逐例报告
-        if: always() && needs.prepare.outputs.ops == '' && steps.npu_ci.outcome != 'skipped'
-        uses: actions/upload-artifact@v6
-        with:
-          name: model-cases-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ env.CI_HOST_TMPDIR }}/model-cases/*.json
-          if-no-files-found: ignore
           retention-days: 7
 
       - name: 保存 ${{ matrix.name }} 命中算子的 ATK 冒烟报告

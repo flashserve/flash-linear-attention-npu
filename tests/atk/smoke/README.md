@@ -1,6 +1,6 @@
 # A2 / A5 算子 ATK 冒烟
 
-常规 NPU CI 在 Example/ST 后运行变更命中的算子。随后运行变更命中的模型用例。完整模型清单也可通过[分支模型回归任务](../../../ci/model_cases/README.md)手动执行。注册表为空时，两个平台均可执行现有的 Example/ST。显式指定 `ops=...` 的编译任务沿用原流程。
+常规 NPU CI 在 Example/ST 后只运行变更命中的单算子 ATK，不执行 GDN/KDA 模型用例。完整模型清单通过[独立模型回归任务](../../../ci/model_cases/README.md)手动执行。显式指定 `ops=...` 的编译任务沿用原流程。
 
 ## 接入算子
 
@@ -34,7 +34,7 @@ PR 按实际合并差异选择平台和算子。若只编辑某个平台的 case
 
 同精度和高精度 CPU 张量分别写入内容寻址的缓存。键覆盖有效 case 配置、固定种子、实际输入、标杆代码与执行模式。修改 kernel 或阈值可以复用 CPU 输出。声明跨算子依赖时，请将直接和间接标杆目录填入套件的 cache_reference_dirs。组日志和报告记录 CPU 命中、实算和 NPU 执行数量。
 
-主分支工作流在标杆改动后填充 runner 的共享目录，也支持手动全量预热。PR 只读主分支标杆，新记录写入该 PR 的可写目录；多个 runner 挂载同一缓存卷时可共享。缓存文件原子发布，缺失或校验失败会单条补算。调试时用 CI_CPU_REFERENCE_DIR 指定本地可写缓存，可选 CI_CPU_REFERENCE_BASE 指定已有的共享缓存；通过 --group 和可重复的 --case-id 缩小实跑范围。
+主分支工作流在标杆改动后填充 runner 的共享目录，也支持手动全量预热。PR 只读主分支标杆，未命中的结果仅在内存中用于本次比较，不创建 PR 缓存目录。缓存文件原子发布，缺失或校验失败会单条补算。调试时用 CI_CPU_REFERENCE_DIR 指定本地可写缓存，可选 CI_CPU_REFERENCE_BASE 指定已有的共享缓存；通过 --group 和可重复的 --case-id 缩小实跑范围。
 
 公共 CPU 计算分发在 `cpu_dispatch.py`。变更输入准备或标杆数值逻辑时，应将实现放在这个模块或已纳入摘要的算子标杆文件中。仅修改公共 DUT 日志或同步代码可继续命中已有 CPU 张量。
 
@@ -43,6 +43,6 @@ PR 按实际合并差异选择平台和算子。若只编辑某个平台的 case
 | 环境变量 | 默认值与作用 |
 | --- | --- |
 | `CI_ATK_BASE_SHA` | CI 使用被测合并提交的基线；本地不设时运行手动选中的用例。无效的 Git 对象会报错。 |
-| `CI_CPU_REFERENCE_HOST_DIR`、`CI_CPU_REFERENCE_HOST_BASE` | 宿主机上的可写目录和只读目录。PR 作业默认分别使用 `atk-reference/pr-<编号>` 和 `atk-reference/main`。主分支预热任务写入 `main`。部署时应给 PR 作业身份授予共享存储的读权限，并将发布权限授予预热任务。 |
+| `CI_CPU_REFERENCE_HOST_DIR`、`CI_CPU_REFERENCE_HOST_BASE` | 宿主机上的可写目录和只读目录。PR 作业仅只读挂载 `atk-reference/main`，即使旧 workflow 仍传入 PR 可写路径也忽略。主分支预热及独立模型任务只写入 `main`，其他持久可写路径会被拒绝。部署时应给 PR 作业身份授予共享存储的读权限，并将发布权限授予预热任务。 |
 | `CI_CPU_REFERENCE_BASE`、`CI_CPU_REFERENCE_DIR` | 容器内先查共享目录，再查可写目录。两者都不设时直接计算 CPU；只设共享目录时，未命中的结果仅用于本次比较。 |
 | `FLA_ATK_CPU_KEYS` | 由 runner 按组传给 ATK 的内部键文件路径，手动复现时由 runner 自动生成。 |
