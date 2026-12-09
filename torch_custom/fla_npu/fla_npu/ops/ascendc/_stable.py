@@ -1327,11 +1327,11 @@ def _compact_gdn_packed_fp16(q, cu_seqlens, chunk_indices, chunk_size):
         return cu_seqlens, chunk_indices, None, 0
     offsets, _ = _normalize_chunk_metadata(cu_seqlens, None)
     if not any(start == end for start, end in zip(offsets, offsets[1:])):
-        return cu_seqlens, chunk_indices, None, 0
+        return offsets, chunk_indices, None, 0
     torch = _modules()[0]
     if not str(torch.npu.get_device_name(q.device)).startswith(
             ("Ascend910B", "Ascend910C", "Ascend910_93")):
-        return cu_seqlens, chunk_indices, None, 0
+        return offsets, chunk_indices, None, 0
 
     if not offsets or offsets[0] != 0 or any(a > b for a, b in zip(offsets, offsets[1:])):
         raise ValueError("GDN packed offsets must start at zero and be nondecreasing.")
