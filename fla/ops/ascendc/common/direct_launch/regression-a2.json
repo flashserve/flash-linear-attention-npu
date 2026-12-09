@@ -1,0 +1,414 @@
+{
+  "stages": [
+    {
+      "stage": "bwd_dhu",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "D_T_Q": 10,
+        "D_T_G": 30,
+        "V": 128,
+        "USE_GK": 0,
+        "DO_TOKEN_MAJOR": 0
+      }
+    },
+    {
+      "stage": "fwd_h",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "D_T_G": 30,
+        "V_DIM": 128,
+        "USE_GK": 0,
+        "USE_EXP2": 0,
+        "STATE_FP32": 1,
+        "STATE_V_FIRST": 0,
+        "STORE_FINAL": 0,
+        "DENSE_T16": 0
+      }
+    },
+    {
+      "stage": "kda_fwd",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "key": 2
+    },
+    {
+      "stage": "kda_bwd",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "key": 1
+    },
+    {
+      "stage": "gdn_bwd_intra",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "STRATEGY_KEY": 0,
+        "G_KEY": 1,
+        "MAIN_KEY": 0,
+        "GATE_KEY": 1,
+        "BETA_KEY": 1
+      }
+    },
+    {
+      "stage": "gdn_fwd_arch22",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "key": 1
+    },
+    {
+      "stage": "gdn_bwd_finalize_arch22",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "D_T_Q": 10,
+        "D_T_G": 30,
+        "USE_QK_L2NORM": 0,
+        "USE_BETA_SIGMOID": 0,
+        "USE_EXP2": 0,
+        "ENABLE_MHA_OWNER": 0
+      }
+    },
+    {
+      "stage": "fwd_h",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "D_T_G": 30,
+        "V_DIM": 128,
+        "USE_GK": 0,
+        "USE_EXP2": 0,
+        "STATE_FP32": 1,
+        "STATE_V_FIRST": 0,
+        "STORE_FINAL": 0,
+        "DENSE_T16": 1
+      }
+    },
+    {
+      "stage": "kda_gate_bwd_post",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "key": 1
+    },
+    {
+      "stage": "gdn_bwd_finalize_arch22",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "D_T_Q": 10,
+        "D_T_G": 30,
+        "USE_QK_L2NORM": 0,
+        "USE_BETA_SIGMOID": 0,
+        "USE_EXP2": 0,
+        "ENABLE_MHA_OWNER": 1
+      }
+    },
+    {
+      "stage": "kda_bwd_recompute",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "D_T_G": 30,
+        "D_T_BETA": 30,
+        "K_DIM": 128
+      }
+    },
+    {
+      "stage": "kda_fwd",
+      "beta": "bf16",
+      "raw_g": "fp32",
+      "key": 2
+    },
+    {
+      "stage": "gdn_bwd_intra",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "STRATEGY_KEY": 1,
+        "G_KEY": 1,
+        "MAIN_KEY": 0,
+        "GATE_KEY": 1,
+        "BETA_KEY": 1
+      }
+    },
+    {
+      "stage": "kda_bwd_prepare",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "INPUT_LAYOUT": 0,
+        "IS_VARIABLE": 0,
+        "DO_TOKEN_MAJOR": 0
+      }
+    },
+    {
+      "stage": "kda_bwd_finalize_arch22",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "key": 101
+    },
+    {
+      "stage": "fwd_h",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "D_T_G": 30,
+        "V_DIM": 128,
+        "USE_GK": 0,
+        "USE_EXP2": 0,
+        "STATE_FP32": 1,
+        "STATE_V_FIRST": 1,
+        "STORE_FINAL": 1,
+        "DENSE_T16": 1
+      }
+    },
+    {
+      "stage": "kda_bwd_finalize_arch22",
+      "beta": "bf16",
+      "raw_g": "bf16",
+      "key": 101
+    },
+    {
+      "stage": "kda_bwd_finalize_arch22",
+      "beta": "bf16",
+      "raw_g": "fp32",
+      "key": 101
+    },
+    {
+      "stage": "gdn_bwd_finalize_arch22",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "D_T_Q": 10,
+        "D_T_G": 30,
+        "USE_QK_L2NORM": 1,
+        "USE_BETA_SIGMOID": 1,
+        "USE_EXP2": 0,
+        "ENABLE_MHA_OWNER": 0
+      }
+    },
+    {
+      "stage": "fwd_o",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "USE_EXP2": 0,
+        "OUTPUT_TOKEN_FIRST": 1
+      }
+    },
+    {
+      "stage": "fwd_h",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "D_T_G": 30,
+        "V_DIM": 128,
+        "USE_GK": 1,
+        "USE_EXP2": 0,
+        "STATE_FP32": 1,
+        "STATE_V_FIRST": 0,
+        "STORE_FINAL": 0,
+        "DENSE_T16": 1
+      }
+    },
+    {
+      "stage": "gdn_prepare_arch22",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "key": 22
+    },
+    {
+      "stage": "gdn_bwd_intra",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "STRATEGY_KEY": 0,
+        "G_KEY": 4,
+        "MAIN_KEY": 0,
+        "GATE_KEY": 1,
+        "BETA_KEY": 1
+      }
+    },
+    {
+      "stage": "gdn_bwd_finalize_arch22",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "D_T_Q": 10,
+        "D_T_G": 30,
+        "USE_QK_L2NORM": 1,
+        "USE_BETA_SIGMOID": 1,
+        "USE_EXP2": 0,
+        "ENABLE_MHA_OWNER": 1
+      }
+    },
+    {
+      "stage": "gdn_bwd_intra",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "STRATEGY_KEY": 0,
+        "G_KEY": 2,
+        "MAIN_KEY": 0,
+        "GATE_KEY": 1,
+        "BETA_KEY": 1
+      }
+    },
+    {
+      "stage": "kda_fwd_prepare_arch22",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "NORM_MODE": 0,
+        "GATE_MODE": 0
+      }
+    },
+    {
+      "stage": "kda_fwd_finalize",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "USE_AIV_INPUT_MOVER": 0
+      }
+    },
+    {
+      "stage": "gdn_bwd_intra",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "STRATEGY_KEY": 0,
+        "G_KEY": 0,
+        "MAIN_KEY": 0,
+        "GATE_KEY": 1,
+        "BETA_KEY": 1
+      }
+    },
+    {
+      "stage": "fwd_h",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "D_T_G": 30,
+        "V_DIM": 128,
+        "USE_GK": 1,
+        "USE_EXP2": 1,
+        "STATE_FP32": 1,
+        "STATE_V_FIRST": 0,
+        "STORE_FINAL": 0,
+        "DENSE_T16": 0
+      }
+    },
+    {
+      "stage": "fwd_o",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "USE_EXP2": 1,
+        "OUTPUT_TOKEN_FIRST": 1
+      }
+    },
+    {
+      "stage": "fwd_h",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "D_T_G": 30,
+        "V_DIM": 128,
+        "USE_GK": 1,
+        "USE_EXP2": 1,
+        "STATE_FP32": 1,
+        "STATE_V_FIRST": 0,
+        "STORE_FINAL": 0,
+        "DENSE_T16": 1
+      }
+    },
+    {
+      "stage": "kda_bwd_prepare",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "INPUT_LAYOUT": 2,
+        "IS_VARIABLE": 1,
+        "DO_TOKEN_MAJOR": 0
+      }
+    },
+    {
+      "stage": "kda_fwd_prepare_arch22",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "NORM_MODE": 1,
+        "GATE_MODE": 0
+      }
+    },
+    {
+      "stage": "kda_bwd_finalize_arch22",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "key": 102
+    },
+    {
+      "stage": "bwd_dhu",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "D_T_Q": 10,
+        "D_T_G": 30,
+        "V": 128,
+        "USE_GK": 1,
+        "DO_TOKEN_MAJOR": 0
+      }
+    },
+    {
+      "stage": "kda_bwd_prepare",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "INPUT_LAYOUT": 1,
+        "IS_VARIABLE": 0,
+        "DO_TOKEN_MAJOR": 0
+      }
+    },
+    {
+      "stage": "fwd_h",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "D_T_G": 30,
+        "V_DIM": 128,
+        "USE_GK": 0,
+        "USE_EXP2": 0,
+        "STATE_FP32": 1,
+        "STATE_V_FIRST": 0,
+        "STORE_FINAL": 1,
+        "DENSE_T16": 1
+      }
+    },
+    {
+      "stage": "gdn_bwd_intra",
+      "beta": "fp32",
+      "raw_g": "fp32",
+      "parameters": {
+        "STRATEGY_KEY": 0,
+        "G_KEY": 3,
+        "MAIN_KEY": 0,
+        "GATE_KEY": 1,
+        "BETA_KEY": 1
+      }
+    },
+    {
+      "stage": "gdn_bwd_intra",
+      "parameters": {
+        "STRATEGY_KEY": 1,
+        "G_KEY": 2
+      }
+    },
+    {
+      "stage": "kda_fwd_finalize",
+      "parameters": {
+        "USE_AIV_INPUT_MOVER": 1
+      }
+    }
+  ]
+}

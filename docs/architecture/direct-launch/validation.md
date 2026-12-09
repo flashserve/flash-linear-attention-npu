@@ -6,9 +6,9 @@
 2026-12-09 再次查询为 `b5397b52ed36c643166ebc69a8ff5a954e1bca9d`，新增 CI/模型回归基础设施变更，
 没有修改这四个算子的生产实现；当前分支仍以固定源码依据开发。
 
-现有代码为独立 stage launcher。完整 C SDK、共享 Host planner、Stable direct bridge、
-公开 Python direct 后端、有界 workspace 和完整 GVA 尚未交付。
-下列开发诊断和默认 ACLNN 公开入口基线必须分别解释。
+当前补充已接入四个公开 Python 入口的 direct 调度，复用生产 Host tiler，并以原 ACLNN
+作同输入迁移对照。接口先读 `01-interface.md`；最新结果见第 8 节。下面保留早期独立
+stage 诊断和默认 ACLNN 回归的历史证据，不能将其混作公开 direct 通过数。
 
 ## 1. 构建与 Host 检查
 
@@ -404,12 +404,133 @@ Issue corpus 检查为 188 个 completed issue / 21 条规则，覆盖检查通�
 
 ## 7. 仍需完成的验收条件
 
-1. 实现完整 C SDK、共享 Host 校验/tiling、常量准备和异步/图捕获所有权。
-2. 接入 Stable 和公开 Python direct 路由；显式 direct 不得静默回退 ACLNN。
-3. 补齐 KDA HK/HV 分离、Q/K 唯一写入及确定序归约，覆盖 GVA 1…16。
-4. 实现有界 workspace，实测 F1/V1 临时峰值 ≤200,000,000 bytes，并报告相对基线增量。
-5. 从公开 direct 入口运行全部原 ATK，报告 total/executed/pass/fail/error/skip。
-6. 完成 A2/A5 全路径运行、目标模型 profiling、确定性、mssanitizer 和示例回归。
+1. 完成所有支持场景的公开 direct / 原 ACLNN 同输入对照，补齐所需编译实例。
+2. 补齐 KDA backward 的 HK/HV 分离与确定序归约；原 ACLNN 拒绝的 R>1 不能计为迁移对照通过。
+3. 对 F1/V1 同功能、同保存策略实测 warmup 后性能及额外显存，核对额外 200M 要求。
+4. 回归原 ATK，报告 total/executed/pass/fail/error/skip；原有失败仍须闭环。
+5. 完成 A2/A5 全路径、异步/确定性与 Example/ST。完整 C SDK 和图捕获不作为本次调用语法整改的前置条件。
 
 **四项 issue 的 direct 正式验收均未完成。** 没有通过缩窄正式输入、放宽阈值、跳过用例
 或屏蔽比较区域形成通过结论。
+
+## 8. 公开入口 direct / 原 ACLNN 同输入对照（2026-12-09）
+
+本轮从四个公开 `fla_npu.ops.ascendc` 函数进入。`FLA_NPU_KERNEL_LAUNCH=aclnn/direct`
+只改变后端；完整现有签名放在 [接口定义](01-interface.md) 最前，调度链和内存生命周期见
+[详设](02-design.md)。移除了未实施的完整 SDK 接口提案，保留已实现的内部 stage/tiling C ABI。
+
+泛化基准按用户要求采用**原公开 ACLNN**。输入由固定 seed 生成后冻结，分别克隆；
+两个 backward 使用同一次 ACLNN forward 生成的缓存。默认 `rtol=atol=0`，比较所有返回槽的
+shape、dtype、None、有限值、完整数值、别名，以及输入更新。所有 PASS 的最大绝对误差、
+relative L2 均为 0；报告 `bitwise_equal` 实际使用 `torch.equal`，正负零视为相等。
+双方均有 NaN/Inf 仍判失败。原 ATK/CPU 资产与阈值未修改，历史结果保留在前文。
+
+### 8.1 构建及覆盖
+
+两平台均为原生 CANN 9.2.1。A2 为 Ascend910B3/DAV2201、aarch64、Python 3.12、
+PyTorch 2.7.1 / torch_npu 2.7.1.post5；A5 为 Ascend950PR_957c/DAV3510、Python 3.12、
+PyTorch / torch_npu 2.12.0。只使用各自空闲设备 6，隔离 site/OPP 与构建目录。
+Catlass 使用仓库锁定的 `3a6b66970ea1469fb566eb5f50afa9a469606e92`。
+
+泛化矩阵 108 例：四函数 R=1…16（HK=3，HV=3R）；dense/packed、四布局、B2/T131 尾块、
+BF16/FP32 gate/beta、norm/sigmoid、保存/重算、exp2 开关及前向初态和状态方向。
+两个平台分别核对 108 个 ID 全集，没有遗漏或重复。
+
+| 平台 | 已尝试 | PASS | BASELINE_ERROR | PREPARE_ERROR | MISMATCH | DIRECT_ERROR |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A2 | 108 | 89 | 18 | 1 | 0 | 0 |
+| A5 | 108 | 89 | 19 | 0 | 0 | 0 |
+
+两个平台各有 89 个原 ACLNN 可执行例，direct 均通过全输出精确对照。
+批量命令仍因错误例 exit 1，不能将“可执行例全部一致”写成“108/108 PASS”。
+
+| 算子 | A2 PASS / 尝试 | A5 PASS / 尝试 |
+| --- | ---: | ---: |
+| kda_fwd | 29 / 29 | 29 / 29 |
+| kda_bwd | 10 / 27 | 8 / 27 |
+| gdn_fwd | 26 / 27 | 27 / 27 |
+| gdn_bwd | 24 / 25 | 25 / 25 |
+
+错误保持真实分类：
+
+- 两平台 KDA backward 的 R=2…16 共 15 例均被原接口等头数约束拒绝；R=1 已对照通过。
+- A2 另有 GDN forward exp2 原入口错误、GDN backward exp2 的 ACLNN 前向缓存准备错误，
+  KDA backward 的 exp2=false 与 unsafe gate 组合原入口错误。
+- A5 另有 KDA backward 的 norm/sigmoid 组合、重算 H1、exp2=false 和 unsafe gate 原入口错误。
+- 早期发现的缺少实例及 KDA BSND/占位输出差异已修复：保留原 dense 布局、head-major beta，
+  按生产 optional 输出使用 `(1,)` 占位，再编译实际 Host key 后重跑全集；没有放宽容差。
+
+bundle 配置分别为 `regression-a2.json` / `regression-a5.json`；`smoke-*.json` 只覆盖最小例。
+配置从实际 artifact/生成源码恢复，不手写 template key。完整构建命令见
+[launcher README](../../../fla/ops/ascendc/common/direct_launch/README.md)，对照命令见
+[测试 README](../../../tests/cann_direct_launch/README.md)。
+
+### 8.2 模型形状
+
+均为 BF16 QKV、FP32 g/beta、K=V128、C64、B1/HK16/HV32，保存中间量和 h、无初态、
+不请求最终状态。F1：T11264；V1：TND/T65536，cu 为 0,1024,…,65536（64 条序列）。
+
+| 平台 | KDA fwd F1/V1 | GDN fwd F1/V1 | GDN bwd F1/V1 | KDA bwd F1/V1 |
+| --- | --- | --- | --- | --- |
+| A2 | 2/2 精确相等 | 2/2 精确相等 | 2/2 精确相等 | 原接口拒绝 R=2 |
+| A5 | 2/2 精确相等 | 2/2 精确相等 | 2/2 精确相等 | 原接口拒绝 R=2 |
+
+最终八例均在独立进程执行：每平台六例 PASS/exit 0，两例 BASELINE_ERROR/exit 1。
+早期 A2 批量进程写出八份报告后退出 139；该失败记录保留，未仅根据报告文件判进程通过。
+随后独立进程复验及内存生命周期修改后的再次独立复验均正常退出，没有重置卡或终止其他用户进程。
+
+### 8.3 性能与内存观察
+
+对已通过的六例使用同一参数和输入 SHA256，warmup 3 次、采样 10 次，记录全部采样和中位数。
+wall 包括调用及结束 event 等待，event 覆盖整个公开调用链；均只作探索性观察。
+正式性能须补 `msprof op_summary` 的 `Task Duration(us)` 及固定 kernel 聚合，当前未作达标宣称。
+
+内存为 `max_memory_allocated - memory_allocated_before`，包含公开输出和 Torch 管理的内部存储，
+不包含驱动分配。delta 是 direct 减原 ACLNN；负数表示 direct 在此口径下更少。
+KDA 已删除未消费的 head-major 副本；GDN 已在最后消费后释放 u/w/dvLocal，但仍有回退。
+
+| 平台 / 模型 | ACLNN wall ms | direct wall ms | direct / ACLNN | ACLNN 峰值增量 MiB | direct 峰值增量 MiB | delta MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A2 / gdn_bwd_F1 | 7.337 | 8.609 | 1.173 | 1080.0 | 945.8 | -134.2 |
+| A2 / gdn_bwd_V1 | 37.062 | 41.646 | 1.124 | 6850.0 | 6704.0 | -146.0 |
+| A2 / gdn_fwd_F1 | 2.869 | 4.187 | 1.459 | 758.5 | 719.9 | -38.6 |
+| A2 / gdn_fwd_V1 | 16.304 | 17.331 | 1.063 | 5114.3 | 4955.8 | -158.6 |
+| A2 / kda_fwd_F1 | 5.618 | 7.151 | 1.273 | 1232.3 | 1206.4 | -25.9 |
+| A2 / kda_fwd_V1 | 28.088 | 30.954 | 1.102 | 6754.0 | 6733.8 | -20.2 |
+| A5 / gdn_bwd_F1 | 3.815 | 4.088 | 1.072 | 1073.0 | 941.8 | -131.3 |
+| A5 / gdn_bwd_V1 | 19.592 | 23.374 | 1.193 | 5782.3 | 6720.3 | +938.0 |
+| A5 / gdn_fwd_F1 | 1.776 | 2.147 | 1.209 | 744.3 | 684.6 | -59.6 |
+| A5 / gdn_fwd_V1 | 10.866 | 11.147 | 1.026 | 5110.0 | 4928.0 | -182.0 |
+| A5 / kda_fwd_F1 | 2.320 | 2.794 | 1.204 | 1232.0 | 1205.8 | -26.2 |
+| A5 / kda_fwd_V1 | 12.641 | 13.879 | 1.098 | 6758.7 | 6739.3 | -19.5 |
+
+以上结果**不能宣称性能不劣化或额外显存 ≤200M**，也没有将 M_temp 与 M_total 混为一个绝对门槛。
+KDA backward 两个模型例原接口不支持，未进行伪造性能比较。
+
+### 8.4 Host 检查与证据
+
+- 生成器 12/12、比较分类 4/4、ATK 聚合 5/5、Stable runtime 22/22；Stable gates 53 PASS/1 skip。
+- 四公开函数的 AST 参数与固定基线逐项比较 4/4 一致；修改 Python 文件通过语法检查。
+- 本轮 adapter/launcher/接口与设计文档的定向静态检视为 0 errors / 0 warnings；
+  第 5 节 production 存量扫描的 45 项基线问题仍单独保留。
+- A2/A5 原生 Host 负向检查各 4/4：拒绝 FP16/FP32 主输入、C32、零 tiling 容量；
+  C/Python wire 为 TensorDesc88B、Attr40B、TilingInfo32B，stage envelope56B。
+- Windows 本地完整 CI 契约集受缺少 Bash/Linux executable 限制，27 ERROR/73 SKIP；不记通过。
+  当前提交的 GitHub 检查状态单独读回，旧 head 成功不外推到新 head。
+
+本次任务附件 `outputs/evidence/direct-public-r5/summary.json` 保存覆盖及哈希核验统计；
+可直接在 PR 检视的 [regression-results.json](regression-results.json) 保存逐例参数、全部输出误差、分类及模型采样。
+`a2/`、`a5/` 保存逐例 JSON、构建日志、退出码、bundle manifest 和证据清单。
+原始 `tensors.pt` 保留在各机器任务目录 `public-direct-r5` 下，附件仅记录其 SHA256/大小，未下载完整模型张量。
+源模块按 LF 归一化核对本地与实际测试 site，库 SHA256 与 manifest 逐项核对。
+A2 首次核验发现 Host 负向 guard 重编后 manifest 仍记录旧桥接库 SHA；
+保留 `manifest-before-host-guard-refresh.json` 后刷新实际 SHA 并重新核对全部 direct 库。
+此次只更新清单，张量数量、大小与修改时间未变，复用首次完整读取取得的张量 SHA；原证据包另存。
+
+A2：核验 618 份报告/日志，42 份 direct 二进制哈希；记录 504 份远端张量哈希。证据包 SHA256：`ecbe8abd1d6108304194422c9fbe8e6cc9a384fc60d8e3072e6a3a6b3356f9b3`。
+
+A5：核验 404 份报告/日志，36 份 direct 二进制哈希；记录 336 份远端张量哈希。证据包 SHA256：`768befc64724d300eba7cd7e3a862c1a89a1c66e7fb45941c9f21f175f134644`。
+
+
+本节完成的是调用方式迁移的公开同输入对照。KDA backward GVA、性能/额外显存、
+正式 profiling、确定性/多 stream、原 ATK 历史失败及 Example/ST 仍需闭环；四项 issue 保持未验收。

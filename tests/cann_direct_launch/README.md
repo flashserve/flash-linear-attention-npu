@@ -1,8 +1,50 @@
-# KDA / GDN direct launcher 开发诊断
+# KDA / GDN 调用方式迁移对照
 
-本目录验证独立 KDA/GDN forward/backward stage 的最小启动，并记录完整输出的原始误差。
-不运行公开 `fla_npu.ops.ascendc`，不建立精度、性能、显存峰值或确定性验收结论。
-正式验收仍须使用已有 ATK 资产和公开入口，不替换其输入值域或精度标准。
+`compare_aclnn.py` 从公开 `fla_npu.ops.ascendc` 入口对比原 ACLNN 与直接启动。
+同一份 CPU 输入分别克隆到设备；反向共享一份 ACLNN 前向缓存。
+逐项核对输出数量、shape、dtype、None、有限值、完整数值、别名及输入更新，保存输入哈希与全部张量。
+双方都 NaN/Inf 不能通过。默认 `rtol=atol=0`；非零容差必须显式指定，不能按观测差异反推。
+本套是用户要求的迁移回归；原 ATK JSON、CPU 标杆和值域/混合容差保留。
+
+```bash
+export FLA_NPU_DIRECT_LIBRARY_PATH=/absolute/direct-bundle
+python tests/cann_direct_launch/make_matrix.py --out /absolute/cases
+python tests/cann_direct_launch/compare_aclnn.py \
+  --matrix /absolute/cases --out /absolute/results --device 0
+# 单例独立进程复现，避免前一个设备错误影响后续：
+python tests/cann_direct_launch/compare_aclnn.py \
+  --case /absolute/cases/gdn_fwd_dense.json --out /absolute/replay --device 0
+```
+
+矩阵含四个函数的 GVA R=1…16（HK=3）、dense/varlen、四种布局、尾块、两种 gate/beta dtype、
+保存/重算、norm/sigmoid、初态和状态方向。原接口拒绝的组合也保留，不能计为通过。
+每例输出 `comparison.json` 与 `tensors.pt`，批量输出 `summary.json`；任一项未通过则退出 1。
+批量执行复用进程以减少导入成本；设备错误或不一致应使用 `--case` 在新进程复现。
+命令前需准备匹配的 wheel/OPP、Host tiler 和包含所需实例的 bundle，见
+[构建说明](../../fla/ops/ascendc/common/direct_launch/README.md)。
+
+模型形状和探索性性能/内存测量：
+
+```bash
+python tests/cann_direct_launch/make_matrix.py --model-shapes --out /absolute/models
+python tests/cann_direct_launch/compare_aclnn.py \
+  --case /absolute/models/gdn_bwd_V1.json --out /absolute/model-results/gdn_bwd_V1
+# 精度通过后，在空闲设备上执行；同一例的两个后端共享参数与输入哈希。
+python tests/cann_direct_launch/benchmark_aclnn.py \
+  --case /absolute/models/gdn_bwd_V1.json --out /absolute/benchmark/gdn_bwd_V1.json \
+  --warmup 3 --repeats 10
+```
+
+F1 为 B1/HK16/HV32/T11264；V1 为 packed T65536、64 条长度 1024 的序列，K=V=128、C64。
+每例使用独立进程，保存六个可执行模型例的完整精度输出；KDA backward 两例原接口拒绝 R=2，仍保留错误报告。
+benchmark 报告 wall/event 各次采样和中位数，不输出性能达标 PASS。
+正式性能验收仍须按仓库规则使用 `msprof op_summary` 的 `Task Duration(us)`，固定所有目标 kernel 的聚合方式。
+内存统计为 Torch allocated 的调用峰值减调用前分配量，包含公开输出，未计驱动侧分配；
+两后端之差单独报告，不能据此宣称完整的 200M 要求已满足。
+数值报告中的 `bitwise_equal` 字段使用 `torch.equal`，表示逐元素精确相等，正负零视为相等。
+
+下面的 `*_smoke.py`/`diagnose.py` 是历史独立 stage 开发诊断，记录原始误差，不能当作公开接口验收。
+实际结果和未完成项见 [验证记录](../../docs/architecture/direct-launch/validation.md)。
 
 在仓库根运行，使用 CANN 9.2、g++、Python/PyTorch/torch_npu，以及
 [launcher 构建说明](../../fla/ops/ascendc/common/direct_launch/README.md) 中的 Catlass 依赖。

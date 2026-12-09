@@ -1,0 +1,49 @@
+{
+  "stages": [
+    {
+      "stage": "gdn_prepare_arch22"
+    },
+    {
+      "stage": "fwd_o"
+    },
+    {
+      "stage": "fwd_h",
+      "parameters": {
+        "USE_EXP2": 0,
+        "DENSE_T16": 1
+      }
+    },
+    {
+      "stage": "gdn_bwd_intra"
+    },
+    {
+      "stage": "bwd_dhu"
+    },
+    {
+      "stage": "gdn_bwd_finalize_arch22",
+      "parameters": {
+        "USE_EXP2": 0,
+        "ENABLE_MHA_OWNER": 1
+      }
+    },
+    {
+      "stage": "kda_fwd"
+    },
+    {
+      "stage": "kda_bwd_prepare",
+      "parameters": {
+        "INPUT_LAYOUT": 0
+      }
+    },
+    {
+      "stage": "kda_bwd_finalize_arch22",
+      "key": 101
+    },
+    {
+      "stage": "bwd_dhu",
+      "parameters": {
+        "USE_GK": 1
+      }
+    }
+  ]
+}

@@ -34,6 +34,26 @@ extern "C" __global__ __aicore__ void real(
         with self.assertRaisesRegex(ValueError, "one explicit device entry"):
             generator.extract_entry(source + source)
 
+    def test_architecture_entry_selection_is_explicit(self):
+        for stage, expected in (("kda_bwd_finalize_arch22", "RunFinalize"),
+                                ("kda_bwd_finalize_arch35", "FinalizeStage12")):
+            entry = generator.ENTRIES[stage]
+            source = (ROOT / "fla/ops/ascendc" / entry.source).read_text(encoding="utf-8")
+            _, _, arguments, body = generator.extract_entry(source, entry.entry_index, entry.entry_count)
+            self.assertEqual(len(arguments), 28)
+            self.assertIn(expected, body)
+            # An added/removed architecture entry must require catalog review.
+            with self.assertRaises(ValueError):
+                generator.extract_entry(source, entry.entry_index, entry.entry_count + 1)
+
+    def test_prepare_dtype_and_template_header_bindings(self):
+        for stage, flags in (("gdn_prepare_arch35", {"beta": "bf16"}),
+                             ("kda_fwd_prepare_arch22", {"raw_g": "bf16", "key": 0})):
+            generated = generator.generate(stage, **flags)
+            self.assertIn("#define DTYPE_G bfloat16_t", generated)
+            self.assertLess(generated.index('"ascendc/host_api/tiling/template_argument.h"'),
+                            generated.index('"kernel_operator.h"'))
+
     def test_refuses_argument_abi_changes(self):
         for signature in ("int x,GM_ADDR workspace,GM_ADDR tiling",
                           "GM_ADDR workspace,GM_ADDR tiling,GM_ADDR extra"):

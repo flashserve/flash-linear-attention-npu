@@ -30,9 +30,60 @@ class Entry:
     wire_header: str = ""
     wire_type: str = ""
     include_dirs: tuple[str, ...] = ()
+    entry_index: int = 0
+    entry_count: int = 1
+    defines: tuple[str, ...] = ()
 
 
 ENTRIES = {
+    "gdn_prepare_arch22": Entry(
+        "gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd_prepare/op_kernel/arch22/"
+        "chunk_gated_delta_rule_fwd_prepare_standalone.h", (22,), soc="ascend910b",
+        include_dirs=("gdn/chunk_gdn_fwd/solve_tri/op_kernel",)),
+    "gdn_prepare_arch35": Entry(
+        "gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd_prepare/op_kernel/"
+        "chunk_gated_delta_rule_fwd_prepare.cpp", (0,), soc="ascend950"),
+    "fwd_o": Entry(
+        "gdn/chunk_gdn_fwd/chunk_fwd_o/op_kernel/chunk_fwd_o.cpp", (),
+        parameters=(("USE_EXP2", (0, 1), 0), ("OUTPUT_TOKEN_FIRST", (0, 1), 1)),
+        key_header="gdn/chunk_gdn_fwd/chunk_fwd_o/op_kernel/chunk_fwd_o_tiling_key.h",
+        key_namespace=""),
+    "kda_fwd_prepare_arch22": Entry(
+        "kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare.cpp", (), soc="ascend910b",
+        parameters=(("NORM_MODE", (0, 1), 0), ("GATE_MODE", (0, 1, 2), 0)),
+        key_header="kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_runtime_key.h",
+        key_namespace="KdaPrepare::RuntimeKey", defines=("CHUNK_KDA_PREPARE_RUNTIME_KEYS",)),
+    "kda_fwd_prepare_arch35": Entry(
+        "kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare.cpp", (), soc="ascend950",
+        parameters=(("D_T_GATE", (10, 30), 30), ("D_T_BETA", (10, 30), 30),
+                    ("NORM_MODE", (0, 1), 0), ("BETA_MODE", (0, 1, 2), 0),
+                    ("GATE_MODE", (0, 1, 2), 0), ("USE_EXP2", (0, 1), 1),
+                    ("SAFE_GATE", (0, 1), 0), ("OUTPUT_MODE", (0, 1, 2, 3), 2)),
+        key_header="kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_tiling_key.h",
+        key_namespace="KdaPrepare"),
+    "kda_fwd_finalize": Entry(
+        "kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize.cpp", (),
+        parameters=(("USE_AIV_INPUT_MOVER", (0, 1), 0),),
+        key_header="kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_tiling_key.h",
+        key_namespace="KdaFinalize"),
+    "kda_bwd_prepare": Entry(
+        "kda/chunk_kda_bwd_prepare/op_kernel/chunk_kda_bwd_prepare.cpp", (),
+        parameters=(("INPUT_LAYOUT", (0, 1, 2, 3), 1), ("IS_VARIABLE", (0, 1), 0),
+                    ("DO_TOKEN_MAJOR", (0, 1), 0)),
+        key_header="kda/chunk_kda_bwd_prepare/op_kernel/chunk_kda_bwd_prepare_tiling_key.h",
+        key_namespace=""),
+    "kda_bwd_recompute": Entry(
+        "kda/chunk_kda_bwd_recompute/op_kernel/chunk_kda_bwd_recompute.cpp", (),
+        parameters=(("D_T_G", (10, 30), 30), ("D_T_BETA", (10, 30), 30), ("K_DIM", (128,), 128)),
+        key_header="kda/chunk_kda_bwd_recompute/op_kernel/chunk_kda_bwd_recompute_tiling_key.h",
+        key_namespace="KDA",
+        defines=("CopyTilingFromGm(source, target) FlaDirectLoadTiling(reinterpret_cast<GM_ADDR>(source), target)",)),
+    "kda_bwd_finalize_arch22": Entry(
+        "kda/chunk_kda_bwd_finalize/op_kernel/chunk_kda_bwd_finalize.cpp", (101, 102),
+        soc="ascend910b", entry_index=1, entry_count=3),
+    "kda_bwd_finalize_arch35": Entry(
+        "kda/chunk_kda_bwd_finalize/op_kernel/chunk_kda_bwd_finalize.cpp", (1, 2, 3, 4),
+        soc="ascend950", entry_index=2, entry_count=3),
     "kda_fwd": Entry(
         "kda/chunk_kda_fwd/op_kernel/chunk_kda_fwd.cpp", (2,),
         tiling_header="kda/chunk_kda_fwd/op_host/chunk_kda_fwd_tiling.h"),
@@ -98,14 +149,15 @@ def _code_mask(text: str) -> str:
                   lambda match: re.sub(r"[^\n]", " ", match.group()), text)
 
 
-def extract_entry(text: str) -> tuple[str, str, list[str], str]:
+def extract_entry(text: str, index: int = 0, count: int = 1) -> tuple[str, str, list[str], str]:
     masked = _code_mask(text)
     matches = list(re.finditer(
         r"__global__\s+__aicore__\s+void\s+"
         r"(\w+)\s*\(([^)]*)\)\s*\{", masked))
-    if len(matches) != 1:
-        raise ValueError(f"Expected one explicit device entry, found {len(matches)}")
-    match = matches[0]
+    if len(matches) != count:
+        expected = "one explicit device entry" if count == 1 else f"{count} explicit device entries"
+        raise ValueError(f"Expected {expected}, found {len(matches)}")
+    match = matches[index]
     arguments = []
     for value in text[match.start(2):match.end(2)].split(","):
         argument = re.fullmatch(r"\s*GM_ADDR\s+(\w+)\s*", value)
@@ -190,9 +242,12 @@ def generate(name: str, beta: str = "fp32", *, key: int | None = None,
              parameters: dict[str, int] | None = None, raw_g: str = "fp32") -> str:
     if beta not in ("bf16", "fp32") or raw_g not in ("bf16", "fp32"):
         raise ValueError("beta and raw_g must be bf16 or fp32")
-    if beta != "fp32" and name not in ("kda_fwd", "kda_bwd"):
+    if beta != "fp32" and name not in ("kda_fwd", "kda_bwd", "kda_fwd_prepare_arch22",
+                                       "kda_bwd_finalize_arch22", "kda_bwd_finalize_arch35",
+                                       "gdn_prepare_arch35"):
         raise ValueError("--beta is a KDA specialization; GDN dtype is fixed or selected by --param")
-    if raw_g != "fp32" and name not in ("kda_bwd", "kda_gate_bwd_post"):
+    if raw_g != "fp32" and name not in ("kda_bwd", "kda_gate_bwd_post", "kda_fwd_prepare_arch22",
+                                        "kda_bwd_finalize_arch22", "kda_bwd_finalize_arch35"):
         raise ValueError("--raw-g is a KDA backward specialization")
     entry = ENTRIES[name]
     key = select_key(name, key)
@@ -200,7 +255,7 @@ def generate(name: str, beta: str = "fp32", *, key: int | None = None,
     bindings = "\n".join(f"constexpr auto {name} = {value};" for name, value in values.items())
     source = ROOT / "fla/ops/ascendc" / entry.source
     text = source.read_text(encoding="utf-8")
-    kernel, signature, args, body = extract_entry(text)
+    kernel, signature, args, body = extract_entry(text, entry.entry_index, entry.entry_count)
     if entry.wire_header:
         header = (ROOT / "fla/ops/ascendc" / entry.tiling_header).read_text(encoding="utf-8")
         wire_name = re.search(r"BEGIN_TILING_DATA_DEF\((\w+)\)", header).group(1)
@@ -221,6 +276,8 @@ def generate(name: str, beta: str = "fp32", *, key: int | None = None,
 // before including kernel_operator.h, as the OPP compiler does.
 #undef TILING_KEY_VAR
 #define TILING_KEY_VAR {key}UL
+// Parse the Host template encoder before the device printf overloads.
+#include "ascendc/host_api/tiling/template_argument.h"
 #include "kernel_operator.h"
 // The host pass only needs the global declaration and launch stub. In
 // particular, A5 VF headers are invalid when __NPU_ARCH__ is not defined.
@@ -245,15 +302,18 @@ __aicore__ inline void FlaDirectLoadTiling(GM_ADDR address, T& value)
 #define REGISTER_TILING_DEFAULT(...)
 #define DTYPE_Q bfloat16_t
 #define DTYPE_BETA {"bfloat16_t" if beta == "bf16" else "float"}
-#define DTYPE_G float
+#define DTYPE_D_BETA DTYPE_BETA
+#define DTYPE_D_G {"bfloat16_t" if raw_g == "bf16" else "float"}
+#define DTYPE_G {"bfloat16_t" if (name == "kda_fwd_prepare_arch22" and raw_g == "bf16") or (name == "gdn_prepare_arch35" and beta == "bf16") else "float"}
 #define DTYPE_RAW_G {"bfloat16_t" if raw_g == "bf16" else "float"}
+{chr(10).join("#define " + define for define in entry.defines)}
 {wire}
 #define TORCH_MODE
 #define {kernel} fla_unused_{kernel}
-// Some sources retain an OPP entry under TORCH_MODE. Its helpers are needed,
-// but it must not refer to a missing runtime key while being compiled.
+// Some sources retain an OPP entry under TORCH_MODE. Bind it to the same
+// specialization so the compiler can infer its AIC/AIV task type as well.
 #undef TILING_KEY_IS
-#define TILING_KEY_IS(key) false
+#define TILING_KEY_IS(key) ((key) == {key}ULL)
 #include "fla/ops/ascendc/{entry.source}"
 #undef {kernel}
 #undef TILING_KEY_IS

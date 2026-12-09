@@ -544,6 +544,16 @@ def available() -> bool:
 def _op(name: str):
     """Cached torch.ops handle: the attribute chain is not free per call."""
 
+    if os.environ.get("FLA_NPU_KERNEL_LAUNCH", "aclnn") == "direct" and name in (
+        "npu_chunk_kda_fwd", "npu_chunk_kda_bwd",
+        "npu_chunk_gated_delta_rule_fwd", "npu_chunk_gated_delta_rule_bwd",
+    ):
+        from ._direct_ops import OPS
+        if name == "npu_chunk_kda_bwd":
+            from ._direct_kda import bwd
+            return bwd
+        return OPS[name]
+
     op = _OP_CACHE.get(name)
     if op is None:
         load()

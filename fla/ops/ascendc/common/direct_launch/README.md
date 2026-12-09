@@ -1,4 +1,32 @@
-# CANN direct stage launcher 开发原型
+# CANN direct stage launcher 与公开入口适配
+
+## 公开入口与构建 bundle
+
+四个既有 Python 签名和返回值见 [接口定义](../../../../../docs/architecture/direct-launch/01-interface.md)。
+`FLA_NPU_KERNEL_LAUNCH=direct` 在这些函数的内部切换提交方式，仍使用原生产 Host tiler；
+缺少 stage/arch/key/dtype 的编译实例会报错。默认 `aclnn` 是同输入泛化精度的对照基线。
+
+```bash
+source /usr/local/Ascend/cann/set_env.sh
+python fla/ops/ascendc/common/direct_launch/build_bundle.py \
+  --soc ascend910b \
+  --config fla/ops/ascendc/common/direct_launch/smoke-a2.json \
+  --tiling-library /absolute/current-build/libcust_opmaster_rt2.0.so \
+  --out /absolute/direct-bundle
+FLA_NPU_KERNEL_LAUNCH=direct FLA_NPU_DIRECT_LIBRARY_PATH=/absolute/direct-bundle python application.py
+```
+
+A5 改用 `--soc ascend950` 和 `smoke-a5.json`。这两份配置仅覆盖小规模 smoke 的实例；
+它们不是所有合法 shape/开关的发布配置。泛化时按 Host 报出的实际 key 补充原模板参数。
+`regression-a2.json` / `regression-a5.json` 记录本轮泛化和 F1/V1 对照使用的 bundle 实例，
+以相应配置替换 smoke 配置可复现这些实例的构建；测试范围与原接口拒绝场景见验证记录。
+每次构建使用新的输出目录，构建成功后再切换 `FLA_NPU_DIRECT_LIBRARY_PATH`。
+库、Host tiler、OPP 与 Python 必须来自匹配的源码和 CANN 环境。
+`manifest.json` 记录完整实例身份及库 SHA256，只有所列实例全部构建成功才发布。
+`tiling_api.h/.cpp` 只桥接张量描述符和原属性，不引入 ATen/torch_npu C++ ABI。
+
+公开调用链新增 Prepare/FwdO/KDA Finalize 等实例，见 `generate.py` 中完整 catalog。
+以下保留原始独立 stage 的 ABI 说明，不能直接套用成 Python 参数顺序。
 
 ## 接口
 
@@ -14,6 +42,7 @@ enqueue 状态，调用方还须检查运行时错误及流/事件完成状态�
 
 每份库只包含一个 stage/key/template/dtype 实例，均导出同一 C 符号。
 参数数组严格遵循原 device 入口顺序，不含末尾的 workspace 和 tiling：
+下表列出历史独立诊断的十项子集；公开链新增 Prepare/Finalize/FwdO 的契约由完整 catalog 提取并核对。
 
 | `--stage` | 参数数量 | key / template | 目标架构 |
 | --- | ---: | --- | --- |
@@ -81,11 +110,11 @@ KDA backward 在 A2 的 gate 链需复用生产 L0 的两段调度：fused tilin
 容量检查、完整算子 SDK 或有界 workspace planner。完整提案先读
 [`01-interface.md`](../../../../../docs/architecture/direct-launch/01-interface.md)，
 再读 [`02-design.md`](../../../../../docs/architecture/direct-launch/02-design.md)。
-其中 `launch_backend` 和 Stable direct bridge 尚未实现。
+公开 direct 调度见 `_direct_ops.py` 与 `_direct_kda.py`；平台通过原生 NpuArch 选择。
 
 ## 构建
 
-显式运行的开发工具，不接入默认 wheel 或公开 Python 执行路径。需要 CANN 9.2 的
+bundle 是显式运行的开发工具；默认 wheel 不捆绑全部模板实例，公开 Python direct 路径按配置加载。需要 CANN 9.2 的
 `bisheng -xasc`、g++ 和仓库要求版本的 Catlass headers，依赖获取见
 [`catlass.cmake`](../../../../../cmake/third_party/catlass.cmake)。
 
@@ -110,8 +139,7 @@ numeric-key stage 多 key 时必须显式传 `--key`；template stage 通过安�
 `--param NAME=INTEGER` 覆盖 catalog 默认值；非法值、重复/未知参数以及未注册的
 Intra varlen/G_KEY=5 组合会拒绝。template stage 的可选 `--key` 只用于核对编码结果。
 
-生成器读取原 device 函数体并包含原 helper，不维护算法副本。它拒绝多个入口和
-非 GM_ADDR 参数。在 CANN 头之前设置 `TILING_KEY_VAR`，原 helper 仅进入 device
+生成器读取原 device 函数体并包含原 helper，不维护算法副本。它仅接受明确登记的入口数量及架构索引，并拒绝非 GM_ADDR 参数。在 CANN 头之前设置 `TILING_KEY_VAR`，原 helper 仅进入 device
 编译 pass，避免把 A5 VF intrinsic 交给 Host 编译。保留 `--cce-auto-sync=off`。
 
 KDA fwd 的 scalar wire、FwdH 已有 plain wire（含 32 项数组）均先逐字段对照真实

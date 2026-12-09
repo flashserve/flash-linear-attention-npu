@@ -1,0 +1,200 @@
+{
+  "stages": [
+    {
+      "stage": "gdn_prepare_arch35"
+    },
+    {
+      "stage": "fwd_h",
+      "parameters": {
+        "USE_EXP2": 0
+      }
+    },
+    {
+      "stage": "fwd_o"
+    },
+    {
+      "stage": "gdn_bwd_intra"
+    },
+    {
+      "stage": "bwd_dhu"
+    },
+    {
+      "stage": "gdn_bwd_finalize_arch35",
+      "parameters": {
+        "USE_EXP2": 0
+      }
+    },
+    {
+      "stage": "kda_fwd"
+    },
+    {
+      "stage": "kda_bwd_prepare",
+      "parameters": {
+        "INPUT_LAYOUT": 0
+      }
+    },
+    {
+      "stage": "kda_bwd_finalize_arch35",
+      "key": 1
+    },
+    {
+      "stage": "bwd_dhu",
+      "parameters": {
+        "USE_GK": 1
+      }
+    },
+    {
+      "stage": "gdn_bwd_intra",
+      "parameters": {
+        "G_KEY": 2
+      }
+    },
+    {
+      "stage": "gdn_bwd_intra",
+      "parameters": {
+        "G_KEY": 3
+      }
+    },
+    {
+      "stage": "gdn_bwd_intra",
+      "parameters": {
+        "G_KEY": 4
+      }
+    },
+    {
+      "stage": "gdn_bwd_intra",
+      "parameters": {
+        "G_KEY": 5
+      }
+    },
+    {
+      "stage": "gdn_bwd_intra",
+      "parameters": {
+        "STRATEGY_KEY": 1,
+        "G_KEY": 1
+      }
+    },
+    {
+      "stage": "gdn_bwd_intra",
+      "parameters": {
+        "STRATEGY_KEY": 1,
+        "G_KEY": 2
+      }
+    },
+    {
+      "stage": "gdn_bwd_finalize_arch35",
+      "parameters": {
+        "USE_QK_L2NORM": 1,
+        "USE_BETA_SIGMOID": 1,
+        "USE_EXP2": 0
+      }
+    },
+    {
+      "stage": "fwd_o",
+      "parameters": {
+        "USE_EXP2": 1
+      }
+    },
+    {
+      "stage": "fwd_h",
+      "parameters": {
+        "USE_EXP2": 1
+      }
+    },
+    {
+      "stage": "fwd_h",
+      "parameters": {
+        "USE_EXP2": 0,
+        "STORE_FINAL": 1,
+        "STATE_V_FIRST": 0
+      }
+    },
+    {
+      "stage": "fwd_h",
+      "parameters": {
+        "USE_EXP2": 0,
+        "STORE_FINAL": 1,
+        "STATE_V_FIRST": 1
+      }
+    },
+    {
+      "stage": "gdn_prepare_arch35",
+      "beta": "bf16"
+    },
+    {
+      "stage": "kda_fwd",
+      "beta": "bf16"
+    },
+    {
+      "stage": "kda_fwd_prepare_arch35",
+      "parameters": {
+        "NORM_MODE": 1,
+        "BETA_MODE": 1
+      }
+    },
+    {
+      "stage": "kda_fwd_prepare_arch35",
+      "parameters": {
+        "USE_EXP2": 0
+      }
+    },
+    {
+      "stage": "kda_fwd_prepare_arch35",
+      "parameters": {}
+    },
+    {
+      "stage": "fwd_h",
+      "parameters": {
+        "USE_GK": 1,
+        "USE_EXP2": 0
+      }
+    },
+    {
+      "stage": "fwd_h",
+      "parameters": {
+        "USE_GK": 1,
+        "USE_EXP2": 1
+      }
+    },
+    {
+      "stage": "kda_fwd_finalize",
+      "parameters": {
+        "USE_AIV_INPUT_MOVER": 0
+      }
+    },
+    {
+      "stage": "kda_fwd_finalize",
+      "parameters": {
+        "USE_AIV_INPUT_MOVER": 1
+      }
+    },
+    {
+      "stage": "kda_bwd_finalize_arch35",
+      "key": 1,
+      "beta": "bf16",
+      "raw_g": "bf16"
+    },
+    {
+      "stage": "kda_bwd_finalize_arch35",
+      "key": 1,
+      "beta": "bf16"
+    },
+    {
+      "stage": "kda_bwd_prepare",
+      "parameters": {
+        "INPUT_LAYOUT": 2,
+        "IS_VARIABLE": 1
+      }
+    },
+    {
+      "stage": "kda_bwd_finalize_arch35",
+      "key": 2
+    },
+    {
+      "stage": "gdn_bwd_finalize_arch35",
+      "parameters": {
+        "USE_EXP2": 1
+      }
+    }
+  ]
+}

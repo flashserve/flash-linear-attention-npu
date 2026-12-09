@@ -1,0 +1,47 @@
+{
+  "stages": [
+    {
+      "stage": "gdn_prepare_arch35"
+    },
+    {
+      "stage": "fwd_h",
+      "parameters": {
+        "USE_EXP2": 0
+      }
+    },
+    {
+      "stage": "fwd_o"
+    },
+    {
+      "stage": "gdn_bwd_intra"
+    },
+    {
+      "stage": "bwd_dhu"
+    },
+    {
+      "stage": "gdn_bwd_finalize_arch35",
+      "parameters": {
+        "USE_EXP2": 0
+      }
+    },
+    {
+      "stage": "kda_fwd"
+    },
+    {
+      "stage": "kda_bwd_prepare",
+      "parameters": {
+        "INPUT_LAYOUT": 0
+      }
+    },
+    {
+      "stage": "kda_bwd_finalize_arch35",
+      "key": 1
+    },
+    {
+      "stage": "bwd_dhu",
+      "parameters": {
+        "USE_GK": 1
+      }
+    }
+  ]
+}
