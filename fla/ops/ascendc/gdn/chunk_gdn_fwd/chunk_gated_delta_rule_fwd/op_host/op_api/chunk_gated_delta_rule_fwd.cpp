@@ -69,9 +69,6 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwdFused(
     const aclTensor *kRstdOut,
     const aclTensor *hOut,
     const aclTensor *betaEffOut,
-    bool useQkL2norm,
-    bool useExp2,
-    bool useBetaSigmoid,
     bool outputA,
     bool outputH,
     bool isOutL2norm,
@@ -81,7 +78,7 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwdFused(
            cuSeqlensOptional, chunkIndicesOptional, outputFinalState, chunkSize, scale, outputGCumsum,
            oOut, finalStateOut, gCumsumBthOut, aOut, rawGLayout, qkvLayout, oLayout, stateVFirst,
            allowNegEigval, qHatOut, kHatOut, qRstdOut, kRstdOut, hOut, betaEffOut,
-           useQkL2norm, useExp2, useBetaSigmoid, outputA, outputH, isOutL2norm);
+           outputA, outputH, isOutL2norm);
     const aclTensor *cuSeqlens = ConvertMetadata(cuSeqlensOptional, executor);
     const aclTensor *chunkIndices = ConvertMetadata(chunkIndicesOptional, executor);
     if ((cuSeqlensOptional != nullptr && cuSeqlens == nullptr) ||
@@ -127,7 +124,7 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwdFused(
                   qHatOut, kHatOut, qRstdOut, kRstdOut, hOut, betaEffOut),
         OP_ATTR(outputFinalState, chunkSize, scale, outputGCumsum, rawGLayout, qkvLayout, oLayout,
                 stateVFirst, allowNegEigval, isOutL2norm, outputH, outputBetaEff,
-                true, useQkL2norm, useExp2, useBetaSigmoid, outputA));
+                true, outputA));
     if (ret != ACLNN_SUCCESS) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
             OP_NAME, "ADD_TO_LAUNCHER_LIST_AICORE",
@@ -178,7 +175,7 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
                   hOut, betaEffOut),
         OP_ATTR(outputFinalState, chunkSize, scale, outputGCumsum, rawGLayout, qkvLayout, oLayout,
                 stateVFirst, allowNegEigval, isOutL2norm, outputH, outputBetaEff,
-                false, false, false, false, false));
+                false, false));
     if (ret != ACLNN_SUCCESS) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
             OP_NAME, "ADD_TO_LAUNCHER_LIST_AICORE",

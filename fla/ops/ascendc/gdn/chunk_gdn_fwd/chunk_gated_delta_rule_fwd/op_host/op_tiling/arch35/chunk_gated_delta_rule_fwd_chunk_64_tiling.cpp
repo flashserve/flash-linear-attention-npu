@@ -180,24 +180,14 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *cont
                     OP_NAME, "aicCoreNum", "0", "Sparse key64 requires AIC cores."),
                 return ge::GRAPH_FAILED);
 
-    // Match upstream/main's public switches without exporting anything in the default o/final_state path.
-    const bool betaSigmoid = SparseBool(attrs, 15);
-    const bool *useQkL2normAttr = attrs->GetAttrPointer<bool>(13);
-    // Historical fused calls always normalized Q/K; only an explicit false selects raw operands.
-    const bool useQkL2norm = useQkL2normAttr == nullptr || *useQkL2normAttr;
+    // Fixed fused contract: L2Norm=true, exp2=false, beta sigmoid=true.
     const bool writeQHat = SparseBool(attrs, 9);
     const bool writeH = SparseBool(attrs, 10);
     const bool writeBetaEff = SparseBool(attrs, 11);
     const bool writeGCumsum = SparseBool(attrs, 3);
-    OP_CHECK_IF(writeQHat && !useQkL2norm,
-                OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-                    OP_NAME, "writeQHat,useQkL2norm", "writeQHat=true,useQkL2norm=false",
-                    "L2 exports require use_qk_l2norm=true."),
-                return ge::GRAPH_FAILED);
-    OP_CHECK_IF(writeBetaEff != betaSigmoid,
-                OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-                    OP_NAME, "writeBetaEff,betaSigmoid", std::to_string(writeBetaEff) + "," +
-                        std::to_string(betaSigmoid), "output_beta_eff must match use_beta_sigmoid."),
+    OP_CHECK_IF(!writeBetaEff,
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    OP_NAME, "betaEffOut", "fixed key64 fused path requires beta_eff output"),
                 return ge::GRAPH_FAILED);
     for (size_t index : {size_t(8), size_t(9)}) {
         OP_CHECK_IF(context->GetOutputShape(index) == nullptr,
@@ -263,12 +253,9 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *cont
     td.maxChunks = plan.maxChunks;
     td.launchGroups = plan.launchGroups;
     td.gateSoftplus = 0;
-    td.betaSigmoid = betaSigmoid;
     td.allowNegEigval = SparseBool(attrs, 8);
-    td.useExp2 = SparseBool(attrs, 14);
-    td.outputA = SparseBool(attrs, 16);
+    td.outputA = SparseBool(attrs, 13);
     td.writeH = writeH;
-    td.useQkL2norm = useQkL2norm ? 1U : 0U;
     td.writeQHat = writeQHat ? 1U : 0U;
     td.writeGCumsum = writeGCumsum ? 1U : 0U;
     td.writeBetaEff = writeBetaEff ? 1U : 0U;

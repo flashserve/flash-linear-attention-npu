@@ -26,8 +26,6 @@ constexpr int64_t kChunkElems = kChunk * kDim;
 constexpr int64_t kMatrixElems = kChunk * kChunk;
 constexpr int64_t kStateElems = kDim * kDim;
 constexpr float kChunk64Eps = 1e-6f;
-constexpr float kChunk64Ln2 = 0.6931471805599453f;
-constexpr float kChunk64RcpLn2 = 1.4426950408889634f;
 constexpr float kChunk64ExpSafeLimit = 80.0f;
 
 struct ChainLoc {
@@ -187,8 +185,6 @@ constexpr int32_t kProdOutputMte3EventBase = 2;
 constexpr int32_t kProdExportReleaseEventIds[2] = {0, 1};
 // Gate exports use independent modulo-3 releases on MTE3->MTE2.
 constexpr int32_t kProdGateExportReleaseEventIds[3] = {2, 3, 4};
-// Its MTE3 read must retire before the next conversion on the same AIV.
-constexpr int32_t kProdCumsumExportMte3Event = 4;
 
 // Each pair lane owns a private L1 K/Q slot: the odd AIV's upload must never overwrite the even chunk still feeding KKT/QK.
 

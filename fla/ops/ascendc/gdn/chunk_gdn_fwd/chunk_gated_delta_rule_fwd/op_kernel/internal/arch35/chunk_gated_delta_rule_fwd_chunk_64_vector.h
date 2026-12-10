@@ -113,8 +113,7 @@ __aicore__ inline void GenerateScanIndices(LocalTensor<uint32_t> &shift)
 __aicore__ inline void PrepareGateBetaVF(LocalTensor<float> &g,
                                          LocalTensor<float> &beta,
                                          float aLog, float dtBias,
-                                         bool softplus, bool sigmoid,
-                                         float betaScale)
+                                         bool softplus, float betaScale)
 {
     __ubuf__ float *gAddr = reinterpret_cast<__ubuf__ float *>(g.GetPhyAddr());
     __ubuf__ float *bAddr = reinterpret_cast<__ubuf__ float *>(beta.GetPhyAddr());
@@ -139,20 +138,17 @@ __aicore__ inline void PrepareGateBetaVF(LocalTensor<float> &g,
             Mul(out, out, one, all);
             StoreAlign(gAddr, out, all);
         }
-        if (sigmoid) {
-            LoadAlign(x, bAddr);
-            Muls(x, x, -1.0f, all);
-            Exp(e, x, all);
-            Duplicate(one, 1.0f, all);
-            Add(e, e, one, all);
-            Div(out, one, e, all);
-            Muls(out, out, betaScale, all);
-            StoreAlign(bAddr, out, all);
-        }
+        LoadAlign(x, bAddr);
+        Muls(x, x, -1.0f, all);
+        Exp(e, x, all);
+        Duplicate(one, 1.0f, all);
+        Add(e, e, one, all);
+        Div(out, one, e, all);
+        Muls(out, out, betaScale, all);
+        StoreAlign(bAddr, out, all);
     }
 }
 
-template <bool UseExp2>
 __aicore__ inline void CumsumEnergyVF(LocalTensor<float> &g,
                                       LocalTensor<float> &energy,
                                       LocalTensor<float> &energyRecip,
@@ -168,9 +164,6 @@ __aicore__ inline void CumsumEnergyVF(LocalTensor<float> &g,
         RegTensor<float> value, gathered;
         RegTensor<uint32_t> index;
         LoadAlign(value, gAddr);
-        if constexpr (UseExp2) {
-            Muls(value, value, kChunk64RcpLn2, all);
-        }
         for (uint16_t stage = 0; stage < 6; ++stage) {
             LoadAlign(index, sAddr + static_cast<uint32_t>(stage) * 64);
             Gather(gathered, value, index);
@@ -181,30 +174,12 @@ __aicore__ inline void CumsumEnergyVF(LocalTensor<float> &g,
             Add<float, MaskMergeMode::MERGING>(value, value, gathered, active);
         }
         StoreAlign(gAddr, value, all);
-        if constexpr (UseExp2) {
-            Muls(value, value, kChunk64Ln2, all);
-        }
         Exp(value, value, all);
         StoreAlign(eAddr, value, all);
         RegTensor<float> one, reciprocal;
         Duplicate(one, 1.0f, all);
         Div(reciprocal, one, value, all);
         StoreAlign(rAddr, reciprocal, all);
-    }
-}
-
-// Convert the log2-unit internal cumsum to the natural-unit public contract.
-__aicore__ inline void CumsumToNaturalVF(LocalTensor<float> &dst, LocalTensor<float> &src)
-{
-    __ubuf__ float *dAddr = reinterpret_cast<__ubuf__ float *>(dst.GetPhyAddr());
-    __ubuf__ float *sAddr = reinterpret_cast<__ubuf__ float *>(src.GetPhyAddr());
-    __VEC_SCOPE__
-    {
-        MaskReg all = CreateMask<float, MaskPattern::ALL>();
-        RegTensor<float> value;
-        LoadAlign(value, sAddr);
-        Muls(value, value, kChunk64Ln2, all);
-        StoreAlign(dAddr, value, all);
     }
 }
 
@@ -310,7 +285,6 @@ __aicore__ inline void ScaleVbNzVF(LocalTensor<bfloat16_t> &v,
 }
 
 // Build the full 64x64 pairwise gate-ratio matrix once per chunk.
-template <bool UseExp2>
 __aicore__ inline void GateRatioVF(LocalTensor<float> &ratio,
                                    LocalTensor<float> &g,
                                    LocalTensor<float> &energy,
@@ -337,9 +311,6 @@ __aicore__ inline void GateRatioVF(LocalTensor<float> &ratio,
             } else {
                 LoadAlign<float, LoadDist::DIST_BRC_B32>(gI, gAddr + row);
                 Sub(diff, gI, invJ, all);
-                if constexpr (UseExp2) {
-                    Muls(diff, diff, kChunk64Ln2, all);
-                }
                 Exp(value, diff, all);
             }
             StoreAlign(r + static_cast<uint32_t>(row) * 64, value, all);
@@ -548,7 +519,6 @@ __aicore__ inline void KHatKbgNzVF(LocalTensor<bfloat16_t> &kHat,
     }
 }
 
-template <bool UseExp2>
 __aicore__ inline void DecayVF(LocalTensor<float> &decay,
                                LocalTensor<float> &g,
                                LocalTensor<float> &energyRecip,
@@ -570,9 +540,6 @@ __aicore__ inline void DecayVF(LocalTensor<float> &decay,
         } else {
             LoadAlign(values, gAddr + firstRow);
             Sub(diff, last, values, lanes);
-            if constexpr (UseExp2) {
-                Muls(diff, diff, kChunk64Ln2, lanes);
-            }
             Exp(scale, diff, lanes);
         }
         StoreAlign(dAddr + firstRow, scale, lanes);
@@ -671,24 +638,6 @@ __aicore__ inline void StateAddD64VF(LocalTensor<float> &state,
 }
 
 // Public state is ND. Convert only at chain boundaries; each chunk keeps NZ.
-__aicore__ inline void Bf16NdToPanels(LocalTensor<bfloat16_t> nz,
-                                      LocalTensor<bfloat16_t> nd)
-{
-    __ubuf__ bfloat16_t *nAddr = reinterpret_cast<__ubuf__ bfloat16_t *>(nd.GetPhyAddr());
-    __ubuf__ bfloat16_t *zAddr = reinterpret_cast<__ubuf__ bfloat16_t *>(nz.GetPhyAddr());
-    __VEC_SCOPE__
-    {
-        uint32_t n128 = 128;
-        MaskReg m128 = UpdateMask<bfloat16_t>(n128);
-        for (uint16_t row = 0; row < 64; ++row) {
-            RegTensor<bfloat16_t> value;
-            LoadAlign(value, nAddr + static_cast<uint32_t>(row) * kDim);
-            StoreAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(
-                zAddr + static_cast<uint32_t>(row) * 16, value, 64, m128);
-        }
-    }
-}
-
 __aicore__ inline void Bf16PanelsToNd(LocalTensor<bfloat16_t> nd,
                                       LocalTensor<bfloat16_t> nz)
 {

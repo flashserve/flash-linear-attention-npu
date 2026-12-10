@@ -74,10 +74,10 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwd(
 | `layout` | string | `BNSD`、`BSND`、`NTD`、`TND`；公开入口默认 `BNSD` |
 | `scale` | float | `None` 时取 `K ** -0.5` |
 | `chunk_size` | int64 | 融合路径只接受 `64`；`32` 和 `128` 走各自既有路径 |
-| `use_exp2` | bool | 控制门控 `exp2` 域；融合路径支持 true/false |
-| `use_qk_l2norm_in_kernel` | bool | 控制核内 Q/K L2Norm；融合路径支持 true/false |
+| `use_exp2` | bool | 控制门控 `exp2` 域；key64 融合路径固定为 false，其它合法组合回退 |
+| `use_qk_l2norm_in_kernel` | bool | 控制核内 Q/K L2Norm；key64 融合路径固定为 true，其它合法组合回退 |
 | `use_gate_in_kernel` | bool | 融合路径必须为 false；当前 Python 入口拒绝 true |
-| `use_beta_sigmoid_in_kernel` | bool | 为 true 时 Python 入口分配并返回 `beta_eff`；核内 beta sigmoid 与 `betaEffOut` 非空绑定 |
+| `use_beta_sigmoid_in_kernel` | bool | key64 融合路径固定为 true 并要求 `beta_eff` 输出；为 true 时 Python 入口分配并返回 `beta_eff` |
 | `allow_neg_eigval` | bool | 为 true 时要求 `beta_eff` 输出非空 |
 | `disable_recompute` | bool | 为 true 时导出 `g_cumsum`、`A` 以及可用的 Q/K hat/rstd；为 false 时这些槽位为 None |
 | `output_final_state` | bool | 必须与 `finalStateOutOptional` 的物理存在性一致 |
@@ -89,6 +89,7 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwd(
 - `chunk_size == 64`，SoC 为 Ascend 950 / arch35；
 - `q/k/v` 为 BF16，`K=V=128`，`Hv % Hk == 0` 且 `Hv/Hk` 为任意正整数；
 - `a_log`、`dt_bias` 均为空；
+- 固定 `use_qk_l2norm=true`、`use_exp2=false`、`use_beta_sigmoid=true`，并提供 `beta_eff` 输出；
 - `o` 为连续 ND 且 view offset 为 0。
 
 `o` 之外的扩展输出是否参与选择由调用方是否传入对应可选输出决定；不匹配上述条件的调用保持
@@ -130,7 +131,7 @@ ACLNN 返回码：
 ## 兼容性
 
 - 公开 `torch_custom` 十元组与 `aclnnChunkGatedDeltaRuleFwd` ABI 相对 main 不变；本路径只追加
-  `fused_prepare`、`use_qk_l2norm`、`use_exp2`、`use_beta_sigmoid`、`output_a` 五个内部属性。
+  `fused_prepare`、`output_a` 两个内部属性，计算语义由固定 key64 合约确定。
 - chunk32 使用 main 的实现；Phase6 的 key 1/2/301 及其 workspace 布局不变。
 - A2/A3 的 `arch22` 实现相对 main 无差异；A6 行为不变。
 - 所有不匹配融合选择条件的调用保留既有 prepare/H/O 或 Phase6 分派与校验。

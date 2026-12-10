@@ -731,16 +731,10 @@ private:
         if (td_.hasDtBias != 0) {
             dtBias = gmDtBias_.GetValue(loc_.hv);
         }
-        if (td_.gateSoftplus != 0 || td_.betaSigmoid != 0) {
-            PrepareGateBetaVF(ubG_[gateSlot], ubBeta_[gateSlot], aLog, dtBias,
-                              td_.gateSoftplus != 0, td_.betaSigmoid != 0,
-                              td_.allowNegEigval != 0 ? 2.0f : 1.0f);
-        }
-        if (td_.useExp2 != 0) {
-            CumsumEnergyVF<true>(ubG_[gateSlot], ubEnergy_[gateSlot], ubEnergyRecip_[gateSlot], ubShift_);
-        } else {
-            CumsumEnergyVF<false>(ubG_[gateSlot], ubEnergy_[gateSlot], ubEnergyRecip_[gateSlot], ubShift_);
-        }
+        PrepareGateBetaVF(ubG_[gateSlot], ubBeta_[gateSlot], aLog, dtBias,
+                          td_.gateSoftplus != 0,
+                          td_.allowNegEigval != 0 ? 2.0f : 1.0f);
+        CumsumEnergyVF(ubG_[gateSlot], ubEnergy_[gateSlot], ubEnergyRecip_[gateSlot], ubShift_);
         SetFlag<HardEvent::V_S>(1);
         if (includeInitial) {
             LoadInitialState();
@@ -757,13 +751,8 @@ private:
         gateRatioSafe_ = GateRatioSafe(ubG_[gateSlot], ubScratch_, static_cast<uint32_t>(window.rows));
         const float gLast = ubG_[gateSlot].GetValue(window.rows - 1);
         const float lastEnergy = chunkDecay_[slot];
-        if (td_.useExp2 != 0) {
-            DecayVF<true>(ubDecay_[slot], ubG_[gateSlot], ubEnergyRecip_[gateSlot], gLast, lastEnergy,
-                          gateRatioSafe_, firstRow);
-        } else {
-            DecayVF<false>(ubDecay_[slot], ubG_[gateSlot], ubEnergyRecip_[gateSlot], gLast, lastEnergy,
-                           gateRatioSafe_, firstRow);
-        }
+        DecayVF(ubDecay_[slot], ubG_[gateSlot], ubEnergyRecip_[gateSlot], gLast, lastEnergy,
+                gateRatioSafe_, firstRow);
         // Publish decay now rather than draining all Vector work at its use.
         SetFlag<HardEvent::V_S>(2);
     }
@@ -1353,24 +1342,10 @@ private:
         const ChunkWindow window = ChunkWindow{loc_.tokenBegin + chunk * kChunk, loc_.chunks == 0 ? 0 : (chunk == loc_.chunks - 1 ? loc_.tailRows : kChunk)};
         const uint32_t rows = static_cast<uint32_t>(window.rows);
         const int64_t offset = (((loc_.batch) * (td_.valueHeads) + (loc_.hv)) * (td_.tokens) + (window.tokenStart));
-        const bool convertCumsum = td_.writeGCumsum != 0 && td_.useExp2 != 0;
-        LocalTensor<float> cumsumExport = ubScratch_[kChunk];
-        if (convertCumsum) {
-            // MTE3_MTE2 only protects the next raw-gate load.
-            if (cumsumExportReleaseArmed_) {
-            WaitFlag<HardEvent::MTE3_V>(kProdCumsumExportMte3Event);
-            cumsumExportReleaseArmed_ = false;
-        }
-            CumsumToNaturalVF(cumsumExport, ubG_[gateSlot]);
-        }
         SetFlag<HardEvent::V_MTE3>(3);
         WaitFlag<HardEvent::V_MTE3>(3);
         if (td_.writeGCumsum != 0) {
-            LocalTensor<float> cumsum = ubG_[gateSlot];
-            if (td_.useExp2 != 0) {
-                cumsum = cumsumExport;
-            }
-            CopyUbToGm(gmGCumsum_, offset, cumsum, rows);
+            CopyUbToGm(gmGCumsum_, offset, ubG_[gateSlot], rows);
         }
         if (td_.writeBetaEff != 0) {
             CopyUbToGm(gmBetaEff_, offset, ubBeta_[gateSlot], rows);
@@ -1380,13 +1355,6 @@ private:
         }
         SetFlag<HardEvent::MTE3_MTE2>(kProdGateExportReleaseEventIds[gateSlot]);
         gateExportReleaseArmed_[gateSlot] = true;
-        if (convertCumsum) {
-            if (cumsumExportReleaseArmed_) {
-            WaitFlag<HardEvent::MTE3_V>(kProdCumsumExportMte3Event);
-        }
-        SetFlag<HardEvent::MTE3_V>(kProdCumsumExportMte3Event);
-        cumsumExportReleaseArmed_ = true;
-        }
     }
 
     __aicore__ inline void DrainExportReleases()
@@ -1402,10 +1370,6 @@ private:
             WaitFlag<HardEvent::MTE3_MTE2>(kProdGateExportReleaseEventIds[gateSlot]);
             gateExportReleaseArmed_[gateSlot] = false;
         }
-        }
-        if (cumsumExportReleaseArmed_) {
-            WaitFlag<HardEvent::MTE3_V>(kProdCumsumExportMte3Event);
-            cumsumExportReleaseArmed_ = false;
         }
     }
 
@@ -1472,27 +1436,15 @@ private:
         if (td_.hasDtBias != 0) {
             dtBias = gmDtBias_.GetValue(loc_.hv);
         }
-        if (td_.gateSoftplus != 0 || td_.betaSigmoid != 0) {
-            PrepareGateBetaVF(ubG_[gateSlot], ubBeta_[gateSlot], aLog, dtBias,
-                              td_.gateSoftplus != 0, td_.betaSigmoid != 0,
-                              td_.allowNegEigval != 0 ? 2.0f : 1.0f);
-        }
-        if (td_.useExp2 != 0) {
-            CumsumEnergyVF<true>(ubG_[gateSlot], ubEnergy_[gateSlot],
-                                 ubEnergyRecip_[gateSlot], ubShift_);
-        } else {
-            CumsumEnergyVF<false>(ubG_[gateSlot], ubEnergy_[gateSlot],
-                                  ubEnergyRecip_[gateSlot], ubShift_);
-        }
+        PrepareGateBetaVF(ubG_[gateSlot], ubBeta_[gateSlot], aLog, dtBias,
+                          td_.gateSoftplus != 0,
+                          td_.allowNegEigval != 0 ? 2.0f : 1.0f);
+        CumsumEnergyVF(ubG_[gateSlot], ubEnergy_[gateSlot],
+                       ubEnergyRecip_[gateSlot], ubShift_);
         const bool useEnergyRatio = GateRatioSafe(
             ubG_[gateSlot], ubScratch_, static_cast<uint32_t>(window.rows));
-        if (td_.useExp2 != 0) {
-            GateRatioVF<true>(ubRatio_[ratioSlot], ubG_[gateSlot], ubEnergy_[gateSlot],
-                              ubEnergyRecip_[gateSlot], useEnergyRatio);
-        } else {
-            GateRatioVF<false>(ubRatio_[ratioSlot], ubG_[gateSlot], ubEnergy_[gateSlot],
-                               ubEnergyRecip_[gateSlot], useEnergyRatio);
-        }
+        GateRatioVF(ubRatio_[ratioSlot], ubG_[gateSlot], ubEnergy_[gateSlot],
+                    ubEnergyRecip_[gateSlot], useEnergyRatio);
     }
 
     __aicore__ inline void PrepareQInputs(int64_t chunk)
@@ -1503,11 +1455,7 @@ private:
         const uint32_t l1Slot = (static_cast<uint32_t>(((chunk) >> 1) % 3) * 2 + static_cast<uint32_t>((chunk) & 1));
         const int32_t eventBase = static_cast<int32_t>(slot * 3);
         WaitFlag<HardEvent::MTE2_V>(eventBase + 2);
-        if (td_.useQkL2norm != 0) {
-            NormalizeRowsNzVF(ubQ_[slot], ubQHat_[slot], ubKRstd_[gateSlot]);
-        } else {
-            Bf16NdToPanels(ubQHat_[slot], ubQ_[slot]);
-        }
+        NormalizeRowsNzVF(ubQ_[slot], ubQHat_[slot], ubKRstd_[gateSlot]);
         SetFlag<HardEvent::V_MTE3>(1);
         WaitFlag<HardEvent::V_MTE3>(1);
         CopyNzToL1(l1QHat_[l1Slot], ubQHat_[slot], kChunk, kDim, kChunk, 0);
@@ -1531,11 +1479,7 @@ private:
         const uint32_t l1Slot = (static_cast<uint32_t>(((chunk) >> 1) % 3) * 2 + static_cast<uint32_t>((chunk) & 1));
         const int32_t eventBase = static_cast<int32_t>(slot * 3);
         WaitFlag<HardEvent::MTE2_V>(eventBase);
-        if (td_.useQkL2norm != 0) {
-            NormalizeRowsNzVF(ubK_[slot], ubKHat_[slot], ubKRstd_[gateSlot]);
-        } else {
-            Bf16NdToPanels(ubKHat_[slot], ubK_[slot]);
-        }
+        NormalizeRowsNzVF(ubK_[slot], ubKHat_[slot], ubKRstd_[gateSlot]);
         SetFlag<HardEvent::V_MTE3>(0);
         WaitFlag<HardEvent::V_MTE3>(0);
         CopyNzToL1(l1K_[l1Slot], ubKHat_[slot], kChunk, kDim, kChunk, 0);
@@ -1574,6 +1518,9 @@ private:
         const ChunkWindow window = ChunkWindow{loc_.tokenBegin + chunk * kChunk, loc_.chunks == 0 ? 0 : (chunk == loc_.chunks - 1 ? loc_.tailRows : kChunk)};
         const uint32_t rows = static_cast<uint32_t>(window.rows);
         Bf16PanelsToNd(ubK_[slot], ubKHat_[slot]);
+        // The ND conversion reuses the raw-K UB; MTE3 must not read it early.
+        SetFlag<HardEvent::V_MTE3>(0);
+        WaitFlag<HardEvent::V_MTE3>(0);
         CopyUbToGm(gmKHat_, (((loc_.batch) * (td_.keyHeads) + (loc_.kh)) * (td_.tokens) + (window.tokenStart)) * (kDim),
                    ubK_[slot], rows * static_cast<uint32_t>(kDim));
         CopyUbToGm(gmKRstd_, (((loc_.batch) * (td_.keyHeads) + (loc_.kh)) * (td_.tokens) + (window.tokenStart)),
@@ -1666,7 +1613,6 @@ private:
     uint32_t sub_{0};
     bool exportReleaseArmed_[2]{false, false};
     bool gateExportReleaseArmed_[3]{false, false, false};
-    bool cumsumExportReleaseArmed_{false};
 
     GlobalTensor<bfloat16_t> gmK_, gmQ_, gmT_, gmAPrime_, gmNormQ_, gmNormK_;
     GlobalTensor<bfloat16_t> gmQHat_, gmKHat_;

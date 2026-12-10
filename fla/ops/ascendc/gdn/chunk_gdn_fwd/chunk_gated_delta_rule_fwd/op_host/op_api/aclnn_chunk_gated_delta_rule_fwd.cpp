@@ -175,10 +175,10 @@ static bool UseChunk64FusedPath(const ChunkGatedDeltaRuleFwdParams &params)
 {
     int64_t hq = 0;
     int64_t hv = 0;
-    // Match chunk32: every positive integer Hv/Hk is accepted. Physical tensor
-    // sizes and the tiling task-count checks still bound representable shapes.
-    // The fused kernel has no gate-in-kernel inputs and writes o directly.
+    // Fixed key64 computes L2Norm + natural-exp gates + beta sigmoid and
+    // accepts every positive integer Hv/Hk. Other combinations use fallback.
     return IsAscend950() && GetA5Chunk64Heads(params, hq, hv) && hv >= hq && hv % hq == 0 &&
+           params.useQkL2norm && !params.useExp2 && params.betaEffOutOptional != nullptr &&
            params.aLogOptional == nullptr && params.dtBiasOptional == nullptr &&
            params.oOut != nullptr && IsContiguous(params.oOut) && params.oOut->GetViewOffset() == 0;
 }
@@ -1510,22 +1510,12 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
 
         const aclTensor *gCumsumBht = executorPtr->AllocTensor(scalarHvShape, DataType::DT_FLOAT, Format::FORMAT_ND);
         const aclTensor *a = executorPtr->AllocTensor(aShape, dtype, Format::FORMAT_ND);
-        const aclTensor *qHat = params.useQkL2norm
-                                    ? executorPtr->AllocTensor(qkShape, dtype, Format::FORMAT_ND)
-                                    : nullptr;
-        const aclTensor *kHat = params.useQkL2norm
-                                    ? executorPtr->AllocTensor(qkShape, dtype, Format::FORMAT_ND)
-                                    : nullptr;
-        const aclTensor *qRstd = params.useQkL2norm
-                                     ? executorPtr->AllocTensor(scalarQkShape, DataType::DT_FLOAT, Format::FORMAT_ND)
-                                     : nullptr;
-        const aclTensor *kRstd = params.useQkL2norm
-                                     ? executorPtr->AllocTensor(scalarQkShape, DataType::DT_FLOAT, Format::FORMAT_ND)
-                                     : nullptr;
-        const aclTensor *betaEffBht = params.betaEffOutOptional == nullptr
-                                          ? nullptr
-                                          : executorPtr->AllocTensor(scalarHvShape, DataType::DT_FLOAT,
-                                                                     Format::FORMAT_ND);
+        const aclTensor *qHat = executorPtr->AllocTensor(qkShape, dtype, Format::FORMAT_ND);
+        const aclTensor *kHat = executorPtr->AllocTensor(qkShape, dtype, Format::FORMAT_ND);
+        const aclTensor *qRstd = executorPtr->AllocTensor(scalarQkShape, DataType::DT_FLOAT, Format::FORMAT_ND);
+        const aclTensor *kRstd = executorPtr->AllocTensor(scalarQkShape, DataType::DT_FLOAT, Format::FORMAT_ND);
+        const aclTensor *betaEffBht = executorPtr->AllocTensor(
+            scalarHvShape, DataType::DT_FLOAT, Format::FORMAT_ND);
         const aclTensor *h = params.hOutOptional == nullptr
                                  ? executorPtr->AllocTensor(MakeShape({1}), dtype, Format::FORMAT_ND)
                                  : executorPtr->AllocTensor(hShape, dtype, Format::FORMAT_ND);
@@ -1533,9 +1523,8 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
                                           ? executorPtr->AllocTensor(stateShape, stateDtype, Format::FORMAT_ND)
                                           : params.finalStateOutOptional;
         OP_CHECK_IF(!(gCumsumBht != nullptr && a != nullptr && h != nullptr && finalState != nullptr &&
-                      (!params.useQkL2norm ||
-                       (qHat != nullptr && kHat != nullptr && qRstd != nullptr && kRstd != nullptr)) &&
-                      (params.betaEffOutOptional == nullptr || betaEffBht != nullptr)),
+                      qHat != nullptr && kHat != nullptr && qRstd != nullptr && kRstd != nullptr &&
+                      betaEffBht != nullptr),
                     OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
                         OP_NAME, "fusedIntermediate", "required intermediate tensor allocation failed"),
                     return static_cast<aclnnStatus>(169103));
@@ -1561,7 +1550,6 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
             params.oOut, finalState, gCumsumBht, a, 0, 0, 1,
             params.stateVFirst, params.allowNegEigval,
             qHat, kHat, qRstd, kRstd, h, betaEffBht,
-            params.useQkL2norm, params.useExp2, params.betaEffOutOptional != nullptr,
             params.aOutOptional != nullptr, params.hOutOptional != nullptr,
             params.qHatOutOptional != nullptr || params.kHatOutOptional != nullptr ||
                 params.qRstdOutOptional != nullptr || params.kRstdOutOptional != nullptr,

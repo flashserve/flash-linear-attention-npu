@@ -28,9 +28,7 @@ struct FusedTilingData {
     uint32_t maxChunks;
     uint32_t launchGroups;
     uint32_t gateSoftplus;
-    uint32_t betaSigmoid;
     uint32_t allowNegEigval;
-    uint32_t useExp2;
     uint32_t outputA;
     uint32_t storeFinalState;
     uint32_t stateVFirst;
@@ -40,11 +38,11 @@ struct FusedTilingData {
     uint32_t hasDtBias;
     uint32_t reserved;
     uint32_t writeH;
-    uint32_t useQkL2norm;
     uint32_t writeQHat;
     uint32_t writeGCumsum;
     uint32_t writeBetaEff;
     uint32_t alignmentPadding;
+    uint32_t fixedModePadding;
 };
 
 static_assert(sizeof(FusedTilingData) % sizeof(uint64_t) == 0,
