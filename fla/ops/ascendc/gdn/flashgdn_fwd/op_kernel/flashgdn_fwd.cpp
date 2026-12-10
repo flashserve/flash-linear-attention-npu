@@ -52,7 +52,7 @@ __aicore__ inline bool ValidContract(const __gm__ FlashGdnFwdTilingData &t)
         h.kHeadDim == kHeadDim && h.vHeadDim == kHeadDim && h.chunkSize == kChunkSize &&
         h.useInitialState == static_cast<bool>(t.hasInitialState) && h.storeFinalState &&
         h.layout == ((t.tokenMajorMask & 2) ? GDN::FwdHLayout::BSND : GDN::FwdHLayout::BNSD) &&
-        (h.gatedEngine == 0 || h.gatedEngine == 1) &&
+        h.gatedEngine == 1 &&
         o.shapeBatch == h.shapeBatch && o.tokenBatch == h.tokenBatch && o.isVariedLen == h.isVariedLen &&
         o.seqlen == h.seqlen && o.kNumHead == h.kNumHead && o.vNumHead == h.vNumHead &&
         o.kHeadDim == kHeadDim && o.vHeadDim == kHeadDim && o.chunkSize == kChunkSize &&
@@ -85,13 +85,13 @@ __aicore__ inline void PrepareFullDomain(const __gm__ FlashGdnFwdTilingData &t, 
     args.isVarlen = p.isVarlen;
     // 与独立 Prepare 相同：有效 FP32 beta、自然对数增量 g、无额外激活或归一化。
     if (t.tokenMajorMask == 24) {
-        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, 64, 0, false, true>(args);
+        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 0, false, true>(args);
     } else if ((t.tokenMajorMask & 30) == 30) {
-        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, 64, 1, false, true>(args);
+        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 1, false, true>(args);
     } else if ((t.tokenMajorMask & 6) == 6) {
-        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, 64, 1, false>(args);
+        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 1, false>(args);
     } else {
-        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, 64, 0, false>(args);
+        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 0, false>(args);
     }
 }
 
@@ -117,11 +117,7 @@ __aicore__ inline void OutputFullDomain(const __gm__ FlashGdnFwdTilingData &t, G
         RunPhysicalO<false, true>(t, user, q, k, cu, indices, output, local);
         return;
     }
-    Catlass::Gemm::Kernel::GDNFwdOKernel<bfloat16_t, float, float, true> kernel;
-    kernel.Init(q, k, user + t.vNewOffset, user + t.hOffset,
-                user + t.gCumsumOffset, t.isVarlen ? cu : nullptr, t.isVarlen ? indices : nullptr, output,
-                &local, user + t.scratchOffset);
-    kernel.Process();
+    RunPhysicalO<false, false>(t, user, q, k, cu, indices, output, local);
 }
 
 // 原生 H 只调度非空序列。保持空序列的 FP32 末态，普通输入由 host 标志直接跳过。

@@ -5,8 +5,6 @@
 
 #include "flashgdn_fwd_tiling_data.h"
 #include FLA_FLASHGDN_DEPENDENCY(chunk_fwd_h/op_kernel/chunk_fwd_h_policy.h)
-#include FLA_FLASHGDN_DEPENDENCY(chunk_fwd_h/op_kernel/arch22/chunk_fwd_h_cube.h)
-#include FLA_FLASHGDN_DEPENDENCY(chunk_fwd_h/op_kernel/arch22/chunk_fwd_h_vec.h)
 
 // 原 gated 工具头用 #ifndef 检查宏，但 O 已定义同名的 constexpr。
 // 仅在此 include 内把其固定的两路 preload 常量展开为 2，避免重复定义。
@@ -26,32 +24,15 @@
 
 namespace FlashGdn {
 
-// 与 chunk_fwd_h.cpp 的 RunFwdHTyped 在 arch22 上保持同一分派顺序。
-// 仅编排模板，不复制 Prepare/H/O 中的计算、舍入或同步实现。
-template <bool DenseT16>
+// gated preload 的 scheduler、V1 和 V2 均使用 tiling.chunkSize：每 32 token
+// 生成一次 Vnew、更新一次 FP32 state，并发布下一块所需的 BF16 H。
+// 通用 Cube/Vec 的 FWD_H_CHUNK 固定为 64，本入口只实例化实际 gated 路径。
 __aicore__ inline void RunChunkFwdHCore(const GDN::FwdHKernelArgs &args)
 {
-    using Policy = GDN::FwdHCompilePolicy<GDN::FwdHGateMode::SCALAR_G, false, true, true, DenseT16>;
-    if (GDN::RunFwdHGatedDispatch<float, Policy, false>(args)) {
-        return;
-    }
-    if ASCEND_IS_AIC {
-        const bool hasCubeWork = args.tiling.useInitialState || Policy::STORE_FINAL ||
-            args.tiling.seqlen > static_cast<uint32_t>(GDN::FWD_H_CHUNK);
-        if (!hasCubeWork) {
-            return;
-        }
-        AscendC::TPipe pipe;
-        GDN::ChunkFwdHCubeArch22<Policy, false> cube;
-        cube.Init(args);
-        cube.Process();
-    }
-    if ASCEND_IS_AIV {
-        AscendC::TPipe pipe;
-        GDN::ChunkFwdHVecArch22<float, Policy, false> vec;
-        vec.Init(args);
-        vec.Process();
-    }
+    static_assert(kChunkSize == 32, "FlashGDN H uses the BT32 gated preload contract");
+    if (args.tiling.chunkSize != kChunkSize || args.tiling.gatedEngine != 1) return;
+    using Policy = GDN::FwdHCompilePolicy<GDN::FwdHGateMode::SCALAR_G, false, true, true>;
+    GDN::RunFwdHGatedDispatch<float, Policy, false>(args);
 }
 
 __aicore__ inline void StateFullDomain(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR user,
@@ -95,13 +76,7 @@ __aicore__ inline void StateFullDomain(const __gm__ FlashGdnFwdTilingData &t, GM
     if (args.tiling.coreBoundCount > GDN::FWD_H_MAX_CORE_BOUNDS) args.tiling.coreBoundCount = 0;
     args.tiling.coreBoundsGm = h.coreTaskBounds;
     args.tiling.gatedEngine = static_cast<uint32_t>(h.gatedEngine);
-    // 与原 ChunkFwdH tiling 的 dense-T16 条件相同；gated 分支先于该通用模板生效。
-    const uint64_t tasks = static_cast<uint64_t>(args.tiling.batch) * args.tiling.vNumHead;
-    if (!args.tiling.isVariedLen && tasks <= 2ULL * AscendC::GetBlockNum()) {
-        RunChunkFwdHCore<true>(args);
-    } else {
-        RunChunkFwdHCore<false>(args);
-    }
+    RunChunkFwdHCore(args);
 }
 
 } // namespace FlashGdn

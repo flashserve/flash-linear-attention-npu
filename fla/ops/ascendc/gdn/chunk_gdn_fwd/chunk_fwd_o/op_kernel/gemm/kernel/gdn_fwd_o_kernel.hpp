@@ -111,10 +111,14 @@ template<
     typename G_TYPE,
     typename WORKSPACE_TYPE,
     bool OutputTokenFirst = false,
-    typename QkInputLayout = GDNFwdOHeadMajorQkLayout, bool OverlapDense = false
+    typename QkInputLayout = GDNFwdOHeadMajorQkLayout, bool OverlapDense = false,
+    uint32_t ChunkRows = 0
 >
 class GDNFwdOKernel {
 public:
+    // 0 保留原生 64/128 的模板与运行时选择；融合 BT32 显式实例化 32。
+    static_assert(ChunkRows == 0 || ChunkRows == 32, "Supported fixed O chunk template");
+    static constexpr uint32_t MASK_TILE_N = ChunkRows == 32 ? 32 : 64;
 
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
     using ArchTag = Arch::Ascend950;
@@ -127,12 +131,14 @@ public:
     using VecScheduler = typename Catlass::Gemm::Block::BlockSchedulerGdnFwdOVec;
 
     using DispatchPolicyTla = Gemm::MmadPingpongTlaMulti<ArchTag, true, false>;
-    using L1TileShapeQKTla = Shape<_128, _128, _128>;
+    using ChunkTileM = tla::Int<ChunkRows == 32 ? 32 : 128>;
+    using ChunkTileQkN = tla::Int<ChunkRows == 32 ? 32 : 128>;
+    using L1TileShapeQKTla = Shape<ChunkTileM, ChunkTileQkN, _128>;
     using L0TileShapeQKTla = L1TileShapeQKTla;
-    using L1TileShapeV128Tla = Shape<_128, _128, _128>;
+    using L1TileShapeV128Tla = Shape<ChunkTileM, _128, _128>;
     using L0TileShapeV128Tla = L1TileShapeV128Tla;
-    using L1TileShapeV256Tla = Shape<_128, _256, _128>;
-    using L0TileShapeV256Tla = Shape<_128, _256, _64>;
+    using L1TileShapeV256Tla = Shape<ChunkTileM, _256, _128>;
+    using L0TileShapeV256Tla = Shape<ChunkTileM, _256, _64>;
     using QType = Gemm::GemmType<INPUT_TYPE, layout::RowMajor>;
     using KType = Gemm::GemmType<INPUT_TYPE, layout::ColumnMajor>;
     using AttenType = Gemm::GemmType<WORKSPACE_TYPE, layout::RowMajor>;
@@ -173,7 +179,8 @@ public:
         /* L1B_STAGES */ 1,
         /* L0A_STAGES */ 2,
         /* L0B_STAGES */ 2>;
-    using L1TileShapeOvlTla = Shape<_64, _128, _128>;
+    using OverlapTileM = tla::Int<ChunkRows == 32 ? 32 : 64>;
+    using L1TileShapeOvlTla = Shape<OverlapTileM, _128, _128>;
     using L0TileShapeOvlTla = L1TileShapeOvlTla;
     using BlockMmadQKOvl = Gemm::Block::BlockMmadTlaPipelined<DispatchPolicyTlaOvl, L1TileShapeOvlTla, L0TileShapeOvlTla, INPUT_TYPE, INPUT_TYPE, WORKSPACE_TYPE, void, TileCopyQK>;
     using BlockMmadQHOvl = Gemm::Block::BlockMmadTlaPipelined<DispatchPolicyTlaOvl, L1TileShapeOvlTla, L0TileShapeOvlTla, INPUT_TYPE, INPUT_TYPE, WORKSPACE_TYPE, void, TileCopyQH>;
@@ -186,7 +193,7 @@ public:
 #endif
 
     // vec 1
-    using DispatchPolicyGDNFwdOQkmask = Epilogue::EpilogueAtlasGDNFwdOQkmask;
+    using DispatchPolicyGDNFwdOQkmask = Epilogue::EpilogueAtlasGDNFwdOQkmaskChunk<MASK_TILE_N>;
     using EpilogueGDNFwdOQkmask = Epilogue::Block::BlockEpilogue<DispatchPolicyGDNFwdOQkmask, AttenMaskedType, GType, AttenType, MaskType>;
 
     // vec 2
@@ -429,20 +436,24 @@ public:
 #endif
 
     __aicore__ inline void Process() {
+        if constexpr (ChunkRows != 0) {
+            if (chunkSize != ChunkRows) return;
+        }
         if ASCEND_IS_AIC {
             uint32_t coreIdx = AscendC::GetBlockIdx();
             uint32_t coreNum = AscendC::GetBlockNum();
 
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
-            // 重叠路径守卫：仅 chunkSize 64/128、vHeadDim/kHeadDim<=128、序列数达标的
-            // varlen 启用；定长和单序列 varlen 无重叠收益，走原串行路径
+            // BT32 使用独立的 32 行 tile；原生实例保留 64/128 分派。
+            // 多序列 varlen 及显式 OverlapDense 实例复用同一重叠协议。
             constexpr uint32_t OVERLAP_MIN_VARLEN_SEQS = 4;
-            const bool useOverlapPath = (chunkSize == 64 || chunkSize == 128) && (vHeadDim <= 128) &&
+            const bool useOverlapPath = ((ChunkRows == 32 && chunkSize == 32) ||
+                                         chunkSize == 64 || chunkSize == 128) && (vHeadDim <= 128) &&
                                          (kHeadDim <= 128) && ((isVariedLen == 0 && OverlapDense) || ((isVariedLen != 0) &&
                                          (tokenBatch >= OVERLAP_MIN_VARLEN_SEQS)));
             if (useOverlapPath) {
-                if (chunkSize == 64) {
-                    // chunk64：L1 分区与 L0C 槽均由 tile 形状推导（L0C 三槽不相交）
+                if (chunkSize <= 64) {
+                    // chunk32/64：L1 分区与 L0C 三槽均由实际模板形状推导。
                     ProcessOverlapVarlen<BlockMmadQKOvl, BlockMmadQHOvl, BlockMmadAttenVNEWOvl,
                         BlockMmadQKOvl::L1A_TILE_SIZE + BlockMmadQKOvl::L1B_TILE_SIZE,
                         BlockMmadQKOvl::L0C_TILE_SIZE, BlockMmadQKOvl::L0C_TILE_SIZE * 2>(coreIdx, coreNum);
@@ -600,9 +611,11 @@ public:
             Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vecBlockScheduler.vec2Done[1]);
 
             AscendC::LocalTensor<float> maskUbTensor = resource.ubBuf.template GetBufferByByte<float>(0);
-            AscendC::Duplicate<float>(maskUbTensor, (float)0.0, 64*64);
+            AscendC::Duplicate<float>(maskUbTensor, (float)0.0, MASK_TILE_N * MASK_TILE_N);
             AscendC::PipeBarrier<PIPE_V>();
-            for(uint32_t i = 0; i < 64; ++ i) AscendC::Duplicate<float>(maskUbTensor[i * 64], (float)1.0, i + 1);
+            for(uint32_t i = 0; i < MASK_TILE_N; ++ i) {
+                AscendC::Duplicate<float>(maskUbTensor[i * MASK_TILE_N], (float)1.0, i + 1);
+            }
             AscendC::PipeBarrier<PIPE_V>();
 
             bool needRun = false;

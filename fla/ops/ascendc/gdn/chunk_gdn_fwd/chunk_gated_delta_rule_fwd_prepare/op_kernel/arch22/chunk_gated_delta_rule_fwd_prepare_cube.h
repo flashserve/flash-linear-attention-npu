@@ -305,7 +305,8 @@ public:
     template <int S>
     __aicore__ inline void Merge(const Chunk &c, uint32_t slot, uint32_t activeHeads)
     {
-        static_assert(S == 16 || S == 32 || S == 64);
+        static_assert((S == 16 || S == 32 || S == 64) && 2 * S <= BT,
+            "Merge must fit one binary level of the current chunk");
         // 整包 AIV 写已由入口 ready 关闭；ENTIRE_DATA_CACHE 覆盖所有 head，
         // 无需在互不重叠的 head 记录之间重复清理和 DDR 屏障。
         Invalidate(Gm<float>(Head(slot, 0), p_.slotBytes / sizeof(float)));

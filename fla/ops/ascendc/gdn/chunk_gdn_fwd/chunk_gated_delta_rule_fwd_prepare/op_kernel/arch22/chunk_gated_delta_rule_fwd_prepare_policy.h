@@ -51,8 +51,9 @@ GDN_UP_CONSTEXPR WorkspaceLayout MakeWorkspaceLayout(uint64_t bt, uint64_t v, ui
     p.hkPerTask = Max(1, p.taskHeadCapacity / g);
     p.xOffset = 0;
     p.d0Offset = bt * bt * sizeof(float);
-    p.d1Offset = p.d0Offset + bt * (bt == 64 ? 16 : 64) * sizeof(float);
-    p.resultOffset = p.d1Offset + bt * 32 * sizeof(float);
+    p.d1Offset = p.d0Offset + bt * (bt <= 64 ? 16 : 64) * sizeof(float);
+    // BT32 的两个 16 叶仅合成一次；没有供下一层读取的 D32 GM 记录。
+    p.resultOffset = p.d1Offset + (bt == 32 ? 0 : bt * 32 * sizeof(float));
     const uint64_t solveEnd = p.resultOffset + bt * bt / 4 * sizeof(float);
     p.kbgOffset = Align512(solveEnd);
     p.vbOffset = p.kbgOffset + bt * 128 * 2;

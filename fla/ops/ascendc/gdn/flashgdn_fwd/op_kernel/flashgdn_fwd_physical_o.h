@@ -63,7 +63,8 @@ __aicore__ inline void RunPhysicalO(const __gm__ FlashGdnFwdTilingData &t, GM_AD
                                    GM_ADDR output, const GDN::ChunkFwdOTilingData &local)
 {
     using InputLayout = PhysicalOQkInputLayout<QTokenMajor, KTokenMajor>;
-    Catlass::Gemm::Kernel::GDNFwdOKernel<bfloat16_t, float, float, true, InputLayout, true> kernel;
+    static_assert(kChunkSize == 32, "FlashGDN O uses the same BT32 chunk indices as H");
+    Catlass::Gemm::Kernel::GDNFwdOKernel<bfloat16_t, float, float, true, InputLayout, true, 32> kernel;
     kernel.Init(q, k, user + t.vNewOffset, user + t.hOffset,
                 user + t.gCumsumOffset, t.isVarlen ? cu : nullptr, t.isVarlen ? indices : nullptr, output,
                 &local, user + t.scratchOffset);

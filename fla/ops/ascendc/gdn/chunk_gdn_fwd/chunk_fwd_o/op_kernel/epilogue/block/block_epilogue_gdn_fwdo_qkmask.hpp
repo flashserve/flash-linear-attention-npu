@@ -19,20 +19,18 @@
 
 namespace Catlass::Epilogue::Block {
 
-// 掩码 tile 宽度：掩码张量是 MASK_TILE_N×MASK_TILE_N 的下三角，因果列边界也在此处
-constexpr uint32_t MASK_TILE_N = 64;
-
 // 因果掩码 tile 化：对 Sub/Mins/Exp 之后的 upTensor 施加 tril 掩码并清零远未来列，
 // 与原 8 对齐带状方案逐位等价（两边谓词都是 j <= absRow）。按绝对行号 absRow 分段：
 // 段 A（absRow<MASK_TILE_N）左 tile 乘 tril[absRow]、右 tile 置零；段 B（更低的行）
 // 左 tile 恒因果不动，仅右 tile 乘 tril[absRow-MASK_TILE_N]。基址均按减前 clamp 的
 // 非负量计算。
+template <uint32_t MASK_TILE_N = 64>
 CATLASS_DEVICE inline void QkmaskCausalMaskTile(
     AscendC::LocalTensor<float> &upTensor,      // gbrcUpUbTensor（Sub 结果，行主序 m×N）
     AscendC::LocalTensor<float> &maskTensor,    // maskUbTensor（tril，MASK_TILE_N 见方）
     uint32_t gbrcStart,                         // 本段起始绝对行号
     uint32_t m,                                 // 本段行数（0 允许，直接返回）
-    uint32_t alignedNActual)                    // 对齐列数（64 或 128）
+    uint32_t alignedNActual)                    // 对齐列数（16/32/64/128）
 {
     if (m == 0) {
         return;
@@ -75,13 +73,14 @@ CATLASS_DEVICE inline void QkmaskCausalMaskTile(
 }
 
 template <
+    uint32_t MaskTileN,
     class AOutputType_,
     class GInputType_,
     class AInputType_,
     class MaskInputType_
 >
 class BlockEpilogue <
-    EpilogueAtlasGDNFwdOQkmask,
+    EpilogueAtlasGDNFwdOQkmaskChunk<MaskTileN>,
     AOutputType_,
     GInputType_,
     AInputType_,
@@ -89,8 +88,10 @@ class BlockEpilogue <
 > {
 public:
     // Type aliases
-    using DispatchPolicy = EpilogueAtlasGDNFwdOQkmask;
+    using DispatchPolicy = EpilogueAtlasGDNFwdOQkmaskChunk<MaskTileN>;
     using ArchTag = typename DispatchPolicy::ArchTag;
+    static constexpr uint32_t MASK_TILE_N = MaskTileN;
+    static_assert(MASK_TILE_N == 32 || MASK_TILE_N == 64, "Supported O causal mask tile widths");
 
     using AElementOutput = typename AOutputType_::Element;
     using GElementInput = typename GInputType_::Element;
@@ -284,11 +285,11 @@ public:
 
             // 掩码 tile 化：本分支 sub-block 最多 32 行（sub0 恒为段 A，sub1 最多 1 行段 B）；低密度回退旧带状
             if (useTileMask) {
-                QkmaskCausalMaskTile(gbrcUpUbTensor, maskUbTensor, gbrcStart, mActualThisSubBlock, alignedNActual);
+                QkmaskCausalMaskTile<MASK_TILE_N>(gbrcUpUbTensor, maskUbTensor, gbrcStart, mActualThisSubBlock, alignedNActual);
             } else {
                 gbrcRealEnd = CeilDiv(gbrcStart + mActualThisSubBlock, 8) * 8;
-                AscendC::Mul(gbrcUpUbTensor[gbrcRealStart], gbrcUpUbTensor[gbrcRealStart], maskUbTensor[gbrcEffStart * 64], gbrcRealEnd - gbrcRealStart, mActualThisSubBlock,
-                {1, 1, 1, static_cast<uint8_t>(alignedNActual/8), static_cast<uint8_t>(alignedNActual/8), static_cast<uint8_t>(64/8)});
+                AscendC::Mul(gbrcUpUbTensor[gbrcRealStart], gbrcUpUbTensor[gbrcRealStart], maskUbTensor[gbrcEffStart * MASK_TILE_N], gbrcRealEnd - gbrcRealStart, mActualThisSubBlock,
+                {1, 1, 1, static_cast<uint8_t>(alignedNActual/8), static_cast<uint8_t>(alignedNActual/8), static_cast<uint8_t>(MASK_TILE_N/8)});
                 AscendC::PipeBarrier<PIPE_V>();
                 mulsRemain = alignedNActual - gbrcRealEnd;
                 mulsRemainIdx = gbrcRealEnd;
@@ -437,11 +438,11 @@ public:
 
                 // 掩码 tile 化：本分支各 stage 的行区间可能跨 64 列边界，由 helper 分段处理；低密度回退旧带状
                 if (useTileMask) {
-                    QkmaskCausalMaskTile(gbrcUpUbTensor, maskUbTensor, gbrcStart, mActualThisStage, alignedNActual);
+                    QkmaskCausalMaskTile<MASK_TILE_N>(gbrcUpUbTensor, maskUbTensor, gbrcStart, mActualThisStage, alignedNActual);
                 } else {
                     gbrcRealEnd = CeilDiv(gbrcStart + mActualThisStage, 8) * 8;
-                    AscendC::Mul(gbrcUpUbTensor[gbrcRealStart], gbrcUpUbTensor[gbrcRealStart], maskUbTensor[gbrcEffStart * 64], gbrcRealEnd - gbrcRealStart, mActualThisStage,
-                    {1, 1, 1, static_cast<uint8_t>(alignedNActual/8), static_cast<uint8_t>(alignedNActual/8), static_cast<uint8_t>(64/8)});
+                    AscendC::Mul(gbrcUpUbTensor[gbrcRealStart], gbrcUpUbTensor[gbrcRealStart], maskUbTensor[gbrcEffStart * MASK_TILE_N], gbrcRealEnd - gbrcRealStart, mActualThisStage,
+                    {1, 1, 1, static_cast<uint8_t>(alignedNActual/8), static_cast<uint8_t>(alignedNActual/8), static_cast<uint8_t>(MASK_TILE_N/8)});
                     AscendC::PipeBarrier<PIPE_V>();
                     mulsRemain = alignedNActual - gbrcRealEnd;
                     mulsRemainIdx = gbrcRealEnd;

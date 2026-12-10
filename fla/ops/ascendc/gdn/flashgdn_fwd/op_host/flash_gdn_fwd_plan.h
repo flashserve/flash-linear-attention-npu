@@ -94,7 +94,7 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
 
     auto &prep = t.prepareTiling;
     if (!GdnUnifiedPrepare::MakeStandalonePlan(b, hk, hv, tokens, bt, dim, nt, packed,
-                                              launchCores, 2ULL * launchCores, false, prep)) return false;
+                                              launchCores, 2ULL * launchCores, false, prep, true)) return false;
     // 独立 Prepare 会按 task 数缩核；融合 launch 的 GetBlockNum() 恒为 launchCores。
     const auto prepLayout = GdnUnifiedPrepare::MakeWorkspaceLayout(bt, dim, hv / hk);
     prep.cores = launchCores;
@@ -124,7 +124,10 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
     uint32_t hBlocks = 0;
     size_t hScratch = 0;
     ChunkFwdHTilingProcessor(hc).Process(t.hTiling, hBlocks, hScratch);
-    if (hBlocks != launchCores) return false;
+    // Keep the standalone H workspace reservation. The fused gated scheduler
+    // consumes BT32 rows per slot and needs the real block length in its tiling.
+    t.hTiling.chunkSize = bt;
+    if (hBlocks != launchCores || t.hTiling.gatedEngine != 1) return false;
 
     const gert::StorageShape q({b, hk, tokens, static_cast<int64_t>(dim)},
                                {b, hk, tokens, static_cast<int64_t>(dim)});

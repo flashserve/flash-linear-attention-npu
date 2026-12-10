@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include "flashgdn_fwd_chunk_size.h"
 #include "flashgdn_fwd_dependency.h"
 #include FLA_FLASHGDN_DEPENDENCY(chunk_gated_delta_rule_fwd_prepare/op_kernel/arch22/chunk_gated_delta_rule_fwd_prepare_standalone_tiling.h)
 #include FLA_FLASHGDN_DEPENDENCY(chunk_fwd_h/op_kernel/chunk_fwd_h_struct.h)
@@ -12,8 +13,8 @@
 
 namespace FlashGdn {
 
-constexpr uint64_t kAbiVersion = 6;
-constexpr uint64_t kChunkSize = 64;
+constexpr uint64_t kAbiVersion = 8;
+
 constexpr uint64_t kHeadDim = 128;
 
 // 内部输入为连续 BNSD/BHT；packed 的物理 B=1，逻辑序列数为 sequenceCount。
@@ -35,7 +36,7 @@ struct FlashGdnFwdTilingData {
     uint64_t aOffset;            // 内部 A 的实际地址；outputA=false 时位于共享 scratch。
     uint64_t wOffset;
     uint64_t uOffset;
-    uint64_t hOffset;            // BF16 [B,nt,Hv,128,128]；packed nt 为真实 sum(ceil(length/64))。
+    uint64_t hOffset;            // BF16 [B,nt,Hv,128,128]；packed nt 为真实 sum(ceil(length/32))。
     uint64_t vNewOffset;
     uint64_t scratchOffset;      // 三阶段串行复用，容量取各自 scratch 的最大值。
     uint64_t scratchBytes;
@@ -53,7 +54,7 @@ struct FlashGdnFwdTilingData {
 };
 
 static_assert(offsetof(FlashGdnFwdTilingData, prepareTiling) == 26 * sizeof(uint64_t),
-              "ABI6 metadata consists of twenty-six uint64 fields before native tilings");
+              "ABI8 metadata consists of twenty-six uint64 fields before native tilings");
 
 static_assert(offsetof(FlashGdnFwdTilingData, hTiling) % 8 == 0,
               "H tiling must retain its native alignment");

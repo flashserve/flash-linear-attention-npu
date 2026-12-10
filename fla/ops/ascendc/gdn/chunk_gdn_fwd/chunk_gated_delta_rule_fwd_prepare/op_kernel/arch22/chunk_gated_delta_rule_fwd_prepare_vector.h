@@ -21,6 +21,10 @@ class Vector {
     static constexpr uint32_t E = L * 256;
     static constexpr uint32_t ContextBytes = Half * BT * sizeof(float);
     static constexpr uint32_t LeafBytes = E * sizeof(float);
+    // BT32 的 Final 先消费两槽叶，再生成 RHS；cast 暂存区须避开两个活跃槽。
+    static constexpr uint32_t FinalTypedOffset = Local::kLeaf + (BT == 32 ? 2 * LeafBytes : 0);
+    static_assert(BT != 32 || FinalTypedOffset + BT * BT * sizeof(InputT) <= Local::kArena,
+        "BT32 final cast overlaps live leaves or the FP32 assembly arena");
     static constexpr uint32_t InputBth = 4096;
     static constexpr uint32_t PairTokenIndices = InputBth + 64 * 8 * sizeof(float);
     static constexpr uint32_t PrefixBth = 8192;
@@ -1068,9 +1072,11 @@ public:
     template <int S>
     __aicore__ inline void Assemble(const Chunk &c, uint64_t headBegin, uint32_t activeHeads, uint32_t slot)
     {
+        static_assert((S == 16 || S == 32 || S == 64) && 2 * S <= BT,
+            "Assembly must fit one binary level of the current chunk");
         constexpr bool Final = 2 * S == BT;
         auto out = r_.template UB<float>(Local::kArena);
-        auto typed = r_.template UB<InputT>(Local::kLeaf); // Final 使用全区起点，不附加 slot 偏移。
+        auto typed = r_.template UB<InputT>(FinalTypedOffset);
         auto leaves = r_.template UB<float>(Local::kLeaf + slot * LeafBytes); // 仅 Assemble16 读取。
         const uint32_t count = Heads(activeHeads);
         auto publicA = Gm<InputT>(a_.a, a_.batch * a_.hv * a_.tokens * BT);
@@ -1162,7 +1168,7 @@ public:
         auto k = Gm<InputT>(a_.k, a_.batch * a_.hk * a_.tokens * 128);
         auto v = Gm<InputT>(a_.v, a_.batch * a_.hv * a_.tokens * V);
         // 本 AIV 两槽叶/低层组装的最后读者已结束，整体换义为完整 RHS 工作区。
-        // 输出写独立 GM，入口在 Final 等待前关闭最后 MTE3 reader，再复用本区组装 A。
+        // 输出写独立 GM，入口在最终发布前关闭全部 MTE3 写者。
         r_.template Fence<HardEvent::MTE3_V>();
         r_.template Fence<HardEvent::MTE3_MTE2>();
         const uint32_t count = Heads(activeHeads);

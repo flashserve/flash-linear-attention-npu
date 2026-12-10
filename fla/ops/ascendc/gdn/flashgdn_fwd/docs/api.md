@@ -17,7 +17,7 @@ npu_flashgdn_fwd(q, k, v, g, beta, *, cu_seqlens=None,
 
 `layout` 只描述 Q/K/V，沿用 main@1358c20 的门控和输出次序。packed 接口使用三维容器，main 大接口的 packed 调用使用四维且 `B=1`。
 
-现有范围为 arch22、BF16 Q/K/V/O、FP32 g/beta、`K=V=128`、chunk64、正整数 `Hv/Hk`。g 是自然对数增量，beta 是有效值。初态可选，初态与末态均为 FP32 `[N,Hv,128,128]`，末两维为 K/V；定长 `N=B`，packed `N=len(cu_seqlens)-1`。`scale=None` 取 `128**-0.5`；其余 scale 和参数约束由现有 ACLNN 校验。返回 `(O, HT)`。
+现有范围为 arch22、BF16 Q/K/V/O、FP32 g/beta、`K=V=128`、chunk32、正整数 `Hv/Hk`。g 是自然对数增量，beta 是有效值。初态可选，初态与末态均为 FP32 `[N,Hv,128,128]`，末两维为 K/V；定长 `N=B`，packed `N=len(cu_seqlens)-1`。`scale=None` 取 `128**-0.5`；其余 scale 和参数约束由现有 ACLNN 校验。返回 `(O, HT)`。
 
 显式 layout 须与 Q/K/V 的 rank 及 cu 是否存在一致，否则 Python 抛出 `ValueError`。省略 layout 时原参数直接进入后端，保留原错误路径。
 

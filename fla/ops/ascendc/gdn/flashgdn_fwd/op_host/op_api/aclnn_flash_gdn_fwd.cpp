@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "op_common/log/log.h"
 #include "aclnn_flash_gdn_fwd.h"
+#include "../../op_kernel/flashgdn_fwd_chunk_size.h"
 #include "aclnn_kernels/contiguous.h"
 
 
@@ -136,7 +137,7 @@ const aclTensor *ChunkIndices(const aclIntArray *cu, std::vector<int64_t> &count
     std::vector<int64_t> pairs;
     for (size_t i = 1; i < cu->Size(); ++i) {
         const int64_t len = (*cu)[i] - (*cu)[i - 1];
-        const int64_t chunks = len / 64 + (len % 64 != 0);
+        const int64_t chunks = len / FlashGdn::kChunkSize + (len % FlashGdn::kChunkSize != 0);
         counts.push_back(chunks);
         if (static_cast<uint64_t>(chunks) > (pairs.max_size() - pairs.size()) / 2) return nullptr;
         for (int64_t chunk = 0; chunk < chunks; ++chunk) {

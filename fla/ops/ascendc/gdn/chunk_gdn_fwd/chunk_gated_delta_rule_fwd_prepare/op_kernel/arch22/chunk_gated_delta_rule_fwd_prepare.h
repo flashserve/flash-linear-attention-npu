@@ -151,7 +151,7 @@ __aicore__ inline void Run(const Args &args)
 {
     static_assert(sizeof(InputT) == 2, "GDN preserves its FP16/BF16 intermediate rounding");
     static_assert(V == 128 || V == 256);
-    static_assert(BT == 64 || BT == 128);
+    static_assert(BT == 32 || BT == 64 || BT == 128);
     static_assert(QkvLayout == 0 || QkvLayout == 1);
     static_assert(!RawBthPrefix || !Prepared,
         "Raw BTH prefix requires unprepared scalar gates");
@@ -199,14 +199,16 @@ __aicore__ inline void Run(const Args &args)
                     cube.template Merge<16>(c, slot, active);
                     CrossCoreSetFlag<0x2, PIPE_FIX>(4 + slot);
                 }
-                for (uint32_t i = 0; i < windows; ++i) {
-                    const uint64_t head = begin + i * Window;
-                    const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
-                    const uint32_t slot = (wave + i) & 1;
-                    CrossCoreWaitFlag<0x2, PIPE_MTE2>(2 + slot);
-                    owner.template Fence<HardEvent::MTE2_S>();
-                    cube.template Merge<32>(c, slot, active);
-                    CrossCoreSetFlag<0x2, PIPE_FIX>(4 + slot);
+                if constexpr (BT >= 64) {
+                    for (uint32_t i = 0; i < windows; ++i) {
+                        const uint64_t head = begin + i * Window;
+                        const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
+                        const uint32_t slot = (wave + i) & 1;
+                        CrossCoreWaitFlag<0x2, PIPE_MTE2>(2 + slot);
+                        owner.template Fence<HardEvent::MTE2_S>();
+                        cube.template Merge<32>(c, slot, active);
+                        CrossCoreSetFlag<0x2, PIPE_FIX>(4 + slot);
+                    }
                 }
                 if constexpr (BT == 128) {
                     for (uint32_t i = 0; i < windows; ++i) {
@@ -266,7 +268,9 @@ __aicore__ inline void Run(const Args &args)
                     const uint32_t slot = (wave + i) & 1;
                     // 空 AIV 仍参加全部集合；wave 只对本组实际窗口递增。
                     CrossCoreWaitFlag<0x2, PIPE_MTE2>(6 + slot);
-                    if (prefixPair) {
+                    if constexpr (BT == 32) {
+                        vector.Prefix(c, head, active, slot);
+                    } else if (prefixPair) {
                         if (i == 0) vector.PrefixPair(c, begin,
                             static_cast<uint32_t>(Min(2 * Window, c.headEnd - begin)), slot);
                     } else {
@@ -286,14 +290,16 @@ __aicore__ inline void Run(const Args &args)
                     vector.KktAndLeaves(c, head, active, slot);
                     vector.Publish(slot);
                 }
-                for (uint32_t i = 0; i < windows; ++i) {
-                    const uint64_t head = begin + i * Window;
-                    const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
-                    const uint32_t slot = (wave + i) & 1;
-                    CrossCoreWaitFlag<0x2, PIPE_MTE2>(4 + slot);
-                    owner.template Fence<HardEvent::MTE2_S>();
-                    vector.template Assemble<16>(c, head, active, slot);
-                    vector.Publish(slot);
+                if constexpr (BT >= 64) {
+                    for (uint32_t i = 0; i < windows; ++i) {
+                        const uint64_t head = begin + i * Window;
+                        const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
+                        const uint32_t slot = (wave + i) & 1;
+                        CrossCoreWaitFlag<0x2, PIPE_MTE2>(4 + slot);
+                        owner.template Fence<HardEvent::MTE2_S>();
+                        vector.template Assemble<16>(c, head, active, slot);
+                        vector.Publish(slot);
+                    }
                 }
                 if constexpr (BT == 128) {
                     for (uint32_t i = 0; i < windows; ++i) {
@@ -306,17 +312,30 @@ __aicore__ inline void Run(const Args &args)
                         vector.Publish(slot);
                     }
                 }
-                // 本 AIV 的两槽 Assemble16 都已完成，才可用整个 leaf 区做 Final/RHS。
+                if constexpr (BT == 32) {
+                    // Final 仍读取两槽的 UB 16 叶；全部消费后才允许 RHS 换义该区。
+                    for (uint32_t i = 0; i < windows; ++i) {
+                        const uint64_t head = begin + i * Window;
+                        const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
+                        const uint32_t slot = (wave + i) & 1;
+                        CrossCoreWaitFlag<0x2, PIPE_MTE2>(4 + slot);
+                        owner.template Fence<HardEvent::MTE2_S>();
+                        vector.template Assemble<16>(c, head, active, slot);
+                    }
+                }
+                // 两槽的叶读者均已结束，整个 leaf 区可换义为 RHS 工作区。
                 for (uint32_t i = 0; i < windows; ++i) {
                     const uint64_t head = begin + i * Window;
                     const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
                     const uint32_t slot = (wave + i) & 1;
                     vector.Rhs(c, head, active, slot);
-                    // 完整 RHS 已写独立 GM；先关闭 MTE3，再进入 Final 的 Scalar DCCI。
+                    // 完整 RHS 已写独立 GM；关闭 MTE3 后再组装或发布给 Cube。
                     owner.template Fence<HardEvent::MTE3_S>();
-                    CrossCoreWaitFlag<0x2, PIPE_MTE2>(4 + slot);
-                    owner.template Fence<HardEvent::MTE2_S>();
-                    vector.template Assemble<BT / 2>(c, head, active, slot);
+                    if constexpr (BT >= 64) {
+                        CrossCoreWaitFlag<0x2, PIPE_MTE2>(4 + slot);
+                        owner.template Fence<HardEvent::MTE2_S>();
+                        vector.template Assemble<BT / 2>(c, head, active, slot);
+                    }
                     vector.Publish(slot);
                 }
                 begin += windows * Window;
