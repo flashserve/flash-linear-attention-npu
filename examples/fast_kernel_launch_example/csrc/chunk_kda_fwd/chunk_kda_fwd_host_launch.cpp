@@ -1,8 +1,21 @@
 /** Copyright (c) 2026 Tianjin University, Ltd. Licensed under the BSD 3-Clause License. */
-#include "launch.h"
+#include "direct_launch.h"
+
+namespace ascend_ops::NativeLaunch::detail {
+template <int Gate>
+void LaunchKdaFwdInstance(const LaunchArguments &);
+}
+
+// The same source is compiled for registration and private dtype instances.
+#if defined(DIRECT_KERNEL_INSTANCE)
 #undef TORCH_MODE
 #include "native_kernel_entry.h"
-#include "kda_fwd_tiling_data.h"
+#include <cstdint>
+struct alignas(8) ChunkKdaFwdTilingData {
+#define TILING_DATA_FIELD_DEF(Type, name) Type name
+#include "fla/ops/ascendc/kda/chunk_kda_fwd/op_host/chunk_kda_fwd_tiling_fields.def"
+#undef TILING_DATA_FIELD_DEF
+};
 #define DTYPE_Q bfloat16_t
 #define DTYPE_BETA DIRECT_GATE_TYPE
 #define DTYPE_G DIRECT_GATE_TYPE
@@ -42,3 +55,33 @@ void LaunchKdaFwdInstance<DIRECT_GATE_CODE>(const LaunchArguments &a)
     throw std::runtime_error("KdaFwd: unsupported production TilingKey");
 }
 }
+#else
+namespace ascend_ops::NativeLaunch {
+void LaunchKdaFwd(const LaunchArguments &a)
+{
+    DispatchType(a.inputTypes[4], [&](auto B) {
+        detail::LaunchKdaFwdInstance<decltype(B)::value>(a);
+    });
+}
+
+}
+
+namespace ascend_ops::NativeLaunch {
+void KdaFwd(const OptionalTensors &inputs, at::TensorList outputs, const std::string & layout, double scale, int64_t chunk_size, bool safe_gate, double lower_bound, bool use_gate_in_kernel, bool state_v_first, int64_t stage)
+{
+    ValidateKdaForward(inputs, layout, chunk_size);
+    Run("ChunkKdaFwd", inputs, outputs,
+        {{"layout", layout.c_str()}, {"scale", scale}, {"chunk_size", chunk_size}, {"safe_gate", safe_gate}, {"lower_bound", static_cast<float>(lower_bound)}, {"use_gate_in_kernel", use_gate_in_kernel}, {"state_v_first", state_v_first}, {"stage", stage}},
+        LaunchKdaFwd);
+}
+
+}
+TORCH_LIBRARY_FRAGMENT(EXTENSION_MODULE_NAME, m)
+{
+    m.def("_chunk_kda_fwd_direct(Tensor?[] inputs, Tensor(a!)[] outputs, str layout, float scale, int chunk_size, bool safe_gate, float lower_bound, bool use_gate_in_kernel, bool state_v_first, int stage) -> ()");
+}
+TORCH_LIBRARY_IMPL(EXTENSION_MODULE_NAME, PrivateUse1, m)
+{
+    m.impl("_chunk_kda_fwd_direct", ascend_ops::NativeLaunch::KdaFwd);
+}
+#endif

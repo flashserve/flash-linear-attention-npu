@@ -10,9 +10,15 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--tokens", type=int, choices=[11264, 65536], required=True)
     parser.add_argument("--route", choices=["aclnn", "direct"], required=True)
+    parser.add_argument("--gate-dtype", choices=["bf16", "fp32"], default="fp32")
+    parser.add_argument("--beta-dtype", choices=["bf16", "fp32"], default="fp32")
+    parser.add_argument("--save-intermediates", type=int, choices=[0, 1], default=1)
     args = parser.parse_args()
     cu = tuple(range(0, 65537, 1024)) if args.tokens == 65536 else None
-    reference, direct = calls(Case(tokens=args.tokens, hk=16, ratio=2, layout="BSND", cu=cu))
+    dtypes = {"bf16": torch.bfloat16, "fp32": torch.float32}
+    reference, direct = calls(Case(tokens=args.tokens, hk=16, ratio=2, layout="BSND", cu=cu,
+                                  gate_dtype=dtypes[args.gate_dtype], beta_dtype=dtypes[args.beta_dtype]),
+                              disable_recompute=bool(args.save_intermediates))
     for _ in range(13):
         result = (reference if args.route == "aclnn" else direct)()
         torch.npu.synchronize()

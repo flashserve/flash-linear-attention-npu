@@ -1,9 +1,16 @@
 /** Copyright (c) 2026 Tianjin University, Ltd. Licensed under the BSD 3-Clause License. */
-#include "native_tiling.h"
+#include "direct_launch.h"
 #include "acl/acl.h"
 #include "tiling/context/context_builder.h"
 #include "platform/platform_ascendc.h"
 #include <stdexcept>
+
+namespace optiling {
+ge::graphStatus Tiling4ChunkKdaFwd(gert::TilingContext *);
+ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *);
+ge::graphStatus Tiling4ChunkKdaFwdFinalize(gert::TilingContext *);
+ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *);
+}
 
 namespace ascend_ops::NativeLaunch {
 int64_t CurrentArch()
@@ -35,10 +42,17 @@ gert::StorageShape Shape(const TensorMetadata &tensor)
 } // namespace
 
 // Isolate SDK graph headers from the GE headers bundled with torch_npu.
-RawPlan TileHost(const char *name, uint32_t (*function)(gert::TilingContext *),
+RawPlan TileHost(const char *name,
                  const Metadata &inputs, const Metadata &outputs,
                  const std::vector<Attribute> &attributes, size_t capacity)
 {
+    // Reuse the original tilers, including their validation and workspace rules.
+    uint32_t (*function)(gert::TilingContext *) = nullptr;
+    if (std::strcmp(name, "ChunkKdaFwd") == 0) function = optiling::Tiling4ChunkKdaFwd;
+    else if (std::strcmp(name, "ChunkKdaFwdPrepare") == 0) function = optiling::Tiling4ChunkKdaFwdPrepare;
+    else if (std::strcmp(name, "ChunkKdaFwdFinalize") == 0) function = optiling::Tiling4ChunkKdaFwdFinalize;
+    else if (std::strcmp(name, "ChunkFwdH") == 0) function = optiling::Tiling4ChunkFwdH;
+    else throw std::runtime_error("unknown KDA forward dependency");
     context_ascendc::ContextBuilder builder;
     std::vector<uint32_t> instances;
     size_t physical = 0;
