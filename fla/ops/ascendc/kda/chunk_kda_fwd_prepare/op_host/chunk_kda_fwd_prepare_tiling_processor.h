@@ -87,12 +87,6 @@ public:
             partitionCount = context_.valueHeadNum / 2 + context_.valueHeadNum % 2;
         } else if (chunkWorkItems < context_.aicCoreNum && context_.qkHeadNum > 1) {
             if (context_.isArch92) {
-                // A6 的 AIV 每轮按 kHeadsPerGroup=3 个 head 铺满 3 个计算槽。
-                // 按 QK 组全切会让每个 work item 只剩 1 个 head，槽位与流水
-                // 深度同时退化为 1，跨核旗失去遮盖。这里取刚好填满 AIC 的
-                // 最少 QK 组分份数：份数越少，每组 head 越多、流水越深。
-                // 若所有因子都无法填满 AIC（极小 chunkWork），则退回 QK 全切，
-                // 优先保住核数，与旧行为一致。
                 const uint64_t needPartitionCount =
                     (context_.aicCoreNum + chunkWorkItems - 1) / chunkWorkItems;
                 partitionCount =
@@ -137,8 +131,8 @@ public:
     }
 
 private:
-    // 返回能覆盖 need 的最小 QK 组分份数：必须是 qkHeadNum 的因子，
-    // 保证每个 partition 覆盖整数个 QK 组且 head 范围无空洞。
+    // Smallest qkHeadNum factor covering need, so every partition spans whole
+    // QK groups with no head holes.
     static uint64_t Arch92PartitionCount(uint64_t qkHeadNum, uint64_t need)
     {
         for (uint64_t count = need < 2 ? 2 : need; count <= qkHeadNum; ++count) {

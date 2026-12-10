@@ -413,7 +413,7 @@ __simd_callee__ inline void ComputeStageV1KMinusBand(
                                      ? validRows
                                      : prefixRows;
     const uint16_t computeRows = bandBegin < validRows ? rowsInChunk : 0;
-    // gRef 的 band 参考行与 row 无关：每 chunk-head 由 2xN 次装载降为 2 次。
+    // Band reference row is row-independent: 2 loads per chunk-head instead of 2xN.
     RegTensor<float> refLow;
     RegTensor<float> refHigh;
     if (computeRows != 0) {
@@ -469,7 +469,7 @@ __simd_callee__ inline void ComputeStageV1PlusBand(
     const uint16_t computeRows = validRows > kBandBegin
                                      ? bandEnd - kBandBegin
                                      : 0;
-    // gRef 的 band 参考行与 row 无关：每 chunk-head 由 2xN 次装载降为 2 次。
+    // Band reference row is row-independent: 2 loads per chunk-head instead of 2xN.
     RegTensor<float> refLow;
     RegTensor<float> refHigh;
     if (computeRows != 0) {
