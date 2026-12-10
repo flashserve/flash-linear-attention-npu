@@ -42,7 +42,7 @@ ChunkGdn2FwdPrepareOutputs ChunkGdn2FwdPrepare(
     const aclTensor * kHatOut,
     const aclTensor * qRstdOut,
     const aclTensor * kRstdOut,
-    int64_t stopStage, aclOpExecutor *executor, bool forwardOnly) {
+    int64_t stopStage, aclOpExecutor *executor, bool forwardOnly, bool useBoundedGate) {
  // CANN 9.0's digit/acronym conversion tries gdn_2_fwd and gdn2fwd.
  // Register the actual opFile emitted by this operator's build metadata.
  static const bool registered = [] {
@@ -65,7 +65,7 @@ ChunkGdn2FwdPrepareOutputs ChunkGdn2FwdPrepare(
  auto ret=ADD_TO_LAUNCHER_LIST_AICORE(ChunkGdn2FwdPrepare,
   OP_INPUT(q,k,v,g,bGate,wGate,aLogOptional,dtBiasOptional,cu,ci),
   OP_OUTPUT(gkOut, aqkOut, akkOut, wOut, uOut, qgOut, kgOut, qgScaledOut, qHatOut, kHatOut, qRstdOut, kRstdOut),
-  OP_ATTR(layout,scaleAttr,chunkSize,epsilonAttr,useQkL2normInKernel,useGateInKernel,safeGate,lowerBoundAttr,useExp2,outputMode,stopStage));
+  OP_ATTR(layout,scaleAttr,chunkSize,epsilonAttr,useQkL2normInKernel,useGateInKernel,safeGate,lowerBoundAttr,useExp2,outputMode,stopStage,useBoundedGate));
  if(ret!=ACLNN_SUCCESS) return {};
  return {gkOut, aqkOut, akkOut, wOut, uOut, qgOut, kgOut, qgScaledOut, qHatOut, kHatOut, qRstdOut, kRstdOut};
 }

@@ -1,5 +1,7 @@
 # GDN2 前向：基于 KDA 的实现设计
 
+验收清单扩展设计见[第 3 节](#3-验收清单前向扩展设计2026-12-09)。
+
 > 方案设计规则版本：V2。日期：2026-11-18。
 > 接口唯一依据为 [api.md](api.md)，数学标杆与固定 FLA 的实际记录见 [validation.md](validation.md)。
 > 用户本轮明确允许保留 KDA 的完整 head/AIV 分工，作为 R01 的例外；不重构成两个 AIV 横切同一 head。
@@ -608,3 +610,154 @@ S1/S6 所需的私有 qhat/khat workspace。请求任一保存槽的调用和独
   下一工作项的 V0 等到回收才首次写私有 workspace，之前可以装载和计算。
 - 逐 head 调度保持每组 2 head 和每 AIV 1 个私有槽。满块走 FP32 raw score 直写 UB，尾块
   通过 GM 接收 raw score。Save 和采数使用原组级同步和对应数学路径。
+
+## 3. 验收清单前向扩展设计（2026-12-09）
+
+方案设计规则 V2。基点 `826e48f3`。本节记录阶段 03 的实现候选，已实测与待验证项在
+[validation.md](validation.md#2026-12-09-前向扩展设计验证计划) 区分。公开范围按
+[接口契约](api.md)及本轮[扩展范围](full_chunk_contract_proposal.md)。
+CANNBot 采用 `ascendc-tiling-design` 的分核与 Buffer 分析、`ascendc-sync-audit` 的生产与消费检查点、
+`ascendc-st-design` 的用例因子。A2/A3 共用 arch22，A5 使用 arch35 的加载、MMAD、Fixpipe 和同步实现。
+
+### 3.1 路径与源码修改点
+
+既有 BF16/FP16、D64/D128 的调用继续复用已验证模板。对旧模板未覆盖的维度、dtype、raw gate 模式、
+序列边界或归一化组合，由现有 GDN2 融合 L0 选择新增通用模板。通用模板的 workspace 按核复用，
+同一核组在一个 kernel 内完成当前序列和 head 的 Prepare、FwdH 及 Output。保留先前确认的 27 例选路和
+性能目标。初版通用模板的性能结论以 profiling 为准。
+
+门值范围不能单靠 shape/dtype 在 Host 判定。原性能实验也包含预激活 g，因此不能把所有该模式调用转到
+通用模板来处理 reset。旧模板的 [V1 指数因子](../chunk_gdn2_fwd_prepare/op_kernel/arch22/chunk_gdn2_fwd_prepare_vec.h#L423)
+按 band 计算重标定值，并对两侧输入限幅。对该路径增加设备侧检查作为候选：在 V0 扫描有效增量时估计
+当前 head/chunk 的前缀跨度与限幅风险，正常范围用现有流水，风险块重算相对区间的 score 和端点衰减。
+检查结果随 workspace 槽交接，AIC/AIV 对同一 head 使用同一阶段协议。风险区间阈值、旧槽能否容纳临时量、
+以及对原 27 例的代价需用逐 Stage 数值和 profiling 决定，不能依赖调用端同步扫描门值。
+
+| 层级 | 基点代码 | 方案 |
+| --- | --- | --- |
+| Python | [Stable wrapper](../../../../../torch_custom/fla_npu/fla_npu/ops/ascendc/_stable.py#L1276) · [KDA CPU 镜像](../../../../../torch_custom/fla_npu/fla_npu/adapters/triton_ascend_kda.py#L178) | 有 CPU 镜像时只读镜像，沿同一边界产生 Host cu/ci。缺省 scale 用逻辑 K。raw safe gate 的 None 沿 KDA 解析为 -5，并校验有效下界。实现推理 h 的参数校验。 |
+| C++ Stable | [形状与区间](../../../../../torch_custom/fla_npu/csrc/src/stable_chunk_gdn2_fwd.cpp#L88) · [输出分配](../../../../../torch_custom/fla_npu/csrc/src/stable_chunk_gdn2_fwd.cpp#L138) | 分开推导 K/V、容量、有效 token 和总 chunk。返回槽保持现有形状规则，h 按总有效 chunk 分配，ht 按逻辑序列数分配，tensor 行按容量分配。 |
+| aclnn / 组合选路 | [参数与选路](../chunk_gdn2_fwd_prepare/op_host/op_api/aclnn_chunk_gdn2_fwd.cpp#L90) · [旧调用链](../chunk_gdn2_fwd_prepare/op_host/op_api/aclnn_chunk_gdn2_fwd.cpp#L229) | 提取旧快速路径的完整匹配谓词，通用路径单独规范化 descriptor。旧组合路径的 BF16/D128、无空段等约束继续有效。三门各按自身 dtype 读取或提升到 FP32。 |
+| tiling 和地址 | [数组与 workspace](../chunk_gdn2_fwd/op_host/chunk_gdn2_fwd_tiling.cpp#L57) · [序列索引](../chunk_gdn2_fwd_prepare/op_kernel/chunk_gdn2_fwd_prepare_utils.h#L143) · [地址助手](../chunk_gdn2_fwd_prepare/op_kernel/chunk_gdn2_fwd_prepare_utils.h#L250) | 新模板用独立 `logicalK/logicalV`、`tokenCapacity/validTokens` 和 `totalChunks`。tile 的补齐列只存在于内部缓冲。Host 与设备共用一份记录偏移定义。 |
+| kernel | [融合入口](../chunk_gdn2_fwd/op_kernel/chunk_gdn2_fwd.cpp#L65) · [旧融合后端](../chunk_gdn2_fwd/op_kernel/chunk_gdn2_fwd_backend.h#L50) | 保留旧模板代码；通用模板共享数学习惯，单独处理 K/V channel 分块、状态 tile 和输出。公共 FwdH 通用入口当前仍校验 K/V=128，独立 Finalize 仍限 BF16，不用它们承接新规格。 |
+
+`safe_gate=True` 时，None 与显式 -5 等价，底层收到相同值即可。待解决的编码仅涉及
+`safe_gate=False` 的 raw g。下界为 None 时是 softplus，显式传下界时是 bounded，两者仍需区分。
+当前 Python 会把这两个调用都转成浮点下界，旧 aclnn 也用 `safeGate` 选择激活。
+扩展实现将 `use_bounded_gate` 从 Python 作为末尾可选 Stable 参数独立传到 aclnn V2。
+V2 与原 aclnn 路径共用 L2 编排。V2 仅承接 raw g、safe 关闭、显式下界的分支。
+在两个现有 L0 增加末尾默认关的属性。tiling 按 `safe_gate || use_bounded_gate` 选择现有
+sigmoid 模板，按 `safe_gate` 校验安全范围。旧 TilingKey 枚举和公开 aclnn 原型继续使用。
+bounded 缺省 A_log 时复用 Vector 代码中的系数 1。
+
+### 3.2 工作项、范围和地址
+
+`C=64`，`Kp=align_up(K,64)`，`Vp=align_up(V,64)`。K/V 以 64 通道为主 tile，
+矩阵行以 32 为最大基本子块。GVA 映射仍为 `hk=hv/(HV/HK)` 向下取整；
+归一化保存槽由组内最小 hv 独占写出，其他工作项只计算自己的输入，不重写同一地址。
+定长取 `begin=0,end=S`，变长取 `begin=cu[seq],end=cu[seq+1]`。
+`global_chunk = sum_{i<seq} ceil(L_i/64) + local_chunk`（packed）。
+定长 h 写 `[batch,local_chunk,hv]`，packed h 写 `[global_chunk,hv]`。
+状态索引总用逻辑序列号；有效行 `min(64,end-start)`。原始 GM 行距按容量、layout 和逻辑 K/V，
+尾区的 q/k/v/g/b/w 都须在搬入前以有效行 mask 截断。总 chunk 为 0 时，Host 或轻量初始化分支
+只将 h0/零写到请求的 ht；h 的 chunk 维为 0。
+
+通用模板先核算 `CG=1`。`work=seq*HV+hv`，核组按 `blockId+n*blockDim` 处理，
+`blockDim=min(AIC,Nseq*HV)`。一个 work 内 chunk 按时间顺序串行，两个 AIV 按行或连续通道分半，
+一方没有有效元素时仍参与同一交接。以固定 `sow_01` 的几何为例，Nseq=64、HV=8；
+若用通用模板且 AIC=24，512 个工作项分 21 个满 wave 和 8 个尾工作项。实际 `sow_01`
+继续走旧路径，Prepare 工作项 4096。对小 Nseq/HV 通用路径可能只有少量核活跃。
+CG=2 在相同几何下为 256 个工作项，但两个在途 head 需要独立 state 和中转记录。首轮先串行复用，
+再用 profiling 决定是否增加在途 head 数。新模板按 R01 的双 AIV 分片，旧模板按已有例外运行。
+
+### 3.3 Stage 与数值控制
+
+以下每个工作项处理一个序列和一个 value head。所有数学量在通用路径暂定使用 FP32。
+Q/K norm 使用实际 K，状态的跨 chunk 累加始终 FP32。可见 o/h/W/U 等在各自公开写出点转换；
+若 CT 对照显示上游某处需要低精度舍入，应固定同输入找出第一个发生差异的中间量。
+
+| Stage | 执行单元与公式 | 缓冲生命周期 |
+| --- | --- | --- |
+| S0 | Vector。读 h0 或初始化 H，输出本 chunk 的入口 h。按 token 行分半计算 q̂/k̂ 的 norm。按连续 K 通道分半执行 raw g 激活及前后缀和。 | h 在写入 H 或上一轮完成之后导出。g 保留自然对数增量，G 为自然前缀；`gk` 输出根据 use_exp2 单独转换。 |
+| S1 | Vector。在 chunk 的 16 行块上分别构造严格下方矩形的 Q/K score 因子。同一对行块的两侧使用同一相对锚点，通过相反方向的局部扫描求衰减。对角块按有效下三角直接按列积累，不计算被遮盖项的指数。 | score 因子走 tile 中转。同一对行块跨 Kp 的所有 tile 累加完成后才写对应位置。对角块只由一方写其行区间。 |
+| S2 | Cube。对跨行块做 `Aqk_raw=Qplus@Kminus.T` 和 `L_raw=Kplus@Kminus.T`。左侧 Kplus 含 b，右侧 Kminus 无 b。 | FP32 MMAD 累加至完整 K，Fixpipe 写对应 score/L 矩形。计算与 S1 按 tile 完成标志交接。 |
+| S3 | Vector。Aqk 乘 scale 保留对角线，L 取严格下三角；两 AIV 分别求 32 阶单位下三角的叶逆。 | Aqk 从此可导出。叶逆可复用 A 的目标对角区，L 的下左块留到 S4。 |
+| S4/S5 | Cube。`T=L10@A00`，`A10=−A11@T`。 | T 优先保存在 L1，L1→L0 的布局和负号入口需按两代指令核验；A 保存至 S7。 |
+| S6 | Vector。`X=b*k̂*exp(G)`，`Y=w*v`，`Qg=q̂*exp(G)`，`Kg=k̂*exp(reverse_exclusive_sum(g))`。 | 完成后一部分输入记录可原位变为 X/Qg/Kg。g 的逆序和独立计算，避免两个大负前缀相减。 |
+| S7 | Cube。`W=A@X`，`U=A@Y`，内维为 64。 | W/U 按 Kp/Vp 的列块分别写出，保留到 S8/S9，A 在两次使用完后释放。 |
+| S8 | Cube。`P=W@H`，内维 K。 | H 要再用于输出，当前阶段只读。以 32×64 tile 分步累加，P 临时写到 delta 组。 |
+| S9 | Vector。`delta=U−P`。 | 与 P 同位置覆盖，写完后交给两个 Cube 消费者。 |
+| S10 | Cube。`O=scale*(Qg@H)+Aqk@delta`，随后 `DeltaH=Kg.T@delta`。 | 先完成 H 的所有输出读，随后允许覆盖 H。O 两项先在 L0C 合并或先写工作区再求和，按 tile 保持 FP32。DeltaH 以状态 tile 向下一阶段交接。 |
+| S11 | Vector。`H=exp(G_last)*H+DeltaH`，回写 o 和可选状态。 | H 更新完毕才能进入本序列下一 chunk。已输出的 O、delta 和状态增量记录回收。 |
+
+R21 的特殊值按两条数据流控制。对非正 g 的跨块有效位置，选两行块之间的边界，
+相对扫描令两侧的指数入参都非正，避免 `exp(+1000)*exp(-1000)`。对角块直接对有效
+`(j,i]` 做区间扫描，避免从跨 reset 的长前缀相减。预激活输入若区间含正增量，跨块因子只有在
+两侧指数都可表示时才使用；超出时切到局部直接累积，并单独对照 FP64。有效结果本身超出 FP32 的
+行为需以参考结果确认。求逆仍有门值与 K 范数引发溢出的风险，需用量程验证初版工作域。
+mask 从载入时限制 token 行和 channel，补齐位置在乘法前置零。scale 0 时 O 必须为 0，状态仍按原式更新。
+
+### 3.4 资源预算与交接
+
+以下是首个通用模板的设计预算，偏移从各自存储区起点算。GM 每核单槽按 512 B 对齐。
+`pK=64*Kp*4,pV=64*Vp*4,pH=Kp*Vp*4`。K/V 最大 256 时，
+`9*pK+4*pV+pH+96 KiB=1,212,416 B` 每核；24 核为 27.75 MiB，另计运行时 workspace 和必要的序列元数据。
+公开 o/gk/Aqk/Akk 以及请求的保存槽由 Stable 独立分配，不计入这个内部临时容量。
+
+| 区域 | 地址或容量 | 使用与释放 |
+| --- | --- | --- |
+| GM K 组 | `[0,9*pK)`。槽依次 q̂、k̂、g、G、b、Qg、Kg、X、W | FP32 ND，行距 Kp。当前 chunk 内读写，W/Qg/Kg 最晚到 S10，G 到 S11。 |
+| GM V 组 | `[9*pK,9*pK+4*pV)`。槽依次 Y、U、P/delta、O | FP32 ND，行距 Vp。S11 末回收。 |
+| GM H | 上一组末尾起 `pH` | 行距 Vp。一个 work 内跨 chunk 保留，S10 拿到最后一份只读数据后才允许 S11 覆盖。 |
+| GM 矩阵和中转 | H 后连续 96 KiB。前 4×16 KiB 为 Aqk/L/A/求解备用，后 2×8 KiB 为操作数 tile，最后 16 KiB 为 Cube 结果或状态增量 | 中转 tile 最大 32×64。A/L 以 64 列组织。每个前向依赖和反向回收完成后才复用。 |
+| 每 AIV UB | `[0,0x8000)`、`[0x8000,0x10000)`、`[0x10000,0x18000)` 共三个 32 KiB 矩阵区；`[0x18000,0x1c000)` 为 16 KiB 临时；`[0x1c000,0x20000)` 为 16 KiB 搬运与 mask 区 | q/k norm 最大 32 行 × 256 通道，gate 扫描最大 64 行 × 128 通道。S3 使用一个 32 阶叶块和求解 scratch；S6、S9/S11 按 tile 复用。占用上限 128 KiB，arch22 连续余 64 KiB，arch35 余 120 KiB。 |
+| L1 | `[0,0x4000)`、`[0x4000,0x8000)` 为左右操作数 staging，各 16 KiB；`[0x8000,0xc000)` 为叶逆或 T 驻留 | 峰值 48 KiB，实际 zZ/Zn 或 zN/nZ 与 staging 写入格式按 SoC 核验。持有 T 时保留驻留块，左右 staging 只在 MTE1 完成后回收。 |
+| L0A/B/C | 各自起点单槽，单操作数或结果有效数据 ≤16 KiB | 按 32×64×64 上界，留余量给 fractal 对齐。累加完成才 Fixpipe。 |
+
+首轮共享区只有一份，禁止跨 tile 写同一槽。Vector→Cube 的一次中转最多写 16 KiB、读 16 KiB；
+Cube→Vector 一次最多写 16 KiB、读 16 KiB。S4/S5 优先在 L1 复用 T，避免把该项额外写回 GM。
+GM K/V 组重复读写量按实际 tile 次数计入 profiling，此预算仅约束峰值容量。L2 先沿既有默认。
+
+统一的 tile 交接顺序如下。跨核 ready/free 的 ID 从通用模板私有域分配，以下列事件方向为逻辑契约，
+实际硬件 ID、Fixpipe→GM 可见性和 L1 复用需在最小样例编译后逐项追踪。
+
+```text
+初始化：本核唯一 GM 槽为空，两个 AIV 和 AIC 进入同一工作项
+V→C：AIV0/1 读有效输入，等 MTE2→V，产生各自切片
+     V→MTE3，写 GM 不相交区间，MTE3 完成以后，各发 operand_ready
+     AIC 等两个 ready，MTE2→MTE1→MMAD；最后一次读结束再回 operand_free
+C→V：AIC 等 MMAD→Fixpipe，发布写完的结果，再发 result_ready
+     AIV0/1 等 ready，各消费切片，最后读/写完成，各发 result_free
+复用：下一次生产前等齐上一次的 free；尾行无效方按相同顺序发空分片通知
+退出：所有已生产消息均已消费，结束当前 work 后才复用该核的 GM/H 槽
+```
+
+S10 的两个 Cube 消费者都完成后，才归还 delta。只有 H 更新完成事件才允许下一 chunk 读取 H。
+两个 AIV 在空序列统一走状态复制逻辑，跳过本序列的 tile 通信。通用模板是核组本地依赖，
+无需沿旧通用后端插入全核屏障。首轮评审需核实两代的真实事件编号、带尾块的合法 DMA 及 GM 中转代价。
+
+### 3.5 通用模板实际落地与旧模板 reset 修正（2026-12-10）
+
+通用正确性模板使用同一个 `ChunkGdn2Fwd` L0 的 AIV-only TilingKey，平台复用 Vector 基础指令。
+此路径每个 AIV 独占一个 `(sequence, hv)`，没有 AIC 或混合核交接。用 FP32 行级乘加和归约
+实现 3.3 节的 WY 数学。先实现此路径验证独立 K/V、FP32 及序列边界，3.3 节的 Cube 分片保留作为
+后续性能实现方案。旧混合核模板沿用原来的 TilingKey、核型和选路条件。
+
+| 顺序 | 计算 | 数据驻留和交接 |
+| --- | --- | --- |
+| S0–S3 | 加载 K/G 门，归一化，激活、前缀/后缀扫描。按有效 `(j,i]` 从后向前累加门增量并算 Aqk/L。通过单位下三角的逐行前代得到 Akk。 | K 和门增量各占一个 chunk 区，Aqk、Akk 分别驻留 UB。每个 AIV 只处理自己的 hv，Q/K 保存量由组内首个 hv 写出。X、Qg、Kg 写到本核的 GM 槽。 |
+| S6–S9 | 用释放后的 K/G 区装载 X 和 Y，逐行计算 `W=Akk@X`、`U=Akk@Y` 及 `delta=U−W@H`。 | W/U 逐行导出。delta 写入本核 GM 槽。输入的 W 门只在生成 Y 时读取。跨 chunk 的 H 是本核私有的 FP32 矩阵。 |
+| S10–S11 | 计算 `O=scale*(Qg@H)+Aqk@delta` 并写出。收齐 O 对旧 H 的读取后，逐 K 行更新 `H=exp(sum(g))*H+Kg.T@delta`。 | UB 复用为 Kg/delta。每个 GM 槽的消费者均在同一 AIV 内，使用 MTE2→V、V→MTE3、MTE3→MTE2 的核内事件。H 在下一 chunk 的入口可选导出。 |
+
+最大 K=V=256 时，每 AIV 的 UB 为 172 KiB，含两个 64 KiB chunk 区、两个 16 KiB
+矩阵区和 12 KiB 行缓冲。GM 每核为 `(3*64*K+64*V+K*V)*4`，最大 512 KiB。
+48 个 AIV 时为 24 MiB，运行时前缀和公开输出另计。Host 使用逻辑边界计算每条序列的
+chunk 起始编号，通过现有 L0 的私有元数据槽传入。此路径的 workspace 不随 T 增长。
+
+旧模板的 V0 在可能出现大步长增量时检测 `abs(g)>8`，有风险就保留本 chunk 的 FP32
+门增量，正常的 safe sigmoid 下界在 [-5,0) 可跳过检测。V1 用实际区间重新算有效三角的两个
+raw score，并用逆序累加算后缀；分别借用 V6 尚未使用的 K/V RHS relay 存放。
+V3 从修正后的 compact score 进入原求逆，V6 按 tile 读取修正后的后缀，再在最后一次读取之后
+覆盖 relay。AIC 与 AIV 仍遵守原 ready/free 顺序。一个 AIV 在末次 slot 回收后才能开始下一工作项
+的写回。A5 的风险块沿用相同的 relay 和 mask 逻辑。该修正的重点是强衰减和 reset，耗时与
+CT 残差需实测。

@@ -4,6 +4,10 @@
 CT 报告和执行日志。`runs/` 已被仓库 `.gitignore` 忽略，不提交张量或大型运行产物；
 有意义的精简证据另归档到算子 `docs/evidence/`。27 个模型场景继续以 `model_cases.json` 为准。
 
+A5 最新代码交接、已确认接口和后续优化提示词见
+[`A5_HANDOFF.md`](../../../fla/ops/ascendc/gdn2/docs/A5_HANDOFF.md) 与
+[`A5_HANDOFF_PROMPT.md`](A5_HANDOFF_PROMPT.md)。
+
 ```text
 chunk_gdn2_fwd/
   scripts/                         # CPU 标杆、固定 FLA、CT 比较
@@ -141,7 +145,27 @@ result = npu_chunk_gdn2_fwd(
 当前 A3 的 BF16/FP16、D64/D128、四布局及两种 raw-g 激活已有 CT L1 代表用例证据，
 融合与 BF16/D128 三算子均已跑通。门无cu时BSND、有cu时TND，不能从qkv rank猜门rank。
 A2/A5代码及交叉构建已补齐。A5 的 27 个指定模型 case 正确性/CT L1 复测和同形状 KDA/GDN2
-性能测量于 2026-11-25 完成；正式 ATK 验收仍未完成。A3 的旧性能记录仅作历史追溯，见下文。
+性能测量于 2026-11-25 完成；正式 ATK 验收仍未完成。A3 优化分支的 27 case CT L1 双标杆正确性复测于 2026-12-03 完成，结果与逐例证据见 [A3 27 case 精度及性能路径表](A3OPT_27_CASES_PRECISION_AND_PRIOR_PERF_20261203.md)。
+
+## 2026-11-25：A3 优化分支与 KDA 的快速性能对比
+
+在独立工作树 `gdn2-forward-a3-opt`（HEAD `826e48f3`）的 A3/NPU 0 上运行 CANNBot
+`ops/ops-profiling --quick`，配置 BF16、K=V=128、chunk_size=64、warmup=3、repeats=1。
+27 个指定 case 中完成 26 个，按避免 OOM 的要求跳过 `sow_08`。已测 case 的 KDA/GDN2
+几何平均加速比为 1.355×，GDN2 快 15 例、KDA 快 11 例；dense 子集几何平均 1.441×。
+变长 `sow_21`–`sow_26` 均慢于 KDA，几何平均比值 0.826×；`sow_27` 的 8.101×优势
+明显影响整体变长汇总。repeats=1 的 quick 数据只用于筛查，不作正式性能验收。KDA beta 与
+GDN2 向量门语义不同，这组数据只比较同 shape workload 时延，也不代表精度结果。
+
+按 host 条件推导，GDN2 融合 case 为 5/5 胜 KDA，三算子 case 为 10 胜、11 负；A3 上本轮
+普通 KDA 前向全部走单 fused kernel，故不能把总加速归结为同路径内核效率。当前分支只把
+GDN2 sequence-major Prepare 读路径扩展到 A3，没有调整 `work>=4096` 阈值；分路与耗时的
+完整分析见性能报告。
+
+逐例分析和限制见 [A3 优化分支性能报告](PERF_A3_OPT_VS_KDA_20261125.md)。原始 CANNBot
+运行产物保存在本地忽略目录 `runs/cannbot_gdn2_kda_26of27_a3opt_device0_20261125/`；
+其 `performance.json` 为计时来源。自动生成的 `perf_report.md` 把 case 总数写成 27，本文
+及逐例报告按 JSON 的 `n_cases_valid=26` 更正。
 
 ## 2026-11-25：A5 指定 27 case 正确性与 KDA/GDN2 性能对比
 
@@ -296,3 +320,16 @@ workspace 18.0974 GiB；GDN2 为 40.0913 GiB，差异定位到额外输入布局
 不能单纯解释为两门数学固有开销。本轮没有修改设备实现或修复 OOM。
 
 平台包、可转移参考数据及31例CT复测入口见[PLATFORM_TESTING.md](PLATFORM_TESTING.md)。
+
+## 2026-12-10 扩展前向复测
+
+在安装当前 wheel 并 source 对应 OPP 后，运行
+[`check_extended_forward.py`](dev/check_extended_forward.py)，分别指定
+`--group smoke`、`--group matrix`、`--group legacy`，每次提供可用的 `--device`
+和独立的 `--report` 路径。三组分别覆盖 5 组边界/GVA、30 组规格和 3 组旧路径 reset。
+
+[`extended_forward_a3_20261210`](runs/extended_forward_a3_20261210/) 保存 A3 wheel、
+A2 OPP、两组固定 FLA 双标杆、逐输出诊断报告和 CANNBot 同步审查结果。其中
+`check_ct_routes.py` 在仓库根目录运行，依次接收 CT 输出目录和设备编号，引用已留存的
+`forward_checklist_stage02_20261209` 与 `forward_impl_a3_20261210` 标杆。
+A5 的分离编译记录、对象文件和旧 Prepare 反证日志在同目录的 `a5_build`。

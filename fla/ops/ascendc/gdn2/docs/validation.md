@@ -667,3 +667,151 @@ head-major 布局。省下的六个转置临时张量总大小按 `B*S*D*(4*HK+1
 
 按用户要求，本候选只实施代码和静态核对。A3 构建、正确性与性能均未执行。优化适用范围
 和实际收益待使用原模型清单验证。
+
+## 2026-12-09 全功能清单的前向标杆
+
+本轮进入仓库阶段 02。按 [前向接口确认稿](full_chunk_contract_proposal.md) 扩展独立 CPU 标杆，
+用 CANNBot Skills `ops-precision-standard` 的高精度标杆方法和 `ascendc-st-design` 的因子划分。
+设备验收按此前确认的 CT 0.6.1 L1 双标杆执行。下方混合容差仅用于本轮 CPU 标杆交叉检查。
+
+| 接口语义 | 参考位置 | CPU 实现 |
+| --- | --- | --- |
+| 不等 K/V、逻辑 K 默认 scale、显式 0、独立两门 | [FLA naive.py](https://github.com/fla-org/flash-linear-attention/blob/59413e6ff8d1a5065ba678c39573d839f02498b1/fla/ops/gdn2/naive.py#L21) | FP64 逐 token 递推和独立 chunk WY，两条路径交叉检查。 |
+| raw gate 可选参数、显式 lower_bound、L2Norm 和中间状态 | [FLA Chunk API](https://github.com/fla-org/flash-linear-attention/blob/59413e6ff8d1a5065ba678c39573d839f02498b1/fla/ops/gdn2/chunk.py#L189) · [FLA gate](https://github.com/fla-org/flash-linear-attention/blob/59413e6ff8d1a5065ba678c39573d839f02498b1/fla/ops/common/gate.py#L244) | `upstream_gate=True` 按是否提供 lower_bound 选择激活。参照 FLA norm 公式归一化逻辑 K。h 记录每 chunk 进入时的状态。 |
+| 非整齐边界、空段、poison 尾区 | [FLA tests](https://github.com/fla-org/flash-linear-attention/blob/59413e6ff8d1a5065ba678c39573d839f02498b1/tests/ops/test_gdn2.py#L825) | 按 cu 计算有效区后再读值。重复边界跳过更新，保留对应 h0。对比只取有效 token，参考文件的无效行固定为零。 |
+| CPU 边界镜像 | [KDA 适配](../../../../../torch_custom/fla_npu/fla_npu/adapters/triton_ascend_kda.py#L178) | CPU 能直接读取两份边界并检查一致性。设备接口的镜像用途和避免同步约定见接口确认稿。 |
+
+脚本 `tests/atk/chunk_gdn2_fwd/scripts/check_forward_checklist_reference.py` 以固定种子 20261209
+产生 10 组 K/V × 3 种 qkv dtype × dense/packed，共 60 例。Q/K 为归一化随机值，V 由标准正态缩放 0.2，
+两门从 [0,1) 采样，额外覆盖 0 衰减、-1000 reset、raw ±80 饱和、可选 A_log/dt_bias、不同 lower_bound
+和 NaN 尾区。比较 FP64 逐 token 和 chunk 的 o/ht，再用未修改的固定 FLA CPU naive 核对 o/ht/h。
+FP64 比较使用 rtol=1e-10、atol=1e-11，CPU naive 比较使用 rtol=2e-4、atol=2e-6。
+60 例均通过，o/ht/h 相对 FP32 naive 的最大绝对差分别为 3.05e-8、3.12e-7、3.38e-7（向上取整）。
+另通过子 chunk 边界 `[0,16,64]` 的解析结果、前缀因果性及 5 项非法输入检查。
+[逐例结构化证据](evidence/forward_checklist_cpu_20261209.json)
+
+默认旧 gate 语义保留给历史用例，并复跑原 768 组 CPU 对照全部通过。现有算子支持限制与前向保存槽、
+推理模式等接口校验仍由实际产品调用验收。扩展规格的设备精度、各 tiling 分支以及测试输入的值域校准需另行记录。
+
+CPU 检查复现命令：
+
+```bash
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python tests/atk/chunk_gdn2_fwd/scripts/check_forward_checklist_reference.py \
+  --fla-naive <FLA-59413e6-checkout>/fla/ops/gdn2/naive.py \
+  --sha256 df0f28d9f22a2c4ea0946adf0f5b947c503a22ee26e9e27da2fa5fa0cac27839 \
+  --report <output-json>
+```
+
+### A3 上的固定 FLA 对齐
+
+用固定 FLA `59413e6` 的 Triton Ascend 路径执行一个代表用例。q/k/v/b/w 为 BF16，g 为 FP32，
+K=48、V=32、cu=[0,16,64]，raw safe gate 的 lower_bound=-5，省略 A_log，状态布局为 VK。
+FLA 的 o 与 ht 均有限，对同输入 FP64 参考的最大绝对误差分别为 4.3032e-5、1.5062e-7。
+rtol=0.008、atol=0.0005 的诊断比较中，两项正确结果均通过。全零、scale 减半与状态通道错位的对照均被拒绝。
+该阈值和输入值域只在这个代表用例试验。后续设备矩阵仍需对其它 dtype、K/V 和特殊边界做对齐。
+
+myenv 使用 Triton 3.2.0。适配仅移除该编译器未识别的 `enable_ubuf_saving` 并设置 `unit_flag=False`，
+保持固定源码和计算公式。原始输入、两份输出、复现脚本和日志位于
+`tests/atk/chunk_gdn2_fwd/runs/forward_checklist_stage02_20261209/`。
+[逐输出指标和证据摘要](evidence/forward_checklist_a3_fla_alignment_20261209.json)
+
+## 2026-12-09 前向扩展设计验证计划
+
+当前处于阶段 03。[扩展设计](design.md#3-验收清单前向扩展设计2026-12-09)已列出旧路径约束、通用模板和单槽资源预算。
+现有标杆可作为开发输入。CPU 组合矩阵已运行，新增规格的 A3 设备对齐目前只有 BF16 K48/V32 一例。
+先补齐 dtype、最大维度和特殊值的设备参考采数，再执行对应的 DUT 精度验证。设备判定使用 CT 0.6.1 L1。
+
+| 验证分组 | 组合与触发分支 | 依据与判定 |
+| --- | --- | --- |
+| Host 元数据、API | CPU 镜像有/无，两份值的调用契约；四布局；输入非连续；`scale=None/0/显式数值`；错误 layout、rank、dtype、shape、chunk64 之外、cu 越界/递减、错误 h0 | 核对 Host 得出的唯一规范 cu/ci、容量/有效长度、stride、TilingKey 和错误行为。CPU 镜像时检查不读设备 cu。 |
+| 宽度、dtype 与 norm | 10 组 K/V × 3 种 qkv dtype。优先 BF16 K48/V32、K32/V48、K128/V256、K256/V256 及 FP32 K64/V128。raw/gate FP16、BF16、FP32 和混合组合，norm 开/关 | 先查 Q̂/K̂、gk、Aqk/Akk、W/U，再查 delta、h、o、ht。逐输出校验逻辑宽度、dtype、有效区及 CT。至少交叉覆盖正反方向不等维，K 归约大于 64，V 分片大于 128。 |
+| Gate 模式与指数 | 预激活/softplus/bounded，safe 开关、可选 A_log/dt_bias、-5/-2/-0.01，特设 `safe=False+bounded`；0 衰减，±80 饱和，-1000 reset 跨 16/32/64 边界 | 对照激活、score 与状态，检查 NaN/Inf。raw safe gate 的 None 和 -5 必须等价。对 reset 用同一有效区比较 CPU 和设备，并确认没有无效的正指数求值。 |
+| 序列边界与状态 | 多 batch、奇数 head、T=1/15/63/64/65/70、`cu=[0,16,64]`、首/中/尾空段、总有效 token 为 0、NaN 尾区；h0 有/无，KV/VK | 每个 nonempty chunk 独立有效行和全局索引。空序列 ht 等于 h0 或零。两份仅尾区不同的输入应得到相同有效 o 和 ht。改变未来 token 的成对用例检查前缀 o。 |
+| 保存与推理 | `disable_recompute=True/False`，`return_intermediate_states=True` 的推理模式和合法组合，`output_final_state=True/False` | 数据一致性与返回槽判定分开。对 h 校验 dtype、布局和每 chunk 的更新前状态，检查开启缓存不改变 o/ht。 |
+| 同步与原路径 | 至少一组单核多 work、跨核 wave、一个 AIV 无有效行、连续不同 shape；分别跑 arch22/35 | 跟踪每阶段第一次生产、最后读取、槽回绕；核对实际路径，执行内存检查和顺序回归。旧路径复跑 27 例精度和同配置性能，参考 [A3 现有结果](../../../../../tests/atk/chunk_gdn2_fwd/A3OPT_27_CASES_PRECISION_AND_PRIOR_PERF_20261203.md)。 |
+
+阶段评审状态：
+
+- R01/R20 已写明通用模板的双 AIV 分片、CG=1 与旧路径的区别。CG 取值和小 head 并行度待上板。
+- R03/R08/R11/R17 已核算 K/V=256 情形下的容量与单槽回收条件。各架构的布局和事件分配仍需小样例验证。
+- R04/R06/R07/R10/R14 已标明跨 AIC/AIV 数据中转，以及 T 在 L1 驻留的候选。GM 额外搬运和跨核事件由实际指令核验。
+- R21 已明确 -1000 reset 处理和有效位 mask。FP32 输入的正增量和三角求解稳定值域需要参考用例覆盖。
+- 当前待审项为低层 raw gate 激活编码、两代通信实体及新增规格设备标杆矩阵。此设计还未完成整体评审。
+
+### 2026-12-10 raw safe gate 默认下界
+
+用户确认沿用 KDA 的 `lower_bound=None → -5.0`。CPU 标杆与清单检查脚本已同步。
+原先预期拒绝缺省下界的用例改为比较缺省和显式 -5 的 11 个数值输出，要求逐元素完全相同。
+新增规格的 60 例 CPU 矩阵、子 chunk 边界、因果性和其余 4 项非法输入均通过，历史 CPU 回归 768/768 通过。
+两份报告位于 `tests/atk/chunk_gdn2_fwd/runs/safe_gate_default_20261210/`。
+
+## 2026-12-10 前向接口增量的 A3 实测
+
+基点为 `gdn2-forward-a3-opt` 的 `826e48f3`。使用 myenv、CANN 9.0.0-beta.1 和
+`ascend910_93` 构建 wheel，隔离安装后调用 Python Stable 入口。设备加载的 OPP 同时导出原
+`aclnnChunkGdn2Fwd` 和带 bounded 标志的 V2 符号。
+
+| 检查 | A3 本轮结果 |
+| --- | --- |
+| Wrapper 参数校验及 Stub 转发 | 13 项非法参数检查和 4 项转发检查通过。模拟设备边界张量拒绝任何取值，传 CPU 镜像的调用仍正确生成 Host chunk 索引。 |
+| 安装后的 Stable 接口 | 20/20 通过，使用 CPU FP64 混合容差或精确比较。覆盖 FP16/BF16/FP32 门控、混合门控 dtype、raw 激活开关、可选 A_log 和推理 h。raw bounded 分别走融合和三算子。 |
+| TND 实机等价性 | BF16、K=V=64、H=2、cu=[0,16,65]。CPU 镜像和原读回边界等价，缺省 scale 和显式 K⁻¹ᐟ² 等价，`scale=0` 的 attn_out 全零且状态不变。raw safe gate 的 None 和 -5.0 逐元素一致。 |
+| 同一 TND case 的 CT 0.6.1 L1 双标杆 | DUT、CPU FP64 和固定 FLA `59413e6` 输出均有限。attn_out 的小值错误数 DUT 207、FLA 0，小值规则失败。final_state 的最大/平均相对误差比为 8271.28/104.74，超出阈值 5.0/1.5。 |
+| 等价的预激活对照 | 将同一 raw g 的 `-2 × sigmoid(g)` 作为已激活 g 走原 aclnn 入口。attn_out 完全相同，final_state 最大绝对差 3.73e-9，CT 复现相同失败项。raw bounded 的 A_log 缺省与显式零完全相同。 |
+
+固定 FLA 使用 Triton Ascend 3.2.0，沿用标杆阶段的编译参数适配，移除不识别的
+`enable_ubuf_saving` 并设置 `unit_flag=False`。本轮使用同种子、同输入做三方对照。
+CT 与 CPU 混合容差的结果分别记录。预激活对照说明该 CT 失败可在原分支调用方式下复现，
+首次产生足以影响 L1 的误差的位置仍待定位。
+
+另用 CPU FP64 做 `g=-1000` 定点 reset 诊断。S=65、H=1，分别在 token 4/20/33 的偶数
+K 通道注入 reset，对照同 shape 的无 reset 输入。D64 融合、D128 三算子结果均有限，但
+在 Prepare 暴露的 Aqk/Akk 上已有明显偏差。例如 token 20，Akk 的最大绝对差在两条
+路径分别为 0.15381、0.07438，对应 attn_out 为 0.01494、0.00837。无 reset 时 D64
+的 Akk 最大绝对差约 4.84e-4。该诊断用于核对设计中的分侧指数限幅风险，验收仍需 CT。
+
+原始报告、等价对照、张量、复现脚本和 wheel 已保存在
+[`forward_impl_a3_20261210`](../../../../../tests/atk/chunk_gdn2_fwd/runs/forward_impl_a3_20261210/)。
+该 wheel 的 SHA256 为 `f904090201d864aa828c9f2dace0d1a171bb3b11bf355ebe83ca974fc14998b0`。
+独立 K/V、FP32 QKV、空序列、带无效尾区和 reset 修复属于后续通用模板。
+A2/A5 和原 27 例矩阵本轮未复测。
+
+## 2026-12-10 通用前向与 reset 验证
+
+基点 `826e48f3` 加当前 GDN2 改动。A3 使用 `myenv`、CANN 9.0.0-beta.1，
+从隔离目录加载新 wheel 和随包 OPP。证据归档在
+[`extended_forward_a3_20261210`](../../../../../tests/atk/chunk_gdn2_fwd/runs/extended_forward_a3_20261210/)。
+
+| 检查 | 结果 | 范围 |
+| --- | --- | --- |
+| Stable wrapper | 13 项异常校验、5 项参数转发通过 | 含 FP32 QKV、K≠V 和重复边界的派发检查 |
+| A3 扩展矩阵 | 30/30 通过 | 清单 10 组 K/V × BF16/FP16/FP32，覆盖四种布局、原始与激活门控、±80、尾区和保存量，比较 11 个数值输出 |
+| A3 边界与 GVA | 5/5 通过 | 空序列、零 token 容量、NaN 无效尾区、VK 状态、GVA 1:3、归一化保存量、前缀因果性和 `scale=0` |
+| A3 旧路径 reset | 3/3 通过 | BF16 D64、FP16 D64 融合以及 BF16 D128 三算子，S=65。Akk 最大绝对差依次为 4.76e-4、8.30e-5、2.84e-4 |
+| A3 固定 FLA 双标杆 | 4/4 项 CT 0.6.1 L1 通过 | BF16 K48/V32 与 BF16 D64 packed，均核对 attn_out 和 final_state；后者沿用首轮未通过的相同输入和标杆 |
+| A2 | OPP 构建完成 | CANN 9.0.0-beta.1、ascend910b；设备精度待测 |
+| A5 | 通用 key 有独立编译证据，完整 OPP 构建受阻 | 见下方分离编译 |
+
+30 组规格、5 组边界和 3 组 reset 使用 CPU FP64 混合容差或逐位核对做开发诊断。
+归一化最初使用 Vector Rsqrt，FP32 GVA 用例的 attn_out 最大绝对差为 1.55e-5；
+改用 FP32 Sqrt 加倒数后，原用例按原容差通过。两组正式 CT 对比复用了固定 FLA
+`59413e6` 的同输入输出和独立 CPU 标杆。27 个原 D128 模型 case 的最新代码精度与性能均待复跑。
+
+### CANNBot 同步审查
+
+`ascendc-sync-audit` 的两份原始报告保留在运行目录。检查 5 个文件，规则扫描器列出 58 条红线候选、
+36 条高级别候选和 8 条性能候选，数据流扫描器未列出额外命中。逐条结论尚待核验。
+通用路径重点检查 MTE2→V 取数、V→MTE3 输出、MTE3→MTE2 的回读与槽复用，模板 Sync
+辅助函数在同一事件上发出并等待。旧路径重点检查 V1 写入的 K/V RHS relay 在 V3/V6 读取前的
+就绪顺序，V6 读完后才覆盖同一槽。两份静态报告连同 A3 已执行的边界和跨 chunk 用例一起使用。
+
+### A5 分离编译
+
+默认 CANN beta.1 完整 OPP 在 Bisheng AIV 后端报 `Vector Thread Loops should be in canonical form!`。
+用 `826e48f3` 的完整 Prepare 设备源码替换当前同名设备源码，在同一工具链、同一 dtype 编译档位和
+原编译选项下单独编译，也复现了同类错误。当前源码在 beta.2 尝试完整编译时，Bisheng frontend
+返回 139。之前的 A5 设备性能数据使用 CANN 9.2.1，本机未找到该版本。
+
+另用 `asc_opc --tiling_key=6,7,22` 单独编译新增的 AIV-only 模板，三个 dtype 编译档位均生成
+VectorCore 对象文件。该检查用于把新增模板与旧混合核 Prepare 的编译问题分开。
+A5 完整 OPP、实际运行和 reset 分支的同步仍需要在目标工具链验证。

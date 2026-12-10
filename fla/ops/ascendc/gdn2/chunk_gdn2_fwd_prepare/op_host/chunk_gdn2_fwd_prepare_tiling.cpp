@@ -52,6 +52,8 @@ ge::graphStatus Tiling4ChunkGdn2FwdPrepare(gert::TilingContext *c) {
  auto norm=attrs->GetAttrPointer<bool>(PREPARE_ATTR_USE_QK_L2NORM);
  auto gate=attrs->GetAttrPointer<bool>(PREPARE_ATTR_USE_GATE);
  auto safe=attrs->GetAttrPointer<bool>(PREPARE_ATTR_SAFE_GATE);
+ const auto *useBounded=attrs->GetAttrPointer<bool>(PREPARE_ATTR_USE_BOUNDED_GATE);
+ const bool bounded=(safe&&*safe)||(useBounded&&*useBounded);
  auto exp=attrs->GetAttrPointer<bool>(PREPARE_ATTR_USE_EXP2);
  // Development stops cover implemented GDN2 stages; C4/C5 are tested as a pair.
  const bool forwardOnly=mode&&*mode==CHUNK_GDN2_FWD_PREPARE_OUTPUT_FORWARD;
@@ -88,8 +90,9 @@ ge::graphStatus Tiling4ChunkGdn2FwdPrepare(gert::TilingContext *c) {
  if(*gate) {
   auto *ad=c->GetOptionalInputDesc(PREPARE_INPUT_A_LOG);
   auto *as=c->GetOptionalInputShape(PREPARE_INPUT_A_LOG);
-  if(!ad||!as||ad->GetDataType()!=ge::DT_FLOAT || as->GetStorageShape().GetDimNum()!=1 ||
-      as->GetStorageShape().GetDim(0)!=hv) return ge::GRAPH_FAILED;
+  const bool hasALog=as&&as->GetStorageShape().GetShapeSize()>0;
+  if((!hasALog&&!bounded)||(hasALog&&(!ad||ad->GetDataType()!=ge::DT_FLOAT ||
+      as->GetStorageShape().GetDimNum()!=1||as->GetStorageShape().GetDim(0)!=hv))) return ge::GRAPH_FAILED;
   auto *ds=c->GetOptionalInputShape(PREPARE_INPUT_DT_BIAS);
   if(ds && ds->GetStorageShape().GetShapeSize()>0) {
    const auto &d=ds->GetStorageShape(); auto *dd=c->GetOptionalInputDesc(PREPARE_INPUT_DT_BIAS);
@@ -113,7 +116,7 @@ ge::graphStatus Tiling4ChunkGdn2FwdPrepare(gert::TilingContext *c) {
  t.set_isVarLen(varlen);t.set_inputSequenceMajor(sequenceMajor);t.set_hasDtBias(hasDt);
  t.set_forwardOnly(forwardOnly);
  using namespace Gdn2Prepare;
- c->SetTilingKey(GET_TPL_TILING_KEY(static_cast<uint64_t>(*norm),static_cast<uint64_t>(*gate?(*safe?2:1):0),static_cast<uint64_t>(*exp),static_cast<uint64_t>(dataType==ge::DT_FLOAT16)));
+ c->SetTilingKey(GET_TPL_TILING_KEY(static_cast<uint64_t>(*norm),static_cast<uint64_t>(*gate?(bounded?2:1):0),static_cast<uint64_t>(*exp),static_cast<uint64_t>(dataType==ge::DT_FLOAT16)));
  c->SetBlockDim(cores);
  if(c->SetScheduleMode(1)!=ge::GRAPH_SUCCESS) return ge::GRAPH_FAILED;
  c->GetWorkspaceSizes(1)[0]=ws;

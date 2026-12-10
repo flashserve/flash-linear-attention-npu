@@ -41,6 +41,12 @@ TILING_DATA_FIELD_DEF(uint64_t, numSeq);
 TILING_DATA_FIELD_DEF(uint64_t, numChunks);
 TILING_DATA_FIELD_DEF(uint64_t, outputScratch);
 TILING_DATA_FIELD_DEF(uint64_t, userBytes);
+TILING_DATA_FIELD_DEF(uint32_t, valueDim);
+TILING_DATA_FIELD_DEF(uint32_t, outputMask);
+TILING_DATA_FIELD_DEF(uint32_t, gateMode);
+TILING_DATA_FIELD_DEF(bool, normalizeQk);
+TILING_DATA_FIELD_DEF(bool, useExp2);
+TILING_DATA_FIELD_DEF(bool, hasALog);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(ChunkGdn2Fwd, ChunkGdn2FwdTilingData)
@@ -70,6 +76,7 @@ enum ChunkGdn2FwdAttrIndex : size_t {
     PREPARE_ATTR_USE_EXP2,
     PREPARE_ATTR_OUTPUT_MODE,
     PREPARE_ATTR_STOP_STAGE,
+    PREPARE_ATTR_USE_BOUNDED_GATE,
 };
 
 struct ChunkGdn2FwdCompileInfo {};

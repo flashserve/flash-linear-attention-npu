@@ -1,10 +1,15 @@
 # GDN2 chunk 前向接口契约
 
-状态：2026-11-18，A3的BF16/FP16、D64/D128及四种qkv layout已完成代表性设备验证。
-此前安装环境Stable共31例/341项CT L1通过，包含raw-g、无初始状态、非连续输入和组合选路；
-D64两种dtype的Prepare各五例S0→S7通过。A2/A5四工程交叉构建已通过，A5实机测试由用户执行。
-当前已按用户要求在myenv重建，A3代表矩阵31例/341项CT L1复测通过。上述结果不代表完整目标矩阵或正式ATK交付。
-精度按用户确认采用CT0.6.1 L1双标杆，混合容差只作诊断。
+本文件正文记录当前实现。验收清单扩展依据见 [前向目标与接口差异](full_chunk_contract_proposal.md)。
+
+状态（2026-12-10）：接口目标以本文件和验收清单前向扩展稿为准。A3 已完成扩展规格的
+30 组 CPU FP64 混合容差诊断、5 组边界/GVA 诊断和 3 组旧路径 reset 诊断；固定 FLA 双标杆
+CT 0.6.1 L1 目前覆盖 2 组配置的 `attn_out`/`final_state`，共 4 项通过。完整扩展矩阵的 CT、
+最新代码对原 27 个模型 case 的精度和性能回归、A2/A5 实机验证及正式 ATK 验收仍未完成。
+此前 A3 31 例/341 项 CT L1 是历史代表矩阵结果，不能替代上述新增范围的验收。
+最新逐项结果见 [validation.md](validation.md)。A5 旧版本 27 例性能结果仅作为优化背景，
+不能代表本次扩展代码在 A5 上的表现。精度设备判定按用户确认使用 CT 0.6.1 L1 双标杆，
+混合容差只作开发诊断。
 
 ## 1. 入口与实现范围
 
@@ -16,11 +21,11 @@ CANN aclnn；不增加 ctypes 适配。不改变既有 KDA ABI。
 目标为组合路径与融合路径按能力及工作量分派；两路都必须执行 GDN2 数学。
 融合路径不保证只有一次物理 launch，辅助连续化、转置、回写纳入整链成本。
 
-当前公开签名（保留 KDA 的 scale 必选位置，范围限制见上）：
+当前公开签名：
 
 ```python
 npu_chunk_gdn2_fwd(
-    q, k, v, g, b_gate, w_gate, scale, chunk_size=64, *,
+    q, k, v, g, b_gate, w_gate, scale=None, chunk_size=64, *,
     layout="BSND", initial_state=None, output_final_state=False,
     cu_seqlens=None, chunk_indices=None,
     safe_gate=False, lower_bound=None, use_gate_in_kernel=False,
@@ -28,6 +33,7 @@ npu_chunk_gdn2_fwd(
     return_intermediate_states=False, state_v_first=False,
     epsilon=1e-6, use_qk_l2norm_in_kernel=False, use_exp2=True,
     q_hat_out=None, k_hat_out=None, q_rstd_out=None, k_rstd_out=None,
+    cu_seqlens_cpu=None,
 )
 ```
 
@@ -37,7 +43,9 @@ Q/K 归一化四个 caller-provided 保存输出沿用 KDA 形式，支持路径
 
 ## 2. 输入
 
-K=V，仅允许 64 或 128；chunk_size 只允许 64。q/k/v 为相同 BF16 或 FP16 dtype。
+K/V 独立取 32、48、64、128 或 256，chunk_size 只允许 64。q/k/v 使用同一种
+BF16、FP16 或 FP32 dtype。新增规格的实现与验证状态见 [扩展验证记录](validation.md)。
+`scale=None` 取逻辑 `K**-0.5`，显式传 0 保留为 0。
 沿 KDA 支持关系计划保留 `HV>=HK>0`、`HV%HK=0`、HK/HV≤128，
 value head hv 对应 q/k head `hv//(HV/HK)`。这一分组扩展相对 FLA 原始同 head
 GDN2 需独立验证，不能用 FLA 同 head case 代表其通过。
@@ -58,19 +66,23 @@ gate 输入仅由 cu_seqlens 是否传入解释，公开不增加 gate_layout：
 
 rank-3 qkv 无 cu 时 B=1、S=T，gate 仍为 rank-4 BSND。
 rank-4 qkv 有 cu 时沿 KDA 要求 B=1、S=T，为 packed 容器，不支持 B>1 padding 映射。
-g 的输入 dtype 沿 KDA 为 BF16/FP32；两个向量门的 BF16/FP32 组合需要分别登记与验证，
-不能因原 beta 支持两种 dtype 就声明两向量门所有组合已经实现。
+Host 接受 g/b_gate/w_gate 各自为 FP16、BF16 或 FP32。进入 kernel 前分别提升为 FP32，
+符合序列优先直读条件的 FP32 输入可直接使用。
 
-所有必选输入逻辑维度必须非零。输入非连续时沿 KDA 逐 tensor 连续化，公开不新增 stride 参数；
+定长输入的序列维必须大于零。传入 cu 时允许 token 容量为零。输入非连续时沿 KDA 逐 tensor
+连续化，公开不新增 stride 参数；
 连续化保留各自逻辑布局，不将 BNSD/NTD 自动解释成 sequence-major。
 不声明任意重叠或异常 stride 的支持。
 
 ## 3. 序列、状态和 chunk
 
-cu_seqlens 为累计 token 边界，至少两个元素，首元素 0，末元素 T；逻辑序列数
+cu_seqlens 为非递减累计 token 边界，至少两个元素，首元素 0，末元素不超过 token 容量 T。
+逻辑序列数
 `Nseq=len(cu)-1`。无 cu 时 Nseq=B，rank-3 qkv 视为单序列。
 chunk_indices 使用 canonical `(sequence_id, local_chunk_id)` 顺序，与 cu 配套；
 无 cu 时不允许单独传入 chunk_indices。Python/Stable 形态沿用 host int64 数组转换。
+可选 `cu_seqlens_cpu` 是与 cu_seqlens 同边界的一维 CPU int64 tensor。提供时，wrapper 使用它派生
+Host cu 和缺省 chunk_indices，通过现有 Stable 元数据参数下传。设备镜像的一致性由调用方保证。
 
 每条序列长度 Li 独立产生 ceil(Li/64) 个 chunk，不能将多序列拼接后用 ceil(T/64) 代替。
 tail 只访问有效 token，状态传播在序列边界重新起始。
@@ -80,8 +92,8 @@ initial_state 为 FP32 `[Nseq,HV,K,V]`，state_v_first 时末两维为 `[V,K]`�
 CPU参考与当前产品两路均读取输入状态、单独写final_state；已测initial_state调用前后逐位相同，
 公开第12槽保留调用方原对象，不执行原地状态更新。
 
-cu 含重复边界表示空序列：当前公开 Stable 入口沿 KDA 要求严格递增，拒绝这一场景。
-CPU 参考保留空序列初始状态仅用于数学覆盖，不据此声明公开设备入口支持空序列。
+重复边界的序列产生零个 chunk，final_state 为对应 h0，缺省 h0 时为零。
+cu 末值之后的存储是无效尾区，通用 kernel 跳过尾区输入，并将对应的 token 输出置零。
 
 ## 4. 数学语义
 
@@ -98,14 +110,16 @@ o_t = scale * q_t @ S_next
 实际归一化和 score 的 BF16/FP16 cast 点须在设计中对齐，CPU FP64 不模拟设备舍入。
 
 use_gate_in_kernel=False：g 是逐 token、自然 log 域的衰减量，尚未做 chunk cumsum。
-True：raw-g 激活保持 KDA 默认行为。令 `x=g+dt_bias`，按 HV/K 广播，`a=exp(A_log)`：
+True：对 raw g 计算激活。令 `x=g+dt_bias`，按 HV/K 广播：
 
-- safe_gate=False：`g_activated=-a*softplus(x)`。
-- safe_gate=True：`g_activated=lower_bound*sigmoid(a*x)`；lower_bound 缺省为 -5。
+- safe_gate=False 且 lower_bound=None：`g_activated=-exp(A_log)*softplus(x)`。
+- safe_gate=False 且显式传下界，或 safe_gate=True：`g_activated=lower_bound*sigmoid(a*x)`。
+  有 A_log 时 `a=exp(A_log)`，否则 `a=1`。
 
 dt_bias 缺省为 0，提供时沿 KDA 为扁平 FP32 `[HV*K]`。A_log 为 FP32 `[HV]`。
-KDA raw-g 路径要求 A_log；固定 FLA 的部分 safe-gate 调用允许缺省，是否扩展需单独确认。
-沿当前 KDA Host 行为，safe_gate=True 且启用 raw-g 时 lower_bound 必须在 `[-5,0)`。
+softplus 要求 A_log，bounded sigmoid 允许省略。
+沿当前 KDA Host 行为，safe_gate=True 且启用 raw-g 时有效 lower_bound 必须在 `[-5,0)`。
+2026-12-10 确认，省略或传 None 等价于显式传 `-5.0`，这也是扩展验收口径。
 未启用 raw-g 时 safe_gate/A_log/dt_bias 不参与激活计算，不因此重新解释已激活的 g。
 
 对一个 chunk，G 为激活后 g 的 chunk 内自然域 cumsum，构造严格下三角 L：
@@ -141,6 +155,7 @@ Aqk/Akk 末维固定 64，尾块无效列填零。h 为 KDA chunk-major，状态
 output_final_state=False 时槽 2 为 None；disable_recompute=False 时 w/u/qg/kg/v_new 为 None，
 且 use_gate_in_kernel=True 时 gk 为 None。h 在 disable_recompute 或 return_intermediate_states
 为 True 时导出。initial_state 槽保留原 wrapper 追加输入的约定。
+显式 `return_intermediate_states=True` 要求 `torch.inference_mode()` 且 `disable_recompute=False`。
 
 输出 dtype：attn/Aqk/Akk/W/U/qg/kg/v_new/h 沿 qkv，gk/final_state 为 FP32。
 caller-provided q_hat/k_hat 输出按 q/k head 布局保存，rstd 为 FP32；具体可用路径由设计声明。
@@ -157,11 +172,13 @@ A3此前安装后Stable的31例/341项CT L1通过，见
 完整属性矩阵、正式ATK、全部27个模型case和A2/A5实机验证仍未完成。
 
 
-## 当前实现限制与状态行为
+## 选路与状态行为
 
-非默认 Q/K norm、epsilon 或关闭 use_exp2 沿 KDA 组合路径限制：仅 BF16/D128 且无空序列
-可用。默认选项下 BF16/FP16、D64/D128 可走融合；具备组合能力且工作量达到4096，或
-使用上述非默认选项时走三算子。Stable 的 cu 当前要求严格递增，不开放空序列。
+匹配旧模板的 BF16/FP16、D64/D128 使用现有融合与组合选路。组合能力要求 BF16 D128、
+无空序列且有效长度等于容量。具备组合能力时，非默认 norm/epsilon/use_exp2、工作量达到 4096
+或 A5 定长且 S 是 64 的倍数可走三算子。扩展 K/V、FP32、空序列、无效尾区，以及旧模板
+不支持的 norm/epsilon/use_exp2 组合进入通用融合模板。
+BF16 D64 带 cu 的调用也走通用融合，保留状态递推和输出乘加的 FP32 中间量。
 
 融合与组合路径均读取输入状态并单独写 final_state。已测用例的 initial_state 调用前后
 逐位相同，公开第12槽保留调用方原始对象；不承诺原地更新。证据见

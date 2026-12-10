@@ -29,8 +29,8 @@
 ## 在 A5 获取代码并构建
 
 ```bash
-git fetch origin gdn2-forward-a5-test
-git switch gdn2-forward-a5-test
+git fetch origin
+git switch --track origin/gdn2-forward-a3-opt
 git pull --ff-only
 
 source /home/liufujiang/miniconda3/etc/profile.d/conda.sh
@@ -49,6 +49,9 @@ bash build.sh --soc=ascend950 --pkg --vendor_name=fla_npu \
   --ops=chunk_gdn2_fwd,chunk_gdn2_fwd_prepare,chunk_fwd_h,chunk_kda_fwd_finalize
 # 再按仓库流程安装 build.sh 生成的 run 包，并 source 安装目录的 set_env.bash。
 ```
+
+上面的命令用于既有 A5 27-case 测试环境。最新扩展代码的 A5 测试顺序、CT 覆盖状态和优化约束
+以 [`A5_HANDOFF.md`](../../../fla/ops/ascendc/gdn2/docs/A5_HANDOFF.md) 为准；旧 A5 性能数据只作历史基线。
 
 运行前确认 Stable/opapi/kernel 来自同一版构建，并使用空闲 NPU。完整 wheel、OPP 安装和 MD5
 核对步骤遵循[开发者指南](../../../docs/开发者指南.md)。

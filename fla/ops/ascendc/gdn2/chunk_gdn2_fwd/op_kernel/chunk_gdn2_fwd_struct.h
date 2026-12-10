@@ -28,6 +28,12 @@ struct ChunkGdn2FwdTilingData {
     uint64_t numChunks;
     uint64_t outputScratch;
     uint64_t userBytes;
+    uint32_t valueDim;
+    uint32_t outputMask;
+    uint32_t gateMode;
+    bool normalizeQk;
+    bool useExp2;
+    bool hasALog;
 
 };
 

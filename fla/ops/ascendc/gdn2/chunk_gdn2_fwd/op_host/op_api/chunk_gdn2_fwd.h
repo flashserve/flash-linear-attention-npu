@@ -42,5 +42,5 @@ ChunkGdn2FwdOutputs ChunkGdn2Fwd(
     const aclTensor * qRstdOut,
     const aclTensor * kRstdOut,
     const aclTensor * attnOut, const aclTensor * finalState,
-    const aclTensor * vNew, const aclTensor * h, int64_t stopStage, aclOpExecutor *executor);
+    const aclTensor * vNew, const aclTensor * h, int64_t stopStage, aclOpExecutor *executor, bool useBoundedGate = false);
 }

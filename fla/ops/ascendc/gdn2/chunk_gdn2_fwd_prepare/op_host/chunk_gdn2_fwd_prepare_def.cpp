@@ -41,6 +41,7 @@ public:
   this->Attr("use_exp2").AttrType(OPTIONAL).Bool(false);
   this->Attr("output_mode").AttrType(OPTIONAL).Int(2);
   this->Attr("stop_stage").AttrType(OPTIONAL).Int(7);
+  this->Attr("use_bounded_gate").AttrType(OPTIONAL).Bool(false);
   OpAICoreConfig config;
   config.DynamicCompileStaticFlag(true).DynamicFormatFlag(true)
    .DynamicRankSupportFlag(true).DynamicShapeSupportFlag(true)

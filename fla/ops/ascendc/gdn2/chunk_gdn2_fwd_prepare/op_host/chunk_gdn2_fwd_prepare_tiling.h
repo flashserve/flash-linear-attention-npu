@@ -61,6 +61,7 @@ enum ChunkGdn2FwdPrepareAttrIndex : size_t {
     PREPARE_ATTR_USE_EXP2,
     PREPARE_ATTR_OUTPUT_MODE,
     PREPARE_ATTR_STOP_STAGE,
+    PREPARE_ATTR_USE_BOUNDED_GATE,
 };
 
 struct ChunkGdn2FwdPrepareCompileInfo {};

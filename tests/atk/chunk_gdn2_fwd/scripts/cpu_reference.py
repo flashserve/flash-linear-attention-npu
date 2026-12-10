@@ -25,6 +25,7 @@ class Prepared:
     state: torch.Tensor
     sequences: list[tuple[int, int, int]]
     packed: bool
+    capacity: int
 
 
 def _cpu(x, name):
@@ -46,15 +47,17 @@ def _indices(value, name):
 
 
 def prepare_inputs(q, k, v, g, b_gate, w_gate, *, layout="BSND",
-                   cu_seqlens=None, chunk_indices=None, initial_state=None,
+                   cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, initial_state=None,
                    state_v_first=False, use_qk_l2norm_in_kernel=False,
                    epsilon=1e-6, use_gate_in_kernel=False, safe_gate=False,
                    lower_bound=None, A_log=None, dt_bias=None, chunk_size=64,
-                   use_exp2=True):
+                   use_exp2=True, upstream_gate=False):
     """Normalize qkv independently of cu-selected BSND/TND gate tensors.
 
     Arbitrary K/V and float64 are accepted for small mathematical checks;
-    this does not expand the intended NPU support matrix.
+    this does not expand the intended NPU support matrix. upstream_gate selects
+    the extended gate contract, including the KDA safe-gate default. The
+    default replays the older KDA-style cases.
     """
     if chunk_size != 64:
         raise ValueError("chunk_size must be 64")
@@ -65,8 +68,7 @@ def prepare_inputs(q, k, v, g, b_gate, w_gate, *, layout="BSND",
     packed = layout in {"TND", "NTD"}
 
     def qkv(x, name):
-        x = _cpu(x, name)
-        if x.ndim != (3 if packed else 4):
+        if not isinstance(x, torch.Tensor) or x.ndim != (3 if packed else 4):
             raise ValueError(f"{name} rank does not match layout")
         if layout == "BNSD":
             x = x.transpose(1, 2)
@@ -76,20 +78,27 @@ def prepare_inputs(q, k, v, g, b_gate, w_gate, *, layout="BSND",
 
     q, k, v = qkv(q, "q"), qkv(k, "k"), qkv(v, "v")
     B, S, HK, K = q.shape
-    if min(B, S, HK, K) <= 0 or q.shape != k.shape or v.shape[:2] != (B, S):
+    if min(B, HK, K) <= 0 or q.shape != k.shape or v.shape[:2] != (B, S):
         raise ValueError("q/k/v shapes are incompatible or empty")
     HV, V = v.shape[2:]
     if HV <= 0 or V <= 0 or HV % HK:
         raise ValueError("value heads must be a positive multiple of q/k heads")
     cu = None if cu_seqlens is None else _indices(cu_seqlens, "cu_seqlens")
+    if cu_seqlens_cpu is not None:
+        if cu is None or _indices(cu_seqlens_cpu, "cu_seqlens_cpu") != cu:
+            raise ValueError("cu_seqlens_cpu must mirror cu_seqlens")
     if cu is not None:
-        if B != 1 or len(cu) < 2 or cu[0] != 0 or cu[-1] != S:
-            raise ValueError("cu_seqlens requires B=1 and endpoints [0,S]")
+        if B != 1 or len(cu) < 2 or cu[0] != 0 or not 0 <= cu[-1] <= S:
+            raise ValueError("cu_seqlens requires B=1 and 0 <= last offset <= capacity")
         if any(a > b for a, b in zip(cu, cu[1:])):
             raise ValueError("cu_seqlens must be nondecreasing")
         sequences = [(0, a, b) for a, b in zip(cu, cu[1:])]
     else:
+        if S == 0:
+            raise ValueError("dense input must have at least one token")
         sequences = [(batch, 0, S) for batch in range(B)]
+    valid = S if cu is None else cu[-1]
+    q, k, v = (_cpu(t[:, :valid], name) for t, name in zip((q, k, v), ("q", "k", "v")))
     canonical = [i for seq, (_, a, b) in enumerate(sequences)
                  for c in range((b - a + 63) // 64) for i in (seq, c)]
     if chunk_indices is not None:
@@ -97,33 +106,42 @@ def prepare_inputs(q, k, v, g, b_gate, w_gate, *, layout="BSND",
             raise ValueError("chunk_indices must be canonical and requires cu_seqlens")
 
     def gate(x, D, name):
-        x = _cpu(x, name)
         expected = (S, HV, D) if cu is not None else (B, S, HV, D)
-        if tuple(x.shape) != expected:
+        if not isinstance(x, torch.Tensor) or tuple(x.shape) != expected:
             raise ValueError(f"{name} must have shape {expected}")
-        return x.unsqueeze(0) if cu is not None else x
+        if cu is not None:
+            x = x.unsqueeze(0)
+        return _cpu(x[:, :valid], name)
 
     g, b, write = gate(g, K, "g"), gate(b_gate, K, "b_gate"), gate(w_gate, V, "w_gate")
     if use_qk_l2norm_in_kernel:
         q = q * (q.square().sum(-1, keepdim=True) + epsilon).rsqrt()
         k = k * (k.square().sum(-1, keepdim=True) + epsilon).rsqrt()
     if use_gate_in_kernel:
+        if safe_gate:
+            bound = -5.0 if lower_bound is None else lower_bound
+        else:
+            bound = lower_bound if upstream_gate else None
+        if bound is not None:
+            bound = float(bound)
+            if not math.isfinite(bound) or (safe_gate and not -5 <= bound < 0):
+                raise ValueError("invalid raw gate lower_bound")
         if A_log is None:
-            raise ValueError("A_log is required for the KDA-compatible raw-g path")
-        eig = _cpu(A_log, "A_log")
-        if eig.shape != (HV,):
-            raise ValueError("A_log must have shape [HV]")
+            if not upstream_gate or bound is None:
+                raise ValueError("A_log is required for this raw gate activation")
+            eig = 1.0
+        else:
+            eig = _cpu(A_log, "A_log")
+            if eig.shape != (HV,):
+                raise ValueError("A_log must have shape [HV]")
+            eig = eig.exp().reshape(1, 1, HV, 1)
         raw = g
         if dt_bias is not None:
             bias = _cpu(dt_bias, "dt_bias")
             if bias.shape != (HV * K,):
                 raise ValueError("dt_bias must have shape [HV*K]")
             raw = raw + bias.reshape(1, 1, HV, K)
-        eig = eig.exp().reshape(1, 1, HV, 1)
-        bound = -5.0 if lower_bound is None else float(lower_bound)
-        if safe_gate and (not math.isfinite(bound) or not -5 <= bound < 0):
-            raise ValueError("safe_gate lower_bound must be in [-5,0)")
-        g = bound * torch.sigmoid(eig * raw) if safe_gate else -eig * F.softplus(raw)
+        g = -eig * F.softplus(raw) if bound is None else bound * torch.sigmoid(eig * raw)
     # KDA's Host checks/uses these options only inside useGateInKernel.
     # In the preactivated path they must not change g or force raw-g activation.
     expected_state = (len(sequences), HV, V, K) if state_v_first else (len(sequences), HV, K, V)
@@ -138,7 +156,7 @@ def prepare_inputs(q, k, v, g, b_gate, w_gate, *, layout="BSND",
         state = state.clone()
     group = HV // HK
     return Prepared(q.repeat_interleave(group, 2), k.repeat_interleave(group, 2),
-                    v, g, b, write, state, sequences, packed)
+                    v, g, b, write, state, sequences, packed, S)
 
 
 def recurrent_reference(q, k, v, g, b_gate, w_gate, *, scale=None, **kwargs):
@@ -147,7 +165,8 @@ def recurrent_reference(q, k, v, g, b_gate, w_gate, *, scale=None, **kwargs):
     scale = q.shape[-1] ** -0.5 if scale is None else float(scale)
     if not math.isfinite(scale):
         raise ValueError("scale must be finite")
-    out = torch.empty_like(x.v)
+    B, _, H, V = x.v.shape
+    out = torch.zeros(B, x.capacity, H, V, dtype=torch.float64)
     states = x.state.clone()
     for seq, (batch, start, end) in enumerate(x.sequences):
         state = states[seq].clone()
@@ -166,7 +185,8 @@ def recurrent_reference(q, k, v, g, b_gate, w_gate, *, scale=None, **kwargs):
 def chunk_reference(q, k, v, g, b_gate, w_gate, *, scale=None, **kwargs):
     """Unrounded float64 WY reference, with all twelve mathematical outputs.
 
-    Padding columns in Aqk/Akk are zero. gk is base-2 chunk-local cumsum.
+    Padding columns and token rows are zero for reproducible reference files.
+    Compare only valid token rows. gk defaults to base-2 chunk-local cumsum.
     The last slot forwards the caller's initial_state without modifying it.
     Output-export flags are deliberately handled by the later public adapter.
     """
@@ -174,11 +194,13 @@ def chunk_reference(q, k, v, g, b_gate, w_gate, *, scale=None, **kwargs):
     scale = q.shape[-1] ** -0.5 if scale is None else float(scale)
     if not math.isfinite(scale):
         raise ValueError("scale must be finite")
-    B, S, H, K = x.q.shape
+    B, _, H, K = x.q.shape
+    S = x.capacity
     V = x.v.shape[-1]
-    out = torch.empty_like(x.v)
-    gk, w, qg, kg = (torch.empty(B, H, S, K, dtype=torch.float64) for _ in range(4))
-    u, vn = (torch.empty(B, H, S, V, dtype=torch.float64) for _ in range(2))
+    out = torch.zeros(B, S, H, V, dtype=torch.float64)
+    init = torch.zeros if x.v.shape[1] < S else torch.empty
+    gk, w, qg, kg = (init(B, H, S, K, dtype=torch.float64) for _ in range(4))
+    u, vn = (init(B, H, S, V, dtype=torch.float64) for _ in range(2))
     aqk, akk = (torch.zeros(B, H, S, 64, dtype=torch.float64) for _ in range(2))
     chunks = (S + 63) // 64 if kwargs.get("cu_seqlens") is None else sum(
         (end - start + 63) // 64 for _, start, end in x.sequences)

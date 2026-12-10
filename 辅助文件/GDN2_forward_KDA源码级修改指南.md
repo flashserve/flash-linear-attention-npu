@@ -742,3 +742,79 @@ PyTorch 峰值分配约 32.16 GiB。ACLNN workspace 查询为 KDA 18.0974 GiB、
 具体 case 配置、误差表、代码位置与复现证据见
 [`五例独立分析`](../tests/atk/chunk_gdn2_fwd/MODEL_CASES_ANALYSIS_20261119.md)。本轮只定位资源问题，
 没有修改算子实现；避免全量转置和按需裁剪保存量为后续修复项。
+
+# 全功能清单的前向标杆（2026-12-09）
+
+在 `gdn2-forward-a3-opt` 上沿用现有前向入口，按全功能清单划定前向验收范围。第 21–22 项全属反向。
+第 20 项保留前向缓存导出，因果性验收保留前缀输出检查。规格及 KDA 的 CPU 镜像参考见
+[前向接口确认稿](../fla/ops/ascendc/gdn2/docs/full_chunk_contract_proposal.md)。
+
+[CPU 标杆](../tests/atk/chunk_gdn2_fwd/scripts/cpu_reference.py) 已补齐容量与有效 token 分离、CPU 边界镜像、
+bounded gate 的可选 A_log。新增 60 例通过 FP64 两种公式与固定 FLA CPU naive 对照，历史 768 例回归通过。
+A3 上另完成 K=48/V=32 的固定 FLA Triton Ascend 参考与 CPU 对齐。结果属于标杆阶段。
+[验证记录](../fla/ops/ascendc/gdn2/docs/validation.md#2026-12-09-全功能清单的前向标杆)
+
+## 前向清单扩展的代码落点
+
+既有 BF16/FP16 D64/D128 路径继续按原能力分派。候选在现有 GDN2 融合 L0 中添加通用模板，
+由一个核组处理一条序列的一个 head。扩展代码涉及 Python 元数据、C++ Stable 输出分配、aclnn 选路、
+tiling、Prepare 取数以及融合状态递推和输出。链接、资源预算与每阶段 buffer 生命周期见
+[源码级设计](../fla/ops/ascendc/gdn2/docs/design.md#3-验收清单前向扩展设计2026-12-09)。
+用例覆盖和待评审项见[验证计划](../fla/ops/ascendc/gdn2/docs/validation.md#2026-12-09-前向扩展设计验证计划)。
+
+2026-12-10 确认，raw safe gate 沿用 KDA 的默认下界，`lower_bound=None` 与显式 `-5.0` 等价，
+有效下界仍需在 `[-5,0)`。[前向验收口径](../fla/ops/ascendc/gdn2/docs/full_chunk_contract_proposal.md#沿用现有前向接口)
+
+### 2026-12-10 已实现的前向接口增量
+
+- **Python wrapper**　现有 `npu_chunk_gdn2_fwd` 支持 `scale=None`，默认取 K⁻¹ᐟ²，
+  保留显式 `scale=0`。新增可选关键字 `cu_seqlens_cpu`，有镜像时用 Host 边界生成
+  chunk 索引，原设备张量只检查元数据。推理中间状态要求 `inference_mode` 且
+  `disable_recompute=False`。 [入口和校验](../torch_custom/fla_npu/fla_npu/ops/ascendc/_stable.py#L1276)
+- **C++ Stable 与 aclnn**　wrapper 在 raw、关闭 safe 且显式给下界时传内部
+  `use_bounded_gate`；Stable 为这组调用选择新增 V2 符号，两套 C 符号共用 Host 实现。
+  Host 接受 FP16/BF16/FP32 的 g/b_gate/w_gate 并逐张量复用现有 FP32 转换。bounded 的
+  A_log 可省略，按 exp(A_log)=1 处理。 [Stable 分派](../torch_custom/fla_npu/csrc/src/stable_chunk_gdn2_fwd.cpp#L204) ·
+  [Host 激活参数校验](../fla/ops/ascendc/gdn2/chunk_gdn2_fwd_prepare/op_host/op_api/aclnn_chunk_gdn2_fwd.cpp#L146) ·
+  [Host 门控拷贝与转换](../fla/ops/ascendc/gdn2/chunk_gdn2_fwd_prepare/op_host/op_api/aclnn_chunk_gdn2_fwd.cpp#L202)
+- **L0 与 tiling**　融合和组合 Prepare 各自转发可选属性。tiling 以
+  `safe_gate || use_bounded_gate` 选择现有 sigmoid 激活模板，Host 仍按原 safe 开关
+  校验下界；raw safe gate 的 None 在 Python 层解析为 -5.0。 [融合 tiling](../fla/ops/ascendc/gdn2/chunk_gdn2_fwd/op_host/chunk_gdn2_fwd_tiling.cpp#L51) ·
+  [组合 Prepare tiling](../fla/ops/ascendc/gdn2/chunk_gdn2_fwd_prepare/op_host/chunk_gdn2_fwd_prepare_tiling.cpp#L55)
+
+A3 wheel 构建成功，Python 参数校验和转发 17 项、A3 接口点检 20 项均通过。BF16 D64
+变长样例验证了 CPU 镜像、缺省 scale 和 raw safe gate 缺省下界的行为。该例 CT L1 的
+attn_out 小值及 final_state 相对误差子项失败，预激活对照复现相同失败项。`-1000` reset
+在融合与三算子均观察到 Prepare score 偏差。独立 K/V、FP32 QKV、空序列、无效尾区和 reset
+修复仍待实现。 [实测明细和证据](../fla/ops/ascendc/gdn2/docs/validation.md#2026-12-10-前向接口增量的-a3-实测)
+
+### 2026-12-10 通用前向与 reset 修复
+
+- **Python 与 C++ Stable**　放开独立 K/V 和 FP32 QKV，接受非降 cu 及小于存储容量的有效末值。
+  Stable 分别按 K、V 分配门控相关输出与状态，h 的 chunk 维使用有效 chunk 数。
+  [Python 参数检查](../torch_custom/fla_npu/fla_npu/ops/ascendc/_stable.py#L1276) ·
+  [Stable 形状与边界](../torch_custom/fla_npu/csrc/src/stable_chunk_gdn2_fwd.cpp#L88)
+- **L2 与 tiling**　扩展规格进入现有融合 L0 的新增 TilingKey，定长和 packed 分别保留各自的输出
+  rank。Host 为通用路径产生序列 chunk 前缀，空段不占 h 槽。FP32 工作区按 AIV 核分配，每核最大
+  512 KiB。BF16 D64 带 cu 改用通用路径，原 27 例的 D128 仍按原条件选路。
+  [L2 选路](../fla/ops/ascendc/gdn2/chunk_gdn2_fwd_prepare/op_host/op_api/aclnn_chunk_gdn2_fwd.cpp#L182) ·
+  [L2 通用模板调用](../fla/ops/ascendc/gdn2/chunk_gdn2_fwd_prepare/op_host/op_api/aclnn_chunk_gdn2_fwd.cpp#L235) ·
+  [通用 tiling](../fla/ops/ascendc/gdn2/chunk_gdn2_fwd/op_host/chunk_gdn2_fwd_tiling.cpp#L117)
+- **通用设备模板**　一个 AIV 独占一个序列和 value head，在一次前向 kernel 中以 FP32 完成
+  准备、状态递推和输出。直接积累有效区间的门增量，避免对两侧分别算巨大指数。空段输出原始
+  状态或零，无效尾区跳过输入读取并置零 token 输出。
+  [序列处理](../fla/ops/ascendc/gdn2/chunk_gdn2_fwd/op_kernel/chunk_gdn2_fwd_generic.h#L276) ·
+  [Prepare 数学](../fla/ops/ascendc/gdn2/chunk_gdn2_fwd/op_kernel/chunk_gdn2_fwd_generic.h#L339)
+- **旧模板风险块**　V0 检测大门增量。风险块在 V1 重算 score 与后缀，借用尚未交给
+  V6/C7 的 RHS 中转区。V3 继续用原三角求逆，V6 按从后往前扫描所得后缀算 Kg。
+  [风险检测](../fla/ops/ascendc/gdn2/chunk_gdn2_fwd_prepare/op_kernel/arch22/chunk_gdn2_fwd_prepare_vec.h#L1222) ·
+  [重算和中转](../fla/ops/ascendc/gdn2/chunk_gdn2_fwd_prepare/op_kernel/arch22/chunk_gdn2_fwd_prepare_vec.h#L416)
+
+通用模板的 UB、workspace、Stage 和同步见[实际实现设计](../fla/ops/ascendc/gdn2/docs/design.md#35-通用模板实际落地与旧模板-reset-修正2026-12-10)。
+扩展范围的设备检查、CT 和平台构建分别记录在[验证记录](../fla/ops/ascendc/gdn2/docs/validation.md#2026-12-10-通用前向与-reset-验证)。
+
+| 平台 | 本版验证 |
+| --- | --- |
+| A3 | 30 组 K/V 与 dtype 矩阵、5 组边界与 GVA、3 组旧模板 reset 检查均通过。K48/V32 与 BF16 D64 变长的 attn_out、final_state 共 4 项 CT 0.6.1 L1 全部通过。 |
+| A2 | 当前源码的 OPP 构建通过，实机待测。 |
+| A5 | 通用 AIV-only 模板的 key 6/7/22 已分离编译。完整 OPP 在本机 CANN beta.1 的混合核 Prepare 编译阶段受阻，原始 Prepare 源码对照复现同类报错。需在历史 A5 验证所用的 CANN 9.2.1 上复核。 |

@@ -40,5 +40,5 @@ ChunkGdn2FwdPrepareOutputs ChunkGdn2FwdPrepare(
     const aclTensor * kHatOut,
     const aclTensor * qRstdOut,
     const aclTensor * kRstdOut,
-    int64_t stopStage, aclOpExecutor *executor, bool forwardOnly = false);
+    int64_t stopStage, aclOpExecutor *executor, bool forwardOnly = false, bool useBoundedGate = false);
 }

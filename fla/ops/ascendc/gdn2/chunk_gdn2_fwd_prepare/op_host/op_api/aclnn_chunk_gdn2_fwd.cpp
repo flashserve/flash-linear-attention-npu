@@ -39,18 +39,21 @@ const aclTensor *Allocate(aclOpExecutor *e,const op::Shape &s,DataType type) {
 }
 const aclTensor *Reshape(const aclTensor *t,const op::Shape &s,aclOpExecutor *e) {
  if(!t) return nullptr;
+ if(t->GetViewShape()==s) { Normalize(t); return t; }
  auto *result=l0op::Reshape(t,s,e);Normalize(result);return result;
 }
 const aclTensor *HeadMajor(const aclTensor *t,int layout,int64_t b,int64_t h,int64_t s,
                           bool gate,aclOpExecutor *e) {
  t=l0op::Contiguous(t,e);if(!t)return nullptr;
- if(layout==0 || layout==2) {
+ if((layout==0 || layout==2) && s>0) {
   const int64_t perm4[]={0,2,1,3},perm3[]={1,0,2};
   auto *perm=e->AllocIntArray(layout==0?perm4:perm3,layout==0?4:3);
   if(!perm)return nullptr;
   t=l0op::Transpose(t,perm,e);if(!t)return nullptr;
   t=l0op::Contiguous(t,e);if(!t)return nullptr;
  }
+ if(s==0) return Allocate(e,MakeShape({b,h,s,t->GetViewShape().GetDim(t->GetViewShape().GetDimNum()-1)}),
+                         gate?DataType::DT_FLOAT:t->GetDataType());
  if(gate && t->GetDataType()!=DataType::DT_FLOAT) {
   t=l0op::Cast(t,DataType::DT_FLOAT,e);if(!t)return nullptr;
  }
@@ -63,8 +66,7 @@ const aclTensor *Matrix(const aclTensor *out,const op::Shape &internal,DataType 
 bool ValidOutput(const aclTensor *t,const op::Shape &shape,DataType type,bool required=false) {
  return t?(HasShape(t,shape)&&t->GetDataType()==type&&IsContiguous(t)):!required;
 }
-}
-extern "C" aclnnStatus aclnnChunkGdn2FwdGetWorkspaceSize(
+aclnnStatus ChunkGdn2FwdGetWorkspaceSizeImpl(
  const aclTensor *q,const aclTensor *k,const aclTensor *v,
  const aclTensor *g,const aclTensor *bGate,const aclTensor *wGate,
  const aclTensor *aLog,const aclTensor *dtBias,const aclTensor *initialState,
@@ -77,9 +79,8 @@ extern "C" aclnnStatus aclnnChunkGdn2FwdGetWorkspaceSize(
  const aclTensor *wOut,const aclTensor *uOut,const aclTensor *qgOut,
  const aclTensor *kgOut,const aclTensor *vNewOut,const aclTensor *hOut,
  const aclTensor *qHatOut,const aclTensor *kHatOut,
- const aclTensor *qRstdOut,const aclTensor *kRstdOut,
+ const aclTensor *qRstdOut,const aclTensor *kRstdOut,bool useBoundedGate,
  uint64_t *workspaceSize,aclOpExecutor **executor) {
- L2_DFX_PHASE_1(aclnnChunkGdn2Fwd,DFX_IN(q,k,v,g,bGate,wGate,layout,cuSeqlens),DFX_OUT(attnOut,finalStateOut));
  CHECK_COND(workspaceSize&&executor&&q&&k&&v&&g&&bGate&&wGate&&attnOut&&aqkOut,
   ACLNN_ERR_PARAM_NULLPTR,"GDN2 requires q/k/v/g/b_gate/w_gate, attnOut and aqkOut.");
  *workspaceSize=0;*executor=nullptr;
@@ -97,27 +98,27 @@ extern "C" aclnnStatus aclnnChunkGdn2FwdGetWorkspaceSize(
  const int sa=packed?(seqMajor?0:1):(seqMajor?1:2);
  const int ha=packed?(seqMajor?1:0):(seqMajor?2:1);
  const int64_t B=packed?1:qs.GetDim(0),S=qs.GetDim(sa),HK=qs.GetDim(ha),HV=vs.GetDim(ha);
- CHECK_COND(B>0&&S>0&&B<=UINT32_MAX&&S<=UINT32_MAX&&HK>0&&HV>=HK&&HV%HK==0&&HV<=128,
+ CHECK_COND(B>0&&S>=0&&(S>0||cuSeqlens)&&B<=UINT32_MAX&&S<=UINT32_MAX&&
+  HK>0&&HV>=HK&&HV%HK==0&&HV<=128,
   ACLNN_ERR_PARAM_INVALID,"GDN2 invalid B/S/HK/HV or GVA ratio.");
- const int64_t D=qs.GetDim(qs.GetDimNum()-1);
+ const int64_t D=qs.GetDim(qs.GetDimNum()-1), V=vs.GetDim(vs.GetDimNum()-1);
  const auto dataType=q->GetDataType();
- // Never execute the unmodified KDA scalar-beta frontend.
- CHECK_COND((dataType==DataType::DT_BF16||dataType==DataType::DT_FLOAT16)&&k->GetDataType()==dataType&&
-  v->GetDataType()==dataType&&(D==64||D==128)&&
-  vs.GetDim(vs.GetDimNum()-1)==D&&chunkSize==64,
-  ACLNN_ERR_PARAM_INVALID,"GDN2 current implementation requires BF16/FP16, K=V=64/128, C=64.");
+ const auto validWidth=[](int64_t d){return d==32||d==48||d==64||d==128||d==256;};
+ CHECK_COND((dataType==DataType::DT_BF16||dataType==DataType::DT_FLOAT16||dataType==DataType::DT_FLOAT)&&
+  k->GetDataType()==dataType&&v->GetDataType()==dataType&&validWidth(D)&&validWidth(V)&&chunkSize==64,
+  ACLNN_ERR_PARAM_INVALID,"GDN2 invalid K/V widths, qkv dtype or chunk size.");
  CHECK_COND(HasShape(k,qs)&&vs.GetDim(sa)==S&&(packed||vs.GetDim(0)==B),
   ACLNN_ERR_PARAM_INVALID,"GDN2 q/k/v logical dimensions mismatch.");
  CHECK_COND(std::isfinite(static_cast<float>(scale))&&std::isfinite(static_cast<float>(epsilon))&&
-  static_cast<float>(epsilon)>0&&std::isfinite(lowerBound)&&
+  static_cast<float>(epsilon)>0&&std::isfinite(static_cast<float>(lowerBound))&&
   (!useGateInKernel||!safeGate||(lowerBound>=-5&&lowerBound<0)),
   ACLNN_ERR_PARAM_INVALID,"GDN2 invalid scale/epsilon/lower_bound.");
  bool strictCu=true;
  int64_t sequences=B,chunks=(S+63)/64;
  if(cuSeqlens) {
   CHECK_COND(B==1&&cuSeqlens->Size()>=2&&(*cuSeqlens)[0]==0&&
-   (*cuSeqlens)[cuSeqlens->Size()-1]==S,ACLNN_ERR_PARAM_INVALID,
-   "GDN2 cu_seqlens requires packed B=1, first=0, last=T.");
+   (*cuSeqlens)[cuSeqlens->Size()-1]<=S,ACLNN_ERR_PARAM_INVALID,
+   "GDN2 cu_seqlens requires B=1, first=0, last<=capacity.");
   sequences=cuSeqlens->Size()-1;chunks=0;
   for(size_t i=0;i+1<cuSeqlens->Size();++i) {
    const int64_t lo=(*cuSeqlens)[i],hi=(*cuSeqlens)[i+1];
@@ -138,41 +139,57 @@ extern "C" aclnnStatus aclnnChunkGdn2FwdGetWorkspaceSize(
    CHECK_COND((*chunkIndices)[2*z]==i&&(*chunkIndices)[2*z+1]==j,
     ACLNN_ERR_PARAM_INVALID,"GDN2 chunk_indices is not canonical.");
  }
- const auto gateShape=cuSeqlens?MakeShape({S,HV,D}):MakeShape({B,S,HV,D});
- for(auto *t:{g,bGate,wGate}) {
-  CHECK_COND(HasShape(t,gateShape)&&(t->GetDataType()==DataType::DT_BF16||t->GetDataType()==DataType::DT_FLOAT),
-   ACLNN_ERR_PARAM_INVALID,"GDN2 g/b_gate/w_gate must be BF16/FP32 and use BSND without cu, TND with cu.");
+ const auto gateShape=[&](int64_t dim) {
+  return cuSeqlens?MakeShape({S,HV,dim}):MakeShape({B,S,HV,dim});
+ };
+ const aclTensor *gates[]={g,bGate,wGate};
+ const int64_t widths[]={D,D,V};
+ for(size_t i=0;i<3;++i) {
+  const auto *t=gates[i];
+  CHECK_COND(HasShape(t,gateShape(widths[i]))&&
+   (t->GetDataType()==DataType::DT_BF16||t->GetDataType()==DataType::DT_FLOAT16||
+    t->GetDataType()==DataType::DT_FLOAT),
+   ACLNN_ERR_PARAM_INVALID,"GDN2 g/b_gate/w_gate must be BF16/FP16/FP32 and use BSND without cu, TND with cu.");
  }
  if(useGateInKernel) {
-  CHECK_COND(HasShape(aLog,MakeShape({HV}))&&aLog->GetDataType()==DataType::DT_FLOAT&&
+  const bool aLogValid=aLog?(HasShape(aLog,MakeShape({HV}))&&aLog->GetDataType()==DataType::DT_FLOAT)
+                           :(safeGate||useBoundedGate);
+  CHECK_COND(aLogValid&&
    (!dtBias||(HasShape(dtBias,MakeShape({HV*D}))&&dtBias->GetDataType()==DataType::DT_FLOAT)),
-   ACLNN_ERR_PARAM_INVALID,"GDN2 raw-g requires FP32 A_log[HV] and optional dt_bias[HV*D].");
+   ACLNN_ERR_PARAM_INVALID,"GDN2 raw-g requires FP32 A_log[HV] for softplus; dt_bias[HV*D] is optional FP32.");
  }
- const auto stateShape=MakeShape({sequences,HV,D,D});
+ const int64_t stateRows=stateVFirst?V:D,stateCols=stateVFirst?D:V;
+ const auto stateShape=MakeShape({sequences,HV,stateRows,stateCols});
  CHECK_COND(!initialState||(HasShape(initialState,stateShape)&&initialState->GetDataType()==DataType::DT_FLOAT),
   ACLNN_ERR_PARAM_INVALID,"GDN2 initial_state must be FP32 [Nseq,HV,K,V] (or V,K).");
  auto matrixShape=[&](int64_t heads,int64_t columns) {
   return packed?MakeShape({heads,S,columns}):MakeShape({B,heads,S,columns});
  };
  auto scalarShape=packed?MakeShape({HK,S}):MakeShape({B,HK,S});
- CHECK_COND(ValidOutput(attnOut,packed?MakeShape({S,HV,D}):MakeShape({B,S,HV,D}),dataType,true)&&
+ CHECK_COND(ValidOutput(attnOut,packed?MakeShape({S,HV,V}):MakeShape({B,S,HV,V}),dataType,true)&&
   ValidOutput(finalStateOut,stateShape,DataType::DT_FLOAT)&&
   ValidOutput(gkOut,matrixShape(HV,D),DataType::DT_FLOAT)&&
   ValidOutput(aqkOut,matrixShape(HV,64),dataType,true)&&
   ValidOutput(akkOut,matrixShape(HV,64),dataType),
   ACLNN_ERR_PARAM_INVALID,"GDN2 output shape/dtype/continuity mismatch.");
- for(auto *t:{wOut,uOut,qgOut,kgOut,vNewOut})
-  CHECK_COND(ValidOutput(t,matrixShape(HV,D),dataType),ACLNN_ERR_PARAM_INVALID,"GDN2 saved matrix mismatch.");
- auto publicH=packed?MakeShape({chunks,HV,D,D}):MakeShape({B,chunks,HV,D,D});
+ for(auto *t:{wOut,qgOut,kgOut})
+  CHECK_COND(ValidOutput(t,matrixShape(HV,D),dataType),ACLNN_ERR_PARAM_INVALID,"GDN2 saved K matrix mismatch.");
+ for(auto *t:{uOut,vNewOut})
+  CHECK_COND(ValidOutput(t,matrixShape(HV,V),dataType),ACLNN_ERR_PARAM_INVALID,"GDN2 saved V matrix mismatch.");
+ auto publicH=packed?MakeShape({chunks,HV,stateRows,stateCols}):MakeShape({B,chunks,HV,stateRows,stateCols});
  CHECK_COND(ValidOutput(hOut,publicH,dataType)&&
   ValidOutput(qHatOut,matrixShape(HK,D),dataType)&&
   ValidOutput(kHatOut,matrixShape(HK,D),dataType)&&
   ValidOutput(qRstdOut,scalarShape,DataType::DT_FLOAT)&&ValidOutput(kRstdOut,scalarShape,DataType::DT_FLOAT),
   ACLNN_ERR_PARAM_INVALID,"GDN2 saved H/norm output mismatch.");
  const bool extraOptions=useQkL2normInKernel||epsilon!=1e-6||!useExp2;
- const bool composeCapable=dataType==DataType::DT_BF16&&D==128&&strictCu;
- CHECK_COND(!extraOptions||composeCapable,ACLNN_ERR_PARAM_INVALID,
-  "GDN2 nondefault norm/epsilon/use_exp2 requires BF16 D128 without empty sequences, as KDA.");
+ const bool fullCoverage=!cuSeqlens||(*cuSeqlens)[sequences]==S;
+ const bool legacyGeometry=dataType!=DataType::DT_FLOAT&&D==V&&(D==64||D==128)&&strictCu&&fullCoverage;
+ const bool composeCapable=legacyGeometry&&dataType==DataType::DT_BF16&&D==128;
+ // Packed BF16 D64 uses FP32 state-side operands through finalization.
+ // The old mixed-precision fused route misses CT L1 on small packed values.
+ const bool precisePacked=cuSeqlens&&dataType==DataType::DT_BF16&&D==64;
+ const bool generic=!legacyGeometry||(extraOptions&&!composeCapable)||precisePacked;
  const uint64_t work=static_cast<uint64_t>(B)*chunks*HV;
  const char *socName=aclrtGetSocName();
  constexpr char a3SocPrefix[]="Ascend910_93";
@@ -207,6 +224,55 @@ extern "C" aclnnStatus aclnnChunkGdn2FwdGetWorkspaceSize(
  if(!useGateInKernel){aLog=nullptr;dtBias=nullptr;}
  for(auto **t:{&initialState,&aLog,&dtBias})if(*t){*t=l0op::Contiguous(*t,e);CHECK_COND(*t,ACLNN_ERR_INNER_NULLPTR,"GDN2 optional input continuous conversion failed.");Normalize(*t);}
  CHECK_COND(q&&k&&v&&g&&bGate&&wGate,ACLNN_ERR_INNER_NULLPTR,"GDN2 input layout conversion failed.");
+ auto transposeLast=[&](const aclTensor *t)->const aclTensor * {
+  std::vector<int64_t> axes(t->GetViewShape().GetDimNum());
+  for(size_t i=0;i<axes.size();++i)axes[i]=i;
+  std::swap(axes[axes.size()-1],axes[axes.size()-2]);
+  auto *perm=e->AllocIntArray(axes.data(),axes.size());if(!perm)return nullptr;
+  const auto *r=l0op::Transpose(t,perm,e);if(!r)return nullptr;
+  r=l0op::Contiguous(r,e);Normalize(r);return r;
+ };
+ if(generic) {
+  const auto *emptyData=Allocate(e,MakeShape({0}),dataType);
+  const auto *emptyFloat=Allocate(e,MakeShape({0}),DataType::DT_FLOAT);
+  CHECK_COND(emptyData&&emptyFloat,ACLNN_ERR_INNER_NULLPTR,"GDN2 generic empty descriptors failed.");
+  const auto optionalData=[&](const aclTensor *t){Normalize(t);return t?t:emptyData;};
+  const auto optionalFloat=[&](const aclTensor *t){Normalize(t);return t?t:emptyFloat;};
+  if(stateVFirst&&initialState) {
+   initialState=transposeLast(initialState);
+   CHECK_COND(initialState,ACLNN_ERR_INNER_NULLPTR,"GDN2 initial_state transpose failed.");
+  }
+  const auto *internalH=stateVFirst&&hOut&&chunks>0?
+   Allocate(e,packed?MakeShape({chunks,HV,D,V}):MakeShape({B,chunks,HV,D,V}),
+            dataType):optionalData(hOut);
+  const auto *internalState=stateVFirst&&finalStateOut?
+   Allocate(e,MakeShape({sequences,HV,D,V}),DataType::DT_FLOAT):optionalFloat(finalStateOut);
+  CHECK_COND(internalH&&internalState,ACLNN_ERR_INNER_NULLPTR,"GDN2 generic state allocation failed.");
+  const aclIntArray *chunkOffsets=nullptr;
+  if(cuSeqlens) {
+   std::vector<int64_t> offsets(sequences+1);
+   for(int64_t i=0;i<sequences;++i)
+    offsets[i+1]=offsets[i]+((*cuSeqlens)[i+1]-(*cuSeqlens)[i]+63)/64;
+   chunkOffsets=e->AllocIntArray(offsets.data(),offsets.size());
+   CHECK_COND(chunkOffsets,ACLNN_ERR_INNER_NULLPTR,"GDN2 generic chunk offsets allocation failed.");
+  }
+  const auto result=l0op::ChunkGdn2Fwd(q,k,v,g,bGate,wGate,aLog,dtBias,cuSeqlens,chunkOffsets,
+   initialState,"BNSD",scale,64,epsilon,useQkL2normInKernel,useGateInKernel,safeGate,lowerBound,useExp2,
+   optionalFloat(gkOut),optionalData(aqkOut),optionalData(akkOut),optionalData(wOut),optionalData(uOut),
+   optionalData(qgOut),optionalData(kgOut),emptyData,optionalData(qHatOut),optionalData(kHatOut),
+   optionalFloat(qRstdOut),optionalFloat(kRstdOut),optionalData(attnOut),internalState,
+   optionalData(vNewOut),internalH,12,e,useBoundedGate);
+  CHECK_COND(result[0],ACLNN_ERR_INNER_NULLPTR,"GDN2 generic fused submission failed.");
+  if(stateVFirst&&finalStateOut) {
+   const auto *r=transposeLast(internalState);
+   CHECK_COND(r&&l0op::ViewCopy(r,finalStateOut,e),ACLNN_ERR_INNER_NULLPTR,"GDN2 final_state transpose failed.");
+  }
+  if(stateVFirst&&hOut&&chunks>0) {
+   const auto *r=transposeLast(internalH);
+   CHECK_COND(r&&l0op::ViewCopy(r,hOut,e),ACLNN_ERR_INNER_NULLPTR,"GDN2 H transpose failed.");
+  }
+  *workspaceSize=e->GetWorkspaceSize();unique.ReleaseTo(executor);return ACLNN_SUCCESS;
+ }
  using namespace optiling;
  const aclTensor *native[PREPARE_OUTPUT_COUNT]={};
  const aclTensor *publicOut[]={gkOut,aqkOut,akkOut,wOut,uOut,qgOut,kgOut,nullptr,qHatOut,kHatOut,qRstdOut,kRstdOut};
@@ -227,14 +293,6 @@ extern "C" aclnnStatus aclnnChunkGdn2FwdGetWorkspaceSize(
  const auto *vNew=Matrix(vNewOut,MakeShape({B,HV,S,D}),dataType,e);
  CHECK_COND(h&&vNew,ACLNN_ERR_INNER_NULLPTR,"GDN2 state output allocation failed.");
  if(!compose) {
-  auto transposeLast=[&](const aclTensor *t)->const aclTensor * {
-   std::vector<int64_t> axes(t->GetViewShape().GetDimNum());
-   for(size_t i=0;i<axes.size();++i)axes[i]=i;
-   std::swap(axes[axes.size()-1],axes[axes.size()-2]);
-   auto *perm=e->AllocIntArray(axes.data(),axes.size());if(!perm)return nullptr;
-   const auto *r=l0op::Transpose(t,perm,e);if(!r)return nullptr;
-   r=l0op::Contiguous(r,e);Normalize(r);return r;
-  };
   if(stateVFirst&&initialState) {
    initialState=transposeLast(initialState);
    CHECK_COND(initialState,ACLNN_ERR_INNER_NULLPTR,"GDN2 initial_state transpose failed.");
@@ -245,7 +303,7 @@ extern "C" aclnnStatus aclnnChunkGdn2FwdGetWorkspaceSize(
   const auto result=l0op::ChunkGdn2Fwd(q,k,v,g,bGate,wGate,aLog,dtBias,cuSeqlens,chunkIndices,
    initialState,"BNSD",scale,64,epsilon,useQkL2normInKernel,useGateInKernel,safeGate,lowerBound,useExp2,
    native[0],native[1],native[2],native[3],native[4],native[5],native[6],native[7],native[8],native[9],native[10],native[11],
-   attnOut,internalState,vNew,internalH,11,e);
+   attnOut,internalState,vNew,internalH,11,e,useBoundedGate);
   CHECK_COND(result[0],ACLNN_ERR_INNER_NULLPTR,"GDN2 fused submission failed.");
   if(stateVFirst) {
    if(finalStateOut) {const auto *r=transposeLast(internalState);CHECK_COND(r&&l0op::ViewCopy(r,finalStateOut,e),ACLNN_ERR_INNER_NULLPTR,"GDN2 final_state transpose failed.");}
@@ -255,7 +313,7 @@ extern "C" aclnnStatus aclnnChunkGdn2FwdGetWorkspaceSize(
  }
  const auto prep=l0op::ChunkGdn2FwdPrepare(q,k,v,g,bGate,wGate,aLog,dtBias,cuSeqlens,chunkIndices,
   sequenceMajorPrepare?"BSND":"BNSD",scale,64,epsilon,useQkL2normInKernel,useGateInKernel,safeGate,lowerBound,useExp2,
-  native[0],native[1],native[2],native[3],native[4],native[5],native[6],native[7],native[8],native[9],native[10],native[11],7,e,forwardOnly);
+  native[0],native[1],native[2],native[3],native[4],native[5],native[6],native[7],native[8],native[9],native[10],native[11],7,e,forwardOnly,useBoundedGate);
  for(auto *t:prep)CHECK_COND(t,ACLNN_ERR_INNER_NULLPTR,"GDN2 Prepare submission failed.");
  Normalize(finalStateOut);Normalize(attnOut);
  const auto state=l0op::ChunkFwdH(native[6],native[3],native[4],nullptr,native[0],initialState,
@@ -267,8 +325,59 @@ extern "C" aclnnStatus aclnnChunkGdn2FwdGetWorkspaceSize(
   packed?"TND":"BSND",stateVFirst,attnOut,e),ACLNN_ERR_INNER_NULLPTR,"GDN2 Finalize submission failed.");
  *workspaceSize=e->GetWorkspaceSize();unique.ReleaseTo(executor);return ACLNN_SUCCESS;
 }
+}
+extern "C" aclnnStatus aclnnChunkGdn2FwdGetWorkspaceSize(
+ const aclTensor *q,const aclTensor *k,const aclTensor *v,
+ const aclTensor *g,const aclTensor *bGate,const aclTensor *wGate,
+ const aclTensor *aLog,const aclTensor *dtBias,const aclTensor *initialState,
+ const aclIntArray *cuSeqlens,const aclIntArray *chunkIndices,
+ const char *layout,double scale,int64_t chunkSize,bool safeGate,
+ double lowerBound,bool useGateInKernel,bool stateVFirst,double epsilon,
+ bool useQkL2normInKernel,bool useExp2,
+ const aclTensor *attnOut,const aclTensor *finalStateOut,
+ const aclTensor *gkOut,const aclTensor *aqkOut,const aclTensor *akkOut,
+ const aclTensor *wOut,const aclTensor *uOut,const aclTensor *qgOut,
+ const aclTensor *kgOut,const aclTensor *vNewOut,const aclTensor *hOut,
+ const aclTensor *qHatOut,const aclTensor *kHatOut,
+ const aclTensor *qRstdOut,const aclTensor *kRstdOut,
+ uint64_t *workspaceSize,aclOpExecutor **executor) {
+ L2_DFX_PHASE_1(aclnnChunkGdn2Fwd,DFX_IN(q,k,v,g,bGate,wGate,layout,cuSeqlens),DFX_OUT(attnOut,finalStateOut));
+ return ChunkGdn2FwdGetWorkspaceSizeImpl(q,k,v,g,bGate,wGate,aLog,dtBias,initialState,
+  cuSeqlens,chunkIndices,layout,scale,chunkSize,safeGate,lowerBound,useGateInKernel,stateVFirst,
+  epsilon,useQkL2normInKernel,useExp2,attnOut,finalStateOut,gkOut,aqkOut,akkOut,wOut,uOut,qgOut,
+  kgOut,vNewOut,hOut,qHatOut,kHatOut,qRstdOut,kRstdOut,false,workspaceSize,executor);
+}
+
+extern "C" aclnnStatus aclnnChunkGdn2FwdV2GetWorkspaceSize(
+ const aclTensor *q,const aclTensor *k,const aclTensor *v,
+ const aclTensor *g,const aclTensor *bGate,const aclTensor *wGate,
+ const aclTensor *aLog,const aclTensor *dtBias,const aclTensor *initialState,
+ const aclIntArray *cuSeqlens,const aclIntArray *chunkIndices,
+ const char *layout,double scale,int64_t chunkSize,bool safeGate,
+ double lowerBound,bool useGateInKernel,bool stateVFirst,double epsilon,
+ bool useQkL2normInKernel,bool useExp2,
+ const aclTensor *attnOut,const aclTensor *finalStateOut,
+ const aclTensor *gkOut,const aclTensor *aqkOut,const aclTensor *akkOut,
+ const aclTensor *wOut,const aclTensor *uOut,const aclTensor *qgOut,
+ const aclTensor *kgOut,const aclTensor *vNewOut,const aclTensor *hOut,
+ const aclTensor *qHatOut,const aclTensor *kHatOut,
+ const aclTensor *qRstdOut,const aclTensor *kRstdOut,bool useBoundedGate,
+ uint64_t *workspaceSize,aclOpExecutor **executor) {
+ L2_DFX_PHASE_1(aclnnChunkGdn2FwdV2,DFX_IN(q,k,v,g,bGate,wGate,layout,cuSeqlens,useBoundedGate),DFX_OUT(attnOut,finalStateOut));
+ return ChunkGdn2FwdGetWorkspaceSizeImpl(q,k,v,g,bGate,wGate,aLog,dtBias,initialState,
+  cuSeqlens,chunkIndices,layout,scale,chunkSize,safeGate,lowerBound,useGateInKernel,stateVFirst,
+  epsilon,useQkL2normInKernel,useExp2,attnOut,finalStateOut,gkOut,aqkOut,akkOut,wOut,uOut,qgOut,
+  kgOut,vNewOut,hOut,qHatOut,kHatOut,qRstdOut,kRstdOut,useBoundedGate,workspaceSize,executor);
+}
+
 extern "C" aclnnStatus aclnnChunkGdn2Fwd(void *workspace,uint64_t workspaceSize,
  aclOpExecutor *executor,aclrtStream stream) {
  L2_DFX_PHASE_2(aclnnChunkGdn2Fwd);
+ return CommonOpExecutorRun(workspace,workspaceSize,executor,stream);
+}
+
+extern "C" aclnnStatus aclnnChunkGdn2FwdV2(void *workspace,uint64_t workspaceSize,
+ aclOpExecutor *executor,aclrtStream stream) {
+ L2_DFX_PHASE_2(aclnnChunkGdn2FwdV2);
  return CommonOpExecutorRun(workspace,workspaceSize,executor,stream);
 }

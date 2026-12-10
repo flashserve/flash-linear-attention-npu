@@ -10,7 +10,11 @@ p=argparse.ArgumentParser(description=__doc__);p.add_argument('--device',type=in
 policy=json.loads((Path(__file__).parent/'forward_precision.json').read_text());tol=policy['bf16_computation_outputs_including_fp32_final_state']
 records=[];torch.manual_seed(20261118)
 # B>1 and GVA; gate dtypes vary independently. Default output slots are checked.
-for index,types in enumerate(itertools.product([torch.bfloat16,torch.float32],repeat=3)):
+gate_types=list(itertools.product([torch.bfloat16,torch.float32],repeat=3))
+gate_types += [(torch.float16,torch.float16,torch.float16),
+               (torch.float32,torch.float16,torch.float16),
+               (torch.float16,torch.bfloat16,torch.float32)]
+for index,types in enumerate(gate_types):
  B,S,HK,HV,D=2,65,1,3,128
  x={name:(torch.randn(B,S,HK if name!='v' else HV,D)*.05).bfloat16() for name in ['q','k','v']}
  x.update(g=(-torch.rand(B,S,HV,D)*.01).to(types[0]),b_gate=torch.rand(B,S,HV,D).to(types[1]),w_gate=torch.rand(B,S,HV,D).to(types[2]),scale=D**-.5,layout='BSND')
@@ -32,13 +36,30 @@ for index,types in enumerate(itertools.product([torch.bfloat16,torch.float32],re
   checks[str(slot)]={'mixed_pass':True,'max_abs_error':float((value[mask]-gt[mask]).abs().max())}
  if 'initial_state' in x:assert torch.equal(device['initial_state'].cpu(),x['initial_state'])
  records.append({'case':'dense_GVA_gate_dtypes','gate_dtypes':list(map(str,types)),'noncontiguous_initial_state':index%2==1,'checks':checks})
+
+# FP16 model-style inputs use the same values as their explicit FP32 gate casts.
+shape = (1, 65, 1, 64)
+q, k, v = (torch.randn(shape, device=f'npu:{a.device}', dtype=torch.float16) * .05
+           for _ in range(3))
+g = -torch.rand(shape, device=q.device, dtype=torch.float32) * .15
+b, w = (torch.rand(shape, device=q.device, dtype=torch.float16) for _ in range(2))
+mixed = npu_chunk_gdn2_fwd(q,k,v,g,b,w,output_final_state=True)
+cast = npu_chunk_gdn2_fwd(q,k,v,g,b.float(),w.float(),output_final_state=True)
+torch.npu.synchronize()
+for slot in range(5):
+ torch.testing.assert_close(mixed[slot].cpu(),cast[slot].cpu(),rtol=0,atol=0)
+records.append({'case':'fp16_qkv_mixed_gates_match_explicit_cast','success':True})
+
 # raw-g / normalization / exp domain branches with full saved outputs.
-for safe,norm,exp in [(False,True,True),(True,True,True),(False,False,False)]:
+for safe,norm,exp,lower,has_a_log in [
+    (False,True,True,None,True),(True,True,True,-5.,True),(False,False,False,None,True),
+    (False,True,True,-2.,False),(False,False,True,-2.,False),(True,False,True,None,False),
+]:
  B,S,H,D=1,65,2,128
  x={name:(torch.randn(B,S,H,D)*.05).bfloat16() for name in ['q','k','v']}
- x.update(g=torch.randn(B,S,H,D)*.3-2,b_gate=torch.rand(B,S,H,D),w_gate=torch.rand(B,S,H,D),A_log=torch.randn(H)*.1-1,dt_bias=torch.randn(H*D)*.05,initial_state=torch.randn(B,H,D,D)*.01,layout='BSND',scale=D**-.5,use_gate_in_kernel=True,safe_gate=safe,lower_bound=-5.,use_qk_l2norm_in_kernel=norm,use_exp2=exp)
- expected=chunk_reference(**x);device={k:v.to(f'npu:{a.device}') if torch.is_tensor(v) else v for k,v in x.items()}
- result=npu_chunk_gdn2_fwd(**device,output_final_state=True,disable_recompute=True,return_intermediate_states=True);torch.npu.synchronize();assert all(t is not None for t in result)
+ x.update(g=torch.randn(B,S,H,D)*.3-2,b_gate=torch.rand(B,S,H,D),w_gate=torch.rand(B,S,H,D),A_log=torch.randn(H)*.1-1 if has_a_log else None,dt_bias=torch.randn(H*D)*.05,initial_state=torch.randn(B,H,D,D)*.01,layout='BSND',scale=D**-.5,use_gate_in_kernel=True,safe_gate=safe,lower_bound=lower,use_qk_l2norm_in_kernel=norm,use_exp2=exp)
+ expected=chunk_reference(**x,upstream_gate=True);device={k:v.to(f'npu:{a.device}') if torch.is_tensor(v) else v for k,v in x.items()}
+ result=npu_chunk_gdn2_fwd(**device,output_final_state=True,disable_recompute=True);torch.npu.synchronize();assert all(t is not None for t in result)
  checks={}
  for slot in range(11):
   value=result[slot].cpu().double();gt=expected[slot];mask=torch.ones_like(gt,dtype=torch.bool)
@@ -47,7 +68,14 @@ for safe,norm,exp in [(False,True,True),(True,True,True),(False,False,False)]:
    for start in range(0,S,64):m=min(64,S-start);mask[:,:,start:start+m,:m]=True
   current=policy['gk'] if slot==2 else tol;torch.testing.assert_close(value[mask],gt[mask],**current)
   checks[str(slot)]={'mixed_pass':True,'max_abs_error':float((value[mask]-gt[mask]).abs().max())}
- records.append({'case':'raw_gate_switches','safe':safe,'norm':norm,'exp2':exp,'checks':checks})
+ records.append({'case':'raw_gate_switches','safe':safe,'norm':norm,'exp2':exp,
+                 'lower_bound':lower,'has_a_log':has_a_log,'checks':checks})
+with torch.inference_mode():
+ inference=npu_chunk_gdn2_fwd(**device,output_final_state=True,return_intermediate_states=True)
+ torch.npu.synchronize()
+ for slot in (0,1,10):torch.testing.assert_close(inference[slot].cpu().float(),result[slot].cpu().float(),**tol)
+ assert all(inference[slot] is None for slot in (2,5,6,7,8,9))
+ records.append({'case':'inference_h_matches_saved_h','success':True})
 # Bad gates must fail validation, before launching a kernel.
 bad=dict(device);bad['g']=bad['g'].squeeze(0)
 try:npu_chunk_gdn2_fwd(**bad)

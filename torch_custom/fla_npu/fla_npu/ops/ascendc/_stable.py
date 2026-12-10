@@ -1404,7 +1404,7 @@ def npu_chunk_kda_bwd_recompute(q, k, v, g, beta, a, chunk_size, *,
     )
 
 
-def npu_chunk_gdn2_fwd(q, k, v, g, b_gate, w_gate, scale, chunk_size=64, *,
+def npu_chunk_gdn2_fwd(q, k, v, g, b_gate, w_gate, scale=None, chunk_size=64, *,
                         layout="BSND", initial_state=None,
                         output_final_state=False, cu_seqlens=None,
                         chunk_indices=None, safe_gate=False, lower_bound=None,
@@ -1413,11 +1413,12 @@ def npu_chunk_gdn2_fwd(q, k, v, g, b_gate, w_gate, scale, chunk_size=64, *,
                         state_v_first=False, epsilon=1e-6,
                         use_qk_l2norm_in_kernel=False, use_exp2=True,
                         q_hat_out=None, k_hat_out=None,
-                        q_rstd_out=None, k_rstd_out=None):
+                        q_rstd_out=None, k_rstd_out=None, cu_seqlens_cpu=None):
     """GDN2 forward with direct vector erase/write gates and KDA return slots.
 
-    A2/A3 kernels support BF16/FP16 with K=V=64/128; A3 was device-tested.
     qkv use layout; g/b_gate/w_gate use BSND without cu, TND with cu.
+    A supplied CPU int64 mirror provides the packed boundaries without
+    reading the values of the device cu_seqlens.
     Eligible BF16 D128 calls use the three-stage route; others use fusion.
     """
     import math
@@ -1426,27 +1427,62 @@ def npu_chunk_gdn2_fwd(q, k, v, g, b_gate, w_gate, scale, chunk_size=64, *,
     if not math.isfinite(epsilon) or epsilon <= 0:
         raise ValueError("npu_chunk_gdn2_fwd: epsilon must be positive and finite")
     code = _char_code("npu_chunk_gdn2_fwd", "layout", layout)
+    if not isinstance(code, int) or not 0 <= code <= 3:
+        raise ValueError("npu_chunk_gdn2_fwd: layout must be BSND, BNSD, TND, or NTD")
     rank = 3 if code >= 2 else 4
     if any(t.ndim != rank for t in (q, k, v)):
         raise ValueError("npu_chunk_gdn2_fwd: qkv rank must match layout")
-    if (q.shape[-1] not in (64, 128) or
-            any(t.shape[-1] != q.shape[-1] or t.dtype != q.dtype for t in (k, v)) or
-            q.dtype not in (torch.bfloat16, torch.float16)):
-        raise RuntimeError("npu_chunk_gdn2_fwd: expected K=V=64/128 and matching BF16/FP16 qkv")
+    widths = (32, 48, 64, 128, 256)
+    if (q.shape[-1] not in widths or k.shape[-1] != q.shape[-1]
+            or v.shape[-1] not in widths or any(t.dtype != q.dtype for t in (k, v))
+            or q.dtype not in (torch.bfloat16, torch.float16, torch.float32)):
+        raise RuntimeError("npu_chunk_gdn2_fwd: invalid K/V widths or qkv dtype")
     if int(chunk_size) != 64:
         raise ValueError("npu_chunk_gdn2_fwd: chunk_size must be 64")
+    if return_intermediate_states and (disable_recompute or not torch.is_inference_mode_enabled()):
+        raise ValueError(
+            "npu_chunk_gdn2_fwd: return_intermediate_states requires inference_mode "
+            "and disable_recompute=False")
+    scale = q.shape[-1] ** -0.5 if scale is None else float(scale)
+    use_bounded_gate = use_gate_in_kernel and not safe_gate and lower_bound is not None
+    if cu_seqlens_cpu is not None:
+        if isinstance(cu_seqlens, torch.Tensor) and (
+                cu_seqlens.ndim != 1 or cu_seqlens.dtype not in (torch.int32, torch.int64)):
+            raise ValueError("npu_chunk_gdn2_fwd: cu_seqlens must be a 1D integer tensor")
+        if (cu_seqlens is None or not isinstance(cu_seqlens_cpu, torch.Tensor)
+                or cu_seqlens_cpu.device.type != "cpu" or cu_seqlens_cpu.dtype != torch.int64
+                or cu_seqlens_cpu.ndim != 1 or cu_seqlens_cpu.numel() != len(cu_seqlens)):
+            raise ValueError("npu_chunk_gdn2_fwd: cu_seqlens_cpu must be a 1D CPU int64 mirror of cu_seqlens")
+        mirror = cu_seqlens_cpu.tolist()
+        if isinstance(cu_seqlens, (list, tuple)) or (
+                isinstance(cu_seqlens, torch.Tensor) and cu_seqlens.device.type == "cpu"):
+            if mirror != list(cu_seqlens):
+                raise ValueError("npu_chunk_gdn2_fwd: cu_seqlens_cpu must match cu_seqlens")
+        cu_seqlens = mirror
+    elif isinstance(cu_seqlens, torch.Tensor):
+        if cu_seqlens.ndim != 1 or cu_seqlens.dtype not in (torch.int32, torch.int64):
+            raise ValueError("npu_chunk_gdn2_fwd: cu_seqlens must be a 1D integer tensor")
+        cu_seqlens = cu_seqlens.tolist()
+    if cu_seqlens is not None:
+        token_axis = (1, 2, 0, 1)[code]
+        if (not isinstance(cu_seqlens, (list, tuple))
+                or any(type(bound) is not int for bound in cu_seqlens)
+                or len(cu_seqlens) < 2 or cu_seqlens[0] != 0
+                or cu_seqlens[-1] > q.shape[token_axis]
+                or any(lo > hi for lo, hi in zip(cu_seqlens, cu_seqlens[1:]))):
+            raise ValueError("npu_chunk_gdn2_fwd: cu_seqlens must be nondecreasing from 0 and within token capacity")
     if cu_seqlens is not None and chunk_indices is None:
-        chunk_indices = _canonical_chunk_indices(cu_seqlens, chunk_size)
+        chunk_indices = _canonical_chunk_indices(cu_seqlens, 64)
     result = _op("npu_chunk_gdn2_fwd")(
         q, k, v, g, b_gate, w_gate, A_log, dt_bias, initial_state,
         _host_ints(cu_seqlens), _host_ints(chunk_indices), code,
-        float(scale), int(chunk_size), bool(safe_gate),
+        scale, int(chunk_size), bool(safe_gate),
         -5.0 if lower_bound is None else float(lower_bound),
         bool(use_gate_in_kernel), bool(state_v_first), epsilon,
         bool(use_qk_l2norm_in_kernel), True if use_exp2 is None else bool(use_exp2),
         bool(output_final_state), bool(disable_recompute),
         bool(return_intermediate_states), q_hat_out, k_hat_out,
-        q_rstd_out, k_rstd_out, _current_stream_ptr(),
+        q_rstd_out, k_rstd_out, bool(use_bounded_gate), _current_stream_ptr(),
     )
     return (*result, initial_state)
 

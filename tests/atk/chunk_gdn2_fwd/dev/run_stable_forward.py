@@ -20,7 +20,7 @@ B,S,HK,K=(x['q'].shape if x['layout']=='BSND' else x['q'].transpose(1,2).shape i
 packed=x['layout'] in ['TND','NTD'];qshape=(HK,S,K) if packed else (B,HK,S,K);rshape=(HK,S) if packed else (B,HK,S)
 for name in ['q_hat_out','k_hat_out']:kwargs[name]=torch.empty(qshape,dtype=x['q'].dtype,device=f'npu:{a.device}')
 for name in ['q_rstd_out','k_rstd_out']:kwargs[name]=torch.empty(rshape,dtype=torch.float32,device=f'npu:{a.device}')
-kwargs.update(output_final_state=True,disable_recompute=True,return_intermediate_states=True)
+kwargs.update(output_final_state=True,disable_recompute=True)
 torch.npu.synchronize();print('KERNEL_BEGIN stable_forward',flush=True);start=time.monotonic()
 result=npu_chunk_gdn2_fwd(*inputs,**kwargs);torch.npu.synchronize();elapsed=time.monotonic()-start
 print('KERNEL_DONE',elapsed,flush=True);assert len(result)==12 and result[11] is kwargs['initial_state']

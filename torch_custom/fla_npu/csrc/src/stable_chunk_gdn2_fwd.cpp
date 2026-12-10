@@ -15,6 +15,7 @@
 #include <optional>
 #include <stdexcept>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -56,7 +57,7 @@ constexpr const char* kSchema_chunk_gdn2_fwd =
     "bool use_qk_l2norm_in_kernel, bool use_exp2, bool output_final_state, "
     "bool disable_recompute, bool return_intermediate_states, "
     "Tensor? q_hat_out, Tensor? k_hat_out, Tensor? q_rstd_out, "
-    "Tensor? k_rstd_out, int stream) "
+    "Tensor? k_rstd_out, bool use_bounded_gate, int stream) "
     "-> (Tensor, Tensor?, Tensor?, Tensor, Tensor, Tensor?, Tensor?, Tensor?, "
     "Tensor?, Tensor?, Tensor?)";
 
@@ -76,7 +77,7 @@ run_npu_chunk_gdn2_fwd(
     bool return_intermediate_states,
     std::optional<Tensor> q_hat_out, std::optional<Tensor> k_hat_out,
     std::optional<Tensor> q_rstd_out, std::optional<Tensor> k_rstd_out,
-    int64_t stream) {
+    bool use_bounded_gate, int64_t stream) {
   namespace layout_math = fla_npu_stable::stable::layout_math;
   const TensorMeta q_meta = meta_of(q);
   const TensorMeta v_meta = meta_of(v);
@@ -96,17 +97,21 @@ run_npu_chunk_gdn2_fwd(
   // A packed spelling has no batch dimension; the shape math still wants one.
   const int64_t batch_size = rank3 ? 1 : SIZE_OF(q_meta, 0);
 
-  if (tokens <= 0 || batch_size <= 0 || heads <= 0 || heads > 128 ||
-      (k_dim != 64 && k_dim != 128) || v_dim != k_dim ||
-      (q_meta.scalar_type != kBFloat16 && q_meta.scalar_type != kHalf)) {
-    throw std::runtime_error("npu_chunk_gdn2_fwd: expected K=V=64/128 and BF16/FP16 qkv");
+  const auto valid_width = [](int64_t width) {
+    return width == 32 || width == 48 || width == 64 || width == 128 || width == 256;
+  };
+  if (tokens < 0 || (tokens == 0 && cu.empty()) || batch_size <= 0 ||
+      heads <= 0 || heads > 128 || !valid_width(k_dim) || !valid_width(v_dim) ||
+      (q_meta.scalar_type != kBFloat16 && q_meta.scalar_type != kHalf &&
+       q_meta.scalar_type != kFloat)) {
+    throw std::runtime_error("npu_chunk_gdn2_fwd: invalid K/V widths or qkv dtype");
   }
   if (!cu.empty()) {
-    if (batch_size != 1 || cu.size() < 2 || cu.front() != 0 || cu.back() != tokens) {
+    if (batch_size != 1 || cu.size() < 2 || cu.front() != 0 || cu.back() > tokens) {
       throw std::runtime_error("npu_chunk_gdn2_fwd: invalid cu_seqlens");
     }
     for (size_t i = 1; i < cu.size(); ++i) {
-      if (cu[i] <= cu[i-1]) throw std::runtime_error("npu_chunk_gdn2_fwd: three-stage cu must strictly increase");
+      if (cu[i] < cu[i-1]) throw std::runtime_error("npu_chunk_gdn2_fwd: cu_seqlens must be nondecreasing");
     }
   }
   if (!ci.empty()) {
@@ -176,8 +181,8 @@ run_npu_chunk_gdn2_fwd(
     out_h = allocate_sizes(h_sizes, q_dtype, q_meta);
   }
 
-    FLA_STABLE_EXEC(
-        "aclnnChunkGdn2Fwd", q_meta, stream, nd_tensor(q_meta),
+    auto args = std::make_tuple(
+        nd_tensor(q_meta),
         nd_tensor(meta_of(k)), nd_tensor(v_meta), nd_tensor(meta_of(g)),
         nd_tensor(meta_of(b_gate)), nd_tensor(meta_of(w_gate)), nd_optional_tensor(A_log), nd_optional_tensor(dt_bias),
         nd_optional_tensor(initial_state), int_array(cu), int_array(ci),
@@ -200,6 +205,12 @@ run_npu_chunk_gdn2_fwd(
         nd_logical_out_tensor(k_hat_out.has_value() ? meta_of(*k_hat_out) : TensorMeta()),
         nd_logical_out_tensor(q_rstd_out.has_value() ? meta_of(*q_rstd_out) : TensorMeta()),
         nd_logical_out_tensor(k_rstd_out.has_value() ? meta_of(*k_rstd_out) : TensorMeta()));
+    if (use_bounded_gate) {
+      ::fla_npu_stable::stable::exec("aclnnChunkGdn2FwdV2", q_meta, stream,
+                                    std::tuple_cat(std::move(args), std::make_tuple(scalar(true))));
+    } else {
+      ::fla_npu_stable::stable::exec("aclnnChunkGdn2Fwd", q_meta, stream, args);
+    }
     return std::make_tuple(out_attn, out_final_state, out_gk, out_aqk, out_akk,
                            out_w, out_u, out_qg, out_kg, out_v_new, out_h);
 }

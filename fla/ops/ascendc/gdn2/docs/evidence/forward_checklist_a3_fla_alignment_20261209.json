@@ -1,0 +1,65 @@
+{
+  "fla_commit": "59413e6ff8d1a5065ba678c39573d839f02498b1",
+  "source": "independent FLA Triton Ascend reference",
+  "torch": "2.7.1+cpu",
+  "torch_npu": "2.7.1.post6",
+  "triton": "3.2.0",
+  "platform": "A3",
+  "cann": "9.0.0-beta.1",
+  "K": 48,
+  "V": 32,
+  "qkv": "BF16",
+  "cu": [
+    0,
+    16,
+    64
+  ],
+  "low_bound": -5,
+  "a_log": null,
+  "state_v_first": true,
+  "compile_options": [
+    "omit unsupported enable_ubuf_saving",
+    "unit_flag=False"
+  ],
+  "ub_query": "upstream automatic UB query fell back to 65536 bytes",
+  "seed": 20261209,
+  "rtol": 0.008,
+  "atol": 0.0005,
+  "outputs": {
+    "attn_out": {
+      "fla": {
+        "matches": true,
+        "elements_outside_tolerance": 0,
+        "max_abs_error": 4.303111649640867e-05
+      },
+      "all_zero": {
+        "matches": false,
+        "elements_outside_tolerance": 1288,
+        "max_abs_error": 0.019799238210865176
+      },
+      "bad_scale": {
+        "matches": false,
+        "elements_outside_tolerance": 926,
+        "max_abs_error": 0.009899619105432588
+      }
+    },
+    "final_state": {
+      "fla": {
+        "matches": true,
+        "elements_outside_tolerance": 0,
+        "max_abs_error": 1.5061490961365553e-07
+      },
+      "all_zero": {
+        "matches": false,
+        "elements_outside_tolerance": 2812,
+        "max_abs_error": 0.12935470482495232
+      },
+      "wrong_channel_mapping": {
+        "matches": false,
+        "elements_outside_tolerance": 2890,
+        "max_abs_error": 0.1831689232979658
+      }
+    }
+  },
+  "tensor_bundle_sha256": "d81851a4bc247a2eb1623861a5ccae3b0e96fe761bd326a6e7ae1a42bfeaf917"
+}

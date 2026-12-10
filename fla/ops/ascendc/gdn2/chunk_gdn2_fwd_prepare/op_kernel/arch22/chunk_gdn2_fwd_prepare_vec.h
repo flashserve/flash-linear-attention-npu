@@ -318,6 +318,7 @@ private:
         V0Vf(q, k, qRstd, kRstd, gate, beta, betaEff, dtBias, aLog, g,
              scratch, ub[base + Arch22Ub::kGateOrKMinus]
                           .template ReinterpretCast<float>(),
+             ub[Arch22Ub::kWriteGate].template ReinterpretCast<float>(),
              chunk.validRows, UseA5FullChunkForward(args_.tiling, chunk));
         // Trace uses the V0-complete scalar-beta temporary area. 32B per
         // field allows aligned Duplicate and reuses the existing V_MTE3 edge.
@@ -389,6 +390,103 @@ private:
 
     // FP32 score operands stream through one 32KiB UB matrix. Q/K remain
     // BF16 normalized source tensors and are not overwritten by this Stage.
+    __aicore__ inline void StoreResetRelay(AscendC::GlobalTensor<float> dst,
+        AscendC::LocalTensor<float> src, uint32_t count, uint32_t pair)
+    {
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(outputReady_[pair]);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(outputReady_[pair]);
+        AscendC::DataCopy(dst, src, count);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(mte3ToV_[pair]);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(mte3ToV_[pair]);
+    }
+
+    __aicore__ inline void SumScoreProduct(AscendC::LocalTensor<float> dst,
+        AscendC::LocalTensor<float> product, AscendC::LocalTensor<float> scratch)
+    {
+#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
+        asc_vf_call<Arch35::Detail::SumScoreProduct>(
+            (__ubuf__ float *)dst.GetPhyAddr(), (__ubuf__ float *)product.GetPhyAddr());
+#else
+        AscendC::ReduceSum(dst,product,scratch,Shape::kHeadDim);
+#endif
+    }
+
+    // Score intervals use the actual increments from V0. Both relay regions
+    // are free after the prior head's slot release and until this head's V6.
+    __aicore__ inline void BuildResetRelays(const ChunkRange &chunk,
+        AscendC::LocalTensor<DataT> q, AscendC::LocalTensor<DataT> k,
+        AscendC::LocalTensor<float> eraseGate, AscendC::LocalTensor<float> increments,
+        AscendC::LocalTensor<float> raw, AscendC::LocalTensor<float> scratch,
+        uint64_t slot, uint32_t pair)
+    {
+        constexpr uint32_t D = Shape::kHeadDim;
+        auto interval = scratch;
+        auto decayedKey = scratch[D];
+        auto key = scratch[2*D];
+        auto query = scratch[3*D];
+        auto erase = scratch[4*D];
+        auto product = scratch[5*D];
+        auto sums = scratch[6*D];
+        auto reduce = scratch[7*D];
+        const uint32_t elements = Workspace::kArch22RawScoreBytes/sizeof(float);
+        AscendC::Duplicate(raw, 0.0F, elements);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(scalarRead_);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(scalarRead_);
+        uint32_t bandOffset = 0;
+        for (uint32_t first = 0; first < chunk.validRows; first += Shape::kSubChunkRows) {
+            const uint32_t n = first+Shape::kSubChunkRows;
+            const uint32_t rows = chunk.validRows < n ? chunk.validRows-first : Shape::kSubChunkRows;
+            for (uint32_t i = first; i < first+rows; ++i) {
+                AscendC::Cast(query, q[i*D], AscendC::RoundMode::CAST_NONE, D);
+                AscendC::Cast(erase, k[i*D], AscendC::RoundMode::CAST_NONE, D);
+                AscendC::Duplicate(interval, 0.0F, D);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Mul(erase, erase, eraseGate[i*D], D);
+                AscendC::PipeBarrier<PIPE_V>();
+                for (uint32_t col = i+1; col > 0; --col) {
+                    const uint32_t j = col-1;
+                    AscendC::Exp(decayedKey, interval, D);
+                    AscendC::Cast(key, k[j*D], AscendC::RoundMode::CAST_NONE, D);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Mul(decayedKey, decayedKey, key, D);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Mul(product, decayedKey, query, D);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    SumScoreProduct(sums, product, reduce);
+                    raw.SetValue(bandOffset+(i-first)*n+j, ReadScalar(sums,0));
+                    if (j != i) {
+                        AscendC::Mul(product, decayedKey, erase, D);
+                        AscendC::PipeBarrier<PIPE_V>();
+                        SumScoreProduct(sums, product, reduce);
+                        raw.SetValue(bandOffset+(rows+i-first)*n+j, ReadScalar(sums,0));
+                    }
+                    AscendC::Add(interval, interval, increments[j*D], D);
+                    AscendC::PipeBarrier<PIPE_V>();
+                }
+            }
+            bandOffset += 2*rows*n;
+        }
+        AscendC::SetFlag<AscendC::HardEvent::S_V>(scalarWrite_);
+        AscendC::WaitFlag<AscendC::HardEvent::S_V>(scalarWrite_);
+        // Publish the scalar-produced scores through a Vector write first.
+        AscendC::Adds(raw, raw, 0.0F, bandOffset);
+        AscendC::GlobalTensor<float> relay;
+        relay.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(args_.workspace+slot+Workspace::kArch22RhsKBetaG));
+        StoreResetRelay(relay,raw,bandOffset,pair);
+
+        AscendC::Duplicate(interval, 0.0F, D);
+        AscendC::PipeBarrier<PIPE_V>();
+        for (uint32_t row=chunk.validRows; row>0; --row) {
+            const uint32_t pos = (row-1)*D;
+            AscendC::Muls(raw[pos], interval, Domain::stepScale, D);
+            AscendC::Add(interval, interval, increments[pos], D);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+        relay.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(args_.workspace+slot+Workspace::kArch22RhsVBeta));
+        StoreResetRelay(relay,raw,chunk.validRows*D,pair);
+    }
+
     __aicore__ inline void StageV1(const ChunkRange &chunk, uint32_t localHead,
                                    uint32_t pair)
     {
@@ -405,6 +503,10 @@ private:
             Workspace::kArch22WorkgroupStride,Workspace::kArch22SlotStride);
         AscendC::GlobalTensor<float> payload,snapshot;
         payload.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(args_.workspace+slot+Workspace::kPayload));
+        if (resetRisk_) {
+            auto increments = ub[Arch22Ub::kWriteGate].template ReinterpretCast<float>();
+            BuildResetRelays(chunk,q,k,bGate,increments,temp,scratch,slot,pair);
+        }
         const uint64_t traceBase=static_cast<uint64_t>(coreCount_)*Workspace::kArch22WorkgroupStride;
         const uint64_t snapshotBase=traceBase+static_cast<uint64_t>(TotalWorkItems(args_.tiling))*512+
             (static_cast<uint64_t>(currentWork_)*2+aiv_)*Shape::kScorePayloadBytes;
@@ -613,7 +715,11 @@ private:
         // C2 按四段连续写入独占 relay；尾 band 只包含有效行。
         // The C2 ready flag already precedes V3's MTE2-to-V fence. Keep
         // that fence for both the direct UB and the GM relay paths.
-        if (!UseA5FullChunkForward(args_.tiling, chunk)) {
+        if (resetRisk_) {
+            rawScoreRelay.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(
+                args_.workspace + slot + Workspace::kArch22RhsKBetaG));
+        }
+        if (resetRisk_ || !UseA5FullChunkForward(args_.tiling, chunk)) {
             AscendC::DataCopy(raw, rawScoreRelay, compactElements);
         }
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(sharedFree_);
@@ -774,7 +880,7 @@ private:
         bool builtRhs = false;
 #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
         if constexpr (!CompilePolicy::fp16) {
-            if (fullA5) {
+            if (fullA5 && !resetRisk_) {
                 asc_vf_call<Arch35::Detail::BuildFullRhs<CompilePolicy::useExp2>>(
                     (__ubuf__ bfloat16_t *)qg.GetPhyAddr(),
                     (__ubuf__ bfloat16_t *)kg.GetPhyAddr(),
@@ -940,7 +1046,8 @@ private:
         AscendC::LocalTensor<float> betaEff, AscendC::LocalTensor<float> dtBias,
         AscendC::LocalTensor<float> aLog, AscendC::LocalTensor<float> g,
         AscendC::LocalTensor<float> scratch,
-        AscendC::LocalTensor<float> tileBuf, uint32_t validRows, bool fullA5)
+        AscendC::LocalTensor<float> tileBuf, AscendC::LocalTensor<float> resetIncrements,
+        uint32_t validRows, bool fullA5)
     {
         const uint32_t count = validRows * Shape::kHeadDim;
         if constexpr (CompilePolicy::normMode == QkNormMode::L2) {
@@ -1111,6 +1218,27 @@ private:
                 AscendC::Div(g, g, tileBuf, count);
             }
             AscendC::PipeBarrier<PIPE_V>();
+        }
+        resetRisk_ = false;
+        if (args_.tiling.stopStage >= 3 &&
+            !(CompilePolicy::gateMode == GateMode::SafeSigmoid && args_.tiling.lowerBound >= -5.0F)) {
+            // A jump over 8 natural-log units can exceed the factor range
+            // of a midpoint-anchored 16-row band. The usual raw safe gate
+            // is binned by Host, so its increments need no reduction.
+#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
+            asc_vf_call<Arch35::Detail::MaxAbsIncrement>(
+                (__ubuf__ float *)scratch.GetPhyAddr(), (__ubuf__ float *)g.GetPhyAddr(),
+                static_cast<uint16_t>(validRows));
+#else
+            AscendC::Abs(tileBuf, g, count);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::ReduceMax(scratch, tileBuf, scratch[128], count);
+#endif
+            resetRisk_ = ReadScalar(scratch, 0) > 8.0F;
+            if (resetRisk_) {
+                AscendC::Adds(resetIncrements, g, 0.0F, count);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
         }
         if constexpr (Domain::useExp2) {
             AscendC::Muls(g, g, Domain::stepScale, count);
@@ -1402,8 +1530,16 @@ private:
                 StoreRhsFp32(kBetaRelay[offset], stage, elems, pair, kSnapshot[offset]);
             }
             // E'(G)=exp(clamp(g[last]-g[row]))
-            SubRowMinusTile(factor, g[last], g[offset], rows);
-            AscendC::PipeBarrier<PIPE_V>();
+            if (resetRisk_) {
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(sharedFree_);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(sharedFree_);
+                AscendC::DataCopy(factor, vBetaRelay[offset], elems);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(inputReady_[pair]);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(inputReady_[pair]);
+            } else {
+                SubRowMinusTile(factor, g[last], g[offset], rows);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
             AscendC::Maxs(factor, factor, directMin, elems);
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Mins(factor, factor, directMax, elems);
@@ -1497,6 +1633,7 @@ private:
     AscendC::TEventID inputReady_[2]{};
     AscendC::TEventID outputReady_[2]{};
     AscendC::TEventID mte3ToV_[2]{};
+    bool resetRisk_{};
     AscendC::TEventID scalarRead_{};
     AscendC::TEventID scalarWrite_{};
     AscendC::TEventID sharedFree_{};

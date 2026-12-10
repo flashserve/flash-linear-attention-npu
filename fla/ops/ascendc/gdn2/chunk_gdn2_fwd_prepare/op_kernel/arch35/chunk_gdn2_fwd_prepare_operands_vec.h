@@ -8,6 +8,41 @@
 namespace Gdn2Prepare::Arch35::Detail {
 using namespace AscendC::MicroAPI;
 
+__simd_vf__ inline void MaxAbsIncrement(__ubuf__ float *dst, __ubuf__ float *gate,
+                                        uint16_t rows)
+{
+    MaskReg full = CreateMask<float, MaskPattern::ALL>();
+    RegTensor<float> peak;
+    Duplicate(peak, 0.0F, full);
+    for (uint16_t i = 0; i < rows; ++i) {
+        RegTensor<float> lo;
+        RegTensor<float> hi;
+        LoadAlign(lo, gate + i*128);
+        LoadAlign(hi, gate + i*128 + 64);
+        Abs(lo, lo, full);
+        Abs(hi, hi, full);
+        Max(peak, peak, lo, full);
+        Max(peak, peak, hi, full);
+    }
+    ReduceMax(peak, peak, full);
+    MaskReg first = CreateMask<float, MaskPattern::VL1>();
+    StoreAlign(dst, peak, first);
+}
+
+__simd_vf__ inline void SumScoreProduct(__ubuf__ float *dst, __ubuf__ float *product)
+{
+    MaskReg full = CreateMask<float, MaskPattern::ALL>();
+    RegTensor<float> lo;
+    RegTensor<float> hi;
+    LoadAlign(lo, product);
+    LoadAlign(hi, product + 64);
+    Add(lo, lo, hi, full);
+    ReduceSum(lo, lo, full);
+    MaskReg first = CreateMask<float, MaskPattern::VL1>();
+    StoreAlign(dst, lo, first);
+}
+
+
 __simd_vf__ inline void AccumulateFullGate(__ubuf__ float *g)
 {
     MaskReg mask = CreateMask<float, MaskPattern::ALL>();
