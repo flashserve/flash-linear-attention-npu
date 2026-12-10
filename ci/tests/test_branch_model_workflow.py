@@ -32,3 +32,17 @@ class BranchModelWorkflowTest(unittest.TestCase):
         self.assertEqual(selection["env"]["MODEL_DEFAULT_SERVERS"], "${{ vars.MODEL_REGRESSION_SERVERS }}")
         self.assertIn("secrets.MODEL_RUNNER_READ_TOKEN", selection["env"]["MODEL_RUNNER_READ_TOKEN"])
         self.assertNotIn("MODEL_RUNNER_READ_TOKEN", str(job))
+
+    def test_pr_reuses_fixed_checkout_and_checks_snapshot_before_success(self):
+        workflow = yaml.load((ROOT / ".github/workflows/model-regression.yml").read_text(encoding="utf8"),
+                             Loader=yaml.BaseLoader)
+        inputs = workflow["on"]["workflow_dispatch"]["inputs"]
+        self.assertEqual(inputs["source"]["options"], ["package", "branch", "pr"])
+        self.assertEqual(inputs["pr_number"]["type"], "string")
+        steps = workflow["jobs"]["models"]["steps"]
+        target = next(s for s in steps if s.get("with", {}).get("path") == "control/target")
+        self.assertEqual(target["if"], "inputs.source == 'branch' || inputs.source == 'pr'")
+        summary = workflow["jobs"]["summarize"]["steps"]
+        check = next(s for s in summary if s.get("if") == "inputs.source == 'pr'")
+        self.assertIn("resolver.validate", check["with"]["script"])
+        self.assertEqual(workflow["permissions"]["pull-requests"], "read")

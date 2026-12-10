@@ -99,9 +99,20 @@ flowchart TD
     C --> G[完整精度比较与报告]
 ```
 
-## 保留的源码分支模式
+## 源码分支与 PR 验证
 
-使用 `source=branch` 和 `target_branch` 可验证本仓库分支。目标解析为固定 SHA，与固定工作流版本的测试代码分离，构建安装后执行相同模型清单。该模式同样只维护 main 缓存。
+使用 `source=branch` 和 `target_branch` 验证本仓库现有分支，支持 `main` 和 `v26.10.0` 及更高版本，例如 `v26.11.0`、`v26.12.0`、`v27.1.0`。版本按数字比较，分支须填写远端完整名称。
+
+使用 `source=pr` 和 `pr_number` 验证本仓库开放且已就绪的 PR，目标分支适用同一版本范围，支持 fork 提交。准备阶段固定目标分支当前 SHA、PR head 和 GitHub 测试合并提交。合并提交的两个父提交须分别匹配当前 base 和 head，冲突或尚未更新的合并结果会在 NPU 分派前报错。
+
+```bash
+gh workflow run model-regression.yml --ref main \
+  -f source=pr -f pr_number=1525 -f platforms=both -f cache_mode=auto
+```
+
+两平台从同一个测试合并 SHA 构建 wheel 和 OPP，使用本次 main 工作流 SHA 的完整模型清单和 CPU 标杆。目标分支无需存放模型用例。源码与测试 SHA 保存到 `source.json` 和任务摘要。模型结果沿用 `head_sha` 字段记录实际被测合并 SHA。汇总时再次检查 PR 的 head、base 分支和 base SHA，运行期间发生变化会使任务失败，重新触发后验证新版本。
+
+源码模式在所选 A2/A5 镜像中构建，沿用 main CPU 缓存。旧版本若缺少模型所需接口或构建失败，会在日志和汇总中报告失败。包版本模式的输入和执行方式见上文。
 
 ## 数值标杆
 

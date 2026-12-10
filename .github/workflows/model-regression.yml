@@ -1,5 +1,5 @@
 name: NPU 模型回归
-run-name: 模型回归 · ${{ inputs.source == 'package' && inputs.package_version || inputs.target_branch }}
+run-name: 模型回归 · ${{ inputs.source == 'package' && inputs.package_version || (inputs.source == 'pr' && format('PR #{0}', inputs.pr_number) || inputs.target_branch) }}
 
 on:
   workflow_dispatch:
@@ -7,8 +7,11 @@ on:
       source:
         description: 待测来源（周度回归选择 package）
         type: choice
-        options: [package, branch]
+        options: [package, branch, pr]
         default: package
+      pr_number:
+        description: 仅 pr 模式使用的本仓 PR 编号
+        type: string
       package_version:
         description: 完整发布版本号（Daily 必须包含日期和提交号）
         type: string
@@ -28,7 +31,7 @@ on:
         options: [auto, require]
         default: auto
       target_branch:
-        description: 仅 branch 模式使用的本仓分支
+        description: 仅 branch 模式使用，main 或 v26.10.0 及以上版本分支
         type: string
         default: main
       servers:
@@ -38,6 +41,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
   group: model-regression-${{ github.repository }}
@@ -50,6 +54,7 @@ jobs:
     environment: model-regression-control
     outputs:
       sha: ${{ steps.version.outputs.sha }}
+      target: ${{ steps.version.outputs.target }}
       matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
       - uses: actions/checkout@v5
@@ -61,6 +66,7 @@ jobs:
         env:
           MODEL_SOURCE: ${{ inputs.source }}
           TARGET_BRANCH: ${{ inputs.target_branch }}
+          PR_NUMBER: ${{ inputs.pr_number }}
           HARNESS_SHA: ${{ github.workflow_sha }}
         with:
           script: |
@@ -69,16 +75,13 @@ jobs:
             }
             const auth = require('./.github/scripts/npu_ci_authorization.js');
             await auth.requireAuthorizedCiUser({ github, context, username: context.actor });
-            if (process.env.MODEL_SOURCE === 'branch') {
-              const name = process.env.TARGET_BRANCH;
-              const { data: branch } = await github.rest.repos.getBranch({ ...context.repo, branch: name });
-              if (branch.name !== name) throw new Error('请输入完整分支名。');
-              core.setOutput('sha', branch.commit.sha);
-            } else if (process.env.MODEL_SOURCE === 'package') {
-              core.setOutput('sha', process.env.HARNESS_SHA);
-            } else {
-              throw new Error('不支持的待测来源。');
-            }
+            const resolver = require('./.github/scripts/model_regression_target.js');
+            const target = await resolver.resolve({ github, context,
+              source: process.env.MODEL_SOURCE, targetBranch: process.env.TARGET_BRANCH,
+              prNumber: process.env.PR_NUMBER, harnessSha: process.env.HARNESS_SHA });
+            core.setOutput('sha', target.sha);
+            core.setOutput('target', JSON.stringify(target));
+            await core.summary.addHeading('待测源码快照').addCodeBlock(JSON.stringify(target, null, 2), 'json').write();
       - id: matrix
         env:
           MODEL_SOURCE: ${{ inputs.source }}
@@ -129,19 +132,25 @@ jobs:
           ref: ${{ github.workflow_sha }}
           path: control
           persist-credentials: false
-      - name: 检出待测分支（仅源码模式）
-        if: inputs.source == 'branch'
+      - name: 检出固定待测源码
+        if: inputs.source == 'branch' || inputs.source == 'pr'
         uses: actions/checkout@v5
         with:
           ref: ${{ needs.resolve.outputs.sha }}
           path: control/target
           persist-credentials: false
+      - name: 记录测试版本
+        env:
+          MODEL_TARGET: ${{ needs.resolve.outputs.target }}
+        run: |
+          mkdir -p "$MODEL_REPORT_DIR"
+          printf '%s\n' "$MODEL_TARGET" > "$MODEL_REPORT_DIR/source.json"
       - name: 安装发布包并执行完整模型清单
         if: inputs.source == 'package'
         working-directory: control
         run: bash ci/model_cases/run_host.sh
-      - name: 构建分支并执行完整模型清单
-        if: inputs.source == 'branch'
+      - name: 构建待测源码并执行完整模型清单
+        if: inputs.source == 'branch' || inputs.source == 'pr'
         working-directory: control
         env:
           CI_CONTAINER_COMMAND: bash ci/model_cases/run_branch.sh
@@ -163,6 +172,7 @@ jobs:
             ${{ env.MODEL_REPORT_DIR }}/model-cases/*.json
             ${{ env.MODEL_REPORT_DIR }}/execution.log
             ${{ env.MODEL_REPORT_DIR }}/resolved-package.json
+            ${{ env.MODEL_REPORT_DIR }}/source.json
           if-no-files-found: warn
           retention-days: 30
 
@@ -181,9 +191,20 @@ jobs:
         with:
           pattern: model-cases-*-${{ github.run_id }}-${{ github.run_attempt }}
           path: model-results
+      - name: 核对 PR 当前版本
+        if: inputs.source == 'pr'
+        uses: actions/github-script@v8
+        env:
+          MODEL_TARGET: ${{ needs.resolve.outputs.target }}
+        with:
+          script: |
+            const resolver = require('./.github/scripts/model_regression_target.js');
+            await resolver.validate({ github, context, target: JSON.parse(process.env.MODEL_TARGET) });
       - name: 校验完整性并汇总
+        if: always()
         env:
           MODEL_PLATFORMS: ${{ inputs.platforms }}
+          MODEL_TARGET: ${{ needs.resolve.outputs.target }}
           CI_MODEL_PACKAGE_VERSION: ${{ inputs.source == 'package' && inputs.package_version || '' }}
           CI_ACCURACY_HEAD_SHA: ${{ needs.resolve.outputs.sha }}
         run: python3 ci/model_cases/workflow.py summarize
