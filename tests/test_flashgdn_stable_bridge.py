@@ -10,6 +10,11 @@ import tempfile
 import unittest
 from unittest import mock
 
+try:
+    import torch
+except ImportError:
+    torch = None
+
 
 ROOT = Path(__file__).resolve().parents[1]
 CSRC = ROOT / "torch_custom/fla_npu/csrc"
@@ -53,6 +58,69 @@ class FlashGdnWrapperTest(unittest.TestCase):
                 self.stable.npu_flashgdn_fwd(None, None, None, None, None, cu_seqlens=metadata)
             self.assertIs(caught.exception, backend_error)
             self.assertIs(resolve.return_value.call_args.args[5], metadata)
+
+    @unittest.skipIf(torch is None, "需要 CPU torch，不需要 CANN/NPU")
+    def test_explicit_layout_preserves_values_storage_and_gate_contract(self):
+        for layout in ("BSND", "BNSD", "TND", "NTD"):
+            with self.subTest(layout=layout):
+                packed = layout in ("TND", "NTD")
+                head_major = layout in ("BNSD", "NTD")
+                # T 与 H 不同，防止通过维度大小猜测它们的含义。
+                logical = [torch.arange(2 * 5 * heads * 128).reshape(2, 5, heads, 128)
+                           for heads in (2, 2, 4)]
+                if packed:
+                    logical = [t.reshape(10, t.shape[2], 128) for t in logical]
+                axis = 0 if packed else 1
+                inputs = [t.transpose(axis, axis + 1).contiguous() if head_major else t
+                          for t in logical]
+                original_metadata = [(t.shape, t.stride(), t.storage_offset()) for t in inputs]
+                gates = [torch.zeros((10, 4) if packed else (2, 5, 4)) for _ in range(2)]
+                metadata = [0, 1, 10] if packed else None
+                with mock.patch.object(self.stable, "_op") as resolve, \
+                        mock.patch.object(self.stable, "_host_ints", return_value=metadata), \
+                        mock.patch.object(self.stable, "_current_stream_ptr", return_value=123):
+                    sentinel = resolve.return_value.return_value
+                    actual = self.stable.npu_flashgdn_fwd(
+                        *inputs, *gates, cu_seqlens=metadata, layout=layout)
+                    self.assertIs(actual, sentinel)
+                    args = resolve.return_value.call_args.args
+                for source, forwarded, expected, before in zip(inputs, args[:3], logical, original_metadata):
+                    self.assertTrue(torch.equal(forwarded, expected))
+                    self.assertEqual(source.untyped_storage().data_ptr(), forwarded.untyped_storage().data_ptr())
+                    self.assertEqual(source.storage_offset(), forwarded.storage_offset())
+                    self.assertEqual((source.shape, source.stride(), source.storage_offset()), before)
+                    if not head_major:
+                        self.assertIs(forwarded, source)
+                self.assertIs(args[3], gates[0])
+                self.assertIs(args[4], gates[1])
+
+    @unittest.skipIf(torch is None, "需要 CPU torch，不需要 CANN/NPU")
+    def test_head_major_offset_and_tail_stride_are_preserved(self):
+        # view 适配不提前 contiguous；后端保留对真实尾轴非连续输入的处理权。
+        backing = torch.arange(2 * 3 * 5 * 256).reshape(2, 3, 5, 256)
+        qkv = backing[..., 1::2]
+        with mock.patch.object(self.stable, "_op") as resolve, \
+                mock.patch.object(self.stable, "_host_ints", return_value=None), \
+                mock.patch.object(self.stable, "_current_stream_ptr", return_value=0):
+            self.stable.npu_flashgdn_fwd(qkv, qkv, qkv, None, None, layout="BNSD")
+            forwarded = resolve.return_value.call_args.args[0]
+        self.assertEqual(forwarded.shape, (2, 5, 3, 128))
+        self.assertEqual(forwarded.stride(), (3 * 5 * 256, 256, 5 * 256, 2))
+        self.assertEqual(forwarded.storage_offset(), 1)
+        self.assertEqual(forwarded.untyped_storage().data_ptr(), backing.untyped_storage().data_ptr())
+
+    def test_explicit_layout_errors_are_reported_before_dispatch(self):
+        tensor = mock.Mock()
+        tensor.dim.return_value = 4
+        cases = (("BNDS", None), ("NTD", None), ("TND", None),
+                 ("BSND", [0, 5]), ("BNSD", [0, 5]), ("NTD", [0, 5]))
+        for layout, metadata in cases:
+            with self.subTest(layout=layout, metadata=metadata), \
+                    mock.patch.object(self.stable, "_op") as resolve:
+                with self.assertRaisesRegex(ValueError, "npu_flashgdn_fwd"):
+                    self.stable.npu_flashgdn_fwd(tensor, tensor, tensor, None, None,
+                                                cu_seqlens=metadata, layout=layout)
+                resolve.assert_not_called()
 
 
 class FlashGdnOutputShapeTest(unittest.TestCase):

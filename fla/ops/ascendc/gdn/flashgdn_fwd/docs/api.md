@@ -1,0 +1,24 @@
+# FlashGdnFwd 布局接口
+
+本次差异经任务确认：为 Python `npu_flashgdn_fwd` 增加可选的 `layout` 关键字，保留既有调用、Stable schema 和 `aclnnFlashGdnFwd` C ABI。计算沿用 `f359c5a3ce38fe38b7e744cfa5960043918cf34e`。
+
+```python
+npu_flashgdn_fwd(q, k, v, g, beta, *, cu_seqlens=None,
+                initial_state=None, scale=None, layout=None)
+```
+
+| layout | Q/K/V | g/beta | cu_seqlens | O |
+| --- | --- | --- | --- | --- |
+| `None` | 沿用 BSND/TND 调用 | 沿用原调用 | 可选 | 沿用原调用 |
+| `BSND` | `[B,T,H,D]` | `[B,T,Hv]` | 省略 | `[B,T,Hv,128]` |
+| `BNSD` | `[B,H,T,D]` | `[B,T,Hv]` | 省略 | `[B,T,Hv,128]` |
+| `TND` | `[T,H,D]` | `[T,Hv]` | 必选 | `[T,Hv,128]` |
+| `NTD` | `[H,T,D]` | `[T,Hv]` | 必选 | `[T,Hv,128]` |
+
+`layout` 只描述 Q/K/V，沿用 main@1358c20 的门控和输出次序。packed 接口使用三维容器，main 大接口的 packed 调用使用四维且 `B=1`。
+
+现有范围为 arch22、BF16 Q/K/V/O、FP32 g/beta、`K=V=128`、chunk64、正整数 `Hv/Hk`。g 是自然对数增量，beta 是有效值。初态可选，初态与末态均为 FP32 `[N,Hv,128,128]`，末两维为 K/V；定长 `N=B`，packed `N=len(cu_seqlens)-1`。`scale=None` 取 `128**-0.5`；其余 scale 和参数约束由现有 ACLNN 校验。返回 `(O, HT)`。
+
+显式 layout 须与 Q/K/V 的 rank 及 cu 是否存在一致，否则 Python 抛出 `ValueError`。省略 layout 时原参数直接进入后端，保留原错误路径。
+
+BNSD/NTD 通过 Python 交换 token/head 轴的 view 适配到现有 BSND/TND ABI，保留 storage、offset 和 stride。连续 head-major Q/K/V 可由现有 kernel 直接读取；尾轴非连续等其他 stride 继续由原 ACLNN 处理。g/beta 采用 token-major 存储时，当前 mask24 路径在融合 kernel 内执行整域门控搬运。

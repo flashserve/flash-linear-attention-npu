@@ -1048,8 +1048,30 @@ def npu_causal_conv1d_bwd(x, y, weight, dy, initial_state=None, dht=None, *,
     )
 
 
-def npu_flashgdn_fwd(q, k, v, g, beta, *, cu_seqlens=None, initial_state=None, scale=None):
-    """按序列和 head 计算原生 GDN 前向，返回 O 和 FP32 KV 末状态。"""
+def npu_flashgdn_fwd(q, k, v, g, beta, *, cu_seqlens=None, initial_state=None, scale=None,
+                    layout=None):
+    """返回 token-major O 和 FP32 KV 末状态。
+
+    ``layout`` 显式描述 Q/K/V：BSND/BNSD 为四维定长输入，TND/NTD 为
+    三维 packed 输入。省略时沿用原 BSND/TND 调用。BNSD/NTD 在 Python
+    中仅交换 view 的 token/head 轴，共用原存储后进入 BSND/TND ACLNN ABI。
+    g/beta 始终使用 [B,T,Hv] 或 [T,Hv]，O 始终使用 BSND 或 TND。
+    """
+    if layout is not None:
+        if layout not in ("BSND", "BNSD", "TND", "NTD"):
+            raise ValueError("npu_flashgdn_fwd: layout 须为 BSND、BNSD、TND 或 NTD")
+        packed = layout in ("TND", "NTD")
+        if packed != (cu_seqlens is not None):
+            raise ValueError("npu_flashgdn_fwd: TND/NTD 须提供 cu_seqlens，BSND/BNSD 须省略")
+        rank = 3 if packed else 4
+        for name, tensor in (("q", q), ("k", k), ("v", v)):
+            if tensor is None or tensor.dim() != rank:
+                raise ValueError(f"npu_flashgdn_fwd: layout={layout} 的 {name} 须为 {rank} 维")
+        if layout in ("BNSD", "NTD"):
+            token_axis = 0 if packed else 1
+            q = q.transpose(token_axis, token_axis + 1)
+            k = k.transpose(token_axis, token_axis + 1)
+            v = v.transpose(token_axis, token_axis + 1)
     if scale is None:
         scale = 128 ** -0.5
     return _op("npu_flashgdn_fwd")(
