@@ -96,7 +96,7 @@ cmake --build build-kda-fwd --parallel 4
 
 `DIRECT_GATE_CODE`、`DIRECT_BETA_CODE`、`DIRECT_GATE_TYPE`、`DIRECT_BETA_TYPE` 和
 `DIRECT_KERNEL_NAME` 是 CMake 生成的私有编译定义，用于 dtype 实例与符号；
-`DIRECT_KERNEL_INSTANCE`、`DIRECT_HOST_TILING`、`DIRECT_ASCEND950` 分别选择同一源文件的
-dtype 编译分支、SDK ABI 编译分支与 A5 启动模板，均由 CMake 按目标自动设置；
+`DIRECT_KERNEL_INSTANCE`、`DIRECT_HOST_TILING` 分别选择同一源文件的 dtype 与 SDK ABI 编译分支；
+原有 `CHUNK_KDA_PREPARE_RUNTIME_KEYS` 选择 Prepare 的 runtime-key 模板 ABI，均由 CMake 按目标自动设置；
 `OBJECTS_LIST` 是构建脚本更新的 INTERNAL 对象列表。它们不接受调用方配置或环境变量覆盖，
 生命周期仅限当前构建，禁止手工改值替代 dtype 自动选择。

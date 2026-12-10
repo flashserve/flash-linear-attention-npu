@@ -8,7 +8,7 @@ void LaunchKdaFwdPrepareInstance(const LaunchArguments &);
 
 // The same source is compiled for registration and private dtype instances.
 #if defined(DIRECT_KERNEL_INSTANCE)
-#if defined(DIRECT_ASCEND950)
+#if !defined(CHUNK_KDA_PREPARE_RUNTIME_KEYS)
 #undef TORCH_MODE
 #include "fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_tiling_key.h"
 #include "native_kernel_entry.h"
@@ -58,7 +58,6 @@ void LaunchKdaFwdPrepareInstance<DIRECT_GATE_CODE, DIRECT_BETA_CODE>(const Launc
 #undef TORCH_MODE
 #include "fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_runtime_key.h"
 #include "native_kernel_entry.h"
-#define CHUNK_KDA_PREPARE_RUNTIME_KEYS
 #define DTYPE_G DIRECT_GATE_TYPE
 #define DTYPE_BETA DIRECT_BETA_TYPE
 #if defined(__NPU_ARCH__)

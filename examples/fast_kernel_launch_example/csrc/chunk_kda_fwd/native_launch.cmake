@@ -28,7 +28,6 @@ function(add_kda_launch_target target stage)
         target_compile_options(${target} PRIVATE ${NATIVE_ARCH} -xasc --cce-auto-sync=off)
         target_include_directories(${target} BEFORE PRIVATE ${ASCEND_DIR}/${SYSTEM_PREFIX}/tikcpp/tikcfw)
         if(NPU_ARCH STREQUAL "ascend950")
-            target_compile_definitions(${target} PRIVATE DIRECT_ASCEND950)
             if(stage STREQUAL "chunk_kda_fwd" OR stage STREQUAL "chunk_kda_fwd_finalize")
                 target_compile_definitions(${target} PRIVATE ENABLE_CV_COMM_VIA_SSBUF=true)
             endif()
@@ -61,6 +60,9 @@ foreach(stage chunk_kda_fwd chunk_kda_fwd_prepare)
             set(target ${stage}_instance_g${gate}_b${beta})
             add_kda_launch_target(${target} ${stage} DEVICE)
             target_compile_options(${target} PRIVATE -fno-strict-aliasing)
+            if(NPU_ARCH STREQUAL "ascend910b" AND stage STREQUAL "chunk_kda_fwd_prepare")
+                target_compile_definitions(${target} PRIVATE CHUNK_KDA_PREPARE_RUNTIME_KEYS)
+            endif()
             target_compile_definitions(${target} PRIVATE DIRECT_KERNEL_INSTANCE
                 DIRECT_GATE_CODE=${gate} DIRECT_BETA_CODE=${beta}
                 DIRECT_GATE_TYPE=${gate_type} DIRECT_BETA_TYPE=${beta_type}
