@@ -13,7 +13,7 @@
 
 namespace FlashGdn {
 
-constexpr uint64_t kAbiVersion = 8;
+constexpr uint64_t kAbiVersion = 10;
 
 constexpr uint64_t kHeadDim = 128;
 
@@ -35,7 +35,7 @@ struct FlashGdnFwdTilingData {
     uint64_t gCumsumOffset;
     uint64_t aOffset;            // 内部 A 的实际地址；outputA=false 时位于共享 scratch。
     uint64_t wOffset;
-    uint64_t uOffset;
+    uint64_t uOffset;            // FP32 [B,Hv,T,128]；H V1 补回 beta*V 的对角舍入差。
     uint64_t hOffset;            // BF16 [B,nt,Hv,128,128]；packed nt 为真实 sum(ceil(length/32))。
     uint64_t vNewOffset;
     uint64_t scratchOffset;      // 三阶段串行复用，容量取各自 scratch 的最大值。
@@ -54,7 +54,7 @@ struct FlashGdnFwdTilingData {
 };
 
 static_assert(offsetof(FlashGdnFwdTilingData, prepareTiling) == 26 * sizeof(uint64_t),
-              "ABI8 metadata consists of twenty-six uint64 fields before native tilings");
+              "ABI10 metadata consists of twenty-six uint64 fields before native tilings");
 
 static_assert(offsetof(FlashGdnFwdTilingData, hTiling) % 8 == 0,
               "H tiling must retain its native alignment");

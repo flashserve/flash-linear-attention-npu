@@ -85,13 +85,13 @@ __aicore__ inline void PrepareFullDomain(const __gm__ FlashGdnFwdTilingData &t, 
     args.isVarlen = p.isVarlen;
     // 与独立 Prepare 相同：有效 FP32 beta、自然对数增量 g、无额外激活或归一化。
     if (t.tokenMajorMask == 24) {
-        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 0, false, true>(args);
+        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 0, false, true, true>(args);
     } else if ((t.tokenMajorMask & 30) == 30) {
-        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 1, false, true>(args);
+        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 1, false, true, true>(args);
     } else if ((t.tokenMajorMask & 6) == 6) {
-        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 1, false>(args);
+        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 1, false, false, true>(args);
     } else {
-        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 0, false>(args);
+        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 0, false, false, true>(args);
     }
 }
 
@@ -192,7 +192,8 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR b
     if (t.stageLimit == 1) { AscendC::PipeBarrier<PIPE_ALL>(); return; }
     FinishStage();
     if (t.hasEmptySequences) StoreEmptyStates(t, cuSeqlens, initialState, finalState);
-    StateFullDomain(t, user, k, cuSeqlens, indices, initialState, finalState);
+    StateFullDomain(t, user, k, vForPrepare, betaHead, t.tokenMajorMask & ~copies,
+                    cuSeqlens, indices, initialState, finalState);
     if (t.stageLimit == 2) { AscendC::PipeBarrier<PIPE_ALL>(); return; }
     FinishStage();
     OutputFullDomain(t, user, q, k, cuSeqlens, indices, output);

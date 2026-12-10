@@ -13,7 +13,7 @@
 #include "tla/tensor.hpp"
 
 namespace GdnUnifiedPrepare {
-template <typename InputT, int V, int BT, int QkvLayout>
+template <typename InputT, int V, int BT, int QkvLayout, bool UOutputFp32 = false>
 class Cube {
 public:
     static constexpr uint64_t kFullCBytes = CeilDiv(BT, 16) * 16 *
@@ -324,7 +324,8 @@ public:
         using TC = Copy<InputT, InputT, false>;
         auto ag = Gm<InputT>(a_.a, a_.batch * a_.hv * a_.tokens * BT);
         auto wg = Gm<InputT>(a_.w, a_.batch * a_.hv * a_.tokens * 128);
-        auto ug = Gm<InputT>(a_.u, a_.batch * a_.hv * a_.tokens * V);
+        using UOutputT = std::conditional_t<UOutputFp32, float, InputT>;
+        auto ug = Gm<UOutputT>(a_.u, a_.batch * a_.hv * a_.tokens * V);
         const uint32_t valid = static_cast<uint32_t>(c.valid);
         // 按完整 BT 包络判断，不能因 BT128 尾块较短而越过原 L1 分区。
         constexpr bool fitsFourHeads =
@@ -385,7 +386,8 @@ public:
                     r_.template L1<InputT>(Local::kRhsK + resident * BT * 128 * sizeof(InputT)),
                     tla::MakeLayout<InputT, typename TC::LayoutTagL1B>(valid, 128), Catlass::Arch::PositionL1{});
                 // 原 V256 路径的累加边界为 64，原 V128 路径为 128；W 与 U 使用同一边界。
-                MultiplyL1<InputT, InputT, false>(left, vb, ug[HeadOffset(a_, c, globalHead, V)],
+                // 大融合可保留 U 的 FP32 累加值；W 和 A/RHS 的舍入位置不变。
+                MultiplyL1<InputT, UOutputT, false>(left, vb, ug[HeadOffset(a_, c, globalHead, V)],
                     valid, V, valid, V, V == 256 ? 64 : 128, false);
                 MultiplyL1<InputT, InputT, false>(left, kbg, wg[HeadOffset(a_, c, globalHead, 128)],
                     valid, 128, valid, 128, V == 256 ? 64 : 128, false);

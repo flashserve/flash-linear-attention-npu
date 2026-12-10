@@ -13,7 +13,7 @@
 namespace GdnUnifiedPrepare {
 
 // 只改变同 owner 的 Scores 发射时点；所有证明失败都沿原顺序。
-template <typename InputT, bool Prepared, int V, int BT>
+template <typename InputT, bool Prepared, int V, int BT, bool UOutputFp32 = false>
 class ScoreLookahead {
     struct Range { GM_ADDR address; uint64_t bytes; };
     const Args &a_;
@@ -85,7 +85,7 @@ public:
             !ScaleBytes(rows, a.hv) || !ScaleBytes(rows, a.tokens)) return;
         uint64_t gate = rows, matrix = rows, w = rows, u = rows, scratch = p.coreBytes;
         if (!ScaleBytes(gate, sizeof(float)) || !ScaleBytes(matrix, BT * sizeof(InputT)) ||
-            !ScaleBytes(w, 128 * sizeof(InputT)) || !ScaleBytes(u, V * sizeof(InputT)) ||
+            !ScaleBytes(w, 128 * sizeof(InputT)) || !ScaleBytes(u, V * (UOutputFp32 ? sizeof(float) : sizeof(InputT))) ||
             !ScaleBytes(scratch, cores) || !AddWrite(a.a, matrix) || !AddWrite(a.w, w) ||
             !AddWrite(a.u, u) || !AddWrite(a.gBht, gate) || !AddWrite(a.scratch, scratch)) return;
         if constexpr (Prepared) {
@@ -146,13 +146,15 @@ public:
 };
 
 template <typename InputT, bool Prepared, int V, int BT, int QkvLayout, bool QkNorm = false,
-          bool RawBthPrefix = false>
+          bool RawBthPrefix = false, bool UOutputFp32 = false>
 __aicore__ inline void Run(const Args &args)
 {
     static_assert(sizeof(InputT) == 2, "GDN preserves its FP16/BF16 intermediate rounding");
     static_assert(V == 128 || V == 256);
     static_assert(BT == 32 || BT == 64 || BT == 128);
     static_assert(QkvLayout == 0 || QkvLayout == 1);
+    static_assert(!UOutputFp32 || (BT == 32 && V == 128 && std::is_same<InputT, bfloat16_t>::value),
+        "FP32 U is a private FlashGDN BT32/BF16 opt-in");
     static_assert(!RawBthPrefix || !Prepared,
         "Raw BTH prefix requires unprepared scalar gates");
     constexpr uint32_t Window = kHeadsPerWindow;
@@ -161,16 +163,16 @@ __aicore__ inline void Run(const Args &args)
     const uint64_t total = WorkItems(args.batch, args.nt, args.hk, g, BT);
     const uint64_t group = GroupId();
     if (group >= total) return; // 空物理组不建立资源、不 seed、不等待集合。
-    Resources owner(Cube<InputT, V, BT, QkvLayout>::kCSlots); // 跨 task/wave 仅此一个资源拥有者。
+    Resources owner(Cube<InputT, V, BT, QkvLayout, UOutputFp32>::kCSlots); // 跨 task/wave 仅此一个资源拥有者。
     if ASCEND_IS_AIC {
         SetHF32Mode(false);
-        Cube<InputT, V, BT, QkvLayout> cube(owner, args, p);
+        Cube<InputT, V, BT, QkvLayout, UOutputFp32> cube(owner, args, p);
         // 整个持久 work 循环仅 seed 一次。Norm模板专用0，1仍留给其它kernel。
         CrossCoreSetFlag<0x2, PIPE_MTE2>(6);
         CrossCoreSetFlag<0x2, PIPE_MTE2>(7);
         uint64_t wave = 0;
         const uint64_t step = GetBlockNum();
-        ScoreLookahead<InputT, Prepared, V, BT> lookahead(args, p, step, step < total - group);
+        ScoreLookahead<InputT, Prepared, V, BT, UOutputFp32> lookahead(args, p, step, step < total - group);
         bool primed = false;
         uint64_t pendingWork = 0;
         Chunk pendingChunk{};

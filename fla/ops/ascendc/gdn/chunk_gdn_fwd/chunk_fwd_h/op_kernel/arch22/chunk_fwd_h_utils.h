@@ -71,7 +71,7 @@ namespace Catlass::Epilogue {
 
 // 域模板维：USE_EXP2_=true（log2 域，2^x）/false（ln 域，e^x）——
 // epilogue 内两处 LN2 换算按此 if constexpr 取舍。
-template <bool USE_EXP2_>
+template <bool USE_EXP2_, bool U_DIAGONAL_CORRECTION_ = false>
 struct EpilogueAtlasGDNFwdHVnewPreload {
     using ArchTag = Arch::AtlasA2;
 };
@@ -325,6 +325,7 @@ namespace Catlass::Epilogue::Block {
 
 template <
     bool USE_EXP2_,
+    bool U_DIAGONAL_CORRECTION_,
     class VOutputType_,
     class GInputType_,
     class UInputType_,
@@ -332,7 +333,7 @@ template <
     class FinalStateType_
 >
 class BlockEpilogue <
-    EpilogueAtlasGDNFwdHVnewPreload<USE_EXP2_>,
+    EpilogueAtlasGDNFwdHVnewPreload<USE_EXP2_, U_DIAGONAL_CORRECTION_>,
     VOutputType_,
     GInputType_,
     UInputType_,
@@ -342,7 +343,7 @@ class BlockEpilogue <
     static constexpr float LN2 = 0.6931471805599453f;
 public:
     // Type aliases
-    using DispatchPolicy = EpilogueAtlasGDNFwdHVnewPreload<USE_EXP2_>;
+    using DispatchPolicy = EpilogueAtlasGDNFwdHVnewPreload<USE_EXP2_, U_DIAGONAL_CORRECTION_>;
     using ArchTag = typename DispatchPolicy::ArchTag;
 
     using VElementOutput = typename VOutputType_::Element;
@@ -386,6 +387,18 @@ public:
 
         shareBuffer_ = resource.ubBuf.template GetBufferByByte<uint8_t>(SHARE_BUF_OFFSET);
 
+        if constexpr (U_DIAGONAL_CORRECTION_) {
+            static_assert(std::is_same<UElementInput, float>::value &&
+                          std::is_same<VElementOutput, bfloat16_t>::value,
+                          "Diagonal correction consumes FP32 U and original BF16 V");
+            // BT32 每个 AIV 最多 16x128：U [0,8) KiB，原 beta*V [8,16)，
+            // BF16 临时 [16,20)，舍入后 FP32 [24,32)。不触碰 [32,64)/[96,128)
+            // 的两份常驻 state；这些 calc 临时量在 V1/V2 之间按原有事件串行复用。
+            rawVFp32Ub_ = resource.ubBuf.template GetBufferByByte<float>(8 * 1024);
+            rawVTypedUb_ = resource.ubBuf.template GetBufferByByte<VElementOutput>(16 * 1024);
+            roundedVFp32Ub_ = resource.ubBuf.template GetBufferByByte<float>(24 * 1024);
+        }
+
     }
 
     CATLASS_DEVICE
@@ -404,7 +417,11 @@ public:
         Arch::CrossCoreFlag vec1Done,
         bool isInitialState,
         bool storeFinalState,
-        bool isPing
+        bool isPing,
+        GM_ADDR rawV = nullptr,
+        GM_ADDR effectiveBeta = nullptr,
+        uint64_t vRowStride = 0,
+        uint64_t betaRowStride = 0
     )
     {
         uint32_t mActual = chunkSize;
@@ -479,10 +496,23 @@ public:
 
     
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1 + pingpongFlag); // wait v_c2
-        AscendC::DataCopy(uUbTensor, uInputThisSubBlock, mActualThisSubBlock * nvActual); // mte2 u
+        if constexpr (U_DIAGONAL_CORRECTION_) {
+            // 旧路径由 Cast 在 V 流上串行写 calc；FP32 直搬必须先等前一次
+            // V1/V2 对共享 calc 的向量读取结束，才能由 MTE2 覆盖它。
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1 + pingpongFlag);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1 + pingpongFlag);
+            AscendC::DataCopy(calcUbTensor, uInputThisSubBlock, mActualThisSubBlock * nvActual);
+        } else {
+            AscendC::DataCopy(uUbTensor, uInputThisSubBlock, mActualThisSubBlock * nvActual); // mte2 u
+        }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1 + pingpongFlag); // set u
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1 + pingpongFlag); // wait u
-        AscendC::Cast(calcUbTensor, uUbTensor, AscendC::RoundMode::CAST_NONE, mActualThisSubBlock * nvActual); // cast u
+        if constexpr (U_DIAGONAL_CORRECTION_) {
+            CorrectDiagonal(rawV, effectiveBeta, mOffset, mActualThisSubBlock,
+                            nvActual, vRowStride, betaRowStride, pingpongFlag);
+        } else {
+            AscendC::Cast(calcUbTensor, uUbTensor, AscendC::RoundMode::CAST_NONE, mActualThisSubBlock * nvActual); // cast u
+        }
 
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3 + pingpongFlag); // wait last g
         if constexpr(std::is_same<GElementInput, float>::value) {
@@ -563,9 +593,48 @@ public:
     }
 
 private:
+    CATLASS_DEVICE
+    void CorrectDiagonal(GM_ADDR rawV, GM_ADDR effectiveBeta, uint32_t rowBegin,
+                         uint32_t rows, uint32_t dim, uint64_t vRowStride,
+                         uint64_t betaRowStride, uint32_t pingpongFlag)
+    {
+        // A 的对角为 1。U32=A_bf16@R(V*beta)，只加 V*beta-R(V*beta)，
+        // 不改变 W、非对角 A 或原有 Vnew/Vdecay 的 BF16 CAST_RINT 边界。
+        AscendC::GlobalTensor<VElementOutput> vInput;
+        AscendC::GlobalTensor<float> betaInput;
+        vInput.SetGlobalBuffer(reinterpret_cast<__gm__ VElementOutput *>(rawV));
+        betaInput.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(effectiveBeta));
+        AscendC::DataCopyExtParams params{static_cast<uint16_t>(rows),
+            static_cast<uint32_t>(dim * sizeof(VElementOutput)),
+            static_cast<uint32_t>((vRowStride - dim) * sizeof(VElementOutput)), 0, 0};
+        AscendC::DataCopyPadExtParams<VElementOutput> pad{false, 0, 0, 0};
+        AscendC::DataCopyPad(rawVTypedUb_, vInput[static_cast<uint64_t>(rowBegin) * vRowStride], params, pad);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1 + pingpongFlag);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1 + pingpongFlag);
+        AscendC::Cast(rawVFp32Ub_, rawVTypedUb_, AscendC::RoundMode::CAST_NONE, rows * dim);
+        AscendC::PipeBarrier<PIPE_V>();
+        for (uint32_t row = 0; row < rows; ++row) {
+            const float beta = betaInput.GetValue(static_cast<uint64_t>(rowBegin + row) * betaRowStride);
+            AscendC::Muls(rawVFp32Ub_[row * dim], rawVFp32Ub_[row * dim], beta, dim);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Cast(rawVTypedUb_, rawVFp32Ub_, AscendC::RoundMode::CAST_RINT, rows * dim);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Cast(roundedVFp32Ub_, rawVTypedUb_, AscendC::RoundMode::CAST_NONE, rows * dim);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Sub(rawVFp32Ub_, rawVFp32Ub_, roundedVFp32Ub_, rows * dim);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Add(calcUbTensor, calcUbTensor, rawVFp32Ub_, rows * dim);
+        AscendC::PipeBarrier<PIPE_V>();
+    }
+
     uint32_t pongBaseEvent = 4;
 
     AscendC::LocalTensor<float> calcUbTensor;
+
+    AscendC::LocalTensor<float> rawVFp32Ub_;
+    AscendC::LocalTensor<VElementOutput> rawVTypedUb_;
+    AscendC::LocalTensor<float> roundedVFp32Ub_;
 
     AscendC::LocalTensor<UElementInput> uUbTensor_ping;
     AscendC::LocalTensor<float> wsUbTensor_ping;
@@ -1650,7 +1719,8 @@ template<
     typename STATE_TYPE,
     typename WORKSPACE_TYPE,
     bool USE_EXP2_,
-    bool STATE_V_FIRST_
+    bool STATE_V_FIRST_,
+    bool U_DIAGONAL_CORRECTION_ = false
 >
 class GDNFwdHKernelPreload {
 public:
@@ -1668,7 +1738,8 @@ public:
     using HworkType = Gemm::GemmType<WORKSPACE_TYPE, layout::RowMajor>;
     using VType = Gemm::GemmType<INPUT_TYPE, layout::RowMajor>;
     using GType = Gemm::GemmType<G_TYPE, layout::RowMajor>;
-    using UType = Gemm::GemmType<INPUT_TYPE, layout::RowMajor>;
+    using UElement = std::conditional_t<U_DIAGONAL_CORRECTION_, float, INPUT_TYPE>;
+    using UType = Gemm::GemmType<UElement, layout::RowMajor>;
     using FinalStateType = Gemm::GemmType<STATE_TYPE, layout::RowMajor>;
 
     // cube 1
@@ -1689,7 +1760,7 @@ public:
 
 
     // vec 1
-    using DispatchPolicyGDNFwdHVnew = Epilogue::EpilogueAtlasGDNFwdHVnewPreload<USE_EXP2_>;
+    using DispatchPolicyGDNFwdHVnew = Epilogue::EpilogueAtlasGDNFwdHVnewPreload<USE_EXP2_, U_DIAGONAL_CORRECTION_>;
     using EpilogueGDNFwdHVnew = Epilogue::Block::BlockEpilogue<DispatchPolicyGDNFwdHVnew, VType, GType, UType, VworkType, FinalStateType>;
 
     // vec 2
@@ -1700,7 +1771,7 @@ public:
 
     using ElementK = INPUT_TYPE;
     using ElementW = INPUT_TYPE;
-    using ElementU = INPUT_TYPE;
+    using ElementU = UElement;
     using ElementG = G_TYPE;
     using ElementH = INPUT_TYPE;
     using ElementV = INPUT_TYPE;
@@ -1728,6 +1799,10 @@ public:
     uint64_t vUpdateWorkspaceOffset{0};
     uint64_t hWorkspaceOffset{0};
 
+    GM_ADDR rawVInput_{nullptr};
+    GM_ADDR effectiveBetaInput_{nullptr};
+    uint64_t residualLayoutMask_{0};
+
     AscendC::GlobalTensor<ElementK> gmK;
     AscendC::GlobalTensor<ElementW> gmW;
     AscendC::GlobalTensor<ElementU> gmU;
@@ -1749,7 +1824,8 @@ public:
     __aicore__ inline GDNFwdHKernelPreload() {}
 
     __aicore__ inline void Init(GM_ADDR k, GM_ADDR w, GM_ADDR u, GM_ADDR g, GM_ADDR inital_state, GM_ADDR cu_seqlens,
-        GM_ADDR h, GM_ADDR v_new, GM_ADDR final_state, const ChunkGatedDeltaRuleFwdHTilingData &tiling, GM_ADDR user) {
+        GM_ADDR h, GM_ADDR v_new, GM_ADDR final_state, const ChunkGatedDeltaRuleFwdHTilingData &tiling, GM_ADDR user,
+        GM_ADDR rawV = nullptr, GM_ADDR effectiveBeta = nullptr, uint64_t residualLayoutMask = 0) {
         
 
         layout_ = tiling.layout;
@@ -1766,6 +1842,11 @@ public:
         vWorkspaceOffset = tiling.vWorkspaceOffset;
         vUpdateWorkspaceOffset = tiling.vUpdateWorkspaceOffset;
         hWorkspaceOffset = tiling.hWorkspaceOffset;
+        if constexpr (U_DIAGONAL_CORRECTION_) {
+            rawVInput_ = rawV;
+            effectiveBetaInput_ = effectiveBeta;
+            residualLayoutMask_ = residualLayoutMask;
+        }
 
         gmK.SetGlobalBuffer((__gm__ ElementK *)k);
         gmW.SetGlobalBuffer((__gm__ ElementW *)w);
@@ -2021,6 +2102,25 @@ public:
                             continue;
                         }
                         const GDNFwdHOffsets& vec1Offsets = vecBlockScheduler.GetCurTaskOffsets(stream);
+                        GM_ADDR rawV = nullptr;
+                        GM_ADDR effectiveBeta = nullptr;
+                        uint64_t vRowStride = 0, betaRowStride = 0;
+                        if constexpr (U_DIAGONAL_CORRECTION_) {
+                            const uint64_t localToken = stream.tokenOffset +
+                                static_cast<uint64_t>(stream.chunkIdx) * chunkSize;
+                            const uint64_t flatToken = static_cast<uint64_t>(stream.shapeBatchIdx) *
+                                vecBlockScheduler.totalTokens + localToken;
+                            const uint64_t headRow = (static_cast<uint64_t>(stream.shapeBatchIdx) *
+                                vNumHead + stream.vHeadIdx) * vecBlockScheduler.totalTokens + localToken;
+                            const bool vTokenMajor = (residualLayoutMask_ & 4) != 0;
+                            const bool betaTokenMajor = (residualLayoutMask_ & 16) != 0;
+                            rawV = rawVInput_ + (vTokenMajor ? flatToken * vNumHead + stream.vHeadIdx : headRow) *
+                                vHeadDim * sizeof(INPUT_TYPE);
+                            effectiveBeta = effectiveBetaInput_ +
+                                (betaTokenMajor ? flatToken * vNumHead + stream.vHeadIdx : headRow) * sizeof(float);
+                            vRowStride = (vTokenMajor ? vNumHead : 1) * static_cast<uint64_t>(vHeadDim);
+                            betaRowStride = betaTokenMajor ? vNumHead : 1;
+                        }
                         epilogueGDNFwdHVnew(
                             gmV[vec1Offsets.uvOffset], gmVUpdateWorkspace[vec1Offsets.vWorkOffset],
                             gmG[vec1Offsets.gOffset], gmU[vec1Offsets.uvOffset], gmVWorkspace[vec1Offsets.vWorkOffset],
@@ -2029,7 +2129,8 @@ public:
                             // isPing 按槽位取（事件组/UB 组与 vWork 槽同键，
                             // 防流迁移换组断链，见 GetStreamSlot 注释）
                             vec1Offsets.isInitialState, storeFinalState,
-                            (vecBlockScheduler.GetStreamSlot(i) == 0)
+                            (vecBlockScheduler.GetStreamSlot(i) == 0),
+                            rawV, effectiveBeta, vRowStride, betaRowStride
                         );
                     }
                 } else {
@@ -2106,11 +2207,14 @@ __aicore__ inline constexpr bool FwdHGatedReusable()
 
 // gated 复用分支：构造本地 tiling 后调用 preload kernel；
 // USE_EXP2 携带 g 域，STATE_V_FIRST 携带状态布局。
-template <typename GateT, typename StateT, bool USE_EXP2, bool STATE_V_FIRST>
-__aicore__ inline void RunFwdHGatedReuse(const FwdHKernelArgs &args)
+template <typename GateT, typename StateT, bool USE_EXP2, bool STATE_V_FIRST,
+          bool U_DIAGONAL_CORRECTION = false>
+__aicore__ inline void RunFwdHGatedReuse(const FwdHKernelArgs &args, GM_ADDR rawV = nullptr,
+    GM_ADDR effectiveBeta = nullptr, uint64_t residualLayoutMask = 0)
 {
     using DataT = bfloat16_t;
-    using GatedKernel = Catlass::Gemm::Kernel::GDNFwdHKernelPreload<DataT, GateT, StateT, float, USE_EXP2, STATE_V_FIRST>;
+    using GatedKernel = Catlass::Gemm::Kernel::GDNFwdHKernelPreload<DataT, GateT, StateT, float,
+        USE_EXP2, STATE_V_FIRST, U_DIAGONAL_CORRECTION>;
     __gm__ uint8_t *user = args.workspace;
     ChunkGatedDeltaRuleFwdHTilingData gtiling{};
     gtiling.layout = args.tiling.layout;
@@ -2142,12 +2246,14 @@ __aicore__ inline void RunFwdHGatedReuse(const FwdHKernelArgs &args)
                      args.cuSeqlens, args.h, args.vNew,
                      args.finalState,
                      gtiling,
-                     user);
+                     user, rawV, effectiveBeta, residualLayoutMask);
     gatedKernel.Process();
 }
 
-template <typename GateT, typename CompilePolicy, bool STATE_V_FIRST>
-__aicore__ inline bool RunFwdHGatedDispatch(const FwdHKernelArgs &args)
+template <typename GateT, typename CompilePolicy, bool STATE_V_FIRST,
+          bool U_DIAGONAL_CORRECTION = false>
+__aicore__ inline bool RunFwdHGatedDispatch(const FwdHKernelArgs &args, GM_ADDR rawV = nullptr,
+    GM_ADDR effectiveBeta = nullptr, uint64_t residualLayoutMask = 0)
 {
     if constexpr (FwdHGatedReusable<GateT, CompilePolicy, STATE_V_FIRST>()) {
         // 充分条件：host 的 gatedEngine 位（=gatedEligible，与 blockDim/workspace
@@ -2157,7 +2263,13 @@ __aicore__ inline bool RunFwdHGatedDispatch(const FwdHKernelArgs &args)
             return false;
         }
         using GatedStateT = std::conditional_t<CompilePolicy::STATE_FP32, float, bfloat16_t>;
-        RunFwdHGatedReuse<GateT, GatedStateT, CompilePolicy::USE_EXP2, STATE_V_FIRST>(args);
+        if constexpr (U_DIAGONAL_CORRECTION) {
+            // 仅由私有 BT32 大融合显式开启；独立 H 保持 BF16 U 的旧路径。
+            if (args.tiling.chunkSize != 32 || args.tiling.vHeadDim != 128 ||
+                rawV == nullptr || effectiveBeta == nullptr) return false;
+        }
+        RunFwdHGatedReuse<GateT, GatedStateT, CompilePolicy::USE_EXP2, STATE_V_FIRST,
+            U_DIAGONAL_CORRECTION>(args, rawV, effectiveBeta, residualLayoutMask);
         return true;
     }
     return false;

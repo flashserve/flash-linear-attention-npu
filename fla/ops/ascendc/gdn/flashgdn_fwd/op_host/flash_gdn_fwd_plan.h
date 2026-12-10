@@ -73,9 +73,10 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
     // A2 BSND 写回用 DataCopyExtParams 的 uint32 字节 dstStride 表示相邻 token 的 gap。
     if (static_cast<uint64_t>(hv - 1) > counterMax / (dim * sizeof(uint16_t))) return false;
 
-    uint64_t rows = 0, vectorBytes = 0, gateBytes = 0, hBytes = 0, count = 0;
+    uint64_t rows = 0, vectorBytes = 0, uBytes = 0, gateBytes = 0, hBytes = 0, count = 0;
     if (!StandaloneMul(b, hv, rows) || !StandaloneMul(rows, tokens, rows) ||
         !StandaloneMul(rows, dim * sizeof(uint16_t), vectorBytes) ||
+        !StandaloneMul(rows, dim * sizeof(float), uBytes) ||
         !StandaloneMul(rows, sizeof(float), gateBytes) ||
         !StandaloneMul(chunkHeadTasks, dim * dim * sizeof(uint16_t), hBytes) ||
         !StandaloneMul(b, hk, count) || !StandaloneMul(count, tokens, count) ||
@@ -175,7 +176,7 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
     if (!loadGatesInPrepare && (tokenMajorMask & 8) && !AppendRegion(end, t.rawGOffset, gateBytes)) return false;
     if (!loadGatesInPrepare && (tokenMajorMask & 16) && !AppendRegion(end, t.betaOffset, gateBytes)) return false;
     if (!AppendRegion(end, t.gCumsumOffset, gateBytes) ||
-        !AppendRegion(end, t.wOffset, vectorBytes) || !AppendRegion(end, t.uOffset, vectorBytes) ||
+        !AppendRegion(end, t.wOffset, vectorBytes) || !AppendRegion(end, t.uOffset, uBytes) ||
         !AppendRegion(end, t.hOffset, hBytes) || !AppendRegion(end, t.vNewOffset, vectorBytes) ||
         !AppendRegion(end, t.scratchOffset, t.scratchBytes) ||
         !StandaloneAdd(t.scratchOffset, prep.internalAOffset, t.aOffset)) return false;
