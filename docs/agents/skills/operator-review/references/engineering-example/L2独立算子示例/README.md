@@ -1,6 +1,6 @@
 # 示例算子（形态 A：独立实现；`op_name` 为算子名占位符）
 
-> 本目录把 [`../engineering-structure.md`](../engineering-structure.md) 落成实际文件。
+> 本目录展示独立算子的工程结构与文档写法。
 > 路径里的 `ops_classify` 是算子类别占位符（实际替换为 `fla/ops/ascendc/` 下的真实类别，如 `gdn`），
 > `op_name` 是算子名占位符：下面这个算子是**虚构**的，语义取"chunk 内扫描 + 可选保存中间量"，
 > 只展示工程结构，代码不可编译，也不表示任何真实算子。
@@ -106,3 +106,12 @@ Cube 侧（AIC）与 vec 同骨架，但计算原语不同，读的时候对照�
 - 编译路径开关用按场景命名的 `FLA_TORCH_EXTENSION_INLINE_BUILD`（算子源码被 torch 扩展内联编译时
   由构建侧定义，此时跳过 host tiling 框架头与 `__global__` 入口），不用泛化负向宏 `TORCH_MODE`：
   后者名字会被误读成"torch_custom 构建"，且 `#ifndef` 让默认分支依赖一个仓内常规构建不出现的符号。
+
+## 配套文档
+
+| 文件 | 内容 |
+| --- | --- |
+| [算子 README](fla/ops/ascendc/ops_classify/op_name/README.md) | 功能、输入输出、限制和调用示例 |
+| [API](fla/ops/ascendc/ops_classify/op_name/docs/api.md) | Python/ACLNN 接口、输出槽位、stride 和返回码 |
+| [设计](fla/ops/ascendc/ops_classify/op_name/docs/design.md) | Stage、分核、资源、同步和平台差异 |
+| [ATK README](tests/atk/op_name/README.md) | 用例资产、覆盖映射、执行命令和验收记录 |
