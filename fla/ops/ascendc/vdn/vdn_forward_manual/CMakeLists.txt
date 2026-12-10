@@ -53,3 +53,28 @@ if(VDN_OPC AND EXISTS "$ENV{ASCEND_HOME_PATH}/opp/built-in/op_impl/ai_core/tbe/i
   target_include_directories(vdn_pipeline_device PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
   target_compile_definitions(vdn_pipeline_device PRIVATE VDN_FRONTEND=1)
 endif()
+
+# Isolate runtime geometry so compiling it cannot change the established 405-token kernels.
+set(dynamic_ir "${CMAKE_CURRENT_BINARY_DIR}/JyInitDynamic.ll")
+set(dynamic_bc "${CMAKE_CURRENT_BINARY_DIR}/dynamic_features.bc")
+add_custom_command(OUTPUT "${dynamic_bc}"
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/dynamic_init.py"
+          "${CMAKE_CURRENT_SOURCE_DIR}/device_ir/JyInit.ll" "${dynamic_ir}"
+  COMMAND "${LLVM_LINK}" "${CMAKE_CURRENT_BINARY_DIR}/features.bc" "${dynamic_ir}" -o "${dynamic_bc}"
+  DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/features.bc" device_ir/JyInit.ll dynamic_init.py VERBATIM)
+add_custom_target(vdn_dynamic_features DEPENDS "${dynamic_bc}")
+add_dependencies(vdn_dynamic_features vdn_features)
+add_library(vdn_dynamic_device SHARED dynamic.asc)
+add_dependencies(vdn_dynamic_device vdn_dynamic_features)
+target_compile_options(vdn_dynamic_device PRIVATE --npu-arch=dav-2201 -std=c++17 -O2
+                       -cce-link-aicore-ll-module "${dynamic_bc}")
+target_compile_definitions(vdn_dynamic_device PRIVATE CATLASS_ARCH=2201)
+target_include_directories(vdn_dynamic_device PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../third_party/catlass/include"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../torch_custom/fla_npu/csrc/include")
+target_link_libraries(vdn_dynamic_device PRIVATE ascendcl)
+if(TARGET vdn_frontend)
+  add_dependencies(vdn_dynamic_device vdn_frontend)
+  target_include_directories(vdn_dynamic_device PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+  target_compile_definitions(vdn_dynamic_device PRIVATE VDN_FRONTEND=1)
+endif()

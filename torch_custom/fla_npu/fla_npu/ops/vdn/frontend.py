@@ -46,6 +46,22 @@ def _device_soc(device):
     return None
 
 
+def _fits_text_layout(tensor, *, key_or_value):
+    """The device indexes this view with signed 32-bit element offsets."""
+    shape, strides = tensor.shape, tensor.stride()
+    active = [(size, stride) for size, stride in zip(shape, strides) if size > 1]
+    if any(stride <= 0 for _, stride in active):
+        return False
+    if 1 + sum((size - 1) * stride for size, stride in active) > 2**31 - 1:
+        return False
+    if key_or_value:
+        length, heads, dim = shape
+        row_span = (heads - 1) * strides[1] + dim
+        return (strides[2] == 1 and (heads == 1 or strides[1] >= dim)
+                and (length == 1 or strides[0] >= row_span))
+    return True
+
+
 def _text_state(k,v,beta,steps,scale):
     key = F.normalize(F.silu(k),dim=-1,eps=1e-6).transpose(0,1).contiguous()
     value = (F.silu(v).transpose(0,1)*beta.unsqueeze(-1)).contiguous()
@@ -107,6 +123,8 @@ def vdn_forward_from_features(q,k,v,beta,bounds,*,frame_mean,down_weight,up_weig
     length=0 if text_k is None else text_k.shape[0]
     scale=2.0/(length+2)
     steps=math.ceil(math.log2(math.log(1e-7)/math.log1p(-scale))) if length else 0
+    if length > 4096:
+        scale, steps = schedule(length * (1.0 + 1.0 / 32))
     if frame_tile is not None and (type(frame_tile) is not int or frame_tile<1 or frame_tile & (frame_tile-1)):
         raise ValueError("frame_tile must be a positive power of two")
     if torch.npu.matmul.allow_hf32 or torch.npu.conv.allow_hf32:
@@ -118,7 +136,7 @@ def vdn_forward_from_features(q,k,v,beta,bounds,*,frame_mean,down_weight,up_weig
         bias=bias.reshape(-1)
         if length:
             tk,tv=text_k,text_v
-            tb=text_beta.reshape(length,h).transpose(0,1)
+            tb=(text_beta.squeeze(-1) if text_beta.ndim == 3 else text_beta).transpose(0,1)
         else:
             tk=tv=tb=q.new_empty(0)
         tables=None
@@ -128,10 +146,14 @@ def vdn_forward_from_features(q,k,v,beta,bounds,*,frame_mean,down_weight,up_weig
             soc=_device_soc(q.device)
             if soc is not None:
                 tables=_device_tables(q.device,torch.npu.current_stream(q.device).stream_id,f,h,mean.shape[1],length,soc)
+        if (tables is None and down_weight.shape[0] == 128 and 1 <= f <= 1024 and 1 <= h <= 64
+                and 0 < s and 0 < mean.shape[1] <= 65536 and length <= 65536
+                and torch.are_deterministic_algorithms_enabled() and not torch.npu.is_current_stream_capturing()
+                and _manual._dynamic_available(True)):
+            tables = (torch.empty(0, device=q.device, dtype=torch.uint8),) * 3
         if length and tables is not None:
-            if any(t.stride(-1)!=1 or t.stride(1)<128 or t.stride(0)<(h-1)*t.stride(1)+128 or t.data_ptr()%32 for t in (tk,tv)):
-                tables=None
-            if any(min(t.stride())<1 or sum((n-1)*d for n,d in zip(t.shape,t.stride()))>=2**31 for t in (tk,tv,tb)):
+            if (any(t.data_ptr()%32 or not _fits_text_layout(t,key_or_value=True) for t in (tk,tv))
+                    or not _fits_text_layout(tb,key_or_value=False)):
                 tables=None
         if tables is not None:
             import torch_npu
@@ -149,7 +171,5 @@ def vdn_forward_from_features(q,k,v,beta,bounds,*,frame_mean,down_weight,up_weig
         mean,wd,wu,bias,alog=(x.float() for x in (mean,wd,wu,bias,alog))
         delta=F.linear(F.linear(mean,wd),wu)+bias
         alpha=torch.exp(-alog.exp().view(1,h,1)*F.softplus(delta.reshape(f,h,d)))
-        if length > 4096:
-            scale, steps = schedule(length * (1.0 + 1.0 / 32))
         state=_bounded_text_state(tk,tv,tb,steps,scale) if length else None
         return vdn_forward(q,k,v,beta,alpha,bounds,state,**kw)
