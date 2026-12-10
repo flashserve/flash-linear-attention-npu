@@ -231,7 +231,7 @@ if (BUILD_OPEN_PROJECT)
 
     # Direct-invoke CATLASS binaries are embedded in the op_api library.
     # A package containing only this operator has no GE kernel to prepare.
-    if(ASCEND_OP_NAME STREQUAL "glm_kda_recover_ssm")
+    if(ASCEND_OP_NAME STREQUAL "glm_kda_recover_ssm" OR ASCEND_OP_NAME STREQUAL "glm_kda_pd_verify")
         set(FLA_EMBEDDED_DSL_ONLY ON)
         set(ENABLE_OPS_KERNEL OFF)
     endif()

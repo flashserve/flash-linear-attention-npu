@@ -1,0 +1,150 @@
+{
+  "version": "C05 / FINAL",
+  "date": "2026-12-11",
+  "workflow_stage": "complete",
+  "wheel": "flash_linear_attention_npu_a5-26.10.0+unknown-py3-none-manylinux_2_34_aarch64.whl",
+  "wheel_sha256": "a064dda30a300cbdc6146d4c99e90de2cd481c8b887556adc176522e5f7e4525",
+  "metric": "sum of all device kernel durations in one complete invocation, median of five independent processes",
+  "device": "Ascend950DT_9582",
+  "cann": "9.2.0",
+  "catlass": "2.3.1.dev20261207",
+  "python": "3.12.16",
+  "torch": "2.12.0+cpu",
+  "torch_npu": "2.12.0",
+  "triton_ascend": "3.6.0.post2",
+  "model_commit": "a0d43a9d4a3281f7c92b75f16dbdddd179f581c4",
+  "cases": [
+    {
+      "template": "T01",
+      "checkpoint": "FP32",
+      "batch": 1,
+      "native_us": 15.471,
+      "triton_us": 37.105,
+      "speedup": 2.3983582186025463,
+      "native_samples_us": [
+        15.471,
+        15.74,
+        15.515,
+        15.038,
+        14.837
+      ],
+      "triton_samples_us": [
+        36.922,
+        37.15,
+        37.512,
+        35.985,
+        37.105
+      ],
+      "native_kernel_sequence": [
+        "glm_kda_pd_verify"
+      ],
+      "triton_kernel_sequence": [
+        "aclnnInplaceZero_ZerosLikeAiCore_ZerosLike",
+        "CausalConv1d",
+        "aclnnInplaceZero_ZerosLikeAiCore_ZerosLike",
+        "_kda_recoverssm_verify_kernel",
+        "layer_norm_gated_fwd_kernel"
+      ]
+    },
+    {
+      "template": "T01",
+      "checkpoint": "FP32",
+      "batch": 16,
+      "native_us": 86.48400000000001,
+      "triton_us": 208.287,
+      "speedup": 2.4083876786457608,
+      "native_samples_us": [
+        86.655,
+        86.09400000000001,
+        86.708,
+        85.649,
+        86.48400000000001
+      ],
+      "triton_samples_us": [
+        207.887,
+        208.47,
+        208.582,
+        208.03699999999998,
+        208.287
+      ],
+      "native_kernel_sequence": [
+        "aclnnInplaceCopy_SliceAiCore_Slice",
+        "glm_kda_pd_verify"
+      ],
+      "triton_kernel_sequence": [
+        "aclnnInplaceCopy_SliceAiCore_Slice",
+        "aclnnInplaceZero_ZerosLikeAiCore_ZerosLike",
+        "CausalConv1d",
+        "aclnnInplaceZero_ZerosLikeAiCore_ZerosLike",
+        "_kda_recoverssm_verify_kernel",
+        "layer_norm_gated_fwd_kernel"
+      ]
+    },
+    {
+      "template": "T02",
+      "checkpoint": "BF16",
+      "batch": 1,
+      "native_us": 14.822,
+      "triton_us": 37.401,
+      "speedup": 2.5233436783160172,
+      "native_samples_us": [
+        14.411,
+        14.233,
+        14.822,
+        14.848,
+        15.009
+      ],
+      "triton_samples_us": [
+        37.618,
+        37.606,
+        37.401,
+        36.388,
+        37.006
+      ],
+      "native_kernel_sequence": [
+        "glm_kda_pd_verify"
+      ],
+      "triton_kernel_sequence": [
+        "aclnnInplaceZero_ZerosLikeAiCore_ZerosLike",
+        "CausalConv1d",
+        "aclnnInplaceZero_ZerosLikeAiCore_ZerosLike",
+        "_kda_recoverssm_verify_kernel",
+        "layer_norm_gated_fwd_kernel"
+      ]
+    },
+    {
+      "template": "T02",
+      "checkpoint": "BF16",
+      "batch": 16,
+      "native_us": 79.04799999999999,
+      "triton_us": 204.88899999999998,
+      "speedup": 2.59195678575043,
+      "native_samples_us": [
+        76.535,
+        79.152,
+        311.352,
+        79.04799999999999,
+        77.9
+      ],
+      "triton_samples_us": [
+        204.88899999999998,
+        206.165,
+        204.637,
+        207.35,
+        204.311
+      ],
+      "native_kernel_sequence": [
+        "aclnnInplaceCopy_SliceAiCore_Slice",
+        "glm_kda_pd_verify"
+      ],
+      "triton_kernel_sequence": [
+        "aclnnInplaceCopy_SliceAiCore_Slice",
+        "aclnnInplaceZero_ZerosLikeAiCore_ZerosLike",
+        "CausalConv1d",
+        "aclnnInplaceZero_ZerosLikeAiCore_ZerosLike",
+        "_kda_recoverssm_verify_kernel",
+        "layer_norm_gated_fwd_kernel"
+      ]
+    }
+  ]
+}

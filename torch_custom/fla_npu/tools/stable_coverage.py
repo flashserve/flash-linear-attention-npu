@@ -267,7 +267,7 @@ def _enclosing_run(text: str, position: int) -> str:
 
 
 _SCHEMA_RE = re.compile(
-    r'constexpr const char\* (kSchema\w*)\s*=\s*((?:"[^"]*"\s*)+);', re.S)
+    r'constexpr\s+const\s+char\s*\*\s*(kSchema\w*)\s*=\s*((?:"[^"]*"\s*)+);', re.S)
 # One regex, not two: both registration shapes have to come out of the file in
 # the order they were written, because ``registrations`` pairs the `m.def` and
 # `m.impl` lists positionally.
