@@ -34,7 +34,6 @@ from gdn_reference import (
 
 DTYPES = {
     "bf16": torch.bfloat16,
-    "fp16": torch.float16,
 }
 
 
@@ -93,6 +92,10 @@ def build_inputs(values: dict[str, Any]):
     )
     is_varlen = _bool(values["is_varlen"])
     scenario = _text(values["scenario"]).lower()
+    if (_bool(values.get("use_exp2", False))
+            or not _bool(values.get("use_qk_l2norm_in_kernel", True))
+            or not _bool(values.get("use_beta_sigmoid_in_kernel", True))):
+        raise ValueError("chunk64 executor only accepts the fixed fused compute contract")
     case = GdnCase(
         batch=q.shape[0],
         k_heads=q.shape[1],
@@ -106,7 +109,7 @@ def build_inputs(values: dict[str, Any]):
         cu_seqlens=_cu_seqlens(
             _text(values["cu_seqlens_spec"]), q.shape[2], is_varlen
         ),
-        use_exp2=_bool(values.get("use_exp2", False)),
+        allow_neg_eigval=_bool(values.get("allow_neg_eigval", False)),
     )
     case.validate()
     if scenario == "dense" and is_varlen:
@@ -173,7 +176,7 @@ def run_npu(role: str, inputs, case: GdnCase):
         raise RuntimeError("当前 fla_npu 包未提供 chunk_gated_delta_rule_fwd")
     cu_values = None if case.cu_seqlens is None else list(case.cu_seqlens)
     chunk_indices = canonical_chunk_indices(case.cu_seqlens, case.chunk_size)
-    o, final_state, g_cumsum, a, _, _, _, _, _, _ = ascendc.chunk_gated_delta_rule_fwd(
+    o, final_state, g_cumsum, a, beta_eff, _, _, _, _, _ = ascendc.chunk_gated_delta_rule_fwd(
         q,
         k,
         v,
@@ -185,13 +188,16 @@ def run_npu(role: str, inputs, case: GdnCase):
         cu_seqlens=cu_values,
         chunk_indices=chunk_indices,
         scale=case.scale,
-        # 转发 use_exp2：DUT 的 g_cumsum/decay 域随之与 benchmark 的
-        # log2 绕行（attr=True）或自然域（attr=False）逐位对齐。
-        use_exp2=case.use_exp2,
-        # This suite compares g_cumsum and A. Those stay on with recompute
-        # enabled. q_hat follows the same switch and is not compared here.
+        use_exp2=False,
+        use_qk_l2norm_in_kernel=True,
+        use_beta_sigmoid_in_kernel=True,
+        allow_neg_eigval=case.allow_neg_eigval,
+        # This suite compares g_cumsum and A; beta_eff must also be present to
+        # guarantee that the fixed key64 fused route is selected.
         disable_recompute=True,
     )
+    if beta_eff is None:
+        raise RuntimeError("固定 chunk64 融合路径必须返回 beta_eff")
     return _public_outputs((o, final_state, g_cumsum, a), case, "融合算子")
 
 

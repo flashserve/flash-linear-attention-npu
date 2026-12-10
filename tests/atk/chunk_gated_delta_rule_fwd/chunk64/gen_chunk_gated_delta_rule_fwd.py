@@ -1,5 +1,7 @@
-"""chunk_gated_delta_rule_fwd（chunk64 融合入口）的 ATK 泛化用例生成器。
+"""chunk_gated_delta_rule_fwd（固定 chunk64 融合入口）的 ATK 用例生成器。
 
+全部用例固定 L2Norm=true、use_exp2=false、beta sigmoid=true 并输出 beta_eff；
+只变化 shape、layout、状态、GVA 和可选输出，不覆盖 prepare/H/O 回退路径。
 与 `chunk_kda_fwd` 一样直接写真实算子张量与属性，不使用 marker tensor 或
 序列化的 case_spec。两个产物：
 
@@ -186,7 +188,6 @@ def _base_spec(
     seed: int,
     ordinal: int,
 ) -> dict:
-    use_exp2 = ordinal % 2 == 0
     # 长链下 [-1,1] 门控的全局随机游走（σ_end=0.577√T）会让 exp(漂移) 溢出
     # fp32（上限 e^88.7，T≳1万时必然越过）。振幅按 14/√T 封顶，把全局漂移
     # 稳定在 σ≈8（与 T=255 的现有用例相当），T≤196 保持原 [-1,1] 不变。
@@ -208,9 +209,9 @@ def _base_spec(
         "seed": seed,
         "g_range": [-g_amplitude, g_amplitude],
         "beta_range": [-1.0, 1.0],
-        "use_exp2": use_exp2,
-        "use_qk_l2norm_in_kernel": ordinal % 3 != 0,
-        "use_beta_sigmoid_in_kernel": ordinal % 4 == 0,
+        "use_exp2": False,
+        "use_qk_l2norm_in_kernel": True,
+        "use_beta_sigmoid_in_kernel": True,
         "allow_neg_eigval": ordinal % 5 == 0,
         # 本算子不提供 A_log/dt_bias 输入，门控必须已在图外完成。
         "use_gate_in_kernel": False,
@@ -232,6 +233,9 @@ def _validate_spec(spec: dict) -> None:
         raise ValueError(f"unsupported chunk_size: {spec['chunk_size']}")
     if spec["V"] != 128:
         raise ValueError(f"unsupported V: {spec['V']}")
+    if (spec["use_exp2"] or not spec["use_qk_l2norm_in_kernel"]
+            or not spec["use_beta_sigmoid_in_kernel"]):
+        raise ValueError("chunk64 cases must use the fixed fused compute contract")
     if not 0 < spec["HK"] <= spec["HV"]:
         raise ValueError(f"invalid head relation: Hk={spec['HK']}, Hv={spec['HV']}")
     if spec["HV"] % spec["HK"] != 0:
@@ -392,17 +396,14 @@ def _build_state(dtype: str, group: int = 0) -> list[dict]:
                 seed=SEED_BASE + 220 + ordinal,
                 ordinal=ordinal,
             )
-            # 与线上 state_initial_only 失败用例对齐：3 条单 token 序列、
-            # use_exp2 + 不归一化 + state_v_first，让「有初态」的衰减与
-            # W@S 路径每条 dtype 都被激励一次。
+            # 与线上 state_initial_only 失败用例对齐：3 条单 token 序列，
+            # 在固定 fused 计算语义下覆盖有初态衰减与 W@S 路径。
             spec.update(
                 {
                     "state_v_first": state_v_first,
                     "output_final_state": True,
                     "disable_recompute": disable_recompute,
                     "return_intermediate_states": True,
-                    "use_exp2": True,
-                    "use_qk_l2norm_in_kernel": False,
                 }
             )
             profiles.append(spec)
@@ -414,8 +415,7 @@ def _build_state(dtype: str, group: int = 0) -> list[dict]:
 def _build_lengths(dtype: str, group: int = 0) -> list[dict]:
     """15 条链长用例：2 条结构特型 + 12 条正态采样链长 + 1 条极端链。
 
-    替代原 `_build_switch`：l2norm/beta_sigmoid/neg_eigval 等开关不转发给
-    DUT，其组合只是默认路径的重复测试；链长才是 final_state 漂移与流水线
+    固定计算语义在所有用例中一致；链长才是 final_state 漂移与流水线
     尾 drain 的真实压力维度。链长主体按正态分布采样（中心 T≈1024、
     std≈480，截断到 [64, 4096]），超长序列样例收敛为每组一条
     （g0=40K/g1=64K/g2=128K token，640/1024/2048 个 chunk），并用
@@ -571,8 +571,9 @@ def _validate_coverage(profiles: list[dict]) -> None:
         ("is_varlen", {False, True}),
         ("state_v_first", {False, True}),
         ("output_final_state", {False, True}),
-        ("use_exp2", {False, True}),
-        ("use_qk_l2norm_in_kernel", {False, True}),
+        ("use_exp2", {False}),
+        ("use_qk_l2norm_in_kernel", {True}),
+        ("use_beta_sigmoid_in_kernel", {True}),
         ("return_intermediate_states", {False, True}),
         ("disable_recompute", {False, True}),
     ):

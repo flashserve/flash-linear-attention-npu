@@ -42,7 +42,6 @@ struct FusedTilingData {
     uint32_t writeGCumsum;
     uint32_t writeBetaEff;
     uint32_t alignmentPadding;
-    uint32_t fixedModePadding;
 };
 
 static_assert(sizeof(FusedTilingData) % sizeof(uint64_t) == 0,

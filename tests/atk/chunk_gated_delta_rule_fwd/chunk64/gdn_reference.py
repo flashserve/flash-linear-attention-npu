@@ -22,7 +22,7 @@ class GdnCase:
     scale: float
     scenario: str
     cu_seqlens: Optional[tuple[int, ...]] = None
-    use_exp2: bool = True
+    allow_neg_eigval: bool = False
 
     @property
     def output_final_state(self) -> bool:
@@ -39,10 +39,10 @@ class GdnCase:
     def validate(self) -> None:
         if self.key_dim != 128:
             raise ValueError(f"GDN Phase6 要求 K=128，实际为 {self.key_dim}")
-        if self.value_dim not in (128, 256):
-            raise ValueError(f"GDN Phase6 要求 V=128/256，实际为 {self.value_dim}")
-        if self.chunk_size not in (64, 128):
-            raise ValueError(f"chunk_size 必须为 64/128，实际为 {self.chunk_size}")
+        if self.value_dim != 128:
+            raise ValueError(f"固定 chunk64 融合路径要求 V=128，实际为 {self.value_dim}")
+        if self.chunk_size != 64:
+            raise ValueError(f"固定融合路径要求 chunk_size=64，实际为 {self.chunk_size}")
         if self.k_heads <= 0 or self.v_heads <= 0 or self.v_heads % self.k_heads != 0:
             raise ValueError(
                 f"GVA 约束要求 Hk 能整除 Hv：Hk={self.k_heads}, Hv={self.v_heads}"
@@ -130,6 +130,18 @@ def effective_inputs(
     return q, k, v, g, beta
 
 
+def _fixed_fused_operands(q, k, beta, case: GdnCase):
+    """Model the preprocessing hard-wired into the key64 fused kernel."""
+    q_f = q.float()
+    k_f = k.float()
+    q = (q_f * torch.rsqrt(q_f.square().sum(dim=-1) + 1e-6).unsqueeze(-1)).to(q.dtype)
+    k = (k_f * torch.rsqrt(k_f.square().sum(dim=-1) + 1e-6).unsqueeze(-1)).to(k.dtype)
+    beta = torch.sigmoid(beta.float())
+    if case.allow_neg_eigval:
+        beta = beta * 2.0
+    return q, k, beta
+
+
 def validate_inputs(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -176,8 +188,6 @@ def _low_precision_matmul(lhs: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
     return _low_precision_cast(lhs) @ _low_precision_cast(rhs)
 
 
-RCP_LN2 = 1.4426950408889634
-LN2 = 0.6931471805599453
 
 
 def _tree_cumsum(values: torch.Tensor) -> torch.Tensor:
@@ -221,9 +231,8 @@ def _compute_cumsum_and_a(
             key_head = value_head // head_ratio
             gate_slice = g_compute[batch_index, begin:end, value_head]
             if low_precision:
-                # 对齐 kernel：log2 域树形扫描，导出前再换回自然域。
-                gate = _tree_cumsum(gate_slice * RCP_LN2) * LN2 if case.use_exp2 \
-                    else _tree_cumsum(gate_slice)
+                # Fixed fused path uses the tree scan in the natural-exp domain.
+                gate = _tree_cumsum(gate_slice)
             else:
                 gate = torch.cumsum(gate_slice, dim=0)
             g_cumsum[batch_index, begin:end, value_head] = gate
@@ -244,11 +253,8 @@ def _compute_cumsum_and_a(
     return g_cumsum, a
 
 
-def _chunk_gate_cumsum(gate_slice: torch.Tensor, use_exp2: bool) -> torch.Tensor:
-    """与 kernel 的 shift-gather 树形扫描对齐（exp2 时走 log2 域再换回自然域）。"""
-
-    if use_exp2:
-        return _tree_cumsum(gate_slice * RCP_LN2) * LN2
+def _chunk_gate_cumsum(gate_slice: torch.Tensor) -> torch.Tensor:
+    """与固定 fused kernel 的自然域 shift-gather 树形扫描对齐。"""
     return _tree_cumsum(gate_slice)
 
 
@@ -300,7 +306,6 @@ def _compute_chunked_outputs(
                 rows = chunk_end - chunk_begin
                 gate = _chunk_gate_cumsum(
                     g_compute[batch_index, chunk_begin:chunk_end, value_head],
-                    case.use_exp2,
                 )
                 energy = torch.exp(gate)
                 # 与 kernel 一致：chunk 总衰减取末行 energy，行衰减走
@@ -432,6 +437,7 @@ def run_golden_reference(
     compute_dtype = torch.float64 if high_precision else torch.float32
     low_precision = not high_precision
     validate_inputs(q, k, v, g, beta, case)
+    q, k, beta = _fixed_fused_operands(q, k, beta, case)
     initial_state = deterministic_initial_state(case)
     output, final_state = _compute_recurrent_outputs(
         q, k, v, g, beta, initial_state, case, compute_dtype, low_precision
