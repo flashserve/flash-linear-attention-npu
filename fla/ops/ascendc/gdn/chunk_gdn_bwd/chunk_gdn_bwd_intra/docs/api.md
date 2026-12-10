@@ -192,3 +192,8 @@ M    = min(chunk_size, cu_seqlens[seq+1] - base)
 
 输入的 dtype、shape、布局、属性或变长元数据不满足上述契约时，接口在执行 kernel 前
 返回参数错误。
+
+
+## 输出约束
+
+- 输出张量不支持非连续（带 stride/offset），调用方需保证输出连续。

@@ -89,3 +89,8 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwdHGetWorkspaceSize(
 - V=128/256，chunk_size=64/128。
 - dense 与 `cu_seqlens/chunk_indices` 变长模式。
 - `state_v_first` true/false。
+
+
+## 输出约束
+
+- 输出张量不支持非连续（带 stride/offset），调用方需保证输出连续。

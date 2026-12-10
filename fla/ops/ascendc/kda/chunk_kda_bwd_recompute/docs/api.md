@@ -184,3 +184,8 @@ ATK：[`tests/atk/chunk_kda_bwd_recompute`](../../../../../../tests/atk/chunk_kd
 
 精度门限（相对融合 CPU 标杆的 max abs diff）：`gk/qg/kg < 0.05`，
 `w/u < 0.15`。
+
+
+## 输出约束
+
+- 输出张量不支持非连续（带 stride/offset），调用方需保证输出连续。

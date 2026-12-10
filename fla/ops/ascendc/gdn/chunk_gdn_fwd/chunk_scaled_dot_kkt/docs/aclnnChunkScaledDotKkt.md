@@ -139,3 +139,8 @@ beta = torch.rand(B, Hv, T, dtype=torch.float32, device="npu")
 A = torch.ops.npu.npu_chunk_scaled_dot_kkt(k, g, beta, chunk_size=BT)
 assert A.shape == (B, Hv, T, BT)
 ```
+
+
+## 输出约束
+
+- 输出张量不支持非连续（带 stride/offset），调用方需保证输出连续。
