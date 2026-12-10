@@ -1,5 +1,5 @@
 name: NPU 模型回归
-run-name: 模型回归 · ${{ inputs.source == 'package' && inputs.package_version || (inputs.source == 'pr' && format('PR #{0}', inputs.pr_number) || inputs.target_branch) }}
+run-name: "模型回归 · ${{ inputs.source == 'package' && inputs.package_version || (inputs.source == 'pr' && format('PR #{0}', inputs.pr_number) || inputs.target_branch) }}"
 
 on:
   workflow_dispatch:
