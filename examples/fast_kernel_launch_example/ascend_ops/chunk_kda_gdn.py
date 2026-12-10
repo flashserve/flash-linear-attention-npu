@@ -7,10 +7,14 @@ import torch
 
 # Release NPU cache owners while torch_npu is still initialized.
 atexit.register(torch.ops.ascend_ops._chunk_clear_direct_cache)
+_architectures = {}
 
 
 def _arch(q):
-    return torch.ops.ascend_ops._chunk_direct_arch(q)
+    device = q.device.index
+    if device not in _architectures:
+        _architectures[device] = torch.ops.ascend_ops._chunk_direct_arch(q)
+    return _architectures[device]
 
 
 def _metadata(cu_seqlens, chunk_indices, chunk_size):
@@ -126,7 +130,10 @@ def _model(value, layout, packed=False):
     return value.transpose(1, 2).contiguous() if layout in (0, 2) else value
 
 def _chunks(cu, tokens, chunk):
-    return sum(((int(b) - int(a) + chunk - 1) // chunk for (a, b) in zip(cu[:-1], cu[1:]))) if cu is not None else (tokens + chunk - 1) // chunk
+    if cu is None:
+        return (tokens + chunk - 1) // chunk
+    boundaries = cu.tolist()
+    return sum((b - a + chunk - 1) // chunk for a, b in zip(boundaries[:-1], boundaries[1:]))
 
 def _seqs(cu, batch):
     return len(cu) - 1 if cu is not None else batch
@@ -135,7 +142,8 @@ def _fwd_h(k, w, u, g, gk, initial, cu, ci, h, vnew, final, chunk, exp2, svf, na
     import torch
     b, hk, t, kd = (k.shape[0], k.shape[2], k.shape[1], k.shape[3]) if native_layout == "BSND" else k.shape
     (hv, vd) = (u.shape[1], u.shape[-1])
-    counts = [(int(y) - int(x) + chunk - 1) // chunk for (x, y) in zip(cu[:-1], cu[1:])] if cu is not None else []
+    boundaries = cu.tolist() if cu is not None else []
+    counts = [(y - x + chunk - 1) // chunk for x, y in zip(boundaries[:-1], boundaries[1:])]
     inputs = [k, w, u, g, gk, initial, cu, ci]
     torch.ops.ascend_ops._chunk_fwd_h_direct(inputs, [h, vnew, final if final is not None else _empty(k, (1,), torch.float32)], final is not None, chunk, True, exp2, svf, b, t, hk, hv, kd, vd, counts, native_layout)
 
@@ -154,7 +162,9 @@ def _gdn_fwd(q, k, v, g, beta, initial, cu, ci, layout, scale, chunk, exp2, norm
     (gc, w, u, a) = (_empty(v, (b, hv, t), torch.float32), _empty(v, (b, hv, t, kd)), _empty(v, vh.shape), _empty(v, (b, hv, t, chunk)))
     (qhat, khat) = (_empty(qh, qh.shape if norm else (1,)), _empty(kh, kh.shape if norm else (1,)))
     (qr, kr) = [_empty(q, (b, hk, t) if norm else (1,), torch.float32) for _ in range(2)]
-    be = _empty(v, (b, hv, t) if sigmoid else (1,), torch.float32)
+    # The fixed output schema requires a tensor here. A5 Prepare writes a full
+    # beta_eff whenever this pointer is present, even without sigmoid.
+    be = _empty(v, (b, hv, t), torch.float32)
     torch.ops.ascend_ops._chunk_gdn_prepare_direct([qh, kh, vh, gate, bh, None, None, cu, ci], [gc, w, u, a, qhat, khat, qr, kr, be], chunk, negative, exp2, norm, False, sigmoid, save)
     (qcompute, kcompute) = (qhat, khat) if norm else (qh, kh)
     h = _empty(v, (b, _chunks(cu, t, chunk), hv, kd, vd))
