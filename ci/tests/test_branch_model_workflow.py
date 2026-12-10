@@ -13,6 +13,13 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class BranchModelWorkflowTest(unittest.TestCase):
+    def test_run_name_preserves_hash_inside_github_expression(self):
+        workflow = yaml.load((ROOT / ".github/workflows/model-regression.yml").read_text(encoding="utf8"),
+                             Loader=yaml.BaseLoader)
+        name = workflow["run-name"]
+        self.assertIn("format('PR #{0}', inputs.pr_number)", name)
+        self.assertTrue(name.endswith("}}"), name)
+
     def test_manual_branch_uses_one_target_revision_on_both_platforms(self):
         path = ROOT / ".github/workflows/model-regression.yml"
         workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
