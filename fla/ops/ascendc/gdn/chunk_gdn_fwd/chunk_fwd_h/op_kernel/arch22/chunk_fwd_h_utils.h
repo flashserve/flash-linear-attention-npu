@@ -353,7 +353,7 @@ public:
     using FinalStateElement = typename FinalStateType_::Element;
 
     CATLASS_DEVICE
-    BlockEpilogue(Arch::Resource<ArchTag> &resource)
+    BlockEpilogue(Arch::Resource<ArchTag> &resource, uint64_t betaRowStride = 1)
     {
         static_assert(!VDECAY_RESIDUAL_ || U_DIAGONAL_CORRECTION_,
                       "Vdecay residual is a private BT32 accuracy opt-in");
@@ -402,21 +402,29 @@ public:
             roundedVFp32Ub_ = resource.ubBuf.template GetBufferByByte<float>(24 * 1024);
             constexpr uint32_t BETA_OFFSET = 20 * 1024;
             betaRowsUb_ = resource.ubBuf.template GetBufferByByte<float>(BETA_OFFSET);
-            betaPackedUb_ = resource.ubBuf.template GetBufferByByte<float>(BETA_OFFSET + 16 * 32);
-            betaBroadcastUb_ = resource.ubBuf.template GetBufferByByte<float>(BETA_OFFSET + 16 * 32 + 64);
+            betaPackedUb_ = resource.ubBuf.template GetBufferByByte<float>(BETA_OFFSET + BETA_TILE_BYTES);
+            betaBroadcastUb_ = resource.ubBuf.template GetBufferByByte<float>(BETA_OFFSET + BETA_TILE_BYTES + 64);
 
             // V2 使用 UB [0,32 KiB) 和 [172,188 KiB) 等区间。把 gather 索引留在其末尾之外，
             // 每个 AIV 进入 H 循环前仅初始化一次，跨 chunk 复用。
             constexpr uint32_t BETA_INDEX_OFFSET = 188 * 1024;
-            static_assert(BETA_INDEX_OFFSET + 16 * sizeof(int32_t) <= ArchTag::UB_SIZE);
+            constexpr uint32_t INDEX_BYTES = 16 * sizeof(int32_t);
+            static_assert(BETA_INDEX_OFFSET + 3 * INDEX_BYTES <= ArchTag::UB_SIZE);
             auto index = resource.ubBuf.template GetBufferByByte<int32_t>(BETA_INDEX_OFFSET);
+            auto paddedIndex = resource.ubBuf.template GetBufferByByte<int32_t>(BETA_INDEX_OFFSET + INDEX_BYTES);
+            auto compactIndex = resource.ubBuf.template GetBufferByByte<int32_t>(BETA_INDEX_OFFSET + 2 * INDEX_BYTES);
             AscendC::CreateVecIndex(index, int32_t{0}, 16);
             AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID3);
             AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID3);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Muls(index, index, int32_t{32}, 16);
+            AscendC::Muls(paddedIndex, index, int32_t{32}, 16);
+            // stride 大于缓冲容量时只有单行能够走紧凑搬运，此时索引为零。
+            const auto compactStride = static_cast<int32_t>(betaRowStride <= BETA_TILE_BYTES / sizeof(float)
+                ? betaRowStride * sizeof(float) : 0);
+            AscendC::Muls(compactIndex, index, compactStride, 16);
             AscendC::PipeBarrier<PIPE_V>();
-            betaIndexUb_ = index.template ReinterpretCast<uint32_t>();
+            betaIndexUb_ = paddedIndex.template ReinterpretCast<uint32_t>();
+            betaCompactIndexUb_ = compactIndex.template ReinterpretCast<uint32_t>();
         }
 
     }
@@ -652,15 +660,20 @@ private:
         AscendC::DataCopyPadExtParams<VElementOutput> pad{false, 0, 0, 0};
         AscendC::DataCopyPad(rawVTypedUb_, vInput[static_cast<uint64_t>(rowBegin) * vRowStride], params, pad);
         const uint64_t betaGapBytes = (betaRowStride - 1) * sizeof(float);
-        const bool dmaBeta = betaGapBytes <= UINT32_MAX;
+        const uint64_t betaSpan = (rows - 1) * betaRowStride + 1;
+        const bool compact = betaSpan <= BETA_TILE_BYTES / sizeof(float);
+        const bool contiguous = betaRowStride == 1;
+        const bool dmaBeta = compact || betaGapBytes <= UINT32_MAX;
         if (dmaBeta) {
-            const bool contiguous = betaRowStride == 1;
+            // 当首末有效系数之间的连续区间能放进原 UB 临时区，用一次 DMA burst。
+            // 其它 stride 仍用逐行 DMA，跨度和 stride 均受目标字段宽度约束。
+            const uint32_t copyElements = compact ? static_cast<uint32_t>(betaSpan) : 1;
             const AscendC::DataCopyExtParams betaCopy{
-                static_cast<uint16_t>(contiguous ? 1 : rows),
-                static_cast<uint32_t>((contiguous ? rows : 1) * sizeof(float)),
-                static_cast<uint32_t>(betaGapBytes), 0, 0};
+                static_cast<uint16_t>(compact ? 1 : rows),
+                copyElements * static_cast<uint32_t>(sizeof(float)),
+                compact ? 0 : static_cast<uint32_t>(betaGapBytes), 0, 0};
             const AscendC::DataCopyPadExtParams<float> betaPad{
-                true, 0, static_cast<uint8_t>(contiguous ? ((8 - rows % 8) % 8) : 7), 0};
+                true, 0, static_cast<uint8_t>((8 - copyElements % 8) % 8), 0};
             AscendC::DataCopyPad(contiguous ? betaPackedUb_ : betaRowsUb_,
                 betaInput[static_cast<uint64_t>(rowBegin) * betaRowStride], betaCopy, betaPad);
         }
@@ -669,13 +682,13 @@ private:
         AscendC::Cast(rawVFp32Ub_, rawVTypedUb_, AscendC::RoundMode::CAST_NONE, rows * dim);
         AscendC::PipeBarrier<PIPE_V>();
         if (dmaBeta) {
-            if (betaRowStride != 1) {
-                // 每个只读4B的 DMA burst 在 UB 占一块32B，取各块首元素。
+            if (!contiguous) {
+                // 从紧凑区间或每行占一块32B的向量中收集实际 beta。
                 if (rows % 8 != 0) {
                     AscendC::Duplicate(betaPackedUb_, 0.0f, (rows + 7) / 8 * 8);
                     AscendC::PipeBarrier<PIPE_V>();
                 }
-                AscendC::Gather(betaPackedUb_, betaRowsUb_, betaIndexUb_, 0, rows);
+                AscendC::Gather(betaPackedUb_, betaRowsUb_, compact ? betaCompactIndexUb_ : betaIndexUb_, 0, rows);
                 AscendC::PipeBarrier<PIPE_V>();
             }
             AscendC::Brcb(betaBroadcastUb_, betaPackedUb_, static_cast<uint8_t>((rows + 7) / 8), {1, 8});
@@ -704,6 +717,7 @@ private:
     }
 
     uint32_t pongBaseEvent = 4;
+    static constexpr uint32_t BETA_TILE_BYTES = 16 * 32;
 
     AscendC::LocalTensor<float> calcUbTensor;
 
@@ -714,6 +728,7 @@ private:
     AscendC::LocalTensor<float> betaPackedUb_;
     AscendC::LocalTensor<float> betaBroadcastUb_;
     AscendC::LocalTensor<uint32_t> betaIndexUb_;
+    AscendC::LocalTensor<uint32_t> betaCompactIndexUb_;
 
     AscendC::LocalTensor<UElementInput> uUbTensor_ping;
     AscendC::LocalTensor<float> wsUbTensor_ping;
@@ -2231,7 +2246,8 @@ public:
             Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vecBlockScheduler.vec2Done[0]);
             Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vecBlockScheduler.vec2Done[1]);
 
-            EpilogueGDNFwdHVnew epilogueGDNFwdHVnew(resource);
+            const uint64_t betaRowStride = (residualLayoutMask_ & 16) != 0 ? vNumHead : 1;
+            EpilogueGDNFwdHVnew epilogueGDNFwdHVnew(resource, betaRowStride);
             EpilogueGDNFwdHUpdate epilogueGDNFwdHUpdate(resource);
             uint32_t pongBaseEvent = 4;
 
@@ -2270,7 +2286,7 @@ public:
                         GM_ADDR rawV = nullptr;
                         GM_ADDR effectiveBeta = nullptr;
                         GM_ADDR vDecayResidualOutput = nullptr;
-                        uint64_t vRowStride = 0, betaRowStride = 0;
+                        uint64_t vRowStride = 0;
                         if constexpr (U_DIAGONAL_CORRECTION_) {
                             const uint64_t localToken = stream.tokenOffset +
                                 static_cast<uint64_t>(stream.chunkIdx) * chunkSize;
@@ -2285,7 +2301,6 @@ public:
                             effectiveBeta = effectiveBetaInput_ +
                                 (betaTokenMajor ? flatToken * vNumHead + stream.vHeadIdx : headRow) * sizeof(float);
                             vRowStride = (vTokenMajor ? vNumHead : 1) * static_cast<uint64_t>(vHeadDim);
-                            betaRowStride = betaTokenMajor ? vNumHead : 1;
                         }
                         if constexpr (VDECAY_RESIDUAL_) {
                             vDecayResidualOutput = vDecayResidualBase_ +
