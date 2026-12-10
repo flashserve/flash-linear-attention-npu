@@ -63,7 +63,7 @@ __aicore__ inline void RunPhysicalO(const __gm__ FlashGdnFwdTilingData &t, GM_AD
                                    GM_ADDR output, const GDN::ChunkFwdOTilingData &local)
 {
     using InputLayout = PhysicalOQkInputLayout<QTokenMajor, KTokenMajor>;
-    Catlass::Gemm::Kernel::GDNFwdOKernel<bfloat16_t, float, float, true, InputLayout> kernel;
+    Catlass::Gemm::Kernel::GDNFwdOKernel<bfloat16_t, float, float, true, InputLayout, true> kernel;
     kernel.Init(q, k, user + t.vNewOffset, user + t.hOffset,
                 user + t.gCumsumOffset, t.isVarlen ? cu : nullptr, t.isVarlen ? indices : nullptr, output,
                 &local, user + t.scratchOffset);

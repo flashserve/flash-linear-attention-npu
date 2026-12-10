@@ -111,7 +111,7 @@ template<
     typename G_TYPE,
     typename WORKSPACE_TYPE,
     bool OutputTokenFirst = false,
-    typename QkInputLayout = GDNFwdOHeadMajorQkLayout
+    typename QkInputLayout = GDNFwdOHeadMajorQkLayout, bool OverlapDense = false
 >
 class GDNFwdOKernel {
 public:
@@ -438,8 +438,8 @@ public:
             // varlen 启用；定长和单序列 varlen 无重叠收益，走原串行路径
             constexpr uint32_t OVERLAP_MIN_VARLEN_SEQS = 4;
             const bool useOverlapPath = (chunkSize == 64 || chunkSize == 128) && (vHeadDim <= 128) &&
-                                         (kHeadDim <= 128) && (isVariedLen != 0) &&
-                                         (tokenBatch >= OVERLAP_MIN_VARLEN_SEQS);
+                                         (kHeadDim <= 128) && ((isVariedLen == 0 && OverlapDense) || ((isVariedLen != 0) &&
+                                         (tokenBatch >= OVERLAP_MIN_VARLEN_SEQS)));
             if (useOverlapPath) {
                 if (chunkSize == 64) {
                     // chunk64：L1 分区与 L0C 槽均由 tile 形状推导（L0C 三槽不相交）
