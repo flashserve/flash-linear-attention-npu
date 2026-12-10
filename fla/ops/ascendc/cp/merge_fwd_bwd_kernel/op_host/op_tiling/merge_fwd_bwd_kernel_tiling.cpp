@@ -11,6 +11,8 @@
 #include <register/op_impl_registry.h>
 #include "tiling/platform/platform_ascendc.h"
 #include "tiling_base/tiling_templates_registry.h"
+#include <string>
+#include "graph/utils/type_utils.h"
 
 namespace optiling {
 
@@ -35,46 +37,91 @@ ge::graphStatus Tiling4MergeFwdBwdKernel(gert::TilingContext *context)
     const auto *hInShapePtr = context->GetInputShape(INPUT_H);
     const auto *hDesc = context->GetOutputDesc(0);
     const auto *hShapePtr = context->GetOutputShape(0);
-    OP_CHECK_NULL_WITH_CONTEXT(context, agDesc);
-    OP_CHECK_NULL_WITH_CONTEXT(context, agShapePtr);
-    OP_CHECK_NULL_WITH_CONTEXT(context, hInDesc);
-    OP_CHECK_NULL_WITH_CONTEXT(context, hInShapePtr);
-    OP_CHECK_NULL_WITH_CONTEXT(context, hDesc);
-    OP_CHECK_NULL_WITH_CONTEXT(context, hShapePtr);
+    if (agDesc == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "ag_hm");
+        return ge::GRAPH_FAILED;
+    }
+    if (agShapePtr == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "ag_hm");
+        return ge::GRAPH_FAILED;
+    }
+    if (hInDesc == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "h_in");
+        return ge::GRAPH_FAILED;
+    }
+    if (hInShapePtr == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "h_in");
+        return ge::GRAPH_FAILED;
+    }
+    if (hDesc == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "h");
+        return ge::GRAPH_FAILED;
+    }
+    if (hShapePtr == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "h");
+        return ge::GRAPH_FAILED;
+    }
 
     const ge::DataType dtype = agDesc->GetDataType();
-    OP_CHECK_IF(dtype != ge::DT_FLOAT && dtype != ge::DT_BF16,
-                OP_LOGE(context->GetNodeName(), "ag_hm dtype must be FP32 or BF16."),
-                return ge::GRAPH_FAILED);
-    OP_CHECK_IF(hDesc->GetDataType() != dtype || hInDesc->GetDataType() != dtype,
-                OP_LOGE(context->GetNodeName(), "h dtype must match ag_hm."),
-                return ge::GRAPH_FAILED);
+    if (dtype != ge::DT_FLOAT && dtype != ge::DT_BF16) {
+        OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(context->GetNodeName(), "ag_hm",
+            ge::TypeUtils::DataTypeToSerialString(dtype), "ag_hm dtype must be FP32 or BF16");
+        return ge::GRAPH_FAILED;
+    }
+    if (hDesc->GetDataType() != dtype || hInDesc->GetDataType() != dtype) {
+        OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(context->GetNodeName(), "h",
+            ge::TypeUtils::DataTypeToSerialString(hDesc->GetDataType()) + "," +
+                ge::TypeUtils::DataTypeToSerialString(hInDesc->GetDataType()),
+            "h dtype must match ag_hm");
+        return ge::GRAPH_FAILED;
+    }
 
-    const gert::Shape ag = agShapePtr->GetStorageShape();
-    OP_CHECK_IF(ag.GetDimNum() != 4,
-                OP_LOGE(context->GetNodeName(), "ag_hm must be rank-4 [S,HV,K,V+K]."),
-                return ge::GRAPH_FAILED);
+    const gert::Shape ag = agShapePtr->GetOriginShape();
+    if (ag.GetDimNum() != 4) {
+        OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(context->GetNodeName(), "ag_hm", std::to_string(ag.GetDimNum()), "ag_hm must be rank-4 [S,HV,K,V+K]");
+        return ge::GRAPH_FAILED;
+    }
     const int64_t S = ag.GetDim(0);
     const int64_t Hv = ag.GetDim(1);
     const int64_t K = ag.GetDim(2);
     const int64_t VK = ag.GetDim(3);
-    OP_CHECK_IF(S < 1 || S > 1024 || Hv < 1 || Hv > 256,
-                OP_LOGE(context->GetNodeName(), "S/HV out of range."),
-                return ge::GRAPH_FAILED);
-    OP_CHECK_IF(K != kK || VK != kVK,
-                OP_LOGE(context->GetNodeName(), "K must be 128 and last dim must be 256."),
-                return ge::GRAPH_FAILED);
+    if (S < 1 || S > 1024 || Hv < 1 || Hv > 256) {
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(context->GetNodeName(), "S,HV",
+            "S=" + std::to_string(S) + ",HV=" + std::to_string(Hv),
+            "S must be in [1,1024] and HV must be in [1,256]");
+        return ge::GRAPH_FAILED;
+    }
+    if (K != kK || VK != kVK) {
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(context->GetNodeName(), "K,VK",
+            "K=" + std::to_string(K) + ",VK=" + std::to_string(VK),
+            "K must be 128 and VK must be 256");
+        return ge::GRAPH_FAILED;
+    }
 
-    const gert::Shape hIn = hInShapePtr->GetStorageShape();
-    const gert::Shape h = hShapePtr->GetStorageShape();
+    const gert::Shape hIn = hInShapePtr->GetOriginShape();
+    const gert::Shape h = hShapePtr->GetOriginShape();
     // state_v_first only swaps the last two axes. K = V = 128, so both layouts are [HV,128,128].
     const auto hOk = [](const gert::Shape &shape, int64_t hv) {
         return shape.GetDimNum() == 3 && shape.GetDim(0) == hv && shape.GetDim(1) == kK &&
                shape.GetDim(2) == kV;
     };
-    OP_CHECK_IF(!hOk(hIn, Hv) || !hOk(h, Hv),
-                OP_LOGE(context->GetNodeName(), "h must be [HV,128,128] for both state layouts."),
-                return ge::GRAPH_FAILED);
+    const auto shapeText = [](const gert::Shape &shape) {
+        if (shape.GetDimNum() != 3) {
+            return "rank=" + std::to_string(shape.GetDimNum());
+        }
+        return "[" + std::to_string(shape.GetDim(0)) + "," + std::to_string(shape.GetDim(1)) +
+            "," + std::to_string(shape.GetDim(2)) + "]";
+    };
+    if (!hOk(hIn, Hv)) {
+        OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(context->GetNodeName(), "hIn", shapeText(hIn),
+            "hIn must be [HV,128,128] for both state layouts");
+        return ge::GRAPH_FAILED;
+    }
+    if (!hOk(h, Hv)) {
+        OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(context->GetNodeName(), "h", shapeText(h),
+            "h must be [HV,128,128] for both state layouts");
+        return ge::GRAPH_FAILED;
+    }
 
     auto *attrPtr = context->GetAttrs();
     OP_CHECK_NULL_WITH_CONTEXT(context, attrPtr);
@@ -83,22 +130,34 @@ ge::graphStatus Tiling4MergeFwdBwdKernel(gert::TilingContext *context)
     const int64_t N = *(attrPtr->GetAttrPointer<int64_t>(ATTR_N));
     const bool *stateVFirstPtr = attrPtr->GetAttrPointer<bool>(ATTR_STATE_V_FIRST);
     const bool stateVFirst = stateVFirstPtr != nullptr && *stateVFirstPtr;
-    OP_CHECK_IF(N < 1 || N > S,
-                OP_LOGE(context->GetNodeName(), "preOrPostNumRanks must be in [1, S]."),
-                return ge::GRAPH_FAILED);
-    OP_CHECK_IF(rank < 0 || rank >= S,
-                OP_LOGE(context->GetNodeName(), "rank must be in [0, S)."),
-                return ge::GRAPH_FAILED);
+    if (N < 1 || N > S) {
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(context->GetNodeName(), "preOrPostNumRanks,S",
+            std::to_string(N) + "," + std::to_string(S),
+            "preOrPostNumRanks must be in [1, S]");
+        return ge::GRAPH_FAILED;
+    }
+    if (rank < 0 || rank >= S) {
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(context->GetNodeName(), "rank,S",
+            std::to_string(rank) + "," + std::to_string(S),
+            "rank must be in [0, S)");
+        return ge::GRAPH_FAILED;
+    }
     const bool unitWorld = (S == 1 && N == 1 && rank == 0);
     if (!unitWorld) {
         if (forward) {
-            OP_CHECK_IF(rank < N,
-                        OP_LOGE(context->GetNodeName(), "forward merge requires rank >= N."),
-                        return ge::GRAPH_FAILED);
+            if (rank < N) {
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(context->GetNodeName(), "rank,N",
+            std::to_string(rank) + "," + std::to_string(N),
+            "forward merge requires rank >= N");
+        return ge::GRAPH_FAILED;
+    }
         } else {
-            OP_CHECK_IF(rank + N >= S,
-                        OP_LOGE(context->GetNodeName(), "backward merge requires rank + N < S."),
-                        return ge::GRAPH_FAILED);
+            if (rank + N >= S) {
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(context->GetNodeName(), "rank,N,S",
+            std::to_string(rank) + "," + std::to_string(N) + "," + std::to_string(S),
+            "backward merge requires rank + N < S");
+        return ge::GRAPH_FAILED;
+    }
         }
     }
     tiling->S = S;

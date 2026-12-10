@@ -1,0 +1,15 @@
+{
+  "source_root": "fla/ops/ascendc/kda/recurrent_kda",
+  "platforms": {
+    "A2": true,
+    "A5": true
+  },
+  "cache_reference_dirs": [],
+  "stable_adapters": [
+    "recurrent_kda"
+  ],
+  "kernel_arch_dirs": [
+    "arch35",
+    "arch92"
+  ]
+}

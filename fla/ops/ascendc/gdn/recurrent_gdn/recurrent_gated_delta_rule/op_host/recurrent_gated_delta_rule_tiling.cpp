@@ -59,7 +59,8 @@ void RecurrentGatedDeltaRuleTiling::InitCompileInfo()
     const auto &ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
     ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, compileInfo_.ubSize);
     compileInfo_.aivNum = ascendcPlatform.GetCoreNumAiv();
-    compileInfo_.isA5 = ascendcPlatform.GetSocVersion() == platform_ascendc::SocVersion::ASCEND950;
+    compileInfo_.isA5 = ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_3510;
+    compileInfo_.isA6 = ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_9201;
 
     if (compileInfo_.aivNum <= 0) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "platform.aivNum", "actual="+std::to_string(compileInfo_.aivNum)+"; expected >0");
@@ -107,16 +108,24 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::DoLibApiTiling()
     const uint64_t betaKey = tilingData_.betaDtype;
     const uint64_t gateKey = tilingData_.gDtype;
     const uint64_t betaSigmoid = tilingData_.useBetaSigmoidInKernel != 0;
-    tilingKey_ = GET_TPL_TILING_KEY(
-        stateDtypeKey, gateKey, betaKey, tilingData_.useQkL2NormInKernel != 0,
-        tilingData_.useGateInKernel != 0, betaSigmoid,
-        betaSigmoid && tilingData_.allowNegEigval != 0);
+    if (compileInfo_.isA6) {
+        // A6/arch92: RGDRV2 takes only the three dtype template parameters; the four
+        // fusion switches are read at runtime from tilingData (see useQkL2norm_ /
+        // useGateInKernel_ / useBetaSigmoid_ / allowNegEigval_ in
+        // op_kernel/arch92/recurrent_gated_delta_rule.h). The key therefore keeps all
+        // four bool bits at 0.
+        tilingKey_ = GET_TPL_TILING_KEY(stateDtypeKey, gateKey, betaKey, 0, 0, 0, 0);
+    } else {
+        tilingKey_ = GET_TPL_TILING_KEY(
+            stateDtypeKey, gateKey, betaKey, tilingData_.useQkL2NormInKernel != 0,
+            tilingData_.useGateInKernel != 0, betaSigmoid,
+            betaSigmoid && tilingData_.allowNegEigval != 0);
+    }
     OP_LOGD(context_->GetNodeName(),
-            "RGDR_TILING_KEY key=%llu state=%llu g=%llu beta=%llu norm=%u gate=%u sigmoid=%u neg=%u",
+            "RGDR_TILING_KEY key=%llu state=%llu g=%llu beta=%llu isA5=%u isA6=%u",
             static_cast<unsigned long long>(tilingKey_), static_cast<unsigned long long>(stateDtypeKey),
             static_cast<unsigned long long>(gateKey), static_cast<unsigned long long>(betaKey),
-            tilingData_.useQkL2NormInKernel != 0, tilingData_.useGateInKernel != 0,
-            betaSigmoid != 0, betaSigmoid && tilingData_.allowNegEigval != 0);
+            compileInfo_.isA5 ? 1u : 0u, compileInfo_.isA6 ? 1u : 0u);
     return ge::GRAPH_SUCCESS;
 };
 
@@ -138,13 +147,14 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::PostTiling()
     errno_t ret = memcpy_s(context_->GetRawTilingData()->GetData(), context_->GetRawTilingData()->GetCapacity(),
                            reinterpret_cast<void *>(&tilingData_), tilingDataSize);
     if (ret != EOK) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "runtime", rgdn_error::Format("memcpy_s failed, ret=%d", ret));
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "runtime", rgdn_error::Format("memcpy_s failed", ret));
         return ge::GRAPH_FAILED;
     }
     context_->GetRawTilingData()->SetDataSize(tilingDataSize);
 
     size_t *workspaces = context_->GetWorkspaceSizes(1);
-    if (workspaces == nullptr) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "workspace", rgdn_error::Format("workspaces is null")); return ge::GRAPH_FAILED; };
+    if (workspaces == nullptr) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "workspace", rgdn_error::Format("workspaces is null"));
+    return ge::GRAPH_FAILED; };
     workspaces[0] = workspaceSize_;
 
     return ge::GRAPH_SUCCESS;
@@ -157,7 +167,7 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CheckContext()
         {STATE_INDEX,"state"},{CUSEQLENS_INDEX,"actual_seq_lengths"},{SSM_STATE_INDICES_INDEX,"ssm_state_indices"}};
     for (const auto &input : inputs) {
         if (!context_->GetInputShape(input.first) || !context_->GetInputDesc(input.first)) {
-            OP_LOGE_WITH_INVALID_INPUT(context_->GetNodeName(),input.second);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), input.second, "input argument must not be nullptr");
             return ge::GRAPH_FAILED;
         }
     }
@@ -178,8 +188,7 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::AnalyzeDtype()
     for (const auto &rule : required) {
         const auto dtype = context_->GetInputDesc(rule.index)->GetDataType();
         if (dtype != rule.first && dtype != rule.second) {
-            OP_LOGE_WITH_INVALID_INPUT_DTYPE(context_->GetNodeName(),rule.name,
-                ge::TypeUtils::DataTypeToSerialString(dtype),rule.expected);
+            OP_LOGE_FOR_INVALID_DTYPE(context_->GetNodeName(), rule.name, ge::TypeUtils::DataTypeToSerialString(dtype), rule.expected);
             return ge::GRAPH_FAILED;
         }
     }
@@ -194,8 +203,7 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::AnalyzeDtype()
         if (!HasOptionalTensor(context_,rule.index)) continue;
         const auto dtype = context_->GetOptionalInputDesc(rule.index)->GetDataType();
         if (dtype != rule.first && dtype != rule.second) {
-            OP_LOGE_WITH_INVALID_INPUT_DTYPE(context_->GetNodeName(),rule.name,
-                ge::TypeUtils::DataTypeToSerialString(dtype),rule.expected);
+            OP_LOGE_FOR_INVALID_DTYPE(context_->GetNodeName(), rule.name, ge::TypeUtils::DataTypeToSerialString(dtype), rule.expected);
             return ge::GRAPH_FAILED;
         }
         if (rule.index == G_INDEX) tilingData_.gDtype = dtype == ge::DT_FLOAT ? RGDR_TPL_FP32 : RGDR_TPL_BF16;
@@ -229,15 +237,18 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::AnalyzeShapes()
     }
     if (query.GetDim(0) <= 0 || query.GetDim(1) <= 0 || value.GetDim(1) <= 0 ||
                 state.GetDim(0) <= 0 || lengths.GetDim(0) < 2 ||
-                query.GetDim(2) != RGDR_REQUIRED_DIM || value.GetDim(2) != RGDR_REQUIRED_DIM) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "input shapes", "T, heads and state slots must be positive; K and V must be 128; query="+rgdn_error::ShapeText(query)+", value="+rgdn_error::ShapeText(value)+", state="+rgdn_error::ShapeText(state)+", lengths="+rgdn_error::ShapeText(lengths)); return ge::GRAPH_FAILED; };
+                query.GetDim(2) != RGDR_REQUIRED_DIM || value.GetDim(2) != RGDR_REQUIRED_DIM) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "input shapes", "T, heads and state slots must be positive; K and V must be 128; query="+rgdn_error::ShapeText(query)+", value="+rgdn_error::ShapeText(value)+", state="+rgdn_error::ShapeText(state)+", lengths="+rgdn_error::ShapeText(lengths));
+                return ge::GRAPH_FAILED; };
     if (key.GetDim(0) != query.GetDim(0) || key.GetDim(1) != query.GetDim(1) ||
                 key.GetDim(2) != query.GetDim(2) || value.GetDim(0) != query.GetDim(0) ||
                 beta.GetDim(0) != query.GetDim(0) || beta.GetDim(1) != value.GetDim(1) ||
                 state.GetDim(1) != value.GetDim(1) || state.GetDim(2) != RGDR_REQUIRED_DIM ||
-                state.GetDim(3) != RGDR_REQUIRED_DIM) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "input shapes", "inconsistent dimensions: query="+rgdn_error::ShapeText(query)+", key="+rgdn_error::ShapeText(key)+", value="+rgdn_error::ShapeText(value)+", beta="+rgdn_error::ShapeText(beta)+", state="+rgdn_error::ShapeText(state)); return ge::GRAPH_FAILED; };
+                state.GetDim(3) != RGDR_REQUIRED_DIM) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "input shapes", "inconsistent dimensions: query="+rgdn_error::ShapeText(query)+", key="+rgdn_error::ShapeText(key)+", value="+rgdn_error::ShapeText(value)+", beta="+rgdn_error::ShapeText(beta)+", state="+rgdn_error::ShapeText(state));
+                return ge::GRAPH_FAILED; };
     const uint64_t keyHeads = static_cast<uint64_t>(query.GetDim(1));
     const uint64_t valueHeads = static_cast<uint64_t>(value.GetDim(1));
-    if (valueHeads % keyHeads != 0 || valueHeads / keyHeads > 16) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "query.HK,value.HV", "HK="+std::to_string(keyHeads)+", HV="+std::to_string(valueHeads)+"; HV/HK must be an integer in [1,16]"); return ge::GRAPH_FAILED; };
+    if (valueHeads % keyHeads != 0 || valueHeads / keyHeads > 16) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "query.HK,value.HV", "HK="+std::to_string(keyHeads)+", HV="+std::to_string(valueHeads)+"; HV/HK must be an integer in [1,16]");
+    return ge::GRAPH_FAILED; };
 
     tilingData_.totalTokens = static_cast<uint64_t>(query.GetDim(0));
     tilingData_.keyHeads = keyHeads;
@@ -247,9 +258,11 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::AnalyzeShapes()
     tilingData_.checkpointWidth = indices.GetDimNum() == 2 ? static_cast<uint64_t>(indices.GetDim(1)) : 0;
     if ((indices.GetDimNum() == 1 && indices.GetDim(0) != query.GetDim(0)) ||
                 (indices.GetDimNum() == 2 && (indices.GetDim(0) != lengths.GetDim(0) - 1 ||
-                                            indices.GetDim(1) <= 0))) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "ssm_state_indices", "actual="+rgdn_error::ShapeText(indices)+"; expected [T="+std::to_string(tilingData_.totalTokens)+"] or [B="+std::to_string(tilingData_.batchSize)+",Ckpt>0]"); return ge::GRAPH_FAILED; };
+                                            indices.GetDim(1) <= 0))) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "ssm_state_indices", "actual="+rgdn_error::ShapeText(indices)+"; expected [T="+std::to_string(tilingData_.totalTokens)+"] or [B="+std::to_string(tilingData_.batchSize)+",Ckpt>0]");
+                                            return ge::GRAPH_FAILED; };
     if (tilingData_.batchSize > std::numeric_limits<uint64_t>::max() / valueHeads ||
-                compileInfo_.aivNum == 0 || compileInfo_.aivNum > std::numeric_limits<uint32_t>::max()) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "B,HV,aivNum", "B="+std::to_string(tilingData_.batchSize)+", HV="+std::to_string(valueHeads)+", aivNum="+std::to_string(compileInfo_.aivNum)+"; task count must fit uint64 and aivNum must be in [1,UINT32_MAX]"); return ge::GRAPH_FAILED; };
+                compileInfo_.aivNum == 0 || compileInfo_.aivNum > std::numeric_limits<uint32_t>::max()) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "B,HV,aivNum", "B="+std::to_string(tilingData_.batchSize)+", HV="+std::to_string(valueHeads)+", aivNum="+std::to_string(compileInfo_.aivNum)+"; task count must fit uint64 and aivNum must be in [1,UINT32_MAX]");
+                return ge::GRAPH_FAILED; };
     tilingData_.taskCount = tilingData_.batchSize * valueHeads;
     const uint64_t tasksPerCore = (tilingData_.taskCount - 1) / compileInfo_.aivNum + 1;
     tilingData_.vectorCoreNum = static_cast<uint32_t>((tilingData_.taskCount - 1) / tasksPerCore + 1);
@@ -264,11 +277,12 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::AnalyzeShapes()
     tilingData_.sBlockNum = static_cast<uint32_t>(tilingData_.stateSlots);
     tilingData_.b = static_cast<uint32_t>(tilingData_.batchSize);
     tilingData_.stateIndicesWidth = static_cast<uint32_t>(tilingData_.checkpointWidth);
-    if (compileInfo_.isA5) {
+    if (compileInfo_.isA5 || compileInfo_.isA6) {
         if (tilingData_.totalTokens > std::numeric_limits<uint32_t>::max() ||
                     tilingData_.stateSlots > std::numeric_limits<uint32_t>::max() ||
                     tilingData_.batchSize > std::numeric_limits<uint32_t>::max() ||
-                    tilingData_.checkpointWidth > std::numeric_limits<uint32_t>::max()) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "input shapes", rgdn_error::Format("Ascend950 dimensions exceed uint32")); return ge::GRAPH_FAILED; };
+                    tilingData_.checkpointWidth > std::numeric_limits<uint32_t>::max()) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "input shapes", rgdn_error::Format("V2 dimensions exceed uint32"));
+                    return ge::GRAPH_FAILED; };
     }
     return ge::GRAPH_SUCCESS;
 }
@@ -276,7 +290,7 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::AnalyzeShapes()
 bool RecurrentGatedDeltaRuleTiling::CheckFormat(ge::Format format, const std::string &Desc)
 {
     if (format == ge::FORMAT_FRACTAL_NZ) {
-        OP_LOGE_WITH_INVALID_INPUT_FORMAT(context_->GetNodeName(),Desc,ge::TypeUtils::FormatToSerialString(format),"any format except FRACTAL_NZ");
+        OP_LOGE_FOR_INVALID_FORMAT(context_->GetNodeName(), Desc, ge::TypeUtils::FormatToSerialString(format), "any format except FRACTAL_NZ");
         return false;
     }
     return true;
@@ -295,11 +309,13 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::AnalyzeFormat()
 
     if (context_->GetOptionalInputDesc(G_INDEX) != nullptr) {
         auto gamaFormat = context_->GetOptionalInputDesc(G_INDEX)->GetStorageFormat();
-        if (gamaFormat == ge::FORMAT_FRACTAL_NZ) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "g", rgdn_error::Format("gama format not support NZ")); return ge::GRAPH_FAILED; };
+        if (gamaFormat == ge::FORMAT_FRACTAL_NZ) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "g", rgdn_error::Format("gama format not support NZ"));
+        return ge::GRAPH_FAILED; };
     }
     if (context_->GetOptionalInputDesc(ACC_TO_INDEX) != nullptr) {
         auto numAcceptedTokensFormat = context_->GetOptionalInputDesc(ACC_TO_INDEX)->GetStorageFormat();
-        if (numAcceptedTokensFormat == ge::FORMAT_FRACTAL_NZ) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "num_accepted_tokens", rgdn_error::Format("numAcceptedTokens format not support NZ")); return ge::GRAPH_FAILED; };
+        if (numAcceptedTokensFormat == ge::FORMAT_FRACTAL_NZ) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "num_accepted_tokens", rgdn_error::Format("numAcceptedTokens format not support NZ"));
+        return ge::GRAPH_FAILED; };
     }
 
     return ge::GRAPH_SUCCESS;
@@ -308,9 +324,11 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::AnalyzeFormat()
 ge::graphStatus RecurrentGatedDeltaRuleTiling::GetScale()
 {
     auto attrs = context_->GetAttrs();
-    if (attrs == nullptr) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "attributes", rgdn_error::Format("attrs is null")); return ge::GRAPH_FAILED; };
+    if (attrs == nullptr) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "attributes", rgdn_error::Format("attrs is null"));
+    return ge::GRAPH_FAILED; };
     const float *scalePtr = attrs->GetAttrPointer<float>(0);
-    if (scalePtr == nullptr || !std::isfinite(*scalePtr)) { OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "scaleValue", scalePtr ? std::to_string(*scalePtr) : "null", "finite float32"); return ge::GRAPH_FAILED; };
+    if (scalePtr == nullptr || !std::isfinite(*scalePtr)) { OP_LOGE_FOR_INVALID_VALUE(context_->GetNodeName(), "scaleValue", scalePtr ? std::to_string(*scalePtr) : "null", "finite float32");
+    return ge::GRAPH_FAILED; };
     float scaleValue = *scalePtr;
     tilingData_.scale = scaleValue;
     const bool *norm = attrs->GetAttrPointer<bool>(1);
@@ -357,14 +375,17 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::GetStateStrides()
         return true;
     };
     if (!read(QUERY_INDEX,3,tilingData_.queryStrides) || !read(KEY_INDEX,3,tilingData_.keyStrides) ||
-                !read(VALUE_INDEX,3,tilingData_.valueStrides) || !read(STATE_INDEX,4,tilingData_.stateStrides)) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "input strides", rgdn_error::Format("strides must be positive and address arithmetic must fit int64")); return ge::GRAPH_FAILED; };
+                !read(VALUE_INDEX,3,tilingData_.valueStrides) || !read(STATE_INDEX,4,tilingData_.stateStrides)) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "input strides", rgdn_error::Format("strides must be positive and address arithmetic must fit int64"));
+                return ge::GRAPH_FAILED; };
     for (const auto *strides : {tilingData_.queryStrides, tilingData_.keyStrides, tilingData_.valueStrides}) {
         if (strides[2] != 1 || strides[0] < RGDR_REQUIRED_DIM ||
-                    strides[0] - RGDR_REQUIRED_DIM > std::numeric_limits<uint32_t>::max() / 2U) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "input strides", rgdn_error::Format("Q/K/V require a contiguous inner axis and a uint32 DMA token gap")); return ge::GRAPH_FAILED; };
+                    strides[0] - RGDR_REQUIRED_DIM > std::numeric_limits<uint32_t>::max() / 2U) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "input strides", rgdn_error::Format("Q/K/V require a contiguous inner axis and a uint32 DMA token gap"));
+                    return ge::GRAPH_FAILED; };
     }
     const uint64_t stateBytes = context_->GetInputDesc(STATE_INDEX)->GetDataType() == ge::DT_FLOAT ? 4 : 2;
     if (tilingData_.stateStrides[3] != 1 || tilingData_.stateStrides[2] < RGDR_REQUIRED_DIM ||
-                tilingData_.stateStrides[2] - RGDR_REQUIRED_DIM > std::numeric_limits<uint32_t>::max() / stateBytes) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "input strides", rgdn_error::Format("State requires a contiguous K axis and a uint32 DMA row gap")); return ge::GRAPH_FAILED; };
+                tilingData_.stateStrides[2] - RGDR_REQUIRED_DIM > std::numeric_limits<uint32_t>::max() / stateBytes) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "input strides", rgdn_error::Format("State requires a contiguous K axis and a uint32 DMA row gap"));
+                return ge::GRAPH_FAILED; };
     tilingData_.stateStride0 = static_cast<uint32_t>(tilingData_.stateStrides[0]);
     tilingData_.stateStride1 = static_cast<uint32_t>(tilingData_.stateStrides[1]);
     tilingData_.stateStride2 = static_cast<uint32_t>(tilingData_.stateStrides[2]);
@@ -377,8 +398,10 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::GetOptionalInput()
     tilingData_.hasAcceptedTokens = HasOptionalTensor(context_, ACC_TO_INDEX);
     tilingData_.hasDtBias = HasOptionalTensor(context_, DT_BIAS_INDEX);
     tilingData_.hasALog = HasOptionalTensor(context_, A_LOG_INDEX);
-    if (tilingData_.useGateInKernel && (!tilingData_.hasGama || !tilingData_.hasALog)) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "use_gate_in_kernel", "true requires g and A_log; g="+std::to_string(tilingData_.hasGama)+", A_log="+std::to_string(tilingData_.hasALog)); return ge::GRAPH_FAILED; };
-    if (HasOptionalTensor(context_, GK_INDEX)) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "gk", rgdn_error::Format("gk is not supported")); return ge::GRAPH_FAILED; };
+    if (tilingData_.useGateInKernel && (!tilingData_.hasGama || !tilingData_.hasALog)) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "use_gate_in_kernel", "true requires g and A_log; g="+std::to_string(tilingData_.hasGama)+", A_log="+std::to_string(tilingData_.hasALog));
+    return ge::GRAPH_FAILED; };
+    if (HasOptionalTensor(context_, GK_INDEX)) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "gk", rgdn_error::Format("gk is not supported"));
+    return ge::GRAPH_FAILED; };
     for (size_t index : {G_INDEX, ACC_TO_INDEX, A_LOG_INDEX, DT_BIAS_INDEX}) {
         if (!HasOptionalTensor(context_, index)) {
             continue;
@@ -394,7 +417,8 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::GetOptionalInput()
             valid = context_->GetOptionalInputDesc(index)->GetDataType() == ge::DT_FLOAT &&
                     shape.GetDimNum() == 1 && shape.GetDim(0) == static_cast<int64_t>(tilingData_.valueHeads);
         }
-        if (!valid) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), index==G_INDEX ? "g" : index==ACC_TO_INDEX ? "num_accepted_tokens" : index==A_LOG_INDEX ? "A_log" : "dt_bias", "actual shape="+rgdn_error::ShapeText(shape)+"; expected "+(index==G_INDEX ? "[T,HV]" : index==ACC_TO_INDEX ? "[B]" : "[HV] FP32")); return ge::GRAPH_FAILED; };
+        if (!valid) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), index==G_INDEX ? "g" : index==ACC_TO_INDEX ? "num_accepted_tokens" : index==A_LOG_INDEX ? "A_log" : "dt_bias", "actual shape="+rgdn_error::ShapeText(shape)+"; expected "+(index==G_INDEX ? "[T,HV]" : index==ACC_TO_INDEX ? "[B]" : "[HV] FP32"));
+        return ge::GRAPH_FAILED; };
     }
     return ge::GRAPH_SUCCESS;
 }
@@ -451,9 +475,47 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
         tilingData_.attnOutBufferNum = 1;
         return ge::GRAPH_SUCCESS;
     }
+    if (compileInfo_.isA6) {
+        // A6/arch92: RGDRV2 uses the same 4-token / 3-bank layout as arch35, plus one
+        // extra BF16 State conversion buffer (stateIo_ in
+        // op_kernel/arch92/recurrent_gated_delta_rule.h) and two strided copy staging
+        // buffers (stridedStaging_ / stridedOffsets_).
+        constexpr uint64_t tokenTile = 4;
+        constexpr uint64_t stateBanks = 3;
+        constexpr uint64_t inputBuffers = 2;
+        constexpr uint64_t dim = RGDR_REQUIRED_DIM;
+        constexpr uint64_t bf16Bytes = 2;
+        constexpr uint64_t fp32Bytes = 4;
+        constexpr uint64_t dataBlockBytes = 32;
+        constexpr uint64_t ubGuardBytes = 4U * 1024U;
+        const bool stateIsFp32 = context_->GetInputDesc(STATE_INDEX)->GetDataType() == ge::DT_FLOAT;
+        const uint64_t pipelineBytes =
+            stateBanks * dim * dim * fp32Bytes +
+            inputBuffers * tokenTile * 3U * dim * bf16Bytes +
+            inputBuffers * tokenTile * dataBlockBytes +
+            inputBuffers * tokenTile * dataBlockBytes +
+            inputBuffers * tokenTile * dim * bf16Bytes +
+            (stateIsFp32 ? 0U : dim * dim * bf16Bytes) +
+            dim * dataBlockBytes +
+            dim * sizeof(uint32_t);
+        if (pipelineBytes + ubGuardBytes > compileInfo_.ubSize ||
+            pipelineBytes > std::numeric_limits<uint32_t>::max()) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                context_->GetNodeName(), "UB capacity",
+                rgdn_error::Format("UB cannot hold the Ascend960 arch92 V2 pipeline"));
+            return ge::GRAPH_FAILED;
+        }
+        tilingData_.ubCalSize = static_cast<uint32_t>(pipelineBytes);
+        tilingData_.ubRestBytes = 0;
+        tilingData_.vStep = RGDR_REQUIRED_DIM;
+        tilingData_.stateOutBufferNum = 1;
+        tilingData_.attnOutBufferNum = 1;
+        return ge::GRAPH_SUCCESS;
+    }
     constexpr uint32_t fixedUbBytes = 162240;
     constexpr uint32_t ubGuardBytes = 2048;
-    if (compileInfo_.ubSize < fixedUbBytes + ubGuardBytes) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "UB capacity", rgdn_error::Format("UB must hold the fixed 162240-byte layout and 2048-byte guard")); return ge::GRAPH_FAILED; };
+    if (compileInfo_.ubSize < fixedUbBytes + ubGuardBytes) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->GetNodeName(), "UB capacity", rgdn_error::Format("UB must hold the fixed 162240-byte layout and 2048-byte guard"));
+    return ge::GRAPH_FAILED; };
     tilingData_.ubCalSize = fixedUbBytes;
     tilingData_.ubRestBytes = 0;
     tilingData_.vStep = RGDR_REQUIRED_DIM;
@@ -464,19 +526,23 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
 
 static ge::graphStatus RecurrentGatedDeltaRuleTilingFunc(gert::TilingContext *context)
 {
-    if (context == nullptr) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("RecurrentGatedDeltaRule", "context", rgdn_error::Format("context is null")); return ge::GRAPH_FAILED; };
+    if (context == nullptr) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("RecurrentGatedDeltaRule", "context", rgdn_error::Format("context is null"));
+    return ge::GRAPH_FAILED; };
     return Ops::Transformer::OpTiling::TilingRegistry::GetInstance().DoTilingImpl(context);
 }
 
 static ge::graphStatus TilingPrepareForRecurrentGatedDeltaRule(gert::TilingParseContext *context)
 {
-    if (context == nullptr) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("RecurrentGatedDeltaRule", "context", rgdn_error::Format("context is null")); return ge::GRAPH_FAILED; };
+    if (context == nullptr) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("RecurrentGatedDeltaRule", "context", rgdn_error::Format("context is null"));
+    return ge::GRAPH_FAILED; };
 
     fe::PlatFormInfos *platformInfo = context->GetPlatformInfo();
-    if (platformInfo == nullptr) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "platform", rgdn_error::Format("platformInfoPtr is null")); return ge::GRAPH_FAILED; };
+    if (platformInfo == nullptr) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "platform", rgdn_error::Format("platformInfoPtr is null"));
+    return ge::GRAPH_FAILED; };
 
     auto compileInfoPtr = context->GetCompiledInfo<RecurrentGatedDeltaRuleCompileInfo>();
-    if (compileInfoPtr == nullptr) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "runtime", rgdn_error::Format("compileInfoPtr is null")); return ge::GRAPH_FAILED; };
+    if (compileInfoPtr == nullptr) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "runtime", rgdn_error::Format("compileInfoPtr is null"));
+    return ge::GRAPH_FAILED; };
 
     return ge::GRAPH_SUCCESS;
 }

@@ -56,13 +56,14 @@ RUN set -e; \
         "${ASCEND_PYTORCH_RELEASE_VERSION}"-pytorch*) ;; \
         *) echo "TORCH_NPU_RELEASE_TAG must belong to ${ASCEND_PYTORCH_RELEASE_VERSION}: ${TORCH_NPU_RELEASE_TAG}" >&2; exit 2 ;; \
       esac; \
-      python3 -m pip install "torch==${TORCH_VERSION}"; \
+      python3 -m pip install --extra-index-url https://download.pytorch.org/whl/cpu "torch==${TORCH_VERSION}+cpu"; \
       torch_npu_url="${TORCH_NPU_WHL_URL:-https://gitcode.com/Ascend/pytorch/releases/download/${TORCH_NPU_RELEASE_TAG}/${TORCH_NPU_WHL}}"; \
       curl -fL --retry 3 --retry-delay 2 \
         -o "/tmp/${TORCH_NPU_WHL}" \
         "${torch_npu_url}"; \
       python3 -m pip install "/tmp/${TORCH_NPU_WHL}"; \
       rm -f "/tmp/${TORCH_NPU_WHL}"; \
+      python3 -c 'import sys, torch; assert torch.__version__ == sys.argv[1] and torch.version.cuda is None, (torch.__version__, torch.version.cuda)' "${TORCH_VERSION}+cpu"; \
       python3 -c 'from importlib import metadata; assert metadata.version("torch-npu") == "'"${TORCH_NPU_VERSION}"'"; print("torch-npu", metadata.version("torch-npu"))'; \
     fi; \
     python3 -m pip uninstall -y triton || true; \
@@ -74,21 +75,9 @@ RUN set -e; \
     python3 -c "import pybind11; print(pybind11.__file__)"; \
     python3 -c "from triton import Config; print('triton Config OK')"
 
-# Build and install ATK from source using the upstream README procedure.
-# ATK 26.9.8 filesystem exchange names are incompatible with Kombu 5.7.
-ARG ATK_COMMIT=0683181571486a6654571d7a433f43a4fe7a66c0
-RUN set -e; \
-    git init /opt/ATK; \
-    git -C /opt/ATK remote add origin https://gitcode.com/Ascend/ATK.git; \
-    git -C /opt/ATK -c http.version=HTTP/1.1 fetch --depth 1 origin "$ATK_COMMIT"; \
-    git -C /opt/ATK checkout --detach FETCH_HEAD; \
-    cd /opt/ATK; \
-    python3 -m pip install wheel; \
-    python3 setup.py bdist_wheel; \
-    cd dist; \
-    python3 -m pip install ./*.whl 'kombu==5.6.2'; \
-    python3 -m pip show ATK; \
-    command -v atk
+# Install the official ATK wheel matching the image's CPython ABI and native CPU.
+COPY ci/atk_release.py /tmp/fla-ci/atk_release.py
+RUN python3 /tmp/fla-ci/atk_release.py --install
 
 RUN if [[ "${PREWARM_THIRD_PARTY}" == "true" ]]; then \
       mkdir -p /opt/fla-ci/third_party/pkg; \
@@ -126,10 +115,10 @@ RUN if [[ "${PREWARM_THIRD_PARTY}" == "true" ]]; then \
       download "https://gitcode.com/cann-src-third-party/json/releases/download/v3.11.3/include.zip" \
         /opt/fla-ci/third_party/pkg/include.zip; \
       clone_at "https://gitcode.com/cann/opbase.git" \
-        c8d83f3e57a63a7375e89a2d6937452c0ae2e522 \
+        c8cfc45e350d4e07cd8cab8448d3b40f9727ea4c \
         /opt/fla-ci/third_party/opbase; \
       clone_at "https://gitcode.com/cann/catlass.git" \
-        41bf90da655bba3c66d0acd7e00abe33960ecfd6 \
+        3a6b66970ea1469fb566eb5f50afa9a469606e92 \
         /opt/fla-ci/third_party/catlass; \
     fi
 

@@ -18,9 +18,14 @@ namespace optiling {
 constexpr uint64_t CHUNK_KDA_FWD_PREPARE_CHUNK_ROWS = 64;
 constexpr uint64_t CHUNK_KDA_FWD_PREPARE_ARCH35_SLOT_BYTES = 0x1A400;
 constexpr uint64_t CHUNK_KDA_FWD_PREPARE_SLOTS_PER_WORKGROUP = 4;
+constexpr uint64_t CHUNK_KDA_FWD_PREPARE_ARCH92_SLOT_BYTES = 0x1A400;
+constexpr uint64_t CHUNK_KDA_FWD_PREPARE_ARCH92_SLOTS_PER_WORKGROUP = 3;
 constexpr uint64_t CHUNK_KDA_FWD_PREPARE_ARCH35_WORKGROUP_BYTES =
     CHUNK_KDA_FWD_PREPARE_ARCH35_SLOT_BYTES *
     CHUNK_KDA_FWD_PREPARE_SLOTS_PER_WORKGROUP;
+constexpr uint64_t CHUNK_KDA_FWD_PREPARE_ARCH92_WORKGROUP_BYTES =
+    CHUNK_KDA_FWD_PREPARE_ARCH92_SLOT_BYTES *
+    CHUNK_KDA_FWD_PREPARE_ARCH92_SLOTS_PER_WORKGROUP;
 constexpr uint64_t CHUNK_KDA_FWD_PREPARE_ARCH22_WORKGROUP_BYTES =
     KdaPrepare::Arch22::GroupBytes;
 
@@ -34,6 +39,7 @@ struct ChunkKdaFwdPrepareScheduleContext {
     uint64_t libApiWorkspaceBytes = 0;
     bool isVarLen = false;
     bool isArch22 = true;
+    bool isArch92 = false;
 };
 
 struct ChunkKdaFwdPrepareSchedule {
@@ -80,9 +86,17 @@ public:
             headsPerPartition = 2;
             partitionCount = context_.valueHeadNum / 2 + context_.valueHeadNum % 2;
         } else if (chunkWorkItems < context_.aicCoreNum && context_.qkHeadNum > 1) {
-            // Preserve A5's complete QK-group partition policy.
-            headsPerPartition = context_.valueHeadNum / context_.qkHeadNum;
-            partitionCount = context_.qkHeadNum;
+            if (context_.isArch92) {
+                const uint64_t needPartitionCount =
+                    (context_.aicCoreNum + chunkWorkItems - 1) / chunkWorkItems;
+                partitionCount =
+                    Arch92PartitionCount(context_.qkHeadNum, needPartitionCount);
+                headsPerPartition = context_.valueHeadNum / partitionCount;
+            } else {
+                // Preserve A5's complete QK-group partition policy.
+                headsPerPartition = context_.valueHeadNum / context_.qkHeadNum;
+                partitionCount = context_.qkHeadNum;
+            }
         }
 
         uint64_t totalWorkItems = 0;
@@ -95,7 +109,9 @@ public:
         const uint64_t usedCoreNum = std::min(context_.aicCoreNum, totalWorkItems);
         const uint64_t workgroupBytes = context_.isArch22
             ? CHUNK_KDA_FWD_PREPARE_ARCH22_WORKGROUP_BYTES
-            : CHUNK_KDA_FWD_PREPARE_ARCH35_WORKGROUP_BYTES;
+            : (context_.isArch92
+                   ? CHUNK_KDA_FWD_PREPARE_ARCH92_WORKGROUP_BYTES
+                   : CHUNK_KDA_FWD_PREPARE_ARCH35_WORKGROUP_BYTES);
         uint64_t userWorkspaceBytes = 0;
         if (!CheckedMultiply(usedCoreNum, workgroupBytes,
                              userWorkspaceBytes) ||
@@ -115,6 +131,18 @@ public:
     }
 
 private:
+    // Smallest qkHeadNum factor covering need, so every partition spans whole
+    // QK groups with no head holes.
+    static uint64_t Arch92PartitionCount(uint64_t qkHeadNum, uint64_t need)
+    {
+        for (uint64_t count = need < 2 ? 2 : need; count <= qkHeadNum; ++count) {
+            if (qkHeadNum % count == 0) {
+                return count;
+            }
+        }
+        return qkHeadNum;
+    }
+
     static bool CheckedMultiply(uint64_t lhs, uint64_t rhs, uint64_t &result)
     {
         if (lhs != 0 && rhs > std::numeric_limits<uint64_t>::max() / lhs) {

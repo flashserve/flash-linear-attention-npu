@@ -75,6 +75,9 @@ class WorkflowResultPresentationTest(unittest.TestCase):
         missing_required_metric=False,
         duplicate_required_metric=False,
         altered_metric_threshold=False,
+        documentation_only=False,
+        invalid_documentation_report=None,
+        mode="quick",
         ops="",
         expected_run_attempt="1",
         platform_attempts=None,
@@ -342,6 +345,29 @@ class WorkflowResultPresentationTest(unittest.TestCase):
                         for stage in STAGE_KEYS
                     },
                 }
+                if documentation_only:
+                    report.update(status="skipped", classification="docs-only", cases=[])
+                    report["summary"] = dict.fromkeys(report["summary"], 0)
+                    diagnostic["accuracy"].update(total=0, passed=0)
+                    if platform == "a5":
+                        if invalid_documentation_report == "missing_marker":
+                            report.pop("classification")
+                        elif invalid_documentation_report == "wrong_status":
+                            report["status"] = "success"
+                        elif invalid_documentation_report == "nonempty_cases":
+                            report["cases"] = [{"name": "unexpected"}]
+                        elif invalid_documentation_report == "invalid_cases":
+                            report["cases"] = None
+                        elif invalid_documentation_report == "nonzero_counts":
+                            report["summary"]["total"] = 1
+                        elif invalid_documentation_report == "missing_identity":
+                            report["metadata"] = {}
+                        elif invalid_documentation_report == "wrong_identity":
+                            report["metadata"] = {**metadata, "head_sha": "b" * 40}
+                        elif invalid_documentation_report == "incomplete":
+                            report["complete"] = False
+                        elif invalid_documentation_report == "wrong_schema":
+                            report["schema"] = "unsupported"
                 if stage_failure and platform == "a5":
                     failed_index = STAGE_KEYS.index(stage_failure)
                     stage_report["status"] = "failure"
@@ -631,7 +657,7 @@ globalThis.core = {
                     "COMMENT_FILE": str(comment_file),
                     "RECORD_FILE": str(record_file),
                     "NPU_PUBLISH_SCRIPT_PATH": str(publish_script_path or PUBLISH_SCRIPT_PATH),
-                    "NPU_CI_MODE": "quick",
+                    "NPU_CI_MODE": mode,
                     "NPU_OPS": ops,
                     "NPU_PR_NUMBER": "527",
                     "NPU_COMMENT_ID": "123",
@@ -842,8 +868,8 @@ globalThis.core = {
             {item["platform"] for item in job["strategy"]["matrix"]["include"]},
             {"a2", "a5"},
         )
-        self.assertEqual(env["CI_JOBS"], "16")
-        self.assertEqual(env["CI_CPACK_JOBS"], "16")
+        self.assertEqual(env["CI_JOBS"], "48")
+        self.assertEqual(env["CI_CPACK_JOBS"], "48")
         self.assertEqual(env["CI_TMPDIR"], "/tmp/fla-npu-ci")
         identity = "${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}"
         self.assertEqual(
@@ -1036,7 +1062,7 @@ PY
 export -f cat cmake
 exec bash "$CI_TEST_PREPARE_SCRIPT" -s "$CI_TEST_SOURCE" -b "$CI_TEST_BUILD"
 """
-        for parallelism, expected in ((None, 8), ("", 8), ("16", 16)):
+        for parallelism, expected in ((None, 8), ("", 8), ("48", 48)):
             with self.subTest(parallelism=parallelism), tempfile.TemporaryDirectory() as temp_dir:
                 root = Path(temp_dir)
                 make_log = root / "make-flags"
@@ -1082,6 +1108,7 @@ exec bash "$CI_TEST_PREPARE_SCRIPT" -s "$CI_TEST_SOURCE" -b "$CI_TEST_BUILD"
                 (root / "ci/tests").mkdir(parents=True)
                 for source in (
                     RUN_CHECKS_PATH,
+                    REPO_ROOT / "ci/installed_opp.sh",
                     REPO_ROOT / "ci/classify_changes.py",
                     REPO_ROOT / "ci/manage_npu_ci_stage_report.py",
                 ):
@@ -1098,7 +1125,8 @@ exec bash "$CI_TEST_PREPARE_SCRIPT" -s "$CI_TEST_SOURCE" -b "$CI_TEST_BUILD"
                     env["FLA_NPU_BUILD_ARGS"] = inherited_build_args
                 env.update({"CI_TEST_REAL_PYTHON3": sys.executable, "CI_TEST_BUILD_ENV_LOG": str(build_log)})
                 completed = subprocess.run(
-                    ["bash", "-c", "source() { :; }; export -f source; exec bash ci/tests/parallelism.sh"],
+                    ["bash", "-c", 'source() { case "$1" in */ci/installed_opp.sh) builtin source "$@" ;; esac; }; '
+                     'export -f source; exec bash ci/tests/parallelism.sh'],
                     cwd=root, env=env, text=True, encoding="utf-8", capture_output=True, check=False,
                 )
                 self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
@@ -1106,8 +1134,8 @@ exec bash "$CI_TEST_PREPARE_SCRIPT" -s "$CI_TEST_SOURCE" -b "$CI_TEST_BUILD"
                 self.assertTrue(any(item["args"] == ["scripts/build_wheel.py"] for item in builds))
                 for build in builds:
                     self.assertEqual(build["env"], {
-                        "MAX_JOBS": "16", "CMAKE_BUILD_PARALLEL_LEVEL": "16", "MAKEFLAGS": "-j16",
-                        "FLA_NPU_BUILD_ARGS": (inherited_build_args + " -j16").strip(),
+                        "MAX_JOBS": "48", "CMAKE_BUILD_PARALLEL_LEVEL": "48", "MAKEFLAGS": "-j48",
+                        "FLA_NPU_BUILD_ARGS": (inherited_build_args + " -j48").strip(),
                     })
                 # pip wheel rebuilds the OPP through the root setup.py. Run
                 # that actual command builder with the exported child-process
@@ -1131,9 +1159,9 @@ exec bash "$CI_TEST_PREPARE_SCRIPT" -s "$CI_TEST_SOURCE" -b "$CI_TEST_BUILD"
                 self.assertEqual(command[:2], ["bash", "build.sh"])
                 self.assertIn(f"--soc={soc}", command)
                 self.assertIn("--pkg", command)
-                self.assertEqual(command[-1], "-j16")
+                self.assertEqual(command[-1], "-j48")
                 if inherited_build_args:
-                    self.assertEqual(command[-3:], ["-O3", "-j64", "-j16"])
+                    self.assertEqual(command[-3:], ["-O3", "-j64", "-j48"])
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Linux shell is required")
     def test_temp_cleanup_preserves_persistent_cache_and_npu_locks(self):
@@ -1373,7 +1401,7 @@ exec bash "$CI_TEST_PREPARE_SCRIPT" -s "$CI_TEST_SOURCE" -b "$CI_TEST_BUILD"
         self.assertIn("prerequisite stage ${failed_stage} failed", script)
         self.assertIn("CI_STAGE=%q", script)
         self.assertIn("CI_OPS=%q", script)
-        self.assertIn("CI_IMAGE=%q CI_DOCKERFILE=%q CI_REQUIRE_PRELOADED_IMAGE=%q", script)
+        self.assertIn("CI_IMAGE=%q CI_DOCKERFILE=%q CI_REQUIRE_PRELOADED_IMAGE=false", script)
         self.assertIn('image="fla-npu-ci:9.1.0-950"', script)
         self.assertIn('dockerfile="ci/Dockerfile.ascend950"', script)
         self.assertIn("CI_TMPDIR=%q", script)
@@ -1467,7 +1495,7 @@ exec bash "$CI_TEST_PREPARE_SCRIPT" -s "$CI_TEST_SOURCE" -b "$CI_TEST_BUILD"
                 self.assertTrue(all(item["payload"]["state"] == "pending" for item in pending))
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required")
-    def test_prepare_reuses_only_complete_same_run_success(self):
+    def test_completed_smoke_must_validate_the_current_runtime_before_reuse(self):
         target_url = "https://github.com/example/repo/actions/runs/88"
         statuses = [
             {
@@ -1489,8 +1517,8 @@ exec bash "$CI_TEST_PREPARE_SCRIPT" -s "$CI_TEST_SOURCE" -b "$CI_TEST_BUILD"
             for item in records
             if item["kind"] == "output"
         }
-        self.assertEqual(outputs["should_run"], "false")
-        self.assertFalse(any(item["kind"] == "status" for item in records))
+        self.assertEqual(outputs["should_run"], "true")
+        self.assertEqual(sum(item["kind"] == "status" for item in records), len(STATUS_CONTEXTS))
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required")
     def test_prepare_reuse_requires_current_base_and_workflow_run_identity(self):
@@ -1862,8 +1890,10 @@ globalThis.core = { setFailed: (message) => records.push({ kind: 'failed', paylo
         names = [step.get("name", "") for step in self.matrix_steps]
         cleanup = next(index for index, name in enumerate(names) if name.startswith("清理 "))
         record = next(index for index, name in enumerate(names) if name.startswith("记录 "))
-        upload = next(index for index, name in enumerate(names) if name.startswith("上传 "))
+        step_ids = [step.get("id") for step in self.matrix_steps]
+        upload = step_ids.index("upload_results_1")
         self.assertIn("always()", self.matrix_steps[cleanup]["if"])
+        self.assertLess(step_ids.index("upload_atk_4"), cleanup)
         self.assertLess(cleanup, record)
         self.assertLess(record, upload)
 
@@ -1915,6 +1945,58 @@ globalThis.core = { setFailed: (message) => records.push({ kind: 'failed', paylo
         self.assertIn("分项结果", comment)
         self.assertNotIn("case1_current_default", comment)
         self.assertLess(len(comment), 48000)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required")
+    def test_finalize_script_accepts_documentation_only_reports(self):
+        completed, comment, records = self._run_finalize_script(
+            documentation_only=True,
+            expected_run_attempt="2",
+            platform_attempts={"a2": "1", "a5": "1"},
+            nested_artifacts=True,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self._assert_statuses(records, ["success"] * 6)
+        self.assertFalse(any(item["kind"] == "failed" for item in records))
+        self.assertIn("仅文档变更", comment)
+        self.assertIn("跳过编译和测试", comment)
+        self.assertNotIn("两平台均必跑", comment)
+        self.assertNotIn("精度通过：0/0", comment)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required")
+    def test_finalize_script_rejects_invalid_documentation_skip(self):
+        for invalid in (
+            "missing_marker", "wrong_status", "nonempty_cases", "invalid_cases", "nonzero_counts",
+            "missing_identity", "wrong_identity", "incomplete", "wrong_schema",
+        ):
+            with self.subTest(invalid=invalid):
+                completed, _, records = self._run_finalize_script(
+                    documentation_only=True, invalid_documentation_report=invalid,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self._assert_statuses(
+                    records, ["success"] * 4 + ["failure", "failure"],
+                )
+                self.assertTrue(any(item["kind"] == "failed" for item in records))
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required")
+    def test_normal_quick_and_full_runs_still_require_accuracy(self):
+        scenarios = (
+            ({}, ["success"] * 6),
+            ({"missing_required_case": True}, ["success"] * 4 + ["failure"] * 2),
+            ({"accuracy_failure": True}, ["success"] * 4 + ["failure"] * 2),
+            ({"incomplete": True}, ["success"] * 4 + ["failure"] * 2),
+            ({"missing_required_metric": True}, ["success"] * 4 + ["failure"] * 2),
+        )
+        for mode in ("quick", "full"):
+            for options, expected in scenarios:
+                with self.subTest(mode=mode, options=options):
+                    completed, comment, records = self._run_finalize_script(mode=mode, **options)
+                    self.assertEqual(completed.returncode, 0, completed.stderr)
+                    self._assert_statuses(records, expected)
+                    self.assertIn("Example ST：两平台均必跑", comment)
+                    self.assertNotIn("免测通过", comment)
+                    if options:
+                        self.assertTrue(any(item["kind"] == "failed" for item in records))
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required")
     def test_publisher_rejects_changed_head_or_pr_lifecycle(self):
@@ -1989,6 +2071,7 @@ globalThis.core = { setFailed: (message) => records.push({ kind: 'failed', paylo
         self.assertEqual(statuses[0]["state"], "failure")
         self.assertIn("CI_STAGE='opp-package'", comment)
         self.assertIn("CI_OPS='chunk_fwd_o'", comment)
+        self.assertIn("CI_REQUIRE_PRELOADED_IMAGE='false'", comment)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required")
     def test_finalize_script_marks_failed_stage_and_all_downstream_checks_failed(self):

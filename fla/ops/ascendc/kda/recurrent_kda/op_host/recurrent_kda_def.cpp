@@ -18,49 +18,70 @@ class RecurrentKda : public OpDef {
 public:
     explicit RecurrentKda(const char *name) : OpDef(name)
     {
-        const std::initializer_list<ge::DataType> qkvTypes = {ge::DT_BF16};
+        const std::initializer_list<ge::DataType> dataTypes = {
+            ge::DT_BF16, ge::DT_BF16, ge::DT_BF16, ge::DT_BF16, ge::DT_BF16, ge::DT_BF16,
+            ge::DT_BF16, ge::DT_BF16, ge::DT_BF16, ge::DT_BF16, ge::DT_BF16, ge::DT_BF16,
+            ge::DT_BF16, ge::DT_BF16, ge::DT_BF16, ge::DT_BF16, ge::DT_BF16, ge::DT_BF16,
+        };
         const std::initializer_list<ge::DataType> floatTypes = {ge::DT_FLOAT};
-        const std::initializer_list<ge::DataType> stateTypes = {ge::DT_BF16, ge::DT_FLOAT};
+        const std::initializer_list<ge::DataType> indexTypes = {ge::DT_INT32, ge::DT_INT64};
         const std::initializer_list<ge::Format> formats = {ge::FORMAT_ND};
 
-        this->Input("query").ParamType(REQUIRED).DataTypeList(qkvTypes).FormatList(formats)
+        const std::initializer_list<ge::DataType> gateTypes = {
+            ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_BF16, ge::DT_BF16, ge::DT_BF16,
+            ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_FLOAT16,
+            ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_BF16, ge::DT_BF16, ge::DT_BF16,
+            ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_FLOAT16,
+        };
+        const std::initializer_list<ge::DataType> betaTypes = {
+            ge::DT_FLOAT, ge::DT_BF16, ge::DT_FLOAT16, ge::DT_FLOAT, ge::DT_BF16, ge::DT_FLOAT16,
+            ge::DT_FLOAT, ge::DT_BF16, ge::DT_FLOAT16,
+            ge::DT_FLOAT, ge::DT_BF16, ge::DT_FLOAT16, ge::DT_FLOAT, ge::DT_BF16, ge::DT_FLOAT16,
+            ge::DT_FLOAT, ge::DT_BF16, ge::DT_FLOAT16,
+        };
+        const std::initializer_list<ge::DataType> stateTypes = {
+            ge::DT_BF16, ge::DT_BF16, ge::DT_BF16, ge::DT_BF16, ge::DT_BF16, ge::DT_BF16,
+            ge::DT_BF16, ge::DT_BF16, ge::DT_BF16,
+            ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT,
+            ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT,
+        };
+
+        this->Input("query").ParamType(REQUIRED).DataType(dataTypes).FormatList(formats)
             .IgnoreContiguous();
-        this->Input("key").ParamType(REQUIRED).DataTypeList(qkvTypes).FormatList(formats)
+        this->Input("key").ParamType(REQUIRED).DataType(dataTypes).FormatList(formats)
             .IgnoreContiguous();
-        this->Input("value").ParamType(REQUIRED).DataTypeList(qkvTypes).FormatList(formats)
+        this->Input("value").ParamType(REQUIRED).DataType(dataTypes).FormatList(formats)
             .IgnoreContiguous();
-        this->Input("gate").ParamType(REQUIRED)
-            .DataTypeList({ge::DT_FLOAT, ge::DT_BF16, ge::DT_FLOAT16}).FormatList({ge::FORMAT_ND});
-        this->Input("beta").ParamType(REQUIRED)
-            .DataTypeList({ge::DT_FLOAT, ge::DT_BF16, ge::DT_FLOAT16}).FormatList({ge::FORMAT_ND});
+        this->Input("gate").ParamType(REQUIRED).DataType(gateTypes).FormatList(formats);
+        this->Input("beta").ParamType(REQUIRED).DataType(betaTypes).FormatList(formats);
         this->Input("initial_state")
             .ParamType(REQUIRED)
-            .DataTypeList(stateTypes)
+            .DataType(stateTypes)
             .FormatList(formats)
             .IgnoreContiguous();
         this->Input("cu_seqlens")
             .ParamType(OPTIONAL)
-            .DataTypeList({ge::DT_INT32, ge::DT_INT64})
-            .FormatList({ge::FORMAT_ND});
+            .DataTypeList(indexTypes)
+            .FormatList(formats);
         this->Input("ssm_state_indices")
             .ParamType(OPTIONAL)
-            .DataTypeList({ge::DT_INT32, ge::DT_INT64})
-            .FormatList({ge::FORMAT_ND});
+            .DataTypeList(indexTypes)
+            .FormatList(formats);
         this->Input("A_log").ParamType(OPTIONAL).DataTypeList(floatTypes).FormatList(formats);
         this->Input("dt_bias").ParamType(OPTIONAL).DataTypeList(floatTypes).FormatList(formats);
         this->Input("num_accepted_tokens")
             .ParamType(OPTIONAL)
-            .DataTypeList({ge::DT_INT32, ge::DT_INT64})
-            .FormatList({ge::FORMAT_ND});
-        this->Output("attn_out").ParamType(REQUIRED).DataTypeList(qkvTypes).FormatList(formats);
+            .DataTypeList(indexTypes)
+            .FormatList(formats);
+        this->Output("attn_out").ParamType(REQUIRED).DataType(dataTypes).FormatList(formats);
         this->Output("initial_state")
             .ParamType(REQUIRED)
-            .DataTypeList(stateTypes)
+            .DataType(stateTypes)
             .FormatList(formats)
             .IgnoreContiguous();
         this->Output("final_state")
             .ParamType(REQUIRED)
-            .DataTypeList(stateTypes)
+            .DataType(stateTypes)
             .FormatList(formats)
             .IgnoreContiguous();
 
@@ -90,6 +111,7 @@ public:
         this->AICore().AddConfig("ascend910b", aicConfig);
         this->AICore().AddConfig("ascend910_93", aicConfig);
         this->AICore().AddConfig("ascend950", aicConfig);
+        this->AICore().AddConfig("ascend960dt", aicConfig);
     }
 };
 

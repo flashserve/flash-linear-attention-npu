@@ -36,23 +36,46 @@ FORBIDDEN_ARTIFACT_PARTS = {
 HOST_SOURCE_SUFFIXES = {".cc", ".cpp", ".h", ".hpp"}
 ARCHITECTURE_SOURCE_SUFFIXES = HOST_SOURCE_SUFFIXES | {".c", ".cce", ".cmake", ".inc"}
 
+# High-risk architecture files are checked in full even when they are not changed.
+STRICT_ARCHITECTURE_FILES = (
+    "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_policy.h",
+)
+
 ARCHITECTURE_PATTERNS = (
     (
         "host",
         "ARCH-HOST-SOC",
-        re.compile(
-            r"(?:GetSocVersion\s*\(\s*\)\s*==\s*(?:\w+::)?SocVersion::ASCEND950"
-            r"|(?:\w+::)?SocVersion::ASCEND950\s*==\s*[\w.>()-]*GetSocVersion\s*\()"
-        ),
-        "host architecture check compares GetSocVersion() with SocVersion::ASCEND950",
+        re.compile(r"\bGetSocVersion\s*\(|\bSocVersion::ASCEND950\b"),
+        "host architecture check uses SoC version instead of NpuArch",
         "use GetCurNpuArch() == NpuArch::DAV_3510 for the A5 host branch",
+    ),
+    (
+        "host",
+        "ARCH-HOST-SOC-NAME",
+        re.compile(r"\baclrtGetSocName\s*\("),
+        "host architecture check parses the SoC product name",
+        "use GetCurrentPlatformInfo().GetCurNpuArch() and compare NpuArch values",
+    ),
+    (
+        "host",
+        "ARCH-HOST-KERNEL-MACRO",
+        re.compile(r"\b__NPU_ARCH__\b"),
+        "host source uses the kernel-only __NPU_ARCH__ compile macro",
+        "use GetCurNpuArch() from the platform API in host code",
     ),
     (
         "kernel",
         "ARCH-KERNEL-CCE",
-        re.compile(r"\b(?:__)?CCE_AICORE(?:__)?\s*==\s*310\b"),
-        "kernel architecture check uses CCE_AICORE instead of __NPU_ARCH__",
+        re.compile(r"\b__CCE_AICORE__\b"),
+        "kernel architecture check uses __CCE_AICORE__ instead of __NPU_ARCH__",
         "use #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510) for the A5 kernel branch",
+    ),
+    (
+        "kernel",
+        "ARCH-KERNEL-DAV-MACRO",
+        re.compile(r"\b__DAV_C310__\b"),
+        "kernel architecture check uses the __DAV_C310__ alias",
+        "use defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)",
     ),
     (
         "kernel",
@@ -190,24 +213,37 @@ def added_lines_by_file(root: Path, base: str) -> dict[str, list[tuple[int, str]
 def architecture_lines(
     root: Path, selected_paths: list[Path], diff_base: str | None
 ) -> list[tuple[str, int, str]]:
+    lines = []
     if diff_base:
-        return [
+        lines = [
             (path, line, text)
             for path, lines in added_lines_by_file(root, diff_base).items()
             for line, text in lines
         ]
-    source_paths = [
-        path
-        for selected_path in selected_paths
-        for path in files_under(selected_path)
-    ]
-    return [
-        (relative(path, root), line, text)
-        for path in source_paths
-        for line, text in enumerate(
-            path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1
-        )
-    ]
+    else:
+        source_paths = [
+            path
+            for selected_path in selected_paths
+            for path in files_under(selected_path)
+        ]
+        lines = [
+            (relative(path, root), line, text)
+            for path in source_paths
+            for line, text in enumerate(
+                path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1
+            )
+        ]
+
+    for relative_path in STRICT_ARCHITECTURE_FILES:
+        path = root / relative_path
+        if path.is_file():
+            lines.extend(
+                (relative_path, line, text)
+                for line, text in enumerate(
+                    path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1
+                )
+            )
+    return sorted(set(lines))
 
 
 def is_architecture_source(path: str) -> bool:
@@ -224,10 +260,11 @@ def check_architecture(
         stripped = text.lstrip()
         if stripped.startswith(("//", "/*", "*", "# ")):
             continue
+        normalized_path = f"/{path}"
         surface = (
-            "host"
-            if "/op_host/" in f"/{path}"
-            else "kernel" if "/op_kernel/" in f"/{path}" else "neither"
+            "kernel"
+            if "/op_kernel/" in normalized_path
+            else "host" if "/op_host/" in normalized_path else "neither"
         )
         for expected_surface, rule, pattern, message, suggestion in ARCHITECTURE_PATTERNS:
             if expected_surface not in (surface, "either") or not pattern.search(text):
@@ -368,6 +405,12 @@ def check_dfx(root: Path, operator_roots: list[Path]) -> list[Finding]:
     findings = []
     patterns = [
         (
+            "DFX-WITHOUT-REPORT",
+            re.compile(r"\b[A-Z][A-Z0-9_]*WITHOUT_REPORT\s*\("),
+            "failure path uses a WITHOUT_REPORT logging macro and drops structured context",
+            "use a typed OP_LOGE_FOR_* report; for launcher or InferShape failures use OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON",
+        ),
+        (
             "DFX-MESSAGE",
             re.compile(r"\b(CHECK_RET|CHECK_COND)\s*\("),
             "legacy guard may return only a status code without parameter context",
@@ -399,6 +442,42 @@ def check_dfx(root: Path, operator_roots: list[Path]) -> list[Finding]:
                             line_number(text, match.start()),
                             message,
                             suggestion,
+                        )
+                    )
+    return findings
+
+
+def check_failure_reports(root: Path, operator_roots: list[Path]) -> list[Finding]:
+    """Require structured reports after launcher and InferShape calls."""
+    findings = []
+    required = (
+        ("ADD_TO_LAUNCHER_LIST_AICORE", "DFX-LAUNCHER-REPORT"),
+        ("INFER_SHAPE", "DFX-INFER-SHAPE-REPORT"),
+    )
+    typed = "OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON"
+    for operator_root in operator_roots:
+        for path in files_under(operator_root):
+            if path.suffix not in HOST_SOURCE_SUFFIXES or not is_host_surface(path):
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if "TORCH_MODE" in text or "/tests/" in f"/{path.as_posix()}/":
+                continue
+            for macro, rule in required:
+                starts = [match.start() for match in re.finditer(rf"\b{macro}\s*\(", text)]
+                for start in starts:
+                    next_start = text.find(macro, start + len(macro))
+                    window = text[start:next_start if next_start >= 0 else len(text)]
+                    if typed in window:
+                        continue
+                    findings.append(
+                        Finding(
+                            "dfx",
+                            rule,
+                            "error",
+                            relative(path, root),
+                            line_number(text, start),
+                            f"{macro} failure path has no {typed} structured report",
+                            f"report the {macro} stage, actual status, expected ACLNN_SUCCESS, and failure reason with {typed}",
                         )
                     )
     return findings
@@ -557,6 +636,7 @@ def main() -> int:
     if args.diff_base:
         findings.extend(check_environment_contracts(root, args.diff_base))
     findings.extend(check_dfx(root, operator_roots))
+    findings.extend(check_failure_reports(root, operator_roots))
     architecture_paths = selected_paths or operator_roots
     findings.extend(check_architecture(root, architecture_paths, args.diff_base))
     findings.extend(check_docs(root, markdown_paths, operator_roots))

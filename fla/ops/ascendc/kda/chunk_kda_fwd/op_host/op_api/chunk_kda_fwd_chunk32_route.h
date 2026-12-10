@@ -1,3 +1,4 @@
+#include "op_common/log/log.h"
 #pragma once
 
 // aclnnChunkKdaFwdV2 chunk_size=32 分支的路由实现（issue #829），由独立 L0 算子
@@ -8,7 +9,7 @@
 // (尾块核内钳制);HV % H == 0;dense batch 使用单启动任务循环;
 // 原始 g + a_log(fp32 [H]) + dt_bias(fp32 [H*K]);beta 核内 sigmoid、q/k 核内 L2 归一;
 // 产出 attn_out + 可选 final_state;可选 initial_state(fp32 [1,H,128,128],state_v_first=false);
-// varlen 支持 TND/NTD;不支持中间态导出。
+// varlen 支持 TND/NTD 及 B=1 的 BNSD( squeeze 为 NTD);不支持中间态导出。
 aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor *executor,
                                         const KdaShapeInfo &info);
 
@@ -274,7 +275,7 @@ aclnnStatus CheckChunkKdaFwd32Params(const ChunkKdaFwdParams &params, KdaFwdLayo
     const char *names[] = {"q", "k", "v", "g", "beta", "attnOut"};
     for (size_t i = 0; i < 6; ++i) {
         if (required[i] == nullptr) {
-            OP_LOGE_WITH_INVALID_INPUT("aclnnChunkKdaFwd", names[i]);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("aclnnChunkKdaFwd", names[i], "input argument must not be nullptr");
             return ACLNN_ERR_PARAM_NULLPTR;
         }
     }
@@ -365,9 +366,29 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
     // 参数校验状态原样返回(PARAM_NULLPTR/PARAM_INVALID);ContiguousInputs 属于
     // 执行阶段,内部失败不映射为参数错误。
     aclnnStatus checkRet = CheckChunkKdaFwd32Params(params, layout, info);
-    CHECK_RET(checkRet == ACLNN_SUCCESS, checkRet);
+    if (!(checkRet == ACLNN_SUCCESS)) {
+        return checkRet;
+    }
     aclnnStatus contRet = ContiguousInputs(params, executor);
-    CHECK_RET(contRet == ACLNN_SUCCESS, contRet);
+    if (!(contRet == ACLNN_SUCCESS)) {
+        return contRet;
+    }
+
+    // rank3 dense 只有一个序列，直接复用 varlen 的原生跨步读写，避免输入/输出大转置。
+    if (info.isRank3) {
+        const int64_t cuVals[] = {0, info.seqlen};
+        aclIntArray *cuArr = aclCreateIntArray(cuVals, 2);
+        if (!(cuArr != nullptr)) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "cuSeqlens",
+                "tensor creation failed");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+        params.cuSeqlensOptional = cuArr;
+        const aclnnStatus ret = RunChunkKdaFwd32FusedVarlen(params, executor, info);
+        aclDestroyIntArray(cuArr);
+        return ret;
+    }
 
     // dense BSND:等长 batch 可表示为整齐 varlen,合成
     // cu=[0,T,2T,...],[B,S,H,*] 连续视图零成本压成 packed [B*S,H,*],走 varlen
@@ -379,7 +400,12 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
             cuVals[b] = b * info.seqlen;
         }
         aclIntArray *cuArr = aclCreateIntArray(cuVals.data(), cuVals.size());
-        CHECK_RET(cuArr != nullptr, ACLNN_ERR_INNER_NULLPTR);
+        if (!(cuArr != nullptr)) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "cuSeqlens",
+                "tensor creation failed");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
         ChunkKdaFwdParams ps = params;
         const int64_t totalTok = info.batch * info.seqlen;
         ps.q = l0op::Reshape(params.q, MakeShape({totalTok, info.hNum, info.kDim}), executor);
@@ -433,9 +459,12 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
             OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", "layout/rank", params.layout, "a supported chunkSize=32 layout/rank combination");
             return ACLNN_ERR_PARAM_INVALID;
         }
-        CHECK_RET(qNtd != nullptr && kNtd != nullptr && vNtd != nullptr && gNtd != nullptr &&
-                      betaNtd != nullptr,
-                  ACLNN_ERR_INNER_NULLPTR);
+        if (!(qNtd != nullptr && kNtd != nullptr && vNtd != nullptr && gNtd != nullptr && betaNtd != nullptr)) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "Reshape",
+                "L0 interface execution failed");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
         if (!info.isRank3) {
             // [B,H,T,*] → [B*H,T,*](batch 拍平进头维;转置后物理布局 batch-outer 头连续,
             // flatten 合法;kernel 任务号 fh = batch*HV + head 与此布局一一对应)
@@ -444,9 +473,12 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
             vNtd = l0op::Reshape(vNtd, MakeShape({info.batch * info.hvNum, info.seqlen, info.vDim}), executor);
             gNtd = l0op::Reshape(gNtd, MakeShape({info.batch * info.hvNum, info.seqlen, info.kDim}), executor);
             betaNtd = l0op::Reshape(betaNtd, MakeShape({info.batch * info.hvNum, info.seqlen}), executor);
-            CHECK_RET(qNtd != nullptr && kNtd != nullptr && vNtd != nullptr && gNtd != nullptr &&
-                          betaNtd != nullptr,
-                      ACLNN_ERR_INNER_NULLPTR);
+            if (!(qNtd != nullptr && kNtd != nullptr && vNtd != nullptr && gNtd != nullptr && betaNtd != nullptr)) {
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    OP_NAME, "Reshape",
+                    "L0 interface execution failed");
+                return ACLNN_ERR_INNER_NULLPTR;
+            }
         }
     }
 
@@ -458,18 +490,24 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
     const DataType gateDt = gateFp32 ? DataType::DT_FLOAT : DataType::DT_BF16;
     if (gNtd->GetDataType() != gateDt) {
         gNtd = l0op::Cast(gNtd, gateDt, executor);
-        CHECK_RET(gNtd != nullptr, ACLNN_ERR_INNER_NULLPTR);
+        if (!(gNtd != nullptr)) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "Cast",
+                "L0 interface execution failed");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
     }
     if (betaNtd->GetDataType() != gateDt) {
         betaNtd = l0op::Cast(betaNtd, gateDt, executor);
-        CHECK_RET(betaNtd != nullptr, ACLNN_ERR_INNER_NULLPTR);
+        if (!(betaNtd != nullptr)) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "Cast",
+                "L0 interface execution failed");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
     }
 
-    // 输出:attnOut 恒定序列主序(TND/BSND,见 CheckOutputShapes),kernel 产出
-    // [H,T,V] 头连续,统一写临时张量再转置回写。
-    const aclTensor *oTmp = AllocTensor(executor, MakeShape({info.batch * info.hvNum, info.seqlen, info.vDim}),
-                                        params.q->GetDataType());
-    CHECK_RET(oTmp != nullptr, ACLNN_ERR_INNER_NULLPTR);
+    // BNSD 输入保持 head-major，kernel 直接跨步写 V2 要求的 BSND attnOut。
 
     // initial_state:[N_seq,H,K,V] 拍平成 [N_seq*H,K,V](kernel 按 (seq*H+head) 寻址);
     // final_state 先写 [N_seq*H,K,V] 临时张量,结束后 ViewCopy 回 [N_seq,H,K,V] 输出槽。
@@ -478,45 +516,63 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
     if (params.initialStateOptional != nullptr) {
         initialStateHead = l0op::Reshape(params.initialStateOptional,
                                          MakeShape({stateHeads, info.kDim, info.vDim}), executor);
-        CHECK_RET(initialStateHead != nullptr, ACLNN_ERR_INNER_NULLPTR);
+        if (!(initialStateHead != nullptr)) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "Reshape",
+                "L0 interface execution failed");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
     }
     const aclTensor *finalStateTmp = nullptr;
     if (params.finalStateOut != nullptr) {
         finalStateTmp = AllocTensor(executor, MakeShape({stateHeads, info.kDim, info.vDim}),
                                     DataType::DT_FLOAT);
-        CHECK_RET(finalStateTmp != nullptr, ACLNN_ERR_INNER_NULLPTR);
+        if (!(finalStateTmp != nullptr)) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "finalStateOut",
+                "tensor allocation failed");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
     } else {
         // optional 输出缺省时本框架不生成 placeholder,kernel 参数
         // 序列少一个指针,tiling 指针错位 → AICore 异常(507015)。始终给一个真实张量:
         // [1,1,1] 在 tiling 侧按"未请求"处理(ShapeSize==1),kernel 不会写它。
         finalStateTmp = AllocTensor(executor, MakeShape({1, 1, 1}), DataType::DT_FLOAT);
-        CHECK_RET(finalStateTmp != nullptr, ACLNN_ERR_INNER_NULLPTR);
+        if (!(finalStateTmp != nullptr)) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "finalStateOut",
+                "tensor allocation failed");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
     }
 
     const aclTensor *fused = l0op::KdaChunkForwardFused(
         qNtd, kNtd, vNtd, gNtd, betaNtd, params.aLogOptional, params.dtBiasOptional,
-        initialStateHead, params.scale, params.lowerBound, oTmp, finalStateTmp,
-        nullptr /* dense 无 cu_seqlens */, executor);
-    CHECK_RET(fused != nullptr, ACLNN_ERR_INNER_NULLPTR);
-
-    const aclTensor *oBack = nullptr;
-    if (info.isRank3) {  // TND/NTD:[H,T,V] → [T,H,V]
-        oBack = Transpose(oTmp, {1, 0, 2}, executor);
-    } else {             // BSND/BNSD:[B*HV,S,V] → [B,HV,S,V] → [B,S,HV,V]
-        const aclTensor *oRank4 =
-            l0op::Reshape(oTmp, MakeShape({info.batch, info.hvNum, info.seqlen, info.vDim}), executor);
-        CHECK_RET(oRank4 != nullptr, ACLNN_ERR_INNER_NULLPTR);
-        oBack = Transpose(oRank4, {0, 2, 1, 3}, executor);
+        initialStateHead, params.scale, params.lowerBound, params.attnOut, finalStateTmp,
+        nullptr /* dense 无 cu_seqlens */, executor, "BSND");
+    if (!(fused != nullptr)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "KdaChunkForwardFused",
+            "L0 interface execution failed");
+        return ACLNN_ERR_INNER_NULLPTR;
     }
-    CHECK_RET(oBack != nullptr, ACLNN_ERR_INNER_NULLPTR);
-    auto copied = l0op::ViewCopy(oBack, params.attnOut, executor);
-    CHECK_RET(copied != nullptr, ACLNN_ERR_INNER_NULLPTR);
+
     if (params.finalStateOut != nullptr) {
         const aclTensor *fsBack = l0op::Reshape(
             finalStateTmp, MakeShape({info.seqNum, info.hvNum, info.kDim, info.vDim}), executor);
-        CHECK_RET(fsBack != nullptr, ACLNN_ERR_INNER_NULLPTR);
+        if (!(fsBack != nullptr)) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "Reshape",
+                "L0 interface execution failed");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
         auto fsCopied = l0op::ViewCopy(fsBack, params.finalStateOut, executor);
-        CHECK_RET(fsCopied != nullptr, ACLNN_ERR_INNER_NULLPTR);
+        if (!(fsCopied != nullptr)) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "ViewCopy",
+                "L0 interface execution failed");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
     }
     return ACLNN_SUCCESS;
 }
@@ -529,9 +585,12 @@ aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor
                                         const KdaShapeInfo &info)
 {
     const int64_t nSeq = static_cast<int64_t>(params.cuSeqlensOptional->Size()) - 1;
+    const bool bnsdVarlen = std::strcmp(params.layout, "BNSD") == 0;
 
     aclnnStatus contRet = ContiguousInputs(params, executor);
-    CHECK_RET(contRet == ACLNN_SUCCESS, contRet);
+    if (!(contRet == ACLNN_SUCCESS)) {
+        return contRet;
+    }
 
     // token-major 视图:BSND [1,T,*] 去 B 维;TND 直通
     const aclTensor *qTok = params.q;
@@ -540,16 +599,33 @@ aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor
     const aclTensor *gTok = params.g;
     const aclTensor *betaTok = params.beta;
     const aclTensor *oTok = params.attnOut;
-    if (!info.isRank3) {   // BSND:[1,T,HV,*] → [T,HV,*](B==1 由外层契约卡住)
-        qTok = l0op::Reshape(params.q, MakeShape({info.seqlen, info.hNum, info.kDim}), executor);
-        kTok = l0op::Reshape(params.k, MakeShape({info.seqlen, info.hNum, info.kDim}), executor);
-        vTok = l0op::Reshape(params.v, MakeShape({info.seqlen, info.hvNum, info.vDim}), executor);
-        gTok = l0op::Reshape(params.g, MakeShape({info.seqlen, info.hvNum, info.kDim}), executor);
-        betaTok = l0op::Reshape(params.beta, MakeShape({info.seqlen, info.hvNum}), executor);
+    if (!info.isRank3) {
+        // BNSD [1,H,T,*] squeeze 为 NTD [H,T,*];BSND [1,T,H,*] squeeze 为
+        // token-major [T,H,*]。两者 attnOut 均保持公开 token-major [1,T,HV,V]。
+        const auto qkShape = bnsdVarlen
+            ? MakeShape({info.hNum, info.seqlen, info.kDim})
+            : MakeShape({info.seqlen, info.hNum, info.kDim});
+        const auto vShape = bnsdVarlen
+            ? MakeShape({info.hvNum, info.seqlen, info.vDim})
+            : MakeShape({info.seqlen, info.hvNum, info.vDim});
+        const auto gShape = bnsdVarlen
+            ? MakeShape({info.hvNum, info.seqlen, info.kDim})
+            : MakeShape({info.seqlen, info.hvNum, info.kDim});
+        const auto betaShape = bnsdVarlen
+            ? MakeShape({info.hvNum, info.seqlen})
+            : MakeShape({info.seqlen, info.hvNum});
+        qTok = l0op::Reshape(params.q, qkShape, executor);
+        kTok = l0op::Reshape(params.k, qkShape, executor);
+        vTok = l0op::Reshape(params.v, vShape, executor);
+        gTok = l0op::Reshape(params.g, gShape, executor);
+        betaTok = l0op::Reshape(params.beta, betaShape, executor);
         oTok = l0op::Reshape(params.attnOut, MakeShape({info.seqlen, info.hvNum, info.vDim}), executor);
-        CHECK_RET(qTok != nullptr && kTok != nullptr && vTok != nullptr && gTok != nullptr &&
-                      betaTok != nullptr && oTok != nullptr,
-                  ACLNN_ERR_INNER_NULLPTR);
+        if (!(qTok != nullptr && kTok != nullptr && vTok != nullptr && gTok != nullptr && betaTok != nullptr && oTok != nullptr)) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "Reshape",
+                "L0 interface execution failed");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
     }
     // g/beta dtype 规则同 dense 路径:任一 fp32 → 两者无损上转 fp32(组合 1),否则 bf16
     const bool gateFp32 = (gTok->GetDataType() == DataType::DT_FLOAT) ||
@@ -557,16 +633,31 @@ aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor
     const DataType gateDt = gateFp32 ? DataType::DT_FLOAT : DataType::DT_BF16;
     if (gTok->GetDataType() != gateDt) {
         gTok = l0op::Cast(gTok, gateDt, executor);
-        CHECK_RET(gTok != nullptr, ACLNN_ERR_INNER_NULLPTR);
+        if (!(gTok != nullptr)) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "Cast",
+                "L0 interface execution failed");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
     }
     if (betaTok->GetDataType() != gateDt) {
         betaTok = l0op::Cast(betaTok, gateDt, executor);
-        CHECK_RET(betaTok != nullptr, ACLNN_ERR_INNER_NULLPTR);
+        if (!(betaTok != nullptr)) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "Cast",
+                "L0 interface execution failed");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
     }
-    // beta 仅 token-major 需要转置为头连续 [HV,T]；NTD 输入已是该布局。
-    if (std::strcmp(params.layout, "NTD") != 0) {
+    // beta 仅 token-major 需要转置为头连续 [HV,T]；NTD 和 BNSD 输入已是该布局。
+    if (!bnsdVarlen && std::strcmp(params.layout, "NTD") != 0) {
         betaTok = Transpose(betaTok, {1, 0}, executor);
-        CHECK_RET(betaTok != nullptr, ACLNN_ERR_INNER_NULLPTR);
+        if (!(betaTok != nullptr)) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "Cast",
+                "L0 interface execution failed");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
     }
 
     // state:[nSeq,HV,K,V] 拍平 [nSeq*HV,K,V](kernel 按任务号 fh = seq*HV+head 寻址)
@@ -575,7 +666,12 @@ aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor
     if (params.initialStateOptional != nullptr) {
         initialStateHead = l0op::Reshape(params.initialStateOptional,
                                          MakeShape({stateHeads, info.kDim, info.vDim}), executor);
-        CHECK_RET(initialStateHead != nullptr, ACLNN_ERR_INNER_NULLPTR);
+        if (!(initialStateHead != nullptr)) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "Reshape",
+                "L0 interface execution failed");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
     }
     // final_state:直写调用方输出的拍平视图(少一次回拷);空序列契约 final=initial
     // 由整体预填兜住(kernel 只写非空序列;无 initial 时空序列由 kernel 清零)。
@@ -583,31 +679,51 @@ aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor
     if (params.finalStateOut != nullptr) {
         finalStateTmp = l0op::Reshape(params.finalStateOut,
                                       MakeShape({stateHeads, info.kDim, info.vDim}), executor);
-        CHECK_RET(finalStateTmp != nullptr, ACLNN_ERR_INNER_NULLPTR);
+        if (!(finalStateTmp != nullptr)) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "Reshape",
+                "L0 interface execution failed");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
         if (initialStateHead != nullptr) {
             // 核内 istate 直通实测不稳定(见 kernel WriteEmptyFinalState 注释);
             // ViewCopy 的 dst 不能是 workspace 张量,故预填直接落在调用方输出上
             auto pre = l0op::ViewCopy(params.initialStateOptional, params.finalStateOut, executor);
-            CHECK_RET(pre != nullptr, ACLNN_ERR_INNER_NULLPTR);
+            if (!(pre != nullptr)) {
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    OP_NAME, "ViewCopy",
+                    "L0 interface execution failed");
+                return ACLNN_ERR_INNER_NULLPTR;
+            }
         }
     } else {
         finalStateTmp = AllocTensor(executor, MakeShape({1, 1, 1}), DataType::DT_FLOAT);
-        CHECK_RET(finalStateTmp != nullptr, ACLNN_ERR_INNER_NULLPTR);
+        if (!(finalStateTmp != nullptr)) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "ViewCopy",
+                "L0 interface execution failed");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
     }
 
     const aclTensor *fused = l0op::KdaChunkForwardFused(
         qTok, kTok, vTok, gTok, betaTok, params.aLogOptional, params.dtBiasOptional,
         initialStateHead, params.scale, params.lowerBound, oTok, finalStateTmp,
         params.cuSeqlensOptional, executor,
-        std::strcmp(params.layout, "NTD") == 0 ? "NTD" : "TND");
-    CHECK_RET(fused != nullptr, ACLNN_ERR_INNER_NULLPTR);
+        (bnsdVarlen || std::strcmp(params.layout, "NTD") == 0) ? "NTD" : "TND");
+    if (!(fused != nullptr)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "KdaChunkForwardFused",
+            "L0 interface execution failed");
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
     return ACLNN_SUCCESS;
 }
 
 aclnnStatus RunChunkKdaFwd32Fused(ChunkKdaFwdParams &params, aclOpExecutor *executor)
 {
     // chunk32 单 kernel 只在 Ascend950(DAV_3510) 编译(op_kernel 由
-    // __CCE_AICORE__==310 门控);其它 SoC 若只按 chunkSize==32 路由,会在无实现
+    // __NPU_ARCH__ == 3510 门控);其它 SoC 若只按 chunkSize==32 路由,会在无实现
     // 的情况下成功返回但输出未初始化,必须在 host 侧明确拒绝。
     if (GetCurrentPlatformInfo().GetCurNpuArch() != NpuArch::DAV_3510) {
         OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", "chunkSize", "32",
@@ -629,11 +745,11 @@ aclnnStatus RunChunkKdaFwd32Fused(ChunkKdaFwdParams &params, aclOpExecutor *exec
     KdaFwdLayout layout = KdaFwdLayout::BSND;
     KdaShapeInfo info;
     aclnnStatus checkRet = CheckChunkKdaFwd32Params(params, layout, info);
-    CHECK_RET(checkRet == ACLNN_SUCCESS, checkRet);
-    // varlen 支持 BSND/TND 的 token-major 布局和 NTD 的 head-major 布局;BNSD 使用 chunk64 路径
-    if (layout == KdaFwdLayout::BNSD) {
-        OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", "layout", "BNSD with cuSeqlensOptional", "BSND, TND or NTD for chunkSize=32 varlen");
-        return ACLNN_ERR_PARAM_INVALID;
+    if (!(checkRet == ACLNN_SUCCESS)) {
+        return checkRet;
     }
+    // varlen 支持 BSND/TND 的 token-major 布局、NTD 的 head-major 布局，
+    // 以及 B=1 的 BNSD（在 RunChunkKdaFwd32FusedVarlen 中 squeeze 为 NTD）。
+    // rank-4 varlen 的 B!=1 已由 CheckChunkKdaFwd32Params 拒绝。
     return RunChunkKdaFwd32FusedVarlen(params, executor, info);
 }
