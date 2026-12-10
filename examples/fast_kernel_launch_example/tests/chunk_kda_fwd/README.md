@@ -29,6 +29,7 @@ ACLNN 自身失败的用例单独记录原因；正常 ACLNN 用例的直调失�
 | packed_rank_three | TND/NTD 变长，3 个种子，共 6 项 |
 | output_options | safe_gate、核内 gate、保存值/状态/最终状态组合，3 个种子，共 15 项 |
 | composition_keys | 24 种合法 Prepare dtype/gate/output key 组合 ×3 个种子，共 72 项；同时覆盖 H 状态/布局 key |
+| generalization_shapes | HK=1/3/4/8/32、ratio=1/3/7/16、两种 dense 布局和 B=1/2；长序列组合路径的非整块尾部、TND/NTD 变长及保存选项，共 360 项；含 32 项原 ACLNN head 上限之外的边界对照 |
 | metadata_cache_uses_values | 原位更改同一个 CPU 元数据 Tensor 的序列边界，再恢复 |
 | multiple_batches、optional_bias | B=2 的两种布局；g 两种 dtype 的 dt_bias=None |
 | initial_state_and_stream | 定长/变长、两种状态排列、3 个种子，独立流及初始状态别名，共 12 项 |
@@ -120,7 +121,7 @@ ATK 再对两次调用的完整输出做跨次比较。普通精度、性能和�
 
 ## 实测记录
 
-2026-12-10，CANN 9.2.1、ATK 26.11.11；A2 使用 Torch 2.7.1 / torch_npu 2.7.1.post5，
+2026-12-10～11，CANN 9.2.1、ATK 26.11.11；A2 使用 Torch 2.7.1+cpu / torch_npu 2.7.1.post5，
 A5 使用 Torch / torch_npu 2.12.0。ACLNN 基线为独立安装的干净 `1a288dc4` wheel；
 该基线与本分支起点 `d880638c` 的 KDA、H 和公开适配源码相同。
 
@@ -129,14 +130,21 @@ A5 使用 Torch / torch_npu 2.12.0。ACLNN 基线为独立安装的干净 `1a288
 | 验证 | A2 | A5 |
 | --- | --- | --- |
 | 独立 example 构建 | 通过 | 通过 |
-| 完整 Python 测试 | 378/378，通过，无跳过 | 378/378，通过，无跳过 |
+| 原有 Python 测试 | 378/378，通过，无跳过 | 378/378，通过，无跳过 |
+| 新增泛化矩阵 | 328 通过，32 项 ACLNN 基线拒绝，0 失败 | 328 通过，32 项 ACLNN 基线拒绝，0 失败 |
 | ATK 精度 | 324/324，通过 | 324/324，通过 |
 | ATK performance_device | 16/16，通过 | 16/16，通过 |
 | ATK 确定性，32 项 ×50 轮 | 32/32，通过 | 32/32，通过 |
 | 模型调用链最大耗时差异 | +3.690% | +1.939% |
 | 模型设备耗时最大差异 | +0.817% | +3.030% |
 | 模型额外峰值分配最大值 | 25,166,336 字节 | 25,702,912 字节 |
-| ATK memcheck，32 项 | [专项诊断与 ACLNN 对照](https://github.com/flashserve/flash-linear-attention-npu/pull/1588) | [专项诊断与 ACLNN 对照](https://github.com/flashserve/flash-linear-attention-npu/pull/1588) |
+| memcheck，直调与 ACLNN 各 32 项 | 两端各 80 次目标 kernel 完成，0 ERROR，有 WARNING | 两端各 98 次目标 kernel 完成，0 ERROR，有 WARNING |
+
+原有 378 项与新增 360 项分两次执行，分别对应 `-k 'not test_generalization_shapes'` 和
+`-k test_generalization_shapes`，两平台各合计 706 项通过、32 项基线拒绝。
+32 项均为 HK=32、HV=224/512，原 ACLNN 在 GetWorkspaceSize 返回 161002，
+明确要求 HK/HV≤128；这些项保留为支持范围之外的边界对照，不计为直调精度通过。
+新增矩阵中其余奇数 head、长序列非整块尾部、TND/NTD 变长和保存选项均完整严格对照通过。
 
 设备采样按前述 32 项检查全部可达模板，并对 16 项模型配置逐项采集两条路径的完整设备耗时。
 
@@ -178,7 +186,29 @@ A5 使用 Torch / torch_npu 2.12.0。ACLNN 基线为独立安装的干净 `1a288
 | A5 | 65536 | FP32/FP32 | 否 | 11473.0/11559.5 | +0.754% | 11.793/11.831 | +0.326% | 17,317,888 |
 | A5 | 65536 | FP32/FP32 | 是 | 12648.4/12964.8 | +2.502% | 13.041/13.252 | +1.616% | 25,702,912 |
 
-msSanitizer 的实际诊断与原 ACLNN 的逐项对照记录在 [专项诊断与 ACLNN 对照](https://github.com/flashserve/flash-linear-attention-npu/pull/1588)。必须同时核对实际 kernel 完成数、ERROR、WARNING 和未检测记录，ATK 的 SUCCESS/内存检测布尔值不能代替这些检查。共有诊断按用例和 kernel 单独列出，不能记为无告警通过。
+内存检查使用 fast GM memcheck，并逐用例、逐 kernel 核对真实日志；两端均无 ERROR 或
+undetected 记录。以下仅统计目标四个算子的诊断，顺序为“直调 / ACLNN”，不含框架内建任务。
+
+| 平台与诊断 | 用例和内部算子 | 直调 / ACLNN |
+| --- | --- | --- |
+| A2，GM 归属 WARNING | 融合 0～3 各 4 次，28～29 各 76 次 | 合计 168 / 168 |
+| A2，Register WARNING | 融合 0～3、28～31；Prepare/H 4～27；ACLNN Finalize 另每项 20 次 | 合计 4,496 / 4,976 |
+| A5，GM 归属 WARNING | 融合 0～3，每项 | 339 / 325 |
+| A5，GM 归属 WARNING | Prepare 4～27，每项 | 129,024 / 129,024 |
+| A5，GM 归属 WARNING | 融合 28～29，每项 | 661 / 454 |
+| A5，GM 归属 WARNING | 融合 30；31 | 66 / 66；64 / 64 |
+| A5，GM 归属 WARNING 合计 | 0～31；无 Register WARNING | 3,099,384 / 3,098,914 |
+
+按同一用例和内部算子核对，直调没有新增 WARNING 类别，但 A5 六项融合用例的次数较多，
+不能据此认定诊断完全相同或工具误报。缺少 debug-line 限制了源行归属，fast GM 检查也不等于
+完整 UB/竞争检查。ATK SUCCESS/内存检测布尔值不能替代上述诊断，不记为无告警通过。
+
+A2 两次长任务分别在用例 9、20 停滞，保留中断日志；对应独立重放均完成。
+最终按短批次覆盖全部 32 项，其中尾部四项与原 ACLNN 对照使用另一台同型号 A2，
+核对了完整镜像层和配置摘要、相同扩展二进制、CANN/Torch、驱动版本及用例摘要。
+长任务停滞的原因尚未确定；迁移前未完成的尾部尝试另行保留，不计入完成数。
+原始 MSS、ATK 报告、性能 CSV、源文件和二进制摘要已归档，汇总见
+[PR 验证记录](https://github.com/flashserve/flash-linear-attention-npu/pull/1588)。
 
 本次 diff 静态检视为 0 error / 0 warning；Python 语法、JSON 解析和 `git diff --check` 通过。
 A3 已通过 KDA 正向及 Prepare/H/Finalize 依赖的 OPP 编译与 ACLNN 头文件一致性检查，

@@ -11,7 +11,7 @@ import torch_npu  # noqa: F401
 
 from ascend_ops.chunk_kda_fwd import chunk_kda_fwd
 from fla_npu.ops import ascendc as baseline
-from case_matrix import SEEDS, composition_specs
+from case_matrix import SEEDS, composition_specs, generalization_specs
 
 
 def reference_result(call, *, verify_repeat=False):
@@ -176,6 +176,15 @@ def test_optional_bias(gate_dtype):
 def test_composition_keys(spec):
     spec = dict(spec)
     options = spec.pop("options")
+    for name in ("gate_dtype", "beta_dtype"):
+        spec[name] = {"bf16": torch.bfloat16, "fp32": torch.float32}[spec[name]]
+    check(Case(**spec), **options)
+
+
+@pytest.mark.parametrize("spec", list(generalization_specs()))
+def test_generalization_shapes(spec):
+    spec = dict(spec)
+    options = spec.pop("options", {})
     for name in ("gate_dtype", "beta_dtype"):
         spec[name] = {"bf16": torch.bfloat16, "fp32": torch.float32}[spec[name]]
     check(Case(**spec), **options)

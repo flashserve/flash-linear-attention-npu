@@ -41,7 +41,7 @@ chunk_kda_fwd(
 | return_intermediate_states | 是否返回块状态 h，默认 False；disable_recompute=True 也返回 h |
 | state_v_first | 状态最后两维的排列，默认 False |
 
-输入在同一 NPU，QKV 为 BF16，HV/HK 为 1～16 的整数，K=V=128。
+输入在同一 NPU，QKV 为 BF16，HK、HV 均在 1～128，HV/HK 为 1～16 的整数，K=V=128。
 支持定长 B≥1、变长 B=1，以及尾块。非连续输入由布局整理后交给原 tiler；
 序列元数据留在 CPU 参与 tiling，再由适配层复制到设备。
 本示例采用未归一化 Q/K、原始 beta、use_exp2=True 的现有语义；
