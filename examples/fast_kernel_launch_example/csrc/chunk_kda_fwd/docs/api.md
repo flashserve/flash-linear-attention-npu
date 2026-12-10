@@ -88,3 +88,13 @@ cmake --build build-kda-fwd --parallel 4
 新构建选项显式选择原 Host tiler 的直调入口；默认 OFF，原有限定版 example 的构建选择保持兼容。
 使用新的 Python 模块时需先完成上述构建。详设见 [design.md](design.md)，
 测试命令和实际验证结果见 [测试说明](../../../tests/chunk_kda_fwd/README.md)。
+
+`KDA_FWD_USE_HOST_TILING` 是仅用于本 example 的 CMake BOOL 选项，默认值 OFF；
+由 `chunk_kda_fwd/ascend910b`、`ascend950` 的 CMake 消费，命令行 `-D` 更新对应构建目录的缓存。
+只使用 ON/OFF，其他值遵循 CMake BOOL 解释，不读取同名环境变量；回退时设为 OFF，
+并使用独立构建目录重新构建。ON 已在上述 A2/A5 配套环境验证，默认 OFF 路径未做实现变更。
+
+`DIRECT_GATE_CODE`、`DIRECT_BETA_CODE`、`DIRECT_GATE_TYPE`、`DIRECT_BETA_TYPE` 和
+`DIRECT_KERNEL_NAME` 是 CMake 生成的私有编译定义，用于 dtype 实例与符号；
+`OBJECTS_LIST` 是构建脚本更新的 INTERNAL 对象列表。它们不接受调用方配置或环境变量覆盖，
+生命周期仅限当前构建，禁止手工改值替代 dtype 自动选择。

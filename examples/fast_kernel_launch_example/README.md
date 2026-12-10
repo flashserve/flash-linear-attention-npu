@@ -15,7 +15,7 @@ KDA 正向原 Host tiling 直调入口的接口与独立构建方式见
 [chunk_kda_fwd API](csrc/chunk_kda_fwd/docs/api.md)，完整 ACLNN 对照测试见
 [验证说明](tests/chunk_kda_fwd/README.md)。该入口通过 `KDA_FWD_USE_HOST_TILING=ON` 显式启用。
 
-- 请先参考[环境部署](../../docs/zh/install/quick_install.md)完成基础环境搭建
+- 请先参考[开发者指南](../../docs/开发者指南.md)完成基础环境搭建
 - gcc 9.4.0+
 - python 3.8+
 - torch>=2.6.0
