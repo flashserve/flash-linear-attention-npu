@@ -33,7 +33,7 @@ __aicore__ inline void RunChunkFwdHCore(const GDN::FwdHKernelArgs &args, GM_ADDR
     static_assert(kChunkSize == 32, "FlashGDN H uses the BT32 gated preload contract");
     if (args.tiling.chunkSize != kChunkSize || args.tiling.gatedEngine != 1) return;
     using Policy = GDN::FwdHCompilePolicy<GDN::FwdHGateMode::SCALAR_G, false, true, true>;
-    GDN::RunFwdHGatedDispatch<float, Policy, false, true>(args, v, effectiveBeta, inputLayoutMask);
+    GDN::RunFwdHGatedDispatch<float, Policy, false, true, true>(args, v, effectiveBeta, inputLayoutMask);
 }
 
 __aicore__ inline void StateFullDomain(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR user,

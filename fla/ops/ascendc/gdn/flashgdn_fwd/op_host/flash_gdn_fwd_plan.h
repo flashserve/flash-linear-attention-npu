@@ -129,6 +129,14 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
     // consumes BT32 rows per slot and needs the real block length in its tiling.
     t.hTiling.chunkSize = bt;
     if (hBlocks != launchCores || t.hTiling.gatedEngine != 1) return false;
+    // ABI11：hi/lo 各用 gated 的两槽 BT32 平面，复用独立 H 的四槽 BT64 预留。
+    uint64_t vDecayPlaneBytes = 0, vDecayPairBytes = 0;
+    if (!StandaloneMul(launchCores, 2 * bt * dim * sizeof(uint16_t), vDecayPlaneBytes) ||
+        !StandaloneMul(vDecayPlaneBytes, 2, vDecayPairBytes) ||
+        t.hTiling.vUpdateWorkspaceOffset < 0 ||
+        t.hTiling.kDecayWorkspaceOffset < t.hTiling.vUpdateWorkspaceOffset ||
+        static_cast<uint64_t>(t.hTiling.kDecayWorkspaceOffset - t.hTiling.vUpdateWorkspaceOffset) <
+            vDecayPairBytes) return false;
 
     const gert::StorageShape q({b, hk, tokens, static_cast<int64_t>(dim)},
                                {b, hk, tokens, static_cast<int64_t>(dim)});

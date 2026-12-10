@@ -71,7 +71,7 @@ namespace Catlass::Epilogue {
 
 // 域模板维：USE_EXP2_=true（log2 域，2^x）/false（ln 域，e^x）——
 // epilogue 内两处 LN2 换算按此 if constexpr 取舍。
-template <bool USE_EXP2_, bool U_DIAGONAL_CORRECTION_ = false>
+template <bool USE_EXP2_, bool U_DIAGONAL_CORRECTION_ = false, bool VDECAY_RESIDUAL_ = false>
 struct EpilogueAtlasGDNFwdHVnewPreload {
     using ArchTag = Arch::AtlasA2;
 };
@@ -326,6 +326,7 @@ namespace Catlass::Epilogue::Block {
 template <
     bool USE_EXP2_,
     bool U_DIAGONAL_CORRECTION_,
+    bool VDECAY_RESIDUAL_,
     class VOutputType_,
     class GInputType_,
     class UInputType_,
@@ -333,7 +334,7 @@ template <
     class FinalStateType_
 >
 class BlockEpilogue <
-    EpilogueAtlasGDNFwdHVnewPreload<USE_EXP2_, U_DIAGONAL_CORRECTION_>,
+    EpilogueAtlasGDNFwdHVnewPreload<USE_EXP2_, U_DIAGONAL_CORRECTION_, VDECAY_RESIDUAL_>,
     VOutputType_,
     GInputType_,
     UInputType_,
@@ -343,7 +344,7 @@ class BlockEpilogue <
     static constexpr float LN2 = 0.6931471805599453f;
 public:
     // Type aliases
-    using DispatchPolicy = EpilogueAtlasGDNFwdHVnewPreload<USE_EXP2_, U_DIAGONAL_CORRECTION_>;
+    using DispatchPolicy = EpilogueAtlasGDNFwdHVnewPreload<USE_EXP2_, U_DIAGONAL_CORRECTION_, VDECAY_RESIDUAL_>;
     using ArchTag = typename DispatchPolicy::ArchTag;
 
     using VElementOutput = typename VOutputType_::Element;
@@ -354,6 +355,8 @@ public:
     CATLASS_DEVICE
     BlockEpilogue(Arch::Resource<ArchTag> &resource)
     {
+        static_assert(!VDECAY_RESIDUAL_ || U_DIAGONAL_CORRECTION_,
+                      "Vdecay residual is a private BT32 accuracy opt-in");
 
         // V1 会先于下一次 V2 执行，临时区若与 hUpdate 共址就会破坏尚未消费的 state。
         constexpr uint32_t CALC_BUF_OFFSET = 0;
@@ -421,7 +424,8 @@ public:
         GM_ADDR rawV = nullptr,
         GM_ADDR effectiveBeta = nullptr,
         uint64_t vRowStride = 0,
-        uint64_t betaRowStride = 0
+        uint64_t betaRowStride = 0,
+        GM_ADDR vdecayResidualOutput = nullptr
     )
     {
         uint32_t mActual = chunkSize;
@@ -574,10 +578,31 @@ public:
         
         AscendC::Cast(vNewDecayUbTensor, calcUbTensor[gbrcEffStart*nvActual], AscendC::RoundMode::CAST_RINT, mActualThisSubBlock * nvActual);
         AscendC::PipeBarrier<PIPE_V>();
+
+        if constexpr (VDECAY_RESIDUAL_) {
+            // Vg=FP32(v_new*exp(g_last-g))，hi=R(Vg)，lo=R(Vg-FP32(hi))。
+            // calc 的有效切片可能位于 [0,15KiB)，故复用 [24,32KiB) 和
+            // [16,20KiB) 暂存舍入值及 lo，不覆盖 calc/常驻 FP32 state。
+            AscendC::Cast(roundedVFp32Ub_, vNewDecayUbTensor, AscendC::RoundMode::CAST_NONE,
+                          mActualThisSubBlock * nvActual);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Sub(calcUbTensor[gbrcEffStart*nvActual], calcUbTensor[gbrcEffStart*nvActual],
+                         roundedVFp32Ub_, mActualThisSubBlock * nvActual);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Cast(rawVTypedUb_, calcUbTensor[gbrcEffStart*nvActual], AscendC::RoundMode::CAST_RINT,
+                          mActualThisSubBlock * nvActual);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
         
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID1 + pingpongFlag);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID1 + pingpongFlag);
         AscendC::DataCopy(vnewdecayOutputThisSubBlock, vNewDecayUbTensor, mActualThisSubBlock * nvActual);
+        if constexpr (VDECAY_RESIDUAL_) {
+            AscendC::GlobalTensor<VElementOutput> residualOutput;
+            residualOutput.SetGlobalBuffer(reinterpret_cast<__gm__ VElementOutput *>(vdecayResidualOutput));
+            AscendC::DataCopy(residualOutput[offsetK], rawVTypedUb_, mActualThisSubBlock * nvActual);
+        }
+        // hi/lo 的两个 MTE3 均先于这一条发布；C2 对同一逻辑块只等待一次。
         Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vec1Done);
 
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1 + pingpongFlag);
@@ -1664,6 +1689,70 @@ struct BlockMmadTla {
         }
     }
 
+    // 私有 BT32 C2：K 只搬一次，hi/lo 两个 BF16 矩阵乘在同一 FP32 L0C
+    // 上累加，最后一次 Fixpipe。复用本块原事件与存储，不重复等待 vecDone。
+    template <class TensorA, class TensorB, class TensorC>
+    CATLASS_DEVICE void MultiplyVDecayResidual(TensorA &tensorK, TensorB &tensorHi,
+        TensorB &tensorLo, TensorC &tensorC, GemmCoord const &actualShape, Arch::CrossCoreFlag vecDone)
+    {
+        static_assert(ENABLE_UNIT_FLAG && !USE_HF32_MODE && !ENABLE_L1_RESIDENT && !HAS_BIAS &&
+                      L0C_STAGES == 1 && L1_TILE_M == 128 && L1_TILE_N == 128 &&
+                      L1_TILE_K >= 32 && L0_TILE_K >= 32 &&
+                      std::is_same_v<ElementA, bfloat16_t> && std::is_same_v<ElementB, bfloat16_t> &&
+                      std::is_same_v<ElementC, float>, "BT32 BF16 hi/lo C2 contract");
+        using CopyA = typename TileCopy_::template CopyGmToL1A<TensorA>;
+        using CopyB = typename TileCopy_::template CopyGmToL1B<TensorB>;
+        using CopyC = typename TileCopy_::template CopyL0CToGm<TensorC>;
+        CopyA copyA;
+        CopyB copyB;
+        CopyC copyC;
+        const uint32_t m = actualShape.m(), n = actualShape.n(), k = actualShape.k();
+        auto l1A = tla::MakeTensor(l1ATensorList[0], L1A_LAYOUT, Arch::PositionL1{});
+        auto l1B = tla::MakeTensor(l1BTensorList[0], L1B_LAYOUT, Arch::PositionL1{});
+        auto l0A = tla::MakeTensor(l0ATensorList[0],
+            tla::MakeLayout<ElementA, LayoutTagL0A>(m, k), Arch::PositionL0A{});
+        auto l0B = tla::MakeTensor(l0BTensorList[0],
+            tla::MakeLayout<ElementB, LayoutTagL0B>(k, n), Arch::PositionL0B{});
+        auto l0C = tla::MakeTensor(l0CTensorList[0], tla::MakeLayoutL0C(m, n), Arch::PositionL0C{});
+
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[0]);
+        auto kTile = GetTileA(tensorK, 0, 0, m, k);
+        copyA(l1A, kTile);
+        // 原始 K 不依赖 V1，可先装载；hi/lo 由同一次 vecDone 发布。
+        Arch::CrossCoreWaitFlag(vecDone);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[0]);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[0]);
+        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[0]);
+        auto kL1 = GetTileA(l1A, 0, 0, m, k);
+        copyL1ToL0A(l0A, kL1);
+        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[0]);
+
+        for (uint32_t part = 0; part < 2; ++part) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[0]);
+            if (part == 0) {
+                auto hiTile = GetTile(tensorHi, tla::MakeCoord(0, 0), tla::MakeShape(k, n));
+                copyB(l1B, hiTile);
+            } else {
+                auto loTile = GetTile(tensorLo, tla::MakeCoord(0, 0), tla::MakeShape(k, n));
+                copyB(l1B, loTile);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[0]);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[0]);
+            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[0]);
+            auto vL1 = GetTile(l1B, tla::MakeCoord(0, 0), tla::MakeShape(k, n));
+            copyL1ToL0B(l0B, vL1);
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[0]);
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
+            // hi 初始化 C，lo 延续 FP32 累加；只有 lo 末条 MMAD 发布 Fixpipe unit。
+            tileMmad(l0C, l0A, l0B, m, n, k, part == 0, part == 0 ? 0b10 : 0b11);
+            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[0]);
+        }
+        // K 在两次 MMAD 后才释放，两个乘积不重复读取 GM/L1/L0A 中的 K。
+        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[0]);
+        copyC(tensorC, l0C, 0b11);
+    }
+
 protected:
     template<class TensorA>
     CATLASS_DEVICE auto GetTileA(TensorA &tensorA, uint32_t mIndex, uint32_t kIndex, uint32_t mSize, uint32_t kSize)
@@ -1720,10 +1809,13 @@ template<
     typename WORKSPACE_TYPE,
     bool USE_EXP2_,
     bool STATE_V_FIRST_,
-    bool U_DIAGONAL_CORRECTION_ = false
+    bool U_DIAGONAL_CORRECTION_ = false,
+    bool VDECAY_RESIDUAL_ = false
 >
 class GDNFwdHKernelPreload {
 public:
+    static_assert(!VDECAY_RESIDUAL_ || (U_DIAGONAL_CORRECTION_ && !STATE_V_FIRST_),
+                  "Vdecay residual only supports the private BT32 KV-state accuracy path");
     
     using ArchTag = Arch::AtlasA2;
     using CubeScheduler = typename Catlass::Gemm::Block::BlockSchedulerGdnFwdHPreloadCube;
@@ -1760,7 +1852,7 @@ public:
 
 
     // vec 1
-    using DispatchPolicyGDNFwdHVnew = Epilogue::EpilogueAtlasGDNFwdHVnewPreload<USE_EXP2_, U_DIAGONAL_CORRECTION_>;
+    using DispatchPolicyGDNFwdHVnew = Epilogue::EpilogueAtlasGDNFwdHVnewPreload<USE_EXP2_, U_DIAGONAL_CORRECTION_, VDECAY_RESIDUAL_>;
     using EpilogueGDNFwdHVnew = Epilogue::Block::BlockEpilogue<DispatchPolicyGDNFwdHVnew, VType, GType, UType, VworkType, FinalStateType>;
 
     // vec 2
@@ -1802,6 +1894,7 @@ public:
     GM_ADDR rawVInput_{nullptr};
     GM_ADDR effectiveBetaInput_{nullptr};
     uint64_t residualLayoutMask_{0};
+    GM_ADDR vDecayResidualBase_{nullptr};
 
     AscendC::GlobalTensor<ElementK> gmK;
     AscendC::GlobalTensor<ElementW> gmW;
@@ -1813,6 +1906,7 @@ public:
     AscendC::GlobalTensor<ElementFinalState> gmFinalState;
     AscendC::GlobalTensor<ElementVWork> gmVWorkspace;
     AscendC::GlobalTensor<ElementV> gmVUpdateWorkspace;
+    AscendC::GlobalTensor<ElementV> gmVUpdateResidualWorkspace;
     AscendC::GlobalTensor<ElementHWork> gmHWorkspace;
 
     CubeScheduler cubeBlockScheduler;
@@ -1858,6 +1952,14 @@ public:
         gmFinalState.SetGlobalBuffer((__gm__ ElementFinalState *)final_state);
         gmVWorkspace.SetGlobalBuffer((__gm__ ElementVWork *)(user + vWorkspaceOffset));
         gmVUpdateWorkspace.SetGlobalBuffer((__gm__ ElementV *)(user + vUpdateWorkspaceOffset));
+        if constexpr (VDECAY_RESIDUAL_) {
+            // host 的旧预留为 4槽*64行，BT32 gated 的 hi/lo 各占 2槽*32行。
+            // 两个全核平面连续放置；行内 offset 与原 vWorkOffset 完全相同。
+            const uint64_t planeBytes = static_cast<uint64_t>(AscendC::GetBlockNum()) *
+                PING_PONG_STAGES * chunkSize * vHeadDim * sizeof(ElementV);
+            vDecayResidualBase_ = user + vUpdateWorkspaceOffset + planeBytes;
+            gmVUpdateResidualWorkspace.SetGlobalBuffer(reinterpret_cast<__gm__ ElementV *>(vDecayResidualBase_));
+        }
         gmHWorkspace.SetGlobalBuffer((__gm__ ElementHWork *)(user + hWorkspaceOffset));
 
         if ASCEND_IS_AIC {
@@ -1961,7 +2063,16 @@ public:
                                 auto tensorBlockK = GetTile(tensorK, tla::MakeCoord(0, 0), tla::MakeShape(cube2Shape.m(), cube2Shape.k()));
                                 auto tensorBlockVwork = GetTile(tensorVwork, tla::MakeCoord(0, 0), tla::MakeShape(cube2Shape.k(), cube2Shape.n()));
                                 auto tensorBlockHwork = GetTile(tensorHwork, tla::MakeCoord(0, 0), tla::MakeShape(cube2Shape.m(), cube2Shape.n()));
-                                blockMmadKV(tensorBlockK, tensorBlockVwork, tensorBlockHwork, cube2Shape, cubeBlockScheduler.vec1Done);
+                                if constexpr (VDECAY_RESIDUAL_) {
+                                    auto tensorLo = tla::MakeTensor(gmVUpdateResidualWorkspace[cube2OffsetVwork],
+                                        vworkLayout, Catlass::Arch::PositionGM{});
+                                    auto tensorBlockLo = GetTile(tensorLo, tla::MakeCoord(0, 0),
+                                        tla::MakeShape(cube2Shape.k(), cube2Shape.n()));
+                                    blockMmadKV.MultiplyVDecayResidual(tensorBlockK, tensorBlockVwork, tensorBlockLo,
+                                        tensorBlockHwork, cube2Shape, cubeBlockScheduler.vec1Done);
+                                } else {
+                                    blockMmadKV(tensorBlockK, tensorBlockVwork, tensorBlockHwork, cube2Shape, cubeBlockScheduler.vec1Done);
+                                }
                             }
                         } else {
                             Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec1Done);
@@ -2104,6 +2215,7 @@ public:
                         const GDNFwdHOffsets& vec1Offsets = vecBlockScheduler.GetCurTaskOffsets(stream);
                         GM_ADDR rawV = nullptr;
                         GM_ADDR effectiveBeta = nullptr;
+                        GM_ADDR vDecayResidualOutput = nullptr;
                         uint64_t vRowStride = 0, betaRowStride = 0;
                         if constexpr (U_DIAGONAL_CORRECTION_) {
                             const uint64_t localToken = stream.tokenOffset +
@@ -2121,6 +2233,10 @@ public:
                             vRowStride = (vTokenMajor ? vNumHead : 1) * static_cast<uint64_t>(vHeadDim);
                             betaRowStride = betaTokenMajor ? vNumHead : 1;
                         }
+                        if constexpr (VDECAY_RESIDUAL_) {
+                            vDecayResidualOutput = vDecayResidualBase_ +
+                                static_cast<uint64_t>(vec1Offsets.vWorkOffset) * sizeof(ElementV);
+                        }
                         epilogueGDNFwdHVnew(
                             gmV[vec1Offsets.uvOffset], gmVUpdateWorkspace[vec1Offsets.vWorkOffset],
                             gmG[vec1Offsets.gOffset], gmU[vec1Offsets.uvOffset], gmVWorkspace[vec1Offsets.vWorkOffset],
@@ -2130,7 +2246,7 @@ public:
                             // 防流迁移换组断链，见 GetStreamSlot 注释）
                             vec1Offsets.isInitialState, storeFinalState,
                             (vecBlockScheduler.GetStreamSlot(i) == 0),
-                            rawV, effectiveBeta, vRowStride, betaRowStride
+                            rawV, effectiveBeta, vRowStride, betaRowStride, vDecayResidualOutput
                         );
                     }
                 } else {
@@ -2208,13 +2324,13 @@ __aicore__ inline constexpr bool FwdHGatedReusable()
 // gated 复用分支：构造本地 tiling 后调用 preload kernel；
 // USE_EXP2 携带 g 域，STATE_V_FIRST 携带状态布局。
 template <typename GateT, typename StateT, bool USE_EXP2, bool STATE_V_FIRST,
-          bool U_DIAGONAL_CORRECTION = false>
+          bool U_DIAGONAL_CORRECTION = false, bool VDECAY_RESIDUAL = false>
 __aicore__ inline void RunFwdHGatedReuse(const FwdHKernelArgs &args, GM_ADDR rawV = nullptr,
     GM_ADDR effectiveBeta = nullptr, uint64_t residualLayoutMask = 0)
 {
     using DataT = bfloat16_t;
     using GatedKernel = Catlass::Gemm::Kernel::GDNFwdHKernelPreload<DataT, GateT, StateT, float,
-        USE_EXP2, STATE_V_FIRST, U_DIAGONAL_CORRECTION>;
+        USE_EXP2, STATE_V_FIRST, U_DIAGONAL_CORRECTION, VDECAY_RESIDUAL>;
     __gm__ uint8_t *user = args.workspace;
     ChunkGatedDeltaRuleFwdHTilingData gtiling{};
     gtiling.layout = args.tiling.layout;
@@ -2251,7 +2367,7 @@ __aicore__ inline void RunFwdHGatedReuse(const FwdHKernelArgs &args, GM_ADDR raw
 }
 
 template <typename GateT, typename CompilePolicy, bool STATE_V_FIRST,
-          bool U_DIAGONAL_CORRECTION = false>
+          bool U_DIAGONAL_CORRECTION = false, bool VDECAY_RESIDUAL = false>
 __aicore__ inline bool RunFwdHGatedDispatch(const FwdHKernelArgs &args, GM_ADDR rawV = nullptr,
     GM_ADDR effectiveBeta = nullptr, uint64_t residualLayoutMask = 0)
 {
@@ -2269,7 +2385,7 @@ __aicore__ inline bool RunFwdHGatedDispatch(const FwdHKernelArgs &args, GM_ADDR 
                 rawV == nullptr || effectiveBeta == nullptr) return false;
         }
         RunFwdHGatedReuse<GateT, GatedStateT, CompilePolicy::USE_EXP2, STATE_V_FIRST,
-            U_DIAGONAL_CORRECTION>(args, rawV, effectiveBeta, residualLayoutMask);
+            U_DIAGONAL_CORRECTION, VDECAY_RESIDUAL>(args, rawV, effectiveBeta, residualLayoutMask);
         return true;
     }
     return false;

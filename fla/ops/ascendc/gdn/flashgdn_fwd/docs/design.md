@@ -53,3 +53,33 @@ V1/V2、ping/pong、尾块和退出的原有跨核 flag/本地信用闭环保留
 数值风险沿用有限 FP32 beta、BF16 V 的既有输入域，新增的乘法和 BF16 舍入与原 RHS 相同，
 没有新增 exp、除法或规避无效 token 的要求。离线 BF16 模型不能证明 Cube 指令序列逐位等价，
 实际 SDK 编译、设备精度和性能结果见开发期验证记录。
+
+## 5. BT32 Vdecay 双 BF16 精度候选
+
+基线为第4节源码 `a5ea36385825f9c78235a03e1feea6a1cbe587e1`，私有协议 ABI11。
+仅在既有 BT32 精度实例开启 `VDECAY_RESIDUAL`，独立 H 默认关闭。W、A、U 对角修正、H快照、
+Vnew/O 的舍入边界与输入/精度标准不变，不按模型或shape选择分支。
+
+V1 在 FP32 中计算 `Vg=Vnew_fp32*exp(g_last-g)`，再拆为 `hi=R(Vg)`、
+`lo=R(Vg-FP32(hi))`。C2 使用原始 BF16 K，一次搬到 L1/L0A 并保留，执行
+`C=K^T @ hi`（BF16操作数、FP32累加、初始化C），再执行 `C+=K^T @ lo`
+（同一FP32 L0C延续累加），最终一次Fixpipe写原hWorkspace。无需额外FP32 H中间量或V2向量加法。
+两次MMAD的unit flag依次为`0b10/0b11`，只有低部末条发布最终Fixpipe许可。
+
+原H host固定按`4槽*64行`预留vUpdate区，gated BT32的hi/lo各按`2槽*32行`使用。
+记`planeBytes=cubeCores*2*32*128*sizeof(BF16)`，hi为
+`[vUpdateOffset,vUpdateOffset+planeBytes)`，lo紧接其后，二者总共为原预留的一半。
+两平面使用相同`vWorkOffset=(core*2+slot)*32*128`元素偏移。host/device都检查
+`2*planeBytes<=kDecayOffset-vUpdateOffset`；workspace总容量及tiling尺寸/偏移不变。
+
+V1复用第4节临时区：`[24576,32768)` FP32存hi转回值，`[16384,20480)` BF16存lo。
+g广播的calc有效切片随尾长变化，最大末地址15360，小于16384，因此拆分不与活跃calc重叠。
+hi仍在原ping/pong输出区，两份常驻state不动；两个GM写在同一次PIPE_MTE3 vec1Done发布前完成，
+之后原MTE3_V等待保护UB复用。0行AIV仍只做原有握手，不搬hi/lo。
+
+C2复用原块的第0组L1/L0A/L0B及事件：K的MTE1读完即释放L1，L0A保留至两次MMAD完成才释放；
+每个B部分分别完成L1/L0B的ready/free闭环。同一块只等待一次vec1Done、发布一次cube2Done。
+V2和两槽vec2Done信用、C1资源预置与最终事件回收均沿用原协议。
+
+hi/lo把原单次BF16舍入的剩余部分保留为第二个BF16操作数，有限且BF16 hi可表示的输入下减少
+Vg舍入误差。FP32累加顺序仍需设备验证；离线模型只验证公式与地址/事件计数，不替代硬件结果。

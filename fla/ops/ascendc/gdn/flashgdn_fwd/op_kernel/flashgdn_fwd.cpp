@@ -34,6 +34,9 @@ __aicore__ inline bool ValidContract(const __gm__ FlashGdnFwdTilingData &t)
     const auto &p = t.prepareTiling;
     const auto &h = t.hTiling;
     const auto &o = t.oTiling;
+    if (h.vUpdateWorkspaceOffset < 0 || h.kDecayWorkspaceOffset < h.vUpdateWorkspaceOffset ||
+        static_cast<uint64_t>(h.kDecayWorkspaceOffset - h.vUpdateWorkspaceOffset) <
+            t.cubeCores * 2 * kChunkSize * kHeadDim * sizeof(uint16_t) * 2) return false;
     if (p.batch != t.batch || p.hk != t.keyHeads || p.hv != t.valueHeads || p.tokens != t.tokens ||
         p.bt != kChunkSize || p.valueDim != kHeadDim || p.nt == 0 || p.nt > UINT32_MAX ||
         p.isVarlen != t.isVarlen || p.cores != t.cubeCores || p.userWorkspaceBytes > t.scratchBytes ||

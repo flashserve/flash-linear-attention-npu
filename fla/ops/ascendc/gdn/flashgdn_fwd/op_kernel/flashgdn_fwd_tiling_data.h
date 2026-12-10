@@ -13,7 +13,7 @@
 
 namespace FlashGdn {
 
-constexpr uint64_t kAbiVersion = 10;
+constexpr uint64_t kAbiVersion = 11;
 
 constexpr uint64_t kHeadDim = 128;
 
@@ -54,7 +54,7 @@ struct FlashGdnFwdTilingData {
 };
 
 static_assert(offsetof(FlashGdnFwdTilingData, prepareTiling) == 26 * sizeof(uint64_t),
-              "ABI10 metadata consists of twenty-six uint64 fields before native tilings");
+              "ABI11 metadata consists of twenty-six uint64 fields before native tilings");
 
 static_assert(offsetof(FlashGdnFwdTilingData, hTiling) % 8 == 0,
               "H tiling must retain its native alignment");
