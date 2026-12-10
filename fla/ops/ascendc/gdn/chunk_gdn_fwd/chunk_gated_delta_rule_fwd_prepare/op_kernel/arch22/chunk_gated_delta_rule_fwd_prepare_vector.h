@@ -257,6 +257,26 @@ class Vector {
         DataCopyPad(dst, gm[HeadOffset(a_, c, begin)], cp, pad);
     }
 
+    __aicore__ inline void LoadTokenMajorGate(LocalTensor<float> dst, GM_ADDR src,
+                                             const Chunk &c, uint64_t begin, uint32_t count)
+    {
+        // 只改变搬运：原槽与后续 PrefixPairPublic 的逐行加法顺序保持一致。
+        static_assert(BT == 64, "Raw BTH gates reuse the BT64 staging area");
+        auto input = r_.template UB<float>(InputBth);
+        Duplicate(input, 0.0f, BT * 8);
+        PipeBarrier<PIPE_V>();
+        r_.template Fence<HardEvent::V_MTE2>();
+        auto gm = Gm<float>(src, a_.batch * a_.tokens * a_.hv);
+        DataCopyExtParams cp{static_cast<uint16_t>(c.valid), count * 4,
+            static_cast<uint32_t>((a_.hv - count) * 4), 0, 0};
+        DataCopyPadExtParams<float> pad{true, 0, static_cast<uint8_t>(8 - count), 0};
+        DataCopyPad(input, gm[(c.batch * a_.tokens + c.row) * a_.hv + begin], cp, pad);
+        r_.template Fence<HardEvent::MTE2_V>();
+        Gather(dst, input, r_.template UB<uint32_t>(HeadIndices), 0, Half * BT);
+        PipeBarrier<PIPE_V>();
+        r_.template Fence<HardEvent::V_MTE2>();
+    }
+
     __aicore__ inline void StoreHeadMajor(GM_ADDR dst, LocalTensor<float> src,
                                          const Chunk &c, uint64_t begin, uint32_t count)
     {
@@ -689,7 +709,7 @@ public:
     __aicore__ inline void PrefixPairPublic(const Chunk &c, uint64_t headBegin,
                                             uint32_t activeHeads, uint32_t firstSlot)
     {
-        static_assert(!Prepared && BT == 64 && QkvLayout == 0, "Public Prefix pair requires BT64 BHT input");
+        static_assert(!Prepared && BT == 64 && QkvLayout == 0, "Public Prefix pair requires BT64 head-major QKV");
         auto input = r_.template UB<float>(InputBth);
         auto prefix = r_.template UB<float>(PrefixBth);
         auto acc = r_.template UB<float>(Acc);
@@ -713,8 +733,13 @@ public:
             }
             const uint32_t slot = (firstSlot + i) & 1;
             const uint64_t begin = headBegin + i * kHeadsPerWindow + sub_ * Half;
-            LoadHeadMajor(r_.template UB<float>(Local::kBeta + slot * ContextBytes), a_.beta, c, begin, count);
-            LoadHeadMajor(r_.template UB<float>(Local::kG + slot * ContextBytes), a_.rawG, c, begin, count);
+            if constexpr (RawBthPrefix) {
+                LoadTokenMajorGate(r_.template UB<float>(Local::kBeta + slot * ContextBytes), a_.beta, c, begin, count);
+                LoadTokenMajorGate(r_.template UB<float>(Local::kG + slot * ContextBytes), a_.rawG, c, begin, count);
+            } else {
+                LoadHeadMajor(r_.template UB<float>(Local::kBeta + slot * ContextBytes), a_.beta, c, begin, count);
+                LoadHeadMajor(r_.template UB<float>(Local::kG + slot * ContextBytes), a_.rawG, c, begin, count);
+            }
         }
         r_.template Fence<HardEvent::MTE2_V>();
         for (uint32_t i = 0; i < 2; ++i) {

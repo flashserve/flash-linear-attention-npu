@@ -84,7 +84,9 @@ __aicore__ inline void PrepareFullDomain(const __gm__ FlashGdnFwdTilingData &t, 
     args.nt = p.nt;
     args.isVarlen = p.isVarlen;
     // 与独立 Prepare 相同：有效 FP32 beta、自然对数增量 g、无额外激活或归一化。
-    if ((t.tokenMajorMask & 30) == 30) {
+    if (t.tokenMajorMask == 24) {
+        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, 64, 0, false, true>(args);
+    } else if ((t.tokenMajorMask & 30) == 30) {
         GdnUnifiedPrepare::Run<bfloat16_t, false, 128, 64, 1, false, true>(args);
     } else if ((t.tokenMajorMask & 6) == 6) {
         GdnUnifiedPrepare::Run<bfloat16_t, false, 128, 64, 1, false>(args);
@@ -179,7 +181,8 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR b
     // Prepare has a native token-major K/V implementation. Only mixed K/V storage
     // or original token-major scalar gates need workspace conversion.
     const uint64_t kvMask = t.tokenMajorMask & 6;
-    const uint64_t scalarCopies = (t.tokenMajorMask & 30) == 30 ? 0 : (t.tokenMajorMask & 24);
+    const uint64_t scalarCopies = (t.tokenMajorMask & 30) == 30 || t.tokenMajorMask == 24
+        ? 0 : (t.tokenMajorMask & 24);
     const uint64_t copies = scalarCopies | (kvMask == 6 ? 0 : kvMask);
     if (copies) {
         MaterializeFullInputs(t, user, copies, k, v, g, beta);

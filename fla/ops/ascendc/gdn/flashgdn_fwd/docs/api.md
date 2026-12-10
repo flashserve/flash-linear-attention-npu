@@ -21,4 +21,4 @@ npu_flashgdn_fwd(q, k, v, g, beta, *, cu_seqlens=None,
 
 显式 layout 须与 Q/K/V 的 rank 及 cu 是否存在一致，否则 Python 抛出 `ValueError`。省略 layout 时原参数直接进入后端，保留原错误路径。
 
-BNSD/NTD 通过 Python 交换 token/head 轴的 view 适配到现有 BSND/TND ABI，保留 storage、offset 和 stride。连续 head-major Q/K/V 可由现有 kernel 直接读取；尾轴非连续等其他 stride 继续由原 ACLNN 处理。g/beta 采用 token-major 存储时，当前 mask24 路径在融合 kernel 内执行整域门控搬运。
+BNSD/NTD 通过 Python 交换 token/head 轴的 view 适配到现有 BSND/TND ABI，保留 storage、offset 和 stride。连续 head-major Q/K/V 可由现有 kernel 直接读取；尾轴非连续等其他 stride 继续由原 ACLNN 处理。g/beta 采用 token-major 存储；mask24 的候选实现由 Prepare 分块读取，验证进展见工程交接。

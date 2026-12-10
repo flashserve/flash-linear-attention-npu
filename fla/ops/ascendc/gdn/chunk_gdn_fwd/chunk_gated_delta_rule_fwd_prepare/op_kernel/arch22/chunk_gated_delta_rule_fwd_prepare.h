@@ -153,8 +153,8 @@ __aicore__ inline void Run(const Args &args)
     static_assert(V == 128 || V == 256);
     static_assert(BT == 64 || BT == 128);
     static_assert(QkvLayout == 0 || QkvLayout == 1);
-    static_assert(!RawBthPrefix || (!Prepared && QkvLayout == 1),
-        "Raw BTH prefix is an unprepared token-major input path");
+    static_assert(!RawBthPrefix || !Prepared,
+        "Raw BTH prefix requires unprepared scalar gates");
     constexpr uint32_t Window = kHeadsPerWindow;
     const uint64_t g = args.hv / args.hk;
     const auto p = MakeWorkspaceLayout(BT, V, g);
@@ -259,7 +259,7 @@ __aicore__ inline void Run(const Args &args)
             for (uint64_t begin = c.headBegin; begin < c.headEnd;) {
                 const uint32_t windows = static_cast<uint32_t>(Min(2, CeilDiv(c.headEnd - begin, Window)));
                 const bool prefixPair = windows == 2 &&
-                    ((Prepared && vector.CanPrefixPair()) || (RawBthPrefix && BT == 64));
+                    ((Prepared && vector.CanPrefixPair()) || (RawBthPrefix && BT == 64 && QkvLayout == 1));
                 for (uint32_t i = 0; i < windows; ++i) {
                     const uint64_t head = begin + i * Window;
                     const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
