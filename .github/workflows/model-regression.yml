@@ -53,9 +53,8 @@ jobs:
     runs-on: ubuntu-latest
     environment: model-regression-control
     outputs:
-      sha: ${{ steps.snapshot.outputs.sha }}
-      target: ${{ steps.snapshot.outputs.target }}
-      bundle_artifact: ${{ steps.source_bundle.outputs.artifact-id }}
+      sha: ${{ steps.version.outputs.sha }}
+      target: ${{ steps.version.outputs.target }}
       matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
       - uses: actions/checkout@v5
@@ -80,25 +79,9 @@ jobs:
             const target = await resolver.resolve({ github, context,
               source: process.env.MODEL_SOURCE, targetBranch: process.env.TARGET_BRANCH,
               prNumber: process.env.PR_NUMBER, harnessSha: process.env.HARNESS_SHA });
+            core.setOutput('sha', target.sha);
             core.setOutput('target', JSON.stringify(target));
-      - name: 生成固定合并快照
-        id: snapshot
-        env:
-          MODEL_TARGET: ${{ steps.version.outputs.target }}
-        run: |
-          python3 ci/model_cases/source_snapshot.py create \
-            --target "$MODEL_TARGET" --repository "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" \
-            --bundle "$RUNNER_TEMP/model-source/target.bundle"
-      - name: 保存 PR 源码快照
-        id: source_bundle
-        if: inputs.source == 'pr'
-        uses: actions/upload-artifact@v6
-        with:
-          name: model-source-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/model-source/target.bundle
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 30
+            await core.summary.addHeading('待测源码快照').addCodeBlock(JSON.stringify(target, null, 2), 'json').write();
       - id: matrix
         env:
           MODEL_SOURCE: ${{ inputs.source }}
@@ -150,27 +133,12 @@ jobs:
           path: control
           persist-credentials: false
       - name: 检出固定待测源码
-        if: inputs.source == 'branch'
+        if: inputs.source == 'branch' || inputs.source == 'pr'
         uses: actions/checkout@v5
         with:
           ref: ${{ needs.resolve.outputs.sha }}
           path: control/target
           persist-credentials: false
-      - name: 下载本次 PR 源码快照
-        if: inputs.source == 'pr'
-        uses: actions/download-artifact@v6
-        with:
-          artifact-ids: ${{ needs.resolve.outputs.bundle_artifact }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/model-source
-      - name: 校验并还原 PR 源码快照
-        if: inputs.source == 'pr'
-        working-directory: control
-        env:
-          MODEL_TARGET: ${{ needs.resolve.outputs.target }}
-        run: |
-          python3 ci/model_cases/source_snapshot.py restore \
-            --target "$MODEL_TARGET" --bundle "$RUNNER_TEMP/model-source/target.bundle" --checkout target
       - name: 记录测试版本
         env:
           MODEL_TARGET: ${{ needs.resolve.outputs.target }}

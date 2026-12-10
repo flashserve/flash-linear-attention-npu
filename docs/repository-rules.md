@@ -63,7 +63,7 @@ required Code Owners review 保证每个 PR 至少获得一名 Code Owner approv
 
 常规 NPU 冒烟在第 05 项执行 Example/ST 和变更命中的单算子 ATK，不执行 GDN/KDA 模型用例或查询模型 CPU 标杆。ATK 只读本机 `atk-reference/main`，未命中时仅在内存计算，不创建 PR 缓存目录。[登记、缓存与复现](../tests/atk/smoke/README.md)。完整模型清单通过 Actions 的独立[模型回归任务](../ci/model_cases/README.md)手动执行，支持精确发布包版本、main 或 v26.10.0 及以上源码分支，以及面向这些分支的 PR 合并结果。
 
-独立 PR 模型回归以启动时目标分支最新 HEAD 和 PR head 生成一份固定合并快照，供 A2/A5 共用；运行期间 main 或目标版本分支继续合入，不会让本次快照结果失效。此入口始终只读 main CPU 标杆缓存，auto 未命中时仅在本次任务内存中计算，不回写共享缓存。它不改变下述常规 NPU CI 的门禁策略。
+独立 PR 模型回归固定 GitHub 测试合并 SHA，并核对其父提交为启动时目标分支最新 HEAD 和 PR head，供 A2/A5 共用；运行期间 main 或目标版本分支继续合入，不会让本次快照结果失效。此入口始终只读 main CPU 标杆缓存，auto 未命中时仅在本次任务内存中计算，不回写共享缓存。它不改变下述常规 NPU CI 的门禁策略。
 
 检查项的 context 名称、顺序和阶段映射统一维护在 `.github/scripts/npu_ci_checks.json`；触发、默认状态、结果发布、异常收敛和分支保护配置均读取这份定义。非默认目标分支按固定 base commit 读取其定义，尚未迁移的旧分支兼容读取原 workflow 中的 context。默认状态检查或写入异常时，workflow 失败，并尽力将当前及历史 NPU 状态写为 failure，使旧成功结果失效。
 

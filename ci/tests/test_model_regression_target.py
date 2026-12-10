@@ -19,7 +19,7 @@ const github = {rest: {
   pulls: {get: async () => ({data: pr})},
   repos: {
     getBranch: async ({branch}) => ({data: {name: branch, commit: {sha: x.base || 'base'}}}),
-    getCommit: async () => {throw new Error('Must not read the GitHub test merge ref');}
+    getCommit: async () => ({data: {sha: 'merge', parents: (x.parents || ['base','head']).map(sha => ({sha}))}})
   }
 }};
 (async () => {
@@ -43,7 +43,7 @@ const github = {rest: {
     def test_supported_versions_are_numeric(self):
         for branch in ("main", "26.10.0", "v26.10.0", "v26.11.0", "v26.12.0", "v27.1.0"):
             with self.subTest(branch=branch):
-                self.assertEqual(self.run_resolver(branch=branch)["target"]["base_ref"], branch)
+                self.assertEqual(self.run_resolver(branch=branch)["target"]["sha"], "merge")
 
     def test_old_or_nonrelease_branches_are_rejected(self):
         for branch in ("v26.9.1", "26.2.99", "v25.12.0", "v26.11.0-test", "feature/main"):
@@ -57,10 +57,12 @@ const github = {rest: {
         for fields in ({"state":"closed"}, {"merged":True}, {"draft":True}):
             self.assertIn("error", self.run_resolver(pr=fields))
 
-    def test_pins_live_base_and_head_without_github_test_merge(self):
+    def test_merge_must_contain_current_base_and_head_in_order(self):
+        for parents in (["base"], ["head", "base"], ["old", "head"], ["base", "old"]):
+            self.assertIn("error", self.run_resolver(parents=parents))
         self.assertEqual(self.run_resolver()["target"], {
             "source":"pr", "pr_number":1525, "base_ref":"v26.11.0", "base_sha":"base",
-            "head_sha":"head", "harness_sha":"harness"})
+            "head_sha":"head", "sha":"merge", "harness_sha":"harness"})
 
     def test_stale_pr_fails_final_validation(self):
         for flag in ("changeHead", "changeBranch"):
@@ -72,6 +74,7 @@ const github = {rest: {
             with self.subTest(branch=branch):
                 target = self.run_resolver(branch=branch, changeBase=True)["target"]
                 self.assertEqual(target["base_sha"], "base")
+                self.assertEqual(target["sha"], "merge")
                 self.assertEqual(target["harness_sha"], "harness")
 
     def test_branch_and_package_keep_existing_sha_behavior(self):

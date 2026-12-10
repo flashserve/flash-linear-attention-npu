@@ -33,10 +33,14 @@ async function resolve({ github, context, source, targetBranch, prNumber, harnes
   const number = Number(prNumber);
   const pr = await readPr({ github, context, number });
   const { data: branch } = await github.rest.repos.getBranch({ ...context.repo, branch: pr.base.ref });
-  // Pin the live target branch, not the PR payload's possibly older base.sha.
-  // The preparation job creates one merge bundle from these immutable commits.
+  const { data: merge } = await github.rest.repos.getCommit({
+    ...context.repo, ref: `refs/pull/${number}/merge`,
+  });
+  if (merge.parents.length !== 2 || merge.parents[0].sha !== branch.commit.sha || merge.parents[1].sha !== pr.head.sha) {
+    throw new Error('PR 合并快照尚未更新或存在冲突，请在 GitHub 更新合并结果后重新触发。');
+  }
   return { source, pr_number: number, base_ref: pr.base.ref, base_sha: branch.commit.sha,
-    head_sha: pr.head.sha, harness_sha: harnessSha };
+    head_sha: pr.head.sha, sha: merge.sha, harness_sha: harnessSha };
 }
 
 async function validate({ github, context, target }) {

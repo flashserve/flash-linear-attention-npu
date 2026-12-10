@@ -65,10 +65,10 @@ bash ci/model_cases/run_host.sh
 | `MODEL_SERVERS` | 空串 | `workflow.py`；非空时整份覆盖 `MODEL_DEFAULT_SERVERS` | JSON、IP、架构、标签或专用目录非法均失败，不回退默认服务器 |
 | `MODEL_DEFAULT_SERVERS` | Actions Variable `MODEL_REGRESSION_SERVERS`；无内置机器 | `workflow.py`；仅 `MODEL_SERVERS` 为空时使用 | 两者均为空、缺所选平台时失败 |
 | `MODEL_RUNNER_READ_TOKEN` | 同名 Environment Secret；无默认值 | 仅 `workflow.py` 准备阶段调用 runner 只读 API | 缺失、权限不足、网络异常或清单不完整均失败，不跳过唯一性检查 |
-| `MODEL_TARGET` | Actions 准备阶段解析的 JSON；生成快照后增加实际被测 `sha` | `source_snapshot.py` 通过显式 `--target` 接收，设备记录 `source.json`；最终校验及 `workflow.py` 汇总使用同一 job output，不读取宿主覆盖值 | Actions 必填；非法 JSON、缺少快照 SHA 或父提交不符时失败；直接调用报告汇总时未设置则省略来源块 |
+| `MODEL_TARGET` | Actions 准备阶段解析的 JSON，含实际被测 `sha` | 设备记录 `source.json`；最终校验及 `workflow.py` 汇总使用同一 job output，不读取宿主覆盖值 | Actions 必填；非法 JSON、缺少快照 SHA 或父提交不符时失败；直接调用报告汇总时未设置则省略来源块 |
 | `NPU_CI_PR_NUMBER` | 源码构建步骤在 PR 模式设为已校验的 `pr_number`，branch 模式清空 | 工作流先清除继承的 `CI_CPU_REFERENCE_HOST_DIR`，`run_ci_container.sh` 再强制 PR 只读 main；优先于缓存写配置 | PR 编号非正整数在准备阶段失败，不允许用非法值绕过只读策略 |
 
-生命周期：workflow 输入只作用于当前 run，重跑使用本次输入；准备阶段凭据随该步骤结束释放。`MODEL_TARGET` 与 `NPU_CI_PR_NUMBER` 由当前步骤设置，步骤结束即释放；快照及报告 artifact 保留 30 天。容器只接收四个 `CI_MODEL_*` 执行参数，不接收 `MODEL_RUNNER_READ_TOKEN`。skill 的 launcher 环境随远端任务退出结束，本地状态文件仅保存所选配置和报告身份，不保存密码或 token。回退到默认策略时删除可选覆盖，保留必需的版本号、服务器部署配置和读取凭据；禁用独立回归时停止手动分派，无需删除 main CPU 缓存。
+生命周期：workflow 输入只作用于当前 run，重跑使用本次输入；准备阶段凭据随该步骤结束释放。`MODEL_TARGET` 与 `NPU_CI_PR_NUMBER` 由当前步骤设置，步骤结束即释放；报告 artifact 保留 30 天。容器只接收四个 `CI_MODEL_*` 执行参数，不接收 `MODEL_RUNNER_READ_TOKEN`。skill 的 launcher 环境随远端任务退出结束，本地状态文件仅保存所选配置和报告身份，不保存密码或 token。回退到默认策略时删除可选覆盖，保留必需的版本号、服务器部署配置和读取凭据；禁用独立回归时停止手动分派，无需删除 main CPU 缓存。
 
 沿用的内部变量按职责传递，未引入第二套配置来源：
 
@@ -108,16 +108,16 @@ flowchart TD
 
 使用 `source=branch` 和 `target_branch` 验证本仓库现有分支，支持 `main` 和 `v26.10.0` 及更高版本，例如 `v26.11.0`、`v26.12.0`、`v27.1.0`。版本按数字比较，分支须填写远端完整名称。
 
-使用 `source=pr` 和 `pr_number` 验证本仓库开放且已就绪的 PR，目标分支适用同一版本范围，支持 fork 提交。准备阶段默认取目标分支当时最新 HEAD 作为 base，并固定 PR head 和测试代码 SHA。GitHub-hosted 准备 job 使用 Git 2.38 及以上的 `merge-tree` 对这两个固定提交生成一次合并快照，并打包为自包含 Git bundle；合并冲突在 NPU 分派前报错，不依赖 GitHub 可能过期的 `refs/pull/<编号>/merge`。此阶段不检出或执行 PR 代码，也不向仓库写入临时分支或提交。
+使用 `source=pr` 和 `pr_number` 验证本仓库开放且已就绪的 PR，目标分支适用同一版本范围，支持 fork 提交。准备阶段默认取目标分支当时最新 HEAD 作为 base，固定 PR head、GitHub 测试合并 SHA 和本次 main 测试代码 SHA。合并提交的两个父提交须分别匹配启动时的 base 和 head；冲突或 GitHub 合并结果尚未更新时，在 NPU 分派前报错，须等待更新后重新触发。
 
 ```bash
 gh workflow run model-regression.yml --ref main \
   -f source=pr -f pr_number=1525 -f platforms=both -f cache_mode=auto
 ```
 
-两平台下载准备 job 发布的同一个 bundle artifact，离线核对合并 SHA 和两个父提交，再从同一个快照构建 wheel 和 OPP，使用本次 main 工作流 SHA 的完整模型清单和 CPU 标杆。目标分支无需存放模型用例。base、PR head、合并快照与测试代码 SHA 保存到 `source.json` 和任务摘要；模型结果沿用 `head_sha` 字段记录实际被测合并 SHA。
+两平台按准备阶段固定的同一个合并 SHA 检出源码，构建 wheel 和 OPP，使用本次 main 工作流 SHA 的完整模型清单和 CPU 标杆。目标分支无需存放模型用例。base、PR head、合并快照与测试代码 SHA 保存到 `source.json` 和任务摘要；模型结果沿用 `head_sha` 字段记录实际被测合并 SHA。
 
-运行期间 main 或目标版本分支有新合入，不会使本次回归失败，也不会切换测试代码或待测源码。汇总不再读取最新 base SHA，但仍检查 PR 开放/非草稿状态、PR head 和目标分支名称；PR 自身更新或改投其他分支时须重新触发。复用成功准备 job 的失败 job 重跑通过固定 artifact ID 下载原快照；重新执行准备 job 则重新固定版本并生成新快照。
+运行期间 main 或目标版本分支有新合入，不会使本次回归失败，也不会切换测试代码或待测源码。汇总不再读取最新 base SHA，但仍检查 PR 开放/非草稿状态、PR head 和目标分支名称；PR 自身更新或改投其他分支时须重新触发。
 
 源码模式在所选 A2/A5 镜像中构建，沿用 main CPU 缓存。旧版本若缺少模型所需接口或构建失败，会在日志和汇总中报告失败。包版本模式的输入和执行方式见上文。
 

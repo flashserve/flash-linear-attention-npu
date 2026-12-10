@@ -45,22 +45,11 @@ class BranchModelWorkflowTest(unittest.TestCase):
         self.assertEqual(inputs["pr_number"]["type"], "string")
         steps = workflow["jobs"]["models"]["steps"]
         target = next(s for s in steps if s.get("with", {}).get("path") == "control/target")
-        self.assertEqual(target["if"], "inputs.source == 'branch'")
+        self.assertEqual(target["if"], "inputs.source == 'branch' || inputs.source == 'pr'")
         prepare = workflow["jobs"]["resolve"]
-        self.assertEqual(prepare["outputs"]["sha"], "${{ steps.snapshot.outputs.sha }}")
-        self.assertEqual(prepare["outputs"]["target"], "${{ steps.snapshot.outputs.target }}")
-        upload = next(s for s in prepare["steps"] if s.get("id") == "source_bundle")
-        self.assertEqual(upload["if"], "inputs.source == 'pr'")
-        self.assertEqual(upload["with"]["if-no-files-found"], "error")
-        download = next(s for s in steps if s.get("uses", "").startswith("actions/download-artifact@"))
-        # Failed-job retries must reuse the prepared artifact, even in a new attempt.
-        self.assertEqual(download["with"]["artifact-ids"], "${{ needs.resolve.outputs.bundle_artifact }}")
-        self.assertEqual(prepare["outputs"]["bundle_artifact"], "${{ steps.source_bundle.outputs.artifact-id }}")
-        restore = next(s for s in steps if "source_snapshot.py restore" in s.get("run", ""))
-        self.assertEqual(restore["if"], "inputs.source == 'pr'")
-        self.assertEqual(restore["env"]["MODEL_TARGET"], "${{ needs.resolve.outputs.target }}")
-        self.assertEqual(restore["working-directory"], "control")
-        self.assertLess(steps.index(download), steps.index(restore))
+        self.assertEqual(prepare["outputs"]["sha"], "${{ steps.version.outputs.sha }}")
+        self.assertEqual(prepare["outputs"]["target"], "${{ steps.version.outputs.target }}")
+        self.assertEqual(target["with"]["ref"], "${{ needs.resolve.outputs.sha }}")
         summary = workflow["jobs"]["summarize"]["steps"]
         check = next(s for s in summary if s.get("if") == "inputs.source == 'pr'")
         self.assertIn("resolver.validate", check["with"]["script"])
