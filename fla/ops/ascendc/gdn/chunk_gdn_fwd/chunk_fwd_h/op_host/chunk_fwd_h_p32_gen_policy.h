@@ -9,7 +9,7 @@ namespace optiling {
 
 inline int UseFwdHP32Gen(bool arch22, bool keyGateOnly, bool fp32Caches, bool ndCaches,
                          bool denseBnsd, bool noSequenceMetadata,
-                         bool varlenHeadMajor, bool nonemptyVarlen, bool fp32State,
+                         bool varlenHeadMajor, bool validVarlen, bool fp32State,
                          bool stateVFirst, bool saveNewValue, int64_t batch,
                          int64_t headsK, int64_t headsV, int64_t tokens, int64_t chunk,
                          int64_t k, int64_t v)
@@ -23,15 +23,15 @@ inline int UseFwdHP32Gen(bool arch22, bool keyGateOnly, bool fp32Caches, bool nd
     }
     // The first packed Cube qualification reuses the proven aligned K64/N64
     // body with sequence-local token and global chunk addressing. The host
-    // supplies positive per-sequence chunk counts; empty sequences retain the
-    // existing general route until its state-only contract is implemented.
-    if (varlenHeadMajor && nonemptyVarlen && k == 64 && v == 64) {
+    // supplies nonnegative chunk counts. Empty tasks use a state-only AIV
+    // copy and both sides skip the nonempty cross-core transaction.
+    if (varlenHeadMajor && validVarlen && k == 64 && v == 64) {
         return 9;
     }
-    if (varlenHeadMajor && nonemptyVarlen && k == 60 && v == 60) return 12;
-    if (varlenHeadMajor && nonemptyVarlen && k == 100 && v == 100) return 13;
-    if (varlenHeadMajor && nonemptyVarlen && k == 64 && v == 32) return 14;
-    if (varlenHeadMajor && nonemptyVarlen && k == 128 && v == 128) return 15;
+    if (varlenHeadMajor && validVarlen && k == 60 && v == 60) return 12;
+    if (varlenHeadMajor && validVarlen && k == 100 && v == 100) return 13;
+    if (varlenHeadMajor && validVarlen && k == 64 && v == 32) return 14;
+    if (varlenHeadMajor && validVarlen && k == 128 && v == 128) return 15;
     if (!denseBnsd || !noSequenceMetadata) return 0;
     if (k == 64 && v == 64) {
         return 1; // K64/N64

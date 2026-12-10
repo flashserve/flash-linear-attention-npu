@@ -621,7 +621,8 @@ aclnnStatus CheckOutputShapes(const ChunkKdaFwdParams &params, const KdaShapeInf
     return ACLNN_SUCCESS;
 }
 
-aclnnStatus CheckParams(const ChunkKdaFwdParams &params, KdaFwdLayout &layout, KdaShapeInfo &info)
+aclnnStatus CheckParams(const ChunkKdaFwdParams &params, KdaFwdLayout &layout, KdaShapeInfo &info,
+                       bool allowEmptyPacked = false)
 {
     // q/k/v/g/beta 已在两个入口处逐个判空并报出具体参数名，这里不再重复。
     if (!(params.attnOut != nullptr)) {
@@ -653,7 +654,10 @@ aclnnStatus CheckParams(const ChunkKdaFwdParams &params, KdaFwdLayout &layout, K
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "B", std::to_string(info.batch), "batch dimension must be greater than 0");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (!(info.seqlen > 0)) {
+    const bool arch22 = GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2201;
+    const bool emptyPacked = allowEmptyPacked && arch22 && params.chunkSize == 64 &&
+        params.cuSeqlensOptional != nullptr && info.seqlen == 0;
+    if (!(info.seqlen > 0 || emptyPacked)) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "T", std::to_string(info.seqlen), "sequence length must be greater than 0");
         return ACLNN_ERR_PARAM_INVALID;
     }
@@ -671,7 +675,6 @@ aclnnStatus CheckParams(const ChunkKdaFwdParams &params, KdaFwdLayout &layout, K
     }
     // K/V 仅支持 K=V=64 与 K=V=128 两档，不支持混合档（如 K=64/V=128）或
     // 其它取值；报错打印实际 K/V，便于调用方直接定位 shape。
-    const bool arch22 = GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2201;
     const bool equalPair = info.kDim == info.vDim && (info.kDim == 60 || info.kDim == 64 ||
         info.kDim == 100 || info.kDim == 128 || info.kDim == 256);
     const bool kvDimSupported = arch22
@@ -716,6 +719,21 @@ aclnnStatus CheckParams(const ChunkKdaFwdParams &params, KdaFwdLayout &layout, K
     // 归一化 / gate 开关约束：epsilon 只在 in-kernel L2 norm 时参与计算，
     // allowNegEigval 依赖 in-kernel beta sigmoid。
     const float epsilonFp32 = static_cast<float>(params.epsilon);
+    // Prepare normally validates these float attributes. The packed T0 path
+    // must retain the same checks before bypassing all three compute stages.
+    if (!std::isfinite(static_cast<float>(params.scale)) ||
+        !std::isfinite(static_cast<float>(params.lowerBound))) {
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(OP_NAME, "scale,lowerBound",
+            std::to_string(params.scale) + "," + std::to_string(params.lowerBound),
+            "scale and lowerBound must be finite after float conversion");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    const float lowerBoundFp32 = static_cast<float>(params.lowerBound);
+    if (params.safeGate && !(lowerBoundFp32 >= -5.0F && lowerBoundFp32 < 0.0F)) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "lowerBound",
+            std::to_string(params.lowerBound), "safeGate requires float lowerBound in [-5, 0)");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
     if (!(std::isfinite(epsilonFp32) && epsilonFp32 > 0.0F)) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "epsilon", std::to_string(params.epsilon), "epsilon must be a positive finite number");
         return ACLNN_ERR_PARAM_INVALID;
@@ -857,9 +875,9 @@ bool CanUseKdaFwdV2Path(const ChunkKdaFwdParams &params, const KdaShapeInfo &inf
         (!info.isRank3 || params.cuSeqlensOptional != nullptr))) {
         return false;
     }
-    // Finalize currently requires strictly increasing cu_seqlens. The
-    // standalone Prepare entry accepts empty segments, which have no work.
-    if (params.cuSeqlensOptional != nullptr) {
+    // Only the repaired A2/A3 C64 chain accepts empty segments here.
+    // Other platforms retain their existing qualification.
+    if (!arch22 && params.cuSeqlensOptional != nullptr) {
         const aclIntArray *cuSeqlens = params.cuSeqlensOptional;
         for (size_t idx = 0; idx + 1 < cuSeqlens->Size(); ++idx) {
             if ((*cuSeqlens)[idx] >= (*cuSeqlens)[idx + 1]) {
@@ -1395,14 +1413,19 @@ aclnnStatus aclnnChunkKdaFwdV2GetWorkspaceSize(
     KdaFwdLayout parsedLayout = KdaFwdLayout::BSND;
     KdaShapeInfo info;
     {
-        const aclnnStatus checkStatus = CheckParams(params, parsedLayout, info);
+        const aclnnStatus checkStatus = CheckParams(params, parsedLayout, info, true);
         if (checkStatus != ACLNN_SUCCESS) {
             return checkStatus;
         }
     };
-    const aclnnStatus contigInputs = ContiguousInputs(params, executorPtr);
-    if (contigInputs != ACLNN_SUCCESS) {
-        return contigInputs;
+    // With no tokens and no final state, no input values are consumed. In
+    // particular, do not copy a strided h0/A_log merely to discard it. All
+    // descriptor and scalar validation above still executes.
+    if (info.seqlen != 0 || params.finalStateOut != nullptr) {
+        const aclnnStatus contigInputs = ContiguousInputs(params, executorPtr);
+        if (contigInputs != ACLNN_SUCCESS) {
+            return contigInputs;
+        }
     }
 
     // V2 只实现三个独立算子的组合路径；场景不满足时由 Python 入口回落到

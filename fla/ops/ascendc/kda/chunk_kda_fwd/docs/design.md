@@ -1,6 +1,28 @@
 # ChunkKdaFwd 设计
 
+## 2026-12-05 F01 公共边界差异
+
+本差异按方案规则V2，只增加Python输入转换，不改变现有Prepare/FwdH/Finalize
+的Cube流水、任务映射、L1/UB/L0、GM workspace、双head/generation、事件与排空。
+接口以[api.md](api.md)为准。A2/A3 C64在padding资格判断之前，分别把FP16 g/beta
+转为FP32临时张量，随后复用现有完整三段；直接native别名共享同一helper。
+公开入口已经转换时，native看到FP32保持原对象，不会二次copy。
+不转换QKV、不修改原输入、不改变BF16旧路径和caller-owned缓存。
+
+转换属于框架Vector任务，临时量由PyTorch在当前stream管理；g、beta各存活至三段
+消费完成，其allocator stream语义沿用普通框架张量。无Host同步或新全局barrier。
+读取FP16并写FP32的额外流量为每个被转换元素6字节，临时内存4字节；全FP32为0。
+有限FP16到FP32精确，不新增有限值扫描；Inf/NaN沿框架cast传播。
+三主要case所有转换计入完整调用边界，实测精度、任务数与性能仍以validation记录为准。
+
 ## 目标
+
+F02默认参数与CPU metadata差异仍为纯Python适配：public/native共用
+`_kda_forward_defaults`，在任何padding前按逻辑K解析scale，保留0、负值及exp2 None→True。
+`_kda_forward_cpu_offsets`在提供CPU副本时只读Host值和device shape/dtype；CPU矛盾拒绝，
+设备值一致性由调用者负责，不新增D2H比对。public将Host列表交pad/native，native才生成
+canonical chunk indices，避免提前生成显式indices使原padding资格失效。
+三段kernel/Host/schema/资源/事件保持；metadata构造和必要框架拷贝计入完整边界。
 
 1. 顶层接口对齐非 CP 的 FLA `chunk_kda_fwd`。
 2. 顶层 `chunk_kda_fwd` 不新增公开算子原型；chunk=64 的 A5 快路径复用既有 `ChunkKdaFwd`

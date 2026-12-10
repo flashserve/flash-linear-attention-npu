@@ -9,7 +9,7 @@ Stable-ABI launcher 与 ctypes 两条后端共用这一签名）。
 from fla_npu.ops.ascendc import chunk_kda_fwd
 
 outputs = chunk_kda_fwd(
-    q, k, v, g, beta, scale, chunk_size,
+    q, k, v, g, beta, scale=None, chunk_size=64,
     layout="BSND",
     initial_state=None,
     output_final_state=False,
@@ -34,6 +34,7 @@ outputs = chunk_kda_fwd(
     q_rstd_out=None,
     k_rstd_out=None,
     beta_eff_out=None,
+    cu_seqlens_cpu=None,
 )
 ```
 
@@ -43,32 +44,42 @@ outputs = chunk_kda_fwd(
 | --- | --- | --- | --- |
 | `q` / `k` | 必选 | 输入 layout 对应 Shape；FP16/BF16 | query / key；三算子组合场景要求 BF16 |
 | `v` | 必选 | 与 `q` 同 dtype | value |
-| `g` | 必选 | 去掉 V 维的 Shape（含 K 维）；FP32/BF16 | raw gate，或已激活的自然对数 gate |
-| `beta` | 必选 | 去掉 K 维的 Shape；FP32/BF16 | delta 系数 |
-| `scale` | 必选 | float | attention scale |
+| `g` | 必选 | 去掉 V 维的 Shape（含 K 维）；FP32/BF16；A2/A3 C64另接FP16 | raw gate，或已激活的自然对数 gate；FP16由Python边界精确提升FP32 |
+| `beta` | 必选 | 去掉 K 维的 Shape；FP32/BF16；A2/A3 C64另接FP16 | delta 系数；与g独立，FP16由Python边界精确提升FP32 |
+| `scale` | `None` | float / None | 省略或None为逻辑K**-0.5，先于padding解析；显式0及自定义正负值保留 |
 | `chunk_size` | `64` | int | 分块长度；支持 `64`（三段式）与 `32`（单 kernel 大融合，见下），其它取值参数校验阶段返回 `ACLNN_ERR_PARAM_INVALID` |
 | `layout` | `"BSND"` | str | `BSND`/`BNSD`/`TND`/`NTD`，只解释输入 |
-| `initial_state` | `None` | `[N,H_v,K,V]` 或 `state_v_first=true` 时 `[N,H_v,V,K]`；FP32 | 算子就地更新，第 12 个返回值就是它本身 |
+| `initial_state` | `None` | `[N,H_v,K,V]` 或 `state_v_first=true` 时 `[N,H_v,V,K]`；FP32 | 输入保持不变，第12个返回值透传它本身；末态为独立输出 |
 | `output_final_state` | `False` | bool | 控制第 2 槽 `final_state` 是否返回 |
 | `cu_seqlens` | `None` | `[N+1]`；INT64 | 变长序列边界 |
+| `cu_seqlens_cpu` | `None` | CPU int32/int64一维Tensor或整数list/tuple | eager复用CPU边界，须同时提供cu_seqlens；见下文一致性责任 |
 | `chunk_indices` | `None` | `[2*N_c]`；INT64 | canonical chunk 顺序；只给 `cu_seqlens` 时按 `chunk_size` 自动生成 |
 | `safe_gate` | `False` | bool | 走 safe gate 形式 |
 | `lower_bound` | `None` | float | safe gate 下界，缺省等价 `-5.0` |
 | `use_gate_in_kernel` | `False` | bool | `true` 时 kernel 内用 `A_log`/`dt_bias` 算 gate |
-| `A_log` | `None` | `[H_v]`；FP32 | `use_gate_in_kernel=true` 时必选 |
+| `A_log` | `None` | `[H_v]`；FP32 | A2/A3 C64 raw gate省略时指数系数为1；其它路线沿原资格 |
 | `dt_bias` | `None` | `[H_v*K]`；FP32 | gate bias |
 | `disable_recompute` | `False` | bool | `true` 时返回反向所需的 `w/u/qg/kg/v_new`（见返回策略） |
 | `return_intermediate_states` | `False` | bool | `true` 时额外返回 `h` |
 | `state_v_first` | `False` | bool | state 末两维顺序 |
-| `epsilon` | `1e-6` | float | 仅 `use_qk_l2norm_in_kernel=true` 时参与 rsqrt |
+| `epsilon` | `1e-6` | float / None | None等价1e-6；仅 `use_qk_l2norm_in_kernel=true` 时参与 rsqrt |
 | `use_qk_l2norm_in_kernel` | `False` | bool | `true` 时 kernel 内做 q/k 归一化，并产出 `q_hat/k_hat/q_rstd/k_rstd` |
 | `use_beta_sigmoid_in_kernel` | `False` | bool | `true` 时 kernel 内做 `sigmoid(beta)`，并产出 `beta_eff` |
 | `allow_neg_eigval` | `False` | bool | `true` 时必须同时 `use_beta_sigmoid_in_kernel=true` |
-| `use_exp2` | `True` | bool | 门控走 `exp2`；`false` 时走自然指数 |
+| `use_exp2` | `True` | bool / None | None仍为True；门控走 `exp2`，`false` 时走自然指数 |
 | `q_hat_out` / `k_hat_out` | `None` | `[B,HK,T,D]`（packed `[HK,T,D]`）；与 q/k 同 dtype | 传入即导出归一化后的 q/k |
 | `q_rstd_out` / `k_rstd_out` | `None` | `[B,HK,T]`（packed `[HK,T]`）；FP32 | 传入即导出 rstd；`use_qk_l2norm_in_kernel=false` 时不产出 |
 | `beta_eff_out` | `None` | `[B,HV,T]`（packed `[HV,T]`）；FP32 | 传入即导出生效 beta；`use_beta_sigmoid_in_kernel=false` 时不产出 |
 
+`cu_seqlens_cpu`只在eager Python边界使用，不增加C++ schema字段。检查CPU副本的整型、
+rank、长度、非递减、0/逻辑token数端点、设备整型容量和h0序列数；已在Host的
+cu_seqlens若逐值不一致则拒绝。设备Tensor只检查shape/dtype，不为比较值再次D2H：
+设备值与CPU副本一致由调用者负责，与冻结上游优先CPU副本的责任相同。
+规范化后传Host int64与canonical indices；Graph replay不在本轮范围。A2/A3 C64的
+混合空段及packed总T0语义见下文，不能将非递减资格外推到其它平台。
+缺省参数在public/native共用helper、逻辑维数上解析，padding后不会重取物理K。
+
+下面历史平台限制段不替代A2/A3 C64当前已测范围，具体见validation.md的F01/F02记录。
 `epsilon` / `use_qk_l2norm_in_kernel` / `use_beta_sigmoid_in_kernel` / `allow_neg_eigval` /
 `use_exp2` 取非默认值时，chunk64 调用必须落在三算子组合场景（BF16 q/k/v、`K=V=128`、
 `chunk_size=64`）；chunk32 则必须取下文规定的 fused 固定组合。其它场景由 Python 入口在
@@ -112,7 +123,7 @@ outputs = chunk_kda_fwd(
 | 4 | `Akk` | `chunk_size=64`；chunk32 不导出，返回 `None` | head-major |
 | 5–9 | `w` / `u` / `qg` / `kg` / `v_new` | chunk64 且 `disable_recompute=true`；chunk32 返回 `None` | head-major |
 | 10 | `h` | chunk64 且 `disable_recompute=true` 或 `return_intermediate_states=true`；chunk32 返回 `None` | sequence-major |
-| 11 | `initial_state` | 始终 | Python 层对入参 `initial_state` 的原对象透传（算子就地更新），不是 aclnn 输出 |
+| 11 | `initial_state` | 始终 | Python 层对入参 `initial_state` 的原对象透传（输入保持不变），不是 aclnn 输出 |
 
 保留策略与 fla-org
 [`chunk_kda_fwd`](https://github.com/fla-org/flash-linear-attention/blob/0f0f0c97af39343855b43bbbaddcedfda5cb9d77/fla/ops/kda/chunk_fwd.py)
@@ -172,9 +183,16 @@ fla-org 的 `l2norm_fwd` → `save_for_backward` → `l2norm_bwd` 一致。配�
 取值（含 `V=256`）都在参数校验阶段返回 `ACLNN_ERR_PARAM_INVALID`，报错文本会打印实际的
 `Kdim/Vdim`；Python 入口在发起调用前给出同一条约束说明。
 
-空 tensor 契约：`B` 或序列长度（TND/NTD 为总 token 数）为 0 时同样在参数校验阶段返回
-`ACLNN_ERR_PARAM_INVALID`，报错文本会指明是 batch 维还是序列维为 0；host 侧不会把空
-tensor 交给 tiling，因此调用方不会只拿到缺少参数上下文的错误码。
+空 tensor 契约：`B=0`仍拒绝。A2/A3 V2/C64、存在合法全零`cu_seqlens`的packed总T0，
+先完整执行公共参数和输出槽校验，再短路三段；无cu的dense T0及其它平台保持拒绝。
+此时o和所有存在的cache按普通合同分配零token/零真实chunk形状；ht关闭不初始化状态，
+ht打开时有h0则整状态raw copy到独立ht，无h0则整状态初始化为0；尾槽仍原h0引用。
+没有每sequence的Host launch或Fill。h0的负零/subnormal位在空态复制中保持。
+
+总T>0混合空段同样只开放A2/A3 C64现有路线：cu非递减，sequence id不压缩；
+空段没有Prepare/Finalize真实chunk，也不占h的chunk轴，ht对应原序列槽为h0/0。
+各有工作量的Prepare/FwdH/Finalize仍各一个计算launch。支持声明以validation.md记录
+的实测范围为限；K100与K128已登记数值失败继续阻止整体交付。
 
 ## aclnn
 
@@ -249,7 +267,9 @@ aclnn L2 只描述张量与算法契约，不接收或解释 autograd 重计算�
 | chunk64 三算子组合 | `aclnnChunkKdaFwdV2GetWorkspaceSize` | `ChunkKdaFwdPrepare -> ChunkFwdH -> ChunkKdaFwdFinalize`，由 5 个可选开关控制 |
 | chunk32 大融合 | `aclnnChunkKdaFwdV2GetWorkspaceSize`（唯一入口；V1 对 chunk_size=32 明确拒绝） | `RunChunkKdaFwd32Fused -> l0op::KdaChunkForwardFused -> ChunkKdaFwdFused`，核内 L2 norm/beta sigmoid/safe gate |
 
-chunk64 V2 支持范围：`q/k/v` 为 BF16、`K=V=128`、`chunk_size=64`、公开输出连续、
+以下为其它平台的历史chunk64 V2范围；A2/A3 C64使用本文开头六KV与三dtype资格，
+复用现有Cube路线并允许上述混合空段/packed T0，不退回慢general。
+其它平台chunk64 V2支持范围：`q/k/v` 为 BF16、`K=V=128`、`chunk_size=64`、公开输出连续、
 `cu_seqlens` 严格递增；不满足时返回 `ACLNN_ERR_PARAM_INVALID`（提示改用融合入口）。
 Python 在该场景按既有工作量/开关规则优先调用 V2，其余 chunk64 场景回落到
 `aclnnChunkKdaFwd`。chunk32 因强制核内 L2 norm 和 beta sigmoid，Python 总是选择 V2；

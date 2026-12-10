@@ -7,6 +7,7 @@ import inspect
 import json
 import os
 import statistics
+import subprocess
 import time
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from fla_npu.ops.ascendc._kda_c64_pad_reuse import eligible
 from fla.ops.kda.chunk import chunk_kda
 from fla.ops.kda.naive import naive_recurrent_kda
 from fla.utils import assert_close
+from fla.utils.env import FLA_CI_ENV
 from fla.utils.ascend_ub_manager import get_ub_manager
 
 
@@ -53,6 +55,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--pair", type=int, required=True)
     p.add_argument("--dtype", choices=("bf16", "fp16", "fp32"), required=True)
+    p.add_argument("--g-dtype", choices=("fp16", "fp32"), default="fp32")
+    p.add_argument("--beta-dtype", choices=("fp16", "fp32"), default="fp32")
     p.add_argument("--rows", type=int, required=True)
     p.add_argument("--heads", type=int, required=True)
     p.add_argument("--lengths")
@@ -65,8 +69,11 @@ def main():
     p.add_argument("--profile", action="store_true")
     p.add_argument("--warmup", type=int, default=3)
     p.add_argument("--rounds", type=int, default=4)
+    p.add_argument("--expected-ub-bytes", type=int)
     p.add_argument("--output", type=Path, required=True)
     a = p.parse_args()
+    assert not FLA_CI_ENV, "precision acceptance requires the original strict assertion branch"
+    torch.set_num_threads(1)
     torch.npu.set_device(a.device)
     torch.manual_seed(20261201)
     kd, vd = PAIRS[a.pair]
@@ -82,8 +89,8 @@ def main():
     q = torch.randn((*shape, kd), dtype=dtype).npu()
     k = torch.randn_like(q)
     v = torch.randn((*shape, vd), dtype=dtype).npu()
-    g = torch.full_like(q, -0.02, dtype=torch.float32)
-    beta = torch.full(shape, 0.25, dtype=torch.float32, device=q.device)
+    g = torch.full_like(q, -0.02, dtype=getattr(torch, "float16" if a.g_dtype == "fp16" else "float32"))
+    beta = torch.full(shape, 0.25, dtype=getattr(torch, "float16" if a.beta_dtype == "fp16" else "float32"), device=q.device)
     h0 = torch.randn((len(lengths), a.heads, kd, vd),
                      dtype=torch.float32, device=q.device) * 0.05
     scale = kd ** -0.5 if a.scale is None else a.scale
@@ -128,6 +135,10 @@ def main():
 
     a.output.mkdir(parents=True, exist_ok=True)
     report = {"pair": [kd, vd], "dtype": a.dtype, "mode": a.mode,
+              "g_dtype": a.g_dtype, "beta_dtype": a.beta_dtype,
+              "assert_policy": {"FLA_CI_ENV_env": os.getenv("FLA_CI_ENV"), "FLA_CI_ENV_evaluated": bool(FLA_CI_ENV), "ratio": 0.005, "err_atol": 1e-6, "warning": False},
+              "input_sha256": {name: hashlib.sha256(t.cpu().contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
+                               for name, t in (("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta), ("h0", h0))},
               "rows": a.rows, "heads": a.heads,
               "lengths": lengths if packed else None, "scale": scale,
               "slots": a.slots, "checks": {}, "eligible": eligible(
@@ -136,6 +147,9 @@ def main():
               "ub_capacity_bytes": get_ub_manager().ub_capacity_bytes,
               "ub_override_bits": os.getenv("ASCEND_UB_CAPACITY_BITS"),
               "triton_source": inspect.getsourcefile(inspect.unwrap(chunk_kda))}
+    if a.expected_ub_bytes is not None:
+        assert report["ub_capacity_bytes"] == a.expected_ub_bytes, report["ub_capacity_bytes"]
+    report["device_occupancy_before"] = subprocess.check_output(["npu-smi", "info"], text=True)
     with torch.no_grad():
         n, nslots = native()
         pval, pslots = padded()
@@ -241,6 +255,7 @@ def main():
                     report["benchmark"][label][field] = {
                         "min": min(vals), "median": statistics.median(vals),
                         "max": max(vals), "n": len(vals)}
+    report["device_occupancy_after"] = subprocess.check_output(["npu-smi", "info"], text=True)
     (a.output / "result.json").write_text(json.dumps(report, indent=2))
     print(json.dumps(report), flush=True)
     if not report["passed"]:

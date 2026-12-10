@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Tianjin University, Ltd. SPDX-License-Identifier: BSD-3-Clause
 #pragma once
 #include "cube.h"
+#include "../chunk_fwd_h_empty_state.h"
 #ifndef FWDH_D_BLOCK_PIPELINE
 #define FWDH_D_BLOCK_PIPELINE 0
 #endif
@@ -133,16 +134,9 @@ public:
         using namespace AscendC;
         if(w.chunks==0) {
             if(lane<w.active && a.final) {
-                if(a.initial) {
-                    for(uint32_t row=0;row<256;row+=16) {
-                        auto in=in_.AllocTensor<float>();
-                        Read(in,Offset(a.initial,w.State(a,lane)+row*256),16,256);
-                        in_.EnQue(in);in=in_.DeQue<float>();
-                        Adds(state_[row*64],in,0.f,1024);in_.FreeTensor(in);
-                    }
-                } else Duplicate(state_,0.f,16384);
-                PipeBarrier<PIPE_V>();
-                StoreState(Offset(a.final,w.State(a,lane)));
+                EmptyState::Copy<64>(pipe_,in_,
+                    a.initial?Offset(a.initial,w.State(a,lane)):nullptr,
+                    Offset(a.final,w.State(a,lane)),256,256,64);
             }
             return;
         }

@@ -54,13 +54,15 @@ class Cube {
         cp.srcDValue = as;
         cp.dstNzC0Stride = ta ? PACKET_K : m;
         DataCopy(al, ag[ta ? uint64_t(begin) * as : begin], cp);
-        cp.nValue = validK;
-        cp.dValue = validN;
-        cp.srcDValue = bs;
-        // C0 groups span the complete 64-row reduction. Using N here only
-        // worked when N==64; N32 overlapped groups at a 32-row pitch.
-        cp.dstNzC0Stride = PACKET_K;
-        DataCopy(bl, bg[uint64_t(begin) * bs], cp);
+        if (!(residentRight_ && Q == 128 && N == 64)) {
+            cp.nValue = validK;
+            cp.dValue = validN;
+            cp.srcDValue = bs;
+            // C0 groups span the complete 64-row reduction. Using N here only
+            // worked when N==64; N32 overlapped groups at a 32-row pitch.
+            cp.dstNzC0Stride = PACKET_K;
+            DataCopy(bl, bg[uint64_t(begin) * bs], cp);
+        }
         SetFlag<HardEvent::MTE2_MTE1>(l1Ready_[slot]);
     }
 

@@ -5,6 +5,7 @@
 // ADAPT = zero-pad VALIDN into N and keep a private [Q,N] H snapshot for the Cube.
 // Cross-core protocol and FP32 math follow the validated fwdh256/probe.h.
 #include "cube.h"
+#include "../chunk_fwd_h_empty_state.h"
 #ifndef FWDH_D_BLOCK_PIPELINE
 #define FWDH_D_BLOCK_PIPELINE 1
 #endif
@@ -260,6 +261,14 @@ public:
     __aicore__ inline void Run(const Args &a, const Work<Q, N, VALIDN, ADAPT> &w,
                                uint32_t core, uint32_t lane) {
         using namespace AscendC;
+        if(w.chunks==0) {
+            if(lane<w.active && a.final) {
+                EmptyState::Copy<N>(pipe_,in_,
+                    a.initial?Offset(a.initial,w.State(a)):nullptr,
+                    Offset(a.final,w.State(a)),a.kdim,a.vdim,VALIDN);
+            }
+            return;
+        }
         const bool active = lane < w.active;
         // Full per-core record stride: P + right + D + control, plus the adapter
         // regions (Hprivate + reserved Wpack/kgpack) when ADAPT.

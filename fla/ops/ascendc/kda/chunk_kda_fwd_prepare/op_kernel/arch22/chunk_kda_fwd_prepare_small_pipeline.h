@@ -36,13 +36,10 @@ public:
             CrossCoreWaitFlag<0x2, PIPE_MTE3>(6 + slot); // record free
             if (work.rows && work.active[lane]) vector_.Prepare(work, lane, slot);
             CrossCoreSetFlag<0x2, PIPE_MTE3>(slot); // two-AIV payload join
-            if (work.rows && work.active[lane]) vector_.Rhs(work, lane, slot);
-            CrossCoreSetFlag<0x2, PIPE_MTE3>(8 + slot); // two-AIV RHS join
-
             // The previous generation's W/U tail relay uses its own record.
-            // Current Prepare/RHS is already published, so this wait does
-            // not prevent Vector/Cube overlap; the current raw buffer is not
-            // needed until after this consumer retires.
+            // Current Prepare is published. Retire the previous tail before
+            // RHS so Cube can consume this payload while RHS is produced.
+            // TailStore's raw/conversion scratch is refilled by RHS below.
             if (generation && needsTail_) {
                 const uint32_t previous = (generation - 1) & 1;
                 const Work old = Describe(args_, job - args_.tiling.usedCoreNum);
@@ -51,6 +48,9 @@ public:
                     vector_.TailStore(old, lane, previous);
                 CrossCoreSetFlag<0x2, PIPE_MTE3>(12 + previous); // consumed
             }
+
+            if (work.rows && work.active[lane]) vector_.Rhs(work, lane, slot);
+            CrossCoreSetFlag<0x2, PIPE_MTE3>(8 + slot); // two-AIV RHS join
 
             CrossCoreWaitFlag<0x2, PIPE_MTE2>(2 + slot); // score raw ready
             if (work.rows && work.active[lane]) vector_.Lower(work, lane, slot);

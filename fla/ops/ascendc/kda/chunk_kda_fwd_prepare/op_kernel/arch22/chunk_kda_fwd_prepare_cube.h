@@ -4,7 +4,7 @@
 namespace KdaPrepare::Arch22 {
 constexpr FixpipeConfig NzOutput={CO2Layout::NZ,false};
 template<uint32_t Norm,uint32_t Gate> class Cube {
-    const PrepareKernelArgs &a_;TPipe *pipe_;uint32_t core_,slot_;bool identityReady_[2],leafFast_[2];Work w_;
+    const PrepareKernelArgs &a_;const LegacyRecord record_;TPipe *pipe_;uint32_t core_,slot_;bool identityReady_[2],leafFast_[2];Work w_;
     TBuf<TPosition::A1> l1_;TBuf<TPosition::A2> la_;
     TBuf<TPosition::B2> lb_;TBuf<TPosition::CO1> lc_;
     TEventID copyReady_,loadReady_,abFree_[2],matrixReady_,cFree_,l1Ready_,laneFree_[2],scoreReleased_;
@@ -41,9 +41,50 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
         p.dilationFilterW=1;p.dilationFilterH=1;p.enTranspose=true;
         LoadData(dst,src,p);
     }
+    __aicore__ inline void FixedScores(uint32_t lane,uint64_t base) {
+        auto payload=Gm<bfloat16_t>(a_.workspace+base);
+        auto zero=Gm<bfloat16_t>(a_.workspace+base+record_.zero);
+        auto A=la_.Get<bfloat16_t>(),B=lb_.Get<bfloat16_t>();auto C=lc_.Get<float>();
+        uint32_t minusRows=0;
+        for(uint32_t begin=0;begin<w_.rows;begin+=8) {
+            const uint32_t end=w_.rows-begin<8?w_.rows:begin+8,len=end-begin,n=((end+15)/16)*16;
+            CopyNz(L1(lane),zero,16,128,16);
+            CopyNz(L1(lane,0x1000),zero,16,128,16);
+            CopyNz(L1(lane,0x2000),zero,n,128,n);PipeBarrier<PIPE_MTE2>();
+            CopyNz(L1(lane),payload[begin*128],len,128,16);
+            CopyNz(L1(lane,0x1000),payload[8192+begin*128],len,128,16);
+            CopyNz(L1(lane,0x2000),payload[16384+minusRows*128],end,128,n);
+            CopiesReady();WaitFlag<HardEvent::M_MTE1>(abFree_[0]);
+            LoadData2DParams qa{};qa.repeatTimes=8;qa.srcStride=1;
+            LoadData(A,L1(lane),qa);LoadData(A[2048],L1(lane,0x1000),qa);
+            LoadData2DParams kb{};kb.repeatTimes=n/2;kb.srcStride=1;
+            LoadData(B,L1(lane,0x2000),kb);
+            // Local unseeded pair: retire the last L1 reader before a later
+            // group covers these bytes. Original final pair stays in Process.
+            SetFlag<HardEvent::MTE1_MTE2>(scoreReleased_);
+            WaitFlag<HardEvent::MTE1_MTE2>(scoreReleased_);LoadsReady();
+            WaitFlag<HardEvent::FIX_M>(cFree_);
+            MmadParams mm{};mm.m=32;mm.n=n;mm.k=128;mm.cmatrixInitVal=true;
+            Mmad(C,A,B,mm);SetFlag<HardEvent::M_MTE1>(abFree_[0]);MatrixReady();
+            const uint32_t writeRows=end==w_.rows && w_.rows%16?16-begin%16:len;
+            const uint64_t raw=base+record_.raw+uint64_t(begin/16)*8192+uint64_t(begin%16)*64*4;
+            auto fp=FixpipeParamsV220(n,writeRows,32,64,false);fp.quantPre=QuantMode_t::NoQuant;
+            Fixpipe<float,float,CFG_ROW_MAJOR>(Gm<float>(a_.workspace+raw),C,fp);
+            Fixpipe<float,float,CFG_ROW_MAJOR>(Gm<float>(a_.workspace+raw+16*64*4),C[256],fp);
+            SetFlag<HardEvent::FIX_M>(cFree_);minusRows+=end;
+        }
+    }
     __aicore__ inline void Scores(uint32_t lane) {
         WaitFlag<HardEvent::MTE1_MTE2>(laneFree_[lane]);
-        uint64_t base=GmLane(core_,slot_,lane);auto payload=Gm<bfloat16_t>(a_.workspace+base);
+        uint64_t base=GmLane(core_,slot_,lane,record_);auto payload=Gm<bfloat16_t>(a_.workspace+base);
+        if(record_.extended) {
+            // Isolated control-only exception: exactly2uint32, never matrix
+            // payload scalarization. PAYLOAD has already acquired producer DMA.
+            auto control=Gm<uint32_t>(a_.workspace+base+record_.control);
+            DataCacheCleanAndInvalid<uint32_t,CacheLine::SINGLE_CACHE_LINE,DcciDst::CACHELINE_OUT>(control);
+            const uint32_t mode=control.GetValue(0),reserved=control.GetValue(1);
+            if(mode==1U && reserved==0U){FixedScores(lane,base);return;}
+        }
         PublishCache(payload);uint32_t bands=(w_.rows+15)/16,padded=bands*16;
         CopyNz(L1(lane),payload,padded,128);
         CopyNz(L1(lane,0x4000),payload[8192],padded,128);
@@ -60,7 +101,7 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
             MmadParams mm{};mm.m=32;mm.n=16*(s+1);mm.k=128;mm.cmatrixInitVal=true;
             Mmad(C,A,B,mm);SetFlag<HardEvent::M_MTE1>(abFree_[0]);MatrixReady();
             auto p=FixpipeParamsV220(16*(s+1),32,32,64,false);p.quantPre=QuantMode_t::NoQuant;
-            Fixpipe<float,float,CFG_ROW_MAJOR>(Gm<float>(a_.workspace+base+Raw,s*2048),C,p);
+            Fixpipe<float,float,CFG_ROW_MAJOR>(Gm<float>(a_.workspace+base+record_.raw,s*2048),C,p);
             SetFlag<HardEvent::FIX_M>(cFree_);
         }
     }
@@ -191,7 +232,7 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
             auto C=lc_.Get<float>()[lane*4096];
             auto f=FixpipeParamsV220(32,Leaves?16:32,Leaves?16:32,32,false);
             f.quantPre=QuantMode_t::NoQuant;
-            auto relay=Gm<float>(a_.workspace+GmLane(core_,slot_,lane)+MergeFp32);
+            auto relay=Gm<float>(a_.workspace+GmLane(core_,slot_,lane,record_)+MergeFp32);
             Fixpipe<float,float,CFG_ROW_MAJOR>(relay,C,f);
         }
         // Both FP32 GM producers retire before either DMA consumer. A2/A3
@@ -199,7 +240,7 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
         PipeBarrier<PIPE_ALL>();
         for(uint32_t lane=0;lane<2;++lane) {
             if(!w_.active[lane] || leafFast_[lane])continue;
-            auto relay=Gm<float>(a_.workspace+GmLane(core_,slot_,lane)+MergeFp32);
+            auto relay=Gm<float>(a_.workspace+GmLane(core_,slot_,lane,record_)+MergeFp32);
             if constexpr(Leaves) {
                 Nd2NzParams p{};p.ndNum=1;p.nValue=16;p.dValue=32;p.srcDValue=32;
                 p.dstNzNStride=1;p.dstNzC0Stride=16;
@@ -231,7 +272,7 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
             if(!w_.active[lane] || leafFast_[lane])continue;
             auto C=lc_.Get<float>()[lane*4096];
             if constexpr(Leaves) {
-                auto leaves=Gm<float>(a_.workspace+GmLane(core_,slot_,lane)+DiagFp32);
+                auto leaves=Gm<float>(a_.workspace+GmLane(core_,slot_,lane,record_)+DiagFp32);
                 for(uint32_t pair=0;pair<2;++pair) {
                     const uint32_t row=pair*32+16,col=pair*32;
                     auto fp=FixpipeParamsV220(16,16,16,16,false);fp.quantPre=QuantMode_t::NoQuant;
@@ -260,7 +301,7 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
             if(w_.rows>32) {
                 for(uint32_t lane=0;lane<2;++lane) {
                     if(!w_.active[lane] || leafFast_[lane])continue;
-                    const uint64_t base=GmLane(core_,slot_,lane);
+                    const uint64_t base=GmLane(core_,slot_,lane,record_);
                     auto leaves=Gm<float>(a_.workspace+base+DiagFp32);
                     Nd2NzParams cross{};cross.ndNum=2;cross.nValue=16;cross.dValue=16;cross.srcDValue=16;
                     cross.srcNdMatrixStride=1024;cross.dstNzMatrixStride=1024;
@@ -279,9 +320,9 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
         // score payload, never resident identity or live inverse matrices.
         for(uint32_t lane=0;lane<2;++lane) {
             if(!w_.active[lane])continue;
-            auto source=Gm<bfloat16_t>(a_.workspace+GmLane(core_,slot_,lane));
-            CopyNz(L1(lane,L1RhsK),source[RhsK/2],64,128);
-            CopyNz(L1(lane,L1RhsV),source[RhsV/2],64,128);
+            auto source=Gm<bfloat16_t>(a_.workspace+GmLane(core_,slot_,lane,record_));
+            CopyNz(L1(lane,L1RhsK),source[record_.rhsK/2],64,128);
+            CopyNz(L1(lane,L1RhsV),source[record_.rhsV/2],64,128);
         }
         // MTE2 is ordered. InversePair's CopiesReady covers these copies too;
         // issue them before waiting for Vector's Lower/Aqk publication.
@@ -290,8 +331,8 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
         if constexpr(Norm==0 || Gate==0) {
             for(uint32_t lane=0;lane<2;++lane) {
                 if(!w_.active[lane])continue;
-                auto source=Gm<bfloat16_t>(a_.workspace+GmLane(core_,slot_,lane));
-                if constexpr(Gate!=0)CopyNz(L1(lane,P),source[Lower/2],64,64);
+                auto source=Gm<bfloat16_t>(a_.workspace+GmLane(core_,slot_,lane,record_));
+                if constexpr(Gate!=0)CopyNz(L1(lane,P),source[record_.lower/2],64,64);
                 CopyNz(L1(lane,X),source[Payload/2],64,64);
             }
             CopiesReady();
@@ -302,17 +343,17 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
             for(uint32_t lane=0;lane<2;++lane) {
                 leafFast_[lane]=false;
                 if(!w_.active[lane])continue;
-                const uint64_t base=GmLane(core_,slot_,lane);
+                const uint64_t base=GmLane(core_,slot_,lane,record_);
                 auto choice=Gm<float>(a_.workspace+base+InverseChoice);
                 DataCacheCleanAndInvalid<float,CacheLine::SINGLE_CACHE_LINE,DcciDst::CACHELINE_OUT>(choice);
                 leafFast_[lane]=choice.GetValue(0)==0.0F;
                 auto source=Gm<bfloat16_t>(a_.workspace+base);
                 if(leafFast_[lane]) {
-                    CopyNz(L1(lane,X),source[Eye/2],64,64);
-                    CopyNz(L1(lane,P),source[Lower/2],64,64);
-                    CopyNz(L1(lane,Power),source[Lower/2],64,64);
+                    CopyNz(L1(lane,X),source[record_.eye/2],64,64);
+                    CopyNz(L1(lane,P),source[record_.lower/2],64,64);
+                    CopyNz(L1(lane,Power),source[record_.lower/2],64,64);
                     if(!identityReady_[lane]) {
-                        CopyNz(L1(lane,I),source[Eye/2],64,64);identityReady_[lane]=true;
+                        CopyNz(L1(lane,I),source[record_.eye/2],64,64);identityReady_[lane]=true;
                     }
                 }
             }
@@ -339,7 +380,7 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
             for(uint32_t lane=0;lane<2;++lane) {
                 if(!w_.active[lane] || leafFast_[lane])continue;
                 risk=true;
-                const uint64_t base=GmLane(core_,slot_,lane);
+                const uint64_t base=GmLane(core_,slot_,lane,record_);
                 CopyNz(L1(lane,X),Gm<bfloat16_t>(a_.workspace+base+Payload),64,64);
                 if(w_.rows>16) {
                     auto squares=Gm<float>(a_.workspace+base+DiagFp32);
@@ -385,7 +426,7 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
         }
     }
 public:
-    __aicore__ inline Cube(const PrepareKernelArgs &a):a_(a) {}
+    __aicore__ inline Cube(const PrepareKernelArgs &a):a_(a),record_(LegacyRecordFor(a.tiling.normMode==1 && a.tiling.gateMode==0)) {}
     __aicore__ inline void Init(const PrepareKernelArgs &a,TPipe *pipe) {
         pipe_=pipe;core_=GetBlockIdx();
         if constexpr(Norm!=0 && Gate!=0)SetHF32Mode(HF32Mode::DISABLE);

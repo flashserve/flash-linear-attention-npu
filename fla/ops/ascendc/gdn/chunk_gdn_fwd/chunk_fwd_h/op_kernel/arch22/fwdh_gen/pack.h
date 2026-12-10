@@ -253,6 +253,14 @@ public:
     }
     __aicore__ inline void Run(const Args &a, const PackWork<Q> &w, uint32_t core, uint32_t lane) {
         using namespace AscendC;
+        if(w.chunks==0) {
+            if(lane<w.active && a.final) {
+                EmptyState::Copy<64>(pipe_,in_,
+                    a.initial?Offset(a.initial,w.State(a)):nullptr,
+                    Offset(a.final,w.State(a)),a.kdim,a.vdim,w.validN);
+            }
+            return;
+        }
         const bool active = lane < w.active;
         constexpr uint32_t SLOT_FLOATS = 64 * 64 + 64 * 64 + Q * 64 + 64 +
             (DIRECT ? 0 : 64 * Q + 64 * Q + Q * 64);

@@ -283,12 +283,12 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     qualification.headsK=logicalKHeads;qualification.headsV=logicalVHeads;
     qualification.tokens=logicalSeqlen;qualification.chunk=chunkSize;
     qualification.k=logicalKDim;qualification.v=logicalVDim;
-    bool nonemptyVarlen = qualification.varlenHeadMajor &&
+    bool validVarlen = qualification.varlenHeadMajor &&
         tilingCtx.seqChunkCounts != nullptr && tilingCtx.seqCount == qualification.batch;
-    if (nonemptyVarlen) {
+    if (validVarlen) {
         for (int64_t seq = 0; seq < tilingCtx.seqCount; ++seq) {
-            if (tilingCtx.seqChunkCounts[seq] <= 0) {
-                nonemptyVarlen = false;
+            if (tilingCtx.seqChunkCounts[seq] < 0) {
+                validVarlen = false;
                 break;
             }
         }
@@ -297,7 +297,7 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     const int p32GenMode=UseFwdHP32Gen(
         qualification.arch22,qualification.keyGateOnly,qualification.fp32Caches,
         qualification.ndCaches,qualification.denseBnsd,qualification.noSequenceMetadata,
-        qualification.varlenHeadMajor,nonemptyVarlen,
+        qualification.varlenHeadMajor,validVarlen,
         qualification.fp32State,qualification.stateVFirst,qualification.saveNewValue,
         qualification.batch,qualification.headsK,qualification.headsV,
         qualification.tokens,qualification.chunk,qualification.k,qualification.v);

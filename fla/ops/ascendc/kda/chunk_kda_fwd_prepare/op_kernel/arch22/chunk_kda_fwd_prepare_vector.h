@@ -4,13 +4,14 @@
 
 namespace KdaPrepare::Arch22 {
 template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
-    const PrepareKernelArgs &a_; TPipe *pipe_; uint32_t core_,lane_;
+    const PrepareKernelArgs &a_;const LegacyRecord record_; TPipe *pipe_; uint32_t core_,lane_;
     TBuf<TPosition::VECCALC> ub_;
     LocalTensor<bfloat16_t> q_,k_,v_;
     LocalTensor<uint8_t> triangle_;
     LocalTensor<float> g_,work_,small_,qr_,kr_,beta_,bias_,blocks_;
     Work w_; uint64_t base_;
     bool aLogCached_=false;
+    float lastKg_=0.0F; // Scalar result from the final full-prefix scan, never a public cache.
     template<class T> __aicore__ inline void BindTensor(LocalTensor<T> &dst,
         const LocalTensor<uint8_t> &allocation,uint32_t offset,uint32_t bytes) {
         TBuffAddr address{};
@@ -69,6 +70,11 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
             WholeReduceSum(rstd,squares,64,rows,1,1,16);VBarrier();
             Adds(rstd,rstd,a_.tiling.epsilon,rows);VBarrier();
             Sqrt(rstd,rstd,rows);VBarrier();
+            // BF16 input normalization uses a BF16 denominator; rstd stays FP32.
+            // Reduction has retired, so the first128B of squares is free.
+            auto denominator=squares.ReinterpretCast<bfloat16_t>();
+            Cast(denominator,rstd,RoundMode::CAST_RINT,rows);VBarrier();
+            Cast(rstd,denominator,RoundMode::CAST_NONE,rows);VBarrier();
             if(!onesReady) {Duplicate(ones,1.0F,64);VBarrier();}
             Div(rstd,ones,rstd,rows);VBarrier();
             Brcb(blocks_,rstd,8,{1,8});VBarrier();
@@ -300,6 +306,158 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
         if(band==2)return q_[8192];
         return k_[8192];
     }
+    __aicore__ inline void BoundCopy(LocalTensor<float> dst,LocalTensor<float> src) {
+        AscendC::Copy(dst.ReinterpretCast<uint32_t>(),src.ReinterpretCast<uint32_t>(),
+                     static_cast<uint64_t>(64),2,{1,1,8,8});VBarrier();
+    }
+    __aicore__ inline float BoundMax(LocalTensor<float> src,uint32_t count=128) {
+        ReduceMax(small_[2176],src,v_.template ReinterpretCast<float>(),count);VToS();
+        return small_.GetValue(2176);
+    }
+    __aicore__ inline float BoundMin(LocalTensor<float> src,uint32_t count=128) {
+        ReduceMin(small_[2176],src,v_.template ReinterpretCast<float>(),count);VToS();
+        return small_.GetValue(2176);
+    }
+    __aicore__ inline bool BoundAll(LocalTensor<float> src,uint32_t count,float bound,CMPMODE mode) {
+        for(uint32_t block=0;block<count/64;++block) {
+            auto mask=v_.template ReinterpretCast<uint8_t>();
+            Duplicate(mask.template ReinterpretCast<uint32_t>(),uint32_t(0),8);VBarrier();
+            Compares(mask,src[block*64],bound,mode,64);VToS();
+            auto bits=mask.template ReinterpretCast<uint32_t>();
+            if(bits.GetValue(0)!=0xffffffffU || bits.GetValue(1)!=0xffffffffU)return false;
+        }
+        return true;
+    }
+    __aicore__ inline bool OldClampAffected() {
+        // All real rows/features, split into count<=4096. Ordinary mild work
+        // takes the sufficient bound without the exact four-band scan.
+        float high=-MaxFiniteFp32,low=MaxFiniteFp32;
+        const uint32_t total=w_.rows*128;
+        for(uint32_t start=0;start<total;start+=4096) {
+            const uint32_t n=total-start<4096?total-start:4096;
+            // Long reductions use the full retired Work bank as shared tmp.
+            ReduceMax(small_[2176],g_[start],work_,n);VToS();
+            const float hi=small_.GetValue(2176);if(hi>high)high=hi;
+            ReduceMin(small_[2176],g_[start],work_,n);VToS();
+            const float lo=small_.GetValue(2176);if(lo<low)low=lo;
+        }
+        const float unit=a_.tiling.useExp2?0.6931471805599453F:1.0F;
+        if(high>=low && (high-low)*unit<=80.0F)return false;
+        const float clampUnit=a_.tiling.useExp2?1.0F:0.6931471805599453F;
+        for(uint32_t begin=0;begin<w_.rows;begin+=16) {
+            const uint32_t end=w_.rows-begin<16?w_.rows:begin+16,ref=(begin+end)/2;
+            auto pmin=work_,pmax=work_[128],qmin=work_[256],qmax=work_[384];
+            auto free=work_[512],delta=work_[640];
+            BoundCopy(pmin,g_);BoundCopy(pmax,g_);
+            for(uint32_t row=1;row<end;++row) {
+                Min(free,pmin,g_[row*128],128);VBarrier();auto old=pmin;pmin=free;free=old;
+                Max(free,pmax,g_[row*128],128);VBarrier();old=pmax;pmax=free;free=old;
+            }
+            BoundCopy(qmin,g_[begin*128]);BoundCopy(qmax,g_[begin*128]);
+            for(uint32_t row=begin+1;row<end;++row) {
+                Min(free,qmin,g_[row*128],128);VBarrier();auto old=qmin;qmin=free;free=old;
+                Max(free,qmax,g_[row*128],128);VBarrier();old=qmax;qmax=free;free=old;
+            }
+            Sub(delta,qmax,g_[ref*128],128);VBarrier();
+            if(!(BoundMax(delta)<=120.0F*clampUnit))return true;
+            Sub(delta,qmin,g_[ref*128],128);VBarrier();
+            if(!(BoundMin(delta)>=-126.0F*clampUnit))return true;
+            Sub(delta,g_[ref*128],pmin,128);VBarrier();
+            if(!(BoundMax(delta)<=120.0F*clampUnit))return true;
+            Sub(delta,g_[ref*128],pmax,128);VBarrier();
+            if(!(BoundMin(delta)>=-126.0F*clampUnit))return true;
+        }
+        return false;
+    }
+    __aicore__ inline float FixedAnchor(uint32_t begin,uint32_t end) {
+        auto prefix=work_,free=work_[128],third=work_[256];BoundCopy(prefix,g_);
+        for(uint32_t row=1;row<end;++row) {
+            Min(free,prefix,g_[row*128],128);VBarrier();auto old=prefix;prefix=free;free=old;
+        }
+        auto query=free,temp=third;BoundCopy(query,g_[begin*128]);
+        for(uint32_t row=begin+1;row<end;++row) {
+            Max(temp,query,g_[row*128],128);VBarrier();auto old=query;query=temp;temp=old;
+        }
+        Sub(temp,query,prefix,128);VBarrier();
+        if(a_.tiling.useExp2){Muls(temp,temp,0.6931471805599453F,128);VBarrier();}
+        const float span=BoundMax(temp);
+        Muls(small_[512],query,0.5F,128);VBarrier();
+        Muls(temp,prefix,0.5F,128);VBarrier();
+        Add(small_[512],small_[512],temp,128);VBarrier();
+        // Retired upperK [0xF000,0x10000): real K/norm source ends at0xC000.
+        // Qualification completes before any Q/K payload is mutated/published.
+        BoundCopy(k_[14336+(begin/8)*256].ReinterpretCast<float>(),small_[512]);
+        if(end==w_.rows) {
+            Sub(temp,g_[(w_.rows-1)*128],prefix,128);VBarrier();
+            if(a_.tiling.useExp2){Muls(temp,temp,0.6931471805599453F,128);VBarrier();}
+            lastKg_=BoundMax(temp);
+        }
+        return span;
+    }
+    __aicore__ inline bool ActualNormBound(LocalTensor<bfloat16_t> src) {
+        const uint32_t rows=w_.rows,count=rows*128;
+        auto values=work_,squares=work_[8192],sums=small_[2048];
+        Duplicate(sums,1.0F,64);VBarrier();
+        Cast(values,src,RoundMode::CAST_NONE,count);VBarrier();
+        Mul(squares,values,values,count);VBarrier();
+        Add(squares,squares,squares[64],64,rows,{1,1,1,16,16,16});VBarrier();
+        WholeReduceSum(sums,squares,64,rows,1,1,16);VBarrier();
+        const bool low=BoundAll(sums,64,0.0F,CMPMODE::GE);
+        const bool high=BoundAll(sums,64,4.0F,CMPMODE::LE);return low&&high;
+    }
+    __aicore__ inline bool FixedEligible() {
+        for(uint32_t row=0;row<w_.rows;++row) {
+            Muls(work_,g_[row*128],a_.tiling.useExp2?0.6931471805599453F:1.0F,128);VBarrier();
+            const bool low=BoundAll(work_,128,-4096.0F,CMPMODE::GE);
+            const bool high=BoundAll(work_,128,80.0F,CMPMODE::LE);
+            if(!low||!high)return false;
+        }
+        for(uint32_t begin=0;begin<w_.rows;begin+=8) {
+            const uint32_t end=w_.rows-begin<8?w_.rows:begin+8;
+            const float span=FixedAnchor(begin,end);
+            if(!(span<=85.0F))return false;
+        }
+        // This bound is separate from the group Q/K bounds and does not
+        // silently change the original public RHS factor/clamp contract.
+        if(!(lastKg_<=84.0F))return false;
+        return ActualNormBound(q_)&&ActualNormBound(k_);
+    }
+    __aicore__ inline void FixedExp(LocalTensor<float> x,uint32_t count) {
+        if(a_.tiling.useExp2){Muls(x,x,0.6931471805599453F,count);VBarrier();}
+        Exp(x,x,count);VBarrier();
+    }
+    __aicore__ inline void FixedScorePayload() {
+        auto factor=work_,values=work_[8192];auto qOut=q_[8192],kOut=k_[8192];uint32_t minusRows=0;
+        for(uint32_t begin=0;begin<w_.rows;begin+=8) {
+            const uint32_t end=w_.rows-begin<8?w_.rows:begin+8,count=(end-begin)*128;
+            // Copy/PIPE_V retire before Kplus can overwrite consumed anchors.
+            // Group6 erases0..3, group7 erases4..7 only after anchor7 is copied.
+            BoundCopy(small_[512],k_[14336+(begin/8)*256].ReinterpretCast<float>());
+            for(uint32_t row=begin;row<end;++row)Sub(factor[(row-begin)*128],g_[row*128],small_[512],128);
+            VBarrier();FixedExp(factor,count);
+            Cast(values,q_[begin*128],RoundMode::CAST_NONE,count);VBarrier();
+            Mul(values,values,factor,count);VBarrier();Cast(qOut[begin*128],values,RoundMode::CAST_RINT,count);VBarrier();
+            Cast(values,k_[begin*128],RoundMode::CAST_NONE,count);VBarrier();
+            Mul(values,values,factor,count);VBarrier();Cast(kOut[begin*128],values,RoundMode::CAST_RINT,count);VBarrier();
+            VToMte3();Store(a_.workspace+base_,begin*128,qOut[begin*128],count);
+            Store(a_.workspace+base_+0x4000,begin*128,kOut[begin*128],count);
+            for(uint32_t row=0;row<end;++row)Sub(factor[row*128],small_[512],g_[row*128],128);
+            VBarrier();FixedExp(factor,end*128);
+            Cast(values,k_,RoundMode::CAST_NONE,end*128);VBarrier();Mul(values,values,factor,end*128);VBarrier();
+            Cast(v_,values,RoundMode::CAST_RINT,end*128);VBarrier();
+            // Default drain also retires this group's Q/K/checkpoint MTE3 reads
+            // before the next Kplus or final ZeroSource reuses any UB source.
+            Write(a_.workspace+base_+0x8000,minusRows*128,v_,end*128);minusRows+=end;
+        }
+        Duplicate(v_,bfloat16_t(0),8192);VBarrier();Write(a_.workspace+base_+record_.zero,0,v_,8192);
+    }
+    __aicore__ inline void FixedHeader(bool fixed) {
+        auto words=small_[2112].template ReinterpretCast<uint32_t>();
+        for(uint32_t i=0;i<16;++i)words.SetValue(i,0);
+        words.SetValue(0,fixed?1U:0U);SToV();
+        // Existing S->V->MTE3 path; no new event allocation or float mask.
+        Write(a_.workspace+base_+record_.control,0,words,16);
+    }
     template<bool Exp2> __aicore__ inline void ScorePayload() {
         auto factor=work_,values=work_[8192];auto qOut=q_[8192],kOut=k_[8192];
         uint32_t bands=(w_.rows+15)/16,count=bands*2048;
@@ -339,7 +497,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
         RowMultiply(values,values,blocks_,w_.rows,128);
         if(w_.rows<64) {Duplicate(rhs,bfloat16_t(0),8192);VBarrier();}
         Cast(rhs,values,RoundMode::CAST_RINT,count);VBarrier();
-        Write(a_.workspace+base_+RhsK,0,rhs,8192,false);
+        Write(a_.workspace+base_+record_.rhsK,0,rhs,8192,false);
         Cast(values,q_,RoundMode::CAST_NONE,count);VBarrier();Mul(values,values,factor,count);VBarrier();
         Cast(qg,values,RoundMode::CAST_RINT,count);VBarrier();
         if(t.outputMode==2)Write(a_.qg,Out(t,w_,h,t.valueHeadNum,128),qg,count,false);
@@ -356,7 +514,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
         Cast(values,qg,RoundMode::CAST_NONE,count);VBarrier();RowMultiply(values,values,blocks_,w_.rows,128);
         if(w_.rows<64) {Duplicate(rhs,bfloat16_t(0),8192);VBarrier();}
         Cast(rhs,values,RoundMode::CAST_RINT,count);VBarrier();
-        Write(a_.workspace+base_+RhsV,0,rhs,8192,false);
+        Write(a_.workspace+base_+record_.rhsV,0,rhs,8192,false);
     }
     __aicore__ inline void LeafInverse16() {
         if(w_.rows>16) {
@@ -424,7 +582,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
         DrainStores();
     }
     __aicore__ inline void LeafInverse32() {
-        Read(v_,a_.workspace+base_+Eye,0,1,4096,1,false);Mte2ToV();
+        Read(v_,a_.workspace+base_+record_.eye,0,1,4096,1,false);Mte2ToV();
         // Two independent 32x32 FP32 matrices, packed as 64 rows x32 columns.
         auto inverse=work_;
         UnaryRepeatParams pack{1,1,4,4};
@@ -465,7 +623,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
         DrainStores();
     }
     __aicore__ inline void LeafInverse64() {
-        Read(v_,a_.workspace+base_+Eye,0,1,4096,1,false);Mte2ToV();
+        Read(v_,a_.workspace+base_+record_.eye,0,1,4096,1,false);Mte2ToV();
         // Keep the local solve in FP32; only the completed inverse is relayed.
         // Work: inverse[0,4096), gather indices[4096,5120), values[5120,6144).
         auto inverse=work_;
@@ -473,7 +631,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
         auto indices=small_[InverseGatherIndexSmall].template ReinterpretCast<int32_t>();
         auto batchIndices=work_[4096].template ReinterpretCast<int32_t>();
         auto gathered=work_[5120],rowCopy=small_[1536];
-        DrainStores(); // Retire Lower/Q/K stores before the Q alias is overwritten.
+        DrainStores(); // Retire record_.lower/Q/K stores before the Q alias is overwritten.
         auto coefficients=ub_.template GetWithOffset<float>((UbK-UbQ)/4,UbQ);
         const uint32_t steps=w_.rows-1;
         for(uint32_t begin=0;begin<steps;begin+=16) {
@@ -514,7 +672,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
         // Cross-core raw-ready orders GM production, not this AIV's preceding
         // RHS vector consumer of work_. Retire that UB reader before raw DMA.
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-        auto raw=Gm<float>(a_.workspace+base_+Raw);PublishCache(raw);
+        auto raw=Gm<float>(a_.workspace+base_+record_.raw);PublishCache(raw);
         uint32_t bands=(w_.rows+15)/16;
         for(uint32_t s=0;s<bands;++s) {
             uint32_t n=16*(s+1),offset=256*s*(s+1);
@@ -573,7 +731,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
             Write(a_.aqk,Out(a_.tiling,w_,w_.head[lane_],a_.tiling.valueHeadNum,64),v_,w_.rows*64,false);
         else Write(a_.aqk,Out(a_.tiling,w_,w_.head[lane_],a_.tiling.valueHeadNum,64),v_,w_.rows*64);
         if constexpr(Gate==0) {
-            Write(a_.workspace+base_+Lower,0,q_,4096,false);LeafInverse64();
+            Write(a_.workspace+base_+record_.lower,0,q_,4096,false);LeafInverse64();
         }
         else if constexpr(Norm!=0) {
             WholeReduceMax(small_[64],small_,64,1,1,1,8,ReduceOrder::ORDER_ONLY_VALUE);VBarrier();VToS();
@@ -598,7 +756,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
                     Cast(q_[begin*64],g_[begin*64],RoundMode::CAST_RINT,n,16,cast);
                 }
                 VBarrier();
-                Write(a_.workspace+base_+Lower,0,q_,4096,false);
+                Write(a_.workspace+base_+record_.lower,0,q_,4096,false);
             }
             if(!fallback && a_.tiling.outputMode!=0) {
                 // Fast Save reuses v_ before the shared choice drain.
@@ -615,7 +773,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
             if(fallback)LeafInverse16();
         }
         else {
-            Write(a_.workspace+base_+Lower,0,q_,4096,false);LeafInverse32();
+            Write(a_.workspace+base_+record_.lower,0,q_,4096,false);LeafInverse32();
         }
 
     }
@@ -650,7 +808,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
         SToV();
         // Private immutable GM regions. Both complete before the first score-ready.
         for(uint32_t slot=0;slot<2;++slot)
-            Write(a_.workspace+GmLane(core_,slot,lane_)+Eye,0,k_,4096);
+            Write(a_.workspace+GmLane(core_,slot,lane_,record_)+record_.eye,0,k_,4096);
     }
 
     __aicore__ inline void InitALogCache() {
@@ -665,7 +823,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
     }
 
 public:
-    __aicore__ inline Vector(const PrepareKernelArgs &a):a_(a) {}
+    __aicore__ inline Vector(const PrepareKernelArgs &a):a_(a),record_(LegacyRecordFor(a.tiling.normMode==1 && a.tiling.gateMode==0)) {}
     __aicore__ inline void Init(const PrepareKernelArgs &a,TPipe *pipe) {
         pipe_=pipe;uint32_t sub=GetSubBlockNum();core_=GetBlockIdx()/sub;lane_=GetSubBlockIdx();
         pipe_->InitBuffer(ub_,UbBytes);
@@ -710,11 +868,14 @@ public:
         for(uint64_t job=core_;job<WorkCount(a_.tiling);job+=a_.tiling.usedCoreNum,++generation) {
             uint64_t workJob=job;
             if constexpr(Norm!=0 && Gate!=0)workJob=RotateWork(a_.tiling,job,core_,generation);
-            uint32_t slot=generation&1;w_=Describe(a_,workJob);base_=GmLane(core_,slot,lane_);
+            uint32_t slot=generation&1;w_=Describe(a_,workJob);base_=GmLane(core_,slot,lane_,record_);
             CrossCoreWaitFlag<0x2,PIPE_MTE3>(6+slot);
             if(w_.active[lane_]&&w_.rows) {
                 Prepare();
-                if(a_.tiling.useExp2)ScorePayload<true>();else ScorePayload<false>();
+                const bool fixed=record_.extended && OldClampAffected() && FixedEligible();
+                if(fixed)FixedScorePayload();
+                else if(a_.tiling.useExp2)ScorePayload<true>();else ScorePayload<false>();
+                if(record_.extended)FixedHeader(fixed);
             }
             PublishCache(Gm<uint8_t>(a_.workspace+base_));
             CrossCoreSetFlag<0x2,PIPE_MTE3>(slot);

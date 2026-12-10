@@ -12,13 +12,14 @@ using namespace AscendC;
 template<class VectorStage,class CubeStage>
 class Pipeline {
     const PrepareKernelArgs &args_;
+    const RecordLayout record_;
     uint32_t core_;
     VectorStage &vector_;
     CubeStage &cube_;
 public:
     __aicore__ inline Pipeline(const PrepareKernelArgs &args,
                                VectorStage &vector,CubeStage &cube)
-        :args_(args),core_(GetBlockIdx()),vector_(vector),cube_(cube) {}
+        :args_(args),record_(RecordFor(args.tiling.seqLen)),core_(GetBlockIdx()),vector_(vector),cube_(cube) {}
 
     __aicore__ inline void RunVector() {
         // In MIX_AIC_1_2 each AIV has its own physical block index.
@@ -38,8 +39,8 @@ public:
             if(work.rows && work.active[lane])vector_.Prepare(work,lane,slot);
             if(work.rows && work.active[lane])
                 PublishCache(Gm<uint8_t>(args_.workspace+
-                    static_cast<uint64_t>(core_)*GroupBytes+
-                    static_cast<uint64_t>(2*slot+lane)*LaneBytes));
+                    static_cast<uint64_t>(core_)*(4*record_.bytes)+
+                    static_cast<uint64_t>(2*slot+lane)*record_.bytes));
             CrossCoreSetFlag<0x2,PIPE_MTE3>(slot); // both AIV payloads join
             if(work.rows && work.active[lane])vector_.Rhs(work,lane,slot);
             CrossCoreSetFlag<0x2,PIPE_MTE3>(8+slot);
@@ -47,8 +48,8 @@ public:
             if(work.rows && work.active[lane])vector_.Lower(work,lane,slot);
             if(work.rows && work.active[lane])
                 PublishCache(Gm<uint8_t>(args_.workspace+
-                    static_cast<uint64_t>(core_)*GroupBytes+
-                    static_cast<uint64_t>(2*slot+lane)*LaneBytes));
+                    static_cast<uint64_t>(core_)*(4*record_.bytes)+
+                    static_cast<uint64_t>(2*slot+lane)*record_.bytes));
             CrossCoreSetFlag<0x2,PIPE_MTE3>(4+slot); // raw result free
         }
         CrossCoreWaitFlag<0x2,PIPE_MTE3>(6);

@@ -245,16 +245,17 @@ aclnnStatus ResolveSequenceShape(const FinalizeParams &params,
             return ACLNN_ERR_PARAM_INVALID;
         }
         uint64_t total = 0;
+        const bool allowEmpty=GetCurrentPlatformInfo().GetCurNpuArch()==NpuArch::DAV_2201;
         for (size_t seq = 0; seq + 1 < cu->Size(); ++seq) {
             const int64_t length = (*cu)[seq + 1] - (*cu)[seq];
-            if (!(length > 0 && (*cu)[seq + 1] <= shape.seqLen)) {
+            if (!(length >= 0 && (allowEmpty || length > 0) && (*cu)[seq + 1] <= shape.seqLen)) {
                 OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
                     OP_NAME, "cuSeqlensOptional[seq],cuSeqlensOptional[seq+1]",
                     std::to_string((*cu)[seq]) + "," + std::to_string((*cu)[seq + 1]),
-                    "cuSeqlensOptional must be strictly increasing and bounded by T");
+                    "cuSeqlensOptional must be nondecreasing on A2/A3 C64, strictly increasing otherwise, and bounded by T");
                 return ACLNN_ERR_PARAM_INVALID;
             }
-            total += static_cast<uint64_t>((length - 1) / FINALIZE_CHUNK_ROWS + 1);
+            total += static_cast<uint64_t>(length / FINALIZE_CHUNK_ROWS + (length % FINALIZE_CHUNK_ROWS != 0));
             if (total > std::numeric_limits<uint32_t>::max()) {
                 OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
                     OP_NAME, "totalChunks", std::to_string(total),
@@ -280,7 +281,7 @@ aclnnStatus ResolveSequenceShape(const FinalizeParams &params,
             size_t offset = 0;
             for (size_t seq = 0; seq + 1 < cu->Size(); ++seq) {
                 const int64_t length = (*cu)[seq + 1] - (*cu)[seq];
-                const int64_t chunks = (length - 1) / FINALIZE_CHUNK_ROWS + 1;
+                const int64_t chunks = length / FINALIZE_CHUNK_ROWS + (length % FINALIZE_CHUNK_ROWS != 0);
                 for (int64_t chunk = 0; chunk < chunks; ++chunk) {
                     if ((*params.chunkIndices)[offset] != static_cast<int64_t>(seq) ||
                         (*params.chunkIndices)[offset + 1] != chunk) {

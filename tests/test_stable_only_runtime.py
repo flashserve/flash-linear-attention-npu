@@ -312,6 +312,154 @@ assert 'torch' not in sys.modules and 'torch_npu' not in sys.modules
                                   (x, x, x, g, beta, 0.125), 8,
                                   [0, 0, 0, 1, 1, 0])
 
+    def test_kda_c64_gate_promotion_reaches_public_and_native_dispatch_once(self):
+        torch = self._metadata_torch()
+        policy = importlib.import_module("fla_npu.ops.ascendc._kda_policy")
+        pad = importlib.import_module("fla_npu.ops.ascendc._kda_c64_pad_reuse")
+        q = torch.randn(1, 65, 3, 64, dtype=torch.float16)
+        h0 = torch.randn(1, 3, 64, 64)
+        for gd, bd in ((torch.float16, torch.float32),
+                       (torch.float32, torch.float16),
+                       (torch.float16, torch.float16),
+                       (torch.float32, torch.float32),
+                       (torch.bfloat16, torch.bfloat16)):
+            g = torch.randn_like(q, dtype=gd)
+            beta = torch.randn(1, 65, 3, dtype=bd)
+            for public in (False, True):
+                with self.subTest(g=gd, beta=bd, public=public):
+                    original_g, original_beta, original_h0 = g.clone(), beta.clone(), h0.clone()
+                    dispatch = mock.Mock(return_value=(q,) * 11)
+                    captured = []
+                    def through_pad(native, q, k, v, gate, b, scale, chunk_size, **kw):
+                        captured.extend((gate, b))
+                        return native(q, k, v, gate, b, scale, chunk_size, **kw)
+                    with mock.patch.object(policy, "_is_kda_bwd_arch22", return_value=True), \
+                            mock.patch.object(pad, "forward", side_effect=through_pad), \
+                            mock.patch.object(self.stable, "_op", return_value=dispatch), \
+                            mock.patch.object(self.stable, "_current_stream_ptr", return_value=9):
+                        fn = self.stable.npu_chunk_kda_fwd if public else self.stable._npu_chunk_kda_fwd_native
+                        result = fn(q, q, q, g, beta, 0.125, initial_state=h0)
+                    dispatch.assert_called_once()
+                    actual_g, actual_beta = dispatch.call_args.args[3:5]
+                    for source, actual in ((g, actual_g), (beta, actual_beta)):
+                        if source.dtype == torch.float16:
+                            self.assertEqual(actual.dtype, torch.float32)
+                            torch.testing.assert_close(actual, source.float(), rtol=0, atol=0)
+                        else:
+                            self.assertIs(actual, source)
+                    if public:
+                        self.assertIs(captured[0], actual_g)
+                        self.assertIs(captured[1], actual_beta)
+                    self.assertIs(dispatch.call_args.args[0], q)
+                    self.assertIs(result[-1], h0)
+                    self.assertTrue(torch.equal(g, original_g))
+                    self.assertTrue(torch.equal(beta, original_beta))
+                    self.assertTrue(torch.equal(h0, original_h0))
+
+    def test_kda_gate_promotion_keeps_non_c64_and_other_platform_inputs(self):
+        torch = self._metadata_torch()
+        policy = importlib.import_module("fla_npu.ops.ascendc._kda_policy")
+        x = torch.ones(1, dtype=torch.float16)
+        for arch22, chunk in ((False, 64), (True, 32)):
+            with mock.patch.object(policy, "_is_kda_bwd_arch22", return_value=arch22):
+                g, beta = self.stable._normalize_kda_c64_gate_dtypes(x, x, x, chunk)
+            self.assertIs(g, x)
+            self.assertIs(beta, x)
+
+    def test_kda_forward_defaults_resolve_before_padding_and_native(self):
+        torch = self._metadata_torch()
+        policy = importlib.import_module("fla_npu.ops.ascendc._kda_policy")
+        pad = importlib.import_module("fla_npu.ops.ascendc._kda_c64_pad_reuse")
+        for kd in (60, 100, 128):
+            q = torch.empty(1, 65, 3, kd)
+            beta = torch.empty(1, 65, 3)
+            for value in ("omitted", None, 0, -0.25, 0.75):
+                for public in (False, True):
+                    seen = []
+                    dispatch = mock.Mock(return_value=(q,) * 11)
+                    def through_pad(native, q, k, v, g, b, scale, chunk, **kw):
+                        seen.append((scale, kw["epsilon"], kw["use_exp2"], kw["lower_bound"]))
+                        return native(q, k, v, g, b, scale, chunk, **kw)
+                    with mock.patch.object(policy, "_is_kda_bwd_arch22", return_value=True), \
+                            mock.patch.object(pad, "forward", side_effect=through_pad), \
+                            mock.patch.object(self.stable, "_op", return_value=dispatch), \
+                            mock.patch.object(self.stable, "_current_stream_ptr", return_value=9):
+                        fn = self.stable.npu_chunk_kda_fwd if public else self.stable._npu_chunk_kda_fwd_native
+                        kw = {} if value == "omitted" else {"scale": value}
+                        fn(q, q, q, q, beta, epsilon=None, use_exp2=None, **kw)
+                    expected = kd ** -0.5 if value in (None, "omitted") else value
+                    self.assertEqual(dispatch.call_args.args[11], expected)
+                    self.assertEqual(dispatch.call_args.args[17], 1e-6)
+                    self.assertIs(dispatch.call_args.args[21], True)
+                    if public:
+                        self.assertEqual(seen, [(expected, 1e-6, True, -5.0)])
+
+    def test_kda_cpu_offsets_never_read_device_values_and_keep_sequence_ids(self):
+        torch = self._metadata_torch()
+        # A meta tensor has shape/dtype but cannot be copied to CPU. Any value
+        # read is therefore a hard failure, rather than a mocked success.
+        device_cu = torch.empty(4, dtype=torch.int32, device="meta")
+        q = torch.empty(130, 3, 60)
+        h0 = torch.empty(3, 3, 60, 60)
+        policy = importlib.import_module("fla_npu.ops.ascendc._kda_policy")
+        for cpu in ([0, 1, 65, 130], (0, 1, 65, 130),
+                    torch.tensor([0, 1, 65, 130], dtype=torch.int32),
+                    torch.tensor([0, 1, 65, 130], dtype=torch.int64)):
+            dispatch = mock.Mock(return_value=(q,) * 11)
+            with mock.patch.object(policy, "_is_kda_bwd_arch22", return_value=True), \
+                    mock.patch.object(self.stable, "_op", return_value=dispatch), \
+                    mock.patch.object(self.stable, "_current_stream_ptr", return_value=9):
+                self.stable.npu_chunk_kda_fwd(q, q, q, q, q[..., 0],
+                    layout="TND", cu_seqlens=device_cu, cu_seqlens_cpu=cpu, initial_state=h0)
+            self.assertEqual(dispatch.call_args.args[8].tolist(), [0, 1, 65, 130])
+            self.assertEqual(dispatch.call_args.args[9].tolist(), [0, 0, 1, 0, 2, 0, 2, 1])
+        for bad in ([0, 1, 130], [0, 2, 1, 130], [0, 1, 65, 129],
+                    [0, 1.5, 65, 130], [False, 1, 65, 130],
+                    torch.tensor([0., 1., 65., 130.]),
+                    torch.empty(4, dtype=torch.int32, device="meta")):
+            with self.assertRaises(ValueError):
+                self.stable._kda_forward_cpu_offsets(q, device_cu, bad, "TND", h0)
+        with self.assertRaisesRegex(ValueError, "disagrees"):
+            self.stable._kda_forward_cpu_offsets(q, [0, 2, 65, 130], [0, 1, 65, 130], "TND", h0)
+        with self.assertRaisesRegex(ValueError, "requires cu_seqlens"):
+            self.stable._kda_forward_cpu_offsets(q, None, [0, 130], "TND", None)
+        with self.assertRaisesRegex(ValueError, "capacity"):
+            self.stable._kda_forward_cpu_offsets(
+                torch.empty(2**31 + 1, 1, 60, device="meta"),
+                torch.empty(2, dtype=torch.int32, device="meta"),
+                [0, 2**31 + 1], "TND", None)
+
+    def test_kda_empty_metadata_rejects_lossy_flattening_before_dispatch(self):
+        torch = self._metadata_torch()
+        policy = importlib.import_module("fla_npu.ops.ascendc._kda_policy")
+        q = torch.empty(0, 3, 64)
+        bad_values = (
+            (torch.zeros(4), None),
+            (torch.zeros(1, 4, dtype=torch.int64), None),
+            ([False, 0, 0, 0], None),
+            ([0., 0., 0., 0.], None),
+            ([0, 0, 0, 0], torch.empty(0)),
+            ([0, 0, 0, 0], torch.empty(0, 1, 2, dtype=torch.int64)),
+        )
+        dispatch = mock.Mock(return_value=(q,) * 11)
+        with mock.patch.object(policy, "_is_kda_bwd_arch22", return_value=True), \
+                mock.patch.object(self.stable, "_op", return_value=dispatch), \
+                mock.patch.object(self.stable, "_current_stream_ptr", return_value=9):
+            for cu, indices in bad_values:
+                with self.subTest(cu=cu, indices=indices), self.assertRaises(ValueError):
+                    self.stable._validate_kda_empty_metadata(cu, indices)
+            dispatch.assert_not_called()
+            # Structural validation must not read a device/meta tensor value.
+            device_cu = torch.empty(4, dtype=torch.int32, device="meta")
+            indices = torch.empty(0, 2, dtype=torch.int64)
+            self.stable._validate_kda_empty_metadata(device_cu, indices)
+            self.assertEqual(self.stable._kda_forward_cpu_offsets(
+                q, device_cu, [0, 0, 0, 0], "TND", None), [0, 0, 0, 0])
+            with self.assertRaisesRegex(ValueError, "NPU tensor"):
+                self.stable._npu_chunk_kda_fwd_native(
+                    q, q, q, q, q[..., 0], layout="TND", cu_seqlens=[0, 0])
+            dispatch.assert_not_called()
+
     def test_chunk_kda_fwd_chunk32_tensor_metadata(self):
         torch = self._metadata_torch()
         x = torch.empty((1, 128, 2, 128), dtype=torch.bfloat16)

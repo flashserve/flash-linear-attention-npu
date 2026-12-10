@@ -1,8 +1,19 @@
 // Copyright (c) 2026. SPDX-License-Identifier: BSD-3-Clause
 #pragma once
 #include "chunk_kda_fwd_prepare_common.h"
+#include "chunk_kda_fwd_prepare_prefix_bounds.h"
+#include "chunk_kda_fwd_prepare_bf128_norm.h"
 #include "chunk_kda_fwd_prepare_small_layout.h"
+#include "chunk_kda_fwd_prepare_small_adaptive.h"
 #include "chunk_kda_fwd_prepare_small_scan.h"
+#include "chunk_kda_fwd_prepare_private_pair_repeat.h"
+#include "chunk_kda_fwd_prepare_small_kminus_batch.h"
+#include "chunk_kda_fwd_prepare_private_prefix_resident.h"
+#include "chunk_kda_fwd_prepare_private_beta_packed.h"
+#include "chunk_kda_fwd_prepare_private_absolute_qg.h"
+#include "chunk_kda_fwd_prepare_private_adaptive_qkplus.h"
+#include "chunk_kda_fwd_prepare_private_raw_norm_whole.h"
+#include "chunk_kda_fwd_prepare_private_rhs128.h"
 
 namespace KdaPrepare::Arch22::Small {
 using namespace AscendC;
@@ -182,10 +193,97 @@ class VectorStage {
             Barrier();
         }
     }
+    __aicore__ inline void RefinedRsqrt(LocalTensor<float> rstd,uint32_t rows) {
+        // The square bank's last consumer (WholeReduceSum) has retired.
+        // Keep S after epsilon; original rstd is the exact fallback source.
+        auto saved=dma_,temp=dma_[64],refined=dma_[128];
+        Duplicate(saved,1.0F,64);Barrier();
+        Adds(saved,rstd,0.0F,rows);Barrier();
+        Rsqrt(rstd,rstd,rows);Barrier();
+        // Preserve (S*r)*r: r*r alone can underflow at large finite S.
+        Mul(temp,saved,rstd,rows);Barrier();
+        Mul(temp,temp,rstd,rows);Barrier();
+        Muls(temp,temp,-0.5F,rows);Barrier();
+        Adds(temp,temp,1.5F,rows);Barrier();
+        Mul(refined,rstd,temp,rows);Barrier();
+        auto masks=factor_.ReinterpretCast<uint16_t>();
+        auto m0=masks,m1=masks[16];
+        Duplicate(masks,static_cast<uint16_t>(0),32);Barrier();
+        Compares(m0.ReinterpretCast<uint8_t>(),saved,1.1754943508222875e-38F,CMPMODE::GE,64);
+        Barrier();
+        Compares(m1.ReinterpretCast<uint8_t>(),saved,3.4028234663852886e38F,CMPMODE::LE,64);
+        Barrier();
+        And(m0,m0,m1,static_cast<int32_t>(16));Barrier();
+        // Disjoint Select and raw vcopy avoid a Select alias assumption.
+        // Only real rows are written: Q owns one 16-row rstd band.
+        Select(temp,m0.ReinterpretCast<uint8_t>(),refined,rstd,SELMODE::VSEL_CMPMASK_SPR,rows);
+        Barrier();
+        Copy(rstd.ReinterpretCast<uint32_t>(),temp.ReinterpretCast<uint32_t>(),
+             static_cast<uint64_t>(rows),1,{1,1,8,8});
+        // Select's mask reads retire before the caller reuses factor_ in Brcb.
+        Barrier();
+    }
+    __aicore__ inline bool PrivateBf128Compute() const {
+        if constexpr(IsSameType<InputT,bfloat16_t>::value) {
+            const auto &t=a_.tiling;
+            return key_==128 && value_==128 && t.gateMode==0 &&
+                t.qkHeadNum==t.valueHeadNum;
+        }
+        return false;
+    }
+    __aicore__ inline bool LegacyBf128Normalize() const {
+        return PrivateBf128Compute() && a_.tiling.normMode==1;
+    }
+    __aicore__ inline bool BatchPrivateRawGate(uint32_t rows) {
+        if constexpr(IsSameType<GateT,float>::value) {
+            if(PrivateBf128Compute()) {
+                // gateMode is exactly zero here. Each real element retains
+                // the original single FP32 unit-conversion multiplication;
+                // no scan/classification consumer starts before it retires.
+                if(a_.tiling.useExp2 && rows) {
+                    Muls(g_,g_,1.4426950408889634F,rows*kp_);Barrier();
+                }
+                if(rows<64)Duplicate(g_[rows*kp_],0.0F,(64-rows)*kp_);
+                return true;
+            }
+        }
+        return false;
+    }
+    __aicore__ inline RawNormBounds::Limits MeasureRawNorm(const Work &w,uint64_t keyIn) {
+        if constexpr(IsSameType<InputT,bfloat16_t>::value) {
+            float maximum=0.0F;
+            if(w.rows==0)return RawNormBounds::Classify(maximum);
+            const uint32_t heads=a_.tiling.inputSequenceMajor?a_.tiling.valueHeadNum:1;
+            const uint32_t gap=(heads-1)*128*sizeof(bfloat16_t);
+            for(uint32_t source=0;source<2;++source) {
+                // Before G/K residency: kh holds BF DMA, dma its exact FP32
+                // lift, and g the absolute/squared values. Existing record
+                // credit/previous Lower retirement precede this borrower.
+                auto transfer=kh_.ReinterpretCast<bfloat16_t>();
+                SetFlag<HardEvent::V_MTE2>(vmte2_);
+                WaitFlag<HardEvent::V_MTE2>(vmte2_);
+                DataCopyExtParams cp{static_cast<uint16_t>(w.rows),128*2,gap,0,0};
+                DataCopyPadExtParams<bfloat16_t> pad{true,0,0,0};
+                DataCopyPad(transfer,Gm<bfloat16_t>(source?a_.k:a_.q)[keyIn],cp,pad);
+                ReadReady();
+                Cast(dma_,transfer,RoundMode::CAST_NONE,w.rows*128);Barrier();
+                float tileMax;
+                if(!RawNormBounds::WholeTile(dma_,g_,factor_,small_,w.rows,vs_,tileMax))
+                    return RawNormBounds::Limits{};
+                if(tileMax>maximum)maximum=tileMax;
+            }
+            return RawNormBounds::Classify(maximum);
+        }
+        return RawNormBounds::Limits{};
+    }
     __aicore__ inline void NormalizeQ(uint32_t begin,uint32_t rows,bool enabled) {
         auto rstd=small_[1024+begin];
         Duplicate(rstd,1.0F,16);Barrier();
         if(!enabled || rows==0)return;
+        if(LegacyBf128Normalize()) {
+            Bf128Norm::Normalize(q_,rstd,dma_,factor_,rows,2,a_.tiling.epsilon);
+            return;
+        }
         // Q is a 16-row band. Its input conversion has retired, so dma_
         // can hold all FP32 squares without displacing the resident K/G.
         Mul(dma_,q_,q_,rows*kp_);Barrier();
@@ -195,7 +293,7 @@ class VectorStage {
         }
         WholeReduceSum(rstd,dma_,64,rows,1,1,kp_/8);Barrier();
         Adds(rstd,rstd,a_.tiling.epsilon,rows);Barrier();
-        Rsqrt(rstd,rstd,rows);Barrier();
+        RefinedRsqrt(rstd,rows);
         Brcb(factor_,rstd,2,{1,8});Barrier();
         BinaryRepeatParams rowScale{1,1,0,
             static_cast<uint8_t>(kp_/8),static_cast<uint8_t>(kp_/8),1};
@@ -207,6 +305,10 @@ class VectorStage {
         auto rstd=small_[256];
         Duplicate(rstd,1.0F,64);Barrier();
         if(!enabled)return;
+        if(LegacyBf128Normalize()) {
+            Bf128Norm::Normalize(kh_,rstd,dma_,factor_,rows,8,a_.tiling.epsilon);
+            return;
+        }
         // The input conversion has retired. Its DMA bank is now a 64xKp
         // FP32 square bank, independent of gate and normalized-K residency.
         Mul(dma_,kh_,kh_,rows*kp_);Barrier();
@@ -216,7 +318,7 @@ class VectorStage {
         }
         WholeReduceSum(rstd,dma_,64,rows,1,1,kp_/8);Barrier();
         Adds(rstd,rstd,a_.tiling.epsilon,rows);Barrier();
-        Rsqrt(rstd,rstd,rows);Barrier();
+        RefinedRsqrt(rstd,rows);
         // Each scalar is expanded to eight FP32 lanes. The source matrix
         // remains in kh_; factor_ is free until score-factor generation.
         Brcb(factor_,rstd,8,{1,8});Barrier();
@@ -304,6 +406,109 @@ class VectorStage {
         }
         Exp(exponent,exponent,kp_);Barrier();Mul(dst,src,exponent,kp_);Barrier();
     }
+    // Isolated normal-range P0 candidate: valid rows are compact in old Q/K
+    // storage. Only KMinus prefixes need the separately bounded arena.
+    __aicore__ inline void AdaptiveBand(const Work &w,uint32_t lane,uint32_t slot,
+        uint32_t band,uint32_t valid,uint64_t record,uint64_t &mask,uint64_t &minusRows,bool prefixQualified,float prefixSpan=84.0F) {
+        const auto &t=a_.tiling;
+        const uint32_t bandBegin=band*16,bandEnd=bandBegin+valid;
+        const uint64_t arena=AdaptiveBase(GetBlockIdx()/GetSubBlockNum(),slot,lane,
+            t.usedCoreNum,t.smallAdaptiveRows,key_,value_);
+        uint32_t begin=bandBegin;
+        // Ordinary norm-on rows have bounded L2 norms: a midpoint span86
+        // keeps even the unmasked upper triangle finite. Norm-off retains
+        // first-anchor/span60 only when the new raw-norm/prefix qualification fails.
+        const float spanLimit=t.normMode?86.0F:60.0F;
+        const bool batchKminus=PrivateBf128Compute();
+        while(begin<bandEnd) {
+            uint32_t count=16;
+            while(count>bandEnd-begin)count/=2;
+            if(prefixQualified) {
+                if(PrivateBf128Compute()) {
+                    Prefix::Resident128Bounds bounds(g_,v_,dma_,small_,factor_,t.useExp2,vs_);
+                    while(true) {
+                        const float span=bounds.Anchor(raw_,bandBegin,begin,count);
+                        if(span<=prefixSpan || count==1)break;
+                        count/=2;
+                    }
+                } else {
+                Prefix::Bounds bounds(g_,dma_,small_,factor_,kp_,t.useExp2,vs_);
+                while(true) {
+                    const float span=bounds.Anchor(begin,count);
+                    if(span<=84.0F || count==1)break;
+                    count/=2;
+                }
+                }
+            } else {
+            while(count>1) {
+                Sub(small_,g_[begin*kp_],g_[(begin+count-1)*kp_],kp_);Barrier();
+                if(t.useExp2) { Muls(small_,small_,0.6931471805599453F,kp_);Barrier(); }
+                ReduceMax(small_[128],small_,factor_,kp_);ScalarReady();
+                if(small_.GetValue(128)<=spanLimit)break;
+                count/=2;
+            }
+            }
+            const uint32_t end=begin+count;
+            mask|=uint64_t{1}<<(end-1);
+            if(!prefixQualified) {
+            if(t.normMode) {
+                Muls(small_[512],g_[begin*kp_],0.5F,kp_);Barrier();
+                Muls(small_[768],g_[(end-1)*kp_],0.5F,kp_);Barrier();
+                Add(small_[512],small_[512],small_[768],kp_);Barrier();
+            } else {
+                Adds(small_[512],g_[begin*kp_],0.0F,kp_);Barrier();
+            }
+            }
+            if(batchKminus) {
+                AdaptiveQKPlusBatch::Compute(q_[(begin-bandBegin)*kp_],
+                    v_[(begin-bandBegin)*kp_],g_[begin*kp_],kh_[begin*kp_],
+                    small_[512],dma_,count,t.useExp2);
+            } else {
+            for(uint32_t row=begin;row<end;++row) {
+                const uint32_t local=row-bandBegin;
+                Sub(small_,g_[row*kp_],small_[512],kp_);Barrier();
+                Factor(q_[local*kp_],q_[local*kp_],small_);
+                Mul(v_[local*kp_],NormalizedK(row),small_,kp_);Barrier();
+            }
+            }
+            const uint32_t local=begin-bandBegin;
+            Write(a_.workspace+record+record_.qPlus,static_cast<uint64_t>(begin)*kp_,q_[local*kp_],count*kp_);
+            Write(a_.workspace+record+record_.kPlus,static_cast<uint64_t>(begin)*kp_,v_[local*kp_],count*kp_);
+            const uint32_t n=((end+15)/16)*16;
+            if(batchKminus) {
+                // Q normalization and Prefix::Anchor have retired their DMA
+                // reads. The original Write drains MTE3 before the next
+                // anchor or input DMA may replace this 32KiB source.
+                KminusBatch::Compute(dma_,small_[512],g_,kh_,end,n,kp_,t.useExp2);
+                Write(a_.workspace+arena,minusRows*kp_,dma_,n*kp_);
+            } else {
+            for(uint32_t j=0;j<n;j+=16) {
+                for(uint32_t i=0;i<16;++i) {
+                    const uint32_t row=j+i;
+                    if(row<end) {
+                        Sub(small_,small_[512],g_[row*kp_],kp_);Barrier();
+                        Factor(factor_[i*kp_],NormalizedK(row),small_);
+                    } else {
+                        // Invalid physical columns are zeroed BEFORE Exp.
+                        Duplicate(factor_[i*kp_],0.0F,kp_);
+                    }
+                }
+                Write(a_.workspace+arena,(minusRows+j)*kp_,factor_,16*kp_);
+            }
+            }
+            minusRows+=n;begin=end;
+        }
+        (void)w;
+    }
+    __aicore__ inline void Header(uint64_t record,uint64_t mask) {
+        auto bits=small_.ReinterpretCast<uint32_t>()[1280];
+        for(uint32_t i=0;i<16;++i)bits.SetValue(i,0);
+        bits.SetValue(0,static_cast<uint32_t>(mask));
+        bits.SetValue(1,static_cast<uint32_t>(mask>>32));
+        StoreAfterScalar();
+        DataCopy(Gm<uint32_t>(a_.workspace+record+record_.control),bits,16);
+        PipeBarrier<PIPE_ALL>();
+    }
 public:
     __aicore__ inline VectorStage(const PrepareKernelArgs &a,TPipe &pipe)
         :a_(a),pipe_(pipe),key_(a.tiling.keyDim),value_(a.tiling.valueDim),
@@ -337,6 +542,10 @@ public:
             t.inputSequenceMajor?t.valueHeadNum:1)*key_;
         const uint64_t record=RecordBase(slot,lane);
 
+        RawNormBounds::Limits rawLimits;
+        if(PrivateBf128Compute() && !t.normMode)
+            rawLimits=MeasureRawNorm(w,keyIn);
+
         // G and Khat stay in separate UB banks through RHS. The public
         // k_hat output is optional and is never used as internal scratch.
         if(key_==kp_)
@@ -345,28 +554,51 @@ public:
         else
             ReadPaddedRows<GateT>(g_,a_.rawGate,gateIn,w.rows,key_,kp_,
                                   t.inputSequenceMajor?t.valueHeadNum:1);
-        for(uint32_t row=0;row<w.rows;++row) {
-            ActivateGate(g_[row*kp_],w,lane);
-            if(t.useExp2) {
-                Muls(g_[row*kp_],g_[row*kp_],1.4426950408889634F,kp_);
-                Barrier();
+        if(!BatchPrivateRawGate(w.rows)) {
+            for(uint32_t row=0;row<w.rows;++row) {
+                ActivateGate(g_[row*kp_],w,lane);
+                if(t.useExp2) {
+                    Muls(g_[row*kp_],g_[row*kp_],1.4426950408889634F,kp_);
+                    Barrier();
+                }
             }
+            for(uint32_t row=w.rows;row<64;++row)
+                Duplicate(g_[row*kp_],0.0F,kp_);
         }
-        for(uint32_t row=w.rows;row<64;++row)
-            Duplicate(g_[row*kp_],0.0F,kp_);
         Barrier();
-        bool compensated=t.gateMode==0 && sizeof(GateT)==sizeof(float);
-        if(compensated) {
-            compensated=false;
+        const bool mayCompensate=t.gateMode==0 && sizeof(GateT)==sizeof(float);
+        bool compensated=false,nonIncreasing=true,mild=t.normMode!=0;
+        if(mayCompensate || t.smallAdaptiveMode) {
             for(uint32_t start=0;start<64*kp_;start+=4096) {
                 const uint32_t count=64*kp_-start<4096?64*kp_-start:4096;
                 ReduceMax(small_,g_[start],factor_,count);
                 ScalarReady();
-                if(small_.GetValue(0)>0.0F)compensated=true;
+                if(small_.GetValue(0)>0.0F) {
+                    if(mayCompensate)compensated=true;
+                    nonIncreasing=false;
+                }
+                if(t.smallAdaptiveMode && mild) {
+                    ReduceMin(small_,g_[start],factor_,count);ScalarReady();
+                    const float bound=t.useExp2?-7.213475204444817F:-5.0F;
+                    if(small_.GetValue(0)<bound)mild=false;
+                }
             }
         }
-        GateScan scan;scan.Init(q_);
-        scan.Run(g_,compensated,kp_);
+        if(PrivateBf128Compute() && compensated) {
+            GateScanPairRepeat scan;scan.Init(q_);scan.Run(g_,true,kp_);
+        } else {
+            GateScan scan;scan.Init(q_);scan.Run(g_,compensated,kp_);
+        }
+        // No vector scratch survives subsequent input DMA/normalization.
+        bool prefixQualified=t.smallAdaptiveMode && t.normMode && !nonIncreasing &&
+            (PrivateBf128Compute()
+                ? Prefix::Resident128Bounds(g_,v_,dma_,small_,factor_,t.useExp2,vs_).Eligible(w.rows)
+                : Prefix::Bounds(g_,dma_,small_,factor_,kp_,t.useExp2,vs_).Eligible(w.rows));
+        if(PrivateBf128Compute() && !t.normMode && t.smallAdaptiveMode && rawLimits.qualified)
+            prefixQualified=Prefix::Resident128Bounds(g_,v_,dma_,small_,factor_,t.useExp2,vs_)
+                .Eligible(w.rows,rawLimits.upper,rawLimits.recovery);
+        const bool adaptive=t.smallAdaptiveMode && ((nonIncreasing && !mild)||prefixQualified);
+        uint64_t endMask=0,minusRows=0;
         WriteRows(a_.gk,cache,g_,w.rows,key_,kp_);
 
         if(key_==kp_)
@@ -376,8 +608,22 @@ public:
             ReadPaddedRows<InputT>(kh_,a_.k,keyIn,w.rows,key_,kp_,
                                    t.inputSequenceMajor?t.valueHeadNum:1);
         NormalizeK(w.rows,t.normMode!=0);
-        for(uint32_t row=0;row<w.rows;++row) {
-            small_.SetValue(384+row,Beta(w,lane,row));
+        bool betaGathered=false;
+        if constexpr(IsSameType<BetaT,float>::value) {
+            if(PrivateBf128Compute() && t.betaMode==0 && t.inputSequenceMajor &&
+               w.rows && t.valueHeadNum &&
+               (uint64_t(t.valueHeadNum)-1)*sizeof(float)<=0xFFFFFFFFULL) {
+                BetaPacked::GatherFloat(small_[384],dma_,
+                    small_[512].ReinterpretCast<uint32_t>(),a_.beta,
+                    BetaInputOffset(t,w,h),w.rows,t.valueHeadNum,
+                    mte2v_,vmte2_,vs_,sv_);
+                betaGathered=true;
+            }
+        }
+        if(!betaGathered) {
+            for(uint32_t row=0;row<w.rows;++row) {
+                small_.SetValue(384+row,Beta(w,lane,row));
+            }
         }
         for(uint32_t row=w.rows;row<64;++row)
             Duplicate(kh_[row*kp_],0.0F,kp_);
@@ -402,29 +648,48 @@ public:
             Barrier();
             WriteRows(a_.qHat,cache+static_cast<uint64_t>(begin)*key_,
                       q_,valid,key_,kp_);
-            const uint32_t last=w.rows<end?w.rows-1:end-1;
-            Muls(small_[512],g_[begin*kp_],0.5F,kp_);Barrier();
-            Muls(small_[768],g_[last*kp_],0.5F,kp_);Barrier();
-            Add(small_[512],small_[512],small_[768],kp_);Barrier();
+            if(prefixQualified && PrivateBf128Compute() && valid) {
+                // Absolute QG below overwrites v_[0..8KiB). Preserve this
+                // band's real prefix rows before that first overwrite;
+                // future bands remain in v_[8..32KiB) until copied.
+                Prefix::Resident128Bounds(g_,v_,dma_,small_,factor_,t.useExp2,vs_)
+                    .CopyBand(raw_,begin,valid);
+            }
+            if(!adaptive) {
+                const uint32_t last=w.rows<end?w.rows-1:end-1;
+                Muls(small_[512],g_[begin*kp_],0.5F,kp_);Barrier();
+                Muls(small_[768],g_[last*kp_],0.5F,kp_);Barrier();
+                Add(small_[512],small_[512],small_[768],kp_);Barrier();
+            }
 
+            if(PrivateBf128Compute()) {
+                AbsoluteQGBatch::Compute(v_,factor_,q_,g_[begin*kp_],
+                                         valid,t.useExp2,t.scale);
+            } else {
             for(uint32_t i=0;i<valid;++i) {
                 const uint32_t row=begin+i;
                 Adds(small_,g_[row*kp_],0.0F,kp_);Barrier();
                 Factor(v_[i*kp_],q_[i*kp_],small_);
                 Muls(factor_[i*kp_],v_[i*kp_],t.scale,kp_);Barrier();
             }
+            }
             WriteRows(a_.qg,cache+static_cast<uint64_t>(begin)*key_,
                       v_,valid,key_,kp_);
             WriteRows(a_.qgScaled,cache+static_cast<uint64_t>(begin)*key_,
                       factor_,valid,key_,kp_);
+
+            if(adaptive) {
+                if(valid)AdaptiveBand(w,lane,slot,band,valid,record,endMask,minusRows,prefixQualified,
+                    !t.normMode&&rawLimits.qualified?rawLimits.span:84.0F);
+                continue;
+            }
 
             for(uint32_t i=0;i<16;++i) {
                 const uint32_t row=begin+i;
                 if(row<w.rows) {
                     Sub(small_,g_[row*kp_],small_[512],kp_);Barrier();
                     Factor(q_[i*kp_],q_[i*kp_],small_);
-                    Sub(small_,g_[row*kp_],small_[512],kp_);Barrier();
-                    Factor(v_[i*kp_],NormalizedK(row),small_);
+                    Mul(v_[i*kp_],NormalizedK(row),small_,kp_);Barrier();
                 } else Duplicate(v_[i*kp_],0.0F,kp_);
             }
             Write(a_.workspace+record+record_.qPlus,
@@ -433,19 +698,35 @@ public:
                   static_cast<uint64_t>(begin)*kp_,v_,16*kp_);
 
             const uint64_t minus=record_.kMinus+KMinusBand(band,kp_);
-            for(uint32_t group=0;group<=band;++group) {
-                const uint32_t jBegin=group*16;
-                for(uint32_t i=0;i<16;++i) {
-                    const uint32_t row=jBegin+i;
-                    if(row<w.rows) {
-                        Sub(small_,small_[512],g_[row*kp_],kp_);Barrier();
-                        Factor(factor_[i*kp_],NormalizedK(row),small_);
-                    } else Duplicate(factor_[i*kp_],0.0F,kp_);
+            if(PrivateBf128Compute()) {
+                const uint32_t paddedMinusRows=(band+1)*16;
+                const uint32_t realMinusRows=w.rows<paddedMinusRows?w.rows:paddedMinusRows;
+                KminusBatch::Compute(dma_,small_[512],g_,kh_,realMinusRows,
+                                     paddedMinusRows,kp_,t.useExp2);
+                Write(a_.workspace+record+minus,0,dma_,paddedMinusRows*kp_);
+            } else {
+                for(uint32_t group=0;group<=band;++group) {
+                    const uint32_t jBegin=group*16;
+                    for(uint32_t i=0;i<16;++i) {
+                        const uint32_t row=jBegin+i;
+                        if(row<w.rows) {
+                            Sub(small_,small_[512],g_[row*kp_],kp_);Barrier();
+                            Factor(factor_[i*kp_],NormalizedK(row),small_);
+                        } else Duplicate(factor_[i*kp_],0.0F,kp_);
+                    }
+                    Write(a_.workspace+record+minus,
+                          static_cast<uint64_t>(jBegin)*kp_,factor_,16*kp_);
                 }
-                Write(a_.workspace+record+minus,
-                      static_cast<uint64_t>(jBegin)*kp_,factor_,16*kp_);
             }
         }
+        if(adaptive) {
+            // Old KMinus is retired in this branch: reuse its first 32 rows
+            // as the zero source for AIC L1 padding, without another arena.
+            Duplicate(factor_,0.0F,16*kp_);Barrier();
+            Write(a_.workspace+record+record_.kMinus,0,factor_,16*kp_);
+            Write(a_.workspace+record+record_.kMinus,16*kp_,factor_,16*kp_);
+        }
+        if(t.smallAdaptiveMode)Header(record,endMask);
         const uint64_t scalarCache=Out(t,w,h,t.valueHeadNum,1);
         Write(a_.qRstd,scalarCache,small_[1024],w.rows);
         Write(a_.kRstd,scalarCache,small_[256],w.rows);
@@ -461,6 +742,15 @@ public:
         const uint64_t valueIn=QkvInputOffset(t,w,h,t.valueHeadNum,value_);
         const uint64_t valueStride=static_cast<uint64_t>(
             t.inputSequenceMajor?t.valueHeadNum:1)*value_;
+        bool batchRhs=false;
+        if constexpr(IsSameType<BetaT,float>::value) {
+            // Same exact conditions that produced beta by GatherFloat.
+            // Prepare's final PIPE_ALL retires its Vector producer and
+            // the old anchor scratch before coefficients reuse it.
+            batchRhs=PrivateBf128Compute() && t.betaMode==0 &&
+                t.inputSequenceMajor && w.rows && t.valueHeadNum &&
+                (uint64_t(t.valueHeadNum)-1)*sizeof(float)<=0xFFFFFFFFULL;
+        }
         for(uint32_t band=0;band<4;++band) {
             const uint32_t begin=band*16;
             const uint32_t valid=begin<w.rows?
@@ -477,6 +767,12 @@ public:
                     valueIn+static_cast<uint64_t>(begin)*valueStride,
                     valid,value_,vp_,
                     t.inputSequenceMajor?t.valueHeadNum:1);
+            if(batchRhs && valid==16) {
+                // Complete bands only: partial/zero bands keep the original
+                // row path, preserving the small-tail cost and semantics.
+                RhsBatch128::Compute(q_,v_,factor_,raw_,kh_,g_,small_,
+                                     begin,16,w.rows,t.useExp2);
+            } else {
             for(uint32_t i=0;i<valid;++i) {
                 const uint32_t row=begin+i;
                 const float beta=small_.GetValue(384+row);
@@ -486,6 +782,7 @@ public:
                 Sub(small_,g_[(w.rows-1)*kp_],g_[row*kp_],kp_);Barrier();
                 Factor(v_[i*kp_],NormalizedK(row),small_);
                 Muls(factor_[i*vp_],raw_[i*vp_],beta,vp_);Barrier();
+            }
             }
             Write(a_.workspace+record+record_.rhsK,
                   static_cast<uint64_t>(begin)*kp_,q_,16*kp_);
@@ -529,31 +826,52 @@ public:
         const uint64_t record=RecordBase(slot,lane);
         const uint64_t score=Out(t,w,h,t.valueHeadNum,64);
         auto p=g_,x=g_[4096],aqk=kh_;
-        Duplicate(p,0.0F,4096);Duplicate(x,0.0F,4096);
+        bool copyX=false;
+        if constexpr(IsSameType<BetaT,float>::value)
+            copyX=PrivateBf128Compute() && t.betaMode==0 && t.inputSequenceMajor;
+        Duplicate(p,0.0F,4096);
+        if(!copyX)Duplicate(x,0.0F,4096);
         Duplicate(aqk,0.0F,4096);
-        ScalarReady(); // V clears must retire before scalar diagonal stores.
-        for(uint32_t i=0;i<64;++i)x.SetValue(i*64+i,1.0F);
-        VectorAfterScalar(); // Identity stores retire before row Vector writes.
+        if(!copyX) {
+            ScalarReady(); // Original fallback diagonal publication.
+            for(uint32_t i=0;i<64;++i)x.SetValue(i*64+i,1.0F);
+            VectorAfterScalar();
+        }
         for(uint32_t band=0;band<4;++band) {
             const uint32_t begin=band*16;
             if(begin>=w.rows)break;
             const uint64_t bandRaw=record_.raw+RawBand(band);
             // One DMA per half-band, instead of two GM reads for every row.
             // Fixpipe's physical pitch is 64 columns; only j<=i is consumed.
-            Read<float>(q_,a_.workspace+record+bandRaw,0,1024);
-            Read<float>(factor_,a_.workspace+record+bandRaw,1024,1024);
+            if(copyX) Read<float>(q_,a_.workspace+record+bandRaw,0,2048);
+            else {
+                Read<float>(q_,a_.workspace+record+bandRaw,0,1024);
+                Read<float>(factor_,a_.workspace+record+bandRaw,1024,1024);
+            }
+            auto rawK=copyX?q_[1024]:factor_;
             const uint32_t end=w.rows<begin+16?w.rows:begin+16;
             for(uint32_t i=begin;i<end;++i) {
                 const uint32_t local=i-begin;
                 const float beta=small_.GetValue(384+i);
                 Muls(aqk[i*64],q_[local*64],t.scale,i+1);
                 if(i) {
-                    Muls(p[i*64],factor_[local*64],-beta,i);
-                    Muls(x[i*64],factor_[local*64],-beta,i);
+                    Muls(p[i*64],rawK[local*64],-beta,i);
+                    if(!copyX)Muls(x[i*64],rawK[local*64],-beta,i);
                 }
             }
         }
-        StoreAfterScalar(); // Covers the identity stores before public/GM MTE3.
+        if(copyX) {
+            // RHS ended with PIPE_ALL and drained Writes; it already read
+            // the same beta values. Lower does not modify small_[384:448].
+            Barrier(); // All real P row Muls retire before this full read.
+            Copy(x.ReinterpretCast<uint32_t>(),p.ReinterpretCast<uint32_t>(),
+                 uint64_t(64),uint8_t(64),{1,1,8,8});
+            Barrier();
+            ScalarReady(); // Copy must retire before Scalar diagonal stores.
+            for(uint32_t i=0;i<64;++i)x.SetValue(i*64+i,1.0F);
+            VectorAfterScalar(); // Same pair, moved after the Copy.
+        }
+        StoreAfterScalar(); // Original Scalar-to-MTE3 publication retained.
         Write(a_.aqk,score,aqk,w.rows*64);
         // X starts as I+P. Form the exact identity once per work and publish
         // it with Lower, instead of editing the squared GM relay 5 times.

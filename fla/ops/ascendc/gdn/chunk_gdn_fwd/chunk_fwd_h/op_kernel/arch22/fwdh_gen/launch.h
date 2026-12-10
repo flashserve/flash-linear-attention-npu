@@ -106,13 +106,13 @@ __aicore__ inline void Launch(const Args &args) {
         for (uint32_t task = core; task < tasks; task += args.blocks) {
             if constexpr (DIRECT_SMALL) {
                 PackWork<Q> work(args, task);
-                DirectCubeWork<Q>(op, args, work, core);
+                if(work.chunks)DirectCubeWork<Q>(op, args, work, core);
             } else if constexpr (PACK) {
                 PackWork<Q> work(args, task);
-                PackCubeWork<Q>(op, args, work, core);
+                if(work.chunks)PackCubeWork<Q>(op, args, work, core);
             } else {
                 Work<Q, N, VALIDN, ADAPT> work(args, task);
-                CubeWork<Q, N, VALIDN, ADAPT>(op, args, work, core);
+                if(work.chunks)CubeWork<Q, N, VALIDN, ADAPT>(op, args, work, core);
             }
         }
         op.End();

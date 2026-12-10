@@ -118,8 +118,14 @@ run_npu_chunk_kda_fwd(
       fla_npu_stable::Runtime::instance().symbol("aclrtGetSocName"));
   const char* soc = soc_name ? soc_name() : nullptr;
   const bool arch22 = soc && (std::strstr(soc, "Ascend910B") || std::strstr(soc, "Ascend910C") || std::strstr(soc, "Ascend910_93"));
+  // A2/A3 C64's state adapter reuses the physical128 BF16 legacy cache
+  // contract. Remove only this formerly rejecting automatic VF promotion;
+  // all other FP32 reasons and caller-owned aux dtype validation remain.
+  const bool legacy_bf16_c64 = arch22 && chunk_size == 64 &&
+      q_dtype == kBFloat16 && k_dim == 128 && v_dim == 128 &&
+      SIZE_OF(q_meta, layout_math::head_axis(layout)) == heads;
   const int64_t cache_dtype = arch22 && (chunk_size == 32 || q_dtype != kBFloat16 || k_dim != 128 || v_dim != 128 ||
-      state_v_first || (use_gate_in_kernel && (!safe_gate || !A_log.has_value())))
+      (state_v_first && !legacy_bf16_c64) || (use_gate_in_kernel && (!safe_gate || !A_log.has_value())))
       ? kFloat : q_dtype;
 
 

@@ -45,7 +45,13 @@ template<class OutputT> class GeneralFwdFinalize {
         AscendC::GlobalTensor<OutputT> gm;
         gm.SetGlobalBuffer(reinterpret_cast<__gm__ OutputT *>(b_.o));
         auto transfer=output_.template AllocTensor<OutputT>();
-        AscendC::Cast(transfer,src,AscendC::RoundMode::CAST_RINT,count);
+        if constexpr(sizeof(OutputT)==sizeof(float)) {
+            // FP32->FP32 RINT rounds to integral-valued floats, not an identity.
+            AscendC::Copy(transfer.template ReinterpretCast<uint32_t>(),
+                src.template ReinterpretCast<uint32_t>(),static_cast<uint64_t>(count),1,{1,1,8,8});
+        } else {
+            AscendC::Cast(transfer,src,AscendC::RoundMode::CAST_RINT,count);
+        }
         output_.EnQue(transfer);transfer=output_.template DeQue<OutputT>();
         AscendC::DataCopyExtParams copy{1,static_cast<uint32_t>(count*sizeof(OutputT)),0,0,0};
         AscendC::DataCopyPad(gm[offset],transfer,copy);output_.FreeTensor(transfer);

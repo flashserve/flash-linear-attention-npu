@@ -22,6 +22,28 @@ static_assert(MergeFp32+32*32*sizeof(float)<=InverseChoice && InverseChoice+32<R
 static_assert(FinalCrossFp32+32*32*sizeof(float)<=InverseChoice);
 constexpr uint32_t RhsK=0x1E000, RhsV=0x22000, LaneBytes=0x26000;
 constexpr uint32_t SlotBytes=2*LaneBytes, GroupBytes=2*SlotBytes;
+// Isolated norm1/preactivated legacy BF16 score record. Shared with Host.
+struct LegacyRecord {
+    uint32_t raw,lower,eye,rhsK,rhsV,zero,control,bytes;bool extended;
+};
+#if defined(__clang__)
+#define KDA_LEGACY_HD __aicore__
+#else
+#define KDA_LEGACY_HD
+#endif
+KDA_LEGACY_HD constexpr LegacyRecord LegacyRecordFor(bool extended) {
+    return extended?LegacyRecord{0x1A000,0x22000,0x24000,0x26000,0x2A000,
+                                0x2E000,0x32000,0x32200,true}:
+                    LegacyRecord{Raw,Lower,Eye,RhsK,RhsV,0,0,LaneBytes,false};
+}
+#undef KDA_LEGACY_HD
+static_assert(LegacyRecordFor(true).bytes%512==0);
+static_assert(LegacyRecordFor(true).control+64<=LegacyRecordFor(true).bytes);
+static_assert(LegacyRecordFor(true).zero+16384==LegacyRecordFor(true).control);
+static_assert(0x8000+288*128*2==LegacyRecordFor(true).raw);
+static_assert(LegacyRecordFor(true).raw+32768==LegacyRecordFor(true).lower);
+static_assert(LegacyRecordFor(true).rhsV+16384==LegacyRecordFor(true).zero);
+static_assert((LegacyRecordFor(true).bytes-LaneBytes)*80==3973120);
 // L1 lane changes meaning only after score has drained. Matrix offsets in bytes.
 constexpr uint32_t L1LaneBytes=0x18000, L1Bytes=2*L1LaneBytes;
 constexpr uint32_t P=0, X=0x2000, Tmp=0x4000, I=0x14000, Power=0x8000;

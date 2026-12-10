@@ -75,7 +75,7 @@ def eligible(q, k, v, g, beta, scale, *, chunk_size=64, layout="BSND",
         except (TypeError, ValueError):
             return False
         if (len(cu) < 2 or cu[0] != 0 or cu[-1] != q.shape[0] or
-                any(a >= b for a, b in zip(cu, cu[1:]))):
+                any(a > b for a, b in zip(cu, cu[1:]))):
             return False
         sequences = len(cu) - 1
     else:

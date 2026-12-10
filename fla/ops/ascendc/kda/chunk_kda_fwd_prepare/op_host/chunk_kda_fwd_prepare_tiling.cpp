@@ -231,7 +231,8 @@ uint64_t CeilDiv(uint64_t value, uint64_t divisor)
 
 bool ResolveSequenceInfo(gert::TilingContext *context,
                          const PrepareShapeInfo &shape, uint64_t &seqNum,
-                         uint64_t &totalChunks, bool &isVarLen)
+                         uint64_t &totalChunks, bool &isVarLen,
+                         uint32_t &maxChunkRows)
 {
     const auto *cuTensor =
         context->GetOptionalInputTensor(PREPARE_INPUT_CU_SEQLENS);
@@ -249,6 +250,7 @@ bool ResolveSequenceInfo(gert::TilingContext *context,
         seqNum = static_cast<uint64_t>(shape.batch);
         totalChunks = CeilDiv(static_cast<uint64_t>(shape.seqLen),
                               PREPARE_CHUNK_SIZE);
+        maxChunkRows=static_cast<uint32_t>(std::min<int64_t>(shape.seqLen,64));
         return totalChunks != 0;
     }
 
@@ -292,6 +294,7 @@ bool ResolveSequenceInfo(gert::TilingContext *context,
             return false;
         }
         const uint64_t length = static_cast<uint64_t>(cu[seq + 1] - cu[seq]);
+        maxChunkRows=std::max(maxChunkRows,static_cast<uint32_t>(std::min<uint64_t>(length,64)));
         const uint64_t sequenceChunks = CeilDiv(length, PREPARE_CHUNK_SIZE);
         if (totalChunks > std::numeric_limits<uint64_t>::max() - sequenceChunks) {
             OP_LOGE_WITHOUT_REPORT(
@@ -427,7 +430,7 @@ void PrintTiling(gert::TilingContext *context,
             "ChunkKdaFwdPrepare tiling: B=%u, N=%u, T=%u, HK=%u, HV=%u, "
             "chunks=%u, cores=%u, headsPerPartition=%u, outputMode=%lu, "
             "varlen=%d, sequenceMajor=%d, tilingKey=%lu, "
-            "workspace=%lu.",
+            "workspace=%lu, adaptiveRows=%u, adaptiveMode=%u.",
             tiling.get_batch(), tiling.get_seqNum(), tiling.get_seqLen(),
             tiling.get_qkHeadNum(), tiling.get_valueHeadNum(),
             tiling.get_totalChunks(), tiling.get_usedCoreNum(),
@@ -436,7 +439,8 @@ void PrintTiling(gert::TilingContext *context,
             static_cast<int>(tiling.get_isVarLen()),
             static_cast<int>(tiling.get_inputSequenceMajor()),
             static_cast<unsigned long>(tilingKey),
-            static_cast<unsigned long>(workspaceBytes));
+            static_cast<unsigned long>(workspaceBytes),
+            tiling.get_smallAdaptiveRows(),tiling.get_smallAdaptiveMode());
 }
 
 } // namespace
@@ -600,7 +604,8 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
     uint64_t seqNum = 0;
     uint64_t totalChunks = 0;
     bool isVarLen = false;
-    if (!ResolveSequenceInfo(context, shape, seqNum, totalChunks, isVarLen) ||
+    uint32_t maxChunkRows=0;
+    if (!ResolveSequenceInfo(context, shape, seqNum, totalChunks, isVarLen,maxChunkRows) ||
         seqNum > std::numeric_limits<uint32_t>::max() ||
         totalChunks > std::numeric_limits<uint32_t>::max()) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "cu_seqlens",
@@ -652,8 +657,14 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
     scheduleContext.isArch92 = isAscend9201;
     scheduleContext.isSl2 = useSl2;
     scheduleContext.isSmall = useSmall;
+    scheduleContext.legacyFixed8=!isNonArch22 && !generalPath &&
+        shape.kDim==128 && shape.vDim==128 && *useNormPtr && !*useGatePtr;
     scheduleContext.keyDim = static_cast<uint32_t>(shape.kDim);
     scheduleContext.valueDim = static_cast<uint32_t>(shape.vDim);
+    // Only this isolated candidate enables the extra arena. Static safe+norm
+    // never needs a dynamic header; preactivated device-fast still reserves it.
+    scheduleContext.adaptiveSmall=useSmall && !(*useGatePtr && *safeGatePtr && *useNormPtr);
+    scheduleContext.adaptiveMaxRows=useSl2?std::min<uint32_t>(shape.seqLen,64):maxChunkRows;
     ChunkKdaFwdPrepareSchedule schedule;
     if (!ChunkKdaFwdPrepareTilingProcessor(scheduleContext).Process(schedule)) {
         OP_LOGE_WITHOUT_REPORT(
@@ -714,6 +725,8 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
     tiling.set_useExp2(*useExp2Ptr);
     tiling.set_keyDim(static_cast<uint32_t>(shape.kDim));
     tiling.set_valueDim(static_cast<uint32_t>(shape.vDim));
+    tiling.set_smallAdaptiveRows(maxChunkRows);
+    tiling.set_smallAdaptiveMode(scheduleContext.adaptiveSmall?1U:0U);
 
     context->SetTilingKey(tilingKey);
     context->SetBlockDim(schedule.usedCoreNum);

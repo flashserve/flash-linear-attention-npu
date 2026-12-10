@@ -2,6 +2,7 @@
 #pragma once
 #include "chunk_kda_fwd_prepare_common.h"
 #include "chunk_kda_fwd_prepare_small_layout.h"
+#include "chunk_kda_fwd_prepare_small_adaptive.h"
 
 namespace KdaPrepare::Arch22::Small {
 using namespace AscendC;
@@ -16,7 +17,7 @@ class CubeStage {
     TBuf<TPosition::A2> la_;
     TBuf<TPosition::B2> lb_;
     TBuf<TPosition::CO1> lc_;
-    TEventID copyReady_[2],loadReady_,matrixReady_,cFree_,abFree_[2];
+    TEventID copyReady_[2],loadReady_,matrixReady_,cFree_,abFree_[2],adaptiveL1Free_;
     __aicore__ inline uint64_t Base(uint32_t slot,uint32_t lane) {
         return Small::RecordBase(GetBlockIdx(),slot,lane,record_);
     }
@@ -115,6 +116,53 @@ class CubeStage {
         // explicit producer/consumer boundary before the next ND2NZ MTE2.
         PipeBarrier<PIPE_ALL>();
     }
+    __aicore__ inline void AdaptiveScores(uint32_t lane,uint32_t slot,uint64_t mask) {
+        const auto &t=a_.tiling;
+        const uint64_t base=Base(slot,lane);
+        const uint64_t arena=AdaptiveBase(GetBlockIdx(),slot,lane,t.usedCoreNum,
+            t.smallAdaptiveRows,key_,value_);
+        auto q=Gm<float>(a_.workspace+base+record_.qPlus);
+        auto k=Gm<float>(a_.workspace+base+record_.kPlus);
+        auto zero=Gm<float>(a_.workspace+base+record_.kMinus);
+        auto l1a=L1(lane,l1Layout_.scoreA),l1b=L1(lane,l1Layout_.scoreB);
+        uint32_t begin=0;uint64_t minusRows=0;
+        for(uint32_t last=0;last<64;++last) {
+            if(!(mask&(uint64_t{1}<<last)))continue;
+            const uint32_t end=last+1,len=end-begin,n=((end+15)/16)*16;
+            WaitFlag<HardEvent::MTE1_MTE2>(adaptiveL1Free_);
+            // Target9.2 probe verified tail rows and both Q/K physical halves.
+            CopyNz(l1a,zero,32,kp_,kp_);PipeBarrier<PIPE_MTE2>();
+            Nd2NzParams pack{};pack.ndNum=1;pack.nValue=len;pack.dValue=kp_;
+            pack.srcDValue=kp_;pack.dstNzNStride=1;pack.dstNzC0Stride=32;
+            const uint64_t src=static_cast<uint64_t>(begin)*kp_;
+            DataCopy(l1a,q[src],pack);
+            DataCopy(l1a[128],k[src],pack);
+            CopyNz(l1b,Gm<float>(a_.workspace+arena+minusRows*kp_*4),n,kp_,kp_);
+            CopiesReady(0);
+            WaitFlag<HardEvent::FIX_M>(cFree_);
+            WaitFlag<HardEvent::M_MTE1>(abFree_[0]);
+            LoadData2DParams ap{};ap.repeatTimes=kp_/8;ap.srcStride=2;
+            auto A=la_.Get<float>();auto B=lb_.Get<float>();auto C=lc_.Get<float>();
+            LoadData(A,l1a,ap);LoadData(A[16*kp_],l1a[128],ap);
+            LoadData2DParams bp{};bp.repeatTimes=n*kp_/128;bp.srcStride=1;
+            LoadData(B,l1b,bp);
+            // L1 is a source of MTE1, independent of the MMAD L0 operand
+            // lifetime. The next group's zero/partial MTE2 writes must wait
+            // for these reads, including when scalar dispatch runs ahead.
+            SetFlag<HardEvent::MTE1_MTE2>(adaptiveL1Free_);
+            LoadsReady();
+            MmadParams mm{};mm.m=32;mm.n=n;mm.k=kp_;mm.cmatrixInitVal=true;
+            Mmad(C,A,B,mm);
+            SetFlag<HardEvent::M_MTE1>(abFree_[0]);MatrixReady();
+            const uint64_t raw=base+record_.raw+RawBand(begin/16)+
+                static_cast<uint64_t>(begin%16)*64*4;
+            auto fp=FixpipeParamsV220(n,len,32,64,false);fp.quantPre=QuantMode_t::NoQuant;
+            Fixpipe<float,float,CFG_ROW_MAJOR>(Gm<float>(a_.workspace+raw),C,fp);
+            Fixpipe<float,float,CFG_ROW_MAJOR>(Gm<float>(a_.workspace+raw+16*64*4),C[256],fp);
+            SetFlag<HardEvent::FIX_M>(cFree_);
+            minusRows+=n;begin=end;
+        }
+    }
 public:
     __aicore__ inline CubeStage(const PrepareKernelArgs &a,TPipe &pipe)
         :a_(a),pipe_(pipe),key_(a.tiling.keyDim),value_(a.tiling.valueDim),
@@ -132,12 +180,23 @@ public:
             SetFlag<HardEvent::M_MTE1>(abFree_[i]);
         }
         loadReady_=pipe_.AllocEventID<HardEvent::MTE1_M>();
+        adaptiveL1Free_=pipe_.AllocEventID<HardEvent::MTE1_MTE2>();
+        SetFlag<HardEvent::MTE1_MTE2>(adaptiveL1Free_);
         matrixReady_=pipe_.AllocEventID<HardEvent::M_FIX>();
         cFree_=pipe_.AllocEventID<HardEvent::FIX_M>();
         SetFlag<HardEvent::FIX_M>(cFree_);
     }
     __aicore__ inline void Scores(const Work &work,uint32_t lane,uint32_t slot) {
         const uint64_t base=Base(slot,lane);
+        if(a_.tiling.smallAdaptiveMode) {
+            // Prototype-only control exception: exactly 8B/head/work after
+            // payload-ready. No GM matrix values use scalar reads.
+            auto control=Gm<uint32_t>(a_.workspace+base+record_.control);
+            DataCacheCleanAndInvalid<uint32_t,CacheLine::SINGLE_CACHE_LINE,DcciDst::CACHELINE_OUT>(control);
+            const uint32_t lo=control.GetValue(0),hi=control.GetValue(1);
+            const uint64_t mask=(static_cast<uint64_t>(hi)<<32)|lo;
+            if(mask) { AdaptiveScores(lane,slot,mask);return; }
+        }
         PublishCache(Gm<uint8_t>(a_.workspace+base));
         auto q=Gm<float>(a_.workspace+base+record_.qPlus);
         auto k=Gm<float>(a_.workspace+base+record_.kPlus);
@@ -148,15 +207,14 @@ public:
             // The complete Kp reduction remains in one L0C product. Only
             // valid K features have nonzero factors; K60/K100 padding is
             // written as zero by Vector before this payload is published.
+            // L1 source lifetime is independent of L0AB/MMAD ownership.
+            WaitFlag<HardEvent::MTE1_MTE2>(adaptiveL1Free_);
             Nd2NzParams pack{};
-            pack.ndNum=1;pack.nValue=16;pack.dValue=8;
+            pack.ndNum=1;pack.nValue=16;pack.dValue=kp_;
             pack.srcDValue=kp_;pack.dstNzNStride=1;pack.dstNzC0Stride=32;
-            for(uint32_t c=0;c<kp_;c+=8) {
-                const uint32_t fractal=(c/8)*256;
-                const uint64_t src=static_cast<uint64_t>(band)*16*kp_+c;
-                DataCopy(l1a[fractal],q[src],pack);
-                DataCopy(l1a[fractal+128],k[src],pack);
-            }
+            const uint64_t src=static_cast<uint64_t>(band)*16*kp_;
+            DataCopy(l1a,q[src],pack);
+            DataCopy(l1a[128],k[src],pack);
             const uint64_t minus=record_.kMinus+KMinusBand(band,kp_);
             CopyNz(l1b,Gm<float>(a_.workspace+base+minus),n,kp_,kp_);
             CopiesReady(0);
@@ -171,6 +229,7 @@ public:
             bPack.repeatTimes=n*kp_/128;bPack.srcStride=1;
             auto B=lb_.Get<float>();
             LoadData(B,l1b,bPack);
+            SetFlag<HardEvent::MTE1_MTE2>(adaptiveL1Free_);
             LoadsReady();
             MmadParams mm{};mm.m=32;mm.n=n;mm.k=kp_;
             mm.cmatrixInitVal=true;
@@ -289,6 +348,8 @@ public:
     __aicore__ inline void RetireRecord() { PipeBarrier<PIPE_ALL>(); }
     __aicore__ inline void Drain() {
         WaitFlag<HardEvent::FIX_M>(cFree_);
+        WaitFlag<HardEvent::MTE1_MTE2>(adaptiveL1Free_);
+        pipe_.ReleaseEventID<HardEvent::MTE1_MTE2>(adaptiveL1Free_);
         for(uint32_t i=0;i<2;++i) {
             WaitFlag<HardEvent::M_MTE1>(abFree_[i]);
             pipe_.ReleaseEventID<HardEvent::MTE2_MTE1>(copyReady_[i]);

@@ -32,11 +32,6 @@ constexpr uint64_t CHUNK_KDA_FWD_PREPARE_ARCH22_WORKGROUP_BYTES =
     KdaPrepare::Arch22::GroupBytes;
 // SL2 keeps two head lanes and two generations per MIX group. This is a
 // per-core record budget; it must never be multiplied by the chunk count.
-constexpr uint64_t CHUNK_KDA_FWD_PREPARE_SL2_LANE_BYTES =
-    KdaPrepare::Arch22::Sl2::LaneBytes;
-constexpr uint64_t CHUNK_KDA_FWD_PREPARE_SL2_WORKGROUP_BYTES =
-    4 * CHUNK_KDA_FWD_PREPARE_SL2_LANE_BYTES;
-
 struct ChunkKdaFwdPrepareScheduleContext {
     uint64_t batch = 0;
     uint64_t qkHeadNum = 0;
@@ -50,8 +45,11 @@ struct ChunkKdaFwdPrepareScheduleContext {
     bool isArch92 = false;
     bool isSl2 = false;
     bool isSmall = false;
+    bool legacyFixed8 = false;
     uint32_t keyDim = 0;
     uint32_t valueDim = 0;
+    bool adaptiveSmall = false;
+    uint32_t adaptiveMaxRows = 0;
 };
 
 struct ChunkKdaFwdPrepareSchedule {
@@ -82,6 +80,8 @@ public:
             return false;
         }
 
+        if(context_.legacyFixed8 && (!context_.isArch22 || context_.isSmall ||
+           context_.isSl2 || context_.keyDim!=128 || context_.valueDim!=128))return false;
         uint64_t chunkWorkItems = context_.totalVarLenChunks;
         if (!context_.isVarLen) {
             if (!CheckedMultiply(context_.batch, context_.chunksPerSequence,
@@ -115,20 +115,50 @@ public:
         if (totalWorkItems > std::numeric_limits<uint32_t>::max()) {
             return false;
         }
+        if(context_.isSl2) {
+            if(context_.adaptiveMaxRows==0 || context_.adaptiveMaxRows>64)return false;
+            uint64_t plus=0,twice=0,minus=0,lane=0,group=0;
+            if(!CheckedAdd(context_.adaptiveMaxRows,1,plus) ||
+               !CheckedMultiply(context_.adaptiveMaxRows,plus,twice) ||
+               !CheckedMultiply(twice/2,1024,minus) ||
+               !CheckedAdd(376*1024,minus<160*1024?160*1024:minus,lane) ||
+               !CheckedMultiply(lane,4,group))return false;
+            if(lane!=KdaPrepare::Arch22::Sl2::RecordFor(context_.adaptiveMaxRows).bytes)return false;
+        }
         const uint64_t usedCoreNum = std::min(context_.aicCoreNum, totalWorkItems);
         const uint64_t workgroupBytes = context_.isArch22
             ? (context_.isSmall
                    ? 4 * KdaPrepare::Arch22::Small::RecordFor(
                          context_.keyDim, context_.valueDim).bytes
                    : context_.isSl2
-                   ? CHUNK_KDA_FWD_PREPARE_SL2_WORKGROUP_BYTES
-                   : CHUNK_KDA_FWD_PREPARE_ARCH22_WORKGROUP_BYTES)
+                   ? 4 * KdaPrepare::Arch22::Sl2::RecordFor(context_.adaptiveMaxRows).bytes
+                   : 4ULL*KdaPrepare::Arch22::LegacyRecordFor(context_.legacyFixed8).bytes)
             : (context_.isArch92
                    ? CHUNK_KDA_FWD_PREPARE_ARCH92_WORKGROUP_BYTES
                    : CHUNK_KDA_FWD_PREPARE_ARCH35_WORKGROUP_BYTES);
         uint64_t userWorkspaceBytes = 0;
         if (!CheckedMultiply(usedCoreNum, workgroupBytes,
-                             userWorkspaceBytes) ||
+                             userWorkspaceBytes)) {
+            return false;
+        }
+        if (context_.adaptiveSmall) {
+            if (!context_.isSmall || context_.adaptiveMaxRows == 0 ||
+                context_.adaptiveMaxRows > 64) return false;
+            uint64_t minusRows=0;
+            for (uint64_t row=1;row<=context_.adaptiveMaxRows;++row) {
+                uint64_t rounded=0;
+                if (!CheckedAdd(row,15,rounded)) return false;
+                rounded=(rounded/16)*16; // bounded row<=64, checked numerator
+                if (!CheckedAdd(minusRows,rounded,minusRows)) return false;
+            }
+            uint64_t extra=0;
+            if (!CheckedMultiply(minusRows,KdaPrepare::Arch22::Small::Pad(context_.keyDim),extra) ||
+                !CheckedMultiply(extra,sizeof(float),extra) ||
+                !CheckedMultiply(extra,4,extra) ||
+                !CheckedMultiply(extra,usedCoreNum,extra) ||
+                !CheckedAdd(userWorkspaceBytes,extra,userWorkspaceBytes)) return false;
+        }
+        if (
             context_.libApiWorkspaceBytes >
                 std::numeric_limits<uint64_t>::max() - userWorkspaceBytes ||
             usedCoreNum > std::numeric_limits<uint32_t>::max() ||
@@ -145,6 +175,10 @@ public:
     }
 
 private:
+    static bool CheckedAdd(uint64_t lhs,uint64_t rhs,uint64_t &result) {
+        if (rhs>std::numeric_limits<uint64_t>::max()-lhs) return false;
+        result=lhs+rhs;return true;
+    }
     static bool CheckedMultiply(uint64_t lhs, uint64_t rhs, uint64_t &result)
     {
         if (lhs != 0 && rhs > std::numeric_limits<uint64_t>::max() / lhs) {

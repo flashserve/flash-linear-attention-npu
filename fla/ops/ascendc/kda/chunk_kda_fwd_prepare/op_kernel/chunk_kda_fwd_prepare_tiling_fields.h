@@ -29,7 +29,9 @@
     F(uint32_t, pipelineVariant); \
     F(bool, useExp2); \
     F(uint32_t, keyDim); \
-    F(uint32_t, valueDim)
+    F(uint32_t, valueDim); \
+    F(uint32_t, smallAdaptiveRows); \
+    F(uint32_t, smallAdaptiveMode)
 
 namespace KdaPrepare {
 struct PrepareTilingWire {
@@ -42,6 +44,7 @@ static_assert(offsetof(PrepareTilingWire, isVarLen) == 44);
 static_assert(offsetof(PrepareTilingWire, normMode) == 48);
 static_assert(offsetof(PrepareTilingWire, pipelineVariant) == 64);
 static_assert(offsetof(PrepareTilingWire, useExp2) == 68);
-static_assert(sizeof(PrepareTilingWire) == 80);
+static_assert(offsetof(PrepareTilingWire, smallAdaptiveRows) == 80);
+static_assert(sizeof(PrepareTilingWire) == 88);
 } // namespace KdaPrepare
 #endif

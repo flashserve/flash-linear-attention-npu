@@ -229,9 +229,10 @@ bool ResolveSequenceInfo(gert::TilingContext *context,
         return false;
     }
     totalChunks = 0;
+    const bool allowEmpty=platform_ascendc::PlatformAscendC(context->GetPlatformInfo()).GetCurNpuArch()==NpuArch::DAV_2201;
     for (uint64_t seq = 0; seq < seqNum; ++seq) {
         if (lengths[seq + 1] < lengths[seq] ||
-            (lengths[seq + 1] == lengths[seq] && context->GetInputDesc(FINALIZE_INPUT_QG_SCALED)->GetDataType() != ge::DT_FLOAT) ||
+            (lengths[seq + 1] == lengths[seq] && !allowEmpty) ||
             lengths[seq + 1] > static_cast<int64_t>(info.seqLen)) {
             OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             context->GetNodeName(), "cu_seqlens", std::to_string(seq),

@@ -40,6 +40,8 @@ struct PrepareRuntimeTiling {
     bool useExp2 = false;
     uint32_t keyDim = 0;
     uint32_t valueDim = 0;
+    uint32_t smallAdaptiveRows = 0;
+    uint32_t smallAdaptiveMode = 0;
 };
 
 // 一个实际 chunk 的直接索引。Stage 只接收这些标量，不再传递通用 StageArgs。

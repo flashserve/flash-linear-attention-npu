@@ -1403,7 +1403,114 @@ def npu_chunk_kda_bwd_recompute(q, k, v, g, beta, a, chunk_size, *,
     )
 
 
-def npu_chunk_kda_fwd(q, k, v, g, beta, scale, chunk_size=64, *,
+def _normalize_kda_c64_gate_dtypes(q, g, beta, chunk_size):
+    """Promote each FP16 gate input exactly once at the A2/A3 C64 boundary.
+
+    Keep FP32 and legacy BF16 inputs by identity. The caller still owns the
+    original raw inputs; these temporaries only feed the forward composition.
+    """
+    import torch
+    from ._kda_policy import _is_kda_bwd_arch22
+
+    if (chunk_size == 64
+            and any(isinstance(x, torch.Tensor) and x.dtype == torch.float16
+                    for x in (g, beta))
+            and _is_kda_bwd_arch22(q)):
+        if isinstance(g, torch.Tensor) and g.dtype == torch.float16:
+            g = g.to(dtype=torch.float32)
+        if isinstance(beta, torch.Tensor) and beta.dtype == torch.float16:
+            beta = beta.to(dtype=torch.float32)
+    return g, beta
+
+
+def _validate_kda_empty_metadata(cu_seqlens, chunk_indices, *, device=None, tensors=()):
+    """Retain T0 dtype/rank/device checks lost by value/ACL conversion."""
+    import operator
+    import torch
+    for name, value in tensors:
+        if value is not None and (not isinstance(value, torch.Tensor) or value.device != device):
+            raise ValueError(f"{name} must be a tensor on the same device as q")
+    for name, value in (("cu_seqlens", cu_seqlens), ("chunk_indices", chunk_indices)):
+        if value is None:
+            continue
+        if isinstance(value, torch.Tensor):
+            shape_ok = value.ndim == 1 or (
+                name == "chunk_indices" and value.ndim == 2 and value.shape[1] == 2)
+            if value.dtype not in (torch.int32, torch.int64) or not shape_ok:
+                raise ValueError(f"{name} requires integer metadata with canonical rank")
+        else:
+            if not isinstance(value, (list, tuple)):
+                raise ValueError(f"{name} must be an integer tensor or list/tuple")
+            try:
+                for item in value:
+                    if isinstance(item, bool):
+                        raise TypeError("boolean metadata")
+                    operator.index(item)
+            except TypeError as exc:
+                raise ValueError(f"{name} must contain integers") from exc
+
+
+def _kda_forward_cpu_offsets(q, cu_seqlens, cu_seqlens_cpu, layout, initial_state):
+    """Use caller-owned eager host metadata without reading device offsets.
+
+    As in upstream prepare_chunk_indices, the caller is responsible for device
+    values matching the CPU copy. Shape and any already-host values are checked
+    here; comparing device values would defeat this API's no-D2H contract.
+    """
+    if cu_seqlens_cpu is None:
+        return cu_seqlens
+    import operator
+    import torch
+
+    def host_values(value, name):
+        if isinstance(value, torch.Tensor):
+            if value.device.type != "cpu" or value.ndim != 1 or value.dtype not in (torch.int32, torch.int64):
+                raise ValueError(f"{name} must be a one-dimensional CPU int32/int64 tensor or integer sequence")
+            value = value.tolist()
+        if not isinstance(value, (list, tuple)):
+            raise ValueError(f"{name} must be a CPU tensor or integer list/tuple")
+        try:
+            if any(isinstance(x, bool) for x in value):
+                raise TypeError("boolean offset")
+            return [operator.index(x) for x in value]
+        except TypeError as exc:
+            raise ValueError(f"{name} must contain integers") from exc
+
+    if cu_seqlens is None:
+        raise ValueError("cu_seqlens_cpu requires cu_seqlens")
+    values = host_values(cu_seqlens_cpu, "cu_seqlens_cpu")
+    if isinstance(cu_seqlens, torch.Tensor):
+        if cu_seqlens.ndim != 1 or cu_seqlens.dtype not in (torch.int32, torch.int64) or cu_seqlens.numel() != len(values):
+            raise ValueError("cu_seqlens and cu_seqlens_cpu must have matching one-dimensional integer shapes")
+        if any(x < torch.iinfo(cu_seqlens.dtype).min or x > torch.iinfo(cu_seqlens.dtype).max for x in values):
+            raise ValueError("cu_seqlens_cpu values exceed the device offsets dtype capacity")
+        if cu_seqlens.device.type == "cpu" and host_values(cu_seqlens, "cu_seqlens") != values:
+            raise ValueError("CPU cu_seqlens disagrees with cu_seqlens_cpu")
+    elif host_values(cu_seqlens, "cu_seqlens") != values:
+        raise ValueError("cu_seqlens disagrees with cu_seqlens_cpu")
+    if layout in ("TND", "NTD") and q.ndim == 3:
+        tokens = int(q.shape[0 if layout == "TND" else 1])
+    elif layout in ("BSND", "BNSD") and q.ndim == 4 and q.shape[0] == 1:
+        tokens = int(q.shape[1 if layout == "BSND" else 2])
+    else:
+        raise ValueError("cu_seqlens_cpu requires packed TND/NTD or batch-one BSND/BNSD input")
+    if (len(values) < 2 or values[0] != 0 or values[-1] != tokens or
+            any(a > b for a, b in zip(values, values[1:]))):
+        raise ValueError("cu_seqlens_cpu must be nondecreasing with endpoints 0 and the logical token count")
+    if initial_state is not None and initial_state.shape[0] != len(values) - 1:
+        raise ValueError("initial_state sequence count must match cu_seqlens_cpu")
+    return values
+
+
+def _kda_forward_defaults(q, scale, epsilon, use_exp2, lower_bound):
+    """Resolve scalar defaults on logical inputs, before physical padding."""
+    return (int(q.shape[-1]) ** -0.5 if scale is None else float(scale),
+            1e-6 if epsilon is None else float(epsilon),
+            True if use_exp2 is None else bool(use_exp2),
+            -5.0 if lower_bound is None else float(lower_bound))
+
+
+def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
                       layout="BSND", initial_state=None,
                       output_final_state=False, cu_seqlens=None,
                       chunk_indices=None, safe_gate=False, lower_bound=None,
@@ -1416,14 +1523,14 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale, chunk_size=64, *,
                       # 反向 L2 norm 保存值出口：传入自己的张量才导出，
                       # 不传（None）就是空槽，接口不报错、老行为不变。
                       q_hat_out=None, k_hat_out=None, q_rstd_out=None,
-                      k_rstd_out=None, beta_eff_out=None):
+                      k_rstd_out=None, beta_eff_out=None, cu_seqlens_cpu=None):
     """KDA chunked forward, returning the saved tensors the backward needs.
 
     ``disable_recompute`` is what makes `w`/`u`/`qg`/`kg`/`v_new` real outputs
     rather than null handles, and `chunk_indices` defaults to the canonical
     sequence-major list the kernel expects.  The trailing value is the caller's
-    own ``initial_state``, which the operator updates in place (the reference
-    API returns it the same way).
+    own ``initial_state``. It remains unchanged; ``final_state`` is a separate
+    output when requested.
 
     ``epsilon`` / ``use_qk_l2norm_in_kernel`` / ``use_beta_sigmoid_in_kernel``
     / ``allow_neg_eigval`` / ``use_exp2`` 是组合入口的归一化与 gate 语义开关。
@@ -1433,6 +1540,20 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale, chunk_size=64, *,
     """
 
     from ._kda_policy import _is_kda_bwd_arch22
+    scale, epsilon, use_exp2, lower_bound = _kda_forward_defaults(
+        q, scale, epsilon, use_exp2, lower_bound)
+    if chunk_size == 64 and 0 in q.shape and q.device.type != "npu":
+        raise ValueError("q must be an NPU tensor for an empty KDA forward")
+    if chunk_size == 64 and 0 in q.shape and _is_kda_bwd_arch22(q):
+        _validate_kda_empty_metadata(cu_seqlens, chunk_indices, device=q.device,
+            tensors=(("k", k), ("v", v), ("g", g), ("beta", beta),
+                     ("A_log", A_log), ("dt_bias", dt_bias),
+                     ("initial_state", initial_state), ("q_hat_out", q_hat_out),
+                     ("k_hat_out", k_hat_out), ("q_rstd_out", q_rstd_out),
+                     ("k_rstd_out", k_rstd_out), ("beta_eff_out", beta_eff_out)))
+    cu_seqlens = _kda_forward_cpu_offsets(
+        q, cu_seqlens, cu_seqlens_cpu, layout, initial_state)
+    g, beta = _normalize_kda_c64_gate_dtypes(q, g, beta, chunk_size)
     if _is_kda_bwd_arch22(q):
         cu_seqlens, chunk_indices = _normalize_chunk_metadata(cu_seqlens, chunk_indices)
         if cu_seqlens and chunk_indices is None:
@@ -1582,7 +1703,7 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale, chunk_size=64, *,
 _npu_chunk_kda_fwd_native = npu_chunk_kda_fwd
 
 
-def npu_chunk_kda_fwd(q, k, v, g, beta, scale, chunk_size=64, *,
+def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
                       layout="BSND", initial_state=None,
                       output_final_state=False, cu_seqlens=None,
                       chunk_indices=None, safe_gate=False, lower_bound=None,
@@ -1593,10 +1714,20 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale, chunk_size=64, *,
                       use_beta_sigmoid_in_kernel=False,
                       allow_neg_eigval=False, use_exp2=True,
                       q_hat_out=None, k_hat_out=None, q_rstd_out=None,
-                      k_rstd_out=None, beta_eff_out=None):
-    """Public C64 forward with a measured small-KV padding route on A2/A3."""
+                      k_rstd_out=None, beta_eff_out=None, cu_seqlens_cpu=None):
+    """Public C64 forward with a measured small-KV padding route on A2/A3.
+
+    Omitted/None scale uses the logical key dimension. ``cu_seqlens_cpu``
+    reuses caller-owned eager CPU offsets; matching device values are the
+    caller's responsibility, without an extra device-to-host comparison.
+    """
     from ._kda_c64_pad_reuse import forward as pad_forward
 
+    scale, epsilon, use_exp2, lower_bound = _kda_forward_defaults(
+        q, scale, epsilon, use_exp2, lower_bound)
+    cu_seqlens = _kda_forward_cpu_offsets(
+        q, cu_seqlens, cu_seqlens_cpu, layout, initial_state)
+    g, beta = _normalize_kda_c64_gate_dtypes(q, g, beta, chunk_size)
     return pad_forward(
         _npu_chunk_kda_fwd_native, q, k, v, g, beta, scale, chunk_size,
         layout=layout, initial_state=initial_state,

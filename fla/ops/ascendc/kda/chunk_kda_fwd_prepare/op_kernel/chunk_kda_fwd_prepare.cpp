@@ -92,6 +92,8 @@ __global__ __aicore__ void chunk_kda_fwd_prepare(
     args.tiling.useExp2 = tilingData.useExp2;
     args.tiling.keyDim = tilingData.keyDim;
     args.tiling.valueDim = tilingData.valueDim;
+    args.tiling.smallAdaptiveRows = tilingData.smallAdaptiveRows;
+    args.tiling.smallAdaptiveMode = tilingData.smallAdaptiveMode;
 
 #if defined(CHUNK_KDA_PREPARE_RUNTIME_KEYS)
     static_assert(NORM_MODE<=1 && GATE_MODE<=6);
