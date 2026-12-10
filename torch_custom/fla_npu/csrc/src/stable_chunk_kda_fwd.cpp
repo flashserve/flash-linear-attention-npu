@@ -193,7 +193,9 @@ run_npu_chunk_kda_fwd(
   const bool arch960 = soc && std::strstr(soc, "Ascend960");
   const bool use_v2 = v2_scenario &&
                       (switches_requested || arch960 ||
-                       work_items >= kChunkKdaFwdV2MinWorkItems);
+                       work_items >= kChunkKdaFwdV2MinWorkItems ||
+                       // R1 route-v2-soc950-bypass: SoC bypass wiring only.
+                       (soc && std::strstr(soc, "Ascend950")));
 
   if (chunk_size == 32 && wants_saved) {
     throw std::runtime_error(
