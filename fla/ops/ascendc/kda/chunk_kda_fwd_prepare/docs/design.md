@@ -155,6 +155,11 @@ Q/K head，也只允许 GVA 组首 owner 写 `q_hat/k_hat/q_rstd/k_rstd`，避�
 A6 使用 1 AIC : 1 AIV，每个 workgroup 一轮处理 3 个 value head。唯一 AIV 与三个 local
 head/计算槽一一对应，不再使用 A5 的第四槽或 AIV1 的 `+16` flag 偏移。
 
+A6 当 chunk work item 少于可用 AIC 且 QK head 数大于 1 时，head partition 数取能覆盖
+全部 AIC 的最少 QK 组分份数（QK head 数的因子），使每个 work item 分到尽可能多的
+value head，目标填满 3 槽流水；若 QK head 数无法填满 AIC，则退回按 QK head 数全切，
+与旧行为一致。该规则对变长场景同样生效。
+
 当前实现仍按 value-head slot 搬运和归一化 Q/K。多个 value head 映射到同一 Q/K head 时，
 会从 GM 重读对应 Q/K；这样无需引入跨 AIV 的 UB 共享、额外 VF 调用或 UB 搬位，同时保持
 静态双缓冲和既定 Stage 合同。后续若消除该重读，必须同时证明跨 AIV 共享与成对同步不会

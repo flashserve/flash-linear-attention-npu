@@ -416,8 +416,10 @@ __simd_callee__ inline void ComputeStageV1KMinusBand(
     // gRef 的 band 参考行与 row 无关：每 chunk-head 由 2xN 次装载降为 2 次。
     RegTensor<float> refLow;
     RegTensor<float> refHigh;
-    LoadAlign(refLow, gRef + BAND * Shape::kHeadDim);
-    LoadAlign(refHigh, gRef + BAND * Shape::kHeadDim + 64);
+    if (computeRows != 0) {
+        LoadAlign(refLow, gRef + BAND * Shape::kHeadDim);
+        LoadAlign(refHigh, gRef + BAND * Shape::kHeadDim + 64);
+    }
     for (uint16_t row = 0; row < computeRows; ++row) {
         RegTensor<float> gateLow;
         RegTensor<float> gateHigh;
@@ -470,8 +472,10 @@ __simd_callee__ inline void ComputeStageV1PlusBand(
     // gRef 的 band 参考行与 row 无关：每 chunk-head 由 2xN 次装载降为 2 次。
     RegTensor<float> refLow;
     RegTensor<float> refHigh;
-    LoadAlign(refLow, gRef + BAND * Shape::kHeadDim);
-    LoadAlign(refHigh, gRef + BAND * Shape::kHeadDim + 64);
+    if (computeRows != 0) {
+        LoadAlign(refLow, gRef + BAND * Shape::kHeadDim);
+        LoadAlign(refHigh, gRef + BAND * Shape::kHeadDim + 64);
+    }
     for (uint16_t bandRow = 0; bandRow < computeRows; ++bandRow) {
         constexpr float lower =
             Domain::StoredBound(ExpDomain::kV1Bf16LowerBase2);
