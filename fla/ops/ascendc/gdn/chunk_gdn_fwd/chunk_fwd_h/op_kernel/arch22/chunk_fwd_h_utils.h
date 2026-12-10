@@ -1766,7 +1766,7 @@ struct BlockMmadTla {
     {
         static_assert(ENABLE_UNIT_FLAG && !USE_HF32_MODE && !ENABLE_L1_RESIDENT && !HAS_BIAS &&
                       L0C_STAGES == 1 && L1_TILE_M == 128 && L1_TILE_N == 128 &&
-                      L1_TILE_K >= 32 && L0_TILE_K >= 32 &&
+                      L1_TILE_K >= 32 && L0_TILE_K >= 32 && L1B_STAGES >= 2 && L0B_STAGES >= 2 &&
                       std::is_same_v<ElementA, bfloat16_t> && std::is_same_v<ElementB, bfloat16_t> &&
                       std::is_same_v<ElementC, float>, "BT32 BF16 hi/lo C2 contract");
         using CopyA = typename TileCopy_::template CopyGmToL1A<TensorA>;
@@ -1777,11 +1777,8 @@ struct BlockMmadTla {
         CopyC copyC;
         const uint32_t m = actualShape.m(), n = actualShape.n(), k = actualShape.k();
         auto l1A = tla::MakeTensor(l1ATensorList[0], L1A_LAYOUT, Arch::PositionL1{});
-        auto l1B = tla::MakeTensor(l1BTensorList[0], L1B_LAYOUT, Arch::PositionL1{});
         auto l0A = tla::MakeTensor(l0ATensorList[0],
             tla::MakeLayout<ElementA, LayoutTagL0A>(m, k), Arch::PositionL0A{});
-        auto l0B = tla::MakeTensor(l0BTensorList[0],
-            tla::MakeLayout<ElementB, LayoutTagL0B>(k, n), Arch::PositionL0B{});
         auto l0C = tla::MakeTensor(l0CTensorList[0], tla::MakeLayoutL0C(m, n), Arch::PositionL0C{});
 
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[0]);
@@ -1790,6 +1787,14 @@ struct BlockMmadTla {
         // 原始 K 不依赖 V1，可先装载；hi/lo 由同一次 vecDone 发布。
         Arch::CrossCoreWaitFlag(vecDone);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[0]);
+        // 先发出两份 GM 搬运，使 MTE2、MTE1 可以在 hi MMAD 期间准备 lo。
+        for (uint32_t part = 0; part < 2; ++part) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[part]);
+            auto l1B = tla::MakeTensor(l1BTensorList[part], L1B_LAYOUT, Arch::PositionL1{});
+            auto tile = GetTile(part == 0 ? tensorHi : tensorLo, tla::MakeCoord(0, 0), tla::MakeShape(k, n));
+            copyB(l1B, tile);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[part]);
+        }
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[0]);
         AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[0]);
         auto kL1 = GetTileA(l1A, 0, 0, m, k);
@@ -1797,25 +1802,19 @@ struct BlockMmadTla {
         AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[0]);
 
         for (uint32_t part = 0; part < 2; ++part) {
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[0]);
-            if (part == 0) {
-                auto hiTile = GetTile(tensorHi, tla::MakeCoord(0, 0), tla::MakeShape(k, n));
-                copyB(l1B, hiTile);
-            } else {
-                auto loTile = GetTile(tensorLo, tla::MakeCoord(0, 0), tla::MakeShape(k, n));
-                copyB(l1B, loTile);
-            }
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[0]);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[0]);
-            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[0]);
+            auto l1B = tla::MakeTensor(l1BTensorList[part], L1B_LAYOUT, Arch::PositionL1{});
+            auto l0B = tla::MakeTensor(l0BTensorList[part],
+                tla::MakeLayout<ElementB, LayoutTagL0B>(k, n), Arch::PositionL0B{});
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[part]);
+            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[part]);
             auto vL1 = GetTile(l1B, tla::MakeCoord(0, 0), tla::MakeShape(k, n));
             copyL1ToL0B(l0B, vL1);
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[0]);
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[part]);
             AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
             // hi 初始化 C，lo 延续 FP32 累加；只有 lo 末条 MMAD 发布 Fixpipe unit。
             tileMmad(l0C, l0A, l0B, m, n, k, part == 0, part == 0 ? 0b10 : 0b11);
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[0]);
+            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[part]);
         }
         // K 在两次 MMAD 后才释放，两个乘积不重复读取 GM/L1/L0A 中的 K。
         AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[0]);
