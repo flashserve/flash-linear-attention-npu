@@ -57,7 +57,7 @@ bash ci/model_cases/run_host.sh
 
 | 环境变量 | 默认值与来源 | 消费方、优先级 | 缺失或非法值 |
 |---|---|---|---|
-| `CI_MODEL_CACHE_MODE` | `auto`，Actions `cache_mode` / skill 参数 | `run_host.sh` 选择 main 读写挂载，`cpu_refs.py` 执行策略；显式值优先 | 仅 `auto`、`require`；其他值失败，不能自动降级 |
+| `CI_MODEL_CACHE_MODE` | `auto`，Actions `cache_mode` / skill 参数 | host 入口选择缓存挂载，`cpu_refs.py` 执行策略；PR 始终只读 main，auto 缺失仅在本次任务内存中计算；包/分支 auto 可补写 | 仅 `auto`、`require`；其他值失败，不能自动降级 |
 | `CI_MODEL_CASE_TIMEOUT` | 3600 秒；Actions 固定为 3600 | `run.py`；直接调用时 `--case-timeout` 高于环境变量 | 必须是正整数，否则参数解析失败 |
 | `CI_MODEL_PACKAGE_VERSION` | 包模式无默认值；分支模式为空 | `run_host.sh` / `package.py` / 报告汇总；Actions `package_version` 或 skill `--version` | 包模式必须完整版本号，缺失、范围和通配符均失败 |
 | `CI_MODEL_CHANNEL` | `nightly` | `package.py` 选镜像目录；显式 `nightly/release` 优先 | 其他值失败；渠道内不存在精确 wheel 也失败 |
@@ -65,8 +65,10 @@ bash ci/model_cases/run_host.sh
 | `MODEL_SERVERS` | 空串 | `workflow.py`；非空时整份覆盖 `MODEL_DEFAULT_SERVERS` | JSON、IP、架构、标签或专用目录非法均失败，不回退默认服务器 |
 | `MODEL_DEFAULT_SERVERS` | Actions Variable `MODEL_REGRESSION_SERVERS`；无内置机器 | `workflow.py`；仅 `MODEL_SERVERS` 为空时使用 | 两者均为空、缺所选平台时失败 |
 | `MODEL_RUNNER_READ_TOKEN` | 同名 Environment Secret；无默认值 | 仅 `workflow.py` 准备阶段调用 runner 只读 API | 缺失、权限不足、网络异常或清单不完整均失败，不跳过唯一性检查 |
+| `MODEL_TARGET` | Actions 准备阶段解析的 JSON，含实际被测 `sha` | 设备记录 `source.json`；最终校验及 `workflow.py` 汇总使用同一 job output，不读取宿主覆盖值 | Actions 必填；非法 JSON、缺少快照 SHA 或父提交不符时失败；直接调用报告汇总时未设置则省略来源块 |
+| `NPU_CI_PR_NUMBER` | 源码构建步骤在 PR 模式设为已校验的 `pr_number`，branch 模式清空 | 工作流先清除继承的 `CI_CPU_REFERENCE_HOST_DIR`，`run_ci_container.sh` 再强制 PR 只读 main；优先于缓存写配置 | PR 编号非正整数在准备阶段失败，不允许用非法值绕过只读策略 |
 
-生命周期：workflow 输入只作用于当前 run，重跑使用本次输入；准备阶段凭据随该步骤结束释放。容器只接收四个 `CI_MODEL_*` 执行参数，不接收 `MODEL_RUNNER_READ_TOKEN`。skill 的 launcher 环境随远端任务退出结束，本地状态文件仅保存所选配置和报告身份，不保存密码或 token。回退到默认策略时删除可选覆盖，保留必需的版本号、服务器部署配置和读取凭据；禁用独立回归时停止手动分派，无需删除 main CPU 缓存。
+生命周期：workflow 输入只作用于当前 run，重跑使用本次输入；准备阶段凭据随该步骤结束释放。`MODEL_TARGET` 与 `NPU_CI_PR_NUMBER` 由当前步骤设置，步骤结束即释放；报告 artifact 保留 30 天。容器只接收四个 `CI_MODEL_*` 执行参数，不接收 `MODEL_RUNNER_READ_TOKEN`。skill 的 launcher 环境随远端任务退出结束，本地状态文件仅保存所选配置和报告身份，不保存密码或 token。回退到默认策略时删除可选覆盖，保留必需的版本号、服务器部署配置和读取凭据；禁用独立回归时停止手动分派，无需删除 main CPU 缓存。
 
 沿用的内部变量按职责传递，未引入第二套配置来源：
 
@@ -82,7 +84,7 @@ bash ci/model_cases/run_host.sh
 
 ## 唯一 main CPU 缓存
 
-每台机器仅维护 `<CI_ROOT>/cache_root/atk-reference/main`，ATK 与模型记录通过内容键区分，不按 PR、包版本或 run 复制目录。PR 仅只读；可信主分支预热任务及手动模型任务可补齐。旧 PR 工作流的写目录参数会被容器入口覆盖为只读 main，避免迁移期间重新生成 pr-*。
+每台机器仅维护 `<CI_ROOT>/cache_root/atk-reference/main`，ATK 与模型记录通过内容键区分，不按 PR、包版本或 run 复制目录。常规 PR CI 和手动 PR 模型回归都只读 main；`auto` 未命中时仅在本次任务内存中计算，不补写、不预热，也不创建 PR 缓存目录；`require` 未命中时失败。可信主分支预热任务及手动包/分支模型任务可补齐。旧 PR 工作流的写目录参数会被容器入口覆盖为只读 main，避免迁移期间重新生成 pr-*。
 
 每条 KDA 使用前向同精度/高精度和反向同精度/高精度 4 份记录，GDN 每条 1 份；当前模型清单每平台预期 161 份。逐例报告记录实际引用键、命中/补算、存储是否成功、字节数和读/计算耗时。summary 记录预期与实际覆盖、NPU/比较耗时保存在逐例结果中。首次启用用 auto 全量补齐，再检查覆盖；目录存在不代表缓存齐全。
 
@@ -93,15 +95,31 @@ flowchart TD
     A[固定输入与本次 NPU 执行] --> B{CPU 缓存匹配且有效}
     B -- 是 --> C[读取标杆]
     B -- 否 --> D{缓存模式}
-    D -- auto --> E[计算并原子保存到 main]
+    D -- auto --> E{待测来源}
+    E -- PR --> H[仅在本次任务内存中计算]
+    E -- 包或分支 --> I[计算并原子保存到 main]
     D -- require --> F[记录 cache_miss]
-    E --> C
+    H --> C
+    I --> C
     C --> G[完整精度比较与报告]
 ```
 
-## 保留的源码分支模式
+## 源码分支与 PR 验证
 
-使用 `source=branch` 和 `target_branch` 可验证本仓库分支。目标解析为固定 SHA，与固定工作流版本的测试代码分离，构建安装后执行相同模型清单。该模式同样只维护 main 缓存。
+使用 `source=branch` 和 `target_branch` 验证本仓库现有分支，支持 `main` 和 `v26.10.0` 及更高版本，例如 `v26.11.0`、`v26.12.0`、`v27.1.0`。版本按数字比较，分支须填写远端完整名称。
+
+使用 `source=pr` 和 `pr_number` 验证本仓库开放且已就绪的 PR，目标分支适用同一版本范围，支持 fork 提交。准备阶段默认取目标分支当时最新 HEAD 作为 base，固定 PR head、GitHub 测试合并 SHA 和本次 main 测试代码 SHA。合并提交的两个父提交须分别匹配启动时的 base 和 head；冲突或 GitHub 合并结果尚未更新时，在 NPU 分派前报错，须等待更新后重新触发。
+
+```bash
+gh workflow run model-regression.yml --ref main \
+  -f source=pr -f pr_number=1525 -f platforms=both -f cache_mode=auto
+```
+
+两平台按准备阶段固定的同一个合并 SHA 检出源码，构建 wheel 和 OPP，使用本次 main 工作流 SHA 的完整模型清单和 CPU 标杆。目标分支无需存放模型用例。base、PR head、合并快照与测试代码 SHA 保存到 `source.json` 和任务摘要；模型结果沿用 `head_sha` 字段记录实际被测合并 SHA。
+
+运行期间 main 或目标版本分支有新合入，不会使本次回归失败，也不会切换测试代码或待测源码。汇总不再读取最新 base SHA，但仍检查 PR 开放/非草稿状态、PR head 和目标分支名称；PR 自身更新或改投其他分支时须重新触发。
+
+源码模式在所选 A2/A5 镜像中构建，沿用 main CPU 缓存。旧版本若缺少模型所需接口或构建失败，会在日志和汇总中报告失败。包版本模式的输入和执行方式见上文。
 
 ## 数值标杆
 
