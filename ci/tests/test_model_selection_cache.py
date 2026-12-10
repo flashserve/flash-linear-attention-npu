@@ -94,7 +94,7 @@ class ModelSmokeTest(unittest.TestCase):
                 return (value + 1,)
             def once():
                 report = {}
-                cpu_refs.outputs("gdn/control", {"id": "readonly"}, {"x": value}, {}, compute, report)
+                cpu_refs.outputs("decode", {"id": "readonly"}, {"x": value}, {}, compute, report)
                 return report
             with patch.dict(os.environ, CI_MODEL_CACHE_MODE="auto", CI_CPU_REFERENCE_BASE="",
                             CI_CPU_REFERENCE_DIR=str(main)):
@@ -102,11 +102,11 @@ class ModelSmokeTest(unittest.TestCase):
             before = {p.relative_to(main): p.read_bytes() for p in main.rglob("*") if p.is_file()}
             with patch.dict(os.environ, CI_MODEL_CACHE_MODE="auto", CI_CPU_REFERENCE_BASE=str(main),
                             CI_CPU_REFERENCE_DIR=""):
-                self.assertTrue(once()["cpu_cache"]["gdn/control"])
+                self.assertTrue(once()["cpu_cache"]["decode"])
                 value.add_(1)
                 for _ in range(2):
                     report = once()
-                    self.assertFalse(report["cpu_cache"]["gdn/control"])
-                    self.assertNotIn("stored", report["cpu_references"]["gdn/control"])
+                    self.assertFalse(report["cpu_cache"]["decode"])
+                    self.assertNotIn("stored", report["cpu_references"]["decode"])
             self.assertEqual(len(calls), 3)
             self.assertEqual(before, {p.relative_to(main): p.read_bytes() for p in main.rglob("*") if p.is_file()})
