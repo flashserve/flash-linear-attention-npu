@@ -1,0 +1,79 @@
+# chunk_kda_fwd Host 直调详设
+
+方案设计规则版本：V2。接口定义与支持范围统一见 [api.md](api.md)。
+本文仅说明调用方式、tiling 与资源管理的修改。
+
+## 1. 目标
+
+为 #675 提供独立的 KDA 正向 `<<<>>>` 调用，直接复用当前生产 Host tiler 和 kernel 源文件。
+对照为原 `fla_npu.ops.ascendc.npu_chunk_kda_fwd`，使用相同输入，逐槽完整比较返回值。
+两个目标模型保持 B=1、HK=16、HV=32、K=V=128、C=64：定长 T=11264；
+变长 T=65536、64 条长度 1024 的序列。每个模型同时检查额外显存≤200,000,000 字节。
+
+设备性能以 msprof `op_summary` 的 `Task Duration(us)` 判定：一次调用中全部任务
+（含布局转换）求和，前 3 次预热后取 10 次均值；相对 ACLNN 慢≤5% 视为波动。
+Python 调用链另采用交错顺序的 20 轮同步计时与中位数，检测 Host 开销。
+直接调用相同 kernel、原 TilingKey、blockDim 和 workspace 布局，设备任务的预期差异
+集中在启动开销；Host 端通过不可变 tiling 缓存避免重复构造 SDK context。
+
+## 2. Host 与启动适配
+
+### 目录与职责
+
+| 目录 | 职责 |
+| --- | --- |
+| ascend_ops/chunk_kda_fwd.py | 唯一新增公开 Python 入口；元数据、布局和输出槽位整理 |
+| csrc/chunk_kda_fwd | KDA 正向 Host binding、原 tiler 适配与融合入口启动 |
+| csrc/chunk_kda_fwd_prepare | 原 Prepare 的 binding、tiler 适配及 dtype 实例 |
+| csrc/chunk_fwd_h | 原 H 算子的 binding、tiler 适配及启动 |
+| csrc/chunk_kda_fwd_finalize | 原 Finalize 的 binding、tiler 适配及启动 |
+| csrc/common/direct_launch | Tensor 描述、SDK context、缓存及异步资源管理；不放算子计算逻辑 |
+
+Prepare/H/Finalize 是 KDA 正向现有组合路径的内部依赖，各自使用独立目录。
+Python 根据原 ACLNN 路由的 shape 条件选择融合入口或组合入口；组合条件为支持的 BF16
+场景、严格递增变长边界且 HV×NC≥4096。A5 融合入口的变长/尾块调用沿用原 stage 属性。
+
+### Tiling 数据路径
+
+1. binding 将 Tensor 转为 defined、CPU 标记、dtype、shape 和数据指针；optional 输入的
+   IR 索引保留原位，CPU 元数据携带实际内容。
+2. SDK context 按物理输入数量与 `IrInstanceNum` 映射原输入，补齐 output dtype，
+   以原 schema 的顺序和类型写入属性，调用各算子的 `Tiling4*` 函数。
+3. 原 tiler 返回原始 tiling bytes、TilingKey、blockDim 与 workspace 大小。适配层不重新推导
+   分核或 workspace 偏移。double 属性按原读取类型保留位表示。
+4. tiling bytes 对齐后复制到当前流的设备内存；原 `chunk_kda_fwd` 的字段定义抽取为 `.def`，
+   原 Host 序列化与直调普通结构共享同一字段顺序和类型。
+
+Torch 与 CANN SDK 分别采用其要求的 C++ ABI；边界只传递基础类型、vector、variant
+组成的私有描述，不跨边界传递 Torch/GE 对象或 std::string。
+
+### dtype 与启动
+
+Host 仅暴露每个内部算子一个 dtype 无关的 Launch 函数，自动根据 Tensor dtype 选择实例。
+原 kernel 的 `DTYPE_*` 宏需要在编译期实例化，因此通过同一份源文件和编译定义生成私有实例，
+不为 BF16/FP32 增加公开接口或重复实现文件。
+
+A2 Prepare 使用原 runtime key 模板，A5 使用原完整模板 ABI；H、Finalize 使用原模板 key。
+全局入口适配只负责声明原 kernel 的 native launch 符号、加载原 tiling 结构及设置系统 workspace。
+计算部分直接 include 原生产源文件，`op_kernel` 目录零 diff。编译参数与原目标架构一致。
+
+### 缓存、显存与流
+
+缓存 key 包含算子名、设备、流、全部输入输出 descriptor、属性，以及 CPU 元数据的实际字节。
+缓存最多 128 项；缓存仅持有不可变 tiling 与 CPU 元数据快照及设备副本，不持有调用方设备输入。
+相同 shape、不同序列边界必须产生不同计划。Python 退出前清理设备缓存拥有者。
+
+workspace 每次独立分配，不与其它在途调用共享。OpCommand 回调捕获输入、输出、workspace
+和 PreparedPlan 的拥有者，防止异步队列尚未提交时对象提前销毁。
+入口在输入设备 guard 下取得当前流，元数据复制与原生启动使用同一流。
+不增加额外整块 workspace 清零或设备同步。
+
+## 3. 验证与验收
+
+精度使用用户指定的原 ACLNN 调用方式。所有可比较用例检查 12 槽位的 None、shape、dtype、
+有限值和全部元素，要求 `rtol=0, atol=0`。ACLNN 自身拒绝或返回非有限值的用例记录基线原因；
+若空序列返回不稳定，先重复相同基线调用证实，再单独记录。
+
+测试覆盖三组固定种子、全部 head ratio 和 g/beta 类型组合、四种布局、尾块、空序列、
+初始状态、保存输出组合、元数据更新、独立流、异常拦截以及原始模型。
+验收证据统一归档在 [测试说明](../../../tests/chunk_kda_fwd/README.md)，不提交日志和二进制。

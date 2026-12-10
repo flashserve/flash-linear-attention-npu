@@ -1,0 +1,127 @@
+# chunk_kda_fwd Host 直调验证
+
+接口定义见 [api.md](../../csrc/chunk_kda_fwd/docs/api.md)，
+调用与 tiling 详设见 [design.md](../../csrc/chunk_kda_fwd/docs/design.md)。
+当前新增测试只验证 KDA 正向独立入口，对照为原 `fla_npu.ops.ascendc.npu_chunk_kda_fwd`。
+
+## 构建与运行
+
+按 API 文档开启 `KDA_FWD_USE_HOST_TILING=ON` 构建后，在 example 目录运行：
+
+```bash
+python3 -m pytest tests/chunk_kda_fwd/test_chunk_kda_fwd.py -v -s
+```
+
+保留的 `test_chunk_kda_fwd_direct.py` 对应默认构建的旧版限定示例；该文件与旧入口未改动，
+不属于新构建选项的测试入口。
+
+两条路径共享同一份 CPU 固定种子生成、转到 NPU 的输入，检查全部 12 个返回槽位的
+None、shape、dtype、有限值及全部元素，`rtol=0, atol=0`。不屏蔽区域或省略保存值。
+ACLNN 自身失败的用例单独记录原因；正常 ACLNN 用例的直调失败必须修复。
+
+## 覆盖与性能口径
+
+| 测试 | 覆盖 |
+| --- | --- |
+| head_ratios_and_dtypes | HV/HK=1～16，g/beta 独立 BF16/FP32，3 个固定种子，共 192 项 |
+| boundaries | BSND/BNSD，T=1/63/64/65/129、变长及空序列，3 个种子，共 48 项 |
+| input_value_profiles | 单位均匀、单位正态，3 个种子，共 6 项；默认矩阵另使用小方差正态 |
+| packed_rank_three | TND/NTD 变长，3 个种子，共 6 项 |
+| output_options | safe_gate、核内 gate、保存值/状态/最终状态组合，3 个种子，共 15 项 |
+| composition_keys | 24 种合法 Prepare dtype/gate/output key 组合 ×3 个种子，共 72 项；同时覆盖 H 状态/布局 key |
+| metadata_cache_uses_values | 原位更改同一个 CPU 元数据 Tensor 的序列边界，再恢复 |
+| multiple_batches、optional_bias | B=2 的两种布局；g 两种 dtype 的 dt_bias=None |
+| initial_state_and_stream | 定长/变长、两种状态排列、3 个种子，独立流及初始状态别名，共 12 项 |
+| invalid_inputs | chunk、K/V、QKV/g/beta dtype 和 head ratio 的 6 类 Host 拦截 |
+| model_cases | 两个原始模型 shape ×4 种 g/beta 类型 ×保存/不保存中间结果，共 16 项；完整精度、调用链计时与峰值分配 |
+
+模型计时先同时预热两条路径，再交错交换采样顺序，20 次同步样本取中位数。
+设备计时另由 msprof 导出 `Task Duration(us)`：完整调用全部任务相加，13 次中去前 3 次，
+其余 10 次取平均。两个口径分别报告。慢≤5% 视为波动；直调与 ACLNN 的峰值分配差
+不得超过 200,000,000 字节。
+
+设备采样入口（在 example 目录执行；分别采两个 token 数与两条 route）：
+
+```bash
+msprof --application="python3 tests/chunk_kda_fwd/profile_chunk_kda_fwd.py --tokens 65536 --route direct" \
+  --output=/tmp/kda-fwd-65536-direct --aicpu=off
+```
+
+## ATK
+
+`atk/` 复用同一输入与逐槽比较器。ATK 的 CPU 标杆节点实际执行原 ACLNN 并回传 CPU
+数据，符合本任务指定的 ACLNN 对照；精度和确定性初始化还执行一次全部槽位的严格比较。
+ATK 使用 `equal` 精确比较标准，不使用混合容差。
+
+```bash
+cd tests/chunk_kda_fwd/atk
+export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
+atk case -f chunk_kda_fwd.yaml -p gen_chunk_kda_fwd.py -dt 1 -en 0 -s 20260812
+atk node --name direct --backend npu --devices 0 --output_path /tmp/kda-accuracy \
+  node --name aclnn --backend cpu --output_path /tmp/kda-accuracy \
+  task -c atk_chunk_kda_fwd.json --task accuracy --bm_device cpu \
+  -p executor_chunk_kda_fwd.py -to 3600
+KDA_FWD_DUT_ONLY=1 atk node --name direct --backend npu --devices 0 --output_path /tmp/kda-perf \
+  task -c atk_chunk_kda_fwd_perf.json --task performance_device \
+  -p executor_chunk_kda_fwd.py --save_data profile -sp -to 3600
+KDA_FWD_DC_REPETITIONS=50 atk node --name direct --backend npu --devices 0 \
+  task -c atk_chunk_kda_fwd_mss.json --task accuracy_dc --dc_loop_nums 2 \
+  -p executor_chunk_kda_fwd.py -to 3600
+KDA_FWD_DUT_ONLY=1 mssanitizer --tool=memcheck -- atk node --name direct --backend npu --devices 0 \
+  --output_path /tmp/kda-mss task -c atk_chunk_kda_fwd_mss.json --task run \
+  --mssanitizer -msl /tmp/kda-mss-details.log -p executor_chunk_kda_fwd.py -to 3600
+```
+
+精度包 324 项，3 个种子：每个种子 64 个 dtype/head、16 个边界、2 个值域、
+2 个 rank-3 和 24 个组合路径用例。性能包为原始两个模型 ×四种类型 ×两种保存模式，
+共 16 项，独立于精度生成器构造。内存/确定性包共 32 项，按可达 key 和资源分支选取。
+确定性任务每次调用在 NPU 上检查 50 轮全部返回 Tensor 的 uint8 视图，要求逐字节一致；
+ATK 再对两次调用的完整输出做跨次比较。普通精度、性能和内存任务不启用这个循环。
+
+| 包 | case id 与覆盖映射 |
+| --- | --- |
+| accuracy | 0～63、84～147、168～231：dtype/head；64～79、148～163、232～247：边界；80～83、164～167、248～251：值域/rank-3；252～323：组合路径 |
+| perf | 0～7：T=11264 定长；8～15：T=65536、64 条长度 1024 的变长序列。每组按 g/beta 的 BF16/FP32 顺序排列，各类型相邻两项为不保存/保存 |
+| mss | 0～3：融合尾块四种类型；4～27：组合路径 24 项；28～29：融合变长尾块及保存模式；30～31：单块、不保存、不同 gate dtype |
+
+本接口可达 key 的范围如下；数值 key 由原模板编码，保留其编译 ABI。
+
+| 内部依赖 | 可达 key 与 mss case |
+| --- | --- |
+| ChunkKdaFwd | BF16 QKV 的原 key=2，beta BF16/FP32 两个私有编译实例；0～3、28～31，A5 尾块执行原 stage 0～3 |
+| Prepare / A2 | `(NORM=0,GATE=0/1/2)`，4～27；g/beta 四种 dtype、output_mode=2/3 在原 tiling 数据中区分 |
+| Prepare / A5 | `(g,beta,NORM=0,BETA=0,GATE,EXP2=1,SAFE,OUTPUT)`，g/beta 各两种，`(GATE,SAFE)=(0,0)/(1,0)/(2,1)`、OUTPUT=2/3，共 24 个 key，4～27 |
+| H | 固定 `(g=FP32,V=128,GK=1,EXP2=1,STATE_FP32=1)`；SVF/FINAL 各两种，A2 DENSE=0/1、A5 DENSE=0，4～27 |
+| Finalize | A2 mover=0；A5 mover=0/1，4～27 的定长/变长覆盖 |
+
+`safe_gate=True,use_gate_in_kernel=False` 的组合路径被原 ACLNN Prepare tiler 拒绝，
+不列为正常可达 key。其它 optional 与独立流行为由 Python 完整输出测试覆盖。
+
+## 实测记录
+
+2026-12-10，CANN 9.2.1、ATK 26.11.11；A2 使用 Torch 2.7.1 / torch_npu 2.7.1.post5，
+A5 使用 Torch / torch_npu 2.12.0。ACLNN 基线为独立安装的干净 `1a288dc4` wheel；
+该基线与本分支起点 `d880638c` 的 KDA、H 和公开适配源码相同。
+
+| 验证 | A2 | A5 |
+| --- | --- | --- |
+| 独立 example 构建 | 通过 | 通过 |
+| 完整 Python 测试 | 378/378，通过，无跳过 | 378/378，通过，无跳过 |
+| ATK 精度 | 324/324，通过 | 324/324，通过 |
+| ATK performance_device | 16 项完成采样 | 16 项完成采样 |
+| 模型调用链最大耗时差异 | +4.064% | +2.390% |
+| 模型额外峰值分配最大值 | 8,388,608 字节 | 25,702,912 字节 |
+| ATK 确定性，32 项 | 执行中 | 执行中 |
+| ATK memcheck，32 项 | 执行中 | 执行中 |
+
+msprof 完整调用设备耗时，单位 us，g/beta 均为 FP32、保存中间结果：
+
+| 平台 | 模型 | ACLNN | 直调 | 差异 |
+| --- | --- | ---: | ---: | ---: |
+| A2 | T=11264 定长 | 4342.431 | 4339.258 | -0.073% |
+| A2 | T=65536 变长 | 21829.088 | 21769.523 | -0.273% |
+| A5 | T=11264 定长 | 2245.849 | 2250.610 | +0.212% |
+| A5 | T=65536 变长 | 12340.049 | 12696.497 | +2.889% |
+
+本次 diff 静态检视为 0 error / 0 warning；Python 语法、JSON 解析和 `git diff --check` 通过。
+本地未执行 A3 与其它 CANN/Torch 版本；仓库正式 NPU CI 另按 PR 当前 head 执行。
