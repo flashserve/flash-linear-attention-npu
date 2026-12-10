@@ -82,3 +82,31 @@ class ModelSmokeTest(unittest.TestCase):
                 self.assertEqual(child.call_count, 2)
             summary = json.loads((Path(tmp) / "summary.json").read_bytes())
             self.assertEqual((summary["executed"], summary["cpu_cache_hits"], summary["cases"]["m"]), (1, 1, False))
+
+    def test_model_readonly_miss_is_computed_only_for_this_task(self):
+        import torch
+        with tempfile.TemporaryDirectory() as tmp:
+            main = Path(tmp) / "main"
+            calls = []
+            value = torch.tensor([1.0])
+            def compute():
+                calls.append(1)
+                return (value + 1,)
+            def once():
+                report = {}
+                cpu_refs.outputs("gdn/control", {"id": "readonly"}, {"x": value}, {}, compute, report)
+                return report
+            with patch.dict(os.environ, CI_MODEL_CACHE_MODE="auto", CI_CPU_REFERENCE_BASE="",
+                            CI_CPU_REFERENCE_DIR=str(main)):
+                once()
+            before = {p.relative_to(main): p.read_bytes() for p in main.rglob("*") if p.is_file()}
+            with patch.dict(os.environ, CI_MODEL_CACHE_MODE="auto", CI_CPU_REFERENCE_BASE=str(main),
+                            CI_CPU_REFERENCE_DIR=""):
+                self.assertTrue(once()["cpu_cache"]["gdn/control"])
+                value.add_(1)
+                for _ in range(2):
+                    report = once()
+                    self.assertFalse(report["cpu_cache"]["gdn/control"])
+                    self.assertNotIn("stored", report["cpu_references"]["gdn/control"])
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(before, {p.relative_to(main): p.read_bytes() for p in main.rglob("*") if p.is_file()})

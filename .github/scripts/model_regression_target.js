@@ -16,8 +16,7 @@ async function readPr({ github, context, number }) {
   const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
   auth.requireOpenPullRequest(pr);
   requireSupportedBranch(pr.base.ref);
-  const { data: branch } = await github.rest.repos.getBranch({ ...context.repo, branch: pr.base.ref });
-  return { pr, base: branch.commit.sha };
+  return pr;
 }
 
 async function resolve({ github, context, source, targetBranch, prNumber, harnessSha }) {
@@ -32,22 +31,20 @@ async function resolve({ github, context, source, targetBranch, prNumber, harnes
     throw new Error('PR 模式需要正整数 pr_number。');
   }
   const number = Number(prNumber);
-  const { pr, base } = await readPr({ github, context, number });
-  const { data: merge } = await github.rest.repos.getCommit({
-    ...context.repo, ref: `refs/pull/${number}/merge`,
-  });
-  if (merge.parents.length !== 2 || merge.parents[0].sha !== base || merge.parents[1].sha !== pr.head.sha) {
-    throw new Error('PR 合并快照尚未更新或存在冲突，请在 GitHub 更新合并结果后重新触发。');
-  }
-  return { source, pr_number: number, base_ref: pr.base.ref, base_sha: base,
-    head_sha: pr.head.sha, sha: merge.sha, harness_sha: harnessSha };
+  const pr = await readPr({ github, context, number });
+  const { data: branch } = await github.rest.repos.getBranch({ ...context.repo, branch: pr.base.ref });
+  // Pin the live target branch, not the PR payload's possibly older base.sha.
+  // The preparation job creates one merge bundle from these immutable commits.
+  return { source, pr_number: number, base_ref: pr.base.ref, base_sha: branch.commit.sha,
+    head_sha: pr.head.sha, harness_sha: harnessSha };
 }
 
 async function validate({ github, context, target }) {
   if (target.source !== 'pr') return;
-  const { pr, base } = await readPr({ github, context, number: target.pr_number });
-  if (pr.head.sha !== target.head_sha || pr.base.ref !== target.base_ref || base !== target.base_sha) {
-    throw new Error('PR head 或目标分支在模型回归期间已变化，请重新运行。');
+  const pr = await readPr({ github, context, number: target.pr_number });
+  // New commits on the same target branch do not invalidate this snapshot.
+  if (pr.head.sha !== target.head_sha || pr.base.ref !== target.base_ref) {
+    throw new Error('PR head 或目标分支名称在模型回归期间已变化，请重新运行。');
   }
 }
 
