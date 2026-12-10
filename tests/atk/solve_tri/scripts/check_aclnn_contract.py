@@ -198,6 +198,40 @@ def check_execution(device):
     return 0
 
 
+def check_output_pointers(device):
+    import torch
+
+    sys.path.insert(0, str(OP_DIR.parent / "common"))
+    from aclnn_error_probe import _CallContext, runtime
+
+    api = runtime()
+    context = _CallContext(api, device)
+    try:
+        x = torch.zeros((1, 64, 1, 64), dtype=torch.float16, device=device)
+        out = torch.empty_like(x)
+        args = (context.tensor(x, "x", acl_format_override=2), None, None, b"bsnd",
+                context.tensor(out, "xOut", acl_format_override=2))
+        function = api.symbol("aclnnSolveTriGetWorkspaceSize")
+        function.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p,
+                             ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64),
+                             ctypes.POINTER(ctypes.c_void_p)]
+        function.restype = ctypes.c_int
+        for field in ("workspaceSize", "executor"):
+            workspace, executor = ctypes.c_uint64(), ctypes.c_void_p()
+            api._recent_error_message()
+            status = function(
+                *args,
+                None if field == "workspaceSize" else ctypes.byref(workspace),
+                None if field == "executor" else ctypes.byref(executor),
+            )
+            message = api._recent_error_message()
+            if status != 161001 or workspace.value or executor.value or field not in message:
+                raise AssertionError(f"{field}: expected ACLNN_ERR_PARAM_NULLPTR, got {status}: {message}")
+            print(f"PASS {field}: {status}", flush=True)
+    finally:
+        context.destroy()
+
+
 def atk_cases():
     result = []
     for index, name in enumerate([case["name"] for case in CASES] + [POSITIVE_CASE]):
@@ -219,6 +253,7 @@ def atk_cases():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--check-output-pointers", action="store_true")
     parser.add_argument("--generate-json", action="store_true")
     parser.add_argument("--check-json", action="store_true")
     args = parser.parse_args()
@@ -237,6 +272,9 @@ def main():
 
     torch.npu.set_device(args.device)
     device = torch.device(f"npu:{args.device}")
+    if args.check_output_pointers:
+        check_output_pointers(device)
+        return
     for case in CASES:
         check_rejection(case["name"], device)
     check_execution(device)
