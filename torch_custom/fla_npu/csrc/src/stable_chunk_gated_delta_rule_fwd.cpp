@@ -135,12 +135,11 @@ run_npu_chunk_gated_delta_rule_fwd(
     out_h = allocate_sizes(h_shape, q_meta.scalar_type, q_meta);
   }
   // Real hats only when the caller keeps intermediates and the kernel
-  // normalises. disable_recompute=false leaves both slots null. Chunk 64/128
-  // with normalisation off still returns the caller's q/k.
+  // normalises. disable_recompute=false leaves both slots null. With
+  // normalisation off, return the caller's tensors directly.
   std::optional<Tensor> out_q_hat;
   std::optional<Tensor> out_k_hat;
-  if (disable_recompute &&
-      (chunk_size == 32 || use_qk_l2norm_in_kernel)) {
+  if (disable_recompute && use_qk_l2norm_in_kernel) {
     out_q_hat = allocate_sizes(q_meta.sizes, q_meta.scalar_type, q_meta);
     out_k_hat = allocate_sizes(k_meta.sizes, k_meta.scalar_type, k_meta);
   } else if (disable_recompute) {
@@ -149,8 +148,7 @@ run_npu_chunk_gated_delta_rule_fwd(
   }
   std::optional<Tensor> out_q_rstd;
   std::optional<Tensor> out_k_rstd;
-  if (disable_recompute &&
-      (chunk_size == 32 || use_qk_l2norm_in_kernel)) {
+  if (disable_recompute && use_qk_l2norm_in_kernel) {
     // BNS regardless of the input layout -- the kernel enforces this shape.
     out_q_rstd = allocate_sizes({batch, key_heads, tokens}, kFloat, q_meta);
     out_k_rstd = allocate_sizes({batch, key_heads, tokens}, kFloat, q_meta);

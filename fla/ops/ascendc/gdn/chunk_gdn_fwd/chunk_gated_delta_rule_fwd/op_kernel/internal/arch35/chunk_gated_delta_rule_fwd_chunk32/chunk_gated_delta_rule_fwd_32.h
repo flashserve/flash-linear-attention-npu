@@ -71,6 +71,7 @@ constexpr uint32_t kUbU = kUbAttn + 2048;
 constexpr uint32_t kUbVn = 128256;
 constexpr uint32_t kUbVg = kUbVn + kNz16Pitch;
 constexpr uint32_t kUbO = kUbVg + kNz16Pitch;
+constexpr uint32_t kUbOfp32 = kUbO + (kBt / 2 * kDim) * sizeof(bfloat16_t);
 // Two 32-row D slices per AIV, so the cube can land both before the saxpy.
 constexpr uint32_t kUbD = 182016;
 // FP32 recurrence, 64x128. The BF16 cube image stays at kUbState.
@@ -79,6 +80,7 @@ constexpr uint32_t kUbStateF = 198400;
 // before that tile is live. The scatter over-reads 48 floats past this range.
 constexpr uint32_t kUbNdF = kUbKkt;
 constexpr uint32_t kUbEye = 149248;
+static_assert(kUbOfp32 + (kBt / 2 * kDim) * sizeof(float) <= kUbEye);
 constexpr uint32_t kUbSh = 153344;
 constexpr uint32_t kUbScratch = 157440;
 constexpr uint32_t kUbG2 = 165632;
@@ -100,8 +102,8 @@ constexpr uint32_t kOffW = 44 * 1024;
 constexpr uint32_t kL1Vn = 160 * 1024;
 constexpr uint32_t kL1Vg = 168 * 1024;
 
-// Fast inference is stateVFirst=0, allowNegEigval=0, and no exported
-// intermediates. Those tests then disappear from the per-chunk loop.
+// Fast inference uses the default state and preprocessing with no
+// state, gate or L2 intermediates. Beta export can use this same pipeline.
 template <bool kFastInfer>
 class Kernel {
 public:
@@ -110,7 +112,8 @@ public:
     __aicore__ inline void Init(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR initial,
                                 GM_ADDR cuSeqlens, GM_ADDR o, GM_ADDR finalState, GM_ADDR gCumsum, GM_ADDR aOut,
                                 GM_ADDR qHat, GM_ADDR kHat, GM_ADDR qRstd, GM_ADDR kRstd, GM_ADDR hOut,
-                                GM_ADDR betaEff, const ChunkGatedDeltaRuleFwd32TilingData &tilingData)
+                                GM_ADDR betaEff, const ChunkGatedDeltaRuleFwd32TilingData &tilingData,
+                                GM_ADDR tiling)
     {
         sub_ = GetSubBlockIdx();
         batchSize_ = tilingData.B;
@@ -118,6 +121,9 @@ public:
         keyHeadNum_ = tilingData.HK == 0 ? tilingData.HV : tilingData.HK;
         seqLen_ = tilingData.T;
         scale_ = tilingData.scale;
+        useQkL2norm_ = tilingData.useQkL2norm != 0;
+        useBetaSigmoid_ = tilingData.useBetaSigmoid != 0;
+        useExp2_ = tilingData.useExp2 != 0;
         hasInitial_ = tilingData.hasInitial;
         initialFp32_ = tilingData.initialFp32;
         finalFp32_ = tilingData.finalFp32;
@@ -141,6 +147,13 @@ public:
                                  : seqLen_ / static_cast<uint32_t>(kBt) + 1;
         hasWork_ = valueHeadNum_ != 0 && aicIdx < aicNum_;
         blockIdx_ = aicIdx;
+        hasWeightedTasks_ = tilingData.hasWeightedTasks != 0U;
+        if (hasWeightedTasks_ && hasWork_) {
+            weightedTasksGm_.SetGlobalBuffer(
+                reinterpret_cast<__gm__ uint16_t *>(tiling + sizeof(ChunkGatedDeltaRuleFwd32TilingData)));
+            weightedTaskBegin_ = weightedTasksGm_.GetValue(aicIdx);
+            weightedTaskEnd_ = weightedTasksGm_.GetValue(aicIdx + 1);
+        }
 
         qGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(q));
         kGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(k));
@@ -212,6 +225,7 @@ public:
         ubVn_ = buf.template GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kUbVn);
         ubVg_ = buf.template GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kUbVg);
         ubO_ = buf.template GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kUbO);
+        ubOfp32_ = buf.template GetBuffer<BufferType::ASCEND_UB, float>(kUbOfp32);
         ubD_ = buf.template GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kUbD);
         ubEye_ = buf.template GetBuffer<BufferType::ASCEND_UB, float>(kUbEye);
         ubSh_ = buf.template GetBuffer<BufferType::ASCEND_UB, uint32_t>(kUbSh);
@@ -249,16 +263,16 @@ public:
     {
         if ASCEND_IS_AIV {
             if (seqNum_ == 0) {
-                ProcessAiv();
+                ProcessAiv<false>();
             } else {
-                ProcessAivVarlen();
+                ProcessAiv<true>();
             }
         }
         if ASCEND_IS_AIC {
             if (seqNum_ == 0) {
-                ProcessAic();
+                ProcessAic<false>();
             } else {
-                ProcessAicVarlen();
+                ProcessAic<true>();
             }
         }
     }
@@ -352,14 +366,11 @@ private:
         }
     }
 
-    __aicore__ inline void InitState()
+    __aicore__ inline void InitState(int64_t stateOffset)
     {
         constexpr uint32_t nElem = 64 * 128;
         if (hasInitial_ != 0) {
-            const int64_t elem = static_cast<int64_t>(
-                (static_cast<uint64_t>(batchIdx_) * valueHeadNum_ + headIdx_) * kDim * kDim +
-                static_cast<uint64_t>(sub_) * nElem);
-            LoadInitial(elem);
+            LoadInitial(stateOffset);
         } else {
             Duplicate(ubState_, static_cast<bfloat16_t>(0), nElem);
             Duplicate(ubStateF_, 0.f, nElem);
@@ -370,9 +381,11 @@ private:
     __aicore__ inline void RunCumsum(LocalTensor<float> &g, LocalTensor<float> &eg)
     {
         if constexpr (kFastInfer) {
-            CumsumExp2VF<false>(g, eg, ubSh_);
+            CumsumGateVF<false>(g, eg, ubSh_);
+        } else if (outGA_ && useExp2_) {
+            CumsumGateVF<true, true>(g, eg, ubSh_);
         } else {
-            CumsumExp2VF<true>(g, eg, ubSh_);
+            CumsumGateVF<true>(g, eg, ubSh_);
         }
     }
 
@@ -530,11 +543,9 @@ private:
     // so the copy and kFlagQk are PublishKFlag, after ApplyD.
     __aicore__ inline void PublishK()
     {
-        if constexpr (!kFastInfer) {
-            if (betaCopyLive_ != 0) {
-                WaitFlag<HardEvent::MTE3_V>(7);
-                betaCopyLive_ = 0;
-            }
+        if (betaCopyLive_ != 0) {
+            WaitFlag<HardEvent::MTE3_V>(7);
+            betaCopyLive_ = 0;
         }
         WaitFlag<HardEvent::MTE2_V>(0);
         // The previous publish may still be reading the NZ buffers this VF overwrites.
@@ -544,6 +555,8 @@ private:
         }
         if constexpr (kFastInfer) {
             BetaSigmoidVF<false>(ubBeta_, ubBe_);
+        } else if (!useBetaSigmoid_) {
+            LoadBetaVF(ubBeta_, ubBe_);
         } else if (allowNegEigval_ != 0) {
             BetaSigmoidVF<true>(ubBeta_, ubBe_);
         } else {
@@ -552,6 +565,8 @@ private:
         RunCumsum(ubG_, ubEg_);
         if constexpr (kFastInfer) {
             L2NormKAndKbgVF(ubK_, ubKnz_, ubKbg_, ubBe_, ubEg_);
+        } else if (!useQkL2norm_) {
+            PackQkWithGateVF<true>(ubK_, ubKnz_, ubKbg_, ubEg_, ubBe_);
         } else if (outL2_ != 0 && KeyOwner()) {
             L2NormKAndKbgExportVF(ubK_, ubKnz_, ubKbg_, ubBe_, ubEg_, kRstdUb_);
         } else {
@@ -573,7 +588,7 @@ private:
             if (outGA_ != 0) {
                 const uint32_t rows = ChunkRows(chunk);
                 const int64_t token = vTokenBase_ + static_cast<int64_t>(chunk) * kBt;
-                // ubG_ holds the natural cumsum after CumsumExp2VF. The q-hat store
+                // ubG_ holds the exported cumsum. The q-hat store
                 // later sets MTE3_MTE2(5) when this AIV also exports L2. Otherwise
                 // the next PrepareLoad must wait for this 32-wide copy itself.
                 CopyUbToGmCount(gCumsumGm_, ubG_, token, rows);
@@ -582,13 +597,13 @@ private:
                     hatCopyLive_ = 1;
                 }
             }
-            if (outBeta_ != 0) {
-                const uint32_t rows = ChunkRows(chunk);
-                const int64_t token = vTokenBase_ + static_cast<int64_t>(chunk) * kBt;
-                CopyUbToGmCount(betaEffGm_, ubBe_, token, rows);
-                SetFlag<HardEvent::MTE3_V>(7);
-                betaCopyLive_ = 1;
-            }
+        }
+        if (outBeta_ != 0) {
+            const uint32_t rows = ChunkRows(chunk);
+            const int64_t token = vTokenBase_ + static_cast<int64_t>(chunk) * kBt;
+            CopyUbToGmCount(betaEffGm_, ubBe_, token, rows);
+            SetFlag<HardEvent::MTE3_V>(7);
+            betaCopyLive_ = 1;
         }
     }
 
@@ -598,6 +613,8 @@ private:
     {
         if constexpr (kFastInfer) {
             L2NormQAndQexpVF(ubQ_, ubQnz_, ubQexp_, ubEg_);
+        } else if (!useQkL2norm_) {
+            PackQkWithGateVF<false>(ubQ_, ubQnz_, ubQexp_, ubEg_, ubBe_);
         } else if (outL2_ != 0 && KeyOwner()) {
             L2NormQAndQexpExportVF(ubQ_, ubQnz_, ubQexp_, ubEg_, qRstdUb_);
         } else {
@@ -730,7 +747,14 @@ private:
 
     __aicore__ inline void StoreO(uint32_t chunk)
     {
-        // The caller has waited kFlagO. The fixpipe already multiplied by scale_.
+        if (scale_ == 1.0f) {
+            CrossCoreWaitFlag<0x4, PIPE_MTE3>(kFlagO);
+        } else {
+            CrossCoreWaitFlag<0x4, PIPE_V>(kFlagO);
+            ScaleOutputVF(ubOfp32_, ubO_, scale_);
+            SetFlag<HardEvent::V_MTE3>(0);
+            WaitFlag<HardEvent::V_MTE3>(0);
+        }
         // Public o is BSND [B,T,Hv,V]. UB holds this head's rows packed, so each
         // row is stored with a stride of (Hv-1)*V instead of an ACLNN transpose.
         const uint32_t rows = ChunkRows(chunk);
@@ -1103,171 +1127,76 @@ private:
 
     __aicore__ inline void FixpipeScaledO()
     {
-        FixpipeHalfBf16(ubO_, l0C0_, kBt, kDim, scale_);
+        if (scale_ == 1.0f) {
+            FixpipeHalfBf16(ubO_, l0C0_, kBt, kDim);
+        } else {
+            FixpipeFp32Ub<true>(ubOfp32_, l0C0_, kBt, kDim);
+        }
         SetFlag<HardEvent::FIX_M>(0);
         CrossCoreSetFlag<0x4, PIPE_FIX>(kFlagO);
         CrossCoreSetFlag<0x4, PIPE_FIX>(static_cast<uint16_t>(kFlagO + kAiv1));
     }
 
-    __aicore__ inline void ProcessAiv()
-    {
-        if (!hasWork_) {
-            return;
-        }
-        // sub_ is 0 or 1, so both AIVs have a prologue chunk once there are two
-        // or more. A single chunk is only AIV0's; AIV1 still runs that chunk below.
-        const bool moreThanOneChunk = nChunk_ > 1;
-        const bool loadPrologue = sub_ == 0 || moreThanOneChunk;
-        // One issue for the whole core. The first PrepareLoad then runs on MTE2
-        // while this VF is still on the vector pipe. InitState uses MTE2_V(1).
-        GenAuxMatrixVF(ubSh_, ubEye_);
-        // prefetched: the previous task already issued this task's PrepareLoad
-        // so it overlaps that task's final-state store.
-        bool prefetched = false;
-        // BF16 final reads ubD_ on MTE3. The next task's BF16 initial copy writes
-        // that buffer on MTE2. FP32 final reads ubNdF_; the next head's inverse
-        // reuses that range, so the vector waits for the store.
-        bool stateLive = false;
-        bool stateNdLive = false;
-        for (uint32_t head = blockIdx_; head < totalHeads_; head += aicNum_) {
-            if (!prefetched) {
-                GetCurIdx(head);
-                if (loadPrologue) {
-                    PrepareLoad(sub_);
-                }
-            }
-            prefetched = false;
-            if (stateNdLive) {
-                WaitFlag<HardEvent::MTE3_V>(4);
-            }
-            if (stateLive) {
-                WaitFlag<HardEvent::MTE3_MTE2>(0);
-            }
-            InitState();
-            if (loadPrologue) {
-                PublishStaged(sub_);
-            }
-            // Chunk 0 and chunk 1 already have K@K from the prologue, so the AIV
-            // each chunk belongs to inverts once here. Chunk 0 finishes before
-            // the initial H upload. Chunk 1 stays after that upload and overlaps
-            // chunk 0's A@v. Later chunks are inverted one iteration early.
-            if (AivOf(0) == sub_) {
-                CrossCoreWaitFlag<0x4, PIPE_V>(kFlagKkt);
-                egUseDiff_ = EgUseDiff(ubEg_);
-                InverseL1(0);
-                CrossCoreWaitFlag<0x4, PIPE_V>(kFlagAttn);
-                AttnL1(0);
-            }
-            UploadH();
-            if (moreThanOneChunk && AivOf(1) == sub_) {
-                CrossCoreWaitFlag<0x4, PIPE_V>(kFlagKkt);
-                egUseDiff_ = EgUseDiff(ubEg_);
-                InverseL1(1);
-                CrossCoreWaitFlag<0x4, PIPE_V>(kFlagAttn);
-                AttnL1(1);
-            }
-            for (uint32_t c = 0; c < nChunk_; ++c) {
-                const uint32_t chunkAiv = AivOf(c);
-                const bool onThisAiv = chunkAiv == sub_;
-                if constexpr (!kFastInfer) {
-                    StoreH(c);
-                }
-                if (!onThisAiv) {
-                    LoadGate(c);
-                }
-                // eg of this chunk is saved before the next publish, which reuses ubEg_.
-                // L2 is after the H upload: the next chunk's w@H was waiting on it.
-                const uint32_t nxt = c + 2;
-                LocalTensor<float> egNow = onThisAiv ? ubEg_ : ubEg2_;
-                if (onThisAiv && nxt < nChunk_) {
-                    Copy64(ubScratch_, ubEg_);
-                    egNow = ubScratch_;
-                }
-                // Next chunk's GM load overlaps v_new, o and the saxpy. It used to
-                // sit inside PublishStaged, in front of the cube's K@K / V wait.
-                if (onThisAiv && nxt < nChunk_) {
-                    PrepareLoad(nxt);
-                }
-                CrossCoreWaitFlag<0x4, PIPE_V>(kFlagP);
-                bool useDiff = false;
-                const float decay = DecayOf(egNow, useDiff);
-                egUseDiff_ = ubEg_.GetValue(kEgUnsafe) != 0.0f;
-                EmitV(egNow, useDiff);
-                // K flag before o / saxpy / H. The next cube's K@K sits behind it,
-                // and those three used to push the L2 past that wait.
-                if (onThisAiv && nxt < nChunk_) {
-                    PublishK();
-                }
-                // The solve does not read P, but it shares this vector with v_new.
-                // Running it first holds off kFlagV and the cube waits there.
-                // Chunk 1 was inverted before this loop.
-                if (!onThisAiv && c > 0 && c + 1 < nChunk_) {
-                    CrossCoreWaitFlag<0x4, PIPE_V>(kFlagKkt);
-                    InverseL1(c + 1);
-                    CrossCoreWaitFlag<0x4, PIPE_V>(kFlagAttn);
-                    AttnL1(c + 1);
-                }
-                // D does not read o. Saxpy and the next H are queued before o is stored.
-                CrossCoreWaitFlag<0x4, PIPE_V>(kFlagD);
-                ApplyD(decay, c + 1 < nChunk_);
-                if (onThisAiv && nxt < nChunk_) {
-                    PublishKFlag(nxt);
-                    PublishQ();
-                    PublishQFlag(nxt);
-                }
-                CrossCoreWaitFlag<0x4, PIPE_MTE3>(kFlagO);
-                StoreO(c);
-            }
-            constexpr uint32_t nElem = 64 * 128;
-            const int64_t elem = static_cast<int64_t>(
-                (static_cast<uint64_t>(batchIdx_) * valueHeadNum_ + headIdx_) * kDim * kDim +
-                static_cast<uint64_t>(sub_) * nElem);
-            const uint32_t next = head + aicNum_;
-            if (loadPrologue && next < totalHeads_) {
-                GetCurIdx(next);
-                PrepareLoad(sub_);
-                prefetched = true;
-            }
-            StoreState(elem);
-            if (next < totalHeads_) {
-                if (finalFp32_ != 0) {
-                    SetFlag<HardEvent::MTE3_V>(4);
-                    stateNdLive = true;
-                }
-                if (hasInitial_ != 0) {
-                    SetFlag<HardEvent::MTE3_MTE2>(0);
-                    stateLive = true;
-                }
-            }
-        }
-        if constexpr (!kFastInfer) {
-            DrainExport();
-        }
-    }
-
-    __aicore__ inline int64_t StateElem() const
+    __aicore__ inline int64_t StateElem(uint32_t stateSlot) const
     {
         constexpr uint32_t nElem = 64 * 128;
-        return static_cast<int64_t>((static_cast<uint64_t>(stateSlot_) * valueHeadNum_ + headIdx_) * kDim * kDim +
+        return static_cast<int64_t>((static_cast<uint64_t>(stateSlot) * valueHeadNum_ + headIdx_) * kDim * kDim +
                                     static_cast<uint64_t>(sub_) * nElem);
     }
 
-    struct VarlenTask {
+    struct Task {
+        // Flat (batch, value head) for fixed length, value head for packed sequences.
         uint32_t head;
         uint32_t seq;
+        uint32_t scheduleIndex = 0;
     };
 
-    __aicore__ inline VarlenTask FirstVarlenTask() const
+    __aicore__ inline Task WeightedTaskAt(uint32_t index)
     {
-        return {blockIdx_ % valueHeadNum_, blockIdx_ / valueHeadNum_};
+        if (index >= weightedTaskEnd_) {
+            return {0, seqNum_, index};
+        }
+        const uint32_t id = weightedTasksGm_.GetValue(aicNum_ + 1 + index);
+        return {id % valueHeadNum_, id / valueHeadNum_, index};
     }
 
-    __aicore__ inline VarlenTask NextVarlenTask(VarlenTask task) const
+    template <bool kVarlen>
+    __aicore__ inline Task FirstTask()
     {
-        // Advance the flattened (sequence, value-head) index by the grid size.
-        const uint64_t nextHead = static_cast<uint64_t>(task.head) + aicNum_;
-        return {static_cast<uint32_t>(nextHead % valueHeadNum_),
-                task.seq + static_cast<uint32_t>(nextHead / valueHeadNum_)};
+        if constexpr (kVarlen) {
+            if (hasWeightedTasks_) {
+                return WeightedTaskAt(weightedTaskBegin_);
+            }
+            return {blockIdx_ % valueHeadNum_, blockIdx_ / valueHeadNum_};
+        } else {
+            return {blockIdx_, 0};
+        }
+    }
+
+    template <bool kVarlen>
+    __aicore__ inline bool HasTask(Task task) const
+    {
+        if constexpr (kVarlen) {
+            return task.seq < seqNum_;
+        } else {
+            return task.head < totalHeads_;
+        }
+    }
+
+    template <bool kVarlen>
+    __aicore__ inline Task NextTask(Task task)
+    {
+        if constexpr (kVarlen) {
+            if (hasWeightedTasks_) {
+                return WeightedTaskAt(task.scheduleIndex + 1);
+            }
+            const uint64_t nextHead = static_cast<uint64_t>(task.head) + aicNum_;
+            // Advance the flattened (sequence, value-head) index by the grid size.
+            return {static_cast<uint32_t>(nextHead % valueHeadNum_),
+                    task.seq + static_cast<uint32_t>(nextHead / valueHeadNum_)};
+        } else {
+            return {task.head + aicNum_, 0};
+        }
     }
 
     // One packed sequence. Token 0 of the sequence is cu[seq], not a global multiple of 32.
@@ -1280,7 +1209,6 @@ private:
         nChunk_ = len == 0U ? 0U
                             : (tailRows_ == 0U ? len / static_cast<uint32_t>(kBt)
                                                : len / static_cast<uint32_t>(kBt) + 1U);
-        stateSlot_ = seq;
         vTokenBase_ = vHeadBase_ + begin;
         qTokenBase_ = qHeadBase_ + begin;
         uint32_t packed = 0;
@@ -1293,32 +1221,23 @@ private:
         hChunkBase_ = packed;
     }
 
-    __aicore__ inline void BindVarlenTask(VarlenTask task)
+    template <bool kVarlen>
+    __aicore__ inline void BindTask(Task task)
     {
         GetCurIdx(task.head);
-        BindSequence(task.seq);
-    }
-
-    __aicore__ inline void InitStateSeq()
-    {
-        constexpr uint32_t nElem = 64 * 128;
-        if (hasInitial_ != 0) {
-            LoadInitial(StateElem());
-        } else {
-            Duplicate(ubState_, static_cast<bfloat16_t>(0), nElem);
-            Duplicate(ubStateF_, 0.f, nElem);
+        if constexpr (kVarlen) {
+            BindSequence(task.seq);
         }
-        SetFlag<HardEvent::V_MTE3>(1);
     }
 
     // Issue the initial-state copy, or zero the store buffer, before the next sequence's PrepareLoad.
     // FP32 final keeps the initial bits. BF16 final copies the BF16 initial.
-    __aicore__ inline void FillEmptyUbD()
+    __aicore__ inline void FillEmptyUbD(int64_t stateOffset)
     {
         constexpr uint32_t nElem = 64 * 128;
         if (finalFp32_ != 0) {
             if (hasInitial_ != 0) {
-                DataCopy(ubNdF_, initFGm_[StateElem()], nElem);
+                DataCopy(ubNdF_, initFGm_[stateOffset], nElem);
                 SetFlag<HardEvent::MTE2_MTE3>(1);
             } else {
                 // The previous sequence's store may still be reading ubNdF_ on MTE3.
@@ -1331,7 +1250,7 @@ private:
             return;
         }
         if (hasInitial_ != 0) {
-            DataCopy(ubD_, initGm_[StateElem()], nElem);
+            DataCopy(ubD_, initGm_[stateOffset], nElem);
             SetFlag<HardEvent::MTE2_MTE3>(1);
         } else {
             // The previous sequence's store may still be reading ubD on MTE3.
@@ -1360,19 +1279,38 @@ private:
         }
     }
 
-    // Only issue GM loads for the next task. Its K publish waits until the
-    // task starts, because D of the current task still reads l1K_.
-    __aicore__ inline bool PrefetchNext(VarlenTask task)
+    __aicore__ inline bool HasPrologueChunk() const
     {
-        if (task.seq >= seqNum_) {
+        // AIV1 only loads a prologue chunk when the sequence has at least two.
+        return sub_ == 0U || nChunk_ > 1U;
+    }
+
+    template <bool kVarlen>
+    __aicore__ inline void PrepareChunkLoad(uint32_t chunk)
+    {
+        if constexpr (kVarlen) {
+            PrepareLoadVar(chunk);
+        } else {
+            PrepareLoad(chunk);
+        }
+    }
+
+    // For packed sequences, bind first to find out whether this AIV has a chunk.
+    // Only prefetch GM data here. The next task publishes K when it starts.
+    template <bool kVarlen>
+    __aicore__ inline bool BindAndPrefetchNext(Task task)
+    {
+        if constexpr (kVarlen) {
+            BindTask<true>(task);
+        }
+        if (!HasPrologueChunk() || (kVarlen && nChunk_ == 0U)) {
             return false;
         }
-        BindVarlenTask(task);
-        if (nChunk_ > 0U && (sub_ == 0U || nChunk_ > 1U)) {
-            PrepareLoadVar(sub_);
-            return true;
+        if constexpr (!kVarlen) {
+            BindTask<false>(task);
         }
-        return false;
+        PrepareChunkLoad<kVarlen>(sub_);
+        return true;
     }
 
     __aicore__ inline void StoreState(int64_t elem)
@@ -1397,13 +1335,17 @@ private:
         }
     }
 
-    __aicore__ inline void RunSequence()
+    template <bool kVarlen>
+    __aicore__ inline void RunVectorSequence()
     {
         const bool moreThanOneChunk = nChunk_ > 1;
-        const bool loadPrologue = sub_ == 0 || moreThanOneChunk;
-        if (loadPrologue) {
+        if (HasPrologueChunk()) {
             PublishStaged(sub_);
         }
+        // Chunk 0 and chunk 1 already have K@K from the prologue, so the AIV
+        // each chunk belongs to inverts once here. Chunk 0 finishes before
+        // the initial H upload. Chunk 1 stays after that upload and overlaps
+        // chunk 0's A@v. Later chunks are inverted one iteration early.
         if (AivOf(0) == sub_) {
             CrossCoreWaitFlag<0x4, PIPE_V>(kFlagKkt);
             egUseDiff_ = EgUseDiff(ubEg_);
@@ -1426,31 +1368,45 @@ private:
                 StoreH(c);
             }
             if (!onThisAiv) {
-                LoadGateVar(c);
+                if constexpr (kVarlen) {
+                    LoadGateVar(c);
+                } else {
+                    LoadGate(c);
+                }
             }
+            // eg of this chunk is saved before the next publish, which reuses ubEg_.
+            // L2 is after the H upload: the next chunk's w@H was waiting on it.
             const uint32_t nxt = c + 2;
             LocalTensor<float> egNow = onThisAiv ? ubEg_ : ubEg2_;
             if (onThisAiv && nxt < nChunk_) {
-                Copy64(ubScratch_, ubEg_);
+                SnapshotGate(ubScratch_, ubEg_);
                 egNow = ubScratch_;
             }
+            // Next chunk's GM load overlaps v_new, o and the saxpy. It used to
+            // sit inside PublishStaged, in front of the cube's K@K / V wait.
             if (onThisAiv && nxt < nChunk_) {
-                PrepareLoadVar(nxt);
+                PrepareChunkLoad<kVarlen>(nxt);
             }
             CrossCoreWaitFlag<0x4, PIPE_V>(kFlagP);
             bool useDiff = false;
             const float decay = DecayOf(egNow, useDiff);
             egUseDiff_ = ubEg_.GetValue(kEgUnsafe) != 0.0f;
             EmitV(egNow, useDiff);
+            // K flag before o / saxpy / H. The next cube's K@K sits behind it,
+            // and those three used to push the L2 past that wait.
             if (onThisAiv && nxt < nChunk_) {
                 PublishK();
             }
+            // The solve does not read P, but it shares this vector with v_new.
+            // Running it first holds off kFlagV and the cube waits there.
+            // Chunk 1 was inverted before this loop.
             if (!onThisAiv && c > 0 && c + 1 < nChunk_) {
                 CrossCoreWaitFlag<0x4, PIPE_V>(kFlagKkt);
                 InverseL1(c + 1);
                 CrossCoreWaitFlag<0x4, PIPE_V>(kFlagAttn);
                 AttnL1(c + 1);
             }
+            // D does not read o. Saxpy and the next H are queued before o is stored.
             CrossCoreWaitFlag<0x4, PIPE_V>(kFlagD);
             ApplyD(decay, c + 1 < nChunk_);
             if (onThisAiv && nxt < nChunk_) {
@@ -1458,12 +1414,12 @@ private:
                 PublishQ();
                 PublishQFlag(nxt);
             }
-            CrossCoreWaitFlag<0x4, PIPE_MTE3>(kFlagO);
             StoreO(c);
         }
     }
 
-    __aicore__ inline void ProcessAivVarlen()
+    template <bool kVarlen>
+    __aicore__ inline void ProcessAiv()
     {
         if (!hasWork_) {
             return;
@@ -1472,11 +1428,17 @@ private:
         bool prefetched = false;
         bool stateLive = false;
         bool stateNdLive = false;
-        for (auto task = FirstVarlenTask(); task.seq < seqNum_;) {
+        for (auto currentTask = FirstTask<kVarlen>(); HasTask<kVarlen>(currentTask);) {
             if (!prefetched) {
-                BindVarlenTask(task);
+                BindTask<kVarlen>(currentTask);
+                // Keep the fixed-length prologue load ahead of the state store waits.
+                if constexpr (!kVarlen) {
+                    if (HasPrologueChunk()) {
+                        PrepareChunkLoad<false>(sub_);
+                    }
+                }
             }
-            task = NextVarlenTask(task);
+            const auto nextTask = NextTask<kVarlen>(currentTask);
             if (stateNdLive) {
                 WaitFlag<HardEvent::MTE3_V>(4);
                 stateNdLive = false;
@@ -1485,94 +1447,93 @@ private:
                 WaitFlag<HardEvent::MTE3_MTE2>(0);
                 stateLive = false;
             }
-            const int64_t elem = StateElem();
-            if (nChunk_ == 0U) {
-                FillEmptyUbD();
-                prefetched = PrefetchNext(task);
-                FinishEmptyStore();
-                EmitPreparedState(elem);
+
+            const int64_t currentStateOffset = StateElem(kVarlen ? currentTask.seq : batchIdx_);
+            const bool emptySequence = kVarlen && nChunk_ == 0U;
+            if (emptySequence) {
+                FillEmptyUbD(currentStateOffset);
             } else {
-                const bool loadPrologue = sub_ == 0 || nChunk_ > 1;
-                if (!prefetched && loadPrologue) {
-                    PrepareLoadVar(sub_);
+                if constexpr (kVarlen) {
+                    if (!prefetched && HasPrologueChunk()) {
+                        PrepareChunkLoad<true>(sub_);
+                    }
                 }
-                InitStateSeq();
-                RunSequence();
-                prefetched = PrefetchNext(task);
-                StoreState(elem);
+                InitState(currentStateOffset);
+                RunVectorSequence<kVarlen>();
             }
-            if (task.seq < seqNum_) {
+
+            const bool hasNextTask = HasTask<kVarlen>(nextTask);
+            // Prefetch may change the bound task. Store using the saved offset.
+            prefetched = hasNextTask && BindAndPrefetchNext<kVarlen>(nextTask);
+            if (emptySequence) {
+                FinishEmptyStore();
+                EmitPreparedState(currentStateOffset);
+            } else {
+                StoreState(currentStateOffset);
+            }
+
+            if (hasNextTask) {
+                // FP32 final staging overlaps the next inverse. Packed sequences
+                // can also reuse a state store buffer when the next sequence is empty.
                 if (finalFp32_ != 0) {
                     SetFlag<HardEvent::MTE3_V>(4);
                     stateNdLive = true;
                 }
-                SetFlag<HardEvent::MTE3_MTE2>(0);
-                stateLive = true;
+                if (kVarlen || hasInitial_ != 0) {
+                    SetFlag<HardEvent::MTE3_MTE2>(0);
+                    stateLive = true;
+                }
             }
+            currentTask = nextTask;
         }
-        if constexpr (!kFastInfer) {
-            DrainExport();
-        }
+        DrainExport();
     }
 
-    __aicore__ inline void ProcessAicVarlen()
+    __aicore__ inline void RunCubeSequence()
     {
-        if (!hasWork_) {
-            return;
+        // Chunk 0 uses L0C bank 0 and chunk 1 uses bank 1, so the second
+        // MMAD overlaps the first fixpipe. Both K@K still finish before
+        // either Q@K, so AIV1's inverse is not waiting out AIV0's Q@K.
+        for (uint32_t c = 0; c < nChunk_ && c < 2; ++c) {
+            Kkt(c, static_cast<uint8_t>(c));
         }
-        SetFlag<HardEvent::M_MTE1>(0);
-        SetFlag<HardEvent::M_MTE1>(1);
-        SetFlag<HardEvent::FIX_M>(0);
-        SetFlag<HardEvent::FIX_M>(1);
-        for (auto task = FirstVarlenTask(); task.seq < seqNum_; task = NextVarlenTask(task)) {
-            BindVarlenTask(task);
-            if (nChunk_ == 0U) {
-                continue;
-            }
-            for (uint32_t c = 0; c < nChunk_ && c < 2; ++c) {
-                Kkt(c, static_cast<uint8_t>(c));
-            }
-            for (uint32_t c = 0; c < nChunk_ && c < 2; ++c) {
-                Qk(c, static_cast<uint8_t>(c));
-            }
-            for (uint32_t c = 0; c < nChunk_; ++c) {
-                const uint32_t slot = AivOf(c);
-                CrossCoreWaitFlag<0x4, PIPE_MTE1>(static_cast<uint16_t>(kFlagInv + slot * kAiv1));
-                MatmulAvAndKbgLoadW(slot);
-
-                WaitHForWH(true);
-                MatmulWHCols0To63();
-
-                WaitHForWH(false);
-                WaitFlag<HardEvent::M_MTE1>(1);
-                MatmulWHCols64To127WriteVnew();
-
-                ReloadHAndQexp(slot);
-                SetFlag<HardEvent::MTE1_M>(0);
-                if (c >= 1 && c + 1 < nChunk_) {
-                    KktQk(c + 1, false);
-                }
-                CrossCoreWaitFlag<0x4, PIPE_MTE1>(kFlagV);
-                CrossCoreWaitFlag<0x4, PIPE_MTE1>(static_cast<uint16_t>(kFlagV + kAiv1));
-                WaitFlag<HardEvent::MTE1_M>(0);
-                MatmulQexpHAndD(slot);
-
-                MatmulAttnVnew(slot);
-                if (c > 0) {
-                    CrossCoreWaitFlag<0x4, PIPE_FIX>(kFlagOd);
-                    CrossCoreWaitFlag<0x4, PIPE_FIX>(static_cast<uint16_t>(kFlagOd + kAiv1));
-                }
-                FixpipeScaledO();
-            }
-            CrossCoreWaitFlag<0x4, PIPE_FIX>(kFlagOd);
-            CrossCoreWaitFlag<0x4, PIPE_FIX>(static_cast<uint16_t>(kFlagOd + kAiv1));
+        for (uint32_t c = 0; c < nChunk_ && c < 2; ++c) {
+            Qk(c, static_cast<uint8_t>(c));
         }
-        WaitFlag<HardEvent::M_MTE1>(0);
-        WaitFlag<HardEvent::M_MTE1>(1);
-        WaitFlag<HardEvent::FIX_M>(0);
-        WaitFlag<HardEvent::FIX_M>(1);
+        for (uint32_t c = 0; c < nChunk_; ++c) {
+            const uint32_t slot = AivOf(c);
+            CrossCoreWaitFlag<0x4, PIPE_MTE1>(static_cast<uint16_t>(kFlagInv + slot * kAiv1));
+            MatmulAvAndKbgLoadW(slot);
+
+            WaitHForWH(true);
+            MatmulWHCols0To63();
+
+            WaitHForWH(false);
+            WaitFlag<HardEvent::M_MTE1>(1);
+            MatmulWHCols64To127WriteVnew();
+
+            ReloadHAndQexp(slot);
+            SetFlag<HardEvent::MTE1_M>(0);
+            if (c >= 1 && c + 1 < nChunk_) {
+                KktQk(c + 1, false);
+            }
+            CrossCoreWaitFlag<0x4, PIPE_MTE1>(kFlagV);
+            CrossCoreWaitFlag<0x4, PIPE_MTE1>(static_cast<uint16_t>(kFlagV + kAiv1));
+            WaitFlag<HardEvent::MTE1_M>(0);
+            MatmulQexpHAndD(slot);
+
+            MatmulAttnVnew(slot);
+            if (c > 0) {
+                CrossCoreWaitFlag<0x4, PIPE_FIX>(kFlagOd);
+                CrossCoreWaitFlag<0x4, PIPE_FIX>(static_cast<uint16_t>(kFlagOd + kAiv1));
+            }
+            FixpipeScaledO();
+        }
+        CrossCoreWaitFlag<0x4, PIPE_FIX>(kFlagOd);
+        CrossCoreWaitFlag<0x4, PIPE_FIX>(static_cast<uint16_t>(kFlagOd + kAiv1));
     }
 
+    template <bool kVarlen>
     __aicore__ inline void ProcessAic()
     {
         if (!hasWork_) {
@@ -1582,47 +1543,14 @@ private:
         SetFlag<HardEvent::M_MTE1>(1);
         SetFlag<HardEvent::FIX_M>(0);
         SetFlag<HardEvent::FIX_M>(1);
-        for (uint32_t head = blockIdx_; head < totalHeads_; head += aicNum_) {
-            // Chunk 0 uses L0C bank 0 and chunk 1 uses bank 1, so the second
-            // MMAD overlaps the first fixpipe. Both K@K still finish before
-            // either Q@K, so AIV1's inverse is not waiting out AIV0's Q@K.
-            for (uint32_t c = 0; c < nChunk_ && c < 2; ++c) {
-                Kkt(c, static_cast<uint8_t>(c));
-            }
-            for (uint32_t c = 0; c < nChunk_ && c < 2; ++c) {
-                Qk(c, static_cast<uint8_t>(c));
-            }
-            for (uint32_t c = 0; c < nChunk_; ++c) {
-                const uint32_t slot = AivOf(c);
-                CrossCoreWaitFlag<0x4, PIPE_MTE1>(static_cast<uint16_t>(kFlagInv + slot * kAiv1));
-                MatmulAvAndKbgLoadW(slot);
-
-                WaitHForWH(true);
-                MatmulWHCols0To63();
-
-                WaitHForWH(false);
-                WaitFlag<HardEvent::M_MTE1>(1);
-                MatmulWHCols64To127WriteVnew();
-
-                ReloadHAndQexp(slot);
-                SetFlag<HardEvent::MTE1_M>(0);
-                if (c >= 1 && c + 1 < nChunk_) {
-                    KktQk(c + 1, false);
+        for (auto task = FirstTask<kVarlen>(); HasTask<kVarlen>(task); task = NextTask<kVarlen>(task)) {
+            if constexpr (kVarlen) {
+                BindTask<true>(task);
+                if (nChunk_ == 0U) {
+                    continue;
                 }
-                CrossCoreWaitFlag<0x4, PIPE_MTE1>(kFlagV);
-                CrossCoreWaitFlag<0x4, PIPE_MTE1>(static_cast<uint16_t>(kFlagV + kAiv1));
-                WaitFlag<HardEvent::MTE1_M>(0);
-                MatmulQexpHAndD(slot);
-
-                MatmulAttnVnew(slot);
-                if (c > 0) {
-                    CrossCoreWaitFlag<0x4, PIPE_FIX>(kFlagOd);
-                    CrossCoreWaitFlag<0x4, PIPE_FIX>(static_cast<uint16_t>(kFlagOd + kAiv1));
-                }
-                FixpipeScaledO();
             }
-            CrossCoreWaitFlag<0x4, PIPE_FIX>(kFlagOd);
-            CrossCoreWaitFlag<0x4, PIPE_FIX>(static_cast<uint16_t>(kFlagOd + kAiv1));
+            RunCubeSequence();
         }
         WaitFlag<HardEvent::M_MTE1>(0);
         WaitFlag<HardEvent::M_MTE1>(1);
@@ -1647,20 +1575,19 @@ private:
 
     __aicore__ inline void DrainExport()
     {
-        if constexpr (kFastInfer) {
-            return;
-        }
-        if (hatCopyLive_ != 0) {
-            WaitFlag<HardEvent::MTE3_MTE2>(5);
-            hatCopyLive_ = 0;
-        }
-        if (aCopyLive_ != 0) {
-            WaitFlag<HardEvent::MTE3_V>(2);
-            aCopyLive_ = 0;
-        }
-        if (hTileLive0_ != 0) {
-            WaitFlag<HardEvent::MTE3_V>(1);
-            hTileLive0_ = 0;
+        if constexpr (!kFastInfer) {
+            if (hatCopyLive_ != 0) {
+                WaitFlag<HardEvent::MTE3_MTE2>(5);
+                hatCopyLive_ = 0;
+            }
+            if (aCopyLive_ != 0) {
+                WaitFlag<HardEvent::MTE3_V>(2);
+                aCopyLive_ = 0;
+            }
+            if (hTileLive0_ != 0) {
+                WaitFlag<HardEvent::MTE3_V>(1);
+                hTileLive0_ = 0;
+            }
         }
         if (betaCopyLive_ != 0) {
             WaitFlag<HardEvent::MTE3_V>(7);
@@ -1669,6 +1596,7 @@ private:
     }
     GlobalTensor<float> gGm_, stateFGm_, initFGm_;
     GlobalTensor<int64_t> cuGm_;
+    GlobalTensor<uint16_t> weightedTasksGm_;
     LocalTensor<bfloat16_t> ubState_, ubQ_, ubK_, ubV_, ubQnz_, ubKnz_, ubKbg_, ubQexp_, ubVnz_;
     LocalTensor<bfloat16_t> ubBeta_, ubAbf_, ubAttn_, ubU_, ubVn_, ubVg_, ubO_, ubD_;
     LocalTensor<float> ubG_, ubBe_, ubEg_, ubKkt_, ubQk_, ubL_, ubA_, ubEye_, ubScratch_;
@@ -1700,7 +1628,6 @@ private:
     int64_t qHeadBase_ = 0;
     int64_t vHeadBase_ = 0;
     uint32_t seqNum_ = 0;
-    uint32_t stateSlot_ = 0;
     uint32_t hChunkBase_ = 0;
     uint32_t hFlushChunk_ = 0;
     uint32_t hasInitial_ = 0;
@@ -1709,8 +1636,15 @@ private:
     uint32_t stateVFirst_ = 0;
     uint32_t allowNegEigval_ = 0;
     uint32_t nzArmed_ = 0;
-    float scale_ = 0.f;
+    LocalTensor<float> ubOfp32_;
+    float scale_ = 1.f;
+    bool useQkL2norm_ = true;
+    bool useBetaSigmoid_ = true;
+    bool useExp2_ = false;
     bool hasWork_ = false;
+    bool hasWeightedTasks_ = false;
+    uint32_t weightedTaskBegin_ = 0;
+    uint32_t weightedTaskEnd_ = 0;
 };
 
 }  // namespace GdnFwd32

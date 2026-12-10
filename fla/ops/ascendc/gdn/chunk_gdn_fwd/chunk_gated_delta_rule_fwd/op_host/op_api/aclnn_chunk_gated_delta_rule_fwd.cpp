@@ -682,12 +682,9 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
             "chunkSize=32 supports BNSD, BSND, NTD and TND");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (!(!params.useExp2 && params.useQkL2norm)) {
-        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-            OP_NAME, "useExp2,useQkL2norm",
-            std::string("useExp2=") + (params.useExp2 ? "true" : "false") +
-                ",useQkL2norm=" + (params.useQkL2norm ? "true" : "false"),
-            "chunkSize=32 requires useExp2=false and useQkL2norm=true");
+    if (params.allowNegEigval && params.betaEffOutOptional == nullptr) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "betaEffOut", "allowNegEigval requires beta sigmoid");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (params.aLogOptional != nullptr || params.dtBiasOptional != nullptr) {
@@ -710,10 +707,10 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
                        params.qRstdOutOptional != nullptr || params.kRstdOutOptional != nullptr;
     const bool allL2 = params.qHatOutOptional != nullptr && params.kHatOutOptional != nullptr &&
                        params.qRstdOutOptional != nullptr && params.kRstdOutOptional != nullptr;
-    if (anyL2 && !allL2) {
+    if (anyL2 && (!allL2 || !params.useQkL2norm)) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "qHatOut,kHatOut,qRstdOut,kRstdOut", "partial set",
-            "chunkSize=32 L2 outputs must be provided together");
+            "chunkSize=32 L2 outputs require useQkL2norm=true and must be provided together");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!(Rank(params.q) == 4 && Rank(params.k) == 4 && Rank(params.v) == 4 &&
@@ -1399,7 +1396,7 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
             qHatHead, kHatHead, qRstdArg, kRstdArg, exportL2,
             exportH ? params.hOutOptional
                     : executorPtr->AllocTensor(MakeShape({1}), DataType::DT_BF16, Format::FORMAT_ND),
-            exportH, betaArg, exportBeta, executorPtr);
+            exportH, betaArg, exportBeta, params.useQkL2norm, exportBeta, params.useExp2, executorPtr);
         if (exportL2 && sequenceMajor) {
             const aclTensor *qHatBsnd = TransposeContiguous(qHatHead, {0, 2, 1, 3}, executorPtr);
             const aclTensor *kHatBsnd = TransposeContiguous(kHatHead, {0, 2, 1, 3}, executorPtr);
@@ -1774,7 +1771,7 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
         executorPtr->AllocTensor(MakeShape({1}), DataType::DT_BF16, Format::FORMAT_ND),
         false,
         executorPtr->AllocTensor(MakeShape({1}), DataType::DT_FLOAT, Format::FORMAT_ND),
-        false, executorPtr);
+        false, true, true, false, executorPtr);
     GDN_STAGE_CHECK(phase6Result[0] != nullptr && phase6Result[2] != nullptr &&
                         phase6Result[3] != nullptr,
                         169112);
