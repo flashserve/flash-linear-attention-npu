@@ -11,6 +11,7 @@
    若本地分支已存在，先检查未提交改动，再 git pull --ff-only；不得覆盖用户改动。
 2. 完整阅读并遵守：
    - fla/ops/ascendc/gdn2/docs/A5_HANDOFF.md
+   - fla/ops/ascendc/gdn2/docs/requirements_status.md（逐条验收范围与当前状态；优先据此区分前向和反向）
    - fla/ops/ascendc/gdn2/docs/api.md
    - fla/ops/ascendc/gdn2/docs/design.md
    - fla/ops/ascendc/gdn2/docs/validation.md

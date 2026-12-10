@@ -23,6 +23,8 @@ A5 完整 OPP、设备正确性及本轮代码的 27 例性能都没有完成。
 [`model_cases.json`](../../../../../tests/atk/chunk_gdn2_fwd/model_cases.json) 为唯一来源；
 变长 case 25/26/27 的已确认解释见
 [`MODEL_CASES.md`](../../../../../tests/atk/chunk_gdn2_fwd/MODEL_CASES.md)。
+逐条需求来源、前向范围、当前证据和 A5 待验项见
+[GDN2 前向需求核对表](requirements_status.md)。本文件第 2 节仅作交接摘要，不代替逐项核对表。
 
 ## 2. 已确认的功能要求
 
