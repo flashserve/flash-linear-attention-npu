@@ -400,6 +400,23 @@ public:
             rawVFp32Ub_ = resource.ubBuf.template GetBufferByByte<float>(8 * 1024);
             rawVTypedUb_ = resource.ubBuf.template GetBufferByByte<VElementOutput>(16 * 1024);
             roundedVFp32Ub_ = resource.ubBuf.template GetBufferByByte<float>(24 * 1024);
+            constexpr uint32_t BETA_OFFSET = 20 * 1024;
+            betaRowsUb_ = resource.ubBuf.template GetBufferByByte<float>(BETA_OFFSET);
+            betaPackedUb_ = resource.ubBuf.template GetBufferByByte<float>(BETA_OFFSET + 16 * 32);
+            betaBroadcastUb_ = resource.ubBuf.template GetBufferByByte<float>(BETA_OFFSET + 16 * 32 + 64);
+
+            // V2 使用 UB [0,32 KiB) 和 [172,188 KiB) 等区间。把 gather 索引留在其末尾之外，
+            // 每个 AIV 进入 H 循环前仅初始化一次，跨 chunk 复用。
+            constexpr uint32_t BETA_INDEX_OFFSET = 188 * 1024;
+            static_assert(BETA_INDEX_OFFSET + 16 * sizeof(int32_t) <= ArchTag::UB_SIZE);
+            auto index = resource.ubBuf.template GetBufferByByte<int32_t>(BETA_INDEX_OFFSET);
+            AscendC::CreateVecIndex(index, int32_t{0}, 16);
+            AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID3);
+            AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID3);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Muls(index, index, int32_t{32}, 16);
+            AscendC::PipeBarrier<PIPE_V>();
+            betaIndexUb_ = index.template ReinterpretCast<uint32_t>();
         }
 
     }
@@ -634,13 +651,46 @@ private:
             static_cast<uint32_t>((vRowStride - dim) * sizeof(VElementOutput)), 0, 0};
         AscendC::DataCopyPadExtParams<VElementOutput> pad{false, 0, 0, 0};
         AscendC::DataCopyPad(rawVTypedUb_, vInput[static_cast<uint64_t>(rowBegin) * vRowStride], params, pad);
+        const uint64_t betaGapBytes = (betaRowStride - 1) * sizeof(float);
+        const bool dmaBeta = betaGapBytes <= UINT32_MAX;
+        if (dmaBeta) {
+            const bool contiguous = betaRowStride == 1;
+            const AscendC::DataCopyExtParams betaCopy{
+                static_cast<uint16_t>(contiguous ? 1 : rows),
+                static_cast<uint32_t>((contiguous ? rows : 1) * sizeof(float)),
+                static_cast<uint32_t>(betaGapBytes), 0, 0};
+            const AscendC::DataCopyPadExtParams<float> betaPad{
+                true, 0, static_cast<uint8_t>(contiguous ? ((8 - rows % 8) % 8) : 7), 0};
+            AscendC::DataCopyPad(contiguous ? betaPackedUb_ : betaRowsUb_,
+                betaInput[static_cast<uint64_t>(rowBegin) * betaRowStride], betaCopy, betaPad);
+        }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1 + pingpongFlag);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1 + pingpongFlag);
         AscendC::Cast(rawVFp32Ub_, rawVTypedUb_, AscendC::RoundMode::CAST_NONE, rows * dim);
         AscendC::PipeBarrier<PIPE_V>();
-        for (uint32_t row = 0; row < rows; ++row) {
-            const float beta = betaInput.GetValue(static_cast<uint64_t>(rowBegin + row) * betaRowStride);
-            AscendC::Muls(rawVFp32Ub_[row * dim], rawVFp32Ub_[row * dim], beta, dim);
+        if (dmaBeta) {
+            if (betaRowStride != 1) {
+                // 每个只读4B的 DMA burst 在 UB 占一块32B，取各块首元素。
+                if (rows % 8 != 0) {
+                    AscendC::Duplicate(betaPackedUb_, 0.0f, (rows + 7) / 8 * 8);
+                    AscendC::PipeBarrier<PIPE_V>();
+                }
+                AscendC::Gather(betaPackedUb_, betaRowsUb_, betaIndexUb_, 0, rows);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+            AscendC::Brcb(betaBroadcastUb_, betaPackedUb_, static_cast<uint8_t>((rows + 7) / 8), {1, 8});
+            AscendC::PipeBarrier<PIPE_V>();
+            const auto rowBlocks = static_cast<uint8_t>(dim / 8);
+            for (uint32_t col = 0; col < dim; col += 64) {
+                AscendC::Mul(rawVFp32Ub_[col], rawVFp32Ub_[col], betaBroadcastUb_, 64,
+                    static_cast<uint8_t>(rows), {1, 1, 0, rowBlocks, rowBlocks, 1});
+            }
+        } else {
+            // 对超出 DMA stride 字段范围的输入保留原精度计算。
+            for (uint32_t row = 0; row < rows; ++row) {
+                const float beta = betaInput.GetValue(static_cast<uint64_t>(rowBegin + row) * betaRowStride);
+                AscendC::Muls(rawVFp32Ub_[row * dim], rawVFp32Ub_[row * dim], beta, dim);
+            }
         }
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Cast(rawVTypedUb_, rawVFp32Ub_, AscendC::RoundMode::CAST_RINT, rows * dim);
@@ -660,6 +710,10 @@ private:
     AscendC::LocalTensor<float> rawVFp32Ub_;
     AscendC::LocalTensor<VElementOutput> rawVTypedUb_;
     AscendC::LocalTensor<float> roundedVFp32Ub_;
+    AscendC::LocalTensor<float> betaRowsUb_;
+    AscendC::LocalTensor<float> betaPackedUb_;
+    AscendC::LocalTensor<float> betaBroadcastUb_;
+    AscendC::LocalTensor<uint32_t> betaIndexUb_;
 
     AscendC::LocalTensor<UElementInput> uUbTensor_ping;
     AscendC::LocalTensor<float> wsUbTensor_ping;
