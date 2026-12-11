@@ -1,8 +1,8 @@
 /** Copyright (c) 2026 Tianjin University, Ltd. Licensed under the BSD 3-Clause License. */
-#include "direct_launch.h"
+#include "chunk_kda_fwd_host_launch.h"
 #undef TORCH_MODE
 #include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_tiling_key.h"
-#include "native_kernel_entry.h"
+#include "chunk_kda_fwd_kernel_entry.h"
 #include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_struct.h"
 using ChunkFwdHTilingData = ChunkFwdHPlainTilingData;
 #if defined(__NPU_ARCH__)

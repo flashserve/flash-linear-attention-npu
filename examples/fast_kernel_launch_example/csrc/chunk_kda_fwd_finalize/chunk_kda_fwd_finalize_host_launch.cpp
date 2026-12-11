@@ -1,8 +1,8 @@
 /** Copyright (c) 2026 Tianjin University, Ltd. Licensed under the BSD 3-Clause License. */
-#include "direct_launch.h"
+#include "chunk_kda_fwd_host_launch.h"
 #undef TORCH_MODE
 #include "fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_tiling_key.h"
-#include "native_kernel_entry.h"
+#include "chunk_kda_fwd_kernel_entry.h"
 #if defined(__NPU_ARCH__)
 #define chunk_kda_fwd_finalize __mix__(1, USE_AIV_INPUT_MOVER ? 2 : 0) __schedmode__(1) chunk_kda_fwd_finalize_LaunchKdaFwdFinalize_direct
 #include "fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize.cpp"

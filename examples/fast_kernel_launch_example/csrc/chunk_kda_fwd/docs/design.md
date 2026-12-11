@@ -23,14 +23,12 @@ Python 调用链另采用交错顺序的 20 轮同步计时与中位数，检测
 | 目录 | 职责 |
 | --- | --- |
 | ascend_ops/chunk_kda_fwd.py | 唯一新增公开 Python 入口；元数据、布局和输出槽位整理 |
-| csrc/chunk_kda_fwd/chunk_kda_fwd_host_launch.cpp | 融合入口的注册、dtype 分派和启动 |
+| csrc/chunk_kda_fwd/chunk_kda_fwd_host_launch.cpp | KDA 注册与启动、原 Host tiler 的 SDK context、缓存和异步资源管理 |
 | csrc/chunk_kda_fwd_prepare/chunk_kda_fwd_prepare_host_launch.cpp | Prepare 的注册、dtype 分派和 A2/A5 启动 |
 | csrc/chunk_fwd_h/chunk_fwd_h_host_launch.cpp | H 的注册和启动 |
 | csrc/chunk_kda_fwd_finalize/chunk_kda_fwd_finalize_host_launch.cpp | Finalize 的注册和启动 |
-| csrc/common/direct_launch/direct_launch.cpp | Tensor 校验、缓存、workspace 及异步资源管理 |
-| csrc/common/direct_launch/host_tiling.cpp | 在 SDK ABI 下构造 context，调用四个原 Host tiler |
-| csrc/common/direct_launch/direct_launch.h | 以上编译单元间的私有声明 |
-| csrc/common/direct_launch/native_kernel_entry.h | 原入口加载 tiling 与设置系统 workspace 的直调适配 |
+| csrc/chunk_kda_fwd/chunk_kda_fwd_host_launch.h | 四个内部算子之间的 KDA 私有声明 |
+| csrc/chunk_kda_fwd/chunk_kda_fwd_kernel_entry.h | 原入口加载 tiling 与设置系统 workspace 的 KDA 私有适配 |
 
 Prepare/H/Finalize 是 KDA 正向现有组合路径的内部依赖，各自使用独立目录。
 Python 根据原 ACLNN 路由的 shape 条件选择融合入口或组合入口；组合条件为支持的 BF16
@@ -49,8 +47,9 @@ Python 根据原 ACLNN 路由的 shape 条件选择融合入口或组合入口�
 
 Torch 与 CANN SDK 分别采用其要求的 C++ ABI；边界只传递基础类型、vector、variant
 组成的私有描述，不跨边界传递 Torch/GE 对象或 std::string。
-每个单算子仅一个实现文件，注册与启动放在一起；不再为 binding、launch、plan 或
-单行 tiler 转发分别建文件。公共 SDK 适配只编译一次，保留实际需要的 ABI 隔离。
+每个单算子仅一个实现文件，KDA 正向共四个 `.cpp`、两个私有头文件，不新增公共目录。
+KDA 的同一个 `.cpp` 按编译定义选择 Torch、SDK 或设备实例部分；SDK 部分按其 ABI 单独
+编译一次，不再拆成 runtime、binding、launch、plan 或 tiling 适配文件。
 
 ### dtype 与启动
 

@@ -1,15 +1,11 @@
 # Copyright (c) 2026 Tianjin University, Ltd.
 set(NATIVE_ROOT ${CMAKE_CURRENT_LIST_DIR}/..)
-set(NATIVE_COMMON ${NATIVE_ROOT}/common/direct_launch)
+set(KDA_FWD_DIR ${CMAKE_CURRENT_LIST_DIR})
 set(REPO_ROOT ${NATIVE_ROOT}/../../..)
 
-add_library(kda_fwd_native_runtime OBJECT ${NATIVE_COMMON}/direct_launch.cpp)
-target_compile_options(kda_fwd_native_runtime PRIVATE ${COMPILE_OPTIONS})
-target_include_directories(kda_fwd_native_runtime PRIVATE ${NATIVE_COMMON} ${INCLUDE_DIRECTORIES})
-
 # SDK ContextBuilder and the original tilers require ABI 0; Torch uses ABI 1.
-# Keep this one real compilation boundary instead of a bridge per operator.
-add_library(kda_fwd_native_tiling OBJECT ${NATIVE_COMMON}/host_tiling.cpp
+# Compile the SDK branch of the same KDA source with its required ABI.
+add_library(kda_fwd_native_tiling OBJECT ${KDA_FWD_DIR}/chunk_kda_fwd_host_launch.cpp
     ${REPO_ROOT}/fla/ops/ascendc/kda/chunk_kda_fwd/op_host/chunk_kda_fwd_tiling.cpp
     ${REPO_ROOT}/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_host/chunk_kda_fwd_prepare_tiling.cpp
     ${REPO_ROOT}/fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_host/chunk_kda_fwd_finalize_tiling.cpp
@@ -17,13 +13,13 @@ add_library(kda_fwd_native_tiling OBJECT ${NATIVE_COMMON}/host_tiling.cpp
 target_compile_options(kda_fwd_native_tiling PRIVATE ${COMPILE_OPTIONS}
     -UTORCH_MODE -Wno-c++11-narrowing -U_GLIBCXX_USE_CXX11_ABI -D_GLIBCXX_USE_CXX11_ABI=0)
 target_compile_definitions(kda_fwd_native_tiling PRIVATE DIRECT_HOST_TILING)
-target_include_directories(kda_fwd_native_tiling PRIVATE ${NATIVE_COMMON} ${INCLUDE_DIRECTORIES})
-set(NATIVE_OBJECTS $<TARGET_OBJECTS:kda_fwd_native_runtime> $<TARGET_OBJECTS:kda_fwd_native_tiling>)
+target_include_directories(kda_fwd_native_tiling PRIVATE ${KDA_FWD_DIR} ${INCLUDE_DIRECTORIES})
+set(NATIVE_OBJECTS $<TARGET_OBJECTS:kda_fwd_native_tiling>)
 
 function(add_kda_launch_target target stage)
     add_library(${target} OBJECT ${NATIVE_ROOT}/${stage}/${stage}_host_launch.cpp)
     target_compile_options(${target} PRIVATE ${COMPILE_OPTIONS})
-    target_include_directories(${target} PRIVATE ${NATIVE_COMMON} ${INCLUDE_DIRECTORIES})
+    target_include_directories(${target} PRIVATE ${KDA_FWD_DIR} ${INCLUDE_DIRECTORIES})
     if(ARGC GREATER 2)
         target_compile_options(${target} PRIVATE ${NATIVE_ARCH} -xasc --cce-auto-sync=off)
         target_include_directories(${target} BEFORE PRIVATE ${ASCEND_DIR}/${SYSTEM_PREFIX}/tikcpp/tikcfw)

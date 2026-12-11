@@ -1,5 +1,5 @@
 /** Copyright (c) 2026 Tianjin University, Ltd. Licensed under the BSD 3-Clause License. */
-#include "direct_launch.h"
+#include "chunk_kda_fwd_host_launch.h"
 
 namespace ascend_ops::NativeLaunch::detail {
 template <int Gate, int Beta>
@@ -11,7 +11,7 @@ void LaunchKdaFwdPrepareInstance(const LaunchArguments &);
 #if !defined(CHUNK_KDA_PREPARE_RUNTIME_KEYS)
 #undef TORCH_MODE
 #include "fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_tiling_key.h"
-#include "native_kernel_entry.h"
+#include "chunk_kda_fwd_kernel_entry.h"
 #define DTYPE_G DIRECT_GATE_TYPE
 #define DTYPE_BETA DIRECT_BETA_TYPE
 #if defined(__NPU_ARCH__)
@@ -57,7 +57,7 @@ void LaunchKdaFwdPrepareInstance<DIRECT_GATE_CODE, DIRECT_BETA_CODE>(const Launc
 #else
 #undef TORCH_MODE
 #include "fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_runtime_key.h"
-#include "native_kernel_entry.h"
+#include "chunk_kda_fwd_kernel_entry.h"
 #define DTYPE_G DIRECT_GATE_TYPE
 #define DTYPE_BETA DIRECT_BETA_TYPE
 #if defined(__NPU_ARCH__)
