@@ -151,25 +151,45 @@ static bool UseA2PreparePath(const ChunkGatedDeltaRuleFwdParams &params)
            params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64 && hk > 0 && hv > 0 && hv % hk == 0;
 }
 
+static bool GetA5Chunk64Heads(const ChunkGatedDeltaRuleFwdParams &params,
+                              int64_t &hq, int64_t &hv)
+{
+    if (params.q == nullptr || params.k == nullptr || params.v == nullptr || params.layout == nullptr ||
+        params.q->GetViewShape().GetDimNum() != 4 || params.k->GetViewShape().GetDimNum() != 4 ||
+        params.v->GetViewShape().GetDimNum() != 4) {
+        return false;
+    }
+    const bool sequenceMajor = std::strcmp(params.layout, "BSND") == 0 ||
+                               std::strcmp(params.layout, "TND") == 0;
+    const size_t headDim = sequenceMajor ? 2 : 1;
+    hq = params.q->GetViewShape().GetDim(headDim);
+    hv = params.v->GetViewShape().GetDim(headDim);
+    return params.q->GetDataType() == DataType::DT_BF16 &&
+           params.k->GetDataType() == DataType::DT_BF16 && params.v->GetDataType() == DataType::DT_BF16 &&
+           params.q->GetViewShape().GetDim(3) == HEAD_DIM_128 &&
+           params.v->GetViewShape().GetDim(3) == HEAD_DIM_128 &&
+           params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64 && hq > 0;
+}
+
+static bool UseChunk64FusedPath(const ChunkGatedDeltaRuleFwdParams &params)
+{
+    int64_t hq = 0;
+    int64_t hv = 0;
+    // Fixed key64 computes L2Norm + natural-exp gates + beta sigmoid and
+    // accepts every positive integer Hv/Hk. Other combinations use fallback.
+    return IsAscend950() && GetA5Chunk64Heads(params, hq, hv) && hv >= hq && hv % hq == 0 &&
+           params.useQkL2norm && !params.useExp2 && params.betaEffOutOptional != nullptr &&
+           params.aLogOptional == nullptr && params.dtBiasOptional == nullptr &&
+           params.oOut != nullptr && IsContiguous(params.oOut) && params.oOut->GetViewOffset() == 0;
+}
+
 static bool UsePreparePath(const ChunkGatedDeltaRuleFwdParams &params)
 {
     if (IsAscend950() || IsAscend960DT()) {
         // A5 and A6 use the same shape contract to select Prepare/H/O.
-        if (params.q == nullptr || params.k == nullptr || params.v == nullptr || params.layout == nullptr ||
-            params.q->GetViewShape().GetDimNum() != 4 || params.k->GetViewShape().GetDimNum() != 4 ||
-            params.v->GetViewShape().GetDimNum() != 4) {
-            return false;
-        }
-        const bool sequenceMajor = std::strcmp(params.layout, "BSND") == 0 ||
-                                   std::strcmp(params.layout, "TND") == 0;
-        const size_t headDim = sequenceMajor ? 2 : 1;
-        const int64_t hq = params.q->GetViewShape().GetDim(headDim);
-        const int64_t hv = params.v->GetViewShape().GetDim(headDim);
-        return params.q->GetDataType() == DataType::DT_BF16 &&
-               params.k->GetDataType() == DataType::DT_BF16 && params.v->GetDataType() == DataType::DT_BF16 &&
-               params.q->GetViewShape().GetDim(3) == HEAD_DIM_128 &&
-               params.v->GetViewShape().GetDim(3) == HEAD_DIM_128 &&
-               params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64 && hq > 0 &&
+        int64_t hq = 0;
+        int64_t hv = 0;
+        return GetA5Chunk64Heads(params, hq, hv) &&
                hv / hq <= PREPARE_PATH_MAX_HV_PER_HK;
     }
     if (UseA2PreparePath(params)) {
@@ -609,7 +629,7 @@ static aclnnStatus CheckSupportedL2Contract(const ChunkGatedDeltaRuleFwdParams &
         }
     }
     const bool isAscend960DT = IsAscend960DT();
-    const bool usePrepare = UsePreparePath(params);
+    const bool usePrepare = UsePreparePath(params) || UseChunk64FusedPath(params);
     if (isAscend960DT && !usePrepare) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "q,k,v,chunkSize", "unsupported combination",
@@ -1456,6 +1476,148 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
     const int64_t seqNum = SeqNum(params, batch);
     const bool outputFinalState = params.finalStateOutOptional != nullptr;
     const bool usePreparedCumsum = UsePreparedCumsum(params, info);
+
+    if (UseChunk64FusedPath(params)) {
+        const aclTensor *gFused = params.g->GetDataType() == DataType::DT_FLOAT
+                                      ? params.g
+                                      : l0op::Cast(params.g, DataType::DT_FLOAT, executorPtr);
+        const aclTensor *betaFused = params.beta->GetDataType() == DataType::DT_FLOAT
+                                         ? params.beta
+                                         : l0op::Cast(params.beta, DataType::DT_FLOAT, executorPtr);
+        const aclTensor *gRawFused = gFused == nullptr
+                                         ? nullptr
+                                         : TransposeContiguous(gFused, {0, 2, 1}, executorPtr);
+        const aclTensor *betaBhtFused = betaFused == nullptr
+                                            ? nullptr
+                                            : TransposeContiguous(betaFused, {0, 2, 1}, executorPtr);
+        OP_CHECK_IF(gRawFused == nullptr || betaBhtFused == nullptr,
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "gRawFused,betaBhtFused", "gate tensor preparation failed"),
+                    return static_cast<aclnnStatus>(169102));
+
+        const op::Shape qkShape = MakeShape({batch, hq, seqlen, kDim});
+        const op::Shape scalarQkShape = MakeShape({batch, hq, seqlen});
+        const op::Shape scalarHvShape = MakeShape({batch, hv, seqlen});
+        const op::Shape aShape = MakeShape({batch, hv, seqlen, params.chunkSize});
+        const int64_t stateDim0 = params.stateVFirst ? vDim : kDim;
+        const int64_t stateDim1 = params.stateVFirst ? kDim : vDim;
+        const op::Shape hShape = MakeShape({batch, ExpectedChunks(params, seqlen), hv, stateDim0, stateDim1});
+        const op::Shape stateShape = MakeShape({seqNum, hv, stateDim0, stateDim1});
+        const DataType dtype = params.q->GetDataType();
+        const DataType stateDtype = params.initialStateOptional == nullptr
+                                        ? DataType::DT_FLOAT
+                                        : params.initialStateOptional->GetDataType();
+
+        const aclTensor *gCumsumBht = executorPtr->AllocTensor(scalarHvShape, DataType::DT_FLOAT, Format::FORMAT_ND);
+        const aclTensor *a = executorPtr->AllocTensor(aShape, dtype, Format::FORMAT_ND);
+        const aclTensor *qHat = executorPtr->AllocTensor(qkShape, dtype, Format::FORMAT_ND);
+        const aclTensor *kHat = executorPtr->AllocTensor(qkShape, dtype, Format::FORMAT_ND);
+        const aclTensor *qRstd = executorPtr->AllocTensor(scalarQkShape, DataType::DT_FLOAT, Format::FORMAT_ND);
+        const aclTensor *kRstd = executorPtr->AllocTensor(scalarQkShape, DataType::DT_FLOAT, Format::FORMAT_ND);
+        const aclTensor *betaEffBht = executorPtr->AllocTensor(
+            scalarHvShape, DataType::DT_FLOAT, Format::FORMAT_ND);
+        const aclTensor *h = params.hOutOptional == nullptr
+                                 ? executorPtr->AllocTensor(MakeShape({1}), dtype, Format::FORMAT_ND)
+                                 : executorPtr->AllocTensor(hShape, dtype, Format::FORMAT_ND);
+        const aclTensor *finalState = params.finalStateOutOptional == nullptr
+                                          ? executorPtr->AllocTensor(stateShape, stateDtype, Format::FORMAT_ND)
+                                          : params.finalStateOutOptional;
+        OP_CHECK_IF(!(gCumsumBht != nullptr && a != nullptr && h != nullptr && finalState != nullptr &&
+                      qHat != nullptr && kHat != nullptr && qRstd != nullptr && kRstd != nullptr &&
+                      betaEffBht != nullptr),
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "fusedIntermediate", "required intermediate tensor allocation failed"),
+                    return static_cast<aclnnStatus>(169103));
+
+        const aclTensor *qHead = params.q;
+        const aclTensor *kHead = params.k;
+        const aclTensor *vHead = params.v;
+        if (info.isSequenceMajor) {
+            qHead = TransposeContiguous(params.q, {0, 2, 1, 3}, executorPtr);
+            kHead = TransposeContiguous(params.k, {0, 2, 1, 3}, executorPtr);
+            vHead = TransposeContiguous(params.v, {0, 2, 1, 3}, executorPtr);
+        }
+        OP_CHECK_IF(qHead == nullptr || kHead == nullptr || vHead == nullptr,
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "qHead,kHead,vHead", "QKV tensor preparation failed"),
+                    return static_cast<aclnnStatus>(169108));
+
+        const auto result = l0op::ChunkGatedDeltaRuleFwdFused(
+            qHead, kHead, vHead, betaBhtFused, a, gRawFused, nullptr,
+            params.initialStateOptional, params.cuSeqlensOptional, params.chunkIndicesOptional,
+            outputFinalState, params.chunkSize, params.scale,
+            params.gCumsumOutOptional != nullptr,
+            params.oOut, finalState, gCumsumBht, a, 0, 0, 1,
+            params.stateVFirst, params.allowNegEigval,
+            qHat, kHat, qRstd, kRstd, h, betaEffBht,
+            params.aOutOptional != nullptr, params.hOutOptional != nullptr,
+            params.qHatOutOptional != nullptr || params.kHatOutOptional != nullptr ||
+                params.qRstdOutOptional != nullptr || params.kRstdOutOptional != nullptr,
+            executorPtr);
+        OP_CHECK_IF(result[0] == nullptr,
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "fusedResult", "fused kernel returned a null output"),
+                    return static_cast<aclnnStatus>(169104));
+
+        if (params.qHatOutOptional != nullptr) {
+            const aclTensor *qHatExport = qHat;
+            if (info.isSequenceMajor) {
+                qHatExport = TransposeContiguous(qHatExport, {0, 2, 1, 3}, executorPtr);
+            }
+            OP_CHECK_IF(ViewCopyIfPresent(qHatExport, params.qHatOutOptional, executorPtr) != ACLNN_SUCCESS,
+                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                            OP_NAME, "qHatOutOptional", "output tensor conversion failed"),
+                        return ACLNN_ERR_INNER_NULLPTR);
+        }
+        if (params.kHatOutOptional != nullptr) {
+            const aclTensor *kHatExport = kHat;
+            if (info.isSequenceMajor) {
+                kHatExport = TransposeContiguous(kHatExport, {0, 2, 1, 3}, executorPtr);
+            }
+            OP_CHECK_IF(ViewCopyIfPresent(kHatExport, params.kHatOutOptional, executorPtr) != ACLNN_SUCCESS,
+                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                            OP_NAME, "kHatOutOptional", "output tensor conversion failed"),
+                        return ACLNN_ERR_INNER_NULLPTR);
+        }
+        if (params.qRstdOutOptional != nullptr) {
+            OP_CHECK_IF(ViewCopyIfPresent(qRstd, params.qRstdOutOptional, executorPtr) != ACLNN_SUCCESS,
+                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                            OP_NAME, "qRstdOutOptional", "output tensor conversion failed"),
+                        return ACLNN_ERR_INNER_NULLPTR);
+        }
+        if (params.kRstdOutOptional != nullptr) {
+            OP_CHECK_IF(ViewCopyIfPresent(kRstd, params.kRstdOutOptional, executorPtr) != ACLNN_SUCCESS,
+                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                            OP_NAME, "kRstdOutOptional", "output tensor conversion failed"),
+                        return ACLNN_ERR_INNER_NULLPTR);
+        }
+        OP_CHECK_IF(ViewCopyIfPresent(a, params.aOutOptional, executorPtr) != ACLNN_SUCCESS,
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "aOutOptional", "output tensor conversion failed"),
+                    return ACLNN_ERR_INNER_NULLPTR);
+        OP_CHECK_IF(ViewCopyIfPresent(h, params.hOutOptional, executorPtr) != ACLNN_SUCCESS,
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "hOutOptional", "output tensor conversion failed"),
+                    return ACLNN_ERR_INNER_NULLPTR);
+        if (params.gCumsumOutOptional != nullptr) {
+            const aclTensor *gCumsumBth = TransposeContiguous(gCumsumBht, {0, 2, 1}, executorPtr);
+            OP_CHECK_IF(ViewCopyIfPresent(gCumsumBth, params.gCumsumOutOptional, executorPtr) != ACLNN_SUCCESS,
+                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                            OP_NAME, "gCumsumOutOptional", "output tensor conversion failed"),
+                        return ACLNN_ERR_INNER_NULLPTR);
+        }
+        if (params.betaEffOutOptional != nullptr) {
+            const aclTensor *betaEffBth = TransposeContiguous(betaEffBht, {0, 2, 1}, executorPtr);
+            OP_CHECK_IF(ViewCopyIfPresent(betaEffBth, params.betaEffOutOptional, executorPtr) != ACLNN_SUCCESS,
+                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                            OP_NAME, "betaEffOutOptional", "output tensor conversion failed"),
+                        return ACLNN_ERR_INNER_NULLPTR);
+        }
+
+        *workspaceSize = uniqueExecutor->GetWorkspaceSize();
+        uniqueExecutor.ReleaseTo(executor);
+        return ACLNN_SUCCESS;
+    }
 
     const aclTensor *betaUsed = params.beta;
     const aclTensor *gUsed = params.g;

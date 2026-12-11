@@ -1,0 +1,77 @@
+/**
+ * Copyright (c) 2026 Tianjin University, Ltd.
+ * CANN Open Software License Agreement Version 2.0.
+ */
+#ifndef CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64_TILING_H
+#define CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64_TILING_H
+
+#include <cstdint>
+#include <limits>
+
+namespace optiling {
+
+inline bool CheckedAddU64(uint64_t lhs, uint64_t rhs, uint64_t *result)
+{
+    if (result == nullptr || rhs > std::numeric_limits<uint64_t>::max() - lhs) {
+        return false;
+    }
+    *result = lhs + rhs;
+    return true;
+}
+
+inline bool CheckedMulU64(uint64_t lhs, uint64_t rhs, uint64_t *result)
+{
+    if (result == nullptr || (lhs != 0 && rhs > std::numeric_limits<uint64_t>::max() / lhs)) {
+        return false;
+    }
+    *result = lhs * rhs;
+    return true;
+}
+
+// Producer/consumer plan for the fused path.
+struct ChunkGatedDeltaRuleFwdPipelinePlan {
+    uint32_t chainCount;
+    uint32_t maxChunks;
+    uint32_t launchGroups;
+};
+
+inline bool BuildChunkGatedDeltaRuleFwdPipelinePlan(
+    uint64_t batch, uint64_t valueHeads, uint64_t tokens,
+    uint64_t sequenceCount, uint64_t chunkCount, bool isVarlen,
+    uint64_t aicCores, uint64_t alignment,
+    ChunkGatedDeltaRuleFwdPipelinePlan *plan)
+{
+    constexpr uint64_t kChunk = 64;
+    if (plan == nullptr || alignment == 0 || valueHeads == 0 || aicCores == 0) {
+        return false;
+    }
+    const uint64_t chainsPerSequence = isVarlen ? sequenceCount : batch;
+    uint64_t chains = 0;
+    if (chainsPerSequence == 0 || !CheckedMulU64(chainsPerSequence, valueHeads, &chains) ||
+        chains > std::numeric_limits<uint32_t>::max()) {
+        return false;
+    }
+    const uint64_t pairs = aicCores / 2;
+    if (pairs == 0) {
+        return false;
+    }
+    const uint64_t launchChains = chains < pairs ? chains : pairs;
+    uint64_t maxChunks = chunkCount;
+    if (!isVarlen) {
+        if (tokens == 0) {
+            return false;
+        }
+        maxChunks = tokens / kChunk + (tokens % kChunk != 0);
+    }
+    if (maxChunks == 0 || maxChunks > std::numeric_limits<uint32_t>::max()) {
+        return false;
+    }
+    plan->chainCount = static_cast<uint32_t>(chains);
+    plan->maxChunks = static_cast<uint32_t>(maxChunks);
+    plan->launchGroups = static_cast<uint32_t>(2 * launchChains);
+    return true;
+}
+
+} // namespace optiling
+
+#endif // CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64_TILING_H

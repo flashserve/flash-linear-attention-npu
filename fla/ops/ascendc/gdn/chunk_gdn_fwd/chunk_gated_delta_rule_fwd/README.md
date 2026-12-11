@@ -14,9 +14,9 @@
 | 路径 | 设备 | 选择条件 |
 | --- | --- | --- |
 | 三段式路径 | A2/A3 | BF16、`K=V=128`、`chunkSize=64`、四维输入、layout `BNSD/NTD/BSND/TND`、`Hv` 能被 `Hk` 整除（GVA 规格见[支持范围](#支持范围)）、变长序列无空序列。扩展开关（`useQkL2norm`、gate-in-kernel、beta sigmoid、`allowNegEigval`、`hOut`、`stateVFirst`）由该路径承载；`useExp2=true`、`allowNegEigval=true` 且未提供 `betaEffOutOptional` 均返回参数错误；契约不满足时携带任何开关直接返回参数错误 |
-| 三段式路径 | A5 | BF16、`K=V=128`、`chunkSize=64`、四维输入、`Hv/Hk in [1,16]`；layout 与扩展开关不参与选择，`useExp2=true/false`、`useQkL2norm=true/false` 均支持 |
+| 三段式/key64 sparse 路径 | A5 | BF16、`K=V=128`、`chunkSize=64`、四维输入。prepare/H/O 组合承载动态开关并要求 `Hv/Hk in [1,16]`；key64 sparse 固定 `useQkL2norm=true`、`useExp2=false`、beta sigmoid=true 且必须输出 `beta_eff`，对 `Hv%Hk==0` 的正整数头数比不设上限，并要求 `a_log`/`dt_bias` 均为空且输出连续。不满足 sparse 条件时按原有规则回退 |
 | 原 Phase6 kernel | A2/A3 | 不满足三段式路径契约、未携带任何扩展开关、layout `BNSD/NTD/BSND/TND`；`BSND/TND` 由 kernel 按 token-major 直读 |
-| 原 Phase6 kernel | A5 | 不满足三段式路径形状契约（如 FP16、`V=256`、`chunkSize=128`、`Hv/Hk>16`）、layout `BNSD/NTD`；布尔开关与 aLog/dtBias 落入该回退路径时被忽略且不报错，扩展输出（q_hat/k_hat/两个 rstd/beta_eff/h）非空时仍返回参数错误 |
+| 原 Phase6 kernel | A5 | 不满足三段式或 key64 sparse 路径形状契约（如 FP16、`V=256`、`chunkSize=128`、不满足 sparse 条件的其他形状）、layout `BNSD/NTD`；布尔开关与 aLog/dtBias 落入该回退路径时被忽略且不报错，扩展输出（q_hat/k_hat/两个 rstd/beta_eff/h）非空时仍返回参数错误 |
 
 用于精度对比的公开算子链依次由以下算子组成：
 
@@ -29,7 +29,7 @@
 
 融合 kernel（原 Phase6 kernel 与 `chunkSize=32` 独立 kernel）内部实现上述等价计算阶段，
 不调用或链接这些公开算子的 ACLNN 实现；三段式路径中的 `ChunkFwdH`、`ChunkFwdO` 直接复用
-对应公开算子。公开算子链整体只作为 ATK 精度标杆使用。
+对应公开算子。公开算子链仅作为参考实现使用。
 
 ## 输入
 
@@ -77,7 +77,7 @@ q_hat/k_hat 是原始 q/k 的别名，两个 rstd 为 None。`chunkSize=32` 不�
 `output_final_state`、`use_beta_sigmoid_in_kernel` 和 `return_intermediate_states`
 分别控制 final_state、beta_eff 和 h 是否为 None，这三项不看 `disable_recompute`。
 h 的 shape 为 dense `[B,NT,Hv,K,V]`，带 cu_seqlens 的 packed 为 `[1,total_NT,Hv,K,V]`；
-`state_v_first=True` 时末两维为 `[V,K]`。A2/A3 与 A5 三段式路径导出遵循此契约，旧融合路径仍不导出 h。
+`state_v_first=True` 时末两维为 `[V,K]`。A2/A3 与 A5 三段式路径导出遵循此契约，A5 key64 sparse 融合路径也按此契约导出 h；旧融合路径仍不导出 h。
 
 `g/beta` 固定以 BSN 输入，在 ACLNN 内转为 BNS；任一输入为 FP32 时，
 另一个先提升为 FP32。两个输入均为主 dtype 时：A5 保留该 dtype，后续分支支持范围不变；
@@ -107,6 +107,7 @@ Python 接受 `a_log=None, dt_bias=None` 预留参数；当前仅支持
 - A2（`ascend910b`）、A3（`ascend910_93`）、A5（`ascend950`）。
 - 原 Phase6 路径支持 FP16、BF16，`K=128`、`V=128/256`、`chunkSize=64/128`。
 - A5 三段式路径支持 `useExp2=true/false`、`useQkL2norm=true/false`、gate-in-kernel（`aLogOptional`/`dtBiasOptional`）、BF16、`K=V=128`、`chunkSize=64`、`Hv/Hk in [1,16]`。
+- A5 key64 sparse 融合路径与 chunk32 对齐，固定 `useQkL2norm=true`、`useExp2=false`、beta sigmoid=true 并输出 `beta_eff`；支持任意正整数 `Hv/Hk`，要求 `Hv%Hk==0`，实际可表示 shape 仍受 tensor 维度、任务数和地址整数范围约束。
 - A2/A3 三段式路径支持 BF16、`K=V=128`、`chunkSize=64`，变长序列要求无空序列。GVA 需求覆盖整数比例 `1 ≤ Hv/Hk ≤ 16`。路由时按上表的整除条件判断头数比。`useQkL2norm`、gate-in-kernel（`aLogOptional`/`dtBiasOptional`）、beta sigmoid（`betaEffOutOptional`）、`allowNegEigval`（须提供 `betaEffOutOptional`）、`hOutOptional`、`stateVFirst` 均支持；`useExp2` 仅支持 `false`。
 - `chunkSize=32` 仅 A5，走独立融合 kernel。限制为 BF16 的 q/k/v/beta/o、FP32 的 g、`K=V=128`，并且必须 `useExp2=false`、`useQkL2norm=true`、核内 beta sigmoid。`allowNegEigval` 与 `stateVFirst` 均可为 true/false；前者为 true 时使用 `2*sigmoid(beta)`。layout 支持 `BNSD/BSND/NTD/TND`：BSND/TND 的 q/k/v 在 ACLNN 转为 head-major 后进核，g/beta 由 `[B,T,Hv]` 转为 `[B,Hv,T]` 后进核，o 固定 BSND。aLog/dtBias 必须为空。稳定入口仍返回十元组。支持 MHA、GVA（`Hv` 能被 `Hk` 整除）、定长和变长，变长要求物理 `B=1`。初始状态可选，dtype 为 BF16 或 FP32：无初始状态或 FP32 初始状态时最终状态为 FP32，BF16 初始状态时最终状态为 BF16。
 - 支持 MHA、GVA、定长和变长序列。
@@ -118,12 +119,6 @@ Python 接受 `a_log=None, dt_bias=None` 预留参数；当前仅支持
 
 - `chunkSize=32` 不能关闭核内 L2。`false` 时 g_cumsum、A、q_hat、k_hat 和两个 rstd 为 None；`true` 时这些都是新分配的张量。
 - `chunkSize=64/128`：`false` 时同样为 None。`true` 时交出 g_cumsum 和 A；`useQkL2norm=true` 时 q_hat、k_hat 和两个 rstd 新分配，`useQkL2norm=false` 时 q_hat、k_hat 是输入 q、k 的别名，两个 rstd 为 None。
-
-## 验证
-
-ATK 用例和执行说明位于
-[`tests/atk/chunk_gated_delta_rule_fwd`](../../../../../../tests/atk/chunk_gated_delta_rule_fwd/README.md)。
-精度双标杆分别使用融合算子、上述公开算子链和 FP64 recurrence，并在相同冻结输入上比较结果。
 
 ## 归一化结果导出与反向复用
 

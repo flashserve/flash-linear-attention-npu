@@ -75,14 +75,15 @@ public:
         this->Attr("o_layout").AttrType(OPTIONAL).Int(0);
         this->Attr("state_v_first").AttrType(OPTIONAL).Bool(false);
         this->Attr("allow_neg_eigval").AttrType(OPTIONAL).Bool(false);
-        // Omitted stays false, matching graphs built before this attribute.
-        // The public wrappers default the argument to true and always pass it.
-        // Chunk 64/128 aclnn passes false here and does not read the attribute;
-        // only chunk 32 tiling consumes it. Those wrappers reject false for
-        // chunk 64 and 128 before launch.
+        // Optional preserves the original graph contract. Chunk32 and fixed
+        // key64 consume the export switch; legacy Phase6 leaves it false.
         this->Attr("is_out_l2norm").AttrType(OPTIONAL).Bool(false);
         this->Attr("output_h").AttrType(OPTIONAL).Bool(false);
         this->Attr("output_beta_eff").AttrType(OPTIONAL).Bool(false);
+        // Sparse key64 fixes L2Norm=true, exp2=false and beta sigmoid=true.
+        // Only its route marker and the independent A-output switch are needed.
+        this->Attr("fused_prepare").AttrType(OPTIONAL).Bool(false);
+        this->Attr("output_a").AttrType(OPTIONAL).Bool(false);
 
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true)
