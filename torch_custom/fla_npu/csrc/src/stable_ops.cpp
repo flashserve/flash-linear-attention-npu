@@ -32,6 +32,7 @@
 #include "stable_chunk_gdn_bwd_intra.cpp"
 #include "stable_chunk_kda_bwd.cpp"
 #include "stable_chunk_kda_bwd_intra.cpp"
+#include "stable_chunk_gdn2_bwd.cpp"
 #include "stable_chunk_kda_bwd_prepare.cpp"
 #include "stable_chunk_kda_bwd_finalize.cpp"
 #include "stable_chunk_kda_bwd_recompute.cpp"
@@ -102,6 +103,7 @@ static void register_schemas(StableLibrary& m) {
   m.def(kSchema_npu_fast_gelu_custom_backward);
   m.def(kSchema_kda_gate_cumsum);
   m.def(kSchema_chunk_kda_bwd_intra);
+  m.def(kSchema_chunk_gdn2_bwd);
   m.def(kSchema_chunk_kda_bwd_prepare);
   m.def(kSchema_chunk_kda_bwd_finalize);
   m.def(kSchema_chunk_kda_bwd_recompute);
@@ -150,6 +152,8 @@ static void register_implementations(StableLibrary& m) {
              run_npu_fast_gelu_custom_backward>);
   m.impl("npu_kda_gate_cumsum",
          &fla_npu_stable::stable::boxed_adapter<run_npu_kda_gate_cumsum>);
+  m.impl("npu_chunk_gdn2_bwd",
+         &fla_npu_stable::stable::boxed_adapter<run_npu_chunk_gdn2_bwd>);
   m.impl("npu_chunk_kda_bwd_intra",
          &fla_npu_stable::stable::boxed_adapter<run_npu_chunk_kda_bwd_intra>);
   m.impl("npu_chunk_kda_bwd_prepare",

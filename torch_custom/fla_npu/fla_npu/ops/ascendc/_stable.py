@@ -802,6 +802,214 @@ def npu_kda_gate_cumsum(g, chunk_size, *, A_log=None, dt_bias=None,
     )
 
 
+def _gdn2_lengths(batch, capacity, cu, mirror):
+    import torch
+
+    if cu is None:
+        if mirror is not None:
+            raise ValueError("cu_seqlens_cpu requires cu_seqlens")
+        return [capacity] * batch
+    if batch != 1:
+        raise ValueError("packed GDN2 requires B=1")
+    if isinstance(cu, torch.Tensor):
+        if cu.ndim != 1 or cu.dtype not in (torch.int32, torch.int64):
+            raise ValueError("cu_seqlens must be a 1D integer tensor")
+    elif not isinstance(cu, (list, tuple)):
+        raise TypeError("cu_seqlens must contain integer offsets")
+    if mirror is not None:
+        if (not isinstance(mirror, torch.Tensor) or mirror.device.type != "cpu"
+                or mirror.dtype != torch.int64 or tuple(mirror.shape) != (len(cu),)):
+            raise ValueError("cu_seqlens_cpu must be a matching CPU int64 vector")
+        offsets = mirror.tolist()
+        if (not isinstance(cu, torch.Tensor) or cu.device.type == "cpu") and offsets != list(cu):
+            raise ValueError("cu_seqlens_cpu and cu_seqlens disagree")
+    else:
+        offsets = cu.tolist() if isinstance(cu, torch.Tensor) else cu
+    if (len(offsets) < 2 or any(type(x) is not int for x in offsets) or offsets[0] != 0
+            or offsets[-1] > capacity or any(a > b for a, b in zip(offsets, offsets[1:]))):
+        raise ValueError("invalid packed sequence offsets")
+    return [b-a for a, b in zip(offsets, offsets[1:])]
+
+
+def npu_chunk_gdn2_bwd(q, k, v, g, b_gate, w_gate, d_o, Akk, Aqk, *, scale=None,
+                       chunk_size=64, initial_state=None, dht=None, state_v_first=False,
+                       cu_seqlens=None, cu_seqlens_cpu=None, use_gate_in_kernel=False,
+                       safe_gate=False, lower_bound=None, A_log=None, dt_bias=None,
+                       use_qk_l2norm_in_kernel=False, q_hat=None, k_hat=None,
+                       q_rstd=None, k_rstd=None, epsilon=1e-6,
+                       disable_recompute=False, w_wy=None, v_new=None, h=None):
+    """Return dq, dk, dv, db, dw, dg, dh0, dA_log and ddt_bias.
+
+    Inputs are token-major [B,T,H,C] (packed also accepts [T,H,C]). With L2
+    normalization enabled, use the four head-major saved normalization tensors
+    when provided, or recompute them from the original q/k with forward epsilon.
+    g is always the original log decay or raw preactivation.
+    Akk/Aqk, w_wy and v_new are head-major forward outputs. h is chunk-major.
+    Optional parameter and initial-state gradients follow input presence.
+    """
+    import torch
+    import torch.nn.functional as F
+    import math
+
+    packed = cu_seqlens is not None
+    if chunk_size != 64 or q.ndim not in ((3, 4) if packed else (4,)):
+        raise ValueError("expected chunk_size=64 and token-major GDN2 inputs")
+    batch, time, heads, key = (1, *q.shape) if q.ndim == 3 else q.shape
+    floats = (torch.float16, torch.bfloat16, torch.float32)
+    if (batch < 1 or heads < 1 or not 1 <= key <= 256 or v.ndim != q.ndim
+            or v.shape[-1] < 1 or q.dtype not in floats):
+        raise ValueError("invalid GDN2 token dimensions or dtype")
+    value = v.shape[-1]
+    lengths = _gdn2_lengths(batch, time, cu_seqlens, cu_seqlens_cpu)
+    valid = sum(lengths)
+    scale = key ** -.5 if scale is None else float(scale)
+    if not math.isfinite(scale):
+        raise ValueError("scale must be finite")
+    if use_gate_in_kernel:
+        if lower_bound is None and (safe_gate or A_log is None):
+            raise ValueError("safe raw gate requires lower_bound; unbounded raw gate requires A_log")
+        if lower_bound is not None and (not math.isfinite(lower_bound) or lower_bound >= 0
+                                       or (safe_gate and lower_bound < -5)):
+            raise ValueError("invalid raw gate lower_bound")
+    elif A_log is not None or dt_bias is not None:
+        raise ValueError("A_log and dt_bias require raw gate activation")
+    norm_cache = (q_hat, k_hat, q_rstd, k_rstd)
+    if any(x is not None for x in norm_cache) and (
+            not use_qk_l2norm_in_kernel or any(x is None for x in norm_cache)):
+        raise ValueError("provide all four forward L2 normalization tensors together")
+    if use_qk_l2norm_in_kernel and (not math.isfinite(epsilon) or epsilon <= 0):
+        raise ValueError("epsilon must be positive and finite")
+    if any((x is not None) != disable_recompute for x in (w_wy, v_new, h)):
+        raise ValueError("disable_recompute requires all three saved training caches")
+
+    def check(name, x, shapes, types):
+        if (not isinstance(x, torch.Tensor) or x.device != q.device
+                or tuple(x.shape) not in shapes or x.dtype not in types):
+            raise ValueError(f"invalid {name}; expected {shapes}, {types} on {q.device}")
+
+    def token(name, x, width, types, gate=False):
+        shapes = [(*q.shape[:-1], width)]
+        if gate and packed:
+            shapes.extend([(time, heads, width), (1, time, heads, width)])
+        check(name, x, shapes, types)
+        return x.reshape(batch*time, heads, width)[:valid].contiguous()
+
+    key_tokens = token("q", q, key, (q.dtype,))
+    k_tokens = token("k", k, key, (q.dtype,))
+    v_tokens = token("v", v, value, (q.dtype,))
+    do = torch.zeros_like(v_tokens) if d_o is None else token("d_o", d_o, value, (q.dtype,))
+    erase = token("b_gate", b_gate, key, floats, True).float()
+    write = token("w_gate", w_gate, value, floats, True).float()
+    decay = token("g", g, key, floats, True).float()
+    state_dims = (value, key) if state_v_first else (key, value)
+    def state(name, x):
+        if x is None:
+            return None
+        check(name, x, [(len(lengths), heads, *state_dims)], (torch.float32,))
+        return (x.transpose(-1,-2) if state_v_first else x).contiguous()
+
+    h0, terminal = state("initial_state", initial_state), state("dht", dht)
+    for name, x, width in (("A_log", A_log, heads), ("dt_bias", dt_bias, heads*key)):
+        if x is not None:
+            check(name, x, [(width,)], (torch.float32,))
+
+    def head_cache(name, x, width):
+        shapes = [(batch, heads, time, width)]
+        if packed:
+            shapes.append((heads, time, width))
+        check(name, x, shapes, floats)
+        return x.reshape(batch, heads, time, width).transpose(1, 2).reshape(batch*time, heads, width)[:valid]
+
+    def normalize(name, tokens, hat, rstd):
+        if not use_qk_l2norm_in_kernel:
+            return tokens, None
+        if hat is None:
+            values = tokens.float()
+            inverse = (values.square().sum(-1, keepdim=True) + epsilon).rsqrt()
+            return (values * inverse).to(q.dtype), inverse
+        shapes = [(batch, heads, time)]
+        if packed:
+            shapes.append((heads, time))
+        check(name + "_rstd", rstd, shapes, (torch.float32,))
+        inverse = head_cache(name + "_rstd", rstd.unsqueeze(-1), 1).contiguous()
+        return head_cache(name + "_hat", hat, key).to(q.dtype).contiguous(), inverse
+
+    key_tokens, qr = normalize("q", key_tokens, q_hat, q_rstd)
+    k_tokens, kr = normalize("k", k_tokens, k_hat, k_rstd)
+
+    def matrices(name, x):
+        tokens = head_cache(name, x, 64)
+        offset = 0
+        blocks = []
+        for n in lengths:
+            if n:
+                rows = tokens[offset:offset+n].transpose(0, 1)
+                padded = F.pad(rows, (0, 0, 0, (-n) % 64))
+                blocks.append(padded.reshape(-1, 64, 64).float().tril())
+            offset += n
+        return torch.cat(blocks) if blocks else None
+
+    akk, aqk = matrices("Akk", Akk), matrices("Aqk", Aqk)
+    sw = sr = sh = None
+    if disable_recompute:
+        sw = head_cache("w_wy", w_wy, key).float().contiguous()
+        sr = head_cache("v_new", v_new, value).float().contiguous()
+        chunks = [(n+63)//64 for n in lengths]
+        shapes = ([(1, sum(chunks), heads, *state_dims), (sum(chunks), heads, *state_dims)]
+                  if packed else [(batch, chunks[0], heads, *state_dims)])
+        check("h", h, shapes, floats)
+        if valid:
+            states = h.reshape(sum(chunks), heads, *state_dims)
+            if state_v_first:
+                states = states.transpose(-1, -2)
+            sh = torch.cat([part.transpose(0, 1).reshape(-1, key, value)
+                            for part in states.split(chunks) if part.shape[0]]).float().contiguous()
+    if not valid:
+        dh0 = (torch.zeros_like(initial_state) if dht is None else dht.clone()) if h0 is not None else None
+        return (*[torch.zeros_like(t) for t in (q, k, v, b_gate, w_gate, g)], dh0,
+                None if A_log is None else torch.zeros_like(A_log),
+                None if dt_bias is None else torch.zeros_like(dt_bias))
+
+    mode = (4 if safe_gate else 3) if lower_bound is not None else 2
+    lengths_host = _host_ints(lengths)
+    a = None if A_log is None else A_log.contiguous()
+    bias = None if dt_bias is None else dt_bias.contiguous()
+
+    def launch(q_part, k_part, v_part, write_part, do_part, h0_part, terminal_part, sr_part, sh_part):
+        return _op("npu_chunk_gdn2_bwd")(
+            q_part, k_part, v_part, erase, write_part, decay, do_part, akk, aqk,
+            h0_part, terminal_part, qr, kr, a, bias, sw, sr_part, sh_part, lengths_host,
+            scale, mode if use_gate_in_kernel else 0,
+            -5.0 if lower_bound is None else float(lower_bound), _current_stream_ptr())
+
+    if value <= 256:
+        gradients = launch(key_tokens, k_tokens, v_tokens, write, do, h0, terminal, sr, sh)
+    else:
+        # The state columns evolve independently. Accumulate shared gradients
+        # in FP32 before narrowing to the original token dtype.
+        parts = []
+        q32, k32 = key_tokens.float(), k_tokens.float()
+        for start in range(0, value, 256):
+            def columns(x):
+                return None if x is None else x[..., start:start+256].float().contiguous()
+            parts.append(launch(q32, k32, columns(v_tokens), columns(write), columns(do),
+                                columns(h0), columns(terminal), columns(sr), columns(sh)))
+        gradients = [None if block[0] is None else
+                     torch.cat(block, dim=-1) if index in (2, 4, 6) else
+                     torch.stack(block).sum(0)
+                     for index, block in enumerate(zip(*parts))]
+    def restore(grad, src):
+        if valid < batch*time:
+            grad = F.pad(grad, (0, 0, 0, 0, 0, batch*time-valid))
+        return grad.reshape_as(src).to(src.dtype)
+
+    main = tuple(restore(grad, x) for grad, x in zip(gradients[:6], (q, k, v, b_gate, w_gate, g)))
+    dh0 = gradients[6] if h0 is not None else None
+    if state_v_first and dh0 is not None:
+        dh0 = dh0.transpose(-1, -2).contiguous()
+    return (*main, dh0, gradients[7], gradients[8])
+
+
 def npu_chunk_kda_bwd_intra(q, k, gk, beta, dAqk, dAkk, dq, dk, db, dg, *,
                             cu_seqlens=None, chunk_indices=None, chunk_size=64,
                             safe_gate=True, layout="BSND"):
