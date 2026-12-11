@@ -660,7 +660,15 @@ static aclnnStatus MakeA2PrepareCompute(const ChunkGatedDeltaRuleFwdPrepareParam
     compute.qHatOptional = shadow(params.qHatOptional); compute.kHatOptional = shadow(params.kHatOptional);
     compute.qRstdOptional = shadow(params.qRstdOptional); compute.kRstdOptional = shadow(params.kRstdOptional);
     compute.betaEffOptional = shadow(params.betaEffOptional);
-    if (!(compute.q && compute.k && compute.v && compute.g && compute.beta && compute.gOut && compute.wOut && compute.uOut && compute.aOut && (!params.aLogOptional || compute.aLogOptional) && (!params.dtBiasOptional || compute.dtBiasOptional) && (!params.qHatOptional || (compute.qHatOptional && compute.kHatOptional && compute.qRstdOptional && compute.kRstdOptional)) && (!params.betaEffOptional || compute.betaEffOptional))) {
+    const bool hasRequiredTensors = compute.q && compute.k && compute.v && compute.g && compute.beta &&
+                                    compute.gOut && compute.wOut && compute.uOut && compute.aOut;
+    const bool hasNormOutputs = !params.qHatOptional ||
+                                (compute.qHatOptional && compute.kHatOptional &&
+                                 compute.qRstdOptional && compute.kRstdOptional);
+    const bool hasOptionalTensors = (!params.aLogOptional || compute.aLogOptional) &&
+                                    (!params.dtBiasOptional || compute.dtBiasOptional) &&
+                                    (!params.betaEffOptional || compute.betaEffOptional) && hasNormOutputs;
+    if (!hasRequiredTensors || !hasOptionalTensors) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
             OP_NAME, "Cast",
             "L0 interface execution failed");

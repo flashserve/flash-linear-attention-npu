@@ -141,3 +141,14 @@ numChunks = len(chunk_indices) / 2
 ```
 
 Python 未传 `chunk_indices` 时，按 `cu_seqlens` 以 sequence-major 自动生成。
+
+## ACLNN 返回状态
+
+| 状态 | 含义 |
+| --- | --- |
+| `ACLNN_SUCCESS` | 已得到 workspace 大小和执行器，或已成功提交执行。 |
+| `ACLNN_ERR_PARAM_NULLPTR` | 必选输入、输出描述符或执行器相关指针为空。 |
+| `ACLNN_ERR_PARAM_INVALID` | 输入的形状、dtype、属性或可选参数组合违反契约。 |
+| 其他状态 | 执行器创建、内部张量或调度失败。 |
+
+调用失败后通过 `aclGetRecentErrMsg()` 读取具体参数、实际值和约束。Python 入口会抛出异常。

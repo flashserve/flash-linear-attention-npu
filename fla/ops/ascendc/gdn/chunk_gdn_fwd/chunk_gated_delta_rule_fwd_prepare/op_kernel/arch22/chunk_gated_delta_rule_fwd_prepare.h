@@ -12,6 +12,7 @@
 
 namespace GdnUnifiedPrepare {
 
+
 // 只改变同 owner 的 Scores 发射时点；所有证明失败都沿原顺序。
 template <typename InputT, bool Prepared, int V, int BT>
 class ScoreLookahead {
@@ -163,8 +164,8 @@ __aicore__ inline void Run(const Args &args)
         SetHF32Mode(false);
         Cube<InputT, V, BT, QkvLayout> cube(owner, args, p);
         // 整个持久 work 循环仅 seed 一次。Norm模板专用0，1仍留给其它kernel。
-        CrossCoreSetFlag<0x2, PIPE_MTE2>(6);
-        CrossCoreSetFlag<0x2, PIPE_MTE2>(7);
+        CrossCoreSetFlag<0x2, PIPE_MTE2>(kSlotFreeBase);
+        CrossCoreSetFlag<0x2, PIPE_MTE2>(kSlotFreeBase + 1);
         uint64_t wave = 0;
         const uint64_t step = GetBlockNum();
         ScoreLookahead<InputT, Prepared, V, BT> lookahead(args, p, step, step < total - group);
@@ -177,7 +178,7 @@ __aicore__ inline void Run(const Args &args)
             primed = false;
             if (c.valid == 0) continue;
             if (!fromPending) {
-                if constexpr (QkNorm) CrossCoreWaitFlag<0x2, PIPE_MTE2>(0);
+                if constexpr (QkNorm) CrossCoreWaitFlag<0x2, PIPE_MTE2>(kQkNormReady);
                 cube.Scores(c); // 每 task 仍一次 raw Scores。
             }
             for (uint64_t begin = c.headBegin; begin < c.headEnd;) {
@@ -185,35 +186,35 @@ __aicore__ inline void Run(const Args &args)
                 // 必须先发布本组全部 raw-ready，AIV 才能完成两窗 KKT 并进入 Assemble16。
                 for (uint32_t i = 0; i < windows; ++i) {
                     const uint32_t slot = (wave + i) & 1;
-                    CrossCoreSetFlag<0x2, PIPE_FIX>(4 + slot);
+                    CrossCoreSetFlag<0x2, PIPE_FIX>(kCubeReadyBase + slot);
                 }
                 for (uint32_t i = 0; i < windows; ++i) {
                     const uint64_t head = begin + i * Window;
                     const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
                     const uint32_t slot = (wave + i) & 1;
-                    CrossCoreWaitFlag<0x2, PIPE_MTE2>(2 + slot);
+                    CrossCoreWaitFlag<0x2, PIPE_MTE2>(kVectorReadyBase + slot);
                     owner.template Fence<HardEvent::MTE2_S>();
                     cube.template Merge<16>(c, slot, active);
-                    CrossCoreSetFlag<0x2, PIPE_FIX>(4 + slot);
+                    CrossCoreSetFlag<0x2, PIPE_FIX>(kCubeReadyBase + slot);
                 }
                 for (uint32_t i = 0; i < windows; ++i) {
                     const uint64_t head = begin + i * Window;
                     const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
                     const uint32_t slot = (wave + i) & 1;
-                    CrossCoreWaitFlag<0x2, PIPE_MTE2>(2 + slot);
+                    CrossCoreWaitFlag<0x2, PIPE_MTE2>(kVectorReadyBase + slot);
                     owner.template Fence<HardEvent::MTE2_S>();
                     cube.template Merge<32>(c, slot, active);
-                    CrossCoreSetFlag<0x2, PIPE_FIX>(4 + slot);
+                    CrossCoreSetFlag<0x2, PIPE_FIX>(kCubeReadyBase + slot);
                 }
                 if constexpr (BT == 128) {
                     for (uint32_t i = 0; i < windows; ++i) {
                         const uint64_t head = begin + i * Window;
                         const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
                         const uint32_t slot = (wave + i) & 1;
-                        CrossCoreWaitFlag<0x2, PIPE_MTE2>(2 + slot);
+                        CrossCoreWaitFlag<0x2, PIPE_MTE2>(kVectorReadyBase + slot);
                         owner.template Fence<HardEvent::MTE2_S>();
                         cube.template Merge<64>(c, slot, active);
-                        CrossCoreSetFlag<0x2, PIPE_FIX>(4 + slot);
+                        CrossCoreSetFlag<0x2, PIPE_FIX>(kCubeReadyBase + slot);
                     }
                 }
                 // 当前 raw score 的两窗读者已关闭；不提前发布下一 work 的 4/5。
@@ -222,7 +223,7 @@ __aicore__ inline void Run(const Args &args)
                     const uint64_t nextWork = work + step;
                     Chunk nextChunk{};
                     if (lookahead.Next(nextWork, p.hkPerTask, nextChunk)) {
-                        if constexpr (QkNorm) CrossCoreWaitFlag<0x2, PIPE_MTE2>(0);
+                        if constexpr (QkNorm) CrossCoreWaitFlag<0x2, PIPE_MTE2>(kQkNormReady);
                         cube.Scores(nextChunk);
                         pendingChunk = nextChunk;
                         pendingWork = nextWork;
@@ -233,7 +234,7 @@ __aicore__ inline void Run(const Args &args)
                     const uint64_t head = begin + i * Window;
                     const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
                     const uint32_t slot = (wave + i) & 1;
-                    CrossCoreWaitFlag<0x2, PIPE_MTE2>(2 + slot);
+                    CrossCoreWaitFlag<0x2, PIPE_MTE2>(kVectorReadyBase + slot);
                     owner.template Fence<HardEvent::MTE2_S>();
                     cube.WU(c, head, active, slot);
                 }
@@ -251,7 +252,7 @@ __aicore__ inline void Run(const Args &args)
             if constexpr (QkNorm) {
                 vector.Norm(c);
                 // 两sub均发，覆盖本地MTE3帽子写；必须先于下一次6/7等待。
-                CrossCoreSetFlag<0x2, PIPE_MTE3>(0);
+                CrossCoreSetFlag<0x2, PIPE_MTE3>(kQkNormReady);
             }
             for (uint64_t begin = c.headBegin; begin < c.headEnd;) {
                 const uint32_t windows = static_cast<uint32_t>(Min(2, CeilDiv(c.headEnd - begin, Window)));
@@ -261,7 +262,7 @@ __aicore__ inline void Run(const Args &args)
                     const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
                     const uint32_t slot = (wave + i) & 1;
                     // 空 AIV 仍参加全部集合；wave 只对本组实际窗口递增。
-                    CrossCoreWaitFlag<0x2, PIPE_MTE2>(6 + slot);
+                    CrossCoreWaitFlag<0x2, PIPE_MTE2>(kSlotFreeBase + slot);
                     if (prefixPair) {
                         if (i == 0) vector.PrefixPair(c, begin,
                             static_cast<uint32_t>(Min(2 * Window, c.headEnd - begin)), slot);
@@ -277,7 +278,7 @@ __aicore__ inline void Run(const Args &args)
                             vector.Prefix(c, head, active, slot);
                         }
                     }
-                    CrossCoreWaitFlag<0x2, PIPE_MTE2>(4 + slot);
+                    CrossCoreWaitFlag<0x2, PIPE_MTE2>(kCubeReadyBase + slot);
                     owner.template Fence<HardEvent::MTE2_S>();
                     vector.KktAndLeaves(c, head, active, slot);
                     vector.Publish(slot);
@@ -286,7 +287,7 @@ __aicore__ inline void Run(const Args &args)
                     const uint64_t head = begin + i * Window;
                     const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
                     const uint32_t slot = (wave + i) & 1;
-                    CrossCoreWaitFlag<0x2, PIPE_MTE2>(4 + slot);
+                    CrossCoreWaitFlag<0x2, PIPE_MTE2>(kCubeReadyBase + slot);
                     owner.template Fence<HardEvent::MTE2_S>();
                     vector.template Assemble<16>(c, head, active, slot);
                     vector.Publish(slot);
@@ -296,7 +297,7 @@ __aicore__ inline void Run(const Args &args)
                         const uint64_t head = begin + i * Window;
                         const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
                         const uint32_t slot = (wave + i) & 1;
-                        CrossCoreWaitFlag<0x2, PIPE_MTE2>(4 + slot);
+                        CrossCoreWaitFlag<0x2, PIPE_MTE2>(kCubeReadyBase + slot);
                         owner.template Fence<HardEvent::MTE2_S>();
                         vector.template Assemble<32>(c, head, active, slot);
                         vector.Publish(slot);
@@ -310,7 +311,7 @@ __aicore__ inline void Run(const Args &args)
                     vector.Rhs(c, head, active, slot);
                     // 完整 RHS 已写独立 GM；先关闭 MTE3，再进入 Final 的 Scalar DCCI。
                     owner.template Fence<HardEvent::MTE3_S>();
-                    CrossCoreWaitFlag<0x2, PIPE_MTE2>(4 + slot);
+                    CrossCoreWaitFlag<0x2, PIPE_MTE2>(kCubeReadyBase + slot);
                     owner.template Fence<HardEvent::MTE2_S>();
                     vector.template Assemble<BT / 2>(c, head, active, slot);
                     vector.Publish(slot);
@@ -320,8 +321,8 @@ __aicore__ inline void Run(const Args &args)
             }
         }
         // 奇数 wave/未使用版本也消费最后的 free，seed 与每个发布均闭合。
-        CrossCoreWaitFlag<0x2, PIPE_MTE2>(6);
-        CrossCoreWaitFlag<0x2, PIPE_MTE2>(7);
+        CrossCoreWaitFlag<0x2, PIPE_MTE2>(kSlotFreeBase);
+        CrossCoreWaitFlag<0x2, PIPE_MTE2>(kSlotFreeBase + 1);
     }
 }
 } // namespace GdnUnifiedPrepare

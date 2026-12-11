@@ -8,7 +8,7 @@
 
 - 布局 BNSD：`q/k=[B,HK,T,K]`，`v=[B,HV,T,V]`，`g/beta=[B,HV,T]`。
 - `K=128`，`V∈{128,256}`，`chunk_size=64`。
-- `HV % HK == 0` 且 `HV/HK ∈ {1,2,3,4}`。任务按 HV 计数，K 头按 `hk = hv / (HV/HK)` 复用。
+- `HV % HK == 0` 且 `1 ≤ HV/HK ≤ 16`。任务按 HV 计数，K 头按 `hk = hv / (HV/HK)` 复用。
 - `q/k/v` 仅 `BFLOAT16`（tiling 拒 fp16，不进 JSON）。`g/beta` 以及 fused gate 的 `a_log`/`dt_bias` 为 `FLOAT` 或 `BFLOAT16`，且必须同列：g 与 beta 同 dtype；`use_gate=True` 时 a_log/dt_bias 也必须与 g 同 dtype。不测 fp16，也不测 g/beta 拆开。
 - `use_exp2`、`use_gate_in_kernel` 支持 True/False。`use_gate=True` 时 executor 生成 `a_log` / `dt_bias`（`[HV]`，dtype 与 g 一致），`g` 为 raw dt logits。
 - `use_qk_l2norm_in_kernel`、`use_beta_sigmoid_in_kernel`、`allow_neg_eigval` 支持 True/False；`allow_neg_eigval=True` 要求 sigmoid。
@@ -19,6 +19,8 @@
 - 精度 JSON 含 packed varlen；性能 JSON 只取定长 `T>=256` 且 `l2_sig1_neg1` 的前 6 条，不把变长和其它 flag 算进基线。
 
 非法组合由 host 直接拒绝，不进精度 JSON：`allow_neg_eigval=True` 且 sigmoid=False；`dt_bias` 无 `a_log`。
+
+使用 `python tests/atk/chunk_gated_delta_rule_fwd_prepare/scripts/check_aclnn_contract.py --device 0` 验证这两种非法组合及 `chunk_size=32`。脚本检查 ACLNN 首段返回 `161002`、结构化诊断和执行器状态，并在所选设备上执行合法的定长输入，与闭式标杆比较结果。
 
 ## 中型精度矩阵
 
@@ -155,11 +157,11 @@ id 0–2399 的 case_spec 不写 `g_dtype`（executor 默认 fp32）。混合用
 
 ## TilingKey
 
-host tiling 固定 `SetTilingKey(0)`。MSS 用同一 key 覆盖 V128/256、尾块、不满 pack、B>1、varlen、G=2/3/4、全部 24 组合法 flag，以及 g/beta/a_log bf16 混合。
+Host 通过共享模板声明选择 TilingKey。A2/A3 使用 key `22`（MIX 1:2），A5 使用 key `0`（MIX 1:2），A6 使用 key `0`（MIX 1:1）。下表记录 A5 的既有用例。MSS 在 A5 覆盖 V128/256、尾块、不满 pack、B>1、varlen、G=2/3/4、全部 24 组合法 flag，以及 g/beta/a_log bf16 混合。
 
 | TilingKey | 选择条件 | 普通用例 | 边界用例 | `_mss.json`（精度 case id） | 适用 SoC | 实际选择证据 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 0 | ascend950 MIX 1:2，K=128，V=128/256，BT=64 | 0（`r1_T4160_V128` `l2_sig1_neg1`） | 192 尾块、648 不满 pack、936 varlen、3 `nol2`、2400 g/beta bf16、2409 allgate bf16 | 0, 192, 648, 120, 576, 936, 960, 984, 1032, 1, 2, 3, 172, 627, 965, 6, 198, 942, 9, 12, 18, 2400, 2409, 2415, 978, 10, 11, 13–17, 19–23, 1200, 1392, 2136 | A5 | host tiling 固定 `SetTilingKey(0)` |
+| 0 | ascend950 MIX 1:2，K=128，V=128/256，BT=64 | 0（`r1_T4160_V128` `l2_sig1_neg1`） | 192 尾块、648 不满 pack、936 varlen、3 `nol2`、2400 g/beta bf16、2409 allgate bf16 | 0, 192, 648, 120, 576, 936, 960, 984, 1032, 1, 2, 3, 172, 627, 965, 6, 198, 942, 9, 12, 18, 2400, 2409, 2415, 978, 10, 11, 13–17, 19–23, 1200, 1392, 2136 | A5 | 通过共享模板选择 key `0` |
 
 ## SOC 支持
 

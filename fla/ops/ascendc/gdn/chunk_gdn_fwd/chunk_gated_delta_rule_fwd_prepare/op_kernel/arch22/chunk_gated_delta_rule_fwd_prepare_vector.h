@@ -986,7 +986,7 @@ public:
         // 不把 DDR DSB 的名字当作 MTE3 已完成的证据，也不在每条小搬运后排空。
         r_.template Fence<HardEvent::MTE3_S>();
         Invalidate(Gm<float>(core_ + p_.slotsOffset + slot * p_.slotBytes, p_.slotBytes / 4));
-        CrossCoreSetFlag<0x2, PIPE_MTE3>(2 + slot);
+        CrossCoreSetFlag<0x2, PIPE_MTE3>(kVectorReadyBase + slot);
     }
 
     template <int S>
