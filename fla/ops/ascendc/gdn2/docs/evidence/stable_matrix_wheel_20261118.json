@@ -1,0 +1,16 @@
+{
+  "success": true,
+  "wheel_sha256": "8e2433c1ef8256b9af6ad9f0d27c402060ebe2779e78b5a6c9bc8f0a64d921da",
+  "checks": {
+    "ops/ascendc/_stable.py": {
+      "installed_path": "/tmp/gdn2-dev-env-20261118/lib/python3.11/site-packages/fla_npu/ops/ascendc/_stable.py",
+      "sha256": "31534f75a8708c84d35c710db5862d71c91880c5fff48a475136dfdd296aad13",
+      "matches_wheel": true
+    },
+    "libfla_npu_stable.so": {
+      "installed_path": "/tmp/gdn2-dev-env-20261118/lib/python3.11/site-packages/fla_npu/libfla_npu_stable.so",
+      "sha256": "bbba04d6420772d709bac6a759282bd21289044a00ff902d2a78aa48a781b290",
+      "matches_wheel": true
+    }
+  }
+}

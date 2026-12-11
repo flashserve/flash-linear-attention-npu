@@ -1,0 +1,47 @@
+{
+  "scope": "FP32 score precision revision",
+  "ub_peak_bytes": 180224,
+  "ub_limit_bytes": 188416,
+  "gm_slot_bytes": 283648,
+  "gm_fields": {
+    "context": [
+      0,
+      33792
+    ],
+    "score_fp32": [
+      33792,
+      181248
+    ],
+    "raw_score": [
+      181248,
+      201728
+    ],
+    "rhs": [
+      201728,
+      267264
+    ],
+    "inverse_fp32": [
+      267264,
+      283648
+    ]
+  },
+  "l1_score_lanes": [
+    [
+      0,
+      147456
+    ],
+    [
+      147456,
+      294912
+    ]
+  ],
+  "l1_remaining_begin": 294912,
+  "l1_peak_bytes": 507904,
+  "l1_limit_bytes": 524288,
+  "c2_l0_bytes": {
+    "A": 16384,
+    "B": 32768,
+    "C": 8192
+  },
+  "l0_each_limit_bytes": 65536
+}

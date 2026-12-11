@@ -1,0 +1,11 @@
+// Copyright (c) 2026 Tianjin University, Ltd. SPDX-License-Identifier: BSD-3-Clause
+#pragma once
+#include <cstddef>
+namespace optiling {
+enum ChunkGdn2FwdPrepareOutputIndex : size_t {
+ PREPARE_OUTPUT_GK=0, PREPARE_OUTPUT_AQK, PREPARE_OUTPUT_AKK,
+ PREPARE_OUTPUT_W, PREPARE_OUTPUT_U, PREPARE_OUTPUT_QG, PREPARE_OUTPUT_KG,
+ PREPARE_OUTPUT_QG_SCALED, PREPARE_OUTPUT_Q_HAT, PREPARE_OUTPUT_K_HAT,
+ PREPARE_OUTPUT_Q_RSTD, PREPARE_OUTPUT_K_RSTD, PREPARE_OUTPUT_COUNT
+};
+}

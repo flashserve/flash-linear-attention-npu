@@ -1,0 +1,46 @@
+{
+  "success": true,
+  "scope": "Python pre-dispatch validation only; no NPU precision claim",
+  "cases": {
+    "unsupported_dimension": {
+      "rejected": true,
+      "exception_type": "RuntimeError",
+      "message": "npu_chunk_gdn2_fwd: expected K=V=64/128 and matching BF16/FP16 qkv"
+    },
+    "different_value_dimension": {
+      "rejected": true,
+      "exception_type": "RuntimeError",
+      "message": "npu_chunk_gdn2_fwd: expected K=V=64/128 and matching BF16/FP16 qkv"
+    },
+    "mixed_qk_dtype": {
+      "rejected": true,
+      "exception_type": "RuntimeError",
+      "message": "npu_chunk_gdn2_fwd: expected K=V=64/128 and matching BF16/FP16 qkv"
+    },
+    "unsupported_qkv_dtype": {
+      "rejected": true,
+      "exception_type": "RuntimeError",
+      "message": "npu_chunk_gdn2_fwd: expected K=V=64/128 and matching BF16/FP16 qkv"
+    },
+    "rank_does_not_match_layout": {
+      "rejected": true,
+      "exception_type": "ValueError",
+      "message": "npu_chunk_gdn2_fwd: qkv rank must match layout"
+    },
+    "unknown_layout": {
+      "rejected": true,
+      "exception_type": "RuntimeError",
+      "message": "npu_chunk_gdn2_fwd: layout must be one of ['BNSD', 'BSND', 'NTD', 'TND'], got 'BAD'"
+    },
+    "unsupported_chunk_size": {
+      "rejected": true,
+      "exception_type": "ValueError",
+      "message": "npu_chunk_gdn2_fwd: chunk_size must be 64"
+    },
+    "invalid_epsilon": {
+      "rejected": true,
+      "exception_type": "ValueError",
+      "message": "npu_chunk_gdn2_fwd: epsilon must be positive and finite"
+    }
+  }
+}

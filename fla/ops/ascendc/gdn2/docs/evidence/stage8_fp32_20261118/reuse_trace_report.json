@@ -1,0 +1,550 @@
+{
+  "success": true,
+  "block_dim": 24,
+  "total_work": 40,
+  "trace_records": 60,
+  "trace_base_bytes": 30392320,
+  "max_same_core_slot_uses": 2,
+  "records": [
+    {
+      "core": 0,
+      "aiv": 0,
+      "task": 0,
+      "chunk": 0,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 0,
+      "aiv": 1,
+      "task": 0,
+      "chunk": 0,
+      "slot": 1,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 1,
+      "aiv": 0,
+      "task": 1,
+      "chunk": 0,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 2,
+      "aiv": 0,
+      "task": 2,
+      "chunk": 1,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 2,
+      "aiv": 1,
+      "task": 2,
+      "chunk": 1,
+      "slot": 1,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 3,
+      "aiv": 0,
+      "task": 3,
+      "chunk": 1,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 4,
+      "aiv": 0,
+      "task": 4,
+      "chunk": 2,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 4,
+      "aiv": 1,
+      "task": 4,
+      "chunk": 2,
+      "slot": 1,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 5,
+      "aiv": 0,
+      "task": 5,
+      "chunk": 2,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 6,
+      "aiv": 0,
+      "task": 6,
+      "chunk": 3,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 6,
+      "aiv": 1,
+      "task": 6,
+      "chunk": 3,
+      "slot": 1,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 7,
+      "aiv": 0,
+      "task": 7,
+      "chunk": 3,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 8,
+      "aiv": 0,
+      "task": 8,
+      "chunk": 4,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 8,
+      "aiv": 1,
+      "task": 8,
+      "chunk": 4,
+      "slot": 1,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 9,
+      "aiv": 0,
+      "task": 9,
+      "chunk": 4,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 10,
+      "aiv": 0,
+      "task": 10,
+      "chunk": 5,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 10,
+      "aiv": 1,
+      "task": 10,
+      "chunk": 5,
+      "slot": 1,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 11,
+      "aiv": 0,
+      "task": 11,
+      "chunk": 5,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 12,
+      "aiv": 0,
+      "task": 12,
+      "chunk": 6,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 12,
+      "aiv": 1,
+      "task": 12,
+      "chunk": 6,
+      "slot": 1,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 13,
+      "aiv": 0,
+      "task": 13,
+      "chunk": 6,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 14,
+      "aiv": 0,
+      "task": 14,
+      "chunk": 7,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 14,
+      "aiv": 1,
+      "task": 14,
+      "chunk": 7,
+      "slot": 1,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 15,
+      "aiv": 0,
+      "task": 15,
+      "chunk": 7,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 16,
+      "aiv": 0,
+      "task": 16,
+      "chunk": 8,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 16,
+      "aiv": 1,
+      "task": 16,
+      "chunk": 8,
+      "slot": 1,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 17,
+      "aiv": 0,
+      "task": 17,
+      "chunk": 8,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 18,
+      "aiv": 0,
+      "task": 18,
+      "chunk": 9,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 18,
+      "aiv": 1,
+      "task": 18,
+      "chunk": 9,
+      "slot": 1,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 19,
+      "aiv": 0,
+      "task": 19,
+      "chunk": 9,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 20,
+      "aiv": 0,
+      "task": 20,
+      "chunk": 10,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 20,
+      "aiv": 1,
+      "task": 20,
+      "chunk": 10,
+      "slot": 1,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 21,
+      "aiv": 0,
+      "task": 21,
+      "chunk": 10,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 22,
+      "aiv": 0,
+      "task": 22,
+      "chunk": 11,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 22,
+      "aiv": 1,
+      "task": 22,
+      "chunk": 11,
+      "slot": 1,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 23,
+      "aiv": 0,
+      "task": 23,
+      "chunk": 11,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 15
+    },
+    {
+      "core": 0,
+      "aiv": 0,
+      "task": 24,
+      "chunk": 12,
+      "slot": 0,
+      "use_count": 2,
+      "stage_code": 15
+    },
+    {
+      "core": 0,
+      "aiv": 1,
+      "task": 24,
+      "chunk": 12,
+      "slot": 1,
+      "use_count": 2,
+      "stage_code": 15
+    },
+    {
+      "core": 1,
+      "aiv": 0,
+      "task": 25,
+      "chunk": 12,
+      "slot": 0,
+      "use_count": 2,
+      "stage_code": 15
+    },
+    {
+      "core": 2,
+      "aiv": 0,
+      "task": 26,
+      "chunk": 13,
+      "slot": 0,
+      "use_count": 2,
+      "stage_code": 15
+    },
+    {
+      "core": 2,
+      "aiv": 1,
+      "task": 26,
+      "chunk": 13,
+      "slot": 1,
+      "use_count": 2,
+      "stage_code": 15
+    },
+    {
+      "core": 3,
+      "aiv": 0,
+      "task": 27,
+      "chunk": 13,
+      "slot": 0,
+      "use_count": 2,
+      "stage_code": 15
+    },
+    {
+      "core": 4,
+      "aiv": 0,
+      "task": 28,
+      "chunk": 14,
+      "slot": 0,
+      "use_count": 2,
+      "stage_code": 15
+    },
+    {
+      "core": 4,
+      "aiv": 1,
+      "task": 28,
+      "chunk": 14,
+      "slot": 1,
+      "use_count": 2,
+      "stage_code": 15
+    },
+    {
+      "core": 5,
+      "aiv": 0,
+      "task": 29,
+      "chunk": 14,
+      "slot": 0,
+      "use_count": 2,
+      "stage_code": 15
+    },
+    {
+      "core": 6,
+      "aiv": 0,
+      "task": 30,
+      "chunk": 15,
+      "slot": 0,
+      "use_count": 2,
+      "stage_code": 15
+    },
+    {
+      "core": 6,
+      "aiv": 1,
+      "task": 30,
+      "chunk": 15,
+      "slot": 1,
+      "use_count": 2,
+      "stage_code": 15
+    },
+    {
+      "core": 7,
+      "aiv": 0,
+      "task": 31,
+      "chunk": 15,
+      "slot": 0,
+      "use_count": 2,
+      "stage_code": 15
+    },
+    {
+      "core": 8,
+      "aiv": 0,
+      "task": 32,
+      "chunk": 16,
+      "slot": 0,
+      "use_count": 2,
+      "stage_code": 15
+    },
+    {
+      "core": 8,
+      "aiv": 1,
+      "task": 32,
+      "chunk": 16,
+      "slot": 1,
+      "use_count": 2,
+      "stage_code": 15
+    },
+    {
+      "core": 9,
+      "aiv": 0,
+      "task": 33,
+      "chunk": 16,
+      "slot": 0,
+      "use_count": 2,
+      "stage_code": 15
+    },
+    {
+      "core": 10,
+      "aiv": 0,
+      "task": 34,
+      "chunk": 17,
+      "slot": 0,
+      "use_count": 2,
+      "stage_code": 15
+    },
+    {
+      "core": 10,
+      "aiv": 1,
+      "task": 34,
+      "chunk": 17,
+      "slot": 1,
+      "use_count": 2,
+      "stage_code": 15
+    },
+    {
+      "core": 11,
+      "aiv": 0,
+      "task": 35,
+      "chunk": 17,
+      "slot": 0,
+      "use_count": 2,
+      "stage_code": 15
+    },
+    {
+      "core": 12,
+      "aiv": 0,
+      "task": 36,
+      "chunk": 18,
+      "slot": 0,
+      "use_count": 2,
+      "stage_code": 15
+    },
+    {
+      "core": 12,
+      "aiv": 1,
+      "task": 36,
+      "chunk": 18,
+      "slot": 1,
+      "use_count": 2,
+      "stage_code": 15
+    },
+    {
+      "core": 13,
+      "aiv": 0,
+      "task": 37,
+      "chunk": 18,
+      "slot": 0,
+      "use_count": 2,
+      "stage_code": 15
+    },
+    {
+      "core": 14,
+      "aiv": 0,
+      "task": 38,
+      "chunk": 19,
+      "slot": 0,
+      "use_count": 2,
+      "stage_code": 15
+    },
+    {
+      "core": 14,
+      "aiv": 1,
+      "task": 38,
+      "chunk": 19,
+      "slot": 1,
+      "use_count": 2,
+      "stage_code": 15
+    },
+    {
+      "core": 15,
+      "aiv": 0,
+      "task": 39,
+      "chunk": 19,
+      "slot": 0,
+      "use_count": 2,
+      "stage_code": 15
+    }
+  ]
+}

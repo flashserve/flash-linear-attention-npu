@@ -1,0 +1,28 @@
+{
+  "success": true,
+  "block_dim": 1,
+  "total_work": 1,
+  "trace_records": 2,
+  "trace_base_bytes": 17197056,
+  "max_same_core_slot_uses": 1,
+  "records": [
+    {
+      "core": 0,
+      "aiv": 0,
+      "task": 0,
+      "chunk": 0,
+      "slot": 0,
+      "use_count": 1,
+      "stage_code": 7
+    },
+    {
+      "core": 0,
+      "aiv": 1,
+      "task": 0,
+      "chunk": 0,
+      "slot": 1,
+      "use_count": 1,
+      "stage_code": 7
+    }
+  ]
+}

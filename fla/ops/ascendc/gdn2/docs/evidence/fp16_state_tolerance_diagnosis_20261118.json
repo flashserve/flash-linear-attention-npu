@@ -1,0 +1,36 @@
+{
+  "final_state": {
+    "dut": {
+      "mixed_pass": false,
+      "failed_elements": 2,
+      "total_elements": 98304,
+      "max_abs_error": 0.00010060250276969912,
+      "max_error_over_tolerance": 1.0947243769080817
+    },
+    "fixed_fla": {
+      "mixed_pass": false,
+      "failed_elements": 1,
+      "total_elements": 98304,
+      "max_abs_error": 8.269423286030864e-05,
+      "max_error_over_tolerance": 1.221674598175389
+    },
+    "dut_fla_max_abs_error": 0.0001621544361114502
+  },
+  "h": {
+    "dut": {
+      "mixed_pass": false,
+      "failed_elements": 3,
+      "total_elements": 131072,
+      "max_abs_error": 0.00011169866622924574,
+      "max_error_over_tolerance": 1.1417886444711332
+    },
+    "fixed_fla": {
+      "mixed_pass": false,
+      "failed_elements": 2,
+      "total_elements": 131072,
+      "max_abs_error": 0.00010555059505207298,
+      "max_error_over_tolerance": 1.1913111589337573
+    },
+    "dut_fla_max_abs_error": 0.0001220703125
+  }
+}

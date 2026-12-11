@@ -1,0 +1,8 @@
+{
+  "success": true,
+  "scope": "CPU recomparison of saved NPU results with strict same-input tensor and active-attribute audits; no NPU rerun or tolerance changes",
+  "forward_cases": 30,
+  "forward_ct_l1_outputs": 330,
+  "prepare_cases": 4,
+  "prepare_ct_l1_outputs": 28
+}
