@@ -183,7 +183,44 @@ __aicore__ inline bool ScanSendRound(const GatherForward& p, uint32_t distance, 
     }
     Mark(credit, 0);
     const uint32_t peer = p.rankToPe[p.rank + distance];
-    PutBytes(p.Slot(slot), p.Slot(p.window.signals), p.heads * kSummary, peer);
+#if defined(__DAV_C310_VEC__)
+    // A continuation rank's first state is the E half of its farthest
+    // receive. Nearer receives and rounds that feed a send still need M.
+    const uint32_t peerRank = p.rank + distance;
+    const uint32_t sequenceStart = p.segments == 1 ? p.firstSource : p.rank;
+    const uint32_t peerPrefix = peerRank - sequenceStart;
+    const uint32_t peerSuffix = p.postNumRanks - distance;
+    const bool seedOnly = distance > peerPrefix / 2 && distance > peerSuffix / 2;
+    const auto* transport = aclshmemi_get_state();
+    constexpr uint32_t stateWidth = 128;
+    constexpr uint32_t rowBytes = stateWidth * sizeof(float);
+    static_assert(stateWidth * rowBytes == kState);
+    static_assert(2 * kState == kSummary);
+    const uint32_t rowCapacity = transport->mte_config.ub_size / rowBytes;
+    if (seedOnly && transport->topo_list[peer] == ACLSHMEM_TRANSPORT_MTE && rowCapacity != 0) {
+        const uint32_t tileRows = rowCapacity < stateWidth ? rowCapacity : stateWidth;
+        auto* scratch = reinterpret_cast<__ubuf__ float*>(transport->mte_config.aclshmem_ub);
+        const auto event = static_cast<TEventID>(transport->mte_config.sync_id);
+        for (uint32_t head = 0; head < p.heads; ++head) {
+            auto* destination = reinterpret_cast<__gm__ float*>(p.Slot(slot, head));
+            auto* source = reinterpret_cast<__gm__ float*>(p.Slot(p.window.signals, head));
+            for (uint32_t row = 0; row < stateWidth; row += tileRows) {
+                const uint32_t remaining = stateWidth - row;
+                const uint32_t rows = tileRows < remaining ? tileRows : remaining;
+                const non_contiguous_copy_param copy{rows, stateWidth, 2 * stateWidth, 2 * stateWidth};
+                const uint32_t offset = row * 2 * stateWidth;
+                aclshmemx_mte_put_nbi(destination + offset, source + offset, scratch,
+                                    transport->mte_config.ub_size, copy, peer, event);
+                SetFlag<HardEvent::MTE3_MTE2>(event);
+                WaitFlag<HardEvent::MTE3_MTE2>(event);
+            }
+        }
+        aclshmem_quiet();
+    } else
+#endif
+    {
+        PutBytes(p.Slot(slot), p.Slot(p.window.signals), p.heads * kSummary, peer);
+    }
     Publish(p.arena + p.window.ready + uint64_t{slot} * kLine,
             p.arena + p.window.staging, p.epoch, peer, 1);
     return true;
