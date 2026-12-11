@@ -1,9 +1,9 @@
 /** Copyright (c) 2026 Tianjin University, Ltd. Licensed under the BSD 3-Clause License. */
 #include "chunk_kda_fwd.h"
 
-namespace ascend_ops::NativeLaunch::detail {
+namespace ascend_ops::ChunkKdaFwdPrepare {
 template <int Gate, int Beta>
-void LaunchKdaFwdPrepareInstance(const LaunchArguments &);
+void LaunchChunkKdaFwdPrepare(const ChunkKdaFwdDirect::LaunchArguments &);
 }
 
 // The same source is compiled for registration and private dtype instances.
@@ -28,15 +28,16 @@ __global__ __mix__(1, 2) __schedmode__(1) __aicore__ void DIRECT_KERNEL_NAME(
     GM_ADDR tiling) {}
 #endif
 #undef GetUserWorkspace
+#undef GET_TILING_DATA_WITH_STRUCT
 
-namespace ascend_ops::NativeLaunch::detail {
+namespace ascend_ops::ChunkKdaFwdPrepare {
 template <>
-void LaunchKdaFwdPrepareInstance<DIRECT_GATE_CODE, DIRECT_BETA_CODE>(const LaunchArguments &a)
+void LaunchChunkKdaFwdPrepare<DIRECT_GATE_CODE, DIRECT_BETA_CODE>(const ChunkKdaFwdDirect::LaunchArguments &a)
 {
     using namespace KdaPrepare;
-    bool launched = Select<0, 1, 2>([&](auto GATE) {
-        return Select<0, 1>([&](auto SAFE) {
-            return Select<2, 3>([&](auto OUTPUT) {
+    bool launched = ChunkKdaFwdDirect::SelectTilingKey<0, 1, 2>([&](auto GATE) {
+        return ChunkKdaFwdDirect::SelectTilingKey<0, 1>([&](auto SAFE) {
+            return ChunkKdaFwdDirect::SelectTilingKey<2, 3>([&](auto OUTPUT) {
                 if (a.key != GET_TPL_TILING_KEY(DIRECT_GATE_CODE, DIRECT_BETA_CODE, 0, 0, decltype(GATE)::value, true, decltype(SAFE)::value, decltype(OUTPUT)::value)) return false;
                 DIRECT_KERNEL_NAME<DIRECT_GATE_CODE, DIRECT_BETA_CODE, 0, 0, decltype(GATE)::value, true, decltype(SAFE)::value, decltype(OUTPUT)::value><<<a.blocks, nullptr, a.stream>>>(
                     a.pointers[0], a.pointers[1], a.pointers[2], a.pointers[3],
@@ -73,13 +74,14 @@ __global__ __mix__(1, 2) __schedmode__(1) __aicore__ void DIRECT_KERNEL_NAME(
     GM_ADDR tiling) {}
 #endif
 #undef GetUserWorkspace
+#undef GET_TILING_DATA_WITH_STRUCT
 
-namespace ascend_ops::NativeLaunch::detail {
+namespace ascend_ops::ChunkKdaFwdPrepare {
 template <>
-void LaunchKdaFwdPrepareInstance<DIRECT_GATE_CODE, DIRECT_BETA_CODE>(const LaunchArguments &a)
+void LaunchChunkKdaFwdPrepare<DIRECT_GATE_CODE, DIRECT_BETA_CODE>(const ChunkKdaFwdDirect::LaunchArguments &a)
 {
     using namespace KdaPrepare::RuntimeKey;
-    bool launched = Select<0, 1, 2>([&](auto GATE) {
+    bool launched = ChunkKdaFwdDirect::SelectTilingKey<0, 1, 2>([&](auto GATE) {
         if (a.key != GET_TPL_TILING_KEY(0, decltype(GATE)::value)) return false;
         DIRECT_KERNEL_NAME<0, decltype(GATE)::value><<<a.blocks, nullptr, a.stream>>>(
             a.pointers[0], a.pointers[1], a.pointers[2], a.pointers[3],
@@ -96,25 +98,22 @@ void LaunchKdaFwdPrepareInstance<DIRECT_GATE_CODE, DIRECT_BETA_CODE>(const Launc
 }
 #endif
 #else
-namespace ascend_ops::NativeLaunch {
-void LaunchKdaFwdPrepare(const LaunchArguments &a)
+namespace ascend_ops::ChunkKdaFwdPrepare {
+void LaunchChunkKdaFwdPrepare(const ChunkKdaFwdDirect::LaunchArguments &a)
 {
-    DispatchType(a.inputTypes[3], [&](auto G) {
-        DispatchType(a.inputTypes[4], [&](auto B) {
-            detail::LaunchKdaFwdPrepareInstance<decltype(G)::value, decltype(B)::value>(a);
+    ChunkKdaFwdDirect::DispatchDtype(a.inputTypes[3], [&](auto G) {
+        ChunkKdaFwdDirect::DispatchDtype(a.inputTypes[4], [&](auto B) {
+            LaunchChunkKdaFwdPrepare<decltype(G)::value, decltype(B)::value>(a);
         });
     });
 }
 
-}
-
-namespace ascend_ops::NativeLaunch {
-void KdaFwdPrepare(const OptionalTensors &inputs, at::TensorList outputs, const std::string & layout, double scale, int64_t chunk_size, double epsilon, bool use_qk_l2norm_in_kernel, bool use_gate_in_kernel, bool use_beta_sigmoid_in_kernel, bool allow_neg_eigval, bool safe_gate, double lower_bound, bool use_exp2, int64_t output_mode)
+void RunChunkKdaFwdPrepareKernel(const ChunkKdaFwdDirect::OptionalTensors &inputs, at::TensorList outputs, const std::string & layout, double scale, int64_t chunk_size, double epsilon, bool use_qk_l2norm_in_kernel, bool use_gate_in_kernel, bool use_beta_sigmoid_in_kernel, bool allow_neg_eigval, bool safe_gate, double lower_bound, bool use_exp2, int64_t output_mode)
 {
-    ValidateKdaForward(inputs, layout, chunk_size);
-    Run("ChunkKdaFwdPrepare", inputs, outputs,
+    ChunkKdaFwdDirect::ValidateKdaForward(inputs, layout, chunk_size);
+    ChunkKdaFwdDirect::RunKdaKernel("ChunkKdaFwdPrepare", inputs, outputs,
         {{"layout", layout.c_str()}, {"scale", static_cast<float>(scale)}, {"chunk_size", chunk_size}, {"epsilon", static_cast<float>(epsilon)}, {"use_qk_l2norm_in_kernel", use_qk_l2norm_in_kernel}, {"use_gate_in_kernel", use_gate_in_kernel}, {"use_beta_sigmoid_in_kernel", use_beta_sigmoid_in_kernel}, {"allow_neg_eigval", allow_neg_eigval}, {"safe_gate", safe_gate}, {"lower_bound", static_cast<float>(lower_bound)}, {"use_exp2", use_exp2}, {"output_mode", output_mode}},
-        LaunchKdaFwdPrepare);
+        LaunchChunkKdaFwdPrepare);
 }
 
 }

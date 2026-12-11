@@ -126,7 +126,31 @@ ATK 再对两次调用的完整输出做跨次比较。普通精度、性能和�
 `safe_gate=True,use_gate_in_kernel=False` 的组合路径被原 ACLNN Prepare tiler 拒绝，
 不列为正常可达 key。其它 optional 与独立流行为由 Python 完整输出测试覆盖。
 
-## 实测记录
+## 最新结构整理回归
+
+按当前仓上的 `recurrent_gated_delta_rule`、`chunk_bwd_dv_local` 和原 KDA 示例核对
+宏、函数、代码结构、文件结构与 namespace：移除 `NativeLaunch`/`detail`，使用按算子
+命名的 namespace、`*_npu`/`Launch*`/`Run*Kernel`/`CalcTilingParams`；构建文件按
+KDA 命名，临时入口宏在 include 后清理。保留宏的用途与 PRIVATE 范围见详设。
+四个 `.cpp` 与整理前逐 token 对照，除命名、namespace、注册位置和宏清理外代码一致；
+原默认 OFF 示例正文保持逐字一致，生产 kernel 与 `ascend_ops` Python 目录零 diff。
+
+两端在独立目录核对 19 个源文件摘要，使用 `--clean-first` 重新编译，检查导出符号归属，
+再完整运行全部 749 项测试，逐槽对照原 ACLNN，`rtol=0, atol=0`。
+
+| 最新回归 | A2 | A5 |
+| --- | --- | --- |
+| 干净构建 | 16 个 C++ 对象，成功 | 16 个 C++ 对象，成功 |
+| 全量 Python | 717 通过 / 32 个基线限制跳过 | 717 通过 / 32 个基线限制跳过 |
+| 设备指令段与整理前比较 | 8/8，相同 | 8/8，相同 |
+| 16 项模型调用链耗时，最大变慢 | -0.690% | +3.598% |
+| 模型额外峰值分配，最大值 | 25,296,896 B | 25,702,912 B |
+
+本次整理未重复运行 ATK、设备 profiler 或 MSS 专项。以下完整验收保留于整理前提交
+`6ef1031d`；复用设备专项的依据是本次 8 个 kernel 的指令段逐一相同，整段设备封装摘要
+会因入口符号改名而变化。最新 Host 入口、资源与流管理由上述完整功能和模型回归重新验证。
+
+## 整理前完整验收（6ef1031d）
 
 2026-12-10～11，CANN 9.2.1、ATK 26.11.11；A2 使用 Torch 2.7.1+cpu / torch_npu 2.7.1.post5，
 A5 使用 Torch / torch_npu 2.12.0。ACLNN 基线为独立安装的干净 `1a288dc4` wheel；
@@ -150,7 +174,7 @@ A5 使用 Torch / torch_npu 2.12.0。ACLNN 基线为独立安装的干净 `1a288
 | 模型额外峰值分配最大值 | 25,296,896 字节 | 25,702,912 字节 |
 | memcheck，原 kernel 指令相同的上一轮记录，直调与 ACLNN 各 32 项 | 两端各 80 次目标 kernel 完成，0 ERROR，有 WARNING | 两端各 98 次目标 kernel 完成，0 ERROR，有 WARNING |
 
-本轮在新构建上一次性执行全部 749 项，包含原有 378 项、泛化矩阵 360 项及 C++ 入口参数转换 11 项。
+该轮在新构建上一次性执行全部 749 项，包含原有 378 项、泛化矩阵 360 项及 C++ 入口参数转换 11 项。
 两平台各 717 项通过、32 项基线拒绝。
 32 项均为 HK=32、HV=224/512，原 ACLNN 在 GetWorkspaceSize 返回 161002，
 明确要求 HK/HV≤128；这些项保留为支持范围之外的边界对照，不计为直调精度通过。
@@ -200,12 +224,12 @@ A5 首次分进程采样有 1/16 项超过阈值：T=65536、g=BF16、beta=FP32�
 | A5 | 65536 | FP32/FP32 | 否 | 11805.2/11767.5 | -0.319% | 11.841/11.692 | -1.259% | 17,315,328 |
 | A5 | 65536 | FP32/FP32 | 是 | 12911.6/13059.5 | +1.145% | 13.428/13.208 | -1.642% | 25,702,912 |
 
-本轮两平台各 8 个设备二进制的 `.text` 指令段与上一轮逐一完全一致。
+该轮两平台各 8 个设备二进制的 `.text` 指令段与上一轮逐一完全一致。
 源文件改名使整段封装摘要发生变化，复用诊断的依据仅为逐 kernel 指令段相同。
 Host context、缓存和启动资源管理函数体保持不变；公开入口的布局、元数据和组合调度从 Python 移入 C++，
-本轮已完整重跑 Python、ATK、独立流、元数据更新和模型任务，并复现默认 OFF 的相同基线构建问题。
+该轮已完整重跑 Python、ATK、独立流、元数据更新和模型任务，并复现默认 OFF 的相同基线构建问题。
 两端各核对 19 个源文件摘要；默认 OFF 检查后逐字节确认 ON 扩展恢复。以下 32 项设备内存专项
-沿用上一轮的真实记录，未将其表述为本轮重新运行或新 Host 入口的专项检查。
+沿用上一轮的真实记录，未将其表述为该轮重新运行或新 Host 入口的专项检查。
 
 内存检查使用 fast GM memcheck，并逐用例、逐 kernel 核对真实日志；两端均无 ERROR 或
 undetected 记录。以下仅统计目标四个算子的诊断，顺序为“直调 / ACLNN”，不含框架内建任务。
@@ -231,7 +255,7 @@ A2 两次长任务分别在用例 9、20 停滞，保留中断日志；对应独
 原始 MSS、ATK 报告、性能 CSV、源文件和二进制摘要已归档，汇总见
 [PR 验证记录](https://github.com/flashserve/flash-linear-attention-npu/pull/1588)。
 
-本次 diff 静态检视为 0 error / 0 warning；Python 语法、JSON 解析和 `git diff --check` 通过。
+该次 diff 静态检视为 0 error / 0 warning；Python 语法、JSON 解析和 `git diff --check` 通过。
 A3 已通过 KDA 正向及 Prepare/H/Finalize 依赖的 OPP 编译与 ACLNN 头文件一致性检查，
 生成 `fla_npu_linux-aarch64.run`；命令为
 `bash build.sh --pkg --soc=ascend910_93 --ops=chunk_kda_fwd --vendor_name=fla_npu -j4`。

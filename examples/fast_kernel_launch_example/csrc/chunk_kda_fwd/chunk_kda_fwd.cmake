@@ -1,26 +1,26 @@
 # Copyright (c) 2026 Tianjin University, Ltd.
-set(NATIVE_ROOT ${CMAKE_CURRENT_LIST_DIR}/..)
+set(KDA_CSRC_DIR ${CMAKE_CURRENT_LIST_DIR}/..)
 set(KDA_FWD_DIR ${CMAKE_CURRENT_LIST_DIR})
-set(REPO_ROOT ${NATIVE_ROOT}/../../..)
+set(REPO_ROOT ${KDA_CSRC_DIR}/../../..)
 
 # SDK ContextBuilder and the original tilers require ABI 0; Torch uses ABI 1.
 # Compile the SDK branch of the same KDA source with its required ABI.
-add_library(kda_fwd_native_tiling OBJECT ${KDA_FWD_DIR}/chunk_kda_fwd_direct.cpp
+add_library(chunk_kda_fwd_tiling_obj OBJECT ${KDA_FWD_DIR}/chunk_kda_fwd_direct.cpp
     ${REPO_ROOT}/fla/ops/ascendc/kda/chunk_kda_fwd/op_host/chunk_kda_fwd_tiling.cpp
     ${REPO_ROOT}/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_host/chunk_kda_fwd_prepare_tiling.cpp
     ${REPO_ROOT}/fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_host/chunk_kda_fwd_finalize_tiling.cpp
     ${REPO_ROOT}/fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_host/chunk_fwd_h_tiling.cpp)
-target_compile_options(kda_fwd_native_tiling PRIVATE ${COMPILE_OPTIONS}
+target_compile_options(chunk_kda_fwd_tiling_obj PRIVATE ${COMPILE_OPTIONS}
     -UTORCH_MODE -Wno-c++11-narrowing -U_GLIBCXX_USE_CXX11_ABI -D_GLIBCXX_USE_CXX11_ABI=0)
-target_compile_definitions(kda_fwd_native_tiling PRIVATE DIRECT_HOST_TILING)
-target_include_directories(kda_fwd_native_tiling PRIVATE ${KDA_FWD_DIR} ${INCLUDE_DIRECTORIES})
-set(NATIVE_OBJECTS $<TARGET_OBJECTS:kda_fwd_native_tiling>)
+target_compile_definitions(chunk_kda_fwd_tiling_obj PRIVATE DIRECT_HOST_TILING)
+target_include_directories(chunk_kda_fwd_tiling_obj PRIVATE ${KDA_FWD_DIR} ${INCLUDE_DIRECTORIES})
+set(KDA_OBJECTS $<TARGET_OBJECTS:chunk_kda_fwd_tiling_obj>)
 
 function(add_kda_launch_target target stage)
     if(stage STREQUAL "chunk_kda_fwd")
         set(source ${KDA_FWD_DIR}/chunk_kda_fwd_direct.cpp)
     else()
-        set(source ${NATIVE_ROOT}/${stage}/${stage}.cpp)
+        set(source ${KDA_CSRC_DIR}/${stage}/${stage}.cpp)
     endif()
     add_library(${target} OBJECT ${source})
     if(stage STREQUAL "chunk_kda_fwd" AND ARGC EQUAL 2)
@@ -32,7 +32,7 @@ function(add_kda_launch_target target stage)
         if(stage STREQUAL "chunk_fwd_h" OR stage STREQUAL "chunk_kda_fwd_finalize")
             target_compile_definitions(${target} PRIVATE DIRECT_KERNEL_ENTRY)
         endif()
-        target_compile_options(${target} PRIVATE ${NATIVE_ARCH} -xasc --cce-auto-sync=off)
+        target_compile_options(${target} PRIVATE ${KDA_COMPILE_ARCH} -xasc --cce-auto-sync=off)
         target_include_directories(${target} BEFORE PRIVATE ${ASCEND_DIR}/${SYSTEM_PREFIX}/tikcpp/tikcfw)
         if(NPU_ARCH STREQUAL "ascend950")
             if(stage STREQUAL "chunk_kda_fwd" OR stage STREQUAL "chunk_kda_fwd_finalize")
@@ -40,11 +40,11 @@ function(add_kda_launch_target target stage)
             endif()
         endif()
     endif()
-    set(NATIVE_OBJECTS ${NATIVE_OBJECTS} $<TARGET_OBJECTS:${target}> PARENT_SCOPE)
+    set(KDA_OBJECTS ${KDA_OBJECTS} $<TARGET_OBJECTS:${target}> PARENT_SCOPE)
 endfunction()
 
 foreach(stage chunk_kda_fwd chunk_kda_fwd_prepare)
-    add_kda_launch_target(${stage}_native ${stage})
+    add_kda_launch_target(${stage}_obj ${stage})
     # Recompile the same source for the production DTYPE_* macros. These
     # instances are private; registration and dtype dispatch occur only once.
     foreach(gate 10 30)
@@ -73,11 +73,11 @@ foreach(stage chunk_kda_fwd chunk_kda_fwd_prepare)
             target_compile_definitions(${target} PRIVATE DIRECT_KERNEL_INSTANCE
                 DIRECT_GATE_CODE=${gate} DIRECT_BETA_CODE=${beta}
                 DIRECT_GATE_TYPE=${gate_type} DIRECT_BETA_TYPE=${beta_type}
-                DIRECT_KERNEL_NAME=native_${stage}_g${gate}_b${beta})
+                DIRECT_KERNEL_NAME=${stage}_kernel_g${gate}_b${beta})
         endforeach()
     endforeach()
 endforeach()
 foreach(stage chunk_fwd_h chunk_kda_fwd_finalize)
-    add_kda_launch_target(${stage}_native ${stage} DEVICE)
+    add_kda_launch_target(${stage}_obj ${stage} DEVICE)
 endforeach()
-set(OBJECTS_LIST ${OBJECTS_LIST} ${NATIVE_OBJECTS} CACHE INTERNAL "List of objects" FORCE)
+set(OBJECTS_LIST ${OBJECTS_LIST} ${KDA_OBJECTS} CACHE INTERNAL "List of objects" FORCE)

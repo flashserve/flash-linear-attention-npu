@@ -2,8 +2,8 @@
 
 option(KDA_FWD_USE_HOST_TILING "Build KDA forward with the production Host tilers" OFF)
 if(KDA_FWD_USE_HOST_TILING)
-    set(NATIVE_ARCH --npu-arch=dav-2201)
-    include(${CMAKE_CURRENT_LIST_DIR}/../native_launch.cmake)
+    set(KDA_COMPILE_ARCH --npu-arch=dav-2201)
+    include(${CMAKE_CURRENT_LIST_DIR}/../chunk_kda_fwd.cmake)
 else()
     add_sources("--npu-arch=dav-2201 --cce-auto-sync=off")
 endif()

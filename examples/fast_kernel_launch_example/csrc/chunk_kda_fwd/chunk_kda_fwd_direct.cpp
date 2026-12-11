@@ -15,15 +15,15 @@ ge::graphStatus Tiling4ChunkKdaFwdFinalize(gert::TilingContext *);
 ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *);
 }
 
-namespace ascend_ops::NativeLaunch {
-int64_t CurrentArch()
+namespace ascend_ops::ChunkKdaFwdDirect {
+int64_t GetCurrentNpuArch()
 {
     auto *platform = platform_ascendc::PlatformAscendCManager::GetInstance();
     if (!platform) throw std::runtime_error("Ascend platform is unavailable");
     return static_cast<int64_t>(platform->GetCurNpuArch());
 }
 namespace {
-ge::DataType DataType(const TensorMetadata &tensor)
+ge::DataType ToGeDataType(const TensorMetadata &tensor)
 {
     switch (tensor.dtype) {
         case TensorType::Bf16: return ge::DT_BF16;
@@ -33,7 +33,7 @@ ge::DataType DataType(const TensorMetadata &tensor)
         default: throw std::runtime_error("unsupported direct-launch dtype");
     }
 }
-gert::StorageShape Shape(const TensorMetadata &tensor)
+gert::StorageShape ToStorageShape(const TensorMetadata &tensor)
 {
     gert::StorageShape result;
     for (int64_t dim : tensor.shape) {
@@ -45,7 +45,7 @@ gert::StorageShape Shape(const TensorMetadata &tensor)
 } // namespace
 
 // Isolate SDK graph headers from the GE headers bundled with torch_npu.
-RawPlan TileHost(const char *name,
+TilingResult CalcTilingParams(const char *name,
                  const Metadata &inputs, const Metadata &outputs,
                  const std::vector<Attribute> &attributes, size_t capacity)
 {
@@ -68,14 +68,14 @@ RawPlan TileHost(const char *name,
     for (const auto &tensor : inputs) {
         if (!tensor.defined) continue;
         if (tensor.cpu) {
-            builder.AddInputTd(physical++, DataType(tensor), ge::FORMAT_ND,
-                ge::FORMAT_ND, Shape(tensor), tensor.data);
+            builder.AddInputTd(physical++, ToGeDataType(tensor), ge::FORMAT_ND,
+                ge::FORMAT_ND, ToStorageShape(tensor), tensor.data);
         } else {
-            builder.AddInputTd(physical++, DataType(tensor), ge::FORMAT_ND, ge::FORMAT_ND, Shape(tensor));
+            builder.AddInputTd(physical++, ToGeDataType(tensor), ge::FORMAT_ND, ge::FORMAT_ND, ToStorageShape(tensor));
         }
     }
     for (size_t i = 0; i < outputs.size(); ++i) {
-        builder.AddOutputTd(i, DataType(outputs[i]), ge::FORMAT_ND, ge::FORMAT_ND, Shape(outputs[i]));
+        builder.AddOutputTd(i, ToGeDataType(outputs[i]), ge::FORMAT_ND, ge::FORMAT_ND, ToStorageShape(outputs[i]));
     }
     for (const auto &attribute : attributes) {
         const auto &attrName = attribute.first;
@@ -102,7 +102,7 @@ RawPlan TileHost(const char *name,
     if (!holder) throw std::runtime_error(std::string(name) + ": cannot construct Host tiling context");
     // CANN 9.2 ContextBuilder does not populate every output dtype field.
     for (size_t i = 0; i < outputs.size(); ++i) {
-        holder->MutableComputeNodeInfo()->MutableOutputTdInfo(i)->SetDataType(DataType(outputs[i]));
+        holder->MutableComputeNodeInfo()->MutableOutputTdInfo(i)->SetDataType(ToGeDataType(outputs[i]));
     }
     auto *context = holder->GetContext<gert::TilingContext>();
     if (function(context) != ge::GRAPH_SUCCESS) {
@@ -113,12 +113,12 @@ RawPlan TileHost(const char *name,
     return {{begin, begin + raw->GetDataSize()}, context->GetBlockDim(), context->GetTilingKey(),
             context->GetWorkspaceSizes(1)[0]};
 }
-} // namespace ascend_ops::NativeLaunch
+} // namespace ascend_ops::ChunkKdaFwdDirect
 #else
 
-namespace ascend_ops::NativeLaunch::detail {
+namespace ascend_ops::ChunkKdaFwdDirect {
 template <int Gate>
-void LaunchKdaFwdInstance(const LaunchArguments &);
+void LaunchChunkKdaFwd(const LaunchArguments &);
 }
 
 // The same source is compiled for registration and private dtype instances.
@@ -152,10 +152,11 @@ extern "C" __global__ __mix__(1, 2) __schedmode__(1) __aicore__ void DIRECT_KERN
     GM_ADDR qg_scaled, GM_ADDR u_seed, GM_ADDR workspace, GM_ADDR tiling) {}
 #endif
 #undef GetUserWorkspace
+#undef GET_TILING_DATA_WITH_STRUCT
 
-namespace ascend_ops::NativeLaunch::detail {
+namespace ascend_ops::ChunkKdaFwdDirect {
 template <>
-void LaunchKdaFwdInstance<DIRECT_GATE_CODE>(const LaunchArguments &a)
+void LaunchChunkKdaFwd<DIRECT_GATE_CODE>(const LaunchArguments &a)
 {
     if (a.key == 2) {
         DIRECT_KERNEL_NAME<<<a.blocks, nullptr, a.stream>>>(
@@ -181,7 +182,7 @@ void LaunchKdaFwdInstance<DIRECT_GATE_CODE>(const LaunchArguments &a)
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "torch_npu/csrc/framework/OpCommand.h"
 
-namespace ascend_ops::NativeLaunch {
+namespace ascend_ops::ChunkKdaFwdDirect {
 using Tensors = std::vector<at::Tensor>;
 
 void ValidateKdaForward(const OptionalTensors &inputs, const std::string &layout, int64_t chunkSize)
@@ -215,7 +216,7 @@ void ValidateKdaForward(const OptionalTensors &inputs, const std::string &layout
     }
 }
 
-Metadata Describe(const Tensors &tensors)
+Metadata GetTensorMetadata(const Tensors &tensors)
 {
     Metadata result;
     for (const auto &tensor : tensors) {
@@ -237,34 +238,34 @@ Metadata Describe(const Tensors &tensors)
     return result;
 }
 
-uint8_t *Pointer(const at::Tensor &tensor)
+uint8_t *GetTensorPointer(const at::Tensor &tensor)
 {
     return tensor.defined() && tensor.numel() ? static_cast<uint8_t *>(tensor.data_ptr()) : nullptr;
 }
 
-struct PreparedPlan {
-    RawPlan raw;
+struct CachedTiling {
+    TilingResult raw;
     at::Tensor hostTiling, deviceTiling;
     Tensors hostMetadata, deviceMetadata;
 };
 
-struct PlanCache {
+struct TilingCache {
     std::mutex mutex;
-    std::unordered_map<std::string, std::shared_ptr<PreparedPlan>> plans;
+    std::unordered_map<std::string, std::shared_ptr<CachedTiling>> plans;
 };
-PlanCache &GetPlanCache()
+TilingCache &GetTilingCache()
 {
-    static PlanCache cache;
+    static TilingCache cache;
     return cache;
 }
-void ClearPlanCache()
+void ClearTilingCache()
 {
-    auto &cache = GetPlanCache();
+    auto &cache = GetTilingCache();
     std::lock_guard<std::mutex> lock(cache.mutex);
     cache.plans.clear();
 }
 
-std::shared_ptr<PreparedPlan> CachedPlan(const char *name, const at::Tensor &like, void *stream,
+std::shared_ptr<CachedTiling> GetCachedTiling(const char *name, const at::Tensor &like, void *stream,
                    const Tensors &inputTensors, const Metadata &inputs, const Metadata &outputs,
                    const std::vector<Attribute> &attributes)
 {
@@ -315,13 +316,13 @@ std::shared_ptr<PreparedPlan> CachedPlan(const char *name, const at::Tensor &lik
             }
         }, attribute.second);
     }
-    auto &cache = GetPlanCache();
+    auto &cache = GetTilingCache();
     std::lock_guard<std::mutex> lock(cache.mutex);
     auto &plans = cache.plans;
     auto found = plans.find(key);
     if (found != plans.end()) return found->second;
-    auto plan = std::make_shared<PreparedPlan>();
-    plan->raw = TileHost(name, inputs, outputs, attributes, 65536);
+    auto plan = std::make_shared<CachedTiling>();
+    plan->raw = CalcTilingParams(name, inputs, outputs, attributes, 65536);
     plan->hostTiling = at::empty({static_cast<int64_t>((plan->raw.data.size() + 31) / 32 * 32)},
         at::TensorOptions().dtype(at::kByte).device(at::kCPU).pinned_memory(true));
     std::memcpy(plan->hostTiling.data_ptr(), plan->raw.data.data(), plan->raw.data.size());
@@ -339,7 +340,7 @@ std::shared_ptr<PreparedPlan> CachedPlan(const char *name, const at::Tensor &lik
     return plan;
 }
 
-void Run(const char *name, const OptionalTensors &inputList, at::TensorList outputList,
+void RunKdaKernel(const char *name, const OptionalTensors &inputList, at::TensorList outputList,
          const std::vector<Attribute> &attributes, LaunchFunction launch)
 {
     Tensors inputs, outputs(outputList.begin(), outputList.end());
@@ -360,7 +361,7 @@ void Run(const char *name, const OptionalTensors &inputList, at::TensorList outp
                     "direct-launch outputs must be contiguous on the input NPU device");
     }
     auto stream = c10_npu::getCurrentNPUStream().stream(false);
-    auto prepared = CachedPlan(name, like, stream, inputs, Describe(inputs), Describe(outputs), attributes);
+    auto prepared = GetCachedTiling(name, like, stream, inputs, GetTensorMetadata(inputs), GetTensorMetadata(outputs), attributes);
     const auto &plan = prepared->raw;
     for (size_t i = 0; i < inputs.size(); ++i) {
         if (prepared->deviceMetadata[i].defined()) inputs[i] = prepared->deviceMetadata[i];
@@ -371,15 +372,15 @@ void Run(const char *name, const OptionalTensors &inputList, at::TensorList outp
     size_t position = 0;
     TORCH_CHECK(inputs.size() + outputs.size() + 2 <= 32, "too many launch arguments");
     for (const auto &input : inputs) {
-        args.pointers[position] = Pointer(input);
+        args.pointers[position] = GetTensorPointer(input);
         args.inputTypes[position] = !input.defined() ? LaunchType::Unknown :
             input.scalar_type() == at::kBFloat16 ? LaunchType::Bf16 :
             input.scalar_type() == at::kFloat ? LaunchType::Fp32 : LaunchType::Unknown;
         ++position;
     }
-    for (const auto &output : outputs) args.pointers[position++] = Pointer(output);
-    args.pointers[position++] = Pointer(workspace);
-    args.pointers[position] = Pointer(tiling);
+    for (const auto &output : outputs) args.pointers[position++] = GetTensorPointer(output);
+    args.pointers[position++] = GetTensorPointer(workspace);
+    args.pointers[position] = GetTensorPointer(tiling);
     // Capture every owner explicitly: RunOpApi may execute on the torch_npu
     // dispatch queue after this binding has returned to Python.
     auto call = [args, launch, inputs, outputs, workspace, prepared]() -> int {
@@ -389,42 +390,34 @@ void Run(const char *name, const OptionalTensors &inputList, at::TensorList outp
     at_npu::native::OpCommand::RunOpApi(name, call);
 }
 
-}
-
-namespace ascend_ops::NativeLaunch {
-void LaunchKdaFwd(const LaunchArguments &a)
+void LaunchChunkKdaFwd(const LaunchArguments &a)
 {
-    DispatchType(a.inputTypes[4], [&](auto B) {
-        detail::LaunchKdaFwdInstance<decltype(B)::value>(a);
+    DispatchDtype(a.inputTypes[4], [&](auto B) {
+        LaunchChunkKdaFwd<decltype(B)::value>(a);
     });
 }
 
-}
-
-namespace ascend_ops::NativeLaunch {
-void KdaFwd(const OptionalTensors &inputs, at::TensorList outputs, const std::string & layout, double scale, int64_t chunk_size, bool safe_gate, double lower_bound, bool use_gate_in_kernel, bool state_v_first, int64_t stage)
+void RunChunkKdaFwdKernel(const OptionalTensors &inputs, at::TensorList outputs, const std::string & layout, double scale, int64_t chunk_size, bool safe_gate, double lower_bound, bool use_gate_in_kernel, bool state_v_first, int64_t stage)
 {
     ValidateKdaForward(inputs, layout, chunk_size);
-    Run("ChunkKdaFwd", inputs, outputs,
+    RunKdaKernel("ChunkKdaFwd", inputs, outputs,
         {{"layout", layout.c_str()}, {"scale", scale}, {"chunk_size", chunk_size}, {"safe_gate", safe_gate}, {"lower_bound", static_cast<float>(lower_bound)}, {"use_gate_in_kernel", use_gate_in_kernel}, {"state_v_first", state_v_first}, {"stage", stage}},
-        LaunchKdaFwd);
+        LaunchChunkKdaFwd);
 }
 
-}
-namespace ascend_ops::NativeLaunch {
 namespace {
 using OptionalTensor = c10::optional<at::Tensor>;
 using ForwardResult = std::tuple<at::Tensor, OptionalTensor, OptionalTensor, at::Tensor, at::Tensor,
     OptionalTensor, OptionalTensor, OptionalTensor, OptionalTensor, OptionalTensor, OptionalTensor, OptionalTensor>;
 
-OptionalTensors InputList(std::initializer_list<at::Tensor> values)
+OptionalTensors MakeInputList(std::initializer_list<at::Tensor> values)
 {
     OptionalTensors result;
     for (const auto &value : values) result.push_back(value.defined() ? OptionalTensor(value) : c10::nullopt);
     return result;
 }
 
-at::Tensor HostMetadata(const c10::optional<c10::IValue> &metadata)
+at::Tensor GetHostMetadata(const c10::optional<c10::IValue> &metadata)
 {
     if (!metadata || metadata->isNone()) return {};
     const auto &value = *metadata;
@@ -443,7 +436,7 @@ at::Tensor HostMetadata(const c10::optional<c10::IValue> &metadata)
     return at::tensor(values, at::TensorOptions().dtype(at::kLong));
 }
 
-at::Tensor HeadMajor(const at::Tensor &value, bool packed, bool sequenceMajor)
+at::Tensor ToHeadMajor(const at::Tensor &value, bool packed, bool sequenceMajor)
 {
     if (packed) return (sequenceMajor ? value.transpose(0, 1) : value).unsqueeze(0).contiguous();
     return (sequenceMajor ? value.transpose(1, 2) : value).contiguous();
@@ -462,7 +455,7 @@ void RegisterCacheCleanup()
     }
     static PyMethodDef method = {"_clear_kda_cache", [](PyObject *, PyObject *) -> PyObject * {
         try {
-            ClearPlanCache();
+            ClearTilingCache();
         } catch (const std::exception &error) {
             PyErr_SetString(PyExc_RuntimeError, error.what());
             return nullptr;
@@ -483,7 +476,7 @@ void RegisterCacheCleanup()
 }
 } // namespace
 
-ForwardResult ChunkKdaFwd(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
+ForwardResult chunk_kda_fwd_npu(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
     const at::Tensor &g, const at::Tensor &beta, double scale, int64_t chunk,
     const std::string &layout, const OptionalTensor &initialState, bool finalRequested,
     const c10::optional<c10::IValue> &cuSeqlens, const c10::optional<c10::IValue> &chunkIndices, bool safe,
@@ -492,7 +485,7 @@ ForwardResult ChunkKdaFwd(const at::Tensor &q, const at::Tensor &k, const at::Te
 {
     TORCH_CHECK_VALUE(layout == "BSND" || layout == "BNSD" || layout == "TND" || layout == "NTD",
                 "chunk_kda_fwd: unsupported layout ", layout);
-    ValidateKdaForward(InputList({q, k, v, g, beta}), layout, chunk);
+    ValidateKdaForward(MakeInputList({q, k, v, g, beta}), layout, chunk);
     RegisterCacheCleanup();
     c10::OptionalDeviceGuard guard(q.device());
     const bool packed = q.dim() == 3;
@@ -503,7 +496,7 @@ ForwardResult ChunkKdaFwd(const at::Tensor &q, const at::Tensor &k, const at::Te
     const auto hk = q.size(headAxis), hv = v.size(headAxis), kd = q.size(-1), vd = v.size(-1);
     const auto initial = initialState.value_or(at::Tensor{});
     const auto alog = aLog.value_or(at::Tensor{}), bias = dtBias.value_or(at::Tensor{});
-    auto cu = HostMetadata(cuSeqlens), ci = HostMetadata(chunkIndices);
+    auto cu = GetHostMetadata(cuSeqlens), ci = GetHostMetadata(chunkIndices);
     std::vector<int64_t> counts, indices;
     bool strictlyIncreasing = true;
     int64_t nc = (t + chunk - 1) / chunk;
@@ -538,9 +531,9 @@ ForwardResult ChunkKdaFwd(const at::Tensor &q, const at::Tensor &k, const at::Te
     auto kg = empty({b, hv, t, kd}), vn = empty({b, hv, t, vd});
     auto h = empty({b, nc, hv, kd, vd});
     if (!composed) {
-        const auto bh = HeadMajor(beta, packed, sequenceMajor);
+        const auto bh = ToHeadMajor(beta, packed, sequenceMajor);
         const auto stateIn = stateVFirst && initial.defined() ? initial.transpose(-1, -2).contiguous() : initial;
-        const bool split = CurrentArch() == 3510 && nc > 1 && (cu.defined() || t % chunk);
+        const bool split = GetCurrentNpuArch() == 3510 && nc > 1 && (cu.defined() || t % chunk);
         auto stateOut = empty(finalRequested || split ? std::vector<int64_t>{sequences, hv, kd, vd} :
             std::vector<int64_t>{1}, at::kFloat);
         auto qgs = empty(split ? std::vector<int64_t>{b, hv, t, vd} : std::vector<int64_t>{1});
@@ -550,13 +543,13 @@ ForwardResult ChunkKdaFwd(const at::Tensor &q, const at::Tensor &k, const at::Te
             if (gate) gk = empty({1}, at::kFloat);
             if (!statesRequested) h = empty({1});
         }
-        const auto inputs = InputList({packed ? HeadMajor(q, true, sequenceMajor) : q,
-            packed ? HeadMajor(k, true, sequenceMajor) : k, packed ? HeadMajor(v, true, sequenceMajor) : v,
-            packed ? HeadMajor(g, true, sequenceMajor) : g, bh, alog, bias, stateIn, cu, ci});
+        const auto inputs = MakeInputList({packed ? ToHeadMajor(q, true, sequenceMajor) : q,
+            packed ? ToHeadMajor(k, true, sequenceMajor) : k, packed ? ToHeadMajor(v, true, sequenceMajor) : v,
+            packed ? ToHeadMajor(g, true, sequenceMajor) : g, bh, alog, bias, stateIn, cu, ci});
         const Tensors outputs{packed ? out.unsqueeze(0) : out, stateOut, gk, aqk, akk,
             w, u, qg, kg, vn, h, qgs, seed};
         for (int64_t stage = split ? 0 : -1; stage < (split ? 4 : 0); ++stage) {
-            KdaFwd(inputs, outputs, !packed && sequenceMajor ? "BSND" : "BNSD",
+            RunChunkKdaFwdKernel(inputs, outputs, !packed && sequenceMajor ? "BSND" : "BNSD",
                 scale, chunk, safe, lower, gate, false, stage);
         }
         if (final.defined()) final.copy_(stateVFirst ? stateOut.transpose(-1, -2) : stateOut);
@@ -575,12 +568,12 @@ ForwardResult ChunkKdaFwd(const at::Tensor &q, const at::Tensor &k, const at::Te
         auto be = empty(save ? betaShape : std::vector<int64_t>{1}, at::kFloat);
         const Tensors outputs{squeeze(gk), squeeze(aqk), squeeze(akk), squeeze(w), squeeze(u),
             save ? squeeze(qg) : empty({1}), squeeze(kg), squeeze(qgs), qhat, khat, qr, kr, be};
-        KdaFwdPrepare(InputList({q, k, v, g, beta, alog, bias, cu, ci}), outputs,
+        ChunkKdaFwdPrepare::RunChunkKdaFwdPrepareKernel(MakeInputList({q, k, v, g, beta, alog, bias, cu, ci}), outputs,
             layout, scale, chunk, 1e-6, false, gate, false, false, safe, lower, true, mode);
-        FwdH(InputList({kg, w, u, {}, gk, initial, cu, ci}),
+        ChunkFwdH::RunChunkFwdHKernel(MakeInputList({kg, w, u, {}, gk, initial, cu, ci}),
             Tensors{h, vn, final.defined() ? final : empty({1}, at::kFloat)}, finalRequested,
             chunk, true, true, stateVFirst, b, t, hv, hv, kd, vd, counts, "BNSD");
-        KdaFwdFinalize(InputList({squeeze(qgs), squeeze(aqk), vn, h, cu, ci}),
+        ChunkKdaFwdFinalize::RunChunkKdaFwdFinalizeKernel(MakeInputList({squeeze(qgs), squeeze(aqk), vn, h, cu, ci}),
             Tensors{out}, packed ? "TND" : "BSND", stateVFirst);
     }
     auto result = [&](const at::Tensor &value, bool present = true) -> OptionalTensor {
@@ -590,8 +583,6 @@ ForwardResult ChunkKdaFwd(const at::Tensor &q, const at::Tensor &k, const at::Te
         packed ? aqk.squeeze(0) : aqk, packed ? akk.squeeze(0) : akk, result(w, save), result(u, save),
         result(qg, save), result(kg, save), result(vn, save), result(h, save || statesRequested), initialState};
 }
-} // namespace ascend_ops::NativeLaunch
-
 TORCH_LIBRARY_FRAGMENT(EXTENSION_MODULE_NAME, m)
 {
     m.def("chunk_kda_fwd(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, float scale, "
@@ -604,8 +595,10 @@ TORCH_LIBRARY_FRAGMENT(EXTENSION_MODULE_NAME, m)
 }
 TORCH_LIBRARY_IMPL(EXTENSION_MODULE_NAME, PrivateUse1, m)
 {
-    m.impl("chunk_kda_fwd", ascend_ops::NativeLaunch::ChunkKdaFwd);
+    m.impl("chunk_kda_fwd", chunk_kda_fwd_npu);
 }
+
+} // namespace ascend_ops::ChunkKdaFwdDirect
 
 #endif
 #endif
