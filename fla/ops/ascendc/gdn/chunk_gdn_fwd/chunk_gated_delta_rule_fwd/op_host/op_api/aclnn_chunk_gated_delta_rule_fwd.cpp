@@ -144,9 +144,8 @@ static bool UseA2PreparePath(const ChunkGatedDeltaRuleFwdParams &params)
     const int64_t hv = params.v->GetViewShape().GetDim(headDim);
     const DataType dtype = params.q->GetDataType();
     const bool fp16Prepare = dtype == DataType::DT_FLOAT16 &&
-        (params.useQkL2norm || params.betaEffOutOptional != nullptr) &&
-        !params.stateVFirst && params.aLogOptional == nullptr && params.dtBiasOptional == nullptr &&
-        params.hOutOptional == nullptr;
+        (params.useQkL2norm || params.betaEffOutOptional != nullptr || params.aLogOptional != nullptr) &&
+        !params.stateVFirst && params.hOutOptional == nullptr;
     return (dtype == DataType::DT_BF16 || fp16Prepare) &&
            params.k->GetDataType() == dtype && params.v->GetDataType() == dtype &&
            params.q->GetViewShape().GetDim(3) == HEAD_DIM_128 &&
@@ -611,6 +610,16 @@ static aclnnStatus CheckSupportedL2Contract(const ChunkGatedDeltaRuleFwdParams &
     }
     const bool isAscend960DT = IsAscend960DT();
     const bool usePrepare = UsePreparePath(params);
+    if (params.dtBiasOptional != nullptr && params.aLogOptional == nullptr) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "aLog", "dtBias requires aLog for gate-in-kernel");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (params.aLogOptional != nullptr && !usePrepare) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "aLog", "raw gate requires the C64 Prepare/H/O path");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
     if (isAscend960DT && !usePrepare) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "q,k,v,chunkSize", "unsupported combination",
@@ -1154,18 +1163,13 @@ static aclnnStatus CheckParams(const ChunkGatedDeltaRuleFwdParams &params)
         if (!UseA2PreparePath(params)) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
                 OP_NAME, "prepare_path",
-                "DAV_2201 Prepare/H/O requires BF16 or FP16 L2Norm, K=V=128, C64 and nonempty sequences");
+                "DAV_2201 Prepare/H/O requires BF16 or FP16 with a fused feature, K=V=128, C64 and nonempty sequences");
             return ACLNN_ERR_PARAM_INVALID;
         }
         if (params.useExp2) {
             OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
                 OP_NAME, "useExp2", "true",
                 "DAV_2201 ChunkFwdO does not support useExp2");
-            return ACLNN_ERR_PARAM_INVALID;
-        }
-        if (params.dtBiasOptional != nullptr && params.aLogOptional == nullptr) {
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-                OP_NAME, "aLog", "dtBias requires aLog for gate-in-kernel");
             return ACLNN_ERR_PARAM_INVALID;
         }
         if (params.allowNegEigval && params.betaEffOutOptional == nullptr) {

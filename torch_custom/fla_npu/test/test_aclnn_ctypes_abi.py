@@ -65,11 +65,22 @@ class StableAbiContractTest(unittest.TestCase):
             STABLE.npu_chunk_gated_delta_rule_fwd(q, q, q, q, q, **options)
             self.assertEqual(self.launch.call_args.args[15], expected)
 
-    def test_gdn_reserved_gate_arguments_rejected_before_launch(self):
+    def test_gdn_inconsistent_gate_arguments_rejected_before_launch(self):
         for options in ({"a_log": object()}, {"dt_bias": object()}, {"use_gate_in_kernel": True}):
             with self.subTest(options=options), self.assertRaises(RuntimeError):
                 STABLE.npu_chunk_gated_delta_rule_fwd(*(object() for _ in range(5)), **options)
         self.launch.assert_not_called()
+
+    def test_gdn_raw_gate_parameters_follow_the_stable_positional_arguments(self):
+        q = FakeTensor((1, 2, 65, 128))
+        decay = object()
+        for bias in (None, object()):
+            with self.subTest(bias=bias):
+                self.launch.reset_mock()
+                STABLE.npu_chunk_gated_delta_rule_fwd(
+                    q, q, q, q, q, use_gate_in_kernel=True, a_log=decay, dt_bias=bias)
+                self.launch.assert_called_once()
+                self.assertEqual(self.launch.call_args.args[-3:], (123, decay, bias))
 
     def test_recurrent_tensor_order_and_one_state_version_bump(self):
         values = [FakeTensor((1,)) for _ in range(11)]

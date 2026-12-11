@@ -48,9 +48,7 @@ constexpr const char* kGdnBwdLayoutNames[] = {"BSND", "BNSD", "TND", "NTD"};
 // npu_chunk_gated_delta_rule_bwd
 // ---------------------------------------------------------------------------
 
-// The composite backward: one aclnn call for the whole graph.  `d_a_log` and
-// `d_dt_bias` are reserved slots the operator does not fill yet, so they stay
-// null and the public tuple returns None for them.
+// Raw gate adds a saved logits tensor and uses the optional parameter-gradient slots.
 constexpr const char* kSchema_chunk_gated_delta_rule_bwd =
     "npu_chunk_gated_delta_rule_bwd(Tensor q, Tensor k, Tensor v, Tensor g, "
     "Tensor beta, Tensor A, Tensor d_o, Tensor? initial_state, Tensor? dht, "
@@ -58,7 +56,7 @@ constexpr const char* kSchema_chunk_gated_delta_rule_bwd =
     "Tensor? dt_bias, Tensor? cu_seqlens, Tensor? chunk_indices, int layout, "
     "float scale, int chunk_size, bool use_exp2, bool use_gate_in_kernel, "
     "bool use_qk_l2norm_in_kernel, bool use_beta_sigmoid_in_kernel, "
-    "bool state_v_first, int stream) "
+    "bool state_v_first, int stream, Tensor? g_raw=None) "
     "-> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor?, Tensor?, Tensor?)";
 
 std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor, std::optional<Tensor>,
@@ -72,7 +70,7 @@ run_npu_chunk_gated_delta_rule_bwd(
     std::optional<Tensor> chunk_indices, int64_t layout, double scale,
     int64_t chunk_size, bool use_exp2, bool use_gate_in_kernel,
     bool use_qk_l2norm_in_kernel, bool use_beta_sigmoid_in_kernel,
-    bool state_v_first, int64_t stream) {
+    bool state_v_first, int64_t stream, std::optional<Tensor> g_raw) {
   namespace layout_math = fla_npu_stable::stable::layout_math;
   const TensorMeta q_meta = meta_of(q);
   const TensorMeta v_meta = meta_of(v);
@@ -88,7 +86,7 @@ run_npu_chunk_gated_delta_rule_bwd(
       allocate_sizes({batch, tokens, heads}, meta_of(beta).scalar_type,
                      meta_of(beta));
   Tensor out_d_g = allocate_sizes({batch, tokens, heads},
-                                  meta_of(g).scalar_type, meta_of(g));
+      g_raw.has_value() ? meta_of(*g_raw).scalar_type : meta_of(g).scalar_type, meta_of(g));
   std::optional<Tensor> out_dh0;
   if (initial_state.has_value()) {
     out_dh0 = allocate_sizes(meta_of(*initial_state).sizes,
@@ -96,30 +94,63 @@ run_npu_chunk_gated_delta_rule_bwd(
                              meta_of(*initial_state));
   }
 
-  // Logical storage shape (this reference's `logical_tensor`).
-  FLA_STABLE_EXEC(
-      "aclnnChunkGatedDeltaRuleBwd", q_meta, stream, logical_tensor(q_meta),
-      logical_tensor(meta_of(k)), logical_tensor(v_meta),
-      logical_tensor(meta_of(g)), logical_tensor(meta_of(beta)),
-      logical_tensor(meta_of(A)), logical_tensor(meta_of(d_o)),
-      logical_optional_tensor(initial_state), logical_optional_tensor(dht),
-      logical_optional_tensor(q_rstd), logical_optional_tensor(k_rstd),
-      logical_optional_tensor(beta_raw), logical_optional_tensor(a_log),
-      logical_optional_tensor(dt_bias), int_array(cu_seqlens),
-      int_array(chunk_indices), cstr(kGdnBwdLayoutNames, layout),
-      scalar(scale), scalar(chunk_size), scalar(use_exp2),
-      scalar(use_gate_in_kernel), scalar(use_qk_l2norm_in_kernel),
-      scalar(use_beta_sigmoid_in_kernel), scalar(state_v_first),
-      logical_out_tensor(meta_of(out_dq)), logical_out_tensor(meta_of(out_dk)),
-      logical_out_tensor(meta_of(out_dv)),
-      logical_out_tensor(meta_of(out_d_beta)),
-      logical_out_tensor(meta_of(out_d_g)),
-      logical_out_tensor(out_dh0.has_value() ? meta_of(*out_dh0)
-                                             : TensorMeta()),
-      /*d_a_log=*/logical_out_tensor(TensorMeta()),
-      /*d_dt_bias=*/logical_out_tensor(TensorMeta()));
+  std::optional<Tensor> out_d_a_log, out_d_dt_bias;
+  if (use_gate_in_kernel && a_log.has_value()) {
+    out_d_a_log = allocate_like(meta_of(*a_log));
+  }
+  if (use_gate_in_kernel && dt_bias.has_value()) {
+    out_d_dt_bias = allocate_like(meta_of(*dt_bias));
+  }
+
+  // Keep the base ACLNN symbol and argument list for pre-activated gate.
+  if (use_gate_in_kernel) {
+    FLA_STABLE_EXEC(
+        "aclnnChunkGatedDeltaRuleBwdRawGate", q_meta, stream, logical_tensor(q_meta),
+        logical_tensor(meta_of(k)), logical_tensor(v_meta),
+        logical_tensor(meta_of(g)), logical_tensor(meta_of(beta)),
+        logical_tensor(meta_of(A)), logical_tensor(meta_of(d_o)),
+        logical_optional_tensor(initial_state), logical_optional_tensor(dht),
+        logical_optional_tensor(q_rstd), logical_optional_tensor(k_rstd),
+        logical_optional_tensor(beta_raw), logical_optional_tensor(a_log),
+        logical_optional_tensor(dt_bias), int_array(cu_seqlens),
+        int_array(chunk_indices), cstr(kGdnBwdLayoutNames, layout),
+        scalar(scale), scalar(chunk_size), scalar(use_exp2),
+        scalar(use_gate_in_kernel), scalar(use_qk_l2norm_in_kernel),
+        scalar(use_beta_sigmoid_in_kernel), scalar(state_v_first),
+        logical_out_tensor(meta_of(out_dq)), logical_out_tensor(meta_of(out_dk)),
+        logical_out_tensor(meta_of(out_dv)),
+        logical_out_tensor(meta_of(out_d_beta)),
+        logical_out_tensor(meta_of(out_d_g)),
+        logical_out_tensor(out_dh0.has_value() ? meta_of(*out_dh0)
+                                               : TensorMeta()),
+        logical_out_tensor(out_d_a_log.has_value() ? meta_of(*out_d_a_log) : TensorMeta()),
+        logical_out_tensor(out_d_dt_bias.has_value() ? meta_of(*out_d_dt_bias) : TensorMeta()),
+        logical_optional_tensor(g_raw));
+  } else {
+    FLA_STABLE_EXEC(
+        "aclnnChunkGatedDeltaRuleBwd", q_meta, stream, logical_tensor(q_meta),
+        logical_tensor(meta_of(k)), logical_tensor(v_meta),
+        logical_tensor(meta_of(g)), logical_tensor(meta_of(beta)),
+        logical_tensor(meta_of(A)), logical_tensor(meta_of(d_o)),
+        logical_optional_tensor(initial_state), logical_optional_tensor(dht),
+        logical_optional_tensor(q_rstd), logical_optional_tensor(k_rstd),
+        logical_optional_tensor(beta_raw), logical_optional_tensor(a_log),
+        logical_optional_tensor(dt_bias), int_array(cu_seqlens),
+        int_array(chunk_indices), cstr(kGdnBwdLayoutNames, layout),
+        scalar(scale), scalar(chunk_size), scalar(use_exp2),
+        scalar(use_gate_in_kernel), scalar(use_qk_l2norm_in_kernel),
+        scalar(use_beta_sigmoid_in_kernel), scalar(state_v_first),
+        logical_out_tensor(meta_of(out_dq)), logical_out_tensor(meta_of(out_dk)),
+        logical_out_tensor(meta_of(out_dv)),
+        logical_out_tensor(meta_of(out_d_beta)),
+        logical_out_tensor(meta_of(out_d_g)),
+        logical_out_tensor(out_dh0.has_value() ? meta_of(*out_dh0)
+                                               : TensorMeta()),
+        logical_out_tensor(out_d_a_log.has_value() ? meta_of(*out_d_a_log) : TensorMeta()),
+        logical_out_tensor(out_d_dt_bias.has_value() ? meta_of(*out_d_dt_bias) : TensorMeta()));
+  }
   return std::make_tuple(out_dq, out_dk, out_dv, out_d_beta, out_d_g, out_dh0,
-                         std::nullopt, std::nullopt);
+                         out_d_a_log, out_d_dt_bias);
 }
 
 }  // namespace

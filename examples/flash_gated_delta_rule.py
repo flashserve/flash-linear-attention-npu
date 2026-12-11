@@ -1095,8 +1095,11 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         state_v_first: bool = False,
         use_beta_sigmoid_in_kernel: bool = False,
         allow_neg_eigval: bool = False,
+        use_gate_in_kernel: bool = False,
+        A_log: Optional[torch.Tensor] = None,
+        dt_bias: Optional[torch.Tensor] = None,
     ):
-        ctx.native_backward = use_beta_sigmoid_in_kernel or _use_fp16_chunk_backward(
+        ctx.native_backward = use_gate_in_kernel or use_beta_sigmoid_in_kernel or _use_fp16_chunk_backward(
             q, v, chunk_size, use_composite_core)
         ctx.native_qk_norm = ctx.native_backward and use_qk_l2norm_in_kernel
         ctx.g_dtype = g.dtype
@@ -1105,14 +1108,16 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         ctx.allow_neg_eigval = allow_neg_eigval
         q_rstd = k_rstd = None
         beta_raw = beta.float() if use_beta_sigmoid_in_kernel else None
-        if ctx.native_qk_norm or beta_raw is not None:
+        g_raw = g if use_gate_in_kernel else None
+        if ctx.native_qk_norm or beta_raw is not None or g_raw is not None:
             o, final_state, g, A, beta_eff, _, q, k, q_rstd, k_rstd = ascendc_chunk_gated_delta_rule_fwd(
                 q, k, v, g, beta_raw if beta_raw is not None else beta, initial_state=initial_state,
                 output_final_state=output_final_state, scale=scale, chunk_size=chunk_size,
                 cu_seqlens=cu_seqlens_list, chunk_indices=_chunk_list(chunk_indices_list, chunk_size),
                 use_qk_l2norm_in_kernel=ctx.native_qk_norm, disable_recompute=True,
                 state_v_first=state_v_first, use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
-                allow_neg_eigval=allow_neg_eigval,
+                allow_neg_eigval=allow_neg_eigval, use_gate_in_kernel=use_gate_in_kernel,
+                a_log=A_log, dt_bias=dt_bias,
             )
             if beta_raw is not None:
                 beta = beta_eff
@@ -1128,7 +1133,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
                 use_composite_core=use_composite_core, state_v_first=state_v_first,
             )
 
-        ctx.save_for_backward(q, k, v, g, beta, A, q_rstd, k_rstd, beta_raw)
+        ctx.save_for_backward(q, k, v, g, beta, A, q_rstd, k_rstd, beta_raw, g_raw, A_log, dt_bias)
         ctx.initial_state = initial_state
         ctx.cu_seqlens = cu_seqlens
         ctx.scale = scale
@@ -1143,9 +1148,10 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
     @input_guard
     @autocast_custom_bwd
     def backward(ctx, do: torch.Tensor, dht: Optional[torch.Tensor]):
-        q, k, v, g, beta, A, q_rstd, k_rstd, beta_raw = ctx.saved_tensors
+        q, k, v, g, beta, A, q_rstd, k_rstd, beta_raw, g_raw, a_log, dt_bias = ctx.saved_tensors
+        d_a_log = d_dt_bias = None
         if ctx.native_backward:
-            dq, dk, dv, db, dg, dh0, *_ = ascendc_ops.npu_chunk_gated_delta_rule_bwd(
+            dq, dk, dv, db, dg, dh0, d_a_log, d_dt_bias = ascendc_ops.npu_chunk_gated_delta_rule_bwd(
                 q, k, v, g, beta, A, do, ctx.scale,
                 layout="BNSD", initial_state=ctx.initial_state, dht=dht,
                 cu_seqlens=ctx.cu_seqlens_list,
@@ -1156,6 +1162,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
                 k_rstd=k_rstd if ctx.native_qk_norm else None,
                 beta_raw=beta_raw, use_beta_sigmoid_in_kernel=beta_raw is not None,
                 allow_neg_eigval=ctx.allow_neg_eigval,
+                use_gate_in_kernel=g_raw is not None, g_raw=g_raw, a_log=a_log, dt_bias=dt_bias,
             )
         else:
             dq, dk, dv, db, dg, dh0 = flash_chunk_gated_delta_rule_bwd(
@@ -1197,6 +1204,9 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             None,
             None,
             None,
+            None,
+            d_a_log,
+            d_dt_bias,
         )
 
 
@@ -1221,6 +1231,9 @@ def flash_gated_delta_rule(
     state_v_first: bool = False,
     use_beta_sigmoid_in_kernel: bool = False,
     allow_neg_eigval: bool = False,
+    use_gate_in_kernel: bool = False,
+    A_log: Optional[torch.Tensor] = None,
+    dt_bias: Optional[torch.Tensor] = None,
 ):
     r"""
     Flash-linear-attention NPU port of xtuner's GDN entry.
@@ -1228,7 +1241,8 @@ def flash_gated_delta_rule(
     This port keeps the xtuner NPU layout:
         q, k: [B, Hk, T, K]
         v:    [B, Hv, T, V]
-        g:    [B, T, Hv]
+        g:    [B, T, Hv]. Pass raw logits with use_gate_in_kernel=True
+              and supply A_log and optional dt_bias of shape [Hv].
         beta: [B, T, Hv]. Pass logits when use_beta_sigmoid_in_kernel=True.
               allow_neg_eigval=True scales the sigmoid by two.
 
@@ -1253,12 +1267,18 @@ def flash_gated_delta_rule(
     if allow_neg_eigval and not use_beta_sigmoid_in_kernel:
         raise ValueError("allow_neg_eigval=True requires use_beta_sigmoid_in_kernel=True.")
     uses_fp16_backward = _use_fp16_chunk_backward(q, v, chunk_size, use_composite_core)
-    if use_beta_sigmoid_in_kernel and not _use_native_c64_backward(q, v, chunk_size, use_composite_core):
-        raise ValueError("Fused beta sigmoid requires the native C64 Ascend 910B/910C path.")
+    if use_gate_in_kernel:
+        if A_log is None:
+            raise ValueError("A_log is required for raw gate.")
+    elif A_log is not None or dt_bias is not None:
+        raise ValueError("A_log and dt_bias require use_gate_in_kernel=True.")
+    use_fused_features = use_beta_sigmoid_in_kernel or use_gate_in_kernel
+    if use_fused_features and not _use_native_c64_backward(q, v, chunk_size, use_composite_core):
+        raise ValueError("Fused gate and beta sigmoid require the native C64 Ascend 910B/910C path.")
 
     if q.shape[1] != v.shape[1] and (
         q.shape[1] == 0 or not 1 <= v.shape[1] // q.shape[1] <= 16 or v.shape[1] % q.shape[1]
-        or not (uses_fp16_backward or use_beta_sigmoid_in_kernel)
+        or not (uses_fp16_backward or use_fused_features)
     ):
         raise ValueError(f"incompatible q/v head counts, got {q.shape[1]} and {v.shape[1]}.")
     if g.shape != beta.shape:
@@ -1269,7 +1289,7 @@ def flash_gated_delta_rule(
             f"got q={tuple(q.shape)}, g={tuple(g.shape)}."
         )
 
-    if state_v_first and not (uses_fp16_backward or use_beta_sigmoid_in_kernel):
+    if state_v_first and not (uses_fp16_backward or use_fused_features):
         raise ValueError("state_v_first requires the native C64 Ascend 910B/910C path.")
 
     if head_first:
@@ -1326,6 +1346,9 @@ def flash_gated_delta_rule(
         state_v_first,
         use_beta_sigmoid_in_kernel,
         allow_neg_eigval,
+        use_gate_in_kernel,
+        A_log,
+        dt_bias,
     )
     return o, final_state
 

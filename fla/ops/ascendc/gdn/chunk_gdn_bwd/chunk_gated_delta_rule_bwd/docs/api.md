@@ -10,7 +10,7 @@ from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_bwd
 dq, dk, dv, d_beta, d_g, dh0, d_a_log, d_dt_bias = npu_chunk_gated_delta_rule_bwd(
     q, k, v, g, beta, A, d_o, scale,
     chunk_size=64, cu_seqlens=None, chunk_indices=None,
-    initial_state=None, dht=None, q_rstd=None, k_rstd=None, beta_raw=None,
+    initial_state=None, dht=None, q_rstd=None, k_rstd=None, beta_raw=None, g_raw=None,
     use_exp2=False, use_qk_l2norm_in_kernel=False, use_gate_in_kernel=False,
     use_beta_sigmoid_in_kernel=False,
     return_intermediate_states=False,
@@ -71,7 +71,8 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwd(
 | `dht` | `dhtOptional` | 可选，BF16，末状态的上游梯度。缺省时按零末状态梯度计算。 |
 | `q_rstd`、`k_rstd` | `qRstdOptional`、`kRstdOptional` | BNS `[B,Hk,T]`，FP32。开启 Q/K L2Norm 反向时传前向保存的两项 rstd，关闭时两项传空。 |
 | `beta_raw` | `betaRawOptional` | BSN `[B,T,Hv]`，与 `beta` 同 dtype。开启 beta sigmoid 反向时传 sigmoid 前的值，关闭时传空。 |
-| `a_log`、`dt_bias` | `aLogOptional`、`dtBiasOptional` | 预留输入，常规调用传空。当前计算忽略这两项。 |
+| `g_raw` | `gRaw` | BSN `[B,T,Hv]`。raw gate 时传前向原始 logits，`g` 仍传 FP32 累计门控。 |
+| `a_log`、`dt_bias` | `aLogOptional`、`dtBiasOptional` | raw gate 的浮点 `[Hv]` 衰减参数和可选偏置。 |
 | `cu_seqlens` | `cuSeqlensOptional` | 变长累计长度，`Nseq + 1` 个 INT64 整数。 |
 | `chunk_indices` | `chunkIndicesOptional` | 按序列号和序列内 chunk 号排列的 INT64 整数对，展平后长度为总 chunk 数的两倍。 |
 
@@ -87,7 +88,7 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwd(
 | `scale` | `scale` | float，必传 | 有限的 Query 缩放因子，通常用 `K**-0.5`。 |
 | `chunk_size` | `chunkSize` | int，`64` | 当前取 64。 |
 | `use_exp2` | `useExp2` | bool，`False` | `True` 使用以 2 为底的指数，`False` 使用自然指数。和前向保持一致。 |
-| `use_gate_in_kernel` | `useGateInKernel` | bool，`False` | 当前取 `False`，使用前向已处理的门控值。 |
+| `use_gate_in_kernel` | `useGateInKernel` | bool，`False` | 在 DAV_2201 的自然指数路径可置 `True`。 |
 | `use_qk_l2norm_in_kernel` | `useQkL2normInKernel` | bool，`False` | 开启 Q/K L2Norm 反向。 |
 | `use_beta_sigmoid_in_kernel` | `useBetaSigmoidInKernel` | bool，`False` | 开启 beta sigmoid 反向。导数为 `beta * sigmoid(-beta_raw)`，倍数由前向保存的 `beta` 携带。 |
 | `state_v_first` | `stateVFirst` | bool，`False` | `False` 按 `[Nseq,Hv,K,V]` 解释状态，`True` 按 `[Nseq,Hv,V,K]` 解释状态。 |
@@ -129,8 +130,8 @@ Python 按表中顺序返回固定八元组。ACLNN 前五个输出描述符必�
 | `d_beta` | `dBetaOut` | BSN `[B,T,Hv]`，与 `beta` 同 dtype。开启 sigmoid 反向时为 `beta_raw` 的梯度。 |
 | `d_g` | `dGOut` | BSN `[B,T,Hv]`，与 `g` 同 dtype。 |
 | `dh0` | `dh0OutOptional` | 提供 `initial_state` 时，与初始状态同 shape、布局和 dtype。缺省初始状态时，Python 返回 `None`，ACLNN 传 `nullptr`，包括仅提供 `dht` 的情况。 |
-| `d_a_log` | `dALogOutOptional` | 预留。Python 固定返回 `None`，ACLNN 传 `nullptr`。 |
-| `d_dt_bias` | `dDtBiasOutOptional` | 预留。Python 固定返回 `None`，ACLNN 传 `nullptr`。 |
+| `d_a_log` | `dALogOutOptional` | raw gate 下返回 `[Hv]` 的 A_log 梯度，dtype 与 A_log 一致。 |
+| `d_dt_bias` | `dDtBiasOutOptional` | raw gate 提供偏置时返回 `[Hv]` 梯度，dtype 与偏置一致。 |
 
 ### 输出存储关系
 
@@ -150,4 +151,11 @@ A2/A3 对 `dq/dk/dv/dBeta/dG` 判断与输入和其他梯度的存储重叠，�
 | `ACLNN_ERR_INNER_CREATE_EXECUTOR` | 创建 executor 失败。 |
 | `ACLNN_ERR_INNER_NULLPTR` | 连续化、布局转换、中间 Tensor 分配、子算子组合或回填失败。 |
 
-参数错误日志包含关联参数名和约束，例如 `chunkSize` 的实际值及预期值 64。第二段 `aclnnChunkGatedDeltaRuleBwd` 原样返回 executor 的执行错误码。Python 入口会对 `use_gate_in_kernel=True` 或未识别的布局字符串直接抛出 `RuntimeError`。
+参数错误日志包含关联参数名和约束，例如 `chunkSize` 的实际值及预期值 64。第二段 `aclnnChunkGatedDeltaRuleBwd` 原样返回 executor 的执行错误码。Python 入口对 gate 开关与参数不匹配或未识别的布局直接抛出 `RuntimeError`。
+
+
+## Raw gate 反向
+
+Python 使用 `aclnnChunkGatedDeltaRuleBwdRawGate` 处理 raw gate。Workspace 查询在旧接口输出参数之后追加
+`gRaw` 输入，原 `aclnnChunkGatedDeltaRuleBwd` 参数排列保留。原有 Cube 主干和 Finalize 的反向 chunk 扫描
+接收前向的累计门控。扫描后，向量计算链式导数，参数梯度沿 B/T 归约，`d_g` 返回与原始 logits 相同 dtype。

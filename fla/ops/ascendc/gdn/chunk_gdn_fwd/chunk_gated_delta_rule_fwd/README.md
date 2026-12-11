@@ -43,8 +43,8 @@
 | `v` | 必选 | 由 `layout` 决定；与 q 同 dtype | Value |
 | `g` | 必选 | `[B,T,Hv]`；FP32 或与 q 同 dtype | 门控值，固定为 sequence-major |
 | `beta` | 必选 | 与 g 同 shape；FP32 或与 q 同 dtype | Delta 系数 |
-| `aLogOptional` | 三段式路径可选 | `[Hv]`；FP32/FP16/BF16 | gate-in-kernel 预留参数。三段式路径（A2/A3 与 A5）均支持并消费；chunkSize=32 报错；A5 Phase6 回退路径下被忽略；Python 稳定入口当前拒绝非空值 |
-| `dtBiasOptional` | 三段式路径可选 | `[Hv]`；FP32/FP16/BF16 | gate-in-kernel 预留参数。三段式路径（A2/A3 与 A5）均支持并消费，且必须与 `aLogOptional` 同时提供；chunkSize=32 报错；A5 Phase6 回退路径下被忽略；Python 稳定入口当前拒绝非空值 |
+| `aLogOptional` | 三段式路径可选 | `[Hv]`；FP32/FP16/BF16 | 开启 raw gate 时的必选参数。C64 三段式 Prepare 消费，对应 Python `a_log`。 |
+| `dtBiasOptional` | 三段式路径可选 | `[Hv]`；FP32/FP16/BF16 | 开启 raw gate 时的可选偏置。提供时要求 `aLogOptional` 非空，缺省为零。 |
 | `initialStateOptional` | 可选 | `stateVFirst=false` 时为 `[N,Hv,K,V]`，否则为 `[N,Hv,V,K]`；FP32 或与 q 同 dtype | 初始状态 |
 | `cuSeqlensOptional` | 可选 | `[N+1]`；INT64 | 变长序列累计长度，需与 `chunkIndicesOptional` 同时提供 |
 | `chunkIndicesOptional` | 可选 | `[2*Nc]`；INT64 | canonical sequence-major chunk 索引 |
@@ -82,8 +82,10 @@ h 的 shape 为 dense `[B,NT,Hv,K,V]`，带 cu_seqlens 的 packed 为 `[1,total_
 `g/beta` 固定以 BSN 输入，在 ACLNN 内转为 BNS；任一输入为 FP32 时，
 另一个先提升为 FP32。两个输入均为主 dtype 时：A5 保留该 dtype，后续分支支持范围不变；
 A2/A3 统一提升为 FP32 计算（三段式路径与 Phase6 路径均如此）。
-Python 接受 `a_log=None, dt_bias=None` 预留参数；当前仅支持
-`use_gate_in_kernel=False`，非空 a_log/dt_bias 或启用 gate 均报错。
+Python 在 C64 三段式通过 `use_gate_in_kernel=True` 启用 raw gate，并接收长度为 Hv 的
+`a_log` 和可选 `dt_bias`。此时 `g` 为 logits，Prepare 在 FP32 中计算
+`g_act = -exp(a_log) * softplus(g + dt_bias)`，随后按 chunk 累加。训练保留 FP32
+`g_cumsum` 和原始 logits。关闭 raw gate 时输入 `g` 为已激活的 log-space 门控。
 
 ## 属性
 
@@ -110,7 +112,7 @@ Python 接受 `a_log=None, dt_bias=None` 预留参数；当前仅支持
 - A5 三段式路径支持 `useExp2=true/false`、`useQkL2norm=true/false`、gate-in-kernel（`aLogOptional`/`dtBiasOptional`）、BF16、`K=V=128`、`chunkSize=64`、`Hv/Hk in [1,16]`。
 - DAV_2201 的 Python 稳定入口支持 C64 基础 FP16/BF16 等宽 `K=V=32/60/64/100/128` 的 V-first 初态和末态。内部沿用状态布局适配，返回的 A 和累计 gate 与 K-first 合同一致。新增布局适配路径的 packed 前向要求各段非空。
 - A2/A3 三段式路径支持 BF16、`K=V=128`、`chunkSize=64`、`Hv` 能被 `Hk` 整除、变长序列无空序列；`useQkL2norm`、gate-in-kernel（`aLogOptional`/`dtBiasOptional`）、beta sigmoid（`betaEffOutOptional`）、`allowNegEigval`（须提供 `betaEffOutOptional`）、`hOutOptional`、`stateVFirst` 均支持；`useExp2` 仅支持 `false`。
-- DAV_2201 C64 三段式路径支持 FP16 Q/K/V 搭配核内 Q/K L2Norm 或 beta sigmoid。两项可同时开启。使用自然指数，packed 各段非空。Python 稳定入口支持 `K=V=32/60/64/100/128` 及 K-first、V-first 状态。小宽度在计算前补零到 128，输出和归一化 Q/K 裁回逻辑宽度，FP32 rstd 保持 `[B,Hk,T]`。
+- DAV_2201 C64 三段式路径支持 FP16 Q/K/V 搭配核内 Q/K L2Norm、beta sigmoid 或 raw gate。三项可组合。使用自然指数，packed 各段非空。Python 稳定入口支持 `K=V=32/60/64/100/128` 及 K-first、V-first 状态。小宽度在计算前补零到 128，输出和归一化 Q/K 裁回逻辑宽度，FP32 rstd 保持 `[B,Hk,T]`。
 - DAV_2201 的 C64 稳定入口对上述等宽 FP16/BF16 规格可接收 FP32 beta logits。开启 sigmoid 时返回 FP32 有效 beta，形状为 `[B,T,Hv]`。它包含 `allow_neg_eigval` 选择的倍数，且不受 `disable_recompute` 影响。
 - DAV_2201 的 Python 稳定入口支持 FP16 C64 混合空段 packed 输入，至少保留一个非空段。
 - `chunkSize=32` 仅 A5，走独立融合 kernel。限制为 BF16 的 q/k/v/beta/o、FP32 的 g、`K=V=128`，并且必须 `useExp2=false`、`useQkL2norm=true`、核内 beta sigmoid。`allowNegEigval` 与 `stateVFirst` 均可为 true/false；前者为 true 时使用 `2*sigmoid(beta)`。layout 支持 `BNSD/BSND/NTD/TND`：BSND/TND 的 q/k/v 在 ACLNN 转为 head-major 后进核，g/beta 由 `[B,T,Hv]` 转为 `[B,Hv,T]` 后进核，o 固定 BSND。aLog/dtBias 必须为空。稳定入口仍返回十元组。支持 MHA、GVA（`Hv` 能被 `Hk` 整除）、定长和变长，变长要求物理 `B=1`。初始状态可选，dtype 为 BF16 或 FP32：无初始状态或 FP32 初始状态时最终状态为 FP32，BF16 初始状态时最终状态为 BF16。
