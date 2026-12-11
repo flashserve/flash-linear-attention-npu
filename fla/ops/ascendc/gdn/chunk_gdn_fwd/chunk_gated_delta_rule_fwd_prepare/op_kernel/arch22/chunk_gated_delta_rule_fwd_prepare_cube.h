@@ -330,6 +330,8 @@ public:
             4ULL * BT * BT * sizeof(InputT) <= Local::kRhsK - Local::kRhsA &&
             4ULL * BT * 128 * sizeof(InputT) <= Local::kRhsV - Local::kRhsK &&
             4ULL * BT * V * sizeof(InputT) <= Local::kL1Bytes - Local::kRhsV;
+        static_assert(2ULL * BT * 128 * sizeof(InputT) <= Local::kRhsV - Local::kRhsK,
+                      "RHS K pair exceeds its resident L1 partition");
         const bool prefetchSecond = fitsFourHeads && activeHeads > 2 && activeHeads <= 4;
         // A/RHS 已整包发布，整数据缓存清理同时覆盖公开 A 和私有 RHS。
         // GM slot 在最后一对 head 搬入完成前仍由本消费者持有。

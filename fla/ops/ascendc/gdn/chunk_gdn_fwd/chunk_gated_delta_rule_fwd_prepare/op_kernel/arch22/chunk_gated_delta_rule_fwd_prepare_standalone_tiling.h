@@ -29,27 +29,27 @@ inline bool StandaloneAdd(uint64_t a, uint64_t b, uint64_t &out)
 inline bool MakeStandalonePlan(uint64_t batch, uint64_t hk, uint64_t hv, uint64_t tokens,
                               uint64_t bt, uint64_t valueDim, uint64_t nt, bool isVarlen,
                               uint64_t aicCores, uint64_t aivCores, bool outputA,
-                              StandaloneTiling &out)
+                              StandaloneTiling &out, uint64_t elementBytes = 2)
 {
     out = {};
     if (!batch || !hk || !hv || !tokens || !nt || hv % hk ||
         (bt != 64 && bt != 128) || (valueDim != 128 && valueDim != 256) ||
         (isVarlen && batch != 1) || !aicCores || aivCores < 2) return false;
     const uint64_t group = hv / hk;
-    const auto layout = MakeWorkspaceLayout(bt, valueDim, group);
+    const auto layout = MakeWorkspaceLayout(bt, valueDim, group, elementBytes);
     uint64_t tasks = 0, rows = 0, count = 0;
     if (!StandaloneMul(batch, nt, count) ||
         !StandaloneMul(count, CeilDiv(hk, layout.hkPerTask), tasks) ||
         !StandaloneMul(batch, hv, rows) || !StandaloneMul(rows, tokens, rows) ||
-        !StandaloneMul(rows, Max(128, valueDim) * 2, count) ||
+        !StandaloneMul(rows, Max(128, valueDim) * elementBytes, count) ||
         !StandaloneMul(batch, hk, count) || !StandaloneMul(count, tokens, count) ||
-        !StandaloneMul(count, 128 * 2, count)) return false;
+        !StandaloneMul(count, 128 * elementBytes, count)) return false;
     const uint64_t cores = Min(tasks, Min(aicCores, aivCores / 2));
     uint64_t scratch = 0, aBytes = 0, total = 0;
     if (!cores || tasks != WorkItems(batch, nt, hk, group, bt) ||
         !StandaloneMul(layout.coreBytes, cores, scratch)) return false;
     if (!outputA) {
-        if (!StandaloneMul(rows, bt * 2, aBytes) ||
+        if (!StandaloneMul(rows, bt * elementBytes, aBytes) ||
             aBytes > static_cast<uint64_t>(INT64_MAX) - 511) return false;
         aBytes = Align512(aBytes);
     }

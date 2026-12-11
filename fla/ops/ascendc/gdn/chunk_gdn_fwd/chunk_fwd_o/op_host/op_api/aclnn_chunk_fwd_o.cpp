@@ -307,12 +307,19 @@ static aclnnStatus ParamsDataContiguous(ChunkFwdOParams &params, aclOpExecutor *
 static aclnnStatus CheckDtype(ChunkFwdOParams params)
 {
     // dtype 契约（README §3.1/§3.3，与 def.cpp 动态 dtype 组一致）：
-    // q/k/v/h/oOut ∈ {BF16, FP16} 且与 q 同 dtype；g ∈ {FP32, BF16, FP16} 独立白名单
     const ge::DataType qDtype = params.q->GetDataType();
-    if (!(qDtype == ge::DT_BF16 || qDtype == ge::DT_FLOAT16)) {
+    const bool fp32 = qDtype == ge::DT_FLOAT;
+    if (!(qDtype == ge::DT_BF16 || qDtype == ge::DT_FLOAT16 || fp32)) {
         OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
             OP_NAME, "q", ge::TypeUtils::DataTypeToSerialString(qDtype),
-            "q dtype should be BF16 or FP16");
+            "q dtype must be BF16, FP16 or FP32");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (fp32 &&
+        (GetCurrentPlatformInfo().GetCurNpuArch() != NpuArch::DAV_2201 || params.useExp2 ||
+         params.chunkSize != 64 || params.q->GetViewShape().GetDim(CHUNK_FWD_O_DIM_HEAD_DIM) != 128 ||
+         params.v->GetViewShape().GetDim(CHUNK_FWD_O_DIM_HEAD_DIM) != 128)) {
+        OP_LOGE_WITHOUT_REPORT(OP_NAME, "FP32 requires A2/A3, C64, K=V=128 and use_exp2=false");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (params.k->GetDataType() != qDtype) {

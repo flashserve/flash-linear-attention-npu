@@ -115,7 +115,7 @@ class KernelDispatchTests(unittest.TestCase):
         table = (kernel / "chunk_gdn_bwd_intra_tiling_key.h").read_text(encoding="utf-8")
         self.assertIn("CHUNK_GDN_BWD_INTRA_TPL_MAIN(STRATEGY, 0)", table)
         dispatch = source[source.index("__aicore__ inline void DispatchKernel("):]
-        a5, arch22 = dispatch.split("#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)", 1)[1].split("#else", 1)
+        a5, arch22 = dispatch.split("#elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)", 1)[1].split("#else", 1)
         arch22 = arch22.split("#endif", 1)[0]
         self.assertNotIn("static_assert(G_KEY != 0", a5)
         guard = a5.index("if constexpr (G_KEY != CHUNK_GDN_BWD_INTRA_G_RUNTIME)")

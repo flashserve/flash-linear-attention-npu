@@ -142,6 +142,13 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdH(gert::TilingContext *context)
             "logical dims must be positive and vNumHead must be divisible by kNumHead");
         return ge::GRAPH_FAILED;
     }
+    if (tilingCtx.dataType == GDN_FWD_H_DTYPE_FP32 &&
+        (ascendcPlatform.GetCurNpuArch() != NpuArch::DAV_2201 || tilingCtx.chunkSize != 64 ||
+         logicalKDim != 128 || logicalVDim != 128 ||
+         !tilingCtx.useG || tilingCtx.useGk || tilingCtx.gDataType != GDN_FWD_H_DTYPE_FP32 ||
+         tilingCtx.stateDataType != GDN_FWD_H_DTYPE_FP32)) {
+        return ge::GRAPH_FAILED;
+    }
     if (tilingCtx.vHeadDim > V_DIM_256) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
             OP_NAME, "vHeadDim", std::to_string(tilingCtx.vHeadDim),

@@ -112,7 +112,7 @@ __global__ __aicore__ void chunk_gated_delta_rule_bwd_dhu(
     using GType = typename GDN::ChunkGatedDeltaRuleBwdDhuDTypeTraits<D_T_G>::type;
     GM_ADDR gate = (USE_GK == 0) ? g : gk;
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 9201
-    if constexpr (V == GDN::DhuArch92::VALUE_DIM && !DO_TOKEN_MAJOR) {
+    if constexpr (D_T_Q != TPL_FP32 && V == GDN::DhuArch92::VALUE_DIM && !DO_TOKEN_MAJOR) {
         GDN::ChunkGatedDeltaRuleBwdDhuKernelImpl<QType, GType, V, USE_GK, DO_TOKEN_MAJOR>(
             q, k, w, d_o, dv, gate, dht, cu_seqlens, chunk_indices, dh, dh0, dv2, userWS, &tilingData);
     }

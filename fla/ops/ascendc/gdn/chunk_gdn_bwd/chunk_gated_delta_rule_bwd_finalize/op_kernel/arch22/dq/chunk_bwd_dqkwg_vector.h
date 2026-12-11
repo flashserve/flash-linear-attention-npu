@@ -22,6 +22,7 @@
 #ifndef CHUNK_BWD_DQKWG_VECTOR_H
 #define CHUNK_BWD_DQKWG_VECTOR_H
 
+#include "../chunk_gated_delta_rule_bwd_finalize_convert.h"
 #include "../chunk_gated_delta_rule_bwd_finalize_struct.h"
 
 #include "chunk_bwd_dqkwg_common.h"
@@ -160,6 +161,12 @@ private:
 
     // UB 空间常量
     static constexpr uint32_t UB_BLOCK_SIZE = 32;
+    static constexpr bool IS_FP32 = std::is_same_v<DataType, float>;
+    // FP32 enters the arithmetic tile directly. Only narrower inputs need a cast region.
+    static __aicore__ inline uint32_t CastInputOffset(uint32_t offset)
+    {
+        return IS_FP32 ? 0 : offset;
+    }
 };
 
 // ============== 构造函数 ==============
@@ -197,7 +204,7 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Ini
     subBlockIdx = GetSubBlockIdx();
     wsMm3Offset = tiling.wsMm3Offset;
     wsMm4Offset = tiling.wsMm4Offset;
-    workspaceHeads = wsMm4Offset / (uint64_t{2} * coreNum * BT * BT);
+    workspaceHeads = wsMm4Offset / (sizeof(DataType) * coreNum * BT * BT);
     wsMm6Offset = tiling.wsMm6Offset;
     wsMm5Offset = tiling.wsMm5Offset;
     wsMm7Offset = tiling.wsMm7Offset;
@@ -207,7 +214,7 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Ini
     gvaMode = (HV != HK);
     mul0RowNum = tiling.mul0RowNum;
 
-    if (BT == 64) {
+    if (BT == 64 && !IS_FP32) {
         BUFFER_NUM = 2;
     } else {
         BUFFER_NUM = 1;
@@ -241,7 +248,8 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Ini
     }
 
     pipe->InitBuffer(inQue1, BUFFER_NUM, BT * K * sizeof(float));     // 64K
-    pipe->InitBuffer(inQue2, BUFFER_NUM, BT * K * sizeof(float));     // 64K
+    // GVA holds the current head's Q/K while a second slot serves per-value-head DMA.
+    pipe->InitBuffer(inQue2, IS_FP32 && gvaMode ? 2 : BUFFER_NUM, BT * K * sizeof(float));
     pipe->InitBuffer(inQue3, 2, BT * sizeof(float));                  // 1K
     pipe->InitBuffer(inQue4, 2, BT * sizeof(float));                  // 1K
     pipe->InitBuffer(outQue1, BUFFER_NUM, BT * K * sizeof(DataType)); // 32K
@@ -517,7 +525,7 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
             {
                 auto tensorHFp32 = inQue2.AllocTensor<float>();
                 // 拷入后半部分，给后面Cast预留空间
-                auto tensorHIn = tensorHFp32[hDhSize].template ReinterpretCast<DataType>();
+                auto tensorHIn = tensorHFp32[CastInputOffset(hDhSize)].template ReinterpretCast<DataType>();
                 DataCopy(tensorHIn, gmH[hOffset + row * V], hDhSize);
                 DataCopy(tensorHIn[hDhSize], gmDh[hOffset + row * V], hDhSize);
                 inQue2.EnQue(tensorHFp32);
@@ -525,7 +533,7 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
             {
                 auto tensorHFp32 = inQue2.DeQue<float>();
                 auto tensorDhFp32 = tensorHFp32[hDhSize];
-                auto tensorHIn = tensorDhFp32.template ReinterpretCast<DataType>();
+                auto tensorHIn = tensorHFp32[CastInputOffset(hDhSize)].template ReinterpretCast<DataType>();
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
                 if (row == 0) {
                     DgLastMulAccum<DataType, false>(
@@ -537,7 +545,7 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
                         (__ubuf__ DataType *)tensorHIn[hDhSize].GetPhyAddr(), hDhSize);
                 }
 #else
-                Cast(tensorHFp32, tensorHIn, RoundMode::CAST_NONE, 2 * hDhSize);
+                GDN::A2FinalizeConvert(tensorHFp32, tensorHIn, RoundMode::CAST_NONE, 2 * hDhSize);
                 PipeBarrier<PIPE_V>();
                 if (row == 0) {
                     Mul(tensorSumFp32, tensorHFp32, tensorDhFp32, hDhSize);
@@ -567,7 +575,7 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
         // 公共 dqkwg ABI 返回取负后的 dW；融合 WY 与小算子链均消费此版本。
         {
             auto tensorDwIn = inQue1.AllocTensor<DataType>();
-            DataCopy(tensorDwIn[actual_dwSize], gmDw[dwOffset], actual_dwSize);
+            DataCopy(tensorDwIn[CastInputOffset(actual_dwSize)], gmDw[dwOffset], actual_dwSize);
             inQue1.EnQue(tensorDwIn);
         }
         {
@@ -575,15 +583,15 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
             auto tensorDwOut = outQue1.AllocTensor<DataType>();
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
             DwNegate<DataType>((__ubuf__ DataType *)tensorDwOut.GetPhyAddr(),
-                                (__ubuf__ DataType *)tensorDwIn[actual_dwSize].GetPhyAddr(),
+                                (__ubuf__ DataType *)tensorDwIn[CastInputOffset(actual_dwSize)].GetPhyAddr(),
                                 actual_dwSize);
 #else
             auto tensorDwInFp32 = tensorDwIn.template ReinterpretCast<float>();
-            Cast(tensorDwInFp32, tensorDwIn[actual_dwSize], RoundMode::CAST_NONE, actual_dwSize);
+            GDN::A2FinalizeConvert(tensorDwInFp32, tensorDwIn[CastInputOffset(actual_dwSize)], RoundMode::CAST_NONE, actual_dwSize);
             PipeBarrier<PIPE_V>();
             Muls(tensorDwInFp32, tensorDwInFp32, -1.0f, actual_dwSize);
             PipeBarrier<PIPE_V>();
-            Cast(tensorDwOut, tensorDwInFp32, RoundMode::CAST_RINT, actual_dwSize);
+            GDN::A2FinalizeConvert(tensorDwOut, tensorDwInFp32, RoundMode::CAST_RINT, actual_dwSize);
             PipeBarrier<PIPE_V>();
 #endif
             outQue1.EnQue(tensorDwOut);
@@ -634,7 +642,7 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
                 DataCopy(tensorMm3Raw[BT * BT], gmMm3[mm3Offset], actual_dsSize);
                 inQue2.EnQue(tensorMm3Raw);
                 tensorMm3Raw = inQue2.DeQue<DataType>();
-                Cast(tensorMm3Resident, tensorMm3Raw[BT * BT], RoundMode::CAST_NONE, actual_dsSize);
+                GDN::A2FinalizeConvert(tensorMm3Resident, tensorMm3Raw[BT * BT], RoundMode::CAST_NONE, actual_dsSize);
                 PipeBarrier<PIPE_V>();
                 inQue2.FreeTensor(tensorMm3Raw);
                 mm3ResidentHk = hkIdx;
@@ -662,9 +670,9 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
             auto tensorDsTempOut = outQue1.AllocTensor<DataType>();
             auto tensorDgOut = outQue2.AllocTensor<float>();
 
-            Cast(tensorDsInFp32, tensorDsInFp16[BT * BT], RoundMode::CAST_NONE, actual_dsSize);
+            GDN::A2FinalizeConvert(tensorDsInFp32, tensorDsInFp16[BT * BT], RoundMode::CAST_NONE, actual_dsSize);
             if constexpr (!std::is_same<GType, float>::value) {
-                Cast(tensorGFp32Left, tensorGIn[BT], RoundMode::CAST_NONE, BT);
+                GDN::A2FinalizeConvert(tensorGFp32Left, tensorGIn[BT], RoundMode::CAST_NONE, BT);
             }
             PipeBarrier<PIPE_V>();
 
@@ -696,11 +704,11 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
                 inQue2.EnQue(tensorMm3InFp16Tmp);
                 tensorMm3InFp16 = inQue2.DeQue<DataType>();
                 tensorMm3InFp32 = tensorMm3InFp16.template ReinterpretCast<float>();
-                Cast(tensorMm3InFp32, tensorMm3InFp16[BT * BT], RoundMode::CAST_NONE, actual_dsSize);
+                GDN::A2FinalizeConvert(tensorMm3InFp32, tensorMm3InFp16[BT * BT], RoundMode::CAST_NONE, actual_dsSize);
                 PipeBarrier<PIPE_V>();
                 Mul(tensorMm3InFp32, tensorDsInFp32, tensorMm3InFp32, actual_dsSize); // b_ds2 = b_ds_temp * mm3
             }
-            Cast(tensorDsTempOut, tensorDsInFp32, RoundMode::CAST_RINT, actual_dsSize); // ds_temp -> fp16
+            GDN::A2FinalizeConvert(tensorDsTempOut, tensorDsInFp32, RoundMode::CAST_RINT, actual_dsSize); // ds_temp -> fp16
             PipeBarrier<PIPE_V>();
 
             // 行求和 -> [BT] (+Add0.C)
@@ -729,7 +737,7 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
             Sub(tensorDgOut, tensorDgOut, tensorMm3InFp32, real_BT);
             PipeBarrier<PIPE_V>();
             if constexpr (!std::is_same<GType, float>::value) {
-                Cast(tensorDgOut.template ReinterpretCast<GType>(), tensorDgOut, RoundMode::CAST_RINT, real_BT);
+                GDN::A2FinalizeConvert(tensorDgOut.template ReinterpretCast<GType>(), tensorDgOut, RoundMode::CAST_RINT, real_BT);
             }
 
             outQue1.EnQue(tensorDsTempOut);
@@ -786,8 +794,8 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
             auto tensorQIn = inQue2.AllocTensor<DataType>();
             auto tensorGIn = inQue3.AllocTensor<GType>();
             auto tensorDgIn = inQue4.AllocTensor<GType>();
-            DataCopy(tensorDqIn[actual_dqSize], gmMm4[mm4Offset], actual_dqSize);
-            CopyQkRowsIn(tensorQIn[actual_dqSize], gmQ, qkOffset, real_BT, HK);
+            DataCopy(tensorDqIn[CastInputOffset(actual_dqSize)], gmMm4[mm4Offset], actual_dqSize);
+            CopyQkRowsIn(tensorQIn[CastInputOffset(actual_dqSize)], gmQ, qkOffset, real_BT, HK);
             if constexpr (std::is_same<GType, float>::value) {
                 CopyGateWithPad(tensorGIn, gmG, gOffset, real_BT, BT);
                 CopyGateWithPad(tensorDgIn, gmDg, gOffset, real_BT, BT);
@@ -811,11 +819,11 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
             auto tensorDgAdd = tensorDgIn.template ReinterpretCast<float>();
             auto tensorDgOut = outQue2.AllocTensor<float>();
 
-            Cast(tensorDqInFp32, tensorDqInFp16[actual_dqSize], RoundMode::CAST_NONE, actual_dqSize);
-            Cast(tensorQInFp32, tensorQInFp16[actual_dqSize], RoundMode::CAST_NONE, actual_dqSize);
+            GDN::A2FinalizeConvert(tensorDqInFp32, tensorDqInFp16[CastInputOffset(actual_dqSize)], RoundMode::CAST_NONE, actual_dqSize);
+            GDN::A2FinalizeConvert(tensorQInFp32, tensorQInFp16[CastInputOffset(actual_dqSize)], RoundMode::CAST_NONE, actual_dqSize);
             if constexpr (!std::is_same<GType, float>::value) {
-                Cast(tensorGFp32, tensorGIn[BT], RoundMode::CAST_NONE, BT);
-                Cast(tensorDgAdd, tensorDgIn[BT], RoundMode::CAST_NONE, BT);
+                GDN::A2FinalizeConvert(tensorGFp32, tensorGIn[BT], RoundMode::CAST_NONE, BT);
+                GDN::A2FinalizeConvert(tensorDgAdd, tensorDgIn[BT], RoundMode::CAST_NONE, BT);
             }
             PipeBarrier<PIPE_V>();
 
@@ -832,7 +840,7 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
             Add(tensorDgOut, tensorDgAdd, tensorDgOut, real_BT);
             PipeBarrier<PIPE_V>();
             if constexpr (!std::is_same<GType, float>::value) {
-                Cast(tensorDgOut.template ReinterpretCast<GType>(), tensorDgOut, RoundMode::CAST_RINT, BT);
+                GDN::A2FinalizeConvert(tensorDgOut.template ReinterpretCast<GType>(), tensorDgOut, RoundMode::CAST_RINT, BT);
             }
 
             outQue2.EnQue(tensorDgOut);
@@ -850,18 +858,18 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
             // dq += mm6 (从 wsMm6 环形区读取, dq_state 仍在 UB)
             {
                 auto tensorMm6In = inQue2.AllocTensor<DataType>();
-                DataCopy(tensorMm6In[actual_dqSize], gmMm6[mm4Offset], actual_dqSize); // mm6 compact ring
+                DataCopy(tensorMm6In[CastInputOffset(actual_dqSize)], gmMm6[mm4Offset], actual_dqSize); // mm6 compact ring
                 inQue2.EnQue(tensorMm6In);
             }
             {
                 auto tensorMm6InFp16 = inQue2.DeQue<DataType>();
                 auto tensorMm6Fp32 = tensorMm6InFp16.template ReinterpretCast<float>();
                 auto tensorDqOut = outQue1.AllocTensor<DataType>();
-                Cast(tensorMm6Fp32, tensorMm6InFp16[actual_dqSize], RoundMode::CAST_NONE, actual_dqSize);
+                GDN::A2FinalizeConvert(tensorMm6Fp32, tensorMm6InFp16[CastInputOffset(actual_dqSize)], RoundMode::CAST_NONE, actual_dqSize);
                 PipeBarrier<PIPE_V>();
                 Add(tensorDqInFp32, tensorDqInFp32, tensorMm6Fp32, actual_dqSize);
                 PipeBarrier<PIPE_V>();
-                Cast(tensorDqOut, tensorDqInFp32, RoundMode::CAST_RINT, actual_dqSize);
+                GDN::A2FinalizeConvert(tensorDqOut, tensorDqInFp32, RoundMode::CAST_RINT, actual_dqSize);
                 outQue1.EnQue(tensorDqOut);
                 inQue1.FreeTensor(tensorDqInFp16);
                 inQue2.FreeTensor(tensorMm6InFp16);
@@ -918,7 +926,7 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
             CopyQkRowsIn(tensorQRaw, gmQ, qkOffset, real_BT, HK);
             inQue2.EnQue(tensorQRaw);
             tensorQRaw = inQue2.DeQue<DataType>();
-            Cast(tensorQResident, tensorQRaw, RoundMode::CAST_NONE, actual_dqSize);
+            GDN::A2FinalizeConvert(tensorQResident, tensorQRaw, RoundMode::CAST_NONE, actual_dqSize);
             PipeBarrier<PIPE_V>();
             inQue2.FreeTensor(tensorQRaw);
         }
@@ -943,8 +951,8 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
         auto tensorDgAdd = tensorDgIn.template ReinterpretCast<float>();
         auto tensorDgOut = outQue2.AllocTensor<float>();
         if constexpr (!std::is_same<GType, float>::value) {
-            Cast(tensorGFp32, tensorGIn[BT], RoundMode::CAST_NONE, BT);
-            Cast(tensorDgAdd, tensorDgIn[BT], RoundMode::CAST_NONE, BT);
+            GDN::A2FinalizeConvert(tensorGFp32, tensorGIn[BT], RoundMode::CAST_NONE, BT);
+            GDN::A2FinalizeConvert(tensorDgAdd, tensorDgIn[BT], RoundMode::CAST_NONE, BT);
         }
 
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
@@ -957,7 +965,7 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
             DataCopy(tensorDqScratch[rawDqOffset], gmMm4[mm4Offset], actual_dqSize);
             inQue2.EnQue(tensorDqScratch);
             tensorDqScratch = inQue2.DeQue<DataType>();
-            Cast(tensorDqFull, tensorDqScratch[rawDqOffset], RoundMode::CAST_NONE, actual_dqSize);
+            GDN::A2FinalizeConvert(tensorDqFull, tensorDqScratch[rawDqOffset], RoundMode::CAST_NONE, actual_dqSize);
             PipeBarrier<PIPE_V>();
             auto tensorQProduct = tensorDqScratch.template ReinterpretCast<float>();
             ComputeDqState(tensorDqFull, tensorGFp32, tensorGTmpFp32, real_BT);
@@ -984,8 +992,8 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
         // CopyIn First half: dq_inner, q
         {
             auto tensorDqIn = inQue2.AllocTensor<DataType>();
-            auto tensorQIn = tensorDqIn[half_dqSize * 2];
-            DataCopy(tensorDqIn[half_dqSize], gmMm4[mm4Offset], first_dqSize);
+            auto tensorQIn = tensorDqIn[half_dqSize * (IS_FP32 ? 1 : 2)];
+            DataCopy(tensorDqIn[CastInputOffset(half_dqSize)], gmMm4[mm4Offset], first_dqSize);
             if (BT != 64) {
                 CopyQkRowsIn(tensorQIn[half_dqSize], gmQ, qkOffset, first_BT, HK);
             }
@@ -994,12 +1002,12 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
         {
             auto tensorDqInFp16 = inQue2.DeQue<DataType>();
             auto tensorDqInFp32 = tensorDqInFp16.template ReinterpretCast<float>();
-            auto tensorQInFp16 = tensorDqInFp16[half_dqSize * 2];
+            auto tensorQInFp16 = tensorDqInFp16[half_dqSize * (IS_FP32 ? 1 : 2)];
             auto tensorQInFp32 = tensorQInFp16.template ReinterpretCast<float>();
 
-            Cast(tensorDqInFp32, tensorDqInFp16[half_dqSize], RoundMode::CAST_NONE, first_dqSize);
+            GDN::A2FinalizeConvert(tensorDqInFp32, tensorDqInFp16[CastInputOffset(half_dqSize)], RoundMode::CAST_NONE, first_dqSize);
             if (BT != 64) {
-                Cast(tensorQInFp32, tensorQInFp16[half_dqSize], RoundMode::CAST_NONE, first_dqSize);
+                GDN::A2FinalizeConvert(tensorQInFp32, tensorQInFp16[half_dqSize], RoundMode::CAST_NONE, first_dqSize);
             }
             PipeBarrier<PIPE_V>();
 
@@ -1028,8 +1036,8 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
             // CopyIn Second half: dq_inner, q
             {
                 auto tensorDqIn = inQue2.AllocTensor<DataType>();
-                auto tensorQIn = tensorDqIn[half_dqSize * 2];
-                DataCopy(tensorDqIn[half_dqSize], gmMm4[mm4Offset + half_dqSize], second_dqSize);
+                auto tensorQIn = tensorDqIn[half_dqSize * (IS_FP32 ? 1 : 2)];
+                DataCopy(tensorDqIn[CastInputOffset(half_dqSize)], gmMm4[mm4Offset + half_dqSize], second_dqSize);
                 if (BT != 64) {
                     const uint64_t qSecondOffset = IS_BSND
                         ? qkOffset + static_cast<uint64_t>(half_BT) * HK * K
@@ -1041,12 +1049,12 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
             {
                 auto tensorDqInFp16 = inQue2.DeQue<DataType>();
                 auto tensorDqInFp32 = tensorDqInFp16.template ReinterpretCast<float>();
-                auto tensorQInFp16 = tensorDqInFp16[half_dqSize * 2];
+                auto tensorQInFp16 = tensorDqInFp16[half_dqSize * (IS_FP32 ? 1 : 2)];
                 auto tensorQInFp32 = tensorQInFp16.template ReinterpretCast<float>();
 
-                Cast(tensorDqInFp32, tensorDqInFp16[half_dqSize], RoundMode::CAST_NONE, second_dqSize);
+                GDN::A2FinalizeConvert(tensorDqInFp32, tensorDqInFp16[CastInputOffset(half_dqSize)], RoundMode::CAST_NONE, second_dqSize);
                 if (BT != 64) {
-                    Cast(tensorQInFp32, tensorQInFp16[half_dqSize], RoundMode::CAST_NONE, second_dqSize);
+                    GDN::A2FinalizeConvert(tensorQInFp32, tensorQInFp16[half_dqSize], RoundMode::CAST_NONE, second_dqSize);
                 }
                 PipeBarrier<PIPE_V>();
 
@@ -1077,7 +1085,7 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
         Add(tensorDgOut, tensorDgAdd, tensorDgOut, real_BT);
         PipeBarrier<PIPE_V>();
         if constexpr (!std::is_same<GType, float>::value) {
-            Cast(tensorDgOut.template ReinterpretCast<GType>(), tensorDgOut, RoundMode::CAST_RINT, BT);
+            GDN::A2FinalizeConvert(tensorDgOut.template ReinterpretCast<GType>(), tensorDgOut, RoundMode::CAST_RINT, BT);
         }
         outQue2.EnQue(tensorDgOut);
         inQue3.FreeTensor(tensorGIn);
@@ -1093,13 +1101,13 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
         // dq += mm6 (从 wsMm6 环形区读取, dq_state 仍在 UB)
         {
             auto tensorMm6In = inQue2.AllocTensor<DataType>();
-            DataCopy(tensorMm6In[actual_dqSize], gmMm6[mm4Offset], actual_dqSize); // mm6 compact ring
+            DataCopy(tensorMm6In[CastInputOffset(actual_dqSize)], gmMm6[mm4Offset], actual_dqSize); // mm6 compact ring
             inQue2.EnQue(tensorMm6In);
         }
         {
             auto tensorMm6InFp16 = inQue2.DeQue<DataType>();
             auto tensorMm6Fp32 = tensorMm6InFp16.template ReinterpretCast<float>();
-            Cast(tensorMm6Fp32, tensorMm6InFp16[actual_dqSize], RoundMode::CAST_NONE, actual_dqSize);
+            GDN::A2FinalizeConvert(tensorMm6Fp32, tensorMm6InFp16[CastInputOffset(actual_dqSize)], RoundMode::CAST_NONE, actual_dqSize);
             PipeBarrier<PIPE_V>();
             Add(tensorDqSum, tensorDqSum, tensorMm6Fp32, actual_dqSize);
             PipeBarrier<PIPE_V>();
@@ -1107,7 +1115,7 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
         }
         if (h % scheduleRatio == scheduleRatio - 1) {
             auto tensorDqOut = outQue1.AllocTensor<DataType>();
-            Cast(tensorDqOut, tensorDqSum, RoundMode::CAST_RINT, actual_dqSize);
+            GDN::A2FinalizeConvert(tensorDqOut, tensorDqSum, RoundMode::CAST_RINT, actual_dqSize);
             outQue1.EnQue(tensorDqOut);
             inQue1.FreeTensor(tensorDqSum);
 
@@ -1172,8 +1180,8 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
             auto tensorKIn = inQue2.AllocTensor<DataType>();
             auto tensorGIn = inQue3.AllocTensor<GType>();
             auto tensorDgIn = inQue4.AllocTensor<GType>();
-            DataCopy(tensorDkIn[actual_dkSize], gmMm5[mm5Offset], actual_dkSize);
-            CopyQkRowsIn(tensorKIn[actual_dkSize], gmK, kOffset, real_BT, HK);
+            DataCopy(tensorDkIn[CastInputOffset(actual_dkSize)], gmMm5[mm5Offset], actual_dkSize);
+            CopyQkRowsIn(tensorKIn[CastInputOffset(actual_dkSize)], gmK, kOffset, real_BT, HK);
             if constexpr (std::is_same<GType, float>::value) {
                 CopyGateWithPad(tensorGIn, gmG, gOffset, real_BT, BT);
                 CopyGateWithPad(tensorDgIn, gmDg, gOffset, real_BT, BT);
@@ -1197,11 +1205,11 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
             auto tensorDgTmp = tensorDgIn.template ReinterpretCast<float>();
             auto tensorDgOut = outQue2.AllocTensor<GType>();
 
-            Cast(tensorDkFp32, tensorDkIn[actual_dkSize], RoundMode::CAST_NONE, actual_dkSize);
-            Cast(tensorKFp32, tensorKIn[actual_dkSize], RoundMode::CAST_NONE, actual_dkSize);
+            GDN::A2FinalizeConvert(tensorDkFp32, tensorDkIn[CastInputOffset(actual_dkSize)], RoundMode::CAST_NONE, actual_dkSize);
+            GDN::A2FinalizeConvert(tensorKFp32, tensorKIn[CastInputOffset(actual_dkSize)], RoundMode::CAST_NONE, actual_dkSize);
             if constexpr (!std::is_same<GType, float>::value) {
-                Cast(tensorGFp32, tensorGIn[BT], RoundMode::CAST_NONE, real_BT_aligned);
-                Cast(tensorDgTmp, tensorDgIn[BT], RoundMode::CAST_NONE, real_BT_aligned);
+                GDN::A2FinalizeConvert(tensorGFp32, tensorGIn[BT], RoundMode::CAST_NONE, real_BT_aligned);
+                GDN::A2FinalizeConvert(tensorDgTmp, tensorDgIn[BT], RoundMode::CAST_NONE, real_BT_aligned);
             }
             PipeBarrier<PIPE_V>();
 
@@ -1266,7 +1274,7 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
             if constexpr (std::is_same<GType, float>::value) {
                 DataCopy(tensorDgOut, tensorDgTmp, BT);
             } else {
-                Cast(tensorDgOut, tensorDgTmp, RoundMode::CAST_RINT, BT);
+                GDN::A2FinalizeConvert(tensorDgOut, tensorDgTmp, RoundMode::CAST_RINT, BT);
             }
             PipeBarrier<PIPE_V>();
 
@@ -1283,18 +1291,18 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
             // dk += mm7 (从 wsMm7 读取, dk_state 仍在 UB)
             {
                 auto tensorMm7In = inQue2.AllocTensor<DataType>();
-                DataCopy(tensorMm7In[actual_dkSize], gmMm7[mm5Offset], actual_dkSize);
+                DataCopy(tensorMm7In[CastInputOffset(actual_dkSize)], gmMm7[mm5Offset], actual_dkSize);
                 inQue2.EnQue(tensorMm7In);
             }
             {
                 auto tensorMm7In = inQue2.DeQue<DataType>();
                 auto tensorMm7Fp32 = tensorMm7In.template ReinterpretCast<float>();
                 auto tensorDkOut = outQue1.AllocTensor<DataType>();
-                Cast(tensorMm7Fp32, tensorMm7In[actual_dkSize], RoundMode::CAST_NONE, actual_dkSize);
+                GDN::A2FinalizeConvert(tensorMm7Fp32, tensorMm7In[CastInputOffset(actual_dkSize)], RoundMode::CAST_NONE, actual_dkSize);
                 PipeBarrier<PIPE_V>();
                 Add(tensorDkFp32, tensorDkFp32, tensorMm7Fp32, actual_dkSize);
                 PipeBarrier<PIPE_V>();
-                Cast(tensorDkOut, tensorDkFp32, RoundMode::CAST_RINT, actual_dkSize);
+                GDN::A2FinalizeConvert(tensorDkOut, tensorDkFp32, RoundMode::CAST_RINT, actual_dkSize);
                 outQue1.EnQue(tensorDkOut);
                 inQue1.FreeTensor(tensorDkIn);
                 inQue2.FreeTensor(tensorMm7In);
@@ -1362,7 +1370,7 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
             CopyQkRowsIn(tensorKRaw, gmK, kOffset, real_BT, HK);
             inQue2.EnQue(tensorKRaw);
             tensorKRaw = inQue2.DeQue<DataType>();
-            Cast(tensorKResident, tensorKRaw, RoundMode::CAST_NONE, actual_dkSize);
+            GDN::A2FinalizeConvert(tensorKResident, tensorKRaw, RoundMode::CAST_NONE, actual_dkSize);
             PipeBarrier<PIPE_V>();
             inQue2.FreeTensor(tensorKRaw);
         }
@@ -1401,8 +1409,8 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
         auto tensorDgTmp = tensorDgIn.template ReinterpretCast<float>();
         auto tensorDgOut = outQue2.AllocTensor<GType>();
         if constexpr (!std::is_same<GType, float>::value) {
-            Cast(tensorGFp32, tensorGIn[BT], RoundMode::CAST_NONE, real_BT_aligned);
-            Cast(tensorDgTmp, tensorDgIn[BT], RoundMode::CAST_NONE, real_BT_aligned);
+            GDN::A2FinalizeConvert(tensorGFp32, tensorGIn[BT], RoundMode::CAST_NONE, real_BT_aligned);
+            GDN::A2FinalizeConvert(tensorDgTmp, tensorDgIn[BT], RoundMode::CAST_NONE, real_BT_aligned);
         }
         PipeBarrier<PIPE_V>();
 
@@ -1424,8 +1432,8 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
         // First half: dk_inner, k
         {
             auto tensorDkIn = inQue2.AllocTensor<DataType>();
-            auto tensorKIn = tensorDkIn[half_dkSize * 2];
-            DataCopy(tensorDkIn[half_dkSize], gmMm5[mm5Offset], first_dkSize);
+            auto tensorKIn = tensorDkIn[half_dkSize * (IS_FP32 ? 1 : 2)];
+            DataCopy(tensorDkIn[CastInputOffset(half_dkSize)], gmMm5[mm5Offset], first_dkSize);
             if (BT != 64) {
                 CopyQkRowsIn(tensorKIn[half_dkSize], gmK, kOffset, first_BT, HK);
             }
@@ -1434,12 +1442,12 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
         {
             auto tensorDkInFp16 = inQue2.DeQue<DataType>();
             auto tensorDkFp32 = tensorDkInFp16.template ReinterpretCast<float>();
-            auto tensorKInFp16 = tensorDkInFp16[half_dkSize * 2];
+            auto tensorKInFp16 = tensorDkInFp16[half_dkSize * (IS_FP32 ? 1 : 2)];
             auto tensorKFp32 = tensorKInFp16.template ReinterpretCast<float>();
 
-            Cast(tensorDkFp32, tensorDkInFp16[half_dkSize], RoundMode::CAST_NONE, first_dkSize);
+            GDN::A2FinalizeConvert(tensorDkFp32, tensorDkInFp16[CastInputOffset(half_dkSize)], RoundMode::CAST_NONE, first_dkSize);
             if (BT != 64) {
-                Cast(tensorKFp32, tensorKInFp16[half_dkSize], RoundMode::CAST_NONE, first_dkSize);
+                GDN::A2FinalizeConvert(tensorKFp32, tensorKInFp16[half_dkSize], RoundMode::CAST_NONE, first_dkSize);
             }
             PipeBarrier<PIPE_V>();
 
@@ -1476,8 +1484,8 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
             // Second half: dk_inner, k
             {
                 auto tensorDkIn = inQue2.AllocTensor<DataType>();
-                auto tensorKIn = tensorDkIn[half_dkSize * 2];
-                DataCopy(tensorDkIn[half_dkSize], gmMm5[mm5Offset + half_dkSize], second_dkSize);
+                auto tensorKIn = tensorDkIn[half_dkSize * (IS_FP32 ? 1 : 2)];
+                DataCopy(tensorDkIn[CastInputOffset(half_dkSize)], gmMm5[mm5Offset + half_dkSize], second_dkSize);
                 if (BT != 64) {
                     const uint64_t kSecondOffset = IS_BSND
                         ? kOffset + static_cast<uint64_t>(half_BT) * HK * K
@@ -1489,12 +1497,12 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
             {
                 auto tensorDkInFp16 = inQue2.DeQue<DataType>();
                 auto tensorDkFp32 = tensorDkInFp16.template ReinterpretCast<float>();
-                auto tensorKInFp16 = tensorDkInFp16[half_dkSize * 2];
+                auto tensorKInFp16 = tensorDkInFp16[half_dkSize * (IS_FP32 ? 1 : 2)];
                 auto tensorKFp32 = tensorKInFp16.template ReinterpretCast<float>();
 
-                Cast(tensorDkFp32, tensorDkInFp16[half_dkSize], RoundMode::CAST_NONE, second_dkSize);
+                GDN::A2FinalizeConvert(tensorDkFp32, tensorDkInFp16[CastInputOffset(half_dkSize)], RoundMode::CAST_NONE, second_dkSize);
                 if (BT != 64) {
-                    Cast(tensorKFp32, tensorKInFp16[half_dkSize], RoundMode::CAST_NONE, second_dkSize);
+                    GDN::A2FinalizeConvert(tensorKFp32, tensorKInFp16[half_dkSize], RoundMode::CAST_NONE, second_dkSize);
                 }
                 PipeBarrier<PIPE_V>();
 
@@ -1558,7 +1566,7 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
         if constexpr (std::is_same<GType, float>::value) {
             DataCopy(tensorDgOut, tensorDgTmp, BT);
         } else {
-            Cast(tensorDgOut, tensorDgTmp, RoundMode::CAST_RINT, BT);
+            GDN::A2FinalizeConvert(tensorDgOut, tensorDgTmp, RoundMode::CAST_RINT, BT);
         }
         PipeBarrier<PIPE_V>();
 
@@ -1574,13 +1582,13 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
         // dk += mm7 (从 wsMm7 读取, dk_state 仍在 UB)
         {
             auto tensorMm7In = inQue2.AllocTensor<DataType>();
-            DataCopy(tensorMm7In[actual_dkSize], gmMm7[mm5Offset], actual_dkSize);
+            DataCopy(tensorMm7In[CastInputOffset(actual_dkSize)], gmMm7[mm5Offset], actual_dkSize);
             inQue2.EnQue(tensorMm7In);
         }
         {
             auto tensorMm7In = inQue2.DeQue<DataType>();
             auto tensorMm7Fp32 = tensorMm7In.template ReinterpretCast<float>();
-            Cast(tensorMm7Fp32, tensorMm7In[actual_dkSize], RoundMode::CAST_NONE, actual_dkSize);
+            GDN::A2FinalizeConvert(tensorMm7Fp32, tensorMm7In[CastInputOffset(actual_dkSize)], RoundMode::CAST_NONE, actual_dkSize);
             PipeBarrier<PIPE_V>();
             Add(tensorDkSum, tensorDkSum, tensorMm7Fp32, actual_dkSize);
             PipeBarrier<PIPE_V>();
@@ -1588,7 +1596,7 @@ __aicore__ inline void ChunkBwdDqkwgVectorProcess<DataType, GType, IS_BSND>::Pro
         }
         if (h % scheduleRatio == scheduleRatio - 1) {
             auto tensorDkOut = outQue1.AllocTensor<DataType>();
-            Cast(tensorDkOut, tensorDkSum, RoundMode::CAST_RINT, actual_dkSize);
+            GDN::A2FinalizeConvert(tensorDkOut, tensorDkSum, RoundMode::CAST_RINT, actual_dkSize);
             outQue1.EnQue(tensorDkOut);
             inQue1.FreeTensor(tensorDkSum);
 

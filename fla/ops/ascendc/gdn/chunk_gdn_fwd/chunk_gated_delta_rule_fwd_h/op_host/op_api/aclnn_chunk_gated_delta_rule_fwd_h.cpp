@@ -248,10 +248,20 @@ static aclnnStatus CheckShape(ChunkGatedDeltaRuleFwdHParams params)
 static aclnnStatus CheckDtype(ChunkGatedDeltaRuleFwdHParams params)
 {
     auto inputDtype = params.k->GetDataType();
-    if (!(inputDtype == DataType::DT_FLOAT16 || inputDtype == DataType::DT_BF16)) {
+    const bool fp32 = inputDtype == DataType::DT_FLOAT;
+    if (!(inputDtype == DataType::DT_FLOAT16 || inputDtype == DataType::DT_BF16 || fp32)) {
         OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
             OP_NAME, "k", ge::TypeUtils::DataTypeToSerialString(inputDtype),
-            "k dtype must be float16 or bfloat16");
+            "k dtype must be float16, bfloat16 or float32");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (fp32 && (GetCurrentPlatformInfo().GetCurNpuArch() != NpuArch::DAV_2201 ||
+                 params.chunkSize != 64 || params.k->GetViewShape().GetDim(3) != 128 ||
+                 params.u->GetViewShape().GetDim(3) != 128 || params.gkOptional != nullptr ||
+                 (params.initialStateOptional != nullptr &&
+                  params.initialStateOptional->GetDataType() != DataType::DT_FLOAT))) {
+        OP_LOGE_WITHOUT_REPORT(OP_NAME,
+            "FP32 requires A2/A3, C64, K=V=128, scalar g and FP32 initial state");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!(params.w->GetDataType() == inputDtype && params.u->GetDataType() == inputDtype)) {

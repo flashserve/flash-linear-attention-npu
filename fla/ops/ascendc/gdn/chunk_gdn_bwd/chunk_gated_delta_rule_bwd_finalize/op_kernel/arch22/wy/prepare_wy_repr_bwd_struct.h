@@ -35,7 +35,7 @@ namespace GDN {
 // 每个 QK panel 末的 PIPE_ALL 完成借用区读写，批尾 release 后恢复 WY 使用。
 template <typename InputType, uint32_t KEY_DIM>
 struct PrepareWyReprBwdQkTailUbLayout {
-    static constexpr uint32_t ROWS_32 = 32;
+    static constexpr uint32_t ROWS_32 = sizeof(InputType) == sizeof(float) ? 16 : 32;
     static constexpr uint32_t DATA_BLOCK_BYTES_32 = 32;
     static constexpr uint32_t INPUT_BUFFER_BYTES_16K = 16 * 1024;
     static constexpr uint32_t CALC_BUFFER_BYTES_32K = 2 * INPUT_BUFFER_BYTES_16K;
@@ -86,7 +86,7 @@ struct PrepareWyReprBwdQkTailUbLayout {
                   "QK inputPong slices exceed the allocated buffer");
     static_assert(DQ_INPUT_OFFSET_BYTES + INPUT_TILE_BYTES == INPUT_BUFFER_BYTES_16K &&
                   GRAD_K_OFFSET_BYTES + FP32_TILE_BYTES == NORM_TILE_BYTES &&
-                  NORM_TILE_BYTES == CALC_BUFFER_BYTES_32K,
+                  NORM_TILE_BYTES <= CALC_BUFFER_BYTES_32K,
                   "QK input and fused gradient panels must retain their buffer composition");
     static_assert(INPUT_TILE_BYTES % DATA_BLOCK_BYTES_32 == 0 &&
                   FP32_TILE_BYTES % DATA_BLOCK_BYTES_32 == 0 &&

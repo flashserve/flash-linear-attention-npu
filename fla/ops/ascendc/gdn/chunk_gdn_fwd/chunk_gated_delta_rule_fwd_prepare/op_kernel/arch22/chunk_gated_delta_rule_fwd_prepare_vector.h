@@ -9,6 +9,17 @@
 namespace GdnUnifiedPrepare {
 template <typename InputT, bool Prepared, int V, int BT, int QkvLayout, bool QkNorm = false>
 class Vector {
+    template <class To, class From>
+    __aicore__ static inline void Convert(LocalTensor<To> out, LocalTensor<From> in,
+                                          RoundMode rounding, uint32_t count)
+    {
+        if constexpr (std::is_same_v<To, From>) {
+            DataCopy(out, in, count);
+        } else {
+            Cast(out, in, rounding, count);
+        }
+    }
+
     static constexpr uint32_t Half = kHeadsPerWindow / 2;
     static constexpr uint32_t KktRows = BT == 64 ? 64 : 32;
     static constexpr uint32_t KktBatchRows = Half * KktRows;
@@ -36,7 +47,12 @@ class Vector {
         "Norm full/tail indices require the dedicated 1024-byte context gap");
     static_assert(SelectZero + 32 <= NormIndices, "Norm indices overlap live KKT context");
     static_assert(SelectZero + 32 <= Local::kContextEnd, "KKT mask/zero exceed context");
-    static_assert(Local::kArena + KktBatchRows * BT * (2 * sizeof(float) + sizeof(InputT)) +
+    static constexpr bool Fp32 = std::is_same_v<InputT, float>;
+    static constexpr uint32_t KktCastBytes = Fp32 ? 0 : KktBatchRows * BT * sizeof(InputT);
+    static constexpr uint32_t KktMatrixBytes = KktBatchRows * BT * 2 * sizeof(float) + KktCastBytes;
+    static constexpr uint32_t RhsMatrixCount = Fp32 ? 1 : 2;
+    static constexpr uint32_t RhsBytes = 64 * V * (RhsMatrixCount * sizeof(InputT) + sizeof(float));
+    static_assert(Local::kArena + KktMatrixBytes +
         KktBatchRows * 8 * sizeof(float) <= Local::kUbBytes, "KKT rows exceed UB");
     static constexpr uint32_t RhsKCache = Local::kUbBytes - 64 * 128 * sizeof(float);
     static constexpr bool RetainD32 = BT == 64 && V == 128;
@@ -46,14 +62,14 @@ class Vector {
     static constexpr uint32_t D32Cache = RhsKCache - 2 * D32SlotBytes;
     static_assert(!RetainD32 || (Local::kArena + BT * BT * sizeof(float) <= D32Cache &&
         D32Cache + 2 * D32SlotBytes <= RhsKCache), "Final overlaps retained D32");
-    static_assert(!RetainD32 || Local::kLeaf + 64 * V * (2 * sizeof(InputT) + sizeof(float)) +
+    static_assert(!RetainD32 || Local::kLeaf + RhsBytes +
         64 * 8 * sizeof(float) <= D32Cache, "RHS broadcast overlaps retained D32");
-    static_assert(Local::kArena + KktBatchRows * BT * (2 * sizeof(float) + sizeof(InputT)) +
+    static_assert(Local::kArena + KktMatrixBytes +
         KktBatchRows * 8 * sizeof(float) <= RhsKCache, "KKT overlaps retained K cache");
     static_assert(Local::kLeaf + BT * BT * sizeof(InputT) <= Local::kArena &&
         Local::kArena + BT * BT * sizeof(float) <= 120 * 1024 &&
         120 * 1024 <= RhsKCache, "Final overlaps retained K cache");
-    static_assert(Local::kLeaf + 64 * V * (2 * sizeof(InputT) + sizeof(float)) <= RhsKCache,
+    static_assert(Local::kLeaf + RhsBytes <= RhsKCache,
         "RHS FP32 workspace overlaps retained K cache");
     static_assert(Local::kG + 2 * ContextBytes <= Local::kBeta &&
         Local::kBeta + 2 * ContextBytes <= InputBth && InputBth == 4096 &&
@@ -338,7 +354,6 @@ public:
     __aicore__ inline void Norm(const Chunk &c)
     {
         static_assert(QkNorm, "Norm is instantiated only for the feature path");
-        static_assert(sizeof(InputT) == 2, "Packed Norm requires FP16/BF16 input vectors");
         // 两槽Final都已发布；6/7只保护Cube的GM/L1，不能在Norm前等待。
         const uint32_t firstRows = (static_cast<uint32_t>(c.valid) + 1) / 2;
         const uint32_t begin = sub_ == 0 ? 0 : firstRows;
@@ -413,7 +428,7 @@ public:
                 DataCopyPad(input, rawK[offset], load, pad);
                 DataCopyPad(input[kindElements], rawQ[offset], load, pad);
                 r_.template Fence<HardEvent::MTE2_V>();
-                Cast(fp, input, RoundMode::CAST_NONE, rows * 128);
+                Convert(fp, input, RoundMode::CAST_NONE, rows * 128);
                 PipeBarrier<PIPE_V>();
                 Mul(square, fp, fp, rows * 128);
                 PipeBarrier<PIPE_V>();
@@ -436,7 +451,7 @@ public:
                 PipeBarrier<PIPE_V>();
                 Mul(fp[64], fp[64], work, 64, static_cast<uint8_t>(rows), {1, 1, 0, 16, 16, 1});
                 PipeBarrier<PIPE_V>();
-                Cast(input, fp, RoundMode::CAST_RINT, rows * 128);
+                Convert(input, fp, RoundMode::CAST_RINT, rows * 128);
                 PipeBarrier<PIPE_V>();
                 const uint64_t rsOffset = (c.batch * a_.hk + hk) * a_.tokens + c.row + begin;
                 DataCopyExtParams store{1, kindBytes, 0, 0, 0};
@@ -486,7 +501,7 @@ public:
                     const uint64_t offset = InputOffset<QkvLayout>(a_, c, hk, a_.hk, 128, row);
                     DataCopyPad(input, source[offset], load, pad);
                     r_.template Fence<HardEvent::MTE2_V>();
-                    Cast(fp, input, RoundMode::CAST_NONE, rows * 128);
+                    Convert(fp, input, RoundMode::CAST_NONE, rows * 128);
                     PipeBarrier<PIPE_V>();
                     Mul(square, fp, fp, rows * 128);
                     PipeBarrier<PIPE_V>();
@@ -510,7 +525,7 @@ public:
                     PipeBarrier<PIPE_V>();
                     Mul(fp[64], fp[64], work, 64, static_cast<uint8_t>(rows), {1, 1, 0, 16, 16, 1});
                     PipeBarrier<PIPE_V>();
-                    Cast(input, fp, RoundMode::CAST_RINT, rows * 128);
+                    Convert(input, fp, RoundMode::CAST_RINT, rows * 128);
                     PipeBarrier<PIPE_V>();
                     // Work广播读者已结束。一次Gather得到[h,AlignUp(tokens,8)]，padding仅读初始化Sum。
                     const uint32_t tableOffset = tokens == fullTokens ? 0 : NormIndexElements * sizeof(uint32_t);
@@ -835,8 +850,7 @@ public:
         auto score = r_.template UB<float>(Local::kArena);
         auto gate = r_.template UB<float>(Local::kArena + KktBatchRows * BT * 4);
         auto out = gate;
-        auto typed = r_.template UB<InputT>(Local::kArena + 2 * KktBatchRows * BT * 4);
-        auto brcb = r_.template UB<float>(Local::kArena + 2 * KktBatchRows * BT * 4 + KktBatchRows * BT * sizeof(InputT));
+        auto brcb = r_.template UB<float>(Local::kArena + KktMatrixBytes);
         auto triangleMask = r_.template UB<uint64_t>(TriangleMask);
         auto zero = r_.template UB<float>(SelectZero);
         r_.template Fence<HardEvent::MTE3_V>();
@@ -917,11 +931,14 @@ public:
                 // Select 复用 SDK 临时描述区，下一 head 使用前等待本次读取完成。
                 PipeBarrier<PIPE_V>();
             }
-            // 仍逐point保留FP32 -> InputT RINT -> FP32边界。
-            Cast(typed, out, RoundMode::CAST_RINT, batchRows * BT);
-            PipeBarrier<PIPE_V>();
-            Cast(out, typed, RoundMode::CAST_NONE, batchRows * BT);
-            PipeBarrier<PIPE_V>();
+            if constexpr (!Fp32) {
+                // Preserve the rounding boundary of the low-precision input paths.
+                auto typed = r_.template UB<InputT>(Local::kArena + 2 * KktBatchRows * BT * sizeof(float));
+                Convert(typed, out, RoundMode::CAST_RINT, batchRows * BT);
+                PipeBarrier<PIPE_V>();
+                Convert(out, typed, RoundMode::CAST_NONE, batchRows * BT);
+                PipeBarrier<PIPE_V>();
+            }
             for (uint32_t h = 0; h < count; ++h) {
                 for (uint32_t leafRow = 0; leafRow < rows; leafRow += 16) {
                     const uint32_t leafRows = static_cast<uint32_t>(Min(16, rows - leafRow));
@@ -1056,7 +1073,7 @@ public:
                 }
                 PipeBarrier<PIPE_V>();
                 if constexpr (Final) {
-                    Cast(typed, out, RoundMode::CAST_RINT, 4 * S * S);
+                    Convert(typed, out, RoundMode::CAST_RINT, 4 * S * S);
                     PipeBarrier<PIPE_V>();
                     r_.template Fence<HardEvent::V_MTE3>();
                     DataCopyExtParams cp{static_cast<uint16_t>(n0 + n1), 2 * S * sizeof(InputT), 0, 0, 0};
@@ -1081,7 +1098,7 @@ public:
         constexpr uint32_t MatrixBytes = Rows * V * sizeof(InputT);
         auto in = r_.template UB<InputT>(Local::kLeaf);
         auto out = r_.template UB<InputT>(Local::kLeaf + MatrixBytes);
-        auto fp = r_.template UB<float>(Local::kLeaf + 2 * MatrixBytes);
+        auto fp = r_.template UB<float>(Local::kLeaf + RhsMatrixCount * MatrixBytes);
         auto factor = r_.template UB<float>(Factor);
         auto k = Gm<InputT>(a_.k, a_.batch * a_.hk * a_.tokens * 128);
         auto v = Gm<InputT>(a_.v, a_.batch * a_.hv * a_.tokens * V);
@@ -1109,7 +1126,7 @@ public:
         }
         // V/K两kind统一迁移；不能让V的Brcb污染跨head/slot保留的K。
         auto broadcast = r_.template UB<float>(useKCache ? InputBth :
-            Local::kLeaf + 2 * MatrixBytes + Rows * V * 4);
+            Local::kLeaf + RhsBytes);
         auto cache = r_.template UB<float>(RhsKCache);
         for (uint32_t h = 0; h < count; ++h) {
             const uint32_t local = sub_ * Half + h;
@@ -1140,12 +1157,16 @@ public:
                         DataCopyPad(in, source[InputOffset<QkvLayout>(a_, c, sourceHead, sourceHeads, width, row)], load, pad);
                     }
                     r_.template Fence<HardEvent::MTE2_V>();
+                    if constexpr (Fp32) {
+                        // The FP32 output aliases the compute tile. Close its previous store before writing.
+                        r_.template Fence<HardEvent::MTE3_V>();
+                    }
                     if (cachedK) {
                         if (!kHit) {
-                            Cast(cache, in, RoundMode::CAST_NONE, rows * width);
+                            Convert(cache, in, RoundMode::CAST_NONE, rows * width);
                         }
                     } else {
-                        Cast(fp, in, RoundMode::CAST_NONE, rows * width);
+                        Convert(fp, in, RoundMode::CAST_NONE, rows * width);
                     }
                     PipeBarrier<PIPE_V>();
                     if (cachedK && !kHit) {
@@ -1159,9 +1180,11 @@ public:
                             {1, 1, 0, static_cast<uint8_t>(width / 8), static_cast<uint8_t>(width / 8), 1});
                     }
                     PipeBarrier<PIPE_V>();
-                    r_.template Fence<HardEvent::MTE3_V>();
-                    Cast(out, fp, RoundMode::CAST_RINT, rows * width);
-                    PipeBarrier<PIPE_V>();
+                    if constexpr (!Fp32) {
+                        r_.template Fence<HardEvent::MTE3_V>();
+                        Convert(out, fp, RoundMode::CAST_RINT, rows * width);
+                        PipeBarrier<PIPE_V>();
+                    }
                     r_.template Fence<HardEvent::V_MTE3>();
                     DataCopyExtParams store{static_cast<uint16_t>(rows), static_cast<uint32_t>(width * sizeof(InputT)), 0, 0, 0};
                     const uint64_t base = kind == 0 ? p_.vbOffset : p_.kbgOffset;

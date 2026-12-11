@@ -148,13 +148,13 @@ public:
 template <typename InputT, bool Prepared, int V, int BT, int QkvLayout, bool QkNorm = false>
 __aicore__ inline void Run(const Args &args)
 {
-    static_assert(sizeof(InputT) == 2, "GDN preserves its FP16/BF16 intermediate rounding");
+    static_assert(sizeof(InputT) == 2 || (std::is_same_v<InputT, float> && BT == 64 && V == 128));
     static_assert(V == 128 || V == 256);
     static_assert(BT == 64 || BT == 128);
     static_assert(QkvLayout == 0 || QkvLayout == 1);
     constexpr uint32_t Window = kHeadsPerWindow;
     const uint64_t g = args.hv / args.hk;
-    const auto p = MakeWorkspaceLayout(BT, V, g);
+    const auto p = MakeWorkspaceLayout(BT, V, g, sizeof(InputT));
     const uint64_t total = WorkItems(args.batch, args.nt, args.hk, g, BT);
     const uint64_t group = GroupId();
     if (group >= total) return; // 空物理组不建立资源、不 seed、不等待集合。

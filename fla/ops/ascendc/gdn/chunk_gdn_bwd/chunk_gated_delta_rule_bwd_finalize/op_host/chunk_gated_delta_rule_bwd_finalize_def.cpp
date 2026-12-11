@@ -7,19 +7,19 @@ public:
     explicit ChunkGatedDeltaRuleBwdFinalize(const char *name) : OpDef(name)
     {
         const std::initializer_list<ge::DataType> qTypes = {
-            ge::DT_BF16, ge::DT_BF16, ge::DT_FLOAT16,
+            ge::DT_BF16, ge::DT_BF16, ge::DT_FLOAT16, ge::DT_FLOAT,
         };
         const std::initializer_list<ge::DataType> scalarTypes = {
-            ge::DT_BF16, ge::DT_FLOAT, ge::DT_FLOAT,
+            ge::DT_BF16, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT,
         };
         const std::initializer_list<ge::DataType> floatTypes = {
-            ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT,
+            ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT,
         };
         const std::initializer_list<ge::DataType> indexTypes = {
-            ge::DT_INT64, ge::DT_INT64, ge::DT_INT64,
+            ge::DT_INT64, ge::DT_INT64, ge::DT_INT64, ge::DT_INT64,
         };
         const std::initializer_list<ge::Format> formats = {
-            ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
+            ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
         };
 
         this->Input("q")
@@ -107,6 +107,7 @@ public:
             .ExtendCfgInfo("coreType.value", "AiCore")
             .ExtendCfgInfo("aclnnSupport.value", "support_aclnn");
         this->AICore().AddConfig("ascend950", config);
+        config.PrecisionReduceFlag(false);
         this->AICore().AddConfig("ascend910b", config);
         this->AICore().AddConfig("ascend910_93", config);
     }

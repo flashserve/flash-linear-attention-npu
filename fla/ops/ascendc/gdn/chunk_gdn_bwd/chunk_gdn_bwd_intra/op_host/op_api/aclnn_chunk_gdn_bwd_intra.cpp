@@ -193,10 +193,12 @@ aclnnStatus Check(const Params &p)
         OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(OP_NAME, "q dtype", actual, "BF16 for HV/HK > 4 on A5");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (!(mainType == DataType::DT_BF16 || mainType == DataType::DT_FLOAT16)) {
+    const bool fp32 = arch22 && mainType == DataType::DT_FLOAT &&
+                      p.g->GetDataType() == DataType::DT_FLOAT && p.beta->GetDataType() == DataType::DT_FLOAT;
+    if (!(mainType == DataType::DT_BF16 || mainType == DataType::DT_FLOAT16 || fp32)) {
         OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(OP_NAME, "q",
             ge::TypeUtils::DataTypeToSerialString(mainType),
-            "q/k/v/A/d_o must be BF16 or FP16");
+            "q/k/v/A/d_o must be BF16, FP16, or FP32 with FP32 g/beta on A2/A3");
         return ACLNN_ERR_PARAM_INVALID;
     }
     const std::array<const aclTensor *, 7> mainTensors = {

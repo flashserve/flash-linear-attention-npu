@@ -210,7 +210,7 @@ public:
         uint32_t coreIdx = AscendC::GetBlockIdx();
         uint32_t coreNum = params.aicCoreNum; // CV 深融合 blockDim (cube/vector 共用)
         const uint64_t workspaceHeads = params.wsMm4Offset /
-            (uint64_t{2} * coreNum * params.BT * params.BT);
+            (sizeof(ElementC) * coreNum * params.BT * params.BT);
         using ScheduleIndex = typename DqkwgScheduleIndex<WIDE_SCHEDULE>::Type;
         const ScheduleIndex scheduleNumChunks = static_cast<ScheduleIndex>(params.numChunks);
         const ScheduleIndex scheduleRatio = static_cast<ScheduleIndex>(params.n_ratio);
@@ -591,8 +591,9 @@ __aicore__ inline void ChunkBwdDqkwgCubeProcess<DataType, GType, IS_BSND>::Proce
     using ArchTag = Arch::AtlasA2;
 #endif
     using DispatchPolicy = Gemm::MmadPingpong<ArchTag, true>;
-    using L1TileShape = tla::Shape<_128, _128, _256>;
-    using L0TileShape = tla::Shape<_128, _128, _128>;
+    static constexpr bool fp32 = std::is_same_v<DataType, float>;
+    using L1TileShape = std::conditional_t<fp32, tla::Shape<_128, _128, _128>, tla::Shape<_128, _128, _256>>;
+    using L0TileShape = std::conditional_t<fp32, tla::Shape<_128, _128, _64>, tla::Shape<_128, _128, _128>>;
 
     // V=256 makes Part1/3/4/5 use a 256-wide reduction dimension. TileGemmDirect is a single
     // 128-wide tile, so keep the fast direct path for V<=128 and use the tiled CATLASS path only

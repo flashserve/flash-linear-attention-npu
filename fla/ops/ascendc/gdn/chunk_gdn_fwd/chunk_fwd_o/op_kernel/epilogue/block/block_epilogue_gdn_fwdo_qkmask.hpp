@@ -235,9 +235,11 @@ public:
 
             AscendC::DataCopyParams aInputUbParams{(uint16_t)mActualThisSubBlock, (uint16_t)(nActual*sizeof(float)), 0, aInputDstStride};
             AscendC::DataCopyPadParams aInputUbPadParams{false, 0, 0, 0};
-            // UB->GM DataCopyPad advances the UB source by AlignUp(blockLen, 32B).
-            // For fp16/bf16 qk-mask rows this matches alignedNActual, so srcStride stays 0.
-            AscendC::DataCopyExtParams aOutputUbParams{(uint16_t)mActualThisSubBlock, (uint32_t)(nActual*sizeof(half)), 0, 0, 0};
+            // The UB tile uses a 16-element row alignment. DMA rounds its row bytes to 32.
+            constexpr uint32_t outputBlock = 32 / sizeof(AElementOutput);
+            const auto sourceStride = static_cast<uint32_t>(
+                (alignedNActual - CeilDiv(nActual, outputBlock) * outputBlock) / outputBlock);
+            AscendC::DataCopyExtParams aOutputUbParams{(uint16_t)mActualThisSubBlock, (uint32_t)(nActual*sizeof(AElementOutput)), sourceStride, 0, 0};
 
             AscendC::DataCopyParams gfloatUbParams{1, (uint16_t)(mActual*sizeof(float)), 0, 0};
             AscendC::DataCopyParams ghalfUbParams{1, (uint16_t)(mActual*sizeof(half)), 0, 0};
@@ -313,8 +315,17 @@ public:
             AscendC::Mul(outUbTensor, aUbTensor, gbrcUpUbTensor, mActualThisSubBlock * alignedNActual);
             AscendC::PipeBarrier<PIPE_V>();
 
-            if(std::is_same<AElementOutput, half>::value)
-            {
+            if constexpr (std::is_same_v<AElementOutput, float>) {
+                // C64 has at most 32 rows per AIV, so its FP32 mask fits in the 8 KiB typed slot.
+                AscendC::DataCopy(outUbFPTensor, outUbTensor, mActualThisSubBlock * alignedNActual);
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0 + pingpongFlag);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0 + pingpongFlag);
+                if (isContiguousFullTile) {
+                    AscendC::DataCopy(maskOutputThisSubBlock, outUbFPTensor, mActualThisSubBlock * nActual);
+                } else {
+                    AscendC::DataCopyPad(maskOutputThisSubBlock, outUbFPTensor, aOutputUbParams);
+                }
+            } else if constexpr (std::is_same_v<AElementOutput, half>) {
                 AscendC::Cast(outUbFPTensor, outUbTensor, AscendC::RoundMode::CAST_NONE, mActualThisSubBlock * alignedNActual);
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0 + pingpongFlag);
@@ -333,7 +344,7 @@ public:
             }
             pingpongFlag = 1 - pingpongFlag;
         }
-        else // mActualThisSubBlock  > 32 ; <=64
+        else if constexpr (!std::is_same_v<AElementOutput, float>) // C128
         {
             AscendC::ResetMask();
             AscendC::GlobalTensor<GElementInput> gInputThisSubBlock = gInput;

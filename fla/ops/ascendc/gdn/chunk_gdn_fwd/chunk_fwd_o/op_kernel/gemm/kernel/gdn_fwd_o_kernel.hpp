@@ -101,11 +101,13 @@ public:
 
     using DispatchPolicyTla = Gemm::MmadPingpongTlaMulti<ArchTag, true, false>;
     using L1TileShapeQKTla = Shape<_128, _128, _128>;
-    using L0TileShapeQKTla = L1TileShapeQKTla;
+    static constexpr bool Fp32 = std::is_same_v<INPUT_TYPE, float>;
+    // Change only the L0 K step to preserve the L1-Q reuse and the existing GM tile shape.
+    using L0TileShapeQKTla = std::conditional_t<Fp32, Shape<_128, _128, _64>, L1TileShapeQKTla>;
     using L1TileShapeV128Tla = Shape<_128, _128, _128>;
-    using L0TileShapeV128Tla = L1TileShapeV128Tla;
+    using L0TileShapeV128Tla = L0TileShapeQKTla;
     using L1TileShapeV256Tla = Shape<_128, _256, _128>;
-    using L0TileShapeV256Tla = Shape<_128, _256, _64>;
+    using L0TileShapeV256Tla = std::conditional_t<Fp32, Shape<_128, _256, _32>, Shape<_128, _256, _64>>;
     using QType = Gemm::GemmType<INPUT_TYPE, layout::RowMajor>;
     using KType = Gemm::GemmType<INPUT_TYPE, layout::ColumnMajor>;
     using AttenType = Gemm::GemmType<WORKSPACE_TYPE, layout::RowMajor>;
@@ -147,12 +149,12 @@ public:
         /* L0A_STAGES */ 2,
         /* L0B_STAGES */ 2>;
     using L1TileShapeOvlTla = Shape<_64, _128, _128>;
-    using L0TileShapeOvlTla = L1TileShapeOvlTla;
+    using L0TileShapeOvlTla = std::conditional_t<Fp32, Shape<_64, _128, _64>, L1TileShapeOvlTla>;
     using BlockMmadQKOvl = Gemm::Block::BlockMmadTlaPipelined<DispatchPolicyTlaOvl, L1TileShapeOvlTla, L0TileShapeOvlTla, INPUT_TYPE, INPUT_TYPE, WORKSPACE_TYPE, void, TileCopyQK>;
     using BlockMmadQHOvl = Gemm::Block::BlockMmadTlaPipelined<DispatchPolicyTlaOvl, L1TileShapeOvlTla, L0TileShapeOvlTla, INPUT_TYPE, INPUT_TYPE, WORKSPACE_TYPE, void, TileCopyQH>;
     using BlockMmadAttenVNEWOvl = Gemm::Block::BlockMmadTlaPipelined<DispatchPolicyTlaOvl, L1TileShapeOvlTla, L0TileShapeOvlTla, INPUT_TYPE, INPUT_TYPE, WORKSPACE_TYPE, void, TileCopyAttenVNEW>;
     using L1TileShapeOvl128Tla = Shape<_128, _128, _128>;
-    using L0TileShapeOvl128Tla = L1TileShapeOvl128Tla;
+    using L0TileShapeOvl128Tla = L0TileShapeQKTla;
     using BlockMmadQKOvl128 = Gemm::Block::BlockMmadTlaPipelined<DispatchPolicyTlaOvl, L1TileShapeOvl128Tla, L0TileShapeOvl128Tla, INPUT_TYPE, INPUT_TYPE, WORKSPACE_TYPE, void, TileCopyQK>;
     using BlockMmadQHOvl128 = Gemm::Block::BlockMmadTlaPipelined<DispatchPolicyTlaOvl, L1TileShapeOvl128Tla, L0TileShapeOvl128Tla, INPUT_TYPE, INPUT_TYPE, WORKSPACE_TYPE, void, TileCopyQH>;
     using BlockMmadAttenVNEWOvl128 = Gemm::Block::BlockMmadTlaPipelined<DispatchPolicyTlaOvl, L1TileShapeOvl128Tla, L0TileShapeOvl128Tla, INPUT_TYPE, INPUT_TYPE, WORKSPACE_TYPE, void, TileCopyAttenVNEW>;

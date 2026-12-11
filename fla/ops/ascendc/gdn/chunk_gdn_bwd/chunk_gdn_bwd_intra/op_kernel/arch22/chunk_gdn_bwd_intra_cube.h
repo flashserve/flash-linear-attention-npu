@@ -16,14 +16,15 @@
 namespace GDN::Arch22 {
 template <typename MainT, uint32_t G>
 class ChunkGdnBwdIntraCube {
+    using Memory = IntraMemoryLayout<sizeof(MainT)>;
     using Arch = Catlass::Arch::AtlasA2;
     template <class BLayout>
     using Copy = Catlass::Gemm::Tile::PackedTileCopyTla<Arch, MainT,
         Catlass::layout::RowMajor, MainT, BLayout, MainT, Catlass::layout::RowMajor>;
     using RowCopy = Copy<Catlass::layout::RowMajor>;
     using ScoreCopy = Copy<Catlass::layout::ColumnMajor>;
-    static_assert(sizeof(MainT) == 2, "Main dtype must be FP16/BF16");
-    static_assert(L1_SCORE_BYTES + MAX_HEADS_PER_WORK * L1_HEAD_BYTES <= Arch::L1_SIZE, "L1 budget exceeded");
+    static_assert(sizeof(MainT) == sizeof(uint16_t) || std::is_same_v<MainT, float>);
+    static_assert(Memory::L1_SCORE_BYTES + Memory::MAX_HEADS_PER_WORK * Memory::L1_HEAD_BYTES <= Arch::L1_SIZE, "L1 budget exceeded");
     static_assert(CHUNK_TOKENS * HEAD_DIM * sizeof(MainT) <= Arch::L0A_SIZE, "L0A budget exceeded");
     static_assert(HEAD_DIM * HEAD_DIM * sizeof(MainT) <= Arch::L0B_SIZE, "L0B budget exceeded");
     static_assert(CHUNK_TOKENS * HEAD_DIM * sizeof(float) <= Arch::L0C_SIZE, "L0C budget exceeded");
@@ -47,6 +48,7 @@ public:
     __aicore__ inline void Process()
     {
         const int64_t core = AscendC::GetBlockIdx();
+        if constexpr (Memory::FP32) AscendC::SetHF32Mode(false);
         Catlass::Arch::Resource<Arch> resource;
         for (int64_t work = core; work < t_->workCount; work += t_->blockDim) {
             ChunkGdnBwdIntraWorkMeta m;
@@ -69,10 +71,10 @@ public:
                 auto score = tla::MakeTensor(ws_[Record(core, t_->cg, r) + S_OFFSET],
                     tla::MakeLayout<MainT, Catlass::layout::RowMajor>(CHUNK_TOKENS, CHUNK_TOKENS),
                     Catlass::Arch::PositionGM{});
-                auto kL1 = LoadA<ScoreCopy>(resource, kGm, r * L1_SCORE_HEAD_BYTES, CHUNK_TOKENS, HEAD_DIM,
+                auto kL1 = LoadA<ScoreCopy>(resource, kGm, r * Memory::L1_SCORE_HEAD_BYTES, CHUNK_TOKENS, HEAD_DIM,
                     m.validTokens, HEAD_DIM);
                 auto qL1 = LoadB<ScoreCopy>(resource, qGm,
-                    t_->cg * L1_SCORE_HEAD_BYTES + r * L1_SCORE_HEAD_BYTES, HEAD_DIM, CHUNK_TOKENS, HEAD_DIM, m.validTokens);
+                    t_->cg * Memory::L1_SCORE_HEAD_BYTES + r * Memory::L1_SCORE_HEAD_BYTES, HEAD_DIM, CHUNK_TOKENS, HEAD_DIM, m.validTokens);
                 Multiply<ScoreCopy>(resource, kL1, qL1, score,
                     m.validTokens, m.validTokens, HEAD_DIM);
                 Notify<PIPE_FIX>(static_cast<uint16_t>(r));
@@ -89,7 +91,7 @@ public:
                 const uint64_t aOffset = ((static_cast<uint64_t>(m.batch) * t_->valueHeads + hv)
                     * t_->seqlen + m.tokenStart) * CHUNK_TOKENS;
                 const uint64_t rec = Record(core, t_->cg, r);
-                const uint32_t base = L1_SCORE_BYTES + r * L1_HEAD_BYTES;
+                const uint32_t base = Memory::L1_SCORE_BYTES + r * Memory::L1_HEAD_BYTES;
                 auto aGm = Matrix(a_, aOffset, CHUNK_TOKENS);
                 auto kGm = Matrix(ws_, rec + K_OFFSET, HEAD_DIM);
                 auto vGm = Matrix(ws_, rec + V_OFFSET, HEAD_DIM);
@@ -98,13 +100,13 @@ public:
                 auto aL1 = tla::MakeTensor(resource.l1Buf.template GetBufferByByte<MainT>(base),
                     tla::MakeLayout<MainT, typename RowCopy::LayoutTagL1A>(uint32_t(CHUNK_TOKENS), uint32_t(CHUNK_TOKENS)),
                     Catlass::Arch::PositionL1{});
-                auto kL1 = LoadB<RowCopy>(resource, kGm, base + L1_K_OFFSET, CHUNK_TOKENS, HEAD_DIM,
+                auto kL1 = LoadB<RowCopy>(resource, kGm, base + Memory::L1_K_OFFSET, CHUNK_TOKENS, HEAD_DIM,
                     m.validTokens, HEAD_DIM);
-                auto vL1 = LoadB<RowCopy>(resource, vGm, base + L1_V_OFFSET, CHUNK_TOKENS, HEAD_DIM,
+                auto vL1 = LoadB<RowCopy>(resource, vGm, base + Memory::L1_V_OFFSET, CHUNK_TOKENS, HEAD_DIM,
                     m.validTokens, HEAD_DIM);
-                auto dL1 = LoadA<RowCopy>(resource, dGm, base + L1_D_OFFSET, CHUNK_TOKENS, CHUNK_TOKENS,
+                auto dL1 = LoadA<RowCopy>(resource, dGm, base + Memory::L1_D_OFFSET, CHUNK_TOKENS, CHUNK_TOKENS,
                     m.validTokens, m.validTokens);
-                auto oL1 = tla::MakeTensor(resource.l1Buf.template GetBufferByByte<MainT>(base + L1_DO_OFFSET),
+                auto oL1 = tla::MakeTensor(resource.l1Buf.template GetBufferByByte<MainT>(base + Memory::L1_DO_OFFSET),
                     tla::MakeLayout<MainT, typename RowCopy::LayoutTagL1B>(uint32_t(CHUNK_TOKENS), uint32_t(HEAD_DIM)),
                     Catlass::Arch::PositionL1{});
                 auto wGm = Matrix(w_, out, HEAD_DIM);
@@ -123,25 +125,25 @@ private:
         const uint64_t hv = m.hvBegin + r;
         const uint64_t token = (static_cast<uint64_t>(m.batch) * t_->valueHeads + hv)
             * t_->seqlen + m.tokenStart;
-        const uint32_t base = L1_SCORE_BYTES + r * L1_HEAD_BYTES;
+        const uint32_t base = Memory::L1_SCORE_BYTES + r * Memory::L1_HEAD_BYTES;
         auto aGm = Matrix(a_, token * CHUNK_TOKENS, CHUNK_TOKENS);
         auto oGm = Matrix(dO_, token * HEAD_DIM, HEAD_DIM);
         LoadA<RowCopy, false>(res, aGm, base, CHUNK_TOKENS, CHUNK_TOKENS, m.validTokens, m.validTokens);
-        LoadB<RowCopy, false>(res, oGm, base + L1_DO_OFFSET, CHUNK_TOKENS, HEAD_DIM, m.validTokens, HEAD_DIM);
+        LoadB<RowCopy, false>(res, oGm, base + Memory::L1_DO_OFFSET, CHUNK_TOKENS, HEAD_DIM, m.validTokens, HEAD_DIM);
     }
 
-    static_assert(L0_SLOTS * L0A_SLOT_BYTES <= Arch::L0A_SIZE, "Triplet L0A budget exceeded");
-    static_assert(L0_SLOTS * L0B_SLOT_BYTES <= Arch::L0B_SIZE, "Triplet L0B budget exceeded");
-    static_assert(L0_SLOTS * L0C_TILE_BYTES <= Arch::L0C_SIZE, "Triplet L0C budget exceeded");
+    static_assert(Memory::L0_SLOTS * Memory::L0A_SLOT_BYTES <= Arch::L0A_SIZE, "Triplet L0A budget exceeded");
+    static_assert(Memory::L0_SLOTS * Memory::L0B_SLOT_BYTES <= Arch::L0B_SIZE, "Triplet L0B budget exceeded");
+    static_assert(Memory::L0_SLOTS * Memory::L0C_TILE_BYTES <= Arch::L0C_SIZE, "Triplet L0C budget exceeded");
 
     template <class A, class B>
     __aicore__ inline void PreloadOperands(Catlass::Arch::Resource<Arch> &res,
         A &a, B &b, uint32_t slot, uint32_t cubeM, uint32_t k)
     {
-        auto l0a = tla::MakeTensor(res.l0ABuf.template GetBufferByByte<MainT>(slot * L0A_SLOT_BYTES),
+        auto l0a = tla::MakeTensor(res.l0ABuf.template GetBufferByByte<MainT>(slot * Memory::L0A_SLOT_BYTES),
             tla::MakeLayout<MainT, typename RowCopy::LayoutTagL0A>(cubeM, k),
             Catlass::Arch::PositionL0A{});
-        auto l0b = tla::MakeTensor(res.l0BBuf.template GetBufferByByte<MainT>(slot * L0B_SLOT_BYTES),
+        auto l0b = tla::MakeTensor(res.l0BBuf.template GetBufferByByte<MainT>(slot * Memory::L0B_SLOT_BYTES),
             tla::MakeLayout<MainT, typename RowCopy::LayoutTagL0B>(k, HEAD_DIM),
             Catlass::Arch::PositionL0B{});
         auto at = tla::GetTile(a, tla::MakeCoord(0, 0), tla::MakeShape(cubeM, k));
@@ -162,13 +164,13 @@ private:
         PreloadOperands(res, a, b, 0, cubeM, m);
         for (uint32_t index = 0; index < 3; ++index) {
             const uint32_t slot = index & 1U;
-            auto l0a = tla::MakeTensor(res.l0ABuf.template GetBufferByByte<MainT>(slot * L0A_SLOT_BYTES),
+            auto l0a = tla::MakeTensor(res.l0ABuf.template GetBufferByByte<MainT>(slot * Memory::L0A_SLOT_BYTES),
                 tla::MakeLayout<MainT, typename RowCopy::LayoutTagL0A>(cubeM, m),
                 Catlass::Arch::PositionL0A{});
-            auto l0b = tla::MakeTensor(res.l0BBuf.template GetBufferByByte<MainT>(slot * L0B_SLOT_BYTES),
+            auto l0b = tla::MakeTensor(res.l0BBuf.template GetBufferByByte<MainT>(slot * Memory::L0B_SLOT_BYTES),
                 tla::MakeLayout<MainT, typename RowCopy::LayoutTagL0B>(m, HEAD_DIM),
                 Catlass::Arch::PositionL0B{});
-            auto l0c = tla::MakeTensor(res.l0CBuf.template GetBufferByByte<float>(slot * L0C_TILE_BYTES),
+            auto l0c = tla::MakeTensor(res.l0CBuf.template GetBufferByByte<float>(slot * Memory::L0C_TILE_BYTES),
                 tla::MakeLayoutL0C(cubeM, HEAD_DIM), Catlass::Arch::PositionL0C{});
             Fence<AscendC::HardEvent::MTE1_M>();
             Catlass::Gemm::Tile::TileMmadTla<Arch, MainT, typename RowCopy::LayoutTagL1A> mma;

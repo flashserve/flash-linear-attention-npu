@@ -415,10 +415,11 @@ ge::graphStatus Tiling(gert::TilingContext *context,
     }
     const int qKey = DTypeKey(qDesc->GetDataType());
     const int gKey = DTypeKey(gDesc->GetDataType());
-    if (qKey != TPL_BF16 && (qKey != TPL_FP16 || gKey != TPL_FP32 ||
+    const bool fp32 = qKey == TPL_FP32;
+    if (qKey != TPL_BF16 && ((qKey != TPL_FP16 && !fp32) || gKey != TPL_FP32 ||
         tiling->V != V_SIZE_128 || tiling->chunkSize != CHUNK_SIZE_64 ||
-        ((useL2NormValue || useBetaSigmoidValue) && useExp2Value) || stateVFirstValue)) {
-        OP_LOGE_FOR_INVALID_DTYPE(OP_NAME, "q", "FP16", "basic C64/V128 with FP32 gate and K-first state");
+        ((fp32 || useL2NormValue || useBetaSigmoidValue) && useExp2Value) || stateVFirstValue)) {
+        OP_LOGE_FOR_INVALID_DTYPE(OP_NAME, "q", "FP16/FP32", "C64/V128 with FP32 gate and K-first state");
         return ge::GRAPH_FAILED;
     }
     decltype(qDesc) mainDescs[] = {qDesc, kDesc, vDesc, vNewDesc, dODesc, duDesc,
@@ -506,7 +507,8 @@ ge::graphStatus Tiling(gert::TilingContext *context,
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(OP_NAME, "state/workspace factors", actual.c_str(), "positive factors with product <= INT64_MAX on A2/A3");
         return ge::GRAPH_FAILED;
     }
-    const GDN::A2FinalizeWorkspaceLayout layout(*tiling, blockDim, gKey == TPL_FP32);
+    const auto elementBytes = fp32 ? sizeof(float) : sizeof(uint16_t);
+    const GDN::A2FinalizeWorkspaceLayout layout(*tiling, blockDim, gKey == TPL_FP32, elementBytes);
     const uint64_t systemWorkspace = platform.GetLibApiWorkSpaceSize();
     if (layout.totalBytes > std::numeric_limits<size_t>::max() - systemWorkspace) {
         const std::string actual = "operator=" + std::to_string(layout.totalBytes) +

@@ -290,6 +290,11 @@ public:
         tiling_.vHeadDim = static_cast<int64_t>(vShape.GetDim(CHUNK_FWD_O_DIM_HEAD_DIM));
         tiling_.scale = static_cast<float>(ctx_.scale);
         tiling_.chunkSize = ctx_.chunkSize;
+        if (ctx_.dataType == CHUNK_FWD_O_DTYPE_FP32 &&
+            (!ctx_.isA2 || ctx_.useExp2 || ctx_.gDataType != CHUNK_FWD_O_DTYPE_FP32 ||
+             ctx_.chunkSize != 64 || tiling_.kHeadDim != 128 || tiling_.vHeadDim != 128)) {
+            return ge::GRAPH_FAILED;
+        }
         tiling_.dataType = ctx_.dataType;
         tiling_.gDataType = ctx_.gDataType;
 

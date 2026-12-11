@@ -69,7 +69,12 @@ ge::graphStatus Tiling4ChunkFwdO(gert::TilingContext *context)
 
     ge::DataType qDtype = qInputDesc->GetDataType();
     ge::DataType gDtype = gInputDesc->GetDataType();
-    int64_t dataType = (qDtype == ge::DT_BF16) ? CHUNK_FWD_O_DTYPE_BF16 : CHUNK_FWD_O_DTYPE_FP16;
+    int64_t dataType = CHUNK_FWD_O_DTYPE_FP16;
+    if (qDtype == ge::DT_BF16) {
+        dataType = CHUNK_FWD_O_DTYPE_BF16;
+    } else if (qDtype == ge::DT_FLOAT) {
+        dataType = CHUNK_FWD_O_DTYPE_FP32;
+    }
     int64_t gDataType = CHUNK_FWD_O_DTYPE_FP32;
     if (gDtype == ge::DT_BF16) {
         gDataType = CHUNK_FWD_O_DTYPE_BF16;

@@ -105,6 +105,13 @@ __aicore__ inline void ChunkFwdODispatch(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADD
     if constexpr (!UseExp2 && !OutputTokenFirst) {
 #endif
         using WorkspaceT = float;
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+        if (tilingData->dataType == CHUNK_FWD_O_DTYPE_FP32) {
+            ChunkFwdOKernelImpl<float, float, WorkspaceT, OutputTokenFirst>(q, k, v, h, g, cuSeqlens,
+                                                                          chunkOffsets, o, userWorkspace, tilingData);
+            return;
+        }
+#endif
         if (tilingData->dataType == CHUNK_FWD_O_DTYPE_BF16) {
             if (tilingData->gDataType == CHUNK_FWD_O_DTYPE_FP32) {
                 ChunkFwdOKernelImpl<bfloat16_t, float, WorkspaceT, OutputTokenFirst>(q, k, v, h, g, cuSeqlens, chunkOffsets, o,

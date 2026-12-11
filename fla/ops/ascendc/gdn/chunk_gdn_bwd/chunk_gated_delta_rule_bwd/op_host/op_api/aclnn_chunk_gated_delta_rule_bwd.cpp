@@ -587,17 +587,17 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
     if (info.sequenceMajor) {
         // DataCopyExtParams expresses the GM row gap in bytes. The same
         // bound protects public input gathers and gradient output scatters.
-        constexpr uint64_t ROW_BYTES = DIM_128 * sizeof(uint16_t);
-        constexpr uint64_t MAX_HEADS =
-            std::numeric_limits<uint32_t>::max() / ROW_BYTES + 1;
-        const std::string expectedHeads = "<= " + std::to_string(MAX_HEADS) +
+        const uint64_t rowBytes = DIM_128 * (params.q->GetDataType() == DataType::DT_FLOAT ?
+                                             sizeof(float) : sizeof(uint16_t));
+        const uint64_t maxHeads = std::numeric_limits<uint32_t>::max() / rowBytes + 1;
+        const std::string expectedHeads = "<= " + std::to_string(maxHeads) +
             " for the uint32_t GM row gap in layout=" + params.layout;
-        if (static_cast<uint64_t>(info.hk) > MAX_HEADS) {
+        if (static_cast<uint64_t>(info.hk) > maxHeads) {
             OP_LOGE_FOR_INVALID_VALUE("aclnnChunkGatedDeltaRuleBwd", "q/k/dq/dk.HK",
                                       std::to_string(info.hk), expectedHeads);
             return ACLNN_ERR_PARAM_INVALID;
         }
-        if (static_cast<uint64_t>(info.hv) > MAX_HEADS) {
+        if (static_cast<uint64_t>(info.hv) > maxHeads) {
             OP_LOGE_FOR_INVALID_VALUE("aclnnChunkGatedDeltaRuleBwd", "v/dv.HV",
                                       std::to_string(info.hv), expectedHeads);
             return ACLNN_ERR_PARAM_INVALID;
@@ -605,13 +605,13 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
         uint64_t remaining = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
         for (uint64_t factor : {static_cast<uint64_t>(info.batch),
                                 static_cast<uint64_t>(info.tokens),
-                                static_cast<uint64_t>(info.hv), ROW_BYTES}) {
+                                static_cast<uint64_t>(info.hv), rowBytes}) {
             if (factor > remaining) {
                 const std::string actual = "B=" + std::to_string(info.batch) +
                     ", T=" + std::to_string(info.tokens) + ", HV=" + std::to_string(info.hv);
                 OP_LOGE_FOR_INVALID_VALUES_WITH_REASON("aclnnChunkGatedDeltaRuleBwd",
                     "v/dv byte address", actual,
-                    "layout=" + std::string(params.layout) + " requires B*T*HV*128*2 <= INT64_MAX");
+                    "layout=" + std::string(params.layout) + " requires B*T*HV*rowBytes <= INT64_MAX");
                 return ACLNN_ERR_PARAM_INVALID;
             }
             remaining /= factor;
@@ -619,10 +619,11 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
     }
     const DataType dtype = params.q->GetDataType();
     const bool fp16 = dtype == DataType::DT_FLOAT16 && IsDav2201Device();
-    if (dtype != DataType::DT_BF16 && !fp16) {
+    const bool fp32 = dtype == DataType::DT_FLOAT && IsDav2201Device();
+    if (dtype != DataType::DT_BF16 && !fp16 && !fp32) {
         OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
             OP_NAME, "q", ge::TypeUtils::DataTypeToSerialString(dtype),
-            "expected BF16 or FP16 on DAV_2201");
+            "expected BF16 or FP16/FP32 on DAV_2201");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!(params.k->GetDataType() == dtype && params.v->GetDataType() == dtype &&
@@ -635,10 +636,10 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
             "main tensors must all match q dtype");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (fp16 && (params.useExp2 || params.stateVFirst)) {
+    if ((fp16 || fp32) && (params.useExp2 || params.stateVFirst)) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-            OP_NAME, "FP16 flags", "enabled",
-            "FP16 requires natural exponential and K-first state");
+            OP_NAME, "FP16/FP32 flags", "enabled",
+            "FP16/FP32 requires natural exponential and K-first state");
         return ACLNN_ERR_PARAM_INVALID;
     }
     const bool validGType = params.g->GetDataType() == DataType::DT_BF16 ||
@@ -934,8 +935,8 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
     const aclTensor *qHead = params.q;
     const aclTensor *kHead = params.k;
     const aclTensor *vHead = params.v;
-    const bool fp16 = qHead->GetDataType() == DataType::DT_FLOAT16;
-    const bool useFp32Gate = fp16 || params.g->GetDataType() == DataType::DT_FLOAT ||
+    const bool usePreloadState = qHead->GetDataType() != DataType::DT_BF16;
+    const bool useFp32Gate = usePreloadState || params.g->GetDataType() == DataType::DT_FLOAT ||
                              params.beta->GetDataType() == DataType::DT_FLOAT;
     const DataType gateType = useFp32Gate ? DataType::DT_FLOAT : DataType::DT_BF16;
     const aclTensor *initialStateKv = params.initialState;
@@ -1029,9 +1030,8 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
     }
 
     std::array<const aclTensor *, 3> fwdHResult{};
-    if (fp16) {
-        // Recompute the state in the existing FP16 Cube pipeline. This stage
-        // accepts head-major K and preserves FP32 initial state on input.
+    if (usePreloadState) {
+        // FP16/FP32 state recompute takes head-major K and preserves FP32 initial state.
         const aclTensor *kForState = info.sequenceMajor
             ? TransposeContiguous(kHead, {0, 2, 1, 3}, executorPtr) : kHead;
         const int64_t seqCount = params.cuSeqlens == nullptr
@@ -1040,7 +1040,7 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
         const aclTensor *unusedFinalState = executorPtr->AllocTensor(
             MakeShape({seqCount, info.hv, info.keyDim, info.valueDim}), stateType, Format::FORMAT_ND);
         if (kForState == nullptr || unusedFinalState == nullptr) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: FP16 state stage setup failed.", __func__);
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: state recompute setup failed.", __func__);
             return ACLNN_ERR_INNER_NULLPTR;
         }
         fwdHResult = l0op::ChunkGatedDeltaRuleFwdH(

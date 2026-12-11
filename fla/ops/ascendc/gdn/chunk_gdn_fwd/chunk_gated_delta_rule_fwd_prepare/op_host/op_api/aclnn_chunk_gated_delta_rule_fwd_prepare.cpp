@@ -161,10 +161,12 @@ static aclnnStatus CheckNotNull(const ChunkGatedDeltaRuleFwdPrepareParams &param
 
 static aclnnStatus CheckDtype(const ChunkGatedDeltaRuleFwdPrepareParams &params)
 {
-    if (params.q->GetDataType() != DataType::DT_BF16) {
+    const auto dtype = params.q->GetDataType();
+    const bool fp32 = dtype == DataType::DT_FLOAT && IsA2PrepareSoc();
+    if (!(dtype == DataType::DT_BF16 || fp32)) {
         OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
             OP_NAME, "q", ge::TypeUtils::DataTypeToSerialString(params.q->GetDataType()),
-            "q must be bfloat16");
+            "q must be bfloat16, or float32 on DAV_2201");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (params.k->GetDataType() != params.q->GetDataType()) {
@@ -389,6 +391,11 @@ static aclnnStatus CheckShape(const ChunkGatedDeltaRuleFwdPrepareParams &params)
     const int64_t K = qShape.GetDim(3);
     const int64_t HV = vShape.GetDim(1);
     const int64_t V = vShape.GetDim(3);
+    if (params.q->GetDataType() == DataType::DT_FLOAT &&
+        (K != 128 || V != 128 || params.chunkSize != 64 || params.useExp2)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "q", "FP32 Prepare requires K=V=128, C64 and useExp2=false");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
     if (IsA2PrepareSoc()) {
         if (!(B > 0 && HK > 0 && HV > 0 && T > 0)) {
             OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(

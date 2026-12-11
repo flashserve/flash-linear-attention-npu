@@ -85,6 +85,7 @@ public:
 
     __aicore__ inline void Process()
     {
+        if constexpr (std::is_same_v<DT, float>) AscendC::SetHF32Mode(false);
         Catlass::Arch::Resource<ArchTag> resource;
         AscendC::LocalTensor<DT> kResident[K_RESIDENT_BUFFER_COUNT] = {
             resource.l1Buf.template GetBufferByByte<DT>(K_RESIDENT_OFFSET),
@@ -502,8 +503,9 @@ private:
 
     static constexpr uint32_t BUFFER_COUNT_2 = 2;
     static constexpr uint32_t K_DIM = 128;
-    static constexpr uint32_t CHUNK_MAX = 128;
-    static constexpr uint32_t L0_K_TILE = V_DIM == 256 ? 64 : K_DIM;
+    static constexpr bool FP32 = std::is_same_v<DT, float>;
+    static constexpr uint32_t CHUNK_MAX = FP32 ? 64 : 128;
+    static constexpr uint32_t L0_K_TILE = (FP32 || V_DIM == 256) ? 64 : K_DIM;
 
     static constexpr auto L1A_LAYOUT_K =
         tla::MakeLayout<DT, LayoutTagL1A_DvState>(tla::Int<CHUNK_MAX>{}, tla::Int<K_DIM>{});
@@ -541,8 +543,11 @@ private:
     static_assert(L1_USED_BYTES <= L1_TOTAL_BYTES, "chunk_gated_delta_rule_bwd_dhu cube L1 usage exceeds 512KB.");
 
     static constexpr uint32_t L0_BUFFER_COUNT = BUFFER_COUNT_2;
-    static constexpr uint32_t L0A_TILE_BYTES = CHUNK_MAX * L0_K_TILE * sizeof(DT);
+    // TermQ/TermW have M=K_DIM even when the token tile is C64.
+    static constexpr uint32_t L0A_TILE_BYTES = K_DIM * L0_K_TILE * sizeof(DT);
     static constexpr uint32_t L0B_TILE_BYTES = L0_K_TILE * V_DIM * sizeof(DT);
+    static_assert(L0A_TILE_BYTES * L0_BUFFER_COUNT <= ArchTag::L0A_SIZE);
+    static_assert(L0B_TILE_BYTES * L0_BUFFER_COUNT <= ArchTag::L0B_SIZE);
     static constexpr uint32_t L0C_MAX_BUFFER_COUNT = BUFFER_COUNT_2;
     static constexpr uint32_t L0C_TILE_BYTES = K_DIM * V_DIM * sizeof(ElementAccumulator);
     static constexpr bool ENABLE_L0C_DOUBLE_BUFFER = L0C_TILE_BYTES * L0C_MAX_BUFFER_COUNT <= ArchTag::L0C_SIZE;
