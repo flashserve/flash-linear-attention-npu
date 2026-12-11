@@ -127,14 +127,16 @@ class KcpContractTests(unittest.TestCase):
         def gather(peers, local, *, group):
             self.assertEqual(local.dtype, torch.int64)
             self.assertEqual(local.ndim, 1)
-            self.assertEqual(local.numel(), 9)
+            self.assertEqual(local.numel(), 10)
             peers[0].copy_(local)
             peers[1].copy_(local)
             if mismatch:
-                peers[1][-1] += 1
+                peers[1][-2] += 1
+            if relay_mismatch:
+                peers[1][-1] = 0
 
         group = object()
-        mismatch = False
+        mismatch = relay_mismatch = False
         with (patch.object(dist, "get_backend", return_value="gloo"),
               patch.object(dist, "get_world_size", return_value=2),
               patch.object(dist, "all_gather", side_effect=gather) as collect,
@@ -143,6 +145,13 @@ class KcpContractTests(unittest.TestCase):
                 flash._agree_forward(group, (-0.0, False, 17, -2.5), None)
             diagnose.assert_not_called()
             self.assertEqual(collect.call_args.args[1].tolist()[:4], [0, 0, 0, 17])
+            self.assertTrue(flash._agree_forward(group, (0.5, False, 17, -2.5), None,
+                                                 relay_eligible=True))
+            relay_mismatch = True
+            self.assertFalse(flash._agree_forward(group, (0.5, False, 17, -2.5), None,
+                                                  relay_eligible=True))
+            diagnose.assert_not_called()
+            relay_mismatch = False
             mismatch = True
             flash._agree_forward(group, (0.5, False, 17, -2.5), None, batch_id=4, exchange_mode=1, save_policy=1)
             diagnose.assert_called_once_with(group, (4, 1, 1, (0.5, False, 17, -2.5)), None)
@@ -262,10 +271,10 @@ class KcpContractTests(unittest.TestCase):
         post = torch.tensor([1], dtype=torch.int64)
         output = object()
         state = SimpleNamespace(handle=1, device=torch.device("cpu"), stream=stream, group=object(),
-                                exchange_mode=1, supports_training_caches=True, forward_agreement=None)
+                                exchange_mode=1, supports_training_caches=True, forward_agreement=None, relay_layout=0)
 
         def launch(q, k, v, gate, beta, alpha, bias, save_final, batch, *,
-                   scale, lower_bound, layout, save_training, disable_recompute, state_v_first,
+                   scale, lower_bound, relay_enabled, layout, save_training, disable_recompute, state_v_first,
                    return_intermediate_states, safe_gate, use_gate_in_kernel, use_qk_l2norm_in_kernel,
                    use_beta_sigmoid_in_kernel):
             self.assertEqual(q.shape, (1, 5, 3, 128))
@@ -273,6 +282,7 @@ class KcpContractTests(unittest.TestCase):
             self.assertEqual(q.data_ptr(), features.data_ptr())
             self.assertEqual(layout, 1)
             self.assertFalse(save_final)
+            self.assertFalse(relay_enabled)
             self.assertEqual(scale, 0.071)
             self.assertEqual(lower_bound, -2.5 if use_gate_in_kernel else 0.0)
             self.assertEqual(alpha is not None, use_gate_in_kernel)
@@ -304,7 +314,7 @@ class KcpContractTests(unittest.TestCase):
         npu = SimpleNamespace(device=lambda _: nullcontext(), current_stream=lambda _: stream)
         with (patch.object(torch, "npu", npu, create=True),
               patch.object(flash, "_prepare_inputs", side_effect=prepare),
-              patch.object(flash, "_agree_forward") as agree,
+              patch.object(flash, "_agree_forward", return_value=False) as agree,
               patch.object(state, "forward", wraps=launch) as forward):
             result = flash.flash_kda_cp(*(features,) * 4, beta, cp_context=context, scale=0.071)
         self.assertEqual(result, (output, None, *(None,) * 14))
@@ -316,13 +326,13 @@ class KcpContractTests(unittest.TestCase):
         self.assertFalse(forward.call_args.kwargs["use_qk_l2norm_in_kernel"])
         self.assertFalse(forward.call_args.kwargs["use_beta_sigmoid_in_kernel"])
         agree.assert_called_once_with(state.group, (0.071, False, 3, 0.0, 0), None,
-                                     batch_id=4, exchange_mode=1, save_policy=0, forward_agreement=None)
+                                     batch_id=4, exchange_mode=1, save_policy=0, forward_agreement=None, relay_eligible=False)
         raw = dict(use_qk_l2norm_in_kernel=True, use_beta_sigmoid_in_kernel=True,
                    use_gate_in_kernel=True, safe_gate=True)
         features.requires_grad_()
         with (torch.enable_grad(), patch.object(torch, "npu", npu, create=True),
               patch.object(flash, "_prepare_inputs", side_effect=prepare),
-              patch.object(flash, "_agree_forward") as agree):
+              patch.object(flash, "_agree_forward", return_value=False) as agree):
             for disabled in (False, True):
                 training = flash.flash_kda_cp(*(features,) * 4, beta, A_log=torch.zeros(3), cp_context=context,
                                                scale=0.071, lower_bound=-2.5, disable_recompute=disabled, **raw)
