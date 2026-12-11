@@ -2108,12 +2108,9 @@ def npu_chunk_gated_delta_rule_bwd(
     `beta` and the original logits as `beta_raw`. On DAV_2201 C64 the FP32
     cache can be paired with logits of the Q dtype. `d_beta` follows the
     original logits' dtype. The cache already includes
-    the scale selected by `allow_neg_eigval`, so the kernel uses that scale
-    directly from the cache.
+    the scale selected in forward. `allow_neg_eigval` is accepted for
+    compatibility and has no effect in backward.
     """
-    if allow_neg_eigval and not use_beta_sigmoid_in_kernel:
-        raise ValueError("allow_neg_eigval=True requires use_beta_sigmoid_in_kernel=True.")
-
     if use_gate_in_kernel:
         if g_raw is None or a_log is None:
             raise RuntimeError("npu_chunk_gated_delta_rule_bwd: raw gate requires g_raw and a_log.")

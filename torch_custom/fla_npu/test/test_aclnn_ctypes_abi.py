@@ -148,6 +148,14 @@ class StableAbiContractTest(unittest.TestCase):
                     STABLE.npu_chunk_gated_delta_rule_bwd_finalize(*([q]*11))
         self.launch.assert_not_called()
 
+    def test_gdn_backward_accepts_legacy_allow_neg_eigval_keyword(self):
+        inputs = [object() for _ in range(7)]
+        backward = STABLE.npu_chunk_gated_delta_rule_bwd
+        backward(*inputs, 0.25)
+        original_dispatch = self.launch.call_args
+        backward(*inputs, 0.25, allow_neg_eigval=True)
+        self.assertEqual(self.launch.call_args, original_dispatch)
+
     def test_composite_backward_does_not_query_python_platform(self):
         npu = types.SimpleNamespace(get_device_name=mock.Mock(side_effect=AssertionError("unexpected platform probe")))
         with mock.patch.dict(sys.modules, {"torch": types.SimpleNamespace(npu=npu)}):
