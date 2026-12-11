@@ -8,7 +8,6 @@
 #include "lib/matmul_intf.h"
 #if defined(CHUNK_KDA_PREPARE_RUNTIME_KEYS)
 #include "chunk_kda_fwd_prepare_runtime_key.h"
-#include "arch22/chunk_kda_fwd_prepare_sl2_run.h"
 #include "arch22/chunk_kda_fwd_prepare_vector.h"
 #include "arch22/chunk_kda_fwd_prepare_cube.h"
 #else

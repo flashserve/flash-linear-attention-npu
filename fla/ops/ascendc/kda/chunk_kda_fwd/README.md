@@ -197,5 +197,4 @@ python scripts/build_wheel.py
 
 完整 API 见 [API 文档](docs/api.md)，阶段和内存设计见 [设计文档](docs/design.md)。
 
-> A2/A3 K=V=256/C64 整体前向扩展与验证状态见 [KV256 前向说明](docs/kv256_forward.md)；
-> 以下原 K64/K128 路径约束保留，新范围以该说明为准。
+A2/A3 K=V=256/C64 前向范围见 [API 文档](docs/api.md#kv256-c64-整体前向)，实现结构见 [设计文档](docs/design.md#kv256-c64-实现结构)。

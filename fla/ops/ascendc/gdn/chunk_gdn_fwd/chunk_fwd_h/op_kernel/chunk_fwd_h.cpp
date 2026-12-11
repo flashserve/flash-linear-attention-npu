@@ -21,9 +21,6 @@
 
 #include "kernel_operator.h"
 #include "lib/matmul_intf.h"
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
-#include "arch22/fwdh256/launch.h"
-#endif
 
 namespace GDN {
 

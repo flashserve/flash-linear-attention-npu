@@ -392,5 +392,29 @@ assert final_state.shape == (B, H, K, V)
 
 移除通用 L2 的 1024 条逻辑序列限制；本次在 A2 上专项验证 BF16、K=V=128、chunk64 的 V2 三算子路径，序列数 1024–4096。chunk32 保留其独立的 1024 条限制。本次 20 个 case 均运行和精度通过，逐 case 记录随任务报告独立归档。
 
-> A2/A3 K=V=256/C64 整体前向扩展与验证状态见 [KV256 前向说明](kv256_forward.md)；
-> 以下原 K64/K128 路径约束保留，新范围以该说明为准。
+## KV256 C64 整体前向
+
+本次仅扩展现有整体 `npu_chunk_kda_fwd` / `aclnnChunkKdaFwdV2`：
+A2/A3（DAV_2201）、K=V=256、C64、HK=HV。公开参数、默认值、返回槽位和
+算子注册名不变。其余 KV / C32 / 平台保持基线 736399937 的路由和实现。
+独立 Prepare/FwdH/Finalize 公共入口不在本次扩展范围。
+
+## 调用与数据
+
+```python
+out = npu_chunk_kda_fwd(q, k, v, g, beta, scale=256**-0.5,
+    layout="BSND", initial_state=h0, output_final_state=True,
+    use_qk_l2norm_in_kernel=True, disable_recompute=False)
+```
+
+Q/K/V 使用同一种 BF16、FP16 或 FP32，整体 `o` 保持该 dtype，不先降精度。
+`h0/ht` 及 gk/rstd/beta_eff 保持 FP32；本 KV256 链的矩阵缓存为 FP32。
+Python 对 BF16/FP16 的 g/beta 做值保持的 FP32 上转换，Q/K/V 不转换；直接
+ACLNN V2 调用需要 FP32 g/beta。支持原 BSND/BNSD/TND/NTD、dense、混空 packed、
+尾块、K/V-first 状态及原 norm/beta/gate/exp2 开关。packed 元数据必须从 0
+开始、以 T 结束、非递减，chunk_indices 必须是 canonical sequence-major；
+T=0 仅允许 packed，此时不启动三段计算，ht 原样复制 h0 或补零。
+`disable_recompute` 两模式保留原返回集合；末槽仍是调用方 h0 对象，输入不修改。
+
+
+本拆分版本的 fresh 构建与 NPU 整体回归仍待执行；历史完整版本的结果不改标为本版本通过。

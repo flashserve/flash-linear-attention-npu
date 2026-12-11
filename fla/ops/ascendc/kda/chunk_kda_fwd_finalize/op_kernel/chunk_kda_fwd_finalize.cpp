@@ -7,9 +7,6 @@
 #include "kernel_operator.h"
 #include "chunk_kda_fwd_finalize_tiling_key.h"
 #include "chunk_kda_fwd_finalize_kernel.h"
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
-#include "arch22/chunk_kda_fwd_finalize_p32.h"
-#endif
 
 template <bool USE_AIV_INPUT_MOVER, bool P32_PATH>
 __global__ __aicore__ void chunk_kda_fwd_finalize(

@@ -12,7 +12,6 @@
 #include <cstdint>
 #include <limits>
 #include "../op_kernel/arch22/chunk_kda_fwd_prepare_resource.h"
-#include "../op_kernel/arch22/chunk_kda_fwd_prepare_sl2_layout.h"
 
 namespace optiling {
 
