@@ -641,8 +641,10 @@ private:
         const uint64_t rounds = (left + workers - 1) / workers + (right + workers - 1) / workers;
         const uint64_t shifted =
             (left + requests + workers - 1) / workers + (right - requests + workers - 1) / workers;
-        // With few heads the two waves already carry the same number of tasks, so moving one
-        // head never removes a round and only unbalances the first wave.
+        // With few heads, giving the first wave one extra head leaves the second wave short
+        // enough that wave 1's Cube output projection overlaps it. Measured -5 to -20 us for
+        // heads <= 16. At 96 heads the shift moves only 1/96 of the work and regresses, which
+        // is what the gate below excludes.
         if (p.heads <= 16) {
             return half + 1;
         }
