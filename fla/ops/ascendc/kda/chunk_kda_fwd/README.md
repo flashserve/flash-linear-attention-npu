@@ -196,3 +196,5 @@ python scripts/build_wheel.py
 和 `msopprof`。
 
 完整 API 见 [API 文档](docs/api.md)，阶段和内存设计见 [设计文档](docs/design.md)。
+
+A2/A3 K=V=256/C64 前向范围见 [API 文档](docs/api.md#kv256-c64-整体前向)，实现结构见 [设计文档](docs/design.md#kv256-c64-实现结构)。

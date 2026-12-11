@@ -346,7 +346,7 @@ bool ResolveSequenceInfo(gert::TilingContext *context,
 
 bool CheckOptionalInput(gert::TilingContext *context,
                         const PrepareShapeInfo &shape, bool useGateInKernel,
-                        bool safeGate, bool &hasDtBias)
+                        bool safeGate, bool &hasDtBias, bool kv256)
 {
     const auto *aLogDesc = context->GetOptionalInputDesc(PREPARE_INPUT_A_LOG);
     const auto *dtBiasDesc = context->GetOptionalInputDesc(PREPARE_INPUT_DT_BIAS);
@@ -377,22 +377,23 @@ bool CheckOptionalInput(gert::TilingContext *context,
         }
         return true;
     }
-    if (!hasALog) {
+    if (!hasALog && !kv256) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "use_gate_in_kernel",
             "a_log=absent", "use_gate_in_kernel=true 时必须传入 a_log");
 
         return false;
     }
-    if (aLogDesc->GetDataType() != ge::DT_FLOAT ||
+    if ((hasALog && aLogDesc->GetDataType() != ge::DT_FLOAT) ||
         (dtBiasDesc != nullptr && dtBiasDesc->GetDataType() != ge::DT_FLOAT)) {
         OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(context->GetNodeName(), "a_log/dt_bias",
-            ge::TypeUtils::DataTypeToSerialString(aLogDesc->GetDataType()) + "," +
+            (hasALog ? ge::TypeUtils::DataTypeToSerialString(aLogDesc->GetDataType()) : std::string("absent")) + "," +
                 (dtBiasDesc == nullptr ? std::string("absent") :
                     ge::TypeUtils::DataTypeToSerialString(dtBiasDesc->GetDataType())),
             "a_log 和 dt_bias 只支持 FP32");
 
         return false;
     }
+    if (hasALog) {
     const auto &aLog = aLogShape->GetStorageShape();
     if (!HasShape(aLog, {shape.valueHeadNum})) {
         const std::string aLogActual = aLog.GetDimNum() == 1
@@ -403,6 +404,7 @@ bool CheckOptionalInput(gert::TilingContext *context,
             "[" + std::to_string(shape.valueHeadNum) + "]");
 
         return false;
+    }
     }
     if (hasDtBias) {
         const auto &dtBias = dtBiasShape->GetStorageShape();
@@ -534,9 +536,12 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
         return ge::GRAPH_FAILED;
     }
     const uint64_t outputMode = static_cast<uint64_t>(*outputModePtr);
+    const auto *kv256Ptr = attrs->GetAttrPointer<bool>(PREPARE_ATTR_KV256_PATH);
+    const bool kv256 = kv256Ptr != nullptr && *kv256Ptr;
     if (!FitsUint32(shape.batch) || !FitsUint32(shape.seqLen) ||
         !FitsUint32(shape.qkHeadNum) || !FitsUint32(shape.valueHeadNum) ||
-        shape.kDim != PREPARE_K_DIM || shape.vDim != PREPARE_V_DIM ||
+        (!kv256 && (shape.kDim != PREPARE_K_DIM || shape.vDim != PREPARE_V_DIM)) ||
+        (kv256 && (shape.kDim != 256 || shape.vDim != 256 || shape.qkHeadNum != shape.valueHeadNum)) ||
         shape.valueHeadNum < shape.qkHeadNum ||
         shape.valueHeadNum % shape.qkHeadNum != 0) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
@@ -548,6 +553,18 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
 
         return ge::GRAPH_FAILED;
     }
+    if (kv256) {
+    if ((qDesc->GetDataType() != ge::DT_BF16 && qDesc->GetDataType() != ge::DT_FLOAT16 && qDesc->GetDataType() != ge::DT_FLOAT) ||
+        kDesc->GetDataType() != qDesc->GetDataType() ||
+        vDesc->GetDataType() != qDesc->GetDataType() ||
+        gDesc->GetDataType() != ge::DT_FLOAT ||
+        betaDesc->GetDataType() != ge::DT_FLOAT) {
+        OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
+            context->GetNodeName(), "q,k,v,g,beta", "dtype mismatch",
+            "q/k/v 只支持 BF16，g/beta 分别支持 BF16 或 FP32");
+        return ge::GRAPH_FAILED;
+    }
+    } else {
     if (qDesc->GetDataType() != ge::DT_BF16 ||
         kDesc->GetDataType() != ge::DT_BF16 ||
         vDesc->GetDataType() != ge::DT_BF16 ||
@@ -558,6 +575,7 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
             "q/k/v 只支持 BF16，g/beta 分别支持 BF16 或 FP32");
         return ge::GRAPH_FAILED;
     }
+    }
     if (shape.sequenceMajor) {
         const uint64_t gateElementBytes =
             gDesc->GetDataType() == ge::DT_FLOAT ? sizeof(float) : 2U;
@@ -565,11 +583,11 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
             betaDesc->GetDataType() == ge::DT_FLOAT ? sizeof(float) : 2U;
         const bool strideValid =
             FitsDmaSourceStride(shape.qkHeadNum,
-                                PREPARE_K_DIM * 2U) &&
+                                static_cast<uint64_t>(shape.kDim) * (qDesc->GetDataType()==ge::DT_FLOAT?4U:2U)) &&
             FitsDmaSourceStride(shape.valueHeadNum,
-                                PREPARE_V_DIM * 2U) &&
+                                static_cast<uint64_t>(shape.vDim) * (qDesc->GetDataType()==ge::DT_FLOAT?4U:2U)) &&
             FitsDmaSourceStride(shape.valueHeadNum,
-                                PREPARE_K_DIM * gateElementBytes) &&
+                                static_cast<uint64_t>(shape.kDim) * gateElementBytes) &&
             FitsDmaSourceStride(shape.valueHeadNum, betaElementBytes);
         if (!strideValid) {
             OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(context->GetNodeName(), "HK,HV",
@@ -581,8 +599,8 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
     }
 
     bool hasDtBias = false;
-    if (!CheckOptionalInput(context, shape, *useGatePtr, *safeGatePtr,
-                            hasDtBias)) {
+    if (!CheckOptionalInput(context, shape, *useGatePtr, *safeGatePtr && (!kv256 || *useGatePtr),
+                            hasDtBias, kv256)) {
         return ge::GRAPH_FAILED;
     }
 
@@ -607,6 +625,7 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
     const bool isAscend9201 =
         platform.GetCurNpuArch() == NpuArch::DAV_9201;
     const bool isNonArch22 = isAscend950 || isAscend9201;
+    if (kv256 && (platform.GetCurNpuArch()!=NpuArch::DAV_2201 || (shape.packed && !isVarLen))) return ge::GRAPH_FAILED;
     ChunkKdaFwdPrepareScheduleContext scheduleContext;
     scheduleContext.batch = static_cast<uint64_t>(shape.batch);
     scheduleContext.qkHeadNum = static_cast<uint64_t>(shape.qkHeadNum);
@@ -618,6 +637,8 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
     scheduleContext.isVarLen = isVarLen;
     scheduleContext.isArch22 = !isNonArch22;
     scheduleContext.isArch92 = isAscend9201;
+    scheduleContext.isKv256 = kv256;
+    scheduleContext.kv256MaxRows = static_cast<uint32_t>(std::min<int64_t>(shape.seqLen,64));
     ChunkKdaFwdPrepareSchedule schedule;
     if (!ChunkKdaFwdPrepareTilingProcessor(scheduleContext).Process(schedule)) {
         OP_LOGE_WITHOUT_REPORT(
@@ -651,8 +672,8 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
         static_cast<uint64_t>(*useExp2Ptr),
         static_cast<uint64_t>(*safeGatePtr),
         outputMode);
-    const uint64_t tilingKey = isNonArch22 ? legacyTilingKey
-        : RuntimeKey::Encode(normMode, gateMode);
+    const uint64_t tilingKey = kv256 ? RuntimeKey::Encode(1,isVarLen?4:3)
+        : (isNonArch22 ? legacyTilingKey : RuntimeKey::Encode(normMode, gateMode));
 
     ChunkKdaFwdPrepareTilingData tiling;
     tiling.set_batch(static_cast<uint32_t>(shape.batch));
@@ -674,7 +695,7 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
     tiling.set_gateMode(gateMode);
     tiling.set_outputMode(outputMode);
     // 当前只有通用流水线；字段保留在 TilingData 中，不改变既有布局。
-    tiling.set_pipelineVariant(0U);
+    tiling.set_pipelineVariant(kv256 ? 1U : 0U);
     tiling.set_useExp2(*useExp2Ptr);
 
     context->SetTilingKey(tilingKey);

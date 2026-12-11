@@ -8,7 +8,7 @@
 #include "chunk_kda_fwd_finalize_tiling_key.h"
 #include "chunk_kda_fwd_finalize_kernel.h"
 
-template <bool USE_AIV_INPUT_MOVER>
+template <bool USE_AIV_INPUT_MOVER, bool P32_PATH>
 __global__ __aicore__ void chunk_kda_fwd_finalize(
     GM_ADDR qg_scaled, GM_ADDR aqk, GM_ADDR v_new, GM_ADDR h,
     GM_ADDR cu_seqlens, GM_ADDR chunk_indices, GM_ADDR attn_out,
@@ -17,6 +17,16 @@ __global__ __aicore__ void chunk_kda_fwd_finalize(
     REGISTER_TILING_DEFAULT(KdaFinalize::ChunkKdaFwdFinalizeTilingData);
     GET_TILING_DATA_WITH_STRUCT(KdaFinalize::ChunkKdaFwdFinalizeTilingData,
                                 tilingData, tiling);
+
+    if constexpr (P32_PATH) {
+        // FP32 cache P32 fast path (A2/A3): Cube on AIC, cast epilogue on two AIVs.
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+        KdaFinalize::P32::RunP32<DTYPE_ATTN_OUT>(
+            qg_scaled, aqk, v_new, h, attn_out, cu_seqlens, chunk_indices,
+            workspace, tilingData);
+#endif
+        return;
+    }
 
     KdaFinalize::FinalizeArgs args{};
     args.qgScaled = qg_scaled;
@@ -44,5 +54,5 @@ __global__ __aicore__ void chunk_kda_fwd_finalize(
 #else
         false;
 #endif
-    KdaFinalize::DispatchFinalize<kUseAivInputMover>(args);
+    if constexpr (!P32_PATH) KdaFinalize::DispatchFinalize<kUseAivInputMover>(args);
 }

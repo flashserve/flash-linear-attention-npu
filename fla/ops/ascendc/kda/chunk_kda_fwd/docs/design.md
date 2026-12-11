@@ -331,3 +331,20 @@ by the rescaled query, so only the upper exponent clamp is retained.
 This does not guarantee exact preservation of very small historical terms.
 The ordinary gate clamps, non-SAFE_GATE path, Cube grouping and workspace
 are unchanged. The reference shift uses the existing FP32 Adds operation.
+
+## KV256 C64 实现结构
+
+复用现有三段注册：Prepare SL2 → FwdH256 → P32 Finalize；不新增公开接口、
+schema 签名或 kernel 注册。Prepare 内部 selector 和 Finalize dtype attrs 仅供
+整体组合。CANN InferDataTypeContext 无 shape 输入，必须用默认 false 的
+`kv256_path` 内部 selector 区分 BF16/K128 与 BF16/K256 的缓存 dtype；L0
+OP_ATTR 与 Host 枚举索引一一对应，不增加公开调用参数。FwdH 精确限定 FP32 cache、gk-only、K-first、equal-head、C64/KV256。
+没有 general AIV fallback、fwdh_gen、Small/BF128 或 shared-Cube skipB。
+
+Prepare 每 AIC 工作组使用两个 head lane × 两代 record，record 大小由
+`RecordFor(min(T,64))` 决定（536–2456 KiB），组数不超过 AIC 数；FwdH 每使用
+AIC 98304B，Finalize 每使用 AIC 两个 16KiB 结果槽，另加各自 CANN workspace
+前缀。FwdH/Finalize 的内部 offset 相对于用户 workspace，不能再次加系统前缀。
+V-first 在整体组合中转为 K-first 后回写，公开状态布局不变。
+
+代码沿用已有文件：Prepare 的 resource/vector/cube，FwdH 的 cube/vec/utils，Finalize 的 struct/cube/kernel；仅归并源码，计算和流水行为不变。

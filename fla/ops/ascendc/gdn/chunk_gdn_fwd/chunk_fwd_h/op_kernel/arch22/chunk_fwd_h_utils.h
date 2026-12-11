@@ -2153,4 +2153,77 @@ __aicore__ inline bool RunFwdHGatedDispatch(const FwdHKernelArgs &args)
 }
 } // namespace GDN
 
+// KV256 C64 implementation.
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+namespace GDN::Arch22::FwdH256 {
+__aicore__ inline void CubeWork(Cube &op,const Args &a,const Work &w,uint32_t core) {
+    using namespace AscendC;
+    bool hadP=false,hadD=false;
+    for(uint32_t c=0;c<w.chunks;++c) {
+        uint32_t start=c*64,rows=Min(64,w.length-start);
+        bool hasP=a.initial||c>0,update=c+1<w.chunks||a.final;
+        CrossCoreWaitFlag<0x2,PIPE_MTE2>(H_READY);
+        if(hasP) {
+            if(hadP)CrossCoreWaitFlag<0x2,PIPE_FIX>(P_FREE);
+            for(uint32_t lane=0;lane<w.active;++lane) {
+                auto p=Offset(a.scratch,(uint64_t(core)*a.group+lane)*SLOT_FLOATS);
+                op.Multiply(Offset(a.w,w.Input(a,lane,start)),Offset(a.h,w.Snapshot(a,lane,c)),
+                            p,256,256,64,rows,256);
+            }
+            CrossCoreSetFlag<0x2,PIPE_FIX>(P_READY);hadP=true;
+        }
+        if(update) {
+            CrossCoreWaitFlag<0x2,PIPE_MTE2>(RIGHT_READY);
+            if(hadD)CrossCoreWaitFlag<0x2,PIPE_FIX>(D_FREE);
+            for(uint32_t lane=0;lane<w.active;++lane) {
+                auto p=Offset(a.scratch,(uint64_t(core)*a.group+lane)*SLOT_FLOATS);
+#if FWDH_RIGHT_RESIDENT
+                op.BeginRight(Offset(p,4096),rows);
+#endif
+                for(uint32_t row=0;row<256;row+=64) {
+                    op.Multiply(Offset(a.kg,w.Input(a,lane,start)+row),Offset(p,4096),
+                                Offset(p,8192+row*64),256,64,64,64,rows,true);
+                    if(FWDH_D_BLOCK_PIPELINE && a.group==1)PublishD(row/64);
+                }
+#if FWDH_RIGHT_RESIDENT
+                op.EndRight();
+#endif
+            }
+            CrossCoreSetFlag<0x2,PIPE_MTE1>(RIGHT_FREE);
+            if(!(FWDH_D_BLOCK_PIPELINE && a.group==1))CrossCoreSetFlag<0x2,PIPE_FIX>(D_READY);
+            hadD=true;
+        }
+    }
+    if(hadP)CrossCoreWaitFlag<0x2,PIPE_FIX>(P_FREE);
+    if(hadD)CrossCoreWaitFlag<0x2,PIPE_FIX>(D_FREE);
+    CrossCoreWaitFlag<0x2,PIPE_MTE2>(DONE);CrossCoreSetFlag<0x2,PIPE_MTE2>(ACK);
+}
+} // namespace GDN::Arch22::FwdH256
+
+// Production configuration of the validated 557667b9 P32 work body.
+
+namespace GDN::Arch22::FwdH256 {
+__aicore__ inline void Launch(const Args &args) {
+    AscendC::TPipe pipe;
+    uint32_t core=AscendC::GetBlockIdx();
+    const uint32_t tasks=args.batch*args.heads*4;
+    if ASCEND_IS_AIC {
+        Cube op(pipe);op.Init();
+        for(uint32_t task=core;task<tasks;task+=args.blocks) {
+            Work work(args,task);if(work.chunks)CubeWork(op,args,work,core);
+        }
+        op.End();
+    }
+    if ASCEND_IS_AIV {
+        core/=2;const uint32_t lane=AscendC::GetSubBlockIdx();
+        Vector op(pipe);op.Init();
+        for(uint32_t task=core;task<tasks;task+=args.blocks) {
+            Work work(args,task);op.Run(args,work,core,lane);
+        }
+    }
+}
+}
+#endif
+
+
 #endif // ARCH22_CHUNK_FWD_H_UTILS_H
