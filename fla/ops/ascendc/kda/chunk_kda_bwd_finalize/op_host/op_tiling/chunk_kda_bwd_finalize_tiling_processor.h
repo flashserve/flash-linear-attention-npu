@@ -163,9 +163,6 @@ public:
 
             return ge::GRAPH_FAILED;
         }
-        tiling_.chunkTaskNum = tiling_.totalChunkNum;
-        tiling_.headWindowNum = tiling_.NQ != tiling_.NV ? tiling_.NQ : (tiling_.NV + 1) / 2;
-        tiling_.workTaskNum = tiling_.headWindowNum * tiling_.chunkTaskNum;
         tiling_.chunkSize = ctx_.chunkSize;
         tiling_.isVariable = variable ? 1U : 0U;
         tiling_.hasQkL2Norm = hasRstd ? 1U : 0U;
@@ -175,6 +172,15 @@ public:
         tiling_.stateVFirst = ctx_.stateVFirst ? 1U : 0U;
         tiling_.scale = static_cast<float>(ctx_.scale);
         tiling_.lowerBound = static_cast<float>(ctx_.lowerBound);
+        tilingKey_ = (variable ? 2U : 1U) + (hasRstd ? 2U : 0U);
+        return ge::GRAPH_SUCCESS;
+    }
+
+    void ComputeSchedule()
+    {
+        tiling_.chunkTaskNum = tiling_.totalChunkNum;
+        tiling_.headWindowNum = tiling_.NQ != tiling_.NV ? tiling_.NQ : (tiling_.NV + 1) / 2;
+        tiling_.workTaskNum = tiling_.headWindowNum * tiling_.chunkTaskNum;
         blockDim_ = static_cast<uint32_t>(std::min<int64_t>(
             ctx_.aicCoreNum == 0 ? 1U : ctx_.aicCoreNum, tiling_.workTaskNum));
         const size_t slotBytes = static_cast<size_t>(blockDim_) * 4U * 160U * 1024U;
@@ -186,8 +192,6 @@ public:
         tiling_.gatePartialOffset = slotBytes;
         tiling_.dtBiasPartialOffset = slotBytes + gateBytes;
         workspaceSize_ = ctx_.sysWorkspaceSize + slotBytes + gateBytes + dtBytes;
-        tilingKey_ = (variable ? 2U : 1U) + (hasRstd ? 2U : 0U);
-        return ge::GRAPH_SUCCESS;
     }
 
     uint32_t GetBlockDim() const { return blockDim_; }

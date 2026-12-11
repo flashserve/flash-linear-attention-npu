@@ -561,6 +561,8 @@ ge::graphStatus Tiling4ChunkKdaBwdFinalize(gert::TilingContext *context)
     if (arch22) return TilingFinalizeArch22(context, ctx, shape);
     // A5 retains its original ABI; GVA has an architecture-specific implementation.
     if (npuArch == NpuArch::DAV_9201 && shape.NQ != shape.NV) return fail();
+    // Mixed-layout inputs resolve the actual Q/K head count after shape processing.
+    processor.ComputeSchedule();
     auto *tiling = context->GetTilingData<KDA::ChunkKdaBwdFinalizeTilingData>();
     OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
     *tiling = shape;
