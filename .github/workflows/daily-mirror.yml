@@ -1,0 +1,147 @@
+name: Daily wheels to Huawei mirror
+
+on:
+  schedule:
+    - cron: '0 17 * * *' # 01:00 Asia/Shanghai the next day
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Build and publish to the nightly mirror (off = runner preflight)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fla-daily-mirror
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: >-
+      github.repository == 'flashserve/flash-linear-attention-npu' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || vars.DAILY_MIRROR_SCHEDULE == 'enabled')
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.route.outputs.matrix }}
+      plan: ${{ steps.resolve.outputs.plan }}
+      active: ${{ steps.resolve.outputs.active }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: ci/publish
+      - name: Pin one daily plan for both architectures
+        id: resolve
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 ci/publish/daily_plan.py --output "$RUNNER_TEMP/daily-plan.json"
+          echo "plan=$(jq -c . "$RUNNER_TEMP/daily-plan.json")" >> "$GITHUB_OUTPUT"
+          echo "active=$(jq '.branches | length > 0' "$RUNNER_TEMP/daily-plan.json")" >> "$GITHUB_OUTPUT"
+      - name: Choose one runner per architecture
+        id: route
+        env:
+          DAILY_RUNNER_CONFIG: ${{ vars.DAILY_RUNNER_CONFIG }}
+          DAILY_RUNNERS_READ_TOKEN: ${{ secrets.DAILY_RUNNERS_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          matrix=$(python3 ci/publish/actions_daily.py matrix)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  daily:
+    name: Daily ${{ matrix.arch }}
+    needs: plan
+    if: needs.plan.outputs.active == 'true'
+    runs-on: ${{ matrix.labels }}
+    environment: daily-mirror
+    timeout-minutes: 900
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      DAILY_ARCH: ${{ matrix.arch }}
+      PLAN_JSON: ${{ needs.plan.outputs.plan }}
+      FLA_PKG_PUBLIC_VERIFY_ENABLED: '0' # Common directory verification is a separate job.
+      FLA_PKG_ENV_FILE: /dev/null # Actions supplies credentials only to the publishing step.
+      FLA_PKG_DOCKER_IMAGE: ${{ vars.DAILY_ARM_IMAGE || 'fla-npu-ci:9.2.1-910b' }}
+      FLA_PKG_X86_DOCKER_IMAGE: ${{ vars.DAILY_X86_IMAGE || 'fla-npu-ci:9.1.0-950' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: ci/publish
+      - name: Prepare runner and check daily plan
+        env:
+          DAILY_RUNNER_CONFIG: ${{ vars.DAILY_RUNNER_CONFIG }}
+          STATE_OVERRIDE: ${{ matrix.arch == 'arm' && vars.DAILY_ARM_ROOT || matrix.arch == 'x86' && vars.DAILY_X86_ROOT || '' }}
+          ROUTE: ${{ join(matrix.labels, ',') }}
+        run: |
+          set -euo pipefail
+          case "$DAILY_ARCH:$(uname -m)" in arm:aarch64|x86:x86_64) ;; *) exit 2 ;; esac
+          jobs=$(python3 ci/publish/actions_daily.py jobs "$DAILY_ARCH" "${ROUTE##*,}")
+          state=${STATE_OVERRIDE:-/home/huangjunzhe/ci/daily-$DAILY_ARCH/actions}
+          [[ "$state" = /* ]] || { echo 'Daily state must use an absolute path'; exit 2; }
+          state=$(realpath -m -- "$state")
+          workspace=$(realpath "$GITHUB_WORKSPACE")
+          case "$state/" in "$workspace/"*) echo 'Daily state must live outside checkout'; exit 2 ;; esac
+          mkdir -p "$state/plans" "$state/logs" "$state/tmp"
+          export TMPDIR="$state/tmp"
+          plan="$state/plans/$GITHUB_RUN_ID.json"
+          printf '%s\n' "$PLAN_JSON" > "$RUNNER_TEMP/daily-plan.json"
+          python3 ci/publish/daily_plan.py --read "$RUNNER_TEMP/daily-plan.json" --expect-date "$(TZ=Asia/Shanghai date +%Y%m%d)"
+          if [[ -e "$plan" ]]; then cmp "$RUNNER_TEMP/daily-plan.json" "$plan"; else cp "$RUNNER_TEMP/daily-plan.json" "$plan"; fi
+          python3 -m venv "$RUNNER_TEMP/daily-venv"
+          python="$RUNNER_TEMP/daily-venv/bin/python"
+          bash ci/publish/install_publisher_deps.sh "$python" "$state"
+          bash ci/publish/build_docker.sh --check
+          if [[ "$DAILY_ARCH" == arm ]]; then
+            expected='{"architecture":"aarch64","cann":"9.2.1","torch":"2.7.1","torch-npu":"2.7.1.post5"}'
+          else
+            expected='{"architecture":"x86_64","cann":"9.2.1","torch":"2.12.0","torch-npu":"2.12.0"}'
+          fi
+          image=$(python3 ci/publish/docker_config.py "$DAILY_ARCH")
+          docker run --rm -i --pull=never --network none --entrypoint python3 "$image" - "$expected" < ci/publish/verify_ci_image.py
+          {
+            echo "FLA_PKG_RUN_ROOT=$state"
+            echo "FLA_PKG_BUILD_JOBS=$jobs"
+            echo "FLA_PKG_PYTHON=$python"
+            echo "DAILY_PLAN=$plan"
+            echo "TMPDIR=$state/tmp"
+          } >> "$GITHUB_ENV"
+          echo "runner=$RUNNER_NAME user=$(id -un) jobs=$jobs state=$state code=$GITHUB_SHA"
+      - name: Build, check and upload each wheel
+        if: github.event_name == 'schedule' || inputs.publish
+        env:
+          OBS_ACCESS_KEY: ${{ secrets.OBS_ACCESS_KEY }}
+          OBS_SECRET_KEY: ${{ secrets.OBS_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          : "${OBS_ACCESS_KEY:?Missing OBS_ACCESS_KEY}" "${OBS_SECRET_KEY:?Missing OBS_SECRET_KEY}"
+          bash ci/publish/run_daily.sh --plan "$DAILY_PLAN"
+      - name: Compare published files to local SHA256
+        if: github.event_name == 'schedule' || inputs.publish
+        run: python3 ci/publish/actions_daily.py verify "$DAILY_PLAN" "$DAILY_ARCH" "$FLA_PKG_RUN_ROOT"
+
+  verify:
+    name: Verify complete public nightly matrix
+    needs: [plan, daily]
+    if: github.event_name == 'schedule' || inputs.publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: ci/publish
+      - env:
+          PLAN_JSON: ${{ needs.plan.outputs.plan }}
+        run: |
+          printf '%s\n' "$PLAN_JSON" > "$RUNNER_TEMP/daily-plan.json"
+          python3 ci/publish/verify_daily_public.py --plan "$RUNNER_TEMP/daily-plan.json" --timeout 14400
