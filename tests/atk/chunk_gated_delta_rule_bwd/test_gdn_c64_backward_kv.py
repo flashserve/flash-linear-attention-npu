@@ -91,10 +91,17 @@ def test_backward_c64_bf16_fp32_state(state_dtype, dht_dtype, hv, boundaries):
                    state_dtype is not None, dht_dtype is not None, torch.bfloat16, state_dtype, dht_dtype)
 
 
+@pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="set GDN_TEST_DEVICE for NPU execution")
+@pytest.mark.parametrize("has_state", [False, True])
+def test_backward_c64_bf16_v_first_fp32_state(has_state):
+    check_backward(128, "BSND", 65, 2, 2, None, has_state, True,
+                   torch.bfloat16, torch.float32, torch.float32, state_v_first=True)
+
+
 def check_backward(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht,
-                   dtype, state_dtype, dht_dtype):
+                   dtype, state_dtype, dht_dtype, *, state_v_first=False):
     import torch_npu
-    from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_bwd
+    from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_bwd, npu_chunk_gated_delta_rule_fwd
 
     device = torch.device(os.environ["GDN_TEST_DEVICE"])
     if not torch.npu.get_device_name(device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93")):
@@ -130,12 +137,27 @@ def check_backward(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht,
     if layout in ("BSND", "TND"):
         qkv = tuple(x.transpose(1, 2).contiguous() for x in qkv)
         expected = (*[x.transpose(1, 2).contiguous() for x in expected[:3]], *expected[3:])
+    qkv = tuple(x.to(device) for x in qkv)
+    beta_npu = beta.to(device)
+    h0_npu = h0.to(device) if h0 is not None else None
+    dht_npu = dht.to(device) if dht is not None else None
+    cumsum_npu, a_npu = cumsum.float().to(device), a.to(dtype).to(device)
+    if state_v_first:
+        if h0_npu is not None:
+            h0_npu = h0_npu.transpose(-1, -2).contiguous()
+            expected = (*expected[:-1], expected[-1].transpose(-1, -2))
+        _, ht, cumsum_npu, a_npu, *_ = npu_chunk_gated_delta_rule_fwd(
+            *qkv, g.to(device), beta_npu, layout=layout, scale=scale,
+            initial_state=h0_npu, output_final_state=True, state_v_first=True,
+            disable_recompute=True,
+        )
+        assert ht.dtype == torch.float32
+        dht_npu = dht_npu.to(ht.dtype).transpose(-1, -2).contiguous()
+
     actual = npu_chunk_gated_delta_rule_bwd(
-        *(x.to(device) for x in qkv), cumsum.float().to(device), beta.to(device),
-        a.to(dtype).to(device), do.to(device), scale, layout=layout,
+        *qkv, cumsum_npu, beta_npu, a_npu, do.to(device), scale, layout=layout,
         cu_seqlens=boundaries, chunk_indices=ref.canonical_chunk_indices(boundaries, 64),
-        initial_state=h0.to(device) if h0 is not None else None,
-        dht=dht.to(device) if dht is not None else None,
+        initial_state=h0_npu, dht=dht_npu, state_v_first=state_v_first,
     )
 
     assert_backward_contract(actual, [x.shape for x in expected], [x.dtype for x in public_inputs])

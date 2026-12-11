@@ -2148,8 +2148,11 @@ def npu_chunk_gated_delta_rule_bwd(
                 ("Ascend910B", "Ascend910C", "Ascend910_93"))
         )
         aligned = supported and logical_dim != 128
+        mixed_bf16_state = q.dtype == torch.bfloat16 and any(
+            state is not None and state.dtype == torch.float32 for state in (initial_state, dht)
+        )
         transpose_state = supported and state_v_first and (
-            aligned or q.dtype in (torch.float16, torch.float32)
+            aligned or mixed_bf16_state or q.dtype in (torch.float16, torch.float32)
         )
     if aligned or transpose_state:
         if (q.shape != k.shape or v.shape[-1] != logical_dim or d_o.shape[-1] != logical_dim
