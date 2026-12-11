@@ -390,39 +390,23 @@ __aicore__ inline void CopyScoreFactorsToL1(Original& original)
         Ub(kMinus), L1b(original.addrL1[original.ki_auto_unroll_id_1] * l1_addr_unit + lane * kRows * kDim * 2));
 }
 
-template<typename T, uint32_t Columns, uint32_t NzStride>
-__aicore__ inline void UnpackNz(const AscendC::LocalTensor<T>& nd,
-                               const AscendC::LocalTensor<T>& nz)
+__aicore__ inline uint32_t PrefetchedOperandVOffset(uint32_t pair)
 {
-    using namespace AscendC;
-    constexpr uint32_t l = 16;
-    for (uint32_t col = 0; col < Columns / l; ++col) {
-        DataCopy(nd[col * l], nz[col * NzStride * l],
-                 DataCopyParams{static_cast<uint16_t>(kRows), 1, 0, static_cast<uint16_t>(Columns / l - 1)});
-    }
+    // This 8-KiB gate bank belongs to the previous pair. Its last read was
+    // building that pair's K factors, and the V panel drains before reuse.
+    return kGate + (1 - pair % kOperandBanks) * 8 * KiB;
 }
 
-__aicore__ inline void ExportOperands(Original& original, GM_ADDR decay, uint32_t pair,
-                                      uint32_t rows, uint32_t bank)
+__aicore__ inline void PrefetchOperandV(Original& original, uint32_t pair, uint32_t rows)
 {
     using namespace AscendC;
     const uint32_t lane = original.subid;
     const uint32_t start = pair * kRowsPerPair + lane * kRows;
     const uint32_t valid = start >= rows ? 0 : (rows - start < kRows ? rows - start : kRows);
-    constexpr uint32_t ndElements = kRows * kDim;
-    constexpr uint32_t bfBytes = ndElements * sizeof(bfloat16_t);
-    constexpr uint32_t packOffset = kRhsTile + 2 * bfBytes;
-    static_assert(packOffset + 2 * bfBytes <= kNextUUb);
-    auto kNd = TileUb<bfloat16_t>(kRhsTile, ndElements);
-    auto vNd = TileUb<bfloat16_t>(kRhsTile + bfBytes, ndElements);
-    auto both = TileUb<bfloat16_t>(packOffset, kRows * kWidth);
-    auto beta = TileUb<float>(kBeta + bank * 256, kRows);
-    GlobalTensor<float> d;
-    d.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(decay));
-
-    UnpackNz<bfloat16_t, kDim, 33>(kNd, TileUb<bfloat16_t>(kPlus, 33 * kDim));
+    constexpr uint32_t elements = kRows * kDim;
+    auto vNd = TileUb<bfloat16_t>(PrefetchedOperandVOffset(pair), elements);
     if (valid < kRows) {
-        Duplicate(vNd.ReinterpretCast<uint16_t>(), static_cast<uint16_t>(0), ndElements);
+        Duplicate(vNd.ReinterpretCast<uint16_t>(), static_cast<uint16_t>(0), elements);
         PipeBarrier<PIPE_ALL>();
     }
     if (valid != 0) {
@@ -432,32 +416,72 @@ __aicore__ inline void ExportOperands(Original& original, GM_ADDR decay, uint32_
             original.LoadViewRows<kDim>(vNd, original.v_gm, 2, start, valid);
         }
     }
+}
+
+__aicore__ inline void ExportOperands(Original& original, GM_ADDR decay, uint32_t pair, uint32_t bank)
+{
+    using namespace AscendC;
+    const uint32_t lane = original.subid;
+    constexpr uint32_t ndElements = kRows * kDim;
+    constexpr uint32_t bfBytes = ndElements * sizeof(bfloat16_t);
+    constexpr uint32_t packOffset = kRhsTile + 2 * bfBytes;
+    static_assert(packOffset + 2 * bfBytes <= kNextUUb);
+    auto vNd = TileUb<bfloat16_t>(PrefetchedOperandVOffset(pair), ndElements);
+    auto both = TileUb<bfloat16_t>(packOffset, kRows * kWidth);
+    auto beta = TileUb<float>(kBeta + bank * 256, kRows);
+    GlobalTensor<float> d;
+    d.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(decay));
+
     PipeBarrier<PIPE_ALL>();
     auto* out = reinterpret_cast<__ubuf__ bfloat16_t*>(both.GetPhyAddr());
-    auto* k = reinterpret_cast<__ubuf__ bfloat16_t*>(kNd.GetPhyAddr());
+    auto* k = reinterpret_cast<__ubuf__ bfloat16_t*>(Ub(kPlus).GetPhyAddr());
     auto* v = reinterpret_cast<__ubuf__ bfloat16_t*>(vNd.GetPhyAddr());
     auto* b = reinterpret_cast<__ubuf__ float*>(beta.GetPhyAddr());
     __VEC_SCOPE__ {
+        constexpr uint16_t stripeColumns = 16;
+        constexpr uint16_t rowsPerRegister = 8;
+        constexpr uint16_t kSourceRows = kRows + 1;
         MaskReg all = CreateMask<bfloat16_t, MaskPattern::ALL>();
-        for (uint16_t row = 0; row < static_cast<uint16_t>(kRows); ++row) {
+        MaskReg fp32 = CreateMask<float, MaskPattern::ALL>();
+        // Each NZ stripe holds contiguous 16-column rows. Repeat each beta
+        // across the eight even and eight odd FP32 columns of its row.
+        for (uint16_t row = 0; row < kRows; row += rowsPerRegister) {
             RegTensor<float> scale;
-            DataCopy<float, LoadDist::DIST_BRC_B32>(scale, b + row);
-            for (uint16_t side = 0; side < 2; ++side) {
+            DataCopy<float, LoadDist::DIST_E2B_B32>(scale, b + row);
+            for (uint16_t stripe = 0; stripe < kDim / stripeColumns; ++stripe) {
                 RegTensor<bfloat16_t> x, lo, hi;
                 RegTensor<float> even, odd;
-                DataCopy(x, (side == 0 ? k : v) + row * kDim);
+                const uint16_t src = (stripe * kSourceRows + row) * stripeColumns;
+                const uint16_t dst = (stripe * kRows + row) * stripeColumns;
+                DataCopy(x, k + src);
                 Cast<float, bfloat16_t, bf2fZero>(even, x, all);
                 Cast<float, bfloat16_t, bf2fOne>(odd, x, all);
-                Mul(even, even, scale, all);
-                Mul(odd, odd, scale, all);
-                Cast<bfloat16_t, float, f2bfZero>(lo, even, all);
-                Cast<bfloat16_t, float, f2bfOne>(hi, odd, all);
-                Or(reinterpret_cast<RegTensor<uint16_t>&>(lo), reinterpret_cast<RegTensor<uint16_t>&>(lo),
+                Mul(even, even, scale, fp32);
+                Mul(odd, odd, scale, fp32);
+                Cast<bfloat16_t, float, f2bfZero>(lo, even, fp32);
+                Cast<bfloat16_t, float, f2bfOne>(hi, odd, fp32);
+                Or(reinterpret_cast<RegTensor<uint16_t>&>(lo),
+                   reinterpret_cast<RegTensor<uint16_t>&>(lo),
                    reinterpret_cast<RegTensor<uint16_t>&>(hi), all);
-                const uint16_t nzOffset = side * kRows * kDim + row * 16;
-                DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(
-                    out + nzOffset, lo, kRows, all);
+                DataCopy(out + dst, lo, all);
             }
+        }
+        for (uint16_t row = 0; row < kRows; ++row) {
+            RegTensor<float> scale, even, odd;
+            RegTensor<bfloat16_t> x, lo, hi;
+            DataCopy<float, LoadDist::DIST_BRC_B32>(scale, b + row);
+            DataCopy(x, v + row * kDim);
+            Cast<float, bfloat16_t, bf2fZero>(even, x, all);
+            Cast<float, bfloat16_t, bf2fOne>(odd, x, all);
+            Mul(even, even, scale, all);
+            Mul(odd, odd, scale, all);
+            Cast<bfloat16_t, float, f2bfZero>(lo, even, all);
+            Cast<bfloat16_t, float, f2bfOne>(hi, odd, all);
+            Or(reinterpret_cast<RegTensor<uint16_t>&>(lo),
+               reinterpret_cast<RegTensor<uint16_t>&>(lo),
+               reinterpret_cast<RegTensor<uint16_t>&>(hi), all);
+            DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(
+                out + kRows * kDim + row * 16, lo, kRows, all);
         }
     }
     PipeBarrier<PIPE_ALL>();
@@ -471,24 +495,27 @@ __aicore__ inline void ExportOperands(Original& original, GM_ADDR decay, uint32_
     DataCopy(d, TileUb<float>(kDecay + bank * kDim * sizeof(float) + remoteHalf, kLaneRows), kLaneRows);
 }
 
-template <bool ReleaseDelta = false>
+template <bool ReleaseDelta = false, bool BuildFactors = true>
 __aicore__ inline void PrepareOperands(const Inputs& input, Original& original, GM_ADDR scratch,
                                        uint32_t task, uint32_t pair, uint32_t rows)
 {
     const uint32_t lane = original.subid;
     const uint32_t bank = pair % kOperandBanks;
-    Mark(input, task, pair, 11 + 2 * lane);
-    if (bank == 0) {
-        BuildKFactors<0>(original);
-    } else {
-        BuildKFactors<1>(original);
+    if constexpr (BuildFactors) {
+        Mark(input, task, pair, 11 + 2 * lane);
+    PrefetchOperandV(original, pair, rows);
+        if (bank == 0) {
+            BuildKFactors<0>(original);
+        } else {
+            BuildKFactors<1>(original);
+        }
     }
     if constexpr (ReleaseDelta) {
         // BuildKFactors has drained the final V reads of raw K in the upper UB.
         // RHS/decay export only uses the low UB and the next pair's L1 bank.
         SendCube<kDeltaSlotFree>();
     }
-    ExportOperands(original, DecaySlot(scratch, pair, lane), pair, rows, bank);
+    ExportOperands(original, DecaySlot(scratch, pair, lane), pair, bank);
     AscendC::PipeBarrier<PIPE_ALL>();
     Mark(input, task, pair, 12 + 2 * lane);
 }
@@ -502,12 +529,12 @@ __aicore__ inline void ExportInverse(Original& original, uint32_t bank,
     original.template vec_tril<false>(
         nullptr, RawUb(kTriangular), RawUb(scoreUb),
         nullptr, RawUb(kBeta + bank * 256 - original.subid * kRows * sizeof(float)));
-    PipeBarrier<PIPE_ALL>();
+    PipeBarrier<PIPE_V>();
 #if defined(KCP_SHMEM_SCAN_INVERSE_DETAIL)
     MarkLane(input, task, pair, kTraceTriangularReady);
 #endif
     original.vec_tril_inv1(RawUb(kInvTmp), RawUb(kTriangular));
-    PipeBarrier<PIPE_ALL>();
+    PipeBarrier<PIPE_V>();
     original.vec_tril_inv2(RawUb(kInverse), RawUb(kInvTmp), RawUb(kTriangular));
     PipeBarrier<PIPE_ALL>();
 #if defined(KCP_SHMEM_SCAN_INVERSE_DETAIL)
@@ -774,6 +801,7 @@ __aicore__ inline void Run(const Inputs& input, const Schedule& schedule)
             if (pair + 1 < pairs) {
                 PipeBarrier<PIPE_ALL>();
                 Mark(input, task, pair + 1, lane * 2);
+                PrefetchOperandV(original, pair + 1, rows);
                 if (bank == 0) {
                     Prepare<1>(original);
                 } else {
@@ -781,6 +809,14 @@ __aicore__ inline void Run(const Inputs& input, const Schedule& schedule)
                 }
                 PipeBarrier<PIPE_ALL>();
                 Mark(input, task, pair + 1, lane * 2 + 1);
+                // K factors occupy [48,80) KiB; correction uses [84,116).
+                // Keep the overlapping RHS pack and L1 publication after correction.
+                Mark(input, task, pair + 1, 11 + 2 * lane);
+                if (bank == 0) {
+                    BuildKFactors<1>(original);
+                } else {
+                    BuildKFactors<0>(original);
+                }
             }
             for (uint32_t chunk = 0; chunk < PairChunks(chunks, pair); ++chunk) {
                 WaitCube<kProductsReady>();
@@ -790,7 +826,7 @@ __aicore__ inline void Run(const Inputs& input, const Schedule& schedule)
                     // Current correction shares UB scratch with K operand packing.
                     // Drain the L1 store before the next pair reuses that scratch.
                     PipeBarrier<PIPE_ALL>();
-                    PrepareOperands<ReleaseDeltaEarly>(input, original, scratch, task, pair + 1, rows);
+                    PrepareOperands<ReleaseDeltaEarly, false>(input, original, scratch, task, pair + 1, rows);
                     PipeBarrier<PIPE_ALL>();
                     if constexpr (!ReleaseDeltaEarly) {
                         SendCube<kDeltaSlotFree>();
