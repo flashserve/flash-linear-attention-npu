@@ -378,7 +378,14 @@ static aclnnStatus CheckDtype(ChunkGatedDeltaRuleBwdDhuParams params)
     if (fp32 && (op::GetCurrentPlatformInfo().GetCurNpuArch() != NpuArch::DAV_2201 ||
                  params.chunkSize != CHUNK_BWD_DHU_CHUNK_SIZE_64 || params.stateVFirst ||
                  params.gkOptional != nullptr || params.dv->GetViewShape().GetDim(3) != 128)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "FP32 DHU requires A2/A3, C64, K=V=128, scalar g and K-first state");
+        const auto actual = "chunkSize=" + std::to_string(params.chunkSize) +
+            ", K=" + std::to_string(params.q->GetViewShape().GetDim(3)) +
+            ", V=" + std::to_string(params.dv->GetViewShape().GetDim(3)) +
+            ", hasGk=" + std::to_string(params.gkOptional != nullptr) +
+            ", stateVFirst=" + std::to_string(params.stateVFirst) +
+            ", arch=" + std::to_string(static_cast<int>(op::GetCurrentPlatformInfo().GetCurNpuArch()));
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "FP32 configuration", actual,
+            "requires A2/A3, chunkSize=64, K=V=128, scalar g and stateVFirst=0");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (params.k->GetDataType() != inputDtype) {

@@ -319,7 +319,13 @@ static aclnnStatus CheckDtype(ChunkFwdOParams params)
         (GetCurrentPlatformInfo().GetCurNpuArch() != NpuArch::DAV_2201 || params.useExp2 ||
          params.chunkSize != 64 || params.q->GetViewShape().GetDim(CHUNK_FWD_O_DIM_HEAD_DIM) != 128 ||
          params.v->GetViewShape().GetDim(CHUNK_FWD_O_DIM_HEAD_DIM) != 128)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "FP32 requires A2/A3, C64, K=V=128 and use_exp2=false");
+        const auto actual = "chunkSize=" + std::to_string(params.chunkSize) +
+            ", K=" + std::to_string(params.q->GetViewShape().GetDim(CHUNK_FWD_O_DIM_HEAD_DIM)) +
+            ", V=" + std::to_string(params.v->GetViewShape().GetDim(CHUNK_FWD_O_DIM_HEAD_DIM)) +
+            ", useExp2=" + std::to_string(params.useExp2) +
+            ", arch=" + std::to_string(static_cast<int>(GetCurrentPlatformInfo().GetCurNpuArch()));
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "FP32 configuration", actual,
+            "requires A2/A3, chunkSize=64, K=V=128 and useExp2=0");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (params.k->GetDataType() != qDtype) {

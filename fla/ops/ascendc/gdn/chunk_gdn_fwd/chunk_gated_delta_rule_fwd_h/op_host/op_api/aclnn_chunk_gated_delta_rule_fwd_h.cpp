@@ -260,8 +260,15 @@ static aclnnStatus CheckDtype(ChunkGatedDeltaRuleFwdHParams params)
                  params.u->GetViewShape().GetDim(3) != 128 || params.gkOptional != nullptr ||
                  (params.initialStateOptional != nullptr &&
                   params.initialStateOptional->GetDataType() != DataType::DT_FLOAT))) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME,
-            "FP32 requires A2/A3, C64, K=V=128, scalar g and FP32 initial state");
+        const auto actual = "chunkSize=" + std::to_string(params.chunkSize) +
+            ", K=" + std::to_string(params.k->GetViewShape().GetDim(3)) +
+            ", V=" + std::to_string(params.u->GetViewShape().GetDim(3)) +
+            ", hasGk=" + std::to_string(params.gkOptional != nullptr) +
+            ", initialState dtype=" + (params.initialStateOptional == nullptr ? std::string("none") :
+                ge::TypeUtils::DataTypeToSerialString(params.initialStateOptional->GetDataType())) +
+            ", arch=" + std::to_string(static_cast<int>(GetCurrentPlatformInfo().GetCurNpuArch()));
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "FP32 configuration", actual,
+            "requires A2/A3, chunkSize=64, K=V=128, scalar g and FP32 initial state if supplied");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!(params.w->GetDataType() == inputDtype && params.u->GetDataType() == inputDtype)) {
