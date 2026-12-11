@@ -5,7 +5,7 @@ set(REPO_ROOT ${NATIVE_ROOT}/../../..)
 
 # SDK ContextBuilder and the original tilers require ABI 0; Torch uses ABI 1.
 # Compile the SDK branch of the same KDA source with its required ABI.
-add_library(kda_fwd_native_tiling OBJECT ${KDA_FWD_DIR}/chunk_kda_fwd_host_launch.cpp
+add_library(kda_fwd_native_tiling OBJECT ${KDA_FWD_DIR}/chunk_kda_fwd_direct.cpp
     ${REPO_ROOT}/fla/ops/ascendc/kda/chunk_kda_fwd/op_host/chunk_kda_fwd_tiling.cpp
     ${REPO_ROOT}/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_host/chunk_kda_fwd_prepare_tiling.cpp
     ${REPO_ROOT}/fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_host/chunk_kda_fwd_finalize_tiling.cpp
@@ -17,10 +17,21 @@ target_include_directories(kda_fwd_native_tiling PRIVATE ${KDA_FWD_DIR} ${INCLUD
 set(NATIVE_OBJECTS $<TARGET_OBJECTS:kda_fwd_native_tiling>)
 
 function(add_kda_launch_target target stage)
-    add_library(${target} OBJECT ${NATIVE_ROOT}/${stage}/${stage}_host_launch.cpp)
+    if(stage STREQUAL "chunk_kda_fwd")
+        set(source ${KDA_FWD_DIR}/chunk_kda_fwd_direct.cpp)
+    else()
+        set(source ${NATIVE_ROOT}/${stage}/${stage}.cpp)
+    endif()
+    add_library(${target} OBJECT ${source})
+    if(stage STREQUAL "chunk_kda_fwd" AND ARGC EQUAL 2)
+        target_compile_definitions(${target} PRIVATE DIRECT_TORCH_BINDING)
+    endif()
     target_compile_options(${target} PRIVATE ${COMPILE_OPTIONS})
     target_include_directories(${target} PRIVATE ${KDA_FWD_DIR} ${INCLUDE_DIRECTORIES})
     if(ARGC GREATER 2)
+        if(stage STREQUAL "chunk_fwd_h" OR stage STREQUAL "chunk_kda_fwd_finalize")
+            target_compile_definitions(${target} PRIVATE DIRECT_KERNEL_ENTRY)
+        endif()
         target_compile_options(${target} PRIVATE ${NATIVE_ARCH} -xasc --cce-auto-sync=off)
         target_include_directories(${target} BEFORE PRIVATE ${ASCEND_DIR}/${SYSTEM_PREFIX}/tikcpp/tikcfw)
         if(NPU_ARCH STREQUAL "ascend950")

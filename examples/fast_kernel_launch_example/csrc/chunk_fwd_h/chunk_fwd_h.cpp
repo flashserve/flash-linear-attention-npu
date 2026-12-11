@@ -1,8 +1,7 @@
 /** Copyright (c) 2026 Tianjin University, Ltd. Licensed under the BSD 3-Clause License. */
-#include "chunk_kda_fwd_host_launch.h"
+#include "chunk_kda_fwd.h"
 #undef TORCH_MODE
 #include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_tiling_key.h"
-#include "chunk_kda_fwd_kernel_entry.h"
 #include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_struct.h"
 using ChunkFwdHTilingData = ChunkFwdHPlainTilingData;
 #if defined(__NPU_ARCH__)
@@ -49,12 +48,4 @@ void FwdH(const OptionalTensors &inputs, at::TensorList outputs, bool output_fin
         LaunchFwdH);
 }
 
-}
-TORCH_LIBRARY_FRAGMENT(EXTENSION_MODULE_NAME, m)
-{
-    m.def("_chunk_fwd_h_direct(Tensor?[] inputs, Tensor(a!)[] outputs, bool output_final_state, int chunk_size, bool save_new_value, bool use_exp2, bool state_v_first, int logical_batch, int logical_seqlen, int logical_k_heads, int logical_v_heads, int logical_k_dim, int logical_v_dim, int[] seq_chunk_counts, str layout) -> ()");
-}
-TORCH_LIBRARY_IMPL(EXTENSION_MODULE_NAME, PrivateUse1, m)
-{
-    m.impl("_chunk_fwd_h_direct", ascend_ops::NativeLaunch::FwdH);
 }

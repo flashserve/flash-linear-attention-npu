@@ -1,10 +1,11 @@
 # chunk_kda_fwd 独立直调接口
 
 ```python
-from ascend_ops.chunk_kda_fwd import chunk_kda_fwd
+import torch
+import ascend_ops  # loads the compiled example
 
-chunk_kda_fwd(
-    q, k, v, g, beta, scale, chunk_size=64, *, layout="BSND",
+torch.ops.ascend_ops.chunk_kda_fwd(
+    q, k, v, g, beta, scale, chunk_size=64, layout="BSND",
     initial_state=None, output_final_state=False, cu_seqlens=None,
     chunk_indices=None, safe_gate=False, lower_bound=-5.0,
     use_gate_in_kernel=False, A_log=None, dt_bias=None,
@@ -68,7 +69,7 @@ NC 为定长单 batch 的 chunk 数或变长全部序列的 chunk 数之和。
 
 Host 对 BF16 QKV、g/beta dtype、K/V、chunk_size、head ratio 和 rank 做检查，
 错误为含实际值的 RuntimeError。其它 shape、属性和元数据约束由原 Host tiler 检查，
-拒绝时报告算子名与 tiling 失败；未知布局和非 CPU 元数据在参数整理时报告 ValueError。
+拒绝时报告算子名与 tiling 失败；未知布局和非 CPU 元数据由 C++ 入口报告 ValueError。
 调用在输入设备的当前流提交，返回不做全设备同步；调用方按 PyTorch 流规则建立依赖。
 
 ## 构建与示例
@@ -86,17 +87,19 @@ cmake --build build-kda-fwd --parallel 4
 ```
 
 新构建选项显式选择原 Host tiler 的直调入口；默认 OFF，原有限定版 example 的构建选择保持兼容。
-使用新的 Python 模块时需先完成上述构建。详设见 [design.md](design.md)，
+使用该 C++ 注册入口前需先完成上述构建；`ascend_ops` 的 Python 文件无修改。详设见 [design.md](design.md)，
 测试命令和实际验证结果见 [测试说明](../../../tests/chunk_kda_fwd/README.md)。
 
 `KDA_FWD_USE_HOST_TILING` 是仅用于本 example 的 CMake BOOL 选项，默认值 OFF；
 由 `chunk_kda_fwd/ascend910b`、`ascend950` 的 CMake 消费，命令行 `-D` 更新对应构建目录的缓存。
 只使用 ON/OFF，其他值遵循 CMake BOOL 解释，不读取同名环境变量；回退时设为 OFF，
-并使用独立构建目录重新构建。ON 已在上述 A2/A5 配套环境验证，默认 OFF 路径未做实现变更。
+并使用独立构建目录重新构建。ON 已在上述 A2/A5 配套环境验证。默认 OFF 保留原示例正文，
+其在当前环境已有基线构建失败，不能视为本次验证通过的入口，具体诊断见测试说明。
 
 `DIRECT_GATE_CODE`、`DIRECT_BETA_CODE`、`DIRECT_GATE_TYPE`、`DIRECT_BETA_TYPE` 和
 `DIRECT_KERNEL_NAME` 是 CMake 生成的私有编译定义，用于 dtype 实例与符号；
-`DIRECT_KERNEL_INSTANCE`、`DIRECT_HOST_TILING` 分别选择同一源文件的 dtype 与 SDK ABI 编译分支；
+`DIRECT_KERNEL_INSTANCE`、`DIRECT_HOST_TILING` 分别选择现有源文件的 dtype 与 SDK ABI 分支；
+`DIRECT_TORCH_BINDING` 选择同一文件的新 Torch 入口，`DIRECT_KERNEL_ENTRY` 为 H/Finalize 启用入口准备；
 原有 `CHUNK_KDA_PREPARE_RUNTIME_KEYS` 选择 Prepare 的 runtime-key 模板 ABI，均由 CMake 按目标自动设置；
 `OBJECTS_LIST` 是构建脚本更新的 INTERNAL 对象列表。它们不接受调用方配置或环境变量覆盖，
 生命周期仅限当前构建，禁止手工改值替代 dtype 自动选择。

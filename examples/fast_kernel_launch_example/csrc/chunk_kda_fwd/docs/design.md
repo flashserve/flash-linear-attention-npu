@@ -10,8 +10,9 @@
 两个目标模型保持 B=1、HK=16、HV=32、K=V=128、C=64：定长 T=11264；
 变长 T=65536、64 条长度 1024 的序列。每个模型同时检查额外显存≤200,000,000 字节。
 
-设备性能以 msprof `op_summary` 的 `Task Duration(us)` 判定：一次调用中全部任务
-（含布局转换）求和，前 3 次预热后取 10 次均值；相对 ACLNN 慢≤5% 视为波动。
+设备性能以 msprof `op_summary` 的 `Task Duration(us)` 判定：同一进程内交错交换两条路径
+的调用顺序，一次调用中全部任务（含布局转换）求和，每条路径前 3 次预热后取 10 次均值；
+相对 ACLNN 慢≤5% 视为波动。
 Python 调用链另采用交错顺序的 20 轮同步计时与中位数，检测 Host 开销。
 直接调用相同 kernel、原 TilingKey、blockDim 和 workspace 布局，设备任务的预期差异
 集中在启动开销；Host 端通过不可变 tiling 缓存避免重复构造 SDK context。
@@ -22,16 +23,14 @@ Python 调用链另采用交错顺序的 20 轮同步计时与中位数，检测
 
 | 目录 | 职责 |
 | --- | --- |
-| ascend_ops/chunk_kda_fwd.py | 唯一新增公开 Python 入口；元数据、布局和输出槽位整理 |
-| csrc/chunk_kda_fwd/chunk_kda_fwd_host_launch.cpp | KDA 注册与启动、原 Host tiler 的 SDK context、缓存和异步资源管理 |
-| csrc/chunk_kda_fwd_prepare/chunk_kda_fwd_prepare_host_launch.cpp | Prepare 的注册、dtype 分派和 A2/A5 启动 |
-| csrc/chunk_fwd_h/chunk_fwd_h_host_launch.cpp | H 的注册和启动 |
-| csrc/chunk_kda_fwd_finalize/chunk_kda_fwd_finalize_host_launch.cpp | Finalize 的注册和启动 |
-| csrc/chunk_kda_fwd/chunk_kda_fwd_host_launch.h | 四个内部算子之间的 KDA 私有声明 |
-| csrc/chunk_kda_fwd/chunk_kda_fwd_kernel_entry.h | 原入口加载 tiling 与设置系统 workspace 的 KDA 私有适配 |
+| csrc/chunk_kda_fwd/chunk_kda_fwd_direct.cpp | KDA 唯一 Torch 注册入口、元数据/布局/输出整理、组合调度、原 Host tiler context 与资源管理 |
+| csrc/chunk_kda_fwd_prepare/chunk_kda_fwd_prepare.cpp | Prepare 的 Host 适配、dtype 分派和 A2/A5 启动 |
+| csrc/chunk_fwd_h/chunk_fwd_h.cpp | H 的 Host 适配和启动 |
+| csrc/chunk_kda_fwd_finalize/chunk_kda_fwd_finalize.cpp | Finalize 的 Host 适配和启动 |
+| csrc/chunk_kda_fwd/chunk_kda_fwd.h | 四个内部算子的私有声明，以及原入口加载 tiling、设置系统 workspace 的启动准备 |
 
 Prepare/H/Finalize 是 KDA 正向现有组合路径的内部依赖，各自使用独立目录。
-Python 根据原 ACLNN 路由的 shape 条件选择融合入口或组合入口；组合条件为支持的 BF16
+C++ 入口根据原 ACLNN 路由的 shape 条件选择融合入口或组合入口；组合条件为支持的 BF16
 场景、严格递增变长边界且 HV×NC≥4096。
 
 ### Tiling 数据路径
@@ -47,9 +46,15 @@ Python 根据原 ACLNN 路由的 shape 条件选择融合入口或组合入口�
 
 Torch 与 CANN SDK 分别采用其要求的 C++ ABI；边界只传递基础类型、vector、variant
 组成的私有描述，不跨边界传递 Torch/GE 对象或 std::string。
-每个单算子仅一个实现文件，KDA 正向共四个 `.cpp`、两个私有头文件，不新增公共目录。
-KDA 的同一个 `.cpp` 按编译定义选择 Torch、SDK 或设备实例部分；SDK 部分按其 ABI 单独
-编译一次，不再拆成 runtime、binding、launch、plan 或 tiling 适配文件。
+复用仓内已有的 `chunk_kda_fwd_direct.cpp`，不另建 KDA 主源文件。Prepare、H、Finalize
+各保留一个独立目录与实现文件，另共用 KDA 的一个私有头文件。
+调用方式与原有 example 一致：`import ascend_ops` 后直接调用 `torch.ops.ascend_ops.chunk_kda_fwd`；
+`ascend_ops` Python 目录零 diff。KDA 保留已有文件名，新增的三个实现文件直接使用算子名。
+现有 KDA 文件按编译定义选择原示例、Torch 注册、SDK context 或设备实例部分；原示例代码
+逐字保留。默认 OFF 在当前配套环境的原始示例已存在构建失败，复现与限制见测试说明；
+本次 ON 接口的验收范围以 API 文档为准。
+SDK 部分按其 ABI 单独编译。tiling 装载和系统 workspace 设置复用同一私有头文件内的少量入口适配，
+不再单独建立 kernel_entry 文件，也不改变生产 kernel 的计算逻辑。
 
 ### dtype 与启动
 
@@ -65,7 +70,8 @@ A2 Prepare 使用原 runtime key 模板，A5 使用原完整模板 ABI；H、Fin
 
 缓存 key 包含算子名、设备、流、全部输入输出 descriptor、属性，以及 CPU 元数据的实际字节。
 缓存最多 128 项；缓存仅持有不可变 tiling 与 CPU 元数据快照及设备副本，不持有调用方设备输入。
-相同 shape、不同序列边界必须产生不同计划。Python 退出前清理设备缓存拥有者。
+相同 shape、不同序列边界必须产生不同计划。首次 NPU 调用时由 C++ 向 Python atexit 注册缓存清理，保留在 NPU 退出前释放设备缓存的顺序，
+无需新增 Python 封装文件。
 
 workspace 每次独立分配，不与其它在途调用共享。OpCommand 回调捕获输入、输出、workspace
 和 PreparedPlan 的拥有者，防止异步队列尚未提交时对象提前销毁。

@@ -9,7 +9,9 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from ascend_ops.chunk_kda_fwd import chunk_kda_fwd
+import ascend_ops  # noqa: F401; loads the C++ registrations
+
+chunk_kda_fwd = torch.ops.ascend_ops.chunk_kda_fwd
 from fla_npu.ops import ascendc as baseline
 from case_matrix import SEEDS, composition_specs, generalization_specs
 
@@ -142,6 +144,27 @@ def test_metadata_cache_uses_values():
     for values in ((0, 64, 192), (0, 128, 192), (0, 64, 192)):
         metadata.copy_(torch.tensor(values))
         check(Case(tokens=192), cu_seqlens=metadata)
+
+
+@pytest.mark.parametrize("cu_kind", [list, tuple, torch.tensor])
+@pytest.mark.parametrize("ci_kind", [list, tuple, torch.tensor])
+def test_metadata_argument_types(cu_kind, ci_kind):
+    check(Case(tokens=192), cu_seqlens=cu_kind([0, 64, 192]),
+          chunk_indices=ci_kind([0, 0, 1, 0, 1, 1]))
+
+
+@pytest.mark.parametrize("invalid", ["layout", "metadata_device"])
+def test_argument_conversion_errors(invalid):
+    q, k, v, raw, beta, a_log, bias = inputs(Case(tokens=64))
+    kwargs = dict(layout="BNSD", use_gate_in_kernel=True, A_log=a_log, dt_bias=bias)
+    if invalid == "layout":
+        kwargs["layout"] = "invalid"
+        reason = "unsupported layout"
+    else:
+        kwargs["cu_seqlens"] = torch.tensor([0, 64], device=q.device)
+        reason = "sequence metadata must be on CPU"
+    with pytest.raises(ValueError, match=reason):
+        chunk_kda_fwd(q, k, v, raw, beta.transpose(1, 2).contiguous(), 128 ** -0.5, **kwargs)
 
 
 @pytest.mark.parametrize("seed", SEEDS)
