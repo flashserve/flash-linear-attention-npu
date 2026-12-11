@@ -53,7 +53,7 @@ inline Workspace workspaceFor(const Shape &s, bool crosses, uint32_t projectionS
         throw std::invalid_argument("invalid projection buffer count");
     }
     if (projectionSlots == 3 && !crosses) {
-        const uint64_t rows = s.tokens < 256 ? (uint64_t(s.tokens) + 15) / 16 * 16 : 256;
+        const uint64_t rows = s.tokens < 256 ? (uint64_t(s.tokens) + 15) / 16 * 16 : (s.tokens <= 304 ? 304 : 256);
         const uint64_t betaStride = (uint64_t(s.heads) + 15) / 16 * 16;
         uint64_t dynamic = checkedProduct(rows * 2, 6 * uint64_t(s.heads) * 128 + betaStride);
         const uint64_t decayBudget = (s.tokens > 128 && s.tokens <= 256) ? rows * 256 : 32768;

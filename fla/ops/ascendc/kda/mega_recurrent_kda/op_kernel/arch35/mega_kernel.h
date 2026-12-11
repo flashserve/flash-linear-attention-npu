@@ -761,8 +761,8 @@ private:
             if (!MxQkv && p.rows <= 16 && n > 128) {
                 MatmulToGm<256, 384, 64, 16>(p.hiddenStates, weight, dest, 0, weightCol, 0, col, stride,
                                                p.rows, p.hidden, n);
-            } else if (p.rows > 256 && p.rows <= 288) {
-                MatmulToGm<128, 256, 32, 288>(p.hiddenStates, weight, dest, 0, weightCol, 0, col, stride,
+            } else if (p.rows > 256 && p.rows <= 304) {
+                MatmulToGm<128, 256, 32, 304>(p.hiddenStates, weight, dest, 0, weightCol, 0, col, stride,
                                               p.rows, p.hidden, n);
             } else if (p.rows <= 160 && n <= 96) {
                 MatmulToGm<96, 384, 96, 160>(p.hiddenStates, weight, dest, 0, weightCol, 0, col, stride,
@@ -784,8 +784,8 @@ private:
             }
             AscendC::CrossCoreWaitFlag<0, PIPE_MTE2>(Catlass::Arch::AIC_INTER_BLOCK_BARRIER);
             for (uint32_t h = id; h < p.heads; h += groups) {
-                if (p.rows > 256 && p.rows <= 288) {
-                    MatmulToGm<128, 128, 32, 288>(p.decayRing, p.decayBWeight,
+                if (p.rows > 256 && p.rows <= 304) {
+                    MatmulToGm<128, 128, 32, 304>(p.decayRing, p.decayBWeight,
                                                   planes + uint64_t(3 - SkippedPlanes) * planeRows * width * 2, 0,
                                                   h * 128, 0, h * 128, width, p.rows, 128);
                 } else {
@@ -815,7 +815,7 @@ private:
         }
         constexpr uint32_t waveLimit = 2;
         const uint32_t waves = p.heads < waveLimit ? p.heads : waveLimit;
-        bool overlap = p.rows <= 288 && waves == 2;
+        bool overlap = p.rows <= 304 && waves == 2;
         // Short waves with at least one head per Cube can amortize the group notifications.
         const bool grouped = !MxQkv && !SpansTile && !reuseQ && !decayAReady && p.rows <= kSliceRows / 2 &&
                              groups >= HeadGroupReady::kPairReady && p.heads / 2 >= groups;
@@ -881,12 +881,12 @@ private:
                     } else if (p.rows <= 256) {
                         StreamOutput<256, 256, 64>(p, gated, id, groups);
                     } else {
-                        StreamOutput<288, 128, 32>(p, gated, id, groups);
+                        StreamOutput<304, 128, 32>(p, gated, id, groups);
                     }
                 } else if (!overlap && tick == waves + 1) {
-                    if (p.rows > 256 && p.rows <= 288) {
+                    if (p.rows > 256 && p.rows <= 304) {
                         for (uint32_t j = id; j < OutputPanels(p.hidden, 128); j += groups) {
-                            MatmulToGm<128, 256, 32, 288>(gated, p.recurrence.outWeight, p.recurrence.output, 0,
+                            MatmulToGm<128, 256, 32, 304>(gated, p.recurrence.outWeight, p.recurrence.output, 0,
                                                           j * 128, 0, j * 128, p.hidden, p.rows, width, PanelWidth(p.hidden, j * 128, 128));
                         }
                     } else {
@@ -918,7 +918,7 @@ private:
     CATLASS_DEVICE uint32_t T01FrameCapacity(uint32_t heads)
     {
         const uint64_t width = uint64_t(heads) * kHeadDim, beta = (uint64_t(heads) + 15) / 16 * 16;
-        const uint64_t bytes = 32768 + 512 * (6 * width + beta);
+        const uint64_t bytes = 32768 + 528 * (6 * width + beta);
         return bytes / (2 * (128 + 5 * width + beta)) / 16 * 16;
     }
     CATLASS_DEVICE bool TryRunSequenceFrames(const Params &p, uint32_t id, uint32_t groups)
@@ -1122,6 +1122,10 @@ private:
             if ((Stream || oneUseWeight) && m <= TileM) {
                 w.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             }
+        } else {
+            // Each core reads its own weight columns once: streaming data must not evict the
+            // reused hidden_states tile from L2.
+            w.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         }
         auto x = tla::MakeTensor(a, tla::MakeLayout<Bf, Row>(m, k), Catlass::Arch::PositionGM{});
         auto wt = tla::MakeTensor(w, tla::MakeLayout<Bf, Col>(k, n), Catlass::Arch::PositionGM{});
