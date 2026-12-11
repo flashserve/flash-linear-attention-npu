@@ -309,6 +309,10 @@ public:
     __aicore__ inline explicit RGDRV2(
         const RecurrentGatedDeltaRule::RecurrentGatedDeltaRuleTilingData *tilingData)
     {
+        seqBatch_ = 0;
+        seqStart_ = 0;
+        seqEnd_ = 0;
+        seqValid_ = false;
         B_ = tilingData->b;
         T_ = tilingData->t;
         seqLen_ = 0;
@@ -530,8 +534,9 @@ private:
             const uint64_t current = taskIdx;
             taskIdx += taskStride;
             const uint64_t batch = current / NV_;
-            const int64_t seq0 = SequenceStart(batch);
-            const int64_t seq1 = SequenceEnd(batch);
+            UpdateSeq(batch);
+            const int64_t seq0 = seqStart_;
+            const int64_t seq1 = seqEnd_;
             if (seq0 < 0 || seq1 < seq0 || seq1 > static_cast<int64_t>(T_) ||
                 (ssmStateStride_ > 0 && seq1 - seq0 > static_cast<int64_t>(ssmStateStride_))) {
                 taskValid = false;
@@ -552,6 +557,24 @@ private:
         return false;
     }
 
+    __aicore__ inline void UpdateSeq(uint64_t batch)
+    {
+        if (seqValid_ && batch == seqBatch_) {
+            return;
+        }
+        if (!seqValid_ || batch < seqBatch_) {
+            seqBatch_ = 0;
+            seqStart_ = SequenceStart(0);
+            seqEnd_ = SequenceEnd(0, seqStart_);
+            seqValid_ = true;
+        }
+        while (seqBatch_ < batch) {
+            seqStart_ = seqEnd_;
+            ++seqBatch_;
+            seqEnd_ = SequenceEnd(seqBatch_, seqStart_);
+        }
+    }
+
     __aicore__ inline int64_t LoadCuSeqlens(uint64_t index) const
     {
         return cuSeqlensDtype_ == 0 ? static_cast<int64_t>(cuSeqlensInt32Gm_.GetValue(index)) :
@@ -570,10 +593,10 @@ private:
         return hasCuSeqlens_ ? LoadCuSeqlens(batch) : static_cast<int64_t>(batch * seqLen_);
     }
 
-    __aicore__ inline int64_t SequenceEnd(uint64_t batch) const
+    __aicore__ inline int64_t SequenceEnd(uint64_t batch, int64_t sequenceStart) const
     {
         if (cuSeqlensAreLengths_) {
-            return SequenceStart(batch) + LoadCuSeqlens(batch + 1);
+            return sequenceStart + LoadCuSeqlens(batch + 1);
         }
         return hasCuSeqlens_ ? LoadCuSeqlens(batch + 1) :
                                static_cast<int64_t>((batch + 1) * seqLen_);
@@ -910,6 +933,10 @@ private:
     uint32_t B_;
     uint32_t T_;
     uint32_t seqLen_;
+    uint64_t seqBatch_;
+    int64_t seqStart_;
+    int64_t seqEnd_;
+    bool seqValid_;
     uint32_t NK_;
     uint32_t NV_;
     uint32_t stateCapacity_;
