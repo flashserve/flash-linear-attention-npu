@@ -124,6 +124,7 @@ struct Schedule {
     uint32_t gateFlags = 3;
     float lowerBound = -5.0f;
     const uint64_t (*inputStrides)[3] = nullptr;
+    bool precomputedInputs = false;
 };
 
 __aicore__ inline GM_ADDR DecaySlot(GM_ADDR scratch, uint32_t pair, uint32_t lane)
@@ -303,7 +304,7 @@ __aicore__ inline void Run(const Inputs& input, const Schedule& schedule)
                     WaitLanes<kDeltaSlotFree>();
                 }
                 if (chunk == 0) Mark(input, task, pair, 16);  // L0C ready to publish.
-                gemm.PublishCols<kDim, kWidth>(0, kDeltaUb);
+                original.template copy_l0c_to_ub_f32<false, kDim, kWidth>(Ub<float>(kDeltaUb), gemm.ResultL0C());
                 SendLanes<kResultReady>();
                 if constexpr (OverlapScores) {
                     if (chunk + 1 == count && pair + 1 < pairs) {
@@ -516,26 +517,20 @@ __aicore__ inline void ExportInverse(Original& original, uint32_t bank,
         Ub(kInverse), L1b(InverseL1(original.subid)));
 }
 
+constexpr uint32_t kStateStripe = 16;
+constexpr uint32_t kStateStripeSize = kLaneRows * kStateStripe;
+
 __aicore__ inline void PublishStateL1(const AscendC::LocalTensor<float>& state, uint32_t lane)
 {
     using namespace AscendC;
-    constexpr uint16_t lanes = 16;
-    constexpr uint16_t rowsPerHalf = kLaneRows / 2;
-    constexpr uint32_t laneElements = kLaneRows * kWidth;
-    static_assert(kRhsTile + laneElements * sizeof(bfloat16_t) <= kNextUUb);
-    auto bf16 = TileUb<bfloat16_t>(kRhsTile, laneElements);
+    constexpr uint32_t elements = kLaneRows * kWidth;
+    auto bf16 = TileUb<bfloat16_t>(kRhsTile, elements);
+    Cast(bf16, state, RoundMode::CAST_RINT, elements);
+    SetFlag<HardEvent::V_MTE3>(0);
+    WaitFlag<HardEvent::V_MTE3>(0);
     auto nz = L1b(kStateL1).ReinterpretCast<bfloat16_t>();
-    for (uint32_t row = 0; row < kLaneRows; row += rowsPerHalf) {
-        Cast(bf16[row * kWidth], state[row * kWidth], RoundMode::CAST_RINT, rowsPerHalf * kWidth);
-        SetFlag<HardEvent::V_MTE3>(0);
-        WaitFlag<HardEvent::V_MTE3>(0);
-        // Each burst gathers one 16-column stripe from ND UB into one block of NZ L1.
-        const DataCopyParams params{rowsPerHalf, 1, kWidth / lanes - 1, 0};
-        for (uint32_t col = 0; col < kWidth; col += lanes) {
-            const uint32_t dst = col * kDim + (lane * kLaneRows + row) * lanes;
-            DataCopy(nz[dst], bf16[row * kWidth + col], params);
-        }
-    }
+    const DataCopyParams params{kWidth / kStateStripe, kLaneRows, 0, kLaneRows};
+    DataCopy(nz[lane * kLaneRows * kStateStripe], bf16, params);
 }
 
 __aicore__ inline void InitState(uint32_t lane)
@@ -545,7 +540,9 @@ __aicore__ inline void InitState(uint32_t lane)
     Duplicate(data, 0.0f, kLaneRows * kWidth);
     PipeBarrier<PIPE_ALL>();
     for (uint32_t row = 0; row < kLaneRows; ++row) {
-        data.SetValue(row * kWidth + kDim + lane * kLaneRows + row, 1.0f);
+        const uint32_t column = kDim + lane * kLaneRows + row;
+        data.SetValue(column / kStateStripe * kStateStripeSize + row * kStateStripe +
+                          column % kStateStripe, 1.0f);
     }
     PipeBarrier<PIPE_ALL>();
     PublishStateL1(data, lane);
@@ -631,11 +628,12 @@ __aicore__ inline void UpdateStateAndPack(GM_ADDR decay, uint32_t lane, uint32_t
     __VEC_SCOPE__ {
         MaskReg fp32 = CreateMask<float, MaskPattern::ALL>();
         MaskReg bf16 = CreateMask<bfloat16_t, MaskPattern::ALL>();
-        for (uint16_t row = 0; row < static_cast<uint16_t>(kLaneRows); ++row) {
+        constexpr uint16_t rowsPerReg = bf16ColumnsPerReg / kStateStripe;
+        for (uint16_t row = 0; row < kLaneRows; row += rowsPerReg) {
             RegTensor<float> scale;
-            DataCopy<float, LoadDist::DIST_BRC_B32>(scale, diagUb + row);
-            for (uint16_t block = 0; block < static_cast<uint16_t>(kWidth / bf16ColumnsPerReg); ++block) {
-                const uint16_t offset = row * kWidth + block * bf16ColumnsPerReg;
+            DataCopy<float, LoadDist::DIST_E2B_B32>(scale, diagUb + row);
+            for (uint16_t stripe = 0; stripe < kWidth / kStateStripe; ++stripe) {
+                const uint16_t offset = stripe * kStateStripeSize + row * kStateStripe;
                 RegTensor<float> even, odd, evenDelta, oddDelta;
                 DataCopy<float, LoadDist::DIST_DINTLV_B32>(even, odd, hUb + offset);
                 DataCopy<float, LoadDist::DIST_DINTLV_B32>(evenDelta, oddDelta, deltaUb + offset);
@@ -650,9 +648,7 @@ __aicore__ inline void UpdateStateAndPack(GM_ADDR decay, uint32_t lane, uint32_t
                     Cast<bfloat16_t, float, f2bfOne>(hi, odd, fp32);
                     Or(reinterpret_cast<RegTensor<uint16_t>&>(lo), reinterpret_cast<RegTensor<uint16_t>&>(lo),
                        reinterpret_cast<RegTensor<uint16_t>&>(hi), bf16);
-                    const uint16_t nzOffset = block * kLaneRows * bf16ColumnsPerReg + row * columnsPerStripe;
-                    DataCopy<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>(
-                        nzUb + nzOffset, lo, kLaneRows, bf16);
+                    DataCopy(nzUb + offset, lo, bf16);
                 }
             }
         }
@@ -675,13 +671,30 @@ __aicore__ inline void StoreState(GM_ADDR decay, uint32_t lane, bool last, uint3
     }
 }
 
+// Keep the transport layout compatible with AllGather and Scan.
+__aicore__ inline AscendC::LocalTensor<float> StateToNd()
+{
+    using namespace AscendC;
+    auto state = TileUb<float>(kResidentUb, kLaneRows * kWidth);
+    auto nd = TileUb<float>(0, kLaneRows * kWidth);
+    constexpr uint16_t blocks = kStateStripe * sizeof(float) / 32;
+    const DataCopyParams move{kLaneRows, blocks, 0, (kWidth - kStateStripe) * sizeof(float) / 32};
+    for (uint32_t stripe = 0; stripe < kWidth / kStateStripe; ++stripe) {
+        DataCopy(nd[stripe * kStateStripe], state[stripe * kStateStripeSize], move);
+    }
+    PipeBarrier<PIPE_ALL>();
+    return nd;
+}
+
 __aicore__ inline void ExportAffineMatrix(uint32_t lane)
 {
     using namespace AscendC;
     constexpr uint32_t stripe = 32 / sizeof(float);
     constexpr uint32_t stripes = kDim / stripe;
-    auto state = TileUb<float>(kResidentUb, kLaneRows * kWidth);
-    auto packed = TileUb<float>(0, kLaneRows * kDim);
+    auto state = StateToNd();
+    constexpr uint32_t packedOffset = kLaneRows * kWidth * sizeof(float);
+    static_assert(packedOffset + kLaneRows * kDim * sizeof(float) <= kResidentUb);
+    auto packed = TileUb<float>(packedOffset, kLaneRows * kDim);
     const DataCopyParams stripeCopy{kLaneRows, 1, kWidth / stripe - 1, 0};
     for (uint32_t col = 0; col < stripes; ++col) {
         DataCopy(packed[col * kLaneRows * stripe], state[kDim + col * stripe], stripeCopy);
@@ -698,7 +711,7 @@ __aicore__ inline void ExportState(GM_ADDR state, uint32_t lane)
     GlobalTensor<float> output;
     output.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(state));
     PipeBarrier<PIPE_ALL>();
-    DataCopy(output[lane * kLaneRows * kWidth], TileUb<float>(kResidentUb, kLaneRows * kWidth), kLaneRows * kWidth);
+    DataCopy(output[lane * kLaneRows * kWidth], StateToNd(), kLaneRows * kWidth);
     PipeBarrier<PIPE_ALL>();
 }
 
@@ -713,6 +726,7 @@ __aicore__ inline void Run(const Inputs& input, const Schedule& schedule)
     GM_ADDR scratch = input.scratch + (bound ? 0 : group * schedule.scratchStride);
     Original original;
     original.inputStrides = schedule.inputStrides;
+    original.precomputedInputs = schedule.precomputedInputs;
     union { float f; uint32_t u; } gateScale{schedule.lowerBound}, epsilon{1.0e-6f};
     // BindTask forms views for the forward-only inputs and outputs as well.
     // Alias those unused views to valid tensors with the expected dimensions.

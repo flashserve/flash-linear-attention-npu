@@ -117,6 +117,7 @@ __global__ __aicore__ void flash_kda_cp_fwd(
     gather.controlWorker = td.controlWorker;
     gather.epoch = td.epoch;
     gather.gateFlags = td.gateFlags;
+    gather.wholeWorldSequence = td.wholeWorldSequence;
     gather.queryScale = td.queryScale;
     gather.lowerBound = td.lowerBound;
     if constexpr (!CONTIGUOUS_HEAD_MAJOR) {
@@ -144,6 +145,11 @@ __global__ __aicore__ void flash_kda_cp_fwd(
         }
         RunGatherForwardArch22(gather, user);
 #else
+        if constexpr (!CONTIGUOUS_HEAD_MAJOR) {
+            if (Arch35::AllowPrecomputedWindow(gather)) {
+                gather.relativeScores = false;
+            }
+        }
         RunGatherForward<CONTIGUOUS_HEAD_MAJOR>(gather, workspace);
 #endif
 #if defined(__DAV_C310_VEC__) || (defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201)

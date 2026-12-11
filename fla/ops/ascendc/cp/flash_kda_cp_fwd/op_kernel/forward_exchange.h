@@ -51,6 +51,7 @@ struct GatherForward {
     float lowerBound;
     bool stateVFirst;
     bool relativeScores;
+    uint32_t wholeWorldSequence;  // 1 = Scan wave, 2 = relay wave, 3 = relay head
     bool useGateInKernel;
     bool useQkL2Norm;
     bool useBetaSigmoid;
@@ -76,7 +77,7 @@ __aicore__ inline void TraceGather(uint32_t stage)
 #endif
 }
 
-__aicore__ inline void GatherSend(const GatherForward& p)
+__aicore__ inline void GatherSend(const GatherForward& p, uint32_t firstHead = 0, uint32_t lastHead = 0)
 {
     auto* sent = p.arena + p.window.sent;
     if (Wait(sent, kError)) {
@@ -89,34 +90,49 @@ __aicore__ inline void GatherSend(const GatherForward& p)
     const bool direct = p.exchangeMode == kExchangeDirect;
     const uint32_t begin = direct ? p.rank + 1 : 0;
     const uint32_t end = direct ? p.rank + p.postNumRanks + 1 : p.ranks;
+    const uint32_t limit = lastHead == 0 ? p.heads : lastHead;
+    const bool finish = limit == p.heads;
     bool started = false;
     for (uint32_t peer = begin; peer < end && healthy; ++peer) {
         if (peer == p.rank) {
             continue;
         }
-        auto* credit = p.arena + p.window.free + uint64_t{peer} * kLine;
-        healthy = Wait(credit, 1U);
-        if (healthy) {
+        const bool needsSummary = peer > p.rank && peer - p.rank <= p.postNumRanks;
+        const bool hasPayload = p.postNumRanks != 0 &&
+            (p.exchangeMode == kExchangeAllGather || needsSummary);
+        if (firstHead != 0 && !hasPayload) {
+            continue;
+        }
+        if (firstHead == 0) {
+            auto* credit = p.arena + p.window.free + uint64_t{peer} * kLine;
+            healthy = Wait(credit, 1U);
+            if (!healthy) {
+                break;
+            }
             Mark(credit, 0U);
             aclshmem_quiet();
+        }
+        if (healthy) {
             const uint32_t pe = p.rankToPe[peer];
-            const bool needsSummary = peer > p.rank && peer - p.rank <= p.postNumRanks;
-            const bool hasPayload = p.postNumRanks != 0 &&
-                (p.exchangeMode == kExchangeAllGather || needsSummary);
             if (hasPayload) {
                 if (!started) {
                     TraceGather(1);
                     started = true;
                 }
-                PutBytes(p.Slot(p.rank), p.Slot(p.rank), p.heads * kSummary, pe);
+                auto* payload = p.Slot(p.rank, firstHead);
+                PutBytes(payload, payload, (limit - firstHead) * kSummary, pe);
             }
-            // Signal-only sends hold the same credit. The READY line itself
-            // must not be overwritten before the receiver observes this epoch.
-            Publish(p.arena + p.window.ready + uint64_t{p.rank} * kLine,
-                    p.arena + p.window.staging, p.epoch, pe, hasPayload);
+            // Payload peers keep their credit reserved across both waves.
+            // Signal-only peers can observe this epoch after the first wave.
+            if (finish || !hasPayload) {
+                Publish(p.arena + p.window.ready + uint64_t{p.rank} * kLine,
+                        p.arena + p.window.staging, p.epoch, pe, hasPayload);
+            }
         }
     }
-    Mark(sent, healthy ? p.epoch : kError);
+    if (finish || !healthy) {
+        Mark(sent, healthy ? p.epoch : kError);
+    }
 }
 
 __aicore__ inline void GatherReceive(const GatherForward& p)

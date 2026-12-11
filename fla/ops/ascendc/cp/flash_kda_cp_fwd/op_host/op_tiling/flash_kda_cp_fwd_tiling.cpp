@@ -106,15 +106,23 @@ ge::graphStatus TileFlashKdaCpFwd(gert::TilingContext* context)
     const auto* useQkL2Norm = attrs->GetAttrPointer<bool>(14);
     const auto* useBetaSigmoid = attrs->GetAttrPointer<bool>(15);
     const int64_t world = comm->GetOriginShape().GetDim(0) - kForwardWindowHeader;
+    // Private contiguous CP4 encoding between the named and inner APIs.
+    const bool packedRelay = pre && ((world == 6 && *pre >= 4 * world && *pre < 6 * world) ||
+                                     (world == 4 && layout && *layout == 2 && ((*pre >= 5 * world && *pre < 6 * world) ||
+                                      (*pre >= 9 * world && *pre < 10 * world)))) && exchange &&
+                             (*exchange == kExchangeScan || *exchange == kExchangeNone);
+    const uint32_t wholeWorld = packedRelay ? static_cast<uint32_t>(*pre / world) : pre && post && (world == 4 || (world == 8 && *pre >= 2 * world)) && *pre >= world && *pre < 4 * world &&
+                                *pre % world + *post == world - 1 ? static_cast<uint32_t>(*pre / world) : 0;
+    const int64_t preCount = pre ? *pre - (wholeWorld * world) : -1;
     if (world < 2 || world > std::numeric_limits<int32_t>::max() ||
         !saveFinal || !epoch || *epoch < 1 || *epoch > kMaxHostEpoch ||
         !scale || !std::isfinite(*scale) || !lowerBound || !safeGate || !useGate || !useQkL2Norm || !useBetaSigmoid ||
         !((*lowerBound >= -5.0f && *lowerBound < 0.0f) || (*lowerBound == 0.0f && (!*useGate || !*safeGate))) ||
         !layout || *layout < 0 || *layout > 3 || !pre || !post || !exchange ||
         !saveTraining || !disableRecompute || !savedChunks || !stateVFirst ||
-        *pre < 0 || *pre >= world || *post < 0 || *post >= world ||
+        preCount < 0 || preCount >= world || *post < 0 || *post >= world ||
         *exchange < kExchangeNone || *exchange > kExchangeGatherPruned ||
-        (*exchange == kExchangeNone && (*pre != 0 || *post != 0))) {
+        (*exchange == kExchangeNone && (preCount != 0 || *post != 0))) {
         return invalid("CP tiling attributes", "ranks=" + std::to_string(world) +
             "; expected valid rank counts, a positive epoch, valid layout/scale/lower bound and exchange attributes");
     }
@@ -221,10 +229,10 @@ ge::graphStatus TileFlashKdaCpFwd(gert::TilingContext* context)
                                (beta->GetDataType() == ge::DT_FLOAT ? 2U : 0U);
     *td = {static_cast<uint32_t>(tokens), static_cast<uint32_t>(world), static_cast<uint32_t>(segments),
            static_cast<uint32_t>(heads), workers, controlWorker, static_cast<uint32_t>(*epoch), gateFlags, bias != nullptr,
-           *saveFinal, 0, static_cast<uint32_t>(*pre), static_cast<uint32_t>(*post),
+           *saveFinal, 0, static_cast<uint32_t>(preCount), static_cast<uint32_t>(*post),
            static_cast<uint32_t>(*exchange), *scale, *lowerBound, *saveTraining, *disableRecompute,
            static_cast<uint32_t>(*savedChunks), *stateVFirst, relativeScores, *useGate,
-           *useQkL2Norm, *useBetaSigmoid, alpha != nullptr, {}, 0};
+           *useQkL2Norm, *useBetaSigmoid, alpha != nullptr, wholeWorld, {}, 0};
     for (size_t input = 1; input <= 5; ++input) {
         auto* strides = td->inputStrides[input - 1];
         if (!GatherStrides(context, input, headAxis, tokenAxis, strides)) {

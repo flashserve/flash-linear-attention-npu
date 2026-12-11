@@ -484,7 +484,15 @@ template<uint32_t Cols, typename Elem>
 			AscendC::DataCopyPad(dst, src[offset], copy, padding);
 			return;
 		}
-		if constexpr (Cols > 1) {
+		if constexpr (Cols == 1) {
+			if (tokenStride > 1 && tokenStride - 1 <= 0xffffffffU / sizeof(Elem)) {
+				const AscendC::DataCopyExtParams copy{static_cast<uint16_t>(rows), sizeof(Elem),
+					static_cast<uint32_t>((tokenStride - 1) * sizeof(Elem)), 0, 0};
+				// Compact keeps the beta values adjacent in their existing UB slot.
+				AscendC::DataCopyPad<Elem, AscendC::PaddingMode::Compact>(dst, src[offset], copy, padding);
+				return;
+			}
+		} else {
 			if (dimStride == 1 && tokenStride >= Cols && tokenStride - Cols <= 0xffffffffU / sizeof(Elem)) {
 				const AscendC::DataCopyExtParams copy{static_cast<uint16_t>(rows), Cols * sizeof(Elem),
 					static_cast<uint32_t>((tokenStride - Cols) * sizeof(Elem)), 0, 0};
@@ -800,11 +808,11 @@ template<uint32_t id, bool gate_f32, bool beta_f32, bool varlen, bool tail, bool
 			// 后续计算读取到的尾行均为零。
 			if constexpr (gate_f32) {
 				float ninf;
-				*reinterpret_cast<uint32_t *>(&ninf) = 0xFF800000u;
+				*reinterpret_cast<uint32_t *>(&ninf) = precomputedInputs ? 0u : 0xFF800000u;
 				AscendC::LocalTensor<float> g32_t(AscendC::TPosition::VECCALC, KdaAddrV(g_ub[id]), chunk_size*key_dim);
 				AscendC::Duplicate<float>(g32_t[valid_rows*key_dim], ninf, (chunk_size-valid_rows)*key_dim);
 			} else {
-				const uint16_t ninf_bits = 0xFF80u;
+				const uint16_t ninf_bits = precomputedInputs ? 0u : 0xFF80u;
 				T ninf;
 				*reinterpret_cast<uint16_t *>(&ninf) = ninf_bits;
 				AscendC::LocalTensor<T> g_t(AscendC::TPosition::VECCALC, KdaAddrV(g_ub[id]), chunk_size*key_dim);
@@ -826,6 +834,67 @@ template<uint32_t id, bool gate_f32, bool beta_f32, bool varlen, bool tail, bool
 		// 	ub_gm_single<1,32,4>(tmp_gm, dt_ub[id]);
 		// }
 		// pipe_barrier(PIPE_ALL);
+
+
+        if (precomputedInputs) {
+            // Q and K already have the BF16 layout consumed by the next stage.
+            // Only split gate channels and compute the two prefix anchors.
+            auto* rawGate = reinterpret_cast<__ubuf__ T*>(g_ub[id]);
+            auto* evenGate = reinterpret_cast<__ubuf__ float*>(g_ub[id]);
+            auto* oddGate = reinterpret_cast<__ubuf__ float*>(gate_sc1_ub);
+            auto* firstAnchor = reinterpret_cast<__ubuf__ float*>(tmp_ub[id]) + 2 * tmp_slot_elems;
+            auto* finalAnchor = reinterpret_cast<__ubuf__ float*>(gamma_ub);
+            __VEC_SCOPE__ {
+                MaskReg all = CreateMask<uint16_t, MaskPattern::ALL>();
+                RegTensor<float> evenSum, oddSum;
+                Duplicate(evenSum, 0.0f, all);
+                Duplicate(oddSum, 0.0f, all);
+                for (uint16_t row = 0; row < chunk_size; row += 2) {
+                    RegTensor<float> evenLo, oddLo, evenHi, oddHi;
+                    if constexpr (gate_f32) {
+                        auto* source = reinterpret_cast<__ubuf__ float*>(g_ub[id]) + row * key_dim;
+                        DataCopy<float, LoadDist::DIST_DINTLV_B32>(evenLo, oddLo, source);
+                        DataCopy<float, LoadDist::DIST_DINTLV_B32>(evenHi, oddHi, source + key_dim);
+                    } else {
+                        RegTensor<T> first, second;
+                        DataCopy(first, rawGate + row * key_dim);
+                        DataCopy(second, rawGate + (row + 1) * key_dim);
+                        Cast<float, T, f2bfZero>(evenLo, first, all);
+                        Cast<float, T, f2bfOne>(oddLo, first, all);
+                        Cast<float, T, f2bfZero>(evenHi, second, all);
+                        Cast<float, T, f2bfOne>(oddHi, second, all);
+                    }
+                    StoreAlign(evenGate + row * half_channels, evenLo, all);
+                    StoreAlign(evenGate + (row + 1) * half_channels, evenHi, all);
+                    StoreAlign(oddGate + row * half_channels, oddLo, all);
+                    StoreAlign(oddGate + (row + 1) * half_channels, oddHi, all);
+                    Add(evenLo, evenLo, evenHi, all);
+                    Add(oddLo, oddLo, oddHi, all);
+                    Add(evenSum, evenSum, evenLo, all);
+                    Add(oddSum, oddSum, oddLo, all);
+                    if (row + 2 == chunk_half_rows) {
+                        StoreAlign(firstAnchor, evenSum, all);
+                        StoreAlign(firstAnchor + half_channels, oddSum, all);
+                    }
+                }
+                StoreAlign(finalAnchor, evenSum, all);
+                StoreAlign(finalAnchor + half_channels, oddSum, all);
+                RegTensor<float> beta;
+                if constexpr (beta_f32) {
+                    LoadAlign(beta, reinterpret_cast<__ubuf__ float*>(b_ub[id]));
+                } else {
+                    DataCopy<uint16_t, LoadDist::DIST_US_B16>((RegTensor<uint16_t>&)beta,
+                        reinterpret_cast<__ubuf__ uint16_t*>(b_ub[id]));
+                    ShiftLefts((RegTensor<uint32_t>&)beta, (RegTensor<uint32_t>&)beta,
+                               static_cast<int16_t>(bits_per_16b_elem), all);
+                }
+                StoreAlign(reinterpret_cast<__ubuf__ float*>(beta_ub), beta, all);
+            }
+            if (valid_rows < chunk_size) {
+                FixTailBetaF32(beta_ub, static_cast<float>(valid_rows));
+            }
+            return;
+        }
 
 		__ubuf__ float *q_sq_sum = (__ubuf__ float *)tmp_ub[id];
 		__ubuf__ float *k_sq_sum = (__ubuf__ float *)tmp_ub[id] + tmp_slot_elems;

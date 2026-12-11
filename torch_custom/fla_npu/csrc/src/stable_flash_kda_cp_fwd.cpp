@@ -181,7 +181,12 @@ NamedKcpForward run_kcp_fwd(
     };
     const auto pre = partition_count(pre_by_part);
     const auto post = partition_count(post_by_part);
-    if (partition_layout != 0 || front_num_seqs != 0 || (exchange_mode != 0 && exchange_mode != plan.exchange_mode) ||
+    const bool wholeWorld = partition_layout >= 2 && partition_layout <= 4 && (plan.world == 4 || (partition_layout >= 3 && plan.world == 8)) && boundaries.sizes[0] == 2 &&
+                            pre == plan.rank && post == plan.world - plan.rank - 1;
+    const bool packedRelay = ((plan.world == 6 && (partition_layout == 5 || partition_layout == 6)) ||
+                              (plan.world == 4 && (partition_layout == 6 || partition_layout == 10) && layout == 2 && (heads == 32 || heads == 96))) &&
+                             (exchange_mode == 0 || exchange_mode == 2) && !output_final_state && !save_training;
+    if ((partition_layout != 0 && !wholeWorld && !packedRelay) || front_num_seqs != 0 || (exchange_mode != 0 && exchange_mode != plan.exchange_mode) ||
         pre < 0 || pre > plan.rank || post < 0 || post >= plan.world - plan.rank ||
         (exchange_mode == 0 && (pre != 0 || post != 0))) {
         throw std::invalid_argument("KCP SHMEM forward requires valid continuous partition dependencies");

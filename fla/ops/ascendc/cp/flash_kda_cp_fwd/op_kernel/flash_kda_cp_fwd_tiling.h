@@ -30,6 +30,7 @@ struct FlashKdaCpFwdTiling {
     uint32_t useQkL2Norm;
     uint32_t useBetaSigmoid;
     uint32_t hasAlpha;
+    uint32_t wholeWorldSequence;  // occupies the previous alignment padding
     uint64_t inputStrides[5][3];
     uint64_t systemWorkspace;
 };

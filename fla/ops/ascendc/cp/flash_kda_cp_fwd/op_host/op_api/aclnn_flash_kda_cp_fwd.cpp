@@ -80,7 +80,7 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(kOpName, "layout", reason);
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (epoch < 1 || epoch > kMaxHostEpoch || partitionLayout != 0 || frontNumSeqs != 0 ||
+    if (epoch < 1 || epoch > kMaxHostEpoch || (partitionLayout != 0 && (partitionLayout < 2 || (partitionLayout > 6 && partitionLayout != 10))) || frontNumSeqs != 0 ||
         exchangeMode < kExchangeNone || exchangeMode > kExchangeGatherPruned) {
         const auto reason = "epoch=" + std::to_string(epoch) + ", partitionLayout=" +
             std::to_string(partitionLayout) + ", frontNumSeqs=" + std::to_string(frontNumSeqs) +
@@ -129,7 +129,10 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
     const int64_t ranks = commShape.GetDim(0) - kForwardWindowHeader;
     const int64_t pre = preNumRanksByPart->GetData()[0];
     const int64_t post = postNumRanksByPart->GetData()[0];
-    if (pre < 0 || pre >= ranks || post < 0 || post >= ranks ||
+    const bool packedRelayWorld = (ranks == 6 && partitionLayout <= 6) || (ranks == 4 && (partitionLayout == 6 || partitionLayout == 10) && inputLayout == 2);
+    if ((partitionLayout >= 5 && (!packedRelayWorld || (exchangeMode != kExchangeNone && exchangeMode != kExchangeScan))) ||
+        (partitionLayout >= 2 && partitionLayout <= 4 && ((ranks != 4 && !(partitionLayout >= 3 && ranks == 8)) || pre + post != ranks - 1)) ||
+        pre < 0 || pre >= ranks || post < 0 || post >= ranks ||
         (exchangeMode == kExchangeNone && (pre != 0 || post != 0))) {
         const auto reason = "pre=" + std::to_string(pre) + ", post=" + std::to_string(post) +
             "; expected both in [0, " + std::to_string(ranks) + ") and zero for NONE";
@@ -184,7 +187,7 @@ aclnnStatus aclnnFlashKdaCpFwdGetWorkspaceSize(
     }
     const int64_t savedChunks = h ? h->GetViewShape().GetDim(0) : 0;
     const auto status = aclnnInnerFlashKdaCpFwdGetWorkspaceSize(commContext, q, k, v, gate, beta, aLog, bias,
-        localCuSeqlens, finalState != nullptr, epoch, scale, lowerBound, inputLayout, pre, post,
+        localCuSeqlens, finalState != nullptr, epoch, scale, lowerBound, inputLayout, partitionLayout >= 2 ? pre + (partitionLayout - 1) * ranks : pre, post,
         exchangeMode, save, disableRecompute, savedChunks, stateVFirst, safeGate, useGateInKernel,
         useQkL2NormInKernel, useBetaSigmoidInKernel, out, finalState, H0, aqk, akk,
         gk, w, qg, kg, vNew, h, qHat, kHat, qRstd, kRstd, betaEff, workspaceSize, executor);

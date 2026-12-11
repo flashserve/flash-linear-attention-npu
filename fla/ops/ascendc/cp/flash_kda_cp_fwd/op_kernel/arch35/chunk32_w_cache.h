@@ -19,6 +19,14 @@ struct Buffers {
     GM_ADDR betaEff;
 };
 
+struct PrecomputedInputs {
+    GM_ADDR key;
+    GM_ADDR beta;
+    uint64_t keyRowStride;
+    uint64_t betaRowStride;
+    bool betaF32;
+};
+
 // The earlier chunk32 stages are drained before these L1 tiles are reused.
 constexpr uint32_t kOperandOffset = 0;
 constexpr uint32_t kInverseOffset = chunk_size * key_dim * sizeof(bfloat16_t);
@@ -119,7 +127,7 @@ __aicore__ inline void FormOperand(const LocalTensor<bfloat16_t>& key, const Loc
 }
 
 __aicore__ inline void Run(const Buffers& cache, uint64_t firstToken, uint32_t length,
-                          uint32_t lane, bool available = true)
+                          uint32_t lane, const PrecomputedInputs* inputs = nullptr)
 {
     if (!cache.w) {
         return;
@@ -134,8 +142,18 @@ __aicore__ inline void Run(const Buffers& cache, uint64_t firstToken, uint32_t l
     GlobalTensor<float> gk, betaEff;
     GlobalTensor<bfloat16_t> kHat;
     gk.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(cache.gk) + firstToken * key_dim);
-    kHat.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(cache.kHat) + firstToken * key_dim);
-    betaEff.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(cache.betaEff) + firstToken);
+    GlobalTensor<uint16_t> betaBits;
+    if (inputs != nullptr) {
+        kHat.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(inputs->key));
+        if (inputs->betaF32) {
+            betaEff.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(inputs->beta));
+        } else {
+            betaBits.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(inputs->beta));
+        }
+    } else {
+        kHat.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(cache.kHat) + firstToken * key_dim);
+        betaEff.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(cache.betaEff) + firstToken);
+    }
 
     PipeBarrier<PIPE_ALL>();
     CrossCoreSetFlag<4, PIPE_MTE3>(kReady);
@@ -144,14 +162,36 @@ __aicore__ inline void Run(const Buffers& cache, uint64_t firstToken, uint32_t l
         const uint32_t remaining = row < length ? length - row : 0;
         const auto valid = static_cast<uint16_t>(remaining < chunk_half_rows ? remaining : chunk_half_rows);
         CrossCoreWaitFlag<4, PIPE_MTE2>(kFree);
-        if (available && valid != 0) {
+        if (inputs != nullptr) {
+            // The beta gather writes UB from the scalar pipe. Complete the
+            // slot's MTE2 wait and drain its previous vector reads first.
+            PipeBarrier<PIPE_ALL>();
+        }
+        if (valid != 0) {
             DataCopy(gate, gk[static_cast<uint64_t>(row) * key_dim], valid * key_dim);
-            DataCopy(key, kHat[static_cast<uint64_t>(row) * key_dim], valid * key_dim);
-            DataCopyPad(beta, betaEff[row], DataCopyExtParams{1, static_cast<uint32_t>(valid * sizeof(float)), 0, 0, 0},
-                        DataCopyPadExtParams<float>{false, 0, 0, 0.0f});
+            if (inputs != nullptr) {
+                constexpr uint16_t rowBlocks = key_dim * sizeof(bfloat16_t) / 32;
+                const auto skip = static_cast<uint16_t>((inputs->keyRowStride - key_dim) * sizeof(bfloat16_t) / 32);
+                DataCopy(key, kHat[static_cast<uint64_t>(row) * inputs->keyRowStride],
+                         DataCopyParams{valid, rowBlocks, skip, 0});
+                for (uint32_t i = 0; i < valid; ++i) {
+                    const auto offset = static_cast<uint64_t>(row + i) * inputs->betaRowStride;
+                    if (inputs->betaF32) {
+                        beta.SetValue(i, betaEff.GetValue(offset));
+                    } else {
+                        union { uint32_t bits; float value; } expanded{uint32_t{betaBits.GetValue(offset)} << 16};
+                        beta.SetValue(i, expanded.value);
+                    }
+                }
+            } else {
+                DataCopy(key, kHat[static_cast<uint64_t>(row) * key_dim], valid * key_dim);
+                DataCopyPad(beta, betaEff[row],
+                            DataCopyExtParams{1, static_cast<uint32_t>(valid * sizeof(float)), 0, 0, 0},
+                            DataCopyPadExtParams<float>{false, 0, 0, 0.0f});
+            }
         }
         PipeBarrier<PIPE_ALL>();
-        FormOperand(key, gate, beta, operand, available ? valid : 0);
+        FormOperand(key, gate, beta, operand, valid);
         SetFlag<HardEvent::V_MTE3>(0);
         WaitFlag<HardEvent::V_MTE3>(0);
         DataCopy(rhs, operand, DataCopyParams{key_dim / fractal_len, chunk_half_rows, 0, chunk_half_rows});

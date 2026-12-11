@@ -44,7 +44,14 @@ constexpr GatherWindow BuildGatherWindow(uint32_t ranks, uint32_t headCapacity, 
     const uint64_t states = uint64_t{slots} * payload;
     const uint64_t scratch = states + (localStateScratch ? uint64_t{headCapacity} * kState : 0);
     const uint32_t workers = headCapacity < kForwardA5ComputeGroups ? headCapacity : kForwardA5ComputeGroups;
-    const uint64_t ready = scratch + (localStateScratch ? uint64_t{workers} * kPrefixWorker : 0);
+    // Raw first-batch experiments use one local publication line per producer AIV.
+    // Keep READY/FREE, staging and completion at their original offsets from the end.
+    const bool batched = (ranks == 4 || ranks == 8) &&
+        (mode == kExchangeGatherPruned || mode == kExchangeScan);
+    // Prefix READY per peer/round, a local source-drained flag, and separate
+    // per-lane lines for composite publication and first summary publication.
+    const uint64_t producerBytes = batched ? (4 * workers + signals + 1) * kLine : 0;
+    const uint64_t ready = scratch + producerBytes + (localStateScratch ? uint64_t{workers} * kPrefixWorker : 0);
     const uint64_t free = ready + uint64_t{signals} * kLine;
     const uint64_t staging = free + uint64_t{signals} * kLine;
     const uint64_t received = staging + 2 * kLine;

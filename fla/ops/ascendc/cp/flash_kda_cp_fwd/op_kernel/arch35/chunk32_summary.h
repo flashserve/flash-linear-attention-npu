@@ -62,6 +62,7 @@ struct Schedule {
     uint32_t gateFlags = 3;
     float lowerBound = -5.0f;
     const uint64_t (*inputStrides)[3] = nullptr;
+    bool precomputedInputs = false;
 };
 
 struct PreparedChunk {
@@ -529,6 +530,7 @@ __aicore__ inline void Run(const Inputs& input, const Schedule& schedule)
     const auto tmp = GetProducts(scratch);
     Original original;
     original.inputStrides = schedule.inputStrides;
+    original.precomputedInputs = schedule.precomputedInputs;
     union { float f; uint32_t u; } gateScale{schedule.lowerBound}, epsilon{1.0e-6f};
     // BindTask forms views for the forward-only inputs and outputs as well.
     // Alias those unused views to valid tensors with the expected dimensions.

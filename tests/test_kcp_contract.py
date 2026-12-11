@@ -262,7 +262,7 @@ class KcpContractTests(unittest.TestCase):
         post = torch.tensor([1], dtype=torch.int64)
         output = object()
         state = SimpleNamespace(handle=1, device=torch.device("cpu"), stream=stream, group=object(),
-                                exchange_mode=1, supports_training_caches=True)
+                                exchange_mode=1, supports_training_caches=True, forward_agreement=None)
 
         def launch(q, k, v, gate, beta, alpha, bias, save_final, batch, *,
                    scale, lower_bound, layout, save_training, disable_recompute, state_v_first,
@@ -316,7 +316,7 @@ class KcpContractTests(unittest.TestCase):
         self.assertFalse(forward.call_args.kwargs["use_qk_l2norm_in_kernel"])
         self.assertFalse(forward.call_args.kwargs["use_beta_sigmoid_in_kernel"])
         agree.assert_called_once_with(state.group, (0.071, False, 3, 0.0, 0), None,
-                                     batch_id=4, exchange_mode=1, save_policy=0)
+                                     batch_id=4, exchange_mode=1, save_policy=0, forward_agreement=None)
         raw = dict(use_qk_l2norm_in_kernel=True, use_beta_sigmoid_in_kernel=True,
                    use_gate_in_kernel=True, safe_gate=True)
         features.requires_grad_()

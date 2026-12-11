@@ -11,6 +11,7 @@
 #include "chunk32_summary.h"
 #endif
 #include "chunk32_w_cache.h"
+#include "precomputed_guard.h"
 #include "../chunk_recurrence.h"
 
 namespace KcpShmem {
@@ -29,7 +30,7 @@ constexpr uint32_t kDim = KcpSummary32::kDim;
 constexpr uint32_t kRowsPerLane = kDim / 2;
 constexpr uint16_t kProductInput = 8;
 constexpr uint16_t kProductOutput = 9;
-static_assert(KcpSummary32::kScratchBytes <= kPrefixWorker);
+static_assert(KcpSummary32::kScratchBytes <= kPrefixWorker - Arch35::kGuardBytes);
 static_assert(KcpSummary32::kPayload * sizeof(float) == kSummary);
 
 __aicore__ inline void GatherMerge(const GatherForward& p, uint32_t worker, uint32_t lane)
@@ -76,6 +77,7 @@ __aicore__ inline void BindGatherForwardVector(
     forward.SetStateVFirst(p.stateVFirst);
     forward.queryScale = p.queryScale;
     forward.inputStrides = p.inputStrides;
+    forward.precomputedInputs = !p.useGateInKernel;
     forward.template BindTaskVarlen<int32_t, true>(segment * p.heads + head);
 }
 #endif
@@ -83,7 +85,8 @@ __aicore__ inline void BindGatherForwardVector(
 template<bool SaveTraining>
 __aicore__ inline void GatherRunSegment(
     const GatherForward& p, uint32_t worker, uint32_t lane, uint32_t segment, bool initial,
-    [[maybe_unused]] bool firstPairReady, [[maybe_unused]] GM_ADDR outbound = nullptr)
+    [[maybe_unused]] bool firstPairReady, [[maybe_unused]] GM_ADDR outbound = nullptr,
+    uint32_t firstHead = 0, uint32_t lastHead = 0, bool relay = false)
 {
     const auto* bounds = reinterpret_cast<__gm__ const int32_t*>(p.offsets);
     const uint32_t length = bounds[segment + 1] - bounds[segment];
@@ -94,7 +97,8 @@ __aicore__ inline void GatherRunSegment(
 #else
     GatherForwardVector forward;
 #endif
-    for (uint32_t head = worker; head < p.heads; head += p.workers) {
+    const uint32_t limit = lastHead == 0 ? p.heads : lastHead;
+    for (uint32_t head = firstHead + worker; head < limit; head += p.workers) {
 #if defined(__DAV_C310_CUBE__)
         forward.Init();
         if constexpr (SaveTraining) {
@@ -110,7 +114,7 @@ __aicore__ inline void GatherRunSegment(
         if (initial) {
             forward.has_istate = 1;
             forward.istate_gm.SetGlobalBuffer(
-                reinterpret_cast<__gm__ float*>(p.State(head)) + lane * kRowsPerLane * kDim);
+                reinterpret_cast<__gm__ float*>(relay ? p.Slot(0) + head * kState : p.State(head)) + lane * kRowsPerLane * kDim);
         }
         forward.BindStateCache(cache.h, cache.chunks, segment, head);
         if constexpr (SaveTraining) {
@@ -118,19 +122,34 @@ __aicore__ inline void GatherRunSegment(
             forward.BindPrepareCache({cache.qHat, cache.kHat, cache.qRstd, cache.kRstd, cache.betaEff}, head);
             forward.BindActivationCache({cache.gk, cache.qg, cache.kg}, head);
             GM_ADDR saved = segment == 0 ? cache.h0 + head * kState : nullptr;
-            forward.ProcessBoundTask(windows, false, nullptr, true, saved);
+            GM_ADDR outgoing = outbound == nullptr ? nullptr : outbound + head * (relay ? kState : kSummary);
+            forward.ProcessBoundTask(windows, false, outgoing, false, saved);
         } else {
 #if defined(KCP_SHMEM_SCAN_PREPARE_RECEIVER)
             // Binding reset the cursor. Pair 0 is already in UB on the prepared path.
             forward.gqkdb_cnt = static_cast<uint32_t>(firstPairReady);
 #endif
-            GM_ADDR outgoing = outbound == nullptr ? nullptr : outbound + head * kSummary;
-            forward.ProcessBoundTask(windows, firstPairReady, outgoing, false);
+            GM_ADDR outgoing = outbound == nullptr ? nullptr : outbound + head * (relay ? kState : kSummary);
+            forward.ProcessBoundTask(windows, firstPairReady, outgoing, relay);
         }
         PipeBarrier<PIPE_ALL>();
         if constexpr (SaveTraining) {
-            KcpWCache::Run({cache.w, cache.akk, cache.kHat, cache.gk, cache.betaEff},
-                          uint64_t{head} * p.tokens + bounds[segment], length, lane);
+            if (cache.w != nullptr && !p.useGateInKernel) {
+                const uint64_t* ks = p.inputStrides ? p.inputStrides[1] : nullptr;
+                const uint64_t* bs = p.inputStrides ? p.inputStrides[4] : nullptr;
+                const uint64_t row = bounds[segment];
+                const uint64_t ki = ks ? head * ks[0] + row * ks[1] : (head * uint64_t{p.tokens} + row) * kDim;
+                const uint64_t bi = bs ? head * bs[0] + row * bs[1] : head * uint64_t{p.tokens} + row;
+                const bool betaF32 = (p.gateFlags & 2) != 0;
+                const KcpWCache::PrecomputedInputs inputs{
+                    p.k + ki * sizeof(bfloat16_t), p.beta + bi * (betaF32 ? sizeof(float) : sizeof(bfloat16_t)),
+                    ks ? ks[1] : kDim, bs ? bs[1] : 1, betaF32};
+                KcpWCache::Run({cache.w, cache.akk, nullptr, cache.gk, nullptr},
+                              uint64_t{head} * p.tokens + row, length, lane, &inputs);
+            } else {
+                KcpWCache::Run({cache.w, cache.akk, cache.kHat, cache.gk, cache.betaEff},
+                              uint64_t{head} * p.tokens + bounds[segment], length, lane);
+            }
         }
 #endif
     }
@@ -173,7 +192,7 @@ public:
         : p_(p), workspace_(workspace), worker_(worker), lane_(lane)
     {}
 
-    __aicore__ inline void Summary(uint32_t sendSlot)
+    __aicore__ inline void Summary(uint32_t sendSlot, uint32_t firstHead = 0, uint32_t lastHead = 0)
     {
         if constexpr (!ContiguousHeadMajor) {
             if (p_.relativeScores) {
@@ -182,13 +201,15 @@ public:
             }
         }
         const uint32_t first = (p_.segments - 1) * p_.heads;
-        KcpSummary32::Schedule schedule{p_.tokens, p_.heads, first + p_.heads, p_.workers, p_.offsets};
-        schedule.firstTask = first;
+        const uint32_t limit = lastHead == 0 ? p_.heads : lastHead;
+        KcpSummary32::Schedule schedule{p_.tokens, p_.heads, first + limit, p_.workers, p_.offsets};
+        schedule.firstTask = first + firstHead;
         schedule.payloadBase = first;
         schedule.scratchStride = kPrefixWorker;
         schedule.gateFlags = p_.gateFlags;
         schedule.lowerBound = p_.lowerBound;
         schedule.inputStrides = p_.inputStrides;
+        schedule.precomputedInputs = !p_.useGateInKernel;
 #if defined(KCP_SHMEM_SCAN_RELEASE_DELTA)
         KcpSummary32::Run<int32_t, true, true, true>(
 #elif defined(KCP_SHMEM_SCAN_SCORE_OVERLAP)
@@ -201,9 +222,15 @@ public:
     }
 
 #if defined(KCP_SHMEM_REUSE_ZERO_TAIL)
-    __aicore__ inline void ForwardZeroTail(uint32_t sendSlot)
+    __aicore__ inline void ForwardZeroTail(uint32_t sendSlot, uint32_t firstHead = 0, uint32_t lastHead = 0)
     {
-        GatherRunSegment<false>(p_, worker_, lane_, p_.segments - 1, false, false, p_.Slot(sendSlot));
+        if (p_.caches.h0 != nullptr && !p_.useGateInKernel) {
+            GatherRunSegment<true>(p_, worker_, lane_, p_.segments - 1, false, false, p_.Slot(sendSlot),
+                                   firstHead, lastHead);
+        } else {
+            GatherRunSegment<false>(p_, worker_, lane_, p_.segments - 1, false, false, p_.Slot(sendSlot),
+                                    firstHead, lastHead);
+        }
     }
 #endif
 
@@ -235,6 +262,29 @@ public:
         } else {
             GatherRunSegment<false>(p_, worker_, lane_, segment, initial, firstPairReady);
         }
+    }
+
+    __aicore__ inline void RelayHead(uint32_t first, uint32_t last, bool initial, bool send, uint32_t segment = 0)
+    {
+        GatherRunSegment<false>(p_, worker_, lane_, segment, initial, false,
+            send ? p_.Slot(p_.window.signals) : nullptr, first, last, true);
+    }
+
+    __aicore__ inline void PackedHead(uint32_t head, bool initial, bool send, uint32_t segment)
+    {
+        GatherRunSegment<false>(p_, 0, lane_, segment, initial, false,
+            send ? p_.Slot(p_.window.signals) : nullptr, head, head + 1, true);
+    }
+
+    __aicore__ inline void PackedLocal(uint32_t segment)
+    {
+        const uint32_t logical = (worker_ + segment * (p_.heads % p_.workers)) % p_.workers;
+        GatherRunSegment<false>(p_, logical, lane_, segment, false, false);
+    }
+
+    __aicore__ inline void RunRange(uint32_t first, uint32_t last)
+    {
+        GatherRunSegment<false>(p_, worker_, lane_, 0, true, false, nullptr, first, last);
     }
 
     __aicore__ inline void Merge()

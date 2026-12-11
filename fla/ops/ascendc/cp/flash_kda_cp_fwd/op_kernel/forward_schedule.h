@@ -2,6 +2,14 @@
 #pragma once
 
 #include "forward_exchange.h"
+namespace KcpShmem {
+__aicore__ inline void WaveEvent(const GatherForward& p, uint32_t stage, uint32_t item)
+{
+    (void)p; (void)stage; (void)item;
+}
+}
+#include "head_summary.h"
+#include "state_relay.h"
 
 namespace KcpShmem {
 
@@ -100,6 +108,51 @@ template<bool Cube, class Compute>
 __aicore__ inline void RunForwardSchedule(const GatherForward& p, Compute& work, uint32_t worker, uint32_t lane)
 {
     const bool compute = worker < p.workers;
+#if defined(KCP_SHMEM_REUSE_ZERO_TAIL) && (defined(__DAV_C310_VEC__) || defined(__DAV_C310_CUBE__))
+    const bool packedRelay = (p.ranks == 6 && p.wholeWorldSequence >= 4) ||
+                             (p.ranks == 4 && (p.wholeWorldSequence == 5 || p.wholeWorldSequence == 9) && (p.heads == 32 || p.heads == 96));
+    if (packedRelay && p.workers == 28 &&
+        !p.relativeScores && p.useGateInKernel && !p.saveFinal && p.caches.h0 == nullptr) {
+        if (p.exchangeMode == kExchangeScan && p.controlWorker == 27) {
+            StateRelay(p, work, worker, lane);
+            return;
+        }
+        if (p.exchangeMode == kExchangeNone) {
+            for (uint32_t segment = 0; segment < p.segments; ++segment) {
+                work.PackedLocal(segment);
+            }
+#if defined(__DAV_C310_VEC__)
+            if (worker == 0 && lane == 0 && !Wait(p.arena + p.window.completed, kError)) {
+                Mark(p.arena + p.window.completed, p.epoch);
+            }
+#endif
+            return;
+        }
+    }
+    if (p.workers == 28 && p.controlWorker == 27 && p.segments == 1 &&
+        !p.relativeScores && p.useGateInKernel && p.caches.h0 == nullptr) {
+        if (p.wholeWorldSequence >= 2 && (p.ranks == 4 || p.ranks == 8) &&
+            (p.heads == 32 || p.heads == 96) && p.exchangeMode == kExchangeScan) {
+            StateRelay(p, work, worker, lane);
+            return;
+        }
+        if (p.wholeWorldSequence == 1 && p.ranks == 4 && p.heads == 32 &&
+            p.exchangeMode == kExchangeGatherPruned) {
+            HeadSummary32Forward<false>(p, work, worker, lane);
+            return;
+        }
+        if (p.wholeWorldSequence == 1 && p.ranks == 4 && p.heads == 96) {
+            if (p.exchangeMode == kExchangeGatherPruned) {
+                HeadSummaryForward<false>(p, work, worker, lane);
+                return;
+            }
+            if (p.exchangeMode == kExchangeScan) {
+                HeadSummaryForward<true>(p, work, worker, lane);
+                return;
+            }
+        }
+    }
+#endif
     const bool localDirect = p.exchangeMode == kExchangeDirect && p.firstSource == p.rank && p.postNumRanks == 0;
     if (p.exchangeMode == kExchangeNone || localDirect) {
         if (compute) {
@@ -122,23 +175,46 @@ __aicore__ inline void RunForwardSchedule(const GatherForward& p, Compute& work,
 #if defined(KCP_SHMEM_REUSE_ZERO_TAIL) && (defined(__DAV_C310_VEC__) || defined(__DAV_C310_CUBE__))
     // A packed rank can receive for its first sequence and start a different
     // sequence in its tail. The tail's zero-state forward already produces E.
-    const bool reuseTail = !p.relativeScores && p.postNumRanks != 0 && (!incoming || p.segments > 1) && p.caches.h0 == nullptr;
+    const bool reuseTail = !p.relativeScores && p.postNumRanks != 0 && (!incoming || p.segments > 1) &&
+        (p.caches.h0 == nullptr || !p.useGateInKernel);
 #else
     constexpr bool reuseTail = false;
 #endif
-    if (p.postNumRanks != 0) {
-        if (compute) {
-            const uint32_t sendSlot = scan ? p.window.signals : p.rank;
-#if defined(KCP_SHMEM_REUSE_ZERO_TAIL) && (defined(__DAV_C310_VEC__) || defined(__DAV_C310_CUBE__))
-            if (reuseTail) {
-                work.ForwardZeroTail(sendSlot);
-            } else
+#if defined(__DAV_C310_VEC__) || defined(__DAV_C310_CUBE__)
+    // The control worker owns no head in the second wave. Send the first
+    // wave's completed state while other groups finish the remaining heads.
+    const bool stagedSend = p.exchangeMode == kExchangeGatherPruned && !p.relativeScores &&
+        !p.useGateInKernel && p.postNumRanks != 0 && p.heads > p.workers &&
+        p.heads - p.workers <= p.controlWorker;
 #endif
-            {
-                work.Summary(sendSlot);
+    if (p.postNumRanks != 0) {
+        const uint32_t sendSlot = scan ? p.window.signals : p.rank;
+#if defined(__DAV_C310_VEC__) || defined(__DAV_C310_CUBE__)
+        const uint32_t waves = stagedSend ? 2 : 1;
+        for (uint32_t wave = 0; wave < waves; ++wave) {
+            const uint32_t firstHead = wave * p.workers;
+            const uint32_t lastHead = stagedSend && wave == 0 ? p.workers : p.heads;
+            if (compute && firstHead + worker < lastHead) {
+#if defined(KCP_SHMEM_REUSE_ZERO_TAIL)
+                if (reuseTail) {
+                    work.ForwardZeroTail(sendSlot, firstHead, lastHead);
+                } else
+#endif
+                {
+                    work.Summary(sendSlot, firstHead, lastHead);
+                }
             }
+#if defined(__DAV_C310_VEC__)
+            SyncAll<true>();
+            if (stagedSend && wave == 0 && worker == p.controlWorker && lane == 0) {
+                GatherSend(p, 0, p.workers);
+            }
+#endif
         }
-#if !defined(__DAV_C310_CUBE__)
+#else
+        if (compute) {
+            work.Summary(sendSlot);
+        }
         if constexpr (!Cube) {
             SyncAll<true>();
         }
@@ -157,7 +233,11 @@ __aicore__ inline void RunForwardSchedule(const GatherForward& p, Compute& work,
         // A shared group's AIC can wait on its local AIV handoff while
         // these two lanes publish and receive the current summaries.
         if (lane == 0) {
+#if defined(__DAV_C310_VEC__)
+            GatherSend(p, stagedSend ? p.workers : 0);
+#else
             GatherSend(p);
+#endif
         } else {
             GatherReceive(p);
         }

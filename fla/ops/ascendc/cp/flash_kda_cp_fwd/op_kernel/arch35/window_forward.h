@@ -521,6 +521,7 @@ public:
 	float queryScale;
 	float scale32;
 	float gate_scale;
+	bool precomputedInputs = false;
 	float epsilon;   // q/k L2 归一化:rstd = 1/sqrt(sum(x^2) + epsilon)
 
 	uint32_t coreid, subid;
