@@ -48,7 +48,7 @@ out, final_state = recurrent_kda(
   矩阵必须稠密。
 - Q/K/V 支持融合 storage 切片形成的规则非连续 view；算子保留各自 storage offset，并按 token/head
   stride 直接读取。不满足直接访问约束的 view 在 ACLNN 侧自动回退连续化。
-- `scale=None` 时，Python wrapper 使用 `K ** -0.5`。
+- `scale=None` 时，Python wrapper 使用 `K ** -0.5`；显式传入时须为有限 FP32 浮点数。
 - `use_qk_l2norm_in_kernel=True` 时，kernel 内对每个 token 的 `q/k` 做 L2 normalize，然后对 `q` 乘 `scale`。
 - `use_gate_in_kernel=False` 时，`g` 被视为已经预计算好的 step log gate，kernel 使用 `exp(g)` 做 state decay。
 - `use_gate_in_kernel=True` 时，`g` 是 raw gate，必须传 `A_log`；可选 `dt_bias`。
@@ -95,6 +95,7 @@ o_t = S @ (q_t * scale)
   FP32/BF16。非连续 state 仅允许 slot/head 外层维存在间隔；最后两维必须为行主序稠密矩阵且各
   slot/head 的地址区间不得重叠。底层 aclnn 接口要求显式传入 state。
 - `HV` 必须能被 `H` 整除；`H/HV <= 256`；`K/V` 仅支持 `K=128,V=128` 或 `K=128,V=256`。
+- `scale` 必须为有限 FP32 浮点数。
 
 ## A5 实现
 

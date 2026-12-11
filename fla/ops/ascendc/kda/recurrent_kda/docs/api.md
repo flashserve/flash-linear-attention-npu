@@ -239,6 +239,7 @@ A6 的 V=256 在 arch92 engine 内按 128 切片串行处理。
 - 仅支持 `layout="BSND"` 和 `layout="TND"`。ACLNN `layout=nullptr` 返回
   `161002`（`ACLNN_ERR_PARAM_INVALID`）。
 - `use_gate_in_kernel=false` 时 `A_log/dt_bias/safe_gate` 必须为空或 false。
+- `scale` 必须为有限 FP32 浮点数（禁止 `NaN`、`±Inf` 以及转为 FP32 后溢出的值）；`safe_gate=true` 时 `lower_bound` 须为有限数且位于 `[-5, 0)`。
 
 ## 8. 异常与返回码
 
@@ -246,7 +247,7 @@ A6 的 V=256 在 arch92 engine 内按 128 切片串行处理。
 | --- | --- |
 | workspaceSize 或 executor 为空 | `ACLNN_ERR_PARAM_NULLPTR` |
 | 必选 tensor 为空 | `ACLNN_ERR_PARAM_NULLPTR` |
-| rank/shape/dtype/layout 或属性组合非法 | `ACLNN_ERR_PARAM_INVALID` |
+| rank/shape/dtype/layout、属性取值（如非有限 `scale`、`safe_gate=true` 时越界或非有限 `lower_bound`）或属性组合非法 | `ACLNN_ERR_PARAM_INVALID` |
 | shape 含 0 维（空 tensor） | `ACLNN_ERR_PARAM_INVALID`（`161002`） |
 | 内部 tensor 创建或 L0 调用失败 | `ACLNN_ERR_INNER_NULLPTR` |
 | Python 输入不是 NPU tensor 或 runtime/op_api 未加载 | `RuntimeError` |

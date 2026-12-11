@@ -24,6 +24,7 @@
 #include "register/op_def_registry.h"
 #include "tiling/platform/platform_ascendc.h"
 #include "tiling_base/tiling_templates_registry.h"
+#include <cmath>
 #include <cstring>
 #include <string>
 
@@ -461,6 +462,11 @@ ge::graphStatus RecurrentKdaTiling::GetAttrsInfo()
     // 传入，应回退到默认值，而不是把合法缺省当成错误。
     const auto *scaleAttr = attrs->GetAttrPointer<float>(ATTR_SCALE_INDEX);
     tilingData_.scale = scaleAttr != nullptr ? *scaleAttr : 1.0f;
+    if (!std::isfinite(tilingData_.scale)) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context_->GetNodeName(), "scale",
+            std::to_string(tilingData_.scale), "must be a finite FP32 value");
+        return ge::GRAPH_FAILED;
+    }
 
     const auto *outputFinalStateAttr = attrs->GetAttrPointer<bool>(ATTR_OUTPUT_FINAL_STATE_INDEX);
     tilingData_.outputFinalState =

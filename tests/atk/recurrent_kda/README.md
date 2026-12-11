@@ -10,6 +10,7 @@
 - `cu_seqlens` 可选；传入时为同设备 `INT32/INT64` tensor，shape 为 `[seq_num+1]`，首项为 `0`，末项不超过 token capacity，offset 单调不减。
 - `q/k/v/out` 仅支持 `BFLOAT16`；`g/beta` 支持 `FLOAT/BFLOAT16/FLOAT16`，`A_log/dt_bias` 支持 `FLOAT`。
 - `HV % H == 0`，`H/HV <= 256`；当前支持 `K=128,V=128` 或 `K=128,V=256`。
+- `scale` 必须为有限 FP32 浮点数（非 `NaN`/`±Inf` 且转为 FP32 不溢出）；`safe_gate=true` 时 `lower_bound` 须为有限数且位于 `[-5, 0)`；非法取值由 host 拦截并返回参数错误（`161002`）。
 - A2/A3/A5/A6 的 Q/K/V view 使用相同输入约束：直接读取仅支持 token-major，BSND `B>1` 时要求 `batchStride == T*tokenStride`；可连续化的 feature-gap、zero-stride、batch-gap view 由公开入口先连续化，head-major view 按 [API 文档](../../../fla/ops/ascendc/kda/recurrent_kda/docs/api.md)的校验规则拒绝。
 - A2/A3 支持多时间窗口长序列；A5 的 V=128/V=256 路径均支持长序列，内部按最多四个 token 的窗口递推；A6（`ascend960dt`）的 V=128/V=256 同样按 token 直接递推，不限制每段长度；显式 `ssm_state_indices` 可使 `state_capacity > seq_num`。
 - 当前 ATK 用例遵循上述约束，并通过 `case_spec` 固定具体取值；扩展用例时应继续满足这些限制。
