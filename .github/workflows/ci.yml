@@ -75,7 +75,6 @@ jobs:
       head_repo: ${{ steps.prepare.outputs.head_repo }}
       head_sha: ${{ steps.prepare.outputs.head_sha }}
       ci_mode: ${{ steps.prepare.outputs.ci_mode }}
-      model_date: ${{ steps.model_plan.outputs.day }}
       debug: ${{ steps.prepare.outputs.debug }}
       ops: ${{ steps.prepare.outputs.ops }}
       comment_id: ${{ steps.prepare.outputs.comment_id }}
@@ -94,16 +93,6 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
-      - name: 固定本次冒烟的北京时间日期
-        id: model_plan
-        if: inputs.ops == ''
-        uses: actions/github-script@v8
-        with:
-          script: |
-            const { data: run } = await github.rest.actions.getWorkflowRun({ ...context.repo, run_id: context.runId });
-            const day = new Date(Date.parse(run.created_at) + 8 * 3600 * 1000).toISOString().slice(0, 10);
-            core.setOutput('day', day);
-
       - name: 解析 PR 和 CI 参数
         id: prepare
         uses: actions/github-script@v8
@@ -113,7 +102,6 @@ jobs:
           NPU_CI_WORKFLOW_SHA: ${{ github.workflow_sha }}
           NPU_CI_WORKFLOW_REF: ${{ github.ref_name }}
           NPU_CI_RUN_ATTEMPT: ${{ github.run_attempt }}
-          NPU_CI_MODEL_DATE: ${{ steps.model_plan.outputs.day }}
         with:
           github-token: ${{ github.token }}
           script: |
@@ -196,10 +184,6 @@ jobs:
                     run.event !== 'workflow_dispatch' || run.path !== '.github/workflows/ci.yml' ||
                     run.repository?.full_name?.toLowerCase() !== `${context.repo.owner}/${context.repo.repo}`.toLowerCase()) return null;
                 // An ordinary run cannot satisfy a request to collect debug logs.
-                if (!ops.trim() && process.env.NPU_CI_MODEL_DATE) {
-                  const previousDay = new Date(Date.parse(run.created_at) + 8 * 3600 * 1000).toISOString().slice(0, 10);
-                  if (previousDay !== process.env.NPU_CI_MODEL_DATE) return null;
-                }
                 if (debug && !run.display_title?.endsWith(' · debug')) return null;
                 return run;
               } catch (error) {
@@ -514,7 +498,6 @@ jobs:
             soc: ascend910b
             image: fla-npu-ci:9.1.0-910b
             dockerfile: ci/Dockerfile
-            require_preloaded_image: 'false'
           - platform: a5
             name: A5 / ascend950
             # Either native x64 or ARM64 runner may execute the single A5 job.
@@ -523,7 +506,6 @@ jobs:
             soc: ascend950
             image: fla-npu-ci:9.1.0-950
             dockerfile: ci/Dockerfile.ascend950
-            require_preloaded_image: 'true'
     runs-on: [self-hosted, linux, "${{ matrix.hardware_label }}", "${{ matrix.pool_label }}", "${{ needs.route-runners.outputs[matrix.platform] || 'npu' }}"]
     timeout-minutes: ${{ needs.prepare.outputs.ops == '' && 960 || 240 }}
     permissions:
@@ -538,7 +520,6 @@ jobs:
       CI_STAGE: ${{ needs.prepare.outputs.ops == '' && 'all' || 'opp-package' }}
       CI_SOC: ${{ matrix.soc }}
       FLA_NPU_SOC: ${{ matrix.soc }}
-      CI_MODEL_DATE: ${{ needs.prepare.outputs.model_date }}
       CI_RUN_EXAMPLE_ST: 'true'
       CI_RUN_STANDALONE_WHEEL_LAYOUT_CHECK: 'true'
       CI_ACCURACY_PLATFORM: ${{ matrix.platform }}
@@ -552,7 +533,7 @@ jobs:
       CI_ACCURACY_RUN_ATTEMPT: ${{ github.run_attempt }}
       CI_IMAGE: ${{ matrix.image }}
       CI_DOCKERFILE: ${{ matrix.dockerfile }}
-      CI_REQUIRE_PRELOADED_IMAGE: ${{ matrix.require_preloaded_image }}
+      CI_REQUIRE_PRELOADED_IMAGE: 'false'
       # BiSheng requires a /tmp path inside the container; all backing storage
       # belongs to the runner's writable data directories on the host.
       CI_TMPDIR: /tmp/fla-npu-ci
@@ -772,36 +753,6 @@ jobs:
           fi
           echo "[CI] Offline source validation passed: head=$fetched_head merged=$(git rev-parse HEAD)"
 
-      - name: 确定冒烟结果缓存范围
-        id: smoke_cache
-        if: needs.prepare.outputs.ops == ''
-        working-directory: repo
-        run: |
-          set -euo pipefail
-          # Isolate PR-supplied executable changes. Already-merged changes are trusted;
-          # the container also fingerprints the installed artifacts and operator references.
-          source=$(
-            {
-              git ls-tree -rz HEAD -- .github/workflows/ci.yml ci/run_checks.sh ci/run_ci_container.sh ci/smoke_cache.py &&
-              git diff --raw --no-abbrev --no-renames --no-ext-diff -z "$NPU_CI_BASE_SHA" HEAD -- . \
-                ':(exclude,icase,glob)**/*.md' \
-                ':(exclude,glob)tests/atk/smoke/cases/*/*/cases.json' \
-                ':(exclude,glob)tests/atk/smoke/cases/*/suite.json' \
-                ':(exclude,glob)ci/model_cases/*_cases.json'
-            } | sha256sum
-          )
-          echo "prefix=npu-smoke-v3-${{ matrix.platform }}-${{ runner.arch }}-${source%% *}-" >> "$GITHUB_OUTPUT"
-
-      - name: 恢复同平台的冒烟通过结果
-        id: smoke_restore
-        if: steps.smoke_cache.outputs.prefix != ''
-        continue-on-error: true
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ env.CI_CACHE_ROOT }}/npu-smoke/${{ steps.smoke_cache.outputs.prefix }}/*.json.gz
-          key: ${{ steps.smoke_cache.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: ${{ steps.smoke_cache.outputs.prefix }}
-
       - name: 运行 ${{ matrix.name }} NPU CI 容器
         id: npu_ci
         working-directory: repo
@@ -809,7 +760,7 @@ jobs:
           NPU_CI_PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           NPU_CI_TARGET_SHA: ${{ needs.prepare.outputs.head_sha }}
           NPU_CI_HEAD_POLL_SECONDS: '60'
-          CI_SMOKE_CACHE_HOST_DIR: ${{ steps.smoke_cache.outputs.prefix && format('{0}/npu-smoke/{1}', env.CI_CACHE_ROOT, steps.smoke_cache.outputs.prefix) || '' }}
+          CI_CPU_REFERENCE_HOST_BASE: ${{ env.CI_CACHE_ROOT }}/atk-reference/main
         run: |
           set -euo pipefail
 
@@ -957,44 +908,12 @@ jobs:
           include-hidden-files: true
           retention-days: 7
 
-      - name: 计算已落盘的冒烟结果快照
-        id: smoke_snapshot
-        if: ${{ always() && steps.smoke_cache.outputs.prefix != '' }}
-        continue-on-error: true
-        env:
-          SNAPSHOT_DIR: ${{ env.CI_CACHE_ROOT }}/npu-smoke/${{ steps.smoke_cache.outputs.prefix }}
-        run: |
-          set -euo pipefail
-          [[ -d "$SNAPSHOT_DIR" ]] || exit 0
-          cd "$SNAPSHOT_DIR"
-          # Only finalized, atomically renamed records are eligible for sharing.
-          shopt -s nullglob
-          records=(*.json.gz)
-          (( ${#records[@]} )) || exit 0
-          checksum=$(printf '%s\0' "${records[@]}" | LC_ALL=C sort -z | xargs -0 sha256sum -- | sha256sum)
-          echo "digest=${checksum%% *}" >> "$GITHUB_OUTPUT"
-
-      - name: 缓存本次新增的冒烟通过结果
-        if: ${{ always() && steps.smoke_snapshot.outputs.digest != '' && steps.smoke_restore.outputs.cache-matched-key != format('{0}{1}', steps.smoke_cache.outputs.prefix, steps.smoke_snapshot.outputs.digest) }}
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ env.CI_CACHE_ROOT }}/npu-smoke/${{ steps.smoke_cache.outputs.prefix }}/*.json.gz
-          key: ${{ steps.smoke_cache.outputs.prefix }}${{ steps.smoke_snapshot.outputs.digest }}
-
-      - name: 保存 ${{ matrix.name }} KDA / GDN 模型逐条结果
-        if: always() && needs.prepare.outputs.ops == '' && steps.npu_ci.outcome != 'skipped'
-        uses: actions/upload-artifact@v6
-        with:
-          name: model-cases-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ env.CI_HOST_TMPDIR }}/model-cases/*.json
-          if-no-files-found: ignore
-          retention-days: 7
-
       - name: 保存 ${{ matrix.name }} 命中算子的 ATK 冒烟报告
+        id: upload_atk_1
         if: always() && steps.npu_ci.outcome != 'skipped'
+        continue-on-error: true
         uses: actions/upload-artifact@v6
-        with:
+        with: &atk_smoke_upload
           name: atk-smoke-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ env.CI_HOST_TMPDIR }}/atk-smoke/**/report/*.json
@@ -1002,6 +921,39 @@ jobs:
             ${{ env.CI_HOST_TMPDIR }}/atk-smoke/**/atk.log
           if-no-files-found: ignore
           retention-days: 7
+          overwrite: true
+
+      - name: 等待 10 秒后重试上传 ATK 冒烟报告
+        if: always() && steps.upload_atk_1.outcome == 'failure'
+        run: sleep 10
+
+      - name: 上传 ${{ matrix.name }} ATK 冒烟报告（第 2 次）
+        id: upload_atk_2
+        if: always() && steps.upload_atk_1.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/upload-artifact@v6
+        with: *atk_smoke_upload
+
+      - name: 等待 30 秒后重试上传 ATK 冒烟报告
+        if: always() && steps.upload_atk_2.outcome == 'failure'
+        run: sleep 30
+
+      - name: 上传 ${{ matrix.name }} ATK 冒烟报告（第 3 次）
+        id: upload_atk_3
+        if: always() && steps.upload_atk_2.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/upload-artifact@v6
+        with: *atk_smoke_upload
+
+      - name: 等待 60 秒后重试上传 ATK 冒烟报告
+        if: always() && steps.upload_atk_3.outcome == 'failure'
+        run: sleep 60
+
+      - name: 上传 ${{ matrix.name }} ATK 冒烟报告（第 4 次）
+        id: upload_atk_4
+        if: always() && steps.upload_atk_3.outcome == 'failure'
+        uses: actions/upload-artifact@v6
+        with: *atk_smoke_upload
 
       - name: 清理 ${{ matrix.name }} 临时完整日志
         if: always()
@@ -1057,9 +1009,11 @@ jobs:
           PY
 
       - name: 上传 ${{ matrix.name }} 结果
+        id: upload_results_1
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@v6
-        with:
+        with: &npu_ci_result_upload
           name: npu-ci-result-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             repo/.ci-tmp/npu-ci-result-${{ matrix.platform }}.json
@@ -1070,6 +1024,40 @@ jobs:
           if-no-files-found: error
           include-hidden-files: true
           retention-days: 7
+          # A lost FinalizeArtifact response may leave a completed artifact.
+          overwrite: true
+
+      - name: 等待 10 秒后重试上传结果
+        if: always() && steps.upload_results_1.outcome == 'failure'
+        run: sleep 10
+
+      - name: 上传 ${{ matrix.name }} 结果（第 2 次）
+        id: upload_results_2
+        if: always() && steps.upload_results_1.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/upload-artifact@v6
+        with: *npu_ci_result_upload
+
+      - name: 等待 30 秒后重试上传结果
+        if: always() && steps.upload_results_2.outcome == 'failure'
+        run: sleep 30
+
+      - name: 上传 ${{ matrix.name }} 结果（第 3 次）
+        id: upload_results_3
+        if: always() && steps.upload_results_2.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/upload-artifact@v6
+        with: *npu_ci_result_upload
+
+      - name: 等待 60 秒后重试上传结果
+        if: always() && steps.upload_results_3.outcome == 'failure'
+        run: sleep 60
+
+      - name: 上传 ${{ matrix.name }} 结果（第 4 次）
+        id: upload_results_4
+        if: always() && steps.upload_results_3.outcome == 'failure'
+        uses: actions/upload-artifact@v6
+        with: *npu_ci_result_upload
 
   finalize:
     name: 校验并发布 A2 + A5 分项状态
@@ -1099,10 +1087,101 @@ jobs:
         id: download_results
         continue-on-error: true
         uses: actions/download-artifact@v6
-        with:
+        with: &npu_ci_result_download
           pattern: npu-ci-result-*-${{ github.run_id }}-*
           path: accuracy-reports
           merge-multiple: false
+
+      - name: 检查双平台报告是否齐全
+        id: check_results_1
+        if: always() && steps.download_results.outcome == 'success'
+        continue-on-error: true
+        env: &npu_ci_result_scope
+          NPU_OPS: ${{ needs.prepare.outputs.ops }}
+        run: &check_npu_ci_results |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          root = Path('accuracy-reports')
+          run_id = os.environ['GITHUB_RUN_ID']
+          run_attempt = int(os.environ['GITHUB_RUN_ATTEMPT'])
+          missing = []
+          for platform in ('a2', 'a5'):
+              candidates = []
+              prefix = f'npu-ci-result-{platform}-{run_id}-'
+              for directory in root.glob(prefix + '*'):
+                  attempt = directory.name.removeprefix(prefix)
+                  if directory.is_dir() and attempt.isdecimal() and 0 < int(attempt) <= run_attempt:
+                      candidates.append((int(attempt), directory))
+              if not candidates:
+                  missing.append(f'{platform}: result artifact')
+                  continue
+              # Match the publisher: a partial rerun can reuse the other
+              # platform's latest available attempt from this same run.
+              directory = max(candidates, key=lambda item: item[0])[1]
+              files = [f'npu-ci-result-{platform}.json', f'npu-ci-stages-{platform}.json',
+                       f'npu-ci-diagnostics-{platform}.json', f'npu-ci-summary-{platform}.md']
+              if not os.environ.get('NPU_OPS', '').strip():
+                  files.append(f'gdr_accuracy_report-{platform}.json')
+              missing.extend(str(directory / name) for name in files
+                             if not (directory / name).is_file())
+          if missing:
+              raise SystemExit('Missing NPU CI reports: ' + ', '.join(missing))
+          print('A2 and A5 reports are present; content and identity are checked by the publisher.')
+          PY
+
+      - name: 等待 10 秒后重试下载结果
+        if: always() && (steps.download_results.outcome == 'failure' || steps.check_results_1.outcome == 'failure')
+        run: sleep 10
+
+      - name: 下载双平台结果（第 2 次）
+        id: download_results_2
+        if: always() && (steps.download_results.outcome == 'failure' || steps.check_results_1.outcome == 'failure')
+        continue-on-error: true
+        uses: actions/download-artifact@v6
+        with: *npu_ci_result_download
+
+      - name: 检查双平台报告是否齐全（第 2 次）
+        id: check_results_2
+        if: always() && steps.download_results_2.outcome == 'success'
+        continue-on-error: true
+        env: *npu_ci_result_scope
+        run: *check_npu_ci_results
+
+      - name: 等待 30 秒后重试下载结果
+        if: always() && (steps.download_results_2.outcome == 'failure' || steps.check_results_2.outcome == 'failure')
+        run: sleep 30
+
+      - name: 下载双平台结果（第 3 次）
+        id: download_results_3
+        if: always() && (steps.download_results_2.outcome == 'failure' || steps.check_results_2.outcome == 'failure')
+        continue-on-error: true
+        uses: actions/download-artifact@v6
+        with: *npu_ci_result_download
+
+      - name: 检查双平台报告是否齐全（第 3 次）
+        id: check_results_3
+        if: always() && steps.download_results_3.outcome == 'success'
+        continue-on-error: true
+        env: *npu_ci_result_scope
+        run: *check_npu_ci_results
+
+      - name: 等待 60 秒后重试下载结果
+        if: always() && (steps.download_results_3.outcome == 'failure' || steps.check_results_3.outcome == 'failure')
+        run: sleep 60
+
+      - name: 下载双平台结果（第 4 次）
+        id: download_results_4
+        if: always() && (steps.download_results_3.outcome == 'failure' || steps.check_results_3.outcome == 'failure')
+        uses: actions/download-artifact@v6
+        with: *npu_ci_result_download
+
+      - name: 检查双平台报告是否齐全（第 4 次）
+        id: check_results_4
+        if: always() && steps.download_results_4.outcome == 'success'
+        env: *npu_ci_result_scope
+        run: *check_npu_ci_results
 
       - name: 发布双平台 NPU CI 状态
         id: publish_statuses

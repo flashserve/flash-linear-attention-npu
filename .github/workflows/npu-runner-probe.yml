@@ -32,9 +32,11 @@ jobs:
       matrix:
         include:
           - platform: a2
+            image: fla-npu-ci:9.1.0-910b
             hardware_label: arm64
             pool_label: flash-linear-attention-npu
           - platform: a5
+            image: fla-npu-ci:9.1.0-950
             hardware_label: ascend950
             pool_label: flash-linear-attention-npu-a5
     runs-on: [self-hosted, linux, npu, fla-ci-preferred, "${{ matrix.hardware_label }}", "${{ matrix.pool_label }}"]
@@ -58,6 +60,8 @@ jobs:
       - name: Check preferred NPU availability
         env:
           PROBE_DIR: ${{ steps.prepare.outputs.dir }}
+          CI_IMAGE: ${{ matrix.image }}
+          CI_REQUIRE_PRELOADED_IMAGE: 'false'
           CI_FULL_RESOURCE_RUNNER_IPS: ${{ vars.CI_FULL_RESOURCE_RUNNER_IPS }}
           CI_NPU_LOCK_DIR: /home/huangjunzhe/ci/tmp/npu-locks
         run: bash "$PROBE_DIR/ci/run_ci_container.sh" --probe-preferred

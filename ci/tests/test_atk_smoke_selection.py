@@ -3,6 +3,9 @@
 import json
 import runpy
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
 
@@ -11,6 +14,73 @@ SMOKE = REPO / "tests/atk/smoke"
 
 
 class AtkSmokeSelectionTests(unittest.TestCase):
+    def test_second_batch_generators_reproduce_committed_smoke_cases(self):
+        operators = (
+            "chunk_gated_delta_rule_bwd", "chunk_gated_delta_rule_bwd_finalize",
+            "chunk_gated_delta_rule_fwd_h", "chunk_gdn_bwd_intra",
+            "pre_process_bwd_kernel_merged", "pre_process_fwd_kernel_merged", "recurrent_gated_delta_rule",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            generated = Path(directory) / "cases.json"
+            for op in operators:
+                folder = SMOKE / "cases" / op
+                arches = ("arch35",) if op.startswith("chunk_") else ("arch22", "arch35")
+                for arch in arches:
+                    manifest = folder / arch / "cases.json"
+                    with self.subTest(op=op, arch=arch):
+                        generated.unlink(missing_ok=True)
+                        subprocess.run(
+                            [sys.executable, str(folder / f"gen_{op}.py"), "--smoke-arch", arch,
+                             "--output", str(generated)],
+                            cwd=directory, check=True,
+                        )
+                        expected = json.loads(manifest.read_bytes())
+                        actual = json.loads(generated.read_bytes())
+                        self.assertEqual(len(actual), len(expected))
+                        for group, original in zip(actual, expected, strict=True):
+                            cases, originals = group.pop("cases"), original.pop("cases")
+                            self.assertEqual(group, original)
+                            self.assertTrue(group["require_fp64_golden"])
+                            if op == "pre_process_fwd_kernel_merged":
+                                self.assertEqual(group["reference_chain"], "kernel")
+                            self.assertEqual(len(cases), group["count"])
+                            for case, old in zip(cases, originals, strict=True):
+                                self.assertEqual(case, old, f"{group['group']}: case {old['id']}")
+                                if op == "pre_process_fwd_kernel_merged":
+                                    soc = {"arch22": "ascend910b", "arch35": "ascend950"}[arch]
+                                    values = {item["name"]: item["range_values"] for item in case["inputs"]}
+                                    self.assertEqual(values["soc"], soc)
+                                    self.assertEqual(json.loads(values["case_spec"])["soc"], soc)
+
+    def test_merge_both_platforms_use_the_shared_accuracy_manifest(self):
+        runner = runpy.run_path(str(SMOKE / "run.py"))
+        op = "merge_fwd_bwd_kernel"
+        entries = [s for s in runner["load_catalog"]()[1] if s["op"] == op]
+        self.assertEqual({s["platform"] for s in entries}, {"A2", "A5"})
+        frozen = json.loads((SMOKE / "cases" / op / f"atk_{op}.json").read_bytes())
+        self.assertEqual([c["default_seed"] for c in frozen], list(range(20260817, 20260901)))
+        for entry in entries:
+            (group, cases), = runner["groups_for"](entry)
+            self.assertEqual(group["shared_accuracy_count"], 84)
+            self.assertTrue(group["verify_saved_outputs"])
+            expected = frozen if entry["platform"] == "A2" else [c for c in frozen if c["id"] not in {32, 37}]
+            self.assertEqual(cases, expected)
+            self.assertEqual(group["count"], 84 if entry["platform"] == "A2" else 82)
+            self.assertNotIn("excluded_case_ids", group)
+
+    def test_shared_gdn_references_select_only_their_consumers_and_enter_cpu_keys(self):
+        runner = runpy.run_path(str(SMOKE / "run.py"))
+        roots, entries = runner["load_catalog"]()
+        for module, stage in (("gdn_finalize_reference", "chunk_gated_delta_rule_bwd_finalize"),
+                              ("gdn_intra_reference", "chunk_gdn_bwd_intra")):
+            path = SMOKE / "cases/common" / f"{module}.py"
+            consumers = {stage, "chunk_gated_delta_rule_bwd"}
+            selected = {e["op"] for e in entries if runner["selection_kind"](
+                e["op"], e["platform"], roots, {path.relative_to(REPO).as_posix()})}
+            self.assertEqual(selected, consumers)
+            for op in consumers:
+                self.assertIn(path, runner["cpu_source_files"](op, f"executor_{op}.py"))
+
     def test_registered_roots_are_independent_operator_directories(self):
         for path in sorted((SMOKE / "cases").glob("*/suite.json")):
             op = path.parent.name

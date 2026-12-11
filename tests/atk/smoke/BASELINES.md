@@ -10,7 +10,7 @@
 | `chunk_kda_bwd_prepare` | `chunk_kda_bwd_prepare_a3/` |
 | `recurrent_gated_delta_rule` | `recurrent_gated_delta_rule/rgdn_A5/` |
 
-其余标杆保留上游算子目录名和文件名。`chunk_gated_delta_rule_fwd_h` 的所有 A5 用例统一使用 `executor_gdn_fwd_h_state.py`。KDA Forward V2 和 GDN 反向整链的导入路径已适配仓内布局。
+`merge_fwd_bwd_kernel` 两个平台均使用 [PR 1424 的精度用例和 CPU 标杆](cases/merge_fwd_bwd_kernel/README.md)。Finalize 和 Intra 的 CPU 标杆位于 `cases/common/gdn_finalize_reference.py` 和 `cases/common/gdn_intra_reference.py`，供对应算子和完整 GDN 反向共用。`chunk_gated_delta_rule_fwd_h` 的所有 A5 用例统一使用 `executor_gdn_fwd_h_state.py`。KDA Forward V2 和 GDN 反向整链的导入路径已适配仓内布局。
 
 ## 拆分前全量基线的入选依据
 
@@ -51,3 +51,16 @@ A5 的 `chunk_gated_delta_rule_fwd_h` 用例 `pr50-joint` ID 91 在本次入口�
 - `kda_gate_bwd_post`
 - `kda_gate_bwd_post_varlen`
 - `solve_tri`
+
+## KDA 历史失败用例复测（2026-12-04）
+
+使用 ATK 26.11.11、CANN 9.2.0 和 FLA wheel `0.dev20261203+main.e2adc47`，按历史种子和原双标杆阈值验证 arch35 的 20 条反向回归用例。20 条均通过两轮，补回此前缺少的 19 条；反向 worktool ID 2627 已在清单中。
+
+| arch35 组 | 恢复的组内 ID |
+|---|---|
+| chunk_kda_bwd worktool | 580、780、1060、1520、1780、2484、2520、2982、3780、5284 |
+| chunk_kda_bwd regression | 44、45 |
+| chunk_kda_bwd_finalize worktool | 511、1733、4911、6511 |
+| chunk_kda_bwd_finalize regression | 12、29、46 |
+
+反向整链、反向 prepare 和前向整链的 `soc` 按执行平台登记。反向 finalize 的 arch35 预期 TilingKey 按 host 选择规则登记，定长和变长分别为 1、2，启用归一化时分别为 3、4。更新后的定向用例在 arch22 通过 4 条、arch35 通过 30 条，覆盖恢复的全部 ID 及四种预期 key。[arch35 host 选择条件](../../../fla/ops/ascendc/kda/chunk_kda_bwd_finalize/op_host/op_tiling/chunk_kda_bwd_finalize_tiling_processor.h)

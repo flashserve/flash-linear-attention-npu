@@ -40,7 +40,7 @@ class SmokeCatalogTest(unittest.TestCase):
 
     def test_empty_registry_and_first_operator(self):
         self.assertEqual(json.loads(self.cli("matrix")), {"include": []})
-        self.assertEqual(self.cli("validate"), "0 cases in 0 groups across 0 platform files")
+        self.assertEqual(self.cli("validate"), "0 cases in 0 groups across 0 platform suites")
         op = self.root / "cases/probe"
         (op / "arch35").mkdir(parents=True)
         catalog = op / "arch35/cases.json"
@@ -48,14 +48,21 @@ class SmokeCatalogTest(unittest.TestCase):
         catalog.write_text(json.dumps([{"group": "smoke", "count": 1, "reference": "executor_probe.py", "cases": [case]}]))
         with self.assertRaisesRegex(ValueError, "one cases.json"):
             self.cli("validate")
-        (op / "suite.json").write_text(json.dumps({"source_root": "fla/ops/ascendc/probe", "platforms": {"A5": True}}))
+        suite = {"source_root": "fla/ops/ascendc/probe", "platforms": {"arch35": True}}
+        (op / "suite.json").write_text(json.dumps(suite))
         with self.assertRaisesRegex(ValueError, "missing reference"):
             self.cli("validate")
         (op / "executor_probe.py").touch()
         self.assertEqual(json.loads(self.cli("matrix")), {"include": [{"op": "probe", "platform": "arch35"}]})
-        self.assertEqual(self.cli("validate"), "1 cases in 1 groups across 1 platform files")
+        self.assertEqual(self.cli("validate"), "1 cases in 1 groups across 1 platform suites")
         catalog.parent.rename(op / "A5")
-        self.assertEqual(self.cli("validate"), "1 cases in 1 groups across 1 platform files")
+        suite["platforms"]["A5"] = True
+        (op / "suite.json").write_text(json.dumps(suite))
+        with self.assertRaisesRegex(ValueError, "Invalid platform"):
+            self.cli("validate")
+        del suite["platforms"]["arch35"]
+        (op / "suite.json").write_text(json.dumps(suite))
+        self.assertEqual(self.cli("validate"), "1 cases in 1 groups across 1 platform suites")
 
     def test_cli_rejects_product_names_for_both_commands(self):
         for command in (("affected", "--git-range", "HEAD^", "HEAD"), ("run", "--op", "probe")):
@@ -65,6 +72,17 @@ class SmokeCatalogTest(unittest.TestCase):
                         self.cli(*command, "--platform", platform)
                     self.assertEqual(exit_status.exception.code, 2)
                     self.assertIn("invalid choice", err.getvalue())
+
+    def test_failed_group_finishes_the_operator_before_reporting_failure(self):
+        groups = [({"op": "probe", "group": name}, [{"id": 1, "name": "case"}])
+                  for name in ("first", "second", "third")]
+        with patch.object(smoke, "run_suite", side_effect=[ValueError("bad report"), None, OSError("missing")]) as run:
+            with redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit) as result:
+                smoke.run_operator(groups, self.root, 0)
+        self.assertEqual([call.args[0]["group"] for call in run.call_args_list], ["first", "second", "third"])
+        self.assertIn("probe failed groups: first, third", str(result.exception))
+        self.assertIn("bad report", errors.getvalue())
+        self.assertIn("missing", errors.getvalue())
 
     def test_empty_and_partial_model_catalogs(self):
         with patch.object(models, "HERE", self.root):
