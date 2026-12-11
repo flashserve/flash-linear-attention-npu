@@ -308,6 +308,9 @@ bank 轮转 U/g，在消费当前 bank 前先下发下一 bank；Work bank 由 `
 保护，gate/alpha bank 由最终 Stage3 V consumer 发布 `V_MTE2` free credit。P/D/right/state
 仍使用原 local slot 和跨核 ready/free 协议，递推 H 仍严格等待上一 chunk 的 `H_READY`。
 
+CP Summary 和 Replay 使用通用逐 chunk 流水。2026-12-11 的对照中，启用上述
+lookahead 后无初态和 FP32 初态的 g-only 模型配置耗时增加，详见算子 ATK README。
+
 A2/A3 在无初态、多 chunk 场景为第二个 chunk 的 P scratch 预置一次 free credit，因为首
 chunk 没有 Stage0/P；后续 credit 由前一 chunk Stage1 产生。round 结束时 P 与 D 两条独立
 scratch 链分别回收，不能用互斥分支漏掉其中一条。
@@ -403,20 +406,24 @@ TilingKey；准入仍为 `B_eff*HV <= AIC/2`，短序列保留 CP key 内的单�
 每条原序列及最多八个 head 为一个 wave。Summary/Prefix/Replay 仍为同 stream 的三个
 kernel；S=1 仅执行 Replay。首段使用真实初态执行正式递推，写 h/v_new 和下一段初态，
 不生成 M0、不重算首段。中间段复用完整 128 列递推：零初态、真实 U 得 R；单位初态、
-零 U 得 M。两遍顺序复用同一 AIC/AIV 流水与 UB state，关闭公共 v_new 写回。
-最后一段仅重放。g-only 与 gk-only 分别沿用原四 Stage 的 gate 算法。
+零 U 得 M。两遍顺序复用同一 AIC/AIV 流水与 UB state。中间段的 Stage1 VF
+直接生成 Stage2 的右矩阵，省去临时 v_new 的 BF16 转换和 UB 写入。
+最后一段仅重放。gk-only 的右矩阵等于 v_new。首段和 Replay 的 Cube 等待 Stage1
+发布 right ready 后直接读取 v_new，中间段的摘要递推将右矩阵写入每核 scratch。
 
 摘要阶段一组对应一个非尾段，重放阶段一组对应一个非首段。每组先分配 ceil(HV/2) 个
-AIC，余核在摘要时优先给前组、重放时优先给后组，把双 head 拆成单 head。AIC/AIV
-使用相同映射；一个 AIV 持有一个完整 head，CG=2 时两个 AIV 各自处理一个 head。
+AIC，余核在摘要时优先给前组，把双 head 拆成单 head。重放时尾段接替摘要首段的核数，
+中间段沿用各自的摘要核数，使按双 head 安排的短段在两个阶段都保持较小的工作量。
+AIC/AIV 使用相同映射，一个 AIV 持有一个完整 head，CG=2 时两个 AIV 各自处理一个 head。
 host 在合法 S 与阶段预算比例中比较 `max(summary_work)+max(replay_work)+prefix_cost`，
 其中首段准备一次、中间段准备两次、非首段重放一次，并计入每核 head 数；切点按 chunk
 对齐，以有界 33 项数组传递。每段至少八个 chunk，无法切分时取 S=1。
 Prefix 成本按 `2.5*ceil(wave_heads*4/AIC)*(S-2)` 个 chunk 当量估计，外加固定启动成本。
-28 核模型的切点为 `[0,70,105,140,176]`，三阶段分别使用 24/16/24 个 AIC。
+28 核模型的切点为 `[0,64,96,128,143,176]`，三阶段分别使用 28/16/28 个 AIC。
 
 Summary 四 Stage 的 L1/L0/UB 地址及 ready/free 沿用原 arch35 递推，rolling state 驻 UB。
-M 初始化和零 U 由 VF 生成，所有 cast、加减、gate、状态更新及 Prefix 分解均调用 VF。
+M 递推在 Stage1 VF 的寄存器中使用 FP32 的 `+0.0 - P`，省去清零 U 的 UB 写入和等待。
+单位初态生成、cast、加减、gate、状态更新及 Prefix 分解均调用 VF。
 中间段的 h 暂用于递推输入，Replay 覆盖该段全部正式 h/v_new；首段输出不再覆盖。
 两遍之间使用原 ROUND_DONE/ACK 完成所有 MTE3 写回后复用事件及本地数据。
 

@@ -16,9 +16,15 @@ int main()
                     assert(plan.boundary[segment + 1] > plan.boundary[segment]);
                 }
                 if (plan.segments > 1) {
+                    const uint32_t groups = plan.segments - 1;
+                    for (uint32_t group = 0; group < groups; ++group) {
+                        const uint32_t segment = group + 1;
+                        const uint32_t summaryGroup = segment == groups ? 0 : segment;
+                        assert(GDN::FwdHCpGroupCores(group, groups, heads, plan.replayBlocks, true) ==
+                               GDN::FwdHCpGroupCores(summaryGroup, groups, heads, plan.scanBlocks, false));
+                    }
                     for (bool replay : {false, true}) {
                         uint32_t cores = 0;
-                        const uint32_t groups = plan.segments - 1;
                         for (uint32_t group = 0; group < groups; ++group) {
                             const uint32_t groupCores = GDN::FwdHCpGroupCores(
                                 group, groups, heads, plan.scanBlocks, replay);

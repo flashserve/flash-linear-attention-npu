@@ -22,7 +22,10 @@ inline uint32_t FwdHCpGroupCores(uint32_t group, uint32_t groups,
     const uint32_t paired = (heads + 1) / 2;
     const uint32_t extraPerGroup = heads - paired;
     const uint32_t extra = cores - groups * paired;
-    const uint32_t priority = replay ? groups - 1 - group : group;
+    // In replay the tail takes the first summary group's allocation. Middle
+    // segments keep their allocations so shorter, paired-head segments stay
+    // paired instead of moving that work to a longer segment.
+    const uint32_t priority = replay ? (group + 1 == groups ? 0 : group + 1) : group;
     const uint32_t preceding = priority * extraPerGroup;
     const uint32_t available = extra > preceding ? extra - preceding : 0;
     return paired + (available < extraPerGroup ? available : extraPerGroup);

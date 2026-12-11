@@ -282,6 +282,16 @@ __aicore__ inline uint64_t FwdHKOffset(const FwdHRuntimeTiling &tiling,
             tokenBegin) * FWD_H_K;
 }
 
+__aicore__ inline bool FwdHIsCpSummaryScan(const FwdHRuntimeTiling &tiling)
+{
+    return tiling.cpReplay && tiling.cpPlan.stage == 1 && tiling.cpSegment > 0;
+}
+
+__aicore__ inline bool FwdHCpUseVNewAsRight(const FwdHRuntimeTiling &tiling)
+{
+    return tiling.cpReplay && !FwdHIsCpSummaryScan(tiling);
+}
+
 struct FwdHCpCoreWork {
     uint32_t segment=0, head=0, count=0;
 };
