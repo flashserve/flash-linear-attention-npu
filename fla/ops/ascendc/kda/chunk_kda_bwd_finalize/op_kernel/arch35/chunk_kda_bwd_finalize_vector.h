@@ -1311,22 +1311,23 @@ public:
 
 private:
     // Load one head's model rows directly into the existing dense UB tile.
+    // headCount must match the head-major offset and the source tensor.
     template <typename T>
     __aicore__ inline void LoadModelRows(
         AscendC::LocalTensor<T> dst, const AscendC::GlobalTensor<T> &src,
-        int64_t headOffset, uint32_t elems, bool tokenMajor)
+        int64_t headOffset, uint32_t elems, bool tokenMajor, int64_t headCount)
     {
         if (!tokenMajor) {
             AscendC::DataCopy(dst, src[headOffset], elems);
             return;
         }
         const int64_t flat = headOffset / KDA_FINALIZE_DIM;
-        const int64_t batch = flat / (tiling_->NV * tiling_->T);
-        const int64_t head = (flat / tiling_->T) % tiling_->NV;
-        const int64_t offset = ((batch * tiling_->T + flat % tiling_->T) * tiling_->NV + head) * KDA_FINALIZE_DIM;
+        const int64_t batch = flat / (headCount * tiling_->T);
+        const int64_t head = (flat / tiling_->T) % headCount;
+        const int64_t offset = ((batch * tiling_->T + flat % tiling_->T) * headCount + head) * KDA_FINALIZE_DIM;
         AscendC::DataCopyPad(dst, src[offset], AscendC::DataCopyExtParams{
             static_cast<uint16_t>(elems / KDA_FINALIZE_DIM), KDA_FINALIZE_DIM * sizeof(T),
-            static_cast<uint32_t>((tiling_->NV - 1) * KDA_FINALIZE_DIM * sizeof(T)), 0, 0},
+            static_cast<uint32_t>((headCount - 1) * KDA_FINALIZE_DIM * sizeof(T)), 0, 0},
             AscendC::DataCopyPadExtParams<T>{false, 0, 0, static_cast<T>(0)});
     }
 
@@ -1344,7 +1345,7 @@ private:
         auto db = UbBytes(163 * 1024).ReinterpretCast<float>();
         const int64_t token = FinalizeTokenOffset(*tiling_, chunk, head, KDA_FINALIZE_DIM);
         const uint32_t elems = chunk.validRows * KDA_FINALIZE_DIM;
-        LoadModelRows(raw, rawG_, token, elems, tiling_->rawTokenMajor);
+        LoadModelRows(raw, rawG_, token, elems, tiling_->rawTokenMajor, tiling_->NV);
         AscendC::DataCopy(bias, dtBias_[head * KDA_FINALIZE_DIM], KDA_FINALIZE_DIM);
         AscendC::DataCopyPad(log, aLog_[head],
             AscendC::DataCopyExtParams{1, sizeof(float), 0, 0, 0},
@@ -1452,7 +1453,8 @@ private:
         const int64_t token = FinalizeTokenOffset(*tiling_, chunk, head, KDA_FINALIZE_DIM);
         const int64_t hState = FinalizeHOffset(*tiling_, chunk, head);
         const int64_t state = FinalizeDhOffset(*tiling_, chunk, head);
-        LoadModelRows(kUb, k_, FinalizeQkOffset(*tiling_, chunk, head, KDA_FINALIZE_DIM), chunk.validRows * KDA_FINALIZE_DIM, tiling_->qkTokenMajor);
+        LoadModelRows(kUb, k_, FinalizeQkOffset(*tiling_, chunk, head, KDA_FINALIZE_DIM),
+            chunk.validRows * KDA_FINALIZE_DIM, tiling_->qkTokenMajor, tiling_->NQ);
         AscendC::DataCopy(gkUb, gk_[token], chunk.validRows * KDA_FINALIZE_DIM);
         AscendC::DataCopy(hUb, h_[hState], KDA_FINALIZE_STATE_ELEMS);
         AscendC::DataCopy(dhUb, dh_[state], KDA_FINALIZE_STATE_ELEMS);
@@ -1512,7 +1514,8 @@ private:
             0,
             static_cast<DTYPE_BETA>(0)};
         AscendC::DataCopyPad(betaUb, beta_[betaOffset], betaCopy, betaPad);
-        LoadModelRows(qUb, q_, FinalizeQkOffset(*tiling_, chunk, head, KDA_FINALIZE_DIM), chunk.validRows * KDA_FINALIZE_DIM, tiling_->qkTokenMajor);
+        LoadModelRows(qUb, q_, FinalizeQkOffset(*tiling_, chunk, head, KDA_FINALIZE_DIM),
+            chunk.validRows * KDA_FINALIZE_DIM, tiling_->qkTokenMajor, tiling_->NQ);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[slot]);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[slot]);
         FinalizeStage2VF(
@@ -1691,7 +1694,7 @@ private:
         AscendC::DataCopy(dkState, wsDkState[offset], elems);
         AscendC::DataCopy(dvb, wsDvb[offset], elems);
         AscendC::DataCopy(dqRaw, dqRaw_[token + offset], elems);
-        LoadModelRows(v, v_, token + offset, elems, tiling_->vTokenMajor);
+        LoadModelRows(v, v_, token + offset, elems, tiling_->vTokenMajor, tiling_->NV);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[slot]);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[slot]);
         FinalizeStage3VF(
