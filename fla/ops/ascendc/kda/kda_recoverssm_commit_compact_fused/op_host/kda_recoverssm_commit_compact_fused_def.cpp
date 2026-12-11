@@ -1,6 +1,6 @@
 #include "register/op_def_registry.h"
 
-#include <initializer_list>
+#include "kda_input_types.h"
 
 namespace ops
 {
@@ -9,74 +9,30 @@ class KdaRecoverssmCommitCompactFused : public OpDef
 public:
     explicit KdaRecoverssmCommitCompactFused(const char *name) : OpDef(name)
     {
-        const std::initializer_list<ge::DataType> int64Types = {ge::DT_INT64};
-        const std::initializer_list<ge::DataType> int32Types = {ge::DT_INT32};
-        const std::initializer_list<ge::DataType> floatTypes = {ge::DT_FLOAT, ge::DT_BF16};
+        using namespace KdaRecoverssm;
         const std::initializer_list<ge::Format> nd = {ge::FORMAT_ND};
 
-        this->Input("initial_state_bases")
-            .ParamType(REQUIRED)
-            .DataTypeList(int64Types)
-            .FormatList(nd)
-            .IgnoreContiguous();
-        this->Input("correction_bases").ParamType(REQUIRED).DataTypeList(int64Types).FormatList(nd).IgnoreContiguous();
-        this->Input("correction_block_strides")
-            .ParamType(REQUIRED)
-            .DataTypeList(int64Types)
-            .FormatList(nd)
-            .IgnoreContiguous();
-        this->Input("conv_state_bases").ParamType(REQUIRED).DataTypeList(int64Types).FormatList(nd).IgnoreContiguous();
-        this->Input("conv_block_strides")
-            .ParamType(REQUIRED)
-            .DataTypeList(int64Types)
-            .FormatList(nd)
-            .IgnoreContiguous();
-        this->Input("conv_channel_strides")
-            .ParamType(REQUIRED)
-            .DataTypeList(int64Types)
-            .FormatList(nd)
-            .IgnoreContiguous();
-        this->Input("conv_token_strides")
-            .ParamType(REQUIRED)
-            .DataTypeList(int64Types)
-            .FormatList(nd)
-            .IgnoreContiguous();
-        this->Input("initial_state_ref").ParamType(REQUIRED).DataTypeList(floatTypes).FormatList(nd).IgnoreContiguous();
-        this->Input("correction_ref").ParamType(REQUIRED).DataTypeList(floatTypes).FormatList(nd).IgnoreContiguous();
-        this->Input("conv_state_ref").ParamType(REQUIRED).DataTypeList(floatTypes).FormatList(nd).IgnoreContiguous();
-        this->Input("k").ParamType(REQUIRED).DataTypeList(floatTypes).FormatList(nd).IgnoreContiguous();
-        this->Input("g").ParamType(REQUIRED).DataTypeList(floatTypes).FormatList(nd).IgnoreContiguous();
-        this->Input("state_indices").ParamType(REQUIRED).DataTypeList(int32Types).FormatList(nd).IgnoreContiguous();
-        this->Input("commit_lens").ParamType(REQUIRED).DataTypeList(int32Types).FormatList(nd).IgnoreContiguous();
-        this->Input("final_state_indices")
-            .ParamType(REQUIRED)
-            .DataTypeList(int32Types)
-            .FormatList(nd)
-            .IgnoreContiguous();
-        this->Input("boundary_state_indices")
-            .ParamType(REQUIRED)
-            .DataTypeList(int32Types)
-            .FormatList(nd)
-            .IgnoreContiguous();
-        this->Input("boundary_recovery_lens")
-            .ParamType(REQUIRED)
-            .DataTypeList(int32Types)
-            .FormatList(nd)
-            .IgnoreContiguous();
+        this->Input("state").ParamType(DYNAMIC).DataTypeList(PageTypes[StateRefInput].types).FormatList(nd).IgnoreContiguous();
+        this->Input("correction").ParamType(DYNAMIC).DataTypeList(PageTypes[CorrectionRefInput].types).FormatList(nd).IgnoreContiguous();
+        this->Input("conv").ParamType(DYNAMIC).DataTypeList(PageTypes[ConvRefInput].types).FormatList(nd).IgnoreContiguous();
+        this->Input("normalized_key").ParamType(DYNAMIC).DataTypeList(PageTypes[KeyInput].types).FormatList(nd).IgnoreContiguous();
+        this->Input("decay").ParamType(DYNAMIC).DataTypeList(PageTypes[DecayInput].types).FormatList(nd).IgnoreContiguous();
+        this->Input("state_indices").ParamType(REQUIRED).DataTypeList(RequestType.types).FormatList(nd).IgnoreContiguous();
+        this->Input("commit_lens").ParamType(REQUIRED).DataTypeList(RequestType.types).FormatList(nd).IgnoreContiguous();
+        this->Input("final_state_indices").ParamType(REQUIRED).DataTypeList(RequestType.types).FormatList(nd).IgnoreContiguous();
+        this->Input("state_commit_lens").ParamType(REQUIRED).DataTypeList(RequestType.types).FormatList(nd).IgnoreContiguous();
+        this->Input("boundary_commit_lens").ParamType(REQUIRED).DataTypeList(RequestType.types).FormatList(nd).IgnoreContiguous();
+        this->Input("boundary_state_indices").ParamType(REQUIRED).DataTypeList(RequestType.types).FormatList(nd).IgnoreContiguous();
+        this->Input("boundary_recovery_lens").ParamType(REQUIRED).DataTypeList(RequestType.types).FormatList(nd).IgnoreContiguous();
         this->Output("initial_state_out")
-            .ParamType(REQUIRED)
-            .DataTypeList(floatTypes)
+            .ParamType(DYNAMIC)
+            .DataTypeList(PageTypes[StateRefInput].types)
             .FormatList(nd)
             .IgnoreContiguous();
-        this->Output("conv_state_out").ParamType(REQUIRED).DataTypeList(floatTypes).FormatList(nd).IgnoreContiguous();
+        this->Output("conv_state_out").ParamType(DYNAMIC).DataTypeList(PageTypes[ConvRefInput].types).FormatList(nd).IgnoreContiguous();
 
-        this->Attr("D").AttrType(REQUIRED).Int();
-        this->Attr("P").AttrType(REQUIRED).Int();
-        this->Attr("H").AttrType(REQUIRED).Int();
-        this->Attr("C").AttrType(REQUIRED).Int();
-        this->Attr("W").AttrType(REQUIRED).Int();
-        this->Attr("S").AttrType(REQUIRED).Int();
-        this->Attr("conv_state_layout").AttrType(REQUIRED).Int();
+        this->Attr("align_mode").AttrType(REQUIRED).Bool();
+        this->Attr("null_block_id").AttrType(REQUIRED).Int();
 
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true)

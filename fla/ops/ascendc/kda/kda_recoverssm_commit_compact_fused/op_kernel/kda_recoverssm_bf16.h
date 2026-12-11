@@ -1,24 +1,40 @@
 #pragma once
 
+#include <type_traits>
 #include "kernel_operator.h"
+#include "kda_recoverssm_commit_compact_fused_tiling.h"
 
 namespace KdaRecoverssm
 {
-__aicore__ inline void ExpandBf16(AscendC::LocalTensor<float> destination, uint32_t count,
-                                  AscendC::LocalTensor<bfloat16_t> low)
+template <typename T>
+__aicore__ inline AscendC::LocalTensor<T> InputView(AscendC::LocalTensor<float> slot, uint32_t count)
 {
     using namespace AscendC;
-    auto packed = destination.ReinterpretCast<bfloat16_t>();
-    // Expand high addresses first. Each Cast reads and writes disjoint ranges.
-    while (count > 64) {
-        const uint32_t first = ((count + 63) / 64) * 32;
-        Cast(destination[first], packed[first], RoundMode::CAST_NONE, count - first);
-        PipeBarrier<PIPE_V>();
-        count = first;
+    auto input = slot.ReinterpretCast<T>();
+    if constexpr (std::is_same_v<T, bfloat16_t>) {
+        constexpr uint32_t guardElements = CastGuardBytes / sizeof(T);
+        return input[count + guardElements];
+    } else {
+        return input;
     }
-    DataCopy(low, packed, count);
-    PipeBarrier<PIPE_V>();
-    Cast(destination, low, RoundMode::CAST_NONE, count);
-    PipeBarrier<PIPE_V>();
+}
+
+// All callers load whole rows (64 or 128 elements). The guard after the FP32
+// slot leaves one BF16 block beyond the output even on the last Cast.
+__aicore__ inline void ExpandBf16(AscendC::LocalTensor<float> output, uint32_t count)
+{
+    using namespace AscendC;
+    constexpr uint32_t block = CastGuardBytes / sizeof(bfloat16_t);
+    auto input = InputView<bfloat16_t>(output, count);
+    uint32_t done = 0;
+    while (done < count) {
+        const uint32_t remaining = count - done;
+        // 4*(done+n) <= 2*(count+block+done). Keep the next source aligned.
+        const uint32_t disjoint = ((remaining + block) / (2 * block)) * block;
+        const uint32_t n = remaining < disjoint ? remaining : disjoint;
+        Cast(output[done], input[done], RoundMode::CAST_NONE, n);
+        PipeBarrier<PIPE_V>();
+        done += n;
+    }
 }
 } // namespace KdaRecoverssm

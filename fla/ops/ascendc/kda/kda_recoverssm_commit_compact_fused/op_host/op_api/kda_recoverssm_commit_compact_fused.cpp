@@ -1,6 +1,8 @@
 #include "kda_recoverssm_commit_compact_fused.h"
 
+#include "../../op_kernel/kda_recoverssm_commit_compact_fused_tiling.h"
 #include <string>
+#include <vector>
 #include "op_common/log/log.h"
 #include "opdev/make_op_executor.h"
 #include "opdev/op_dfx.h"
@@ -12,68 +14,57 @@ namespace l0op
 {
 OP_TYPE_REGISTER(KdaRecoverssmCommitCompactFused);
 
-aclnnStatus KdaRecoverssmCommitCompactFused(
-    const aclTensor *stateBases, const aclTensor *correctionBases, const aclTensor *correctionBlockStrides,
-    const aclTensor *convBases, const aclTensor *convBlockStrides, const aclTensor *convChannelStrides,
-    const aclTensor *convTokenStrides, const aclTensor *initialStateRef, const aclTensor *correctionRef,
-    const aclTensor *convStateRef, const aclTensor *k, const aclTensor *g, const aclTensor *stateIndices,
-    const aclTensor *commitLens, const aclTensor *finalStateIndices, const aclTensor *boundaryStateIndices,
-    const aclTensor *boundaryRecoveryLens, const aclTensor *initialStateOut, const aclTensor *convStateOut,
-    int64_t layers, int64_t blocks, int64_t heads, int64_t channels, int64_t history, int64_t cacheTokens,
-    int64_t convLayout, aclOpExecutor *executor)
+static const aclTensor *ExecutorView(const aclTensor *input, aclOpExecutor *executor)
 {
-    L0_DFX(KdaRecoverssmCommitCompactFused, initialStateRef, correctionRef, convStateRef, k, g, stateIndices,
-           commitLens, finalStateIndices, boundaryStateIndices, boundaryRecoveryLens, layers, blocks, heads, channels,
-           history, cacheTokens, convLayout, initialStateOut, convStateOut);
-    struct InputView {
-        const char *name;
-        const aclTensor **tensor;
-    };
-    const InputView inputs[] = {{"stateBases", &stateBases},
-                                {"correctionBases", &correctionBases},
-                                {"correctionBlockStrides", &correctionBlockStrides},
-                                {"convBases", &convBases},
-                                {"convBlockStrides", &convBlockStrides},
-                                {"convChannelStrides", &convChannelStrides},
-                                {"convTokenStrides", &convTokenStrides},
-                                {"initialStateRef", &initialStateRef},
-                                {"correctionRef", &correctionRef},
-                                {"convStateRef", &convStateRef},
-                                {"k", &k},
-                                {"g", &g},
-                                {"stateIndices", &stateIndices},
-                                {"commitLens", &commitLens},
-                                {"finalStateIndices", &finalStateIndices},
-                                {"boundaryStateIndices", &boundaryStateIndices},
-                                {"boundaryRecoveryLens", &boundaryRecoveryLens}};
-    for (const auto &arg : inputs) {
-        const auto *input = *arg.tensor;
-        auto *view = executor->CreateView(input, input->GetViewShape(), input->GetStorageShape(),
-                                          input->GetViewStrides(), input->GetViewOffset());
-        if (view == nullptr) {
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-                "KdaRecoverssmCommitCompactFused", arg.name,
-                "CreateView returned null; expected an executor view preserving the input offset and strides.");
+    auto *view = executor->CreateView(input, input->GetViewShape(), input->GetStorageShape(),
+                                      input->GetViewStrides(), input->GetViewOffset());
+    if (view) {
+        view->SetOriginalShape(view->GetViewShape());
+    } else {
+        REPORT_INNER_ERR_MSG("EZ9999", "RecoverSSM could not create an executor tensor view.");
+    }
+    return view;
+}
+
+aclnnStatus KdaRecoverssmCommitCompactFused(
+    const aclTensorList *state, const aclTensorList *correction, const aclTensorList *conv,
+    const aclTensorList *key, const aclTensorList *decay, const aclTensor *const *requests, bool alignMode,
+    int64_t nullBlockId, aclOpExecutor *executor)
+{
+    L0_DFX(KdaRecoverssmCommitCompactFused, state, correction, conv, key, decay, alignMode, nullBlockId);
+    const aclTensorList *groups[] = {state, correction, conv, key, decay};
+    for (auto &group : groups) {
+        std::vector<const aclTensor *> views;
+        views.reserve(group->Size());
+        for (size_t layer = 0; layer < group->Size(); ++layer) {
+            const auto *view = ExecutorView((*group)[layer], executor);
+            if (!view) {
+                return ACLNN_ERR_INNER_NULLPTR;
+            }
+            views.push_back(view);
+        }
+        group = executor->AllocTensorList(views.data(), views.size());
+        if (!group) {
+            REPORT_INNER_ERR_MSG("EZ9999", "RecoverSSM could not allocate the executor tensor list.");
             return ACLNN_ERR_INNER_NULLPTR;
         }
-        view->SetOriginalShape(view->GetViewShape());
-        *arg.tensor = view;
     }
-    initialStateOut->SetOriginalShape(initialStateOut->GetViewShape());
-    convStateOut->SetOriginalShape(convStateOut->GetViewShape());
-    const auto ret = ADD_TO_LAUNCHER_LIST_AICORE(
-        KdaRecoverssmCommitCompactFused,
-        OP_INPUT(stateBases, correctionBases, correctionBlockStrides, convBases, convBlockStrides, convChannelStrides,
-                 convTokenStrides, initialStateRef, correctionRef, convStateRef, k, g, stateIndices, commitLens,
-                 finalStateIndices, boundaryStateIndices, boundaryRecoveryLens),
-        OP_OUTPUT(initialStateOut, convStateOut),
-        OP_ATTR(layers, blocks, heads, channels, history, cacheTokens, convLayout));
-    if (ret != ACLNN_SUCCESS) {
-        const auto reason = std::string("AiCore launcher returned ") + std::to_string(ret) +
-                            ", expected ACLNN_SUCCESS when enqueuing the fused kernel.";
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("KdaRecoverssmCommitCompactFused", "ADD_TO_LAUNCHER_LIST_AICORE",
-                                                 reason);
+    const aclTensor *plan[KdaRecoverssm::PlanVectors];
+    for (size_t i = 0; i < KdaRecoverssm::PlanVectors; ++i) {
+        plan[i] = ExecutorView(requests[i], executor);
+        if (!plan[i]) {
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
     }
-    return ret;
+    const auto status = ADD_TO_LAUNCHER_LIST_AICORE(KdaRecoverssmCommitCompactFused,
+        OP_INPUT(groups[0], groups[1], groups[2], groups[3], groups[4], plan[0], plan[1], plan[2], plan[3],
+                 plan[4], plan[5], plan[6]),
+        OP_OUTPUT(groups[0], groups[2]), OP_ATTR(alignMode, nullBlockId));
+    if (status != ACLNN_SUCCESS) {
+        const std::string reason = "AiCore launcher failed to enqueue the fused kernel: expected " +
+            std::to_string(ACLNN_SUCCESS) + ", got " + std::to_string(status);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("KdaRecoverssmCommitCompactFused", "launcher", reason);
+    }
+    return status;
 }
 } // namespace l0op

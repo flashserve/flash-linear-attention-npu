@@ -6,29 +6,40 @@ namespace ops
 {
 static ge::graphStatus InferShape(gert::InferShapeContext *context)
 {
-    const auto *state = context->GetInputShape(KdaRecoverssm::StateRefInput);
-    const auto *conv = context->GetInputShape(KdaRecoverssm::ConvRefInput);
-    auto *stateOut = context->GetOutputShape(0);
-    auto *convOut = context->GetOutputShape(1);
-    if (state == nullptr || conv == nullptr || stateOut == nullptr || convOut == nullptr) {
-        const char *name = !state      ? "initialStateRef"
-                           : !conv     ? "convStateRef"
-                           : !stateOut ? "initialStateOut"
-                                       : "convStateOut";
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            context->GetNodeName(), name,
-            "InferShape received a null shape pointer, expected an input or writable output shape.");
-        return ge::GRAPH_FAILED;
+    size_t output = 0;
+    for (const auto group : {KdaRecoverssm::StateRefInput, KdaRecoverssm::ConvRefInput}) {
+        const auto *info = context->GetIrInputInstanceInfo(group);
+        if (!info) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "pages", "Missing dynamic input group.");
+            return ge::GRAPH_FAILED;
+        }
+        for (size_t i = 0; i < info->GetInstanceNum(); ++i) {
+            const auto *in = context->GetDynamicInputShape(group, i);
+            auto *out = context->GetOutputShape(output++);
+            if (!in || !out) {
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "pages", "Missing layer shape.");
+                return ge::GRAPH_FAILED;
+            }
+            *out = *in;
+        }
     }
-    *stateOut = *state;
-    *convOut = *conv;
     return ge::GRAPH_SUCCESS;
 }
 
 static ge::graphStatus InferDataType(gert::InferDataTypeContext *context)
 {
-    context->SetOutputDataType(0, context->GetInputDataType(KdaRecoverssm::StateRefInput));
-    context->SetOutputDataType(1, context->GetInputDataType(KdaRecoverssm::ConvRefInput));
+    size_t output = 0;
+    for (const auto group : {KdaRecoverssm::StateRefInput, KdaRecoverssm::ConvRefInput}) {
+        const auto *info = context->GetIrInputInstanceInfo(group);
+        if (!info) {
+            return ge::GRAPH_FAILED;
+        }
+        for (size_t i = 0; i < info->GetInstanceNum(); ++i) {
+            if (context->SetOutputDataType(output++, context->GetDynamicInputDataType(group, i)) != ge::GRAPH_SUCCESS) {
+                return ge::GRAPH_FAILED;
+            }
+        }
+    }
     return ge::GRAPH_SUCCESS;
 }
 

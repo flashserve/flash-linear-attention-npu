@@ -14,6 +14,7 @@ State version after a successful call.
 
 from __future__ import annotations
 
+import itertools
 import os
 import sys
 import warnings
@@ -437,6 +438,7 @@ def _register_launcher(path):
     error = register(namespace.encode(), paths.encode())
     if error:
         raise RuntimeError("Stable registration failed: " + error.decode("utf-8", "replace"))
+    _install_kda_list_dispatch(namespace)
 
 
 def _check_overlay_order_capability(path: str) -> None:
@@ -696,117 +698,51 @@ def npu_recurrent_kda(
     return out, final_state
 
 
-def npu_kda_recoverssm_commit_compact_fused(
-    initial_state, conv_state, correction, k, g,
-    state_indices, commit_lens, final_state_indices,
-    boundary_state_indices=None, boundary_recovery_lens=None, *, conv_state_layout,
-):
-    """Replay accepted KDA tokens and return the updated (initial_state, conv_state) in place."""
+_KDA_CALLS = itertools.count()
+_KDA_LIBRARIES = {}
+
+
+def _install_kda_list_dispatch(namespace):
     import torch
 
-    groups = (initial_state, conv_state, correction)
-    direct = (k, g, state_indices, commit_lens, final_state_indices)
-    lengths = [len(group) if isinstance(group, (list, tuple)) else -1 for group in groups]
-    roles = [group if count > 0 else () for group, count in zip(groups, lengths)]
-    roles.extend((item,) for item in direct)
-    acl_types = {torch.float32: 0, torch.float16: 1, torch.int8: 2, torch.int32: 3,
-                 torch.uint8: 4, torch.int16: 6, torch.int64: 9, torch.float64: 11,
-                 torch.bool: 12, torch.bfloat16: 27}
-    device = next((item.device for group in (*roles, (boundary_state_indices, boundary_recovery_lens)) for item in group
-                   if isinstance(item, torch.Tensor) and item.device.type == "npu"), None)
-    if device is None:
-        device = torch.device("npu", torch.npu.current_device())
-    if boundary_state_indices is None and boundary_recovery_lens is None:
-        # Broadcast read-only sentinels. ACLNN validates the original state_indices descriptor.
-        count = state_indices.size(0) if isinstance(state_indices, torch.Tensor) and state_indices.ndim == 1 else 0
-        boundary_state_indices = torch.full((1,), -1, dtype=torch.int32, device=device).expand(count)
-        boundary_recovery_lens = torch.zeros(1, dtype=torch.int32, device=device).expand(count)
-    first_boundary_role = len(roles)
-    omitted_boundary_rank = -2
-    roles.extend(((boundary_state_indices,), (boundary_recovery_lens,)))
-    manifest = lengths.copy()
-    fallback = None
+    name = namespace + "::npu_kda_recoverssm_commit_compact_fused"
+    if namespace in _KDA_LIBRARIES or torch._C._dispatch_has_kernel_for_dispatch_key(name, "PrivateUse1"):
+        return
+    library = torch.library.Library(namespace, "IMPL", "PrivateUse1")
+    dispatch = getattr(torch.ops, namespace)
 
-    def transport(item):
-        nonlocal fallback
-        if (isinstance(item, torch.Tensor) and item.layout == torch.strided
-                and item.device == device and item.dtype in acl_types):
-            return item
-        # L2 reads the original descriptor before any substitute can reach the kernel.
-        if fallback is None:
-            fallback = torch.empty(0, dtype=torch.float32, device=device)
-        return fallback
-
-    get_format = getattr(sys.modules.get("torch_npu"), "get_npu_format", None)
-
-    def storage_format(tensor):
-        if tensor.device.type != "npu":
-            return None
-        if tensor.layout != torch.strided:
-            return -1
+    def commit(conv, state, correction, normalized_key, decay, state_indices, *plan):
+        call = next(_KDA_CALLS)
         try:
-            return int(get_format(tensor)) if get_format is not None else -1
-        except (RuntimeError, TypeError, ValueError):
-            return -1
+            for row in itertools.zip_longest(conv, state, correction, normalized_key, decay):
+                dispatch._kda_collect_layer(state_indices, call, *row)
+            dispatch._kda_launch_layers(call, state_indices, *plan)
+        except BaseException:
+            dispatch._kda_discard_layers(state_indices, call)
+            raise
 
-    for role, group in enumerate(roles):
-        seen = set()
-        for layer, item in enumerate(group):
-            tensor = isinstance(item, torch.Tensor)
-            writable_grad = tensor and role < 2 and item.requires_grad
-            fmt = storage_format(item) if tensor else None
-            key = (item.device, item.dtype, item.shape, writable_grad, fmt) if tensor else None
-            if key in seen:
-                continue
-            seen.add(key)
-            dev = (item.device.index if item.device.type == "npu" else -1) if tensor else -1
-            dims = tuple(item.shape[:5]) if tensor else ()
-            desc_role = len(roles) + role if writable_grad else role
-            if fmt is not None and fmt not in (0, 2, 30, 47):
-                desc_role = 2 * len(roles) + role
-                dims = (fmt,)
-            rank = item.ndim if tensor else -1
-            if role >= first_boundary_role and item is None:
-                rank = omitted_boundary_rank
-            manifest.extend((desc_role, layer, dev, acl_types.get(item.dtype, -1) if tensor else -1,
-                             rank, *dims, *((0,) * (5 - len(dims)))))
+    library.impl("npu_kda_recoverssm_commit_compact_fused", commit)
+    _KDA_LIBRARIES[namespace] = library
 
-    layout_code = {"PCW": 0, "PWC": 1}.get(conv_state_layout, -1) if isinstance(conv_state_layout, str) else -1
-    channel_axis, history_axis = (2, 1) if layout_code == 1 else (1, 2)
-    state0, conv0, correction0 = (transport(group[0] if group else None) for group in roles[:3])
-    p, heads = (*state0.shape, 0, 0)[:2]
-    conv_shape = (*conv0.shape, 0, 0, 0)
-    channels, history = conv_shape[channel_axis], conv_shape[history_axis]
-    cache_tokens = (*correction0.shape, 0, 0, 0)[2]
 
-    states, convs, corrections = ([transport(t) for t in group] for group in roles[:3])
-
-    def strides(tensors, rank):
-        return [(*t.stride(), *((0,) * rank))[:rank] for t in tensors]
-
-    state_strides = strides(states, 4)
-    state_bases = [t.data_ptr() for t in states]
-    if any(row != state_strides[0] for row in state_strides):
-        state_bases = [(addr, *row) for addr, row in zip(state_bases, state_strides)]
-    correction_strides = strides(corrections, 4)
-    if all(row[1:] == correction_strides[0][1:] for row in correction_strides):
-        correction_strides = [row[0] for row in correction_strides]
-    conv_strides = strides(convs, 3)
-
-    def table(values, target=device):
-        return torch.tensor(values, dtype=torch.int64, device=target)
-
+def npu_kda_recoverssm_commit_compact_fused(
+    conv, state, correction, normalized_key, decay,
+    state_indices, commit_lens, final_state_indices, state_commit_lens=None,
+    boundary_commit_lens=None, boundary_state_indices=None, boundary_recovery_lens=None,
+    *, align_mode=False, null_block_id=-1,
+):
+    """Replay the accepted records and compact the supplied convolution and state pages in place."""
+    conv, state = list(conv), list(state)
+    for page in itertools.chain(conv, state):
+        if page.requires_grad:
+            _refuse_grad_state("npu_kda_recoverssm_commit_compact_fused", page)
     _op("npu_kda_recoverssm_commit_compact_fused")(
-        table(state_bases), table([t.data_ptr() for t in corrections]), table(correction_strides),
-        table([t.data_ptr() for t in convs]), table([row[0] for row in conv_strides]),
-        table([row[channel_axis] for row in conv_strides]), table([row[history_axis] for row in conv_strides]),
-        state0, correction0, conv0, transport(k), transport(g), transport(state_indices),
-        transport(commit_lens), transport(final_state_indices), transport(boundary_state_indices),
-        transport(boundary_recovery_lens),
-        lengths[0], p, heads, channels, history, cache_tokens,
-        layout_code, table(manifest, "cpu"), _current_stream_ptr())
-    torch.autograd.graph.increment_version(tuple(initial_state) + tuple(conv_state))
-    return initial_state, conv_state
+        conv, state, list(correction), list(normalized_key), list(decay),
+        state_indices, commit_lens, final_state_indices, state_commit_lens,
+        boundary_commit_lens, boundary_state_indices, boundary_recovery_lens,
+        align_mode, null_block_id, _current_stream_ptr())
+    import torch
+    torch.autograd.graph.increment_version(conv + state)
 
 
 # ---------------------------------------------------------------------------

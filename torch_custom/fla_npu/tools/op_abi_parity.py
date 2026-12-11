@@ -41,6 +41,7 @@ _TYPE_MAP = {
     # The older adapters read the stable tensor handle directly instead of going
     # through `torch::stable::Tensor`; both are the same handle.
     "Tensor": ("Tensor", "AtenTensorHandle"),
+    "Tensor[]": ("std::vector<Tensor>",),
     "Tensor?": ("std::optional<Tensor>", "std::optional<AtenTensorHandle>"),
     "int": ("int64_t", "int"),
     "float": ("double", "float"),
@@ -148,7 +149,7 @@ def schema_calls(text: str) -> list[dict]:
                 raise RuntimeError(f"{match.group(1)}: bad parameter {param!r}")
             declared = pieces[0].strip()
             if declared.startswith("Tensor("):  # Tensor(a!) -> Tensor
-                declared = "Tensor"
+                declared = re.sub(r"^Tensor\([^)]*\)", "Tensor", declared)
             inputs.append((pieces[1].strip(), declared))
         outputs = [piece.strip() for piece in
                    split_params(tail.split("->", 1)[1].strip().strip("()"))
@@ -163,7 +164,7 @@ def adapter_signatures(text: str) -> dict[str, list[tuple[str, str]]]:
 
     found: dict[str, list[tuple[str, str]]] = {}
     pattern = re.compile(
-        r"^(?:[\w:<>,\s\*&]*?)\b((?:run|boxed)_[a-z0-9_]+)\s*\((.*?)\)\s*\{",
+        r"^(?:[\w:<>,\s\*&]*?)\b((?:run|boxed)_[a-z0-9_]+)\s*\(([^;{}]*?)\)\s*\{",
         re.S | re.M)
     for match in pattern.finditer(text):
         params = []
