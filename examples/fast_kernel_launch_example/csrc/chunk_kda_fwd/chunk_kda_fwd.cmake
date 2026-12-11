@@ -27,6 +27,10 @@ function(add_kda_launch_target target stage)
         target_compile_definitions(${target} PRIVATE DIRECT_TORCH_BINDING)
     endif()
     target_compile_options(${target} PRIVATE ${COMPILE_OPTIONS})
+    if(stage STREQUAL "chunk_fwd_h")
+        # Its production tiling-key declarations are guarded by TORCH_MODE.
+        target_compile_options(${target} PRIVATE -UTORCH_MODE)
+    endif()
     target_include_directories(${target} PRIVATE ${KDA_FWD_DIR} ${INCLUDE_DIRECTORIES})
     if(ARGC GREATER 2)
         if(stage STREQUAL "chunk_fwd_h" OR stage STREQUAL "chunk_kda_fwd_finalize")
@@ -45,8 +49,8 @@ endfunction()
 
 foreach(stage chunk_kda_fwd chunk_kda_fwd_prepare)
     add_kda_launch_target(${stage}_obj ${stage})
-    # Recompile the same source for the production DTYPE_* macros. These
-    # instances are private; registration and dtype dispatch occur only once.
+    # Compile private gate/beta template instances from the same source.
+    # Registration and dtype dispatch occur only once.
     foreach(gate 10 30)
         if(stage STREQUAL "chunk_kda_fwd")
             set(beta_types ${gate})
@@ -72,8 +76,7 @@ foreach(stage chunk_kda_fwd chunk_kda_fwd_prepare)
             endif()
             target_compile_definitions(${target} PRIVATE DIRECT_KERNEL_INSTANCE
                 DIRECT_GATE_CODE=${gate} DIRECT_BETA_CODE=${beta}
-                DIRECT_GATE_TYPE=${gate_type} DIRECT_BETA_TYPE=${beta_type}
-                DIRECT_KERNEL_NAME=${stage}_kernel_g${gate}_b${beta})
+                DIRECT_GATE_TYPE=${gate_type} DIRECT_BETA_TYPE=${beta_type})
         endforeach()
     endforeach()
 endforeach()

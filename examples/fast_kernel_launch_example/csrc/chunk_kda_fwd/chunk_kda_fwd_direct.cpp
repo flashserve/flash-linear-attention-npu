@@ -15,7 +15,8 @@ ge::graphStatus Tiling4ChunkKdaFwdFinalize(gert::TilingContext *);
 ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *);
 }
 
-namespace ascend_ops::ChunkKdaFwdDirect {
+namespace ascend_ops {
+namespace ChunkKdaFwdDirect {
 int64_t GetCurrentNpuArch()
 {
     auto *platform = platform_ascendc::PlatformAscendCManager::GetInstance();
@@ -113,63 +114,251 @@ TilingResult CalcTilingParams(const char *name,
     return {{begin, begin + raw->GetDataSize()}, context->GetBlockDim(), context->GetTilingKey(),
             context->GetWorkspaceSizes(1)[0]};
 }
-} // namespace ascend_ops::ChunkKdaFwdDirect
+}
+} // namespace ascend_ops
 #else
 
-namespace ascend_ops::ChunkKdaFwdDirect {
+namespace ascend_ops {
+namespace ChunkKdaFwdDirect {
 template <int Gate>
 void LaunchChunkKdaFwd(const LaunchArguments &);
 }
+} // namespace ascend_ops
 
 // The same source is compiled for registration and private dtype instances.
 #if defined(DIRECT_KERNEL_INSTANCE)
-#undef TORCH_MODE
-#include <cstdint>
 struct alignas(8) ChunkKdaFwdTilingData {
 #define TILING_DATA_FIELD_DEF(Type, name) Type name
 #include "fla/ops/ascendc/kda/chunk_kda_fwd/op_host/chunk_kda_fwd_tiling_fields.def"
 #undef TILING_DATA_FIELD_DEF
 };
-#define DTYPE_Q bfloat16_t
-#define DTYPE_BETA DIRECT_GATE_TYPE
-#define DTYPE_G DIRECT_GATE_TYPE
-#define DTYPE_A_LOG DIRECT_GATE_TYPE
-#undef TILING_KEY_VAR
-#define TILING_KEY_VAR 2UL
-#undef TILING_KEY_IS
-#define TILING_KEY_IS(key) ((key) == 2)
 #if defined(__NPU_ARCH__)
-#define chunk_kda_fwd __mix__(1, 2) __schedmode__(1) DIRECT_KERNEL_NAME
-#include "fla/ops/ascendc/kda/chunk_kda_fwd/op_kernel/chunk_kda_fwd.cpp"
-#undef chunk_kda_fwd
-#else
-extern "C" __global__ __mix__(1, 2) __schedmode__(1) __aicore__ void DIRECT_KERNEL_NAME(
+#include "fla/ops/ascendc/kda/chunk_kda_fwd/op_kernel/chunk_kda_fwd_common.h"
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#include "fla/ops/ascendc/kda/chunk_kda_fwd/op_kernel/arch35/chunk_kda_fwd_impl.h"
+#endif
+
+namespace KdaForward {
+
+constexpr int64_t KDA_STAGE_FULL = -1;
+constexpr int64_t KDA_STAGE_GATE_PREPARE = 0;
+constexpr int64_t KDA_STAGE_POST_WU = 1;
+constexpr int64_t KDA_STAGE_FWD_H = 2;
+constexpr int64_t KDA_STAGE_FINALIZE = 3;
+
+template <bool SAFE_GATE, typename T, typename BETA_T, typename TilingData,
+          uint32_t COMPILE_BT, uint32_t COMPILE_K, uint32_t COMPILE_V>
+__aicore__ inline void DispatchStage(
+    GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta,
+    GM_ADDR aLog, GM_ADDR dtBias, GM_ADDR initialState,
+    GM_ADDR cuSeqlens, GM_ADDR chunkIndices, GM_ADDR attnOut,
+    GM_ADDR finalState, GM_ADDR gk, GM_ADDR aqk, GM_ADDR akk,
+    GM_ADDR w, GM_ADDR u, GM_ADDR qg, GM_ADDR kg, GM_ADDR vNew, GM_ADDR h,
+    GM_ADDR qgScaled, GM_ADDR uSeed, GM_ADDR userWorkspace,
+    const TilingData &tiling)
+{
+    auto addresses = ResolveAddresses(
+        finalState, gk, w, u, qg, kg, vNew, h, userWorkspace, tiling);
+    addresses.qgScaled = qgScaled;
+    if (tiling.stage == KDA_STAGE_GATE_PREPARE) {
+        RunGateCumsum(g, aLog, dtBias, cuSeqlens, addresses.gk, tiling);
+        if (!tiling.computeGateInPrepare) {
+            SyncAll<false>();
+        }
+        TPipe pipe;
+        KdaPrepare::RunChunkKdaPrepare<SAFE_GATE, T, float, BETA_T,
+            TilingData,
+            COMPILE_BT, COMPILE_K, COMPILE_V>(
+            q, k, v, addresses.gk, g, aLog, dtBias, beta, initialState,
+            cuSeqlens, chunkIndices, aqk, akk, addresses.qg,
+            addresses.qgScaled, addresses.w, uSeed, addresses.kg,
+            userWorkspace, tiling, pipe, tiling.storeQG);
+    } else if (tiling.stage == KDA_STAGE_POST_WU) {
+        TPipe pipe;
+        KdaPostWu::RunChunkKdaPostWu<T, float, BETA_T>(
+            q, k, v, addresses.gk, beta, initialState, cuSeqlens,
+            chunkIndices, addresses.w, akk, uSeed, addresses.w,
+            addresses.u, addresses.kg, addresses.vNew, userWorkspace,
+            tiling, pipe);
+    } else if (tiling.stage == KDA_STAGE_FWD_H) {
+        if (tiling.vHeadDim > 128) {
+            RunFwdH<T, Catlass::Gemm::Kernel::GDNFwdHTileShapes256>(
+                initialState, cuSeqlens, chunkIndices, addresses,
+                userWorkspace, tiling);
+        } else {
+            RunFwdH<T, Catlass::Gemm::Kernel::GDNFwdHTileShapes128>(
+                initialState, cuSeqlens, chunkIndices, addresses,
+                userWorkspace, tiling);
+        }
+    } else if (tiling.stage == KDA_STAGE_FINALIZE) {
+        TPipe pipe;
+        KdaFinalize::RunChunkKdaOutput<T, float, BETA_T>(
+            q, k, v, addresses.gk, beta, initialState, cuSeqlens,
+            chunkIndices, addresses.qgScaled, aqk, addresses.vNew,
+            addresses.h, attnOut, userWorkspace, tiling, pipe);
+    }
+}
+
+template <typename T, typename BETA_T, typename TilingData,
+          uint32_t COMPILE_BT, uint32_t COMPILE_K, uint32_t COMPILE_V>
+__aicore__ inline void DispatchStageSafeGate(
+    GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta,
+    GM_ADDR aLog, GM_ADDR dtBias, GM_ADDR initialState,
+    GM_ADDR cuSeqlens, GM_ADDR chunkIndices, GM_ADDR attnOut,
+    GM_ADDR finalState, GM_ADDR gk, GM_ADDR aqk, GM_ADDR akk,
+    GM_ADDR w, GM_ADDR u, GM_ADDR qg, GM_ADDR kg, GM_ADDR vNew, GM_ADDR h,
+    GM_ADDR qgScaled, GM_ADDR uSeed, GM_ADDR userWorkspace,
+    const TilingData &tiling)
+{
+    if (tiling.safeGate) {
+        DispatchStage<true, T, BETA_T, TilingData,
+            COMPILE_BT, COMPILE_K, COMPILE_V>(
+            q, k, v, g, beta, aLog, dtBias, initialState, cuSeqlens,
+            chunkIndices, attnOut, finalState, gk, aqk, akk, w, u, qg,
+            kg, vNew, h, qgScaled, uSeed, userWorkspace, tiling);
+    } else {
+        DispatchStage<false, T, BETA_T, TilingData,
+            COMPILE_BT, COMPILE_K, COMPILE_V>(
+            q, k, v, g, beta, aLog, dtBias, initialState, cuSeqlens,
+            chunkIndices, attnOut, finalState, gk, aqk, akk, w, u, qg,
+            kg, vNew, h, qgScaled, uSeed, userWorkspace, tiling);
+    }
+}
+
+template <bool SAFE_GATE, typename T, typename BETA_T, typename TilingData,
+          uint32_t COMPILE_BT, uint32_t COMPILE_K, uint32_t COMPILE_V>
+__aicore__ inline void DispatchGeneric(
+    GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta,
+    GM_ADDR aLog, GM_ADDR dtBias, GM_ADDR initialState,
+    GM_ADDR cuSeqlens, GM_ADDR chunkIndices, GM_ADDR attnOut,
+    GM_ADDR finalState, GM_ADDR gk, GM_ADDR aqk, GM_ADDR akk,
+    GM_ADDR w, GM_ADDR u, GM_ADDR qg, GM_ADDR kg, GM_ADDR vNew, GM_ADDR h,
+    GM_ADDR userWorkspace, const TilingData &tiling)
+{
+    RunGeneric<SAFE_GATE, T, BETA_T, TilingData,
+        COMPILE_BT, COMPILE_K, COMPILE_V>(
+        q, k, v, g, beta, aLog, dtBias, initialState, cuSeqlens,
+        chunkIndices, attnOut, finalState, gk, aqk, akk, w, u, qg, kg,
+        vNew, h, userWorkspace, tiling);
+}
+
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+template <typename T, typename BETA_T, typename TilingData,
+          uint32_t COMPILE_BT, uint32_t COMPILE_K, uint32_t COMPILE_V>
+__aicore__ inline void DispatchArch35SafeGate(
+    GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta,
+    GM_ADDR aLog, GM_ADDR dtBias, GM_ADDR initialState,
+    GM_ADDR cuSeqlens, GM_ADDR chunkIndices, GM_ADDR attnOut,
+    GM_ADDR finalState, GM_ADDR gk, GM_ADDR aqk, GM_ADDR akk,
+    GM_ADDR w, GM_ADDR u, GM_ADDR qg, GM_ADDR kg, GM_ADDR vNew, GM_ADDR h,
+    GM_ADDR userWorkspace, const TilingData &tiling)
+{
+    AscendC::TPipe pipe;
+    if (tiling.safeGate) {
+        arch35::Run<true, T, BETA_T, TilingData,
+            COMPILE_BT, COMPILE_K, COMPILE_V>(
+            q, k, v, g, beta, aLog, dtBias, initialState, cuSeqlens,
+            chunkIndices, attnOut, finalState, gk, aqk, akk, w, u, qg,
+            kg, vNew, h, userWorkspace, tiling, pipe);
+    } else {
+        arch35::Run<false, T, BETA_T, TilingData,
+            COMPILE_BT, COMPILE_K, COMPILE_V>(
+            q, k, v, g, beta, aLog, dtBias, initialState, cuSeqlens,
+            chunkIndices, attnOut, finalState, gk, aqk, akk, w, u, qg,
+            kg, vNew, h, userWorkspace, tiling, pipe);
+    }
+}
+
+#endif
+
+template <typename T, typename BETA_T, typename TilingData,
+          uint32_t COMPILE_BT, uint32_t COMPILE_K, uint32_t COMPILE_V>
+__aicore__ inline void DispatchGenericSafeGate(
+    GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta,
+    GM_ADDR aLog, GM_ADDR dtBias, GM_ADDR initialState,
+    GM_ADDR cuSeqlens, GM_ADDR chunkIndices, GM_ADDR attnOut,
+    GM_ADDR finalState, GM_ADDR gk, GM_ADDR aqk, GM_ADDR akk,
+    GM_ADDR w, GM_ADDR u, GM_ADDR qg, GM_ADDR kg, GM_ADDR vNew, GM_ADDR h,
+    GM_ADDR userWorkspace, const TilingData &tiling)
+{
+    if (tiling.safeGate) {
+        DispatchGeneric<true, T, BETA_T, TilingData,
+            COMPILE_BT, COMPILE_K, COMPILE_V>(
+            q, k, v, g, beta, aLog, dtBias, initialState, cuSeqlens,
+            chunkIndices, attnOut, finalState, gk, aqk, akk, w, u, qg,
+            kg, vNew, h, userWorkspace, tiling);
+    } else {
+        DispatchGeneric<false, T, BETA_T, TilingData,
+            COMPILE_BT, COMPILE_K, COMPILE_V>(
+            q, k, v, g, beta, aLog, dtBias, initialState, cuSeqlens,
+            chunkIndices, attnOut, finalState, gk, aqk, akk, w, u, qg,
+            kg, vNew, h, userWorkspace, tiling);
+    }
+}
+
+} // namespace KdaForward
+
+#endif
+
+namespace ascend_ops {
+namespace ChunkKdaFwdDirect {
+
+template <typename BetaT>
+__global__ __mix__(1, 2) __schedmode__(1) __aicore__ void chunk_kda_fwd_kernel(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta,
     GM_ADDR a_log, GM_ADDR dt_bias, GM_ADDR initial_state,
     GM_ADDR cu_seqlens, GM_ADDR chunk_indices, GM_ADDR attn_out,
     GM_ADDR final_state, GM_ADDR gk, GM_ADDR aqk, GM_ADDR akk,
     GM_ADDR w, GM_ADDR u, GM_ADDR qg, GM_ADDR kg, GM_ADDR v_new, GM_ADDR h,
-    GM_ADDR qg_scaled, GM_ADDR u_seed, GM_ADDR workspace, GM_ADDR tiling) {}
+    GM_ADDR qg_scaled, GM_ADDR u_seed, GM_ADDR workspace, const ChunkKdaFwdTilingData tilingData)
+{
+#if defined(__NPU_ARCH__)
+    AscendC::SetSysWorkspaceForce(workspace);
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    GM_ADDR userWorkspace = AscendC::GetUserWorkspace(workspace);
+    if (tilingData.stage != KdaForward::KDA_STAGE_FULL) {
+        KdaForward::DispatchStageSafeGate<bfloat16_t, BetaT,
+            ChunkKdaFwdTilingData, 64, 128, 128>(
+            q, k, v, g, beta, a_log, dt_bias, initial_state, cu_seqlens,
+            chunk_indices, attn_out, final_state, gk, aqk, akk, w, u,
+            qg, kg, v_new, h, qg_scaled, u_seed, userWorkspace,
+            tilingData);
+        return;
+    }
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+    KdaForward::DispatchArch35SafeGate<bfloat16_t, BetaT,
+        ChunkKdaFwdTilingData, 64, 128, 128>(
+#else
+    KdaForward::DispatchGenericSafeGate<bfloat16_t, BetaT,
+        ChunkKdaFwdTilingData, 64, 128, 128>(
 #endif
-#undef GetUserWorkspace
-#undef GET_TILING_DATA_WITH_STRUCT
+        q, k, v, g, beta, a_log, dt_bias, initial_state, cu_seqlens,
+        chunk_indices, attn_out, final_state, gk, aqk, akk, w, u, qg,
+        kg, v_new, h, userWorkspace, tilingData);
+#endif
 
-namespace ascend_ops::ChunkKdaFwdDirect {
+}
+
+
 template <>
 void LaunchChunkKdaFwd<DIRECT_GATE_CODE>(const LaunchArguments &a)
 {
+    ChunkKdaFwdTilingData tilingData;
+    if (a.tilingBytes < sizeof(tilingData)) throw std::runtime_error("invalid Host tiling size");
+    std::memcpy(&tilingData, a.tilingData, sizeof(tilingData));
     if (a.key == 2) {
-        DIRECT_KERNEL_NAME<<<a.blocks, nullptr, a.stream>>>(
+        chunk_kda_fwd_kernel<DIRECT_GATE_TYPE><<<a.blocks, nullptr, a.stream>>>(
         a.pointers[0], a.pointers[1], a.pointers[2], a.pointers[3], a.pointers[4],
         a.pointers[5], a.pointers[6], a.pointers[7], a.pointers[8], a.pointers[9],
         a.pointers[10], a.pointers[11], a.pointers[12], a.pointers[13], a.pointers[14],
         a.pointers[15], a.pointers[16], a.pointers[17], a.pointers[18], a.pointers[19],
-        a.pointers[20], a.pointers[21], a.pointers[22], a.pointers[23], a.pointers[24]);
+        a.pointers[20], a.pointers[21], a.pointers[22], a.pointers[23], tilingData);
         return;
     }
     throw std::runtime_error("KdaFwd: unsupported production TilingKey");
 }
 }
+} // namespace ascend_ops
 #else
 #include <Python.h>
 #include <ATen/ATen.h>
@@ -182,8 +371,20 @@ void LaunchChunkKdaFwd<DIRECT_GATE_CODE>(const LaunchArguments &a)
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "torch_npu/csrc/framework/OpCommand.h"
 
-namespace ascend_ops::ChunkKdaFwdDirect {
+namespace ascend_ops {
+namespace ChunkKdaFwdDirect {
 using Tensors = std::vector<at::Tensor>;
+
+TORCH_LIBRARY_FRAGMENT(EXTENSION_MODULE_NAME, m)
+{
+    m.def("chunk_kda_fwd(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, float scale, "
+        "int chunk_size=64, *, str layout='BSND', Tensor(a)? initial_state=None, "
+        "bool output_final_state=False, Any? cu_seqlens=None, Any? chunk_indices=None, "
+        "bool safe_gate=False, float? lower_bound=-5., bool use_gate_in_kernel=False, "
+        "Tensor? A_log=None, Tensor? dt_bias=None, bool disable_recompute=False, "
+        "bool return_intermediate_states=False, bool state_v_first=False) -> "
+        "(Tensor, Tensor?, Tensor?, Tensor, Tensor, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor(a)?)");
+}
 
 void ValidateKdaForward(const OptionalTensors &inputs, const std::string &layout, int64_t chunkSize)
 {
@@ -369,6 +570,8 @@ void RunKdaKernel(const char *name, const OptionalTensors &inputList, at::Tensor
     auto workspace = at::empty({static_cast<int64_t>(plan.workspaceBytes)}, like.options().dtype(at::kByte));
     const auto &tiling = prepared->deviceTiling;
     LaunchArguments args{plan.blocks, plan.key, stream};
+    args.tilingData = plan.data.data();
+    args.tilingBytes = plan.data.size();
     size_t position = 0;
     TORCH_CHECK(inputs.size() + outputs.size() + 2 <= 32, "too many launch arguments");
     for (const auto &input : inputs) {
@@ -583,22 +786,14 @@ ForwardResult chunk_kda_fwd_npu(const at::Tensor &q, const at::Tensor &k, const 
         packed ? aqk.squeeze(0) : aqk, packed ? akk.squeeze(0) : akk, result(w, save), result(u, save),
         result(qg, save), result(kg, save), result(vn, save), result(h, save || statesRequested), initialState};
 }
-TORCH_LIBRARY_FRAGMENT(EXTENSION_MODULE_NAME, m)
-{
-    m.def("chunk_kda_fwd(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, float scale, "
-        "int chunk_size=64, *, str layout='BSND', Tensor(a)? initial_state=None, "
-        "bool output_final_state=False, Any? cu_seqlens=None, Any? chunk_indices=None, "
-        "bool safe_gate=False, float? lower_bound=-5., bool use_gate_in_kernel=False, "
-        "Tensor? A_log=None, Tensor? dt_bias=None, bool disable_recompute=False, "
-        "bool return_intermediate_states=False, bool state_v_first=False) -> "
-        "(Tensor, Tensor?, Tensor?, Tensor, Tensor, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor(a)?)");
-}
+
 TORCH_LIBRARY_IMPL(EXTENSION_MODULE_NAME, PrivateUse1, m)
 {
     m.impl("chunk_kda_fwd", chunk_kda_fwd_npu);
 }
 
-} // namespace ascend_ops::ChunkKdaFwdDirect
+}
+} // namespace ascend_ops
 
 #endif
 #endif
