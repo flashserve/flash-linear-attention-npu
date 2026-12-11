@@ -1,6 +1,85 @@
 #if defined(DIRECT_HOST_TILING) || defined(DIRECT_KERNEL_INSTANCE) || defined(DIRECT_TORCH_BINDING)
 /** Copyright (c) 2026 Tianjin University, Ltd. Licensed under the BSD 3-Clause License. */
-#include "chunk_kda_fwd.h"
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <stdexcept>
+#include <type_traits>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace ascend_ops {
+namespace ChunkKdaFwdDirect {
+// Private metadata boundary: no Torch/GE objects or std::string cross the
+// distinct C++ ABIs used by PyTorch and the CANN SDK.
+enum class TensorType { Bf16, Float, Int64, Int32 };
+struct TensorMetadata {
+    bool defined;
+    bool cpu;
+    TensorType dtype;
+    std::vector<int64_t> shape;
+    void *data;
+};
+using Metadata = std::vector<TensorMetadata>;
+using Attribute = std::pair<const char *,
+    std::variant<int64_t, bool, double, float, const char *, std::vector<int64_t>>>;
+struct TilingResult {
+    std::vector<uint8_t> data;
+    uint32_t blocks;
+    uint64_t key;
+    size_t workspaceBytes;
+};
+TilingResult CalcTilingParams(const char *name, const Metadata &inputs, const Metadata &outputs,
+                 const std::vector<Attribute> &attributes, size_t capacity);
+int64_t GetCurrentNpuArch();
+
+}
+} // namespace ascend_ops
+
+// Torch and the SDK Host context use different C++ ABIs. Kernel instances also
+// need only the launch arguments, not Torch's headers or registration code.
+#if !defined(DIRECT_HOST_TILING) && !defined(DIRECT_KERNEL_INSTANCE)
+#include <ATen/ATen.h>
+#include <torch/library.h>
+namespace ascend_ops {
+namespace ChunkKdaFwdDirect {
+using OptionalTensors = c10::List<c10::optional<at::Tensor>>;
+using LaunchFunction = void (*)(uint32_t, uint64_t, void *, uint8_t *const *, const void *, size_t, const uint8_t *);
+void RunKdaKernel(const char *name, const OptionalTensors &inputs,
+         at::TensorList outputs, const std::vector<Attribute> &attributes, LaunchFunction launch);
+void RunChunkKdaFwdKernel(const OptionalTensors &, at::TensorList, const std::string &, double, int64_t,
+    bool, double, bool, bool, int64_t);
+void ValidateKdaForward(const OptionalTensors &, const std::string &layout, int64_t chunkSize);
+}
+} // namespace ascend_ops
+
+namespace ascend_ops {
+namespace ChunkKdaFwdPrepare {
+void RunChunkKdaFwdPrepareKernel(const c10::List<c10::optional<at::Tensor>> &, at::TensorList, const std::string &, double, int64_t,
+    double, bool, bool, bool, bool, bool, double, bool, int64_t);
+}
+} // namespace ascend_ops
+
+namespace ascend_ops {
+namespace ChunkFwdH {
+void RunChunkFwdHKernel(const c10::List<c10::optional<at::Tensor>> &, at::TensorList, bool, int64_t, bool, bool, bool,
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, at::IntArrayRef, const std::string &);
+}
+} // namespace ascend_ops
+
+namespace ascend_ops {
+namespace ChunkKdaFwdFinalize {
+void RunChunkKdaFwdFinalizeKernel(const c10::List<c10::optional<at::Tensor>> &, at::TensorList, const std::string &, bool);
+}
+} // namespace ascend_ops
+#endif
+
+#if defined(DIRECT_KERNEL_INSTANCE)
+#include "ascendc/host_api/tiling/template_argument.h"
+#include "kernel_operator.h"
+#endif
+
 
 #if defined(DIRECT_HOST_TILING)
 #include "acl/acl.h"
@@ -10,9 +89,6 @@
 
 namespace optiling {
 ge::graphStatus Tiling4ChunkKdaFwd(gert::TilingContext *);
-ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *);
-ge::graphStatus Tiling4ChunkKdaFwdFinalize(gert::TilingContext *);
-ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *);
 }
 
 namespace ascend_ops {
@@ -51,12 +127,7 @@ TilingResult CalcTilingParams(const char *name,
                  const std::vector<Attribute> &attributes, size_t capacity)
 {
     // Reuse the original tilers, including their validation and workspace rules.
-    uint32_t (*function)(gert::TilingContext *) = nullptr;
-    if (std::strcmp(name, "ChunkKdaFwd") == 0) function = optiling::Tiling4ChunkKdaFwd;
-    else if (std::strcmp(name, "ChunkKdaFwdPrepare") == 0) function = optiling::Tiling4ChunkKdaFwdPrepare;
-    else if (std::strcmp(name, "ChunkKdaFwdFinalize") == 0) function = optiling::Tiling4ChunkKdaFwdFinalize;
-    else if (std::strcmp(name, "ChunkFwdH") == 0) function = optiling::Tiling4ChunkFwdH;
-    else throw std::runtime_error("unknown KDA forward dependency");
+    auto function = optiling::Tiling4ChunkKdaFwd;
     context_ascendc::ContextBuilder builder;
     std::vector<uint32_t> instances;
     size_t physical = 0;
@@ -121,7 +192,8 @@ TilingResult CalcTilingParams(const char *name,
 namespace ascend_ops {
 namespace ChunkKdaFwdDirect {
 template <int Gate>
-void LaunchChunkKdaFwd(const LaunchArguments &);
+void LaunchChunkKdaFwd(uint32_t blocks, uint64_t key, void *stream, uint8_t *const *pointers,
+    const void *tiling, size_t tilingBytes);
 }
 } // namespace ascend_ops
 
@@ -341,18 +413,19 @@ __global__ __mix__(1, 2) __schedmode__(1) __aicore__ void chunk_kda_fwd_kernel(
 
 
 template <>
-void LaunchChunkKdaFwd<DIRECT_GATE_CODE>(const LaunchArguments &a)
+void LaunchChunkKdaFwd<DIRECT_GATE_CODE>(uint32_t blocks, uint64_t key, void *stream, uint8_t *const *pointers,
+    const void *tiling, size_t tilingBytes)
 {
     ChunkKdaFwdTilingData tilingData;
-    if (a.tilingBytes < sizeof(tilingData)) throw std::runtime_error("invalid Host tiling size");
-    std::memcpy(&tilingData, a.tilingData, sizeof(tilingData));
-    if (a.key == 2) {
-        chunk_kda_fwd_kernel<DIRECT_GATE_TYPE><<<a.blocks, nullptr, a.stream>>>(
-        a.pointers[0], a.pointers[1], a.pointers[2], a.pointers[3], a.pointers[4],
-        a.pointers[5], a.pointers[6], a.pointers[7], a.pointers[8], a.pointers[9],
-        a.pointers[10], a.pointers[11], a.pointers[12], a.pointers[13], a.pointers[14],
-        a.pointers[15], a.pointers[16], a.pointers[17], a.pointers[18], a.pointers[19],
-        a.pointers[20], a.pointers[21], a.pointers[22], a.pointers[23], tilingData);
+    if (tilingBytes < sizeof(tilingData)) throw std::runtime_error("invalid Host tiling size");
+    std::memcpy(&tilingData, tiling, sizeof(tilingData));
+    if (key == 2) {
+        chunk_kda_fwd_kernel<DIRECT_GATE_TYPE><<<blocks, nullptr, stream>>>(
+        pointers[0], pointers[1], pointers[2], pointers[3], pointers[4],
+        pointers[5], pointers[6], pointers[7], pointers[8], pointers[9],
+        pointers[10], pointers[11], pointers[12], pointers[13], pointers[14],
+        pointers[15], pointers[16], pointers[17], pointers[18], pointers[19],
+        pointers[20], pointers[21], pointers[22], pointers[23], tilingData);
         return;
     }
     throw std::runtime_error("KdaFwd: unsupported production TilingKey");
@@ -363,6 +436,7 @@ void LaunchChunkKdaFwd<DIRECT_GATE_CODE>(const LaunchArguments &a)
 #include <Python.h>
 #include <ATen/ATen.h>
 #include <atomic>
+#include <array>
 #include <torch/library.h>
 #include <c10/core/DeviceGuard.h>
 #include <unordered_map>
@@ -569,35 +643,42 @@ void RunKdaKernel(const char *name, const OptionalTensors &inputList, at::Tensor
     }
     auto workspace = at::empty({static_cast<int64_t>(plan.workspaceBytes)}, like.options().dtype(at::kByte));
     const auto &tiling = prepared->deviceTiling;
-    LaunchArguments args{plan.blocks, plan.key, stream};
-    args.tilingData = plan.data.data();
-    args.tilingBytes = plan.data.size();
+    std::array<uint8_t *, 32> pointers{};
+    std::array<uint8_t, 32> inputTypes{};
     size_t position = 0;
     TORCH_CHECK(inputs.size() + outputs.size() + 2 <= 32, "too many launch arguments");
     for (const auto &input : inputs) {
-        args.pointers[position] = GetTensorPointer(input);
-        args.inputTypes[position] = !input.defined() ? LaunchType::Unknown :
-            input.scalar_type() == at::kBFloat16 ? LaunchType::Bf16 :
-            input.scalar_type() == at::kFloat ? LaunchType::Fp32 : LaunchType::Unknown;
+        pointers[position] = GetTensorPointer(input);
+        inputTypes[position] = !input.defined() ? 0 :
+            input.scalar_type() == at::kBFloat16 ? 10 :
+            input.scalar_type() == at::kFloat ? 30 : 0;
         ++position;
     }
-    for (const auto &output : outputs) args.pointers[position++] = GetTensorPointer(output);
-    args.pointers[position++] = GetTensorPointer(workspace);
-    args.pointers[position] = GetTensorPointer(tiling);
-    // Capture every owner explicitly: RunOpApi may execute on the torch_npu
-    // dispatch queue after this binding has returned to Python.
-    auto call = [args, launch, inputs, outputs, workspace, prepared]() -> int {
-        launch(args);
+    for (const auto &output : outputs) pointers[position++] = GetTensorPointer(output);
+    pointers[position++] = GetTensorPointer(workspace);
+    pointers[position] = GetTensorPointer(tiling);
+    // Own all buffers until the torch_npu dispatch queue has submitted the launch.
+    auto call = [blocks = plan.blocks, key = plan.key, stream, launch, pointers, inputTypes,
+                 inputs, outputs, workspace, prepared]() -> int {
+        launch(blocks, key, stream, pointers.data(), prepared->raw.data.data(),
+               prepared->raw.data.size(), inputTypes.data());
         return 0;
     };
     at_npu::native::OpCommand::RunOpApi(name, call);
 }
 
-void LaunchChunkKdaFwd(const LaunchArguments &a)
+void LaunchChunkKdaFwd(uint32_t blocks, uint64_t key, void *stream, uint8_t *const *pointers,
+    const void *tiling, size_t tilingBytes, const uint8_t *inputTypes)
 {
-    DispatchDtype(a.inputTypes[4], [&](auto B) {
-        LaunchChunkKdaFwd<decltype(B)::value>(a);
-    });
+    if (inputTypes[4] == 10) {
+        LaunchChunkKdaFwd<10>(blocks, key, stream, pointers, tiling, tilingBytes);
+        return;
+    }
+    if (inputTypes[4] == 30) {
+        LaunchChunkKdaFwd<30>(blocks, key, stream, pointers, tiling, tilingBytes);
+        return;
+    }
+    throw std::runtime_error("KDA forward requires BF16 or FP32 beta");
 }
 
 void RunChunkKdaFwdKernel(const OptionalTensors &inputs, at::TensorList outputs, const std::string & layout, double scale, int64_t chunk_size, bool safe_gate, double lower_bound, bool use_gate_in_kernel, bool state_v_first, int64_t stage)
