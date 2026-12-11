@@ -19,12 +19,13 @@ __aicore__ inline void ActivatePrepareGate(Resources &r, const Args &a,
     if (a.useGate == 0) return;
     constexpr uint32_t MatrixBytes = BT * 8 * sizeof(float);
     constexpr uint32_t SlotBytes = 128 * BT;
-    static_assert(3 * MatrixBytes <= SlotBytes, "gate workspace exceeds its dead logical leaf slot");
+    static_assert(4 * MatrixBytes <= SlotBytes, "gate workspace exceeds its dead logical leaf slot");
     const uint32_t scratch = Local::kLeaf + slot * SlotBytes;
     auto softplus = r.template UB<float>(scratch);
     auto positive = r.template UB<float>(scratch + MatrixBytes);
     auto negA = r.template UB<float>(scratch + 2 * MatrixBytes);
     auto bias = negA[8];
+    auto correction = r.template UB<float>(scratch + 3 * MatrixBytes);
     // 前一beta激活可刚使用同槽；关闭V读者后才让MTE2覆盖参数区。
     r.template Fence<HardEvent::V_MTE2>();
     DataCopyExtParams cp{1, heads * 4, 0, 0, 0};
@@ -44,9 +45,18 @@ __aicore__ inline void ActivatePrepareGate(Resources &r, const Args &a,
     PipeBarrier<PIPE_V>();
     Exp(softplus, softplus, rows * 8);
     PipeBarrier<PIPE_V>();
-    Adds(softplus, softplus, 1.0f, rows * 8);
+    // Recover the rounding error in y = 1 + t before evaluating log1p(t).
+    // If y rounds to 1, log(y) is zero and the correction retains the tail t.
+    Adds(positive, softplus, 1.0f, rows * 8);
     PipeBarrier<PIPE_V>();
-    Ln(softplus, softplus, rows * 8);
+    Adds(correction, positive, -1.0f, rows * 8);
+    PipeBarrier<PIPE_V>();
+    Sub(correction, correction, softplus, rows * 8);
+    PipeBarrier<PIPE_V>();
+    Div(correction, correction, positive, rows * 8);
+    Ln(softplus, positive, rows * 8);
+    PipeBarrier<PIPE_V>();
+    Sub(softplus, softplus, correction, rows * 8);
     Maxs(positive, input, 0.0f, rows * 8);
     PipeBarrier<PIPE_V>();
     Add(softplus, softplus, positive, rows * 8);

@@ -45,10 +45,12 @@ class StableAbiContractTest(unittest.TestCase):
                 ("BSND", "BNSD", "TND", "NTD"), (False, True), (False, True), (False, True), (False, True)):
             with self.subTest(layout=layout, norm=norm, training=training, final=final, intermediate=intermediate):
                 self.launch.reset_mock()
-                result = STABLE.npu_chunk_gated_delta_rule_fwd(
-                    *tensors, layout=layout, disable_recompute=training,
-                    use_qk_l2norm_in_kernel=norm, output_final_state=final,
-                    return_intermediate_states=intermediate)
+                torch = types.SimpleNamespace(is_grad_enabled=lambda: False)
+                with mock.patch.object(STABLE, "_modules", return_value=(torch, None)):
+                    result = STABLE.npu_chunk_gated_delta_rule_fwd(
+                        *tensors, layout=layout, disable_recompute=training,
+                        use_qk_l2norm_in_kernel=norm, output_final_state=final,
+                        return_intermediate_states=intermediate)
                 self.assertIs(result, outputs)
                 args = self.launch.call_args.args
                 self.assertEqual(args[:5], tuple(tensors))
@@ -145,6 +147,14 @@ class StableAbiContractTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "only supports"):
                     STABLE.npu_chunk_gated_delta_rule_bwd_finalize(*([q]*11))
         self.launch.assert_not_called()
+
+    def test_gdn_backward_accepts_legacy_allow_neg_eigval_keyword(self):
+        inputs = [object() for _ in range(7)]
+        backward = STABLE.npu_chunk_gated_delta_rule_bwd
+        backward(*inputs, 0.25)
+        original_dispatch = self.launch.call_args
+        backward(*inputs, 0.25, allow_neg_eigval=True)
+        self.assertEqual(self.launch.call_args, original_dispatch)
 
     def test_composite_backward_does_not_query_python_platform(self):
         npu = types.SimpleNamespace(get_device_name=mock.Mock(side_effect=AssertionError("unexpected platform probe")))

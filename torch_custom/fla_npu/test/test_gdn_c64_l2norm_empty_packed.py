@@ -92,3 +92,27 @@ def test_c64_packed_empty_sequences(gdn, bounds, width, state_dtype, return_stat
         torch.testing.assert_close(actual_grads[-1], expected)
         for i in set(range(seqs)) - set(live):
             torch.testing.assert_close(actual_grads[-1][i], expected[i], rtol=0, atol=0)
+
+
+def test_c64_packed_forward_reads_offsets_once(gdn, monkeypatch):
+    from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_fwd
+
+    _, device = gdn
+    qkv = torch.zeros((1, 1, 65, 128), dtype=torch.float16, device=device)
+    gate = -torch.ones((1, 65, 1), dtype=torch.float32, device=device)
+    offsets = torch.tensor([0, 65], dtype=torch.int64, device=device)
+    original_cpu = torch.Tensor.cpu
+    offset_copies = 0
+
+    def count_cpu(tensor, *args, **kwargs):
+        nonlocal offset_copies
+        if tensor.device == offsets.device and tensor.data_ptr() == offsets.data_ptr():
+            offset_copies += 1
+        return original_cpu(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "cpu", count_cpu)
+    options = dict(layout="NTD", chunk_indices=(0, 0, 0, 1))
+    actual = npu_chunk_gated_delta_rule_fwd(qkv, qkv, qkv, gate, -gate, cu_seqlens=offsets, **options)
+    expected = npu_chunk_gated_delta_rule_fwd(qkv, qkv, qkv, gate, -gate, cu_seqlens=[0, 65], **options)
+    assert offset_copies == 1
+    torch.testing.assert_close(actual[0], expected[0])

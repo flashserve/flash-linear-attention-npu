@@ -67,16 +67,16 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwd(
 | `beta` | `beta` | 必选，BSN `[B,T,Hv]`，BF16 或 FP32，传前向实际使用的 Delta 系数。核内 sigmoid 开启时传前向的有效 beta（含普通或两倍 sigmoid 的系数）。 |
 | `A` | `a` | 必选，`[B,Hv,T,64]`，BF16，传前向保存的块内系数矩阵。 |
 | `d_o` | `dO` | 必选，BSND `[B,T,Hv,V]`，BF16，前向输出的上游梯度。 |
-| `initial_state` | `initialStateOptional` | 可选，BF16，前向初始状态。ACLNN 中与 `dh0OutOptional` 成对提供。 |
-| `dht` | `dhtOptional` | 可选，BF16，末状态的上游梯度。缺省时按零末状态梯度计算。 |
+| `initial_state` | `initialStateOptional` | 可选，前向初始状态。A2/A3 的 C64 K-first BF16 路径也可接收 FP32。ACLNN 中与 `dh0OutOptional` 成对提供。 |
+| `dht` | `dhtOptional` | 可选，末状态的上游梯度。A2/A3 的 C64 K-first BF16 路径也可接收 FP32。缺省时按零末状态梯度计算。 |
 | `q_rstd`、`k_rstd` | `qRstdOptional`、`kRstdOptional` | BNS `[B,Hk,T]`，FP32。开启 Q/K L2Norm 反向时传前向保存的两项 rstd，关闭时两项传空。 |
-| `beta_raw` | `betaRawOptional` | BSN `[B,T,Hv]`，与 `beta` 同 dtype。开启 beta sigmoid 反向时传 sigmoid 前的值，关闭时传空。 |
+| `beta_raw` | `betaRawOptional` | BSN `[B,T,Hv]`。开启 beta sigmoid 反向时传原始 logits，关闭时传空。A2/A3 C64 可搭配 FP32 `beta` 缓存传入与 Q 同 dtype 的 logits，其余路径与 `beta` 同 dtype。 |
 | `g_raw` | `gRaw` | BSN `[B,T,Hv]`。raw gate 时传前向原始 logits，`g` 仍传 FP32 累计门控。 |
 | `a_log`、`dt_bias` | `aLogOptional`、`dtBiasOptional` | raw gate 的浮点 `[Hv]` 衰减参数和可选偏置。 |
 | `cu_seqlens` | `cuSeqlensOptional` | 变长累计长度，`Nseq + 1` 个 INT64 整数。 |
 | `chunk_indices` | `chunkIndicesOptional` | 按序列号和序列内 chunk 号排列的 INT64 整数对，展平后长度为总 chunk 数的两倍。 |
 
-`g` 和 `beta` 可以各自选择 BF16 或 FP32。只要其中一项为 FP32，两项和参与计算的 `beta_raw` 均按 FP32 进入后续计算。对应梯度按各自输入 dtype 写回。
+`g` 和 `beta` 可以各自选择 BF16 或 FP32。只要其中一项为 FP32，两项和参与计算的 `beta_raw` 均按 FP32 进入后续计算。对应梯度按各自原始输入 dtype 写回，开启核内 sigmoid 时 beta 的原始输入为 beta_raw。
 
 ## 属性
 
@@ -127,7 +127,7 @@ Python 按表中顺序返回固定八元组。ACLNN 前五个输出描述符必�
 | `dq` | `dqOut` | 与 `q` 同 shape 和 dtype。 |
 | `dk` | `dkOut` | 与 `k` 同 shape 和 dtype。 |
 | `dv` | `dvOut` | 与 `v` 同 shape 和 dtype。 |
-| `d_beta` | `dBetaOut` | BSN `[B,T,Hv]`，与 `beta` 同 dtype。开启 sigmoid 反向时为 `beta_raw` 的梯度。 |
+| `d_beta` | `dBetaOut` | BSN `[B,T,Hv]`。开启 sigmoid 反向时为 `beta_raw` 的梯度，dtype 跟随 `beta_raw`。关闭时 dtype 跟随 `beta`。 |
 | `d_g` | `dGOut` | BSN `[B,T,Hv]`，与 `g` 同 dtype。 |
 | `dh0` | `dh0OutOptional` | 提供 `initial_state` 时，与初始状态同 shape、布局和 dtype。缺省初始状态时，Python 返回 `None`，ACLNN 传 `nullptr`，包括仅提供 `dht` 的情况。 |
 | `d_a_log` | `dALogOutOptional` | raw gate 下返回 `[Hv]` 的 A_log 梯度，dtype 与 A_log 一致。 |

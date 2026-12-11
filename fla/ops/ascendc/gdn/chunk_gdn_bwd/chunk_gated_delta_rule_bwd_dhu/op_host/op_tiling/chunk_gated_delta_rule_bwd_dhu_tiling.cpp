@@ -142,9 +142,12 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleBwdDhu(gert::TilingContext *context)
          dvShape->GetStorageShape().GetDim(3) != 128)) {
         return ge::GRAPH_FAILED;
     }
-    if ((dhtFp32 || dh0Fp32) &&
-        (arch != NpuArch::DAV_2201 || (qType != ge::DT_FLOAT16 && qType != ge::DT_FLOAT) || vFirst)) {
-        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "FP32 dht/dh0 require DAV_2201, FP16/FP32 q and K-first state");
+    const bool bf16C64 = qType == ge::DT_BF16 && (chunkSizePtr == nullptr || *chunkSizePtr == 64);
+    const bool allowFp32State = arch == NpuArch::DAV_2201 && !vFirst && gateDataType == ge::DT_FLOAT &&
+        (qType == ge::DT_FLOAT16 || qType == ge::DT_FLOAT || bf16C64);
+    if ((dhtFp32 || dh0Fp32) && !allowFp32State) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(),
+            "FP32 dht/dh0 require DAV_2201, FP32 gate and K-first state; BF16 q requires C64");
         return ge::GRAPH_FAILED;
     }
 
