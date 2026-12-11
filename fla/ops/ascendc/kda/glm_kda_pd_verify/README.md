@@ -2,7 +2,7 @@
 
 The public npu_glm_kda_pd_verify entry fuses the post-projection convolution,
 ordinary RecoverSSM Verify and sigmoid gated RMSNorm. It accepts the 17 tensors
-in the supplied A5 API order, returns contiguous BF16 [C,64,128], updates the
+in the supplied A5 API order, returns contiguous BF16 [C,96,128], updates the
 convolution history and four request-row records, and leaves checkpoint state
 read-only. The original model Commit consumes those records unchanged.
 
@@ -12,10 +12,10 @@ and [optimization findings](docs/optimization-feedback.md).
 The API document preserves the frozen user requirement; the validation report
 records the completed implementation and measured results.
 
-The implementation targets Ascend 950, H=64, D=128, convolution width 4 and
-request windows L=0–6. Checkpoint FP32 and BF16 have separate compiled kernels.
+The implementation targets Ascend 950, H=96, D=128, convolution width 4 and
+request windows L=0–6 and batch sizes B=1–16. H64, B=0 and B>16 are rejected before launch. Checkpoint FP32 and BF16 have separate compiled kernels.
 Dynamic starts/page IDs/accepted counts remain device inputs. History uses SD
-layout; checkpoint uses [P,64,V,K]. Both allow the documented padded page/head
+layout; checkpoint uses [P,96,V,K]. Both allow the documented padded page/head
 strides. Null pages and capacity tails produce exact zeros. P, B and R are
 separate capacities; active page IDs must be unique.
 
@@ -67,11 +67,10 @@ verification scope.
 [The standalone test package](../../../../../tests/standalone/glm_kda_pd_verify/README.md)
 contains an independent CPU oracle, pinned original Triton functions, public
 interface tests, exact patched-method tests, dynamic graph replays, original
-Commit integration and raw hardware profiling scripts. Compare all four
-B1/B16 × checkpoint FP32/BF16 cases separately.
+Commit integration and raw hardware profiling scripts. Compare all 32
+B1–16 × checkpoint FP32/BF16 cases separately; B1/B12/B16 have priority.
 
 Each AIV owns one complete head. The AIC multiplies that head's short-window
 probe by its checkpoint and sends the full result to its owning AIV. This
 removes duplicate Q/K work and makes the 128-channel RMS reduction local.
-The build selector can independently retain the C02 implementation for either
-dtype; the accepted C05 build selects full-head ownership for both.
+Both compiled dtype variants use this H96 full-head implementation; no H64 legacy kernel is selectable.

@@ -31,10 +31,10 @@ def reference(qkv, g1, beta, g2, conv_taps, conv_history, a_log, dt_bias,
         state = checkpoint[page].float()
         for step, token in enumerate(range(first, last)):
             convolved = F.silu((window[step:step + 4].float() * conv_taps.float()).sum(0))
-            q_raw, k_raw, value = convolved.bfloat16().float().reshape(3, 64, 128).unbind()
+            q_raw, k_raw, value = convolved.bfloat16().float().reshape(3, 96, 128).unbind()
             query, key = _unit(q_raw) * (128 ** -0.5), _unit(k_raw)
             decay = (lower_bound * torch.sigmoid(
-                a_log.exp()[:, None] * (g1[0, token].float() + dt_bias.reshape(64, 128)))).exp()
+                a_log.exp()[:, None] * (g1[0, token].float() + dt_bias.reshape(96, 128)))).exp()
             decayed = state * decay[:, None, :]
             update = beta[0, token].float().sigmoid()[:, None] * (
                 value - (decayed * key[:, None, :]).sum(-1))

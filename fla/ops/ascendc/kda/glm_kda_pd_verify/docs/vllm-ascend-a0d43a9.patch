@@ -29,7 +29,7 @@
              and get_ascend_config().kda_verify_backend == "fla"
              and is_950()
 -            and self.projection_tp is None
-+            and self.local_num_heads == 64
++            and self.local_num_heads == 96
 +            and self.conv_size == 4
 +            and num_spec == 5
              and self.pcp_size == 1
@@ -38,7 +38,7 @@
          )
          if prefix in compilation_config.static_forward_context:
              raise ValueError(f"Duplicate layer name: {prefix}")
-@@ -578,77 +578,72 @@
+@@ -578,77 +578,74 @@
              self._merged_conv_weight.copy_(merged)
  
          if getattr(self, "_use_fla_verify", False):
@@ -107,19 +107,21 @@
 +        if starts is None or pages is None or accepted is None:
 +            return False
 +        b = starts.numel() - 1
-+        if (qkv.shape != (c, 24576) or g1.shape != (1, c, 64, 128) or beta.shape != (1, c, 64)
-+                or g2.shape != (c, 64, 128) or metadata.num_actual_tokens > c
-+                or conv.ndim != 3 or state.ndim != 4 or conv.shape[1:] != (8, 24576)
-+                or state.shape[1:] != (64, 128, 128) or state.shape[0] != conv.shape[0]
++        if not 1 <= b <= 16:
++            return False
++        if (qkv.shape != (c, 36864) or g1.shape != (1, c, 96, 128) or beta.shape != (1, c, 96)
++                or g2.shape != (c, 96, 128) or metadata.num_actual_tokens > c
++                or conv.ndim != 3 or state.ndim != 4 or conv.shape[1:] != (8, 36864)
++                or state.shape[1:] != (96, 128, 128) or state.shape[0] != conv.shape[0]
 +                or pages.ndim != 2 or pages.shape[0] < b or accepted.numel() != b
-+                or records.correction.shape[0] < b or records.correction.shape[1:] != (64, 6, 128)):
++                or records.correction.shape[0] < b or records.correction.shape[1:] != (96, 6, 128)):
 +            return False
 +        hp, hr, hc = conv.stride()
 +        sp, sh, sv, sk = state.stride()
 +        return (all(x.dtype == torch.bfloat16 for x in (qkv, g1, beta, g2, conv))
 +                and state.dtype in (torch.bfloat16, torch.float32)
-+                and hc == 1 and hr >= 24576 and hp >= 7 * hr + 24576
-+                and (sv, sk) == (128, 1) and sh >= 16384 and sp >= 63 * sh + 16384
++                and hc == 1 and hr >= 36864 and hp >= 7 * hr + 36864
++                and (sv, sk) == (128, 1) and sh >= 16384 and sp >= 95 * sh + 16384
 +                and all(x % 16 == 0 for x in (hp, hr, sp, sh)))
 +
 +    def _pd_verify(self, qkv, g1, beta, g2, metadata) -> torch.Tensor:
@@ -173,7 +175,7 @@
  
      def _dt_bias_weight_loader(self, param, loaded_weight):
          shard_size = param.shape[0]
-@@ -681,19 +676,6 @@
+@@ -681,19 +678,6 @@
      def _forward(self, hidden_states: torch.Tensor, output_buffer: torch.Tensor | None) -> torch.Tensor | None:
          attn_metadata_raw = get_forward_context().attn_metadata
          attn_metadata = attn_metadata_raw.get(self.prefix) if isinstance(attn_metadata_raw, dict) else None
@@ -193,7 +195,7 @@
          pcp_context = getattr(attn_metadata, "pcp_context", None)
          gather_pcp_tokens = pcp_context is not None and (
              self.is_pcp_decode_sharded or pcp_context.global_batch.has_prefill
-@@ -715,7 +697,6 @@
+@@ -715,7 +699,6 @@
                      return torch.empty_like(hidden_states)
                  return None
              qkv, g1, beta, g2 = projections
@@ -201,7 +203,7 @@
          else:
              num_tokens = hidden_states.size(0)
              # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
-@@ -743,20 +724,16 @@
+@@ -743,20 +726,16 @@
              # Must stay 3D: rms_norm_gated reads H from g.shape[-2].
              g2 = g_proj_states.reshape(-1, self.local_num_heads, self.head_dim)
  

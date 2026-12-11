@@ -1,150 +1,847 @@
 {
-  "version": "C05 / FINAL",
   "date": "2026-12-11",
-  "workflow_stage": "complete",
-  "wheel": "flash_linear_attention_npu_a5-26.10.0+unknown-py3-none-manylinux_2_34_aarch64.whl",
-  "wheel_sha256": "a064dda30a300cbdc6146d4c99e90de2cd481c8b887556adc176522e5f7e4525",
-  "metric": "sum of all device kernel durations in one complete invocation, median of five independent processes",
+  "scope": "ordinary PD Verify only; fixed H96, batch 1..16",
   "device": "Ascend950DT_9582",
   "cann": "9.2.0",
-  "catlass": "2.3.1.dev20261207",
-  "python": "3.12.16",
-  "torch": "2.12.0+cpu",
+  "catlass_dsl": "2.3.1.dev20261207",
+  "torch": "2.12.0",
   "torch_npu": "2.12.0",
   "triton_ascend": "3.6.0.post2",
   "model_commit": "a0d43a9d4a3281f7c92b75f16dbdddd179f581c4",
+  "hardware_results": "reused H96 experiment, explicitly authorized after SSH retry failure",
+  "measured_wheel_sha256": "89793082eb121da5236dc37be7d247ffd8450aac3999eff5e58250025a91b326",
+  "measured_archive_sha256": "340699c9bc0441d6358645030cf99753632354f4e1d3b8477bf61a68ce1d0a93",
+  "measured_source_identities_unchanged": {
+    "fla/ops/ascendc/kda/glm_kda_pd_verify/op_kernel/glm_kda_pd_verify.py": "77445d23a2d13f88dc4698de5c00e8e849728e5cff6d2cee5d2ff07e0a4aa975",
+    "tests/standalone/glm_kda_pd_verify/test/cases.py": "12ba03eeafa15e61415c3b8794eadae95edcfc02ffab2d0efa7beaf715c3ca73",
+    "tests/standalone/glm_kda_pd_verify/test/baseline.py": "1d0441e8e107664556d68ab174799d7b370701e4bf79e606eb747e3e1b2dd33e",
+    "tests/standalone/glm_kda_pd_verify/test/model_triton.py": "3a902229e98580153bb7d388732eff595e448f337de45e84ea1e584b9c733b99",
+    "tests/standalone/glm_kda_pd_verify/test/compare.py": "d8be623b62c89313f2be9cdaad712ffcbc9dc2240d43587e7565fc7a9badf9e8",
+    "tests/standalone/glm_kda_pd_verify/reference/reference.py": "906a5f45328dde3fc0e48c89f1cfa6e5a7484ae324c76e018e240bd1ac746766",
+    "tests/standalone/glm_kda_pd_verify/reference/precision-policy.json": "522fcb8538c9fd95d7b9db408c81c9e32388d70f2c42bb24ee883a8cc36b76a9"
+  },
+  "current_revision": {
+    "changes_after_h96_measurement": [
+      "Python and ACLNN reject B<1/B>16",
+      "remove unreachable H64 legacy build path",
+      "model adapter eligibility and contract tests"
+    ],
+    "cpu_contracts": {
+      "passed": 68,
+      "skipped": 1
+    },
+    "model_patch_apply": "exact match against pinned source; verified",
+    "interface_validation": "passed",
+    "new_wheel_build": "not run: A5 SSH connection timed out after retries",
+    "new_npu_tests": "not run: current ACLNN range guards and adapted model methods require follow-up hardware verification",
+    "repository_wide_npu_ci": "not run"
+  },
+  "head_dim": 128,
+  "length": 6,
+  "capacity": "6*B",
+  "minimum_speedup": 2.3745004227192372,
+  "maximum_speedup": 2.993213393943274,
+  "all_32_ge_2x": true,
   "cases": [
     {
-      "template": "T01",
-      "checkpoint": "FP32",
       "batch": 1,
-      "native_us": 15.471,
-      "triton_us": 37.105,
-      "speedup": 2.3983582186025463,
-      "native_samples_us": [
-        15.471,
-        15.74,
-        15.515,
-        15.038,
-        14.837
-      ],
-      "triton_samples_us": [
-        36.922,
-        37.15,
-        37.512,
-        35.985,
-        37.105
-      ],
-      "native_kernel_sequence": [
-        "glm_kda_pd_verify"
-      ],
-      "triton_kernel_sequence": [
-        "aclnnInplaceZero_ZerosLikeAiCore_ZerosLike",
-        "CausalConv1d",
-        "aclnnInplaceZero_ZerosLikeAiCore_ZerosLike",
-        "_kda_recoverssm_verify_kernel",
-        "layer_norm_gated_fwd_kernel"
-      ]
-    },
-    {
-      "template": "T01",
       "checkpoint": "FP32",
-      "batch": 16,
-      "native_us": 86.48400000000001,
-      "triton_us": 208.287,
-      "speedup": 2.4083876786457608,
+      "heads": 96,
+      "capacity": 6,
+      "native_us": 15.619,
+      "triton_us": 46.751,
+      "speedup": 2.993213393943274,
       "native_samples_us": [
-        86.655,
-        86.09400000000001,
-        86.708,
-        85.649,
-        86.48400000000001
+        16.096,
+        15.545,
+        15.619,
+        15.682,
+        15.278
       ],
       "triton_samples_us": [
-        207.887,
-        208.47,
-        208.582,
-        208.03699999999998,
-        208.287
+        47.221,
+        46.536,
+        46.751,
+        46.198,
+        47.223
       ],
-      "native_kernel_sequence": [
-        "aclnnInplaceCopy_SliceAiCore_Slice",
-        "glm_kda_pd_verify"
-      ],
-      "triton_kernel_sequence": [
-        "aclnnInplaceCopy_SliceAiCore_Slice",
-        "aclnnInplaceZero_ZerosLikeAiCore_ZerosLike",
-        "CausalConv1d",
-        "aclnnInplaceZero_ZerosLikeAiCore_ZerosLike",
-        "_kda_recoverssm_verify_kernel",
-        "layer_norm_gated_fwd_kernel"
-      ]
+      "version": "H96",
+      "process_layout": "single case; reused initial H96 run"
     },
     {
-      "template": "T02",
-      "checkpoint": "BF16",
       "batch": 1,
-      "native_us": 14.822,
-      "triton_us": 37.401,
-      "speedup": 2.5233436783160172,
+      "checkpoint": "BF16",
+      "heads": 96,
+      "capacity": 6,
+      "native_us": 16.324,
+      "triton_us": 46.228,
+      "speedup": 2.8319039451114922,
       "native_samples_us": [
-        14.411,
-        14.233,
-        14.822,
-        14.848,
-        15.009
+        16.051,
+        16.324,
+        16.583,
+        15.926,
+        16.492
       ],
       "triton_samples_us": [
-        37.618,
-        37.606,
-        37.401,
-        36.388,
-        37.006
+        46.278999999999996,
+        46.228,
+        46.382,
+        45.301,
+        46.119
       ],
-      "native_kernel_sequence": [
-        "glm_kda_pd_verify"
-      ],
-      "triton_kernel_sequence": [
-        "aclnnInplaceZero_ZerosLikeAiCore_ZerosLike",
-        "CausalConv1d",
-        "aclnnInplaceZero_ZerosLikeAiCore_ZerosLike",
-        "_kda_recoverssm_verify_kernel",
-        "layer_norm_gated_fwd_kernel"
-      ]
+      "version": "H96",
+      "process_layout": "single case; reused initial H96 run"
     },
     {
-      "template": "T02",
-      "checkpoint": "BF16",
-      "batch": 16,
-      "native_us": 79.04799999999999,
-      "triton_us": 204.88899999999998,
-      "speedup": 2.59195678575043,
+      "batch": 2,
+      "checkpoint": "FP32",
+      "heads": 96,
+      "capacity": 12,
+      "native_us": 23.445999999999998,
+      "triton_us": 60.546,
+      "speedup": 2.582359464300947,
       "native_samples_us": [
-        76.535,
-        79.152,
-        311.352,
-        79.04799999999999,
-        77.9
+        25.072,
+        23.304000000000002,
+        23.407,
+        25.497,
+        23.445999999999998
       ],
       "triton_samples_us": [
-        204.88899999999998,
-        206.165,
-        204.637,
-        207.35,
-        204.311
+        60.174,
+        60.303,
+        61.351,
+        60.955,
+        60.546
       ],
-      "native_kernel_sequence": [
-        "aclnnInplaceCopy_SliceAiCore_Slice",
-        "glm_kda_pd_verify"
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 2,
+      "checkpoint": "BF16",
+      "heads": 96,
+      "capacity": 12,
+      "native_us": 23.673,
+      "triton_us": 61.375,
+      "speedup": 2.5926160604908546,
+      "native_samples_us": [
+        23.656,
+        22.983,
+        23.711,
+        23.725,
+        23.673
       ],
-      "triton_kernel_sequence": [
-        "aclnnInplaceCopy_SliceAiCore_Slice",
-        "aclnnInplaceZero_ZerosLikeAiCore_ZerosLike",
-        "CausalConv1d",
-        "aclnnInplaceZero_ZerosLikeAiCore_ZerosLike",
-        "_kda_recoverssm_verify_kernel",
-        "layer_norm_gated_fwd_kernel"
-      ]
+      "triton_samples_us": [
+        61.375,
+        60.364,
+        61.579,
+        60.623999999999995,
+        61.451
+      ],
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 3,
+      "checkpoint": "FP32",
+      "heads": 96,
+      "capacity": 18,
+      "native_us": 29.785,
+      "triton_us": 79.242,
+      "speedup": 2.660466677857982,
+      "native_samples_us": [
+        30.144000000000002,
+        29.485999999999997,
+        29.603,
+        30.557,
+        29.785
+      ],
+      "triton_samples_us": [
+        79.242,
+        79.242,
+        79.006,
+        80.416,
+        79.54599999999999
+      ],
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 3,
+      "checkpoint": "BF16",
+      "heads": 96,
+      "capacity": 18,
+      "native_us": 29.936,
+      "triton_us": 79.557,
+      "speedup": 2.657569481560663,
+      "native_samples_us": [
+        29.968,
+        29.747999999999998,
+        29.936,
+        29.794999999999998,
+        30.756999999999998
+      ],
+      "triton_samples_us": [
+        79.557,
+        79.77199999999999,
+        79.455,
+        79.78099999999999,
+        79.21000000000001
+      ],
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 4,
+      "checkpoint": "FP32",
+      "heads": 96,
+      "capacity": 24,
+      "native_us": 34.059,
+      "triton_us": 93.92699999999999,
+      "speedup": 2.757773275786136,
+      "native_samples_us": [
+        33.771,
+        34.900000000000006,
+        34.059,
+        34.222,
+        33.387
+      ],
+      "triton_samples_us": [
+        94.155,
+        93.75,
+        94.063,
+        93.92699999999999,
+        93.414
+      ],
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 4,
+      "checkpoint": "BF16",
+      "heads": 96,
+      "capacity": 24,
+      "native_us": 35.568999999999996,
+      "triton_us": 94.141,
+      "speedup": 2.6467148359526558,
+      "native_samples_us": [
+        34.578,
+        35.58,
+        35.568999999999996,
+        34.58,
+        35.715999999999994
+      ],
+      "triton_samples_us": [
+        93.745,
+        95.038,
+        93.968,
+        94.341,
+        94.141
+      ],
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 5,
+      "checkpoint": "FP32",
+      "heads": 96,
+      "capacity": 30,
+      "native_us": 40.404,
+      "triton_us": 113.243,
+      "speedup": 2.8027670527670523,
+      "native_samples_us": [
+        39.543,
+        40.404,
+        41.756,
+        40.423,
+        40.302
+      ],
+      "triton_samples_us": [
+        114.005,
+        114.285,
+        112.88799999999999,
+        112.7,
+        113.243
+      ],
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 5,
+      "checkpoint": "BF16",
+      "heads": 96,
+      "capacity": 30,
+      "native_us": 41.46,
+      "triton_us": 113.696,
+      "speedup": 2.742305836951278,
+      "native_samples_us": [
+        41.46,
+        41.116,
+        41.101,
+        41.534000000000006,
+        42.516
+      ],
+      "triton_samples_us": [
+        113.696,
+        113.395,
+        114.55900000000001,
+        114.31,
+        113.577
+      ],
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 6,
+      "checkpoint": "FP32",
+      "heads": 96,
+      "capacity": 36,
+      "native_us": 47.489,
+      "triton_us": 127.956,
+      "speedup": 2.6944345006211967,
+      "native_samples_us": [
+        48.75,
+        46.623,
+        48.846,
+        45.318999999999996,
+        47.489
+      ],
+      "triton_samples_us": [
+        127.956,
+        126.709,
+        129.205,
+        126.48100000000001,
+        128.839
+      ],
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 6,
+      "checkpoint": "BF16",
+      "heads": 96,
+      "capacity": 36,
+      "native_us": 47.608,
+      "triton_us": 126.501,
+      "speedup": 2.657137455889767,
+      "native_samples_us": [
+        47.368,
+        47.649,
+        47.023999999999994,
+        47.956,
+        47.608
+      ],
+      "triton_samples_us": [
+        126.473,
+        129.423,
+        127.644,
+        126.007,
+        126.501
+      ],
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 7,
+      "checkpoint": "FP32",
+      "heads": 96,
+      "capacity": 42,
+      "native_us": 55.46,
+      "triton_us": 145.89,
+      "speedup": 2.6305445366029567,
+      "native_samples_us": [
+        54.444,
+        57.118,
+        55.46,
+        55.278000000000006,
+        55.524
+      ],
+      "triton_samples_us": [
+        145.012,
+        145.89,
+        148.831,
+        146.527,
+        145.582
+      ],
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 7,
+      "checkpoint": "BF16",
+      "heads": 96,
+      "capacity": 42,
+      "native_us": 56.228,
+      "triton_us": 144.83599999999998,
+      "speedup": 2.5758696734722912,
+      "native_samples_us": [
+        56.408,
+        55.94,
+        56.228,
+        56.486,
+        56.062000000000005
+      ],
+      "triton_samples_us": [
+        144.819,
+        144.57,
+        145.309,
+        144.876,
+        144.83599999999998
+      ],
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 8,
+      "checkpoint": "FP32",
+      "heads": 96,
+      "capacity": 48,
+      "native_us": 61.621,
+      "triton_us": 165.43099999999998,
+      "speedup": 2.684652959218448,
+      "native_samples_us": [
+        60.682,
+        64.417,
+        61.16,
+        61.842,
+        61.621
+      ],
+      "triton_samples_us": [
+        164.196,
+        165.90800000000002,
+        165.43099999999998,
+        168.25300000000001,
+        164.297
+      ],
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 8,
+      "checkpoint": "BF16",
+      "heads": 96,
+      "capacity": 48,
+      "native_us": 58.769,
+      "triton_us": 164.71,
+      "speedup": 2.802668073303953,
+      "native_samples_us": [
+        58.769,
+        59.877,
+        58.876,
+        58.007,
+        58.122
+      ],
+      "triton_samples_us": [
+        165.965,
+        164.177,
+        164.71,
+        165.769,
+        163.542
+      ],
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 9,
+      "checkpoint": "FP32",
+      "heads": 96,
+      "capacity": 54,
+      "native_us": 70.11,
+      "triton_us": 183.725,
+      "speedup": 2.620524889459421,
+      "native_samples_us": [
+        70.11,
+        68.507,
+        69.39,
+        70.532,
+        70.953
+      ],
+      "triton_samples_us": [
+        186.84,
+        183.725,
+        187.691,
+        182.94299999999998,
+        183.175
+      ],
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 9,
+      "checkpoint": "BF16",
+      "heads": 96,
+      "capacity": 54,
+      "native_us": 68.759,
+      "triton_us": 183.17000000000002,
+      "speedup": 2.6639421748425662,
+      "native_samples_us": [
+        68.759,
+        69.029,
+        68.402,
+        67.72999999999999,
+        69.166
+      ],
+      "triton_samples_us": [
+        182.673,
+        184.28799999999998,
+        185.376,
+        182.271,
+        183.17000000000002
+      ],
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 10,
+      "checkpoint": "FP32",
+      "heads": 96,
+      "capacity": 60,
+      "native_us": 79.219,
+      "triton_us": 195.91600000000003,
+      "speedup": 2.4730935760360526,
+      "native_samples_us": [
+        80.612,
+        77.942,
+        79.219,
+        79.095,
+        79.225
+      ],
+      "triton_samples_us": [
+        195.826,
+        195.91600000000003,
+        193.154,
+        197.925,
+        196.46800000000002
+      ],
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 10,
+      "checkpoint": "BF16",
+      "heads": 96,
+      "capacity": 60,
+      "native_us": 72.071,
+      "triton_us": 193.676,
+      "speedup": 2.6872944735052933,
+      "native_samples_us": [
+        71.258,
+        72.609,
+        71.297,
+        72.071,
+        72.34
+      ],
+      "triton_samples_us": [
+        193.676,
+        196.69799999999998,
+        192.842,
+        193.186,
+        194.847
+      ],
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 11,
+      "checkpoint": "FP32",
+      "heads": 96,
+      "capacity": 66,
+      "native_us": 88.08099999999999,
+      "triton_us": 216.199,
+      "speedup": 2.454547518761141,
+      "native_samples_us": [
+        86.783,
+        89.211,
+        91.709,
+        82.62,
+        88.08099999999999
+      ],
+      "triton_samples_us": [
+        217.066,
+        216.531,
+        215.86800000000002,
+        215.885,
+        216.199
+      ],
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 11,
+      "checkpoint": "BF16",
+      "heads": 96,
+      "capacity": 66,
+      "native_us": 79.71100000000001,
+      "triton_us": 215.656,
+      "speedup": 2.7054735231022065,
+      "native_samples_us": [
+        79.45,
+        80.14099999999999,
+        79.71100000000001,
+        80.907,
+        79.586
+      ],
+      "triton_samples_us": [
+        215.656,
+        215.57,
+        215.877,
+        216.527,
+        215.29
+      ],
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 12,
+      "checkpoint": "FP32",
+      "heads": 96,
+      "capacity": 72,
+      "native_us": 95.607,
+      "triton_us": 228.292,
+      "speedup": 2.3878167916575146,
+      "native_samples_us": [
+        87.333,
+        91.437,
+        95.607,
+        96.523,
+        96.625
+      ],
+      "triton_samples_us": [
+        228.142,
+        227.98899999999998,
+        230.73,
+        228.588,
+        228.292
+      ],
+      "version": "H96-B12",
+      "process_layout": "single case"
+    },
+    {
+      "batch": 12,
+      "checkpoint": "BF16",
+      "heads": 96,
+      "capacity": 72,
+      "native_us": 86.914,
+      "triton_us": 227.628,
+      "speedup": 2.6190026923165424,
+      "native_samples_us": [
+        86.935,
+        86.914,
+        86.23100000000001,
+        85.547,
+        87.13999999999999
+      ],
+      "triton_samples_us": [
+        237.246,
+        228.06900000000002,
+        227.282,
+        227.628,
+        227.326
+      ],
+      "version": "H96-B12",
+      "process_layout": "single case"
+    },
+    {
+      "batch": 13,
+      "checkpoint": "FP32",
+      "heads": 96,
+      "capacity": 78,
+      "native_us": 104.08800000000001,
+      "triton_us": 247.15699999999998,
+      "speedup": 2.3745004227192372,
+      "native_samples_us": [
+        104.66499999999999,
+        104.37899999999999,
+        103.42,
+        103.106,
+        104.08800000000001
+      ],
+      "triton_samples_us": [
+        248.39200000000002,
+        247.901,
+        247.15699999999998,
+        246.41299999999998,
+        245.058
+      ],
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 13,
+      "checkpoint": "BF16",
+      "heads": 96,
+      "capacity": 78,
+      "native_us": 96.497,
+      "triton_us": 247.078,
+      "speedup": 2.560473382592205,
+      "native_samples_us": [
+        92.781,
+        97.729,
+        98.14200000000001,
+        96.497,
+        94.554
+      ],
+      "triton_samples_us": [
+        247.078,
+        247.174,
+        246.80399999999997,
+        245.87400000000002,
+        247.583
+      ],
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 14,
+      "checkpoint": "FP32",
+      "heads": 96,
+      "capacity": 84,
+      "native_us": 108.322,
+      "triton_us": 261.25600000000003,
+      "speedup": 2.4118461623677554,
+      "native_samples_us": [
+        108.623,
+        109.315,
+        108.322,
+        108.03399999999999,
+        104.78699999999999
+      ],
+      "triton_samples_us": [
+        262.59499999999997,
+        261.25600000000003,
+        260.272,
+        261.006,
+        262.62100000000004
+      ],
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 14,
+      "checkpoint": "BF16",
+      "heads": 96,
+      "capacity": 84,
+      "native_us": 101.684,
+      "triton_us": 260.15000000000003,
+      "speedup": 2.558416270012982,
+      "native_samples_us": [
+        101.684,
+        100.51100000000001,
+        100.193,
+        102.364,
+        101.84299999999999
+      ],
+      "triton_samples_us": [
+        259.717,
+        260.312,
+        260.15000000000003,
+        260.082,
+        261.86
+      ],
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 15,
+      "checkpoint": "FP32",
+      "heads": 96,
+      "capacity": 90,
+      "native_us": 116.81899999999999,
+      "triton_us": 285.649,
+      "speedup": 2.445227231871528,
+      "native_samples_us": [
+        117.996,
+        114.836,
+        118.199,
+        114.39699999999999,
+        116.81899999999999
+      ],
+      "triton_samples_us": [
+        289.863,
+        285.356,
+        284.031,
+        285.649,
+        285.948
+      ],
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 15,
+      "checkpoint": "BF16",
+      "heads": 96,
+      "capacity": 90,
+      "native_us": 111.588,
+      "triton_us": 286.588,
+      "speedup": 2.5682689894970787,
+      "native_samples_us": [
+        108.96499999999999,
+        112.118,
+        111.54700000000001,
+        112.64,
+        111.588
+      ],
+      "triton_samples_us": [
+        288.188,
+        285.104,
+        288.746,
+        286.588,
+        285.366
+      ],
+      "version": "H96-rest",
+      "process_layout": "sequential batch sweep; own ten warmups and input restore per case"
+    },
+    {
+      "batch": 16,
+      "checkpoint": "FP32",
+      "heads": 96,
+      "capacity": 96,
+      "native_us": 125.25399999999999,
+      "triton_us": 301.994,
+      "speedup": 2.4110527408306326,
+      "native_samples_us": [
+        124.551,
+        125.992,
+        125.25399999999999,
+        125.308,
+        124.985
+      ],
+      "triton_samples_us": [
+        302.779,
+        303.635,
+        301.916,
+        301.994,
+        300.362
+      ],
+      "version": "H96",
+      "process_layout": "single case; reused initial H96 run"
+    },
+    {
+      "batch": 16,
+      "checkpoint": "BF16",
+      "heads": 96,
+      "capacity": 96,
+      "native_us": 118.374,
+      "triton_us": 300.825,
+      "speedup": 2.541309747072837,
+      "native_samples_us": [
+        117.548,
+        117.564,
+        119.288,
+        118.374,
+        119.862
+      ],
+      "triton_samples_us": [
+        299.712,
+        300.825,
+        301.723,
+        303.349,
+        300.781
+      ],
+      "version": "H96",
+      "process_layout": "single case; reused initial H96 run"
     }
   ]
 }

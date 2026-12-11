@@ -35,7 +35,7 @@ if __name__=='__main__':
              dict(lengths=(6,),capacity=192),dict(lengths=(6,)*16,capacity=192),
              dict(lengths=(0,1,2,5,6),capacity=20,pages=(9,2,15,4,12),accepted=(-1,0,1,6,99),padded=True),
              dict(lengths=(6,0,1),capacity=32,pages=(0,9,4),padded=True),
-             dict(lengths=(0,0),capacity=12),dict(lengths=(),capacity=5),dict(lengths=(),capacity=0),
+             dict(lengths=(0,0),capacity=12),dict(lengths=(0,),capacity=5),dict(lengths=(0,)*16,capacity=0),
              dict(lengths=(6,),zero_qk=True),dict(lengths=(1,2,5),gamma_dtype=torch.bfloat16,lower_bound=-0.01,padded=True)]
     records=[]
     for dtype in (torch.float32,torch.bfloat16):

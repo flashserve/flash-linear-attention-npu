@@ -1,0 +1,33 @@
+batch,checkpoint,heads,capacity,native_us,triton_us,speedup,version,process_layout
+1,FP32,96,6,15.619,46.751,2.993213393943274,H96,single case; reused initial H96 run
+1,BF16,96,6,16.324,46.228,2.8319039451114922,H96,single case; reused initial H96 run
+2,FP32,96,12,23.445999999999998,60.546,2.582359464300947,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+2,BF16,96,12,23.673,61.375,2.5926160604908546,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+3,FP32,96,18,29.785,79.242,2.660466677857982,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+3,BF16,96,18,29.936,79.557,2.657569481560663,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+4,FP32,96,24,34.059,93.92699999999999,2.757773275786136,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+4,BF16,96,24,35.568999999999996,94.141,2.6467148359526558,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+5,FP32,96,30,40.404,113.243,2.8027670527670523,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+5,BF16,96,30,41.46,113.696,2.742305836951278,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+6,FP32,96,36,47.489,127.956,2.6944345006211967,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+6,BF16,96,36,47.608,126.501,2.657137455889767,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+7,FP32,96,42,55.46,145.89,2.6305445366029567,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+7,BF16,96,42,56.228,144.83599999999998,2.5758696734722912,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+8,FP32,96,48,61.621,165.43099999999998,2.684652959218448,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+8,BF16,96,48,58.769,164.71,2.802668073303953,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+9,FP32,96,54,70.11,183.725,2.620524889459421,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+9,BF16,96,54,68.759,183.17000000000002,2.6639421748425662,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+10,FP32,96,60,79.219,195.91600000000003,2.4730935760360526,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+10,BF16,96,60,72.071,193.676,2.6872944735052933,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+11,FP32,96,66,88.08099999999999,216.199,2.454547518761141,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+11,BF16,96,66,79.71100000000001,215.656,2.7054735231022065,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+12,FP32,96,72,95.607,228.292,2.3878167916575146,H96-B12,single case
+12,BF16,96,72,86.914,227.628,2.6190026923165424,H96-B12,single case
+13,FP32,96,78,104.08800000000001,247.15699999999998,2.3745004227192372,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+13,BF16,96,78,96.497,247.078,2.560473382592205,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+14,FP32,96,84,108.322,261.25600000000003,2.4118461623677554,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+14,BF16,96,84,101.684,260.15000000000003,2.558416270012982,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+15,FP32,96,90,116.81899999999999,285.649,2.445227231871528,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+15,BF16,96,90,111.588,286.588,2.5682689894970787,H96-rest,sequential batch sweep; own ten warmups and input restore per case
+16,FP32,96,96,125.25399999999999,301.994,2.4110527408306326,H96,single case; reused initial H96 run
+16,BF16,96,96,118.374,300.825,2.541309747072837,H96,single case; reused initial H96 run

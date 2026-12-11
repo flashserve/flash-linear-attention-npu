@@ -1,77 +1,67 @@
-# Final A5 acceptance
+# H96 / Batch 1–16 验证记录
 
-The C05 operator passes the CATLASS workflow's interface, CPU reference,
-design, implementation, template validation/optimization and final G1–G4
-acceptance. Both dtype templates and the operator are complete. The original
-model Triton baseline was freshly remeasured for FINAL; every required case
-independently exceeds 2×.
+本轮按用户要求将普通 PD 入口固定为 H=96、B=1–16。17 张量顺序、两种 checkpoint dtype、
+数学语义和可变参数别名保持一致；Python 与 ACLNN 拒绝 B=0/B>16，模型适配不命中这些范围。
 
-## Performance
+## 验证状态与证据复用
 
-| checkpoint | B | Triton (μs) | CATLASS (μs) | speedup |
-|---|---:|---:|---:|---:|
-| FP32 | 1 | 37.105 | 15.471 | 2.398× |
-| FP32 | 16 | 208.287 | 86.484 | 2.408× |
-| BF16 | 1 | 37.401 | 14.822 | 2.523× |
-| BF16 | 16 | 204.889 | 79.048 | 2.592× |
+**以下 A5 精度和性能来自此前完成的 H96 实验。当前提交新增的 Batch 范围校验未重新构建或在 NPU 上运行。**
+A5 SSH 在传输时断开，后续连接持续超时；用户明确要求重试失败后使用已有结论更新 PR。
+因此保留 PR 草稿，不把旧 H64 工作流完成状态或旧 wheel 写成当前提交的构建验收。
 
-Each cell is the median of five independent processes. Each process runs ten
-warmups, restores all mutable inputs, and profiles one complete invocation
-using msprof task-based hardware timestamps. Input seed is 5311. Capacity is
-C=6 for B1 and C=96 for B16, with request length 6. The original model path
-includes metadata preparation, zero initialization, causal convolution,
-Triton Verify and sigmoid gated RMSNorm. The fused path includes its metadata
-copy and fused kernel. Device kernel durations are summed; input restoration,
-projection, communication and Python submission gaps are excluded. These are
-warm-cache operator results, not model throughput or end-to-end latency.
+当前计算 kernel、输入生成器、CPU 标杆、精度策略及原模型 Triton 包装/函数与已测 H96 版本的
+规范化 LF SHA256 一致；指纹见 [validation-data.json](validation-data.json)。在已测合法 B1–16 上，
+本轮额外变化是入口范围校验和移除旧 H64 fallback；没有改变计算路径。性能数据据此明确复用。
 
-All five samples and kernel sequences are in [validation-data.json](validation-data.json).
-The local/remote delivery evidence bundle retains original msprof CSVs,
-full measurements, logs and immutable workflow fingerprints. Frozen initial
-absolute targets were also checked; they do not replace the new paired 2× gate.
-
-BF16/B16 native sample 3 was 311.352 μs; it is retained in the raw results.
-Its metadata Slice took 222.599 μs and the fused kernel took 88.753 μs.
-The other four samples were 76.535–79.152 μs. Acceptance uses the predefined
-five-process median, so the reported speedup does not establish tail latency.
-
-## Correctness and integration
-
-| Check | Result |
+| 检查 | 当前状态 |
 |---|---|
-| Independent CPU oracle | 24 checks passed |
-| Pinned original model calibration | 22 cases passed |
-| Installed public operator vs CPU | 22 cases passed |
-| Exact patched model methods | 4 cases passed: FP32/BF16 × C6/C192, B2, lengths 1/5 |
-| Dynamic graph | 6 replays passed with changed starts/pages/accepted |
-| Original model Commit consumer | 2 dtype groups passed, six accepted/null-page cases each |
-| Invalid static contracts | 23 rejection checks passed |
-| Direct ACLNN workspace query and launch | 8 cases passed |
-| Additional boundaries and determinism | 16 groups passed, including L3/4, B33, R=B, P1, offsets and repeated bitwise equality |
-| Repository build/runtime contract tests | 84 passed, 2 platform-dependent skips (Windows Python 3.14) |
-| New ACLNN header/adapter parity | 1 call site, no mismatches |
-| Model patch application | git apply --check and exact applied-source comparison passed |
+| H96 B1–16 × FP32/BF16 与独立 CPU 标杆 | 既有 A5 实测通过，全部 Batch 覆盖 native 与原模型 Triton |
+| H96 变长/空页、padded stride、storage offset、graph、原 Commit、确定性 | 既有 A5 实测通过；旧实验中的 B0/B33 不构成本轮支持范围 |
+| 当前 Python 范围校验 | CPU 执行真实包装函数：32 组合法分发，B0/B17/B33、H64/H128及错误 checkpoint 拒绝，合法 B 下 C0 通过 |
+| 当前本地 CPU 契约套件 | 68 passed，1 Windows 平台相关 skip（Stable gates 54+1 skip，builder 9，新增 PD wrapper 5） |
+| 固定模型原件与适配补丁 | 9 个原件 Git blob 核验、33 个测试来源指纹核验、git apply --check 与实际应用逐字比对通过 |
+| 当前接口文档与 diff | CATLASS interface validator 与 git diff --check 通过 |
+| 当前 wheel / ACLNN 新范围拒绝 / 新模型方法测试 | 待 A5 连接恢复后执行，脚本已提供 |
+| 仓库 A2+A5 CI、完整模型/HCCL | 未运行 |
 
-The frozen CPU/model-calibrated precision policy is unchanged. Tests compare
-all five mutated buffers and the read-only checkpoint, untouched bytes and
-guards; null requests and capacity tails are exact zeros. The unified wheel
-was used for both templates. No model weights, full model launch, HCCL,
-A2/A3 hardware run or repository-wide NPU CI is claimed.
+## 32 组已测 H96 性能
 
-## Build identity and reproduction
+Ascend950DT_9582，CANN9.2.0，torch/torch_npu2.12.0，CATLASS DSL daily2.3.1.dev20261207，
+triton-ascend3.6.0.post2；D=128、L=6、C=6B、seed=5311。
+每点五个独立进程采样，每点预热10次、恢复输入后测一次；统计完整调用中全部设备kernel耗时之和的中位数。
+包含元数据连续化及原模型清零/卷积/Verify/sigmoid RMSNorm，不含输入恢复、投影、通信或Python提交间隙。
+B1/B12/B16采用单Batch进程；其余Batch在五个独立进程中顺序扫描，每个Batch独立预热、恢复和释放张量。
+保留全部样本，不剔除异常值。JSON内包含全部五次样本；[CSV](performance-B1-16.csv)提供汇总。
 
-- Wheel: flash_linear_attention_npu_a5-26.10.0+unknown-py3-none-manylinux_2_34_aarch64.whl
-- SHA256: a064dda30a300cbdc6146d4c99e90de2cd481c8b887556adc176522e5f7e4525
+| Batch | FP32 Triton μs | FP32 CATLASS μs | FP32 加速 | BF16 Triton μs | BF16 CATLASS μs | BF16 加速 |
+|---:|---:|---:|---:|---:|---:|---:|
+| **1** | 46.751 | 15.619 | 2.993× | 46.228 | 16.324 | 2.832× |
+| 2 | 60.546 | 23.446 | 2.582× | 61.375 | 23.673 | 2.593× |
+| 3 | 79.242 | 29.785 | 2.660× | 79.557 | 29.936 | 2.658× |
+| 4 | 93.927 | 34.059 | 2.758× | 94.141 | 35.569 | 2.647× |
+| 5 | 113.243 | 40.404 | 2.803× | 113.696 | 41.460 | 2.742× |
+| 6 | 127.956 | 47.489 | 2.694× | 126.501 | 47.608 | 2.657× |
+| 7 | 145.890 | 55.460 | 2.631× | 144.836 | 56.228 | 2.576× |
+| 8 | 165.431 | 61.621 | 2.685× | 164.710 | 58.769 | 2.803× |
+| 9 | 183.725 | 70.110 | 2.621× | 183.170 | 68.759 | 2.664× |
+| 10 | 195.916 | 79.219 | 2.473× | 193.676 | 72.071 | 2.687× |
+| 11 | 216.199 | 88.081 | 2.455× | 215.656 | 79.711 | 2.705× |
+| **12** | 228.292 | 95.607 | 2.388× | 227.628 | 86.914 | 2.619× |
+| 13 | 247.157 | 104.088 | 2.375× | 247.078 | 96.497 | 2.560× |
+| 14 | 261.256 | 108.322 | 2.412× | 260.150 | 101.684 | 2.558× |
+| 15 | 285.649 | 116.819 | 2.445× | 286.588 | 111.588 | 2.568× |
+| **16** | 301.994 | 125.254 | 2.411× | 300.825 | 118.374 | 2.541× |
 
-Ascend950DT_9582, CANN 9.2.0, GCC 11.4, Python 3.12.16, torch 2.12.0+cpu,
-torch_npu 2.12.0, triton-ascend 3.6.0.post2, official CATLASS DSL daily
-2.3.1.dev20261207 (compiler source f3b4adabc134a2f41021dda69deb7c04935a41d1).
-Strict FP32 Cube mode keeps HF32 disabled; BF16 state uses high/low probes.
-Nonempty ACLNN workspace is 1114624 B (1114112 B user + 512 B system); empty
-input requires zero workspace. State pools are not materialized as dense copies.
+32组均超过2×，范围2.375–2.993×。原Triton在B×H≥96时选BLOCK_V=128，H96/B1基线为实测，未按H64比例外推。
 
-See the [operator README](../README.md) for the build/install command,
-[model mapping](model-interface.md) for the 17 tensor contract and patch,
-and [standalone checks](../../../../../../tests/standalone/glm_kda_pd_verify/README.md)
-for all reproducible commands. The base causal convolution implementation must
-remain installed when running the original baseline and Commit checks.
+测量wheel SHA256：89793082eb121da5236dc37be7d247ffd8450aac3999eff5e58250025a91b326。
+原始证据包 SHA256：340699c9bc0441d6358645030cf99753632354f4e1d3b8477bf61a68ce1d0a93。
+它们标识此前H96实验，不能视为当前新增范围校验后的wheel。
+
+## 复现与补验
+
+入口：[standalone README](../../../../../../tests/standalone/glm_kda_pd_verify/README.md)。
+当前 check_contract.py 和 check_workspace.py 包含 Python/ACLNN 的 B0/B17/H64 拒绝检查；
+check_model_call.py 包含两种checkpoint的 B2/C6、B2/C192、B1/B12/B16，共10项实际适配方法检查。
+check_batches.py 覆盖 B1–16 全量精度；collect-grid.py 可重新采集两侧性能，或用 --implementations native 单独补采当前算子。
+新增 CPU 范围测试可离线运行：python -m unittest discover -s tests/stable_abi -p test_glm_pd_contract_cpu.py。

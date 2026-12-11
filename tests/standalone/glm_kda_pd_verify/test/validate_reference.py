@@ -57,7 +57,7 @@ def analytic_one_hot(dtype):
         data[name].zero_()
     data['norm_weight'].fill_(1)
     data['conv_taps'][3].fill_(1)
-    packed = data['qkv'].reshape(10, 3, 64, 128)
+    packed = data['qkv'].reshape(10, 3, 96, 128)
     packed[:6, 0, :, 0] = 1
     packed[:6, 1, :, 0] = 1
     packed[:6, 2] = 1
@@ -70,9 +70,9 @@ def analytic_one_hot(dtype):
         readout = float(torch.tensor(h / math.sqrt(128), dtype=torch.bfloat16))
         expected = torch.tensor(0.5 * readout / math.sqrt(readout * readout + 1e-6), dtype=torch.bfloat16)
         assert torch.equal(output[step], torch.full_like(output[step], expected))
-        torch.testing.assert_close(data['correction'][0, :, step], torch.full((64, 128), update), atol=1e-7, rtol=1e-6)
-        assert torch.equal(data['decay_cache'][0, :, step], torch.full((64, 128), decay, dtype=torch.bfloat16))
-        expected_key = torch.zeros((64, 128), dtype=torch.bfloat16)
+        torch.testing.assert_close(data['correction'][0, :, step], torch.full((96, 128), update), atol=1e-7, rtol=1e-6)
+        assert torch.equal(data['decay_cache'][0, :, step], torch.full((96, 128), decay, dtype=torch.bfloat16))
+        expected_key = torch.zeros((96, 128), dtype=torch.bfloat16)
         expected_key[:, 0] = 1
         assert torch.equal(data['normalized_key_cache'][0, :, step], expected_key)
     return dict(kind='analytic_one_hot', dtype=str(dtype), passed=True)
@@ -88,8 +88,8 @@ def main():
             dict(lengths=(0, 1, 2, 5, 6), capacity=20, pages=[0, 7, 3, 9, 2], padded=True,
                  accepted=[-8, 0, 1, 6, 99]),
             dict(lengths=(6, 0, 1), capacity=32, pages=[0, 3, 2], padded=True),
-            dict(lengths=(0, 0), capacity=12), dict(lengths=(), capacity=5),
-            dict(lengths=(), capacity=0), dict(lengths=(6,), zero_qk=True),
+            dict(lengths=(0, 0), capacity=12), dict(lengths=(0,), capacity=5),
+            dict(lengths=(0,)*16, capacity=0), dict(lengths=(6,), zero_qk=True),
             dict(lengths=(1, 2, 5), padded=True, gamma_dtype=torch.bfloat16, lower_bound=-0.01)]
         for index, options in enumerate(configurations):
             case = make_case(state_dtype=dtype, seed=5311 + index, **options)

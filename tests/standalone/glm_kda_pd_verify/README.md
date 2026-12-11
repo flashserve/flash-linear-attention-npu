@@ -1,7 +1,7 @@
 # A5 ordinary RecoverSSM Verify verification
 
 Run these checks on Ascend 950 with the installed npu_glm_kda_pd_verify
-operator. This directory contains the frozen independent CPU reference, exact
+operator, fixed H=96 and B=1–16. This directory contains the frozen independent CPU reference, exact
 model Triton definitions, deterministic fixtures and public-entry checks.
 source-manifest.json records SHA256 after normalizing CRLF to LF, matching a
 Linux checkout without making file verification modify the source files.
@@ -24,6 +24,7 @@ After activating the environment, from this directory:
 ```bash
 mkdir -p logs perf test/evidence
 python scripts/verify-provenance.py
+python scripts/verify-contract-source.py
 python test/validate_reference.py
 python test/calibrate_model.py
 python test/check_native.py
@@ -31,24 +32,27 @@ python test/check_model_call.py
 python test/check_contract.py
 python test/check_workspace.py
 python test/check_final_edges.py
-python scripts/collect-performance.py --version reproduce --triton-version triton-reproduce
+python test/check_batches.py --batches 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 --output test/evidence/precision-B1-16.json
+python scripts/collect-grid.py --batches 1 12 16 2 3 4 5 6 7 8 9 10 11 13 14 15 --version reproduce
 ```
 
 Set ASCEND_RT_VISIBLE_DEVICES before starting Python to select the physical
 device; tests use process device npu:0. Run correctness and profiling
 sequentially on an otherwise idle card. The collector runs five separate
-processes per dtype/batch/implementation; each warms up ten times, restores
+processes per dtype/implementation, scanning all requested batches in each process. Each batch warms up ten times, restores
 mutable input buffers, and measures one complete invocation. It retains
 msprof CSVs and the full kernel sequence. Reported device time is the sum of
 the scoped kernel durations; Python submission gaps, input restoration,
-projection and communication are excluded. Compare each of B1/B16 ×
+projection and communication are excluded. Compare each of B1–16 ×
 checkpoint FP32/BF16 independently, with speedup at least 2.0.
 
 Coverage includes all 17 positional tensors, two keyword-only attributes,
 read-only checkpoint, five mutated buffers, byte-exact untouched regions,
 capacity padding, strided page IDs, padded physical pages, nonzero storage
-offsets, zero/null requests, all window lengths 0–6, B33 pipeline wraparound,
-BF16/FP32 gamma, invalid static inputs, dynamic graph metadata and the original
+offsets, zero-length/null requests, all window lengths 0–6, B16 pipeline wraparound,
+BF16/FP32 gamma, H64/B0/B17 rejection in Python and ACLNN, invalid static inputs, dynamic graph metadata and the original
 model Commit consumer. The model-call test executes the exact patched methods
 with synthetic projections and checks aliases/call order. It does not start a
 full model or exercise distributed communication.
+
+The current report explicitly reuses the previously completed H96 grid. Its kernel, fixtures, oracle and baseline match this revision. The new batch guards passed local CPU wrapper tests; the current wheel, ACLNN rejection tests and adapted model-method NPU tests are pending because A5 SSH was unavailable. The user authorized updating the PR with existing results. See the operator validation report for exact evidence identities.

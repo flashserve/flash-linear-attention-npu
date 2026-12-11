@@ -21,7 +21,6 @@ set(glm_bundle "${CMAKE_CURRENT_BINARY_DIR}/glm_pd_kernels.inc")
 add_custom_command(OUTPUT "${glm_bundle}"
     COMMAND "${Python3_EXECUTABLE}" "${glm_kernel_dir}/build_bundle.py" "${glm_bundle}"
     DEPENDS "${glm_kernel_dir}/build_bundle.py" "${glm_kernel_dir}/glm_kda_pd_verify.py"
-            "${glm_kernel_dir}/glm_kda_pd_verify_legacy.py"
     VERBATIM)
 add_op_to_compiled_list()
 add_modules_sources(OPTYPE glm_kda_pd_verify ACLNNTYPE aclnn_exclude)

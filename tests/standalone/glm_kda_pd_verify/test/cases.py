@@ -52,19 +52,19 @@ def make_case(lengths=(6,), *, state_dtype=torch.bfloat16, capacity=None,
         view.copy_((torch.randn(shape, generator=generator) * scale).to(dtype))
         values[name], backing[name] = view, raw
 
-    random('qkv', (capacity, 24576))
-    random('g1', (1, capacity, 64, 128), scale=0.5)
-    random('beta', (1, capacity, 64), scale=0.5)
-    random('g2', (capacity, 64, 128), scale=0.5)
-    random('conv_taps', (4, 24576), scale=0.2)
-    row_stride = 24576 + (16 if padded else 0)
+    random('qkv', (capacity, 36864))
+    random('g1', (1, capacity, 96, 128), scale=0.5)
+    random('beta', (1, capacity, 96), scale=0.5)
+    random('g2', (capacity, 96, 128), scale=0.5)
+    random('conv_taps', (4, 36864), scale=0.2)
+    row_stride = 36864 + (16 if padded else 0)
     page_stride = 8 * row_stride + (32 if padded else 0)
-    strided('conv_history', (slots, 8, 24576), (page_stride, row_stride, 1), torch.bfloat16, 0.25)
+    strided('conv_history', (slots, 8, 36864), (page_stride, row_stride, 1), torch.bfloat16, 0.25)
     head_stride = 16384 + (16 if padded else 0)
-    state_stride = 64 * head_stride + (32 if padded else 0)
-    strided('checkpoint', (slots, 64, 128, 128), (state_stride, head_stride, 128, 1), state_dtype, 0.05)
-    random('a_log', (64,), torch.float32, 0.25)
-    random('dt_bias', (8192,), torch.float32, 0.25)
+    state_stride = 96 * head_stride + (32 if padded else 0)
+    strided('checkpoint', (slots, 96, 128, 128), (state_stride, head_stride, 128, 1), state_dtype, 0.05)
+    random('a_log', (96,), torch.float32, 0.25)
+    random('dt_bias', (12288,), torch.float32, 0.25)
     random('norm_weight', (128,), gamma_dtype, 0.1)
     values['norm_weight'].add_(1)
     prefix = [0]
@@ -83,9 +83,9 @@ def make_case(lengths=(6,), *, state_dtype=torch.bfloat16, capacity=None,
                                 ('key_gate', torch.bfloat16, 256),
                                 ('decay_cache', torch.bfloat16, 128),
                                 ('normalized_key_cache', torch.bfloat16, 128)):
-        values[name] = torch.full((rows, 64, 6, width), 7.0, dtype=dtype)
+        values[name] = torch.full((rows, 96, 6, width), 7.0, dtype=dtype)
         backing[name] = values[name].reshape(-1)
     if zero_qk:
-        values['qkv'][:, :16384].zero_()
-        values['conv_history'][:, :, :16384].zero_()
+        values['qkv'][:, :24576].zero_()
+        values['conv_history'][:, :, :24576].zero_()
     return Case(values, backing, dict(lower_bound=lower_bound, norm_eps=1e-6))

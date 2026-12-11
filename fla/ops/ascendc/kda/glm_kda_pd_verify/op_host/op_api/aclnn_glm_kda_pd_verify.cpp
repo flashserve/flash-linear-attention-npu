@@ -71,7 +71,7 @@ bool Valid(const op::OpArgContext *ctx, Plan &p)
     p.capacity = Dim(in[Qkv], 0);
     p.batch = Dim(in[Pages], 0);
     const auto r = Dim(in[Correction], 0);
-    if (p.capacity < 0 || p.capacity > INT32_MAX / 128 || p.batch < 0 || p.batch > INT32_MAX / 32 || r < p.batch) return false;
+    if (p.capacity < 0 || p.capacity > INT32_MAX / 192 || p.batch < 1 || p.batch > 16 || r < p.batch) return false;
     const auto attrs = ctx->GetOpArg(op::OP_ATTR_ARG);
     p.slots = attrs->args[0].value.data.ivalue;
     p.hp = attrs->args[1].value.data.ivalue;
@@ -81,18 +81,18 @@ bool Valid(const op::OpArgContext *ctx, Plan &p)
     const auto lower = attrs->args[5].value.data.fvalue, eps = attrs->args[6].value.data.fvalue;
     if (!std::isfinite(lower) || lower < -5 || lower >= 0 || !std::isfinite(eps) || eps <= 0) return false;
     int64_t historySpan{}, stateSpan{};
-    if (!Span(p.slots, p.hp, 7, p.hr, 24576, historySpan) || !Span(p.slots, p.sp, 63, p.sh, 16384, stateSpan)) return false;
+    if (!Span(p.slots, p.hp, 7, p.hr, 36864, historySpan) || !Span(p.slots, p.sp, 95, p.sh, 16384, stateSpan)) return false;
     const auto bf = DataType::DT_BF16, fp = DataType::DT_FLOAT, ix = DataType::DT_INT32;
     p.fp32 = in[State]->GetDataType() == fp;
-    return Shape(in[Qkv], bf, {p.capacity,24576}) && Shape(in[G], bf, {p.capacity,64,128}) &&
-        Shape(in[Beta], bf, {p.capacity,64}) && Shape(in[Gate], bf, {p.capacity,64,128}) &&
-        Shape(in[Taps], bf, {4,24576}) && Shape(in[History], bf, {historySpan}) &&
-        Shape(in[ALog], fp, {64}) && Shape(in[Bias], fp, {8192}) && Shape(in[Gamma], fp, {128}) &&
+    return Shape(in[Qkv], bf, {p.capacity,36864}) && Shape(in[G], bf, {p.capacity,96,128}) &&
+        Shape(in[Beta], bf, {p.capacity,96}) && Shape(in[Gate], bf, {p.capacity,96,128}) &&
+        Shape(in[Taps], bf, {4,36864}) && Shape(in[History], bf, {historySpan}) &&
+        Shape(in[ALog], fp, {96}) && Shape(in[Bias], fp, {12288}) && Shape(in[Gamma], fp, {128}) &&
         Shape(in[State], p.fp32 ? fp : bf, {stateSpan}) && Shape(in[Starts], ix, {p.batch+1}) &&
         Shape(in[Pages], ix, {p.batch}) && Shape(in[Accepted], ix, {p.batch}) &&
-        Shape(in[Correction], fp, {r,64,6,128}) && Shape(in[KeyGate], bf, {r,64,6,256}) &&
-        Shape(in[Decay], bf, {r,64,6,128}) && Shape(in[Key], bf, {r,64,6,128}) &&
-        Shape(Tensor(ctx,op::OP_OUTPUT_ARG,0),bf,{p.capacity,64,128});
+        Shape(in[Correction], fp, {r,96,6,128}) && Shape(in[KeyGate], bf, {r,96,6,256}) &&
+        Shape(in[Decay], bf, {r,96,6,128}) && Shape(in[Key], bf, {r,96,6,128}) &&
+        Shape(Tensor(ctx,op::OP_OUTPUT_ARG,0),bf,{p.capacity,96,128});
 }
 aclnnStatus Prepare(const op::OpArgContext *ctx, op::DirectInvokeWorkspaceRequest *request, void **state) noexcept
 {
@@ -111,10 +111,10 @@ aclnnStatus Prepare(const op::OpArgContext *ctx, op::DirectInvokeWorkspaceReques
     caps.GetCoreMemSize(platform_ascendc::CoreMemType::L0_C,l0c);
     if (ub < (p->fp32 ? 124u : 140u)*1024 || l1 < (p->fp32 ? 416u : 224u)*1024 ||
         l0a < 8192 || l0b < (p->fp32 ? 65536u : 32768u) || l0c < (p->fp32 ? 32768u : 65536u)) return ACLNN_ERR_PARAM_INVALID;
-    if (p->capacity && p->batch) {
+    if (p->capacity) {
         const uint32_t available = std::min({32u,platform.GetCubeCoreNum(),platform.GetVectorCoreNum()/2});
         if (!available) return ACLNN_ERR_PARAM_INVALID;
-        const auto work = p->batch*32;
+        const auto work = p->batch*48;
         const auto rounds = (work+available-1)/available;
         p->blocks = (work+rounds-1)/rounds;
         p->bytes = uint64_t(p->blocks)*2*17408;
@@ -127,7 +127,6 @@ aclnnStatus Launch(void *prepared, const op::OpArgContext *ctx, aclrtStream stre
     const auto &p = *static_cast<Plan *>(prepared);
     T output = Tensor(ctx,op::OP_OUTPUT_ARG,0);
     if (!p.capacity) return ACLNN_SUCCESS;
-    if (!p.batch) return aclrtMemsetAsync(output->GetData(),p.capacity*8192*2,0,p.capacity*8192*2,stream);
     const auto ws = ctx->GetOpArg(op::OP_WORKSPACE_ARG);
     if (!ws || ws->count != 1 || ws->args[0].type != op::OpArgType::OPARG_ACLTENSOR_LIST) return ACLNN_ERR_INNER_NULLPTR;
     const auto *buffers = static_cast<const aclTensorList *>(ws->args[0].value.data.pointer);
@@ -142,7 +141,7 @@ aclnnStatus Launch(void *prepared, const op::OpArgContext *ctx, aclrtStream stre
     return Dispatch(p.fp32 ? VerifyFloat : VerifyBfloat,
         {input(Qkv),input(G),input(Beta),input(Gate),input(Taps),input(History),input(ALog),input(Bias),input(Gamma),
          input(State),input(Starts),input(Pages),input(Accepted),input(Correction),input(KeyGate),input(Decay),input(Key),
-         Arg::vector(output->GetData(),p.capacity*8192),Arg::vector((*buffers)[0]->GetData(),p.bytes),
+         Arg::vector(output->GetData(),p.capacity*12288),Arg::vector((*buffers)[0]->GetData(),p.bytes),
          Arg::scalar(p.batch),Arg::scalar(p.capacity),Arg::scalar(p.hp),Arg::scalar(p.hr),Arg::scalar(p.sp),
          Arg::scalar(p.sh),Arg::scalar(1),Arg::real(attrs->args[5].value.data.fvalue),Arg::real(attrs->args[6].value.data.fvalue)},
         p.blocks,stream);

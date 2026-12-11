@@ -8,12 +8,10 @@ from tempfile import TemporaryDirectory
 import catlass.tla as tla
 from catlass.tla.runtime import make_fake_tensor
 from glm_kda_pd_verify import glm_kda_pd_verify
-from glm_kda_pd_verify_legacy import glm_kda_pd_verify as legacy_verify
 
-# Each template can retain or revert the implementation candidate independently.
+# Both checkpoint formats use the validated H96 full-head implementation.
 CACHE_REUSE = {True: True, False: True}
 COALESCE_HISTORY = {True: True, False: True}
-HEAD_OWNED = {True: True, False: True}
 
 FIELDS=('allocated','aligned','offset','size0','size1','size2','size3',
         'stride0','stride1','stride2','stride3','originShape0','originShape1')
@@ -60,14 +58,14 @@ def digest(path):
 def build(path):
     path=Path(path)
     source=Path(__file__).with_name('glm_kda_pd_verify.py')
-    provenance=dict(source_sha256=digest(source),builder_sha256=digest(__file__),target='3510',legacy_sha256=digest(Path(__file__).with_name('glm_kda_pd_verify_legacy.py')))
+    provenance=dict(source_sha256=digest(source),builder_sha256=digest(__file__),target='3510')
     with TemporaryDirectory(dir=path.parent) as staging:
         temporary=Path(staging)/path.name
         with temporary.open('w',encoding='ascii',newline='\n') as out:
             out.write('// Generated CATLASS ordinary Verify resources.\n#pragma once\n')
             out.write('// '+json.dumps(provenance,sort_keys=True)+'\n')
             for fp32,name in ((True,'VerifyFloat'),(False,'VerifyBfloat')):
-                artifact=tla.compile(glm_kda_pd_verify if HEAD_OWNED[fp32] else legacy_verify,*arguments(fp32),fp32,2,CACHE_REUSE[fp32],COALESCE_HISTORY[fp32],options='--npu-arch 3510')
+                artifact=tla.compile(glm_kda_pd_verify,*arguments(fp32),fp32,2,CACHE_REUSE[fp32],COALESCE_HISTORY[fp32],options='--npu-arch 3510')
                 binary=Path(artifact.kernel_binary_path)
                 manifest=json.loads(binary.with_name('manifest.json').read_text())
                 abi=validate(manifest)

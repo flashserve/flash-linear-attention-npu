@@ -40,7 +40,7 @@ def commit_context(case):
     d=case.tensors
     layer=SimpleNamespace(kv_cache=(d['conv_history'],d['checkpoint']),
         recoverssm_records=SimpleNamespace(correction=d['correction'],key_gate=d['key_gate'],decay_cache=d['decay_cache'],normalized_key_cache=d['normalized_key_cache']),
-        A_log=d['a_log'],dt_bias=d['dt_bias'],local_num_heads=64,head_dim=128,gate_lower_bound=-5.)
+        A_log=d['a_log'],dt_bias=d['dt_bias'],local_num_heads=96,head_dim=128,gate_lower_bound=-5.)
     return KDARecoverSSMCommitContext.create([layer],spec_query_len=6,max_num_reqs=d['state_indices'].numel())
 
 def commit_checks(operator,dtype):
@@ -76,7 +76,7 @@ def errors(operator):
     result=[]
     changes=[('qkv',lambda t:t.float()),('g1',lambda t:t.squeeze(0)),('beta',lambda t:t.squeeze(0)),
              ('g2',lambda t:t[...,::2]),('conv_taps',lambda t:t[:3]),('conv_history',lambda t:t.transpose(-1,-2)),
-             ('a_log',lambda t:t.bfloat16()),('dt_bias',lambda t:t.reshape(64,128)),('norm_weight',lambda t:t.half()),
+             ('a_log',lambda t:t.bfloat16()),('dt_bias',lambda t:t.reshape(96,128)),('norm_weight',lambda t:t.half()),
              ('checkpoint',lambda t:t.transpose(-1,-2)),('query_start_loc',lambda t:t.long()),('state_indices',lambda t:t.long()),
              ('conv_num_accepted',lambda t:t.long()),('correction',lambda t:t.bfloat16()),('key_gate',lambda t:t[...,:128]),
              ('decay_cache',lambda t:t.float()),('normalized_key_cache',lambda t:t.float())]
@@ -91,7 +91,21 @@ def errors(operator):
         try: operator(*source.arguments(),**attrs)
         except (ValueError,RuntimeError): result.append(f'{keyword}={value}')
         else: raise AssertionError(f'accepted illegal {keyword}')
-    cpu=make_case((),capacity=0)
+    for batch in (0,17):
+        invalid=make_case((1,)*batch).clone('npu:0')
+        try: operator(*invalid.arguments(),**invalid.attributes)
+        except ValueError as error:
+            assert 'batch in [1, 16]' in str(error),str(error)
+            result.append(f'batch={batch} rejected')
+        else: raise AssertionError(f'accepted batch={batch}')
+    args=source.arguments()
+    args[0]=args[0][:,:24576].contiguous()
+    try: operator(*args,**source.attributes)
+    except ValueError as error:
+        assert '[C,36864]' in str(error),str(error)
+        result.append('H64 rejected')
+    else: raise AssertionError('accepted H64 projection')
+    cpu=make_case((0,),capacity=0)
     try: operator(*cpu.arguments(),**cpu.attributes)
     except ValueError: result.append('CPU empty rejected')
     else: raise AssertionError('CPU empty bypassed validation')

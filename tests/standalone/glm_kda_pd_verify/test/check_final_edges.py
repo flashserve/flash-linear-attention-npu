@@ -30,7 +30,7 @@ if __name__=='__main__':
         for name,config in [
             ('L3_L4',dict(lengths=(3,4),padded=True,capacity=11,accepted=(2,5))),
             ('Bpositive_C0',dict(lengths=(0,0),capacity=0)),
-            ('multiwave_B33',dict(lengths=tuple((i%7) for i in range(33)),padded=True)),
+            ('multiwave_B16',dict(lengths=tuple((i%7) for i in range(16)),padded=True)),
             ('R_eq_B',dict(lengths=(3,4,1),padded=True)),
             ('P1_RgreaterP_null',dict(lengths=(3,4,6,1,0),pages=(0,0,0,0,0),capacity=19)),
             ('all_storage_offsets',dict(lengths=(4,3),padded=True,gamma_dtype=torch.bfloat16)),

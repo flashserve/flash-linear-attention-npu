@@ -59,13 +59,13 @@ def stage0(qkv, raw_g, taps, history, a_log, bias, kg, decay_cache, normalized_k
         raw = io + field * 1152
         weight = io + 2304 + field * 512
         tla.copy(matrix(raw, 3, 128, 128),
-                 matrix(history.ptr + page.to(tla.Int64)*hp + selected.to(tla.Int64)*hr + (field*64+head)*128,
+                 matrix(history.ptr + page.to(tla.Int64)*hp + selected.to(tla.Int64)*hr + (field*96+head)*128,
                         3, 128, hr))
         tla.copy(matrix(raw+384, length, 128, 128),
-                 matrix(qkv.ptr + begin.to(tla.Int64)*tla.Int64(24576) + (field*64+head)*128, length, 128, 24576))
-        tla.copy(matrix(weight, 4, 128, 128), matrix(taps.ptr+(field*64+head)*128, 4, 128, 24576))
+                 matrix(qkv.ptr + begin.to(tla.Int64)*tla.Int64(36864) + (field*96+head)*128, length, 128, 36864))
+        tla.copy(matrix(weight, 4, 128, 128), matrix(taps.ptr+(field*96+head)*128, 4, 128, 36864))
     tla.copy(matrix(io+3328, length, 128, 128),
-             matrix(raw_g.ptr + begin.to(tla.Int64)*tla.Int64(8192)+head*128, length, 128, 8192))
+             matrix(raw_g.ptr + begin.to(tla.Int64)*tla.Int64(12288)+head*128, length, 128, 12288))
     bias_ub = tla.recast_ptr(io+4096, dtype=tla.Float32)
     tla.copy(flat(bias_ub, 128), flat(bias.ptr+head*128, 128))
     tla.pipe_barrier(tla.pipes.ALL)
@@ -167,7 +167,7 @@ def stage0(qkv, raw_g, taps, history, a_log, bias, kg, decay_cache, normalized_k
     probe_gm = tla.recast_ptr(workspace.ptr+slot_base+local_head*8192,dtype=tla.Float32 if fp32_state else tla.BFloat16)
     tla.copy(matrix(probe_gm,16 if fp32_state else 32,128,128),
              matrix(probe_buf,16 if fp32_state else 32,128,128))
-    record_offset = row.to(tla.Int64)*tla.Int64(49152)+head.to(tla.Int64)*tla.Int64(768)
+    record_offset = row.to(tla.Int64)*tla.Int64(73728)+head.to(tla.Int64)*tla.Int64(768)
     tla.copy(matrix(kg.ptr+record_offset*tla.Int64(2),length,128,256),matrix(record_buf,length,128,128),cache_policy=tla.params.CachePolicy.DISABLE)
     tla.copy(matrix(decay_cache.ptr+record_offset,length,128,128),matrix(record_buf+768,length,128,128),cache_policy=tla.params.CachePolicy.DISABLE)
     tla.copy(matrix(normalized_key.ptr+record_offset,length,128,128),matrix(record_buf+1536,length,128,128),cache_policy=tla.params.CachePolicy.DISABLE)
@@ -244,11 +244,11 @@ def set_three(f0,f1,f2,slot):
 
 @tla.jit
 def prefetch_state(checkpoint,starts,pages,l1_state,work,n,sp,sh,page_stride,reuse_cache:tla.Constexpr):
-    row = work//32
+    row = work//48
     page = pages[row.to(tla.Int64)*page_stride]
     if page > 0 and starts[row+1] > starts[row]:
         for local_head in tla.range_constexpr(2):
-            head = (work%32)*2+local_head
+            head = (work%48)*2+local_head
             source = tla.make_tensor(checkpoint.ptr+page.to(tla.Int64)*sp+head.to(tla.Int64)*sh,
                                     tla.make_layout(tla.make_shape(128,128),tla.make_stride(1,128),layoutTag=tla.arch.ColumnMajor))
             destination = tla.make_tensor_like(l1_state+((n%3)*2+local_head)*16384,source,tla.arch.nZ)
@@ -258,11 +258,11 @@ def prefetch_state(checkpoint,starts,pages,l1_state,work,n,sp,sh,page_stride,reu
 @tla.jit
 def observe_result(output,results,starts,pages,n,core,half,page_stride,rows:tla.Constexpr):
     work = core+n*tla.arch.block_num()
-    row = work//32
+    row = work//48
     page = pages[row.to(tla.Int64)*page_stride]
     if page > 0 and starts[row+1] > starts[row]:
-        head = (work%32)*2+half
-        destination = output.ptr+(row.to(tla.Int64)*tla.Int64(64)+head.to(tla.Int64))*tla.Int64(rows*128)
+        head = (work%48)*2+half
+        destination = output.ptr+(row.to(tla.Int64)*tla.Int64(96)+head.to(tla.Int64))*tla.Int64(rows*128)
         tla.copy(matrix(destination,rows,128,128),matrix(results+(n%2)*rows*128,rows,128,128))
 
 
@@ -274,13 +274,13 @@ def stage2_solve(qkv,beta,g2,taps,history,gamma,correction,output,ctx,io,result,
         selected = tla.Int64(0)
     if selected > tla.Int64(5):
         selected = tla.Int64(5)
-    vchannel = 16384+head*128
+    vchannel = 24576+head*128
     tla.copy(matrix(io,3,128,128),matrix(history.ptr+page.to(tla.Int64)*hp+selected*hr+vchannel,3,128,hr))
-    tla.copy(matrix(io+384,length,128,128),matrix(qkv.ptr+begin.to(tla.Int64)*tla.Int64(24576)+vchannel,length,128,24576))
-    tla.copy(matrix(io+1152,4,128,128),matrix(taps.ptr+vchannel,4,128,24576))
+    tla.copy(matrix(io+384,length,128,128),matrix(qkv.ptr+begin.to(tla.Int64)*tla.Int64(36864)+vchannel,length,128,36864))
+    tla.copy(matrix(io+1152,4,128,128),matrix(taps.ptr+vchannel,4,128,36864))
     gate = tla.recast_ptr(ctx+1536,dtype=tla.BFloat16)
-    tla.copy(matrix(gate,length,128,128),matrix(g2.ptr+begin.to(tla.Int64)*tla.Int64(8192)+head*128,length,128,8192))
-    tla.copy(matrix(io+1664,length,1,16),matrix(beta.ptr+begin.to(tla.Int64)*tla.Int64(64)+head,length,1,64))
+    tla.copy(matrix(gate,length,128,128),matrix(g2.ptr+begin.to(tla.Int64)*tla.Int64(12288)+head*128,length,128,12288))
+    tla.copy(matrix(io+1664,length,1,16),matrix(beta.ptr+begin.to(tla.Int64)*tla.Int64(96)+head,length,1,96))
     tla.copy(flat(ctx+1920,128),flat(gamma.ptr,128))
     tla.pipe_barrier(tla.pipes.ALL)
     with tla.vec.func(mode='simd'):
@@ -326,19 +326,19 @@ def stage2_solve(qkv,beta,g2,taps,history,gamma,correction,output,ctx,io,result,
                     gated = tla.div(normalized,tla.add(one,tla.exp(tla.sub(zero,load_bf16(gate+token*128+side*64)))))
                     save_bf16(out_buf+token*128+side*64,gated)
     tla.pipe_barrier(tla.pipes.ALL)
-    record_offset = row.to(tla.Int64)*tla.Int64(49152)+head.to(tla.Int64)*tla.Int64(768)
+    record_offset = row.to(tla.Int64)*tla.Int64(73728)+head.to(tla.Int64)*tla.Int64(768)
     tla.copy(matrix(correction.ptr+record_offset,length,128,128),matrix(ctx,length,128,128),cache_policy=tla.params.CachePolicy.DISABLE)
-    destination = output.ptr+begin.to(tla.Int64)*tla.Int64(8192)+head*128
-    tla.copy(matrix(destination,length,128,8192),matrix(out_buf,length,128,128),cache_policy=tla.params.CachePolicy.DISABLE)
+    destination = output.ptr+begin.to(tla.Int64)*tla.Int64(12288)+head*128
+    tla.copy(matrix(destination,length,128,12288),matrix(out_buf,length,128,128),cache_policy=tla.params.CachePolicy.DISABLE)
     old_raw = tla.recast_ptr(ctx+3328,dtype=tla.BFloat16)
     for field in tla.range_constexpr(2):
-        channel = field*8192+head*128
+        channel = field*12288+head*128
         tile = io+2048+field*1024
         tla.copy(flat(tile,256),flat(old_raw+field*256,256))
-        tla.copy(matrix(tile+256,length,128,128),matrix(qkv.ptr+begin.to(tla.Int64)*tla.Int64(24576)+channel,length,128,24576))
+        tla.copy(matrix(tile+256,length,128,128),matrix(qkv.ptr+begin.to(tla.Int64)*tla.Int64(36864)+channel,length,128,36864))
     tla.pipe_barrier(tla.pipes.ALL)
     for field in tla.range_constexpr(2):
-        destination_h = history.ptr+page.to(tla.Int64)*hp+field*8192+head*128
+        destination_h = history.ptr+page.to(tla.Int64)*hp+field*12288+head*128
         tla.copy(matrix(destination_h,length+2,128,hr),matrix(io+2048+field*1024,length+2,128,128))
     destination_v = history.ptr+page.to(tla.Int64)*hp+vchannel
     tla.copy(matrix(destination_v,length+2,128,hr),matrix(io+128,length+2,128,128))
@@ -351,12 +351,12 @@ def consume_work(qkv,beta,g2,taps,history,gamma,correction,starts,pages,accepted
                   fp32_state:tla.Constexpr,reuse_cache:tla.Constexpr,coalesce_history:tla.Constexpr):
     rows = 16 if fp32_state else 32
     work = core+n*tla.arch.block_num()
-    row = work//32
+    row = work//48
     begin,end = starts[row],starts[row+1]
     length = end-begin
     page = pages[row.to(tla.Int64)*page_stride]
     slot = n%2
-    head = (work%32)*2+half
+    head = (work%48)*2+half
     if page > 0 and length > 0:
         stage2_solve(qkv,beta,g2,taps,history,gamma,correction,output,
                      ctx_base+(slot*2+half)*4096,io,results+slot*rows*128,out_base+slot*2048,
@@ -367,7 +367,7 @@ def consume_work(qkv,beta,g2,taps,history,gamma,correction,starts,pages,accepted
             save_bf16(io+64,tla.full(0.,tla.Float32))
         tla.pipe_barrier(tla.pipes.ALL)
         for token in tla.range(begin,end,1):
-            tla.copy(flat(output.ptr+token.to(tla.Int64)*tla.Int64(8192)+head*128,128),flat(io,128),cache_policy=tla.params.CachePolicy.DISABLE)
+            tla.copy(flat(output.ptr+token.to(tla.Int64)*tla.Int64(12288)+head*128,128),flat(io,128),cache_policy=tla.params.CachePolicy.DISABLE)
         tla.pipe_barrier(tla.pipes.ALL)
 
 
@@ -414,7 +414,7 @@ def glm_kda_pd_verify(qkv:tla.Tensor, g1:tla.Tensor, beta:tla.Tensor, g2:tla.Ten
     with tla.cube():
         if tla.const_expr(stage >= 1):
             core = tla.arch.block_idx()
-            count = (batch*32+tla.arch.block_num()-1-core)//tla.arch.block_num()
+            count = (batch*48+tla.arch.block_num()-1-core)//tla.arch.block_num()
             two = count
             if two > 2:
                 two = 2
@@ -429,7 +429,7 @@ def glm_kda_pd_verify(qkv:tla.Tensor, g1:tla.Tensor, beta:tla.Tensor, g2:tla.Ten
             for n in tla.range(0,count,1):
                 slot = n%2
                 work = core+n*tla.arch.block_num()
-                row = work//32
+                row = work//48
                 page = pages[row.to(tla.Int64)*page_stride]
                 if n >= 2:
                     cube_wait(free0,free1,slot,tla.pipes.MTE2)
@@ -494,17 +494,17 @@ def glm_kda_pd_verify(qkv:tla.Tensor, g1:tla.Tensor, beta:tla.Tensor, g2:tla.Ten
         tla.arch.set_ctrl(tla.params.CTRLValue(saturation_strategy=tla.params.OverrideStrategy.USE_API))
         core = tla.arch.block_idx()
         half = tla.arch.sub_block_idx()
-        count = (batch*32+tla.arch.block_num()-1-core)//tla.arch.block_num()
+        count = (batch*48+tla.arch.block_num()-1-core)//tla.arch.block_num()
         for n in tla.range(0,count,1):
             work = core+n*tla.arch.block_num()
-            row = work//32
+            row = work//48
             begin,end = starts[row],starts[row+1]
             length = end-begin
             page = pages[row.to(tla.Int64)*page_stride]
             slot = n%2
             for local_head in tla.range_constexpr(2):
                 if half == local_head:
-                    head = (work%32)*2+local_head
+                    head = (work%48)*2+local_head
                     if page > 0 and length > 0:
                         stage0(qkv,g1,taps,history,a_log,bias,kg,decay_cache,normalized_key,
                                workspace,ctx_base+(slot*2+local_head)*4096,io,probe,record,
@@ -513,7 +513,7 @@ def glm_kda_pd_verify(qkv:tla.Tensor, g1:tla.Tensor, beta:tla.Tensor, g2:tla.Ten
                         if tla.const_expr(stage == 0):
                             if half >= 0:
                                 observed = tla.recast_ptr(output.ptr,dtype=tla.Float32)
-                                tla.copy(flat(observed+row.to(tla.Int64)*tla.Int64(8192)+head*128,128),
+                                tla.copy(flat(observed+row.to(tla.Int64)*tla.Int64(12288)+head*128,128),
                                          flat(ctx_base+(slot*2+local_head)*4096+3072,128))
             if tla.const_expr(stage >= 1):
                 vector_set(probe0,probe1,slot,half,tla.pipes.MTE3)
@@ -542,6 +542,6 @@ def glm_kda_pd_verify(qkv:tla.Tensor, g1:tla.Tensor, beta:tla.Tensor, g2:tla.Ten
             with tla.vec.func(mode='simd'):
                 save_bf16(io,tla.full(0.,tla.Float32))
             tla.pipe_barrier(tla.pipes.ALL)
-            for chunk in tla.range(core*2+half,(capacity-tail)*128,tla.arch.block_num()*2):
-                tla.copy(flat(output.ptr+tail.to(tla.Int64)*tla.Int64(8192)+chunk.to(tla.Int64)*tla.Int64(64),64),flat(io,64),cache_policy=tla.params.CachePolicy.DISABLE if reuse_cache else tla.params.CachePolicy.NORMAL)
+            for chunk in tla.range(core*2+half,(capacity-tail)*192,tla.arch.block_num()*2):
+                tla.copy(flat(output.ptr+tail.to(tla.Int64)*tla.Int64(12288)+chunk.to(tla.Int64)*tla.Int64(64),64),flat(io,64),cache_policy=tla.params.CachePolicy.DISABLE if reuse_cache else tla.params.CachePolicy.NORMAL)
         tla.pipe_barrier(tla.pipes.ALL)
