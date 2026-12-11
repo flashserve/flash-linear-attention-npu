@@ -33,6 +33,36 @@ gk-only:
 
 最终 chunk 不请求 `final_state` 时，只生成当前 `H` 和 `V_new`，跳过 Stage2/Stage3。
 
+## A5 T01：按 chunk 分段
+
+A5 (`DAV_3510`) 的 BNSD 输入中，g-only 要求 `HV/HK <= 16`，gk-only 保持
+`HK=HV` 和 prepared Kg 契约。dense 使用 `B_eff=B`，packed 使用
+`B_eff=len(cu_seqlens)-1`。查询实际 Cube 核数 AIC 后，`B_eff*HV <= AIC//2`
+进入 CP，否则保留原分支。包含空序列的合法 packed 调用保留原分支；CP 处理非空序列。
+
+CP 只有一个独立 key。通过原 V_DIM LIST 追加内部 sentinel 0 注册，现有 key 的编码保持不变；
+目标 CANN 9.2.0-beta.2 构建 metadata 中 CP key 为 266。sentinel 不表示公开支持 V=0。
+实际 V 仍固定为 128，CP 计划在同一入口内选择 gate/state dtype、layout、exp 和阶段。
+
+每条逻辑序列逐 head wave（最多 8 个 head）执行 Summary → Prefix → Replay，三次启动在同一流中有序执行。
+Summary 的首段从真实初态直接生成正式输出与 I1；中间段分别从零初态/真实 U 和单位初态/零 U
+执行完整原递推，得到 FP32 摘要 R/M。Prefix 恢复后续初态，Replay 只处理非首段并保留原 cast。
+摘要沿用 BF16 快照/right 和 FP32 rolling state，有限精度下不严格仿射，须由原普通精度及
+FP64 双标杆验证。Prefix 将 FP32 乘法对象分解为 BF16 高位与残差，使用四积 FP32 累加。
+
+分段选择比较摘要与重放的最长核工作量，并计入 Prefix 列 tile 任务轮数成本，详见第 10 节。
+28 核、8 head、176 chunk 时为 70/35/35/36 四段。S=1 只执行 CP Replay，仍使用 CP key。
+
+共享 scratch 包含摘要、初态、right、常量大小元数据和 16 MiB guard，按最大 wave 申请，
+不按逻辑序列数累加。它是 ACL executor 的内部 uint8 张量，有明确的输出生产者和输入消费者。
+公开 Python/aclnn 入口仍只有原三个输出。内部启动始终保留 scratch 输出槽；不使用该槽的原分支
+传零长度张量，避免 nullptr 导致启动器省略输出并错移 workspace/tiling 参数。
+公开 workspace 请求还包含 CANN 系统 workspace，内存验收须以完整调用的分配峰值计数。
+
+Prefix 的共享 GM 访问关闭 L2 缓存，Summary/Replay 沿用原流水的缓存与 ready/free 协议；
+Replay 维持原 ready/free 协议，非末段的最后 chunk 仍更新本段状态，但只由原序列的最后一段写 final_state。
+packed 的 h 仍按原序列的 global chunk 编号写入，不暴露 segment 编号。
+
 ## 3. head round 规划
 
 规划在 chunk 循环前完成。每个 AIC round 最多四个 head：AIV0 处理 round head 0/2，
@@ -278,6 +308,9 @@ bank 轮转 U/g，在消费当前 bank 前先下发下一 bank；Work bank 由 `
 保护，gate/alpha bank 由最终 Stage3 V consumer 发布 `V_MTE2` free credit。P/D/right/state
 仍使用原 local slot 和跨核 ready/free 协议，递推 H 仍严格等待上一 chunk 的 `H_READY`。
 
+CP Summary 和 Replay 使用通用逐 chunk 流水。2026-12-11 的对照中，启用上述
+lookahead 后无初态和 FP32 初态的 g-only 模型配置耗时增加，详见算子 ATK README。
+
 A2/A3 在无初态、多 chunk 场景为第二个 chunk 的 P scratch 预置一次 free credit，因为首
 chunk 没有 Stage0/P；后续 credit 由前一 chunk Stage1 产生。round 结束时 P 与 D 两条独立
 scratch 链分别回收，不能用互斥分支漏掉其中一条。
@@ -362,3 +395,51 @@ state dtype 的模板选择保持运行语义优先级：存在 `initial_state` 
 代码不维护手写数值 key，也不在 kernel 内使用 `TILING_KEY_IS` 做二次分派。TilingKey 数值由
 目标 CANN 根据模板声明编码，只用于 host、binary metadata 和 runtime 之间的选择闭环，不作为
 公开接口或跨版本稳定语义。
+
+## 10. A5 CP 首段融合与整块递推（2026-12-10）
+
+公开 Python/aclnn 接口不变，内部算子定义新增 scratch 输入/输出及 cp_plan 属性，需同步安装 OPP。
+CP 使用独立
+TilingKey；准入仍为 `B_eff*HV <= AIC/2`，短序列保留 CP key 内的单段执行。
+首段融合、特殊输入摘要和整块递推参考 PR #1493，A5 沿用本平台的 VF 和同步实现。
+
+每条原序列及最多八个 head 为一个 wave。Summary/Prefix/Replay 仍为同 stream 的三个
+kernel；S=1 仅执行 Replay。首段使用真实初态执行正式递推，写 h/v_new 和下一段初态，
+不生成 M0、不重算首段。中间段复用完整 128 列递推：零初态、真实 U 得 R；单位初态、
+零 U 得 M。两遍顺序复用同一 AIC/AIV 流水与 UB state。中间段的 Stage1 VF
+直接生成 Stage2 的右矩阵，省去临时 v_new 的 BF16 转换和 UB 写入。
+最后一段仅重放。gk-only 的右矩阵等于 v_new。首段和 Replay 的 Cube 等待 Stage1
+发布 right ready 后直接读取 v_new，中间段的摘要递推将右矩阵写入每核 scratch。
+
+摘要阶段一组对应一个非尾段，重放阶段一组对应一个非首段。每组先分配 ceil(HV/2) 个
+AIC，余核在摘要时优先给前组，把双 head 拆成单 head。重放时尾段接替摘要首段的核数，
+中间段沿用各自的摘要核数，使按双 head 安排的短段在两个阶段都保持较小的工作量。
+AIC/AIV 使用相同映射，一个 AIV 持有一个完整 head，CG=2 时两个 AIV 各自处理一个 head。
+host 在合法 S 与阶段预算比例中比较 `max(summary_work)+max(replay_work)+prefix_cost`，
+其中首段准备一次、中间段准备两次、非首段重放一次，并计入每核 head 数；切点按 chunk
+对齐，以有界 33 项数组传递。每段至少八个 chunk，无法切分时取 S=1。
+Prefix 成本按 `2.5*ceil(wave_heads*4/AIC)*(S-2)` 个 chunk 当量估计，外加固定启动成本。
+28 核模型的切点为 `[0,64,96,128,143,176]`，三阶段分别使用 28/16/28 个 AIC。
+
+Summary 四 Stage 的 L1/L0/UB 地址及 ready/free 沿用原 arch35 递推，rolling state 驻 UB。
+M 递推在 Stage1 VF 的寄存器中使用 FP32 的 `+0.0 - P`，省去清零 U 的 UB 写入和等待。
+单位初态生成、cast、加减、gate、状态更新及 Prefix 分解均调用 VF。
+中间段的 h 暂用于递推输入，Replay 覆盖该段全部正式 h/v_new；首段输出不再覆盖。
+两遍之间使用原 ROUND_DONE/ACK 完成所有 MTE3 写回后复用事件及本地数据。
+
+摘要 GM 按 `(中间段*wave_heads+head)*2*65536` 保存 FP32 M/R，使用实际物理 KV/VK。
+初态每段/head 预留 65536 字节，按原 StateT 保存。Prefix 每项持有 32 个连续物理列/行：
+KV 计算 `M @ I_tile`，VK 计算 `I_tile @ M_physical`，避免标量转置。
+Prefix UB 字节区间为结果 [0,16384)、state [32768,49152)、R [49152,65536)、
+转换暂存 [65536,81920)、BF16 高位 [98304,131072)、低位 [131072,163840)、
+M [163840,229376)，其余区域空闲；结果经消费后才发布下一轮输入。
+Prefix 的 M/R/raw 在 MTE2 复用前等待 V_MTE2 和必要的 MTE3_MTE2；
+加法至初态转换之间使用 PIPE_V 屏障，种子写回以 MTE3_S 收口后进入下一段。
+FP32 乘法保留 BF16 高位/残差分解，Prefix 四积 FP32 累加，不能整体单次转 BF16。
+
+Summary 使用原 BF16 快照/right 舍入，有限精度下摘要不严格仿射。BF16 state 首段保持
+原舍入；后续摘要、边界及完整输出必须使用固定 acceptance_200_20 用例和原阈值验证。
+workspace 有界、按 wave 复用，保留 16MiB scratch 预算，总量不得超过 200000000 字节。
+性能在精度、50 次确定性和 sanitizer 内存门禁全部通过后才测，固定模型
+B=1/HK=4/HV=8/T=11264/K=V=128/BT=64，gk 模式 HK=HV=8。
+采用 5 次预热、20 次采样，统计每次公开调用全部目标 kernel 的 Task Duration(us) 之和。

@@ -73,6 +73,10 @@ public:
             .DataType(indexTypes).Format(formats).UnknownShapeFormat(formats)
             .AutoContiguous();
 
+        this->Input("cp_scratch").ParamType(OPTIONAL)
+            .DataType({ge::DT_UINT8, ge::DT_UINT8, ge::DT_UINT8, ge::DT_UINT8})
+            .Format(formats).UnknownShapeFormat(formats);
+
         this->Output("h")
             .ParamType(REQUIRED)
             .DataType(dataTypes).Format(formats).UnknownShapeFormat(formats);
@@ -84,6 +88,12 @@ public:
         this->Output("final_state")
             .ParamType(OPTIONAL)
             .DataType(stateTypes).Format(formats).UnknownShapeFormat(formats);
+
+        // Internal producer edge keeps the shared device allocation live across
+        // Scan -> Prefix -> Replay in the ACL executor's memory plan.
+        this->Output("cp_scratch_out").ParamType(OPTIONAL)
+            .DataType({ge::DT_UINT8, ge::DT_UINT8, ge::DT_UINT8, ge::DT_UINT8})
+            .Format(formats).UnknownShapeFormat(formats);
 
         this->Attr("output_final_state").AttrType(REQUIRED).Bool(false);
         this->Attr("chunk_size").AttrType(REQUIRED).Int(64);
@@ -98,6 +108,8 @@ public:
         this->Attr("logical_v_dim").AttrType(REQUIRED).Int(1);
         this->Attr("seq_chunk_counts").AttrType(OPTIONAL).ListInt({});
         this->Attr("layout").AttrType(OPTIONAL).String("BNSD");
+
+        this->Attr("cp_plan").AttrType(OPTIONAL).ListInt({});
 
         OpAICoreConfig aicore_config;
         aicore_config.DynamicCompileStaticFlag(true)

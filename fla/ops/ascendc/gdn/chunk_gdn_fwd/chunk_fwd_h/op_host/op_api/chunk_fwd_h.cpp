@@ -10,6 +10,10 @@
 #include "op_common/log/log.h"
 
 #include <cstring>
+#include "../../op_kernel/chunk_fwd_h_cp_plan.h"
+#include "../chunk_fwd_h_cp_planner.h"
+#include "opdev/platform.h"
+#include "platform/soc_spec.h"
 
 #include "opdev/op_log.h"
 #include "opdev/op_dfx.h"
@@ -145,18 +149,81 @@ const std::array<const aclTensor *, 3> ChunkFwdH(
         ? executor->AllocIntArray(&emptySeqChunkCounts, 0)
         : executor->AllocIntArray(seqChunkCounts.data(), seqChunkCounts.size());
 
-    auto ret = ADD_TO_LAUNCHER_LIST_AICORE(ChunkFwdH,
-        OP_INPUT(k, w, u, g, gkOptional, initialStateOptional, actualCuSeqlens, actualChunkIndices),
-        OP_OUTPUT(hOut, vNewOut, finalStateOutKernel),
-        OP_ATTR(outputFinalState, chunkSize, saveNewValue, useExp2, stateVFirst,
-                logicalBatch, logicalSeqlen,
-                logicalKHeads, logicalVHeads, logicalKDim, logicalVDim, seqChunkCountsAttr,
-                layout));
-    if (ret != ACLNN_SUCCESS) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            "ChunkFwdH", "Kernel Launch",
-            "kernel launch failed");
-        return {nullptr, nullptr, nullptr};
+    auto launch = [&](const aclTensor *scratch, const aclTensor *scratchOut, const aclIntArray *plan) {
+        const auto status = ADD_TO_LAUNCHER_LIST_AICORE(ChunkFwdH,
+            OP_INPUT(k, w, u, g, gkOptional, initialStateOptional, actualCuSeqlens, actualChunkIndices, scratch),
+            OP_OUTPUT(hOut, vNewOut, finalStateOutKernel, scratchOut),
+            OP_ATTR(outputFinalState, chunkSize, saveNewValue, useExp2, stateVFirst,
+                    logicalBatch, logicalSeqlen, logicalKHeads, logicalVHeads, logicalKDim,
+                    logicalVDim, seqChunkCountsAttr, layout, plan));
+        if (status != ACLNN_SUCCESS) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("ChunkFwdH", "ADD_TO_LAUNCHER_LIST_AICORE",
+                std::string("launch preparation returned status=") + std::to_string(status) +
+                "; expected ACLNN_SUCCESS");
+        }
+        return status;
+    };
+    int64_t empty = 0;
+    auto *emptyPlan = executor->AllocIntArray(&empty, 0);
+    // Optional output slots must still be present in the launcher ABI. Passing
+    // nullptr drops the slot and shifts workspace/tiling kernel arguments.
+    const aclTensor *emptyScratchOut=executor->AllocTensor(MakeShape({0}),DataType::DT_UINT8,Format::FORMAT_ND);
+    if (!emptyScratchOut) return {nullptr,nullptr,nullptr};
+    // The tiling function independently checks this against its own platform.
+    const auto *platform = &op::GetCurrentPlatformInfo();
+    const uint64_t sequences = cuSeqlensOptional ? cuSeqlensOptional->Size()-1 : logicalBatch;
+    const bool hasEmpty=std::any_of(seqChunkCounts.begin(),seqChunkCounts.end(),[](int64_t c) { return c==0; });
+    const bool domain = !hasEmpty && logicalKHeads>0 && platform->Valid() && platform->GetCurNpuArch() == NpuArch::DAV_3510 &&
+        std::strcmp(layout,"BNSD")==0 && (gkOptional || logicalVHeads/logicalKHeads<=16);
+    if (domain && chunk_fwd_h_t01::UseCp(sequences,logicalVHeads,platform->GetCubeCoreNum())) {
+        using namespace chunk_fwd_h_t01;
+        const uint32_t aic = platform->GetCubeCoreNum();
+        // Find the maximum live wave footprint; no per-sequence device table.
+        uint64_t bytes=0;
+        for (uint64_t n=0;n<sequences;++n) {
+            const uint64_t bos=cuSeqlensOptional ? (*cuSeqlensOptional)[n] : 0;
+            const uint64_t eos=cuSeqlensOptional ? (*cuSeqlensOptional)[n+1] : logicalSeqlen;
+            for (uint64_t h=0;h<static_cast<uint64_t>(logicalVHeads);h+=8) {
+                auto wave=PlanWave(bos,eos,0,h,logicalVHeads,aic);
+                bytes=std::max(bytes,wave.workspace.total);
+            }
+        }
+        if (Mul(aic,4*64*128*2+4*128*128*4)>16*1024*1024)
+            return {nullptr,nullptr,nullptr};
+        const aclTensor *scratch=executor->AllocTensor(MakeShape({static_cast<int64_t>(bytes)}),
+                                                       DataType::DT_UINT8,Format::FORMAT_ND);
+        if (!scratch) return {nullptr,nullptr,nullptr};
+        uint64_t chunkOffset=0;
+        for (uint64_t n=0;n<sequences;++n) {
+            const uint64_t bos=cuSeqlensOptional ? (*cuSeqlensOptional)[n] : 0;
+            const uint64_t eos=cuSeqlensOptional ? (*cuSeqlensOptional)[n+1] : logicalSeqlen;
+            for (uint64_t h=0;h<static_cast<uint64_t>(logicalVHeads);h+=8) {
+                const auto wave=PlanWave(bos,eos,chunkOffset,h,logicalVHeads,aic);
+                GDN::FwdHCpPlan plan{};
+                plan.sequence=n; plan.bos=bos; plan.eos=eos; plan.chunkOffset=chunkOffset;
+                plan.headBegin=h; plan.heads=wave.heads; plan.segments=wave.segments; plan.aic=aic;
+                plan.gateFp32=(g ? g : gkOptional)->GetDataType()==DataType::DT_FLOAT;
+                plan.stateFp32=(initialStateOptional ? initialStateOptional->GetDataType() :
+                    finalStateOut ? finalStateOut->GetDataType() : DataType::DT_FLOAT)==DataType::DT_FLOAT;
+                plan.useGk=gkOptional!=nullptr; plan.useExp2=useExp2; plan.stateVFirst=stateVFirst;
+                plan.hasInitial=initialStateOptional!=nullptr; plan.storeFinal=outputFinalState;
+                plan.initOffset=wave.workspace.initial; plan.rightOffset=wave.workspace.right;
+                plan.guardOffset=wave.workspace.guard;
+                plan.physicalBatch=cuSeqlensOptional ? 0 : n;
+                plan.chunks=wave.chunks; plan.bytes=bytes; plan.sequences=sequences;
+                for (uint32_t segment=0;segment<=wave.segments;++segment)
+                    plan.boundary[segment]=wave.boundary[segment];
+                for (int64_t stage=(wave.segments>1 ? 1 : 3);stage<=3;++stage) {
+                    plan.stage=stage;
+                    const aclIntArray *attr=executor->AllocIntArray(reinterpret_cast<const int64_t *>(&plan),GDN::FWD_H_CP_PLAN_WORDS);
+                    const aclTensor *scratchIn = wave.segments>1 && stage>1 ? scratch : nullptr;
+                    if (!attr || launch(scratchIn,scratch,attr)!=ACLNN_SUCCESS) return {nullptr,nullptr,nullptr};
+                }
+            }
+            chunkOffset=Add(chunkOffset,CeilDiv(eos-bos,64));
+        }
+    } else if (launch(nullptr,emptyScratchOut,emptyPlan)!=ACLNN_SUCCESS) {
+        return {nullptr,nullptr,nullptr};
     }
     return {hOut, vNewOut, finalStateOut};
 }
