@@ -78,6 +78,9 @@ q_hat/k_hat 是原始 q/k 的别名，两个 rstd 为 None。`chunkSize=32` 不�
 分别控制 final_state、beta_eff 和 h 是否为 None，这三项不看 `disable_recompute`。
 h 的 shape 为 dense `[B,NT,Hv,K,V]`，带 cu_seqlens 的 packed 为 `[1,total_NT,Hv,K,V]`；
 `state_v_first=True` 时末两维为 `[V,K]`。A2/A3 与 A5 三段式路径导出遵循此契约，旧融合路径仍不导出 h。
+DAV_2201 的 C64 Python 入口在推理时支持 FP16、BF16、FP32 的等宽 32/60/64/100/128，
+并按逻辑 K/V 和状态布局返回各分块起点。packed 各段必须非空，未传入 `chunk_indices`
+时按 `cu_seqlens` 生成。推理导出在 `torch.no_grad()` 或 `torch.inference_mode()` 下调用。
 
 `g/beta` 固定以 BSN 输入，在 ACLNN 内转为 BNS；任一输入为 FP32 时，
 另一个先提升为 FP32。两个输入均为主 dtype 时：A5 保留该 dtype，后续分支支持范围不变；
