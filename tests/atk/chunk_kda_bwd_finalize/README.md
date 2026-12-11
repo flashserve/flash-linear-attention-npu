@@ -162,7 +162,3 @@ ranges are padded to eight rows, and wide transposed products hold both L0B
 slots. The state/WY path still uses BF16 high/residual corrections. Device
 regression must cover both row bands and the L0B boundary at M=32/33, in
 addition to all four tiling keys and the dtype/layout combinations above.
-
-## A5 GVA verification (2026-12-04)
-
-A5 standalone GVA support and device results are recorded in [A5 validation](gva_assets/A5_VALIDATION_20261204.md). Independent FP32/FP64 GVA references are used; the Phase A zero scaffold above is not the accuracy golden.
