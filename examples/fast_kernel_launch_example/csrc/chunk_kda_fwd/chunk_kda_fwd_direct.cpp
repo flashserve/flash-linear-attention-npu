@@ -40,7 +40,8 @@ int64_t GetCurrentNpuArch();
 // Torch and the SDK Host context use different C++ ABIs. Kernel instances also
 // need only the launch arguments, not Torch's headers or registration code.
 #if !defined(DIRECT_HOST_TILING) && !defined(DIRECT_KERNEL_INSTANCE)
-#include <ATen/ATen.h>
+#include <ATen/Operators.h>
+#include <torch/all.h>
 #include <torch/library.h>
 namespace ascend_ops {
 namespace ChunkKdaFwdDirect {
@@ -433,12 +434,9 @@ void LaunchChunkKdaFwd<DIRECT_GATE_CODE>(uint32_t blocks, uint64_t key, void *st
 }
 } // namespace ascend_ops
 #else
-#include <Python.h>
-#include <ATen/ATen.h>
-#include <atomic>
-#include <array>
+#include <ATen/Operators.h>
+#include <torch/all.h>
 #include <torch/library.h>
-#include <c10/core/DeviceGuard.h>
 #include <unordered_map>
 #include <memory>
 #include <mutex>
@@ -518,33 +516,21 @@ uint8_t *GetTensorPointer(const at::Tensor &tensor)
     return tensor.defined() && tensor.numel() ? static_cast<uint8_t *>(tensor.data_ptr()) : nullptr;
 }
 
-struct CachedTiling {
-    TilingResult raw;
-    at::Tensor hostTiling, deviceTiling;
-    Tensors hostMetadata, deviceMetadata;
-};
-
 struct TilingCache {
     std::mutex mutex;
-    std::unordered_map<std::string, std::shared_ptr<CachedTiling>> plans;
+    std::unordered_map<std::string, std::shared_ptr<TilingResult>> plans;
 };
 TilingCache &GetTilingCache()
 {
     static TilingCache cache;
     return cache;
 }
-void ClearTilingCache()
-{
-    auto &cache = GetTilingCache();
-    std::lock_guard<std::mutex> lock(cache.mutex);
-    cache.plans.clear();
-}
 
-std::shared_ptr<CachedTiling> GetCachedTiling(const char *name, const at::Tensor &like, void *stream,
-                   const Tensors &inputTensors, const Metadata &inputs, const Metadata &outputs,
+std::shared_ptr<TilingResult> GetCachedTiling(const char *name, const at::Tensor &like,
+                   const Metadata &inputs, const Metadata &outputs,
                    const std::vector<Attribute> &attributes)
 {
-    // Cache immutable tiling and metadata snapshots, never caller device storage.
+    // Cache Host tiling bytes only; no Tensor survives an operator call.
     // Include CPU metadata contents: equal shapes can describe different sequences.
     std::string key;
     auto append = [&](const auto &value) {
@@ -557,7 +543,6 @@ std::shared_ptr<CachedTiling> GetCachedTiling(const char *name, const at::Tensor
     };
     text(name);
     append(like.device().index());
-    append(stream);
     for (const auto *list : {&inputs, &outputs}) {
         append(list->size());
         for (const auto &tensor : *list) {
@@ -596,20 +581,8 @@ std::shared_ptr<CachedTiling> GetCachedTiling(const char *name, const at::Tensor
     auto &plans = cache.plans;
     auto found = plans.find(key);
     if (found != plans.end()) return found->second;
-    auto plan = std::make_shared<CachedTiling>();
-    plan->raw = CalcTilingParams(name, inputs, outputs, attributes, 65536);
-    plan->hostTiling = at::empty({static_cast<int64_t>((plan->raw.data.size() + 31) / 32 * 32)},
-        at::TensorOptions().dtype(at::kByte).device(at::kCPU).pinned_memory(true));
-    std::memcpy(plan->hostTiling.data_ptr(), plan->raw.data.data(), plan->raw.data.size());
-    plan->deviceTiling = plan->hostTiling.to(like.device(), at::kByte, true, true);
-    plan->hostMetadata.resize(inputs.size());
-    plan->deviceMetadata.resize(inputs.size());
-    for (size_t i = 0; i < inputs.size(); ++i) {
-        if (!inputs[i].defined || !inputs[i].cpu) continue;
-        // Snapshot metadata values; callers may mutate the original CPU Tensor.
-        plan->hostMetadata[i] = inputTensors[i].to(at::kLong).clone().pin_memory();
-        plan->deviceMetadata[i] = plan->hostMetadata[i].to(like.device(), at::kLong, true, true);
-    }
+    auto plan = std::make_shared<TilingResult>(
+        CalcTilingParams(name, inputs, outputs, attributes, 65536));
     if (plans.size() >= 128) plans.clear();
     plans.emplace(std::move(key), plan);
     return plan;
@@ -636,15 +609,18 @@ void RunKdaKernel(const char *name, const OptionalTensors &inputList, at::Tensor
                     "direct-launch outputs must be contiguous on the input NPU device");
     }
     auto stream = c10_npu::getCurrentNPUStream().stream(false);
-    auto prepared = GetCachedTiling(name, like, stream, inputs, GetTensorMetadata(inputs), GetTensorMetadata(outputs), attributes);
-    const auto &plan = prepared->raw;
-    for (size_t i = 0; i < inputs.size(); ++i) {
-        if (prepared->deviceMetadata[i].defined()) inputs[i] = prepared->deviceMetadata[i];
+    auto prepared = GetCachedTiling(name, like, GetTensorMetadata(inputs), GetTensorMetadata(outputs), attributes);
+    const auto &plan = *prepared;
+    Tensors hostMetadata;
+    for (auto &input : inputs) {
+        if (!input.defined() || !input.device().is_cpu()) continue;
+        // Own a snapshot until the asynchronous metadata copy is submitted.
+        hostMetadata.push_back(input.to(at::kLong).clone().pin_memory());
+        input = hostMetadata.back().to(like.device(), at::kLong, true, true);
     }
     auto workspace = at::empty({static_cast<int64_t>(plan.workspaceBytes)}, like.options().dtype(at::kByte));
-    const auto &tiling = prepared->deviceTiling;
-    std::array<uint8_t *, 32> pointers{};
-    std::array<uint8_t, 32> inputTypes{};
+    uint8_t *pointers[32]{};
+    uint8_t inputTypes[32]{};
     size_t position = 0;
     TORCH_CHECK(inputs.size() + outputs.size() + 2 <= 32, "too many launch arguments");
     for (const auto &input : inputs) {
@@ -656,12 +632,11 @@ void RunKdaKernel(const char *name, const OptionalTensors &inputList, at::Tensor
     }
     for (const auto &output : outputs) pointers[position++] = GetTensorPointer(output);
     pointers[position++] = GetTensorPointer(workspace);
-    pointers[position] = GetTensorPointer(tiling);
     // Own all buffers until the torch_npu dispatch queue has submitted the launch.
     auto call = [blocks = plan.blocks, key = plan.key, stream, launch, pointers, inputTypes,
-                 inputs, outputs, workspace, prepared]() -> int {
-        launch(blocks, key, stream, pointers.data(), prepared->raw.data.data(),
-               prepared->raw.data.size(), inputTypes.data());
+                 inputs, outputs, workspace, hostMetadata, prepared]() -> int {
+        launch(blocks, key, stream, pointers, prepared->data.data(),
+               prepared->data.size(), inputTypes);
         return 0;
     };
     at_npu::native::OpCommand::RunOpApi(name, call);
@@ -726,38 +701,6 @@ at::Tensor ToHeadMajor(const at::Tensor &value, bool packed, bool sequenceMajor)
     return (sequenceMajor ? value.transpose(1, 2) : value).contiguous();
 }
 
-// Keep the original Python atexit ordering without adding a package wrapper.
-// Register on the first NPU call, after torch_npu has installed its exit hooks.
-void RegisterCacheCleanup()
-{
-    static std::atomic<bool> installed{false};
-    if (installed.load(std::memory_order_acquire)) return;
-    const auto gil = PyGILState_Ensure();
-    if (installed.load(std::memory_order_relaxed)) {
-        PyGILState_Release(gil);
-        return;
-    }
-    static PyMethodDef method = {"_clear_kda_cache", [](PyObject *, PyObject *) -> PyObject * {
-        try {
-            ClearTilingCache();
-        } catch (const std::exception &error) {
-            PyErr_SetString(PyExc_RuntimeError, error.what());
-            return nullptr;
-        }
-        Py_RETURN_NONE;
-    }, METH_NOARGS, nullptr};
-    auto *module = PyImport_ImportModule("atexit");
-    auto *callback = PyCFunction_NewEx(&method, nullptr, nullptr);
-    auto *registered = module && callback ? PyObject_CallMethod(module, "register", "O", callback) : nullptr;
-    const bool success = registered != nullptr;
-    Py_XDECREF(registered);
-    Py_XDECREF(callback);
-    Py_XDECREF(module);
-    if (success) installed.store(true, std::memory_order_release);
-    if (!success) PyErr_Clear();
-    PyGILState_Release(gil);
-    TORCH_CHECK(success, "chunk_kda_fwd: cannot register cache cleanup before NPU shutdown");
-}
 } // namespace
 
 ForwardResult chunk_kda_fwd_npu(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
@@ -770,7 +713,6 @@ ForwardResult chunk_kda_fwd_npu(const at::Tensor &q, const at::Tensor &k, const 
     TORCH_CHECK_VALUE(layout == "BSND" || layout == "BNSD" || layout == "TND" || layout == "NTD",
                 "chunk_kda_fwd: unsupported layout ", layout);
     ValidateKdaForward(MakeInputList({q, k, v, g, beta}), layout, chunk);
-    RegisterCacheCleanup();
     c10::OptionalDeviceGuard guard(q.device());
     const bool packed = q.dim() == 3;
     const bool sequenceMajor = layout == "BSND" || layout == "TND";
