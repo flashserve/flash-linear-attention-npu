@@ -168,7 +168,8 @@ __aicore__ inline void CopyNzToL1(LocalTensor<bfloat16_t> l1, LocalTensor<bfloat
 }
 
 
-// L0C is fp32 NZ. ROW_MAJOR Fixpipe writes row-major ND into the selected AIV UB.
+// L0C is FP32 NZ. Write row-major ND to one AIV or split the rows across both.
+template <bool SplitM = false>
 __aicore__ inline void FixpipeFp32Ub(LocalTensor<float> ub, LocalTensor<float> l0C, int m, int n, uint8_t subBlk = 0)
 {
     AscendC::FixpipeParamsArch3510<AscendC::CO2Layout::ROW_MAJOR> p;
@@ -177,7 +178,7 @@ __aicore__ inline void FixpipeFp32Ub(LocalTensor<float> ub, LocalTensor<float> l
     p.srcStride = static_cast<uint16_t>(m);
     p.dstStride = static_cast<uint32_t>(n);
     p.quantPre = QuantMode_t::NoQuant;
-    p.dualDstCtl = 0;
+    p.dualDstCtl = SplitM ? 0b01 : 0;
     p.subBlockId = (subBlk != 0);
     p.isChannelSplit = false;
     p.params.ndNum = 1;
@@ -221,30 +222,15 @@ __aicore__ inline void FixpipeBf16L1(LocalTensor<bfloat16_t> l1, LocalTensor<flo
 }
 
 
-// [m, n] L0C, m is a multiple of 32. Each call writes m/2 rows to one AIV.
-// dualDstCtl 0b01 would split M in one instruction, but it rejects F322BF16
-// (aicore 169: fixpipe parameter invalid). The cast stays on each call.
-// scale == 0 keeps a plain cast. A nonzero scale is applied in the fixpipe
-// (fp32 multiply, then bf16), so the vector core does not scale o again.
-__aicore__ inline void FixpipeHalfBf16(LocalTensor<bfloat16_t> ub, LocalTensor<float> l0C, int m, int n,
-                                       float scale = 0.f)
+// Dual destination requires NoQuant. Cast the two halves with separate calls.
+__aicore__ inline void FixpipeHalfBf16(LocalTensor<bfloat16_t> ub, LocalTensor<float> l0C, int m, int n)
 {
     FixpipeParamsArch3510<CO2Layout::ROW_MAJOR> p;
     p.nSize = static_cast<uint16_t>(n);
     p.mSize = static_cast<uint16_t>(m / 2);
     p.srcStride = static_cast<uint16_t>(m);
     p.dstStride = static_cast<uint32_t>(n);
-    if (scale == 0.f) {
-        p.quantPre = QuantMode_t::F322BF16;
-    } else {
-        p.quantPre = QuantMode_t::QF322BF16_PRE;
-        union {
-            float f;
-            uint32_t u;
-        } bits;
-        bits.f = scale;
-        p.deqScalar = static_cast<uint64_t>(bits.u);
-    }
+    p.quantPre = QuantMode_t::F322BF16;
     p.dualDstCtl = 0;
     p.isChannelSplit = false;
     p.params.ndNum = 1;
