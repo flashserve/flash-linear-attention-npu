@@ -331,3 +331,6 @@ by the rescaled query, so only the upper exponent clamp is retained.
 This does not guarantee exact preservation of very small historical terms.
 The ordinary gate clamps, non-SAFE_GATE path, Cube grouping and workspace
 are unchanged. The reference shift uses the existing FP32 Adds operation.
+
+> A2/A3 K=V=256/C64 整体前向扩展与验证状态见 [KV256 前向说明](kv256_forward.md)；
+> 以下原 K64/K128 路径约束保留，新范围以该说明为准。

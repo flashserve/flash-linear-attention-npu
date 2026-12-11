@@ -45,6 +45,11 @@ struct ChunkKdaFwdFinalizeTilingData {
     bool isVarLen;
     bool outputSequenceMajor;
     bool stateVFirst;
+    uint32_t keyDim;
+    uint32_t valueDim;
+    uint64_t p32WorkspaceOffset;
+    bool p32PairFallback;
+    bool p32HeadOnly;
 };
 
 struct FinalizeChunk {

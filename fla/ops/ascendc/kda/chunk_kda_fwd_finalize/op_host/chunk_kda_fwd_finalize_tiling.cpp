@@ -1,5 +1,6 @@
 #include "chunk_kda_fwd_finalize_tiling.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -27,6 +28,8 @@ struct FinalizeShape {
     uint64_t batch = 0;
     uint64_t heads = 0;
     uint64_t seqLen = 0;
+    int64_t keyDim = 0;
+    int64_t valueDim = 0;
     bool packed = false;
     bool sequenceMajor = false;
 };
@@ -111,8 +114,14 @@ bool ResolveInputs(gert::TilingContext *context, FinalizeShape &info)
     const gert::Shape &vShape = vNew->GetOriginShape();
     const gert::Shape &hShape = h->GetOriginShape();
     const gert::Shape &oShape = out->GetOriginShape();
+    if (qShape.GetDimNum() == 0 || vShape.GetDimNum() == 0) return false;
+    info.keyDim = qShape.GetDim(qShape.GetDimNum()-1);
+    info.valueDim = vShape.GetDim(vShape.GetDimNum()-1);
+    const bool general = context->GetInputDesc(FINALIZE_INPUT_QG_SCALED)->GetDataType() == ge::DT_FLOAT;
+    if ((!general && (info.keyDim != 128 || info.valueDim != 128)) ||
+        (general && (info.keyDim != 256 || info.valueDim != 256))) return false;
     if (info.packed) {
-        if (qShape.GetDimNum() != 3 || qShape.GetDim(2) != 128) {
+        if (qShape.GetDimNum() != 3) {
             return false;
         }
         info.batch = 1;
@@ -120,9 +129,9 @@ bool ResolveInputs(gert::TilingContext *context, FinalizeShape &info)
         info.seqLen = static_cast<uint64_t>(qShape.GetDim(1));
         const bool vShapeValid =
             HasShape(vShape, {static_cast<int64_t>(info.heads),
-                              static_cast<int64_t>(info.seqLen), 128}) ||
+                              static_cast<int64_t>(info.seqLen), info.valueDim}) ||
             HasShape(vShape, {1, static_cast<int64_t>(info.heads),
-                              static_cast<int64_t>(info.seqLen), 128});
+                              static_cast<int64_t>(info.seqLen), info.valueDim});
         if (!HasShape(aShape, {static_cast<int64_t>(info.heads),
                                static_cast<int64_t>(info.seqLen), 64}) ||
             !vShapeValid) {
@@ -130,11 +139,11 @@ bool ResolveInputs(gert::TilingContext *context, FinalizeShape &info)
         }
         return info.sequenceMajor
             ? HasShape(oShape, {static_cast<int64_t>(info.seqLen),
-                                static_cast<int64_t>(info.heads), 128})
+                                static_cast<int64_t>(info.heads), info.valueDim})
             : HasShape(oShape, {static_cast<int64_t>(info.heads),
-                                static_cast<int64_t>(info.seqLen), 128});
+                                static_cast<int64_t>(info.seqLen), info.valueDim});
     }
-    if (qShape.GetDimNum() != 4 || qShape.GetDim(3) != 128) {
+    if (qShape.GetDimNum() != 4) {
         return false;
     }
     info.batch = static_cast<uint64_t>(qShape.GetDim(0));
@@ -145,16 +154,16 @@ bool ResolveInputs(gert::TilingContext *context, FinalizeShape &info)
                            static_cast<int64_t>(info.seqLen), 64}) ||
         !HasShape(vShape, {static_cast<int64_t>(info.batch),
                            static_cast<int64_t>(info.heads),
-                           static_cast<int64_t>(info.seqLen), 128})) {
+                           static_cast<int64_t>(info.seqLen), info.valueDim})) {
         return false;
     }
     return info.sequenceMajor
         ? HasShape(oShape, {static_cast<int64_t>(info.batch),
                             static_cast<int64_t>(info.seqLen),
-                            static_cast<int64_t>(info.heads), 128})
+                            static_cast<int64_t>(info.heads), info.valueDim})
         : HasShape(oShape, {static_cast<int64_t>(info.batch),
                             static_cast<int64_t>(info.heads),
-                            static_cast<int64_t>(info.seqLen), 128});
+                            static_cast<int64_t>(info.seqLen), info.valueDim});
 }
 
 bool ResolveSequenceInfo(gert::TilingContext *context,
@@ -218,8 +227,10 @@ bool ResolveSequenceInfo(gert::TilingContext *context,
         return false;
     }
     totalChunks = 0;
+    const bool allowEmpty=info.keyDim==256 && info.valueDim==256 && platform_ascendc::PlatformAscendC(context->GetPlatformInfo()).GetCurNpuArch()==NpuArch::DAV_2201;
     for (uint64_t seq = 0; seq < seqNum; ++seq) {
-        if (lengths[seq + 1] <= lengths[seq] ||
+        if (lengths[seq + 1] < lengths[seq] ||
+            (lengths[seq + 1] == lengths[seq] && !allowEmpty) ||
             lengths[seq + 1] > static_cast<int64_t>(info.seqLen)) {
             OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             context->GetNodeName(), "cu_seqlens", std::to_string(seq),
@@ -228,7 +239,7 @@ bool ResolveSequenceInfo(gert::TilingContext *context,
         }
         const uint64_t length = static_cast<uint64_t>(
             lengths[seq + 1] - lengths[seq]);
-        totalChunks += (length - 1) / FINALIZE_CHUNK_ROWS + 1;
+        totalChunks += (length + FINALIZE_CHUNK_ROWS - 1) / FINALIZE_CHUNK_ROWS;
         if (totalChunks > std::numeric_limits<uint32_t>::max()) {
             return false;
         }
@@ -249,7 +260,7 @@ bool ResolveSequenceInfo(gert::TilingContext *context,
     for (uint64_t seq = 0; seq < seqNum; ++seq) {
         const uint64_t length = static_cast<uint64_t>(
             lengths[seq + 1] - lengths[seq]);
-        const uint64_t chunks = (length - 1) / FINALIZE_CHUNK_ROWS + 1;
+        const uint64_t chunks = (length + FINALIZE_CHUNK_ROWS - 1) / FINALIZE_CHUNK_ROWS;
         for (uint64_t chunk = 0; chunk < chunks; ++chunk) {
             if (pairs[offset] != static_cast<int64_t>(seq) ||
                 pairs[offset + 1] != static_cast<int64_t>(chunk)) {
@@ -286,10 +297,12 @@ ge::graphStatus Tiling4ChunkKdaFwdFinalize(gert::TilingContext *context)
 
         return ge::GRAPH_FAILED;
     }
+    const auto *qDesc = context->GetInputDesc(FINALIZE_INPUT_QG_SCALED);
+    const bool general = qDesc != nullptr && qDesc->GetDataType() == ge::DT_FLOAT;
     const char *dtypeInputNames[] = {"qg_scaled", "Aqk", "v_new", "h"};
     for (size_t index = 0; index <= FINALIZE_INPUT_H; ++index) {
         const auto *desc = context->GetInputDesc(index);
-        if (desc == nullptr || desc->GetDataType() != ge::DT_BF16) {
+        if (desc == nullptr || desc->GetDataType() != (general ? ge::DT_FLOAT : ge::DT_BF16)) {
             const std::string actual = desc == nullptr
                 ? std::string("nullptr")
                 : ge::TypeUtils::DataTypeToSerialString(desc->GetDataType());
@@ -300,7 +313,9 @@ ge::graphStatus Tiling4ChunkKdaFwdFinalize(gert::TilingContext *context)
         }
     }
     const auto *outputDesc = context->GetOutputDesc(0);
-    if (outputDesc == nullptr || outputDesc->GetDataType() != ge::DT_BF16 ||
+    if (outputDesc == nullptr || (outputDesc->GetDataType() != ge::DT_BF16 &&
+        !(general && (outputDesc->GetDataType() == ge::DT_FLOAT16 ||
+                      outputDesc->GetDataType() == ge::DT_FLOAT))) ||
         !ResolveInputs(context, info) || info.batch == 0 || info.heads == 0 ||
         info.seqLen == 0 ||
         info.batch > std::numeric_limits<uint32_t>::max() ||
@@ -358,7 +373,7 @@ ge::graphStatus Tiling4ChunkKdaFwdFinalize(gert::TilingContext *context)
     const auto &h = context->GetInputShape(FINALIZE_INPUT_H)->GetOriginShape();
     const int64_t hBatch = static_cast<int64_t>(info.batch);
     if (!HasShape(h, {hBatch, static_cast<int64_t>(totalChunks),
-                      static_cast<int64_t>(info.heads), 128, 128})) {
+                      static_cast<int64_t>(info.heads), *stateVFirst ? info.valueDim : info.keyDim, *stateVFirst ? info.keyDim : info.valueDim})) {
         OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
             context->GetNodeName(), "h", "C=" + std::to_string(totalChunks),
             "h 必须为 [B,C,HV,128,128]");
@@ -367,6 +382,7 @@ ge::graphStatus Tiling4ChunkKdaFwdFinalize(gert::TilingContext *context)
 
     const auto platform = platform_ascendc::PlatformAscendC(
         context->GetPlatformInfo());
+    if (general && platform.GetCurNpuArch() != NpuArch::DAV_2201) return ge::GRAPH_FAILED;
     const bool isNonArch22 =
         platform.GetCurNpuArch() == NpuArch::DAV_3510 ||
         platform.GetCurNpuArch() == NpuArch::DAV_9201;
@@ -380,7 +396,49 @@ ge::graphStatus Tiling4ChunkKdaFwdFinalize(gert::TilingContext *context)
     scheduleContext.headGroupSize = isNonArch22 ? 0 : FINALIZE_A2A3_HEAD_GROUP_SIZE;
     scheduleContext.isVarLen = isVarLen;
     ChunkKdaFwdFinalizeSchedule schedule;
-    if (!ChunkKdaFwdFinalizeTilingProcessor(scheduleContext).Process(schedule)) {
+    uint64_t p32WorkspaceOffset = 0;
+    bool p32Path = false;
+    bool p32HeadOnly = false;
+    if (general) {
+        p32Path = !*stateVFirst && info.keyDim==256 && info.valueDim==256 &&
+            info.heads * 256 <= std::numeric_limits<uint32_t>::max()/4;
+        if (!p32Path) return ge::GRAPH_FAILED;
+        {
+
+            const uint64_t tiles = (info.valueDim + 63) / 64;
+            const uint64_t limit = std::numeric_limits<uint32_t>::max();
+            if (info.heads > limit / tiles || info.batch > limit / (info.heads * tiles) ||
+                totalChunks == 0 || totalChunks > limit / (info.batch * info.heads * tiles) ||
+                platform.GetCoreNumAic() == 0) return ge::GRAPH_FAILED;
+            const uint64_t work = info.batch * totalChunks * info.heads * tiles;
+            schedule.usedCoreNum = static_cast<uint32_t>(
+                std::min(work, static_cast<uint64_t>(platform.GetCoreNumAic())));
+            schedule.headsPerPartition = 1;
+            schedule.chunkWorkItems = work;
+            // Mapping freeze (Phase 3 device pairing): head-only resident wins
+            // when chunk-head works are plentiful; V-split wins on low-work
+            // shapes (its extra V parallelism).
+            const uint64_t headOnlyWorks = info.batch * totalChunks * info.heads;
+            p32HeadOnly = headOnlyWorks >=
+                (platform.GetCoreNumAic() / 2 < 8 ? 8 : platform.GetCoreNumAic() / 2);
+            // Two 16 KiB FP32 result slots per core, selected by generation%2.
+            const uint64_t perCore = 2ULL * 64U * 64U * sizeof(float);
+            const uint64_t systemBytes = platform.GetLibApiWorkSpaceSize();
+            if (schedule.usedCoreNum == 0 ||
+                perCore > std::numeric_limits<uint64_t>::max() / schedule.usedCoreNum ||
+                systemBytes >
+                    std::numeric_limits<uint64_t>::max() -
+                        static_cast<uint64_t>(schedule.usedCoreNum) * perCore)
+                return ge::GRAPH_FAILED;
+            schedule.workspaceBytes =
+                systemBytes + static_cast<uint64_t>(schedule.usedCoreNum) * perCore;
+            // asc_opc passes usrWorkspace to the kernel: the parameter already
+            // skips the system prefix (same verified convention as FwdH c8).
+            // The kernel must add this offset to the raw parameter, never to
+            // GetUserWorkspace(...) again.
+            p32WorkspaceOffset = 0;
+        }
+    } else if (!ChunkKdaFwdFinalizeTilingProcessor(scheduleContext).Process(schedule)) {
         OP_LOGE_WITHOUT_REPORT(context->GetNodeName(),
             "%s: chunk-first/head 分核或 workspace 规划失败。", __func__);
 
@@ -398,6 +456,15 @@ ge::graphStatus Tiling4ChunkKdaFwdFinalize(gert::TilingContext *context)
     tiling.set_isVarLen(isVarLen);
     tiling.set_outputSequenceMajor(info.sequenceMajor);
     tiling.set_stateVFirst(*stateVFirst);
+    tiling.set_keyDim(info.keyDim);
+    tiling.set_valueDim(info.valueDim);
+    tiling.set_p32WorkspaceOffset(p32WorkspaceOffset);
+    // Same-L0C accumulation is the production default. The pair fallback
+    // (C0=QH/C1=AV, two products per GM slot, AIV add) stays selectable via
+    // this tiling flag if the frozen precision policy ever requires it; the
+    // workspace must then double per core (see Finalize P32 design).
+    tiling.set_p32PairFallback(false);
+    tiling.set_p32HeadOnly(p32HeadOnly);
     const uint64_t minimumChunksPerCore =
         schedule.chunkWorkItems / schedule.usedCoreNum;
     const uint64_t moverMinimumChunksPerCore = isVarLen
@@ -408,10 +475,11 @@ ge::graphStatus Tiling4ChunkKdaFwdFinalize(gert::TilingContext *context)
         minimumChunksPerCore >= moverMinimumChunksPerCore;
     using namespace KdaFinalize;
     const uint64_t tilingKey = GET_TPL_TILING_KEY(
-        static_cast<uint64_t>(useAivInputMover ? 1 : 0));
+        static_cast<uint64_t>(useAivInputMover ? 1 : 0),
+        static_cast<uint64_t>(p32Path ? 1 : 0));
     context->SetTilingKey(tilingKey);
-    OP_LOGD(context->GetNodeName(), "tilingKey: %lu, useAivInputMover: %d",
-            static_cast<unsigned long>(tilingKey), useAivInputMover);
+    OP_LOGD(context->GetNodeName(), "tilingKey: %lu, useAivInputMover: %d, p32Path: %d",
+            static_cast<unsigned long>(tilingKey), useAivInputMover, p32Path);
     context->SetBlockDim(schedule.usedCoreNum);
     if (useAivInputMover &&
         context->SetScheduleMode(FINALIZE_MIX_BATCH_MODE) != ge::GRAPH_SUCCESS) {
