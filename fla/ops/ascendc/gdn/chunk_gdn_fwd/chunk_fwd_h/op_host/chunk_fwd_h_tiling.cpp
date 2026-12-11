@@ -17,6 +17,8 @@
 #include <cstring>
 
 #include "chunk_fwd_h_tiling.h"
+#include "../op_kernel/chunk_fwd_h_cp_plan.h"
+#include "chunk_fwd_h_cp_planner.h"
 #include <register/op_impl_registry.h>
 #include "tiling_base/data_copy_transpose_tiling.h"
 #include "tiling_base/tiling_templates_registry.h"
@@ -259,7 +261,7 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
         ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201;
 
     using namespace GDN;
-    const uint64_t tilingKey = GET_TPL_TILING_KEY(
+    uint64_t tilingKey = GET_TPL_TILING_KEY(
         gateDtypeToken,
         static_cast<uint64_t>(logicalVDim),
         static_cast<uint64_t>(useGk ? 1 : 0),
@@ -268,6 +270,43 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
         static_cast<uint64_t>(stateVFirst ? 1 : 0),
         static_cast<uint64_t>(storeFinalState ? 1 : 0),
         static_cast<uint64_t>(denseT16Eligible ? 1 : 0));
+    GDN::FwdHCpPlan cp{};
+    const auto *cpList=attrPtr->GetListInt(13);
+    const uint64_t effectiveSequences=tilingCtx.hasCuSeqlens ? tilingCtx.cuSeqlensDim0-1 : logicalBatch;
+    bool hasEmpty=false;
+    const auto *counts=attrPtr->GetListInt(ATTR_SEQ_CHUNK_COUNTS_IDX);
+    if(counts) for(size_t i=0;i<counts->GetSize();++i) if(counts->GetData()[i]==0) hasEmpty=true;
+    const bool cpDomain=!hasEmpty && ascendcPlatform.GetCurNpuArch()==NpuArch::DAV_3510 &&
+        layoutValue==GDN::FwdHLayout::BNSD && (useGk || logicalVHeads/logicalKHeads<=16);
+    const bool expectCp=cpDomain && chunk_fwd_h_t01::UseCp(effectiveSequences,logicalVHeads,tilingCtx.aicCoreNum);
+    if (cpList && cpList->GetSize()) {
+        if (cpList->GetSize()!=GDN::FWD_H_CP_PLAN_WORDS || !expectCp) return ge::GRAPH_FAILED;
+        std::memcpy(&cp,cpList->GetData(),sizeof(cp));
+        if (cp.aic!=tilingCtx.aicCoreNum || cp.sequences!=static_cast<int64_t>(effectiveSequences) ||
+            cp.stage<1 || cp.stage>3 || cp.segments<1 || cp.segments>32 || cp.heads<1 || cp.heads>8)
+            return ge::GRAPH_FAILED;
+        const auto wave=chunk_fwd_h_t01::PlanWave(cp.bos,cp.eos,cp.chunkOffset,cp.headBegin,
+                                                 logicalVHeads,tilingCtx.aicCoreNum,cp.segments);
+        for (uint32_t segment=0;segment<=wave.segments;++segment)
+            if (cp.boundary[segment]!=static_cast<int64_t>(wave.boundary[segment])) return ge::GRAPH_FAILED;
+        if (cp.initOffset!=static_cast<int64_t>(wave.workspace.initial) ||
+            cp.rightOffset!=static_cast<int64_t>(wave.workspace.right) ||
+            cp.guardOffset!=static_cast<int64_t>(wave.workspace.guard) ||
+            cp.bytes<static_cast<int64_t>(wave.workspace.total) || cp.bytes>200000000)
+            return ge::GRAPH_FAILED;
+        blockDim=cp.stage==1 ? wave.scanBlocks : cp.stage==2 ? wave.prefixBlocks : wave.replayBlocks;
+        if (!blockDim) return ge::GRAPH_FAILED;
+        workspaceSize=tilingCtx.libApiWorkSpaceSize;
+        tilingKey=GET_TPL_TILING_KEY(static_cast<uint64_t>(CHUNK_FWD_H_TPL_BF16),
+                                   uint64_t(0),uint64_t(0),uint64_t(0),uint64_t(0),uint64_t(0),uint64_t(0),uint64_t(0));
+        OP_LOGD(context->GetNodeName(),"CP stage=%ld S=%ld AIC=%ld Q=%lu key=%lu",cp.stage,cp.segments,
+                cp.aic,effectiveSequences*logicalVHeads,tilingKey);
+    } else if (expectCp) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "cp_plan",
+            "CP route requires the internal Scan/Prefix/Replay launcher; received an empty plan");
+        return ge::GRAPH_FAILED;
+    }
+    tiling.set_cpPlan(reinterpret_cast<int64_t *>(&cp));
     context->SetTilingKey(tilingKey);
     OP_LOGD(context->GetNodeName(), "tilingKey: %lu", static_cast<unsigned long>(tilingKey));
 

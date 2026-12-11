@@ -116,3 +116,38 @@ python3 tests/atk/chunk_fwd_h/gen_chunk_fwd_h.py \
 ```
 
 冻结 JSON 的 case id、`case_key` 和 seed 由生成器固定；修改矩阵后需要重建并复核三份 JSON。
+
+## A5 CP 首段融合验证（2026-12-10）
+
+本轮使用外部冻结的 accuracy200.json 和 checks20.json，通过公开 Stable-ABI 入口和
+原 ATK mixed_tolerance_bm 标杆验证，未更改值域或容差。设备为 28 AIC / 56 AIV 的
+Ascend950PR，CANN 9.2.0-beta.2。CP 保留独立 key 266 和半核准入；中间段用原递推
+两遍生成 R/M，首段正式计算后不重放；全部 Vector 算术采用 VF。
+
+200 例精度、518 项输出比较全部通过；20 例各 50 次重复全部逐位一致；同 20 例的
+instrumented mssanitizer 共 66 次 kernel 检查均无错误。8 组独立输入双 stream 检查
+通过。主 case 不含正式输出的显存峰值增量为 38MiB，同口径基线为 54MiB。
+
+B=1、HV=8、T=11264、K=V=128、BT=64 的 12 个 g/gk、gate/state dtype 模型配置，
+在上述门禁通过后用 msprof 测量：5 次预热、20 次采样，每次调用全部目标 kernel 的
+Task Duration(us) 求和取中位数。g-only HK=4，gk-only HK=8；exp2、VK 布局、输出 final。
+最终按 70/35/35/36 chunk 分四段，三阶段 blockDim 为 24/16/24。
+基线 535.685–571.443μs，CP 363.643–380.157μs，逐例加速 1.462–1.515×。
+12 组中 4 组达到 1.5×，全部未达到延迟减半；性能目标未全部满足。
+次级 ACL event 口径加速约 1.17–1.26×，不替代上述 kernel 口径。
+
+CPU 规划回归可在仓库根执行，不依赖 CANN：
+
+```sh
+g++ -std=c++17 -O2 \
+  -I fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_host \
+  tests/atk/chunk_fwd_h/host/cp_planner_test.cpp -o /tmp/chunk_fwd_h_cp_planner_test
+/tmp/chunk_fwd_h_cp_planner_test
+```
+
+本轮冻结验收资产 SHA256（与仓内默认用例矩阵分开）：
+
+- accuracy200.json：`a0833e919d3d660065eb1285230600180348b68b3b0876c087abd3dd9141ca49`
+- checks20.json：`36aa0d52f2fc96f2d5f8f0d63c7bcd58c2a072bcf1aaf6e35a54d178c03b0015`
+
+A2/A3 编译、双平台 NPU CI 和 GDN Example/ST 未在本轮执行，不能由上述 A5 单算子结果代替。

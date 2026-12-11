@@ -10,6 +10,7 @@
 #include "chunk_fwd_h_struct.h"
 
 #include <cstdint>
+#include "chunk_fwd_h_cp_plan.h"
 
 #include "kernel_operator.h"
 
@@ -186,6 +187,12 @@ struct FwdHRuntimeTiling {
     // 也降级通用路径，保证 kernel 分派与 host 资源形状（blockDim/workspace）
     // 恒一致。
     uint32_t gatedEngine = 0;
+    bool cpReplay=false, cpBoundaryUpdate=false;
+    uint32_t cpSummaryPass=0;
+    uint32_t cpSegment=0;
+    FwdHCpPlan cpPlan{};
+    GM_ADDR cpInitial=nullptr;
+
 };
 
 struct FwdHKernelArgs {
