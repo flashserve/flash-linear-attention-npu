@@ -82,6 +82,7 @@ aclnnStatus aclnnSolveTri(
    - `bsnd`: 输入 shape 为 `[B, S, H, chunkSize]`，单 chunk 内数据不连续
    - `tnd`: 输入 shape 为 `[total_T, H, chunkSize]`，需配合 cu_seqlens 和 chunk_indices 使用，单 chunk 内数据不连续
 4. **变长模式**：当 layout 为 "tnd" 时，cu_seqlens 和 chunk_indices 必须提供，数据类型为 INT64
+5. **定长模式**：使用定长布局时，`cuSeqlens` 和 `chunkIndices` 必须均为 `nullptr`。`bhtd` 是 `bnsd` 的兼容别名，也适用此约束。
 
 ## 输出说明
 
