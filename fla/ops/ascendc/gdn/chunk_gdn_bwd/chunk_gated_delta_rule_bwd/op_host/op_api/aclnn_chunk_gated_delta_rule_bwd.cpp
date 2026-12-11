@@ -523,8 +523,11 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
         OP_LOGE_WITH_INVALID_INPUT(OP_NAME, params.gRaw == nullptr ? "gRaw" : "aLog");
         return ACLNN_ERR_PARAM_NULLPTR;
     }
-    if (!params.useGateInKernel && (params.gRaw != nullptr || params.dALogOut != nullptr ||
-                                    params.dDtBiasOut != nullptr)) {
+    if (!params.useGateInKernel && params.gRaw != nullptr) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "gRaw", "requires useGateInKernel=true");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (!params.useGateInKernel && (params.dALogOut != nullptr || params.dDtBiasOut != nullptr)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "gate gradients", "require raw gate");
         return ACLNN_ERR_PARAM_INVALID;
     }

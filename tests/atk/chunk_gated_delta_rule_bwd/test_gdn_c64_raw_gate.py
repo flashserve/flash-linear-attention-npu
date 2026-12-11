@@ -75,3 +75,24 @@ def test_gdn_c64_raw_gate(dtype, packed, use_bias, negative_tail):
         torch.testing.assert_close(actual.cpu(), expected.float(), rtol=1e-4, atol=1e-6)
     if not use_bias:
         assert fused[7] is None
+
+
+@pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="set GDN_TEST_DEVICE for NPU execution")
+@pytest.mark.parametrize("raw_dtype", (torch.float32, torch.float16))
+def test_backward_dispatch_rejects_raw_gate_when_disabled(raw_dtype):
+    import torch_npu  # noqa: F401
+    from fla_npu.ops.ascendc import _stable
+
+    device = torch.device(os.environ["GDN_TEST_DEVICE"])
+    if not torch.npu.get_device_name(device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93")):
+        pytest.skip("DAV_2201 is required")
+    q = torch.zeros((1, 1, 64, 128), dtype=torch.float16, device=device)
+    g = torch.zeros((1, 64, 1), dtype=torch.float32, device=device)
+    a = torch.zeros((1, 1, 64, 64), dtype=q.dtype, device=device)
+    do = q.transpose(1, 2).contiguous()
+    args = (q, q, q, g, g, a, do, None, None, None, None, None, None, None, None, None,
+            1, 1.0, 64, False, False, False, False, False, _stable._current_stream_ptr())
+    dispatch = _stable._op("npu_chunk_gated_delta_rule_bwd")
+    assert dispatch(*args, None)[4].dtype == g.dtype
+    with pytest.raises(RuntimeError, match=r"(?s)161002.*gRaw.*useGateInKernel=true"):
+        dispatch(*args, g.to(raw_dtype))
