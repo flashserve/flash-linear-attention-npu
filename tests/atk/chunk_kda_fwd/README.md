@@ -65,3 +65,19 @@ python3 tests/atk/chunk_kda_fwd/negative_chunk32_guards.py
 ```
 
 性能、确定性、mssanitizer 和用例生成均通过统一脚本的对应 `-scope` 执行。
+
+
+## 前向 V2 路由验证
+
+验证版本为 `a3a4fc60`，基线为 `60baadd8`，实测平台为 Ascend950PR。关联 [#1589](https://github.com/flashserve/flash-linear-attention-npu/issues/1589)。
+
+- `atk_chunk_kda_fwd.json` 使用 CPU FP64 标杆和 `mixed_tolerance_bm` 完成全量精度测试。92 例全部通过，其中 `chunk64` 48 例、`chunk32` 44 例。
+- 54 例同输入对比的注意力输出及用例请求的最终状态均通过 `atol=rtol=1e-3` 的容差检查。路由 trace 验证了 FP16、`K=V=64` 和 `chunk64` 空序列的 V1 回退。
+- 性能对比使用同一套算子二进制。每例预热 2 次、采样 5 次，按 `msprof` 的 `Task Duration(us)` 汇总每次调用的设备算子耗时后取中位数。切换到 V2 的 49 例全部提速，耗时降幅为 49.68%～97.43%，降幅中位数为 74.78%。
+
+| BF16、B=1、H=16、K=V=128、chunk64 | V1（us） | V2（us） | 耗时降幅 |
+| --- | ---: | ---: | ---: |
+| dense，T=64 | 67.98 | 26.28 | 61.34% |
+| dense，T=9604 | 5472.19 | 1032.84 | 81.13% |
+| dense，T=12288 | 5332.88 | 1312.79 | 75.38% |
+| `cu_seqlens=[0, 12288]`，T=12288 | 7017.29 | 1317.15 | 81.23% |
