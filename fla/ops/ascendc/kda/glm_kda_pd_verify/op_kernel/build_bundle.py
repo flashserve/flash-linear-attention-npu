@@ -21,7 +21,7 @@ def arguments(fp32):
     bf,fp,ix=tla.BFloat16,tla.Float32,tla.Int32
     types=(bf,bf,bf,bf,bf,bf,fp,fp,fp,fp if fp32 else bf,ix,ix,ix,fp,bf,bf,bf,bf,tla.UInt8)
     tensors=[make_fake_tensor(t,(128,),(1,),layout_tag=tla.arch.VectorLayout).mark_compact_shape_dynamic(0) for t in types]
-    return tensors+[tla.Int32(1),tla.Int32(6),*[tla.Int64(1) for _ in range(5)],tla.Float32(-5.),tla.Float32(1e-6)]
+    return tensors+[tla.Int32(1),tla.Int32(6),*[tla.Int64(1) for _ in range(18)],tla.Float32(-5.),tla.Float32(1e-6)]
 
 
 def validate(manifest):
@@ -31,21 +31,21 @@ def validate(manifest):
         raise ValueError('Expected ordinary Verify C1V2 entry')
     expected=[]
     offset=0
-    for logical in range(28):
+    for logical in range(41):
         if logical<19:
             for field in FIELDS:
                 expected.append((logical,field,offset,8,'memref_field'))
                 offset+=8
         else:
-            width=8 if 21<=logical<=25 else 4
+            width=8 if 21<=logical<=38 else 4
             expected.append((logical,None,offset,width,'scalar'))
             offset+=width
     actual=[(x['logical_index'],x['field'],x['offset'],x['storage_size'],x['kind']) for x in abi['arguments']]
-    if abi['schema_version']!=4 or abi['total_size']!=2032 or actual!=expected:
-        raise ValueError('Compiler ABI differs from the validated 19-vector + 9-scalar schema')
+    if abi['schema_version']!=4 or abi['total_size']!=2136 or actual!=expected:
+        raise ValueError('Compiler ABI differs from the validated 19-vector + 22-scalar schema')
     for x in abi['arguments']:
         if x['kind']=='scalar':
-            wanted='f32' if x['logical_index']>=26 else ('i64' if x['storage_size']==8 else 'i32')
+            wanted='f32' if x['logical_index']>=39 else ('i64' if x['storage_size']==8 else 'i32')
             if x['mlir_type']!=wanted:
                 raise ValueError('Scalar type mismatch')
     return abi
@@ -80,7 +80,7 @@ def build(path):
                 for arg in abi['arguments']:
                     member=FIELDS.index(arg['field']) if arg['kind']=='memref_field' else 0
                     out.write('{%d,%d,%d,%d},\n'%(arg['logical_index'],member,arg['offset'],arg['storage_size']))
-                out.write(f'}};\nstatic constexpr Kernel {name} = {{"glm_kda_pd_verify",{name}Data,sizeof({name}Data),{name}Fields,std::size({name}Fields),2032}};\n')
+                out.write(f'}};\nstatic constexpr Kernel {name} = {{"glm_kda_pd_verify",{name}Data,sizeof({name}Data),{name}Fields,std::size({name}Fields),2136}};\n')
                 print('compiled',name,digest(binary),flush=True)
         if digest(source)!=provenance['source_sha256'] or digest(__file__)!=provenance['builder_sha256']:
             raise ValueError('Sources changed during compilation')

@@ -595,37 +595,78 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
     def _can_pd_verify(self, qkv, g1, beta, g2, metadata) -> bool:
         records = self.recoverssm_records
-        if (self._verify_conv_weight is None or self._verify_norm_weight is None or metadata is None
-                or metadata.num_spec_decodes <= 0 or metadata.num_decodes != 0 or metadata.num_prefills != 0
-                or metadata.spec_decode_metadata is None or records is None
-                or records.decay_cache is None or records.normalized_key_cache is None):
+        if (
+            self._verify_conv_weight is None
+            or self._verify_norm_weight is None
+            or metadata is None
+            or metadata.num_spec_decodes <= 0
+            or metadata.num_decodes != 0
+            or metadata.num_prefills != 0
+            or metadata.spec_decode_metadata is None
+            or records is None
+            or records.decay_cache is None
+            or records.normalized_key_cache is None
+        ):
             return False
         conv, state = self.kv_cache
         if self._conv_state_dim_first:
             conv = conv.transpose(-1, -2)
         c = qkv.shape[0]
         conv_meta = metadata.spec_decode_metadata.spec_causal_conv1d
-        starts, pages, accepted = (metadata.spec_query_start_loc,
-                                  metadata.spec_state_indices_tensor, conv_meta.num_accepted_tokens)
+        starts, pages, accepted = (
+            metadata.spec_query_start_loc,
+            metadata.spec_state_indices_tensor,
+            conv_meta.num_accepted_tokens,
+        )
         if starts is None or pages is None or accepted is None:
             return False
         b = starts.numel() - 1
         if not 1 <= b <= 16:
             return False
-        if (qkv.shape != (c, 36864) or g1.shape != (1, c, 96, 128) or beta.shape != (1, c, 96)
-                or g2.shape != (c, 96, 128) or metadata.num_actual_tokens > c
-                or conv.ndim != 3 or state.ndim != 4 or conv.shape[1:] != (8, 36864)
-                or state.shape[1:] != (96, 128, 128) or state.shape[0] != conv.shape[0]
-                or pages.ndim != 2 or pages.shape[0] < b or accepted.numel() != b
-                or records.correction.shape[0] < b or records.correction.shape[1:] != (96, 6, 128)):
+        if (
+            qkv.shape != (c, 36864)
+            or g1.shape != (1, c, 96, 128)
+            or beta.shape != (1, c, 96)
+            or g2.shape != (c, 96, 128)
+            or metadata.num_actual_tokens > c
+            or conv.ndim != 3
+            or state.ndim != 4
+            or conv.shape[1:] != (8, 36864)
+            or state.shape[1:] != (96, 128, 128)
+            or state.shape[0] != conv.shape[0]
+            or pages.ndim != 2
+            or pages.shape[0] < b
+            or accepted.numel() != b
+            or records.correction.shape[0] < b
+            or records.correction.shape[1:] != (96, 6, 128)
+        ):
             return False
-        hp, hr, hc = conv.stride()
-        sp, sh, sv, sk = state.stride()
-        return (all(x.dtype == torch.bfloat16 for x in (qkv, g1, beta, g2, conv))
-                and state.dtype in (torch.bfloat16, torch.float32)
-                and hc == 1 and hr >= 36864 and hp >= 7 * hr + 36864
-                and (sv, sk) == (128, 1) and sh >= 16384 and sp >= 95 * sh + 16384
-                and all(x % 16 == 0 for x in (hp, hr, sp, sh)))
+        rows = records.correction.shape[0]
+        views = (
+            (conv, 1, torch.bfloat16, (conv.shape[0], 8, 36864)),
+            (state, 2, state.dtype, (conv.shape[0], 96, 128, 128)),
+            (records.correction, 2, torch.float32, (rows, 96, 6, 128)),
+            (records.key_gate, 2, torch.bfloat16, (rows, 96, 6, 256)),
+            (records.decay_cache, 2, torch.bfloat16, (rows, 96, 6, 128)),
+            (records.normalized_key_cache, 2, torch.bfloat16, (rows, 96, 6, 128)),
+        )
+        for value, row_axis, dtype, shape in views:
+            strides = value.stride()
+            if value.shape != shape or value.dtype != dtype or strides[-1] != 1 or min(strides) <= 0:
+                return False
+            # Accept padded and permuted outer dimensions without materializing
+            # the persistent cache or changing its in-place aliases.
+            extent = 1
+            for stride, size in sorted((s, n) for s, n in zip(strides, shape) if n > 1):
+                if stride < extent:
+                    return False
+                extent += (size - 1) * stride
+            if (strides[row_axis] - 128) * value.element_size() > 2**32 - 1:
+                return False
+        return all(x.dtype == torch.bfloat16 for x in (qkv, g1, beta, g2, conv)) and state.dtype in (
+            torch.bfloat16,
+            torch.float32,
+        )
 
     def _pd_verify(self, qkv, g1, beta, g2, metadata) -> torch.Tensor:
         records = self.recoverssm_records

@@ -23,14 +23,14 @@ H固定96，B限定1–16。B1有48单元，B12有576单元，B16有768单元。
 选择规则：先验证 17 张量静态契约与属性，再按 checkpoint.dtype 唯一分支。
 
 ```text
-validate H == 96, 1 <= B <= 16, shape, dtype, same device, aligned strides, capacity arithmetic
+validate H == 96, 1 <= B <= 16, shape, dtype, same device, positive non-overlapping outer strides, capacity arithmetic
 if checkpoint.dtype == FP32: select T01
 else if checkpoint.dtype == BF16: select T02
 else: raise input error
 if C == 0: selected template returns zero capacity-shaped output without a device task
 ```
 
-完整覆盖依据：checkpoint 只有这两种合法 dtype；两模板均支持 1<=B<=16、P>=1、R>=B、T<=C、每请求 L=0..6、页0、aligned SD历史及 padded checkpoint、两种 gamma dtype、合法属性全域。动态元数据由设备消费，调用方保证其合法性。
+完整覆盖依据：checkpoint 只有这两种合法 dtype；两模板均支持 1<=B<=16、P>=1、R>=B、T<=C、每请求 L=0..6、页0、末维连续、外层可非连续的六个历史/状态/记录张量、两种 gamma dtype、合法属性全域。动态元数据由设备消费，调用方保证其合法性。
 唯一选择依据：FP32 与 BF16 dtype 互斥且穷尽，B1–16 的性能必测身份不作为分支条件。
 边界行为：合法 B 下的空 C 先静态校验后返零；短窗、空页与容量尾部保留 guard；无效 shape/device/stride/属性在启动前拒绝；不在 Host 读回动态页号。
 
@@ -43,3 +43,5 @@ T01/T02分别复用已实测H96全head kernel；CPU标杆仅调整head维数并�
 旧H64 fallback不再构建或保留，避免错误选择。2026-12-11已完成H96正式构建、新增范围校验与模型接入的硬件验证，并补采全部32组原生性能；
 Triton沿用同卡同fixture的已测H96基线，原始五次样本及新构建身份见验收记录。
 原H64六阶段记录属于历史版本；本轮修改的接口、标杆、方案、实现、测试和性能依据在本PR对应文档归档。
+
+布局扩展：见 [非连续实现约定](noncontiguous.md)。kernel 新增 checkpoint V stride 和四份记录各自的请求/head/时间 stride；不改变计算、两种 dtype 模板及同步协议。

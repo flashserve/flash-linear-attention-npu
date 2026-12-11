@@ -9,14 +9,18 @@ read-only. The original model Commit consumes those records unchanged.
 See [API](docs/api.md), [model argument mapping](docs/model-interface.md),
 [design](docs/design.md), [validation and performance](docs/validation.md),
 and [optimization findings](docs/optimization-feedback.md).
+The six state/record views support non-contiguous outer dimensions and a
+contiguous last dimension; see [layout handling](docs/noncontiguous.md).
+The current wheel's accuracy, integration and performance results are in
+[strided-layout validation](docs/noncontiguous-validation.md).
 The API document preserves the frozen user requirement; the validation report
 records the completed implementation and measured results.
 
 The implementation targets Ascend 950, H=96, D=128, convolution width 4 and
 request windows L=0–6 and batch sizes B=1–16. H64, B=0 and B>16 are rejected before launch. Checkpoint FP32 and BF16 have separate compiled kernels.
-Dynamic starts/page IDs/accepted counts remain device inputs. History uses SD
-layout; checkpoint uses [P,96,V,K]. Both allow the documented padded page/head
-strides. Null pages and capacity tails produce exact zeros. P, B and R are
+Dynamic starts/page IDs/accepted counts remain device inputs. History uses
+[P,8,36864] and checkpoint [P,96,V,K]. They and the four records preserve their
+independent positive outer strides and storage offsets. Null pages and capacity tails produce exact zeros. P, B and R are
 separate capacities; active page IDs must be unique.
 
 ## Build and install

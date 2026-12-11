@@ -44,7 +44,7 @@ def npu_glm_kda_pd_verify(
 
 ### ACLNN 两段式调用
 
-与 A3 保持相同符号和参数顺序。Python 包装层去掉 `g1/beta` 的前导单维，将 `norm_weight` 转为连续 FP32，将 `state_indices` 连续化；历史和 checkpoint 使用指向原存储的一维物理视图，显式传递页数与 stride。**FP32 checkpoint 不降为 BF16，BF16 checkpoint 不展开整个页池为 FP32。**
+与 A3 保持相同符号和参数顺序。Python 包装层去掉 `g1/beta` 的前导单维，将 `norm_weight` 转为连续 FP32，将 `state_indices` 连续化；历史、checkpoint 和四份记录保留原始 shape/stride/storage_offset 描述符；Host 从描述符读取外层 stride，保留现有页数和四个 stride 属性以兼容 ACLNN 调用。**FP32 checkpoint 不降为 BF16，BF16 checkpoint 不展开整个页池为 FP32。**
 
 ```c
 status = aclnnGlmKdaPdVerifyGetWorkspaceSize(
@@ -110,15 +110,16 @@ status = aclnnGlmKdaPdVerify(
 
 ### 布局、别名与原生物理视图
 
-除 `conv_history/checkpoint/state_indices` 外，张量都须连续。stride 的单位为元素。
+`conv_history`、`checkpoint`、`correction`、`key_gate`、`decay_cache`、`normalized_key_cache` 支持外层非连续，末维必须 stride=1；其余张量仍要求连续，页号除外。stride 单位为元素。
 
-| 对象 | 允许的 stride |
+| 对象 | 支持的布局 |
 |---|---|
-| 历史 `(hp,hr,hc)` | `hc=1`，`hr≥36864`，`hp≥7×hr+36864`，hp/hr 均为 16 的倍数。 |
-| checkpoint `(sp,sh,sv,sk)` | `(sv,sk)=(128,1)`，`sh≥16384`，`sp≥95×sh+16384`，sp/sh 均为 16 的倍数。BF16 与 FP32 使用相同元素步长规则。 |
-| 页号 | 支持非连续一维视图，包装器显式连续化；其准备成本纳入完整调用计时。 |
+| 六个历史/状态/记录张量 | 所有 stride 为正；末维连续；允许外层 padding、切片和轴置换，允许非零 storage_offset；无需 16 元素对齐。每个张量独立使用自己的 stride。 |
+| 不重叠条件 | 将 size>1 的轴按 stride 升序排列，extent 初始为 1；每轴须 stride≥extent，再令 extent+=(size−1)×stride。拒绝重叠及不满足此条件的交错 as_strided 布局。 |
+| 搬运范围 | history 的行、checkpoint 的 V 行及四份记录的时间步 stride，其 `(stride−128)×元素字节数` 不超过 UINT32_MAX；整个 view 必须位于真实 storage 内且地址计算不溢出。 |
+| 页号 | 支持非连续一维视图，包装器显式连续化；准备成本纳入完整调用计时。 |
 
-原生历史一维视图长度为 `(P-1)×hp+7×hr+36864`；checkpoint 一维视图长度为 `(P-1)×sp+95×sh+16384`。视图必须覆盖原存储而不复制页池，尊重输入的 storage offset。历史写回直接落在模型持有的缓存上。
+历史与五份缓存直接使用原始 view 的地址和偏移，原地写回模型持有的存储，不物化连续副本。ACLNN 同时保留旧版一维 history/checkpoint 物理视图：长度分别为 `(P−1)×hp+7×hr+36864` 与 `(P−1)×sp+95×sh+16384`，此兼容路径保持原有对齐约束和 V 行 stride=128。新逻辑 view 的页/行/head 属性须与描述符一致。
 
 各可写实参不得相互重叠，也不得与其它只读输入重叠。调用方须避免同一历史页或记录行被并发流同时更新；Verify 与 Commit、KV 传输之间的顺序由模型 stream/事件保证。
 
@@ -151,7 +152,7 @@ status = aclnnGlmKdaPdVerify(
 | `correction` | Commit 复用已经计算好的 FP32 u，不重做 value 预测，也不再乘一次 beta。 |
 | `key_gate/decay_cache/normalized_key_cache` | 沿用模型记录布局；raw K 保持兼容，Commit 直接读取两份 BF16 派生缓存。两份派生缓存必传。 |
 | `gated/C` | 保持图与通信容量，使模型能够继续展平、O 投影及通信；T 只控制有效计算，不改变返回 shape。 |
-| 原生 P 与四个 stride | 恢复页池的物理寻址，支持对齐 padding，避免以连续副本破坏原地更新语义。 |
+| 原生 P 与四个 stride | 恢复页池的物理寻址，结合真实描述符支持外层非连续布局，避免以连续副本破坏原地更新语义。 |
 
 ## 数值语义
 

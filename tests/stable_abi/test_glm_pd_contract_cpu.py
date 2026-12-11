@@ -103,4 +103,37 @@ class GlmPdContractTests(unittest.TestCase):
         with self.assertRaises(ValueError): self.operator(*args)
         self.assertEqual(self.calls,[])
 
+    def test_six_outer_strided_views_preserve_descriptors(self):
+        for index in (5,9,13,14,15,16):
+            for permuted in (False,True):
+                with self.subTest(index=index,permuted=permuted):
+                    args=inputs(2)
+                    tensor=args[index]
+                    order=list(range(tensor.ndim-2,-1,-1))
+                    if permuted: order[-2:]=reversed(order[-2:])
+                    strides=[1]*tensor.ndim
+                    span=tensor.shape[-1]
+                    for axis in order:
+                        strides[axis]=span+3
+                        span+=(tensor.shape[axis]-1)*strides[axis]
+                    tensor.strides=tuple(strides)
+                    self.operator(*args)
+                    self.assertIs(self.calls[-1][index],tensor)
+
+    def test_unsupported_views_are_rejected_before_dispatch(self):
+        for index in (5,9,13,14,15,16):
+            for reason in ('last','overlap','zero','dma'):
+                with self.subTest(index=index,reason=reason):
+                    args=inputs(2)
+                    strides=list(args[index].stride())
+                    if reason=='last': strides[-1]=2
+                    elif reason=='overlap': strides[0]=1
+                    elif reason=='zero': strides[0]=0
+                    else:
+                        for axis in range(len(strides)-2,-1,-1):
+                            strides[axis]=2**34 if axis==len(strides)-2 else strides[axis+1]*args[index].shape[axis+1]
+                    args[index].strides=tuple(strides)
+                    with self.assertRaises(ValueError): self.operator(*args)
+        self.assertEqual(self.calls,[])
+
 if __name__=='__main__': unittest.main()

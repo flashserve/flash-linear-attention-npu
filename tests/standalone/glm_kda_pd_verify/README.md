@@ -28,6 +28,7 @@ python scripts/verify-contract-source.py
 python test/validate_reference.py
 python test/calibrate_model.py
 python test/check_native.py
+python test/check_strided.py
 python test/check_model_call.py
 python test/check_contract.py
 python test/check_workspace.py
@@ -55,12 +56,20 @@ model Commit consumer. The model-call test executes the exact patched methods
 with synthetic projections and checks aliases/call order. It does not start a
 full model or exercise distributed communication.
 
-The final H96 wheel has been rebuilt and verified on A5: all 64 native/Triton
-precision comparisons, ACLNN range checks, graph replays, original Commit,
-and 34 calls through the independent model PR methods passed. All 32 native
-performance points were recollected; the unchanged H96 Triton timing samples
-are reused with explicit provenance. See the operator validation report for
-the source commit, wheel and evidence hashes.
+`check_strided.py` covers all six views with odd padding/storage offsets for
+B1–16, request/head permutations, reversed outer-axis storage order (including
+large checkpoint V strides), variable lengths, null pages and C0. The direct
+ACLNN test uses actual storage base/size/offset and rejects overlapping,
+last-strided and out-of-bounds descriptors. Graph tests replay both padded and
+permuted layouts while changing device metadata. Every check retains byte-exact
+guards around unwritten storage and a read-only checkpoint.
+
+The outer-strided H96 wheel has been rebuilt and verified on A5: 50 strided
+precision cases, 70 ACLNN checks, 18 graph replays, original Commit and 76 calls
+through the independent model PR methods passed. All 32 contiguous native
+performance points were recollected; unchanged H96 Triton timing samples are
+reused with explicit provenance. See the operator's noncontiguous-validation.md
+for source, wheel and evidence hashes; validation.md retains the prior results.
 
 The performance collector verifies five input restorations in task_time CSV,
 including TensorMove and MEMCPY_ASYNC, before mapping every measured task to

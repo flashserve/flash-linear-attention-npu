@@ -8,7 +8,7 @@
 | g1、beta | Verify.raw_g、raw_beta | 保留前导 1 与 BF16 原始投影；内部计算门函数 |
 | g2 | rms_norm_gated.g | 模型 `FusedRMSNormGated(..., activation="sigmoid")`，不使用函数默认 swish |
 | conv_taps | causal_conv1d.weight | 加载时缓存 BF16 [4,36864]；无运行时权重重排 |
-| conv_history | causal_conv1d.conv_state | SD 页/行 stride，选三行历史并原地更新前 2+L 行 |
+| conv_history | causal_conv1d.conv_state | [P,8,36864] 末维连续，页/行 stride 独立，选三行历史并原地更新前 2+L 行 |
 | a_log、dt_bias | Verify.A_log、dt_bias | FP32，衰减下界作为 lower_bound 传递 |
 | norm_weight | rms_norm_gated.weight | 共享 [128]，原生接口 FP32 |
 | checkpoint | Verify.checkpoint_state | [P,96,V,K]，BF16/FP32 均只读，不发生 Verify 提交 |
@@ -39,9 +39,9 @@ norm_weight 的公开接口同时接受 BF16/FP32，进入原生 ACLNN 前转换
 模型方法测试脚本直接加载补丁中的实际方法，核对传入 17 张量的对象身份、形状与顺序，
 设有 FP32/BF16 的 B2/C6、B2/C192（长度1和5）及 B1/B12/B16 满窗共十项算子调用和 CPU 比较；当前H96补丁的方法级NPU测试全部通过。
 独立公开入口与性能验收覆盖 B1–16；模型适配的静态选择器也拒绝 B=0/B>16。
-本轮正式 wheel 完成六次更换 starts/pages/accepted 的 graph replay、两组原模型 Commit 接续验证。
-独立模型 PR #25571 已同步 H96/B1–16，其实际权重准备和 forward 方法另有34项NPU调用、51项CPU单测通过；
-对应提交、源码和 wheel 指纹见 [验收报告](validation.md) 与 [模型调用明细](model-integration-data.json)。
+非连续版本的正式 wheel 完成18次更换 starts/pages/accepted 的 graph replay、两组原模型 Commit 接续验证。
+独立模型 PR #25571 已同步六个张量末维连续、外层可非连续的约束，其实际权重准备和 forward 方法有76项NPU调用、71项CPU单测通过；
+对应源码和 wheel 指纹见 [非连续验收报告](noncontiguous-validation.md) 与 [模型调用明细](noncontiguous-model-data.json)。
 checkpoint 保持只读；conv_history 与四份 request-row 记录的 mutation alias 均已核对。
 这是调用级接入验证，未运行模型权重、完整模型或 HCCL。
 

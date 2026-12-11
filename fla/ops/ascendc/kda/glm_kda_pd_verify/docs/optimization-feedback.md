@@ -47,3 +47,7 @@ S2仍按两次64维归约后相加，RMS完全留在本核。
   应用完整 `task_time` trace 核对五个恢复任务，再用 stream/task ID 关联本次调用的全部
   `op_summary` kernel；保持恢复与算子计时边界，遇到未匹配任务或错误调用数仍报错。
   当前采集脚本保留每个样本的恢复任务与两份 CSV 路径，不能靠放宽恢复次数断言绕过证据检查。
+
+## 非连续布局补充
+
+扩展布局支持时，流程应同时检查 OpDef、ACLNN、框架 descriptor 和 kernel；DirectInvoke 入口没有图 OpDef，不能用新增无效 IgnoreContiguous 声明代替实际 stride 传递。数据布局应作为逐张量信息，不能共用 correction 的 stride 来推导 key_gate/decay/key。测试集应包含连续 view 加非零 offset：它可以发现通用桥接把逻辑 shape 误当真实 storage 大小的问题，单测非连续 view 会漏掉此分支。另需覆盖奇数行间隙、外层轴置换、大 V stride、未写 storage 的逐字节保护和图重放；扩展寻址后复测原连续输入的性能，避免用旧性能直接代表新 kernel。

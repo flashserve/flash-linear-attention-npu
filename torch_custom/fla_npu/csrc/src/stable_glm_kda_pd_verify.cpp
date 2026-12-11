@@ -21,7 +21,8 @@ Tensor run_glm_kda_pd_verify(Tensor qkv, Tensor g, Tensor beta, Tensor gate, Ten
     auto out = allocate_like(meta_of(gate));
     FLA_STABLE_EXEC("aclnnGlmKdaPdVerify", input, stream, nd_tensor(input), nd_tensor(g), nd_tensor(beta),
                     nd_tensor(gate), nd_tensor(taps), nd_out_tensor(meta_of(history)), nd_tensor(a), nd_tensor(bias),
-                    nd_tensor(gamma), nd_tensor(state), nd_tensor(starts), nd_tensor(pages), nd_tensor(accepted),
+                    nd_tensor(gamma), TensorArg(meta_of(state), kAclFormatNd, /*logical_storage=*/false),
+                    nd_tensor(starts), nd_tensor(pages), nd_tensor(accepted),
                     nd_out_tensor(meta_of(correction)), nd_out_tensor(meta_of(key_gate)), nd_out_tensor(meta_of(decay)),
                     nd_out_tensor(meta_of(key)), scalar(slots), scalar(hp), scalar(hr), scalar(sp), scalar(sh),
                     scalar(lower), scalar(eps), nd_out_tensor(meta_of(out)));

@@ -2478,24 +2478,26 @@ def npu_glm_kda_pd_verify(
     check(query_start_loc, (b + 1,), i32)
     check(state_indices, (b,), i32, False)
     check(conv_num_accepted, (b,), i32)
-    check(correction, (r, 96, 6, 128), fp)
-    check(key_gate, (r, 96, 6, 256), bf)
-    check(decay_cache, correction.shape, bf)
-    check(normalized_key_cache, correction.shape, bf)
+    check(correction, (r, 96, 6, 128), fp, False)
+    check(key_gate, (r, 96, 6, 256), bf, False)
+    check(decay_cache, correction.shape, bf, False)
+    check(normalized_key_cache, correction.shape, bf, False)
     if p < 1 or r < b or not -5 <= lower_bound < 0 or not math.isfinite(norm_eps) or norm_eps <= 0:
         raise ValueError("invalid page/record capacity or gate/normalization attributes")
     hp, hr, hc = conv_history.stride()
     sp, sh, sv, sk = checkpoint.stride()
-    if (
-        hc != 1
-        or hr < 36864
-        or hp < 7 * hr + 36864
-        or (sv, sk) != (128, 1)
-        or sh < 16384
-        or sp < 95 * sh + 16384
-        or any(x % 16 for x in (hp, hr, sp, sh))
-    ):
-        raise ValueError("expected non-overlapping, aligned SD history and [V,K] checkpoint pages")
+    for tensor, row_axis in ((conv_history, 1), (checkpoint, 2), (correction, 2),
+                             (key_gate, 2), (decay_cache, 2), (normalized_key_cache, 2)):
+        strides = tensor.stride()
+        if strides[-1] != 1 or any(s <= 0 for s in strides):
+            raise ValueError("state and records require positive strides and contiguous last dimension")
+        extent = 1
+        for stride, size in sorted((s, n) for s, n in zip(strides, tensor.shape) if n > 1):
+            if stride < extent:
+                raise ValueError("state and record views must not overlap")
+            extent += (size - 1) * stride
+        if (strides[row_axis] - 128) * tensor.element_size() > 2**32 - 1:
+            raise ValueError("state or record row gap exceeds DMA address range")
     if c > (2**31 - 1) // 192:
         raise ValueError("capacity exceeds device integer range")
     if state_indices.stride(0) < 1:
@@ -2508,21 +2510,18 @@ def npu_glm_kda_pd_verify(
             raise ValueError("tensor physical span exceeds signed address range")
     if not c:
         return torch.zeros_like(g2)
-    # Represent the physical page span as a contiguous view. ACLNN must not materialize
-    # a dense copy of a padded state pool, especially for the mutable convolution history.
-    history = conv_history.as_strided(((p - 1) * hp + 7 * hr + 36864,), (1,))
-    state = checkpoint.as_strided(((p - 1) * sp + 95 * sh + 16384,), (1,))
+    # Keep real descriptors and aliases; ACLNN derives all six views' strides.
     return _op("npu_glm_kda_pd_verify")(
         qkv,
         g1.squeeze(0),
         beta.squeeze(0),
         g2,
         conv_taps,
-        history,
+        conv_history,
         a_log,
         dt_bias,
         norm_weight.float().contiguous(),
-        state,
+        checkpoint,
         query_start_loc,
         state_indices.contiguous(),
         conv_num_accepted,

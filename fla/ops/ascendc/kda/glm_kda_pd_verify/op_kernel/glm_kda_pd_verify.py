@@ -47,7 +47,8 @@ def sum64(value, mask):
 @tla.jit
 def stage0(qkv, raw_g, taps, history, a_log, bias, kg, decay_cache, normalized_key,
            workspace, ctx, io, probe_buf, record_buf, row, head, page, begin,
-           length, accepted, hp, hr, slot_base, local_head, half, lower, fp32_state: tla.Constexpr):
+           length, accepted, hp, hr, slot_base, local_head, half,
+           kr, kh, kt, dr, dh, dt, nr, nh, nt, lower, fp32_state: tla.Constexpr):
     """S0: DMA packed inputs, then one SIMD region for convolution/QK/probes."""
     selected = accepted.to(tla.Int64) - tla.Int64(1)
     if selected < tla.Int64(0):
@@ -167,10 +168,12 @@ def stage0(qkv, raw_g, taps, history, a_log, bias, kg, decay_cache, normalized_k
     probe_gm = tla.recast_ptr(workspace.ptr+slot_base+local_head*8192,dtype=tla.Float32 if fp32_state else tla.BFloat16)
     tla.copy(matrix(probe_gm,16 if fp32_state else 32,128,128),
              matrix(probe_buf,16 if fp32_state else 32,128,128))
-    record_offset = row.to(tla.Int64)*tla.Int64(73728)+head.to(tla.Int64)*tla.Int64(768)
-    tla.copy(matrix(kg.ptr+record_offset*tla.Int64(2),length,128,256),matrix(record_buf,length,128,128),cache_policy=tla.params.CachePolicy.DISABLE)
-    tla.copy(matrix(decay_cache.ptr+record_offset,length,128,128),matrix(record_buf+768,length,128,128),cache_policy=tla.params.CachePolicy.DISABLE)
-    tla.copy(matrix(normalized_key.ptr+record_offset,length,128,128),matrix(record_buf+1536,length,128,128),cache_policy=tla.params.CachePolicy.DISABLE)
+    kg_offset = row.to(tla.Int64)*kr+head.to(tla.Int64)*kh
+    decay_offset = row.to(tla.Int64)*dr+head.to(tla.Int64)*dh
+    key_offset = row.to(tla.Int64)*nr+head.to(tla.Int64)*nh
+    tla.copy(matrix(kg.ptr+kg_offset,length,128,kt),matrix(record_buf,length,128,128),cache_policy=tla.params.CachePolicy.DISABLE)
+    tla.copy(matrix(decay_cache.ptr+decay_offset,length,128,dt),matrix(record_buf+768,length,128,128),cache_policy=tla.params.CachePolicy.DISABLE)
+    tla.copy(matrix(normalized_key.ptr+key_offset,length,128,nt),matrix(record_buf+1536,length,128,128),cache_policy=tla.params.CachePolicy.DISABLE)
     tla.pipe_barrier(tla.pipes.ALL)
 
 
@@ -243,14 +246,14 @@ def set_three(f0,f1,f2,slot):
 
 
 @tla.jit
-def prefetch_state(checkpoint,starts,pages,l1_state,work,n,sp,sh,page_stride,reuse_cache:tla.Constexpr):
+def prefetch_state(checkpoint,starts,pages,l1_state,work,n,sp,sh,sv,page_stride,reuse_cache:tla.Constexpr):
     row = work//48
     page = pages[row.to(tla.Int64)*page_stride]
     if page > 0 and starts[row+1] > starts[row]:
         for local_head in tla.range_constexpr(2):
             head = (work%48)*2+local_head
             source = tla.make_tensor(checkpoint.ptr+page.to(tla.Int64)*sp+head.to(tla.Int64)*sh,
-                                    tla.make_layout(tla.make_shape(128,128),tla.make_stride(1,128),layoutTag=tla.arch.ColumnMajor))
+                                    tla.make_layout(tla.make_shape(128,128),tla.make_stride(1,sv),layoutTag=tla.arch.ColumnMajor))
             destination = tla.make_tensor_like(l1_state+((n%3)*2+local_head)*16384,source,tla.arch.nZ)
             tla.copy(destination,source,cache_policy=tla.params.CachePolicy.NORMAL if reuse_cache else tla.params.CachePolicy.DISABLE)
 
@@ -268,7 +271,7 @@ def observe_result(output,results,starts,pages,n,core,half,page_stride,rows:tla.
 
 @tla.jit
 def stage2_solve(qkv,beta,g2,taps,history,gamma,correction,output,ctx,io,result,out_buf,
-                 row,head,page,begin,length,accepted,hp,hr,eps,fp32_state:tla.Constexpr,reuse_cache:tla.Constexpr):
+                 row,head,page,begin,length,accepted,hp,hr,cr,ch,ct,eps,fp32_state:tla.Constexpr,reuse_cache:tla.Constexpr):
     selected = accepted.to(tla.Int64)-tla.Int64(1)
     if selected < tla.Int64(0):
         selected = tla.Int64(0)
@@ -326,8 +329,8 @@ def stage2_solve(qkv,beta,g2,taps,history,gamma,correction,output,ctx,io,result,
                     gated = tla.div(normalized,tla.add(one,tla.exp(tla.sub(zero,load_bf16(gate+token*128+side*64)))))
                     save_bf16(out_buf+token*128+side*64,gated)
     tla.pipe_barrier(tla.pipes.ALL)
-    record_offset = row.to(tla.Int64)*tla.Int64(73728)+head.to(tla.Int64)*tla.Int64(768)
-    tla.copy(matrix(correction.ptr+record_offset,length,128,128),matrix(ctx,length,128,128),cache_policy=tla.params.CachePolicy.DISABLE)
+    record_offset = row.to(tla.Int64)*cr+head.to(tla.Int64)*ch
+    tla.copy(matrix(correction.ptr+record_offset,length,128,ct),matrix(ctx,length,128,128),cache_policy=tla.params.CachePolicy.DISABLE)
     destination = output.ptr+begin.to(tla.Int64)*tla.Int64(12288)+head*128
     tla.copy(matrix(destination,length,128,12288),matrix(out_buf,length,128,128),cache_policy=tla.params.CachePolicy.DISABLE)
     old_raw = tla.recast_ptr(ctx+3328,dtype=tla.BFloat16)
@@ -347,7 +350,7 @@ def stage2_solve(qkv,beta,g2,taps,history,gamma,correction,output,ctx,io,result,
 
 @tla.jit
 def consume_work(qkv,beta,g2,taps,history,gamma,correction,starts,pages,accepted,output,workspace,
-                  ctx_base,io,results,out_base,n,core,half,hp,hr,page_stride,eps,
+                  ctx_base,io,results,out_base,n,core,half,hp,hr,page_stride,cr,ch,ct,eps,
                   fp32_state:tla.Constexpr,reuse_cache:tla.Constexpr,coalesce_history:tla.Constexpr):
     rows = 16 if fp32_state else 32
     work = core+n*tla.arch.block_num()
@@ -360,7 +363,7 @@ def consume_work(qkv,beta,g2,taps,history,gamma,correction,starts,pages,accepted
     if page > 0 and length > 0:
         stage2_solve(qkv,beta,g2,taps,history,gamma,correction,output,
                      ctx_base+(slot*2+half)*4096,io,results+slot*rows*128,out_base+slot*2048,
-                     row,head,page,begin,length,accepted[row],hp,hr,eps,fp32_state,reuse_cache)
+                     row,head,page,begin,length,accepted[row],hp,hr,cr,ch,ct,eps,fp32_state,reuse_cache)
     elif page == 0 and length > 0:
         with tla.vec.func(mode='simd'):
             save_bf16(io,tla.full(0.,tla.Float32))
@@ -379,7 +382,11 @@ def glm_kda_pd_verify(qkv:tla.Tensor, g1:tla.Tensor, beta:tla.Tensor, g2:tla.Ten
                       kg:tla.Tensor, decay_cache:tla.Tensor, normalized_key:tla.Tensor,
                       output:tla.Tensor, workspace:tla.Tensor,
                       batch:tla.Int32, capacity:tla.Int32, hp:tla.Int64, hr:tla.Int64,
-                      sp:tla.Int64, sh:tla.Int64, page_stride:tla.Int64,
+                      sp:tla.Int64, sh:tla.Int64, sv:tla.Int64, page_stride:tla.Int64,
+                      cr:tla.Int64, ch:tla.Int64, ct:tla.Int64,
+                      kr:tla.Int64, kh:tla.Int64, kt:tla.Int64,
+                      dr:tla.Int64, dh:tla.Int64, dt:tla.Int64,
+                      nr:tla.Int64, nh:tla.Int64, nt:tla.Int64,
                       lower:tla.Float32, eps:tla.Float32,
                       fp32_state:tla.Constexpr, stage:tla.Constexpr=2, reuse_cache:tla.Constexpr=True, coalesce_history:tla.Constexpr=True):
     # Final resource arena: context[0,64KiB), IO[64,96KiB), fixed[96,100KiB),
@@ -424,7 +431,7 @@ def glm_kda_pd_verify(qkv:tla.Tensor, g1:tla.Tensor, beta:tla.Tensor, g2:tla.Ten
             tla.set_flag(lo0)
             tla.set_flag(lo1)
             for warm in tla.range(0,two,1):
-                prefetch_state(checkpoint,starts,pages,l1_state,core+warm*tla.arch.block_num(),warm,sp,sh,page_stride,reuse_cache)
+                prefetch_state(checkpoint,starts,pages,l1_state,core+warm*tla.arch.block_num(),warm,sp,sh,sv,page_stride,reuse_cache)
                 set_three(sr0,sr1,sr2,warm%3)
             for n in tla.range(0,count,1):
                 slot = n%2
@@ -471,7 +478,7 @@ def glm_kda_pd_verify(qkv:tla.Tensor, g1:tla.Tensor, beta:tla.Tensor, g2:tla.Ten
                         if future < count:
                             if future >= 3:
                                 wait_three(sf0,sf1,sf2,future%3)
-                            prefetch_state(checkpoint,starts,pages,l1_state,core+future*tla.arch.block_num(),future,sp,sh,page_stride,reuse_cache)
+                            prefetch_state(checkpoint,starts,pages,l1_state,core+future*tla.arch.block_num(),future,sp,sh,sv,page_stride,reuse_cache)
                             set_three(sr0,sr1,sr2,future%3)
                     if page > 0 and starts[row+1] > starts[row]:
                         tla.set_flag(acc)
@@ -509,7 +516,7 @@ def glm_kda_pd_verify(qkv:tla.Tensor, g1:tla.Tensor, beta:tla.Tensor, g2:tla.Ten
                         stage0(qkv,g1,taps,history,a_log,bias,kg,decay_cache,normalized_key,
                                workspace,ctx_base+(slot*2+local_head)*4096,io,probe,record,
                                row,head,page,begin,length,accepted[row],hp,hr,
-                               (core*2+slot)*17408,local_head,half,lower,fp32_state)
+                               (core*2+slot)*17408,local_head,half,kr,kh,kt,dr,dh,dt,nr,nh,nt,lower,fp32_state)
                         if tla.const_expr(stage == 0):
                             if half >= 0:
                                 observed = tla.recast_ptr(output.ptr,dtype=tla.Float32)
@@ -524,7 +531,7 @@ def glm_kda_pd_verify(qkv:tla.Tensor, g1:tla.Tensor, beta:tla.Tensor, g2:tla.Ten
                         observe_result(output,results,starts,pages,n-1,core,half,page_stride,rows)
                     else:
                         consume_work(qkv,beta,g2,taps,history,gamma,correction,starts,pages,accepted,output,workspace,
-                                     ctx_base,io,results,out_base,n-1,core,half,hp,hr,page_stride,eps,
+                                     ctx_base,io,results,out_base,n-1,core,half,hp,hr,page_stride,cr,ch,ct,eps,
                                      fp32_state,reuse_cache,coalesce_history)
                     vector_set(free0,free1,(n-1)%2,half,tla.pipes.MTE3)
         if tla.const_expr(stage >= 1):
@@ -534,7 +541,7 @@ def glm_kda_pd_verify(qkv:tla.Tensor, g1:tla.Tensor, beta:tla.Tensor, g2:tla.Ten
                 observe_result(output,results,starts,pages,count-1,core,half,page_stride,rows)
             else:
                 consume_work(qkv,beta,g2,taps,history,gamma,correction,starts,pages,accepted,output,workspace,
-                             ctx_base,io,results,out_base,count-1,core,half,hp,hr,page_stride,eps,
+                             ctx_base,io,results,out_base,count-1,core,half,hp,hr,page_stride,cr,ch,ct,eps,
                              fp32_state,reuse_cache,coalesce_history)
             vector_set(free0,free1,(count-1)%2,half,tla.pipes.MTE3)
         if tla.const_expr(stage >= 2):

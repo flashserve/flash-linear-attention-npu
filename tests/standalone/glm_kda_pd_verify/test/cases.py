@@ -8,6 +8,31 @@ NAMES = ('qkv', 'g1', 'beta', 'g2', 'conv_taps', 'conv_history', 'a_log',
          'state_indices', 'conv_num_accepted', 'correction', 'key_gate',
          'decay_cache', 'normalized_key_cache')
 MUTABLE = ('conv_history', 'correction', 'key_gate', 'decay_cache', 'normalized_key_cache')
+STRIDED = ('conv_history', 'checkpoint', *MUTABLE[1:])
+
+
+def restride(case, layout='padded'):
+    """Use disjoint outer strides and unaligned offsets, preserving logical data."""
+    for index, name in enumerate(STRIDED):
+        value = case.tensors[name]
+        shape = tuple(value.shape)
+        strides = [0] * value.ndim
+        strides[-1] = 1
+        order = list(range(value.ndim - 2, -1, -1))
+        if layout == 'permuted':
+            order = [*order[:-2], order[-1], order[-2]]
+        elif layout == 'reversed':
+            order.reverse()
+        span = shape[-1]
+        for axis in order:
+            strides[axis] = span + 3 + 2 * index
+            span += (shape[axis] - 1) * strides[axis]
+        offset = 3 + 2 * index
+        raw = torch.full((offset + span + 19,), 13.0, dtype=value.dtype)
+        view = torch.as_strided(raw, shape, strides, offset)
+        view.copy_(value)
+        case.tensors[name], case.backing[name] = view, raw
+    return case
 
 
 @dataclass

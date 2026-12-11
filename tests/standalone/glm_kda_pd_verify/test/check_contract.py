@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import sys
 import torch
 import torch_npu
-from cases import make_case, NAMES
+from cases import make_case, restride, NAMES
 from compare import check,exact,compare_values
 from baseline import model_baseline
 from model_triton import KDARecoverSSMCommitContext
@@ -14,8 +14,9 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'reference'))
 from reference import reference
 
-def graph_checks(operator,dtype):
+def graph_checks(operator,dtype,layout=None):
     origin=make_case((6,0,1),capacity=24,pages=(1,2,3),state_dtype=dtype,padded=True)
+    if layout: restride(origin,layout)
     device=origin.clone('npu:0')
     for _ in range(3): operator(*device.arguments(),**device.attributes)
     torch.npu.synchronize()
@@ -118,6 +119,8 @@ if __name__=='__main__':
     print('static errors passed',flush=True)
     for dtype in (torch.float32,torch.bfloat16):
         result['graph'][str(dtype)]=graph_checks(npu_glm_kda_pd_verify,dtype)
+        for layout in ('padded','permuted'):
+            result['graph'][str(dtype)+'/'+layout]=graph_checks(npu_glm_kda_pd_verify,dtype,layout)
         print('graph passed',dtype,flush=True)
         result['commit'][str(dtype)]=commit_checks(npu_glm_kda_pd_verify,dtype)
         print('commit passed',dtype,flush=True)
