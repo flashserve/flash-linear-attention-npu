@@ -33,7 +33,7 @@ class FlashKdaCpFwdResult(NamedTuple):
     beta_eff: "Tensor | None"
 
 
-def _agree_forward(group, options, error, *, batch_id=0, exchange_mode=0, save_policy=0):
+def _agree_forward(group, options, error, *, batch_id=0, exchange_mode=0, save_policy=0, forward_agreement=None, relay_eligible=False):
     import torch
     import torch.distributed as dist
 
@@ -44,12 +44,23 @@ def _agree_forward(group, options, error, *, batch_id=0, exchange_mode=0, save_p
         bound_bits, = struct.unpack("=q", struct.pack("=d", lower_bound))
         packet = [int(error is not None), scale_bits, int(save_final), heads, bound_bits,
                   batch_id, exchange_mode, save_policy, int(options[4]) if options and len(options) > 4 else 0]
+        packet.append(int(relay_eligible))
         with torch.inference_mode(False):
             local = torch.tensor(packet, dtype=torch.int64, device="cpu")
-            peers = [torch.empty_like(local) for _ in range(dist.get_world_size(group))]
-            dist.all_gather(peers, local, group=group)
-        if error is None and all(peer.tolist() == packet for peer in peers):
-            return
+            if forward_agreement is None:
+                peers = [torch.empty_like(local) for _ in range(dist.get_world_size(group))]
+                dist.all_gather(peers, local, group=group)
+            else:
+                agreement_group, ranks = forward_agreement
+                peers = [torch.empty_like(local) for _ in ranks]
+                operations = [dist.P2POp(dist.irecv, peer, rank, agreement_group)
+                              for peer, rank in zip(peers, ranks)]
+                operations.extend(dist.P2POp(dist.isend, local, rank, agreement_group) for rank in ranks)
+                for request in dist.batch_isend_irecv(operations):
+                    request.wait()
+        reports = [peer.tolist() for peer in peers]
+        if error is None and all(peer[:-1] == packet[:-1] for peer in reports):
+            return relay_eligible and all(peer[-1] for peer in reports)
     # A mismatch is visible to every rank. Use the same collective to report
     # the original options and error strings before anyone launches the op.
     _agree(group, (batch_id, exchange_mode, save_policy, options), error)
@@ -152,14 +163,24 @@ def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
                          (int(use_beta_sigmoid_in_kernel is True) << 7))
         options = None if error is not None else (float(scale), output_final_state, heads, float(lower_bound),
                                                   forward_flags)
-        _agree_forward(shmem.group, options, error, batch_id=cp_context.batch_id,
-                       exchange_mode=cp_context.exchange_mode, save_policy=save_policy)
+        packed_tnd = (layout == "TND" and shmem.relay_layout in (6, 10) and len(shmem.devices) == 4 and
+                      error is None and heads in (32, 96))
+        relay_eligible = (error is None and shmem.relay_layout != 0 and
+                          ((layout == "BNSD" and (shmem.relay_layout < 5 or len(shmem.devices) == 6)) or packed_tnd) and
+                          heads in (32, 96) and q.shape[0] == 1 and q.shape[-1] == 128 and
+                          all(t.dtype == torch.bfloat16 for t in (q, k, v)) and
+                          g.dtype == beta.dtype == torch.float32 and save_policy == 0 and
+                          not state_v_first and safe_gate and lower_bound == -5.0 and
+                          use_gate_in_kernel and use_beta_sigmoid_in_kernel and use_qk_l2norm_in_kernel)
+        relay_enabled = _agree_forward(shmem.group, options, error, batch_id=cp_context.batch_id,
+                       exchange_mode=cp_context.exchange_mode, save_policy=save_policy,
+                       forward_agreement=shmem.forward_agreement, relay_eligible=relay_eligible)
         alpha, bias = tensors[-2:]
         bias = None if bias is None else bias.reshape(heads, 128)
         inputs = tuple(tensor.detach() for tensor in raw_inputs)
         result = shmem.forward(
             *inputs, alpha, bias, output_final_state, cp_context,
-            scale=float(scale), lower_bound=float(lower_bound),
+            scale=float(scale), lower_bound=float(lower_bound), relay_enabled=relay_enabled,
             layout={"BNSD": 0, "BSND": 1, "TND": 2, "NTD": 3}[layout],
             save_training=save_policy != 0, disable_recompute=save_policy == 2, state_v_first=state_v_first,
             return_intermediate_states=return_intermediate_states, safe_gate=safe_gate,

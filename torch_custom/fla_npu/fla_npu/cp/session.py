@@ -12,6 +12,9 @@ KCP_FORWARD_MODES = {
     "ptp_direct_em": 3,
     "all_gather_pruned_em": 4,
 }
+RELAY_LAYOUTS = {"ptp_state_relay_wave": 3, "ptp_state_relay_head": 4,
+                "ptp_packed_relay_head": 5, "ptp_packed_relay_tail_first": 6,
+                "ptp_packed_relay_wave": 10}
 MAX_I32 = (1 << 31) - 1
 MAX_I64 = (1 << 63) - 1
 
@@ -114,6 +117,7 @@ def peer_array(ranks):
 
 
 _companion_groups = WeakKeyDictionary()
+_forward_agreement_groups = WeakKeyDictionary()
 
 
 def _control_group(cp_group):
@@ -130,6 +134,19 @@ def _control_group(cp_group):
             ranks=members, backend="gloo", use_local_synchronization=True,
         )
     return _companion_groups[cp_group]
+
+
+def _forward_agreement_group(control_group):
+    import torch.distributed as dist
+
+    members = sorted(dist.get_process_group_ranks(control_group))
+    if control_group not in _forward_agreement_groups:
+        # Isolate tag zero from application traffic on the caller's group.
+        _forward_agreement_groups[control_group] = dist.new_group(
+            ranks=members, backend="gloo", use_local_synchronization=True,
+        )
+    local_rank = dist.get_rank()
+    return _forward_agreement_groups[control_group], tuple(rank for rank in members if rank != local_rank)
 
 
 def _check_kcp_forward_abi():
@@ -207,7 +224,8 @@ def _collective(group, devices, phase, operation):
 
 
 class _ShmemState:
-    def __init__(self, handle, stream, device, group, devices, *, exchange_mode, host, supports_training_caches):
+    def __init__(self, handle, stream, device, group, devices, *, exchange_mode, host, supports_training_caches,
+                 forward_agreement=None):
         self.handle = handle
         self.stream = stream
         self.device = device
@@ -216,11 +234,13 @@ class _ShmemState:
         self.exchange_mode = exchange_mode
         self.host = host
         self.supports_training_caches = supports_training_caches
+        self.forward_agreement = forward_agreement
+        self.relay_layout = 0
         self.launch = None
 
     def forward(self, q, k, v, gate, beta, alpha, bias, save_final, batch, *,
                        scale, lower_bound, layout, save_training, disable_recompute, state_v_first,
-                       return_intermediate_states, safe_gate, use_gate_in_kernel, use_qk_l2norm_in_kernel,
+                       return_intermediate_states, relay_enabled=False, safe_gate, use_gate_in_kernel, use_qk_l2norm_in_kernel,
                        use_beta_sigmoid_in_kernel):
         import torch
 
@@ -235,10 +255,16 @@ class _ShmemState:
         with torch.npu.device(self.device):
             if self.launch is None:
                 self.launch = _stable._op("_kcp_fwd")
+            single_world = (batch.partition_layout == 0 and (len(self.devices) == 4 or
+                            (relay_enabled and len(self.devices) == 8))
+                            and len(batch.metadata.global_cu_seqlens) == 2)
+            protocol_layout = (self.relay_layout if relay_enabled else 2) if single_world else batch.partition_layout
+            if relay_enabled and self.relay_layout >= 5 and not save_final and batch.partition_layout == 0:
+                protocol_layout = self.relay_layout
             return self.launch(
                 self.handle, int(self.stream.npu_stream), *tensors,
                 batch.pre_num_ranks_by_part, batch.post_num_ranks_by_part,
-                batch.partition_layout, batch.front_num_seqs, batch.exchange_mode,
+                protocol_layout, batch.front_num_seqs, batch.exchange_mode,
                 layout, scale, lower_bound, state_v_first, safe_gate, use_gate_in_kernel,
                 use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel, save_final, save_training, disable_recompute,
                 batch.metadata.num_chunks if disable_recompute or return_intermediate_states else 0,
@@ -287,7 +313,7 @@ class _ShmemState:
 
 
 def open_shmem_session(device, rank, group, devices, *, heads, transport, rank_to_pe,
-                       exchange_mode):
+                       exchange_mode, forward_agreement=None):
     """Exchange the UID on the control group and let the native library own the session."""
     import torch
     import torch.distributed as dist
@@ -313,7 +339,7 @@ def open_shmem_session(device, rank, group, devices, *, heads, transport, rank_t
             lambda: host.create(config, peers, broadcast[0]),
         )
         return _ShmemState(handle, stream, device, group, devices, exchange_mode=exchange_mode, host=host,
-                           supports_training_caches=supports_training_caches)
+                           supports_training_caches=supports_training_caches, forward_agreement=forward_agreement)
 
 
 class FlashKdaCpSession:
@@ -345,12 +371,17 @@ def create_flash_kda_cp_session(*, cp_group, num_heads):
     group = _control_group(cp_group)
     rank, world = dist.get_rank(group), dist.get_world_size(group)
     mode = os.environ.get("FLA_NPU_KCP_SHMEM_ENGINE", "mte")
-    exchange_mode = KCP_FORWARD_MODES.get(os.environ.get("FLA_NPU_KCP_EXCHANGE_MODE", "all_gather_pruned_em"))
+    strategy = os.environ.get("FLA_NPU_KCP_EXCHANGE_MODE", "all_gather_pruned_em")
+    relay_layout = RELAY_LAYOUTS.get(strategy, 0)
+    exchange_mode = KCP_FORWARD_MODES.get("ptp_scan_em" if relay_layout else strategy)
     transport = {"mte": 1, "rdma": 2, "mte-roce": 3}.get(mode)
     error = None
+    fast_agreement = False
     try:
         if transport is None:
             raise ValueError("FLA_NPU_KCP_SHMEM_ENGINE must be mte, rdma or mte-roce")
+        if (relay_layout == 10 and world != 4) or (relay_layout >= 5 and world != 6 and not (relay_layout in (6, 10) and world == 4)):
+            raise ValueError("packed relay requires CP6 or the CP4 tail-first protocol")
         if exchange_mode is None:
             raise ValueError("FLA_NPU_KCP_EXCHANGE_MODE must select a supported SHMEM forward mode")
         _require_eager(torch.npu)
@@ -358,9 +389,13 @@ def create_flash_kda_cp_session(*, cp_group, num_heads):
             raise ValueError("KCP SHMEM context needs multiple ranks and 1–128 value heads")
         device = torch.device("npu", torch.npu.current_device())
         _check_kcp_forward_abi()
+        fast_agreement = (torch.npu.get_device_name(device).startswith("Ascend950") and
+                          hasattr(dist, "P2POp") and hasattr(dist, "batch_isend_irecv"))
     except (TypeError, ValueError, RuntimeError) as exc:
         error = exc if isinstance(exc, NotImplementedError) else str(exc)
-    _agree(group, (mode, num_heads, exchange_mode), error)
+    signature = mode, num_heads, strategy
+    # Negotiate on the existing group before peers can enter a different protocol.
+    _agree(group, (*signature, 1) if fast_agreement else signature, error)
 
     placement = _reports(group, (socket.gethostname(), device.index))
     if len(set(placement)) != world or (transport == 1 and len({host for host, _ in placement}) != 1):
@@ -368,8 +403,10 @@ def create_flash_kda_cp_session(*, cp_group, num_heads):
     # Keep logical CP ordering independent of the physical PE placement.
     physical_order = {member: pe for pe, member in enumerate(sorted(placement))}
     rank_to_pe = tuple(physical_order[member] for member in placement)
+    forward_agreement = _forward_agreement_group(group) if fast_agreement else None
     shmem = open_shmem_session(
         device, rank, group, tuple(placement), heads=num_heads, transport=transport,
-        rank_to_pe=rank_to_pe, exchange_mode=exchange_mode,
+        rank_to_pe=rank_to_pe, exchange_mode=exchange_mode, forward_agreement=forward_agreement,
     )
+    shmem.relay_layout = relay_layout if mode == "mte" and fast_agreement else 0
     return FlashKdaCpSession(shmem, rank, world, num_heads)
