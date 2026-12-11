@@ -55,4 +55,13 @@ model Commit consumer. The model-call test executes the exact patched methods
 with synthetic projections and checks aliases/call order. It does not start a
 full model or exercise distributed communication.
 
-The current report explicitly reuses the previously completed H96 grid. Its kernel, fixtures, oracle and baseline match this revision. The new batch guards passed local CPU wrapper tests; the current wheel, ACLNN rejection tests and adapted model-method NPU tests are pending because A5 SSH was unavailable. The user authorized updating the PR with existing results. See the operator validation report for exact evidence identities.
+The final H96 wheel has been rebuilt and verified on A5: all 64 native/Triton
+precision comparisons, ACLNN range checks, graph replays, original Commit,
+and 34 calls through the independent model PR methods passed. All 32 native
+performance points were recollected; the unchanged H96 Triton timing samples
+are reused with explicit provenance. See the operator validation report for
+the source commit, wheel and evidence hashes.
+
+The performance collector verifies five input restorations in task_time CSV,
+including TensorMove and MEMCPY_ASYNC, before mapping every measured task to
+op_summary. Both CSVs must be retained; input restoration is excluded from timing.

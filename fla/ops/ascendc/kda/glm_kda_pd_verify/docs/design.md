@@ -40,6 +40,6 @@ if C == 0: selected template returns zero capacity-shaped output without a devic
 Python、ACLNN和模型适配选择器共同执行范围检查，B0/B17及H64不进入设备路径。
 保持17张量签名、dtype分支、数学公式、三处BF16观察点、状态副作用和Stage同步协议。
 T01/T02分别复用已实测H96全head kernel；CPU标杆仅调整head维数并重新校准。
-旧H64 fallback不再构建或保留，避免错误选择。H96正式构建的新增范围校验需补验；本轮因SSH不可达而按用户授权复用已有H96精度与性能，
+旧H64 fallback不再构建或保留，避免错误选择。2026-12-11已完成H96正式构建、新增范围校验与模型接入的硬件验证，并补采全部32组原生性能；
 Triton沿用同卡同fixture的已测H96基线，原始五次样本及新构建身份见验收记录。
 原H64六阶段记录属于历史版本；本轮修改的接口、标杆、方案、实现、测试和性能依据在本PR对应文档归档。

@@ -42,3 +42,8 @@ S2仍按两次64维归约后相加，RMS完全留在本核。
 - 原Triton在B×H≥96时选择BLOCK_V=128，所以H96/B1必须实测，不能把H64基线乘1.5。
 - 性能泛化应枚举全部B1–16，且同时冻结合法范围外的拒绝行为；最终构建重新测量算子，
   同fixture、原模型源码与环境未变的Triton样本可以明确记录来源后复用。
+- 解析 profiler 时不能假设每次 `copy_` 都生成 TensorMove kernel。本轮 B1 的五份输入恢复中，
+  三份使用 TensorMove、两份使用 MEMCPY_ASYNC，后者不出现在 `op_summary`。
+  应用完整 `task_time` trace 核对五个恢复任务，再用 stream/task ID 关联本次调用的全部
+  `op_summary` kernel；保持恢复与算子计时边界，遇到未匹配任务或错误调用数仍报错。
+  当前采集脚本保留每个样本的恢复任务与两份 CSV 路径，不能靠放宽恢复次数断言绕过证据检查。

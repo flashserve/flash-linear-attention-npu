@@ -37,9 +37,11 @@ norm_weight 的公开接口同时接受 BF16/FP32，进入原生 ACLNN 前转换
 且本批只有 ordinary speculative Verify；其他情况使用原路径。
 
 模型方法测试脚本直接加载补丁中的实际方法，核对传入 17 张量的对象身份、形状与顺序，
-设有 FP32/BF16 的 B2/C6、B2/C192（长度1和5）及 B1/B12/B16 满窗共十项算子调用和 CPU 比较；当前H96补丁的方法级NPU测试待连接恢复。
+设有 FP32/BF16 的 B2/C6、B2/C192（长度1和5）及 B1/B12/B16 满窗共十项算子调用和 CPU 比较；当前H96补丁的方法级NPU测试全部通过。
 独立公开入口与性能验收覆盖 B1–16；模型适配的静态选择器也拒绝 B=0/B>16。
-既有H96实验另外完成六次更换 starts/pages/accepted 的 graph replay、两组原模型 Commit 接续验证。
+本轮正式 wheel 完成六次更换 starts/pages/accepted 的 graph replay、两组原模型 Commit 接续验证。
+独立模型 PR #25571 已同步 H96/B1–16，其实际权重准备和 forward 方法另有34项NPU调用、51项CPU单测通过；
+对应提交、源码和 wheel 指纹见 [验收报告](validation.md) 与 [模型调用明细](model-integration-data.json)。
 checkpoint 保持只读；conv_history 与四份 request-row 记录的 mutation alias 均已核对。
 这是调用级接入验证，未运行模型权重、完整模型或 HCCL。
 

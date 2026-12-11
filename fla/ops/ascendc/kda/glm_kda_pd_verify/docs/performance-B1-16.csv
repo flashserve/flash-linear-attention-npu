@@ -1,33 +1,33 @@
 batch,checkpoint,heads,capacity,native_us,triton_us,speedup,version,process_layout
-1,FP32,96,6,15.619,46.751,2.993213393943274,H96,single case; reused initial H96 run
-1,BF16,96,6,16.324,46.228,2.8319039451114922,H96,single case; reused initial H96 run
-2,FP32,96,12,23.445999999999998,60.546,2.582359464300947,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-2,BF16,96,12,23.673,61.375,2.5926160604908546,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-3,FP32,96,18,29.785,79.242,2.660466677857982,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-3,BF16,96,18,29.936,79.557,2.657569481560663,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-4,FP32,96,24,34.059,93.92699999999999,2.757773275786136,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-4,BF16,96,24,35.568999999999996,94.141,2.6467148359526558,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-5,FP32,96,30,40.404,113.243,2.8027670527670523,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-5,BF16,96,30,41.46,113.696,2.742305836951278,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-6,FP32,96,36,47.489,127.956,2.6944345006211967,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-6,BF16,96,36,47.608,126.501,2.657137455889767,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-7,FP32,96,42,55.46,145.89,2.6305445366029567,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-7,BF16,96,42,56.228,144.83599999999998,2.5758696734722912,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-8,FP32,96,48,61.621,165.43099999999998,2.684652959218448,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-8,BF16,96,48,58.769,164.71,2.802668073303953,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-9,FP32,96,54,70.11,183.725,2.620524889459421,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-9,BF16,96,54,68.759,183.17000000000002,2.6639421748425662,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-10,FP32,96,60,79.219,195.91600000000003,2.4730935760360526,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-10,BF16,96,60,72.071,193.676,2.6872944735052933,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-11,FP32,96,66,88.08099999999999,216.199,2.454547518761141,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-11,BF16,96,66,79.71100000000001,215.656,2.7054735231022065,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-12,FP32,96,72,95.607,228.292,2.3878167916575146,H96-B12,single case
-12,BF16,96,72,86.914,227.628,2.6190026923165424,H96-B12,single case
-13,FP32,96,78,104.08800000000001,247.15699999999998,2.3745004227192372,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-13,BF16,96,78,96.497,247.078,2.560473382592205,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-14,FP32,96,84,108.322,261.25600000000003,2.4118461623677554,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-14,BF16,96,84,101.684,260.15000000000003,2.558416270012982,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-15,FP32,96,90,116.81899999999999,285.649,2.445227231871528,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-15,BF16,96,90,111.588,286.588,2.5682689894970787,H96-rest,sequential batch sweep; own ten warmups and input restore per case
-16,FP32,96,96,125.25399999999999,301.994,2.4110527408306326,H96,single case; reused initial H96 run
-16,BF16,96,96,118.374,300.825,2.541309747072837,H96,single case; reused initial H96 run
+1,FP32,96,6,15.682,46.751,2.9811886239000125,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+1,BF16,96,6,15.874,46.228,2.912183444626433,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+2,FP32,96,12,23.660999999999998,60.546,2.558894383162166,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+2,BF16,96,12,23.034,61.375,2.6645393765737606,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+3,FP32,96,18,29.402,79.242,2.6951227807632137,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+3,BF16,96,18,29.598000000000003,79.557,2.687918102574498,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+4,FP32,96,24,34.169,93.92699999999999,2.7488951974011533,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+4,BF16,96,24,34.519,94.141,2.7272226889539097,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+5,FP32,96,30,40.1,113.243,2.824014962593516,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+5,BF16,96,30,40.882,113.696,2.7810772467100437,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+6,FP32,96,36,46.403999999999996,127.956,2.757434703904836,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+6,BF16,96,36,47.674,126.501,2.653458908419684,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+7,FP32,96,42,53.655,145.89,2.719038300251607,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+7,BF16,96,42,55.088,144.83599999999998,2.62917513796108,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+8,FP32,96,48,62.976,165.43099999999998,2.626889608739837,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+8,BF16,96,48,58.785000000000004,164.71,2.801905247937399,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+9,FP32,96,54,67.59800000000001,183.725,2.717905855202816,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+9,BF16,96,54,66.61099999999999,183.17000000000002,2.749846121511463,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+10,FP32,96,60,78.54299999999999,195.91600000000003,2.4943788752657787,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+10,BF16,96,60,70.685,193.676,2.739987267454198,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+11,FP32,96,66,89.962,216.199,2.403225806451613,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+11,BF16,96,66,79.578,215.656,2.709995224810877,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+12,FP32,96,72,94.737,228.292,2.4097448726474346,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+12,BF16,96,72,84.315,227.628,2.6997331435687597,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+13,FP32,96,78,101.608,247.15699999999998,2.432456105818439,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+13,BF16,96,78,96.49300000000001,247.078,2.560579523903288,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+14,FP32,96,84,106.677,261.25600000000003,2.44903774946802,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+14,BF16,96,84,100.196,260.15000000000003,2.59641103437263,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+15,FP32,96,90,115.012,285.649,2.4836451848502765,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+15,BF16,96,90,109.639,286.588,2.6139238774523665,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+16,FP32,96,96,122.56400000000001,301.994,2.4639698443262295,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples
+16,BF16,96,96,118.52,300.825,2.5381792102598717,H96-final,native: sequential B1-16 sweep; Triton: reused prior H96 samples

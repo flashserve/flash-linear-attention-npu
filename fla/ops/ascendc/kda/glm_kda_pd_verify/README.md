@@ -47,6 +47,12 @@ without the optional DSL compiler skip this new op.
 
 ## Model adapter
 
+The independent current-main model submission is
+[vllm-ascend #25571](https://github.com/vllm-project/vllm-ascend/pull/25571),
+updated to H96/B1–16. Its actual methods passed 34 NPU calls against this
+operator wheel and 51 isolated CPU tests; see the validation report for exact
+commit and source identities. The pinned-source patch below is also verified.
+
 Apply [the patch](docs/vllm-ascend-a0d43a9.patch) to vllm-ascend commit
 a0d43a9d4a3281f7c92b75f16dbdddd179f581c4:
 

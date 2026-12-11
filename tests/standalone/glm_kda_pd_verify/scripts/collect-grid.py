@@ -42,6 +42,12 @@ for template,dtype in [('T01','float32'),('T02','bfloat16')]:
             assert [r['batch'] for r in outputs]==args.batches,outputs
             assert all(r['formal_calls']==1 and r['warmup_calls']==10 and r['output_shape']==[r['batch']*6,96,128] for r in outputs)
             rows=list(csv.DictReader(paths[0].open()))
+            task_paths=list(paths[0].parent.glob('task_time_*.csv'))
+            assert len(task_paths)==1,task_paths
+            tasks=list(csv.DictReader(task_paths[0].open()))
+            task_positions={(r['stream_id'],r['task_id']):i for i,r in enumerate(tasks)}
+            op_rows={(r['Stream ID'],r['Task ID']):r for r in rows}
+            assert len(task_positions)==len(tasks) and len(op_rows)==len(rows)
             terminal='glm_kda_pd_verify' if implementation=='native' else 'layer_norm_gated_fwd_kernel'
             ends=[i for i,r in enumerate(rows) if r['Op Name']==terminal]
             # Exactly 10 warmup calls + one formal call per batch. No autotune
@@ -49,9 +55,16 @@ for template,dtype in [('T01','float32'),('T02','bfloat16')]:
             assert len(ends)==11*len(args.batches),(len(ends),args.batches,paths[0])
             for index,batch in enumerate(args.batches):
                 end=ends[(index+1)*11-1]
-                boundary=max(i for i in range(end) if rows[i]['Op Name']=='aclnnInplaceCopy_TensorMoveAiCore_TensorMove')
-                assert all(r['Op Name']=='aclnnInplaceCopy_TensorMoveAiCore_TensorMove' for r in rows[boundary-4:boundary+1])
-                measured=rows[boundary+1:end+1]
+                previous=ends[(index+1)*11-2]
+                first_task=task_positions[(rows[previous]['Stream ID'],rows[previous]['Task ID'])]+1
+                last_task=task_positions[(rows[end]['Stream ID'],rows[end]['Task ID'])]
+                interval=tasks[first_task:last_task+1]
+                # copy_ can use TensorMove or DMA. op_summary omits DMA, so
+                # verify all five restorations against the complete task trace.
+                assert len(interval)>=6 and all(r['stream_id']==rows[end]['Stream ID'] for r in interval)
+                restores=interval[:5]
+                assert all(r['kernel_name'].startswith('TensorMove_') or r['kernel_type']=='MEMCPY_ASYNC' for r in restores),restores
+                measured=[op_rows[(r['stream_id'],r['task_id'])] for r in interval[5:]]
                 names=[r['Op Name'] for r in measured]
                 if implementation=='native':
                     assert names==(['aclnnInplaceCopy_SliceAiCore_Slice'] if batch>1 else [])+['glm_kda_pd_verify'],names
@@ -59,7 +72,8 @@ for template,dtype in [('T01','float32'),('T02','bfloat16')]:
                     assert names[-2:]==['_kda_recoverssm_verify_kernel','layer_norm_gated_fwd_kernel'],names
                     assert names.count('CausalConv1d')==1 and names.count('aclnnInplaceZero_ZerosLikeAiCore_ZerosLike')==2,names
                 measurements[batch].append(dict(sample=sample,total_us=sum(float(r['Task Duration(us)']) for r in measured),
-                    csv=paths[0].relative_to(ROOT).as_posix(),kernels=measured,formal_call_ordinal=(index+1)*11))
+                    csv=paths[0].relative_to(ROOT).as_posix(),kernels=measured,formal_call_ordinal=(index+1)*11,
+                    task_csv=task_paths[0].relative_to(ROOT).as_posix(),restore_tasks=restores))
             print(json.dumps(dict(template=template,implementation=implementation,process_sample=sample,batches=args.batches)),flush=True)
         for batch in args.batches:
             record=dict(template=template,batch=batch,dtype=dtype,heads=96,implementation=implementation,

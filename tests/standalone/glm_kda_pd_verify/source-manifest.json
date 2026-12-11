@@ -2,7 +2,7 @@
   "reference/definition.json": "d725135d1061578a1aa13994bb94a36061a09bdf0df027f6e901ff6a1a31cad2",
   "reference/precision-policy.json": "522fcb8538c9fd95d7b9db408c81c9e32388d70f2c42bb24ee883a8cc36b76a9",
   "reference/reference.py": "906a5f45328dde3fc0e48c89f1cfa6e5a7484ae324c76e018e240bd1ac746766",
-  "scripts/collect-grid.py": "5466548e8b8e73221ab2486be15fcb99486024346746dd6284b0d829d7bb185a",
+  "scripts/collect-grid.py": "a261c1490a10698dafe8e39311011dae029a872d00a92321389f61649327f27f",
   "scripts/collect-performance.py": "2c47e914a5c4eeb808efce8e662a69dbdd1561ffe10bff1e2567526598536f5c",
   "scripts/extract-model-baseline.py": "d63e48b3c2ea647af26b6bdfadd54b1cf7167ea5f4d92d7d6f68fec0875bc29e",
   "scripts/verify-contract-source.py": "3a1d7b02dfbd27c057e48c37cb65d693e98511f4877fc2746cb1b7000640bac4",
