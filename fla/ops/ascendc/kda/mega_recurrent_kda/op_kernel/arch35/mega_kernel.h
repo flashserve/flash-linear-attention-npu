@@ -641,6 +641,11 @@ private:
         const uint64_t rounds = (left + workers - 1) / workers + (right + workers - 1) / workers;
         const uint64_t shifted =
             (left + requests + workers - 1) / workers + (right - requests + workers - 1) / workers;
+        // With few heads the two waves already carry the same number of tasks, so moving one
+        // head never removes a round and only unbalances the first wave.
+        if (p.heads <= 16) {
+            return half + 1;
+        }
         return shifted < rounds ? half + 1 : half;
     }
     template <uint32_t SkippedPlanes = 0, bool Grouped = false>
