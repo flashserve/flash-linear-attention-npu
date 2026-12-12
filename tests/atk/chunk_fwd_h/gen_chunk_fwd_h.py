@@ -606,6 +606,44 @@ ACCURACY_TEMPLATE_MATRIX_GROUPS = [
 for _, matrix_specs in ACCURACY_TEMPLATE_MATRIX_GROUPS:
     POSITIVE_SPECS.extend(matrix_specs)
 
+POSITIVE_SPECS.append(
+    _positive(
+        "a2_cp_dense_fp32_state_80_chunks",
+        tags="accuracy,regression,cp,full_chunk",
+        T=5120,
+        gate_dtype="fp32",
+        state_dtype="fp32",
+        output_final_state=True,
+    )
+)
+
+CP_ACCURACY_SPECS = [
+    _positive("a2_cp_h1_t5120_bf16_gate_no_initial", tags="accuracy,regression,cp,full_chunk",
+              T=5120, output_final_state=True),
+    _positive("a2_cp_h1_t6144_fp32_gate_vk_exp2", tags="accuracy,regression,cp,full_chunk",
+              T=6144, gate_dtype="fp32", state_dtype="fp32", output_final_state=True,
+              use_exp2=True, state_v_first=True),
+    _positive("a2_cp_h2_t5120_bf16_gate_fp32_state", tags="accuracy,regression,cp,full_chunk",
+              HK=2, HV=2, T=5120, state_dtype="fp32", output_final_state=True),
+    _positive("a2_cp_h3_t6144_fp32_gate_vk_no_final", tags="accuracy,regression,cp,full_chunk",
+              HK=1, HV=3, T=6144, gate_dtype="fp32", state_dtype="fp32", state_v_first=True),
+    _positive("a2_cp_h4_t8192_bf16_gate_exp2", tags="accuracy,regression,cp,full_chunk",
+              HK=2, HV=4, T=8192, state_dtype="fp32", output_final_state=True, use_exp2=True),
+    _positive("a2_cp_h5_t8192_fp32_gate_vk", tags="accuracy,regression,cp,full_chunk",
+              HK=1, HV=5, T=8192, gate_dtype="fp32", state_dtype="fp32",
+              output_final_state=True, state_v_first=True),
+    _positive("a2_cp_h6_t8192_bf16_gate_no_final", tags="accuracy,regression,cp,full_chunk",
+              HK=3, HV=6, T=8192, state_dtype="fp32", use_exp2=True),
+    _positive("a2_cp_h7_t8192_fp32_gate_no_initial", tags="accuracy,regression,cp,full_chunk",
+              HK=1, HV=7, T=8192, gate_dtype="fp32", output_final_state=True,
+              state_v_first=True),
+    _positive("a2_cp_h9_t8192_bf16_gate_fp32_state", tags="accuracy,regression,cp,full_chunk",
+              HK=3, HV=9, T=8192, state_dtype="fp32", output_final_state=True),
+    _positive("a2_cp_h10_t8192_fp32_gate_vk_no_final", tags="accuracy,regression,cp,full_chunk",
+              HK=5, HV=10, T=8192, gate_dtype="fp32", state_dtype="fp32",
+              use_exp2=True, state_v_first=True),
+]
+POSITIVE_SPECS.extend(CP_ACCURACY_SPECS)
 
 VARLEN_65_CU = (
     "0,2365,2409,2536,3008,3681,6545,8416,11615,12599,12844,12982,13209,"
@@ -783,6 +821,69 @@ PERF_SPECS.extend(
     ]
 )
 
+# CP 专项诊断性能用例：与 mss 的 5 条 CP 用例（mss_cp_rnd_* case 32-36）
+# 同 shape/参数形态。定位为 CP 路径的专项诊断测量（无用户模型 case 来源
+# 映射，非模型验收基线；正式性能集的模型 case 为 44 条既有用例中的
+# model_target 组），B=1 长序列命中 A2 CP 准入（段数 4、5、4、5、5，
+# S=min(C/P, N/16-1)，其他 SoC 不保证进入）。全部 output_final_state=False
+# （device 级计时不混入 final 用户输出写回开销；nofinal 与 CP 性能门槛的
+# 实测口径一致）。
+PERF_SPECS.extend(
+    [
+        _positive(
+            "perf_cp_rnd_h2_t5632_bf16_gate_exp2_vk",
+            tags="performance,cp,full_chunk",
+            HK=1,
+            HV=2,
+            T=5632,
+            gate_dtype="bf16",
+            state_dtype="fp32",
+            use_exp2=True,
+            state_v_first=True,
+        ),
+        _positive(
+            "perf_cp_rnd_h3_t6912_fp32_gate_exp2",
+            tags="performance,cp,full_chunk",
+            HK=3,
+            HV=3,
+            T=6912,
+            gate_dtype="fp32",
+            state_dtype="fp32",
+            use_exp2=True,
+        ),
+        _positive(
+            "perf_cp_rnd_h5_t5632_fp32_gate_exp2",
+            tags="performance,cp,full_chunk",
+            HK=1,
+            HV=5,
+            T=5632,
+            gate_dtype="fp32",
+            state_dtype="fp32",
+            use_exp2=True,
+        ),
+        _positive(
+            "perf_cp_rnd_h7_t10240_fp32_gate_vk",
+            tags="performance,cp,full_chunk",
+            HK=1,
+            HV=7,
+            T=10240,
+            gate_dtype="fp32",
+            state_dtype="fp32",
+            state_v_first=True,
+        ),
+        _positive(
+            "perf_cp_rnd_h8_t16384_bf16_gate_exp2",
+            tags="performance,cp,full_chunk",
+            HK=4,
+            HV=8,
+            T=16384,
+            gate_dtype="bf16",
+            state_dtype="fp32",
+            use_exp2=True,
+        ),
+    ]
+)
+
 
 MSS_TEMPLATE_SPECS = _template_matrix_specs(
     "mss_matrix",
@@ -899,8 +1000,8 @@ def build_accuracy_specs() -> list[dict]:
     for matrix_name, matrix_specs in ACCURACY_TEMPLATE_MATRIX_GROUPS:
         _assert_complete_template_matrix(f"accuracy/{matrix_name}", matrix_specs)
     specs = deepcopy(POSITIVE_SPECS)
-    if len(specs) != 200:
-        raise AssertionError(f"accuracy: expected 200 cases, got {len(specs)}")
+    if len(specs) != 211:
+        raise AssertionError(f"accuracy: expected 211 cases, got {len(specs)}")
     _assert_unique_specs("accuracy", specs)
     for case_id, spec in enumerate(specs):
         spec["case_id"] = case_id
@@ -911,8 +1012,8 @@ def build_accuracy_specs() -> list[dict]:
 def build_perf_specs() -> list[dict]:
     _assert_complete_template_matrix("performance", PERF_TEMPLATE_SPECS)
     specs = deepcopy(PERF_SPECS)
-    if len(specs) != 44:
-        raise AssertionError(f"performance: expected 44 cases, got {len(specs)}")
+    if len(specs) != 49:
+        raise AssertionError(f"performance: expected 49 cases, got {len(specs)}")
     for case_id, spec in enumerate(specs):
         spec["case_id"] = case_id
         spec.setdefault("seed", SEED_BASE + 1000 + case_id)
@@ -923,6 +1024,89 @@ def build_mss_specs() -> list[dict]:
     _assert_complete_template_matrix("determinism", MSS_TEMPLATE_SPECS)
     _assert_complete_template_matrix("mss", MSS_TEMPLATE_SPECS)
     specs = deepcopy(MSS_TEMPLATE_SPECS)
+    # CP 定向确定性/内存用例：B=1 长序列命中 CP 准入（A2/20 AIC 静态推导，
+    # 其他 SoC 不保证进入 CP），覆盖大/小 HV、长短 T、gate 布局与 exp2。
+    # 形态为新增设计（随机 CP shape 谱系，无上游用例或模型来源映射）。
+    # 精度口径待验证（精度集未含同形态用例）；
+    # determinism/mssanitizer 已于 A2（910B3/dev2、wsl_1、CP 版 OPP）实测：
+    # accuracy_dc 6/6 Pass、mssanitizer memcheck 6/6 Pass（2026-12-12，
+    # atk_output/atk_chunk_fwd_h_mss_2026-12-12-*/）。
+    # case 32-36：带 FP32 初态且 output_final_state=True，覆盖 CP 尾段
+    # final_state 用户输出写回路径（chunk_fwd_h_cp.h 的 STORE_FINAL 分支），
+    # A2/20 AIC 预期段数依次为 4、5、4、5、5（S=min(C/P, N/16-1)）。
+    # case 37：output_final_state=False，覆盖 nofinal 私有末态写回路径
+    # （CP 内部 CpPolicy 恒 STORE_FINAL=true 写私有 B 槽的分支）。
+    specs.extend([
+        _positive(
+            "mss_cp_rnd_h2_t5632_bf16_gate_exp2_vk",
+            tags="determinism,sanitizer,cp,full_chunk,final_state",
+            HK=1,
+            HV=2,
+            T=5632,
+            gate_dtype="bf16",
+            state_dtype="fp32",
+            output_final_state=True,
+            use_exp2=True,
+            state_v_first=True,
+        ),
+        _positive(
+            "mss_cp_rnd_h3_t6912_fp32_gate_exp2",
+            tags="determinism,sanitizer,cp,full_chunk,final_state",
+            HK=3,
+            HV=3,
+            T=6912,
+            gate_dtype="fp32",
+            state_dtype="fp32",
+            output_final_state=True,
+            use_exp2=True,
+        ),
+        _positive(
+            "mss_cp_rnd_h5_t5632_fp32_gate_exp2",
+            tags="determinism,sanitizer,cp,full_chunk,final_state",
+            HK=1,
+            HV=5,
+            T=5632,
+            gate_dtype="fp32",
+            state_dtype="fp32",
+            output_final_state=True,
+            use_exp2=True,
+        ),
+        _positive(
+            "mss_cp_rnd_h7_t10240_fp32_gate_vk",
+            tags="determinism,sanitizer,cp,full_chunk,final_state",
+            HK=1,
+            HV=7,
+            T=10240,
+            gate_dtype="fp32",
+            state_dtype="fp32",
+            output_final_state=True,
+            state_v_first=True,
+        ),
+        _positive(
+            "mss_cp_rnd_h8_t16384_bf16_gate_exp2",
+            tags="determinism,sanitizer,cp,full_chunk,final_state",
+            HK=4,
+            HV=8,
+            T=16384,
+            gate_dtype="bf16",
+            state_dtype="fp32",
+            output_final_state=True,
+            use_exp2=True,
+        ),
+        # no-final 私有缓冲写回路径代表用例：请求 final 与否在
+        # chunk_fwd_h_cp.h replay 末段选择不同 finalState 指向
+        # （用户输出 vs 私有 B 槽），各留一条定向覆盖。
+        _positive(
+            "mss_cp_rnd_h6_t12288_fp32_gate_no_final",
+            tags="determinism,sanitizer,cp,full_chunk,no_final",
+            HK=3,
+            HV=6,
+            T=12288,
+            gate_dtype="fp32",
+            state_dtype="fp32",
+            use_exp2=True,
+        ),
+    ])
     _assert_unique_specs("determinism/mss", specs)
     for case_id, spec in enumerate(specs):
         spec["case_id"] = case_id

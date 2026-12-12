@@ -27,7 +27,7 @@
 
 namespace GDN {
 
-template <typename CompilePolicy, bool STATE_V_FIRST>
+template <typename CompilePolicy, bool STATE_V_FIRST, bool CP_RING_H = false>
 class ChunkFwdHCubeArch22 {
 public:
     __aicore__ inline void Init(const FwdHKernelArgs &args)
@@ -78,6 +78,77 @@ public:
         if (hasCubeWork_) {
             DrainEvents();
         }
+    }
+
+public:
+    __aicore__ inline void ProcessCp(const FwdHWorkUnit &unit)
+    {
+        ProcessWorkUnit(unit, false);
+        DrainEvents();
+    }
+
+    // CP prefix product in physical row-major order; caller selects operand order.
+    __aicore__ inline void MergeCp(GM_ADDR left, GM_ADDR right, GM_ADDR output)
+    {
+        using Tile = Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag,
+            bfloat16_t, Catlass::layout::RowMajor, bfloat16_t, Catlass::layout::RowMajor,
+            float, Catlass::layout::RowMajor>;
+        using Mmad = Catlass::Gemm::Tile::TileMmadTla<ArchTag, bfloat16_t,
+            typename Tile::LayoutTagL1A>;
+        for (uint32_t row = 0; row < FWD_H_V; row += FWD_H_CHUNK) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(WReadyEvent(0));
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(HRightReadyEvent(0));
+            AscendC::GlobalTensor<bfloat16_t> gmA, gmB;
+            gmA.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(left) + row * FWD_H_K);
+            gmB.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(right));
+            auto a = tla::MakeTensor(gmA, tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(
+                FWD_H_CHUNK, FWD_H_K), Catlass::Arch::PositionGM{});
+            auto b = tla::MakeTensor(gmB, tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(
+                FWD_H_K, FWD_H_K), Catlass::Arch::PositionGM{});
+            auto ab = tla::GetTile(a, tla::MakeCoord(0, 0), tla::MakeShape(FWD_H_CHUNK, FWD_H_K));
+            auto bb = tla::GetTile(b, tla::MakeCoord(0, 0), tla::MakeShape(FWD_H_K, FWD_H_K));
+            auto la = tla::MakeTensor(l1W_[0], tla::MakeLayout<bfloat16_t, typename Tile::LayoutTagL1A>(
+                FWD_H_CHUNK, FWD_H_K), Catlass::Arch::PositionL1{});
+            auto lb = tla::MakeTensor(l1HRight_[0], tla::MakeLayout<bfloat16_t, typename Tile::LayoutTagL1B>(
+                FWD_H_K, FWD_H_K), Catlass::Arch::PositionL1{});
+            typename Tile::template CopyGmToL1A<decltype(ab)> copyA;
+            typename Tile::template CopyGmToL1B<decltype(bb)> copyB;
+            copyA(la, ab);
+            copyB(lb, bb);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(WDoneEvent(0));
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(WDoneEvent(0));
+            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(L0AFreeEvent(0));
+            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(L0BFreeEvent(0));
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(FixFreeEvent(0));
+            auto za = tla::MakeTensor(l0A_[0], tla::MakeLayout<bfloat16_t, typename Tile::LayoutTagL0A>(
+                FWD_H_CHUNK, FWD_H_K), Catlass::Arch::PositionL0A{});
+            auto zb = tla::MakeTensor(l0B_[0], tla::MakeLayout<bfloat16_t, typename Tile::LayoutTagL0B>(
+                FWD_H_K, FWD_H_K), Catlass::Arch::PositionL0B{});
+            auto zc = tla::MakeTensor(l0C_[0], tla::MakeLayoutL0C(FWD_H_CHUNK, FWD_H_K),
+                Catlass::Arch::PositionL0C{});
+            typename Tile::CopyL1ToL0A copyZa;
+            typename Tile::CopyL1ToL0B copyZb;
+            copyZa(za, tla::GetTile(la, tla::MakeCoord(0, 0), tla::MakeShape(FWD_H_CHUNK, FWD_H_K)));
+            copyZb(zb, tla::GetTile(lb, tla::MakeCoord(0, 0), tla::MakeShape(FWD_H_K, FWD_H_K)));
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(WReadyEvent(0));
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(HRightReadyEvent(0));
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(L0AReadyEvent(0));
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(L0AReadyEvent(0));
+            Mmad multiply;
+            multiply(zc, za, zb, true, 0);
+            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(L0AFreeEvent(0));
+            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(L0BFreeEvent(0));
+            AscendC::SetFlag<AscendC::HardEvent::M_FIX>(FixDoneEvent(0));
+            AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(FixDoneEvent(0));
+            AscendC::GlobalTensor<float> gmC;
+            gmC.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(output) + row * FWD_H_K);
+            auto c = tla::MakeTensor(gmC, tla::MakeLayout<float, Catlass::layout::RowMajor>(
+                FWD_H_CHUNK, FWD_H_K), Catlass::Arch::PositionGM{});
+            typename Tile::template CopyL0CToGm<decltype(c)> copyC;
+            copyC(c, zc, 0);
+            AscendC::SetFlag<AscendC::HardEvent::FIX_M>(FixFreeEvent(0));
+        }
+        DrainEvents();
     }
 
 private:
@@ -275,6 +346,10 @@ private:
     __aicore__ inline uint64_t HOffset(const FwdHWorkUnit &unit, const FwdHChunkSpan &chunk,
                                        const FwdHHeadBinding &head) const
     {
+        if constexpr (CP_RING_H) {
+            return (static_cast<uint64_t>(chunk.globalChunk & 1U) * args_.tiling.vNumHead +
+                    head.hv) * FWD_H_K * FWD_H_V;
+        }
         return FwdHHOffset(args_.tiling, unit.sequence, head.hv, chunk.globalChunk);
     }
 

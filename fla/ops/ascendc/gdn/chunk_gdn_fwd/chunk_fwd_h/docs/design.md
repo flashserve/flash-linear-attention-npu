@@ -1,5 +1,7 @@
 # ChunkFwdH 设计
 
+[CP 切分设计](cp_design.md) | [API 文档](api.md)
+
 ## 1. 目标与边界
 
 `ChunkFwdH` 是独立的 Ascend C 算子，符号为 `ChunkFwdH`、`aclnnChunkFwdH` 和

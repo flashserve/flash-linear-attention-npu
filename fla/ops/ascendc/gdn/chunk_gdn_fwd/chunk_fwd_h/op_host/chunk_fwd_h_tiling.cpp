@@ -182,6 +182,9 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     tilingCtx.gatedEligible = useG &&
         ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201;
     tilingCtx.libApiWorkSpaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
+    tilingCtx.cpStateFp32 = resolvedStateDataType == ge::DT_FLOAT;
+    // BF16 prefix replay is slower than the original gated template.
+    tilingCtx.cpEligible = tilingCtx.gatedEligible && !useGk && tilingCtx.cpStateFp32;
 
     // P1: per-sequence chunk counts (ListInt attr #11, built by l0op from the
     // host-readable cu_seqlens). Empty/absent list keeps the uniform partition.
@@ -266,6 +269,19 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     OP_LOGD(context->GetNodeName(), "tilingKey: %lu", static_cast<unsigned long>(tilingKey));
 
     context->SetBlockDim(blockDim);
+    if (plainTiling.cpSegments > 1) {
+        // CP 路径要求 mixed AIC/AIV 调度（mode=1，其余值为保留值）。
+        // 失败时上报实际返回码与期望值：REPORT_INNER_ERR_MSG 支持
+        // printf 变参（EZ9999 通用错误码），InvalidArgument 宏的
+        // reason 不支持变参，仅保留静态文案。
+        const auto scheduleRc = context->SetScheduleMode(1);
+        OP_CHECK_IF(scheduleRc != ge::GRAPH_SUCCESS,
+                    REPORT_INNER_ERR_MSG("EZ9999",
+                        "ChunkFwdH: SetScheduleMode(mode=1) failed: actual=%u, expected=%u",
+                        static_cast<unsigned>(scheduleRc),
+                        static_cast<unsigned>(ge::GRAPH_SUCCESS)),
+                    return ge::GRAPH_FAILED);
+    }
     size_t *currentWorkspace = context->GetWorkspaceSizes(1);
     currentWorkspace[0] = workspaceSize;
     OP_LOGD(context->GetNodeName(),"workspace = [%zu]", currentWorkspace[0]);
@@ -290,6 +306,8 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     tiling.set_coreBoundCount(plainTiling.coreBoundCount);
     tiling.set_coreTaskBounds(plainTiling.coreTaskBounds);
     tiling.set_gatedEngine(plainTiling.gatedEngine);
+    tiling.set_cpSegments(plainTiling.cpSegments);
+    tiling.set_cpWorkspaceOffset(plainTiling.cpWorkspaceOffset);
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
 
