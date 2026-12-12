@@ -129,7 +129,19 @@ Stage、L1/workspace 与同步见 [设计文档](docs/design.md)。
 
 完整 aclnn / 返回码见 [API 文档](docs/api.md)。ATK 用例位于
 [`tests/atk/chunk_kda_bwd_recompute`](../../../../../tests/atk/chunk_kda_bwd_recompute/README.md)，
-含 200 条 GVA 精度矩阵、唯一 CPU 标杆、20 条内存/模板覆盖用例与 F/V 模型 msprof 采样入口。离线冒烟还可参考
+完整资产在独立测试 PR #1591 中，当前算子 PR #1324 不包含该目录的净改动。
+单独检出 #1324 时只有历史用例，不能直接执行 `all/determinism/mssanitizer`。
+在干净的临时验证 worktree 准备组合版本：
+
+```bash
+git fetch https://github.com/AnnYE131/flash-linear-attention-npu.git codex/recompute-gva-atk-tests
+git restore --source=FETCH_HEAD --worktree -- tests/atk/chunk_kda_bwd_recompute
+# 确认精度200条、模型2条、内存20条和reference.py齐全后再运行。
+DC_LOOP_NUMS=3 bash tests/atk/run_test_cpu.sh -op=chunk_kda_bwd_recompute -scope=all -soc=ascend910b
+```
+
+合入时须先合入 #1591，或与 #1324 配套合入；不能将拆分前的历史验证当作单独 head 的完整资产证明。
+完整包包含200条 GVA 精度矩阵、唯一 CPU 标杆、20条内存/模板用例与F/V msprof入口。离线冒烟还可参考
 `torch_custom/fla_npu/test/test_npu_chunk_kda_bwd_recompute.py`。
 
 精度门限（max abs diff，相对融合 CPU 标杆）：`gk/qg/kg < 0.05`，
