@@ -1,0 +1,2 @@
+# Keep the SHA-256 of the frozen ATK manifests consistent across checkouts.
+atk_kda_recoverssm_commit_compact_fused*.json text eol=lf
