@@ -12,9 +12,11 @@ kernel 入口在 `__NPU_ARCH__ == 9201` 时选择 arch92 的 MIX 1:1。arch35 �
 
 ### 任务与分核
 
-一个任务处理一个序列的一个 chunk 和一个 value head。令 `G=HV/HK`（1～16 的整数），则 `hk=hv/G`（整除）。每个 chunk 从 head 0 起按最多三个连续的 hv 分包，槽号 `t=0,1,2`。包数为 `numChunks × ceil(HV/3)`。host 按平台核数设置 blockDim，每个核从自身编号起、以 blockDim 为步长取包。尾包仅遍历有效槽。变长模式按索引表确定序列、起始 token 和有效行数 M，块内计算宽度仍为 64 行。
+一个任务处理一个序列的一个 chunk 和一个 value head。令 `G=HV/HK`（1～16 的整数），则 `hk=hv/G`（整除）。任务按 `workId = chunkIdx × HV + hv` 连续编号。定长时 `numChunks = B × ceil(T / chunkSize)`，变长时取 chunk 索引表的行数。host 按平台核数设置 blockDim。令 `N = numChunks × HV`，`q = N / blockDim`（整除），`r = N % blockDim`。核 i 从 `i × q + min(i, r)` 起处理连续任务，前 r 个核各处理 q+1 个，其余核各处理 q 个。
 
-包内同一 hk 的首个任务称为 owner。它准备 K 并计算一次 KKT，其他共享任务使用 owner 的 UB 槽。例如 HK=1、HV=4 时，包为 [0,1,2] 和 [3]，两个包分别由 head 0 和 3 准备 K。开启归一化时，仅 `hv % G == 0` 的任务写该 hk 的 Q̂、K̂ 和 rstd，允许两包分到不同核。
+核内从分到的首个任务起，每包最多处理同一 chunk 的三个连续 hv，在 chunk 末尾或本核区间末尾截短。槽号从 0 开始，AIC 和 AIV 按相同顺序遍历有效槽。例如 B=4、T=512、chunkSize=64、HV=8、HK=2 时，共 32 个 chunk、256 个任务。64 核各处理 4 个任务，偶数核负责对应 chunk 的 hv 0～3，奇数核负责 hv 4～7，每核依次执行 3 槽包和 1 槽包。变长模式按索引表确定序列、起始 token 和有效行数 M，块内计算宽度仍为 64 行。
+
+包内同一 hk 的首个任务称为 owner。它准备 K 并计算一次 KKT，其他共享任务使用 owner 的 UB 槽。例如同一核分到 HK=1、HV=4 的整个 chunk 时，包为 [0,1,2] 和 [3]，两个包分别由 head 0 和 3 准备 K。开启归一化时，仅 `hv % G == 0` 的任务写该 hk 的 Q̂、K̂ 和 rstd，允许两包分到不同核。
 
 ### 计算与数据流
 
