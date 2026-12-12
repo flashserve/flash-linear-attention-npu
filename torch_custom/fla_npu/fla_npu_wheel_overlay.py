@@ -354,9 +354,14 @@ def extract_wheel(wheel, destination):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
     package = destination / PACKAGE
-    if _vendor(package) is None:
+    metadata = manifest(package)
+    if metadata.get("components") == ["adapter"]:
+        if (package / "opp/vendors").exists():
+            raise RuntimeError("Adapter-only wheel contains an OPP vendor directory")
+        if any(metadata["operators"][op]["requires"] for op in metadata["exports"]):
+            raise RuntimeError("Adapter-only exports must not require custom ACLNN symbols")
+    elif _vendor(package) is None:
         raise RuntimeError(f"{wheel.name}: wheel overlay requires an embedded OPP ({LIBRARY})")
-    manifest(package)
 
 
 def validate_wheel_environment(archive):
@@ -469,7 +474,9 @@ def install(package, source, *, force=False):
                 selected["adapters"].insert(0, identity)
             else:
                 _attach_opp(source, target)
-            selected["opps"].insert(0, identity)
+            installed_opp = _vendor(target / PACKAGE)
+            if installed_opp is not None:
+                selected["opps"].insert(0, identity)
             _atomic_json(target / "components.json", {"version": 2,
                          "adapters": selected["adapters"], "opps": selected["opps"]})
             # Bare .run installers delegate their unpacked vendor directory to this manager.
@@ -477,7 +484,6 @@ def install(package, source, *, force=False):
             plan = resolve(package, target, source_label=source_label)
             if plan["errors"]:
                 raise RuntimeError(f"Incompatible overlay {source_label}:\n" + "\n".join(plan["errors"]))
-            installed_opp = _vendor(target / PACKAGE)
             _atomic_json(target / "installation.json", {"component_protocol": 1, "source": str(source.resolve())})
             _atomic_json(storage(package) / "state.json", {"version": 2, "active": identity})
         except BaseException:

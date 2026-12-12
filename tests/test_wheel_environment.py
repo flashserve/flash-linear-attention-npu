@@ -227,9 +227,75 @@ class WheelEnvironmentTest(unittest.TestCase):
         self.assertIn("set_env\n\nclean\nclean_build_out", build_source)
 
     def test_package_build_supports_single_op_filter(self) -> None:
-        setup_source = (REPO_ROOT / "setup.py").read_text(encoding="utf-8")
-        self.assertIn("FLA_NPU_OPS", setup_source)
-        self.assertIn("--ops=", setup_source)
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        try:
+            from wheel_ops import native_ops_filter
+            for raw, native in (("chunk_fwd_o", "chunk_fwd_o"), ("tla_add", None),
+                                ("tla_add,chunk_fwd_o", "chunk_fwd_o")):
+                with self.subTest(raw=raw), mock.patch.dict(os.environ, FLA_NPU_SOC="ascend950", FLA_NPU_OPS=raw):
+                    self.assertEqual(native_ops_filter(REPO_ROOT), native)
+        finally:
+            sys.path.pop(0)
+
+    def test_forwarded_ops_selects_the_same_tags_sources_and_native_targets(self):
+        scripts = REPO_ROOT / "scripts"
+        with mock.patch.object(sys, "path", [str(scripts), *sys.path]), tempfile.TemporaryDirectory() as tmp:
+            from fla_npu_artifacts import selected_dsl_operators, wheel_python_tag
+            from wheel_ops import native_ops_filter
+            root = Path(tmp)
+            native_source = root / "fla/ops/ascendc/group"
+            for name in ("chunk_fwd_o", "tla_add"):
+                (native_source / name).mkdir(parents=True)
+                (native_source / name / "CMakeLists.txt").touch()
+            cases = [
+                ("--ops=chunk_fwd_o", "chunk_fwd_o", set()),
+                ("--ops=tla_add", "tla_add", {"tla_add"}),  # both backends provide it
+                ("--ops=all", "all", {"tla_add"}),
+                ("--ops=chunk_fwd_o --ops tla_add,chunk_fwd_o", "tla_add,chunk_fwd_o", {"tla_add"}),
+            ]
+            for forwarded, native, dsl in cases:
+                with self.subTest(forwarded=forwarded), mock.patch.dict(
+                        os.environ, FLA_NPU_SOC="ascend950", FLA_NPU_OPS="tla_add",
+                        FLA_NPU_BUILD_ARGS=forwarded + " -j4"):
+                    loaded, root_metadata = _load_setup()
+                    with mock.patch.object(setuptools, "setup") as setup:
+                        runpy.run_path(str(REPO_ROOT / "torch_custom/fla_npu/setup.py"))
+                        self.assertEqual(root_metadata["python_requires"], setup.call_args.kwargs["python_requires"])
+                    self.assertEqual(selected_dsl_operators(), dsl)
+                    self.assertEqual(wheel_python_tag(), f"cp3{sys.version_info.minor}" if dsl else "py3")
+                    build = loaded["_build_run_package"]
+                    run = mock.Mock()
+                    with mock.patch.dict(build.__globals__, {
+                            "REPO_ROOT": root, "_run": run, "_find_single_run_package": lambda: root / "out.run"}):
+                        build()
+                    command = run.call_args.args[0]
+                    self.assertEqual([arg for arg in command if arg.startswith("--ops=")], [f"--ops={native}"])
+                    self.assertIn("-j4", command)
+            (native_source / "tla_add/CMakeLists.txt").unlink()
+            with mock.patch.dict(os.environ, FLA_NPU_SOC="ascend950", FLA_NPU_OPS="chunk_fwd_o"):
+                self.assertIsNone(native_ops_filter(root, "--ops=tla_add"))
+
+    def test_dsl_only_wheel_exports_the_selected_adapter_without_an_opp(self) -> None:
+        scripts = REPO_ROOT / "scripts"
+        with mock.patch.object(sys, "path", [str(scripts), *sys.path]), tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+                os.environ, FLA_NPU_SOC="ascend950", FLA_NPU_OPS="tla_add", FLA_NPU_OVERLAY_OPS=""):
+            from build_layer_manifest import write_layer_manifest
+            from wheel_ops import stage_dsl_sources
+            package = Path(tmp) / "fla_npu"
+            source = REPO_ROOT / "torch_custom/fla_npu/fla_npu/ops/catlass_dsl"
+            shutil.copytree(source, package / "ops/catlass_dsl")
+            (package / "ops/ascendc").mkdir()
+            (package / "ops/ascendc/_stable_hash.py").write_text("SOURCE_HASH = 'test'\n")
+            (package / "opp").mkdir()
+            stage_dsl_sources(package, adapter_only=True)
+            write_layer_manifest(package, adapter_only=True)
+            manifest = json.loads((package / "layer_manifest.json").read_text())
+            self.assertEqual(manifest["exports"], ["npu_tla_add"])
+            self.assertEqual(manifest["components"], ["adapter"])
+            self.assertFalse((package / "opp").exists())
+            with mock.patch.dict(os.environ, FLA_NPU_OPS="chunk_fwd_o"):
+                stage_dsl_sources(package, adapter_only=False)
+            self.assertFalse((package / "ops/catlass_dsl").exists())
 
     def test_scoped_package_build_runs_stable_aclnn_abi_gate(self) -> None:
         build_source = (REPO_ROOT / "build.sh").read_text(encoding="utf-8")
@@ -323,9 +389,10 @@ class WheelEnvironmentTest(unittest.TestCase):
                     self.assertEqual(
                         artifacts["get_distribution_name"](),
                         f"flash-linear-attention-npu-{tier}")
+                    py_tag = f"cp3{sys.version_info.minor}" if tier == "a5" else "py3"
                     self.assertEqual(
                         artifacts["get_wheel_filename"](REPO_ROOT),
-                        f"flash_linear_attention_npu_{tier}-{version}-py3-none-"
+                        f"flash_linear_attention_npu_{tier}-{version}-{py_tag}-none-"
                         f"manylinux_2_34_{arch}.whl")
 
     def test_soc_case_matches_between_wheel_metadata_and_build_command(self) -> None:
@@ -409,10 +476,11 @@ class WheelEnvironmentTest(unittest.TestCase):
                 flagged = (artifacts["get_distribution_name"](),
                            artifacts["get_wheel_filename"](REPO_ROOT))
             self.assertEqual(plain, flagged)
+            py_tag = f"cp3{sys.version_info.minor}" if tier == "a5" else "py3"
             self.assertEqual(
                 plain,
                 (f"flash-linear-attention-npu-{tier}",
-                 f"flash_linear_attention_npu_{tier}-{version}-py3-none-"
+                 f"flash_linear_attention_npu_{tier}-{version}-{py_tag}-none-"
                  "manylinux_2_34_aarch64.whl"))
 
     def test_daily_build_is_labelled_with_its_branch_and_the_release_is_not(self) -> None:
@@ -502,7 +570,9 @@ class WheelEnvironmentTest(unittest.TestCase):
                         "version": "0"}))
                 command.finalize_options()
                 python, abi, platform = command.get_tag()
-                self.assertEqual((python, abi), ("py3", "none"))
+                self.assertEqual((python, abi), (f"cp3{sys.version_info.minor}", "none"))
+                self.assertEqual(setup_kwargs["python_requires"], f"==3.{sys.version_info.minor}.*")
+                self.assertIn("ascend-catlass-dsl>=2.1", setup_kwargs["extras_require"]["catlass"])
                 # PEP 600 tags only: this must not be linux_<arch> (the
                 # sysconfig spelling), which PyPI rejects on upload.
                 self.assertEqual(platform, f"manylinux_2_34_{arch}")
@@ -560,7 +630,7 @@ class WheelEnvironmentTest(unittest.TestCase):
 
     def _write_release_wheel(self, path: Path, *, tier: str, soc: str,
                              declared_tier: str | None = None,
-                             prefix: str = "", version: str = "26.9.0") -> None:
+                             prefix: str = "", version: str = "26.9.0", dsl_minor: int | None = None) -> None:
         """A minimal wheel with the file name, metadata and payload the gate reads."""
 
         info = f"flash_linear_attention_npu_{tier}-{version}.dist-info"
@@ -574,18 +644,42 @@ class WheelEnvironmentTest(unittest.TestCase):
             f"{vendor}/op_impl/ai_core/tbe/kernel/{soc}/demo/demo.o": b"kernel",
             f"{vendor}/op_impl/ai_core/tbe/config/{soc}/aic-ops-info.json": b"{}",
         }
+        requires_python = ">=3.9"
+        extras = ""
+        if dsl_minor is not None:
+            requires_python = f"==3.{dsl_minor}.*"
+            extras = 'Provides-Extra: catlass\nRequires-Dist: ascend-catlass-dsl>=2.1; extra == "catlass"\n'
+            for rel in ("runtime.py", "tla_add.py", "kernels/tla_add.py"):
+                entries["fla_npu/ops/catlass_dsl/" + rel] = b"# source\n"
+            entries[f"{info}/WHEEL"] = f"Tag: cp3{dsl_minor}-none-manylinux_2_34_aarch64\n".encode()
         with zipfile.ZipFile(path, "w") as archive:
             archive.writestr(f"{info}/METADATA", (
                 "Metadata-Version: 2.1\n"
                 f"Name: flash-linear-attention-npu-{tier}\n"
                 f"Version: {version}\n"
-                "Requires-Python: >=3.9\n"
+                f"Requires-Python: {requires_python}\n"
+                f"{extras}"
                 "Requires-Dist: torch>=2.7.1\n"
                 "Requires-Dist: torch_npu>=2.7.1\n"))
             for name, payload in entries.items():
                 archive.writestr(f"{prefix}{name}", payload)
             archive.writestr(f"{info}/RECORD",
                              f"{info}/METADATA,,\n{info}/RECORD,,\n")
+
+    def test_gate_validates_all_four_catlass_python_wheels(self):
+        gate = runpy.run_path(str(REPO_ROOT / "scripts/check_pypi_wheel.py"))
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("shutil.which", return_value=None):
+            for minor in (10, 11, 12, 13):
+                wheel = Path(tmp) / f"flash_linear_attention_npu_a5-26.9.0-cp3{minor}-none-manylinux_2_34_aarch64.whl"
+                kwargs = dict(expect_tier="a5", expect_arch="aarch64", expect_version="26.9.0",
+                              require_offline_bundle=False, max_glibc="2.34", max_glibcxx="3.4.29",
+                              allow_missing_readelf=True)
+                self._write_release_wheel(wheel, tier="a5", soc="ascend950", dsl_minor=minor)
+                gate["check_wheel"](wheel, **kwargs)
+                other_minor = 11 if minor == 10 else 10
+                self._write_release_wheel(wheel, tier="a5", soc="ascend950", dsl_minor=other_minor)
+                with self.assertRaisesRegex(gate["CheckFailure"], "Requires-Python"):
+                    gate["check_wheel"](wheel, **kwargs)
 
     def test_release_gate_rejects_a_mislabelled_tiered_wheel(self) -> None:
         """The upload gate has to fail on the wheels a user would trip over.

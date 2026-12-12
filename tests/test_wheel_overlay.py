@@ -867,6 +867,36 @@ class MultiArtifactTests(unittest.TestCase):
                 self.assertNotIn("npu_c", routed)
                 layers.remove(self.base)
 
+    def test_adapter_only_wheel_preserves_opp_and_routes_new_export(self):
+        installed = layers.install(self.base, self.artifact("prior", "npu_b", "full"))
+        src = package(self.root / "adapter", exports=["npu_a"])
+        data = layers.manifest(src)
+        data["components"] = ["adapter"]
+        data["exports"] = ["npu_c"]
+        data["operators"]["npu_c"] = {"requires": {}}
+        (src / layers.MANIFEST).write_text(json.dumps(data))
+        self.provider(src, {"npu_c": 5})
+        result = layers.install(self.base, wheel(self.root / "dsl.whl", src))
+        plan = layers.runtime_plan(self.base)
+        self.assertEqual(plan["components"]["opps"], installed["components"]["opps"])
+        self.assertIsNone(result["installation"]["installed_opp"])
+        self.assertEqual(self.route(plan)["npu_c"](2), 10)
+        self.assertEqual(self.route(plan)["npu_b"](2), 6)
+        layers.remove(self.base)
+        self.assertIsNone(layers.runtime_plan(self.base))
+
+    def test_adapter_only_wheel_rejects_conflicting_manifest(self):
+        src = package(self.root / "adapter", exports=["npu_a"])
+        data = layers.manifest(src)
+        data["components"] = ["adapter"]
+        (src / layers.MANIFEST).write_text(json.dumps(data))
+        with self.assertRaisesRegex(RuntimeError, "ACLNN"):
+            layers.install(self.base, wheel(self.root / "bad.whl", src))
+        vendor(src, {"aclnnDemo": "int64"})
+        with self.assertRaisesRegex(RuntimeError, "vendor directory"):
+            layers.install(self.base, wheel(self.root / "unexpected-vendor.whl", src))
+        self.assertIsNone(layers.runtime_plan(self.base))
+
     def test_wheel_can_add_new_entry_alone_or_with_existing_entry(self):
         for names in (["npu_c"], ["npu_b", "npu_c"]):
             with self.subTest(names=names):
