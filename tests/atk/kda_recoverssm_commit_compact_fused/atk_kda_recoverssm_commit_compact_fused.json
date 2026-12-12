@@ -1,0 +1,6875 @@
+[
+  {
+    "id": 0,
+    "default_seed": 1729,
+    "name": "accuracy_pcw-short_fp32_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 1,
+    "default_seed": 1729,
+    "name": "accuracy_pcw-short_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 2,
+    "default_seed": 1729,
+    "name": "accuracy_pcw-short_bf16_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 3,
+    "default_seed": 1729,
+    "name": "accuracy_pcw-short_bf16_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 4,
+    "default_seed": 1729,
+    "name": "accuracy_pwc-short_fp32_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 5,
+    "default_seed": 1729,
+    "name": "accuracy_pwc-short_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 6,
+    "default_seed": 1729,
+    "name": "accuracy_pwc-short_bf16_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 7,
+    "default_seed": 1729,
+    "name": "accuracy_pwc-short_bf16_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 8,
+    "default_seed": 1729,
+    "name": "accuracy_pcw-boundary_fp32_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 9,
+    "default_seed": 1729,
+    "name": "accuracy_pcw-boundary_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 10,
+    "default_seed": 1729,
+    "name": "accuracy_pcw-boundary_bf16_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 11,
+    "default_seed": 1729,
+    "name": "accuracy_pcw-boundary_bf16_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 12,
+    "default_seed": 1729,
+    "name": "accuracy_pwc-boundary_fp32_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 13,
+    "default_seed": 1729,
+    "name": "accuracy_pwc-boundary_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 14,
+    "default_seed": 1729,
+    "name": "accuracy_pwc-boundary_bf16_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 15,
+    "default_seed": 1729,
+    "name": "accuracy_pwc-boundary_bf16_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 16,
+    "default_seed": 1729,
+    "name": "accuracy_pcw-empty_fp32_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 17,
+    "default_seed": 1729,
+    "name": "accuracy_pcw-empty_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 18,
+    "default_seed": 1729,
+    "name": "accuracy_pcw-empty_bf16_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 19,
+    "default_seed": 1729,
+    "name": "accuracy_pcw-empty_bf16_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 20,
+    "default_seed": 1729,
+    "name": "accuracy_pwc-empty_fp32_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 21,
+    "default_seed": 1729,
+    "name": "accuracy_pwc-empty_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 22,
+    "default_seed": 1729,
+    "name": "accuracy_pwc-empty_bf16_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 23,
+    "default_seed": 1729,
+    "name": "accuracy_pwc-empty_bf16_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 24,
+    "default_seed": 1729,
+    "name": "accuracy_dense-one_fp32_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 25,
+    "default_seed": 1729,
+    "name": "accuracy_dense-one_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 26,
+    "default_seed": 1729,
+    "name": "accuracy_dense-one_bf16_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 27,
+    "default_seed": 1729,
+    "name": "accuracy_dense-one_bf16_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 28,
+    "default_seed": 1729,
+    "name": "accuracy_dense-eight_fp32_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 29,
+    "default_seed": 1729,
+    "name": "accuracy_dense-eight_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 30,
+    "default_seed": 1729,
+    "name": "accuracy_dense-eight_bf16_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 31,
+    "default_seed": 1729,
+    "name": "accuracy_dense-eight_bf16_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 32,
+    "default_seed": 1729,
+    "name": "accuracy_dense-nine_fp32_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 33,
+    "default_seed": 1729,
+    "name": "accuracy_dense-nine_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 34,
+    "default_seed": 1729,
+    "name": "accuracy_dense-nine_bf16_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 35,
+    "default_seed": 1729,
+    "name": "accuracy_dense-nine_bf16_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 36,
+    "default_seed": 1729,
+    "name": "accuracy_dense-sixteen_fp32_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 37,
+    "default_seed": 1729,
+    "name": "accuracy_dense-sixteen_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 38,
+    "default_seed": 1729,
+    "name": "accuracy_dense-sixteen_bf16_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 39,
+    "default_seed": 1729,
+    "name": "accuracy_dense-sixteen_bf16_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 40,
+    "default_seed": 1729,
+    "name": "accuracy_dense-seventeen_fp32_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 41,
+    "default_seed": 1729,
+    "name": "accuracy_dense-seventeen_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 42,
+    "default_seed": 1729,
+    "name": "accuracy_dense-seventeen_bf16_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 43,
+    "default_seed": 1729,
+    "name": "accuracy_dense-seventeen_bf16_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 44,
+    "default_seed": 1729,
+    "name": "accuracy_dense-pwc_fp32_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 45,
+    "default_seed": 1729,
+    "name": "accuracy_dense-pwc_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 46,
+    "default_seed": 1729,
+    "name": "accuracy_dense-pwc_bf16_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 47,
+    "default_seed": 1729,
+    "name": "accuracy_dense-pwc_bf16_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 48,
+    "default_seed": 1729,
+    "name": "accuracy_wide-pcw_fp32_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 49,
+    "default_seed": 1729,
+    "name": "accuracy_wide-pcw_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 50,
+    "default_seed": 1729,
+    "name": "accuracy_wide-pcw_bf16_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 51,
+    "default_seed": 1729,
+    "name": "accuracy_wide-pcw_bf16_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 52,
+    "default_seed": 1729,
+    "name": "accuracy_wide-pwc_fp32_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 53,
+    "default_seed": 1729,
+    "name": "accuracy_wide-pwc_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 54,
+    "default_seed": 1729,
+    "name": "accuracy_wide-pwc_bf16_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 55,
+    "default_seed": 1729,
+    "name": "accuracy_wide-pwc_bf16_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 56,
+    "default_seed": 1729,
+    "name": "accuracy_odd-heads_fp32_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 57,
+    "default_seed": 1729,
+    "name": "accuracy_odd-heads_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 58,
+    "default_seed": 1729,
+    "name": "accuracy_odd-heads_bf16_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 59,
+    "default_seed": 1729,
+    "name": "accuracy_odd-heads_bf16_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 60,
+    "default_seed": 1729,
+    "name": "accuracy_many-layers_fp32_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 61,
+    "default_seed": 1729,
+    "name": "accuracy_many-layers_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 62,
+    "default_seed": 1729,
+    "name": "accuracy_many-layers_bf16_fp16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 63,
+    "default_seed": 1729,
+    "name": "accuracy_many-layers_bf16_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 64,
+    "default_seed": 2718,
+    "name": "accuracy_pcw-short_fp32_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 65,
+    "default_seed": 2718,
+    "name": "accuracy_pcw-short_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 66,
+    "default_seed": 2718,
+    "name": "accuracy_pcw-short_bf16_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 67,
+    "default_seed": 2718,
+    "name": "accuracy_pcw-short_bf16_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 68,
+    "default_seed": 2718,
+    "name": "accuracy_pwc-short_fp32_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 69,
+    "default_seed": 2718,
+    "name": "accuracy_pwc-short_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 70,
+    "default_seed": 2718,
+    "name": "accuracy_pwc-short_bf16_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 71,
+    "default_seed": 2718,
+    "name": "accuracy_pwc-short_bf16_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 72,
+    "default_seed": 2718,
+    "name": "accuracy_pcw-boundary_fp32_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 73,
+    "default_seed": 2718,
+    "name": "accuracy_pcw-boundary_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 74,
+    "default_seed": 2718,
+    "name": "accuracy_pcw-boundary_bf16_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 75,
+    "default_seed": 2718,
+    "name": "accuracy_pcw-boundary_bf16_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 76,
+    "default_seed": 2718,
+    "name": "accuracy_pwc-boundary_fp32_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 77,
+    "default_seed": 2718,
+    "name": "accuracy_pwc-boundary_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 78,
+    "default_seed": 2718,
+    "name": "accuracy_pwc-boundary_bf16_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 79,
+    "default_seed": 2718,
+    "name": "accuracy_pwc-boundary_bf16_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 80,
+    "default_seed": 2718,
+    "name": "accuracy_pcw-empty_fp32_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 81,
+    "default_seed": 2718,
+    "name": "accuracy_pcw-empty_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 82,
+    "default_seed": 2718,
+    "name": "accuracy_pcw-empty_bf16_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 83,
+    "default_seed": 2718,
+    "name": "accuracy_pcw-empty_bf16_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 84,
+    "default_seed": 2718,
+    "name": "accuracy_pwc-empty_fp32_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 85,
+    "default_seed": 2718,
+    "name": "accuracy_pwc-empty_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 86,
+    "default_seed": 2718,
+    "name": "accuracy_pwc-empty_bf16_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 87,
+    "default_seed": 2718,
+    "name": "accuracy_pwc-empty_bf16_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 88,
+    "default_seed": 2718,
+    "name": "accuracy_dense-one_fp32_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 89,
+    "default_seed": 2718,
+    "name": "accuracy_dense-one_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 90,
+    "default_seed": 2718,
+    "name": "accuracy_dense-one_bf16_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 91,
+    "default_seed": 2718,
+    "name": "accuracy_dense-one_bf16_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 92,
+    "default_seed": 2718,
+    "name": "accuracy_dense-eight_fp32_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 93,
+    "default_seed": 2718,
+    "name": "accuracy_dense-eight_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 94,
+    "default_seed": 2718,
+    "name": "accuracy_dense-eight_bf16_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 95,
+    "default_seed": 2718,
+    "name": "accuracy_dense-eight_bf16_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 96,
+    "default_seed": 2718,
+    "name": "accuracy_dense-nine_fp32_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 97,
+    "default_seed": 2718,
+    "name": "accuracy_dense-nine_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 98,
+    "default_seed": 2718,
+    "name": "accuracy_dense-nine_bf16_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 99,
+    "default_seed": 2718,
+    "name": "accuracy_dense-nine_bf16_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 100,
+    "default_seed": 2718,
+    "name": "accuracy_dense-sixteen_fp32_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 101,
+    "default_seed": 2718,
+    "name": "accuracy_dense-sixteen_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 102,
+    "default_seed": 2718,
+    "name": "accuracy_dense-sixteen_bf16_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 103,
+    "default_seed": 2718,
+    "name": "accuracy_dense-sixteen_bf16_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 104,
+    "default_seed": 2718,
+    "name": "accuracy_dense-seventeen_fp32_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 105,
+    "default_seed": 2718,
+    "name": "accuracy_dense-seventeen_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 106,
+    "default_seed": 2718,
+    "name": "accuracy_dense-seventeen_bf16_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 107,
+    "default_seed": 2718,
+    "name": "accuracy_dense-seventeen_bf16_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 108,
+    "default_seed": 2718,
+    "name": "accuracy_dense-pwc_fp32_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 109,
+    "default_seed": 2718,
+    "name": "accuracy_dense-pwc_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 110,
+    "default_seed": 2718,
+    "name": "accuracy_dense-pwc_bf16_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 111,
+    "default_seed": 2718,
+    "name": "accuracy_dense-pwc_bf16_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 112,
+    "default_seed": 2718,
+    "name": "accuracy_wide-pcw_fp32_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 113,
+    "default_seed": 2718,
+    "name": "accuracy_wide-pcw_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 114,
+    "default_seed": 2718,
+    "name": "accuracy_wide-pcw_bf16_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 115,
+    "default_seed": 2718,
+    "name": "accuracy_wide-pcw_bf16_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 116,
+    "default_seed": 2718,
+    "name": "accuracy_wide-pwc_fp32_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 117,
+    "default_seed": 2718,
+    "name": "accuracy_wide-pwc_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 118,
+    "default_seed": 2718,
+    "name": "accuracy_wide-pwc_bf16_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 119,
+    "default_seed": 2718,
+    "name": "accuracy_wide-pwc_bf16_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 120,
+    "default_seed": 2718,
+    "name": "accuracy_odd-heads_fp32_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 121,
+    "default_seed": 2718,
+    "name": "accuracy_odd-heads_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 122,
+    "default_seed": 2718,
+    "name": "accuracy_odd-heads_bf16_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 123,
+    "default_seed": 2718,
+    "name": "accuracy_odd-heads_bf16_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 124,
+    "default_seed": 2718,
+    "name": "accuracy_many-layers_fp32_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 125,
+    "default_seed": 2718,
+    "name": "accuracy_many-layers_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 126,
+    "default_seed": 2718,
+    "name": "accuracy_many-layers_bf16_fp16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 127,
+    "default_seed": 2718,
+    "name": "accuracy_many-layers_bf16_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 128,
+    "default_seed": 8191,
+    "name": "accuracy_pcw-short_fp32_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 129,
+    "default_seed": 8191,
+    "name": "accuracy_pcw-short_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 130,
+    "default_seed": 8191,
+    "name": "accuracy_pcw-short_bf16_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 131,
+    "default_seed": 8191,
+    "name": "accuracy_pcw-short_bf16_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 132,
+    "default_seed": 8191,
+    "name": "accuracy_pwc-short_fp32_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 133,
+    "default_seed": 8191,
+    "name": "accuracy_pwc-short_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 134,
+    "default_seed": 8191,
+    "name": "accuracy_pwc-short_bf16_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 135,
+    "default_seed": 8191,
+    "name": "accuracy_pwc-short_bf16_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 136,
+    "default_seed": 8191,
+    "name": "accuracy_pcw-boundary_fp32_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 137,
+    "default_seed": 8191,
+    "name": "accuracy_pcw-boundary_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 138,
+    "default_seed": 8191,
+    "name": "accuracy_pcw-boundary_bf16_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 139,
+    "default_seed": 8191,
+    "name": "accuracy_pcw-boundary_bf16_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 140,
+    "default_seed": 8191,
+    "name": "accuracy_pwc-boundary_fp32_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 141,
+    "default_seed": 8191,
+    "name": "accuracy_pwc-boundary_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 142,
+    "default_seed": 8191,
+    "name": "accuracy_pwc-boundary_bf16_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 143,
+    "default_seed": 8191,
+    "name": "accuracy_pwc-boundary_bf16_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 144,
+    "default_seed": 8191,
+    "name": "accuracy_pcw-empty_fp32_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 145,
+    "default_seed": 8191,
+    "name": "accuracy_pcw-empty_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 146,
+    "default_seed": 8191,
+    "name": "accuracy_pcw-empty_bf16_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 147,
+    "default_seed": 8191,
+    "name": "accuracy_pcw-empty_bf16_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 148,
+    "default_seed": 8191,
+    "name": "accuracy_pwc-empty_fp32_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 149,
+    "default_seed": 8191,
+    "name": "accuracy_pwc-empty_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 150,
+    "default_seed": 8191,
+    "name": "accuracy_pwc-empty_bf16_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 151,
+    "default_seed": 8191,
+    "name": "accuracy_pwc-empty_bf16_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 152,
+    "default_seed": 8191,
+    "name": "accuracy_dense-one_fp32_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 153,
+    "default_seed": 8191,
+    "name": "accuracy_dense-one_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 154,
+    "default_seed": 8191,
+    "name": "accuracy_dense-one_bf16_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 155,
+    "default_seed": 8191,
+    "name": "accuracy_dense-one_bf16_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 156,
+    "default_seed": 8191,
+    "name": "accuracy_dense-eight_fp32_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 157,
+    "default_seed": 8191,
+    "name": "accuracy_dense-eight_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 158,
+    "default_seed": 8191,
+    "name": "accuracy_dense-eight_bf16_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 159,
+    "default_seed": 8191,
+    "name": "accuracy_dense-eight_bf16_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 160,
+    "default_seed": 8191,
+    "name": "accuracy_dense-nine_fp32_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 161,
+    "default_seed": 8191,
+    "name": "accuracy_dense-nine_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 162,
+    "default_seed": 8191,
+    "name": "accuracy_dense-nine_bf16_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 163,
+    "default_seed": 8191,
+    "name": "accuracy_dense-nine_bf16_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 164,
+    "default_seed": 8191,
+    "name": "accuracy_dense-sixteen_fp32_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 165,
+    "default_seed": 8191,
+    "name": "accuracy_dense-sixteen_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 166,
+    "default_seed": 8191,
+    "name": "accuracy_dense-sixteen_bf16_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 167,
+    "default_seed": 8191,
+    "name": "accuracy_dense-sixteen_bf16_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 168,
+    "default_seed": 8191,
+    "name": "accuracy_dense-seventeen_fp32_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 169,
+    "default_seed": 8191,
+    "name": "accuracy_dense-seventeen_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 170,
+    "default_seed": 8191,
+    "name": "accuracy_dense-seventeen_bf16_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 171,
+    "default_seed": 8191,
+    "name": "accuracy_dense-seventeen_bf16_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 172,
+    "default_seed": 8191,
+    "name": "accuracy_dense-pwc_fp32_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 173,
+    "default_seed": 8191,
+    "name": "accuracy_dense-pwc_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 174,
+    "default_seed": 8191,
+    "name": "accuracy_dense-pwc_bf16_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 175,
+    "default_seed": 8191,
+    "name": "accuracy_dense-pwc_bf16_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 176,
+    "default_seed": 8191,
+    "name": "accuracy_wide-pcw_fp32_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 177,
+    "default_seed": 8191,
+    "name": "accuracy_wide-pcw_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 178,
+    "default_seed": 8191,
+    "name": "accuracy_wide-pcw_bf16_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 179,
+    "default_seed": 8191,
+    "name": "accuracy_wide-pcw_bf16_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 180,
+    "default_seed": 8191,
+    "name": "accuracy_wide-pwc_fp32_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 181,
+    "default_seed": 8191,
+    "name": "accuracy_wide-pwc_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 182,
+    "default_seed": 8191,
+    "name": "accuracy_wide-pwc_bf16_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 183,
+    "default_seed": 8191,
+    "name": "accuracy_wide-pwc_bf16_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 184,
+    "default_seed": 8191,
+    "name": "accuracy_odd-heads_fp32_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 185,
+    "default_seed": 8191,
+    "name": "accuracy_odd-heads_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 186,
+    "default_seed": 8191,
+    "name": "accuracy_odd-heads_bf16_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 187,
+    "default_seed": 8191,
+    "name": "accuracy_odd-heads_bf16_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 188,
+    "default_seed": 8191,
+    "name": "accuracy_many-layers_fp32_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 189,
+    "default_seed": 8191,
+    "name": "accuracy_many-layers_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 190,
+    "default_seed": 8191,
+    "name": "accuracy_many-layers_bf16_fp16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 191,
+    "default_seed": 8191,
+    "name": "accuracy_many-layers_bf16_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 192,
+    "default_seed": 1729,
+    "name": "negative_empty-list_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 193,
+    "default_seed": 2718,
+    "name": "negative_empty-list_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 194,
+    "default_seed": 8191,
+    "name": "negative_empty-list_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 195,
+    "default_seed": 1729,
+    "name": "negative_layer-count_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 196,
+    "default_seed": 2718,
+    "name": "negative_layer-count_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 197,
+    "default_seed": 8191,
+    "name": "negative_layer-count_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 198,
+    "default_seed": 1729,
+    "name": "negative_shape_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 199,
+    "default_seed": 2718,
+    "name": "negative_shape_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 200,
+    "default_seed": 8191,
+    "name": "negative_shape_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 201,
+    "default_seed": 1729,
+    "name": "negative_stride_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 202,
+    "default_seed": 2718,
+    "name": "negative_stride_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 203,
+    "default_seed": 8191,
+    "name": "negative_stride_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 204,
+    "default_seed": 1729,
+    "name": "negative_mixed-dtype_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 205,
+    "default_seed": 2718,
+    "name": "negative_mixed-dtype_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 206,
+    "default_seed": 8191,
+    "name": "negative_mixed-dtype_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 207,
+    "default_seed": 1729,
+    "name": "negative_key-dtype_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 208,
+    "default_seed": 2718,
+    "name": "negative_key-dtype_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 209,
+    "default_seed": 8191,
+    "name": "negative_key-dtype_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 210,
+    "default_seed": 1729,
+    "name": "negative_correction-dtype_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 211,
+    "default_seed": 2718,
+    "name": "negative_correction-dtype_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 212,
+    "default_seed": 8191,
+    "name": "negative_correction-dtype_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 213,
+    "default_seed": 1729,
+    "name": "negative_nd-format_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 214,
+    "default_seed": 2718,
+    "name": "negative_nd-format_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 215,
+    "default_seed": 8191,
+    "name": "negative_nd-format_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 216,
+    "default_seed": 1729,
+    "name": "negative_overlap_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 217,
+    "default_seed": 2718,
+    "name": "negative_overlap_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 218,
+    "default_seed": 8191,
+    "name": "negative_overlap_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 219,
+    "default_seed": 1729,
+    "name": "negative_head-ratio_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 220,
+    "default_seed": 2718,
+    "name": "negative_head-ratio_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 221,
+    "default_seed": 8191,
+    "name": "negative_head-ratio_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 222,
+    "default_seed": 1729,
+    "name": "negative_missing-boundary_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 223,
+    "default_seed": 2718,
+    "name": "negative_missing-boundary_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 224,
+    "default_seed": 8191,
+    "name": "negative_missing-boundary_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 225,
+    "default_seed": 1729,
+    "name": "negative_vector-rank_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 226,
+    "default_seed": 2718,
+    "name": "negative_vector-rank_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 227,
+    "default_seed": 8191,
+    "name": "negative_vector-rank_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 228,
+    "default_seed": 1729,
+    "name": "negative_vector-dtype_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 229,
+    "default_seed": 2718,
+    "name": "negative_vector-dtype_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 230,
+    "default_seed": 8191,
+    "name": "negative_vector-dtype_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 231,
+    "default_seed": 1729,
+    "name": "negative_record-count_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 232,
+    "default_seed": 2718,
+    "name": "negative_record-count_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 233,
+    "default_seed": 8191,
+    "name": "negative_record-count_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 234,
+    "default_seed": 1729,
+    "name": "negative_history_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 235,
+    "default_seed": 2718,
+    "name": "negative_history_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 236,
+    "default_seed": 8191,
+    "name": "negative_history_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  }
+]
