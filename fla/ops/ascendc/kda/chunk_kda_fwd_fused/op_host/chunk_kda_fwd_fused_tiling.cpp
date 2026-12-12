@@ -26,7 +26,6 @@ constexpr size_t ATTR_LAYOUT_IDX = 0;
 constexpr size_t ATTR_SCALE_IDX = 1;
 constexpr size_t ATTR_LOWER_BOUND_IDX = 2;
 
-constexpr uint64_t KDA_FD32_MAX_VARLEN_SEQ = 1024;
 constexpr uint64_t KDA_FD32_CHUNK_TOKENS = 128;
 constexpr uint64_t KDA_FD32_HEAD_DIM = 128;
 constexpr float KDA_FD32_EPSILON = 1.0e-6F;
@@ -105,15 +104,14 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
     }
 
     uint64_t nSeq = 0;
-    uint64_t cuData[KDA_FD32_MAX_VARLEN_SEQ + 1] = {};
     if (isVarlen) {
         nSeq = static_cast<uint64_t>(cuTensor->GetStorageShape().GetDim(0)) - 1;
         const int64_t *cu = cuTensor->GetData<int64_t>();
-        if (cu == nullptr || nSeq == 0 || nSeq > KDA_FD32_MAX_VARLEN_SEQ || cu[0] != 0 ||
+        if (cu == nullptr || nSeq == 0 || cu[0] != 0 ||
             static_cast<uint64_t>(cu[nSeq]) != seqLen) {
             OP_LOGE_FOR_INVALID_VALUE(
                 context->GetNodeName(), "cu_seqlens", "nSeq=" + std::to_string(nSeq),
-                "expected 1..1024 sequences with cu[0]=0 and cu[nSeq]=T=" +
+                "expected a non-empty sequence list with cu[0]=0 and cu[nSeq]=T=" +
                     std::to_string(seqLen));
             return ge::GRAPH_FAILED;
         }
@@ -124,7 +122,6 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
                     "decreasing at index " + std::to_string(i), "must be nondecreasing");
                 return ge::GRAPH_FAILED;
             }
-            cuData[i] = static_cast<uint64_t>(cu[i]);
         }
     }
     const uint64_t stateHeads = isVarlen ? nSeq * hvNum : hvNum;
@@ -195,7 +192,6 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
     const uint64_t gateFlags = (context->GetInputDesc(INPUT_G_IDX)->GetDataType() == ge::DT_FLOAT ? 1 : 0) |
                                (context->GetInputDesc(INPUT_BETA_IDX)->GetDataType() == ge::DT_FLOAT ? 2 : 0);
     tiling.set_gateFlags(gateFlags);
-    tiling.set_cuData(cuData);
     if (isVarlen) {
         tiling.set_nChunks(0);
     }

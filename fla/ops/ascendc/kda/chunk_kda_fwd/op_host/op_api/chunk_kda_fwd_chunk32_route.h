@@ -163,10 +163,6 @@ aclnnStatus CheckChunkKdaFwd32Metadata(const ChunkKdaFwdParams &params, KdaShape
             }
         }
         info.seqNum = static_cast<int64_t>(cu->Size()) - 1;
-        if (info.seqNum > MAX_KDA_VARLEN_SEQUENCES) {
-            OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", "varlen sequence count", std::to_string(info.seqNum), "<=1024");
-            return ACLNN_ERR_PARAM_INVALID;
-        }
     }
     info.totalChunks = CountChunks(cu, info.seqlen, params.chunkSize);
     const aclIntArray *indices = params.chunkIndicesOptional;
