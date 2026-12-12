@@ -1,6 +1,7 @@
 #include "op_common/log/log.h"
 #include "aclnn_chunk_kda_bwd_recompute.h"
 #include "chunk_kda_bwd_recompute.h"
+#include "../chunk_kda_bwd_recompute_input_validation.h"
 #include <cstring>
 
 #include "aclnn_kernels/common/op_error_check.h"
@@ -41,6 +42,49 @@ struct ChunkKdaBwdRecomputeParams {
     const aclTensor *kgOut = nullptr;
     const aclTensor *gkOutOptional = nullptr;
 };
+
+static gert::StorageShape AsStorageShape(const op::Shape &viewShape)
+{
+    gert::StorageShape shape;
+    shape.MutableStorageShape() = viewShape;
+    return shape;
+}
+
+static aclnnStatus ValidateInputs(const ChunkKdaBwdRecomputeParams &params)
+{
+    // The standalone entrypoint accepts logical head-major views and makes them
+    // contiguous before launch. Validate those logical shapes before allocating.
+    const auto q = AsStorageShape(params.q->GetViewShape());
+    const auto k = AsStorageShape(params.k->GetViewShape());
+    const auto v = AsStorageShape(params.v->GetViewShape());
+    const auto g = AsStorageShape(params.g->GetViewShape());
+    const auto beta = AsStorageShape(params.beta->GetViewShape());
+    const auto a = AsStorageShape(params.a->GetViewShape());
+    const auto aLog = params.aLogOptional ? AsStorageShape(params.aLogOptional->GetViewShape()) : gert::StorageShape{};
+    const auto dtBias = params.dtBiasOptional ? AsStorageShape(params.dtBiasOptional->GetViewShape()) : gert::StorageShape{};
+    const auto *cu = params.cuSeqlensOptional;
+    const auto *indices = params.chunkIndicesOptional;
+    gert::StorageShape cuShape;
+    gert::StorageShape indicesShape;
+    if (cu != nullptr) {
+        cuShape.MutableStorageShape().AppendDim(static_cast<int64_t>(cu->Size()));
+    }
+    if (indices != nullptr) {
+        indicesShape.MutableStorageShape().AppendDim(static_cast<int64_t>(indices->Size()));
+    }
+
+    const optiling::ChunkKdaBwdRecomputeInputContext ctx{
+        OP_NAME, &q, &k, &v, &g, &beta, &a,
+        params.aLogOptional ? &aLog : nullptr, params.dtBiasOptional ? &dtBias : nullptr,
+        cu ? &cuShape : nullptr, indices ? &indicesShape : nullptr,
+        cu ? cu->GetData() : nullptr, indices ? indices->GetData() : nullptr,
+        params.g->GetDataType(), params.beta->GetDataType(), params.chunkSize,
+        params.gkOutOptional != nullptr, params.useExp2, static_cast<float>(params.lowerBound),
+    };
+    KDA::ChunkKdaBwdRecomputeTilingData tiling{};
+    optiling::ChunkKdaBwdRecomputeInputValidator validator(ctx, tiling);
+    return validator.ValidateInputs() ? ACLNN_SUCCESS : ACLNN_ERR_PARAM_INVALID;
+}
 
 static aclnnStatus DataContiguous(const aclTensor *&tensor, aclOpExecutor *executor)
 {
@@ -175,6 +219,11 @@ aclnnStatus aclnnChunkKdaBwdRecomputeGetWorkspaceSize(
     if (executor == nullptr) {
         OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "executor");
         return ACLNN_ERR_PARAM_NULLPTR;
+    }
+
+    const auto validation = ValidateInputs(params);
+    if (validation != ACLNN_SUCCESS) {
+        return validation;
     }
 
     auto uniqueExecutor = CREATE_EXECUTOR();

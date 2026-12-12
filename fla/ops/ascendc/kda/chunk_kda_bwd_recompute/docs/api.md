@@ -173,9 +173,9 @@ A2/A3 tiling 要求公开 `gk` 输出缓冲存在；A5/A6 允许 `gk` 为空并�
 | --- | --- |
 | `ACLNN_SUCCESS` | workspace 查询和执行成功 |
 | `ACLNN_ERR_PARAM_NULLPTR` | 必传输入/输出或 `workspaceSize`/`executor` 为空 |
-| `ACLNN_ERR_PARAM_INVALID` | dtype、shape、`chunk_size`、`input_layout` 或不连续等不合法；L0 launch 失败 |
+| `ACLNN_ERR_PARAM_INVALID` | Host 参数校验失败，例如 shape、g/beta dtype、`chunk_size`、`input_layout`、gate 参数或 packed 元数据不合法 |
 | `ACLNN_ERR_INNER_CREATE_EXECUTOR` | executor 创建失败 |
-| `ACLNN_ERR_INNER_NULLPTR` | 中间 descriptor / 内部 `gk` 缓冲创建失败 |
+| `ACLNN_ERR_INNER_NULLPTR` | 连续化、中间 descriptor、内部 `gk` 缓冲分配或 L0 下发失败 |
 
 ## 验证
 

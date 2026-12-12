@@ -63,17 +63,42 @@ def fused_cpu(inputs, chunk_size=64, lower_bound=-5.0):
     }
 
 
+def check_invalid_inputs(recompute, tensors, chunk_size):
+    q, k, v, g, beta, a = (tensors[name] for name in ("q", "k", "v", "g", "beta", "A"))
+    options = {"A_log": tensors["A_log"], "dt_bias": tensors["dt_bias"]}
+    cases = (
+        ({"A_log": tensors["A_log"][:-1]}, ("A_log", "HV=4")),
+        ({"cu_seqlens": [0, 128], "chunk_indices": [0, 0, 0, 0]},
+         ("chunk_indices", "actual=0/0", "0/1")),
+    )
+    for overrides, details in cases:
+        try:
+            recompute(q, k, v, g, beta, a, chunk_size, **(options | overrides))
+        except RuntimeError as exc:
+            message = str(exc)
+            assert "aclnnChunkKdaBwdRecomputeGetWorkspaceSize failed: 161002." in message, message
+            assert all(detail in message for detail in details), message
+        else:
+            raise AssertionError(f"Expected invalid parameter rejection for {details[0]}")
+
+
 def main() -> int:
+    try:
+        import torch_npu  # noqa: F401
+    except ImportError:
+        print("torch_npu not available, skip.")
+        return 0
     if not torch.npu.is_available():
         print("NPU not available, skip.")
         return 0
 
-    from fla_npu.ops.ascendc import chunk_kda_bwd_recompute
+    from fla_npu.ops.ascendc import npu_chunk_kda_bwd_recompute
 
     inputs = make_inputs()
     chunk_size = 64
     npu_in = {name: tensor.npu() for name, tensor in inputs.items()}
-    gk, w, u, qg, kg = chunk_kda_bwd_recompute(
+    check_invalid_inputs(npu_chunk_kda_bwd_recompute, npu_in, chunk_size)
+    gk, w, u, qg, kg = npu_chunk_kda_bwd_recompute(
         npu_in["q"], npu_in["k"], npu_in["v"], npu_in["g"], npu_in["beta"], npu_in["A"],
         chunk_size,
         A_log=npu_in["A_log"],
