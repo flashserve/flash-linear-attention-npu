@@ -62,6 +62,16 @@ class StableOnlyRuntimeTests(unittest.TestCase):
                 if name[4:] not in ("fast_gelu_custom", "causal_conv1d"):
                     self.assertEqual(inspect.signature(getattr(self.ascendc, name[4:])), signature)
 
+    def test_glm_derived_caches_are_tracked_when_supplied(self):
+        name = "npu_glm_kda_recover_ssm"
+        signature = inspect.signature(getattr(self.stable, name))
+        plan = self.ascendc._mutation_plan(name, signature)
+        decay_cache, key_cache = object(), object()
+        for caches in ({}, {"decay_cache": decay_cache, "normalized_key_cache": key_cache}):
+            with self.subTest(derived=bool(caches)):
+                values, _ = self.ascendc._resolve_mutation(plan, signature, None, (), caches)
+                self.assertEqual([value for value in values if value is not None], list(caches.values()))
+
     def test_all_ops_and_aliases_preserve_signature_after_first_call(self):
         for name in self.ascendc._ASCENDC_OPS:
             with self.subTest(name=name):

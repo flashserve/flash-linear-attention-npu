@@ -772,6 +772,21 @@ def npu_fast_gelu_custom_backward(grad, self):
         grad, self, _current_stream_ptr())
 
 
+def npu_glm_kda_recover_ssm(hidden, in_weight, decay_b, gate_b, conv_weight, a_log, dt_bias,
+                            norm_weight, out_weight, conv_state, checkpoint, correction, key_gate,
+                            query_start_loc, state_indices, *, conv_num_accepted=None, record_rows=None,
+                            pending=None, lower_bound, norm_eps, out=None, decay_cache=None,
+                            normalized_key_cache=None, store_raw_gate=True):
+    """Run one GLM Verify layer and update its convolution cache and RecoverSSM records."""
+    if out is None:
+        out = hidden.new_empty(hidden.shape)
+    return _op("npu_glm_kda_recover_ssm")(
+        hidden, in_weight, decay_b, gate_b, conv_weight, a_log, dt_bias, norm_weight, out_weight,
+        conv_state, checkpoint, correction, key_gate, query_start_loc, state_indices, conv_num_accepted,
+        record_rows, pending, lower_bound, norm_eps, decay_cache, normalized_key_cache,
+        store_raw_gate, out, _current_stream_ptr())
+
+
 def npu_kda_gate_cumsum(g, chunk_size, *, A_log=None, dt_bias=None,
                         cu_seqlens=None, use_gate_in_kernel=False,
                         safe_gate=False, lower_bound=None):
@@ -2378,3 +2393,24 @@ def npu_pre_process_fwd_kernel_merged(k, w, u, g=None, *, gk=None, bg=None,
         64 if chunk_size is None else int(chunk_size),
         _current_stream_ptr(),
     )
+
+
+def npu_glm_kda_recover_ssm_prepared(hidden, in_weight, decay_b, gate_b, conv_weight, a_log, dt_bias,
+                            norm_weight, out_weight, conv_state, checkpoint, correction, key_gate,
+                            query_start_loc, state_indices, *, conv_num_accepted=None, record_rows=None,
+                            pending=None, lower_bound, norm_eps, out=None, decay_cache=None,
+                            normalized_key_cache=None, store_raw_gate=False):
+    """Run ordinary Verify for B=1..5 with explicitly packed immutable Wi/Wo.
+
+    Pack weights with glm_prepared.prepare_glm_kda_weights before capture or
+    inference. After a reload, prepare new weights and recapture dependent graphs.
+    Keep packed allocations alive until all queued calls and graph replays finish.
+    Other shapes and ND weights use npu_glm_kda_recover_ssm.
+    """
+    if out is None:
+        out = hidden.new_empty(hidden.shape)
+    return _op("npu_glm_kda_recover_ssm_prepared")(
+        hidden, in_weight, decay_b, gate_b, conv_weight, a_log, dt_bias, norm_weight, out_weight,
+        conv_state, checkpoint, correction, key_gate, query_start_loc, state_indices, conv_num_accepted,
+        record_rows, pending, lower_bound, norm_eps, decay_cache, normalized_key_cache,
+        store_raw_gate, out, _current_stream_ptr())
