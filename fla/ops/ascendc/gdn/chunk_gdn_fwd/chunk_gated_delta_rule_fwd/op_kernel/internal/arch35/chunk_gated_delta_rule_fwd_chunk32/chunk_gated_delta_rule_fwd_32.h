@@ -71,6 +71,7 @@ constexpr uint32_t kUbU = kUbAttn + 2048;
 constexpr uint32_t kUbVn = 128256;
 constexpr uint32_t kUbVg = kUbVn + kNz16Pitch;
 constexpr uint32_t kUbO = kUbVg + kNz16Pitch;
+constexpr uint32_t kUbOfp32 = kUbO + (kBt / 2 * kDim) * sizeof(bfloat16_t);
 // Two 32-row D slices per AIV, so the cube can land both before the saxpy.
 constexpr uint32_t kUbD = 182016;
 // FP32 recurrence, 64x128. The BF16 cube image stays at kUbState.
@@ -79,6 +80,7 @@ constexpr uint32_t kUbStateF = 198400;
 // before that tile is live. The scatter over-reads 48 floats past this range.
 constexpr uint32_t kUbNdF = kUbKkt;
 constexpr uint32_t kUbEye = 149248;
+static_assert(kUbOfp32 + (kBt / 2 * kDim) * sizeof(float) <= kUbEye);
 constexpr uint32_t kUbSh = 153344;
 constexpr uint32_t kUbScratch = 157440;
 constexpr uint32_t kUbG2 = 165632;
@@ -212,6 +214,7 @@ public:
         ubVn_ = buf.template GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kUbVn);
         ubVg_ = buf.template GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kUbVg);
         ubO_ = buf.template GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kUbO);
+        ubOfp32_ = buf.template GetBuffer<BufferType::ASCEND_UB, float>(kUbOfp32);
         ubD_ = buf.template GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kUbD);
         ubEye_ = buf.template GetBuffer<BufferType::ASCEND_UB, float>(kUbEye);
         ubSh_ = buf.template GetBuffer<BufferType::ASCEND_UB, uint32_t>(kUbSh);
@@ -730,7 +733,14 @@ private:
 
     __aicore__ inline void StoreO(uint32_t chunk)
     {
-        // The caller has waited kFlagO. The fixpipe already multiplied by scale_.
+        if (scale_ == 1.0f) {
+            CrossCoreWaitFlag<0x4, PIPE_MTE3>(kFlagO);
+        } else {
+            CrossCoreWaitFlag<0x4, PIPE_V>(kFlagO);
+            ScaleOutputVF(ubOfp32_, ubO_, scale_);
+            SetFlag<HardEvent::V_MTE3>(0);
+            WaitFlag<HardEvent::V_MTE3>(0);
+        }
         // Public o is BSND [B,T,Hv,V]. UB holds this head's rows packed, so each
         // row is stored with a stride of (Hv-1)*V instead of an ACLNN transpose.
         const uint32_t rows = ChunkRows(chunk);
@@ -1103,7 +1113,11 @@ private:
 
     __aicore__ inline void FixpipeScaledO()
     {
-        FixpipeHalfBf16(ubO_, l0C0_, kBt, kDim, scale_);
+        if (scale_ == 1.0f) {
+            FixpipeHalfBf16(ubO_, l0C0_, kBt, kDim);
+        } else {
+            FixpipeFp32Ub<true>(ubOfp32_, l0C0_, kBt, kDim);
+        }
         SetFlag<HardEvent::FIX_M>(0);
         CrossCoreSetFlag<0x4, PIPE_FIX>(kFlagO);
         CrossCoreSetFlag<0x4, PIPE_FIX>(static_cast<uint16_t>(kFlagO + kAiv1));
@@ -1215,7 +1229,6 @@ private:
                     PublishQ();
                     PublishQFlag(nxt);
                 }
-                CrossCoreWaitFlag<0x4, PIPE_MTE3>(kFlagO);
                 StoreO(c);
             }
             constexpr uint32_t nElem = 64 * 128;
@@ -1458,7 +1471,6 @@ private:
                 PublishQ();
                 PublishQFlag(nxt);
             }
-            CrossCoreWaitFlag<0x4, PIPE_MTE3>(kFlagO);
             StoreO(c);
         }
     }
@@ -1709,7 +1721,8 @@ private:
     uint32_t stateVFirst_ = 0;
     uint32_t allowNegEigval_ = 0;
     uint32_t nzArmed_ = 0;
-    float scale_ = 0.f;
+    LocalTensor<float> ubOfp32_;
+    float scale_ = 1.f;
     bool hasWork_ = false;
 };
 

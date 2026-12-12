@@ -1,5 +1,9 @@
 """Contract between manual branch selection, the test harness and the model DUT."""
 from pathlib import Path
+import os
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 import yaml
@@ -9,6 +13,13 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class BranchModelWorkflowTest(unittest.TestCase):
+    def test_run_name_preserves_hash_inside_github_expression(self):
+        workflow = yaml.load((ROOT / ".github/workflows/model-regression.yml").read_text(encoding="utf8"),
+                             Loader=yaml.BaseLoader)
+        name = workflow["run-name"]
+        self.assertIn("format('PR #{0}', inputs.pr_number)", name)
+        self.assertTrue(name.endswith("}}"), name)
+
     def test_manual_branch_uses_one_target_revision_on_both_platforms(self):
         path = ROOT / ".github/workflows/model-regression.yml"
         workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
@@ -32,3 +43,44 @@ class BranchModelWorkflowTest(unittest.TestCase):
         self.assertEqual(selection["env"]["MODEL_DEFAULT_SERVERS"], "${{ vars.MODEL_REGRESSION_SERVERS }}")
         self.assertIn("secrets.MODEL_RUNNER_READ_TOKEN", selection["env"]["MODEL_RUNNER_READ_TOKEN"])
         self.assertNotIn("MODEL_RUNNER_READ_TOKEN", str(job))
+
+    def test_pr_reuses_fixed_checkout_and_checks_snapshot_before_success(self):
+        workflow = yaml.load((ROOT / ".github/workflows/model-regression.yml").read_text(encoding="utf8"),
+                             Loader=yaml.BaseLoader)
+        inputs = workflow["on"]["workflow_dispatch"]["inputs"]
+        self.assertEqual(inputs["source"]["options"], ["package", "branch", "pr"])
+        self.assertEqual(inputs["pr_number"]["type"], "string")
+        steps = workflow["jobs"]["models"]["steps"]
+        target = next(s for s in steps if s.get("with", {}).get("path") == "control/target")
+        self.assertEqual(target["if"], "inputs.source == 'branch' || inputs.source == 'pr'")
+        prepare = workflow["jobs"]["resolve"]
+        self.assertEqual(prepare["outputs"]["sha"], "${{ steps.version.outputs.sha }}")
+        self.assertEqual(prepare["outputs"]["target"], "${{ steps.version.outputs.target }}")
+        self.assertEqual(target["with"]["ref"], "${{ needs.resolve.outputs.sha }}")
+        summary = workflow["jobs"]["summarize"]["steps"]
+        check = next(s for s in summary if s.get("if") == "inputs.source == 'pr'")
+        self.assertIn("resolver.validate", check["with"]["script"])
+        self.assertEqual(workflow["permissions"]["pull-requests"], "read")
+
+    @unittest.skipUnless(shutil.which("bash"), "Bash is required")
+    def test_pr_cache_is_readonly_even_with_inherited_write_configuration(self):
+        workflow = yaml.load((ROOT / ".github/workflows/model-regression.yml").read_text(encoding="utf8"),
+                             Loader=yaml.BaseLoader)
+        build = next(s for s in workflow["jobs"]["models"]["steps"] if "CI_CONTAINER_COMMAND" in s.get("env", {}))
+        self.assertEqual(build["env"]["NPU_CI_PR_NUMBER"], "${{ inputs.source == 'pr' && inputs.pr_number || '' }}")
+        for pr in ("1525", ""):
+            for mode in ("auto", "require"):
+                with self.subTest(pr=pr, mode=mode), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / "ci").mkdir()
+                    (root / "ci/run_ci_container.sh").write_text(
+                        'printf "%s\\n" "${NPU_CI_PR_NUMBER}" "${CI_CPU_REFERENCE_HOST_DIR-unset}" '
+                        '"${CI_CPU_REFERENCE_HOST_BASE}"\n', encoding="utf8")
+                    env = dict(os.environ, CI_MODEL_CACHE_MODE=mode, NPU_CI_PR_NUMBER=pr,
+                               CI_CPU_REFERENCE_HOST_DIR="/inherited-write", CI_CACHE_ROOT="/model-cache",
+                               MODEL_REPORT_DIR="reports")
+                    result = subprocess.run(["bash", "-c", build["run"]], cwd=root, env=env,
+                                            capture_output=True, text=True, encoding="utf8", check=True)
+                    self.assertEqual(result.stdout.splitlines(), [pr,
+                        "/model-cache/atk-reference/main" if not pr and mode == "auto" else "unset",
+                        "/model-cache/atk-reference/main"])

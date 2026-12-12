@@ -18,6 +18,7 @@ using namespace AscendC::MicroAPI;
 
 constexpr uint32_t BWD_DIRECT_BD = 64;
 constexpr uint32_t BWD_DIRECT_W_MAX = 8;
+constexpr uint32_t BWD_TAP_REVERSE_STEP = 1;
 
 constexpr CastTrait B16_TO_F32_ZERO = {
     RegLayout::ZERO,
@@ -166,7 +167,7 @@ static __simd_vf__ inline void ComputeActivatedDyB16Vf(
     }
 }
 
-template <typename T, uint32_t BD = BWD_DIRECT_BD>
+template <typename T, uint32_t BD = BWD_DIRECT_BD, uint32_t W = 0U>
 static __simd_vf__ inline void ComputeDxActivatedB16Vf(
     __ubuf__ float *dyActAddr, __ubuf__ T *weightAddr, __ubuf__ float *dxAddr,
     uint32_t rows, uint32_t width)
@@ -178,10 +179,42 @@ static __simd_vf__ inline void ComputeDxActivatedB16Vf(
     RegTensor<float> dx;
     RegTensor<float> prod;
 
+    if constexpr (W == 4U) {
+        RegTensor<float> w0;
+        RegTensor<float> w1;
+        RegTensor<float> w2;
+        RegTensor<float> w3;
+        RegTensor<float> dy0;
+        RegTensor<float> dy1;
+        RegTensor<float> dy2;
+        RegTensor<float> dy3;
+        LoadB16AsFloat<T>(w0, weightAddr, maskF32);
+        LoadB16AsFloat<T>(w1, weightAddr + BD, maskF32);
+        LoadB16AsFloat<T>(w2, weightAddr + 2U * BD, maskF32);
+        LoadB16AsFloat<T>(w3, weightAddr + 3U * BD, maskF32);
+        for (uint32_t row = 0; row < rows; row++) {
+            LoadFloatOne(dy0, dyActAddr + row * BD);
+            LoadFloatOne(dy1, dyActAddr + (row + 1U) * BD);
+            LoadFloatOne(dy2, dyActAddr + (row + 2U) * BD);
+            LoadFloatOne(dy3, dyActAddr + (row + 3U) * BD);
+            Mul(dx, dy0, w3, maskF32);
+            Mul(prod, dy1, w2, maskF32);
+            Add(dx, dx, prod, maskF32);
+            Mul(prod, dy2, w1, maskF32);
+            Add(dx, dx, prod, maskF32);
+            Mul(prod, dy3, w0, maskF32);
+            Add(dx, dx, prod, maskF32);
+            StoreFloatOne(dxAddr + row * BD, dx, maskF32);
+        }
+        return;
+    }
+
     for (uint32_t row = 0; row < rows; row++) {
-        Duplicate(dx, 0.0f, maskF32);
-        for (uint32_t iW = 0; iW < width; iW++) {
-            uint32_t wIdx = width - iW - 1;
+        LoadFloatOne(dy, dyActAddr + row * BD);
+        LoadB16AsFloat<T>(weight, weightAddr + (width - 1U) * BD, maskF32);
+        Mul(dx, dy, weight, maskF32);
+        for (uint32_t iW = 1U; iW < width; iW++) {
+            uint32_t wIdx = width - iW - 1U;
             LoadFloatOne(dy, dyActAddr + (row + iW) * BD);
             LoadB16AsFloat<T>(weight, weightAddr + wIdx * BD, maskF32);
             Mul(prod, dy, weight, maskF32);
@@ -191,7 +224,7 @@ static __simd_vf__ inline void ComputeDxActivatedB16Vf(
     }
 }
 
-template <typename T, uint32_t BD = BWD_DIRECT_BD>
+template <typename T, uint32_t BD = BWD_DIRECT_BD, uint32_t W = 0U>
 static __simd_vf__ inline void ComputeDwOneActivatedB16Vf(
     __ubuf__ T *xAddr, __ubuf__ float *dyActAddr, __ubuf__ float *dwAddr,
     uint16_t rows, uint16_t width)
@@ -202,6 +235,41 @@ static __simd_vf__ inline void ComputeDwOneActivatedB16Vf(
     RegTensor<float> x;
     RegTensor<float> dy;
     RegTensor<float> prod;
+
+    if constexpr (W == 4U) {
+        RegTensor<float> s0;
+        RegTensor<float> s1;
+        RegTensor<float> s2;
+        RegTensor<float> s3;
+        RegTensor<float> dy0;
+        RegTensor<float> dy1;
+        RegTensor<float> dy2;
+        RegTensor<float> dy3;
+        Duplicate(s0, 0.0f, maskF32);
+        Duplicate(s1, 0.0f, maskF32);
+        Duplicate(s2, 0.0f, maskF32);
+        Duplicate(s3, 0.0f, maskF32);
+        for (uint16_t row = 0; row < rows; row++) {
+            LoadB16AsFloat<T>(x, xAddr + row * BD, maskF32);
+            LoadFloatOne(dy0, dyActAddr + (row + 3U) * BD);
+            LoadFloatOne(dy1, dyActAddr + (row + 2U) * BD);
+            LoadFloatOne(dy2, dyActAddr + (row + 1U) * BD);
+            LoadFloatOne(dy3, dyActAddr + row * BD);
+            Mul(prod, dy0, x, maskF32);
+            Add(s0, s0, prod, maskF32);
+            Mul(prod, dy1, x, maskF32);
+            Add(s1, s1, prod, maskF32);
+            Mul(prod, dy2, x, maskF32);
+            Add(s2, s2, prod, maskF32);
+            Mul(prod, dy3, x, maskF32);
+            Add(s3, s3, prod, maskF32);
+        }
+        StoreDwSumOne<BD>(dwAddr, s0, 0U, maskF32);
+        StoreDwSumOne<BD>(dwAddr, s1, 1U, maskF32);
+        StoreDwSumOne<BD>(dwAddr, s2, 2U, maskF32);
+        StoreDwSumOne<BD>(dwAddr, s3, 3U, maskF32);
+        return;
+    }
 
     for (uint16_t wIdx = 0; wIdx < width; wIdx++) {
         Duplicate(sum, 0.0f, maskF32);
@@ -239,7 +307,7 @@ static __simd_vf__ inline void ComputeDbActivatedB16Vf(
     StoreFloatOne(dbAddr, old, maskF32);
 }
 
-template <typename T, uint32_t BD = BWD_DIRECT_BD>
+template <typename T, uint32_t BD = BWD_DIRECT_BD, uint32_t W = 0U>
 static __simd_vf__ inline void ComputeDxDirectB16Vf(
     __ubuf__ T *dyAddr, __ubuf__ T *weightAddr, __ubuf__ float *dxAddr,
     uint32_t rows, uint32_t width)
@@ -251,10 +319,42 @@ static __simd_vf__ inline void ComputeDxDirectB16Vf(
     RegTensor<float> dx;
     RegTensor<float> prod;
 
+    if constexpr (W == 4U) {
+        RegTensor<float> w0;
+        RegTensor<float> w1;
+        RegTensor<float> w2;
+        RegTensor<float> w3;
+        RegTensor<float> dy0;
+        RegTensor<float> dy1;
+        RegTensor<float> dy2;
+        RegTensor<float> dy3;
+        LoadB16AsFloat<T>(w0, weightAddr, maskF32);
+        LoadB16AsFloat<T>(w1, weightAddr + BD, maskF32);
+        LoadB16AsFloat<T>(w2, weightAddr + 2U * BD, maskF32);
+        LoadB16AsFloat<T>(w3, weightAddr + 3U * BD, maskF32);
+        for (uint32_t row = 0; row < rows; row++) {
+            LoadB16AsFloat<T>(dy0, dyAddr + row * BD, maskF32);
+            LoadB16AsFloat<T>(dy1, dyAddr + (row + 1U) * BD, maskF32);
+            LoadB16AsFloat<T>(dy2, dyAddr + (row + 2U) * BD, maskF32);
+            LoadB16AsFloat<T>(dy3, dyAddr + (row + 3U) * BD, maskF32);
+            Mul(dx, dy0, w3, maskF32);
+            Mul(prod, dy1, w2, maskF32);
+            Add(dx, dx, prod, maskF32);
+            Mul(prod, dy2, w1, maskF32);
+            Add(dx, dx, prod, maskF32);
+            Mul(prod, dy3, w0, maskF32);
+            Add(dx, dx, prod, maskF32);
+            StoreFloatOne(dxAddr + row * BD, dx, maskF32);
+        }
+        return;
+    }
+
     for (uint32_t row = 0; row < rows; row++) {
-        Duplicate(dx, 0.0f, maskF32);
-        for (uint32_t iW = 0; iW < width; iW++) {
-            uint32_t wIdx = width - iW - 1;
+        LoadB16AsFloat<T>(dy, dyAddr + row * BD, maskF32);
+        LoadB16AsFloat<T>(weight, weightAddr + (width - 1U) * BD, maskF32);
+        Mul(dx, dy, weight, maskF32);
+        for (uint32_t iW = 1U; iW < width; iW++) {
+            uint32_t wIdx = width - iW - 1U;
             LoadB16AsFloat<T>(dy, dyAddr + (row + iW) * BD, maskF32);
             LoadB16AsFloat<T>(weight, weightAddr + wIdx * BD, maskF32);
             Mul(prod, dy, weight, maskF32);
@@ -264,7 +364,7 @@ static __simd_vf__ inline void ComputeDxDirectB16Vf(
     }
 }
 
-template <typename T, uint32_t BD = BWD_DIRECT_BD>
+template <typename T, uint32_t BD = BWD_DIRECT_BD, uint32_t W = 0U>
 static __simd_vf__ inline void ComputeDwOneDirectB16Vf(
     __ubuf__ T *xAddr, __ubuf__ T *dyAddr, __ubuf__ float *dwAddr,
     uint16_t rows, uint16_t width)
@@ -275,6 +375,41 @@ static __simd_vf__ inline void ComputeDwOneDirectB16Vf(
     RegTensor<float> x;
     RegTensor<float> dy;
     RegTensor<float> prod;
+
+    if constexpr (W == 4U) {
+        RegTensor<float> s0;
+        RegTensor<float> s1;
+        RegTensor<float> s2;
+        RegTensor<float> s3;
+        RegTensor<float> dy0;
+        RegTensor<float> dy1;
+        RegTensor<float> dy2;
+        RegTensor<float> dy3;
+        Duplicate(s0, 0.0f, maskF32);
+        Duplicate(s1, 0.0f, maskF32);
+        Duplicate(s2, 0.0f, maskF32);
+        Duplicate(s3, 0.0f, maskF32);
+        for (uint16_t row = 0; row < rows; row++) {
+            LoadB16AsFloat<T>(x, xAddr + row * BD, maskF32);
+            LoadB16AsFloat<T>(dy0, dyAddr + (row + 3U) * BD, maskF32);
+            LoadB16AsFloat<T>(dy1, dyAddr + (row + 2U) * BD, maskF32);
+            LoadB16AsFloat<T>(dy2, dyAddr + (row + 1U) * BD, maskF32);
+            LoadB16AsFloat<T>(dy3, dyAddr + row * BD, maskF32);
+            Mul(prod, dy0, x, maskF32);
+            Add(s0, s0, prod, maskF32);
+            Mul(prod, dy1, x, maskF32);
+            Add(s1, s1, prod, maskF32);
+            Mul(prod, dy2, x, maskF32);
+            Add(s2, s2, prod, maskF32);
+            Mul(prod, dy3, x, maskF32);
+            Add(s3, s3, prod, maskF32);
+        }
+        StoreDwSumOne<BD>(dwAddr, s0, 0U, maskF32);
+        StoreDwSumOne<BD>(dwAddr, s1, 1U, maskF32);
+        StoreDwSumOne<BD>(dwAddr, s2, 2U, maskF32);
+        StoreDwSumOne<BD>(dwAddr, s3, 3U, maskF32);
+        return;
+    }
 
     for (uint16_t wIdx = 0; wIdx < width; wIdx++) {
         Duplicate(sum, 0.0f, maskF32);
@@ -342,9 +477,11 @@ static __simd_vf__ inline void ComputeDxActivatedF32Vf(
     RegTensor<float> prod;
 
     for (uint32_t row = 0; row < rows; row++) {
-        Duplicate(dx, 0.0f, maskF32);
-        for (uint32_t iW = 0; iW < width; iW++) {
-            uint32_t wIdx = width - iW - 1;
+        LoadFloatOne(dy, dyActAddr + row * BD);
+        LoadFloatOne(weight, weightAddr + (width - 1U) * BD);
+        Mul(dx, dy, weight, maskF32);
+        for (uint32_t iW = 1U; iW < width; iW++) {
+            uint32_t wIdx = width - iW - 1U;
             LoadFloatOne(dy, dyActAddr + (row + iW) * BD);
             LoadFloatOne(weight, weightAddr + wIdx * BD);
             Mul(prod, dy, weight, maskF32);
@@ -415,9 +552,11 @@ static __simd_vf__ inline void ComputeDxDirectF32Vf(
     RegTensor<float> prod;
 
     for (uint32_t row = 0; row < rows; row++) {
-        Duplicate(dx, 0.0f, maskF32);
-        for (uint32_t iW = 0; iW < width; iW++) {
-            uint32_t wIdx = width - iW - 1;
+        LoadFloatOne(dy, dyAddr + row * BD);
+        LoadFloatOne(weight, weightAddr + (width - 1U) * BD);
+        Mul(dx, dy, weight, maskF32);
+        for (uint32_t iW = 1U; iW < width; iW++) {
+            uint32_t wIdx = width - iW - 1U;
             LoadFloatOne(dy, dyAddr + (row + iW) * BD);
             LoadFloatOne(weight, weightAddr + wIdx * BD);
             Mul(prod, dy, weight, maskF32);
@@ -493,10 +632,11 @@ static __simd_vf__ inline void ComputeDxDirectVf(
     RegTensor<float> prodOne;
 
     for (uint32_t row = 0; row < rows; row++) {
-        Duplicate(dxZero, 0.0f, maskF32);
-        Duplicate(dxOne, 0.0f, maskF32);
-        for (uint32_t iW = 0; iW < width; iW++) {
-            uint32_t wIdx = width - iW - 1;
+        LoadAsFloatPair<T>(dyZero, dyOne, dyAddr + row * BWD_DIRECT_BD, maskB16);
+        LoadAsFloatPair<T>(weightZero, weightOne, weightAddr + (width - 1U) * BWD_DIRECT_BD, maskB16);
+        MulPair(dxZero, dxOne, dyZero, dyOne, weightZero, weightOne, maskF32);
+        for (uint32_t iW = 1U; iW < width; iW++) {
+            uint32_t wIdx = width - iW - 1U;
             LoadAsFloatPair<T>(dyZero, dyOne, dyAddr + (row + iW) * BWD_DIRECT_BD, maskB16);
             LoadAsFloatPair<T>(weightZero, weightOne, weightAddr + wIdx * BWD_DIRECT_BD, maskB16);
             MulPair(prodZero, prodOne, dyZero, dyOne, weightZero, weightOne, maskF32);
@@ -544,10 +684,11 @@ static __simd_vf__ inline void ComputeDxActivatedVf(
     RegTensor<float> prodOne;
 
     for (uint32_t row = 0; row < rows; row++) {
-        Duplicate(dxZero, 0.0f, maskF32);
-        Duplicate(dxOne, 0.0f, maskF32);
-        for (uint32_t iW = 0; iW < width; iW++) {
-            uint32_t wIdx = width - iW - 1;
+        LoadFloatPair(dyZero, dyOne, dyActAddr + row * BWD_DIRECT_BD);
+        LoadAsFloatPair<T>(weightZero, weightOne, weightAddr + (width - 1U) * BWD_DIRECT_BD, maskB16);
+        MulPair(dxZero, dxOne, dyZero, dyOne, weightZero, weightOne, maskF32);
+        for (uint32_t iW = 1U; iW < width; iW++) {
+            uint32_t wIdx = width - iW - 1U;
             LoadFloatPair(dyZero, dyOne, dyActAddr + (row + iW) * BWD_DIRECT_BD);
             LoadAsFloatPair<T>(weightZero, weightOne, weightAddr + wIdx * BWD_DIRECT_BD, maskB16);
             MulPair(prodZero, prodOne, dyZero, dyOne, weightZero, weightOne, maskF32);
@@ -696,9 +837,15 @@ __aicore__ inline void ComputeTileDirectRegbaseBd(
     if constexpr (std::is_same<T, half>() || std::is_same<T, bfloat16_t>()) {
         if (activation == 1U || activation == 2U) {
             AscendC::VF_CALL<ComputeActivatedDyB16Vf<T, BD>>(dyAddr, yAddr, dyActAddr, dyRows);
-            AscendC::VF_CALL<ComputeDxActivatedB16Vf<T, BD>>(dyActAddr, weightAddr, dxAddr, rows, width);
-            AscendC::VF_CALL<ComputeDwOneActivatedB16Vf<T, BD>>(
-                xAddr, dyActAddr, dwAddr, static_cast<uint16_t>(rows), static_cast<uint16_t>(width));
+            if (width == 4U) {
+                AscendC::VF_CALL<ComputeDxActivatedB16Vf<T, BD, 4U>>(dyActAddr, weightAddr, dxAddr, rows, width);
+                AscendC::VF_CALL<ComputeDwOneActivatedB16Vf<T, BD, 4U>>(
+                    xAddr, dyActAddr, dwAddr, static_cast<uint16_t>(rows), static_cast<uint16_t>(width));
+            } else {
+                AscendC::VF_CALL<ComputeDxActivatedB16Vf<T, BD>>(dyActAddr, weightAddr, dxAddr, rows, width);
+                AscendC::VF_CALL<ComputeDwOneActivatedB16Vf<T, BD>>(
+                    xAddr, dyActAddr, dwAddr, static_cast<uint16_t>(rows), static_cast<uint16_t>(width));
+            }
             if (hasBias != 0U) {
                 AscendC::VF_CALL<ComputeDbActivatedB16Vf<BD>>(dyActAddr, dbAddr, rows);
             }
@@ -707,9 +854,15 @@ __aicore__ inline void ComputeTileDirectRegbaseBd(
         if (activation != 0U) {
             return;
         }
-        AscendC::VF_CALL<ComputeDxDirectB16Vf<T, BD>>(dyAddr, weightAddr, dxAddr, rows, width);
-        AscendC::VF_CALL<ComputeDwOneDirectB16Vf<T, BD>>(
-            xAddr, dyAddr, dwAddr, static_cast<uint16_t>(rows), static_cast<uint16_t>(width));
+        if (width == 4U) {
+            AscendC::VF_CALL<ComputeDxDirectB16Vf<T, BD, 4U>>(dyAddr, weightAddr, dxAddr, rows, width);
+            AscendC::VF_CALL<ComputeDwOneDirectB16Vf<T, BD, 4U>>(
+                xAddr, dyAddr, dwAddr, static_cast<uint16_t>(rows), static_cast<uint16_t>(width));
+        } else {
+            AscendC::VF_CALL<ComputeDxDirectB16Vf<T, BD>>(dyAddr, weightAddr, dxAddr, rows, width);
+            AscendC::VF_CALL<ComputeDwOneDirectB16Vf<T, BD>>(
+                xAddr, dyAddr, dwAddr, static_cast<uint16_t>(rows), static_cast<uint16_t>(width));
+        }
         if (hasBias != 0U) {
             AscendC::VF_CALL<ComputeDbDirectB16Vf<T, BD>>(dyAddr, dbAddr, rows);
         }

@@ -132,6 +132,9 @@ def main():
         tiers = ("a2", "a5") if selected == "both" else (selected,)
         ok, summary = aggregate(args.root, tiers, version, os.environ["CI_ACCURACY_HEAD_SHA"],
                                 os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
+        target = json.loads(os.getenv("MODEL_TARGET", "{}"))
+        if target:
+            summary += "\n源码与测试版本\n\n```json\n" + json.dumps(target, ensure_ascii=False, indent=2) + "\n```\n"
         print(summary)
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as output:
             output.write(summary)
