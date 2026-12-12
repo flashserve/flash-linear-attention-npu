@@ -1,10 +1,10 @@
 # 全仓默认请求以下账号检视。
 * @weinachuan @weiwei-612 @chen-linxin @Ensley0304 @zhangshuolei-hfut
 
-# ABI-sensitive interfaces require @weinachuan as code owner.
+# ABI-sensitive paths use the code owners listed below.
 fla/ops/**/op_host/*_def.cpp @weinachuan
 fla/ops/**/op_host/op_api/aclnn_*.h @weinachuan
-fla/ops/**/op_host/op_api/aclnn_*.cpp @weinachuan
+fla/ops/**/op_host/op_api/aclnn_*.cpp @weinachuan @zhangshuolei-hfut @Ensley0304
 torch_custom/fla_npu/csrc/src/stable_*.cpp @weinachuan
 torch_custom/fla_npu/csrc/include/stable/** @weinachuan
 torch_custom/fla_npu/fla_npu/ops/ascendc/_stable.py @weinachuan
