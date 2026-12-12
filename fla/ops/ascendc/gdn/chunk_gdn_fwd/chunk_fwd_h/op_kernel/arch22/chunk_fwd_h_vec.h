@@ -41,6 +41,7 @@ public:
             }
             scalarReadEvent_[slot] = GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_S>();
             scalarWriteEvent_[slot] = GetTPipePtr()->AllocEventID<AscendC::HardEvent::S_V>();
+            stateMte3ToVEvent_[slot] = GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_V>();
         }
     }
 
@@ -67,6 +68,11 @@ public:
     __aicore__ inline AscendC::TEventID ScalarWriteEvent(uint32_t slot) const
     {
         return scalarWriteEvent_[slot];
+    }
+
+    __aicore__ inline AscendC::TEventID StateMte3ToVEvent(uint32_t slot) const
+    {
+        return stateMte3ToVEvent_[slot];
     }
 
     __aicore__ inline void Process()
@@ -113,6 +119,7 @@ public:
             }
             GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_S>(ScalarReadEvent(slot));
             GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::S_V>(ScalarWriteEvent(slot));
+            GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE3_V>(StateMte3ToVEvent(slot));
         }
     }
 
@@ -834,6 +841,29 @@ private:
             LoadStage3Tile(unit, chunk, head, row);
             ComputeStage3Tile<WRITE_H>(unit, chunk, head, row, alphaValue);
         }
+        if constexpr (WRITE_H) {
+            if (unit.sequence.checkpointChunk == static_cast<int64_t>(chunk.chunk + 1)) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(IoFreeEvent(slot, 0));
+                const uint64_t ckptOffset = FwdHStateOffset<STATE_V_FIRST>(
+                    args_.tiling, unit.sequence.sequence, head.hv, 0, 0);
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(IoDoneEvent(slot, 0));
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(IoDoneEvent(slot, 0));
+                if constexpr (CompilePolicy::STATE_FP32) {
+                    AscendC::GlobalTensor<float> ckptState;
+                    ckptState.SetGlobalBuffer(
+                        reinterpret_cast<__gm__ float *>(args_.checkpointState));
+                    AscendC::DataCopy(ckptState[ckptOffset], stateFp32_[slot], FWD_H_K * FWD_H_V);
+                } else {
+                    AscendC::GlobalTensor<bfloat16_t> ckptState;
+                    ckptState.SetGlobalBuffer(
+                        reinterpret_cast<__gm__ bfloat16_t *>(args_.checkpointState));
+                    AscendC::DataCopy(ckptState[ckptOffset], stateBf16_[slot], FWD_H_K * FWD_H_V);
+                }
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(StateMte3ToVEvent(slot));
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(StateMte3ToVEvent(slot));
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(IoFreeEvent(slot, 0));
+            }
+        }
         if constexpr (!WRITE_H) {
             if constexpr (CompilePolicy::STORE_FINAL) {
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(IoFreeEvent(slot, 0));
@@ -947,6 +977,7 @@ private:
     AscendC::TEventID ioDoneEvent_[FWD_H_AIV_HEAD_SLOTS][TILE_BUFS]{};
     AscendC::TEventID scalarReadEvent_[FWD_H_AIV_HEAD_SLOTS]{};
     AscendC::TEventID scalarWriteEvent_[FWD_H_AIV_HEAD_SLOTS]{};
+    AscendC::TEventID stateMte3ToVEvent_[FWD_H_AIV_HEAD_SLOTS]{};
     AscendC::TBuf<AscendC::TPosition::VECCALC> ubBuf_{};
     AscendC::LocalTensor<uint8_t> raw_[FWD_H_AIV_HEAD_SLOTS]{};
     AscendC::LocalTensor<float> cast_[FWD_H_AIV_HEAD_SLOTS]{};

@@ -73,6 +73,11 @@ public:
             .DataType(indexTypes).Format(formats).UnknownShapeFormat(formats)
             .AutoContiguous();
 
+        this->Input("checkpoint_offsets")
+            .ParamType(OPTIONAL)
+            .DataType(indexTypes).Format(formats).UnknownShapeFormat(formats)
+            .AutoContiguous();
+
         this->Output("h")
             .ParamType(REQUIRED)
             .DataType(dataTypes).Format(formats).UnknownShapeFormat(formats);
@@ -82,6 +87,10 @@ public:
             .DataType(dataTypes).Format(formats).UnknownShapeFormat(formats);
 
         this->Output("final_state")
+            .ParamType(OPTIONAL)
+            .DataType(stateTypes).Format(formats).UnknownShapeFormat(formats);
+
+        this->Output("checkpoint_state")
             .ParamType(OPTIONAL)
             .DataType(stateTypes).Format(formats).UnknownShapeFormat(formats);
 
@@ -98,6 +107,7 @@ public:
         this->Attr("logical_v_dim").AttrType(REQUIRED).Int(1);
         this->Attr("seq_chunk_counts").AttrType(OPTIONAL).ListInt({});
         this->Attr("layout").AttrType(OPTIONAL).String("BNSD");
+        this->Attr("store_checkpoint").AttrType(OPTIONAL).Bool(false);
 
         OpAICoreConfig aicore_config;
         aicore_config.DynamicCompileStaticFlag(true)

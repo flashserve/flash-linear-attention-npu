@@ -48,6 +48,7 @@ static constexpr size_t INPUT_INITIAL_STATE_IDX = 5;
 static constexpr size_t INPUT_SEQLENS_IDX = 6;
 static constexpr size_t INPUT_CHUNK_INDICES_IDX = 7;
 static constexpr size_t OUTPUT_FINAL_STATE_IDX = 2;
+static constexpr size_t OUTPUT_CHECKPOINT_STATE_IDX = 3;
 
 static constexpr size_t ATTR_STORE_FINAL_STATE_IDX = 0;
 static constexpr size_t ATTR_CHUNK_SIZE_IDX = 1;
@@ -62,6 +63,7 @@ static constexpr size_t ATTR_LOGICAL_K_DIM_IDX = 9;
 static constexpr size_t ATTR_LOGICAL_V_DIM_IDX = 10;
 static constexpr size_t ATTR_SEQ_CHUNK_COUNTS_IDX = 11;
 static constexpr size_t ATTR_LAYOUT_IDX = 12;
+static constexpr size_t ATTR_STORE_CHECKPOINT_IDX = 13;
 
 static constexpr int64_t V_DIM_128 = 128;
 static constexpr int64_t K_DIM_128 = 128;
@@ -80,6 +82,7 @@ static void ChunkFwdHTilingDataPrint(gert::TilingContext *context, ChunkFwdHTili
     OP_LOGD(nodeName, "=== chunkSize: %ld", tiling.get_chunkSize());
     OP_LOGD(nodeName, "=== useInitialState: %ld", tiling.get_useInitialState());
     OP_LOGD(nodeName, "=== storeFinalState: %ld", tiling.get_storeFinalState());
+    OP_LOGD(nodeName, "=== storeCheckpoint: %ld", static_cast<long>(tiling.get_storeCheckpoint()));
     OP_LOGD(nodeName, "=== isVariedLen: %ld", tiling.get_isVariedLen());
     OP_LOGD(nodeName, "=== shapeBatch: %ld", tiling.get_shapeBatch());
     OP_LOGD(nodeName, "=== tokenBatch: %ld", tiling.get_tokenBatch());
@@ -123,6 +126,8 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     bool saveNewValue = *(attrPtr->GetAttrPointer<bool>(ATTR_SAVE_NEW_VALUE_IDX));
     bool useExp2 = *(attrPtr->GetAttrPointer<bool>(ATTR_USE_EXP2_IDX));
     bool stateVFirst = *(attrPtr->GetAttrPointer<bool>(ATTR_STATE_V_FIRST_IDX));
+    const bool *storeCheckpointAttr = attrPtr->GetAttrPointer<bool>(ATTR_STORE_CHECKPOINT_IDX);
+    bool storeCheckpoint = storeCheckpointAttr != nullptr && *storeCheckpointAttr;
     const char *qkvLayout = attrPtr->GetStr(ATTR_LAYOUT_IDX);
     if (qkvLayout == nullptr) {
         qkvLayout = "BNSD";
@@ -151,6 +156,12 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
                     OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "final_state"),
                     return ge::GRAPH_FAILED);
         resolvedStateDataType = finalStateDesc->GetDataType();
+    } else if (storeCheckpoint) {
+        auto checkpointStateDesc = context->GetOutputDesc(OUTPUT_CHECKPOINT_STATE_IDX);
+        OP_CHECK_IF(checkpointStateDesc == nullptr,
+                    OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "checkpoint_state"),
+                    return ge::GRAPH_FAILED);
+        resolvedStateDataType = checkpointStateDesc->GetDataType();
     }
     uint64_t stateDtypeToken = 0;
     OP_CHECK_IF(!ChunkFwdHDtypeToTemplateToken(resolvedStateDataType, stateDtypeToken),
@@ -174,12 +185,13 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
         cuSeqlensTensor != nullptr ? cuSeqlensTensor->GetStorageShape().GetDim(0) : 0;
     tilingCtx.useInitialState = useInitialState;
     tilingCtx.storeFinalState = storeFinalState;
+    tilingCtx.storeCheckpoint = storeCheckpoint;
     tilingCtx.layout = layoutValue;
     tilingCtx.chunkSize = chunkSize;
     tilingCtx.aicCoreNum = ascendcPlatform.GetCoreNumAic();
-    // gated 复用 eligible（与 kernel 谓词 FwdHGatedReusable 同条件）；仅 DAV_2201
-    // ——其余芯片 kernel 无 gated 分支，置 eligible 反致 blockDim/workspace 偏差。
-    tilingCtx.gatedEligible = useG &&
+    // Keep DAV_2201 gated reuse disabled when sparse checkpoint export is active
+    // so Stage3 runs on the standard Arch22 vector path without touching gated code.
+    tilingCtx.gatedEligible = useG && !storeCheckpoint &&
         ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201;
     tilingCtx.libApiWorkSpaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
 
@@ -290,6 +302,7 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     tiling.set_coreBoundCount(plainTiling.coreBoundCount);
     tiling.set_coreTaskBounds(plainTiling.coreTaskBounds);
     tiling.set_gatedEngine(plainTiling.gatedEngine);
+    tiling.set_storeCheckpoint(plainTiling.storeCheckpoint);
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
 
