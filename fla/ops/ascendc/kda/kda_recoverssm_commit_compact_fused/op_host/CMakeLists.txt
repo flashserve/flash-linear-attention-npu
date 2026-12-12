@@ -9,3 +9,12 @@ if(BUILD_OPEN_PROJECT)
 endif()
 add_modules_sources(OPTYPE kda_recoverssm_commit_compact_fused ACLNNTYPE aclnn_exclude)
 add_ops_compile_options(OP_NAME KdaRecoverssmCommitCompactFused OPTIONS --cce-auto-sync=off)
+
+# The A2/A3 runtime supplies the uncached GM address offset to Ascend C.
+foreach(RECOVERSSM_L2_HINT_SOC ascend910b3 ascend910_9391)
+    add_ops_compile_options(
+        OP_NAME KdaRecoverssmCommitCompactFused
+        COMPUTE_UNIT ${RECOVERSSM_L2_HINT_SOC}
+        OPTIONS -DL2_CACHE_HINT
+    )
+endforeach()

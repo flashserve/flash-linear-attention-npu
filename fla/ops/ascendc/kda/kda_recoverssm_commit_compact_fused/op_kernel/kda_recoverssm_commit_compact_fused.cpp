@@ -4,7 +4,7 @@
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 #include "arch35/kda_recoverssm_commit_compact_fused.h"
 #else
-#include "kda_recoverssm_commit_compact_fused.h"
+#include "arch22/kda_recoverssm_commit_compact_fused.h"
 #endif
 
 using namespace AscendC;

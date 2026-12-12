@@ -21,7 +21,8 @@ static const aclTensor *ExecutorView(const aclTensor *input, aclOpExecutor *exec
     if (view) {
         view->SetOriginalShape(view->GetViewShape());
     } else {
-        REPORT_INNER_ERR_MSG("EZ9999", "RecoverSSM could not create an executor tensor view.");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("KdaRecoverssmCommitCompactFused", "executor",
+            "Tensor view creation failed.");
     }
     return view;
 }
@@ -45,7 +46,8 @@ aclnnStatus KdaRecoverssmCommitCompactFused(
         }
         group = executor->AllocTensorList(views.data(), views.size());
         if (!group) {
-            REPORT_INNER_ERR_MSG("EZ9999", "RecoverSSM could not allocate the executor tensor list.");
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("KdaRecoverssmCommitCompactFused", "executor",
+                "Tensor list allocation failed.");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -63,7 +65,7 @@ aclnnStatus KdaRecoverssmCommitCompactFused(
     if (status != ACLNN_SUCCESS) {
         const std::string reason = "AiCore launcher failed to enqueue the fused kernel: expected " +
             std::to_string(ACLNN_SUCCESS) + ", got " + std::to_string(status);
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("KdaRecoverssmCommitCompactFused", "launcher", reason);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("KdaRecoverssmCommitCompactFused", "Kernel Launch", reason);
     }
     return status;
 }

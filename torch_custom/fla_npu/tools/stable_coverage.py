@@ -174,7 +174,8 @@ def wrapper_dispatches() -> dict[str, list[dict]]:
     functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
 
     def dispatch_name(node):
-        if not isinstance(node, ast.Call) or not node.args or not isinstance(node.args[0], ast.Constant):
+        if (not isinstance(node, ast.Call) or not node.args
+                or not isinstance(node.args[0], ast.Constant) or not isinstance(node.args[0].value, str)):
             return None
         if isinstance(node.func, ast.Name) and node.func.id == "_op":
             return node.args[0].value
@@ -206,6 +207,12 @@ def wrapper_dispatches() -> dict[str, list[dict]]:
                 helper = helpers.get(call.func.id, call.func.id)
                 if helper in functions and helper not in visited:
                     calls.extend(walk(helper, visited))
+            elif isinstance(call.func, ast.Attribute):
+                target = call.func.value
+                packet = aliases.get(target.id) if isinstance(target, ast.Name) else dispatch_name(target)
+                if packet is not None:
+                    overload = call.func.attr
+                    op = packet if overload == "default" else f"{packet}.{overload}"
             if op is None:
                 continue
             last = call.args[-1] if call.args else None
@@ -541,9 +548,14 @@ def evaluate() -> dict:
         if not dispatches.get(name):
             blockers.append(f"{name}: wrapper never reaches a Stable dispatcher call")
         for dispatch in dispatches.get(name, []):
-            if dispatch["op"] == name:
+            target = dispatch["op"]
+            if target.split(".", 1)[0] != name:
+                continue
+            if target != name and target not in schema_by_op:
+                blockers.append(f"{target}: dispatcher call has no schema")
+            else:
                 blockers.extend(
-                    _wrapper_problems(name, schema_by_op.get(name, []),
+                    _wrapper_problems(target, schema_by_op.get(target, []),
                                       dispatch))
 
         for argument, info in adapter_info.get(name, {}).get("enums", {}).items():

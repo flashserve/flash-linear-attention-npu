@@ -2,6 +2,8 @@
 
 一次调用消费已有提交计划，原位更新所有层的状态池和卷积池。每层从 Verify 缓存读取归一化 key、逐列衰减系数和校正量。
 
+ACLNN 要求输入 Tensor 的 storage format 为 ND。卷积缓存的 PCW 和 PWC 存储顺序由 ND Tensor 的 stride 表达。
+
 ## 接口签名
 
 ```python
@@ -88,7 +90,7 @@ X[t+1,v,j] = X[t,v,j] * decay[b,hk,t,j] + correction[b,hv,t,v] * normalized_key[
 
 ## 边界行为
 
-Host 从逻辑视图 conv[0].shape[2] 读取时间槽容量 W，从 correction[0].shape[2] 读取每条记录的 token 容量 S，并校验 normalized_key[0].shape[2]、decay[0].shape[2] 均等于 S。内部计算卷积历史长度 F=W-S+1，F≤0 时通过 errmsg 报错。合法的 F 写入 tiling，供最终窗口和边界窗口共用。
+Host 从 conv[0].shape[2] 取时间槽容量 W，从 correction[0].shape[2] 取记录 token 容量 S，并校验 normalized_key[0].shape[2]、decay[0].shape[2] 一致。要求 0≤S≤W。tiling 保存 W 和 S，kernel 计算卷积历史长度 F=W−S+1，供最终窗口和边界窗口共用。
 
 T=commit_lens[b]，0≤T≤S。T=0 或源/最终块号≤null_block_id 时跳过。有效块在 [0,P) 内。对齐模式中，边界块有效且 1≤L=boundary_recovery_lens[b]≤T 时保存 X[L]，最终保存 X[T]。恰好到达边界允许同一目标且 L=T，可合并写回；两个不同前缀写同一目标不属于合法计划。卷积最终窗口从源块 [T-1,T-1+F) 复制到目标 [0,F)，边界窗口将 T 换成 L。所有窗口取本次写回前的源值，跨请求写目标互斥并避开其他请求的源块。
 

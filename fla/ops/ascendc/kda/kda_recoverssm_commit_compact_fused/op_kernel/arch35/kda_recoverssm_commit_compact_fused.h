@@ -318,8 +318,23 @@ private:
 
     template <bool Load>
     __aicore__ inline void TransferState(GlobalTensor<State> gm, LocalTensor<State> ub, uint32_t rows,
-                                         const StateLayout &layout)
+                                         const StateLayout &layout, bool fastStateIo)
     {
+        if constexpr (std::is_same_v<State, float>) {
+            if (fastStateIo && reinterpret_cast<uint64_t>(gm.GetPhyAddr()) % CopyBlockBytes == 0) {
+                constexpr uint16_t rowBlocks = KeyDim * sizeof(State) / CopyBlockBytes;
+                constexpr uint16_t paddingBlocks = StateRowBlocks - rowBlocks;
+                const DataCopyParams params{
+                    static_cast<uint16_t>(rows), rowBlocks, Load ? 0 : paddingBlocks, Load ? paddingBlocks : 0};
+                gm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+                if constexpr (Load) {
+                    DataCopy(ub, gm, params);
+                } else {
+                    DataCopy(gm, ub, params);
+                }
+                return;
+            }
+        }
         if (TransferStateRows<Load>(gm, ub, rows, layout.row, layout.column)) {
             return;
         }
@@ -342,19 +357,18 @@ private:
         }
     }
 
-    __aicore__ inline void ReadState(uint64_t address, LocalTensor<float> destination, const StateLayout &layout)
+    __aicore__ inline void ReadState(uint64_t address, LocalTensor<float> destination, const StateLayout &layout,
+                                     bool fastStateIo)
     {
         GlobalTensor<State> source;
         source.SetGlobalBuffer(reinterpret_cast<__gm__ State *>(address));
-        if (streamStates_) {
-            source.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
-        }
-        TransferState<true>(source, destination.ReinterpretCast<State>(), data_.rowsPerAiv, layout);
+        TransferState<true>(source, destination.ReinterpretCast<State>(), data_.rowsPerAiv, layout, fastStateIo);
     }
 
     struct Request {
         uint64_t record;
         int32_t source, tokens, destination, boundary, boundaryStep;
+        bool fastStateIo;
     };
 
     __aicore__ inline bool ReadRequest(uint64_t request, Request &item)
@@ -371,6 +385,7 @@ private:
         }
         item.boundary = NoBoundary;
         item.boundaryStep = 0;
+        item.fastStateIo = false;
         if (!data_.alignMode) {
             return true;
         }
@@ -392,6 +407,10 @@ private:
         }
         item.boundary = target;
         item.boundaryStep = cut;
+        if constexpr (std::is_same_v<State, float>) {
+            item.fastStateIo = data_.cacheTokens <= A5TokenTile &&
+                               data_.stride.state[ColumnAxis] == 1 && data_.stride.state[RowAxis] == KeyDim;
+        }
         return true;
     }
 
@@ -424,21 +443,19 @@ private:
                 LoadBatch(0, 0, static_cast<uint32_t>(nextRequest_.tokens), slot, 0);
             }
             ReadState(nextLayout_.base + static_cast<uint64_t>(nextRequest_.source) * nextLayout_.block * sizeof(State),
-                      stateSlot ? state0_.Get<float>() : state1_.Get<float>(), nextLayout_);
+                      stateSlot ? state0_.Get<float>() : state1_.Get<float>(), nextLayout_, nextRequest_.fastStateIo);
         }
     }
 
     template <bool WaitForWrite = true>
-    __aicore__ inline void WriteState(int32_t block, uint64_t head, uint32_t rowStart, LocalTensor<State> source)
+    __aicore__ inline void WriteState(int32_t block, uint64_t head, uint32_t rowStart, LocalTensor<State> source,
+                                      bool fastStateIo)
     {
         const uint64_t address = StateAddress(block, head, rowStart);
         GlobalTensor<State> destination;
         destination.SetGlobalBuffer(reinterpret_cast<__gm__ State *>(address));
-        if (streamStates_) {
-            destination.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
-        }
         Sync<HardEvent::V_MTE3>();
-        TransferState<false>(destination, source, data_.rowsPerAiv, stateLayout_);
+        TransferState<false>(destination, source, data_.rowsPerAiv, stateLayout_, fastStateIo);
         if constexpr (WaitForWrite) {
             Sync<HardEvent::MTE3_S>();
         }
@@ -488,7 +505,7 @@ private:
     {
         auto live = stateSlot == 0 ? state0_.Get<float>() : state1_.Get<float>();
         if (readState) {
-            ReadState(StateAddress(item.source, head, rowStart), live, stateLayout_);
+            ReadState(StateAddress(item.source, head, rowStart), live, stateLayout_, item.fastStateIo);
         }
         const uint32_t tokens = static_cast<uint32_t>(item.tokens);
         const uint32_t count = tokens < data_.tokensPerSlot ? tokens : data_.tokensPerSlot;
@@ -567,14 +584,14 @@ private:
                 StageConvWindow<false>(layer, item.destination, 0, false);
             }
             if (item.boundary >= 0) {
-                WriteState<false>(item.boundary, head, rowStart, snapshot);
+                WriteState<false>(item.boundary, head, rowStart, snapshot, item.fastStateIo);
             }
             if constexpr (std::is_same_v<State, bfloat16_t>) {
                 const uint32_t elements = data_.rowsPerAiv * KeyDim;
                 auto final = snapshot[elements];
-                WriteState<false>(item.destination, head, rowStart, final);
+                WriteState<false>(item.destination, head, rowStart, final, item.fastStateIo);
             } else {
-                WriteState<false>(item.destination, head, rowStart, live);
+                WriteState<false>(item.destination, head, rowStart, live, item.fastStateIo);
             }
         }
         Sync<HardEvent::MTE3_S>();

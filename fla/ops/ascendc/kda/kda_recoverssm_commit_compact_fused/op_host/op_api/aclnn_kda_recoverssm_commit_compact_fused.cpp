@@ -58,18 +58,12 @@ aclnnStatus CheckTensor(const char *name, const aclTensor *tensor, std::initiali
     return matches ? ACLNN_SUCCESS : Invalid(name, "Expected " + ShapeText(dims) + ", got " + ShapeText(tensor));
 }
 
-bool IsStrideFormat(Format format)
-{
-    return format == Format::FORMAT_NCHW || format == Format::FORMAT_ND || format == Format::FORMAT_NCDHW ||
-           format == Format::FORMAT_NCL;
-}
-
 // The descriptor storage shape counts elements in the backing allocation. Validate
 // the entire strided view before forming its logical device address.
 aclnnStatus CheckStorage(const char *name, const aclTensor *tensor, int32_t device, uint64_t bytes)
 {
-    if (!IsStrideFormat(tensor->GetStorageFormat()) || !IsStrideFormat(tensor->GetViewFormat())) {
-        return Invalid(name, "Expected a base strided storage format.");
+    if (tensor->GetStorageFormat() != Format::FORMAT_ND) {
+        return Invalid(name, "Expected ND storage format.");
     }
     const auto &shape = tensor->GetViewShape();
     const auto &strides = tensor->GetViewStrides();
@@ -111,8 +105,8 @@ aclnnStatus CheckStorage(const char *name, const aclTensor *tensor, int32_t devi
         return Invalid(name, "Storage has no valid runtime pointer attributes.");
     }
     if (pointerStatus != ACL_SUCCESS) {
-        REPORT_INNER_ERR_MSG("EZ9999", "%s: aclrtPointerGetAttributes for %s failed with code %d.",
-                             OP_NAME, name, pointerStatus);
+        const std::string reason = "aclrtPointerGetAttributes failed with code " + std::to_string(pointerStatus);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, name, reason.c_str());
         return ACLNN_ERR_RUNTIME_ERROR;
     }
     if (attributes.location.type != ACL_MEM_LOCATION_TYPE_DEVICE || attributes.location.id != static_cast<uint32_t>(device)) {
@@ -185,7 +179,8 @@ extern "C" aclnnStatus aclnnKdaRecoverssmCommitCompactFusedGetWorkspaceSize(
     int32_t device = -1;
     const auto deviceStatus = aclrtGetDevice(&device);
     if (deviceStatus != ACL_SUCCESS) {
-        REPORT_INNER_ERR_MSG("EZ9999", "%s: aclrtGetDevice failed with code %d.", OP_NAME, deviceStatus);
+        const std::string reason = "aclrtGetDevice failed with code " + std::to_string(deviceStatus);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "aclrtGetDevice", reason.c_str());
         return ACLNN_ERR_RUNTIME_ERROR;
     }
     for (size_t layer = 0; layer < layers; ++layer) {

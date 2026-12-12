@@ -82,6 +82,29 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "attributes", "Expected align_mode and null_block_id.");
         return ge::GRAPH_FAILED;
     }
+    uint64_t layers = 0;
+    for (size_t group = 0; group < StateIndicesInput; ++group) {
+        const auto *info = context->GetIrInputInstanceInfo(group);
+        if (!info) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                context->GetNodeName(), Names[group], "Expected a dynamic input group, got no group.");
+            return ge::GRAPH_FAILED;
+        }
+        const auto count = info->GetInstanceNum();
+        if (group == StateRefInput) {
+            layers = count;
+            if (layers == 0 || layers > UINT32_MAX) {
+                const std::string reason = "Expected 1..UINT32_MAX dynamic pages, got " + std::to_string(layers);
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[group], reason.c_str());
+                return ge::GRAPH_FAILED;
+            }
+        } else if (count != layers) {
+            const std::string reason = "Expected " + std::to_string(layers) + " layers, got " +
+                std::to_string(count);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[group], reason.c_str());
+            return ge::GRAPH_FAILED;
+        }
+    }
     for (size_t i = 0; i < InputCount; ++i) {
         if (!context->GetDynamicInputShape(i, 0) || !context->GetDynamicInputDesc(i, 0)) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[i], "Missing input descriptor.");
@@ -100,20 +123,7 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     const auto &conv = context->GetDynamicInputShape(ConvRefInput, 0)->GetOriginShape();
     const auto &key = context->GetDynamicInputShape(KeyInput, 0)->GetOriginShape();
     const auto &batch = context->GetDynamicInputShape(StateIndicesInput, 0)->GetOriginShape();
-    const auto layers = context->GetIrInputInstanceInfo(StateRefInput)->GetInstanceNum();
-    if (!layers || layers > UINT32_MAX) {
-        const std::string reason = "Expected 1..UINT32_MAX dynamic pages, got " + std::to_string(layers);
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "state", reason.c_str());
-        return ge::GRAPH_FAILED;
-    }
     for (size_t group = 0; group < StateIndicesInput; ++group) {
-        const auto count = context->GetIrInputInstanceInfo(group)->GetInstanceNum();
-        if (count != layers) {
-            const std::string reason = "Expected " + std::to_string(layers) + " layers, got " +
-                std::to_string(count);
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[group], reason.c_str());
-            return ge::GRAPH_FAILED;
-        }
         const auto firstType = context->GetDynamicInputDesc(group, 0)->GetDataType();
         for (size_t layer = 1; layer < layers; ++layer) {
             const auto *desc = context->GetDynamicInputDesc(group, layer);

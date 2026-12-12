@@ -4,9 +4,9 @@
 
 #include "kernel_operator.h"
 #include "kernel_operator_list_tensor_intf.h"
-#include "kda_recoverssm_strided_io.h"
-#include "kda_recoverssm_bf16.h"
-#include "kda_recoverssm_commit_compact_fused_tiling.h"
+#include "../kda_recoverssm_strided_io.h"
+#include "../kda_recoverssm_bf16.h"
+#include "../kda_recoverssm_commit_compact_fused_tiling.h"
 
 namespace KdaRecoverssm
 {
@@ -15,6 +15,11 @@ using namespace AscendC;
 template <uint32_t Mode> class CommitKernel
 {
     static constexpr uint32_t RowsPerHeadTile = A2A3Rows;
+    static constexpr uint32_t CoefficientsPerBatch = 2;
+    static constexpr uint32_t CoefficientPairBytes = CoefficientsPerBatch * A2CoefficientSlotBytes;
+    static constexpr uint32_t Fp32ShortTokens = A2A3TokenTile / 2;
+    static_assert(A2CoefficientOffset + CoefficientsPerBatch * Fp32ShortTokens * KeyDim *
+                  (sizeof(float) + sizeof(bfloat16_t)) <= CoefficientPairBytes);
     using State = std::conditional_t<(Mode & StateBf16Mask) != 0, bfloat16_t, float>;
     using Correction = float;
     using Key = bfloat16_t;
@@ -32,6 +37,17 @@ public:
         strideWorkspace_ = workspace + static_cast<uint64_t>(GetBlockIdx()) * StrideWorkspaceBytes;
 
         statePages_.Init(state);
+        if constexpr (std::is_same_v<State, float>) {
+            if (data_.alignMode && UseFp32ShortWindow() &&
+                data_.stride.state[ColumnAxis] == 1 && data_.stride.state[RowAxis] == KeyDim) {
+                auto *base = statePages_.GetDataPtr<State>(0);
+                GlobalTensor<State> uncached;
+                uncached.SetGlobalBuffer(base);
+                uncached.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+                stateReadOffset_ = reinterpret_cast<uint64_t>(uncached.GetPhyAddr()) -
+                                   reinterpret_cast<uint64_t>(base);
+            }
+        }
         correctionPages_.Init(correction);
         convPages_.Init(conv);
         keyPages_.Init(key);
@@ -47,11 +63,9 @@ public:
         constexpr uint32_t correctionBytes = A2A3TokenTile * A2A3Rows * sizeof(float);
         const bool needsPackedInput = std::is_same_v<State, bfloat16_t> && !UsesPackedStateSlots();
         const uint32_t stateBytes = needsPackedInput ? A2LiveSlotWithPackedInputBytes : A2LiveSlotBytes;
-        pipe_.InitBuffer(k0_, A2CoefficientSlotBytes);
-        pipe_.InitBuffer(g0_, A2CoefficientSlotBytes);
+        pipe_.InitBuffer(kg0_, CoefficientPairBytes);
         pipe_.InitBuffer(c0_, correctionBytes);
-        pipe_.InitBuffer(k1_, A2CoefficientSlotBytes);
-        pipe_.InitBuffer(g1_, A2CoefficientSlotBytes);
+        pipe_.InitBuffer(kg1_, CoefficientPairBytes);
         pipe_.InitBuffer(c1_, correctionBytes);
         pipe_.InitBuffer(state0_, stateBytes);
         pipe_.InitBuffer(state1_, stateBytes);
@@ -252,6 +266,20 @@ private:
     __aicore__ inline void TransferState(GlobalTensor<State> gm, LocalTensor<State> ub, uint32_t rows,
                                          const StateLayout &layout)
     {
+        if constexpr (std::is_same_v<State, float>) {
+            if (requestReadOffset_ != 0 && reinterpret_cast<uint64_t>(gm.GetPhyAddr()) % CopyBlockBytes == 0) {
+                constexpr uint16_t rowBlocks = KeyDim * sizeof(State) / CopyBlockBytes;
+                constexpr uint16_t paddingBlocks = StateRowBlocks - rowBlocks;
+                const DataCopyParams params{
+                    static_cast<uint16_t>(rows), rowBlocks, Load ? 0 : paddingBlocks, Load ? paddingBlocks : 0};
+                if constexpr (Load) {
+                    DataCopy(ub, gm, params);
+                } else {
+                    DataCopy(gm, ub, params);
+                }
+                return;
+            }
+        }
         if (TransferStateRows<Load>(gm, ub, rows, layout.row, layout.column)) {
             return;
         }
@@ -264,6 +292,11 @@ private:
     __aicore__ inline void ReadState(uint64_t address, LocalTensor<float> destination, const StateLayout &layout)
     {
         GlobalTensor<State> source;
+        if constexpr (std::is_same_v<State, float>) {
+            if (address % CopyBlockBytes == 0) {
+                address += requestReadOffset_;
+            }
+        }
         source.SetGlobalBuffer(reinterpret_cast<__gm__ State *>(address));
 
         if constexpr (std::is_same_v<State, bfloat16_t>) {
@@ -310,12 +343,16 @@ private:
     {
         layer_ = layer;
         stateLayout_ = layout;
+        if constexpr (std::is_same_v<State, float>) {
+            // ReadRequest sets boundary only when this request writes a separate snapshot.
+            requestReadOffset_ = item.boundary >= 0 ? stateReadOffset_ : 0;
+        }
         BindRecords(layer, item.record);
     }
 
     __aicore__ inline bool CanPrefetch(const Request &current, const PrefetchPlan &next) const
     {
-        // Use full block bounds, so even differently strided views of the same storage are safe.
+        // Only head 0 is prefetched. Compare its span against every head in each write target.
         const uint64_t readBegin = next.layout.base + next.item.source * next.layout.block * sizeof(State);
         const uint64_t readBytes =
             ((ValueDim - 1) * next.layout.row + (KeyDim - 1) * next.layout.column + 1) * sizeof(State);
@@ -410,6 +447,14 @@ private:
         }
     }
 
+    __aicore__ inline bool UseFp32ShortWindow() const
+    {
+        if constexpr (std::is_same_v<State, float>) {
+            return data_.cacheTokens <= Fp32ShortTokens;
+        }
+        return false;
+    }
+
     // Use spare capacity after the FP32 destination to expand a short coefficient batch in one Cast.
     __aicore__ inline bool HasSeparateCoefficientInput(uint32_t tokens) const
     {
@@ -417,9 +462,16 @@ private:
         return tokens * (packedPerFloat + 1) <= data_.tokensPerSlot * packedPerFloat;
     }
 
-    __aicore__ inline LocalTensor<float> Coefficient(TBuf<TPosition::VECCALC> &slot)
+    __aicore__ inline LocalTensor<float> Coefficient(uint32_t slot)
     {
-        return slot.Get<float>()[A2CoefficientOffset / sizeof(float)];
+        return (slot == 0 ? kg0_ : kg1_).Get<float>()[A2CoefficientOffset / sizeof(float)];
+    }
+
+    __aicore__ inline LocalTensor<float> DecayCoefficient(LocalTensor<float> key, uint32_t count)
+    {
+        const uint32_t gateOffset = UseFp32ShortWindow() ? count * KeyDim :
+                                    A2CoefficientSlotBytes / sizeof(float);
+        return key[gateOffset];
     }
 
     __aicore__ inline LocalTensor<bfloat16_t> CoefficientInput(LocalTensor<float> slot, uint32_t tokens)
@@ -443,11 +495,15 @@ private:
     __aicore__ inline void LoadBatch(uint64_t head, uint32_t tokenStart, uint32_t count, uint32_t slot,
                                      uint32_t rowStart)
     {
-        auto key = Coefficient(slot == 0 ? k0_ : k1_);
-        auto gate = Coefficient(slot == 0 ? g0_ : g1_);
+        auto key = Coefficient(slot);
+        auto gate = DecayCoefficient(key, count);
         auto correction = slot == 0 ? c0_.Get<float>() : c1_.Get<float>();
-        const auto keyInput = CoefficientInput(key, count);
-        const auto decayInput = CoefficientInput(gate, count);
+        // Pack the two BF16 inputs after their non-overlapping FP32 output views.
+        const bool combined = UseFp32ShortWindow();
+        const uint32_t elements = count * KeyDim;
+        const auto keyInput = combined ? key[CoefficientsPerBatch * elements].template ReinterpretCast<bfloat16_t>() :
+                                        CoefficientInput(key, count);
+        const auto decayInput = combined ? keyInput[elements] : CoefficientInput(gate, count);
         const auto correctionInput = InputView<Correction>(correction, count * data_.rowsPerAiv);
         const uint64_t keyHead = KeyHead(head);
         const uint64_t firstCorrection =
@@ -492,13 +548,17 @@ private:
 
     __aicore__ inline void DecodeBatch(uint32_t slot, uint32_t count)
     {
-        auto key = Coefficient(slot == 0 ? k0_ : k1_);
-        auto gate = Coefficient(slot == 0 ? g0_ : g1_);
+        auto key = Coefficient(slot);
         auto correction = slot == 0 ? c0_.Get<float>() : c1_.Get<float>();
-        DecodeCoefficient(key, count);
-        DecodeCoefficient(gate, count);
+        if (UseFp32ShortWindow()) {
+            const uint32_t elements = CoefficientsPerBatch * count * KeyDim;
+            Cast(key, key[elements].template ReinterpretCast<bfloat16_t>(), RoundMode::CAST_NONE, elements);
+        } else {
+            DecodeCoefficient(key, count);
+            DecodeCoefficient(DecayCoefficient(key, count), count);
+        }
         DecodeFloat<Correction>(correction, count * data_.rowsPerAiv);
-        // All three disjoint expansions complete before replay reads their outputs.
+        // Coefficient conversion completes before replay reads the FP32 views.
         PipeBarrier<PIPE_V>();
     }
 
@@ -590,8 +650,8 @@ private:
             SetRequestLayout(currentLayer, item, currentLayout);
         }
         DecodeBatch(Slot, tokens);
-        auto key = Coefficient(Slot == 0 ? k0_ : k1_);
-        auto gate = Coefficient(Slot == 0 ? g0_ : g1_);
+        auto key = Coefficient(Slot);
+        auto gate = DecayCoefficient(key, tokens);
         auto correction = Slot == 0 ? c0_.Get<float>() : c1_.Get<float>();
         if constexpr (std::is_same_v<State, float>) {
             if (item.boundary >= 0) {
@@ -675,8 +735,8 @@ private:
                     LoadHead(item, head + 1, rowStart, liveSlot ^ 1U, nextSlot);
                 }
                 DecodeBatch(inputSlot, count);
-                auto key = Coefficient(inputSlot == 0 ? k0_ : k1_);
-                auto gate = Coefficient(inputSlot == 0 ? g0_ : g1_);
+                auto key = Coefficient(inputSlot);
+                auto gate = DecayCoefficient(key, count);
                 auto correction = inputSlot == 0 ? c0_.Get<float>() : c1_.Get<float>();
                 if constexpr (std::is_same_v<State, float>) {
                     ReplayLongFp32Batch(result, key, gate, correction, start, count, item);
@@ -973,7 +1033,7 @@ private:
     TPipe pipe_;
     TEventID inputReady_[2];
     TEventID slotFree_[2];
-    TBuf<TPosition::VECCALC> state0_, state1_, boundary_, k0_, g0_, c0_, k1_, g1_, c1_;
+    TBuf<TPosition::VECCALC> state0_, state1_, boundary_, kg0_, c0_, kg1_, c1_;
     TBuf<TPosition::VECCALC> scratch_, conv_, strideTile_;
     GM_ADDR strideWorkspace_;
     ListTensorDesc statePages_;
@@ -993,5 +1053,7 @@ private:
     __gm__ const int32_t *finalIndices_;
     __gm__ const int32_t *boundaryIndices_;
     __gm__ const int32_t *boundaryLens_;
+    uint64_t stateReadOffset_{};
+    uint64_t requestReadOffset_{};
 };
 } // namespace KdaRecoverssm
