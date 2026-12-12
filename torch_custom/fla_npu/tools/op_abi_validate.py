@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -291,6 +292,16 @@ def filter_adapters(
     return matches
 
 
+def optional_shmem_header(symbol: str, soc: str, shmem_root: str) -> bool:
+    platforms = set(re.split(r"[,;]", soc.lower())) - {""}
+    supported = {
+        "aclnnFlashKdaCpFwd": {"ascend910b", "ascend910_93", "ascend950"},
+    }.get(symbol)
+    return supported is not None and (
+        not shmem_root or bool(platforms and not platforms.intersection(supported))
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--opp-include", required=True, nargs="+",
@@ -304,6 +315,7 @@ def main() -> int:
         help="comma-separated scoped build operator names; checks their public "
         "Stable-ABI adapters (internal targets use their public owners)",
     )
+    parser.add_argument("--soc", default="", help="target SoC names for optional SHMEM headers")
     parser.add_argument("--json", default="")
     args = parser.parse_args()
 
@@ -324,6 +336,15 @@ def main() -> int:
         source, kinds = adapters[symbol]
         source_name = source.name
         if symbol not in headers:
+            if not args.ops.strip() and optional_shmem_header(
+                symbol, args.soc, os.environ.get("SHMEM_ROOT", "")
+            ):
+                report[f"adapter:{symbol}"] = {
+                    "source": source_name, "status": "optional",
+                    "reason": "SHMEM operator is disabled for this build",
+                    "call_site": kinds,
+                }
+                continue
             report[f"adapter:{symbol}"] = {
                 "source": source_name,
                 "status": ("known-gap" if symbol in KNOWN_HEADER_GAPS

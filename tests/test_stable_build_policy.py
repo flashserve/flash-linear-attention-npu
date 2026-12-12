@@ -20,6 +20,20 @@ import stable_build_policy as policy
 
 
 class StableBuildPolicyTest(unittest.TestCase):
+    def test_named_kcp_wheel_stages_forward_host_on_all_supported_tiers(self):
+        with tempfile.TemporaryDirectory() as staging:
+            root = Path(staging)
+            env = {"FLA_NPU_OPS": "flash_kda_cp_fwd", "SHMEM_ROOT": staging}
+            source = ROOT / "torch_custom/fla_npu/csrc/kcp_shmem"
+            for tier in ("a2", "a3", "a5"):
+                with self.subTest(tier=tier), mock.patch.dict(os.environ, env, clear=True), \
+                        mock.patch.object(policy, "get_tier", return_value=tier), \
+                        mock.patch.object(policy, "_stage_kcp_library") as stage:
+                    policy.stage_kcp_libraries(ROOT, root)
+                    stage.assert_called_once_with(
+                        source, root, "kcp_shmem_forward_host", f"-DSHMEM_ROOT={root.resolve()}"
+                    )
+
     def test_removed_build_modes_fail_in_all_entry_points(self):
         for env in ({"FLA_NPU_BUILD_STABLE_ABI": value} for value in ("0", "false", "no", "off", "typo")):
             self._assert_rejected(env)
@@ -154,7 +168,7 @@ class StableBuildPolicyTest(unittest.TestCase):
             (root / "scripts").mkdir()
             (root / "fla").mkdir()
             shutil.copy2(ROOT / "fla/__init__.py", root / "fla/__init__.py")
-            for name in ("stable_build_policy.py", "fla_npu_artifacts.py", "npu_compat.py"):
+            for name in ("stable_build_policy.py", "check_build_ops.py", "fla_npu_artifacts.py", "npu_compat.py"):
                 shutil.copy2(ROOT / "scripts" / name, root / "scripts" / name)
             # This test isolates setuptools staging from both compilation and
             # source contract analysis; test_wheel_overlay covers real manifests.
@@ -182,7 +196,7 @@ class StableBuildPolicyTest(unittest.TestCase):
                 encoding="utf-8",
             )
             env = dict(os.environ, FLA_NPU_DISABLE_LOCAL_VERSION="TRUE", FLA_NPU_ARCH="x86_64",
-                       FLA_NPU_SOC="ascend950")
+                       FLA_NPU_SOC="ascend950", FLA_NPU_OPS="chunk_kda_fwd")
             result = subprocess.run([sys.executable, "setup.py", "bdist_wheel"], cwd=standalone,
                                     env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

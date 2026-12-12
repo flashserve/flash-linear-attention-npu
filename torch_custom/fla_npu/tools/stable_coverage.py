@@ -563,6 +563,16 @@ def evaluate() -> dict:
                     f"indexes {list(range(len(info['names'])))}")
 
     for name in sorted(set(adapter_info) - set(published)):
+        if name == "_kcp_fwd":
+            # This dispatcher takes a private Host session handle. The public
+            # Python forward takes a CP context and supplies that handle.
+            internal = adapter_info[name]
+            session = SETUP_DIR / "fla_npu" / "cp" / "session.py"
+            if (internal.get("run") != "stable_flash_kda_cp_fwd.cpp"
+                    or not all(internal.get(field) for field in ("schema", "def", "impl"))
+                    or not session.is_file() or '_op("_kcp_fwd")' not in session.read_text(encoding="utf-8")):
+                blockers.append("_kcp_fwd: missing private CP dispatch or Stable ABI registration")
+            continue
         blockers.append(f"{name}: adapter exists but is not published")
 
     unit = (SRC_DIR / "stable_ops.cpp").read_text(encoding="utf-8")
