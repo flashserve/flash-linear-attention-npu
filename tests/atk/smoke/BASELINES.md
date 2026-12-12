@@ -9,7 +9,7 @@ CPU 回归验证精度和返回路径。[新增 NPU 用例](VALIDATION-20261212.
 
 | 冒烟算子 | 上游 FLA_ATK 路径 |
 |---|---|
-| `chunk_fwd_h` | `chunk_gated_delta_rule_bwd/scripts/fwd_h_cpu.py`，数学实现位于 [fwd_h_cpu.py](cases/chunk_fwd_h/fwd_h_cpu.py)，由前向和 GDN 反向标杆共用 |
+| `chunk_fwd_h` | `chunk_gated_delta_rule_bwd/scripts/fwd_h_cpu.py`，数学实现位于 [executor_chunk_fwd_h.py](cases/chunk_fwd_h/executor_chunk_fwd_h.py)，由前向和 GDN 反向标杆共用 |
 | `chunk_kda_fwd` | `chunk_kda_fwd/executor_chunk_kda_fwd_v2.py`（仍依赖历史 `executor_chunk_kda_fwd.py`） |
 | `chunk_kda_fwd_fused` | [PR53](https://gitcode.com/chen-linxin4/work_tool/pull/53) 的 `chunk32_gate200.json`、`executor_chunk_kda_fwd_chunk32.py`，固定 head `e0f832a412cf472aa3934d1a1e332590777112bc` |
 | `chunk_gated_delta_rule_fwd` | `chunk_gated_delta_rule_fwd/smoke.json` 与同目录 executor、`gdn_reference.py` |
