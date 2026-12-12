@@ -83,6 +83,9 @@ def build_inputs(values: dict[str, Any]):
         values["beta"],
         public_dtype,
     )
+    layout = _text(values.get("layout", "BNSD"))
+    if layout in ("BSND", "TND"):
+        q, k, v = (x.transpose(1, 2).contiguous() for x in (q, k, v))
     is_varlen = _bool(values["is_varlen"])
     scenario = _text(values["scenario"]).lower()
     case = GdnCase(
@@ -95,11 +98,14 @@ def build_inputs(values: dict[str, Any]):
         chunk_size=_int(values["chunk_size"]),
         scale=_float(values["scale"]),
         scenario=scenario,
+        layout=layout,
         cu_seqlens=_cu_seqlens(
             _text(values["cu_seqlens_spec"]), q.shape[2], is_varlen
         ),
     )
     case.validate()
+    if case.chunk_size == 32 and (public_dtype != torch.bfloat16 or case.value_dim != 128):
+        raise ValueError("chunk32 requires BF16 and V=128")
     if scenario == "dense" and is_varlen:
         raise ValueError("dense 场景不能设置 is_varlen=true")
     if scenario == "varlen" and not is_varlen:
@@ -164,6 +170,8 @@ def run_npu(role: str, inputs, case: GdnCase):
         raise RuntimeError("当前 fla_npu 包未提供 chunk_gated_delta_rule_fwd")
     cu_values = None if case.cu_seqlens is None else list(case.cu_seqlens)
     chunk_indices = canonical_chunk_indices(case.cu_seqlens, case.chunk_size)
+    if case.layout in ("BSND", "TND"):
+        q, k, v = (x.transpose(1, 2).contiguous() for x in (q, k, v))
     o, final_state, g_cumsum, a, _, _, _, _, _, _ = ascendc.chunk_gated_delta_rule_fwd(
         q,
         k,
@@ -173,6 +181,10 @@ def run_npu(role: str, inputs, case: GdnCase):
         initial_state=initial_state,
         output_final_state=case.output_final_state,
         chunk_size=case.chunk_size,
+        layout=case.layout,
+        use_qk_l2norm_in_kernel=case.chunk_size == 32,
+        use_beta_sigmoid_in_kernel=case.chunk_size == 32,
+        use_exp2=False,
         cu_seqlens=cu_values,
         chunk_indices=chunk_indices,
         scale=case.scale,

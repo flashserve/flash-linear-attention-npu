@@ -22,6 +22,7 @@ class GdnCase:
     scale: float
     scenario: str
     cu_seqlens: Optional[tuple[int, ...]] = None
+    layout: str = "BNSD"
 
     @property
     def output_final_state(self) -> bool:
@@ -40,8 +41,10 @@ class GdnCase:
             raise ValueError(f"GDN Phase6 要求 K=128，实际为 {self.key_dim}")
         if self.value_dim not in (128, 256):
             raise ValueError(f"GDN Phase6 要求 V=128/256，实际为 {self.value_dim}")
-        if self.chunk_size not in (64, 128):
-            raise ValueError(f"chunk_size 必须为 64/128，实际为 {self.chunk_size}")
+        if self.layout not in {"BNSD", "BSND", "NTD", "TND"}:
+            raise ValueError("Invalid GDN layout")
+        if self.chunk_size not in (32, 64, 128):
+            raise ValueError(f"chunk_size 必须为 32/64/128，实际为 {self.chunk_size}")
         if self.k_heads <= 0 or self.v_heads <= 0 or self.v_heads % self.k_heads != 0:
             raise ValueError(
                 f"GVA 约束要求 Hk 能整除 Hv：Hk={self.k_heads}, Hv={self.v_heads}"
@@ -266,6 +269,18 @@ def run_golden_reference(
 
     validate_inputs(q, k, v, g, beta, case)
     initial_state = deterministic_initial_state(case)
+    if case.chunk_size == 32:
+        # The fused kernel consumes raw Q/K and beta. Only the CPU paths
+        # implement its built-in L2 and sigmoid here.
+        compute = torch.float64 if high_precision else torch.float32
+
+        def normalize(x):
+            x = x.to(compute)
+            y = x * torch.rsqrt(x.square().sum(dim=-1, keepdim=True) + 1e-6)
+            return y if high_precision else y.to(public_dtype)
+
+        q, k = normalize(q), normalize(k)
+        beta = torch.sigmoid(beta.to(compute))
     output, final_state = _compute_recurrent_outputs(
         q, k, v, g, beta, initial_state, case, torch.float64 if high_precision else torch.float32
     )
