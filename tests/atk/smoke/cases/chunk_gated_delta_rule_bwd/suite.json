@@ -1,0 +1,13 @@
+{
+  "source_root": "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd",
+  "platforms": {
+    "A5": true
+  },
+  "cache_reference_dirs": [
+    "chunk_fwd_h",
+    "chunk_gated_delta_rule_bwd_dhu"
+  ],
+  "stable_adapters": [
+    "chunk_gated_delta_rule_bwd"
+  ]
+}

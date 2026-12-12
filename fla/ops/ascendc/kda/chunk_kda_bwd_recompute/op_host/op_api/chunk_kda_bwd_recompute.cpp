@@ -1,6 +1,7 @@
 #include "chunk_kda_bwd_recompute.h"
 #include "op_common/log/log.h"
 #include <cstring>
+#include <string>
 #include "opdev/make_op_executor.h"
 #include "opdev/op_dfx.h"
 #include "opdev/op_log.h"
@@ -58,7 +59,8 @@ const std::array<const aclTensor *, 5> ChunkKdaBwdRecompute(
         OP_OUTPUT(wOut, uOut, qgOut, kgOut, gkOut),
         OP_ATTR(chunkSize, useGateInKernel, useExp2, static_cast<float>(lowerBound), inputLayout, modelLayout, qkHeadMajor));
     if (ret != ACLNN_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT("ChunkKdaBwdRecompute", "ADD_TO_LAUNCHER_LIST_AICORE failed, status=%u; preserve the original parameter report.", static_cast<unsigned>(ret));
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("ChunkKdaBwdRecompute", "ADD_TO_LAUNCHER_LIST_AICORE",
+            "Actual status=" + std::to_string(ret) + "; expected ACLNN_SUCCESS=0; tiling or kernel launch preparation failed; inspect the preceding parameter diagnostic");
         return {nullptr, nullptr, nullptr, nullptr, nullptr};
     }
     return {wOut, uOut, qgOut, kgOut, gkOut};

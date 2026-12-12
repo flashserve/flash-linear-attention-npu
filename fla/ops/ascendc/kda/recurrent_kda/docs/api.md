@@ -32,6 +32,14 @@ Shape 符号统一引用 [KDA 模型符号表](../../README.md#model-shape-symbo
 | `dt_bias` | 可选 | `[H_v*K]` 或 `[H_v,K]` | FP32 | ND | raw gate 偏置 |
 | `num_accepted_tokens` | 可选 | `[seq_num]` | INT32/INT64 | ND | 必须与 `ssm_state_indices` 一起传 |
 
+**空 tensor 不支持**：`q/k/v/g/beta` 与输出 `out` 的各个轴（BSND：`B/T/H_k/H_v/K/V`；
+TND：`T/H_k/H_v/K/V`）均须 ≥ 1，`initial_state` 的 `state_capacity` 维亦须 ≥ 1；任一轴为 0 的
+张量在 aclnn `GetWorkspaceSize` 阶段返回 `161002`（`ACLNN_ERR_PARAM_INVALID`）。
+
+注意区分**空序列**与**空 tensor**：变长场景下 `cu_seqlens` 中相邻 offset 相等表示该段长度为 0，
+空序列是支持的（不产生 token 输出，也不读取 `ssm_state_indices`/`num_accepted_tokens` 或 state，
+见 [design.md](design.md)）；「空 tensor」指张量某个维度为 0，二者语义不同。
+
 ### 2.2 输出
 
 | 名称 | Shape | Dtype | 说明 |
@@ -216,7 +224,8 @@ A6 的 V=256 在 arch92 engine 内按 128 切片串行处理。
   回退连续化；token/head 置换或正 stride 重叠 descriptor 返回参数错误。
 - 未传 `ssm_state_indices` 时 `state_capacity=seq_num`；传入后容量可大于序列数，所有有效 slot 必须位于 `[0,state_capacity)`。
 - `ssm_state_indices` 支持 packed `[T]` 和 speculative `[seq_num,max_step]`；活跃序列不得共享正在写入的 state slot。
-- 空序列不读取 `ssm_state_indices/num_accepted_tokens`，也不读写 state pool。
+- 空序列（`cu_seqlens` 中相邻 offset 相等）受支持：不产生 token 输出，也不读取
+  `ssm_state_indices/num_accepted_tokens` 或 state pool；空 tensor（任一轴为 0）不支持，见 2.1 节。
 - `cu_seqlens` 可选；为空时 BSND 按 batch 行划分，TND 视为一条序列。提供时首项必须为 0，offset
   必须单调不减，末项为有效 token 数且不得超过输入
   token capacity；相邻差值为序列长度。这些值约束由 device kernel 检查，host 只检查 shape/dtype。
@@ -236,8 +245,9 @@ A6 的 V=256 在 arch92 engine 内按 128 切片串行处理。
 | 条件 | 返回码/异常 |
 | --- | --- |
 | workspaceSize 或 executor 为空 | `ACLNN_ERR_PARAM_NULLPTR` |
-| 必选 tensor 为空 | `ACLNN_ERR_PARAM_INVALID` |
+| 必选 tensor 为空 | `ACLNN_ERR_PARAM_NULLPTR` |
 | rank/shape/dtype/layout 或属性组合非法 | `ACLNN_ERR_PARAM_INVALID` |
+| shape 含 0 维（空 tensor） | `ACLNN_ERR_PARAM_INVALID`（`161002`） |
 | 内部 tensor 创建或 L0 调用失败 | `ACLNN_ERR_INNER_NULLPTR` |
 | Python 输入不是 NPU tensor 或 runtime/op_api 未加载 | `RuntimeError` |
 

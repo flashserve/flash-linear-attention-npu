@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-// A5 V2 single-layout backward: layout controls q/k/v and dq/dk/dv.
+// A5/A6 V2 single-layout backward: layout controls q/k/v and dq/dk/dv.
 // With rstd, q/k are saved head-major normalized tensors. All other saved
 // caches are head-major; do/raw_g/beta and dg/dbeta are token-major.
 // beta_eff and beta sigmoid flags are reserved (null/false only).

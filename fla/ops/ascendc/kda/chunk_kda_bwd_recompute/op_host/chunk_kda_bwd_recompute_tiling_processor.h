@@ -16,6 +16,7 @@
 #include "../op_kernel/chunk_kda_bwd_recompute_struct.h"
 #include "../op_kernel/chunk_kda_bwd_recompute_tiling_key.h"
 #include <string>
+#include "graph/utils/type_utils.h"
 
 namespace optiling {
 
@@ -98,15 +99,30 @@ public:
     }
 
 private:
+    static std::string ShapeText(const gert::StorageShape *shape)
+    {
+        if (shape == nullptr) return "nullptr";
+        const auto &dims = shape->GetStorageShape();
+        std::string text = "[";
+        for (size_t i = 0; i < dims.GetDimNum(); ++i) {
+            if (i != 0) text += ",";
+            text += std::to_string(dims.GetDim(i));
+        }
+        return text + "]";
+    }
     ge::graphStatus CheckSpec()
     {
         if (ctx_.chunkSize != 64) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName, "chunk_size", "invalid", "chunk_size must be 64.");
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName, "chunkSize",
+            std::to_string(ctx_.chunkSize), "chunkSize must be 64");
         return ge::GRAPH_FAILED;
     }
-        for (const auto *shape : {ctx_.qShape,ctx_.kShape,ctx_.vShape,ctx_.gShape,ctx_.aShape}) {
-            if (shape == nullptr || shape->GetStorageShape().GetDimNum() != 4) {
-                OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName,"rank","invalid","q/k/v/g/A must have rank 4.");
+        const gert::StorageShape *shapes[] = {ctx_.qShape, ctx_.kShape, ctx_.vShape, ctx_.gShape, ctx_.aShape, ctx_.betaShape};
+        const char *names[] = {"q", "k", "v", "g", "A", "beta"};
+        for (size_t i = 0; i < 6; ++i) {
+            const auto *shape = shapes[i];
+            if (shape == nullptr || shape->GetStorageShape().GetDimNum() != (i == 5 ? 3 : 4)) {
+                OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(ctx_.nodeName, names[i], ShapeText(shape), i == 5 ? "Expected rank 3 [B,HV,T]" : "Expected rank 4 head-major tensor");
                 return ge::GRAPH_FAILED;
             }
         }
@@ -117,32 +133,39 @@ private:
         const gert::Shape beta = ctx_.betaShape->GetStorageShape();
         const gert::Shape a = ctx_.aShape->GetStorageShape();
         if (q.GetDim(3) != 128 || k.GetDim(3) != 128 || v.GetDim(3) != 128) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName, "K", "invalid", "K and V must be 128.");
+        OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(ctx_.nodeName, "K/V",
+            std::to_string(q.GetDim(3)) + "," + std::to_string(v.GetDim(3)),
+            "K and V must be 128");
         return ge::GRAPH_FAILED;
     }
         if (g.GetDim(3) != 128) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName, "g", std::to_string(g.GetDim(3)), "g head dim must be 128.");
+        OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(
+            ctx_.nodeName, "g", std::to_string(g.GetDim(3)), "g head dim must be 128");
         return ge::GRAPH_FAILED;
     }
         if (ctx_.gateDtype != ge::DT_BF16 && ctx_.gateDtype != ge::DT_FLOAT) {
-        OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(ctx_.nodeName, "dtype", "invalid", "g dtype must be BF16 or FP32.");
+        OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(ctx_.nodeName, "g",
+            ge::TypeUtils::DataTypeToSerialString(ctx_.gateDtype),
+            "g dtype must be BF16 or FP32");
         return ge::GRAPH_FAILED;
     }
         if (ctx_.betaDtype != ge::DT_BF16 && ctx_.betaDtype != ge::DT_FLOAT) {
-        OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(ctx_.nodeName, "dtype", "invalid", "beta dtype must be BF16 or FP32.");
+        OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(ctx_.nodeName, "beta",
+            ge::TypeUtils::DataTypeToSerialString(ctx_.betaDtype),
+            "beta dtype must be BF16 or FP32");
         return ge::GRAPH_FAILED;
     }
         if (q != k || q.GetDim(0) < 1 || q.GetDim(2) < 0 || a.GetDim(0) != v.GetDim(0) ||
             a.GetDim(2) != v.GetDim(2) || a.GetDim(3) != 64 || beta.GetDimNum() != 3 ||
             beta.GetDim(0) != v.GetDim(0) || beta.GetDim(1) != v.GetDim(1) || beta.GetDim(2) != v.GetDim(2)) {
-            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName,"shape","invalid","q/k, A and beta dimensions must match their declared head-major shapes.");
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName,"q/k/A/beta", "q="+ShapeText(ctx_.qShape)+",k="+ShapeText(ctx_.kShape)+",v="+ShapeText(ctx_.vShape)+",A="+ShapeText(ctx_.aShape)+",beta="+ShapeText(ctx_.betaShape),"Expected q=k=[B,HK,T,128], B>=1, T>=0, A=[B,HV,T,64], beta=[B,HV,T]");
             return ge::GRAPH_FAILED;
         }
         tiling_.B = q.GetDim(0);
         tiling_.Hk = k.GetDim(1);
         tiling_.Hv = v.GetDim(1);
         if (tiling_.Hv <= 0 || tiling_.Hk <= 0 || tiling_.Hv % tiling_.Hk != 0) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName, "Hv/Hk", std::to_string(tiling_.Hv) + "/" + std::to_string(tiling_.Hk),
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(ctx_.nodeName, "Hv/Hk", std::to_string(tiling_.Hv) + "/" + std::to_string(tiling_.Hk),
             "Hv must be positive and divisible by Hk");
         return ge::GRAPH_FAILED;
     }
@@ -155,7 +178,7 @@ private:
         }
         if (ctx_.aLogShape && (ctx_.aLogShape->GetStorageShape().GetDimNum()!=1 ||
             ctx_.aLogShape->GetStorageShape().GetDim(0)!=tiling_.Hv)) {
-            OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(ctx_.nodeName,"A_log","mismatch","A_log must have shape [HV].");
+            OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(ctx_.nodeName,"A_log",ShapeText(ctx_.aLogShape),"Expected [HV] with HV="+std::to_string(tiling_.Hv));
             return ge::GRAPH_FAILED;
         }
         if (ctx_.dtBiasShape) {
@@ -163,7 +186,7 @@ private:
             const bool flat=bias.GetDimNum()==1 && bias.GetDim(0)==tiling_.Hv*128;
             const bool matrix=bias.GetDimNum()==2 && bias.GetDim(0)==tiling_.Hv && bias.GetDim(1)==128;
             if(!flat && !matrix) {
-                OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(ctx_.nodeName,"dt_bias","mismatch","dt_bias must be [HV,128] or flat HV*128.");
+                OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(ctx_.nodeName,"dt_bias",ShapeText(ctx_.dtBiasShape),"Expected [HV,128] or [HV*128], HV="+std::to_string(tiling_.Hv));
                 return ge::GRAPH_FAILED;
             }
         }
@@ -190,19 +213,28 @@ private:
             (void)aLogData;
         }
         if (v.GetDim(0) != q.GetDim(0) || v.GetDim(2) != q.GetDim(2)) {
-        OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(ctx_.nodeName, "q", "invalid", "q/k/v batch and T must match.");
+        OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(ctx_.nodeName, "v",
+            std::to_string(v.GetDim(0)) + "," + std::to_string(v.GetDim(2)) + "," +
+                std::to_string(q.GetDim(0)) + "," + std::to_string(q.GetDim(2)),
+            "q/k/v batch and T must match");
         return ge::GRAPH_FAILED;
     }
         if (g.GetDim(0) != v.GetDim(0) || g.GetDim(1) != v.GetDim(1) || g.GetDim(2) != v.GetDim(2)) {
-        OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(ctx_.nodeName, "g", "invalid", "g shape must match v on B/H/T.");
+        OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(ctx_.nodeName, "g",
+            std::to_string(g.GetDim(0)) + "," + std::to_string(g.GetDim(1)) + "," +
+                std::to_string(g.GetDim(2)) + "," + std::to_string(v.GetDim(0)) + "," +
+                std::to_string(v.GetDim(1)) + "," + std::to_string(v.GetDim(2)),
+            "g shape must match v on B/H/T");
         return ge::GRAPH_FAILED;
     }
         if (beta.GetDimNum() != 3) {
-        OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(ctx_.nodeName, "beta", std::to_string(beta.GetDimNum()), "beta must be rank-3 BHT.");
+        OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(ctx_.nodeName, "beta", std::to_string(beta.GetDimNum()), "beta must be rank-3 BHT");
         return ge::GRAPH_FAILED;
     }
         if (a.GetDim(1) != tiling_.Hv) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName, "Hv", "invalid", "A head dim must equal Hv.");
+        OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(ctx_.nodeName, "A",
+            std::to_string(a.GetDim(1)),
+            "A head dim must equal Hv=" + std::to_string(tiling_.Hv));
         return ge::GRAPH_FAILED;
     }
         return ge::GRAPH_SUCCESS;
@@ -215,7 +247,7 @@ private:
         if (tiling_.T == 0 && ctx_.cuSeqlensShape != nullptr && ctx_.chunkIndicesShape == nullptr) {
             const auto &shape=ctx_.cuSeqlensShape->GetStorageShape();
             if(shape.GetDimNum()!=1 || shape.GetDim(0)<2 || !ctx_.cuSeqlensData || tiling_.B!=1) {
-                OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName,"cu_seqlens",std::to_string(tiling_.B),"Empty packed input requires B=1 and rank-1 host boundaries.");
+                OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName,"cu_seqlens","B="+std::to_string(tiling_.B)+",shape="+ShapeText(ctx_.cuSeqlensShape)+",data="+(ctx_.cuSeqlensData ? "present" : "nullptr"),"Empty packed input requires B=1 and rank-1 host boundaries.");
                 return ge::GRAPH_FAILED;
             }
             for(int64_t i=0;i<shape.GetDim(0);++i) if(ctx_.cuSeqlensData[i]!=0) {
@@ -225,7 +257,7 @@ private:
             tiling_.chunkNum=0;return ge::GRAPH_SUCCESS;
         }
         if ((ctx_.cuSeqlensShape != nullptr) != (ctx_.chunkIndicesShape != nullptr)) {
-            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName,"metadata","invalid","cu_seqlens and chunk_indices must be paired.");
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName,"metadata","cu_seqlens="+ShapeText(ctx_.cuSeqlensShape)+",chunk_indices="+ShapeText(ctx_.chunkIndicesShape),"cu_seqlens and chunk_indices must be paired");
             return ge::GRAPH_FAILED;
         }
         if (ctx_.cuSeqlensShape != nullptr) {
@@ -233,7 +265,7 @@ private:
             const auto &ciShape=ctx_.chunkIndicesShape->GetStorageShape();
             if (tiling_.B != 1 || cuShape.GetDimNum()!=1 || ciShape.GetDimNum()!=1 ||
                 cuShape.GetDim(0)<2 || ciShape.GetDim(0)%2 || !ctx_.cuSeqlensData || (ciShape.GetDim(0)!=0 && !ctx_.chunkIndicesData)) {
-                OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName,"metadata","invalid","packed B=1 requires rank-1 host metadata and complete pairs.");
+                OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName,"metadata","B="+std::to_string(tiling_.B)+",cu="+ShapeText(ctx_.cuSeqlensShape)+",indices="+ShapeText(ctx_.chunkIndicesShape)+",cu_data="+(ctx_.cuSeqlensData ? "present" : "nullptr")+",indices_data="+(ctx_.chunkIndicesData ? "present" : "nullptr"),"Expected B=1, rank-1 host metadata, >=2 boundaries and complete index pairs");
                 return ge::GRAPH_FAILED;
             }
             const auto *cu=ctx_.cuSeqlensData,*ci=ctx_.chunkIndicesData;
@@ -252,7 +284,7 @@ private:
                 const int64_t count=(cu[seq+1]-cu[seq]+63)/64;
                 for(int64_t chunk=0;chunk<count;++chunk,++index) {
                     if(index>=pairs || ci[2*index]!=seq || ci[2*index+1]!=chunk) {
-                        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName,"chunk_indices","invalid","metadata must contain each sequence-major chunk once.");
+                        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName,"chunk_indices","index="+std::to_string(index)+",pairs="+std::to_string(pairs)+",actual="+(index>=pairs ? std::string("missing") : std::to_string(ci[2*index])+"/"+std::to_string(ci[2*index+1])),"Expected sequence/chunk="+std::to_string(seq)+"/"+std::to_string(chunk)+" exactly once in sequence-major order");
                         return ge::GRAPH_FAILED;
                     }
                 }
