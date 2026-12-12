@@ -1,0 +1,30 @@
+# ChunkGdn2Bwd
+
+在 Ascend A3 上通过 `fla_npu.ops.ascendc.npu_chunk_gdn2_bwd` 计算 GDN2 的向量–雅可比积。输入为原始 token 张量、输出梯度和前向训练缓存。调用方可在 autograd 的 backward 中传入注意力输出与终态的梯度。
+
+```python
+dq, dk, dv, db, dw, dg, dh0, dA_log, ddt_bias = npu_chunk_gdn2_bwd(
+    q, k, v, g, b_gate, w_gate, d_o, Akk, Aqk,
+    scale=None, chunk_size=64, initial_state=h0, dht=dht,
+    cu_seqlens=cu, cu_seqlens_cpu=cu_cpu, state_v_first=False,
+    use_gate_in_kernel=False, safe_gate=False, lower_bound=None,
+    A_log=None, dt_bias=None, use_qk_l2norm_in_kernel=False,
+    disable_recompute=False,
+)
+```
+
+| 输入 | 布局与约束 |
+| --- | --- |
+| q、k、v、d_o | Dense 为 [B,T,H,K] 或 [B,T,H,V]。Q/K/V 使用同一 FP16、BF16 或 FP32 dtype。d_o 与 v 同形同类型，可为 None，此时仅传播终态梯度。 |
+| g、b_gate、w_gate | Token-major。g 与 b_gate 按 K 通道，w_gate 按 V 通道。分别接受 FP16、BF16、FP32。返回的六个主梯度各自匹配原输入的形状与 dtype。 |
+| chunk_size、scale | C=64，逻辑 K 范围为 1 至 256。默认 scale 为逻辑 K 的负二分之一次幂，显式 0 为有效值。宽 V 按相互独立的状态列分块。 |
+| cu_seqlens | Packed 可传 [T,H,C] 或 B=1 的 [1,T,H,C]。偏移从 0 开始，单调不降，末项为有效 token 数。重复边界保留空序列。有效区外的梯度为零。 |
+| cu_seqlens_cpu | 存在时传入与 cu_seqlens 对应的 CPU int64 一维镜像。调用者负责保持设备边界与镜像一致，反向从镜像读取长度。 |
+| initial_state、dht | 可选 FP32 [N,H,K,V]。Dense 的 N=B，packed 的 N 为序列数。`state_v_first=True` 使用 [N,H,V,K]。空序列有初态时 dh0=dht，缺省 dht 的贡献为零。 |
+| Akk、Aqk | 前向输出的逆三角矩阵和因果注意力矩阵，顺序为 Akk、Aqk。Dense 为 [B,H,T,64]，packed 可省略 B=1。两种重算配置都使用它们。 |
+| w_wy、v_new、h | `disable_recompute=True` 时三项同时传入，分别为前向的 w、v_new 和 chunk 更新前状态。前两项为 head-major。h 的 dense 形状为 [B,ceil(T/64),H,K,V]，packed 的 chunk 轴按各序列独立上取整后拼接。VK 布局交换 h 的最后两轴。 |
+| q_hat、k_hat、q_rstd、k_rstd | 启用 Q/K L2 归一化后可传入整套 head-major 的前向缓存，rstd 无通道轴。缺省时使用原始 q/k 和 forward epsilon（默认 1e-6）重建归一化值。反向将梯度传回原始 q/k。 |
+
+预激活路径使用自然对数衰减 g。内部激活路径令 x=g+dt_bias，未提供 bias 时取 x=g。普通门为 `-exp(A_log) * softplus(x)`，要求 FP32 A_log[H]。有界门为 `lower_bound * sigmoid(exp(A_log) * x)`，缺省 A_log 时缩放系数为 1。`safe_gate=True` 且内部激活时要求显式 lower_bound 位于 [-5,0)。dt_bias 为可选 FP32 [H*K]。dh0、dA_log 和 ddt_bias 仅在对应输入存在时返回张量。
+
+[实现设计](design.md) · [用例与执行方法](../../../../../../tests/atk/chunk_gdn2_bwd/README.md)

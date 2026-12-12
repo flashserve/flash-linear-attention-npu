@@ -1,0 +1,151 @@
+{
+  "kind": "static model, not a device measurement",
+  "bank_bytes": 983040,
+  "bank_regions_KiB": {
+    "E": [
+      0,
+      32
+    ],
+    "Z": [
+      32,
+      64
+    ],
+    "Qg": [
+      64,
+      96
+    ],
+    "Kt": [
+      96,
+      128
+    ],
+    "dO32": [
+      128,
+      160
+    ],
+    "RS": [
+      160,
+      192
+    ],
+    "state_base": [
+      192,
+      256
+    ],
+    "state_update": [
+      256,
+      320
+    ],
+    "Qstate": [
+      320,
+      384
+    ],
+    "Ystate": [
+      384,
+      448
+    ],
+    "interR": [
+      448,
+      480
+    ],
+    "dY": [
+      480,
+      512
+    ],
+    "dZ": [
+      512,
+      544
+    ],
+    "E0": [
+      544,
+      576
+    ],
+    "dAwrite": [
+      576,
+      592
+    ],
+    "dAerase": [
+      592,
+      608
+    ],
+    "dA": [
+      608,
+      624
+    ],
+    "J": [
+      624,
+      640
+    ],
+    "D": [
+      640,
+      656
+    ],
+    "F": [
+      656,
+      688
+    ],
+    "X_local": [
+      688,
+      704
+    ],
+    "Q0_local": [
+      704,
+      736
+    ],
+    "dR_local": [
+      736,
+      768
+    ],
+    "dSnext_local": [
+      768,
+      832
+    ],
+    "dG": [
+      832,
+      864
+    ],
+    "tail_partials": [
+      864,
+      865
+    ],
+    "A32": [
+      865,
+      881
+    ],
+    "G": [
+      881,
+      913
+    ]
+  },
+  "per_unit_capacity_KiB": {
+    "UB": 192,
+    "L1": 512,
+    "L0A": 64,
+    "L0B": 64,
+    "L0C": 128
+  },
+  "per_unit_reserved_or_live_KiB": {
+    "UB": 184,
+    "L1": 64,
+    "L0A": 64,
+    "L0B": 64,
+    "L0C": 16
+  },
+  "model_case_count": 27,
+  "metadata_issue_cases": [
+    9,
+    10,
+    11,
+    12,
+    17,
+    19,
+    20,
+    25,
+    26,
+    27
+  ],
+  "pending": [
+    "A3 exact SoC/CANN and resident MIX block limit",
+    "H200 per-case full-boundary baseline",
+    "device FP32/exp/GM rates",
+    "hardware events/global fence microprobe"
+  ]
+}

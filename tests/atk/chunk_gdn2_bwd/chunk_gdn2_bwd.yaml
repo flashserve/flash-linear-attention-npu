@@ -1,0 +1,57 @@
+name: chunk_gdn2_bwd
+api: pytorch
+api_type: executor_chunk_gdn2_bwd
+version: v2.1
+aclnn_name: ChunkGdn2Bwd
+generate: generator_chunk_gdn2_bwd
+dtype_numbers: 60
+extra_numbers: 0
+standard:
+  acc: mixed_tolerance_bm
+  perf: not_key
+inputs:
+  - name: low_precision_marker
+    type: tensor
+    required: true
+    dtypes:
+      values: [fp32]
+    ranges:
+      valid:
+        values: [[0, 0]]
+      invalid:
+        values: []
+    shapes:
+      dim_numbers:
+        values: [1]
+      dim_values:
+        values: [1]
+  - name: profile
+    type: attr
+    required: true
+    dtypes:
+      values: [int]
+    ranges:
+      valid:
+        values: [0]
+      invalid:
+        values: []
+  - name: seed
+    type: attr
+    required: true
+    dtypes:
+      values: [int]
+    ranges:
+      valid:
+        values: [43919]
+      invalid:
+        values: []
+  - name: saved
+    type: attr
+    required: true
+    dtypes:
+      values: [attr_bool]
+    ranges:
+      valid:
+        values: [false]
+      invalid:
+        values: []

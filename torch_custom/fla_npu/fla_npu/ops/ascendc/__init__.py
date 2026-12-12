@@ -60,6 +60,7 @@ _ASCENDC_OPS = (
     "npu_solve_tri",
     "npu_chunk_kda_fwd",
     "npu_chunk_kda_bwd",
+    "npu_chunk_gdn2_bwd",
     "npu_chunk_kda_bwd_intra",
     "npu_chunk_kda_bwd_recompute",
     "npu_chunk_kda_bwd_prepare",
