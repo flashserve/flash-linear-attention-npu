@@ -73,7 +73,35 @@ __simd_vf__ inline void ApplyTriScaleMaskRegbase(
     }
 }
 
+// Compensate rounding while combining independent Cube reduction tiles.
+__simd_vf__ inline void AccumulateQParts(
+    __ubuf__ float *sum, __ubuf__ float *comp,
+    __ubuf__ float *partial, uint16_t elements, bool first)
+{
+    MaskReg full = CreateMask<float, MaskPattern::ALL>();
+    for (uint16_t offset = 0; offset < elements; offset += 64) {
+        RegTensor<float> x, total, correction, adjusted, next, delta;
+        LoadAlign(x, partial + offset);
+        if (first) {
+            StoreAlign(sum + offset, x, full);
+            Duplicate(correction, 0.0f, full);
+        } else {
+            LoadAlign(total, sum + offset);
+            LoadAlign(correction, comp + offset);
+            Sub(adjusted, x, correction, full);
+            Add(next, total, adjusted, full);
+            Sub(delta, next, total, full);
+            Sub(correction, delta, adjusted, full);
+            StoreAlign(sum + offset, next, full);
+        }
+        StoreAlign(comp + offset, correction, full);
+    }
+}
+
 class ChunkKdaBwdPrepareVector {
+    static_assert(KDA_PREPARE_TOTAL_UB_BYTES + 2 * KDA_PREPARE_Q_FP32_BYTES <=
+                      KDA_PREPARE_A5_UB_BUDGET_BYTES,
+                  "A5 compensated Q buffers exceed the UB budget");
 public:
     __aicore__ inline void Init(
         GM_ADDR cuSeqlens, GM_ADDR chunkIndices,
@@ -106,6 +134,10 @@ public:
         pipe_->InitBuffer(maskBuf_, KDA_PREPARE_FP32_BYTES);
         pipe_->InitBuffer(qRawBuf_, KDA_PREPARE_Q_FP32_BYTES);
         pipe_->InitBuffer(dRawBuf_, KDA_PREPARE_D_BF16_BYTES);
+        pipe_->InitBuffer(qSumBuf_, KDA_PREPARE_Q_FP32_BYTES);
+        pipe_->InitBuffer(qCompBuf_, KDA_PREPARE_Q_FP32_BYTES);
+        qSum_ = qSumBuf_.Get<float>();
+        qComp_ = qCompBuf_.Get<float>();
         raw_[0] = rawPing_.Get<float>();
         raw_[1] = rawPong_.Get<float>();
         output_[0] = outputPing_.Get<float>();
@@ -182,15 +214,27 @@ public:
                                   static_cast<uint32_t>(chunk.validRows * tiling_->chunkSize));
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(mte3ToV_[slot]);
 
-                // Q/D are already in their public output dtypes.  Keep the
-                // transfer entirely on MTE3 so Vector does not serialize the
-                // A post-process, and publish FREE from PIPE_MTE3 only after
-                // the corresponding GM write has completed.
+                // Q partials remain FP32 and are combined before one GM write.
+                // The last Q FREE is published only after that write; D
+                // remains a direct BF16 transfer.
                 const int64_t tokenOffset = TokenOutputOffset(*tiling_, chunk, head, tiling_->V);
-                AscendC::CrossCoreWaitFlag<KDA_PREPARE_CROSS_CORE_MODE, PIPE_MTE3>(
-                    KDA_PREPARE_Q_READY_FLAG);
-                AscendC::DataCopy(
-                    dqRaw_[tokenOffset], qRaw_,
+                for (uint32_t part = 0; part < 4U; ++part) {
+                    AscendC::CrossCoreWaitFlag<KDA_PREPARE_CROSS_CORE_MODE, PIPE_V>(
+                        KDA_PREPARE_Q_READY_FLAG);
+                    AccumulateQParts(
+                        (__ubuf__ float *)reinterpret_cast<uint64_t>(qSum_.GetPhyAddr()),
+                        (__ubuf__ float *)reinterpret_cast<uint64_t>(qComp_.GetPhyAddr()),
+                        (__ubuf__ float *)reinterpret_cast<uint64_t>(qRaw_.GetPhyAddr()),
+                        static_cast<uint16_t>(chunk.validRows * tiling_->V), part == 0U);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    if (part != 3U) {
+                        AscendC::CrossCoreSetFlag<KDA_PREPARE_CROSS_CORE_MODE, PIPE_V>(
+                            KDA_PREPARE_Q_FREE_FLAG);
+                    }
+                }
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vToMte3_[slot]);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vToMte3_[slot]);
+                AscendC::DataCopy(dqRaw_[tokenOffset], qSum_,
                     static_cast<uint32_t>(chunk.validRows * tiling_->V));
                 AscendC::CrossCoreSetFlag<KDA_PREPARE_CROSS_CORE_MODE, PIPE_MTE3>(
                     KDA_PREPARE_Q_FREE_FLAG);
@@ -228,6 +272,10 @@ private:
     AscendC::TBuf<AscendC::TPosition::VECCALC> outputPong_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> maskBuf_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> qRawBuf_;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> qSumBuf_;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> qCompBuf_;
+    AscendC::LocalTensor<float> qSum_;
+    AscendC::LocalTensor<float> qComp_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> dRawBuf_;
     AscendC::LocalTensor<float> raw_[KDA_PREPARE_RAW_SLOT_COUNT];
     AscendC::LocalTensor<float> output_[KDA_PREPARE_RAW_SLOT_COUNT];

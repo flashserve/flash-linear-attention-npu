@@ -310,3 +310,43 @@ ACLNN 参数检查使用 opbase 的 Error Message 宏；Stable-ABI 读取失败�
 本轮最终精度回归按用户指定以原始用例 id 0..19 为范围；其余历史验收结果不代表优化版本
 已重新完成全量、确定性或内存验收。模型性能继续使用 case 198/199，原输入和种子不变，
 每条预热 5 次后采集一次正式调用，读取 msprof 的 Task Duration(us)。
+
+## GVA implementation delta (2026-11-24)
+User design: /home/yqw/requirement/chunk_kda_bwd_prepare_GVA_详设方案_v1.md.
+Append IS_GVA after INPUT_LAYOUT, IS_VARIABLE, DO_TOKEN_MAJOR, preserving existing
+bit positions. TilingData carries HK and gvaRatio. Both compiled paths retain
+HV-flat four-head scheduling and exclusive output ownership. No scratch, buffer,
+event or arithmetic change is introduced; A2 scratch remains 65536*blockDim bytes.
+The GVA entry checks the ratio/head invariant before processing shared helpers.
+A5 source is adapted but only A2 910B3 can be validated on this server.
+
+## A5 dq_raw 补偿归约修复（2026-12-04）
+
+BF16 dO/h 的 K=128 点积原先使用一次 FP32 Cube 累加。抵消后接近零的输出对舍入顺序敏感，固定回归 seed20261317 出现小值域错误计数3对1、超过原阈值2。
+A5 Q 路径改为四个 K32 独立 FP32 部分和，AIV 按固定顺序做 Kahan 补偿合并，最终仅一次 FP32 GM 写回。A/D、数学公式、阈值、输入、其它架构不变。
+
+每段从同一份 L1 dO/h 子块重新打包到紧凑 L0：不能直接将完整 L0 矩阵子视图交给忽略逻辑stride的 MMAD。段间通过 M_MTE1 确认读取结束，L0C 经既有 M_FIX/FIX_M 复用。每段复用 Q READY/FREE；前三段由 PIPE_V 消费后发布FREE，最后一段在 qSum 的 MTE3 完成后发布FREE，保护下一task的sum/comp复用。
+
+每个AIV新增 qSum/qComp 各32KiB，放在原dRaw之后，原AIC handoff偏移不变；总UB为192KiB，有编译期容量断言。无新增GM workspace/原子归约。L1/L0容量不变；Q多三次MMAD与L0C→UB传输并重载L0，存在性能成本，必须按原模型shape实测，不宣称优化性能。
+
+### A5 DA→DQ L0A ownership repair (2026-12-12)
+
+DQ repacks the physical L0A slot previously read by DA. Retaining DA's old
+read-only reuse protocol leaves the first DQ MTE1 write without a WAR edge.
+Each DA/DQ/DV call now consumes one M_MTE1(l0AFree[l0ASlot]) before any
+L0A write and publishes one release after its MMAD reads. Init/Drain keep
+one initial/final credit per slot. The existing per-part M_MTE1 wait still
+protects DQ partial-loop reuse. M_FIX/FIX_M protect L0C, not this L0A edge.
+
+DQ no longer preloads a full K128 L0B matrix outside the partial loop:
+only compact K32 operands are loaded. This removes the unused full write
+and its WAW conflict with the first partial. No arithmetic, buffer size,
+workspace, interface or non-A5 kernel changes are made.
+
+Validation on A5 after this repair: racecheck20/20 (zero WAR/WAW diagnostics),
+three-output accuracy200/200, determinism20/20 (3 repeats), memcheck20/20.
+The same unchanged supported-layout matrix and fixed-seed precision regression
+were used. Before repair the racecheck report marked19/20 cases failed and
+reported36 L0A WAR plus36 L0B WAW diagnostics. Results cover ordinary BNSD
+dense / NTD varlen paths; no compatibility d_o or other-platform validation,
+performance or allocator peak measurement is claimed for this sync change.
