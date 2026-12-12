@@ -77,6 +77,8 @@ class FunctionApi(BaseApi):
         negative=spec.get('negative')
         if negative=='qk_mismatch':
             tensors['k']=tensors['k'].narrow(-3,0,1).contiguous()
+        elif negative=='v_rank':
+            tensors['v']=tensors['v'].unsqueeze(0)
         elif negative=='single_rstd':
             tensors.pop('k_rstd',None)
         def invoke():
@@ -94,8 +96,15 @@ class FunctionApi(BaseApi):
                 torch.npu.synchronize()
             except (RuntimeError,ValueError) as error:
                 message=str(error)
-                if not any(x in message for x in ('GetWorkspaceSize failed','q_rstd and k_rstd','invalid','Invalid')):
-                    raise
+                expected = {
+                    'ratio17': 'GVA_RATIO_OUT_OF_RANGE',
+                    'not_divisible': 'GVA_HEAD_NOT_DIVISIBLE',
+                    'qk_mismatch': 'GVA_QK_HEAD_MISMATCH',
+                    'single_rstd': 'q_rstd and k_rstd must appear together',
+                    'v_rank': 'GVA_V_RANK_MISMATCH',
+                }[negative]
+                if expected not in message:
+                    raise AssertionError(f'{negative}: expected {expected}, actual={message}') from error
                 print(f'EXPECTED_HOST_REJECTION {negative}: {message}',flush=True)
                 return (torch.ones(1,device=input_data.kwargs['marker'].device),)
             raise AssertionError(f'Invalid GVA input was accepted: {negative}')
