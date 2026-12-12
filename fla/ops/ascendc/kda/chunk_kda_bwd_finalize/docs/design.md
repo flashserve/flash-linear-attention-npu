@@ -101,7 +101,8 @@ A2/A3 总接口按原始 beta dtype 分配 db，通过现有 model_layout 调用
 仅最终 pack/store 使用输出类型。独立 Finalize API 继续要求 db dtype 与其 beta 输入一致；
 新增组合只供融合 sigmoid 的总接口路径使用。
 
-GVA candidate details: [GVA_IMPLEMENTATION_NOTES.md](GVA_IMPLEMENTATION_NOTES.md). Contract: api.md; development evidence: validation.md.
+See the [arch22 implementation notes](GVA_IMPLEMENTATION_NOTES.md),
+[API contract](api.md), and [A2 validation records](validation.md).
 
 ## A5 块内梯度精度
 
@@ -115,8 +116,8 @@ A6（DAV_9201）沿用 A5 的公式、Stage 依赖和 CG=2 任务粒度，核组
 由单个 AIV 依次处理两个 head。UB 主区为 368 KiB，由 144 KiB 阶段临时区和两个
 112 KiB head 常驻区组成；保留 A5 的双 head L1 布局，并调整跨核握手及临时区复用。
 A6 在 arch92 中独立维护 kernel 和 VF，保留 A5 的 FP32 块内梯度及稳定 gate 导数修复，
-适配 A6 的向量访存宽度与循环边界；A5 的 arch35 实现保持不变。Host 复用现有 tiling
-结构与 key 1–4，A6 入口使用 MIX_AIC_1_1。
+适配 A6 的向量访存宽度与循环边界。Host 复用现有 tiling 结构与 key 1–4，
+A6 仅接受 R=1 且关闭融合 beta sigmoid，使用 MIX_AIC_1_1。
 
 ## A5 GVA correction, 2026-12-04
 One work item owns (HK head, canonical chunk). It consumes its R value heads in

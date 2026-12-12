@@ -1,5 +1,8 @@
 # chunk_kda_bwd_finalize GVA：多 AIC 实现与复验
 
+本文记录早期 arch22 版本在 A2（Ascend910B3）的验证。A2 后续验证见
+[复验记录](REVIEW_FIX_VALIDATION_20261212.md)，当前 A5/A6 能力见 [接口约定](api.md)。
+
 日期：2026-12-03。此报告替代上一轮 Block Num=1 的正确性首版报告。
 已完成 **Ascend910B3 / arch22 多 AIC 调度、精度、确定性、显存、memcheck 和两条 msprof 性能测量**。
 详设的跨平台、原生性能合同及超大 shape 有界 partial 分区仍有未完成项，见末节。
@@ -93,7 +96,7 @@ M0：B1/HK16/HV128/T11264 dense BNSD；M1：B1/HK16/HV128/T16384 packed16×1024 
 
 ## 尚未完成的详设范围
 
-A5 GVA kernel尚未实现，当前明确拒绝；A3未设备实测，不能从910B3外推。
+本轮实测平台为 A2。A5 GVA 后续实现见 [A5 设计](design.md#a5-gva-correction-2026-12-04)。
 任意超大shape的参数partial有界分区fallback尚未实现，本轮只证明已测200条及两模型的显存预算。
 内部总backward混合布局未完成端到端验收；原有大shape全集未重跑。
 双lane优化、全部平台/辅助dtype模型性能矩阵、独立原生GVA性能基线及耗时比验收仍未完成。

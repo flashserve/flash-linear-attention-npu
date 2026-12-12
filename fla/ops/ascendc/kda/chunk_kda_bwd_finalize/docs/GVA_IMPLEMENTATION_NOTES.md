@@ -1,7 +1,8 @@
-# GVA first correctness implementation
+# Arch22 GVA implementation
 
-This implements the supplied V1 design's single-lane correctness candidate on
-arch22. It does not claim A5 GVA support or performance acceptance.
+This describes the arch22 implementation of the V1 design using one
+computing AIV per MIX group. See the [API support matrix](api.md#独立-finalize-的平台支持)
+and the [A5 design](design.md#a5-gva-correction-2026-12-04) for current platform behavior.
 
 HK and HV are read from q/k and v independently. Host requires HQ=HK>0,
 HV divisible by HK, ratio 1–16. R=1 retains the 88-byte arch22 ABI and
@@ -45,9 +46,8 @@ Bounded parameter-partial fallback for unusually large inputs is not yet
 implemented; this remains an open design requirement beyond the model cases.
 
 The Stable ABI allocates dq/dk from q shape and dv/db/dg from v/value shape,
-permuting each according to the requested output layout. Public signatures
-remain unchanged. A5 GVA remains explicitly rejected pending its own kernel;
-legacy A5 R=1 shape processing is unchanged.
+permuting each according to the requested output layout. The public API is
+documented in [api.md](api.md).
 
 Validation order: build consistency → R=1 control → R=2 minimal → norms/tails/
 odd ratios/packed/layouts → 200 small accuracy cases across fixed seed rounds →

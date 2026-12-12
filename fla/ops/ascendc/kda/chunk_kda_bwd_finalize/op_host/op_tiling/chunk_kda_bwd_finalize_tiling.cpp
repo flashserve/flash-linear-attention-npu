@@ -78,7 +78,7 @@ ge::graphStatus FailValues(const char *node, const char *names, const std::strin
 
 ge::graphStatus ValidateFinalize(
     gert::TilingContext *context, const ChunkKdaBwdFinalizeTilingContext &ctx,
-    KDA::ChunkKdaBwdFinalizeTilingData &shape, bool arch22,
+    KDA::ChunkKdaBwdFinalizeTilingData &shape, NpuArch npuArch,
     bool useBetaSigmoid, bool allowNegEigval, const char *outputLayout)
 {
     if (allowNegEigval && !useBetaSigmoid) {
@@ -89,10 +89,9 @@ ge::graphStatus ValidateFinalize(
         return ge::GRAPH_FAILED;
     }
 
-    if (!arch22 && useBetaSigmoid &&
-        platform_ascendc::PlatformAscendC(context->GetPlatformInfo()).GetCurNpuArch() != NpuArch::DAV_3510) {
-        return FailValue(ctx.nodeName, "use_beta_sigmoid_in_kernel", "true",
-            "saved-beta sigmoid is not supported on this architecture");
+    if (npuArch == NpuArch::DAV_9201 && useBetaSigmoid) {
+        return FailValue(ctx.nodeName, "use_beta_sigmoid_in_kernel", "true on DAV_9201",
+            "DAV_9201 requires use_beta_sigmoid_in_kernel=false");
     }
     const bool variable = shape.isVariable != 0;
     const size_t rank = ctx.q->GetStorageShape().GetDimNum();
@@ -351,7 +350,7 @@ ge::graphStatus ValidateFinalize(
     // Only the A2/A3 total-interface model-layout path separates effective beta
     // storage from original beta gradient dtype. Standalone Finalize is unchanged.
     if (dbType != betaType &&
-        !(arch22 && shape.rawTokenMajor && useBetaSigmoid &&
+        !(npuArch == NpuArch::DAV_2201 && shape.rawTokenMajor && useBetaSigmoid &&
           betaType == ge::DT_FLOAT && dbType == ge::DT_BF16)) {
         return FailDtypes(ctx.nodeName, "beta,d_beta",
             "beta=" + ge::TypeUtils::DataTypeToSerialString(betaType) +
@@ -537,13 +536,22 @@ ge::graphStatus Tiling4ChunkKdaBwdFinalize(gert::TilingContext *context)
         return ge::GRAPH_FAILED;
     }
     if (mixed) {
-        const auto &qActual = context->GetRequiredInputShape(INPUT_Q)->GetStorageShape();
-        const auto &kActual = context->GetRequiredInputShape(INPUT_K)->GetStorageShape();
-        const size_t headAxis = qActual.GetDimNum() - (modelTm && !ctx.qRstd ? 2 : 3);
-        if (qActual.GetDimNum() != kActual.GetDimNum()) return fail();
-        shape.NQ = qActual.GetDim(headAxis);
-        if (shape.NQ <= 0 || kActual.GetDim(headAxis) != shape.NQ ||
-            shape.NV % shape.NQ || shape.NV / shape.NQ > 16) return fail();
+        const auto *qActual = context->GetRequiredInputShape(INPUT_Q);
+        const auto *kActual = context->GetRequiredInputShape(INPUT_K);
+        const size_t rank = ctx.gk->GetStorageShape().GetDimNum();
+        if (qActual == nullptr || kActual == nullptr ||
+            qActual->GetStorageShape().GetDimNum() != rank || kActual->GetStorageShape().GetDimNum() != rank) {
+            return FailShapes(ctx.nodeName, "q,k",
+                "q=" + ShapeText(qActual) + ",k=" + ShapeText(kActual),
+                "GVA_QK_RANK_MISMATCH: q and k must both have rank " + std::to_string(rank) + " to match gk");
+        }
+        const size_t headAxis = rank - (modelTm && !ctx.qRstd ? 2 : 3);
+        const int64_t qHeads = qActual->GetStorageShape().GetDim(headAxis);
+        const int64_t kHeads = kActual->GetStorageShape().GetDim(headAxis);
+        if (processor.ValidateHeadCounts(qHeads, kHeads, shape.NV) != ge::GRAPH_SUCCESS) {
+            return ge::GRAPH_FAILED;
+        }
+        shape.NQ = qHeads;
     }
     shape.qkTokenMajor = modelTm && !ctx.qRstd;
     shape.vTokenMajor = modelTm;
@@ -555,12 +563,16 @@ ge::graphStatus Tiling4ChunkKdaBwdFinalize(gert::TilingContext *context)
                     std::to_string(static_cast<uint32_t>(npuArch)),
                     "ChunkKdaBwdFinalize requires DAV_2201, DAV_3510 or DAV_9201"),
                 return ge::GRAPH_FAILED);
-    const bool arch22 = npuArch == NpuArch::DAV_2201;
-    if (ValidateFinalize(context, ctx, shape, arch22, *useBetaSigmoid,
+    if (ValidateFinalize(context, ctx, shape, npuArch, *useBetaSigmoid,
                          *allowNegEigval, outputLayout) != ge::GRAPH_SUCCESS) return ge::GRAPH_FAILED;
-    if (arch22) return TilingFinalizeArch22(context, ctx, shape);
+    if (npuArch == NpuArch::DAV_2201) return TilingFinalizeArch22(context, ctx, shape);
     // A5 retains its original ABI; GVA has an architecture-specific implementation.
-    if (npuArch == NpuArch::DAV_9201 && shape.NQ != shape.NV) return fail();
+    if (npuArch == NpuArch::DAV_9201 && shape.NQ != shape.NV) {
+        return FailValues(ctx.nodeName, "NpuArch,HK,HV,R",
+            "NpuArch=DAV_9201,HK=" + std::to_string(shape.NQ) + ",HV=" + std::to_string(shape.NV) +
+                ",R=" + std::to_string(shape.NV / shape.NQ),
+            "GVA_UNSUPPORTED_ARCH: DAV_9201 requires R=1 (HV must equal HK)");
+    }
     // Mixed-layout inputs resolve the actual Q/K head count after shape processing.
     processor.ComputeSchedule();
     auto *tiling = context->GetTilingData<KDA::ChunkKdaBwdFinalizeTilingData>();

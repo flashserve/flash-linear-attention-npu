@@ -146,15 +146,7 @@ public:
             tiling_.totalChunkNum = tiling_.B * tiling_.denseChunkNum;
             tiling_.seqNum = tiling_.B;
         }
-        const auto headValues = "HQ=" + std::to_string(tiling_.NQ) +
-            ",HK=" + std::to_string(k.GetDim(base)) + ",HV=" + std::to_string(tiling_.NV);
-        const char *headError = nullptr;
-        if (tiling_.NQ <= 0 || tiling_.NV <= 0) headError = "GVA_HEAD_POSITIVE: HQ,HK,HV must be positive";
-        else if (k.GetDim(base) != tiling_.NQ) headError = "GVA_QK_HEAD_MISMATCH: HQ must equal HK";
-        else if (tiling_.NV % tiling_.NQ != 0) headError = "GVA_HEAD_NOT_DIVISIBLE: HV must be divisible by HK";
-        else if (tiling_.NV / tiling_.NQ > 16) headError = "GVA_RATIO_OUT_OF_RANGE: HV/HK must be in [1,16]";
-        if (headError != nullptr) {
-            OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(ctx_.nodeName, "q,k,v heads", headValues, headError);
+        if (ValidateHeadCounts(tiling_.NQ, k.GetDim(base), tiling_.NV) != ge::GRAPH_SUCCESS) {
             return ge::GRAPH_FAILED;
         }
         if (tiling_.B <= 0 || tiling_.T <= 0 || tiling_.K != 128 || tiling_.V != 128 || tiling_.totalChunkNum <= 0) {
@@ -190,6 +182,27 @@ public:
         tiling_.lowerBound = static_cast<float>(ctx_.lowerBound);
         tilingKey_ = (variable ? 2U : 1U) + (hasRstd ? 2U : 0U);
         return ge::GRAPH_SUCCESS;
+    }
+
+    ge::graphStatus ValidateHeadCounts(int64_t qHeads, int64_t kHeads, int64_t vHeads) const
+    {
+        const char *reason = nullptr;
+        if (qHeads <= 0 || kHeads <= 0 || vHeads <= 0) {
+            reason = "GVA_HEAD_POSITIVE: HQ,HK,HV must be positive";
+        } else if (qHeads != kHeads) {
+            reason = "GVA_QK_HEAD_MISMATCH: HQ must equal HK";
+        } else if (vHeads % kHeads != 0) {
+            reason = "GVA_HEAD_NOT_DIVISIBLE: HV must be divisible by HK";
+        } else if (vHeads / kHeads > 16) {
+            reason = "GVA_RATIO_OUT_OF_RANGE: HV/HK must be in [1,16]";
+        }
+        if (reason == nullptr) {
+            return ge::GRAPH_SUCCESS;
+        }
+        const auto actual = "HQ=" + std::to_string(qHeads) + ",HK=" + std::to_string(kHeads) +
+            ",HV=" + std::to_string(vHeads);
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(ctx_.nodeName, "q,k,v heads", actual, reason);
+        return ge::GRAPH_FAILED;
     }
 
     void ComputeSchedule()
