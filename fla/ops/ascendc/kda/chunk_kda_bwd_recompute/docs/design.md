@@ -166,12 +166,3 @@ OpDef 输出登记顺序为 `w/u/qg/kg/gk(optional)`。属性：
 
 验收与性能数字维护在
 [`tests/atk/chunk_kda_bwd_recompute/README.md`](../../../../../../tests/atk/chunk_kda_bwd_recompute/README.md)。
-
-## A5 A_log cache bounds
-
-For HV<=256, copy exactly HV FP32 values with DataCopyPad into the 256-element
-UB cache. For larger HV, load the current head's scalar into one of two disjoint
-32-byte cache lines, indexed by the existing ping-pong buffer. Head-copy MTE2
-waits for the buffer's MTE3_MTE2 credit, and its MTE2_V event orders consumption
-by the RegBase VF. Fallback uses cache line zero under its existing reuse chain.
-No new UB allocation or global head limit is introduced.
