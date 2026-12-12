@@ -103,25 +103,27 @@ ge::graphStatus Tiling4ChunkKdaBwdRecompute(gert::TilingContext *context)
         }
     }
     ChunkKdaBwdRecomputeTilingContext ctx{
-        context->GetNodeName(),
-        mixed ? context->GetOutputShape(4) : context->GetRequiredInputShape(KDA_RECOMPUTE_Q_IDX),
-        mixed ? context->GetOutputShape(4) : context->GetRequiredInputShape(KDA_RECOMPUTE_K_IDX),
-        mixed ? context->GetOutputShape(4) : context->GetRequiredInputShape(KDA_RECOMPUTE_V_IDX),
-        mixed ? context->GetOutputShape(4) : context->GetRequiredInputShape(KDA_RECOMPUTE_G_IDX),
-        context->GetRequiredInputShape(KDA_RECOMPUTE_BETA_IDX),
-        context->GetRequiredInputShape(KDA_RECOMPUTE_A_IDX),
-        context->GetOptionalInputShape(KDA_RECOMPUTE_A_LOG_IDX),
-        context->GetOptionalInputShape(KDA_RECOMPUTE_DT_BIAS_IDX),
-        context->GetOptionalInputShape(KDA_RECOMPUTE_CU_SEQLENS_IDX),
-        context->GetOptionalInputShape(KDA_RECOMPUTE_CHUNK_INDICES_IDX),
-        cuSeqlensData,
-        chunkIndicesData,
-        gDesc->GetDataType(),
-        betaDesc->GetDataType(),
-        *(attrPtr->GetAttrPointer<int64_t>(KDA_RECOMPUTE_CHUNK_SIZE_ATTR)),
-        *(attrPtr->GetAttrPointer<bool>(KDA_RECOMPUTE_USE_GATE_ATTR)),
-        *(attrPtr->GetAttrPointer<bool>(KDA_RECOMPUTE_USE_EXP2_ATTR)),
-        *(attrPtr->GetAttrPointer<float>(KDA_RECOMPUTE_LOWER_BOUND_ATTR)),
+        {
+            context->GetNodeName(),
+            mixed ? context->GetOutputShape(4) : context->GetRequiredInputShape(KDA_RECOMPUTE_Q_IDX),
+            mixed ? context->GetOutputShape(4) : context->GetRequiredInputShape(KDA_RECOMPUTE_K_IDX),
+            mixed ? context->GetOutputShape(4) : context->GetRequiredInputShape(KDA_RECOMPUTE_V_IDX),
+            mixed ? context->GetOutputShape(4) : context->GetRequiredInputShape(KDA_RECOMPUTE_G_IDX),
+            context->GetRequiredInputShape(KDA_RECOMPUTE_BETA_IDX),
+            context->GetRequiredInputShape(KDA_RECOMPUTE_A_IDX),
+            context->GetOptionalInputShape(KDA_RECOMPUTE_A_LOG_IDX),
+            context->GetOptionalInputShape(KDA_RECOMPUTE_DT_BIAS_IDX),
+            context->GetOptionalInputShape(KDA_RECOMPUTE_CU_SEQLENS_IDX),
+            context->GetOptionalInputShape(KDA_RECOMPUTE_CHUNK_INDICES_IDX),
+            cuSeqlensData,
+            chunkIndicesData,
+            gDesc->GetDataType(),
+            betaDesc->GetDataType(),
+            *(attrPtr->GetAttrPointer<int64_t>(KDA_RECOMPUTE_CHUNK_SIZE_ATTR)),
+            *(attrPtr->GetAttrPointer<bool>(KDA_RECOMPUTE_USE_GATE_ATTR)),
+            *(attrPtr->GetAttrPointer<bool>(KDA_RECOMPUTE_USE_EXP2_ATTR)),
+            *(attrPtr->GetAttrPointer<float>(KDA_RECOMPUTE_LOWER_BOUND_ATTR)),
+        },
         ubSize,
         ascendcPlatform.GetLibApiWorkSpaceSize(),
         enableCompactWorkspace,
@@ -178,15 +180,15 @@ ge::graphStatus Tiling4ChunkKdaBwdRecompute(gert::TilingContext *context)
         return ge::GRAPH_FAILED;
     }
     const int64_t headTasks = (isAscend950 || isAscend960) ? tiling->Hv :
-        (tiling->Hv + KDA::RECOMPUTE_HEADS_PER_GROUP - 1) / KDA::RECOMPUTE_HEADS_PER_GROUP;
+        (tiling->Hv + tiling->headGroup - 1) / tiling->headGroup;
     const int64_t workUnits = tiling->chunkNum * headTasks;
     uint32_t usedAic = static_cast<uint32_t>(
         std::max<int64_t>(1, std::min(static_cast<int64_t>(aicNum), workUnits)));
-    if (isAscend960 && tiling->chunkNum == 0) {
+    if (tiling->chunkNum == 0) {
         usedAic = 0;
     }
     tiling->usedAic = static_cast<int64_t>(usedAic);
-    uint32_t blockDim = isAscend960 ? std::max(usedAic, 1U) : usedAic;
+    uint32_t blockDim = std::max(usedAic, 1U);
     if (isAscend950) {
         blockDim = ascendcPlatform.CalcTschBlockDim(usedAic * aivPerBlock, aicNum, aivNum);
     }

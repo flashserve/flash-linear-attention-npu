@@ -1,6 +1,7 @@
-#include "op_common/log/log.h"
 #include "chunk_kda_bwd_recompute.h"
+#include "op_common/log/log.h"
 #include <cstring>
+#include <string>
 #include "opdev/make_op_executor.h"
 #include "opdev/op_dfx.h"
 #include "opdev/op_log.h"
@@ -37,10 +38,8 @@ const std::array<const aclTensor *, 5> ChunkKdaBwdRecompute(
     // Reserved attribute: tensors still use the existing rank-4 BNSD contract.
     if (!inputLayout || (std::strcmp(inputLayout, "BNSD") != 0 &&
                          std::strcmp(inputLayout, "NTD") != 0)) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            "ChunkKdaBwdRecompute", "layout",
-            "Recompute input_layout must be BNSD or NTD");
-            return {nullptr, nullptr, nullptr, nullptr, nullptr};
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON("ChunkKdaBwdRecompute", "input_layout", inputLayout == nullptr ? "nullptr" : inputLayout, "input_layout must be BNSD or NTD.");
+        return {nullptr, nullptr, nullptr, nullptr, nullptr};
     }
 
     const aclTensor *actualCuSeqlens = nullptr;
@@ -60,9 +59,8 @@ const std::array<const aclTensor *, 5> ChunkKdaBwdRecompute(
         OP_OUTPUT(wOut, uOut, qgOut, kgOut, gkOut),
         OP_ATTR(chunkSize, useGateInKernel, useExp2, static_cast<float>(lowerBound), inputLayout, modelLayout, qkHeadMajor));
     if (ret != ACLNN_SUCCESS) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            "ChunkKdaBwdRecompute", "Kernel Launch",
-            "kernel launch failed");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("ChunkKdaBwdRecompute", "ADD_TO_LAUNCHER_LIST_AICORE",
+            "Actual status=" + std::to_string(ret) + "; expected ACLNN_SUCCESS=0; tiling or kernel launch preparation failed; inspect the preceding parameter diagnostic");
         return {nullptr, nullptr, nullptr, nullptr, nullptr};
     }
     return {wOut, uOut, qgOut, kgOut, gkOut};
