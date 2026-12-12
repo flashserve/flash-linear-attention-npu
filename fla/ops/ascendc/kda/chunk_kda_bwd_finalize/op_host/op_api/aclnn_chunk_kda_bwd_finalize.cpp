@@ -157,14 +157,7 @@ extern "C" aclnnStatus aclnnChunkKdaBwdFinalizeGetWorkspaceSize(
             "allowNegEigval=true requires useBetaSigmoidInKernel=true");
         return ACLNN_ERR_PARAM_INVALID;
     }
-#ifndef KDA_BWD_STAGES_ARCH22
-    if (useBetaSigmoidInKernel) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-            OP_NAME, "useBetaSigmoidInKernel", "true",
-            "A5/A6 finalize: useBetaSigmoidInKernel=true is reserved but not supported");
-        return ACLNN_ERR_PARAM_INVALID;
-    }
-#endif
+
     for (const auto &item : {
              std::pair<const aclTensor *, const char *>(q, "q"),
              {k, "k"}, {v, "v"}, {akk, "akk"},
@@ -311,6 +304,7 @@ extern "C" aclnnStatus aclnnChunkKdaBwdFinalizeGetWorkspaceSize(
             "executor is nullptr");
         return ACLNN_ERR_INNER_CREATE_EXECUTOR;
     }
+    aclnnStatus launcherStatus = ACLNN_SUCCESS;
     auto result = l0op::ChunkKdaBwdFinalize(
         q, k, v, gk, rawG, beta, aLog, dtBias, akk, vNew, h, dh,
         dvScan, dAqk, dqRaw, qRstdOptional, kRstdOptional,
@@ -318,7 +312,11 @@ extern "C" aclnnStatus aclnnChunkKdaBwdFinalizeGetWorkspaceSize(
         scale, lowerBound, chunkSize, safeGate, useGateInKernel, useExp2, stateVFirst,
         useBetaSigmoidInKernel, allowNegEigval, outputLayout,
         dqOut, dkOut, dvOut, dBetaOut, dGOut, dALogOut, dDtBiasOut,
-        uniqueExecutor.get());
+        uniqueExecutor.get(), "", &launcherStatus);
+    if (launcherStatus != ACLNN_SUCCESS) {
+        // L0 has reported the actual launcher status and phase.
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
     for (const aclTensor *tensor : result) {
         if (!(tensor != nullptr)) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(

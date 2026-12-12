@@ -1,6 +1,7 @@
 #include "op_common/log/log.h"
 #include "chunk_kda_bwd_finalize.h"
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "opdev/make_op_executor.h"
@@ -26,7 +27,7 @@ const std::array<const aclTensor *, 7> ChunkKdaBwdFinalize(
     const aclTensor *dqOut, const aclTensor *dkOut, const aclTensor *dvOut,
     const aclTensor *dBetaOut, const aclTensor *dGOut,
     const aclTensor *dALogOut, const aclTensor *dDtBiasOut,
-    aclOpExecutor *executor, const char *modelLayout)
+    aclOpExecutor *executor, const char *modelLayout, aclnnStatus *launcherStatus)
 {
     L0_DFX(ChunkKdaBwdFinalize,
            q, k, v, gk, rawG, beta, aLog, dtBias, akk,
@@ -44,14 +45,7 @@ const std::array<const aclTensor *, 7> ChunkKdaBwdFinalize(
             "actual=true; expected false unless use_beta_sigmoid_in_kernel=true");
             return empty;
     }
-#ifndef KDA_BWD_STAGES_ARCH22
-    if (useBetaSigmoidInKernel) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            "ChunkKdaBwdFinalize", "use_beta_sigmoid_in_kernel",
-            "actual=true; expected false (reserved but not supported on the current platform)");
-        return empty;
-    }
-#endif
+
     if (!q || !k || !v || !gk || !beta || !h || !outputLayout ||
         (!cuSeqlensOptional && chunkIndicesOptional)) return empty;
     const size_t rank = q->GetViewShape().GetDimNum();
@@ -120,10 +114,14 @@ const std::array<const aclTensor *, 7> ChunkKdaBwdFinalize(
                 useGateInKernel, useExp2, stateVFirst,
                 useBetaSigmoidInKernel, allowNegEigval, outputLayout, modelLayout));
     if (ret != ACLNN_SUCCESS) {
+        if (launcherStatus != nullptr) {
+            *launcherStatus = ret;
+        }
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            "ChunkKdaBwdFinalize", "Kernel Launch",
-            "kernel launch failed");
-        return {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+            "ChunkKdaBwdFinalize", "ADD_TO_LAUNCHER_LIST_AICORE",
+            "failed to enqueue ChunkKdaBwdFinalize, actual=" + std::to_string(ret) +
+                ", expected=ACLNN_SUCCESS (" + std::to_string(ACLNN_SUCCESS) + "), output_layout=" + outputLayout);
+        return empty;
     }
     return requested;
 }

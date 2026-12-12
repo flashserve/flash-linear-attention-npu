@@ -14,8 +14,9 @@ template <typename BetaT>
 class ChunkKdaBwdFinalizeVector {
 public:
     __aicore__ inline void Init(GM_ADDR k, GM_ADDR gk, GM_ADDR h, GM_ADDR dh, GM_ADDR akk, GM_ADDR workspace,
-                                AscendC::LocalTensor<uint8_t> ub, AscendC::TPipe *pipe, const FinalizeTilingData &tiling)
+                                AscendC::LocalTensor<uint8_t> ub, AscendC::TPipe *pipe, const FinalizeTilingData &tiling, const GvaExecution *gva = nullptr)
     {
+        gva_ = gva;
         modelTiling_ = &tiling;
         akk_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(akk));
         k_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(k));
@@ -94,7 +95,7 @@ public:
 
         // Retain k, exp2_gk and gk_last in their final resident addresses.
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(inputFree_[0]);
-        LoadModel(kSaved, k_, tokenOffset / HEAD_DIM, rows, modelTiling_->qkTokenMajor);
+        LoadModel(kSaved, k_, QkToken(tokenOffset / HEAD_DIM), rows, modelTiling_->qkTokenMajor, gva_ ? gva_->qkHeads : tilingHeads());
         AscendC::DataCopy(gLast, gk_[tokenOffset + (rows - 1) * HEAD_DIM], HEAD_DIM);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(inputReady_[0]);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(inputReady_[0]);
@@ -495,8 +496,8 @@ public:
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(inputFree_[0]);
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(inputFree_[0]);
             }
-            LoadModel(ub_.ReinterpretCast<bfloat16_t>(), q_, token, CHUNK_SIZE, modelTiling_->qkTokenMajor);
-            LoadModel(ub_[UB_K].ReinterpretCast<bfloat16_t>(), k_, token, CHUNK_SIZE, modelTiling_->qkTokenMajor);
+            LoadModel(ub_.ReinterpretCast<bfloat16_t>(), q_, QkToken(token), CHUNK_SIZE, modelTiling_->qkTokenMajor, gva_ ? gva_->qkHeads : tilingHeads());
+            LoadModel(ub_[UB_K].ReinterpretCast<bfloat16_t>(), k_, QkToken(token), CHUNK_SIZE, modelTiling_->qkTokenMajor, gva_ ? gva_->qkHeads : tilingHeads());
             AscendC::DataCopy(ub_[UB_EXP2_GK].ReinterpretCast<float>(), gk_[token * HEAD_DIM], CHUNK_SIZE * HEAD_DIM);
             for (uint32_t slot = 0; slot < 2; ++slot) {
                 slotFree[slot] = pipe_->AllocEventID<AscendC::HardEvent::MTE3_MTE2>();
@@ -743,8 +744,8 @@ public:
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(inputFree_[0]);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(inputFree_[0]);
         if constexpr (!FULL_CHUNK || CAPTURE || !FINALIZE_K) {
-            LoadModel(q, q_, token, rows, modelTiling_->qkTokenMajor);
-            LoadModel(k, k_, token, rows, modelTiling_->qkTokenMajor);
+            LoadModel(q, q_, QkToken(token), rows, modelTiling_->qkTokenMajor, gva_ ? gva_->qkHeads : tilingHeads());
+            LoadModel(k, k_, QkToken(token), rows, modelTiling_->qkTokenMajor, gva_ ? gva_->qkHeads : tilingHeads());
             AscendC::DataCopy(g, gk_[token * HEAD_DIM], rows * HEAD_DIM);
         } // Full production chunks retain q/k/gk from Stage 5.
         AscendC::Brcb(broadcast, ub_[UB_BETA].ReinterpretCast<float>(), 8, {1, 8});
@@ -1141,9 +1142,9 @@ public:
         }
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(inputFree_[0]);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(inputFree_[0]);
-        if constexpr (Q_NORM) {
-            AscendC::DataCopyPad(rstd, qRstd_[token + start], {1, (end - start) * 4U, 0, 0, 0}, {true, 0, 0, 0.0f});
-        }
+        if constexpr (Q_NORM) { if (!gva_) {
+            AscendC::DataCopyPad(rstd, qRstd_[QkToken(token + start)], {1, (end - start) * 4U, 0, 0, 0}, {true, 0, 0, 0.0f});
+        }}
         for (uint32_t slot = 0; slot < 2; ++slot) {
             auto input = ub_[(88 + slot * 24) * 1024].ReinterpretCast<float>();
             const uint32_t first = start + slot * ROWS;
@@ -1206,7 +1207,7 @@ public:
                 AscendC::Mul(product, query, local, active * HEAD_DIM);
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Add(dg, dg, product, active * HEAD_DIM);
-                if constexpr (Q_NORM) {
+                if constexpr (Q_NORM) { if (!gva_) {
                     AscendC::PipeBarrier<PIPE_V>();
                     AscendC::Mul(product, dq, query, active * HEAD_DIM);
                     AscendC::PipeBarrier<PIPE_V>();
@@ -1226,6 +1227,8 @@ public:
                     AscendC::Mul(dq, dq, rowScale, 64, active, {1, 1, 0, 16, 16, 1});
                     AscendC::Mul(dq[64], dq[64], rowScale, 64, active, {1, 1, 0, 16, 16, 1});
                 }
+                }
+                if (gva_) Accumulate(dq, product, core, first, active, false);
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Cast(packed, dq, AscendC::RoundMode::CAST_RINT, active * HEAD_DIM);
             }
@@ -1241,7 +1244,7 @@ public:
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(outputReady_[slot]);
             AscendC::DataCopy(dqBase[first * HEAD_DIM], dq, ELEMENTS);
             AscendC::DataCopy(dgBase[first * HEAD_DIM], dg, ELEMENTS);
-            if (active != 0) {
+            if (active != 0 && !gva_) {
                 if (tiling.outputTokenMajor) {
                     const uint64_t dst = (static_cast<uint64_t>(batch) * tiling.tokens + chunk.tokenStart + first) *
                                              tiling.heads * HEAD_DIM +
@@ -1293,10 +1296,10 @@ public:
         AscendC::DataCopy(bias, dtBias_[head * HEAD_DIM], HEAD_DIM);
         AscendC::DataCopyPad(scalar, aLog_[head], {1, sizeof(float), 0, 0, 0},
                              {true, 0, 0, 0.0f});
-        if constexpr (K_NORM) {
-            AscendC::DataCopyPad(ub_[UB11_RSTD].ReinterpretCast<float>(), kRstd_[token], {1, rows * 4, 0, 0, 0},
+        if constexpr (K_NORM) { if (!gva_) {
+            AscendC::DataCopyPad(ub_[UB11_RSTD].ReinterpretCast<float>(), kRstd_[QkToken(token)], {1, rows * 4, 0, 0, 0},
                                  {true, 0, 0, 0.0f});
-        }
+        }}
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(inputReady_[0]);
         AscendC::Duplicate(ub_[UB11_SUFFIX].ReinterpretCast<float>(), 0.0f, HEAD_DIM + PARTIAL_FLOATS);
         if (tail_.betaMode == 0) {
@@ -1482,7 +1485,7 @@ public:
                 AscendC::Mul(product[64], queryTile[64], rowScale, 64, active, {1, 1, 0, 16, 16, 1});
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Add(dk, dk, product, count);
-                if constexpr (K_NORM) {
+                if constexpr (K_NORM) { if (!gva_) {
                     AscendC::PipeBarrier<PIPE_V>();
                     AscendC::Mul(product, dk, key, count);
                     AscendC::PipeBarrier<PIPE_V>();
@@ -1501,7 +1504,7 @@ public:
                     AscendC::PipeBarrier<PIPE_V>();
                     AscendC::Mul(dk, dk, rowScale, 64, active, {1, 1, 0, 16, 16, 1});
                     AscendC::Mul(dk[64], dk[64], rowScale, 64, active, {1, 1, 0, 16, 16, 1});
-                }
+                }}
                 AscendC::PipeBarrier<PIPE_V>();
                 if constexpr (!COMPACT) {
                     AscendC::Cast(packedDk, dk, AscendC::RoundMode::CAST_RINT, count);
@@ -1652,6 +1655,7 @@ public:
                 // db_base already has zero padding from Stage 5; valid-lane math preserves it.
             }
             AscendC::PipeBarrier<PIPE_V>();
+            if (gva_ && active) Accumulate(dk, product, core, first, active, true);
             if constexpr (COMPACT) {
                 // The derivative's final read is complete; right now holds packed dk.
                 AscendC::Cast(packedDk, dk, AscendC::RoundMode::CAST_RINT, E);
@@ -1679,7 +1683,7 @@ public:
                 const int64_t outputToken = tiling.gateOutputTokenMajor ?
                     ((batch * tiling.tokens + chunk.tokenStart + first) * tiling.heads + head) : token + first;
                 const uint32_t outputStride = tiling.gateOutputTokenMajor ? tiling.heads - 1 : 0;
-                if (tiling.outputTokenMajor) {
+                if (!gva_ && tiling.outputTokenMajor) {
                     const uint64_t dst = (static_cast<uint64_t>(batch) * tiling.tokens + chunk.tokenStart + first) *
                                              tiling.heads * HEAD_DIM +
                                          static_cast<uint64_t>(head) * HEAD_DIM;
@@ -1687,7 +1691,7 @@ public:
                                          {static_cast<uint16_t>(active), HEAD_DIM * sizeof(bfloat16_t), 0,
                                           static_cast<uint32_t>((tiling.heads - 1) * HEAD_DIM * sizeof(bfloat16_t)),
                                           0});
-                } else {
+                } else if (!gva_) {
                     AscendC::DataCopy(dk_[(token + first) * HEAD_DIM], packedDk, active * HEAD_DIM);
                 }
                 constexpr uint32_t gateBytes = HEAD_DIM * sizeof(DTYPE_D_G);
@@ -1752,19 +1756,57 @@ public:
     }
 
 private:
+    const GvaExecution *gva_ = nullptr;
+    __aicore__ inline int64_t tilingHeads() const { return modelTiling_->heads; }
+    __aicore__ inline int64_t QkToken(int64_t token) const {
+        if (!gva_) return token;
+        const auto &t = *modelTiling_;
+        const int64_t bh = token / t.tokens;
+        return ((bh / t.heads) * gva_->qkHeads + (bh % t.heads) / gva_->ratio) * t.tokens + token % t.tokens;
+    }
+    __aicore__ inline void Accumulate(AscendC::LocalTensor<float> value,
+        AscendC::LocalTensor<float> temporary, uint32_t core, uint32_t first,
+        uint32_t rows, bool key) {
+        const auto inputReady = pipe_->AllocEventID<AscendC::HardEvent::MTE2_V>();
+        const auto inputFree = pipe_->AllocEventID<AscendC::HardEvent::V_MTE2>();
+        const auto outputReady = pipe_->AllocEventID<AscendC::HardEvent::V_MTE3>();
+        const auto outputFree = pipe_->AllocEventID<AscendC::HardEvent::MTE3_V>();
+        AscendC::GlobalTensor<float> scratch;
+        scratch.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(workspace_ + gva_->accumOffset +
+            static_cast<uint64_t>(core) * GVA_ACCUM_BYTES + (key ? 32768 : 0)));
+        if (!gva_->firstValue) {
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(inputFree);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(inputFree);
+            AscendC::DataCopy(temporary, scratch[first * HEAD_DIM], rows * HEAD_DIM);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(inputReady);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(inputReady);
+            AscendC::Add(value, value, temporary, rows * HEAD_DIM);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(outputReady);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(outputReady);
+        AscendC::DataCopy(scratch[first * HEAD_DIM], value, rows * HEAD_DIM);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputFree);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputFree);
+        pipe_->ReleaseEventID<AscendC::HardEvent::MTE2_V>(inputReady);
+        pipe_->ReleaseEventID<AscendC::HardEvent::V_MTE2>(inputFree);
+        pipe_->ReleaseEventID<AscendC::HardEvent::V_MTE3>(outputReady);
+        pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_V>(outputFree);
+    }
     const FinalizeTilingData *modelTiling_ = nullptr;
     template <typename T>
     __aicore__ inline void LoadModel(AscendC::LocalTensor<T> dst, AscendC::GlobalTensor<T> src,
-                                     int64_t token, uint32_t rows, bool tokenMajor)
+                                     int64_t token, uint32_t rows, bool tokenMajor, int64_t heads = 0)
     {
         if (!rows) return;
         if (!tokenMajor) { AscendC::DataCopy(dst, src[token * HEAD_DIM], rows * HEAD_DIM); return; }
         const auto &t = *modelTiling_;
+        if (!heads) heads = t.heads;
         const int64_t batchHead = token / t.tokens, pos = token % t.tokens;
-        const int64_t off = ((batchHead / t.heads * t.tokens + pos) * t.heads + batchHead % t.heads) * HEAD_DIM;
+        const int64_t off = ((batchHead / heads * t.tokens + pos) * heads + batchHead % heads) * HEAD_DIM;
         AscendC::DataCopyPad(dst, src[off],
             {static_cast<uint16_t>(rows), HEAD_DIM * sizeof(T),
-             static_cast<uint32_t>((t.heads - 1) * HEAD_DIM * sizeof(T)), 0, 0}, {false,0,0,static_cast<T>(0)});
+             static_cast<uint32_t>((heads - 1) * HEAD_DIM * sizeof(T)), 0, 0}, {false,0,0,static_cast<T>(0)});
     }
     template <bool COMPACT>
     __aicore__ inline void ExpandRawGate(AscendC::LocalTensor<float> raw, uint32_t count)
@@ -1817,8 +1859,8 @@ private:
             if (rows != 0) {
                 AscendC::DataCopy(input, gk_[(token + first) * HEAD_DIM], rows * HEAD_DIM);
                 AscendC::DataCopy(input[3 * ELEMENTS], dqRaw_[(token + first) * HEAD_DIM], rows * HEAD_DIM);
-                LoadModel(input[4 * ELEMENTS].ReinterpretCast<bfloat16_t>(), k_, token + first, rows, modelTiling_->qkTokenMajor);
-                LoadModel(input[4 * ELEMENTS].ReinterpretCast<bfloat16_t>()[ELEMENTS], q_, token + first, rows, modelTiling_->qkTokenMajor);
+                LoadModel(input[4 * ELEMENTS].ReinterpretCast<bfloat16_t>(), k_, QkToken(token + first), rows, modelTiling_->qkTokenMajor, gva_ ? gva_->qkHeads : tilingHeads());
+                LoadModel(input[4 * ELEMENTS].ReinterpretCast<bfloat16_t>()[ELEMENTS], q_, QkToken(token + first), rows, modelTiling_->qkTokenMajor, gva_ ? gva_->qkHeads : tilingHeads());
             }
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(inputReady_[slot]);

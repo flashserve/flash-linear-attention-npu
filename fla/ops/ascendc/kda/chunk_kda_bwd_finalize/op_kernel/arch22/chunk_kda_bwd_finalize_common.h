@@ -128,6 +128,25 @@ struct FinalizeTilingData {
     uint64_t partialOffset = 0;
 };
 
+// Independent GVA raw ABI. The legacy 88-byte payload is unchanged.
+constexpr uint64_t GVA_TILING_KEY = 103;
+constexpr uint32_t GVA_ACCUM_BYTES = 65536;
+struct GvaTilingData {
+    FinalizeTilingData base;
+    int64_t qkHeads;
+    int64_t headRatio;
+    uint64_t accumOffset;
+};
+struct GvaExecution {
+    int64_t firstHead;
+    int64_t chunkIndex;
+    int64_t qkHeads;
+    int64_t ratio;
+    uint64_t accumOffset;
+    bool firstValue;
+};
+static_assert(sizeof(GvaTilingData) == 112);
+
 struct FinalizeTailArgs {
     uint64_t rawG = 0, aLog = 0, dtBias = 0, kRstd = 0;
     uint64_t dk = 0, dg = 0, db = 0, partial = 0, dALog = 0, dDtBias = 0;

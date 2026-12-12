@@ -32,6 +32,45 @@ __simd_callee__ inline void FinalizeCastBf16(
     Cast<bfloat16_t, float, KDA_FINALIZE_FP32_TO_BF16_RNE>(dst, even, mask);
 }
 
+
+__simd_vf__ inline void FinalizeGvaSumVF(
+    __ubuf__ float *sum, __ubuf__ float *previous,
+    __ubuf__ bfloat16_t *out, __ubuf__ bfloat16_t *q,
+    __ubuf__ float *rstd, uint16_t rows, uint32_t addPrevious, uint32_t finish, uint32_t norm)
+{
+    LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+    MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+    MaskReg bfMask = CreateMask<half, MaskPattern::ALL>();
+    for (uint16_t row=0; row<rows; ++row) {
+        uint32_t off=row*KDA_FINALIZE_DIM;
+        RegTensor<float> a,b,x,y;
+        LoadAlign<float,LoadDist::DIST_DINTLV_B32>(a,b,sum+off);
+        if (addPrevious) {
+            LoadAlign<float,LoadDist::DIST_DINTLV_B32>(x,y,previous+off);
+            Add(a,a,x,mask); Add(b,b,y,mask);
+        }
+        StoreAlign<float,StoreDist::DIST_INTLV_B32>(sum+off,a,b,mask);
+        if (finish) {
+            if (norm) {
+                RegTensor<bfloat16_t> qb;
+                RegTensor<float> q0,q1,dot,p0,p1,br,rs;
+                LoadIn<bfloat16_t,false>(qb,q+off);
+                CastHalf2Float<bfloat16_t>(q0,q1,qb,bfMask);
+                Mul(p0,a,q0,mask); Mul(p1,b,q1,mask);
+                Add(p0,p0,p1,mask); ReduceSum(dot,p0,mask);
+                Duplicate(br,dot,mask);
+                Mul(p0,q0,br,mask); Mul(p1,q1,br,mask);
+                Sub(a,a,p0,mask); Sub(b,b,p1,mask);
+                DataCopy<float,LoadDist::DIST_BRC_B32>(rs,rstd+row);
+                Mul(a,a,rs,mask); Mul(b,b,rs,mask);
+            }
+            RegTensor<bfloat16_t> packed;
+            FinalizeCastBf16(packed,a,b,mask);
+            StoreAlign(out+off,packed,bfMask);
+        }
+    }
+}
+
 // Cast ZERO places one BF16 value in each 32-bit lane. Pack the 64
 // values in registers, then scatter them into a 64-row NZ plane.
 __simd_callee__ inline void FinalizeStoreNz64(
@@ -659,7 +698,7 @@ __simd_vf__ inline void FinalizeStage7VF(
     __ubuf__ float *dqLocalRaw, __ubuf__ float *dqBase,
     __ubuf__ float *g, __ubuf__ float *center, __ubuf__ bfloat16_t *q,
     __ubuf__ float *qRstd, uint32_t hasQkL2Norm, uint16_t validRows,
-    __ubuf__ float *diagonal, __ubuf__ bfloat16_t *k, __ubuf__ float *bandExp)
+    __ubuf__ float *diagonal, __ubuf__ bfloat16_t *k, __ubuf__ float *bandExp, uint32_t retainGva)
 {
     LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
     MaskReg fpMask = CreateMask<float, MaskPattern::ALL>();
@@ -727,6 +766,9 @@ __simd_vf__ inline void FinalizeStage7VF(
         Add(dq0, dq0, k0, fpMask);
         Add(dq1, dq1, k1, fpMask);
 
+        if (retainGva) {
+            StoreAlign<float, StoreDist::DIST_INTLV_B32>(dqBase + offset, dq0, dq1, fpMask);
+        }
         if (hasQkL2Norm != 0U) {
             RegTensor<float> dot;
             RegTensor<float> rstd;
@@ -824,7 +866,8 @@ __simd_vf__ inline void FinalizeStage10VF(
     __ubuf__ float *delta, __ubuf__ float *base,
     __ubuf__ float *dbDelta, __ubuf__ float *dbBase,
     __ubuf__ bfloat16_t *k, __ubuf__ float *rstd,
-    uint32_t hasNorm, uint16_t rows)
+    uint32_t hasNorm, uint16_t rows, uint32_t retainGva,
+    __ubuf__ BetaT *beta, uint32_t betaMode)
 {
     LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
     MaskReg mask = CreateMask<float, MaskPattern::ALL>();
@@ -844,6 +887,10 @@ __simd_vf__ inline void FinalizeStage10VF(
         Add(dB0, dB0, bB0, mask);
         Add(dA1, dA1, bA1, mask);
         Add(dB1, dB1, bB1, mask);
+        if (retainGva) {
+            StoreAlign<float, StoreDist::DIST_INTLV_B32>(base + offsetA, dA0, dA1, mask);
+            StoreAlign<float, StoreDist::DIST_INTLV_B32>(base + offsetB, dB0, dB1, mask);
+        }
         if (hasNorm != 0U) {
             RegTensor<bfloat16_t> kbA, kbB;
             RegTensor<float> kA0, kA1, pA0, pA1, dotA, rsA;
@@ -895,6 +942,9 @@ __simd_vf__ inline void FinalizeStage10VF(
         LoadAlign<float, LoadDist::DIST_DINTLV_B32>(b0, b1, base + offset);
         Add(d0, d0, b0, mask);
         Add(d1, d1, b1, mask);
+        if (retainGva) {
+            StoreAlign<float, StoreDist::DIST_INTLV_B32>(base + offset, d0, d1, mask);
+        }
         if (hasNorm != 0U) {
             RegTensor<bfloat16_t> kb;
             RegTensor<float> k0, k1, p0, p1, dot, rs;
@@ -929,6 +979,21 @@ __simd_vf__ inline void FinalizeStage10VF(
         DataCopy<float, LoadDist::DIST_BRC_B32>(db, dbBase + row);
         DataCopy<float, LoadDist::DIST_BRC_B32>(deltaB, dbDelta + row);
         Add(db, db, deltaB, scalarMask);
+        if (betaMode) {
+            RegTensor<float> be, factor;
+            if constexpr (AscendC::IsSameType<BetaT, float>::value) {
+                DataCopy<float, LoadDist::DIST_BRC_B32>(be, beta + row);
+            } else {
+                RegTensor<bfloat16_t> bb;
+                DataCopy<bfloat16_t, LoadDist::DIST_BRC_B16>(bb, beta + row);
+                RegTensor<float> odd;
+                CastHalf2Float<bfloat16_t>(be, odd, bb, bfMask);
+            }
+            Muls(factor, be, betaMode == 2 ? -0.5f : -1.0f, scalarMask);
+            Adds(factor, factor, 1.0f, scalarMask);
+            Mul(db, db, be, scalarMask);
+            Mul(db, db, factor, scalarMask);
+        }
         if constexpr (AscendC::IsSameType<BetaT, float>::value) {
             StoreAlign(dbOut + row * 8, db, scalarMask);
         } else {
@@ -1122,11 +1187,15 @@ public:
         uint64_t generation = 0;
         uint64_t groupGeneration = 0;
         for (int64_t workTask = logicalCore; workTask < tiling_->workTaskNum;
-             workTask += coreNum, ++groupGeneration) {
+             workTask += coreNum) {
             const int64_t headWindow = workTask / tiling_->chunkTaskNum;
             const int64_t chunkTask = workTask - headWindow * tiling_->chunkTaskNum;
-            const int64_t headBegin = headWindow * KDA_FINALIZE_HEADS_PER_WINDOW;
-            const int64_t headEnd = FinalizeMin(
+            const bool gva = tiling_->NQ != tiling_->NV;
+            const int64_t ratio = gva ? tiling_->NV / tiling_->NQ : 1;
+            for (int64_t r = 0; r < ratio; ++r, ++groupGeneration) {
+            const int64_t headBegin = gva ? headWindow * ratio + r :
+                headWindow * KDA_FINALIZE_HEADS_PER_WINDOW;
+            const int64_t headEnd = gva ? headBegin + 1 : FinalizeMin(
                 headBegin + KDA_FINALIZE_HEADS_PER_WINDOW, tiling_->NV);
             FinalizeChunkInfo chunk;
             ResolveFinalizeChunk(chunkTask, cuSeqlens_, chunkIndices_, *tiling_, chunk);
@@ -1153,7 +1222,7 @@ public:
             // heads and alternates its two physical UB slots.
             for (int64_t head = headBegin; head < headEnd; ++head, ++generation) {
                 const uint32_t owner = static_cast<uint32_t>(head - headBegin);
-                const uint32_t aiv = static_cast<uint32_t>(generation & 1U);
+                const uint32_t aiv = static_cast<uint32_t>(gva ? 0U : (generation & 1U));
                 if (aiv != subBlockIdx_) {
                     continue;
                 }
@@ -1168,7 +1237,7 @@ public:
 
             generation -= static_cast<uint64_t>(headEnd - headBegin);
             for (int64_t head = headBegin; head < headEnd; ++head, ++generation) {
-                if ((generation & 1U) != subBlockIdx_) continue;
+                if ((gva ? 0U : (generation & 1U)) != subBlockIdx_) continue;
                 const uint32_t slot = static_cast<uint32_t>((generation >> 1U) & 1U);
                 AscendC::CrossCoreSetFlag<KDA_FINALIZE_CROSS_MODE, PIPE_MTE3>(
                     KDA_FINALIZE_ZV_FREE_BASE + slot);
@@ -1180,7 +1249,7 @@ public:
 
             generation -= static_cast<uint64_t>(headEnd - headBegin);
             for (int64_t head = headBegin; head < headEnd; ++head, ++generation) {
-                if ((generation & 1U) != subBlockIdx_) continue;
+                if ((gva ? 0U : (generation & 1U)) != subBlockIdx_) continue;
                 const uint32_t slot = static_cast<uint32_t>((generation >> 1U) & 1U);
                 RunDwResidual(static_cast<uint32_t>(head - headBegin), slot);
             }
@@ -1188,7 +1257,7 @@ public:
             generation -= static_cast<uint64_t>(headEnd - headBegin);
             for (int64_t head = headBegin; head < headEnd; ++head, ++generation) {
                 const uint32_t owner = static_cast<uint32_t>(head - headBegin);
-                const uint32_t aiv = static_cast<uint32_t>(generation & 1U);
+                const uint32_t aiv = static_cast<uint32_t>(gva ? 0U : (generation & 1U));
                 if (aiv != subBlockIdx_) {
                     continue;
                 }
@@ -1198,7 +1267,7 @@ public:
 
             generation -= static_cast<uint64_t>(headEnd - headBegin);
             for (int64_t head = headBegin; head < headEnd; ++head, ++generation) {
-                if ((generation & 1U) != subBlockIdx_) continue;
+                if ((gva ? 0U : (generation & 1U)) != subBlockIdx_) continue;
                 const uint32_t slot = static_cast<uint32_t>((generation >> 1U) & 1U);
                 RunTzaResidual(static_cast<uint32_t>(head - headBegin), slot);
             }
@@ -1211,7 +1280,7 @@ public:
                  rowBegin += KDA_FINALIZE_INTRA_ROWS) {
                 generation -= static_cast<uint64_t>(headEnd - headBegin);
                 for (int64_t head = headBegin; head < headEnd; ++head, ++generation) {
-                    if ((generation & 1U) != subBlockIdx_) continue;
+                    if ((gva ? 0U : (generation & 1U)) != subBlockIdx_) continue;
                     const uint32_t slot = static_cast<uint32_t>((generation >> 1U) & 1U);
                     const uint32_t owner = static_cast<uint32_t>(head - headBegin);
                     RunStage5(chunk, head, owner, slot, rowBegin);
@@ -1221,7 +1290,7 @@ public:
             }
             generation -= static_cast<uint64_t>(headEnd - headBegin);
             for (int64_t head = headBegin; head < headEnd; ++head, ++generation) {
-                if ((generation & 1U) != subBlockIdx_) continue;
+                if ((gva ? 0U : (generation & 1U)) != subBlockIdx_) continue;
                 const uint32_t slot = static_cast<uint32_t>((generation >> 1U) & 1U);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(mte3ToMte2_[slot]);
                 RunStage11(chunk, chunkTask, head);
@@ -1230,6 +1299,7 @@ public:
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(stage7Mte3ToMte2_);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(stage7Mte3ToMte2_);
         }
+        } // value heads in this HK group
         for (uint32_t slot = 0; slot < KDA_FINALIZE_AIV_SLOTS; ++slot) {
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(mte3ToMte2_[slot]);
         }
@@ -1241,22 +1311,23 @@ public:
 
 private:
     // Load one head's model rows directly into the existing dense UB tile.
+    // headCount must match the head-major offset and the source tensor.
     template <typename T>
     __aicore__ inline void LoadModelRows(
         AscendC::LocalTensor<T> dst, const AscendC::GlobalTensor<T> &src,
-        int64_t headOffset, uint32_t elems, bool tokenMajor)
+        int64_t headOffset, uint32_t elems, bool tokenMajor, int64_t headCount)
     {
         if (!tokenMajor) {
             AscendC::DataCopy(dst, src[headOffset], elems);
             return;
         }
         const int64_t flat = headOffset / KDA_FINALIZE_DIM;
-        const int64_t batch = flat / (tiling_->NV * tiling_->T);
-        const int64_t head = (flat / tiling_->T) % tiling_->NV;
-        const int64_t offset = ((batch * tiling_->T + flat % tiling_->T) * tiling_->NV + head) * KDA_FINALIZE_DIM;
+        const int64_t batch = flat / (headCount * tiling_->T);
+        const int64_t head = (flat / tiling_->T) % headCount;
+        const int64_t offset = ((batch * tiling_->T + flat % tiling_->T) * headCount + head) * KDA_FINALIZE_DIM;
         AscendC::DataCopyPad(dst, src[offset], AscendC::DataCopyExtParams{
             static_cast<uint16_t>(elems / KDA_FINALIZE_DIM), KDA_FINALIZE_DIM * sizeof(T),
-            static_cast<uint32_t>((tiling_->NV - 1) * KDA_FINALIZE_DIM * sizeof(T)), 0, 0},
+            static_cast<uint32_t>((headCount - 1) * KDA_FINALIZE_DIM * sizeof(T)), 0, 0},
             AscendC::DataCopyPadExtParams<T>{false, 0, 0, static_cast<T>(0)});
     }
 
@@ -1274,7 +1345,7 @@ private:
         auto db = UbBytes(163 * 1024).ReinterpretCast<float>();
         const int64_t token = FinalizeTokenOffset(*tiling_, chunk, head, KDA_FINALIZE_DIM);
         const uint32_t elems = chunk.validRows * KDA_FINALIZE_DIM;
-        LoadModelRows(raw, rawG_, token, elems, tiling_->rawTokenMajor);
+        LoadModelRows(raw, rawG_, token, elems, tiling_->rawTokenMajor, tiling_->NV);
         AscendC::DataCopy(bias, dtBias_[head * KDA_FINALIZE_DIM], KDA_FINALIZE_DIM);
         AscendC::DataCopyPad(log, aLog_[head],
             AscendC::DataCopyExtParams{1, sizeof(float), 0, 0, 0},
@@ -1382,7 +1453,8 @@ private:
         const int64_t token = FinalizeTokenOffset(*tiling_, chunk, head, KDA_FINALIZE_DIM);
         const int64_t hState = FinalizeHOffset(*tiling_, chunk, head);
         const int64_t state = FinalizeDhOffset(*tiling_, chunk, head);
-        LoadModelRows(kUb, k_, token, chunk.validRows * KDA_FINALIZE_DIM, tiling_->qkTokenMajor);
+        LoadModelRows(kUb, k_, FinalizeQkOffset(*tiling_, chunk, head, KDA_FINALIZE_DIM),
+            chunk.validRows * KDA_FINALIZE_DIM, tiling_->qkTokenMajor, tiling_->NQ);
         AscendC::DataCopy(gkUb, gk_[token], chunk.validRows * KDA_FINALIZE_DIM);
         AscendC::DataCopy(hUb, h_[hState], KDA_FINALIZE_STATE_ELEMS);
         AscendC::DataCopy(dhUb, dh_[state], KDA_FINALIZE_STATE_ELEMS);
@@ -1442,7 +1514,8 @@ private:
             0,
             static_cast<DTYPE_BETA>(0)};
         AscendC::DataCopyPad(betaUb, beta_[betaOffset], betaCopy, betaPad);
-        LoadModelRows(qUb, q_, token, chunk.validRows * KDA_FINALIZE_DIM, tiling_->qkTokenMajor);
+        LoadModelRows(qUb, q_, FinalizeQkOffset(*tiling_, chunk, head, KDA_FINALIZE_DIM),
+            chunk.validRows * KDA_FINALIZE_DIM, tiling_->qkTokenMajor, tiling_->NQ);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[slot]);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[slot]);
         FinalizeStage2VF(
@@ -1621,7 +1694,7 @@ private:
         AscendC::DataCopy(dkState, wsDkState[offset], elems);
         AscendC::DataCopy(dvb, wsDvb[offset], elems);
         AscendC::DataCopy(dqRaw, dqRaw_[token + offset], elems);
-        LoadModelRows(v, v_, token + offset, elems, tiling_->vTokenMajor);
+        LoadModelRows(v, v_, token + offset, elems, tiling_->vTokenMajor, tiling_->NV);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[slot]);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[slot]);
         FinalizeStage3VF(
@@ -1716,8 +1789,8 @@ private:
         const AscendC::DataCopyExtParams scalarCopy{1, static_cast<uint32_t>(rows * sizeof(float)), 0, 0, 0};
         const AscendC::DataCopyPadExtParams<float> scalarPad{false, 0, 0, 0.0f};
         if (tiling_->hasQkL2Norm != 0U) {
-            AscendC::DataCopyPad(qRstd, qRstd_[token / KDA_FINALIZE_DIM], scalarCopy, scalarPad);
-            AscendC::DataCopyPad(kRstd, kRstd_[token / KDA_FINALIZE_DIM], scalarCopy, scalarPad);
+            AscendC::DataCopyPad(qRstd, qRstd_[FinalizeQkOffset(*tiling_, chunk, head, 1) + rowBegin], scalarCopy, scalarPad);
+            AscendC::DataCopyPad(kRstd, kRstd_[FinalizeQkOffset(*tiling_, chunk, head, 1) + rowBegin], scalarCopy, scalarPad);
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[slot]);
         // Issue the cube handshake before draining MTE2 so the load latency
@@ -1735,10 +1808,10 @@ private:
             reinterpret_cast<__ubuf__ float *>(g.GetPhyAddr()),
             reinterpret_cast<__ubuf__ float *>(center.GetPhyAddr()),
             reinterpret_cast<__ubuf__ bfloat16_t *>(q.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float *>(qRstd.GetPhyAddr()), tiling_->hasQkL2Norm, rows,
+            reinterpret_cast<__ubuf__ float *>(qRstd.GetPhyAddr()), tiling_->NQ != tiling_->NV ? 0U : tiling_->hasQkL2Norm, rows,
             reinterpret_cast<__ubuf__ float *>(diagonal.GetPhyAddr()),
             reinterpret_cast<__ubuf__ bfloat16_t *>(k.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float *>(bandExp.GetPhyAddr()));
+            reinterpret_cast<__ubuf__ float *>(bandExp.GetPhyAddr()), tiling_->NQ != tiling_->NV);
         // Drain the slice's dv egress out of the right area before KE_READY
         // lets cube Stage8 rewrite it.
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(stage3Mte3ToV_);
@@ -1762,7 +1835,48 @@ private:
             reinterpret_cast<__ubuf__ float *>(dbDelta.GetPhyAddr()),
             reinterpret_cast<__ubuf__ float *>(dbBase.GetPhyAddr()),
             reinterpret_cast<__ubuf__ bfloat16_t *>(k.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float *>(kRstd.GetPhyAddr()), tiling_->hasQkL2Norm, rows);
+            reinterpret_cast<__ubuf__ float *>(kRstd.GetPhyAddr()), tiling_->NQ != tiling_->NV ? 0U : tiling_->hasQkL2Norm, rows,
+            tiling_->NQ != tiling_->NV, reinterpret_cast<__ubuf__ DTYPE_BETA *>(beta.GetPhyAddr()), tiling_->betaMode);
+
+        const bool gva = tiling_->NQ != tiling_->NV;
+        const int64_t ratio = tiling_->NV / tiling_->NQ;
+        const bool finish = !gva || head % ratio == ratio - 1;
+        if (gva) {
+            const uint64_t core = AscendC::GetBlockIdx() / subBlockNum_;
+            const uint64_t scratch = FinalizeWorkspaceSlotBase(core, 0, 1);
+            auto sumQ = workspace_[scratch + rowBegin * KDA_FINALIZE_DIM * sizeof(float)].ReinterpretCast<float>();
+            auto sumK = workspace_[scratch + KDA_FINALIZE_VECTOR_FP32_BYTES + rowBegin * KDA_FINALIZE_DIM * sizeof(float)].ReinterpretCast<float>();
+            auto prevQ = dqOut.ReinterpretCast<float>();
+            auto prevK = dkOut.ReinterpretCast<float>();
+            // Retire all Vector writes before DMA reuses the output/result UB.
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(stateVToMte2_);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(stateVToMte2_);
+            // All Cube users of result/right have retired before these DMAs.
+            if (head % ratio) {
+                AscendC::DataCopy(prevQ, sumQ, elems);
+                AscendC::DataCopy(prevK, sumK, elems);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[slot]);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[slot]);
+            }
+            FinalizeGvaSumVF(
+                reinterpret_cast<__ubuf__ float *>(dqBase.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float *>(prevQ.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(dqOut.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(q.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float *>(qRstd.GetPhyAddr()),
+                rows, head % ratio != 0, finish, tiling_->hasQkL2Norm);
+            FinalizeGvaSumVF(
+                reinterpret_cast<__ubuf__ float *>(dkBase.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float *>(prevK.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(dkOut.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(k.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float *>(kRstd.GetPhyAddr()),
+                rows, head % ratio != 0, finish, tiling_->hasQkL2Norm);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vToMte3_[slot]);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vToMte3_[slot]);
+            AscendC::DataCopy(sumQ, dqBase, elems);
+            AscendC::DataCopy(sumK, dkBase, elems);
+        }
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vToMte3_[slot]);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vToMte3_[slot]);
         const bool tokenMajor = tiling_->outputTokenMajor != 0U;
@@ -1770,8 +1884,17 @@ private:
         const AscendC::DataCopyExtParams matrixCopy{
             static_cast<uint16_t>(rows), KDA_FINALIZE_DIM * sizeof(bfloat16_t), 0,
             tokenMajor ? static_cast<uint32_t>((tiling_->NV - 1) * KDA_FINALIZE_DIM * sizeof(bfloat16_t)) : 0U, 0};
-        AscendC::DataCopyPad(dq_[out], dqOut, matrixCopy);
-        AscendC::DataCopyPad(dk_[out], dkOut, matrixCopy);
+        if (finish) {
+            const int64_t hk = head / ratio;
+            const int64_t tokenIndex = chunk.tokenStart + rowBegin;
+            const uint64_t qkOut = tokenMajor ?
+                ((chunk.b * tiling_->T + tokenIndex) * tiling_->NQ + hk) * KDA_FINALIZE_DIM :
+                ((chunk.b * tiling_->NQ + hk) * tiling_->T + tokenIndex) * KDA_FINALIZE_DIM;
+            auto qkCopy = matrixCopy;
+            qkCopy.dstStride = tokenMajor ? (tiling_->NQ - 1) * KDA_FINALIZE_DIM * sizeof(bfloat16_t) : 0;
+            AscendC::DataCopyPad(dq_[qkOut], dqOut, qkCopy);
+            AscendC::DataCopyPad(dk_[qkOut], dkOut, qkCopy);
+        }
         const bool gateTokenMajor = tiling_->gateOutputTokenMajor != 0U;
         const uint64_t betaOut = FinalizeOutputOffset(*tiling_, chunk, head, rowBegin, 1, gateTokenMajor);
         AscendC::DataCopyPad(dBeta_[betaOut], dbOut, AscendC::DataCopyExtParams{

@@ -97,6 +97,12 @@ public:
         const gert::Shape h = ctx_.h->GetStorageShape();
         const gert::Shape dh = ctx_.dh->GetStorageShape();
         const size_t tokenRank = q.GetDimNum();
+        if (v.GetDimNum() != tokenRank) {
+            OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(ctx_.nodeName, "v.rank,q.rank",
+                std::to_string(v.GetDimNum()) + "," + std::to_string(tokenRank),
+                "GVA_V_RANK_MISMATCH: v rank must match q rank");
+            return ge::GRAPH_FAILED;
+        }
         const size_t scalarRank = tokenRank - 1;
         const size_t stateRank = tokenRank + 1;
         if ((tokenRank != 3 && tokenRank != 4) || k.GetDimNum() != tokenRank ||
@@ -115,7 +121,7 @@ public:
         const size_t base = tokenRank == 3 ? 0 : 1;
         tiling_.B = base == 0 ? 1 : k.GetDim(0);
         tiling_.NQ = q.GetDim(base);
-        tiling_.NV = k.GetDim(base);
+        tiling_.NV = v.GetDim(base);
         tiling_.T = k.GetDim(base + 1);
         tiling_.K = k.GetDim(base + 2);
         tiling_.V = v.GetDim(base + 2);
@@ -140,14 +146,14 @@ public:
             tiling_.totalChunkNum = tiling_.B * tiling_.denseChunkNum;
             tiling_.seqNum = tiling_.B;
         }
-        if (tiling_.B <= 0 || tiling_.NQ != tiling_.NV || tiling_.NV <= 0 ||
-            tiling_.T <= 0 || tiling_.K != 128 || tiling_.V != 128 ||
-            tiling_.totalChunkNum <= 0) {
-            OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(ctx_.nodeName, "K,V,chunkNum",
-                std::to_string(tiling_.K) + "," + std::to_string(tiling_.V) + "," +
-                    std::to_string(tiling_.totalChunkNum),
-                "Finalize v1 requires NQ=NV, K=V=128 and nonempty tensors");
-
+        if (ValidateHeadCounts(tiling_.NQ, k.GetDim(base), tiling_.NV) != ge::GRAPH_SUCCESS) {
+            return ge::GRAPH_FAILED;
+        }
+        if (tiling_.B <= 0 || tiling_.T <= 0 || tiling_.K != 128 || tiling_.V != 128 || tiling_.totalChunkNum <= 0) {
+            OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(ctx_.nodeName, "B,T,K,V,chunks",
+                std::to_string(tiling_.B) + "," + std::to_string(tiling_.T) + "," +
+                std::to_string(tiling_.K) + "," + std::to_string(tiling_.V) + "," + std::to_string(tiling_.totalChunkNum),
+                "requires B,T,chunks>0 and K=V=128");
             return ge::GRAPH_FAILED;
         }
         const int64_t chunks = variable ? tiling_.totalChunkNum : tiling_.denseChunkNum;
@@ -165,9 +171,6 @@ public:
 
             return ge::GRAPH_FAILED;
         }
-        tiling_.chunkTaskNum = tiling_.totalChunkNum;
-        tiling_.headWindowNum = (tiling_.NV + 1) / 2;
-        tiling_.workTaskNum = tiling_.headWindowNum * tiling_.chunkTaskNum;
         tiling_.chunkSize = ctx_.chunkSize;
         tiling_.isVariable = variable ? 1U : 0U;
         tiling_.hasQkL2Norm = hasRstd ? 1U : 0U;
@@ -177,6 +180,36 @@ public:
         tiling_.stateVFirst = ctx_.stateVFirst ? 1U : 0U;
         tiling_.scale = static_cast<float>(ctx_.scale);
         tiling_.lowerBound = static_cast<float>(ctx_.lowerBound);
+        tilingKey_ = (variable ? 2U : 1U) + (hasRstd ? 2U : 0U);
+        return ge::GRAPH_SUCCESS;
+    }
+
+    ge::graphStatus ValidateHeadCounts(int64_t qHeads, int64_t kHeads, int64_t vHeads) const
+    {
+        const char *reason = nullptr;
+        if (qHeads <= 0 || kHeads <= 0 || vHeads <= 0) {
+            reason = "GVA_HEAD_POSITIVE: HQ,HK,HV must be positive";
+        } else if (qHeads != kHeads) {
+            reason = "GVA_QK_HEAD_MISMATCH: HQ must equal HK";
+        } else if (vHeads % kHeads != 0) {
+            reason = "GVA_HEAD_NOT_DIVISIBLE: HV must be divisible by HK";
+        } else if (vHeads / kHeads > 16) {
+            reason = "GVA_RATIO_OUT_OF_RANGE: HV/HK must be in [1,16]";
+        }
+        if (reason == nullptr) {
+            return ge::GRAPH_SUCCESS;
+        }
+        const auto actual = "HQ=" + std::to_string(qHeads) + ",HK=" + std::to_string(kHeads) +
+            ",HV=" + std::to_string(vHeads);
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(ctx_.nodeName, "q,k,v heads", actual, reason);
+        return ge::GRAPH_FAILED;
+    }
+
+    void ComputeSchedule()
+    {
+        tiling_.chunkTaskNum = tiling_.totalChunkNum;
+        tiling_.headWindowNum = tiling_.NQ != tiling_.NV ? tiling_.NQ : (tiling_.NV + 1) / 2;
+        tiling_.workTaskNum = tiling_.headWindowNum * tiling_.chunkTaskNum;
         blockDim_ = static_cast<uint32_t>(std::min<int64_t>(
             ctx_.aicCoreNum == 0 ? 1U : ctx_.aicCoreNum, tiling_.workTaskNum));
         const size_t slotBytes = static_cast<size_t>(blockDim_) * 4U * 160U * 1024U;
@@ -188,8 +221,6 @@ public:
         tiling_.gatePartialOffset = slotBytes;
         tiling_.dtBiasPartialOffset = slotBytes + gateBytes;
         workspaceSize_ = ctx_.sysWorkspaceSize + slotBytes + gateBytes + dtBytes;
-        tilingKey_ = (variable ? 2U : 1U) + (hasRstd ? 2U : 0U);
-        return ge::GRAPH_SUCCESS;
     }
 
     uint32_t GetBlockDim() const { return blockDim_; }
