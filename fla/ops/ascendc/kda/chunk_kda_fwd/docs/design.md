@@ -100,8 +100,9 @@ L2 不理解 autograd 重计算策略。`final_state/gk/w/u/qg/kg/v_new/h` 是�
 Python/legacy 包装层对齐 fla-org `chunk_kda_fwd` 提交
 `0f0f0c97af39343855b43bbbaddcedfda5cb9d77`：
 
-- `Aqk/Akk` 在既有路径始终返回；chunk32 融合路径不导出，Python 返回槽为 `None`，
-  aclnn 层对非空 `Aqk/Akk` 返回 `ACLNN_ERR_PARAM_INVALID`。
+- `Aqk/Akk` 在 chunk32/64 路径返回；chunk32 两个输出均为必选。
+- chunk32 在 `disable_recompute=true` 时额外导出 `gk/qg_scaled/kg/v_new/h`，
+  `return_intermediate_states=true` 时额外导出 `h`；`w/u` 接口保留，当前不导出。
 - `disable_recompute=false` 时不保留 `w/u/qg/kg/v_new`。
 - `disable_recompute=true` 或 `return_intermediate_states=true` 时保留公开 `hOut`。
 - `use_gate_in_kernel=false` 或 `disable_recompute=true` 时保留 `gk`。
@@ -215,7 +216,7 @@ AIC 使用裸 `mmad/fixpipe`，AIV 使用 MicroAPI；AIC 不读写 q/k/v/g/beta/
 | `stage_prepare_g*` | AIV | 装载 raw g/q/k/beta，处理尾行；完成 safe gate、chunk-local gate 累计、beta sigmoid 和 q/k L2 normalization。归一化 q/k 写回 BF16 UB。 |
 | `stage_prepare_qplus_kplus_kminus_kres*`、`stage_qplus_kplus*`、`stage_kminus_kres*` | AIV | 生成 qPlus/qPlusB、kPlus/kPlusB、kMinus、kRes，并以 BF16 NZ tile 经 UB→L1 交给 AIC。 |
 | `stage_l0ab_kplus_kminus*`、`stage_kplus_kminus*`、`stage_ub_kplus_kminus*` | AIC | L1→L0A/L0B，计算 kd/ki 与 qd/ki 矩阵乘；L0C 以 FP32 累积，乘积以 FP32 fixpipe 到 UB。 |
-| `stage_tril*`、`stage_tril_inv*`、`stage_masked_qk*` | AIV | 消费 FP32 乘积，完成 beta 缩放、严格下三角/单位阵构造、FP32 分块求逆及 masked qk 准备；供后续 mmad 的操作数转为 BF16。 |
+| `stage_tril*`、`stage_tril_inv*`、`stage_masked_qk*` | AIV | 消费 FP32 乘积，完成 beta 缩放、严格下三角/单位阵构造、FP32 分块求逆及 masked qk 准备；供后续 mmad 的操作数转为 BF16。`masked_qk_ub` 对应公开 `Aqk`，求逆后的 `m_ub` 对应公开 `Akk`。 |
 | `stage_kplus_qplus_score*`、`stage_ub_kds*` | AIC | 以 L1 中的 state 计算 k/q 与 state 的 score；k@state score 以 BF16 交给 AIV 做 value 修正。 |
 | `stage_v_corr*` | AIV | 计算修正后的 v，处理尾行，并将结果送到 L1。 |
 | `stage_state_acc*`、`stage_l1_y*` | AIC | 计算下三角矩阵与修正 v 的乘积 y/stateAcc，结果转 BF16 L1 供 output/state 更新复用。 |
