@@ -1,0 +1,7 @@
+{
+  "op": "chunk_gated_delta_rule_fwd",
+  "cases": 3,
+  "inputs_identical": true,
+  "original_sha256": "50d5cfdac349833a0c951617da8bb3833b613908ad825519b91cd7a76065f722",
+  "source_commit": "72d372032214b8866cd6073431b0d478e7744ba5"
+}

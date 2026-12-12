@@ -76,6 +76,7 @@ def _causal_conv1d_bwd_ref(
     dht=None,
     activation: int = 0,
     input_layout: str = "BSND",
+    compare_dh0: bool = False,
 ):
     if input_layout not in {"BSND", "BSH"}:
         raise NotImplementedError(
@@ -125,17 +126,81 @@ def _causal_conv1d_bwd_ref(
         dh0 = torch.zeros((B, W, D), dtype=calc, device=x_in.device)
 
     if dht is not None:
-        # 最终卷积状态 ht 为序列尾部最后 W 个时刻的输入，其梯度直接叠加回 dx
+        # State slot zero is reserved. The last W-1 rows of dx consume
+        # slots 1..W-1, independently for each sequence.
         dht_c = dht.detach().to(calc)
-        tail = min(W, T)
+        tail = min(W - 1, T)
         dx = dx.clone()
-        dx[:, T - tail :, :] += dht_c[:, W - tail :, :]
+        dx[:, T - tail :, :] += dht_c[:, 1 : 1 + tail, :]
 
-    return (
+    outputs = (
         dx.to(x_in.dtype),
         dw.to(w_in.dtype),
         db.to(dy_in.dtype),
     )
+    return (*outputs, dh0.to(x_in.dtype)) if compare_dh0 else outputs
+
+
+def _state_inputs(spec, device, high_precision=False):
+    """Construct identical rounded values before casting for the high precision path."""
+    b, t, d, w = (int(spec[k]) for k in ("B", "T", "D", "W"))
+    layout = spec["input_layout"]
+    loc = spec.get("query_start_loc")
+    if layout in ("TND", "NTD"):
+        if not loc or len(loc) != b + 1 or loc[0] != 0 or loc[-1] != t:
+            raise ValueError("Expected B+1 segment offsets from 0 to T")
+        if any(r - l < w for l, r in zip(loc, loc[1:])):
+            raise ValueError("This reference requires each sequence to have at least W tokens")
+    elif loc is not None or t < w or layout not in ("BSND", "BSH", "BNSD"):
+        raise ValueError("Invalid dense dimensions")
+    if spec.get("activation", 0) or spec.get("with_y"):
+        raise ValueError("The state-gradient suite tests the linear activation")
+    dtype = spec["dtype"]
+    calc = _calc_dtype(dtype, high_precision)
+
+    def sample(shape, offset):
+        return _randn(shape, dtype, calc, device, int(spec["seed"]) + offset)
+
+    shape = (t, d) if loc else (b, t, d)
+    return dict(x=sample(shape, 1), weight=sample((w, d), 2), dy=sample(shape, 3),
+                initial_state=sample((b, w, d), 4) if spec["initial_state"] else None,
+                dht=sample((b, w, d), 5) if spec["dht"] else None)
+
+
+def _state_reference(spec, device, high_precision):
+    data = _state_inputs(spec, device, high_precision)
+    loc = spec.get("query_start_loc")
+    if not loc:
+        return _causal_conv1d_bwd_ref(data, initial_state=data["initial_state"],
+                                     dht=data["dht"], compare_dh0=True)
+    parts = []
+    for i, (start, end) in enumerate(zip(loc, loc[1:])):
+        seq = dict(x=data["x"][None, start:end], weight=data["weight"],
+                   dy=data["dy"][None, start:end])
+        state = data["initial_state"][i:i+1] if spec["initial_state"] else None
+        tail = data["dht"][i:i+1] if spec["dht"] else None
+        parts.append(_causal_conv1d_bwd_ref(seq, initial_state=state, dht=tail,
+                                           compare_dh0=True))
+    dx, dw, db, dh0 = zip(*parts)
+    return (torch.cat(dx, dim=1).squeeze(0), torch.stack(dw).sum(0),
+            torch.stack(db).sum(0), torch.cat(dh0, dim=0))
+
+
+def _state_dut(spec, device):
+    from fla_npu.ops import ascendc
+
+    data = _state_inputs(spec, device)
+    dy, layout = data["dy"], spec["input_layout"]
+    if layout in ("BNSD", "NTD"):
+        dy = dy.unflatten(-1, (2, -1)).transpose(-3, -2).contiguous()
+    outputs = ascendc.npu_causal_conv1d_bwd(
+        data["x"], None, data["weight"], dy, data["initial_state"], data["dht"],
+        query_start_loc=spec.get("query_start_loc"), activation=0, input_layout=layout,
+    )
+    if len(outputs) != 4 or outputs[3] is None:
+        raise RuntimeError("Expected dx, dw, db and dh0")
+    return outputs
+
 
 
 def run_torch_ref(
@@ -144,6 +209,8 @@ def run_torch_ref(
     high_precision: bool = False,
 ):
     """使用 PyTorch 小算子拼接作为参考实现，可运行在 CPU 或 CUDA GPU。"""
+    if spec.get("compare_dh0"):
+        return _state_reference(spec, device, high_precision)
     inputs = build_inputs(spec, device, high_precision=high_precision)
     return _causal_conv1d_bwd_ref(
         inputs,
@@ -178,6 +245,8 @@ def run_gpu(spec: dict[str, Any], high_precision: bool = False, device_id=0):
 
 def run_npu(spec: dict[str, Any], input_data: InputDataset):
     """运行 NPU DUT。"""
+    if spec.get("compare_dh0"):
+        return _state_dut(spec, _marker_device(input_data))
     inputs = build_inputs(spec, _marker_device(input_data), high_precision=False)
     from fla_npu.ops import ascendc
 

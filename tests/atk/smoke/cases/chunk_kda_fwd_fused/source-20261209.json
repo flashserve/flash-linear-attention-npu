@@ -1,0 +1,8 @@
+{
+  "op": "chunk_kda_fwd_fused",
+  "cases": 200,
+  "inputs_identical": true,
+  "original_sha256": "68f1557e352fec2b307f9f442c1f34aa03c853d68a0b8511037ffaf16a349a43",
+  "source_commit": "e0f832a412cf472aa3934d1a1e332590777112bc",
+  "executor_sha256": "27c5d596f0c2600bbf4713149de92a95ce12f1c4dd7851661f4d0baed3e9a36e"
+}

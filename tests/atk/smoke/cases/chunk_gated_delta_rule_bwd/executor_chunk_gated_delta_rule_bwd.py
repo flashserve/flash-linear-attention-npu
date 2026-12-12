@@ -15,8 +15,7 @@ sys.path[:0] = [
 ]
 
 from gdn_atk import GdnApi, gate_values, packed_metadata
-sys.path.append(str(PROJECT_ROOT / "chunk_fwd_h"))
-import fwd_h_cpu
+from chunk_fwd_h import executor_chunk_fwd_h as fwd_h
 from chunk_gated_delta_rule_bwd_dhu.scripts.cpu_reference import chunk_gated_delta_rule_bwd_dhu_cpu
 from gdn_finalize_reference import (
     chunk_gated_delta_rule_bwd_finalize_golden,
@@ -158,11 +157,11 @@ def run_cpu(spec, inputs, high_precision):
     h0, dht = (inputs["initial_state"], inputs["dht"])
     if h0 is not None:
         h0 = h0.to(main_dtype)
-    fwd_inputs = fwd_h_cpu.PreparedInputs(
+    fwd_inputs = fwd_h.PreparedInputs(
         k=k, w=w, u=u, g=g, gk=None, initial_state=h0, cu_seqlens=common["cu_seqlens"],
         chunk_indices=common["chunk_indices"], seqlens=inputs["seqlens"],
     )
-    h, v_new, _ = fwd_h_cpu._reference(
+    h, v_new, _ = fwd_h._reference(
         fwd_inputs, output_final_state=False, use_exp2=spec["use_exp2"],
         state_v_first=False, high_precision=high_precision,
     )

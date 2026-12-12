@@ -25,7 +25,7 @@ cmp "$dir/$arch/cases.json" "$dest"
 | `recurrent_gated_delta_rule` | 190 | 192 |
 | **合计** | **680** | **1,506** |
 
-上述按架构生成的冒烟组设置 `require_fp64_golden: true`。ATK 比较 NPU 实测结果、CPU 普通精度对照及 CPU FP64 真值，冒烟执行器在输出转换前检查高精度分支所有浮点张量的 dtype。完整 GDN 反向标杆重用第一批的 `chunk_fwd_h/fwd_h_cpu.py` 和 `chunk_gated_delta_rule_bwd_dhu/scripts/cpu_reference.py`。
+上述按架构生成的冒烟组设置 `require_fp64_golden: true`。ATK 比较 NPU 实测结果、CPU 普通精度对照及 CPU FP64 真值，冒烟执行器在输出转换前检查高精度分支所有浮点张量的 dtype。完整 GDN 反向标杆重用第一批的 `chunk_fwd_h/executor_chunk_fwd_h.py` 和 `chunk_gated_delta_rule_bwd_dhu/scripts/cpu_reference.py`。
 
 完整 GDN 反向按当前用例的 K、累计门控和 beta 分块构造前向保存矩阵 A。开启 L2Norm 时，完整反向和独立 finalize 都使用前向归一化后的 BF16 Q/K 及 FP32 rstd。开启 beta sigmoid 时，beta 从同一条用例的 beta_raw 计算。
 

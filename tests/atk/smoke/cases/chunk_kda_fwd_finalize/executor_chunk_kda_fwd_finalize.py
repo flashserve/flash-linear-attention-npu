@@ -279,9 +279,10 @@ class FunctionApi(BaseApi):
             torch.npu.synchronize()
         if not torch.isfinite(output.float()).all().item():
             raise RuntimeError("attn_out contains NaN or Inf")
-        # FP64 累加，仅将比较结果转为 FP32（CPU/GPU golden 的 payload）。
-        if self.device == "cpu" or (self.device == "gpu" and self.gpu_high_precision):
-            output = output.float().to(torch.bfloat16 if self.low_precision_benchmark else torch.float32)
+        # Keep the golden payload in FP64; only the ordinary CPU benchmark
+        # follows the published BF16 output boundary.
+        if self.device == "cpu" and self.low_precision_benchmark:
+            output = output.to(torch.bfloat16)
         return (output,)
 
     def export_custom_data(self, input_data: InputDataset):
