@@ -113,13 +113,6 @@ private:
             return;
         }
         auto aLogAll = aLogAllBuf_.Get<float>();
-        uint32_t nAlign = (static_cast<uint32_t>(Hv_) + 7U) & ~7U;
-        if (nAlign < 8U) {
-            nAlign = 8U;
-        }
-        if (nAlign > 256U) {
-            nAlign = 256U;
-        }
         DataCopyPad(aLogAll, aLogTensor_,
             {1, static_cast<uint32_t>(Hv_ * sizeof(float)), 0, 0, 0},
             {false, 0, 0, 0});
@@ -543,7 +536,7 @@ private:
             DataCopy(dtBias, dtBiasTensor_[h * K_], K_);
         }
         if (hasALog_ && Hv_ > 256) {
-            auto aLogSlot = aLogAllBuf_.Get<float>()[0 * 8];
+            auto aLogSlot = aLogAllBuf_.Get<float>();
             DataCopyPad(aLogSlot, aLogTensor_[h], {1, sizeof(float), 0, 0, 0},
                 {false, 0, 0, 0});
         }
