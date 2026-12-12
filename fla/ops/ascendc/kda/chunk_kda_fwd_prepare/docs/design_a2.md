@@ -201,7 +201,7 @@ work_[8192,11264) 保存三份8×128 FP32临时量，总活跃44KiB，位于既�
 完成全部 Vector 读写并执行既有 barrier；没有新增 UB、workspace、key 或跨核事件。
 gk 在仍活跃时写回，checkpoint DMA 的源在 score payload 消费期间保持不变。
 满64行的work由DMA完整覆盖Q/K/G/beta，不执行UB预清零；尾块仍先清零再读取有效行。
-Norm关闭时，只有forward/recompute输出会消费rstd=1，none/save不初始化无消费者的rstd槽。
+Norm关闭时，只有recompute/save输出会消费rstd=1，none/forward不初始化无消费者的rstd槽。
 
 ### Stage 1：Vector，四个16行 band 的 score payload
 

@@ -14,6 +14,22 @@ from atk.configs.results_config import TaskResult
 from atk.tasks.api_execute import register
 from atk.tasks.api_execute.base_api import BaseApi
 
+
+def _register_mixed_tolerance_bm_if_missing() -> None:
+    """Keep NPU-vs-CPU accuracy usable on ATK builds without the plugin."""
+    try:
+        from atk.tasks.task_plugins_register import ACCURACY_REGISTRY
+        import atk.tasks.post_process.single_benchmark_compare as single_compare
+    except Exception:
+        return
+    if "mixed_tolerance_bm" not in ACCURACY_REGISTRY:
+        ACCURACY_REGISTRY.register_with_key(
+            "mixed_tolerance_bm", single_compare.SingleBenchmarkAccuracyCompare
+        )
+
+
+_register_mixed_tolerance_bm_if_missing()
+
 OP_NAME = "chunk_kda_fwd_prepare"
 CHUNK_SIZE = 64
 HEAD_DIM = 128
@@ -225,38 +241,39 @@ def _chunk_spans(
 
 
 def _bf16_value(value: torch.Tensor, compute_dtype: torch.dtype) -> torch.Tensor:
-    return value.to(torch.bfloat16).to(compute_dtype)
+    return value.float().to(torch.bfloat16).to(compute_dtype)
 
 
 def _gate_and_beta(
     inputs: PreparedInputs,
     spec: dict[str, Any],
     compute_dtype: torch.dtype,
+    vector_dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     layout = str(spec["layout"])
-    gate = _layout_to_bsnd(inputs.g, layout).to(compute_dtype)
+    gate = _layout_to_bsnd(inputs.g, layout).to(vector_dtype)
     if _as_bool(spec["use_gate_in_kernel"]):
         if inputs.a_log is None:
             raise RuntimeError(f"{OP_NAME}: CPU reference requires a_log")
-        a = torch.exp(inputs.a_log.to(compute_dtype)).view(
+        a = torch.exp(inputs.a_log.to(vector_dtype)).view(
             1, 1, int(spec["HV"]), 1
         )
         raw = gate
         if inputs.dt_bias is not None:
-            raw = raw + inputs.dt_bias.to(compute_dtype).view(
+            raw = raw + inputs.dt_bias.to(vector_dtype).view(
                 1, 1, int(spec["HV"]), HEAD_DIM
             )
         if _as_bool(spec["safe_gate"]):
-            gate = float(spec["lower_bound"]) * torch.sigmoid(a * raw)
+            gate = float(spec["lower_bound"]) * torch.reciprocal(1.0 + torch.exp(-(a * raw)))
         else:
             gate = -a * torch.nn.functional.softplus(raw)
 
-    beta = _layout_to_bsnd(inputs.beta, layout, scalar=True).to(compute_dtype)
+    beta = _layout_to_bsnd(inputs.beta, layout, scalar=True).to(vector_dtype)
     if _as_bool(spec["use_beta_sigmoid_in_kernel"]):
-        beta = torch.sigmoid(beta)
+        beta = torch.reciprocal(1.0 + torch.exp(-beta))
         if _as_bool(spec["allow_neg_eigval"]):
             beta = beta * 2.0
-    return gate, beta
+    return gate.to(compute_dtype), beta.to(compute_dtype)
 
 
 def _normalize_qk(
@@ -264,18 +281,21 @@ def _normalize_qk(
     k: torch.Tensor,
     epsilon: float,
     enabled: bool,
+    vector_dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     stat_shape = q.shape[:-1]
     if not enabled:
         ones = torch.ones(stat_shape, dtype=q.dtype, device=q.device)
         return q, k, ones, ones.clone()
-    q_rstd = torch.rsqrt(q.square().sum(dim=-1) + float(epsilon))
-    k_rstd = torch.rsqrt(k.square().sum(dim=-1) + float(epsilon))
+    dtype = q.dtype
+    q, k = q.to(vector_dtype), k.to(vector_dtype)
+    q_rstd = torch.reciprocal(torch.sqrt(q.square().sum(dim=-1) + float(epsilon)))
+    k_rstd = torch.reciprocal(torch.sqrt(k.square().sum(dim=-1) + float(epsilon)))
     return (
-        q * q_rstd.unsqueeze(-1),
-        k * k_rstd.unsqueeze(-1),
-        q_rstd,
-        k_rstd,
+        (q * q_rstd.unsqueeze(-1)).to(dtype),
+        (k * k_rstd.unsqueeze(-1)).to(dtype),
+        q_rstd.to(dtype),
+        k_rstd.to(dtype),
     )
 
 
@@ -284,12 +304,28 @@ def _factor(
     use_exp2: bool,
     base2_lower: int,
     base2_upper: int,
+    vector_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
+    dtype = value.dtype
+    value = value.to(vector_dtype)
     if use_exp2:
-        return torch.exp2(value.clamp(float(base2_lower), float(base2_upper)))
+        if vector_dtype == torch.float64:
+            return torch.exp2(value.clamp(float(base2_lower), float(base2_upper))).to(dtype)
+        exponent = value.clamp(float(base2_lower), float(base2_upper)) * math.log(2.0)
+        return torch.exp(exponent).to(dtype)
     lower = float(base2_lower) * math.log(2.0)
     upper = float(base2_upper) * math.log(2.0)
-    return torch.exp(value.clamp(lower, upper))
+    return torch.exp(value.clamp(lower, upper)).to(dtype)
+
+
+def _fp32_value(value: torch.Tensor) -> torch.Tensor:
+    """Round a public FP32 value while retaining FP64 CPU expression storage."""
+    return value.float().to(value.dtype)
+
+
+def _cube_mm(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    """Cube contract: FP32 accumulation, including for BF16-valued operands."""
+    return (left.float() @ right.float()).to(left.dtype)
 
 
 def _s4_scores(
@@ -329,12 +365,12 @@ def _s4_scores(
             compute_dtype,
         )
         k_minus = _bf16_value(k_hat[:band_end] * right_factor, compute_dtype)
-        raw_qk = q_plus @ k_minus.transpose(0, 1)
-        raw_kk = k_plus @ k_minus.transpose(0, 1)
+        raw_qk = _cube_mm(q_plus, k_minus.transpose(0, 1))
+        raw_kk = _cube_mm(k_plus, k_minus.transpose(0, 1))
         for local_row, row in enumerate(range(band_begin, band_end)):
-            aqk[row, : row + 1] = raw_qk[local_row, : row + 1] * float(scale)
+            aqk[row, : row + 1] = _fp32_value(raw_qk[local_row, : row + 1] * float(scale))
             if row:
-                lkk[row, :row] = raw_kk[local_row, :row] * beta[row]
+                lkk[row, :row] = _fp32_value(raw_kk[local_row, :row] * beta[row])
     return _bf16_value(aqk, compute_dtype), lkk
 
 
@@ -363,7 +399,7 @@ def _block_inverse(
             upper=False,
         )
         inverse[32:64, 32:64] = x1
-        inverse[32:64, :32] = -x1 @ (padded[32:64, :32] @ x0)
+        inverse[32:64, :32] = _cube_mm(-x1, _cube_mm(padded[32:64, :32], x0))
     output = torch.zeros(
         (rows, CHUNK_SIZE), dtype=compute_dtype, device=lkk.device
     )
@@ -378,6 +414,7 @@ def _s4_scores_batched(
     beta: torch.Tensor,
     scale: float,
     use_exp2: bool,
+    vector_dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     batch_size, rows, _ = q_hat.shape
     aqk = torch.zeros(
@@ -393,18 +430,20 @@ def _s4_scores_batched(
             use_exp2,
             -126,
             120,
+            vector_dtype,
         )
         right_factor = _factor(
             reference - gate[:, :band_end],
             use_exp2,
             -126,
             120,
+            vector_dtype,
         )
         q_plus = _bf16_value(q_hat[:, band_begin:band_end] * left_factor, q_hat.dtype)
         k_plus = _bf16_value(k_hat[:, band_begin:band_end] * left_factor, q_hat.dtype)
         k_minus = _bf16_value(k_hat[:, :band_end] * right_factor, q_hat.dtype)
-        raw_qk = torch.bmm(q_plus, k_minus.transpose(1, 2))
-        raw_kk = torch.bmm(k_plus, k_minus.transpose(1, 2))
+        raw_qk = _cube_mm(q_plus, k_minus.transpose(1, 2))
+        raw_kk = _cube_mm(k_plus, k_minus.transpose(1, 2))
 
         row_indices = torch.arange(
             band_begin, band_end, dtype=torch.int64, device=q_hat.device
@@ -415,9 +454,9 @@ def _s4_scores_batched(
         causal = column_indices.unsqueeze(0) <= row_indices.unsqueeze(1)
         strict = column_indices.unsqueeze(0) < row_indices.unsqueeze(1)
         aqk[:, band_begin:band_end, :band_end] = torch.where(
-            causal.unsqueeze(0), raw_qk * float(scale), 0.0
+            causal.unsqueeze(0), _fp32_value(raw_qk * float(scale)), 0.0
         )
-        weighted_kk = raw_kk * beta[:, band_begin:band_end].unsqueeze(-1)
+        weighted_kk = _fp32_value(raw_kk * beta[:, band_begin:band_end].unsqueeze(-1))
         lkk[:, band_begin:band_end, :band_end] = torch.where(
             strict.unsqueeze(0), weighted_kk, 0.0
         )
@@ -450,9 +489,9 @@ def _block_inverse_batched(lkk: torch.Tensor) -> torch.Tensor:
             upper=False,
         )
         inverse[:, 32:64, 32:64] = x1
-        inverse[:, 32:64, :32] = -torch.bmm(
-            x1,
-            torch.bmm(padded[:, 32:64, :32], x0),
+        inverse[:, 32:64, :32] = _cube_mm(
+            -x1,
+            _cube_mm(padded[:, 32:64, :32], x0),
         )
     output = torch.zeros(
         (batch_size, rows, CHUNK_SIZE), dtype=lkk.dtype, device=lkk.device
@@ -464,12 +503,14 @@ def _block_inverse_batched(lkk: torch.Tensor) -> torch.Tensor:
 def _reference(
     inputs: PreparedInputs,
     spec: dict[str, Any],
+    *, math_golden: bool = False,
 ) -> tuple[Optional[torch.Tensor], ...]:
     layout = str(spec["layout"])
     q = _layout_to_bsnd(inputs.q, layout).to(torch.float64)
     k = _layout_to_bsnd(inputs.k, layout).to(torch.float64)
     v = _layout_to_bsnd(inputs.v, layout).to(torch.float64)
     compute_dtype = q.dtype
+    vector_dtype = torch.float64 if math_golden else torch.float32
     batch, tokens, key_heads, _ = q.shape
     value_heads = v.shape[2]
     group_size = value_heads // key_heads
@@ -479,16 +520,17 @@ def _reference(
         k,
         float(spec["epsilon"]),
         _as_bool(spec["use_qk_l2norm_in_kernel"]),
+        vector_dtype,
     )
     q_hat = _bf16_value(q_norm, compute_dtype)
     k_hat = _bf16_value(k_norm, compute_dtype)
-    gate_step, beta_eff = _gate_and_beta(inputs, spec, compute_dtype)
+    gate_step, beta_eff = _gate_and_beta(inputs, spec, compute_dtype, vector_dtype)
     gate = torch.zeros_like(gate_step)
     spans = _chunk_spans(batch, tokens, inputs.cu_seqlens)
     gate_scale = 1.0 / math.log(2.0) if _as_bool(spec["use_exp2"]) else 1.0
     for batch_id, begin, end in spans:
         gate[batch_id, begin:end] = (
-            torch.cumsum(gate_step[batch_id, begin:end], dim=0) * gate_scale
+            _fp32_value(torch.cumsum(gate_step[batch_id, begin:end], dim=0) * gate_scale)
         )
 
     backward_mode = str(spec.get("backward_mode", "save"))
@@ -561,16 +603,17 @@ def _reference(
                 beta_block,
                 float(spec["scale"]),
                 use_exp2,
+                vector_dtype,
             )
             akk_block = _block_inverse_batched(lkk)
-            exp_gate = _factor(gate_block, use_exp2, -80, 80)
+            exp_gate = _factor(gate_block, use_exp2, -80, 80, vector_dtype)
             qg_block = _bf16_value(q_block * exp_gate, compute_dtype)
             qg_scaled_block = _bf16_value(
                 qg_block * float(spec["scale"]), compute_dtype
             )
             last_gate = gate_block[:, -1:]
             kg_block = _bf16_value(
-                k_block * _factor(last_gate - gate_block, use_exp2, -80, 80),
+                k_block * _factor(last_gate - gate_block, use_exp2, -80, 80, vector_dtype),
                 compute_dtype,
             )
 
@@ -597,10 +640,10 @@ def _reference(
             k_operand[:, :rows] = k_beta_g
             v_operand[:, :rows] = v_beta
             w_block = _bf16_value(
-                torch.bmm(akk_operand, k_operand), compute_dtype
+                _cube_mm(akk_operand, k_operand), compute_dtype
             )[:, :rows]
             u_block = _bf16_value(
-                torch.bmm(akk_operand, v_operand), compute_dtype
+                _cube_mm(akk_operand, v_operand), compute_dtype
             )[:, :rows]
 
             for index, (batch_id, begin, end, value_head) in enumerate(
@@ -650,8 +693,8 @@ def _reference(
     return outputs
 
 
-def run_cpu(spec: dict[str, Any], inputs: PreparedInputs):
-    return _reference(inputs, spec)
+def run_cpu(spec: dict[str, Any], inputs: PreparedInputs, *, math_golden: bool = False):
+    return _reference(inputs, spec, math_golden=math_golden)
 
 
 def run_npu(spec: dict[str, Any], inputs: PreparedInputs):
@@ -760,6 +803,18 @@ def _validate_output_contract(
             )
 
 
+def _cpu_math_golden_for_task(task_result) -> bool:
+    if task_result.is_benchmark_task:
+        return True
+    case = getattr(task_result, "case_config", None)
+    standard = case.get("standard") if isinstance(case, dict) else getattr(case, "standard", None)
+    accuracy = standard.get("acc") if isinstance(standard, dict) else getattr(standard, "acc", None)
+    dual_keys = {"cv_fused_double_benchmark", "double_benchmark", "double_benchmark_v2"}
+    # A mixed-tolerance CPU node is the mathematical golden, not a second
+    # floating-point baseline. Only dual-benchmark tasks need both CPU roles.
+    return not (isinstance(accuracy, dict) and bool(dual_keys.intersection(accuracy)))
+
+
 @register("executor_chunk_kda_fwd_prepare")
 class FunctionApi(BaseApi):
     """直接消费 ATK tensor，并通过稳定 ctypes 入口执行 Prepare。"""
@@ -790,7 +845,9 @@ class FunctionApi(BaseApi):
         if self.spec is None or self.inputs is None:
             raise RuntimeError(f"{OP_NAME}: ATK input initialization failed")
         if self.device == "cpu":
-            outputs = run_cpu(self.spec, self.inputs)
+            math_golden = _cpu_math_golden_for_task(self.task_result)
+            outputs = run_cpu(self.spec, self.inputs,
+                              math_golden=math_golden)
         elif self.device in {"npu", "pyaclnn"}:
             outputs = run_npu(self.spec, self.inputs)
         else:
@@ -808,15 +865,16 @@ class FunctionApi(BaseApi):
         if self.device in {"npu", "pyaclnn"}:
             torch.npu.synchronize()
         visible = []
-        for output in outputs:
+        for slot_index, output in enumerate(outputs):
             if output is None or not isinstance(output, torch.Tensor):
                 continue
             if output.is_floating_point() and not torch.isfinite(
                 output.float()
             ).all().item():
                 raise RuntimeError("output contains NaN or Inf")
-            if self.device == "cpu" and output.dtype == torch.float64:
-                output = output.to(torch.float32)
+            if self.device == "cpu":
+                output = output.to(torch.float32 if math_golden
+                                   else OUTPUT_DTYPES[slot_index])
             visible.append(output)
         return tuple(visible)
 
