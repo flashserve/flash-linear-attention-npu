@@ -186,6 +186,109 @@ __aicore__ inline void ComputeFnRollingTokenRegbase(
     }
 }
 
+// One UPDATE window: conv over `winLen` tokens of the window region, where
+// region row r holds token (winStart - (kMaxWidth-1) + r). The newest tap of
+// token t is region row (kMaxWidth-1+t); weight rows keep the op layout so
+// row kWidth-1 is the newest tap.
+template <typename T, int32_t kWidth, bool kHasBias, bool kHasActivation>
+__aicore__ inline void ComputeUpdateWindowRegbase(LocalTensor<T> window, LocalTensor<T> weight, LocalTensor<T> bias,
+                                                  LocalTensor<T> out, uint32_t winLen, uint32_t dataCount,
+                                                  uint32_t rowStride)
+{
+    __ubuf__ T *winAddr = (__ubuf__ T *)window.GetPhyAddr();
+    __ubuf__ T *weightAddr = (__ubuf__ T *)weight.GetPhyAddr();
+    __ubuf__ T *biasAddr = (__ubuf__ T *)bias.GetPhyAddr();
+    __ubuf__ T *outAddr = (__ubuf__ T *)out.GetPhyAddr();
+
+    uint16_t colLoopTimes = static_cast<uint16_t>(Ceil(dataCount, REGBASE_VECTOR_LENGTH));
+    __VEC_SCOPE__
+    {
+        LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+        RegTensor<T> tokenT;
+        RegTensor<float> tokenF;
+        RegTensor<float> weight0F;
+        RegTensor<float> weight1F;
+        RegTensor<float> weight2F;
+        RegTensor<float> weight3F;
+        RegTensor<float> biasF;
+        RegTensor<float> accF;
+        RegTensor<float> tmpF;
+        MaskReg pregLoop;
+        for (uint16_t j = 0; j < colLoopTimes; ++j) {
+            pregLoop = UpdateMask<float>(dataCount);
+            LoadAlign<T, LoadDist::DIST_UNPACK_B16>(tokenT, weightAddr + j * REGBASE_VECTOR_LENGTH);
+            Cast<float, T, CAST_TRAIT_B16_TO_B32>(weight0F, tokenT, pregLoop);
+            LoadAlign<T, LoadDist::DIST_UNPACK_B16>(tokenT, weightAddr + rowStride + j * REGBASE_VECTOR_LENGTH);
+            Cast<float, T, CAST_TRAIT_B16_TO_B32>(weight1F, tokenT, pregLoop);
+            if constexpr (kWidth >= 3) {
+                LoadAlign<T, LoadDist::DIST_UNPACK_B16>(tokenT, weightAddr + 2 * rowStride + j * REGBASE_VECTOR_LENGTH);
+                Cast<float, T, CAST_TRAIT_B16_TO_B32>(weight2F, tokenT, pregLoop);
+            }
+            if constexpr (kWidth >= 4) {
+                LoadAlign<T, LoadDist::DIST_UNPACK_B16>(tokenT, weightAddr + 3 * rowStride + j * REGBASE_VECTOR_LENGTH);
+                Cast<float, T, CAST_TRAIT_B16_TO_B32>(weight3F, tokenT, pregLoop);
+            }
+            if constexpr (kHasBias) {
+                LoadAlign<T, LoadDist::DIST_UNPACK_B16>(tokenT, biasAddr + j * REGBASE_VECTOR_LENGTH);
+                Cast<float, T, CAST_TRAIT_B16_TO_B32>(biasF, tokenT, pregLoop);
+            }
+            for (uint16_t t = 0; t < winLen; ++t) {
+                LoadAlign<T, LoadDist::DIST_UNPACK_B16>(
+                    tokenT, winAddr + ((kMaxWidth - 1) + t) * rowStride + j * REGBASE_VECTOR_LENGTH);
+                Cast<float, T, CAST_TRAIT_B16_TO_B32>(tokenF, tokenT, pregLoop);
+                if constexpr (kWidth == 2) {
+                    Mul(accF, tokenF, weight1F, pregLoop);
+                } else if constexpr (kWidth == 3) {
+                    Mul(accF, tokenF, weight2F, pregLoop);
+                } else {
+                    Mul(accF, tokenF, weight3F, pregLoop);
+                }
+                LoadAlign<T, LoadDist::DIST_UNPACK_B16>(
+                    tokenT, winAddr + ((kMaxWidth - 2) + t) * rowStride + j * REGBASE_VECTOR_LENGTH);
+                Cast<float, T, CAST_TRAIT_B16_TO_B32>(tokenF, tokenT, pregLoop);
+                if constexpr (kWidth == 2) {
+                    Mul(tmpF, tokenF, weight0F, pregLoop);
+                } else if constexpr (kWidth == 3) {
+                    Mul(tmpF, tokenF, weight1F, pregLoop);
+                } else {
+                    Mul(tmpF, tokenF, weight2F, pregLoop);
+                }
+                Add(accF, accF, tmpF, pregLoop);
+                if constexpr (kWidth >= 3) {
+                    LoadAlign<T, LoadDist::DIST_UNPACK_B16>(
+                        tokenT, winAddr + ((kMaxWidth - 3) + t) * rowStride + j * REGBASE_VECTOR_LENGTH);
+                    Cast<float, T, CAST_TRAIT_B16_TO_B32>(tokenF, tokenT, pregLoop);
+                    if constexpr (kWidth == 3) {
+                        Mul(tmpF, tokenF, weight0F, pregLoop);
+                    } else {
+                        Mul(tmpF, tokenF, weight1F, pregLoop);
+                    }
+                    Add(accF, accF, tmpF, pregLoop);
+                }
+                if constexpr (kWidth >= 4) {
+                    LoadAlign<T, LoadDist::DIST_UNPACK_B16>(
+                        tokenT, winAddr + (0 + t) * rowStride + j * REGBASE_VECTOR_LENGTH);
+                    Cast<float, T, CAST_TRAIT_B16_TO_B32>(tokenF, tokenT, pregLoop);
+                    Mul(tmpF, tokenF, weight0F, pregLoop);
+                    Add(accF, accF, tmpF, pregLoop);
+                }
+                if constexpr (kHasBias) {
+                    Add(accF, accF, biasF, pregLoop);
+                }
+                if constexpr (kHasActivation) {
+                    Muls(tmpF, accF, -1.0f, pregLoop);
+                    Exp(tmpF, tmpF, pregLoop);
+                    Adds(tmpF, tmpF, 1.0f, pregLoop);
+                    Div(accF, accF, tmpF, pregLoop);
+                }
+                Cast<T, float, CAST_TRAIT_B32_TO_B16>(tokenT, accF, pregLoop);
+                StoreAlign<T, StoreDist::DIST_PACK_B32>(
+                    outAddr + t * rowStride + j * REGBASE_VECTOR_LENGTH, tokenT, pregLoop);
+            }
+        }
+    }
+}
+
 template <typename T, int32_t kTemplateWidth, bool hasActivation>
 __aicore__ inline void ComputeFnRollingTokenPairRegbase(
     LocalTensor<T> ringA, LocalTensor<T> ringB, LocalTensor<float> weightF, LocalTensor<float> state0F,

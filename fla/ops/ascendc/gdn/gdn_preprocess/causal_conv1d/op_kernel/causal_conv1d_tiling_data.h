@@ -45,6 +45,27 @@ static_assert(kRingSlotCnt * kElemBytes + kOutSlotCnt * kElemBytes +
 inline constexpr int32_t kUpdateStrideTierCnt = 3;
 inline constexpr int32_t kUpdateStrideTiers[kUpdateStrideTierCnt] = {4096, 5120, 8192};
 
+// UPDATE RegBase UB layout (arch35/arch92): rows
+//   [weight kMaxWidth | bias 1 | window W + (kMaxWidth-1) | out W]
+// all at the compile-time stride. The window holds the (kMaxWidth-1) history
+// rows followed by W token rows, so the newest tap row of token t is at
+// (kMaxWidth-1+t) and the last kMaxWidth-1 rows of the sequence sit at
+// [lastWinLen, lastWinLen+kMaxWidth-1) for the state writeback.
+// Rows x elements x 2B must fit UB per tier: 24x5120x2 = 245,760 (950),
+// 16x8192x2 = 262,144 (960).
+inline constexpr int32_t kUpdateWinTokenCnt[kUpdateStrideTierCnt] = {8, 8, 4};
+inline constexpr int32_t kUpdateFixedRowCnt = kMaxWidth + 1;
+inline constexpr int32_t kUpdateTotalRowCnt(int32_t tier)
+{
+    return kUpdateFixedRowCnt + (kMaxWidth - 1) + 2 * kUpdateWinTokenCnt[tier];
+}
+static_assert(kUpdateStrideTiers[0] * kUpdateTotalRowCnt(0) * kElemBytes == 196608,
+              "update UB layout must match the 4096 tier footprint");
+static_assert(kUpdateStrideTiers[1] * kUpdateTotalRowCnt(1) * kElemBytes == 245760,
+              "update UB layout must match the 5120 tier footprint");
+static_assert(kUpdateStrideTiers[2] * kUpdateTotalRowCnt(2) * kElemBytes == 262144,
+              "update UB layout must match the 8192 tier footprint");
+
 struct CausalConv1dTilingData {
 
     int64_t dim;

@@ -79,8 +79,11 @@ static ge::graphStatus CausalConv1dTilingFunc(gert::TilingContext *context)
         plannerModeTag = (baseDimChoice.baseDimCnt > 1) ? "token_dim_co_split" : "token_first";
     } else {
         updateStrideCapTier = ChooseUpdateStrideCapTier(ubSize);
+        const int64_t updateSeqLen = (tiling->inputMode == 1)
+                                         ? tiling->seqLen
+                                         : ((tiling->inputMode == 2) ? 1 : static_cast<int64_t>(tiling->maxQueryLen));
         baseDimChoice = ChooseCanonicalUpdateBaseDimChoice(context, tiling->batch, tiling->dim, coreNum, ubSize,
-                                                           kUpdateStrideTiers[updateStrideCapTier]);
+                                                           kUpdateStrideTiers[updateStrideCapTier], updateSeqLen);
         updateStrideTier = ChooseUpdateStrideTier(baseDimChoice.baseDim);
         OP_LOGD(context, "Update tile stride: capTier[%ld], tier[%ld], tileStride[%d], coreNum[%u].",
                 updateStrideCapTier, updateStrideTier, kUpdateStrideTiers[updateStrideTier], coreNum);

@@ -184,7 +184,7 @@ CAUSAL_CONV1D_CLASS::MaybeWriteBackSeqSplitTailChunk(int32_t chunkStart, int32_t
     DrainTaskMte3();
     if (IsFnRollingFastPathEnabled()) {
 
-        WriteBackFnState(seq, cacheIdx, hasInit, seqStart, seqLen, channelStart, baseDim, dim);
+        WriteBackFnState(seq, cacheIdx, hasInit, seqStart, seqLen, chunkLen, channelStart, baseDim, dim);
     } else {
         WriteBackState(cacheIdx, chunkLen, channelStart, baseDim, dim);
     }
@@ -219,6 +219,35 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::PrefetchInitStatesToWorkspace(
         const int64_t stateBaseOffset =
             static_cast<int64_t>(cacheIdx) * tilingData_->convStateStride0 + channelStart;
         const int64_t snapshotBaseOffset = static_cast<int64_t>(seq) * historyCount * dim + channelStart;
+        const int32_t blockLen = baseDimSize * static_cast<int32_t>(sizeof(T)) / 32;
+        const int64_t stateGapElems = tilingData_->convStateStride1 - baseDimSize;
+        const int64_t ubGapElems = TileStep() - baseDimSize;
+        const int64_t snapshotGapElems = static_cast<int64_t>(dim) - baseDimSize;
+        const bool canBatch = historyCount > 1 && blockLen <= 65535 && stateGapElems >= 0 && ubGapElems >= 0 &&
+                              snapshotGapElems >= 0 &&
+                              (stateGapElems * static_cast<int64_t>(sizeof(T))) % 32 == 0 &&
+                              (ubGapElems * static_cast<int64_t>(sizeof(T))) % 32 == 0 &&
+                              (snapshotGapElems * static_cast<int64_t>(sizeof(T))) % 32 == 0 &&
+                              stateGapElems * static_cast<int64_t>(sizeof(T)) / 32 <= 65535 &&
+                              ubGapElems * static_cast<int64_t>(sizeof(T)) / 32 <= 65535 &&
+                              snapshotGapElems * static_cast<int64_t>(sizeof(T)) / 32 <= 65535;
+        if (canBatch) {
+            const DataCopyParams loadParams{
+                static_cast<uint16_t>(historyCount), static_cast<uint16_t>(blockLen),
+                static_cast<uint16_t>(stateGapElems * static_cast<int64_t>(sizeof(T)) / 32),
+                static_cast<uint16_t>(ubGapElems * static_cast<int64_t>(sizeof(T)) / 32)};
+            const DataCopyParams storeParams{
+                static_cast<uint16_t>(historyCount), static_cast<uint16_t>(blockLen),
+                static_cast<uint16_t>(ubGapElems * static_cast<int64_t>(sizeof(T)) / 32),
+                static_cast<uint16_t>(snapshotGapElems * static_cast<int64_t>(sizeof(T)) / 32)};
+            DataCopy(tmpBuf, convStatesGm[stateBaseOffset], loadParams);
+            SetFlag<HardEvent::MTE2_MTE3>(initSnapshotMte2ToMte3Event_);
+            WaitFlag<HardEvent::MTE2_MTE3>(initSnapshotMte2ToMte3Event_);
+            DataCopy(initStateWorkspaceGm_[snapshotBaseOffset], tmpBuf, storeParams);
+            SetFlag<HardEvent::MTE3_MTE2>(initSnapshotMte3ToMte2Event_);
+            WaitFlag<HardEvent::MTE3_MTE2>(initSnapshotMte3ToMte2Event_);
+            continue;
+        }
         for (int32_t statePos = 0; statePos < historyCount; ++statePos) {
             const int64_t stateOffset =
                 stateBaseOffset + static_cast<int64_t>(statePos) * tilingData_->convStateStride1;

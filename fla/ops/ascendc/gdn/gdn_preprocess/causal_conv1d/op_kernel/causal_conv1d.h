@@ -152,7 +152,8 @@ protected:
     __aicore__ inline void WriteBackState(int32_t cacheIdx, int32_t len, int32_t channelStart, int32_t baseDim,
                                           int32_t dim);
     __aicore__ inline void WriteBackFnState(int32_t seq, int32_t cacheIdx, bool hasInit, int32_t seqStart,
-                                            int32_t seqLen, int32_t channelStart, int32_t baseDim, int32_t dim);
+                                            int32_t seqLen, int32_t chunkLen, int32_t channelStart, int32_t baseDim,
+                                            int32_t dim);
     __aicore__ inline void WriteBackStateSpec(int32_t cacheIdx, bool hasInit, int32_t stateTokenOffset, int32_t start,
                                               int32_t len, int32_t channelStart, int32_t baseDim, int32_t dim);
     __aicore__ inline void DrainTaskMte3();
@@ -355,10 +356,6 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::LoadWeightAndBias(int32_t channelSta
         biasT = weightT[MAX_WIDTH * TileStep()];
     }
 
-    for (int32_t j = 0; j < jStart; ++j) {
-        Duplicate(weightF[j * TileStep()], 0.0f, baseDim);
-    }
-
     for (int32_t j = 0; j < width; ++j) {
         const int32_t jDst = jStart + j;
         const int64_t weightOffset = static_cast<int64_t>(j) * dim + channelStart;
@@ -393,10 +390,6 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::LoadWeightAndBias(int32_t channelSta
         PipeBarrier<PIPE_V>();
     }
 
-    if (!hasBias) {
-        Duplicate(biasF, 0.0f, baseDim);
-    }
-
     if constexpr (!std::is_same<T, float>::value) {
 
         SetFlag<HardEvent::V_MTE2>(inputVToMte2Event_);
@@ -414,13 +407,6 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::InitRing(int32_t cacheIdx, bool hasI
     const int32_t width = static_cast<int32_t>(tilingData_->width);
     const int32_t ringStart = MAX_WIDTH - width;
     LocalTensor<T> ring = inBuf.Get<T>();
-
-    for (int32_t i = 0; i < ringStart; ++i) {
-        Duplicate(ring[i * TileStep()], static_cast<T>(0), baseDim);
-    }
-    if (ringStart > 0) {
-        PipeBarrier<PIPE_V>();
-    }
 
     if (hasInit) {
         for (int32_t i = 0; i < (width - 1); ++i) {
@@ -841,9 +827,21 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessFnRollingTokenPair(int32_t st
 
     SetFlag<HardEvent::V_MTE3>(outVToMte3Event_[outSlot]);
     WaitFlag<HardEvent::V_MTE3>(outVToMte3Event_[outSlot]);
-    if (tilingData_->headNum <= 0 && baseDim == dim) {
-        const int64_t outOffset = static_cast<int64_t>(start + t) * dim + channelStart;
-        DataCopy(yGm[outOffset], outA, 2 * baseDim);
+    if (tilingData_->headNum <= 0) {
+        // Both pair rows are adjacent in UB, so a column-split y write is one
+        // 2D copy instead of one 1D copy per token.
+        const int32_t blockLen = baseDim * static_cast<int32_t>(sizeof(T)) / 32;
+        const int32_t srcStride = (TileStep() - baseDim) * static_cast<int32_t>(sizeof(T)) / 32;
+        const int64_t dstGap = (static_cast<int64_t>(dim) - baseDim) * static_cast<int64_t>(sizeof(T)) / 32;
+        if (blockLen <= 65535 && srcStride <= 65535 && dstGap >= 0 && dstGap <= 65535) {
+            const DataCopyParams copyParams{2, static_cast<uint16_t>(blockLen), static_cast<uint16_t>(srcStride),
+                                            static_cast<uint16_t>(dstGap)};
+            const int64_t outOffset = static_cast<int64_t>(start + t) * dim + channelStart;
+            DataCopy(yGm[outOffset], outA, copyParams);
+        } else {
+            WriteFnOutput(outA, start + t, channelStart, baseDim, dim);
+            WriteFnOutput(outB, start + t + 1, channelStart, baseDim, dim);
+        }
     } else {
         WriteFnOutput(outA, start + t, channelStart, baseDim, dim);
         WriteFnOutput(outB, start + t + 1, channelStart, baseDim, dim);
@@ -1031,8 +1029,8 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::WriteBackState(int32_t cacheIdx, int
 
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
 __aicore__ inline void CAUSAL_CONV1D_CLASS::WriteBackFnState(int32_t seq, int32_t cacheIdx, bool hasInit,
-                                                             int32_t seqStart, int32_t seqLen, int32_t channelStart,
-                                                             int32_t baseDim, int32_t dim)
+                                                             int32_t seqStart, int32_t seqLen, int32_t chunkLen,
+                                                             int32_t channelStart, int32_t baseDim, int32_t dim)
 {
     if constexpr (!kHasCompileTimeWidth) {
         return;
@@ -1046,6 +1044,22 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::WriteBackFnState(int32_t seq, int32_
     bool hasGmCopy = false;
     bool hasVectorInit = false;
 
+    if (chunkLen >= historyCount) {
+        // The last chunk's ring still holds the tail tokens (the pair-prefetch
+        // path keeps the last two pairs in slots 0..3), so write the state rows
+        // straight from UB instead of re-reading them from x.
+        SetFlag<HardEvent::MTE2_MTE3>(stateShiftMte2ToMte3Event_);
+        WaitFlag<HardEvent::MTE2_MTE3>(stateShiftMte2ToMte3Event_);
+        const int64_t stateBaseOffset =
+            static_cast<int64_t>(cacheIdx) * tilingData_->convStateStride0 + channelStart;
+        for (int32_t pos = 0; pos < historyCount; ++pos) {
+            const int32_t token = chunkLen - historyCount + pos;
+            const int32_t slot = (token == 0) ? SlotCurr(0) : ((((token - 1) >> 1) & 1) << 1) + ((token - 1) & 1);
+            const int64_t stateOffset = stateBaseOffset + static_cast<int64_t>(pos) * tilingData_->convStateStride1;
+            DataCopy(convStatesGm[stateOffset], stateT[slot * TileStep()], baseDim);
+        }
+        return;
+    }
     if (seqLen >= historyCount) {
         const int32_t firstToken = seqStart + seqLen - historyCount;
         const int64_t xOffset = XRowOffset(firstToken, tilingData_->xTokenStride) + channelStart;

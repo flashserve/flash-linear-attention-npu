@@ -50,8 +50,13 @@ inline int64_t ChooseUpdateStrideTier(int64_t baseDim)
     return kUpdateStrideTierCnt - 1;
 }
 
+// Below this many tokens per sequence the per-task fixed cost dominates the
+// narrower column tile, so the grid-fitting candidates above stay in charge.
+inline constexpr int64_t kUpdateSplitMinSeqLen = 64;
+
 inline DimTileChoice ChooseCanonicalUpdateBaseDimChoice(gert::TilingContext *context, int64_t batch, int64_t dim,
-                                                        uint32_t coreNum, uint64_t ubSize, int64_t tileStride)
+                                                        uint32_t coreNum, uint64_t ubSize, int64_t tileStride,
+                                                        int64_t maxSeqLen)
 {
     // Candidates are the canonical 768/512 tile widths and their multiples,
     // i.e. 256*k with k even or a multiple of 3, capped by both the platform UB
@@ -104,6 +109,26 @@ inline DimTileChoice ChooseCanonicalUpdateBaseDimChoice(gert::TilingContext *con
     DimTileChoice result = chooseOnce(true);
     if (result.baseDim == 0) {
         result = chooseOnce(false);
+    }
+
+    // Every 256*k candidate can stay below coreNum (short dim, small batch),
+    // which leaves AIVs idle. Fall back to the narrowest 16-aligned tile that
+    // spreads the dim range over the remaining AIVs; column splitting is
+    // channel-parallel, so accuracy is unaffected.
+    const int64_t maxTilesPerSeq = static_cast<int64_t>(coreNum) / ((batch > 0) ? batch : 1);
+    if (result.gridSize < static_cast<int64_t>(coreNum) && maxTilesPerSeq > 1 &&
+        maxSeqLen >= kUpdateSplitMinSeqLen) {
+        int64_t baseDim = AlignUpInt64(CeilDivInt64(dim, maxTilesPerSeq), DIM_ALIGN_ELEMS);
+        if (baseDim < 1) {
+            baseDim = DIM_ALIGN_ELEMS;
+        }
+        if (baseDim <= maxBaseDim) {
+            const int64_t baseDimCnt = CeilDivInt64(dim, baseDim);
+            const int64_t gridSize = batch * baseDimCnt;
+            if (gridSize <= static_cast<int64_t>(coreNum) && gridSize > result.gridSize) {
+                result = {baseDim, baseDimCnt, gridSize};
+            }
+        }
     }
     OP_LOGD(context, "DimTile(update) chosen: baseDim[%ld], baseDimCnt[%ld], gridSize[%ld].", result.baseDim,
             result.baseDimCnt, result.gridSize);
