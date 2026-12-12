@@ -310,6 +310,17 @@ A2 scalar-g 的 FP32 state 同样使用 gated preload；当输出 FP32 `final_st
 不同核。state/final_state 的首维是 sequence 数，H 的 chunk 维使用全局 chunk 前缀，各 head
 的 GM 输出区间互不重叠。
 
+### A2/A3 两段实验
+
+稳定 Python 入口在显式启用实验路径后，把单条定长 KDA 输入沿 chunk 边界切成两段。
+同一个原生 `ChunkFwdH` 先以零初态重算第一段，直接取 FP32 终态作为第二段种子。
+变长 `ChunkFwdH` 使用零状态和该种子执行两个分段任务，并按原 token 顺序写回。
+前缀重算与最后的变长调用使用相同的 `state_v_first` 布局。
+
+两段切法只需要一个实际递推得到的边界状态，保留逐 chunk 的 BF16 舍入。首版为
+正确性提供可运行路径，前缀重算会增加开销。性能评估需统计前缀、种子准备和变长
+前向的整条链路。
+
 ## 8. TilingData
 
 `ChunkFwdHTilingData` 只保存 host 已校验并由 kernel 直接消费的数据，不在 tiling 中保存每个
