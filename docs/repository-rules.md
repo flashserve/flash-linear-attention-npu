@@ -37,7 +37,7 @@ workflow 从表单补标是对遗漏情况的补救；信息缺失、冲突或�
 
 PR 合入前仍需要 2 个 approval。该要求由 GitHub 分支保护原生能力处理，不再设置自定义检视 status。
 
-仓库级 branch ruleset `Code Owners review` 以 `~ALL` 为目标，自动覆盖既有分支和后续新建分支，并启用 required Code Owners review。`.github/CODEOWNERS` 的全仓 Code Owner 池固定为 `@weinachuan`、`@weiwei-612`、`@chen-linxin`、`@Ensley0304`、`@zhangshuolei-hfut`；ABI 敏感路径会在 `CODEOWNERS` 末尾覆盖为仅 `@weinachuan`。从已更新分支新建的分支会继承该配置。
+仓库级 branch ruleset `Code Owners review` 以 `~ALL` 为目标，自动覆盖既有分支和后续新建分支，并启用 required Code Owners review。`.github/CODEOWNERS` 的全仓 Code Owner 池固定为 `@weinachuan`、`@weiwei-612`、`@chen-linxin`、`@Ensley0304`、`@zhangshuolei-hfut`。ABI 敏感路径按 `CODEOWNERS` 末尾的条目指定负责人。`fla/ops/**/op_host/op_api/aclnn_*.cpp` 由 `@weinachuan`、`@zhangshuolei-hfut` 或 `@Ensley0304` 审批，其余 ABI 敏感路径由 `@weinachuan` 审批。从已更新分支新建的分支会继承该配置。
 
 required Code Owners review 保证每个 PR 至少获得一名 Code Owner approval。`Code Owner Approval / 2 designated reviewers` status check 进一步要求两名不同指定 Code Owner 在当前 PR 上保持有效 approval；其他账号的 approval 保留在 PR 中但不计入这两名，因此一个指定 Code Owner 加一个名单外 approval 不能通过门禁。
 
@@ -47,7 +47,7 @@ required Code Owners review 保证每个 PR 至少获得一名 Code Owner approv
 
 ## ABI 兼容性
 
-如果 PR 修改了算子 `def`、`aclnn` 接口入参类型、返回值、必选/可选属性，或修改了 `torch` 接口入参类型等可能导致 ABI 不一致的内容，仍必须由 `weinachuan` 检视确认。该要求通过 GitHub 原生 Code Owners review 生效，不再由自定义检视 workflow 自动阻塞。
+如果 PR 修改了算子 `def`、`aclnn` 接口入参类型、返回值、必选或可选属性，或修改了 `torch` 接口入参类型等可能导致 ABI 不一致的内容，必须由对应路径的 Code Owner 检视确认。GitHub 原生 Code Owners review 按变更文件路径执行这项要求。
 
 需要重点关注的 ABI 风险区域：
 
