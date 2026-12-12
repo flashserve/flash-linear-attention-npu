@@ -54,7 +54,7 @@ extern "C" __global__ __aicore__ void chunk_kda_bwd_finalize(
     }
 }
 
-#elif !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 3510)
+#elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
 #include "arch22/chunk_kda_bwd_finalize_gva.h"
 
 extern "C" __global__ __aicore__ void chunk_kda_bwd_finalize(
@@ -96,7 +96,7 @@ extern "C" __global__ __aicore__ void chunk_kda_bwd_finalize(
             userWorkspace, nullptr, nullptr, t, tail);
     }
 }
-#else
+#elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 
 #include "chunk_kda_bwd_finalize_struct.h"
 #include "arch35/chunk_kda_bwd_finalize_cube.h"
@@ -166,4 +166,6 @@ extern "C" __global__ __aicore__ void chunk_kda_bwd_finalize(
     }
 }
 
+#else
+#error "chunk_kda_bwd_finalize supports only __NPU_ARCH__ 2201, 3510 or 9201"
 #endif

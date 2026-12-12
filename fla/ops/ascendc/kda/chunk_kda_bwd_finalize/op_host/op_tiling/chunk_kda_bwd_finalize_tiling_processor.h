@@ -97,6 +97,12 @@ public:
         const gert::Shape h = ctx_.h->GetStorageShape();
         const gert::Shape dh = ctx_.dh->GetStorageShape();
         const size_t tokenRank = q.GetDimNum();
+        if (v.GetDimNum() != tokenRank) {
+            OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(ctx_.nodeName, "v.rank,q.rank",
+                std::to_string(v.GetDimNum()) + "," + std::to_string(tokenRank),
+                "GVA_V_RANK_MISMATCH: v rank must match q rank");
+            return ge::GRAPH_FAILED;
+        }
         const size_t scalarRank = tokenRank - 1;
         const size_t stateRank = tokenRank + 1;
         if ((tokenRank != 3 && tokenRank != 4) || k.GetDimNum() != tokenRank ||
@@ -140,12 +146,22 @@ public:
             tiling_.totalChunkNum = tiling_.B * tiling_.denseChunkNum;
             tiling_.seqNum = tiling_.B;
         }
-        if (tiling_.B <= 0 || tiling_.NQ <= 0 || tiling_.NV <= 0 || k.GetDim(base) != tiling_.NQ ||
-            tiling_.NV % tiling_.NQ != 0 || tiling_.NV / tiling_.NQ > 16 ||
-            tiling_.T <= 0 || tiling_.K != 128 || tiling_.V != 128 ||
-            tiling_.totalChunkNum <= 0) {
-            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName, "K", "invalid", "requires HQ=HK>0, HV%HK=0, 1<=HV/HK<=16, K=V=128 and nonempty tensors");
-
+        const auto headValues = "HQ=" + std::to_string(tiling_.NQ) +
+            ",HK=" + std::to_string(k.GetDim(base)) + ",HV=" + std::to_string(tiling_.NV);
+        const char *headError = nullptr;
+        if (tiling_.NQ <= 0 || tiling_.NV <= 0) headError = "GVA_HEAD_POSITIVE: HQ,HK,HV must be positive";
+        else if (k.GetDim(base) != tiling_.NQ) headError = "GVA_QK_HEAD_MISMATCH: HQ must equal HK";
+        else if (tiling_.NV % tiling_.NQ != 0) headError = "GVA_HEAD_NOT_DIVISIBLE: HV must be divisible by HK";
+        else if (tiling_.NV / tiling_.NQ > 16) headError = "GVA_RATIO_OUT_OF_RANGE: HV/HK must be in [1,16]";
+        if (headError != nullptr) {
+            OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(ctx_.nodeName, "q,k,v heads", headValues, headError);
+            return ge::GRAPH_FAILED;
+        }
+        if (tiling_.B <= 0 || tiling_.T <= 0 || tiling_.K != 128 || tiling_.V != 128 || tiling_.totalChunkNum <= 0) {
+            OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(ctx_.nodeName, "B,T,K,V,chunks",
+                std::to_string(tiling_.B) + "," + std::to_string(tiling_.T) + "," +
+                std::to_string(tiling_.K) + "," + std::to_string(tiling_.V) + "," + std::to_string(tiling_.totalChunkNum),
+                "requires B,T,chunks>0 and K=V=128");
             return ge::GRAPH_FAILED;
         }
         const int64_t chunks = variable ? tiling_.totalChunkNum : tiling_.denseChunkNum;

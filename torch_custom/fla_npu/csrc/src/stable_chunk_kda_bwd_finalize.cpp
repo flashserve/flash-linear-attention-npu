@@ -52,7 +52,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor> run_npu_chunk
         std::swap(qkvShape.at(first), qkvShape.at(first + 1));
     }
     auto valueShape = meta_of(v).sizes;
-    if (valueShape.size() != meta.sizes.size()) throw std::invalid_argument("finalize v rank must match q");
+    if (valueShape.size() != meta.sizes.size()) valueShape = meta.sizes;
     if (output_layout == 0 || output_layout == 2) std::swap(valueShape.at(first), valueShape.at(first+1));
     auto betaShape = valueShape;
     betaShape.pop_back();

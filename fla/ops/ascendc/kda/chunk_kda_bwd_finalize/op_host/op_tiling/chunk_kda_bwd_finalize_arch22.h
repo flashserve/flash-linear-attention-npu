@@ -21,7 +21,12 @@ inline ge::graphStatus TilingFinalizeArch22(
         g->qkHeads=shape.NQ; g->headRatio=shape.NV/shape.NQ;
         const uint64_t tasks = static_cast<uint64_t>(shape.NQ)*t.chunks;
         t.usedCoreNum=static_cast<uint32_t>(std::min<uint64_t>(ctx.aicCoreNum,tasks));
-        if (!t.usedCoreNum) return fail();
+        if (!t.usedCoreNum) {
+            OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(ctx.nodeName, "aicCoreNum,groupTaskCount,usedCoreNum",
+                std::to_string(ctx.aicCoreNum) + "," + std::to_string(tasks) + ",0",
+                "GVA_ZERO_CORES: requires nonzero platform AIC count and group tasks");
+            return ge::GRAPH_FAILED;
+        }
         t.isVariable=shape.isVariable; t.outputTokenMajor=shape.outputTokenMajor;
         t.hasQkL2Norm=shape.hasQkL2Norm; t.betaMode=shape.betaMode;
         t.qkTokenMajor=shape.qkTokenMajor; t.vTokenMajor=shape.vTokenMajor;
@@ -29,10 +34,19 @@ inline ge::graphStatus TilingFinalizeArch22(
         t.scale=static_cast<float>(ctx.scale); t.lowerBound=static_cast<float>(ctx.lowerBound);
         g->accumOffset=static_cast<uint64_t>(t.usedCoreNum)*WS_CORE_BYTES;
         t.partialOffset=g->accumOffset+static_cast<uint64_t>(t.usedCoreNum)*GVA_ACCUM_BYTES;
-        const uint64_t maxBytes=static_cast<uint64_t>(INT64_MAX)-ctx.sysWorkspaceSize;
-        if (static_cast<uint64_t>(t.chunks)>maxBytes/t.heads/(PARTIAL_FLOATS*4)) return fail();
-        const uint64_t partialBytes=static_cast<uint64_t>(t.chunks)*t.heads*PARTIAL_FLOATS*4;
-        if (partialBytes>maxBytes-t.partialOffset) return fail();
+        const uint64_t limit = static_cast<uint64_t>(INT64_MAX);
+        const unsigned __int128 required = static_cast<unsigned __int128>(ctx.sysWorkspaceSize) +
+            t.partialOffset + static_cast<unsigned __int128>(t.chunks)*t.heads*PARTIAL_FLOATS*sizeof(float);
+        if (required > limit) {
+            // Decimal conversion preserves the exact required size even beyond uint64_t.
+            auto n = required;
+            std::string bytes;
+            do { bytes.insert(bytes.begin(), static_cast<char>('0' + n % 10)); n /= 10; } while (n);
+            OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(ctx.nodeName, "workspaceBytes,workspaceLimitBytes",
+                bytes + "," + std::to_string(limit), "GVA_WORKSPACE_OVERFLOW: required bytes exceed supported limit");
+            return ge::GRAPH_FAILED;
+        }
+        const uint64_t partialBytes=static_cast<uint64_t>(t.chunks)*t.heads*PARTIAL_FLOATS*sizeof(float);
         context->SetTilingKey(GVA_TILING_KEY);
         context->GetRawTilingData()->SetDataSize(sizeof(GvaTilingData));
         context->SetBlockDim(t.usedCoreNum); context->SetScheduleMode(1);
