@@ -135,13 +135,10 @@ run_npu_chunk_kda_fwd(
   if (!use_gate_in_kernel || disable_recompute) {
     out_gk = allocate_sizes(head_sizes(k_dim, leading), kFloat, q_meta);
   }
-  std::optional<Tensor> out_aqk;
-  std::optional<Tensor> out_akk;
-  if (chunk_size != 32) {
-    // chunk32 大融合不导出中间量；保留空返回槽且不给 ACLNN 分配/传输出指针。
-    out_aqk = allocate_sizes(head_sizes(chunk_size, leading), q_dtype, q_meta);
-    out_akk = allocate_sizes(head_sizes(chunk_size, leading), q_dtype, q_meta);
-  }
+  std::optional<Tensor> out_aqk =
+      allocate_sizes(head_sizes(chunk_size, leading), q_dtype, q_meta);
+  std::optional<Tensor> out_akk =
+      allocate_sizes(head_sizes(chunk_size, leading), q_dtype, q_meta);
   std::optional<Tensor> out_w;
   std::optional<Tensor> out_u;
   std::optional<Tensor> out_qg;
