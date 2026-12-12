@@ -12,7 +12,6 @@
 #include "stable/layout_math.h"
 
 #include <cstdint>
-#include <cstring>
 #include <optional>
 #include <stdexcept>
 #include <tuple>
@@ -45,16 +44,6 @@ using fla_npu_stable::stable::tensor;
 
 constexpr const char* kChunkKdaFwdLayoutNames[] = {"BSND", "BNSD", "TND",
                                                    "NTD"};
-
-// V2 的三算子组合（ChunkKdaFwdPrepare + ChunkFwdH + ChunkKdaFwdFinalize）与融合
-// 入口共用同一套数学；组合入口在大工作量下更快，但 ChunkFwdH 的耗时对 head 数
-// 不敏感，当 (chunk, head) 总工作量偏小时整链会慢于单 kernel 的融合实现。
-// 这里只按工作量门控，并与 ctypes 参考
-// （_aclnn_ctypes.py 的 _CHUNK_KDA_FWD_V2_MIN_WORK_ITEMS）保持同一条判据，
-// 两条后端才会逐位一致。门控值取自 A2 实测：head 数 16、T=8192（2048 work item）
-// 时组合略慢，head 数 32 及以上组合领先 15% 以上。
-constexpr int64_t kChunkKdaFwdV2MinWorkItems = 4096;
-constexpr double kChunkKdaFwdDefaultEpsilon = 1e-6;
 
 constexpr const char* kSchema_chunk_kda_fwd =
     "npu_chunk_kda_fwd(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, "
@@ -164,9 +153,6 @@ run_npu_chunk_kda_fwd(
     out_h = allocate_sizes(h_sizes, q_dtype, q_meta);
   }
 
-  // chunk64 命中三算子组合；chunk32 命中同一公开 V2 入口的大融合分支。
-  // 后者允许空序列，前者仍要求 cu 严格递增。chunk32 的 norm/sigmoid 开关由
-  // Python 限定为 true，因此 switches_requested 恒会绕过 chunk64 工作量门控。
   bool cu_strictly_increasing = true;
   for (size_t idx = 0; idx + 1 < cu.size(); ++idx) {
     if (cu[idx] >= cu[idx + 1]) {
@@ -174,26 +160,11 @@ run_npu_chunk_kda_fwd(
       break;
     }
   }
-  const bool switches_requested =
-      epsilon != kChunkKdaFwdDefaultEpsilon || use_qk_l2norm_in_kernel ||
-      use_beta_sigmoid_in_kernel || allow_neg_eigval || !use_exp2;
-  const bool v2_scenario =
+  // Prefer the V2 entry for supported inputs. Its chunk64 path requires
+  // nonempty sequences, while its chunk32 fused path allows empty sequences.
+  const bool use_v2 =
       q_meta.scalar_type == kBFloat16 && k_dim == 128 && v_dim == 128 &&
-      (chunk_size == 64 || chunk_size == 32) &&
-      (chunk_size == 32 || cu_strictly_increasing);
-  const int64_t work_items =
-      heads * layout_math::chunks(cu, ci, chunk_size, tokens);
-  // A6（Ascend960DT / DAV_9201）没有融合单 kernel（aclnnChunkKdaFwd 未注册），
-  // 只有三算子组合（V2）可用。work_items 门控只是 A2/A3/A5 上 V2 与 V1 融合
-  // 的性能取舍；A6 无 V1 可退，故绕过工作量门槛，v2_scenario 即走 V2。
-  using SocNameFn = const char* (*)();
-  const auto soc_name = reinterpret_cast<SocNameFn>(
-      fla_npu_stable::Runtime::instance().symbol("aclrtGetSocName"));
-  const char* soc = soc_name ? soc_name() : nullptr;
-  const bool arch960 = soc && std::strstr(soc, "Ascend960");
-  const bool use_v2 = v2_scenario &&
-                      (switches_requested || arch960 ||
-                       work_items >= kChunkKdaFwdV2MinWorkItems);
+      (chunk_size == 32 || (chunk_size == 64 && cu_strictly_increasing));
 
   if (chunk_size == 32 && wants_saved) {
     throw std::runtime_error(
@@ -234,8 +205,7 @@ run_npu_chunk_kda_fwd(
                            out_w, out_u, out_qg, out_kg, out_v_new, out_h);
   }
 
-  // 保存值只有组合入口（V2）产出；落在融合入口的场景里给了输出槽就拒绝，
-  // 与 ctypes 后端同一句话（_aclnn_ctypes.py 的同名判据）。
+  // 只有 V2 组合入口能导出反向保存值。
   if (wants_saved) {
     throw std::runtime_error(
         "npu_chunk_kda_fwd: q_hat/k_hat/q_rstd/k_rstd/beta_eff are only "
