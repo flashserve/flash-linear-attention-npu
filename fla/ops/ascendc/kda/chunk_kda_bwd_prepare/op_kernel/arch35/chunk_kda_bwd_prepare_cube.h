@@ -137,10 +137,9 @@ public:
                     KDA_PREPARE_FREE_FLAG_BASE + aivSlot,
                     KDA_PREPARE_READY_FLAG_BASE + aivSlot);
 
-                // A and Q share dO as their left operand. Keep A's dO tile in
-                // L0A and let Q consume it directly; only Q's H tile enters
-                // the next L0B slot. Q releases the resident L0A tile after
-                // its MMAD has consumed it.
+                // A and Q share the L0A slot, but Q repacks dO into K32
+                // tiles. DA releases read ownership with M_MTE1 before
+                // Q can overwrite it; Q releases it after all partials.
                 // dqRaw = dO @ h^T (h storage order follows STATE_V_FIRST).
                 const uint32_t qSlot = static_cast<uint32_t>(matmulStep++ & (L0_SLOT_COUNT - 1U));
                 ComputeAndCopyToUb<TileCopyQ, TileCopyQToUB, float,
@@ -387,12 +386,18 @@ private:
                 static_cast<AscendC::TEventID>((headSlot / 2U) * STAGE_COUNT + stage);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(readyEvent);
         }
+        // DQ repacks A's resident dO tile. Its first MTE1 write must wait
+        // for DA's MMAD to finish reading the shared L0A slot (WAR).
+        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AFree_[l0ASlot]);
         if constexpr (FORMULA != Formula::DQ) {
-            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AFree_[l0ASlot]);
             copyL1ToL0A(tileL0A, tileL1A);
         }
         AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BFree_[slot]);
-        copyL1ToL0B(tileL0B, tileL1B);
+        if constexpr (FORMULA != Formula::DQ) {
+            // DQ loads only compact K32 tiles inside the partial loop.
+            // A full K128 preload here would be overwritten before any read.
+            copyL1ToL0B(tileL0B, tileL1B);
+        }
         if constexpr (FORMULA == Formula::DV) {
             // D is the final consumer of this head slot's A/Q/D inputs.
             // Release the L1 head slot immediately after D reaches L0 so the next
@@ -450,9 +455,9 @@ private:
                 readyFlag + flagOffset);
             AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0cFree_[slot]);
         }
-        if constexpr (FORMULA != Formula::DA) {
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AFree_[l0ASlot]);
-        }
+        // DA releases its L0A read ownership to DQ's first repack;
+        // DQ/DV release to the next user of the same physical slot.
+        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AFree_[l0ASlot]);
         AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0BFree_[slot]);
 
     }
