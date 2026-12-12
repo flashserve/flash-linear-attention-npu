@@ -48,6 +48,20 @@ def _profiles():
             spec.update(B=1,HK=3,HV=3*(extra-63),T=1025,variable=False)
             spec.pop('lengths',None)
         result.append(spec)
+    boundary_cases = (
+        dict(name="alog_272_True", HK=17, HV=272, T=65, use_exp2=True, variable=False),
+        dict(name="alog_272_False", HK=17, HV=272, T=65, use_exp2=False, variable=False),
+        dict(name="internal_tail_65_63", HK=2, HV=4, T=128, use_exp2=True,
+             variable=True, lengths=[65, 63], assert_single_token_kg=True),
+    )
+    for boundary in boundary_cases:
+        for seed in (20261212, 20261213, 20261214):
+            result.append(dict(
+                dtype="bf16", B=1, K=128, V=128, chunk_size=64,
+                g_dtype="bf16", beta_dtype="bf16", use_gate=True,
+                has_dt_bias=True, lower_bound=-5.0, seed=seed,
+                soc="ascend950", **boundary,
+            ))
     return result
 
 PROFILES = _profiles()
@@ -66,9 +80,9 @@ def _spec(index):
         {
             "op": OP_NAME,
             "case_id": index,
-            "seed": 20260817 + index,
+            "seed": profile.get("seed", 20260817 + index),
             "route": "ascendc",
-            "soc": "ascend910b",
+            "soc": profile.get("soc", "ascend910b"),
         }
     )
     return profile

@@ -100,3 +100,30 @@ Ascend910B3、CANN9.1.0、PyTorch/torch_npu2.9.1，重新构建并安装的4个f
 额外执行组合版本 `-scope=all`（DC_LOOP_NUMS=3、GM初始化开启、不限制case范围），完整经过200条精度、2条性能、20条确定性和20条内存任务，退出码0；精度再次200/200。根汇总的确定性/内存报告发现仍跳过，不能把其“3/3”视为三份报告均已核验；相应结论仍以上述原始任务总结、公开接口和真实插桩证据为准。
 
 无native baseline，按用户授权仅报告实测，不作数值性能目标达标结论。A3/A5/A6未实机验证。
+
+## A5 大 head 和内部单 token 尾块回归
+
+在包含 #1523 的 A5 构建上使用本目录的共用 CPU 标杆和 ATK 执行器。
+精度文件包含 209 条，确定性与内存文件包含 29 条。原有 200 条精度、
+20 条确定性与内存用例以及 F/V 性能用例保留。
+
+| Case ID | 场景 |
+| --- | --- |
+| 200–202 | HK=17、HV=272、T=65，开启 gate 和 exp2 |
+| 203–205 | HK=17、HV=272、T=65，开启 gate 并使用自然指数 |
+| 206–208 | packed 序列长度 [65, 63]，对 token 64 逐位检查 `kg=k` |
+
+每组三个 seed 为 20261212、20261213、20261214。冻结资产和生成器
+使用相同的 seed，精度比率沿用 max/avg/RMS `5/1.5/1.5`。
+从仓库根目录执行以下命令。确定性与内存检测使用同一份 29 条用例，
+内存检测需要单独编译并加载带插桩的 OPP。
+
+```bash
+bash tests/atk/run_test_cpu.sh -op=chunk_kda_bwd_recompute -soc=ascend950 -npu_device_id=0 -scope=accuracy
+DC_LOOP_NUMS=3 bash tests/atk/run_test_cpu.sh -op=chunk_kda_bwd_recompute -soc=ascend950 -npu_device_id=0 -scope=determinism
+bash tests/atk/run_test_cpu.sh -op=chunk_kda_bwd_recompute -soc=ascend950 -npu_device_id=0 -scope=mssanitizer
+```
+
+在临时 worktree 用 `GEN_CASES_DTYPE_NUMBERS=209 bash tests/atk/run_test_cpu.sh -op=chunk_kda_bwd_recompute -scope=gen_cases`
+重新生成精度矩阵。上节的 A2 结果对应原有 200 条精度和 20 条确定性与
+内存用例。A5 设备数据见下方 PR。 [A5 精度修复记录](https://github.com/flashserve/flash-linear-attention-npu/pull/1523)

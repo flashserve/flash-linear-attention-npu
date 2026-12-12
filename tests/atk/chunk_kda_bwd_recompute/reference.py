@@ -130,6 +130,14 @@ def build_inputs(spec: dict[str, Any], device: torch.device, high_precision: boo
     return inputs
 
 
+def _input_chunks(inputs: dict[str, Any]):
+    chunk_size = int(inputs["chunk_size"])
+    boundaries = inputs.get("cu_seqlens", [0, inputs["g"].shape[2]])
+    for begin, end in zip(boundaries, boundaries[1:]):
+        for start in range(begin, end, chunk_size):
+            yield start, min(start + chunk_size, end)
+
+
 def _fused_ref(inputs: dict[str, Any]):
     q, k, v, g, beta, a = (inputs[name] for name in ("q", "k", "v", "g", "beta", "A"))
     a_log = inputs["A_log"]
@@ -147,7 +155,6 @@ def _fused_ref(inputs: dict[str, Any]):
 
     hv = g.shape[1]
     tokens = g.shape[2]
-    chunk_size = int(inputs["chunk_size"])
     use_gate = _bool(inputs["use_gate"])
     use_exp2 = _bool(inputs["use_exp2"])
     lower_bound = float(inputs["lower_bound"])
@@ -161,10 +168,7 @@ def _fused_ref(inputs: dict[str, Any]):
     else:
         g_corr = g
     scale = _RCP_LN2 if use_exp2 else 1.0
-    cu = inputs.get("cu_seqlens", [0,tokens])
-    ranges = [(start,min(start+chunk_size,hi))
-              for lo,hi in zip(cu[:-1],cu[1:])
-              for start in range(lo,hi,chunk_size)]
+    ranges = list(_input_chunks(inputs))
     gk = torch.empty_like(g_corr)
     for start, end in ranges:
         gk[:, :, start:end] = torch.cumsum(g_corr[:, :, start:end], dim=2) * scale

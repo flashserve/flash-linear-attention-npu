@@ -45,7 +45,7 @@ def _finite_outputs(outputs):
     return tuple(visible)
 
 
-from reference import build_inputs, _fused_ref
+from reference import _expand_hk_to_hv, _fused_ref, _input_chunks, build_inputs
 
 
 def run_cpu(spec: dict[str, Any], high_precision: bool = False):
@@ -57,9 +57,9 @@ def run_cpu(spec: dict[str, Any], high_precision: bool = False):
 def run_npu(spec: dict[str, Any], input_data: InputDataset):
     """运行 NPU DUT。"""
     inputs = build_inputs(spec, _marker_device(input_data), high_precision=False)
-    from fla_npu.ops.ascendc import chunk_kda_bwd_recompute
+    from fla_npu.ops.ascendc import npu_chunk_kda_bwd_recompute
 
-    return chunk_kda_bwd_recompute(
+    outputs = npu_chunk_kda_bwd_recompute(
         inputs["q"],
         inputs["k"],
         inputs["v"],
@@ -75,6 +75,21 @@ def run_npu(spec: dict[str, Any], input_data: InputDataset):
         use_exp2=bool(inputs["use_exp2"]),
         lower_bound=float(inputs["lower_bound"]),
     )
+    if spec.get("assert_single_token_kg"):
+        _assert_single_token_kg(inputs, outputs[4])
+    return outputs
+
+
+def _assert_single_token_kg(inputs: dict[str, Any], kg: torch.Tensor):
+    singleton_starts = [start for start, end in _input_chunks(inputs) if end - start == 1]
+    if not singleton_starts:
+        raise AssertionError("regression must contain a single-token chunk")
+    for start in singleton_starts:
+        actual = kg[:, :, start:start + 1].cpu()
+        key = inputs["k"][:, :, start:start + 1].cpu()
+        expected = _expand_hk_to_hv(key, kg.shape[1])
+        if not torch.equal(actual.view(torch.int16), expected.view(torch.int16)):
+            raise AssertionError(f"single-token chunk at token {start} requires bitwise kg == k")
 
 
 @register("executor_chunk_kda_bwd_recompute")
