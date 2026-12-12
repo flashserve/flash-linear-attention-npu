@@ -201,12 +201,13 @@ B/X0/negX1/Akk 搬入每 head 独立 L1 后即可归还 workspace payload，V6 �
 
 ## 8. 模板轴
 
-TilingKey 编译期选择 gate dtype、beta dtype、norm 模式、beta 模式、gate 模式、
-`use_exp2`、`safe_gate`、四档 `OUTPUT_MODE` 和二值 `GVA_MODE`。A2/A3 共用同一套
-RuntimeKey 定义；`HK=HV` 选择普通分支，`HV>HK` 统一选择 `GVA_MODE=1` 的 GVA 分支。
+TilingKey 编译期选择 gate dtype、beta dtype、norm 模式、beta 模式、gate 模式、use_exp2、safe_gate 和输出模式。
 具体 `G=HV/HK` 仍从 tiling 数据运行时计算，GVA 不按
 比例 2..16 分别实例化。`q/k/v` 不进入 dtype 模板轴，固定为 BF16。架构通过
 `__CCE_AICORE__` 编译宏选择，kernel 内没有运行时 Arch22/Arch35 分支。
 
 输出搬出在模板实例中使用 `if constexpr` 消除；设备侧 tiling 不保存运行时
 `outputMask`，Stage 和 VF 循环都不执行运行时输出判断。
+
+普通与 GVA 共用计算模板；G=HV/HK 从 tiling 数据读取，value head h 映射到 Q/K head floor(h/G)。
+A2/A3 支持比例 1..16；A5 保留 HK>0、HV>=HK 且 HV%HK=0 的既有范围，比例大于16的设备验证需单独记录。

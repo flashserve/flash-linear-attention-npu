@@ -605,16 +605,14 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
         : (*safeGatePtr ? CHUNK_KDA_FWD_PREPARE_GATE_SAFE_SIGMOID
                         : CHUNK_KDA_FWD_PREPARE_GATE_SOFTPLUS);
     using namespace KdaPrepare;
-    const uint64_t gvaMode = static_cast<uint64_t>(
-        shape.valueHeadNum != shape.qkHeadNum);
     const uint64_t legacyTilingKey = GET_TPL_TILING_KEY(
         gateDtypeToken, betaDtypeToken, normMode, betaMode, gateMode,
         static_cast<uint64_t>(*useExp2Ptr),
         static_cast<uint64_t>(*safeGatePtr),
-        outputMode, gvaMode);
+        outputMode);
     const auto pipeline = PreparePipeline::Generic;
     const uint64_t tilingKey = isAscend950 ? legacyTilingKey
-        : RuntimeKey::Encode(normMode, gateMode, gvaMode);
+        : RuntimeKey::Encode(normMode, gateMode);
 
     ChunkKdaFwdPrepareTilingData tiling;
     tiling.set_batch(static_cast<uint32_t>(shape.batch));

@@ -22,7 +22,7 @@ except ModuleNotFoundError as exc:
 
 
 OP_NAME = "chunk_kda_fwd_prepare"
-SUITES = {"accuracy": ("", 200), "perf": ("_perf", 10), "mss": ("_mss", 432)}
+SUITES = {"accuracy": ("", 200), "perf": ("_perf", 10), "mss": ("_mss", 576)}
 
 
 @lru_cache(maxsize=3)

@@ -91,7 +91,6 @@ Q/K 检查点 owner 仅为 hv%G==0；不同 hk 的两个 AIV 各自准备自己�
 |5|L2|SafeSigmoid|
 
 Norm/Gate 为静态策略。Raw/Sigmoid/TwoSigmoid、输出掩码及实际标量是 immutable tiling。
-每个数学策略再按 `GVA_MODE` 分为普通和 GVA 两个 tiling key，因此现有 CANN dtype
 注册生成的 g/beta 四种输入对象各有 12 个实际 key。具体 GVA 比例仍由 tiling 数据读取。
 
 共享 ACLNN/L0 的参数校验和错误处理沿用 main；本优化不重写跨平台诊断。
@@ -462,3 +461,6 @@ Vector/Cube 在构造时绑定同一份只读 PrepareKernelArgs 引用，避免�
 独占guard、运行tag。日常可只读引用已验证双参考缓存，DUT须新算；交付ATK另库保持独立运行。
 代码设计文档不混入某次实验的临时“通过”声明；最终验证与性能原始证据由独立交付件绑定。
 未通过合同明确记录，不以模型平均收益抵消逐例回退，不以原窄合同fast替代本实现验收。
+
+普通与 GVA 共用计算模板；G=HV/HK 从 tiling 数据读取，value head h 映射到 Q/K head floor(h/G)。
+A2/A3 支持比例 1..16；A5 保留 HK>0、HV>=HK 且 HV%HK=0 的既有范围，比例大于16的设备验证需单独记录。

@@ -71,16 +71,15 @@ A2 实现的合同范围为：
 - `q/k/v` 为 BF16，`K=V=128`，`chunk_size=64`；
 - `g` 和 `beta` 各自支持 BF16/FP32，四种组合独立选择正确的输入加载；其余 dtype 由 host 拒绝；
 - 布局为 BNSD、BSND、NTD 或 TND，输入连续；变长输入使用 `cu_seqlens`，rank-4 变长容器要求 `B=1`；
-- head 数要求 `0 < HK <= HV`、`HV % HK == 0` 且 `1 <= HV/HK <= 16`；`HK=HV` 是原始非 GVA，`2 <= HV/HK <= 16` 才是 GVA；
+- head 数要求 `0 < HK <= HV`、`HV % HK == 0`；A2/A3 另要求 `1 <= HV/HK <= 16`；`HK=HV` 是原始非 GVA，`2 <= HV/HK <= 16` 才是 GVA；
 - A2 支持 `use_exp2=false/true`，按原接口选择自然对数域或 log2 域；A5 保留原 arch35 入口和原有属性合同；
 - `backward_mode` 为 `none`、`forward`、`recompute` 或 `save`，13 个输出槽位及其返回顺序不变。
 
 不在上述范围内的组合必须在 host 侧返回参数错误，不会静默落入 A2 流水。A2 的通用 key 由
-`normMode × gateMode × GVA_MODE` 组成 12 个实际实例；A2/A3 共用同一套 RuntimeKey 定义，
-`HK=HV` 选择普通 key，`HV>HK` 统一选择 `GVA_MODE=1` 的 GVA key。具体 `G=HV/HK`
-仍由 tiling 数据运行时读取，不为比例 2..16
+`normMode × gateMode` 组成 6 个实际实例；A2/A3 共用同一套 RuntimeKey 定义，
+具体 G=HV/HK 仍由 tiling 数据运行时读取，不为比例 2..16
 分别生成实例。beta 模式、输出模式和 Exp2 通过本次调用内不可变的 tiling 字段传入。
-四个 dtype 对象各包含相同 12 个 key。
+四个 dtype 对象各包含相同 6 个 key。
 实现位于 `op_kernel/arch22/`；A2 只有统一 BF16 resident relay，不再保留 Target/GeneralVec 或 FP32 relay 分支。
 关闭的公开输出不能作为 scratch。完整数学、平台和工具验收以对应的独立报告为准。
 
@@ -90,7 +89,7 @@ A2 实现的合同范围为：
 Issue 672 针对 `chunk_kda_bwd_prepare`，本算子是前向 Prepare，不能用本 README 或本 PR 声称关闭该 issue。
 
 `B/T/HK/HV` 必须为正数且可由 `uint32_t` 表示；head 数要求 `0 < HK <= HV`、
-`HV % HK == 0` 且 `1 <= HV/HK <= 16`，其中 `HK=HV` 为非 GVA。所有输出固定为 head-major：
+`HV % HK == 0`；A2/A3 另要求 `1 <= HV/HK <= 16`，其中 `HK=HV` 为非 GVA。所有输出固定为 head-major：
 
 `layout` 同时描述 q/k/v/g/beta。仅 BSND/TND 的跨 head DMA 要求
 `(HK-1)*128*2`、`(HV-1)*128*2`、`(HV-1)*128*sizeof(g)` 和
@@ -209,3 +208,6 @@ A5/A2≥0.5，case1/case3 分别为 0.4884/0.4937，整体性能目标尚未全�
 均映射至实际 Akk 内，36 个输出 redzone 探针完整。synccheck 另有 6,340 条冗余等待 WARNING；
 不宣称零警告验收。逐例数据、源码/包身份及运行命令维护在
 [独立 ATK 交付件](https://gitcode.com/chen-linxin4/work_tool/pull/32)，不在本 PR 重复提交测试工程。
+
+普通与 GVA 共用计算模板；G=HV/HK 从 tiling 数据读取，value head h 映射到 Q/K head floor(h/G)。
+A2/A3 支持比例 1..16；A5 保留 HK>0、HV>=HK 且 HV%HK=0 的既有范围，比例大于16的设备验证需单独记录。

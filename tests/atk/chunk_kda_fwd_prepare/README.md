@@ -44,18 +44,18 @@ CPU 节点使用 FP64 独立标杆计算；NPU 节点检查 13 个槽位的可�
 | --- | ---: | --- |
 | `atk_chunk_kda_fwd_prepare.json` | 200 | 精度、功能、布局、dense/varlen、tail、GVA 和输出模式 |
 | `atk_chunk_kda_fwd_prepare_perf.json` | 10 | 10 个模型大 shape，连续 BNSD、纯推理输出 |
-| `atk_chunk_kda_fwd_prepare_mss.json` | 432 | 每个可达 TilingKey 一条，用于确定性及后续内存检查 |
+| `atk_chunk_kda_fwd_prepare_mss.json` | 576 | 每个可达 TilingKey 一条，用于确定性及后续内存检查 |
 
 200 条精度用例是 200 个不同结构，而不是少量结构重复 seed。它们包含 100 条均匀
-分布和 100 条正态分布，并覆盖模板属性的全部合法二元组合。432 条 TilingKey 用例由
+分布和 100 条正态分布，并覆盖模板属性的全部合法二元组合。576 条 TilingKey 用例由
 以下轴的合法笛卡尔积构成：
 
 ```text
 2 gate dtype x 2 beta dtype x 2 norm mode x
-3 beta mode x 3 gate mode x 2 exp mode x 3 output mode = 432
+3 beta mode x 3 gate mode x 2 exp mode x 4 output mode = 576
 ```
 
-其中三个输出模式各 144 条。内存检查当前暂停，`_mss.json` 只表示用例已准备，不能
+其中四个输出模式各 144 条。内存检查当前暂停，`_mss.json` 只表示用例已准备，不能
 据此声称 sanitizer 已通过。
 
 性能文件的 10 条记录保留精度集合中的逻辑 ID `56..65`，但在该文件内的选择位置仍
@@ -135,7 +135,7 @@ msopprof \
 
 ## 确定性
 
-确定性使用 `_mss.json` 的 432 个 TilingKey，通过 ATK 26.8.8 的
+确定性使用 `_mss.json` 的 576 个 TilingKey，通过 ATK 26.8.8 的
 `accuracy_dc` 任务逐位比较，每条重复 50 轮：
 
 ```bash
@@ -143,7 +143,7 @@ atk node --backend npu --devices 0 task \
   -c ./atk_chunk_kda_fwd_prepare_mss.json \
   --task accuracy_dc \
   -p ./executor_chunk_kda_fwd_prepare.py \
-  -s 0 -e 432 -sp -to 60
+  -s 0 -e 576 -sp -to 60
 ```
 
 单条仍使用 60 秒上限。内存检查恢复后需另行构建 sanitizer 包并分别运行 memcheck、
@@ -156,3 +156,5 @@ python3 -m py_compile \
   tests/atk/chunk_kda_fwd_prepare/gen_chunk_kda_fwd_prepare.py \
   tests/atk/chunk_kda_fwd_prepare/executor_chunk_kda_fwd_prepare.py
 ```
+
+普通/GVA 共享 key；576 条覆盖四个输出模式的模板组合，不声称穷举全部 head 比例与 shape。

@@ -1628,9 +1628,8 @@ def npu_chunk_kda_fwd_prepare(q, k, v, g, beta, scale, chunk_size=64, *,
     反向需要的 L2 norm 保存值（q_hat/k_hat/q_rstd/k_rstd/beta_eff）按需在这里
     导出；不传输出槽时接口只做校验并返回 13 个 None，老路径不受影响。
     """
+    # Canonical spelling wins when both spellings are supplied.
     if a_log is not None:
-        if A_log is not None:
-            raise ValueError("pass only one of a_log and A_log")
         A_log = a_log
     cu_seqlens, chunk_indices = _normalize_chunk_metadata(cu_seqlens, chunk_indices)
     if cu_seqlens and not chunk_indices:
