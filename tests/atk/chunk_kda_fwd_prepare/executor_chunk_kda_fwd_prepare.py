@@ -15,21 +15,6 @@ from atk.tasks.api_execute import register
 from atk.tasks.api_execute.base_api import BaseApi
 
 
-def _register_mixed_tolerance_bm_if_missing() -> None:
-    """Keep NPU-vs-CPU accuracy usable on ATK builds without the plugin."""
-    try:
-        from atk.tasks.task_plugins_register import ACCURACY_REGISTRY
-        import atk.tasks.post_process.single_benchmark_compare as single_compare
-    except Exception:
-        return
-    if "mixed_tolerance_bm" not in ACCURACY_REGISTRY:
-        ACCURACY_REGISTRY.register_with_key(
-            "mixed_tolerance_bm", single_compare.SingleBenchmarkAccuracyCompare
-        )
-
-
-_register_mixed_tolerance_bm_if_missing()
-
 OP_NAME = "chunk_kda_fwd_prepare"
 CHUNK_SIZE = 64
 HEAD_DIM = 128
@@ -55,6 +40,10 @@ OUTPUT_NAMES = (
 OUTPUT_MASKS = {
     "none": (
         True, True, False, True, True, False, True, True,
+        False, False, False, False, False,
+    ),
+    "forward": (
+        True, True, True, True, True, False, True, True,
         False, False, False, False, False,
     ),
     "recompute": (
@@ -538,7 +527,7 @@ def _reference(
         output_mask = OUTPUT_MASKS[backward_mode]
     except KeyError as exc:
         raise ValueError(
-            "backward_mode 必须是 none、recompute 或 save。"
+            "backward_mode 必须是 none、forward、recompute 或 save。"
         ) from exc
 
     vector_shape = (batch, value_heads, tokens, HEAD_DIM)

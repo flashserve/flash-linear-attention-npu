@@ -71,3 +71,13 @@ def test_cpu_golden_role_for_accuracy_standard(benchmark, accuracy, expected):
     task=SimpleNamespace(is_benchmark_task=benchmark,
                          case_config={"standard":{"acc":accuracy}})
     assert reference._cpu_math_golden_for_task(task) is expected
+
+@pytest.mark.parametrize("math_golden", [False, True])
+def test_forward_outputs(math_golden):
+    values = _case_values(17)
+    values["backward_mode"] = "forward"
+    spec = reference._derive_spec(values, 0)
+    outputs = reference.run_cpu(spec, reference._direct_inputs(values, high_precision=True),
+                                math_golden=math_golden)
+    assert tuple(x is not None for x in outputs) == reference.OUTPUT_MASKS["forward"]
+    assert outputs[2].shape[-1] == 64
