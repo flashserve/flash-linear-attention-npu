@@ -304,3 +304,28 @@ use `DC_LOOP_NUMS=3` with `-scope=determinism`, and load the separately
 instrumented package for `-scope=mssanitizer`. Device selection is supplied
 with `-npu_device_id`. Full Example/ST and A2/A3 validation are not covered
 by these single-operator A5 results.
+
+## Large-head and internal-tail regressions (2026-12-12)
+
+Accuracy IDs 200–205 use HK=17/HV=272/T=65, gate enabled, both exp2
+and natural-exp paths, three seeds each. IDs 206–208 preserve packed
+[65,63] chunk topology, with three seeds. The executor asserts bitwise
+kg=k for the internal singleton at token 64, rather than relying only
+on aggregate tolerance. All nine are also added to determinism/memcheck.
+Total scope: accuracy 209; determinism/memory 29 each.
+
+For HV>256, A_log is copied per head into two disjoint 32-byte UB cache
+lines keyed by ping-pong buffer. Existing MTE3_MTE2 buffer-free and MTE2_V
+ready events protect reuse and consumption. HV<=256 retains the one-time
+cache, with exact-length DataCopyPad avoiding aligned GM over-read.
+
+Revalidation on 2026-12-12: rebuilt A5 ordinary and sanitizer packages;
+accuracy 209/209, determinism 29/29 (three loops), instrumented memcheck
+29/29, zero ERROR/WARNING. Includes all nine new cases and internal
+singleton kg=k bitwise assertions. No CPU reference or threshold changes.
+
+After all three gates passed, 2026-12-12 model performance on physical
+A5 card 3 (28 AIC), ordinary rebuilt binary: M1 fixed T11264 2.558350 ms;
+M2 packed T16384 (16x1024) 3.706166 ms. Five rounds/model, 20 warmups
+and 100 measured target MIX_AIC Task Duration samples per round; median
+of round medians. K=V=128, C64, B1/HK16/HV128, BF16, gate+exp2+bias.

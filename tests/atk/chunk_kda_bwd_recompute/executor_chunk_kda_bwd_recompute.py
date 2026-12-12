@@ -202,7 +202,7 @@ def run_npu(spec: dict[str, Any], input_data: InputDataset):
     inputs = build_inputs(spec, _marker_device(input_data), high_precision=False)
     from fla_npu.ops.ascendc import npu_chunk_kda_bwd_recompute
 
-    return npu_chunk_kda_bwd_recompute(
+    outputs = npu_chunk_kda_bwd_recompute(
         inputs["q"],
         inputs["k"],
         inputs["v"],
@@ -218,6 +218,19 @@ def run_npu(spec: dict[str, Any], input_data: InputDataset):
         use_exp2=bool(inputs["use_exp2"]),
         lower_bound=float(inputs["lower_bound"]),
     )
+    if spec.get("assert_single_token_kg"):
+        kg = outputs[4].cpu()
+        expected = _expand_hk_to_hv(inputs["k"].cpu(), int(spec["HV"]))
+        checked = 0
+        for start, end in _input_chunks(inputs):
+            if end - start == 1:
+                if not torch.equal(kg[:, :, start:end], expected[:, :, start:end]):
+                    raise AssertionError("single-token chunk requires kg == k bitwise")
+                checked += 1
+        if not checked:
+            raise AssertionError("regression must contain a single-token chunk")
+    return outputs
+
 
 
 @register("executor_chunk_kda_bwd_recompute")
