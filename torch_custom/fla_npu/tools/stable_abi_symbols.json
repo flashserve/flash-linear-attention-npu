@@ -7,7 +7,9 @@
     "",
     "Adding a symbol means the artifact now needs a torch that exports it:",
     "check it in min_torch before listing it here, otherwise the wheel quietly",
-    "stops loading on the older runtimes the floor was chosen for."
+    "stops loading on the older runtimes the floor was chosen for.",
+    "aoti_torch_call_dispatcher: exported in pytorch/pytorch v2.7.1",
+    "torch/csrc/inductor/aoti_torch/c/shim.h; used only for physical format metadata."
   ],
   "min_torch": "2.7.1",
   "entry_symbol": "aoti_torch_library_impl",
@@ -22,6 +24,7 @@
   ],
   "max_glibcxx": "3.4.21",
   "symbols": [
+    "aoti_torch_call_dispatcher",
     "aoti_torch_delete_library_object",
     "aoti_torch_delete_tensor_object",
     "aoti_torch_device_type_privateuse1",
