@@ -350,6 +350,20 @@ def _validate_staged_opp(vendor_dir):
             "op_impl/ai_core/tbe/kernel/config/*/binary_info_config.json",
         ),
     }
+    embedded_dsl = {
+        "glm_kda_recover_ssm": (".fla_glm_kda ", "aclnn_glm_kda_recover_ssm.h"),
+        "glm_kda_pd_verify": (".fla_glm_pd ", "aclnn_glm_kda_pd_verify.h"),
+    }.get(os.environ.get("FLA_NPU_OPS", "").strip())
+    if embedded_dsl:
+        # This operator dispatches CATLASS ELF images embedded in its op_api library.
+        library = vendor_dir / "op_api/lib/libcust_opapi.so"
+        if library.is_file():
+            sections = subprocess.check_output(["readelf", "-WS", str(library)], text=True)
+            if embedded_dsl[0] not in sections:
+                raise RuntimeError("Missing GLM device code in the op_api library")
+        del required_groups["AI Core kernel object"]
+        del required_groups["binary info config"]
+        required_groups["GLM ACLNN header"] = (f"op_api/include/*/{embedded_dsl[1]}",)
     missing = [
         description
         for description, patterns in required_groups.items()

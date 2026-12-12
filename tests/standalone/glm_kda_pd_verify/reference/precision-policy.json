@@ -1,0 +1,15 @@
+{
+  "precision_policy_version": "a5-v1-model-calibrated-20261211",
+  "global_matched_ratio": 0.999,
+  "region_matched_ratio": 0.999,
+  "critical_region_matched_ratio": 1.0,
+  "strict_ulp": false,
+  "dtype": {
+    "bfloat16": {"atol": 0.0001, "rtol": 0.01, "max_abs_limit": 0.015625, "max_ulp_limit": null},
+    "float32": {"atol": 0.0001, "rtol": 0.01, "max_abs_limit": 0.001, "max_ulp_limit": null}
+  },
+  "nonfinite": "Reject any NaN/Inf in actual or golden within the finite model input domain",
+  "regions": {"numerical": ["all_active", "first_step", "last_step"], "critical_exact": ["null_page_output", "capacity_tail", "readonly_inputs", "unwritten_records", "history_and_storage_guards"]},
+  "calibration": "test/evidence/model-calibration.json; original pinned model kernels, before candidate implementation",
+  "rationale": "Observed BF16 output max_abs=0.00390625 and FP32 correction max_abs=0.0002932921051979065. Fixed power-of-two BF16 ceiling and 0.001 FP32 ceiling retain headroom for changed reduction order; common atol/rtol gives >=0.9999987 observed whole-output ratio. Exact mutation regions never use numeric tolerances."
+}

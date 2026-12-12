@@ -143,6 +143,19 @@ class CoverageGateTest(unittest.TestCase):
                     report = self.tool.evaluate()
                 self.assertTrue(report["blockers"], header)
 
+    def test_schema_pointer_whitespace_does_not_hide_registration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ops, src, contract = _stable_tree(tmp)
+            adapter = src / "stable_new_op.cpp"
+            original = adapter.read_text()
+            for declaration in ("const char* ", "const char *", "const char * ", "const char\n* "):
+                with self.subTest(declaration=declaration):
+                    adapter.write_text(original.replace("const char* ", declaration))
+                    with mock.patch.object(self.tool, "OPS_DIR", ops), \
+                            mock.patch.object(self.tool, "SRC_DIR", src), \
+                            mock.patch.object(self.tool, "PUBLIC_CONTRACT", contract):
+                        self.assertEqual(self.tool.evaluate()["blockers"], [])
+
     def test_signature_compatibility_is_additive(self) -> None:
         def check(old, new):
             return self.tool._signature_problems(
