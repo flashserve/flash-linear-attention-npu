@@ -613,9 +613,75 @@ def npu_recurrent_gated_delta_rule(
     return result
 
 
+_CAPTURE_PLAN_CACHE = {}
+_VERSION_PLAN_CACHE = {}
+_PLAN_CACHE_ENABLED = os.environ.get("FLA_NPU_CAPTURE_PLAN_CACHE", "1") != "0"
+
+
 def npu_mega_recurrent_kda_metadata(cu_seqlens, tokens):
-    """Create the reusable TH schedule for one batch on the current NPU stream."""
-    return _op("npu_mega_recurrent_kda_metadata")(cu_seqlens, tokens, _current_stream_ptr())
+    """Create the reusable TH schedule for one batch on the current NPU stream.
+
+    The schedule only depends on ``cu_seqlens`` and the token count, so a stack
+    of N layers that sees the same inputs needs one launch, not N.
+
+    Eager callers are served by a version-keyed cache: ``TensorImpl`` carries a
+    version counter that every in-place write bumps, so "same object + same
+    version => same contents" is a framework invariant and a hit can never be
+    stale.  The entry keeps a reference to the tensor, so its identity cannot be
+    recycled while cached.  Tensors without a version counter (inference
+    tensors) are not cached.
+
+    Inside an ACL graph capture a schedule that was already built for the same
+    buffer is reused as well, which keeps graph construction at one metadata
+    node instead of one per layer.  The captured node still re-runs on replay,
+    so the schedule stays refreshed once per step.
+
+    Passing ``metadata=`` from the caller is unaffected: the operator is then
+    never called and this function is not reached.
+    """
+    global _CAPTURE_PLAN_CACHE
+
+    import torch
+
+    count = int(tokens)
+    key = None
+    if _PLAN_CACHE_ENABLED:
+        try:
+            version = cu_seqlens._version
+        except RuntimeError:
+            version = None
+        if version is not None:
+            entry = _VERSION_PLAN_CACHE.get(id(cu_seqlens))
+            if (
+                entry is not None
+                and entry[0] is cu_seqlens
+                and entry[1] == version
+                and entry[2] == count
+            ):
+                return entry[3]
+            key = ("version", id(cu_seqlens), version, count)
+        else:
+            try:
+                capturing = bool(torch.npu.is_current_stream_capturing())
+            except (AttributeError, RuntimeError):
+                capturing = False
+            if capturing:
+                key = ("capture", cu_seqlens.device.index, cu_seqlens.data_ptr(), count)
+                cached = _CAPTURE_PLAN_CACHE.get(key)
+                if cached is not None:
+                    return cached
+    plan = _op("npu_mega_recurrent_kda_metadata")(cu_seqlens, tokens, _current_stream_ptr())
+    if key is None:
+        _CAPTURE_PLAN_CACHE = {}
+        return plan
+    if key[0] == "capture":
+        _CAPTURE_PLAN_CACHE = {key: plan}
+    else:
+        _CAPTURE_PLAN_CACHE = {}
+        if len(_VERSION_PLAN_CACHE) >= 8:
+            _VERSION_PLAN_CACHE.clear()
+        _VERSION_PLAN_CACHE[id(cu_seqlens)] = (cu_seqlens, key[2], count, plan)
+    return plan
 
 
 def npu_mega_recurrent_kda(
