@@ -542,12 +542,6 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
             return checkRet;
         }
     }
-    if (IsDav9201Device() && info.sequenceMajor) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-            OP_NAME, "layout", params.layout,
-            "A6 (DAV_9201) supports BNSD/NTD only; BSND/TND is not supported");
-        return ACLNN_ERR_PARAM_INVALID;
-    }
     if (!(info.batch > 0 && info.hk > 0 && info.hv > 0 && info.tokens > 0)) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "B/HK/HV/T",
