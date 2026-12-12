@@ -2,6 +2,11 @@
 
 标杆取自 [work_tool 的固定提交 72d3720](https://gitcode.com/chen-linxin4/work_tool/tree/72d372032214b8866cd6073431b0d478e7744ba5/FLA_ATK)。以下目录映射便于与上游核对。
 
+12 月 12 日更新了 KDA 前向、前向 Prepare / Finalize、反向 Prepare / Finalize 和 recurrent 的高精度路径。
+这些组通过 `require_fp64_golden` 检查原始返回类型，避免在 FP32 或 BF16 截断后再转为 FP64。
+可在安装 ATK 和 PyTorch 后运行 `python3 tests/atk/smoke/cases/chunk_kda_fwd/test_fp64_contract.py`。
+CPU 回归验证精度和返回路径。[新增 NPU 用例](VALIDATION-20261212.md)只覆盖其中的前向部分。
+
 | 冒烟算子 | 上游 FLA_ATK 路径 |
 |---|---|
 | `chunk_fwd_h` | `chunk_gated_delta_rule_bwd/scripts/fwd_h_cpu.py`，数学实现位于 [fwd_h_cpu.py](cases/chunk_fwd_h/fwd_h_cpu.py)，由前向和 GDN 反向标杆共用 |
