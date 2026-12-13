@@ -43,6 +43,7 @@ Ascend C 使用 `fla_npu.ops.ascendc`，同时提供带 `npu_` 前缀和不带�
 | 卷积 | [`npu_causal_conv1d_update`](../fla/ops/ascendc/gdn/gdn_preprocess/causal_conv1d/README.md) | `causal_conv1d` | UPDATE/decode | - |
 | 卷积 | [`npu_causal_conv1d_bwd`](../fla/ops/ascendc/gdn/gdn_preprocess/causal_conv1d_bwd/README.md) | `causal_conv1d_bwd` | 卷积反向 | - |
 | 卷积 | [`npu_causal_conv1d`](../fla/ops/ascendc/gdn/gdn_preprocess/causal_conv1d/README.md) | `causal_conv1d` | 旧 Host metadata 接口 | 已弃用，兼容保留；2027年1月15日（v26.12.0）移除；替代：`causal_conv1d_fn` / `causal_conv1d_update` |
+| CP | [`flash_kda_cp`](../fla/ops/ascendc/cp/flash_kda_cp_fwd/README.md) | `flash_kda_cp_fwd` | KDA 通算融合前向 | SHMEM scoped wheel |
 | CP | [`npu_pre_process_fwd_kernel_merged`](../fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/README.md) | `pre_process_fwd_kernel_merged` | 正向状态预处理与仿射摘要 | - |
 | CP | [`npu_pre_process_bwd_kernel_merged`](../fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/README.md) | `pre_process_bwd_kernel_merged` | 反向状态预处理与仿射摘要 | - |
 | CP | [`npu_merge_fwd_bwd_kernel`](../fla/ops/ascendc/cp/merge_fwd_bwd_kernel/README.md) | `merge_fwd_bwd_kernel` | 合并各 rank 状态摘要 | - |

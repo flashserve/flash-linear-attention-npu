@@ -38,7 +38,7 @@ from check_build_ops import validate_ops_filter as _validate_ops_filter  # noqa:
 import npu_compat  # noqa: E402
 from stable_build_policy import (  # noqa: E402
     RUNTIME_REQUIREMENTS, reject_legacy_artifacts,
-    validate_build_options, validate_launcher_payload, write_runtime_meta,
+    stage_kcp_libraries, validate_build_options, validate_launcher_payload, write_runtime_meta,
 )
 from fla_npu_artifacts import (  # noqa: E402
     get_distribution_name,
@@ -550,6 +550,7 @@ class FlaNpuBuildPy(_build_py):
                 str(stable_so),
                 str(Path(self.build_lib) / "fla_npu" / stable_so.name),
             )
+        stage_kcp_libraries(REPO_ROOT, built_package_dir)
         validate_launcher_payload(built_package_dir)
 
 

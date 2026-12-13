@@ -129,7 +129,7 @@ class CoverageGateTest(unittest.TestCase):
         report = self.tool.evaluate()
         self.assertEqual(report["blockers"], [])
         self.assertEqual(set(self.tool.public_ops()), {row["op"] for row in report["rows"]})
-        self.assertEqual(report["adapter_count"], len(self.tool.public_ops()))
+        self.assertEqual(report["adapter_count"], len(self.tool.public_ops()) + 1)
 
     def test_existing_public_calling_conventions_remain_protected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -556,6 +556,18 @@ class HeaderKindGateTest(unittest.TestCase):
                 adapters, "kda_gate_bwd_post,kda_gate_bwd_post_varlen,chunk_kda_bwd")),
             {"aclnnChunkKdaBwd", "aclnnChunkKdaBwdV2"},
         )
+
+    def test_kcp_scopes_select_the_shmem_aclnn_adapters(self) -> None:
+        tool = _load_tool("op_abi_validate.py")
+        adapters = tool.adapter_calls(SRC_DIR)
+        adapters.update(tool.hand_written_calls(SRC_DIR))
+        self.assertEqual(
+            set(tool.filter_adapters(adapters, "flash_kda_cp_fwd")),
+            {"aclnnFlashKdaCpFwd"},
+        )
+        self.assertNotIn("aclnnFlashKdaCpBwd", adapters)
+        self.assertTrue(tool.optional_shmem_header("aclnnFlashKdaCpFwd", "ascend950", ""))
+        self.assertFalse(tool.optional_shmem_header("aclnnFlashKdaCpFwd", "ascend910b", "/shmem"))
 
     def test_internal_operator_does_not_bypass_missing_adapters(self) -> None:
         tool = _load_tool("op_abi_validate.py")

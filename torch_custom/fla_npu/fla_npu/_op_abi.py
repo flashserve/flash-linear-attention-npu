@@ -170,8 +170,8 @@ def exported_symbols(library: Path) -> set[str]:
             if line.startswith("aclnn")}
 
 
-def elf_exported_symbols(library: Path) -> set[str]:
-    """Read defined public ACLNN symbols without loading ELF or invoking nm.
+def elf_exported_symbols(library: Path, *, prefixes: tuple[bytes, ...] = (b"aclnn",)) -> set[str]:
+    """Read defined public symbols with the requested prefixes without loading ELF or invoking nm.
 
     The dynamic symbol table is independent of the JSON contract list, so
     deleting a complete interface from that list cannot hide an ABI conflict.
@@ -234,7 +234,7 @@ def elf_exported_symbols(library: Path) -> set[str]:
             if end < 0:
                 fail()
             name = strings[name_offset:end]
-            if name.startswith(b"aclnn"):
+            if name.startswith(prefixes):
                 try:
                     exports.add(name.decode("ascii").split("@", 1)[0])
                 except UnicodeDecodeError:

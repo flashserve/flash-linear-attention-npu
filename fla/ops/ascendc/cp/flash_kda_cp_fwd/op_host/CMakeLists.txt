@@ -1,0 +1,46 @@
+# Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
+set(_shmem "$ENV{SHMEM_ROOT}")
+file(STRINGS "${_shmem}/VERSION" _shmem_version LIMIT_COUNT 1)
+if(NOT _shmem_version STREQUAL "1.7.0")
+    message(FATAL_ERROR "KCP SHMEM forward requires SHMEM v1.7.0")
+endif()
+
+add_op_to_compiled_list()
+if(BUILD_OPEN_PROJECT)
+    target_sources(op_host_aclnnInner PRIVATE flash_kda_cp_fwd_def.cpp)
+endif()
+add_modules_sources(OPTYPE flash_kda_cp_fwd ACLNNTYPE aclnn_inner)
+set(_kcp_stage_options)
+if("$ENV{FLA_KCP_PROFILE_STAGE}" STREQUAL "1")
+    list(APPEND _kcp_stage_options -DASCENDC_TIME_STAMP_ON -DKCP_SHMEM_SCAN_TIMESTAMPS)
+endif()
+if("$ENV{FLA_KCP_SCAN_PREPARE_RECEIVER}" STREQUAL "1")
+    list(APPEND _kcp_stage_options -DKCP_SHMEM_SCAN_PREPARE_RECEIVER)
+    if("$ENV{FLA_KCP_SCAN_PREPARE_MTE_CONTROL}" STREQUAL "1")
+        list(APPEND _kcp_stage_options -DKCP_SHMEM_SCAN_PREPARE_MTE_CONTROL)
+    endif()
+endif()
+if(NOT "$ENV{FLA_KCP_REUSE_ZERO_TAIL}" STREQUAL "0")
+    list(APPEND _kcp_stage_options -DKCP_SHMEM_REUSE_ZERO_TAIL)
+endif()
+# Use the L1 summary by default. An explicit 0 selects the GM baseline.
+if("$ENV{FLA_KCP_SCAN_L1_SUMMARY}" STREQUAL "" OR "$ENV{FLA_KCP_SCAN_L1_SUMMARY}" STREQUAL "1")
+    list(APPEND _kcp_stage_options -DKCP_SHMEM_SCAN_L1_SUMMARY)
+    # Share K/K score lookahead between AllGather and Scan on the A5 L1 path.
+    if("$ENV{FLA_KCP_SCAN_SCORE_OVERLAP}" STREQUAL "" OR "$ENV{FLA_KCP_SCAN_SCORE_OVERLAP}" STREQUAL "1")
+        list(APPEND _kcp_stage_options -DKCP_SHMEM_SCAN_SCORE_OVERLAP)
+        if(NOT "$ENV{FLA_KCP_SCAN_RELEASE_DELTA}" STREQUAL "0")
+            list(APPEND _kcp_stage_options -DKCP_SHMEM_SCAN_RELEASE_DELTA)
+        endif()
+    endif()
+    if(("$ENV{FLA_KCP_SCAN_SCORE_OVERLAP}" STREQUAL "" OR "$ENV{FLA_KCP_SCAN_SCORE_OVERLAP}" STREQUAL "1") AND
+       "$ENV{FLA_KCP_SCAN_EARLY_WU}" STREQUAL "1")
+        list(APPEND _kcp_stage_options -DKCP_SHMEM_SCAN_EARLY_WU)
+    endif()
+endif()
+add_ops_compile_options(OP_NAME FlashKdaCpFwd OPTIONS
+    "-I${_shmem}/include" "-I${_shmem}/src" "-I${_shmem}/src/device"
+    ${_kcp_stage_options}
+    --cce-auto-sync=off -Wno-deprecated-declarations)
+include("${OPS_ADV_CMAKE_DIR}/kcp_shmem.cmake")
+kcp_add_shmem_rdma_option(FlashKdaCpFwd "${_shmem}")
