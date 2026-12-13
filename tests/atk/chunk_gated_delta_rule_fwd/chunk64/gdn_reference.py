@@ -23,6 +23,8 @@ class GdnCase:
     scenario: str
     cu_seqlens: Optional[tuple[int, ...]] = None
     allow_neg_eigval: bool = False
+    layout: str = "BNSD"
+    state_v_first: bool = False
 
     @property
     def output_final_state(self) -> bool:
@@ -130,13 +132,27 @@ def effective_inputs(
     return q, k, v, g, beta
 
 
-def _fixed_fused_operands(q, k, beta, case: GdnCase):
-    """Model the preprocessing hard-wired into the key64 fused kernel."""
-    q_f = q.float()
-    k_f = k.float()
-    q = (q_f * torch.rsqrt(q_f.square().sum(dim=-1) + 1e-6).unsqueeze(-1)).to(q.dtype)
-    k = (k_f * torch.rsqrt(k_f.square().sum(dim=-1) + 1e-6).unsqueeze(-1)).to(k.dtype)
-    beta = torch.sigmoid(beta.float())
+def _normalize_rows(x: torch.Tensor, high_precision: bool) -> torch.Tensor:
+    """Keep the independent reference in FP64 and model the vector reduction in FP32."""
+    values = x.double() if high_precision else x.float()
+    squares = values.square()
+    if high_precision:
+        norm2 = squares.sum(-1, keepdim=True)
+    else:
+        # NormalizeRowsNzVF adds the even/odd lanes first, then reduces 64 lanes.
+        while squares.shape[-1] > 1:
+            squares = squares[..., 0::2] + squares[..., 1::2]
+        norm2 = squares
+    scale = 1.0 / torch.sqrt(norm2 + 1e-6)
+    normalized = values * scale
+    return normalized if high_precision else normalized.to(x.dtype)
+
+
+def _fixed_fused_operands(q, k, beta, case: GdnCase, high_precision: bool):
+    """Keep golden intermediates in FP64. Only the benchmark models BF16 rounding."""
+    q = _normalize_rows(q, high_precision)
+    k = _normalize_rows(k, high_precision)
+    beta = torch.sigmoid(beta.double()) if high_precision else 1.0 / (1.0 + torch.exp(-beta.float()))
     if case.allow_neg_eigval:
         beta = beta * 2.0
     return q, k, beta
@@ -437,7 +453,7 @@ def run_golden_reference(
     compute_dtype = torch.float64 if high_precision else torch.float32
     low_precision = not high_precision
     validate_inputs(q, k, v, g, beta, case)
-    q, k, beta = _fixed_fused_operands(q, k, beta, case)
+    q, k, beta = _fixed_fused_operands(q, k, beta, case, high_precision)
     initial_state = deterministic_initial_state(case)
     output, final_state = _compute_recurrent_outputs(
         q, k, v, g, beta, initial_state, case, compute_dtype, low_precision

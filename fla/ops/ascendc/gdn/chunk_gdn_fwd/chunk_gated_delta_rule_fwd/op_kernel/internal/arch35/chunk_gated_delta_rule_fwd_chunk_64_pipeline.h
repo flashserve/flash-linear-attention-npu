@@ -105,7 +105,6 @@ public:
         GenerateScanIndices(ubShift_);
 
         loc_ = idle ? ChainLoc{} : ResolveChain(td_, cuSeqlens, chain);
-        idle_ = idle;
         // Prime both K UB slots before the chunk loop.
         SetFlag<HardEvent::MTE3_MTE2>(1);
         SetFlag<HardEvent::MTE3_MTE2>(2);
@@ -117,17 +116,30 @@ public:
             CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64NormalizedKFlagIds[1]);
             CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64NormalizedQFlagIds[1]);
         }
-        if (loc_.chunks == 0 && !idle_) {
+        if (loc_.chunks == 0 && !idle) {
             LoadInitialState(0);
             ConvertInitialState(0);
         }
         if (loc_.chunks != 0) {
             RunAivPrologue();
         }
-        const int64_t chunks = loc_.chunks;
         for (int64_t iteration = 0; iteration < td_.maxChunks; ++iteration) {
-            if (iteration < chunks) {
-                RunAivPrepare(iteration);
+            if (iteration < loc_.chunks) {
+                const int64_t next = iteration + 1;
+                if (next < loc_.chunks) {
+                    // Signal tail padding before the AIC waits on the paired T loads.
+                    PrepareTailT(next);
+                    // Consume the gate event before prefetch reuses its ID.
+                    PrepareLoadedGate(next);
+                    // Queue K before the gate/V prefetch on the in-order MTE2 pipe.
+                    PrepareNormalizedQKLoad(next);
+                    if (next + 1 < loc_.chunks) {
+                        IssueGateInputs(next + 1);
+                        IssueV(next + 1);
+                    }
+                    ComputeNextVb(next);
+                    ComputeNormalizedK(next);
+                }
                 RunAivAfterWu(iteration);
             } else if ((iteration & 1) == 0) {
                 WaitNormalizedK(iteration);
@@ -171,7 +183,7 @@ public:
                 hExportReleaseArmed_ = false;
             }
         }
-        if (!idle_ && td_.storeFinalState != 0) {
+        if (!idle && td_.storeFinalState != 0) {
             const int64_t offset = (loc_.seq * td_.valueHeads + loc_.hv) * kStateElems +
                                    sub_ * (kStateElems / 2);
             if (td_.stateFp32 != 0) {
@@ -194,8 +206,6 @@ public:
         InitBuffersCommon();
         InitBuffersAic();
         loc_ = idle ? ChainLoc{} : ResolveChain(td_, cuSeqlens, chain);
-        idle_ = idle;
-        const int64_t chunks = loc_.chunks;
         const int64_t globalPairs = (td_.maxChunks + 1) / 2;
         // Prime T/APrime generations 0/1. Later joins return pair+2 credits.
         CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64BarrierFlagIds[0]);
@@ -210,10 +220,10 @@ public:
                 const int64_t pair = iteration >> 1;
                 CrossCoreWaitFlag<0x0, PIPE_MTE2>(kChunk64BarrierFlagIds[pair & 1]);
                 if (pair + 2 < globalPairs) {
-                    CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64BarrierFlagIds[(pair + 2) & 1]);
+                    CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64BarrierFlagIds[pair & 1]);
                 }
             }
-            if (iteration < chunks) {
+            if (iteration < loc_.chunks) {
                 RunCubePrepare(iteration);
                 RunCubeQs(iteration);
                 RunCubeAfterWu(iteration);
@@ -222,19 +232,19 @@ public:
                 const int64_t pair = iteration >> 1;
                 CrossCoreWaitFlag<0x0, PIPE_FIX>(kChunk64APrimeBarrierFlagIds[pair & 1]);
                 if (pair + 2 < globalPairs) {
-                    CrossCoreSetFlag<0x0, PIPE_FIX>(kChunk64APrimeBarrierFlagIds[(pair + 2) & 1]);
+                    CrossCoreSetFlag<0x0, PIPE_FIX>(kChunk64APrimeBarrierFlagIds[pair & 1]);
                 }
             }
         }
         // Drain the final T/APrime L1 reads before this physical pair is reused.
-        if (chunks >= 2) {
+        if (loc_.chunks >= 2) {
             WaitFlag<HardEvent::MTE1_MTE2>(0);
             WaitFlag<HardEvent::MTE1_MTE2>(kConsAPrimeReleaseEventIds[0]);
-            if ((chunks & 1) == 0) {
+            if ((loc_.chunks & 1) == 0) {
                 WaitFlag<HardEvent::MTE1_MTE2>(1);
             }
             WaitFlag<HardEvent::MTE1_MTE2>(kConsAPrimeReleaseEventIds[1]);
-        } else if (chunks == 1) {
+        } else if (loc_.chunks == 1) {
             WaitFlag<HardEvent::MTE1_MTE2>(0);
             WaitFlag<HardEvent::MTE1_MTE2>(kConsAPrimeReleaseEventIds[0]);
         }
@@ -303,7 +313,6 @@ private:
             ubEnergyRecip_[gateSlot] = ubG_[gateSlot][320];
         }
         ubShift_ = buf.GetBuffer<BufferType::ASCEND_UB, uint32_t>(kCUbShift);
-
     }
 
     __aicore__ inline void InitBuffersAic()
@@ -323,7 +332,6 @@ private:
         l0C2_ = buf.GetBuffer<BufferType::ASCEND_L0C, float>(kL0C2);
         l0CQS_[0] = buf.GetBuffer<BufferType::ASCEND_L0C, float>(kL0CQS0);
         l0CQS_[1] = buf.GetBuffer<BufferType::ASCEND_L0C, float>(kL0CQS1);
-
     }
 
     // QS/O accumulator and its release event are selected by chunk parity: the Fixpipe of chunk i's O therefore never gates chunk i+1's QS.
@@ -385,27 +393,9 @@ private:
         PrepareRightDecay(0);
     }
 
-    __aicore__ inline void RunAivPrepare(int64_t chunk)
-    {
-        if (chunk + 1 < loc_.chunks) {
-            // The even-lane AIC may need this flag during this same iteration's paired T loads, so publishing it after those waits would deadlock.
-            PrepareTailT(chunk + 1);
-            // Consume this gate's publication before IssueGateInputs reuses the single event ID, keeping the ID in strict set/wait alternation.
-            PrepareLoadedGate(chunk + 1);
-            // Normalized Q/K feeds this iteration's Kbg computation, so its GM loads go ahead of the gate/V prefetch: MTE2 is in-order and ComputeNormalizedK's ready flag covers only up to the K copy.
-            PrepareNormalizedQKLoad(chunk + 1);
-            if (chunk + 2 < loc_.chunks) {
-                IssueGateInputs(chunk + 2);
-                IssueV(chunk + 2);
-            }
-            ComputeNextVb(chunk + 1);
-            ComputeNormalizedK(chunk + 1);
-        }
-    }
-
     __aicore__ inline void PrepareCurrentStateHalf(int64_t chunk, uint32_t half, bool applyDecay)
     {
-        const ChunkWindow window = ChunkWindow{loc_.tokenBegin + chunk * kChunk, loc_.chunks == 0 ? 0 : (chunk == loc_.chunks - 1 ? loc_.tailRows : kChunk)};
+        const ChunkWindow window{loc_.tokenBegin + chunk * kChunk, chunk + 1 == loc_.chunks ? loc_.tailRows : kChunk};
         const uint32_t slot = static_cast<uint32_t>(chunk & 1);
         const uint32_t gateSlot = static_cast<uint32_t>(chunk % 3);
         LocalTensor<bfloat16_t> hPanel = l1H_[slot][half * (kStateElems / 2)];
@@ -445,7 +435,7 @@ private:
         Bf16PanelsToNd64(ubHExport_, statePanel);
         SetFlag<HardEvent::V_MTE3>(4);
         WaitFlag<HardEvent::V_MTE3>(4);
-        const int64_t tile = ((td_.varlen != 0) ? loc_.chunkBase + chunk : loc_.batch * td_.chunksPerBatch + chunk);
+        const int64_t tile = loc_.chunkBase + chunk;
         const int64_t base = (tile * td_.valueHeads + loc_.hv) * kStateElems +
             sub_ * (kStateElems / 2) + half * kHalfDim;
         DataCopyExtParams params{};
@@ -465,7 +455,7 @@ private:
 
     __aicore__ inline void PrepareTailT(int64_t chunk)
     {
-        const ChunkWindow window = ChunkWindow{loc_.tokenBegin + chunk * kChunk, loc_.chunks == 0 ? 0 : (chunk == loc_.chunks - 1 ? loc_.tailRows : kChunk)};
+        const ChunkWindow window{loc_.tokenBegin + chunk * kChunk, chunk + 1 == loc_.chunks ? loc_.tailRows : kChunk};
         if (window.rows == kChunk) {
             return;
         }
@@ -478,25 +468,9 @@ private:
         CrossCoreSetFlag<0x4, PIPE_MTE3>(kConsTailT);
     }
 
-    __aicore__ inline void StoreOutput(int64_t token, uint32_t rows)
-    {
-        if (rows == 0) {
-            return;
-        }
-        DataCopyExtParams params{};
-        params.blockCount = static_cast<uint16_t>(rows);
-        params.blockLen = kDim * sizeof(bfloat16_t);
-        params.srcStride = 0;
-        params.dstStride = (td_.valueHeads - 1) * kDim * sizeof(bfloat16_t);
-        params.rsv = 0;
-        const int64_t offset =
-            ((loc_.batch * td_.tokens + token) * td_.valueHeads + loc_.hv) * kDim;
-        DataCopyPad(gmO_[offset], ubO_, params);
-    }
-
     __aicore__ inline void RunAivAfterWu(int64_t chunk)
     {
-        const ChunkWindow window = ChunkWindow{loc_.tokenBegin + chunk * kChunk, loc_.chunks == 0 ? 0 : (chunk == loc_.chunks - 1 ? loc_.tailRows : kChunk)};
+        const ChunkWindow window{loc_.tokenBegin + chunk * kChunk, chunk + 1 == loc_.chunks ? loc_.tailRows : kChunk};
         const uint32_t slot = static_cast<uint32_t>(chunk & 1);
         const uint32_t firstRow = sub_ * kHalfRows;
         const int64_t remaining = window.rows - static_cast<int64_t>(firstRow);
@@ -554,25 +528,33 @@ private:
             PrepareCurrentStateHalf(chunk + 1, 1, true);
         }
         CrossCoreWaitFlag<0x4, PIPE_MTE3>(kConsOL);
-        StoreOutput(window.tokenStart + firstRow, rows);
+        // Skip the empty lane only after it has joined the output wait.
+        if (rows != 0) {
+            DataCopyExtParams params{};
+            params.blockCount = static_cast<uint16_t>(rows);
+            params.blockLen = kDim * sizeof(bfloat16_t);
+            params.dstStride = (td_.valueHeads - 1) * kDim * sizeof(bfloat16_t);
+            const int64_t token = loc_.batch * td_.tokens + window.tokenStart + firstRow;
+            DataCopyPad(gmO_[(token * td_.valueHeads + loc_.hv) * kDim], ubO_, params);
+        }
     }
 
     __aicore__ inline void WaitNormalizedK(int64_t chunk)
     {
         const int64_t pair = chunk >> 1;
         // Credit protocol on a single pipe: receive generation pair, then return the pair+2 credit on the same flag ID (IDs alternate with period 2, so pair+2 aliases pair's ID).
-        CrossCoreWaitFlag<0x0, PIPE_MTE2>(kChunk64NormalizedKFlagIds[(pair) & 1]);
+        CrossCoreWaitFlag<0x0, PIPE_MTE2>(kChunk64NormalizedKFlagIds[pair & 1]);
         if (pair + 2 < (td_.maxChunks + 1) / 2) {
-            CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64NormalizedKFlagIds[(pair + 2) & 1]);
+            CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64NormalizedKFlagIds[pair & 1]);
         }
     }
 
     __aicore__ inline void WaitNormalizedQ(int64_t chunk)
     {
         const int64_t pair = chunk >> 1;
-        CrossCoreWaitFlag<0x0, PIPE_MTE2>(kChunk64NormalizedQFlagIds[(pair) & 1]);
+        CrossCoreWaitFlag<0x0, PIPE_MTE2>(kChunk64NormalizedQFlagIds[pair & 1]);
         if (pair + 2 < (td_.maxChunks + 1) / 2) {
-            CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64NormalizedQFlagIds[(pair + 2) & 1]);
+            CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64NormalizedQFlagIds[pair & 1]);
         }
     }
 
@@ -584,7 +566,7 @@ private:
         LocalTensor<bfloat16_t> qBuffer = slot == 0 ? ubQHat_ : ubQ_;
         // Wait for this slot's primed flag or previous K L1 upload before the new GM load overwrites its UB.
         WaitFlag<HardEvent::MTE3_MTE2>(1 + slot);
-        const int64_t offset = ((((td_.varlen != 0) ? loc_.chunkBase + chunk : loc_.batch * td_.chunksPerBatch + chunk) * td_.keyHeads + loc_.kh) * kChunkElems);
+        const int64_t offset = ((loc_.chunkBase + chunk) * td_.keyHeads + loc_.kh) * kChunkElems;
         if ((chunk & 1) == 0) {
             // Join K and Q independently so the K GM read can overlap Q compute.
             WaitNormalizedK(chunk);
@@ -677,7 +659,7 @@ private:
 
     __aicore__ inline void IssueGateInputs(int64_t chunk)
     {
-        const ChunkWindow window = ChunkWindow{loc_.tokenBegin + chunk * kChunk, loc_.chunks == 0 ? 0 : (chunk == loc_.chunks - 1 ? loc_.tailRows : kChunk)};
+        const ChunkWindow window{loc_.tokenBegin + chunk * kChunk, chunk + 1 == loc_.chunks ? loc_.tailRows : kChunk};
         const uint32_t gateSlot = static_cast<uint32_t>(chunk % 3);
         if (window.rows < kChunk) {
             Duplicate(ubG_[gateSlot], 0.0f, kChunk);
@@ -685,10 +667,9 @@ private:
         }
         SetFlag<HardEvent::V_MTE2>(0);
         WaitFlag<HardEvent::V_MTE2>(0);
-        CopyGmToUb(ubG_[gateSlot], gmG_, (((loc_.batch) * (td_.valueHeads) + (loc_.hv)) * (td_.tokens) + (window.tokenStart)),
-                   static_cast<uint32_t>(window.rows));
-        CopyGmToUb(ubBeta_[gateSlot], gmBeta_, (((loc_.batch) * (td_.valueHeads) + (loc_.hv)) * (td_.tokens) + (window.tokenStart)),
-                   static_cast<uint32_t>(window.rows));
+        const int64_t offset = (loc_.batch * td_.valueHeads + loc_.hv) * td_.tokens + window.tokenStart;
+        CopyGmToUb(ubG_[gateSlot], gmG_, offset, static_cast<uint32_t>(window.rows));
+        CopyGmToUb(ubBeta_[gateSlot], gmBeta_, offset, static_cast<uint32_t>(window.rows));
         // Publish exactly this chunk's gate/beta loads, nothing newer.
         SetFlag<HardEvent::MTE2_V>(kConsGateEvent);
     }
@@ -696,7 +677,7 @@ private:
     // V loads run one iteration ahead of their ComputeNextVb consumption: iteration i issues chunk i+2 into the parity slot that chunk i's Vb computation has just released.
     __aicore__ inline void IssueV(int64_t chunk)
     {
-        const ChunkWindow window = ChunkWindow{loc_.tokenBegin + chunk * kChunk, loc_.chunks == 0 ? 0 : (chunk == loc_.chunks - 1 ? loc_.tailRows : kChunk)};
+        const ChunkWindow window{loc_.tokenBegin + chunk * kChunk, chunk + 1 == loc_.chunks ? loc_.tailRows : kChunk};
         const uint32_t slot = static_cast<uint32_t>(chunk & 1);
         const uint32_t firstRow = sub_ * kHalfRows;
         const int64_t remaining = window.rows - static_cast<int64_t>(firstRow);
@@ -713,7 +694,7 @@ private:
         }
         const int64_t token = window.tokenStart + firstRow;
         CopyGmToUb(ubV_[slot], gmV_,
-                   (((loc_.batch) * (td_.valueHeads) + (loc_.hv)) * (td_.tokens) + (token)) * (kDim),
+                   ((loc_.batch * td_.valueHeads + loc_.hv) * td_.tokens + token) * kDim,
                    rows * static_cast<uint32_t>(kDim));
         SetFlag<HardEvent::MTE2_V>(kConsVEventIds[slot]);
     }
@@ -743,16 +724,16 @@ private:
 
     __aicore__ inline void PrepareRightDecay(int64_t chunk)
     {
-        const ChunkWindow window = ChunkWindow{loc_.tokenBegin + chunk * kChunk, loc_.chunks == 0 ? 0 : (chunk == loc_.chunks - 1 ? loc_.tailRows : kChunk)};
+        const ChunkWindow window{loc_.tokenBegin + chunk * kChunk, chunk + 1 == loc_.chunks ? loc_.tailRows : kChunk};
         const uint32_t slot = static_cast<uint32_t>(chunk & 1);
         const uint32_t gateSlot = static_cast<uint32_t>(chunk % 3);
         const uint32_t firstRow = sub_ * kHalfRows;
         // Gate/energy V_S event 1 was consumed by PrepareCurrentStateHalf.
-        gateRatioSafe_ = GateRatioSafe(ubG_[gateSlot], ubScratch_, static_cast<uint32_t>(window.rows));
+        const bool gateRatioSafe = GateRatioSafe(ubG_[gateSlot], ubScratch_, static_cast<uint32_t>(window.rows));
         const float gLast = ubG_[gateSlot].GetValue(window.rows - 1);
         const float lastEnergy = chunkDecay_[slot];
         DecayVF(ubDecay_[slot], ubG_[gateSlot], ubEnergyRecip_[gateSlot], gLast, lastEnergy,
-                gateRatioSafe_, firstRow);
+                gateRatioSafe, firstRow);
         // Publish decay now rather than draining all Vector work at its use.
         SetFlag<HardEvent::V_S>(2);
     }
@@ -786,7 +767,7 @@ private:
 
     __aicore__ inline void LoadT(int64_t chunk)
     {
-        const ChunkWindow window = ChunkWindow{loc_.tokenBegin + chunk * kChunk, loc_.chunks == 0 ? 0 : (chunk == loc_.chunks - 1 ? loc_.tailRows : kChunk)};
+        const ChunkWindow window{loc_.tokenBegin + chunk * kChunk, chunk + 1 == loc_.chunks ? loc_.tailRows : kChunk};
         Nd2NzParams params{};
         params.ndNum = 1;
         params.nValue = static_cast<uint32_t>(window.rows);
@@ -796,7 +777,7 @@ private:
         params.dstNzC0Stride = 64;
         params.dstNzNStride = 1;
         params.dstNzMatrixStride = 0;
-        const int64_t offset = (((loc_.batch) * (td_.valueHeads) + (loc_.hv)) * (td_.tokens) + (window.tokenStart)) * (kChunk);
+        const int64_t offset = ((loc_.batch * td_.valueHeads + loc_.hv) * td_.tokens + window.tokenStart) * kChunk;
         DataCopy(l1T_[chunk & 1], gmT_[offset], params);
     }
 
@@ -852,17 +833,17 @@ private:
                 WaitFlag<HardEvent::MTE1_MTE2>(0);
                 WaitFlag<HardEvent::MTE1_MTE2>(1);
             }
-            if (ChunkWindow{loc_.tokenBegin + chunk * kChunk, loc_.chunks == 0 ? 0 : (chunk == loc_.chunks - 1 ? loc_.tailRows : kChunk)}.rows < kChunk) {
+            if (chunk + 1 == loc_.chunks && loc_.tailRows < kChunk) {
                 // The AIVs' zero fill must retire before this MTE2 load.
                 CrossCoreWaitFlag<0x4, PIPE_MTE2>(kConsTailT);
-        CrossCoreWaitFlag<0x4, PIPE_MTE2>(static_cast<uint16_t>(kConsTailT + kAiv1FlagOffset));
+                CrossCoreWaitFlag<0x4, PIPE_MTE2>(static_cast<uint16_t>(kConsTailT + kAiv1FlagOffset));
             }
             LoadT(chunk);
             SetFlag<HardEvent::MTE2_MTE1>(0);
             if (chunk + 1 < loc_.chunks) {
-                if (ChunkWindow{loc_.tokenBegin + chunk + 1 * kChunk, loc_.chunks == 0 ? 0 : (chunk + 1 == loc_.chunks - 1 ? loc_.tailRows : kChunk)}.rows < kChunk) {
+                if (chunk + 2 == loc_.chunks && loc_.tailRows < kChunk) {
                     CrossCoreWaitFlag<0x4, PIPE_MTE2>(kConsTailT);
-        CrossCoreWaitFlag<0x4, PIPE_MTE2>(static_cast<uint16_t>(kConsTailT + kAiv1FlagOffset));
+                    CrossCoreWaitFlag<0x4, PIPE_MTE2>(static_cast<uint16_t>(kConsTailT + kAiv1FlagOffset));
                 }
                 LoadT(chunk + 1);
                 SetFlag<HardEvent::MTE2_MTE1>(1);
@@ -871,28 +852,20 @@ private:
             const int64_t pair = chunk >> 1;
             CrossCoreWaitFlag<0x0, PIPE_MTE2>(kChunk64APrimeBarrierFlagIds[pair & 1]);
             if (pair + 2 < (td_.maxChunks + 1) / 2) {
-                CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64APrimeBarrierFlagIds[(pair + 2) & 1]);
+                CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64APrimeBarrierFlagIds[pair & 1]);
             }
             if (chunk >= 2) {
                 WaitFlag<HardEvent::MTE1_MTE2>(kConsAPrimeReleaseEventIds[chunk & 1]);
             }
-            {
-            const uint32_t slot = static_cast<uint32_t>((chunk) & 1);
-            const int64_t tile = (td_.varlen != 0) ? loc_.chunkBase + (chunk) : loc_.batch * td_.chunksPerBatch + (chunk);
-            const int64_t offset = (tile * td_.valueHeads + loc_.hv) * kMatrixElems;
-            DataCopy(l1APrime_[slot], gmAPrime_[offset], kMatrixElems);
-        }
+            // Even chunks load both APrime lanes. Consecutive chunks are Hv tiles apart.
+            const int64_t offset = ((loc_.chunkBase + chunk) * td_.valueHeads + loc_.hv) * kMatrixElems;
+            DataCopy(l1APrime_[0], gmAPrime_[offset], kMatrixElems);
             SetFlag<HardEvent::MTE2_MTE1>(2);
             if (chunk + 1 < loc_.chunks) {
                 if (chunk >= 2) {
-                    WaitFlag<HardEvent::MTE1_MTE2>(kConsAPrimeReleaseEventIds[(chunk + 1) & 1]);
+                    WaitFlag<HardEvent::MTE1_MTE2>(kConsAPrimeReleaseEventIds[1]);
                 }
-                {
-            const uint32_t slot = static_cast<uint32_t>((chunk + 1) & 1);
-            const int64_t tile = (td_.varlen != 0) ? loc_.chunkBase + (chunk + 1) : loc_.batch * td_.chunksPerBatch + (chunk + 1);
-            const int64_t offset = (tile * td_.valueHeads + loc_.hv) * kMatrixElems;
-            DataCopy(l1APrime_[slot], gmAPrime_[offset], kMatrixElems);
-        }
+                DataCopy(l1APrime_[1], gmAPrime_[offset + td_.valueHeads * kMatrixElems], kMatrixElems);
                 SetFlag<HardEvent::MTE2_MTE1>(3);
             }
         }
@@ -1033,8 +1006,6 @@ private:
     ChainLoc loc_{};
     uint32_t sub_{0};
     bool hasInitial_{false};
-    bool idle_{false};
-    bool gateRatioSafe_{false};
     bool ubOSBArmed_{false};
     bool ubWArmed_{false};
     bool ubUArmed_{false};
@@ -1110,7 +1081,13 @@ public:
         InitBuffersCommon();
         InitBuffersAiv();
         GenerateScanIndices(ubShift_);
-        InitIdentity64();
+        // Build the unit diagonal after the vector clear completes.
+        Duplicate(ubEye_, 0.0f, kMatrixElems);
+        SetFlag<HardEvent::V_S>(0);
+        WaitFlag<HardEvent::V_S>(0);
+        for (uint32_t row = 0; row < kChunk; ++row) {
+            ubEye_.SetValue(row * (kChunk + 1), 1.0f);
+        }
 
         // A trailing pass can leave this pair without a chain.
         loc_ = idle ? ChainLoc{} : ResolveChain(td_, cuSeqlens, chain);
@@ -1132,8 +1109,41 @@ public:
                     LoadInputs(chunk + 4);
                 }
                 CrossCoreWaitFlag<0x4, PIPE_V>(kProdKkt);
-                BuildInverse(chunk);
-                BuildAPrime(chunk);
+                const ChunkWindow window{loc_.tokenBegin + chunk * kChunk, chunk + 1 == loc_.chunks ? loc_.tailRows : kChunk};
+                const int64_t pair = chunk >> 1;
+                const uint32_t slot = static_cast<uint32_t>(pair & 1);
+                const uint32_t gateSlot = static_cast<uint32_t>(pair % 3);
+                // Wait only for this chunk's preprocess L1 uploads before reusing its normalized K/Q UB as L/X.
+                WaitFlag<HardEvent::MTE3_V>(kProdInputMte3EventBase + slot);
+                Inverse64VF(ubKkt_, ubL_[slot], ubX_[slot], ubRatio_[slot], ubBeta_[gateSlot], ubEye_);
+                if (pair >= 2) {
+                    // T/APrime have owned this slot since pair-2, whose stores were issued a full round pair ago.
+                    WaitFlag<HardEvent::MTE3_V>(kProdOutputMte3EventBase + slot);
+                }
+                Cast(ubABf_[slot], ubX_[slot], RoundMode::CAST_RINT, kMatrixElems);
+                SetFlag<HardEvent::V_MTE3>(0);
+                WaitFlag<HardEvent::V_MTE3>(0);
+
+                // Publish only valid T rows on a partial chunk.
+                DataCopyExtParams params{};
+                params.blockCount = static_cast<uint16_t>(window.rows);
+                params.blockLen = kChunk * sizeof(bfloat16_t);
+                const int64_t token = (loc_.batch * td_.valueHeads + loc_.hv) * td_.tokens + window.tokenStart;
+                DataCopyPad(gmT_[token * kChunk], ubABf_[slot], params);
+                // Mode-2 pairs both lanes' T stores into one flag for the AIC.
+                CrossCoreSetFlag<0x2, PIPE_MTE3>(kProdTPairDoneFlag);
+
+                // APrime can reuse the output slot once both stores from pair-2 retire.
+                CrossCoreWaitFlag<0x4, PIPE_V>(kProdQK);
+                APrimeNzVF(ubQk_, ubAPrime_[slot], ubRatio_[slot]);
+                SetFlag<HardEvent::V_MTE3>(0);
+                WaitFlag<HardEvent::V_MTE3>(0);
+                const int64_t tile = loc_.chunkBase + chunk;
+                const int64_t offset = (tile * td_.valueHeads + loc_.hv) * kMatrixElems;
+                DataCopy(gmAPrime_[offset], ubAPrime_[slot], kMatrixElems);
+                // This MTE3 event covers both T and APrime in the slot.
+                SetFlag<HardEvent::MTE3_V>(kProdOutputMte3EventBase + slot);
+                CrossCoreSetFlag<0x2, PIPE_MTE3>(kProdAPairDoneFlag);
             }
             const int64_t last = first + ((loc_.chunks - 1 - first) >> 1) * 2;
             if (last - 2 >= first) {
@@ -1151,8 +1161,18 @@ public:
         }
         CompleteNormalizedQK(first);
         // Do not leak a pending public-export release into the next pass.
-        DrainExportReleases();
-
+        for (uint32_t slot = 0; slot < 2; ++slot) {
+            if (exportReleaseArmed_[slot]) {
+                WaitFlag<HardEvent::MTE3_MTE2>(kProdExportReleaseEventIds[slot]);
+                exportReleaseArmed_[slot] = false;
+            }
+        }
+        for (uint32_t slot = 0; slot < 3; ++slot) {
+            if (gateExportReleaseArmed_[slot]) {
+                WaitFlag<HardEvent::MTE3_MTE2>(kProdGateExportReleaseEventIds[slot]);
+                gateExportReleaseArmed_[slot] = false;
+            }
+        }
     }
 
     __aicore__ inline void RunAic(GM_ADDR cuSeqlens, uint32_t chain, bool idle)
@@ -1212,7 +1232,6 @@ public:
             CrossCoreWaitFlag<0x0, PIPE_MTE2>(kChunk64BarrierFlagIds[(pairs - 1) & 1]);
             CrossCoreWaitFlag<0x0, PIPE_FIX>(kChunk64APrimeBarrierFlagIds[(pairs - 1) & 1]);
         }
-
     }
 
 private:
@@ -1251,7 +1270,7 @@ private:
                 kPUbKHat + inputOffset);
             ubX_[slot] = buf.GetBuffer<BufferType::ASCEND_UB, float>(
                 kPUbQHat + inputOffset);
-            // T and APrime have a private pair-parity region; its out-generation drain is waited in BuildInverse.
+            // T and APrime have a private pair-parity region; both stores retire before the slot is reused.
             ubABf_[slot] = buf.GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(
                 kPUbOut + slot * kPUbOutSlotBytes);
             ubAPrime_[slot] = buf.GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(
@@ -1268,7 +1287,6 @@ private:
         ubShift_ = buf.GetBuffer<BufferType::ASCEND_UB, uint32_t>(kPUbShift);
         ubScratch_ = buf.GetBuffer<BufferType::ASCEND_UB, float>(kPUbScratch);
         ubEye_ = buf.GetBuffer<BufferType::ASCEND_UB, float>(kPUbEye);
-
     }
 
     __aicore__ inline void InitBuffersAic()
@@ -1280,17 +1298,6 @@ private:
         l0B1_ = buf.GetBuffer<BufferType::ASCEND_L0B, bfloat16_t>(kL0Bank1);
         l0C0_ = buf.GetBuffer<BufferType::ASCEND_L0C, float>(kL0C0);
         l0C1_ = buf.GetBuffer<BufferType::ASCEND_L0C, float>(kL0C1);
-
-    }
-
-    __aicore__ inline void InitIdentity64()
-    {
-        Duplicate(ubEye_, 0.0f, kMatrixElems);
-        SetFlag<HardEvent::V_S>(0);
-        WaitFlag<HardEvent::V_S>(0);
-        for (uint32_t row = 0; row < kChunk; ++row) {
-            ubEye_.SetValue(row * (kChunk + 1), 1.0f);
-        }
     }
 
     __aicore__ inline void CompleteNormalizedQK(int64_t first)
@@ -1303,13 +1310,13 @@ private:
         }
         for (int64_t pair = nextPair; pair < globalPairs; ++pair) {
             if (pair >= 2) {
-            CrossCoreWaitFlag<0x0, PIPE_MTE3>(kChunk64NormalizedKFlagIds[(pair - 2) & 1]);
-        }
-        CrossCoreSetFlag<0x0, PIPE_MTE3>(kChunk64NormalizedKFlagIds[(pair) & 1]);
+                CrossCoreWaitFlag<0x0, PIPE_MTE3>(kChunk64NormalizedKFlagIds[pair & 1]);
+            }
+            CrossCoreSetFlag<0x0, PIPE_MTE3>(kChunk64NormalizedKFlagIds[pair & 1]);
             if (pair >= 2) {
-            CrossCoreWaitFlag<0x0, PIPE_MTE3>(kChunk64NormalizedQFlagIds[(pair - 2) & 1]);
-        }
-        CrossCoreSetFlag<0x0, PIPE_MTE3>(kChunk64NormalizedQFlagIds[(pair) & 1]);
+                CrossCoreWaitFlag<0x0, PIPE_MTE3>(kChunk64NormalizedQFlagIds[pair & 1]);
+            }
+            CrossCoreSetFlag<0x0, PIPE_MTE3>(kChunk64NormalizedQFlagIds[pair & 1]);
         }
         // Only the final two local K/Q generations can remain unconsumed here.
         if (globalPairs >= 2) {
@@ -1324,14 +1331,76 @@ private:
 
     __aicore__ inline void PrepareLoadedInputs(int64_t chunk)
     {
-        const uint32_t slot = static_cast<uint32_t>((chunk >> 1) & 1);
-        // T/APrime own a separate pair-parity region, so nothing here can collide with the previous generation's stores.
-        PrepareK(chunk);
-        PrepareGateBeta(chunk);
-        PrepareQInputs(chunk);
+        const int64_t pair = chunk >> 1;
+        const uint32_t slot = static_cast<uint32_t>(pair & 1);
+        const uint32_t gateSlot = static_cast<uint32_t>(pair % 3);
+        const uint32_t l1Slot = gateSlot * 2 + (chunk & 1);
+        const int32_t eventBase = static_cast<int32_t>(slot * 3);
+        const int64_t offset = ((loc_.chunkBase + chunk) * td_.keyHeads + loc_.kh) * kChunkElems;
+        // GVA shares one NZ record per key head. Only its first value head writes GM.
+        // Every producer still uploads its own L1 tiles and joins the global flags.
+        const bool writeNorm = loc_.hv == loc_.kh * (td_.valueHeads / td_.keyHeads);
+
+        // Publish K before computing the gate ratio so the AIC can start KKT.
+        WaitFlag<HardEvent::MTE2_V>(eventBase);
+        NormalizeRowsNzVF(ubK_[slot], ubKHat_[slot], ubKRstd_[gateSlot]);
+        SetFlag<HardEvent::V_MTE3>(0);
+        WaitFlag<HardEvent::V_MTE3>(0);
+        CopyNzToL1(l1K_[l1Slot], ubKHat_[slot], kChunk, kDim, kChunk, 0);
+        CrossCoreSetFlag<0x4, PIPE_MTE3>(kProdK);
+        if (writeNorm) {
+            DataCopy(gmNormK_[offset], ubKHat_[slot], kChunkElems);
+        }
+        if (pair >= 2) {
+            CrossCoreWaitFlag<0x0, PIPE_MTE3>(kChunk64NormalizedKFlagIds[pair & 1]);
+        }
+        CrossCoreSetFlag<0x0, PIPE_MTE3>(kChunk64NormalizedKFlagIds[pair & 1]);
+        if (td_.writeQHat != 0) {
+            ExportKHat(chunk, slot, gateSlot);
+        }
+
+        // Gate and beta use three slots, while the ratio follows pair parity.
+        const int64_t rows = chunk + 1 == loc_.chunks ? loc_.tailRows : kChunk;
+        WaitFlag<HardEvent::MTE2_V>(eventBase + 1);
+        float aLog = 0.0f;
+        float dtBias = 0.0f;
+        if (td_.hasALog != 0) {
+            aLog = gmALog_.GetValue(loc_.hv);
+        }
+        if (td_.hasDtBias != 0) {
+            dtBias = gmDtBias_.GetValue(loc_.hv);
+        }
+        PrepareGateBetaVF(ubG_[gateSlot], ubBeta_[gateSlot], aLog, dtBias,
+                          td_.gateSoftplus != 0,
+                          td_.allowNegEigval != 0 ? 2.0f : 1.0f);
+        CumsumEnergyVF(ubG_[gateSlot], ubEnergy_[gateSlot],
+                       ubEnergyRecip_[gateSlot], ubShift_);
+        const bool useEnergyRatio = GateRatioSafe(
+            ubG_[gateSlot], ubScratch_, static_cast<uint32_t>(rows));
+        GateRatioVF(ubRatio_[slot], ubG_[gateSlot], ubEnergy_[gateSlot],
+                    ubEnergyRecip_[gateSlot], useEnergyRatio);
+
+        // Publish Q after K's optional export releases the shared rstd scratch.
+        WaitFlag<HardEvent::MTE2_V>(eventBase + 2);
+        NormalizeRowsNzVF(ubQ_[slot], ubQHat_[slot], ubKRstd_[gateSlot]);
+        SetFlag<HardEvent::V_MTE3>(1);
+        WaitFlag<HardEvent::V_MTE3>(1);
+        CopyNzToL1(l1QHat_[l1Slot], ubQHat_[slot], kChunk, kDim, kChunk, 0);
+        CrossCoreSetFlag<0x4, PIPE_MTE3>(kProdQ);
+        if (writeNorm) {
+            DataCopy(gmNormQ_[offset], ubQHat_[slot], kChunkElems);
+        }
+        // Consumer readiness only depends on the internal NZ record; do not delay it behind the optional public ND export.
+        if (pair >= 2) {
+            CrossCoreWaitFlag<0x0, PIPE_MTE3>(kChunk64NormalizedQFlagIds[pair & 1]);
+        }
+        CrossCoreSetFlag<0x0, PIPE_MTE3>(kChunk64NormalizedQFlagIds[pair & 1]);
+        if (td_.writeQHat != 0) {
+            ExportQHat(chunk, slot, gateSlot);
+        }
         // Producer AIV0/AIV1 own different chunks, so each exports its own gate rows after the normalized-Q/K publication.
         if (td_.writeGCumsum != 0 || td_.writeBetaEff != 0) {
-            ExportGateOutputs(chunk, static_cast<uint32_t>((chunk >> 1) % 3));
+            ExportGateOutputs(chunk, gateSlot);
         }
         // Publish this slot's K/Q L1 reads without draining them here.
         SetFlag<HardEvent::MTE3_V>(kProdInputMte3EventBase + slot);
@@ -1339,9 +1408,9 @@ private:
 
     __attribute__((noinline)) __aicore__ void ExportGateOutputs(int64_t chunk, uint32_t gateSlot)
     {
-        const ChunkWindow window = ChunkWindow{loc_.tokenBegin + chunk * kChunk, loc_.chunks == 0 ? 0 : (chunk == loc_.chunks - 1 ? loc_.tailRows : kChunk)};
+        const ChunkWindow window{loc_.tokenBegin + chunk * kChunk, chunk + 1 == loc_.chunks ? loc_.tailRows : kChunk};
         const uint32_t rows = static_cast<uint32_t>(window.rows);
-        const int64_t offset = (((loc_.batch) * (td_.valueHeads) + (loc_.hv)) * (td_.tokens) + (window.tokenStart));
+        const int64_t offset = (loc_.batch * td_.valueHeads + loc_.hv) * td_.tokens + window.tokenStart;
         SetFlag<HardEvent::V_MTE3>(3);
         WaitFlag<HardEvent::V_MTE3>(3);
         if (td_.writeGCumsum != 0) {
@@ -1357,45 +1426,9 @@ private:
         gateExportReleaseArmed_[gateSlot] = true;
     }
 
-    __aicore__ inline void DrainExportReleases()
-    {
-        for (uint32_t slot = 0; slot < 2; ++slot) {
-            if (exportReleaseArmed_[slot]) {
-            WaitFlag<HardEvent::MTE3_MTE2>(kProdExportReleaseEventIds[slot]);
-            exportReleaseArmed_[slot] = false;
-        }
-        }
-        for (uint32_t gateSlot = 0; gateSlot < 3; ++gateSlot) {
-            if (gateExportReleaseArmed_[gateSlot]) {
-            WaitFlag<HardEvent::MTE3_MTE2>(kProdGateExportReleaseEventIds[gateSlot]);
-            gateExportReleaseArmed_[gateSlot] = false;
-        }
-        }
-    }
-
-    __aicore__ inline void IssueInputs(int64_t chunk, uint32_t rows)
-    {
-        const ChunkWindow window = ChunkWindow{loc_.tokenBegin + chunk * kChunk, loc_.chunks == 0 ? 0 : (chunk == loc_.chunks - 1 ? loc_.tailRows : kChunk)};
-        const int64_t pair = chunk >> 1;
-        const uint32_t slot = static_cast<uint32_t>(pair & 1);
-        const uint32_t gateSlot = static_cast<uint32_t>(pair % 3);
-        const int32_t eventBase = static_cast<int32_t>(slot * 3);
-        const uint32_t elems = rows * static_cast<uint32_t>(kDim);
-        const int64_t gateOffset = (((loc_.batch) * (td_.valueHeads) + (loc_.hv)) * (td_.tokens) + (window.tokenStart));
-        CopyGmToUb(ubK_[slot], gmK_,
-                   (((loc_.batch) * (td_.keyHeads) + (loc_.kh)) * (td_.tokens) + (window.tokenStart)) * (kDim), elems);
-        SetFlag<HardEvent::MTE2_V>(eventBase);
-        CopyGmToUb(ubG_[gateSlot], gmG_, gateOffset, rows);
-        CopyGmToUb(ubBeta_[gateSlot], gmBeta_, gateOffset, rows);
-        SetFlag<HardEvent::MTE2_V>(eventBase + 1);
-        CopyGmToUb(ubQ_[slot], gmQ_,
-                   (((loc_.batch) * (td_.keyHeads) + (loc_.kh)) * (td_.tokens) + (window.tokenStart)) * (kDim), elems);
-        SetFlag<HardEvent::MTE2_V>(eventBase + 2);
-    }
-
     __aicore__ inline void LoadInputs(int64_t chunk)
     {
-        const ChunkWindow window = ChunkWindow{loc_.tokenBegin + chunk * kChunk, loc_.chunks == 0 ? 0 : (chunk == loc_.chunks - 1 ? loc_.tailRows : kChunk)};
+        const ChunkWindow window{loc_.tokenBegin + chunk * kChunk, chunk + 1 == loc_.chunks ? loc_.tailRows : kChunk};
         const int64_t pair = chunk >> 1;
         const uint32_t slot = static_cast<uint32_t>(pair & 1);
         const uint32_t gateSlot = static_cast<uint32_t>(pair % 3);
@@ -1417,93 +1450,30 @@ private:
             SetFlag<HardEvent::V_MTE2>(0);
             WaitFlag<HardEvent::V_MTE2>(0);
         }
-        IssueInputs(chunk, rows);
-    }
 
-    __aicore__ inline void PrepareGateBeta(int64_t chunk)
-    {
-        const ChunkWindow window = ChunkWindow{loc_.tokenBegin + chunk * kChunk, loc_.chunks == 0 ? 0 : (chunk == loc_.chunks - 1 ? loc_.tailRows : kChunk)};
-        const int64_t pair = chunk >> 1;
-        const uint32_t gateSlot = static_cast<uint32_t>(pair % 3);
-        const uint32_t ratioSlot = static_cast<uint32_t>(pair & 1);
-        const int32_t eventBase = static_cast<int32_t>(ratioSlot * 3);
-        WaitFlag<HardEvent::MTE2_V>(eventBase + 1);
-        float aLog = 0.0f;
-        float dtBias = 0.0f;
-        if (td_.hasALog != 0) {
-            aLog = gmALog_.GetValue(loc_.hv);
-        }
-        if (td_.hasDtBias != 0) {
-            dtBias = gmDtBias_.GetValue(loc_.hv);
-        }
-        PrepareGateBetaVF(ubG_[gateSlot], ubBeta_[gateSlot], aLog, dtBias,
-                          td_.gateSoftplus != 0,
-                          td_.allowNegEigval != 0 ? 2.0f : 1.0f);
-        CumsumEnergyVF(ubG_[gateSlot], ubEnergy_[gateSlot],
-                       ubEnergyRecip_[gateSlot], ubShift_);
-        const bool useEnergyRatio = GateRatioSafe(
-            ubG_[gateSlot], ubScratch_, static_cast<uint32_t>(window.rows));
-        GateRatioVF(ubRatio_[ratioSlot], ubG_[gateSlot], ubEnergy_[gateSlot],
-                    ubEnergyRecip_[gateSlot], useEnergyRatio);
-    }
-
-    __aicore__ inline void PrepareQInputs(int64_t chunk)
-    {
-        const int64_t pair = chunk >> 1;
-        const uint32_t slot = static_cast<uint32_t>(pair & 1);
-        const uint32_t gateSlot = static_cast<uint32_t>(pair % 3);
-        const uint32_t l1Slot = (static_cast<uint32_t>(((chunk) >> 1) % 3) * 2 + static_cast<uint32_t>((chunk) & 1));
+        // Publish K, gate/beta and Q in the order consumed by PrepareLoadedInputs.
         const int32_t eventBase = static_cast<int32_t>(slot * 3);
-        WaitFlag<HardEvent::MTE2_V>(eventBase + 2);
-        NormalizeRowsNzVF(ubQ_[slot], ubQHat_[slot], ubKRstd_[gateSlot]);
-        SetFlag<HardEvent::V_MTE3>(1);
-        WaitFlag<HardEvent::V_MTE3>(1);
-        CopyNzToL1(l1QHat_[l1Slot], ubQHat_[slot], kChunk, kDim, kChunk, 0);
-        CrossCoreSetFlag<0x4, PIPE_MTE3>(kProdQ);
-        DataCopy(gmNormQ_[((((td_.varlen != 0) ? loc_.chunkBase + chunk : loc_.batch * td_.chunksPerBatch + chunk) * td_.keyHeads + loc_.kh) * kChunkElems)], ubQHat_[slot], kChunkElems);
-        // Consumer readiness only depends on the internal NZ record; do not delay it behind the optional public ND export.
-        if (pair >= 2) {
-            CrossCoreWaitFlag<0x0, PIPE_MTE3>(kChunk64NormalizedQFlagIds[(pair - 2) & 1]);
-        }
-        CrossCoreSetFlag<0x0, PIPE_MTE3>(kChunk64NormalizedQFlagIds[(pair) & 1]);
-        if (td_.writeQHat != 0) {
-            ExportQHat(chunk, slot, gateSlot);
-        }
-    }
-
-    __aicore__ inline void PrepareK(int64_t chunk)
-    {
-        const int64_t pair = chunk >> 1;
-        const uint32_t slot = static_cast<uint32_t>(pair & 1);
-        const uint32_t gateSlot = static_cast<uint32_t>(pair % 3);
-        const uint32_t l1Slot = (static_cast<uint32_t>(((chunk) >> 1) % 3) * 2 + static_cast<uint32_t>((chunk) & 1));
-        const int32_t eventBase = static_cast<int32_t>(slot * 3);
-        WaitFlag<HardEvent::MTE2_V>(eventBase);
-        NormalizeRowsNzVF(ubK_[slot], ubKHat_[slot], ubKRstd_[gateSlot]);
-        SetFlag<HardEvent::V_MTE3>(0);
-        WaitFlag<HardEvent::V_MTE3>(0);
-        CopyNzToL1(l1K_[l1Slot], ubKHat_[slot], kChunk, kDim, kChunk, 0);
-        CrossCoreSetFlag<0x4, PIPE_MTE3>(kProdK);
-        DataCopy(gmNormK_[((((td_.varlen != 0) ? loc_.chunkBase + chunk : loc_.batch * td_.chunksPerBatch + chunk) * td_.keyHeads + loc_.kh) * kChunkElems)], ubKHat_[slot], kChunkElems);
-        if (pair >= 2) {
-            CrossCoreWaitFlag<0x0, PIPE_MTE3>(kChunk64NormalizedKFlagIds[(pair - 2) & 1]);
-        }
-        CrossCoreSetFlag<0x0, PIPE_MTE3>(kChunk64NormalizedKFlagIds[(pair) & 1]);
-        if (td_.writeQHat != 0) {
-            ExportKHat(chunk, slot, gateSlot);
-        }
+        const uint32_t elems = rows * kDim;
+        const int64_t gateOffset = (loc_.batch * td_.valueHeads + loc_.hv) * td_.tokens + window.tokenStart;
+        const int64_t qkOffset = ((loc_.batch * td_.keyHeads + loc_.kh) * td_.tokens + window.tokenStart) * kDim;
+        CopyGmToUb(ubK_[slot], gmK_, qkOffset, elems);
+        SetFlag<HardEvent::MTE2_V>(eventBase);
+        CopyGmToUb(ubG_[gateSlot], gmG_, gateOffset, rows);
+        CopyGmToUb(ubBeta_[gateSlot], gmBeta_, gateOffset, rows);
+        SetFlag<HardEvent::MTE2_V>(eventBase + 1);
+        CopyGmToUb(ubQ_[slot], gmQ_, qkOffset, elems);
+        SetFlag<HardEvent::MTE2_V>(eventBase + 2);
     }
 
     __attribute__((noinline)) __aicore__ void ExportQHat(
         int64_t chunk, uint32_t slot, uint32_t gateSlot)
     {
-        const ChunkWindow window = ChunkWindow{loc_.tokenBegin + chunk * kChunk, loc_.chunks == 0 ? 0 : (chunk == loc_.chunks - 1 ? loc_.tailRows : kChunk)};
+        const ChunkWindow window{loc_.tokenBegin + chunk * kChunk, chunk + 1 == loc_.chunks ? loc_.tailRows : kChunk};
         const uint32_t rows = static_cast<uint32_t>(window.rows);
         Bf16PanelsToNd(ubQ_[slot], ubQHat_[slot]);
-        CopyUbToGm(gmQHat_, (((loc_.batch) * (td_.keyHeads) + (loc_.kh)) * (td_.tokens) + (window.tokenStart)) * (kDim),
-                   ubQ_[slot], rows * static_cast<uint32_t>(kDim));
-        CopyUbToGm(gmQRstd_, (((loc_.batch) * (td_.keyHeads) + (loc_.kh)) * (td_.tokens) + (window.tokenStart)),
-                   ubKRstd_[gateSlot], rows);
+        const int64_t offset = (loc_.batch * td_.keyHeads + loc_.kh) * td_.tokens + window.tokenStart;
+        CopyUbToGm(gmQHat_, offset * kDim, ubQ_[slot], rows * static_cast<uint32_t>(kDim));
+        CopyUbToGm(gmQRstd_, offset, ubKRstd_[gateSlot], rows);
         // Arm only; LoadInputs waits when it reuses this raw-Q parity slot.
         if (exportReleaseArmed_[slot]) {
             WaitFlag<HardEvent::MTE3_MTE2>(kProdExportReleaseEventIds[slot]);
@@ -1515,72 +1485,18 @@ private:
     __attribute__((noinline)) __aicore__ void ExportKHat(
         int64_t chunk, uint32_t slot, uint32_t gateSlot)
     {
-        const ChunkWindow window = ChunkWindow{loc_.tokenBegin + chunk * kChunk, loc_.chunks == 0 ? 0 : (chunk == loc_.chunks - 1 ? loc_.tailRows : kChunk)};
+        const ChunkWindow window{loc_.tokenBegin + chunk * kChunk, chunk + 1 == loc_.chunks ? loc_.tailRows : kChunk};
         const uint32_t rows = static_cast<uint32_t>(window.rows);
         Bf16PanelsToNd(ubK_[slot], ubKHat_[slot]);
         // The ND conversion reuses the raw-K UB; MTE3 must not read it early.
         SetFlag<HardEvent::V_MTE3>(0);
         WaitFlag<HardEvent::V_MTE3>(0);
-        CopyUbToGm(gmKHat_, (((loc_.batch) * (td_.keyHeads) + (loc_.kh)) * (td_.tokens) + (window.tokenStart)) * (kDim),
-                   ubK_[slot], rows * static_cast<uint32_t>(kDim));
-        CopyUbToGm(gmKRstd_, (((loc_.batch) * (td_.keyHeads) + (loc_.kh)) * (td_.tokens) + (window.tokenStart)),
-                   ubKRstd_[gateSlot], rows);
+        const int64_t offset = (loc_.batch * td_.keyHeads + loc_.kh) * td_.tokens + window.tokenStart;
+        CopyUbToGm(gmKHat_, offset * kDim, ubK_[slot], rows * static_cast<uint32_t>(kDim));
+        CopyUbToGm(gmKRstd_, offset, ubKRstd_[gateSlot], rows);
         // Q must not overwrite the rstd scratch before K's MTE3 read retires.
         SetFlag<HardEvent::MTE3_V>(6);
         WaitFlag<HardEvent::MTE3_V>(6);
-    }
-
-    __aicore__ inline void WriteT(int64_t chunk, uint32_t rows, LocalTensor<bfloat16_t> src)
-    {
-        if (rows == 0) {
-            return;
-        }
-        const ChunkWindow window = ChunkWindow{loc_.tokenBegin + chunk * kChunk, loc_.chunks == 0 ? 0 : (chunk == loc_.chunks - 1 ? loc_.tailRows : kChunk)};
-        DataCopyExtParams params{};
-        params.blockCount = static_cast<uint16_t>(rows);
-        params.blockLen = kChunk * sizeof(bfloat16_t);
-        params.srcStride = 0;
-        params.dstStride = 0;
-        params.rsv = 0;
-        const int64_t offset = (((loc_.batch) * (td_.valueHeads) + (loc_.hv)) * (td_.tokens) + (window.tokenStart)) * (kChunk);
-        DataCopyPad(gmT_[offset], src, params);
-    }
-
-    __aicore__ inline void BuildInverse(int64_t chunk)
-    {
-        const ChunkWindow window = ChunkWindow{loc_.tokenBegin + chunk * kChunk, loc_.chunks == 0 ? 0 : (chunk == loc_.chunks - 1 ? loc_.tailRows : kChunk)};
-        const int64_t pair = chunk >> 1;
-        const uint32_t slot = static_cast<uint32_t>(pair & 1);
-        const uint32_t gateSlot = static_cast<uint32_t>(pair % 3);
-        // Wait only for this chunk's preprocess L1 uploads before reusing its normalized K/Q UB as L/X.
-        WaitFlag<HardEvent::MTE3_V>(kProdInputMte3EventBase + slot);
-        Inverse64VF(ubKkt_, ubL_[slot], ubX_[slot], ubRatio_[slot], ubBeta_[gateSlot], ubEye_);
-        if (pair >= 2) {
-            // T/APrime have owned this slot since pair-2, whose stores were issued a full round pair ago.
-            WaitFlag<HardEvent::MTE3_V>(kProdOutputMte3EventBase + slot);
-        }
-        Cast(ubABf_[slot], ubX_[slot], RoundMode::CAST_RINT, kMatrixElems);
-        SetFlag<HardEvent::V_MTE3>(0);
-        WaitFlag<HardEvent::V_MTE3>(0);
-        WriteT(chunk, static_cast<uint32_t>(window.rows), ubABf_[slot]);
-        // Mode-2 pairs both lanes' T stores into one flag for the AIC.
-        CrossCoreSetFlag<0x2, PIPE_MTE3>(kProdTPairDoneFlag);
-    }
-
-    __aicore__ inline void BuildAPrime(int64_t chunk)
-    {
-        const int64_t pair = chunk >> 1;
-        const uint32_t slot = static_cast<uint32_t>(pair & 1);
-        CrossCoreWaitFlag<0x4, PIPE_V>(kProdQK);
-        APrimeNzVF(ubQk_, ubAPrime_[slot], ubRatio_[slot]);
-        SetFlag<HardEvent::V_MTE3>(0);
-        WaitFlag<HardEvent::V_MTE3>(0);
-        const int64_t tile = ((td_.varlen != 0) ? loc_.chunkBase + chunk : loc_.batch * td_.chunksPerBatch + chunk);
-        const int64_t offset = (((tile) * (td_.valueHeads) + (loc_.hv)) * kMatrixElems);
-        DataCopy(gmAPrime_[offset], ubAPrime_[slot], kMatrixElems);
-        // This MTE3 event covers both T and APrime in the slot.
-        SetFlag<HardEvent::MTE3_V>(kProdOutputMte3EventBase + slot);
-        CrossCoreSetFlag<0x2, PIPE_MTE3>(kProdAPairDoneFlag);
     }
 
     __aicore__ inline void RunProduct(int64_t chunk,

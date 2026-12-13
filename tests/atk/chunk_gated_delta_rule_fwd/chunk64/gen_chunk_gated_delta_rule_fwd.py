@@ -3,12 +3,13 @@
 全部用例固定 L2Norm=true、use_exp2=false、beta sigmoid=true 并输出 beta_eff；
 只变化 shape、layout、状态、GVA 和可选输出，不覆盖 prepare/H/O 回退路径。
 与 `chunk_kda_fwd` 一样直接写真实算子张量与属性，不使用 marker tensor 或
-序列化的 case_spec。两个产物：
+序列化的 case_spec。四个产物：
 
-- `atk_chunk_gated_delta_rule_fwd.json`：255 条精度用例（全部 bf16、
+- `atk_chunk_gated_delta_rule_fwd.json`：259 条精度用例（全部 bf16、
   chunk64/V128），覆盖 layout × scenario × 定长/变长 × 状态开关 × 头组合
   × 链长（T=1..131072，最长 2048 chunk）。三个组共用同一骨架，但
-  core/state/heads 的长度集合按组轮换，组间差异是结构性的，不只是换种子。
+  core/state/heads 的长度集合按组轮换，组间差异是结构性的，不只是换种子。末尾追加 4 条长序列。
+- `atk_chunk_gated_delta_rule_fwd_dc.json`：50 条确定性用例，覆盖 T=1..8192。
 - `atk_chunk_gated_delta_rule_fwd_mss.json`：每个 (chunk, V) 一条，带初态与
   终态，用于确定性/内存检测。
 - `atk_chunk_gated_delta_rule_fwd_perf.json`：20 条模型级代表用例（含对齐
@@ -533,6 +534,32 @@ def _build_heads(dtype: str, group: int = 0) -> list[dict]:
     return profiles
 
 
+def _long_sequence_profiles(start: int) -> list[dict]:
+    """补充 64K 和 128K 的双 V 头长链与变长尾块。"""
+    profiles = []
+    for tokens, layout, packed in (
+        (65536, "BNSD", False),
+        (65536, "TND", True),
+        (131072, "BSND", False),
+        (131072, "NTD", True),
+    ):
+        ordinal = start + len(profiles)
+        # Include a single token, a partial chunk and a long trailing chain.
+        cu = [0, 1, tokens // 4 + 2, tokens] if packed else None
+        label = f"len_{tokens}_{layout.lower()}_{'packed' if packed else 'gva'}"
+        spec = _base_spec(
+            "bf16", label, layout=layout,
+            scenario="varlen" if packed else "state_initial_final",
+            B=1, HK=1, HV=1 if packed else 2, T=tokens, V=128,
+            chunk_size=64, is_varlen=packed, cu=cu,
+            seed=SEED_BASE + 800 + len(profiles), ordinal=ordinal,
+        )
+        spec["case_key"] = f"bf16_{label}"
+        _validate_spec(spec)
+        profiles.append(spec)
+    return profiles
+
+
 def _build_profiles() -> list[dict]:
     profiles = []
     for dtype in DTYPES:
@@ -551,7 +578,7 @@ def _build_profiles() -> list[dict]:
                 _validate_spec(profile)
                 profile["case_key"] = f"{dtype}_{profile['label']}"
             profiles.extend(group_profiles)
-    assert len(profiles) == 255
+    profiles.extend(_long_sequence_profiles(len(profiles)))
     keys = [profile["case_key"] for profile in profiles]
     assert len(set(keys)) == len(keys), "case keys must be unique"
     _validate_coverage(profiles)
@@ -559,8 +586,8 @@ def _build_profiles() -> list[dict]:
 
 
 def _validate_coverage(profiles: list[dict]) -> None:
-    if len(profiles) != 255:
-        raise AssertionError(f"expected 255 profiles, got {len(profiles)}")
+    if len(profiles) != 259:
+        raise AssertionError(f"expected 259 profiles, got {len(profiles)}")
     if {profile["dtype"] for profile in profiles} != {"bf16"}:
         raise AssertionError("only bf16 is supported by the chunk64 kernel")
     for key, expected in (
@@ -586,6 +613,36 @@ def _validate_coverage(profiles: list[dict]) -> None:
         raise AssertionError("head coverage is incomplete")
     if not any(profile["is_varlen"] and profile["T"] <= 4 for profile in profiles):
         raise AssertionError("missing the one-token varlen case")
+
+
+def _build_dc(accuracy: list[dict]) -> list[dict]:
+    """从冻结矩阵选取边界、状态和 512 至 4096 的用例，再补足四种布局的 8K。"""
+    indices = (
+        *range(20, 40), 2, 4, 9, 13,
+        85, 89, 93, 97, 101,
+        3, 7, 11, 15, 19, 60,
+        61, 88, 92, 96, 100, 104,
+        173, 177, 181, 185, 189,
+    )
+    profiles = [accuracy[i] for i in indices]
+    for layout, cu in (
+        ("BNSD", None), ("BSND", None),
+        ("NTD", [0, 65, 8192]), ("TND", [0, 1, 4096, 8192]),
+    ):
+        label = f"dc_8192_{layout.lower()}"
+        spec = _base_spec(
+            "bf16", label, layout=layout,
+            scenario="varlen" if cu else "state_initial_final",
+            B=1, HK=1, HV=2, T=8192, V=128, chunk_size=64,
+            is_varlen=cu is not None, cu=cu,
+            seed=SEED_BASE + 900 + len(profiles), ordinal=len(profiles),
+        )
+        spec["case_key"] = f"bf16_{label}"
+        _validate_spec(spec)
+        profiles.append(spec)
+    assert len({p["case_key"] for p in profiles}) == 50
+    assert max(p["T"] for p in profiles) == 8192
+    return profiles
 
 
 def _build_mss() -> list[dict]:
@@ -939,6 +996,7 @@ def main() -> None:
         default=None,
         help="可选：把精度套写到该路径；不传则只供 ATK 注册使用",
     )
+    parser.add_argument("--dc", type=Path, help="生成 50 条确定性检测用例")
     parser.add_argument(
         "--mss",
         type=Path,
@@ -973,6 +1031,11 @@ def main() -> None:
             out_path=args.output,
             extended=extended,
             api_type=f"executor_{OP_NAME}",
+        )
+    if args.dc is not None:
+        _emit(
+            _build_dc(accuracy), standard=MSS_STANDARD, out_path=args.dc,
+            extended=extended, api_type=f"executor_{OP_NAME}",
         )
     if args.mss is not None:
         n_mss = _emit(

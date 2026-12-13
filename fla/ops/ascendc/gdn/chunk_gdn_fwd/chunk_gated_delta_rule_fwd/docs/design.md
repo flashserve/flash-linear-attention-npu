@@ -60,6 +60,9 @@ tiling 选择 TilingKey 64，`blockDim = launchGroups`，`SetScheduleMode(1)`。
 `td.workspaceBytes = aPrimeBytes + 2*normQBytes`；总 workspace 再加平台保留大小。
 三个区域都是 8 KiB 对齐的整数倍，因此不需要额外 padding。APrime 和 normalized Q/K 的每个
 record 都按 global chunk 唯一，Producer 覆盖本地 UB/L1 slot 前不等待 Consumer ack。
+GVA 下同一 K 头对应多个连续的 V 头。每组首个 V 头负责将 normalized Q/K 写入共享 GM，
+其余 V 头仍执行本地 L1 上传和全局 K/Q 同步。链按 V 头递增分配，首个写入者与读取者处于
+同一轮或更早一轮，后续轮次复用已发布的记录。
 
 ### Stage 1：Producer AIV，preprocess、inverse 与 QKMask
 
@@ -94,8 +97,8 @@ Buffer 生命周期：
   消费 `i&1`；normalized K slot 同时作为 FP32 `L`，normalized Q slot 作为 FP32 `X`，两者在
   L1/GM copy 发出后死亡。
 - T/APrime 使用私有 `kPUbOut` 双 slot（每 slot 16 KiB：T 前 8 KiB、APrime 后 8 KiB），不再借用
-  normalized K 的死区。其 MTE3→Vector drain 在 `BuildInverse` 中等待 pair-2 的 store，而不是
-  放在下一轮 preprocess 头部。
+  normalized K 的死区。其 MTE3→Vector drain 在 Producer AIV 主循环的求逆之后、
+  BF16 转换之前等待 pair-2 的 store。
 - K/Q L1 各六个 16 KiB slot，slot 由 `ProducerL1Slot(chunk)=((chunk>>1)%3)*2+(chunk&1)` 选择；
   同一 slot 三 pair 后复用，复用前已被该 generation 的 `AivWait(kProdKkt/kProdQK)` 保护。
 - Producer UB 合计 248 KiB/AIV（含 16 KiB identity）；L1 合计 192 KiB（6 K + 6 Q）。
@@ -220,7 +223,7 @@ shape 导出；默认只写 `o`/`final_state`。
   tail 的有效行。
 - tail T padding：两个 Consumer AIV 各自清零 parity 选择的 L1 T slot 的一半并发布
   `kConsTailT`；even-lane AIC 在 `PIPE_MTE2` 等待两个发布后加载该 tail。chunk 0 在 prologue
-  清零；之后的 tail 在前一 chunk 的 `RunAivPrepare` 开始时清零，位于 `AfterWu` 等待 current
+  清零；之后的 tail 在前一 chunk 的 Consumer AIV 预取开始时清零，位于 `RunAivAfterWu` 等待 current
   P/D/O 之前，不引入循环等待。
 - teardown：Producer drain 最后的一到两个 output MTE3 事件；Consumer drain 最后的 T/APrime
   MTE1_MTE2 release；mode-0 credit 在最后一个 global generation 停止；L0C FIX_M、MTE1_M、

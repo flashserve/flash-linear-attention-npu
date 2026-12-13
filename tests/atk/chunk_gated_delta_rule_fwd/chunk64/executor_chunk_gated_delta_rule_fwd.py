@@ -110,6 +110,8 @@ def build_inputs(values: dict[str, Any]):
             _text(values["cu_seqlens_spec"]), q.shape[2], is_varlen
         ),
         allow_neg_eigval=_bool(values.get("allow_neg_eigval", False)),
+        layout=_text(values.get("layout", "BNSD")).upper(),
+        state_v_first=_bool(values.get("state_v_first", False)),
     )
     case.validate()
     if scenario == "dense" and is_varlen:
@@ -168,6 +170,8 @@ def run_npu(role: str, inputs, case: GdnCase):
     q, k, v, g, beta = inputs
     initial_state = deterministic_initial_state(case)
     if initial_state is not None:
+        if case.state_v_first:
+            initial_state = initial_state.transpose(-1, -2)
         initial_state = initial_state.to(q.device).contiguous()
 
     if role != "dut":
@@ -195,6 +199,8 @@ def run_npu(role: str, inputs, case: GdnCase):
         # This suite compares g_cumsum and A; beta_eff must also be present to
         # guarantee that the fixed key64 fused route is selected.
         disable_recompute=True,
+        layout=case.layout,
+        state_v_first=case.state_v_first,
     )
     if beta_eff is None:
         raise RuntimeError("固定 chunk64 融合路径必须返回 beta_eff")
@@ -254,11 +260,13 @@ class FunctionApi(BaseApi):
         device_id = int(self.device_id)
         self._execution_device_id = device_id
         device = _npu_device(device_id)
-        self._npu_inputs = tuple(tensor.to(device).contiguous() for tensor in inputs)
+        if case.layout in {"BSND", "TND"}:
+            inputs = (q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), g, beta)
+        self._npu_inputs = tuple(tensor.contiguous().to(device) for tensor in inputs)
         print(
             f"[gdn-double-atk] case={self._case_id} "
             "role=dut target=chunk_gated_delta_rule_fwd "
-            f"node={self._task_name} device={device_id}",
+            f"node={self._task_name} device={device_id} layout={case.layout} state_v_first={case.state_v_first}",
             flush=True,
         )
 
@@ -289,6 +297,8 @@ class FunctionApi(BaseApi):
             output = output.detach().cpu().contiguous()
             if self._output_names[index] == "o":
                 output = _normalize_o_for_comparison(output, self._case, self._role)
+            if self._output_names[index] == "final_state" and self._role == "dut" and self._case.state_v_first:
+                output = output.transpose(-1, -2).contiguous()
             if self._output_names[index] == "A":
                 # 在同步和回传后做 CPU 侧契约掩码，避免额外 NPU 算子污染 profile。
                 output = mask_a_contract(output, self._case)
