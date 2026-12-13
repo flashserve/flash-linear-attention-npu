@@ -49,8 +49,9 @@ bash tests/atk/run_test_cpu.sh -op=chunk_kda_fwd -npu_device_id=0 -scope=accurac
 ```
 
 性能用例包含同 shape 的 chunk64 ID 250 和 chunk32 ID 508。确定性回归会重复运行 MSS 用例并逐位比较全部可见输出。MSS 包含 chunk64 ID 250/298 及对应 chunk32 ID 508/509；其中 ID 298/509 覆盖 #440 的 63-token 单序列
-尾块场景，通过 96 个 value heads 放大并行调度覆盖。chunk32 不导出 recompute 中间量，其余
-shape、varlen、dtype 和 final state 配置与来源用例一致：
+尾块场景，通过 96 个 value heads 放大并行调度覆盖。chunk32 在 `disable_recompute=False` 时导出
+BF16 `Aqk/Akk`，dense 布局为 `[B,HV,T,32]`，packed varlen 为 `[HV,T_total,32]`；其它
+recompute 中间量不导出，shape、varlen、dtype 和 final state 配置与来源用例一致：
 
 ```bash
 DC_LOOP_NUMS=100 \

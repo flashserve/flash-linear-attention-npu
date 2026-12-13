@@ -242,7 +242,56 @@ template <typename T, bool IsVarlen, bool HasTail>
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
-template <uint64_t m, uint64_t n, uint64_t element_size>
+	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::BindScoreOutputs(GM_ADDR aqk, GM_ADDR akk)
+	{
+		aqk_base = (uint64_t)aqk;
+		akk_base = (uint64_t)akk;
+	}
+
+// Convert one 32x32 BF16 NZ tile to ND in the unused tail of its score slot.
+// Eight contiguous half-rows are loaded per register and scattered with a
+// two-block destination stride. The original NZ tile remains intact for UB->L1.
+template <typename T>
+__simd_vf__ inline void ChunkKda32ScoreNzToNdVf(__ubuf__ T *src, __ubuf__ T *dst)
+{
+	AscendC::Reg::MaskReg storeMask = AscendC::Reg::CreateMask<T, AscendC::Reg::MaskPattern::ALL>();
+	#pragma unroll
+	for (uint16_t rowStart = 0; rowStart < chunk_size; rowStart += 8) {
+		AscendC::Reg::RegTensor<T> leftRows, rightRows;
+		AscendC::Reg::LoadAlign(leftRows, src + rowStart * fractal_len);
+		AscendC::Reg::LoadAlign(rightRows,
+			src + chunk_size * fractal_len + rowStart * fractal_len);
+		AscendC::Reg::StoreAlign<T, AscendC::Reg::DataCopyMode::DATA_BLOCK_COPY>(
+			dst + rowStart * chunk_size, leftRows, 2, storeMask);
+		AscendC::Reg::StoreAlign<T, AscendC::Reg::DataCopyMode::DATA_BLOCK_COPY>(
+			dst + rowStart * chunk_size + fractal_len, rightRows, 2, storeMask);
+	}
+}
+
+template <typename T, bool IsVarlen, bool HasTail>
+	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::StoreScoreNdToGm(
+		AscendC::GlobalTensor<T> &dst, const AscendC::LocalTensor<uint8_t> &src, int loopId, bool isAutoSlot)
+	{
+		// 每个 loop 处理 128 tokens；主/auto 流水各处理相邻的 64 tokens。
+		const int64_t rowBase = tokens_per_group * (int64_t)loopId
+			+ tokens_per_prepare_pair * (int64_t)isAutoSlot + chunk_size * (int64_t)subid;
+		int64_t validRows = chunk_size;
+		if constexpr (HasTail) {
+			if (has_tail_) {
+				validRows = (int64_t)seq_len - rowBase;
+				validRows = validRows < 0 ? 0 : (validRows > chunk_size ? chunk_size : validRows);
+			}
+		}
+		if (validRows <= 0) {
+			return;
+		}
+		AscendC::LocalTensor<T> srcT = src.template ReinterpretCast<T>();
+		AscendC::DataCopy(dst[(uint64_t)rowBase * chunk_size],
+			srcT[chunk_size * chunk_size], (uint32_t)validRows * chunk_size);
+	}
+
+template <typename T, bool IsVarlen, bool HasTail>
+template<uint64_t m, uint64_t n, uint64_t element_size>
 	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::ub_gm_single(const AscendC::GlobalTensor<typename AscendC::Std::conditional<element_size == 4, float, T>::type> &mem,
 		__ubuf__ void * ub)
 	{
@@ -399,6 +448,8 @@ template <typename T, bool IsVarlen, bool HasTail>
 		dt_gm.SetGlobalBuffer((__gm__ float *)dt_base + key_dim*head);
 		tmp_gm.SetGlobalBuffer((__gm__ T *)tmp_base + ((uint64_t)tok0*hv + head)*value_dim);
 		o_gm.SetGlobalBuffer((__gm__ T *)o_base + ((uint64_t)tok0*hv + head)*value_dim);
+		aqk_gm.SetGlobalBuffer((__gm__ T *)aqk_base + ((uint64_t)head*total_tokens + (uint64_t)tok0)*chunk_size);
+		akk_gm.SetGlobalBuffer((__gm__ T *)akk_base + ((uint64_t)head*total_tokens + (uint64_t)tok0)*chunk_size);
 		if (has_istate) {
 			istate_gm.SetGlobalBuffer((__gm__ float *)istate_base + key_dim*value_dim*fh + (uint64_t)subid*(key_dim/2)*value_dim);
 		}
@@ -465,6 +516,8 @@ template <bool varlen>
 		} else {
 			o_gm.SetGlobalBuffer((__gm__ T *)o_base + seq_len*value_dim*fh);
 		}
+		aqk_gm.SetGlobalBuffer((__gm__ T *)aqk_base + seq_len*chunk_size*fh);
+		akk_gm.SetGlobalBuffer((__gm__ T *)akk_base + seq_len*chunk_size*fh);
 		// state GM 按任务 + k 半幅寻址:[B*HV,K,V] fp32,本 AIV 取 k∈[subid*64,+64)
 		if (has_istate) {
 			istate_gm.SetGlobalBuffer((__gm__ float *)istate_base + key_dim*value_dim*fh + (uint64_t)subid*(key_dim/2)*value_dim);
@@ -1214,7 +1267,7 @@ template <typename T, bool IsVarlen, bool HasTail>
 
 		// T=1:qk 配对路径的 gate 因子恒相消(Aqk = qPlus·kMinusᵀ 与 gate 无关),
 		// 用归一化裸 q/k 重算 score[0,0] 覆写 fp32 GEMM 结果。归一化 q/k 在
-		// q_ub/k_ub(prepare_g3 写回,行 0 在 subid 0);scale 乘进 BF16(qn·scale)。
+		// q_ub/k_ub(prepare_g3 写回,行 0 在 subid 0);点积完成后再乘 scale。
 		if (seq_len == 1 && !task_empty && subid == 0) {
 			__VEC_SCOPE__{
 				MaskReg preg_all0 = CreateMask<uint16_t, MaskPattern::ALL>();
@@ -1228,20 +1281,13 @@ template <typename T, bool IsVarlen, bool HasTail>
 				Cast<float, T, bf2fZero>(vreg_q0l, vreg_q0, preg_all0);
             Cast<float, T, bf2fOne>(vreg_q0h, vreg_q0, preg_all0);
 				Cast<float, T, bf2fZero>(vreg_k0l, vreg_k0, preg_all0);
-            Cast<float, T, bf2fOne>(vreg_k0h, vreg_k0, preg_all0);
-				Mul(vreg_q0l, vreg_q0l, vreg_scale0, preg_all0);
-				Mul(vreg_q0h, vreg_q0h, vreg_scale0, preg_all0);
-				// BF16(qn·scale) 往返:与 qPlus 同一舍入位置
-				Cast<T, float, f2bfZero>((RegTensor<T> &)vreg_q0l, vreg_q0l, preg_all0);
-            Cast<T, float, f2bfOne>((RegTensor<T> &)vreg_q0h, vreg_q0h, preg_all0);
-				Or((RegTensor<uint16_t> &)vreg_q0, (RegTensor<uint16_t> &)vreg_q0l, (RegTensor<uint16_t> &)vreg_q0h, preg_all0);
-				Cast<float, T, bf2fZero>(vreg_q0l, vreg_q0, preg_all0);
-            Cast<float, T, bf2fOne>(vreg_q0h, vreg_q0, preg_all0);
-				// fp32 点积,与 GEMM 的 L0C fp32 累加语义一致
+				Cast<float, T, bf2fOne >(vreg_k0h, vreg_k0, preg_all0);
+				// 先完成 FP32 点积，再乘 scale；避免 qn·scale 的额外 BF16 往返。
 				Mul(vreg_q0l, vreg_q0l, vreg_k0l, preg_all0);
 				Mul(vreg_q0h, vreg_q0h, vreg_k0h, preg_all0);
 				Add(vreg_q0l, vreg_q0l, vreg_q0h, preg_all0);
 				ReduceSum(vreg_q0l, vreg_q0l, preg_all0);
+				Mul(vreg_q0l, vreg_q0l, vreg_scale0, preg_all0);
 				// 覆写 fp32 score[0,0](fractal 首元素,lane 0),后续 mask/cast 走原路径
 				RegTensor<float> vreg_m0, vreg_idx0, vreg_one0;
 				MaskReg preg_lane0;
@@ -2909,6 +2955,9 @@ template <typename T, bool IsVarlen, bool HasTail>
 		AscendC::LocalTensor<uint8_t> beta_ub_addr = Ub(addrUB[beta_b_ub]*ub_addr_unit);
 
 		vec_tril((__ubuf__ void *)masked_qk_ub_addr.GetPhyAddr(), (__ubuf__ void *)l_ub_addr.GetPhyAddr(), (__ubuf__ void *)kplus_kminus_ub_addr.GetPhyAddr(), (__ubuf__ void *)qplus_kminus_ub_addr.GetPhyAddr(), (__ubuf__ void *)beta_ub_addr.GetPhyAddr());
+		asc_vf_call<ChunkKda32ScoreNzToNdVf<T>>(
+			(__ubuf__ T *)masked_qk_ub_addr.GetPhyAddr(),
+			(__ubuf__ T *)masked_qk_ub_addr.GetPhyAddr() + chunk_size * chunk_size);
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -2922,6 +2971,9 @@ template <typename T, bool IsVarlen, bool HasTail>
 		//vec_tril_cast((__ubuf__ void *)m_ub_addr.GetPhyAddr(), (__ubuf__ void *)l_ub_addr.GetPhyAddr());
 
 		vec_tril_inv2((__ubuf__ void *)m_ub_addr.GetPhyAddr(), (__ubuf__ void *)m1_ub_addr.GetPhyAddr(), (__ubuf__ void *)l_ub_addr.GetPhyAddr());
+		asc_vf_call<ChunkKda32ScoreNzToNdVf<T>>(
+			(__ubuf__ T *)m_ub_addr.GetPhyAddr(),
+			(__ubuf__ T *)m_ub_addr.GetPhyAddr() + chunk_size * chunk_size);
 
 	}
 
@@ -3027,6 +3079,7 @@ template <typename T, bool IsVarlen, bool HasTail>
 		AscendC::LocalTensor<uint8_t> mm_addr = L1b(addrL1[mm]*l1_addr_unit + chunk_size*chunk_size*sizeof(T)*subid);
 
 		this->template ub_l1_single<chunk_size, chunk_size, sizeof(T)>(m_ub_addr, mm_addr);
+		StoreScoreNdToGm(akk_gm, m_ub_addr, loop_id, m_ub == m_ub_auto_unroll_id_1);
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -3035,6 +3088,7 @@ template <typename T, bool IsVarlen, bool HasTail>
 		AscendC::LocalTensor<uint8_t> masked_qk_addr = L1b(addrL1[masked_qk]*l1_addr_unit + chunk_size*chunk_size*sizeof(T)*subid);
 
 		this->template ub_l1_single<chunk_size, chunk_size, sizeof(T)>(masked_qk_ub_addr, masked_qk_addr);
+		StoreScoreNdToGm(aqk_gm, masked_qk_ub_addr, loop_id, masked_qk_ub == masked_qk_ub_auto_unroll_id_1);
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
