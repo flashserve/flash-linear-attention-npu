@@ -1188,10 +1188,13 @@ struct BlockMmadTla {
                 // Assign event ID for each stages
                 l0BEventList[i] = i + L0A_STAGES;
             }
+            // MTE1_M uses these event IDs with or without unit flags.
+            for (uint32_t i = 0; i < L0C_STAGES; i++) {
+                l0CEventList[i] = i;
+            }
             if constexpr(!ENABLE_UNIT_FLAG) {
                 for (uint32_t i = 0; i < L0C_STAGES; i++) {
                     l0CTensorList[i] = resource.l0CBuf.template GetBufferByByte<ElementAccumulator>(L0C_TILE_SIZE * i);
-                    l0CEventList[i] = i;
                 }
             } else {
                 l0CTensorList[0] = resource.l0CBuf.template GetBufferByByte<ElementAccumulator>(0);
@@ -1810,12 +1813,12 @@ public:
             auto hworkLayout = STATE_V_FIRST_
                 ? tla::MakeLayout<ElementHWork, Catlass::layout::RowMajor>(vHeadDim, kHeadDim)
                 : tla::MakeLayout<ElementHWork, Catlass::layout::RowMajor>(kHeadDim, vHeadDim);
-            AscendC::SyncAll<false>();    
+            AscendC::SyncAll<false>();
             uint32_t currStage = 0; // 0: C1, 1: C2
             blockMmadWH.preSetFlags();
             while (cubeBlockScheduler.isRunning) {
                 if (currStage == 0) {
-                    /* C1: v_work = w @ h[i] */                    
+                    /* C1: v_work = w @ h[i] */
                     cubeBlockScheduler.InitTasks();
                     for (uint32_t i = 0; i < PING_PONG_STAGES; ++i) {
                         const auto& stream = cubeBlockScheduler.GetStream(i);
@@ -1839,6 +1842,8 @@ public:
                         blockMmadWH(tensorBlockW, tensorBlockH, tensorBlockV, cube1Shape, cubeBlockScheduler.vec2Done[cubeBlockScheduler.GetStreamSlot(i)]);
                         Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(cubeBlockScheduler.cube1Done);
                     }
+                    // Diagnostic: issue an M-pipe barrier after every C1 phase.
+                    AscendC::PipeBarrier<PIPE_M>();
                 } else {
                     /* C2: h[i+1] = k.T @ v_work */
                     for (uint32_t i = 0; i < PING_PONG_STAGES; ++i) {
@@ -1887,6 +1892,8 @@ public:
                         }
                         Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(cubeBlockScheduler.cube2Done);
                     }
+                    // Diagnostic: order C2 MMADs before the next C1 phase.
+                    AscendC::PipeBarrier<PIPE_M>();
                 }
                 currStage ^= 0x01;
             }

@@ -39,9 +39,9 @@ YAML 元信息覆盖 `ascend910b`、`ascend910_93` 和 `ascend950`，可配合�
 
 | 文件 | 用例数 | 用途 | 关键覆盖 |
 | --- | ---: | --- | --- |
-| `atk_chunk_fwd_h.json` | 200 | 精度 | 40 条功能/边界专项 + 5 组完整 32 项模板矩阵 |
-| `atk_chunk_fwd_h_perf.json` | 44 | 性能 | 12 条模型/专项场景 + 32 项模板矩阵 |
-| `atk_chunk_fwd_h_mss.json` | 32 | 确定性与内存检测 | 每个顶层模板实例一条 |
+| `atk_chunk_fwd_h.json` | 211 | 精度 | 40 条功能/边界专项 + 5 组完整 32 项模板矩阵 + 11 条 CP 定向用例 |
+| `atk_chunk_fwd_h_perf.json` | 49 | 性能 | 12 条模型/专项场景 + 32 项模板矩阵 + 5 条 CP 定向 |
+| `atk_chunk_fwd_h_mss.json` | 38 | 确定性与内存检测 | 每个顶层模板实例一条 + 6 条 CP 定向（5 条 final 用户输出写回 + 1 条 no-final 私有写回） |
 
 精度矩阵的 case 0-39 覆盖最小输入、分核、g/gk、state 生命周期、tail、变长和非连续 view；
 case 40-71、72-103、104-135、136-167、168-199 分别覆盖 dense tail=1、整 chunk、
@@ -49,6 +49,51 @@ dense tail=63、terminal no-final 和 varlen explicit-index 的完整模板矩�
 `B=2,HK=16,HV=32,T=11264` 目标场景、对应 B=1/initial-state 对照、完整模板矩阵和变长/模型
 shape。`atk_chunk_fwd_h_mss.json` 同时供 determinism 与 mssanitizer scope 使用，默认均执行
 完整 32 项模板矩阵。
+
+精度 case 200 为 `B=HK=HV=1, T=5120`、FP32 gate 和初态、scalar-g、
+`state_v_first=false`，按 A2 的 20 AIC 准入条件预期选择 `cpSegments=4`。
+case 201-210 覆盖 1/2/3/4/5/6/7/9/10 个 value head、奇偶 head 分配、
+BF16/FP32 gate、exp/exp2、有无初态和 final state、两种 state 布局。
+按 20 AIC 静态计算，case 200-210 对应段数依次为 4、4、5、4、5、7、6、6、5、4、4。
+这些是预期选择，其他 SoC 不保证进入 CP；实际选择及设备精度结果尚待验证。
+
+`atk_chunk_fwd_h_mss.json` 追加的 case 32-37 为 CP 定向确定性与内存检测用例
+（`mss_cp_rnd_*`，新增设计的随机 CP 形态，无上游用例/模型来源映射；
+精度口径待验证；determinism 与 mssanitizer 判定不依赖精度容差）：
+B=1、`T%64==0`、FP32 state、
+HV 2/3/5/6/7/8、T 5632/6912/10240/12288/16384、gate bf16/fp32、exp2、
+`[V,K]` 布局。case 32-36 全部带 FP32 初态且 `output_final_state=true`，
+覆盖 CP 尾段 final_state 用户输出写回路径（含 STORE_FINAL 分支），按 20 AIC
+准入公式（S=min(C/P, N/16-1)）预期段数依次为 4、5、4、5、5；case 37
+`output_final_state=false`，覆盖 nofinal 私有末态写回路径（请求 final 与否
+在 replay 末段选择不同 finalState 指向）。determinism 与 mssanitizer 双
+scope 共用。A2（910B3/dev2、wsl_1、CP 版 OPP）实测：accuracy_dc 6/6 Pass、
+mssanitizer memcheck 6/6 Pass（2026-12-12）。
+
+`atk_chunk_fwd_h_perf.json` 追加的 case 44-48 为 **CP 专项诊断**性能用例
+（`perf_cp_rnd_*`）：shape 与 `mss_cp_rnd_*` case 32-36 一致，但
+`output_final_state=false`（性能口径与 mss 的 final 写回覆盖目的不同：
+device 级计时不含 final 用户输出写回开销，且 nofinal 与 CP 性能门槛的
+实测口径一致）。这些用例无用户模型 case 来源映射，不参与模型验收
+基线（正式性能集的模型 case 为既有 model_target 组）；按 20 AIC 准入
+公式预期段数依次为 4、5、4、5、5。
+
+| Case | HK:HV | T | 预期 CP 段数 | 其他覆盖 |
+| ---: | --- | ---: | ---: | --- |
+| 200 | 1:1 | 5120 | 4 | FP32 gate、FP32 初态、final |
+| 201 | 1:1 | 5120 | 4 | BF16 gate、无初态、final |
+| 202 | 1:1 | 6144 | 5 | FP32 gate、FP32 初态、final、exp2、VK |
+| 203 | 2:2 | 5120 | 4 | BF16 gate、FP32 初态、final |
+| 204 | 1:3 | 6144 | 5 | FP32 gate、FP32 初态、无 final、VK |
+| 205 | 2:4 | 8192 | 7 | BF16 gate、FP32 初态、final、exp2 |
+| 206 | 1:5 | 8192 | 6 | FP32 gate、FP32 初态、final、VK |
+| 207 | 3:6 | 8192 | 6 | BF16 gate、FP32 初态、无 final、exp2 |
+| 208 | 1:7 | 8192 | 5 | FP32 gate、无初态、final、VK |
+| 209 | 3:9 | 8192 | 4 | BF16 gate、FP32 初态、final |
+| 210 | 5:10 | 8192 | 4 | FP32 gate、FP32 初态、无 final、exp2、VK |
+
+20 AIC 的准入条件限制 `HV <= 10`，因此本组最小可选段数为 4；
+3 段场景需要其他实际核数条件，不能将其列为此配置下的覆盖结果。
 
 ### TilingKey 覆盖
 
