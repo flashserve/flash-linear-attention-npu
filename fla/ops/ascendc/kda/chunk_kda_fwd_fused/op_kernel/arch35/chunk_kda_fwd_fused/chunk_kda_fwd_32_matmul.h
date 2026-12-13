@@ -461,11 +461,34 @@ template <typename T, bool IsVarlen, bool HasTail>
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
-	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::copy_l0c_to_l1_y1(int loop_id, uint32_t stateAccA_slot, uint32_t y1_c_slot) {
+	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::copy_l0c_to_l1_y1(int loop_id, uint32_t stateAccA_slot, uint32_t y1_c_slot, uint32_t chunkInGroup) {
 		AscendC::LocalTensor<float> y1_l0c = L0c<float>(addrL0C[y1_c_slot]*l0_addr_unit);
 		AscendC::LocalTensor<T> y1_l1 = L1b<T>(addrL1[stateAccA_slot]*l1_addr_unit);
 
 		this->template copy_l0c_to_l1_bf16<chunk_size,value_dim>(y1_l1, y1_l0c);
+		if (output_v_new) {
+			const int64_t rowBase = tokens_per_group * (int64_t)loop_id + chunk_size * (int64_t)chunkInGroup;
+			int64_t validRows = chunk_size;
+			if (has_tail_) {
+				validRows = (int64_t)seq_len - rowBase;
+				validRows = validRows < 0 ? 0 : (validRows > chunk_size ? chunk_size : validRows);
+			}
+			if (validRows > 0) {
+				AscendC::SetFixpipeNz2ndFlag(1, 1, 1);
+				AscendC::DataCopyCO12DstParams p;
+				p.sid = 0;
+				p.nSize = value_dim;
+				p.mSize = validRows;
+				p.dstStride = value_dim;
+				p.srcStride = chunk_size;
+				p.quantPre = QuantMode_t::F322BF16;
+				p.reluPre = false;
+				p.unitFlag = 0;
+				p.nz2ndEn = true;
+				const int64_t globalRow = task_head * total_tokens + task_tokens + rowBase;
+				AscendC::DataCopy(v_new_gm[globalRow * value_dim], y1_l0c, p);
+			}
+		}
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -527,7 +550,7 @@ template <bool STEADY>
 		    AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(y1_c_slot);
 		}
 		AscendC::Mutex::Lock<PIPE_FIX>(stateAccA_slot);
-		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count))  copy_l0c_to_l1_y1(iter - 1, stateAccA_slot, y1_c_slot);
+		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count))  copy_l0c_to_l1_y1(iter - 1, stateAccA_slot, y1_c_slot, 0);
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -826,7 +849,7 @@ template <bool STEADY>
 		    AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(y2_c_slot);
 		}
 		AscendC::Mutex::Lock<PIPE_FIX>(stateAccB_slot);
-		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count))  copy_l0c_to_l1_y1(iter - 1, stateAccB_slot, y2_c_slot);
+		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count))  copy_l0c_to_l1_y1(iter - 1, stateAccB_slot, y2_c_slot, 1);
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -1042,7 +1065,7 @@ template <bool STEADY>
 		AscendC::Mutex::Lock<PIPE_FIX>(y1_auto_unroll_id_1_slot);
 		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count)) {
 		    AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(y1_c_auto_unroll_id_1_slot);
-		    copy_l0c_to_l1_y1(iter - 1, y1_auto_unroll_id_1_slot, y1_c_auto_unroll_id_1_slot);
+		    copy_l0c_to_l1_y1(iter - 1, y1_auto_unroll_id_1_slot, y1_c_auto_unroll_id_1_slot, 2);
 		}
 	}
 
@@ -1359,7 +1382,7 @@ template <bool STEADY>
 		AscendC::Mutex::Lock<PIPE_FIX>(y2_auto_unroll_id_1_slot);
 		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count)) {
 		    AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(y2_c_auto_unroll_id_1_slot);
-		    copy_l0c_to_l1_y1(iter - 1, y2_auto_unroll_id_1_slot, y2_c_auto_unroll_id_1_slot);
+		    copy_l0c_to_l1_y1(iter - 1, y2_auto_unroll_id_1_slot, y2_c_auto_unroll_id_1_slot, 3);
 		}
 	}
 
@@ -1626,6 +1649,22 @@ template <typename T, bool IsVarlen, bool HasTail>
 					continue;
 				}
 				groupCount = (int)((len + tokens_per_group - 1) / tokens_per_group);
+			}
+			if (output_v_new) {
+				task_tokens = 0;
+				task_head = task;
+				if (is_varlen) {
+					const uint32_t seq = task / (uint32_t)hv_real;
+					const __gm__ int64_t *cu = (const __gm__ int64_t *)cu_base;
+					task_tokens = (uint64_t)cu[seq];
+					seq_len = (uint64_t)(cu[seq + 1] - cu[seq]);
+					task_head = task % (uint32_t)hv_real;
+				} else {
+					seq_len = total_tokens;
+					task_head = hv_real ? task % (uint32_t)hv_real : task;
+					task_tokens = hv_real ? (task / (uint32_t)hv_real) * (uint64_t)hv_real * seq_len : 0;
+				}
+				has_tail_ = (seq_len % tokens_per_group != 0) ? 1 : 0;
 			}
 			syncCV.Init();
 

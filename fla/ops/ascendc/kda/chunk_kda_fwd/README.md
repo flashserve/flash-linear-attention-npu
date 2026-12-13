@@ -61,7 +61,7 @@ Python 返回顺序为：
 
 - `attn_out` 固定为 BSND/TND。
 - `final_state` 固定按序列排列，末两维服从 `state_v_first`。
-- `Aqk/Akk` 在 chunk64 返回 head-major；chunk32 不导出，槽位为 `None`。
+- `Aqk/Akk` 在 chunk32/64 均返回 head-major；chunk32 两个输出均为必选。
 - `gk/w/u/qg/kg/v_new` 是供反向使用的 head-major 中间量。
 - 公开 `h` 与内部 `hCompute` 均为 NT-first，Finalize 直接消费。
 - 第 12 个返回值是 Python 层对 `initial_state` 的原对象透传，不是 aclnn 输出。
@@ -74,7 +74,7 @@ Python 返回顺序为：
 | --- | --- |
 | `output_final_state=true` | 返回 `final_state`，否则为 `None` |
 | `use_gate_in_kernel=false` 或 `disable_recompute=true` | 返回 `gk` |
-| `chunk_size=64` | 返回 `Aqk/Akk`；chunk32 对应槽位为 `None` |
+| `chunk_size=32/64` | 返回 `Aqk/Akk` |
 | `disable_recompute=true` | 返回 `w/u/qg/kg/v_new` |
 | `disable_recompute=true` 或 `return_intermediate_states=true` | 返回 `h` |
 
@@ -135,7 +135,9 @@ Python 入口 `fla_npu.ops.ascendc.chunk_kda_fwd` 通过关键字参数
   与其它取值（含 `V=256`）都不支持，会在参数校验阶段返回 `ACLNN_ERR_PARAM_INVALID`。
 - `chunk_size` 支持 `64` 和 `32`。chunk32 仅走 Ascend950 的 arch35 融合路径，要求
   BF16 q/k/v、`K=V=128`、safe gate、核内 q/k L2 normalization 和 beta sigmoid；
-  支持 GVA、dense/varlen、尾块及 initial/final state，不导出 recompute 中间态。
+  支持 GVA、dense/varlen、尾块及 initial/final state，导出 `Aqk/Akk`；`disable_recompute=true`
+  时额外导出 `gk/qg_scaled/kg/v_new/h`，`return_intermediate_states=true` 时额外导出 `h`。
+  `w/u` 接口保留，当前不导出。
 - TND/NTD 均支持多 head。
 - 变长调用最多 1024 条逻辑序列，rank-4 变长输入要求 B=1。
 - 空 tensor 不支持：`B` 或序列长度（TND/NTD 为总 token 数）为 0 时，参数校验阶段

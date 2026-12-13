@@ -87,9 +87,8 @@ outputs = chunk_kda_fwd(
 - 必须 `use_qk_l2norm_in_kernel=true`、`use_beta_sigmoid_in_kernel=true`、
   `allow_neg_eigval=false`、`use_exp2=true`；chunk32 的 epsilon 固定为 `1e-6`，Python、
   Stable 与 aclnn V2 对其它值一律拒绝（返回 `ACLNN_ERR_PARAM_INVALID`），不会静默丢弃。
-- 不导出 recompute 中间态或反向保存值：`disable_recompute` 和
-  `return_intermediate_states` 必须为 `false`，`Aqk`/`Akk` 槽位返回 `None`，
-  `gk/w/u/qg/kg/v_new/h` 也为 `None`。
+- `Aqk/Akk` 均为必选输出；`disable_recompute=true` 时额外导出 `gk/qg_scaled/kg/v_new/h`，
+  `return_intermediate_states=true` 时额外导出 `h`。`w/u` 和另外 5 个反向保存值仍不导出。
 - `chunk_indices` 仅接受与 `cu_seqlens` 对应的 canonical sequence-major 顺序。
 - Python 的 `dt_bias=None` 会补成 FP32 零张量；aclnn chunk32 路径本身要求
   `aLogOptional/dtBiasOptional` 非空。Python 的 `state_v_first=true` 在调用前后转置，
@@ -107,11 +106,14 @@ outputs = chunk_kda_fwd(
 | --- | --- | --- | --- |
 | 0 | `attn_out` | 始终 | 固定 sequence-major（rank-4 为 BSND，rank-3 为 TND） |
 | 1 | `final_state` | `output_final_state=true` | `[N,H_v,K,V]`，`state_v_first=true` 时末两维交换 |
-| 2 | `gk` | chunk64 且 `use_gate_in_kernel=false` 或 `disable_recompute=true`；chunk32 返回 `None` | head-major |
-| 3 | `Aqk` | `chunk_size=64`；chunk32 不导出，返回 `None` | head-major |
-| 4 | `Akk` | `chunk_size=64`；chunk32 不导出，返回 `None` | head-major |
-| 5–9 | `w` / `u` / `qg` / `kg` / `v_new` | chunk64 且 `disable_recompute=true`；chunk32 返回 `None` | head-major |
-| 10 | `h` | chunk64 且 `disable_recompute=true` 或 `return_intermediate_states=true`；chunk32 返回 `None` | sequence-major |
+| 2 | `gk` | `use_gate_in_kernel=false` 或 `disable_recompute=true` | head-major |
+| 3 | `Aqk` | `chunk_size=32/64` | head-major |
+| 4 | `Akk` | `chunk_size=32/64`；chunk32 必传 | head-major |
+| 5–6 | `w` / `u` | chunk64 且 `disable_recompute=true`；chunk32 返回 `None` | head-major |
+| 7 | `qg` | chunk64 且 `disable_recompute=true`；chunk32 为 `qg_scaled` | head-major |
+| 8 | `kg` | `disable_recompute=true` | head-major |
+| 9 | `v_new` | `disable_recompute=true` | head-major |
+| 10 | `h` | `disable_recompute=true` 或 `return_intermediate_states=true` | sequence-major |
 | 11 | `initial_state` | 始终 | Python 层对入参 `initial_state` 的原对象透传（算子就地更新），不是 aclnn 输出 |
 
 保留策略与 fla-org
@@ -224,7 +226,7 @@ aclnn L2 只描述张量与算法契约，不接收或解释 autograd 重计算�
 
 - chunk64 的 `attnOut/aqkOut` 是必选输出；`akkOut` 与 op def 一致为可选，传 `nullptr`
   时算子内部自建不导出的占位张量，三算子组合入口随之落到 Prepare 的 `none` 档
-  （少一次 `Akk` 搬出）。chunk32 只要求 `attnOut`，详见下面的 chunk32 输出契约。
+  （少一次 `Akk` 搬出）。chunk32 要求 `attnOut/aqkOut/akkOut` 均非空，详见下面的 chunk32 输出契约。
 - `finalStateOut/gkOut/wOut/uOut/qgOut/kgOut/vNewOut/hOut` 均为相互独立的可选输出。
 - `w/u/qg/kg/vNew/h` 的 L0 阶段固定写内部 compute 张量；对应可选输出非空时，L2 通过
   `ViewCopy` 导出，为空时只保留前向内部生命周期。`gkOut` 非空时直接复用为 `gkCompute`，
@@ -263,16 +265,19 @@ V2 chunk64 的形参尾部另有 5 个可选输出指针
 
 #### chunk32 aclnn 输出契约
 
-- `q/k/v/g/beta/attnOut` 必须非空；`aLogOptional/dtBiasOptional` 在 fused L2 同样必须非空。
+- `q/k/v/g/beta/attnOut/aqkOut/akkOut` 必须非空；`aLogOptional/dtBiasOptional` 在 fused L2 同样必须非空。
   Python 层的 `dt_bias=None` 零填充不属于 aclnn 的可空语义。
 - `initialStateOptional/finalStateOut` 可独立为空；请求 state IO 时 L2 要求
   `stateVFirst=false`，shape 为 `[N,HV,128,128]`、dtype FP32。未请求 `finalStateOut` 时，
   host 传 `[1,1,1]` 占位，tiling 将其识别为“不写出”。
-- `gkOut/wOut/uOut/qgOut/kgOut/vNewOut/hOut` 必须全部为 `nullptr`，以及 V2 的 5 个反向
-  保存值指针也必须全部为 `nullptr`；任一非空返回 `ACLNN_ERR_PARAM_INVALID`。
-- fused 不导出 `Aqk/Akk`，Python 对 `aqkOut/akkOut` 均传 `nullptr`，返回槽也为 `None`。
-  当前 L2 对非空 `Aqk/Akk` 直接返回 `ACLNN_ERR_PARAM_INVALID`；调用方不能把非空指针
-  理解为请求了有效中间输出。
+- `gkOut/qgOut/kgOut/vNewOut/hOut` 可独立为空，非空时导出对应结果；`wOut/uOut`
+  以及 V2 的 5 个反向保存值指针必须全部为 `nullptr`，任一非空返回 `ACLNN_ERR_PARAM_INVALID`。
+- fused 直接写出 `Aqk/Akk`，dtype 为 BF16，dense 布局为 `[B,HV,T,32]`，packed varlen
+  为 `[HV,T_total,32]`，输出必须连续。两个输出均为必选，空指针返回参数错误。
+- `gk` 为 FP32，dense 为 `[B,HV,T,K]`，packed varlen 为 `[HV,T_total,K]`。
+  `qg_scaled/kg/v_new` 与 q 同为 BF16，dense 为 `[B,HV,T,D]`，packed varlen 为 `[HV,T_total,D]`，
+  其中 qg/kg 的 `D=K`，v_new 的 `D=V`。`h` 与 q 同为 BF16，dense 为
+  `[B,N_c,HV,K,V]`，packed varlen 为 `[N_c,HV,K,V]`，均要求连续。
 - `attnOut` 始终为 BF16 sequence-major（rank-4 BSND、rank-3 TND），包括 NTD 和 BNSD 输入。
 
 #### chunk32 参数错误与返回码

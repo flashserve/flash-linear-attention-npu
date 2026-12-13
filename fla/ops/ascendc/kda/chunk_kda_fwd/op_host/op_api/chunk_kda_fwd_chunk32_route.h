@@ -9,9 +9,15 @@
 // (尾块核内钳制);HV % H == 0;dense batch 使用单启动任务循环;
 // 原始 g + a_log(fp32 [H]) + dt_bias(fp32 [H*K]);beta 核内 sigmoid、q/k 核内 L2 归一;
 // 产出 attn_out + 可选 final_state;可选 initial_state(fp32 [1,H,128,128],state_v_first=false);
-// varlen 支持 TND/NTD 及 B=1 的 BNSD( squeeze 为 NTD);不支持中间态导出。
+// varlen 支持 TND/NTD 及 B=1 的 BNSD(squeeze 为 NTD);不导出其它中间态。
 aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor *executor,
                                         const KdaShapeInfo &info);
+
+const aclTensor *ChunkKdaFwd32OutputOrPlaceholder(aclOpExecutor *executor, const aclTensor *output,
+                                                  DataType dtype)
+{
+    return output == nullptr ? AllocTensor(executor, MakeShape({1, 1, 1}), dtype) : output;
+}
 
 aclnnStatus CheckChunkKdaFwd32Layout(const ChunkKdaFwdParams &params, KdaFwdLayout &layout)
 {
@@ -241,19 +247,66 @@ aclnnStatus CheckChunkKdaFwd32Outputs(const ChunkKdaFwdParams &params, const Kda
         OP_LOGE_FOR_INVALID_DTYPE("aclnnChunkKdaFwd", "attnOut", ge::TypeUtils::DataTypeToSerialString(params.attnOut->GetDataType()), "same as q (BF16)");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    const aclTensor *matrices[] = {params.aqkOut, params.akkOut};
-    const char *names[] = {"Aqk", "Akk"};
-    for (size_t i = 0; i < 2; ++i) {
+    const aclTensor *matrices[] = {params.qgOut, params.kgOut, params.vNewOut, params.aqkOut, params.akkOut};
+    const char *names[] = {"qg", "kg", "v_new", "Aqk", "Akk"};
+    const int64_t columns[] = {info.kDim, info.kDim, info.vDim, params.chunkSize, params.chunkSize};
+    for (size_t i = 0; i < 5; ++i) {
         if (matrices[i] == nullptr) continue;
+        if (!IsContiguous(matrices[i])) {
+            OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", names[i], "non-contiguous", "contiguous head-major output");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
         const bool valid = info.isRank3
-            ? HasShape(matrices[i], {info.hvNum, info.seqlen, params.chunkSize})
-            : HasShape(matrices[i], {info.batch, info.hvNum, info.seqlen, params.chunkSize});
+            ? HasShape(matrices[i], {info.hvNum, info.seqlen, columns[i]})
+            : HasShape(matrices[i], {info.batch, info.hvNum, info.seqlen, columns[i]});
         if (!valid) {
-            OP_LOGE_FOR_INVALID_SHAPE("aclnnChunkKdaFwd", names[i], op::ToString(matrices[i]->GetViewShape()).GetString(), info.isRank3 ? "[HV,T,32]" : "[B,HV,T,32]");
+            OP_LOGE_FOR_INVALID_SHAPE("aclnnChunkKdaFwd", names[i], op::ToString(matrices[i]->GetViewShape()).GetString(), info.isRank3 ? "[HV,T,D]" : "[B,HV,T,D]");
             return ACLNN_ERR_PARAM_INVALID;
         }
         if (matrices[i]->GetDataType() != params.q->GetDataType()) {
             OP_LOGE_FOR_INVALID_DTYPE("aclnnChunkKdaFwd", names[i], ge::TypeUtils::DataTypeToSerialString(matrices[i]->GetDataType()), "same as q (BF16)");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+    }
+    if (params.gkOut != nullptr) {
+        if (!IsContiguous(params.gkOut)) {
+            OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", "gkOut", "non-contiguous", "contiguous head-major output");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+        const bool valid = info.isRank3
+            ? HasShape(params.gkOut, {info.hvNum, info.seqlen, info.kDim})
+            : HasShape(params.gkOut, {info.batch, info.hvNum, info.seqlen, info.kDim});
+        if (!valid) {
+            OP_LOGE_FOR_INVALID_SHAPE("aclnnChunkKdaFwd", "gkOut", op::ToString(params.gkOut->GetViewShape()).GetString(), info.isRank3 ? "[HV,T,K]" : "[B,HV,T,K]");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+        if (params.gkOut->GetDataType() != DataType::DT_FLOAT) {
+            OP_LOGE_FOR_INVALID_DTYPE("aclnnChunkKdaFwd", "gkOut", ge::TypeUtils::DataTypeToSerialString(params.gkOut->GetDataType()), "FP32");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+    }
+    const aclTensor *unsupported[] = {params.wOut, params.uOut};
+    const char *unsupportedNames[] = {"wOut", "uOut"};
+    for (size_t i = 0; i < 2; ++i) {
+        if (unsupported[i] != nullptr) {
+            OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", unsupportedNames[i], "provided", "nullptr for chunkSize=32");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+    }
+    if (params.hOut != nullptr) {
+        if (!IsContiguous(params.hOut)) {
+            OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", "hOut", "non-contiguous", "contiguous chunk/head-major output");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+        const bool valid = info.isRank3
+            ? HasShape(params.hOut, {info.totalChunks, info.hvNum, info.kDim, info.vDim})
+            : HasShape(params.hOut, {info.batch, info.totalChunks, info.hvNum, info.kDim, info.vDim});
+        if (!valid) {
+            OP_LOGE_FOR_INVALID_SHAPE("aclnnChunkKdaFwd", "hOut", op::ToString(params.hOut->GetViewShape()).GetString(), info.isRank3 ? "[N_c,HV,K,V]" : "[B,N_c,HV,K,V]");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+        if (params.hOut->GetDataType() != params.q->GetDataType()) {
+            OP_LOGE_FOR_INVALID_DTYPE("aclnnChunkKdaFwd", "hOut", ge::TypeUtils::DataTypeToSerialString(params.hOut->GetDataType()), "same as q (BF16)");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
@@ -271,9 +324,9 @@ aclnnStatus CheckChunkKdaFwd32Outputs(const ChunkKdaFwdParams &params, const Kda
 aclnnStatus CheckChunkKdaFwd32Params(const ChunkKdaFwdParams &params, KdaFwdLayout &layout,
                                      KdaShapeInfo &info)
 {
-    const aclTensor *required[] = {params.q, params.k, params.v, params.g, params.beta, params.attnOut};
-    const char *names[] = {"q", "k", "v", "g", "beta", "attnOut"};
-    for (size_t i = 0; i < 6; ++i) {
+    const aclTensor *required[] = {params.q, params.k, params.v, params.g, params.beta, params.attnOut, params.aqkOut, params.akkOut};
+    const char *names[] = {"q", "k", "v", "g", "beta", "attnOut", "aqkOut", "akkOut"};
+    for (size_t i = 0; i < 8; ++i) {
         if (required[i] == nullptr) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("aclnnChunkKdaFwd", names[i], "input argument must not be nullptr");
             return ACLNN_ERR_PARAM_NULLPTR;
@@ -292,16 +345,6 @@ aclnnStatus CheckChunkKdaFwd32Params(const ChunkKdaFwdParams &params, KdaFwdLayo
     if (params.cuSeqlensOptional != nullptr && !info.isRank3 && info.batch != 1) {
         OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", "B", std::to_string(info.batch), "1 for rank4 varlen");
         return ACLNN_ERR_PARAM_INVALID;
-    }
-    const aclTensor *unsupported[] = {params.gkOut, params.aqkOut, params.akkOut, params.wOut,
-        params.uOut, params.qgOut, params.kgOut, params.vNewOut, params.hOut};
-    const char *unsupportedNames[] = {"gkOut", "aqkOut", "akkOut", "wOut", "uOut", "qgOut",
-        "kgOut", "vNewOut", "hOut"};
-    for (size_t i = 0; i < 9; ++i) {
-        if (unsupported[i] != nullptr) {
-            OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", unsupportedNames[i], "provided", "chunkSize=32 only exports attnOut/finalStateOut");
-            return ACLNN_ERR_PARAM_INVALID;
-        }
     }
     if ((params.initialStateOptional != nullptr || params.finalStateOut != nullptr) && params.stateVFirst) {
         OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", "stateVFirst", "true", "false for chunkSize=32 state IO");
@@ -414,10 +457,35 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
         ps.g = l0op::Reshape(params.g, MakeShape({totalTok, info.hvNum, info.kDim}), executor);
         ps.beta = l0op::Reshape(params.beta, MakeShape({totalTok, info.hvNum}), executor);
         ps.attnOut = l0op::Reshape(params.attnOut, MakeShape({totalTok, info.hvNum, info.vDim}), executor);
+        // score 的公开布局是 [B,HV,T,32]，不能直接复用 packed [HV,B*T,32]。
+        // fused 仍走无大转置的 varlen 快路径，score 单独在返回前重排。
+        const aclTensor *packedAqk = AllocTensor(
+            executor, MakeShape({info.hvNum, totalTok, params.chunkSize}), params.q->GetDataType());
+        const aclTensor *packedAkk = AllocTensor(
+            executor, MakeShape({info.hvNum, totalTok, params.chunkSize}), params.q->GetDataType());
+        const aclTensor *packedQg = params.qgOut == nullptr ? nullptr : AllocTensor(
+            executor, MakeShape({info.hvNum, totalTok, info.kDim}), params.q->GetDataType());
+        const aclTensor *packedKg = params.kgOut == nullptr ? nullptr : AllocTensor(
+            executor, MakeShape({info.hvNum, totalTok, info.kDim}), params.q->GetDataType());
+        const aclTensor *packedVNew = params.vNewOut == nullptr ? nullptr : AllocTensor(
+            executor, MakeShape({info.hvNum, totalTok, info.vDim}), params.q->GetDataType());
+        const aclTensor *packedGk = params.gkOut == nullptr ? nullptr : AllocTensor(
+            executor, MakeShape({info.hvNum, totalTok, info.kDim}), DataType::DT_FLOAT);
+        ps.aqkOut = packedAqk;
+        ps.akkOut = packedAkk;
+        ps.qgOut = packedQg;
+        ps.kgOut = packedKg;
+        ps.vNewOut = packedVNew;
+        ps.gkOut = packedGk;
         ps.cuSeqlensOptional = cuArr;
         aclnnStatus ret = ACLNN_ERR_INNER;
+        const bool allocated = packedAqk != nullptr && packedAkk != nullptr &&
+            (params.qgOut == nullptr || packedQg != nullptr) &&
+            (params.kgOut == nullptr || packedKg != nullptr) &&
+            (params.vNewOut == nullptr || packedVNew != nullptr) &&
+            (params.gkOut == nullptr || packedGk != nullptr);
         if (ps.q != nullptr && ps.k != nullptr && ps.v != nullptr && ps.g != nullptr &&
-            ps.beta != nullptr && ps.attnOut != nullptr) {
+            ps.beta != nullptr && ps.attnOut != nullptr && allocated) {
             KdaShapeInfo vinfo;   // packed 形态:TND 同构(batch=1, seqlen=B*T)
             vinfo.isRank3 = true;
             vinfo.batch = 1;
@@ -428,6 +496,26 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
             vinfo.vDim = info.vDim;
             vinfo.seqNum = info.batch;
             ret = RunChunkKdaFwd32FusedVarlen(ps, executor, vinfo);
+        }
+        if (ret == ACLNN_SUCCESS) {
+            const aclTensor *packedOutputs[] = {packedAqk, packedAkk, packedQg, packedKg, packedVNew, packedGk};
+            const aclTensor *publicOutputs[] = {params.aqkOut, params.akkOut, params.qgOut, params.kgOut, params.vNewOut, params.gkOut};
+            const char *names[] = {"Aqk", "Akk", "qg", "kg", "v_new", "gk"};
+            for (size_t i = 0; i < 6; ++i) {
+                if (publicOutputs[i] == nullptr) continue;
+                const int64_t columns = i < 2 ? params.chunkSize : (i == 4 ? info.vDim : info.kDim);
+                const aclTensor *packed4 = l0op::Reshape(
+                    packedOutputs[i], MakeShape({info.hvNum, info.batch, info.seqlen, columns}), executor);
+                const aclTensor *dense = packed4 == nullptr ? nullptr : Transpose(packed4, {1, 0, 2, 3}, executor);
+                const aclTensor *copied = dense == nullptr ? nullptr : l0op::ViewCopy(dense, publicOutputs[i], executor);
+                if (!(copied != nullptr)) {
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, names[i],
+                        "score packed-to-dense copy failed: copied is nullptr, expected a valid tensor");
+                    ret = ACLNN_ERR_INNER_NULLPTR;
+                    break;
+                }
+            }
         }
         aclDestroyIntArray(cuArr);
         return ret;
@@ -549,6 +637,12 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
     const aclTensor *fused = l0op::KdaChunkForwardFused(
         qNtd, kNtd, vNtd, gNtd, betaNtd, params.aLogOptional, params.dtBiasOptional,
         initialStateHead, params.scale, params.lowerBound, params.attnOut, finalStateTmp,
+        params.aqkOut, params.akkOut,
+        ChunkKdaFwd32OutputOrPlaceholder(executor, params.gkOut, DataType::DT_FLOAT),
+        ChunkKdaFwd32OutputOrPlaceholder(executor, params.qgOut, params.q->GetDataType()),
+        ChunkKdaFwd32OutputOrPlaceholder(executor, params.kgOut, params.q->GetDataType()),
+        ChunkKdaFwd32OutputOrPlaceholder(executor, params.vNewOut, params.q->GetDataType()),
+        ChunkKdaFwd32OutputOrPlaceholder(executor, params.hOut, params.q->GetDataType()),
         nullptr /* dense 无 cu_seqlens */, executor, "BSND");
     if (!(fused != nullptr)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
@@ -556,7 +650,6 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
             "L0 interface execution failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
-
     if (params.finalStateOut != nullptr) {
         const aclTensor *fsBack = l0op::Reshape(
             finalStateTmp, MakeShape({info.seqNum, info.hvNum, info.kDim, info.vDim}), executor);
@@ -709,6 +802,12 @@ aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor
     const aclTensor *fused = l0op::KdaChunkForwardFused(
         qTok, kTok, vTok, gTok, betaTok, params.aLogOptional, params.dtBiasOptional,
         initialStateHead, params.scale, params.lowerBound, oTok, finalStateTmp,
+        params.aqkOut, params.akkOut,
+        ChunkKdaFwd32OutputOrPlaceholder(executor, params.gkOut, DataType::DT_FLOAT),
+        ChunkKdaFwd32OutputOrPlaceholder(executor, params.qgOut, params.q->GetDataType()),
+        ChunkKdaFwd32OutputOrPlaceholder(executor, params.kgOut, params.q->GetDataType()),
+        ChunkKdaFwd32OutputOrPlaceholder(executor, params.vNewOut, params.q->GetDataType()),
+        ChunkKdaFwd32OutputOrPlaceholder(executor, params.hOut, params.q->GetDataType()),
         params.cuSeqlensOptional, executor,
         (bnsdVarlen || std::strcmp(params.layout, "NTD") == 0) ? "NTD" : "TND");
     if (!(fused != nullptr)) {

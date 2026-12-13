@@ -21,6 +21,11 @@ constexpr size_t INPUT_INITIAL_STATE_IDX = 7;
 constexpr size_t INPUT_CU_SEQLENS_IDX = 8;
 
 constexpr size_t OUTPUT_FINAL_STATE_IDX = 1;
+constexpr size_t OUTPUT_GK_IDX = 4;
+constexpr size_t OUTPUT_QG_IDX = 5;
+constexpr size_t OUTPUT_KG_IDX = 6;
+constexpr size_t OUTPUT_V_NEW_IDX = 7;
+constexpr size_t OUTPUT_H_IDX = 8;
 
 constexpr size_t ATTR_LAYOUT_IDX = 0;
 constexpr size_t ATTR_SCALE_IDX = 1;
@@ -43,6 +48,16 @@ uint64_t Fp32Bits(float value)
     uint32_t bits = 0;
     std::memcpy(&bits, &value, sizeof(bits));
     return static_cast<uint64_t>(bits);
+}
+
+bool OutputRequested(gert::TilingContext *context, size_t index)
+{
+    const auto info = context->GetIrOutputInstanceInfo(index);
+    if (info == nullptr || info->GetInstanceNum() == 0) {
+        return false;
+    }
+    const auto shape = context->GetOutputShape(info->GetInstanceStart());
+    return shape != nullptr && shape->GetStorageShape().GetShapeSize() != 1;
 }
 } // namespace
 
@@ -191,6 +206,11 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
     tiling.set_blockNum(blockNum);
     tiling.set_varlenMode(headMajorVarlen ? 2 : (isVarlen ? 1 : 0));
     tiling.set_outTokenMajor(!isVarlen && layout != nullptr && std::strcmp(layout, "BSND") == 0 ? 1 : 0);
+    tiling.set_outputGk(OutputRequested(context, OUTPUT_GK_IDX) ? 1 : 0);
+    tiling.set_outputQg(OutputRequested(context, OUTPUT_QG_IDX) ? 1 : 0);
+    tiling.set_outputKg(OutputRequested(context, OUTPUT_KG_IDX) ? 1 : 0);
+    tiling.set_outputVNew(OutputRequested(context, OUTPUT_V_NEW_IDX) ? 1 : 0);
+    tiling.set_outputH(OutputRequested(context, OUTPUT_H_IDX) ? 1 : 0);
     tiling.set_epsilonBits(Fp32Bits(KDA_FD32_EPSILON));
     const uint64_t gateFlags = (context->GetInputDesc(INPUT_G_IDX)->GetDataType() == ge::DT_FLOAT ? 1 : 0) |
                                (context->GetInputDesc(INPUT_BETA_IDX)->GetDataType() == ge::DT_FLOAT ? 2 : 0);
