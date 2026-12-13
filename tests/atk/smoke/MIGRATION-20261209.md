@@ -1,7 +1,7 @@
 # A5 GDN fwd / KDA fused 冒烟接入（2026-12-09）
 
 本次只接入 `chunk_gated_delta_rule_fwd` 3 条和 `chunk_kda_fwd_fused` 200 条。
-12 月 9 日单独归档的 Prepare、SolveTri 双标杆和完整用例现已支持[手动复测](README.md#gdn-prepare-和-solvetri-手动复测)，仍保留全部超差输入。
+12 月 9 日单独归档的 Prepare 和 SolveTri 在 12 月 13 日完成复测。默认 A5 冒烟分别选取 82 条和 200 条，见[历史超差、输入变化和复测结果](README.md#gdn-prepare-和-solvetri-手动复测)。
 GDN A2 不在本轮守护范围内；既有共享 A2 登记保留。A5 `chunk_kda_bwd_recompute` 的 711 条继续遗留、保持禁用。
 
 ## 来源与覆盖

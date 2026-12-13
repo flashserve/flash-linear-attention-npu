@@ -2,11 +2,11 @@
 
 常规 NPU CI 在 Example/ST 后只运行变更命中的单算子 ATK，不执行 GDN/KDA 模型用例。完整模型清单通过[独立模型回归任务](../../../ci/model_cases/README.md)手动执行。显式指定 `ops=...` 的编译任务沿用原流程。
 
-## 守护范围与复测（2026-12-12）
+## 守护范围与复测（2026-12-13）
 
 GDN 本轮只复核 A5；A2 的 GDN 入口不计入缺口，也不新增其平台套件。
 共享算子用于 KDA 的既有 A2 守护及其它已登记 A2 用例继续保留。
-12 月 9 日接入 GDN fwd 的 3 条和 KDA fused gate200 的 200 条。GDN Prepare 和 SolveTri 的 A5 用例支持[手动复测](#gdn-prepare-和-solvetri-手动复测)。
+12 月 9 日接入 GDN fwd 的 3 条和 KDA fused gate200 的 200 条。12 月 13 日将 [GDN Prepare 和 SolveTri](#gdn-prepare-和-solvetri-手动复测) 的 282 条 A5 用例纳入默认冒烟候选范围。
 两个接入入口的来源、CPU 双标杆差异及验证记录见
 [本轮移植说明](MIGRATION-20261209.md)。
 `chunk_kda_bwd_recompute` 的 A5 711 条保持遗留、禁用状态。
@@ -23,7 +23,18 @@ GDN 本轮只复核 A5；A2 的 GDN 入口不计入缺口，也不新增其平�
 | `chunk_gated_delta_rule_fwd_prepare` | FP32 逐步累加，按 BF16 保存归一化结果、A 和 W/U 的乘法输入 | 2300 / 2608 | 308 |
 | `solve_tri` | 分块用 FP32 计算逆矩阵，按输入 FP16/BF16 返回，屏蔽每个序列尾块的无效列 | 61 / 200 | 139 |
 
-表中数据来自此前的 A5 归档（FLA `79a52793`，测试代码 `a010bc87`，ATK 26.11.11）。当前版本把标杆合入执行器，并将核外 Q/K 归一化统一放在 CPU 上完成。两个 `suite.json` 均设置 `"A5": false`，默认 CI 跳过这两组。下列命令可在仓库根目录重建清单、核对内容并复测单条用例。去掉 `--case-id 0` 后，GDN Prepare 执行 82 条，SolveTri 执行 200 条。
+12 月 9 日归档使用 FLA `79a52793`、测试代码 `a010bc87` 和 ATK 26.11.11。Prepare 的 308 个超差 ID 中，302 个涉及 A，7 个涉及 `g_cumsum`，ID 891 同时涉及两者。SolveTri 的 139 个超差 ID 均涉及逆矩阵输出。
+
+**12 月 13 日 A5 复测**使用 CANN 9.2.0、ATK 26.11.11 和此前安装的 FLA wheel（源码基线 `79a52793`）。下表按当前清单的 ID 统计，五轮合计包含重复执行。两组均未复用 CPU 缓存。
+
+| 算子 | 每轮通过 / 执行 | 五轮合计 | 历史超差 ID 复测 |
+|---|---:|---:|---|
+| [GDN Prepare](cases/chunk_gated_delta_rule_fwd_prepare/suite.json) | 82 / 82 | 410 / 410 | 按当前输入规则全量通过 2608 / 2608，另行复测历史 ID 通过 308 / 308 |
+| [SolveTri](cases/solve_tri/suite.json) | 200 / 200 | 1000 / 1000 | 每轮均覆盖 139 个历史超差 ID，累计通过 695 / 695 |
+
+Prepare 将核外 Q/K 归一化统一放在 CPU 上完成，核外 gate 使用非正的 log-gate。历史 ID 和种子保留，核外 gate 张量已改变，不能据此认定旧输入的超差已修复。SolveTri 使用 PR #1579 的 `54258c3a` 测试代码，五轮逐例误差指标一致。以上为已有 wheel 的定向复测，最新构建的结果以对应提交的 NPU CI 为准。
+
+两个 `suite.json` 均设置 `"A5": true`，命中变更时执行 Prepare 82 条、SolveTri 200 条。A2 登记不变。下列命令可在仓库根目录重建清单、核对内容并复测单条用例。去掉 `--case-id 0` 可运行整组。
 
 ```bash
 for op in chunk_gated_delta_rule_fwd_prepare solve_tri; do

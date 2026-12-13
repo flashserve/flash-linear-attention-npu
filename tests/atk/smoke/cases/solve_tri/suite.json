@@ -1,7 +1,7 @@
 {
   "source_root": "fla/ops/ascendc/gdn/chunk_gdn_fwd/solve_tri",
   "platforms": {
-    "A5": false
+    "A5": true
   },
   "cache_reference_dirs": [],
   "stable_adapters": [

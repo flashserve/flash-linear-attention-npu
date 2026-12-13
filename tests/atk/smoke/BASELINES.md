@@ -51,8 +51,8 @@ cd tests/atk/smoke/cases/chunk_kda_bwd_recompute
 atk case -f chunk_kda_bwd_recompute.yaml -p gen_chunk_kda_bwd_recompute.py -dt 100 -en 0 -s 20260813
 ```
 
-A5 的 `chunk_gated_delta_rule_fwd_h` 用例 `pr50-joint` ID 91 在本次入口抽查时超差，已从清单移出。本次只接入 GDN fwd 和 KDA fused 的 A5 CPU 双标杆套件。
-Prepare 的 82 条和 SolveTri 的 200 条 A5 用例登记为[手动复测](README.md#gdn-prepare-和-solvetri-手动复测)。默认接入项的来源和验证状态见
+A5 的 `chunk_gated_delta_rule_fwd_h` 用例 `pr50-joint` ID 91 在本次入口抽查时超差，已从清单移出。12 月 9 日先接入 GDN fwd 和 KDA fused 的 A5 CPU 双标杆套件。
+12 月 13 日将 Prepare 的 82 条和 SolveTri 的 200 条 A5 用例纳入默认 CI，见[历史超差与复测结果](README.md#gdn-prepare-和-solvetri-手动复测)。12 月 9 日的来源和验证状态见
 [本轮移植说明](MIGRATION-20261209.md)。GDN A2 不在本轮守护范围内。
 `kda_gate_bwd_post` 和 `kda_gate_bwd_post_varlen` 是未单列守护的内部后处理入口。
 本轮按要求保留 A5 recompute 的 711 条遗留，不复测、不恢复其 CI 登记。
