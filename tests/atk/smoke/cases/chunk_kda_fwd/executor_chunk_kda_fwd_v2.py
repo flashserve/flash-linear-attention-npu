@@ -60,8 +60,9 @@ def _forward_reference(inputs, spec, role):
     output = torch.empty_like(values)
     for b, seq, chunk, start, end in spans:
         region = (b, slice(None), slice(start, end))
-        previous = state[seq].to(weights.dtype)
-        history[b, chunk] = previous
+        # A same-dtype .to() can alias state[seq], which is updated before output.
+        history[b, chunk] = state[seq]
+        previous = history[b, chunk]
         updated = values[region].to(compute_dtype) - weights[region].to(compute_dtype) @ previous.to(compute_dtype)
         v_new[region] = updated
         rounded = v_new[region].to(compute_dtype)
