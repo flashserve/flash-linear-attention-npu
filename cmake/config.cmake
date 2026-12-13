@@ -229,6 +229,13 @@ if (BUILD_OPEN_PROJECT)
 
     string(REPLACE "," ";" ASCEND_OP_NAME "${ASCEND_OP_NAME}")
 
+    # Direct-invoke CATLASS binaries are embedded in the op_api library.
+    # A package containing only this operator has no GE kernel to prepare.
+    if(ASCEND_OP_NAME STREQUAL "glm_kda_recover_ssm")
+        set(FLA_EMBEDDED_DSL_ONLY ON)
+        set(ENABLE_OPS_KERNEL OFF)
+    endif()
+
     if (NOT PREPARE_BUILD AND ENABLE_OPS_KERNEL)
         if (TILING_KEY)
             string(REPLACE ";" "::" EP_TILING_KEY "${TILING_KEY}")

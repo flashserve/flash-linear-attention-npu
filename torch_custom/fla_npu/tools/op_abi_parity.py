@@ -147,8 +147,8 @@ def schema_calls(text: str) -> list[dict]:
             if len(pieces) != 2:
                 raise RuntimeError(f"{match.group(1)}: bad parameter {param!r}")
             declared = pieces[0].strip()
-            if declared.startswith("Tensor("):  # Tensor(a!) -> Tensor
-                declared = "Tensor"
+            # Remove the alias annotation while preserving an optional tensor's '?'.
+            declared = re.sub(r"^Tensor\([^)]*\)", "Tensor", declared)
             inputs.append((pieces[1].strip(), declared))
         outputs = [piece.strip() for piece in
                    split_params(tail.split("->", 1)[1].strip().strip("()"))

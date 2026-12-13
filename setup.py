@@ -350,6 +350,16 @@ def _validate_staged_opp(vendor_dir):
             "op_impl/ai_core/tbe/kernel/config/*/binary_info_config.json",
         ),
     }
+    if os.environ.get("FLA_NPU_OPS", "").strip() == "glm_kda_recover_ssm":
+        # This operator dispatches CATLASS ELF images embedded in its op_api library.
+        library = vendor_dir / "op_api/lib/libcust_opapi.so"
+        if library.is_file():
+            sections = subprocess.check_output(["readelf", "-WS", str(library)], text=True)
+            if ".fla_glm_kda " not in sections:
+                raise RuntimeError("Missing GLM RecoverSSM device code in the op_api library")
+        del required_groups["AI Core kernel object"]
+        del required_groups["binary info config"]
+        required_groups["GLM RecoverSSM ACLNN header"] = ("op_api/include/*/aclnn_glm_kda_recover_ssm.h",)
     missing = [
         description
         for description, patterns in required_groups.items()

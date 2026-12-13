@@ -1,0 +1,23 @@
+name: "glm_kda_recover_ssm"
+api: "pytorch"
+api_type: "executor_glm_kda_recover_ssm"
+version: "v2.1"
+generate: "generator_glm_kda_recover_ssm"
+dtype_numbers: 15
+extra_numbers: 0
+standard: {"acc":"mixed_tolerance_bm","perf":"not_key"}
+inputs:
+  - {"name":"hidden","type":"tensor","required":true,"dtypes":{"values":["bf16"]},"ranges":{"valid":{"values":[[-0.1,0.1]]},"invalid":{"values":[]}},"shapes":{"dim_numbers":{"values":[1]},"dim_values":{"values":[1]}}}
+  - {"name":"in_weight","type":"tensor","required":true,"dtypes":{"values":["bf16"]},"ranges":{"valid":{"values":[[-0.1,0.1]]},"invalid":{"values":[]}},"shapes":{"dim_numbers":{"values":[1]},"dim_values":{"values":[1]}}}
+  - {"name":"decay_b","type":"tensor","required":true,"dtypes":{"values":["bf16"]},"ranges":{"valid":{"values":[[-0.1,0.1]]},"invalid":{"values":[]}},"shapes":{"dim_numbers":{"values":[1]},"dim_values":{"values":[1]}}}
+  - {"name":"gate_b","type":"tensor","required":true,"dtypes":{"values":["bf16"]},"ranges":{"valid":{"values":[[-0.1,0.1]]},"invalid":{"values":[]}},"shapes":{"dim_numbers":{"values":[1]},"dim_values":{"values":[1]}}}
+  - {"name":"conv_weight","type":"tensor","required":true,"dtypes":{"values":["fp32"]},"ranges":{"valid":{"values":[[-0.1,0.1]]},"invalid":{"values":[]}},"shapes":{"dim_numbers":{"values":[1]},"dim_values":{"values":[1]}}}
+  - {"name":"a_log","type":"tensor","required":true,"dtypes":{"values":["fp32"]},"ranges":{"valid":{"values":[[-0.1,0.1]]},"invalid":{"values":[]}},"shapes":{"dim_numbers":{"values":[1]},"dim_values":{"values":[1]}}}
+  - {"name":"dt_bias","type":"tensor","required":true,"dtypes":{"values":["fp32"]},"ranges":{"valid":{"values":[[-0.1,0.1]]},"invalid":{"values":[]}},"shapes":{"dim_numbers":{"values":[1]},"dim_values":{"values":[1]}}}
+  - {"name":"norm_weight","type":"tensor","required":true,"dtypes":{"values":["fp32"]},"ranges":{"valid":{"values":[[0.8,1.2]]},"invalid":{"values":[]}},"shapes":{"dim_numbers":{"values":[1]},"dim_values":{"values":[1]}}}
+  - {"name":"out_weight","type":"tensor","required":true,"dtypes":{"values":["bf16"]},"ranges":{"valid":{"values":[[-0.1,0.1]]},"invalid":{"values":[]}},"shapes":{"dim_numbers":{"values":[1]},"dim_values":{"values":[1]}}}
+  - {"name":"conv_state","type":"tensor","required":true,"dtypes":{"values":["bf16"]},"ranges":{"valid":{"values":[[-0.1,0.1]]},"invalid":{"values":[]}},"shapes":{"dim_numbers":{"values":[1]},"dim_values":{"values":[1]}}}
+  - {"name":"checkpoint","type":"tensor","required":true,"dtypes":{"values":["fp32"]},"ranges":{"valid":{"values":[[-0.1,0.1]]},"invalid":{"values":[]}},"shapes":{"dim_numbers":{"values":[1]},"dim_values":{"values":[1]}}}
+  - {"name":"correction","type":"tensor","required":true,"dtypes":{"values":["fp32"]},"ranges":{"valid":{"values":[[-0.1,0.1]]},"invalid":{"values":[]}},"shapes":{"dim_numbers":{"values":[1]},"dim_values":{"values":[1]}}}
+  - {"name":"key_gate","type":"tensor","required":true,"dtypes":{"values":["bf16"]},"ranges":{"valid":{"values":[[-0.1,0.1]]},"invalid":{"values":[]}},"shapes":{"dim_numbers":{"values":[1]},"dim_values":{"values":[1]}}}
+  - {"name":"scenario","type":"attr","required":true,"dtypes":{"values":["int"]},"ranges":{"valid":{"values":[0,1,2,3]},"invalid":{"values":[]}}}

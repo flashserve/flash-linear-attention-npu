@@ -732,7 +732,7 @@ target_link_libraries(
 
 target_link_libraries(
     cust_opmaster
-    PUBLIC ${OPHOST_NAME}_tiling_obj
+    PUBLIC $<$<TARGET_EXISTS:${OPHOST_NAME}_tiling_obj>:${OPHOST_NAME}_tiling_obj>
     PUBLIC $<$<TARGET_EXISTS:${COMMON_NAME}_obj>:${COMMON_NAME}_obj>
     PRIVATE $<$<BOOL:${BUILD_WITH_INSTALLED_DEPENDENCY_CANN_PKG}>:$<BUILD_INTERFACE:optiling>>
 )
@@ -1044,17 +1044,14 @@ if (BUILD_OPEN_PROJECT)
     add_custom_target(prepare_build ALL)
     add_custom_target(generate_compile_cmd ALL)
     add_custom_target(generate_ops_info ALL)
-    add_dependencies(prepare_build generate_transformer_adapt_py generate_compile_cmd)
+    if(NOT FLA_EMBEDDED_DSL_ONLY)
+        add_dependencies(prepare_build generate_transformer_adapt_py generate_compile_cmd)
 
-    foreach (compute_unit ${ASCEND_COMPUTE_UNIT})
-        add_compile_cmd_target(
-                COMPUTE_UNIT ${compute_unit}
-        )
-
-        add_ops_info_target(
-                COMPUTE_UNIT ${compute_unit}
-        )
-    endforeach ()
+        foreach (compute_unit ${ASCEND_COMPUTE_UNIT})
+            add_compile_cmd_target(COMPUTE_UNIT ${compute_unit})
+            add_ops_info_target(COMPUTE_UNIT ${compute_unit})
+        endforeach ()
+    endif()
 else()
     add_dependencies(tbe_ops_json_info generate_transformer_adapt_py)
 endif ()

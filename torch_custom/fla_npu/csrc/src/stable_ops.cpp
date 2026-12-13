@@ -43,6 +43,8 @@
 #include "stable_fast_gelu_custom.cpp"
 #include "stable_fast_gelu_custom_backward.cpp"
 #include "stable_kda_gate_cumsum.cpp"
+#include "stable_glm_kda_recover_ssm.cpp"
+#include "stable_glm_kda_recover_ssm_prepared.cpp"
 #include "stable_merge_fwd_bwd_kernel.cpp"
 #include "stable_pre_process_fwd_kernel_merged.cpp"
 #include "stable_prepare_wy_repr_bwd.cpp"
@@ -101,6 +103,8 @@ static void register_schemas(StableLibrary& m) {
   m.def(kSchema_npu_fast_gelu_custom);
   m.def(kSchema_npu_fast_gelu_custom_backward);
   m.def(kSchema_kda_gate_cumsum);
+  m.def(kSchemaGlmKdaRecoverSsm);
+  m.def(kSchemaGlmKdaRecoverSsmPrepared);
   m.def(kSchema_chunk_kda_bwd_intra);
   m.def(kSchema_chunk_kda_bwd_prepare);
   m.def(kSchema_chunk_kda_bwd_finalize);
@@ -150,6 +154,10 @@ static void register_implementations(StableLibrary& m) {
              run_npu_fast_gelu_custom_backward>);
   m.impl("npu_kda_gate_cumsum",
          &fla_npu_stable::stable::boxed_adapter<run_npu_kda_gate_cumsum>);
+  m.impl("npu_glm_kda_recover_ssm",
+         &fla_npu_stable::stable::boxed_adapter<run_glm_kda_recover_ssm>);
+  m.impl("npu_glm_kda_recover_ssm_prepared",
+         &fla_npu_stable::stable::boxed_adapter<run_glm_kda_recover_ssm_prepared>);
   m.impl("npu_chunk_kda_bwd_intra",
          &fla_npu_stable::stable::boxed_adapter<run_npu_chunk_kda_bwd_intra>);
   m.impl("npu_chunk_kda_bwd_prepare",
