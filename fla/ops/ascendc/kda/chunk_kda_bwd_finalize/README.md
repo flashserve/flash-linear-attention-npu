@@ -14,7 +14,7 @@ A2/A3 的 Python `npu_chunk_kda_bwd` 和 `aclnnChunkKdaBwd` 接口保持不变�
 
 - 独立 Finalize 在 A2（Ascend910B）、A3（Ascend910_93）和 A5（Ascend950）支持 GVA。
   Q/K 头数均为 HK，V 头数为 HV，要求 HK > 0 且 HV 为 HK 的 1–16 倍。
-- A6 Ascend960DT（DAV_9201）源码路径要求 HV=HK，设备验证状态见 [开发验证记录](docs/validation.md)。
+- A6 Ascend960DT（DAV_9201）源码路径要求 HV=HK，设备验证仍待补充。
 - 各平台均要求连续输入、K=V=128、chunk_size=64，支持定长及变长序列。
 - q/k/v 及 dq/dk/dv 为 BF16；raw_g 与 beta 独立支持 BF16/FP32，dg/db 分别跟随
   raw_g/beta 的 dtype；A_log/dt_bias 及 dA/dbias 固定 FP32。

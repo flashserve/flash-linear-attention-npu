@@ -101,8 +101,7 @@ A2/A3 总接口按原始 beta dtype 分配 db，通过现有 model_layout 调用
 仅最终 pack/store 使用输出类型。独立 Finalize API 继续要求 db dtype 与其 beta 输入一致；
 新增组合只供融合 sigmoid 的总接口路径使用。
 
-See the [arch22 implementation notes](GVA_IMPLEMENTATION_NOTES.md),
-[API contract](api.md), and [A2 validation records](validation.md).
+See the [API contract](api.md) for the public interface details.
 
 ## A5 块内梯度精度
 
