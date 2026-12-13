@@ -152,7 +152,9 @@ python -u tests/atk/chunk_kda_bwd_finalize/scripts/finalize_a6_smoke.py
 ```
 
 Device compilation, intermediate Stage capture, calibrated value ranges,
-three-seed ATK acceptance and performance remain pending. The original ATK CPU
+three-seed ATK acceptance and performance remain pending. See the operator's
+[validation record](../../../fla/ops/ascendc/kda/chunk_kda_bwd_finalize/docs/validation.md)
+for the exact local checks and remaining device work. The original ATK CPU
 placeholder remains unchanged and must not be used to accept A6 accuracy.
 
 The A6 Local path follows the rebased A5 FP32 NZ implementation: causal K
