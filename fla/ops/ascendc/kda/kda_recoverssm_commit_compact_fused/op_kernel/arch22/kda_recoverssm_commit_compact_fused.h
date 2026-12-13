@@ -137,12 +137,22 @@ public:
             work += data_.groups;
             if (stagedConv) {
                 // 两份源窗口都搬入 UB 后再写 GM，确保原地提交时仍能取得原始数据。
-                Sync<HardEvent::MTE2_MTE3>();
+                {
+                    const auto eventId = pipe_.AllocEventID<HardEvent::MTE2_MTE3>();
+                    SetFlag<HardEvent::MTE2_MTE3>(eventId);
+                    WaitFlag<HardEvent::MTE2_MTE3>(eventId);
+                    pipe_.ReleaseEventID<HardEvent::MTE2_MTE3>(eventId);
+                }
                 if (boundary >= 0) {
                     StageConvWindow<false>(layer, boundary, 0, rowStart, true);
                 }
                 StageConvWindow<false>(layer, destination, 0, rowStart);
-                Sync<HardEvent::MTE3_MTE2>();
+                {
+                    const auto eventId = pipe_.AllocEventID<HardEvent::MTE3_MTE2>();
+                    SetFlag<HardEvent::MTE3_MTE2>(eventId);
+                    WaitFlag<HardEvent::MTE3_MTE2>(eventId);
+                    pipe_.ReleaseEventID<HardEvent::MTE3_MTE2>(eventId);
+                }
             } else {
                 Compact(layer, source, destination, boundary, tokens, current.boundaryStep, lane);
             }
@@ -153,15 +163,6 @@ public:
     }
 
 private:
-    // 用临时事件 ID 同步生产流水与消费流水。
-    template <HardEvent Event> __aicore__ inline void Sync()
-    {
-        const auto event = pipe_.AllocEventID<Event>();
-        SetFlag<Event>(event);
-        WaitFlag<Event>(event);
-        pipe_.ReleaseEventID<Event>(event);
-    }
-
     struct AssignedWork {
         uint64_t layer;
         uint64_t request;
@@ -397,7 +398,12 @@ private:
     // 等待状态 DMA 完成，将长窗口的 BF16 输入展开到 FP32 工作状态块。
     __aicore__ inline void FinishStateLoad(LocalTensor<float> destination)
     {
-        Sync<HardEvent::MTE2_V>();
+        {
+            const auto eventId = pipe_.AllocEventID<HardEvent::MTE2_V>();
+            SetFlag<HardEvent::MTE2_V>(eventId);
+            WaitFlag<HardEvent::MTE2_V>(eventId);
+            pipe_.ReleaseEventID<HardEvent::MTE2_V>(eventId);
+        }
         if constexpr (std::is_same_v<State, bfloat16_t>) {
             CastState<false>(destination, PackedInput(destination));
         }
@@ -411,12 +417,27 @@ private:
         GlobalTensor<State> destination;
         destination.SetGlobalBuffer(reinterpret_cast<__gm__ State *>(address));
         if constexpr (WaitForVector) {
-            Sync<HardEvent::V_MTE3>();
-            Sync<HardEvent::MTE2_MTE3>();
+            {
+                const auto eventId = pipe_.AllocEventID<HardEvent::V_MTE3>();
+                SetFlag<HardEvent::V_MTE3>(eventId);
+                WaitFlag<HardEvent::V_MTE3>(eventId);
+                pipe_.ReleaseEventID<HardEvent::V_MTE3>(eventId);
+            }
+            {
+                const auto eventId = pipe_.AllocEventID<HardEvent::MTE2_MTE3>();
+                SetFlag<HardEvent::MTE2_MTE3>(eventId);
+                WaitFlag<HardEvent::MTE2_MTE3>(eventId);
+                pipe_.ReleaseEventID<HardEvent::MTE2_MTE3>(eventId);
+            }
         }
         TransferState<false>(destination, source, data_.rowsPerAiv, stateLayout_);
         if constexpr (WaitForWrite) {
-            Sync<HardEvent::MTE3_S>();
+            {
+                const auto eventId = pipe_.AllocEventID<HardEvent::MTE3_S>();
+                SetFlag<HardEvent::MTE3_S>(eventId);
+                WaitFlag<HardEvent::MTE3_S>(eventId);
+                pipe_.ReleaseEventID<HardEvent::MTE3_S>(eventId);
+            }
         }
     }
 
@@ -426,7 +447,12 @@ private:
     {
         if constexpr (std::is_same_v<State, bfloat16_t>) {
             // MTE3 可能仍在读取共享快照及转换缓冲区。
-            Sync<HardEvent::MTE3_V>();
+            {
+                const auto eventId = pipe_.AllocEventID<HardEvent::MTE3_V>();
+                SetFlag<HardEvent::MTE3_V>(eventId);
+                WaitFlag<HardEvent::MTE3_V>(eventId);
+                pipe_.ReleaseEventID<HardEvent::MTE3_V>(eventId);
+            }
             auto packed = boundary_.Get<State>();
             CastState<true>(source, packed);
             WriteState<WaitForWrite>(block, head, rowStart, packed);
@@ -679,7 +705,12 @@ private:
         if constexpr (std::is_same_v<State, bfloat16_t>) {
             if (UsesPackedStateSlots()) {
                 if (item.boundary >= 0) {
-                    Sync<HardEvent::MTE3_V>();
+                    {
+                        const auto eventId = pipe_.AllocEventID<HardEvent::MTE3_V>();
+                        SetFlag<HardEvent::MTE3_V>(eventId);
+                        WaitFlag<HardEvent::MTE3_V>(eventId);
+                        pipe_.ReleaseEventID<HardEvent::MTE3_V>(eventId);
+                    }
                 }
                 auto packed = PackedStateSlot(Slot);
                 CastState<true>(live, packed);
@@ -709,7 +740,12 @@ private:
             }
         }
         if (!stagedConv) {
-            Sync<HardEvent::MTE3_S>();
+            {
+                const auto eventId = pipe_.AllocEventID<HardEvent::MTE3_S>();
+                SetFlag<HardEvent::MTE3_S>(eventId);
+                WaitFlag<HardEvent::MTE3_S>(eventId);
+                pipe_.ReleaseEventID<HardEvent::MTE3_S>(eventId);
+            }
         }
     }
 
@@ -737,7 +773,12 @@ private:
                 const uint32_t count = remaining < data_.tokensPerSlot ? remaining : data_.tokensPerSlot;
                 const uint32_t nextStart = start + count;
                 if (start != 0) {
-                    Sync<HardEvent::MTE2_V>();
+                    {
+                        const auto eventId = pipe_.AllocEventID<HardEvent::MTE2_V>();
+                        SetFlag<HardEvent::MTE2_V>(eventId);
+                        WaitFlag<HardEvent::MTE2_V>(eventId);
+                        pipe_.ReleaseEventID<HardEvent::MTE2_V>(eventId);
+                    }
                 }
                 const uint32_t nextSlot = inputSlot ^ 1U;
                 if (nextStart < tokens) {
@@ -747,7 +788,12 @@ private:
                 } else if (head + 1 < data_.heads) {
                     // 上一头写回完成之后才可复用另一侧状态槽。
                     if (head != 0) {
-                        Sync<HardEvent::MTE3_MTE2>();
+                        {
+                            const auto eventId = pipe_.AllocEventID<HardEvent::MTE3_MTE2>();
+                            SetFlag<HardEvent::MTE3_MTE2>(eventId);
+                            WaitFlag<HardEvent::MTE3_MTE2>(eventId);
+                            pipe_.ReleaseEventID<HardEvent::MTE3_MTE2>(eventId);
+                        }
                     }
                     LoadHead(item, head + 1, rowStart, liveSlot ^ 1U, nextSlot);
                 }
@@ -760,7 +806,12 @@ private:
                 } else {
                     ReplayToken(live, key, gate, correction, start, count, item.boundary, item.boundaryStep, head, rowStart);
                 }
-                Sync<HardEvent::V_MTE2>();
+                {
+                    const auto eventId = pipe_.AllocEventID<HardEvent::V_MTE2>();
+                    SetFlag<HardEvent::V_MTE2>(eventId);
+                    WaitFlag<HardEvent::V_MTE2>(eventId);
+                    pipe_.ReleaseEventID<HardEvent::V_MTE2>(eventId);
+                }
                 inputSlot = nextSlot;
                 start = nextStart;
             }
@@ -773,7 +824,12 @@ private:
             }
             StoreState<false>(item.destination, head, rowStart, live);
         }
-        Sync<HardEvent::MTE3_S>();
+        {
+            const auto eventId = pipe_.AllocEventID<HardEvent::MTE3_S>();
+            SetFlag<HardEvent::MTE3_S>(eventId);
+            WaitFlag<HardEvent::MTE3_S>(eventId);
+            pipe_.ReleaseEventID<HardEvent::MTE3_S>(eventId);
+        }
     }
 
     // 重放到接受前缀末尾时，将 BF16 边界状态转为紧凑格式。
@@ -798,7 +854,12 @@ private:
                 }
             }
             StoreState<false>(boundary, head, rowStart, live);
-            Sync<HardEvent::MTE3_MTE2>();
+            {
+                const auto eventId = pipe_.AllocEventID<HardEvent::MTE3_MTE2>();
+                SetFlag<HardEvent::MTE3_MTE2>(eventId);
+                WaitFlag<HardEvent::MTE3_MTE2>(eventId);
+                pipe_.ReleaseEventID<HardEvent::MTE3_MTE2>(eventId);
+            }
         }
     }
 
@@ -812,7 +873,12 @@ private:
         for (uint32_t token = 0; token < count; ++token) {
             if (item.boundary >= 0 && start + token == item.boundaryStep) {
                 // 后缀计算期间在原状态槽保留边界状态。
-                Sync<HardEvent::MTE3_V>();
+                {
+                    const auto eventId = pipe_.AllocEventID<HardEvent::MTE3_V>();
+                    SetFlag<HardEvent::MTE3_V>(eventId);
+                    WaitFlag<HardEvent::MTE3_V>(eventId);
+                    pipe_.ReleaseEventID<HardEvent::MTE3_V>(eventId);
+                }
                 auto result = boundary_.Get<float>();
                 ReplayOneToken(result, live, key[token * KeyDim], gate[token * KeyDim], correction[token * rows]);
                 live = result;
@@ -839,7 +905,12 @@ private:
             return;
         }
         // live 保留边界状态，后缀使用备用 FP32 槽。
-        Sync<HardEvent::MTE3_V>();
+        {
+            const auto eventId = pipe_.AllocEventID<HardEvent::MTE3_V>();
+            SetFlag<HardEvent::MTE3_V>(eventId);
+            WaitFlag<HardEvent::MTE3_V>(eventId);
+            pipe_.ReleaseEventID<HardEvent::MTE3_V>(eventId);
+        }
         auto final = boundary_.Get<float>();
         ReplayOneToken(final, live, key[cut * KeyDim], gate[cut * KeyDim], correction[cut * rows]);
         for (uint32_t t = cut + 1; t < tokens; ++t) {
@@ -998,13 +1069,28 @@ private:
             boundarySrc.SetGlobalBuffer(src + (boundaryStep - 1) * channels);
             boundaryDst.SetGlobalBuffer(base + boundary * stride);
             DataCopyPad(boundaryWindow, boundarySrc, params, {false, 0, 0, 0});
-            Sync<HardEvent::MTE2_MTE3>();
+            {
+                const auto eventId = pipe_.AllocEventID<HardEvent::MTE2_MTE3>();
+                SetFlag<HardEvent::MTE2_MTE3>(eventId);
+                WaitFlag<HardEvent::MTE2_MTE3>(eventId);
+                pipe_.ReleaseEventID<HardEvent::MTE2_MTE3>(eventId);
+            }
             DataCopyPad(boundaryDst, boundaryWindow, params);
         } else {
-            Sync<HardEvent::MTE2_MTE3>();
+            {
+                const auto eventId = pipe_.AllocEventID<HardEvent::MTE2_MTE3>();
+                SetFlag<HardEvent::MTE2_MTE3>(eventId);
+                WaitFlag<HardEvent::MTE2_MTE3>(eventId);
+                pipe_.ReleaseEventID<HardEvent::MTE2_MTE3>(eventId);
+            }
         }
         DataCopyPad(finalDst, finalWindow, params);
-        Sync<HardEvent::MTE3_MTE2>();
+        {
+            const auto eventId = pipe_.AllocEventID<HardEvent::MTE3_MTE2>();
+            SetFlag<HardEvent::MTE3_MTE2>(eventId);
+            WaitFlag<HardEvent::MTE3_MTE2>(eventId);
+            pipe_.ReleaseEventID<HardEvent::MTE3_MTE2>(eventId);
+        }
     }
 
     // 将一块按步长寻址的卷积历史读入 UB，并写到目标窗口的对应位置。
@@ -1027,11 +1113,21 @@ private:
             for (uint32_t t = 0; t < count; ++t) {
                 DataCopyPad(temp[t * rowPitch], src[t * tokenStride], params, {false, 0, 0, 0});
             }
-            Sync<HardEvent::MTE2_MTE3>();
+            {
+                const auto eventId = pipe_.AllocEventID<HardEvent::MTE2_MTE3>();
+                SetFlag<HardEvent::MTE2_MTE3>(eventId);
+                WaitFlag<HardEvent::MTE2_MTE3>(eventId);
+                pipe_.ReleaseEventID<HardEvent::MTE2_MTE3>(eventId);
+            }
             for (uint32_t t = 0; t < count; ++t) {
                 DataCopyPad(dst[t * tokenStride], temp[t * rowPitch], params);
             }
-            Sync<HardEvent::MTE3_MTE2>();
+            {
+                const auto eventId = pipe_.AllocEventID<HardEvent::MTE3_MTE2>();
+                SetFlag<HardEvent::MTE3_MTE2>(eventId);
+                WaitFlag<HardEvent::MTE3_MTE2>(eventId);
+                pipe_.ReleaseEventID<HardEvent::MTE3_MTE2>(eventId);
+            }
             return;
         }
         for (uint32_t channel = 0; channel < channels; ++channel) {
@@ -1045,9 +1141,19 @@ private:
             for (uint32_t item = 0; item < count; item += width) {
                 const uint64_t tokenOffset = item * tokenStride;
                 DataCopyPad(alignedSlot, src[tokenOffset], params, {false, 0, 0, 0});
-                Sync<HardEvent::MTE2_MTE3>();
+                {
+                    const auto eventId = pipe_.AllocEventID<HardEvent::MTE2_MTE3>();
+                    SetFlag<HardEvent::MTE2_MTE3>(eventId);
+                    WaitFlag<HardEvent::MTE2_MTE3>(eventId);
+                    pipe_.ReleaseEventID<HardEvent::MTE2_MTE3>(eventId);
+                }
                 DataCopyPad(dst[tokenOffset], alignedSlot, params);
-                Sync<HardEvent::MTE3_MTE2>();
+                {
+                    const auto eventId = pipe_.AllocEventID<HardEvent::MTE3_MTE2>();
+                    SetFlag<HardEvent::MTE3_MTE2>(eventId);
+                    WaitFlag<HardEvent::MTE3_MTE2>(eventId);
+                    pipe_.ReleaseEventID<HardEvent::MTE3_MTE2>(eventId);
+                }
             }
         }
     }

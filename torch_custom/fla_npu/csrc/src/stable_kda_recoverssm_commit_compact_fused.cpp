@@ -1,12 +1,13 @@
 // Torch 2.9's boxed Stable ABI accepts individual Tensor arguments but has
 // no list handle. The public Tensor[] dispatcher forwards one row per layer
 // here. Native code owns the real tensor handles until it builds five lists.
-#include "stable/at_facade.h"
+#include "stable/acl_meta.h"
 #include "stable/boxed.h"
 #include "stable/exec.h"
 
 #include <array>
 #include <dlfcn.h>
+#include <memory>
 #include <optional>
 #include <unordered_map>
 #include <vector>
@@ -57,6 +58,22 @@ constexpr const char* kSchema_kda_recoverssm_commit_compact_fused =
     "Tensor[] normalized_key, Tensor[] decay, Tensor state_indices, Tensor commit_lens, Tensor final_state_indices, "
     "Tensor? state_commit_lens, Tensor? boundary_commit_lens, Tensor? boundary_state_indices, "
     "Tensor? boundary_recovery_lens, bool align_mode, int null_block_id, int stream) -> ()";
+
+// Declare the ABI version used to box the list, independently of the old
+// headers used by all the scalar/tensor registrations in this library.
+class KdaListRegistration {
+ public:
+  explicit KdaListRegistration(const char* ns) {
+    TORCH_ERROR_CODE_CHECK(aoti_torch_library_init_impl(ns, "PrivateUse1", __FILE__, __LINE__, &handle_));
+  }
+  ~KdaListRegistration() { aoti_torch_delete_library_object(handle_); }
+  void impl(const char* name, fla_npu_stable::stable::KdaListShims::Boxed fn) {
+    constexpr uint64_t torch210 = (2ULL << 56) | (10ULL << 48);
+    TORCH_ERROR_CODE_CHECK(fla_npu_stable::stable::KdaListShims::get().reg(handle_, name, fn, torch210));
+  }
+ private:
+  TorchLibraryHandle handle_{};
+};
 
 std::tuple<> kda_collect_layer(Tensor anchor, int64_t call, KdaOptional conv, KdaOptional state,
                               KdaOptional correction, KdaOptional key, KdaOptional decay) {
@@ -165,20 +182,4 @@ std::tuple<> kda_launch_layers(
       std::move(pages[3]), std::move(pages[4]), state_indices, commit_lens, final_state_indices, state_commit_lens,
       boundary_commit_lens, boundary_state_indices, boundary_recovery_lens, align_mode, null_block_id, stream);
 }
-
-// Declare the ABI version used to box the list, independently of the old
-// headers used by all the scalar/tensor registrations in this library.
-class KdaListRegistration {
- public:
-  explicit KdaListRegistration(const char* ns) {
-    TORCH_ERROR_CODE_CHECK(aoti_torch_library_init_impl(ns, "PrivateUse1", __FILE__, __LINE__, &handle_));
-  }
-  ~KdaListRegistration() { aoti_torch_delete_library_object(handle_); }
-  void impl(const char* name, fla_npu_stable::stable::KdaListShims::Boxed fn) {
-    constexpr uint64_t torch210 = (2ULL << 56) | (10ULL << 48);
-    TORCH_ERROR_CODE_CHECK(fla_npu_stable::stable::KdaListShims::get().reg(handle_, name, fn, torch210));
-  }
- private:
-  TorchLibraryHandle handle_{};
-};
 }  // namespace

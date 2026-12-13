@@ -164,7 +164,7 @@ def adapter_signatures(text: str) -> dict[str, list[tuple[str, str]]]:
 
     found: dict[str, list[tuple[str, str]]] = {}
     pattern = re.compile(
-        r"^(?:[\w:<>,\s\*&]*?)\b((?:run|boxed)_[a-z0-9_]+)\s*\(([^;{}]*?)\)\s*\{",
+        r"^(?:[\w:<>,\s\*&]*?)\b((?:run|boxed)_[a-z0-9_]+)\s*\((.*?)\)\s*\{",
         re.S | re.M)
     for match in pattern.finditer(text):
         params = []

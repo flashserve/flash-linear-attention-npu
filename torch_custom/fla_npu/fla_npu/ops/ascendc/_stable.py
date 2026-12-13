@@ -734,15 +734,13 @@ def npu_kda_recoverssm_commit_compact_fused(
     """Replay the accepted records and compact the supplied convolution and state pages in place."""
     conv, state = list(conv), list(state)
     for page in itertools.chain(conv, state):
-        if page.requires_grad:
-            _refuse_grad_state("npu_kda_recoverssm_commit_compact_fused", page)
+        _refuse_grad_state("npu_kda_recoverssm_commit_compact_fused", page)
     _op("npu_kda_recoverssm_commit_compact_fused")(
         conv, state, list(correction), list(normalized_key), list(decay),
         state_indices, commit_lens, final_state_indices, state_commit_lens,
         boundary_commit_lens, boundary_state_indices, boundary_recovery_lens,
         align_mode, null_block_id, _current_stream_ptr())
-    import torch
-    torch.autograd.graph.increment_version(conv + state)
+    _increment_version()(conv + state)
 
 
 # ---------------------------------------------------------------------------
