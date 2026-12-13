@@ -57,6 +57,18 @@ aclnnStatus aclnnKdaRecoverssmCommitCompactFused(
 
 Python 的五个序列分别映射到五个 ACLNN 列表。普通模式可将四个可选指针全部传 NULL；对齐模式四项必须齐全。C 调用方显式传 alignMode、nullBlockId。查询成功后按 workspaceSize 准备工作区，在指定 stream 调用执行入口。
 
+## ACLNN 返回值
+
+| 返回值 | 含义 |
+| --- | --- |
+| `ACLNN_SUCCESS` | 工作区查询或执行提交成功。S=0 时返回空执行器。 |
+| `ACLNN_ERR_PARAM_NULLPTR`（161001） | 必选列表、列表成员或请求向量为空，或对齐模式缺少任一计划向量。 |
+| `ACLNN_ERR_PARAM_INVALID`（161002） | 层数、形状、dtype、格式、stride、可写视图或设备约束不满足，或执行器工作区超过 200 MiB。 |
+| `ACLNN_ERR_RUNTIME_ERROR` | 当前设备查询失败，或地址属性查询返回无效参数以外的运行时错误。 |
+| `ACLNN_ERR_INNER_CREATE_EXECUTOR`、`ACLNN_ERR_INNER_NULLPTR` | 创建执行器或构建内部张量视图失败。 |
+
+内核入队失败时返回入队状态。执行入口返回 `CommonOpExecutorRun` 的状态。设备向量中的块号和提交长度由调用方按下文约定生成，工作区查询不读取这些元素。
+
 ## 支持范围
 
 | 参数 | 形状与 dtype | 寻址 |
@@ -82,7 +94,7 @@ state、normalized_key、decay 的 K 轴和 correction 的 V 轴必须满足 str
 
 五个非空列表长度均为 D，按同一层序传入。每类缓存各层 shape、dtype 和各轴的元素 stride 相同，所有张量位于同一设备。每个列表以第 0 层为基准，ACLNN 在 workspace 查询阶段逐轴比较实际 stride，包括长度为 0 或 1 的轴。任一轴不一致时返回 ACLNN_ERR_PARAM_INVALID（161002），并报告参数名、层号、轴号、期望值与实际值。S=0 的只读页没有可访问元素；若描述符带底层存储地址，ACLNN 仍校验所属设备。全部参数校验通过后，S=0 返回 workspace 为 0 的空执行器，原位输出保留原值。五组列表作为动态输入下发，kernel 按层索引读取对应视图的逻辑首地址。各层可使用独立的存储地址和 storage offset；不同列表各自使用自己的 stride。conv 和 state 列表指向原位写回的页，另外三个列表只读。conv 和 state 每个可写视图内的逻辑元素必须对应不同存储位置。ACLNN 在提交前检查零步长及正步长导致的内部重叠。只读页仅允许在非尾轴使用广播步长。调用方保持底层存储有效到 stream 执行完成。
 
-R≥B，D、P、B、HK、HV、C、W 为正，K=V=128，HV 是 HK 的正整数倍，S≥0。对 hv 取 hk=hv//(HV//HK)。从源状态开始，按批内请求行 b 的记录重放：
+1≤D≤UINT32_MAX，R≥B>0，P、HK、HV 为正，1≤C,W≤INT32_MAX，K=V=128，HV 是 HK 的正整数倍，0≤S≤W。对 hv 取 hk=hv//(HV//HK)。从源状态开始，按批内请求行 b 的记录重放：
 
 ```text
 X[t+1,v,j] = X[t,v,j] * decay[b,hk,t,j] + correction[b,hv,t,v] * normalized_key[b,hk,t,j]
@@ -101,6 +113,8 @@ T=commit_lens[b]，0≤T≤S。T=0 或源/最终块号≤null_block_id 时跳过
 普通提交示例。此处底层卷积页是 PWC，因此对每一层交换最后两轴，保留原存储。
 
 ```python
+from fla_npu.ops.ascendc import kda_recoverssm_commit_compact_fused
+
 conv = [page.transpose(1, 2) for page in conv_pages_pwc]
 kda_recoverssm_commit_compact_fused(
     conv, state, correction, normalized_key, decay,
