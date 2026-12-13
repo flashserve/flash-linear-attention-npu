@@ -60,15 +60,18 @@ def _forward_reference(inputs, spec, role):
     output = torch.empty_like(values)
     for b, seq, chunk, start, end in spans:
         region = (b, slice(None), slice(start, end))
-        # A same-dtype .to() can alias state[seq], which is updated before output.
-        history[b, chunk] = state[seq]
-        previous = history[b, chunk]
+        previous = state[seq].to(weights.dtype)
+        history[b, chunk] = previous
         updated = values[region].to(compute_dtype) - weights[region].to(compute_dtype) @ previous.to(compute_dtype)
         v_new[region] = updated
         rounded = v_new[region].to(compute_dtype)
         last_gate = gate[b, :, end - 1].to(compute_dtype)
         state[seq] = exp(last_gate).unsqueeze(-1) * state[seq] + keys[region].to(compute_dtype).transpose(-1, -2) @ rounded
-        output[region] = queries[region].to(compute_dtype) @ previous.to(compute_dtype) + scores[region][..., :end-start].to(compute_dtype) @ rounded
+        # In FP64, previous can alias the state just updated. Read the saved chunk input.
+        output[region] = (
+            queries[region].to(compute_dtype) @ history[b, chunk].to(compute_dtype)
+            + scores[region][..., :end-start].to(compute_dtype) @ rounded
+        )
 
     if spec["state_v_first"]:
         state = state.transpose(-1, -2)
