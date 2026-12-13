@@ -1,6 +1,9 @@
-#include "../kda_input_types.h"
+// 校验可写视图和请求描述符，再构造并运行 ACLNN 执行器。
+
 #include "../../op_kernel/kda_recoverssm_commit_compact_fused_tiling.h"
 #include "acl/acl_rt.h"
+#include <algorithm>
+#include <array>
 #include <limits>
 #include <string>
 #include <initializer_list>
@@ -20,12 +23,119 @@ namespace
 {
 constexpr const char *OP_NAME = "aclnnKdaRecoverssmCommitCompactFused";
 
+// 若存在一组非零且在形状范围内的索引差，使按步长计算的偏移差为零，则视图内部重叠。
+// 常见的规则步长通常在按步长排序并比较各轴跨度后即可判定。
+struct WriteAxis {
+    int64_t stride;
+    int64_t limit;
+};
+
+constexpr size_t MaxPageRank = 4;
+using WriteAxes = std::array<WriteAxis, MaxPageRank>;
+using WideOffset = __int128_t;
+
+// 求步长的最大公约数，用于排除不可能命中目标的偏移差。
+inline int64_t StrideGcd(int64_t left, int64_t right)
+{
+    while (right != 0) {
+        const int64_t remainder = left % right;
+        left = right;
+        right = remainder;
+    }
+    return left;
+}
+
+// 在除数为正时，对有符号偏移量的商向上取整。
+inline WideOffset CeilDiv(WideOffset a, int64_t positive)
+{
+    return a / positive + (a % positive > 0);
+}
+
+// 当正整数 a、m 互质时求 a 模 m 的逆元，并处理 m 等于 1 的情况。
+inline WideOffset InverseMod(int64_t a, int64_t m)
+{
+    WideOffset x = 1;
+    WideOffset y = 0;
+    while (m != 0) {
+        const int64_t q = a / m;
+        const int64_t r = a % m;
+        a = m;
+        m = r;
+        const WideOffset next = x - q * y;
+        x = y;
+        y = next;
+    }
+    return x;
+}
+
+// 查找能产生目标偏移且至少有一轴非零的有界索引差。
+inline bool HasOffsetDifference(const WriteAxes &axes, size_t rank, WideOffset target, bool nonzero)
+{
+    const WriteAxis axis = axes[rank - 1];
+    if (rank == 1) {
+        return target % axis.stride == 0 && target >= -WideOffset(axis.limit) * axis.stride &&
+               target <= WideOffset(axis.limit) * axis.stride && (nonzero || target != 0);
+    }
+    WideOffset span = 0;
+    int64_t pitchGcd = 0;
+    for (size_t i = 0; i + 1 < rank; ++i) {
+        span += WideOffset(axes[i].limit) * axes[i].stride;
+        pitchGcd = StrideGcd(pitchGcd, axes[i].stride);
+    }
+    const int64_t divisor = StrideGcd(axis.stride, pitchGcd);
+    if (target % divisor != 0) {
+        return false;
+    }
+    // 仅遍历使剩余偏移落在其他轴可达范围内、
+    // 且为这些轴步长最大公约数倍数的索引差。二维时可直接求解。
+    const int64_t period = pitchGcd / divisor;
+    const WideOffset low = std::max(-WideOffset(axis.limit), CeilDiv(target - span, axis.stride));
+    const WideOffset high = std::min(WideOffset(axis.limit), -CeilDiv(-target - span, axis.stride));
+    const WideOffset residue = (target / divisor % period) * InverseMod(axis.stride / divisor, period) % period;
+    for (WideOffset d = residue + CeilDiv(low - residue, period) * period; d <= high; d += period) {
+        if (HasOffsetDifference(axes, rank - 1, target - d * axis.stride, nonzero || d != 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 在步长维数和符号已校验后，检查可写视图内是否有不同元素指向同一地址。
+template <typename Shape, typename Strides>
+bool HasWriteOverlap(const Shape &shape, const Strides &strides)
+{
+    WriteAxes axes{};
+    size_t rank = 0;
+    for (size_t i = 0; i < shape.GetDimNum(); ++i) {
+        if (shape.GetDim(i) > 1) {
+            if (strides[i] == 0) {
+                return true;
+            }
+            axes[rank++] = {strides[i], shape.GetDim(i) - 1};
+        }
+    }
+    std::sort(axes.begin(), axes.begin() + rank, [](WriteAxis a, WriteAxis b) {
+        return a.stride < b.stride;
+    });
+    WideOffset span = 0;
+    size_t ambiguous = 0;
+    for (size_t i = 0; i < rank; ++i) {
+        if (axes[i].stride <= span) {
+            ambiguous = i + 1;
+        }
+        span += WideOffset(axes[i].limit) * axes[i].stride;
+    }
+    return ambiguous != 0 && HasOffsetDifference(axes, ambiguous, 0, false);
+}
+
+// 上报出错参数及原因，再返回 ACLNN 参数错误码。
 aclnnStatus Invalid(const std::string &name, const std::string &reason)
 {
     OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, name.c_str(), reason);
     return ACLNN_ERR_PARAM_INVALID;
 }
 
+// 将期望维度格式化为形状不匹配时的诊断信息。
 std::string ShapeText(std::initializer_list<int64_t> dims)
 {
     std::string text = "[";
@@ -38,11 +148,13 @@ std::string ShapeText(std::initializer_list<int64_t> dims)
     return text + "]";
 }
 
+// 从实际张量描述符取得并格式化逻辑视图形状。
 std::string ShapeText(const aclTensor *tensor)
 {
     return KdaRecoverssm::ActualShape(tensor->GetViewShape());
 }
 
+// 按该参数的约束校验数据类型和逻辑维度。
 aclnnStatus CheckTensor(const char *name, const aclTensor *tensor, std::initializer_list<int64_t> dims, const KdaRecoverssm::InputTypeRule &rule)
 {
     const auto dtype = tensor->GetDataType();
@@ -58,8 +170,8 @@ aclnnStatus CheckTensor(const char *name, const aclTensor *tensor, std::initiali
     return matches ? ACLNN_SUCCESS : Invalid(name, "Expected " + ShapeText(dims) + ", got " + ShapeText(tensor));
 }
 
-// The descriptor storage shape counts elements in the backing allocation. Validate
-// the entire strided view before forming its logical device address.
+// 存储描述符的形状用于计算底层内存可容纳的元素总数。
+// 在计算逻辑设备地址前，检查带步长的视图是否完全落在有效存储内。
 aclnnStatus CheckStorage(const char *name, const aclTensor *tensor, int32_t device, uint64_t bytes)
 {
     if (tensor->GetStorageFormat() != Format::FORMAT_ND) {
@@ -115,8 +227,9 @@ aclnnStatus CheckStorage(const char *name, const aclTensor *tensor, int32_t devi
     }
     return ACLNN_SUCCESS;
 }
-} // namespace
+} // 命名空间
 
+// 校验所有层的张量及请求向量，并准备原地执行。
 extern "C" aclnnStatus aclnnKdaRecoverssmCommitCompactFusedGetWorkspaceSize(
     const aclTensorList *conv, const aclTensorList *state, const aclTensorList *correction,
     const aclTensorList *normalizedKey, const aclTensorList *decay, const aclTensor *stateIndices,
@@ -204,11 +317,15 @@ extern "C" aclnnStatus aclnnKdaRecoverssmCommitCompactFusedGetWorkspaceSize(
             if (storage != ACLNN_SUCCESS) {
                 return storage;
             }
+            const auto &strides = page->GetViewStrides();
+            if (group != ConvRefInput && strides[ColumnAxis] != 1) {
+                return Invalid(names[group], "Layer " + std::to_string(layer) +
+                    ": expected last-axis stride 1, got " + std::to_string(strides[ColumnAxis]));
+            }
             if ((lists[group] == state || lists[group] == conv) &&
                 HasWriteOverlap(page->GetViewShape(), page->GetViewStrides())) {
                 return Invalid(names[group], "Overlapping writable elements at layer " + std::to_string(layer));
             }
-            const auto &strides = page->GetViewStrides();
             const auto &firstStrides = (*lists[group])[0]->GetViewStrides();
             for (size_t axis = 0; axis < strides.size(); ++axis) {
                 if (strides[axis] != firstStrides[axis]) {
@@ -240,7 +357,7 @@ extern "C" aclnnStatus aclnnKdaRecoverssmCommitCompactFusedGetWorkspaceSize(
             return storage;
         }
     }
-    // The same tensor shapes can select different request decoding and tiling.
+    // 即使张量形状相同，属性仍可能改变请求解码方式和 tiling 结果。
     L2_DFX_PHASE_1(aclnnKdaRecoverssmCommitCompactFused,
                    DFX_IN(conv, state, correction, normalizedKey, decay, stateIndices, commitLens, finalStateIndices,
                           requests[3], requests[4], requests[5], requests[6], alignMode, nullBlockId),
@@ -249,8 +366,8 @@ extern "C" aclnnStatus aclnnKdaRecoverssmCommitCompactFusedGetWorkspaceSize(
     if (!owner.get()) {
         return ACLNN_ERR_INNER_CREATE_EXECUTOR;
     }
-    // With no verify slots every valid request is empty. CANN cannot create
-    // an offset view into a zero-capacity allocation, even for zero elements.
+    // Verify 缓存槽数为 0 时，所有合法请求都为空。
+    // CANN 无法从零容量存储创建带偏移的视图，即使视图也没有元素。
     if (slots == 0) {
         *workspaceSize = 0;
         owner.ReleaseTo(executor);
@@ -269,6 +386,7 @@ extern "C" aclnnStatus aclnnKdaRecoverssmCommitCompactFusedGetWorkspaceSize(
     return ACLNN_SUCCESS;
 }
 
+// 使用调用方提供的 workspace 和设备流运行已准备好的算子。
 extern "C" aclnnStatus aclnnKdaRecoverssmCommitCompactFused(void *workspace, uint64_t workspaceSize,
                                                             aclOpExecutor *executor, aclrtStream stream)
 {

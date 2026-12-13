@@ -81,6 +81,13 @@ def check_rejected(kind, operator, pages, plan, options):
         dense.view(-1).copy_(state.flatten())
         pages[1][1] = dense
         reason = "layer 0 stride"
+    elif kind.startswith("tail-"):
+        group = {"tail-state": 1, "tail-correction": 2, "tail-key": 3, "tail-decay": 4}[kind]
+        if kind in ("tail-key", "tail-decay"):
+            pages[group] = [page[..., :1].expand_as(page) for page in pages[group]]
+        else:
+            pages[group] = [page.as_strided(page.shape, (*page.stride()[:-1], 2)) for page in pages[group]]
+        reason = "expected last-axis stride 1"
     elif kind == "mixed-dtype":
         pages[1][1] = state.flatten().bfloat16().view(state.shape)
         reason = "Layer 1"

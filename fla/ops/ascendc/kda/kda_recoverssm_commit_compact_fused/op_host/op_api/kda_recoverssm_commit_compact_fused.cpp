@@ -1,3 +1,5 @@
+// 为执行器绑定输入张量视图，并将原地执行的 AIV kernel 加入启动队列。
+
 #include "kda_recoverssm_commit_compact_fused.h"
 
 #include "../../op_kernel/kda_recoverssm_commit_compact_fused_tiling.h"
@@ -14,6 +16,7 @@ namespace l0op
 {
 OP_TYPE_REGISTER(KdaRecoverssmCommitCompactFused);
 
+// 保留逻辑形状、步长和存储偏移，并以逻辑形状作为 GE 看到的原始形状。
 static const aclTensor *ExecutorView(const aclTensor *input, aclOpExecutor *executor)
 {
     auto *view = executor->CreateView(input, input->GetViewShape(), input->GetStorageShape(),
@@ -27,6 +30,7 @@ static const aclTensor *ExecutorView(const aclTensor *input, aclOpExecutor *exec
     return view;
 }
 
+// 由执行器持有输入描述符，State 和 Conv 的输出与输入共享存储。
 aclnnStatus KdaRecoverssmCommitCompactFused(
     const aclTensorList *state, const aclTensorList *correction, const aclTensorList *conv,
     const aclTensorList *key, const aclTensorList *decay, const aclTensor *const *requests, bool alignMode,
@@ -69,4 +73,4 @@ aclnnStatus KdaRecoverssmCommitCompactFused(
     }
     return status;
 }
-} // namespace l0op
+} // 命名空间 l0op

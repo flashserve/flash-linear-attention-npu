@@ -1,3 +1,5 @@
+// 编译时为 AIV 入口选择 A2/A3 或 A5 实现。
+
 #include "kernel_tiling/kernel_tiling.h"
 #include "kda_recoverssm_commit_compact_fused_tiling.h"
 #include "kda_recoverssm_commit_compact_fused_tiling_key.h"
@@ -10,6 +12,7 @@
 using namespace AscendC;
 using namespace KdaRecoverssm;
 
+// 解析 tiling 数据并绑定张量列表描述符，然后启动对应架构的实现。
 template <uint32_t KERNEL_MODE>
 __global__ __aicore__ void kda_recoverssm_commit_compact_fused(
     GM_ADDR stateRef, GM_ADDR correctionRef, GM_ADDR convRef, GM_ADDR keyRef, GM_ADDR decayRef,
@@ -17,16 +20,14 @@ __global__ __aicore__ void kda_recoverssm_commit_compact_fused(
     GM_ADDR boundaryIndices, GM_ADDR boundaryLens, GM_ADDR stateOut, GM_ADDR convOut, GM_ADDR usrWorkspace, GM_ADDR tiling)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    (void)usrWorkspace;
     REGISTER_TILING_DEFAULT(KdaRecoverssm::CommitTiling);
     GET_TILING_DATA(data, tiling);
-    if (data.workCount == 0) {
-        return;
-    }
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
     InitSocState();
 #endif
     CommitKernel<KERNEL_MODE> op;
     op.Init(data, stateRef, correctionRef, convRef, keyRef, decayRef, stateIndices, commitLens, finalIndices, stateLens, boundaryCommit,
-            boundaryIndices, boundaryLens, AscendC::GetUserWorkspace(usrWorkspace));
+            boundaryIndices, boundaryLens);
     op.Process();
 }

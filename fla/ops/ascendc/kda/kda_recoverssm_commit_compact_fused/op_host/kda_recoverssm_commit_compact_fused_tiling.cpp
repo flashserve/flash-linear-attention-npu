@@ -1,4 +1,6 @@
-#include "kda_input_types.h"
+// 校验 GE 描述符、计算 UB 用量，并将分核参数写入 tiling 数据。
+
+#include "op_api/kda_recoverssm_commit_compact_fused.h"
 #include <algorithm>
 #include <cstring>
 #include <initializer_list>
@@ -21,6 +23,7 @@ constexpr const char *Names[] = {"state", "correction", "conv", "normalized_key"
                                  "state_indices", "commit_lens", "final_state_indices", "state_commit_lens",
                                  "boundary_commit_lens", "boundary_state_indices", "boundary_recovery_lens"};
 
+// 校验张量页列表中第一层张量或请求向量的逻辑形状。
 ge::graphStatus CheckShape(gert::TilingContext *context, size_t input, std::initializer_list<int64_t> expected)
 {
     const auto &shape = context->GetDynamicInputShape(input, 0)->GetOriginShape();
@@ -36,7 +39,7 @@ ge::graphStatus CheckShape(gert::TilingContext *context, size_t input, std::init
     return ge::GRAPH_SUCCESS;
 }
 
-// GE omits strides for a contiguous view. Reconstruct only in that case.
+// GE 可能省略连续视图的步长，仅在这种情况下推导连续步长。
 ge::graphStatus ReadStrides(gert::TilingContext *context, size_t input, uint64_t *pitch)
 {
     const auto &shape = context->GetDynamicInputShape(input, 0)->GetOriginShape();
@@ -59,6 +62,11 @@ ge::graphStatus ReadStrides(gert::TilingContext *context, size_t input, uint64_t
             return ge::GRAPH_FAILED;
         }
         pitch[i] = dense ? next : static_cast<uint64_t>(strides->GetStride(i));
+        if (rank == PageRank && i == ColumnAxis && pitch[i] != 1) {
+            const std::string reason = "Expected last-axis stride 1, got " + std::to_string(pitch[i]);
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[input], reason.c_str());
+            return ge::GRAPH_FAILED;
+        }
         const uint64_t size = std::max<int64_t>(1, shape.GetDim(i));
         if (dense && next > std::numeric_limits<uint64_t>::max() / size) {
             const std::string reason = "Expected representable non-negative element strides for " +
@@ -73,6 +81,8 @@ ge::graphStatus ReadStrides(gert::TilingContext *context, size_t input, uint64_t
     return ge::GRAPH_SUCCESS;
 }
 
+// 按架构确定状态矩阵的行划分，并按 State 数据类型选择 kernel 特化。
+// 写出 tiling 数据和系统 workspace 大小。
 ge::graphStatus TileCommit(gert::TilingContext *context)
 {
     const auto *attrs = context->GetAttrs();
@@ -215,6 +225,9 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     tiling.valueHeadsPerKeyHead = heads / keyHeads;
     tiling.alignMode = *align;
     tiling.nullBlockId = *sentinel;
+    if (a5) {
+        ConfigureA5StateIo(tiling, bf16);
+    }
     for (size_t i = 0; i < PlanVectors; ++i) {
         if (CheckShape(context, StateIndicesInput + i, {requests}) != ge::GRAPH_SUCCESS ||
             ReadStrides(context, StateIndicesInput + i, &tiling.requestPitch[i]) != ge::GRAPH_SUCCESS) {
@@ -231,18 +244,18 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     raw->SetDataSize(sizeof(tiling));
     const uint32_t launchedAivs = static_cast<uint32_t>(a5 ? groups : groups * 2);
     const uint64_t systemBytes = platform.GetLibApiWorkSpaceSize();
-    const uint64_t userBytes = static_cast<uint64_t>(launchedAivs) * StrideWorkspaceBytes;
-    if (userBytes > WorkspaceLimit || systemBytes > WorkspaceLimit - userBytes) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "workspace", "Runtime and per-AIV DMA workspace exceed the budget.");
+    if (systemBytes > WorkspaceLimit) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "workspace", "Runtime workspace exceeds the budget.");
         return ge::GRAPH_FAILED;
     }
-    workspace[0] = systemBytes + userBytes;
+    workspace[0] = systemBytes;
     context->SetBlockDim(launchedAivs);
     context->SetTilingKey(GET_TPL_TILING_KEY(mode));
     return ge::GRAPH_SUCCESS;
 }
-} // namespace
+} // 命名空间
 
+// 提供 GE 要求的 tiling 注册回调，本算子无需解析编译期参数。
 static ge::graphStatus ParseCommit(gert::TilingParseContext *context)
 {
     (void)context;
@@ -252,4 +265,4 @@ static ge::graphStatus ParseCommit(gert::TilingParseContext *context)
 IMPL_OP_OPTILING(KdaRecoverssmCommitCompactFused)
     .Tiling(TileCommit)
     .TilingParse<KdaRecoverssm::CommitCompileInfo>(ParseCommit);
-} // namespace optiling
+} // 命名空间 optiling

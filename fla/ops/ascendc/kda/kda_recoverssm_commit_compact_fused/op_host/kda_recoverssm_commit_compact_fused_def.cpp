@@ -1,12 +1,15 @@
+// 注册 GE 输入列表、请求向量、原地输出和支持的 SoC。
+
 #include "register/op_def_registry.h"
 
-#include "kda_input_types.h"
+#include "op_api/kda_recoverssm_commit_compact_fused.h"
 
 namespace ops
 {
 class KdaRecoverssmCommitCompactFused : public OpDef
 {
 public:
+    // 按 GE 和 kernel 约定的顺序声明动态输入和输出。
     explicit KdaRecoverssmCommitCompactFused(const char *name) : OpDef(name)
     {
         using namespace KdaRecoverssm;
@@ -52,4 +55,4 @@ public:
     }
 };
 OP_ADD(KdaRecoverssmCommitCompactFused);
-} // namespace ops
+} // 命名空间 ops

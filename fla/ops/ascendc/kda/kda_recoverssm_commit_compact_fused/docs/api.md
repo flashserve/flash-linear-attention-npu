@@ -78,7 +78,9 @@ Python 的五个序列分别映射到五个 ACLNN 列表。普通模式可将四
 
 D 是层数，P 是状态池块数，R 是 Verify 记录容量，B 是本批请求数。每层 conv 的 C、W 分别是通道数和时间槽数，S 是每行记录的 token 容量。HV、HK 分别为 value head 数和 key head 数。读取行 b 时，state 和 conv 取物理块 state_indices[b]，另外三类缓存取记录行 b。七个请求向量各自按自身的 stride(0) 读取。
 
-五个非空列表长度均为 D，按同一层序传入。每类缓存各层 shape、dtype 和各轴的元素 stride 相同，所有张量位于同一设备。每个列表以第 0 层为基准，ACLNN 在 workspace 查询阶段逐轴比较实际 stride，包括长度为 0 或 1 的轴。任一轴不一致时返回 ACLNN_ERR_PARAM_INVALID（161002），并报告参数名、层号、轴号、期望值与实际值。S=0 的只读页没有可访问元素；若描述符带底层存储地址，ACLNN 仍校验所属设备。全部参数校验通过后，S=0 返回 workspace 为 0 的空执行器，原位输出保留原值。五组列表作为动态输入下发，kernel 按层索引读取对应视图的逻辑首地址。各层可使用独立的存储地址和 storage offset；不同列表各自使用自己的 stride。conv 和 state 列表指向原位写回的页，另外三个列表只读。conv 和 state 每个可写视图内的逻辑元素必须对应不同存储位置。ACLNN 在提交前检查零步长及正步长导致的内部重叠。只读页允许广播步长。调用方保持底层存储有效到 stream 执行完成。
+state、normalized_key、decay 的 K 轴和 correction 的 V 轴必须满足 stride(-1) == 1，包括 S=0 时的空视图。其余轴仍按实际元素步长寻址，允许行间填充。该约束不适用于 conv 和请求向量。任一层不满足尾轴要求时，ACLNN 在查询工作区时返回 ACLNN_ERR_PARAM_INVALID（161002）。算子不申请 GM 中转空间，调用方仍按 ACLNN 返回的大小提供运行时工作区。
+
+五个非空列表长度均为 D，按同一层序传入。每类缓存各层 shape、dtype 和各轴的元素 stride 相同，所有张量位于同一设备。每个列表以第 0 层为基准，ACLNN 在 workspace 查询阶段逐轴比较实际 stride，包括长度为 0 或 1 的轴。任一轴不一致时返回 ACLNN_ERR_PARAM_INVALID（161002），并报告参数名、层号、轴号、期望值与实际值。S=0 的只读页没有可访问元素；若描述符带底层存储地址，ACLNN 仍校验所属设备。全部参数校验通过后，S=0 返回 workspace 为 0 的空执行器，原位输出保留原值。五组列表作为动态输入下发，kernel 按层索引读取对应视图的逻辑首地址。各层可使用独立的存储地址和 storage offset；不同列表各自使用自己的 stride。conv 和 state 列表指向原位写回的页，另外三个列表只读。conv 和 state 每个可写视图内的逻辑元素必须对应不同存储位置。ACLNN 在提交前检查零步长及正步长导致的内部重叠。只读页仅允许在非尾轴使用广播步长。调用方保持底层存储有效到 stream 执行完成。
 
 R≥B，D、P、B、HK、HV、C、W 为正，K=V=128，HV 是 HK 的正整数倍，S≥0。对 hv 取 hk=hv//(HV//HK)。从源状态开始，按批内请求行 b 的记录重放：
 

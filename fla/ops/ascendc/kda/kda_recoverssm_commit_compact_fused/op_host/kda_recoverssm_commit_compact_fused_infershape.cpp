@@ -1,14 +1,18 @@
-#include "kda_layer_tables.h"
+// 根据 State 和 Conv 输入列表推导动态输出描述符。
+
+#include "op_api/kda_recoverssm_commit_compact_fused.h"
 #include "op_common/log/log.h"
 #include "register/op_impl_registry.h"
 
 namespace ops
 {
+// 获取两个可写输入列表在错误信息中使用的名称。
 static const char *PageGroupName(size_t group)
 {
     return group == KdaRecoverssm::StateRefInput ? "state" : "conv";
 }
 
+// 按 GE 输出顺序逐层复制可写输入的形状，先 State 后 Conv。
 static ge::graphStatus InferShape(gert::InferShapeContext *context)
 {
     size_t output = 0;
@@ -34,6 +38,7 @@ static ge::graphStatus InferShape(gert::InferShapeContext *context)
     return ge::GRAPH_SUCCESS;
 }
 
+// 将对应输入的数据类型传给每个原地输出描述符。
 static ge::graphStatus InferDataType(gert::InferDataTypeContext *context)
 {
     size_t output = 0;
@@ -58,4 +63,4 @@ static ge::graphStatus InferDataType(gert::InferDataTypeContext *context)
 }
 
 IMPL_OP_INFERSHAPE(KdaRecoverssmCommitCompactFused).InferShape(InferShape).InferDataType(InferDataType);
-} // namespace ops
+} // 命名空间 ops

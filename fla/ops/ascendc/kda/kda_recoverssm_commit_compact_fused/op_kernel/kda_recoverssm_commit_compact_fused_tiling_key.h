@@ -1,3 +1,5 @@
+// 声明两个仅使用 AIV 的 kernel 模式，0 对应 FP32 State，1 对应 BF16 State。
+
 #pragma once
 #include "ascendc/host_api/tiling/template_argument.h"
 

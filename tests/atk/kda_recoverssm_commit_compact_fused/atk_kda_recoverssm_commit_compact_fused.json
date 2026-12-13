@@ -6871,5 +6871,353 @@
       }
     ],
     "outputs": null
+  },
+  {
+    "id": 237,
+    "default_seed": 1729,
+    "name": "negative_tail-state_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 238,
+    "default_seed": 2718,
+    "name": "negative_tail-state_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 239,
+    "default_seed": 8191,
+    "name": "negative_tail-state_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 240,
+    "default_seed": 1729,
+    "name": "negative_tail-correction_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 241,
+    "default_seed": 2718,
+    "name": "negative_tail-correction_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 242,
+    "default_seed": 8191,
+    "name": "negative_tail-correction_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 243,
+    "default_seed": 1729,
+    "name": "negative_tail-key_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 244,
+    "default_seed": 2718,
+    "name": "negative_tail-key_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 245,
+    "default_seed": 8191,
+    "name": "negative_tail-key_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 246,
+    "default_seed": 1729,
+    "name": "negative_tail-decay_fp32_bf16_1729",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 247,
+    "default_seed": 2718,
+    "name": "negative_tail-decay_fp32_bf16_2718",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
+  },
+  {
+    "id": 248,
+    "default_seed": 8191,
+    "name": "negative_tail-decay_fp32_bf16_8191",
+    "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_kda_recoverssm_commit_compact_fused",
+    "backward": false,
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "state_indices",
+        "type": "tensor",
+        "required": true,
+        "dtype": "int32",
+        "shape": [
+          5
+        ],
+        "range_values": 0,
+        "backward": false
+      }
+    ],
+    "outputs": null
   }
 ]

@@ -37,9 +37,9 @@ def make_inputs(device, dtype, slots, aligned, conv_dtype, *, layout=None, strid
         corr = allocate((records, value_heads, slots, 258), torch.float32)
         key = allocate((records, key_heads, slots, 258), torch.bfloat16)
         decay = allocate((records, key_heads, slots, 130), torch.bfloat16)
-        stepped = slice(offset, offset + 256, 2)
-        views = (conv_view, state[..., stepped], corr[..., stepped],
-                 key[..., stepped], decay[..., offset:offset + 128])
+        row = slice(offset, offset + 128)
+        views = (conv_view, state[..., row], corr[..., row],
+                 key[..., row], decay[..., row])
         if not strided:
             if conv_view.stride(1) == 1:
                 conv = conv_view.transpose(1, 2).contiguous()

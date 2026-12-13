@@ -16,7 +16,7 @@ PROFILES = {
     "pwc-boundary": dict(layout="PWC", slots=17, aligned=True),
     "pcw-empty": dict(layout="PCW", slots=0, aligned=True),
     "pwc-empty": dict(layout="PWC", slots=0, aligned=True),
-    "dense-one": dict(layout="PCW", slots=1, strided=False, value_heads=1, key_heads=1),
+    "dense-one": dict(layout="PCW", slots=1, strided=False, value_heads=1, key_heads=1, aligned=True),
     "dense-eight": dict(layout="PCW", slots=8, strided=False, aligned=True),
     "dense-nine": dict(layout="PCW", slots=9, strided=False, aligned=True),
     "dense-sixteen": dict(layout="PCW", slots=16, strided=False, aligned=True),
@@ -29,7 +29,8 @@ PROFILES = {
 }
 NEGATIVES = ("empty-list", "layer-count", "shape", "stride", "mixed-dtype", "key-dtype",
              "correction-dtype", "nd-format", "overlap", "head-ratio", "missing-boundary", "vector-rank",
-             "vector-dtype", "record-count", "history")
+             "vector-dtype", "record-count", "history", "tail-state", "tail-correction", "tail-key",
+             "tail-decay")
 
 
 def candidate_name(index):
