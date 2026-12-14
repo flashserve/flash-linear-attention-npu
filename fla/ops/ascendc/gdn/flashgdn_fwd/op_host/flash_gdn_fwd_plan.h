@@ -100,8 +100,10 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
     const auto prepLayout = GdnUnifiedPrepare::MakeWorkspaceLayout(bt, dim, hv / hk);
     prep.cores = launchCores;
     if (!StandaloneMul(prepLayout.coreBytes, launchCores, prep.scratchBytes)) return false;
-    prep.internalAOffset = prep.scratchBytes;
-    if (!StandaloneAdd(prep.scratchBytes, prep.internalABytes, prep.userWorkspaceBytes)) return false;
+    // FlashGDN VectorSolve32的A使用core scratch内既有x双槽，无全域A区。
+    prep.internalAOffset = 0;
+    prep.internalABytes = 0;
+    prep.userWorkspaceBytes = prep.scratchBytes;
 
     ChunkFwdHTilingContext hc{};
     hc.seqlen = tokens;
@@ -192,8 +194,8 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
         !AppendRegion(end, t.gCumsumOffset, gateBytes) ||
         !AppendRegion(end, t.wOffset, vectorBytes) || !AppendRegion(end, t.uOffset, uBytes) ||
         !AppendRegion(end, t.hOffset, hBytes) || !AppendRegion(end, t.vNewOffset, vectorBytes) ||
-        !AppendRegion(end, t.scratchOffset, t.scratchBytes) ||
-        !StandaloneAdd(t.scratchOffset, prep.internalAOffset, t.aOffset)) return false;
+        !AppendRegion(end, t.scratchOffset, t.scratchBytes)) return false;
+    t.aOffset = 0; // 未分配全域A，device仅使用真实私有x槽。
     t.userWorkspaceBytes = end;
     uint64_t totalWorkspace = 0;
     return StandaloneAdd(sys, end, totalWorkspace) && totalWorkspace <= std::numeric_limits<size_t>::max();

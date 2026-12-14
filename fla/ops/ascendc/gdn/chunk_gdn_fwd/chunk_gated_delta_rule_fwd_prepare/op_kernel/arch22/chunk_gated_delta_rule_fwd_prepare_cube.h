@@ -13,7 +13,8 @@
 #include "tla/tensor.hpp"
 
 namespace GdnUnifiedPrepare {
-template <typename InputT, int V, int BT, int QkvLayout, bool UOutputFp32 = false>
+template <typename InputT, int V, int BT, int QkvLayout, bool UOutputFp32 = false,
+          bool VectorSolve32 = false>
 class Cube {
 public:
     static constexpr uint64_t kFullCBytes = CeilDiv(BT, 16) * 16 *
@@ -220,6 +221,18 @@ private:
     __aicore__ inline GM_ADDR Head(uint32_t slot, uint32_t localHead) const
     { return core_ + p_.slotsOffset + slot * p_.slotBytes + localHead * p_.headBytes; }
 
+    __aicore__ inline GlobalTensor<InputT> WUInverse(const Chunk &c, uint64_t headBegin,
+                                                    uint32_t slot, uint32_t localHead) const
+    {
+        if constexpr (VectorSolve32) {
+            static_assert(BT == 32 && UOutputFp32, "Private A requires FlashGDN BT32");
+            return Gm<InputT>(Head(slot, localHead) + p_.xOffset, BT * BT);
+        } else {
+            return Gm<InputT>(a_.a, a_.batch * a_.hv * a_.tokens * BT)
+                [HeadOffset(a_, c, headBegin + localHead, BT)];
+        }
+    }
+
     struct MergeProduct { uint32_t head, row, pair, n0, n1; };
     struct MergeCursor { uint32_t head{}, row{}, pair{}; };
 
@@ -393,7 +406,6 @@ public:
     __aicore__ inline void WU(const Chunk &c, uint64_t headBegin, uint32_t activeHeads, uint32_t slot)
     {
         using TC = Copy<InputT, InputT, false>;
-        auto ag = Gm<InputT>(a_.a, a_.batch * a_.hv * a_.tokens * BT);
         auto wg = Gm<InputT>(a_.w, a_.batch * a_.hv * a_.tokens * 128);
         using UOutputT = std::conditional_t<UOutputFp32, float, InputT>;
         auto ug = Gm<UOutputT>(a_.u, a_.batch * a_.hv * a_.tokens * V);
@@ -414,9 +426,8 @@ public:
             if (!prefetchSecond || first == 0) {
                 for (uint32_t pair = 0; pair < count; ++pair) {
                     const uint32_t h = first + pair;
-                    const uint64_t globalHead = headBegin + h;
                     auto rhs = Gm<InputT>(Head(slot, h), p_.headBytes / sizeof(InputT));
-                    ResidentCopy<InputT, true>(ag[HeadOffset(a_, c, globalHead, BT)],
+                    ResidentCopy<InputT, true>(WUInverse(c, headBegin, slot, h),
                         Local::kRhsA + pair * BT * BT * sizeof(InputT), valid, valid, BT);
                     ResidentCopy<InputT, false>(rhs[p_.kbgOffset / sizeof(InputT)],
                         Local::kRhsK + pair * BT * 128 * sizeof(InputT), valid, 128, 128);
@@ -435,7 +446,7 @@ public:
                 // 已发出 ready0 等待；异址 DMA 可先行，ready1 仍受下一轮 rhsFree Wait 约束。
                 for (uint32_t h = 2; h < activeHeads; ++h) {
                     auto rhs = Gm<InputT>(Head(slot, h), p_.headBytes / sizeof(InputT));
-                    ResidentCopy<InputT, true>(ag[HeadOffset(a_, c, headBegin + h, BT)],
+                    ResidentCopy<InputT, true>(WUInverse(c, headBegin, slot, h),
                         Local::kRhsA + h * BT * BT * sizeof(InputT), valid, valid, BT);
                     ResidentCopy<InputT, false>(rhs[p_.kbgOffset / sizeof(InputT)],
                         Local::kRhsK + h * BT * 128 * sizeof(InputT), valid, 128, 128);

@@ -186,6 +186,19 @@ class Vector {
         return x <= y ? y - x >= n : x - y >= m;
     }
 
+    __aicore__ inline bool InverseWriteRange(uint64_t rows, GM_ADDR &address, uint64_t &bytes) const
+    {
+        if constexpr (VectorSolve32) {
+            address = a_.scratch;
+            bytes = p_.coreBytes;
+            return ScaleBytes(bytes, GetBlockNum()) && address != nullptr && RhsKRangeSafe(address, bytes);
+        } else {
+            address = a_.a;
+            bytes = rows;
+            return ScaleBytes(bytes, BT) && ScaleBytes(bytes, sizeof(InputT));
+        }
+    }
+
     __aicore__ inline bool PrefixPairOutputSafe() const
     {
         if (a_.outputG == 0 || a_.gBth == nullptr) {
@@ -195,10 +208,11 @@ class Vector {
         if (!ScaleBytes(rows, a_.hv) || !ScaleBytes(rows, a_.tokens)) {
             return false;
         }
-        uint64_t gate = rows, values = rows, matrix = rows, keys = a_.batch;
+        uint64_t gate = rows, values = rows, matrix = 0, keys = a_.batch;
+        GM_ADDR inverse{};
+        if (!InverseWriteRange(rows, inverse, matrix)) return false;
         if (!ScaleBytes(gate, sizeof(float)) ||
             !ScaleBytes(values, V) || !ScaleBytes(values, sizeof(InputT)) ||
-            !ScaleBytes(matrix, BT) || !ScaleBytes(matrix, sizeof(InputT)) ||
             !ScaleBytes(keys, a_.hk) || !ScaleBytes(keys, a_.tokens) ||
             !ScaleBytes(keys, 128) || !ScaleBytes(keys, sizeof(InputT))) {
             return false;
@@ -208,7 +222,7 @@ class Vector {
             Disjoint(a_.gBth, gate, a_.beta, gate) &&
             Disjoint(a_.gBth, gate, a_.k, keys) &&
             Disjoint(a_.gBth, gate, a_.v, values) &&
-            Disjoint(a_.gBth, gate, a_.a, matrix);
+            Disjoint(a_.gBth, gate, inverse, matrix);
     }
 
     __aicore__ static inline bool RhsKRangeSafe(GM_ADDR address, uint64_t bytes)
@@ -225,9 +239,10 @@ class Vector {
             !ScaleBytes(rows, a_.hv) || !ScaleBytes(rows, a_.tokens)) {
             return false;
         }
-        uint64_t matrix = rows;
-        if (!ScaleBytes(matrix, BT * sizeof(InputT)) || !RhsKRangeSafe(a_.k, keys) ||
-            !RhsKRangeSafe(a_.a, matrix) || !Disjoint(a_.k, keys, a_.a, matrix)) {
+        uint64_t matrix = 0;
+        GM_ADDR inverse{};
+        if (!InverseWriteRange(rows, inverse, matrix) || !RhsKRangeSafe(a_.k, keys) ||
+            !RhsKRangeSafe(inverse, matrix) || !Disjoint(a_.k, keys, inverse, matrix)) {
             return false;
         }
         if (a_.betaEff == nullptr && (a_.outputG == 0 || a_.gBth == nullptr)) {
@@ -347,8 +362,8 @@ class Vector {
         ResetMask();
     }
 
-    __aicore__ inline void RowSolve32(const Chunk &c, uint64_t headBegin,
-                                     uint32_t count, LocalTensor<float> lower)
+    __aicore__ inline void RowSolve32(const Chunk &c, uint32_t count, uint32_t slot,
+                                     LocalTensor<float> lower)
     {
         if (count == 0) return;
         constexpr uint32_t Matrix = 32 * 32;
@@ -411,10 +426,11 @@ class Vector {
             Cast(typed[h * Matrix], x[h * Pitch], RoundMode::CAST_RINT, Matrix);
         }
         r_.template Fence<HardEvent::V_MTE3>();
-        auto publicA = Gm<InputT>(a_.a, a_.batch * a_.hv * a_.tokens * BT);
         DataCopyExtParams cp{static_cast<uint16_t>(rows), 32 * sizeof(InputT), 0, 0, 0};
+        // 相同RINT结果只改GM桥；6/7信用保护该x槽至Cube末读。
         for (uint32_t h = 0; h < count; ++h) {
-            DataCopyPad(publicA[HeadOffset(a_, c, headBegin + sub_ * Half + h, BT)], typed[h * Matrix], cp);
+            auto inverse = Gm<InputT>(Head(slot, sub_ * Half + h) + p_.xOffset, Matrix);
+            DataCopyPad(inverse, typed[h * Matrix], cp);
         }
     }
 
@@ -1144,7 +1160,7 @@ public:
         }
         if constexpr (VectorSolve32) {
             if (releaseScores) CrossCoreSetFlag<0x2, PIPE_MTE2>(1);
-            RowSolve32(c, headBegin, count, out);
+            RowSolve32(c, count, slot, out);
             return;
         }
         r_.template Fence<HardEvent::MTE3_V>(); // prod 与 epilogue arena 换义。

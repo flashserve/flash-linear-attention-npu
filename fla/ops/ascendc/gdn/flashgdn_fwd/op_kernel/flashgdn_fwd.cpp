@@ -40,6 +40,8 @@ __aicore__ inline bool ValidContract(const __gm__ FlashGdnFwdTilingData &t)
     if (p.batch != t.batch || p.hk != t.keyHeads || p.hv != t.valueHeads || p.tokens != t.tokens ||
         p.bt != kChunkSize || p.valueDim != kHeadDim || p.nt == 0 || p.nt > UINT32_MAX ||
         p.isVarlen != t.isVarlen || p.cores != t.cubeCores || p.userWorkspaceBytes > t.scratchBytes ||
+        p.outputA != 0 || p.internalAOffset != 0 || p.internalABytes != 0 ||
+        p.userWorkspaceBytes != p.scratchBytes || t.aOffset != 0 ||
         p.useQkNorm || p.useGate || p.useDtBias || p.useBetaSigmoid || p.allowNegEigval || p.useExp2 ||
         (!t.isVarlen && p.nt != (t.tokens / kChunkSize + (t.tokens % kChunkSize != 0)))) return false;
     // 原生 H/O 的 task 计数为 uint32；逐项限界，避免乘积在检查前回绕。
@@ -84,7 +86,7 @@ __aicore__ inline void PrepareFullDomain(const __gm__ FlashGdnFwdTilingData &t, 
     args.cuSeqlens = t.isVarlen ? cu : nullptr;
     args.chunkIndices = t.isVarlen ? indices : nullptr;
     args.gBht = user + t.gCumsumOffset;
-    args.a = p.outputA ? user + t.aOffset : user + t.scratchOffset + p.internalAOffset;
+    args.a = nullptr; // 私有VectorSolve32不分配或访问全域A。
     args.w = user + t.wOffset;
     args.u = user + t.uOffset;
     args.scratch = user + t.scratchOffset;

@@ -14,7 +14,7 @@ namespace GdnUnifiedPrepare {
 
 // 只改变同 owner 的 Scores 发射时点；所有证明失败都沿原顺序。
 template <typename InputT, bool Prepared, int V, int BT, bool UOutputFp32 = false,
-          bool EarlyQk = false>
+          bool PrivateInverse = false>
 class ScoreLookahead {
     struct Range { GM_ADDR address; uint64_t bytes; };
     const Args &a_;
@@ -85,10 +85,15 @@ public:
             !ScaleBytes(keys, 128 * sizeof(InputT)) ||
             !ScaleBytes(rows, a.hv) || !ScaleBytes(rows, a.tokens)) return;
         uint64_t gate = rows, matrix = rows, w = rows, u = rows, scratch = p.coreBytes;
-        if (!ScaleBytes(gate, sizeof(float)) || !ScaleBytes(matrix, BT * sizeof(InputT)) ||
+        if (!ScaleBytes(gate, sizeof(float)) ||
             !ScaleBytes(w, 128 * sizeof(InputT)) || !ScaleBytes(u, V * (UOutputFp32 ? sizeof(float) : sizeof(InputT))) ||
-            !ScaleBytes(scratch, cores) || !AddWrite(a.a, matrix) || !AddWrite(a.w, w) ||
-            !AddWrite(a.u, u) || !AddWrite(a.gBht, gate) || !AddWrite(a.scratch, scratch)) return;
+            !ScaleBytes(scratch, cores)) return;
+        if constexpr (!PrivateInverse) {
+            if (!ScaleBytes(matrix, BT * sizeof(InputT)) || !AddWrite(a.a, matrix)) return;
+        }
+        // 私有A位于scratch的x双槽；完整scratch范围已覆盖全部core实际写入。
+        if (!AddWrite(a.w, w) || !AddWrite(a.u, u) ||
+            !AddWrite(a.gBht, gate) || !AddWrite(a.scratch, scratch)) return;
         if constexpr (Prepared) {
             uint64_t last = a.batch;
             if (!ScaleBytes(last, a.nt) || !ScaleBytes(last, CeilDiv(a.hv, 8)) ||
@@ -97,7 +102,7 @@ public:
         }
         if (a.outputG != 0 && a.gBth != nullptr && !AddWrite(a.gBth, gate)) return;
         if (a.betaEff != nullptr && !AddWrite(a.betaEff, gate)) return;
-        if constexpr (EarlyQk) {
+        if constexpr (PrivateInverse) {
             if (a.qkRaw != nullptr) {
                 uint64_t raw = a.batch;
                 if (!ScaleBytes(raw, a.hk) || !ScaleBytes(raw, a.tokens) ||
@@ -172,10 +177,10 @@ __aicore__ inline void Run(const Args &args)
     const uint64_t total = WorkItems(args.batch, args.nt, args.hk, g, BT);
     const uint64_t group = GroupId();
     if (group >= total) return; // 空物理组不建立资源、不 seed、不等待集合。
-    Resources owner(Cube<InputT, V, BT, QkvLayout, UOutputFp32>::kCSlots); // 跨 task/wave 仅此一个资源拥有者。
+    Resources owner(Cube<InputT, V, BT, QkvLayout, UOutputFp32, VectorSolve32>::kCSlots); // 跨 task/wave 仅此一个资源拥有者。
     if ASCEND_IS_AIC {
         SetHF32Mode(false);
-        Cube<InputT, V, BT, QkvLayout, UOutputFp32> cube(owner, args, p);
+        Cube<InputT, V, BT, QkvLayout, UOutputFp32, VectorSolve32> cube(owner, args, p);
         // 整个持久 work 循环仅 seed 一次。Norm模板专用0，1仍留给其它kernel。
         CrossCoreSetFlag<0x2, PIPE_MTE2>(6);
         CrossCoreSetFlag<0x2, PIPE_MTE2>(7);
