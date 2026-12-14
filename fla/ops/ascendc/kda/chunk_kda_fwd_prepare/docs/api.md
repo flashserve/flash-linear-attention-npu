@@ -167,5 +167,3 @@ descriptor 占位；空/非空组合必须恰好落在 `none/forward/recompute/s
 
 普通与 GVA 共用计算模板；G=HV/HK 从 tiling 数据读取，value head h 映射到 Q/K head floor(h/G)。
 A2/A3 支持比例 1..16；A5 保留 HK>0、HV>=HK 且 HV%HK=0 的既有范围，比例大于16的设备验证需单独记录。
-
-Python 同时提供 a_log 和兼容别名 A_log 时，非 None 的 a_log 优先；仅提供 A_log 时保持旧调用行为。
