@@ -536,18 +536,18 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "raw gate", "requires DAV_2201 and natural exponential");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    const bool c32 = params.chunkSize == CHUNK_32;
+    const bool c32 = params.chunkSize == 16 || params.chunkSize == CHUNK_32;
     if (c32 && (!IsDav2201Device() || params.q->GetDataType() != DataType::DT_FLOAT ||
                 params.beta->GetDataType() != DataType::DT_FLOAT || params.g->GetDataType() != DataType::DT_FLOAT ||
                 params.useGateInKernel || params.useBetaSigmoidInKernel || params.useQkL2normInKernel ||
                 params.cuSeqlens || params.useExp2 || params.stateVFirst)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            OP_NAME, "chunkSize=32", "requires DAV_2201 fixed FP32 K-first with external activations and natural exp");
+            OP_NAME, "chunkSize=16/32", "requires DAV_2201 fixed FP32 K-first with external activations and natural exp");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!c32 && params.chunkSize != CHUNK_64) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-            OP_NAME, "chunkSize", std::to_string(params.chunkSize), "chunkSize must be 32 or 64");
+            OP_NAME, "chunkSize", std::to_string(params.chunkSize), "chunkSize must be 16, 32 or 64");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!std::isfinite(params.scale)) {
@@ -1033,7 +1033,7 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
         OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: input layout conversion failed.", __func__);
         return ACLNN_ERR_INNER_NULLPTR;
     }
-    if (params.chunkSize == CHUNK_32) {
+    if (params.chunkSize == 16 || params.chunkSize == CHUNK_32) {
         const auto status = LaunchC32(params, info, dOHead, gHead, betaHead, executorPtr);
         if (status != ACLNN_SUCCESS) {
             return status;

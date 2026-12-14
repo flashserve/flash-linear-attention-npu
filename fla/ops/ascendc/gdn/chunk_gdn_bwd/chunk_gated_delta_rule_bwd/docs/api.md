@@ -53,7 +53,7 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwd(
 | A2 Ascend 910B、A3 Ascend 910C | `DAV_2201` | 1～4 的整数 |
 | A5 Ascend 950 | `DAV_3510` | 1～16 的整数 |
 
-C32 在 A2/A3 上使用 FP32、K=V=32、定长 BNSD 或 BSND、K-first 状态和自然指数。Q/K 归一化和 beta 激活由调用方完成，关闭核内激活和 raw gate。传入前向保存的累计 g 和 A（形状 [B,Hv,T,32]），初态与末态梯度分别可选。其余参数表中的 64 列 A 和中间算子限制适用于 C64。
+C16 和 C32 在 A2/A3 上使用 FP32、K=V=32、定长 BNSD 或 BSND、K-first 状态和自然指数。Q/K 归一化和 beta 激活由调用方完成，关闭核内激活和 raw gate。传入前向保存的累计 g 和 A（形状 [B,Hv,T,chunk_size]），初态与末态梯度分别可选。其余参数表中的 64 列 A 和中间算子限制适用于 C64。
 
 非空输入要求 `B`、`Hk`、`Hv` 和 `T` 均为正，变长模式使用物理 `B=1`。前向保存的张量和上游梯度使用同一 NPU。
 
@@ -88,7 +88,7 @@ C32 在 A2/A3 上使用 FP32、K=V=32、定长 BNSD 或 BSND、K-first 状态和
 | --- | --- | --- | --- |
 | `layout` | `layout` | str，`"BNSD"` | 取 `BNSD`、`BSND`、`NTD` 或 `TND`，控制 Q/K/V 及其梯度的公开布局。 |
 | `scale` | `scale` | float，必传 | 有限的 Query 缩放因子，通常用 `K**-0.5`。 |
-| `chunk_size` | `chunkSize` | int，`64` | 默认 64，A2/A3 支持上述 FP32 组合取 32。 |
+| `chunk_size` | `chunkSize` | int，`64` | 默认 64，A2/A3 支持上述 FP32 组合取 16 或 32。 |
 | `use_exp2` | `useExp2` | bool，`False` | `True` 使用以 2 为底的指数，`False` 使用自然指数。和前向保持一致。 |
 | `use_gate_in_kernel` | `useGateInKernel` | bool，`False` | 在 DAV_2201 的自然指数路径可置 `True`。 |
 | `use_qk_l2norm_in_kernel` | `useQkL2normInKernel` | bool，`False` | 开启 Q/K L2Norm 反向。 |
@@ -153,7 +153,7 @@ A2/A3 对 `dq/dk/dv/dBeta/dG` 判断与输入和其他梯度的存储重叠，�
 | `ACLNN_ERR_INNER_CREATE_EXECUTOR` | 创建 executor 失败。 |
 | `ACLNN_ERR_INNER_NULLPTR` | 连续化、布局转换、中间 Tensor 分配、子算子组合或回填失败。 |
 
-参数错误日志包含关联参数名和约束，例如 `chunkSize` 的实际值及允许值 32、64。第二段 `aclnnChunkGatedDeltaRuleBwd` 原样返回 executor 的执行错误码。Python 入口对 gate 开关与参数不匹配或未识别的布局直接抛出 `RuntimeError`。
+参数错误日志包含关联参数名和约束，例如 `chunkSize` 的实际值及允许值 16、32、64。第二段 `aclnnChunkGatedDeltaRuleBwd` 原样返回 executor 的执行错误码。Python 入口对 gate 开关与参数不匹配或未识别的布局直接抛出 `RuntimeError`。
 
 
 ## Raw gate 反向

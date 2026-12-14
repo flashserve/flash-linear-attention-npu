@@ -35,9 +35,15 @@ ge::graphStatus TileC32(gert::TilingContext *ctx)
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("ChunkGdnBwdC32", "q,v", "expected BNSD, D=32 and G in [1,16]");
         return ge::GRAPH_FAILED;
     }
+    const auto &a = ctx->GetInputShape(5)->GetStorageShape();
+    if (a.GetDimNum() != 4 || (a.GetDim(3) != 16 && a.GetDim(3) != 32)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("ChunkGdnBwdC32", "A", "expected [B,Hv,T,16 or 32]");
+        return ge::GRAPH_FAILED;
+    }
+    meta->chunkSize = a.GetDim(3);
     const auto values = v.GetShapeSize();
     const auto states = v.GetDim(0) * v.GetDim(1) * 1024;
-    const int64_t sizes[] = {q.GetShapeSize(), q.GetShapeSize(), values, values/32, values/32, values, values,
+    const int64_t sizes[] = {q.GetShapeSize(), q.GetShapeSize(), values, values/32, values/32, values/32 * meta->chunkSize, values,
                               states, states};
     for (int i = 1; i < 9; ++i) {
         const auto size = ctx->GetInputShape(i)->GetStorageShape().GetShapeSize();
@@ -56,11 +62,11 @@ ge::graphStatus TileC32(gert::TilingContext *ctx)
     meta->hasInitial = ctx->GetInputShape(7)->GetStorageShape().GetShapeSize() != 1;
     meta->hasDht = ctx->GetInputShape(8)->GetStorageShape().GetShapeSize() != 1;
     // Keep only chunk boundaries and innovations, reusing the same arena across heads.
-    const uint64_t chunks = (static_cast<uint64_t>(meta->tokens) + 31) / 32;
+    const uint64_t chunks = (static_cast<uint64_t>(meta->tokens) + meta->chunkSize - 1) / meta->chunkSize;
     work[0] = platform.GetLibApiWorkSpaceSize() +
         meta->cores * (GDN_BWD32_TILES + 2 * chunks) * GDN_BWD32_TILE_BYTES;
     // Limit the parallel path to full tiles and bound its five panels per chunk.
-    if (meta->group == 1 && meta->tasks <= 4 && meta->tokens >= 4096 && meta->tokens % 32 == 0 &&
+    if (meta->group == 1 && meta->tasks <= 4 && meta->tokens >= 4096 && meta->tokens % meta->chunkSize == 0 &&
         chunks * meta->tasks <= 16384 && platform.GetCoreNumAic() >= 4 * meta->tasks) {
         meta->cores = platform.GetCoreNumAic();
         work[0] = platform.GetLibApiWorkSpaceSize() + GDN_BWD32_TILE_BYTES *

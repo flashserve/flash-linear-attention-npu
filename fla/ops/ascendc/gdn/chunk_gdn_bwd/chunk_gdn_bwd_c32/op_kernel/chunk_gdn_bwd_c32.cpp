@@ -124,6 +124,7 @@ class Vector {
     Tile state, dh, x, y, z, tmp, mask, v, dout, eg, decay, beta, prefix, sums, db, dg;
     uint32_t lane;
     int rows;
+    uint32_t chunk;
     float carry;
 
     __aicore__ inline void Exchange()
@@ -140,6 +141,21 @@ class Vector {
             PipeBarrier<PIPE_ALL>();
         }
         DataCopy(dst, src, count);
+        PipeBarrier<PIPE_ALL>();
+    }
+
+    // Public A is compact. Expand each row into the fixed 32-column Cube panel.
+    __aicore__ inline void LoadInverse(const Args &p, uint64_t at)
+    {
+        if (chunk == BT) {
+            Load(x, View(p.a)[at*BT], rows*BT);
+            return;
+        }
+        PipeBarrier<PIPE_ALL>();
+        Duplicate(x, 0.0f, N);
+        PipeBarrier<PIPE_ALL>();
+        DataCopyParams copy{static_cast<uint16_t>(rows), 2, 0, 2};
+        DataCopy(x, View(p.a)[at*chunk], copy);
         PipeBarrier<PIPE_ALL>();
     }
 
@@ -204,7 +220,7 @@ class Vector {
         Gates(p, at);
         if (!lane) {
             Save(h, state);
-            Load(x, View(p.a)[at*BT], rows*BT);
+            LoadInverse(p, at);
             Save(w[A*N], x);
         } else {
             Load(x, View(p.k)[key*BT], rows*BT);
@@ -330,7 +346,7 @@ class Vector {
             Scale(x, eg);
             Save(w[EDO*N], x);
         } else {
-            Load(x, View(p.a)[at*BT], rows*BT);
+            LoadInverse(p, at);
             Save(w[A*N], x);
             Load(x, u);
             Scale(x, decay);
@@ -379,8 +395,9 @@ class Vector {
     }
 
 public:
-    __aicore__ inline void Setup(TPipe &pipe)
+    __aicore__ inline void Setup(TPipe &pipe, uint32_t width)
     {
+        chunk = width;
         lane = GetSubBlockIdx();
         pipe.InitBuffer(storage, (9*N + 7*BT)*sizeof(float));
         state = storage.Get<float>();
@@ -403,25 +420,25 @@ public:
 
     __aicore__ inline void Prepare(const Args &p, const Meta &t, GM w, GM maps, uint64_t at)
     {
-        rows = BT;
+        rows = chunk;
         Gates(p, at);
         if (!lane) {
-            Load(x, View(p.q)[at*BT]);
+            Load(x, View(p.q)[at*BT], rows*BT);
             Save(w[Q*N], x);
-            Load(x, View(p.dO)[at*BT]);
+            Load(x, View(p.dO)[at*BT], rows*BT);
             Muls(x, x, t.scale, N);
             Save(w[DO*N], x);
             Scale(x, eg);
             Save(w[EDO*N], x);
-            Load(x, View(p.v)[at*BT]);
+            Load(x, View(p.v)[at*BT], rows*BT);
             Scale(x, beta);
             Save(w[DV*N], x);
         } else {
-            Load(x, View(p.a)[at*BT]);
+            LoadInverse(p, at);
             Save(w[A*N], x);
-            Load(x, View(p.k)[at*BT]);
+            Load(x, View(p.k)[at*BT], rows*BT);
             Save(w[K*N], x);
-            Load(y, View(p.k)[at*BT]);
+            Load(y, View(p.k)[at*BT], rows*BT);
             Scale(y, decay);
             Save(w[FU*N], y);
             Scale(x, eg);
@@ -437,7 +454,7 @@ public:
             Load(x, w[UPDATE*N]);
             Muls(x, x, -1.0f, N);
             PipeBarrier<PIPE_ALL>();
-            float factor = eg.GetValue(BT-1);
+            float factor = eg.GetValue(rows-1);
             for (int i = 0; i < BT; ++i) {
                 int j = i*(BT+1);
                 x.SetValue(j, x.GetValue(j)+factor);
@@ -483,7 +500,7 @@ public:
 
     __aicore__ inline void FinishTile(const Args &p, const Meta &t, GM w, GM h, GM nextDh, uint64_t at)
     {
-        rows = BT;
+        rows = chunk;
         if (!lane) {
             Load(state, h);
         }
@@ -512,8 +529,8 @@ public:
             }
         }
         for (uint64_t c = 0; c < chunks; ++c) {
-            uint64_t pos = c*BT;
-            rows = t.tokens-pos < BT ? t.tokens-pos : BT;
+            uint64_t pos = c*chunk;
+            rows = t.tokens-pos < chunk ? t.tokens-pos : chunk;
             uint64_t slot = (GDN_BWD32_TILES+2*c)*N;
             Replay(p, w, w[slot], w[slot+N], at+pos, key+pos);
         }
@@ -531,8 +548,8 @@ public:
             }
         }
         for (uint64_t end = chunks; end > 0; --end) {
-            uint64_t pos = (end-1)*BT;
-            rows = t.tokens-pos < BT ? t.tokens-pos : BT;
+            uint64_t pos = (end-1)*chunk;
+            rows = t.tokens-pos < chunk ? t.tokens-pos : chunk;
             uint64_t slot = (GDN_BWD32_TILES+2*(end-1))*N;
             Reverse(p, t, w, w[slot], w[slot+N], at+pos, key+pos, head%t.group == 0);
         }
@@ -550,12 +567,12 @@ __aicore__ inline void Run(const Args &p, const Meta &t, GM_ADDR workspace)
     uint32_t core = GetBlockIdx();
     if ASCEND_IS_AIV {
         core /= GetSubBlockNum();
-        vec.Setup(pipe);
+        vec.Setup(pipe, t.chunkSize);
     }
     if ASCEND_IS_AIC {
         cube.Setup(pipe);
     }
-    const uint64_t chunks = (static_cast<uint64_t>(t.tokens)+BT-1)/BT;
+    const uint64_t chunks = (static_cast<uint64_t>(t.tokens)+t.chunkSize-1)/t.chunkSize;
     if (t.cores > t.tasks) {
         // One boundary chain in each direction per head. All other work is tiled.
         GM w = View(workspace + core*GDN_BWD32_TILES*GDN_BWD32_TILE_BYTES);
@@ -573,7 +590,7 @@ __aicore__ inline void Run(const Args &p, const Meta &t, GM_ADDR workspace)
                 cube.Prepare(w, maps[3*i*N]);
             }
             if ASCEND_IS_AIV {
-                vec.Prepare(p, t, w, maps[3*i*N], i*BT);
+                vec.Prepare(p, t, w, maps[3*i*N], i*t.chunkSize);
             }
         }
         PipeBarrier<PIPE_ALL>();
@@ -608,7 +625,7 @@ __aicore__ inline void Run(const Args &p, const Meta &t, GM_ADDR workspace)
                 cube.Reverse(w, states[slot*N], w[(END+1)*N]);
             }
             if ASCEND_IS_AIV {
-                vec.FinishTile(p, t, w, states[slot*N], grads[(slot+1)*N], i*BT);
+                vec.FinishTile(p, t, w, states[slot*N], grads[(slot+1)*N], i*t.chunkSize);
             }
         }
         return;

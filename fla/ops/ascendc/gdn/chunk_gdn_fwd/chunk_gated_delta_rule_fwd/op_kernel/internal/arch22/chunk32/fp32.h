@@ -58,7 +58,7 @@ class Recurrence {
         PipeBarrier<PIPE_ALL>();
     }
 
-    __aicore__ inline void Coefficients(const Args &p, GM w, uint64_t at, int rows, bool save)
+    __aicore__ inline void Coefficients(const Args &p, GM w, uint64_t at, int rows, bool save, uint32_t chunk)
     {
         ReadRow(gate, View<float>(p.g)[at], rows);
         ReadRow(beta, View<float>(p.beta)[at], rows);
@@ -109,7 +109,9 @@ class Recurrence {
         PipeBarrier<PIPE_ALL>();
         DataCopy(w[(lane ? SCORE : INVERSE)*N], y, N);
         if (!lane && save) {
-            DataCopy(View<float>(p.a)[at*BT], y, rows*BT);
+            DataCopyParams copy{static_cast<uint16_t>(rows), static_cast<uint16_t>(chunk / 8),
+                                static_cast<uint16_t>((BT - chunk) / 8), 0};
+            DataCopy(View<float>(p.a)[at*chunk], y, copy);
         }
         PipeBarrier<PIPE_ALL>();
     }
@@ -150,7 +152,7 @@ public:
             DataCopy(w[OLD*N], state, N);
         }
         CrossCoreSetFlag<0x2, PIPE_MTE3>(0);
-        Coefficients(p, w, at, rows, t.seqNum & 0x40000000U);
+        Coefficients(p, w, at, rows, t.seqNum & 0x40000000U, t.chunkSize);
         CrossCoreWaitFlag(2);
         DataCopy(x, w[(lane ? QH0 : KH)*N], N);
         Scale(x, eg, rows);
@@ -214,13 +216,13 @@ __aicore__ inline void Run(const Args &p, const Meta &t, GM_ADDR ws)
         if ASCEND_IS_AIV {
             vec.Begin(p, t, task);
         }
-        for (uint64_t i = 0; i < t.T; i += BT) {
+        for (uint64_t i = 0; i < t.T; i += t.chunkSize) {
             if ASCEND_IS_AIC {
                 cube.Step(w);
             }
             if ASCEND_IS_AIV {
                 vec.Step(p, t, w, task*t.T+i, task/(t.HV/t.HK)*t.T+i, (task/t.HV*t.T+i)*t.HV+task%t.HV,
-                         t.T-i < BT ? t.T-i : BT);
+                         t.T-i < t.chunkSize ? t.T-i : t.chunkSize);
             }
         }
         if ASCEND_IS_AIV {

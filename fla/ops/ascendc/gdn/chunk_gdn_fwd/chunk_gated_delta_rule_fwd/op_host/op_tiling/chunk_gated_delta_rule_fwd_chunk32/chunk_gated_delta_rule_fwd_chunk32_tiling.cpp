@@ -74,11 +74,11 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
 
     const int64_t *chunkSize = context->GetAttrs()->GetAttrPointer<int64_t>(ATTR_CHUNK_SIZE);
     const double *scale = context->GetAttrs()->GetAttrPointer<double>(ATTR_SCALE);
-    if (chunkSize == nullptr || *chunkSize != CHUNK_SIZE || scale == nullptr) {
+    if (chunkSize == nullptr || (*chunkSize != 16 && *chunkSize != CHUNK_SIZE) || scale == nullptr) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
                     OP_NAME, "chunkSize,scale",
                     chunkSize == nullptr ? "chunkSize=null" : std::to_string(*chunkSize),
-                    "chunkSize=32 and a scale attribute are required");
+                    "chunkSize=16/32 and a scale attribute are required");
         return ge::GRAPH_FAILED;
     }
 
@@ -270,6 +270,7 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
 
     auto *tiling = context->GetTilingData<ChunkGatedDeltaRuleFwd32TilingData>();
     OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
+    tiling->chunkSize = static_cast<uint32_t>(*chunkSize);
     tiling->B = static_cast<uint32_t>(batch);
     tiling->HV = static_cast<uint32_t>(valueHeads);
     tiling->HK = static_cast<uint32_t>(keyHeads);

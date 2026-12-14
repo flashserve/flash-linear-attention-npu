@@ -4,7 +4,7 @@
 
 ## 功能
 
-A2/A3 的 FP32 定长 C32 训练由 `ChunkGdnBwdC32` 单独处理。每组核负责一个 batch 和一个 Q/K 头，依次处理共享该头的 V 头，累加 dq 和 dk。核内先重建块边界状态，再逆序递推状态梯度。C32 的形状和开关见 [API 文档](docs/api.md)。
+A2/A3 的 FP32 定长 C16/C32 训练由 `ChunkGdnBwdC32` 单独处理。每组核负责一个 batch 和一个 Q/K 头，依次处理共享该头的 V 头，累加 dq 和 dk。核内先重建块边界状态，再逆序递推状态梯度。C16/C32 的形状和开关见 [API 文档](docs/api.md)。
 
 `ChunkGatedDeltaRuleBwd` 实现 Gated Delta Rule 的分块反向计算。C64 路径在各平台
 依次调度 `ChunkGdnBwdIntra`、`ChunkFwdH`、`ChunkGatedDeltaRuleBwdDhu`
@@ -114,7 +114,7 @@ executor cache 的隔离方式见[设计说明](../chunk_gated_delta_rule_bwd_fi
 | --- | --- | --- |
 | `layout` | `BNSD/BSND/NTD/TND` | 仅控制 q/k/v 及 dq/dk/dv 的公开布局 |
 | `scale` | 有限浮点数 | Query 缩放因子，通常为 `K**-0.5` |
-| `chunkSize` | `64` 或 `32` | C32 仅支持 A2/A3 FP32 定长 |
+| `chunkSize` | `64`、`32` 或 `16` | C16/C32 仅支持 A2/A3 FP32 定长 |
 | `useExp2` | `true/false` | gate 分别使用以 2 为底或自然指数语义 |
 | `useGateInKernel` | 仅 `false` | 当前要求传入前向已处理的门控值 |
 | `useQkL2normInKernel` | `true/false` | 为 true 时必须提供 q/k rstd |

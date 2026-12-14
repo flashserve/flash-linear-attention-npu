@@ -1835,30 +1835,30 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
             raise RuntimeError("npu_chunk_gated_delta_rule_fwd: raw gate requires chunk_size=64.")
     elif a_log is not None or dt_bias is not None:
         raise RuntimeError("npu_chunk_gated_delta_rule_fwd: a_log and dt_bias require raw gate.")
-    if int(chunk_size) == 32 and q.dtype == _modules()[0].float32:
+    if int(chunk_size) in (16, 32) and q.dtype == _modules()[0].float32:
         if (use_exp2 or use_qk_l2norm_in_kernel or use_beta_sigmoid_in_kernel
                 or allow_neg_eigval or state_v_first or return_intermediate_states
                 or cu_seqlens is not None or chunk_indices is not None):
             raise RuntimeError(
-                "FP32 C32 requires fixed-length K-first inputs, natural exp, "
+                "FP32 C16/C32 requires fixed-length K-first inputs, natural exp, "
                 "pre-normalized Q/K and activated beta without intermediate states.")
         if q.shape[-1] != 32 or v.shape[-1] != 32:
-            raise RuntimeError("FP32 C32 requires K=V=32.")
-    elif int(chunk_size) == 32:
+            raise RuntimeError("FP32 C16/C32 requires K=V=32.")
+    elif int(chunk_size) in (16, 32):
         if (bool(use_exp2) or not bool(use_qk_l2norm_in_kernel)
                 or not bool(use_beta_sigmoid_in_kernel)):
             raise RuntimeError(
-                "npu_chunk_gated_delta_rule_fwd: chunk_size=32 requires "
+                "npu_chunk_gated_delta_rule_fwd: chunk_size=16/32 requires "
                 "use_exp2=False, use_qk_l2norm_in_kernel=True and "
                 "use_beta_sigmoid_in_kernel=True.")
         if int(v.shape[-1]) != 128:
             raise RuntimeError(
-                "npu_chunk_gated_delta_rule_fwd: chunk_size=32 requires V=128.")
+                "npu_chunk_gated_delta_rule_fwd: chunk_size=16/32 requires V=128.")
         torch = _modules()[0]
         if initial_state is not None and initial_state.dtype not in (
                 torch.bfloat16, torch.float32):
             raise RuntimeError(
-                "npu_chunk_gated_delta_rule_fwd: chunk_size=32 initial_state "
+                "npu_chunk_gated_delta_rule_fwd: chunk_size=16/32 initial_state "
                 "must be bfloat16 or float32.")
     original_state = initial_state
     live, sequence_count = None, 0

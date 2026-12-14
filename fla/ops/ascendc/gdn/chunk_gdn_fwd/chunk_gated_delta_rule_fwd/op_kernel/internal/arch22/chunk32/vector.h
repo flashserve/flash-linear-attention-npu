@@ -193,7 +193,9 @@ class Vector : public Exchange {
         PipeBarrier<PIPE_ALL>();
         Publish(b[lane ? ATTN : INV], y, SQUARE);
         if (!lane && (t.seqNum & 0x40000000U)) {
-            DataCopy(View<BF>(p.a)[at * BT], narrow, rows * BT);
+            DataCopyParams copy{static_cast<uint16_t>(rows), static_cast<uint16_t>(t.chunkSize / 16),
+                                static_cast<uint16_t>((BT - t.chunkSize) / 16), 0};
+            DataCopy(View<BF>(p.a)[at * t.chunkSize], narrow, copy);
             // The next independent tile can immediately reuse narrow for its input.
             PipeBarrier<PIPE_ALL>();
         }

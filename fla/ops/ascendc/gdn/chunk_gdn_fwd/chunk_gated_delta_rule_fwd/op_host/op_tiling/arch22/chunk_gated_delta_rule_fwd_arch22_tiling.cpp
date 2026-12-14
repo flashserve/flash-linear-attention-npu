@@ -185,7 +185,7 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
         return ge::GRAPH_FAILED;
     }
     const auto *bt = context->GetAttrs()->GetAttrPointer<int64_t>(ATTR_CHUNK_SIZE);
-    if (bt != nullptr && *bt == 32) {
+    if (bt != nullptr && (*bt == 16 || *bt == 32)) {
         return TilingForChunkGatedDeltaRuleFwdChunk32(context);
     }
     const auto *qShape = context->GetOptionalInputShape(INPUT_Q);

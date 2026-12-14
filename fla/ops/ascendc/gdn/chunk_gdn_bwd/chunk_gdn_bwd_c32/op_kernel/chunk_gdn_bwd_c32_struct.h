@@ -4,7 +4,7 @@
 #include <cstdint>
 
 struct ChunkGdnBwdC32Tiling {
-    uint32_t tasks, group, tokens, cores;
+    uint32_t tasks, group, tokens, cores, chunkSize;
     uint32_t hasInitial, hasDht;
     float scale;
 };

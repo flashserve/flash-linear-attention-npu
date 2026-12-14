@@ -681,9 +681,9 @@ static aclnnStatus CheckSupportedL2Contract(const ChunkGatedDeltaRuleFwdParams &
 
 static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params)
 {
-    if (!IsAscend950() && !IsDav2201Device()) {
+    if (!IsDav2201Device() && (!IsAscend950() || params.chunkSize == 16)) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-            OP_NAME, "soc", "unsupported", "chunkSize=32 is supported on A2, A3 and Ascend950");
+            OP_NAME, "chunkSize", std::to_string(params.chunkSize), "16 requires A2/A3, 32 also supports Ascend950");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!(params.layout != nullptr &&
@@ -691,7 +691,7 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
            std::strcmp(params.layout, "NTD") == 0 || std::strcmp(params.layout, "TND") == 0))) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
             OP_NAME, "layout", params.layout == nullptr ? "nullptr" : params.layout,
-            "chunkSize=32 supports BNSD, BSND, NTD and TND");
+            "chunkSize=16/32 supports BNSD, BSND, NTD and TND");
         return ACLNN_ERR_PARAM_INVALID;
     }
     const bool fp32 = IsDav2201Device() && params.q->GetDataType() == DataType::DT_FLOAT;
@@ -701,7 +701,7 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "useExp2,useQkL2norm",
             std::to_string(params.useExp2) + "," + std::to_string(params.useQkL2norm),
-            fp32 ? "FP32 C32 requires both false" : "BF16 C32 requires false,true");
+            fp32 ? "FP32 C16/C32 requires both false" : "BF16 C16/C32 requires false,true");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (fp32 && (params.stateVFirst || params.allowNegEigval || params.cuSeqlensOptional != nullptr ||
@@ -710,7 +710,7 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
                  params.kHatOutOptional != nullptr || params.qRstdOutOptional != nullptr ||
                  params.kRstdOutOptional != nullptr)) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-            OP_NAME, "FP32 C32", "unsupported optional inputs or outputs",
+            OP_NAME, "FP32 C16/C32", "unsupported optional inputs or outputs",
             "requires fixed length, K-first, pre-normalized Q/K and activated beta without extra caches");
         return ACLNN_ERR_PARAM_INVALID;
     }
@@ -719,7 +719,7 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
             OP_NAME, "aLog,dtBias",
             std::string(params.aLogOptional != nullptr ? "aLog=present" : "aLog=absent") + "," +
                 (params.dtBiasOptional != nullptr ? "dtBias=present" : "dtBias=absent"),
-            "chunkSize=32 does not support aLog or dtBias");
+            "chunkSize=16/32 does not support aLog or dtBias");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if ((params.gCumsumOutOptional == nullptr) != (params.aOutOptional == nullptr)) {
@@ -727,7 +727,7 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
             OP_NAME, "gCumsumOut,A",
             std::string(params.gCumsumOutOptional == nullptr ? "g_cumsum=absent" : "g_cumsum=present") + "," +
                 (params.aOutOptional == nullptr ? "A=absent" : "A=present"),
-            "chunkSize=32 g_cumsum and A must be provided together");
+            "chunkSize=16/32 g_cumsum and A must be provided together");
         return ACLNN_ERR_PARAM_INVALID;
     }
     const bool anyL2 = params.qHatOutOptional != nullptr || params.kHatOutOptional != nullptr ||
@@ -737,7 +737,7 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
     if (anyL2 && !allL2) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "qHatOut,kHatOut,qRstdOut,kRstdOut", "partial set",
-            "chunkSize=32 L2 outputs must be provided together");
+            "chunkSize=16/32 L2 outputs must be provided together");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!(Rank(params.q) == 4 && Rank(params.k) == 4 && Rank(params.v) == 4 &&
@@ -747,7 +747,7 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
             std::to_string(Rank(params.q)) + "," + std::to_string(Rank(params.k)) + "," +
                 std::to_string(Rank(params.v)) + "," + std::to_string(Rank(params.oOut)) + "," +
                 std::to_string(Rank(params.g)) + "," + std::to_string(Rank(params.beta)),
-            "chunkSize=32 requires rank-4 q/k/v/o and rank-3 g/beta");
+            "chunkSize=16/32 requires rank-4 q/k/v/o and rank-3 g/beta");
         return ACLNN_ERR_PARAM_INVALID;
     }
 
@@ -765,7 +765,7 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
             OP_NAME, "B,Hk,Hv,T,K,V",
             std::to_string(batch) + "," + std::to_string(keyHeads) + "," + std::to_string(valueHeads) +
                 "," + std::to_string(tokens) + "," + std::to_string(keyDim) + "," + std::to_string(valueDim),
-            "chunkSize=32 requires positive B/H/T, Hv divisible by Hk, and K=V=128 (BF16) or 32 (FP32)");
+            "chunkSize=16/32 requires positive B/H/T, Hv divisible by Hk, and K=V=128 (BF16) or 32 (FP32)");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!((sequenceMajor
@@ -780,7 +780,7 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
             OP_NAME, "k,v,g,beta,oOut",
             "k=" + std::string(op::ToString(params.k->GetViewShape()).GetString()) +
                 ",v=" + std::string(op::ToString(params.v->GetViewShape()).GetString()),
-            "chunkSize=32 expects q/k/v in the requested layout, g/beta as [B,T,Hv], and o as BSND [B,T,Hv,V]");
+            "chunkSize=16/32 expects q/k/v in the requested layout, g/beta as [B,T,Hv], and o as BSND [B,T,Hv,V]");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (params.qHatOutOptional != nullptr) {
@@ -800,7 +800,7 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
                 OP_NAME, "qHatOut,kHatOut,qRstdOut,kRstdOut",
                 "qHat=" + std::string(op::ToString(params.qHatOutOptional->GetViewShape()).GetString()) +
                     ",qRstd=" + std::string(op::ToString(params.qRstdOutOptional->GetViewShape()).GetString()),
-                "chunkSize=32 q_hat/k_hat match q/k, and rstd is FP32 [B,Hk,T]");
+                "chunkSize=16/32 q_hat/k_hat match q/k, and rstd is FP32 [B,Hk,T]");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
@@ -810,7 +810,7 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
             OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
                 OP_NAME, "betaEffOut",
                 std::string(op::ToString(params.betaEffOutOptional->GetViewShape()).GetString()),
-                "chunkSize=32 beta_eff is FP32 [B,T,Hv]");
+                "chunkSize=16/32 beta_eff is FP32 [B,T,Hv]");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
@@ -823,20 +823,20 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
               params.hOutOptional->GetDataType() == dtype)) {
             OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
                 OP_NAME, "hOut", std::string(op::ToString(hShape).GetString()),
-                "chunkSize=32 h is BF16 [B,NT,Hv,128,128]");
+                "chunkSize=16/32 h is BF16 [B,NT,Hv,128,128]");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
     if (params.gCumsumOutOptional != nullptr) {
         if (!(HasShape(params.gCumsumOutOptional, {batch, tokens, valueHeads}) &&
               params.gCumsumOutOptional->GetDataType() == DataType::DT_FLOAT &&
-              HasShape(params.aOutOptional, {batch, valueHeads, tokens, CHUNK_GATED_DELTA_RULE_FWD_CHUNK_32}) &&
+              HasShape(params.aOutOptional, {batch, valueHeads, tokens, params.chunkSize}) &&
               params.aOutOptional->GetDataType() == dtype)) {
             OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
                 OP_NAME, "gCumsumOut,A",
                 "g_cumsum=" + std::string(op::ToString(params.gCumsumOutOptional->GetViewShape()).GetString()) +
                     ",A=" + std::string(op::ToString(params.aOutOptional->GetViewShape()).GetString()),
-                "chunkSize=32 g_cumsum is FP32 [B,T,Hv] and A matches q dtype [B,Hv,T,32]");
+                "chunkSize=16/32 g_cumsum is FP32 [B,T,Hv] and A matches q dtype [B,Hv,T,chunkSize]");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
@@ -851,12 +851,12 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
             OP_NAME, "q,k,v,beta,g,oOut",
             std::string("q=") + ge::TypeUtils::DataTypeToSerialString(params.q->GetDataType()) +
                 ",g=" + ge::TypeUtils::DataTypeToSerialString(params.g->GetDataType()),
-            "chunkSize=32 requires matching BF16 or FP32 q/k/v/beta/oOut and FP32 g");
+            "chunkSize=16/32 requires matching BF16 or FP32 q/k/v/beta/oOut and FP32 g");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!std::isfinite(params.scale)) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-            OP_NAME, "scale", std::to_string(params.scale), "chunkSize=32 requires a finite scale");
+            OP_NAME, "scale", std::to_string(params.scale), "chunkSize=16/32 requires a finite scale");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if ((params.cuSeqlensOptional == nullptr) != (params.chunkIndicesOptional == nullptr)) {
@@ -869,7 +869,7 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
     }
     if (params.cuSeqlensOptional != nullptr && batch != 1) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-            OP_NAME, "B", std::to_string(batch), "chunkSize=32 varlen input requires physical B=1");
+            OP_NAME, "B", std::to_string(batch), "chunkSize=16/32 varlen input requires physical B=1");
         return ACLNN_ERR_PARAM_INVALID;
     }
     {
@@ -899,7 +899,7 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
         if (!(stateDtype == dtype || stateDtype == DataType::DT_FLOAT)) {
             OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
                 OP_NAME, "initialState", ge::TypeUtils::DataTypeToSerialString(stateDtype),
-                "chunkSize=32 initialState must match q or be FP32");
+                "chunkSize=16/32 initialState must match q or be FP32");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
@@ -911,7 +911,7 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
             OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
                 OP_NAME, "finalStateOut",
                 ge::TypeUtils::DataTypeToSerialString(params.finalStateOutOptional->GetDataType()),
-                "chunkSize=32 finalStateOut is FP32 when initialState is absent/FP32, BF16 when initialState is BF16");
+                "chunkSize=16/32 finalStateOut is FP32 when initialState is absent/FP32, BF16 when initialState is BF16");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
@@ -1309,7 +1309,7 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
         return ACLNN_SUCCESS;
     }
     const bool useChunk32 =
-        params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_32;
+        params.chunkSize == 16 || params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_32;
     const aclnnStatus paramStatus =
         useChunk32 ? CheckChunk32Params(params) : CheckParams(params);
     if (!(paramStatus == ACLNN_SUCCESS)) {
@@ -1421,7 +1421,7 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
             qHead, kHead, vHead, gBht, betaBht, gBht, nullptr,
             params.initialStateOptional, params.cuSeqlensOptional,
             params.chunkIndicesOptional, true,
-            CHUNK_GATED_DELTA_RULE_FWD_CHUNK_32, params.scale, exportGA,
+            params.chunkSize, params.scale, exportGA,
             params.oOut, finalState, gCumsumArg, aArg,
             0, 0, 0, params.stateVFirst, params.allowNegEigval,
             qHatHead, kHatHead, qRstdArg, kRstdArg, exportL2,
