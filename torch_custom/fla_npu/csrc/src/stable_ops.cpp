@@ -13,6 +13,7 @@
 #include "stable_causal_conv1d_common.cpp"
 #include "stable_fwd_h_common.cpp"
 #include "stable_stream_probe.cpp"
+#include "stable_kda_recoverssm_commit_compact_fused.cpp"
 
 #include "stable_causal_conv1d.cpp"
 #include "stable_causal_conv1d_bwd.cpp"
@@ -96,6 +97,13 @@ int64_t fla_npu_stable_last_launch_stream() {
 // therefore kept here, and in the same order (tools/stable_coverage.py pairs
 // them by position).
 static void register_schemas(StableLibrary& m) {
+  m.def(kSchema_kda_recoverssm_commit_compact_fused);
+  m.def("_kda_collect_layer(Tensor anchor, int call, Tensor? conv, Tensor? state, Tensor? correction, "
+        "Tensor? key, Tensor? decay) -> ()");
+  m.def("_kda_discard_layers(Tensor anchor, int call) -> ()");
+  m.def("_kda_launch_layers(int call, Tensor state_indices, Tensor commit_lens, Tensor final_state_indices, "
+        "Tensor? state_commit_lens, Tensor? boundary_commit_lens, Tensor? boundary_state_indices, "
+        "Tensor? boundary_recovery_lens, bool align_mode, int null_block_id, int stream) -> ()");
   m.def(kSchemaRecurrentGdr);
   m.def(kSchemaRecurrentKda);
   m.def(kSchema_npu_fast_gelu_custom);
@@ -140,6 +148,9 @@ static void register_schemas(StableLibrary& m) {
 }
 
 static void register_implementations(StableLibrary& m) {
+  m.impl("_kda_collect_layer", &fla_npu_stable::stable::boxed_adapter<kda_collect_layer>);
+  m.impl("_kda_discard_layers", &fla_npu_stable::stable::boxed_adapter<kda_discard_layers>);
+  m.impl("_kda_launch_layers", &fla_npu_stable::stable::boxed_adapter<kda_launch_layers>);
   m.impl("npu_recurrent_gated_delta_rule",
          &fla_npu_stable::stable::boxed_adapter<run_recurrent_gated_delta_rule>);
   m.impl("npu_recurrent_kda", &boxed_recurrent_kda);
@@ -239,6 +250,11 @@ static void register_implementations(StableLibrary& m) {
 #endif
 }
 
+static void register_kda_tensor_list(KdaListRegistration& m) {
+  m.impl("npu_kda_recoverssm_commit_compact_fused",
+         &fla_npu_stable::stable::boxed_adapter<run_kda_recoverssm_commit_compact_fused>);
+}
+
 // Register only after Python selects an immutable layer/OPP binding. Two
 // launchers may define different schemas for the same public Python name.
 #include <memory>
@@ -265,6 +281,13 @@ const char* fla_npu_stable_register(const char* ns, const char* paths) {
     auto impls = std::make_unique<StableTorchLibraryInit>(
         StableLibrary::Kind::IMPL, &register_implementations, ns,
         "CompositeExplicitAutograd", __FILE__, __LINE__);
+    const auto& listApi = fla_npu_stable::stable::KdaListShims::get();
+    if (listApi.reg && listApi.size && listApi.item && listApi.destroy) {
+      static std::unique_ptr<KdaListRegistration> listRegistration;
+      auto owner = std::make_unique<KdaListRegistration>(ns);
+      register_kda_tensor_list(*owner);
+      listRegistration = std::move(owner);
+    }
     registered_namespace = ns;
     registered_paths = paths;
     definitions = std::move(defs);
