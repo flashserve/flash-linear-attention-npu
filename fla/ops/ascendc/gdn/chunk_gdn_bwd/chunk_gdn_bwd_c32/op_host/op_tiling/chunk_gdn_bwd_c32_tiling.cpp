@@ -59,6 +59,13 @@ ge::graphStatus TileC32(gert::TilingContext *ctx)
     const uint64_t chunks = (static_cast<uint64_t>(meta->tokens) + 31) / 32;
     work[0] = platform.GetLibApiWorkSpaceSize() +
         meta->cores * (GDN_BWD32_TILES + 2 * chunks) * GDN_BWD32_TILE_BYTES;
+    // Limit the parallel path to full tiles and bound its five panels per chunk.
+    if (meta->group == 1 && meta->tasks <= 4 && meta->tokens >= 4096 && meta->tokens % 32 == 0 &&
+        chunks * meta->tasks <= 16384 && platform.GetCoreNumAic() >= 4 * meta->tasks) {
+        meta->cores = platform.GetCoreNumAic();
+        work[0] = platform.GetLibApiWorkSpaceSize() + GDN_BWD32_TILE_BYTES *
+            (GDN_BWD32_TILES * meta->cores + meta->tasks * (5 * chunks + 2));
+    }
     ctx->SetBlockDim(meta->cores);
     ctx->SetTilingKey(0);
     return ge::GRAPH_SUCCESS;

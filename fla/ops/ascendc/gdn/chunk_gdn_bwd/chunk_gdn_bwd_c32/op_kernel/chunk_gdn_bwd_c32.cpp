@@ -19,7 +19,7 @@ enum Slot {
     Q, K, A, DO, DH, KH, RHS, FU, UPDATE, QK, KK, S, M, KDH, QH, DS, MU, STDO, DU, DY, DV, DM,
     EDO, EDV, Z, P, DQ1, DQ2, DK1, DK2, DK3, DK4, DK5, DH1, DH2, SU, END
 };
-static_assert(END <= GDN_BWD32_TILES);
+static_assert(END + 2 <= GDN_BWD32_TILES);
 
 struct Args {
     using Address = GM_ADDR;
@@ -40,6 +40,37 @@ class Cube : public Products {
         CrossCoreSetFlag<0x2, PIPE_FIX>(1);
     }
 public:
+    // Prepare independent affine maps H' = F H + B and dH = F^T dH' + D.
+    __aicore__ inline void Prepare(GM w, GM maps)
+    {
+        CrossCoreWaitFlag(0);
+        Dot<Row, Col>(w[Q*N], w[K*N], w[QK*N]);
+        Dot(w[A*N], w[RHS*N], w[KH*N]);
+        Dot(w[A*N], w[DV*N], w[MU*N]);
+        Dot<Col>(w[Q*N], w[EDO*N], w[DH1*N]);
+        Ready();
+        CrossCoreWaitFlag(0);
+        Dot<Col>(w[S*N], w[DO*N], w[STDO*N]);
+        Dot<Col>(w[A*N], w[STDO*N], w[DY*N]);
+        Dot<Col>(w[FU*N], w[KH*N], w[UPDATE*N]);
+        Dot<Col>(w[FU*N], w[MU*N], maps[N]);
+        Ready();
+        CrossCoreWaitFlag(0);
+        Dot<Col>(w[RHS*N], w[DY*N], w[DH2*N]);
+        Ready();
+    }
+
+    __aicore__ inline void Scan(GM w, GM f, GM src, bool backward)
+    {
+        if (backward) {
+            Dot<Col>(f, src, w[UPDATE*N]);
+        } else {
+            Dot(f, src, w[UPDATE*N]);
+        }
+        Ready();
+        CrossCoreWaitFlag(0);
+    }
+
     __aicore__ inline void Replay(GM w, GM h, GM u)
     {
         CrossCoreWaitFlag(0);
@@ -370,6 +401,104 @@ public:
         dg = db[BT];
     }
 
+    __aicore__ inline void Prepare(const Args &p, const Meta &t, GM w, GM maps, uint64_t at)
+    {
+        rows = BT;
+        Gates(p, at);
+        if (!lane) {
+            Load(x, View(p.q)[at*BT]);
+            Save(w[Q*N], x);
+            Load(x, View(p.dO)[at*BT]);
+            Muls(x, x, t.scale, N);
+            Save(w[DO*N], x);
+            Scale(x, eg);
+            Save(w[EDO*N], x);
+            Load(x, View(p.v)[at*BT]);
+            Scale(x, beta);
+            Save(w[DV*N], x);
+        } else {
+            Load(x, View(p.a)[at*BT]);
+            Save(w[A*N], x);
+            Load(x, View(p.k)[at*BT]);
+            Save(w[K*N], x);
+            Load(y, View(p.k)[at*BT]);
+            Scale(y, decay);
+            Save(w[FU*N], y);
+            Scale(x, eg);
+            Scale(x, beta);
+            Save(w[RHS*N], x);
+        }
+        Exchange();
+        if (!lane) {
+            Scores(w);
+        }
+        Exchange();
+        if (lane) {
+            Load(x, w[UPDATE*N]);
+            Muls(x, x, -1.0f, N);
+            PipeBarrier<PIPE_ALL>();
+            float factor = eg.GetValue(BT-1);
+            for (int i = 0; i < BT; ++i) {
+                int j = i*(BT+1);
+                x.SetValue(j, x.GetValue(j)+factor);
+            }
+            Save(maps, x);
+        }
+        Exchange();
+        if (!lane) {
+            Load(x, w[DH1*N]);
+            Accumulate(w[DH2*N], true);
+            Save(maps[2*N], x);
+        }
+    }
+
+    __aicore__ inline void Export(const Args &p, GM src, uint32_t head)
+    {
+        Load(x, src);
+        Save(View(p.dh0)[head*N], x);
+    }
+
+    __aicore__ inline void Seed(GM dst, GM_ADDR src, uint32_t head, bool present)
+    {
+        if (!lane) {
+            if (present) {
+                Load(x, View(src)[head*N]);
+            } else {
+                Duplicate(x, 0.0f, N);
+            }
+            Save(dst, x);
+        }
+    }
+
+    __aicore__ inline void Scan(GM w, GM bias, GM dst)
+    {
+        CrossCoreWaitFlag(1);
+        if (!lane) {
+            Load(x, w[UPDATE*N]);
+            Accumulate(bias);
+            Save(dst, x);
+        }
+        CrossCoreSetFlag<0x2, PIPE_MTE3>(0);
+    }
+
+    __aicore__ inline void FinishTile(const Args &p, const Meta &t, GM w, GM h, GM nextDh, uint64_t at)
+    {
+        rows = BT;
+        if (!lane) {
+            Load(state, h);
+        }
+        Replay(p, w, w[END*N], w[(END+1)*N], at, at);
+        if (!lane) {
+            Load(dh, nextDh);
+            RowDot(sums, state, dh);
+            carry = 0.0f;
+            for (int i = 0; i < BT; ++i) {
+                carry += sums.GetValue(i);
+            }
+        }
+        Reverse(p, t, w, h, w[(END+1)*N], at, at, true);
+    }
+
     __aicore__ inline void Run(const Args &p, const Meta &t, GM w, uint64_t head, uint64_t chunks)
     {
         const uint64_t at = head*t.tokens;
@@ -427,6 +556,63 @@ __aicore__ inline void Run(const Args &p, const Meta &t, GM_ADDR workspace)
         cube.Setup(pipe);
     }
     const uint64_t chunks = (static_cast<uint64_t>(t.tokens)+BT-1)/BT;
+    if (t.cores > t.tasks) {
+        // One boundary chain in each direction per head. All other work is tiled.
+        GM w = View(workspace + core*GDN_BWD32_TILES*GDN_BWD32_TILE_BYTES);
+        GM maps = View(workspace + t.cores*GDN_BWD32_TILES*GDN_BWD32_TILE_BYTES);
+        GM states = maps[3*chunks*t.tasks*N];
+        GM grads = states[(chunks+1)*t.tasks*N];
+        if ASCEND_IS_AIV {
+            if (core < t.tasks) {
+                vec.Seed(states[core*(chunks+1)*N], p.h0, core, t.hasInitial);
+                vec.Seed(grads[(core*(chunks+1)+chunks)*N], p.dht, core, t.hasDht);
+            }
+        }
+        for (uint64_t i = core; i < chunks*t.tasks; i += t.cores) {
+            if ASCEND_IS_AIC {
+                cube.Prepare(w, maps[3*i*N]);
+            }
+            if ASCEND_IS_AIV {
+                vec.Prepare(p, t, w, maps[3*i*N], i*BT);
+            }
+        }
+        PipeBarrier<PIPE_ALL>();
+        SyncAll<false>();
+        if (core < 2*t.tasks) {
+            bool backward = core >= t.tasks;
+            uint32_t head = core % t.tasks;
+            GM chain = backward ? grads : states;
+            for (uint64_t j = 0; j < chunks; ++j) {
+                uint64_t c = backward ? chunks-1-j : j;
+                uint64_t slot = head*(chunks+1)+c;
+                GM f = maps[3*(head*chunks+c)*N];
+                if ASCEND_IS_AIC {
+                    cube.Scan(w, f, chain[(slot+backward)*N], backward);
+                }
+                if ASCEND_IS_AIV {
+                    vec.Scan(w, f[(1+backward)*N], chain[(slot+!backward)*N]);
+                }
+            }
+            if ASCEND_IS_AIV {
+                if (backward && t.hasInitial && GetSubBlockIdx() == 0) {
+                    vec.Export(p, chain[head*(chunks+1)*N], head);
+                }
+            }
+        }
+        PipeBarrier<PIPE_ALL>();
+        SyncAll<false>();
+        for (uint64_t i = core; i < chunks*t.tasks; i += t.cores) {
+            uint64_t slot = i+i/chunks;
+            if ASCEND_IS_AIC {
+                cube.Replay(w, w[END*N], w[(END+1)*N]);
+                cube.Reverse(w, states[slot*N], w[(END+1)*N]);
+            }
+            if ASCEND_IS_AIV {
+                vec.FinishTile(p, t, w, states[slot*N], grads[(slot+1)*N], i*BT);
+            }
+        }
+        return;
+    }
     GM w = View(workspace + core*(GDN_BWD32_TILES + 2*chunks)*GDN_BWD32_TILE_BYTES);
     for (uint64_t task = core; task < t.tasks; task += t.cores) {
         for (uint32_t g = 0; g < t.group; ++g) {

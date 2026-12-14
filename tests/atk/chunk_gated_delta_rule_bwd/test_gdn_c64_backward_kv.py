@@ -219,3 +219,42 @@ def test_backward_c64_bf16_dbeta_preserves_state_product():
 def test_backward_c32_fp32(layout, tokens, hv, has_state, has_dht):
     check_backward(32, layout, tokens, 2, hv, None, has_state, has_dht,
                    torch.float32, torch.float32, torch.float32, chunk_size=32)
+
+
+@pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="set GDN_TEST_DEVICE for NPU execution")
+@pytest.mark.parametrize("with_state", [False, True])
+def test_backward_c32_parallel_scan(with_state):
+    """An extra zero token forces serial execution and leaves the terminal state unchanged."""
+    import torch_npu
+    from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_bwd, npu_chunk_gated_delta_rule_fwd
+
+    device = torch.device(os.environ["GDN_TEST_DEVICE"])
+    if not torch.npu.get_device_name(device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93")):
+        pytest.skip("DAV_2201 is required")
+    rng = torch.Generator().manual_seed(32)
+    q, k = [F.normalize(torch.randn(1, 4096, 2, 32, generator=rng), dim=-1) for _ in range(2)]
+    v = torch.randn(q.shape, generator=rng)
+    g = -torch.rand(1, 4096, 2, generator=rng) * 0.01
+    beta = torch.rand(g.shape, generator=rng)
+    do = torch.randn(v.shape, generator=rng)
+    h0, dht = [torch.randn(1, 2, 32, 32, generator=rng).to(device) if with_state else None for _ in range(2)]
+
+    def run(extra):
+        inputs = [torch.cat((x, torch.zeros_like(x[:, :extra])), dim=1).to(device)
+                  for x in (q, k, v, g, beta, do)]
+        opts = dict(scale=0.1, chunk_size=32, initial_state=h0, layout="BSND")
+        _, _, gc, a, *_ = npu_chunk_gated_delta_rule_fwd(
+            *inputs[:5], output_final_state=True, disable_recompute=True, **opts)
+        return npu_chunk_gated_delta_rule_bwd(
+            *inputs[:3], gc, inputs[4], a, inputs[5], dht=dht, **opts)
+
+    parallel, serial = run(0), run(1)
+    for i, name in enumerate(BACKWARD_THRESHOLDS):
+        if i == 5 and not with_state:
+            assert parallel[i] is serial[i] is None
+            continue
+        target = serial[i].cpu()
+        if i < 5:
+            target = target[:, :-1]
+        error = (parallel[i].cpu() - target).norm() / target.norm().clamp_min(1e-8)
+        assert error < (0.01 if name in ("dg", "dbeta") else 0.005), name
