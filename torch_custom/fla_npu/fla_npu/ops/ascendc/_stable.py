@@ -1327,11 +1327,11 @@ def _compact_gdn_packed_fp16(q, cu_seqlens, chunk_indices, chunk_size):
         return cu_seqlens, chunk_indices, None, 0
     offsets, _ = _normalize_chunk_metadata(cu_seqlens, None)
     if not any(start == end for start, end in zip(offsets, offsets[1:])):
-        return cu_seqlens, chunk_indices, None, 0
+        return offsets, chunk_indices, None, 0
     torch = _modules()[0]
     if not str(torch.npu.get_device_name(q.device)).startswith(
             ("Ascend910B", "Ascend910C", "Ascend910_93")):
-        return cu_seqlens, chunk_indices, None, 0
+        return offsets, chunk_indices, None, 0
 
     if not offsets or offsets[0] != 0 or any(a > b for a, b in zip(offsets, offsets[1:])):
         raise ValueError("GDN packed offsets must start at zero and be nondecreasing.")
@@ -1824,6 +1824,11 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
     ``use_beta_sigmoid_in_kernel=True``, so ``beta_eff`` is always returned.
     """
 
+    if int(chunk_size) == 64 and return_intermediate_states and _modules()[0].is_grad_enabled():
+        raise RuntimeError(
+            "npu_chunk_gated_delta_rule_fwd: return_intermediate_states requires "
+            "torch.no_grad() or torch.inference_mode().")
+
     if use_gate_in_kernel:
         if a_log is None:
             raise RuntimeError("npu_chunk_gated_delta_rule_fwd: a_log is required for raw gate.")
@@ -2100,13 +2105,12 @@ def npu_chunk_gated_delta_rule_bwd(
     cumulative `g` from forward and the original logits in `g_raw`.
     `return_intermediate_states` has no effect.
     With fused beta sigmoid, pass the forward's effective beta cache as
-    `beta` and the original logits as `beta_raw`. The cache already includes
-    the scale selected by `allow_neg_eigval`, so the kernel uses that scale
-    directly from the cache.
+    `beta` and the original logits as `beta_raw`. On DAV_2201 C64 the FP32
+    cache can be paired with logits of the Q dtype. `d_beta` follows the
+    original logits' dtype. The cache already includes
+    the scale selected in forward. `allow_neg_eigval` is accepted for
+    compatibility and has no effect in backward.
     """
-    if allow_neg_eigval and not use_beta_sigmoid_in_kernel:
-        raise ValueError("allow_neg_eigval=True requires use_beta_sigmoid_in_kernel=True.")
-
     if use_gate_in_kernel:
         if g_raw is None or a_log is None:
             raise RuntimeError("npu_chunk_gated_delta_rule_bwd: raw gate requires g_raw and a_log.")
@@ -2141,8 +2145,11 @@ def npu_chunk_gated_delta_rule_bwd(
                 ("Ascend910B", "Ascend910C", "Ascend910_93"))
         )
         aligned = supported and logical_dim != 128
+        mixed_bf16_state = q.dtype == torch.bfloat16 and any(
+            state is not None and state.dtype == torch.float32 for state in (initial_state, dht)
+        )
         transpose_state = supported and state_v_first and (
-            aligned or q.dtype in (torch.float16, torch.float32)
+            aligned or mixed_bf16_state or q.dtype in (torch.float16, torch.float32)
         )
     if aligned or transpose_state:
         if (q.shape != k.shape or v.shape[-1] != logical_dim or d_o.shape[-1] != logical_dim

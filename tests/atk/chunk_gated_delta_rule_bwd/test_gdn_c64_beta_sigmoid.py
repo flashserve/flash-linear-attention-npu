@@ -13,7 +13,8 @@ import torch
      (64, torch.bfloat16, True, True), (128, torch.bfloat16, False, False)],
 )
 @pytest.mark.parametrize("double", (False, True))
-def test_beta_sigmoid_cache_and_gradient(dim, dtype, packed, norm, double):
+@pytest.mark.parametrize("fp32_logits", (False, True))
+def test_beta_sigmoid_cache_and_gradient(dim, dtype, packed, norm, double, fp32_logits):
     import torch_npu  # noqa: F401
     from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_bwd, npu_chunk_gated_delta_rule_fwd
 
@@ -33,6 +34,7 @@ def test_beta_sigmoid_cache_and_gradient(dim, dtype, packed, norm, double):
     g = torch.nn.functional.logsigmoid(rand(1, tokens, 4)).to(device)
     logits = rand(1, tokens, 4)
     logits[0, 0, :] = torch.tensor([-20.0, -8.0, 8.0, 20.0])
+    logits = logits.to(torch.float32 if fp32_logits else dtype)
     beta = logits.to(device)
     options = dict(layout="TND" if packed else "BSND", state_v_first=packed)
     if packed:
@@ -54,7 +56,8 @@ def test_beta_sigmoid_cache_and_gradient(dim, dtype, packed, norm, double):
     base = npu_chunk_gated_delta_rule_bwd(*args, **options, **norm_inputs)
     fused = npu_chunk_gated_delta_rule_bwd(*args, beta_raw=beta, **options, **norm_inputs, **kwargs)
     expected_grad = base[3].cpu().double() * expected_beta * (-logits.double()).sigmoid()
-    torch.testing.assert_close(fused[3].cpu(), expected_grad.float(), rtol=1e-4, atol=1e-9)
+    tolerance = max(1e-4, torch.finfo(beta.dtype).eps)
+    torch.testing.assert_close(fused[3].cpu(), expected_grad.to(beta.dtype), rtol=tolerance, atol=1e-9)
     assert fused[3].dtype == beta.dtype
     for i in (0, 1, 2, 4):
         torch.testing.assert_close(fused[i], base[i], rtol=0, atol=0)

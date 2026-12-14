@@ -523,8 +523,11 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
         OP_LOGE_WITH_INVALID_INPUT(OP_NAME, params.gRaw == nullptr ? "gRaw" : "aLog");
         return ACLNN_ERR_PARAM_NULLPTR;
     }
-    if (!params.useGateInKernel && (params.gRaw != nullptr || params.dALogOut != nullptr ||
-                                    params.dDtBiasOut != nullptr)) {
+    if (!params.useGateInKernel && params.gRaw != nullptr) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "gRaw", "requires useGateInKernel=true");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (!params.useGateInKernel && (params.dALogOut != nullptr || params.dDtBiasOut != nullptr)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "gate gradients", "require raw gate");
         return ACLNN_ERR_PARAM_INVALID;
     }
@@ -648,10 +651,12 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
     const bool validBetaType = params.beta->GetDataType() == DataType::DT_BF16 ||
                                params.beta->GetDataType() == DataType::DT_FLOAT ||
                                (fp16 && params.beta->GetDataType() == DataType::DT_FLOAT16);
+    const auto betaGradType = params.useBetaSigmoidInKernel
+        ? params.betaRaw->GetDataType() : params.beta->GetDataType();
     if (!(validGType && validBetaType &&
           params.dGOut->GetDataType() ==
               (params.useGateInKernel ? params.gRaw->GetDataType() : params.g->GetDataType()) &&
-          params.dBetaOut->GetDataType() == params.beta->GetDataType())) {
+          params.dBetaOut->GetDataType() == betaGradType)) {
         OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
             OP_NAME, "g,beta,dG,dBeta",
             std::string("g=") + ge::TypeUtils::DataTypeToSerialString(params.g->GetDataType()) +
@@ -684,16 +689,22 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
         }
     }
     if (params.betaRaw != nullptr) {
-        if (params.betaRaw->GetDataType() != params.beta->GetDataType()) {
+        const auto rawType = params.betaRaw->GetDataType();
+        const auto cacheType = params.beta->GetDataType();
+        const bool mixedBeta = IsDav2201Device() && params.chunkSize == 64 &&
+            cacheType == DataType::DT_FLOAT && rawType == dtype;
+        if (rawType != cacheType && !mixedBeta) {
             OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
                 OP_NAME, "betaRaw", ge::TypeUtils::DataTypeToSerialString(params.betaRaw->GetDataType()),
-                "beta_raw must use the same BF16 or FP32 dtype as beta");
+                "beta_raw must match beta, or match q with a FP32 beta cache on DAV_2201 C64");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
 
-    const auto validStateType = [dtype, fp16](DataType stateType) {
-        return stateType == dtype || (fp16 && stateType == DataType::DT_FLOAT);
+    const bool allowFp32State = fp16 || (dtype == DataType::DT_BF16 && IsDav2201Device() &&
+        params.chunkSize == 64 && !params.stateVFirst);
+    const auto validStateType = [dtype, allowFp32State](DataType stateType) {
+        return stateType == dtype || (allowFp32State && stateType == DataType::DT_FLOAT);
     };
     if (params.initialState != nullptr) {
         const auto stateType = params.initialState->GetDataType();
@@ -701,7 +712,7 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
             OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
                 OP_NAME, "initialState,dh0",
                 ge::TypeUtils::DataTypeToSerialString(params.initialState->GetDataType()),
-                "dh0 must match initial_state, which can also be FP32 on the FP16 path");
+                "dh0 must match initial_state, which can also be FP32 on supported DAV_2201 paths");
             return ACLNN_ERR_PARAM_INVALID;
         }
     } else {
@@ -715,7 +726,7 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
         if (!validStateType(params.dht->GetDataType())) {
             OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
                 OP_NAME, "dht", ge::TypeUtils::DataTypeToSerialString(params.dht->GetDataType()),
-                "dht must use the main dtype or FP32 on the FP16 path");
+                "dht must use the main dtype or FP32 on supported DAV_2201 paths");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
@@ -936,7 +947,10 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
     const aclTensor *kHead = params.k;
     const aclTensor *vHead = params.v;
     const bool usePreloadState = qHead->GetDataType() != DataType::DT_BF16;
-    const bool useFp32Gate = usePreloadState || params.g->GetDataType() == DataType::DT_FLOAT ||
+    const bool fp32State =
+        (params.initialState != nullptr && params.initialState->GetDataType() == DataType::DT_FLOAT) ||
+        (params.dht != nullptr && params.dht->GetDataType() == DataType::DT_FLOAT);
+    const bool useFp32Gate = usePreloadState || fp32State || params.g->GetDataType() == DataType::DT_FLOAT ||
                              params.beta->GetDataType() == DataType::DT_FLOAT;
     const DataType gateType = useFp32Gate ? DataType::DT_FLOAT : DataType::DT_BF16;
     const aclTensor *initialStateKv = params.initialState;

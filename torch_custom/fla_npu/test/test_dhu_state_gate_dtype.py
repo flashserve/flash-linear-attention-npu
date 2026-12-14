@@ -7,16 +7,17 @@ import torch
 
 @pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="set GDN_TEST_DEVICE for NPU execution")
 @pytest.mark.parametrize("gate_name", ["g", "gK"])
+@pytest.mark.parametrize("main_dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
     ("state_dtype", "gate_dtype"),
     [
-        (torch.float32, torch.float16),
+        (torch.float32, None),
         (torch.float32, torch.float32),
-        (torch.float16, torch.float16),
+        (None, None),
     ],
-    ids=["reject-fp16-gate-fp32-state", "fp32-gate-fp32-state", "fp16-gate-fp16-state"],
+    ids=["reject-lowp-gate-fp32-state", "fp32-gate-fp32-state", "same-dtype-gate-and-state"],
 )
-def test_dhu_standalone_state_gate_dtype(gate_name, state_dtype, gate_dtype):
+def test_dhu_standalone_state_gate_dtype(gate_name, main_dtype, state_dtype, gate_dtype):
     import torch_npu  # noqa: F401
     from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_bwd_dhu
 
@@ -24,13 +25,15 @@ def test_dhu_standalone_state_gate_dtype(gate_name, state_dtype, gate_dtype):
     if not torch.npu.get_device_name(device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93")):
         pytest.skip("mixed-state DHU is enabled on DAV_2201")
 
-    qkv = torch.zeros((1, 1, 64, 128), device=device, dtype=torch.float16)
+    state_dtype = state_dtype or main_dtype
+    gate_dtype = gate_dtype or main_dtype
+    qkv = torch.zeros((1, 1, 64, 128), device=device, dtype=main_dtype)
     dht = torch.full((1, 1, 128, 128), 0.5, device=device, dtype=state_dtype)
     gate_shape = qkv.shape[:-1] if gate_name == "g" else qkv.shape
     gate = torch.zeros(gate_shape, device=device, dtype=gate_dtype)
     kwargs = {gate_name: gate, "use_exp2": gate_name == "gK"}
 
-    if state_dtype == torch.float32 and gate_dtype == torch.float16:
+    if state_dtype == torch.float32 and gate_dtype != torch.float32:
         with pytest.raises(RuntimeError, match=r"aclnnChunkGatedDeltaRuleBwdDhuGetWorkspaceSize failed: 161002"):
             npu_chunk_gated_delta_rule_bwd_dhu(
                 qkv, qkv, qkv, qkv, qkv, 1.0, 64, dht=dht, **kwargs,
