@@ -45,16 +45,12 @@ static ge::graphStatus CausalConv1dTilingFunc(gert::TilingContext *context)
 
     CausalConv1dAttrInfo attrInfo;
     if (GetAttrsInfo(context, attrInfo) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            context->GetNodeName(), "attrs",
-            "tiling computation failed");
+        // GetAttrsInfo 内部已带属性名和实际值上报，此处直接透传，不重复上报
         return ge::GRAPH_FAILED;
     }
     bool hasBias = false;
     if (GetShapeDtypeInfo(context, attrInfo, *tiling, hasBias) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            context->GetNodeName(), "GetShapeDtypeInfo",
-            "internal stage execution failed");
+        // GetShapeDtypeInfo 内部已带输入名和实际值上报，此处直接透传，不重复上报
         return ge::GRAPH_FAILED;
     }
 
@@ -172,9 +168,7 @@ static ge::graphStatus CausalConv1dTilingFunc(gert::TilingContext *context)
         const int64_t workspaceSize =
             static_cast<int64_t>(libApiWorkspaceSize) + syncWorkspaceSize + snapshotWorkspaceSize;
         if (SetWorkspaceSize(context, static_cast<size_t>(workspaceSize)) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            context->GetNodeName(), "tiling",
-            "SetWorkspaceSize failed");
+        // SetWorkspaceSize 内部已在 workspace 为空时上报，此处直接透传，不重复上报
         return ge::GRAPH_FAILED;
     }
         if (context->SetScheduleMode(1) != ge::GRAPH_SUCCESS) {
@@ -186,9 +180,7 @@ static ge::graphStatus CausalConv1dTilingFunc(gert::TilingContext *context)
         tiling->hasInitStateWorkspace = 1;
     } else {
         if (SetWorkspaceSize(context, 0) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            context->GetNodeName(), "tiling",
-            "SetWorkspaceSize failed");
+        // SetWorkspaceSize 内部已在 workspace 为空时上报，此处直接透传，不重复上报
         return ge::GRAPH_FAILED;
     }
         tiling->hasInitStateWorkspace = 0;

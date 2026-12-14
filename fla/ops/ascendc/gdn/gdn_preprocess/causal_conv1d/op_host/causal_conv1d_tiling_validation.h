@@ -83,7 +83,8 @@ inline ge::graphStatus ResolveMetadataPair(gert::TilingContext *context, uint32_
     const bool hasDevice = IsOptionalInputPresent(context, deviceIndex);
     const bool hasCpu = IsOptionalInputPresent(context, cpuIndex);
     if (hasDevice && hasCpu) {
-        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(context->GetNodeName(), "device/cpu input", "both present",
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(context->GetNodeName(),
+            std::string(deviceName) + "," + cpuName, "both present",
             "device and cpu inputs are mutually exclusive; provide only one");
         return ge::GRAPH_FAILED;
     }
@@ -94,36 +95,25 @@ inline ge::graphStatus ResolveMetadataPair(gert::TilingContext *context, uint32_
 
 inline ge::graphStatus ResolveMetadataInputs(gert::TilingContext *context, ResolvedMetadataInputs &inputs)
 {
+    // ResolveMetadataPair 内部已按 device/cpu 输入名上报，以下分支直接透传，不重复上报
     if (ResolveMetadataPair(context, QUERY_START_LOC_INDEX, QUERY_START_LOC_CPU_INDEX, "queryStartLoc",
                                     "queryStartLocCpu", inputs.queryStartLocIndex,
                                     inputs.queryStartLocUseCpu) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            context->GetNodeName(), "queryStartLoc",
-            "metadata tensor conversion failed");
         return ge::GRAPH_FAILED;
     }
     if (ResolveMetadataPair(context, CACHE_INDICES_INDEX, CACHE_INDICES_CPU_INDEX, "cacheIndices",
                                     "cacheIndicesCpu", inputs.cacheIndicesIndex,
                                     inputs.cacheIndicesUseCpu) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            context->GetNodeName(), "cacheIndices",
-            "metadata tensor conversion failed");
         return ge::GRAPH_FAILED;
     }
     if (ResolveMetadataPair(context, HAS_INITIAL_STATE_INDEX, HAS_INITIAL_STATE_CPU_INDEX, "hasInitialState",
                                     "hasInitialStateCpu", inputs.hasInitialStateIndex,
                                     inputs.hasInitialStateUseCpu) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            context->GetNodeName(), "hasInitialState",
-            "metadata tensor conversion failed");
         return ge::GRAPH_FAILED;
     }
     if (ResolveMetadataPair(context, NUM_ACCEPTED_TOKENS_INDEX, NUM_ACCEPTED_TOKENS_CPU_INDEX,
                                     "numAcceptedTokens", "numAcceptedTokensCpu", inputs.numAcceptedTokensIndex,
                                     inputs.numAcceptedTokensUseCpu) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            context->GetNodeName(), "numAcceptedTokens",
-            "metadata tensor conversion failed");
         return ge::GRAPH_FAILED;
     }
     if (inputs.queryStartLocUseCpu) {
@@ -267,9 +257,7 @@ inline ge::graphStatus GetShapeDtypeInfo(gert::TilingContext *context, const Cau
     const bool isDecodeMode = (attrInfo.runMode == 1);
     ResolvedMetadataInputs metadataInputs;
     if (ResolveMetadataInputs(context, metadataInputs) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            context->GetNodeName(), "queryStartLoc,cacheIndices,hasInitialState,numAcceptedTokens",
-            "metadata tensor conversion failed");
+        // ResolveMetadataInputs 内部已按 device/cpu 输入名上报，此处直接透传，不重复上报
         return ge::GRAPH_FAILED;
     }
     tiling.activationMode = attrInfo.activationMode;
