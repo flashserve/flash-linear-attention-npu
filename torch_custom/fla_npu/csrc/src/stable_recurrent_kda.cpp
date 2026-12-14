@@ -19,6 +19,7 @@
 #include "stable/exec.h"
 
 #include <cstdint>
+#include <cstring>
 #include <optional>
 
 namespace {
@@ -28,6 +29,7 @@ using fla_npu_stable::stable::AclTensorView;
 using fla_npu_stable::stable::TensorMeta;
 using fla_npu_stable::stable::allocate_bytes;
 using fla_npu_stable::stable::allocate_like;
+using fla_npu_stable::stable::allocate_sizes;
 using fla_npu_stable::stable::enum_name;
 using fla_npu_stable::stable::meta_of;
 using fla_npu_stable::stable::meta_of_handle;
@@ -65,6 +67,19 @@ constexpr const char* kSchemaRecurrentKda =
 // table is the (BSND, TND) subset rather than the canonical four; the codes
 // must match _stable._ENUM["npu_recurrent_kda"]["layout"].
 constexpr const char* kRecurrentKdaLayoutNames[] = {"BSND", "TND"};
+
+bool is_arch22_soc() {
+  static const bool cached = []() {
+    using SocNameFn = const char* (*)();
+    const auto soc_name = reinterpret_cast<SocNameFn>(
+        fla_npu_stable::Runtime::instance().symbol("aclrtGetSocName"));
+    const char* soc = soc_name ? soc_name() : nullptr;
+    return soc != nullptr && (std::strstr(soc, "Ascend910B") != nullptr ||
+                              std::strstr(soc, "Ascend910C") != nullptr ||
+                              std::strstr(soc, "Ascend910_93") != nullptr);
+  }();
+  return cached;
+}
 
 // The caller's state is read-only in non-inplace mode. When that mode
 // requests a final state, ACLNN writes into a separate output pool.
@@ -111,7 +126,17 @@ void run_recurrent_kda(AtenTensorHandle q, AtenTensorHandle k,
 
   const TensorMeta state_meta = meta_of_handle(initial_state);
   if (output_final_state && !inplace_final_state) {
-    final_state->emplace(allocate_like(state_meta));
+    if (is_arch22_soc() && ssm_state_indices.has_value() &&
+        state_meta.ndim == 4 && v_meta.ndim >= 3) {
+      const int64_t total_tokens =
+          (layout == 1) ? v_meta.sizes[0] : (v_meta.sizes[0] * v_meta.sizes[1]);
+      final_state->emplace(allocate_sizes(
+          {total_tokens, state_meta.sizes[1], state_meta.sizes[2],
+           state_meta.sizes[3]},
+          state_meta.scalar_type, state_meta));
+    } else {
+      final_state->emplace(allocate_like(state_meta));
+    }
   }
   AclTensorView v_q(meta_of_handle(q), kAclFormatNd);
   AclTensorView v_k(meta_of_handle(k), kAclFormatNd);

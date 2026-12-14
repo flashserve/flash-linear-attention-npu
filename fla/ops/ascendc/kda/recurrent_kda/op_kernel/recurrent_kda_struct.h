@@ -110,6 +110,7 @@ struct alignas(8) RecurrentKdaTilingData {
     uint32_t windowSize; // A5 token capacity selected by host tiling; A2/A3 ignore it.
     uint32_t a5VfFlags; // A2/A3 keep their existing flags and resource paths.
     uint32_t a5HeadRatio;
+    uint32_t tokenStateOutput; // A2/A3: write per-token states [B*T, HV, ...] when non-inplace + indexed.
 };
 #pragma pack(pop)
 

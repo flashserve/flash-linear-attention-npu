@@ -672,6 +672,9 @@ private:
         tiling.cuSeqlensDtype = ctx_.cuSeqlensDtype == ge::DT_INT32 ? 0 : 1;
         tiling.ssmStateIndicesDtype = ctx_.ssmStateIndicesDtype == ge::DT_INT32 ? 0 : 1;
         tiling.acceptedTokensDtype = ctx_.acceptedTokensDtype == ge::DT_INT32 ? 0 : 1;
+        tiling.tokenStateOutput =
+            (ctx_.isA5 == 0 && ctx_.isA6 == 0 && ctx_.hasSsmStateIndices != 0 &&
+             ctx_.inplaceFinalState == 0 && ctx_.outputFinalState != 0) ? 1U : 0U;
     }
 
     ge::graphStatus CheckShapeValueRangeAndRule(const RecurrentKdaTilingData &tiling) const

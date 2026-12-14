@@ -399,8 +399,19 @@ bool CheckShape(const RecurrentKdaParams &params, RecurrentKdaLayout layout, boo
         ReportInvalid(params, "attnOut", "npu_recurrent_kda: attnOut shape must match value.");
         return false;
     }
-    if (!SameShape(params.finalState, params.initialStateRef)) {
-        ReportInvalid(params, "finalState", "npu_recurrent_kda: finalState shape must match initialStateRef.");
+    const bool allowTokenStateOut = !extendedContract && !params.inplaceFinalState &&
+        params.outputFinalState && params.ssmStateIndicesOptional != nullptr;
+    const bool tokenStateShapeMatches = allowTokenStateOut &&
+        Rank(params.finalState) == 4 &&
+        Dim(params.finalState, DIM0) == totalTokens &&
+        Dim(params.finalState, DIM1) == Dim(params.initialStateRef, DIM1) &&
+        Dim(params.finalState, DIM2) == Dim(params.initialStateRef, DIM2) &&
+        Dim(params.finalState, DIM3) == Dim(params.initialStateRef, DIM3);
+    if (!SameShape(params.finalState, params.initialStateRef) && !tokenStateShapeMatches) {
+        ReportInvalid(params, "finalState",
+            allowTokenStateOut
+                ? "npu_recurrent_kda: finalState shape must match initialStateRef or [total_tokens,HV,dim2,dim3]."
+                : "npu_recurrent_kda: finalState shape must match initialStateRef.");
         return false;
     }
     if (extendedContract) {

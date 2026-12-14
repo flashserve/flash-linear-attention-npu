@@ -20,24 +20,25 @@ Shape 符号统一引用 [KDA 模型符号表](../../README.md#model-shape-symbo
 
 | 名称 | 必选/可选 | Shape | Dtype | Layout | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| `q` | 必选 | `BSND=[B,T,H_k,K]` 或 `TND=[T,H_k,K]` | BF16 | BSND/TND | query |
-| `k` | 必选 | 与 `q` 相同 | BF16 | BSND/TND | key |
-| `v` | 必选 | `BSND=[B,T,H_v,V]` 或 `TND=[T,H_v,V]` | BF16 | BSND/TND | value |
+| `q` | 必选 | `BSND=[B,T,H_k,K]` 或 `TND=[T,H_k,K]` | A2/A3: BF16/FP16/FP32；A5/A6: BF16 | BSND/TND | query |
+| `k` | 必选 | 与 `q` 相同 | 与 `q` 相同 | BSND/TND | key |
+| `v` | 必选 | `BSND=[B,T,H_v,V]` 或 `TND=[T,H_v,V]` | 与 `q` 相同 | BSND/TND | value |
 | `g` | 必选 | `BSND=[B,T,H_v,K]` 或 `TND=[T,H_v,K]` | FP32/BF16/FP16 | BSND/TND | 预计算 step log gate 或 raw gate |
 | `beta` | 必选 | `BSND=[B,T,H_v]` 或 `TND=[T,H_v]` | FP32/BF16/FP16 | BSND/TND | delta 更新系数 |
 | `initial_state` | 必选 | V-first `[state_capacity,H_v,V,K]` 或 K-first `[state_capacity,H_v,K,V]` | FP32/BF16 | ND | 初始状态池；原位和非原位模式均须显式传入非 `None` 张量 |
 | `cu_seqlens` | 可选 | `[seq_num+1]` | INT32/INT64 | ND | 提供时，按 `cu_seqlens` 划分序列；为空时 BSND 按 batch 行划分，TND 视为一条序列 |
 | `ssm_state_indices` | 可选 | packed `[>=T]` 或 speculative `[seq_num,max_step]` | INT32/INT64 | ND | 每个 token 对应的 state pool 槽索引 |
-| `A_log` | 条件必选 | `[H_v]` | FP32 | ND | `use_gate_in_kernel=True` 时必选 |
+| `A_log` | 条件必选 | `[H_v]` | FP32 | ND | `use_gate_in_kernel=True` 时，A5/A6 必选；A2/A3 可省略（等价于单位衰减 `exp(0)=1`） |
 | `dt_bias` | 可选 | `[H_v*K]` 或 `[H_v,K]` | FP32 | ND | raw gate 偏置 |
 | `num_accepted_tokens` | 可选 | `[seq_num]` | INT32/INT64 | ND | 必须与 `ssm_state_indices` 一起传 |
+| `out` | 可选（Python 主入口） | 与 `v` 相同 | 与 `v` 相同 | BSND/TND | 预分配连续输出缓冲区；传入时 kernel 直接写入该缓冲区并返回同一张量 |
 
 ### 2.2 输出
 
 | 名称 | Shape | Dtype | 说明 |
 | --- | --- | --- | --- |
-| `out` | 与 `v` 相同 | BF16 | recurrent 输出 |
-| `final_state` | 与 `initial_state` 同 shape/dtype | FP32/BF16 | 原位模式与输入 alias；非原位模式为独立输出；`output_final_state=False` 时 Python 主入口不返回 state |
+| `out` | 与 `v` 相同 | 与 `v` 相同 | recurrent 输出 |
+| `final_state` | 与 `initial_state` 同 shape/dtype（A2/A3 传入 `ssm_state_indices` 且 `inplace_final_state=False, output_final_state=True` 时为 `[total_tokens,H_v,K/V,V/K]`） | FP32/BF16 | 原位模式与输入 alias；非原位模式为独立输出；`output_final_state=False` 时 Python 主入口不返回 state |
 
 ### 2.3 属性
 
@@ -132,7 +133,8 @@ recurrent_kda(q, k, v, g, beta, initial_state=None, *,
               inplace_final_state=True,
               use_qk_l2norm_in_kernel=False, use_gate_in_kernel=False,
               use_beta_sigmoid_in_kernel=False, allow_neg_eigval=False,
-              safe_gate=False, lower_bound=None, state_v_first=False)
+              safe_gate=False, lower_bound=None, state_v_first=False,
+              out=None)
 ```
 
 稳定入口经 Stable-ABI 适配层调用 aclnn（纯 Python `ctypes` 直调保留为参考实现与回退），不依赖 legacy `torch.ops.npu` 注册。`initial_state` 必须显式传入非 `None` 张量。
@@ -208,8 +210,10 @@ A6 的 V=256 在 arch92 engine 内按 128 切片串行处理。
 
 ## 7. 已知限制
 
-- `q/k/v/out` 当前仅支持 BF16。
-- `K/V` 当前仅支持 `K=128,V=128` 或 `K=128,V=256` 两档枚举。
+- `q/k/v/out` 在 A2/A3 支持 BF16/FP16/FP32（四者 dtype 须一致）；A5/A6 当前仅支持 BF16。
+- `K/V` 在 A2/A3 支持 `1 <= K <= 128` 且 `1 <= V <= 256`；A5/A6 当前仅支持 `K=128,V=128` 或 `K=128,V=256`。
+- A2/A3 非原位无索引 varlen 空序列按位透传对应 `initial_state` 至 `final_state`；带 `ssm_state_indices` 的空序列仍不读取 `ssm_state_indices/num_accepted_tokens`，也不修改状态池。
+- A2/A3 传入 `ssm_state_indices` 且 `inplace_final_state=False, output_final_state=True` 时，输出逐 token 状态 `[total_tokens,H_v,V/K,K/V]`，保持输入状态池不变。
 - Python/aclnn 入口支持符合 stride 约束的非连续 Q/K/V 与 `initial_state`。
 - Q/K/V 直接访问要求 feature stride=1、head/token 区间不重叠、stride 为正；BSND `B>1` 时
   `batchStride == T * tokenStride`。已验证的 feature-gap、zero-stride、batch-gap view 由 ACLNN

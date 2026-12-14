@@ -102,6 +102,7 @@ public:
         stateVFirst_ = (tilingData->stateVFirst == 1);
         outputFinalState_ = (tilingData->outputFinalState == 1);
         inplaceFinalState_ = (tilingData->inplaceFinalState == 1);
+        tokenStateOutput_ = (tilingData->tokenStateOutput == 1);
         shouldStoreState_ = (inplaceFinalState_ || outputFinalState_);
         gateDtype_ = tilingData->gateDtype;
         betaDtype_ = tilingData->betaDtype;
@@ -408,13 +409,20 @@ private:
         }
         if (hasAcceptedTokens_) {
             int64_t acceptedTokenNum = LoadAcceptedTokens(batchIdx);
-            if (acceptedTokenNum <= 0 || acceptedTokenNum > seqLen) {
+            const int64_t maxAccepted =
+                (ssmStateStride_ > 0) ? static_cast<int64_t>(ssmStateStride_) : seqLen;
+            if (acceptedTokenNum <= 0 || acceptedTokenNum > maxAccepted) {
+                return false;
+            }
+            if (LoadStateSlot(batchIdx, seq0, seq0 + acceptedTokenNum - 1) == INVALID_STATE_SLOT) {
                 return false;
             }
         }
-        for (int64_t step = 0; step < seqLen; ++step) {
-            if (LoadStateSlot(batchIdx, seq0, seq0 + step) == INVALID_STATE_SLOT) {
-                return false;
+        if (!tokenStateOutput_) {
+            for (int64_t step = 0; step < seqLen; ++step) {
+                if (LoadStateSlot(batchIdx, seq0, seq0 + step) == INVALID_STATE_SLOT) {
+                    return false;
+                }
             }
         }
         return true;
@@ -1242,8 +1250,8 @@ private:
                     uint64_t curQKOffset = static_cast<uint64_t>(seq_i - windowStart) * alignK_;
                     uint64_t curVOffset = static_cast<uint64_t>(seq_i - windowStart) * alignV_ + v_i;
                     uint64_t attnOffset = (static_cast<uint64_t>(seq_i) * NV_ + head_i) * realV_ + v_i;
-                    uint64_t curStateSlot = StateSlotForToken(batchIdx, seq0, seq_i);
-                    uint64_t curStateOutSlot = curStateSlot;
+                    uint64_t curStateOutSlot =
+                        tokenStateOutput_ ? static_cast<uint64_t>(seq_i) : StateSlotForToken(batchIdx, seq0, seq_i);
                     const bool storeStateNow = shouldStoreState_ && (hasSsmStateIndices_ || seq_i == seq1 - 1);
                     beta_ = betaValues.GetValue(seq_i - windowStart);
                     Compute(curSingleV, curQKOffset, curVOffset, storeStateNow);
@@ -1279,7 +1287,7 @@ private:
             if (hasPendingState) {
                 // The final two snapshots can target the same GM slot without another
                 // queue allocation to wait for the preceding MTE3 write.
-                if (hasSsmStateIndices_ && seq1 - seq0 > 1 &&
+                if (!tokenStateOutput_ && hasSsmStateIndices_ && seq1 - seq0 > 1 &&
                     pendingStateSlot == StateSlotForToken(batchIdx, seq0, seq1 - 2)) {
                     int32_t eventId = GetTPipePtr()->AllocEventID<HardEvent::MTE3_S>();
                     SetFlag<HardEvent::MTE3_S>(eventId);
@@ -1422,6 +1430,7 @@ private:
     bool stateVFirst_;
     bool outputFinalState_;
     bool inplaceFinalState_;
+    bool tokenStateOutput_;
     bool shouldStoreState_;
     bool useAddFoldReduce_;
     float beta_;
