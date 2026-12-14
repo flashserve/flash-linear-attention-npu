@@ -43,8 +43,8 @@ outputs = chunk_kda_fwd(
 | --- | --- | --- | --- |
 | `q` / `k` | 必选 | 输入 layout 对应 Shape；FP16/BF16 | query / key；三算子组合场景要求 BF16 |
 | `v` | 必选 | 与 `q` 同 dtype | value |
-| `g` | 必选 | 去掉 V 维的 Shape（含 K 维）；FP32/BF16 | raw gate，或已激活的自然对数 gate |
-| `beta` | 必选 | 去掉 K 维的 Shape；FP32/BF16 | delta 系数 |
+| `g` | 必选 | 去掉 V 维的 Shape（含 K 维）；FP32/BF16，A2/A3 chunk64 也支持 FP16 | raw gate，或已激活的自然对数 gate |
+| `beta` | 必选 | 去掉 K 维的 Shape；FP32/BF16，A2/A3 chunk64 也支持 FP16 | delta 系数 |
 | `scale` | 必选 | float | attention scale |
 | `chunk_size` | `64` | int | 分块长度；支持 `64`（三段式）与 `32`（单 kernel 大融合，见下），其它取值参数校验阶段返回 `ACLNN_ERR_PARAM_INVALID` |
 | `layout` | `"BSND"` | str | `BSND`/`BNSD`/`TND`/`NTD`，只解释输入 |
@@ -68,6 +68,10 @@ outputs = chunk_kda_fwd(
 | `q_hat_out` / `k_hat_out` | `None` | `[B,HK,T,D]`（packed `[HK,T,D]`）；与 q/k 同 dtype | 传入即导出归一化后的 q/k |
 | `q_rstd_out` / `k_rstd_out` | `None` | `[B,HK,T]`（packed `[HK,T]`）；FP32 | 传入即导出 rstd；`use_qk_l2norm_in_kernel=false` 时不产出 |
 | `beta_eff_out` | `None` | `[B,HV,T]`（packed `[HV,T]`）；FP32 | 传入即导出生效 beta；`use_beta_sigmoid_in_kernel=false` 时不产出 |
+
+在 A2/A3 上，`chunk_size=64` 且 `K=V=64` 或 `K=V=128` 时，Python 入口分别检查
+`g` 和 `beta`，仅将其中的 FP16 张量转为 FP32，再调用原有算子。两者可以分别指定
+dtype，`q/k/v` 和输出的 dtype 规则保持不变。
 
 `epsilon` / `use_qk_l2norm_in_kernel` / `use_beta_sigmoid_in_kernel` / `allow_neg_eigval` /
 `use_exp2` 取非默认值时，chunk64 调用必须落在三算子组合场景（BF16 q/k/v、`K=V=128`、
