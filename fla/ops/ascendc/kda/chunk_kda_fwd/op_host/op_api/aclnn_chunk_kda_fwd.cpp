@@ -490,9 +490,6 @@ aclnnStatus CheckParams(const ChunkKdaFwdParams &params, KdaFwdLayout &layout, K
     CHECK_COND(info.hNum > 0 && info.hvNum >= info.hNum && info.hvNum % info.hNum == 0,
                ACLNN_ERR_PARAM_INVALID,
                "H and HV must be positive, HV must be greater than or equal to H, and HV must be divisible by H.");
-    CHECK_COND(params.chunkSize != 64 || info.hvNum / info.hNum <= 16,
-               ACLNN_ERR_PARAM_INVALID,
-               "chunk64 GVA requires HV/HK in [1,16].");
     CHECK_COND(info.hNum <= MAX_KDA_HEAD_NUM && info.hvNum <= MAX_KDA_HEAD_NUM,
                ACLNN_ERR_PARAM_INVALID, "H and HV must be less than or equal to 128.");
     // K/V 仅支持 K=V=64 与 K=V=128 两档，不支持混合档（如 K=64/V=128）或
