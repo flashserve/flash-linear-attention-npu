@@ -62,11 +62,37 @@ def _fits_text_layout(tensor, *, key_or_value):
 def vdn_forward_from_features(q, k, v, beta, bounds, *, frame_mean, down_weight, up_weight,
                               dt_bias, a_log, text_k=None, text_v=None, text_beta=None,
                               short_conv=None, frame_size=None, frame_tile=None, value_first=False):
-    """Run the 910B VDN frontend and video recurrence as one kernel.
+    """Compute the out-of-window VDN readout in one mixed AIC/AIV kernel on 910B.
 
-    Q/K/V are BF16 views of packed [F,S,H,128] video data. Text K/V are
-    [L,H,128] and post-sigmoid text beta is [L,H] or [L,H,1]. The kernel uses
-    deterministic reductions; value_first is retained for API compatibility.
+    F is the frame count (1 to 1024), H the local head count (1 to 64),
+    S the positive token count per frame, and W the frame-mean width
+    (1 to 65536). The head dimension is 128. Panel indexing and available
+    device memory constrain S. The projected text length L (0 to 65536)
+    is independent of F * S.
+
+    Pass q, k and v as BF16 [F,H,S,128] views obtained by transposing
+    axes 1 and 2 of contiguous [F,S,H,128] tensors. beta is contiguous
+    BF16 [F,H,S]. Each row of CPU int64 bounds [F,2] gives an inclusive
+    window [lo, hi] containing the current frame. All other tensors must
+    be on the same NPU.
+
+    The keyword-only inputs frame_mean [F,W], down_weight [128,W],
+    up_weight [H*128,128], dt_bias (H*128 elements) and a_log [H] are
+    contiguous FP32 or BF16 tensors used to compute frame decay.
+
+    Supply text_k and text_v in BF16 [L,H,128] with post-sigmoid BF16
+    text_beta [L,H] or [L,H,1]. Omit all three or pass L=0 for zero
+    initial state. To enable short convolution, provide frame_size as
+    (height, width) with height * width == S and short_conv as a mapping
+    from both "k" and "v" to pairs of BF16 spatial [H*128,1,5,5] and
+    temporal [H*128,5] weights.
+
+    frame_tile optionally caps frames per panel at a positive power of
+    two. Actual panels may be smaller. value_first has no effect.
+    Use inference_mode or no_grad with matmul and convolution HF32 off.
+    Both PyTorch determinism settings use the same kernel.
+
+    Returns a BF16 tensor of shape [F,H,S,128].
     """
     if torch.is_grad_enabled():
         raise ValueError("vdn_forward_from_features requires an inference or no_grad context")
