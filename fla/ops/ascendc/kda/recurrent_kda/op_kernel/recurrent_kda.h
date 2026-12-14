@@ -100,7 +100,9 @@ public:
         allowNegEigval_ = (tilingData->allowNegEigval == 1);
         safeGate_ = (tilingData->safeGate == 1);
         stateVFirst_ = (tilingData->stateVFirst == 1);
-        shouldStoreState_ = (tilingData->inplaceFinalState == 1 || tilingData->outputFinalState == 1);
+        outputFinalState_ = (tilingData->outputFinalState == 1);
+        inplaceFinalState_ = (tilingData->inplaceFinalState == 1);
+        shouldStoreState_ = (inplaceFinalState_ || outputFinalState_);
         gateDtype_ = tilingData->gateDtype;
         betaDtype_ = tilingData->betaDtype;
         cuSeqlensDtype_ = tilingData->cuSeqlensDtype;
@@ -288,6 +290,14 @@ public:
             int64_t seq1 = SequenceEnd(batch_i);
             int64_t seqLen64 = seq1 - seq0;
             if (seqLen64 == 0) {
+                if (!hasSsmStateIndices_ && !inplaceFinalState_ && outputFinalState_) {
+                    uint64_t head_i = FindNextTaskHead(batch_i, 0);
+                    const uint64_t headEnd = TaskHeadEnd(batch_i);
+                    while (head_i < headEnd) {
+                        CopyEmptySequenceState(batch_i, head_i);
+                        ++head_i;
+                    }
+                }
                 continue;
             }
             int64_t seqLen = seqLen64;
@@ -1030,6 +1040,21 @@ private:
         attnOutQueue_.FreeTensor(attnLocal);
     }
 
+    __aicore__ inline void CopyEmptySequenceState(uint64_t batchIdx, uint64_t head)
+    {
+        for (uint64_t v_i = 0; v_i < realV_; v_i += vStep_) {
+            uint32_t curSingleV = v_i + vStep_ > realV_ ? realV_ - v_i : vStep_;
+            PrefetchState(batchIdx, head, v_i, curSingleV);
+            LocalTensor<stateType> stateInLocal = stateInQueue_.DeQue<stateType>();
+            LocalTensor<stateType> stateOutLocal = stateOutQueue_.AllocTensor<stateType>();
+            const uint32_t copyElems = stateVFirst_ ? (curSingleV * alignK_) : (realK_ * vStep_);
+            DataCopy(stateOutLocal, stateInLocal, copyElems);
+            stateInQueue_.FreeTensor(stateInLocal);
+            stateOutQueue_.EnQue<stateType>(stateOutLocal);
+            CopyOutState(batchIdx, head, v_i, curSingleV);
+        }
+    }
+
     __aicore__ inline void CopyOutState(uint64_t stateSlot, uint64_t head, uint64_t vOffset,
                                          uint32_t curSingleV)
     {
@@ -1395,6 +1420,8 @@ private:
     bool allowNegEigval_;
     bool safeGate_;
     bool stateVFirst_;
+    bool outputFinalState_;
+    bool inplaceFinalState_;
     bool shouldStoreState_;
     bool useAddFoldReduce_;
     float beta_;

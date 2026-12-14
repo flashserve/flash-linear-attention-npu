@@ -637,12 +637,14 @@ def npu_recurrent_kda(
     safe_gate=False,
     lower_bound=None,
     state_v_first=False,
+    out=None,
 ):
     """Recurrent KDA forward via the Stable-ABI launcher.
 
     ``layout`` is mapped to an int code (BSND=0, TND=1) because the stable
     argument conversions do not carry strings. Non-inplace calls read the
     input state and return a separate pool when ``output_final_state`` is true.
+    When ``out`` is provided, the kernel writes directly into that buffer.
     """
 
     layout_code = _char_code("npu_recurrent_kda", "layout", layout)
@@ -653,6 +655,8 @@ def npu_recurrent_kda(
         if inplace_final_state:
             _refuse_grad_state("npu_recurrent_kda", initial_state)
         initial_state = initial_state.detach()
+    if out is not None and out.requires_grad:
+        _refuse_grad_state("npu_recurrent_kda", out)
 
     scale_value = (float(k.shape[-1]) ** -0.5) if scale is None else float(scale)
     lower = -5.0 if lower_bound is None else float(lower_bound)
@@ -661,7 +665,7 @@ def npu_recurrent_kda(
     op = _OP_CACHE.get("npu_recurrent_kda")
     if op is None:
         op = _op("npu_recurrent_kda")
-    out, final_state = op(
+    result_out, final_state = op(
         q,
         k,
         v,
@@ -684,16 +688,22 @@ def npu_recurrent_kda(
         bool(safe_gate),
         lower,
         bool(state_v_first),
+        out,
         stream,
     )
     if inplace_final_state and initial_state is not None:
         bump = _INC_VERSION
         if bump is None:
             bump = _increment_version()
-        bump((initial_state,))
+        bump((initial_state, out) if out is not None else (initial_state,))
+    elif out is not None:
+        bump = _INC_VERSION
+        if bump is None:
+            bump = _increment_version()
+        bump((out,))
     if inplace_final_state and output_final_state:
         final_state = initial_state
-    return out, final_state
+    return (out if out is not None else result_out), final_state
 
 
 # ---------------------------------------------------------------------------
