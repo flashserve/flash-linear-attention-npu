@@ -74,6 +74,12 @@ class TestVdnPipeline(unittest.TestCase):
                         self.assertTrue(torch.equal(output.view(torch.int16), baseline.view(torch.int16)))
                         oracle = expected(apply_short_conv(case, grid, weights) if grid else case)
                         check(output, oracle)
+                        if (f, h, grid) == (85, 7, (27, 15)):
+                            # Submit consecutive forwards on the same stream before readback.
+                            repeated = [entry.vdn_forward(*args, **options) for _ in range(3)]
+                            entry.vdn_forward(*args, **options)
+                            for result in repeated:
+                                self.assertTrue(torch.equal(result, output))
             finally:
                 torch.use_deterministic_algorithms(previous, warn_only=warn_only)
                 torch.npu.matmul.allow_hf32 = old_matmul

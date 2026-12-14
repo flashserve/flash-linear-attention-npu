@@ -8,20 +8,26 @@ The qualified range is 64–96 frames and 4–16 heads, with 405 tokens and head
 
 The fused path keeps frame-wise workspaces live across stages. On shapes newly admitted to this path, peak allocation can exceed the tiled fallback even with the injection buffer removed. For example, 96 frames and 16 heads with K/V convolution used about 2.49 GiB of incremental NPU allocation on 910B3, compared with about 0.56 GiB for the fallback.
 
-The A2 wheel builds the device library with the active CANN SDK (minimum 8.5). The Stable ABI launcher submits it on the caller's stream. The build uses the repository CATLASS headers. The activation, temporal stencil and Newton initialization use Ascend C vector operations. The spatial convolution and both Gram kernels compile from source as part of the same device library.
+The A2 wheel builds the device library with the active CANN SDK (minimum 8.5). The Stable ABI launcher submits it on the caller's stream. The build uses the repository CATLASS headers. The five vector entry points for activation, the temporal stencil and Newton initialization retain their device IR. The build links the installed A2 vector bitcode from Triton or the active CANN compiler. Set `TRITON_METAOP_LIBRARY` to provide an explicit matching module. The spatial convolution and both Gram kernels compile from source as part of the same device library.
 
 Run `VDN_TEST_DEVICE=7 python -m unittest discover -s tests/atk/vdn_forward` against the built wheel to check dispatch, CPU reference agreement, and bitwise equivalence to the existing implementation.
 
 ## Device validation
 
-The Ascend 910B2C (24 AIC / 48 AIV) build was exercised on CANN 8.5.0 with FP32 matmul, deterministic algorithms and BF16 video features. Both public entries were checked against the reference. The table compares the previous PR head on this toolkit (tiled path) to the mixed kernel, with paired K/V convolutions, a precomputed text state and 405 tokens per frame. Each row uses five warmups and 31 synchronized measurements with alternating order. Output bits matched the baseline before timing. Peak allocation includes the output and excludes the input tensors.
+On Ascend 910B2C (24 AIC / 48 AIV) with CANN 8.5.0, the comparison uses PR #1394 at `41c3b5be` with its fused path enabled on the same SDK. Both packages used BF16 features, FP32 matmul, deterministic mode and 405 tokens per frame. Each public call was validated against the full CPU reference. Two independent processes alternated on the same NPU after eight warmups per case and collected 64 synchronized wall-clock measurements each. Peak allocated memory is the incremental allocation during one forward, including its output.
 
-| Frames | Local heads | Grid | Baseline P50 (ms) | Mixed P50 (ms) | Baseline / mixed peak (MiB) |
-|---:|---:|:---|---:|---:|---:|
-| 85 | 7 | 27 × 15 | 9.365 | 5.278 | 383.9 / 998.4 |
-| 87 | 7 | 27 × 15 | 9.569 | 5.393 | 384.0 / 1017.5 |
-| 87 | 14 | 27 × 15 | 18.347 | 11.071 | 488.5 / 2024.8 |
-| 86 | 8 | 15 × 27 | 11.146 | 6.063 | 278.2 / 1149.5 |
+| Frames | Local heads | Paired convolution | Text input | PR P50 / P90 (ms) | Current P50 / P90 (ms) | Peak on both (MiB) |
+|---:|---:|:---:|:---|---:|---:|---:|
+| 87 | 7 | yes | state | 3.982 / 4.148 | 3.941 / 4.112 | 1018.8 |
+| 85 | 7 | yes | state | 3.894 / 4.026 | 3.867 / 4.009 | 993.7 |
+| 87 | 14 | yes | state | 8.205 / 8.376 | 8.195 / 8.391 | 2026.8 |
+| 87 | 7 | no | state | 2.898 / 2.995 | 2.857 / 2.982 | 837.4 |
+| 85 | 7 | no | state | 2.819 / 2.907 | 2.787 / 2.882 | 816.5 |
+| 87 | 14 | no | state | 5.793 / 5.932 | 5.769 / 5.923 | 1663.9 |
+| 85 | 7 | yes | 3797 | 4.379 / 4.512 | 4.322 / 4.459 | 994.4 |
+| 87 | 14 | yes | 257 | 8.570 / 8.744 | 8.516 / 8.687 | 2028.3 |
+
+Both paths matched the CPU reference within relative L2 0.00043 and peak-normalized error 0.0052. The 40-group PR prefix and the 48-group device prefix can round differently on B2C. The launcher retains the workspace on the caller thread until the host queue has submitted the mixed kernel. The device executes asynchronously on the caller stream.
 
 In deterministic mode the tiled bridge and the mixed kernel both group the FP32 prefix additions by the number of vector cores. In particular this preserves repeatability on 8.5 after an application changes the PyTorch deterministic setting. The tiled implementation reuses its private logarithm buffer to hold the group totals.
 
