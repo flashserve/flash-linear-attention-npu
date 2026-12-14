@@ -321,14 +321,37 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
         plainTiling.isVariedLen=cuSeqlensTensor!=nullptr;plainTiling.shapeBatch=logicalBatch;
         plainTiling.tokenBatch=logicalBatch;plainTiling.layout=layoutValue;
 
-            blockDim=static_cast<uint32_t>(std::min<uint64_t>(sequences*logicalVHeads*4,
-                ascendcPlatform.GetCoreNumAic()));
+            const uint64_t aicCores = ascendcPlatform.GetCoreNumAic();
+            const uint64_t headChains = sequences * static_cast<uint64_t>(logicalVHeads);
+            // Choose V-splits per head chain:
+            //   1 -> 256 cols/AIC (2 pairSlots x 2 AIV x 64 cols, 4x W/kg reuse + overlap)
+            //   2 -> 128 cols/AIC (2 pairSlots x 2 AIV x 32 cols, merged N=64 Cube + overlap)
+            //   4 ->  64 cols/AIC (2 pairSlots x 2 AIV x 16 cols, merged N=32 Cube + overlap)
+            //   8 ->  32 cols/AIC (1 pairSlot  x 2 AIV x 16 cols, merged N=32 Cube on 16 AICs for H=2)
+            uint32_t vSplits = 1U;
+            if (headChains >= aicCores) {
+                vSplits = 1U;
+            } else if (headChains * 2ULL >= aicCores) {
+                vSplits = 2U;
+            } else if (headChains * 4ULL >= aicCores) {
+                vSplits = 4U;
+            } else if (headChains * 8ULL <= aicCores) {
+                vSplits = 8U;
+            } else {
+                vSplits = 4U;
+            }
+            blockDim=static_cast<uint32_t>(std::min<uint64_t>(headChains*vSplits, aicCores));
             // The private route reuses existing fields; no tiling-ABI expansion.
             plainTiling.coreBoundCount=blockDim;
+            plainTiling.vUpdateWorkspaceOffset=vSplits;
             // asc_opc passes usrWorkspace to the user kernel: its parameter
             // already skips CANN's reserved prefix. Keep this offset user-relative.
             plainTiling.vWorkspaceOffset=0;
-            workspaceSize+=static_cast<size_t>(blockDim)*98304;
+            // Per AIC core: up to 4 (pairSlot, lane) slots x (64 + 256) * vTile * 4B <= 320 KiB.
+            const uint32_t pairSlots = vSplits == 8U ? 1U : 2U;
+            const uint32_t vTile = 256U / (vSplits * pairSlots * 2U);
+            const size_t slotBytes = static_cast<size_t>(pairSlots) * 2U * 320U * vTile * sizeof(float);
+            workspaceSize+=static_cast<size_t>(blockDim)*slotBytes;
 
     } else {
         processor.Process(plainTiling, blockDim, workspaceSize);

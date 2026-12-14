@@ -694,8 +694,19 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
     tiling.set_betaMode(betaMode);
     tiling.set_gateMode(gateMode);
     tiling.set_outputMode(outputMode);
-    // 当前只有通用流水线；字段保留在 TilingData 中，不改变既有布局。
-    tiling.set_pipelineVariant(kv256 ? 1U : 0U);
+    // 非 KV256 保持 0；KV256 复用既有字段携带 0x100 | 7-bit 可选输出存在掩码，不改变 TilingData 布局。
+    uint32_t kv256OutMask = 0U;
+    if (kv256) {
+        // Output indices: 2=akk, 5=qg, 8=q_hat, 9=k_hat, 10=q_rstd, 11=k_rstd, 12=beta_eff.
+        const size_t optOutIdx[7] = {2, 5, 8, 9, 10, 11, 12};
+        for (uint32_t bit = 0; bit < 7; ++bit) {
+            const auto *outShape = context->GetOutputShape(optOutIdx[bit]);
+            if (outShape != nullptr && outShape->GetOriginShape().GetShapeSize() > 0) {
+                kv256OutMask |= (1U << bit);
+            }
+        }
+    }
+    tiling.set_pipelineVariant(kv256 ? (0x100U | kv256OutMask) : 0U);
     tiling.set_useExp2(*useExp2Ptr);
 
     context->SetTilingKey(tilingKey);

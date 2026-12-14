@@ -342,9 +342,10 @@ OP_ATTR 与 Host 枚举索引一一对应，不增加公开调用参数。FwdH �
 没有 general AIV fallback、fwdh_gen、Small/BF128 或 shared-Cube skipB。
 
 Prepare 每 AIC 工作组使用两个 head lane × 两代 record，record 大小由
-`RecordFor(min(T,64))` 决定（536–2456 KiB），组数不超过 AIC 数；FwdH 每使用
-AIC 98304B，Finalize 每使用 AIC 两个 16KiB 结果槽，另加各自 CANN workspace
+`RecordFor(min(T,64))` 决定（468–2388 KiB），组数不超过 AIC 数；FwdH 每使用
+AIC 至多 320 KiB（按 `vSplits` 动态切分），Finalize 在默认直写模式（`pairMode=false`）
+Host 仅预留系统 workspace（0 B 用户结果槽；若启用与 `headOnly` 互斥的 `pairMode` 回退则每 AIC 预留 64 KiB），另加各自 CANN workspace
 前缀。FwdH/Finalize 的内部 offset 相对于用户 workspace，不能再次加系统前缀。
 V-first 在整体组合中转为 K-first 后回写，公开状态布局不变。
 
-代码沿用已有文件：Prepare 的 resource/vector/cube，FwdH 的 cube/vec/utils，Finalize 的 struct/cube/kernel；仅归并源码，计算和流水行为不变。
+代码沿用已有文件：Prepare 的 resource/vector/cube，FwdH 的 cube/vec/utils，Finalize 的 struct/cube/kernel；不新增公开接口或注册算子。

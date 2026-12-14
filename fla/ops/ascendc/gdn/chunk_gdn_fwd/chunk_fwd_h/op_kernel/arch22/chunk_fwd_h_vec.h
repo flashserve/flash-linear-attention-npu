@@ -1008,191 +1008,273 @@ __aicore__ inline void Copy(AscendC::TPipe &pipe,
 }
 
 // Copyright (c) 2026 Tianjin University, Ltd. SPDX-License-Identifier: BSD-3-Clause
-#ifndef FWDH_D_BLOCK_PIPELINE
-#define FWDH_D_BLOCK_PIPELINE 0
-#endif
 namespace GDN::Arch22::FwdH256 {
-constexpr uint16_t H_READY=0,P_READY=1,P_FREE=2,RIGHT_READY=3,RIGHT_FREE=4,D_READY=5,D_FREE=6,DONE=7,ACK=8;
-constexpr uint32_t SLOT_FLOATS=4096+4096+16384;
-// Distinct one-credit flags: a whole-chunk D_FREE drains all four before reuse.
-__aicore__ inline void PublishD(uint32_t block) {
-    using namespace AscendC;
-    if(block==0)CrossCoreSetFlag<0x2,PIPE_FIX>(D_READY);
-    else if(block==1)CrossCoreSetFlag<0x2,PIPE_FIX>(9);
-    else if(block==2)CrossCoreSetFlag<0x2,PIPE_FIX>(10);
-    else CrossCoreSetFlag<0x2,PIPE_FIX>(11);
-}
-__aicore__ inline void WaitD(uint32_t block) {
-    using namespace AscendC;
-    if(block==0)CrossCoreWaitFlag<0x2,PIPE_MTE2>(D_READY);
-    else if(block==1)CrossCoreWaitFlag<0x2,PIPE_MTE2>(9);
-    else if(block==2)CrossCoreWaitFlag<0x2,PIPE_MTE2>(10);
-    else CrossCoreWaitFlag<0x2,PIPE_MTE2>(11);
-}
+__aicore__ inline uint16_t HReadyFlag(uint32_t ps) { return static_cast<uint16_t>(0 + ps); }
+__aicore__ inline uint16_t PReadyFlag(uint32_t ps) { return static_cast<uint16_t>(2 + ps); }
+__aicore__ inline uint16_t PFreeFlag(uint32_t ps)  { return static_cast<uint16_t>(4 + ps); }
+__aicore__ inline uint16_t VReadyFlag(uint32_t ps) { return static_cast<uint16_t>(6 + ps); }
+__aicore__ inline uint16_t DReadyFlag(uint32_t ps) { return static_cast<uint16_t>(8 + ps); }
+__aicore__ inline uint16_t DFreeFlag(uint32_t ps)  { return static_cast<uint16_t>(10 + ps); }
+constexpr uint16_t DONE = 12, ACK = 13;
+
 struct Args {
-    GM_ADDR w;GM_ADDR u;GM_ADDR kg;GM_ADDR g;GM_ADDR initial;
-    GM_ADDR h;GM_ADDR v;GM_ADDR final;GM_ADDR scratch;
+    GM_ADDR w; GM_ADDR u; GM_ADDR kg; GM_ADDR g; GM_ADDR initial;
+    GM_ADDR h; GM_ADDR v; GM_ADDR final; GM_ADDR scratch;
     GM_ADDR cu;
-    uint32_t batch,heads,tokens,group,exp2,blocks;
+    uint32_t batch, heads, tokens, vSplits, exp2, blocks;
 };
-__aicore__ inline GM_ADDR Offset(GM_ADDR p,uint64_t floats) {return p+floats*4;}
-__aicore__ inline uint32_t Min(uint32_t a,uint32_t b) {return a<b?a:b;}
+__aicore__ inline GM_ADDR Offset(GM_ADDR p, uint64_t floats) { return p + floats * 4; }
+__aicore__ inline uint32_t Min(uint32_t a, uint32_t b) { return a < b ? a : b; }
+
 struct Work {
-    uint32_t batch,head,vcol,active,chunks,length,tokenBase,chunkBase;
-    __aicore__ Work(const Args &a,uint32_t task) {
-        uint32_t groups=(a.heads+a.group-1)/a.group;
-        vcol=task%4*64;head=(task/4)%groups*a.group;batch=task/(4*groups);
-        active=Min(a.group,a.heads-head);
-        tokenBase=0;chunkBase=0;length=a.tokens;chunks=(length+63)/64;
-        if(a.cu!=nullptr) {
-            const __gm__ int64_t *cu=reinterpret_cast<const __gm__ int64_t*>(a.cu);
-            tokenBase=static_cast<uint32_t>(cu[batch]);
-            length=static_cast<uint32_t>(cu[batch+1]-cu[batch]);
-            chunks=(length+63)/64;
-            for(uint32_t seq=0;seq<batch;++seq)
-                chunkBase+=(static_cast<uint32_t>(cu[seq+1]-cu[seq])+63)/64;
+    uint32_t batch, head, splitIdx, pairSlots, vTile, vcolBase, chunks, length, tokenBase, chunkBase;
+    __aicore__ Work(const Args &a, uint32_t task) {
+        const uint32_t splits = a.vSplits > 0 ? a.vSplits : 1U;
+        splitIdx = task % splits;
+        head = (task / splits) % a.heads;
+        batch = task / (splits * a.heads);
+        pairSlots = splits == 8U ? 1U : 2U;
+        vTile = 256U / (splits * pairSlots * 2U);
+        vcolBase = splitIdx * (pairSlots * 2U * vTile);
+        tokenBase = 0; chunkBase = 0; length = a.tokens; chunks = (length + 63) / 64;
+        if (a.cu != nullptr) {
+            const __gm__ int64_t *cu = reinterpret_cast<const __gm__ int64_t *>(a.cu);
+            tokenBase = static_cast<uint32_t>(cu[batch]);
+            length = static_cast<uint32_t>(cu[batch + 1] - cu[batch]);
+            chunks = (length + 63) / 64;
+            for (uint32_t seq = 0; seq < batch; ++seq)
+                chunkBase += (static_cast<uint32_t>(cu[seq + 1] - cu[seq]) + 63) / 64;
         }
     }
-    __aicore__ inline uint64_t Input(const Args &a,uint32_t lane,uint32_t token) const {
-        return (uint64_t(a.cu==nullptr?batch*a.heads+head+lane:head+lane)*a.tokens+
-                tokenBase+token)*256;
+    __aicore__ inline uint32_t Vcol(uint32_t ps, uint32_t lane) const {
+        return vcolBase + (ps * 2U + lane) * vTile;
     }
-    __aicore__ inline uint64_t State(const Args &a,uint32_t lane) const {
-        return (uint64_t(batch)*a.heads+head+lane)*65536+vcol;
+    __aicore__ inline uint64_t Input(const Args &a, uint32_t token) const {
+        return (uint64_t(a.cu == nullptr ? batch * a.heads + head : head) * a.tokens +
+                tokenBase + token) * 256;
     }
-    __aicore__ inline uint64_t Snapshot(const Args &a,uint32_t lane,uint32_t chunk) const {
-        const uint64_t flat = a.cu==nullptr
-            ? uint64_t(batch)*chunks+chunk : uint64_t(chunkBase)+chunk;
-        return ((flat*a.heads+head+lane)*65536)+vcol;
+    __aicore__ inline uint64_t State(const Args &a, uint32_t ps, uint32_t lane) const {
+        return (uint64_t(batch) * a.heads + head) * 65536 + Vcol(ps, lane);
+    }
+    __aicore__ inline uint64_t Snapshot(const Args &a, uint32_t chunk, uint32_t ps, uint32_t lane) const {
+        const uint64_t flat = a.cu == nullptr
+            ? uint64_t(batch) * chunks + chunk : uint64_t(chunkBase) + chunk;
+        return ((flat * a.heads + head) * 65536) + Vcol(ps, lane);
+    }
+    __aicore__ inline bool MergeLanes() const {
+        return vTile <= 32U;
+    }
+    __aicore__ inline uint32_t SlotStride() const {
+        return MergeLanes() ? (2U * vTile) : vTile;
+    }
+    __aicore__ inline uint64_t SlotFloats() const {
+        return static_cast<uint64_t>(320U) * vTile; // P[64*vTile] + D[256*vTile]
+    }
+    __aicore__ inline GM_ADDR PairBase(const Args &a, uint32_t core, uint32_t ps) const {
+        const uint64_t pairFloats = static_cast<uint64_t>(320U) * 2U * vTile;
+        return Offset(a.scratch, (uint64_t(core) * pairSlots + ps) * pairFloats);
+    }
+    __aicore__ inline GM_ADDR PSlot(const Args &a, uint32_t core, uint32_t ps, uint32_t lane) const {
+        if (MergeLanes()) return Offset(PairBase(a, core, ps), lane * vTile);
+        return Offset(PairBase(a, core, ps), uint64_t(lane) * SlotFloats());
+    }
+    __aicore__ inline GM_ADDR DSlot(const Args &a, uint32_t core, uint32_t ps, uint32_t lane) const {
+        if (MergeLanes()) return Offset(PairBase(a, core, ps), uint64_t(64U) * 2U * vTile + lane * vTile);
+        return Offset(PairBase(a, core, ps), uint64_t(lane) * SlotFloats() + uint64_t(64U) * vTile);
     }
 };
+
 class Vector {
     AscendC::TPipe &pipe_;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> stateBuf_,gateBuf_,broadcastBuf_;
-    AscendC::TQue<AscendC::TPosition::VECIN,2> in_;
-    AscendC::TQue<AscendC::TPosition::VECOUT,2> out_;
-    using F=AscendC::LocalTensor<float>;
-    F state_,gate_,broadcast_;
-    __aicore__ inline void Read(F dst,GM_ADDR src,uint32_t rows,uint32_t stride) {
-        AscendC::GlobalTensor<float> gm;gm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(src));
-        AscendC::DataCopyExtParams cp{static_cast<uint16_t>(rows),256,(stride-64)*4,0,0};
-        AscendC::DataCopyPadExtParams<float> pad{false,0,0,0};AscendC::DataCopyPad(dst,gm,cp,pad);
+    AscendC::TBuf<AscendC::TPosition::VECCALC> stateBuf_, gateBuf_, broadcastBuf_;
+    AscendC::TQue<AscendC::TPosition::VECIN, 2> in_;
+    AscendC::TQue<AscendC::TPosition::VECOUT, 2> out_;
+    event_t vmte3_, mte3v_;
+    using F = AscendC::LocalTensor<float>;
+    F stateBase_, gate_, broadcast_;
+
+    __aicore__ inline F StateSlot(uint32_t ps, uint32_t vTile) const {
+        return stateBase_[ps * 256U * vTile];
     }
-    __aicore__ inline void Write(GM_ADDR dst,F src,uint32_t rows,uint32_t stride) {
-        AscendC::GlobalTensor<float> gm;gm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(dst));
-        AscendC::DataCopyExtParams cp{static_cast<uint16_t>(rows),256,0,(stride-64)*4,0};
-        AscendC::DataCopyPad(gm,src,cp);
+    __aicore__ inline void Read(F dst, GM_ADDR src, uint32_t rows, uint32_t cols, uint32_t stride) {
+        AscendC::GlobalTensor<float> gm;
+        gm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(src));
+        AscendC::DataCopyExtParams cp{static_cast<uint16_t>(rows),
+            static_cast<uint32_t>(cols * 4), static_cast<uint32_t>((stride - cols) * 4), 0, 0};
+        AscendC::DataCopyPadExtParams<float> pad{false, 0, 0, 0};
+        AscendC::DataCopyPad(dst, gm, cp, pad);
     }
-    __aicore__ inline void StoreState(GM_ADDR dst) {
-        for(uint32_t row=0;row<256;row+=16) {
-            auto out=out_.AllocTensor<float>();AscendC::Adds(out,state_[row*64],0.f,1024);
-            out_.EnQue(out);out=out_.DeQue<float>();Write(Offset(dst,row*256),out,16,256);out_.FreeTensor(out);
-        }
+    __aicore__ inline void Write(GM_ADDR dst, F src, uint32_t rows, uint32_t cols, uint32_t stride) {
+        AscendC::GlobalTensor<float> gm;
+        gm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(dst));
+        AscendC::DataCopyExtParams cp{static_cast<uint16_t>(rows),
+            static_cast<uint32_t>(cols * 4), 0, static_cast<uint32_t>((stride - cols) * 4), 0};
+        AscendC::DataCopyPad(gm, src, cp);
     }
-    __aicore__ inline void LoadS1(const Args &a,const Work &w,uint32_t lane,uint32_t start,
-                                  uint32_t row,uint32_t rows,GM_ADDR p,bool hasP) {
-        auto in=in_.AllocTensor<float>();Read(in,Offset(a.u,w.Input(a,lane,start+row)+w.vcol),rows,256);
-        if(hasP)Read(in[1024],Offset(p,row*64),rows,64);
+    __aicore__ inline void StoreStateDirect(GM_ADDR dst, F st, uint32_t vTile) {
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vmte3_);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vmte3_);
+        Write(dst, st, 256, vTile, 256);
+    }
+    __aicore__ inline void LoadS1(const Args &a, const Work &w, uint32_t ps, uint32_t lane,
+                                  uint32_t start, uint32_t row, uint32_t rows, GM_ADDR p, bool hasP) {
+        const uint32_t vt = w.vTile;
+        auto in = in_.AllocTensor<float>();
+        Read(in, Offset(a.u, w.Input(a, start + row) + w.Vcol(ps, lane)), rows, vt, 256);
+        if (hasP) Read(in[1024], Offset(p, uint64_t(row) * w.SlotStride()), rows, vt, w.SlotStride());
         in_.EnQue(in);
     }
-    __aicore__ inline void S1(const Args &a,const Work &w,uint32_t lane,uint32_t start,
-                             uint32_t rows,GM_ADDR p,GM_ADDR right,bool hasP,bool update) {
+    __aicore__ inline void S1(const Args &a, const Work &w, uint32_t ps, uint32_t lane,
+                              uint32_t start, uint32_t rows, GM_ADDR p, bool hasP) {
         using namespace AscendC;
-        LoadS1(a,w,lane,start,0,Min(16,rows),p,hasP);
-        for(uint32_t row=0;row<rows;row+=16) {
-            if(row+16<rows)LoadS1(a,w,lane,start,row+16,Min(16,rows-row-16),p,hasP);
-            auto in=in_.DeQue<float>();auto out=out_.AllocTensor<float>();uint32_t n=Min(16,rows-row);
-            if(hasP)Sub(out,in,in[1024],n*64);else Adds(out,in,0.f,n*64);
-            in_.FreeTensor(in);out_.EnQue(out);out=out_.DeQue<float>();
-            Write(Offset(a.v,w.Input(a,lane,start+row)+w.vcol),out,n,256);
-            if(update)Write(Offset(right,row*64),out,n,64);
+        const uint32_t vt = w.vTile;
+        const uint32_t step = (vt <= 16U) ? 64U : ((vt <= 32U) ? 32U : 16U);
+        LoadS1(a, w, ps, lane, start, 0, Min(step, rows), p, hasP);
+        for (uint32_t row = 0; row < rows; row += step) {
+            if (row + step < rows) LoadS1(a, w, ps, lane, start, row + step, Min(step, rows - row - step), p, hasP);
+            auto in = in_.DeQue<float>();
+            auto out = out_.AllocTensor<float>();
+            const uint32_t n = Min(step, rows - row);
+            if (hasP) Sub(out, in, in[1024], n * vt);
+            else Adds(out, in, 0.0F, n * vt);
+            in_.FreeTensor(in);
+            out_.EnQue(out);
+            out = out_.DeQue<float>();
+            // Write v_new directly to GM; Cube S2 reads v_new from GM (zero right workspace copy).
+            Write(Offset(a.v, w.Input(a, start + row) + w.Vcol(ps, lane)), out, n, vt, 256);
             out_.FreeTensor(out);
         }
     }
-    __aicore__ inline void LoadD(GM_ADDR d,uint32_t row) {
-        auto in=in_.AllocTensor<float>();Read(in,Offset(d,row*64),16,64);in_.EnQue(in);
+    __aicore__ inline void LoadD(GM_ADDR d, uint32_t row, uint32_t step, uint32_t vt, uint32_t stride) {
+        auto in = in_.AllocTensor<float>();
+        Read(in, Offset(d, uint64_t(row) * stride), step, vt, stride);
+        in_.EnQue(in);
     }
-    __aicore__ inline void S3(const Args &a,const Work &w,uint32_t lane,uint32_t chunk,GM_ADDR d,
-                             uint32_t first=0,uint32_t end=256) {
+    __aicore__ inline void S3(const Args &a, const Work &w, uint32_t ps, uint32_t lane,
+                              uint32_t chunk, GM_ADDR d) {
         using namespace AscendC;
-        LoadD(d,first);
-        for(uint32_t row=first;row<end;row+=16) {
-            if(row+16<end)LoadD(d,row+16);
-            auto in=in_.DeQue<float>();
-            BinaryRepeatParams rp{1,1,0,8,8,1};
-            Mul(state_[row*64],state_[row*64],broadcast_[row*8],64,16,rp);PipeBarrier<PIPE_V>();
-            Add(state_[row*64],state_[row*64],in,1024);in_.FreeTensor(in);PipeBarrier<PIPE_V>();
-            auto out=out_.AllocTensor<float>();Adds(out,state_[row*64],0.f,1024);
-            out_.EnQue(out);out=out_.DeQue<float>();
-            if(chunk+1<w.chunks)Write(Offset(a.h,w.Snapshot(a,lane,chunk+1)+row*256),out,16,256);
-            else if(a.final)Write(Offset(a.final,w.State(a,lane)+row*256),out,16,256);
-            out_.FreeTensor(out);
+        const uint32_t vt = w.vTile;
+        const uint32_t step = (vt <= 32U) ? 128U : 64U;
+        auto st = StateSlot(ps, vt);
+        // Ensure any previous MTE3 direct store from st has retired before modifying st.
+        SetFlag<HardEvent::MTE3_V>(mte3v_);
+        WaitFlag<HardEvent::MTE3_V>(mte3v_);
+        const bool storeH = chunk + 1 < w.chunks;
+        const bool storeFinal = !storeH && (a.final != nullptr);
+        GM_ADDR dstBase = storeH ? Offset(a.h, w.Snapshot(a, chunk + 1, ps, lane))
+                                 : (storeFinal ? Offset(a.final, w.State(a, ps, lane)) : nullptr);
+        const uint32_t dStride = w.SlotStride();
+        LoadD(d, 0, step, vt, dStride);
+        BinaryRepeatParams rp{1, 1, 0, static_cast<uint8_t>(vt / 8), static_cast<uint8_t>(vt / 8), 1};
+        for (uint32_t row = 0; row < 256; row += step) {
+            if (row + step < 256) LoadD(d, row + step, step, vt, dStride);
+            auto in = in_.DeQue<float>();
+            Mul(st[row * vt], st[row * vt], broadcast_[row * 8], vt, static_cast<uint8_t>(step), rp);
+            PipeBarrier<PIPE_V>();
+            Add(st[row * vt], st[row * vt], in, step * vt);
+            in_.FreeTensor(in);
+            if (dstBase != nullptr) {
+                SetFlag<HardEvent::V_MTE3>(vmte3_);
+                WaitFlag<HardEvent::V_MTE3>(vmte3_);
+                Write(Offset(dstBase, uint64_t(row) * 256), st[row * vt], step, vt, 256);
+            }
         }
     }
 public:
-    __aicore__ explicit Vector(AscendC::TPipe &pipe):pipe_(pipe) {}
+    __aicore__ explicit Vector(AscendC::TPipe &pipe) : pipe_(pipe) {}
     __aicore__ inline void Init() {
-        pipe_.InitBuffer(stateBuf_,65536);pipe_.InitBuffer(gateBuf_,1024);pipe_.InitBuffer(broadcastBuf_,8192);
-        pipe_.InitBuffer(in_,2,8192);pipe_.InitBuffer(out_,2,4096);
-        state_=stateBuf_.Get<float>();gate_=gateBuf_.Get<float>();broadcast_=broadcastBuf_.Get<float>();
+        pipe_.InitBuffer(stateBuf_, 131072);
+        pipe_.InitBuffer(gateBuf_, 1024);
+        pipe_.InitBuffer(broadcastBuf_, 8192);
+        pipe_.InitBuffer(in_, 2, 16384);
+        pipe_.InitBuffer(out_, 2, 4096);
+        stateBase_ = stateBuf_.Get<float>();
+        gate_ = gateBuf_.Get<float>();
+        broadcast_ = broadcastBuf_.Get<float>();
+        vmte3_ = static_cast<event_t>(pipe_.AllocEventID<AscendC::HardEvent::V_MTE3>());
+        mte3v_ = static_cast<event_t>(pipe_.AllocEventID<AscendC::HardEvent::MTE3_V>());
     }
-    __aicore__ inline void Run(const Args &a,const Work &w,uint32_t core,uint32_t lane) {
+    __aicore__ inline void End() {
+        pipe_.ReleaseEventID<AscendC::HardEvent::V_MTE3>(vmte3_);
+        pipe_.ReleaseEventID<AscendC::HardEvent::MTE3_V>(mte3v_);
+    }
+    __aicore__ inline void Run(const Args &a, const Work &w, uint32_t core, uint32_t lane) {
         using namespace AscendC;
-        if(w.chunks==0) {
-            if(lane<w.active && a.final) {
-                EmptyState::Copy<64>(pipe_,in_,
-                    a.initial?Offset(a.initial,w.State(a,lane)):nullptr,
-                    Offset(a.final,w.State(a,lane)),256,256,64);
+        if (w.chunks == 0) {
+            if (a.final) {
+                for (uint32_t ps = 0; ps < w.pairSlots; ++ps) {
+                    EmptyState::Copy<64>(pipe_, in_,
+                        a.initial ? Offset(a.initial, w.State(a, ps, lane)) : nullptr,
+                        Offset(a.final, w.State(a, ps, lane)), 256, 256, w.vTile);
+                }
             }
             return;
         }
-        bool active=lane<w.active && w.chunks!=0;
-        GM_ADDR p=Offset(a.scratch,(uint64_t(core)*a.group+lane)*SLOT_FLOATS);
-        GM_ADDR right=Offset(p,4096);GM_ADDR d=Offset(right,4096);
-        if(active) {
-            if(a.initial) {
-                for(uint32_t row=0;row<256;row+=16) {
-                    auto in=in_.AllocTensor<float>();Read(in,Offset(a.initial,w.State(a,lane)+row*256),16,256);
-                    in_.EnQue(in);in=in_.DeQue<float>();Adds(state_[row*64],in,0.f,1024);in_.FreeTensor(in);
+        const uint32_t vt = w.vTile;
+        // Initialize all pairSlots' resident states and write h[0] directly from state_.
+        for (uint32_t ps = 0; ps < w.pairSlots; ++ps) {
+            auto st = StateSlot(ps, vt);
+            SetFlag<HardEvent::MTE3_V>(mte3v_);
+            WaitFlag<HardEvent::MTE3_V>(mte3v_);
+            if (a.initial) {
+                for (uint32_t row = 0; row < 256; row += 64) {
+                    auto in = in_.AllocTensor<float>();
+                    Read(in, Offset(a.initial, w.State(a, ps, lane) + uint64_t(row) * 256), 64, vt, 256);
+                    in_.EnQue(in);
+                    in = in_.DeQue<float>();
+                    Adds(st[row * vt], in, 0.0F, 64 * vt);
+                    in_.FreeTensor(in);
                 }
-            } else Duplicate(state_,0.f,16384);
-            PipeBarrier<PIPE_V>();StoreState(Offset(a.h,w.Snapshot(a,lane,0)));
-        }
-        CrossCoreSetFlag<0x2,PIPE_MTE3>(H_READY);
-        for(uint32_t c=0;c<w.chunks;++c) {
-            uint32_t start=c*64, rows=Min(64,w.length-start);
-            bool hasP=a.initial||c>0, update=c+1<w.chunks||a.final;
-            // Gate is independent of S0; prepare while Cube consumes current H.
-            if(active&&update) {
-                auto in=in_.AllocTensor<float>();
-                GlobalTensor<float> gg;gg.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.g));
-                DataCopy(in,gg[w.Input(a,lane,start+rows-1)],256);
-                in_.EnQue(in);in=in_.DeQue<float>();
-                Muls(gate_,in,a.exp2?0.6931471805599453F:1.f,256);in_.FreeTensor(in);
-                PipeBarrier<PIPE_V>();Exp(gate_,gate_,256);PipeBarrier<PIPE_V>();
-                Brcb(broadcast_,gate_,32,{1,8});PipeBarrier<PIPE_V>();
+            } else {
+                Duplicate(st, 0.0F, 256 * vt);
             }
-            if(hasP)CrossCoreWaitFlag<0x2,PIPE_MTE2>(P_READY);
-            if(active)S1(a,w,lane,start,rows,p,right,hasP,update);
-            if(hasP)CrossCoreSetFlag<0x2,PIPE_MTE2>(P_FREE);
-            if(update) {
-                CrossCoreSetFlag<0x2,PIPE_MTE3>(RIGHT_READY);
-                if(FWDH_D_BLOCK_PIPELINE && a.group==1) {
-                    for(uint32_t block=0;block<4;++block) {
-                        WaitD(block);
-                        if(active)S3(a,w,lane,c,d,block*64,(block+1)*64);
-                    }
-                    CrossCoreWaitFlag<0x2,PIPE_MTE2>(RIGHT_FREE);
-                } else {
-                    CrossCoreWaitFlag<0x2,PIPE_MTE2>(RIGHT_FREE);
-                    CrossCoreWaitFlag<0x2,PIPE_MTE2>(D_READY);
-                    if(active)S3(a,w,lane,c,d);
+            PipeBarrier<PIPE_V>();
+            StoreStateDirect(Offset(a.h, w.Snapshot(a, 0, ps, lane)), st, vt);
+            CrossCoreSetFlag<0x2, PIPE_MTE3>(HReadyFlag(ps));
+        }
+
+        for (uint32_t c = 0; c < w.chunks; ++c) {
+            const uint32_t start = c * 64, rows = Min(64, w.length - start);
+            const bool hasP = (a.initial != nullptr) || (c > 0);
+            const bool update = (c + 1 < w.chunks) || (a.final != nullptr);
+            // Prepare gate once per chunk (shared across pairSlots).
+            if (update) {
+                auto in = in_.AllocTensor<float>();
+                GlobalTensor<float> gg;
+                gg.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(a.g));
+                DataCopy(in, gg[w.Input(a, start + rows - 1)], 256);
+                in_.EnQue(in);
+                in = in_.DeQue<float>();
+                if (a.exp2) Muls(gate_, in, 0.6931471805599453F, 256);
+                else Adds(gate_, in, 0.0F, 256);
+                in_.FreeTensor(in);
+                PipeBarrier<PIPE_V>();
+                Exp(gate_, gate_, 256);
+                PipeBarrier<PIPE_V>();
+                Brcb(broadcast_, gate_, 32, {1, 8});
+                PipeBarrier<PIPE_V>();
+            }
+            for (uint32_t ps = 0; ps < w.pairSlots; ++ps) {
+                GM_ADDR p = w.PSlot(a, core, ps, lane);
+                if (hasP) CrossCoreWaitFlag<0x2, PIPE_MTE2>(PReadyFlag(ps));
+                S1(a, w, ps, lane, start, rows, p, hasP);
+                if (hasP) CrossCoreSetFlag<0x2, PIPE_MTE2>(PFreeFlag(ps));
+                if (update) CrossCoreSetFlag<0x2, PIPE_MTE3>(VReadyFlag(ps));
+            }
+            if (update) {
+                for (uint32_t ps = 0; ps < w.pairSlots; ++ps) {
+                    GM_ADDR d = w.DSlot(a, core, ps, lane);
+                    CrossCoreWaitFlag<0x2, PIPE_MTE2>(DReadyFlag(ps));
+                    S3(a, w, ps, lane, c, d);
+                    CrossCoreSetFlag<0x2, PIPE_MTE2>(DFreeFlag(ps));
+                    if (c + 1 < w.chunks) CrossCoreSetFlag<0x2, PIPE_MTE3>(HReadyFlag(ps));
                 }
-                CrossCoreSetFlag<0x2,PIPE_MTE2>(D_FREE);
-                if(c+1<w.chunks)CrossCoreSetFlag<0x2,PIPE_MTE3>(H_READY);
             }
         }
-        CrossCoreSetFlag<0x2,PIPE_MTE3>(DONE);CrossCoreWaitFlag<0x2,PIPE_MTE2>(ACK);
+        SetFlag<HardEvent::MTE3_V>(mte3v_);
+        WaitFlag<HardEvent::MTE3_V>(mte3v_);
+        CrossCoreSetFlag<0x2, PIPE_MTE3>(DONE);
+        CrossCoreWaitFlag<0x2, PIPE_MTE2>(ACK);
     }
 };
 } // namespace GDN::Arch22::FwdH256

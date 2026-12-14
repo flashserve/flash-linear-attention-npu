@@ -398,6 +398,7 @@ ge::graphStatus Tiling4ChunkKdaFwdFinalize(gert::TilingContext *context)
     ChunkKdaFwdFinalizeSchedule schedule;
     uint64_t p32WorkspaceOffset = 0;
     bool p32Path = false;
+    constexpr bool p32PairFallback = false;
     bool p32HeadOnly = false;
     if (general) {
         p32Path = !*stateVFirst && info.keyDim==256 && info.valueDim==256 &&
@@ -418,11 +419,14 @@ ge::graphStatus Tiling4ChunkKdaFwdFinalize(gert::TilingContext *context)
             // Mapping freeze (Phase 3 device pairing): head-only resident wins
             // when chunk-head works are plentiful; V-split wins on low-work
             // shapes (its extra V parallelism).
+            // Production uses direct Fixpipe (pairMode=false, 0 B user workspace).
+            // Pair fallback requires 64 KiB/core (2 slots x 2 products x 16 KiB)
+            // and is mutually exclusive with headOnly.
             const uint64_t headOnlyWorks = info.batch * totalChunks * info.heads;
-            p32HeadOnly = headOnlyWorks >=
-                (platform.GetCoreNumAic() / 2 < 8 ? 8 : platform.GetCoreNumAic() / 2);
-            // Two 16 KiB FP32 result slots per core, selected by generation%2.
-            const uint64_t perCore = 2ULL * 64U * 64U * sizeof(float);
+            p32HeadOnly = !p32PairFallback && (headOnlyWorks >=
+                (platform.GetCoreNumAic() / 2 < 8 ? 8 : platform.GetCoreNumAic() / 2));
+            const uint64_t perCore =
+                p32PairFallback ? (4ULL * 64U * 64U * sizeof(float)) : 0ULL;
             const uint64_t systemBytes = platform.GetLibApiWorkSpaceSize();
             if (schedule.usedCoreNum == 0 ||
                 perCore > std::numeric_limits<uint64_t>::max() / schedule.usedCoreNum ||
@@ -459,11 +463,10 @@ ge::graphStatus Tiling4ChunkKdaFwdFinalize(gert::TilingContext *context)
     tiling.set_keyDim(info.keyDim);
     tiling.set_valueDim(info.valueDim);
     tiling.set_p32WorkspaceOffset(p32WorkspaceOffset);
-    // Same-L0C accumulation is the production default. The pair fallback
-    // (C0=QH/C1=AV, two products per GM slot, AIV add) stays selectable via
-    // this tiling flag if the frozen precision policy ever requires it; the
-    // workspace must then double per core (see Finalize P32 design).
-    tiling.set_p32PairFallback(false);
+    // Same-L0C accumulation + direct Fixpipe is the production default
+    // (p32PairFallback=false, 0 B user workspace). Enabling pair fallback
+    // requires 64 KiB/core and disables headOnly (enforced above and in RunP32).
+    tiling.set_p32PairFallback(p32PairFallback);
     tiling.set_p32HeadOnly(p32HeadOnly);
     const uint64_t minimumChunksPerCore =
         schedule.chunkWorkItems / schedule.usedCoreNum;

@@ -248,7 +248,6 @@ constexpr uint32_t kPacketFloats = kTile * kTile;                    // 4096 flo
 constexpr uint32_t kPacketBytes = kPacketFloats * sizeof(float);     // 16 KiB
 constexpr uint32_t kPacketSlotBytes = 2 * kPacketBytes;              // 32 KiB (A+B)
 constexpr uint32_t kResultBytes = kPacketBytes;                      // 16 KiB per GM slot
-constexpr uint32_t kPerCoreBytes = 2 * kResultBytes;                 // 32 KiB per core
 constexpr uint32_t kPairPerCoreBytes = 4 * kResultBytes;             // 64 KiB per core
 constexpr uint32_t kAivInBytes = kRows * 32 * sizeof(float);         // 8 KiB (64x32 FP32)
 
@@ -265,19 +264,22 @@ constexpr uint32_t kAqkOff = kPktBankBase + 2 * kPacketSlotBytes;     // 65536
 constexpr uint32_t kVSplitVnewOff = kAqkOff + kAqkBytes;              // 81920
 constexpr uint32_t kVSplitArenaBytes = kVSplitVnewOff + kVnewBytes;   // 98304
 
-// Head-only arena: resident Q slices [0,64K), Aqk, two H packet banks, Vnew.
-constexpr uint32_t kHOPktBankBase = kQResidentBytes + kAqkBytes;      // 81920
-constexpr uint32_t kHOVnewOff = kHOPktBankBase + 2 * kPacketSlotBytes;  // 147456
-constexpr uint32_t kHOArenaBytes = kHOVnewOff + kVnewBytes;           // 163840
+// Head-only arena (double-buffered resident Q+Aqk, H packets, and Vnew):
+//   resSlot 0: Q[0,64K) + Aqk[64K,80K)
+//   resSlot 1: Q[80K,144K) + Aqk[144K,160K)
+//   H banks:   [160K,176K), [176K,192K)
+//   Vnew banks:[192K,208K), [208K,224K)
+constexpr uint32_t kHOResSlotBytes = kQResidentBytes + kAqkBytes;       // 81920
+constexpr uint32_t kHOPktBankBase = 2 * kHOResSlotBytes;                // 163840
+constexpr uint32_t kHOVnewOff = kHOPktBankBase + 2 * kPacketBytes;      // 196608
+constexpr uint32_t kHOArenaBytes = kHOVnewOff + 2 * kVnewBytes;         // 229376
 
 static_assert(kVSplitArenaBytes == 98304u,
               "V-split L1 arena must cover both packet banks, Aqk and Vnew");
-static_assert(kHOArenaBytes == 163840u,
-              "head-only L1 arena must cover Q resident, Aqk, H banks and Vnew");
+static_assert(kHOArenaBytes == 229376u && kHOArenaBytes <= 512u * 1024u,
+              "head-only L1 arena must fit within 512 KiB L1");
 static_assert(kAqkOff + kAqkBytes == kVSplitVnewOff,
               "Aqk region ends where V-split Vnew begins");
-static_assert(kQResidentBytes + kAqkBytes == kHOPktBankBase,
-              "head-only packet banks start after Q resident and Aqk");
 constexpr uint16_t kReadyFlag[2] = {0, 1};
 constexpr uint16_t kFreeFlag[2] = {2, 3};
 

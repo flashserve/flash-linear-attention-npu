@@ -2156,73 +2156,110 @@ __aicore__ inline bool RunFwdHGatedDispatch(const FwdHKernelArgs &args)
 // KV256 C64 implementation.
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
 namespace GDN::Arch22::FwdH256 {
-__aicore__ inline void CubeWork(Cube &op,const Args &a,const Work &w,uint32_t core) {
+__aicore__ inline void CubeWork(Cube &op, const Args &a, const Work &w, uint32_t core) {
     using namespace AscendC;
-    bool hadP=false,hadD=false;
-    for(uint32_t c=0;c<w.chunks;++c) {
-        uint32_t start=c*64,rows=Min(64,w.length-start);
-        bool hasP=a.initial||c>0,update=c+1<w.chunks||a.final;
-        CrossCoreWaitFlag<0x2,PIPE_MTE2>(H_READY);
-        if(hasP) {
-            if(hadP)CrossCoreWaitFlag<0x2,PIPE_FIX>(P_FREE);
-            for(uint32_t lane=0;lane<w.active;++lane) {
-                auto p=Offset(a.scratch,(uint64_t(core)*a.group+lane)*SLOT_FLOATS);
-                op.Multiply(Offset(a.w,w.Input(a,lane,start)),Offset(a.h,w.Snapshot(a,lane,c)),
-                            p,256,256,64,rows,256);
-            }
-            CrossCoreSetFlag<0x2,PIPE_FIX>(P_READY);hadP=true;
+    const uint32_t vt = w.vTile;
+    bool hadP[2] = {false, false};
+    bool hadD[2] = {false, false};
+    bool wPrefetched = false;
+    if (w.chunks > 0 && a.initial != nullptr) {
+        op.StartLoadW(Offset(a.w, w.Input(a, 0)), Min(64, w.length));
+        wPrefetched = true;
+    }
+    for (uint32_t c = 0; c < w.chunks; ++c) {
+        const uint32_t start = c * 64, rows = Min(64, w.length - start);
+        const bool hasP = (a.initial != nullptr) || (c > 0);
+        const bool update = (c + 1 < w.chunks) || (a.final != nullptr);
+        if (update) {
+            // Overlap kg[c] GM->L1 read with S0 compute (disjoint L1Kg region).
+            op.StartLoadKg(Offset(a.kg, w.Input(a, start)), rows);
         }
-        if(update) {
-            CrossCoreWaitFlag<0x2,PIPE_MTE2>(RIGHT_READY);
-            if(hadD)CrossCoreWaitFlag<0x2,PIPE_FIX>(D_FREE);
-            for(uint32_t lane=0;lane<w.active;++lane) {
-                auto p=Offset(a.scratch,(uint64_t(core)*a.group+lane)*SLOT_FLOATS);
-#if FWDH_RIGHT_RESIDENT
-                op.BeginRight(Offset(p,4096),rows);
-#endif
-                for(uint32_t row=0;row<256;row+=64) {
-                    op.Multiply(Offset(a.kg,w.Input(a,lane,start)+row),Offset(p,4096),
-                                Offset(p,8192+row*64),256,64,64,64,rows,true);
-                    if(FWDH_D_BLOCK_PIPELINE && a.group==1)PublishD(row/64);
+        if (hasP) {
+            if (!wPrefetched) op.StartLoadW(Offset(a.w, w.Input(a, start)), rows);
+            op.WaitW();
+            wPrefetched = false;
+            for (uint32_t ps = 0; ps < w.pairSlots; ++ps) {
+                CrossCoreWaitFlag<0x2, PIPE_MTE2>(HReadyFlag(ps));
+                if (hadP[ps]) CrossCoreWaitFlag<0x2, PIPE_FIX>(PFreeFlag(ps));
+                if (w.MergeLanes()) {
+                    op.ComputeS0(Offset(a.h, w.Snapshot(a, c, ps, 0)), w.PSlot(a, core, ps, 0), rows, 2U * vt);
+                } else {
+                    for (uint32_t lane = 0; lane < 2; ++lane) {
+                        op.ComputeS0(Offset(a.h, w.Snapshot(a, c, ps, lane)), w.PSlot(a, core, ps, lane), rows, vt);
+                    }
                 }
-#if FWDH_RIGHT_RESIDENT
-                op.EndRight();
-#endif
+                CrossCoreSetFlag<0x2, PIPE_FIX>(PReadyFlag(ps));
+                hadP[ps] = true;
             }
-            CrossCoreSetFlag<0x2,PIPE_MTE1>(RIGHT_FREE);
-            if(!(FWDH_D_BLOCK_PIPELINE && a.group==1))CrossCoreSetFlag<0x2,PIPE_FIX>(D_READY);
-            hadD=true;
+            op.ReleaseW();
+        } else {
+            for (uint32_t ps = 0; ps < w.pairSlots; ++ps) {
+                CrossCoreWaitFlag<0x2, PIPE_MTE2>(HReadyFlag(ps));
+            }
+        }
+        if (c + 1 < w.chunks) {
+            // Overlap next chunk's W[c+1] GM->L1 read with S2 compute (disjoint L1W region).
+            const uint32_t nextStart = (c + 1) * 64;
+            op.StartLoadW(Offset(a.w, w.Input(a, nextStart)), Min(64, w.length - nextStart));
+            wPrefetched = true;
+        }
+        if (update) {
+            op.WaitKg();
+            for (uint32_t ps = 0; ps < w.pairSlots; ++ps) {
+                CrossCoreWaitFlag<0x2, PIPE_MTE2>(VReadyFlag(ps));
+                if (hadD[ps]) CrossCoreWaitFlag<0x2, PIPE_FIX>(DFreeFlag(ps));
+                if (w.MergeLanes()) {
+                    GM_ADDR d = w.DSlot(a, core, ps, 0);
+                    GM_ADDR vNewGm = Offset(a.v, w.Input(a, start) + w.Vcol(ps, 0));
+                    op.ComputeS2(vNewGm, d, rows, 2U * vt);
+                } else {
+                    for (uint32_t lane = 0; lane < 2; ++lane) {
+                        GM_ADDR d = w.DSlot(a, core, ps, lane);
+                        GM_ADDR vNewGm = Offset(a.v, w.Input(a, start) + w.Vcol(ps, lane));
+                        op.ComputeS2(vNewGm, d, rows, vt);
+                    }
+                }
+                CrossCoreSetFlag<0x2, PIPE_FIX>(DReadyFlag(ps));
+                hadD[ps] = true;
+            }
+            op.ReleaseKg();
         }
     }
-    if(hadP)CrossCoreWaitFlag<0x2,PIPE_FIX>(P_FREE);
-    if(hadD)CrossCoreWaitFlag<0x2,PIPE_FIX>(D_FREE);
-    CrossCoreWaitFlag<0x2,PIPE_MTE2>(DONE);CrossCoreSetFlag<0x2,PIPE_MTE2>(ACK);
+    for (uint32_t ps = 0; ps < w.pairSlots; ++ps) {
+        if (hadP[ps]) CrossCoreWaitFlag<0x2, PIPE_FIX>(PFreeFlag(ps));
+        if (hadD[ps]) CrossCoreWaitFlag<0x2, PIPE_FIX>(DFreeFlag(ps));
+    }
+    CrossCoreWaitFlag<0x2, PIPE_MTE2>(DONE);
+    CrossCoreSetFlag<0x2, PIPE_MTE2>(ACK);
 }
-} // namespace GDN::Arch22::FwdH256
 
-// Production configuration of the validated 557667b9 P32 work body.
-
-namespace GDN::Arch22::FwdH256 {
 __aicore__ inline void Launch(const Args &args) {
     AscendC::TPipe pipe;
-    uint32_t core=AscendC::GetBlockIdx();
-    const uint32_t tasks=args.batch*args.heads*4;
+    uint32_t core = AscendC::GetBlockIdx();
+    const uint32_t splits = args.vSplits > 0 ? args.vSplits : 1U;
+    const uint32_t tasks = args.batch * args.heads * splits;
     if ASCEND_IS_AIC {
-        Cube op(pipe);op.Init();
-        for(uint32_t task=core;task<tasks;task+=args.blocks) {
-            Work work(args,task);if(work.chunks)CubeWork(op,args,work,core);
+        Cube op(pipe);
+        op.Init();
+        for (uint32_t task = core; task < tasks; task += args.blocks) {
+            Work work(args, task);
+            if (work.chunks) CubeWork(op, args, work, core);
         }
         op.End();
     }
     if ASCEND_IS_AIV {
-        core/=2;const uint32_t lane=AscendC::GetSubBlockIdx();
-        Vector op(pipe);op.Init();
-        for(uint32_t task=core;task<tasks;task+=args.blocks) {
-            Work work(args,task);op.Run(args,work,core,lane);
+        core /= 2;
+        const uint32_t lane = AscendC::GetSubBlockIdx();
+        Vector op(pipe);
+        op.Init();
+        for (uint32_t task = core; task < tasks; task += args.blocks) {
+            Work work(args, task);
+            op.Run(args, work, core, lane);
         }
+        op.End();
     }
 }
-}
+} // namespace GDN::Arch22::FwdH256
 #endif
 
 

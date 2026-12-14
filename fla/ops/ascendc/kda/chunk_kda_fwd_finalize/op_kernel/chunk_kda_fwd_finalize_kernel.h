@@ -68,11 +68,9 @@ __aicore__ inline void DispatchFinalize(const FinalizeArgs &args)
 namespace KdaFinalize::P32 {
 using namespace AscendC;
 
-// AIV epilogue: each lane owns 32 output columns. Reads its result half, casts
-// once (CAST_RINT) to the input dtype and stores with the real output strides.
-// Lanes with zero valid columns (V<64 tail) still join the result-free release.
-// Two VECIN banks give the design's result0/result1 ping-pong; the pair mode
-// reads both products into the two banks, adds them (FP32), then casts once.
+// AIV epilogue used only by the pairMode fallback: each lane owns 32 output
+// columns, reads both products (QH and AV) into two VECIN banks, adds them in
+// FP32, casts once (CAST_RINT) to OutputT, and stores with the real output strides.
 template <class OutputT>
 class FinalizeVector {
     TPipe &pipe_;
@@ -121,39 +119,6 @@ public:
         out_.FreeTensor(out);
     }
 
-    __aicore__ inline void Run(const Work &w, uint32_t slot, uint32_t lane,
-                               GM_ADDR result, GM_ADDR outGm, uint32_t delay)
-    {
-        CrossCoreWaitFlag<0x2, PIPE_MTE2>(kReadyFlag[slot]);
-        if (lane == 1 && delay != 0) {
-            BusyWait(delay);
-        }
-        const uint32_t col0 = lane * 32;
-        const uint32_t valid = w.n > col0 ? (w.n - col0 < 32 ? w.n - col0 : 32) : 0;
-        if (valid > 0) {
-            auto in = in_.AllocTensor<float>();
-            GlobalTensor<float> rg;
-            rg.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(result));
-            // Always read the full 32-column half (32B-aligned); the slot's
-            // padding columns beyond n are zero and are never stored.
-            DataCopyExtParams cp{static_cast<uint16_t>(w.rows),
-                                 static_cast<uint32_t>(32 * sizeof(float)),
-                                 static_cast<uint32_t>((kTile - 32) * sizeof(float)),
-                                 0, 0};
-            DataCopyPadExtParams<float> pad{false, 0, 0, 0};
-            DataCopyPad(in, rg[col0], cp, pad);
-            in_.EnQue(in);
-            in = in_.DeQue<float>();
-            auto out = out_.AllocTensor<OutputT>();
-            if constexpr(sizeof(OutputT)==sizeof(float))
-                Adds(out,in,0.0F,w.rows*32);
-            else Cast(out, in, RoundMode::CAST_RINT, w.rows * 32);
-            in_.FreeTensor(in);
-            Store(w, lane, valid, out, outGm);
-        }
-        CrossCoreSetFlag<0x2, PIPE_MTE3>(kFreeFlag[slot]);
-    }
-
     // Pair fallback epilogue: both products of the pair are read before the
     // FP32 add; the single result-free release follows the store of the sum.
     __aicore__ inline void RunPair(const Work &w, uint32_t slot, uint32_t lane,
@@ -199,8 +164,9 @@ public:
     }
 };
 
+template <class OutputT>
 __aicore__ inline void RunAic(const P32Tiling &t, GM_ADDR q, GM_ADDR aqk, GM_ADDR vNew,
-                              GM_ADDR h, GM_ADDR workspace)
+                              GM_ADDR h, GM_ADDR out, GM_ADDR workspace)
 {
     TPipe pipe;
     FinalizeCube cube(pipe);
@@ -214,38 +180,54 @@ __aicore__ inline void RunAic(const P32Tiling &t, GM_ADDR q, GM_ADDR aqk, GM_ADD
     const uint64_t worksPerChunkHead = t.headOnly ? 1 : t.valueTiles;
     const uint64_t total =
         static_cast<uint64_t>(t.batch) * t.totalChunks * t.heads * worksPerChunkHead;
-    const uint32_t perCore = t.pairMode ? kPairPerCoreBytes : kPerCoreBytes;
+    const uint32_t perCore = kPairPerCoreBytes;
+    P32Tiling tw = t;
+    tw.valueTiles = t.headOnly ? 1 : t.valueTiles;
     uint32_t gen = 0;
-    for (uint64_t work = core; work < total; work += t.usedCoreNum) {
-        P32Tiling tw = t;
-        tw.valueTiles = t.headOnly ? 1 : t.valueTiles;
-        Work w(tw, static_cast<uint32_t>(work));
-        GM_ADDR result = base + static_cast<uint64_t>(core) * perCore;
-        if (t.headOnly) {
-            cube.ProcessWorkHeadOnly(t, w, gen, q, aqk, vNew, h, result);
-            gen += t.valueTiles;
-        } else {
+    if (t.headOnly && !t.pairMode) {
+        if (core < total) {
+            Work cur(tw, static_cast<uint32_t>(core));
+            uint32_t resSlot = 0;
+            cube.LoadResident(q, aqk, t.keyDim, cur.mp, cur.rows, t.keyDim,
+                              cur.qOff, cur.aqkOff, resSlot);
+            for (uint64_t work = core; work < total; work += t.usedCoreNum) {
+                const uint64_t nextWork = work + t.usedCoreNum;
+                const bool hasNext = nextWork < total;
+                Work next = hasNext ? Work(tw, static_cast<uint32_t>(nextWork)) : cur;
+                cube.template ConsumeWorkHeadOnly<OutputT>(
+                    t, cur, resSlot, gen, vNew, h, out, hasNext, next, q, aqk);
+                gen += t.valueTiles;
+                cur = next;
+                resSlot ^= 1;
+            }
+        }
+    } else {
+        for (uint64_t work = core; work < total; work += t.usedCoreNum) {
+            Work w(tw, static_cast<uint32_t>(work));
             const uint32_t slot = gen % 2;
-            result += slot * (perCore / 2);
             if (t.pairMode) {
+                GM_ADDR result = base + static_cast<uint64_t>(core) * perCore + slot * (perCore / 2);
                 cube.ProcessWorkPair(t, w, slot, q, aqk, vNew, h, result,
                                      result + kResultBytes);
             } else {
-                cube.ProcessWork(t, w, slot, q, aqk, vNew, h, result);
+                cube.template ProcessWorkDirect<OutputT>(t, w, slot, q, aqk, vNew, h, out);
             }
             ++gen;
         }
     }
-    // Drain cross-core result credits, including slots that were seeded but never
-    // used by this core. Both AIV lanes release every generation.
-    CrossCoreWaitFlag<0x2, PIPE_FIX>(kFreeFlag[0]);
-    CrossCoreWaitFlag<0x2, PIPE_FIX>(kFreeFlag[1]);
+    if (t.pairMode) {
+        CrossCoreWaitFlag<0x2, PIPE_FIX>(kFreeFlag[0]);
+        CrossCoreWaitFlag<0x2, PIPE_FIX>(kFreeFlag[1]);
+    }
     cube.End();
 }
 
 template <class OutputT>
 __aicore__ inline void RunAiv(const P32Tiling &t, GM_ADDR out, GM_ADDR workspace)
 {
+    if (!t.pairMode) {
+        return;
+    }
     TPipe pipe;
     FinalizeVector<OutputT> vec(pipe);
     vec.Init();
@@ -258,30 +240,16 @@ __aicore__ inline void RunAiv(const P32Tiling &t, GM_ADDR out, GM_ADDR workspace
     const uint64_t worksPerChunkHead = t.headOnly ? 1 : t.valueTiles;
     const uint64_t total =
         static_cast<uint64_t>(t.batch) * t.totalChunks * t.heads * worksPerChunkHead;
-    const uint32_t perCore = t.pairMode ? kPairPerCoreBytes : kPerCoreBytes;
+    const uint32_t perCore = kPairPerCoreBytes;
     uint32_t gen = 0;
     for (uint64_t work = core; work < total; work += t.usedCoreNum) {
         P32Tiling tw = t;
         tw.valueTiles = t.headOnly ? 1 : t.valueTiles;
         Work w(tw, static_cast<uint32_t>(work));
-        GM_ADDR result = base + static_cast<uint64_t>(core) * perCore;
-        if (t.headOnly) {
-            for (uint32_t vt = 0; vt < t.valueTiles; ++vt, ++gen) {
-                w.SetVt(vt, t);
-                const uint32_t slot = gen % 2;
-                vec.Run(w, slot, lane, result + slot * kResultBytes, out, t.aiv1Delay);
-            }
-        } else {
-            const uint32_t slot = gen % 2;
-            result += slot * (perCore / 2);
-            if (t.pairMode) {
-                vec.RunPair(w, slot, lane, result, result + kResultBytes, out,
-                            t.aiv1Delay);
-            } else {
-                vec.Run(w, slot, lane, result, out, t.aiv1Delay);
-            }
-            ++gen;
-        }
+        const uint32_t slot = gen % 2;
+        GM_ADDR result = base + static_cast<uint64_t>(core) * perCore + slot * (perCore / 2);
+        vec.RunPair(w, slot, lane, result, result + kResultBytes, out, t.aiv1Delay);
+        ++gen;
     }
 }
 
@@ -303,13 +271,13 @@ __aicore__ inline void RunP32(GM_ADDR q, GM_ADDR aqk, GM_ADDR vNew, GM_ADDR h, G
     t.outputSequenceMajor = td.outputSequenceMajor;
     t.stateVFirst = td.stateVFirst;
     t.pairMode = td.p32PairFallback;
-    t.headOnly = td.p32HeadOnly;
+    t.headOnly = td.p32HeadOnly && !td.p32PairFallback;
     t.isVarLen = td.isVarLen;
     t.cuSeqlens = cuSeqlens;
     t.chunkIndices = chunkIndices;
     t.workspaceOffset = td.p32WorkspaceOffset;
     if ASCEND_IS_AIC {
-        RunAic(t, q, aqk, vNew, h, workspace);
+        RunAic<OutputT>(t, q, aqk, vNew, h, out, workspace);
     } else {
         RunAiv<OutputT>(t, out, workspace);
     }
