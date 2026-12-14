@@ -2,6 +2,7 @@
 """Dynamic video geometry and independent projected-text lengths on Ascend."""
 import os
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -25,17 +26,37 @@ class TestDynamicGeometry(unittest.TestCase):
             cls.addClassCleanup(setattr, backend, "allow_hf32", backend.allow_hf32)
             backend.allow_hf32 = False
 
+    def call_dynamic(self, fn, *args, from_features=False, **kwargs):
+        from fla_npu.ops.ascendc import _stable
+        from fla_npu.ops.vdn import _manual
+
+        expect_single = (_manual._dynamic_available(from_features)
+                         and "910B" in torch.npu.get_device_name(self.device)
+                         and _manual._core_counts(self.device) in ((20, 40), (24, 48)))
+        previous = torch.are_deterministic_algorithms_enabled()
+        warn = torch.is_deterministic_algorithms_warn_only_enabled()
+        torch.use_deterministic_algorithms(True)
+        try:
+            with patch.object(_stable, "_op", wraps=_stable._op) as lookup:
+                out = fn(*args, **kwargs)
+            if expect_single:
+                name = "npu_vdn_pipeline_from_features_dynamic" if from_features else "npu_vdn_pipeline_dynamic"
+                lookup.assert_called_once_with(name)
+            return out
+        finally:
+            torch.use_deterministic_algorithms(previous, warn_only=warn)
+
     @torch.inference_mode()
     def test_video_grids(self):
         from fla_npu.ops.vdn import vdn_forward
 
-        cases = [(1, 64, (1, 1)), (5, 3, (128, 1)), (3, 7, (23, 40)),
+        cases = [(1, 64, (1, 1)), (5, 3, (128, 1)), (5, 3, (32, 64)), (3, 7, (23, 40)),
                  (2, 14, (42, 24)), (2, 1, (68, 128)), (1, 2, (128, 68)),
                  (3, 2, (128, 128)), (3, 2, (129, 131)), (2, 1, (256, 256))]
         for frames, heads, grid in cases:
             with self.subTest(frames=frames, heads=heads, grid=grid):
                 case = make_case(frames, heads, grid[0] * grid[1], torch.bfloat16)
-                if grid[0] * grid[1] >= 8704:
+                if grid[0] * grid[1] >= 2048:
                     # Exclude only the current frame so short clips exercise the inverse.
                     window = torch.arange(frames)[:, None].expand(frames, 2).contiguous()
                     case = (*case[:5], window, case[6])
@@ -45,8 +66,8 @@ class TestDynamicGeometry(unittest.TestCase):
                 options = dict(frame_size=grid, fuse_silu=True, fuse_qk_l2norm=True,
                                short_conv={k: tuple(w.to(self.device) for w in pair)
                                            for k, pair in weights.items()})
-                for rule in ("newton_schulz", "vdn_solve"):
-                    check(vdn_forward(*args, delta_rule=rule, **options), gold)
+                check(self.call_dynamic(vdn_forward, *args, delta_rule="newton_schulz", **options), gold)
+                check(vdn_forward(*args, delta_rule="vdn_solve", **options), gold)
 
     @torch.inference_mode()
     def test_feature_index_limit(self):
@@ -64,7 +85,7 @@ class TestDynamicGeometry(unittest.TestCase):
 
         case = make_case(1024, 1, 1, torch.bfloat16)
         args = on_device(case, self.device)
-        check(vdn_forward(*args, delta_rule="newton_schulz", fuse_silu=True, fuse_qk_l2norm=True),
+        check(self.call_dynamic(vdn_forward, *args, delta_rule="newton_schulz", fuse_silu=True, fuse_qk_l2norm=True),
               expected(case))
 
     @torch.inference_mode()
@@ -112,8 +133,8 @@ class TestDynamicGeometry(unittest.TestCase):
         args = on_device(case, self.device)
         zeros = lambda *shape: torch.zeros(shape, device=self.device)
         key = text.to(self.device)
-        out = vdn_forward_from_features(
-            *args[:4], args[5], frame_mean=zeros(1, 5376), down_weight=zeros(128, 5376),
+        out = self.call_dynamic(
+            vdn_forward_from_features, *args[:4], args[5], from_features=True, frame_mean=zeros(1, 5376), down_weight=zeros(128, 5376),
             up_weight=zeros(heads * 128, 128), dt_bias=zeros(heads * 128), a_log=zeros(heads),
             text_k=key, text_v=key, text_beta=beta.to(self.device))
         check(out, expected(case))

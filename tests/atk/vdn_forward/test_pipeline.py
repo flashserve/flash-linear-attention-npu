@@ -53,7 +53,7 @@ class TestVdnPipeline(unittest.TestCase):
                 torch.npu.matmul.allow_hf32 = False
                 torch.npu.conv.allow_hf32 = False
                 torch.use_deterministic_algorithms(True)
-                for f, h, tokens, grid, active in [
+                for f, h, tokens, grid, legacy in [
                     (85, 7, 405, (27, 15), True), (85, 7, 405, (15, 27), True), (87, 7, 405, None, True),
                     (87, 14, 405, (27, 15), True), (86, 7, 405, None, True),
                     (86, 8, 405, (15, 27), True), (65, 9, 405, (27, 15), False), (97, 7, 405, None, False),
@@ -70,7 +70,10 @@ class TestVdnPipeline(unittest.TestCase):
                             baseline = entry.vdn_forward(*args, **options)
                         with patch.object(_manual, "_launch", wraps=_manual._launch) as launch:
                             output = entry.vdn_forward(*args, **options)
-                        self.assertEqual(launch.call_count, int(active))
+                        dynamic = not legacy and _manual._dynamic_available(False)
+                        self.assertEqual(launch.call_count, int(legacy or dynamic))
+                        if launch.called:
+                            self.assertEqual(launch.call_args.kwargs.get("dynamic", False), dynamic)
                         self.assertTrue(torch.equal(output.view(torch.int16), baseline.view(torch.int16)))
                         oracle = expected(apply_short_conv(case, grid, weights) if grid else case)
                         check(output, oracle)
