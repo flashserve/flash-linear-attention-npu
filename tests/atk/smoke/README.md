@@ -4,15 +4,28 @@
 
 ## 守护范围
 
-GDN 前向、Prepare 和 SolveTri 在 A5 上守护，KDA 使用的共享算子保留已有 A2 登记。
+GDN 前向、Prepare 在 A5 上守护，SolveTri 在 A2 和 A5 上守护。
 A5 的 `chunk_gated_delta_rule_fwd` 登记 30 条，`chunk_kda_fwd_fused` 登记 212 条。
 原始输入来源、种子和 CPU 双标杆适配见[标杆与用例来源](BASELINES.md)。
-GDN Prepare 和 SolveTri 分别登记 82 条、200 条，复测方法见下节。
+GDN Prepare 在 A5 登记 82 条。SolveTri 在 A2 登记 208 条，在 A5 登记 200 条。
 `chunk_kda_bwd_recompute` 的 A5 套件共 711 条，仍保持禁用。
 
 ## GDN Prepare 和 SolveTri 手动复测
 
-两组用例均保留原始 ID、形状、开关和种子。生成器复用 `tests/atk/<op>/gen_<op>.py` 的精度用例设计，独立 ATK 目录仍采用混合容差。冒烟目录的 YAML 和 `arch35/cases.json` 使用 `cv_fused_double_benchmark`，三个比值阈值依次为 5、1.5、1.5。各自的 `executor_<op>.py` 包含输入生成、NPU 调用和 CPU 双标杆。高精度分支在输入量化后使用 FP64 计算并直接返回 FP64。
+各组用例均保留原始 ID、形状、开关和种子。生成器复用独立 ATK 目录的精度用例，独立目录仍采用混合容差。冒烟清单使用 `cv_fused_double_benchmark`，三个比值阈值依次为 5、1.5、1.5。各自的 `executor_<op>.py` 包含输入生成、NPU 调用和 CPU 双标杆。高精度分支在输入量化后使用 FP64 计算并直接返回 FP64。
+
+### A2 SolveTri
+
+从 [A2 独立生成器](../solve_tri/gen_solve_tri_a2.py) 重建 [208 条双标杆用例](cases/solve_tri/arch22/cases.json)。ID 200–205 包含混合空序列，ID 206–207 覆盖 8193 个 token 的长序列。验证记录见 [A2 测试说明](../solve_tri/README_A2.md)。
+
+```bash
+dir=tests/atk/smoke/cases/solve_tri
+python3 "$dir/gen_solve_tri.py" --smoke-arch arch22 --output /tmp/solve_tri_a2.json
+cmp "$dir/arch22/cases.json" /tmp/solve_tri_a2.json
+python3 tests/atk/smoke/run.py run --op solve_tri --platform arch22 --device 0
+```
+
+### A5 GDN Prepare 和 SolveTri
 
 | 算子 | CPU 普通精度对照 | 12 月 9 日 A5 通过 / 执行 | 超差 |
 |---|---|---:|---:|
@@ -30,7 +43,7 @@ GDN Prepare 和 SolveTri 分别登记 82 条、200 条，复测方法见下节�
 
 Prepare 将核外 Q/K 归一化统一放在 CPU 上完成，核外 gate 使用非正的 log-gate。历史 ID 和种子保留，核外 gate 张量已改变，不能据此认定旧输入的超差已修复。SolveTri 使用 PR #1579 的 `54258c3a` 测试代码，五轮逐例误差指标一致。以上为已有 wheel 的定向复测，最新构建的结果以对应提交的 NPU CI 为准。
 
-两个 `suite.json` 均设置 `"A5": true`，命中变更时执行 Prepare 82 条、SolveTri 200 条。A2 登记不变。下列命令可在仓库根目录重建清单、核对内容并复测单条用例。去掉 `--case-id 0` 可运行整组。
+两个 `suite.json` 均设置 `"A5": true`，命中变更时执行 Prepare 82 条、SolveTri 200 条。下列命令可在仓库根目录重建清单、核对内容并复测单条用例。去掉 `--case-id 0` 可运行整组。
 
 ```bash
 for op in chunk_gated_delta_rule_fwd_prepare solve_tri; do

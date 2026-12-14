@@ -33,7 +33,9 @@ def _packed_offsets(spec: dict[str, Any]) -> list[int]:
     total = int(spec["T"])
     if lengths:
         lengths = [int(n) for n in lengths]
-        if min(lengths) <= 0 or sum(lengths) != total:
+        # A2 supports empty subsequences inside a non-empty packed input.
+        min_length = 0 if spec.get("soc") == "ascend910b" else 1
+        if total <= 0 or min(lengths) < min_length or sum(lengths) != total:
             raise ValueError(f"Invalid seqlens for T={total}: {lengths}")
     else:
         # Preserve the standalone generator's deterministic split without
