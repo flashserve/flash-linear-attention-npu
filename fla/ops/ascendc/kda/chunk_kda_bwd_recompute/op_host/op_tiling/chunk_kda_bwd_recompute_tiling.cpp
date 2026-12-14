@@ -102,8 +102,11 @@ ge::graphStatus Tiling4ChunkKdaBwdRecompute(gert::TilingContext *context)
             }
         }else tiling->chunkNum=tiling->B*((tiling->T+63)/64);
         const bool fastKv256=(K==256 && V==256);
-        const int64_t coreCap=fastKv256?std::max<int64_t>(1,ascendcPlatform.GetCoreNumAic()):ascendcPlatform.GetCoreNumAiv();
-        tiling->usedAic=std::max<int64_t>(1,std::min<int64_t>(coreCap,tiling->chunkNum*tiling->Hv));
+        const int64_t aicCap=std::max<int64_t>(1,ascendcPlatform.GetCoreNumAic());
+        const int64_t totalTasks=tiling->chunkNum*tiling->Hv;
+        tiling->usedAic=fastKv256
+            ? std::max<int64_t>(1,std::min<int64_t>(aicCap,totalTasks))
+            : std::max<int64_t>(1,std::min<int64_t>(aicCap,(totalTasks+1)/2));
         using namespace KDA;
         context->SetTilingKey(GET_TPL_TILING_KEY(30ULL,30ULL,128ULL,1ULL));
         context->SetBlockDim(tiling->usedAic);

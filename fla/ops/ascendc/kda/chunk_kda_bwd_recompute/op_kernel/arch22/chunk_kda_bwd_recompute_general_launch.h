@@ -34,11 +34,12 @@ __aicore__ inline void RunGeneralRecompute(GM_ADDR q,GM_ADDR k,GM_ADDR v,GM_ADDR
     // lanes in this first correctness path; pane ownership replaces duplicate
     // preparation only after the full RK/RV contract is validated.
     if ASCEND_IS_AIV {
-        core/=AscendC::GetSubBlockNum();
+        const uint32_t aivIdx=AscendC::GetBlockIdx();
+        const uint32_t aivStride=static_cast<uint32_t>(t.usedAic)*AscendC::GetSubBlockNum();
         AscendC::TPipe pipe;
         GeneralRecompute<ValueT,GateT> op;
         op.Init(pipe);
-        for(uint64_t task=core;task<static_cast<uint64_t>(t.chunkNum*t.Hv);task+=t.usedAic){
+        for(uint64_t task=aivIdx;task<static_cast<uint64_t>(t.chunkNum*t.Hv);task+=aivStride){
             uint64_t chunk=task/t.Hv,head=task%t.Hv,batch=t.isVariable?0:chunk/((t.T+63)/64);
             uint64_t begin,end;RecomputeCoordinates(t,cu,indices,chunk,begin,end,batch);
             uint64_t token=(batch*t.Hv+head)*t.T+begin,tm=(batch*t.T+begin)*t.Hv+head;

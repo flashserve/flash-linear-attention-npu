@@ -44,10 +44,19 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     if(vs.GetDimNum()!=rank || q->GetViewShape().GetDimNum()!=rank || (packed && !cuSeqlensOptional))return invalid("rank","layout mismatch");
     const int64_t B=packed?1:vs.GetDim(0),H=vs.GetDim(base+(tm?1:0)),T=vs.GetDim(base+(tm?0:1));
     const int64_t K=q->GetViewShape().GetDim(rank-1),V=vs.GetDim(rank-1);
-    if(B<=0 || H<=0 || T<=0 || !(K==256 && V==256))
-        return invalid("dimensions","requires equal heads and K=V=256");
+    const bool directKv256=(K==256 && V==256);
+    if(B<=0 || H<=0 || T<=0 || !(directKv256 || (K==64 && V==64)))
+        return invalid("dimensions","requires equal heads and K=V=64 or K=V=256");
+    if(!directKv256 && stateVFirst)return invalid("state_v_first","K=V=64 requires K-first state in P0");
+    if(!directKv256 && !useGateInKernel)return invalid("use_gate_in_kernel","K=V=64 preactivated gate is added in P0-4");
+    if(!directKv256 && (initialStateOptional || dhtOptional || dh0OutOptional))
+        return invalid("state","K=V=64 state gradients are added in P0-3");
     if(T>INT64_MAX/B/H/256/16)return invalid("size","workspace size overflow");
-    const auto data=v->GetDataType();if(data!=DataType::DT_FLOAT16 && data!=DataType::DT_BF16 && data!=DataType::DT_FLOAT)return invalid("v","requires FP16/BF16/FP32");
+    const auto data=v->GetDataType();
+    if(directKv256 ? (data!=DataType::DT_FLOAT16 && data!=DataType::DT_BF16 && data!=DataType::DT_FLOAT)
+                   : (data!=DataType::DT_BF16))
+        return invalid("v",directKv256?"KV256 requires FP16/BF16/FP32":"K=V=64 requires BF16 in P0-2");
+    const auto cacheType=directKv256?DataType::DT_FLOAT:data;
     const auto key=packed?MakeShape({H,T,K}):MakeShape({B,H,T,K});
     const auto val=packed?MakeShape({H,T,V}):MakeShape({B,H,T,V});
     const auto scalar=packed?MakeShape({H,T}):MakeShape({B,H,T});
@@ -58,11 +67,11 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     // Forward-exported hats are identified by the rstd cache. Raw FP32 q/k
     // have the same dtype, so dtype alone cannot select their layout.
     const bool savedQ=qRstdOptional!=nullptr;
-    if(!MatchesTensor(q,savedQ?key:(tm?keyTM:key),savedQ?DataType::DT_FLOAT:data) ||
-       !MatchesTensor(k,savedQ?key:(tm?keyTM:key),savedQ?DataType::DT_FLOAT:data) ||
+    if(!MatchesTensor(q,savedQ?key:(tm?keyTM:key),savedQ?cacheType:data) ||
+       !MatchesTensor(k,savedQ?key:(tm?keyTM:key),savedQ?cacheType:data) ||
        !MatchesTensor(v,tm?valTM:val,data) || !MatchesTensor(dO,valTM,data) ||
-       !MatchesTensor(aqk,matrix,DataType::DT_FLOAT) || !MatchesTensor(akk,matrix,DataType::DT_FLOAT))
-        return invalid("inputs","q/k saved FP32 or original data, v/dO original dtype, Aqk/Akk head-major FP32");
+       !MatchesTensor(aqk,matrix,cacheType) || !MatchesTensor(akk,matrix,cacheType))
+        return invalid("inputs","q/k saved hats or original data, v/dO original dtype, Aqk/Akk head-major forward cache dtype");
     if(!MatchesTensor(beta,scalarTM,data) && !MatchesTensor(beta,scalarTM,DataType::DT_FLOAT))return invalid("beta","token-major original dtype/FP32 required");
     if(qRstdOptional && (!savedQ || !MatchesTensor(qRstdOptional,scalar,DataType::DT_FLOAT) || !MatchesTensor(kRstdOptional,scalar,DataType::DT_FLOAT)))
         return invalid("rstd","normalization requires saved FP32 qhat/khat and matching FP32 rstd");
@@ -100,8 +109,8 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     for(auto *x:{initialStateOptional,dhtOptional})
         if(x && dh0OutOptional && x->GetStorageAddr()==dh0OutOptional->GetStorageAddr())return invalid("dh0","must not alias input states");
     if(disableRecompute){
-        for(auto *t:{wOptional,qgOptional,kgOptional})if(!MatchesTensor(t,key,DataType::DT_FLOAT))return invalid("saved cache","w/qg/kg must be FP32 head-major");
-        if(!MatchesTensor(vNewOptional,val,DataType::DT_FLOAT) || !MatchesTensor(hOptional,state,DataType::DT_FLOAT) || !MatchesTensor(gk,key,DataType::DT_FLOAT))return invalid("saved state","v_new/h/gk FP32 shapes mismatch");
+        for(auto *t:{wOptional,qgOptional,kgOptional})if(!MatchesTensor(t,key,cacheType))return invalid("saved cache","w/qg/kg head-major cache dtype mismatch");
+        if(!MatchesTensor(vNewOptional,val,cacheType) || !MatchesTensor(hOptional,state,cacheType) || !MatchesTensor(gk,key,DataType::DT_FLOAT))return invalid("saved state","v_new/h/gk cache shapes/dtypes mismatch");
     }else{
         if(wOptional || qgOptional || kgOptional || vNewOptional || hOptional)return invalid("saved cache","recompute requires w/qg/kg/v_new/h to be absent");
         if(useGateInKernel && gk)return invalid("gk","raw-gate recompute requires gk to be absent");
@@ -112,8 +121,10 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     NormalizeOriginalShapes({initialStateOptional,dhtOptional,dh0OutOptional,q,k,v,beta,gk,aqk,akk,wOptional,qgOptional,kgOptional,vNewOptional,hOptional,dO,rawGOptional,aLogOptional,dtBiasOptional,qRstdOptional,kRstdOptional,betaEffOptional,dqOut,dkOut,dvOut,dbOut,dgOut,dAOutOptional,dBiasOutOptional});
     auto alloc=[&](const op::Shape &s,DataType type){return ex->AllocTensor(s,type,Format::FORMAT_ND);};
     auto fp32=[&](const aclTensor *x){return x && x->GetDataType()!=DataType::DT_FLOAT?l0op::Cast(x,DataType::DT_FLOAT,ex):x;};
+    auto castData=[&](const aclTensor *x){return x && x->GetDataType()!=data?l0op::Cast(x,data,ex):x;};
     if(cuSeqlensOptional && !chunkIndicesOptional)chunkIndicesOptional=ex->AllocIntArray(generated.data(),generated.size());
-    const bool directKv256=(K==256 && V==256);
+    const auto *aqkF=fp32(aqk);
+    const auto *akkF=fp32(akk);
     const auto *qh=fp32(savedQ?q:(tm?SwapHeadToken(q,packed,ex):q));
     const auto *kh=fp32(savedQ?k:(tm?SwapHeadToken(k,packed,ex):k));
     const auto *vh=(tm && !directKv256)?SwapHeadToken(v,packed,ex):v;
@@ -124,8 +135,14 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     if(!log){std::vector<float> z(H,0);log=ex->ConvertToTensor(z.data(),z.size(),DataType::DT_FLOAT);}
     if(!bias){std::vector<float> z(H*K,0);bias=ex->ConvertToTensor(z.data(),z.size(),DataType::DT_FLOAT);}
     bias=l0op::Reshape(bias,MakeShape({H,K}),ex);
-    if(!qh || !kh || !vh || !doh || !bh || !log || !bias)return ACLNN_ERR_INNER_NULLPTR;
-    const aclTensor *w=wOptional,*qg=qgOptional,*kg=kgOptional,*vn=vNewOptional,*h=hOptional,*G=gk;
+    if(!aqkF || !akkF || !qh || !kh || !vh || !doh || !bh || !log || !bias)return ACLNN_ERR_INNER_NULLPTR;
+    const aclTensor *w=disableRecompute?fp32(wOptional):nullptr;
+    const aclTensor *qg=disableRecompute?fp32(qgOptional):nullptr;
+    const aclTensor *kg=disableRecompute?fp32(kgOptional):nullptr;
+    const aclTensor *vn=disableRecompute?fp32(vNewOptional):nullptr;
+    const aclTensor *h=disableRecompute?fp32(hOptional):nullptr;
+    const aclTensor *G=gk;
+    if(disableRecompute && (!w || !qg || !kg || !vn || !h || !G))return ACLNN_ERR_INNER_NULLPTR;
     if(!disableRecompute){
         w=alloc(key,DataType::DT_FLOAT);qg=alloc(key,DataType::DT_FLOAT);kg=alloc(key,DataType::DT_FLOAT);
         vn=alloc(val,DataType::DT_FLOAT);h=alloc(state,DataType::DT_FLOAT);G=alloc(key,DataType::DT_FLOAT);
@@ -134,21 +151,45 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
         const bool fuseSafeGate=useGateInKernel && safeGate;
         const aclTensor *gateInput=fuseSafeGate?raw:gk;
         const auto recompute=l0op::ChunkKdaBwdRecompute(BatchView(qh,packed,ex),BatchView(kh,packed,ex),BatchView(vh,packed,ex),
-            BatchView(gateInput,packed,ex),BatchView(bh,packed,ex),BatchView(akk,packed,ex),log,bias,
+            BatchView(gateInput,packed,ex),BatchView(bh,packed,ex),BatchView(akkF,packed,ex),log,bias,
             cuSeqlensOptional,chunkIndicesOptional,64,fuseSafeGate,useExp2,lowerBound,"BNSD",
             BatchView(w,packed,ex),BatchView(u,packed,ex),BatchView(qg,packed,ex),BatchView(kg,packed,ex),BatchView(G,packed,ex),ex,
             directKv256?layout:"",true);
         for(auto *x:recompute)if(!x)return ACLNN_ERR_INNER_NULLPTR;
-        const auto fwd=l0op::ChunkFwdH(BatchView(kg,packed,ex),BatchView(w,packed,ex),BatchView(u,packed,ex),nullptr,
-            BatchView(G,packed,ex),initialStateOptional,cuSeqlensOptional,chunkIndicesOptional,false,64,true,useExp2,stateVFirst,
-            BatchView(h,packed,ex),BatchView(vn,packed,ex),nullptr,ex);
-        if(!fwd[0] || !fwd[1])return ACLNN_ERR_INNER_NULLPTR;
+        if(directKv256){
+            const auto fwd=l0op::ChunkFwdH(BatchView(kg,packed,ex),BatchView(w,packed,ex),BatchView(u,packed,ex),nullptr,
+                BatchView(G,packed,ex),initialStateOptional,cuSeqlensOptional,chunkIndicesOptional,false,64,true,useExp2,stateVFirst,
+                BatchView(h,packed,ex),BatchView(vn,packed,ex),nullptr,ex);
+            if(!fwd[0] || !fwd[1])return ACLNN_ERR_INNER_NULLPTR;
+        }else{
+            // Reuse existing ChunkGatedDeltaRuleFwdH in native input dtype (BF16/FP16)
+            // without touching any forward operator; convert base-2 gate G to natural exp.
+            const auto *khLow=castData(kh);
+            const auto *wLow=castData(w);
+            const auto *uLow=castData(u);
+            const float ln2Val=0.6931471805599453f;
+            const auto *ln2Tensor=ex->ConvertToTensor(&ln2Val,1,DataType::DT_FLOAT);
+            const auto *gNatural=(useExp2 && ln2Tensor)?l0op::Mul(G,ln2Tensor,ex):G;
+            const auto *hLow=alloc(state,data);
+            const auto *vnLow=alloc(val,data);
+            const int64_t seqCount=cuSeqlensOptional?static_cast<int64_t>(cuSeqlensOptional->Size())-1:B;
+            const auto *unusedFinal=alloc(MakeShape({seqCount,H,K,V}),DataType::DT_FLOAT);
+            if(!khLow || !wLow || !uLow || !gNatural || !hLow || !vnLow || !unusedFinal)return ACLNN_ERR_INNER_NULLPTR;
+            const auto fwd=l0op::ChunkGatedDeltaRuleFwdH(
+                BatchView(khLow,packed,ex),BatchView(wLow,packed,ex),BatchView(uLow,packed,ex),
+                nullptr,BatchView(gNatural,packed,ex),initialStateOptional,
+                cuSeqlensOptional,chunkIndicesOptional,false,64,
+                BatchView(hLow,packed,ex),BatchView(vnLow,packed,ex),unusedFinal,ex);
+            if(!fwd[0] || !fwd[1])return ACLNN_ERR_INNER_NULLPTR;
+            h=fp32(hLow);vn=fp32(vnLow);
+            if(!h || !vn)return ACLNN_ERR_INNER_NULLPTR;
+        }
     }
     if(!raw)raw=G;
     const auto *da=alloc(matrix,DataType::DT_FLOAT),*dv0=alloc(val,DataType::DT_FLOAT),*dqraw=alloc(key,DataType::DT_FLOAT);
     const auto *dh=alloc(state,DataType::DT_FLOAT),*dvscan=alloc(val,DataType::DT_FLOAT);
     if(!da || !dv0 || !dqraw || !dh || !dvscan)return ACLNN_ERR_INNER_NULLPTR;
-    auto prepare=l0op::ChunkKdaBwdPrepare(aqk,vn,doh,h,cuSeqlensOptional,chunkIndicesOptional,packed?"NTD":"BNSD",scale,64,stateVFirst,da,dv0,dqraw,ex);
+    auto prepare=l0op::ChunkKdaBwdPrepare(aqkF,vn,doh,h,cuSeqlensOptional,chunkIndicesOptional,packed?"NTD":"BNSD",scale,64,stateVFirst,da,dv0,dqraw,ex);
     for(auto *x:prepare)if(!x)return ACLNN_ERR_INNER_NULLPTR;
     auto scan=l0op::ChunkGatedDeltaRuleBwdDhu(BatchView(qg,packed,ex),BatchView(kg,packed,ex),BatchView(w,packed,ex),
         BatchView(doh,packed,ex),BatchView(dv0,packed,ex),nullptr,BatchView(G,packed,ex),initialStateOptional,dhtOptional,
@@ -161,7 +202,7 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     const auto *dg=directKv256?dgOut:alloc(key,gateType);
     const auto *dA=alloc(MakeShape({H}),DataType::DT_FLOAT),*dbias=alloc(MakeShape({H,K}),DataType::DT_FLOAT);
     if(!dq || !dk || !dv || !db || !dg || !dA || !dbias)return ACLNN_ERR_INNER_NULLPTR;
-    const auto result=l0op::ChunkKdaBwdFinalize(qh,kh,vh,G,raw,bh,aLogOptional,dtBiasOptional?bias:nullptr,akk,vn,h,dh,dvscan,da,dqraw,qRstdOptional,kRstdOptional,
+    const auto result=l0op::ChunkKdaBwdFinalize(qh,kh,vh,G,raw,bh,aLogOptional,dtBiasOptional?bias:nullptr,akkF,vn,h,dh,dvscan,da,dqraw,qRstdOptional,kRstdOptional,
         cuSeqlensOptional,chunkIndicesOptional,scale,lowerBound,64,safeGate,useGateInKernel,useExp2,stateVFirst,
         useBetaSigmoidInKernel,allowNegEigval,directKv256?layout:(packed?"NTD":"BNSD"),dq,dk,dv,db,dg,dA,dbias,ex,directKv256?layout:"");
     for(auto *x:result)if(!x)return ACLNN_ERR_INNER_NULLPTR;

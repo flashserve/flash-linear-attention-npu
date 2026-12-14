@@ -13,9 +13,13 @@
 #include "../../../chunk_kda_bwd_finalize/op_host/op_api/chunk_kda_bwd_finalize.h"
 #include "../../../chunk_kda_bwd_recompute/op_host/op_api/chunk_kda_bwd_recompute.h"
 #include "../../../../gdn/chunk_gdn_fwd/chunk_fwd_h/op_host/op_api/chunk_fwd_h.h"
+#include "../../../../gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd_h/op_host/op_api/chunk_gated_delta_rule_fwd_h.h"
 #include "../../../../gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_host/op_api/chunk_gated_delta_rule_bwd_dhu.h"
 #include "aclnn_kernels/reshape.h"
 #include "aclnn_kernels/transpose.h"
+namespace l0op {
+const aclTensor *Mul(const aclTensor *, const aclTensor *, aclOpExecutor *);
+}
 #endif
 
 #include <initializer_list>
@@ -222,12 +226,13 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
 #ifdef KDA_BWD_STAGES_ARCH22
     const auto &qRouteShape = q->GetViewShape();
     const auto &vRouteShape = v->GetViewShape();
-    const bool isKv256Route =
-        (qRouteShape.GetDimNum() == 3 || qRouteShape.GetDimNum() == 4) &&
-        vRouteShape.GetDimNum() == qRouteShape.GetDimNum() &&
-        qRouteShape.GetDim(qRouteShape.GetDimNum() - 1) == 256 &&
-        vRouteShape.GetDim(vRouteShape.GetDimNum() - 1) == 256;
-    if (isKv256Route) {
+    const bool validRank = (qRouteShape.GetDimNum() == 3 || qRouteShape.GetDimNum() == 4) &&
+                           vRouteShape.GetDimNum() == qRouteShape.GetDimNum();
+    const int64_t qRouteDim = validRank ? qRouteShape.GetDim(qRouteShape.GetDimNum() - 1) : -1;
+    const int64_t vRouteDim = validRank ? vRouteShape.GetDim(vRouteShape.GetDimNum() - 1) : -1;
+    const bool isGeneralRoute = validRank && ((qRouteDim == 256 && vRouteDim == 256) ||
+                                              (qRouteDim == 64 && vRouteDim == 64));
+    if (isGeneralRoute) {
         return GeneralChunkKdaBwdGetWorkspaceSize(q,k,v,beta,gk,aqk,akk,wOptional,qgOptional,kgOptional,vNewOptional,hOptional,dO,
             rawGOptional,aLogOptional,dtBiasOptional,initialStateOptional,dhtOptional,cuSeqlensOptional,chunkIndicesOptional,
             scale,chunkSize,safeGate,useGateInKernel,lowerBound,disableRecompute,useExp2,stateVFirst,qRstdOptional,kRstdOptional,
