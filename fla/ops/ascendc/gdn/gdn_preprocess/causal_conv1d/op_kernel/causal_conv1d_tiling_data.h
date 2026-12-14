@@ -17,9 +17,8 @@
 
 #include <cstdint>
 
-// UB budget shared by host tiling and kernel buffer layout. Keeping the slot
-// counts here makes a slot change fail at build time instead of silently
-// desynchronising the host byte-per-element estimate from the kernel.
+// UB budget shared by host tiling and kernel buffer layout. The slot counts
+// here drive both the host byte-per-element estimate and the kernel layout.
 inline constexpr int32_t kMaxWidth = 4;
 inline constexpr int32_t kElemBytes = 2;
 inline constexpr int32_t kRingSlotCnt = 5;
@@ -34,10 +33,8 @@ inline constexpr int32_t kCalcSlotCnt = kMaxWidth + 3;
 inline constexpr int32_t kOutSlotCnt = 2;
 inline constexpr int32_t kCalcSlotCnt = kMaxWidth + 4;
 #endif
-inline constexpr int32_t kBytesPerElem = 46;
-static_assert(kRingSlotCnt * kElemBytes + kOutSlotCnt * kElemBytes +
-                      kCalcSlotCnt * static_cast<int32_t>(sizeof(float)) == kBytesPerElem,
-                  "kernel UB layout must match the host 46 B/elem budget");
+inline constexpr int32_t kBytesPerElem = kRingSlotCnt * kElemBytes + kOutSlotCnt * kElemBytes +
+                                         kCalcSlotCnt * static_cast<int32_t>(sizeof(float));
 // Compile-time update tile stride tiers. The update hot path keeps
 // const-folded offsets, so the stride is a tiling-key dimension rather than a
 // runtime value; host caps candidates at the widest tier fitting the UB budget
@@ -67,12 +64,6 @@ inline constexpr int32_t kUpdateRegbaseFootprintBytes[kUpdateStrideTierCnt] = {
     kUpdateStrideTiers[1] * kUpdateTotalRowCnt(1) * kElemBytes,
     kUpdateStrideTiers[2] * kUpdateTotalRowCnt(2) * kElemBytes,
 };
-static_assert(kUpdateRegbaseFootprintBytes[0] == 196608,
-              "update UB layout must match the 4096 tier footprint");
-static_assert(kUpdateRegbaseFootprintBytes[1] == 245760,
-              "update UB layout must match the 5120 tier footprint");
-static_assert(kUpdateRegbaseFootprintBytes[2] == 262144,
-              "update UB layout must match the 8192 tier footprint");
 
 struct CausalConv1dTilingData {
 

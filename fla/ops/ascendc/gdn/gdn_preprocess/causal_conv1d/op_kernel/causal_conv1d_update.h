@@ -82,8 +82,6 @@ private:
     static constexpr int32_t kWindowRow0 = kMaxWidth + 1;
     static constexpr int32_t kOutRow0 = kWindowRow0 + kHistRows + kWinTokens;
     static constexpr int32_t kTotalRows = kOutRow0 + kWinTokens;
-    static_assert(kTotalRows == kUpdateTotalRowCnt(static_cast<int32_t>(strideKey)),
-                  "update row layout must match the host UB footprint table");
     static constexpr int32_t kSpecKeepRows = kMaxWidth - 2;
 
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)

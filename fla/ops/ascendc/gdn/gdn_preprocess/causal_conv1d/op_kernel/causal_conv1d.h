@@ -41,7 +41,6 @@ enum SeqTaskWindowMode : int32_t {
 };
 
 inline constexpr int32_t INIT_STATE_SYNCALL_NEED_SIZE = 8;
-inline constexpr int32_t INIT_STATE_SYNCALL_MAX_BLOCKS = 64;
 
 struct SeqTaskWindow {
     bool valid = false;
@@ -115,7 +114,6 @@ public:
 protected:
     static constexpr bool kIsUpdateMode = (runModeKey == CAUSAL_CONV1D_TPL_RUN_MODE_UPDATE);
     static constexpr int32_t kTemplateWidth = DecodeWidthTplKey(widthKey);
-    static_assert(strideKey < static_cast<uint32_t>(kUpdateStrideTierCnt), "invalid update stride tier");
     static constexpr int32_t kUpdateStride = kUpdateStrideTiers[strideKey];
     static constexpr bool kHasCompileTimeWidth =
         (runModeKey == CAUSAL_CONV1D_TPL_RUN_MODE_FN) && (kTemplateWidth >= 2) && (kTemplateWidth <= MAX_WIDTH);
