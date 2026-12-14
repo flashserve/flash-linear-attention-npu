@@ -51,8 +51,8 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     if(T>INT64_MAX/B/H/256/16)return invalid("size","workspace size overflow");
     const auto data=v->GetDataType();
     if(directKv256 ? (data!=DataType::DT_FLOAT16 && data!=DataType::DT_BF16 && data!=DataType::DT_FLOAT)
-                   : (data!=DataType::DT_BF16))
-        return invalid("v",directKv256?"KV256 requires FP16/BF16/FP32":"K=V=64/128 requires BF16 in P0-4");
+                   : (data!=DataType::DT_FLOAT16 && data!=DataType::DT_BF16))
+        return invalid("v",directKv256?"KV256 requires FP16/BF16/FP32":"K=V=64/128 requires FP16 or BF16 in P0");
     const auto cacheType=directKv256?DataType::DT_FLOAT:data;
     const auto key=packed?MakeShape({H,T,K}):MakeShape({B,H,T,K});
     const auto val=packed?MakeShape({H,T,V}):MakeShape({B,H,T,V});
@@ -69,13 +69,17 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
        !MatchesTensor(v,tm?valTM:val,data) || !MatchesTensor(dO,valTM,data) ||
        !MatchesTensor(aqk,matrix,cacheType) || !MatchesTensor(akk,matrix,cacheType))
         return invalid("inputs","q/k saved hats or original data, v/dO original dtype, Aqk/Akk head-major forward cache dtype");
-    if(!MatchesTensor(beta,scalarTM,data) && !MatchesTensor(beta,scalarTM,DataType::DT_FLOAT))return invalid("beta","token-major original dtype/FP32 required");
+    const auto betaType=beta->GetDataType();
+    if(!(betaType==DataType::DT_FLOAT16 || betaType==DataType::DT_BF16 || betaType==DataType::DT_FLOAT) ||
+       !MatchesTensor(beta,scalarTM,betaType))
+        return invalid("beta","token-major FP16/BF16/FP32 required");
     if(qRstdOptional && (!savedQ || !MatchesTensor(qRstdOptional,scalar,DataType::DT_FLOAT) || !MatchesTensor(kRstdOptional,scalar,DataType::DT_FLOAT)))
-        return invalid("rstd","normalization requires saved FP32 qhat/khat and matching FP32 rstd");
+        return invalid("rstd","normalization requires saved qhat/khat and matching FP32 rstd");
     if(useBetaSigmoidInKernel && !MatchesTensor(betaEffOptional,scalar,DataType::DT_FLOAT))return invalid("beta_eff","sigmoid requires saved FP32 effective beta");
     if(betaEffOptional && !MatchesTensor(betaEffOptional,scalar,DataType::DT_FLOAT))return invalid("beta_eff","must match head-major FP32 scalar shape");
     const auto gateType=rawGOptional?rawGOptional->GetDataType():DataType::DT_FLOAT;
-    if(rawGOptional && (!(gateType==data || gateType==DataType::DT_FLOAT) || !MatchesTensor(rawGOptional,keyTM,gateType)))return invalid("raw_g","token-major gate shape/dtype mismatch");
+    if(rawGOptional && (!(gateType==DataType::DT_FLOAT16 || gateType==DataType::DT_BF16 || gateType==DataType::DT_FLOAT) || !MatchesTensor(rawGOptional,keyTM,gateType)))
+        return invalid("raw_g","token-major FP16/BF16/FP32 gate shape/dtype mismatch");
     if(useGateInKernel && !rawGOptional)return invalid("raw_g","raw gate requires original logits");
     if(aLogOptional && !MatchesTensor(aLogOptional,MakeShape({H}),DataType::DT_FLOAT))return invalid("a_log","requires contiguous FP32 [H]");
     if(dtBiasOptional && (dtBiasOptional->GetDataType()!=DataType::DT_FLOAT || !IsContiguous(dtBiasOptional) || dtBiasOptional->GetViewShape().GetShapeSize()!=H*K))return invalid("dt_bias","requires contiguous FP32 H*K");
@@ -127,7 +131,10 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     const auto *vh=(tm && !directKv256)?SwapHeadToken(v,packed,ex):v;
     const auto *doh=SwapHeadToken(dO,packed,ex);
     const auto *bh=useBetaSigmoidInKernel?betaEffOptional:fp32(SwapHeadToken(beta,packed,ex));
-    const auto *raw=directKv256?(rawGOptional?rawGOptional:dgOut):(rawGOptional?SwapHeadToken(rawGOptional,packed,ex):gk);
+    const bool nativeGateRow=(gateType==data || gateType==DataType::DT_FLOAT);
+    const DataType kernelGateType=nativeGateRow?gateType:DataType::DT_FLOAT;
+    const auto *raw=directKv256?(rawGOptional?(nativeGateRow?rawGOptional:fp32(rawGOptional)):dgOut)
+                               :(rawGOptional?(nativeGateRow?SwapHeadToken(rawGOptional,packed,ex):fp32(SwapHeadToken(rawGOptional,packed,ex))):gk);
     const aclTensor *log=aLogOptional,*bias=dtBiasOptional;
     if(!log){std::vector<float> z(H,0);log=ex->ConvertToTensor(z.data(),z.size(),DataType::DT_FLOAT);}
     if(!bias){std::vector<float> z(H*K,0);bias=ex->ConvertToTensor(z.data(),z.size(),DataType::DT_FLOAT);}
@@ -196,7 +203,7 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     const auto *dk=directKv256?dkOut:alloc(key,data);
     const auto *dv=directKv256?dvOut:alloc(val,data);
     const auto *db=alloc(scalar,DataType::DT_FLOAT);
-    const auto *dg=directKv256?dgOut:alloc(key,gateType);
+    const auto *dg=(directKv256 && nativeGateRow)?dgOut:alloc(directKv256?keyTM:key,kernelGateType);
     const auto *dA=alloc(MakeShape({H}),DataType::DT_FLOAT),*dbias=alloc(MakeShape({H,K}),DataType::DT_FLOAT);
     if(!dq || !dk || !dv || !db || !dg || !dA || !dbias)return ACLNN_ERR_INNER_NULLPTR;
     const auto result=l0op::ChunkKdaBwdFinalize(qh,kh,vh,G,raw,bh,aLogOptional,dtBiasOptional?bias:nullptr,akkF,vn,h,dh,dvscan,da,dqraw,qRstdOptional,kRstdOptional,
@@ -207,6 +214,7 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
        !CopyGradient(tm?SwapHeadToken(dk,packed,ex):dk,dkOut,ex) ||
        !CopyGradient(tm?SwapHeadToken(dv,packed,ex):dv,dvOut,ex) ||
        !CopyGradient(SwapHeadToken(dg,packed,ex),dgOut,ex)))return ACLNN_ERR_INNER_NULLPTR;
+    if(directKv256 && !nativeGateRow && !CopyGradient(dg,dgOut,ex))return ACLNN_ERR_INNER_NULLPTR;
     if(!CopyGradient(SwapHeadToken(db,packed,ex),dbOut,ex) ||
        (dAOutOptional && !CopyGradient(dA,dAOutOptional,ex)) || (dBiasOutOptional && !CopyGradient(dbias,dBiasOutOptional,ex)))return ACLNN_ERR_INNER_NULLPTR;
     *workspaceSize=uniqueExecutor->GetWorkspaceSize();uniqueExecutor.ReleaseTo(executor);return ACLNN_SUCCESS;
