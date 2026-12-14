@@ -1266,6 +1266,105 @@ public:
         }
     }
 
+    // 保留逐 head、先 V 后 K 的原算术。原 raw 输入16KiB划成两个8KiB bank，
+    // 两路raw Cast完成后一起提前装下一head，覆盖当前K的后续向量计算。
+    __aicore__ inline void RhsPrefetch32(const Chunk &c, uint64_t headBegin,
+                                         uint32_t count, uint32_t slot, bool useKCache)
+    {
+        static_assert(VectorSolve32 && BT == 32 && V == 128 && sizeof(InputT) == 2 && Half == 2,
+            "RHS raw prefetch requires the private FlashGDN BT32 path");
+        constexpr uint32_t Rows = 64;
+        constexpr uint32_t MatrixBytes = Rows * V * sizeof(InputT);
+        constexpr uint32_t BankElements = BT * V;
+        static_assert(2 * BankElements * sizeof(InputT) == MatrixBytes,
+            "RHS raw banks must stay inside the original input area");
+        if (count == 0 || c.valid == 0) return;
+        auto in = r_.template UB<InputT>(Local::kLeaf);
+        auto out = r_.template UB<InputT>(Local::kLeaf + MatrixBytes);
+        auto fp = r_.template UB<float>(Local::kLeaf + 2 * MatrixBytes);
+        auto factor = r_.template UB<float>(Factor);
+        auto broadcast = r_.template UB<float>(useKCache ? InputBth :
+            Local::kLeaf + 2 * MatrixBytes + Rows * V * 4);
+        auto cache = r_.template UB<float>(RhsKCache);
+        auto k = Gm<InputT>(a_.k, a_.batch * a_.hk * a_.tokens * 128);
+        auto v = Gm<InputT>(a_.v, a_.batch * a_.hv * a_.tokens * V);
+        const uint32_t rows = static_cast<uint32_t>(c.valid);
+        const uint64_t ratio = a_.hv / a_.hk;
+        const uint64_t first = headBegin + sub_ * Half;
+        const uint64_t firstKey = first / ratio;
+        const bool firstKHit = useKCache && rhsKReady_ && rhsKHk_ == firstKey;
+        const uint64_t vStride = QkvLayout == 1 ? a_.hv * V : V;
+        const uint64_t kStride = QkvLayout == 1 ? a_.hk * V : V;
+        DataCopyExtParams loadV{static_cast<uint16_t>(rows), V * sizeof(InputT),
+            static_cast<uint32_t>((vStride - V) * sizeof(InputT)), 0, 0};
+        DataCopyExtParams loadK{static_cast<uint16_t>(rows), V * sizeof(InputT),
+            static_cast<uint32_t>((kStride - V) * sizeof(InputT)), 0, 0};
+        DataCopyPadExtParams<InputT> pad{false, 0, 0, 0};
+        // Rhs入口已关闭旧MTE3；该V→MTE2关闭两bank可能保留的旧Vector读者。
+        r_.template Fence<HardEvent::V_MTE2>();
+        DataCopyPad(in, v[InputOffset<QkvLayout>(a_, c, first, a_.hv, V)], loadV, pad);
+        if (!firstKHit) {
+            DataCopyPad(in[BankElements], k[InputOffset<QkvLayout>(a_, c, firstKey, a_.hk, V)], loadK, pad);
+        }
+        for (uint32_t h = 0; h < count; ++h) {
+            const uint32_t local = sub_ * Half + h;
+            const uint64_t global = headBegin + local;
+            const bool hasNext = h + 1 < count;
+            auto beta = r_.template UB<float>(Local::kBeta + slot * ContextBytes)[h * BT];
+            auto g = r_.template UB<float>(Local::kG + slot * ContextBytes)[h * BT];
+            PrepareExp(a_, factor, g, rows);
+            PipeBarrier<PIPE_V>();
+            Mul(factor, beta, factor, rows);
+            PipeBarrier<PIPE_V>();
+            auto rhs = Gm<InputT>(Head(slot, local), p_.headBytes / sizeof(InputT));
+            for (uint32_t kind = 0; kind < 2; ++kind) {
+                const bool cachedK = useKCache && kind == 1;
+                const uint64_t sourceHead = kind == 0 ? global : global / ratio;
+                const bool kHit = cachedK && rhsKReady_ && rhsKHk_ == sourceHead;
+                // 两bank当前head的DMA均早于此等待；K不再重复发空的搬运屏障。
+                if (kind == 0) r_.template Fence<HardEvent::MTE2_V>();
+                if (cachedK) {
+                    if (!kHit) {
+                        Cast(cache, in[BankElements], RoundMode::CAST_NONE, rows * V);
+                    }
+                } else {
+                    Cast(fp, in[kind * BankElements], RoundMode::CAST_NONE, rows * V);
+                }
+                PipeBarrier<PIPE_V>();
+                if (cachedK && !kHit) {
+                    rhsKHk_ = sourceHead;
+                    rhsKReady_ = true;
+                }
+                if (hasNext && kind == 1) {
+                    const uint64_t nextKey = (global + 1) / ratio;
+                    const bool nextHit = useKCache && rhsKReady_ && rhsKHk_ == nextKey;
+                    // 同时关闭两个raw bank的Cast读者；fp/out/cache仍供当前K继续使用。
+                    // 每head只发布一次V→MTE2，下一head的MTE2→V后再复用该event。
+                    r_.template Fence<HardEvent::V_MTE2>();
+                    DataCopyPad(in, v[InputOffset<QkvLayout>(a_, c, global + 1, a_.hv, V)], loadV, pad);
+                    if (!nextHit) {
+                        DataCopyPad(in[BankElements],
+                            k[InputOffset<QkvLayout>(a_, c, nextKey, a_.hk, V)], loadK, pad);
+                    }
+                }
+                Brcb(broadcast, kind == 0 ? beta : factor, static_cast<uint8_t>((rows + 7) / 8), {1, 8});
+                PipeBarrier<PIPE_V>();
+                for (uint32_t col = 0; col < V; col += 64) {
+                    Mul(fp[col], cachedK ? cache[col] : fp[col], broadcast, 64, static_cast<uint8_t>(rows),
+                        {1, 1, 0, V / 8, V / 8, 1});
+                }
+                PipeBarrier<PIPE_V>();
+                r_.template Fence<HardEvent::MTE3_V>();
+                Cast(out, fp, RoundMode::CAST_RINT, rows * V);
+                PipeBarrier<PIPE_V>();
+                r_.template Fence<HardEvent::V_MTE3>();
+                DataCopyExtParams store{static_cast<uint16_t>(rows), V * sizeof(InputT), 0, 0, 0};
+                const uint64_t base = kind == 0 ? p_.vbOffset : p_.kbgOffset;
+                DataCopyPad(rhs[base / sizeof(InputT)], out, store);
+            }
+        }
+    }
+
     __aicore__ inline void Rhs(const Chunk &c, uint64_t headBegin, uint32_t activeHeads, uint32_t slot)
     {
         constexpr uint32_t Rows = 64;
@@ -1297,6 +1396,10 @@ public:
             }
         } else {
             rhsKReady_ = false; // 原fallback的尾部Brcb会覆盖cache首2KiB。
+        }
+        if constexpr (VectorSolve32) {
+            RhsPrefetch32(c, headBegin, count, slot, useKCache);
+            return;
         }
         // V/K两kind统一迁移；不能让V的Brcb污染跨head/slot保留的K。
         auto broadcast = r_.template UB<float>(useKCache ? InputBth :
