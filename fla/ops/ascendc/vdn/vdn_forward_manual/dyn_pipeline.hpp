@@ -1,53 +1,6 @@
 #pragma once
 #include "dyn_conv.hpp"
-struct DynamicGeometry {
-    int s,height,width,tile;
-    float twiceScale,negativeScaleSquared;
-};
-__aicore__ inline void DynamicFeatures(Addresses g, DynamicGeometry shape,int first,int count) {
-    const int s=shape.s,h=g.h;
-    const int64_t row=int64_t(first)*h*s;
-    auto beta=g.p[Beta]+row*2;
-#if defined(__DAV_VEC__)
-    const int workers=GetBlockNum()*GetSubBlockNum(),id=GetBlockIdx();
-    if(g.conv){
-        const int left=first>2?first-2:0;
-        const int right=first+count+2<g.f?first+count+2:g.f;
-        for(int v=0;v<2;++v){
-            DynConv::Prepare(g,v,s,shape.height,shape.width,left,right-left);
-            SyncAll<true>();
-            if(v) JyValue(0,nullptr,nullptr,g.p[Panel],g.p[VTime],g.p[Value],beta,h,s,first-left,right-left,count,workers,1,1,id);
-            else JyKey(0,nullptr,nullptr,g.p[Panel],g.p[KTime],g.p[Key],g.p[Key],h,s,first-left,right-left,count,workers,1,1,id);
-            SyncAll<true>();
-        }
-    }else{
-        JyKV(0,nullptr,nullptr,g.p[K]+row*256,g.p[V]+row*256,beta,g.p[Key],g.p[Value],count,h,s,workers,1,1,id);
-    }
-#endif
-    SyncAll<false>();
-#if defined(__DAV_VEC__)
-    Addresses local=g;local.f=count;local.p[Beta]=beta;
-    Front::CastKeys(local,s);
-#else
-    VdnDynamic::Gram<bfloat16_t>(g.p[Value],g.p[Key],g.p[B16],count*h,s);
-#endif
-    SyncAll<false>();
-#if defined(__DAV_CUBE__)
-    if (g.p[GramAT] && count == (g.f-1)%shape.tile+1) {
-        TextA::Run(g.p[WK32], g.p[K32], g.p[GramA], g.p[GramAT]);
-    } else
-    {
-        VdnDynamic::Gram<float>(g.p[WK32],g.p[K32],g.p[GramA],count*h,s);
-    }
-#else
-    Front::CastB(local);
-#endif
-    SyncAll<false>();
-#if defined(__DAV_VEC__)
-    JyInitDynamic(0,nullptr,nullptr,g.p[GramA],g.p[NegativeMatrix],g.p[First],count*h,workers,1,1,id,shape.twiceScale,shape.negativeScaleSquared);
-#endif
-    SyncAll<false>();
-}
+
 __aicore__ inline void DynamicPrelude(Addresses g) {
     Prelude::CastAlphaInputs(g);
 #if defined(__DAV_CUBE__)
@@ -62,55 +15,63 @@ __aicore__ inline void DynamicPrelude(Addresses g) {
     Prelude::Gate(g,g.p[Prefix]);
 #endif
     SyncAll<false>();
-    for(int head=0;g.length && head<g.h;++head){
-        Addresses t=g;t.h=1;t.f=1;
+    // Pack beta once for all heads. Unlike K and V, the scalar gate array
+    // fits in Packed even when a single text sequence exceeds a video panel.
+#if defined(__DAV_VEC__)
+    Addresses text=g;
+    text.p[Y]=g.p[Packed];
+    auto beta=g.length ? Prelude::PackBeta(text) : g.extra[7];
+    PipeBarrier<PIPE_ALL>();
+#endif
+    const int capacity=g.length?int(int64_t(g.span)*g.h*g.tokens/g.length):0;
+    const int heads=capacity>0?capacity:1;
+    for(int head=0;g.length && head<g.h;head+=heads){
+        Addresses t=g;t.h=g.h-head<heads?g.h-head:heads;t.f=1;
         t.extra[5]+=int64_t(head)*g.textStride[1]*2;
         t.extra[6]+=int64_t(head)*g.textStride[3]*2;
-        t.extra[7]+=int64_t(head)*g.textStride[4]*2;
-        t.p[Y]=g.p[Packed];
 #if defined(__DAV_VEC__)
         const auto k=Prelude::PackText(t,5,0,t.p[Query]);
         const auto v=Prelude::PackText(t,6,2,t.p[WK32]);
-        t.p[Beta]=Prelude::PackBeta(t);
+        t.p[Beta]=beta+int64_t(head)*g.length*2;
         SyncAll<true>();
-        JyKV(0,nullptr,nullptr,k,v,t.p[Beta],t.p[Key],t.p[Value],1,1,t.length,GetBlockNum()*GetSubBlockNum(),1,1,GetBlockIdx());
+        JyKV(0,nullptr,nullptr,k,v,t.p[Beta],t.p[Key],t.p[Value],1,t.h,t.length,GetBlockNum()*GetSubBlockNum(),1,1,GetBlockIdx());
 #endif
         SyncAll<false>();
 #if defined(__DAV_VEC__)
         Front::CastKeys(t,t.length);
 #else
-        VdnDynamic::Gram<bfloat16_t>(t.p[Value],t.p[Key],t.p[B16],1,t.length);
+        VdnDynamic::Gram<bfloat16_t>(t.p[Value],t.p[Key],t.p[B16],t.h,t.length);
 #endif
         SyncAll<false>();
 #if defined(__DAV_CUBE__)
-        VdnDynamic::Gram<float>(t.p[WK32],t.p[K32],t.p[GramA],1,t.length);
+        VdnDynamic::Gram<float>(t.p[WK32],t.p[K32],t.p[GramA],t.h,t.length);
 #else
         Front::CastB(t);t.seed=0;Front::SeedBanks(t);
 #endif
         SyncAll<false>();
 #if defined(__DAV_VEC__)
-        JyInit(0,nullptr,nullptr,t.p[GramA],t.p[NegativeMatrix],t.p[First],1,GetBlockNum()*GetSubBlockNum(),1,1,GetBlockIdx());
+        JyInit(0,nullptr,nullptr,t.p[GramA],t.p[NegativeMatrix],t.p[First],t.h,GetBlockNum()*GetSubBlockNum(),1,1,GetBlockIdx());
         PipeBarrier<PIPE_ALL>();
         SyncAll<true>();
-        if(GetBlockIdx()==0){
+        for(int i=GetBlockIdx();i<t.h;i+=GetBlockNum()*GetSubBlockNum()){
             GlobalTensor<float> eye,x;eye.SetGlobalBuffer((__gm__ float*)t.p[Eye]);x.SetGlobalBuffer((__gm__ float*)t.p[First]);
             LocalTensor<float> u(TPosition::VECCALC,0,16384);DataCopy(u,eye,16384);PipeBarrier<PIPE_ALL>();
-            Muls(u,u,t.textScale,16384);PipeBarrier<PIPE_ALL>();DataCopy(x,u,16384);PipeBarrier<PIPE_ALL>();
+            Muls(u,u,t.textScale,16384);PipeBarrier<PIPE_ALL>();DataCopy(x[i*16384],u,16384);PipeBarrier<PIPE_ALL>();
         }
 #endif
         SyncAll<false>();
-        JyShallowNewton::Params p{t.p[NegativeMatrix],t.p[First],t.p[TwoEye],t.p[Work],t.p[Inv],nullptr,nullptr,1,(uint32_t)t.textSteps,0.f};
+        JyShallowNewton::Params p{t.p[NegativeMatrix],t.p[First],t.p[TwoEye],t.p[Work],t.p[Inv],nullptr,nullptr,(uint32_t)t.h,(uint32_t)t.textSteps,0.f};
         JyShallowNewton::RunFour(p);SyncAll<false>();
-        if(t.length>4096) VdnDynamic::Refine(t.p[NegativeMatrix],t.p[Inv],t.p[Work],t.p[GramA],1);
+        if(t.length>4096) VdnDynamic::Refine(t.p[NegativeMatrix],t.p[Inv],t.p[Work],t.p[GramA],t.h);
 #if defined(__DAV_CUBE__)
-        VdnDynamic::Matrix<float,false,false>(t.p[B32],t.p[Inv],t.p[Trans],1,128,128,128);
-        if(t.length>4096) VdnDynamic::Matrix<float,false,false>(t.p[B32],t.p[GramA],t.p[First],1,128,128,128);
+        VdnDynamic::Matrix<float,false,false>(t.p[B32],t.p[Inv],t.p[Trans],t.h,128,128,128);
+        if(t.length>4096) VdnDynamic::Matrix<float,false,false>(t.p[B32],t.p[GramA],t.p[First],t.h,128,128,128);
 #endif
         SyncAll<false>();
 #if defined(__DAV_VEC__)
         GlobalTensor<float> hi,lo,dest;hi.SetGlobalBuffer((__gm__ float*)t.p[Trans]);lo.SetGlobalBuffer((__gm__ float*)t.p[First]);dest.SetGlobalBuffer((__gm__ float*)g.p[Seed]+head*16384);
         LocalTensor<float> u(TPosition::VECCALC,0,2048);
-        for(int off=GetBlockIdx()*1024;off<16384;off+=GetBlockNum()*GetSubBlockNum()*1024){
+        for(int off=GetBlockIdx()*1024;off<t.h*16384;off+=GetBlockNum()*GetSubBlockNum()*1024){
             DataCopy(u,hi[off],1024);PipeBarrier<PIPE_ALL>();
             if(t.length>4096){DataCopy(u[1024],lo[off],1024);PipeBarrier<PIPE_ALL>();Add(u,u,u[1024],1024);PipeBarrier<PIPE_V>();}
             Muls(u,u,0.5f,1024);PipeBarrier<PIPE_ALL>();DataCopy(dest[off],u,1024);PipeBarrier<PIPE_ALL>();
@@ -119,45 +80,121 @@ __aicore__ inline void DynamicPrelude(Addresses g) {
         SyncAll<false>();
     }
 }
-__global__ __aicore__ __mix__(1,2) void VdnDynamicForward(Addresses g,DynamicGeometry shape){
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    DynamicPrelude(g);
+
+__aicore__ inline void PanelFeatures(Addresses g,int height,int width,bool keepQuery) {
+    // L1 reserves two 16-channel input planes and two filter tiles.
+    const bool cube=g.conv && int64_t(g.tokens)*64+2*25*16*16*2<=512*1024;
+    if(cube) {
+        Front::ConvPipeline(g);
+#if defined(__DAV_CUBE__)
+        Front::GramBProduct(g);
+#else
+        if(keepQuery) Front::QueryFeatures(g,0,g.f/2);
+        Front::InitVideo(g);
+#endif
+        SyncAll<false>();
 #if defined(__DAV_VEC__)
-    Front::SeedBanks(g);
+        Front::CastB(g);
+#endif
+        SyncAll<false>();
+        return;
+    }
+#if defined(__DAV_VEC__)
+    const int workers=GetBlockNum()*GetSubBlockNum();
+    if(g.conv) {
+        for(int v=0;v<2;++v) {
+            DynConv::Prepare(g,v,g.tokens,height,width,0,g.span);
+            SyncAll<true>();
+            Front::Temporal(g,v,0,g.f);
+            SyncAll<true>();
+        }
+    } else JyKV(0,nullptr,nullptr,g.p[K],g.p[V],g.p[Beta],g.p[Key],g.p[Value],
+                g.f,g.h,g.tokens,workers,1,1,GetBlockIdx());
 #endif
     SyncAll<false>();
-    for(int start=0;start<g.f;start+=shape.tile){
-        const int count=shape.tile<g.f-start?shape.tile:g.f-start;
-        DynamicFeatures(g,shape,start,count);
-        const int64_t j=int64_t(start)*g.h;
-        Addresses t=g;t.f=count;t.p[Alpha]+=j*128*4;
-        t.p[Trans]+=j*16384*4;t.p[Prefix]+=j*16384*4;t.p[Suffix]+=j*16384*4;
-        FactorTile<true>(t,shape.s);
-    }
-    int frames=g.f,heads=g.h;
-    auto prefix=g.p[Prefix],suffix=g.p[Suffix],bounds=g.p[Bounds],logs=g.p[Logs];
-#if defined(__DAV_CUBE__)
-    VdnScanTilingData scan{frames,heads};
-    Vdn::Scan<128>((__gm__ float*)g.p[Trans],(__gm__ float*)prefix,(__gm__ float*)suffix,scan);
+#if defined(__DAV_VEC__)
+    Front::CastKeys(g,g.tokens);
 #else
+    Front::GramBProduct(g);
+#endif
+    SyncAll<false>();
+#if defined(__DAV_CUBE__)
+    Front::GramAProduct(g);
+#else
+    if(keepQuery) Front::QueryFeatures(g,0,g.f/2);
+    Front::CastB(g);
+#endif
+    SyncAll<false>();
+#if defined(__DAV_VEC__)
+    Front::InitVideo(g);
+#endif
+    SyncAll<false>();
+}
+
+__global__ __aicore__ __mix__(1,2) void VdnUnified(Addresses g,int height,int width,int tile) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    if(g.extra[8]) {
+        Prelude::CastAlphaInputs(g);
+        Prelude::Run(g);
+    } else DynamicPrelude(g);
+    if(!g.extra[8] || !g.length) {
+#if defined(__DAV_VEC__)
+        Front::SeedBanks(g);
+#endif
+        SyncAll<false>();
+    }
+    const bool keepQuery=tile==g.f;
+    for(int first=0;first<g.f;first+=tile) {
+        Addresses t=g;
+        t.f=g.f-first<tile?g.f-first:tile;
+        const int left=g.conv && first>0?(first>2?first-2:0):first;
+        const int last=first+t.f+(g.conv?2:0);
+        t.span=(last<g.f?last:g.f)-left;
+        t.left=first-left;
+        const int64_t input=int64_t(left)*g.h*g.tokens*256;
+        const int64_t job=int64_t(first)*g.h;
+        t.p[K]+=input;t.p[V]+=input;
+        t.p[Beta]+=job*g.tokens*2;t.p[Alpha]+=job*128*4;
+        t.p[Trans]+=job*16384*4;t.p[Prefix]+=job*16384*4;t.p[Suffix]+=job*16384*4;
+        if(t.f!=tile) {t.p[GramAT]+=256;t.p[GramBT]+=256;}
+        PanelFeatures(t,height,width,keepQuery);
+        FactorTile<true>(t,g.tokens);
+    }
+#if defined(__DAV_CUBE__)
+    VdnScanTilingData scan{g.f,g.h};
+    Vdn::Scan<128>((__gm__ float*)g.p[Trans],(__gm__ float*)g.p[Prefix],(__gm__ float*)g.p[Suffix],scan);
+#else
+    if(keepQuery) Front::QueryFeatures(g,g.f/2,g.f-g.f/2);
     LogPrefix(g);
 #endif
-
     SyncAll<false>();
-    for(int first=0;first<frames;first+=shape.tile){
-        const int count=shape.tile<frames-first?shape.tile:frames-first;
-        const int64_t bytes=int64_t(first)*heads*shape.s*256;
+    // Reuse dead Gram and feature buffers for the two readout banks.
+    const int panel=g.bridgePanel;
+    for(int i=0;i<=(g.f+panel-1)/panel;++i) {
 #if defined(__DAV_VEC__)
-        VdnBridgeKernel::VdnBridgeTilingData bt{frames,heads,first,count};
-        VdnBridgeKernel::Gather<bfloat16_t>(prefix,suffix,bounds,logs,g.p[State],bt);
-        PipeBarrier<PIPE_ALL>();
-        JyQuery(0,nullptr,nullptr,g.p[Q]+bytes,g.p[Query],count,heads,shape.s,GetBlockNum()*GetSubBlockNum(),1,1,GetBlockIdx());
+        const int first=i*panel;
+#else
+        const int first=(i-1)*panel;
 #endif
-        SyncAll<false>();
-#if defined(__DAV_CUBE__)
-        JyReadout::Project<bfloat16_t>(g.p[Query],g.p[State],g.p[Y]+bytes,count*heads,shape.s);
+        if(first>=0 && first<g.f) {
+            const int count=g.f-first<panel?g.f-first:panel;
+            const int64_t feature=int64_t(first)*g.h*g.tokens*256;
+            const bool bank=(first/panel)&1;
+            auto state=g.p[bank?B16:State];
+            auto query=keepQuery?g.p[Query]+feature:g.p[bank?Key:Value];
+#if defined(__DAV_VEC__)
+            VdnBridgeKernel::VdnBridgeTilingData bt{g.f,g.h,first,count};
+            VdnBridgeKernel::Gather<bfloat16_t>(g.p[Prefix],g.p[Suffix],g.p[Bounds],g.p[Logs],state,bt);
+            if(!keepQuery) {
+                PipeBarrier<PIPE_ALL>();
+                JyQuery(0,nullptr,nullptr,g.p[Q]+feature,query,count,g.h,g.tokens,
+                        GetBlockNum()*GetSubBlockNum(),1,1,GetBlockIdx());
+            }
+#else
+            JyReadout::Project<bfloat16_t>(query,state,g.p[Y]+feature,count*g.h,g.tokens);
 #endif
-        SyncAll<false>();
+        }
+        if(i*panel<g.f) SyncAll<false>();
     }
 }
 extern "C" void vdn_dynamic_forward(void** buf,void** ext,int f,int h,int tile,int steps,int conv,int seed,
@@ -166,9 +203,16 @@ extern "C" void vdn_dynamic_forward(void** buf,void** ext,int f,int h,int tile,i
     Addresses g{};
     for(int i=0;i<BufferCount;++i) g.p[i]=(GM_ADDR)buf[i];
     g.f=f;g.h=h;g.steps=steps;g.conv=conv;g.seed=seed;g.width=width;g.length=length;g.textSteps=textSteps;g.textScale=textScale;
-    DynamicGeometry shape{gh*gw,gh,gw,tile,twiceScale,negativeScaleSquared};
+
     for (int i = 0; i < 11; ++i) g.extra[i] = (GM_ADDR)ext[i];
     for (int i = 0; i < 6; ++i) g.textStride[i] = strides[i];
     g.alphaBf16 = alphaBf16;
-    VdnDynamicForward<<<cores,nullptr,stream>>>(g,shape);
+    g.tokens=gh*gw;g.span=tile;g.left=0;
+    g.twiceScale=twiceScale;g.negativeScaleSquared=negativeScaleSquared;
+    // Shorter panels let readout start sooner when there are fewer head
+    // jobs per frame. Larger head counts amortize the panel barriers.
+    const int panels=h<=8?4:2;
+    const int rows=4*((f+2*panels)/(4*panels));
+    g.bridgePanel=rows<1?1:(rows<tile?rows:tile);
+    VdnUnified<<<cores,nullptr,stream>>>(g,gh,gw,tile);
 }

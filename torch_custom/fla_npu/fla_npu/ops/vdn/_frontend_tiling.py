@@ -6,7 +6,7 @@ import struct
 import sys
 
 
-def build(frames, heads, width, length, soc, *, gram_only=False):
+def build(frames, heads, width, length, soc, tile, tokens):
     from tbe.common.platform import set_current_compile_soc_info
     from tbe.common.utils.op_tiling import do_op_tiling
 
@@ -36,31 +36,31 @@ def build(frames, heads, width, length, soc, *, gram_only=False):
         return raw.hex()
     mm = "mat_mul/MatMulV2_ND_ND_FP32_FP32_false_true_all.json"
     bmm = "batch_matmul_v2/BatchMatMulV2_ND_ND_FP16_FP16_true_false_all.json"
-    if gram_only:
-        def gram(batch):
-            return get("BatchMatMulV2", bmm.replace("FP16", "FP32"),
-                       [[batch, length, 128]]*2 + [[batch, 128, 128]],
-                       True, False, "float32", {65537, 65603, 65665, 65745, 66115, 66177, 66257})
-        actual = gram(heads)
-        if not actual or frames == heads:
-            return actual
-        # The eager frame plan can zero-pad its final batch. Use the real-size
-        # kernel only if padding changes solely how batches are distributed.
-        padded = gram(frames)
-        if not padded:
-            return None
-        def arithmetic(table):
-            words = list(struct.unpack("<64I", bytes.fromhex(table)))
-            for offset in (24, 40, 56, 72, 76, 88, 156, 160, 164):
-                words[offset // 4] = 0
-            return words
-        return actual if arithmetic(actual) == arithmetic(padded) else None
+    def gram(batch, k, fp):
+        path = bmm.replace("FP16", "FP32") if fp else bmm
+        keys = ({65537, 65603, 65665, 65745, 66115, 66177, 66257} if fp else
+                {98305, 98371, 98385, 98433, 98817, 98883, 98897, 98945})
+        return get("BatchMatMulV2", path, [[batch,k,128]]*2 + [[batch,128,128]],
+                   True, False, "float32" if fp else "bfloat16", keys)
+
+    empty = bytes(256).hex()
+    def video(fp):
+        full = gram(tile * heads, tokens, fp) or empty
+        tail = frames % tile
+        last = (gram(tail * heads, tokens, fp) or empty) if tail else full
+        return full + last
+
+    grams = [video(True), video(False)]
+    if length > min(4096, tile * tokens):
+        return ["", "", "", *grams]
     a = get("MatMulV2", mm, [[frames,width],[128,width],[frames,128]],False,True,"float32",{65665,65731,65745,66115,66177,66243,66257})
     b = get("MatMulV2", mm, [[frames,128],[heads*128,128],[frames,heads*128]],False,True,"float32",{65665,65731,65745,66115,66177,66243,66257})
-    ta = get("BatchMatMulV2", bmm.replace("FP16","FP32"), [[heads,length,128]]*2+[[heads,128,128]],True,False,"float32",{65537,65603,65665,65745,66115,66177,66257}) if length else ""
-    t = get("BatchMatMulV2",bmm,[[heads,length,128]]*2+[[heads,128,128]],True,False,"bfloat16",{98305,98385,98433,98817,98883,98897,98945}) if length else ""
-    return [a,b,ta+t] if None not in (a,b,ta,t) else None
+    ta = gram(heads, length, True) if length else ""
+    tb = gram(heads, length, False) if length else ""
+    if any(t is None for t in (a, b, ta, tb)):
+        return ["", "", "", *grams]
+    return [a, b, ta+tb, *grams]
 
 
 if __name__ == "__main__":
-    print(json.dumps(build(*map(int, sys.argv[1:5]), sys.argv[5], gram_only=sys.argv[6:] == ["gram"])))
+    print(json.dumps(build(*map(int, sys.argv[1:5]), sys.argv[5], *map(int, sys.argv[6:]))))

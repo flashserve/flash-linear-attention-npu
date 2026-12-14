@@ -31,7 +31,7 @@ class TestDynamicGeometry(unittest.TestCase):
         from fla_npu.ops.vdn import vdn_forward_from_features
         with patch.object(_stable, "_op", wraps=_stable._op) as lookup:
             out = vdn_forward_from_features(*args, **kwargs)
-        lookup.assert_any_call("npu_vdn_pipeline_from_features_dynamic")
+        lookup.assert_called_once_with("npu_vdn_pipeline_from_features_dynamic")
         return out
 
     @torch.inference_mode()
@@ -49,11 +49,24 @@ class TestDynamicGeometry(unittest.TestCase):
                 check(self.call_dynamic(*args, **kwargs), gold)
 
     @torch.inference_mode()
+    def test_grid_and_panel_tails(self):
+        for frames, heads, grid, tile in (
+                (13, 3, (27, 15), 8), (13, 3, (27, 30), 8), (13, 3, (54, 30), 8),
+                (11, 5, (27, 31), 4), (3, 1, (7681, 1), 2), (129, 1, (3, 1), 1)):
+            with self.subTest(frames=frames, heads=heads, grid=grid, tile=tile):
+                args, kwargs, gold = projected_case(frames, heads, grid, 1, self.device,
+                                                    convolution=True, frame_tile=tile)
+                check(self.call_dynamic(*args, **kwargs), gold)
+
+    @torch.inference_mode()
     def test_rejects_invalid_inputs(self):
         from fla_npu.ops.vdn import vdn_forward_from_features
         args, kwargs, _ = projected_case(3, 2, (3, 5), 0, self.device)
         with self.assertRaisesRegex(ValueError, "power of two"):
             vdn_forward_from_features(*args, **dict(kwargs, frame_tile=3))
+        with self.assertRaisesRegex(ValueError, "contiguous"):
+            bias = torch.empty((128, 2), device=self.device).transpose(0, 1)
+            vdn_forward_from_features(*args, **dict(kwargs, dt_bias=bias))
         bad_bounds = torch.tensor([[0, 0], [2, 2], [2, 2]])
         with self.assertRaisesRegex(ValueError, "bounds"):
             vdn_forward_from_features(*args[:4], bad_bounds, **kwargs)

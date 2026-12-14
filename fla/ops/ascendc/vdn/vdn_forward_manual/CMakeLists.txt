@@ -36,14 +36,6 @@ add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/features.bc"
   COMMAND "${LLVM_LINK}" "${CMAKE_CURRENT_BINARY_DIR}/entries.bc" --only-needed "${TRITON_METAOP_LIBRARY}" -o "${CMAKE_CURRENT_BINARY_DIR}/features.bc"
   DEPENDS ${feature_sources} "${TRITON_METAOP_LIBRARY}" VERBATIM)
 add_custom_target(vdn_features DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/features.bc")
-add_library(vdn_pipeline_device SHARED manual.asc)
-add_dependencies(vdn_pipeline_device vdn_features)
-target_compile_options(vdn_pipeline_device PRIVATE --npu-arch=dav-2201 -std=c++17 -O2 -cce-link-aicore-ll-module "${CMAKE_CURRENT_BINARY_DIR}/features.bc")
-target_compile_definitions(vdn_pipeline_device PRIVATE CATLASS_ARCH=2201)
-target_include_directories(vdn_pipeline_device PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../third_party/catlass/include")
-target_link_libraries(vdn_pipeline_device PRIVATE ascendcl)
-
-target_include_directories(vdn_pipeline_device PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../torch_custom/fla_npu/csrc/include")
 
 find_program(VDN_OPC opc REQUIRED)
 set(frontend_header "${CMAKE_CURRENT_BINARY_DIR}/prelude_native.hpp")
@@ -52,11 +44,7 @@ add_custom_command(OUTPUT "${frontend_header}"
           "${CMAKE_CURRENT_BINARY_DIR}/frontend_codegen" "${frontend_header}"
   DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/frontend_codegen.py" VERBATIM)
 add_custom_target(vdn_frontend DEPENDS "${frontend_header}")
-add_dependencies(vdn_pipeline_device vdn_frontend)
-target_include_directories(vdn_pipeline_device PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
-
-# Isolate runtime geometry so compiling it cannot change the established 405-token kernels.
 set(dynamic_ir "${CMAKE_CURRENT_BINARY_DIR}/JyInitDynamic.ll")
 set(dynamic_bc "${CMAKE_CURRENT_BINARY_DIR}/dynamic_features.bc")
 add_custom_command(OUTPUT "${dynamic_bc}"

@@ -106,10 +106,7 @@ class TestFrontend(unittest.TestCase):
     def compare_case(self, mod, stable, device, f, h, length):
         args, kwargs, gold = projected_case(f, h, (27, 15), length, device, width=5376)
         outputs = []
-        frontend = importlib.import_module("fla_npu.ops.vdn.frontend")
-        soc = frontend._device_soc(device)
-        native = soc and frontend._host_tables(f, h, 5376, length, soc)
-        name = "npu_vdn_pipeline_from_features" if native else "npu_vdn_pipeline_from_features_dynamic"
+        name = "npu_vdn_pipeline_from_features_dynamic"
         for deterministic in ((True, False) if (f, h, length) == (85, 7, 3797) else (True,)):
             torch.use_deterministic_algorithms(deterministic)
             with patch.object(stable, "_op", wraps=stable._op) as lookup:

@@ -2,7 +2,6 @@
 
 import math
 
-SPECTRAL_BOUND = 405.0
 TARGET_RESIDUAL = 1e-7
 
 
@@ -13,11 +12,5 @@ def schedule(bound):
 
 
 def video_schedule(tokens):
-    if tokens <= SPECTRAL_BOUND:
-        return _SCALE, ITERATIONS
-    # BF16 normalization rounds both the norm and the final key. The squared
-    # norm can exceed one; leave room for both roundings and Gram accumulation.
+    # Bound the norm changes from both BF16 roundings for every K.
     return schedule(tokens * (1.0 + 1.0 / 32))
-
-
-_SCALE, ITERATIONS = schedule(SPECTRAL_BOUND)

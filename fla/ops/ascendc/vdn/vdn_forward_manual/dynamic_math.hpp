@@ -57,13 +57,22 @@ __aicore__ inline void Gram(GM_ADDR left, GM_ADDR right, GM_ADDR result, int bat
 #endif
 
 #if defined(__DAV_VEC__)
-// Split M by row and X by column. A common power-of-two unit keeps each
-// high-high dot product exact in FP32 (128 * 256^2 < 2^24).
-__aicore__ inline float SplitUnit(float maximum) {
-    union { float value; uint32_t bits; } u;
-    u.value = maximum > 1.0e-30f ? maximum : 1.0e-30f;
-    u.bits = (u.bits & 0x7f800000U) - (7U << 23);
-    return u.value;
+// Each scale is a power of two. Keep the same exponent truncation as
+// the scalar split, then broadcast one unit per row or per column.
+template<bool rows>
+__aicore__ inline void Scale(AscendC::LocalTensor<float> dst,AscendC::LocalTensor<float> src,
+                             AscendC::LocalTensor<float> units,AscendC::LocalTensor<float> work) {
+    if constexpr(rows) {
+        Brcb(work,units,16,{1,8});
+        PipeBarrier<PIPE_V>();
+        BinaryRepeatParams p{1,1,0,16,16,1};
+        Mul(dst,src,work,64,128,p);
+        Mul(dst[64],src[64],work,64,128,p);
+    } else {
+        BinaryRepeatParams p{1,1,1,16,16,0};
+        Mul(dst,src,units,64,128,p);
+        Mul(dst[64],src[64],units[64],64,128,p);
+    }
 }
 
 template<bool byRow>
@@ -76,7 +85,7 @@ __aicore__ inline void SplitMatrix(GM_ADDR input, GM_ADDR high, GM_ADDR low, int
     dstLo.SetGlobalBuffer((__gm__ float*)low);
     LocalTensor<float> x(TPosition::VECCALC, 0, E);
     LocalTensor<float> hi(TPosition::VECCALC, E*sizeof(float), E);
-    LocalTensor<float> tmp(TPosition::VECCALC, 2*E*sizeof(float), 4*D);
+    LocalTensor<float> tmp(TPosition::VECCALC, 2*E*sizeof(float), 4*D+E/2);
     auto maxima = tmp;
     auto units = tmp[D];
     auto inverseUnits = tmp[2*D];
@@ -93,51 +102,40 @@ __aicore__ inline void SplitMatrix(GM_ADDR input, GM_ADDR high, GM_ADDR low, int
         Abs(hi, x, E);
         PipeBarrier<PIPE_V>();
         if constexpr (byRow) {
-            for (int r = 0; r < D; ++r) {
-                Max(work, hi[r*D], hi[r*D+64], 64);
-                PipeBarrier<PIPE_V>();
-                for (int half = 32; half >= 8; half /= 2) {
-                    Max(work, work, work[half], half);
-                    PipeBarrier<PIPE_V>();
-                }
-                PipeBarrier<PIPE_ALL>();
-                float peak = work.GetValue(0);
-                for (int i = 1; i < 8; ++i) {
-                    float value = work.GetValue(i);
-                    if (value > peak) peak = value;
-                }
-                float unit = SplitUnit(peak);
-                Muls(hi[r*D], x[r*D], 1.0f/unit, D);
-                PipeBarrier<PIPE_V>();
-                units.SetValue(r, unit);
-            }
-        } else {
-            Duplicate(maxima, 0.0f, D);
+            BinaryRepeatParams p{1,1,1,8,16,16};
+            Max(work,hi,hi[64],64,128,p);
             PipeBarrier<PIPE_V>();
-            for (int r = 0; r < D; ++r) {
-                Max(maxima, maxima, hi[r*D], D);
+            WholeReduceMax(maxima,work,64,128,1,1,8,ReduceOrder::ORDER_ONLY_VALUE);
+        } else {
+            for(int span=E/2;span>D;span/=2){
+                Max(hi,hi,hi[span],span);
                 PipeBarrier<PIPE_V>();
             }
-            PipeBarrier<PIPE_ALL>();
-            for (int c = 0; c < D; ++c) {
-                float unit = SplitUnit(maxima.GetValue(c));
-                units.SetValue(c, unit);
-                inverseUnits.SetValue(c, 1.0f/unit);
-            }
-            PipeBarrier<PIPE_ALL>();
-            for (int r = 0; r < D; ++r)
-                Mul(hi[r*D], x[r*D], inverseUnits, D);
+            Max(maxima,hi,hi[D],D);
         }
-        PipeBarrier<PIPE_ALL>();
+        PipeBarrier<PIPE_V>();
+        Maxs(maxima,maxima,1.e-30f,D);
+        PipeBarrier<PIPE_V>();
+        auto e=maxima.ReinterpretCast<uint32_t>();
+        auto a=units.ReinterpretCast<int32_t>(), b=inverseUnits.ReinterpretCast<int32_t>();
+        ShiftRight(e,e,uint32_t(23),D);
+        PipeBarrier<PIPE_V>();
+        Adds(a,maxima.ReinterpretCast<int32_t>(),int32_t(-7),D);
+        Duplicate(b,int32_t(254),D);
+        PipeBarrier<PIPE_V>();
+        Sub(b,b,a,D);
+        PipeBarrier<PIPE_V>();
+        ShiftLeft(units.ReinterpretCast<uint32_t>(),units.ReinterpretCast<uint32_t>(),uint32_t(23),D);
+        ShiftLeft(inverseUnits.ReinterpretCast<uint32_t>(),inverseUnits.ReinterpretCast<uint32_t>(),uint32_t(23),D);
+        PipeBarrier<PIPE_V>();
+        Scale<byRow>(hi,x,inverseUnits,work);
+        PipeBarrier<PIPE_V>();
         // Cast via signed int32 so the integer rounding is observable.
         Cast(hi.ReinterpretCast<int32_t>(), hi, RoundMode::CAST_RINT, E);
         PipeBarrier<PIPE_V>();
         Cast(hi, hi.ReinterpretCast<int32_t>(), RoundMode::CAST_NONE, E);
         PipeBarrier<PIPE_ALL>();
-        for (int r = 0; r < D; ++r) {
-            if constexpr (byRow) Muls(hi[r*D], hi[r*D], units.GetValue(r), D);
-            else Mul(hi[r*D], hi[r*D], units, D);
-        }
+        Scale<byRow>(hi,hi,units,work);
         PipeBarrier<PIPE_V>();
         Sub(x, x, hi, E);
         PipeBarrier<PIPE_ALL>();
@@ -173,6 +171,28 @@ __aicore__ inline void Accumulate(GM_ADDR accum, GM_ADDR term, int batch, bool a
 }
 #endif
 
+#if defined(__DAV_CUBE__)
+// The correction operates on at most one 128 x 128 matrix per AIC.
+__aicore__ inline void CorrectionProduct(GM_ADDR a,GM_ADDR b,GM_ADDR out,int count) {
+    using namespace JyShallowNewton;
+    const int job=GetBlockIdx();
+    if(job>=count) return;
+    Arch::Resource<Arch::AtlasA2> resource;
+    ActiveResidentGemm<32> mm(resource);
+    auto left=resource.l1Buf.template GetBufferByByte<float>(0);
+    auto right=resource.l1Buf.template GetBufferByByte<float>(MATRIX_BYTES);
+    GlobalTensor<float> ga,gb,gc;
+    ga.SetGlobalBuffer((__gm__ float*)a);
+    gb.SetGlobalBuffer((__gm__ float*)b);
+    gc.SetGlobalBuffer((__gm__ float*)out);
+    const int offset=job*ELEMENTS;
+    mm.PrefetchPair(left,right,ga[offset],gb[offset]);
+    mm.WaitPair();
+    mm.Multiply(left,right,gc[offset]);
+    PipeBarrier<PIPE_ALL>();
+}
+#endif
+
 // Use the same six scratch matrices per AIC as RunFour. The caller's Newton
 // solve has completed before entry. JyInit stores the positive system matrix.
 // For video add dX to the estimate. For long text preserve both components
@@ -199,11 +219,11 @@ __aicore__ inline void Refine(GM_ADDR system, GM_ADDR estimate, GM_ADDR workspac
 #endif
         SyncAll<false>();
 #if defined(__DAV_CUBE__)
-        Matrix<float,false,false>(mh, xh, residual, n, D, D, D);
+        CorrectionProduct(mh, xh, residual, n);
 #endif
         SyncAll<false>();
 #if defined(__DAV_CUBE__)
-        Matrix<float,false,false>(mh, xl, temp, n, D, D, D);
+        CorrectionProduct(mh, xl, temp, n);
 #else
         Accumulate(residual, residual, n, true);
 #endif
@@ -213,7 +233,7 @@ __aicore__ inline void Refine(GM_ADDR system, GM_ADDR estimate, GM_ADDR workspac
 #endif
         SyncAll<false>();
 #if defined(__DAV_CUBE__)
-        Matrix<float,false,false>(ml, x, temp, n, D, D, D);
+        CorrectionProduct(ml, x, temp, n);
 #endif
         SyncAll<false>();
 #if defined(__DAV_VEC__)
@@ -221,7 +241,7 @@ __aicore__ inline void Refine(GM_ADDR system, GM_ADDR estimate, GM_ADDR workspac
 #endif
         SyncAll<false>();
 #if defined(__DAV_CUBE__)
-        Matrix<float,false,false>(x, residual, deltaOut ? deltaOut+first*bytes : temp, n, D, D, D);
+        CorrectionProduct(x, residual, deltaOut ? deltaOut+first*bytes : temp, n);
 #endif
         SyncAll<false>();
 #if defined(__DAV_VEC__)

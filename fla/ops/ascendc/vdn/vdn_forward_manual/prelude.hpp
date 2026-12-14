@@ -145,11 +145,12 @@ __aicore__ inline void Down(Addresses g) {
     Projection::Run(g.extra[0],g.extra[1],g.p[Trans],g.extra[8]);
 }
 __aicore__ inline void Up(Addresses g) {
-    Projection::Run(g.p[Trans],g.extra[2],g.p[First],g.extra[9]);
+    Projection::Run(g.p[Trans],g.extra[2],g.p[Prefix],g.extra[9]);
 }
 #endif
 __aicore__ inline void Run(Addresses g) {
-    auto delta=g.p[First];
+    // Prefix is sized for all frames even when the video panel is small.
+    auto delta=g.p[Prefix];
 #if defined(__DAV_CUBE__)
     Down(g);
     PipeBarrier<PIPE_ALL>();
@@ -185,7 +186,7 @@ __aicore__ inline void Run(Addresses g) {
     TextA::Run(g.p[WK32],g.p[K32],g.p[GramA],g.extra[10]);
 #else
     Front::CastB(t);
-    t.seed=0; Front::SeedBanks(t);
+    Front::SeedBanks(t,true);
 #endif
     SyncAll<false>();
 #if defined(__DAV_VEC__)
@@ -209,10 +210,17 @@ __aicore__ inline void Run(Addresses g) {
 #endif
     SyncAll<false>();
 #if defined(__DAV_VEC__)
+    // Fan out the same FP32 state to both scan boundaries while it is in UB.
+    AscendC::GlobalTensor<float> prefix,suffix;
+    prefix.SetGlobalBuffer((__gm__ float*)g.p[Prefix]);
+    suffix.SetGlobalBuffer((__gm__ float*)g.p[Suffix]+int64_t(g.f)*g.h*16384);
     AscendC::GlobalTensor<float> inj,seed;inj.SetGlobalBuffer((__gm__ float*)g.p[Trans]);seed.SetGlobalBuffer((__gm__ float*)g.p[Seed]);
     for(int j=GetBlockIdx();j<g.h;j+=GetBlockNum()*GetSubBlockNum()){
         DataCopy(ub,inj[j*16384],16384);PipeBarrier<PIPE_ALL>();Muls(ub,ub,0.5f,16384);PipeBarrier<PIPE_ALL>();
-        DataCopy(seed[j*16384],ub,16384);PipeBarrier<PIPE_ALL>();
+        DataCopy(seed[j*16384],ub,16384);
+        DataCopy(prefix[j*16384],ub,16384);
+        DataCopy(suffix[j*16384],ub,16384);
+        PipeBarrier<PIPE_ALL>();
     }
 #endif
     SyncAll<false>();

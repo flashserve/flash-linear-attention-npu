@@ -336,50 +336,6 @@ struct Params {
     float coefficient;
 };
 
-template<uint32_t K_TILE>
-__global__ __aicore__ void GemmKernel(Params p)
-{
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
-#if defined(__DAV_CUBE__)
-    Arch::Resource<Arch::AtlasA2> resource;
-    ActiveResidentGemm<K_TILE> mm(resource);
-    auto a = resource.l1Buf.template GetBufferByByte<float>(0);
-    auto b = resource.l1Buf.template GetBufferByByte<float>(MATRIX_BYTES);
-    AscendC::GlobalTensor<float> gmA, gmB, gmY;
-    gmA.SetGlobalBuffer((__gm__ float*)p.m);
-    gmB.SetGlobalBuffer((__gm__ float*)p.x);
-    gmY.SetGlobalBuffer((__gm__ float*)p.output);
-    for (uint32_t q = AscendC::GetBlockIdx(); q < p.matrices; q += AscendC::GetBlockNum()) {
-        const int64_t off = static_cast<int64_t>(q) * ELEMENTS;
-        mm.Load(a, gmA[off]);
-        mm.Load(b, gmB[off]);
-        mm.Multiply(a, b, gmY[off]);
-        mm.DrainStore();
-    }
-    AscendC::PipeBarrier<PIPE_ALL>();
-#endif
-}
-
-__global__ __aicore__ void FirstKernel(Params p)
-{
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-#if defined(__DAV_VEC__)
-    Arch::Resource<Arch::AtlasA2> resource;
-    VectorPhases vec(resource);
-    AscendC::GlobalTensor<float> gmM, gmEye, gmY;
-    gmM.SetGlobalBuffer((__gm__ float*)p.m);
-    gmEye.SetGlobalBuffer((__gm__ float*)p.eye);
-    gmY.SetGlobalBuffer((__gm__ float*)p.output);
-    vec.LoadEye(gmEye);
-    for (uint32_t q = AscendC::GetBlockIdx(); q < p.matrices; q += AscendC::GetBlockNum()) {
-        const int64_t off = static_cast<int64_t>(q) * ELEMENTS;
-        vec.Run(gmM[off], gmEye, gmY[off], p.coefficient, true,
-            p.pDebug ? p.pDebug + off * sizeof(float) : nullptr,
-            p.rDebug ? p.rDebug + off * sizeof(float) : nullptr);
-    }
-#endif
-}
-
 // Two matrices are pipelined per AIC/AIV pair: P0 and P1 are both issued before
 // the first R wait, so the AIV's R0 computation overlaps P1 and R1 overlaps
 // Xnext0. The odd tail matrix keeps the original single-matrix schedule.

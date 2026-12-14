@@ -13,10 +13,10 @@ from ._newton import schedule
 
 
 @lru_cache(maxsize=128)
-def _host_tables(frames, heads, width, length, soc):
+def _host_tables(frames, heads, width, length, soc, tile, tokens):
     # OPP stores the active SoC in process-global state. Isolate it from model execution.
     worker = Path(__file__).with_name("_frontend_tiling.py")
-    result = subprocess.run([sys.executable,str(worker),*map(str,(frames,heads,width,length,soc))],
+    result = subprocess.run([sys.executable,str(worker),*map(str,(frames,heads,width,length,soc,tile,tokens))],
                             capture_output=True,text=True)
     if result.returncode:
         return None
@@ -24,8 +24,8 @@ def _host_tables(frames, heads, width, length, soc):
 
 
 @lru_cache(maxsize=16)
-def _device_tables(device, stream, frames, heads, width, length, soc):
-    tables = _host_tables(frames,heads,width,length,soc)
+def _device_tables(device, stream, frames, heads, width, length, soc, tile, tokens):
+    tables = _host_tables(frames,heads,width,length,soc,tile,tokens)
     if tables is None:
         return None
     return tuple(torch.frombuffer(bytearray.fromhex(t),dtype=torch.uint8).to(device)
@@ -65,8 +65,8 @@ def vdn_forward_from_features(q, k, v, beta, bounds, *, frame_mean, down_weight,
     """Run the 910B VDN frontend and video recurrence as one kernel.
 
     Q/K/V are BF16 views of packed [F,S,H,128] video data. Text K/V are
-    [L,H,128] and post-sigmoid text beta is [L,H] or [L,H,1]. Both templates
-    use a fixed device schedule; value_first is retained for API compatibility.
+    [L,H,128] and post-sigmoid text beta is [L,H] or [L,H,1]. The kernel uses
+    deterministic reductions; value_first is retained for API compatibility.
     """
     if torch.is_grad_enabled():
         raise ValueError("vdn_forward_from_features requires an inference or no_grad context")
@@ -83,9 +83,7 @@ def vdn_forward_from_features(q, k, v, beta, bounds, *, frame_mean, down_weight,
     inputs = (frame_mean, down_weight, up_weight, dt_bias, a_log)
     if any(t.device != q.device or t.dtype not in (torch.float32, torch.bfloat16) for t in inputs):
         raise ValueError("alpha inputs must be FP32 or BF16 on the video device")
-    if frame_tile is None:
-        frame_tile = _manual._default_frame_tile(q)
-    elif type(frame_tile) is not int or frame_tile < 1 or frame_tile & (frame_tile - 1):
+    if frame_tile is not None and (type(frame_tile) is not int or frame_tile < 1 or frame_tile & (frame_tile - 1)):
         raise ValueError("frame_tile must be a positive power of two")
 
     text = (text_k, text_v, text_beta)
@@ -123,22 +121,22 @@ def vdn_forward_from_features(q, k, v, beta, bounds, *, frame_mean, down_weight,
         operands = (*inputs, tk, tv, tb) if length else inputs
         if any(torch_npu.get_npu_format(t) not in (0, 2) or t.is_neg() or t.is_conj() for t in operands):
             raise ValueError("VDN frontend inputs require base NPU format without lazy negative or conjugate views")
-        bias = dt_bias.reshape(-1)
-        if (not all(t.is_contiguous() for t in (frame_mean, down_weight, up_weight, bias, a_log))
-                or any(t.data_ptr() % 32 for t in (frame_mean, down_weight, up_weight, bias))):
+        if (not all(t.is_contiguous() for t in inputs)
+                or any(t.data_ptr() % 32 for t in (frame_mean, down_weight, up_weight, dt_bias))):
             raise ValueError("alpha operands must be contiguous, with 32-byte aligned mean, weights and bias")
 
+        bias = dt_bias.view(-1)
+        tile = _manual._panel_size(q, frame_tile, bool(short_conv))
         tables = None
-        if 64 <= f <= 96 and 4 <= h <= 16 and s == 405 and length <= min(4096, f*s):
-            soc = _device_soc(q.device)
-            if soc is not None:
-                stream = torch.npu.current_stream(q.device).stream_id
-                tables = _device_tables(q.device, stream, f, h, frame_mean.shape[1], length, soc)
+        soc = _device_soc(q.device)
+        if soc is not None:
+            stream = torch.npu.current_stream(q.device).stream_id
+            tables = _device_tables(q.device, stream, f, h, frame_mean.shape[1], length, soc, tile, s)
         if tables is None:
-            tables = (torch.empty(0, device=q.device, dtype=torch.uint8),) * 3
+            tables = (torch.empty(0, device=q.device, dtype=torch.uint8),) * 5
         alpha = torch.empty((f, h, d), dtype=torch.float32, device=q.device)
         state = alpha.new_empty((h, d, d)) if length else None
-        frontend = (frame_mean, down_weight, up_weight, bias, a_log, tk, tv, tb, *tables,
+        frontend = (frame_mean, down_weight, up_weight, bias, a_log, tk, tv, tb, *tables[:3],
                     frame_mean.shape[1], length, steps)
         return _manual.forward(q, k, v, beta, alpha, bounds, state, short_conv=short_conv,
-                               frame_size=frame_size, frame_tile=frame_tile, frontend=frontend)
+                               frame_size=frame_size, frame_tile=tile, frontend=frontend, grams=tables[3:])

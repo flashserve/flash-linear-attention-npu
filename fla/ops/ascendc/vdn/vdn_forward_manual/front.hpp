@@ -2,8 +2,12 @@
 #include "params.hpp"
 #include "conv_body.hpp"
 #include "triton.hpp"
-#include "gram_body.hpp"
-struct Addresses {GM_ADDR p[BufferCount];int f,h,bridgePanel,steps,conv,seed; GM_ADDR clocks; int debug; GM_ADDR extra[11]; int alphaBf16; int textStride[6]; int width,length,textSteps; float textScale;};
+#include <prelude_native.hpp>
+#include "dynamic_math.hpp"
+struct Addresses {GM_ADDR p[BufferCount];int f,h,bridgePanel,steps,conv,seed; GM_ADDR clocks; int debug; GM_ADDR extra[11]; int alphaBf16; int textStride[6]; int width,length,textSteps; float textScale;
+    int tokens, span, left;
+    float twiceScale, negativeScaleSquared;
+};
 namespace Prelude {
 #if defined(__DAV_CUBE__)
 __aicore__ inline void Down(Addresses g);
@@ -14,9 +18,12 @@ __aicore__ inline void Gate(Addresses g,GM_ADDR delta);
 }
 namespace Front {
 using namespace AscendC;
-constexpr int S=405,D=128;
+constexpr int D=128;
+__aicore__ inline int Tokens(const Addresses& g) {
+    return g.tokens;
+}
 #if defined(__DAV_VEC__)
-__aicore__ inline void Pack(GM_ADDR src,GM_ADDR packed,GM_ADDR tables,int frames,int heads) {
+__aicore__ inline void Pack(GM_ADDR src,GM_ADDR packed,GM_ADDR tables,int frames,int heads,int S) {
     constexpr int tokens=32,groups=16,lanes=16,elems=tokens*groups*lanes;
     AscendC::GlobalTensor<uint16_t> input,output;AscendC::GlobalTensor<uint32_t> offsets;
     input.SetGlobalBuffer((__gm__ uint16_t*)src);output.SetGlobalBuffer((__gm__ uint16_t*)packed);
@@ -31,17 +38,27 @@ __aicore__ inline void Pack(GM_ADDR src,GM_ADDR packed,GM_ADDR tables,int frames
         DataCopy(u,input[((int64_t(f)*S+t)*c1+c)*lanes],{nr,nc,uint16_t(c1-nc),uint16_t(groups-nc)});
         PipeBarrier<PIPE_ALL>();
         Gather(u[elems],u,index,0,nc*tokens*lanes);PipeBarrier<PIPE_ALL>();
-        for(int z=0;z<nc;++z)
-            DataCopy(output[((int64_t(f)*c1+c+z)*S+t)*lanes],u[elems+z*tokens*lanes],nr*lanes);
+        // One strided store for all channel groups. The 5HD path bounds
+        // the pitch by the two L1 input planes.
+        DataCopy(output[((int64_t(f)*c1+c)*S+t)*lanes],u[elems],
+                 {nc,nr,uint16_t(tokens-nr),uint16_t(S-nr)});
         PipeBarrier<PIPE_ALL>();
     }
 }
-__aicore__ inline void Unpack(GM_ADDR src,GM_ADDR dst,int f,int h) {
+__aicore__ inline void Unpack(GM_ADDR src,GM_ADDR dst,int f,int h,int S) {
     AscendC::GlobalTensor<bfloat16_t> a,b;a.SetGlobalBuffer((__gm__ bfloat16_t*)src);b.SetGlobalBuffer((__gm__ bfloat16_t*)dst);
-    AscendC::LocalTensor<bfloat16_t> ub(AscendC::TPosition::VECCALC,0,S*D);
+    // 512 tokens x 128 BF16 fit in 128 KiB, independent of the grid.
+    constexpr int chunk=512;
+    AscendC::LocalTensor<bfloat16_t> ub(AscendC::TPosition::VECCALC,0,chunk*D);
     for(int j=GetBlockIdx();j<f*h;j+=GetBlockNum()*GetSubBlockNum()){
-        for(int z=0;z<8;++z) DataCopy(ub[z*16],a[(int64_t(j)*8+z)*S*16],{S,1,0,7});
-        PipeBarrier<PIPE_ALL>();DataCopy(b[int64_t(j)*S*D],ub,S*D);PipeBarrier<PIPE_ALL>();
+        for(int t=0;t<S;t+=chunk){
+            const int n=S-t<chunk?S-t:chunk;
+            for(int z=0;z<8;++z)
+                DataCopy(ub[z*16],a[((int64_t(j)*8+z)*S+t)*16],{uint16_t(n),1,0,7});
+            PipeBarrier<PIPE_ALL>();
+            DataCopy(b[(int64_t(j)*S+t)*D],ub,n*D);
+            PipeBarrier<PIPE_ALL>();
+        }
     }
 }
 __aicore__ inline void PackWeights(GM_ADDR sp,GM_ADDR tm,GM_ADDR filter,GM_ADDR weights,GM_ADDR lut,int h){
@@ -61,7 +78,7 @@ __aicore__ inline void PackWeights(GM_ADDR sp,GM_ADDR tm,GM_ADDR filter,GM_ADDR 
         PipeBarrier<PIPE_ALL>();
     }
 }
-__aicore__ inline void SeedBanks(Addresses g) {
+__aicore__ inline void SeedBanks(Addresses g,bool eyesOnly=false) {
     AscendC::LocalTensor<float> ub(AscendC::TPosition::VECCALC,0,16384);
     AscendC::GlobalTensor<float> eye,p,s,init;
     eye.SetGlobalBuffer((__gm__ float*)g.p[Eye]);p.SetGlobalBuffer((__gm__ float*)g.p[Prefix]);s.SetGlobalBuffer((__gm__ float*)g.p[Suffix]);
@@ -75,24 +92,32 @@ __aicore__ inline void SeedBanks(Addresses g) {
         Muls(ub,ub,2.0f,16384);PipeBarrier<PIPE_ALL>();
         DataCopy(twoEye,ub,16384);PipeBarrier<PIPE_ALL>();
     }
+    if(eyesOnly) return;
     for(int j=GetBlockIdx();j<g.h;j+=GetBlockNum()*GetSubBlockNum()){
         if(g.seed) DataCopy(ub,init[j*16384],16384);else Duplicate(ub,0.f,16384);
         PipeBarrier<PIPE_ALL>();DataCopy(p[j*16384],ub,16384);DataCopy(s[(int64_t(g.f)*g.h+j)*16384],ub,16384);PipeBarrier<PIPE_ALL>();
     }
 }
-__aicore__ inline void CastKeys(Addresses g,int tokens=S) {
+__aicore__ inline void CastKeys(Addresses g,int tokens) {
     AscendC::LocalTensor<float> vals(AscendC::TPosition::VECCALC,0,4096);auto factors=vals[4096],scales=vals[8192];
     auto bf=vals[8256].ReinterpretCast<bfloat16_t>();auto bt=bf[4096];
     AscendC::GlobalTensor<bfloat16_t> k,b;k.SetGlobalBuffer((__gm__ bfloat16_t*)g.p[Key]);b.SetGlobalBuffer((__gm__ bfloat16_t*)g.p[Beta]);
     AscendC::GlobalTensor<float> x,w;x.SetGlobalBuffer((__gm__ float*)g.p[K32]);w.SetGlobalBuffer((__gm__ float*)g.p[WK32]);
+    auto repeated=vals[11008];
     int rows=g.f*g.h*tokens;
     for(int j=GetBlockIdx();j<(rows+31)/32;j+=GetBlockNum()*GetSubBlockNum()){
         int r=32*j;int n=rows-r<32?rows-r:32;
         DataCopy(bf,k[int64_t(r)*128],n*128);
         DataCopyPad(bt,b[r],{1,uint32_t(2*n),0,0,0},{true,0,0,0});PipeBarrier<PIPE_ALL>();
         Cast(vals,bf,AscendC::RoundMode::CAST_NONE,n*128);Cast(scales,bt,AscendC::RoundMode::CAST_NONE,n);PipeBarrier<PIPE_V>();
-        for(int c=0;c<16;++c) Brcb(factors[c*8],scales,(n+7)/8,{16,128});
-        PipeBarrier<PIPE_ALL>();DataCopy(x[int64_t(r)*128],vals,n*128);Mul(factors,factors,vals,n*128);PipeBarrier<PIPE_ALL>();
+        // Expand each scalar to one 32-byte block. Each Mul reuses that
+        // block eight times and advances one block per token.
+        Brcb(repeated,scales,(n+7)/8,{1,8});
+        PipeBarrier<PIPE_ALL>();
+        DataCopy(x[int64_t(r)*128],vals,n*128);
+        Mul(factors,vals,repeated,64,n,{1,1,0,16,16,1});
+        Mul(factors[64],vals[64],repeated,64,n,{1,1,0,16,16,1});
+        PipeBarrier<PIPE_ALL>();
         DataCopy(w[int64_t(r)*128],factors,n*128);PipeBarrier<PIPE_ALL>();
     }
 }
@@ -117,22 +142,30 @@ __aicore__ inline void Mark(Addresses g,int task,int end) {
     }
 }
 #if defined(__DAV_VEC__)
+__aicore__ inline void InitVideo(Addresses g) {
+    JyInitDynamic(0,nullptr,nullptr,g.p[GramA],g.p[NegativeMatrix],g.p[First],g.f*g.h,
+                  GetBlockNum()*GetSubBlockNum(),1,1,GetBlockIdx(),g.twiceScale,g.negativeScaleSquared);
+
+}
 __aicore__ inline void PackProjection(Addresses g,bool value,GM_ADDR packed,GM_ADDR filter) {
     PackWeights(g.p[value?Vsp:Ksp],g.p[value?Vtm:Ktm],filter,g.p[value?VTime:KTime],g.p[ConvT],g.h);
-    Pack(g.p[value?V:K],packed,g.p[ConvT],g.f,g.h);
+    Pack(g.p[value?V:K],packed,g.p[ConvT],g.span,g.h,Tokens(g));
 }
 __aicore__ inline void Temporal(Addresses g,bool value,int first,int count) {
     const int workers=GetBlockNum()*GetSubBlockNum();
+    const int S=Tokens(g);
     const int64_t row=int64_t(first)*g.h*S;
     const int64_t bytes=row*D*sizeof(bfloat16_t);
     if(value)
-        JyValue(0,nullptr,nullptr,g.p[Panel],g.p[VTime],g.p[Value]+bytes,g.p[Beta]+row*sizeof(bfloat16_t),g.h,S,first,g.f,count,workers,1,1,GetBlockIdx());
+        JyValue(0,nullptr,nullptr,g.p[Panel],g.p[VTime],g.p[Value]+bytes,g.p[Beta]+row*sizeof(bfloat16_t),g.h,S,first+g.left,g.span,count,workers,1,1,GetBlockIdx());
     else
-        JyKey(0,nullptr,nullptr,g.p[Panel],g.p[KTime],g.p[Key]+bytes,g.p[Key]+bytes,g.h,S,first,g.f,count,workers,1,1,GetBlockIdx());
+        JyKey(0,nullptr,nullptr,g.p[Panel],g.p[KTime],g.p[Key]+bytes,g.p[Key]+bytes,g.h,S,first+g.left,g.span,count,workers,1,1,GetBlockIdx());
 }
 __aicore__ inline void QueryFeatures(Addresses g,int first,int count){
+    if(count==0) return;
     Mark(g,4,0);
     const int workers=GetBlockNum()*GetSubBlockNum();
+    const int S=Tokens(g);
     const int64_t bytes=int64_t(first)*g.h*S*D*sizeof(bfloat16_t);
     JyQuery(0,nullptr,nullptr,g.p[Q]+bytes,g.p[Query]+bytes,count,g.h,S,workers,1,1,GetBlockIdx());
     Mark(g,4,1);
@@ -140,108 +173,64 @@ __aicore__ inline void QueryFeatures(Addresses g,int first,int count){
 #endif
 #if defined(__DAV_CUBE__)
 __aicore__ inline void Spatial(Addresses g,GM_ADDR packed,GM_ADDR filter,int first,int count) {
+    const int S=Tokens(g);
     const int64_t bytes=int64_t(first)*g.h*S*D*sizeof(bfloat16_t);
     OriginalConv::Spatial2097177((__gm__ bfloat16_t*)(packed+bytes),(__gm__ bfloat16_t*)filter,
         (__gm__ bfloat16_t*)(g.p[ConvOut]+bytes),g.p[ConvT],count);
 }
 #endif
-// Cube produces the next raw spatial panel while vector consumes the previous one.
-// Each projection keeps its two-frame halo across the panel boundary.
-template<int Version> __aicore__ inline void ConvPipeline(Addresses g) {
-    const int frameGroups=GetBlockNum()/4;
-    const int split=((g.f/2+frameGroups/2)/frameGroups)*frameGroups;
-    // The V pack stays live through its second spatial panel. Reuse Query and B32
-    // so K32 can be filled concurrently, before the last V temporal pass.
-    GM_ADDR packedV=g.p[Query];
-    GM_ADDR filterV=g.p[B32];
-    // Keep a small temporal panel alongside the V spatial tail. The remainder
-    // overlaps Gram A once CastKeys has published its two FP32 operands.
-    const int firstValues=(g.f+7)/8;
+#if defined(__DAV_CUBE__)
+__aicore__ inline void GramAProduct(Addresses g) {
+    auto table=g.p[GramAT];
+    if(*((__gm__ int32_t*)(table+252)))
+        TextA::Run(g.p[WK32],g.p[K32],g.p[GramA],table);
+    else
+        VdnDynamic::Gram<float>(g.p[WK32],g.p[K32],g.p[GramA],g.f*g.h,g.tokens);
+}
+__aicore__ inline void GramBProduct(Addresses g) {
+    auto table=g.p[GramBT];
+    if(*((__gm__ int32_t*)(table+252)))
+        TextB::Run(g.p[Value],g.p[Key],g.p[B16],table);
+    else
+        VdnDynamic::Gram<bfloat16_t>(g.p[Value],g.p[Key],g.p[B16],g.f*g.h,g.tokens);
+}
+#endif
+// Split space-time work at a whole AIC frame group. A complete window
+// becomes consumable as soon as its final right neighbour is published.
+__aicore__ inline void ConvPipeline(Addresses g) {
+    const int groups=GetBlockNum()/4;
+    const int half=((g.span/2+groups/2)/groups)*groups;
+    const int split=half>0 && half<g.span?half:g.span;
+    const int ready=split==g.span?g.f:split-g.left-2;
+    const int keys=ready<0?0:(ready<g.f?ready:g.f);
+    const int values=keys<(g.f+7)/8?keys:(g.f+7)/8;
+    auto packedV=g.p[Query],filterV=g.p[B32];
 #if defined(__DAV_VEC__)
     PackProjection(g,false,g.p[Packed],g.p[Filter]);
-#else
-    if constexpr(Version==11) Prelude::Up(g);
 #endif
     SyncAll<false>();
-    // Spatial order is K front, K back, V front, V back. The last wave drains V.
     for(int wave=0;wave<5;++wave) {
 #if defined(__DAV_CUBE__)
-        if(wave<4){
-            const bool value=wave>=2, back=wave%2;
-            Spatial(g,value?packedV:g.p[Packed],value?filterV:g.p[Filter],
-                    back?split:0,back?g.f-split:split);
-        }else{
-            OriginalGramA::Run(g.p[WK32],g.p[K32],g.p[GramA],g.p[GramAT]);
-        }
+        if(wave<4) {
+            const bool value=wave>=2,back=wave%2;
+            const int count=back?g.span-split:split;
+            if(count) Spatial(g,value?packedV:g.p[Packed],value?filterV:g.p[Filter],back?split:0,count);
+        } else GramAProduct(g);
 #else
-        if(wave==0){
-            if constexpr(Version==11) Prelude::Gate(g,g.p[First]);
-            PackProjection(g,true,packedV,filterV);
-        }else{
-            const int ready=wave-1;
-            const bool back=ready%2;
-            const int first=back?split:0, count=back?g.f-split:split;
-            const int64_t bytes=int64_t(first)*g.h*S*D*sizeof(bfloat16_t);
-            Unpack(g.p[ConvOut]+bytes,g.p[Panel]+bytes,count,g.h);
+        if(wave==0) PackProjection(g,true,packedV,filterV);
+        else {
+            const bool back=(wave-1)%2, value=wave>2;
+            const int first=back?split:0,count=back?g.span-split:split;
+            const int64_t bytes=int64_t(first)*g.h*g.tokens*D*2;
+            if(count) Unpack(g.p[ConvOut]+bytes,g.p[Panel]+bytes,count,g.h,g.tokens);
             SyncAll<true>();
-            const int start=back?split-2:0, end=back?g.f:split-2;
-            if(ready<2) Temporal(g,false,start,end-start);
-            else if(ready==2){
-                Temporal(g,true,0,firstValues);
-                CastKeys(g);
-            }else Temporal(g,true,firstValues,g.f-firstValues);
+            const int early=value?values:keys;
+            const int start=back?early:0,n=back?g.f-early:early;
+            if(n) Temporal(g,value,start,n);
+            if(wave==3) CastKeys(g,g.tokens);
         }
 #endif
         SyncAll<false>();
     }
-}
-template<int Version> __aicore__ inline void Prepare(Addresses g){
-#if defined(__DAV_VEC__)
-    SeedBanks(g);
-#else
-    // Down and up share the two existing barriers preceding the first spatial tile.
-    if constexpr(Version==11) Prelude::Down(g);
-#endif
-    SyncAll<false>();
-    if(g.conv) {
-        ConvPipeline<Version>(g);
-#if defined(__DAV_CUBE__)
-        OriginalGramB::Run(g.p[Value],g.p[Key],g.p[B16],g.p[GramBT]);
-#else
-        QueryFeatures(g,0,g.f/2);
-        JyInit(0,nullptr,nullptr,g.p[GramA],g.p[NegativeMatrix],g.p[First],g.f*g.h,
-               GetBlockNum()*GetSubBlockNum(),1,1,GetBlockIdx());
-#endif
-        SyncAll<false>();
-#if defined(__DAV_VEC__)
-        CastB(g);
-#endif
-        SyncAll<false>();
-        return;
-    }else{
-#if defined(__DAV_VEC__)
-        const int workers=GetBlockNum()*GetSubBlockNum();
-        const int id=GetBlockIdx();
-        JyKV(0,nullptr,nullptr,g.p[K],g.p[V],g.p[Beta],g.p[Key],g.p[Value],g.f,g.h,S,workers,1,1,id);
-#endif
-        SyncAll<false>();
-    }
-#if defined(__DAV_VEC__)
-    Mark(g,2,0);CastKeys(g);Mark(g,2,1);
-#elif defined(__DAV_CUBE__)
-    Mark(g,3,0);OriginalGramB::Run(g.p[Value],g.p[Key],g.p[B16],g.p[GramBT]);Mark(g,3,1);
-#endif
-    SyncAll<false>();
-#if defined(__DAV_CUBE__)
-    Mark(g,5,0);OriginalGramA::Run(g.p[WK32],g.p[K32],g.p[GramA],g.p[GramAT]);Mark(g,5,1);
-#elif defined(__DAV_VEC__)
-    QueryFeatures(g,0,g.f);Mark(g,6,0);CastB(g);Mark(g,6,1);
-#endif
-    SyncAll<false>();
-#if defined(__DAV_VEC__)
-    JyInit(0,nullptr,nullptr,g.p[GramA],g.p[NegativeMatrix],g.p[First],g.f*g.h,
-           GetBlockNum()*GetSubBlockNum(),1,1,GetBlockIdx());
-#endif
-    SyncAll<false>();
 }
 }

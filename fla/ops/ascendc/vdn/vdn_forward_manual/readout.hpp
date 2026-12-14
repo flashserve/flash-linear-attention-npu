@@ -45,11 +45,7 @@ CATLASS_DEVICE void Project(GM_ADDR q,GM_ADDR state,GM_ADDR out,int matrices,int
             inA(a,Q[offset],la,layout::RowMajor{m,D}); AscendC::PipeBarrier<PIPE_ALL>();
             loadA(left,a,Al::template MakeLayout<T>(m,D),la); AscendC::PipeBarrier<PIPE_ALL>();
             // A2 selects GEMV for m=1; the L0A input has normal fractal layout.
-#ifdef VDN_DYNAMIC_GEOMETRY
             mm(acc,left,right,m==1?16:m,D,D,true,0);
-#else
-            mm(acc,left,right,m,D,D,true,0);
-#endif
              AscendC::PipeBarrier<PIPE_ALL>();
             save(Y[offset],acc,layout::RowMajor{m,D},lc); AscendC::PipeBarrier<PIPE_ALL>();
         }

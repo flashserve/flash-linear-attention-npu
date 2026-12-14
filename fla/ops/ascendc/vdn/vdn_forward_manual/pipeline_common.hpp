@@ -16,8 +16,10 @@ __aicore__ inline void FactorTile(Addresses g,int tokens) {
         JyShallowNewton::RunFour(np);
     }
     if constexpr(dynamic) {
-        SyncAll<false>();
-        if (tokens > 1024) VdnDynamic::Refine(neg,inv,workspace,nullptr,frames*heads);
+        if (tokens > 1024) {
+            SyncAll<false>();
+            VdnDynamic::Refine(neg,inv,workspace,nullptr,frames*heads);
+        }
     }
 #if defined(__DAV_CUBE__)
     {
