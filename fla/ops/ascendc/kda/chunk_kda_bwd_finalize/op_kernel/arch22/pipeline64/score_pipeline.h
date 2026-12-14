@@ -86,9 +86,10 @@ __aicore__ inline void ScorePipelineVector(MatrixVector &vector,AscendC::LocalTe
         else merge.DisableCachedExp();
         Band bands[8];const uint32_t count=ColumnBands(bands,x.direct.rows,bandRows,col,width);
         merge.Column(l,base,x.direct.rows,col,width,false);
+        const bool forceDirect=((l.k==64 && l.v==64) || (l.k==128 && l.v==128)) && x.direct.rows<=24;
         bool safe=band.Prepare(l,base,bands[0],x.direct.q,x.direct.k,x.direct.g,x.ds,
             x.direct.beta,x.tail.exchange,x.direct.exponentDerivative,base,MonotoneRectangle(x,bands[0]),CacheScoreScalars(l,x.direct.rows),true,cacheMergeExp,
-            compact,0);
+            compact,0,true,false,forceDirect);
         for(uint32_t index=0;index<count;++index) {
             const auto b=bands[index];const uint32_t slot=index%2;
             const uint64_t record=compact?base:base+l.Record(slot,0);
@@ -109,7 +110,7 @@ __aicore__ inline void ScorePipelineVector(MatrixVector &vector,AscendC::LocalTe
                 compact?base:base+l.Record((index+1)%2,0),bands[index+1],
                 x.direct.q,x.direct.k,x.direct.g,x.ds,x.direct.beta,x.tail.exchange,x.direct.exponentDerivative,base,
                 MonotoneRectangle(x,bands[index+1]),CacheScoreScalars(l,x.direct.rows),bands[index+1].query==bands[index+1].key,cacheMergeExp,
-                compact,(index+1)%2);
+                compact,(index+1)%2,true,false,forceDirect);
             if(safe) {
                 auto args=BandMerge(l,record,b,x.direct.exponentDerivative,slot,compact);
                 args.dq={base+l.Offset(Key::Dq),l.kp,1};args.dk={base+l.Offset(Key::Dk),l.kp,1};args.dg={base+l.Offset(Key::Dg),l.kp,1};

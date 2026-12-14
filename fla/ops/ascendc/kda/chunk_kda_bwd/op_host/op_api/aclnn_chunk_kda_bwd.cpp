@@ -17,9 +17,6 @@
 #include "../../../../gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_host/op_api/chunk_gated_delta_rule_bwd_dhu.h"
 #include "aclnn_kernels/reshape.h"
 #include "aclnn_kernels/transpose.h"
-namespace l0op {
-const aclTensor *Mul(const aclTensor *, const aclTensor *, aclOpExecutor *);
-}
 #endif
 
 #include <initializer_list>

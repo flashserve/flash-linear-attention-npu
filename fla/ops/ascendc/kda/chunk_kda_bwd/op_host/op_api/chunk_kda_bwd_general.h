@@ -28,12 +28,10 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME,name,why);return ACLNN_ERR_PARAM_INVALID;
     };
     if(GetCurrentPlatformInfo().GetCurNpuArch()!=NpuArch::DAV_2201)return invalid("soc","FP32 cache backward requires A2/A3");
-    if(chunkSize!=64 || !useExp2)return invalid("chunk_size/use_exp2","general backward requires C64 and use_exp2=true");
+    if(chunkSize!=64)return invalid("chunk_size","general backward requires C64");
     if(allowNegEigval && !useBetaSigmoidInKernel)
         return invalid("flags","negative eigval requires sigmoid");
     if(!std::isfinite(static_cast<float>(scale)) || !std::isfinite(static_cast<float>(lowerBound)))return invalid("scale/lower_bound","must be finite");
-    if(useGateInKernel && (!safeGate || !aLogOptional))return invalid("gate","raw gate requires safe_gate=true and a_log in P0");
-    if(useGateInKernel && !(lowerBound>=-5.0 && lowerBound<0.0))return invalid("lower_bound","safe gate requires -5 <= lower_bound < 0");
     if(!useGateInKernel && (rawGOptional || aLogOptional || dtBiasOptional || dAOutOptional || dBiasOutOptional))
         return invalid("gate","raw_g/a_log/dt_bias/dA/dbias require use_gate_in_kernel=true");
     if(!layout)return invalid("layout","missing");
@@ -47,6 +45,13 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     const bool directKv256=(K==256 && V==256);
     if(B<=0 || H<=0 || T<=0 || !(directKv256 || (K==V && (K==64 || K==128))))
         return invalid("dimensions","requires equal heads and K=V in {64, 128, 256}");
+    if(!directKv256 && !useExp2)return invalid("use_exp2","K=V=64/128 requires use_exp2=true in P0");
+    if(!directKv256 && useGateInKernel && (!safeGate || !aLogOptional))
+        return invalid("gate","raw gate requires safe_gate=true and a_log for K=V=64/128 in P0");
+    if(!directKv256 && useGateInKernel && !(lowerBound>=-5.0 && lowerBound<0.0))
+        return invalid("lower_bound","safe gate requires -5 <= lower_bound < 0");
+    if(directKv256 && useGateInKernel && safeGate && !(lowerBound<0.0))
+        return invalid("lower_bound","safe gate requires lower_bound < 0");
     if(!directKv256 && stateVFirst)return invalid("state_v_first","K=V=64/128 requires K-first state in P0");
     if(T>INT64_MAX/B/H/256/16)return invalid("size","workspace size overflow");
     const auto data=v->GetDataType();
@@ -167,26 +172,40 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
             if(!fwd[0] || !fwd[1])return ACLNN_ERR_INNER_NULLPTR;
         }else{
             // Reuse existing ChunkGatedDeltaRuleFwdH in native input dtype (BF16/FP16)
-            // without touching any forward operator; convert base-2 gate G to natural exp.
-            const auto *khLow=castData(kh);
+            // without touching any forward operator: kGated expects kg = k*exp2(g_last-G)
+            // and base-2 G directly; outputFinalState=true keeps FP32 inter-chunk recurrence.
+            const auto *kgLow=castData(kg);
             const auto *wLow=castData(w);
             const auto *uLow=castData(u);
-            const float ln2Val=0.6931471805599453f;
-            const auto *ln2Tensor=ex->ConvertToTensor(&ln2Val,1,DataType::DT_FLOAT);
-            const auto *gNatural=(useExp2 && ln2Tensor)?l0op::Mul(G,ln2Tensor,ex):G;
             const auto *hLow=alloc(state,data);
             const auto *vnLow=alloc(val,data);
             const int64_t seqCount=cuSeqlensOptional?static_cast<int64_t>(cuSeqlensOptional->Size())-1:B;
             const auto *unusedFinal=alloc(MakeShape({seqCount,H,K,V}),DataType::DT_FLOAT);
-            if(!khLow || !wLow || !uLow || !gNatural || !hLow || !vnLow || !unusedFinal)return ACLNN_ERR_INNER_NULLPTR;
+            if(!kgLow || !wLow || !uLow || !hLow || !vnLow || !unusedFinal)return ACLNN_ERR_INNER_NULLPTR;
             const auto fwd=l0op::ChunkGatedDeltaRuleFwdH(
-                BatchView(khLow,packed,ex),BatchView(wLow,packed,ex),BatchView(uLow,packed,ex),
-                nullptr,BatchView(gNatural,packed,ex),initialStateOptional,
-                cuSeqlensOptional,chunkIndicesOptional,false,64,
+                BatchView(kgLow,packed,ex),BatchView(wLow,packed,ex),BatchView(uLow,packed,ex),
+                nullptr,BatchView(G,packed,ex),initialStateOptional,
+                cuSeqlensOptional,chunkIndicesOptional,true,64,
                 BatchView(hLow,packed,ex),BatchView(vnLow,packed,ex),unusedFinal,ex);
             if(!fwd[0] || !fwd[1])return ACLNN_ERR_INNER_NULLPTR;
             h=fp32(hLow);vn=fp32(vnLow);
             if(!h || !vn)return ACLNN_ERR_INNER_NULLPTR;
+        }
+    }
+    // Preserve exact FP32 initial_state when every sequence has a single chunk,
+    // avoiding BF16/FP16 quantization loss from hOptional or ChunkGatedDeltaRuleFwdH.
+    if(!directKv256 && initialStateOptional){
+        bool oneToOne=!cuSeqlensOptional ? (nc==1) : (static_cast<int64_t>(cuSeqlensOptional->Size()-1)==nc);
+        if(cuSeqlensOptional && oneToOne){
+            const size_t seqNum=cuSeqlensOptional->Size()-1;
+            for(size_t s=0;s<seqNum;++s){
+                const int64_t sc=((*cuSeqlensOptional)[s+1]-(*cuSeqlensOptional)[s]+63)/64;
+                if(sc!=1){oneToOne=false;break;}
+            }
+        }
+        if(oneToOne){
+            h=l0op::Reshape(initialStateOptional,state,ex);
+            if(!h)return ACLNN_ERR_INNER_NULLPTR;
         }
     }
     if(!raw)raw=G;

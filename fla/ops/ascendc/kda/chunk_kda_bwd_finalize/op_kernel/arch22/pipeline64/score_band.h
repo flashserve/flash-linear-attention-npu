@@ -440,7 +440,7 @@ public:
     __aicore__ inline bool Prepare(const Layout &l,uint64_t record,const Band &b,
         Matrix q,Matrix k,Matrix g,Matrix ds,uint64_t beta,uint64_t exchange,float base,uint64_t sourceRecord=0,
         bool knownSafe=false,bool cachedScalars=false,bool replicatePredicate=false,bool omitMergeExp=false,
-        bool compact=false,uint32_t slot=0,bool publishReady=true,bool panel=false) {
+        bool compact=false,uint32_t slot=0,bool publishReady=true,bool panel=false,bool forceDirect=false) {
         using namespace AscendC;
         auto qv=s_,kv=s_[2048],km=s_[4096],ep=s_[6144],em=s_[8192];
         auto ref=s_[10240],tmp=s_[10304],reduce=s_[10368],small=s_[10432];
@@ -448,7 +448,8 @@ public:
         const uint32_t n=b.d>start?(b.d-start<half?b.d-start:half):0;
         const bool cached=sourceCached_ && b.column==sourceColumn_ && b.d==64 && n==32 &&
             b.query+b.m<=sourceRows_ && b.key+b.n<=sourceRows_;
-        bool localSafe=replicatePredicate?DiagonalSafe(b,g,base):true;
+        const bool directOnly=forceDirect && !knownSafe;
+        bool localSafe=directOnly?false:(replicatePredicate?DiagonalSafe(b,g,base):true);
         // Full 32-column lanes overwrite every live operand before use.
         if(n<32)Duplicate(s_,0.f,replicatePredicate?6144:10496);
         PipeBarrier<PIPE_V>();
@@ -484,7 +485,7 @@ public:
             Muls(ep,ep,base,b.m*32);Muls(em,em,base,b.n*32);
             PipeBarrier<PIPE_V>();
             }
-            if(!knownSafe && !replicatePredicate) {
+            if(!knownSafe && !replicatePredicate && !directOnly) {
             ReduceMax(tmp,ep,reduce,b.m*32,false);PipeBarrier<PIPE_V>();
             ReduceMax(tmp[8],em,reduce,b.n*32,false);
             SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
