@@ -87,14 +87,15 @@ __aicore__ inline void PrepareFullDomain(const __gm__ FlashGdnFwdTilingData &t, 
     args.nt = p.nt;
     args.isVarlen = p.isVarlen;
     // 与独立 Prepare 相同：有效 FP32 beta、自然对数增量 g、无额外激活或归一化。
+    constexpr bool vectorSolve32 = true;
     if (t.tokenMajorMask == 24) {
-        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 0, false, true, true>(args);
+        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 0, false, true, true, vectorSolve32>(args);
     } else if ((t.tokenMajorMask & 30) == 30) {
-        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 1, false, true, true>(args);
+        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 1, false, true, true, vectorSolve32>(args);
     } else if ((t.tokenMajorMask & 6) == 6) {
-        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 1, false, false, true>(args);
+        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 1, false, false, true, vectorSolve32>(args);
     } else {
-        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 0, false, false, true>(args);
+        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 0, false, false, true, vectorSolve32>(args);
     }
 }
 

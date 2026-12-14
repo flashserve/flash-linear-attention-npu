@@ -8,7 +8,7 @@
 
 namespace GdnUnifiedPrepare {
 template <typename InputT, bool Prepared, int V, int BT, int QkvLayout, bool QkNorm = false,
-          bool RawBthPrefix = false>
+          bool RawBthPrefix = false, bool VectorSolve32 = false>
 class Vector {
     static constexpr uint32_t Half = kHeadsPerWindow / 2;
     static constexpr uint32_t KktRows = BT == 64 ? 64 : 32;
@@ -25,6 +25,23 @@ class Vector {
     static constexpr uint32_t FinalTypedOffset = Local::kLeaf + (BT == 32 ? 2 * LeafBytes : 0);
     static_assert(BT != 32 || FinalTypedOffset + BT * BT * sizeof(InputT) <= Local::kArena,
         "BT32 final cast overlaps live leaves or the FP32 assembly arena");
+    static constexpr bool Solve32InVector = VectorSolve32 && BT == 32;
+    static constexpr uint32_t Solve32MatrixBytes = Half * 16 * 16 * sizeof(float);
+    // 两槽叶都保留；当前槽的 L10、首乘 T 和最终 A 在叶包络的空闲部分串行复用。
+    static constexpr uint32_t Solve32Cross = Local::kLeaf + 2 * LeafBytes;
+    static constexpr uint32_t Solve32Temp = Solve32Cross + Solve32MatrixBytes;
+    static constexpr uint32_t Solve32Output = Solve32Temp + Solve32MatrixBytes;
+    static constexpr uint32_t Solve32Repeated = Local::kLeafRow + Local::kLeafRowBytes;
+    static_assert(!Solve32InVector ||
+        Solve32Output + Half * 32 * 32 * sizeof(float) <= Local::kArena,
+        "BT32 Vector Solve overlaps its product arena");
+    static_assert(!Solve32InVector ||
+        Local::kArena + Half * 32 * 32 * sizeof(InputT) <= Local::kLeafRow,
+        "BT32 Vector Solve cast exceeds its dead product arena");
+    static_assert(!Solve32InVector || Half * 16 * 256 * sizeof(float) <= Local::kProdBytes,
+        "BT32 Vector Solve row batch exceeds its product arena");
+    static_assert(!Solve32InVector || Half * 16 * 16 * sizeof(float) <= Local::kLeafRowBytes,
+        "BT32 Vector Solve row coefficients exceed their reserved area");
     static constexpr uint32_t InputBth = 4096;
     static constexpr uint32_t PairTokenIndices = InputBth + 64 * 8 * sizeof(float);
     static constexpr uint32_t PrefixBth = 8192;
@@ -44,6 +61,9 @@ class Vector {
     static_assert(Local::kArena + KktBatchRows * BT * (2 * sizeof(float) + sizeof(InputT)) +
         KktBatchRows * 8 * sizeof(float) <= Local::kUbBytes, "KKT rows exceed UB");
     static constexpr uint32_t RhsKCache = Local::kUbBytes - 64 * 128 * sizeof(float);
+    static_assert(!Solve32InVector ||
+        Solve32Repeated + Half * 16 * 256 * sizeof(float) <= RhsKCache,
+        "BT32 Vector Solve repeated RHS overlaps retained K cache");
     static constexpr bool RetainD32 = BT == 64 && V == 128;
     static constexpr uint32_t D32HeadBytes = BT * 32 * sizeof(float);
     static constexpr uint32_t D32SlotBytes = Half * D32HeadBytes;
@@ -315,6 +335,94 @@ class Vector {
         if (a_.betaEff != nullptr) {
             r_.template Fence<HardEvent::V_MTE3>();
             StoreHeadMajor(a_.betaEff, beta, c, begin, count);
+        }
+    }
+
+    __aicore__ inline void MultiplySolve32(LocalTensor<float> dst, LocalTensor<float> left,
+                                          LocalTensor<float> right, uint32_t leftHeadStride,
+                                          uint32_t dstHeadStride, uint32_t dstRowStride,
+                                          uint32_t count, uint32_t rows)
+    {
+        auto row = r_.template UB<float>(Local::kLeafRow);
+        auto prod = r_.template UB<float>(Local::kArena);
+        auto repeated = r_.template UB<float>(Solve32Repeated);
+        const auto repeats = static_cast<uint8_t>(count * rows);
+        // [head, output-row, contraction-row, col]；一次广播全部有效行的系数。
+        DataCopy(row, left, {static_cast<uint16_t>(count), static_cast<uint16_t>(rows * 2),
+            static_cast<uint16_t>((leftHeadStride - rows * 16) / 8), 0});
+        for (uint32_t h = 0; h < count; ++h) {
+            for (uint32_t col = 0; col < 256; col += 64) {
+                Copy(repeated[h * rows * 256 + col], right[h * 256 + col], 64,
+                    static_cast<uint8_t>(rows), {1, 1, 32, 0});
+            }
+        }
+        PipeBarrier<PIPE_V>();
+        Brcb(prod, row, static_cast<uint8_t>(count * rows * 2), {2, 16});
+        Brcb(prod[8], row, static_cast<uint8_t>(count * rows * 2), {2, 16});
+        PipeBarrier<PIPE_V>();
+        Mul(prod, prod, repeated, count * rows * 256);
+        PipeBarrier<PIPE_V>();
+        // 保留 16 叶使用的固定 Add 树；两次矩阵乘之间保留完整 FP32 T。
+        Add(prod, prod, prod[128], 64, repeats, {1, 1, 1, 32, 32, 32});
+        Add(prod[64], prod[64], prod[192], 64, repeats, {1, 1, 1, 32, 32, 32});
+        PipeBarrier<PIPE_V>();
+        Add(prod, prod, prod[64], 64, repeats, {1, 1, 1, 32, 32, 32});
+        PipeBarrier<PIPE_V>();
+        Add(prod, prod, prod[32], 32, repeats, {1, 1, 1, 32, 32, 32});
+        PipeBarrier<PIPE_V>();
+        Add(prod, prod, prod[16], 16, repeats, {1, 1, 1, 32, 32, 32});
+        PipeBarrier<PIPE_V>();
+        for (uint32_t h = 0; h < count; ++h) {
+            Copy(dst[h * dstHeadStride], prod[h * rows * 256], 16, static_cast<uint8_t>(rows),
+                {1, 1, static_cast<uint8_t>(dstRowStride / 8), 32});
+        }
+        PipeBarrier<PIPE_V>();
+    }
+
+    __aicore__ inline void FinishSolve32(const Chunk &c, uint64_t headBegin,
+                                        uint32_t count, uint32_t slot)
+    {
+        if (count == 0 || c.valid == 0) {
+            return;
+        }
+        auto leaves = r_.template UB<float>(Local::kLeaf + slot * LeafBytes);
+        auto cross = r_.template UB<float>(Solve32Cross);
+        auto temp = r_.template UB<float>(Solve32Temp);
+        auto out = r_.template UB<float>(Solve32Output);
+        const uint32_t n0 = static_cast<uint32_t>(Min(16, c.valid));
+        const uint32_t n1 = c.valid > 16 ? static_cast<uint32_t>(c.valid - 16) : 0;
+        Duplicate(out, 0.0f, count * 32 * 32);
+        PipeBarrier<PIPE_V>();
+        for (uint32_t h = 0; h < count; ++h) {
+            Copy(out[h * 1024], leaves[h * 512], n0, static_cast<uint8_t>(n0), {1, 1, 4, 2});
+            if (n1 != 0) {
+                Copy(out[h * 1024 + 16 * 32 + 16], leaves[h * 512 + 256],
+                    n1, static_cast<uint8_t>(n1), {1, 1, 4, 2});
+            }
+        }
+        PipeBarrier<PIPE_V>();
+        if (n1 != 0) {
+            MultiplySolve32(temp, leaves[256], cross, 512, 256, 16, count, n1);
+            // L10 的最后读者已退出；原址换成紧凑 D0，供 T×D0 按 head 批量乘加。
+            DataCopy(cross, leaves, {static_cast<uint16_t>(count), 32, 32, 0});
+            PipeBarrier<PIPE_V>();
+            MultiplySolve32(out[16 * 32], temp, cross, 256, 1024, 32, count, n1);
+            for (uint32_t h = 0; h < count; ++h) {
+                Muls(out[h * 1024 + 16 * 32], out[h * 1024 + 16 * 32], -1.0f,
+                    16, static_cast<uint8_t>(n1), {1, 1, 4, 4});
+            }
+            PipeBarrier<PIPE_V>();
+        }
+        // prod 的全部读取已结束；最终低精度写回沿用 RINT，输入 A 的地址合同不变。
+        auto typed = r_.template UB<InputT>(Local::kArena);
+        Cast(typed, out, RoundMode::CAST_RINT, count * 32 * 32);
+        PipeBarrier<PIPE_V>();
+        r_.template Fence<HardEvent::V_MTE3>();
+        auto publicA = Gm<InputT>(a_.a, a_.batch * a_.hv * a_.tokens * BT);
+        DataCopyExtParams cp{static_cast<uint16_t>(c.valid), 32 * sizeof(InputT), 0, 0, 0};
+        for (uint32_t h = 0; h < count; ++h) {
+            DataCopyPad(publicA[HeadOffset(a_, c, headBegin + sub_ * Half + h, BT)],
+                typed[h * 1024], cp);
         }
     }
 
@@ -909,7 +1017,8 @@ public:
         }
     }
 
-    __aicore__ inline void KktAndLeaves(const Chunk &c, uint64_t headBegin, uint32_t activeHeads, uint32_t slot)
+    __aicore__ inline void KktAndLeaves(const Chunk &c, uint64_t headBegin, uint32_t activeHeads,
+                                       uint32_t slot, bool releaseScores = false)
     {
         auto leaves = r_.template UB<float>(Local::kLeaf + slot * LeafBytes);
         auto score = r_.template UB<float>(Local::kArena);
@@ -921,6 +1030,9 @@ public:
         auto zero = r_.template UB<float>(SelectZero);
         r_.template Fence<HardEvent::MTE3_V>();
         Duplicate(leaves, 0.0f, E);
+        if constexpr (Solve32InVector) {
+            Duplicate(r_.template UB<float>(Solve32Cross), 0.0f, Half * 256);
+        }
         PipeBarrier<PIPE_V>();
         auto scores = Gm<float>(core_, p_.scoreBytes / 4);
         Invalidate(scores);
@@ -930,7 +1042,9 @@ public:
         for (uint32_t h = 0; h < count; ++h) {
             const uint32_t local = sub_ * Half + h;
             hk[h] = (headBegin + local) / (a_.hv / a_.hk) - c.hkBegin;
-            xAddress[h] = Head(slot, local) + p_.xOffset;
+            if constexpr (!Solve32InVector) {
+                xAddress[h] = Head(slot, local) + p_.xOffset;
+            }
         }
         auto g = r_.template UB<float>(Local::kG + slot * ContextBytes);
         auto beta = r_.template UB<float>(Local::kBeta + slot * ContextBytes);
@@ -1009,13 +1123,28 @@ public:
                         out[h * rows * BT + leafRow * BT + rowBase + leafRow],
                         {static_cast<uint16_t>(leafRows), 2, static_cast<uint16_t>((BT - 16) / 8), 0});
                 }
+                if constexpr (Solve32InVector) {
+                    if (rows > 16) {
+                        DataCopy(r_.template UB<float>(Solve32Cross)[h * 256],
+                            out[h * rows * BT + 16 * BT],
+                            {static_cast<uint16_t>(rows - 16), 2, 2, 0});
+                    }
+                }
             }
             PipeBarrier<PIPE_V>();
-            r_.template Fence<HardEvent::V_MTE3>();
-            for (uint32_t h = 0; h < count; ++h) {
-                auto x = Gm<float>(xAddress[h], BT * BT);
-                DataCopyExtParams cp{static_cast<uint16_t>(rows), BT * 4, 0, 0, 0};
-                DataCopyPad(x[rowBase * BT], out[h * rows * BT], cp);
+            if constexpr (!Solve32InVector) {
+                r_.template Fence<HardEvent::V_MTE3>();
+                for (uint32_t h = 0; h < count; ++h) {
+                    auto x = Gm<float>(xAddress[h], BT * BT);
+                    DataCopyExtParams cp{static_cast<uint16_t>(rows), BT * 4, 0, 0, 0};
+                    DataCopyPad(x[rowBase * BT], out[h * rows * BT], cp);
+                }
+            }
+        }
+        if constexpr (Solve32InVector) {
+            // 最后一窗的 raw score 已全部装入本 AIV；空 AIV 同样归还读侧所有权。
+            if (releaseScores) {
+                CrossCoreSetFlag<0x2, PIPE_MTE2>(1);
             }
         }
         r_.template Fence<HardEvent::MTE3_V>(); // prod 与 epilogue arena 换义。
@@ -1049,13 +1178,17 @@ public:
             Duplicate(leaves[group * 64], 1.0f, mask, L, 1, 32);
         }
         PipeBarrier<PIPE_V>();
-        r_.template Fence<HardEvent::V_MTE3>();
-        for (uint32_t h = 0; h < count; ++h) {
-            auto d = Gm<float>(Head(slot, sub_ * Half + h) + p_.d0Offset, BT * 16);
-            for (uint32_t leaf = 0; leaf < Leaves && leaf * 16 < c.valid; ++leaf) {
-                const uint32_t rows = static_cast<uint32_t>(Min(16, c.valid - leaf * 16));
-                DataCopyExtParams cp{static_cast<uint16_t>(rows), 16 * 4, 0, 0, 0};
-                DataCopyPad(d[leaf * 256], leaves[(h * Leaves + leaf) * 256], cp);
+        if constexpr (Solve32InVector) {
+            FinishSolve32(c, headBegin, count, slot);
+        } else {
+            r_.template Fence<HardEvent::V_MTE3>();
+            for (uint32_t h = 0; h < count; ++h) {
+                auto d = Gm<float>(Head(slot, sub_ * Half + h) + p_.d0Offset, BT * 16);
+                for (uint32_t leaf = 0; leaf < Leaves && leaf * 16 < c.valid; ++leaf) {
+                    const uint32_t rows = static_cast<uint32_t>(Min(16, c.valid - leaf * 16));
+                    DataCopyExtParams cp{static_cast<uint16_t>(rows), 16 * 4, 0, 0, 0};
+                    DataCopyPad(d[leaf * 256], leaves[(h * Leaves + leaf) * 256], cp);
+                }
             }
         }
     }

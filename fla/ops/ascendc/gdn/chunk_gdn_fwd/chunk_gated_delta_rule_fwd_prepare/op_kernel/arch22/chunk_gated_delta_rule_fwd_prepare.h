@@ -146,9 +146,10 @@ public:
 };
 
 template <typename InputT, bool Prepared, int V, int BT, int QkvLayout, bool QkNorm = false,
-          bool RawBthPrefix = false, bool UOutputFp32 = false>
+          bool RawBthPrefix = false, bool UOutputFp32 = false, bool VectorSolve32 = false>
 __aicore__ inline void Run(const Args &args)
 {
+    static_assert(!VectorSolve32 || (BT == 32 && UOutputFp32), "Vector Solve requires FlashGDN BT32");
     static_assert(sizeof(InputT) == 2, "GDN preserves its FP16/BF16 intermediate rounding");
     static_assert(V == 128 || V == 256);
     static_assert(BT == 32 || BT == 64 || BT == 128);
@@ -187,19 +188,26 @@ __aicore__ inline void Run(const Args &args)
             }
             for (uint64_t begin = c.headBegin; begin < c.headEnd;) {
                 const uint32_t windows = static_cast<uint32_t>(Min(2, CeilDiv(c.headEnd - begin, Window)));
-                // 必须先发布本组全部 raw-ready，AIV 才能完成两窗 KKT 并进入 Assemble16。
+                // 两窗先收到本任务的 raw score，跨窗共用的分数在最后一窗读完后才可覆盖。
                 for (uint32_t i = 0; i < windows; ++i) {
                     const uint32_t slot = (wave + i) & 1;
                     CrossCoreSetFlag<0x2, PIPE_FIX>(4 + slot);
                 }
-                for (uint32_t i = 0; i < windows; ++i) {
-                    const uint64_t head = begin + i * Window;
-                    const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
-                    const uint32_t slot = (wave + i) & 1;
-                    CrossCoreWaitFlag<0x2, PIPE_MTE2>(2 + slot);
-                    owner.template Fence<HardEvent::MTE2_S>();
-                    cube.template Merge<16>(c, slot, active);
-                    CrossCoreSetFlag<0x2, PIPE_FIX>(4 + slot);
+                if constexpr (VectorSolve32) {
+                    // 两个 AIV 的最后一次 MTE2 读完成后，允许下一任务的 Scores 与求逆并行。
+                    if (c.headEnd - begin <= windows * Window) {
+                        CrossCoreWaitFlag<0x2, PIPE_MTE2>(1);
+                    }
+                } else {
+                    for (uint32_t i = 0; i < windows; ++i) {
+                        const uint64_t head = begin + i * Window;
+                        const uint32_t active = static_cast<uint32_t>(Min(Window, c.headEnd - head));
+                        const uint32_t slot = (wave + i) & 1;
+                        CrossCoreWaitFlag<0x2, PIPE_MTE2>(2 + slot);
+                        owner.template Fence<HardEvent::MTE2_S>();
+                        cube.template Merge<16>(c, slot, active);
+                        CrossCoreSetFlag<0x2, PIPE_FIX>(4 + slot);
+                    }
                 }
                 if constexpr (BT >= 64) {
                     for (uint32_t i = 0; i < windows; ++i) {
@@ -250,7 +258,7 @@ __aicore__ inline void Run(const Args &args)
         }
     }
     if ASCEND_IS_AIV {
-        Vector<InputT, Prepared, V, BT, QkvLayout, QkNorm, RawBthPrefix> vector(owner, args, p);
+        Vector<InputT, Prepared, V, BT, QkvLayout, QkNorm, RawBthPrefix, VectorSolve32> vector(owner, args, p);
         uint64_t wave = 0;
         for (uint64_t work = group; work < total; work += GetBlockNum()) {
             const Chunk c = Decode<BT>(args, work, p.hkPerTask);
@@ -289,8 +297,12 @@ __aicore__ inline void Run(const Args &args)
                     }
                     CrossCoreWaitFlag<0x2, PIPE_MTE2>(4 + slot);
                     owner.template Fence<HardEvent::MTE2_S>();
-                    vector.KktAndLeaves(c, head, active, slot);
-                    vector.Publish(slot);
+                    if constexpr (VectorSolve32) {
+                        vector.KktAndLeaves(c, head, active, slot, c.headEnd - head <= Window);
+                    } else {
+                        vector.KktAndLeaves(c, head, active, slot);
+                        vector.Publish(slot);
+                    }
                 }
                 if constexpr (BT >= 64) {
                     for (uint32_t i = 0; i < windows; ++i) {
@@ -314,7 +326,7 @@ __aicore__ inline void Run(const Args &args)
                         vector.Publish(slot);
                     }
                 }
-                if constexpr (BT == 32) {
+                if constexpr (BT == 32 && !VectorSolve32) {
                     // Final 仍读取两槽的 UB 16 叶；全部消费后才允许 RHS 换义该区。
                     for (uint32_t i = 0; i < windows; ++i) {
                         const uint64_t head = begin + i * Window;
