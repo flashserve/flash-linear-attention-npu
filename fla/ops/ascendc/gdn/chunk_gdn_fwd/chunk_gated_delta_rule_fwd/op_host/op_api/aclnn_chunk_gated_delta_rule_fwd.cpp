@@ -144,8 +144,9 @@ static bool UseA2PreparePath(const ChunkGatedDeltaRuleFwdParams &params)
     const int64_t hv = params.v->GetViewShape().GetDim(headDim);
     const DataType dtype = params.q->GetDataType();
     const bool fp16Prepare = dtype == DataType::DT_FLOAT16 &&
-        (params.useQkL2norm || params.betaEffOutOptional != nullptr || params.aLogOptional != nullptr) &&
-        !params.stateVFirst && params.hOutOptional == nullptr;
+        (params.useQkL2norm || params.betaEffOutOptional != nullptr ||
+         params.aLogOptional != nullptr || params.hOutOptional != nullptr) &&
+        !params.stateVFirst;
     const bool fp32Prepare = dtype == DataType::DT_FLOAT && !params.useExp2;
     return (dtype == DataType::DT_BF16 || fp16Prepare || fp32Prepare) &&
            params.k->GetDataType() == dtype && params.v->GetDataType() == dtype &&
@@ -1170,7 +1171,7 @@ static aclnnStatus CheckParams(const ChunkGatedDeltaRuleFwdParams &params)
         if (!UseA2PreparePath(params)) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
                 OP_NAME, "prepare_path",
-                "DAV_2201 Prepare/H/O requires BF16, FP32 or FP16 with a fused feature, K=V=128, C64 and nonempty sequences");
+                "DAV_2201 Prepare/H/O requires BF16, FP32 or FP16 with a fused feature or h export, K=V=128, C64 and nonempty sequences");
             return ACLNN_ERR_PARAM_INVALID;
         }
         if (params.useExp2) {
