@@ -3,6 +3,9 @@
 
 #include <cstdint>
 
+// Eight BF16 panels, FP32 products and a state tile per active core group.
+constexpr uint32_t GDN_C32_ARCH22_SCRATCH_BYTES = 256U * 1024U;
+
 struct ChunkGatedDeltaRuleFwd32TilingData {
     uint32_t B;
     uint32_t HV;

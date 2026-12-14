@@ -24,6 +24,8 @@ namespace optiling {
 
 static constexpr const char *OP_NAME = "ChunkGatedDeltaRuleFwdArch22";
 
+ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *context);
+
 ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22StateOutput(gert::TilingContext *context,
                                                                bool separateHoWorkspace,
                                                                bool ownerLocalWorkspace);
@@ -181,6 +183,10 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
     if (context == nullptr || context->GetAttrs() == nullptr) {
         OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "context");
         return ge::GRAPH_FAILED;
+    }
+    const auto *bt = context->GetAttrs()->GetAttrPointer<int64_t>(ATTR_CHUNK_SIZE);
+    if (bt != nullptr && *bt == 32) {
+        return TilingForChunkGatedDeltaRuleFwdChunk32(context);
     }
     const auto *qShape = context->GetOptionalInputShape(INPUT_Q);
     const auto *kShape = context->GetOptionalInputShape(INPUT_K);

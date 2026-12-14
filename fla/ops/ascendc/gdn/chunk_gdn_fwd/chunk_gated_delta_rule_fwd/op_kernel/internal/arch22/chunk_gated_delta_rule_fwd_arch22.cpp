@@ -18,6 +18,8 @@
 #include "stages/solve/solve_tri_pipeline.h"
 #endif
 
+#include "chunk32/kernel.h"
+
 namespace GDN {
 namespace {
 
@@ -904,7 +906,13 @@ extern "C" __global__ __aicore__ void chunk_gated_delta_rule_fwd(
     (void)h;
     (void)beta_eff;
     REGISTER_TILING_DEFAULT(GDN::Arch22ChunkGatedDeltaRuleFwdTrailer);
-    if (TILING_KEY_IS(1)) {
+    if (TILING_KEY_IS(32)) {
+        KERNEL_TASK_TYPE(32, KERNEL_TYPE_MIX_AIC_1_2);
+        GET_TILING_DATA_WITH_STRUCT(ChunkGatedDeltaRuleFwd32TilingData, meta, tiling);
+        GdnC32Arch22::Run({q, k, v, raw_g, a_storage, initial_state, cu_seqlens, o, final_state,
+                           g_cumsum_bth, A, q_hat, k_hat, q_rstd, k_rstd, h, beta_eff},
+                          meta, AscendC::GetUserWorkspace(workspace));
+    } else if (TILING_KEY_IS(1)) {
         KERNEL_TASK_TYPE(1, KERNEL_TYPE_MIX_AIC_1_2);
         GDN::RunPhase6<DTYPE_Q, Catlass::Gemm::Kernel::GDNFwdHTileShapes128>(
             q, k, v, beta, raw_g, gk, initial_state, cu_seqlens, chunk_indices,

@@ -681,9 +681,9 @@ static aclnnStatus CheckSupportedL2Contract(const ChunkGatedDeltaRuleFwdParams &
 
 static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params)
 {
-    if (!IsAscend950()) {
+    if (!IsAscend950() && !IsDav2201Device()) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-            OP_NAME, "soc", "unsupported", "chunkSize=32 is supported on Ascend950 only");
+            OP_NAME, "soc", "unsupported", "chunkSize=32 is supported on A2, A3 and Ascend950");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!(params.layout != nullptr &&

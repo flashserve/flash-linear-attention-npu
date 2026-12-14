@@ -3,7 +3,7 @@
  * CANN Open Software License Agreement Version 2.0.
  */
 #include "graph/utils/type_utils.h"
-#include "chunk_gated_delta_rule_fwd_32_tiling_data.h"
+#include "../../../op_kernel/internal/common/chunk_gated_delta_rule_fwd_32_tiling_data.h"
 
 #include "platform/platform_ascendc.h"
 #include "register/op_impl_registry.h"
@@ -314,6 +314,9 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
     size_t *workspace = context->GetWorkspaceSizes(1);
     OP_CHECK_NULL_WITH_CONTEXT(context, workspace);
     workspace[0] = workspaceBytes;
+    if (platform.GetCurNpuArch() == NpuArch::DAV_2201) {
+        workspace[0] += static_cast<uint64_t>(blockDim) * GDN_C32_ARCH22_SCRATCH_BYTES;
+    }
     context->SetTilingKey(TILING_KEY);
     context->SetBlockDim(blockDim);
     context->SetScheduleMode(1);
