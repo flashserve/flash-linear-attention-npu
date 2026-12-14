@@ -15,7 +15,7 @@ using namespace AscendC::MicroAPI;
 
 // A power-of-two shift keeps rebased products normal during Cube accumulation
 // at saturated gates. Undo it only after restoring the per-band factor.
-constexpr float KDA_FINALIZE_LOCAL_SCALE = 65536.0f;
+constexpr float KDA_FINALIZE_LOCAL_SCALE = 0x1p-7f;
 constexpr float KDA_FINALIZE_LN2 = 0.6931471805599453f;
 constexpr CastTrait KDA_FINALIZE_FP32_TO_BF16_RNE = {
     RegLayout::ZERO, SatMode::NO_SAT, MaskMergeMode::MERGING,
@@ -571,16 +571,36 @@ __simd_vf__ inline void FinalizeStage5VF(
 
     RegTensor<float> center0, center1;
     LoadAlign<float, LoadDist::DIST_DINTLV_B32>(center0, center1, center);
+    if (rowBegin != 0) {
+        Adds(center0, center0, 28.0f, fpMask);
+        Adds(center1, center1, 28.0f, fpMask);
+    }
     MaskReg one = CreateMask<float, MaskPattern::VL1>();
     RegTensor<uint32_t> nzIndex;
     FinalizeLocalNzIndex(nzIndex, fpMask);
+    // h(j) = 20 * (j / 8) - 52 * (j / 32). Encode the column
+    // contribution in the FP32 exponent field before subtracting h(i).
+    RegTensor<uint32_t> column, colShift, band;
+    Arange(reinterpret_cast<RegTensor<int32_t> &>(column), int32_t(0));
+    ShiftRights(colShift, column, int16_t(3), fpMask);
+    ShiftRights(band, column, int16_t(5), fpMask);
+    Muls(colShift, colShift, uint32_t(20), fpMask);
+    Muls(band, band, uint32_t(52), fpMask);
+    Sub(colShift, colShift, band, fpMask);
     for (uint16_t row = 0; row < validRows; ++row) {
         const uint32_t matrixOffset =
             static_cast<uint32_t>(row) * KDA_FINALIZE_CHUNK;
         if (rowBegin == 0) {
             RegTensor<float> raw0;
             LoadAlign(raw0, dAkkRaw + matrixOffset);
-            Muls(raw0, raw0, -KDA_FINALIZE_LOCAL_SCALE, fpMask);
+            // 2^(h(j)-h(i)-7) exactly cancels the gate shift in both directions.
+            RegTensor<uint32_t> bits;
+            const uint32_t shift = 20U * (row / 8U) - 52U * (row / 32U);
+            Adds(bits, colShift, uint32_t(127U - 7U - shift), fpMask);
+            Muls(bits, bits, uint32_t(1U << 23), fpMask);
+            auto &factor = reinterpret_cast<RegTensor<float> &>(bits);
+            Mul(raw0, raw0, factor, fpMask);
+            Muls(raw0, raw0, -1.0f, fpMask);
             uint32_t lowerCount = row;
             MaskReg lower = UpdateMask<float>(lowerCount);
             Select(raw0, raw0, zero, lower);
@@ -591,7 +611,7 @@ __simd_vf__ inline void FinalizeStage5VF(
             DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(diagonal + row, diag, one);
             LoadAlign(value, dAqk + matrixOffset);
             Select(value, value, zero, lower);
-            Muls(value, value, KDA_FINALIZE_LOCAL_SCALE, fpMask);
+            Mul(value, value, factor, fpMask);
             Scatter(dAqkOut + row * 8, value, nzIndex, fpMask);
         }
 
@@ -608,6 +628,7 @@ __simd_vf__ inline void FinalizeStage5VF(
         RegTensor<float> kNeg1;
         LoadIn<bfloat16_t, false>(kBf, k + vectorOffset);
         CastHalf2Float<bfloat16_t>(k0, k1, kBf, bfMask);
+        FinalizeShiftGate(e0, e1, row, fpMask);
         // Only pack the causal K range read by the two band GEMMs.
         if (row < rowEnd) {
             Sub(kNeg0, center0, e0, fpMask);
@@ -679,6 +700,7 @@ __simd_vf__ inline void FinalizeStage7VF(
             raw0, raw1, dqLocalRaw + offset);
         // Restore the band factor before combining gradients.
         LoadAlign<float, LoadDist::DIST_DINTLV_B32>(exp0, exp1, g + offset);
+        FinalizeShiftGate(exp0, exp1, row, fpMask);
         Sub(exp0, exp0, center0, fpMask);
         Sub(exp1, exp1, center1, fpMask);
         Muls(exp0, exp0, KDA_FINALIZE_LN2, fpMask);

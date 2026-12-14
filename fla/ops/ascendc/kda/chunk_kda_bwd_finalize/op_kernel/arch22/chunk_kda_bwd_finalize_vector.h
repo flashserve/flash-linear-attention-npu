@@ -762,6 +762,28 @@ public:
         for (uint32_t slot = 0; slot < 2; ++slot) {
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputFree_[slot]);
         }
+        // Rebase only the intra products. In groups of eight rows, use
+        // h = [0,20,40,60,28,48,68,88]. Multiplying D[i,j] by
+        // 2^(h[j]-h[i]-7) cancels g' = g+h in both GEMM directions.
+        // Reuse bandExp before its first anchor, one 64-column vector per group.
+        if constexpr (!CAPTURE) {
+            constexpr float col[8] = {0x1p-7f, 0x1p13f, 0x1p33f, 0x1p53f,
+                                      0x1p21f, 0x1p41f, 0x1p61f, 0x1p81f};
+            constexpr float row[8] = {1.0f, 0x1p-20f, 0x1p-40f, 0x1p-60f,
+                                      0x1p-28f, 0x1p-48f, 0x1p-68f, 0x1p-88f};
+            #pragma unroll
+            for (uint32_t j = 0; j < 8; ++j) {
+                AscendC::Duplicate(bandExp[j * 8], col[j], 8);
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+            #pragma unroll
+            for (uint32_t i = 1; i < 8; ++i) {
+                AscendC::Muls(bandExp[i * 64], bandExp, row[i], 64);
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Muls(bandExp[512], bandExp, -1.0f, 512);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
         // Chunk-wide strict lower matrices are generated once. Output planes are hi
         // then lo.
         for (uint32_t tile = 0; tile < CHUNK_SIZE / ROWS; ++tile) {
@@ -792,7 +814,15 @@ public:
                                  ROWS * CHUNK_SIZE);
                 }
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Muls(value, value, matrix == 0 ? 65536.0f : -65536.0f, ROWS * CHUNK_SIZE);
+                if constexpr (CAPTURE) {
+                    AscendC::Muls(value, value, matrix == 0 ? 65536.0f : -65536.0f, ROWS * CHUNK_SIZE);
+                } else {
+                    for (uint32_t r = 0; r < ROWS; r += 8) {
+                        auto part = value[r * CHUNK_SIZE];
+                        AscendC::Mul(part, part, bandExp[matrix * 512 + (first + r) * 8],
+                                     64, 8, {1, 1, 1, 8, 8, 0});
+                    }
+                }
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputFree_[outputSlot]);
                 AscendC::PipeBarrier<PIPE_V>();
                 {
@@ -847,6 +877,15 @@ public:
                 AscendC::DataCopy(input[ROWS * CHUNK_SIZE], dAkk[next * CHUNK_SIZE], ROWS * CHUNK_SIZE);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(inputReady_[slot]);
             }
+        }
+        if constexpr (!CAPTURE) {
+            // g is a private UB copy. Shift by the same h used above.
+            for (uint32_t r = 8; r < rows; r += 8) {
+                const float shift = static_cast<float>(((r / 8) % 4) * 20 + (r / 32) * 28);
+                const uint32_t n = rows - r < 8 ? rows - r : 8;
+                AscendC::Adds(g[r * HEAD_DIM], g[r * HEAD_DIM], shift, n * HEAD_DIM);
+            }
+            AscendC::PipeBarrier<PIPE_V>();
         }
         // The partial harness captures both bands; its reusable workspace retains
         // band s=0. Stage 8/10 must consume each band before the next iteration
@@ -1195,7 +1234,7 @@ public:
             if (active != 0) {
                 AscendC::Mul(local, input, exponent[tile * ELEMENTS], active * HEAD_DIM);
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Muls(local, local, 1.0f / 65536.0f, active * HEAD_DIM);
+                AscendC::Muls(local, local, CAPTURE ? 0x1p-16f : 0x1p7f, active * HEAD_DIM);
                 AscendC::Mul(product, key, rowScale, 64, active, {1, 1, 0, 16, 16, 1});
                 AscendC::Mul(product[64], key[64], rowScale, 64, active, {1, 1, 0, 16, 16, 1});
                 AscendC::PipeBarrier<PIPE_V>();
@@ -1446,8 +1485,8 @@ public:
                 AscendC::Mul(left, left, exponent, count);
                 AscendC::Div(right, right, exponent, count);
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Muls(left, left, 1.0f / 65536.0f, count);
-                AscendC::Muls(right, right, 1.0f / 65536.0f, count);
+                AscendC::Muls(left, left, CAPTURE ? 0x1p-16f : 0x1p7f, count);
+                AscendC::Muls(right, right, CAPTURE ? 0x1p-16f : 0x1p7f, count);
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Mul(product, left, key, count);
                 AscendC::PipeBarrier<PIPE_V>();
