@@ -35,8 +35,8 @@ def _dispatcher():
 # Lowest torch whose stable runtime symbols the launcher was verified against.
 # Keep in sync with MIN_TORCH in scripts/npu_compat.py.
 _MIN_TORCH = "2.7.1"
-# KDA chunked forward 的 K/V 只交付两档且必须同档：K=V=64 或 K=V=128。
-# 混合档（K=64/V=128 等）与其它取值都不支持，与 aclnn L2 校验保持一致。
+# Map logical (K, V) to a supported square tile on A2/A3.
+_KDA_FWD_PAD_DIM = {(60, 60): 64, (64, 32): 64, (100, 100): 128}
 _KDA_FWD_SUPPORTED_KV_DIMS = frozenset({64, 128})
 _loaded_path: str | None = None
 # ctypes handle of the loaded launcher; see _launcher_lib.
@@ -1461,11 +1461,68 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale, chunk_size=64, *,
                       # 不传（None）就是空槽，接口不报错、老行为不变。
                       q_hat_out=None, k_hat_out=None, q_rstd_out=None,
                       k_rstd_out=None, beta_eff_out=None):
-    """KDA forward. KV256 C64 uses the A2/A3 three-stage implementation."""
-    if (getattr(k, "ndim", 0) in (3, 4) and getattr(v, "ndim", 0) in (3, 4)
-            and k.shape[-1] == 256 and v.shape[-1] == 256):
-        return _npu_chunk_kda_fwd_256(**locals())
+    """KDA forward with separate Arch22 routes for small KV and KV256."""
+    if getattr(k, "ndim", 0) in (3, 4) and getattr(v, "ndim", 0) in (3, 4):
+        if k.shape[-1] == 256 and v.shape[-1] == 256:
+            return _npu_chunk_kda_fwd_256(**locals())
+        if chunk_size == 64 and (k.shape[-1], v.shape[-1]) in _KDA_FWD_PAD_DIM:
+            return _chunk_kda_fwd_padded(**locals())
     return _npu_chunk_kda_fwd_base(**locals())
+
+
+def _chunk_kda_fwd_padded(q, k, v, g, *, initial_state, dt_bias, state_v_first, **options):
+    """Run one existing C64 forward with zero-extended feature dimensions."""
+    import torch
+    from torch.nn.functional import pad
+
+    from ._kda_policy import _is_kda_bwd_arch22
+
+    if not _is_kda_bwd_arch22(q):
+        raise RuntimeError("npu_chunk_kda_fwd: small KV requires A2/A3")
+    if q.dtype not in (torch.float16, torch.bfloat16) or k.dtype != q.dtype or v.dtype != q.dtype:
+        raise RuntimeError("npu_chunk_kda_fwd: small KV requires matching FP16 or BF16 q/k/v")
+    kd, vd = k.shape[-1], v.shape[-1]
+    dim = _KDA_FWD_PAD_DIM[kd, vd]
+    # Check logical widths before padding so an invalid input cannot be
+    # mistaken for a valid physical tensor by the native shape checks.
+    if q.shape != k.shape or g.shape != (*v.shape[:-1], kd):
+        raise RuntimeError("npu_chunk_kda_fwd: expected q/k of equal shape and g shaped like v with K channels")
+    rows, cols = (vd, kd) if state_v_first else (kd, vd)
+    if initial_state is not None and initial_state.shape[-2:] != (rows, cols):
+        raise RuntimeError("npu_chunk_kda_fwd: invalid initial_state dimensions for small KV")
+    if any(options[name] is not None for name in
+           ("q_hat_out", "k_hat_out", "q_rstd_out", "k_rstd_out", "beta_eff_out")):
+        raise RuntimeError("npu_chunk_kda_fwd: small KV does not export auxiliary outputs")
+    if (options["use_qk_l2norm_in_kernel"] or options["use_beta_sigmoid_in_kernel"]
+            or (options["use_exp2"] is not None and not options["use_exp2"])):
+        raise RuntimeError("npu_chunk_kda_fwd: small KV requires default norm, beta and exp2 switches")
+
+    if kd != dim:
+        q, k, g = (pad(x, (0, dim - kd)) for x in (q, k, g))
+        if options["use_gate_in_kernel"] and dt_bias is not None:
+            layout = _char_code("npu_chunk_kda_fwd", "layout", options["layout"])
+            heads = v.shape[-2] if layout in (_LAYOUT_CODES["BSND"], _LAYOUT_CODES["TND"]) else v.shape[-3]
+            if dt_bias.shape != (heads * kd,):
+                raise RuntimeError("npu_chunk_kda_fwd: dt_bias must have shape [HV*K]")
+            dt_bias = pad(dt_bias.reshape(heads, kd), (0, dim - kd)).flatten()
+    v = pad(v, (0, dim - vd))
+    state = None if initial_state is None else pad(initial_state, (0, dim - cols, 0, dim - rows))
+    # Keep the caller's scale (defined by logical K) and temporal Aqk/Akk.
+    o, ht, gk, aqk, akk, w, u, qg, kg, v_new, h, _ = _npu_chunk_kda_fwd_base(
+        q=q, k=k, v=v, g=g, initial_state=state, dt_bias=dt_bias,
+        state_v_first=state_v_first, **options)
+
+    def crop(x, width):
+        if x is None or width == dim:
+            return x
+        return x[..., :width].contiguous()
+
+    def crop_state(x):
+        return None if x is None else x[..., :rows, :cols].contiguous()
+
+    return (crop(o, vd), crop_state(ht), crop(gk, kd), aqk, akk, crop(w, kd),
+            crop(u, vd), crop(qg, kd), crop(kg, kd), crop(v_new, vd),
+            crop_state(h), initial_state)
 
 
 def _npu_chunk_kda_fwd_256(q, k, v, g, beta, scale, chunk_size=64, *,
@@ -1546,8 +1603,7 @@ def _npu_chunk_kda_fwd_base(q, k, v, g, beta, scale, chunk_size=64, *,
             "npu_chunk_kda_fwd: epsilon must be a positive finite number.")
     import torch
 
-    # K/V 档位：只支持 K=V=64 与 K=V=128，混合档与其它取值都拒绝。单列一条
-    # 判据而不是交给 L2，是为了让两条后端在 Python 侧就给出同一句话。
+    # This entry receives physical dimensions after the small-KV adapter.
     key_dim = int(k.shape[-1])
     value_dim = int(v.shape[-1])
     if key_dim != value_dim or key_dim not in _KDA_FWD_SUPPORTED_KV_DIMS:

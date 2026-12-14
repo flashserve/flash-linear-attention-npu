@@ -9,6 +9,17 @@
 4. 输入 layout 与输出 layout 解耦。
 5. FwdH 同时服务 KDA 与 GDN，并支持可选 scalar gate、key-wise gate 和 `state_v_first`。
 
+## A2/A3 小 KV 适配
+
+Python 在一次 C64 调用前将 [小 KV](api.md#小-kv-前向) 的特征维补零。新增 K 通道的
+q、k 和初始状态为零，因此不影响点积；新增 V 通道的 v 和状态为零，原有列独立更新。
+使用核内 gate 时，先把一维 `dt_bias` 还原为每个 head 一行，再逐行补零。
+序列边界、chunk 索引和调用方指定的 scale 保持不变。
+
+返回时按 K 裁剪 `gk/w/qg/kg`，按 V 裁剪 `o/u/v_new`。状态 `ht/h` 按
+`state_v_first` 决定末两维的顺序。保留时间维矩阵 `Aqk/Akk`、未请求的空槽和
+调用方原始的 `initial_state` 对象。
+
 ## L2 调度
 
 ```text

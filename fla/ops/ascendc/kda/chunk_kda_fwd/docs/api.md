@@ -172,9 +172,25 @@ fla-org 的 `l2norm_fwd` → `save_for_backward` → `l2norm_bwd` 一致。配�
 可选传），调用方可以自行编排 `Prepare -> ChunkFwdH -> ChunkKdaFwdFinalize` 并直接取用这些
 保存值。
 
-输入维度契约：`K/V` 只支持 `K=V=64` 与 `K=V=128` 两档，混合档（如 `K=64,V=128`）与其它
-取值（含 `V=256`）都在参数校验阶段返回 `ACLNN_ERR_PARAM_INVALID`，报错文本会打印实际的
-`Kdim/Vdim`；Python 入口在发起调用前给出同一条约束说明。
+### 小 KV 前向
+
+A2/A3 的 Python 整体前向在 `chunk_size=64` 时支持以下额外规格。直接调用 aclnn 或
+独立子算子的维度限制保持不变。KV256 仍走原有独立路径。
+
+| 输入 K×V | 复用规格 | 补零维度 |
+| --- | --- | --- |
+| 60×60 | 64×64 | K、V |
+| 64×32 | 64×64 | V |
+| 100×100 | 128×128 | K、V |
+
+Q/K/V 使用相同的 FP16 或 BF16。传入原始 K 对应的 `scale`，例如 K=60 时可用
+`60**-0.5`。支持已激活的 gate 和核内 gate，`dt_bias` 按原始 `HV*K` 传入。
+保持 `use_qk_l2norm_in_kernel=False`、`use_beta_sigmoid_in_kernel=False`、
+`allow_neg_eigval=False`、`use_exp2=True`，不传五个可选的反向辅助输出。
+保存模式和重算模式均按上表的 12 槽约定返回，输出、状态及缓存使用输入的逻辑维度。
+补零、裁剪可能增加临时内存和拷贝。
+
+### 空输入
 
 空 tensor 契约：`B` 或序列长度（TND/NTD 为总 token 数）为 0 时同样在参数校验阶段返回
 `ACLNN_ERR_PARAM_INVALID`，报错文本会指明是 batch 维还是序列维为 0；host 侧不会把空

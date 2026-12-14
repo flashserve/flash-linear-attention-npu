@@ -131,8 +131,8 @@ Python 入口 `fla_npu.ops.ascendc.chunk_kda_fwd` 通过关键字参数
 ## 支持范围
 
 - A2 (`ascend910b`)、A3 (`ascend910_93`)、A5 (`ascend950`)。
-- `K/V` 只支持两档且必须同档：`K=V=64` 或 `K=V=128`。混合档（如 `K=64,V=128`）
-  与其它取值（含 `V=256`）都不支持，会在参数校验阶段返回 `ACLNN_ERR_PARAM_INVALID`。
+- `chunk_size=64` 的基础规格为 `K=V=64` 和 `K=V=128`。A2/A3 还支持 KV256，
+  Python 入口另支持 [60×60、64×32、100×100](docs/api.md#小-kv-前向)。
 - `chunk_size` 支持 `64` 和 `32`。chunk32 仅走 Ascend950 的 arch35 融合路径，要求
   BF16 q/k/v、`K=V=128`、safe gate、核内 q/k L2 normalization 和 beta sigmoid；
   支持 GVA、dense/varlen、尾块及 initial/final state，不导出 recompute 中间态。
