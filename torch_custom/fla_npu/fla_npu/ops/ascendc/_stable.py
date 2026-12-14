@@ -2430,12 +2430,13 @@ def npu_chunk_kda_bwd(q, k, v, beta, gk, Aqk, Akk, w, qg, kg, v_new, h, d_o,
 
     use_gate_in_kernel = _optional_bool(use_gate_in_kernel, True)
     arch22 = _is_kda_bwd_arch22(q)
-    target_kv256 = (
+    allow_gate_off = (
         arch22 and getattr(q, "ndim", 0) in (3, 4)
         and getattr(v, "ndim", 0) == q.ndim
-        and q.shape[-1] == 256 and v.shape[-1] == 256
+        and q.shape[-1] == v.shape[-1]
+        and q.shape[-1] in (64, 128, 256)
     )
-    if not use_gate_in_kernel and not target_kv256:
+    if not use_gate_in_kernel and not allow_gate_off:
         raise ValueError("npu_chunk_kda_bwd: use_gate_in_kernel must be True.")
 
     if arch22:
