@@ -11,10 +11,13 @@
 
 namespace KdaPrepare::Arch22::Small {
 
-// Small keys only. Bits 0..7 identify the variant, 8..15 encode K,
-// 16..23 encode V, 24..30 encode rows (1..64), bit 31 selects adaptive scoring.
-KDA_SMALL_HD constexpr uint32_t PackVariant(uint32_t k, uint32_t v, uint32_t rows, bool adaptive) {
-    return 2U | (k << 8) | (v << 16) | (rows << 24) | (uint32_t(adaptive) << 31);
+// Small keys only. Bits 0..6 carry the 7-bit optional output mask and bit 7
+// (0x80) flags its presence; bits 8..15 encode K, 16..23 encode V,
+// 24..30 encode rows (1..64), bit 31 selects adaptive scoring.
+KDA_SMALL_HD constexpr uint32_t PackVariant(uint32_t k, uint32_t v, uint32_t rows,
+                                            bool adaptive, uint32_t outMask = 0x7FU) {
+    return 0x80U | (outMask & 0x7FU) | (k << 8) | (v << 16) | (rows << 24) |
+           (uint32_t(adaptive) << 31);
 }
 KDA_SMALL_HD constexpr uint32_t KeyDim(uint32_t v) { return (v >> 8) & 255U; }
 KDA_SMALL_HD constexpr uint32_t ValueDim(uint32_t v) { return (v >> 16) & 255U; }

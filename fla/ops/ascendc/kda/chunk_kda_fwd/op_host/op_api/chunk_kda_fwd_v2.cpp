@@ -264,25 +264,26 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
     const aclTensor *kgCompute =
         ReuseOrAlloc(args.kgOut, valueMatrix(args.kDim), cacheType, executor);
     const aclTensor *qgScaledCompute = AllocTensor(executor, valueMatrix(args.kDim), cacheType);
-    const bool allocAux = needBackwardAux && !kv256;
+    const bool generalPrep = kv256 || privateFp32 || cacheType == DataType::DT_FLOAT;
+    const bool allocAux = needBackwardAux && !generalPrep;
     const aclTensor *qHatCompute =
-        (allocAux || (kv256 && args.qHatOut != nullptr))
+        (allocAux || (generalPrep && args.qHatOut != nullptr))
             ? ReuseOrAlloc(args.qHatOut, qkMatrix(), cacheType, executor)
             : nullptr;
     const aclTensor *kHatCompute =
-        (allocAux || (kv256 && args.kHatOut != nullptr))
+        (allocAux || (generalPrep && args.kHatOut != nullptr))
             ? ReuseOrAlloc(args.kHatOut, qkMatrix(), cacheType, executor)
             : nullptr;
     const aclTensor *qRstdCompute =
-        (allocAux || (kv256 && args.qRstdOut != nullptr))
+        (allocAux || (generalPrep && args.qRstdOut != nullptr))
             ? ReuseOrAlloc(args.qRstdOut, qkScalar(), DataType::DT_FLOAT, executor)
             : nullptr;
     const aclTensor *kRstdCompute =
-        (allocAux || (kv256 && args.kRstdOut != nullptr))
+        (allocAux || (generalPrep && args.kRstdOut != nullptr))
             ? ReuseOrAlloc(args.kRstdOut, qkScalar(), DataType::DT_FLOAT, executor)
             : nullptr;
     const aclTensor *betaEffCompute =
-        (allocAux || (kv256 && args.betaEffOut != nullptr))
+        (allocAux || (generalPrep && args.betaEffOut != nullptr))
             ? ReuseOrAlloc(args.betaEffOut, valueScalar(), DataType::DT_FLOAT, executor)
             : nullptr;
     if (!(gkCompute != nullptr && aqkCompute != nullptr && wCompute != nullptr &&
@@ -291,11 +292,11 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
                    (!allocAux || (qHatCompute != nullptr && kHatCompute != nullptr &&
                                   qRstdCompute != nullptr && kRstdCompute != nullptr &&
                                   betaEffCompute != nullptr)) &&
-                   (!(kv256 && args.qHatOut != nullptr) || qHatCompute != nullptr) &&
-                   (!(kv256 && args.kHatOut != nullptr) || kHatCompute != nullptr) &&
-                   (!(kv256 && args.qRstdOut != nullptr) || qRstdCompute != nullptr) &&
-                   (!(kv256 && args.kRstdOut != nullptr) || kRstdCompute != nullptr) &&
-                   (!(kv256 && args.betaEffOut != nullptr) || betaEffCompute != nullptr) &&
+                   (!(generalPrep && args.qHatOut != nullptr) || qHatCompute != nullptr) &&
+                   (!(generalPrep && args.kHatOut != nullptr) || kHatCompute != nullptr) &&
+                   (!(generalPrep && args.qRstdOut != nullptr) || qRstdCompute != nullptr) &&
+                   (!(generalPrep && args.kRstdOut != nullptr) || kRstdCompute != nullptr) &&
+                   (!(generalPrep && args.betaEffOut != nullptr) || betaEffCompute != nullptr) &&
                    (!needSavedQ || qgCompute != nullptr))) {
         OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: ChunkKdaFwdV2: failed to allocate Prepare output tensors.", __func__);
         return ACLNN_ERR_INNER_NULLPTR;
@@ -376,7 +377,7 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
         computeStateVFirst ? args.kDim : args.vDim});
     const aclTensor *hCompute = nullptr;
     bool hReusedPublic = false;
-    if (kv256 && !adaptState && args.hOut != nullptr && IsContiguous(args.hOut) &&
+    if (generalPrep && !adaptState && args.hOut != nullptr && IsContiguous(args.hOut) &&
         args.hOut->GetDataType() == cacheType) {
         if (args.hOut->GetViewShape() == hShape) {
             NormalizeTensorMeta(args.hOut);

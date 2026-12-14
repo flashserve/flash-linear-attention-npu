@@ -28,24 +28,27 @@ class Resident128Bounds {
         V();
     }
     __aicore__ inline bool AllNaturalRange(uint32_t total,float upper) {
-        for(uint32_t start=0;start<total;start+=Tile) {
-            const uint32_t count=total-start<Tile?total-start:Tile;
-            auto lo=factor_.ReinterpretCast<uint32_t>();
-            auto hi=factor_[128].ReinterpretCast<uint32_t>();
-            Duplicate(lo,uint32_t(0),Tile/32);
-            Duplicate(hi,uint32_t(0),Tile/32);V();
-            Compares(lo.ReinterpretCast<uint8_t>(),dma_[start],-4096.0F,CMPMODE::GE,count);V();
-            Compares(hi.ReinterpretCast<uint8_t>(),dma_[start],upper,CMPMODE::LE,count);V();
-            // c220 count-form And is intrinsically int16; use uint16 so
-            // count is exactly two halfwords for each valid mask word.
+        const uint32_t first=total<Tile?total:Tile;
+        auto lo=factor_.ReinterpretCast<uint32_t>();
+        auto hi=factor_[128].ReinterpretCast<uint32_t>();
+        Duplicate(lo,uint32_t(0),256);V();
+        Compares(lo.ReinterpretCast<uint8_t>(),dma_,-4096.0F,CMPMODE::GE,first);
+        Compares(hi.ReinterpretCast<uint8_t>(),dma_,upper,CMPMODE::LE,first);V();
+        And(lo.ReinterpretCast<uint16_t>(),lo.ReinterpretCast<uint16_t>(),
+            hi.ReinterpretCast<uint16_t>(),int32_t(first/16));V();
+        if(total>Tile) {
+            const uint32_t rem=total-Tile;
+            auto lo1=factor_[256].ReinterpretCast<uint32_t>();
+            auto hi1=factor_[384].ReinterpretCast<uint32_t>();
+            Duplicate(lo1,uint32_t(0),256);V();
+            Compares(lo1.ReinterpretCast<uint8_t>(),dma_[Tile],-4096.0F,CMPMODE::GE,rem);
+            Compares(hi1.ReinterpretCast<uint8_t>(),dma_[Tile],upper,CMPMODE::LE,rem);V();
+            And(lo1.ReinterpretCast<uint16_t>(),lo1.ReinterpretCast<uint16_t>(),
+                hi1.ReinterpretCast<uint16_t>(),int32_t(rem/16));V();
             And(lo.ReinterpretCast<uint16_t>(),lo.ReinterpretCast<uint16_t>(),
-                hi.ReinterpretCast<uint16_t>(),int32_t(count/16));V();
-            // Upper's last AND read has retired. All retires lower's Cast
-            // before factor becomes ReduceMax scratch. Stop at this tile
-            // when either bound is false; never process a later tile.
-            if(!MaskWords::All(factor_,small_,count/32,vs_))return false;
+                lo1.ReinterpretCast<uint16_t>(),int32_t(rem/16));V();
         }
-        return true;
+        return MaskWords::All(factor_,small_,first/32,vs_);
     }
     __aicore__ inline float MaxValue(LocalTensor<float> src,uint32_t count) {
         ReduceMax(small_[128],src,factor_,count);
@@ -66,19 +69,36 @@ public:
         Muls(dma_,g_,exp2_?0.6931471805599453F:1.0F,total);V();
         if(!AllNaturalRange(total,upper))return false;
 
-        CopyBits(cache_,g_,K);
-        for(uint32_t row=1;row<rows;++row) {
-            // Same left-to-right Min operands and FP32 ordering as Bounds.
-            Min(cache_[row*K],cache_[(row-1)*K],g_[row*K],K);V();
+        if(rows==64) {
+            CopyBits(cache_,g_,64*K);
+            BinaryRepeatParams local{1,1,1,128,128,128};
+            for(uint32_t r=1;r<8;++r) {
+                Min(cache_[r*K],cache_[r*K],cache_[(r-1)*K],64,8,local);
+                Min(cache_[r*K+64],cache_[r*K+64],cache_[(r-1)*K+64],64,8,local);
+                V();
+            }
+            for(uint32_t b=1;b<8;++b) {
+                const uint32_t last=(b+1)*8-1,prev=b*8-1;
+                Min(cache_[last*K],cache_[last*K],cache_[prev*K],K);V();
+            }
+            BinaryRepeatParams carry{1,1,1,16,16,0};
+            for(uint32_t b=1;b<8;++b) {
+                const uint32_t first=b*8,prev=first-1;
+                Min(cache_[first*K],cache_[first*K],cache_[prev*K],64,7,carry);
+                Min(cache_[first*K+64],cache_[first*K+64],cache_[prev*K+64],64,7,carry);
+                V();
+            }
+        } else {
+            CopyBits(cache_,g_,K);
+            for(uint32_t row=1;row<rows;++row) {
+                Min(cache_[row*K],cache_[(row-1)*K],g_[row*K],K);V();
+            }
         }
         Sub(dma_,g_,cache_,total);V();
         if(exp2_) { Muls(dma_,dma_,0.6931471805599453F,total);V(); }
-        for(uint32_t start=0;start<total;start+=Tile) {
-            const uint32_t count=total-start<Tile?total-start:Tile;
-            if(!(MaxValue(dma_[start],count)<=recovery))return false;
-        }
-        // The last real row is included above, with exactly the same
-        // Sub/Muls values as the original separate kgSafe check.
+        const uint32_t blocks=total/64;
+        WholeReduceMax(small_,dma_,64,blocks,1,1,8,ReduceOrder::ORDER_ONLY_VALUE);V();
+        if(!(MaxValue(small_,blocks)<=recovery))return false;
         V();return true;
     }
 
@@ -93,16 +113,20 @@ public:
                                     uint32_t begin,uint32_t count) {
         const uint32_t end=begin+count;
         auto prefix=raw[(end-1-bandBegin)*K];
-        auto query=dma_,temporary=dma_[K];
-        CopyBits(query,g_[begin*K],K);
-        for(uint32_t row=begin+1;row<end;++row) {
-            Max(temporary,query,g_[row*K],K);V();
-            auto old=query;query=temporary;temporary=old;
+        LocalTensor<float> query=g_[begin*K];
+        if(count>1) {
+            uint32_t half=count>>1;
+            Max(dma_,g_[begin*K],g_[(begin+half)*K],half*K);V();
+            for(half>>=1;half>=1;half>>=1) {
+                Max(dma_,dma_,dma_[half*K],half*K);V();
+            }
+            query=dma_;
         }
+        auto temporary=dma_[K];
         Sub(temporary,query,prefix,K);V();
         if(exp2_) { Muls(temporary,temporary,0.6931471805599453F,K);V(); }
         const float span=MaxValue(temporary,K);
-        Muls(small_[512],query,0.5F,K);V();
+        Muls(small_[512],query,0.5F,K);
         Muls(temporary,prefix,0.5F,K);V();
         Add(small_[512],small_[512],temporary,K);V();
         // The prefix-band read has retired before Kminus's DMA reuse and

@@ -9,15 +9,16 @@ using namespace AscendC;
 // Anchor's last Vector/Scalar consumer has retired. DMA owns >=8KiB.
 __aicore__ inline void Compute(LocalTensor<float> q,LocalTensor<float> v,
     LocalTensor<float> g,LocalTensor<float> kh,LocalTensor<float> anchor,
-    LocalTensor<float> dma,uint32_t count,bool exp2) {
+    LocalTensor<float> dma,uint32_t count,uint32_t kp,bool exp2) {
     if(!count)return;
     // All block strides1 preserve64 distinct features. Only anchor's
-    // repeat stride is0; dst/G advance128 floats (16 blocks) per row.
-    BinaryRepeatParams rows{1,1,1,16,16,0};
+    // repeat stride is0; dst/G advance kp floats (kp/8 blocks) per row.
+    const uint8_t rowStep=static_cast<uint8_t>(kp/8);
+    BinaryRepeatParams rows{1,1,1,rowStep,rowStep,0};
     Sub(dma,g,anchor,uint64_t(64),static_cast<uint8_t>(count),rows);
-    Sub(dma[64],g[64],anchor[64],uint64_t(64),static_cast<uint8_t>(count),rows);
+    if(kp==128)Sub(dma[64],g[64],anchor[64],uint64_t(64),static_cast<uint8_t>(count),rows);
     PipeBarrier<PIPE_V>();
-    const uint32_t real=count*128;
+    const uint32_t real=count*kp;
     if(exp2){Muls(dma,dma,0.6931471805599453F,real);PipeBarrier<PIPE_V>();}
     Exp(dma,dma,real);PipeBarrier<PIPE_V>();
     Mul(q,q,dma,real);PipeBarrier<PIPE_V>();

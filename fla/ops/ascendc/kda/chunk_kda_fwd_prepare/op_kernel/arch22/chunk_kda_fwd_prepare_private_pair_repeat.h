@@ -63,12 +63,12 @@ class GateScanPairRepeat {
         Add(sum_,hi_[lhs],hi_[rhs],uint64_t(64),repeats,hh);Barrier();
         Sub(virtualB_,sum_,hi_[lhs],uint64_t(64),repeats,th);Barrier();
         Sub(error_,sum_,virtualB_,uint64_t(64),repeats,tt);Barrier();
-        Sub(error_,hi_[lhs],error_,uint64_t(64),repeats,ht);Barrier();
-        Sub(virtualB_,hi_[rhs],virtualB_,uint64_t(64),repeats,rh);Barrier();
-        Add(error_,error_,virtualB_,uint64_t(64),repeats,tt);Barrier();
+        Sub(error_,hi_[lhs],error_,uint64_t(64),repeats,ht);
+        Sub(virtualB_,hi_[rhs],virtualB_,uint64_t(64),repeats,rh);
         Add(lo_[dst],lo_[lhs],lo_[rhs],uint64_t(64),repeats,ll);Barrier();
-        Add(lo_[dst],lo_[dst],error_,uint64_t(64),repeats,lt);Barrier();
+        Add(error_,error_,virtualB_,uint64_t(64),repeats,tt);
         Adds(hi_[dst],sum_,0.0F,uint64_t(64),repeats,copy);Barrier();
+        Add(lo_[dst],lo_[dst],error_,uint64_t(64),repeats,lt);Barrier();
     }
 
     __aicore__ inline void Compensated() {
@@ -92,13 +92,14 @@ public:
     }
     __aicore__ inline void Run(LocalTensor<float> g,bool compensated,
                                uint32_t paddedKeyDim) {
+        const uint8_t rowBlocks=static_cast<uint8_t>(paddedKeyDim/8);
         for(uint32_t feature=0;feature<paddedKeyDim;feature+=64) {
-            for(uint32_t row=0;row<64;++row)
-                Adds(hi_[row*64],g[row*paddedKeyDim+feature],0.0F,64);
+            Copy(hi_.ReinterpretCast<uint32_t>(),g[feature].ReinterpretCast<uint32_t>(),
+                 static_cast<uint64_t>(64),static_cast<uint8_t>(64),{1,1,8,rowBlocks});
             Barrier();
             if(compensated)Compensated(); else Fast();
-            for(uint32_t row=0;row<64;++row)
-                Adds(g[row*paddedKeyDim+feature],hi_[row*64],0.0F,64);
+            Copy(g[feature].ReinterpretCast<uint32_t>(),hi_.ReinterpretCast<uint32_t>(),
+                 static_cast<uint64_t>(64),static_cast<uint8_t>(64),{1,1,rowBlocks,8});
             Barrier();
         }
     }

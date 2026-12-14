@@ -55,67 +55,6 @@ class CubeStage {
         p.dilationFilterW=1;p.dilationFilterH=1;p.enTranspose=true;
         LoadData(dst,src,p);
     }
-    __aicore__ inline void LoadB64(LocalTensor<float> dst,LocalTensor<float> src) {
-        LoadData3DParamsV2<float> p{};
-        p.l1H=1;p.l1W=64;p.channelSize=64;
-        p.kExtension=64;p.mExtension=64;p.kStartPt=0;p.mStartPt=0;
-        p.strideW=1;p.strideH=1;p.filterW=1;p.filterH=1;
-        p.dilationFilterW=1;p.dilationFilterH=1;p.enTranspose=true;
-        LoadData(dst,src,p);
-    }
-    __aicore__ inline void ProductPair(const Work &work,uint32_t slot,
-                                        uint32_t left,uint32_t right,
-                                        uint64_t relay,bool finalUpdate,
-                                        bool addIdentity) {
-        WaitFlag<HardEvent::FIX_M>(cFree_);
-        for(uint32_t lane=0;lane<2;++lane) {
-            if(!work.active[lane])continue;
-            WaitFlag<HardEvent::M_MTE1>(abFree_[lane]);
-            auto A=la_.Get<float>()[lane*4096];
-            auto B=lb_.Get<float>()[lane*8192];
-            LoadA64(A,L1(lane,left));
-            LoadB64(B,L1(lane,right));
-            LoadsReady();
-            MmadParams mm{};mm.m=64;mm.n=64;mm.k=64;
-            mm.cmatrixInitVal=true;
-            Mmad(lc_.Get<float>()[lane*4096],A,B,mm);
-            if(addIdentity) {
-                // Accumulate X*I in the same FP32 L0C. Reusing B requires
-                // retiring the first MMAD's final B consumer first.
-                SetFlag<HardEvent::M_MTE1>(abFree_[lane]);
-                WaitFlag<HardEvent::M_MTE1>(abFree_[lane]);
-                LoadB64(B,L1(lane,l1Layout_.identity));
-                LoadsReady();
-                mm.cmatrixInitVal=false;
-                Mmad(lc_.Get<float>()[lane*4096],A,B,mm);
-            }
-            SetFlag<HardEvent::M_MTE1>(abFree_[lane]);
-        }
-        MatrixReady();
-        for(uint32_t lane=0;lane<2;++lane) {
-            if(!work.active[lane])continue;
-            auto C=lc_.Get<float>()[lane*4096];
-            auto fp=FixpipeParamsV220(64,64,64,64,false);
-            fp.quantPre=QuantMode_t::NoQuant;
-            Fixpipe<float,float,CFG_ROW_MAJOR>(
-                Gm<float>(a_.workspace+Base(slot,lane)+relay),C,fp);
-            if(finalUpdate) {
-                Fixpipe<float,float,CFG_ROW_MAJOR>(
-                    Gm<float>(a_.workspace+Base(slot,lane)+record_.x),C,fp);
-                if(a_.tiling.outputMode!=0 && a_.akk!=nullptr) {
-                    auto publicFp=FixpipeParamsV220(64,work.rows,64,64,false);
-                    publicFp.quantPre=QuantMode_t::NoQuant;
-                    auto dst=Gm<float>(a_.akk,Out(a_.tiling,work,work.head[lane],
-                                                  a_.tiling.valueHeadNum,64));
-                    Fixpipe<float,float,CFG_ROW_MAJOR>(dst,C,publicFp);
-                }
-            }
-        }
-        SetFlag<HardEvent::FIX_M>(cFree_);
-        // A2/A3 FP32 C cannot be relayed directly to L1. This fence is the
-        // explicit producer/consumer boundary before the next ND2NZ MTE2.
-        PipeBarrier<PIPE_ALL>();
-    }
     __aicore__ inline void AdaptiveScores(uint32_t lane,uint32_t slot,uint64_t mask) {
         const auto &t=a_.tiling;
         const uint64_t base=Base(slot,lane);
@@ -130,8 +69,8 @@ class CubeStage {
             if(!(mask&(uint64_t{1}<<last)))continue;
             const uint32_t end=last+1,len=end-begin,n=((end+15)/16)*16;
             WaitFlag<HardEvent::MTE1_MTE2>(adaptiveL1Free_);
-            // Target9.2 probe verified tail rows and both Q/K physical halves.
-            CopyNz(l1a,zero,32,kp_,kp_);PipeBarrier<PIPE_MTE2>();
+            // Only zero L1A when the adaptive group has fewer than 16 rows.
+            if(len<16) { CopyNz(l1a,zero,32,kp_,kp_);PipeBarrier<PIPE_MTE2>(); }
             Nd2NzParams pack{};pack.ndNum=1;pack.nValue=len;pack.dValue=kp_;
             pack.srcDValue=kp_;pack.dstNzNStride=1;pack.dstNzC0Stride=32;
             const uint64_t src=static_cast<uint64_t>(begin)*kp_;
@@ -141,6 +80,7 @@ class CubeStage {
             CopiesReady(0);
             WaitFlag<HardEvent::FIX_M>(cFree_);
             WaitFlag<HardEvent::M_MTE1>(abFree_[0]);
+            WaitFlag<HardEvent::M_MTE1>(abFree_[1]);
             LoadData2DParams ap{};ap.repeatTimes=kp_/8;ap.srcStride=2;
             auto A=la_.Get<float>();auto B=lb_.Get<float>();auto C=lc_.Get<float>();
             LoadData(A,l1a,ap);LoadData(A[16*kp_],l1a[128],ap);
@@ -153,7 +93,9 @@ class CubeStage {
             LoadsReady();
             MmadParams mm{};mm.m=32;mm.n=n;mm.k=kp_;mm.cmatrixInitVal=true;
             Mmad(C,A,B,mm);
-            SetFlag<HardEvent::M_MTE1>(abFree_[0]);MatrixReady();
+            SetFlag<HardEvent::M_MTE1>(abFree_[0]);
+            SetFlag<HardEvent::M_MTE1>(abFree_[1]);
+            MatrixReady();
             const uint64_t raw=base+record_.raw+RawBand(begin/16)+
                 static_cast<uint64_t>(begin%16)*64*4;
             auto fp=FixpipeParamsV220(n,len,32,64,false);fp.quantPre=QuantMode_t::NoQuant;
@@ -220,6 +162,7 @@ public:
             CopiesReady(0);
             WaitFlag<HardEvent::FIX_M>(cFree_);
             WaitFlag<HardEvent::M_MTE1>(abFree_[0]);
+            WaitFlag<HardEvent::M_MTE1>(abFree_[1]);
             LoadData2DParams aPack{};
             aPack.repeatTimes=kp_/8;aPack.srcStride=2;
             auto A=la_.Get<float>();
@@ -236,6 +179,7 @@ public:
             auto C=lc_.Get<float>();
             Mmad(C,A,B,mm);
             SetFlag<HardEvent::M_MTE1>(abFree_[0]);
+            SetFlag<HardEvent::M_MTE1>(abFree_[1]);
             MatrixReady();
             auto fp=FixpipeParamsV220(n,32,32,64,false);
             fp.quantPre=QuantMode_t::NoQuant;
@@ -245,7 +189,10 @@ public:
         }
         (void)work;
     }
-    __aicore__ inline void InputFree() { PipeBarrier<PIPE_ALL>(); }
+    __aicore__ inline void InputFree() {
+        // Consume Scores' MTE1->MTE2 flag before PreloadRhs writes L1.
+        WaitFlag<HardEvent::MTE1_MTE2>(adaptiveL1Free_);
+    }
     __aicore__ inline void PreloadRhs(const Work &work,uint32_t slot) {
         for(uint32_t lane=0;lane<2;++lane) {
             if(!work.active[lane])continue;
@@ -257,45 +204,14 @@ public:
         }
     }
     __aicore__ inline void Inverse(const Work &work,uint32_t slot) {
+        // Exact FP32 inverse (I - P)^{-1} is solved in UB by Vector::Lower.
+        // Only load record_.x into L1 alongside the in-flight PreloadRhs copies.
         for(uint32_t lane=0;lane<2;++lane) {
             if(!work.active[lane])continue;
-            const uint64_t base=Base(slot,lane);
-            auto p=Gm<float>(a_.workspace+base+record_.p);
-            auto x=Gm<float>(a_.workspace+base+record_.x);
-            CopyNz(L1(lane,l1Layout_.identity),
-                   Gm<float>(a_.workspace+base+record_.identity),64,64,64);
-            CopyNz(L1(lane,l1Layout_.p),p,64,64,64);
-            CopyNz(L1(lane,l1Layout_.x),x,64,64,64);
+            CopyNz(L1(lane,l1Layout_.x),
+                   Gm<float>(a_.workspace+Base(slot,lane)+record_.x),64,64,64);
         }
         CopiesReady(0);
-        // Full 64x64 polynomial establishes the complete normal-path inverse
-        // before W/U. Packed 16-leaf/32-64 merge reduction is the next
-        // performance change; it must preserve this FP32 result.
-        // A full 64-row strict lower triangle has P^64=0. Five squarings
-        // (P^2..P^32) are required; the three-round leaf schedule is only
-        // sufficient after isolating independent 16-row diagonal leaves.
-        uint32_t power=static_cast<uint32_t>(l1Layout_.p);
-        for(uint32_t round=0;round<5;++round) {
-            ProductPair(work,slot,power,power,record_.relay0,false,false);
-            const uint32_t nextPower=power==l1Layout_.p?
-                static_cast<uint32_t>(l1Layout_.pNext):
-                static_cast<uint32_t>(l1Layout_.p);
-            for(uint32_t lane=0;lane<2;++lane) {
-                if(!work.active[lane])continue;
-                auto squared=Gm<float>(a_.workspace+Base(slot,lane)+record_.relay0);
-                CopyNz(L1(lane,nextPower),squared,64,64,64);
-            }
-            CopiesReady(0);
-            ProductPair(work,slot,l1Layout_.x,nextPower,
-                        record_.relay1,round==4,true);
-            for(uint32_t lane=0;lane<2;++lane) {
-                if(!work.active[lane])continue;
-                CopyNz(L1(lane,l1Layout_.x),
-                    Gm<float>(a_.workspace+Base(slot,lane)+record_.relay1),64,64,64);
-            }
-            CopiesReady(0);
-            power=nextPower;
-        }
     }
     __aicore__ inline void Wu(const Work &work,uint32_t slot) {
         // X remains resident in L1 across both K and V products. Each has
@@ -344,8 +260,11 @@ public:
             SetFlag<HardEvent::FIX_M>(cFree_);
         }
     }
-    __aicore__ inline void ResultReady() { PipeBarrier<PIPE_ALL>(); }
-    __aicore__ inline void RetireRecord() { PipeBarrier<PIPE_ALL>(); }
+    __aicore__ inline void ResultReady() {}
+    __aicore__ inline void RetireRecord() {
+        // Publish Wu's final MTE1->MTE2 retirement (also balances empty work).
+        SetFlag<HardEvent::MTE1_MTE2>(adaptiveL1Free_);
+    }
     __aicore__ inline void Drain() {
         WaitFlag<HardEvent::FIX_M>(cFree_);
         WaitFlag<HardEvent::MTE1_MTE2>(adaptiveL1Free_);

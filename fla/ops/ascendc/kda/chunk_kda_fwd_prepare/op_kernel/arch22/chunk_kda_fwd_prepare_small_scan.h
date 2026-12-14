@@ -27,22 +27,26 @@ class GateScan {
         Adds(hi_[dst],sum_,0.0F,64);Barrier();
     }
 
-    __aicore__ inline void Fast() {
-        // Eight independent 8-row local scans. Repeat strides are in 32-byte
-        // units: 8 rows * 64 FP32 / 8 FP32 per unit = 64, within uint8_t.
-        BinaryRepeatParams local{1,1,1,64,64,64};
+    __aicore__ inline void FastInPlace(LocalTensor<float> g,uint32_t paddedKeyDim) {
+        // Eight independent 8-row local scans directly on g (kp=64 or 128).
+        const uint8_t rowBlocks=static_cast<uint8_t>(paddedKeyDim/8);
+        const uint8_t block8=static_cast<uint8_t>(8U*rowBlocks);
+        BinaryRepeatParams local{1,1,1,block8,block8,block8};
         for(uint32_t r=1;r<8;++r) {
-            Add(hi_[r*64],hi_[r*64],hi_[(r-1)*64],64,8,local);
+            for(uint32_t f=0;f<paddedKeyDim;f+=64)
+                Add(g[r*paddedKeyDim+f],g[r*paddedKeyDim+f],g[(r-1)*paddedKeyDim+f],64,8,local);
             Barrier();
         }
         for(uint32_t b=1;b<8;++b) {
             const uint32_t last=(b+1)*8-1,previous=b*8-1;
-            Add(hi_[last*64],hi_[last*64],hi_[previous*64],64);Barrier();
+            Add(g[last*paddedKeyDim],g[last*paddedKeyDim],g[previous*paddedKeyDim],paddedKeyDim);
+            Barrier();
         }
-        BinaryRepeatParams carry{1,1,1,8,8,0};
+        BinaryRepeatParams carry{1,1,1,rowBlocks,rowBlocks,0};
         for(uint32_t b=1;b<8;++b) {
             const uint32_t first=b*8,previous=first-1;
-            Add(hi_[first*64],hi_[first*64],hi_[previous*64],64,7,carry);
+            for(uint32_t f=0;f<paddedKeyDim;f+=64)
+                Add(g[first*paddedKeyDim+f],g[first*paddedKeyDim+f],g[previous*paddedKeyDim+f],64,7,carry);
             Barrier();
         }
     }
@@ -69,13 +73,18 @@ public:
     }
     __aicore__ inline void Run(LocalTensor<float> g,bool compensated,
                                uint32_t paddedKeyDim) {
+        if(!compensated) {
+            FastInPlace(g,paddedKeyDim);
+            return;
+        }
+        const uint8_t rowBlocks=static_cast<uint8_t>(paddedKeyDim/8);
         for(uint32_t feature=0;feature<paddedKeyDim;feature+=64) {
-            for(uint32_t row=0;row<64;++row)
-                Adds(hi_[row*64],g[row*paddedKeyDim+feature],0.0F,64);
+            Copy(hi_.ReinterpretCast<uint32_t>(),g[feature].ReinterpretCast<uint32_t>(),
+                 static_cast<uint64_t>(64),static_cast<uint8_t>(64),{1,1,8,rowBlocks});
             Barrier();
-            if(compensated)Compensated(); else Fast();
-            for(uint32_t row=0;row<64;++row)
-                Adds(g[row*paddedKeyDim+feature],hi_[row*64],0.0F,64);
+            Compensated();
+            Copy(g[feature].ReinterpretCast<uint32_t>(),hi_.ReinterpretCast<uint32_t>(),
+                 static_cast<uint64_t>(64),static_cast<uint8_t>(64),{1,1,rowBlocks,8});
             Barrier();
         }
     }

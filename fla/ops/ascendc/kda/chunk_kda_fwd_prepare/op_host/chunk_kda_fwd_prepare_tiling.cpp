@@ -721,22 +721,23 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
     tiling.set_betaMode(betaMode);
     tiling.set_gateMode(gateMode);
     tiling.set_outputMode(outputMode);
-    uint32_t kv256OutMask = 0U;
-    if (useSl2) {
+    uint32_t optOutMask = 0U;
+    if (useSl2 || useSmall) {
         // Output indices: 2=akk, 5=qg, 8=q_hat, 9=k_hat, 10=q_rstd, 11=k_rstd, 12=beta_eff.
         const size_t optOutIdx[7] = {2, 5, 8, 9, 10, 11, 12};
         for (uint32_t bit = 0; bit < 7; ++bit) {
             const auto *outShape = context->GetOutputShape(optOutIdx[bit]);
             if (outShape != nullptr && outShape->GetOriginShape().GetShapeSize() > 0) {
-                kv256OutMask |= (1U << bit);
+                optOutMask |= (1U << bit);
             }
         }
     }
-    // KV256 retains the 0x100 presence mask. Small keys 11/13 use a
-    // distinct payload in the same wire field; legacy keys still receive 0.
+    // KV256 retains the 0x100 presence mask. Small keys 11/13 pack the 7-bit
+    // mask in bits 0..6 with 0x80 presence flag; legacy keys still receive 0.
     const uint32_t variant = useSmall ? KdaPrepare::Arch22::Small::PackVariant(
-        scheduleContext.keyDim, scheduleContext.valueDim, maxChunkRows, scheduleContext.adaptiveSmall)
-        : (useSl2 ? (0x100U | kv256OutMask) : 0U);
+        scheduleContext.keyDim, scheduleContext.valueDim, maxChunkRows,
+        scheduleContext.adaptiveSmall, optOutMask)
+        : (useSl2 ? (0x100U | optOutMask) : 0U);
     tiling.set_pipelineVariant(variant);
     tiling.set_useExp2(*useExp2Ptr);
 

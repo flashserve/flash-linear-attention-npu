@@ -132,10 +132,10 @@ ChunkKdaFwdPrepareOutputs ChunkKdaFwdPrepare(
     // Missing public caches remain private executor tensors on the general path:
     // Prepare needs them between stages even when the caller does not retain them.
     const auto cache = [&](const aclTensor *output, const op::Shape &shape, DataType legacyType) {
-        if (qShape.GetDim(qShape.GetDimNum() - 1) == 256)
+        (void)shape;
+        if (generalPath)
             return OutputOrEmptyDescriptor(output, DataType::DT_FLOAT, executor);
-        if (!generalPath) return OutputOrEmptyDescriptor(output, legacyType, executor);
-        return output != nullptr ? output : executor->AllocTensor(shape, DataType::DT_FLOAT, Format::FORMAT_ND);
+        return OutputOrEmptyDescriptor(output, legacyType, executor);
     };
     const aclTensor *akkForKernel = cache(akkOut, aqkOut->GetViewShape(), DataType::DT_BF16);
     const aclTensor *qgForKernel = cache(qgOut, keyShape, DataType::DT_BF16);

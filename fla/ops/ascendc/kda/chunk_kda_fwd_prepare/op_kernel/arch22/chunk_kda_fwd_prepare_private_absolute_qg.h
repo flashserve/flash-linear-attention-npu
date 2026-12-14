@@ -11,9 +11,9 @@ using namespace AscendC;
 // small_[0:128] old final-row Exp is dead scratch, intentionally not written.
 __aicore__ inline void Compute(LocalTensor<float> v,LocalTensor<float> factor,
                               LocalTensor<float> q,LocalTensor<float> g,
-                              uint32_t valid,bool exp2,float scale) {
+                              uint32_t valid,uint32_t kp,bool exp2,float scale) {
     if(!valid)return;
-    const uint32_t count=valid*128;
+    const uint32_t count=valid*kp;
     Adds(factor,g,0.0F,count);PipeBarrier<PIPE_V>();
     if(exp2) {
         Muls(factor,factor,0.6931471805599453F,count);PipeBarrier<PIPE_V>();
