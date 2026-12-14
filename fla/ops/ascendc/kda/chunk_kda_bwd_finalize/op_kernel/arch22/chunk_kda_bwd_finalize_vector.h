@@ -762,28 +762,6 @@ public:
         for (uint32_t slot = 0; slot < 2; ++slot) {
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputFree_[slot]);
         }
-        // Rebase only the intra products. In groups of eight rows, use
-        // h = [0,20,40,60,28,48,68,88]. Multiplying D[i,j] by
-        // 2^(h[j]-h[i]-7) cancels g' = g+h in both GEMM directions.
-        // Reuse bandExp before its first anchor, one 64-column vector per group.
-        if constexpr (!CAPTURE) {
-            constexpr float col[8] = {0x1p-7f, 0x1p13f, 0x1p33f, 0x1p53f,
-                                      0x1p21f, 0x1p41f, 0x1p61f, 0x1p81f};
-            constexpr float row[8] = {1.0f, 0x1p-20f, 0x1p-40f, 0x1p-60f,
-                                      0x1p-28f, 0x1p-48f, 0x1p-68f, 0x1p-88f};
-            #pragma unroll
-            for (uint32_t j = 0; j < 8; ++j) {
-                AscendC::Duplicate(bandExp[j * 8], col[j], 8);
-            }
-            AscendC::PipeBarrier<PIPE_V>();
-            #pragma unroll
-            for (uint32_t i = 1; i < 8; ++i) {
-                AscendC::Muls(bandExp[i * 64], bandExp, row[i], 64);
-            }
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Muls(bandExp[512], bandExp, -1.0f, 512);
-            AscendC::PipeBarrier<PIPE_V>();
-        }
         // Chunk-wide strict lower matrices are generated once. Output planes are hi
         // then lo.
         for (uint32_t tile = 0; tile < CHUNK_SIZE / ROWS; ++tile) {
@@ -817,10 +795,16 @@ public:
                 if constexpr (CAPTURE) {
                     AscendC::Muls(value, value, matrix == 0 ? 65536.0f : -65536.0f, ROWS * CHUNK_SIZE);
                 } else {
+                    // For each 8x8 block, D'[i,j] = D[i,j] * 2^(h[j]-h[i]-7).
+                    constexpr float gain[] = {1.f, 0x1p20f, 0x1p40f, 0x1p60f,
+                                              0x1p28f, 0x1p48f, 0x1p68f, 0x1p88f};
                     for (uint32_t r = 0; r < ROWS; r += 8) {
-                        auto part = value[r * CHUNK_SIZE];
-                        AscendC::Mul(part, part, bandExp[matrix * 512 + (first + r) * 8],
-                                     64, 8, {1, 1, 1, 8, 8, 0});
+                        const float scale = (matrix == 0 ? 0x1p-7f : -0x1p-7f) / gain[(first + r) / 8];
+                        #pragma unroll
+                        for (uint32_t j = 0; j < 8; ++j) {
+                            auto block = value[r * CHUNK_SIZE + j * 8];
+                            AscendC::Muls(block, block, scale * gain[j], 8, 8, {1, 1, 8, 8});
+                        }
                     }
                 }
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputFree_[outputSlot]);
@@ -879,11 +863,11 @@ public:
             }
         }
         if constexpr (!CAPTURE) {
-            // g is a private UB copy. Shift by the same h used above.
+            // Shift only the private intra gate. The diagonal is unchanged.
+            constexpr float h[] = {0.f, 20.f, 40.f, 60.f, 28.f, 48.f, 68.f, 88.f};
             for (uint32_t r = 8; r < rows; r += 8) {
-                const float shift = static_cast<float>(((r / 8) % 4) * 20 + (r / 32) * 28);
-                const uint32_t n = rows - r < 8 ? rows - r : 8;
-                AscendC::Adds(g[r * HEAD_DIM], g[r * HEAD_DIM], shift, n * HEAD_DIM);
+                auto part = g[r * HEAD_DIM];
+                AscendC::Adds(part, part, h[r / 8], (rows - r < 8 ? rows - r : 8) * HEAD_DIM);
             }
             AscendC::PipeBarrier<PIPE_V>();
         }
