@@ -572,7 +572,7 @@ __simd_callee__ inline void FinalizeIntraShifts(RegTensor<int32_t> &h, RegTensor
     Cast<float, int32_t, FINALIZE_SHIFT_CAST>(offsets, delta, mask);
 }
 
-template <typename BetaT>
+template <uint16_t ROW_BEGIN, typename BetaT>
 __simd_vf__ inline void FinalizeStage5VF(
     __ubuf__ FinalizeLocalType *dAkkNd, __ubuf__ FinalizeLocalType *kNegNd,
     __ubuf__ FinalizeLocalType *qPosNd, __ubuf__ FinalizeLocalType *bkPosNd,
@@ -580,7 +580,7 @@ __simd_vf__ inline void FinalizeStage5VF(
     __ubuf__ float *dAkkRaw, __ubuf__ bfloat16_t *q,
     __ubuf__ bfloat16_t *k, __ubuf__ float *g,
     __ubuf__ BetaT *beta, __ubuf__ float *center, uint16_t validRows,
-    uint16_t rowBegin, uint16_t rowEnd)
+    uint16_t rowEnd)
 {
     MaskReg fpMask = CreateMask<float, MaskPattern::ALL>();
     MaskReg bfMask = CreateMask<half, MaskPattern::ALL>();
@@ -594,7 +594,7 @@ __simd_vf__ inline void FinalizeStage5VF(
     FinalizeLocalNzIndex(nzIndex, fpMask);
     RegTensor<float> offsets;
     RegTensor<int32_t> h, base;
-    FinalizeIntraShifts(h, offsets, fpMask, rowBegin, rowEnd - rowBegin);
+    FinalizeIntraShifts(h, offsets, fpMask, ROW_BEGIN, rowEnd - ROW_BEGIN);
     // Encode 2^(h[j]-h[i]-7) in the FP32 exponent field.
     ShiftLefts(h, h, int16_t(23), fpMask);
     Adds(base, h, int32_t((127 - 7) << 23), fpMask);
@@ -605,7 +605,7 @@ __simd_vf__ inline void FinalizeStage5VF(
         Gather(offset, offsets, index);
         const uint32_t matrixOffset =
             static_cast<uint32_t>(row) * KDA_FINALIZE_CHUNK;
-        if (rowBegin == 0) {
+        if constexpr (ROW_BEGIN == 0) {
             RegTensor<float> raw0;
             LoadAlign(raw0, dAkkRaw + matrixOffset);
             RegTensor<int32_t> bits;
@@ -655,7 +655,7 @@ __simd_vf__ inline void FinalizeStage5VF(
             Mul(kNeg1, kNeg1, k1, fpMask);
             FinalizeStoreLocalPair(kNegNd + row * 8, kNeg0, kNeg1, fpMask, nzIndex);
         }
-        if (row >= rowBegin) {
+        if (row >= ROW_BEGIN) {
             Sub(e0, e0, center0, fpMask);
             Sub(e1, e1, center1, fpMask);
             Muls(e0, e0, KDA_FINALIZE_LN2, fpMask);
@@ -683,6 +683,17 @@ __simd_vf__ inline void FinalizeStage5VF(
             Mul(k1, k1, betaFp, fpMask);
             FinalizeStoreLocalPair(bkPosNd + row * 8, k0, k1, fpMask, nzIndex);
         }
+    }
+}
+
+template <typename... Args>
+__aicore__ inline void DispatchStage5VF(uint16_t rowBegin, Args... args)
+{
+    static_assert(KDA_FINALIZE_CHUNK == 2 * KDA_FINALIZE_INTRA_ROWS);
+    if (rowBegin == 0) {
+        FinalizeStage5VF<0>(args...);
+    } else {
+        FinalizeStage5VF<KDA_FINALIZE_INTRA_ROWS>(args...);
     }
 }
 
@@ -1574,7 +1585,7 @@ private:
             reinterpret_cast<__ubuf__ float *>(g.GetPhyAddr()) + rowBegin * 128,
             reinterpret_cast<__ubuf__ float *>(center.GetPhyAddr()),
             rowEnd - rowBegin);
-        FinalizeStage5VF(
+        DispatchStage5VF(rowBegin,
             reinterpret_cast<__ubuf__ FinalizeLocalType *>(dAkkNd.GetPhyAddr()),
             reinterpret_cast<__ubuf__ FinalizeLocalType *>(kNegNd.GetPhyAddr()),
             reinterpret_cast<__ubuf__ FinalizeLocalType *>(qPosNd.GetPhyAddr()),
@@ -1588,7 +1599,7 @@ private:
             reinterpret_cast<__ubuf__ float *>(g.GetPhyAddr()),
             reinterpret_cast<__ubuf__ DTYPE_BETA *>(beta.GetPhyAddr()),
             reinterpret_cast<__ubuf__ float *>(center.GetPhyAddr()),
-            static_cast<uint16_t>(chunk.validRows), rowBegin, rowEnd);
+            static_cast<uint16_t>(chunk.validRows), rowEnd);
         if (chunk.validRows < KDA_FINALIZE_CHUNK) {
             FinalizeStage5TailVF(
                 reinterpret_cast<__ubuf__ FinalizeLocalType *>(dAqkNd.GetPhyAddr()),
