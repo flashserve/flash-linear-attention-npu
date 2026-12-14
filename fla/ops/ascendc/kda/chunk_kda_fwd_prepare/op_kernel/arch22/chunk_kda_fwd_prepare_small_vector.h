@@ -501,6 +501,7 @@ class VectorStage {
         (void)w;
     }
     __aicore__ inline void Header(uint64_t record,uint64_t mask) {
+        ScalarReady();
         auto bits=small_.ReinterpretCast<uint32_t>()[1280];
         for(uint32_t i=0;i<16;++i)bits.SetValue(i,0);
         bits.SetValue(0,static_cast<uint32_t>(mask));

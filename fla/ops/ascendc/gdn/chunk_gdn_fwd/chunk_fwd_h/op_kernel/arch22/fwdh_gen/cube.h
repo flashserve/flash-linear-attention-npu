@@ -128,7 +128,8 @@ public:
                                     uint32_t validM, uint32_t k, bool ta = false,
                                     uint32_t validN = N) {
         using namespace AscendC;
-        const uint32_t m = (validM + 15) / 16 * 16, cs = output_++ % 2;
+        const uint32_t m = (!ta && validM <= 16) ? 32U : ((validM + 15) / 16 * 16);
+        const uint32_t cs = output_++ % 2;
         auto cl = c_.Get<float>()[cs * L0C_FLOATS];
         WaitFlag<HardEvent::FIX_M>(cFree_[cs]);
         Load(ap, bp, as, bs, m, validM, k < PACKET_K ? k : PACKET_K, 0,

@@ -779,7 +779,8 @@ public:
     // Asynchronously load W[validM, 256] ONCE into 4 L1 slices (reused by all lanes/pairSlots).
     __aicore__ inline void StartLoadW(GM_ADDR wp, uint32_t validM) {
         using namespace AscendC;
-        const uint32_t m = (validM + 15) / 16 * 16;
+        // Pad m>=32: on DAV_2201, m=16 MMAD reusing L0C bank 0 after Fixpipe can drop s=0 init.
+        const uint32_t m = validM <= 16 ? 32U : ((validM + 15) / 16 * 16);
         WaitFlag<HardEvent::MTE1_MTE2>(wFree_);
         GlobalTensor<float> wg;
         wg.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(wp));
@@ -807,7 +808,7 @@ public:
     // S0: P[m, vTile] = W[m, 256] @ H[256, vTile] using L1-resident W.
     __aicore__ inline void ComputeS0(GM_ADDR hp, GM_ADDR dstP, uint32_t validM, uint32_t vTile) {
         using namespace AscendC;
-        const uint32_t m = (validM + 15) / 16 * 16;
+        const uint32_t m = validM <= 16 ? 32U : ((validM + 15) / 16 * 16);
         const uint32_t cs = cSlot_++ & 1;
         auto cl = c_.Get<float>()[cs * 4096];
         WaitFlag<HardEvent::FIX_M>(cFree_[cs]);

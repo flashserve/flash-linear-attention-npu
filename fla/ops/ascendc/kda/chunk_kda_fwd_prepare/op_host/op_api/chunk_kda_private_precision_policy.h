@@ -18,6 +18,7 @@ inline bool KdaPrivateBf128Inputs(const aclTensor *q,const aclTensor *v,
        qs.GetDim(rank-1)!=128 || vs.GetDim(rank-1)!=128)return false;
     size_t head;
     if(rank==3 && std::strcmp(layout,"TND")==0)head=1;
+    else if(rank==3 && std::strcmp(layout,"NTD")==0)head=0;
     else if(rank==4 && std::strcmp(layout,"BSND")==0)head=2;
     else if(rank==4 && std::strcmp(layout,"BNSD")==0)head=1;
     else return false;

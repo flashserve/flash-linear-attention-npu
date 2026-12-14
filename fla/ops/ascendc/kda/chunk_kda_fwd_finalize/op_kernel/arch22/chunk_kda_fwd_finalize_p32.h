@@ -368,8 +368,10 @@ public:
         WaitFlag<HardEvent::MTE1_MTE2>(avFree_);
         auto al = L1At(AqkOff());
         auto bl = L1At(VnewOff());
-        if (validM != mp || n != kTile) {
+        if (validM != mp) {
             ZeroL1(al, kPacketBytes / 32);
+        }
+        if (validM < kRows || n != kTile) {
             ZeroL1(bl, kPacketBytes / 32);
         }
         GlobalTensor<float> ag, bg;
@@ -595,7 +597,7 @@ public:
     {
         WaitFlag<HardEvent::MTE1_MTE2>(vnFree_);
         auto bl = L1At(VnewOff());
-        if (validM != mp || n != kTile) {
+        if (validM < kRows || n != kTile) {
             ZeroL1(bl, kPacketBytes / 32);
         }
         GlobalTensor<float> bg;

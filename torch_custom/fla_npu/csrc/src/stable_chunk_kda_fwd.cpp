@@ -137,9 +137,13 @@ run_npu_chunk_kda_fwd(
   // Keep default V1 cache types for existing FP16 and KV64 calls. The
   // preactivated BF16 K128 path keeps BF16 exports even with FP32 compute.
   const bool bf128 = q_dtype == kBFloat16 && k_dim == 128 && v_dim == 128;
+  const bool small_bf16 = q_dtype == kBFloat16 &&
+      ((k_dim == 60 && v_dim == 60) ||
+       (k_dim == 64 && (v_dim == 32 || v_dim == 64)) ||
+       (k_dim == 100 && v_dim == 100));
   const bool extended = arch22_c64 &&
-      (q_dtype == kFloat || switches_requested || wants_saved || !cu_strictly_increasing ||
-       (bf128 && !use_gate_in_kernel));
+      (q_dtype == kFloat || small_bf16 || switches_requested || wants_saved ||
+       !cu_strictly_increasing || (bf128 && !use_gate_in_kernel));
   const bool fp32_cache = kv256 || (extended && (!bf128 ||
       (use_gate_in_kernel && (!safe_gate || !A_log.has_value()))));
   const int64_t cache_dtype = fp32_cache ? kFloat : q_dtype;

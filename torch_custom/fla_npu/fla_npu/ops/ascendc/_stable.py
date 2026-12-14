@@ -1528,10 +1528,15 @@ def _kda_forward_cpu_offsets(q, cu_seqlens, cu_seqlens_cpu, layout, initial_stat
 
 def _kda_forward_defaults(q, scale, epsilon, use_exp2, lower_bound):
     """Resolve scalar defaults on logical inputs, before physical padding."""
-    return (int(q.shape[-1]) ** -0.5 if scale is None else float(scale),
-            1e-6 if epsilon is None else float(epsilon),
-            True if use_exp2 is None else bool(use_exp2),
-            -5.0 if lower_bound is None else float(lower_bound))
+    import math
+    s = int(q.shape[-1]) ** -0.5 if scale is None else float(scale)
+    eps = 1e-6 if epsilon is None else float(epsilon)
+    lb = -5.0 if lower_bound is None else float(lower_bound)
+    if not math.isfinite(s):
+        raise ValueError("npu_chunk_kda_fwd: scale must be finite")
+    if not math.isfinite(lb):
+        raise ValueError("npu_chunk_kda_fwd: lower_bound must be finite")
+    return (s, eps, True if use_exp2 is None else bool(use_exp2), lb)
 
 
 def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
@@ -1584,7 +1589,20 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
         if chunk_size == 64 and (pair in _KDA_FWD_PAD_DIM or pair in ((64, 64), (128, 128))):
             if not all(isinstance(x, torch.Tensor) for x in (q, k, v, g, beta)):
                 raise RuntimeError("npu_chunk_kda_fwd: expected tensor q/k/v/g/beta")
-            extended = (q.dtype == torch.float32 or use_qk_l2norm_in_kernel
+            head_axis = (
+                (1 if layout == "TND" else 0) if q.ndim == 3
+                else (2 if layout == "BSND" else 1)
+            )
+            small_bf16 = (
+                q.dtype == torch.bfloat16 and k.dtype == torch.bfloat16
+                and v.dtype == torch.bfloat16
+                and pair in ((60, 60), (64, 32), (64, 64), (100, 100))
+                and layout in ("BSND", "BNSD", "TND", "NTD")
+                and q.ndim == (3 if layout in ("TND", "NTD") else 4)
+                and v.ndim == q.ndim
+                and q.shape[head_axis] == v.shape[head_axis]
+            )
+            extended = (q.dtype == torch.float32 or small_bf16 or use_qk_l2norm_in_kernel
                         or use_beta_sigmoid_in_kernel or allow_neg_eigval or not use_exp2
                         or epsilon != 1e-6 or any(t is not None for t in
                             (q_hat_out, k_hat_out, q_rstd_out, k_rstd_out, beta_eff_out)))
