@@ -122,21 +122,28 @@ ChunkKdaFwdPrepareOutputs ChunkKdaFwdPrepare(
 
     const auto &qShape = q->GetViewShape();
     const auto &vShape = v->GetViewShape();
-    const bool kv256Path = qShape.GetDim(qShape.GetDimNum()-1)==256 &&
-        vShape.GetDim(vShape.GetDimNum()-1)==256;
-    // On KV256, optional outputs omitted by the caller use zero-element
-    // descriptors (tiling encodes presence in pipelineVariant so the kernel
-    // skips writing them without allocating unused gigabyte buffers).
-    const auto cache = [&](const aclTensor *output, DataType legacyType) {
-        return OutputOrEmptyDescriptor(output, kv256Path ? DataType::DT_FLOAT : legacyType, executor);
+    const bool generalPath = q->GetDataType() == DataType::DT_FLOAT16 ||
+        q->GetDataType() == DataType::DT_FLOAT ||
+        qShape.GetDim(qShape.GetDimNum()-1) != 128 || vShape.GetDim(vShape.GetDimNum()-1) != 128 ||
+        (wOut && wOut->GetDataType()==DataType::DT_FLOAT);
+    const auto keyShape = gkOut->GetViewShape();
+    auto scalarShape = keyShape;
+    scalarShape.SetDimNum(keyShape.GetDimNum()-1);
+    // Missing public caches remain private executor tensors on the general path:
+    // Prepare needs them between stages even when the caller does not retain them.
+    const auto cache = [&](const aclTensor *output, const op::Shape &shape, DataType legacyType) {
+        if (qShape.GetDim(qShape.GetDimNum() - 1) == 256)
+            return OutputOrEmptyDescriptor(output, DataType::DT_FLOAT, executor);
+        if (!generalPath) return OutputOrEmptyDescriptor(output, legacyType, executor);
+        return output != nullptr ? output : executor->AllocTensor(shape, DataType::DT_FLOAT, Format::FORMAT_ND);
     };
-    const aclTensor *akkForKernel = cache(akkOut, DataType::DT_BF16);
-    const aclTensor *qgForKernel = cache(qgOut, DataType::DT_BF16);
-    const aclTensor *qHatForKernel = cache(qHatOut, DataType::DT_BF16);
-    const aclTensor *kHatForKernel = cache(kHatOut, DataType::DT_BF16);
-    const aclTensor *qRstdForKernel = cache(qRstdOut, DataType::DT_FLOAT);
-    const aclTensor *kRstdForKernel = cache(kRstdOut, DataType::DT_FLOAT);
-    const aclTensor *betaEffForKernel = cache(betaEffOut, DataType::DT_FLOAT);
+    const aclTensor *akkForKernel = cache(akkOut, aqkOut->GetViewShape(), DataType::DT_BF16);
+    const aclTensor *qgForKernel = cache(qgOut, keyShape, DataType::DT_BF16);
+    const aclTensor *qHatForKernel = cache(qHatOut, keyShape, DataType::DT_BF16);
+    const aclTensor *kHatForKernel = cache(kHatOut, keyShape, DataType::DT_BF16);
+    const aclTensor *qRstdForKernel = cache(qRstdOut, scalarShape, DataType::DT_FLOAT);
+    const aclTensor *kRstdForKernel = cache(kRstdOut, scalarShape, DataType::DT_FLOAT);
+    const aclTensor *betaEffForKernel = cache(betaEffOut, scalarShape, DataType::DT_FLOAT);
     if (akkForKernel == nullptr || qgForKernel == nullptr ||
         qHatForKernel == nullptr || kHatForKernel == nullptr ||
         qRstdForKernel == nullptr || kRstdForKernel == nullptr ||
@@ -154,7 +161,7 @@ ChunkKdaFwdPrepareOutputs ChunkKdaFwdPrepare(
                   qRstdForKernel, kRstdForKernel, betaEffForKernel),
         OP_ATTR(layout, scaleAttr, chunkSize, epsilonAttr, useQkL2normInKernel,
                 useGateInKernel, useBetaSigmoidInKernel, allowNegEigval,
-                safeGate, lowerBoundAttr, useExp2, outputMode, kv256Path));
+                safeGate, lowerBoundAttr, useExp2, outputMode, generalPath));
     if (status != ACLNN_SUCCESS) {
         OP_LOGE(ACLNN_ERR_PARAM_INVALID,
                 "添加 ChunkKdaFwdPrepare AI Core 任务失败。");
