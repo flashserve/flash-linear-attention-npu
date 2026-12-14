@@ -450,7 +450,10 @@ a = npu_a
         sys.path.insert(0, str(ROOT / "scripts"))
         from build_layer_manifest import requirements
         operators = requirements()
-        self.assertEqual(len(operators), 38)
+        self.assertEqual(len(operators), 40)
+        self.assertIn("aclnnGlmKdaRecoverSsmV2", operators["npu_glm_kda_recover_ssm"]["requires"])
+        self.assertIn("aclnnGlmKdaRecoverSsmPreparedV2", operators["npu_glm_kda_recover_ssm_prepared"]["requires"])
+        self.assertNotIn("aclnnGlmKdaRecoverSsmPreparedV2", operators["npu_glm_kda_recover_ssm"]["requires"])
         for name, description in operators.items():
             self.assertTrue(description["dispatch"], name)
             self.assertFalse(any("?" in signature for signature in description["requires"].values()), name)

@@ -1,0 +1,7 @@
+B,round,first_backend,parent_us,candidate_us,latency_reduction_percent,parent_first_pairs,candidate_first_pairs,parent_first_median_parent_minus_candidate_us,candidate_first_median_parent_minus_candidate_us,precision_and_state,environment,attribution,clock_alignment
+1,r1,parent,91.2035,89.34899999999999,2.0333649476171556,15,15,-2.256999999999991,6.947000000000003,pass,qualified,100 joint targets,narrow_windows_aligned
+1,r2,candidate,91.06,89.74799999999999,1.4408082582912485,15,15,-2.9960000000000093,5.150000000000006,pass,qualified,100 joint targets,narrow_windows_unaligned
+2,r1,parent,95.163,92.595,2.698527789161753,15,15,-1.4609999999999985,5.940000000000012,pass,qualified,100 joint targets,narrow_windows_unaligned
+2,r2,candidate,94.593,92.481,2.2327233516222234,15,15,-1.9860000000000042,5.469999999999999,pass,qualified,100 joint targets,narrow_windows_aligned
+5,r1,parent,114.983,111.82650000000001,2.745188419157607,15,15,-1.6039999999999992,7.995999999999995,pass,qualified,100 joint targets,narrow_windows_unaligned
+5,r2,candidate,114.4255,112.273,1.8811366347536218,15,15,-1.3059999999999974,5.245999999999995,pass,qualified,100 joint targets,narrow_windows_aligned

@@ -1,0 +1,88 @@
+{
+  "repository": "vllm-project/vllm-ascend",
+  "commit": "a0d43a9d4a3281f7c92b75f16dbdddd179f581c4",
+  "kind": "read-only original files, not an implementation",
+  "files": [
+    {
+      "path": "vllm_ascend/models/glm5next/kda.py",
+      "blob": "b48192dc704e4a2b9acc351c4753d322803d0b20",
+      "url": "https://github.com/vllm-project/vllm-ascend/blob/a0d43a9d4a3281f7c92b75f16dbdddd179f581c4/vllm_ascend/models/glm5next/kda.py",
+      "local_file": "sources/model-baseline/kda.py",
+      "normalized_lf_sha256": "4337229258e30fea46c819f7c7c5ebd91459a9001182e835fc2c524debbc1e6f",
+      "normalization": "CRLF to LF; exactly one final newline (transport added an empty final line)",
+      "verified_git_blob": true
+    },
+    {
+      "path": "vllm_ascend/ops/triton/kda/recoverssm.py",
+      "local_file": "sources/model-baseline/recoverssm.py",
+      "blob": "b43ddc1a2794630e3a1a47d9d22b1d44938f59f9",
+      "url": "https://github.com/vllm-project/vllm-ascend/blob/a0d43a9d4a3281f7c92b75f16dbdddd179f581c4/vllm_ascend/ops/triton/kda/recoverssm.py",
+      "normalized_lf_sha256": "2a58d61972f1be1affcc0bf30495a3fb8c4a008c0b871fc153ef775d2f6b65f4",
+      "normalization": "CRLF to LF; exactly one final newline (transport added an empty final line)",
+      "verified_git_blob": true
+    },
+    {
+      "path": "vllm_ascend/ops/triton/kda/kda.py",
+      "local_file": "sources/model-baseline/gated_rmsnorm.py",
+      "blob": "ee278466be51d6c881a03d2f2e8ce7cc004d4837",
+      "url": "https://github.com/vllm-project/vllm-ascend/blob/a0d43a9d4a3281f7c92b75f16dbdddd179f581c4/vllm_ascend/ops/triton/kda/kda.py",
+      "normalized_lf_sha256": "1e45592a0675af7dfcc879368f3d1f4ec0065455b2f49109c27a11a586516d5e",
+      "normalization": "CRLF to LF; exactly one final newline (transport added an empty final line)",
+      "verified_git_blob": true
+    },
+    {
+      "path": "vllm_ascend/models/glm5next/ops/causal_conv1d.py",
+      "local_file": "sources/model-baseline/causal_conv1d.py",
+      "blob": "f29d85eab00503ef1aee864b4f88603b70311e52",
+      "url": "https://github.com/vllm-project/vllm-ascend/blob/a0d43a9d4a3281f7c92b75f16dbdddd179f581c4/vllm_ascend/models/glm5next/ops/causal_conv1d.py",
+      "normalized_lf_sha256": "969cf819fff395dab8f0ab62dbd82d500416c0581d9b5c5de620acd3ba7dbf30",
+      "normalization": "CRLF to LF; exactly one final newline (transport added an empty final line)",
+      "verified_git_blob": true
+    },
+    {
+      "path": "vllm_ascend/ops/triton/triton_utils.py",
+      "local_file": "sources/model-baseline/triton_utils.py",
+      "blob": "ac90e044c42aa1918805ffe3a9b0a1c4b743592a",
+      "url": "https://github.com/vllm-project/vllm-ascend/blob/a0d43a9d4a3281f7c92b75f16dbdddd179f581c4/vllm_ascend/ops/triton/triton_utils.py",
+      "normalized_lf_sha256": "cd918c79138a5f93294a7b25a47a8e5fcda2f6291e726bca94c0a76237881225",
+      "normalization": "CRLF to LF; exactly one final newline (transport added an empty final line)",
+      "verified_git_blob": true
+    },
+    {
+      "path": "vllm_ascend/ops/triton/mamba/prepare_commit_plan.py",
+      "local_file": "sources/model-baseline/prepare_commit_plan.py",
+      "blob": "2b6456279ad7f3ae8603a956d784a77a5b1091aa",
+      "url": "https://github.com/vllm-project/vllm-ascend/blob/a0d43a9d4a3281f7c92b75f16dbdddd179f581c4/vllm_ascend/ops/triton/mamba/prepare_commit_plan.py",
+      "normalized_lf_sha256": "0e2fb0cb3b16a78f311edcec8f227ba900ec1efb600cd2045d121bb70e659dab",
+      "normalization": "CRLF to LF; exactly one final newline (transport added an empty final line)",
+      "verified_git_blob": true
+    },
+    {
+      "path": "vllm_ascend/ops/triton/mamba/compact_conv_state.py",
+      "local_file": "sources/model-baseline/compact_conv_state.py",
+      "blob": "5f56f191d0fc24b38646816e5fa64e60dca31a08",
+      "url": "https://github.com/vllm-project/vllm-ascend/blob/a0d43a9d4a3281f7c92b75f16dbdddd179f581c4/vllm_ascend/ops/triton/mamba/compact_conv_state.py",
+      "normalized_lf_sha256": "bd90cbe0c5f6f79768e3baf9125ed60bd84e655f546573bb27605cc4e8546138",
+      "normalization": "CRLF to LF; exactly one final newline (transport added an empty final line)",
+      "verified_git_blob": true
+    },
+    {
+      "path": "vllm_ascend/attention/gdn_attn_builder.py",
+      "local_file": "sources/model-baseline/gdn_attn_builder.py",
+      "blob": "355b281283f4bf3efe383c2bc4f78378af95b4e0",
+      "url": "https://github.com/vllm-project/vllm-ascend/blob/a0d43a9d4a3281f7c92b75f16dbdddd179f581c4/vllm_ascend/attention/gdn_attn_builder.py",
+      "normalized_lf_sha256": "0a7b1b594e449e10ab01e2bb745d506b5c57b79c0c08529a5cae56249771c829",
+      "normalization": "CRLF to LF; exactly one final newline (transport added an empty final line)",
+      "verified_git_blob": true
+    },
+    {
+      "path": "vllm_ascend/models/glm5next/kda_input_projection_tp.py",
+      "local_file": "sources/model-baseline/kda_input_projection_tp.py",
+      "blob": "66afff046d9a847341ce430398aaf1d25bd62846",
+      "url": "https://github.com/vllm-project/vllm-ascend/blob/a0d43a9d4a3281f7c92b75f16dbdddd179f581c4/vllm_ascend/models/glm5next/kda_input_projection_tp.py",
+      "normalized_lf_sha256": "f970a0f2a9e802a70eef8a285b90f6c7cb55990a08bd28162fe64ff10d650226",
+      "normalization": "CRLF to LF; exactly one final newline (transport added an empty final line)",
+      "verified_git_blob": true
+    }
+  ]
+}

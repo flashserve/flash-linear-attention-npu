@@ -772,6 +772,21 @@ def npu_fast_gelu_custom_backward(grad, self):
         grad, self, _current_stream_ptr())
 
 
+def npu_glm_kda_recover_ssm(hidden, in_weight, decay_b, gate_b, conv_weight, a_log, dt_bias,
+                            norm_weight, out_weight, conv_state, checkpoint, correction, key_gate,
+                            query_start_loc, state_indices, *, conv_num_accepted=None, record_rows=None,
+                            pending=None, lower_bound, norm_eps, out=None, decay_cache=None,
+                            normalized_key_cache=None, store_raw_gate=True):
+    """Run one GLM Verify layer and update its convolution cache and RecoverSSM records."""
+    if out is None:
+        out = hidden.new_empty(hidden.shape)
+    return _op("npu_glm_kda_recover_ssm")(
+        hidden, in_weight, decay_b, gate_b, conv_weight, a_log, dt_bias, norm_weight, out_weight,
+        conv_state, checkpoint, correction, key_gate, query_start_loc, state_indices, conv_num_accepted,
+        record_rows, pending, lower_bound, norm_eps, decay_cache, normalized_key_cache,
+        store_raw_gate, out, _current_stream_ptr())
+
+
 def npu_kda_gate_cumsum(g, chunk_size, *, A_log=None, dt_bias=None,
                         cu_seqlens=None, use_gate_in_kernel=False,
                         safe_gate=False, lower_bound=None):
@@ -2376,5 +2391,150 @@ def npu_pre_process_fwd_kernel_merged(k, w, u, g=None, *, gk=None, bg=None,
         k, w, u, g, gk, bg, v,
         _host_ints(cu_seqlens),
         64 if chunk_size is None else int(chunk_size),
+        _current_stream_ptr(),
+    )
+
+
+def npu_glm_kda_recover_ssm_prepared(hidden, in_weight, decay_b, gate_b, conv_weight, a_log, dt_bias,
+                            norm_weight, out_weight, conv_state, checkpoint, correction, key_gate,
+                            query_start_loc, state_indices, *, conv_num_accepted=None, record_rows=None,
+                            pending=None, lower_bound, norm_eps, out=None, decay_cache=None,
+                            normalized_key_cache=None, store_raw_gate=False):
+    """Run ordinary Verify for B=1..5 with explicitly packed immutable Wi/Wo.
+
+    Pack weights with glm_prepared.prepare_glm_kda_weights before capture or
+    inference. After a reload, prepare new weights and recapture dependent graphs.
+    Keep packed allocations alive until all queued calls and graph replays finish.
+    Other shapes and ND weights use npu_glm_kda_recover_ssm.
+    """
+    if out is None:
+        out = hidden.new_empty(hidden.shape)
+    return _op("npu_glm_kda_recover_ssm_prepared")(
+        hidden, in_weight, decay_b, gate_b, conv_weight, a_log, dt_bias, norm_weight, out_weight,
+        conv_state, checkpoint, correction, key_gate, query_start_loc, state_indices, conv_num_accepted,
+        record_rows, pending, lower_bound, norm_eps, decay_cache, normalized_key_cache,
+        store_raw_gate, out, _current_stream_ptr())
+
+
+def npu_glm_kda_pd_verify(
+    qkv,
+    g1,
+    beta,
+    g2,
+    conv_taps,
+    conv_history,
+    a_log,
+    dt_bias,
+    norm_weight,
+    checkpoint,
+    query_start_loc,
+    state_indices,
+    conv_num_accepted,
+    correction,
+    key_gate,
+    decay_cache,
+    normalized_key_cache,
+    *,
+    lower_bound=-5.0,
+    norm_eps=1e-6,
+):
+    """Return gated [C,96,128] on the request owner and update history and request-row records."""
+    import torch
+    import math
+
+    if qkv.device.type != "npu":
+        raise ValueError("npu_glm_kda_pd_verify requires NPU tensors")
+
+    if qkv.ndim != 2 or qkv.shape[1] != 36864:
+        raise ValueError("expected post-projection qkv [C,36864]")
+    c = qkv.size(0)
+    if state_indices.ndim != 1 or correction.ndim != 4 or checkpoint.ndim != 4:
+        raise ValueError("expected page IDs [B], records [R,N,S,D] and checkpoint [P,N,V,K]")
+    b, r, p = state_indices.numel(), correction.size(0), checkpoint.size(0)
+    if not 1 <= b <= 16:
+        raise ValueError("npu_glm_kda_pd_verify requires batch in [1, 16]")
+    bf, fp, i32 = torch.bfloat16, torch.float32, torch.int32
+
+    def check(x, shape, dtype, contiguous=True):
+        if x.shape != shape or x.dtype != dtype or x.device != qkv.device:
+            raise ValueError(f"expected {shape} {dtype} on {qkv.device}")
+        if contiguous and not x.is_contiguous():
+            raise ValueError(f"expected a contiguous {shape} tensor")
+
+    check(qkv, (c, 36864), bf)
+    check(g1, (1, c, 96, 128), bf)
+    check(beta, (1, c, 96), bf)
+    check(g2, (c, 96, 128), bf)
+    check(conv_taps, (4, 36864), bf)
+    check(conv_history, (p, 8, 36864), bf, False)
+    if checkpoint.dtype not in (bf, fp):
+        raise ValueError("checkpoint requires BF16 or FP32")
+    check(checkpoint, (p, 96, 128, 128), checkpoint.dtype, False)
+    check(a_log, (96,), fp)
+    check(dt_bias, (12288,), fp)
+    if norm_weight.dtype not in (bf, fp):
+        raise ValueError("norm_weight requires BF16 or FP32")
+    check(norm_weight, (128,), norm_weight.dtype)
+    check(query_start_loc, (b + 1,), i32)
+    check(state_indices, (b,), i32, False)
+    check(conv_num_accepted, (b,), i32)
+    check(correction, (r, 96, 6, 128), fp, False)
+    check(key_gate, (r, 96, 6, 256), bf, False)
+    check(decay_cache, correction.shape, bf, False)
+    check(normalized_key_cache, correction.shape, bf, False)
+    if p < 1 or r < b or not -5 <= lower_bound < 0 or not math.isfinite(norm_eps) or norm_eps <= 0:
+        raise ValueError("invalid page/record capacity or gate/normalization attributes")
+    hp, hr, hc = conv_history.stride()
+    sp, sh, sv, sk = checkpoint.stride()
+    for tensor, row_axis in ((conv_history, 1), (checkpoint, 2), (correction, 2),
+                             (key_gate, 2), (decay_cache, 2), (normalized_key_cache, 2)):
+        strides = tensor.stride()
+        if strides[-1] != 1 or any(s <= 0 for s in strides):
+            raise ValueError("state and records require positive strides and contiguous last dimension")
+        extent = 1
+        for stride, size in sorted((s, n) for s, n in zip(strides, tensor.shape) if n > 1):
+            if stride < extent:
+                raise ValueError("state and record views must not overlap")
+            extent += (size - 1) * stride
+        if (strides[row_axis] - 128) * tensor.element_size() > 2**32 - 1:
+            raise ValueError("state or record row gap exceeds DMA address range")
+    if c > (2**31 - 1) // 192:
+        raise ValueError("capacity exceeds device integer range")
+    if state_indices.stride(0) < 1:
+        raise ValueError("state_indices must have a positive stride")
+    for tensor in (qkv, g1, beta, g2, conv_taps, conv_history, a_log, dt_bias, norm_weight,
+                   checkpoint, query_start_loc, state_indices, conv_num_accepted, correction, key_gate,
+                   decay_cache, normalized_key_cache):
+        span = 1 + sum((n - 1) * s for n, s in zip(tensor.shape, tensor.stride())) if tensor.numel() else 0
+        if span < 0 or span > (2**63 - 1) // tensor.element_size():
+            raise ValueError("tensor physical span exceeds signed address range")
+    if not c:
+        return torch.zeros_like(g2)
+    # Keep real descriptors and aliases; ACLNN derives all six views' strides.
+    return _op("npu_glm_kda_pd_verify")(
+        qkv,
+        g1.squeeze(0),
+        beta.squeeze(0),
+        g2,
+        conv_taps,
+        conv_history,
+        a_log,
+        dt_bias,
+        norm_weight.float().contiguous(),
+        checkpoint,
+        query_start_loc,
+        state_indices.contiguous(),
+        conv_num_accepted,
+        correction,
+        key_gate,
+        decay_cache,
+        normalized_key_cache,
+        p,
+        hp,
+        hr,
+        sp,
+        sh,
+        lower_bound,
+        norm_eps,
         _current_stream_ptr(),
     )

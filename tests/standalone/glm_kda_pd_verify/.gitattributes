@@ -1,0 +1,4 @@
+# Frozen source snapshots retain the transport's final empty line. Provenance
+# checks normalize LF and one final newline against the original Git blobs.
+sources/**/*.py text eol=lf whitespace=-blank-at-eof
+test/model_triton.py text eol=lf whitespace=-blank-at-eof
