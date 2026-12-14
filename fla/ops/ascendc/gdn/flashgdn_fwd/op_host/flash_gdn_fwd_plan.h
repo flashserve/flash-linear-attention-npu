@@ -185,7 +185,9 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
         !AppendRegion(end, t.vOffset, vectorBytes)) return false;
     const bool loadGatesInPrepare = (tokenMajorMask & 30) == 30 || tokenMajorMask == 24;
     if (!loadGatesInPrepare && (tokenMajorMask & 8) && !AppendRegion(end, t.rawGOffset, gateBytes)) return false;
-    if (!loadGatesInPrepare && (tokenMajorMask & 16) && !AppendRegion(end, t.betaOffset, gateBytes)) return false;
+    // 原始 token-major beta 在 Prepare 直接转换或随入参预处理转换，
+    // 两种情况都为 H 保留同一份 FP32 head-major 数据。
+    if ((tokenMajorMask & 16) && !AppendRegion(end, t.betaOffset, gateBytes)) return false;
     if (!AppendRegion(end, t.qkRawOffset, qkBytes) ||
         !AppendRegion(end, t.gCumsumOffset, gateBytes) ||
         !AppendRegion(end, t.wOffset, vectorBytes) || !AppendRegion(end, t.uOffset, uBytes) ||

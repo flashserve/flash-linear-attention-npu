@@ -75,6 +75,11 @@ __aicore__ inline void PrepareFullDomain(const __gm__ FlashGdnFwdTilingData &t, 
     args.qTokenMajor = t.tokenMajorMask & 1;
     args.v = v;
     args.beta = beta;
+    // 只有已在 Prefix 整理过 token-major beta 的路径额外写回。
+    // 其余布局的 beta 已连续，直接沿用输入或原有转换结果。
+    if ((t.tokenMajorMask & 30) == 30 || t.tokenMajorMask == 24) {
+        args.betaEff = user + t.betaOffset;
+    }
     args.rawG = g;
     args.cuSeqlens = t.isVarlen ? cu : nullptr;
     args.chunkIndices = t.isVarlen ? indices : nullptr;
@@ -199,7 +204,8 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR b
     if (t.stageLimit == 1) { AscendC::PipeBarrier<PIPE_ALL>(); return; }
     FinishStage();
     if (t.hasEmptySequences) StoreEmptyStates(t, cuSeqlens, initialState, finalState);
-    StateFullDomain(t, user, k, vForPrepare, betaHead, t.tokenMajorMask & ~copies,
+    GM_ADDR betaForH = (t.tokenMajorMask & 16) ? user + t.betaOffset : beta;
+    StateFullDomain(t, user, k, vForPrepare, betaForH, t.tokenMajorMask & ~copies & ~uint64_t{16},
                     cuSeqlens, indices, initialState, finalState);
     if (t.stageLimit == 2) { AscendC::PipeBarrier<PIPE_ALL>(); return; }
     FinishStage();
