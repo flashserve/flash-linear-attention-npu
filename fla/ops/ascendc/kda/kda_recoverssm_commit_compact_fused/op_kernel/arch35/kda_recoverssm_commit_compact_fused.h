@@ -43,107 +43,83 @@ __simd_callee__ inline void StoreSnapshot(__ubuf__ State *dst, RegTensor<float> 
     }
 }
 
-// 更新一个 token 对应的所有状态行，并按需在 UB 中生成边界快照或紧凑的最终状态。
-template <bool Capture, bool PackedInput = false, bool PackedOutput = false, typename State>
-__simd_callee__ inline void ReplayStep(__ubuf__ float *state, __ubuf__ bfloat16_t *key, __ubuf__ bfloat16_t *decay,
-                                       __ubuf__ float *correction, __ubuf__ State *snapshot, MaskReg &mask)
+// 每组状态行在寄存器内连续重放，批内 token 之间不读写 UB 工作状态。
+constexpr uint16_t RegisterRows = 4;
+static_assert(A5Rows % RegisterRows == 0);
+using RowGroup = RegTensor<float>[RegisterRows];
+
+__simd_callee__ inline void ReplayRange(RowGroup &left, RowGroup &right, __ubuf__ bfloat16_t *key,
+                                        __ubuf__ bfloat16_t *decay, __ubuf__ float *correction,
+                                        MaskReg &mask, uint16_t begin, uint16_t end)
 {
-    RegTensor<float> keyLeft;
-    RegTensor<float> keyRight;
-    RegTensor<float> decayLeft;
-    RegTensor<float> decayRight;
-    LoadCoefficient(keyLeft, key, mask);
-    LoadCoefficient(keyRight, key + Lanes, mask);
-    LoadCoefficient(decayLeft, decay, mask);
-    LoadCoefficient(decayRight, decay + Lanes, mask);
 #pragma unroll 1
-    for (uint16_t row = 0; row < A5Rows; ++row) {
-        auto source = state + row * StateRowFloats;
-        RegTensor<float> left;
-        RegTensor<float> right;
-        RegTensor<float> factor;
-        if constexpr (PackedInput) {
-            auto input = snapshot + row * KeyDim;
-            LoadCoefficient(left, input, mask);
-            LoadCoefficient(right, input + Lanes, mask);
-        } else {
-            LoadAlign(left, source);
-            LoadAlign(right, source + Lanes);
-        }
-        LoadAlign<float, LoadDist::DIST_BRC_B32>(factor, correction + row);
-        Mul(left, left, decayLeft, mask);
-        Mul(right, right, decayRight, mask);
-        MulAddDst(left, factor, keyLeft, mask);
-        MulAddDst(right, factor, keyRight, mask);
-        if constexpr (PackedOutput) {
-            auto final = snapshot + A5Rows * KeyDim + row * KeyDim;
-            StoreSnapshot(final, left, mask);
-            StoreSnapshot(final + Lanes, right, mask);
-        } else {
-            StoreAlign(source, left, mask);
-            StoreAlign(source + Lanes, right, mask);
-        }
-        if constexpr (Capture) {
-            constexpr uint32_t snapshotPitch = std::is_same_v<State, float> ? StateRowFloats : KeyDim;
-            auto dst = snapshot + row * snapshotPitch;
-            StoreSnapshot(dst, left, mask);
-            StoreSnapshot(dst + Lanes, right, mask);
+    for (uint16_t t = begin; t < end; ++t) {
+        RegTensor<float> keyLeft;
+        RegTensor<float> keyRight;
+        RegTensor<float> decayLeft;
+        RegTensor<float> decayRight;
+        LoadCoefficient(keyLeft, key + t * KeyDim, mask);
+        LoadCoefficient(keyRight, key + t * KeyDim + Lanes, mask);
+        LoadCoefficient(decayLeft, decay + t * KeyDim, mask);
+        LoadCoefficient(decayRight, decay + t * KeyDim + Lanes, mask);
+#pragma unroll
+        for (uint16_t i = 0; i < RegisterRows; ++i) {
+            RegTensor<float> factor;
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(factor, correction + t * A5Rows + i);
+            Mul(left[i], left[i], decayLeft, mask);
+            Mul(right[i], right[i], decayRight, mask);
+            MulAddDst(left[i], factor, keyLeft, mask);
+            MulAddDst(right[i], factor, keyRight, mask);
         }
     }
 }
 
-// boundaryToken 是批内从 1 开始的步号，0 表示本批不保存边界。
-template <typename State>
+// 紧凑 BF16 初值与边界共用前半槽，最终快照写入后半槽。
+template <bool PackedInput, bool PackedOutput, bool Capture, typename State>
 __simd_vf__ inline void UpdateStateBatch(__ubuf__ float *state, __ubuf__ bfloat16_t *key, __ubuf__ bfloat16_t *decay,
                                          __ubuf__ float *correction, __ubuf__ State *snapshot,
-                                         uint32_t count, uint32_t boundaryToken, bool firstBatch, bool lastBatch)
+                                         uint16_t count, uint16_t boundaryToken)
 {
     MaskReg mask = CreateMask<float, MaskPattern::ALL>();
-    uint16_t first = 0;
-    if constexpr (std::is_same_v<State, bfloat16_t>) {
-        if (firstBatch && lastBatch && count == 1) {
-            if (boundaryToken == 1) {
-                ReplayStep<true, true, true>(state, key, decay, correction, snapshot, mask);
-            } else {
-                ReplayStep<false, true, true>(state, key, decay, correction, snapshot, mask);
-            }
-            return;
-        }
-        if (firstBatch) {
-            if (boundaryToken == 1) {
-                ReplayStep<true, true>(state, key, decay, correction, snapshot, mask);
-            } else {
-                ReplayStep<false, true>(state, key, decay, correction, snapshot, mask);
-            }
-            LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
-            first = 1;
-        }
-    }
-    uint16_t stop = static_cast<uint16_t>(count);
-    if constexpr (std::is_same_v<State, bfloat16_t>) {
-        if (lastBatch) {
-            --stop;
-        }
-    }
+    constexpr uint32_t snapshotPitch = std::is_same_v<State, float> ? StateRowFloats : KeyDim;
 #pragma unroll 1
-    for (uint16_t t = first; t < stop; ++t) {
-        if (t + 1 == boundaryToken) {
-            ReplayStep<true>(state, key + t * KeyDim, decay + t * KeyDim, correction + t * A5Rows, snapshot, mask);
-        } else {
-            ReplayStep<false>(state, key + t * KeyDim, decay + t * KeyDim, correction + t * A5Rows, snapshot, mask);
-        }
-        // 下一步读取本步写入的 FP32 工作状态。
-        LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
-    }
-    if constexpr (std::is_same_v<State, bfloat16_t>) {
-        if (lastBatch) {
-            auto lastKey = key + stop * KeyDim;
-            auto lastDecay = decay + stop * KeyDim;
-            auto lastCorrection = correction + stop * A5Rows;
-            if (boundaryToken == count) {
-                ReplayStep<true, false, true>(state, lastKey, lastDecay, lastCorrection, snapshot, mask);
+    for (uint16_t row = 0; row < A5Rows; row += RegisterRows) {
+        RowGroup left;
+        RowGroup right;
+#pragma unroll
+        for (uint16_t i = 0; i < RegisterRows; ++i) {
+            if constexpr (PackedInput) {
+                auto input = snapshot + (row + i) * KeyDim;
+                LoadCoefficient(left[i], input, mask);
+                LoadCoefficient(right[i], input + Lanes, mask);
             } else {
-                ReplayStep<false, false, true>(state, lastKey, lastDecay, lastCorrection, snapshot, mask);
+                auto input = state + (row + i) * StateRowFloats;
+                LoadAlign(left[i], input);
+                LoadAlign(right[i], input + Lanes);
+            }
+        }
+        if constexpr (Capture) {
+            ReplayRange(left, right, key, decay, correction + row, mask, 0, boundaryToken);
+#pragma unroll
+            for (uint16_t i = 0; i < RegisterRows; ++i) {
+                auto dst = snapshot + (row + i) * snapshotPitch;
+                StoreSnapshot(dst, left[i], mask);
+                StoreSnapshot(dst + Lanes, right[i], mask);
+            }
+            ReplayRange(left, right, key, decay, correction + row, mask, boundaryToken, count);
+        } else {
+            ReplayRange(left, right, key, decay, correction + row, mask, 0, count);
+        }
+#pragma unroll
+        for (uint16_t i = 0; i < RegisterRows; ++i) {
+            if constexpr (PackedOutput) {
+                auto final = snapshot + (A5Rows + row + i) * KeyDim;
+                StoreSnapshot(final, left[i], mask);
+                StoreSnapshot(final + Lanes, right[i], mask);
+            } else {
+                auto output = state + (row + i) * StateRowFloats;
+                StoreAlign(output, left[i], mask);
+                StoreAlign(output + Lanes, right[i], mask);
             }
         }
     }
@@ -602,7 +578,22 @@ private:
         }
     }
 
-    // 在一个 VF 内重放一块 token，相邻 token 之间的工作状态以 FP32 保存在 UB。
+    // 标量侧选择本批是否保存快照。boundaryToken 是批内保存快照前需要重放的步数。
+    template <bool PackedInput, bool PackedOutput>
+    __aicore__ inline void DispatchBatch(__ubuf__ float *state, __ubuf__ bfloat16_t *key, __ubuf__ bfloat16_t *decay,
+                                         __ubuf__ float *correction, __ubuf__ State *snapshot,
+                                         uint16_t count, uint16_t boundaryToken)
+    {
+        if (boundaryToken == 0) {
+            ReplayVector::UpdateStateBatch<PackedInput, PackedOutput, false>(
+                state, key, decay, correction, snapshot, count, 0);
+        } else {
+            ReplayVector::UpdateStateBatch<PackedInput, PackedOutput, true>(
+                state, key, decay, correction, snapshot, count, boundaryToken);
+        }
+    }
+
+    // 在一个 VF 内重放一块 token，批内 FP32 工作状态保留在寄存器。
     __aicore__ inline void ReplayToken(LocalTensor<float> live, LocalTensor<float> key, LocalTensor<float> gate,
                                        LocalTensor<float> correction, uint32_t start, uint32_t count,
                                        int32_t boundary, uint32_t boundaryStep, uint64_t head, LocalTensor<State> snapshot, bool lastBatch)
@@ -618,13 +609,24 @@ private:
                 }
             }
         }
-        const uint32_t boundaryToken = capture ? boundaryStep - start : 0;
+        const uint16_t boundaryToken = capture ? static_cast<uint16_t>(boundaryStep - start) : 0;
         auto state = reinterpret_cast<__ubuf__ float *>(live.GetPhyAddr());
         auto k = reinterpret_cast<__ubuf__ bfloat16_t *>(key.GetPhyAddr());
         auto decay = reinterpret_cast<__ubuf__ bfloat16_t *>(gate.GetPhyAddr());
         auto corr = reinterpret_cast<__ubuf__ float *>(correction.GetPhyAddr());
         auto saved = reinterpret_cast<__ubuf__ State *>(snapshot.GetPhyAddr());
-        ReplayVector::UpdateStateBatch<State>(state, k, decay, corr, saved, count, boundaryToken, start == 0, lastBatch);
+        const uint16_t size = static_cast<uint16_t>(count);
+        if constexpr (std::is_same_v<State, float>) {
+            DispatchBatch<false, false>(state, k, decay, corr, saved, size, boundaryToken);
+        } else if (start == 0 && lastBatch) {
+            DispatchBatch<true, true>(state, k, decay, corr, saved, size, boundaryToken);
+        } else if (start == 0) {
+            DispatchBatch<true, false>(state, k, decay, corr, saved, size, boundaryToken);
+        } else if (lastBatch) {
+            DispatchBatch<false, true>(state, k, decay, corr, saved, size, boundaryToken);
+        } else {
+            DispatchBatch<false, false>(state, k, decay, corr, saved, size, boundaryToken);
+        }
         PipeBarrier<PIPE_V>();
     }
 
