@@ -1465,7 +1465,8 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale, chunk_size=64, *,
     if getattr(k, "ndim", 0) in (3, 4) and getattr(v, "ndim", 0) in (3, 4):
         if k.shape[-1] == 256 and v.shape[-1] == 256:
             return _npu_chunk_kda_fwd_256(**locals())
-        if chunk_size == 64 and (k.shape[-1], v.shape[-1]) in _KDA_FWD_PAD_DIM:
+        if (chunk_size == 64 and not isinstance(chunk_size, bool)
+                and (k.shape[-1], v.shape[-1]) in _KDA_FWD_PAD_DIM):
             return _chunk_kda_fwd_padded(**locals())
     return _npu_chunk_kda_fwd_base(**locals())
 
@@ -1477,10 +1478,17 @@ def _chunk_kda_fwd_padded(q, k, v, g, *, initial_state, dt_bias, state_v_first, 
 
     from ._kda_policy import _is_kda_bwd_arch22
 
+    if not all(hasattr(x, "shape") and hasattr(x, "dtype") and hasattr(x, "device")
+               for x in (q, k, v, g)):
+        raise RuntimeError("npu_chunk_kda_fwd: small KV requires tensor q/k/v/g")
     if not _is_kda_bwd_arch22(q):
         raise RuntimeError("npu_chunk_kda_fwd: small KV requires A2/A3")
     if q.dtype not in (torch.float16, torch.bfloat16) or k.dtype != q.dtype or v.dtype != q.dtype:
         raise RuntimeError("npu_chunk_kda_fwd: small KV requires matching FP16 or BF16 q/k/v")
+    layout = _char_code("npu_chunk_kda_fwd", "layout", options["layout"])
+    expected_rank = 3 if layout in (_LAYOUT_CODES["TND"], _LAYOUT_CODES["NTD"]) else 4
+    if q.ndim != expected_rank or v.ndim != expected_rank:
+        raise RuntimeError("npu_chunk_kda_fwd: input rank does not match layout")
     kd, vd = k.shape[-1], v.shape[-1]
     dim = _KDA_FWD_PAD_DIM[kd, vd]
     # Check logical widths before padding so an invalid input cannot be
@@ -1488,22 +1496,29 @@ def _chunk_kda_fwd_padded(q, k, v, g, *, initial_state, dt_bias, state_v_first, 
     if q.shape != k.shape or g.shape != (*v.shape[:-1], kd):
         raise RuntimeError("npu_chunk_kda_fwd: expected q/k of equal shape and g shaped like v with K channels")
     rows, cols = (vd, kd) if state_v_first else (kd, vd)
-    if initial_state is not None and initial_state.shape[-2:] != (rows, cols):
+    if initial_state is not None and (
+            getattr(initial_state, "ndim", 0) != 4 or initial_state.shape[-2:] != (rows, cols)):
         raise RuntimeError("npu_chunk_kda_fwd: invalid initial_state dimensions for small KV")
     if any(options[name] is not None for name in
            ("q_hat_out", "k_hat_out", "q_rstd_out", "k_rstd_out", "beta_eff_out")):
         raise RuntimeError("npu_chunk_kda_fwd: small KV does not export auxiliary outputs")
     if (options["use_qk_l2norm_in_kernel"] or options["use_beta_sigmoid_in_kernel"]
+            or options["allow_neg_eigval"]
             or (options["use_exp2"] is not None and not options["use_exp2"])):
-        raise RuntimeError("npu_chunk_kda_fwd: small KV requires default norm, beta and exp2 switches")
+        raise RuntimeError(
+            "npu_chunk_kda_fwd: small KV requires default norm, beta, eigval and exp2 switches")
+
+    heads = v.shape[-2] if layout in (_LAYOUT_CODES["BSND"], _LAYOUT_CODES["TND"]) else v.shape[-3]
+    if kd != dim and options["use_gate_in_kernel"] and dt_bias is not None:
+        if getattr(dt_bias, "shape", None) != (heads * kd,):
+            raise RuntimeError("npu_chunk_kda_fwd: dt_bias must have shape [HV*K]")
 
     if kd != dim:
+        # Promote FP16 g before padding so _npu_chunk_kda_fwd_base avoids a second full copy.
+        if g.dtype == torch.float16:
+            g = g.float()
         q, k, g = (pad(x, (0, dim - kd)) for x in (q, k, g))
         if options["use_gate_in_kernel"] and dt_bias is not None:
-            layout = _char_code("npu_chunk_kda_fwd", "layout", options["layout"])
-            heads = v.shape[-2] if layout in (_LAYOUT_CODES["BSND"], _LAYOUT_CODES["TND"]) else v.shape[-3]
-            if dt_bias.shape != (heads * kd,):
-                raise RuntimeError("npu_chunk_kda_fwd: dt_bias must have shape [HV*K]")
             dt_bias = pad(dt_bias.reshape(heads, kd), (0, dim - kd)).flatten()
     v = pad(v, (0, dim - vd))
     state = None if initial_state is None else pad(initial_state, (0, dim - cols, 0, dim - rows))
@@ -1607,6 +1622,10 @@ def _npu_chunk_kda_fwd_base(q, k, v, g, beta, scale, chunk_size=64, *,
     key_dim = int(k.shape[-1])
     value_dim = int(v.shape[-1])
     if key_dim != value_dim or key_dim not in _KDA_FWD_SUPPORTED_KV_DIMS:
+        if (key_dim, value_dim) in _KDA_FWD_PAD_DIM:
+            raise RuntimeError(
+                "npu_chunk_kda_fwd: small KV requires chunk_size=64 on A2/A3, "
+                f"but got chunk_size={chunk_size} for K={key_dim}, V={value_dim}.")
         raise RuntimeError(
             "npu_chunk_kda_fwd: K/V must both be 64 or both be 128 "
             "(mixed K/V and other dims are not supported), "

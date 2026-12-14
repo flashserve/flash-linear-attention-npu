@@ -172,6 +172,11 @@ fla-org 的 `l2norm_fwd` → `save_for_backward` → `l2norm_bwd` 一致。配�
 可选传），调用方可以自行编排 `Prepare -> ChunkFwdH -> ChunkKdaFwdFinalize` 并直接取用这些
 保存值。
 
+输入维度契约：基础规格支持 `K=V=64` 与 `K=V=128` 两档，直接调用 aclnn 或独立子算子时，
+混合档（如 `K=64,V=128`）与其它取值（不含 A2/A3 `aclnnChunkKdaFwdV2` 的 KV256）都在参数校验阶段
+返回 `ACLNN_ERR_PARAM_INVALID`，报错文本会打印实际的 `Kdim/Vdim`；Python 入口在发起调用前
+执行同等校验。
+
 ### 小 KV 前向
 
 A2/A3 的 Python 整体前向在 `chunk_size=64` 时支持以下额外规格。直接调用 aclnn 或
