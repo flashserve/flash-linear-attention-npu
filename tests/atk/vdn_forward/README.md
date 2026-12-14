@@ -110,7 +110,7 @@ with torch.inference_mode():
     )
 ```
 
-在确定性模式、关闭 matmul 和 conv 的 HF32 后运行。首次遇到未预置的形状可能触发 CANN host tiling，计时时请注明是否含首次调用。可用 `test_frontend.py` 验证公开入口、FP32 中间结果及最终输出。
+使用融合路径时，关闭 matmul 和 conv 的 HF32。PyTorch 的确定性开关可保持调用方的设置。首次遇到未预置的形状可能触发 CANN host tiling，计时时请注明是否含首次调用。可用 `test_frontend.py` 验证公开入口、FP32 中间结果及最终输出。
 
 ## 910B 动态单核验证
 

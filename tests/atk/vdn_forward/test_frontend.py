@@ -73,9 +73,9 @@ class TestFrontend(unittest.TestCase):
             return torch.randn(*shape, generator=rng).bfloat16().to(device)
         try:
             torch.npu.matmul.allow_hf32 = torch.npu.conv.allow_hf32 = False
-            torch.use_deterministic_algorithms(True)
             for length, heads in ((1, 2), (3, 1)):
                 with self.subTest(length=length, heads=heads), torch.npu.device(device):
+                    torch.use_deterministic_algorithms(True)
                     args = on_device(make_case(3, heads, 17, torch.bfloat16, seed=1394),device)
                     opt = dict(frame_mean=tensor(3,128), down_weight=tensor(128,128),
                                up_weight=tensor(heads*128,128), dt_bias=tensor(heads*128),
@@ -88,11 +88,13 @@ class TestFrontend(unittest.TestCase):
                     reference = invoke(tk,tv,beta)
                     def padded(t):
                         return t.as_strided(t.shape,tuple(2**43 if n==1 else d for n,d in zip(t.shape,t.stride())))
-                    with patch.object(stable, "_op", wraps=stable._op) as lookup:
-                        result = invoke(padded(tk),padded(tv),padded(beta))
-                    self.assertTrue(any(x.args == ("npu_vdn_pipeline_from_features_dynamic",)
-                                        for x in lookup.call_args_list))
-                    self.assertTrue(torch.equal(result.cpu().view(torch.int16),reference.cpu().view(torch.int16)))
+                    for deterministic in (True, False):
+                        with self.subTest(deterministic=deterministic):
+                            torch.use_deterministic_algorithms(deterministic)
+                            with patch.object(stable, "_op", wraps=stable._op) as lookup:
+                                result = invoke(padded(tk),padded(tv),padded(beta))
+                            lookup.assert_any_call("npu_vdn_pipeline_from_features_dynamic")
+                            self.assertTrue(torch.equal(result.cpu().view(torch.int16),reference.cpu().view(torch.int16)))
         finally:
             torch.npu.matmul.allow_hf32, torch.npu.conv.allow_hf32 = saved[:2]
             torch.use_deterministic_algorithms(saved[2],warn_only=saved[3])
@@ -157,9 +159,11 @@ class TestFrontend(unittest.TestCase):
                     observed.extend((values[4],values[6]))
                 return result
             return invoke
-        with patch.object(stable,"_op",lookup):
-            out = mod.vdn_forward_from_features(*args[:4],args[5],frame_mean=mean,down_weight=down,up_weight=up,
+        def fused():
+            return mod.vdn_forward_from_features(*args[:4],args[5],frame_mean=mean,down_weight=down,up_weight=up,
                     dt_bias=dt_bias,a_log=a_log,text_k=tk,text_v=tv,text_beta=beta,**options)
+        with patch.object(stable,"_op",lookup):
+            out = fused()
         frontend = importlib.import_module("fla_npu.ops.vdn.frontend")
         if (frontend._device_soc(device) and frontend._manual._core_counts(device) in ((20, 40), (24, 48))
                 and frontend._host_tables(f, h, mean.shape[1], length, frontend._device_soc(device))):
@@ -170,3 +174,12 @@ class TestFrontend(unittest.TestCase):
                 self.assertTrue(torch.equal(observed[1].view(torch.int32),args[6].view(torch.int32)))
         self.assertTrue(torch.equal(out.cpu().view(torch.int16),old.cpu().view(torch.int16)))
         check(out,expected(apply_short_conv(case,(27,15),weights)))
+        if observed and (f,h,length) == (85,7,3797):
+            torch.use_deterministic_algorithms(False)
+            try:
+                with patch.object(stable, "_op", wraps=stable._op) as lookup_off:
+                    out_off = fused()
+                lookup_off.assert_any_call("npu_vdn_pipeline_from_features")
+                self.assertTrue(torch.equal(out_off.cpu().view(torch.int16),out.cpu().view(torch.int16)))
+            finally:
+                torch.use_deterministic_algorithms(True)

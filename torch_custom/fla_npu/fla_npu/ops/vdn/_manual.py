@@ -103,7 +103,7 @@ def try_forward(q, k, v, beta, alpha, bounds, text_state, *, delta_rule, fuse_si
     if (not _HAS_KERNEL or not (1 <= frames <= 1024 and 1 <= heads <= 64) or tokens < 1 or dim != 128
             or delta_rule != "newton_schulz" or not (fuse_silu and fuse_qk_l2norm and pad_tail)
             or frame_tile < 1 or frame_tile & (frame_tile - 1)
-            or not torch.are_deterministic_algorithms_enabled() or torch.npu.matmul.allow_hf32
+            or torch.npu.matmul.allow_hf32
             or torch.npu.conv.allow_hf32 or torch.npu.is_current_stream_capturing()
             or "910B" not in torch.npu.get_device_name(q.device)):
         return None

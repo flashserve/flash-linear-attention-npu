@@ -77,6 +77,19 @@ class TestVdnPipeline(unittest.TestCase):
                         self.assertTrue(torch.equal(output.view(torch.int16), baseline.view(torch.int16)))
                         oracle = expected(apply_short_conv(case, grid, weights) if grid else case)
                         check(output, oracle)
+                        if (legacy or dynamic) and (f, h, tokens, grid) in (
+                            (85, 7, 405, (27, 15)), (3, 2, 17, None)
+                        ):
+                            torch.use_deterministic_algorithms(False)
+                            try:
+                                with patch.object(_manual, "_launch", wraps=_manual._launch) as mode_launch:
+                                    default_output = entry.vdn_forward(*args, **options)
+                                mode_launch.assert_called_once()
+                                self.assertEqual(mode_launch.call_args.kwargs.get("dynamic", False), dynamic)
+                                self.assertFalse(torch.are_deterministic_algorithms_enabled())
+                                self.assertTrue(torch.equal(default_output.view(torch.int16), output.view(torch.int16)))
+                            finally:
+                                torch.use_deterministic_algorithms(True)
                         if (f, h, grid) == (85, 7, (27, 15)):
                             # Submit consecutive forwards on the same stream before readback.
                             repeated = [entry.vdn_forward(*args, **options) for _ in range(3)]

@@ -142,13 +142,13 @@ def vdn_forward_from_features(q,k,v,beta,bounds,*,frame_mean,down_weight,up_weig
         tables=None
         if (_manual._HAS_KERNEL and down_weight.shape[0]==128 and 64<=f<=96 and 4<=h<=16
             and s==405 and 0<mean.shape[1]<=65536 and length<=min(4096,f*s) and not torch.npu.is_current_stream_capturing()
-            and not torch.npu.matmul.allow_hf32 and torch.are_deterministic_algorithms_enabled()):
+            and not torch.npu.matmul.allow_hf32):
             soc=_device_soc(q.device)
             if soc is not None:
                 tables=_device_tables(q.device,torch.npu.current_stream(q.device).stream_id,f,h,mean.shape[1],length,soc)
         if (tables is None and down_weight.shape[0] == 128 and 1 <= f <= 1024 and 1 <= h <= 64
                 and 0 < s and 0 < mean.shape[1] <= 65536 and length <= 65536
-                and torch.are_deterministic_algorithms_enabled() and not torch.npu.is_current_stream_capturing()
+                and not torch.npu.is_current_stream_capturing()
                 and _manual._dynamic_available(True)):
             tables = (torch.empty(0, device=q.device, dtype=torch.uint8),) * 3
         if length and tables is not None:
