@@ -27,8 +27,8 @@ PROFILES = {
     "odd-heads": dict(layout="PCW", slots=6, strided=False, value_heads=3, key_heads=1, aligned=True),
     "many-layers": dict(layout="PCW", slots=1, strided=False, value_heads=1, key_heads=1, layers=65),
 }
-NEGATIVES = ("empty-list", "layer-count", "shape", "stride", "mixed-dtype", "key-dtype",
-             "correction-dtype", "nd-format", "overlap", "head-ratio", "missing-boundary", "vector-rank",
+NEGATIVES = ("empty-list", "layer-count", "state-width", "vector-length", "mixed-dtype", "key-dtype",
+             "correction-dtype", "conv-dtype", "state-rank", "head-ratio", "missing-boundary", "vector-rank",
              "vector-dtype", "record-count", "history", "tail-state", "tail-correction", "tail-key",
              "tail-decay")
 

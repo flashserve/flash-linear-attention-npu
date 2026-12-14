@@ -5744,7 +5744,7 @@
   {
     "id": 198,
     "default_seed": 1729,
-    "name": "negative_shape_fp32_bf16_1729",
+    "name": "negative_state-width_fp32_bf16_1729",
     "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
     "version": "v2.1",
     "api": "pytorch",
@@ -5773,7 +5773,7 @@
   {
     "id": 199,
     "default_seed": 2718,
-    "name": "negative_shape_fp32_bf16_2718",
+    "name": "negative_state-width_fp32_bf16_2718",
     "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
     "version": "v2.1",
     "api": "pytorch",
@@ -5802,7 +5802,7 @@
   {
     "id": 200,
     "default_seed": 8191,
-    "name": "negative_shape_fp32_bf16_8191",
+    "name": "negative_state-width_fp32_bf16_8191",
     "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
     "version": "v2.1",
     "api": "pytorch",
@@ -5831,7 +5831,7 @@
   {
     "id": 201,
     "default_seed": 1729,
-    "name": "negative_stride_fp32_bf16_1729",
+    "name": "negative_vector-length_fp32_bf16_1729",
     "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
     "version": "v2.1",
     "api": "pytorch",
@@ -5860,7 +5860,7 @@
   {
     "id": 202,
     "default_seed": 2718,
-    "name": "negative_stride_fp32_bf16_2718",
+    "name": "negative_vector-length_fp32_bf16_2718",
     "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
     "version": "v2.1",
     "api": "pytorch",
@@ -5889,7 +5889,7 @@
   {
     "id": 203,
     "default_seed": 8191,
-    "name": "negative_stride_fp32_bf16_8191",
+    "name": "negative_vector-length_fp32_bf16_8191",
     "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
     "version": "v2.1",
     "api": "pytorch",
@@ -6179,7 +6179,7 @@
   {
     "id": 213,
     "default_seed": 1729,
-    "name": "negative_nd-format_fp32_bf16_1729",
+    "name": "negative_conv-dtype_fp32_bf16_1729",
     "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
     "version": "v2.1",
     "api": "pytorch",
@@ -6208,7 +6208,7 @@
   {
     "id": 214,
     "default_seed": 2718,
-    "name": "negative_nd-format_fp32_bf16_2718",
+    "name": "negative_conv-dtype_fp32_bf16_2718",
     "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
     "version": "v2.1",
     "api": "pytorch",
@@ -6237,7 +6237,7 @@
   {
     "id": 215,
     "default_seed": 8191,
-    "name": "negative_nd-format_fp32_bf16_8191",
+    "name": "negative_conv-dtype_fp32_bf16_8191",
     "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
     "version": "v2.1",
     "api": "pytorch",
@@ -6266,7 +6266,7 @@
   {
     "id": 216,
     "default_seed": 1729,
-    "name": "negative_overlap_fp32_bf16_1729",
+    "name": "negative_state-rank_fp32_bf16_1729",
     "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
     "version": "v2.1",
     "api": "pytorch",
@@ -6295,7 +6295,7 @@
   {
     "id": 217,
     "default_seed": 2718,
-    "name": "negative_overlap_fp32_bf16_2718",
+    "name": "negative_state-rank_fp32_bf16_2718",
     "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
     "version": "v2.1",
     "api": "pytorch",
@@ -6324,7 +6324,7 @@
   {
     "id": 218,
     "default_seed": 8191,
-    "name": "negative_overlap_fp32_bf16_8191",
+    "name": "negative_state-rank_fp32_bf16_8191",
     "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
     "version": "v2.1",
     "api": "pytorch",

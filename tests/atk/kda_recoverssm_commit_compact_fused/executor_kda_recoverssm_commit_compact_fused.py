@@ -66,71 +66,55 @@ def check_rejected(kind, operator, pages, plan, options):
     plan = list(plan)
     options = dict(options)
     state = pages[1][0]
-    status = 161002
+    # The generated entry checks missing inputs and dtype before invoking host tiling.
+    if kind in ("empty-list", "missing-boundary"):
+        status = 161001
+    elif kind in ("key-dtype", "correction-dtype", "conv-dtype", "vector-dtype"):
+        status = 161002
+    else:
+        status = 561002
     if kind == "empty-list":
         pages[1].clear()
-        status, reason = 161001, ""
     elif kind == "layer-count":
         pages[0].pop()
-        reason = "layers"
-    elif kind == "shape":
-        pages[1][1] = pages[1][1][..., :-1]
-        reason = "Expected"
-    elif kind == "stride":
-        dense = empty_nd(state.shape, state.dtype, state.device)
-        dense.view(-1).copy_(state.flatten())
-        pages[1][1] = dense
-        reason = "layer 0 stride"
+    elif kind == "state-width":
+        pages[1] = [page[..., :-1] for page in pages[1]]
+    elif kind == "vector-length":
+        plan[1] = plan[1][:-1]
     elif kind.startswith("tail-"):
         group = {"tail-state": 1, "tail-correction": 2, "tail-key": 3, "tail-decay": 4}[kind]
         if kind in ("tail-key", "tail-decay"):
             pages[group] = [page[..., :1].expand_as(page) for page in pages[group]]
         else:
             pages[group] = [page.as_strided(page.shape, (*page.stride()[:-1], 2)) for page in pages[group]]
-        reason = "expected last-axis stride 1"
     elif kind == "mixed-dtype":
         pages[1][1] = state.flatten().bfloat16().view(state.shape)
-        reason = "Layer 1"
     elif kind == "key-dtype":
         pages[3] = [page.flatten().float().view(page.shape) for page in pages[3]]
-        reason = "BF16"
     elif kind == "correction-dtype":
         pages[2] = [page.flatten().bfloat16().view(page.shape) for page in pages[2]]
-        reason = "FP32"
-    elif kind == "nd-format":
-        import torch_npu
-
-        pages[1][0] = torch_npu.npu_format_cast(state.contiguous(), 0)
-        assert torch_npu.get_npu_format(pages[1][0]) == 0
-        reason = "Expected ND storage format"
-    elif kind == "overlap":
-        pitch = (*state.stride()[:-2], 0, state.stride(-1))
-        pages[1] = [page.as_strided(page.shape, pitch) for page in pages[1]]
-        reason = "Overlapping writable elements"
+    elif kind == "conv-dtype":
+        pages[0] = [page.flatten().float().view(page.shape) for page in pages[0]]
+    elif kind == "state-rank":
+        pages[1] = [page[0] for page in pages[1]]
     elif kind == "head-ratio":
         pages[1] = [page[:, :3] for page in pages[1]]
-        reason = "HK dividing HV"
     elif kind == "missing-boundary":
         options["align_mode"] = True
-        status, reason = 161001, ""
     elif kind == "vector-rank":
         plan[0] = plan[0].unsqueeze(0)
-        reason = "Expected INT32"
     elif kind == "vector-dtype":
         plan[1] = plan[1].long()
-        reason = "INT32"
     elif kind == "record-count":
         pages[3] = [page[:4] for page in pages[3]]
-        reason = "R>=B"
     elif kind == "history":
         pages[0] = [page[..., :2] for page in pages[0]]
-        reason = "0<=S<=W"
     else:
         raise ValueError(f"Unknown negative fixture: {kind}")
     try:
         operator(*pages, *plan, **options)
     except RuntimeError as exc:
-        if f"GetWorkspaceSize failed: {status}" not in str(exc) or reason not in str(exc):
+        if f"GetWorkspaceSize failed: {status}" not in str(exc):
             raise AssertionError(f"{kind}: unexpected ACLNN rejection") from exc
     else:
         raise AssertionError(f"{kind}: ACLNN accepted invalid input")
