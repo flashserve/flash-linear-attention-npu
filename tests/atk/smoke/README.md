@@ -2,17 +2,13 @@
 
 常规 NPU CI 在 Example/ST 后只运行变更命中的单算子 ATK，不执行 GDN/KDA 模型用例。完整模型清单通过[独立模型回归任务](../../../ci/model_cases/README.md)手动执行。显式指定 `ops=...` 的编译任务沿用原流程。
 
-## 守护范围与复测（2026-12-13）
+## 守护范围
 
-GDN 本轮只复核 A5；A2 的 GDN 入口不计入缺口，也不新增其平台套件。
-共享算子用于 KDA 的既有 A2 守护及其它已登记 A2 用例继续保留。
-12 月 9 日接入 GDN fwd 的 3 条和 KDA fused gate200 的 200 条。12 月 13 日将 [GDN Prepare 和 SolveTri](#gdn-prepare-和-solvetri-手动复测) 的 282 条 A5 用例纳入默认冒烟候选范围。
-两个接入入口的来源、CPU 双标杆差异及验证记录见
-[本轮移植说明](MIGRATION-20261209.md)。
-`chunk_kda_bwd_recompute` 的 A5 711 条保持遗留、禁用状态。
-
-12 月 12 日验证六个入口的 129 条新增输入。113 条进入默认清单，16 条供单独复测。
-[增量验证、失败 ID 和复测命令](VALIDATION-20261212.md)包含构建提交、标杆和平台信息。
+GDN 前向、Prepare 和 SolveTri 在 A5 上守护，KDA 使用的共享算子保留已有 A2 登记。
+A5 的 `chunk_gated_delta_rule_fwd` 登记 30 条，`chunk_kda_fwd_fused` 登记 212 条。
+原始输入来源、种子和 CPU 双标杆适配见[标杆与用例来源](BASELINES.md)。
+GDN Prepare 和 SolveTri 分别登记 82 条、200 条，复测方法见下节。
+`chunk_kda_bwd_recompute` 的 A5 套件共 711 条，仍保持禁用。
 
 ## GDN Prepare 和 SolveTri 手动复测
 
