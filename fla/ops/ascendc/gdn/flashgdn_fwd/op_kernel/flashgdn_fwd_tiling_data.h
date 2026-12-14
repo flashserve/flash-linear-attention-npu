@@ -44,7 +44,12 @@ struct FlashGdnFwdTilingData {
     uint64_t hasEmptySequences;  // host 对 packed counts 单次求得；普通路径无需额外扫描 CU。
 
     uint64_t tokenMajorMask;
-    uint64_t qOffset, kOffset, vOffset, rawGOffset, betaOffset;
+    // 原 Q 保持物理直读，复用旧打包路径的 Q 偏移字段，保持 ABI11 布局。
+    union {
+        uint64_t qOffset;
+        uint64_t qkRawOffset;     // FP32 [B,Hk,T,BT]，从 Prepare 保留到 O 完成
+    };
+    uint64_t kOffset, vOffset, rawGOffset, betaOffset;
 
     // 各阶段保留真实 B/N/T/H，均按 cubeCores 个实际 AIC 配套资源。
     // 原生阶段内部的 workspace offset 相对于 scratchOffset。

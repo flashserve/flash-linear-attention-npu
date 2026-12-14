@@ -122,6 +122,10 @@ struct Arguments {
     uint64_t useBetaSigmoid{};
     uint64_t allowNegEigval{};
     uint64_t useExp2{};
+    // FlashGDN私有：默认空，不改变独立Prepare的计算路径或输出。
+    Address q{};           // 原始Q，与K具有相同HK/Dk，物理布局独立。
+    Address qkRaw{};       // 可空FP32 [B,HK,T,BT]，仅写valid×valid，行步长BT。
+    uint64_t qTokenMajor{};
 };
 
 namespace Local {

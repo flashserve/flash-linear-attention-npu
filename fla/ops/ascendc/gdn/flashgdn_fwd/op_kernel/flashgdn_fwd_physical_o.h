@@ -10,6 +10,15 @@ namespace FlashGdn {
 template <bool QTokenMajor, bool KTokenMajor>
 struct PhysicalOQkInputLayout : Catlass::Gemm::Kernel::GDNFwdOHeadMajorQkLayout {
     using Dense = Catlass::Gemm::Kernel::GDNFwdOHeadMajorQkLayout;
+    static constexpr bool PRECOMPUTED_QK = true;
+    static constexpr uint32_t ATTN_ROW_STRIDE = 32;
+
+    // qkOffset 仍是 scheduler 的逻辑 head-major Q/K 元素地址，已含 packed CU 起点。
+    // 先解成 (batch,key head,absolute token) 行，再进入 Prepare 的 FP32 32 列只读表。
+    __aicore__ static inline int64_t AttnOffset(int64_t qkOffset, int64_t, uint32_t width)
+    {
+        return qkOffset / width * ATTN_ROW_STRIDE;
+    }
 
     // 原 scheduler 的 offset 已包含 packed 序列的真实 CU 起点。
     // 解出物理 batch/key head/global token，再改为 BSND/TND 的同一元素位置。
@@ -67,7 +76,7 @@ __aicore__ inline void RunPhysicalO(const __gm__ FlashGdnFwdTilingData &t, GM_AD
     Catlass::Gemm::Kernel::GDNFwdOKernel<bfloat16_t, float, float, true, InputLayout, true, 32> kernel;
     kernel.Init(q, k, user + t.vNewOffset, user + t.hOffset,
                 user + t.gCumsumOffset, t.isVarlen ? cu : nullptr, t.isVarlen ? indices : nullptr, output,
-                &local, user + t.scratchOffset);
+                &local, user + t.scratchOffset, user + t.qkRawOffset);
     kernel.Process();
 }
 

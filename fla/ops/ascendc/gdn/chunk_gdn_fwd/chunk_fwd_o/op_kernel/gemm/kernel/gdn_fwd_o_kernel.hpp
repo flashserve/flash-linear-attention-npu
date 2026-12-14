@@ -83,6 +83,15 @@ namespace Catlass::Gemm::Kernel {
 // 原有实例默认使用同一 packed head-major 地址与 layout 表达式。
 // 新入口可仅替换 Q/K 的 GM 视图，复用本类的 MMAD、流水、同步及 epilogue。
 struct GDNFwdOHeadMajorQkLayout {
+    // 普通 O 仍在自己的两槽 workspace 中计算 QK；FlashGDN 可替换成 Prepare 的只读表。
+    static constexpr bool PRECOMPUTED_QK = false;
+    static constexpr uint32_t ATTN_ROW_STRIDE = 0;
+
+    __aicore__ static inline int64_t AttnOffset(int64_t, int64_t workOffset, uint32_t)
+    {
+        return workOffset;
+    }
+
     template <typename Element, typename Layout>
     __aicore__ static inline auto MakeQLayout(uint32_t batch, uint32_t heads, uint32_t tokens, uint32_t width)
     {
@@ -119,6 +128,8 @@ public:
     // 0 保留原生 64/128 的模板与运行时选择；融合 BT32 显式实例化 32。
     static_assert(ChunkRows == 0 || ChunkRows == 32, "Supported fixed O chunk template");
     static constexpr uint32_t MASK_TILE_N = ChunkRows == 32 ? 32 : 64;
+    static constexpr bool USE_PRECOMPUTED_QK = QkInputLayout::PRECOMPUTED_QK;
+    static_assert(!USE_PRECOMPUTED_QK || ChunkRows == 32, "Precomputed QK uses BT32 rows");
 
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
     using ArchTag = Arch::Ascend950;
@@ -265,7 +276,8 @@ public:
     __aicore__ inline GDNFwdOKernel() {}
 
     __aicore__ inline void Init(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR h, GM_ADDR g,
-        GM_ADDR cu_seqlens, GM_ADDR chunk_offsets, GM_ADDR o, const GDN::ChunkFwdOTilingData *tilingData, GM_ADDR user) {
+        GM_ADDR cu_seqlens, GM_ADDR chunk_offsets, GM_ADDR o, const GDN::ChunkFwdOTilingData *tilingData, GM_ADDR user,
+        GM_ADDR rawQk = nullptr) {
 
         shapeBatch = tilingData->shapeBatch;
         seqlen = tilingData->seqlen;
@@ -291,7 +303,11 @@ public:
         gmO.SetGlobalBuffer((__gm__ ElementVNEW *)o);
         gmVWorkspace.SetGlobalBuffer((__gm__ ElementOinter *)(user + vWorkspaceOffset));
         gmHWorkspace.SetGlobalBuffer((__gm__ ElementOinter *)(user + hWorkspaceOffset));
-        gmAttnWorkspace.SetGlobalBuffer((__gm__ ElementAtten *)(user + attnWorkspaceOffset));
+        if constexpr (USE_PRECOMPUTED_QK) {
+            gmAttnWorkspace.SetGlobalBuffer((__gm__ ElementAtten *)rawQk);
+        } else {
+            gmAttnWorkspace.SetGlobalBuffer((__gm__ ElementAtten *)(user + attnWorkspaceOffset));
+        }
         gmAftermaskWorkspace.SetGlobalBuffer((__gm__ ElementAttenMasked *)(user + aftermaskWorkspaceOffset));
         gmMask.SetGlobalBuffer((__gm__ ElementMask *)(user + maskWorkspaceOffset));
 
@@ -343,23 +359,25 @@ public:
             cubeBlockScheduler.InitTask();
 
             // === Phase 1a: Cube1 当前 task（装载+计算+Fixpipe 写出完整流）===
-            if (cubeBlockScheduler.isRunning && coreIdx < coreNum) {
-                uint32_t streamId = cubeBlockScheduler.GetCurStageId();
-                GDNFwdOOffsets& cube1Offsets = cubeBlockScheduler.GetCube1Offsets();
-                int64_t cube1OffsetQ = QkInputLayout::QOffset(cube1Offsets.qkOffset, kNumHead, seqlen, kHeadDim);
-                int64_t cube1OffsetK = QkInputLayout::KOffset(cube1Offsets.qkOffset, kNumHead, seqlen, kHeadDim);
-                int64_t cube1OffsetAttn = cube1Offsets.attnWorkOffset;
-                auto attenLayout = tla::MakeLayout<ElementAtten, LayoutAtten>(coreNum * chunkSize * PING_PONG_STAGES, cube1Offsets.blockTokens);
-                auto tensorQ = tla::MakeTensor(gmQ[cube1OffsetQ], qLayout, Catlass::Arch::PositionGM{});
-                auto tensorK = tla::MakeTensor(gmK[cube1OffsetK], kLayout, Catlass::Arch::PositionGM{});
-                auto tensorAttn = tla::MakeTensor(gmAttnWorkspace[cube1OffsetAttn], attenLayout, Catlass::Arch::PositionGM{});
-                GemmCoord cube1Shape{cube1Offsets.blockTokens, cube1Offsets.blockTokens, kHeadDim};
-                auto tensorBlockQ = GetTile(tensorQ, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.k()));
-                auto tensorBlockK = GetTile(tensorK, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.k(), cube1Shape.n()));
-                auto tensorBlockAttn = GetTile(tensorAttn, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.n()));
-                blockMmadQKOvl.preSetFlags();
-                blockMmadQKOvl(tensorBlockQ, tensorBlockK, tensorBlockAttn, cube1Shape);
-                blockMmadQKOvl.waitL1Drained();
+            if constexpr (!USE_PRECOMPUTED_QK) {
+                if (cubeBlockScheduler.isRunning && coreIdx < coreNum) {
+                    uint32_t streamId = cubeBlockScheduler.GetCurStageId();
+                    GDNFwdOOffsets& cube1Offsets = cubeBlockScheduler.GetCube1Offsets();
+                    int64_t cube1OffsetQ = QkInputLayout::QOffset(cube1Offsets.qkOffset, kNumHead, seqlen, kHeadDim);
+                    int64_t cube1OffsetK = QkInputLayout::KOffset(cube1Offsets.qkOffset, kNumHead, seqlen, kHeadDim);
+                    int64_t cube1OffsetAttn = cube1Offsets.attnWorkOffset;
+                    auto attenLayout = tla::MakeLayout<ElementAtten, LayoutAtten>(coreNum * chunkSize * PING_PONG_STAGES, cube1Offsets.blockTokens);
+                    auto tensorQ = tla::MakeTensor(gmQ[cube1OffsetQ], qLayout, Catlass::Arch::PositionGM{});
+                    auto tensorK = tla::MakeTensor(gmK[cube1OffsetK], kLayout, Catlass::Arch::PositionGM{});
+                    auto tensorAttn = tla::MakeTensor(gmAttnWorkspace[cube1OffsetAttn], attenLayout, Catlass::Arch::PositionGM{});
+                    GemmCoord cube1Shape{cube1Offsets.blockTokens, cube1Offsets.blockTokens, kHeadDim};
+                    auto tensorBlockQ = GetTile(tensorQ, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.k()));
+                    auto tensorBlockK = GetTile(tensorK, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.k(), cube1Shape.n()));
+                    auto tensorBlockAttn = GetTile(tensorAttn, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.n()));
+                    blockMmadQKOvl.preSetFlags();
+                    blockMmadQKOvl(tensorBlockQ, tensorBlockK, tensorBlockAttn, cube1Shape);
+                    blockMmadQKOvl.waitL1Drained();
+                }
             }
 
             // === Phase 1b: Cube2 GM→L1（Q/H 纯 GM 输入），与 Cube1 在飞的 L0 Mmad 重叠 ===
@@ -377,10 +395,12 @@ public:
             }
 
             // === Phase 1c: Cube1 L0 排空 + cube1Done（FIX 管线序）===
-            if (cubeBlockScheduler.isRunning && coreIdx < coreNum) {
-                uint32_t streamId = cubeBlockScheduler.GetCurStageId();
-                blockMmadQKOvl.waitL0Drained();
-                Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(cubeBlockScheduler.cube1Done[streamId]);
+            if constexpr (!USE_PRECOMPUTED_QK) {
+                if (cubeBlockScheduler.isRunning && coreIdx < coreNum) {
+                    uint32_t streamId = cubeBlockScheduler.GetCurStageId();
+                    blockMmadQKOvl.waitL0Drained();
+                    Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(cubeBlockScheduler.cube1Done[streamId]);
+                }
             }
 
             // === Phase 2: 上一 task 的 Cube2/Cube3（重叠编排）===
@@ -493,7 +513,7 @@ public:
             // FORM_DENSITY_MIN_HVxB 与 qkmask epilogue 的同名常量是同一阈值，需同步修改。
             constexpr uint32_t FORM_DENSITY_MIN_HVxB = 16;
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
-            const bool enableQReuse = (vNumHead * shapeBatch >= FORM_DENSITY_MIN_HVxB);
+            const bool enableQReuse = !USE_PRECOMPUTED_QK && (vNumHead * shapeBatch >= FORM_DENSITY_MIN_HVxB);
 #else
             const bool enableQReuse = false;
 #endif
@@ -501,29 +521,31 @@ public:
             while (cubeBlockScheduler.isRunning) {
                 cubeBlockScheduler.InitTask();
 
-                if (cubeBlockScheduler.isRunning && coreIdx < coreNum) {
-                    uint32_t streamId = cubeBlockScheduler.GetCurStageId();
+                if constexpr (!USE_PRECOMPUTED_QK) {
+                    if (cubeBlockScheduler.isRunning && coreIdx < coreNum) {
+                        uint32_t streamId = cubeBlockScheduler.GetCurStageId();
 
-                    GDNFwdOOffsets& cube1Offsets = cubeBlockScheduler.GetCube1Offsets();
-                    int64_t cube1OffsetQ = QkInputLayout::QOffset(cube1Offsets.qkOffset, kNumHead, seqlen, kHeadDim);
-                    int64_t cube1OffsetK = QkInputLayout::KOffset(cube1Offsets.qkOffset, kNumHead, seqlen, kHeadDim);
-                    int64_t cube1OffsetAttn = cube1Offsets.attnWorkOffset;
-                    auto attenLayout = tla::MakeLayout<ElementAtten, LayoutAtten>(coreNum * chunkSize * PING_PONG_STAGES, cube1Offsets.blockTokens);
-                    auto tensorQ = tla::MakeTensor(gmQ[cube1OffsetQ], qLayout, Catlass::Arch::PositionGM{});
-                    auto tensorK = tla::MakeTensor(gmK[cube1OffsetK], kLayout, Catlass::Arch::PositionGM{});
-                    auto tensorAttn = tla::MakeTensor(gmAttnWorkspace[cube1OffsetAttn], attenLayout, Catlass::Arch::PositionGM{});
-                    GemmCoord cube1Shape{cube1Offsets.blockTokens, cube1Offsets.blockTokens, kHeadDim};
-                    auto tensorBlockQ = GetTile(tensorQ, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.k()));
-                    auto tensorBlockK = GetTile(tensorK, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.k(), cube1Shape.n()));
-                    auto tensorBlockAttn = GetTile(tensorAttn, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.n()));
-                    // 记录本槽 Q tile 源，供下一迭代 Cube2 复用判定
-                    cube1QOffsetSlot[streamId] = cube1OffsetQ;
-                    cube1QRowsSlot[streamId] = cube1Offsets.blockTokens;
-                    blockMmadQK.preSetFlags();
-                    blockMmadQK(tensorBlockQ, tensorBlockK, tensorBlockAttn, cube1Shape);
-                    blockMmadQK.finalWaitFlags();
-                    Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(cubeBlockScheduler.cube1Done[streamId]);
+                        GDNFwdOOffsets& cube1Offsets = cubeBlockScheduler.GetCube1Offsets();
+                        int64_t cube1OffsetQ = QkInputLayout::QOffset(cube1Offsets.qkOffset, kNumHead, seqlen, kHeadDim);
+                        int64_t cube1OffsetK = QkInputLayout::KOffset(cube1Offsets.qkOffset, kNumHead, seqlen, kHeadDim);
+                        int64_t cube1OffsetAttn = cube1Offsets.attnWorkOffset;
+                        auto attenLayout = tla::MakeLayout<ElementAtten, LayoutAtten>(coreNum * chunkSize * PING_PONG_STAGES, cube1Offsets.blockTokens);
+                        auto tensorQ = tla::MakeTensor(gmQ[cube1OffsetQ], qLayout, Catlass::Arch::PositionGM{});
+                        auto tensorK = tla::MakeTensor(gmK[cube1OffsetK], kLayout, Catlass::Arch::PositionGM{});
+                        auto tensorAttn = tla::MakeTensor(gmAttnWorkspace[cube1OffsetAttn], attenLayout, Catlass::Arch::PositionGM{});
+                        GemmCoord cube1Shape{cube1Offsets.blockTokens, cube1Offsets.blockTokens, kHeadDim};
+                        auto tensorBlockQ = GetTile(tensorQ, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.k()));
+                        auto tensorBlockK = GetTile(tensorK, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.k(), cube1Shape.n()));
+                        auto tensorBlockAttn = GetTile(tensorAttn, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.n()));
+                        // 记录本槽 Q tile 源，供下一迭代 Cube2 复用判定
+                        cube1QOffsetSlot[streamId] = cube1OffsetQ;
+                        cube1QRowsSlot[streamId] = cube1Offsets.blockTokens;
+                        blockMmadQK.preSetFlags();
+                        blockMmadQK(tensorBlockQ, tensorBlockK, tensorBlockAttn, cube1Shape);
+                        blockMmadQK.finalWaitFlags();
+                        Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(cubeBlockScheduler.cube1Done[streamId]);
 
+                    }
                 }
                 // AscendC::PipeBarrier<PIPE_ALL>();
 
@@ -634,16 +656,20 @@ public:
 
                 if (vecBlockScheduler.isRunning && coreIdx < coreNum * subBlockNum) {
                     uint32_t streamId = vecBlockScheduler.GetCurStageId();
-                    Arch::CrossCoreWaitFlag(vecBlockScheduler.cube1Done[streamId]);
+                    if constexpr (!USE_PRECOMPUTED_QK) {
+                        Arch::CrossCoreWaitFlag(vecBlockScheduler.cube1Done[streamId]);
+                    }
                     GDNFwdOOffsets& vec1Offsets = vecBlockScheduler.GetVec1Offsets();
                     int64_t vec1OffsetAttnMask = vec1Offsets.attnWorkOffset;
                     int64_t vec1OffsetG = vec1Offsets.gOffset;
-                    int64_t vec1OffsetAttn = vec1Offsets.attnWorkOffset;
+                    int64_t vec1OffsetAttn = QkInputLayout::AttnOffset(
+                        vec1Offsets.qkOffset, vec1Offsets.attnWorkOffset, kHeadDim);
                     EpilogueGDNFwdOQkmask epilogueGDNFwdOQkmask(resource);
                     epilogueGDNFwdOQkmask(
                         gmAftermaskWorkspace[vec1OffsetAttnMask],
                         gmG[vec1OffsetG], gmAttnWorkspace[vec1OffsetAttn], gmMask,
-                        chunkSize, vec1Offsets.blockTokens, kHeadDim, vHeadDim, pingpongFlag, vec1Offsets.batchIdx, vec1Offsets.headIdx, vec1Offsets.chunkIdx, hvTimesBatch
+                        chunkSize, vec1Offsets.blockTokens, kHeadDim, vHeadDim, pingpongFlag, vec1Offsets.batchIdx, vec1Offsets.headIdx, vec1Offsets.chunkIdx, hvTimesBatch,
+                        QkInputLayout::ATTN_ROW_STRIDE
                     );
                     Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vecBlockScheduler.vec1Done[streamId]);
                 }

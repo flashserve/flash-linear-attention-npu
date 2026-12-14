@@ -171,7 +171,10 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
     uint64_t keyBytes = 0;
     if (!StandaloneMul(b, tokens, keyBytes) || !StandaloneMul(keyBytes, hk, keyBytes) ||
         !StandaloneMul(keyBytes, dim * sizeof(uint16_t), keyBytes)) return false;
-    // Q 仅由 O 消费，始终直接读取用户物理布局，不分配搬运区域。
+    // Prepare 和 O 直接读原 Q。每个 key head 每行仅保留一份原始 FP32 QK。
+    uint64_t qkBytes = 0;
+    if (!StandaloneMul(b, tokens, qkBytes) || !StandaloneMul(qkBytes, hk, qkBytes) ||
+        !StandaloneMul(qkBytes, bt * sizeof(float), qkBytes)) return false;
     // Prepare 只有单一 QkvLayout 模板参数：K/V 同为 token-major 时原位走 layout1；
     // 混合布局走 layout0，仅把其中的 token-major K 或 V 补为 head-major。
     // H/O 继续使用原始 K，不能用 Prepare 的可选转换地址替代。
@@ -183,7 +186,8 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
     const bool loadGatesInPrepare = (tokenMajorMask & 30) == 30 || tokenMajorMask == 24;
     if (!loadGatesInPrepare && (tokenMajorMask & 8) && !AppendRegion(end, t.rawGOffset, gateBytes)) return false;
     if (!loadGatesInPrepare && (tokenMajorMask & 16) && !AppendRegion(end, t.betaOffset, gateBytes)) return false;
-    if (!AppendRegion(end, t.gCumsumOffset, gateBytes) ||
+    if (!AppendRegion(end, t.qkRawOffset, qkBytes) ||
+        !AppendRegion(end, t.gCumsumOffset, gateBytes) ||
         !AppendRegion(end, t.wOffset, vectorBytes) || !AppendRegion(end, t.uOffset, uBytes) ||
         !AppendRegion(end, t.hOffset, hBytes) || !AppendRegion(end, t.vNewOffset, vectorBytes) ||
         !AppendRegion(end, t.scratchOffset, t.scratchBytes) ||

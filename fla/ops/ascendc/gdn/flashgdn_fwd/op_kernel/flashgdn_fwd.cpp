@@ -64,12 +64,15 @@ __aicore__ inline bool ValidContract(const __gm__ FlashGdnFwdTilingData &t)
 }
 
 __aicore__ inline void PrepareFullDomain(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR user,
-                                       GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta,
+                                       GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta,
                                        GM_ADDR cu, GM_ADDR indices)
 {
     const auto &p = t.prepareTiling;
     GdnUnifiedPrepare::Args args{};
     args.k = k;
+    args.q = q;
+    args.qkRaw = user + t.qkRawOffset;
+    args.qTokenMajor = t.tokenMajorMask & 1;
     args.v = v;
     args.beta = beta;
     args.rawG = g;
@@ -192,7 +195,7 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR b
     GM_ADDR vForPrepare = (copies & 4) ? user + t.vOffset : v;
     GM_ADDR gHead = (copies & 8) ? user + t.rawGOffset : g;
     GM_ADDR betaHead = (copies & 16) ? user + t.betaOffset : beta;
-    PrepareFullDomain(t, user, kForPrepare, vForPrepare, gHead, betaHead, cuSeqlens, indices);
+    PrepareFullDomain(t, user, q, kForPrepare, vForPrepare, gHead, betaHead, cuSeqlens, indices);
     if (t.stageLimit == 1) { AscendC::PipeBarrier<PIPE_ALL>(); return; }
     FinishStage();
     if (t.hasEmptySequences) StoreEmptyStates(t, cuSeqlens, initialState, finalState);

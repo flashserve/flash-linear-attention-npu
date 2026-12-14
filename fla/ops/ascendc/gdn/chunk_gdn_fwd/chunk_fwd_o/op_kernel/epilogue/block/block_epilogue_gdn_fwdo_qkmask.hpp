@@ -176,13 +176,17 @@ public:
         uint32_t kHeadDim,
         uint32_t vHeadDim,
         uint32_t &pingpongFlag
-        , uint32_t batchIdx, uint32_t headIdx, uint32_t chunkIdx, uint32_t hvTimesBatch
+        , uint32_t batchIdx, uint32_t headIdx, uint32_t chunkIdx, uint32_t hvTimesBatch,
+        uint32_t attnRowStride = 0
         )
     {
         uint32_t mActual = chunkSize;
         uint32_t nActual = chunkSize;
         uint32_t alignedNActual = CeilDiv(nActual, 16) * 16;
-        bool isContiguousFullTile = chunkSize == fullChunkSize && nActual == alignedNActual;
+        // Prepare 原始 QK 使用固定 32 列；普通 O 默认沿用当前有效列数。
+        attnRowStride = attnRowStride == 0 ? nActual : attnRowStride;
+        bool isContiguousFullTile = chunkSize == fullChunkSize && nActual == alignedNActual &&
+                                    attnRowStride == nActual;
         uint32_t subBlockIdx = AscendC::GetSubBlockIdx();
         uint32_t subBlockNum = AscendC::GetSubBlockNum();
         uint32_t blockIdx = AscendC::GetBlockIdx();
@@ -230,11 +234,12 @@ public:
 
             AscendC::ResetMask();
             AscendC::GlobalTensor<AElementOutput> maskOutputThisSubBlock = maskOutput[gbrcStart * nActual];
-            AscendC::GlobalTensor<AElementInput> attnInputThisSubBlock = attnInput[gbrcStart * nActual];
+            AscendC::GlobalTensor<AElementInput> attnInputThisSubBlock = attnInput[gbrcStart * attnRowStride];
             AscendC::GlobalTensor<GElementInput> gInputThisSubBlock = gInput;
 
 
-            AscendC::DataCopyParams aInputUbParams{(uint16_t)mActualThisSubBlock, (uint16_t)(nActual*sizeof(float)), 0, aInputDstStride};
+            AscendC::DataCopyParams aInputUbParams{(uint16_t)mActualThisSubBlock, (uint16_t)(nActual*sizeof(float)),
+                (uint16_t)((attnRowStride - nActual) * sizeof(AElementInput)), aInputDstStride};
             AscendC::DataCopyPadParams aInputUbPadParams{false, 0, 0, 0};
             // UB->GM DataCopyPad advances the UB source by AlignUp(blockLen, 32B).
             // For fp16/bf16 qk-mask rows this matches alignedNActual, so srcStride stays 0.
@@ -402,9 +407,10 @@ public:
                 gbrcEffStart = gbrcStart - gbrcRealStart;
 
                 AscendC::GlobalTensor<AElementOutput> maskOutputThisSubBlock = maskOutput[gbrcStart * nActual];
-                AscendC::GlobalTensor<AElementInput> attnInputThisSubBlock = attnInput[gbrcStart * nActual];
+                AscendC::GlobalTensor<AElementInput> attnInputThisSubBlock = attnInput[gbrcStart * attnRowStride];
 
-                AscendC::DataCopyParams aInputUbParams{(uint16_t)mActualThisStage, (uint16_t)(nActual*sizeof(float)), 0, aInputDstStride};
+                AscendC::DataCopyParams aInputUbParams{(uint16_t)mActualThisStage, (uint16_t)(nActual*sizeof(float)),
+                    (uint16_t)((attnRowStride - nActual) * sizeof(AElementInput)), aInputDstStride};
                 AscendC::DataCopyPadParams aInputUbPadParams{false, 0, 0, 0};
                 // UB->GM DataCopyPad advances the UB source by AlignUp(blockLen, 32B).
                 // For fp16/bf16 qk-mask rows this matches alignedNActual, so srcStride stays 0.

@@ -13,7 +13,8 @@
 namespace GdnUnifiedPrepare {
 
 // 只改变同 owner 的 Scores 发射时点；所有证明失败都沿原顺序。
-template <typename InputT, bool Prepared, int V, int BT, bool UOutputFp32 = false>
+template <typename InputT, bool Prepared, int V, int BT, bool UOutputFp32 = false,
+          bool EarlyQk = false>
 class ScoreLookahead {
     struct Range { GM_ADDR address; uint64_t bytes; };
     const Args &a_;
@@ -96,6 +97,13 @@ public:
         }
         if (a.outputG != 0 && a.gBth != nullptr && !AddWrite(a.gBth, gate)) return;
         if (a.betaEff != nullptr && !AddWrite(a.betaEff, gate)) return;
+        if constexpr (EarlyQk) {
+            if (a.qkRaw != nullptr) {
+                uint64_t raw = a.batch;
+                if (!ScaleBytes(raw, a.hk) || !ScaleBytes(raw, a.tokens) ||
+                    !ScaleBytes(raw, BT * sizeof(float)) || !AddWrite(a.qkRaw, raw)) return;
+            }
+        }
         enabled_ = SafeRead(a.k, keys);
     }
 
@@ -173,7 +181,7 @@ __aicore__ inline void Run(const Args &args)
         CrossCoreSetFlag<0x2, PIPE_MTE2>(7);
         uint64_t wave = 0;
         const uint64_t step = GetBlockNum();
-        ScoreLookahead<InputT, Prepared, V, BT, UOutputFp32> lookahead(args, p, step, step < total - group);
+        ScoreLookahead<InputT, Prepared, V, BT, UOutputFp32, VectorSolve32> lookahead(args, p, step, step < total - group);
         bool primed = false;
         uint64_t pendingWork = 0;
         Chunk pendingChunk{};
@@ -194,6 +202,9 @@ __aicore__ inline void Run(const Args &args)
                     CrossCoreSetFlag<0x2, PIPE_FIX>(4 + slot);
                 }
                 if constexpr (VectorSolve32) {
+                    // 4/5已发布KK：在AIV做KKT/求逆时，每个owned HK仅生成一次独立QK。
+                    // 必须在下一work的Scores覆盖retained K之前完成其末次MTE1读取。
+                    if (begin == c.headBegin && args.qkRaw != nullptr) cube.QueryScores(c);
                     // 两个 AIV 的最后一次 MTE2 读完成后，允许下一任务的 Scores 与求逆并行。
                     if (c.headEnd - begin <= windows * Window) {
                         CrossCoreWaitFlag<0x2, PIPE_MTE2>(1);
