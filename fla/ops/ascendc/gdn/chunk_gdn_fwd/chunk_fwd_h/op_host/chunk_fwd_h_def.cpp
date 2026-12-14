@@ -91,7 +91,7 @@ public:
 
         // Internal producer edge keeps the shared device allocation live across
         // Scan -> Prefix -> Replay in the ACL executor's memory plan.
-        this->Output("cp_scratch_out").ParamType(OPTIONAL)
+        this->Output("cp_scratch_out").ParamType(REQUIRED)
             .DataType({ge::DT_UINT8, ge::DT_UINT8, ge::DT_UINT8, ge::DT_UINT8})
             .Format(formats).UnknownShapeFormat(formats);
 

@@ -137,3 +137,6 @@ aclnnStatus aclnnChunkFwdHGetWorkspaceSize(
     uint64_t *workspaceSize,
     aclOpExecutor **executor);
 ```
+
+
+修订说明（2026-12-12）：包含空序列的 packed 调用合法，cu_seqlens 非递减；整次调用沿用普通路径。BF16 状态的 CP 固定 S=1，逐 chunk 舍入不变；多段摘要只用于 FP32 状态。四段性能属于旧版本，当前五段数据须关联修订源码及本轮验证记录。

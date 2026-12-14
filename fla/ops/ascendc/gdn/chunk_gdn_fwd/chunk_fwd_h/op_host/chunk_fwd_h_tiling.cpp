@@ -280,22 +280,53 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
         layoutValue==GDN::FwdHLayout::BNSD && (useGk || logicalVHeads/logicalKHeads<=16);
     const bool expectCp=cpDomain && chunk_fwd_h_t01::UseCp(effectiveSequences,logicalVHeads,tilingCtx.aicCoreNum);
     if (cpList && cpList->GetSize()) {
-        if (cpList->GetSize()!=GDN::FWD_H_CP_PLAN_WORDS || !expectCp) return ge::GRAPH_FAILED;
+        auto reject=[&](const std::string &reason) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "cp_plan", reason);
+            return ge::GRAPH_FAILED;
+        };
+        if (cpList->GetSize()!=GDN::FWD_H_CP_PLAN_WORDS || !expectCp)
+            return reject("actual words="+std::to_string(cpList->GetSize())+"; expected="+std::to_string(GDN::FWD_H_CP_PLAN_WORDS)+"; route eligible="+std::to_string(expectCp));
         std::memcpy(&cp,cpList->GetData(),sizeof(cp));
-        if (cp.aic!=tilingCtx.aicCoreNum || cp.sequences!=static_cast<int64_t>(effectiveSequences) ||
-            cp.stage<1 || cp.stage>3 || cp.segments<1 || cp.segments>32 || cp.heads<1 || cp.heads>8)
-            return ge::GRAPH_FAILED;
-        const auto wave=chunk_fwd_h_t01::PlanWave(cp.bos,cp.eos,cp.chunkOffset,cp.headBegin,
-                                                 logicalVHeads,tilingCtx.aicCoreNum,cp.segments);
-        for (uint32_t segment=0;segment<=wave.segments;++segment)
-            if (cp.boundary[segment]!=static_cast<int64_t>(wave.boundary[segment])) return ge::GRAPH_FAILED;
-        if (cp.initOffset!=static_cast<int64_t>(wave.workspace.initial) ||
-            cp.rightOffset!=static_cast<int64_t>(wave.workspace.right) ||
-            cp.guardOffset!=static_cast<int64_t>(wave.workspace.guard) ||
-            cp.bytes<static_cast<int64_t>(wave.workspace.total) || cp.bytes>200000000)
-            return ge::GRAPH_FAILED;
-        blockDim=cp.stage==1 ? wave.scanBlocks : cp.stage==2 ? wave.prefixBlocks : wave.replayBlocks;
-        if (!blockDim) return ge::GRAPH_FAILED;
+        const std::string where="stage="+std::to_string(cp.stage)+"; sequence="+std::to_string(cp.sequence)+"; headBegin="+std::to_string(cp.headBegin)+"; ";
+        try {
+            if(cp.sequence<0 || cp.sequence>=static_cast<int64_t>(effectiveSequences) ||
+               cp.bos<0 || cp.eos<=cp.bos || cp.eos>logicalSeqlen || cp.chunkOffset<0 ||
+               cp.headBegin<0 || cp.headBegin>=logicalVHeads || cp.headBegin%8 ||
+               cp.stage<1 || cp.stage>3 || cp.segments<1 || cp.segments>32)
+                return reject(where+"invalid signed bounds; expected valid sequence/head, 0<=bos<eos<=T, stage1..3, S1..32");
+            if(cp.aic!=tilingCtx.aicCoreNum || cp.sequences!=static_cast<int64_t>(effectiveSequences) ||
+               cp.gateFp32!=(gateDtypeToken==CHUNK_FWD_H_TPL_FP32) ||
+               cp.stateFp32!=(stateDtypeToken==CHUNK_FWD_H_TPL_FP32) ||
+               cp.useGk!=useGk || cp.useExp2!=useExp2 || cp.stateVFirst!=stateVFirst ||
+               cp.hasInitial!=plainTiling.useInitialState || cp.storeFinal!=storeFinalState || cp.summaryOffset!=0)
+                return reject(where+"platform/dtype/attribute mismatch with validated descriptors");
+            uint64_t expectedChunks=0;
+            if(tilingCtx.hasCuSeqlens) {
+                if(!counts || counts->GetSize()!=effectiveSequences) return reject(where+"missing packed chunk counts");
+                for(int64_t i=0;i<cp.sequence;++i) expectedChunks=chunk_fwd_h_t01::Add(expectedChunks,counts->GetData()[i]);
+                const auto *bounds=cuSeqlensTensor->GetData<int64_t>();
+                if(!bounds || cp.bos!=bounds[cp.sequence] || cp.eos!=bounds[cp.sequence+1])
+                    return reject(where+"packed bos/eos differ from cu_seqlens values");
+                if(chunk_fwd_h_t01::CeilDiv(cp.eos-cp.bos,64)!=static_cast<uint64_t>(counts->GetData()[cp.sequence]))
+                    return reject(where+"sequence length differs from packed chunk count");
+            } else {
+                expectedChunks=chunk_fwd_h_t01::Mul(cp.sequence,chunk_fwd_h_t01::CeilDiv(logicalSeqlen,64));
+                if(cp.bos!=0 || cp.eos!=logicalSeqlen) return reject(where+"dense sequence bounds differ from [0,T)");
+            }
+            if(cp.chunkOffset!=static_cast<int64_t>(expectedChunks) || cp.physicalBatch!=(tilingCtx.hasCuSeqlens ? 0 : cp.sequence))
+                return reject(where+"chunk offset/physical batch differs from descriptor-derived value");
+            const auto wave=chunk_fwd_h_t01::PlanWave(cp.bos,cp.eos,cp.chunkOffset,cp.headBegin,
+                logicalVHeads,tilingCtx.aicCoreNum,cp.segments,cp.stateFp32);
+            if(cp.heads!=wave.heads || cp.segments!=wave.segments || cp.chunks!=static_cast<int64_t>(wave.chunks))
+                return reject(where+"actual heads="+std::to_string(cp.heads)+"; expected="+std::to_string(wave.heads)+"; inconsistent segment/chunk count");
+            for(uint32_t segment=0;segment<=wave.segments;++segment)
+                if(cp.boundary[segment]!=static_cast<int64_t>(wave.boundary[segment])) return reject(where+"boundary mismatch at segment="+std::to_string(segment));
+            if(cp.initOffset!=static_cast<int64_t>(wave.workspace.initial) || cp.rightOffset!=static_cast<int64_t>(wave.workspace.right) ||
+               cp.guardOffset!=static_cast<int64_t>(wave.workspace.guard) || cp.bytes<static_cast<int64_t>(wave.workspace.total) || cp.bytes>200000000)
+                return reject(where+"scratch layout mismatch; actual bytes="+std::to_string(cp.bytes)+"; minimum="+std::to_string(wave.workspace.total)+"; maximum=200000000");
+            blockDim=cp.stage==1 ? wave.scanBlocks : cp.stage==2 ? wave.prefixBlocks : wave.replayBlocks;
+            if(!blockDim) return reject(where+"empty stage; S1 permits only Replay stage3");
+        } catch(const std::exception &error) { return reject(where+"planner exception: "+error.what()); }
         workspaceSize=tilingCtx.libApiWorkSpaceSize;
         tilingKey=GET_TPL_TILING_KEY(static_cast<uint64_t>(CHUNK_FWD_H_TPL_BF16),
                                    uint64_t(0),uint64_t(0),uint64_t(0),uint64_t(0),uint64_t(0),uint64_t(0),uint64_t(0));

@@ -117,7 +117,7 @@ inline double BalanceSegments(WavePlan &plan, uint32_t segments, uint32_t aic) {
 // Segment overrides are for offline S comparisons, never an accuracy fallback.
 inline WavePlan PlanWave(uint64_t bos, uint64_t eos, uint64_t chunkOffset,
                          uint64_t headBegin, uint64_t valueHeads, uint32_t aic,
-                         uint32_t forcedSegments=0) {
+                         uint32_t forcedSegments=0, bool stateFp32=true) {
     if (eos<=bos || headBegin>=valueHeads || !aic)
         throw std::invalid_argument("T01 invalid sequence/head/platform");
     WavePlan p;
@@ -127,7 +127,9 @@ inline WavePlan PlanWave(uint64_t bos, uint64_t eos, uint64_t chunkOffset,
     const uint32_t maxSegments=static_cast<uint32_t>(std::min<uint64_t>(
         {kMaxSegments,p.chunks/8,aic/CeilDiv(p.heads,2)+1}));
     double bestCost=BalanceSegments(p,1,aic);
-    if (forcedSegments) {
+    if (!stateFp32) {
+        if (forcedSegments>1) throw std::invalid_argument("BF16 state requires CP S=1 to preserve per-chunk rounding");
+    } else if (forcedSegments) {
         if (forcedSegments>std::max<uint32_t>(1,maxSegments))
             throw std::invalid_argument("T01 invalid forced segments");
         BalanceSegments(p,forcedSegments,aic);

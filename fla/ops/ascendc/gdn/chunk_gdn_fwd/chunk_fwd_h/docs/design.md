@@ -51,7 +51,7 @@ Summary 的首段从真实初态直接生成正式输出与 I1；中间段分别
 FP64 双标杆验证。Prefix 将 FP32 乘法对象分解为 BF16 高位与残差，使用四积 FP32 累加。
 
 分段选择比较摘要与重放的最长核工作量，并计入 Prefix 列 tile 任务轮数成本，详见第 10 节。
-28 核、8 head、176 chunk 时为 70/35/35/36 四段。S=1 只执行 CP Replay，仍使用 CP key。
+28 核、8 head、176 chunk 的 FP32 StateT 自动选五段，长度为 64/32/32/15/33，三阶段 blockDim 为 28/16/28。BF16 StateT 固定 S=1，保留每个 chunk 的 BF16 舍入；不使用多段仿射摘要。S=1 只执行 CP Replay，仍使用 CP key。
 
 共享 scratch 包含摘要、初态、right、常量大小元数据和 16 MiB guard，按最大 wave 申请，
 不按逻辑序列数累加。它是 ACL executor 的内部 uint8 张量，有明确的输出生产者和输入消费者。
@@ -337,7 +337,7 @@ A2 scalar-g 的 FP32 state 同样使用 gated preload；当输出 FP32 `final_st
 
 ## 7. 变长序列
 
-变长模式要求 BNSD 容器 `B=1`。`cu_seqlens` 从 0 开始、以 T 结束且严格递增；
+变长模式要求 BNSD 容器 `B=1`。`cu_seqlens` 从 0 开始、以 T 结束且非递减；
 `chunk_indices` 若存在，必须是 sequence-major canonical `(seq_id, chunk_id)`。连续 head task
 区间跨 sequence 时按边界拆为独立 work unit；同一 sequence 的不同 value head 也可分配到
 不同核。state/final_state 的首维是 sequence 数，H 的 chunk 维使用全局 chunk 前缀，各 head
@@ -443,3 +443,6 @@ workspace 有界、按 wave 复用，保留 16MiB scratch 预算，总量不得�
 性能在精度、50 次确定性和 sanitizer 内存门禁全部通过后才测，固定模型
 B=1/HK=4/HV=8/T=11264/K=V=128/BT=64，gk 模式 HK=HV=8。
 采用 5 次预热、20 次采样，统计每次公开调用全部目标 kernel 的 Task Duration(us) 之和。
+
+
+修订说明（2026-12-12）：包含空序列的 packed 调用合法，cu_seqlens 非递减；整次调用沿用普通路径。BF16 状态的 CP 固定 S=1，逐 chunk 舍入不变；多段摘要只用于 FP32 状态。四段性能属于旧版本，当前五段数据须关联修订源码及本轮验证记录。

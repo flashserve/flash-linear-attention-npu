@@ -149,6 +149,7 @@ const std::array<const aclTensor *, 3> ChunkFwdH(
         ? executor->AllocIntArray(&emptySeqChunkCounts, 0)
         : executor->AllocIntArray(seqChunkCounts.data(), seqChunkCounts.size());
 
+    try {
     auto launch = [&](const aclTensor *scratch, const aclTensor *scratchOut, const aclIntArray *plan) {
         const auto status = ADD_TO_LAUNCHER_LIST_AICORE(ChunkFwdH,
             OP_INPUT(k, w, u, g, gkOptional, initialStateOptional, actualCuSeqlens, actualChunkIndices, scratch),
@@ -159,7 +160,9 @@ const std::array<const aclTensor *, 3> ChunkFwdH(
         if (status != ACLNN_SUCCESS) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("ChunkFwdH", "ADD_TO_LAUNCHER_LIST_AICORE",
                 std::string("launch preparation returned status=") + std::to_string(status) +
-                "; expected ACLNN_SUCCESS");
+                "; expected ACLNN_SUCCESS; stage=" + std::to_string(plan && plan->Size() ? (*plan)[0] : 0) +
+                "; sequence=" + std::to_string(plan && plan->Size() ? (*plan)[1] : 0) +
+                "; headBegin=" + std::to_string(plan && plan->Size() ? (*plan)[5] : 0));
         }
         return status;
     };
@@ -168,7 +171,12 @@ const std::array<const aclTensor *, 3> ChunkFwdH(
     // Optional output slots must still be present in the launcher ABI. Passing
     // nullptr drops the slot and shifts workspace/tiling kernel arguments.
     const aclTensor *emptyScratchOut=executor->AllocTensor(MakeShape({0}),DataType::DT_UINT8,Format::FORMAT_ND);
-    if (!emptyScratchOut) return {nullptr,nullptr,nullptr};
+    if (!emptyScratchOut || !emptyPlan || !seqChunkCountsAttr) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("ChunkFwdH", "CP metadata allocation", "received nullptr; expected executor-owned plan/counts/output placeholder");
+        return {nullptr,nullptr,nullptr};
+    }
+    const bool cpStateFp32=(initialStateOptional ? initialStateOptional->GetDataType() :
+        finalStateOut ? finalStateOut->GetDataType() : DataType::DT_FLOAT)==DataType::DT_FLOAT;
     // The tiling function independently checks this against its own platform.
     const auto *platform = &op::GetCurrentPlatformInfo();
     const uint64_t sequences = cuSeqlensOptional ? cuSeqlensOptional->Size()-1 : logicalBatch;
@@ -184,21 +192,28 @@ const std::array<const aclTensor *, 3> ChunkFwdH(
             const uint64_t bos=cuSeqlensOptional ? (*cuSeqlensOptional)[n] : 0;
             const uint64_t eos=cuSeqlensOptional ? (*cuSeqlensOptional)[n+1] : logicalSeqlen;
             for (uint64_t h=0;h<static_cast<uint64_t>(logicalVHeads);h+=8) {
-                auto wave=PlanWave(bos,eos,0,h,logicalVHeads,aic);
+                auto wave=PlanWave(bos,eos,0,h,logicalVHeads,aic,0,cpStateFp32);
                 bytes=std::max(bytes,wave.workspace.total);
             }
         }
-        if (Mul(aic,4*64*128*2+4*128*128*4)>16*1024*1024)
+        if (Mul(aic,4*64*128*2+4*128*128*4)>16*1024*1024) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("ChunkFwdH", "CP guard",
+                std::string("required bytes=")+std::to_string(Mul(aic,4*64*128*2+4*128*128*4))+"; maximum=16777216");
             return {nullptr,nullptr,nullptr};
+        }
         const aclTensor *scratch=executor->AllocTensor(MakeShape({static_cast<int64_t>(bytes)}),
                                                        DataType::DT_UINT8,Format::FORMAT_ND);
-        if (!scratch) return {nullptr,nullptr,nullptr};
+        if (!scratch) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("ChunkFwdH", "CP scratch allocation",
+                std::string("received nullptr; requested bytes=")+std::to_string(bytes)+"; maximum=200000000");
+            return {nullptr,nullptr,nullptr};
+        }
         uint64_t chunkOffset=0;
         for (uint64_t n=0;n<sequences;++n) {
             const uint64_t bos=cuSeqlensOptional ? (*cuSeqlensOptional)[n] : 0;
             const uint64_t eos=cuSeqlensOptional ? (*cuSeqlensOptional)[n+1] : logicalSeqlen;
             for (uint64_t h=0;h<static_cast<uint64_t>(logicalVHeads);h+=8) {
-                const auto wave=PlanWave(bos,eos,chunkOffset,h,logicalVHeads,aic);
+                const auto wave=PlanWave(bos,eos,chunkOffset,h,logicalVHeads,aic,0,cpStateFp32);
                 GDN::FwdHCpPlan plan{};
                 plan.sequence=n; plan.bos=bos; plan.eos=eos; plan.chunkOffset=chunkOffset;
                 plan.headBegin=h; plan.heads=wave.heads; plan.segments=wave.segments; plan.aic=aic;
@@ -217,12 +232,21 @@ const std::array<const aclTensor *, 3> ChunkFwdH(
                     plan.stage=stage;
                     const aclIntArray *attr=executor->AllocIntArray(reinterpret_cast<const int64_t *>(&plan),GDN::FWD_H_CP_PLAN_WORDS);
                     const aclTensor *scratchIn = wave.segments>1 && stage>1 ? scratch : nullptr;
-                    if (!attr || launch(scratchIn,scratch,attr)!=ACLNN_SUCCESS) return {nullptr,nullptr,nullptr};
+                    if (!attr) {
+                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("ChunkFwdH", "CP plan allocation",
+                            std::string("received nullptr; stage=")+std::to_string(stage)+"; sequence="+std::to_string(n)+"; headBegin="+std::to_string(h));
+                        return {nullptr,nullptr,nullptr};
+                    }
+                    if (launch(scratchIn,scratch,attr)!=ACLNN_SUCCESS) return {nullptr,nullptr,nullptr};
                 }
             }
             chunkOffset=Add(chunkOffset,CeilDiv(eos-bos,64));
         }
     } else if (launch(nullptr,emptyScratchOut,emptyPlan)!=ACLNN_SUCCESS) {
+        return {nullptr,nullptr,nullptr};
+    }
+    } catch (const std::exception &error) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("ChunkFwdH", "CP planner", std::string("planning failed: ")+error.what());
         return {nullptr,nullptr,nullptr};
     }
     return {hOut, vNewOut, finalStateOut};
