@@ -4,7 +4,7 @@ Ascend C 使用 `fla_npu.ops.ascendc`，同时提供带 `npu_` 前缀和不带�
 
 ## 视频线性注意力
 
-[VDN 视频线性注意力前向](../fla/ops/ascendc/vdn/vdn_forward_manual/README.md) 的入口为 `fla_npu.ops.vdn.vdn_forward_from_features`，在 Ascend 910B 上一次发射混合 AIC/AIV kernel，完成帧衰减、可选文本初态与 K/V 短卷积、双向扫描和窗口外读出。
+[VDN 视频线性注意力前向](../fla/ops/ascendc/vdn/vdn_forward/README.md) 的入口为 `fla_npu.ops.vdn.vdn_forward_from_features`，在 Ascend 910B 上一次发射混合 AIC/AIV kernel，完成帧衰减、可选文本初态与 K/V 短卷积、双向扫描和窗口外读出。
 
 <a id="atk-op-options"></a>
 

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-3-Clause
 """The FP32 Newton–Schulz inverse for VDN systems with a token-count spectral bound."""
 
 import math
