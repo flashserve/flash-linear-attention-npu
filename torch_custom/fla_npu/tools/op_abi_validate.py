@@ -53,6 +53,7 @@ KNOWN_HEADER_GAPS = {}  # Legacy gaps now have explicit contracts in _op_abi.
 # Internal build targets are checked through their public ACLNN owner.  This
 # affects only ABI selection; the scoped build must still compile these targets.
 INTERNAL_OP_ABI_OWNERS = {
+    "chunk_gdn2_fwd_prepare": "chunk_gdn2_fwd",
     "chunk_kda_fwd_fused": "chunk_kda_fwd",
     "kda_gate_bwd_post": "chunk_kda_bwd",
     "kda_gate_bwd_post_varlen": "chunk_kda_bwd",
@@ -180,12 +181,69 @@ def _scalar_kind(expression: str, params: dict[str, str]) -> str:
     return WILDCARD
 
 
+def _argument_kinds(args: list[str], owner: dict[str, str]) -> list[str]:
+    kinds: list[str] = []
+    for argument in args:
+        call = re.match(r"(\w+)\s*\((.*)\)\s*$", argument, re.S)
+        if not call:
+            kinds.append(WILDCARD)
+            continue
+        callee, inner = call.group(1), call.group(2)
+        if callee == "scalar":
+            kinds.append(_scalar_kind(inner, owner))
+        elif callee in {"cstr", "CStrArg"}:
+            kinds.append("char_ptr")
+        elif callee == "int_array":
+            kinds.append(INT_ARRAY)
+        elif callee in _TENSOR_HOLDERS:
+            kinds.append(TENSOR)
+        else:
+            kinds.append(WILDCARD)
+    return kinds
+
+
+# Some adapters dispatch between legacy and versioned ACLNN interfaces using a
+# shared typed tuple. Infer types from its actual holders, not a parallel list.
+_TUPLE_DEF = re.compile(r"\b(?:const\s+)?auto\s+(\w+)\s*=\s*std::make_tuple\s*\((.*?)\)\s*;", re.S)
+_TUPLE_EXEC = re.compile(r'\bstable::exec\s*\(\s*"(\w+)"\s*,(.*?)\)\s*;', re.S)
+_TUPLE_EXTEND = re.compile(
+    r"std::tuple_cat\s*\(\s*std::move\s*\(\s*(\w+)\s*\)\s*,\s*"
+    r"std::make_tuple\s*\((.*)\)\s*\)", re.S)
+
+
+def _tuple_calls(source: Path, text: str) -> dict[str, tuple[Path, list[str]]]:
+    result = {}
+    for call in _TUPLE_EXEC.finditer(text):
+        symbol = call[1]
+        args = split_params(call[2])
+        if len(args) != 3:
+            raise ValueError(f"{source}: unsupported {symbol} tuple call: {call[0]}")
+        expr = args[2].strip()
+        extra = _TUPLE_EXTEND.fullmatch(expr)
+        name = extra[1] if extra else expr
+        # Only accept one unambiguous tuple initializer. Unknown/reassigned
+        # formats must not silently look like an empty, unchecked ABI.
+        definitions = [m for m in _TUPLE_DEF.finditer(text, 0, call.start()) if m[1] == name]
+        if len(definitions) != 1:
+            raise ValueError(f"{source}: cannot resolve tuple {expr!r} for {symbol}")
+        definition = definitions[0]
+        holders = split_params(definition[2])
+        if extra:
+            holders += split_params(extra[2])
+        kinds = _argument_kinds(holders, _enclosing_params(text, definition.start()))
+        if WILDCARD in kinds:
+            raise ValueError(f"{source}: unresolved {symbol} holder {holders[kinds.index(WILDCARD)]}")
+        result[symbol] = (source, kinds)
+    return result
+
+
 def adapter_calls(src_dir: Path) -> dict[str, tuple[Path, list[str]]]:
     """symbol -> (file, argument kinds) for every FLA_STABLE_EXEC call."""
 
     calls: dict[str, tuple[Path, list[str]]] = {}
     for source in sorted(src_dir.glob("stable_*.cpp")):
         text = strip_comments(source.read_text(encoding="utf-8", errors="replace"))
+        calls.update(_tuple_calls(source, text))
         for match in _EXEC_CALL.finditer(text):
             symbol, arguments = match.group(1), match.group(2)
             # The api string is outside the capture, so the list starts at the
@@ -194,23 +252,7 @@ def adapter_calls(src_dir: Path) -> dict[str, tuple[Path, list[str]]]:
             # The enclosing definition is how `scalar(name)` learns the
             # parameter's declared type.
             owner = _enclosing_params(text, match.start())
-            kinds: list[str] = []
-            for argument in args:
-                call = re.match(r"(\w+)\s*\((.*)\)\s*$", argument, re.S)
-                if not call:
-                    kinds.append(WILDCARD)
-                    continue
-                callee, inner = call.group(1), call.group(2)
-                if callee == "scalar":
-                    kinds.append(_scalar_kind(inner, owner))
-                elif callee in {"cstr", "CStrArg"}:
-                    kinds.append("char_ptr")
-                elif callee == "int_array":
-                    kinds.append(INT_ARRAY)
-                elif callee in _TENSOR_HOLDERS:
-                    kinds.append(TENSOR)
-                else:
-                    kinds.append(WILDCARD)
+            kinds = _argument_kinds(args, owner)
             calls[symbol] = (source, kinds)
     return calls
 

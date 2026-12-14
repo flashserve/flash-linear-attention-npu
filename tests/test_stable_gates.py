@@ -434,6 +434,27 @@ class HeaderKindGateTest(unittest.TestCase):
         ("kda_gate_bwd_post_varlen", "chunk_kda_bwd", "aclnnChunkKdaBwd"),
     )
 
+    def test_gdn2_legacy_and_bounded_tuple_abis(self) -> None:
+        tool = _load_tool("op_abi_validate.py")
+        text = (SRC_DIR / "stable_chunk_gdn2_fwd.cpp").read_text()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            path = root / "stable_chunk_gdn2_fwd.cpp"
+            for source, tail in ((text, "bool"), (text.replace("scalar(true)", "scalar(1)"), "int32")):
+                path.write_text(source)
+                calls = tool.adapter_calls(root)
+                selected = tool.filter_adapters(calls, "chunk_gdn2_fwd_prepare")
+                self.assertEqual(set(selected), {"aclnnChunkGdn2Fwd", "aclnnChunkGdn2FwdV2"})
+                old = selected["aclnnChunkGdn2Fwd"][1]
+                new = selected["aclnnChunkGdn2FwdV2"][1]
+                self.assertNotIn(tool.WILDCARD, old)
+                self.assertEqual(len(old), 36)
+                self.assertEqual(new, old + [tail])
+                self.assertEqual(bool(tool.compare(old + ["bool"], new)), tail != "bool")
+            path.write_text(text.replace("stream, args);", "stream, unhandled_args);"))
+            with self.assertRaisesRegex(ValueError, "unhandled_args"):
+                tool.adapter_calls(root)
+
     def test_header_kinds_are_recognised(self) -> None:
         tool = _load_tool("op_abi_validate.py")
         self.assertEqual(tool.header_kind("const aclTensor *q"), tool.TENSOR)

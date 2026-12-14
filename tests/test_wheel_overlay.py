@@ -450,7 +450,13 @@ a = npu_a
         sys.path.insert(0, str(ROOT / "scripts"))
         from build_layer_manifest import requirements
         operators = requirements()
-        self.assertEqual(len(operators), 38)
+        self.assertEqual(len(operators), 39)
+        gdn2 = operators["npu_chunk_gdn2_fwd"]
+        self.assertEqual(gdn2["dispatch"], ["npu_chunk_gdn2_fwd"])
+        self.assertEqual(set(gdn2["requires"]), {
+            "aclnnChunkGdn2Fwd", "aclnnChunkGdn2FwdGetWorkspaceSize",
+            "aclnnChunkGdn2FwdV2", "aclnnChunkGdn2FwdV2GetWorkspaceSize",
+        })
         for name, description in operators.items():
             self.assertTrue(description["dispatch"], name)
             self.assertFalse(any("?" in signature for signature in description["requires"].values()), name)
