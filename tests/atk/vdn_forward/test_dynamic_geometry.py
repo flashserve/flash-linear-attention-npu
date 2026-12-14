@@ -30,10 +30,15 @@ class TestDynamicGeometry(unittest.TestCase):
         from fla_npu.ops.vdn import vdn_forward
 
         cases = [(1, 64, (1, 1)), (5, 3, (128, 1)), (3, 7, (23, 40)),
-                 (2, 14, (42, 24)), (2, 1, (68, 128)), (1, 2, (128, 68))]
+                 (2, 14, (42, 24)), (2, 1, (68, 128)), (1, 2, (128, 68)),
+                 (3, 2, (128, 128)), (3, 2, (129, 131)), (2, 1, (256, 256))]
         for frames, heads, grid in cases:
             with self.subTest(frames=frames, heads=heads, grid=grid):
                 case = make_case(frames, heads, grid[0] * grid[1], torch.bfloat16)
+                if grid[0] * grid[1] >= 8704:
+                    # Exclude only the current frame so short clips exercise the inverse.
+                    window = torch.arange(frames)[:, None].expand(frames, 2).contiguous()
+                    case = (*case[:5], window, case[6])
                 weights = short_conv_weights(heads, torch.bfloat16)
                 gold = expected(apply_short_conv(case, grid, weights))
                 args = on_device(case, self.device)
@@ -42,6 +47,16 @@ class TestDynamicGeometry(unittest.TestCase):
                                            for k, pair in weights.items()})
                 for rule in ("newton_schulz", "vdn_solve"):
                     check(vdn_forward(*args, delta_rule=rule, **options), gold)
+
+    @torch.inference_mode()
+    def test_feature_index_limit(self):
+        from fla_npu.ops.vdn import vdn_forward
+
+        # Expanded views describe the index range without allocating a large clip.
+        one = torch.empty(1, device=self.device, dtype=torch.bfloat16)
+        q = one.expand(5, 64, 52429, 128)
+        with self.assertRaisesRegex(ValueError, "32-bit element indexing"):
+            vdn_forward(q, q, q, None, None, None, short_conv={"k": (one, one)})
 
     @torch.inference_mode()
     def test_long_frame_axis(self):
@@ -59,17 +74,18 @@ class TestDynamicGeometry(unittest.TestCase):
         rng = torch.Generator().manual_seed(405)
         eye = torch.eye(128)
         basis, _ = torch.linalg.qr(torch.randn(128, 128, generator=rng, dtype=torch.float64))
-        for bound in (8704, 65536):
+        # Vary the video token count independently of the Gram spectral radius.
+        for tokens, bound, text in ((8704, 8704, False), (65536, 8704, False), (65536, 65536, True)):
             spike = torch.zeros(128, dtype=torch.float64)
             spike[0] = bound
             values = [spike, torch.linspace(0, bound, 128, dtype=torch.float64)]
             host = torch.stack([eye + (basis * eig) @ basis.mT for eig in values]).float()
             system = host.to(self.device)
             ident = eye.to(self.device)
-            x = inverse_sub(system, ident, *video_schedule(bound))
+            x = inverse_sub(system, ident, *video_schedule(tokens))
             dx = inverse_correction(system, x, ident)
             # Video stores an FP32 inverse. Text applies both components to B.
-            full = (x + dx).cpu().double() if bound == 8704 else x.cpu().double() + dx.cpu().double()
+            full = x.cpu().double() + dx.cpu().double() if text else (x + dx).cpu().double()
             residual = (host.double() @ full - eye).norm(dim=(-2, -1)) / eye.norm()
             self.assertLess(residual.max().item(), 2e-5)
 
