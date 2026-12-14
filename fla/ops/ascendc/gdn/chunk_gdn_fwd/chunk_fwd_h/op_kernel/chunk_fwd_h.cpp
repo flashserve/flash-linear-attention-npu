@@ -19,6 +19,10 @@
 #include "arch22/chunk_fwd_h_utils.h"
 #endif
 
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#include "arch35/chunk_fwd_h_cp.h"
+#endif
+
 #include "kernel_operator.h"
 #include "lib/matmul_intf.h"
 
@@ -96,8 +100,8 @@ template <int D_T_G, int V_DIM, bool USE_GK, bool USE_EXP2, bool STATE_FP32,
           bool STATE_V_FIRST, bool STORE_FINAL, bool DENSE_T16>
 __global__ __aicore__ void chunk_fwd_h(
     GM_ADDR k, GM_ADDR w, GM_ADDR u, GM_ADDR g, GM_ADDR gk, GM_ADDR initial_state,
-    GM_ADDR cu_seqlens, GM_ADDR chunk_indices, GM_ADDR h, GM_ADDR v_new,
-    GM_ADDR final_state, GM_ADDR workspace, GM_ADDR tiling)
+    GM_ADDR cu_seqlens, GM_ADDR chunk_indices, GM_ADDR cp_scratch, GM_ADDR h, GM_ADDR v_new,
+    GM_ADDR final_state, GM_ADDR cp_scratch_out, GM_ADDR workspace, GM_ADDR tiling)
 {
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_1);
@@ -142,9 +146,15 @@ __global__ __aicore__ void chunk_fwd_h(
     }
     args.tiling.coreBoundsGm = tilingData->coreTaskBounds;
     args.tiling.gatedEngine = static_cast<uint32_t>(tilingData->gatedEngine);
+    if constexpr (V_DIM == 0) {
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+        GDN::RunFwdHCp(args,cp_scratch_out ? cp_scratch_out : cp_scratch,tilingData->cpPlan);
+#endif
+    } else {
     using Traits = GDN::FwdHKernelTraits<
         D_T_G, V_DIM, USE_GK, USE_EXP2, STATE_FP32, STATE_V_FIRST, STORE_FINAL, DENSE_T16>;
     GDN::RunFwdHTyped<typename Traits::GateT, typename Traits::CompilePolicy,
                       Traits::STATE_V_FIRST_VALUE>(args);
+    }
 }
 #endif

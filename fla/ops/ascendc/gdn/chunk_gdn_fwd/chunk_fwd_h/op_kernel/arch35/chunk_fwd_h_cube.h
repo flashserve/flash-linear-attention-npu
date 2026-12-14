@@ -46,6 +46,8 @@ public:
 
     __aicore__ inline void Process()
     {
+        if(args_.tiling.cpReplay) { ProcessCp(); return; }
+
         const FwdHCoreHeadRange range =
             FwdHResolveCoreHeadRange(args_.tiling, coreIdx_, coreNum_);
         const uint32_t headsPerSequence = static_cast<uint32_t>(args_.tiling.vNumHead);
@@ -81,6 +83,16 @@ public:
     }
 
 private:
+    __aicore__ inline void ProcessCp() {
+        const auto original=args_.initialState;
+        const uint32_t tasks=args_.tiling.cpPlan.segments*args_.tiling.cpPlan.heads;
+        const uint32_t begin=coreIdx_*tasks/coreNum_,end=(coreIdx_+1)*tasks/coreNum_;
+        for(uint32_t task=begin;task<end;++task) {
+            auto unit=FwdHCpReplayUnit(args_,original,task);
+            ProcessWorkUnit(unit,task+1<end);
+        }
+        if(hasCubeWork_) DrainEvents();
+    }
     using ArchTag = Catlass::Arch::Ascend950;
     using PType = std::conditional_t<CompilePolicy::STATE_FP32, float, bfloat16_t>;
     using LayoutW = Catlass::layout::RowMajor;
@@ -347,7 +359,7 @@ private:
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(HRightReadyEvent(hSlot));
         AscendC::GlobalTensor<bfloat16_t> gmH;
         if (chunk.first && args_.tiling.useInitialState != 0 && !CompilePolicy::STATE_FP32) {
-            const uint64_t stateOffset = FwdHStateOffset<STATE_V_FIRST>(
+            const uint64_t stateOffset = FwdHInitialStateOffset<STATE_V_FIRST>(
                 args_.tiling, unit.sequence.sequence, head.hv, 0, 0);
             gmH.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.initialState) + stateOffset);
         } else {
@@ -662,7 +674,7 @@ private:
 
     __aicore__ inline bool NeedsStage2(const FwdHChunkSpan &chunk) const
     {
-        return args_.tiling.storeFinalState != 0 || !chunk.last;
+        return args_.tiling.storeFinalState != 0 || !chunk.last || args_.tiling.cpBoundaryUpdate;
     }
 
     __aicore__ inline FwdHKgBinding BuildSingleHeadKgBinding(
@@ -718,7 +730,7 @@ private:
         }
         if constexpr (CompilePolicy::STATE_FP32 &&
                       CompilePolicy::GATE_MODE == FwdHGateMode::SCALAR_G) {
-            if (unit.headRound.activeHeadCount == 1) {
+            if (unit.headRound.activeHeadCount == 1 && !args_.tiling.cpReplay) {
                 ProcessSingleHeadPipeline(unit);
             } else {
                 for (uint32_t chunkId = 0; chunkId < unit.sequence.chunkCount; ++chunkId) {
@@ -745,7 +757,7 @@ private:
             }
         }
 
-        const bool terminalStage2 = args_.tiling.storeFinalState != 0;
+        const bool terminalStage2 = args_.tiling.storeFinalState != 0 || args_.tiling.cpBoundaryUpdate;
         const bool terminalStage0 = args_.tiling.useInitialState != 0 || unit.sequence.chunkCount > 1;
         if constexpr (CompilePolicy::STATE_FP32) {
             // 同一 AIV 的前一个 head 已在槽内复用点消费 free credit；round 尾只收最后一代。

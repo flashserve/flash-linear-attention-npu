@@ -350,6 +350,8 @@ public:
 
     __aicore__ inline void Process()
     {
+        if(args_.tiling.cpReplay) { ProcessCp(); return; }
+
         const FwdHCoreHeadRange range =
             FwdHResolveCoreHeadRange(args_.tiling, coreIdx_, coreNum_);
         const uint32_t headsPerSequence = static_cast<uint32_t>(args_.tiling.vNumHead);
@@ -383,6 +385,16 @@ public:
     }
 
 private:
+    __aicore__ inline void ProcessCp() {
+        const auto original=args_.initialState;
+        const uint32_t tasks=args_.tiling.cpPlan.segments*args_.tiling.cpPlan.heads;
+        const uint32_t begin=coreIdx_*tasks/coreNum_,end=(coreIdx_+1)*tasks/coreNum_;
+        for(uint32_t task=begin;task<end;++task) {
+            auto unit=FwdHCpReplayUnit(args_,original,task);
+            ProcessWorkUnit(unit,task+1<end);
+        }
+        DrainLocalEvents();
+    }
     template <typename T>
     __aicore__ inline AscendC::LocalTensor<T> UbAt(uint32_t byteOffset)
     {
@@ -576,7 +588,7 @@ private:
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(IoFreeEvent(slot));
         AscendC::GlobalTensor<float> initial;
         initial.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(args_.initialState));
-        const uint64_t stateBase = FwdHStateOffset<STATE_V_FIRST>(
+        const uint64_t stateBase = FwdHInitialStateOffset<STATE_V_FIRST>(
             args_.tiling, unit.sequence.sequence, head.hv, 0, 0);
         AscendC::DataCopy(SminusStateSlot(slot), initial[stateBase], FWD_H_K * FWD_H_V);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(IoReadyEvent(slot));
@@ -764,7 +776,7 @@ private:
         // Stage1：V_new=cast_BF16(fp32(U)-fp32(P))；g-only 同时生成
         // V_new_g=cast_BF16(E(g_last-g_i)*V_new_fp32)，gk-only 的右矩阵就是 V_new。
         const bool hasP = !(chunk.first && args_.tiling.useInitialState == 0);
-        const bool writeRight = args_.tiling.storeFinalState != 0 || !chunk.last;
+        const bool writeRight = args_.tiling.storeFinalState != 0 || !chunk.last || args_.tiling.cpBoundaryUpdate;
         const bool zeroState = chunk.first && args_.tiling.useInitialState == 0;
         const uint32_t localHeads = FwdHAivHeadCount(unit.headRound.activeHeadCount, aiv_);
         if constexpr (CompilePolicy::STATE_FP32) {
@@ -808,7 +820,7 @@ private:
                 if (chunk.first && args_.tiling.useInitialState != 0) {
                     AscendC::GlobalTensor<bfloat16_t> initial;
                     initial.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.initialState));
-                    const uint64_t stateOffset = FwdHStateOffset<STATE_V_FIRST>(
+                    const uint64_t stateOffset = FwdHInitialStateOffset<STATE_V_FIRST>(
                         args_.tiling, unit.sequence.sequence, head.hv, 0, 0);
                     AscendC::DataCopy(StateBf16Slot(slot), initial[stateOffset], FWD_H_K * FWD_H_V);
                 }
@@ -1005,7 +1017,7 @@ private:
                     if (args_.tiling.useInitialState != 0) {
                         AscendC::GlobalTensor<float> initial;
                         initial.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(args_.initialState));
-                        const uint64_t initialOffset = FwdHStateOffset<STATE_V_FIRST>(
+                        const uint64_t initialOffset = FwdHInitialStateOffset<STATE_V_FIRST>(
                             args_.tiling, unit.sequence.sequence, head.hv, 0, 0);
                         AscendC::DataCopy(StateFp32(head.localSlot), initial[initialOffset],
                                           FWD_H_K * FWD_H_V);
@@ -1102,7 +1114,7 @@ private:
 
     __aicore__ inline bool NeedsStage3(const FwdHChunkSpan &chunk) const
     {
-        return args_.tiling.storeFinalState != 0 || !chunk.last;
+        return args_.tiling.storeFinalState != 0 || !chunk.last || args_.tiling.cpBoundaryUpdate;
     }
 
     __aicore__ inline void ProcessSingleHeadPipeline(const FwdHWorkUnit &unit)
@@ -1154,7 +1166,7 @@ private:
         RunSMinusOne(unit);
         if constexpr (CompilePolicy::STATE_FP32 &&
                       CompilePolicy::GATE_MODE == FwdHGateMode::SCALAR_G) {
-            if (unit.headRound.activeHeadCount == 1) {
+            if (unit.headRound.activeHeadCount == 1 && !args_.tiling.cpReplay) {
                 ProcessSingleHeadPipeline(unit);
             } else {
                 for (uint32_t chunkId = 0; chunkId < unit.sequence.chunkCount; ++chunkId) {
@@ -1190,7 +1202,7 @@ private:
                 }
             }
         }
-        const bool lastHasStage2 = args_.tiling.storeFinalState != 0;
+        const bool lastHasStage2 = args_.tiling.storeFinalState != 0 || args_.tiling.cpBoundaryUpdate;
         if (lastHasStage2) {
             for (uint32_t coreHeadId = 0; coreHeadId < localHeads; ++coreHeadId) {
                 const FwdHHeadBinding &head = unit.headRound.heads[aiv_ + 2 * coreHeadId];

@@ -282,11 +282,33 @@ __aicore__ inline uint64_t FwdHKOffset(const FwdHRuntimeTiling &tiling,
             tokenBegin) * FWD_H_K;
 }
 
+__aicore__ inline FwdHWorkUnit FwdHCpReplayUnit(FwdHKernelArgs &args,GM_ADDR originalInitial,uint32_t task) {
+    const auto &p=args.tiling.cpPlan;
+    const uint32_t j=task/p.heads,hv=p.headBegin+task%p.heads;
+    const uint32_t begin=j*p.chunks/p.segments,end=(j+1)*p.chunks/p.segments;
+    args.tiling.cpSegment=j;
+    args.tiling.cpBoundaryUpdate=j+1<uint32_t(p.segments);
+    args.tiling.useInitialState=j>0 || p.hasInitial;
+    args.tiling.storeFinalState=j+1==uint32_t(p.segments) && p.storeFinal;
+    args.initialState=j>0 ? args.tiling.cpInitial : originalInitial;
+    FwdHWorkUnit unit{};
+    unit.sequence.sequence=p.sequence; unit.sequence.physicalBatch=p.physicalBatch;
+    unit.sequence.tokenBegin=p.bos+64*begin;
+    uint32_t tokenEnd=p.bos+64*end;
+    if(tokenEnd>uint32_t(p.eos)) tokenEnd=p.eos;
+    unit.sequence.length=tokenEnd-unit.sequence.tokenBegin;
+    unit.sequence.chunkCount=end-begin; unit.sequence.chunkPrefix=p.chunkOffset+begin;
+    unit.headRound.activeHeadCount=1; unit.headRound.requiredKhCount=1;
+    unit.headRound.heads[0].hv=hv;
+    unit.headRound.heads[0].kh=p.useGk ? hv : hv/(args.tiling.vNumHead/args.tiling.kNumHead);
+    return unit;
+}
+
 __aicore__ inline uint64_t FwdHHOffset(const FwdHRuntimeTiling &tiling,
                                        const FwdHSequenceSpan &sequence, uint32_t hv,
                                        uint32_t globalChunk)
 {
-    if (tiling.isVariedLen != 0) {
+    if (tiling.isVariedLen != 0 || tiling.cpReplay) {
         return (static_cast<uint64_t>(globalChunk) * tiling.vNumHead +
                 hv) * FWD_H_K * FWD_H_V;
     }
@@ -304,6 +326,17 @@ __aicore__ inline uint64_t FwdHStateOffset(const FwdHRuntimeTiling &tiling,
         return base + static_cast<uint64_t>(v) * FWD_H_K + k;
     }
     return base + static_cast<uint64_t>(k) * FWD_H_V + v;
+}
+
+template<bool STATE_V_FIRST>
+__aicore__ inline uint64_t FwdHInitialStateOffset(const FwdHRuntimeTiling &t,
+                                                uint32_t sequence,uint32_t hv,uint32_t k,uint32_t v) {
+    if(t.cpReplay && t.cpSegment>0) {
+        const auto &p=t.cpPlan;
+        const uint64_t slot=(uint64_t(t.cpSegment-1)*p.heads+hv-p.headBegin);
+        return slot*(65536/(p.stateFp32 ? 4 : 2))+(STATE_V_FIRST ? v*128+k : k*128+v);
+    }
+    return FwdHStateOffset<STATE_V_FIRST>(t,sequence,hv,k,v);
 }
 
 } // namespace GDN
