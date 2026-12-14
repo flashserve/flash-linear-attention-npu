@@ -1,6 +1,6 @@
 # chunk32 ATK
 
-`chunk_size=32` 走 `npu_chunk_gated_delta_rule_fwd` 的融合核，只在 Ascend950 上选 tiling key 32。精度标杆是 `mixed_tolerance_bm` 的 CPU 仿真。这个目录不挂第二路标杆。
+`chunk_size=32` 走 `npu_chunk_gated_delta_rule_fwd` 的融合核，在 DAV_2201 和 Ascend950 上选 tiling key 32。精度标杆是 `mixed_tolerance_bm` 的 CPU 仿真。这个目录不挂第二路标杆。
 
 ## 用例
 
