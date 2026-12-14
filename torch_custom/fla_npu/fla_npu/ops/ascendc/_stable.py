@@ -654,7 +654,7 @@ def npu_recurrent_kda(
             _refuse_grad_state("npu_recurrent_kda", initial_state)
         initial_state = initial_state.detach()
 
-    scale_value = (128.0 ** -0.5) if scale is None else float(scale)
+    scale_value = (float(k.shape[-1]) ** -0.5) if scale is None else float(scale)
     lower = -5.0 if lower_bound is None else float(lower_bound)
     # Hot path, same shape as npu_recurrent_gated_delta_rule above.
     stream = _current_stream_ptr()

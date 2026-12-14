@@ -74,7 +74,7 @@ static ge::graphStatus InferDataTypeRecurrentKda(gert::InferDataTypeContext *con
         OP_LOGE_WITH_INVALID_INPUT("RecurrentKda", "infer_dtype_context");
         return ge::GRAPH_FAILED;
     }
-    context->SetOutputDataType(0, ge::DT_BF16);
+    context->SetOutputDataType(0, context->GetInputDataType(VALUE_INDEX));
     context->SetOutputDataType(1, context->GetInputDataType(STATE_INDEX));
     context->SetOutputDataType(2, context->GetInputDataType(STATE_INDEX));
     return ge::GRAPH_SUCCESS;

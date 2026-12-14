@@ -125,6 +125,8 @@ void ReportInvalid(const RecurrentKdaParams &params, const char *name, const cha
 }
 
 static const std::initializer_list<op::DataType> QKV_TYPE_SUPPORT_LIST = {op::DataType::DT_BF16};
+static const std::initializer_list<op::DataType> QKV_A2A3_TYPE_SUPPORT_LIST = {
+    op::DataType::DT_BF16, op::DataType::DT_FLOAT16, op::DataType::DT_FLOAT};
 static const std::initializer_list<op::DataType> STATE_TYPE_SUPPORT_LIST = {op::DataType::DT_BF16,
                                                                              op::DataType::DT_FLOAT};
 static const std::initializer_list<op::DataType> GATE_TYPE_SUPPORT_LIST = {op::DataType::DT_FLOAT,
@@ -229,8 +231,10 @@ bool IsSupportedQkvView(const aclTensor *tensor, RecurrentKdaLayout layout)
     if (tokenStride < minTokenStride) {
         return false;
     }
+    const uint64_t elemBytes =
+        tensor->GetDataType() == op::DataType::DT_FLOAT ? sizeof(float) : sizeof(uint16_t);
     const uint64_t srcGapElements = static_cast<uint64_t>(tokenStride - featureCount);
-    if (srcGapElements > std::numeric_limits<uint32_t>::max() / sizeof(uint16_t)) {
+    if (srcGapElements > std::numeric_limits<uint32_t>::max() / elemBytes) {
         return false;
     }
 
@@ -356,11 +360,20 @@ bool CheckShape(const RecurrentKdaParams &params, RecurrentKdaLayout layout, boo
         ReportInvalid(params, "value", "npu_recurrent_kda: HV must be divisible by H.");
         return false;
     }
-    if (kDim != 128 || (vDim != 128 && vDim != 256)) {
-        ReportInvalid(params, "query/value",
-                "npu_recurrent_kda: K/V currently support only K=128,V=128 or K=128,V=256, but K=%ld,V=%ld.",
-                kDim, vDim);
-        return false;
+    if (extendedContract) {
+        if (kDim != 128 || (vDim != 128 && vDim != 256)) {
+            ReportInvalid(params, "query/value",
+                    "npu_recurrent_kda: K/V currently support only K=128,V=128 or K=128,V=256, but K=%ld,V=%ld.",
+                    kDim, vDim);
+            return false;
+        }
+    } else {
+        if (kDim <= 0 || kDim > 128 || vDim <= 0 || vDim > 256) {
+            ReportInvalid(params, "query/value",
+                    "npu_recurrent_kda: A2/A3 supports 1<=K<=128 and 1<=V<=256, but K=%ld,V=%ld.",
+                    kDim, vDim);
+            return false;
+        }
     }
     if (!CheckCuSeqlensShape(params.cuSeqlensOptional, "npu_recurrent_kda")) {
         return false;
@@ -442,7 +455,7 @@ bool CheckShape(const RecurrentKdaParams &params, RecurrentKdaLayout layout, boo
         ReportInvalid(params, "num_accepted_tokens", "npu_recurrent_kda: num_accepted_tokens length must equal sequence number.");
         return false;
     }
-    if (params.useGateInKernel && params.aLogOptional == nullptr) {
+    if (extendedContract && params.useGateInKernel && params.aLogOptional == nullptr) {
         OP_LOGE_WITH_INVALID_INPUT("aclnnRecurrentKda", "A_log");
         return false;
     }
@@ -490,7 +503,7 @@ bool CheckNotNull(const RecurrentKdaParams &params)
     return true;
 }
 
-bool CheckDtypeValid(const RecurrentKdaParams &params)
+bool CheckDtypeValid(const RecurrentKdaParams &params, bool extendedContract)
 {
     const auto check = [](const aclTensor *tensor, const char *name, const auto &supported) {
         if (tensor != nullptr && !CheckType(tensor->GetDataType(), supported)) {
@@ -501,13 +514,25 @@ bool CheckDtypeValid(const RecurrentKdaParams &params)
         }
         return true;
     };
-    if (!check(params.query, "query", QKV_TYPE_SUPPORT_LIST)) return false;
-    if (!check(params.key, "key", QKV_TYPE_SUPPORT_LIST)) return false;
-    if (!check(params.value, "value", QKV_TYPE_SUPPORT_LIST)) return false;
+    const auto &qkvSupported = extendedContract ? QKV_TYPE_SUPPORT_LIST : QKV_A2A3_TYPE_SUPPORT_LIST;
+    if (!check(params.query, "query", qkvSupported)) return false;
+    if (!check(params.key, "key", qkvSupported)) return false;
+    if (!check(params.value, "value", qkvSupported)) return false;
+    if (params.key->GetDataType() != params.query->GetDataType() ||
+        params.value->GetDataType() != params.query->GetDataType()) {
+        ReportInvalid(params, "query/key/value", "npu_recurrent_kda: query, key and value must share the same dtype.");
+        return false;
+    }
     if (!check(params.gate, "gate", GATE_TYPE_SUPPORT_LIST)) return false;
     if (!check(params.beta, "beta", GATE_TYPE_SUPPORT_LIST)) return false;
     if (!check(params.initialStateRef, "initialStateRef", STATE_TYPE_SUPPORT_LIST)) return false;
-    if (!check(params.attnOut, "attnOut", QKV_TYPE_SUPPORT_LIST)) return false;
+    if (!check(params.attnOut, "attnOut", qkvSupported)) return false;
+    if (params.attnOut->GetDataType() != params.value->GetDataType()) {
+        OP_LOGE_FOR_INVALID_DTYPE("aclnnRecurrentKda", "attnOut",
+            op::ToString(params.attnOut->GetDataType()).GetString(),
+            op::ToString(params.value->GetDataType()).GetString());
+        return false;
+    }
     if (!check(params.finalState, "finalState", STATE_TYPE_SUPPORT_LIST)) return false;
     if (params.finalState->GetDataType() != params.initialStateRef->GetDataType()) {
         OP_LOGE_FOR_INVALID_DTYPE("aclnnRecurrentKda", "finalState",
@@ -704,8 +729,11 @@ aclnnStatus aclnnRecurrentKdaGetWorkspaceSize(
                               useQkL2normInKernel, useGateInKernel, useBetaSigmoidInKernel,
                               allowNegEigval, safeGate, lowerBound, stateVFirst, attnOut, finalState};
 
+    const bool isA5 = GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_3510;
+    const bool isA6 = GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_9201;
+    const bool extendedContract = isA5 || isA6;
     if (!CheckNotNull(params)) return ACLNN_ERR_PARAM_NULLPTR;
-    if (!CheckDtypeValid(params)) return ACLNN_ERR_PARAM_INVALID;
+    if (!CheckDtypeValid(params, extendedContract)) return ACLNN_ERR_PARAM_INVALID;
     if (params.layout == nullptr) {
         ReportInvalid(params, "layout", "layout must be BSND or TND.");
         return ACLNN_ERR_PARAM_INVALID;
@@ -718,9 +746,6 @@ aclnnStatus aclnnRecurrentKdaGetWorkspaceSize(
         }
         parsedLayout = RecurrentKdaLayout::TND;
     }
-    const bool isA5 = GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_3510;
-    const bool isA6 = GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_9201;
-    const bool extendedContract = isA5 || isA6;
     if (!CheckShape(params, parsedLayout, extendedContract)) return ACLNN_ERR_PARAM_INVALID;
     bool querySupportsDirect = false, keySupportsDirect = false, valueSupportsDirect = false;
     if (!CheckQkvMaterializationSafety(params.query, parsedLayout, "query", querySupportsDirect) ||

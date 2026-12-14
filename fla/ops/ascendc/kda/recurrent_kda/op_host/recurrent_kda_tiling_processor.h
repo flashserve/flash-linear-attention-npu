@@ -91,6 +91,7 @@ struct RecurrentKdaTilingContext {
     uint32_t stateVFirst = 0;
     uint32_t outputFinalState = 0;
     uint32_t inplaceFinalState = 1;
+    ge::DataType queryDtype = ge::DT_BF16;
     ge::DataType stateDtype = ge::DT_BF16;
     ge::DataType gateDtype = ge::DT_FLOAT;
     ge::DataType betaDtype = ge::DT_FLOAT;
@@ -298,8 +299,9 @@ private:
         return ge::GRAPH_FAILED;
     }
 
+        const uint64_t qkvElemBytes = (ctx_.queryDtype == ge::DT_FLOAT) ? sizeof(float) : sizeof(uint16_t);
         const uint64_t srcGapElements = tokenStride - featureCount;
-        if (srcGapElements > std::numeric_limits<uint32_t>::max() / sizeof(uint16_t)) {
+        if (srcGapElements > std::numeric_limits<uint32_t>::max() / qkvElemBytes) {
         ReportInvalid("query/key/value/gate/beta",
                             "%s token gap exceeds DataCopy source-stride range: %llu elements.",
                             name, static_cast<unsigned long long>(srcGapElements));
@@ -456,7 +458,7 @@ private:
 
     ge::graphStatus CheckOptionalGateShapes(int64_t hvNum, int64_t kDim) const
     {
-        if (ctx_.useGateInKernel && !ctx_.hasALog) {
+        if ((ctx_.isA5 != 0 || ctx_.isA6 != 0) && ctx_.useGateInKernel && !ctx_.hasALog) {
         OP_LOGE_WITH_INVALID_INPUT(ctx_.nodeName, "A_log");
         return ge::GRAPH_FAILED;
     }
@@ -678,12 +680,21 @@ private:
         ReportInvalid("query/value", "H/HV must be <=256.");
         return ge::GRAPH_FAILED;
     }
-        if (tiling.dk != 128 || (tiling.dv != 128 && tiling.dv != 256)) {
-        ReportInvalid("query/key/value/gate/beta",
-                            "K/V currently support only K=128,V=128 or K=128,V=256, but K=%u, V=%u.",
-                            tiling.dk, tiling.dv);
-        return ge::GRAPH_FAILED;
-    }
+        if (ctx_.isA5 != 0 || ctx_.isA6 != 0) {
+            if (tiling.dk != 128 || (tiling.dv != 128 && tiling.dv != 256)) {
+                ReportInvalid("query/key/value/gate/beta",
+                                    "K/V currently support only K=128,V=128 or K=128,V=256, but K=%u, V=%u.",
+                                    tiling.dk, tiling.dv);
+                return ge::GRAPH_FAILED;
+            }
+        } else {
+            if (tiling.dk == 0 || tiling.dk > 128 || tiling.dv == 0 || tiling.dv > 256) {
+                ReportInvalid("query/key/value/gate/beta",
+                                    "A2/A3 supports 1<=K<=128 and 1<=V<=256, but K=%u, V=%u.",
+                                    tiling.dk, tiling.dv);
+                return ge::GRAPH_FAILED;
+            }
+        }
         if (tiling.nv % tiling.nk != 0) {
         ReportInvalid("query/key/value/gate/beta", "HV must be divisible by H, but HV=%u and H=%u.",
                             tiling.nv, tiling.nk);
@@ -830,7 +841,8 @@ private:
 
     int64_t CalcFixedUbBytes(int64_t aNv, int64_t aDv, int64_t aDk, uint32_t nv) const
     {
-        const int64_t rawBytes = RKDA_MAX_MTP * (8 * aDk + 2 * aDv);
+        const int64_t qkvBytes = (ctx_.queryDtype == ge::DT_FLOAT) ? 4 : 2;
+        const int64_t rawBytes = RKDA_MAX_MTP * ((2 * qkvBytes + 4) * aDk + qkvBytes * aDv);
         const int64_t rawBufferNum = ctx_.isA5 != 0 ? 1 : 2;
         const int64_t betaHeads = ctx_.isA5 != 0 ? aNv : static_cast<int64_t>(nv);
         int64_t usedUbBytes = rawBufferNum * rawBytes;
@@ -864,7 +876,8 @@ private:
             coeff += stateDtypeSize * aDk; // K-first state transpose buffer.
         }
         coeff += static_cast<int64_t>(stateOutBufferNum) * stateDtypeSize * aDk;
-        coeff += static_cast<int64_t>(attnOutBufferNum) * 2;
+        const int64_t qkvBytes = (ctx_.queryDtype == ge::DT_FLOAT) ? 4 : 2;
+        coeff += static_cast<int64_t>(attnOutBufferNum) * qkvBytes;
         coeff += CalcComputeUbCoeff(aDk);
         return coeff;
     }
@@ -876,6 +889,10 @@ private:
         const int64_t vStepAlignment = ctx_.stateVFirst == 0 ? 16 : 8;
         int64_t coeff = CalcVStepCoeff(aDk, stateOutBufferNum, attnOutBufferNum);
         int64_t vStep = (ubSize - usedUbBytes) / coeff / vStepAlignment * vStepAlignment;
+        const int64_t maxVStep = 240 / vStepAlignment * vStepAlignment;
+        if (vStep > maxVStep) {
+            vStep = maxVStep;
+        }
         if (vStep < static_cast<int64_t>(RKDA_MAX_MTP)) {
             return false;
         }
