@@ -1,5 +1,34 @@
 # 前向接口
 
+## 动态规格
+
+两个单卡前向入口共用视频布局 `[F,H,S,D]`，每次调用处理一个视频。上游去除 anchor 后，以实际传入的张量和网格确定规格。
+
+| 规格项 | 本版泛化目标 | 说明 |
+| --- | --- | --- |
+| 视频帧数 `F` | 1–1024，步长 1 | 85、87 等非整块帧数可直接传入。 |
+| 本卡头数 `H` | 1–64，步长 1 | 56 头模型在 TP8、TP4 下分别传入 7、14。 |
+| 每帧 token 数 `S` | 1–8704，步长 1 | 开启空间卷积时须等于网格面积。 |
+| Head 维度 `D` | 固定 128 | Q、K、V 使用相同末维。 |
+| 网格高 `Gh` | 1–128，步长 1 | `frame_size[0]`。 |
+| 网格宽 `Gw` | 1–128，步长 1 | `frame_size[1]`。横竖屏按实际方向传入。 |
+| 空间有效位置 | 稠密矩形网格 | 网格内所有位置均参与计算，接口无空间 mask。 |
+| 投影文本长度 `L` | 0–65536，步长 1 | 适用于 `vdn_forward_from_features`，独立于 `F×S`。文本 K/V 为 BF16 `[L,H,128]`；省略文本时使用零初态。 |
+| 帧均值特征宽度 | 模型回归值 5376 | `frame_mean` 形状为 `[F,宽度]`，须与 down 投影的输入宽度一致。 |
+| α 投影中间宽度 | 融合路径固定 128 | 通用前端按匹配的 down、up 权重形状计算。 |
+| 视频特征 dtype | BF16、FP32 | Q/K/V 同 dtype，融合性能回归使用 BF16。 |
+| 帧块上限 `frame_tile` | 正的 2 的整幂或自动选择 | 幂次约束只作用于块大小，`F` 可取范围内任意整数。 |
+
+各轴上限独立。组合规格须能在单卡同时容纳输入、输出、状态和工作区。业务侧的 1–128 秒、24 fps 和分辨率档位用于设计用例；进入算子的是实际 `F`、`S` 和网格。
+
+### 910B 融合快路径
+
+视频混合核的候选形状为 **F=64–96、H=4–16、S=405、D=128**。支持关闭卷积，或在 `27×15`、`15×27` 网格上启用配对 K/V 卷积。该路径使用 BF16 视频特征、Newton–Schulz、SiLU、Q/K L2 归一化和尾块补齐，要求开启确定性并关闭 HF32。`frame_tile` 须为 32 或 64，且 `frame_tile × H ≤ 512`。分派还会检查尾块大小、张量布局和设备核数。
+
+`vdn_forward` 直接接收 α 及可选的预计算 `text_state`。`vdn_forward_from_features` 从帧均值生成 α，并可从投影文本生成初态。前端与视频同核融合还要求 `L ≤ min(4096, F×S)` 且有匹配的 tiling。前端未命中时先单独计算 α 和文本初态，然后复用视频入口分派；视频未命中混合核时走通用分块路径。构建使用 CANN 8.5 起的工具链。完整分派条件和实测耗时见[融合实现说明](../../vdn_forward_manual/README.md)。
+
+## 视频前向参数
+
 ```python
 vdn_forward(q, k, v, beta, alpha, bounds, text_state=None, *,
             delta_rule="vdn_solve", fuse_silu=False, fuse_qk_l2norm=False,
@@ -59,7 +88,3 @@ out = vdn_forward(q, k, v, beta, alpha, bounds, text_state,
 - AddDiagonal 的 N 为正，correction 与 two_eye 的有效区间分离。切片共享底层存储且数据区间不相交时可传入。
 
 调用 C 接口前分配相应输出与工作区，并检查两个阶段的返回值。`ACLNN_SUCCESS` 为成功，参数不合法时按对应头文件与 L2 实现返回错误。完整张量参数顺序见 [Scan](../../vdn_scan/op_host/op_api/aclnn_vdn_scan.h)、[Bridge](../../vdn_bridge/op_host/op_api/aclnn_vdn_bridge.h)、[AddDiagonal](../../vdn_add_diagonal/op_host/op_api/aclnn_vdn_add_diagonal.h)。
-
-### 动态规格
-
-Q/K/V 的逻辑形状为 `[F,H,S,128]`。目标覆盖 F=1–1024、单卡 H=1–64、S=1–8704。启用空间卷积时提供实际网格，两个边长各为 1–128，乘积必须等于 S。投影文本长度 L 独立于视频，目标为 0–65536。输入、输出、状态和 workspace 均须适配单卡可用显存，各轴上限不代表极值组合都能放入单卡。
