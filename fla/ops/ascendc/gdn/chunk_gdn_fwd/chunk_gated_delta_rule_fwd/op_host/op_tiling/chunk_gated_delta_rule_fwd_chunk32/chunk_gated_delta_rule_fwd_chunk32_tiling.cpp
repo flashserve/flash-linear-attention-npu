@@ -309,13 +309,16 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
     const platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
     workspaceBytes = platform.GetLibApiWorkSpaceSize();
     aicNum = std::max<uint32_t>(static_cast<uint32_t>(platform.GetCoreNumAic()), 1U);
-    const uint32_t blockDim = static_cast<uint32_t>(std::min<uint64_t>(taskCount, aicNum));
+    const bool arch22 = platform.GetCurNpuArch() == NpuArch::DAV_2201;
+    const bool window = arch22 && taskCount <= GDN_C32_MAX_CHAINS &&
+                        tokens >= GDN_C32_MIN_WINDOW_TOKENS && aicNum > taskCount;
+    const uint32_t blockDim = window ? aicNum : static_cast<uint32_t>(std::min<uint64_t>(taskCount, aicNum));
     tiling->coreNum = blockDim;
     size_t *workspace = context->GetWorkspaceSizes(1);
     OP_CHECK_NULL_WITH_CONTEXT(context, workspace);
     workspace[0] = workspaceBytes;
-    if (platform.GetCurNpuArch() == NpuArch::DAV_2201) {
-        workspace[0] += static_cast<uint64_t>(blockDim) * GDN_C32_ARCH22_SCRATCH_BYTES;
+    if (arch22) {
+        workspace[0] += static_cast<uint64_t>(window ? GDN_C32_WINDOW : blockDim) * GDN_C32_ARCH22_SCRATCH_BYTES;
     }
     context->SetTilingKey(TILING_KEY);
     context->SetBlockDim(blockDim);

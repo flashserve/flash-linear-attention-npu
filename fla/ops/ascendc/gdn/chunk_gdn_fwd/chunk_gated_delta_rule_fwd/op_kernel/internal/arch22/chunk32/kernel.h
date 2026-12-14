@@ -6,6 +6,79 @@
 #include "vector.h"
 
 namespace GdnC32Arch22 {
+// With few heads, distribute the independent products across the entire chip.
+// Only the state update stays on its owning group, in sequence order.
+__aicore__ inline void RunWindow(const Args &p, const Meta &t, GM_ADDR ws, Cube &cube,
+                                 Vector &vec, uint32_t core, uint32_t tasks, bool packed)
+{
+    uint64_t begin[GDN_C32_MAX_CHAINS], end[GDN_C32_MAX_CHAINS], base[GDN_C32_MAX_CHAINS];
+    uint64_t chunks = 0, longest = 0;
+    for (uint32_t i = 0; i < tasks; ++i) {
+        uint32_t seq = i / t.HV;
+        begin[i] = packed ? View<int64_t>(p.cu).GetValue(seq) : 0;
+        end[i] = packed ? View<int64_t>(p.cu).GetValue(seq+1) : t.T;
+        base[i] = chunks;
+        uint64_t len = end[i] - begin[i];
+        longest = longest > len ? longest : len;
+        if (i % t.HV == t.HV - 1) {
+            chunks += (len + BT - 1) / BT;
+        }
+    }
+    if ASCEND_IS_AIV {
+        if (core < tasks) {
+            vec.Begin(p, t, core);
+        }
+    }
+    uint32_t width = GDN_C32_WINDOW / tasks;
+    uint32_t group = t.HV / t.HK;
+    for (uint64_t wave = 0; wave < longest; wave += width * BT) {
+        for (uint32_t phase = 0; phase < 3; ++phase) {
+            uint32_t stride = phase == 1 ? tasks : t.coreNum;
+            uint32_t first = phase == 1 && core >= tasks ? width * tasks : core;
+            for (uint32_t slot = first; slot < width * tasks; slot += stride) {
+                uint32_t task = slot % tasks, head = task % t.HV;
+                uint64_t batch = packed ? 0 : task / t.HV;
+                uint64_t offset = wave + slot / tasks * BT;
+                uint64_t pos = begin[task] + offset;
+                if (pos >= end[task]) {
+                    continue;
+                }
+                if ASCEND_IS_AIC {
+                    cube.Init(ws, slot);
+                    if (phase == 0) {
+                        cube.Step<true>(t.stateVFirst);
+                    } else if (phase == 1) {
+                        cube.Recur<true>(t.stateVFirst);
+                    } else {
+                        cube.Project(t.stateVFirst);
+                    }
+                }
+                if ASCEND_IS_AIV {
+                    vec.Init(ws, slot);
+                    int valid = end[task] - pos < BT ? end[task] - pos : BT;
+                    uint64_t out = (batch*t.T + pos)*t.HV + head;
+                    if (phase == 0) {
+                        vec.Prepare(p, t, (batch*t.HV + head)*t.T + pos, (batch*t.HK + head/group)*t.T + pos,
+                                    valid, head % group == 0, true);
+                    } else if (phase == 1) {
+                        vec.Snapshot(p, t, (base[task] + offset/BT)*t.HV + head);
+                        vec.Recur<true>(p, t, out, valid);
+                    } else {
+                        vec.Project(p, t, out, valid);
+                    }
+                }
+            }
+            PipeBarrier<PIPE_ALL>();
+            SyncAll<false>();
+        }
+    }
+    if ASCEND_IS_AIV {
+        if (core < tasks) {
+            vec.Finish(p, t, core);
+        }
+    }
+}
+
 __aicore__ inline void Run(const Args &p, const Meta &t, GM_ADDR ws)
 {
     TPipe pipe;
@@ -23,6 +96,10 @@ __aicore__ inline void Run(const Args &p, const Meta &t, GM_ADDR ws)
     }
     uint32_t seqs = t.seqNum & 0x0fffffffU;
     uint64_t tasks = static_cast<uint64_t>(seqs ? seqs : t.B) * t.HV;
+    if (t.coreNum > tasks) {
+        RunWindow(p, t, ws, cube, vec, core, tasks, seqs != 0);
+        return;
+    }
     uint32_t group = t.HV / t.HK;
     for (uint64_t task = core; task < tasks; task += t.coreNum) {
         uint64_t seq = task / t.HV;
@@ -48,9 +125,11 @@ __aicore__ inline void Run(const Args &p, const Meta &t, GM_ADDR ws)
                 cube.Step(t.stateVFirst);
             }
             if ASCEND_IS_AIV {
-                vec.Step(p, t, (batch*t.HV + head)*t.T + pos, (batch*t.HK + head/group)*t.T + pos,
-                         (batch*t.T + pos)*t.HV + head, chunk*t.HV + head,
-                         end-pos < BT ? end-pos : BT, head % group == 0);
+                int valid = end-pos < BT ? end-pos : BT;
+                vec.Snapshot(p, t, chunk*t.HV + head);
+                vec.Prepare(p, t, (batch*t.HV + head)*t.T + pos, (batch*t.HK + head/group)*t.T + pos,
+                            valid, head % group == 0, false);
+                vec.Recur<false>(p, t, (batch*t.T + pos)*t.HV + head, valid);
             }
         }
         if ASCEND_IS_AIV {

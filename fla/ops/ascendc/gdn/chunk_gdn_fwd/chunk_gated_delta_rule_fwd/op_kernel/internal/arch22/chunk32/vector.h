@@ -194,6 +194,8 @@ class Vector : public Exchange {
         Publish(b[lane ? ATTN : INV], y, SQUARE);
         if (!lane && (t.seqNum & 0x40000000U)) {
             DataCopy(View<BF>(p.a)[at * BT], narrow, rows * BT);
+            // The next independent tile can immediately reuse narrow for its input.
+            PipeBarrier<PIPE_ALL>();
         }
     }
 
@@ -263,26 +265,55 @@ public:
         PipeBarrier<PIPE_ALL>();
     }
 
-    __aicore__ inline void Step(const Args &p, const Meta &t, uint64_t at, uint64_t keyAt,
-                               uint64_t out, uint64_t snapshot, int valid, bool owner)
+    __aicore__ inline void Snapshot(const Args &p, const Meta &t, uint64_t snapshot)
     {
-        rows = valid;
         Publish(b[H+lane*STATE/2], state, STATE/2);
         if (t.seqNum & 0x20000000U) {
             DataCopy(View<BF>(p.h)[snapshot*STATE + lane*STATE/2], narrow, STATE/2);
             PipeBarrier<PIPE_ALL>();
         }
+    }
+
+    __aicore__ inline void Prepare(const Args &p, const Meta &t, uint64_t at, uint64_t keyAt,
+                                  int valid, bool owner, bool window)
+    {
+        rows = valid;
         Normalize(p, t, keyAt, owner);
         Gates(p, t, at);
+        if (window && !lane) {
+            DataCopy(f[EG], eg, BT);
+            DataCopy(f[DECAY], decay, BT);
+        }
         CrossCoreSetFlag<0x2, PIPE_MTE3>(0);
         CrossCoreWaitFlag(1);
         Coefficients(p, t, at);
         CrossCoreSetFlag<0x2, PIPE_MTE3>(2);
+    }
+
+    __aicore__ inline void Project(const Args &p, const Meta &t, uint64_t out, int valid)
+    {
+        rows = valid;
+        DataCopy(eg, f[EG], BT);
+        CrossCoreWaitFlag(5);
+        Output(p, t, out);
+    }
+
+    template<bool Window>
+    __aicore__ inline void Recur(const Args &p, const Meta &t, uint64_t out, int valid)
+    {
+        rows = valid;
+        if constexpr (Window) {
+            CrossCoreSetFlag<0x2, PIPE_MTE3>(0);
+            DataCopy(decay, f[DECAY], BT);
+            DataCopy(eg, f[EG], BT);
+        }
         CrossCoreWaitFlag(3);
         Residual();
         CrossCoreSetFlag<0x2, PIPE_MTE3>(4);
-        CrossCoreWaitFlag(5);
-        Output(p, t, out);
+        if constexpr (!Window) {
+            CrossCoreWaitFlag(5);
+            Output(p, t, out);
+        }
         CrossCoreWaitFlag(6);
         DataCopy(x, f[DH+lane*STATE/2], STATE/2);
         Muls(state, state, eg.GetValue(rows-1), STATE/2);

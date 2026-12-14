@@ -27,7 +27,7 @@ enum Panel {
 };
 enum Product {
     KK = 0, QK = SQUARE, WH = QK + SQUARE, QH = WH + PANEL,
-    AV = QH + PANEL, DH = AV + PANEL, END_F32 = DH + STATE
+    AV = QH + PANEL, DH = AV + PANEL, EG = DH + STATE, DECAY = EG + BT, END_F32 = DECAY + BT
 };
 static_assert(END_BF * sizeof(BF) + END_F32 * sizeof(float) <= GDN_C32_ARCH22_SCRATCH_BYTES);
 
@@ -119,6 +119,7 @@ public:
         pipe.InitBuffer(l0c, STATE * sizeof(float));
     }
 
+    template<bool Window = false>
     __aicore__ inline void Step(bool vf)
     {
         CrossCoreWaitFlag(0);
@@ -126,17 +127,39 @@ public:
         Dot(Q, K, QK, BT, BT, D, false, true);
         CrossCoreSetFlag<0x2, PIPE_FIX>(1);
         // Independent of the inverse. Overlap the state projection and solve.
-        Dot(Q, H, QH, BT, D, D, false, vf);
+        if constexpr (!Window) {
+            Dot(Q, H, QH, BT, D, D, false, vf);
+        }
         CrossCoreWaitFlag(2);
         Dot<true>(INV, VB, U, BT, D, BT);
         Dot<true>(INV, KB, W, BT, D, BT);
+        if constexpr (!Window) {
+            Recur<false>(vf);
+        }
+    }
+
+    template<bool Window>
+    __aicore__ inline void Recur(bool vf)
+    {
+        if constexpr (Window) {
+            CrossCoreWaitFlag(0);
+        }
         Dot(W, H, WH, BT, D, D, false, vf);
         CrossCoreSetFlag<0x2, PIPE_FIX>(3);
         CrossCoreWaitFlag(4);
-        Dot(ATTN, VN, AV, BT, D, BT);
-        CrossCoreSetFlag<0x2, PIPE_FIX>(5);
+        if constexpr (!Window) {
+            Dot(ATTN, VN, AV, BT, D, BT);
+            CrossCoreSetFlag<0x2, PIPE_FIX>(5);
+        }
         Dot(vf ? VD : K, vf ? K : VD, DH, D, D, BT, true);
         CrossCoreSetFlag<0x2, PIPE_FIX>(6);
+    }
+
+    __aicore__ inline void Project(bool vf)
+    {
+        Dot(Q, H, QH, BT, D, D, false, vf);
+        Dot(ATTN, VN, AV, BT, D, BT);
+        CrossCoreSetFlag<0x2, PIPE_FIX>(5);
     }
 };
 } // namespace GdnC32Arch22

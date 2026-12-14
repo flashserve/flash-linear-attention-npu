@@ -5,7 +5,7 @@ import pytest
 import torch
 
 
-@pytest.mark.parametrize("lengths", [(1,), (31,), (32,), (33,), (65,), (1, 32, 33)])
+@pytest.mark.parametrize("lengths", [(1,), (31,), (32,), (33,), (65,), (1, 32, 33), (4129,), (1, 63, 65, 3967)])
 @pytest.mark.parametrize("v_first", [False, True])
 @torch.no_grad()
 def test_c32_state_and_inverse(lengths, v_first):
