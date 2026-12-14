@@ -1,4 +1,4 @@
-"""Regenerate arch35 cases and check both CPU paths with PyTorch and ATK."""
+"""Regenerate GDN smoke cases and check both CPU paths with PyTorch and ATK."""
 
 import json
 from pathlib import Path
@@ -72,14 +72,14 @@ class DoubleBenchmarkTests(unittest.TestCase):
                     self.assertTrue((valid >= 1e-2).any())
 
     def test_regenerate(self):
-        for op in (PREPARE, SOLVE):
-            with self.subTest(op=op), tempfile.TemporaryDirectory() as tmp:
+        for op, arch in ((PREPARE, "arch35"), (SOLVE, "arch35"), (SOLVE, "arch22")):
+            with self.subTest(op=op, arch=arch), tempfile.TemporaryDirectory() as tmp:
                 folder = ROOT / "cases" / op
                 output = Path(tmp) / "cases.json"
-                subprocess.run([sys.executable, str(folder / f"gen_{op}.py"), "--smoke-arch", "arch35",
+                subprocess.run([sys.executable, str(folder / f"gen_{op}.py"), "--smoke-arch", arch,
                                 "--output", str(output)], check=True)
                 generated = output.read_text(encoding="utf8")
-                self.assertTrue(generated == (folder / "arch35/cases.json").read_text(encoding="utf8"))
+                self.assertTrue(generated == (folder / arch / "cases.json").read_text(encoding="utf8"))
                 group, = json.loads(generated)
                 self.assertTrue(group["require_fp64_golden"])
                 self.assertEqual(group["count"], len(group["cases"]))
@@ -122,6 +122,23 @@ class DoubleBenchmarkTests(unittest.TestCase):
         result = dispatch(ref, spec, True)
         self.assertEqual(len(result), 6)
         self.assertTrue(all(t.dtype == torch.float64 for t in result))
+
+    def test_solve_a2_empty_sequences(self):
+        ref = load(SOLVE)
+        spec = dict(soc="ascend910b", layout="tnd", B=1, H=1, T=17, chunk_size=16,
+                    seed=20260817, dtype="bf16", seqlens=[0, 16, 0, 1, 0])
+        inputs = ref.build_inputs(spec, torch.device("cpu"))
+        self.assertEqual(inputs["cu_seqlens"], [0, 0, 16, 16, 17, 17])
+        self.assertEqual(inputs["chunk_indices"], [1, 0, 3, 0])
+        for high in (False, True):
+            result, = dispatch(ref, spec, high)
+            self.assertEqual(result.dtype, torch.float64 if high else torch.bfloat16)
+            self.assertEqual(result[-1, 0, 0].item(), 1)
+            self.assertFalse(result[-1, 0, 1:].count_nonzero())
+        for invalid in (dict(soc="ascend950"), dict(seqlens=[-1, 18]),
+                        dict(seqlens=[0, 16]), dict(T=0, seqlens=[0, 0])):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                ref.build_inputs({**spec, **invalid}, torch.device("cpu"))
 
     def test_solve_inverse_and_padding(self):
         ref = load(SOLVE)
