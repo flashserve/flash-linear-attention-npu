@@ -59,11 +59,19 @@ inline constexpr int32_t kUpdateTotalRowCnt(int32_t tier)
 {
     return kUpdateFixedRowCnt + (kMaxWidth - 1) + 2 * kUpdateWinTokenCnt[tier];
 }
-static_assert(kUpdateStrideTiers[0] * kUpdateTotalRowCnt(0) * kElemBytes == 196608,
+// RegBase UPDATE footprint per tier: rows x stride x 2 B. The host update cap
+// must use this table instead of the FN/arch32 kBytesPerElem layout; otherwise
+// the 48 B/column RegBase tiers are under-counted by 2 B/column.
+inline constexpr int32_t kUpdateRegbaseFootprintBytes[kUpdateStrideTierCnt] = {
+    kUpdateStrideTiers[0] * kUpdateTotalRowCnt(0) * kElemBytes,
+    kUpdateStrideTiers[1] * kUpdateTotalRowCnt(1) * kElemBytes,
+    kUpdateStrideTiers[2] * kUpdateTotalRowCnt(2) * kElemBytes,
+};
+static_assert(kUpdateRegbaseFootprintBytes[0] == 196608,
               "update UB layout must match the 4096 tier footprint");
-static_assert(kUpdateStrideTiers[1] * kUpdateTotalRowCnt(1) * kElemBytes == 245760,
+static_assert(kUpdateRegbaseFootprintBytes[1] == 245760,
               "update UB layout must match the 5120 tier footprint");
-static_assert(kUpdateStrideTiers[2] * kUpdateTotalRowCnt(2) * kElemBytes == 262144,
+static_assert(kUpdateRegbaseFootprintBytes[2] == 262144,
               "update UB layout must match the 8192 tier footprint");
 
 struct CausalConv1dTilingData {

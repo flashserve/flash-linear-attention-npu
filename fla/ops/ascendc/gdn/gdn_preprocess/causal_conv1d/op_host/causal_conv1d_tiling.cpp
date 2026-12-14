@@ -29,7 +29,8 @@ static ge::graphStatus CausalConv1dTilingFunc(gert::TilingContext *context)
     uint64_t ubSize = 0;
     uint32_t coreNum = 0;
     uint64_t libApiWorkspaceSize = 0;
-    if (GetPlatformInfo(context, ubSize, coreNum, libApiWorkspaceSize) != ge::GRAPH_SUCCESS) {
+    bool isRegbase = false;
+    if (GetPlatformInfo(context, ubSize, coreNum, libApiWorkspaceSize, isRegbase) != ge::GRAPH_SUCCESS) {
         // GetPlatformInfo 内部已报 EZ0026（aicNum/ubSize），此处直接透传，不重复上报
         return ge::GRAPH_FAILED;
     }
@@ -82,7 +83,13 @@ static ge::graphStatus CausalConv1dTilingFunc(gert::TilingContext *context)
         baseDimChoice = fnHostPlan.baseDimChoice;
         plannerModeTag = (baseDimChoice.baseDimCnt > 1) ? "token_dim_co_split" : "token_first";
     } else {
-        updateStrideCapTier = ChooseUpdateStrideCapTier(ubSize);
+        updateStrideCapTier = ChooseUpdateStrideCapTier(ubSize, isRegbase);
+        if (updateStrideCapTier < 0) {
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+                context->GetNodeName(), "ubSize", std::to_string(ubSize),
+                "UB capacity is insufficient for any update stride tier");
+            return ge::GRAPH_FAILED;
+        }
         const int64_t updateSeqLen = (tiling->inputMode == 1)
                                          ? tiling->seqLen
                                          : ((tiling->inputMode == 2) ? 1 : static_cast<int64_t>(tiling->maxQueryLen));

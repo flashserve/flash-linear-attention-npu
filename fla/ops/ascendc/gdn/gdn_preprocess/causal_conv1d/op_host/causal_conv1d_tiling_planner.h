@@ -24,14 +24,17 @@ using namespace Ops::Transformer::OpTiling;
 
 inline int64_t ComputeUbLimitedBaseDim(uint64_t ubSize);
 
-// Widest update stride tier whose UB footprint fits the platform budget; the
-// tile candidates are capped by this tier.
-inline int64_t ChooseUpdateStrideCapTier(uint64_t ubSize)
+// Widest update stride tier whose real UB footprint fits the platform budget.
+// RegBase UPDATE uses the row layout in kUpdateRegbaseFootprintBytes; arch32
+// still uses the shared kBytesPerElem layout. Returns -1 when no tier fits.
+inline int64_t ChooseUpdateStrideCapTier(uint64_t ubSize, bool isRegbase)
 {
-    const int64_t ubLimitedBaseDim = ComputeUbLimitedBaseDim(ubSize);
-    int64_t tier = 0;
+    int64_t tier = -1;
     for (int64_t i = 0; i < kUpdateStrideTierCnt; ++i) {
-        if (static_cast<int64_t>(kUpdateStrideTiers[i]) <= ubLimitedBaseDim) {
+        const int64_t footprintBytes =
+            isRegbase ? static_cast<int64_t>(kUpdateRegbaseFootprintBytes[i])
+                      : static_cast<int64_t>(kUpdateStrideTiers[i]) * kBytesPerElem;
+        if (footprintBytes + FN_UB_RESERVED_BYTES <= static_cast<int64_t>(ubSize)) {
             tier = i;
         }
     }
