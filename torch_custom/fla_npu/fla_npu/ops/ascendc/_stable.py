@@ -1631,6 +1631,16 @@ def _npu_chunk_kda_fwd_base(q, k, v, g, beta, scale, chunk_size=64, *,
                     "sequence-major order and requires cu_seqlens.")
     elif cu_seqlens and not chunk_indices:
         chunk_indices = _canonical_chunk_indices(cu_seqlens, chunk_size)
+    # Arch22 C64 accepts BF16/FP32 gates. Promote only the FP16 inputs.
+    if int(chunk_size) == 64 and (g.dtype == torch.float16 or beta.dtype == torch.float16):
+        from ._kda_policy import _is_kda_bwd_arch22
+
+        if _is_kda_bwd_arch22(q):
+            if g.dtype == torch.float16:
+                g = g.float()
+            if beta.dtype == torch.float16:
+                beta = beta.float()
+
     # chunk32 的 q/k/v 目标只保留 BF16；g/beta 的 BF16/FP32 原生组合由 host 处理。
     if int(chunk_size) == 32 and bool(use_gate_in_kernel) and A_log is not None and dt_bias is None:
         # issue #829 契约:dt_bias=None ⇔ dt≡0。host 补零张量(fp32 [HV*K],HV 由
