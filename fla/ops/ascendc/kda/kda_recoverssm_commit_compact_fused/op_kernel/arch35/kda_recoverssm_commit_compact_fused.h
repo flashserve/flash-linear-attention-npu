@@ -22,57 +22,10 @@ constexpr CastTrait ToBf16 = {RegLayout::ZERO, SatMode::NO_SAT, MaskMergeMode::Z
 constexpr CastTrait ToFloat = {RegLayout::ZERO, SatMode::NO_SAT, MaskMergeMode::ZEROING,
                                AscendC::RoundMode::CAST_NONE};
 
-// 将紧凑 BF16 系数向量解包并转换到 FP32 寄存器。
-__simd_callee__ inline void LoadCoefficient(RegTensor<float> &value, __ubuf__ bfloat16_t *source, MaskReg &mask)
-{
-    RegTensor<bfloat16_t> packed;
-    LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(packed, source);
-    Cast<float, bfloat16_t, ToFloat>(value, packed, mask);
-}
-
-// 将寄存器状态按 FP32 写入快照区，或舍入并打包为 BF16 后写入。
-template <typename State>
-__simd_callee__ inline void StoreSnapshot(__ubuf__ State *dst, RegTensor<float> &value, MaskReg &mask)
-{
-    if constexpr (std::is_same_v<State, float>) {
-        StoreAlign(dst, value, mask);
-    } else {
-        RegTensor<State> packed;
-        Cast<State, float, ToBf16>(packed, value, mask);
-        StoreAlign<State, StoreDist::DIST_PACK_B32>(dst, packed, mask);
-    }
-}
-
 // 每组状态行在寄存器内连续重放，批内 token 之间不读写 UB 工作状态。
 constexpr uint16_t RegisterRows = 4;
 static_assert(A5Rows % RegisterRows == 0);
 using RowGroup = RegTensor<float>[RegisterRows];
-
-__simd_callee__ inline void ReplayRange(RowGroup &left, RowGroup &right, __ubuf__ bfloat16_t *key,
-                                        __ubuf__ bfloat16_t *decay, __ubuf__ float *correction,
-                                        MaskReg &mask, uint16_t begin, uint16_t end)
-{
-#pragma unroll 1
-    for (uint16_t t = begin; t < end; ++t) {
-        RegTensor<float> keyLeft;
-        RegTensor<float> keyRight;
-        RegTensor<float> decayLeft;
-        RegTensor<float> decayRight;
-        LoadCoefficient(keyLeft, key + t * KeyDim, mask);
-        LoadCoefficient(keyRight, key + t * KeyDim + Lanes, mask);
-        LoadCoefficient(decayLeft, decay + t * KeyDim, mask);
-        LoadCoefficient(decayRight, decay + t * KeyDim + Lanes, mask);
-#pragma unroll
-        for (uint16_t i = 0; i < RegisterRows; ++i) {
-            RegTensor<float> factor;
-            LoadAlign<float, LoadDist::DIST_BRC_B32>(factor, correction + t * A5Rows + i);
-            Mul(left[i], left[i], decayLeft, mask);
-            Mul(right[i], right[i], decayRight, mask);
-            MulAddDst(left[i], factor, keyLeft, mask);
-            MulAddDst(right[i], factor, keyRight, mask);
-        }
-    }
-}
 
 // 紧凑 BF16 初值与边界共用前半槽，最终快照写入后半槽。
 template <bool PackedInput, bool PackedOutput, bool Capture, typename State>
@@ -80,42 +33,84 @@ __simd_vf__ inline void UpdateStateBatch(__ubuf__ float *state, __ubuf__ bfloat1
                                          __ubuf__ float *correction, __ubuf__ State *snapshot,
                                          uint16_t count, uint16_t boundaryToken)
 {
+    constexpr uint16_t ranges = Capture ? 2 : 1;
     MaskReg mask = CreateMask<float, MaskPattern::ALL>();
-    constexpr uint32_t snapshotPitch = std::is_same_v<State, float> ? StateRowFloats : KeyDim;
 #pragma unroll 1
     for (uint16_t row = 0; row < A5Rows; row += RegisterRows) {
         RowGroup left;
         RowGroup right;
+        RegTensor<bfloat16_t> packed;
 #pragma unroll
         for (uint16_t i = 0; i < RegisterRows; ++i) {
             if constexpr (PackedInput) {
                 auto input = snapshot + (row + i) * KeyDim;
-                LoadCoefficient(left[i], input, mask);
-                LoadCoefficient(right[i], input + Lanes, mask);
+                LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(packed, input);
+                Cast<float, bfloat16_t, ToFloat>(left[i], packed, mask);
+                LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(packed, input + Lanes);
+                Cast<float, bfloat16_t, ToFloat>(right[i], packed, mask);
             } else {
                 auto input = state + (row + i) * StateRowFloats;
                 LoadAlign(left[i], input);
                 LoadAlign(right[i], input + Lanes);
             }
         }
-        if constexpr (Capture) {
-            ReplayRange(left, right, key, decay, correction + row, mask, 0, boundaryToken);
+        // 普通提交重放整批。有快照时按边界拆成两段，第二段继续使用寄存器中的 FP32 状态。
 #pragma unroll
-            for (uint16_t i = 0; i < RegisterRows; ++i) {
-                auto dst = snapshot + (row + i) * snapshotPitch;
-                StoreSnapshot(dst, left[i], mask);
-                StoreSnapshot(dst + Lanes, right[i], mask);
+        for (uint16_t range = 0; range < ranges; ++range) {
+            const uint16_t begin = range == 0 ? 0 : boundaryToken;
+            const uint16_t end = range + 1 == ranges ? count : boundaryToken;
+#pragma unroll 1
+            for (uint16_t t = begin; t < end; ++t) {
+                RegTensor<float> keyLeft;
+                RegTensor<float> keyRight;
+                RegTensor<float> decayLeft;
+                RegTensor<float> decayRight;
+                auto tokenKey = key + t * KeyDim;
+                auto tokenDecay = decay + t * KeyDim;
+                LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(packed, tokenKey);
+                Cast<float, bfloat16_t, ToFloat>(keyLeft, packed, mask);
+                LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(packed, tokenKey + Lanes);
+                Cast<float, bfloat16_t, ToFloat>(keyRight, packed, mask);
+                LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(packed, tokenDecay);
+                Cast<float, bfloat16_t, ToFloat>(decayLeft, packed, mask);
+                LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(packed, tokenDecay + Lanes);
+                Cast<float, bfloat16_t, ToFloat>(decayRight, packed, mask);
+#pragma unroll
+                for (uint16_t i = 0; i < RegisterRows; ++i) {
+                    RegTensor<float> factor;
+                    LoadAlign<float, LoadDist::DIST_BRC_B32>(factor, correction + t * A5Rows + row + i);
+                    Mul(left[i], left[i], decayLeft, mask);
+                    Mul(right[i], right[i], decayRight, mask);
+                    MulAddDst(left[i], factor, keyLeft, mask);
+                    MulAddDst(right[i], factor, keyRight, mask);
+                }
             }
-            ReplayRange(left, right, key, decay, correction + row, mask, boundaryToken, count);
-        } else {
-            ReplayRange(left, right, key, decay, correction + row, mask, 0, count);
+            if constexpr (Capture) {
+                const uint16_t snapshotRows = range == 0 ? RegisterRows : 0;
+#pragma unroll
+                for (uint16_t i = 0; i < snapshotRows; ++i) {
+                    if constexpr (std::is_same_v<State, float>) {
+                        auto dst = snapshot + (row + i) * StateRowFloats;
+                        StoreAlign(dst, left[i], mask);
+                        StoreAlign(dst + Lanes, right[i], mask);
+                    } else {
+                        auto dst = snapshot + (row + i) * KeyDim;
+                        Cast<bfloat16_t, float, ToBf16>(packed, left[i], mask);
+                        StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(dst, packed, mask);
+                        Cast<bfloat16_t, float, ToBf16>(packed, right[i], mask);
+                        StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(dst + Lanes, packed, mask);
+                    }
+                }
+            }
         }
 #pragma unroll
         for (uint16_t i = 0; i < RegisterRows; ++i) {
             if constexpr (PackedOutput) {
                 auto final = snapshot + (A5Rows + row + i) * KeyDim;
-                StoreSnapshot(final, left[i], mask);
-                StoreSnapshot(final + Lanes, right[i], mask);
+                Cast<bfloat16_t, float, ToBf16>(packed, left[i], mask);
+                StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(final, packed, mask);
+                Cast<bfloat16_t, float, ToBf16>(packed, right[i], mask);
+                StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(final + Lanes, packed, mask);
             } else {
                 auto output = state + (row + i) * StateRowFloats;
                 StoreAlign(output, left[i], mask);

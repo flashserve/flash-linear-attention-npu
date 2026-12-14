@@ -115,7 +115,7 @@ fla_npu_stable::stable::TensorArg kda_tensor(const KdaOptional& page) {
 struct KdaAclTensorList;
 class KdaListArg {
  public:
-  explicit KdaListArg(std::vector<Tensor> tensors) : owners_(std::move(tensors)) {
+  explicit KdaListArg(std::vector<Tensor> tensors) {
     using namespace fla_npu_stable::stable;
     using Create = KdaAclTensorList* (*)(const aclTensor* const*, uint64_t);
     using Destroy = int (*)(const KdaAclTensorList*);
@@ -124,7 +124,7 @@ class KdaListArg {
     static const auto destroy = reinterpret_cast<Destroy>(runtime.symbol("aclDestroyTensorList"));
     std::vector<AclTensorView> views;
     std::vector<const aclTensor*> pointers;
-    for (const auto& page : owners_) {
+    for (const auto& page : tensors) {
       const auto meta = meta_of(page);
       views.emplace_back(meta, kda_storage_format(page, meta));
       if (!views.back().get()) {
@@ -135,21 +135,22 @@ class KdaListArg {
     if (pointers.empty()) {
       return;
     }
-    list_ = {create(pointers.data(), pointers.size()), destroy};
-    if (!list_) {
+    auto* list = create(pointers.data(), pointers.size());
+    if (!list) {
       throw std::runtime_error("aclCreateTensorList failed for RecoverSSM pages");
     }
     // aclDestroyTensorList also destroys the member descriptors.
     for (auto& view : views) {
       view.release();
     }
+    // Input and output arguments share one descriptor and keep the pages alive until launch.
+    list_.reset(list, [pages = std::move(tensors)](KdaAclTensorList* value) { destroy(value); });
   }
 
   KdaAclTensorList* get() const { return list_.get(); }
 
  private:
-  std::vector<Tensor> owners_;
-  std::unique_ptr<KdaAclTensorList, int (*)(const KdaAclTensorList*)> list_{nullptr, nullptr};
+  std::shared_ptr<KdaAclTensorList> list_;
 };
 
 std::tuple<> run_kda_recoverssm_commit_compact_fused(
@@ -160,13 +161,21 @@ std::tuple<> run_kda_recoverssm_commit_compact_fused(
     bool align_mode, int64_t null_block_id, int64_t stream) {
   using namespace fla_npu_stable::stable;
   const auto device = meta_of(state_indices);
+  const KdaListArg state_list(std::move(state));
+  const KdaListArg conv_list(std::move(conv));
+  // GE requires all seven request vectors. Ordinary commits ignore the four plan vectors.
+  const KdaOptional placeholder = align_mode ? KdaOptional{} : KdaOptional{state_indices};
+  auto plan = [&](const KdaOptional& value) -> const KdaOptional& {
+    return value ? value : placeholder;
+  };
   FLA_STABLE_EXEC("aclnnKdaRecoverssmCommitCompactFused", device, stream,
-                  KdaListArg(std::move(conv)), KdaListArg(std::move(state)),
-                  KdaListArg(std::move(correction)), KdaListArg(std::move(normalized_key)),
-                  KdaListArg(std::move(decay)), kda_tensor(state_indices), kda_tensor(commit_lens), kda_tensor(final_state_indices),
-                  kda_tensor(state_commit_lens), kda_tensor(boundary_commit_lens),
-                  kda_tensor(boundary_state_indices), kda_tensor(boundary_recovery_lens),
-                  scalar(align_mode), scalar(null_block_id));
+                  KdaListArg(state_list), KdaListArg(std::move(correction)), KdaListArg(conv_list),
+                  KdaListArg(std::move(normalized_key)), KdaListArg(std::move(decay)),
+                  kda_tensor(state_indices), kda_tensor(commit_lens), kda_tensor(final_state_indices),
+                  kda_tensor(plan(state_commit_lens)), kda_tensor(plan(boundary_commit_lens)),
+                  kda_tensor(plan(boundary_state_indices)), kda_tensor(plan(boundary_recovery_lens)),
+                  scalar(align_mode), scalar(null_block_id),
+                  KdaListArg(state_list), KdaListArg(conv_list));
   return {};
 }
 std::tuple<> kda_launch_layers(

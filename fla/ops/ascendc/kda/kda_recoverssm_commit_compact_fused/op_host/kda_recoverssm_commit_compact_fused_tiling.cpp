@@ -1,6 +1,6 @@
 // 校验 GE 描述符、计算 UB 用量，并将分核参数写入 tiling 数据。
 
-#include "op_api/kda_recoverssm_commit_compact_fused.h"
+#include "kda_recoverssm_commit_compact_fused_common.h"
 #include <algorithm>
 #include <cstring>
 #include <initializer_list>
@@ -243,7 +243,8 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     std::memcpy(raw->GetData(), &tiling, sizeof(tiling));
     raw->SetDataSize(sizeof(tiling));
     const uint32_t launchedAivs = static_cast<uint32_t>(a5 ? groups : groups * 2);
-    const uint64_t systemBytes = platform.GetLibApiWorkSpaceSize();
+    // 空缓存没有可重放的 token，生成的执行器无需系统工作区。
+    const uint64_t systemBytes = slots == 0 ? 0 : platform.GetLibApiWorkSpaceSize();
     if (systemBytes > WorkspaceLimit) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "workspace", "Runtime workspace exceeds the budget.");
         return ge::GRAPH_FAILED;

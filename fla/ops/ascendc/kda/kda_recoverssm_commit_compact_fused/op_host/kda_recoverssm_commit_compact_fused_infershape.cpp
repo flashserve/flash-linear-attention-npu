@@ -1,6 +1,6 @@
 // 根据 State 和 Conv 输入列表推导动态输出描述符。
 
-#include "op_api/kda_recoverssm_commit_compact_fused.h"
+#include "kda_recoverssm_commit_compact_fused_common.h"
 #include "op_common/log/log.h"
 #include "register/op_impl_registry.h"
 

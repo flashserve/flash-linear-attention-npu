@@ -121,7 +121,7 @@ A2/A3 每个工作项由两个 AIV 按通道分片，A5 由一个 AIV 处理全�
 
 #### GM 地址与容量
 
-Host 遍历五个 aclTensorList，从各层描述符读取 shape、dtype、逻辑首地址和元素步长。D 取列表长度，B 取 state_indices 的长度。动态输入按层提供页地址，各组共用的 stride 由第 0 层写入 tiling。state、normalized_key、decay 的 K 轴和 correction 的 V 轴元素步长固定为 1。ACLNN 逐层检查，tiling 复核各列表第 0 层。外层步长、conv 各轴及请求向量步长仍按实际值寻址。workspace 仅保留运行时所需空间，上限为 200 MiB，不申请 GM 中转空间。
+Stable-ABI 调用 CMake 生成的公开 ACLNN 接口，按 GE 顺序传入五个 aclTensorList，复用 state、conv 列表作为原位输出。D 取列表长度，B 取 state_indices 的长度。调用方保证每组列表的各层形状和步长一致。tiling 读取各组第 0 层的步长，内核按层提取页地址。state、normalized_key、decay 的 K 轴和 correction 的 V 轴元素步长固定为 1。外层步长、conv 各轴及请求向量步长按实际值寻址。工作区仅保留运行时所需空间，上限为 200 MiB。S=0 时工作区为 0，内核直接返回。
 
 对任一列表 x 的第 d 层，逻辑坐标 i 的字节地址为 base(x[d]) + element_size(x[d]) × Σ i[a]·stride(x[d],a)。逻辑首地址已包含视图偏移。state 和 conv 的第一轴取物理块号；correction、normalized_key 和 decay 的第一轴取批内行号 b。同一列表各层的各轴元素步长须与该列表第 0 层完全一致；不同列表可采用不同步长。物理 PWC 的卷积页以转置后的逻辑 PCW 视图进入列表。
 
@@ -219,4 +219,4 @@ V→MTE3 发布 boundary_state 或最终状态写回数据，MTE3→S 等待 DMA
 
 验收采用同一份 Verify 缓存、请求数组及两类初始状态。对同输入的 NPU 最终及边界快照分别与 CPU golden 比较，要求 MARE≤5、MERE≤1.5、RMSE≤1.5 同时成立。卷积历史、未写块和窗口外区域逐位比对。用例覆盖两种状态 dtype 与两种卷积 dtype 的四种组合，以及两种卷积布局、通道与历史尾片、同请求源目标别名、L=T、空计划及 T=8/9/16。A2/A3 验证同一任务的两个 AIV 行片互斥且完整覆盖所有 head，A5 验证单 AIV 完整覆盖。两种分工均覆盖工作项数少于、等于和超过可用 group 数。设备时间线确认卷积 MTE2/MTE3 与 KDA Vector 时间重叠，并分别验证卷积时间片复用等待和源目标别名顺序。
 
-新接口定向用例需包括 R≠P 且 state_indices[b]≠b、跨层步长一致且 storage offset 不同、请求向量非连续、普通模式省略可选项、对齐混批、L=T 同址写以及无效哨兵。对缺少对齐向量、R<B、normalized_key 或 decay 缺失、形状不符、四类非卷积缓存的尾轴 stride 非 1、任一列表的跨层单轴 stride 不同及 F≤0 验证 Host 报错。旧接口结果不能替代这些用例的验收。
+新接口定向用例需包括 R≠P 且 state_indices[b]≠b、跨层步长一致且 storage offset 不同、请求向量非连续、普通模式省略可选项、对齐混批、L=T 同址写以及无效哨兵。直接调用 ACLNN 时必须按生成签名提供全部请求向量和两个输出别名。对 R<B、首层形状不符、四类非卷积缓存首层尾轴 stride 非 1 及 F≤0 验证 tiling 拒绝。旧接口结果不能替代这些用例的验收。

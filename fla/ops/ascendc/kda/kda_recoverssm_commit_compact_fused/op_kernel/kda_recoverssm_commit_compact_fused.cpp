@@ -23,6 +23,10 @@ __global__ __aicore__ void kda_recoverssm_commit_compact_fused(
     (void)usrWorkspace;
     REGISTER_TILING_DEFAULT(KdaRecoverssm::CommitTiling);
     GET_TILING_DATA(data, tiling);
+    // 空缓存没有可提交的 token，避免在绑定页表后继续读取请求向量。
+    if (data.cacheTokens == 0) {
+        return;
+    }
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
     InitSocState();
 #endif

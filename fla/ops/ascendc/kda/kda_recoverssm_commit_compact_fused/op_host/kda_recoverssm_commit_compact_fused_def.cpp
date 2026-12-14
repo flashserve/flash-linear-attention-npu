@@ -2,7 +2,7 @@
 
 #include "register/op_def_registry.h"
 
-#include "op_api/kda_recoverssm_commit_compact_fused.h"
+#include "kda_recoverssm_commit_compact_fused_common.h"
 
 namespace ops
 {
