@@ -1155,6 +1155,9 @@ __aicore__ inline bool CAUSAL_CONV1D_CLASS::ResolveSeqCacheIndex(int32_t seq, bo
         cacheIdx = 0;
         return true;
     }
+    if (cacheIdx64 < 0 || cacheIdx64 >= tilingData_->numCacheLines) {
+        return false;
+    }
     cacheIdx = static_cast<int32_t>(cacheIdx64);
     return true;
 }
