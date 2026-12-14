@@ -1465,22 +1465,20 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale, chunk_size=64, *,
     if getattr(k, "ndim", 0) in (3, 4) and getattr(v, "ndim", 0) in (3, 4):
         if k.shape[-1] == 256 and v.shape[-1] == 256:
             return _npu_chunk_kda_fwd_256(**locals())
-        if (chunk_size == 64 and not isinstance(chunk_size, bool)
-                and (k.shape[-1], v.shape[-1]) in _KDA_FWD_PAD_DIM):
+        if chunk_size == 64 and (k.shape[-1], v.shape[-1]) in _KDA_FWD_PAD_DIM:
             return _chunk_kda_fwd_padded(**locals())
     return _npu_chunk_kda_fwd_base(**locals())
 
 
-def _chunk_kda_fwd_padded(q, k, v, g, *, initial_state, dt_bias, state_v_first, **options):
+def _chunk_kda_fwd_padded(q, k, v, g, beta, *, initial_state, dt_bias, state_v_first, **options):
     """Run one existing C64 forward with zero-extended feature dimensions."""
     import torch
     from torch.nn.functional import pad
 
     from ._kda_policy import _is_kda_bwd_arch22
 
-    if not all(hasattr(x, "shape") and hasattr(x, "dtype") and hasattr(x, "device")
-               for x in (q, k, v, g)):
-        raise RuntimeError("npu_chunk_kda_fwd: small KV requires tensor q/k/v/g")
+    if not all(isinstance(x, torch.Tensor) for x in (q, k, v, g, beta)):
+        raise RuntimeError("npu_chunk_kda_fwd: small KV requires tensor q/k/v/g/beta")
     if not _is_kda_bwd_arch22(q):
         raise RuntimeError("npu_chunk_kda_fwd: small KV requires A2/A3")
     if q.dtype not in (torch.float16, torch.bfloat16) or k.dtype != q.dtype or v.dtype != q.dtype:
@@ -1493,11 +1491,15 @@ def _chunk_kda_fwd_padded(q, k, v, g, *, initial_state, dt_bias, state_v_first, 
     dim = _KDA_FWD_PAD_DIM[kd, vd]
     # Check logical widths before padding so an invalid input cannot be
     # mistaken for a valid physical tensor by the native shape checks.
-    if q.shape != k.shape or g.shape != (*v.shape[:-1], kd):
-        raise RuntimeError("npu_chunk_kda_fwd: expected q/k of equal shape and g shaped like v with K channels")
+    if q.shape != k.shape or g.shape != (*v.shape[:-1], kd) or beta.shape != v.shape[:-1]:
+        raise RuntimeError(
+            "npu_chunk_kda_fwd: expected matching q/k shapes, g shaped like v with K channels, "
+            "and beta shaped like v without V")
     rows, cols = (vd, kd) if state_v_first else (kd, vd)
     if initial_state is not None and (
-            getattr(initial_state, "ndim", 0) != 4 or initial_state.shape[-2:] != (rows, cols)):
+            not isinstance(initial_state, torch.Tensor)
+            or initial_state.ndim != 4
+            or initial_state.shape[-2:] != (rows, cols)):
         raise RuntimeError("npu_chunk_kda_fwd: invalid initial_state dimensions for small KV")
     if any(options[name] is not None for name in
            ("q_hat_out", "k_hat_out", "q_rstd_out", "k_rstd_out", "beta_eff_out")):
@@ -1508,23 +1510,21 @@ def _chunk_kda_fwd_padded(q, k, v, g, *, initial_state, dt_bias, state_v_first, 
         raise RuntimeError(
             "npu_chunk_kda_fwd: small KV requires default norm, beta, eigval and exp2 switches")
 
-    heads = v.shape[-2] if layout in (_LAYOUT_CODES["BSND"], _LAYOUT_CODES["TND"]) else v.shape[-3]
-    if kd != dim and options["use_gate_in_kernel"] and dt_bias is not None:
-        if getattr(dt_bias, "shape", None) != (heads * kd,):
+    pad_dt_bias = kd != dim and options["use_gate_in_kernel"] and dt_bias is not None
+    if pad_dt_bias:
+        heads = v.shape[-2] if layout in (_LAYOUT_CODES["BSND"], _LAYOUT_CODES["TND"]) else v.shape[-3]
+        if not isinstance(dt_bias, torch.Tensor) or dt_bias.shape != (heads * kd,):
             raise RuntimeError("npu_chunk_kda_fwd: dt_bias must have shape [HV*K]")
 
     if kd != dim:
-        # Promote FP16 g before padding so _npu_chunk_kda_fwd_base avoids a second full copy.
-        if g.dtype == torch.float16:
-            g = g.float()
         q, k, g = (pad(x, (0, dim - kd)) for x in (q, k, g))
-        if options["use_gate_in_kernel"] and dt_bias is not None:
+        if pad_dt_bias:
             dt_bias = pad(dt_bias.reshape(heads, kd), (0, dim - kd)).flatten()
     v = pad(v, (0, dim - vd))
     state = None if initial_state is None else pad(initial_state, (0, dim - cols, 0, dim - rows))
     # Keep the caller's scale (defined by logical K) and temporal Aqk/Akk.
     o, ht, gk, aqk, akk, w, u, qg, kg, v_new, h, _ = _npu_chunk_kda_fwd_base(
-        q=q, k=k, v=v, g=g, initial_state=state, dt_bias=dt_bias,
+        q=q, k=k, v=v, g=g, beta=beta, initial_state=state, dt_bias=dt_bias,
         state_v_first=state_v_first, **options)
 
     def crop(x, width):
