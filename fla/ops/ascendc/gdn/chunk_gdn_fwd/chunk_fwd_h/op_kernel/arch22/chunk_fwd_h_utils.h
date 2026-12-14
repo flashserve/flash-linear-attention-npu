@@ -2387,6 +2387,8 @@ public:
                             const auto& stream = vecBlockScheduler.GetStream(i);
                             if (vecBlockScheduler.StreamIsDone(stream)) continue;
                             const auto& offsets = vecBlockScheduler.GetCurTaskOffsets(stream);
+                            // 首块和换链由此处引导。同链后续块已在上一次 V1 末尾下发。
+                            if (!offsets.isInitialState) continue;
                             const uint64_t localToken = stream.tokenOffset +
                                 static_cast<uint64_t>(stream.chunkIdx) * chunkSize;
                             const uint64_t flatToken = static_cast<uint64_t>(stream.shapeBatchIdx) *
@@ -2447,6 +2449,21 @@ public:
                             (vecBlockScheduler.GetStreamSlot(i) == 0),
                             rawV, effectiveBeta, vRowStride, betaRowStride, vDecayResidualOutput
                         );
+                        if constexpr (VDECAY_RESIDUAL_) {
+                            // 当前 V1 已归还 ID3。只跨当前递推链内的一个块，
+                            // 不预测下一条序列；V2 的 FP32 状态、门控和写回区保持独立。
+                            if (!vec1Offsets.isFinalState) {
+                                const uint64_t step = chunkSize;
+                                const uint64_t remaining = stream.batchTokens -
+                                    (static_cast<uint64_t>(stream.chunkIdx) + 1) * step;
+                                const uint32_t nextRows = static_cast<uint32_t>(remaining < step ? remaining : step);
+                                epilogueGDNFwdHVnew.PrefetchInputs(
+                                    gmG[vec1Offsets.gOffset + step], gmU[vec1Offsets.uvOffset + step * vHeadDim],
+                                    nextRows, vHeadDim, vecBlockScheduler.GetStreamSlot(i) == 0,
+                                    rawV + step * vRowStride * sizeof(INPUT_TYPE),
+                                    effectiveBeta + step * betaRowStride * sizeof(float), vRowStride, betaRowStride);
+                            }
+                        }
                     }
                 } else {
                     /* V2: h[i+1] += h_work if i < num_chunks - 1 else None */
