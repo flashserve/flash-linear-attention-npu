@@ -145,7 +145,11 @@ struct GvaExecution {
     uint64_t accumOffset;
     bool firstValue;
 };
-static_assert(sizeof(GvaTilingData) == 112);
+// Device-local execution tiling. Raw legacy/key103 layouts remain independent.
+struct GvaTaskTilingData : FinalizeTilingData {
+    GvaExecution execution;
+};
+
 
 struct FinalizeTailArgs {
     uint64_t rawG = 0, aLog = 0, dtBias = 0, kRstd = 0;

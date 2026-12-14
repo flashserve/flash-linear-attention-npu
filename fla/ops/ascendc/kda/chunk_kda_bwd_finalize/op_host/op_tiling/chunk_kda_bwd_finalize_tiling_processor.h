@@ -97,12 +97,6 @@ public:
         const gert::Shape h = ctx_.h->GetStorageShape();
         const gert::Shape dh = ctx_.dh->GetStorageShape();
         const size_t tokenRank = q.GetDimNum();
-        if (v.GetDimNum() != tokenRank) {
-            OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(ctx_.nodeName, "v.rank,q.rank",
-                std::to_string(v.GetDimNum()) + "," + std::to_string(tokenRank),
-                "GVA_V_RANK_MISMATCH: v rank must match q rank");
-            return ge::GRAPH_FAILED;
-        }
         const size_t scalarRank = tokenRank - 1;
         const size_t stateRank = tokenRank + 1;
         if ((tokenRank != 3 && tokenRank != 4) || k.GetDimNum() != tokenRank ||

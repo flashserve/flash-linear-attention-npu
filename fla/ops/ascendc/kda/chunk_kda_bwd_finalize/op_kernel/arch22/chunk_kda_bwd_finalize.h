@@ -39,13 +39,14 @@ __aicore__ inline ChunkInfo ResolveChunk(const FinalizeTilingData &tiling, const
     return chunk;
 }
 
-template <bool Q_NORM, typename BetaT>
+template <bool Q_NORM, typename BetaT, typename Tiling = FinalizeTilingData>
 __aicore__ inline void RunFinalize(GM_ADDR k, GM_ADDR v, GM_ADDR gk, GM_ADDR akk, GM_ADDR vNew, GM_ADDR h,
                                          GM_ADDR dh, GM_ADDR dvScan, GM_ADDR beta, GM_ADDR dv, GM_ADDR q, GM_ADDR dqRaw,
                                          float scale, GM_ADDR dAqk, GM_ADDR dq, GM_ADDR qRstd, GM_ADDR cuSeqlens, GM_ADDR chunkIndices,
-                                         GM_ADDR workspace, GM_ADDR capture, GM_ADDR trace, FinalizeTilingData tiling,
-                                         FinalizeTailArgs tail, const GvaExecution *gva = nullptr)
+                                         GM_ADDR workspace, GM_ADDR capture, GM_ADDR trace, Tiling tiling,
+                                         FinalizeTailArgs tail)
 {
+    const auto *gva = GetGvaExecution(tiling);
     constexpr uint32_t LAST_STAGE = 12;
     constexpr bool CAPTURE = false;
     uint32_t core = AscendC::GetBlockIdx();
@@ -59,7 +60,7 @@ __aicore__ inline void RunFinalize(GM_ADDR k, GM_ADDR v, GM_ADDR gk, GM_ADDR akk
     AscendC::TPipe pipe;
     if ASCEND_IS_AIC {
         ChunkKdaBwdFinalizeCube cube;
-        cube.Init(v, akk, vNew, h, dh, dvScan, workspace, &pipe, activeHeads);
+        cube.Init(v, akk, vNew, h, dh, dvScan, workspace, &pipe, tiling);
         for (int64_t work = core; work < workCount; work += tiling.usedCoreNum) {
             const uint32_t bank = LAST_STAGE >= 3 ? (work / tiling.usedCoreNum) & 1 : 0;
             const int64_t chunkIndex = gva ? gva->chunkIndex : work % tiling.chunks;
@@ -232,7 +233,7 @@ __aicore__ inline void RunFinalize(GM_ADDR k, GM_ADDR v, GM_ADDR gk, GM_ADDR akk
         auto record = ub[85 * 1024].ReinterpretCast<int64_t>();
         ChunkKdaBwdFinalizeVector<BetaT> vector;
         if constexpr (LAST_STAGE >= 1) {
-            vector.Init(k, gk, h, dh, akk, workspace, ub, &pipe, tiling, gva);
+            vector.Init(k, gk, h, dh, akk, workspace, ub, &pipe, tiling);
             if constexpr (LAST_STAGE >= 3) {
                 vector.template InitStage3<COMPACT_MASK>(v, beta, dv);
             }

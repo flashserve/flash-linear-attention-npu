@@ -5,7 +5,7 @@
 #ifndef CHUNK_KDA_BWD_FINALIZE_ARCH22_CUBE_H
 #define CHUNK_KDA_BWD_FINALIZE_ARCH22_CUBE_H
 
-#include "chunk_kda_bwd_finalize_common.h"
+#include "chunk_kda_bwd_finalize_execution.h"
 #include "kernel_operator.h"
 
 namespace KDA::Arch22 {
@@ -14,10 +14,12 @@ constexpr AscendC::FixpipeConfig FIX_NZ = {AscendC::CO2Layout::NZ, false};
 
 class ChunkKdaBwdFinalizeCube {
 public:
+    template <typename Tiling>
     __aicore__ inline void Init(GM_ADDR v, GM_ADDR akk, GM_ADDR vNew, GM_ADDR h, GM_ADDR dh, GM_ADDR dvScan,
-                                GM_ADDR workspace, AscendC::TPipe *pipe, int64_t activeHeads = INT64_MAX)
+                                GM_ADDR workspace, AscendC::TPipe *pipe, const Tiling &tiling)
     {
-        activeHeads_ = activeHeads;
+        const auto *execution = GetGvaExecution(tiling);
+        activeHeads_ = execution ? execution->firstHead + 1 : tiling.heads;
         v_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(v));
         akk_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(akk));
         vNew_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(vNew));
@@ -598,7 +600,7 @@ public:
     }
 
 private:
-    int64_t activeHeads_ = INT64_MAX;
+    int64_t activeHeads_ = 0;
     // Shared mechanics only: the Stage method owns the formula and result path.
     template <typename T>
     __aicore__ inline void CopyToL1(AscendC::LocalTensor<T> dst, AscendC::GlobalTensor<T> src, uint32_t rows,

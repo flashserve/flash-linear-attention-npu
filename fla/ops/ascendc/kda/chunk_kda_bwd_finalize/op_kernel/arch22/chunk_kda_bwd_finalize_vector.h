@@ -5,7 +5,7 @@
 #ifndef CHUNK_KDA_BWD_FINALIZE_ARCH22_VECTOR_H
 #define CHUNK_KDA_BWD_FINALIZE_ARCH22_VECTOR_H
 
-#include "chunk_kda_bwd_finalize_common.h"
+#include "chunk_kda_bwd_finalize_execution.h"
 #include "kernel_operator.h"
 
 namespace KDA::Arch22 {
@@ -13,10 +13,11 @@ namespace KDA::Arch22 {
 template <typename BetaT>
 class ChunkKdaBwdFinalizeVector {
 public:
+    template <typename Tiling>
     __aicore__ inline void Init(GM_ADDR k, GM_ADDR gk, GM_ADDR h, GM_ADDR dh, GM_ADDR akk, GM_ADDR workspace,
-                                AscendC::LocalTensor<uint8_t> ub, AscendC::TPipe *pipe, const FinalizeTilingData &tiling, const GvaExecution *gva = nullptr)
+                                AscendC::LocalTensor<uint8_t> ub, AscendC::TPipe *pipe, const Tiling &tiling)
     {
-        gva_ = gva;
+        gva_ = GetGvaExecution(tiling);
         modelTiling_ = &tiling;
         akk_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(akk));
         k_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(k));

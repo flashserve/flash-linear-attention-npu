@@ -27,7 +27,7 @@ const std::array<const aclTensor *, 7> ChunkKdaBwdFinalize(
     const aclTensor *dqOut, const aclTensor *dkOut, const aclTensor *dvOut,
     const aclTensor *dBetaOut, const aclTensor *dGOut,
     const aclTensor *dALogOut, const aclTensor *dDtBiasOut,
-    aclOpExecutor *executor, const char *modelLayout, aclnnStatus *launcherStatus)
+    aclOpExecutor *executor, const char *modelLayout)
 {
     L0_DFX(ChunkKdaBwdFinalize,
            q, k, v, gk, rawG, beta, aLog, dtBias, akk,
@@ -114,9 +114,6 @@ const std::array<const aclTensor *, 7> ChunkKdaBwdFinalize(
                 useGateInKernel, useExp2, stateVFirst,
                 useBetaSigmoidInKernel, allowNegEigval, outputLayout, modelLayout));
     if (ret != ACLNN_SUCCESS) {
-        if (launcherStatus != nullptr) {
-            *launcherStatus = ret;
-        }
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
             "ChunkKdaBwdFinalize", "ADD_TO_LAUNCHER_LIST_AICORE",
             "failed to enqueue ChunkKdaBwdFinalize, actual=" + std::to_string(ret) +

@@ -21,12 +21,9 @@ inline ge::graphStatus TilingFinalizeArch22(
         g->qkHeads=shape.NQ; g->headRatio=shape.NV/shape.NQ;
         const uint64_t tasks = static_cast<uint64_t>(shape.NQ)*t.chunks;
         t.usedCoreNum=static_cast<uint32_t>(std::min<uint64_t>(ctx.aicCoreNum,tasks));
-        if (!t.usedCoreNum) {
-            OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(ctx.nodeName, "aicCoreNum,groupTaskCount,usedCoreNum",
-                std::to_string(ctx.aicCoreNum) + "," + std::to_string(tasks) + ",0",
-                "GVA_ZERO_CORES: requires nonzero platform AIC count and group tasks");
-            return ge::GRAPH_FAILED;
-        }
+        OP_CHECK_IF(t.usedCoreNum == 0,
+            OP_LOGE(ctx.nodeName, "Invalid AIC core count %u for %lu group tasks", ctx.aicCoreNum, tasks),
+            return ge::GRAPH_FAILED);
         t.isVariable=shape.isVariable; t.outputTokenMajor=shape.outputTokenMajor;
         t.hasQkL2Norm=shape.hasQkL2Norm; t.betaMode=shape.betaMode;
         t.qkTokenMajor=shape.qkTokenMajor; t.vTokenMajor=shape.vTokenMajor;
@@ -34,7 +31,7 @@ inline ge::graphStatus TilingFinalizeArch22(
         t.scale=static_cast<float>(ctx.scale); t.lowerBound=static_cast<float>(ctx.lowerBound);
         g->accumOffset=static_cast<uint64_t>(t.usedCoreNum)*WS_CORE_BYTES;
         t.partialOffset=g->accumOffset+static_cast<uint64_t>(t.usedCoreNum)*GVA_ACCUM_BYTES;
-        const uint64_t limit = static_cast<uint64_t>(INT64_MAX);
+        constexpr uint64_t limit = 200000000ULL;
         const unsigned __int128 required = static_cast<unsigned __int128>(ctx.sysWorkspaceSize) +
             t.partialOffset + static_cast<unsigned __int128>(t.chunks)*t.heads*PARTIAL_FLOATS*sizeof(float);
         if (required > limit) {
