@@ -405,10 +405,19 @@ aclnnStatus ResolveShapeInfo(const ChunkKdaFwdParams &params, KdaFwdLayout layou
     return ACLNN_SUCCESS;
 }
 
+bool IsKv256(const ChunkKdaFwdParams &params)
+{
+    return params.q && params.v && (Rank(params.q)==3 || Rank(params.q)==4) &&
+        Rank(params.v)==Rank(params.q) && Dim(params.q,Rank(params.q)-1)==256 &&
+        Dim(params.v,Rank(params.v)-1)==256 && params.chunkSize==64 &&
+        GetCurrentPlatformInfo().GetCurNpuArch()==NpuArch::DAV_2201;
+}
+
 aclnnStatus CheckDtypes(const ChunkKdaFwdParams &params)
 {
     const DataType dataType = params.q->GetDataType();
-    if (!((dataType == DataType::DT_FLOAT16 || dataType == DataType::DT_BF16) &&
+    if (!((dataType == DataType::DT_FLOAT16 || dataType == DataType::DT_BF16 ||
+           (IsKv256(params) && dataType == DataType::DT_FLOAT)) &&
           params.k->GetDataType() == dataType && params.v->GetDataType() == dataType)) {
         OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
             OP_NAME, "q,k,v",
@@ -481,12 +490,13 @@ aclnnStatus CheckStateShape(const aclTensor *state, const char *name, const KdaS
 
 aclnnStatus CheckOutputShapes(const ChunkKdaFwdParams &params, const KdaShapeInfo &info)
 {
-    const DataType dataType = params.q->GetDataType();
+    const DataType inputType=params.q->GetDataType();
+    const DataType dataType=IsKv256(params) ? DataType::DT_FLOAT : inputType;
     const bool attnShapeValid = info.isRank3
                                     ? HasShape(params.attnOut, {info.seqlen, info.hvNum, info.vDim})
                                     : HasShape(params.attnOut,
                                                {info.batch, info.seqlen, info.hvNum, info.vDim});
-    if (!(attnShapeValid && params.attnOut->GetDataType() == dataType)) {
+    if (!(attnShapeValid && params.attnOut->GetDataType() == inputType)) {
         OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
             OP_NAME, "attnOut,q",
             std::string("attnOut=") +
@@ -592,10 +602,31 @@ aclnnStatus CheckOutputShapes(const ChunkKdaFwdParams &params, const KdaShapeInf
         return ACLNN_ERR_PARAM_INVALID;
     }
     }
+    if (IsKv256(params)) {
+    const aclTensor *aux[] = {params.qHatOut,params.kHatOut,params.qRstdOut,params.kRstdOut,params.betaEffOut};
+    const char *names[] = {"qHatOut","kHatOut","qRstdOut","kRstdOut","betaEffOut"};
+    for (size_t index=0;index<5;++index) {
+        if (aux[index] == nullptr) continue;
+        const int64_t heads = index == 4 ? info.hvNum : info.hNum;
+        const bool matrix = index < 2;
+        const bool valid = matrix
+            ? (info.isRank3 ? HasShape(aux[index],{heads,info.seqlen,info.kDim})
+                            : HasShape(aux[index],{info.batch,heads,info.seqlen,info.kDim}))
+            : (info.isRank3 ? HasShape(aux[index],{heads,info.seqlen})
+                            : HasShape(aux[index],{info.batch,heads,info.seqlen}));
+        if (!valid || aux[index]->GetDataType() != (matrix ? dataType : DataType::DT_FLOAT) ||
+            !IsContiguous(aux[index])) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME,names[index],
+                "saved output must have canonical head-major shape, cache dtype and contiguous storage");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+    }
+    }
     return ACLNN_SUCCESS;
 }
 
-aclnnStatus CheckParams(const ChunkKdaFwdParams &params, KdaFwdLayout &layout, KdaShapeInfo &info)
+aclnnStatus CheckParams(const ChunkKdaFwdParams &params, KdaFwdLayout &layout, KdaShapeInfo &info,
+                       bool allowEmptyPacked = false)
 {
     // q/k/v/g/beta 已在两个入口处逐个判空并报出具体参数名，这里不再重复。
     if (!(params.attnOut != nullptr)) {
@@ -627,7 +658,9 @@ aclnnStatus CheckParams(const ChunkKdaFwdParams &params, KdaFwdLayout &layout, K
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "B", std::to_string(info.batch), "batch dimension must be greater than 0");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (!(info.seqlen > 0)) {
+    const bool emptyPacked=allowEmptyPacked && IsKv256(params) &&
+        params.cuSeqlensOptional && info.seqlen==0;
+    if (!(info.seqlen > 0 || emptyPacked)) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "T", std::to_string(info.seqlen), "sequence length must be greater than 0");
         return ACLNN_ERR_PARAM_INVALID;
     }
@@ -647,7 +680,8 @@ aclnnStatus CheckParams(const ChunkKdaFwdParams &params, KdaFwdLayout &layout, K
     // 其它取值；报错打印实际 K/V，便于调用方直接定位 shape。
     const bool kvDimSupported =
         (info.kDim == KDA_FWD_KV_DIM_SMALL && info.vDim == KDA_FWD_KV_DIM_SMALL) ||
-        (info.kDim == KDA_FWD_KV_DIM_LARGE && info.vDim == KDA_FWD_KV_DIM_LARGE);
+        (info.kDim == KDA_FWD_KV_DIM_LARGE && info.vDim == KDA_FWD_KV_DIM_LARGE) ||
+        (allowEmptyPacked && IsKv256(params) && info.hNum==info.hvNum);
     if (!(kvDimSupported)) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(OP_NAME, "K/V", std::to_string(info.kDim) + "/" + std::to_string(info.vDim), "K/V must both be 64 or both be 128; mixed K/V and other dims are not");
         return ACLNN_ERR_PARAM_INVALID;
@@ -685,6 +719,23 @@ aclnnStatus CheckParams(const ChunkKdaFwdParams &params, KdaFwdLayout &layout, K
     // 归一化 / gate 开关约束：epsilon 只在 in-kernel L2 norm 时参与计算，
     // allowNegEigval 依赖 in-kernel beta sigmoid。
     const float epsilonFp32 = static_cast<float>(params.epsilon);
+    if (IsKv256(params)) {
+    // Prepare normally validates these float attributes. The packed T0 path
+    // must retain the same checks before bypassing all three compute stages.
+    if (!std::isfinite(static_cast<float>(params.scale)) ||
+        !std::isfinite(static_cast<float>(params.lowerBound))) {
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(OP_NAME, "scale,lowerBound",
+            std::to_string(params.scale) + "," + std::to_string(params.lowerBound),
+            "scale and lowerBound must be finite after float conversion");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    const float lowerBoundFp32 = static_cast<float>(params.lowerBound);
+    if (params.safeGate && !(lowerBoundFp32 >= -5.0F && lowerBoundFp32 < 0.0F)) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "lowerBound",
+            std::to_string(params.lowerBound), "safeGate requires float lowerBound in [-5, 0)");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    }
     if (!(std::isfinite(epsilonFp32) && epsilonFp32 > 0.0F)) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "epsilon", std::to_string(params.epsilon), "epsilon must be a positive finite number");
         return ACLNN_ERR_PARAM_INVALID;
@@ -697,11 +748,11 @@ aclnnStatus CheckParams(const ChunkKdaFwdParams &params, KdaFwdLayout &layout, K
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (params.useGateInKernel) {
-        if (!(params.aLogOptional != nullptr)) {
+        if (!IsKv256(params) && !(params.aLogOptional != nullptr)) {
         OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "aLogOptional");
         return ACLNN_ERR_PARAM_NULLPTR;
     }
-        if (!(HasShape(params.aLogOptional, {info.hvNum}))) {
+        if ((!IsKv256(params) || params.aLogOptional) && !(HasShape(params.aLogOptional, {info.hvNum}))) {
         OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(OP_NAME, "aLogOptional",
             std::to_string(Dim(params.aLogOptional, 0)),
             "a_log must have shape [HV]");
@@ -798,6 +849,13 @@ bool AllOutputsContiguous(const ChunkKdaFwdParams &params)
 // cu_seqlens 严格递增）全部满足时才允许走组合实现。
 bool CanUseKdaFwdV2Path(const ChunkKdaFwdParams &params, const KdaShapeInfo &info)
 {
+    if (IsKv256(params)) {
+        const auto type=params.q->GetDataType();
+        return (type==DataType::DT_FLOAT || type==DataType::DT_FLOAT16 || type==DataType::DT_BF16) &&
+            params.g->GetDataType()==DataType::DT_FLOAT && params.beta->GetDataType()==DataType::DT_FLOAT &&
+            info.hNum==info.hvNum && (!info.isRank3 || params.cuSeqlensOptional) && AllOutputsContiguous(params);
+    }
+
     if (params.q->GetDataType() != DataType::DT_BF16) {
         return false;
     }
@@ -1340,7 +1398,7 @@ aclnnStatus aclnnChunkKdaFwdV2GetWorkspaceSize(
     KdaFwdLayout parsedLayout = KdaFwdLayout::BSND;
     KdaShapeInfo info;
     {
-        const aclnnStatus checkStatus = CheckParams(params, parsedLayout, info);
+        const aclnnStatus checkStatus = CheckParams(params, parsedLayout, info, true);
         if (checkStatus != ACLNN_SUCCESS) {
             return checkStatus;
         }

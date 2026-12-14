@@ -2,6 +2,810 @@
 #pragma once
 #include "chunk_kda_fwd_prepare_common.h"
 
+// KV256 prefix, gate scan and Vector stages.
+// Copyright (c) 2026. SPDX-License-Identifier: BSD-3-Clause
+namespace KdaPrepare::Arch22::Prefix {
+// Isolated, norm-on FP32-cache qualification. All scratch belongs to the
+// caller's retired conversion bank; only Eligible's bool survives later DMA.
+class Bounds {
+    LocalTensor<float> g_,dma_,small_,factor_;
+    uint32_t kp_,cell_;bool exp2_;TEventID vs_;
+    __aicore__ inline void V(){PipeBarrier<PIPE_V>();}
+    __aicore__ inline void Ready(){SetFlag<HardEvent::V_S>(vs_);WaitFlag<HardEvent::V_S>(vs_);}
+    __aicore__ inline void CopyBits(LocalTensor<float> dst,LocalTensor<float> src){
+        AscendC::Copy(dst.ReinterpretCast<uint32_t>(),src.ReinterpretCast<uint32_t>(),
+                     static_cast<uint64_t>(64),kp_/64,{1,1,8,8});V();
+    }
+    __aicore__ inline float MaxValue(LocalTensor<float> src){
+        ReduceMax(small_[cell_],src,factor_,kp_);Ready();return small_.GetValue(cell_);
+    }
+    __aicore__ inline bool All(LocalTensor<float> src,float bound,CMPMODE mode){
+        for(uint32_t b=0;b<kp_/64;++b){
+            auto mask=factor_.ReinterpretCast<uint8_t>();
+            Duplicate(factor_.ReinterpretCast<uint32_t>(),uint32_t(0),8);V();
+            Compares(mask,src[b*64],bound,mode,64);Ready();
+            auto bits=mask.ReinterpretCast<uint32_t>();
+            if(bits.GetValue(0)!=0xffffffffU || bits.GetValue(1)!=0xffffffffU)return false;
+        }
+        return true;
+    }
+public:
+    __aicore__ inline Bounds(LocalTensor<float> g,LocalTensor<float> dma,
+        LocalTensor<float> small,LocalTensor<float> factor,uint32_t kp,bool exp2,TEventID vs)
+        :g_(g),dma_(dma),small_(small),factor_(factor),kp_(kp),
+         cell_(kp==256?1920:128),exp2_(exp2),vs_(vs){}
+    __aicore__ inline bool Eligible(uint32_t rows){
+        auto prefix=dma_,free=dma_[kp_],span=dma_[2*kp_];CopyBits(prefix,g_);
+        bool eligible=true;
+        for(uint32_t row=0;row<rows;++row){
+            if(row){Min(free,prefix,g_[row*kp_],kp_);V();auto old=prefix;prefix=free;free=old;}
+            Muls(span,g_[row*kp_],exp2_?0.6931471805599453F:1.0F,kp_);V();
+            const bool lower=All(span,-4096.0F,CMPMODE::GE);
+            const bool upper=All(span,80.0F,CMPMODE::LE);
+            eligible=eligible&&lower&&upper;
+            Sub(span,g_[row*kp_],prefix,kp_);V();
+            if(exp2_){Muls(span,span,0.6931471805599453F,kp_);V();}
+            if(!(MaxValue(span)<=84.0F))eligible=false;
+        }
+        Sub(span,g_[(rows-1)*kp_],prefix,kp_);V();
+        if(exp2_){Muls(span,span,0.6931471805599453F,kp_);V();}
+        const bool kgSafe=MaxValue(span)<=84.0F;V();
+        return eligible&&kgSafe;
+    }
+    __aicore__ inline float Anchor(uint32_t begin,uint32_t count){
+        auto prefix=dma_,free=dma_[kp_],third=dma_[2*kp_];CopyBits(prefix,g_);
+        const uint32_t end=begin+count;
+        for(uint32_t row=1;row<end;++row){Min(free,prefix,g_[row*kp_],kp_);V();auto old=prefix;prefix=free;free=old;}
+        auto query=free,temporary=third;CopyBits(query,g_[begin*kp_]);
+        for(uint32_t row=begin+1;row<end;++row){Max(temporary,query,g_[row*kp_],kp_);V();auto old=query;query=temporary;temporary=old;}
+        Sub(temporary,query,prefix,kp_);V();
+        if(exp2_){Muls(temporary,temporary,0.6931471805599453F,kp_);V();}
+        const float span=MaxValue(temporary);
+        Muls(small_[512],query,0.5F,kp_);V();
+        Muls(temporary,prefix,0.5F,kp_);V();
+        Add(small_[512],small_[512],temporary,kp_);V();
+        // Last extrema read retires before NormalizedK/Read reuses dma_.
+        return span;
+    }
+};
+}
+
+// Copyright (c) 2026. SPDX-License-Identifier: BSD-3-Clause
+
+namespace KdaPrepare::Arch22::Sl2 {
+using namespace AscendC;
+
+// G is a full 64x256 FP32 UB matrix of *steps*. For exp2 the caller must
+// multiply each step by log2(e) before calling Run.
+class GateScan {
+    LocalTensor<float> hi_, lo_, sum_, virtualB_, error_;
+
+    __aicore__ inline void Barrier() { PipeBarrier<PIPE_V>(); }
+
+    __aicore__ inline void Pair(uint32_t dst, uint32_t lhs, uint32_t rhs) {
+        Add(sum_,hi_[lhs],hi_[rhs],64);Barrier();
+        Sub(virtualB_,sum_,hi_[lhs],64);Barrier();
+        Sub(error_,sum_,virtualB_,64);Barrier();
+        Sub(error_,hi_[lhs],error_,64);Barrier();
+        Sub(virtualB_,hi_[rhs],virtualB_,64);Barrier();
+        Add(error_,error_,virtualB_,64);Barrier();
+        Add(lo_[dst],lo_[lhs],lo_[rhs],64);Barrier();
+        Add(lo_[dst],lo_[dst],error_,64);Barrier();
+        Adds(hi_[dst],sum_,0.0F,64);Barrier();
+    }
+
+    __aicore__ inline void FastInPlace(LocalTensor<float> g) {
+        // Eight independent 8-row local scans directly in-place on g[64,256].
+        for(uint32_t r=1;r<8;++r) {
+            for(uint32_t b=0;b<8;++b)
+                Add(g[(8*b+r)*256],g[(8*b+r)*256],g[(8*b+r-1)*256],256);
+            Barrier();
+        }
+        for(uint32_t b=1;b<8;++b) {
+            const uint32_t last=(b+1)*8-1,previous=b*8-1;
+            Add(g[last*256],g[last*256],g[previous*256],256);Barrier();
+        }
+        BinaryRepeatParams carry{1,1,1,32,32,0};
+        for(uint32_t b=1;b<8;++b) {
+            const uint32_t first=b*8,previous=first-1;
+            for(uint32_t c=0;c<4;++c)
+                Add(g[first*256+c*64],g[first*256+c*64],g[previous*256+c*64],64,7,carry);
+        }
+        Barrier();
+    }
+
+    __aicore__ inline void Compensated() {
+        Duplicate(lo_,0.0F,4096);Barrier();
+        for(uint32_t r=1;r<8;++r)
+            for(uint32_t b=0;b<8;++b)
+                Pair((8*b+r)*64,(8*b+r)*64,(8*b+r-1)*64);
+        for(uint32_t b=1;b<8;++b)
+            Pair(((b+1)*8-1)*64,((b+1)*8-1)*64,(b*8-1)*64);
+        for(uint32_t b=1;b<8;++b)
+            for(uint32_t r=0;r<7;++r)
+                Pair((8*b+r)*64,(8*b+r)*64,(8*b-1)*64);
+        Add(hi_,hi_,lo_,4096);Barrier();
+    }
+
+public:
+    __aicore__ inline void Init(LocalTensor<float> scratch) {
+        hi_=scratch;lo_=scratch[4096];
+        sum_=scratch[8192];virtualB_=scratch[8704];error_=scratch[9216];
+    }
+    __aicore__ inline void Run(LocalTensor<float> g,bool compensated) {
+        if(!compensated) {
+            FastInPlace(g);
+            return;
+        }
+        for(uint32_t feature=0;feature<256;feature+=64) {
+            for(uint32_t row=0;row<64;++row)
+                Adds(hi_[row*64],g[row*256+feature],0.0F,64);
+            Barrier();
+            Compensated();
+            for(uint32_t row=0;row<64;++row)
+                Adds(g[row*256+feature],hi_[row*64],0.0F,64);
+            Barrier();
+        }
+    }
+};
+} // namespace KdaPrepare::Arch22::Sl2
+
+namespace KdaPrepare::Arch22::Sl2 {
+using namespace AscendC;
+
+template<class InputT,class GateT,class BetaT>
+class VectorStage {
+    const PrepareKernelArgs &a_;
+    TPipe &pipe_;
+    const RecordLayout record_;
+    TBuf<TPosition::VECCALC> ub_;
+    LocalTensor<float> g_,q_,kh_,factor_,v_,raw_,dma_,small_;
+    LocalTensor<InputT> rawK_;
+    TEventID vmte2_,mte2v_,vmte3_,mte3v_,vs_,sv_,smte3_;
+
+    __aicore__ inline bool WantOut(uint32_t bit) const {
+        return (a_.tiling.pipelineVariant & 0x100U)
+            ? ((a_.tiling.pipelineVariant & bit) != 0U)
+            : true;
+    }
+    __aicore__ inline void Barrier() { PipeBarrier<PIPE_V>(); }
+    __aicore__ inline void ReadReady() {
+        SetFlag<HardEvent::MTE2_V>(mte2v_);WaitFlag<HardEvent::MTE2_V>(mte2v_);
+    }
+    __aicore__ inline void WriteReady() {
+        SetFlag<HardEvent::V_MTE3>(vmte3_);WaitFlag<HardEvent::V_MTE3>(vmte3_);
+    }
+    __aicore__ inline void DrainStores() {
+        SetFlag<HardEvent::MTE3_V>(mte3v_);WaitFlag<HardEvent::MTE3_V>(mte3v_);
+    }
+    __aicore__ inline void ScalarReady() {
+        SetFlag<HardEvent::V_S>(vs_);WaitFlag<HardEvent::V_S>(vs_);
+    }
+    __aicore__ inline void VectorAfterScalar() {
+        SetFlag<HardEvent::S_V>(sv_);WaitFlag<HardEvent::S_V>(sv_);
+    }
+    __aicore__ inline void StoreAfterScalar() {
+        SetFlag<HardEvent::S_MTE3>(smte3_);WaitFlag<HardEvent::S_MTE3>(smte3_);
+    }
+    template<class T> __aicore__ inline void Read(LocalTensor<float> dst,
+                                                   GM_ADDR ptr,uint64_t off,uint32_t count) {
+        auto gm=Gm<T>(ptr);
+        SetFlag<HardEvent::V_MTE2>(vmte2_);
+        WaitFlag<HardEvent::V_MTE2>(vmte2_);
+        DataCopyExtParams cp{1,static_cast<uint32_t>(count*sizeof(T)),0,0,0};
+        DataCopyPadExtParams<T> pad{true,0,0,0};
+        if constexpr(sizeof(T)==sizeof(float)) {
+            DataCopyPad(dst,gm[off],cp,pad);ReadReady();
+        } else {
+            auto transfer=dma_.ReinterpretCast<T>();
+            DataCopyPad(transfer,gm[off],cp,pad);ReadReady();
+            Cast(dst,transfer,RoundMode::CAST_NONE,count);
+            Barrier();
+        }
+    }
+    __aicore__ inline void Write(GM_ADDR ptr,uint64_t off,
+                                  LocalTensor<float> src,uint32_t count,bool drain=true) {
+        if(ptr==nullptr)return;
+        auto gm=Gm<float>(ptr);
+        WriteReady();
+        DataCopyExtParams cp{1,static_cast<uint32_t>(count*4),0,0,0};
+        DataCopyPad(gm[off],src,cp);
+        if(drain)DrainStores();
+    }
+    __aicore__ inline void BatchNorm(LocalTensor<float> vals,LocalTensor<float> rstdDst,
+                                     uint32_t valid,bool scaleInPlace) {
+        if(!a_.tiling.normMode) {
+            Duplicate(rstdDst,1.0F,valid);Barrier();
+            return;
+        }
+        Mul(factor_,vals,vals,valid*256);Barrier();
+        BinaryRepeatParams fold{1,1,1,32,32,32};
+        Add(factor_,factor_,factor_[128],64,valid,fold);
+        Add(factor_[64],factor_[64],factor_[192],64,valid,fold);Barrier();
+        Add(factor_,factor_,factor_[64],64,valid,fold);Barrier();
+        WholeReduceSum(rstdDst,factor_,64,valid,1,1,32);Barrier();
+        Adds(rstdDst,rstdDst,a_.tiling.epsilon,valid);Barrier();
+        Rsqrt(rstdDst,rstdDst,valid);Barrier();
+        if(scaleInPlace) {
+            Brcb(small_[1920],rstdDst,2,{1,8});Barrier();
+            RhsRowScale(vals,vals,small_[1920],valid);
+        }
+    }
+    __aicore__ inline void LoadBatchBeta(const Work &w,uint32_t lane) {
+        const auto &t=a_.tiling;
+        const uint32_t h=w.head[lane];
+        auto betaDst=small_[384];
+        if(w.rows<64) {Duplicate(betaDst,0.0F,64);Barrier();}
+        SetFlag<HardEvent::V_MTE2>(vmte2_);WaitFlag<HardEvent::V_MTE2>(vmte2_);
+        DataCopyPadExtParams<BetaT> pad{false,0,0,0};
+        if(!t.inputSequenceMajor) {
+            DataCopyExtParams cp{1,static_cast<uint32_t>(w.rows*sizeof(BetaT)),0,0,0};
+            if constexpr(sizeof(BetaT)==sizeof(float)) {
+                DataCopyPad(betaDst,Gm<float>(a_.beta)[BetaInputOffset(t,w,h)],cp,pad);
+                ReadReady();
+            } else {
+                auto rawB=dma_.ReinterpretCast<BetaT>();
+                DataCopyPad(rawB,Gm<BetaT>(a_.beta)[BetaInputOffset(t,w,h)],cp,pad);
+                ReadReady();
+                Cast(betaDst,rawB,RoundMode::CAST_NONE,w.rows);Barrier();
+            }
+        } else {
+            constexpr uint32_t BetaTileHeads=8;
+            const uint32_t heads=t.valueHeadNum;
+            auto rawB=raw_.ReinterpretCast<BetaT>();
+            if(heads<=BetaTileHeads) {
+                DataCopyExtParams cp{1,static_cast<uint32_t>(w.rows*heads*sizeof(BetaT)),0,0,0};
+                DataCopyPad(rawB,Gm<BetaT>(a_.beta)[BetaInputOffset(t,w,0)],cp,pad);
+            } else {
+                const uint32_t first=(h/BetaTileHeads)*BetaTileHeads;
+                const uint32_t cols=heads-first<BetaTileHeads?heads-first:BetaTileHeads;
+                DataCopyExtParams cp{static_cast<uint16_t>(w.rows),
+                    static_cast<uint32_t>(cols*sizeof(BetaT)),
+                    static_cast<uint32_t>((heads-cols)*sizeof(BetaT)),0,0};
+                DataCopyPad(rawB,Gm<BetaT>(a_.beta)[BetaInputOffset(t,w,first)],cp,pad);
+            }
+            ReadReady();
+            auto offsets=small_[1792].ReinterpretCast<uint32_t>();
+            const uint32_t headOff=(heads<=BetaTileHeads?h:h%BetaTileHeads)*sizeof(BetaT);
+            if constexpr(sizeof(BetaT)==sizeof(float)) {
+                Gather(betaDst,raw_,offsets,headOff,w.rows);Barrier();
+            } else {
+                auto packed=dma_.ReinterpretCast<BetaT>();
+                Gather(packed.template ReinterpretCast<uint16_t>(),
+                       rawB.template ReinterpretCast<uint16_t>(),offsets,headOff,w.rows);
+                Barrier();
+                Cast(betaDst,packed,RoundMode::CAST_NONE,w.rows);Barrier();
+            }
+        }
+        if(t.betaMode!=0) {
+            Abs(dma_,betaDst,w.rows);Barrier();
+            Muls(dma_,dma_,-1.0F,w.rows);Barrier();
+            Exp(dma_,dma_,w.rows);Barrier();
+            Adds(dma_,dma_,1.0F,w.rows);Barrier();
+            Mins(betaDst,betaDst,0.0F,w.rows);Barrier();
+            Exp(betaDst,betaDst,w.rows);Barrier();
+            Div(betaDst,betaDst,dma_,w.rows);Barrier();
+            if(t.betaMode==2) {Muls(betaDst,betaDst,2.0F,w.rows);Barrier();}
+        }
+    }
+    __aicore__ inline void ActivateGateAll(const Work &w,uint32_t lane) {
+        const auto &t=a_.tiling;
+        const uint32_t count=w.rows*256;
+        if(t.gateMode==0) {
+            if(t.useExp2) {Muls(g_,g_,1.4426950408889634F,count);Barrier();}
+            return;
+        }
+        const uint32_t head=w.head[lane];
+        if(t.hasDtBias) {
+            Read<float>(factor_,a_.dtBias,static_cast<uint64_t>(head)*256,256);
+            for(uint32_t c=0;c<4;++c)
+                Add(g_[c*64],g_[c*64],factor_[c*64],64,w.rows,{1,1,1,32,32,0});
+            Barrier();
+        }
+        float a=1.0F;
+        if(a_.aLog!=nullptr) {
+            auto log=Gm<float>(a_.aLog);
+            Duplicate(small_,log.GetValue(head),8);Barrier();
+            Exp(small_,small_,8);ScalarReady();a=small_.GetValue(0);
+            VectorAfterScalar();
+        }
+        for(uint32_t begin=0;begin<w.rows;begin+=16) {
+            const uint32_t rows=w.rows-begin<16?w.rows-begin:16;
+            const uint32_t n=rows*256;
+            auto x=g_[begin*256];
+            if(t.gateMode==2) {
+                Muls(x,x,a,n);Barrier();
+                Abs(factor_,x,n);Barrier();Muls(factor_,factor_,-1.0F,n);Barrier();
+                Exp(factor_,factor_,n);Barrier();Adds(factor_,factor_,1.0F,n);Barrier();
+                Mins(x,x,0.0F,n);Barrier();Exp(x,x,n);Barrier();
+                Div(x,x,factor_,n);Barrier();
+                Muls(x,x,t.lowerBound,n);Barrier();
+            } else {
+                Abs(factor_,x,n);Barrier();Muls(factor_,factor_,-1.0F,n);Barrier();
+                Exp(factor_,factor_,n);Barrier();
+                Adds(q_,factor_,1.0F,n);Barrier();
+                Adds(kh_,q_,-1.0F,n);Barrier();
+                Sub(kh_,factor_,kh_,n);Barrier();
+                Div(kh_,kh_,q_,n);Barrier();
+                Ln(v_,q_,n);Barrier();
+                Add(v_,v_,kh_,n);Barrier();
+                Maxs(x,x,0.0F,n);Barrier();Add(x,x,v_,n);Barrier();
+                Muls(x,x,-a,n);Barrier();
+            }
+        }
+        if(t.useExp2) {Muls(g_,g_,1.4426950408889634F,count);Barrier();}
+    }
+    __aicore__ inline uint64_t RecordBase(uint32_t slot,uint32_t lane) {
+        return static_cast<uint64_t>(GetBlockIdx()/GetSubBlockNum())*(4*record_.bytes)+
+               static_cast<uint64_t>(2*slot+lane)*record_.bytes;
+    }
+    __aicore__ inline void LoadNormalizedKBand(const Work &w,uint32_t lane,
+                                               uint32_t jBegin,uint32_t rows,
+                                               LocalTensor<float> dst) {
+        if constexpr(sizeof(InputT)==sizeof(float)) {
+            if(jBegin+rows<=32) {
+                Adds(dst,rawK_[jBegin*256],0.0F,rows*256);Barrier();
+                return;
+            }
+            const auto &t=a_.tiling;
+            const uint64_t stride=static_cast<uint64_t>(
+                t.inputSequenceMajor?t.valueHeadNum:1)*256;
+            const uint64_t keyIn=QkvInputOffset(t,w,w.head[lane],t.valueHeadNum,256);
+            RhsReadRows(dst,a_.k,keyIn+static_cast<uint64_t>(jBegin)*stride,stride,rows);
+            RhsRowScale(dst,dst,small_[1280+jBegin*8],rows);
+        } else {
+            Cast(dst,rawK_[jBegin*256],RoundMode::CAST_NONE,rows*256);Barrier();
+            RhsRowScale(dst,dst,small_[1280+jBegin*8],rows);
+        }
+    }
+    __aicore__ inline void AdaptiveBand(const Work &w,uint32_t lane,uint32_t bandBegin,
+        uint32_t valid,uint64_t record,uint64_t &mask,uint64_t &minusRows,bool prefixQualified) {
+        const auto &t=a_.tiling;uint32_t begin=bandBegin;
+        const uint32_t bandEnd=bandBegin+valid;
+        while(begin<bandEnd) {
+            uint32_t count=16;
+            while(count>bandEnd-begin)count/=2;
+            if(prefixQualified) {
+                Prefix::Bounds bounds(g_,dma_,small_,factor_,256,t.useExp2,vs_);
+                while(true) {
+                    const float span=bounds.Anchor(begin,count);
+                    if(span<=84.0F || count==1)break;
+                    count/=2;
+                }
+            } else {
+                const float spanLimit=(t.normMode?86.0F:60.0F)*
+                    (t.useExp2?1.4426950408889634F:1.0F);
+                while(count>1) {
+                    Sub(small_,g_[begin*256],g_[(begin+count-1)*256],256);Barrier();
+                    ReduceMax(small_[1920],small_,factor_,256);ScalarReady();
+                    if(small_.GetValue(1920)<=spanLimit)break;
+                    count/=2;
+                }
+            }
+            const uint32_t end=begin+count;mask|=uint64_t{1}<<(end-1);
+            if(!prefixQualified) {
+                if(t.normMode) {
+                    Muls(small_[512],g_[begin*256],0.5F,256);
+                    Muls(small_[768],g_[(end-1)*256],0.5F,256);Barrier();
+                    Add(small_[512],small_[512],small_[768],256);Barrier();
+                } else {Adds(small_[512],g_[begin*256],0.0F,256);Barrier();}
+            }
+            const uint32_t local=begin-bandBegin;
+            for(uint32_t c=0;c<4;++c)
+                Sub(v_[c*64],g_[begin*256+c*64],small_[512+c*64],
+                    static_cast<uint64_t>(64),static_cast<uint8_t>(count),{1,1,1,32,32,0});
+            Barrier();RhsExp(v_,count*256);
+            Mul(q_[local*256],q_[local*256],v_,count*256);
+            Mul(kh_[local*256],kh_[local*256],v_,count*256);Barrier();
+            Write(a_.workspace+record+record_.qPlus,begin*256,q_[local*256],count*256,false);
+            Write(a_.workspace+record+record_.kPlus,begin*256,kh_[local*256],count*256,true);
+            for(uint32_t j=0;j<end;j+=16) {
+                const uint32_t rows=end-j<16?end-j:16;
+                LoadNormalizedKBand(w,lane,j,rows,v_);
+                if(j>0)DrainStores();
+                for(uint32_t c=0;c<4;++c)
+                    Sub(factor_[c*64],small_[512+c*64],g_[j*256+c*64],
+                        static_cast<uint64_t>(64),static_cast<uint8_t>(rows),{1,1,1,32,0,32});
+                Barrier();RhsExp(factor_,rows*256);
+                Mul(factor_,v_,factor_,rows*256);Barrier();
+                Write(a_.workspace+record+record_.kMinus,(minusRows+j)*256,factor_,rows*256,false);
+            }
+            DrainStores();
+            minusRows+=end;begin=end;
+        }
+    }
+    __aicore__ inline void Header(uint64_t record,uint64_t mask) {
+        // Wait for prior vector readers/writers of small_ before scalar overwrite;
+        // use 64B-aligned small_[1920..1935], disjoint from k_rstd Brcb small_[1280..1791].
+        ScalarReady();
+        auto bits=small_.ReinterpretCast<uint32_t>()[1920];
+        for(uint32_t i=0;i<16;++i)bits.SetValue(i,0);
+        bits.SetValue(0,static_cast<uint32_t>(mask));
+        bits.SetValue(1,static_cast<uint32_t>(mask>>32));StoreAfterScalar();
+        DataCopy(Gm<uint32_t>(a_.workspace+record+record_.control),bits,16);
+    }
+public:
+    __aicore__ inline VectorStage(const PrepareKernelArgs &a,TPipe &pipe)
+        :a_(a),pipe_(pipe),record_(RecordFor(a.tiling.seqLen)) {}
+    __aicore__ inline void Init() {
+        pipe_.InitBuffer(ub_,184*1024);
+        auto bytes=ub_.Get<uint8_t>();
+        g_=bytes[0].ReinterpretCast<float>();
+        rawK_=bytes[64*1024].ReinterpretCast<InputT>();
+        q_=bytes[96*1024].ReinterpretCast<float>();
+        kh_=bytes[112*1024].ReinterpretCast<float>();
+        factor_=bytes[128*1024].ReinterpretCast<float>();
+        v_=bytes[144*1024].ReinterpretCast<float>();
+        raw_=bytes[160*1024].ReinterpretCast<float>();
+        dma_=bytes[168*1024].ReinterpretCast<float>();
+        small_=bytes[176*1024].ReinterpretCast<float>();
+        vmte2_=pipe_.AllocEventID<HardEvent::V_MTE2>();
+        mte2v_=pipe_.AllocEventID<HardEvent::MTE2_V>();
+        vmte3_=pipe_.AllocEventID<HardEvent::V_MTE3>();
+        mte3v_=pipe_.AllocEventID<HardEvent::MTE3_V>();
+        vs_=pipe_.AllocEventID<HardEvent::V_S>();
+        sv_=pipe_.AllocEventID<HardEvent::S_V>();
+        smte3_=pipe_.AllocEventID<HardEvent::S_MTE3>();
+        if(a_.tiling.inputSequenceMajor) {
+            auto offsets=small_[1792].ReinterpretCast<uint32_t>();
+            Duplicate(offsets,uint32_t(0),128);Barrier();ScalarReady();
+            const uint32_t stride=a_.tiling.valueHeadNum<=8?
+                a_.tiling.valueHeadNum*sizeof(BetaT):32;
+            for(uint32_t row=0;row<64;++row)offsets.SetValue(row,row*stride);
+            VectorAfterScalar();
+        }
+    }
+    __aicore__ inline void Prepare(const Work &w,uint32_t lane,uint32_t slot) {
+        const auto &t=a_.tiling;const uint32_t h=w.head[lane];
+        const uint64_t keyIn=QkvInputOffset(t,w,h,t.valueHeadNum,256);
+        const uint64_t gateIn=GateInputOffset(t,w,h,256);
+        const uint64_t cache=Out(t,w,h,t.valueHeadNum,256);
+        const uint64_t stride=static_cast<uint64_t>(t.inputSequenceMajor?t.valueHeadNum:1)*256;
+        auto gmK=Gm<InputT>(a_.k);
+        DataCopyExtParams kCopy{static_cast<uint16_t>(w.rows),
+            static_cast<uint32_t>(256*sizeof(InputT)),
+            static_cast<uint32_t>(t.inputSequenceMajor?
+                (t.valueHeadNum-1)*256*sizeof(InputT):0),0,0};
+        DataCopyPadExtParams<InputT> kPad{false,0,0,0};
+        SetFlag<HardEvent::V_MTE2>(vmte2_);WaitFlag<HardEvent::V_MTE2>(vmte2_);
+        if constexpr(sizeof(InputT)==2)DataCopyPad(rawK_,gmK[keyIn],kCopy,kPad);
+        DataCopyExtParams gCopy{static_cast<uint16_t>(w.rows),
+            static_cast<uint32_t>(256*sizeof(GateT)),
+            static_cast<uint32_t>(t.inputSequenceMajor?
+                (t.valueHeadNum-1)*256*sizeof(GateT):0),0,0};
+        DataCopyPadExtParams<GateT> gPad{false,0,0,0};
+        auto gateRaw=q_.ReinterpretCast<GateT>();
+        if constexpr(sizeof(GateT)==sizeof(float))
+            DataCopyPad(g_,Gm<GateT>(a_.rawGate)[gateIn],gCopy,gPad);
+        else
+            DataCopyPad(gateRaw,Gm<GateT>(a_.rawGate)[gateIn],gCopy,gPad);
+        ReadReady();
+        if constexpr(sizeof(GateT)!=sizeof(float)) {
+            Cast(g_,gateRaw,RoundMode::CAST_NONE,w.rows*256);Barrier();
+        }
+        ActivateGateAll(w,lane);
+        if(w.rows<64) {Duplicate(g_[w.rows*256],0.0F,(64-w.rows)*256);Barrier();}
+
+        // Single scalar sync classification across all 16384 gate steps.
+        const bool mayCompensate=t.gateMode==0;
+        bool compensated=false,nonIncreasing=true,mild=t.normMode!=0;
+        WholeReduceMax(small_,g_,64,128,1,1,8,ReduceOrder::ORDER_ONLY_VALUE);
+        WholeReduceMax(small_[128],g_[8192],64,128,1,1,8,ReduceOrder::ORDER_ONLY_VALUE);
+        if(mild) {
+            WholeReduceMin(small_[512],g_,64,128,1,1,8,ReduceOrder::ORDER_ONLY_VALUE);
+            WholeReduceMin(small_[640],g_[8192],64,128,1,1,8,ReduceOrder::ORDER_ONLY_VALUE);
+        }
+        Barrier();
+        ReduceMax(small_[768],small_,factor_,256);
+        if(mild)ReduceMin(small_[776],small_[512],factor_[256],256);
+        ScalarReady();
+        if(small_.GetValue(768)>0.0F) {
+            if(mayCompensate)compensated=true;
+            nonIncreasing=false;
+        }
+        if(mild && small_.GetValue(776)<(t.useExp2?-7.213475204444817F:-5.0F))mild=false;
+
+        uint64_t endMask=0,minusRows=0;
+        GateScan scan;scan.Init(q_);
+        scan.Run(g_,compensated);
+        const bool prefixQualified=t.normMode && !nonIncreasing &&
+            Prefix::Bounds(g_,dma_,small_,factor_,256,t.useExp2,vs_).Eligible(w.rows);
+        const bool adaptive=(nonIncreasing && !mild)||prefixQualified;
+        // Write gk asynchronously while computing beta and k_rstd (g_ is read-only now).
+        Write(a_.gk,cache,g_,w.rows*256,false);
+
+        LoadBatchBeta(w,lane);
+
+        if constexpr(sizeof(InputT)==sizeof(float)) {
+            const uint32_t cached=w.rows<32?w.rows:32;
+            if(cached) {
+                DataCopyExtParams cachedCopy{
+                    static_cast<uint16_t>(cached),
+                    static_cast<uint32_t>(256*sizeof(InputT)),
+                    static_cast<uint32_t>(t.inputSequenceMajor?
+                        (t.valueHeadNum-1)*256*sizeof(InputT):0),0,0};
+                SetFlag<HardEvent::V_MTE2>(vmte2_);WaitFlag<HardEvent::V_MTE2>(vmte2_);
+                DataCopyPad(rawK_,gmK[keyIn],cachedCopy,kPad);
+                ReadReady();
+            }
+        }
+        if(w.rows<64) {Duplicate(small_[256],0.0F,64);Barrier();}
+        for(uint32_t band=0;band<4;++band) {
+            const uint32_t begin=band*16;
+            const uint32_t valid=begin<w.rows?(w.rows-begin<16?w.rows-begin:16):0;
+            if(!valid)break;
+            if constexpr(sizeof(InputT)==sizeof(float)) {
+                if(begin<32) {
+                    BatchNorm(rawK_[begin*256],small_[256+begin],valid,true);
+                } else {
+                    RhsReadRows(kh_,a_.k,keyIn+static_cast<uint64_t>(begin)*stride,stride,valid);
+                    BatchNorm(kh_,small_[256+begin],valid,false);
+                }
+            } else {
+                Cast(kh_,rawK_[begin*256],RoundMode::CAST_NONE,valid*256);Barrier();
+                BatchNorm(kh_,small_[256+begin],valid,false);
+            }
+        }
+        Brcb(small_[1280],small_[256],8,{1,8});Barrier();
+
+        const bool writeQHat=WantOut(4U) && a_.qHat!=nullptr;
+        const bool writeKHat=WantOut(8U) && a_.kHat!=nullptr;
+        const bool writeQg=WantOut(2U) && a_.qg!=nullptr;
+        const uint64_t record=RecordBase(slot,lane);
+
+        for(uint32_t band=0;band<4;++band) {
+            const uint32_t begin=band*16,end=begin+16;
+            const uint32_t valid=begin<w.rows?(w.rows-begin<16?w.rows-begin:16):0;
+            if(valid) {
+                if constexpr(sizeof(InputT)==sizeof(float)) {
+                    RhsReadRows(q_,a_.q,keyIn+static_cast<uint64_t>(begin)*stride,stride,valid);
+                } else {
+                    SetFlag<HardEvent::V_MTE2>(vmte2_);WaitFlag<HardEvent::V_MTE2>(vmte2_);
+                    DataCopyExtParams qCopy{static_cast<uint16_t>(valid),
+                        static_cast<uint32_t>(256*sizeof(InputT)),
+                        static_cast<uint32_t>(t.inputSequenceMajor?
+                            (t.valueHeadNum-1)*256*sizeof(InputT):0),0,0};
+                    DataCopyPad(raw_.ReinterpretCast<InputT>(),
+                        Gm<InputT>(a_.q)[keyIn+begin*stride],qCopy,kPad);
+                    ReadReady();
+                    Cast(q_,raw_.ReinterpretCast<InputT>(),RoundMode::CAST_NONE,valid*256);Barrier();
+                }
+                BatchNorm(q_,small_[1024+begin],valid,true);
+            }
+            if(valid<16) {Duplicate(q_[valid*256],0.0F,(16-valid)*256);Barrier();}
+            if(valid && writeQHat)Write(a_.qHat,cache+begin*256,q_,valid*256,false);
+
+            if(valid)LoadNormalizedKBand(w,lane,begin,valid,kh_);
+            if(valid<16) {Duplicate(kh_[valid*256],0.0F,(16-valid)*256);Barrier();}
+            if(valid && writeKHat)Write(a_.kHat,cache+begin*256,kh_,valid*256,false);
+
+            const uint32_t last=w.rows<end?w.rows-1:end-1;
+            if(valid) {
+                if(t.useExp2) {
+                    Muls(v_,g_[begin*256],0.6931471805599453F,valid*256);Barrier();
+                    Exp(v_,v_,valid*256);
+                } else {
+                    Exp(v_,g_[begin*256],valid*256);
+                }
+                Barrier();
+                Mul(v_,q_,v_,valid*256);Barrier();
+                Muls(factor_,v_,t.scale,valid*256);Barrier();
+                if(writeQg)Write(a_.qg,cache+begin*256,v_,valid*256,false);
+                Write(a_.qgScaled,cache+begin*256,factor_,valid*256,true);
+            } else if(writeQHat || writeKHat) {
+                DrainStores();
+            }
+
+            if(adaptive) {
+                if(valid)AdaptiveBand(w,lane,begin,valid,record,endMask,minusRows,prefixQualified);
+            } else {
+                Muls(small_[512],g_[begin*256],0.5F,256);
+                Muls(small_[768],g_[last*256],0.5F,256);Barrier();
+                Add(small_[512],small_[512],small_[768],256);Barrier();
+                if(valid) {
+                    for(uint32_t c=0;c<4;++c)
+                        Sub(v_[c*64],g_[begin*256+c*64],small_[512+c*64],
+                            static_cast<uint64_t>(64),static_cast<uint8_t>(valid),{1,1,1,32,32,0});
+                    Barrier();RhsExp(v_,valid*256);
+                    Mul(q_,q_,v_,valid*256);
+                    Mul(kh_,kh_,v_,valid*256);Barrier();
+                }
+                Write(a_.workspace+record+record_.qPlus,begin*256,q_,4096,false);
+                Write(a_.workspace+record+record_.kPlus,begin*256,kh_,4096,true);
+                const uint64_t minus=record_.kMinus+4ULL*16*(band*(band+1)/2)*256;
+                for(uint32_t group=0;group<=band;++group) {
+                    const uint32_t jBegin=group*16;
+                    const uint32_t present=jBegin<w.rows?
+                        (w.rows-jBegin<16?w.rows-jBegin:16):0;
+                    auto out=(group&1)?q_:factor_;
+                    if(group>=2)DrainStores();
+                    if(present) {
+                        LoadNormalizedKBand(w,lane,jBegin,present,kh_);
+                        for(uint32_t c=0;c<4;++c)
+                            Sub(v_[c*64],small_[512+c*64],g_[jBegin*256+c*64],
+                                static_cast<uint64_t>(64),static_cast<uint8_t>(present),{1,1,1,32,0,32});
+                        Barrier();RhsExp(v_,present*256);
+                        Mul(out,kh_,v_,present*256);Barrier();
+                    }
+                    if(present<16) {Duplicate(out[present*256],0.0F,(16-present)*256);Barrier();}
+                    Write(a_.workspace+record+minus,jBegin*256,out,4096,false);
+                }
+                DrainStores();
+            }
+        }
+        DrainStores(); // Retire gk / any async writes before Header / scalar exports.
+        Header(record,endMask);
+        const uint64_t scalarCache=Out(t,w,h,t.valueHeadNum,1);
+        if(WantOut(16U) && a_.qRstd!=nullptr)Write(a_.qRstd,scalarCache,small_[1024],w.rows,false);
+        if(WantOut(32U) && a_.kRstd!=nullptr)Write(a_.kRstd,scalarCache,small_[256],w.rows,false);
+        if(WantOut(64U) && a_.betaEff!=nullptr)Write(a_.betaEff,scalarCache,small_[384],w.rows,false);
+        DrainStores();
+    }
+    __aicore__ inline void RhsReadRows(LocalTensor<float> dst,GM_ADDR ptr,
+        uint64_t off,uint64_t stride,uint32_t rows) {
+        const uint64_t gap=(stride-256)*sizeof(InputT);
+        if(gap>0xffffffffULL) {
+            for(uint32_t i=0;i<rows;++i)Read<InputT>(dst[i*256],ptr,off+i*stride,256);
+            return;
+        }
+        auto gm=Gm<InputT>(ptr);
+        SetFlag<HardEvent::V_MTE2>(vmte2_);WaitFlag<HardEvent::V_MTE2>(vmte2_);
+        DataCopyExtParams cp{static_cast<uint16_t>(rows),
+            static_cast<uint32_t>(256*sizeof(InputT)),static_cast<uint32_t>(gap),0,0};
+        DataCopyPadExtParams<InputT> pad{true,0,0,0};
+        if constexpr(sizeof(InputT)==sizeof(float)) {
+            DataCopyPad(dst,gm[off],cp,pad);ReadReady();
+        } else {
+            auto transfer=dma_.ReinterpretCast<InputT>();
+            DataCopyPad(transfer,gm[off],cp,pad);ReadReady();
+            Cast(dst,transfer,RoundMode::CAST_NONE,rows*256);Barrier();
+        }
+    }
+    __aicore__ inline void RhsCoefficients(uint32_t begin,uint32_t valid) {
+        auto rstd=small_[768],beta=small_[800];
+        Duplicate(rstd,0.0F,16);Duplicate(beta,0.0F,16);Barrier();
+        Copy(rstd.ReinterpretCast<uint32_t>(),small_[256+begin].ReinterpretCast<uint32_t>(),
+            static_cast<uint64_t>(valid),1,{1,1,8,8});
+        Copy(beta.ReinterpretCast<uint32_t>(),small_[384+begin].ReinterpretCast<uint32_t>(),
+            static_cast<uint64_t>(valid),1,{1,1,8,8});Barrier();
+        Brcb(small_[512],rstd,2,{1,8});Brcb(small_[640],beta,2,{1,8});Barrier();
+    }
+    __aicore__ inline void RhsRowScale(LocalTensor<float> dst,
+        LocalTensor<float> src,LocalTensor<float> coefficients,uint32_t valid) {
+        for(uint32_t c=0;c<4;++c)
+            Mul(dst[c*64],src[c*64],coefficients,static_cast<uint64_t>(64),
+                static_cast<uint8_t>(valid),{1,1,0,32,32,1});
+        Barrier();
+    }
+    __aicore__ inline void RhsExp(LocalTensor<float> x,uint32_t count) {
+        if(a_.tiling.useExp2){Muls(x,x,0.6931471805599453F,count);Barrier();}
+        Exp(x,x,count);Barrier();
+    }
+    __aicore__ inline void Rhs(const Work &w,uint32_t lane,uint32_t slot) {
+        const auto &t=a_.tiling;const uint32_t h=w.head[lane];
+        const uint64_t record=RecordBase(slot,lane);
+        const uint64_t cache=Out(t,w,h,t.valueHeadNum,256);
+        const uint64_t input=QkvInputOffset(t,w,h,t.valueHeadNum,256);
+        const uint64_t stride=static_cast<uint64_t>(t.inputSequenceMajor?t.valueHeadNum:1)*256;
+        for(uint32_t band=0;band<4;++band) {
+            const uint32_t begin=band*16;
+            const uint32_t valid=begin<w.rows?(w.rows-begin<16?w.rows-begin:16):0;
+            if(valid<16) {Duplicate(q_,0.0F,4096);Duplicate(factor_,0.0F,4096);Barrier();}
+            if(valid) {
+                RhsCoefficients(begin,valid);auto kSource=kh_;
+                if constexpr(sizeof(InputT)==sizeof(float)) {
+                    if(begin<32)kSource=rawK_[begin*256];
+                    else {
+                        RhsReadRows(kh_,a_.k,input+begin*stride,stride,valid);
+                        RhsRowScale(kh_,kh_,small_[512],valid);
+                    }
+                } else {
+                    Cast(kh_,rawK_[begin*256],RoundMode::CAST_NONE,valid*256);Barrier();
+                    RhsRowScale(kh_,kh_,small_[512],valid);
+                }
+                if(t.useExp2) {
+                    Muls(q_,g_[begin*256],0.6931471805599453F,valid*256);Barrier();
+                    Exp(q_,q_,valid*256);Barrier();
+                } else {
+                    Exp(q_,g_[begin*256],valid*256);Barrier();
+                }
+                Mul(q_,kSource,q_,valid*256);Barrier();RhsRowScale(q_,q_,small_[640],valid);
+                Write(a_.workspace+record+record_.rhsK,begin*256,q_,4096,false);
+                for(uint32_t c=0;c<4;++c)
+                    Sub(v_[c*64],g_[(w.rows-1)*256+c*64],g_[begin*256+c*64],
+                        static_cast<uint64_t>(64),static_cast<uint8_t>(valid),{1,1,1,32,0,32});
+                Barrier();RhsExp(v_,valid*256);Mul(v_,kSource,v_,valid*256);Barrier();
+                Write(a_.kg,cache+begin*256,v_,valid*256,false);
+                RhsReadRows(factor_,a_.v,input+begin*stride,stride,valid);
+                RhsRowScale(factor_,factor_,small_[640],valid);
+                Write(a_.workspace+record+record_.rhsV,begin*256,factor_,4096,false);
+                DrainStores();
+            } else {
+                Write(a_.workspace+record+record_.rhsK,begin*256,q_,4096,false);
+                Write(a_.workspace+record+record_.rhsV,begin*256,factor_,4096,false);
+                DrainStores();
+            }
+        }
+    }
+    __aicore__ inline void Lower(const Work &w,uint32_t lane,uint32_t slot) {
+        const auto &t=a_.tiling;const uint32_t h=w.head[lane];
+        const uint64_t record=RecordBase(slot,lane);
+        const uint64_t score=Out(t,w,h,t.valueHeadNum,64);
+        // g_[0..4096)=p, g_[4096..8192)=x, g_[8192..16384)=coefficients, q_[0..4096)=aqk.
+        auto p=g_,x=g_[4096],coefficients=g_[8192],aqk=q_;
+        auto batchIndices=kh_.ReinterpretCast<int32_t>();
+        auto gathered=kh_[1024];
+        auto invIndices=kh_[2048].ReinterpretCast<int32_t>();
+        auto rowCopy=kh_[2112];
+        auto negBetaBrc=kh_[2176];
+
+        Duplicate(p,0.0F,4096);
+        Duplicate(x,0.0F,4096);
+        Duplicate(aqk,0.0F,4096);
+        Muls(small_[512],small_[384],-1.0F,64);Barrier();
+        Brcb(negBetaBrc,small_[512],8,{1,8});Barrier();
+        ScalarReady();
+        for(uint32_t i=0;i<64;++i) {
+            x.SetValue(i*64+i,1.0F);
+            invIndices.SetValue(i,static_cast<int32_t>(i*64*4));
+        }
+        VectorAfterScalar();
+
+        const uint32_t bands=(w.rows+15)/16;
+        for(uint32_t band=0;band<bands;++band) {
+            const uint32_t begin=band*16;
+            const uint64_t bandRaw=record_.raw+static_cast<uint64_t>(band)*8*KiB;
+            Read<float>(factor_,a_.workspace+record+bandRaw,0,1024);
+            Read<float>(v_,a_.workspace+record+bandRaw,1024,1024);
+            const uint32_t end=w.rows<begin+16?w.rows:begin+16;
+            const uint32_t rows=end-begin;
+            Muls(factor_,factor_,t.scale,rows*64);
+            Mul(v_,v_,negBetaBrc[begin*8],64,rows,{1,1,0,8,8,1});Barrier();
+            for(uint32_t i=begin;i<end;++i) {
+                const uint32_t local=i-begin;
+                Adds(aqk[i*64],factor_[local*64],0.0F,i+1);
+                if(i)Adds(p[i*64],v_[local*64],0.0F,i);
+            }
+            Barrier();
+        }
+        // Write Aqk asynchronously while running exact FP32 LeafInverse64 in UB.
+        Write(a_.aqk,score,aqk,w.rows*64,false);
+
+        const uint32_t steps=w.rows>1?w.rows-1:0;
+        for(uint32_t begin=0;begin<steps;begin+=16) {
+            const uint32_t count=steps-begin<16?steps-begin:16;
+            for(uint32_t s=0;s<count;++s)
+                Adds(batchIndices[s*64],invIndices,static_cast<int32_t>((begin+s)*4),64);
+            Barrier();
+            Gather(gathered,p,batchIndices.ReinterpretCast<uint32_t>(),0,64*count);Barrier();
+            Brcb(coefficients,gathered,static_cast<uint8_t>(8*count),{1,8});Barrier();
+            for(uint32_t s=0;s<count;++s) {
+                const uint32_t k=begin+s,first=k+1;
+                Adds(rowCopy,x[k*64],0.0F,64);Barrier();
+                MulAddDst(x[first*64],rowCopy,coefficients[s*512+first*8],
+                          64,static_cast<uint8_t>(w.rows-first),{1,1,0,8,0,1});
+                Barrier();
+            }
+        }
+        Write(a_.workspace+record+record_.x,0,x,4096,false);
+        if(t.outputMode!=0 && WantOut(1U) && a_.akk!=nullptr) {
+            Write(a_.akk,score,x,w.rows*64,false);
+        }
+        DrainStores();
+    }
+    __aicore__ inline void Drain() {
+        PipeBarrier<PIPE_ALL>();
+        pipe_.ReleaseEventID<HardEvent::V_MTE2>(vmte2_);
+        pipe_.ReleaseEventID<HardEvent::MTE2_V>(mte2v_);
+        pipe_.ReleaseEventID<HardEvent::V_MTE3>(vmte3_);
+        pipe_.ReleaseEventID<HardEvent::MTE3_V>(mte3v_);
+        pipe_.ReleaseEventID<HardEvent::V_S>(vs_);
+        pipe_.ReleaseEventID<HardEvent::S_V>(sv_);
+        pipe_.ReleaseEventID<HardEvent::S_MTE3>(smte3_);
+    }
+};
+} // namespace KdaPrepare::Arch22::Sl2
+
 namespace KdaPrepare::Arch22 {
 template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
     const PrepareKernelArgs &a_; TPipe *pipe_; uint32_t core_,lane_;

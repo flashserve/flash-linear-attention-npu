@@ -38,7 +38,7 @@ struct FwdHGateDTypeTraits<CHUNK_FWD_H_TPL_FP32> {
 };
 
 template <int D_T_G, int V_DIM, bool USE_GK, bool USE_EXP2, bool STATE_FP32,
-          bool STATE_V_FIRST, bool STORE_FINAL, bool DENSE_T16>
+          bool STATE_V_FIRST, bool STORE_FINAL, bool DENSE_T16, bool KDA_P32_256>
 struct FwdHKernelTraits {
     static_assert(V_DIM == static_cast<int>(FWD_H_V), "ChunkFwdH only supports V=128.");
     using GateT = typename FwdHGateDTypeTraits<D_T_G>::type;
@@ -93,7 +93,7 @@ __aicore__ inline void RunFwdHTyped(const FwdHKernelArgs &args)
 
 #ifndef TORCH_MODE
 template <int D_T_G, int V_DIM, bool USE_GK, bool USE_EXP2, bool STATE_FP32,
-          bool STATE_V_FIRST, bool STORE_FINAL, bool DENSE_T16>
+          bool STATE_V_FIRST, bool STORE_FINAL, bool DENSE_T16, bool KDA_P32_256>
 __global__ __aicore__ void chunk_fwd_h(
     GM_ADDR k, GM_ADDR w, GM_ADDR u, GM_ADDR g, GM_ADDR gk, GM_ADDR initial_state,
     GM_ADDR cu_seqlens, GM_ADDR chunk_indices, GM_ADDR h, GM_ADDR v_new,
@@ -119,6 +119,22 @@ __global__ __aicore__ void chunk_fwd_h(
     args.workspace = AscendC::GetUserWorkspace(workspace);
     __gm__ const ChunkFwdHTilingData *tilingData =
         reinterpret_cast<__gm__ const ChunkFwdHTilingData *>(tiling);
+    if constexpr (KDA_P32_256) {
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+        const uint32_t vSplits = tilingData->vUpdateWorkspaceOffset > 0
+            ? static_cast<uint32_t>(tilingData->vUpdateWorkspaceOffset) : 1U;
+        GDN::Arch22::FwdH256::Args fast{w,u,k,gk,
+            tilingData->useInitialState ? initial_state : nullptr,h,v_new,
+            STORE_FINAL ? final_state : nullptr,
+            workspace+tilingData->vWorkspaceOffset,
+            cu_seqlens,
+            static_cast<uint32_t>(tilingData->batch),static_cast<uint32_t>(tilingData->vNumHead),
+            static_cast<uint32_t>(tilingData->seqlen),vSplits,USE_EXP2 ? 1U : 0U,
+            static_cast<uint32_t>(tilingData->coreBoundCount)};
+        GDN::Arch22::FwdH256::Launch(fast);
+#endif
+        return;
+    }
     args.tiling.batch = static_cast<uint32_t>(tilingData->batch);
     args.tiling.seqlen = static_cast<uint32_t>(tilingData->seqlen);
     args.tiling.kNumHead = static_cast<uint32_t>(tilingData->kNumHead);
@@ -143,8 +159,8 @@ __global__ __aicore__ void chunk_fwd_h(
     args.tiling.coreBoundsGm = tilingData->coreTaskBounds;
     args.tiling.gatedEngine = static_cast<uint32_t>(tilingData->gatedEngine);
     using Traits = GDN::FwdHKernelTraits<
-        D_T_G, V_DIM, USE_GK, USE_EXP2, STATE_FP32, STATE_V_FIRST, STORE_FINAL, DENSE_T16>;
-    GDN::RunFwdHTyped<typename Traits::GateT, typename Traits::CompilePolicy,
+        D_T_G, V_DIM, USE_GK, USE_EXP2, STATE_FP32, STATE_V_FIRST, STORE_FINAL, DENSE_T16, KDA_P32_256>;
+    if constexpr (!KDA_P32_256) GDN::RunFwdHTyped<typename Traits::GateT, typename Traits::CompilePolicy,
                       Traits::STATE_V_FIRST_VALUE>(args);
 }
 #endif

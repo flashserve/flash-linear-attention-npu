@@ -2153,4 +2153,114 @@ __aicore__ inline bool RunFwdHGatedDispatch(const FwdHKernelArgs &args)
 }
 } // namespace GDN
 
+// KV256 C64 implementation.
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+namespace GDN::Arch22::FwdH256 {
+__aicore__ inline void CubeWork(Cube &op, const Args &a, const Work &w, uint32_t core) {
+    using namespace AscendC;
+    const uint32_t vt = w.vTile;
+    bool hadP[2] = {false, false};
+    bool hadD[2] = {false, false};
+    bool wPrefetched = false;
+    if (w.chunks > 0 && a.initial != nullptr) {
+        op.StartLoadW(Offset(a.w, w.Input(a, 0)), Min(64, w.length));
+        wPrefetched = true;
+    }
+    for (uint32_t c = 0; c < w.chunks; ++c) {
+        const uint32_t start = c * 64, rows = Min(64, w.length - start);
+        const bool hasP = (a.initial != nullptr) || (c > 0);
+        const bool update = (c + 1 < w.chunks) || (a.final != nullptr);
+        if (update) {
+            // Overlap kg[c] GM->L1 read with S0 compute (disjoint L1Kg region).
+            op.StartLoadKg(Offset(a.kg, w.Input(a, start)), rows);
+        }
+        if (hasP) {
+            if (!wPrefetched) op.StartLoadW(Offset(a.w, w.Input(a, start)), rows);
+            op.WaitW();
+            wPrefetched = false;
+            for (uint32_t ps = 0; ps < w.pairSlots; ++ps) {
+                CrossCoreWaitFlag<0x2, PIPE_MTE2>(HReadyFlag(ps));
+                if (hadP[ps]) CrossCoreWaitFlag<0x2, PIPE_FIX>(PFreeFlag(ps));
+                if (w.MergeLanes()) {
+                    op.ComputeS0(Offset(a.h, w.Snapshot(a, c, ps, 0)), w.PSlot(a, core, ps, 0), rows, 2U * vt);
+                } else {
+                    for (uint32_t lane = 0; lane < 2; ++lane) {
+                        op.ComputeS0(Offset(a.h, w.Snapshot(a, c, ps, lane)), w.PSlot(a, core, ps, lane), rows, vt);
+                    }
+                }
+                CrossCoreSetFlag<0x2, PIPE_FIX>(PReadyFlag(ps));
+                hadP[ps] = true;
+            }
+            op.ReleaseW();
+        } else {
+            for (uint32_t ps = 0; ps < w.pairSlots; ++ps) {
+                CrossCoreWaitFlag<0x2, PIPE_MTE2>(HReadyFlag(ps));
+            }
+        }
+        if (c + 1 < w.chunks) {
+            // Overlap next chunk's W[c+1] GM->L1 read with S2 compute (disjoint L1W region).
+            const uint32_t nextStart = (c + 1) * 64;
+            op.StartLoadW(Offset(a.w, w.Input(a, nextStart)), Min(64, w.length - nextStart));
+            wPrefetched = true;
+        }
+        if (update) {
+            op.WaitKg();
+            for (uint32_t ps = 0; ps < w.pairSlots; ++ps) {
+                CrossCoreWaitFlag<0x2, PIPE_MTE2>(VReadyFlag(ps));
+                if (hadD[ps]) CrossCoreWaitFlag<0x2, PIPE_FIX>(DFreeFlag(ps));
+                if (w.MergeLanes()) {
+                    GM_ADDR d = w.DSlot(a, core, ps, 0);
+                    GM_ADDR vNewGm = Offset(a.v, w.Input(a, start) + w.Vcol(ps, 0));
+                    op.ComputeS2(vNewGm, d, rows, 2U * vt);
+                } else {
+                    for (uint32_t lane = 0; lane < 2; ++lane) {
+                        GM_ADDR d = w.DSlot(a, core, ps, lane);
+                        GM_ADDR vNewGm = Offset(a.v, w.Input(a, start) + w.Vcol(ps, lane));
+                        op.ComputeS2(vNewGm, d, rows, vt);
+                    }
+                }
+                CrossCoreSetFlag<0x2, PIPE_FIX>(DReadyFlag(ps));
+                hadD[ps] = true;
+            }
+            op.ReleaseKg();
+        }
+    }
+    for (uint32_t ps = 0; ps < w.pairSlots; ++ps) {
+        if (hadP[ps]) CrossCoreWaitFlag<0x2, PIPE_FIX>(PFreeFlag(ps));
+        if (hadD[ps]) CrossCoreWaitFlag<0x2, PIPE_FIX>(DFreeFlag(ps));
+    }
+    CrossCoreWaitFlag<0x2, PIPE_MTE2>(DONE);
+    CrossCoreSetFlag<0x2, PIPE_MTE2>(ACK);
+}
+
+__aicore__ inline void Launch(const Args &args) {
+    AscendC::TPipe pipe;
+    uint32_t core = AscendC::GetBlockIdx();
+    const uint32_t splits = args.vSplits > 0 ? args.vSplits : 1U;
+    const uint32_t tasks = args.batch * args.heads * splits;
+    if ASCEND_IS_AIC {
+        Cube op(pipe);
+        op.Init();
+        for (uint32_t task = core; task < tasks; task += args.blocks) {
+            Work work(args, task);
+            if (work.chunks) CubeWork(op, args, work, core);
+        }
+        op.End();
+    }
+    if ASCEND_IS_AIV {
+        core /= 2;
+        const uint32_t lane = AscendC::GetSubBlockIdx();
+        Vector op(pipe);
+        op.Init();
+        for (uint32_t task = core; task < tasks; task += args.blocks) {
+            Work work(args, task);
+            op.Run(args, work, core, lane);
+        }
+        op.End();
+    }
+}
+} // namespace GDN::Arch22::FwdH256
+#endif
+
+
 #endif // ARCH22_CHUNK_FWD_H_UTILS_H

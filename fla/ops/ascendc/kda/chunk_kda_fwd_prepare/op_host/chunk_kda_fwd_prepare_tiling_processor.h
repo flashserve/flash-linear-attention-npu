@@ -40,6 +40,8 @@ struct ChunkKdaFwdPrepareScheduleContext {
     bool isVarLen = false;
     bool isArch22 = true;
     bool isArch92 = false;
+    bool isKv256 = false;
+    uint32_t kv256MaxRows = 0;
 };
 
 struct ChunkKdaFwdPrepareSchedule {
@@ -65,6 +67,7 @@ public:
             return false;
         }
 
+        if (context_.isKv256 && (!context_.isArch22 || context_.kv256MaxRows == 0 || context_.kv256MaxRows > 64)) return false;
         uint64_t chunkWorkItems = context_.totalVarLenChunks;
         if (!context_.isVarLen) {
             if (!CheckedMultiply(context_.batch, context_.chunksPerSequence,
@@ -100,7 +103,8 @@ public:
         }
         const uint64_t usedCoreNum = std::min(context_.aicCoreNum, totalWorkItems);
         const uint64_t workgroupBytes = context_.isArch22
-            ? CHUNK_KDA_FWD_PREPARE_ARCH22_WORKGROUP_BYTES
+            ? (context_.isKv256 ? 4 * KdaPrepare::Arch22::Sl2::RecordFor(context_.kv256MaxRows).bytes
+                                : CHUNK_KDA_FWD_PREPARE_ARCH22_WORKGROUP_BYTES)
             : (context_.isArch92
                    ? CHUNK_KDA_FWD_PREPARE_ARCH92_WORKGROUP_BYTES
                    : CHUNK_KDA_FWD_PREPARE_ARCH35_WORKGROUP_BYTES);

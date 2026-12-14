@@ -1461,6 +1461,70 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale, chunk_size=64, *,
                       # 不传（None）就是空槽，接口不报错、老行为不变。
                       q_hat_out=None, k_hat_out=None, q_rstd_out=None,
                       k_rstd_out=None, beta_eff_out=None):
+    """KDA forward. KV256 C64 uses the A2/A3 three-stage implementation."""
+    if (getattr(k, "ndim", 0) in (3, 4) and getattr(v, "ndim", 0) in (3, 4)
+            and k.shape[-1] == 256 and v.shape[-1] == 256):
+        return _npu_chunk_kda_fwd_256(**locals())
+    return _npu_chunk_kda_fwd_base(**locals())
+
+
+def _npu_chunk_kda_fwd_256(q, k, v, g, beta, scale, chunk_size=64, *,
+                      layout="BSND", initial_state=None,
+                      output_final_state=False, cu_seqlens=None,
+                      chunk_indices=None, safe_gate=False, lower_bound=None,
+                      use_gate_in_kernel=False, A_log=None, dt_bias=None,
+                      disable_recompute=False,
+                      return_intermediate_states=False, state_v_first=False,
+                      epsilon=1e-6, use_qk_l2norm_in_kernel=False,
+                      use_beta_sigmoid_in_kernel=False,
+                      allow_neg_eigval=False, use_exp2=True,
+                      # 反向 L2 norm 保存值出口：传入自己的张量才导出，
+                      # 不传（None）就是空槽，接口不报错、老行为不变。
+                      q_hat_out=None, k_hat_out=None, q_rstd_out=None,
+                      k_rstd_out=None, beta_eff_out=None):
+    import torch
+
+    # SL2 computes gate and beta in FP32. These promotions preserve every
+    # input value; Q/K/V retain their caller-owned dtype and storage.
+    if g.dtype in (torch.float16, torch.bfloat16):
+        g = g.float()
+    if beta.dtype in (torch.float16, torch.bfloat16):
+        beta = beta.float()
+    cu_seqlens, chunk_indices = _normalize_chunk_metadata(cu_seqlens, chunk_indices)
+    if cu_seqlens is not None and chunk_indices is None:
+        chunk_indices = _canonical_chunk_indices(cu_seqlens, chunk_size)
+    result = _op("npu_chunk_kda_fwd")(
+        q, k, v, g, beta, A_log, dt_bias, initial_state,
+        _host_ints(cu_seqlens), _host_ints(chunk_indices),
+        _char_code("npu_chunk_kda_fwd", "layout", layout),
+        float(scale), chunk_size, bool(safe_gate),
+        -5.0 if lower_bound is None else float(lower_bound),
+        bool(use_gate_in_kernel), bool(state_v_first),
+        1e-6 if epsilon is None else float(epsilon),
+        bool(use_qk_l2norm_in_kernel), bool(use_beta_sigmoid_in_kernel),
+        bool(allow_neg_eigval), True if use_exp2 is None else bool(use_exp2),
+        bool(output_final_state), bool(disable_recompute),
+        bool(return_intermediate_states),
+        q_hat_out, k_hat_out, q_rstd_out, k_rstd_out, beta_eff_out,
+        _current_stream_ptr(),
+    )
+    return (*result, initial_state)
+
+
+def _npu_chunk_kda_fwd_base(q, k, v, g, beta, scale, chunk_size=64, *,
+                      layout="BSND", initial_state=None,
+                      output_final_state=False, cu_seqlens=None,
+                      chunk_indices=None, safe_gate=False, lower_bound=None,
+                      use_gate_in_kernel=False, A_log=None, dt_bias=None,
+                      disable_recompute=False,
+                      return_intermediate_states=False, state_v_first=False,
+                      epsilon=1e-6, use_qk_l2norm_in_kernel=False,
+                      use_beta_sigmoid_in_kernel=False,
+                      allow_neg_eigval=False, use_exp2=True,
+                      # 反向 L2 norm 保存值出口：传入自己的张量才导出，
+                      # 不传（None）就是空槽，接口不报错、老行为不变。
+                      q_hat_out=None, k_hat_out=None, q_rstd_out=None,
+                      k_rstd_out=None, beta_eff_out=None):
     """KDA chunked forward, returning the saved tensors the backward needs.
 
     ``disable_recompute`` is what makes `w`/`u`/`qg`/`kg`/`v_new` real outputs

@@ -1,6 +1,402 @@
 // Copyright (c) 2026. SPDX-License-Identifier: BSD-3-Clause
 #pragma once
 #include "chunk_kda_fwd_prepare_common.h"
+
+// KV256 Cube stages and the existing two-lane dispatch.
+// Copyright (c) 2026. SPDX-License-Identifier: BSD-3-Clause
+
+namespace KdaPrepare::Arch22::Sl2 {
+using namespace AscendC;
+
+class CubeStage {
+    const PrepareKernelArgs &a_;
+    TPipe &pipe_;
+    const RecordLayout record_;
+    TBuf<TPosition::A1> l1_;
+    TBuf<TPosition::A2> la_;
+    TBuf<TPosition::B2> lb_;
+    TBuf<TPosition::CO1> lc_;
+    TEventID copyReady_[2],l1Free_[2],loadReady_,matrixReady_[2],cFree_[2],abFree_[2];
+
+    __aicore__ inline uint64_t Base(uint32_t slot,uint32_t lane) {
+        return static_cast<uint64_t>(GetBlockIdx())*(4*record_.bytes)+
+               static_cast<uint64_t>(2*slot+lane)*record_.bytes;
+    }
+    __aicore__ inline LocalTensor<float> L1(uint32_t lane,uint32_t bytes) {
+        return l1_.Get<uint8_t>()[lane*192*KiB+bytes].ReinterpretCast<float>();
+    }
+    __aicore__ inline LocalTensor<float> ScoreL1A(uint32_t bank) {
+        return l1_.Get<uint8_t>()[bank*96*KiB].ReinterpretCast<float>();
+    }
+    __aicore__ inline LocalTensor<float> ScoreL1B(uint32_t bank) {
+        return l1_.Get<uint8_t>()[bank*96*KiB+32*KiB].ReinterpretCast<float>();
+    }
+    __aicore__ inline void CopiesReady(uint32_t bank) {
+        SetFlag<HardEvent::MTE2_MTE1>(copyReady_[bank]);
+        WaitFlag<HardEvent::MTE2_MTE1>(copyReady_[bank]);
+    }
+    __aicore__ inline void LoadsReady() {
+        SetFlag<HardEvent::MTE1_M>(loadReady_);WaitFlag<HardEvent::MTE1_M>(loadReady_);
+    }
+    __aicore__ inline void CopyNz(LocalTensor<float> dst,GlobalTensor<float> src,
+                                  uint32_t rows,uint32_t cols,uint32_t sourcePitch) {
+        Nd2NzParams p{};p.ndNum=1;p.nValue=rows;p.dValue=cols;
+        p.srcDValue=sourcePitch;p.dstNzNStride=1;p.dstNzC0Stride=rows;
+        DataCopy(dst,src,p);
+    }
+    __aicore__ inline void LoadA64(LocalTensor<float> dst,LocalTensor<float> src) {
+        LoadData2DParams p{};p.repeatTimes=8;p.srcStride=4;
+        for(uint32_t block=0;block<4;++block)
+            LoadData(dst[block*1024],src[block*128],p);
+    }
+    __aicore__ inline void LoadWuB(LocalTensor<float> dst,LocalTensor<float> src,
+                                   uint32_t column) {
+        LoadData3DParamsV2<float> p{};
+        p.l1H=1;p.l1W=64;p.channelSize=256;
+        p.kExtension=128;p.mExtension=64;
+        p.kStartPt=column;p.mStartPt=0;
+        p.strideW=1;p.strideH=1;p.filterW=1;p.filterH=1;
+        p.dilationFilterW=1;p.dilationFilterH=1;p.enTranspose=true;
+        LoadData(dst,src,p);
+    }
+    __aicore__ inline void LoadScoreBand(uint64_t base,uint32_t band,uint32_t bank) {
+        auto q=Gm<float>(a_.workspace+base+record_.qPlus);
+        auto k=Gm<float>(a_.workspace+base+record_.kPlus);
+        auto l1a=ScoreL1A(bank);
+        auto l1b=ScoreL1B(bank);
+        const uint32_t n=16*(band+1);
+        Nd2NzParams pack{};pack.ndNum=1;pack.nValue=16;pack.dValue=256;
+        pack.srcDValue=256;pack.dstNzNStride=1;pack.dstNzC0Stride=32;
+        const uint64_t src=static_cast<uint64_t>(band)*16*256;
+        WaitFlag<HardEvent::MTE1_MTE2>(l1Free_[bank]);
+        DataCopy(l1a,q[src],pack);
+        DataCopy(l1a[128],k[src],pack);
+        const uint64_t minus=record_.kMinus+4ULL*16*(band*(band+1)/2)*256;
+        CopyNz(l1b,Gm<float>(a_.workspace+base+minus),n,256,256);
+        SetFlag<HardEvent::MTE2_MTE1>(copyReady_[bank]);
+    }
+    __aicore__ inline void LoadAdaptiveTile(uint64_t base,uint32_t begin,uint32_t end,
+                                            uint64_t minusRows,uint32_t bank) {
+        auto q=Gm<float>(a_.workspace+base+record_.qPlus);
+        auto k=Gm<float>(a_.workspace+base+record_.kPlus);
+        auto l1a=ScoreL1A(bank);
+        auto l1b=ScoreL1B(bank);
+        const uint32_t len=end-begin,n=((end+15)/16)*16;
+        WaitFlag<HardEvent::MTE1_MTE2>(l1Free_[bank]);
+        if(len<16 || end<n) {
+            if(len<16) {
+                InitConstValueParams<float> z(1,1024,0,0.0F);
+                InitConstValue(l1a,z);
+            }
+            if(end<n) {
+                InitConstValueParams<float> z(1,static_cast<uint16_t>(n*32),0,0.0F);
+                InitConstValue(l1b,z);
+            }
+            PipeBarrier<PIPE_MTE2>();
+        }
+        Nd2NzParams pack{};pack.ndNum=1;pack.nValue=len;pack.dValue=256;
+        pack.srcDValue=256;pack.dstNzNStride=1;pack.dstNzC0Stride=32;
+        const uint64_t src=static_cast<uint64_t>(begin)*256;
+        DataCopy(l1a,q[src],pack);
+        DataCopy(l1a[128],k[src],pack);
+        Nd2NzParams prefix{};prefix.ndNum=1;prefix.nValue=end;prefix.dValue=256;
+        prefix.srcDValue=256;prefix.dstNzNStride=1;prefix.dstNzC0Stride=n;
+        DataCopy(l1b,Gm<float>(a_.workspace+base+record_.kMinus+minusRows*1024),prefix);
+        SetFlag<HardEvent::MTE2_MTE1>(copyReady_[bank]);
+    }
+    __aicore__ inline void AdaptiveScores(uint32_t lane,uint32_t slot,uint64_t mask) {
+        const uint64_t base=Base(slot,lane);
+        uint32_t begins[64],ends[64];
+        uint64_t mrows[64];
+        uint32_t count=0,curBegin=0;uint64_t curMinus=0;
+        for(uint32_t last=0;last<64;++last) {
+            if(!(mask&(uint64_t{1}<<last)))continue;
+            begins[count]=curBegin;
+            ends[count]=last+1;
+            mrows[count]=curMinus;
+            curMinus+=last+1;
+            curBegin=last+1;
+            ++count;
+        }
+        if(count==0)return;
+        LoadAdaptiveTile(base,begins[0],ends[0],mrows[0],0);
+        for(uint32_t idx=0;idx<count;++idx) {
+            const uint32_t bank=idx&1,cSlot=idx&1;
+            if(idx+1<count) {
+                LoadAdaptiveTile(base,begins[idx+1],ends[idx+1],mrows[idx+1],(idx+1)&1);
+            }
+            const uint32_t begin=begins[idx],end=ends[idx],len=end-begin,n=((end+15)/16)*16;
+            WaitFlag<HardEvent::MTE2_MTE1>(copyReady_[bank]);
+            WaitFlag<HardEvent::FIX_M>(cFree_[cSlot]);
+            WaitFlag<HardEvent::M_MTE1>(abFree_[0]);
+            WaitFlag<HardEvent::M_MTE1>(abFree_[1]);
+            auto l1a=ScoreL1A(bank),l1b=ScoreL1B(bank);
+            auto A=la_.Get<float>(),B=lb_.Get<float>(),C=lc_.Get<float>()[cSlot*4096];
+            LoadData2DParams ap{};ap.repeatTimes=32;ap.srcStride=2;
+            LoadData(A,l1a,ap);LoadData(A[4096],l1a[128],ap);
+            LoadData2DParams bp{};bp.repeatTimes=2*n;bp.srcStride=1;LoadData(B,l1b,bp);
+            SetFlag<HardEvent::MTE1_MTE2>(l1Free_[bank]);
+            LoadsReady();
+            MmadParams mm{};mm.m=32;mm.n=n;mm.k=256;mm.cmatrixInitVal=true;
+            Mmad(C,A,B,mm);
+            SetFlag<HardEvent::M_MTE1>(abFree_[0]);
+            SetFlag<HardEvent::M_MTE1>(abFree_[1]);
+            SetFlag<HardEvent::M_FIX>(matrixReady_[cSlot]);
+            WaitFlag<HardEvent::M_FIX>(matrixReady_[cSlot]);
+            const uint64_t raw=base+record_.raw+RawBand(begin/16)+uint64_t(begin%16)*64*4;
+            auto fp=FixpipeParamsV220(n,len,32,64,false);fp.quantPre=QuantMode_t::NoQuant;
+            Fixpipe<float,float,CFG_ROW_MAJOR>(Gm<float>(a_.workspace+raw),C,fp);
+            Fixpipe<float,float,CFG_ROW_MAJOR>(Gm<float>(a_.workspace+raw+16*64*4),C[256],fp);
+            SetFlag<HardEvent::FIX_M>(cFree_[cSlot]);
+        }
+    }
+public:
+    __aicore__ inline CubeStage(const PrepareKernelArgs &a,TPipe &pipe)
+        :a_(a),pipe_(pipe),record_(RecordFor(a.tiling.seqLen)) {}
+    __aicore__ inline void Init() {
+        SetHF32Mode(HF32Mode::DISABLE);
+        pipe_.InitBuffer(l1_,384*KiB);
+        pipe_.InitBuffer(la_,32*KiB);
+        pipe_.InitBuffer(lb_,64*KiB);
+        pipe_.InitBuffer(lc_,64*KiB);
+        for(uint32_t i=0;i<2;++i) {
+            copyReady_[i]=pipe_.AllocEventID<HardEvent::MTE2_MTE1>();
+            l1Free_[i]=pipe_.AllocEventID<HardEvent::MTE1_MTE2>();
+            abFree_[i]=pipe_.AllocEventID<HardEvent::M_MTE1>();
+            matrixReady_[i]=pipe_.AllocEventID<HardEvent::M_FIX>();
+            cFree_[i]=pipe_.AllocEventID<HardEvent::FIX_M>();
+            SetFlag<HardEvent::MTE1_MTE2>(l1Free_[i]);
+            SetFlag<HardEvent::M_MTE1>(abFree_[i]);
+            SetFlag<HardEvent::FIX_M>(cFree_[i]);
+        }
+        loadReady_=pipe_.AllocEventID<HardEvent::MTE1_M>();
+    }
+    __aicore__ inline void Scores(uint32_t lane,uint32_t slot) {
+        const uint64_t base=Base(slot,lane);
+        auto control=Gm<uint32_t>(a_.workspace+base+record_.control);
+        DataCacheCleanAndInvalid<uint32_t,CacheLine::SINGLE_CACHE_LINE,DcciDst::CACHELINE_OUT>(control);
+        const uint32_t lo=control.GetValue(0),hi=control.GetValue(1);
+        const uint64_t mask=(static_cast<uint64_t>(hi)<<32)|lo;
+        if(mask){AdaptiveScores(lane,slot,mask);return;}
+        LoadScoreBand(base,0,0);
+        for(uint32_t band=0;band<4;++band) {
+            const uint32_t bank=band&1,cSlot=band&1;
+            if(band+1<4)LoadScoreBand(base,band+1,(band+1)&1);
+            const uint32_t n=16*(band+1);
+            WaitFlag<HardEvent::MTE2_MTE1>(copyReady_[bank]);
+            WaitFlag<HardEvent::FIX_M>(cFree_[cSlot]);
+            WaitFlag<HardEvent::M_MTE1>(abFree_[0]);
+            WaitFlag<HardEvent::M_MTE1>(abFree_[1]);
+            auto l1a=ScoreL1A(bank),l1b=ScoreL1B(bank);
+            LoadData2DParams aPack{};aPack.repeatTimes=32;aPack.srcStride=2;
+            auto A=la_.Get<float>();
+            LoadData(A,l1a,aPack);
+            LoadData(A[4096],l1a[128],aPack);
+            LoadData2DParams bPack{};bPack.repeatTimes=2*n;bPack.srcStride=1;
+            auto B=lb_.Get<float>();
+            LoadData(B,l1b,bPack);
+            SetFlag<HardEvent::MTE1_MTE2>(l1Free_[bank]);
+            LoadsReady();
+            MmadParams mm{};mm.m=32;mm.n=n;mm.k=256;mm.cmatrixInitVal=true;
+            auto C=lc_.Get<float>()[cSlot*4096];
+            Mmad(C,A,B,mm);
+            SetFlag<HardEvent::M_MTE1>(abFree_[0]);
+            SetFlag<HardEvent::M_MTE1>(abFree_[1]);
+            SetFlag<HardEvent::M_FIX>(matrixReady_[cSlot]);
+            WaitFlag<HardEvent::M_FIX>(matrixReady_[cSlot]);
+            auto fp=FixpipeParamsV220(n,32,32,64,false);
+            fp.quantPre=QuantMode_t::NoQuant;
+            auto raw=Gm<float>(a_.workspace+base+record_.raw+band*8*KiB);
+            Fixpipe<float,float,CFG_ROW_MAJOR>(raw,C,fp);
+            SetFlag<HardEvent::FIX_M>(cFree_[cSlot]);
+        }
+    }
+    __aicore__ inline void InputFree() {
+        // Retire both Score L1 banks before PreloadRhs reuses L1.
+        WaitFlag<HardEvent::MTE1_MTE2>(l1Free_[0]);
+        WaitFlag<HardEvent::MTE1_MTE2>(l1Free_[1]);
+    }
+    __aicore__ inline void PreloadRhs(const Work &work,uint32_t slot) {
+        for(uint32_t lane=0;lane<2;++lane) {
+            if(!work.active[lane])continue;
+            const uint64_t base=Base(slot,lane);
+            CopyNz(L1(lane,0),Gm<float>(a_.workspace+base+record_.rhsK),64,256,256);
+            CopyNz(L1(lane,64*KiB),Gm<float>(a_.workspace+base+record_.rhsV),64,256,256);
+        }
+    }
+    __aicore__ inline void LoadInverse(const Work &work,uint32_t slot) {
+        // Exact FP32 inverse (I - P)^{-1} is solved in UB by Vector::Lower.
+        // Only load record_.x into L1 alongside the in-flight PreloadRhs copies.
+        for(uint32_t lane=0;lane<2;++lane) {
+            if(!work.active[lane])continue;
+            CopyNz(L1(lane,128*KiB),Gm<float>(a_.workspace+Base(slot,lane)+record_.x),64,64,64);
+        }
+        CopiesReady(0);
+    }
+    __aicore__ inline void Wu(const Work &work) {
+        // Retire both L0C banks from Scores before Wu uses the full 64 KiB L0C (2x32 KiB).
+        WaitFlag<HardEvent::FIX_M>(cFree_[0]);
+        WaitFlag<HardEvent::FIX_M>(cFree_[1]);
+        for(uint32_t lane=0;lane<2;++lane) {
+            if(!work.active[lane])continue;
+            WaitFlag<HardEvent::M_MTE1>(abFree_[lane]);
+            LoadA64(la_.Get<float>()[lane*4096],L1(lane,128*KiB));
+        }
+        PipeBarrier<PIPE_MTE1>();
+        const uint64_t outputRows=work.rows;
+        for(uint32_t panel=0;panel<4;++panel) {
+            const uint32_t column=(panel&1)*128;
+            const bool value=panel>=2;
+            for(uint32_t lane=0;lane<2;++lane) {
+                if(!work.active[lane])continue;
+                if(panel>0) {
+                    WaitFlag<HardEvent::FIX_M>(cFree_[lane]);
+                    WaitFlag<HardEvent::M_MTE1>(abFree_[lane]);
+                }
+                auto B=lb_.Get<float>()[lane*8192];
+                LoadWuB(B,L1(lane,value?64*KiB:0),column);
+                LoadsReady();
+                MmadParams mm{};mm.m=64;mm.n=128;mm.k=64;
+                mm.cmatrixInitVal=true;
+                Mmad(lc_.Get<float>()[lane*8192],
+                     la_.Get<float>()[lane*4096],B,mm);
+                SetFlag<HardEvent::M_MTE1>(abFree_[lane]);
+                SetFlag<HardEvent::M_FIX>(matrixReady_[lane]);
+                WaitFlag<HardEvent::M_FIX>(matrixReady_[lane]);
+                auto fp=FixpipeParamsV220(128,outputRows,64,256,false);
+                fp.quantPre=QuantMode_t::NoQuant;
+                const uint64_t off=Out(a_.tiling,work,work.head[lane],
+                                       a_.tiling.valueHeadNum,256)+column;
+                auto dst=Gm<float>(value?a_.u:a_.w,off);
+                Fixpipe<float,float,CFG_ROW_MAJOR>(dst,
+                    lc_.Get<float>()[lane*8192],fp);
+                SetFlag<HardEvent::FIX_M>(cFree_[lane]);
+            }
+        }
+        // Re-arm cFree_ for any inactive lane (strictly ordered M -> FIX after entry WaitFlag).
+        for(uint32_t lane=0;lane<2;++lane) {
+            if(work.active[lane])continue;
+            SetFlag<HardEvent::M_FIX>(matrixReady_[lane]);
+            WaitFlag<HardEvent::M_FIX>(matrixReady_[lane]);
+            SetFlag<HardEvent::FIX_M>(cFree_[lane]);
+        }
+        SetFlag<HardEvent::MTE1_MTE2>(l1Free_[0]);
+        SetFlag<HardEvent::MTE1_MTE2>(l1Free_[1]);
+    }
+    __aicore__ inline void ReleaseEmptyWork() {
+        SetFlag<HardEvent::MTE1_MTE2>(l1Free_[0]);
+        SetFlag<HardEvent::MTE1_MTE2>(l1Free_[1]);
+    }
+    __aicore__ inline void Drain() {
+        for(uint32_t i=0;i<2;++i) {
+            WaitFlag<HardEvent::MTE1_MTE2>(l1Free_[i]);
+            WaitFlag<HardEvent::FIX_M>(cFree_[i]);
+            WaitFlag<HardEvent::M_MTE1>(abFree_[i]);
+            pipe_.ReleaseEventID<HardEvent::MTE2_MTE1>(copyReady_[i]);
+            pipe_.ReleaseEventID<HardEvent::MTE1_MTE2>(l1Free_[i]);
+            pipe_.ReleaseEventID<HardEvent::M_MTE1>(abFree_[i]);
+            pipe_.ReleaseEventID<HardEvent::M_FIX>(matrixReady_[i]);
+            pipe_.ReleaseEventID<HardEvent::FIX_M>(cFree_[i]);
+        }
+        pipe_.ReleaseEventID<HardEvent::MTE1_M>(loadReady_);
+    }
+};
+} // namespace KdaPrepare::Arch22::Sl2
+
+namespace KdaPrepare::Arch22::Sl2 {
+using namespace AscendC;
+template<class VectorStage,class CubeStage>
+class Pipeline {
+    const PrepareKernelArgs &args_;
+    const RecordLayout record_;
+    uint32_t core_;
+    VectorStage &vector_;
+    CubeStage &cube_;
+public:
+    __aicore__ inline Pipeline(const PrepareKernelArgs &args,
+                               VectorStage &vector,CubeStage &cube)
+        :args_(args),record_(RecordFor(args.tiling.seqLen)),core_(GetBlockIdx()),vector_(vector),cube_(cube) {}
+
+    __aicore__ inline void RunVector() {
+        core_=GetBlockIdx()/GetSubBlockNum();
+        if(core_>=args_.tiling.usedCoreNum)return;
+        const uint32_t lane=GetSubBlockIdx();
+        uint32_t generation=0;
+        for(uint64_t job=core_;job<WorkCount(args_.tiling);
+            job+=args_.tiling.usedCoreNum,++generation) {
+            const uint32_t slot=generation&1;
+            const Work work=Describe(args_,job);
+            CrossCoreWaitFlag<0x2,PIPE_MTE3>(6+slot); // record credit
+            if(work.rows && work.active[lane])vector_.Prepare(work,lane,slot);
+            if(work.rows && work.active[lane])
+                PublishCache(Gm<uint8_t>(args_.workspace+
+                    static_cast<uint64_t>(core_)*(4*record_.bytes)+
+                    static_cast<uint64_t>(2*slot+lane)*record_.bytes));
+            CrossCoreSetFlag<0x2,PIPE_MTE3>(slot); // both AIV payloads join
+            if(work.rows && work.active[lane])vector_.Rhs(work,lane,slot);
+            CrossCoreSetFlag<0x2,PIPE_MTE3>(8+slot);
+            CrossCoreWaitFlag<0x2,PIPE_MTE2>(2+slot); // score raw ready
+            if(work.rows && work.active[lane])vector_.Lower(work,lane,slot);
+            if(work.rows && work.active[lane])
+                PublishCache(Gm<uint8_t>(args_.workspace+
+                    static_cast<uint64_t>(core_)*(4*record_.bytes)+
+                    static_cast<uint64_t>(2*slot+lane)*record_.bytes));
+            CrossCoreSetFlag<0x2,PIPE_MTE3>(4+slot); // raw result free
+        }
+        CrossCoreWaitFlag<0x2,PIPE_MTE3>(6);
+        CrossCoreWaitFlag<0x2,PIPE_MTE3>(7);
+        vector_.Drain();
+    }
+
+    __aicore__ inline void RunCube() {
+        if(core_>=args_.tiling.usedCoreNum)return;
+        CrossCoreSetFlag<0x2,PIPE_FIX>(6);
+        CrossCoreSetFlag<0x2,PIPE_FIX>(7);
+        uint32_t generation=0;
+        for(uint64_t job=core_;job<WorkCount(args_.tiling);
+            job+=args_.tiling.usedCoreNum,++generation) {
+            const uint32_t slot=generation&1;
+            const Work work=Describe(args_,job);
+            CrossCoreWaitFlag<0x2,PIPE_MTE2>(slot);
+            if(work.rows) {
+                if(work.active[0])cube_.Scores(0,slot);
+                if(work.active[1])cube_.Scores(1,slot);
+            }
+            cube_.InputFree();
+            CrossCoreSetFlag<0x2,PIPE_FIX>(2+slot);
+            CrossCoreWaitFlag<0x2,PIPE_MTE2>(8+slot);
+            if(work.rows)cube_.PreloadRhs(work,slot);
+            CrossCoreWaitFlag<0x2,PIPE_MTE2>(4+slot);
+            if(work.rows) {
+                cube_.LoadInverse(work,slot);
+                cube_.Wu(work);
+            } else {
+                cube_.ReleaseEmptyWork();
+            }
+            CrossCoreSetFlag<0x2,PIPE_FIX>(6+slot);
+        }
+        cube_.Drain();
+    }
+};
+} // namespace KdaPrepare::Arch22::Sl2
+
+namespace KdaPrepare::Arch22::Sl2 {
+template<class InputT,class GateT,class BetaT>
+__aicore__ inline void Run(const PrepareKernelArgs &args) {
+    AscendC::TPipe pipe;
+    VectorStage<InputT,GateT,BetaT> vector(args,pipe);
+    CubeStage cube(args,pipe);
+    Pipeline<VectorStage<InputT,GateT,BetaT>,CubeStage> pipeline(args,vector,cube);
+    if ASCEND_IS_AIV {
+        vector.Init();
+        pipeline.RunVector();
+    } else {
+        cube.Init();
+        pipeline.RunCube();
+    }
+}
+} // namespace KdaPrepare::Arch22::Sl2
+
 namespace KdaPrepare::Arch22 {
 constexpr FixpipeConfig NzOutput={CO2Layout::NZ,false};
 template<uint32_t Norm,uint32_t Gate> class Cube {

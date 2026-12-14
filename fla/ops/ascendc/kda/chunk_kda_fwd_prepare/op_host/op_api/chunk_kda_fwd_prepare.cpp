@@ -120,23 +120,23 @@ ChunkKdaFwdPrepareOutputs ChunkKdaFwdPrepare(
     const float epsilonAttr = static_cast<float>(epsilon);
     const float lowerBoundAttr = static_cast<float>(lowerBound);
 
-    // REQUIRED 输出不能把 nullptr 直接交给 launcher，否则部分 CANN 版本会
-    // 压缩参数并使后续 kernel 参数错位。零元素 descriptor 不承载真实数据，
-    // 编译期 outputMode 同时保证对应 kernel 形参不发生搬出。
-    const aclTensor *akkForKernel = OutputOrEmptyDescriptor(
-        akkOut, DataType::DT_BF16, executor);
-    const aclTensor *qgForKernel = OutputOrEmptyDescriptor(
-        qgOut, DataType::DT_BF16, executor);
-    const aclTensor *qHatForKernel = OutputOrEmptyDescriptor(
-        qHatOut, DataType::DT_BF16, executor);
-    const aclTensor *kHatForKernel = OutputOrEmptyDescriptor(
-        kHatOut, DataType::DT_BF16, executor);
-    const aclTensor *qRstdForKernel = OutputOrEmptyDescriptor(
-        qRstdOut, DataType::DT_FLOAT, executor);
-    const aclTensor *kRstdForKernel = OutputOrEmptyDescriptor(
-        kRstdOut, DataType::DT_FLOAT, executor);
-    const aclTensor *betaEffForKernel = OutputOrEmptyDescriptor(
-        betaEffOut, DataType::DT_FLOAT, executor);
+    const auto &qShape = q->GetViewShape();
+    const auto &vShape = v->GetViewShape();
+    const bool kv256Path = qShape.GetDim(qShape.GetDimNum()-1)==256 &&
+        vShape.GetDim(vShape.GetDimNum()-1)==256;
+    // On KV256, optional outputs omitted by the caller use zero-element
+    // descriptors (tiling encodes presence in pipelineVariant so the kernel
+    // skips writing them without allocating unused gigabyte buffers).
+    const auto cache = [&](const aclTensor *output, DataType legacyType) {
+        return OutputOrEmptyDescriptor(output, kv256Path ? DataType::DT_FLOAT : legacyType, executor);
+    };
+    const aclTensor *akkForKernel = cache(akkOut, DataType::DT_BF16);
+    const aclTensor *qgForKernel = cache(qgOut, DataType::DT_BF16);
+    const aclTensor *qHatForKernel = cache(qHatOut, DataType::DT_BF16);
+    const aclTensor *kHatForKernel = cache(kHatOut, DataType::DT_BF16);
+    const aclTensor *qRstdForKernel = cache(qRstdOut, DataType::DT_FLOAT);
+    const aclTensor *kRstdForKernel = cache(kRstdOut, DataType::DT_FLOAT);
+    const aclTensor *betaEffForKernel = cache(betaEffOut, DataType::DT_FLOAT);
     if (akkForKernel == nullptr || qgForKernel == nullptr ||
         qHatForKernel == nullptr || kHatForKernel == nullptr ||
         qRstdForKernel == nullptr || kRstdForKernel == nullptr ||
@@ -154,7 +154,7 @@ ChunkKdaFwdPrepareOutputs ChunkKdaFwdPrepare(
                   qRstdForKernel, kRstdForKernel, betaEffForKernel),
         OP_ATTR(layout, scaleAttr, chunkSize, epsilonAttr, useQkL2normInKernel,
                 useGateInKernel, useBetaSigmoidInKernel, allowNegEigval,
-                safeGate, lowerBoundAttr, useExp2, outputMode));
+                safeGate, lowerBoundAttr, useExp2, outputMode, kv256Path));
     if (status != ACLNN_SUCCESS) {
         OP_LOGE(ACLNN_ERR_PARAM_INVALID,
                 "添加 ChunkKdaFwdPrepare AI Core 任务失败。");
