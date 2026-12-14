@@ -1,6 +1,9 @@
 """ATK harness for the public RecoverSSM TensorList operator."""
+import ctypes
 import math
 import sys
+from contextlib import contextmanager
+from itertools import product
 from pathlib import Path
 
 import numpy as np
@@ -283,6 +286,56 @@ def model_inputs(kind, state_dtype, conv_dtype, device):
     return pages, (conv_pool, state_pool), tuple(v.to(device, dtype=torch.int32) for v in plan)
 
 
+def _strided_tail_segments(tensor):
+    """Yield exact live bytes beyond the numel-based DFX range, excluding stride holes."""
+    if tensor.numel() == 0 or tensor.is_contiguous():
+        return
+    item = tensor.element_size()
+    ptr = tensor.data_ptr()
+    dense_end = ptr + tensor.numel() * item
+    storage = tensor.untyped_storage()
+    storage_end = storage.data_ptr() + storage.nbytes()
+    axes = sorted((step, size) for step, size in zip(tensor.stride(), tensor.shape) if size > 1)
+    width = 1
+    while axes and axes[0][0] == width:
+        width *= axes.pop(0)[1]
+    for coords in product(*(range(size) for _, size in axes)):
+        offset = sum(index * step for index, (step, _) in zip(coords, axes))
+        begin = ptr + offset * item
+        end = begin + width * item
+        if begin < storage.data_ptr() or end > storage_end:
+            raise ValueError("Test tensor exceeds its backing allocation")
+        if end > dense_end:
+            start = max(begin, dense_end)
+            yield start, end - start
+
+
+@contextmanager
+def _report_strided_views(pages, plan):
+    # On 910B, generated ACLNN reports only the view's logical byte count
+    # to memcheck. Never register that prefix twice: DFX releases it itself.
+    if "910B" not in torch.npu.get_device_name(plan[0].device):
+        yield
+        return
+    api = ctypes.CDLL(None)
+    report_malloc = api.__sanitizer_report_malloc
+    report_free = api.__sanitizer_report_free
+    report_malloc.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+    report_free.argtypes = [ctypes.c_void_p]
+    report_malloc.restype = report_free.restype = None
+    registered = []
+    try:
+        for group in (*pages, plan):
+            for tensor in group:
+                for start, length in _strided_tail_segments(tensor):
+                    report_malloc(start, length)
+                    registered.append(start)
+        yield
+    finally:
+        for start in reversed(registered):
+            report_free(start)
+
+
 def check_rejected(kind, operator, pages, plan, options):
     pages = [list(group) for group in pages]
     plan = list(plan)
@@ -398,11 +451,14 @@ class FunctionApi(BaseApi):
         if self.reference:
             golden(*self.pages, *self.plan, **self.options)
         else:
-            self.operator(*self.pages, *self.plan, **self.options)
             if self.task_result.mssanitizer:
-                # Complete the launch before ATK reads the per-case scanner log.
+                # Drain fixture copies before registering ranges for this launch.
                 torch.npu.synchronize(self.plan[0].device)
+                with _report_strided_views(self.pages, self.plan):
+                    self.operator(*self.pages, *self.plan, **self.options)
+                    torch.npu.synchronize(self.plan[0].device)
                 return ()
+            self.operator(*self.pages, *self.plan, **self.options)
         if self.accuracy_case and not self.reference:
             cpu, expected, plan = restore(self.accuracy_case, "cpu")
             golden(*cpu, *plan, **self.options)
