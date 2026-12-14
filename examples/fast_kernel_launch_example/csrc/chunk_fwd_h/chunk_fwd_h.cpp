@@ -25,6 +25,7 @@ struct TilingResult {
 #include "acl/acl.h"
 #include "platform/platform_ascendc.h"
 #include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_host/chunk_fwd_h_tiling_processor.h"
+#include "torch_npu/csrc/core/npu/CachingHostAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "torch_npu/csrc/framework/OpCommand.h"
 
@@ -74,7 +75,8 @@ void RunKernel(const char *name, const OptionalTensors &inputList, at::TensorLis
         TORCH_CHECK(output.device() == like.device() && output.is_contiguous(),
                     "direct-launch outputs must be contiguous on the input NPU device");
     }
-    auto stream = c10_npu::getCurrentNPUStream().stream(false);
+    auto npuStream = c10_npu::getCurrentNPUStream();
+    auto stream = npuStream.stream(false);
     Tensors hostMetadata;
     for (auto &input : inputs) {
         if (!input.defined() || !input.device().is_cpu()) continue;
@@ -102,12 +104,16 @@ void RunKernel(const char *name, const OptionalTensors &inputList, at::TensorLis
     pointers[position++] = GetTensorPointer(workspace);
     pointers[position] = GetTensorPointer(tiling);
     // Own all buffers until the torch_npu dispatch queue has submitted the launch.
-    auto call = [blocks = plan.blocks, key = plan.key, stream, launch, pointers, inputTypes,
+    auto call = [blocks = plan.blocks, key = plan.key, stream, npuStream, launch, pointers, inputTypes,
                  inputs = std::move(inputs), outputs = std::move(outputs), workspace,
                  hostMetadata = std::move(hostMetadata), plan = std::move(plan), hostTiling, tiling]() -> int {
         TORCH_CHECK(aclrtMemcpyAsync(tiling.data_ptr(), tiling.nbytes(), hostTiling.const_data_ptr(),
             hostTiling.nbytes(), ACL_MEMCPY_HOST_TO_DEVICE, stream) == ACL_SUCCESS,
             "ChunkFwdH: failed to copy tiling to the launch stream");
+        // Prevent the pinned allocation from being reused before the copy completes.
+        TORCH_CHECK(at_npu::native::CachingHostAllocator_recordEvent(hostTiling.data_ptr(),
+            hostTiling.storage().data_ptr().get_context(), npuStream),
+            "ChunkFwdH: failed to retain pinned tiling until the copy completes");
         launch(blocks, key, stream, pointers, plan.data.data(),
                plan.data.size(), inputTypes);
         return 0;
