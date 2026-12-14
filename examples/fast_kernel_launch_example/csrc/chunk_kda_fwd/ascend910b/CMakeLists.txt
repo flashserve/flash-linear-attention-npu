@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Tianjin University, Ltd.
 
-option(KDA_FWD_USE_HOST_TILING "Build KDA forward with the production Host tilers" OFF)
+option(KDA_FWD_USE_HOST_TILING "Build KDA forward with the production tiling processors" OFF)
 if(NOT KDA_FWD_USE_HOST_TILING)
     add_sources("--npu-arch=dav-2201 --cce-auto-sync=off")
     return()
@@ -9,29 +9,7 @@ endif()
 set(KDA_COMPILE_ARCH --npu-arch=dav-2201)
 set(KDA_CSRC_DIR ${CMAKE_CURRENT_LIST_DIR}/../..)
 set(KDA_FWD_DIR ${CMAKE_CURRENT_LIST_DIR}/..)
-set(REPO_ROOT ${KDA_CSRC_DIR}/../../..)
-
-# SDK ContextBuilder and the original tilers require ABI 0; Torch uses ABI 1.
-# Compile the SDK branch of the same KDA source with its required ABI.
 set(KDA_OBJECTS)
-foreach(stage chunk_kda_fwd chunk_kda_fwd_prepare chunk_fwd_h chunk_kda_fwd_finalize)
-    if(stage STREQUAL "chunk_kda_fwd")
-        set(source ${KDA_FWD_DIR}/chunk_kda_fwd_direct.cpp)
-    else()
-        set(source ${KDA_CSRC_DIR}/${stage}/${stage}.cpp)
-    endif()
-    if(stage STREQUAL "chunk_fwd_h")
-        set(tiling_dir ${REPO_ROOT}/fla/ops/ascendc/gdn/chunk_gdn_fwd/${stage}/op_host)
-    else()
-        set(tiling_dir ${REPO_ROOT}/fla/ops/ascendc/kda/${stage}/op_host)
-    endif()
-    add_library(${stage}_tiling_obj OBJECT ${source} ${tiling_dir}/${stage}_tiling.cpp)
-    target_compile_options(${stage}_tiling_obj PRIVATE ${COMPILE_OPTIONS}
-        -UTORCH_MODE -Wno-c++11-narrowing -U_GLIBCXX_USE_CXX11_ABI -D_GLIBCXX_USE_CXX11_ABI=0)
-    target_compile_definitions(${stage}_tiling_obj PRIVATE DIRECT_HOST_TILING)
-    target_include_directories(${stage}_tiling_obj PRIVATE ${INCLUDE_DIRECTORIES})
-    list(APPEND KDA_OBJECTS $<TARGET_OBJECTS:${stage}_tiling_obj>)
-endforeach()
 
 function(add_kda_launch_target target stage)
     if(stage STREQUAL "chunk_kda_fwd")

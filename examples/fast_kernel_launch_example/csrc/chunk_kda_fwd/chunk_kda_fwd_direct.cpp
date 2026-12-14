@@ -1,4 +1,4 @@
-#if defined(DIRECT_HOST_TILING) || defined(DIRECT_KERNEL_INSTANCE) || defined(DIRECT_TORCH_BINDING)
+#if defined(DIRECT_KERNEL_INSTANCE) || defined(DIRECT_TORCH_BINDING)
 /** Copyright (c) 2026 Tianjin University, Ltd. Licensed under the BSD 3-Clause License. */
 #include <cstddef>
 #include <cstdint>
@@ -6,40 +6,23 @@
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
-#include <variant>
 #include <vector>
+#include "fla/ops/ascendc/kda/chunk_kda_fwd/op_host/chunk_kda_fwd_tiling_processor.h"
 
 namespace ascend_ops {
 namespace ChunkKdaFwdDirect {
-// Private metadata boundary: no Torch/GE objects or std::string cross the
-// distinct C++ ABIs used by PyTorch and the CANN SDK.
-enum class TensorType { Bf16, Float, Int64, Int32 };
-struct TensorMetadata {
-    bool defined;
-    bool cpu;
-    TensorType dtype;
-    std::vector<int64_t> shape;
-    void *data;
-};
-using Metadata = std::vector<TensorMetadata>;
-using Attribute = std::pair<const char *,
-    std::variant<int64_t, bool, double, float, const char *, std::vector<int64_t>>>;
 struct TilingResult {
     std::vector<uint8_t> data;
     uint32_t blocks;
     uint64_t key;
     size_t workspaceBytes;
 };
-TilingResult CalcTilingParams(const char *name, const Metadata &inputs, const Metadata &outputs,
-                 const std::vector<Attribute> &attributes, size_t capacity);
-int64_t GetCurrentNpuArch();
 
 }
 } // namespace ascend_ops
 
-// Torch and the SDK Host context use different C++ ABIs. Kernel instances also
-// need only the launch arguments, not Torch's headers or registration code.
-#if !defined(DIRECT_HOST_TILING) && !defined(DIRECT_KERNEL_INSTANCE)
+// Kernel instances need only the launch arguments, without Torch registration.
+#if !defined(DIRECT_KERNEL_INSTANCE)
 #include <ATen/Operators.h>
 #include <torch/all.h>
 #include <torch/library.h>
@@ -48,7 +31,7 @@ namespace ChunkKdaFwdDirect {
 using OptionalTensors = c10::List<c10::optional<at::Tensor>>;
 using LaunchFunction = void (*)(uint32_t, uint64_t, void *, uint8_t *const *, const void *, size_t, const uint8_t *);
 void RunKdaKernel(const char *name, const OptionalTensors &inputs,
-         at::TensorList outputs, const std::vector<Attribute> &attributes, LaunchFunction launch);
+         at::TensorList outputs, TilingResult plan, LaunchFunction launch);
 void RunChunkKdaFwdKernel(const OptionalTensors &, at::TensorList, const std::string &, double, int64_t,
     bool, double, bool, bool, int64_t);
 void ValidateKdaForward(const OptionalTensors &, const std::string &layout, int64_t chunkSize);
@@ -81,115 +64,6 @@ void RunChunkKdaFwdFinalizeKernel(const c10::List<c10::optional<at::Tensor>> &, 
 #include "kernel_operator.h"
 #endif
 
-
-#if defined(DIRECT_HOST_TILING)
-#include "acl/acl.h"
-#include "tiling/context/context_builder.h"
-#include "platform/platform_ascendc.h"
-#include <stdexcept>
-
-namespace optiling {
-ge::graphStatus Tiling4ChunkKdaFwd(gert::TilingContext *);
-}
-
-namespace ascend_ops {
-namespace ChunkKdaFwdDirect {
-int64_t GetCurrentNpuArch()
-{
-    auto *platform = platform_ascendc::PlatformAscendCManager::GetInstance();
-    if (!platform) throw std::runtime_error("Ascend platform is unavailable");
-    return static_cast<int64_t>(platform->GetCurNpuArch());
-}
-namespace {
-ge::DataType ToGeDataType(const TensorMetadata &tensor)
-{
-    switch (tensor.dtype) {
-        case TensorType::Bf16: return ge::DT_BF16;
-        case TensorType::Float: return ge::DT_FLOAT;
-        case TensorType::Int64: return ge::DT_INT64;
-        case TensorType::Int32: return ge::DT_INT32;
-        default: throw std::runtime_error("unsupported direct-launch dtype");
-    }
-}
-gert::StorageShape ToStorageShape(const TensorMetadata &tensor)
-{
-    gert::StorageShape result;
-    for (int64_t dim : tensor.shape) {
-        result.MutableOriginShape().AppendDim(dim);
-        result.MutableStorageShape().AppendDim(dim);
-    }
-    return result;
-}
-} // namespace
-
-// Isolate SDK graph headers from the GE headers bundled with torch_npu.
-TilingResult CalcTilingParams(const char *name,
-                 const Metadata &inputs, const Metadata &outputs,
-                 const std::vector<Attribute> &attributes, size_t capacity)
-{
-    // Reuse the original tilers, including their validation and workspace rules.
-    auto function = optiling::Tiling4ChunkKdaFwd;
-    context_ascendc::ContextBuilder builder;
-    std::vector<uint32_t> instances;
-    size_t physical = 0;
-    for (const auto &tensor : inputs) {
-        instances.push_back(tensor.defined ? 1 : 0);
-        physical += tensor.defined;
-    }
-    builder.SetOpNameType(name, name).NodeIoNum(physical, outputs.size()).IrInstanceNum(instances);
-    physical = 0;
-    for (const auto &tensor : inputs) {
-        if (!tensor.defined) continue;
-        if (tensor.cpu) {
-            builder.AddInputTd(physical++, ToGeDataType(tensor), ge::FORMAT_ND,
-                ge::FORMAT_ND, ToStorageShape(tensor), tensor.data);
-        } else {
-            builder.AddInputTd(physical++, ToGeDataType(tensor), ge::FORMAT_ND, ge::FORMAT_ND, ToStorageShape(tensor));
-        }
-    }
-    for (size_t i = 0; i < outputs.size(); ++i) {
-        builder.AddOutputTd(i, ToGeDataType(outputs[i]), ge::FORMAT_ND, ge::FORMAT_ND, ToStorageShape(outputs[i]));
-    }
-    for (const auto &attribute : attributes) {
-        const auto &attrName = attribute.first;
-        const auto &value = attribute.second;
-        std::visit([&](const auto &entry) {
-            if constexpr (std::is_same_v<std::decay_t<decltype(entry)>, double>) {
-                // ContextBuilder has no double overload; preserve the bytes
-                // consumed by production GetAttrPointer<double>.
-                int64_t bits;
-                std::memcpy(&bits, &entry, sizeof(bits));
-                builder.AddAttr(attrName, bits);
-            } else if constexpr (std::is_same_v<std::decay_t<decltype(entry)>, const char *>) {
-                builder.AddAttr(attrName, std::string(entry));
-            } else {
-                builder.AddAttr(attrName, entry);
-            }
-        }, value);
-    }
-    builder.AddPlatformInfo(aclrtGetSocName());
-    auto bytes = gert::TilingData::CreateCap(capacity);
-    auto workspace = gert::ContinuousVector::Create<size_t>(1);
-    builder.TilingData(bytes.get()).Workspace(reinterpret_cast<gert::ContinuousVector *>(workspace.get()));
-    auto holder = builder.BuildTilingContext();
-    if (!holder) throw std::runtime_error(std::string(name) + ": cannot construct Host tiling context");
-    // CANN 9.2 ContextBuilder does not populate every output dtype field.
-    for (size_t i = 0; i < outputs.size(); ++i) {
-        holder->MutableComputeNodeInfo()->MutableOutputTdInfo(i)->SetDataType(ToGeDataType(outputs[i]));
-    }
-    auto *context = holder->GetContext<gert::TilingContext>();
-    if (function(context) != ge::GRAPH_SUCCESS) {
-        throw std::runtime_error(std::string(name) + ": production Host tiling rejected inputs");
-    }
-    const auto *raw = context->GetRawTilingData();
-    const auto *begin = static_cast<const uint8_t *>(raw->GetData());
-    return {{begin, begin + raw->GetDataSize()}, context->GetBlockDim(), context->GetTilingKey(),
-            context->GetWorkspaceSizes(1)[0]};
-}
-}
-} // namespace ascend_ops
-#else
-
 namespace ascend_ops {
 namespace ChunkKdaFwdDirect {
 template <int Gate>
@@ -200,11 +74,7 @@ void LaunchChunkKdaFwd(uint32_t blocks, uint64_t key, void *stream, uint8_t *con
 
 // The same source is compiled for registration and private dtype instances.
 #if defined(DIRECT_KERNEL_INSTANCE)
-struct alignas(8) ChunkKdaFwdTilingData {
-#define TILING_DATA_FIELD_DEF(Type, name) Type name
-#include "fla/ops/ascendc/kda/chunk_kda_fwd/op_host/chunk_kda_fwd_tiling_fields.def"
-#undef TILING_DATA_FIELD_DEF
-};
+using ChunkKdaFwdTilingData = ChunkKdaFwdPlainTilingData;
 #if defined(__NPU_ARCH__)
 #include "fla/ops/ascendc/kda/chunk_kda_fwd/op_kernel/chunk_kda_fwd_common.h"
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
@@ -437,15 +307,21 @@ void LaunchChunkKdaFwd<DIRECT_GATE_CODE>(uint32_t blocks, uint64_t key, void *st
 #include <ATen/Operators.h>
 #include <torch/all.h>
 #include <torch/library.h>
-#include <unordered_map>
-#include <memory>
-#include <mutex>
+#include "platform/platform_ascendc.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "torch_npu/csrc/framework/OpCommand.h"
 
 namespace ascend_ops {
 namespace ChunkKdaFwdDirect {
 using Tensors = std::vector<at::Tensor>;
+
+int64_t GetCurrentNpuArch()
+{
+    auto *platform = platform_ascendc::PlatformAscendCManager::GetInstance();
+    TORCH_CHECK(platform, "Ascend platform is unavailable");
+    return static_cast<int64_t>(platform->GetCurNpuArch());
+}
+
 
 TORCH_LIBRARY_FRAGMENT(EXTENSION_MODULE_NAME, m)
 {
@@ -489,107 +365,13 @@ void ValidateKdaForward(const OptionalTensors &inputs, const std::string &layout
     }
 }
 
-Metadata GetTensorMetadata(const Tensors &tensors)
-{
-    Metadata result;
-    for (const auto &tensor : tensors) {
-        if (!tensor.defined()) {
-            result.push_back({false, false, TensorType::Bf16, {}, nullptr});
-            continue;
-        }
-        TORCH_CHECK(tensor.is_contiguous(), "direct-launch tensors must be contiguous");
-        TensorType dtype;
-        switch (tensor.scalar_type()) {
-            case at::kBFloat16: dtype = TensorType::Bf16; break;
-            case at::kFloat: dtype = TensorType::Float; break;
-            case at::kLong: dtype = TensorType::Int64; break;
-            case at::kInt: dtype = TensorType::Int32; break;
-            default: TORCH_CHECK(false, "unsupported direct-launch dtype");
-        }
-        result.push_back({true, tensor.device().is_cpu(), dtype, tensor.sizes().vec(), tensor.data_ptr()});
-    }
-    return result;
-}
-
 uint8_t *GetTensorPointer(const at::Tensor &tensor)
 {
     return tensor.defined() && tensor.numel() ? static_cast<uint8_t *>(tensor.data_ptr()) : nullptr;
 }
 
-struct TilingCache {
-    std::mutex mutex;
-    std::unordered_map<std::string, std::shared_ptr<TilingResult>> plans;
-};
-TilingCache &GetTilingCache()
-{
-    static TilingCache cache;
-    return cache;
-}
-
-std::shared_ptr<TilingResult> GetCachedTiling(const char *name, const at::Tensor &like,
-                   const Metadata &inputs, const Metadata &outputs,
-                   const std::vector<Attribute> &attributes)
-{
-    // Cache Host tiling bytes only; no Tensor survives an operator call.
-    // Include CPU metadata contents: equal shapes can describe different sequences.
-    std::string key;
-    auto append = [&](const auto &value) {
-        key.append(reinterpret_cast<const char *>(&value), sizeof(value));
-    };
-    auto text = [&](const char *value) {
-        const size_t size = std::strlen(value);
-        append(size);
-        key.append(value, size);
-    };
-    text(name);
-    append(like.device().index());
-    for (const auto *list : {&inputs, &outputs}) {
-        append(list->size());
-        for (const auto &tensor : *list) {
-            append(tensor.defined);
-            if (!tensor.defined) continue;
-            append(tensor.cpu);
-            append(tensor.dtype);
-            append(tensor.shape.size());
-            size_t elements = 1;
-            for (auto dim : tensor.shape) { append(dim); elements *= dim; }
-            if (tensor.cpu) {
-                const size_t width = tensor.dtype == TensorType::Int64 ? 8 :
-                    tensor.dtype == TensorType::Bf16 ? 2 : 4;
-                if (elements) key.append(static_cast<const char *>(tensor.data), elements * width);
-            }
-        }
-    }
-    append(attributes.size());
-    for (const auto &attribute : attributes) {
-        text(attribute.first);
-        append(attribute.second.index());
-        std::visit([&](const auto &value) {
-            using Value = std::decay_t<decltype(value)>;
-            if constexpr (std::is_same_v<Value, const char *>) {
-                text(value);
-            } else if constexpr (std::is_same_v<Value, std::vector<int64_t>>) {
-                append(value.size());
-                for (auto item : value) append(item);
-            } else {
-                append(value);
-            }
-        }, attribute.second);
-    }
-    auto &cache = GetTilingCache();
-    std::lock_guard<std::mutex> lock(cache.mutex);
-    auto &plans = cache.plans;
-    auto found = plans.find(key);
-    if (found != plans.end()) return found->second;
-    auto plan = std::make_shared<TilingResult>(
-        CalcTilingParams(name, inputs, outputs, attributes, 65536));
-    if (plans.size() >= 128) plans.clear();
-    plans.emplace(std::move(key), plan);
-    return plan;
-}
-
 void RunKdaKernel(const char *name, const OptionalTensors &inputList, at::TensorList outputList,
-         const std::vector<Attribute> &attributes, LaunchFunction launch)
+         TilingResult plan, LaunchFunction launch)
 {
     Tensors inputs, outputs(outputList.begin(), outputList.end());
     for (const auto &entry : inputList) {
@@ -601,7 +383,8 @@ void RunKdaKernel(const char *name, const OptionalTensors &inputList, at::Tensor
     const auto &like = inputs[0];
     c10::OptionalDeviceGuard guard(like.device());
     for (const auto &input : inputs) {
-        TORCH_CHECK(!input.defined() || input.device().is_cpu() || input.device() == like.device(),
+        TORCH_CHECK(!input.defined() || (input.is_contiguous() &&
+                    (input.device().is_cpu() || input.device() == like.device())),
                     "direct-launch inputs must use one NPU device");
     }
     for (const auto &output : outputs) {
@@ -609,8 +392,6 @@ void RunKdaKernel(const char *name, const OptionalTensors &inputList, at::Tensor
                     "direct-launch outputs must be contiguous on the input NPU device");
     }
     auto stream = c10_npu::getCurrentNPUStream().stream(false);
-    auto prepared = GetCachedTiling(name, like, GetTensorMetadata(inputs), GetTensorMetadata(outputs), attributes);
-    const auto &plan = *prepared;
     Tensors hostMetadata;
     for (auto &input : inputs) {
         if (!input.defined() || !input.device().is_cpu()) continue;
@@ -634,9 +415,9 @@ void RunKdaKernel(const char *name, const OptionalTensors &inputList, at::Tensor
     pointers[position++] = GetTensorPointer(workspace);
     // Own all buffers until the torch_npu dispatch queue has submitted the launch.
     auto call = [blocks = plan.blocks, key = plan.key, stream, launch, pointers, inputTypes,
-                 inputs, outputs, workspace, hostMetadata, prepared]() -> int {
-        launch(blocks, key, stream, pointers, prepared->data.data(),
-               prepared->data.size(), inputTypes);
+                 inputs, outputs, workspace, hostMetadata, plan = std::move(plan)]() -> int {
+        launch(blocks, key, stream, pointers, plan.data.data(),
+               plan.data.size(), inputTypes);
         return 0;
     };
     at_npu::native::OpCommand::RunOpApi(name, call);
@@ -656,12 +437,83 @@ void LaunchChunkKdaFwd(uint32_t blocks, uint64_t key, void *stream, uint8_t *con
     throw std::runtime_error("KDA forward requires BF16 or FP32 beta");
 }
 
+TilingResult CalcTilingParams(const OptionalTensors &inputs, at::TensorList outputs, const std::string & layout, double scale, int64_t chunk_size, bool safe_gate, double lower_bound, bool use_gate_in_kernel, bool state_v_first, int64_t stage)
+{
+    auto tensor = [&](size_t i) {
+        c10::optional<at::Tensor> value = inputs[i];
+        return value.value_or(at::Tensor{});
+    };
+    auto *platform = platform_ascendc::PlatformAscendCManager::GetInstance();
+    TORCH_CHECK(platform, "Ascend platform is unavailable");
+    const auto q = tensor(0), v = tensor(2);
+    const bool packed = q.dim() == 3;
+    const bool sequenceMajor = layout == "BSND" || layout == "TND";
+    const auto batch = packed ? 1 : q.size(0);
+    const auto headAxis = packed ? (sequenceMajor ? 1 : 0) : (sequenceMajor ? 2 : 1);
+    const auto tokenAxis = packed ? (sequenceMajor ? 0 : 1) : (sequenceMajor ? 1 : 2);
+    const auto seqlen = q.size(tokenAxis);
+    const auto cu = tensor(8);
+    const bool isVarLen = cu.defined();
+    const auto seqNum = isVarLen ? cu.numel() - 1 : batch;
+    int64_t totalChunks = (seqlen + chunk_size - 1) / chunk_size;
+    if (isVarLen) {
+        totalChunks = 0;
+        const auto *boundaries = cu.const_data_ptr<int64_t>();
+        for (int64_t i = 0; i < seqNum; ++i) {
+            totalChunks += (boundaries[i + 1] - boundaries[i] + chunk_size - 1) / chunk_size;
+        }
+    }
+    optiling::ChunkKdaFwdTilingContext ctx;
+    ctx.rank = q.dim();
+    ctx.batch = batch;
+    ctx.seqlen = seqlen;
+    ctx.qHeads = q.size(headAxis);
+    ctx.vHeads = v.size(headAxis);
+    ctx.kDim = q.size(-1);
+    ctx.vDim = v.size(-1);
+    ctx.sequenceMajor = sequenceMajor;
+    ctx.seqNum = seqNum;
+    ctx.totalChunks = totalChunks;
+    ctx.chunkSize = chunk_size;
+    ctx.stage = stage;
+    ctx.scale = static_cast<float>(scale);
+    ctx.lowerBound = static_cast<float>(lower_bound);
+    ctx.isVarLen = isVarLen;
+    ctx.safeGate = safe_gate;
+    ctx.useGateInKernel = use_gate_in_kernel;
+    ctx.hasALog = tensor(5).defined();
+    ctx.hasDtBias = tensor(6).defined();
+    ctx.hasInitialState = tensor(7).defined();
+    auto hasOutput = [&](size_t i) { return outputs[i].numel() != 1; };
+    ctx.storeFinalState = hasOutput(1);
+    ctx.storeGk = hasOutput(2);
+    ctx.storeW = hasOutput(5);
+    ctx.storeU = hasOutput(6);
+    ctx.storeQG = hasOutput(7);
+    ctx.storeKg = hasOutput(8);
+    ctx.storeVNew = hasOutput(9);
+    ctx.storeH = hasOutput(10);
+    ctx.qIsBf16 = q.scalar_type() == at::kBFloat16;
+    ctx.qIsFp32 = q.scalar_type() == at::kFloat;
+    ctx.gIsBf16 = tensor(3).scalar_type() == at::kBFloat16;
+    ctx.gIsFp32 = tensor(3).scalar_type() == at::kFloat;
+    ctx.isAscend950 = platform->GetCurNpuArch() == NpuArch::DAV_3510;
+    ctx.aicCoreNum = platform->GetCoreNumAic();
+    ctx.libApiWorkspaceBytes = platform->GetLibApiWorkSpaceSize();
+    ChunkKdaFwdPlainTilingData tiling{};
+    TilingResult plan{};
+    TORCH_CHECK(optiling::ChunkKdaFwdTilingProcessor(ctx).Process(
+        tiling, plan.blocks, plan.workspaceBytes, plan.key), "KDA forward tiling failed");
+    plan.data.resize(sizeof(tiling));
+    std::memcpy(plan.data.data(), &tiling, sizeof(tiling));
+    return plan;
+}
+
 void RunChunkKdaFwdKernel(const OptionalTensors &inputs, at::TensorList outputs, const std::string & layout, double scale, int64_t chunk_size, bool safe_gate, double lower_bound, bool use_gate_in_kernel, bool state_v_first, int64_t stage)
 {
     ValidateKdaForward(inputs, layout, chunk_size);
     RunKdaKernel("ChunkKdaFwd", inputs, outputs,
-        {{"layout", layout.c_str()}, {"scale", scale}, {"chunk_size", chunk_size}, {"safe_gate", safe_gate}, {"lower_bound", static_cast<float>(lower_bound)}, {"use_gate_in_kernel", use_gate_in_kernel}, {"state_v_first", state_v_first}, {"stage", stage}},
-        LaunchChunkKdaFwd);
+        CalcTilingParams(inputs, outputs, layout, scale, chunk_size, safe_gate, lower_bound, use_gate_in_kernel, state_v_first, stage), LaunchChunkKdaFwd);
 }
 
 namespace {
@@ -818,7 +670,6 @@ TORCH_LIBRARY_IMPL(EXTENSION_MODULE_NAME, PrivateUse1, m)
 }
 } // namespace ascend_ops
 
-#endif
 #endif
 
 #else
