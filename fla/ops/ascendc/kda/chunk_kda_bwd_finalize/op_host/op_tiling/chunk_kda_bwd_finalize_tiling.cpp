@@ -88,7 +88,7 @@ ge::graphStatus ValidateFinalize(
         return ge::GRAPH_FAILED;
     }
     if (!arch22 && useBetaSigmoid) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx.nodeName, "use_beta_sigmoid_in_kernel", "true", "A5/A6 finalize: use_beta_sigmoid_in_kernel=true is reserved but not supported");
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx.nodeName, "use_beta_sigmoid_in_kernel", "true", "A5 finalize: use_beta_sigmoid_in_kernel=true is reserved but not supported");
 
         return ge::GRAPH_FAILED;
     }
@@ -465,10 +465,66 @@ ge::graphStatus Tiling4ChunkKdaBwdFinalize(gert::TilingContext *context)
         return ge::GRAPH_FAILED;
     }
     const auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
+    if(context->GetInputDesc(0)->GetDataType()==ge::DT_FLOAT){
+        if(platform.GetCurNpuArch()!=NpuArch::DAV_2201)return ge::GRAPH_FAILED;
+        const auto &q=context->GetRequiredInputShape(0)->GetStorageShape();
+        const auto &v=context->GetRequiredInputShape(2)->GetStorageShape();
+        const auto &h=context->GetRequiredInputShape(10)->GetStorageShape();
+        const auto rank=q.GetDimNum();if((rank!=3 && rank!=4) || v.GetDimNum()!=rank || h.GetDimNum()!=rank+1)return ge::GRAPH_FAILED;
+        const bool outHm=std::strcmp(outputLayout,rank==3?"NTD":"BNSD")==0;
+        const bool outTm=std::strcmp(outputLayout,rank==3?"TND":"BSND")==0;
+        if((!outHm && !outTm) || *chunkSize!=64 || (*allowNegEigval && !*useBetaSigmoid))return ge::GRAPH_FAILED;
+        const char *mLayout=attrs->GetStr(10);
+        const bool mixed=mLayout && mLayout[0];
+        const bool modelTm=mixed && (std::strcmp(mLayout,"BSND")==0 || std::strcmp(mLayout,"TND")==0);
+        if(mixed && !modelTm && std::strcmp(mLayout,"BNSD")!=0 && std::strcmp(mLayout,"NTD")!=0)return ge::GRAPH_FAILED;
+        auto *t=context->GetTilingData<KDA::Arch22::FinalizeTilingData>();*t={};
+        t->batch=rank==3?1:q.GetDim(0);t->heads=q.GetDim(rank-3);t->tokens=q.GetDim(rank-2);
+        t->keyDim=q.GetDim(rank-1);t->valueDim=v.GetDim(rank-1);
+        auto K=t->keyDim,V=t->valueDim;
+        if((mixed || outTm) && !(K==256 && V==256))return ge::GRAPH_FAILED;
+        if(t->batch<=0 || t->heads<=0 || t->tokens<=0 ||
+            !((K==V && (K==60 || K==64 || K==100 || K==128 || K==256)) || (K==64 && V==32)))return ge::GRAPH_FAILED;
+        t->outputTokenMajor=outTm?1U:0U;
+        t->vTokenMajor=modelTm?1U:0U;
+        t->rawTokenMajor=mixed?1U:0U;
+        t->gateOutputTokenMajor=(mixed || outTm)?1U:0U;
+        t->chunks=rank==3?h.GetDim(0):h.GetDim(0)*h.GetDim(1);
+        auto *cu=context->GetOptionalInputShape(17);t->isVariable=cu && cu->GetStorageShape().GetShapeSize()>0;
+        auto *rstd=context->GetOptionalInputShape(15);t->hasQkL2Norm=rstd && rstd->GetStorageShape().GetShapeSize()>0;
+        t->scale=*scale;t->lowerBound=*lowerBound;t->gateMode=*useGate?(*safeGate?2:1):0;
+        t->betaMode=*useBetaSigmoid?(*allowNegEigval?2:1):0;t->useExp2=*useExp2;t->stateVFirst=*stateVFirst;
+        const bool *reduce=attrs->GetAttrPointer<bool>(11);const bool reducing=reduce && *reduce;
+        const uint64_t tasks=reducing?t->heads:t->chunks*t->heads;
+        t->usedCoreNum=std::max<uint64_t>(1,std::min<uint64_t>(platform.GetCoreNumAiv(),tasks));
+        const uint64_t elements=static_cast<uint64_t>(t->batch)*t->heads*t->tokens;
+        if(elements>UINT64_MAX/(4*(4*K+1)))return ge::GRAPH_FAILED;
+        const bool packedKv256=t->isVariable && K==256 && !reducing;
+        if(packedKv256)
+            t->usedCoreNum=std::max<uint64_t>(1,std::min<uint64_t>(platform.GetCoreNumAic(),(tasks+1)/2));
+        context->SetTilingKey(reducing?202:(packedKv256?203:201));
+        context->SetBlockDim(t->usedCoreNum);
+        if(packedKv256)context->SetScheduleMode(1);
+        context->GetWorkspaceSizes(1)[0]=platform.GetLibApiWorkSpaceSize()+(reducing?0:elements*(4*K+1)*4);
+        if(!reducing && (!t->isVariable || packedKv256)) {
+            const uint32_t aic=std::max<uint32_t>(1,platform.GetCoreNumAic());
+            // Do not halve active groups on short/low-head inputs. Pair heads
+            // only when the paired work set still fills the available AICs.
+            const uint32_t cg=uint64_t(t->chunks)*((t->heads+1)/2)>=aic?2:1;
+            if(!KDA::Arch22::Pipeline64::MakeLayout(K,V,t->chunks,t->heads,cg,
+                std::max<uint32_t>(1,platform.GetCoreNumAic()),platform.GetLibApiWorkSpaceSize(),t->pipeline))
+                return ge::GRAPH_FAILED;
+            t->usedCoreNum=t->pipeline.blocks;
+            context->SetTilingKey(t->isVariable?302:301);context->SetBlockDim(t->usedCoreNum);
+            if(t->isVariable)context->SetScheduleMode(1);
+            context->GetWorkspaceSizes(1)[0]=platform.GetLibApiWorkSpaceSize()+t->pipeline.bytes;
+        }
+        context->GetRawTilingData()->SetDataSize(sizeof(*t));return ge::GRAPH_SUCCESS;
+    }
     uint32_t aicCoreNum = static_cast<uint32_t>(platform.GetCoreNumAic());
     if (aicCoreNum == 0) {
-        // Direct-launch/camodel contexts may omit the reported core count.
-        // Keep the existing A5 default; other targets use one AIC/AIV group.
+        // The A5 aclnn direct-launch context may omit platform info.  This
+        // checkpoint is A5-only and must still expose all 28 physical AICs.
         aicCoreNum = platform.GetCurNpuArch() == NpuArch::DAV_3510 ? 28U : 1U;
         OP_LOGW(context->GetNodeName(),
                 "platform info did not report AIC count; fallback to %u", aicCoreNum);
@@ -523,11 +579,9 @@ ge::graphStatus Tiling4ChunkKdaBwdFinalize(gert::TilingContext *context)
     shape.vTokenMajor = modelTm;
     shape.rawTokenMajor = mixed;
     const auto npuArch = platform.GetCurNpuArch();
-    OP_CHECK_IF(npuArch != NpuArch::DAV_2201 && npuArch != NpuArch::DAV_3510 &&
-                    npuArch != NpuArch::DAV_9201,
-                OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "NpuArch",
-                    std::to_string(static_cast<uint32_t>(npuArch)),
-                    "ChunkKdaBwdFinalize requires DAV_2201, DAV_3510 or DAV_9201"),
+    OP_CHECK_IF(npuArch != NpuArch::DAV_2201 && npuArch != NpuArch::DAV_3510,
+                OP_LOGE_WITHOUT_REPORT(context->GetNodeName(),
+                        "ChunkKdaBwdFinalize requires NpuArch::DAV_2201 or DAV_3510."),
                 return ge::GRAPH_FAILED);
     const bool arch22 = npuArch == NpuArch::DAV_2201;
     if (ValidateFinalize(context, ctx, shape, arch22, *useBetaSigmoid,

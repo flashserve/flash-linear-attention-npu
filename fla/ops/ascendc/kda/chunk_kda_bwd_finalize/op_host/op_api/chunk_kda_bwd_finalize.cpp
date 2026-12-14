@@ -5,6 +5,7 @@
 #include "opdev/make_op_executor.h"
 #include "opdev/op_dfx.h"
 #include "opdev/op_log.h"
+#include "op_common/log/log.h"
 
 using namespace op;
 
@@ -38,14 +39,14 @@ const std::array<const aclTensor *, 7> ChunkKdaBwdFinalize(
            dqOut, dkOut, dvOut, dBetaOut, dGOut, dALogOut, dDtBiasOut);
     const std::array<const aclTensor *, 7> empty{};
     if (allowNegEigval && !useBetaSigmoidInKernel) {
-        OP_LOGE_WITHOUT_REPORT(ACLNN_ERR_PARAM_INVALID,
+        OP_LOGE_WITHOUT_REPORT("ChunkKdaBwdFinalize",
                 "allowNegEigval=true requires useBetaSigmoidInKernel=true");
         return empty;
     }
 #ifndef KDA_BWD_STAGES_ARCH22
     if (useBetaSigmoidInKernel) {
-        OP_LOGE_WITHOUT_REPORT(ACLNN_ERR_PARAM_INVALID,
-                "A5/A6 finalize: use_beta_sigmoid_in_kernel=true is reserved but not supported");
+        OP_LOGE_WITHOUT_REPORT("ChunkKdaBwdFinalize",
+                "A5 finalize: use_beta_sigmoid_in_kernel=true is reserved but not supported");
         return empty;
     }
 #endif
@@ -95,7 +96,7 @@ const std::array<const aclTensor *, 7> ChunkKdaBwdFinalize(
         cuTensor = executor->ConvertToTensor(cuSeqlensOptional, DataType::DT_INT64);
         indicesTensor = executor->ConvertToTensor(chunkIndicesOptional, DataType::DT_INT64);
         if (cuTensor == nullptr || indicesTensor == nullptr) {
-            OP_LOGE_WITHOUT_REPORT(ACLNN_ERR_INNER_NULLPTR, "failed to convert KernelC metadata");
+            OP_LOGE_WITHOUT_REPORT("ChunkKdaBwdFinalize", "failed to convert KernelC metadata");
             return {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
         }
         for (const aclTensor *tensor : {cuTensor, indicesTensor}) {
@@ -105,18 +106,81 @@ const std::array<const aclTensor *, 7> ChunkKdaBwdFinalize(
             mutableTensor->SetOriginalFormat(Format::FORMAT_ND);
         }
     }
+    const bool general=q->GetDataType()==DataType::DT_FLOAT;
+    const aclTensor *partialA=nullptr,*partialBias=nullptr;
+    if(general){
+        const bool mixed=modelLayout && modelLayout[0];
+        const bool vTm=mixed && (std::strcmp(modelLayout,"BSND")==0 || std::strcmp(modelLayout,"TND")==0);
+        if(mixed && !vTm && std::strcmp(modelLayout,"BNSD")!=0 && std::strcmp(modelLayout,"NTD")!=0)return empty;
+        const auto &ks=q->GetViewShape();auto vs=ks;vs.SetDim(rank-1,v->GetViewShape().GetDim(rank-1));
+        if((tokenMajor || mixed) && !(ks.GetDim(rank-1)==256 && vs.GetDim(rank-1)==256))return empty;
+        auto ksTm=ks;ksTm.SetDim(rank-3,ks.GetDim(rank-2));ksTm.SetDim(rank-2,ks.GetDim(rank-3));
+        auto vsTm=vs;vsTm.SetDim(rank-3,vs.GetDim(rank-2));vsTm.SetDim(rank-2,vs.GetDim(rank-3));
+        auto ss=ks;ss.SetDimNum(rank-1);auto ms=ks;ms.SetDim(rank-1,64);
+        const auto data=v->GetDataType();
+        auto matches=[](const aclTensor *x,const op::Shape &shape,DataType type){return x && x->GetViewShape()==shape && x->GetDataType()==type;};
+        for(auto *x:{k,gk,dqRaw})if(!matches(x,ks,DataType::DT_FLOAT))return empty;
+        for(auto *x:{akk,dAqk})if(!matches(x,ms,DataType::DT_FLOAT))return empty;
+        for(auto *x:{vNew,dvScan})if(!matches(x,vs,DataType::DT_FLOAT))return empty;
+        const auto &dqShape=tokenMajor?ksTm:ks;
+        const auto &dvShape=tokenMajor?vsTm:vs;
+        const auto &rawShape=mixed?ksTm:ks;
+        const auto &dgShape=(mixed || tokenMajor)?ksTm:ks;
+        if(!matches(v,vTm?vsTm:vs,data) || !matches(beta,ss,DataType::DT_FLOAT) ||
+           !matches(dqOut,dqShape,data) || !matches(dkOut,dqShape,data) || !matches(dvOut,dvShape,data) ||
+           !matches(dBetaOut,ss,DataType::DT_FLOAT) || !rawG || !matches(rawG,rawShape,rawG->GetDataType()) ||
+           !matches(dGOut,dgShape,rawG->GetDataType()))return empty;
+        if((qRstdOptional==nullptr)!=(kRstdOptional==nullptr))return empty;
+        if(qRstdOptional && (!matches(qRstdOptional,ss,DataType::DT_FLOAT) || !matches(kRstdOptional,ss,DataType::DT_FLOAT)))return empty;
+        if(h->GetDataType()!=DataType::DT_FLOAT || !matches(dh,h->GetViewShape(),DataType::DT_FLOAT))return empty;
+        const auto &hs=h->GetViewShape();
+        if(hs.GetDimNum()!=rank+1 || hs.GetDim(rank-2)!=ks.GetDim(rank-3) ||
+           hs.GetDim(rank-1)!=(stateVFirst?vs.GetDim(rank-1):ks.GetDim(rank-1)) ||
+           hs.GetDim(rank)!=(stateVFirst?ks.GetDim(rank-1):vs.GetDim(rank-1)))return empty;
+        const int64_t chunks=rank3?hs.GetDim(0):hs.GetDim(0)*hs.GetDim(1);
+        const int64_t heads=q->GetViewShape().GetDim(rank-3),keys=q->GetViewShape().GetDim(rank-1);
+        op::Shape as;as.AppendDim(chunks);as.AppendDim(heads);
+        op::Shape bs=as;bs.AppendDim(keys);
+        partialA=executor->AllocTensor(as,DataType::DT_FLOAT,Format::FORMAT_ND);
+        partialBias=executor->AllocTensor(bs,DataType::DT_FLOAT,Format::FORMAT_ND);
+        if(!partialA || !partialBias)return empty;
+    }
+    // Optional outputs are omitted from the runtime argument list when null.
+    // Keep both slots present for every launch so the kernel ABI stays fixed.
+    if (!general) {
+        op::Shape placeholderShape; placeholderShape.AppendDim(1);
+        partialA = executor->AllocTensor(placeholderShape, DataType::DT_FLOAT, Format::FORMAT_ND);
+        partialBias = executor->AllocTensor(placeholderShape, DataType::DT_FLOAT, Format::FORMAT_ND);
+        if (!partialA || !partialBias) return empty;
+    }
     const auto ret = ADD_TO_LAUNCHER_LIST_AICORE(
         ChunkKdaBwdFinalize,
         OP_INPUT(q, k, v, gk, rawG, beta, aLog, dtBias, akk, vNew, h, dh,
                  dvScan, dAqk, dqRaw, qRstdOptional, kRstdOptional,
-                 cuTensor, indicesTensor),
-        OP_OUTPUT(dqOut, dkOut, dvOut, dBetaOut, dGOut, dALogOut, dDtBiasOut),
+                 cuTensor, indicesTensor, nullptr, nullptr),
+        OP_OUTPUT(dqOut, dkOut, dvOut, dBetaOut, dGOut, dALogOut, dDtBiasOut, partialA, partialBias),
         OP_ATTR(scale, lowerBound, chunkSize, safeGate,
                 useGateInKernel, useExp2, stateVFirst,
-                useBetaSigmoidInKernel, allowNegEigval, outputLayout, modelLayout));
+                useBetaSigmoidInKernel, allowNegEigval, outputLayout, modelLayout, false));
     if (ret != ACLNN_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(ACLNN_ERR_INNER_NULLPTR, "ADD_TO_LAUNCHER_LIST_AICORE ChunkKdaBwdFinalize failed");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("ChunkKdaBwdFinalize", "launcher", "Finalize stage launch preparation failed");
         return {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    }
+    // Key 203 performs the KV256 packed reduction in the same MIX launch.
+    // Other general layouts keep the separate key-202 reduction path.
+    const bool packedKv256=general && cuSeqlensOptional &&
+        q->GetViewShape().GetDim(rank-1)==256;
+    if(general && (rank3 || cuSeqlensOptional) && !packedKv256){
+        const auto reduce=ADD_TO_LAUNCHER_LIST_AICORE(ChunkKdaBwdFinalize,
+            OP_INPUT(q,k,v,gk,rawG,beta,aLog,dtBias,akk,vNew,h,dh,dvScan,dAqk,dqRaw,
+                qRstdOptional,kRstdOptional,cuTensor,indicesTensor,partialA,partialBias),
+            OP_OUTPUT(dqOut,dkOut,dvOut,dBetaOut,dGOut,dALogOut,dDtBiasOut,partialA,partialBias),
+            OP_ATTR(scale,lowerBound,chunkSize,safeGate,useGateInKernel,useExp2,stateVFirst,
+                useBetaSigmoidInKernel,allowNegEigval,outputLayout,modelLayout,true));
+        if(reduce!=ACLNN_SUCCESS){
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("ChunkKdaBwdFinalize", "general_reduce", "parameter reduction launch preparation failed");
+            return empty;
+        }
     }
     return requested;
 }
