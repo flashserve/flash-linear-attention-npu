@@ -319,7 +319,7 @@ def test_initial_state_and_stream(seed, state_v_first, packed):
     torch.testing.assert_close(states[0], states[1], rtol=0, atol=0)
 
 
-def measure_pair(reference, direct, repetitions=20):
+def measure_pair(reference, direct, repetitions=100):
     # Alternate order to avoid measuring two different device/clock intervals.
     for _ in range(5):
         reference()

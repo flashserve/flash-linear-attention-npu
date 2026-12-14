@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Tianjin University, Ltd.
 
-option(KDA_FWD_USE_HOST_TILING "Build KDA forward with the production tiling processors" OFF)
+option(KDA_FWD_USE_HOST_TILING "Build KDA forward with the production tiling processors" ON)
 if(NOT KDA_FWD_USE_HOST_TILING)
     add_sources("--npu-arch=dav-2201 --cce-auto-sync=off")
     return()

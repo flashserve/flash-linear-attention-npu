@@ -69,6 +69,7 @@ void RunKernel(const char *name, const OptionalTensors &inputList, at::TensorLis
          TilingResult plan, LaunchFunction launch)
 {
     Tensors inputs, outputs(outputList.begin(), outputList.end());
+    inputs.reserve(inputList.size());
     for (const auto &entry : inputList) {
         c10::optional<at::Tensor> input = entry;
         inputs.push_back(input.value_or(at::Tensor{}));
@@ -83,7 +84,7 @@ void RunKernel(const char *name, const OptionalTensors &inputList, at::TensorLis
                     "direct-launch inputs must use one NPU device");
     }
     for (const auto &output : outputs) {
-        TORCH_CHECK(output.device() == like.device() && output.is_contiguous(),
+        TORCH_CHECK(!output.defined() || (output.device() == like.device() && output.is_contiguous()),
                     "direct-launch outputs must be contiguous on the input NPU device");
     }
     auto stream = c10_npu::getCurrentNPUStream().stream(false);

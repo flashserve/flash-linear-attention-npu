@@ -374,6 +374,7 @@ void RunKdaKernel(const char *name, const OptionalTensors &inputList, at::Tensor
          TilingResult plan, LaunchFunction launch)
 {
     Tensors inputs, outputs(outputList.begin(), outputList.end());
+    inputs.reserve(inputList.size());
     for (const auto &entry : inputList) {
         c10::optional<at::Tensor> input = entry;
         inputs.push_back(input.value_or(at::Tensor{}));
@@ -525,6 +526,7 @@ using ForwardResult = std::tuple<at::Tensor, OptionalTensor, OptionalTensor, at:
 OptionalTensors MakeInputList(std::initializer_list<at::Tensor> values)
 {
     OptionalTensors result;
+    result.reserve(values.size());
     for (const auto &value : values) result.push_back(value.defined() ? OptionalTensor(value) : c10::nullopt);
     return result;
 }
@@ -606,7 +608,7 @@ ForwardResult chunk_kda_fwd_npu(const at::Tensor &q, const at::Tensor &k, const 
     auto gk = empty({b, hv, t, kd}, at::kFloat);
     auto aqk = empty({b, hv, t, chunk}), akk = empty({b, hv, t, chunk});
     auto w = empty({b, hv, t, kd}), u = empty({b, hv, t, vd});
-    auto qg = empty(composed && !save ? std::vector<int64_t>{1} : std::vector<int64_t>{b, hv, t, kd});
+    auto qg = composed && !save ? at::Tensor{} : empty({b, hv, t, kd});
     auto kg = empty({b, hv, t, kd}), vn = empty({b, hv, t, vd});
     auto h = empty({b, nc, hv, kd, vd});
     if (!composed) {
@@ -640,13 +642,13 @@ ForwardResult chunk_kda_fwd_npu(const at::Tensor &q, const at::Tensor &k, const 
         const auto headShape = packed ? std::vector<int64_t>{hk, t, kd} : std::vector<int64_t>{b, hk, t, kd};
         const auto normShape = packed ? std::vector<int64_t>{hk, t} : std::vector<int64_t>{b, hk, t};
         const auto betaShape = packed ? std::vector<int64_t>{hv, t} : std::vector<int64_t>{b, hv, t};
-        auto qhat = empty(save ? headShape : std::vector<int64_t>{1});
-        auto khat = empty(qhat.sizes().vec());
-        auto qr = empty(save ? normShape : std::vector<int64_t>{1}, at::kFloat);
-        auto kr = empty(qr.sizes().vec(), at::kFloat);
-        auto be = empty(save ? betaShape : std::vector<int64_t>{1}, at::kFloat);
+        auto qhat = save ? empty(headShape) : at::Tensor{};
+        auto khat = save ? empty(headShape) : at::Tensor{};
+        auto qr = save ? empty(normShape, at::kFloat) : at::Tensor{};
+        auto kr = save ? empty(normShape, at::kFloat) : at::Tensor{};
+        auto be = save ? empty(betaShape, at::kFloat) : at::Tensor{};
         const Tensors outputs{squeeze(gk), squeeze(aqk), squeeze(akk), squeeze(w), squeeze(u),
-            save ? squeeze(qg) : empty({1}), squeeze(kg), squeeze(qgs), qhat, khat, qr, kr, be};
+            save ? squeeze(qg) : at::Tensor{}, squeeze(kg), squeeze(qgs), qhat, khat, qr, kr, be};
         ChunkKdaFwdPrepare::RunChunkKdaFwdPrepareKernel(MakeInputList({q, k, v, g, beta, alog, bias, cu, ci}), outputs,
             layout, scale, chunk, 1e-6, false, gate, false, false, safe, lower, true, mode);
         ChunkFwdH::RunChunkFwdHKernel(MakeInputList({kg, w, u, {}, gk, initial, cu, ci}),

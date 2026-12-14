@@ -54,6 +54,7 @@ void RunKernel(const char *name, const OptionalTensors &inputList, at::TensorLis
          TilingResult plan, LaunchFunction launch)
 {
     Tensors inputs, outputs(outputList.begin(), outputList.end());
+    inputs.reserve(inputList.size());
     for (const auto &entry : inputList) {
         c10::optional<at::Tensor> input = entry;
         inputs.push_back(input.value_or(at::Tensor{}));
