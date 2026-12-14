@@ -109,18 +109,13 @@ private:
 
     __aicore__ inline void CopyALogOnce(TEventID mte2Event)
     {
-        if (!hasALog_) {
+        if (!hasALog_ || Hv_ > 256) {
             return;
         }
         auto aLogAll = aLogAllBuf_.Get<float>();
-        uint32_t nAlign = (static_cast<uint32_t>(Hv_) + 7U) & ~7U;
-        if (nAlign < 8U) {
-            nAlign = 8U;
-        }
-        if (nAlign > 256U) {
-            nAlign = 256U;
-        }
-        DataCopy(aLogAll, aLogTensor_, nAlign);
+        DataCopyPad(aLogAll, aLogTensor_,
+            {1, static_cast<uint32_t>(Hv_ * sizeof(float)), 0, 0, 0},
+            {false, 0, 0, 0});
         SetFlag<HardEvent::MTE2_V>(mte2Event);
         WaitFlag<HardEvent::MTE2_V>(mte2Event);
     }
@@ -150,6 +145,12 @@ private:
         if (hasDtBias_) {
             DataCopy(dtBias, dtBiasTensor_[h * K_], K_);
         }
+        if (hasALog_ && Hv_ > 256) {
+            auto aLogSlot = aLogAllBuf_.Get<float>()[buf * 8];
+            DataCopyPad(aLogSlot, aLogTensor_[h], {1, sizeof(float), 0, 0, 0},
+                {false, 0, 0, 0});
+        }
+
         if constexpr (std::is_same<GateType, float>::value) {
             LoadModelRows(gFp32, gTensor_, gBase, rowElems, Hv_, K_, (tiling_->reserved & 1U) != 0U);
         } else {
@@ -184,7 +185,7 @@ private:
 
         WaitFlag<HardEvent::MTE2_V>(mte2ToVEvent_[buf]);
         __ubuf__ float *aLogPtr = hasALog_ ?
-            ((__ubuf__ float *)aLogAll.GetPhyAddr() + static_cast<uint32_t>(h)) : nullptr;
+            ((__ubuf__ float *)aLogAll.GetPhyAddr() + (Hv_ > 256 ? buf * 8 : static_cast<uint32_t>(h))) : nullptr;
         __ubuf__ float *gPtr = (__ubuf__ float *)gFp32.GetPhyAddr();
         __ubuf__ float *biasPtr = (__ubuf__ float *)dtBias.GetPhyAddr();
         __ubuf__ GateType *gInPtr;
@@ -534,6 +535,12 @@ private:
         if (hasDtBias_) {
             DataCopy(dtBias, dtBiasTensor_[h * K_], K_);
         }
+        if (hasALog_ && Hv_ > 256) {
+            auto aLogSlot = aLogAllBuf_.Get<float>();
+            DataCopyPad(aLogSlot, aLogTensor_[h], {1, sizeof(float), 0, 0, 0},
+                {false, 0, 0, 0});
+        }
+
         if constexpr (std::is_same<GateType, float>::value) {
             LoadModelRows(gFp32, gTensor_, gBase, rowElems, Hv_, K_, (tiling_->reserved & 1U) != 0U);
         } else {
@@ -558,7 +565,7 @@ private:
         if (useGate_ && useExp2_) {
             PipeBarrier<PIPE_V>();
             __ubuf__ float *aLogPtr = hasALog_ ?
-                ((__ubuf__ float *)aLogAll.GetPhyAddr() + static_cast<uint32_t>(h)) : nullptr;
+                ((__ubuf__ float *)aLogAll.GetPhyAddr() + (Hv_ > 256 ? 0 : static_cast<uint32_t>(h))) : nullptr;
             __ubuf__ float *gPtr = (__ubuf__ float *)gFp32.GetPhyAddr();
             __ubuf__ float *biasPtr = (__ubuf__ float *)dtBias.GetPhyAddr();
             __ubuf__ GateType *gInPtr;
@@ -630,9 +637,9 @@ private:
         PipeBarrier<PIPE_V>();
 
         if (hasALog_) {
-            Duplicate(expAVec, aLogAll.GetValue(h), K_);
-            PipeBarrier<PIPE_V>();
-            Exp(expAVec, expAVec, K_);
+            KdaBwdRecomputeArch35::ExpALog128Regbase(
+                (__ubuf__ float *)expAVec.GetPhyAddr(),
+                (__ubuf__ float *)aLogAll.GetPhyAddr() + (Hv_ > 256 ? 0 : static_cast<uint32_t>(h)));
             PipeBarrier<PIPE_V>();
         }
         if (useGate_) {
@@ -640,6 +647,10 @@ private:
         }
         CumsumRows(gFp32, accFp32, curChunkSize);
         PipeBarrier<PIPE_V>();
+        if (!useGate_ && useExp2_) {
+            Muls(gFp32, gFp32, KDA_BWD_RECOMPUTE_RCP_LN2, rowElems);
+            PipeBarrier<PIPE_V>();
+        }
         DataCopy(gkLast, gFp32[(curChunkSize - 1) * K_], K_);
         PipeBarrier<PIPE_V>();
 

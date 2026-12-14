@@ -110,7 +110,7 @@ Python 固定返回五元组：
 ## 支持范围
 
 - SoC 注册：A2 (`ascend910b`)、A3 (`ascend910_93`)、A5 (`ascend950`)、
-  A6 (`ascend960dt`)。本次在 A2 的 910B3 完成 200 条 GVA 精度和确定性验证；A3 共享本次实现但未实机验收，A5/A6 本次未回归。
+  A6 (`ascend960dt`)。本次在 A2 的 910B3 完成 200 条 GVA 精度和确定性验证；A3 共享本次实现，实机验收待补。A5 精度修复及单算子实测记录见 [A5 验证文档](docs/a5_accuracy_fix.md)。A6 实机回归待补。
 - `K = V = 128`，`chunk_size = 64`；`HV % HK == 0`。
 - 独立入口输入布局固定为 dense BNSD（或总层给出的等价 rank-4 视图）；
   拒绝 `BSND` / `TND` 作为 `input_layout`。
