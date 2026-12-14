@@ -6,4 +6,4 @@
 
 - [Python 与 ACLNN 参数、步长及别名约定](docs/api.md)
 - [工作项、地址计算及流水](docs/design.md)
-- [CPU 标杆与状态快照 L1 判定](../../../../../tests/atk/kda_recoverssm_commit_compact_fused/reference.py)
+- [CPU 标杆与状态快照 L1 判定](../../../../../tests/atk/kda_recoverssm_commit_compact_fused/executor_kda_recoverssm_commit_compact_fused.py)

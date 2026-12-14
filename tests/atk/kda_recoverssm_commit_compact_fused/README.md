@@ -2,7 +2,7 @@
 
 用例通过公开 Python 接口和 Stable-ABI 调用 ACLNN。五组逐层缓存为 `conv`、`state`、`correction`、`normalized_key` 和 `decay`。各组内的 shape、dtype 和元素 stride 跨层一致。state、correction、normalized_key、decay 的尾轴 stride 必须为 1，外层可带行间填充。所有缓存以 ND 存储，卷积的 PCW/PWC 通过 stride 表达。状态支持 FP32/BF16，卷积支持 FP16/BF16，校正量为 FP32，归一化 key 和 decay 为 BF16。K=V=128，HV 为 HK 的正整数倍。完整限制见[算子 API](../../../fla/ops/ascendc/kda/kda_recoverssm_commit_compact_fused/docs/api.md)。
 
-[reference.py](reference.py) 是与 CANNBot 直调验证共用的 CPU 标杆。executor 根据用例名用固定 seed 构造请求计划、页池和带 stride 的视图。确定性重复执行前恢复可写页。卷积按整数位模式返回，保留 NaN payload 和有符号零。
+[ATK executor](executor_kda_recoverssm_commit_compact_fused.py) 中的 `golden` 提供独立的 CPU 标杆。executor 根据用例名用固定 seed 构造请求计划、页池和带 stride 的视图。确定性重复执行前恢复可写页。卷积按整数位模式返回，保留 NaN payload 和有符号零。
 
 ## 正式用例
 
@@ -54,7 +54,7 @@ ID 192–248 检查生成的 ACLNN 接口及 host tiling 拒绝的输入。每�
 
 ### 性能用例 ID
 
-模型维度为 D=128、B=16、HK=HV=6、S=8、K=V=128。普通提交和边界快照均以 PCW 进入算子，状态池分别有 16 和 32 个物理块，卷积 C=4、W=80。ID 0–3 是普通提交，ID 4–7 是边界快照；各组使用上面的四种 dtype 顺序。executor 从 `benchmark_inputs/` 读取两份固定输入和两份预计算 decay，并核对 SHA-256。边界用例在构造时将冻结的 PWC 卷积池转为 PCW。
+模型维度为 D=128、B=16、HK=HV=6、S=8、K=V=128。普通提交和边界快照均以 PCW 进入算子，状态池分别有 16 和 32 个物理块，卷积 C=4、W=80。ID 0–3 是普通提交，ID 4–7 是边界快照；各组使用上面的四种 dtype 顺序。executor 使用 NumPy 固定种子 129 在 CPU 上生成输入，边界用例在构造时将 PWC 卷积池转为 PCW。原始输入中有一个 decay 在不同 CPU 的 exp 实现下落在 BF16 舍入中点两侧，构造时保留原始 FP32 中点值。8 组 128 层输入均已与原文件逐位核对。
 
 ### TilingKey 与确定性、内存检测
 
