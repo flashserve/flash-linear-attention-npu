@@ -554,19 +554,22 @@ __simd_vf__ inline void FinalizeStage4VF(
 // produced directly in NZ order for contiguous UB-to-L1 copies.
 #include "chunk_kda_bwd_finalize_intra.h"
 
-// Shift relative to the band's midpoint so Stage5 and Stage7 keep the original center.
+// Build h(row) and its band-relative gate offsets once for all 64 lanes.
 constexpr CastTrait FINALIZE_SHIFT_CAST = {
     RegLayout::ZERO, SatMode::NO_SAT, MaskMergeMode::ZEROING, AscendC::RoundMode::CAST_RINT};
-__simd_callee__ inline void ShiftIntraGate(RegTensor<float> &a, RegTensor<float> &b, MaskReg &mask,
-                                          int32_t row, int32_t begin, int32_t rows)
+__simd_callee__ inline void FinalizeIntraShifts(RegTensor<int32_t> &h, RegTensor<float> &offsets,
+                                               MaskReg &mask, uint16_t begin, uint16_t rows)
 {
-    RegTensor<int32_t> h;
-    RegTensor<float> offset;
-    const int32_t mid = 28 * (begin / 32) + 10 * ((rows - 1) / 8);
-    Duplicate(h, 20 * (row / 8) - 52 * (row / 32) - mid, mask);
-    Cast<float, int32_t, FINALIZE_SHIFT_CAST>(offset, h, mask);
-    Add(a, a, offset, mask);
-    Add(b, b, offset, mask);
+    RegTensor<int32_t> band, delta;
+    Arange(h, int32_t(0));
+    ShiftRights(band, h, int16_t(5), mask);
+    ShiftRights(h, h, int16_t(3), mask);
+    Muls(h, h, int32_t(20), mask);
+    Muls(band, band, int32_t(52), mask);
+    Sub(h, h, band, mask);
+    const int32_t mid = 28 * (begin / 32U) + 10 * ((rows - 1U) / 8U);
+    Adds(delta, h, -mid, mask);
+    Cast<float, int32_t, FINALIZE_SHIFT_CAST>(offsets, delta, mask);
 }
 
 template <typename BetaT>
@@ -589,24 +592,25 @@ __simd_vf__ inline void FinalizeStage5VF(
     MaskReg one = CreateMask<float, MaskPattern::VL1>();
     RegTensor<uint32_t> nzIndex;
     FinalizeLocalNzIndex(nzIndex, fpMask);
-    // h(j) = 20 * (j / 8) - 52 * (j / 32). Scale D by 2^(h(j)-h(i)-7).
-    RegTensor<uint32_t> col, band;
-    Arange(reinterpret_cast<RegTensor<int32_t> &>(col), int32_t(0));
-    ShiftRights(band, col, int16_t(5), fpMask);
-    ShiftRights(col, col, int16_t(3), fpMask);
-    Muls(col, col, uint32_t(20), fpMask);
-    Muls(band, band, uint32_t(52), fpMask);
-    Sub(col, col, band, fpMask);
+    RegTensor<float> offsets;
+    RegTensor<int32_t> h, base;
+    FinalizeIntraShifts(h, offsets, fpMask, rowBegin, rowEnd - rowBegin);
+    // Encode 2^(h[j]-h[i]-7) in the FP32 exponent field.
+    ShiftLefts(h, h, int16_t(23), fpMask);
+    Adds(base, h, int32_t((127 - 7) << 23), fpMask);
     for (uint16_t row = 0; row < validRows; ++row) {
+        RegTensor<uint32_t> index;
+        RegTensor<float> offset;
+        Duplicate(index, static_cast<uint32_t>(row), fpMask);
+        Gather(offset, offsets, index);
         const uint32_t matrixOffset =
             static_cast<uint32_t>(row) * KDA_FINALIZE_CHUNK;
         if (rowBegin == 0) {
             RegTensor<float> raw0;
             LoadAlign(raw0, dAkkRaw + matrixOffset);
-            RegTensor<uint32_t> bits;
-            const uint32_t shift = 20U * (row / 8U) - 52U * (row / 32U);
-            Adds(bits, col, 127U - 7U - shift, fpMask);
-            Muls(bits, bits, uint32_t(1U << 23), fpMask);
+            RegTensor<int32_t> bits;
+            Gather(bits, h, index);
+            Sub(bits, base, bits, fpMask);
             auto &factor = reinterpret_cast<RegTensor<float> &>(bits);
             Mul(raw0, raw0, factor, fpMask);
             Muls(raw0, raw0, -1.f, fpMask);
@@ -637,7 +641,8 @@ __simd_vf__ inline void FinalizeStage5VF(
         RegTensor<float> kNeg1;
         LoadIn<bfloat16_t, false>(kBf, k + vectorOffset);
         CastHalf2Float<bfloat16_t>(k0, k1, kBf, bfMask);
-        ShiftIntraGate(e0, e1, fpMask, row, rowBegin, rowEnd - rowBegin);
+        Add(e0, e0, offset, fpMask);
+        Add(e1, e1, offset, fpMask);
         // Only pack the causal K range read by the two band GEMMs.
         if (row < rowEnd) {
             Sub(kNeg0, center0, e0, fpMask);
@@ -697,6 +702,10 @@ __simd_vf__ inline void FinalizeStage7VF(
     RegTensor<float> center0;
     RegTensor<float> center1;
     LoadAlign<float, LoadDist::DIST_DINTLV_B32>(center0, center1, center);
+    // Stage7 uses band-local rows, so the band's constant shift cancels.
+    RegTensor<int32_t> h;
+    RegTensor<float> offsets;
+    FinalizeIntraShifts(h, offsets, fpMask, 0, validRows);
     for (uint16_t row = 0; row < validRows; ++row) {
         const uint32_t offset = static_cast<uint32_t>(row) * KDA_FINALIZE_DIM;
         RegTensor<float> raw0;
@@ -709,7 +718,12 @@ __simd_vf__ inline void FinalizeStage7VF(
             raw0, raw1, dqLocalRaw + offset);
         // Restore the band factor before combining gradients.
         LoadAlign<float, LoadDist::DIST_DINTLV_B32>(exp0, exp1, g + offset);
-        ShiftIntraGate(exp0, exp1, fpMask, row, 0, validRows);
+        RegTensor<uint32_t> index;
+        RegTensor<float> shift;
+        Duplicate(index, static_cast<uint32_t>(row), fpMask);
+        Gather(shift, offsets, index);
+        Add(exp0, exp0, shift, fpMask);
+        Add(exp1, exp1, shift, fpMask);
         Sub(exp0, exp0, center0, fpMask);
         Sub(exp1, exp1, center1, fpMask);
         Muls(exp0, exp0, KDA_FINALIZE_LN2, fpMask);
