@@ -45,4 +45,3 @@ class TestWindowAndState(unittest.TestCase):
                                         alpha[:,h:h+1],bounds,**flags) for h in range(2)]
                     torch.testing.assert_close(together,torch.cat(slices,1))
                     self.assertEqual(together.dtype,dtype)
-

@@ -4,7 +4,6 @@
 #include "triton.hpp"
 #include "gram_body.hpp"
 struct Addresses {GM_ADDR p[BufferCount];int f,h,bridgePanel,steps,conv,seed; GM_ADDR clocks; int debug; GM_ADDR extra[11]; int alphaBf16; int textStride[6]; int width,length,textSteps; float textScale;};
-#ifdef VDN_FRONTEND
 namespace Prelude {
 #if defined(__DAV_CUBE__)
 __aicore__ inline void Down(Addresses g);
@@ -13,7 +12,6 @@ __aicore__ inline void Up(Addresses g);
 __aicore__ inline void Gate(Addresses g,GM_ADDR delta);
 #endif
 }
-#endif
 namespace Front {
 using namespace AscendC;
 constexpr int S=405,D=128;
@@ -161,7 +159,7 @@ template<int Version> __aicore__ inline void ConvPipeline(Addresses g) {
     const int firstValues=(g.f+7)/8;
 #if defined(__DAV_VEC__)
     PackProjection(g,false,g.p[Packed],g.p[Filter]);
-#elif defined(VDN_FRONTEND)
+#else
     if constexpr(Version==11) Prelude::Up(g);
 #endif
     SyncAll<false>();
@@ -177,9 +175,7 @@ template<int Version> __aicore__ inline void ConvPipeline(Addresses g) {
         }
 #else
         if(wave==0){
-#ifdef VDN_FRONTEND
             if constexpr(Version==11) Prelude::Gate(g,g.p[First]);
-#endif
             PackProjection(g,true,packedV,filterV);
         }else{
             const int ready=wave-1;
@@ -202,7 +198,7 @@ template<int Version> __aicore__ inline void ConvPipeline(Addresses g) {
 template<int Version> __aicore__ inline void Prepare(Addresses g){
 #if defined(__DAV_VEC__)
     SeedBanks(g);
-#elif defined(VDN_FRONTEND)
+#else
     // Down and up share the two existing barriers preceding the first spatial tile.
     if constexpr(Version==11) Prelude::Down(g);
 #endif
@@ -231,21 +227,18 @@ template<int Version> __aicore__ inline void Prepare(Addresses g){
         SyncAll<false>();
     }
 #if defined(__DAV_VEC__)
-    if constexpr(Version<3) QueryFeatures(g,0,g.f);
     Mark(g,2,0);CastKeys(g);Mark(g,2,1);
 #elif defined(__DAV_CUBE__)
-    if constexpr(Version>=2){Mark(g,3,0);OriginalGramB::Run(g.p[Value],g.p[Key],g.p[B16],g.p[GramBT]);Mark(g,3,1);}
+    Mark(g,3,0);OriginalGramB::Run(g.p[Value],g.p[Key],g.p[B16],g.p[GramBT]);Mark(g,3,1);
 #endif
     SyncAll<false>();
 #if defined(__DAV_CUBE__)
-    if constexpr(Version<2){Mark(g,3,0);OriginalGramB::Run(g.p[Value],g.p[Key],g.p[B16],g.p[GramBT]);Mark(g,3,1);PipeBarrier<PIPE_ALL>();}
     Mark(g,5,0);OriginalGramA::Run(g.p[WK32],g.p[K32],g.p[GramA],g.p[GramAT]);Mark(g,5,1);
 #elif defined(__DAV_VEC__)
-    if constexpr(Version>=3){QueryFeatures(g,0,g.f);Mark(g,6,0);CastB(g);Mark(g,6,1);}
+    QueryFeatures(g,0,g.f);Mark(g,6,0);CastB(g);Mark(g,6,1);
 #endif
     SyncAll<false>();
 #if defined(__DAV_VEC__)
-    if constexpr(Version<3){Mark(g,6,0);CastB(g);Mark(g,6,1);}
     JyInit(0,nullptr,nullptr,g.p[GramA],g.p[NegativeMatrix],g.p[First],g.f*g.h,
            GetBlockNum()*GetSubBlockNum(),1,1,GetBlockIdx());
 #endif

@@ -3,10 +3,20 @@
 #define VDN_BRIDGE_VEC_H
 
 #include "kernel_operator.h"
-#include "../vdn_bridge/op_kernel/vdn_bridge_struct.h"
+#include <cstdint>
 #include <type_traits>
 
 namespace VdnBridgeKernel {
+
+constexpr int32_t HEAD_DIM = 128;
+constexpr int32_t TILE_ROWS = 64;
+struct VdnBridgeTilingData {
+    int64_t frames;
+    int64_t heads;
+    int64_t start;
+    int64_t count;
+};
+
 using namespace AscendC;
 
 template <typename Out>

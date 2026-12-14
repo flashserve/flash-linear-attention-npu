@@ -12,9 +12,8 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from scripts.cases import apply_short_conv, check, expected, make_case, on_device, short_conv_weights
-from fla_npu.ops.vdn import vdn_forward
-from fla_npu.ops.vdn.vdn_native import library
+from scripts.cases import check, projected_case
+from fla_npu.ops.vdn import vdn_forward_from_features
 
 
 @torch.inference_mode()
@@ -23,7 +22,8 @@ def main():
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--heads", type=int, nargs="+", default=[7])
     parser.add_argument("--frames", type=int, default=87)
-    parser.add_argument("--rule", choices=("vdn_solve", "newton_schulz"), default="newton_schulz")
+    parser.add_argument("--text-length", type=int, default=3797)
+    parser.add_argument("--deterministic", action="store_true")
     parser.add_argument("--repeats", type=int, default=31)
     parser.add_argument("--short-conv", nargs=2, type=int, metavar=("HEIGHT", "WIDTH"),
                         help="include released K/V short convolutions on this spatial grid")
@@ -36,32 +36,20 @@ def main():
     torch.npu.set_device(device)
     torch.npu.matmul.allow_hf32 = False
     torch.npu.conv.allow_hf32 = False
-    native = library(device) is not None
+    if not 0 <= options.text_length <= 65536:
+        parser.error("--text-length must be between 0 and 65536")
+    torch.use_deterministic_algorithms(options.deterministic)
     for heads in options.heads:
         grid = options.short_conv
-        tokens = grid[0] * grid[1] if grid else 405
-        cpu = make_case(options.frames, heads, tokens, torch.bfloat16)
-        weights = short_conv_weights(heads, torch.bfloat16) if grid else {}
-        on_npu = {key: tuple(w.to(device) for w in pair) for key, pair in weights.items()}
-        args = on_device(cpu, device)
-        tile = min(64, 1 << max(0, (512 // heads).bit_length() - 1))
+        args, kwargs, gold = projected_case(options.frames, heads, grid or (27, 15),
+                                            options.text_length, device, width=5376,
+                                            convolution=grid is not None)
 
         def call():
-            return vdn_forward(*args, delta_rule=options.rule, fuse_silu=True, fuse_qk_l2norm=True,
-                               frame_tile=tile, value_first=True, short_conv=on_npu, frame_size=grid)
+            return vdn_forward_from_features(*args, **kwargs)
 
-        # Head slices keep the independent CPU oracle within host memory for 56 heads.
-        actual = call().cpu()
-        for start in range(0, heads, 7):
-            sub = slice(start, min(start + 7, heads))
-            sliced = tuple(x[:, sub] if i < 5 else x[sub] if i == 6 else x
-                           for i, x in enumerate(cpu))
-            if grid:
-                channels = slice(start * 128, sub.stop * 128)
-                sub_weights = {key: tuple(w[channels] for w in pair) for key, pair in weights.items()}
-                sliced = apply_short_conv(sliced, grid, sub_weights)
-            check(actual[:, sub], expected(sliced))
-        del actual, cpu
+        check(call(), gold)
+        del gold
         for _ in range(8):
             call()
         torch.npu.synchronize(device)
@@ -75,8 +63,8 @@ def main():
             times.append((time.perf_counter_ns() - start) / 1e6)
             del result
         times.sort()
-        print(json.dumps(dict(frames=options.frames, heads=heads, frame_tile=tile, short_conv=grid,
-                              device=torch.npu.get_device_name(device), rule=options.rule, native=native,
+        print(json.dumps(dict(frames=options.frames, heads=heads, text_length=options.text_length, short_conv=grid,
+                              device=torch.npu.get_device_name(device), deterministic=options.deterministic,
                               repetitions=len(times), p10_ms=times[round(.1*(len(times)-1))],
                               p50_ms=statistics.median(times), p90_ms=times[round(.9*(len(times)-1))],
                               peak_allocated_mib=torch.npu.max_memory_allocated(device)/2**20,
@@ -86,4 +74,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

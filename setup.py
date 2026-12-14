@@ -255,9 +255,14 @@ def _check_ops_filter(ops_filter):
 
 
 def _build_run_package():
+    from build_vdn_pipeline import split_vdn_selection
+
     soc = get_soc()
-    ops_filter = os.getenv("FLA_NPU_OPS", "").strip()
+    selection = os.getenv("FLA_NPU_OPS", "").strip()
+    ops_filter, build_vdn = split_vdn_selection(selection)
     _check_ops_filter(ops_filter)
+    if selection and not ops_filter and build_vdn:
+        print("[fla-npu build] VDN is a standalone device payload; building the base OPP for this wheel.")
     build_out = REPO_ROOT / "build_out"
     if build_out.exists():
         shutil.rmtree(build_out)

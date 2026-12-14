@@ -3,7 +3,12 @@
 #define VDN_SCAN_CUBE_H
 
 #include "kernel_operator.h"
-#include "../vdn_scan_struct.h"
+#include <cstdint>
+
+struct VdnScanTilingData {
+    int32_t frames;
+    int32_t heads;
+};
 
 #if defined(__DAV_C220_CUBE__)
 #define MEMORY_BASE

@@ -1006,7 +1006,7 @@ define dso_local void @JyValue.vector(i64 %0, ptr addrspace(1) %1, ptr addrspace
   ret void
 }
 
-; Function Attrs: nounwind readnone 
+; Function Attrs: nounwind readnone
 declare i64 @llvm.hivm.GET.BLOCK.IDX() #2
 
 ; Function Attrs: nounwind
@@ -1021,7 +1021,7 @@ declare void @llvm.hivm.BARRIER(i64) #4
 ; Function Attrs: nounwind  inaccessiblememonly
 declare i64 @llvm.hivm.GET.CTRL() #4
 
-; Function Attrs: nounwind readnone 
+; Function Attrs: nounwind readnone
 declare i64 @llvm.hivm.SBITSET0(i64, i64) #2
 
 ; Function Attrs: nounwind  inaccessiblememonly

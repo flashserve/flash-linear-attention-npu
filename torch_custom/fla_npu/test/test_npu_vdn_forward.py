@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-3-Clause
-"""Public wheel smoke test for the video delta-network forward."""
+"""Public wheel smoke test for the fused video delta-network forward."""
 import os
 import unittest
 
@@ -7,26 +7,34 @@ import torch
 
 
 class TestVDNForward(unittest.TestCase):
-    def test_full_window_text_state(self):
+    @torch.inference_mode()
+    def test_full_window_projected_text(self):
         import torch_npu
-        from fla_npu.ops.vdn import vdn_forward
+        from fla_npu.ops.vdn import vdn_forward_from_features
 
         device = torch.device("npu", int(os.environ.get("TEST_DEVICE_ID", 0)))
         if "910B" not in torch.npu.get_device_name(device):
-            self.skipTest("validated on Ascend 910B")
+            self.skipTest("requires Ascend 910B")
+        for backend in (torch.npu.matmul, torch.npu.conv):
+            self.addCleanup(setattr, backend, "allow_hf32", backend.allow_hf32)
+            backend.allow_hf32 = False
         with torch.npu.device(device):
-            q = torch.ones(1, 1, 1, 128, device=device)
-            seed = torch.eye(128, device=device).unsqueeze(0)
-            beta = torch.zeros(1, 1, 1, device=device)
-            alpha = torch.full((1, 1, 128), 0.25, device=device)
-            bounds = torch.tensor([[0, 0]])
-            for rule in ("vdn_solve", "newton_schulz"):
-                with self.subTest(rule=rule):
-                    y = vdn_forward(q, torch.zeros_like(q), q, beta, alpha, bounds,
-                                    seed, delta_rule=rule)
-                    torch.testing.assert_close(y.cpu(), torch.full(q.shape, 0.5))
+            q = torch.zeros(1, 1, 1, 128, dtype=torch.bfloat16, device=device)
+            q[..., 0] = 1
+            beta = torch.ones(1, 1, 1, dtype=q.dtype, device=device)
+            zeros = lambda *shape: torch.zeros(shape, dtype=torch.float32, device=device)
+            out = vdn_forward_from_features(
+                q, q, q, beta, torch.tensor([[0, 0]]), frame_mean=zeros(1, 128),
+                down_weight=zeros(128, 128), up_weight=zeros(128, 128),
+                dt_bias=zeros(128), a_log=zeros(1), text_k=q[0], text_v=q[0],
+                text_beta=beta[0],
+            )
+        # Both window boundaries contribute 1/2 of the same seed. The one
+        # text key gives a diagonal Gram entry of 2 and a seed of SiLU(1)/4.
+        gold = torch.zeros(q.shape, dtype=q.dtype)
+        gold[..., 0] = torch.nn.functional.silu(torch.ones((), dtype=q.dtype)) * 0.25
+        torch.testing.assert_close(out.cpu(), gold, rtol=0, atol=0)
 
 
 if __name__ == "__main__":
     unittest.main()
-

@@ -8,20 +8,6 @@
 #include <future>
 
 namespace vdn_manual {
-constexpr const char* schema = "npu_vdn_pipeline("
-    "Tensor q, Tensor k, Tensor v, Tensor beta, "
-    "Tensor alpha, Tensor bounds, Tensor text, Tensor k_sp, "
-    "Tensor k_tm, Tensor v_sp, Tensor v_tm, Tensor conv_t, "
-    "Tensor gram_a_t, Tensor gram_b_t, Tensor(a!) packed, Tensor(a!) filter_buf, "
-    "Tensor(a!) conv_out, Tensor(a!) panel, Tensor(a!) k_time, Tensor(a!) v_time, "
-    "Tensor(a!) key, Tensor(a!) value, Tensor(a!) query, Tensor(a!) k32, "
-    "Tensor(a!) wk32, Tensor(a!) gram_a, Tensor(a!) b16, Tensor(a!) b32, "
-    "Tensor(a!) negative, Tensor(a!) first, Tensor(a!) inv, Tensor(a!) eye, "
-    "Tensor(a!) two_eye, Tensor(a!) work, Tensor(a!) trans, Tensor(a!) inj, "
-    "Tensor(a!) prefix, Tensor(a!) suffix, Tensor(a!) logs_tmp, Tensor(a!) logs, "
-    "Tensor(a!) state, Tensor(a!) out, "
-    "int frames, int heads, int bridge_panel, int steps, bool conv, bool seed, int stream, int cores=20) -> ()";
-
 constexpr const char* feature_schema =
     "npu_vdn_pipeline_from_features(Tensor q, Tensor k, Tensor v, Tensor beta, Tensor(a!) alpha, "
     "Tensor bounds, Tensor(a!) text, Tensor k_sp, Tensor k_tm, Tensor v_sp, Tensor v_tm, "
@@ -44,7 +30,7 @@ std::string dynamic_schema(const char* source) {
   return schema;
 }
 using FrontKernel = void (*)(void**,void**,int,int,int,int,int,int,int,int,float,void*,int,const int*,int);
-using Kernel = void (*)(void**, int, int, int, int, int, int, void*, int);
+
 
 void* load_kernel(const char* symbol, bool dynamic=false) {
   Dl_info info{};
@@ -60,11 +46,11 @@ void* load_kernel(const char* symbol, bool dynamic=false) {
   return kernel;
 }
 
-template<bool fromFeatures, bool dynamic=false>
+template<bool dynamic>
 void launch(StableIValue* stack, uint64_t inputs, uint64_t outputs) {
   using namespace fla_npu_stable::stable;
   using torch::stable::Tensor;
-  if (inputs != BufferCount + 8 + (fromFeatures ? 14 : 0) || outputs != 0)
+  if (inputs != BufferCount + 8 + 14 || outputs != 0)
     throw std::invalid_argument("invalid VDN pipeline schema");
   const auto axis0 = unbox<int64_t>(stack[BufferCount]), axis1 = unbox<int64_t>(stack[BufferCount+1]);
   std::optional<Tensor> query;
@@ -97,8 +83,8 @@ void launch(StableIValue* stack, uint64_t inputs, uint64_t outputs) {
       matrices,matrices,square,square,cores*6*square,matrices,matrices,bank,bank,
       3*fh*dim,(f+1)*h*dim,matrices,features};
   if constexpr(dynamic){
-    const int64_t length=fromFeatures?unbox<int64_t>(stack[BufferCount+20]):0;
-    const int64_t width=fromFeatures?unbox<int64_t>(stack[BufferCount+19]):0;
+    const int64_t length=unbox<int64_t>(stack[BufferCount+20]);
+    const int64_t width=unbox<int64_t>(stack[BufferCount+19]);
     if(length<0 || length>65536 || width<0 || width>65536)throw std::invalid_argument("invalid frontend size");
     const int64_t ft=panel*h*tokens*128, mx=panel*h*square, tx=length*128;
     counts[ConvT]=counts[GramBT]=counts[Filter]=counts[ConvOut]=0;
@@ -106,7 +92,7 @@ void launch(StableIValue* stack, uint64_t inputs, uint64_t outputs) {
     counts[Packed]=length;
     counts[Panel]=conv?std::min(f,panel+4)*h*tokens*128:0;
     counts[Key]=counts[Value]=counts[Query]=counts[WK32]=std::max(ft,tx);
-    counts[K32]=std::max(counts[WK32],fromFeatures?((f+128)*width+h*square+h*128+h+40):int64_t(0));
+    counts[K32]=std::max(counts[WK32],(f+128)*width+h*square+h*128+h+40);
     for(int i:{GramA,B16,B32,NegativeMatrix,First,Inv,State})counts[i]=mx;
   }
   const int bf = aoti_torch_dtype_bfloat16(), fp = aoti_torch_dtype_float32();
@@ -114,7 +100,7 @@ void launch(StableIValue* stack, uint64_t inputs, uint64_t outputs) {
   const std::array<int,BufferCount> types = {bf,bf,bf,bf,fp,i64,fp,bf,bf,bf,bf,u8,u8,u8,
       bf,bf,bf,bf,bf,bf,bf,bf,bf,fp,fp,fp,bf,fp,fp,fp,fp,fp,fp,fp,fp,fp,fp,fp,fp,fp,bf,bf};
   std::vector<Tensor> owners;
-  owners.reserve(BufferCount + (fromFeatures ? 11 : 0));
+  owners.reserve(BufferCount + 11);
   std::array<void*,BufferCount> ptrs{}, bases{};
   TensorMeta anchor;
   for (int i=0; i<BufferCount; ++i) {
@@ -153,7 +139,7 @@ void launch(StableIValue* stack, uint64_t inputs, uint64_t outputs) {
   int64_t width=0, length=0, iterations=0;
   double scale=0;
   int alphaBf16=0;
-  if constexpr(fromFeatures) {
+  {
     constexpr int first = BufferCount + 8;
     width=unbox<int64_t>(stack[first+11]);length=unbox<int64_t>(stack[first+12]);
     iterations=unbox<int64_t>(stack[first+13]);scale=2.0 / (2.0 + length);
@@ -221,13 +207,10 @@ void launch(StableIValue* stack, uint64_t inputs, uint64_t outputs) {
       using Fn=void(*)(void**,void**,int,int,int,int,int,int,int,int,float,float,int,int,int,float,void*,int,const int*,int);
       static const auto kernel=reinterpret_cast<Fn>(load_kernel("vdn_dynamic_forward",true));
       const double c=2.0/(2.0+(tokens<=405?405.0:tokens*(33.0/32.0)));
-      kernel(ptrs.data(),fromFeatures?extra.data():nullptr,f,h,panel,steps,conv,seed,gh,gw,2*c,-c*c,width,length,iterations,scale,reinterpret_cast<void*>(stream),cores,strides.data(),alphaBf16);
-    } else if constexpr(fromFeatures) {
+      kernel(ptrs.data(),extra.data(),f,h,panel,steps,conv,seed,gh,gw,2*c,-c*c,width,length,iterations,scale,reinterpret_cast<void*>(stream),cores,strides.data(),alphaBf16);
+    } else {
       static const auto kernel=reinterpret_cast<FrontKernel>(load_kernel("vdn_forward_pipeline_from_features"));
       kernel(ptrs.data(),extra.data(),f,h,panel,steps,conv,width,length,iterations,static_cast<float>(scale),reinterpret_cast<void*>(stream),cores,strides.data(),alphaBf16);
-    } else {
-      static const auto kernel=reinterpret_cast<Kernel>(load_kernel("vdn_forward_pipeline_v2"));
-      kernel(ptrs.data(),f,h,panel,steps,conv,seed,reinterpret_cast<void*>(stream),cores);
     }
     return 0;
   };

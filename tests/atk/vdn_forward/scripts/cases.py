@@ -24,10 +24,6 @@ def make_case(frames, heads, tokens, dtype, *, text=True, strided=True, seed=431
     return q, k, v, beta, alpha, bounds, state
 
 
-def on_device(case, device):
-    return tuple(x.to(device) if i != 5 and x is not None else x for i, x in enumerate(case))
-
-
 def check(actual, expected):
     if actual.shape != expected.shape or actual.dtype != expected.dtype:
         raise AssertionError("public output must preserve the feature shape and dtype")
@@ -77,3 +73,43 @@ def apply_short_conv(case, frame_size, weights):
             accum = (accum.float() + product.float()).to(dtype)
         prepared[idx] = accum
     return prepared
+
+def projected_case(frames, heads, grid, length, device, *, width=128, convolution=True,
+                   seed=714, frame_tile=None):
+    """Build public inputs and an independent CPU result for the fused entry."""
+    rng = torch.Generator().manual_seed(seed)
+    def sample(*shape):
+        return torch.randn(shape, generator=rng)
+    bf = torch.bfloat16
+    case = list(make_case(frames, heads, grid[0] * grid[1], bf, seed=seed, text=False))
+    # A single excluded frame leaves non-trivial exterior states in short clips.
+    case[5] = torch.arange(frames)[:, None].expand(frames, 2).contiguous()
+    mean = sample(frames, width)
+    down = (sample(128, width) * 0.015).to(bf)
+    up = (sample(heads * 128, 128) * 0.08).to(bf)
+    bias = sample(heads * 128) - 4
+    rate = sample(heads)
+    delta = torch.nn.functional.linear(torch.nn.functional.linear(mean, down.float()), up.float()) + bias
+    case[4] = torch.exp(-rate.exp()[None, :, None] * torch.nn.functional.softplus(delta.reshape(frames, heads, 128)))
+    kwargs = dict(frame_mean=mean.to(device), down_weight=down.to(device), up_weight=up.to(device),
+                  dt_bias=bias.to(device), a_log=rate.to(device), frame_tile=frame_tile)
+    if length:
+        packed = sample(length, heads, 3, 128).to(bf)
+        gates = sample(length, heads + 2).sigmoid().to(bf)
+        key, value, gate = packed[:, :, 0], packed[:, :, 2], gates[:, 1:heads + 1]
+        key = torch.nn.functional.normalize(torch.nn.functional.silu(key), dim=-1, eps=1e-6).transpose(0, 1)
+        value = (torch.nn.functional.silu(value) * gate.unsqueeze(-1)).transpose(0, 1)
+        k = key.float()
+        gram = (k * gate.T.float().unsqueeze(-1)).mT @ k
+        matrix = torch.eye(128) + 0.5 * (gram + gram.mT)
+        cross = (value.float().mT @ k).to(bf).float()
+        case[6] = 0.5 * torch.linalg.solve(matrix.mT, cross.mT).mT
+        packed = packed.to(device)
+        gates = gates.to(device)
+        kwargs.update(text_k=packed[:, :, 0], text_v=packed[:, :, 2], text_beta=gates[:, 1:heads + 1])
+    weights = short_conv_weights(heads, bf) if convolution else {}
+    if convolution:
+        kwargs.update(frame_size=grid, short_conv={
+            name: tuple(t.to(device) for t in pair) for name, pair in weights.items()})
+    args = (*[t.to(device) for t in case[:4]], case[5])
+    return args, kwargs, expected(apply_short_conv(case, grid, weights) if convolution else case)

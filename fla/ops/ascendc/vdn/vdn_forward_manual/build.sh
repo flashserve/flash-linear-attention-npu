@@ -8,6 +8,6 @@ mkdir -p "$2/manual_tiling"
 cp "$out/build/libvdn_pipeline_device.so" "$2/"
 cp "$out/build/libvdn_dynamic_device.so" "$2/"
 cp "$src"/tiling/{a,b,c}-85-7.bin "$2/manual_tiling/"
-if nm -D --defined-only "$out/build/libvdn_pipeline_device.so" | grep ' vdn_forward_pipeline_from_features$' >/dev/null; then
-    grep "^Version=" "$ASCEND_HOME_PATH/compiler/version.info" > "$2/manual_tiling/frontend.version"
-fi
+nm -D --defined-only "$out/build/libvdn_pipeline_device.so" | grep ' vdn_forward_pipeline_from_features$' >/dev/null
+nm -D --defined-only "$out/build/libvdn_dynamic_device.so" | grep ' vdn_dynamic_forward$' >/dev/null
+grep "^Version=" "$ASCEND_HOME_PATH/compiler/version.info" > "$2/manual_tiling/frontend.version"

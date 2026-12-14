@@ -1,4 +1,8 @@
 cmake_minimum_required(VERSION 3.16)
+# This standalone payload is built by the wheel staging step, outside the OPP.
+if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+  return()
+endif()
 find_package(ASC REQUIRED)
 project(vdn_forward_manual LANGUAGES ASC CXX)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -41,18 +45,16 @@ target_link_libraries(vdn_pipeline_device PRIVATE ascendcl)
 
 target_include_directories(vdn_pipeline_device PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../torch_custom/fla_npu/csrc/include")
 
-find_program(VDN_OPC opc)
-if(VDN_OPC AND EXISTS "$ENV{ASCEND_HOME_PATH}/opp/built-in/op_impl/ai_core/tbe/impl/ops_legacy/dynamic/mat_mul.py")
-  set(frontend_header "${CMAKE_CURRENT_BINARY_DIR}/prelude_native.hpp")
-  add_custom_command(OUTPUT "${frontend_header}"
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/frontend_codegen.py"
-            "${CMAKE_CURRENT_BINARY_DIR}/frontend_codegen" "${frontend_header}"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/frontend_codegen.py" VERBATIM)
-  add_custom_target(vdn_frontend DEPENDS "${frontend_header}")
-  add_dependencies(vdn_pipeline_device vdn_frontend)
-  target_include_directories(vdn_pipeline_device PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-  target_compile_definitions(vdn_pipeline_device PRIVATE VDN_FRONTEND=1)
-endif()
+find_program(VDN_OPC opc REQUIRED)
+set(frontend_header "${CMAKE_CURRENT_BINARY_DIR}/prelude_native.hpp")
+add_custom_command(OUTPUT "${frontend_header}"
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/frontend_codegen.py"
+          "${CMAKE_CURRENT_BINARY_DIR}/frontend_codegen" "${frontend_header}"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/frontend_codegen.py" VERBATIM)
+add_custom_target(vdn_frontend DEPENDS "${frontend_header}")
+add_dependencies(vdn_pipeline_device vdn_frontend)
+target_include_directories(vdn_pipeline_device PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+
 
 # Isolate runtime geometry so compiling it cannot change the established 405-token kernels.
 set(dynamic_ir "${CMAKE_CURRENT_BINARY_DIR}/JyInitDynamic.ll")
@@ -73,8 +75,5 @@ target_include_directories(vdn_dynamic_device PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../third_party/catlass/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../torch_custom/fla_npu/csrc/include")
 target_link_libraries(vdn_dynamic_device PRIVATE ascendcl)
-if(TARGET vdn_frontend)
-  add_dependencies(vdn_dynamic_device vdn_frontend)
-  target_include_directories(vdn_dynamic_device PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-  target_compile_definitions(vdn_dynamic_device PRIVATE VDN_FRONTEND=1)
-endif()
+add_dependencies(vdn_dynamic_device vdn_frontend)
+target_include_directories(vdn_dynamic_device PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")

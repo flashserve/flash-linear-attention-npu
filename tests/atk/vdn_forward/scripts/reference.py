@@ -50,4 +50,3 @@ def reference(q, k, v, beta, alpha, bounds, text_state=None, *, silu=False, qk_l
         state = (lhs + rhs).to(q.dtype).float()
         out.append((q[t].float() @ state.mT).to(q.dtype))
     return torch.stack(out)
-

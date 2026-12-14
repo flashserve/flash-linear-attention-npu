@@ -15,17 +15,16 @@ _LIBRARY = _PACKAGE / "libvdn_pipeline_device.so"
 _HAS_KERNEL = _LIBRARY.is_file()
 
 
-@lru_cache(maxsize=2)
-def _dynamic_available(from_features):
-    name = "npu_vdn_pipeline_from_features_dynamic" if from_features else "npu_vdn_pipeline_dynamic"
+@lru_cache(maxsize=1)
+def _dynamic_available():
     if not _HAS_KERNEL:
         return False
     try:
         _stable.load()
         library = ctypes.CDLL(str(_PACKAGE/"libvdn_dynamic_device.so"))
         return (hasattr(library, "vdn_dynamic_forward")
-                and (not from_features or (_PACKAGE/"manual_tiling"/"frontend.version").is_file())
-                and hasattr(_stable._dispatcher(), name))
+                and (_PACKAGE / "manual_tiling" / "frontend.version").is_file()
+                and hasattr(_stable._dispatcher(), "npu_vdn_pipeline_from_features_dynamic"))
     except (OSError, RuntimeError):
         return False
 
@@ -97,76 +96,78 @@ def _matches(tensor, device, dtype, shape):
             and not tensor.is_neg() and not tensor.is_conj())
 
 
-def try_forward(q, k, v, beta, alpha, bounds, text_state, *, delta_rule, fuse_silu,
-                fuse_qk_l2norm, short_conv, frame_size, frame_tile, pad_tail, value_first, frontend=None):
+def _default_frame_tile(q):
+    # Cap the BF16 feature and FP32 square-matrix scratch per panel.
+    _, heads, tokens, dim = q.shape
+    feature_bytes = heads * tokens * dim * q.element_size()
+    max_feature_frames = max(1, (128 * 2**20) // feature_bytes)
+    max_matrix_frames = max(1, (32 * 2**20) // (heads * dim * dim * 4))
+    limit = min(32, max_feature_frames, max_matrix_frames)
+    return 1 << (limit.bit_length() - 1)
+
+
+def forward(q, k, v, beta, alpha, bounds, text_state, *, short_conv, frame_size, frame_tile, frontend):
     frames, heads, tokens, dim = q.shape
-    if (not _HAS_KERNEL or not (1 <= frames <= 1024 and 1 <= heads <= 64) or tokens < 1 or dim != 128
-            or delta_rule != "newton_schulz" or not (fuse_silu and fuse_qk_l2norm and pad_tail)
-            or frame_tile < 1 or frame_tile & (frame_tile - 1)
-            or torch.npu.matmul.allow_hf32
-            or torch.npu.conv.allow_hf32 or torch.npu.is_current_stream_capturing()
-            or "910B" not in torch.npu.get_device_name(q.device)):
-        return None
     device, bf = q.device, torch.bfloat16
-    if not all(x.ndim == 4 and _matches(x.transpose(1, 2), device, bf, (frames,tokens,heads,dim))
+    if not all(x.ndim == 4 and _matches(x.transpose(1, 2), device, bf, (frames, tokens, heads, dim))
                for x in (q, k, v)):
-        return None
-    if (not _matches(beta, device, bf, (frames, heads, tokens))
-            or not _matches(alpha, device, torch.float32, (frames, heads, dim))
-            or bounds.shape != (frames, 2) or bounds.device.type != "cpu" or bounds.dtype != torch.int64
-            or (text_state is not None and not _matches(text_state, device, torch.float32, (heads, dim, dim)))):
-        return None
+        raise ValueError("Q/K/V must be aligned BF16 views of contiguous [F,S,H,128] on the video device")
+    if not _matches(beta, device, bf, (frames, heads, tokens)):
+        raise ValueError("beta must be aligned contiguous BF16 [F,H,S] on the video device")
+    if bounds.shape != (frames, 2) or bounds.device.type != "cpu" or bounds.dtype != torch.int64:
+        raise ValueError("bounds must be CPU int64 [F,2]")
 
     weights = short_conv or {}
-    grid = tuple(frame_size or ()) if weights else (1, tokens)
+    if frame_size is not None:
+        grid = tuple(frame_size)
+        if (len(grid) != 2 or any(type(axis) is not int or axis < 1 for axis in grid)
+                or grid[0] * grid[1] != tokens):
+            raise ValueError("frame_size must be a positive (height, width) pair with height*width=S")
     if weights:
-        if set(weights) != {"k", "v"} or len(grid) != 2 or min(grid) < 1 or grid[0] * grid[1] != tokens:
-            return None
+        if set(weights) != {"k", "v"} or frame_size is None:
+            raise ValueError("short_conv requires K and V weights and frame_size=(height, width)")
         for pair in weights.values():
-            if (len(pair) != 2 or not _matches(pair[0], device, bf, (heads*dim, 1, 5, 5))
-                    or not _matches(pair[1], device, bf, (heads*dim, 5))):
-                return None
-    tensors = [q,k,v,beta,alpha,*(w for pair in weights.values() for w in pair)]
-    if text_state is not None:
-        tensors.append(text_state)
-    if torch.is_grad_enabled() and any(t.requires_grad for t in tensors):
-        return None
-    # The device code directly consumes base-format, physically contiguous storage.
+            if (len(pair) != 2 or not _matches(pair[0], device, bf, (heads * dim, 1, 5, 5))
+                    or not _matches(pair[1], device, bf, (heads * dim, 5))):
+                raise ValueError("short_conv requires aligned contiguous BF16 [H*128,1,5,5] and [H*128,5] weights")
+
+    else:
+        grid = (1, tokens)
+
     import torch_npu
+    tensors = [q, k, v, beta, *(w for pair in weights.values() for w in pair)]
     if any(torch_npu.get_npu_format(t) not in (0, 2) for t in tensors):
-        return None
-    cores, vectors = _core_counts(q.device)
+        raise ValueError("VDN video inputs and convolution weights require base NPU format (0 or 2)")
+    cores, vectors = _core_counts(device)
     if cores not in (20, 24) or vectors != 2 * cores:
-        return None
-    # A small final bmm can tile Gram A along M/K differently from the full batch.
-    # Use the reference frame plan's padded batch size to preserve its FP32 sum order.
+        raise RuntimeError("VDN requires a 20/40 or 24/48 AIC/AIV configuration")
+
+    # The short tail must retain the native FP32 Gram reduction order.
     tail = (frames - 1) % frame_tile + 1
     padded_tail = 1 << (tail - 1).bit_length()
     legacy = (64 <= frames <= 96 and 4 <= heads <= 16 and tokens == 405
               and frame_tile in (32, 64) and frame_tile * heads <= 512 and padded_tail * heads >= cores
-              and (not weights or grid in ((27, 15), (15, 27)))
-              and (frontend is None or frontend[8].numel() > 0))
+              and (not weights or grid in ((27, 15), (15, 27))) and frontend[8].numel() > 0)
     if legacy:
-        return _launch(q,k,v,beta,alpha,bounds,text_state,weights,frame_tile,cores,
-                       grid if weights else (27,15),frontend)
-    if not _dynamic_available(frontend is not None):
-        return None
+        return _launch(q, k, v, beta, alpha, bounds, text_state, weights, frame_tile, cores,
+                       grid if weights else (27, 15), frontend)
+    if not _dynamic_available():
+        raise RuntimeError("the dynamic VDN frontend payload is required for this configuration")
 
-    from .forward import _default_frame_tile
-    panel = min(frames, frame_tile, _default_frame_tile(q, "newton_schulz"))
+    panel = min(frames, frame_tile, _default_frame_tile(q))
     addressable = (2**31 - 1) // (heads * tokens * dim)
     if addressable < frames:
         panel = min(panel, addressable - (4 if weights else 0))
     if panel < 1:
-        return None
-    if frontend is not None and frontend[8].numel():
+        raise ValueError("VDN feature tile with its convolution halo exceeds 32-bit element indexing")
+    if frontend[8].numel():
         # Native frontend tables target the legacy device implementation.
         empty = torch.empty(0, device=device, dtype=torch.uint8)
         frontend = (*frontend[:8], empty, empty, empty, *frontend[11:])
-    return _launch(q,k,v,beta,alpha,bounds,text_state,weights,panel,cores,grid,frontend,dynamic=True)
+    return _launch(q, k, v, beta, alpha, bounds, text_state, weights, panel, cores, grid, frontend, dynamic=True)
 
 
-def _launch(q, k, v, beta, alpha, bounds, text_state, weights, tile, cores, frame_size, frontend=None,
+def _launch(q, k, v, beta, alpha, bounds, text_state, weights, tile, cores, frame_size, frontend,
             dynamic=False):
     f, h, s, d = q.shape
     if f <= 96:
@@ -193,14 +194,10 @@ def _launch(q, k, v, beta, alpha, bounds, text_state, weights, tile, cores, fram
         tables = _tiling(q.device, f, h, cores, stream, frame_size)
     inputs = [q,k,v,beta,alpha,bounds.contiguous().to(q.device),text_state if text_state is not None else q,
               *weights.get("k",(q,q)),*weights.get("v",(q,q)),*tables]
-    op = "npu_vdn_pipeline_from_features" if frontend is not None else "npu_vdn_pipeline"
     if dynamic:
-        length = frontend[12] if frontend is not None else 0
+        width, length = frontend[11:13]
         volume = max(tile*h*s*d, length*d)
-        key_volume = volume
-        if frontend is not None:
-            width = frontend[11]
-            key_volume = max(volume, (f + d)*width + h*d*d + h*d + h + 40)
+        key_volume = max(volume, (f + d)*width + h*d*d + h*d + h + 40)
         planes = min(f, tile + 4)*h*s*d if weights else 0
         time_weights = 5*h*d if weights else 0
         block_matrices = (tile,h,d,d)
@@ -213,9 +210,9 @@ def _launch(q, k, v, beta, alpha, bounds, text_state, weights, tile, cores, fram
             fp(f+1,h,d,d), fp(f+1,h,d,d), fp(3,f,h,d), fp(f+1,h,d),
             bf(*block_matrices), bf(f,h,s,d),
         ]
-        _stable._op(op + "_dynamic")(*inputs, *workspace, *frame_size, tile, video_schedule(s)[1]-1,
+        _stable._op("npu_vdn_pipeline_from_features_dynamic")(*inputs, *workspace, *frame_size, tile, video_schedule(s)[1]-1,
                                     bool(weights), text_state is not None, stream, cores,
-                                    *(frontend or ()))
+                                    *frontend)
         return workspace[-1]
     if weights:
         spatial_shape = (f*h*s*d,)  # flat GM storage for the packed 5HD panel
@@ -231,6 +228,6 @@ def _launch(q, k, v, beta, alpha, bounds, text_state, weights, tile, cores, fram
     ])
     groups = 4 if h <= 8 else 2
     panel = 4 * ((f + 2 * groups) // (4 * groups))
-    _stable._op(op)(*inputs, *workspace, f, h, panel, ITERATIONS - 1,
-                    bool(weights), text_state is not None, stream, cores, *(frontend or ()))
+    _stable._op("npu_vdn_pipeline_from_features")(*inputs, *workspace, f, h, panel, ITERATIONS - 1,
+                    bool(weights), text_state is not None, stream, cores, *frontend)
     return workspace[-1]

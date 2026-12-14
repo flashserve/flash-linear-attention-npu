@@ -33,11 +33,9 @@ __aicore__ inline void DynamicFeatures(Addresses g, DynamicGeometry shape,int fi
 #endif
     SyncAll<false>();
 #if defined(__DAV_CUBE__)
-#ifdef VDN_FRONTEND
     if (g.p[GramAT] && count == (g.f-1)%shape.tile+1) {
         TextA::Run(g.p[WK32], g.p[K32], g.p[GramA], g.p[GramAT]);
     } else
-#endif
     {
         VdnDynamic::Gram<float>(g.p[WK32],g.p[K32],g.p[GramA],count*h,s);
     }
@@ -50,7 +48,6 @@ __aicore__ inline void DynamicFeatures(Addresses g, DynamicGeometry shape,int fi
 #endif
     SyncAll<false>();
 }
-#ifdef VDN_FRONTEND
 __aicore__ inline void DynamicPrelude(Addresses g) {
     Prelude::CastAlphaInputs(g);
 #if defined(__DAV_CUBE__)
@@ -122,13 +119,9 @@ __aicore__ inline void DynamicPrelude(Addresses g) {
         SyncAll<false>();
     }
 }
-#endif
-template<bool frontend>
 __global__ __aicore__ __mix__(1,2) void VdnDynamicForward(Addresses g,DynamicGeometry shape){
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-#ifdef VDN_FRONTEND
-    if constexpr(frontend) DynamicPrelude(g);
-#endif
+    DynamicPrelude(g);
 #if defined(__DAV_VEC__)
     Front::SeedBanks(g);
 #endif
@@ -174,14 +167,8 @@ extern "C" void vdn_dynamic_forward(void** buf,void** ext,int f,int h,int tile,i
     for(int i=0;i<BufferCount;++i) g.p[i]=(GM_ADDR)buf[i];
     g.f=f;g.h=h;g.steps=steps;g.conv=conv;g.seed=seed;g.width=width;g.length=length;g.textSteps=textSteps;g.textScale=textScale;
     DynamicGeometry shape{gh*gw,gh,gw,tile,twiceScale,negativeScaleSquared};
-#ifdef VDN_FRONTEND
-    if(ext){
-        for(int j=0;j<11;++j) g.extra[j]=(GM_ADDR)ext[j];
-        for(int j=0;j<6;++j) g.textStride[j]=strides[j];
-        g.alphaBf16=alphaBf16;
-        VdnDynamicForward<true><<<cores,nullptr,stream>>>(g,shape);
-        return;
-    }
-#endif
-    VdnDynamicForward<false><<<cores,nullptr,stream>>>(g,shape);
+    for (int i = 0; i < 11; ++i) g.extra[i] = (GM_ADDR)ext[i];
+    for (int i = 0; i < 6; ++i) g.textStride[i] = strides[i];
+    g.alphaBf16 = alphaBf16;
+    VdnDynamicForward<<<cores,nullptr,stream>>>(g,shape);
 }
