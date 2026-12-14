@@ -700,11 +700,12 @@ __aicore__ inline void DispatchStage5VF(uint16_t rowBegin, Args... args)
 // Stage7 consumes the FP32 Cube result, writes the final BF16 dq, and updates
 // dg_base in FP32 for the later K and gate stages.  The band factor is
 // computed once and retained in the band-local scratch for Stage9.
+template <bool HAS_QK_L2_NORM>
 __simd_vf__ inline void FinalizeStage7VF(
     __ubuf__ bfloat16_t *dqOut, __ubuf__ float *dgBase,
     __ubuf__ float *dqLocalRaw, __ubuf__ float *dqBase,
     __ubuf__ float *g, __ubuf__ float *center, __ubuf__ bfloat16_t *q,
-    __ubuf__ float *qRstd, uint32_t hasQkL2Norm, uint16_t validRows,
+    __ubuf__ float *qRstd, uint16_t validRows,
     __ubuf__ float *diagonal, __ubuf__ bfloat16_t *k, __ubuf__ float *bandExp)
 {
     LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
@@ -783,7 +784,7 @@ __simd_vf__ inline void FinalizeStage7VF(
         Add(dq0, dq0, k0, fpMask);
         Add(dq1, dq1, k1, fpMask);
 
-        if (hasQkL2Norm != 0U) {
+        if constexpr (HAS_QK_L2_NORM) {
             RegTensor<float> dot;
             RegTensor<float> rstd;
             Mul(product0, dq0, q0, fpMask);
@@ -806,6 +807,16 @@ __simd_vf__ inline void FinalizeStage7VF(
         RegTensor<bfloat16_t> packed;
         FinalizeCastBf16(packed, dq0, dq1, fpMask);
         StoreAlign(dqOut + offset, packed, bfMask);
+    }
+}
+
+template <typename... Args>
+__aicore__ inline void DispatchStage7VF(bool hasQkL2Norm, Args... args)
+{
+    if (hasQkL2Norm) {
+        FinalizeStage7VF<true>(args...);
+    } else {
+        FinalizeStage7VF<false>(args...);
     }
 }
 
@@ -1783,7 +1794,7 @@ private:
         AscendC::CrossCoreWaitFlag<KDA_FINALIZE_CROSS_MODE, PIPE_V>(
             KDA_FINALIZE_DQ_LOCAL_READY_BASE + slot);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[slot]);
-        FinalizeStage7VF(
+        DispatchStage7VF(tiling_->hasQkL2Norm != 0U,
             reinterpret_cast<__ubuf__ bfloat16_t *>(dqOut.GetPhyAddr()),
             reinterpret_cast<__ubuf__ float *>(dg[offset].GetPhyAddr()),
             reinterpret_cast<__ubuf__ float *>(result.GetPhyAddr()),
@@ -1791,7 +1802,7 @@ private:
             reinterpret_cast<__ubuf__ float *>(g.GetPhyAddr()),
             reinterpret_cast<__ubuf__ float *>(center.GetPhyAddr()),
             reinterpret_cast<__ubuf__ bfloat16_t *>(q.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float *>(qRstd.GetPhyAddr()), tiling_->hasQkL2Norm, rows,
+            reinterpret_cast<__ubuf__ float *>(qRstd.GetPhyAddr()), rows,
             reinterpret_cast<__ubuf__ float *>(diagonal.GetPhyAddr()),
             reinterpret_cast<__ubuf__ bfloat16_t *>(k.GetPhyAddr()),
             reinterpret_cast<__ubuf__ float *>(bandExp.GetPhyAddr()));
