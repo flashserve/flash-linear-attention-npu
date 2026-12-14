@@ -101,7 +101,7 @@ class FunctionApi(BaseApi):
                     'not_divisible': 'GVA_HEAD_NOT_DIVISIBLE',
                     'qk_mismatch': 'GVA_QK_HEAD_MISMATCH',
                     'single_rstd': 'q_rstd and k_rstd must appear together',
-                    'v_rank': 'GVA_V_RANK_MISMATCH',
+                    'v_rank': 'dense/varlen rank does not match KernelC contract',
                 }[negative]
                 if expected not in message:
                     raise AssertionError(f'{negative}: expected {expected}, actual={message}') from error
