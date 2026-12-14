@@ -142,7 +142,7 @@ def check_backward(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht,
     h0_npu = h0.to(device) if h0 is not None else None
     dht_npu = dht.to(device) if dht is not None else None
     cumsum_npu, a_npu = cumsum.float().to(device), a.to(dtype).to(device)
-    if chunk_size == 32:
+    if chunk_size in (16, 32):
         _, _, cumsum_npu, a_npu, *_ = npu_chunk_gated_delta_rule_fwd(
             *qkv, g.to(device), beta_npu, layout=layout, scale=scale, chunk_size=chunk_size,
             initial_state=h0_npu, output_final_state=True, disable_recompute=True,
@@ -169,7 +169,7 @@ def check_backward(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht,
     for name, result, target in zip(BACKWARD_THRESHOLDS, actual, expected):
         error = (result.cpu().double() - target).square().mean().sqrt()
         scale_ref = target.square().mean().sqrt() + 1e-8
-        if chunk_size == 32:
+        if chunk_size in (16, 32):
             limit = 0.01 if name in ("dg", "dbeta") else 0.005
             if target.count_nonzero() == 0:
                 torch.testing.assert_close(result.cpu().double(), target, atol=1e-7, rtol=0)
@@ -212,18 +212,21 @@ def test_backward_c64_bf16_dbeta_preserves_state_product():
 
 @pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="set GDN_TEST_DEVICE for NPU execution")
 @pytest.mark.parametrize("layout", ["BSND", "BNSD"])
-@pytest.mark.parametrize("tokens,hv,has_state,has_dht", [
-    (1, 2, False, False), (31, 4, True, False), (32, 2, False, True), (33, 4, True, True),
-    (63, 4, False, False), (64, 2, True, False), (65, 4, False, True), (129, 2, True, True),
+@pytest.mark.parametrize("chunk,tokens,hv,has_state,has_dht", [
+    (c, *case) for c in (16, 32) for case in (
+        (1, 2, False, False), (c-1, 4, True, False), (c, 2, False, True), (c+1, 4, True, True),
+        (63, 4, False, False), (64, 2, True, False), (65, 4, False, True), (129, 2, True, True),
+    )
 ])
-def test_backward_c32_fp32(layout, tokens, hv, has_state, has_dht):
+def test_backward_c32_fp32(layout, tokens, hv, has_state, has_dht, chunk):
     check_backward(32, layout, tokens, 2, hv, None, has_state, has_dht,
-                   torch.float32, torch.float32, torch.float32, chunk_size=32)
+                   torch.float32, torch.float32, torch.float32, chunk_size=chunk)
 
 
 @pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="set GDN_TEST_DEVICE for NPU execution")
 @pytest.mark.parametrize("with_state", [False, True])
-def test_backward_c32_parallel_scan(with_state):
+@pytest.mark.parametrize("chunk", [16, 32])
+def test_backward_c32_parallel_scan(with_state, chunk):
     """An extra zero token forces serial execution and leaves the terminal state unchanged."""
     import torch_npu
     from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_bwd, npu_chunk_gated_delta_rule_fwd
@@ -242,7 +245,7 @@ def test_backward_c32_parallel_scan(with_state):
     def run(extra):
         inputs = [torch.cat((x, torch.zeros_like(x[:, :extra])), dim=1).to(device)
                   for x in (q, k, v, g, beta, do)]
-        opts = dict(scale=0.1, chunk_size=32, initial_state=h0, layout="BSND")
+        opts = dict(scale=0.1, chunk_size=chunk, initial_state=h0, layout="BSND")
         _, _, gc, a, *_ = npu_chunk_gated_delta_rule_fwd(
             *inputs[:5], output_final_state=True, disable_recompute=True, **opts)
         return npu_chunk_gated_delta_rule_bwd(

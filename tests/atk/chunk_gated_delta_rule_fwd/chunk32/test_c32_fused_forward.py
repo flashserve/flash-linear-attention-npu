@@ -1,32 +1,38 @@
-"""Exercise the public fused C32 route and cache boundaries without ATK."""
+"""Exercise the public fused C16/C32 route and cache boundaries without ATK."""
 import os
 
 import pytest
 import torch
 
 
-@pytest.mark.parametrize("lengths", [(1,), (31,), (32,), (33,), (65,), (1, 32, 33), (4129,), (1, 63, 65, 3967)])
+@pytest.mark.parametrize("chunk,lengths", [
+    (c, lengths) for c in (16, 32)
+    for lengths in ((1,), (c-1,), (c,), (c+1,), (2*c+1,), (1, c, c+1), (4129,), (1, 63, 65, 3967))
+] + [(16, (0, 1, 0, 16, 17, 0))])
 @pytest.mark.parametrize("v_first", [False, True])
 @torch.no_grad()
-def test_c32_state_and_inverse(lengths, v_first):
+def test_c32_state_and_inverse(lengths, v_first, chunk):
     if not os.getenv("GDN_TEST_DEVICE"):
         pytest.skip("set GDN_TEST_DEVICE to an Ascend device")
     import torch_npu  # noqa: F401
     from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_fwd
 
     device = torch.device(os.environ["GDN_TEST_DEVICE"])
+    if chunk == 16:
+        if not torch.npu.get_device_name(device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93")):
+            pytest.skip("C16 requires DAV_2201")
     packed = len(lengths) > 1
     total = sum(lengths)
     cu = [0]
     indices = []
     for seq, size in enumerate(lengths):
         cu.append(cu[-1] + size)
-        for block in range((size + 31) // 32):
+        for block in range((size + chunk - 1) // chunk):
             indices.extend((seq, block))
 
     # Different orthogonal keys in each chunk make the inverse exactly I.
     # Repeated keys across chunk boundaries still carry state forward.
-    keys = torch.eye(128, dtype=torch.bfloat16)[torch.arange(total) % 32].view(1, total, 1, 128)
+    keys = torch.eye(128, dtype=torch.bfloat16)[torch.arange(total) % chunk].view(1, total, 1, 128)
     v = torch.zeros(1, total, 2, 128, dtype=torch.bfloat16)
     v[:, :, 0, 35] = 1
     v[:, :, 1, 42] = -1
@@ -34,7 +40,7 @@ def test_c32_state_and_inverse(lengths, v_first):
     beta = torch.zeros_like(g, dtype=torch.bfloat16)
     out, ht, gc, a, eff, h, qhat, khat, qr, kr = npu_chunk_gated_delta_rule_fwd(
         *(x.to(device) for x in (keys, keys, v, g, beta)),
-        output_final_state=True, chunk_size=32, scale=1.0,
+        output_final_state=True, chunk_size=chunk, scale=1.0,
         use_qk_l2norm_in_kernel=True, use_beta_sigmoid_in_kernel=True,
         disable_recompute=True, return_intermediate_states=True,
         layout="TND" if packed else "BSND", state_v_first=v_first,
@@ -51,16 +57,16 @@ def test_c32_state_and_inverse(lengths, v_first):
     for start, end in zip(cu, cu[1:]):
         state = torch.zeros(2, 128, 128)
         for i in range(start, end):
-            row = (i - start) % 32
+            row = (i - start) % chunk
             if row == 0:
                 cache.append(state.bfloat16())
-                count = min(32, end - i)
+                count = min(chunk, end - i)
                 eye = torch.eye(count, dtype=a.dtype).expand(2, -1, -1)
                 torch.testing.assert_close(a[0, :, i:i+count, :count], eye, rtol=0, atol=0)
                 torch.testing.assert_close(gc[:, i:i+count], g[:, i:i+count].cumsum(1))
             state.mul_(g[0, i].exp()[:, None, None])
-            state[:, i % 32].lerp_(v[0, i].float(), 0.5)
-            expected[0, i] = state[:, i % 32]
+            state[:, i % chunk].lerp_(v[0, i].float(), 0.5)
+            expected[0, i] = state[:, i % chunk]
         states.append(state)
     final = torch.stack(states)
     history = torch.stack(cache).unsqueeze(0)
@@ -72,10 +78,12 @@ def test_c32_state_and_inverse(lengths, v_first):
     torch.testing.assert_close(h.cpu(), history, atol=0.005, rtol=0.005)
 
 
-@pytest.mark.parametrize("tokens", [1, 31, 32, 33, 63, 64, 65, 129])
+@pytest.mark.parametrize("chunk,tokens", [
+    (c, t) for c in (16, 32) for t in (1, c-1, c, c+1, 63, 64, 65, 129)
+])
 @pytest.mark.parametrize("layout", ["BNSD", "BSND"])
 @torch.no_grad()
-def test_c32_fp32_forward(tokens, layout):
+def test_c32_fp32_forward(tokens, layout, chunk):
     """Check the training inputs and both backward caches against CPU FP64."""
     if not os.getenv("GDN_TEST_DEVICE"):
         pytest.skip("set GDN_TEST_DEVICE to an Ascend device")
@@ -111,7 +119,7 @@ def test_c32_fp32_forward(tokens, layout):
     inputs = [x.transpose(1, 2).contiguous() if layout == "BNSD" else x for x in (q, k, v)]
     out, ht, gc, a, eff, history, qhat, khat, qr, kr = npu_chunk_gated_delta_rule_fwd(
         *(x.to(device) for x in (*inputs, g, beta)), initial_state=h0.to(device),
-        output_final_state=True, disable_recompute=True, scale=0.1, chunk_size=32, layout=layout,
+        output_final_state=True, disable_recompute=True, scale=0.1, chunk_size=chunk, layout=layout,
     )
     assert eff is None and history is None and qr is None and kr is None
     torch.testing.assert_close(qhat.cpu(), inputs[0])
@@ -119,9 +127,9 @@ def test_c32_fp32_forward(tokens, layout):
     torch.testing.assert_close(out.cpu(), torch.stack(ref, 1).float(), atol=1e-6, rtol=1e-5)
     torch.testing.assert_close(ht.cpu(), state.float(), atol=1e-6, rtol=1e-5)
     gc, a = gc.cpu(), a.cpu()
-    assert a.shape == (batch, hv, tokens, 32)
-    for start in range(0, tokens, 32):
-        sl = slice(start, start + 32)
+    assert a.shape == (batch, hv, tokens, chunk)
+    for start in range(0, tokens, chunk):
+        sl = slice(start, start + chunk)
         prefix = g[:, sl].double().cumsum(1)
         torch.testing.assert_close(gc[:, sl], prefix.float(), atol=1e-5, rtol=1e-5)
         c = prefix.transpose(1, 2).unsqueeze(-1)
@@ -133,8 +141,9 @@ def test_c32_fp32_forward(tokens, layout):
         torch.testing.assert_close(a[:, :, sl, :size], inverse.float(), atol=1e-6, rtol=1e-5)
 
 
+@pytest.mark.parametrize("chunk", [16, 32])
 @torch.no_grad()
-def test_c32_fp32_no_initial_or_cache():
+def test_c32_fp32_no_initial_or_cache(chunk):
     if not os.getenv("GDN_TEST_DEVICE"):
         pytest.skip("set GDN_TEST_DEVICE to an Ascend device")
     import torch_npu  # noqa: F401
@@ -147,8 +156,8 @@ def test_c32_fp32_no_initial_or_cache():
     v = torch.ones_like(q)
     g = torch.zeros(1, 32, 1, device=device)
     args = q, q, v, g, torch.full_like(g, 0.5)
-    out, *optional = forward(*args, chunk_size=32, scale=1.0, disable_recompute=False)
+    out, *optional = forward(*args, chunk_size=chunk, scale=1.0, disable_recompute=False)
     assert all(x is None for x in optional)
     torch.testing.assert_close(out.cpu(), torch.full((1, 32, 1, 32), 0.5))
-    with pytest.raises(RuntimeError, match="FP32 C32"):
-        forward(*args, chunk_size=32, use_beta_sigmoid_in_kernel=True)
+    with pytest.raises(RuntimeError, match="FP32 C16/C32"):
+        forward(*args, chunk_size=chunk, use_beta_sigmoid_in_kernel=True)
