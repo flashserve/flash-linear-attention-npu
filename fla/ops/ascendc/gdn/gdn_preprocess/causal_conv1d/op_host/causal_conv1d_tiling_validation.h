@@ -236,9 +236,8 @@ inline ge::graphStatus GetAttrsInfo(gert::TilingContext *context, CausalConv1dAt
 
     const int64_t *maxQueryLenPtr = attrs->GetAttrPointer<int64_t>(ATTR_MAX_QUERY_LEN_INDEX);
     attrInfo.maxQueryLen = (maxQueryLenPtr == nullptr) ? -1 : *maxQueryLenPtr;
-    if (attrInfo.maxQueryLen < -1 ||
-                    attrInfo.maxQueryLen > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "maxQueryLen", std::to_string(attrInfo.maxQueryLen), "maxQueryLen must be -1 or in int32 ranged");
+    if (attrInfo.maxQueryLen < -1) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "maxQueryLen", std::to_string(attrInfo.maxQueryLen), "maxQueryLen must be -1 or >= 0");
         return ge::GRAPH_FAILED;
     }
     return ge::GRAPH_SUCCESS;
@@ -354,12 +353,7 @@ inline ge::graphStatus GetShapeDtypeInfo(gert::TilingContext *context, const Cau
         }
         xTokenStride = rowStride;
     }
-    if (xTokenStride > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "x", std::to_string(xTokenStride),
-            "x row stride exceeds int32 range");
-        return ge::GRAPH_FAILED;
-    }
-    tiling.xTokenStride = static_cast<int32_t>(xTokenStride);
+    tiling.xTokenStride = xTokenStride;
 
     if (tiling.headNum > 0) {
         if (isDecodeMode) {
@@ -585,7 +579,7 @@ inline ge::graphStatus GetShapeDtypeInfo(gert::TilingContext *context, const Cau
     }
     }
     if (isDecodeMode && inputMode == 0) {
-        tiling.maxQueryLen = static_cast<int32_t>(attrInfo.maxQueryLen);
+        tiling.maxQueryLen = attrInfo.maxQueryLen;
         if (qslDataVisible) {
             if (attrInfo.maxQueryLen >= 0 && attrInfo.maxQueryLen < observedMaxQueryLen) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "max_query_len", std::to_string(attrInfo.maxQueryLen),
@@ -595,7 +589,7 @@ inline ge::graphStatus GetShapeDtypeInfo(gert::TilingContext *context, const Cau
             // Preserve raw callers that omit the new attr when deprecated host
             // metadata exposes the exact upper bound at tiling time.
             if (tiling.maxQueryLen < 0) {
-                tiling.maxQueryLen = static_cast<int32_t>(observedMaxQueryLen);
+                tiling.maxQueryLen = observedMaxQueryLen;
             }
         }
     }

@@ -125,7 +125,7 @@ protected:
     __aicore__ inline void InitSharedBuffersAndEvents();
     __aicore__ inline void LoadWeightAndBias(int32_t channelStart, int32_t baseDim);
     __aicore__ inline void InitRing(int32_t cacheIdx, bool hasInit, int32_t stateTokenOffset, int32_t start,
-                                    int32_t len, int32_t channelStart, int32_t baseDim, int32_t xStride);
+                                    int32_t len, int32_t channelStart, int32_t baseDim, int64_t xStride);
     __aicore__ inline void InitRingSeqSplit(int32_t seq, int32_t cacheIdx, bool hasInit, int32_t seqStart,
                                             int32_t tileStart, int32_t tileLen, int32_t channelStart, int32_t baseDim,
                                             int32_t dim);
@@ -400,7 +400,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::LoadWeightAndBias(int32_t channelSta
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
 __aicore__ inline void CAUSAL_CONV1D_CLASS::InitRing(int32_t cacheIdx, bool hasInit, int32_t stateTokenOffset,
                                                      int32_t start, int32_t len, int32_t channelStart,
-                                                     int32_t baseDim, int32_t xStride)
+                                                     int32_t baseDim, int64_t xStride)
 {
     const int64_t convStateStride0 = tilingData_->convStateStride0;
     const int64_t convStateStride1 = tilingData_->convStateStride1;
@@ -1352,7 +1352,7 @@ template <int32_t kWindowMode>
 __aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessDefaultByWindowMode()
 {
     const int32_t dim = tilingData_->dim;
-    const int32_t xTokenStride = tilingData_->xTokenStride;
+    const int64_t xTokenStride = tilingData_->xTokenStride;
     const int32_t batch = tilingData_->batch;
     const int32_t seqLen = tilingData_->seqLen;
     const int32_t baseDim = static_cast<int32_t>(tilingData_->baseDim);

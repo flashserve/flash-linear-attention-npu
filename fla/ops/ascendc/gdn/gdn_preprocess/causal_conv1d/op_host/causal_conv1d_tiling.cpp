@@ -157,7 +157,7 @@ static ge::graphStatus CausalConv1dTilingFunc(gert::TilingContext *context)
     OP_LOGD(context,
             "Tiling result: mode[%s], batch[%ld], dim[%ld], baseDim[%ld], baseDimCnt[%ld], gridSize[%ld], "
             "effectiveGrid[%ld], blockDim[%u], coreNum[%u], tokenTiling[%ld,%ld], hasActivation[%d], hasBias[%d], "
-            "maxQueryLen[%d].",
+            "maxQueryLen[%ld].",
             plannerModeTag, batch, dim, baseDimChoice.baseDim, baseDimChoice.baseDimCnt, baseDimChoice.gridSize,
             effectiveGridSize, blockDim, coreNum, tiling->tokenBlockSize, tiling->tokenBlockCnt,
             static_cast<int32_t>(hasActivation), static_cast<int32_t>(hasBias), tiling->maxQueryLen);
