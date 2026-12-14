@@ -20,7 +20,7 @@ constexpr size_t INPUT_Q = 0;
 constexpr size_t INPUT_K = 1;
 constexpr size_t INPUT_V = 2;
 // The public low-level op reserves input 3 for FP32 beta. Chunk32 keeps its
-// fixed BF16 beta in the otherwise-unused a_storage slot to preserve that ABI.
+// main-dtype beta in the otherwise-unused a_storage slot to preserve that ABI.
 constexpr size_t INPUT_BETA = 4;
 constexpr size_t INPUT_RAW_G = 5;
 constexpr size_t INPUT_INITIAL_STATE = 7;
@@ -119,13 +119,16 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
     const int64_t keyDim = q.GetDim(3);
     const int64_t valueHeads = v.GetDim(1);
     const int64_t valueDim = v.GetDim(3);
+    const bool fp32 = qDesc->GetDataType() == ge::DT_FLOAT;
+    const int64_t dim = fp32 ? CHUNK_SIZE : HEAD_DIM;
+    const auto dtype = fp32 ? ge::DT_FLOAT : ge::DT_BF16;
     if (batch <= 0 || keyHeads <= 0 || valueHeads <= 0 || tokens <= 0 ||
-                    valueHeads % keyHeads != 0 || keyDim != HEAD_DIM || valueDim != HEAD_DIM) {
+                    valueHeads % keyHeads != 0 || keyDim != dim || valueDim != dim) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
                     OP_NAME, "B,Hk,Hv,T,K,V",
                     std::to_string(batch) + "," + std::to_string(keyHeads) + "," + std::to_string(valueHeads) +
                         "," + std::to_string(tokens) + "," + std::to_string(keyDim) + "," + std::to_string(valueDim),
-                    "positive B/H/T, Hv divisible by Hk, and K=V=128");
+                    "positive B/H/T, Hv divisible by Hk, and K=V=128 (BF16) or 32 (FP32)");
         return ge::GRAPH_FAILED;
     }
     constexpr int64_t kU32Max = static_cast<int64_t>(UINT32_MAX);
@@ -176,16 +179,16 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
                     "Chunk32 input or output storage shape is invalid");
         return ge::GRAPH_FAILED;
     }
-    if (qDesc->GetDataType() != ge::DT_BF16 ||
-                    kDesc->GetDataType() != ge::DT_BF16 ||
-                    vDesc->GetDataType() != ge::DT_BF16 ||
-                    betaDesc->GetDataType() != ge::DT_BF16 ||
+    if (qDesc->GetDataType() != dtype ||
+                    kDesc->GetDataType() != dtype ||
+                    vDesc->GetDataType() != dtype ||
+                    betaDesc->GetDataType() != dtype ||
                     gDesc->GetDataType() != ge::DT_FLOAT) {
         OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
                     OP_NAME, "q,k,v,beta,g",
                     std::string("q=") + ge::TypeUtils::DataTypeToSerialString(qDesc->GetDataType()) +
                         ",g=" + ge::TypeUtils::DataTypeToSerialString(gDesc->GetDataType()),
-                    "Chunk32 requires BF16 q/k/v/beta and FP32 g");
+                    "Chunk32 requires matching BF16 or FP32 q/k/v/beta and FP32 g");
         return ge::GRAPH_FAILED;
     }
 
@@ -239,7 +242,7 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
     const auto *initialDesc = context->GetOptionalInputDesc(INPUT_INITIAL_STATE);
     if (initialShape != nullptr || initialDesc != nullptr) {
         if (initialShape == nullptr || initialDesc == nullptr ||
-                        (initialDesc->GetDataType() != ge::DT_BF16 &&
+                        (initialDesc->GetDataType() != dtype &&
                          initialDesc->GetDataType() != ge::DT_FLOAT)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
                         OP_NAME, "initial_state", "initial state descriptor is invalid or dtype not BF16/FP32");
@@ -310,7 +313,14 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
     workspaceBytes = platform.GetLibApiWorkSpaceSize();
     aicNum = std::max<uint32_t>(static_cast<uint32_t>(platform.GetCoreNumAic()), 1U);
     const bool arch22 = platform.GetCurNpuArch() == NpuArch::DAV_2201;
-    const bool window = arch22 && taskCount <= GDN_C32_MAX_CHAINS &&
+    if (fp32 && (!arch22 || hasCu || tiling->stateVFirst || tiling->allowNegEigval ||
+                 (seqNum & 0xb0000000U) != 0 || stateDtype != ge::DT_FLOAT)) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+            OP_NAME, "FP32 C32", "invalid platform, state or attributes",
+            "requires DAV_2201, fixed length, FP32 K-first state and no fused activation");
+        return ge::GRAPH_FAILED;
+    }
+    const bool window = arch22 && !fp32 && taskCount <= GDN_C32_MAX_CHAINS &&
                         tokens >= GDN_C32_MIN_WINDOW_TOKENS && aicNum > taskCount;
     const uint32_t blockDim = window ? aicNum : static_cast<uint32_t>(std::min<uint64_t>(taskCount, aicNum));
     tiling->coreNum = blockDim;
@@ -318,7 +328,8 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
     OP_CHECK_NULL_WITH_CONTEXT(context, workspace);
     workspace[0] = workspaceBytes;
     if (arch22) {
-        workspace[0] += static_cast<uint64_t>(window ? GDN_C32_WINDOW : blockDim) * GDN_C32_ARCH22_SCRATCH_BYTES;
+        const uint64_t bytes = fp32 ? GDN_C32_FP32_SCRATCH_BYTES : GDN_C32_ARCH22_SCRATCH_BYTES;
+        workspace[0] += (window ? GDN_C32_WINDOW : blockDim) * bytes;
     }
     context->SetTilingKey(TILING_KEY);
     context->SetBlockDim(blockDim);

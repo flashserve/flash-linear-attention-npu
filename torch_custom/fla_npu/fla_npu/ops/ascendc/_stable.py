@@ -1819,9 +1819,8 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
     ``h`` follows ``return_intermediate_states``. ``beta_eff`` follows
     ``use_beta_sigmoid_in_kernel``. Neither waits on ``disable_recompute``.
 
-    Chunk 32 runs L2 and beta sigmoid inside the kernel. It requires
-    ``use_exp2=False``, ``use_qk_l2norm_in_kernel=True`` and
-    ``use_beta_sigmoid_in_kernel=True``, so ``beta_eff`` is always returned.
+    Chunk 32 uses natural exponentials. BF16 requires fused L2 and beta
+    sigmoid. FP32 on DAV_2201 uses normalized Q/K and activated beta.
     """
 
     if int(chunk_size) == 64 and return_intermediate_states and _modules()[0].is_grad_enabled():
@@ -1836,7 +1835,16 @@ def npu_chunk_gated_delta_rule_fwd(q, k, v, g, beta, *, initial_state=None,
             raise RuntimeError("npu_chunk_gated_delta_rule_fwd: raw gate requires chunk_size=64.")
     elif a_log is not None or dt_bias is not None:
         raise RuntimeError("npu_chunk_gated_delta_rule_fwd: a_log and dt_bias require raw gate.")
-    if int(chunk_size) == 32:
+    if int(chunk_size) == 32 and q.dtype == _modules()[0].float32:
+        if (use_exp2 or use_qk_l2norm_in_kernel or use_beta_sigmoid_in_kernel
+                or allow_neg_eigval or state_v_first or return_intermediate_states
+                or cu_seqlens is not None or chunk_indices is not None):
+            raise RuntimeError(
+                "FP32 C32 requires fixed-length K-first inputs, natural exp, "
+                "pre-normalized Q/K and activated beta without intermediate states.")
+        if q.shape[-1] != 32 or v.shape[-1] != 32:
+            raise RuntimeError("FP32 C32 requires K=V=32.")
+    elif int(chunk_size) == 32:
         if (bool(use_exp2) or not bool(use_qk_l2norm_in_kernel)
                 or not bool(use_beta_sigmoid_in_kernel)):
             raise RuntimeError(

@@ -694,12 +694,24 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
             "chunkSize=32 supports BNSD, BSND, NTD and TND");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (!(!params.useExp2 && params.useQkL2norm)) {
+    const bool fp32 = IsDav2201Device() && params.q->GetDataType() == DataType::DT_FLOAT;
+    const DataType dtype = fp32 ? DataType::DT_FLOAT : DataType::DT_BF16;
+    const int64_t dim = fp32 ? CHUNK_GATED_DELTA_RULE_FWD_CHUNK_32 : HEAD_DIM_128;
+    if (params.useExp2 || params.useQkL2norm == fp32) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "useExp2,useQkL2norm",
-            std::string("useExp2=") + (params.useExp2 ? "true" : "false") +
-                ",useQkL2norm=" + (params.useQkL2norm ? "true" : "false"),
-            "chunkSize=32 requires useExp2=false and useQkL2norm=true");
+            std::to_string(params.useExp2) + "," + std::to_string(params.useQkL2norm),
+            fp32 ? "FP32 C32 requires both false" : "BF16 C32 requires false,true");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (fp32 && (params.stateVFirst || params.allowNegEigval || params.cuSeqlensOptional != nullptr ||
+                 params.chunkIndicesOptional != nullptr || params.hOutOptional != nullptr ||
+                 params.betaEffOutOptional != nullptr || params.qHatOutOptional != nullptr ||
+                 params.kHatOutOptional != nullptr || params.qRstdOutOptional != nullptr ||
+                 params.kRstdOutOptional != nullptr)) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+            OP_NAME, "FP32 C32", "unsupported optional inputs or outputs",
+            "requires fixed length, K-first, pre-normalized Q/K and activated beta without extra caches");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (params.aLogOptional != nullptr || params.dtBiasOptional != nullptr) {
@@ -748,12 +760,12 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
     const int64_t valueHeads = sequenceMajor ? Dim(params.v, 2) : Dim(params.v, 1);
     const int64_t valueDim = Dim(params.v, 3);
     if (!(batch > 0 && keyHeads > 0 && valueHeads > 0 && tokens > 0 &&
-          valueHeads % keyHeads == 0 && keyDim == HEAD_DIM_128 && valueDim == HEAD_DIM_128)) {
+          valueHeads % keyHeads == 0 && keyDim == dim && valueDim == dim)) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "B,Hk,Hv,T,K,V",
             std::to_string(batch) + "," + std::to_string(keyHeads) + "," + std::to_string(valueHeads) +
                 "," + std::to_string(tokens) + "," + std::to_string(keyDim) + "," + std::to_string(valueDim),
-            "chunkSize=32 requires positive B/H/T, Hv divisible by Hk, and K=V=128");
+            "chunkSize=32 requires positive B/H/T, Hv divisible by Hk, and K=V=128 (BF16) or 32 (FP32)");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!((sequenceMajor
@@ -782,8 +794,8 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
               HasShape(params.kRstdOutOptional, {batch, keyHeads, tokens}) &&
               params.qRstdOutOptional->GetDataType() == DataType::DT_FLOAT &&
               params.kRstdOutOptional->GetDataType() == DataType::DT_FLOAT &&
-              params.qHatOutOptional->GetDataType() == DataType::DT_BF16 &&
-              params.kHatOutOptional->GetDataType() == DataType::DT_BF16)) {
+              params.qHatOutOptional->GetDataType() == dtype &&
+              params.kHatOutOptional->GetDataType() == dtype)) {
             OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
                 OP_NAME, "qHatOut,kHatOut,qRstdOut,kRstdOut",
                 "qHat=" + std::string(op::ToString(params.qHatOutOptional->GetViewShape()).GetString()) +
@@ -806,9 +818,9 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
         const op::Shape &hShape = params.hOutOptional->GetViewShape();
         if (!(hShape.GetDimNum() == 5 && hShape.GetDim(0) == batch &&
               hShape.GetDim(1) == ExpectedChunks(params, tokens) &&
-              hShape.GetDim(2) == valueHeads && hShape.GetDim(3) == HEAD_DIM_128 &&
-              hShape.GetDim(4) == HEAD_DIM_128 &&
-              params.hOutOptional->GetDataType() == DataType::DT_BF16)) {
+              hShape.GetDim(2) == valueHeads && hShape.GetDim(3) == dim &&
+              hShape.GetDim(4) == dim &&
+              params.hOutOptional->GetDataType() == dtype)) {
             OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
                 OP_NAME, "hOut", std::string(op::ToString(hShape).GetString()),
                 "chunkSize=32 h is BF16 [B,NT,Hv,128,128]");
@@ -819,27 +831,27 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
         if (!(HasShape(params.gCumsumOutOptional, {batch, tokens, valueHeads}) &&
               params.gCumsumOutOptional->GetDataType() == DataType::DT_FLOAT &&
               HasShape(params.aOutOptional, {batch, valueHeads, tokens, CHUNK_GATED_DELTA_RULE_FWD_CHUNK_32}) &&
-              params.aOutOptional->GetDataType() == DataType::DT_BF16)) {
+              params.aOutOptional->GetDataType() == dtype)) {
             OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
                 OP_NAME, "gCumsumOut,A",
                 "g_cumsum=" + std::string(op::ToString(params.gCumsumOutOptional->GetViewShape()).GetString()) +
                     ",A=" + std::string(op::ToString(params.aOutOptional->GetViewShape()).GetString()),
-                "chunkSize=32 g_cumsum is FP32 [B,T,Hv] and A is BF16 [B,Hv,T,32]");
+                "chunkSize=32 g_cumsum is FP32 [B,T,Hv] and A matches q dtype [B,Hv,T,32]");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
 
-    if (!(params.q->GetDataType() == DataType::DT_BF16 &&
-          params.k->GetDataType() == DataType::DT_BF16 &&
-          params.v->GetDataType() == DataType::DT_BF16 &&
-          params.beta->GetDataType() == DataType::DT_BF16 &&
+    if (!(params.q->GetDataType() == dtype &&
+          params.k->GetDataType() == dtype &&
+          params.v->GetDataType() == dtype &&
+          params.beta->GetDataType() == dtype &&
           params.g->GetDataType() == DataType::DT_FLOAT &&
-          params.oOut->GetDataType() == DataType::DT_BF16)) {
+          params.oOut->GetDataType() == dtype)) {
         OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
             OP_NAME, "q,k,v,beta,g,oOut",
             std::string("q=") + ge::TypeUtils::DataTypeToSerialString(params.q->GetDataType()) +
                 ",g=" + ge::TypeUtils::DataTypeToSerialString(params.g->GetDataType()),
-            "chunkSize=32 requires BF16 q/k/v/beta/oOut and FP32 g");
+            "chunkSize=32 requires matching BF16 or FP32 q/k/v/beta/oOut and FP32 g");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!std::isfinite(params.scale)) {
@@ -884,10 +896,10 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
     };
     if (params.initialStateOptional != nullptr) {
         const DataType stateDtype = params.initialStateOptional->GetDataType();
-        if (!(stateDtype == DataType::DT_BF16 || stateDtype == DataType::DT_FLOAT)) {
+        if (!(stateDtype == dtype || stateDtype == DataType::DT_FLOAT)) {
             OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
                 OP_NAME, "initialState", ge::TypeUtils::DataTypeToSerialString(stateDtype),
-                "chunkSize=32 initialState must be BF16 or FP32");
+                "chunkSize=32 initialState must match q or be FP32");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
@@ -1371,7 +1383,7 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
             : executorPtr->AllocTensor(MakeShape({1}), DataType::DT_FLOAT, Format::FORMAT_ND);
         const aclTensor *aArg = exportGA
             ? params.aOutOptional
-            : executorPtr->AllocTensor(MakeShape({1}), DataType::DT_BF16, Format::FORMAT_ND);
+            : executorPtr->AllocTensor(MakeShape({1}), params.q->GetDataType(), Format::FORMAT_ND);
         GDN_STAGE_CHECK(qHead != nullptr && kHead != nullptr && vHead != nullptr &&
                             gBht != nullptr && betaBht != nullptr &&
                             params.oOut != nullptr && finalState != nullptr &&
@@ -1379,7 +1391,7 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
                             aArg != nullptr,
                         169114);
 
-        // The public beta slot is FP32. Chunk32 keeps its BF16 beta in the
+        // The public beta slot is FP32. Chunk32 stores its beta in the
         // unused a_storage slot and its FP32 g in raw_g. oOut stays BSND.
         // Hats are head-major inside the kernel. Sequence-major callers get a
         // transpose back into the public tensor after the kernel returns.
@@ -1391,17 +1403,17 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
         const aclTensor *kRstdArg = params.kRstdOutOptional;
         if (exportL2 && sequenceMajor) {
             qHatHead = executorPtr->AllocTensor(MakeShape({batch, hq, seqlen, kDim}),
-                                                DataType::DT_BF16, Format::FORMAT_ND);
+                                                params.q->GetDataType(), Format::FORMAT_ND);
             kHatHead = executorPtr->AllocTensor(MakeShape({batch, hq, seqlen, kDim}),
-                                                DataType::DT_BF16, Format::FORMAT_ND);
+                                                params.q->GetDataType(), Format::FORMAT_ND);
         } else if (exportL2) {
             qHatHead = params.qHatOutOptional;
             kHatHead = params.kHatOutOptional;
         } else {
             // Keep the kernel argument list fixed. A missing optional output is
             // dropped by the launcher and shifts workspace/tiling.
-            qHatHead = executorPtr->AllocTensor(MakeShape({1}), DataType::DT_BF16, Format::FORMAT_ND);
-            kHatHead = executorPtr->AllocTensor(MakeShape({1}), DataType::DT_BF16, Format::FORMAT_ND);
+            qHatHead = executorPtr->AllocTensor(MakeShape({1}), params.q->GetDataType(), Format::FORMAT_ND);
+            kHatHead = executorPtr->AllocTensor(MakeShape({1}), params.q->GetDataType(), Format::FORMAT_ND);
             qRstdArg = executorPtr->AllocTensor(MakeShape({1}), DataType::DT_FLOAT, Format::FORMAT_ND);
             kRstdArg = executorPtr->AllocTensor(MakeShape({1}), DataType::DT_FLOAT, Format::FORMAT_ND);
         }
@@ -1414,7 +1426,7 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
             0, 0, 0, params.stateVFirst, params.allowNegEigval,
             qHatHead, kHatHead, qRstdArg, kRstdArg, exportL2,
             exportH ? params.hOutOptional
-                    : executorPtr->AllocTensor(MakeShape({1}), DataType::DT_BF16, Format::FORMAT_ND),
+                    : executorPtr->AllocTensor(MakeShape({1}), params.q->GetDataType(), Format::FORMAT_ND),
             exportH, betaArg, exportBeta, executorPtr);
         if (exportL2 && sequenceMajor) {
             const aclTensor *qHatBsnd = TransposeContiguous(qHatHead, {0, 2, 1, 3}, executorPtr);

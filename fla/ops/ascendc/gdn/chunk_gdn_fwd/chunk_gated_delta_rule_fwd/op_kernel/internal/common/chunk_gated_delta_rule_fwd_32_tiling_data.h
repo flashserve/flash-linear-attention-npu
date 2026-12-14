@@ -5,6 +5,7 @@
 
 // Eight BF16 panels, FP32 products and a state tile per active core group.
 constexpr uint32_t GDN_C32_ARCH22_SCRATCH_BYTES = 256U * 1024U;
+constexpr uint32_t GDN_C32_FP32_SCRATCH_BYTES = 14U * 32U * 32U * sizeof(float);
 
 // The parallel path reuses a bounded window, independent of sequence length.
 constexpr uint32_t GDN_C32_WINDOW = 256;
