@@ -405,6 +405,19 @@ public:
             betaPackedUb_ = resource.ubBuf.template GetBufferByByte<float>(BETA_OFFSET + BETA_TILE_BYTES);
             betaBroadcastUb_ = resource.ubBuf.template GetBufferByByte<float>(BETA_OFFSET + BETA_TILE_BYTES + 64);
 
+            if constexpr (VDECAY_RESIDUAL_) {
+                // 私有 BT32：输入双槽与 V2/calc/常驻 FP32 state 分离。
+                // U 各 8KiB，原 V 各 4KiB；beta 放入各 g 槽的空隙。
+                uUbTensor_ping = resource.ubBuf.template GetBufferByByte<UElementInput>(88 * 1024);
+                uUbTensor_pong = resource.ubBuf.template GetBufferByByte<UElementInput>(148 * 1024);
+                rawVInputUb_ping = resource.ubBuf.template GetBufferByByte<VElementOutput>(68 * 1024);
+                rawVInputUb_pong = resource.ubBuf.template GetBufferByByte<VElementOutput>(132 * 1024);
+                betaRowsInputUb_ping = resource.ubBuf.template GetBufferByByte<float>(PING_G_BUF_OFFSET + 256);
+                betaRowsInputUb_pong = resource.ubBuf.template GetBufferByByte<float>(PONG_G_BUF_OFFSET + 256);
+                betaPackedInputUb_ping = resource.ubBuf.template GetBufferByByte<float>(PING_G_BUF_OFFSET + 128);
+                betaPackedInputUb_pong = resource.ubBuf.template GetBufferByByte<float>(PONG_G_BUF_OFFSET + 128);
+            }
+
             // V2 使用 UB [0,32 KiB) 和 [172,188 KiB) 等区间。把 gather 索引留在其末尾之外，
             // 每个 AIV 进入 H 循环前仅初始化一次，跨 chunk 复用。
             constexpr uint32_t BETA_INDEX_OFFSET = 188 * 1024;
@@ -431,6 +444,67 @@ public:
 
     CATLASS_DEVICE
     ~BlockEpilogue() {}
+
+    CATLASS_DEVICE
+    void PrefetchInputs(
+        AscendC::GlobalTensor<GElementInput> gInput,
+        AscendC::GlobalTensor<UElementInput> uInput,
+        uint32_t chunkSize, uint32_t vHeadDim, bool isPing,
+        GM_ADDR rawV, GM_ADDR effectiveBeta, uint64_t vRowStride, uint64_t betaRowStride)
+    {
+        if constexpr (VDECAY_RESIDUAL_) {
+            const uint32_t rowsPerSubBlock = CeilDiv(chunkSize, AscendC::GetSubBlockNum());
+            const uint32_t subBlockIdx = AscendC::GetSubBlockIdx();
+            const uint32_t rows = subBlockIdx == 0 ? rowsPerSubBlock : chunkSize - rowsPerSubBlock;
+            if (rows == 0) return;
+            const uint32_t rowBegin = subBlockIdx * rowsPerSubBlock;
+            const uint32_t eventOffset = isPing ? 0 : pongBaseEvent;
+            auto uUb = isPing ? uUbTensor_ping : uUbTensor_pong;
+            auto rawVUb = isPing ? rawVInputUb_ping : rawVInputUb_pong;
+            auto betaRowsUb = isPing ? betaRowsInputUb_ping : betaRowsInputUb_pong;
+            auto betaPackedUb = isPing ? betaPackedInputUb_ping : betaPackedInputUb_pong;
+            auto gUb = isPing ? gUbTensor_ping : gUbTensor_pong;
+            auto gInputUb = isPing ? gInputUbTensor_ping : gInputUbTensor_pong;
+
+            // 上一轮 V1 已读完 U/V/beta/g 后才归还 ID3。该信用也保护本轮
+            // MTE2 写入；两链先下发 DMA，再进入任一链的 C1 等待。
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3 + eventOffset);
+            AscendC::DataCopy(uUb, uInput[rowBegin * vHeadDim], rows * vHeadDim);
+            AscendC::GlobalTensor<VElementOutput> vInput;
+            AscendC::GlobalTensor<float> betaInput;
+            vInput.SetGlobalBuffer(reinterpret_cast<__gm__ VElementOutput *>(rawV));
+            betaInput.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(effectiveBeta));
+            const AscendC::DataCopyExtParams vCopy{static_cast<uint16_t>(rows),
+                static_cast<uint32_t>(vHeadDim * sizeof(VElementOutput)),
+                static_cast<uint32_t>((vRowStride - vHeadDim) * sizeof(VElementOutput)), 0, 0};
+            const AscendC::DataCopyPadExtParams<VElementOutput> vPad{false, 0, 0, 0};
+            AscendC::DataCopyPad(rawVUb, vInput[static_cast<uint64_t>(rowBegin) * vRowStride], vCopy, vPad);
+            const uint64_t betaGapBytes = (betaRowStride - 1) * sizeof(float);
+            const uint64_t betaSpan = (rows - 1) * betaRowStride + 1;
+            const bool compact = betaSpan <= BETA_TILE_BYTES / sizeof(float);
+            if (compact || betaGapBytes <= UINT32_MAX) {
+                const uint32_t copyElements = compact ? static_cast<uint32_t>(betaSpan) : 1;
+                const AscendC::DataCopyExtParams betaCopy{
+                    static_cast<uint16_t>(compact ? 1 : rows),
+                    copyElements * static_cast<uint32_t>(sizeof(float)),
+                    compact ? 0 : static_cast<uint32_t>(betaGapBytes), 0, 0};
+                const AscendC::DataCopyPadExtParams<float> betaPad{
+                    true, 0, static_cast<uint8_t>((8 - copyElements % 8) % 8), 0};
+                AscendC::DataCopyPad(betaRowStride == 1 ? betaPackedUb : betaRowsUb,
+                    betaInput[static_cast<uint64_t>(rowBegin) * betaRowStride], betaCopy, betaPad);
+            }
+            if constexpr (std::is_same<GElementInput, float>::value) {
+                const AscendC::DataCopyParams gCopy{1, static_cast<uint16_t>(chunkSize * sizeof(float)), 0, 0};
+                const AscendC::DataCopyPadParams gPad{false, 0, 0, 0};
+                AscendC::DataCopyPad(gUb, gInput, gCopy, gPad);
+            } else {
+                const AscendC::DataCopyParams gCopy{1, static_cast<uint16_t>(chunkSize * sizeof(half)), 0, 0};
+                const AscendC::DataCopyPadParams gPad{false, 0, 0, 0};
+                AscendC::DataCopyPad(gInputUb, gInput, gCopy, gPad);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1 + eventOffset);
+        }
+    }
 
     CATLASS_DEVICE
     void operator()(
@@ -525,6 +599,12 @@ public:
 
     
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1 + pingpongFlag); // wait v_c2
+        if constexpr (VDECAY_RESIDUAL_) {
+            // PrefetchInputs 的完成点涵盖本链 U/raw V/beta/g。
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1 + pingpongFlag);
+            CorrectDiagonal(rawV, effectiveBeta, mOffset, mActualThisSubBlock,
+                            nvActual, vRowStride, betaRowStride, pingpongFlag, uUbTensor);
+        } else {
         if constexpr (U_DIAGONAL_CORRECTION_) {
             // 旧路径由 Cast 在 V 流上串行写 calc；FP32 直搬必须先等前一次
             // V1/V2 对共享 calc 的向量读取结束，才能由 MTE2 覆盖它。
@@ -538,7 +618,7 @@ public:
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1 + pingpongFlag); // wait u
         if constexpr (U_DIAGONAL_CORRECTION_) {
             CorrectDiagonal(rawV, effectiveBeta, mOffset, mActualThisSubBlock,
-                            nvActual, vRowStride, betaRowStride, pingpongFlag);
+                            nvActual, vRowStride, betaRowStride, pingpongFlag, calcUbTensor);
         } else {
             AscendC::Cast(calcUbTensor, uUbTensor, AscendC::RoundMode::CAST_NONE, mActualThisSubBlock * nvActual); // cast u
         }
@@ -555,6 +635,7 @@ public:
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID3 + pingpongFlag);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID3 + pingpongFlag);
+        }
         if constexpr(!std::is_same<GElementInput, float>::value) {
             AscendC::Cast(gUbTensor, gInputUbTensor, AscendC::RoundMode::CAST_NONE, mActual);
         }
@@ -591,7 +672,11 @@ public:
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0 + pingpongFlag);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0 + pingpongFlag);
         
-        AscendC::Sub<float>(wsUbTensor, calcUbTensor, wsUbTensor, mActualThisSubBlock * nvActual);
+        if constexpr (VDECAY_RESIDUAL_) {
+            AscendC::Sub<float>(wsUbTensor, uUbTensor, wsUbTensor, mActualThisSubBlock * nvActual);
+        } else {
+            AscendC::Sub<float>(wsUbTensor, calcUbTensor, wsUbTensor, mActualThisSubBlock * nvActual);
+        }
         AscendC::PipeBarrier<PIPE_V>();
         
         AscendC::Broadcast<float, 2, 1>(calcUbTensor, gUbTensor[gbrcRealStart], dstShape_, srcShape_, shareBuffer_);
@@ -646,7 +731,8 @@ private:
     CATLASS_DEVICE
     void CorrectDiagonal(GM_ADDR rawV, GM_ADDR effectiveBeta, uint32_t rowBegin,
                          uint32_t rows, uint32_t dim, uint64_t vRowStride,
-                         uint64_t betaRowStride, uint32_t pingpongFlag)
+                         uint64_t betaRowStride, uint32_t pingpongFlag,
+                         AscendC::LocalTensor<float> correctedU)
     {
         // A 的对角为 1。U32=A_bf16@R(V*beta)，只加 V*beta-R(V*beta)，
         // 不改变 W、非对角 A 或原有 Vnew/Vdecay 的 BF16 CAST_RINT 边界。
@@ -654,16 +740,27 @@ private:
         AscendC::GlobalTensor<float> betaInput;
         vInput.SetGlobalBuffer(reinterpret_cast<__gm__ VElementOutput *>(rawV));
         betaInput.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(effectiveBeta));
+        auto rawVInputUb = rawVTypedUb_;
+        auto betaRowsUb = betaRowsUb_;
+        auto betaPackedUb = betaPackedUb_;
+        if constexpr (VDECAY_RESIDUAL_) {
+            const bool isPing = pingpongFlag == 0;
+            rawVInputUb = isPing ? rawVInputUb_ping : rawVInputUb_pong;
+            betaRowsUb = isPing ? betaRowsInputUb_ping : betaRowsInputUb_pong;
+            betaPackedUb = isPing ? betaPackedInputUb_ping : betaPackedInputUb_pong;
+        } else {
         AscendC::DataCopyExtParams params{static_cast<uint16_t>(rows),
             static_cast<uint32_t>(dim * sizeof(VElementOutput)),
             static_cast<uint32_t>((vRowStride - dim) * sizeof(VElementOutput)), 0, 0};
         AscendC::DataCopyPadExtParams<VElementOutput> pad{false, 0, 0, 0};
         AscendC::DataCopyPad(rawVTypedUb_, vInput[static_cast<uint64_t>(rowBegin) * vRowStride], params, pad);
+        }
         const uint64_t betaGapBytes = (betaRowStride - 1) * sizeof(float);
         const uint64_t betaSpan = (rows - 1) * betaRowStride + 1;
         const bool compact = betaSpan <= BETA_TILE_BYTES / sizeof(float);
         const bool contiguous = betaRowStride == 1;
         const bool dmaBeta = compact || betaGapBytes <= UINT32_MAX;
+        if constexpr (!VDECAY_RESIDUAL_) {
         if (dmaBeta) {
             // 当首末有效系数之间的连续区间能放进原 UB 临时区，用一次 DMA burst。
             // 其它 stride 仍用逐行 DMA，跨度和 stride 均受目标字段宽度约束。
@@ -679,19 +776,20 @@ private:
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1 + pingpongFlag);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1 + pingpongFlag);
-        AscendC::Cast(rawVFp32Ub_, rawVTypedUb_, AscendC::RoundMode::CAST_NONE, rows * dim);
+        }
+        AscendC::Cast(rawVFp32Ub_, rawVInputUb, AscendC::RoundMode::CAST_NONE, rows * dim);
         AscendC::PipeBarrier<PIPE_V>();
         if (dmaBeta) {
             if (!contiguous) {
                 // 从紧凑区间或每行占一块32B的向量中收集实际 beta。
                 if (rows % 8 != 0) {
-                    AscendC::Duplicate(betaPackedUb_, 0.0f, (rows + 7) / 8 * 8);
+                    AscendC::Duplicate(betaPackedUb, 0.0f, (rows + 7) / 8 * 8);
                     AscendC::PipeBarrier<PIPE_V>();
                 }
-                AscendC::Gather(betaPackedUb_, betaRowsUb_, compact ? betaCompactIndexUb_ : betaIndexUb_, 0, rows);
+                AscendC::Gather(betaPackedUb, betaRowsUb, compact ? betaCompactIndexUb_ : betaIndexUb_, 0, rows);
                 AscendC::PipeBarrier<PIPE_V>();
             }
-            AscendC::Brcb(betaBroadcastUb_, betaPackedUb_, static_cast<uint8_t>((rows + 7) / 8), {1, 8});
+            AscendC::Brcb(betaBroadcastUb_, betaPackedUb, static_cast<uint8_t>((rows + 7) / 8), {1, 8});
             AscendC::PipeBarrier<PIPE_V>();
             const auto rowBlocks = static_cast<uint8_t>(dim / 8);
             for (uint32_t col = 0; col < dim; col += 64) {
@@ -712,7 +810,7 @@ private:
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Sub(rawVFp32Ub_, rawVFp32Ub_, roundedVFp32Ub_, rows * dim);
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Add(calcUbTensor, calcUbTensor, rawVFp32Ub_, rows * dim);
+        AscendC::Add(correctedU, correctedU, rawVFp32Ub_, rows * dim);
         AscendC::PipeBarrier<PIPE_V>();
     }
 
@@ -727,6 +825,12 @@ private:
     AscendC::LocalTensor<float> betaRowsUb_;
     AscendC::LocalTensor<float> betaPackedUb_;
     AscendC::LocalTensor<float> betaBroadcastUb_;
+    AscendC::LocalTensor<VElementOutput> rawVInputUb_ping;
+    AscendC::LocalTensor<VElementOutput> rawVInputUb_pong;
+    AscendC::LocalTensor<float> betaRowsInputUb_ping;
+    AscendC::LocalTensor<float> betaRowsInputUb_pong;
+    AscendC::LocalTensor<float> betaPackedInputUb_ping;
+    AscendC::LocalTensor<float> betaPackedInputUb_pong;
     AscendC::LocalTensor<uint32_t> betaIndexUb_;
     AscendC::LocalTensor<uint32_t> betaCompactIndexUb_;
 
@@ -2276,6 +2380,33 @@ public:
                      * gmVWorkspace = g_buf * gmV
                      */
                     vecBlockScheduler.InitTasks();
+                    if constexpr (VDECAY_RESIDUAL_) {
+                        // 两链输入的 DMA 均先于任一链的 C1 等待。使用槽号取 UB，
+                        // 调度器压缩/迁移流下标时仍与 scratch/event 保持同一代次。
+                        for (uint32_t i = 0; i < PING_PONG_STAGES; ++i) {
+                            const auto& stream = vecBlockScheduler.GetStream(i);
+                            if (vecBlockScheduler.StreamIsDone(stream)) continue;
+                            const auto& offsets = vecBlockScheduler.GetCurTaskOffsets(stream);
+                            const uint64_t localToken = stream.tokenOffset +
+                                static_cast<uint64_t>(stream.chunkIdx) * chunkSize;
+                            const uint64_t flatToken = static_cast<uint64_t>(stream.shapeBatchIdx) *
+                                vecBlockScheduler.totalTokens + localToken;
+                            const uint64_t headRow = (static_cast<uint64_t>(stream.shapeBatchIdx) *
+                                vNumHead + stream.vHeadIdx) * vecBlockScheduler.totalTokens + localToken;
+                            const bool vTokenMajor = (residualLayoutMask_ & 4) != 0;
+                            const bool betaTokenMajor = (residualLayoutMask_ & 16) != 0;
+                            GM_ADDR rawV = rawVInput_ +
+                                (vTokenMajor ? flatToken * vNumHead + stream.vHeadIdx : headRow) *
+                                vHeadDim * sizeof(INPUT_TYPE);
+                            GM_ADDR effectiveBeta = effectiveBetaInput_ +
+                                (betaTokenMajor ? flatToken * vNumHead + stream.vHeadIdx : headRow) * sizeof(float);
+                            const uint64_t vRowStride =
+                                (vTokenMajor ? vNumHead : 1) * static_cast<uint64_t>(vHeadDim);
+                            epilogueGDNFwdHVnew.PrefetchInputs(gmG[offsets.gOffset], gmU[offsets.uvOffset],
+                                offsets.blockTokens, vHeadDim, vecBlockScheduler.GetStreamSlot(i) == 0,
+                                rawV, effectiveBeta, vRowStride, betaRowStride);
+                        }
+                    }
                     for (uint32_t i = 0; i < PING_PONG_STAGES; ++i) {
                         const auto& stream = vecBlockScheduler.GetStream(i);
                         if (vecBlockScheduler.StreamIsDone(stream)) {
