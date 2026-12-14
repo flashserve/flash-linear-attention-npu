@@ -11,6 +11,7 @@
 
 #include "../../../chunk_kda_fwd_prepare/op_host/chunk_kda_fwd_prepare_output_mask.h"
 #include "../../../chunk_kda_fwd_prepare/op_host/op_api/chunk_kda_fwd_prepare.h"
+#include "../../../chunk_kda_fwd_prepare/op_host/op_api/chunk_kda_private_precision_policy.h"
 #include "../../../chunk_kda_fwd_finalize/op_host/op_api/chunk_kda_fwd_finalize.h"
 #include "../../../../gdn/chunk_gdn_fwd/chunk_fwd_h/op_host/op_api/chunk_fwd_h.h"
 
@@ -19,6 +20,7 @@
 #include <vector>
 
 #include "aclnn_kernels/contiguous.h"
+#include "aclnn_kernels/cast.h"
 #include "aclnn_kernels/reshape.h"
 #include "aclnn_kernels/transpose.h"
 #include "level0/fill.h"
@@ -95,6 +97,11 @@ const aclTensor *TransposeStateView(const aclTensor *tensor, aclOpExecutor *exec
 // 名字与 l0op::ViewCopy 区分，避免在 namespace l0op 内产生重载歧义。
 aclnnStatus CopyToOutput(const aclTensor *src, const aclTensor *dst, aclOpExecutor *executor)
 {
+    // Exports retain the public descriptor dtype.
+    if (src->GetDataType() != dst->GetDataType()) {
+        src = l0op::Cast(src, dst->GetDataType(), executor);
+        if (src == nullptr) return ACLNN_ERR_INNER_NULLPTR;
+    }
     if (!(l0op::ViewCopy(src, dst, executor) != nullptr)) {
         OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: ChunkKdaFwdV2: ViewCopy failed.", __func__);
         return ACLNN_ERR_INNER_NULLPTR;
@@ -171,7 +178,7 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
 
     // Only the validated arch22 C64 packed API may reach seqLen=0. Stable
     // already allocated all public empty caches with their normal contract.
-    if (args.kDim==256 && args.vDim==256 && args.seqLen == 0) {
+    if (args.seqLen == 0) {
         if (args.finalStateOut == nullptr) {
             return ACLNN_SUCCESS;
         }
@@ -203,7 +210,12 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
 
     const bool kv256 = args.kDim==256 && args.vDim==256 && args.chunkSize==64 &&
         GetCurrentPlatformInfo().GetCurNpuArch()==NpuArch::DAV_2201;
-    const DataType cacheType = kv256 ? DataType::DT_FLOAT : DataType::DT_BF16;
+    const bool privateFp32 = KdaPrivateBf128Inputs(args.q,args.v,args.layout,
+        args.chunkSize,args.useQkL2normInKernel,args.useGateInKernel);
+    const DataType cacheType = (privateFp32 || args.q->GetDataType() == DataType::DT_FLOAT16 ||
+        args.q->GetDataType() == DataType::DT_FLOAT || args.kDim != 128 || args.vDim != 128 ||
+        (GetCurrentPlatformInfo().GetCurNpuArch()==NpuArch::DAV_2201 && args.aqkOut && args.aqkOut->GetDataType()==DataType::DT_FLOAT))
+        ? DataType::DT_FLOAT : DataType::DT_BF16;
     const int64_t chunkSize = args.chunkSize;
     const int64_t valueHeads = args.valueHeads;
     const bool packed = args.packed;
@@ -319,8 +331,14 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
 
     // ---- Stage 2: ChunkFwdH ----------------------------------------------
     // Only this full C64 composition adapts V-first to the already qualified
-    // K-first KV256 Cube consumers; legacy FwdH/Finalize and GDN routing is unchanged.
-    const bool adaptState = args.stateVFirst && kv256 && args.qkHeads==valueHeads;
+    // K-first Cube consumers. Shared FwdH/Finalize kernels and GDN stay intact.
+    const bool statePair = (args.kDim == args.vDim &&
+        (args.kDim == 60 || args.kDim == 64 || args.kDim == 100 ||
+         args.kDim == 128 || args.kDim == 256)) ||
+        (args.kDim == 64 && args.vDim == 32);
+    const bool adaptState = args.stateVFirst && chunkSize == 64 && statePair &&
+        args.qkHeads == valueHeads &&
+        GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2201;
     const bool computeStateVFirst = args.stateVFirst && !adaptState;
     const bool outputFinalState = args.finalStateOut != nullptr;
     const aclTensor *initialStateCompute = args.initialState;
@@ -408,6 +426,18 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
     }
 
     // ---- 回写：只处理无法直接复用的公开输出 ------------------------------
+    if (privateFp32) {
+        const std::pair<const aclTensor *, const aclTensor *> exports[] = {
+            {aqkCompute, args.aqkOut}, {akkCompute, args.akkOut},
+            {wCompute, args.wOut}, {uCompute, args.uOut},
+            {qgCompute, args.qgOut}, {kgCompute, args.kgOut},
+            {qHatCompute, args.qHatOut}, {kHatCompute, args.kHatOut}};
+        for (const auto &entry : exports) {
+            if (entry.second != nullptr && entry.first != nullptr && entry.first != entry.second &&
+                CopyToOutput(entry.first, entry.second, executor) != ACLNN_SUCCESS)
+                return ACLNN_ERR_INNER_NULLPTR;
+        }
+    }
     if (adaptState && outputFinalState) {
         const aclTensor *finalDst = TransposeStateView(args.finalStateOut, executor);
         if (finalDst == nullptr || CopyToOutput(finalStateCompute, finalDst, executor) != ACLNN_SUCCESS)

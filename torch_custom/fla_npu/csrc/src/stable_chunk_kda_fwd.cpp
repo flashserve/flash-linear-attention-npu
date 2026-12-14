@@ -122,8 +122,27 @@ run_npu_chunk_kda_fwd(
       std::strstr(soc, "Ascend910C") || std::strstr(soc, "Ascend910_93"));
   const bool kv256 = arch22 && chunk_size == 64 && k_dim == 256 && v_dim == 256 &&
       SIZE_OF(q_meta, layout_math::head_axis(layout)) == heads;
-  const int64_t cache_dtype = kv256 ? kFloat : q_dtype;
-
+  const bool arch22_c64 = arch22 && chunk_size == 64 &&
+      SIZE_OF(q_meta, layout_math::head_axis(layout)) == heads;
+  const bool switches_requested =
+      epsilon != kChunkKdaFwdDefaultEpsilon || use_qk_l2norm_in_kernel ||
+      use_beta_sigmoid_in_kernel || allow_neg_eigval || !use_exp2;
+  bool cu_strictly_increasing = true;
+  for (size_t idx = 1; idx < cu.size(); ++idx) {
+    if (cu[idx - 1] >= cu[idx]) {
+      cu_strictly_increasing = false;
+      break;
+    }
+  }
+  // Keep default V1 cache types for existing FP16 and KV64 calls. The
+  // preactivated BF16 K128 path keeps BF16 exports even with FP32 compute.
+  const bool bf128 = q_dtype == kBFloat16 && k_dim == 128 && v_dim == 128;
+  const bool extended = arch22_c64 &&
+      (q_dtype == kFloat || switches_requested || wants_saved || !cu_strictly_increasing ||
+       (bf128 && !use_gate_in_kernel));
+  const bool fp32_cache = kv256 || (extended && (!bf128 ||
+      (use_gate_in_kernel && (!safe_gate || !A_log.has_value()))));
+  const int64_t cache_dtype = fp32_cache ? kFloat : q_dtype;
 
   auto head_sizes = [&](int64_t channel_dim,
                         std::vector<int64_t> prefix) {
@@ -175,19 +194,6 @@ run_npu_chunk_kda_fwd(
     out_h = allocate_sizes(h_sizes, cache_dtype, q_meta);
   }
 
-  // chunk64 命中三算子组合；chunk32 命中同一公开 V2 入口的大融合分支。
-  // 后者允许空序列，前者仍要求 cu 严格递增。chunk32 的 norm/sigmoid 开关由
-  // Python 限定为 true，因此 switches_requested 恒会绕过 chunk64 工作量门控。
-  bool cu_strictly_increasing = true;
-  for (size_t idx = 0; idx + 1 < cu.size(); ++idx) {
-    if (cu[idx] >= cu[idx + 1]) {
-      cu_strictly_increasing = false;
-      break;
-    }
-  }
-  const bool switches_requested =
-      epsilon != kChunkKdaFwdDefaultEpsilon || use_qk_l2norm_in_kernel ||
-      use_beta_sigmoid_in_kernel || allow_neg_eigval || !use_exp2;
   const bool v2_scenario =
       q_meta.scalar_type == kBFloat16 && k_dim == 128 && v_dim == 128 &&
       (chunk_size == 64 || chunk_size == 32) &&
@@ -198,7 +204,7 @@ run_npu_chunk_kda_fwd(
   // 只有三算子组合（V2）可用。work_items 门控只是 A2/A3/A5 上 V2 与 V1 融合
   // 的性能取舍；A6 无 V1 可退，故绕过工作量门槛，v2_scenario 即走 V2。
   const bool arch960 = soc && std::strstr(soc, "Ascend960");
-  const bool use_v2 = kv256 || (v2_scenario &&
+  const bool use_v2 = kv256 || extended || (v2_scenario &&
                       (switches_requested || arch960 ||
                        work_items >= kChunkKdaFwdV2MinWorkItems));
 
