@@ -641,6 +641,18 @@ public:
         }
     }
 
+    // 单个 32 B 块容纳至多 8 个头。直接写入目标行，下一行继续从上一行累加。
+    __aicore__ inline void PrefixRows(LocalTensor<float> prefix, LocalTensor<float> input,
+                                     uint32_t rows, uint32_t heads)
+    {
+        Adds(prefix, input, 0.0f, heads);
+        PipeBarrier<PIPE_V>();
+        for (uint32_t i = 1; i < rows; ++i) {
+            Add(prefix[i * 8], prefix[(i - 1) * 8], input[i * 8], heads);
+            PipeBarrier<PIPE_V>();
+        }
+    }
+
     __aicore__ inline bool CanPrefixPair() const { return prefixPairSafe_; }
 
     __aicore__ inline void PrefixPair(const Chunk &c, uint64_t headBegin,
@@ -664,8 +676,9 @@ public:
         Duplicate(prefix, 0.0f, BT * 8);
         Duplicate(acc, 0.0f, 8);
         if constexpr (RawBthPrefix) {
-            static_assert(!Prepared && BT == 64,
-                "Raw BTH prefix pair reuses the BT64 input staging area");
+            static_assert(!Prepared && (BT == 64 || VectorSolve32) &&
+                InputBth + BT * 8 * sizeof(float) <= PrefixBth,
+                "Raw BTH prefix pair must fit its input staging area");
             // beta 的两槽 Gather 读取整个 BT，未 DMA 的真实尾行须与单窗路径同为零。
             Duplicate(input, 0.0f, BT * 8);
         }
@@ -720,15 +733,19 @@ public:
         }
         ActivatePrepareGate<BT>(r_, a_, input, headBegin, activeHeads,
             static_cast<uint32_t>(c.valid), firstSlot);
-        for (uint32_t row = 0; row < c.valid; ++row) {
-            if (row == 0) {
-                Adds(acc, input[row * 8], 0.0f, activeHeads);
-            } else {
-                Add(acc, acc, input[row * 8], activeHeads);
+        if constexpr (VectorSolve32) {
+            PrefixRows(prefix, input, static_cast<uint32_t>(c.valid), activeHeads);
+        } else {
+            for (uint32_t row = 0; row < c.valid; ++row) {
+                if (row == 0) {
+                    Adds(acc, input[row * 8], 0.0f, activeHeads);
+                } else {
+                    Add(acc, acc, input[row * 8], activeHeads);
+                }
+                PipeBarrier<PIPE_V>();
+                Copy(prefix[row * 8], acc, activeHeads, 1, {1, 1, 8, 8});
+                PipeBarrier<PIPE_V>();
             }
-            PipeBarrier<PIPE_V>();
-            Copy(prefix[row * 8], acc, activeHeads, 1, {1, 1, 8, 8});
-            PipeBarrier<PIPE_V>();
         }
         ScalePrepareCumsum(a_, prefix, acc, static_cast<uint32_t>(c.valid), activeHeads);
         for (uint32_t i = 0; i < 2; ++i) {
@@ -942,7 +959,9 @@ public:
         }
         EffectiveBeta(c, begin, count, slot, slot);
         ActivatePrepareGate<BT>(r_, a_, input, begin, count, static_cast<uint32_t>(c.valid), slot);
-        if (!CompensatePublicGatePrefix(input, prefix, acc, static_cast<uint32_t>(c.valid), count, slot)) {
+        if constexpr (VectorSolve32) {
+            PrefixRows(prefix, input, static_cast<uint32_t>(c.valid), count);
+        } else if (!CompensatePublicGatePrefix(input, prefix, acc, static_cast<uint32_t>(c.valid), count, slot)) {
             for (uint32_t row = 0; row < c.valid; ++row) {
                 if (row == 0) {
                     Adds(acc, input[row * 8], 0.0f, count);
