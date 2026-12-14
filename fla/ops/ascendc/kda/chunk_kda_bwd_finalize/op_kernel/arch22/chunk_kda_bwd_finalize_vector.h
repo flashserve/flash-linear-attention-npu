@@ -792,19 +792,15 @@ public:
                                  ROWS * CHUNK_SIZE);
                 }
                 AscendC::PipeBarrier<PIPE_V>();
-                if constexpr (CAPTURE) {
-                    AscendC::Muls(value, value, matrix == 0 ? 65536.0f : -65536.0f, ROWS * CHUNK_SIZE);
-                } else {
-                    // For each 8x8 block, D'[i,j] = D[i,j] * 2^(h[j]-h[i]-7).
-                    constexpr float gain[] = {1.f, 0x1p20f, 0x1p40f, 0x1p60f,
-                                              0x1p28f, 0x1p48f, 0x1p68f, 0x1p88f};
-                    for (uint32_t r = 0; r < ROWS; r += 8) {
-                        const float scale = (matrix == 0 ? 0x1p-7f : -0x1p-7f) / gain[(first + r) / 8];
-                        #pragma unroll
-                        for (uint32_t j = 0; j < 8; ++j) {
-                            auto block = value[r * CHUNK_SIZE + j * 8];
-                            AscendC::Muls(block, block, scale * gain[j], 8, 8, {1, 1, 8, 8});
-                        }
+                // For each 8x8 block, D'[i,j] = D[i,j] * 2^(h[j]-h[i]-7).
+                constexpr float gain[] = {1.f, 0x1p20f, 0x1p40f, 0x1p60f,
+                                          0x1p28f, 0x1p48f, 0x1p68f, 0x1p88f};
+                for (uint32_t r = 0; r < ROWS; r += 8) {
+                    const float scale = (matrix == 0 ? 0x1p-7f : -0x1p-7f) / gain[(first + r) / 8];
+                    #pragma unroll
+                    for (uint32_t j = 0; j < 8; ++j) {
+                        auto block = value[r * CHUNK_SIZE + j * 8];
+                        AscendC::Muls(block, block, scale * gain[j], 8, 8, {1, 1, 8, 8});
                     }
                 }
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputFree_[outputSlot]);
@@ -862,15 +858,13 @@ public:
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(inputReady_[slot]);
             }
         }
-        if constexpr (!CAPTURE) {
-            // Shift only the private intra gate. The diagonal is unchanged.
-            constexpr float h[] = {0.f, 20.f, 40.f, 60.f, 28.f, 48.f, 68.f, 88.f};
-            for (uint32_t r = 8; r < rows; r += 8) {
-                auto part = g[r * HEAD_DIM];
-                AscendC::Adds(part, part, h[r / 8], (rows - r < 8 ? rows - r : 8) * HEAD_DIM);
-            }
-            AscendC::PipeBarrier<PIPE_V>();
+        // Shift only the private intra gate. The diagonal is unchanged.
+        constexpr float h[] = {0.f, 20.f, 40.f, 60.f, 28.f, 48.f, 68.f, 88.f};
+        for (uint32_t r = 8; r < rows; r += 8) {
+            auto part = g[r * HEAD_DIM];
+            AscendC::Adds(part, part, h[r / 8], (rows - r < 8 ? rows - r : 8) * HEAD_DIM);
         }
+        AscendC::PipeBarrier<PIPE_V>();
         // The partial harness captures both bands; its reusable workspace retains
         // band s=0. Stage 8/10 must consume each band before the next iteration
         // overwrites these slots.
@@ -1218,7 +1212,7 @@ public:
             if (active != 0) {
                 AscendC::Mul(local, input, exponent[tile * ELEMENTS], active * HEAD_DIM);
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Muls(local, local, CAPTURE ? 0x1p-16f : 0x1p7f, active * HEAD_DIM);
+                AscendC::Muls(local, local, 0x1p7f, active * HEAD_DIM);
                 AscendC::Mul(product, key, rowScale, 64, active, {1, 1, 0, 16, 16, 1});
                 AscendC::Mul(product[64], key[64], rowScale, 64, active, {1, 1, 0, 16, 16, 1});
                 AscendC::PipeBarrier<PIPE_V>();
@@ -1469,8 +1463,8 @@ public:
                 AscendC::Mul(left, left, exponent, count);
                 AscendC::Div(right, right, exponent, count);
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Muls(left, left, CAPTURE ? 0x1p-16f : 0x1p7f, count);
-                AscendC::Muls(right, right, CAPTURE ? 0x1p-16f : 0x1p7f, count);
+                AscendC::Muls(left, left, 0x1p7f, count);
+                AscendC::Muls(right, right, 0x1p7f, count);
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Mul(product, left, key, count);
                 AscendC::PipeBarrier<PIPE_V>();
