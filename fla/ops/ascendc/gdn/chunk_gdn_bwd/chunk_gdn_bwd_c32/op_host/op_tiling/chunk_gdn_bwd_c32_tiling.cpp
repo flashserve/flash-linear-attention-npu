@@ -1,0 +1,69 @@
+// Copyright (c) 2026 Tianjin University, Ltd.
+// Licensed under the BSD 3-Clause License.
+#include <algorithm>
+#include <cmath>
+#include "op_common/log/log.h"
+#include "register/op_impl_registry.h"
+#include "platform/platform_ascendc.h"
+#include "../../op_kernel/chunk_gdn_bwd_c32_struct.h"
+
+namespace optiling {
+namespace {
+struct C32CompileInfo {};
+ge::graphStatus TileC32(gert::TilingContext *ctx)
+{
+    auto *meta = ctx->GetTilingData<ChunkGdnBwdC32Tiling>();
+    auto *work = ctx->GetWorkspaceSizes(1);
+    const auto *scale = ctx->GetAttrs()->GetAttrPointer<double>(0);
+    if (!meta || !work || !scale || !std::isfinite(*scale)) {
+        return ge::GRAPH_FAILED;
+    }
+    for (int i = 0; i < 9; ++i) {
+        if (!ctx->GetInputShape(i) || !ctx->GetInputDesc(i) ||
+            ctx->GetInputDesc(i)->GetDataType() != ge::DT_FLOAT) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("ChunkGdnBwdC32", "input", "requires nine FP32 tensors");
+            return ge::GRAPH_FAILED;
+        }
+    }
+    const auto &q = ctx->GetInputShape(0)->GetStorageShape();
+    const auto &v = ctx->GetInputShape(2)->GetStorageShape();
+    if (q.GetDimNum() != 4 || v.GetDimNum() != 4 || q.GetDim(3) != 32 || v.GetDim(3) != 32 ||
+        q.GetDim(0) <= 0 || q.GetDim(1) <= 0 || q.GetDim(2) <= 0 || q.GetDim(2) > UINT32_MAX ||
+        v.GetDim(0) != q.GetDim(0) || q.GetDim(2) != v.GetDim(2) || v.GetDim(1) <= 0 ||
+        v.GetDim(1) % q.GetDim(1) || v.GetDim(1) / q.GetDim(1) > 16 ||
+        q.GetDim(0) > UINT32_MAX / v.GetDim(1)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("ChunkGdnBwdC32", "q,v", "expected BNSD, D=32 and G in [1,16]");
+        return ge::GRAPH_FAILED;
+    }
+    const auto values = v.GetShapeSize();
+    const auto states = v.GetDim(0) * v.GetDim(1) * 1024;
+    const int64_t sizes[] = {q.GetShapeSize(), q.GetShapeSize(), values, values/32, values/32, values, values,
+                              states, states};
+    for (int i = 1; i < 9; ++i) {
+        const auto size = ctx->GetInputShape(i)->GetStorageShape().GetShapeSize();
+        if (size != sizes[i] && !(i >= 7 && size == 1)) {
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON("ChunkGdnBwdC32", "input elements", std::to_string(size),
+                                                  std::to_string(sizes[i]));
+            return ge::GRAPH_FAILED;
+        }
+    }
+    platform_ascendc::PlatformAscendC platform(ctx->GetPlatformInfo());
+    meta->tasks = q.GetDim(0) * q.GetDim(1);
+    meta->tokens = q.GetDim(2);
+    meta->group = v.GetDim(1) / q.GetDim(1);
+    meta->cores = std::min<uint32_t>(platform.GetCoreNumAic(), meta->tasks);
+    meta->scale = static_cast<float>(*scale);
+    meta->hasInitial = ctx->GetInputShape(7)->GetStorageShape().GetShapeSize() != 1;
+    meta->hasDht = ctx->GetInputShape(8)->GetStorageShape().GetShapeSize() != 1;
+    // Keep only chunk boundaries and innovations, reusing the same arena across heads.
+    const uint64_t chunks = (static_cast<uint64_t>(meta->tokens) + 31) / 32;
+    work[0] = platform.GetLibApiWorkSpaceSize() +
+        meta->cores * (GDN_BWD32_TILES + 2 * chunks) * GDN_BWD32_TILE_BYTES;
+    ctx->SetBlockDim(meta->cores);
+    ctx->SetTilingKey(0);
+    return ge::GRAPH_SUCCESS;
+}
+}
+IMPL_OP_OPTILING(ChunkGdnBwdC32).Tiling(TileC32)
+    .TilingParse<C32CompileInfo>([](gert::TilingParseContext *) { return ge::GRAPH_SUCCESS; });
+}

@@ -4,7 +4,9 @@
 
 ## 功能
 
-`ChunkGatedDeltaRuleBwd` 实现 Gated Delta Rule 的分块反向计算。所有支持的 SoC 统一
+A2/A3 的 FP32 定长 C32 训练由 `ChunkGdnBwdC32` 单独处理。每组核负责一个 batch 和一个 Q/K 头，依次处理共享该头的 V 头，累加 dq 和 dk。核内先重建块边界状态，再逆序递推状态梯度。C32 的形状和开关见 [API 文档](docs/api.md)。
+
+`ChunkGatedDeltaRuleBwd` 实现 Gated Delta Rule 的分块反向计算。C64 路径在各平台
 依次调度 `ChunkGdnBwdIntra`、`ChunkFwdH`、`ChunkGatedDeltaRuleBwdDhu`
 和 `ChunkGatedDeltaRuleBwdFinalize`。当前实现支持定长和变长序列、GVA、可选初始状态、
 Q/K L2Norm 反向以及 beta sigmoid 反向。
@@ -112,7 +114,7 @@ executor cache 的隔离方式见[设计说明](../chunk_gated_delta_rule_bwd_fi
 | --- | --- | --- |
 | `layout` | `BNSD/BSND/NTD/TND` | 仅控制 q/k/v 及 dq/dk/dv 的公开布局 |
 | `scale` | 有限浮点数 | Query 缩放因子，通常为 `K**-0.5` |
-| `chunkSize` | `64` | 分块大小 |
+| `chunkSize` | `64` 或 `32` | C32 仅支持 A2/A3 FP32 定长 |
 | `useExp2` | `true/false` | gate 分别使用以 2 为底或自然指数语义 |
 | `useGateInKernel` | 仅 `false` | 当前要求传入前向已处理的门控值 |
 | `useQkL2normInKernel` | `true/false` | 为 true 时必须提供 q/k rstd |
@@ -129,7 +131,7 @@ executor cache 的隔离方式见[设计说明](../chunk_gated_delta_rule_bwd_fi
   executor 先将二者统一为共同较高精度（任一为 FP32 则均用 FP32），再调用内部 Finalize。
   独立调用 [Finalize](../chunk_gated_delta_rule_bwd_finalize/docs/api.md) 时，g/beta 必须同为 BF16 或同为 FP32。
   dq/dk/dv 分别跟随 q/k/v；dG/dBeta 分别转回原始 g/beta dtype，混合输入时两路标量梯度的 dtype 也可不同。
-- 支持 `K=128`、`V=128`、`chunkSize=64`。
+- C64 支持 `K=128`、`V=128`、`chunkSize=64`。
 - DAV_2201 的 Python 稳定入口支持基础 BF16 C64 前向缓存对应的 `K=V=32/60/64/100`。
   入口将 Q/K/V、dO、可选初始状态与 dht 的特征轴补零到 128，使用原来的逻辑 scale。
   BF16 `A=[B,Hv,T,64]`、累计 gate 和序列元数据直接传给反向，dq/dk/dv/dh0 裁回逻辑尺寸。

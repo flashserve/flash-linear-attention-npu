@@ -74,6 +74,7 @@ constexpr int64_t kA5PublishedMaxG = 16;
 
 constexpr int64_t DIM_128 = 128;
 constexpr int64_t CHUNK_64 = 64;
+constexpr int64_t CHUNK_32 = 32;
 
 enum class Layout { BNSD, BSND };
 
@@ -535,9 +536,18 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "raw gate", "requires DAV_2201 and natural exponential");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (params.chunkSize != CHUNK_64) {
+    const bool c32 = params.chunkSize == CHUNK_32;
+    if (c32 && (!IsDav2201Device() || params.q->GetDataType() != DataType::DT_FLOAT ||
+                params.beta->GetDataType() != DataType::DT_FLOAT || params.g->GetDataType() != DataType::DT_FLOAT ||
+                params.useGateInKernel || params.useBetaSigmoidInKernel || params.useQkL2normInKernel ||
+                params.cuSeqlens || params.useExp2 || params.stateVFirst)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "chunkSize=32", "requires DAV_2201 fixed FP32 K-first with external activations and natural exp");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (!c32 && params.chunkSize != CHUNK_64) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-            OP_NAME, "chunkSize", std::to_string(params.chunkSize), "chunkSize must be 64");
+            OP_NAME, "chunkSize", std::to_string(params.chunkSize), "chunkSize must be 32 or 64");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!std::isfinite(params.scale)) {
@@ -559,10 +569,11 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
             "B/HK/HV/T must be positive");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (!(info.keyDim == DIM_128 && info.valueDim == DIM_128)) {
+    const int64_t width = c32 ? 32 : DIM_128;
+    if (info.keyDim != width || info.valueDim != width) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "K/V", std::to_string(info.keyDim) + "," + std::to_string(info.valueDim),
-            "K and V must both be 128");
+            "K and V must both be " + std::to_string(width));
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (info.hv % info.hk != 0 || info.hv / info.hk > kA5PublishedMaxG) {
@@ -827,6 +838,51 @@ const aclTensor *RawGateGradient(const Params &params, const aclTensor *dActivat
     return dRaw;
 }
 
+OP_TYPE_REGISTER(ChunkGdnBwdC32);
+
+aclnnStatus LaunchC32(const Params &p, const ShapeInfo &info, const aclTensor *dO,
+                      const aclTensor *g, const aclTensor *beta, aclOpExecutor *executor)
+{
+    const auto alloc = [executor](const op::Shape &shape) {
+        return executor->AllocTensor(shape, DataType::DT_FLOAT, Format::FORMAT_ND);
+    };
+    const auto head = [&](const aclTensor *x) {
+        return info.sequenceMajor ? TransposeContiguous(x, {0, 2, 1, 3}, executor) : x;
+    };
+    const auto *q = head(p.q);
+    const auto *k = head(p.k);
+    const auto *v = head(p.v);
+    if (!q || !k || !v) {
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
+    const auto *h0 = p.initialState ? p.initialState : alloc(MakeShape({1}));
+    const auto *dht = p.dht ? p.dht : alloc(MakeShape({1}));
+    const auto *dh0 = p.dh0Out ? p.dh0Out : alloc(MakeShape({1}));
+    const auto *dq = info.sequenceMajor ? alloc(q->GetViewShape()) : p.dqOut;
+    const auto *dk = info.sequenceMajor ? alloc(k->GetViewShape()) : p.dkOut;
+    const auto *dv = info.sequenceMajor ? alloc(v->GetViewShape()) : p.dvOut;
+    const auto *db = alloc(beta->GetViewShape());
+    const auto *dg = alloc(g->GetViewShape());
+    if (!h0 || !dht || !dh0 || !dq || !dk || !dv || !db || !dg) {
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
+    auto ret = ADD_TO_LAUNCHER_LIST_AICORE(ChunkGdnBwdC32,
+        OP_INPUT(q, k, v, g, beta, p.a, dO, h0, dht), OP_OUTPUT(dq, dk, dv, db, dg, dh0), OP_ATTR(p.scale));
+    if (ret != ACLNN_SUCCESS) {
+        return ret;
+    }
+    if (info.sequenceMajor && (ViewCopy(head(dq), p.dqOut, executor) != ACLNN_SUCCESS ||
+        ViewCopy(head(dk), p.dkOut, executor) != ACLNN_SUCCESS ||
+        ViewCopy(head(dv), p.dvOut, executor) != ACLNN_SUCCESS)) {
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
+    if (ViewCopy(TransposeContiguous(db, {0, 2, 1}, executor), p.dBetaOut, executor) != ACLNN_SUCCESS ||
+        ViewCopy(TransposeContiguous(dg, {0, 2, 1}, executor), p.dGOut, executor) != ACLNN_SUCCESS) {
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
+    return ACLNN_SUCCESS;
+}
+
 namespace gdn_bwd {
 
 aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
@@ -976,6 +1032,15 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
                    (!params.useBetaSigmoidInKernel || betaRawHead != nullptr))) {
         OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: input layout conversion failed.", __func__);
         return ACLNN_ERR_INNER_NULLPTR;
+    }
+    if (params.chunkSize == CHUNK_32) {
+        const auto status = LaunchC32(params, info, dOHead, gHead, betaHead, executorPtr);
+        if (status != ACLNN_SUCCESS) {
+            return status;
+        }
+        *workspaceSize = uniqueExecutor->GetWorkspaceSize();
+        uniqueExecutor.ReleaseTo(executor);
+        return ACLNN_SUCCESS;
     }
     if (params.stateVFirst) {
         initialStateKv = TransposeContiguous(params.initialState, {0, 1, 3, 2}, executorPtr);
