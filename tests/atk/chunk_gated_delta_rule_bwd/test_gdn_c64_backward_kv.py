@@ -99,7 +99,7 @@ def test_backward_c64_bf16_v_first_fp32_state(has_state):
 
 
 def check_backward(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht,
-                   dtype, state_dtype, dht_dtype, *, state_v_first=False):
+                   dtype, state_dtype, dht_dtype, *, state_v_first=False, chunk_size=64):
     import torch_npu
     from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_bwd, npu_chunk_gated_delta_rule_fwd
 
@@ -110,7 +110,7 @@ def check_backward(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht,
     ref = load_reference()
     batch = 1 if boundaries else 2
     scale = dim ** -0.5
-    case = ref.GdnCase(batch, hk, hv, tokens, dim, dim, 64, scale,
+    case = ref.GdnCase(batch, hk, hv, tokens, dim, dim, chunk_size, scale,
                        "state_initial_final" if has_state else "state_zero_final", boundaries)
     rng = torch.Generator().manual_seed(42)
     q = F.normalize(torch.randn(batch, hk, tokens, dim, generator=rng), dim=-1).to(dtype)
@@ -142,6 +142,11 @@ def check_backward(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht,
     h0_npu = h0.to(device) if h0 is not None else None
     dht_npu = dht.to(device) if dht is not None else None
     cumsum_npu, a_npu = cumsum.float().to(device), a.to(dtype).to(device)
+    if chunk_size == 32:
+        _, _, cumsum_npu, a_npu, *_ = npu_chunk_gated_delta_rule_fwd(
+            *qkv, g.to(device), beta_npu, layout=layout, scale=scale, chunk_size=chunk_size,
+            initial_state=h0_npu, output_final_state=True, disable_recompute=True,
+        )
     if state_v_first:
         if h0_npu is not None:
             h0_npu = h0_npu.transpose(-1, -2).contiguous()
@@ -156,7 +161,7 @@ def check_backward(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht,
 
     actual = npu_chunk_gated_delta_rule_bwd(
         *qkv, cumsum_npu, beta_npu, a_npu, do.to(device), scale, layout=layout,
-        cu_seqlens=boundaries, chunk_indices=ref.canonical_chunk_indices(boundaries, 64),
+        cu_seqlens=boundaries, chunk_indices=ref.canonical_chunk_indices(boundaries, chunk_size), chunk_size=chunk_size,
         initial_state=h0_npu, dht=dht_npu, state_v_first=state_v_first,
     )
 
@@ -164,7 +169,14 @@ def check_backward(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht,
     for name, result, target in zip(BACKWARD_THRESHOLDS, actual, expected):
         error = (result.cpu().double() - target).square().mean().sqrt()
         scale_ref = target.square().mean().sqrt() + 1e-8
-        assert_backward_rmse(name, error / scale_ref)
+        if chunk_size == 32:
+            limit = 0.01 if name in ("dg", "dbeta") else 0.005
+            if target.count_nonzero() == 0:
+                torch.testing.assert_close(result.cpu().double(), target, atol=1e-7, rtol=0)
+            else:
+                assert error / scale_ref < limit, name
+        else:
+            assert_backward_rmse(name, error / scale_ref)
     assert all(tensor is None for tensor in actual[len(expected):])
 
 
@@ -196,3 +208,14 @@ def test_backward_c64_bf16_dbeta_preserves_state_product():
         1.0, layout="BSND", dht=dht.to(device),
     )
     assert dbeta.item() == 2**-8
+
+
+@pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="set GDN_TEST_DEVICE for NPU execution")
+@pytest.mark.parametrize("layout", ["BSND", "BNSD"])
+@pytest.mark.parametrize("tokens,hv,has_state,has_dht", [
+    (1, 2, False, False), (31, 4, True, False), (32, 2, False, True), (33, 4, True, True),
+    (63, 4, False, False), (64, 2, True, False), (65, 4, False, True), (129, 2, True, True),
+])
+def test_backward_c32_fp32(layout, tokens, hv, has_state, has_dht):
+    check_backward(32, layout, tokens, 2, hv, None, has_state, has_dht,
+                   torch.float32, torch.float32, torch.float32, chunk_size=32)

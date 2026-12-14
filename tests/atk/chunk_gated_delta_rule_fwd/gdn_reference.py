@@ -38,8 +38,8 @@ class GdnCase:
     def validate(self) -> None:
         if self.key_dim <= 0 or self.value_dim <= 0:
             raise ValueError(f"K/V 必须为正数，实际为 {self.key_dim}/{self.value_dim}")
-        if self.chunk_size not in (64, 128):
-            raise ValueError(f"chunk_size 必须为 64/128，实际为 {self.chunk_size}")
+        if self.chunk_size not in (32, 64, 128):
+            raise ValueError(f"chunk_size 必须为 32/64/128，实际为 {self.chunk_size}")
         if self.k_heads <= 0 or self.v_heads <= 0 or self.v_heads % self.k_heads != 0:
             raise ValueError(
                 f"GVA 约束要求 Hk 能整除 Hv：Hk={self.k_heads}, Hv={self.v_heads}"
