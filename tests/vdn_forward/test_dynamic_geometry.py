@@ -94,6 +94,45 @@ class TestDynamicGeometry(unittest.TestCase):
             vdn_forward_from_features(*args, **dict(kwargs, frame_size=(3, 6)))
 
     @torch.inference_mode()
+    def test_vector_normalization_and_tail(self):
+        # A one-token text state with only channel zero active makes the
+        # readout a scalar multiple of the normalized query. Include a single
+        # valid row after the 64-token tile and values below the L2 floor.
+        dtype = torch.bfloat16
+        x = torch.zeros((1, 1, 65, 128), dtype=dtype)
+        x[0, 0, (1, 2, 32, 63, 64), 0] = torch.tensor([1.0, -(2**-23), -1.0, 0.0, 2**-23], dtype=dtype)
+        q = x.to(self.device)
+        text = torch.zeros((1, 1, 128), dtype=dtype, device=self.device)
+        text[..., 0] = 1
+        _, k, v, beta, _, bounds, _ = make_case(1, 1, 65, dtype, text=False)
+        # Zero projection and log rate give alpha = exp(-softplus(0)) = 1/2.
+        # The forward and backward contributions then sum to one text state.
+        projection = torch.zeros((128, 128), dtype=dtype, device=self.device)
+        result = self.call_dynamic(
+            q,
+            k.to(self.device),
+            v.to(self.device),
+            beta.to(self.device),
+            bounds,
+            frame_mean=torch.zeros((1, 128), device=self.device),
+            down_weight=projection,
+            up_weight=projection,
+            dt_bias=torch.zeros(128, device=self.device),
+            a_log=torch.zeros(1, device=self.device),
+            text_k=text,
+            text_v=text,
+            text_beta=torch.ones((1, 1), dtype=dtype, device=self.device),
+        )
+        # For K = e0 and beta = 1, the inverse contributes 1/2, and the
+        # projected text state includes a second factor of 1/2.
+        silu = torch.nn.functional.silu(x.float()).to(dtype)
+        length = silu.float().norm(dim=-1, keepdim=True).to(dtype).clamp_min(1e-6)
+        normalized = (silu.float() / length.float()).to(dtype)
+        scale = torch.nn.functional.silu(torch.tensor(1.0, dtype=dtype)).float() * 0.25
+        gold = (normalized.float() * scale).to(dtype)
+        torch.testing.assert_close(result.cpu(), gold, rtol=0, atol=0)
+
+    @torch.inference_mode()
     def test_text_longer_than_video(self):
         # Identical unit-direction keys yield an analytic state for each head.
         # Nonzero text is observable by choosing a single-frame exclusion window.

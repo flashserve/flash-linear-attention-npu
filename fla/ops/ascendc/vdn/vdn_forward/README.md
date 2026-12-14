@@ -57,21 +57,15 @@ F 为帧数，H 为本卡头数，S 为每帧 token 数，W 为帧均值宽度�
 
 `op_kernel/vdn_forward.cpp` 定义混合核入口。CMake 将该文件的语言显式设为 `ASC`，由毕昇编译器编译 Ascend C。wheel 构建脚本把设备库和前端 tiling 版本信息一起打包，Stable ABI 负责检查缓冲区并提交一次调用。
 
-`op_kernel/vdn_forward_vector.ll` 是由 Triton 生成并整理的 LLVM IR。以下设备函数在构建时链接到同一个混合核，运行时不会发起 Triton JIT 或额外的 kernel 调用。
+向量逻辑由 Ascend C 实现，与 Cube 计算在同一个混合核内执行。
 
-| AIV 函数 | 作用 |
-| --- | --- |
-| `VdnQuery` | Q 的 SiLU、L2 归一化和读出布局转换 |
-| `VdnKey`、`VdnValue` | 接收空间卷积结果，做五点时间卷积和 SiLU，再对 K 归一化、对 V 施加 beta |
-| `VdnKV` | 处理文本和关闭卷积时的视频 K/V |
-| `VdnInit` | 构造 Newton 求解的系统矩阵和视频初值，文本初值单独设为缩放后的单位矩阵 |
+- `vdn_forward_vector.h` 从投影后的张量或空间卷积结果读取 Q/K/V。时间卷积逐点完成乘加，乘积和各次累加都保留 BF16 舍入。SiLU 后，Q/K 按 128 维做 L2 归一化，V 乘以 beta。文本 K/V 和关闭卷积时的视频 K/V 共用投影输入路径。
+- `vdn_forward_init.h` 将每个 128×128 的 Gram 矩阵分成四个 64×64 象限，在 AIV 上完成转置、对称化、加单位阵和视频 Newton 初值计算。文本初值按文本长度单独计算。
 
-`frontend_codegen.py` 调用 CANN 的 `opc` 生成投影和 Gram 矩阵乘实现。空间卷积使用 `vdn_forward_cube_conv.h`，调用方传入当前帧块的实际长度，尾块按有效行搬运，并限制各核的写回范围。
-
-构建优先使用 CANN 的 `meta_op.aiv.c220.O0.bc`。对于将该库内嵌在 `hivmc` 中的工具链，`extract_device_library.py` 提取对应的 A2 向量库。也可通过 `VDN_VECTOR_LIBRARY` 指定匹配的 bitcode 文件。VDN 本身无需在构建时导入 Triton。
+`frontend_codegen.py` 调用 CANN 的 `opc` 生成投影和 Gram 矩阵乘的设备源码，编译时内联到混合核中。空间卷积使用 `vdn_forward_cube_conv.h`，调用方传入当前帧块的实际长度，尾块按有效行搬运，并限制各核的写回范围。
 
 ## 构建及验证
 
-构建脚本要求 CANN 8.5 及以上版本。设备验证环境为 Ascend 910B3（20 AIC / 40 AIV）和 CANN 9.2.1，24 AIC / 48 AIV 仅验证了主机分块。构建依赖 CATLASS、PTO、opc 和 LLVM 工具链。按仓库的 wheel 构建流程执行。只指定 `FLA_NPU_OPS=vdn_forward` 时，打包脚本构建基础 OPP 并额外编译一份大融合设备库。已有兼容基础包时可使用仓库的 `build_py --opp-run` 选项。混合筛选中其余算子决定基础 OPP 的范围。
+构建脚本要求 CANN 8.5 及以上版本。设备验证环境为 Ascend 910B3（20 AIC / 40 AIV）和 CANN 9.2.1，24 AIC / 48 AIV 仅验证了主机分块。构建依赖 Ascend C 编译器、CATLASS、PTO 和 opc。按仓库的 wheel 构建流程执行。只指定 `FLA_NPU_OPS=vdn_forward` 时，打包脚本构建基础 OPP 并额外编译一份大融合设备库。已有兼容基础包时可使用仓库的 `build_py --opp-run` 选项。混合筛选中其余算子决定基础 OPP 的范围。
 
 [精度、确定性和性能测试](../../../../../tests/vdn_forward/README.md)

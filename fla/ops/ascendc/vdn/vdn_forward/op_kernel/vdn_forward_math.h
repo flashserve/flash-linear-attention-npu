@@ -116,7 +116,7 @@ __aicore__ inline void SplitMatrix(GM_ADDR input, GM_ADDR high, GM_ADDR low, int
         const int64_t off = int64_t(j) * E;
         DataCopy(x, src[off], E);
         PipeBarrier<PIPE_ALL>();
-        // VdnInit stores +M for RunFour. Split -M so the residual is I - M X.
+        // VdnVector::Init stores +M for RunFour. Split -M so the residual is I - M X.
         if constexpr (byRow) {
             Muls(x, x, -1.0f, E);
             PipeBarrier<PIPE_V>();
@@ -220,7 +220,7 @@ __aicore__ inline void CorrectionProduct(GM_ADDR a, GM_ADDR b, GM_ADDR out, int 
 #endif
 
 // Use the same six scratch matrices per AIC as RunFour. The caller's Newton
-// solve has completed before entry. VdnInit stores the positive system matrix.
+// solve has completed before entry. VdnVector::Init stores the positive system matrix.
 // For video add dX to the estimate. For long text preserve both components
 // for separate multiplication by the value Gram.
 __aicore__ inline void Refine(GM_ADDR system, GM_ADDR estimate, GM_ADDR workspace, GM_ADDR deltaOut, int batch)

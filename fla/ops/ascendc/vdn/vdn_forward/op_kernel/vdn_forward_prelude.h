@@ -167,8 +167,7 @@ __aicore__ inline void Run(Addresses g)
         const auto v = PackText(g, 6, 2, g.p[WK32]);
         g.extra[7] = PackBeta(g);
         SyncAll<true>();
-        VdnKV(0, nullptr, nullptr, k, v, g.extra[7], g.p[Key], g.p[Value], 1, g.h, g.length,
-              GetBlockNum() * GetSubBlockNum(), 1, 1, GetBlockIdx());
+        VdnVector::ProjectedKV(k, v, g.extra[7], g.p[Key], g.p[Value], 1, g.h, g.length);
 #endif
     }
     SyncAll<false>();

@@ -48,8 +48,7 @@ __aicore__ inline void DynamicPrelude(Addresses g)
         const auto v = Prelude::PackText(t, 6, 2, t.p[WK32]);
         t.p[Beta] = beta + int64_t(head) * g.length * 2;
         SyncAll<true>();
-        VdnKV(0, nullptr, nullptr, k, v, t.p[Beta], t.p[Key], t.p[Value], 1, t.h, t.length,
-              GetBlockNum() * GetSubBlockNum(), 1, 1, GetBlockIdx());
+        VdnVector::ProjectedKV(k, v, t.p[Beta], t.p[Key], t.p[Value], 1, t.h, t.length);
 #endif
         SyncAll<false>();
 #if defined(__DAV_VEC__)
@@ -142,7 +141,6 @@ __aicore__ inline void PanelFeatures(Addresses g, int height, int width, bool ke
         return;
     }
 #if defined(__DAV_VEC__)
-    const int workers = GetBlockNum() * GetSubBlockNum();
     if (g.conv) {
         for (int v = 0; v < 2; ++v) {
             VdnVectorConv::Prepare(g, v, g.tokens, height, width, 0, g.span);
@@ -151,8 +149,7 @@ __aicore__ inline void PanelFeatures(Addresses g, int height, int width, bool ke
             SyncAll<true>();
         }
     } else
-        VdnKV(0, nullptr, nullptr, g.p[K], g.p[V], g.p[Beta], g.p[Key], g.p[Value], g.f, g.h, g.tokens, workers, 1, 1,
-              GetBlockIdx());
+        VdnVector::ProjectedKV(g.p[K], g.p[V], g.p[Beta], g.p[Key], g.p[Value], g.f, g.h, g.tokens);
 #endif
     SyncAll<false>();
 #if defined(__DAV_VEC__)
@@ -241,8 +238,7 @@ __global__ __aicore__ __mix__(1, 2) void VdnUnified(Addresses g, int height, int
             VdnBridgeKernel::Gather<bfloat16_t>(g.p[Prefix], g.p[Suffix], g.p[Bounds], g.p[Logs], state, bt);
             if (!keepQuery) {
                 PipeBarrier<PIPE_ALL>();
-                VdnQuery(0, nullptr, nullptr, g.p[Q] + feature, query, count, g.h, g.tokens,
-                         GetBlockNum() * GetSubBlockNum(), 1, 1, GetBlockIdx());
+                VdnVector::Transform<false, false>(g.p[Q] + feature, query, nullptr, nullptr, count, g.h, g.tokens);
             }
 #else
             VdnReadout::Project<bfloat16_t>(query, state, g.p[Y] + feature, count * g.h, g.tokens);

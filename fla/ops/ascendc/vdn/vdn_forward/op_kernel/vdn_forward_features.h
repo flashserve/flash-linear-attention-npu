@@ -6,20 +6,10 @@
 #include "vdn_forward_cube_conv.h"
 #include <prelude_native.hpp>
 #include "vdn_forward_math.h"
+#include "vdn_forward_vector.h"
+#include "vdn_forward_init.h"
 
 using namespace vdn_forward;
-
-// Device functions linked from vdn_forward_vector.ll. All run on the current AIV.
-extern "C" __aicore__ void VdnQuery(int64_t, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, int32_t, int32_t, int32_t, int32_t,
-                                    int32_t, int32_t, int64_t);
-extern "C" __aicore__ void VdnKey(int64_t, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, int32_t, int32_t,
-                                  int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t);
-extern "C" __aicore__ void VdnValue(int64_t, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, int32_t, int32_t,
-                                    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t);
-extern "C" __aicore__ void VdnKV(int64_t, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, int32_t,
-                                 int32_t, int32_t, int32_t, int32_t, int32_t, int64_t);
-extern "C" __aicore__ void VdnInit(int64_t, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, int32_t, int32_t, int32_t,
-                                   int32_t, int64_t, float, float);
 
 struct Addresses {
     GM_ADDR p[BufferCount];
@@ -201,17 +191,15 @@ __aicore__ inline void CastB(Addresses g)
 }
 #endif
 #if defined(__DAV_VEC__)
-// The text solve uses the system matrix only. Its initial iterate is
-// overwritten with textScale * I after all workers finish initialization.
+// The text solve sets its own initial iterate to textScale * I.
 __aicore__ inline void InitText(Addresses g)
 {
-    VdnInit(0, nullptr, nullptr, g.p[GramA], g.p[SystemMatrix], g.p[First], g.h, GetBlockNum() * GetSubBlockNum(), 1, 1,
-            GetBlockIdx(), g.textScale, 0.0f);
+    VdnVector::Init(g.p[GramA], g.p[SystemMatrix], nullptr, g.p[Eye], g.h, 0.f, 0.f);
 }
 __aicore__ inline void InitVideo(Addresses g)
 {
-    VdnInit(0, nullptr, nullptr, g.p[GramA], g.p[SystemMatrix], g.p[First], g.f * g.h, GetBlockNum() * GetSubBlockNum(),
-            1, 1, GetBlockIdx(), g.twiceScale, g.negativeScaleSquared);
+    VdnVector::Init(g.p[GramA], g.p[SystemMatrix], g.p[First], g.p[Eye], g.f * g.h, g.twiceScale,
+                    g.negativeScaleSquared);
 }
 __aicore__ inline void PackProjection(Addresses g, bool value, GM_ADDR packed, GM_ADDR filter)
 {
@@ -220,25 +208,21 @@ __aicore__ inline void PackProjection(Addresses g, bool value, GM_ADDR packed, G
 }
 __aicore__ inline void Temporal(Addresses g, bool value, int first, int count)
 {
-    const int workers = GetBlockNum() * GetSubBlockNum();
-    const int S = g.tokens;
-    const int64_t row = int64_t(first) * g.h * S;
-    const int64_t bytes = row * D * sizeof(bfloat16_t);
+    const int64_t row = int64_t(first) * g.h * g.tokens;
+    const int64_t offset = row * D * sizeof(bfloat16_t);
     if (value)
-        VdnValue(0, nullptr, nullptr, g.p[Panel], g.p[VTime], g.p[Value] + bytes, g.p[Beta] + row * sizeof(bfloat16_t),
-                 g.h, S, first + g.left, g.span, count, workers, 1, 1, GetBlockIdx());
+        VdnVector::Transform<true, true>(g.p[Panel], g.p[Value] + offset, g.p[Beta] + row * sizeof(bfloat16_t),
+                                         g.p[VTime], count, g.h, g.tokens, first + g.left, g.span);
     else
-        VdnKey(0, nullptr, nullptr, g.p[Panel], g.p[KTime], g.p[Key] + bytes, g.p[Key] + bytes, g.h, S, first + g.left,
-               g.span, count, workers, 1, 1, GetBlockIdx());
+        VdnVector::Transform<true, false>(g.p[Panel], g.p[Key] + offset, nullptr, g.p[KTime], count, g.h, g.tokens,
+                                          first + g.left, g.span);
 }
 __aicore__ inline void QueryFeatures(Addresses g, int first, int count)
 {
-    if (count == 0)
+    if (!count)
         return;
-    const int workers = GetBlockNum() * GetSubBlockNum();
-    const int S = g.tokens;
-    const int64_t bytes = int64_t(first) * g.h * S * D * sizeof(bfloat16_t);
-    VdnQuery(0, nullptr, nullptr, g.p[Q] + bytes, g.p[Query] + bytes, count, g.h, S, workers, 1, 1, GetBlockIdx());
+    const int64_t bytes = int64_t(first) * g.h * g.tokens * D * sizeof(bfloat16_t);
+    VdnVector::Transform<false, false>(g.p[Q] + bytes, g.p[Query] + bytes, nullptr, nullptr, count, g.h, g.tokens);
 }
 #endif
 #if defined(__DAV_CUBE__)
