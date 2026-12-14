@@ -22,6 +22,7 @@ struct TilingResult {
 #include <ATen/Operators.h>
 #include <torch/all.h>
 #include <torch/library.h>
+#include "acl/acl.h"
 #include "platform/platform_ascendc.h"
 #include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_host/chunk_fwd_h_tiling_processor.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
@@ -85,7 +86,7 @@ void RunKernel(const char *name, const OptionalTensors &inputList, at::TensorLis
     auto hostTiling = at::empty({static_cast<int64_t>((plan.data.size() + 31) / 32 * 32)},
         at::TensorOptions().dtype(at::kByte).device(at::kCPU).pinned_memory(true));
     std::memcpy(hostTiling.data_ptr(), plan.data.data(), plan.data.size());
-    auto tiling = hostTiling.to(like.device(), at::kByte, true, true);
+    auto tiling = at::empty(hostTiling.sizes(), like.options().dtype(at::kByte));
     uint8_t *pointers[32]{};
     uint8_t inputTypes[32]{};
     size_t position = 0;
@@ -102,12 +103,16 @@ void RunKernel(const char *name, const OptionalTensors &inputList, at::TensorLis
     pointers[position] = GetTensorPointer(tiling);
     // Own all buffers until the torch_npu dispatch queue has submitted the launch.
     auto call = [blocks = plan.blocks, key = plan.key, stream, launch, pointers, inputTypes,
-                 inputs, outputs, workspace, hostMetadata, plan = std::move(plan), hostTiling, tiling]() -> int {
+                 inputs = std::move(inputs), outputs = std::move(outputs), workspace,
+                 hostMetadata = std::move(hostMetadata), plan = std::move(plan), hostTiling, tiling]() -> int {
+        TORCH_CHECK(aclrtMemcpyAsync(tiling.data_ptr(), tiling.nbytes(), hostTiling.const_data_ptr(),
+            hostTiling.nbytes(), ACL_MEMCPY_HOST_TO_DEVICE, stream) == ACL_SUCCESS,
+            "ChunkFwdH: failed to copy tiling to the launch stream");
         launch(blocks, key, stream, pointers, plan.data.data(),
                plan.data.size(), inputTypes);
         return 0;
     };
-    at_npu::native::OpCommand::RunOpApi(name, call);
+    at_npu::native::OpCommand::RunOpApi(name, std::move(call));
 }
 
 

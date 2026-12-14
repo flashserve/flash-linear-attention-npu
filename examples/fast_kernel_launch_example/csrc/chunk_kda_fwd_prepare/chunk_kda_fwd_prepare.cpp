@@ -110,12 +110,13 @@ void RunKernel(const char *name, const OptionalTensors &inputList, at::TensorLis
     pointers[position++] = GetTensorPointer(workspace);
     // Own all buffers until the torch_npu dispatch queue has submitted the launch.
     auto call = [blocks = plan.blocks, key = plan.key, stream, launch, pointers, inputTypes,
-                 inputs, outputs, workspace, hostMetadata, plan = std::move(plan)]() -> int {
+                 inputs = std::move(inputs), outputs = std::move(outputs), workspace,
+                 hostMetadata = std::move(hostMetadata), plan = std::move(plan)]() -> int {
         launch(blocks, key, stream, pointers, plan.data.data(),
                plan.data.size(), inputTypes);
         return 0;
     };
-    at_npu::native::OpCommand::RunOpApi(name, call);
+    at_npu::native::OpCommand::RunOpApi(name, std::move(call));
 }
 
 
