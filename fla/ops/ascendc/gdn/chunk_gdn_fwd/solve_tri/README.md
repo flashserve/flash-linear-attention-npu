@@ -79,6 +79,7 @@ torch.ops.npu.npu_solve_tri(
    - `bsnd`: 输入 shape 为 `[B, S, H, chunkSize]`，单 chunk 内数据不连续
    - `tnd`: 输入 shape 为 `[total_T, H, chunkSize]`，需配合 cu_seqlens 和 chunk_indices 使用，单 chunk 内数据不连续
 4. **变长模式**：当 layout 为 "tnd" 时，cu_seqlens 和 chunk_indices 必须提供，数据类型为 INT64
+5. **定长模式**：使用 `bsnd` 或 `bnsd` 布局时，PyTorch 接口须省略 `cu_seqlens` 和 `chunk_indices`，或将两项均设为 `None`。
 
 ---
 
