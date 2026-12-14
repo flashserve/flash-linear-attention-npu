@@ -92,84 +92,61 @@ __simd_callee__ inline void ReplayStep(__ubuf__ float *state, __ubuf__ bfloat16_
     }
 }
 
-// 首尾转换和边界位置由标量侧选择，普通 token 循环不再分支。
-enum class CaptureStep { None, First, Interior, Last };
-
+// boundaryToken 是批内从 1 开始的步号，0 表示本批不保存边界。
 template <typename State>
-__simd_callee__ inline void ReplayRange(__ubuf__ float *state, __ubuf__ bfloat16_t *key, __ubuf__ bfloat16_t *decay,
-                                        __ubuf__ float *correction, __ubuf__ State *snapshot, MaskReg &mask,
-                                        uint16_t begin, uint16_t end)
-{
-#pragma unroll 1
-    for (uint16_t t = begin; t < end; ++t) {
-        ReplayStep<false>(state, key + t * KeyDim, decay + t * KeyDim, correction + t * A5Rows, snapshot, mask);
-        LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
-    }
-}
-
-// BF16 单 token 请求同时读取紧凑初值并生成最终状态，只递推一次。
-template <bool Capture>
-__simd_vf__ inline void UpdateSingle(__ubuf__ float *state, __ubuf__ bfloat16_t *key, __ubuf__ bfloat16_t *decay,
-                                     __ubuf__ float *correction, __ubuf__ bfloat16_t *snapshot)
-{
-    MaskReg mask = CreateMask<float, MaskPattern::ALL>();
-    ReplayStep<Capture, true, true>(state, key, decay, correction, snapshot, mask);
-}
-
-template <bool PackedInput, bool PackedOutput, CaptureStep Capture, typename State>
 __simd_vf__ inline void UpdateStateBatch(__ubuf__ float *state, __ubuf__ bfloat16_t *key, __ubuf__ bfloat16_t *decay,
                                          __ubuf__ float *correction, __ubuf__ State *snapshot,
-                                         uint16_t count, uint16_t boundaryIndex)
+                                         uint32_t count, uint32_t boundaryToken, bool firstBatch, bool lastBatch)
 {
     MaskReg mask = CreateMask<float, MaskPattern::ALL>();
-    if constexpr (PackedInput) {
-        ReplayStep<Capture == CaptureStep::First, true>(state, key, decay, correction, snapshot, mask);
-        LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
-    }
-    constexpr uint16_t begin = PackedInput ? 1 : 0;
-    const uint16_t end = PackedOutput ? count - 1 : count;
-    if constexpr (Capture == CaptureStep::Interior) {
-        ReplayRange(state, key, decay, correction, snapshot, mask, begin, boundaryIndex);
-        ReplayStep<true>(state, key + boundaryIndex * KeyDim, decay + boundaryIndex * KeyDim,
-                         correction + boundaryIndex * A5Rows, snapshot, mask);
-        LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
-        ReplayRange(state, key, decay, correction, snapshot, mask, boundaryIndex + 1, end);
-    } else {
-        ReplayRange(state, key, decay, correction, snapshot, mask, begin, end);
-    }
-    if constexpr (PackedOutput) {
-        ReplayStep<Capture == CaptureStep::Last, false, true>(
-            state, key + end * KeyDim, decay + end * KeyDim, correction + end * A5Rows, snapshot, mask);
-    }
-}
-
-// boundaryToken 是批内从 1 开始的步号，0 表示本批不保存边界。
-template <bool PackedInput, bool PackedOutput, typename State>
-__aicore__ inline void DispatchBatch(__ubuf__ float *state, __ubuf__ bfloat16_t *key, __ubuf__ bfloat16_t *decay,
-                                     __ubuf__ float *correction, __ubuf__ State *snapshot,
-                                     uint16_t count, uint16_t boundaryToken)
-{
-    if (boundaryToken == 0) {
-        UpdateStateBatch<PackedInput, PackedOutput, CaptureStep::None>(
-            state, key, decay, correction, snapshot, count, 0);
-        return;
-    }
-    if constexpr (PackedInput) {
-        if (boundaryToken == 1) {
-            UpdateStateBatch<true, PackedOutput, CaptureStep::First>(
-                state, key, decay, correction, snapshot, count, 0);
+    uint16_t first = 0;
+    if constexpr (std::is_same_v<State, bfloat16_t>) {
+        if (firstBatch && lastBatch && count == 1) {
+            if (boundaryToken == 1) {
+                ReplayStep<true, true, true>(state, key, decay, correction, snapshot, mask);
+            } else {
+                ReplayStep<false, true, true>(state, key, decay, correction, snapshot, mask);
+            }
             return;
         }
-    }
-    if constexpr (PackedOutput) {
-        if (boundaryToken == count) {
-            UpdateStateBatch<PackedInput, true, CaptureStep::Last>(
-                state, key, decay, correction, snapshot, count, 0);
-            return;
+        if (firstBatch) {
+            if (boundaryToken == 1) {
+                ReplayStep<true, true>(state, key, decay, correction, snapshot, mask);
+            } else {
+                ReplayStep<false, true>(state, key, decay, correction, snapshot, mask);
+            }
+            LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+            first = 1;
         }
     }
-    UpdateStateBatch<PackedInput, PackedOutput, CaptureStep::Interior>(
-        state, key, decay, correction, snapshot, count, boundaryToken - 1);
+    uint16_t stop = static_cast<uint16_t>(count);
+    if constexpr (std::is_same_v<State, bfloat16_t>) {
+        if (lastBatch) {
+            --stop;
+        }
+    }
+#pragma unroll 1
+    for (uint16_t t = first; t < stop; ++t) {
+        if (t + 1 == boundaryToken) {
+            ReplayStep<true>(state, key + t * KeyDim, decay + t * KeyDim, correction + t * A5Rows, snapshot, mask);
+        } else {
+            ReplayStep<false>(state, key + t * KeyDim, decay + t * KeyDim, correction + t * A5Rows, snapshot, mask);
+        }
+        // 下一步读取本步写入的 FP32 工作状态。
+        LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+    }
+    if constexpr (std::is_same_v<State, bfloat16_t>) {
+        if (lastBatch) {
+            auto lastKey = key + stop * KeyDim;
+            auto lastDecay = decay + stop * KeyDim;
+            auto lastCorrection = correction + stop * A5Rows;
+            if (boundaryToken == count) {
+                ReplayStep<true, false, true>(state, lastKey, lastDecay, lastCorrection, snapshot, mask);
+            } else {
+                ReplayStep<false, false, true>(state, lastKey, lastDecay, lastCorrection, snapshot, mask);
+            }
+        }
+    }
 }
 } // 命名空间 ReplayVector
 
@@ -641,32 +618,13 @@ private:
                 }
             }
         }
-        const uint16_t boundaryToken = capture ? static_cast<uint16_t>(boundaryStep - start) : 0;
+        const uint32_t boundaryToken = capture ? boundaryStep - start : 0;
         auto state = reinterpret_cast<__ubuf__ float *>(live.GetPhyAddr());
         auto k = reinterpret_cast<__ubuf__ bfloat16_t *>(key.GetPhyAddr());
         auto decay = reinterpret_cast<__ubuf__ bfloat16_t *>(gate.GetPhyAddr());
         auto corr = reinterpret_cast<__ubuf__ float *>(correction.GetPhyAddr());
         auto saved = reinterpret_cast<__ubuf__ State *>(snapshot.GetPhyAddr());
-        const uint16_t size = static_cast<uint16_t>(count);
-        if constexpr (std::is_same_v<State, float>) {
-            ReplayVector::DispatchBatch<false, false>(state, k, decay, corr, saved, size, boundaryToken);
-        } else if (start == 0 && lastBatch) {
-            if (size == 1) {
-                if (capture) {
-                    ReplayVector::UpdateSingle<true>(state, k, decay, corr, saved);
-                } else {
-                    ReplayVector::UpdateSingle<false>(state, k, decay, corr, saved);
-                }
-            } else {
-                ReplayVector::DispatchBatch<true, true>(state, k, decay, corr, saved, size, boundaryToken);
-            }
-        } else if (start == 0) {
-            ReplayVector::DispatchBatch<true, false>(state, k, decay, corr, saved, size, boundaryToken);
-        } else if (lastBatch) {
-            ReplayVector::DispatchBatch<false, true>(state, k, decay, corr, saved, size, boundaryToken);
-        } else {
-            ReplayVector::DispatchBatch<false, false>(state, k, decay, corr, saved, size, boundaryToken);
-        }
+        ReplayVector::UpdateStateBatch<State>(state, k, decay, corr, saved, count, boundaryToken, start == 0, lastBatch);
         PipeBarrier<PIPE_V>();
     }
 
