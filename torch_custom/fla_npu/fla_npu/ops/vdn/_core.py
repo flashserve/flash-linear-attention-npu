@@ -5,7 +5,7 @@ import torch
 from . import vdn_native
 
 from ..triton.triton_core.vdn_cholesky import solve
-from ._newton import ITERATIONS, _SCALE, inverse_sub
+from ._newton import inverse_sub, refine_inverse_, video_schedule
 
 # On 910B2C the diagonal update amortizes its launches at eight waves of 48 diagonal tiles.
 _NATIVE_NEWTON_MIN_BATCH = 192
@@ -52,12 +52,15 @@ def _scan_update(bias, state, matrix, *, out):
 
 
 def _factor(k, v, beta, eye, *, inverse_solve=None, value_weighted=False, injection_out=None, value_first=False):
+    tokens = k.size(2)
     k = k.flatten(0, 1).contiguous()
     v = v.flatten(0, 1)
     beta = beta.flatten(0, 1).unsqueeze(-1)
     pending_b = _value_gram(v, k, beta, value_weighted) if value_first else None
     k32 = k.float()
     a = torch.bmm((k32 * beta.float()).mT, k32)
+    if inverse_solve is not None:
+        scale, steps = video_schedule(tokens)
     native_inverse = None
     if (inverse_solve is inverse_sub and a.device.type == "npu" and a.size(-1) == 128
             and a.size(0) >= _NATIVE_NEWTON_MIN_BATCH and not torch.npu.matmul.allow_hf32):
@@ -70,21 +73,33 @@ def _factor(k, v, beta, eye, *, inverse_solve=None, value_weighted=False, inject
     del pending_b
     if native_inverse is not None:
         from ..triton.triton_core.vdn_gram import initialize
-        system, first = initialize(a, _SCALE)
+        system, first = initialize(a, scale)
     else:
         system = a + eye
     del a, k32, k, v, beta
     if inverse_solve is not None:
         if native_inverse is None:
-            inverse = inverse_solve(system, eye)
+            inverse = inverse_solve(system, eye, scale, steps)
         else:
-            inverse = vdn_native.newton_from_first(native_inverse, system, first, eye, ITERATIONS)
+            inverse = vdn_native.newton_from_first(native_inverse, system, first, eye, steps)
             del first
+        if tokens > 1024:
+            refine_inverse_(system, inverse, eye, negated=native_inverse is not None)
         del system
         return inverse, torch.bmm(b, inverse, out=injection_out)
-    lower_inv = solve(system)
-    del system
-    inverse = torch.bmm(lower_inv.mT, lower_inv)
+    if tokens > 1024:
+        # solve overwrites its input. Keep the original system until the
+        # residual has been evaluated and reuse each consumed block for X.
+        for matrix in system.split(64):
+            lower_inv = solve(matrix.clone())
+            x = torch.bmm(lower_inv.mT, lower_inv)
+            refine_inverse_(matrix, x, eye, negated=False)
+            matrix.copy_(x)
+        inverse = system
+    else:
+        lower_inv = solve(system)
+        del system
+        inverse = torch.bmm(lower_inv.mT, lower_inv)
     return inverse, torch.bmm(b, inverse, out=injection_out)
 
 
@@ -179,8 +194,14 @@ def _forward(q, k, v, beta, alpha, bounds, text_state, *, inverse_solver, prepro
     bounds = bounds.to(q.device)
     if use_bridge:
         bounds = bounds.contiguous()
-    logs = alpha.clamp_min(1e-12).log()
-    log_prefix = torch.cat((torch.zeros_like(logs[:1]), logs.cumsum(0)), dim=0)
+    if torch.are_deterministic_algorithms_enabled():
+        from ..triton.triton_core.vdn_log_prefix import log_prefix as deterministic_prefix
+        logs = alpha.new_empty(alpha.shape)
+        torch.clamp_min(alpha, 1e-12, out=logs)
+        log_prefix = deterministic_prefix(logs.log_())
+    else:
+        logs = alpha.clamp_min(1e-12).log()
+        log_prefix = torch.cat((torch.zeros_like(logs[:1]), logs.cumsum(0)), dim=0)
     if not use_bridge:
         lo, hi = bounds.unbind(1)
         after = hi + 1

@@ -16,7 +16,7 @@ __aicore__ inline void Gather(GM_ADDR prefix, GM_ADDR suffix, GM_ADDR bounds, GM
     constexpr int32_t elements = TILE_ROWS * HEAD_DIM;
     constexpr int32_t fp32Lanes = 64;
     TPipe pipe;
-    TBuf<TPosition::VECCALC> buf;
+    TBuf<AscendC::TPosition::VECCALC> buf;
     pipe.InitBuffer(buf, (2 * elements + 4 * HEAD_DIM) * sizeof(float) + elements * sizeof(Out));
     auto prefixTile = buf.Get<float>();
     auto suffixTile = prefixTile[elements];
@@ -26,9 +26,9 @@ __aicore__ inline void Gather(GM_ADDR prefix, GM_ADDR suffix, GM_ADDR bounds, GM
     auto rightWeight = leftWeight[HEAD_DIM];
     auto converted = rightWeight[HEAD_DIM].template ReinterpretCast<Out>();
 
-    GlobalTensor<float> prefixBank, suffixBank, logBank;
-    GlobalTensor<Out> output;
-    GlobalTensor<int64_t> indices;
+    AscendC::GlobalTensor<float> prefixBank, suffixBank, logBank;
+    AscendC::GlobalTensor<Out> output;
+    AscendC::GlobalTensor<int64_t> indices;
     prefixBank.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(prefix));
     suffixBank.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(suffix));
     logBank.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(logs));
@@ -72,7 +72,7 @@ __aicore__ inline void Gather(GM_ADDR prefix, GM_ADDR suffix, GM_ADDR bounds, GM
             Add(prefixTile, prefixTile, suffixTile, elements);
             if constexpr (!std::is_same_v<Out, float>) {
                 PipeBarrier<PIPE_V>();
-                Cast(converted, prefixTile, RoundMode::CAST_RINT, elements);
+                Cast(converted, prefixTile, AscendC::RoundMode::CAST_RINT, elements);
             }
             SetFlag<HardEvent::V_MTE3>(0);
             WaitFlag<HardEvent::V_MTE3>(0);

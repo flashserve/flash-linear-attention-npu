@@ -15,7 +15,7 @@ class TestVdnPipeline(unittest.TestCase):
     def test_core_count_tiling(self):
         from fla_npu.ops.vdn import _manual
         if not _manual._HAS_KERNEL:
-            self.skipTest("requires the CANN 9.2.1 pipeline payload")
+            self.skipTest("requires the CANN 8.5+ pipeline payload")
         for frames, heads in ((64, 4), (85, 7), (86, 8), (87, 14), (96, 16)):
             for cores in (20, 24):
                 with self.subTest(frames=frames, heads=heads, cores=cores):
@@ -41,9 +41,8 @@ class TestVdnPipeline(unittest.TestCase):
         entry = importlib.import_module("fla_npu.ops.vdn.forward")
         device = torch.device("npu", int(os.getenv("VDN_TEST_DEVICE", "0")))
         if not _manual._HAS_KERNEL or "910B" not in torch.npu.get_device_name(device):
-            self.skipTest("requires the CANN 9.2.1 pipeline payload and 910B")
-        props = torch.npu.get_device_properties(device)
-        if (props.cube_core_num, props.vector_core_num) not in ((20, 40), (24, 48)):
+            self.skipTest("requires the CANN 8.5+ pipeline payload and 910B")
+        if _manual._core_counts(device) not in ((20, 40), (24, 48)):
             self.skipTest("requires a supported AIC/AIV configuration")
         with torch.npu.device(device), torch.inference_mode():
             old_matmul = torch.npu.matmul.allow_hf32

@@ -18,7 +18,7 @@
 ### 阶段 1 的两条求解路径
 
 - **Cholesky**。每个 D×D 矩阵切为四个 32×32 主对角面板。Triton 按原矩阵步长读取对角面板，在片上生成 Cholesky 对角块，直接将对角逆块写入按面板排列的缓冲。批量矩阵乘产生的下面板写回已处理的系统矩阵列，供合并阶段读取；后一主子矩阵原位更新 Schur 补。已有的两个对角逆块按 `−L₂₂⁻¹L₂₁L₁₁⁻¹` 合并，宽度按 32→64→128 递增；最终 `X=L⁻ᵀL⁻¹`。当前实现每个面板直接启动前同步当前 stream，以保证和 torch_npu 队列的先后关系。[面板与合并实现](../../../../triton/triton_core/vdn_cholesky.py)
-- **Newton–Schulz**。谱界 405、目标残差 1e−7，`c=2/407`。首步 `X₁=2cI−c²M` 逐元素完成，其余 11 步计算 `X←X(2I−MX)`。原生校正路径要求 FP32 矩阵乘、D=128、当前批量 N≥192，并由分块策略选择 32 MiB 校正缓冲预算内的求解器。Triton 融合对称化与首步，同时输出 −M 和 X₁；两个逆矩阵缓冲交替写回，另设等大的 FP32 校正矩阵。每一轮先用 bmm 写入 −MX，再调用 VdnAddDiagonal，最后用 bmm 写入下一个 X。[Gram 初始化](../../../../triton/triton_core/vdn_gram.py)
+- **Newton–Schulz**。S≤405 时采用谱界 405、目标残差 1e−7，`c=2/407`。首步 `X₁=2cI−c²M` 逐元素完成，其余 11 步计算 `X←X(2I−MX)`。原生校正路径要求 FP32 矩阵乘、D=128、当前批量 N≥192，并由分块策略选择 32 MiB 校正缓冲预算内的求解器。Triton 融合对称化与首步，同时输出 −M 和 X₁；两个逆矩阵缓冲交替写回，另设等大的 FP32 校正矩阵。每一轮先用 bmm 写入 −MX，再调用 VdnAddDiagonal，最后用 bmm 写入下一个 X。[Gram 初始化](../../../../triton/triton_core/vdn_gram.py)
 - **VdnAddDiagonal**。每个 D×D 校正矩阵切为两个含主对角线的 64×64 子块。AIV 的 job=2n+s，s∈{0,1}，首元素偏移为 `nD²+s×64×(D+1)`；blockDim=min(2N,可用 AIV 数)。每个 AIV 只搬入一次 2I 左上 64×64 子块，并用作两处对角子块的加数，其余两个子块保持原值。[原生校正](../../vdn_add_diagonal/op_kernel/arch22/vdn_add_diagonal_vec.h)
 
 ## GM 缓冲与搬运
@@ -49,3 +49,5 @@ Scan 的每帧计算按 `TLOAD → barrier → TMOV → barrier → TMATMUL → 
 ## 测量
 
 模型 case 为 85/87 帧、H=7、S=405、D=128、BF16 特征、FP32 Gram 与迭代、预计算文本状态；显式帧块 64，开启 SiLU、QK L2 和 value_first，关闭短卷积、HF32。复现选项、精度阈值和各模型结果见[测试说明](../../../../../../tests/atk/vdn_forward/README.md)。端到端同步前向包含 Python/Stable ABI 提交、原生执行和组合路径中的所有中间操作，TP 通信在本算子外。离线 profile 比较可按阶段聚合每个 bmm、预处理和状态 kernel 的 `op_summary` 中 `Task Duration(us)`；该指标与端到端同步 P50 分开报告。
+
+更大的 S 按有效 token 数设置谱界和迭代次数。长序列通过小批量 FP32 残差校正抑制舍入误差。长文本按独立的 head 分批，保留整条 token 轴的 Gram 规约，并将逆矩阵低位校正单独作用到 value Gram。

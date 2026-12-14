@@ -1,5 +1,4 @@
-"""Build the optional 910B3 VDN device payload into the selected wheel."""
-import importlib.util
+"""Build the optional 910B VDN device payload into the selected wheel."""
 import os
 from pathlib import Path
 import re
@@ -13,14 +12,9 @@ def stage_vdn_pipeline(repo, package, build_dir):
     if get_soc() != "ascend910b" or (selection and "vdn_forward" not in selection):
         return
     toolkit = Path(os.getenv("ASCEND_HOME_PATH", "")) / "compiler/version.info"
-    if not toolkit.is_file() or "Version=9.2.1" not in toolkit.read_text().splitlines():
-        return
-    spec = importlib.util.find_spec("triton")
-    if not spec or not spec.origin:
-        return
-    bitcode = Path(spec.origin).parent / "backends/ascend/bishengir/lib/meta_op.aiv.c220.O0.bc"
-    if not bitcode.is_file():
-        return
+    match = re.search(r"^Version=(\d+)\.(\d+)", toolkit.read_text(), re.MULTILINE)
+    if not match or tuple(map(int, match.groups())) < (8, 5):
+        raise RuntimeError("The Ascend 910B VDN pipeline requires CANN 8.5 or newer.")
     source = repo / "fla/ops/ascendc/vdn/vdn_forward_manual"
     subprocess.run(["bash", str(source / "build.sh"), str(build_dir), str(package / "ops/vdn")],
                    check=True)

@@ -15,7 +15,7 @@ vdn_forward(q, k, v, beta, alpha, bounds, text_state=None, *,
 | `bounds` | CPU 或 Q 所在设备上的 int64 `[F,2]`。每行给出含端点的帧区间，满足 `0 ≤ lo ≤ t ≤ hi < F`。CPU 输入会检查每行范围；设备输入的数值由调用方保证。 |
 | `text_state` | 可选 FP32 `[H,128,128]`，与 Q 同设备，按 value × key 排列。传入上游已缩放的状态，两端使用同一初态；省略时两端从零开始。 |
 | 返回值 | 与 Q 同 dtype、同形状的读出结果，每次分配新输出。 |
-| `delta_rule` | `vdn_solve` 或 `newton_schulz`。Newton 路径支持 S ≤ 405，要求归一化的 K 或调用方已保证加权 Gram 的谱界 ≤ 405。 |
+| `delta_rule` | `vdn_solve` 或 `newton_schulz`。Newton 路径要求归一化的 K、β∈[0,1]，或由调用方保证相应谱界。S≤405 时采用 405，S>405 时按 token 数并计入低精度舍入裕量。 |
 | `fuse_silu, fuse_qk_l2norm` | 独立开关。先对指定投影应用可选卷积，再对 Q/K/V 做可选 SiLU，最后对 Q/K 按末维做可选 L2 归一化，分母下限 1e-6。 |
 | `short_conv, frame_size` | 可选字典，以 `q`、`k` 或 `v` 为键。每个值为一对 depthwise 权重，空间核 `[H*128,1,5,5]`，时间核 `[H*128,5]` 或 `[H*128,1,5]`；dtype 和设备与 Q 一致。`frame_size=(height,width)`，两者乘积为 S；空间和时间端点零填充。 |
 | `frame_tile, pad_tail, value_first` | 帧块上限可设正的 2 的整幂或由实现选择。`pad_tail=True` 将尾块补至最近的上方 2 次幂；关闭时将余数拆为多个 2 次幂块。`value_first=True` 先算 value Gram 以改善缓存复用。 |
@@ -59,3 +59,7 @@ out = vdn_forward(q, k, v, beta, alpha, bounds, text_state,
 - AddDiagonal 的 N 为正，correction 与 two_eye 的有效区间分离。切片共享底层存储且数据区间不相交时可传入。
 
 调用 C 接口前分配相应输出与工作区，并检查两个阶段的返回值。`ACLNN_SUCCESS` 为成功，参数不合法时按对应头文件与 L2 实现返回错误。完整张量参数顺序见 [Scan](../../vdn_scan/op_host/op_api/aclnn_vdn_scan.h)、[Bridge](../../vdn_bridge/op_host/op_api/aclnn_vdn_bridge.h)、[AddDiagonal](../../vdn_add_diagonal/op_host/op_api/aclnn_vdn_add_diagonal.h)。
+
+### 动态规格
+
+Q/K/V 的逻辑形状为 `[F,H,S,128]`。目标覆盖 F=1–1024、单卡 H=1–64、S=1–8704。启用空间卷积时提供实际网格，两个边长各为 1–128，乘积必须等于 S。投影文本长度 L 独立于视频，目标为 0–65536。输入、输出、状态和 workspace 均须适配单卡可用显存，各轴上限不代表极值组合都能放入单卡。

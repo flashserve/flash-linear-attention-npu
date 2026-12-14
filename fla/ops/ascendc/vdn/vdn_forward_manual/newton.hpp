@@ -44,8 +44,7 @@ public:
         static_assert(D * K_TILE * sizeof(float) <= Arch::AtlasA2::L0A_SIZE);
         static_assert(D * K_TILE * sizeof(float) <= Arch::AtlasA2::L0B_SIZE);
         static_assert(MATRIX_BYTES <= Arch::AtlasA2::L0C_SIZE);
-        AscendC::SetHF32Mode(AscendC::HF32Mode::DISABLE);
-        AscendC::SetHF32TransMode(AscendC::HF32TransMode::NEAREST_EVEN);
+        AscendC::SetHF32Mode(false);
     }
 
     CATLASS_DEVICE void Prefetch(AscendC::LocalTensor<float> dst,
@@ -123,8 +122,7 @@ public:
         static_assert(4 * BANK_BYTES <= Arch::AtlasA2::L0A_SIZE);
         static_assert(4 * BANK_BYTES <= Arch::AtlasA2::L0B_SIZE);
         static_assert(2 * MATRIX_BYTES <= Arch::AtlasA2::L0C_SIZE);
-        AscendC::SetHF32Mode(AscendC::HF32Mode::DISABLE);
-        AscendC::SetHF32TransMode(AscendC::HF32TransMode::NEAREST_EVEN);
+        AscendC::SetHF32Mode(false);
     }
 
     CATLASS_DEVICE void Prefetch(AscendC::LocalTensor<float> dst,
