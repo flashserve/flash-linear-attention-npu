@@ -7,10 +7,10 @@
 - 本仓 `fla/ops/ascendc/**` 下的算子统一属于线性 Attention 算子域。接口、CPU 标杆、方案、
   kernel、host tiling 和性能优化直接使用
   [`CANNBot 六阶段工作流`](docs/算子自动开发工作流.md)。
-- 工作流以 [cannbot #281](https://gitcode.com/cann/cannbot/pull/281)、
-  [cannbot-skills #1651](https://gitcode.com/cann/cannbot-skills/pull/1651)、
-  [cannbot-knowledge #262](https://gitcode.com/cann/cannbot-knowledge/pull/262) 为最新代码；
-  三者合入后以各仓 master 为准。
+- 工作流以 [cannbot](https://gitcode.com/cann/cannbot)、
+  [cannbot-skills](https://gitcode.com/cann/cannbot-skills)、
+  [cannbot-knowledge](https://gitcode.com/cann/cannbot-knowledge) 三仓 master 的最新代码为准；
+  开始或恢复任务前拉取并记录实际 commit。
 - 固定设置 `algorithm_family=linear_attention`、`workflow_id=catlass-linear-attention-v1`，直接作为
   family 分类结论。
 - CANNBot 04 使用直调 host 和 kernel 完成逐 Stage、整 kernel 定向验证。
