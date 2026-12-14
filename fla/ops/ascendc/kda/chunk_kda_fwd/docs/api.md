@@ -73,7 +73,8 @@ outputs = chunk_kda_fwd(
 
 ### A2/A3 整体 C64 前向
 
-扩展路径要求 `HK=HV`，支持 60×60、64×32、64×64、100×100、128×128、256×256。
+扩展路径原生支持 `HK=HV` 以及分组头 GVA（`HK>0`、`HV>=HK` 且 `HV%HK==0`，零物化展开），支持
+60×60、64×32、64×64、100×100、128×128、256×256 六组维度规格。
 `q/k/v` 使用相同的 FP16、BF16 或 FP32，`attn_out` 保持输入 dtype，初始和最终状态为 FP32。
 `g/beta` 可分别使用 FP16、BF16 或 FP32。Python 在扩展路径上将低精度 gate 和 beta
 转为 FP32。直接调用通用 V2 路径时请提供 FP32 的 `g/beta`。
@@ -81,8 +82,8 @@ outputs = chunk_kda_fwd(
 归一化、beta sigmoid、`allow_neg_eigval` 和 `use_exp2` 的组合规则见
 [归一化 / gate 开关](#归一化--gate-开关)。`allow_neg_eigval` 要求同时启用 beta sigmoid。
 `Aqk/Akk/w/u/qg/kg/v_new/h` 及可选的 `q_hat/k_hat` 使用矩阵缓存 dtype。
-通用 V2 和 KV256 使用 FP32。BF16 128×128 预激活 gate 路径保持 BF16 导出，
-内部使用 FP32 中间量。默认 V1 路径沿用输入 dtype。`gk/rstd/beta_eff` 为 FP32。
+通用 V2、KV256 与 A2/A3 C64 BF16 小 KV（60×60/64×32/64×64/100×100）使用 FP32。
+BF16 128×128 预激活 gate 路径保持 BF16 导出，内部使用 FP32 中间量。默认 V1 路径沿用输入 dtype。`gk/rstd/beta_eff` 为 FP32。
 
 `chunk_size=32` 使用独立 L0 算子 `ChunkKdaFwdFused`（`fla/ops/ascendc/kda/chunk_kda_fwd_fused/`，issue #829）的单 kernel 大融合实现，由 `aclnnChunkKdaFwdV2` 路由；`aclnnChunkKdaFwd`（V1）收到 `chunk_size=32` 返回 `ACLNN_ERR_PARAM_INVALID`。当前契约：
 

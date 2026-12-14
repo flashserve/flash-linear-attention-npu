@@ -338,7 +338,6 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
          args.kDim == 128 || args.kDim == 256)) ||
         (args.kDim == 64 && args.vDim == 32);
     const bool adaptState = args.stateVFirst && chunkSize == 64 && statePair &&
-        args.qkHeads == valueHeads &&
         GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2201;
     const bool computeStateVFirst = args.stateVFirst && !adaptState;
     const bool outputFinalState = args.finalStateOut != nullptr;

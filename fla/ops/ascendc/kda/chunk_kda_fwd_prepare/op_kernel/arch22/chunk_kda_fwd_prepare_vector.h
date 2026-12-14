@@ -349,8 +349,8 @@ class VectorStage {
             }
             const auto &t=a_.tiling;
             const uint64_t stride=static_cast<uint64_t>(
-                t.inputSequenceMajor?t.valueHeadNum:1)*256;
-            const uint64_t keyIn=QkvInputOffset(t,w,w.head[lane],t.valueHeadNum,256);
+                t.inputSequenceMajor?t.qkHeadNum:1)*256;
+            const uint64_t keyIn=QkvInputOffset(t,w,w.qh[lane],t.qkHeadNum,256);
             RhsReadRows(dst,a_.k,keyIn+static_cast<uint64_t>(jBegin)*stride,stride,rows);
             RhsRowScale(dst,dst,small_[1280+jBegin*8],rows);
         } else {
@@ -456,16 +456,17 @@ public:
         }
     }
     __aicore__ inline void Prepare(const Work &w,uint32_t lane,uint32_t slot) {
-        const auto &t=a_.tiling;const uint32_t h=w.head[lane];
-        const uint64_t keyIn=QkvInputOffset(t,w,h,t.valueHeadNum,256);
+        const auto &t=a_.tiling;const uint32_t h=w.head[lane],qh=w.qh[lane];
+        const uint64_t keyIn=QkvInputOffset(t,w,qh,t.qkHeadNum,256);
         const uint64_t gateIn=GateInputOffset(t,w,h,256);
         const uint64_t cache=Out(t,w,h,t.valueHeadNum,256);
-        const uint64_t stride=static_cast<uint64_t>(t.inputSequenceMajor?t.valueHeadNum:1)*256;
+        const uint64_t qkCache=Out(t,w,qh,t.qkHeadNum,256);
+        const uint64_t qkStride=static_cast<uint64_t>(t.inputSequenceMajor?t.qkHeadNum:1)*256;
         auto gmK=Gm<InputT>(a_.k);
         DataCopyExtParams kCopy{static_cast<uint16_t>(w.rows),
             static_cast<uint32_t>(256*sizeof(InputT)),
             static_cast<uint32_t>(t.inputSequenceMajor?
-                (t.valueHeadNum-1)*256*sizeof(InputT):0),0,0};
+                (t.qkHeadNum-1)*256*sizeof(InputT):0),0,0};
         DataCopyPadExtParams<InputT> kPad{false,0,0,0};
         SetFlag<HardEvent::V_MTE2>(vmte2_);WaitFlag<HardEvent::V_MTE2>(vmte2_);
         if constexpr(sizeof(InputT)==2)DataCopyPad(rawK_,gmK[keyIn],kCopy,kPad);
@@ -523,7 +524,7 @@ public:
                     static_cast<uint16_t>(cached),
                     static_cast<uint32_t>(256*sizeof(InputT)),
                     static_cast<uint32_t>(t.inputSequenceMajor?
-                        (t.valueHeadNum-1)*256*sizeof(InputT):0),0,0};
+                        (t.qkHeadNum-1)*256*sizeof(InputT):0),0,0};
                 SetFlag<HardEvent::V_MTE2>(vmte2_);WaitFlag<HardEvent::V_MTE2>(vmte2_);
                 DataCopyPad(rawK_,gmK[keyIn],cachedCopy,kPad);
                 ReadReady();
@@ -538,7 +539,7 @@ public:
                 if(begin<32) {
                     BatchNorm(rawK_[begin*256],small_[256+begin],valid,true);
                 } else {
-                    RhsReadRows(kh_,a_.k,keyIn+static_cast<uint64_t>(begin)*stride,stride,valid);
+                    RhsReadRows(kh_,a_.k,keyIn+static_cast<uint64_t>(begin)*qkStride,qkStride,valid);
                     BatchNorm(kh_,small_[256+begin],valid,false);
                 }
             } else {
@@ -548,8 +549,8 @@ public:
         }
         Brcb(small_[1280],small_[256],8,{1,8});Barrier();
 
-        const bool writeQHat=WantOut(4U) && a_.qHat!=nullptr;
-        const bool writeKHat=WantOut(8U) && a_.kHat!=nullptr;
+        const bool writeQHat=WantOut(4U) && a_.qHat!=nullptr && w.owner[lane];
+        const bool writeKHat=WantOut(8U) && a_.kHat!=nullptr && w.owner[lane];
         const bool writeQg=WantOut(2U) && a_.qg!=nullptr;
         const uint64_t record=RecordBase(slot,lane);
 
@@ -558,26 +559,26 @@ public:
             const uint32_t valid=begin<w.rows?(w.rows-begin<16?w.rows-begin:16):0;
             if(valid) {
                 if constexpr(sizeof(InputT)==sizeof(float)) {
-                    RhsReadRows(q_,a_.q,keyIn+static_cast<uint64_t>(begin)*stride,stride,valid);
+                    RhsReadRows(q_,a_.q,keyIn+static_cast<uint64_t>(begin)*qkStride,qkStride,valid);
                 } else {
                     SetFlag<HardEvent::V_MTE2>(vmte2_);WaitFlag<HardEvent::V_MTE2>(vmte2_);
                     DataCopyExtParams qCopy{static_cast<uint16_t>(valid),
                         static_cast<uint32_t>(256*sizeof(InputT)),
                         static_cast<uint32_t>(t.inputSequenceMajor?
-                            (t.valueHeadNum-1)*256*sizeof(InputT):0),0,0};
+                            (t.qkHeadNum-1)*256*sizeof(InputT):0),0,0};
                     DataCopyPad(raw_.ReinterpretCast<InputT>(),
-                        Gm<InputT>(a_.q)[keyIn+begin*stride],qCopy,kPad);
+                        Gm<InputT>(a_.q)[keyIn+begin*qkStride],qCopy,kPad);
                     ReadReady();
                     Cast(q_,raw_.ReinterpretCast<InputT>(),RoundMode::CAST_NONE,valid*256);Barrier();
                 }
                 BatchNorm(q_,small_[1024+begin],valid,true);
             }
             if(valid<16) {Duplicate(q_[valid*256],0.0F,(16-valid)*256);Barrier();}
-            if(valid && writeQHat)Write(a_.qHat,cache+begin*256,q_,valid*256,false);
+            if(valid && writeQHat)Write(a_.qHat,qkCache+begin*256,q_,valid*256,false);
 
             if(valid)LoadNormalizedKBand(w,lane,begin,valid,kh_);
             if(valid<16) {Duplicate(kh_[valid*256],0.0F,(16-valid)*256);Barrier();}
-            if(valid && writeKHat)Write(a_.kHat,cache+begin*256,kh_,valid*256,false);
+            if(valid && writeKHat)Write(a_.kHat,qkCache+begin*256,kh_,valid*256,false);
 
             const uint32_t last=w.rows<end?w.rows-1:end-1;
             if(valid) {
@@ -636,8 +637,9 @@ public:
         DrainStores(); // Retire gk / any async writes before Header / scalar exports.
         Header(record,endMask);
         const uint64_t scalarCache=Out(t,w,h,t.valueHeadNum,1);
-        if(WantOut(16U) && a_.qRstd!=nullptr)Write(a_.qRstd,scalarCache,small_[1024],w.rows,false);
-        if(WantOut(32U) && a_.kRstd!=nullptr)Write(a_.kRstd,scalarCache,small_[256],w.rows,false);
+        const uint64_t qkScalarCache=Out(t,w,qh,t.qkHeadNum,1);
+        if(WantOut(16U) && a_.qRstd!=nullptr && w.owner[lane])Write(a_.qRstd,qkScalarCache,small_[1024],w.rows,false);
+        if(WantOut(32U) && a_.kRstd!=nullptr && w.owner[lane])Write(a_.kRstd,qkScalarCache,small_[256],w.rows,false);
         if(WantOut(64U) && a_.betaEff!=nullptr)Write(a_.betaEff,scalarCache,small_[384],w.rows,false);
         DrainStores();
     }
@@ -682,9 +684,11 @@ public:
         Exp(x,x,count);Barrier();
     }
     __aicore__ inline void Rhs(const Work &w,uint32_t lane,uint32_t slot) {
-        const auto &t=a_.tiling;const uint32_t h=w.head[lane];
+        const auto &t=a_.tiling;const uint32_t h=w.head[lane],qh=w.qh[lane];
         const uint64_t record=RecordBase(slot,lane);
         const uint64_t cache=Out(t,w,h,t.valueHeadNum,256);
+        const uint64_t kInput=QkvInputOffset(t,w,qh,t.qkHeadNum,256);
+        const uint64_t kStride=static_cast<uint64_t>(t.inputSequenceMajor?t.qkHeadNum:1)*256;
         const uint64_t input=QkvInputOffset(t,w,h,t.valueHeadNum,256);
         const uint64_t stride=static_cast<uint64_t>(t.inputSequenceMajor?t.valueHeadNum:1)*256;
         for(uint32_t band=0;band<4;++band) {
@@ -696,7 +700,7 @@ public:
                 if constexpr(sizeof(InputT)==sizeof(float)) {
                     if(begin<32)kSource=rawK_[begin*256];
                     else {
-                        RhsReadRows(kh_,a_.k,input+begin*stride,stride,valid);
+                        RhsReadRows(kh_,a_.k,kInput+begin*kStride,kStride,valid);
                         RhsRowScale(kh_,kh_,small_[512],valid);
                     }
                 } else {

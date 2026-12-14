@@ -549,7 +549,7 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
     if (!FitsUint32(shape.batch) || !FitsUint32(shape.seqLen) ||
         !FitsUint32(shape.qkHeadNum) || !FitsUint32(shape.valueHeadNum) ||
         (!generalPath && (shape.kDim != PREPARE_K_DIM || shape.vDim != PREPARE_V_DIM)) ||
-        (generalPath && (!supportedPair || shape.valueHeadNum != shape.qkHeadNum)) ||
+        (generalPath && !supportedPair) ||
         shape.valueHeadNum < shape.qkHeadNum ||
         shape.valueHeadNum % shape.qkHeadNum != 0) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
@@ -634,13 +634,12 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
          inputType == ge::DT_FLOAT) &&
         gDesc->GetDataType() == ge::DT_FLOAT &&
         betaDesc->GetDataType() == ge::DT_FLOAT && shape.kDim == 256 &&
-        shape.vDim == 256 && shape.qkHeadNum == shape.valueHeadNum;
+        shape.vDim == 256;
     const bool useSmall = generalPath && (!shape.packed || isVarLen) &&
-        KdaPrepare::Arch22::Small::Supported(shape.kDim, shape.vDim) &&
-        shape.qkHeadNum == shape.valueHeadNum;
+        KdaPrepare::Arch22::Small::Supported(shape.kDim, shape.vDim);
     if (generalPath && !useSl2 && !useSmall) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "general_path",
-            "unsupported Prepare route: use the KV256 FP32 g/beta path or one of the five small-KV pairs with matching/FP32 g/beta and HK=HV; packed requires cu_seqlens");
+            "unsupported Prepare route: use the KV256 FP32 g/beta path or one of the five small-KV pairs with matching/FP32 g/beta and HV%HK=0; packed requires cu_seqlens");
         return ge::GRAPH_FAILED;
     }
 

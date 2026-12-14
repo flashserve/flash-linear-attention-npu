@@ -684,10 +684,9 @@ aclnnStatus CheckParams(const ChunkKdaFwdParams &params, KdaFwdLayout &layout, K
     const bool kvDimSupported = arch22
         ? (equalPair || (info.kDim == 64 && info.vDim == 32))
         : ((info.kDim == 64 && info.vDim == 64) || (info.kDim == 128 && info.vDim == 128));
-    if (!kvDimSupported || (arch22 && (params.q->GetDataType() == DataType::DT_FLOAT16 ||
-        info.kDim != 128 || info.vDim != 128 || (params.aqkOut && params.aqkOut->GetDataType()==DataType::DT_FLOAT)) && info.hNum != info.hvNum)) {
+    if (!kvDimSupported) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(OP_NAME, "K/V/HK/HV", std::to_string(info.kDim) + "/" + std::to_string(info.vDim),
-            "unsupported dimension pair or grouped heads on the general path");
+            "unsupported dimension pair on the general path");
         return ACLNN_ERR_PARAM_INVALID;
     }
     {
@@ -869,7 +868,7 @@ bool CanUseKdaFwdV2Path(const ChunkKdaFwdParams &params, const KdaShapeInfo &inf
         params.q->GetDataType() == DataType::DT_FLOAT) &&
         params.g->GetDataType() == DataType::DT_FLOAT &&
         params.beta->GetDataType() == DataType::DT_FLOAT &&
-        (smallPair || k128NonLegacy || sl2Pair) && info.hNum == info.hvNum &&
+        (smallPair || k128NonLegacy || sl2Pair) &&
         (!info.isRank3 || params.cuSeqlensOptional != nullptr))) {
         return false;
     }

@@ -7,8 +7,8 @@ namespace l0op {
 // Shared metadata eligibility. No NPU-value read or public dtype admission.
 inline bool KdaPrivateBf128Inputs(const aclTensor *q,const aclTensor *v,
     const char *layout,int64_t chunkSize,bool norm,bool gate) {
-    (void)norm; // Internal FP32 computation accepts either normalization flag.
-    if(q==nullptr || v==nullptr || layout==nullptr || chunkSize!=64 || gate ||
+    (void)norm;(void)gate; // Internal FP32 computation accepts either normalization or gate mode.
+    if(q==nullptr || v==nullptr || layout==nullptr || chunkSize!=64 ||
        op::GetCurrentPlatformInfo().GetCurNpuArch()!=NpuArch::DAV_2201 ||
        q->GetDataType()!=op::DataType::DT_BF16 || v->GetDataType()!=op::DataType::DT_BF16)
         return false;
@@ -22,6 +22,7 @@ inline bool KdaPrivateBf128Inputs(const aclTensor *q,const aclTensor *v,
     else if(rank==4 && std::strcmp(layout,"BSND")==0)head=2;
     else if(rank==4 && std::strcmp(layout,"BNSD")==0)head=1;
     else return false;
-    return qs.GetDim(head)==vs.GetDim(head);
+    const auto hk=qs.GetDim(head),hv=vs.GetDim(head);
+    return hk>0 && hv>=hk && hv%hk==0;
 }
 }

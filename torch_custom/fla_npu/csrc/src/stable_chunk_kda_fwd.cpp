@@ -120,10 +120,11 @@ run_npu_chunk_kda_fwd(
   // Stable ABI has only the runtime SoC query; ACLNN/tiling rechecks DAV_2201.
   const bool arch22 = soc && (std::strstr(soc, "Ascend910B") ||
       std::strstr(soc, "Ascend910C") || std::strstr(soc, "Ascend910_93"));
+  const int64_t qk_heads = SIZE_OF(q_meta, layout_math::head_axis(layout));
+  const bool valid_gva = qk_heads > 0 && heads >= qk_heads && (heads % qk_heads == 0);
   const bool kv256 = arch22 && chunk_size == 64 && k_dim == 256 && v_dim == 256 &&
-      SIZE_OF(q_meta, layout_math::head_axis(layout)) == heads;
-  const bool arch22_c64 = arch22 && chunk_size == 64 &&
-      SIZE_OF(q_meta, layout_math::head_axis(layout)) == heads;
+      valid_gva;
+  const bool arch22_c64 = arch22 && chunk_size == 64 && valid_gva;
   const bool switches_requested =
       epsilon != kChunkKdaFwdDefaultEpsilon || use_qk_l2norm_in_kernel ||
       use_beta_sigmoid_in_kernel || allow_neg_eigval || !use_exp2;
@@ -141,11 +142,13 @@ run_npu_chunk_kda_fwd(
       ((k_dim == 60 && v_dim == 60) ||
        (k_dim == 64 && (v_dim == 32 || v_dim == 64)) ||
        (k_dim == 100 && v_dim == 100));
+  const bool is_gva = valid_gva && qk_heads != heads;
+  const bool general_gate = use_gate_in_kernel && (!safe_gate || !A_log.has_value());
   const bool extended = arch22_c64 &&
-      (q_dtype == kFloat || small_bf16 || switches_requested || wants_saved ||
+      (q_dtype == kFloat || small_bf16 || is_gva || general_gate ||
+       switches_requested || wants_saved ||
        !cu_strictly_increasing || (bf128 && !use_gate_in_kernel));
-  const bool fp32_cache = kv256 || (extended && (!bf128 ||
-      (use_gate_in_kernel && (!safe_gate || !A_log.has_value()))));
+  const bool fp32_cache = kv256 || (extended && (!bf128 || general_gate));
   const int64_t cache_dtype = fp32_cache ? kFloat : q_dtype;
 
   auto head_sizes = [&](int64_t channel_dim,

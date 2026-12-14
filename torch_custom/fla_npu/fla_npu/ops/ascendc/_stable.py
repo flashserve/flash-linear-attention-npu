@@ -1593,16 +1593,27 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
                 (1 if layout == "TND" else 0) if q.ndim == 3
                 else (2 if layout == "BSND" else 1)
             )
+            valid_layout_rank = (
+                layout in ("BSND", "BNSD", "TND", "NTD")
+                and q.ndim == (3 if layout in ("TND", "NTD") else 4)
+                and v.ndim == q.ndim
+            )
+            valid_gva = (
+                valid_layout_rank
+                and q.shape[head_axis] > 0
+                and v.shape[head_axis] >= q.shape[head_axis]
+                and v.shape[head_axis] % q.shape[head_axis] == 0
+            )
+            is_gva = valid_gva and q.shape[head_axis] != v.shape[head_axis]
             small_bf16 = (
                 q.dtype == torch.bfloat16 and k.dtype == torch.bfloat16
                 and v.dtype == torch.bfloat16
                 and pair in ((60, 60), (64, 32), (64, 64), (100, 100))
-                and layout in ("BSND", "BNSD", "TND", "NTD")
-                and q.ndim == (3 if layout in ("TND", "NTD") else 4)
-                and v.ndim == q.ndim
-                and q.shape[head_axis] == v.shape[head_axis]
+                and valid_gva
             )
-            extended = (q.dtype == torch.float32 or small_bf16 or use_qk_l2norm_in_kernel
+            general_gate = use_gate_in_kernel and (not safe_gate or A_log is None)
+            extended = (q.dtype == torch.float32 or small_bf16 or is_gva
+                        or general_gate or (0 in q.shape) or use_qk_l2norm_in_kernel
                         or use_beta_sigmoid_in_kernel or allow_neg_eigval or not use_exp2
                         or epsilon != 1e-6 or any(t is not None for t in
                             (q_hat_out, k_hat_out, q_rstd_out, k_rstd_out, beta_eff_out)))

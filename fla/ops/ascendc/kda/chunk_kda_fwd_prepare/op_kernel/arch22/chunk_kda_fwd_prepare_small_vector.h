@@ -223,8 +223,7 @@ class VectorStage {
     __aicore__ inline bool PrivateBf128Compute() const {
         if constexpr(IsSameType<InputT,bfloat16_t>::value) {
             const auto &t=a_.tiling;
-            return key_==128 && value_==128 && t.gateMode==0 &&
-                t.qkHeadNum==t.valueHeadNum;
+            return key_==128 && value_==128 && t.gateMode==0;
         }
         return false;
     }
@@ -235,7 +234,7 @@ class VectorStage {
         if constexpr(IsSameType<InputT,bfloat16_t>::value) {
             float maximum=0.0F;
             if(w.rows==0)return RawNormBounds::Classify(maximum);
-            const uint32_t heads=a_.tiling.inputSequenceMajor?a_.tiling.valueHeadNum:1;
+            const uint32_t heads=a_.tiling.inputSequenceMajor?a_.tiling.qkHeadNum:1;
             const uint32_t gap=(heads-1)*128*sizeof(bfloat16_t);
             for(uint32_t source=0;source<2;++source) {
                 // Before G/K residency: kh holds BF DMA, dma its exact FP32
@@ -553,12 +552,13 @@ public:
     }
     __aicore__ inline void Prepare(const Work &w,uint32_t lane,uint32_t slot) {
         const auto &t=a_.tiling;
-        const uint32_t h=w.head[lane];
-        const uint64_t keyIn=QkvInputOffset(t,w,h,t.valueHeadNum,key_);
+        const uint32_t h=w.head[lane],qh=w.qh[lane];
+        const uint32_t qkHeads=t.inputSequenceMajor?t.qkHeadNum:1;
+        const uint64_t keyIn=QkvInputOffset(t,w,qh,t.qkHeadNum,key_);
         const uint64_t gateIn=GateInputOffset(t,w,h,key_);
         const uint64_t cache=Out(t,w,h,t.valueHeadNum,key_);
-        const uint64_t stride=static_cast<uint64_t>(
-            t.inputSequenceMajor?t.valueHeadNum:1)*key_;
+        const uint64_t qkCache=Out(t,w,qh,t.qkHeadNum,key_);
+        const uint64_t qkStride=static_cast<uint64_t>(qkHeads)*key_;
         const uint64_t record=RecordBase(slot,lane);
 
         RawNormBounds::Limits rawLimits;
@@ -618,17 +618,15 @@ public:
             WriteRows(a_.gk,cache,g_,w.rows,key_,kp_);
 
         if(key_==kp_)
-            ReadAlignedRows<InputT>(kh_,a_.k,keyIn,w.rows,key_,
-                                    t.inputSequenceMajor?t.valueHeadNum:1);
+            ReadAlignedRows<InputT>(kh_,a_.k,keyIn,w.rows,key_,qkHeads);
         else
-            ReadPaddedRows<InputT>(kh_,a_.k,keyIn,w.rows,key_,kp_,
-                                   t.inputSequenceMajor?t.valueHeadNum:1);
+            ReadPaddedRows<InputT>(kh_,a_.k,keyIn,w.rows,key_,kp_,qkHeads);
         NormalizeK(w.rows,t.normMode!=0);
         LoadBatchBeta(w,lane);
         for(uint32_t row=w.rows;row<64;++row)
             Duplicate(kh_[row*kp_],0.0F,kp_);
         Barrier();
-        if(WantOut(8U))WriteRows(a_.kHat,cache,kh_,w.rows,key_,kp_);
+        if(WantOut(8U) && w.owner[lane])WriteRows(a_.kHat,qkCache,kh_,w.rows,key_,kp_);
 
         for(uint32_t band=0;band<4;++band) {
             const uint32_t begin=band*16,end=begin+16;
@@ -636,18 +634,16 @@ public:
                 (w.rows-begin<16?w.rows-begin:16):0;
             if(key_==kp_)
                 ReadAlignedRows<InputT>(q_,a_.q,
-                    keyIn+static_cast<uint64_t>(begin)*stride,valid,key_,
-                    t.inputSequenceMajor?t.valueHeadNum:1);
+                    keyIn+static_cast<uint64_t>(begin)*qkStride,valid,key_,qkHeads);
             else
                 ReadPaddedRows<InputT>(q_,a_.q,
-                    keyIn+static_cast<uint64_t>(begin)*stride,valid,key_,kp_,
-                    t.inputSequenceMajor?t.valueHeadNum:1);
+                    keyIn+static_cast<uint64_t>(begin)*qkStride,valid,key_,kp_,qkHeads);
             NormalizeQ(begin,valid,t.normMode!=0);
             for(uint32_t i=valid;i<16;++i)
                 Duplicate(q_[i*kp_],0.0F,kp_);
             Barrier();
-            if(WantOut(4U))
-                WriteRows(a_.qHat,cache+static_cast<uint64_t>(begin)*key_,
+            if(WantOut(4U) && w.owner[lane])
+                WriteRows(a_.qHat,qkCache+static_cast<uint64_t>(begin)*key_,
                           q_,valid,key_,kp_);
             if(prefixQualified && PrivateBf128Compute() && valid) {
                 // Absolute QG below overwrites v_[0..8KiB). Preserve this
@@ -706,8 +702,9 @@ public:
         }
         if(t.smallAdaptiveMode)Header(record,endMask);
         const uint64_t scalarCache=Out(t,w,h,t.valueHeadNum,1);
-        if(WantOut(16U))Write(a_.qRstd,scalarCache,small_[1024],w.rows,false);
-        if(WantOut(32U))Write(a_.kRstd,scalarCache,small_[256],w.rows,false);
+        const uint64_t qkScalarCache=Out(t,w,qh,t.qkHeadNum,1);
+        if(WantOut(16U) && w.owner[lane])Write(a_.qRstd,qkScalarCache,small_[1024],w.rows,false);
+        if(WantOut(32U) && w.owner[lane])Write(a_.kRstd,qkScalarCache,small_[256],w.rows,false);
         if(WantOut(64U))Write(a_.betaEff,scalarCache,small_[384],w.rows,false);
         DrainStores();
     }
