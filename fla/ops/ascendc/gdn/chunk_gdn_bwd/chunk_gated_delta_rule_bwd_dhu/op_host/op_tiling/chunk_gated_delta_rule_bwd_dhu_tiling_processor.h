@@ -15,6 +15,7 @@
 #ifndef CHUNK_GATED_DELTA_RULE_BWD_DHU_TILING_PROCESSOR_H
 #define CHUNK_GATED_DELTA_RULE_BWD_DHU_TILING_PROCESSOR_H
 
+#include "op_common/log/log.h"
 #include "graph/utils/type_utils.h"
 #include <algorithm>
 #include <cstddef>
@@ -86,6 +87,7 @@ struct ChunkGatedDeltaRuleBwdDhuTilingContext {
     bool hasGk;
     bool useExp2;
     bool stateVFirst;
+    int64_t layout;
     bool hasDh0;
     bool isArch35;
     bool stage0Debug;
@@ -128,18 +130,24 @@ public:
     ge::graphStatus Process()
     {
         if (PreCheck() != ge::GRAPH_SUCCESS) {
-            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName, "PreCheck", "invalid", "ChunkGatedDeltaRuleBwdDhu PreCheck failed.");
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                ctx_.nodeName, "ChunkGatedDeltaRuleBwdDhu PreCheck",
+                "internal stage execution failed");
 
             return ge::GRAPH_FAILED;
         }
         if (CommonTiling() != ge::GRAPH_SUCCESS) {
-            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName, "CommonTiling", "invalid", "ChunkGatedDeltaRuleBwdDhu CommonTiling failed.");
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                ctx_.nodeName, "tiling",
+                "ChunkGatedDeltaRuleBwdDhu CommonTiling failed");
 
             return ge::GRAPH_FAILED;
         }
         if (IsVariableLength()) {
             if (VariableLenTiling() != ge::GRAPH_SUCCESS) {
-                OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName, "VariableLenTiling", "invalid", "ChunkGatedDeltaRuleBwdDhu VariableLenTiling failed.");
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    ctx_.nodeName, "tiling",
+                    "ChunkGatedDeltaRuleBwdDhu VariableLenTiling failed");
 
                 return ge::GRAPH_FAILED;
             }
@@ -152,7 +160,9 @@ public:
             tiling_.isVariable = 0;
         }
         if (WorkspaceTiling() != ge::GRAPH_SUCCESS) {
-            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName, "WorkspaceTiling", "invalid", "ChunkGatedDeltaRuleBwdDhu WorkspaceTiling failed.");
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                ctx_.nodeName, "tiling",
+                "ChunkGatedDeltaRuleBwdDhu WorkspaceTiling failed");
 
             return ge::GRAPH_FAILED;
         }
@@ -273,8 +283,9 @@ private:
         const uint64_t fixedBytes = slots * Align32(gateElems * gateSize) +
             gateFactorResidentCount * Align32(gateHeads * gateElems * DTYPE_SIZE_FLOAT);
         stateResident = false;
-        // FillFloatRegbase accepts a uint16 element count. V-first uses the GM state path.
-        const bool allowResident = (ctx_.isArch35 || ctx_.isArch92) && !ctx_.stateVFirst &&
+        // FillFloatRegbase accepts a uint16 element count. A6 also supports V-first resident state.
+        const bool allowResident = (ctx_.isArch35 || ctx_.isArch92) &&
+            (!ctx_.stateVFirst || ctx_.isArch92) &&
             maxRows * static_cast<uint64_t>(tiling_.V) <= 65535UL;
         if (ctx_.ubSize > UB_GUARD_BYTES) {
             if (allowResident) {
@@ -347,7 +358,7 @@ private:
             return ge::GRAPH_FAILED;
         }
         if (ctx_.gDataType != ge::DT_FLOAT && ctx_.gDataType != ctx_.qDataType) {
-            OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
+            OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
                 ctx_.nodeName, "g/gk", ge::TypeUtils::DataTypeToSerialString(ctx_.gDataType),
                 "the dtype of g or gk must be float32 or match q and k");
             return ge::GRAPH_FAILED;
@@ -368,8 +379,16 @@ private:
 
     ge::graphStatus CommonTiling()
     {
-        const gert::Shape qShape = ctx_.qShape->GetStorageShape();
-        const gert::Shape kShape = ctx_.kShape->GetStorageShape();
+        gert::Shape qShape = ctx_.qShape->GetStorageShape();
+        gert::Shape kShape = ctx_.kShape->GetStorageShape();
+        if ((ctx_.layout == GDN::DhuLayout::BSND)) {
+            const int64_t tokens = qShape.GetDim(DIM_1);
+            qShape.SetDim(DIM_1, qShape.GetDim(DIM_2));
+            qShape.SetDim(DIM_2, tokens);
+            const int64_t kTokens = kShape.GetDim(DIM_1);
+            kShape.SetDim(DIM_1, kShape.GetDim(DIM_2));
+            kShape.SetDim(DIM_2, kTokens);
+        }
         const gert::Shape wShape = ctx_.wShape->GetStorageShape();
         gert::Shape dOShape = ctx_.dOShape->GetStorageShape();
         const gert::Shape dvShape = ctx_.dvShape->GetStorageShape();
@@ -390,7 +409,7 @@ private:
                 std::to_string(dvShape.GetDim(DIM_1)) + "," +
                 std::to_string(dvShape.GetDim(DIM_2)) + "," +
                 std::to_string(dvShape.GetDim(DIM_3)) + "]";
-            OP_LOGE_FOR_INVALID_FORMAT_WITH_REASON(
+            OP_LOGE_FOR_INVALID_FORMATS_WITH_REASON(
                 ctx_.nodeName, "dO,dv", actualLayout.c_str(),
                 "Ascend960DT requires matching non-token-major [B,HV,T,V] layouts");
             return ge::GRAPH_FAILED;
@@ -409,6 +428,7 @@ private:
             return ge::GRAPH_FAILED;
         }
 
+        tiling_.layout = ctx_.layout;
         tiling_.B = static_cast<int64_t>(qShape.GetDim(DIM_0));
         tiling_.HK = static_cast<int64_t>(qShape.GetDim(DIM_1));
         tiling_.T = static_cast<int64_t>(qShape.GetDim(DIM_2));

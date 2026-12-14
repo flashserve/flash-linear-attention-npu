@@ -45,8 +45,9 @@ __aicore__ inline void ChunkGatedDeltaRuleBwdDhuKernelImpl(
         cube.Process();
     }
     if ASCEND_IS_AIV {
+        AscendC::TPipe pipe;
         ChunkGatedDeltaRuleBwdDhuVector<DT, GT, USE_GK> vec;
-        vec.Init(q, gate, dv, dht, cu_seqlens, chunk_indices, dh, dh0, dv2, workspace, tilingData);
+        vec.Init(q, gate, dv, dht, cu_seqlens, chunk_indices, dh, dh0, dv2, workspace, tilingData, &pipe);
         vec.Process();
     }
 #else

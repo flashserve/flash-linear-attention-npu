@@ -11,6 +11,7 @@
  * \file aclnn_recurrent_kda.cpp
  * \brief
  */
+#include "graph/utils/type_utils.h"
 #include "op_common/log/log.h"
 #include "aclnn_recurrent_kda.h"
 #include "recurrent_kda.h"
@@ -90,7 +91,7 @@ std::string TensorDescription(const aclTensor *tensor)
         if (i != 0) result += ",";
         result += std::to_string(tensor->GetViewStrides()[i]);
     }
-    return result + "],dtype=" + std::to_string(static_cast<int>(tensor->GetDataType()));
+    return result + "],dtype=" + ge::TypeUtils::DataTypeToSerialString(tensor->GetDataType());
 }
 
 void ReportInvalid(const RecurrentKdaParams &params, const char *name, const char *format, ...)
@@ -482,7 +483,7 @@ bool CheckNotNull(const RecurrentKdaParams &params)
     };
     for (const auto &item : required) {
         if (item.first == nullptr) {
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("aclnnRecurrentKda", item.second, "input argument must not be nullptr");
+            OP_LOGE_WITH_INVALID_INPUT("aclnnRecurrentKda", item.second);
             return false;
         }
     }
@@ -522,7 +523,7 @@ bool CheckDtypeValid(const RecurrentKdaParams &params)
     return true;
 }
 
-aclnnStatus DataContiguous(const aclTensor *&tensor, aclOpExecutor *executor)
+aclnnStatus DataContiguous(const aclTensor *&tensor, aclOpExecutor *executor, const char *name)
 {
     if (tensor == nullptr) {
         return ACLNN_SUCCESS;
@@ -541,7 +542,7 @@ aclnnStatus DataContiguousIfNeeded(
     if (!needsContiguous) {
         return ACLNN_SUCCESS;
     }
-    return DataContiguous(tensor, executor);
+    return DataContiguous(tensor, executor, "tensor");
 }
 
 aclnnStatus CreateViewIfNonContiguous(const aclTensor *&tensor, aclOpExecutor *executor)
@@ -619,25 +620,25 @@ aclnnStatus PreProcess(
     if (DataContiguousIfNeeded(params.value, valueNeedsContiguous, executor) != ACLNN_SUCCESS) {
         return ACLNN_ERR_INNER_NULLPTR;
     }
-    if (DataContiguous(params.gate, executor) != ACLNN_SUCCESS) {
+    if (DataContiguous(params.gate, executor, "gate") != ACLNN_SUCCESS) {
         return ACLNN_ERR_INNER_NULLPTR;
     }
-    if (DataContiguous(params.beta, executor) != ACLNN_SUCCESS) {
+    if (DataContiguous(params.beta, executor, "beta") != ACLNN_SUCCESS) {
         return ACLNN_ERR_INNER_NULLPTR;
     }
-    if (DataContiguous(params.cuSeqlensOptional, executor) != ACLNN_SUCCESS) {
+    if (DataContiguous(params.cuSeqlensOptional, executor, "cuSeqlens") != ACLNN_SUCCESS) {
         return ACLNN_ERR_INNER_NULLPTR;
     }
-    if (DataContiguous(params.ssmStateIndicesOptional, executor) != ACLNN_SUCCESS) {
+    if (DataContiguous(params.ssmStateIndicesOptional, executor, "ssmStateIndices") != ACLNN_SUCCESS) {
         return ACLNN_ERR_INNER_NULLPTR;
     }
-    if (DataContiguous(params.aLogOptional, executor) != ACLNN_SUCCESS) {
+    if (DataContiguous(params.aLogOptional, executor, "aLog") != ACLNN_SUCCESS) {
         return ACLNN_ERR_INNER_NULLPTR;
     }
-    if (DataContiguous(params.dtBiasOptional, executor) != ACLNN_SUCCESS) {
+    if (DataContiguous(params.dtBiasOptional, executor, "dtBias") != ACLNN_SUCCESS) {
         return ACLNN_ERR_INNER_NULLPTR;
     }
-    if (DataContiguous(params.numAcceptedTokensOptional, executor) != ACLNN_SUCCESS) {
+    if (DataContiguous(params.numAcceptedTokensOptional, executor, "numAcceptedTokens") != ACLNN_SUCCESS) {
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (params.ssmStateIndicesOptional == nullptr && params.numAcceptedTokensOptional != nullptr) {
@@ -692,6 +693,9 @@ aclnnStatus aclnnRecurrentKdaGetWorkspaceSize(
 
     auto uniqueExecutor = CREATE_EXECUTOR();
     if (uniqueExecutor.get() == nullptr) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "executor",
+            "executor is nullptr");
         return ACLNN_ERR_INNER_CREATE_EXECUTOR;
     }
     auto executorPtr = uniqueExecutor.get();
@@ -702,7 +706,7 @@ aclnnStatus aclnnRecurrentKdaGetWorkspaceSize(
                               useQkL2normInKernel, useGateInKernel, useBetaSigmoidInKernel,
                               allowNegEigval, safeGate, lowerBound, stateVFirst, attnOut, finalState};
 
-    if (!CheckNotNull(params)) return ACLNN_ERR_PARAM_INVALID;
+    if (!CheckNotNull(params)) return ACLNN_ERR_PARAM_NULLPTR;
     if (!CheckDtypeValid(params)) return ACLNN_ERR_PARAM_INVALID;
     if (params.layout == nullptr) {
         ReportInvalid(params, "layout", "layout must be BSND or TND.");
@@ -738,16 +742,25 @@ aclnnStatus aclnnRecurrentKdaGetWorkspaceSize(
     }
     if (queryUsesDirectView) {
         if (CreateViewIfNonContiguous(params.query, executorPtr) != ACLNN_SUCCESS) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "query",
+                "input tensor contiguous conversion failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
     if (keyUsesDirectView) {
         if (CreateViewIfNonContiguous(params.key, executorPtr) != ACLNN_SUCCESS) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "key",
+                "input tensor contiguous conversion failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
     if (valueUsesDirectView) {
         if (CreateViewIfNonContiguous(params.value, executorPtr) != ACLNN_SUCCESS) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "value",
+                "input tensor contiguous conversion failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -761,6 +774,9 @@ aclnnStatus aclnnRecurrentKdaGetWorkspaceSize(
             initialStateForKernel->GetViewStrides(),
             initialStateForKernel->GetViewOffset());
         if (initialStateForKernel == nullptr) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "alloc",
+                "state kernel tensor allocation failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
@@ -773,6 +789,9 @@ aclnnStatus aclnnRecurrentKdaGetWorkspaceSize(
             finalStateForKernel->GetViewStrides(),
             finalStateForKernel->GetViewOffset());
         if (finalStateForKernel == nullptr) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "alloc",
+                "state kernel tensor allocation failed");
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }

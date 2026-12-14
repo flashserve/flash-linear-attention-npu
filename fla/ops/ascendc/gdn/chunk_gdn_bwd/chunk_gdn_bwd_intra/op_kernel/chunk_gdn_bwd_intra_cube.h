@@ -5,6 +5,8 @@
 #ifndef CHUNK_GDN_BWD_INTRA_CUBE_H
 #define CHUNK_GDN_BWD_INTRA_CUBE_H
 
+#include "chunk_gdn_bwd_intra_struct.h"
+
 #ifndef CATLASS_ARCH
 #define CATLASS_ARCH 3510
 #endif
@@ -179,6 +181,22 @@ private:
         }
     }
 
+    __aicore__ inline auto MakeQkvKLayout(const ChunkGdnBwdIntraWorkMeta &meta) const
+    {
+        const uint32_t rowStride =
+            (tiling_->layout == GDN::IntraLayout::BSND)
+                ? static_cast<uint32_t>(tiling_->qkHeads * tiling_->keyDim) : 128;
+        return tla::MakeLayoutFromTag(LayoutRM(meta.validTokens, 128, rowStride));
+    }
+
+    __aicore__ inline auto MakeQkvQLayout(const ChunkGdnBwdIntraWorkMeta &meta) const
+    {
+        const uint32_t rowStride =
+            (tiling_->layout == GDN::IntraLayout::BSND)
+                ? static_cast<uint32_t>(tiling_->qkHeads * tiling_->keyDim) : 128;
+        return tla::MakeLayoutFromTag(LayoutCM(128, meta.validTokens, rowStride));
+    }
+
     __aicore__ inline void PrefetchLeader(
         const ChunkGdnBwdIntraWorkMeta &meta, uint32_t r, bool scoreSlotUsed)
     {
@@ -186,21 +204,18 @@ private:
             // 同一个物理 Score slot 跨 work 复用，覆盖前等待上一 work 的 Vector 消费结束。
             WaitScoreFree(r);
         }
-        const int64_t hk =
-            (meta.hvBegin + r) / ChunkGdnBwdIntraGroup<G>(tiling_->groupSize);
-        const uint64_t gmOffset =
-            ((static_cast<uint64_t>(meta.batch) * tiling_->qkHeads + hk) *
-                 tiling_->seqlen + meta.tokenStart) * tiling_->keyDim;
+        const int64_t hk = (meta.hvBegin + r) / ChunkGdnBwdIntraGroup<G>(tiling_->groupSize);
+        const uint64_t gmOffset = (tiling_->layout == GDN::IntraLayout::BSND)
+            ? ((static_cast<uint64_t>(meta.batch) * tiling_->seqlen + meta.tokenStart) *
+                   tiling_->qkHeads + hk) * tiling_->keyDim
+            : ((static_cast<uint64_t>(meta.batch) * tiling_->qkHeads + hk) *
+                   tiling_->seqlen + meta.tokenStart) * tiling_->keyDim;
         auto l1K = resource_.l1Buf.template GetBufferByByte<MainT>(
             L1_K_BASE + r * L1_SLOT_BYTES);
         auto l1Q = resource_.l1Buf.template GetBufferByByte<MainT>(
             L1_Q_BASE + r * L1_SLOT_BYTES);
-        auto gmK = tla::MakeTensor(
-            kGm_[gmOffset], tla::MakeLayout<MainT, LayoutRM>(meta.validTokens, 128),
-            Catlass::Arch::PositionGM{});
-        auto gmQ = tla::MakeTensor(
-            qGm_[gmOffset], tla::MakeLayout<MainT, LayoutCM>(128, meta.validTokens),
-            Catlass::Arch::PositionGM{});
+        auto gmK = tla::MakeTensor(kGm_[gmOffset], MakeQkvKLayout(meta), Catlass::Arch::PositionGM{});
+        auto gmQ = tla::MakeTensor(qGm_[gmOffset], MakeQkvQLayout(meta), Catlass::Arch::PositionGM{});
         auto tensorL1K = tla::MakeTensor(
             l1K, tla::MakeLayout<MainT, typename ScoreTile::LayoutTagL1A>(64, 128),
             Catlass::Arch::PositionL1{});
@@ -228,12 +243,12 @@ private:
     __aicore__ inline void ComputeLeader(
         const ChunkGdnBwdIntraWorkMeta &meta, uint32_t r)
     {
-        // 按切片内唯一 hk 的序号选 L0 乒乓槽：A5 执行域（G<=4，hvBegin 为 cg
-        // 的倍数且 cg 为 G 的倍数）下与 r/G 恒等；若未来扩展 G>4 实例，该式
-        // 在 hvBegin 非对齐时仍正确轮转槽位。
-        const uint32_t leaderIndex = static_cast<uint32_t>(
-            (meta.hvBegin + r) / ChunkGdnBwdIntraGroup<G>(tiling_->groupSize) -
-            meta.hvBegin / ChunkGdnBwdIntraGroup<G>(tiling_->groupSize));
+        uint32_t leaderIndex = 0;
+        if constexpr (G != 0) {
+            // 小比例模板沿用切片内 hk 序号；A5 运行时组沿用原来的 L0 槽选择。
+            leaderIndex = static_cast<uint32_t>(
+                (meta.hvBegin + r) / G - meta.hvBegin / G);
+        }
         const uint32_t l0Slot = leaderIndex & 1U;
         auto l1K = resource_.l1Buf.template GetBufferByByte<MainT>(
             L1_K_BASE + r * L1_SLOT_BYTES);

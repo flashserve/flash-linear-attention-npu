@@ -2,6 +2,8 @@
 
 ## Python
 
+以下为调用示例。`scale` 为必传参数，`layout` 和 `use_exp2` 分别默认为 `"BSND"` 和 `True`。
+
 ```python
 from fla_npu.ops.ascendc import chunk_kda_fwd_prepare
 
@@ -26,8 +28,7 @@ from fla_npu.ops.ascendc import chunk_kda_fwd_prepare
     g,
     beta,
     scale=1.0,
-    *,
-    layout="BNSD",
+    layout="BSND",
     chunk_size=64,
     epsilon=1e-6,
     use_qk_l2norm_in_kernel=False,
@@ -36,8 +37,8 @@ from fla_npu.ops.ascendc import chunk_kda_fwd_prepare
     allow_neg_eigval=False,
     safe_gate=False,
     lower_bound=-5.0,
-    use_exp2=False,
-    a_log=None,
+    use_exp2=True,
+    A_log=None,
     dt_bias=None,
     cu_seqlens=None,
     chunk_indices=None,
@@ -103,12 +104,12 @@ aclnnStatus aclnnChunkKdaFwdPrepare(
 | `v` | BF16 | V=128；head 数为 HV |
 | `g` | BF16/FP32 | 跟随 layout：BNSD `[B,HV,T,128]`；BSND `[B,T,HV,128]`；NTD `[HV,T,128]`；TND `[T,HV,128]` |
 | `beta` | BF16/FP32 | 跟随 layout：BNSD `[B,HV,T]`；BSND `[B,T,HV]`；NTD `[HV,T]`；TND `[T,HV]` |
-| `a_log` | FP32 | kernel 内 gate 模式必传，shape `[HV]` |
-| `dt_bias` | FP32 | 可空；shape `[HV*128]` |
+| `A_log`（aclnn 中为 `aLogOptional`） | FP32 | 启用 kernel 内 gate 计算时必传，shape `[HV]`。公式中记为 `a_log` |
+| `dt_bias` | FP32 | 启用 kernel 内 gate 计算时可选。传入时须为展平的一维 `[HV*128]` |
 | `cu_seqlens` | host int array | 可空；变长模式为 `[sequence_count+1]`，首元素为 0，末元素为 T，且非递减 |
 | `chunk_indices` | host int array | 可空；仅能与 `cu_seqlens` 同时传入，内容为规范的 sequence-major `(sequence_id, local_chunk_id)` 序列 |
 | `layout` | string | 描述 q/k/v/g/beta：`BNSD`、`BSND`、`NTD` 或 `TND`，区分大小写 |
-| `scale` | float | 转为 FP32 后为有限值 |
+| `scale` | float | 必传，转为 FP32 后为有限值 |
 | `chunk_size` | int | 固定为 64 |
 | `epsilon` | float | 转为 FP32 后有限且大于 0 |
 | `lower_bound` | float | 转为 FP32 后有限；SafeSigmoid 模式要求 `[-5,0)` |
@@ -129,7 +130,7 @@ A5 沿用原 arch35 支持范围和入口。
 ## Shape
 
 输入 shape 和固定的 head-major 输出 shape 见 [README Shape 表](../README.md#输入输出)。
-返回 tuple 固定为 13 个槽位，dtype 与顺序如下：
+返回 tuple 的 13 个槽位顺序见[输出保留策略](../README.md#输出保留策略)。各输出的 dtype 如下。
 
 ```text
 FP32: gk, q_rstd, k_rstd, beta_eff
@@ -158,7 +159,7 @@ descriptor 占位；空/非空组合必须恰好落在 `none/forward/recompute/s
 | 返回码 | 触发条件 |
 | --- | --- |
 | `ACLNN_SUCCESS` | workspace 查询或执行成功 |
-| `ACLNN_ERR_PARAM_NULLPTR` | 必传输入、六项正向必需输出、`workspaceSize` 或 `executor` 为空 |
+| `ACLNN_ERR_PARAM_NULLPTR` | 必传输入、六项正向必需输出、`workspaceSize` 或 `executor` 为空，或只给 `chunk_indices` 未给 `cu_seqlens` |
 | `ACLNN_ERR_PARAM_INVALID` | dtype、shape、format、属性、四档输出指针组合或变长元数据不合法 |
 | `ACLNN_ERR_INNER_CREATE_EXECUTOR` | executor 创建失败 |
 | `ACLNN_ERR_INNER_NULLPTR` | 连续化、元数据转换或 L0 调用未返回有效 tensor |
