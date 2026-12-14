@@ -44,7 +44,7 @@ static ge::graphStatus InferShapeChunkKdaFwdFinalize(
         out->SetDimNum(3);
         out->SetDim(0, sequenceMajor ? qShape->GetDim(1) : qShape->GetDim(0));
         out->SetDim(1, sequenceMajor ? qShape->GetDim(0) : qShape->GetDim(1));
-        out->SetDim(2, (qShape->GetDim(qShape->GetDimNum()-1)==256 && vShape->GetDim(vShape->GetDimNum()-1)==256 ? 256 : 128));
+        out->SetDim(2, vShape->GetDim(vShape->GetDimNum()-1));
     } else {
         if (qShape->GetDimNum() != 4) {
             return ge::GRAPH_FAILED;
@@ -53,7 +53,7 @@ static ge::graphStatus InferShapeChunkKdaFwdFinalize(
         out->SetDim(0, qShape->GetDim(0));
         out->SetDim(1, sequenceMajor ? qShape->GetDim(2) : qShape->GetDim(1));
         out->SetDim(2, sequenceMajor ? qShape->GetDim(1) : qShape->GetDim(2));
-        out->SetDim(3, (qShape->GetDim(qShape->GetDimNum()-1)==256 && vShape->GetDim(vShape->GetDimNum()-1)==256 ? 256 : 128));
+        out->SetDim(3, vShape->GetDim(vShape->GetDimNum()-1));
     }
     return ge::GRAPH_SUCCESS;
 }
