@@ -98,6 +98,9 @@ public:
             cursor += unitHeads;
             if (unit.sequence.chunkCount != 0 && unit.headRound.activeHeadCount != 0) {
                 ProcessWorkUnit(unit, cursor < range.end);
+            } else if (unit.sequence.chunkCount == 0 && unit.headRound.activeHeadCount != 0 &&
+                       args_.tiling.chunkSize == 64) {
+                CopyEmptyFinalState(unit);
             }
         }
         for (uint32_t slot = 0; slot < FWD_H_AIV_HEAD_SLOTS; ++slot) {
@@ -339,6 +342,45 @@ private:
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Exp(gateFp32_[slot], gateFp32_[slot], FWD_H_K);
         AscendC::PipeBarrier<PIPE_V>();
+    }
+
+    __aicore__ inline void CopyEmptyFinalState(const FwdHWorkUnit &unit)
+    {
+        if constexpr (!CompilePolicy::STORE_FINAL) return;
+        using namespace AscendC;
+        // Empty state is an exact byte copy, independent of state layout.
+        // Reuse the existing owner/IO events without starting a Cube round.
+        constexpr uint32_t elementBytes=CompilePolicy::STATE_FP32?4:2;
+        constexpr uint32_t blockBytes=256;
+        constexpr uint32_t stateBytes=FWD_H_K*FWD_H_V*elementBytes;
+        const uint32_t pairs=FwdHMode2PairCount(unit.headRound.activeHeadCount);
+        for(uint32_t pair=0;pair<pairs;++pair) {
+            if(!FwdHMode2PairHasHead(unit.headRound.activeHeadCount,pair,aiv_))continue;
+            const auto &head=unit.headRound.heads[pair*2+aiv_];
+            const uint32_t slot=head.localSlot;
+            const uint64_t base=FwdHStateOffset<STATE_V_FIRST>(args_.tiling,
+                unit.sequence.sequence,head.hv,0,0)*elementBytes;
+            GlobalTensor<uint8_t> initial,finalState;
+            if(args_.tiling.useInitialState)
+                initial.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args_.initialState)+base);
+            finalState.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args_.finalState)+base);
+            auto bytes=io_[slot][0].template ReinterpretCast<uint8_t>();
+            for(uint32_t offset=0;offset<stateBytes;offset+=blockBytes) {
+                WaitFlag<HardEvent::MTE3_MTE2>(IoFreeEvent(slot,0));
+                if(args_.tiling.useInitialState)DataCopy(bytes,initial[offset],blockBytes);
+                SetFlag<HardEvent::MTE2_V>(IoReadyEvent(slot,0));
+                WaitFlag<HardEvent::MTE2_V>(IoReadyEvent(slot,0));
+                if(!args_.tiling.useInitialState)
+                    Duplicate(bytes.template ReinterpretCast<float>(),0.0F,blockBytes/4);
+                SetFlag<HardEvent::V_MTE3>(IoDoneEvent(slot,0));
+                WaitFlag<HardEvent::V_MTE3>(IoDoneEvent(slot,0));
+                DataCopy(finalState[offset],bytes,blockBytes);
+                SetFlag<HardEvent::MTE3_MTE2>(IoFreeEvent(slot,0));
+            }
+            // Leave exactly one free credit for the ordinary next work/drain.
+            WaitFlag<HardEvent::MTE3_MTE2>(IoFreeEvent(slot,0));
+            SetFlag<HardEvent::MTE3_MTE2>(IoFreeEvent(slot,0));
+        }
     }
 
     __aicore__ inline void RunSMinusOne(const FwdHWorkUnit &unit)
