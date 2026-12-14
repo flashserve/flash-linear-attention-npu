@@ -230,8 +230,12 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
                            vRouteShape.GetDimNum() == qRouteShape.GetDimNum();
     const int64_t qRouteDim = validRank ? qRouteShape.GetDim(qRouteShape.GetDimNum() - 1) : -1;
     const int64_t vRouteDim = validRank ? vRouteShape.GetDim(vRouteShape.GetDimNum() - 1) : -1;
-    const bool isGeneralRoute = validRank && ((qRouteDim == 256 && vRouteDim == 256) ||
-                                              (qRouteDim == 64 && vRouteDim == 64));
+    const bool hasBoundaryState =
+        initialStateOptional != nullptr || dhtOptional != nullptr || dh0OutOptional != nullptr;
+    const bool isGeneralRoute = validRank && (
+        (qRouteDim == 256 && vRouteDim == 256) ||
+        (qRouteDim == 64 && vRouteDim == 64) ||
+        (qRouteDim == 128 && vRouteDim == 128 && hasBoundaryState));
     if (isGeneralRoute) {
         return GeneralChunkKdaBwdGetWorkspaceSize(q,k,v,beta,gk,aqk,akk,wOptional,qgOptional,kgOptional,vNewOptional,hOptional,dO,
             rawGOptional,aLogOptional,dtBiasOptional,initialStateOptional,dhtOptional,cuSeqlensOptional,chunkIndicesOptional,

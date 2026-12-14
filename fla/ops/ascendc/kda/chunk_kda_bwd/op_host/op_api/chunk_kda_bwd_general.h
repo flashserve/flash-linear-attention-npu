@@ -45,17 +45,15 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     const int64_t B=packed?1:vs.GetDim(0),H=vs.GetDim(base+(tm?1:0)),T=vs.GetDim(base+(tm?0:1));
     const int64_t K=q->GetViewShape().GetDim(rank-1),V=vs.GetDim(rank-1);
     const bool directKv256=(K==256 && V==256);
-    if(B<=0 || H<=0 || T<=0 || !(directKv256 || (K==64 && V==64)))
-        return invalid("dimensions","requires equal heads and K=V=64 or K=V=256");
-    if(!directKv256 && stateVFirst)return invalid("state_v_first","K=V=64 requires K-first state in P0");
-    if(!directKv256 && !useGateInKernel)return invalid("use_gate_in_kernel","K=V=64 preactivated gate is added in P0-4");
-    if(!directKv256 && (initialStateOptional || dhtOptional || dh0OutOptional))
-        return invalid("state","K=V=64 state gradients are added in P0-3");
+    if(B<=0 || H<=0 || T<=0 || !(directKv256 || (K==V && (K==64 || K==128))))
+        return invalid("dimensions","requires equal heads and K=V in {64, 128, 256}");
+    if(!directKv256 && stateVFirst)return invalid("state_v_first","K=V=64/128 requires K-first state in P0");
+    if(!directKv256 && !useGateInKernel)return invalid("use_gate_in_kernel","K=V=64/128 preactivated gate is added in P0-4");
     if(T>INT64_MAX/B/H/256/16)return invalid("size","workspace size overflow");
     const auto data=v->GetDataType();
     if(directKv256 ? (data!=DataType::DT_FLOAT16 && data!=DataType::DT_BF16 && data!=DataType::DT_FLOAT)
                    : (data!=DataType::DT_BF16))
-        return invalid("v",directKv256?"KV256 requires FP16/BF16/FP32":"K=V=64 requires BF16 in P0-2");
+        return invalid("v",directKv256?"KV256 requires FP16/BF16/FP32":"K=V=64/128 requires BF16 in P0-3");
     const auto cacheType=directKv256?DataType::DT_FLOAT:data;
     const auto key=packed?MakeShape({H,T,K}):MakeShape({B,H,T,K});
     const auto val=packed?MakeShape({H,T,V}):MakeShape({B,H,T,V});
