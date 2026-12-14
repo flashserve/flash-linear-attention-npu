@@ -352,6 +352,11 @@ class Vector {
     {
         if (count == 0) return;
         constexpr uint32_t Matrix = 32 * 32;
+        // 一次更新 8 个目标行的 8 列。最后一组最多多写 7 行，
+        // 只写本头私有的零填充，不参与后续有效行的主元或最终写回。
+        constexpr uint32_t Pitch = 40 * 32;
+        static_assert(Local::kLeaf + Half * Pitch * sizeof(float) <= Local::kArena,
+            "BT32 padded inverse rows must fit the leaf scratch");
         const uint32_t rows = static_cast<uint32_t>(c.valid);
         auto x = r_.template UB<float>(Local::kLeaf);
         auto transposed = r_.template UB<float>(Local::kArena);
@@ -359,15 +364,13 @@ class Vector {
         auto indices = r_.template UB<uint32_t>(TransposeIndex);
         auto eye = r_.template UB<float>(Identity);
         for (uint32_t h = 0; h < count; ++h) {
-            Muls(x[h * Matrix], lower[h * rows * 32], -1.0f, rows * 32);
-            if (rows < 32) {
-                Duplicate(x[h * Matrix + rows * 32], 0.0f, (32 - rows) * 32);
-            }
+            Muls(x[h * Pitch], lower[h * rows * 32], -1.0f, rows * 32);
+            Duplicate(x[h * Pitch + rows * 32], 0.0f, (40 - rows) * 32);
         }
         PipeBarrier<PIPE_V>();
         // 对 X = (I + L)^(-1) - I 做前代，先固定原始系数 -L[i,k]。
         for (uint32_t h = 0; h < count; ++h) {
-            Gather(transposed[h * Matrix], x[h * Matrix], indices, 0, Matrix);
+            Gather(transposed[h * Matrix], x[h * Pitch], indices, 0, Matrix);
         }
         PipeBarrier<PIPE_V>();
         for (uint32_t h = 0; h < count; ++h) {
@@ -375,21 +378,38 @@ class Vector {
         }
         PipeBarrier<PIPE_V>();
         // 每轮用已完成的第 k 行更新下方各行。第 0 行全零，最后再补单位阵。
-        for (uint32_t k = 1; k + 1 < rows; ++k) {
+        // 主元行的非零列都在 [0,k)，从低到高仍按 k 的原顺序累加。
+        // 同一主元块广播给 8 行，每行乘一个已展开的系数块。
+        uint32_t k = 1;
+        for (; k <= 16 && k + 1 < rows; ++k) {
+            const uint8_t repeats = static_cast<uint8_t>((rows - k - 1 + 7) / 8);
+            for (uint32_t h = 0; h < count; ++h) {
+                auto pivot = x[h * Pitch + k * 32];
+                auto scales = coeff[(h * Matrix + k * 32 + k + 1) * 8];
+                MulAddDst(pivot[32], pivot, scales, uint64_t(64), repeats, {4, 0, 1, 32, 0, 8});
+                if (k > 8) {
+                    MulAddDst(pivot[40], pivot[8], scales, uint64_t(64), repeats, {4, 0, 1, 32, 0, 8});
+                }
+            }
+            PipeBarrier<PIPE_V>();
+        }
+        for (; k + 1 < rows; ++k) {
             const uint8_t repeats = static_cast<uint8_t>(rows - k - 1);
             for (uint32_t h = 0; h < count; ++h) {
-                const uint32_t row = h * Matrix + k * 32;
-                MulAddDst(x[row + 32], x[row], coeff[(row + k + 1) * 8],
+                const uint32_t row = h * Pitch + k * 32;
+                MulAddDst(x[row + 32], x[row], coeff[(h * Matrix + k * 32 + k + 1) * 8],
                           uint64_t(32), repeats, {1, 1, 0, 4, 0, 1});
             }
             PipeBarrier<PIPE_V>();
         }
         for (uint32_t h = 0; h < count; ++h) {
-            Add(x[h * Matrix], x[h * Matrix], eye, rows * 32);
+            Add(x[h * Pitch], x[h * Pitch], eye, rows * 32);
         }
         PipeBarrier<PIPE_V>();
         auto typed = r_.template UB<InputT>(Local::kArena);
-        Cast(typed, x, RoundMode::CAST_RINT, count * Matrix);
+        for (uint32_t h = 0; h < count; ++h) {
+            Cast(typed[h * Matrix], x[h * Pitch], RoundMode::CAST_RINT, Matrix);
+        }
         r_.template Fence<HardEvent::V_MTE3>();
         auto publicA = Gm<InputT>(a_.a, a_.batch * a_.hv * a_.tokens * BT);
         DataCopyExtParams cp{static_cast<uint16_t>(rows), 32 * sizeof(InputT), 0, 0, 0};
