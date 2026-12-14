@@ -11,7 +11,7 @@
 
 ## A2/A3 小 KV 适配
 
-Python 在一次 C64 调用前将 [小 KV](api.md#小-kv-前向) 的特征维补零。新增 K 通道的
+默认 FP16/BF16 路径在一次 C64 调用前将 [小 KV](api.md#小-kv-前向) 的特征维补零。新增 K 通道的
 q、k 和初始状态为零，因此不影响点积；新增 V 通道的 v 和状态为零，原有列独立更新。
 使用核内 gate 时，先把一维 `dt_bias` 还原为每个 head 一行，再逐行补零。
 序列边界、chunk 索引和调用方指定的 scale 保持不变。
@@ -19,6 +19,19 @@ q、k 和初始状态为零，因此不影响点积；新增 V 通道的 v 和�
 返回时按 K 裁剪 `gk/w/qg/kg`，按 V 裁剪 `o/u/v_new`。状态 `ht/h` 按
 `state_v_first` 决定末两维的顺序。保留时间维矩阵 `Aqk/Akk`、未请求的空槽和
 调用方原始的 `initial_state` 对象。
+
+## A2/A3 C64 三段计算
+
+扩展入口使用现有 V2 调度。Prepare 复用 `kv256_path` 内部属性表示 FP32 缓存，
+使 dtype 推导无需读取输入形状。仅在小规格的 tiling key 下，`pipelineVariant` 的
+第 8–15、16–23、24–30 位分别表示 K、V、最大有效行数，第 31 位选择自适应路径。
+KV256 仍用单独的 key 和可选输出位图。两种解释互斥。
+
+FwdH 在原选择域后追加通用路径和分块模式。对齐规格直接分片，60 和 100
+按真实行距搬运。空段仅处理状态，跳过非空 chunk 的跨核握手。
+Finalize 对小规格的 FP32 中间量单独选择写回路径，保留 KV256 的直接写回。
+BF16 K128 预激活 gate 在内部保留 FP32 计算，按公开缓存类型导出。
+提交前应同时回归共享 FwdH 的 GDN 路径和已有 KV256 路径。
 
 ## L2 调度
 
@@ -313,10 +326,10 @@ AIC 向两个 AIV 分别 set 基础 id 与 id+16，并在反向等待两个 id�
 ## 验证矩阵
 
 - 平台：A2/A3/A5。
-- dtype：FP16/BF16。
+- dtype：FP16/BF16，A2/A3 C64 扩展路径另含 FP32。
 - layout：BSND/BNSD/TND/NTD。
 - gate：raw/已激活、safe true/false。
-- Shape：`K=V=64` 或 `K=V=128`（两档且必须同档，混合档与其它取值由参数校验拒绝），
+- Shape：基础规格 `K=V=64` 或 `K=V=128`，A2/A3 C64 另含 60×60、64×32、100×100、256×256，
   chunk=64（通用/三算子路径）或 chunk=32（Ascend950 fused），dense/varlen/tail/GVA。
 - 属性：final state、重计算策略、`state_v_first`。
 

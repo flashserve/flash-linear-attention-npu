@@ -9,11 +9,12 @@ Stable-ABI launcher 与 ctypes 两条后端共用这一签名）。
 from fla_npu.ops.ascendc import chunk_kda_fwd
 
 outputs = chunk_kda_fwd(
-    q, k, v, g, beta, scale, chunk_size,
+    q, k, v, g, beta, scale=None, chunk_size=64,
     layout="BSND",
     initial_state=None,
     output_final_state=False,
     cu_seqlens=None,
+    cu_seqlens_cpu=None,
     chunk_indices=None,
     safe_gate=False,
     lower_bound=None,
@@ -41,21 +42,22 @@ outputs = chunk_kda_fwd(
 
 | 名称 | 默认 | 类型 / Shape | 说明 |
 | --- | --- | --- | --- |
-| `q` / `k` | 必选 | 输入 layout 对应 Shape；FP16/BF16 | query / key；三算子组合场景要求 BF16 |
+| `q` / `k` | 必选 | 输入 layout 对应 Shape；FP16/BF16，A2/A3 C64 扩展路径还支持 FP32 | query / key，三输入同 dtype |
 | `v` | 必选 | 与 `q` 同 dtype | value |
 | `g` | 必选 | 去掉 V 维的 Shape（含 K 维）；FP32/BF16，A2/A3 chunk64 也支持 FP16 | raw gate，或已激活的自然对数 gate |
 | `beta` | 必选 | 去掉 K 维的 Shape；FP32/BF16，A2/A3 chunk64 也支持 FP16 | delta 系数 |
-| `scale` | 必选 | float | attention scale |
+| `scale` | `None` | float | Python 入口按原始 K 计算 `K**-0.5`。显式传入的 0 或负值原样使用 |
 | `chunk_size` | `64` | int | 分块长度；支持 `64`（三段式）与 `32`（单 kernel 大融合，见下），其它取值参数校验阶段返回 `ACLNN_ERR_PARAM_INVALID` |
 | `layout` | `"BSND"` | str | `BSND`/`BNSD`/`TND`/`NTD`，只解释输入 |
-| `initial_state` | `None` | `[N,H_v,K,V]` 或 `state_v_first=true` 时 `[N,H_v,V,K]`；FP32 | 算子就地更新，第 12 个返回值就是它本身 |
+| `initial_state` | `None` | `[N,H_v,K,V]` 或 `state_v_first=true` 时 `[N,H_v,V,K]`；FP32 | 第 12 槽原样返回输入对象，最终状态单独分配 |
 | `output_final_state` | `False` | bool | 控制第 2 槽 `final_state` 是否返回 |
 | `cu_seqlens` | `None` | `[N+1]`；INT64 | 变长序列边界 |
+| `cu_seqlens_cpu` | `None` | 一维 CPU 整数张量或整数序列 | 可选的 `cu_seqlens` 镜像，两者须同时提供且值一致。设备端的值由调用方保证，传入镜像时不回读设备核对 |
 | `chunk_indices` | `None` | `[2*N_c]`；INT64 | canonical chunk 顺序；只给 `cu_seqlens` 时按 `chunk_size` 自动生成 |
 | `safe_gate` | `False` | bool | 走 safe gate 形式 |
 | `lower_bound` | `None` | float | safe gate 下界，缺省等价 `-5.0` |
 | `use_gate_in_kernel` | `False` | bool | `true` 时 kernel 内用 `A_log`/`dt_bias` 算 gate |
-| `A_log` | `None` | `[H_v]`；FP32 | `use_gate_in_kernel=true` 时必选 |
+| `A_log` | `None` | `[H_v]`；FP32 | 核内 gate 通常要求此参数。A2/A3 的 C64 FP32 缓存路径允许省略，按 `exp(A_log)=1` 计算 |
 | `dt_bias` | `None` | `[H_v*K]`；FP32 | gate bias |
 | `disable_recompute` | `False` | bool | `true` 时返回反向所需的 `w/u/qg/kg/v_new`（见返回策略） |
 | `return_intermediate_states` | `False` | bool | `true` 时额外返回 `h` |
@@ -65,19 +67,22 @@ outputs = chunk_kda_fwd(
 | `use_beta_sigmoid_in_kernel` | `False` | bool | `true` 时 kernel 内做 `sigmoid(beta)`，并产出 `beta_eff` |
 | `allow_neg_eigval` | `False` | bool | `true` 时必须同时 `use_beta_sigmoid_in_kernel=true` |
 | `use_exp2` | `True` | bool | 门控走 `exp2`；`false` 时走自然指数 |
-| `q_hat_out` / `k_hat_out` | `None` | `[B,HK,T,D]`（packed `[HK,T,D]`）；与 q/k 同 dtype | 传入即导出归一化后的 q/k |
+| `q_hat_out` / `k_hat_out` | `None` | `[B,HK,T,D]`（packed `[HK,T,D]`）；与矩阵缓存同 dtype | 传入即导出归一化后的 q/k |
 | `q_rstd_out` / `k_rstd_out` | `None` | `[B,HK,T]`（packed `[HK,T]`）；FP32 | 传入即导出 rstd；`use_qk_l2norm_in_kernel=false` 时不产出 |
 | `beta_eff_out` | `None` | `[B,HV,T]`（packed `[HV,T]`）；FP32 | 传入即导出生效 beta；`use_beta_sigmoid_in_kernel=false` 时不产出 |
 
-在 A2/A3 上，`chunk_size=64` 且 `K=V=64` 或 `K=V=128` 时，Python 入口分别检查
-`g` 和 `beta`，仅将其中的 FP16 张量转为 FP32，再调用原有算子。两者可以分别指定
-dtype，`q/k/v` 和输出的 dtype 规则保持不变。
+### A2/A3 整体 C64 前向
 
-`epsilon` / `use_qk_l2norm_in_kernel` / `use_beta_sigmoid_in_kernel` / `allow_neg_eigval` /
-`use_exp2` 取非默认值时，chunk64 调用必须落在三算子组合场景（BF16 q/k/v、`K=V=128`、
-`chunk_size=64`）；chunk32 则必须取下文规定的 fused 固定组合。其它场景由 Python 入口在
-发起调用前按 fla-org 参考实现拒绝，不会静默忽略；具体字段语义见
-[归一化 / gate 开关](#归一化--gate-开关)。
+扩展路径要求 `HK=HV`，支持 60×60、64×32、64×64、100×100、128×128、256×256。
+`q/k/v` 使用相同的 FP16、BF16 或 FP32，`attn_out` 保持输入 dtype，初始和最终状态为 FP32。
+`g/beta` 可分别使用 FP16、BF16 或 FP32。Python 在扩展路径上将低精度 gate 和 beta
+转为 FP32。直接调用通用 V2 路径时请提供 FP32 的 `g/beta`。
+
+归一化、beta sigmoid、`allow_neg_eigval` 和 `use_exp2` 的组合规则见
+[归一化 / gate 开关](#归一化--gate-开关)。`allow_neg_eigval` 要求同时启用 beta sigmoid。
+`Aqk/Akk/w/u/qg/kg/v_new/h` 及可选的 `q_hat/k_hat` 使用矩阵缓存 dtype。
+通用 V2 和 KV256 使用 FP32。BF16 128×128 预激活 gate 路径保持 BF16 导出，
+内部使用 FP32 中间量。默认 V1 路径沿用输入 dtype。`gk/rstd/beta_eff` 为 FP32。
 
 `chunk_size=32` 使用独立 L0 算子 `ChunkKdaFwdFused`（`fla/ops/ascendc/kda/chunk_kda_fwd_fused/`，issue #829）的单 kernel 大融合实现，由 `aclnnChunkKdaFwdV2` 路由；`aclnnChunkKdaFwd`（V1）收到 `chunk_size=32` 返回 `ACLNN_ERR_PARAM_INVALID`。当前契约：
 
@@ -116,7 +121,7 @@ dtype，`q/k/v` 和输出的 dtype 规则保持不变。
 | 4 | `Akk` | `chunk_size=64`；chunk32 不导出，返回 `None` | head-major |
 | 5–9 | `w` / `u` / `qg` / `kg` / `v_new` | chunk64 且 `disable_recompute=true`；chunk32 返回 `None` | head-major |
 | 10 | `h` | chunk64 且 `disable_recompute=true` 或 `return_intermediate_states=true`；chunk32 返回 `None` | sequence-major |
-| 11 | `initial_state` | 始终 | Python 层对入参 `initial_state` 的原对象透传（算子就地更新），不是 aclnn 输出 |
+| 11 | `initial_state` | 始终 | Python 层对入参 `initial_state` 的原对象透传，不是 aclnn 输出 |
 
 保留策略与 fla-org
 [`chunk_kda_fwd`](https://github.com/fla-org/flash-linear-attention/blob/0f0f0c97af39343855b43bbbaddcedfda5cb9d77/fla/ops/kda/chunk_fwd.py)
@@ -131,7 +136,7 @@ dtype，`q/k/v` 和输出的 dtype 规则保持不变。
 
 | 输出 | Shape | dtype | 何时产出 |
 | --- | --- | --- | --- |
-| `q_hat` / `k_hat` | `[B,HK,T,D]`（packed `[HK,T,D]`） | 与 q/k 同 dtype | 传入对应输出张量 |
+| `q_hat` / `k_hat` | `[B,HK,T,D]`（packed `[HK,T,D]`） | 与矩阵缓存同 dtype | 传入对应输出张量 |
 | `q_rstd` / `k_rstd` | `[B,HK,T]`（packed `[HK,T]`） | FP32 | 同上；`use_qk_l2norm_in_kernel=false` 时不产出 |
 | `beta_eff` | `[B,HV,T]`（packed `[HV,T]`） | FP32 | 同上；`use_beta_sigmoid_in_kernel=true` 时为 `sigmoid(beta)`（`allow_neg_eigval=true` 时为 `2*sigmoid(beta)`） |
 
@@ -172,15 +177,10 @@ fla-org 的 `l2norm_fwd` → `save_for_backward` → `l2norm_bwd` 一致。配�
 可选传），调用方可以自行编排 `Prepare -> ChunkFwdH -> ChunkKdaFwdFinalize` 并直接取用这些
 保存值。
 
-输入维度契约：基础规格支持 `K=V=64` 与 `K=V=128` 两档，直接调用 aclnn 或独立子算子时，
-混合档（如 `K=64,V=128`）与其它取值（不含 A2/A3 `aclnnChunkKdaFwdV2` 的 KV256）都在参数校验阶段
-返回 `ACLNN_ERR_PARAM_INVALID`，报错文本会打印实际的 `Kdim/Vdim`；除下方小 KV 前向与 KV256 路径外，
-Python 入口在发起调用前执行同等校验。
-
 ### 小 KV 前向
 
-A2/A3 的 Python 整体前向在 `chunk_size=64` 时支持以下额外规格。直接调用 aclnn 或
-独立子算子的维度限制保持不变。KV256 仍走原有独立路径。
+A2/A3 的 C64 默认 FP16/BF16 调用仍可通过下表的物理规格完成。扩展选项或 FP32 输入
+可直接使用逻辑 K/V 的 V2 路径。独立子算子的公开入口沿用各自的维度约束。
 
 | 输入 K×V | 复用规格 | 补零维度 |
 | --- | --- | --- |
@@ -188,18 +188,15 @@ A2/A3 的 Python 整体前向在 `chunk_size=64` 时支持以下额外规格。�
 | 64×32 | 64×64 | V |
 | 100×100 | 128×128 | K、V |
 
-Q/K/V 使用相同的 FP16 或 BF16。传入原始 K 对应的 `scale`，例如 K=60 时可用
-`60**-0.5`。支持已激活的 gate 和核内 gate，`dt_bias` 按原始 `HV*K` 传入。
-保持 `use_qk_l2norm_in_kernel=False`、`use_beta_sigmoid_in_kernel=False`、
-`allow_neg_eigval=False`、`use_exp2=True`，不传五个可选的反向辅助输出。
-保存模式和重算模式均按上表的 12 槽约定返回，输出、状态及缓存使用输入的逻辑维度。
-补零、裁剪可能增加临时内存和拷贝。
+`scale` 和 `dt_bias` 均按原始 K 定义。补零路径会裁回输出、状态和缓存的逻辑维度，
+并保留原始 `initial_state` 对象。部分 60×60、100×100 的预激活 gate、核内归一化、
+自然指数调用也复用上表的物理规格，其中 BF16 100×100 在补零前提升到 FP32，输出再转回 BF16。
 
 ### 空输入
 
-空 tensor 契约：`B` 或序列长度（TND/NTD 为总 token 数）为 0 时同样在参数校验阶段返回
-`ACLNN_ERR_PARAM_INVALID`，报错文本会指明是 batch 维还是序列维为 0；host 侧不会把空
-tensor 交给 tiling，因此调用方不会只拿到缺少参数上下文的错误码。
+A2/A3 的 C64 V2 接受非递减的 packed 边界。空段不生成 chunk，若请求最终状态，
+对应位置复制初始状态或填零。所有段均为空时 `T=0`，跳过三段计算。
+`B=0` 或不带序列边界的 dense `T=0` 仍会被拒绝。
 
 ## aclnn
 
@@ -274,10 +271,9 @@ aclnn L2 只描述张量与算法契约，不接收或解释 autograd 重计算�
 | chunk64 三算子组合 | `aclnnChunkKdaFwdV2GetWorkspaceSize` | `ChunkKdaFwdPrepare -> ChunkFwdH -> ChunkKdaFwdFinalize`，由 5 个可选开关控制 |
 | chunk32 大融合 | `aclnnChunkKdaFwdV2GetWorkspaceSize`（唯一入口；V1 对 chunk_size=32 明确拒绝） | `RunChunkKdaFwd32Fused -> l0op::KdaChunkForwardFused -> ChunkKdaFwdFused`，核内 L2 norm/beta sigmoid/safe gate |
 
-chunk64 V2 支持范围：`q/k/v` 为 BF16、`K=V=128`、`chunk_size=64`、公开输出连续、
-`cu_seqlens` 严格递增；不满足时返回 `ACLNN_ERR_PARAM_INVALID`（提示改用融合入口）。
-Python 在该场景按既有工作量/开关规则优先调用 V2，其余 chunk64 场景回落到
-`aclnnChunkKdaFwd`。chunk32 因强制核内 L2 norm 和 beta sigmoid，Python 总是选择 V2；
+A2/A3 的 chunk64 V2 支持[上述扩展规格](#a2a3-整体-c64-前向)，要求连续的公开输出。
+其他平台的 chunk64 V2 仍要求 BF16、`K=V=128` 和严格递增的序列边界。
+chunk32 因强制核内 L2 norm 和 beta sigmoid，Python 总是选择 V2；
 V2 的 chunk32 分支不再套用 chunk64 的“输出连续、cu 严格递增”组合判据，而使用 fused
 专用校验，允许空序列。
 
@@ -371,7 +367,7 @@ useGateInKernel=true, safeGate=false:
     gate = -exp(A_log) * softplus(g + dt_bias)
 useGateInKernel=true, safeGate=true:
     gate = lowerBound * sigmoid(exp(A_log) * (g + dt_bias))
-gk = chunk_local_cumsum(gate) / ln(2)
+gk = chunk_local_cumsum(gate) / ln(2) if use_exp2 else chunk_local_cumsum(gate)
 ```
 
 `safeGate` 的 true/false 都支持；`useGateInKernel=false` 时仍支持 `safeGate=true` 的后续稳定计算路径。

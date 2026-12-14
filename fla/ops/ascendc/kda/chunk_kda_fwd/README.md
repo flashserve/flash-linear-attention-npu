@@ -30,20 +30,20 @@ use_gate_in_kernel = true, safe_gate = true:
 随后在每个 chunk 内计算：
 
 ```text
-gk_i = cumsum(gate)_i / ln(2)
+gk_i = cumsum(gate)_i / ln(2)  # use_exp2=True
 ```
 
-因此后续 `exp2(gk)` 与自然指数 gate 严格绑定，不暴露额外 gate scale。
+`use_exp2=False` 时直接累加自然对数 gate，后续使用自然指数。
 
 ## 输入
 
 | 名称 | 必选性 | Shape/Dtype | 说明 |
 | --- | --- | --- | --- |
-| `q/k` | 必选 | 输入 layout 对应 Shape；FP16/BF16 | Query/Key |
+| `q/k` | 必选 | 输入 layout 对应 Shape；FP16/BF16，A2/A3 C64 还支持 FP32 | Query/Key |
 | `v` | 必选 | 输入 layout 对应 Shape；与 q 同 dtype | Value |
-| `g` | 必选 | 输入 layout 对应 K 维 Shape；FP32/BF16 | raw gate 或已激活自然对数 gate |
-| `beta` | 必选 | 去掉 g 的 K 维；FP32/BF16 | Delta 系数 |
-| `A_log` | 条件必选 | `[H_v]`，FP32 | `use_gate_in_kernel=true` 时必选 |
+| `g` | 必选 | 输入 layout 对应 K 维 Shape；FP32/BF16，A2/A3 C64 还支持 FP16 | raw gate 或已激活自然对数 gate |
+| `beta` | 必选 | 去掉 g 的 K 维；FP32/BF16，A2/A3 C64 还支持 FP16 | Delta 系数 |
+| `A_log` | 条件必选 | `[H_v]`，FP32 | 核内 gate 的要求见 [API](docs/api.md#参数) |
 | `dt_bias` | 可选 | `[H_v*K]`，FP32 | gate bias |
 | `initial_state` | 可选 | `[N,H_v,K,V]` 或 `[N,H_v,V,K]`，FP32 | 由 `state_v_first` 解释 |
 | `cu_seqlens` | 可选 | `[N+1]`，INT64 | 变长序列 |
@@ -94,7 +94,7 @@ Python 返回顺序为：
 
 | 输出 | 形状 | dtype | 何时产出 |
 | --- | --- | --- | --- |
-| `q_hat` / `k_hat` | `[B,HK,T,D]`（packed `[HK,T,D]`） | 与 q/k 同 dtype | 传入对应输出张量 |
+| `q_hat` / `k_hat` | `[B,HK,T,D]`（packed `[HK,T,D]`） | 与矩阵缓存同 dtype | 传入对应输出张量 |
 | `q_rstd` / `k_rstd` | `[B,HK,T]`（packed `[HK,T]`） | FP32 | 同上；`use_qk_l2norm_in_kernel=false` 时不产出 |
 | `beta_eff` | `[B,HV,T]`（packed `[HV,T]`） | FP32 | 同上；`use_beta_sigmoid_in_kernel=true` 时为 `sigmoid(beta)`（`allow_neg_eigval=true` 时为 `2*sigmoid(beta)`） |
 
@@ -113,7 +113,7 @@ Python 入口 `fla_npu.ops.ascendc.chunk_kda_fwd` 通过关键字参数
 | 名称 | 默认值 | 支持范围 |
 | --- | --- | --- |
 | `layout` | `BSND` | `BSND/BNSD/TND/NTD` |
-| `scale` | 必传 | 通常为 `K**-0.5` |
+| `scale` | `None` | Python 默认按逻辑 K 计算 `K**-0.5` |
 | `chunk_size` | `64` | `64`（三段式）或 `32`（A5 arch35 单 kernel 融合） |
 | `output_final_state` | `false` | bool |
 | `safe_gate` | `false` | bool |
@@ -137,10 +137,8 @@ Python 入口 `fla_npu.ops.ascendc.chunk_kda_fwd` 通过关键字参数
   BF16 q/k/v、`K=V=128`、safe gate、核内 q/k L2 normalization 和 beta sigmoid；
   支持 GVA、dense/varlen、尾块及 initial/final state，不导出 recompute 中间态。
 - TND/NTD 均支持多 head。
-- 变长调用最多 1024 条逻辑序列，rank-4 变长输入要求 B=1。
-- 空 tensor 不支持：`B` 或序列长度（TND/NTD 为总 token 数）为 0 时，参数校验阶段
-  返回 `ACLNN_ERR_PARAM_INVALID`，报错文本会指明是哪个逻辑维为 0，不会下沉到 tiling
-  后只回传无上下文的 561103。
+- rank-4 变长输入要求 B=1。A2/A3 C64 整体前向允许 packed 空段和全空输入，
+  可通过 `cu_seqlens_cpu` 提供 CPU 镜像。dense 的 B 和 T 必须大于 0。
 
 ## 场景分发
 
@@ -149,8 +147,8 @@ Python 入口 `fla_npu.ops.ascendc.npu_chunk_kda_fwd` 负责场景选择：
 | 场景 | 走的 aclnn 入口 | L0 实现 |
 | --- | --- | --- |
 | `chunk_size=32`、Ascend950 | `aclnnChunkKdaFwdV2` | 独立 L0 算子 `ChunkKdaFwdFused`（`fla/ops/ascendc/kda/chunk_kda_fwd_fused/`）单 kernel 融合实现 |
-| `q/k/v` 为 BF16、`K=V=128`、`chunk_size=64`、`cu_seqlens` 严格递增、输出连续 | `aclnnChunkKdaFwdV2` | `ChunkKdaFwdPrepare -> ChunkFwdH -> ChunkKdaFwdFinalize` 三个独立算子组合 |
-| 其余场景（FP16、`K=V=64`、含空序列、输出非连续） | `aclnnChunkKdaFwd`（签名与 ABI 未变） | 本算子的私有 L0 融合实现 |
+| A2/A3 [C64 扩展路径](docs/api.md#a2a3-整体-c64-前向)，以及满足既有组合条件的 BF16 K128 | `aclnnChunkKdaFwdV2` | `ChunkKdaFwdPrepare -> ChunkFwdH -> ChunkKdaFwdFinalize` |
+| 其余符合 V1 条件的默认组合 | `aclnnChunkKdaFwd` | 私有 L0 融合实现 |
 
 两个入口共用同一套参数校验、输出语义和返回码契约：`state_v_first` 均由算子原生解释，
 公开的 `gk/Aqk/Akk/w/u/qg/kg/v_new` 始终是 head-major，`h` 始终是 sequence-major。
