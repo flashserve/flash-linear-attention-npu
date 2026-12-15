@@ -8,6 +8,10 @@ ChunkFwdH，直接以逻辑 K、V 传入 FP32 的 kg/w/u/G、初态，产出 FP3
 h 和 v_new。状态占 B×Nc×HV×K×V 个 FP32 元素，packed 按总块数计。
 KV64/128 旧模型精度缓存沿用原有扫描，KV256 路由不变。
 
+重算内部 FP32 Q/K 路径用负下界选择有界 sigmoid，用零选择
+−exp(A_log) × softplus(raw_g + dt_bias)。预激活路径仍直接读取累加门控。
+传入 Finalize 的 safe 标记决定导数，参数归约与输入是否存在分开处理。
+
 ## A2/A3 输出直写
 
 设计规则版本：V2。本轮调整 Finalize 输出寻址及总接口的输出适配，Stage、tiling、workspace

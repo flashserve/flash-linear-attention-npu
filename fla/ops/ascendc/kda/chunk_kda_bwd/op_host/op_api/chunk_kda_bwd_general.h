@@ -46,13 +46,11 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     if(B<=0 || H<=0 || T<=0 || !(directKv256 || IsSmallKdaShape(K,V) || (K==V && (K==64 || K==128))))
         return invalid("dimensions","unsupported C64 K/V or empty token dimensions");
     if(!directKv256 && !useExp2)return invalid("use_exp2","K=V=64/128 requires use_exp2=true in P0");
-    if(!directKv256 && useGateInKernel && (!safeGate || !aLogOptional))
-        return invalid("gate","raw gate requires safe_gate=true and a_log for K=V=64/128 in P0");
-    if(!directKv256 && useGateInKernel && !(lowerBound>=-5.0 && lowerBound<0.0))
+    if(!directKv256 && useGateInKernel && safeGate && !(lowerBound>=-5.0 && static_cast<float>(lowerBound)<0.0F))
         return invalid("lower_bound","safe gate requires -5 <= lower_bound < 0");
     if(directKv256 && useGateInKernel && safeGate && !(lowerBound<0.0))
         return invalid("lower_bound","safe gate requires lower_bound < 0");
-    if(!disableRecompute && useGateInKernel && !safeGate)
+    if(directKv256 && !disableRecompute && useGateInKernel && !safeGate)
         return invalid("safe_gate","raw-gate recompute requires safe_gate=true");
     if(stateVFirst && (!directKv256 || !disableRecompute))
         return invalid("state_v_first","P0 requires K-first state for K=V=64/128 and for recompute");
@@ -164,11 +162,13 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
         vn=alloc(val,DataType::DT_FLOAT);h=alloc(state,DataType::DT_FLOAT);G=alloc(key,DataType::DT_FLOAT);
         const auto *u=alloc(val,DataType::DT_FLOAT);
         if(!w || !qg || !kg || !vn || !h || !G || !u)return ACLNN_ERR_INNER_NULLPTR;
-        const bool fuseSafeGate=useGateInKernel && safeGate;
-        const aclTensor *gateInput=fuseSafeGate?raw:gk;
+        // The private FP32-Q/K recompute path reserves zero for softplus.
+        // A validated safe gate always has a strictly negative FP32 bound.
+        const double gateBound = useGateInKernel && !safeGate ? 0.0 : lowerBound;
+        const aclTensor *gateInput = useGateInKernel ? raw : gk;
         const auto recompute=l0op::ChunkKdaBwdRecompute(BatchView(qh,packed,ex),BatchView(kh,packed,ex),BatchView(vh,packed,ex),
             BatchView(gateInput,packed,ex),BatchView(bh,packed,ex),BatchView(akkF,packed,ex),log,bias,
-            cuSeqlensOptional,chunkIndicesOptional,64,fuseSafeGate,useExp2,lowerBound,"BNSD",
+            cuSeqlensOptional,chunkIndicesOptional,64,useGateInKernel,useExp2,gateBound,"BNSD",
             BatchView(w,packed,ex),BatchView(u,packed,ex),BatchView(qg,packed,ex),BatchView(kg,packed,ex),BatchView(G,packed,ex),ex,
             directKv256?layout:"",true);
         for(auto *x:recompute)if(!x)return ACLNN_ERR_INNER_NULLPTR;

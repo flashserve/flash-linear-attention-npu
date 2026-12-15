@@ -7,6 +7,8 @@
 默认值按逻辑 K 取 K⁻¹ᐟ²。q/k、w/qg/kg、gk、raw_g 与 dg 的通道宽为 K，
 v、v_new 与 d_o 的通道宽为 V。Aqk/Akk 末维固定 64。状态采用逻辑 K、V。
 保存时传真实前向缓存，重算时不传 w/qg/kg/v_new/h，预激活模式仍需传 gk。
+核内 gate 支持 safe 和非 safe。safe 的下界在 [-5,0) 内。A_log 和 dt_bias
+可分别缺省，分别等价于单位缩放和零偏置。dA、dbias 仅在有对应输入时返回。
 KV256 的缓存与路由保持原有约定。
 
 ## 版本变更：26.9.1 → main / 26.10.0
