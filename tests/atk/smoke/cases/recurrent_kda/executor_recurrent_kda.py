@@ -396,7 +396,7 @@ def recurrent_kda_reference(
     beta_flat = _flatten_bsnd(beta, layout).to(work_dtype)
     total_tokens, h, dk = q_flat.shape
     _, hv, dv = v_flat.shape
-    scale = (dk ** -0.5) if scale is None else float(scale)
+    scale = (dk ** -0.5) if scale is None else scale
     if not math.isfinite(scale) or abs(scale) > torch.finfo(torch.float32).max:
         raise ValueError("scale must be a finite FP32 value")
 
