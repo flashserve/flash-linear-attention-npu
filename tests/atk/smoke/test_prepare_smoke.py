@@ -22,6 +22,13 @@ def spec(row):
     return json.loads(raw)
 
 
+def is_supported(row):
+    """A5 Prepare on 26.11.0, evaluated on the actual serialized input."""
+    s = spec(row)
+    hk, hv = s["HK"], s["HV"]
+    return hk > 0 and hv % hk == 0 and 1 <= hv // hk <= 4
+
+
 def full_profiles():
     """Add the smoke sign policy to a private copy of the upstream reference matrix."""
     rows = json.loads((SMOKE.parent / OP / f"atk_{OP}.json").read_bytes())
@@ -107,7 +114,7 @@ def categories(row):
     return classify(raw)
 
 
-targets = set().union(*(categories(c) for c in FULL))
+targets = set().union(*(categories(c) for c in FULL if is_supported(c)))
 SCENARIOS = {label: (lambda c, key=label: key in categories(c)) for label in sorted(targets)}
 
 
@@ -115,16 +122,17 @@ class PrepareSmokeTest(unittest.TestCase):
     def test_coverage(self):
         group, = json.loads((FOLDER / "arch35/cases.json").read_bytes())
         rows = group["cases"]
-        self.assertEqual(len(rows), 82)
+        self.assertEqual(len(rows), 72)
+        self.assertTrue(all(is_supported(row) for row in rows))
         self.assertTrue(all(valid_gate_input(row) for row in rows))
-        self.assertEqual(len(targets), 373)
+        self.assertEqual(len(targets), 352)
         self.assertEqual({key for key in targets if key.startswith("gate_input |")}, {
             f"gate_input | gate={gate} {dtype} {distribution}" for dtype in ("bf16", "fp32")
             for gate, distribution in ((False, "negative_half_normal"), (True, "normal"))
         })
         self.assertEqual({key for key in targets if key.startswith("external_L2_A |")}, {
             f"external_L2_A | gate={gate} {feature}" for gate in (False, True)
-            for feature in ("B=2", "B=4", "odd_HK", "packed_tail", "G=5")
+            for feature in ("B=2", "B=4", "odd_HK", "packed_tail")
         })
         hits = [categories(row) for row in rows]
         self.assertEqual(set().union(*hits), targets)
@@ -136,7 +144,7 @@ class PrepareSmokeTest(unittest.TestCase):
     def test_replay(self):
         by_id = {c["id"]: c for c in FULL}
         with tempfile.TemporaryDirectory() as tmp:
-            for name, count in (("smoke", 82), ("regression", 308), ("full", 2608)):
+            for name, count in (("smoke", 72), ("regression", 308), ("full", 2608)):
                 out = Path(tmp) / f"{name}.json"
                 subprocess.run([sys.executable, str(FOLDER / f"gen_{OP}.py"), "--smoke-arch", "arch35",
                                 "--subset", name, "--output", str(out)], check=True)

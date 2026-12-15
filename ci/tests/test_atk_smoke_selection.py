@@ -52,6 +52,28 @@ class AtkSmokeSelectionTests(unittest.TestCase):
                                     self.assertEqual(values["soc"], soc)
                                     self.assertEqual(json.loads(values["case_spec"])["soc"], soc)
 
+    def test_a5_release_head_ratios_on_constrained_groups(self):
+        # Other routes, including other ChunkFwdO groups, have different contracts.
+        groups = {
+            "chunk_fwd_o": "A5-prior-200-bf16",
+            "chunk_gated_delta_rule_bwd": "A5-upstream",
+            "chunk_gated_delta_rule_bwd_finalize": "A5-upstream",
+            "chunk_gated_delta_rule_fwd_prepare": "arch35-upstream",
+            "chunk_gdn_bwd_intra": "A5-upstream",
+        }
+        for op, suffix in groups.items():
+            with self.subTest(op=op):
+                data = json.loads((SMOKE / "cases" / op / "arch35/cases.json").read_bytes())
+                group, = [g for g in data if g["group"] == f"{op}-{suffix}"]
+                ratios = set()
+                for case in group["cases"]:
+                    spec = json.loads(next(i["range_values"] for i in case["inputs"] if i["name"] == "case_spec"))
+                    hk, hv = spec["HK"], spec["HV"]
+                    self.assertGreater(hk, 0)
+                    self.assertEqual(hv % hk, 0)
+                    ratios.add(hv // hk)
+                self.assertTrue({1, 4} <= ratios <= {1, 2, 3, 4})
+
     def test_merge_both_platforms_use_the_shared_accuracy_manifest(self):
         runner = runpy.run_path(str(SMOKE / "run.py"))
         op = "merge_fwd_bwd_kernel"
