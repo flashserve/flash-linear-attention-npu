@@ -3,6 +3,7 @@
 import argparse
 import ctypes
 from pathlib import Path
+import re
 import sys
 
 import torch
@@ -182,30 +183,35 @@ def main():
     for case in cases:
         check_raw(*case)
 
+    case = fixture()
+    inputs = [case[key].zero_() for key in ("q", "k", "v", "g", "beta", "initial_state")]
+
+    def run_public(scale):
+        ascendc.recurrent_kda(
+            *inputs,
+            cu_seqlens=case["cu_seqlens"],
+            layout=case["layout"],
+            scale=scale,
+            output_final_state=True,
+            inplace_final_state=True,
+        )
+
+    run_public(case["scale"])
+    torch.npu.synchronize()
+    print("PASS public recurrent_kda accepts finite scale", flush=True)
+
     for bad_scale in (float("nan"), float("inf"), float("-inf"), 1e100):
-        case = fixture()
         try:
-            ascendc.recurrent_kda(
-                case["q"],
-                case["k"],
-                case["v"],
-                case["g"],
-                case["beta"],
-                case["initial_state"],
-                cu_seqlens=case["cu_seqlens"],
-                layout="BSND",
-                scale=bad_scale,
-                output_final_state=True,
-                inplace_final_state=True,
-            )
+            run_public(bad_scale)
         except RuntimeError as error:
             message = str(error)
-            assert "161002" in message, (bad_scale, message)
+            if not re.search(r"\baclnnRecurrentKdaGetWorkspaceSize failed: 161002\b", message):
+                raise AssertionError(f"unexpected error for scale={bad_scale}: {message}") from error
             print(f"PASS public recurrent_kda rejects scale={bad_scale}: {message}", flush=True)
         else:
             raise AssertionError(f"invalid scale={bad_scale} was accepted")
 
-    print(f"PASS {len(cases)} raw ACLNN errors and 4 public Stable-ABI rejections")
+    print(f"PASS {len(cases)} raw ACLNN errors, 1 public control and 4 public Stable-ABI rejections")
 
 
 if __name__ == "__main__":
