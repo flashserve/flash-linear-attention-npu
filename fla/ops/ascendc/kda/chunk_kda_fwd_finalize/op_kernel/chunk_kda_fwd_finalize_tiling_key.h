@@ -18,12 +18,16 @@ ASCENDC_TPL_ARGS_DECL(
     ASCENDC_TPL_BOOL_DECL(GENERAL_PATH, 0, 1));
 
 ASCENDC_TPL_SEL(
+#if !defined(__NPU_ARCH__) || __NPU_ARCH__ != 2201 || !defined(ORIG_DTYPE_QG_SCALED) || \
+    ORIG_DTYPE_QG_SCALED != DT_FLOAT
     // key 0: legacy BF16 K128 AIC-only fast path (unchanged).
     ASCENDC_TPL_ARGS_SEL(
         ASCENDC_TPL_KERNEL_TYPE_SEL(ASCENDC_TPL_AIC_ONLY),
         ASCENDC_TPL_BOOL_SEL(USE_AIV_INPUT_MOVER, 0),
         ASCENDC_TPL_BOOL_SEL(P32_PATH, 0),
         ASCENDC_TPL_BOOL_SEL(GENERAL_PATH, 0)),
+#endif
+#if !defined(__NPU_ARCH__) || __NPU_ARCH__ != 2201
     // key 1: A5/A6 AIV input mover (unchanged; host limits to non-arch22).
     ASCENDC_TPL_ARGS_SEL(
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 9201
@@ -33,9 +37,10 @@ ASCENDC_TPL_SEL(
 #endif
         ASCENDC_TPL_BOOL_SEL(USE_AIV_INPUT_MOVER, 1),
         ASCENDC_TPL_BOOL_SEL(P32_PATH, 0),
-        ASCENDC_TPL_BOOL_SEL(GENERAL_PATH, 0))
-#if !defined(__NPU_ARCH__) || (__NPU_ARCH__ == 2201)
-    ,
+        ASCENDC_TPL_BOOL_SEL(GENERAL_PATH, 0)),
+#endif
+#if !defined(__NPU_ARCH__) || \
+    (__NPU_ARCH__ == 2201 && (!defined(ORIG_DTYPE_QG_SCALED) || ORIG_DTYPE_QG_SCALED == DT_FLOAT))
     // Key 2 preserves KV256. Keys 4 and 6 use the generalized FP32 cache path.
     ASCENDC_TPL_ARGS_SEL(
         ASCENDC_TPL_KERNEL_TYPE_SEL(ASCENDC_TPL_MIX_AIC_1_2),
