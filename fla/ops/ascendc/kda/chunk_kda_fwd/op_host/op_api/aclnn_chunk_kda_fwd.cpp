@@ -418,37 +418,31 @@ aclnnStatus ResolveShapeInfo(const ChunkKdaFwdParams &params, KdaFwdLayout layou
     return ACLNN_SUCCESS;
 }
 
-bool IsKv256(const ChunkKdaFwdParams &params)
-{
-    return params.q && params.v && (Rank(params.q)==3 || Rank(params.q)==4) &&
-        Rank(params.v)==Rank(params.q) && Dim(params.q,Rank(params.q)-1)==256 &&
-        Dim(params.v,Rank(params.v)-1)==256 && params.chunkSize==64 &&
-        GetCurrentPlatformInfo().GetCurNpuArch()==NpuArch::DAV_2201;
-}
-
 aclnnStatus CheckDtypes(const ChunkKdaFwdParams &params)
 {
     const DataType dataType = params.q->GetDataType();
     if (!((dataType == DataType::DT_FLOAT16 || dataType == DataType::DT_BF16 ||
-           (IsKv256(params) && dataType == DataType::DT_FLOAT)) &&
+           dataType == DataType::DT_FLOAT) &&
           params.k->GetDataType() == dataType && params.v->GetDataType() == dataType)) {
         OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
             OP_NAME, "q,k,v",
             "q=" + ge::TypeUtils::DataTypeToSerialString(dataType) +
                 ",k=" + ge::TypeUtils::DataTypeToSerialString(params.k->GetDataType()) +
                 ",v=" + ge::TypeUtils::DataTypeToSerialString(params.v->GetDataType()),
-            "q, k and v must use the same float16 or bfloat16 dtype");
+            "q, k and v must use the same float16, bfloat16 or float32 dtype");
         return ACLNN_ERR_PARAM_INVALID;
     }
     const DataType gateType = params.g->GetDataType();
-    if (gateType != DataType::DT_FLOAT && gateType != DataType::DT_BF16) {
+    if (gateType != DataType::DT_FLOAT && gateType != DataType::DT_BF16 &&
+        !(GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2201 && gateType == dataType)) {
         OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(OP_NAME, "g",
                                               ge::TypeUtils::DataTypeToSerialString(gateType),
                                               "g must be float32 or bfloat16");
         return ACLNN_ERR_PARAM_INVALID;
     }
     const DataType betaType = params.beta->GetDataType();
-    if (betaType != DataType::DT_FLOAT && betaType != DataType::DT_BF16) {
+    if (betaType != DataType::DT_FLOAT && betaType != DataType::DT_BF16 &&
+        !(GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2201 && betaType == dataType)) {
         OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(OP_NAME, "beta",
                                               ge::TypeUtils::DataTypeToSerialString(betaType),
                                               "beta must be float32 or bfloat16");
@@ -501,10 +495,14 @@ aclnnStatus CheckStateShape(const aclTensor *state, const char *name, const KdaS
     return ACLNN_SUCCESS;
 }
 
-aclnnStatus CheckOutputShapes(const ChunkKdaFwdParams &params, const KdaShapeInfo &info)
+aclnnStatus CheckOutputShapes(const ChunkKdaFwdParams &params, const KdaShapeInfo &info, bool arch22V2)
 {
-    const DataType inputType=params.q->GetDataType();
-    const DataType dataType=IsKv256(params) ? DataType::DT_FLOAT : inputType;
+    const DataType inputType = params.q->GetDataType();
+    const bool general = arch22V2 &&
+        (inputType == DataType::DT_FLOAT16 || inputType == DataType::DT_FLOAT ||
+         info.kDim != 128 || info.vDim != 128 ||
+         (params.aqkOut && params.aqkOut->GetDataType()==DataType::DT_FLOAT));
+    const DataType dataType = general ? DataType::DT_FLOAT : inputType;
     const bool attnShapeValid = info.isRank3
                                     ? HasShape(params.attnOut, {info.seqlen, info.hvNum, info.vDim})
                                     : HasShape(params.attnOut,
@@ -615,12 +613,12 @@ aclnnStatus CheckOutputShapes(const ChunkKdaFwdParams &params, const KdaShapeInf
         return ACLNN_ERR_PARAM_INVALID;
     }
     }
-    if (IsKv256(params) || params.qHatOut != nullptr || params.kHatOut != nullptr ||
-        params.qRstdOut != nullptr || params.kRstdOut != nullptr || params.betaEffOut != nullptr) {
     const aclTensor *aux[] = {params.qHatOut,params.kHatOut,params.qRstdOut,params.kRstdOut,params.betaEffOut};
     const char *names[] = {"qHatOut","kHatOut","qRstdOut","kRstdOut","betaEffOut"};
+    bool hasAnyAux = false;
     for (size_t index=0;index<5;++index) {
         if (aux[index] == nullptr) continue;
+        hasAnyAux = true;
         const int64_t heads = index == 4 ? info.hvNum : info.hNum;
         const bool matrix = index < 2;
         const bool valid = matrix
@@ -635,12 +633,95 @@ aclnnStatus CheckOutputShapes(const ChunkKdaFwdParams &params, const KdaShapeInf
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
+    if (hasAnyAux) {
+        struct AclByteSpan {
+            bool active = false;
+            uintptr_t lo = 0;
+            uintptr_t hi = 0;
+        };
+        auto spanOf = [](const aclTensor *t) -> AclByteSpan {
+            AclByteSpan s;
+            if (t == nullptr || t->IsEmpty()) return s;
+            void *addr = t->GetStorageAddr();
+            if (addr == nullptr) return s;
+            int64_t item = 0;
+            switch (t->GetDataType()) {
+                case DataType::DT_FLOAT16:
+                case DataType::DT_BF16:
+                case DataType::DT_INT16:
+                case DataType::DT_UINT16: item = 2; break;
+                case DataType::DT_FLOAT:
+                case DataType::DT_INT32:
+                case DataType::DT_UINT32: item = 4; break;
+                case DataType::DT_DOUBLE:
+                case DataType::DT_INT64:
+                case DataType::DT_UINT64: item = 8; break;
+                case DataType::DT_INT8:
+                case DataType::DT_UINT8:
+                case DataType::DT_BOOL: item = 1; break;
+                default: return s;
+            }
+            const auto &shape = t->GetViewShape();
+            const auto &strides = t->GetViewStrides();
+            int64_t minElem = 0, maxElem = 0;
+            for (size_t d = 0; d < shape.GetDimNum(); ++d) {
+                const int64_t sz = shape.GetDim(d);
+                if (sz <= 0) return s;
+                const int64_t st = d < strides.size() ? strides[d] : 0;
+                const int64_t delta = (sz - 1) * st;
+                if (delta < 0) minElem += delta;
+                else maxElem += delta;
+            }
+            const auto base = reinterpret_cast<uintptr_t>(addr);
+            const int64_t off = t->GetViewOffset() + t->GetStorageOffset();
+            s.active = true;
+            s.lo = static_cast<uintptr_t>(static_cast<intptr_t>(base) + (off + minElem) * item);
+            s.hi = static_cast<uintptr_t>(static_cast<intptr_t>(base) + (off + maxElem + 1) * item);
+            return s;
+        };
+        auto overlaps = [](const AclByteSpan &a, const AclByteSpan &b) {
+            return a.active && b.active && a.lo < b.hi && b.lo < a.hi;
+        };
+        const aclTensor *roInputs[] = {params.q, params.k, params.v, params.g, params.beta,
+                                       params.aLogOptional, params.dtBiasOptional, params.initialStateOptional};
+        const char *roNames[] = {"q", "k", "v", "g", "beta", "aLog", "dtBias", "initialState"};
+        const aclTensor *otherOuts[] = {params.attnOut, params.finalStateOut, params.gkOut, params.aqkOut,
+                                        params.akkOut, params.wOut, params.uOut, params.qgOut,
+                                        params.kgOut, params.vNewOut, params.hOut};
+        const char *otherOutNames[] = {"attnOut", "finalStateOut", "gkOut", "aqkOut", "akkOut", "wOut",
+                                       "uOut", "qgOut", "kgOut", "vNewOut", "hOut"};
+        AclByteSpan auxSpans[5];
+        for (size_t i = 0; i < 5; ++i) auxSpans[i] = spanOf(aux[i]);
+        for (size_t i = 0; i < 5; ++i) {
+            if (!auxSpans[i].active) continue;
+            for (size_t k = 0; k < 8; ++k) {
+                if (overlaps(auxSpans[i], spanOf(roInputs[k]))) {
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, names[i],
+                        std::string("saved output must not overlap read-only input ") + roNames[k]);
+                    return ACLNN_ERR_PARAM_INVALID;
+                }
+            }
+            for (size_t m = 0; m < 11; ++m) {
+                if (overlaps(auxSpans[i], spanOf(otherOuts[m]))) {
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, names[i],
+                        std::string("saved output must not overlap output ") + otherOutNames[m]);
+                    return ACLNN_ERR_PARAM_INVALID;
+                }
+            }
+            for (size_t j = i + 1; j < 5; ++j) {
+                if (overlaps(auxSpans[i], auxSpans[j])) {
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, names[i],
+                        std::string("saved outputs must not overlap each other: ") + names[i] + " vs " + names[j]);
+                    return ACLNN_ERR_PARAM_INVALID;
+                }
+            }
+        }
     }
     return ACLNN_SUCCESS;
 }
 
 aclnnStatus CheckParams(const ChunkKdaFwdParams &params, KdaFwdLayout &layout, KdaShapeInfo &info,
-                       bool allowEmptyPacked = false)
+                       bool isV2 = false)
 {
     // q/k/v/g/beta 已在两个入口处逐个判空并报出具体参数名，这里不再重复。
     if (!(params.attnOut != nullptr)) {
@@ -672,8 +753,14 @@ aclnnStatus CheckParams(const ChunkKdaFwdParams &params, KdaFwdLayout &layout, K
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "B", std::to_string(info.batch), "batch dimension must be greater than 0");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    const bool emptyPacked=allowEmptyPacked && IsKv256(params) &&
-        params.cuSeqlensOptional && info.seqlen==0;
+    const bool arch22 = isV2 && GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2201;
+    if (!arch22 && (params.q->GetDataType() == DataType::DT_FLOAT ||
+                    params.g->GetDataType() == DataType::DT_FLOAT16 ||
+                    params.beta->GetDataType() == DataType::DT_FLOAT16)) {
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    const bool emptyPacked = arch22 && params.chunkSize == 64 &&
+        params.cuSeqlensOptional != nullptr && info.seqlen == 0;
     if (!(info.seqlen > 0 || emptyPacked)) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "T", std::to_string(info.seqlen), "sequence length must be greater than 0");
         return ACLNN_ERR_PARAM_INVALID;
@@ -690,14 +777,15 @@ aclnnStatus CheckParams(const ChunkKdaFwdParams &params, KdaFwdLayout &layout, K
             "H and HV must be less than or equal to 128");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    // K/V 仅支持 K=V=64 与 K=V=128 两档，不支持混合档（如 K=64/V=128）或
-    // 其它取值；报错打印实际 K/V，便于调用方直接定位 shape。
-    const bool kvDimSupported =
-        (info.kDim == KDA_FWD_KV_DIM_SMALL && info.vDim == KDA_FWD_KV_DIM_SMALL) ||
-        (info.kDim == KDA_FWD_KV_DIM_LARGE && info.vDim == KDA_FWD_KV_DIM_LARGE) ||
-        (allowEmptyPacked && IsKv256(params) && info.hNum==info.hvNum);
-    if (!(kvDimSupported)) {
-        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(OP_NAME, "K/V", std::to_string(info.kDim) + "/" + std::to_string(info.vDim), "K/V must both be 64 or both be 128; mixed K/V and other dims are not");
+    // Only the Arch22 C64 composition accepts the extended pairs.
+    const bool equalPair = info.kDim == info.vDim && (info.kDim == 60 || info.kDim == 64 ||
+        info.kDim == 100 || info.kDim == 128 || info.kDim == 256);
+    const bool kvDimSupported = arch22
+        ? (equalPair || (info.kDim == 64 && info.vDim == 32))
+        : ((info.kDim == 64 && info.vDim == 64) || (info.kDim == 128 && info.vDim == 128));
+    if (!kvDimSupported) {
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(OP_NAME, "K/V/HK/HV", std::to_string(info.kDim) + "/" + std::to_string(info.vDim),
+            "unsupported dimension pair on the general path");
         return ACLNN_ERR_PARAM_INVALID;
     }
     {
@@ -733,22 +821,22 @@ aclnnStatus CheckParams(const ChunkKdaFwdParams &params, KdaFwdLayout &layout, K
     // 归一化 / gate 开关约束：epsilon 只在 in-kernel L2 norm 时参与计算，
     // allowNegEigval 依赖 in-kernel beta sigmoid。
     const float epsilonFp32 = static_cast<float>(params.epsilon);
-    if (IsKv256(params)) {
-    // Prepare normally validates these float attributes. The packed T0 path
-    // must retain the same checks before bypassing all three compute stages.
-    if (!std::isfinite(static_cast<float>(params.scale)) ||
-        !std::isfinite(static_cast<float>(params.lowerBound))) {
-        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(OP_NAME, "scale,lowerBound",
-            std::to_string(params.scale) + "," + std::to_string(params.lowerBound),
-            "scale and lowerBound must be finite after float conversion");
-        return ACLNN_ERR_PARAM_INVALID;
-    }
-    const float lowerBoundFp32 = static_cast<float>(params.lowerBound);
-    if (params.safeGate && !(lowerBoundFp32 >= -5.0F && lowerBoundFp32 < 0.0F)) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "lowerBound",
-            std::to_string(params.lowerBound), "safeGate requires float lowerBound in [-5, 0)");
-        return ACLNN_ERR_PARAM_INVALID;
-    }
+    if (arch22) {
+        // Prepare normally validates these float attributes. The packed T0 path
+        // must retain the same checks before bypassing all three compute stages.
+        if (!std::isfinite(static_cast<float>(params.scale)) ||
+            !std::isfinite(static_cast<float>(params.lowerBound))) {
+            OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(OP_NAME, "scale,lowerBound",
+                std::to_string(params.scale) + "," + std::to_string(params.lowerBound),
+                "scale and lowerBound must be finite after float conversion");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+        const float lowerBoundFp32 = static_cast<float>(params.lowerBound);
+        if (params.safeGate && !(lowerBoundFp32 >= -5.0F && lowerBoundFp32 < 0.0F)) {
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "lowerBound",
+                std::to_string(params.lowerBound), "safeGate requires float lowerBound in [-5, 0)");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
     }
     if (!(std::isfinite(epsilonFp32) && epsilonFp32 > 0.0F)) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "epsilon", std::to_string(params.epsilon), "epsilon must be a positive finite number");
@@ -762,35 +850,29 @@ aclnnStatus CheckParams(const ChunkKdaFwdParams &params, KdaFwdLayout &layout, K
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (params.useGateInKernel) {
-        if (!IsKv256(params) && !(params.aLogOptional != nullptr)) {
-        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "aLogOptional");
-        return ACLNN_ERR_PARAM_NULLPTR;
-    }
-        if ((!IsKv256(params) || params.aLogOptional) && !(HasShape(params.aLogOptional, {info.hvNum}))) {
-        OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(OP_NAME, "aLogOptional",
-            std::to_string(Dim(params.aLogOptional, 0)),
-            "a_log must have shape [HV]");
-        return ACLNN_ERR_PARAM_INVALID;
-    }
-        if (params.dtBiasOptional != nullptr) {
-            if (!(HasShape(params.dtBiasOptional, {info.hvNum * info.kDim}))) {
-        OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(OP_NAME, "dtBiasOptional",
-            std::to_string(Dim(params.dtBiasOptional, 0)),
-            "dt_bias must have shape [HV*K]");
-        return ACLNN_ERR_PARAM_INVALID;
-    }
+        const bool optionalALog = arch22 && params.aqkOut->GetDataType() == DataType::DT_FLOAT;
+        if (!optionalALog && params.aLogOptional == nullptr) {
+            OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "aLogOptional");
+            return ACLNN_ERR_PARAM_NULLPTR;
         }
-        if (params.safeGate) {
-            if (!(params.lowerBound >= -5.0 && params.lowerBound < 0.0)) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "lowerBound",
-            std::to_string(params.lowerBound),
-            "lowerBound must be in [-5, 0) when safeGate is true");
-        return ACLNN_ERR_PARAM_INVALID;
-    }
+        if (params.aLogOptional != nullptr && !HasShape(params.aLogOptional, {info.hvNum})) {
+            OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(OP_NAME, "aLogOptional",
+                std::to_string(Dim(params.aLogOptional, 0)), "a_log must have shape [HV]");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+        if (params.dtBiasOptional != nullptr && !HasShape(params.dtBiasOptional, {info.hvNum * info.kDim})) {
+            OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(OP_NAME, "dtBiasOptional",
+                std::to_string(Dim(params.dtBiasOptional, 0)), "dt_bias must have shape [HV*K]");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+        if (params.safeGate && !(params.lowerBound >= -5.0 && params.lowerBound < 0.0)) {
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "lowerBound",
+                std::to_string(params.lowerBound), "lowerBound must be in [-5, 0) when safeGate is true");
+            return ACLNN_ERR_PARAM_INVALID;
         }
     }
     {
-        const aclnnStatus checkStatus = CheckOutputShapes(params, info);
+        const aclnnStatus checkStatus = CheckOutputShapes(params, info, arch22);
         if (checkStatus != ACLNN_SUCCESS) {
             return checkStatus;
         }
@@ -859,28 +941,39 @@ bool AllOutputsContiguous(const ChunkKdaFwdParams &params)
     return true;
 }
 
-// V2 场景判据：三个独立算子的公共约束（BF16、K=V=128、chunk=64、输出可直接写回、
-// cu_seqlens 严格递增）全部满足时才允许走组合实现。
+// A2/A3 C64 supports canonical packed offsets with empty segments.
 bool CanUseKdaFwdV2Path(const ChunkKdaFwdParams &params, const KdaShapeInfo &info)
 {
-    if (IsKv256(params)) {
-        const auto type=params.q->GetDataType();
-        return (type==DataType::DT_FLOAT || type==DataType::DT_FLOAT16 || type==DataType::DT_BF16) &&
-            params.g->GetDataType()==DataType::DT_FLOAT && params.beta->GetDataType()==DataType::DT_FLOAT &&
-            info.hNum==info.hvNum && (!info.isRank3 || params.cuSeqlensOptional) && AllOutputsContiguous(params);
-    }
-
-    if (params.q->GetDataType() != DataType::DT_BF16) {
-        return false;
-    }
-    if (info.kDim != 128 || info.vDim != 128) {
+    const bool arch22 = GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2201;
+    if (!arch22 && (params.q->GetDataType() != DataType::DT_BF16 || info.kDim != 128 || info.vDim != 128)) {
         return false;
     }
     if (params.chunkSize != 64) {
         return false;
     }
-    // 本算子的 L2 允许 cuSeqlens 非递减（即空序列），三个独立算子要求严格递增。
-    if (params.cuSeqlensOptional != nullptr) {
+    const bool general = arch22 && (params.q->GetDataType() == DataType::DT_FLOAT16 ||
+        params.q->GetDataType() == DataType::DT_FLOAT || info.kDim != 128 ||
+        info.vDim != 128 || (params.aqkOut && params.aqkOut->GetDataType()==DataType::DT_FLOAT));
+    const bool smallPair =
+        (info.kDim == 60 && info.vDim == 60) ||
+        (info.kDim == 64 && (info.vDim == 64 || info.vDim == 32)) ||
+        (info.kDim == 100 && info.vDim == 100);
+    const bool k128NonLegacy = info.kDim == 128 && info.vDim == 128 &&
+        (params.q->GetDataType() != DataType::DT_BF16 ||
+         (params.aqkOut && params.aqkOut->GetDataType() == DataType::DT_FLOAT));
+    const bool sl2Pair = info.kDim == 256 && info.vDim == 256;
+    if (general && !((params.q->GetDataType() == DataType::DT_BF16 ||
+        params.q->GetDataType() == DataType::DT_FLOAT16 ||
+        params.q->GetDataType() == DataType::DT_FLOAT) &&
+        params.g->GetDataType() == DataType::DT_FLOAT &&
+        params.beta->GetDataType() == DataType::DT_FLOAT &&
+        (smallPair || k128NonLegacy || sl2Pair) &&
+        (!info.isRank3 || params.cuSeqlensOptional != nullptr))) {
+        return false;
+    }
+    // Only the repaired A2/A3 C64 chain accepts empty segments here.
+    // Other platforms retain their existing qualification.
+    if (!arch22 && params.cuSeqlensOptional != nullptr) {
         const aclIntArray *cuSeqlens = params.cuSeqlensOptional;
         for (size_t idx = 0; idx + 1 < cuSeqlens->Size(); ++idx) {
             if ((*cuSeqlens)[idx] >= (*cuSeqlens)[idx + 1]) {
@@ -1563,6 +1656,10 @@ aclnnStatus aclnnChunkKdaFwdV2GetWorkspaceSize(
     }
     auto executorPtr = uniqueExecutor.get();
     if (params.chunkSize == 32) {
+        if (params.q->GetDataType() == DataType::DT_FLOAT) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "q", "FP32 requires the A2/A3 C64 V2 route");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
         // chunk32 不导出反向保存值；与固定 kernel 语义（核内 L2norm/sigmoid、exp2）
         // 矛盾的开关直接拒绝，不静默误算。
         const aclTensor *savedOutputs[] = {params.qHatOut, params.kHatOut, params.qRstdOut,
@@ -1606,9 +1703,14 @@ aclnnStatus aclnnChunkKdaFwdV2GetWorkspaceSize(
             return checkStatus;
         }
     };
-    const aclnnStatus contigInputs = ContiguousInputs(params, executorPtr);
-    if (contigInputs != ACLNN_SUCCESS) {
-        return contigInputs;
+    // With no tokens and no final state, no input values are consumed. In
+    // particular, do not copy a strided h0/A_log merely to discard it. All
+    // descriptor and scalar validation above still executes.
+    if (info.seqlen != 0 || params.finalStateOut != nullptr) {
+        const aclnnStatus contigInputs = ContiguousInputs(params, executorPtr);
+        if (contigInputs != ACLNN_SUCCESS) {
+            return contigInputs;
+        }
     }
 
     // V2 只实现三个独立算子的组合路径；场景不满足时由 Python 入口回落到
@@ -1626,7 +1728,9 @@ aclnnStatus aclnnChunkKdaFwdV2GetWorkspaceSize(
         }
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "q,k,v,chunkSize", "combination unsupported",
-            "ChunkKdaFwdV2 只支持三算子组合场景或 C64 K=V in {64,128} FP16/BF16 预处理场景");
+            "ChunkKdaFwdV2 requires BF16 K=V=128 legacy, C64 K=V in {64,128} FP16/BF16 preproc, or A2/A3 "
+            "BF16/FP16/FP32 small-KV/KV256 with FP32 g/beta and HV%HK==0; "
+            "chunkSize=64 and contiguous non-overlapping outputs");
         return ACLNN_ERR_PARAM_INVALID;
     }
     const aclnnStatus kdaFwdV2Status =

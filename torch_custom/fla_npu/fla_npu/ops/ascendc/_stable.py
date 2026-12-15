@@ -1492,7 +1492,327 @@ def npu_chunk_kda_bwd_recompute(q, k, v, g, beta, a, chunk_size, *,
     )
 
 
-def npu_chunk_kda_fwd(q, k, v, g, beta, scale, chunk_size=64, *,
+def _validate_kda_empty_metadata(cu_seqlens, chunk_indices, *, device=None, tensors=()):
+    """Retain T0 dtype/rank/device checks lost by value/ACL conversion."""
+    import operator
+    import torch
+    for name, value in tensors:
+        if value is not None and (not isinstance(value, torch.Tensor) or value.device != device):
+            raise ValueError(f"{name} must be a tensor on the same device as q")
+    for name, value in (("cu_seqlens", cu_seqlens), ("chunk_indices", chunk_indices)):
+        if value is None:
+            continue
+        if isinstance(value, torch.Tensor):
+            shape_ok = value.ndim == 1 or (
+                name == "chunk_indices" and value.ndim == 2 and value.shape[1] == 2)
+            if value.dtype not in (torch.int32, torch.int64) or not shape_ok:
+                raise ValueError(f"{name} requires integer metadata with canonical rank")
+        else:
+            if not isinstance(value, (list, tuple)):
+                raise ValueError(f"{name} must be an integer tensor or list/tuple")
+            try:
+                for item in value:
+                    if isinstance(item, bool):
+                        raise TypeError("boolean metadata")
+                    operator.index(item)
+            except TypeError as exc:
+                raise ValueError(f"{name} must contain integers") from exc
+
+
+def _kda_forward_cpu_offsets(q, cu_seqlens, cu_seqlens_cpu, layout, initial_state):
+    """Use caller-owned eager host metadata without reading device offsets.
+
+    As in upstream prepare_chunk_indices, the caller is responsible for device
+    values matching the CPU copy. Shape and any already-host values are checked
+    here; comparing device values would defeat this API's no-D2H contract.
+    """
+    if cu_seqlens_cpu is None:
+        return cu_seqlens
+    import operator
+    import torch
+
+    def host_values(value, name):
+        if isinstance(value, torch.Tensor):
+            if value.device.type != "cpu" or value.ndim != 1 or value.dtype not in (torch.int32, torch.int64):
+                raise ValueError(f"{name} must be a one-dimensional CPU int32/int64 tensor or integer sequence")
+            value = value.tolist()
+        if not isinstance(value, (list, tuple)):
+            raise ValueError(f"{name} must be a CPU tensor or integer list/tuple")
+        try:
+            if any(isinstance(x, bool) for x in value):
+                raise TypeError("boolean offset")
+            return [operator.index(x) for x in value]
+        except TypeError as exc:
+            raise ValueError(f"{name} must contain integers") from exc
+
+    if cu_seqlens is None:
+        raise ValueError("cu_seqlens_cpu requires cu_seqlens")
+    values = host_values(cu_seqlens_cpu, "cu_seqlens_cpu")
+    if isinstance(cu_seqlens, torch.Tensor):
+        if cu_seqlens.ndim != 1 or cu_seqlens.dtype not in (torch.int32, torch.int64) or cu_seqlens.numel() != len(values):
+            raise ValueError("cu_seqlens and cu_seqlens_cpu must have matching one-dimensional integer shapes")
+        if any(x < torch.iinfo(cu_seqlens.dtype).min or x > torch.iinfo(cu_seqlens.dtype).max for x in values):
+            raise ValueError("cu_seqlens_cpu values exceed the device offsets dtype capacity")
+        if cu_seqlens.device.type == "cpu" and host_values(cu_seqlens, "cu_seqlens") != values:
+            raise ValueError("CPU cu_seqlens disagrees with cu_seqlens_cpu")
+    elif host_values(cu_seqlens, "cu_seqlens") != values:
+        raise ValueError("cu_seqlens disagrees with cu_seqlens_cpu")
+    if layout in ("TND", "NTD") and q.ndim == 3:
+        tokens = int(q.shape[0 if layout == "TND" else 1])
+    elif layout in ("BSND", "BNSD") and q.ndim == 4 and q.shape[0] == 1:
+        tokens = int(q.shape[1 if layout == "BSND" else 2])
+    else:
+        raise ValueError("cu_seqlens_cpu requires packed TND/NTD or batch-one BSND/BNSD input")
+    if (len(values) < 2 or values[0] != 0 or values[-1] != tokens or
+            any(a > b for a, b in zip(values, values[1:]))):
+        raise ValueError("cu_seqlens_cpu must be nondecreasing with endpoints 0 and the logical token count")
+    if initial_state is not None and initial_state.shape[0] != len(values) - 1:
+        raise ValueError("initial_state sequence count must match cu_seqlens_cpu")
+    return values
+
+
+def _kda_forward_defaults(q, scale, epsilon, use_exp2, lower_bound):
+    """Resolve scalar defaults on logical inputs, before physical padding."""
+    s = int(q.shape[-1]) ** -0.5 if scale is None else float(scale)
+    eps = 1e-6 if epsilon is None else float(epsilon)
+    lb = -5.0 if lower_bound is None else float(lower_bound)
+    return (s, eps, True if use_exp2 is None else bool(use_exp2), lb)
+
+
+def _validate_kda_finite_scalars(scale, lower_bound):
+    import math
+    if not math.isfinite(scale):
+        raise ValueError("npu_chunk_kda_fwd: scale must be finite")
+    if not math.isfinite(lower_bound):
+        raise ValueError("npu_chunk_kda_fwd: lower_bound must be finite")
+
+
+def _tensor_byte_span(t):
+    import torch
+    if not isinstance(t, torch.Tensor) or t.numel() == 0:
+        return None
+    item = t.element_size()
+    base = t.data_ptr()
+    min_off = 0
+    max_off = 0
+    for sz, st in zip(t.shape, t.stride()):
+        delta = (sz - 1) * st
+        if delta < 0:
+            min_off += delta
+        else:
+            max_off += delta
+    return (t.device, base + min_off * item, base + (max_off + 1) * item)
+
+
+def _validate_kda_aux_overlap(inputs, aux_outputs):
+    aux_spans = []
+    for name, tensor in aux_outputs:
+        span = _tensor_byte_span(tensor)
+        if span is not None:
+            aux_spans.append((name, span))
+    if not aux_spans:
+        return
+    in_spans = []
+    for name, tensor in inputs:
+        span = _tensor_byte_span(tensor)
+        if span is not None:
+            in_spans.append((name, span))
+    for i, (aname, (adev, alo, ahi)) in enumerate(aux_spans):
+        for iname, (idev, ilo, ihi) in in_spans:
+            if adev == idev and alo < ihi and ilo < ahi:
+                raise ValueError(
+                    f"npu_chunk_kda_fwd: auxiliary output {aname} must not overlap input {iname}")
+        for bname, (bdev, blo, bhi) in aux_spans[i + 1:]:
+            if adev == bdev and alo < bhi and blo < ahi:
+                raise ValueError(
+                    f"npu_chunk_kda_fwd: auxiliary outputs {aname} and {bname} must not overlap")
+
+
+_KDA_C64_PAD_REUSE_KEY_OUTPUTS = frozenset((2, 5, 7, 8))  # gk, w, qg, kg
+_KDA_C64_PAD_REUSE_VALUE_OUTPUTS = frozenset((6, 9))      # u, v_new
+
+
+def _kda_c64_pad_reuse_eligible(q, k, v, g, beta, scale, *, chunk_size=64, layout="BSND",
+             initial_state=None, output_final_state=False,
+             cu_seqlens=None, chunk_indices=None,
+             safe_gate=False, lower_bound=None,
+             use_gate_in_kernel=False, A_log=None,
+             dt_bias=None, disable_recompute=False,
+             return_intermediate_states=False, state_v_first=False,
+             epsilon=1e-6, use_qk_l2norm_in_kernel=False,
+             use_beta_sigmoid_in_kernel=False, allow_neg_eigval=False,
+             use_exp2=True, q_hat_out=None, k_hat_out=None,
+             q_rstd_out=None, k_rstd_out=None, beta_eff_out=None):
+    """Conservative policy; False delegates to the unmodified public call."""
+    import math
+    import torch
+
+    if not all(isinstance(x, torch.Tensor) for x in (q, k, v, g, beta)):
+        return False
+    if q.device.type != "npu":
+        return False
+    device_name = str(torch.npu.get_device_name(q.device))
+    if not any(tag in device_name for tag in ("Ascend910B", "Ascend910C", "Ascend910_93")):
+        return False
+    if (chunk_size != 64 or layout not in ("BSND", "TND") or
+            not output_final_state or initial_state is None or
+            safe_gate or use_gate_in_kernel or A_log is not None or
+            dt_bias is not None or state_v_first or
+            return_intermediate_states or not use_qk_l2norm_in_kernel or
+            use_beta_sigmoid_in_kernel or allow_neg_eigval or use_exp2 is not False):
+        return False
+    if (not isinstance(scale, (int, float)) or not math.isfinite(float(scale)) or
+            epsilon is None or not math.isfinite(float(epsilon)) or
+            float(epsilon) <= 0):
+        return False
+    if (q.dtype not in (torch.bfloat16, torch.float16, torch.float32) or
+            k.dtype != q.dtype or v.dtype != q.dtype or
+            g.dtype != torch.float32 or beta.dtype != torch.float32):
+        return False
+    if any(x.device != q.device or not x.is_contiguous() for x in (q, k, v, g, beta)):
+        return False
+    rank = 3 if layout == "TND" else 4
+    if (q.ndim != rank or k.shape != q.shape or g.shape != q.shape or
+            v.shape[:-1] != q.shape[:-1] or beta.shape != q.shape[:-1]):
+        return False
+    if any(int(size) <= 0 for size in q.shape):
+        return False
+    kd, vd = int(q.shape[-1]), int(v.shape[-1])
+    if (kd, vd) not in ((60, 60), (100, 100)):
+        return False
+    heads = int(q.shape[1] if rank == 3 else q.shape[2])
+    if initial_state is not None:
+        if (not isinstance(initial_state, torch.Tensor) or
+                initial_state.dtype != torch.float32 or
+                initial_state.device != q.device or
+                not initial_state.is_contiguous() or
+                initial_state.shape[-3:] != (heads, kd, vd)):
+            return False
+    if chunk_indices is not None:
+        return False
+    if rank == 3:
+        if not isinstance(cu_seqlens, (list, tuple)):
+            return False
+        try:
+            cu = [int(x) for x in cu_seqlens]
+        except (TypeError, ValueError):
+            return False
+        if (len(cu) < 2 or cu[0] != 0 or cu[-1] != q.shape[0] or
+                any(a > b for a, b in zip(cu, cu[1:]))):
+            return False
+        sequences = len(cu) - 1
+    else:
+        if cu_seqlens is not None:
+            return False
+        sequences = int(q.shape[0])
+    if initial_state is not None and initial_state.shape != (sequences, heads, kd, vd):
+        return False
+    if rank == 3:
+        head_shape = (heads, q.shape[0])
+    else:
+        head_shape = (q.shape[0], heads, q.shape[1])
+    slots = (q_hat_out, k_hat_out, q_rstd_out, k_rstd_out, beta_eff_out)
+    for index, slot in enumerate(slots):
+        if slot is None:
+            continue
+        if (not isinstance(slot, torch.Tensor) or slot.device != q.device or
+                not slot.is_contiguous() or slot.dtype != torch.float32):
+            return False
+        want = (*head_shape, kd) if index < 2 else head_shape
+        if slot.shape != want:
+            return False
+    return True
+
+
+def _kda_c64_pad_reuse_forward(native_fn, q, k, v, g, beta, scale, chunk_size=64, *, layout="BSND",
+            initial_state=None, output_final_state=False, cu_seqlens=None,
+            chunk_indices=None, safe_gate=False, lower_bound=None,
+            use_gate_in_kernel=False, A_log=None, dt_bias=None,
+            disable_recompute=False, return_intermediate_states=False,
+            state_v_first=False, epsilon=1e-6,
+            use_qk_l2norm_in_kernel=False,
+            use_beta_sigmoid_in_kernel=False, allow_neg_eigval=False,
+            use_exp2=True, q_hat_out=None, k_hat_out=None,
+            q_rstd_out=None, k_rstd_out=None, beta_eff_out=None):
+    """Return the public tuple with logical shapes and caller-owned slots."""
+    import torch
+
+    options = dict(
+        layout=layout, initial_state=initial_state,
+        output_final_state=output_final_state, cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices, safe_gate=safe_gate,
+        lower_bound=lower_bound, use_gate_in_kernel=use_gate_in_kernel,
+        A_log=A_log, dt_bias=dt_bias,
+        disable_recompute=disable_recompute,
+        return_intermediate_states=return_intermediate_states,
+        state_v_first=state_v_first, epsilon=epsilon,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
+        allow_neg_eigval=allow_neg_eigval, use_exp2=use_exp2,
+        q_hat_out=q_hat_out, k_hat_out=k_hat_out,
+        q_rstd_out=q_rstd_out, k_rstd_out=k_rstd_out,
+        beta_eff_out=beta_eff_out)
+    if not _kda_c64_pad_reuse_eligible(q, k, v, g, beta, scale, chunk_size=chunk_size, **options):
+        return native_fn(q, k, v, g, beta, scale, chunk_size, **options)
+
+    kd, vd = int(q.shape[-1]), int(v.shape[-1])
+    physical = 64 if kd == 60 else 128
+    promote = kd == 100 and q.dtype == torch.bfloat16
+    q0, k0, v0 = ((x.float() for x in (q, k, v)) if promote else (q, k, v))
+
+    def zero_extend_last(t):
+        padded = torch.zeros((*t.shape[:-1], physical),
+                             dtype=t.dtype, device=t.device)
+        padded[..., :t.shape[-1]].copy_(t)
+        return padded
+
+    q0 = zero_extend_last(q0)
+    k0 = zero_extend_last(k0)
+    v0 = zero_extend_last(v0)
+    g0 = zero_extend_last(g)
+    if initial_state is not None:
+        h0 = torch.zeros((*initial_state.shape[:-2], physical, physical),
+                         dtype=initial_state.dtype, device=initial_state.device)
+        h0[..., :kd, :vd].copy_(initial_state)
+    else:
+        h0 = None
+
+    qhat_physical = (torch.empty((*q_hat_out.shape[:-1], physical),
+                                 dtype=q_hat_out.dtype, device=q_hat_out.device)
+                     if q_hat_out is not None else None)
+    khat_physical = (torch.empty((*k_hat_out.shape[:-1], physical),
+                                 dtype=k_hat_out.dtype, device=k_hat_out.device)
+                     if k_hat_out is not None else None)
+    physical_options = dict(options)
+    physical_options.update(initial_state=h0, q_hat_out=qhat_physical,
+                            k_hat_out=khat_physical)
+    result = list(native_fn(
+        q0, k0, v0, g0, beta, float(scale), chunk_size, **physical_options))
+
+    def crop(t, *limits):
+        if t is None:
+            return None
+        dims = tuple(slice(0, n) for n in limits)
+        return t[(..., *dims)].contiguous()
+
+    result[0] = crop(result[0], vd)
+    if promote:
+        result[0] = result[0].to(q.dtype)
+    result[1] = crop(result[1], kd, vd)
+    for index in _KDA_C64_PAD_REUSE_KEY_OUTPUTS:
+        result[index] = crop(result[index], kd)
+    for index in _KDA_C64_PAD_REUSE_VALUE_OUTPUTS:
+        result[index] = crop(result[index], vd)
+    result[10] = crop(result[10], kd, vd)
+    if q_hat_out is not None:
+        q_hat_out.copy_(qhat_physical[..., :kd])
+    if k_hat_out is not None:
+        k_hat_out.copy_(khat_physical[..., :kd])
+    result[-1] = initial_state  # preserve public caller-owned tail slot
+    return tuple(result)
+
+
+def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
                       layout="BSND", initial_state=None,
                       output_final_state=False, cu_seqlens=None,
                       chunk_indices=None, safe_gate=False, lower_bound=None,
@@ -1505,14 +1825,94 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale, chunk_size=64, *,
                       # 反向 L2 norm 保存值出口：传入自己的张量才导出，
                       # 不传（None）就是空槽，接口不报错、老行为不变。
                       q_hat_out=None, k_hat_out=None, q_rstd_out=None,
-                      k_rstd_out=None, beta_eff_out=None):
-    """KDA forward with separate Arch22 routes for small KV and KV256."""
+                      k_rstd_out=None, beta_eff_out=None, cu_seqlens_cpu=None):
+    """Run KDA forward. Resolve scale on the logical K before any padding.
+
+    If supplied, cu_seqlens_cpu must mirror cu_seqlens. Device values are
+    not copied back to compare against this caller-owned CPU metadata.
+    """
+    import torch
+    from ._kda_policy import _is_kda_bwd_arch22
+
+    raw_cu_seqlens = cu_seqlens
+    raw_chunk_indices = chunk_indices
+    scale, epsilon, use_exp2, lower_bound = _kda_forward_defaults(
+        q, scale, epsilon, use_exp2, lower_bound)
+    if chunk_size == 64 and isinstance(q, torch.Tensor) and 0 in q.shape and _is_kda_bwd_arch22(q):
+        _validate_kda_empty_metadata(
+            cu_seqlens, chunk_indices, device=q.device,
+            tensors=(("k", k), ("v", v), ("g", g), ("beta", beta),
+                     ("A_log", A_log), ("dt_bias", dt_bias), ("initial_state", initial_state),
+                     ("q_hat_out", q_hat_out), ("k_hat_out", k_hat_out),
+                     ("q_rstd_out", q_rstd_out), ("k_rstd_out", k_rstd_out),
+                     ("beta_eff_out", beta_eff_out)))
+    cu_seqlens = _kda_forward_cpu_offsets(q, cu_seqlens, cu_seqlens_cpu, layout, initial_state)
+    options = dict(
+        q=q, k=k, v=v, g=g, beta=beta, scale=scale, chunk_size=chunk_size, layout=layout,
+        initial_state=initial_state, output_final_state=output_final_state, cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices, safe_gate=safe_gate, lower_bound=lower_bound,
+        use_gate_in_kernel=use_gate_in_kernel, A_log=A_log, dt_bias=dt_bias,
+        disable_recompute=disable_recompute, return_intermediate_states=return_intermediate_states,
+        state_v_first=state_v_first, epsilon=epsilon, use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel, allow_neg_eigval=allow_neg_eigval,
+        use_exp2=use_exp2, q_hat_out=q_hat_out, k_hat_out=k_hat_out,
+        q_rstd_out=q_rstd_out, k_rstd_out=k_rstd_out, beta_eff_out=beta_eff_out)
+    raw_inputs = (
+        ("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta),
+        ("A_log", A_log), ("dt_bias", dt_bias), ("initial_state", initial_state),
+        ("cu_seqlens", raw_cu_seqlens), ("chunk_indices", raw_chunk_indices),
+    )
+    raw_aux = (
+        ("q_hat_out", q_hat_out), ("k_hat_out", k_hat_out),
+        ("q_rstd_out", q_rstd_out), ("k_rstd_out", k_rstd_out),
+        ("beta_eff_out", beta_eff_out),
+    )
     if getattr(k, "ndim", 0) in (3, 4) and getattr(v, "ndim", 0) in (3, 4):
-        if k.shape[-1] == 256 and v.shape[-1] == 256:
-            return _npu_chunk_kda_fwd_256(**locals())
-        if chunk_size == 64 and (k.shape[-1], v.shape[-1]) in _KDA_FWD_PAD_DIM:
-            return _chunk_kda_fwd_padded(**locals())
-    return _npu_chunk_kda_fwd_base(**locals())
+        pair = k.shape[-1], v.shape[-1]
+        if pair == (256, 256) and chunk_size == 64 and isinstance(q, torch.Tensor) and _is_kda_bwd_arch22(q):
+            _validate_kda_finite_scalars(scale, lower_bound)
+            _validate_kda_aux_overlap(raw_inputs, raw_aux)
+            return _npu_chunk_kda_fwd_arch22(**options)
+        if chunk_size == 64 and (pair in _KDA_FWD_PAD_DIM or pair in ((64, 64), (128, 128))):
+            if not all(isinstance(x, torch.Tensor) for x in (q, k, v, g, beta)):
+                raise RuntimeError("npu_chunk_kda_fwd: expected tensor q/k/v/g/beta")
+            head_axis = (
+                (1 if layout == "TND" else 0) if q.ndim == 3
+                else (2 if layout == "BSND" else 1)
+            )
+            valid_layout_rank = (
+                layout in ("BSND", "BNSD", "TND", "NTD")
+                and q.ndim == (3 if layout in ("TND", "NTD") else 4)
+                and v.ndim == q.ndim
+            )
+            valid_gva = (
+                valid_layout_rank
+                and q.shape[head_axis] > 0
+                and v.shape[head_axis] >= q.shape[head_axis]
+                and v.shape[head_axis] % q.shape[head_axis] == 0
+            )
+            is_gva = valid_gva and q.shape[head_axis] != v.shape[head_axis]
+            small_bf16 = (
+                q.dtype == torch.bfloat16 and k.dtype == torch.bfloat16
+                and v.dtype == torch.bfloat16
+                and pair in ((60, 60), (64, 32), (64, 64), (100, 100))
+                and valid_gva
+            )
+            general_gate = use_gate_in_kernel and (not safe_gate or A_log is None)
+            extended = (q.dtype == torch.float32 or small_bf16 or is_gva
+                        or general_gate or (0 in q.shape) or use_qk_l2norm_in_kernel
+                        or use_beta_sigmoid_in_kernel or allow_neg_eigval or not use_exp2
+                        or epsilon != 1e-6 or any(t is not None for t in
+                            (q_hat_out, k_hat_out, q_rstd_out, k_rstd_out, beta_eff_out)))
+            if extended and _is_kda_bwd_arch22(q):
+                _validate_kda_finite_scalars(scale, lower_bound)
+                _validate_kda_aux_overlap(raw_inputs, raw_aux)
+                if pair in ((60, 60), (100, 100)) and use_qk_l2norm_in_kernel and not use_exp2:
+                    return _kda_c64_pad_reuse_forward(_npu_chunk_kda_fwd_arch22, **options)
+                return _npu_chunk_kda_fwd_arch22(**options)
+            if pair in _KDA_FWD_PAD_DIM:
+                return _chunk_kda_fwd_padded(**options)
+    return _npu_chunk_kda_fwd_base(**options)
 
 
 def _chunk_kda_fwd_padded(q, k, v, g, beta, *, initial_state, dt_bias, state_v_first, **options):
@@ -1526,6 +1926,7 @@ def _chunk_kda_fwd_padded(q, k, v, g, beta, *, initial_state, dt_bias, state_v_f
         raise RuntimeError("npu_chunk_kda_fwd: small KV requires tensor q/k/v/g/beta")
     if not _is_kda_bwd_arch22(q):
         raise RuntimeError("npu_chunk_kda_fwd: small KV requires A2/A3")
+    _validate_kda_finite_scalars(options["scale"], options["lower_bound"])
     if q.dtype not in (torch.float16, torch.bfloat16) or k.dtype != q.dtype or v.dtype != q.dtype:
         raise RuntimeError("npu_chunk_kda_fwd: small KV requires matching FP16 or BF16 q/k/v")
     layout = _char_code("npu_chunk_kda_fwd", "layout", options["layout"])
@@ -1585,7 +1986,7 @@ def _chunk_kda_fwd_padded(q, k, v, g, beta, *, initial_state, dt_bias, state_v_f
             crop_state(h), initial_state)
 
 
-def _npu_chunk_kda_fwd_256(q, k, v, g, beta, scale, chunk_size=64, *,
+def _npu_chunk_kda_fwd_arch22(q, k, v, g, beta, scale, chunk_size=64, *,
                       layout="BSND", initial_state=None,
                       output_final_state=False, cu_seqlens=None,
                       chunk_indices=None, safe_gate=False, lower_bound=None,
@@ -1601,7 +2002,17 @@ def _npu_chunk_kda_fwd_256(q, k, v, g, beta, scale, chunk_size=64, *,
                       k_rstd_out=None, beta_eff_out=None):
     import torch
 
-    # SL2 computes gate and beta in FP32. These promotions preserve every
+    _validate_kda_finite_scalars(scale, -5.0 if lower_bound is None else float(lower_bound))
+    _validate_kda_aux_overlap(
+        (("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta),
+         ("A_log", A_log), ("dt_bias", dt_bias), ("initial_state", initial_state),
+         ("cu_seqlens", cu_seqlens), ("chunk_indices", chunk_indices)),
+        (("q_hat_out", q_hat_out), ("k_hat_out", k_hat_out),
+         ("q_rstd_out", q_rstd_out), ("k_rstd_out", k_rstd_out),
+         ("beta_eff_out", beta_eff_out)),
+    )
+
+    # The general path computes gate and beta in FP32. These promotions preserve every
     # input value; Q/K/V retain their caller-owned dtype and storage.
     if g.dtype in (torch.float16, torch.bfloat16):
         g = g.float()
@@ -1647,8 +2058,7 @@ def _npu_chunk_kda_fwd_base(q, k, v, g, beta, scale, chunk_size=64, *,
     ``disable_recompute`` is what makes `w`/`u`/`qg`/`kg`/`v_new` real outputs
     rather than null handles, and `chunk_indices` defaults to the canonical
     sequence-major list the kernel expects.  The trailing value is the caller's
-    own ``initial_state``, which the operator updates in place (the reference
-    API returns it the same way).
+    own initial_state. The requested final state has separate storage.
 
     ``epsilon`` / ``use_qk_l2norm_in_kernel`` / ``use_beta_sigmoid_in_kernel``
     / ``allow_neg_eigval`` / ``use_exp2`` 是组合入口的归一化与 gate 语义开关。
@@ -1756,14 +2166,15 @@ def _npu_chunk_kda_fwd_base(q, k, v, g, beta, scale, chunk_size=64, *,
                     "sequence-major order and requires cu_seqlens.")
     elif cu_seqlens and not chunk_indices:
         chunk_indices = _canonical_chunk_indices(cu_seqlens, chunk_size)
-    # Arch22 C64 accepts BF16/FP32 gates. Promote only the FP16 inputs.
-    if int(chunk_size) == 64 and (g.dtype == torch.float16 or beta.dtype == torch.float16):
+    # Mixed-empty C64 batches use the general FP32-cache route on Arch22.
+    mixed = (cu_seqlens is not None and any(a == b for a, b in zip(cu_seqlens, cu_seqlens[1:])))
+    if int(chunk_size) == 64 and (mixed or g.dtype == torch.float16 or beta.dtype == torch.float16):
         from ._kda_policy import _is_kda_bwd_arch22
 
         if _is_kda_bwd_arch22(q):
-            if g.dtype == torch.float16:
+            if g.dtype == torch.float16 or (mixed and g.dtype == torch.bfloat16):
                 g = g.float()
-            if beta.dtype == torch.float16:
+            if beta.dtype == torch.float16 or (mixed and beta.dtype == torch.bfloat16):
                 beta = beta.float()
 
     # chunk32 的 q/k/v 目标只保留 BF16；g/beta 的 BF16/FP32 原生组合由 host 处理。

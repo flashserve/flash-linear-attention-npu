@@ -8,6 +8,7 @@
 #include "lib/matmul_intf.h"
 #if defined(CHUNK_KDA_PREPARE_RUNTIME_KEYS)
 #include "chunk_kda_fwd_prepare_runtime_key.h"
+#include "arch22/chunk_kda_fwd_prepare_small.h"
 #include "arch22/chunk_kda_fwd_prepare_vector.h"
 #include "arch22/chunk_kda_fwd_prepare_cube.h"
 #else
@@ -90,10 +91,18 @@ __global__ __aicore__ void chunk_kda_fwd_prepare(
     args.tiling.useExp2 = tilingData.useExp2;
 
 #if defined(CHUNK_KDA_PREPARE_RUNTIME_KEYS)
-    static_assert(NORM_MODE<=1 && GATE_MODE<=4);
-    if constexpr (GATE_MODE >= 3 && NORM_MODE == 1) {
+    static_assert(NORM_MODE<=1 && GATE_MODE<=6);
+    if constexpr (GATE_MODE >= 5 && NORM_MODE == 1) {
+        namespace Small = KdaPrepare::Arch22::Small;
+        const auto variant = args.tiling.pipelineVariant;
+        args.tiling.keyDim = Small::KeyDim(variant);
+        args.tiling.valueDim = Small::ValueDim(variant);
+        args.tiling.smallAdaptiveRows = Small::MaxRows(variant);
+        args.tiling.smallAdaptiveMode = Small::Adaptive(variant);
+        KdaPrepare::Arch22::Small::Run<DTYPE_Q,DTYPE_G,DTYPE_BETA>(args);
+    } else if constexpr (GATE_MODE >= 3 && NORM_MODE == 1) {
         KdaPrepare::Arch22::Sl2::Run<DTYPE_Q,DTYPE_G,DTYPE_BETA>(args);
-    } else {
+    } else if constexpr (GATE_MODE != 3) {
         KdaPrepare::Arch22::Run<NORM_MODE,GATE_MODE,DTYPE_G,DTYPE_BETA>(args);
     }
 #else

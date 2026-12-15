@@ -118,8 +118,10 @@ bool ResolveInputs(gert::TilingContext *context, FinalizeShape &info)
     info.keyDim = qShape.GetDim(qShape.GetDimNum()-1);
     info.valueDim = vShape.GetDim(vShape.GetDimNum()-1);
     const bool general = context->GetInputDesc(FINALIZE_INPUT_QG_SCALED)->GetDataType() == ge::DT_FLOAT;
+    const bool equalPair = info.keyDim == info.valueDim &&
+        (info.keyDim == 60 || info.keyDim == 64 || info.keyDim == 100 || info.keyDim == 128 || info.keyDim == 256);
     if ((!general && (info.keyDim != 128 || info.valueDim != 128)) ||
-        (general && (info.keyDim != 256 || info.valueDim != 256))) return false;
+        (general && !equalPair && !(info.keyDim == 64 && info.valueDim == 32))) return false;
     if (info.packed) {
         if (qShape.GetDimNum() != 3) {
             return false;
@@ -227,7 +229,7 @@ bool ResolveSequenceInfo(gert::TilingContext *context,
         return false;
     }
     totalChunks = 0;
-    const bool allowEmpty=info.keyDim==256 && info.valueDim==256 && platform_ascendc::PlatformAscendC(context->GetPlatformInfo()).GetCurNpuArch()==NpuArch::DAV_2201;
+    const bool allowEmpty=platform_ascendc::PlatformAscendC(context->GetPlatformInfo()).GetCurNpuArch()==NpuArch::DAV_2201;
     for (uint64_t seq = 0; seq < seqNum; ++seq) {
         if (lengths[seq + 1] < lengths[seq] ||
             (lengths[seq + 1] == lengths[seq] && !allowEmpty) ||
@@ -339,6 +341,17 @@ ge::graphStatus Tiling4ChunkKdaFwdFinalize(gert::TilingContext *context)
 
         return ge::GRAPH_FAILED;
     }
+    if (outputDesc->GetDataType() == ge::DT_FLOAT &&
+        !((info.keyDim == 256 && info.valueDim == 256) ||
+          (!*stateVFirst &&
+           ((info.keyDim == info.valueDim &&
+             (info.keyDim == 60 || info.keyDim == 64 ||
+              info.keyDim == 100 || info.keyDim == 128)) ||
+            (info.keyDim == 64 && info.valueDim == 32))))) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "out",
+            "FP32 output requires the KV256 route or a small-KV K-first P32 route");
+        return ge::GRAPH_FAILED;
+    }
     const auto *cuDesc = context->GetOptionalInputDesc(
         FINALIZE_INPUT_CU_SEQLENS);
     const auto *indexDesc = context->GetOptionalInputDesc(
@@ -398,14 +411,32 @@ ge::graphStatus Tiling4ChunkKdaFwdFinalize(gert::TilingContext *context)
     ChunkKdaFwdFinalizeSchedule schedule;
     uint64_t p32WorkspaceOffset = 0;
     bool p32Path = false;
-    constexpr bool p32PairFallback = false;
     bool p32HeadOnly = false;
+    const bool kv256 = general && info.keyDim == 256 && info.valueDim == 256;
+    constexpr bool p32PairFallback = false;
     if (general) {
-        p32Path = !*stateVFirst && info.keyDim==256 && info.valueDim==256 &&
-            info.heads * 256 <= std::numeric_limits<uint32_t>::max()/4;
-        if (!p32Path) return ge::GRAPH_FAILED;
-        {
-
+        // P32 fast path qualification: FP32 caches on A2/A3. Device-validated
+        // domain (A3, CANN 9.3.0.P009): dense or packed, K-first, the ACLNN
+        // dimension pairs (K=V in {60,64,100,128,256} or K=64/V=32). V-first
+        // keeps the AIV-only fallback. Packed K=V=256 uses the sequence-metadata
+        // mapping in the P32 body. The five small-KV packed pairs are isolated
+        // qualification candidates and require real-cache o/ht and task checks.
+        // The output row stride is heads*V elements; the AIV store instruction
+        // takes a uint32 byte stride, so keep that representable as well.
+        const bool supportedPair =
+            (info.keyDim == info.valueDim &&
+             (info.keyDim == 60 || info.keyDim == 64 || info.keyDim == 100 ||
+              info.keyDim == 128 || info.keyDim == 256)) ||
+            (info.keyDim == 64 && info.valueDim == 32);
+        const bool packedP32Qualified = !isVarLen ||
+            (info.keyDim == 256 && info.valueDim == 256) || supportedPair;
+        p32Path = packedP32Qualified &&
+                  !*stateVFirst && supportedPair &&
+                  info.heads * info.valueDim <=
+                      std::numeric_limits<uint32_t>::max() / 2;
+        if (outputDesc->GetDataType() == ge::DT_FLOAT &&
+            info.keyDim != 256 && !p32Path) return ge::GRAPH_FAILED;
+        if (p32Path) {
             const uint64_t tiles = (info.valueDim + 63) / 64;
             const uint64_t limit = std::numeric_limits<uint32_t>::max();
             if (info.heads > limit / tiles || info.batch > limit / (info.heads * tiles) ||
@@ -419,14 +450,11 @@ ge::graphStatus Tiling4ChunkKdaFwdFinalize(gert::TilingContext *context)
             // Mapping freeze (Phase 3 device pairing): head-only resident wins
             // when chunk-head works are plentiful; V-split wins on low-work
             // shapes (its extra V parallelism).
-            // Production uses direct Fixpipe (pairMode=false, 0 B user workspace).
-            // Pair fallback requires 64 KiB/core (2 slots x 2 products x 16 KiB)
-            // and is mutually exclusive with headOnly.
             const uint64_t headOnlyWorks = info.batch * totalChunks * info.heads;
-            p32HeadOnly = !p32PairFallback && (headOnlyWorks >=
-                (platform.GetCoreNumAic() / 2 < 8 ? 8 : platform.GetCoreNumAic() / 2));
-            const uint64_t perCore =
-                p32PairFallback ? (4ULL * 64U * 64U * sizeof(float)) : 0ULL;
+            p32HeadOnly = !p32PairFallback && headOnlyWorks >=
+                (platform.GetCoreNumAic() / 2 < 8 ? 8 : platform.GetCoreNumAic() / 2);
+            // Two 16 KiB FP32 result slots per core, selected by generation%2.
+            const uint64_t perCore = (p32PairFallback ? 4ULL : (kv256 ? 0ULL : 2ULL)) * 64U * 64U * sizeof(float);
             const uint64_t systemBytes = platform.GetLibApiWorkSpaceSize();
             if (schedule.usedCoreNum == 0 ||
                 perCore > std::numeric_limits<uint64_t>::max() / schedule.usedCoreNum ||
@@ -441,6 +469,18 @@ ge::graphStatus Tiling4ChunkKdaFwdFinalize(gert::TilingContext *context)
             // The kernel must add this offset to the raw parameter, never to
             // GetUserWorkspace(...) again.
             p32WorkspaceOffset = 0;
+        } else {
+            const uint64_t tiles = (info.valueDim + 31) / 32;
+            const uint64_t limit = std::numeric_limits<uint32_t>::max();
+            const uint64_t batches = isVarLen ? 1 : info.batch;
+            if (info.heads > limit / tiles || batches > limit / (info.heads * tiles) ||
+                totalChunks == 0 || totalChunks > limit / (batches * info.heads * tiles) ||
+                platform.GetCoreNumAiv() == 0) return ge::GRAPH_FAILED;
+            const uint64_t work = batches * totalChunks * info.heads * tiles;
+            schedule.usedCoreNum = static_cast<uint32_t>(std::min(work, static_cast<uint64_t>(platform.GetCoreNumAiv())));
+            schedule.headsPerPartition = 1;
+            schedule.chunkWorkItems = work;
+            schedule.workspaceBytes = platform.GetLibApiWorkSpaceSize();
         }
     } else if (!ChunkKdaFwdFinalizeTilingProcessor(scheduleContext).Process(schedule)) {
         OP_LOGE_WITHOUT_REPORT(context->GetNodeName(),
@@ -463,9 +503,10 @@ ge::graphStatus Tiling4ChunkKdaFwdFinalize(gert::TilingContext *context)
     tiling.set_keyDim(info.keyDim);
     tiling.set_valueDim(info.valueDim);
     tiling.set_p32WorkspaceOffset(p32WorkspaceOffset);
-    // Same-L0C accumulation + direct Fixpipe is the production default
-    // (p32PairFallback=false, 0 B user workspace). Enabling pair fallback
-    // requires 64 KiB/core and disables headOnly (enforced above and in RunP32).
+    // Same-L0C accumulation is the production default. The pair fallback
+    // (C0=QH/C1=AV, two products per GM slot, AIV add) stays selectable via
+    // this tiling flag if the frozen precision policy ever requires it; the
+    // workspace must then double per core (see Finalize P32 design).
     tiling.set_p32PairFallback(p32PairFallback);
     tiling.set_p32HeadOnly(p32HeadOnly);
     const uint64_t minimumChunksPerCore =
@@ -478,8 +519,8 @@ ge::graphStatus Tiling4ChunkKdaFwdFinalize(gert::TilingContext *context)
         minimumChunksPerCore >= moverMinimumChunksPerCore;
     using namespace KdaFinalize;
     const uint64_t tilingKey = GET_TPL_TILING_KEY(
-        static_cast<uint64_t>(useAivInputMover ? 1 : 0),
-        static_cast<uint64_t>(p32Path ? 1 : 0));
+        static_cast<uint64_t>(useAivInputMover ? 1 : 0), static_cast<uint64_t>(p32Path),
+        static_cast<uint64_t>(general && !(kv256 && p32Path)));
     context->SetTilingKey(tilingKey);
     OP_LOGD(context->GetNodeName(), "tilingKey: %lu, useAivInputMover: %d, p32Path: %d",
             static_cast<unsigned long>(tilingKey), useAivInputMover, p32Path);

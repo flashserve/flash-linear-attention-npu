@@ -122,13 +122,15 @@ ChunkKdaFwdPrepareOutputs ChunkKdaFwdPrepare(
 
     const auto &qShape = q->GetViewShape();
     const auto &vShape = v->GetViewShape();
-    const bool kv256Path = qShape.GetDim(qShape.GetDimNum()-1)==256 &&
-        vShape.GetDim(vShape.GetDimNum()-1)==256;
-    // On KV256, optional outputs omitted by the caller use zero-element
-    // descriptors (tiling encodes presence in pipelineVariant so the kernel
-    // skips writing them without allocating unused gigabyte buffers).
+    const bool generalPath = q->GetDataType() == DataType::DT_FLOAT16 ||
+        q->GetDataType() == DataType::DT_FLOAT ||
+        qShape.GetDim(qShape.GetDimNum()-1) != 128 || vShape.GetDim(vShape.GetDimNum()-1) != 128 ||
+        (wOut && wOut->GetDataType()==DataType::DT_FLOAT);
+    // Unrequested optional outputs use empty descriptors; Prepare writes only
+    // outputs indicated by its output mask.
     const auto cache = [&](const aclTensor *output, DataType legacyType) {
-        return OutputOrEmptyDescriptor(output, kv256Path ? DataType::DT_FLOAT : legacyType, executor);
+        return OutputOrEmptyDescriptor(
+            output, generalPath ? DataType::DT_FLOAT : legacyType, executor);
     };
     const aclTensor *akkForKernel = cache(akkOut, DataType::DT_BF16);
     const aclTensor *qgForKernel = cache(qgOut, DataType::DT_BF16);
@@ -154,7 +156,7 @@ ChunkKdaFwdPrepareOutputs ChunkKdaFwdPrepare(
                   qRstdForKernel, kRstdForKernel, betaEffForKernel),
         OP_ATTR(layout, scaleAttr, chunkSize, epsilonAttr, useQkL2normInKernel,
                 useGateInKernel, useBetaSigmoidInKernel, allowNegEigval,
-                safeGate, lowerBoundAttr, useExp2, outputMode, kv256Path));
+                safeGate, lowerBoundAttr, useExp2, outputMode, generalPath));
     if (status != ACLNN_SUCCESS) {
         OP_LOGE(ACLNN_ERR_PARAM_INVALID,
                 "添加 ChunkKdaFwdPrepare AI Core 任务失败。");

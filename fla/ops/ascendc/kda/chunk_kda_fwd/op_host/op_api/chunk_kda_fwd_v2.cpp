@@ -11,6 +11,33 @@
 
 #include "../../../chunk_kda_fwd_prepare/op_host/chunk_kda_fwd_prepare_output_mask.h"
 #include "../../../chunk_kda_fwd_prepare/op_host/op_api/chunk_kda_fwd_prepare.h"
+// Copyright (c) 2026. SPDX-License-Identifier: BSD-3-Clause
+#include <cstring>
+#include "opdev/platform.h"
+#include "opdev/op_executor.h"
+namespace l0op {
+// Shared metadata eligibility. No NPU-value read or public dtype admission.
+inline bool KdaPrivateBf128Inputs(const aclTensor *q,const aclTensor *v,
+    const char *layout,int64_t chunkSize,bool norm,bool gate) {
+    (void)norm;(void)gate; // Internal FP32 computation accepts either normalization or gate mode.
+    if(q==nullptr || v==nullptr || layout==nullptr || chunkSize!=64 ||
+       op::GetCurrentPlatformInfo().GetCurNpuArch()!=NpuArch::DAV_2201 ||
+       q->GetDataType()!=op::DataType::DT_BF16 || v->GetDataType()!=op::DataType::DT_BF16)
+        return false;
+    const auto &qs=q->GetViewShape();const auto &vs=v->GetViewShape();
+    const auto rank=qs.GetDimNum();
+    if((rank!=3 && rank!=4) || vs.GetDimNum()!=rank ||
+       qs.GetDim(rank-1)!=128 || vs.GetDim(rank-1)!=128)return false;
+    size_t head;
+    if(rank==3 && std::strcmp(layout,"TND")==0)head=1;
+    else if(rank==3 && std::strcmp(layout,"NTD")==0)head=0;
+    else if(rank==4 && std::strcmp(layout,"BSND")==0)head=2;
+    else if(rank==4 && std::strcmp(layout,"BNSD")==0)head=1;
+    else return false;
+    const auto hk=qs.GetDim(head),hv=vs.GetDim(head);
+    return hk>0 && hv>=hk && hv%hk==0;
+}
+}
 #include "../../../chunk_kda_fwd_finalize/op_host/op_api/chunk_kda_fwd_finalize.h"
 #include "../../../../gdn/chunk_gdn_fwd/chunk_fwd_h/op_host/op_api/chunk_fwd_h.h"
 
@@ -19,6 +46,7 @@
 #include <vector>
 
 #include "aclnn_kernels/contiguous.h"
+#include "aclnn_kernels/cast.h"
 #include "aclnn_kernels/reshape.h"
 #include "aclnn_kernels/transpose.h"
 #include "level0/fill.h"
@@ -57,7 +85,7 @@ size_t Rank(const aclTensor *tensor)
 // view shape 对齐，否则后续子算子的 tiling 会按退化的一维 storage shape 校验失败。
 void NormalizeTensorMeta(const aclTensor *tensor)
 {
-    if (tensor == nullptr) {
+    if (tensor == nullptr || tensor->GetViewOffset() != 0) {
         return;
     }
     auto *mutableTensor = const_cast<aclTensor *>(tensor);
@@ -95,6 +123,11 @@ const aclTensor *TransposeStateView(const aclTensor *tensor, aclOpExecutor *exec
 // 名字与 l0op::ViewCopy 区分，避免在 namespace l0op 内产生重载歧义。
 aclnnStatus CopyToOutput(const aclTensor *src, const aclTensor *dst, aclOpExecutor *executor)
 {
+    // Exports retain the public descriptor dtype.
+    if (src->GetDataType() != dst->GetDataType()) {
+        src = l0op::Cast(src, dst->GetDataType(), executor);
+        if (src == nullptr) return ACLNN_ERR_INNER_NULLPTR;
+    }
     if (!(l0op::ViewCopy(src, dst, executor) != nullptr)) {
         OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: ChunkKdaFwdV2: ViewCopy failed.", __func__);
         return ACLNN_ERR_INNER_NULLPTR;
@@ -107,8 +140,8 @@ aclnnStatus CopyToOutput(const aclTensor *src, const aclTensor *dst, aclOpExecut
 const aclTensor *ReuseOrAlloc(const aclTensor *publicOut, const op::Shape &shape, DataType dtype,
                               aclOpExecutor *executor)
 {
-    if (publicOut != nullptr && IsContiguous(publicOut) && publicOut->GetViewShape() == shape &&
-        publicOut->GetDataType() == dtype) {
+    if (publicOut != nullptr && IsContiguous(publicOut) && publicOut->GetViewOffset() == 0 &&
+        publicOut->GetViewShape() == shape && publicOut->GetDataType() == dtype) {
         NormalizeTensorMeta(publicOut);
         return publicOut;
     }
@@ -171,7 +204,7 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
 
     // Only the validated arch22 C64 packed API may reach seqLen=0. Stable
     // already allocated all public empty caches with their normal contract.
-    if (args.kDim==256 && args.vDim==256 && args.seqLen == 0) {
+    if (args.seqLen == 0) {
         if (args.finalStateOut == nullptr) {
             return ACLNN_SUCCESS;
         }
@@ -203,7 +236,12 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
 
     const bool kv256 = args.kDim==256 && args.vDim==256 && args.chunkSize==64 &&
         GetCurrentPlatformInfo().GetCurNpuArch()==NpuArch::DAV_2201;
-    const DataType cacheType = kv256 ? DataType::DT_FLOAT : DataType::DT_BF16;
+    const bool privateFp32 = KdaPrivateBf128Inputs(args.q,args.v,args.layout,
+        args.chunkSize,args.useQkL2normInKernel,args.useGateInKernel);
+    const DataType cacheType = (privateFp32 || args.q->GetDataType() == DataType::DT_FLOAT16 ||
+        args.q->GetDataType() == DataType::DT_FLOAT || args.kDim != 128 || args.vDim != 128 ||
+        (GetCurrentPlatformInfo().GetCurNpuArch()==NpuArch::DAV_2201 && args.aqkOut && args.aqkOut->GetDataType()==DataType::DT_FLOAT))
+        ? DataType::DT_FLOAT : DataType::DT_BF16;
     const int64_t chunkSize = args.chunkSize;
     const int64_t valueHeads = args.valueHeads;
     const bool packed = args.packed;
@@ -252,25 +290,26 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
     const aclTensor *kgCompute =
         ReuseOrAlloc(args.kgOut, valueMatrix(args.kDim), cacheType, executor);
     const aclTensor *qgScaledCompute = AllocTensor(executor, valueMatrix(args.kDim), cacheType);
-    const bool allocAux = needBackwardAux && !kv256;
+    const bool generalPrep = kv256 || privateFp32 || cacheType == DataType::DT_FLOAT;
+    const bool allocAux = needBackwardAux && !generalPrep;
     const aclTensor *qHatCompute =
-        (allocAux || (kv256 && args.qHatOut != nullptr))
+        (allocAux || (generalPrep && args.qHatOut != nullptr))
             ? ReuseOrAlloc(args.qHatOut, qkMatrix(), cacheType, executor)
             : nullptr;
     const aclTensor *kHatCompute =
-        (allocAux || (kv256 && args.kHatOut != nullptr))
+        (allocAux || (generalPrep && args.kHatOut != nullptr))
             ? ReuseOrAlloc(args.kHatOut, qkMatrix(), cacheType, executor)
             : nullptr;
     const aclTensor *qRstdCompute =
-        (allocAux || (kv256 && args.qRstdOut != nullptr))
+        (allocAux || (generalPrep && args.qRstdOut != nullptr))
             ? ReuseOrAlloc(args.qRstdOut, qkScalar(), DataType::DT_FLOAT, executor)
             : nullptr;
     const aclTensor *kRstdCompute =
-        (allocAux || (kv256 && args.kRstdOut != nullptr))
+        (allocAux || (generalPrep && args.kRstdOut != nullptr))
             ? ReuseOrAlloc(args.kRstdOut, qkScalar(), DataType::DT_FLOAT, executor)
             : nullptr;
     const aclTensor *betaEffCompute =
-        (allocAux || (kv256 && args.betaEffOut != nullptr))
+        (allocAux || (generalPrep && args.betaEffOut != nullptr))
             ? ReuseOrAlloc(args.betaEffOut, valueScalar(), DataType::DT_FLOAT, executor)
             : nullptr;
     if (!(gkCompute != nullptr && aqkCompute != nullptr && wCompute != nullptr &&
@@ -279,11 +318,11 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
                    (!allocAux || (qHatCompute != nullptr && kHatCompute != nullptr &&
                                   qRstdCompute != nullptr && kRstdCompute != nullptr &&
                                   betaEffCompute != nullptr)) &&
-                   (!(kv256 && args.qHatOut != nullptr) || qHatCompute != nullptr) &&
-                   (!(kv256 && args.kHatOut != nullptr) || kHatCompute != nullptr) &&
-                   (!(kv256 && args.qRstdOut != nullptr) || qRstdCompute != nullptr) &&
-                   (!(kv256 && args.kRstdOut != nullptr) || kRstdCompute != nullptr) &&
-                   (!(kv256 && args.betaEffOut != nullptr) || betaEffCompute != nullptr) &&
+                   (!(generalPrep && args.qHatOut != nullptr) || qHatCompute != nullptr) &&
+                   (!(generalPrep && args.kHatOut != nullptr) || kHatCompute != nullptr) &&
+                   (!(generalPrep && args.qRstdOut != nullptr) || qRstdCompute != nullptr) &&
+                   (!(generalPrep && args.kRstdOut != nullptr) || kRstdCompute != nullptr) &&
+                   (!(generalPrep && args.betaEffOut != nullptr) || betaEffCompute != nullptr) &&
                    (!needSavedQ || qgCompute != nullptr))) {
         OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: ChunkKdaFwdV2: failed to allocate Prepare output tensors.", __func__);
         return ACLNN_ERR_INNER_NULLPTR;
@@ -319,8 +358,13 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
 
     // ---- Stage 2: ChunkFwdH ----------------------------------------------
     // Only this full C64 composition adapts V-first to the already qualified
-    // K-first KV256 Cube consumers; legacy FwdH/Finalize and GDN routing is unchanged.
-    const bool adaptState = args.stateVFirst && kv256 && args.qkHeads==valueHeads;
+    // K-first Cube consumers. Shared FwdH/Finalize kernels and GDN stay intact.
+    const bool statePair = (args.kDim == args.vDim &&
+        (args.kDim == 60 || args.kDim == 64 || args.kDim == 100 ||
+         args.kDim == 128 || args.kDim == 256)) ||
+        (args.kDim == 64 && args.vDim == 32);
+    const bool adaptState = args.stateVFirst && chunkSize == 64 && statePair &&
+        GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2201;
     const bool computeStateVFirst = args.stateVFirst && !adaptState;
     const bool outputFinalState = args.finalStateOut != nullptr;
     const aclTensor *initialStateCompute = args.initialState;
@@ -358,8 +402,8 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
         computeStateVFirst ? args.kDim : args.vDim});
     const aclTensor *hCompute = nullptr;
     bool hReusedPublic = false;
-    if (kv256 && !adaptState && args.hOut != nullptr && IsContiguous(args.hOut) &&
-        args.hOut->GetDataType() == cacheType) {
+    if (generalPrep && !adaptState && args.hOut != nullptr && IsContiguous(args.hOut) &&
+        args.hOut->GetViewOffset() == 0 && args.hOut->GetDataType() == cacheType) {
         if (args.hOut->GetViewShape() == hShape) {
             NormalizeTensorMeta(args.hOut);
             hCompute = args.hOut;
@@ -407,7 +451,21 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
         return ACLNN_ERR_INNER_NULLPTR;
     }
 
-    // ---- 回写：只处理无法直接复用的公开输出 ------------------------------
+    // ---- 回写：只处理无法直接复用的公开输出（dtype 转换或非零 view offset） ----
+    {
+        const std::pair<const aclTensor *, const aclTensor *> exports[] = {
+            {gkCompute, args.gkOut}, {aqkCompute, args.aqkOut},
+            {akkCompute, args.akkOut}, {wCompute, args.wOut},
+            {uCompute, args.uOut}, {qgCompute, args.qgOut},
+            {kgCompute, args.kgOut}, {qHatCompute, args.qHatOut},
+            {kHatCompute, args.kHatOut}, {qRstdCompute, args.qRstdOut},
+            {kRstdCompute, args.kRstdOut}, {betaEffCompute, args.betaEffOut}};
+        for (const auto &entry : exports) {
+            if (entry.second != nullptr && entry.first != nullptr && entry.first != entry.second &&
+                CopyToOutput(entry.first, entry.second, executor) != ACLNN_SUCCESS)
+                return ACLNN_ERR_INNER_NULLPTR;
+        }
+    }
     if (adaptState && outputFinalState) {
         const aclTensor *finalDst = TransposeStateView(args.finalStateOut, executor);
         if (finalDst == nullptr || CopyToOutput(finalStateCompute, finalDst, executor) != ACLNN_SUCCESS)
