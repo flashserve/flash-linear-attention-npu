@@ -337,11 +337,11 @@ public:
             PrefetchPackedInputs(seq0, firstWindowLen, head_i);
             // Select using the validated logical segment, including device cu_seqlens.
             if (seqLen == 1) {
-                ProcessHeadTasks<1>(batch_i, seq0, seq1, head_i, stateSlot);
+                ShortHeadTasks<1>(batch_i, seq0, seq1, head_i, stateSlot);
             } else if (seqLen <= static_cast<int64_t>(TOKEN_WINDOW)) {
-                ProcessHeadTasks<-1>(batch_i, seq0, seq1, head_i, stateSlot);
+                ShortHeadTasks<-1>(batch_i, seq0, seq1, head_i, stateSlot);
             } else {
-                ProcessHeadTasks<0>(batch_i, seq0, seq1, head_i, stateSlot);
+                LongHeadTasks<0>(batch_i, seq0, seq1, head_i, stateSlot);
             }
         }
         ReleaseEvents();
@@ -1236,6 +1236,9 @@ private:
         }
         return beta;
     }
+
+#include "arch22/short/entry.inc"
+#include "arch22/long/entry.inc"
 
     template <int32_t ShortTokens>
     __aicore__ inline void ProcessHeadTasks(uint64_t batchIdx, int64_t seq0, int64_t seq1,
