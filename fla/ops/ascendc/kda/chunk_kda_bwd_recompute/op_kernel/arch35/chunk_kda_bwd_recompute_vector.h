@@ -637,6 +637,9 @@ private:
         }
         if (useGate_) {
             ApplySafeGate(gFp32, curChunkSize);
+        } else if (useExp2_) {
+            Muls(gFp32, gFp32, KDA_BWD_RECOMPUTE_RCP_LN2, curChunkSize * static_cast<uint32_t>(K_));
+            PipeBarrier<PIPE_V>();
         }
         CumsumRows(gFp32, accFp32, curChunkSize);
         PipeBarrier<PIPE_V>();
