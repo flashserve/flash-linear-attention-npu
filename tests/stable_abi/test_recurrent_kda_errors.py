@@ -15,12 +15,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "atk" / "common"))
 import aclnn_error_probe as _raw_abi
 
 
-def has_error_code(message, code):
-    # CANN 9.0.0 only has the legacy attribute/dtype entries in its error catalog.
-    legacy = {"EZ0008": "EZ0002", "EZ0019": "EZ0007", "EZ0024": "EZ0002"}
-    return code in message or (code in legacy and legacy[code] in message)
-
-
 def fixture():
     def empty(shape, dtype=torch.bfloat16):
         return torch.empty(shape, dtype=dtype, device="npu")
@@ -53,7 +47,7 @@ def fixture():
     )
 
 
-def check_raw(name, updates, code, parameter, *, status=161002):
+def check_raw(name, updates, parameter, *, status=161002):
     case = fixture()
     case.update(updates)
     runtime = _raw_abi.runtime()
@@ -121,8 +115,8 @@ def check_raw(name, updates, code, parameter, *, status=161002):
         message = runtime._recent_error_message()
         if result != status:
             raise AssertionError(f"{name}: expected status {status}, got {result}: {message}")
-        if not (has_error_code(message, code) and parameter in message and "aclnnRecurrentKda" in message):
-            raise AssertionError(f"{name}: expected {code} for aclnnRecurrentKda {parameter}, got {message!r}")
+        if not (re.search(r"\bEZ0026\b", message) and parameter in message and "aclnnRecurrentKda" in message):
+            raise AssertionError(f"{name}: expected EZ0026 for aclnnRecurrentKda {parameter}, got {message!r}")
         if parameter == "lower_bound":
             bound = updates["lower_bound"]
             if math.isfinite(bound) and bound < 0:
@@ -143,11 +137,11 @@ def main():
     torch.npu.set_device(args.device)
     a_log = torch.empty((4,), dtype=torch.float32, device="npu")
     cases = [
-        ("scale_nan", {"scale": float("nan")}, "EZ0024", "scale"),
-        ("scale_inf", {"scale": float("inf")}, "EZ0024", "scale"),
-        ("scale_ninf", {"scale": float("-inf")}, "EZ0024", "scale"),
-        ("scale_fp32_overflow", {"scale": 1e100}, "EZ0024", "scale"),
-        ("scale_fp32_neg_overflow", {"scale": -1e100}, "EZ0024", "scale"),
+        ("scale_nan", {"scale": float("nan")}, "scale"),
+        ("scale_inf", {"scale": float("inf")}, "scale"),
+        ("scale_ninf", {"scale": float("-inf")}, "scale"),
+        ("scale_fp32_overflow", {"scale": 1e100}, "scale"),
+        ("scale_fp32_neg_overflow", {"scale": -1e100}, "scale"),
     ]
     for case in cases:
         check_raw(*case)
@@ -162,7 +156,7 @@ def main():
         ("lower_bound_zero", 0.0),
     ]
     for name, bound in bounds:
-        check_raw(name, {**gate_args, "lower_bound": bound}, "EZ0024", "lower_bound")
+        check_raw(name, {**gate_args, "lower_bound": bound}, "lower_bound")
 
     case = fixture()
     inputs = [case[key].zero_() for key in ("q", "k", "v", "g", "beta", "initial_state")]
