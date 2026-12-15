@@ -568,6 +568,25 @@ bool CheckShape(const RecurrentKdaParams &params, RecurrentKdaLayout layout, boo
                 "non-inplace output must use storage independent from initialStateRef");
         return false;
     }
+    {
+        const aclTensor *readInputs[] = {
+            params.initialStateRef, params.query, params.key, params.value, params.gate,
+            params.beta, params.cuSeqlensOptional, params.ssmStateIndicesOptional,
+            params.aLogOptional, params.dtBiasOptional, params.numAcceptedTokensOptional};
+        for (const aclTensor *input : readInputs) {
+            if (TensorViewsOverlap(params.attnOut, input)) {
+                ReportInvalid(params, "attnOut",
+                        "npu_recurrent_kda: attnOut must not overlap initialStateRef or input tensors.");
+                return false;
+            }
+        }
+        if (!params.inplaceFinalState && params.outputFinalState &&
+            TensorViewsOverlap(params.attnOut, params.finalState)) {
+            ReportInvalid(params, "attnOut",
+                    "npu_recurrent_kda: attnOut must not overlap finalState.");
+            return false;
+        }
+    }
     if (params.numAcceptedTokensOptional != nullptr &&
         (Rank(params.numAcceptedTokensOptional) != 1 || Dim(params.numAcceptedTokensOptional, DIM0) != seqNum)) {
         ReportInvalid(params, "num_accepted_tokens", "npu_recurrent_kda: num_accepted_tokens length must equal sequence number.");

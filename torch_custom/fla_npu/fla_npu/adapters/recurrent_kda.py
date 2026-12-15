@@ -21,6 +21,32 @@ def _load_npu_recurrent_kda():
     return npu_recurrent_kda
 
 
+def _tensor_byte_span(tensor) -> Optional[Tuple[int, int]]:
+    if tensor is None or tensor.numel() == 0:
+        return None
+    elem_bytes = tensor.element_size()
+    base = int(tensor.data_ptr())
+    min_rel = 0
+    max_rel = 0
+    for dim, stride in zip(tensor.shape, tensor.stride()):
+        span = (int(dim) - 1) * int(stride)
+        if span < 0:
+            min_rel += span
+        else:
+            max_rel += span
+    return base + min_rel * elem_bytes, base + (max_rel + 1) * elem_bytes
+
+
+def _tensors_overlap(lhs, rhs) -> bool:
+    if lhs is None or rhs is None or lhs.device != rhs.device:
+        return False
+    lhs_span = _tensor_byte_span(lhs)
+    rhs_span = _tensor_byte_span(rhs)
+    if lhs_span is None or rhs_span is None:
+        return False
+    return lhs_span[0] < rhs_span[1] and rhs_span[0] < lhs_span[1]
+
+
 def fused_recurrent_kda_fwd(
     q,
     k,
@@ -67,6 +93,11 @@ def fused_recurrent_kda_fwd(
             raise AssertionError(
                 f"out shape {tuple(out.shape)} must match v shape {tuple(v.shape)}"
             )
+        if not inplace_final_state and initial_state is not None and _tensors_overlap(out, initial_state):
+            raise RuntimeError(
+                "fused_recurrent_kda_fwd: out buffer must not overlap read-only initial_state "
+                "when inplace_final_state=False."
+            )
         out_buf = out
 
     if initial_state is None:
@@ -74,6 +105,11 @@ def fused_recurrent_kda_fwd(
             raise AssertionError("initial_state must not be None when inplace_final_state=True")
         state_shape = (num_seqs, hv, value_dim, key_dim) if state_v_first else (num_seqs, hv, key_dim, value_dim)
         init_state = torch.zeros(state_shape, dtype=torch.float32, device=q.device)
+    elif not inplace_final_state and initial_state.dtype != torch.float32:
+        # Upstream fused_recurrent_kda_fwd allocates FP32 final_state when non-inplace.
+        # Lossless widening to FP32 before AscendC execution preserves caller's pool bit-for-bit
+        # and avoids intermediate BF16 rounding on state writeback.
+        init_state = initial_state.to(torch.float32)
     else:
         init_state = initial_state
 

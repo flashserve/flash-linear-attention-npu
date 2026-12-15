@@ -643,8 +643,11 @@ def npu_recurrent_kda(
 
     ``layout`` is mapped to an int code (BSND=0, TND=1) because the stable
     argument conversions do not carry strings. Non-inplace calls read the
-    input state and return a separate pool when ``output_final_state`` is true.
-    When ``out`` is provided, the kernel writes directly into that buffer.
+    input state and return a separate final state when ``output_final_state``
+    is true (matching the state pool shape by default, or per-token
+    ``[total_tokens, HV, V/K, K/V]`` on A2/A3 when ``ssm_state_indices`` is
+    provided). When ``out`` is provided, the kernel writes directly into that
+    non-overlapping buffer via the ``npu_recurrent_kda.out`` overload.
     """
 
     layout_code = _char_code("npu_recurrent_kda", "layout", layout)
@@ -665,32 +668,59 @@ def npu_recurrent_kda(
     op = _OP_CACHE.get("npu_recurrent_kda")
     if op is None:
         op = _op("npu_recurrent_kda")
-    result_out, final_state = op(
-        q,
-        k,
-        v,
-        g,
-        beta,
-        initial_state,
-        cu_seqlens,
-        ssm_state_indices,
-        A_log,
-        dt_bias,
-        num_accepted_tokens,
-        layout_code,
-        scale_value,
-        bool(output_final_state),
-        bool(inplace_final_state),
-        bool(use_qk_l2norm_in_kernel),
-        bool(use_gate_in_kernel),
-        bool(use_beta_sigmoid_in_kernel),
-        bool(allow_neg_eigval),
-        bool(safe_gate),
-        lower,
-        bool(state_v_first),
-        out,
-        stream,
-    )
+    if out is None:
+        result_out, final_state = op(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state,
+            cu_seqlens,
+            ssm_state_indices,
+            A_log,
+            dt_bias,
+            num_accepted_tokens,
+            layout_code,
+            scale_value,
+            bool(output_final_state),
+            bool(inplace_final_state),
+            bool(use_qk_l2norm_in_kernel),
+            bool(use_gate_in_kernel),
+            bool(use_beta_sigmoid_in_kernel),
+            bool(allow_neg_eigval),
+            bool(safe_gate),
+            lower,
+            bool(state_v_first),
+            stream,
+        )
+    else:
+        result_out, final_state = op.out(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state,
+            cu_seqlens,
+            ssm_state_indices,
+            A_log,
+            dt_bias,
+            num_accepted_tokens,
+            layout_code,
+            scale_value,
+            bool(output_final_state),
+            bool(inplace_final_state),
+            bool(use_qk_l2norm_in_kernel),
+            bool(use_gate_in_kernel),
+            bool(use_beta_sigmoid_in_kernel),
+            bool(allow_neg_eigval),
+            bool(safe_gate),
+            lower,
+            bool(state_v_first),
+            out,
+            stream,
+        )
     if inplace_final_state and initial_state is not None:
         bump = _INC_VERSION
         if bump is None:
