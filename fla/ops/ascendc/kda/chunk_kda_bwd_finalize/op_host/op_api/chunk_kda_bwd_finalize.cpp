@@ -171,10 +171,25 @@ const std::array<const aclTensor *, 7> ChunkKdaBwdFinalize(
     const bool packedKv256=general && cuSeqlensOptional &&
         q->GetViewShape().GetDim(rank-1)==256;
     if(general && (rank3 || cuSeqlensOptional) && !packedKv256){
+        // Key 202 only produces parameter gradients. Giving the executor
+        // two producers for a workspace tensor can recycle the first
+        // launch's model gradients before their layout conversions.
+        // Keep the five positional output slots with one unused element each.
+        op::Shape placeholder;
+        placeholder.AppendDim(1);
+        const auto temp = [&](const aclTensor *x) {
+            return executor->AllocTensor(placeholder, x->GetDataType(), Format::FORMAT_ND);
+        };
+        const auto *unusedQ = temp(dqOut);
+        const auto *unusedK = temp(dkOut);
+        const auto *unusedV = temp(dvOut);
+        const auto *unusedBeta = temp(dBetaOut);
+        const auto *unusedG = temp(dGOut);
+        if (!unusedQ || !unusedK || !unusedV || !unusedBeta || !unusedG) return empty;
         const auto reduce=ADD_TO_LAUNCHER_LIST_AICORE(ChunkKdaBwdFinalize,
             OP_INPUT(q,k,v,gk,rawG,beta,aLog,dtBias,akk,vNew,h,dh,dvScan,dAqk,dqRaw,
                 qRstdOptional,kRstdOptional,cuTensor,indicesTensor,partialA,partialBias),
-            OP_OUTPUT(dqOut,dkOut,dvOut,dBetaOut,dGOut,dALogOut,dDtBiasOut,partialA,partialBias),
+            OP_OUTPUT(unusedQ,unusedK,unusedV,unusedBeta,unusedG,dALogOut,dDtBiasOut,partialA,partialBias),
             OP_ATTR(scale,lowerBound,chunkSize,safeGate,useGateInKernel,useExp2,stateVFirst,
                 useBetaSigmoidInKernel,allowNegEigval,outputLayout,modelLayout,true));
         if(reduce!=ACLNN_SUCCESS){

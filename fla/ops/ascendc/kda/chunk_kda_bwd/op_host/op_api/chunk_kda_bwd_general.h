@@ -43,9 +43,14 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     const int64_t B=packed?1:vs.GetDim(0),H=vs.GetDim(base+(tm?1:0)),T=vs.GetDim(base+(tm?0:1));
     const int64_t K=q->GetViewShape().GetDim(rank-1),V=vs.GetDim(rank-1);
     const bool directKv256=(K==256 && V==256);
+    const bool savedQ = qRstdOptional != nullptr;
+    const int64_t hk = q->GetViewShape().GetDim(base + (tm && !savedQ ? 1 : 0));
+    if (hk <= 0 || H < hk || H % hk || (directKv256 && H != hk))
+        return invalid("heads","HV must be a positive multiple of HK; KV256 requires equal heads");
+    const int64_t groups = H / hk;
     if(B<=0 || H<=0 || T<=0 || !(directKv256 || IsSmallKdaShape(K,V) || (K==V && (K==64 || K==128))))
         return invalid("dimensions","unsupported C64 K/V or empty token dimensions");
-    if(!directKv256 && !useExp2)return invalid("use_exp2","K=V=64/128 requires use_exp2=true in P0");
+    if(!directKv256 && !useExp2)return invalid("use_exp2","C64 non-KV256 backward requires use_exp2=true");
     if(!directKv256 && useGateInKernel && safeGate && !(lowerBound>=-5.0 && static_cast<float>(lowerBound)<0.0F))
         return invalid("lower_bound","safe gate requires -5 <= lower_bound < 0");
     if(directKv256 && useGateInKernel && safeGate && !(lowerBound<0.0))
@@ -72,9 +77,12 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     const auto scalarTM=packed?MakeShape({T,H}):MakeShape({B,T,H});
     // Forward-exported hats are identified by the rstd cache. Raw FP32 q/k
     // have the same dtype, so dtype alone cannot select their layout.
-    const bool savedQ=qRstdOptional!=nullptr;
-    if(!MatchesTensor(q,savedQ?key:(tm?keyTM:key),savedQ?cacheType:data) ||
-       !MatchesTensor(k,savedQ?key:(tm?keyTM:key),savedQ?cacheType:data) ||
+    const auto sharedKey = packed ? MakeShape({hk,T,K}) : MakeShape({B,hk,T,K});
+    const auto sharedTM = packed ? MakeShape({T,hk,K}) : MakeShape({B,T,hk,K});
+    const auto sharedScalar = packed ? MakeShape({hk,T}) : MakeShape({B,hk,T});
+    const auto &inputKey = tm ? sharedTM : sharedKey;
+    if(!MatchesTensor(q,savedQ?sharedKey:inputKey,savedQ?cacheType:data) ||
+       !MatchesTensor(k,savedQ?sharedKey:inputKey,savedQ?cacheType:data) ||
        !MatchesTensor(v,tm?valTM:val,data) || !MatchesTensor(dO,valTM,data) ||
        !MatchesTensor(aqk,matrix,cacheType) || !MatchesTensor(akk,matrix,cacheType))
         return invalid("inputs","q/k saved hats or original data, v/dO original dtype, Aqk/Akk head-major forward cache dtype");
@@ -82,7 +90,7 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     if(!(betaType==DataType::DT_FLOAT16 || betaType==DataType::DT_BF16 || betaType==DataType::DT_FLOAT) ||
        !MatchesTensor(beta,scalarTM,betaType))
         return invalid("beta","token-major FP16/BF16/FP32 required");
-    if(qRstdOptional && (!savedQ || !MatchesTensor(qRstdOptional,scalar,DataType::DT_FLOAT) || !MatchesTensor(kRstdOptional,scalar,DataType::DT_FLOAT)))
+    if(qRstdOptional && (!MatchesTensor(qRstdOptional,sharedScalar,DataType::DT_FLOAT) || !MatchesTensor(kRstdOptional,sharedScalar,DataType::DT_FLOAT)))
         return invalid("rstd","normalization requires saved qhat/khat and matching FP32 rstd");
     if(useBetaSigmoidInKernel && !MatchesTensor(betaEffOptional,scalar,DataType::DT_FLOAT))return invalid("beta_eff","sigmoid requires saved FP32 effective beta");
     if(!useBetaSigmoidInKernel && betaEffOptional)return invalid("beta_eff","beta_eff requires use_beta_sigmoid_in_kernel=true");
@@ -92,7 +100,7 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     if(useGateInKernel && !rawGOptional)return invalid("raw_g","raw gate requires original logits");
     if(aLogOptional && !MatchesTensor(aLogOptional,MakeShape({H}),DataType::DT_FLOAT))return invalid("a_log","requires contiguous FP32 [H]");
     if(dtBiasOptional && (dtBiasOptional->GetDataType()!=DataType::DT_FLOAT || !IsContiguous(dtBiasOptional) || dtBiasOptional->GetViewShape().GetShapeSize()!=H*K))return invalid("dt_bias","requires contiguous FP32 H*K");
-    if(!MatchesTensor(dqOut,tm?keyTM:key,data) || !MatchesTensor(dkOut,tm?keyTM:key,data) || !MatchesTensor(dvOut,tm?valTM:val,data) ||
+    if(!MatchesTensor(dqOut,inputKey,data) || !MatchesTensor(dkOut,inputKey,data) || !MatchesTensor(dvOut,tm?valTM:val,data) ||
        !MatchesTensor(dbOut,scalarTM,beta->GetDataType()) || !MatchesTensor(dgOut,keyTM,gateType))return invalid("outputs","output shape/dtype mismatch");
     if(dAOutOptional && (!aLogOptional || !MatchesTensor(dAOutOptional,MakeShape({H}),DataType::DT_FLOAT)))return invalid("dA","requires FP32 H and a_log");
     if(dBiasOutOptional && (!dtBiasOptional || dBiasOutOptional->GetDataType()!=DataType::DT_FLOAT || !IsContiguous(dBiasOutOptional) || dBiasOutOptional->GetViewShape().GetShapeSize()!=H*K))return invalid("dbias","requires FP32 H*K and dt_bias");
@@ -155,8 +163,10 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     }
     const auto *aqkF=fp32(aqk);
     const auto *akkF=fp32(akk);
-    const auto *qh=fp32(savedQ?q:(tm?SwapHeadToken(q,packed,ex):q));
-    const auto *kh=fp32(savedQ?k:(tm?SwapHeadToken(k,packed,ex):k));
+    const auto *sharedQ = fp32(savedQ || !tm ? q : SwapHeadToken(q,packed,ex));
+    const auto *sharedK = fp32(savedQ || !tm ? k : SwapHeadToken(k,packed,ex));
+    const auto *qh = GroupHeads(sharedQ, key, groups, B*hk, false, ex);
+    const auto *kh = GroupHeads(sharedK, key, groups, B*hk, false, ex);
     const auto *vh=(tm && !directKv256)?SwapHeadToken(v,packed,ex):v;
     const auto *doh=SwapHeadToken(dO,packed,ex);
     const auto *bh=useBetaSigmoidInKernel?betaEffOptional:fp32(SwapHeadToken(beta,packed,ex));
@@ -248,17 +258,40 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     if(!scan[0] || !scan[2])return ACLNN_ERR_INNER_NULLPTR;
     if (transposeState && externalDh0 && !CopyGradient(SwapStateAxes(dh0OutOptional, ex), externalDh0, ex))
         return ACLNN_ERR_INNER_NULLPTR;
-    const auto *dq=directKv256?dqOut:alloc(key,data);
-    const auto *dk=directKv256?dkOut:alloc(key,data);
-    const auto *dv=directKv256?dvOut:alloc(val,data);
+    // Finalize uses V's dtype for all three model gradients. Keep each
+    // value head's contribution in FP32 until after the shared reduction.
+    const bool project = savedQ && !directKv256;
+    const bool promote = groups > 1 || project;
+    const auto gradType = promote ? DataType::DT_FLOAT : data;
+    const auto *dq=directKv256?dqOut:alloc(key,gradType);
+    const auto *dk=directKv256?dkOut:alloc(key,gradType);
+    const auto *dv=directKv256?dvOut:alloc(val,gradType);
     const auto *db=alloc(scalar,DataType::DT_FLOAT);
-    const auto *dg=(directKv256 && nativeGateRow)?dgOut:alloc(directKv256?keyTM:key,kernelGateType);
+    const auto *dg=(directKv256 && nativeGateRow)?dgOut:alloc(directKv256?keyTM:key,promote ? DataType::DT_FLOAT : kernelGateType);
     const auto *dA=alloc(MakeShape({H}),DataType::DT_FLOAT),*dbias=alloc(MakeShape({H,K}),DataType::DT_FLOAT);
     if(!dq || !dk || !dv || !db || !dg || !dA || !dbias)return ACLNN_ERR_INNER_NULLPTR;
-    const auto result=l0op::ChunkKdaBwdFinalize(qh,kh,vh,G,raw,bh,aLogOptional,dtBiasOptional?bias:nullptr,akkF,vn,h,dh,dvscan,da,dqraw,qRstdOptional,kRstdOptional,
+    const auto *finalV = promote ? fp32(vh) : vh;
+    const auto *finalRaw = promote ? fp32(raw) : raw;
+    if (!finalV || !finalRaw) return ACLNN_ERR_INNER_NULLPTR;
+    const auto result=l0op::ChunkKdaBwdFinalize(qh,kh,finalV,G,finalRaw,bh,aLogOptional,dtBiasOptional?bias:nullptr,akkF,vn,h,dh,dvscan,da,dqraw,
+        project ? nullptr : qRstdOptional, project ? nullptr : kRstdOptional,
         cuSeqlensOptional,chunkIndicesOptional,scale,lowerBound,64,safeGate,useGateInKernel,useExp2,stateVFirst,
         useBetaSigmoidInKernel,allowNegEigval,directKv256?layout:(packed?"NTD":"BNSD"),dq,dk,dv,db,dg,dA,dbias,ex,directKv256?layout:"");
     for(auto *x:result)if(!x)return ACLNN_ERR_INNER_NULLPTR;
+    if (groups > 1) {
+        dq = GroupHeads(dq, sharedKey, groups, B*hk, true, ex);
+        dk = GroupHeads(dk, sharedKey, groups, B*hk, true, ex);
+        if (!dq || !dk) return ACLNN_ERR_INNER_NULLPTR;
+    }
+    if (project) {
+        dq = ApplyNormGradient(dq, sharedQ, qRstdOptional, ex);
+        dk = ApplyNormGradient(dk, sharedK, kRstdOptional, ex);
+        if (!dq || !dk) return ACLNN_ERR_INNER_NULLPTR;
+    }
+    if (promote && gateType != DataType::DT_FLOAT) {
+        dg = l0op::Cast(dg, gateType, ex);
+        if (!dg) return ACLNN_ERR_INNER_NULLPTR;
+    }
     if(!directKv256 && (!CopyGradient(tm?SwapHeadToken(dq,packed,ex):dq,dqOut,ex) ||
        !CopyGradient(tm?SwapHeadToken(dk,packed,ex):dk,dkOut,ex) ||
        !CopyGradient(tm?SwapHeadToken(dv,packed,ex):dv,dvOut,ex) ||

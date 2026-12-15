@@ -11,6 +11,15 @@ KV64/128 旧模型精度缓存沿用原有扫描，KV256 路由不变。
 V-first 仅在 ACLNN 边界转置末两轴，内部统一 K-first。h 的块轴和初末状态的
 序列轴保持不变，反向扫描结果 dh0 写入 FP32 临时量后转置给调用方。
 
+分组头按 [B×HK,1,T×K] 的行广播 q/k。Prepare、DHU 和 Finalize 按 HV 处理。
+Finalize 使用已有 FP32 模板生成各头梯度，对 [B×HK,HV/HK,T×K] 的第二轴求和。
+有归一化缓存时按 HK 计算 (grad − hat × sum(grad × hat)) × rstd，
+再转布局和模型 dtype。等头数时省去广播和分组归约。额外 GM 按 HV 线性增长。
+
+非 KV256 变长序列的 Finalize 首次启动写入各梯度和按块参数偏导。第二次
+启动（key 202）只归约 dA、dbias，五个不写入的梯度槽各用一个元素占位，
+避免执行器在布局转换和分组求和前复用首轮梯度的存储。
+
 重算内部 FP32 Q/K 路径用负下界选择有界 sigmoid，用零选择
 −exp(A_log) × softplus(raw_g + dt_bias)。预激活路径仍直接读取累加门控。
 传入 Finalize 的 safe 标记决定导数，参数归约与输入是否存在分开处理。

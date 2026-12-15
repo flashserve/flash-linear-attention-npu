@@ -14,7 +14,8 @@ state_v_first=True 时 h、initial_state、dht、dh0 末两轴均为 [V,K]，
 保存时传真实前向缓存，重算时不传 w/qg/kg/v_new/h，预激活模式仍需传 gk。
 核内 gate 支持 safe 和非 safe。safe 的下界在 [-5,0) 内。A_log 和 dt_bias
 可分别缺省，分别等价于单位缩放和零偏置。dA、dbias 仅在有对应输入时返回。
-KV256 的缓存与路由保持原有约定。
+分组头要求 HV 是 HK 的正整数倍。q/k、归一化辅助量和 dq/dk 使用 HK，
+其余缓存、门控、状态和参数梯度使用 HV。KV256 保持等头数及原缓存和路由。
 
 ## 版本变更：26.9.1 → main / 26.10.0
 
