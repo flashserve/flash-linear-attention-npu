@@ -110,6 +110,7 @@ public:
     using HElementOutput = typename HOutputType_::Element;
     using GElementInput = typename GInputType_::Element;
     using HElementInput = typename HInputType_::Element;
+    using HUpdateElement = typename HUpdateInputType_::Element;
     using FinalStateElement = typename FinalStateType_::Element;
 
     CATLASS_DEVICE
@@ -147,7 +148,7 @@ public:
         AscendC::GlobalTensor<FinalStateElement> finalState,
         AscendC::GlobalTensor<GElementInput> gInput,
         AscendC::GlobalTensor<HElementInput> hInput,
-        AscendC::GlobalTensor<float> hUpdateInput,
+        AscendC::GlobalTensor<HUpdateElement> hUpdateInput,
         AscendC::GlobalTensor<FinalStateElement> initialState,
         uint32_t chunkSize,
         uint32_t kHeadDim,
@@ -175,7 +176,7 @@ public:
         AscendC::GlobalTensor<HElementOutput> hOutputThisSubBlock = hOutput[offsetH];
         AscendC::GlobalTensor<GElementInput> gInputThisSubBlock = gInput;
         AscendC::GlobalTensor<HElementInput> hInputThisSubBlock = hInput[offsetH];
-        AscendC::GlobalTensor<float> hUpdateInputThisSubBlock = hUpdateInput[offsetH];
+        AscendC::GlobalTensor<HUpdateElement> hUpdateInputThisSubBlock = hUpdateInput[offsetH];
         AscendC::GlobalTensor<FinalStateElement> finalStateThisSubBlock = finalState[offsetH];
 
         uint32_t pingpongFlag = isPing ? 0 : pongBaseEvent;
@@ -263,9 +264,25 @@ public:
         }
 
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0 + pingpongFlag);
-        AscendC::DataCopy(hUpdateUbTensor, hUpdateInputThisSubBlock, mActualThisSubBlock * nActual);
+        if constexpr (std::is_same_v<HUpdateElement, bfloat16_t>) {
+            static_assert(std::is_same_v<HElementOutput, bfloat16_t> &&
+                          std::is_same_v<FinalStateElement, float>, "BF16 delta requires FP32 state");
+            // 本槽 BF16 H 快照区已由入口 ID2 等待归还。V2 分时接收 DeltaH，
+            // 再转回原 FP32 更新槽；两者分别为 16/32 KiB，地址互不重叠。
+            // 终块未写 H 时同样等前次 V 读完，随后才允许 MTE2 覆盖该区。
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0 + pingpongFlag);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0 + pingpongFlag);
+            AscendC::DataCopy(hUbTensor, hUpdateInputThisSubBlock, mActualThisSubBlock * nActual);
+        } else {
+            AscendC::DataCopy(hUpdateUbTensor, hUpdateInputThisSubBlock, mActualThisSubBlock * nActual);
+        }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0 + pingpongFlag);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0 + pingpongFlag);
+        if constexpr (std::is_same_v<HUpdateElement, bfloat16_t>) {
+            AscendC::Cast(hUpdateUbTensor, hUbTensor, AscendC::RoundMode::CAST_NONE,
+                          mActualThisSubBlock * nActual);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
         AscendC::Add<float>(hUpdateUbTensor, calcUbTensor, hUpdateUbTensor, mActualThisSubBlock * nActual);
         AscendC::PipeBarrier<PIPE_V>();
 
@@ -1880,7 +1897,8 @@ struct BlockMmadTla {
                       L0C_STAGES == 1 && L1_TILE_M == 128 && L1_TILE_N == 128 &&
                       L1_TILE_K >= 32 && L0_TILE_K >= 32 && L1B_STAGES >= 2 && L0B_STAGES >= 2 &&
                       std::is_same_v<ElementA, bfloat16_t> && std::is_same_v<ElementB, bfloat16_t> &&
-                      std::is_same_v<ElementC, float>, "BT32 BF16 hi/lo C2 contract");
+                      (std::is_same_v<ElementC, float> || std::is_same_v<ElementC, bfloat16_t>) &&
+                      std::is_same_v<ElementAccumulator, float>, "BT32 BF16 hi/lo C2 contract");
         using CopyA = typename TileCopy_::template CopyGmToL1A<TensorA>;
         using CopyB = typename TileCopy_::template CopyGmToL1B<TensorB>;
         using CopyC = typename TileCopy_::template CopyL0CToGm<TensorC>;
@@ -2027,12 +2045,16 @@ template<
     bool USE_EXP2_,
     bool STATE_V_FIRST_,
     bool U_DIAGONAL_CORRECTION_ = false,
-    bool VDECAY_RESIDUAL_ = false
+    bool VDECAY_RESIDUAL_ = false,
+    bool HDELTA_BF16_ = false
 >
 class GDNFwdHKernelPreload {
 public:
     static_assert(!VDECAY_RESIDUAL_ || (U_DIAGONAL_CORRECTION_ && !STATE_V_FIRST_),
                   "Vdecay residual only supports the private BT32 KV-state accuracy path");
+    static_assert(!HDELTA_BF16_ || (VDECAY_RESIDUAL_ &&
+                  std::is_same_v<INPUT_TYPE, bfloat16_t> && std::is_same_v<STATE_TYPE, float> &&
+                  std::is_same_v<WORKSPACE_TYPE, float>), "BF16 delta is a private FP32-state opt-in");
     
     using ArchTag = Arch::AtlasA2;
     using CubeScheduler = typename Catlass::Gemm::Block::BlockSchedulerGdnFwdHPreloadCube;
@@ -2044,7 +2066,8 @@ public:
 
     using HType = Gemm::GemmType<INPUT_TYPE, layout::RowMajor>;
     using VworkType = Gemm::GemmType<WORKSPACE_TYPE, layout::RowMajor>;
-    using HworkType = Gemm::GemmType<WORKSPACE_TYPE, layout::RowMajor>;
+    using HDeltaElement = std::conditional_t<HDELTA_BF16_, bfloat16_t, WORKSPACE_TYPE>;
+    using HworkType = Gemm::GemmType<HDeltaElement, layout::RowMajor>;
     using VType = Gemm::GemmType<INPUT_TYPE, layout::RowMajor>;
     using GType = Gemm::GemmType<G_TYPE, layout::RowMajor>;
     using UElement = std::conditional_t<U_DIAGONAL_CORRECTION_, float, INPUT_TYPE>;
@@ -2060,12 +2083,13 @@ public:
     using BlockMmadWH = Gemm::Block::BlockMmadTla<DispatchPolicyTla, L1TileShapeTla, L0TileShapeTla, INPUT_TYPE, INPUT_TYPE, WORKSPACE_TYPE, void, TileCopyWH>;
 
     // cube 2
-    using TileCopyKV = Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, INPUT_TYPE, layout::ColumnMajor, INPUT_TYPE, layout::RowMajor, WORKSPACE_TYPE, layout::RowMajor>;
-    using BlockMmadKV = Gemm::Block::BlockMmadTla<DispatchPolicyTla, L1TileShapeTla, L0TileShapeTla, INPUT_TYPE, INPUT_TYPE, WORKSPACE_TYPE, void, TileCopyKV>;
+    // 只改变 C2 Fixpipe 的 GM 类型，BF16 输入的 L0C 累加仍为 FP32。
+    using TileCopyKV = Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, INPUT_TYPE, layout::ColumnMajor, INPUT_TYPE, layout::RowMajor, HDeltaElement, layout::RowMajor>;
+    using BlockMmadKV = Gemm::Block::BlockMmadTla<DispatchPolicyTla, L1TileShapeTla, L0TileShapeTla, INPUT_TYPE, INPUT_TYPE, HDeltaElement, void, TileCopyKV>;
 
     // 等待前置策略实例（WAIT_A_BEFORE_LOAD=true）：见本地 MmadPingpongTlaPreload 注释
     using DispatchPolicyKVVFirst = Gemm::MmadPingpongTlaPreload<ArchTag, true, false, 1, false, 2, 2, 2, 2, true>;
-    using BlockMmadKVVFirst = Gemm::Block::BlockMmadTla<DispatchPolicyKVVFirst, L1TileShapeTla, L0TileShapeTla, INPUT_TYPE, INPUT_TYPE, WORKSPACE_TYPE, void, TileCopyKV>;
+    using BlockMmadKVVFirst = Gemm::Block::BlockMmadTla<DispatchPolicyKVVFirst, L1TileShapeTla, L0TileShapeTla, INPUT_TYPE, INPUT_TYPE, HDeltaElement, void, TileCopyKV>;
 
 
     // vec 1
@@ -2085,7 +2109,9 @@ public:
     using ElementH = INPUT_TYPE;
     using ElementV = INPUT_TYPE;
     using ElementVWork = WORKSPACE_TYPE;
-    using ElementHWork = WORKSPACE_TYPE;
+    using ElementHWork = HDeltaElement;
+    // scheduler 的 hWorkOffset 仍以原 FP32 元素计，保持每个 GM 槽的字节起点。
+    static constexpr uint32_t H_WORKSPACE_STRIDE = sizeof(WORKSPACE_TYPE) / sizeof(ElementHWork);
     using ElementInitialState = STATE_TYPE;
     using ElementFinalState = STATE_TYPE;
     
@@ -2476,7 +2502,7 @@ public:
                 }
                 int64_t cube2OffsetVwork = cube2Offsets.vWorkOffset;
                 int64_t cube2OffsetH = cube2Offsets.hWorkOffset;
-                auto tensorHwork = tla::MakeTensor(gmHWorkspace[cube2OffsetH], hworkLayout, Catlass::Arch::PositionGM{});
+                auto tensorHwork = tla::MakeTensor(gmHWorkspace[cube2OffsetH * H_WORKSPACE_STRIDE], hworkLayout, Catlass::Arch::PositionGM{});
                 if constexpr (STATE_V_FIRST_) {
                     // 等价转置式：(k^T@v)^T = v^T@k，A/B 换视角后 L0C 直接
                     // 产出物理 [V,K] 零转置开销。A=Vwork 依赖 V1 输出，
@@ -2630,7 +2656,7 @@ public:
                     gmFinalState[vec2Offsets.finalStateOffset],
                     gmG[vec2Offsets.gOffset],
                     gmH[ENTRY_H_QH_ALIAS ? vec2Offsets.initialStateOffset : vec2Offsets.hSrcOffset],
-                    gmHWorkspace[vec2Offsets.hWorkOffset],
+                    gmHWorkspace[vec2Offsets.hWorkOffset * H_WORKSPACE_STRIDE],
                     gmInitialState[vec2Offsets.finalStateOffset],
                     vec2Offsets.blockTokens, kHeadDim, vHeadDim, vecBlockScheduler.cube2Done,
                     // isPing 按槽位取（同 V1，防流迁移换组断链）
@@ -2671,6 +2697,7 @@ __aicore__ inline constexpr bool FwdHGatedReusable()
 // USE_EXP2 携带 g 域，STATE_V_FIRST 携带状态布局。
 template <typename GateT, typename StateT, bool USE_EXP2, bool STATE_V_FIRST,
           bool U_DIAGONAL_CORRECTION = false, bool VDECAY_RESIDUAL = false,
+          bool HDELTA_BF16 = false,
           class QHProcessor = Catlass::Gemm::Kernel::FwdHNativeQHProcessor>
 __aicore__ inline void RunFwdHGatedReuse(const FwdHKernelArgs &args, GM_ADDR rawV = nullptr,
     GM_ADDR effectiveBeta = nullptr, uint64_t residualLayoutMask = 0, uint32_t publishChunks = 0,
@@ -2678,7 +2705,7 @@ __aicore__ inline void RunFwdHGatedReuse(const FwdHKernelArgs &args, GM_ADDR raw
 {
     using DataT = bfloat16_t;
     using GatedKernel = Catlass::Gemm::Kernel::GDNFwdHKernelPreload<DataT, GateT, StateT, float,
-        USE_EXP2, STATE_V_FIRST, U_DIAGONAL_CORRECTION, VDECAY_RESIDUAL>;
+        USE_EXP2, STATE_V_FIRST, U_DIAGONAL_CORRECTION, VDECAY_RESIDUAL, HDELTA_BF16>;
     __gm__ uint8_t *user = args.workspace;
     ChunkGatedDeltaRuleFwdHTilingData gtiling{};
     gtiling.layout = args.tiling.layout;
@@ -2716,6 +2743,7 @@ __aicore__ inline void RunFwdHGatedReuse(const FwdHKernelArgs &args, GM_ADDR raw
 
 template <typename GateT, typename CompilePolicy, bool STATE_V_FIRST,
           bool U_DIAGONAL_CORRECTION = false, bool VDECAY_RESIDUAL = false,
+          bool HDELTA_BF16 = false,
           class QHProcessor = Catlass::Gemm::Kernel::FwdHNativeQHProcessor>
 __aicore__ inline bool RunFwdHGatedDispatch(const FwdHKernelArgs &args, GM_ADDR rawV = nullptr,
     GM_ADDR effectiveBeta = nullptr, uint64_t residualLayoutMask = 0, uint32_t publishChunks = 0,
@@ -2735,7 +2763,7 @@ __aicore__ inline bool RunFwdHGatedDispatch(const FwdHKernelArgs &args, GM_ADDR 
                 rawV == nullptr || effectiveBeta == nullptr) return false;
         }
         RunFwdHGatedReuse<GateT, GatedStateT, CompilePolicy::USE_EXP2, STATE_V_FIRST,
-            U_DIAGONAL_CORRECTION, VDECAY_RESIDUAL, QHProcessor>(
+            U_DIAGONAL_CORRECTION, VDECAY_RESIDUAL, HDELTA_BF16, QHProcessor>(
                 args, rawV, effectiveBeta, residualLayoutMask, publishChunks, processor);
         return true;
     }

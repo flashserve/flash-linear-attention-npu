@@ -40,11 +40,11 @@ __aicore__ inline void RunChunkFwdHCore(const GDN::FwdHKernelArgs &args, GM_ADDR
     using Policy = GDN::FwdHCompilePolicy<GDN::FwdHGateMode::SCALAR_G, false, true, true>;
     if (t.tokenMajorMask & 1) {
         HDeferredQHProcessor<true> processor(t, user, q);
-        GDN::RunFwdHGatedDispatch<float, Policy, false, true, true>(
+        GDN::RunFwdHGatedDispatch<float, Policy, false, true, true, true>(
             args, v, effectiveBeta, inputLayoutMask, publishChunks, processor);
     } else {
         HDeferredQHProcessor<false> processor(t, user, q);
-        GDN::RunFwdHGatedDispatch<float, Policy, false, true, true>(
+        GDN::RunFwdHGatedDispatch<float, Policy, false, true, true, true>(
             args, v, effectiveBeta, inputLayoutMask, publishChunks, processor);
     }
 }
