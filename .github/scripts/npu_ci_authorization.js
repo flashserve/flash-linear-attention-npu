@@ -22,7 +22,7 @@ function requireDispatchIdentity({ pr, inputs, required = false, rerun = false }
   // merges the current branch and lets Git report any real conflict.
   const expected = { expected_head_sha: pr.head.sha, expected_base_ref: pr.base.ref };
   if (rerun && Object.keys(expected).some((name) => !inputs[name])) {
-    throw new Error('首次手动触发未保存可复用的完整版本输入，不能重新执行 prepare；请新建 Run workflow。');
+    throw new Error('首次手动触发未保存可复用的完整版本输入，不能重新执行 prepare；请新建 Run workflow。已成功 prepare 的 Re-run failed jobs 可继续使用原版本。');
   }
   for (const [name, current] of Object.entries(expected)) {
     if ((required && !inputs[name]) || (inputs[name] && inputs[name] !== current)) {
@@ -121,12 +121,6 @@ async function requireCiAuthorAdmin({ github, context, pr }) {
   }
 }
 
-// Package and default-status jobs only check out this file. Load the review
-// gate only from the trusted NPU dispatcher and prepare jobs.
-async function requireOperatorResolution(args) {
-  return require('./codeowner_approval_gate').requireResolved(args);
-}
-
-module.exports = { USERS_PATH, loadCiUsers, requireAuthorizedCiUser, authorizeCiRequest, requireOperatorResolution,
+module.exports = { USERS_PATH, loadCiUsers, requireAuthorizedCiUser, authorizeCiRequest,
   requireOpenPullRequest, requireProtectedBase, requireDispatchIdentity, selectDispatchInputs,
   hasCiChanges, requireCiAuthorAdmin };

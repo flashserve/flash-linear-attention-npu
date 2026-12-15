@@ -36,7 +36,7 @@ workflow 从表单补标是对遗漏情况的补救；信息缺失、冲突或�
 
 ## 合入检视
 
-PR 合入前仍需要 2 个 approval。GitHub 分支保护和下述指定 Code Owner 检查共同执行合入规则。
+PR 合入前仍需要 2 个 approval。该要求由 GitHub 分支保护原生能力处理，不再设置自定义检视 status。
 
 仓库级 branch ruleset `Code Owners review` 以 `~ALL` 为目标，自动覆盖既有分支和后续新建分支，并启用 required Code Owners review。`.github/CODEOWNERS` 的全仓 Code Owner 池固定为 `@weinachuan`、`@weiwei-612`、`@chen-linxin`、`@Ensley0304`、`@zhangshuolei-hfut`。ABI 敏感路径按 `CODEOWNERS` 末尾的条目指定负责人。下文列出的六条 ABI 敏感路径均由 `@weinachuan`、`@zhangshuolei-hfut` 或 `@Ensley0304` 审批。从已更新分支新建的分支会继承该配置。
 
@@ -46,15 +46,13 @@ required Code Owners review 保证每个 PR 至少获得一名 Code Owner approv
 
 `pull_request_review` 在 fork PR 上使用只读权限上下文，不能直接写审批状态。review 事件先由无写权限的 `codeowner-review-trigger.yml` 记录 PR 编号，再由默认分支上的受信任 `workflow_run` 读取该编号并写回状态。
 
-### DeepSeek 行评与 NPU CI
+### 算子检视行评
 
-对于目标为 `main`、`v26.11.0` 和 `v26.12.0` 的 PR，`FLA Operator Review` 正式发布的每条行评都需由目标分支全仓 `CODEOWNERS` 名单中的一人点击 **Resolve conversation（已解决）**。可以由不同负责人分别确认。其他人误点时，先点 **Unresolve conversation** 重新打开，再请负责人确认。回复“已解决”、推送新提交和讨论变为 outdated 都不能替代确认。
+面向 `main`、`v26.11.0`、`v26.12.0` 的 PR，`FLA Operator Review` 发布的每条行评都需由目标分支全仓 `CODEOWNERS` 中的一位负责人点击 **Resolve conversation（已解决）**。其他人误点后，先重新打开讨论，再请负责人确认。推送新提交和讨论变为 outdated 都不能替代确认。
 
-评论分发和手动运行 NPU CI 的 prepare 阶段均读取 GitHub 最新讨论状态和解决人。未解决、解决人不在名单、讨论缺失或查询失败都会阻止设备任务。已解决只解除行评限制，合入仍需两名指定负责人审批。预览、零行评报告和其他来源的讨论不新增此限制。
+这项要求只影响合入。发布行评前，工作流将 `Code Owner Approval / 2 designated reviewers` 置为 pending。全部确认后仍需满足原有的两人审批要求。预览、零行评报告和其他来源的讨论不新增限制。
 
-发布行评前将现有必需检查 `Code Owner Approval / 2 designated reviewers` 置为 pending。解决或重开讨论不会单独触发 Actions，工作流每 15 分钟安排复查，实际执行可能延迟。需要立即刷新时，打开 **Actions → Code Owner Approval → Run workflow**，选 `main` 并填 PR 编号。重新请求 NPU CI 也会复查。检查刷新前，GitHub 可能仍显示上次结果。若需要即时拦截重新打开的讨论，仓库管理员还应启用 GitHub 的 Require conversation resolution before merging（适用于所有讨论）。
-
-上线时先确认上述检查在目标分支为必需检查。每个目标分支的 `ci.yml` 和配套检查脚本都须包含此变更，才能覆盖手动启动。自动检视使用仓库变量 `ENABLE_OPERATOR_REVIEW=true`。关闭自动检视不会清除既有行评。
+解决或重新打开讨论后，可进入 **Actions → Code Owner Approval → Run workflow**，选择 `main`，填写 PR 编号立即复查。工作流也会每小时安排一次复查。刷新前可能仍显示上次检查结果。
 
 ## ABI 兼容性
 
@@ -103,7 +101,7 @@ PR 合入前，当前 head commit 的 6 个 NPU 状态和自动执行的 `CI 契
 
 默认分支的 [`.github/npu-ci-users.json`](../.github/npu-ci-users.json) 独立维护可触发用户名；仓库读写权限不直接赋予触发权。默认评论分发和新版手动执行均校验初次触发人的名单，PR 自身修改名单不会授予权限。
 
-Actions 重跑权限由 GitHub 平台控制。新版 CI 重跑仍检查 PR 状态及固定 head/base/workflow 版本。目标 workflow 支持完整四个 `expected_*` 输入时，评论触发自动携带快照，版本未变化时可使用 `Re-run all jobs`。新版 Actions 手动首次默认不填快照，此类运行重新执行 prepare 会被拒绝，应新建 `Run workflow`，避免取到新的 head。启用上述行评门禁的目标分支要求设备任务与 prepare 属于同一次尝试，单独重跑失败设备任务会被跳过。请重新发起 `/run-npu-ci` 或新建手动运行，以便复查最新讨论。其他分支仍支持复用已成功的 prepare。
+Actions 重跑权限由 GitHub 平台控制。新版 CI 重跑仍检查 PR 状态及固定 head/base/workflow 版本。目标 workflow 支持完整四个 `expected_*` 输入时，评论触发自动携带快照，版本未变化时可使用 `Re-run all jobs`。新版 Actions 手动首次默认不填快照；此类运行重新执行 prepare（`Re-run all jobs` 或 prepare 失败后重跑）会被拒绝，应新建 `Run workflow`，避免取到新的 head。`Re-run failed jobs` 若复用已成功的 prepare，则可正常重试，设备仍离线检查原固定源码版本，finalize 再检查当前 PR 状态；旧 workflow 的重跑行为保持原样。
 
 默认评论入口和新版 CI 会检查非 Markdown 的 `ci/` 或 `.github/` 变更：只有 PR 创建者（`pr.user.login`）具有该仓库 Admin 权限才允许执行，否则门禁直接失败。PR 作者无需位于 CI 触发名单，初次触发人仍须在名单中：名单内只读用户在新版 CI 中可以触发 Admin 作者的 PR，名单内 Admin 不能替非 Admin 作者放行 CI 修改。文件检测读取完整列表并检查重命名两侧；列表不完整、作者权限读取失败均拒绝。纯 CI 文件变更检测本身不新增编译规则。
 

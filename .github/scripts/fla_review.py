@@ -315,8 +315,8 @@ def report():
         if comments:
             review["comments"] = comments
             review["body"] += (
-                "\n\n每条行评需由目标分支 Code Owner 点击「已解决」后才能启动 NPU CI 和合入。"
-                "其他人误点时，请先重新打开讨论。可通过 Code Owner Approval 手动复查。"
+                "\n\n合入前，每条行评需由目标分支全仓 Code Owner 点击「已解决」。"
+                "其他人误点时，请先重新打开讨论。每小时复查一次，也可手动运行 Code Owner Approval。"
             )
             # GITHUB_TOKEN-created reviews do not trigger the review workflow.
             # Invalidate an earlier success before any new discussion is visible.

@@ -27,7 +27,6 @@ class CiAuthorizationTest(unittest.TestCase):
             "package-dispatch": workflow_script("npu-ci-comment-dispatch.yml", "dispatch-package"),
             "package-guard": workflow_script("package.yml", "guard"),
             "prepare": workflow_script("ci.yml", "prepare", "prepare"),
-            "approval": workflow_script("codeowner-approval.yml", "evaluate"),
             "default": workflow_script("npu-ci-default-status.yml", "mark-not-run"),
             "helper": "result = await auth[settings.method]({github, context, pr, ...settings.args});",
         }
@@ -43,50 +42,23 @@ const pr = {number:527, state:'open', draft:false, changed_files:settings.file_c
   html_url:'https://github.com/example/repo/pull/527',user:{login:settings.author || 'ci-author'},
   base:{ref:settings.base_ref || 'main',sha:'c'.repeat(40)},head:{sha:'a'.repeat(40),repo:{full_name:'example/fork'}},...settings.initial_pr};
 const context = {actor:settings.actor || 'ci-user',serverUrl:'https://github.com',runId:99,runNumber:12,
-  eventName:settings.event || 'workflow_dispatch',
   ref:'refs/heads/main',
   repo:{owner:'example',repo:'repo'},payload:{repository:{default_branch:'main'},
     action:settings.action || 'synchronize',pull_request:pr,issue:{number:pr.number},
     changes:settings.changes,
     comment:{body:settings.command || (settings.entry.startsWith('package-') ? '/package' : '/run-npu-ci quick')},
-    inputs:{pr:527,pr_number:'527',ci_mode:'quick',build_repo:'example/repo',build_sha:'c'.repeat(40),...settings.inputs}}};
+    inputs:{pr_number:'527',ci_mode:'quick',build_repo:'example/repo',build_sha:'c'.repeat(40),...settings.inputs}}};
 const listFiles = () => {};
-const listReviews = () => {};
 const listStatuses = () => {};
 const listComments = () => {};
 let prReads = 0;
 const github = {
-  graphql: async (query, {number, cursor}) => {
-    record('graphql', {number, cursor});
-    if (query.includes('pullRequests(')) {
-      return {repository:{pullRequests:{pageInfo:{hasNextPage:false}, nodes:[{
-        number:pr.number, baseRefName:pr.base.ref,
-        commits:{nodes:[{commit:{status:{context:settings.previous}}}]},
-        reviewThreads:{pageInfo:{hasNextPage:false},nodes:settings.threads[0].map(([id, login]) => ({
-          isResolved:!!login, resolvedBy:login ? {login} : null,
-          comments:{nodes:[{pullRequestReview:{author:{login:'github-actions'},body:settings.reviews[0].body}}]},
-        }))},
-      }]}}};
-    }
-    if (settings.api_error) throw new Error('reviewThreads unavailable');
-    const page = cursor ? 1 : 0;
-    const nodes = (settings.threads[page] || []).map(([id, login]) => ({
-      isResolved: login !== null, resolvedBy: login ? {login} : null,
-      comments:{nodes:[{pullRequestReview:{id}}]},
-    }));
-    return {repository:{pullRequest:{headRefOid:pr.head.sha,baseRefName:pr.base.ref,
-      reviewThreads:{nodes,pageInfo:{hasNextPage:page+1 < settings.threads.length,endCursor:'next'}}}}};
-  },
-  paginate: async (endpoint) => endpoint === listReviews ? settings.reviews || []
-    : endpoint === listFiles ? files : endpoint === listStatuses ? settings.statuses || [] : [],
+  paginate: async (endpoint) => endpoint === listFiles ? files : endpoint === listStatuses ? settings.statuses || [] : [],
   rest:{
-    pulls:{listReviews,listFiles,get:async () => ({data:settings.current_pr || (settings.changed_pr && prReads++ > 0 ? {...pr, head:{sha:'d'.repeat(40)}} : pr)})},
+    pulls:{listFiles,get:async () => ({data:settings.current_pr || (settings.changed_pr && prReads++ > 0 ? {...pr, head:{sha:'d'.repeat(40)}} : pr)})},
     repos:{
       getContent:async (request) => {
         record('content',request);
-        if (request.path === '.github/CODEOWNERS') {
-          return {data:{type:'file',content:require('fs').readFileSync(request.path).toString('base64')}};
-        }
         if (request.path === '.github/npu-ci-users.json') {
           if (settings.list_error) throw new Error('allowlist unavailable');
           return {data:{type:'file',encoding:'base64',content:Buffer.from(JSON.stringify(
@@ -140,7 +112,6 @@ const core = {notice:(payload) => record('notice',payload),warning:(payload) => 
 """.replace("SCRIPT_BODY", scripts[entry])
         env = os.environ.copy()
         env.update(TEST_OPTIONS=json.dumps({"entry":entry, **options}), NPU_CI_AUTH_SCRIPT=str(HELPER),
-                   CODEOWNER_APPROVAL_SCRIPT=str(HELPER.with_name("codeowner_approval_gate.js")),
                    NPU_CI_CHECKS_SCRIPT=str(ROOT / '.github/scripts/npu_ci_checks.js'),
                    NPU_CI_WORKFLOW_SHA=options.get("workflow_sha", "c" * 40),
                    NPU_CI_WORKFLOW_REF=options.get("workflow_ref", options.get("base_ref", "main")), NPU_CI_RUN_ATTEMPT=str(options.get("attempt", 1)))
@@ -151,89 +122,6 @@ const core = {notice:(payload) => record('notice',payload),warning:(payload) => 
 
     def records(self, result, kind):
         return [item["payload"] for item in result["records"] if item["kind"] == kind]
-
-    def operator_case(self, entry, threads, *, count=1, approvals=2, bot="github-actions[bot]", **options):
-        # The review predates the current PR head. New commits must not clear it.
-        reviews = [{"user": {"login": bot}, "node_id": "review1", "state": "COMMENTED",
-                    "body": f"<!-- fla-review:main:{'b' * 40} -->\n<!-- fla-threads:{count} -->"}]
-        reviews.extend({"user": {"login": name}, "state": "APPROVED"}
-                       for name in ["weinachuan", "chen-linxin"][:approvals])
-        return self.run_entry(entry, reviews=reviews, threads=threads, **options)
-
-    def test_operator_threads_block_both_npu_entries_even_with_two_approvals(self):
-        for entry in ("dispatch", "prepare"):
-            for resolver in (None, "", "ci-author", "ci-admin"):
-                with self.subTest(entry=entry, resolver=resolver):
-                    result = self.operator_case(entry, [[["review1", resolver]]])
-                    self.assertEqual(self.records(result, "dispatch"), [])
-                    self.assertNotIn({"name":"should_run","value":"true"}, self.records(result, "output"))
-                    status, = self.records(result, "status")
-                    self.assertEqual(status["state"], "pending")
-                    self.assertIn("DeepSeek", status["description"])
-                    self.assertEqual(status["context"], "Code Owner Approval / 2 designated reviewers")
-                    self.assertTrue(result.get("error") or self.records(result, "failed"))
-
-    def test_owner_resolves_every_page_and_other_discussions_are_ignored(self):
-        for entry in ("prepare", "dispatch"):
-            for ref in ("main", "v26.11.0", "v26.12.0"):
-                with self.subTest(entry=entry, ref=ref):
-                    result = self.operator_case(entry, [[["human", None], ["review1", "ENSLEY0304"]],
-                                                        [["review1", "weiwei-612"]]], count=2, base_ref=ref)
-                    self.assertNotIn("error", result)
-                    self.assertFalse(self.records(result, "failed"))
-                    self.assertEqual(self.records(result, "graphql")[-1]["cursor"], "next")
-                    owners = [p for p in self.records(result, "content") if p["path"] == ".github/CODEOWNERS"]
-                    self.assertEqual([p["ref"] for p in owners], [ref])
-                    self.assertEqual(self.records(result, "status")[0]["state"], "success")
-                    if entry == "dispatch":
-                        self.assertEqual(len(self.records(result, "dispatch")), 1)
-                    else:
-                        self.assertIn({"name":"should_run","value":"true"}, self.records(result, "output"))
-
-    def test_reopened_thread_on_later_page_blocks_again(self):
-        result = self.operator_case("dispatch", [[["review1", "weinachuan"]], [["review1", None]]], count=2)
-        self.assertEqual(self.records(result, "dispatch"), [])
-        self.assertIn("1 条", self.records(result, "status")[0]["description"])
-
-    def test_scheduled_recheck_blocks_reopen_and_restores_after_owner_resolution(self):
-        result = self.operator_case("approval", [[["review1", None]]], event="schedule",
-                                    previous={"state":"SUCCESS", "description":"approved"})
-        pending, = self.records(result, "status")
-        self.assertEqual(pending["state"], "pending")
-        previous = {"state":"PENDING", "description":pending["description"]}
-        same = self.operator_case("approval", [[["review1", "ci-author"]]], event="schedule", previous=previous)
-        self.assertEqual(self.records(same, "status"), [])
-        resolved = self.operator_case("approval", [[["review1", "weinachuan"]]], event="schedule", previous=previous)
-        self.assertEqual(self.records(resolved, "status")[0]["state"], "success")
-
-    def test_manual_approval_rechecks_without_starting_npu(self):
-        result = self.operator_case("approval", [[["review1", "ci-author"]]])
-        self.assertEqual(self.records(result, "status")[0]["state"], "pending")
-        self.assertEqual(self.records(result, "dispatch"), [])
-
-    def test_device_retry_requires_fresh_resolution_check(self):
-        result = self.run_entry("prepare")
-        self.assertIn({"name":"review_attempt","value":"1"}, self.records(result, "output"))
-        jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
-        self.assertIn("needs.prepare.outputs.review_attempt == github.run_attempt", jobs["ascend-npu"]["if"])
-
-    def test_resolved_does_not_replace_two_approvals(self):
-        result = self.operator_case("dispatch", [[["review1", "weinachuan"]]], approvals=1)
-        self.assertEqual(len(self.records(result, "dispatch")), 1)
-        self.assertEqual(self.records(result, "status")[0]["state"], "pending")
-        self.assertIn("1/2", self.records(result, "status")[0]["description"])
-
-    def test_missing_thread_or_query_error_denies_execution(self):
-        for opts in ({"api_error": True}, {"count": 2}):
-            result = self.operator_case("prepare", [[["review1", "weinachuan"]]], **opts)
-            self.assertIn("error", result)
-            self.assertEqual(self.records(result, "status")[0]["state"], "failure")
-
-    def test_untrusted_marker_and_empty_report_do_not_block_npu(self):
-        for opts in ({"bot": "ci-author"}, {"count": 0}):
-            result = self.operator_case("dispatch", [], **opts)
-            self.assertEqual(self.records(result, "graphql"), [])
-            self.assertEqual(len(self.records(result, "dispatch")), 1)
 
     def test_listed_reader_can_dispatch_without_repository_permission_lookup(self):
         for entry in ("dispatch", "package-dispatch", "package-guard"):

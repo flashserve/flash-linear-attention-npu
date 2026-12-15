@@ -9,7 +9,7 @@ on:
         required: true
   # Resolving or reopening a review thread has no native Actions trigger.
   schedule:
-    - cron: '7,22,37,52 * * * *'
+    - cron: '7 * * * *'
   push:
     branches:
       - main

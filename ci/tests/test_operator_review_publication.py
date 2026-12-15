@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import subprocess
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -65,6 +66,7 @@ class OperatorReviewPublicationTest(unittest.TestCase):
         self.assertEqual(status["state"], "pending")
         self.assertEqual(path, "/pulls/17/reviews")
         self.assertIn("<!-- fla-threads:1 -->", payload["body"])
+        self.assertNotIn("启动 NPU CI", payload["body"])
         self.assertEqual(len(payload["comments"]), 1)
 
     def test_preview_writes_nothing_and_zero_comments_do_not_block(self):
@@ -77,3 +79,80 @@ class OperatorReviewPublicationTest(unittest.TestCase):
         self.assertEqual(path, "/pulls/17/reviews")
         self.assertIn("<!-- fla-threads:0 -->", payload["body"])
         self.assertNotIn("comments", payload)
+
+    def test_manual_and_hourly_merge_checks_use_the_published_review(self):
+        review.report()
+        # Pass the actual publication marker to the gate, with a newer PR head.
+        script = r"""
+const assert = require('node:assert/strict');
+const gate = require('./.github/scripts/codeowner_approval_gate');
+const body = require('fs').readFileSync(0, 'utf8');
+const ownerFile = require('fs').readFileSync('.github/CODEOWNERS').toString('base64');
+const pr = {number: 17, state: 'open', base: {ref: 'v26.11.0', sha: 'base'}, head: {sha: 'new'}};
+const bot = {login: 'github-actions[bot]'};
+const review = {node_id: 'skill', user: bot, body, state: 'COMMENTED'};
+const approvals = ['weinachuan', 'chen-linxin'].map(login => ({user: {login}, state: 'APPROVED'}));
+const core = {info() {}, warning() {}, setFailed: assert.fail};
+let resolver, status, previous;
+const github = {
+  rest: {
+    pulls: {get: async () => ({data: pr})},
+    repos: {
+      getContent: async ({ref}) => {
+        assert.equal(ref, pr.base.ref);
+        return {data: {type: 'file', content: ownerFile}};
+      },
+      createCommitStatus: async value => { status = value; },
+    },
+  },
+  paginate: async () => [review, ...approvals],
+  graphql: async (query, {cursor}) => {
+    if (query.includes('pullRequests(')) {
+      const item = {number: 17, baseRefName: pr.base.ref,
+        reviews: {nodes: [{author: bot, body}], pageInfo: {}},
+        commits: {nodes: [{commit: {status: {context: previous}}}]}};
+      return {repository: {pullRequests: {nodes: [item], pageInfo: {}}}};
+    }
+    const thread = {isResolved: !!resolver, resolvedBy: resolver && {login: resolver},
+      comments: {nodes: [{pullRequestReview: {id: cursor ? 'skill' : 'human'}}]}};
+    return {repository: {pullRequest: {headRefOid: pr.head.sha, baseRefName: pr.base.ref,
+      reviewThreads: {nodes: cursor && resolver === 'missing' ? [] : [thread],
+        pageInfo: {hasNextPage: !cursor, endCursor: 'page2'}}}}};
+  },
+};
+async function check(eventName, login, expected) {
+  resolver = login;
+  status = null;
+  await gate.run({github, core, context: {eventName, payload: {}}, pullNumber: 17});
+  assert.equal(status?.state, expected);
+  if (status) {
+    assert.equal(status.context, gate.STATUS_CONTEXT);
+    previous = {...status, state: status.state.toUpperCase()};
+  }
+}
+(async () => {
+  await check('workflow_dispatch', null, 'pending');
+  await check('workflow_dispatch', 'pr-author', 'pending');
+  await check('schedule', 'ENSLEY0304', 'success');
+  await check('schedule', 'ENSLEY0304', undefined); // unchanged
+  await check('schedule', null, 'pending'); // reopened
+  await assert.rejects(check('workflow_dispatch', 'missing', 'failure'));
+  assert.equal(status.state, 'failure');
+  review.user = {login: 'pr-author'}; // copied marker
+  await check('workflow_dispatch', null, 'success');
+  review.user = bot;
+  approvals.pop();
+  await check('workflow_dispatch', 'weinachuan', 'pending');
+  assert.match(status.description, /1\/2/);
+})().catch(error => {console.error(error); process.exitCode = 1;});
+"""
+        result = subprocess.run(
+            ["node", "-e", script],
+            cwd=ROOT,
+            check=False,
+            input=self.posts[1][1]["body"],
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)

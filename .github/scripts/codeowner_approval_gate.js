@@ -132,14 +132,6 @@ function operatorReviews(reviews) {
   return expected;
 }
 
-function isConfirmed(thread, owners) {
-  return thread.isResolved === true && owners.has(normalizeLogin(thread.resolvedBy?.login));
-}
-
-function resolutionMessage(blocked) {
-  return blocked ? `DeepSeek 有 ${blocked} 条行评须由目标分支 Code Owner 点「已解决」。他人已解决的请先重新打开。` : '';
-}
-
 async function checkThreads({ github, context, pr, reviews, allowedOwners }) {
   if (!REVIEW_TARGETS.has(pr.base.ref)) return '';
   const expected = operatorReviews(reviews);
@@ -172,7 +164,7 @@ async function checkThreads({ github, context, pr, reviews, allowedOwners }) {
       const id = thread.comments.nodes[0]?.pullRequestReview?.id;
       if (!expected.has(id)) continue;
       expected.set(id, expected.get(id) - 1);
-      if (!isConfirmed(thread, owners)) blocked++;
+      if (thread.isResolved !== true || !owners.has(normalizeLogin(thread.resolvedBy?.login))) blocked++;
     }
     if (pageInfo.hasNextPage && !pageInfo.endCursor) throw new Error('DeepSeek 行评分页信息不完整。');
     cursor = pageInfo.hasNextPage ? pageInfo.endCursor : null;
@@ -180,29 +172,20 @@ async function checkThreads({ github, context, pr, reviews, allowedOwners }) {
   if ([...expected.values()].some(count => count !== 0)) {
     throw new Error('DeepSeek 行评数量不符，无法确认所有讨论均已解决。');
   }
-  return resolutionMessage(blocked);
+  return blocked ? `DeepSeek 有 ${blocked} 条行评须由目标分支 Code Owner 点「已解决」。他人已解决的请先重新打开。` : '';
 }
 
-async function listReviews(github, context, number) {
-  return github.paginate(github.rest.pulls.listReviews, {
-    ...context.repo, pull_number: number, per_page: 100,
-  });
-}
-
-async function evaluatePullRequest({ github, context, core, pullNumber, previous, ciPr }) {
-  const pr = ciPr || (await github.rest.pulls.get({
+async function evaluatePullRequest({ github, context, core, pullNumber, previous }) {
+  const { data: pr } = await github.rest.pulls.get({
     ...context.repo,
     pull_number: pullNumber,
-  })).data;
+  });
   if (pr.state !== 'open' || pr.merged || pr.merged_at) {
-    if (ciPr) throw new Error('PR 已关闭，拒绝启动 NPU CI。');
     core.info(`PR #${pr.number} 已关闭或合入，跳过状态写入。`);
     return;
   }
 
   try {
-    const reviews = await listReviews(github, context, pr.number);
-    if (ciPr && !operatorReviews(reviews).size) return '';
     const { data: codeownersFile } = await github.rest.repos.getContent({
       ...context.repo,
       path: CODEOWNERS_PATH,
@@ -220,6 +203,11 @@ async function evaluatePullRequest({ github, context, core, pullNumber, previous
     ).toString('utf8');
     const allowedOwners = parseCodeowners(codeownersText);
 
+    const reviews = await github.paginate(github.rest.pulls.listReviews, {
+      ...context.repo,
+      pull_number: pr.number,
+      per_page: 100,
+    });
     const approvedOwners = computeActiveApprovals(reviews, allowedOwners);
     const blocked = await checkThreads({ github, context, pr, reviews, allowedOwners });
 
@@ -228,9 +216,7 @@ async function evaluatePullRequest({ github, context, core, pullNumber, previous
       pull_number: pr.number,
     });
     if (current.head.sha !== pr.head.sha || current.base.sha !== pr.base.sha ||
-        current.base.ref !== pr.base.ref || current.state !== 'open' ||
-        (ciPr && current.draft)) {
-      if (ciPr) throw new Error('PR 状态已变化，拒绝启动 NPU CI。');
+        current.base.ref !== pr.base.ref || current.state !== 'open') {
       core.info(`PR #${pr.number} 在检查过程中更新，等待新事件重新计算。`);
       return;
     }
@@ -255,7 +241,6 @@ async function evaluatePullRequest({ github, context, core, pullNumber, previous
         github, context, core, sha: current.head.sha, prUrl: current.html_url, state, description,
       });
     }
-    return blocked;
   } catch (error) {
     const description = truncateDescription(`审批策略检查失败：${error.message}`);
     if (previous?.state === 'FAILURE' && previous.description === description) throw error;
@@ -274,15 +259,6 @@ async function evaluatePullRequest({ github, context, core, pullNumber, previous
     }
     throw error;
   }
-}
-
-// Starting NPU CI does not require two approvals. Only operator discussions
-// block execution. Recompute the required merge status from the same snapshot.
-async function requireResolved({ github, context, core, pr }) {
-  if (!REVIEW_TARGETS.has(pr.base.ref)) return false;
-  const blocked = await evaluatePullRequest({ github, context, core, ciPr: pr });
-  if (blocked) throw new Error(blocked);
-  return true;
 }
 
 function getPushTargetBranch(context) {
@@ -306,25 +282,8 @@ async function listOpenPullNumbers({ github, context, base }) {
   return pulls.map((pull) => pull.number);
 }
 
-// Batch lookups select candidates only. Avoid several REST calls per PR every
-// 15 minutes when the conversations have not changed. Always re-read complete
-// reviews and the current target's CODEOWNERS before writing a decision.
-function needsRefresh(pr, previous) {
-  if (pr.reviewThreads.pageInfo.hasNextPage) return true;
-  const owners = new Set(EXPECTED_CODEOWNERS.map(normalizeLogin));
-  const threads = pr.reviewThreads.nodes.filter(thread => {
-    const review = thread.comments.nodes[0]?.pullRequestReview;
-    return ['github-actions', 'github-actions[bot]'].includes(review?.author?.login) &&
-      REVIEW_MARKER.test(review.body);
-  });
-  if (previous?.description?.includes('DeepSeek')) {
-    const blocked = threads.filter(thread => !isConfirmed(thread, owners)).length;
-    return previous.state !== 'PENDING' || previous.description !== resolutionMessage(blocked);
-  }
-  return threads.length > 0 && (!previous || previous.state === 'FAILURE' ||
-    threads.some(thread => !isConfirmed(thread, owners)));
-}
-
+// Discover candidates in batches. The same complete check handles manual and
+// hourly runs, including reviews on older commits and reopened discussions.
 async function refreshDiscussions({ github, context, core }) {
   let cursor = null;
   do {
@@ -334,11 +293,8 @@ async function refreshDiscussions({ github, context, core }) {
           pullRequests(first: 25, states: OPEN, after: $cursor) {
             nodes {
               number baseRefName
-              reviewThreads(first: 25) {
-                nodes {
-                  isResolved resolvedBy { login }
-                  comments(first: 1) { nodes { pullRequestReview { author { login } body } } }
-                }
+              reviews(first: 50) {
+                nodes { author { login } body }
                 pageInfo { hasNextPage }
               }
               commits(last: 1) { nodes { commit { status { context(name: $status) { state description } } } } }
@@ -351,7 +307,10 @@ async function refreshDiscussions({ github, context, core }) {
     for (const pr of nodes) {
       if (!REVIEW_TARGETS.has(pr.baseRefName)) continue;
       const previous = pr.commits.nodes[0]?.commit.status?.context;
-      if (!needsRefresh(pr, previous)) continue;
+      const marked = pr.reviews.nodes.some(review =>
+        ['github-actions', 'github-actions[bot]'].includes(review.author?.login) &&
+        REVIEW_MARKER.test(review.body) && !review.body.includes('<!-- fla-threads:0 -->'));
+      if (!marked && !pr.reviews.pageInfo.hasNextPage && !previous?.description?.includes('DeepSeek')) continue;
       try {
         await evaluatePullRequest({ github, context, core, pullNumber: pr.number, previous });
       } catch (error) {
@@ -409,7 +368,6 @@ module.exports = {
   REQUIRED_APPROVALS,
   EXPECTED_CODEOWNERS,
   parseCodeowners,
-  requireResolved,
   computeActiveApprovals,
   getTargetBranchRef,
   parsePullNumber,
