@@ -1,59 +1,9 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """VDN from per-frame means and projected text inputs (inference, FP32 Newton)."""
 
-import json
-import os
-import subprocess
-import sys
-from functools import lru_cache
-from pathlib import Path
-
 import torch
 
 from . import _pipeline
-from ._newton import schedule
-
-
-@lru_cache(maxsize=128)
-def _host_tables(frames, heads, width, length, soc, tile, tokens):
-    # OPP stores the active SoC in process-global state. Isolate it from model execution.
-    worker = Path(__file__).with_name("_frontend_tiling.py")
-    result = subprocess.run(
-        [sys.executable, str(worker), *map(str, (frames, heads, width, length, soc, tile, tokens))],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode:
-        return None
-    return json.loads(result.stdout.strip().splitlines()[-1])
-
-
-@lru_cache(maxsize=16)
-def _device_tables(device, stream, frames, heads, width, length, soc, tile, tokens):
-    tables = _host_tables(frames, heads, width, length, soc, tile, tokens)
-    if tables is None:
-        return None
-    return tuple(
-        torch.frombuffer(bytearray.fromhex(t), dtype=torch.uint8).to(device)
-        if t
-        else torch.empty(0, device=device, dtype=torch.uint8)
-        for t in tables
-    )
-
-
-@lru_cache(maxsize=32)
-def _device_soc(device):
-    soc = torch.npu.get_device_name(device)
-    stamp = Path(__file__).with_name("frontend.version")
-    runtime = Path(os.getenv("ASCEND_HOME_PATH", "")) / "compiler/version.info"
-    if (
-        soc.startswith("Ascend910B")
-        and stamp.is_file()
-        and runtime.is_file()
-        and stamp.read_text().strip() in runtime.read_text().splitlines()
-    ):
-        return soc
-    return None
 
 
 def _fits_text_layout(tensor, *, key_or_value):
@@ -162,10 +112,8 @@ def vdn_forward_from_features(
     length = 0 if text_k is None else text_k.shape[0]
     if length > 65536:
         raise ValueError("VDN text length must be <= 65536")
-    bound = length * (33 / 32) if length > 4096 else length
-    steps = schedule(bound)[1] if length else 0
 
-    if not _pipeline._HAS_KERNEL:
+    if not _pipeline._dynamic_available():
         raise RuntimeError("the 910B VDN pipeline payload is unavailable")
     if "910B" not in torch.npu.get_device_name(q.device):
         raise RuntimeError("VDN requires an Ascend 910B device")
@@ -196,13 +144,6 @@ def vdn_forward_from_features(
 
         bias = dt_bias.view(-1)
         tile = _pipeline._panel_size(q, frame_tile, bool(short_conv))
-        tables = None
-        soc = _device_soc(q.device)
-        if soc is not None:
-            stream = torch.npu.current_stream(q.device).stream_id
-            tables = _device_tables(q.device, stream, f, h, frame_mean.shape[1], length, soc, tile, s)
-        if tables is None:
-            tables = (torch.empty(0, device=q.device, dtype=torch.uint8),) * 5
         alpha = torch.empty((f, h, d), dtype=torch.float32, device=q.device)
         state = alpha.new_empty((h, d, d)) if length else None
         frontend = (
@@ -214,10 +155,8 @@ def vdn_forward_from_features(
             tk,
             tv,
             tb,
-            *tables[:3],
             frame_mean.shape[1],
             length,
-            steps,
         )
         return _pipeline.forward(
             q,
@@ -231,5 +170,4 @@ def vdn_forward_from_features(
             frame_size=frame_size,
             frame_tile=tile,
             frontend=frontend,
-            grams=tables[3:],
         )

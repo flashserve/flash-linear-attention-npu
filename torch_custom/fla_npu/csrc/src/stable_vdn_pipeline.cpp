@@ -21,7 +21,7 @@ inline void check_same_npu(const fla_npu_stable::stable::TensorMeta& first,
 constexpr const char* feature_schema =
     "npu_vdn_pipeline_from_features_dynamic(Tensor q, Tensor k, Tensor v, Tensor beta, Tensor(a!) alpha, "
     "Tensor bounds, Tensor(a!) text, Tensor k_sp, Tensor k_tm, Tensor v_sp, Tensor v_tm, "
-    "Tensor conv_t, Tensor gram_a_t, Tensor gram_b_t, Tensor(a!) packed, Tensor(a!) filter_buf, "
+    "Tensor conv_offsets, Tensor(a!) packed, Tensor(a!) filter_buf, "
     "Tensor(a!) conv_out, Tensor(a!) panel, Tensor(a!) k_time, Tensor(a!) v_time, Tensor(a!) key, "
     "Tensor(a!) value, Tensor(a!) query, Tensor(a!) k32, Tensor(a!) wk32, Tensor(a!) gram_a, "
     "Tensor(a!) b16, Tensor(a!) b32, Tensor(a!) system_matrix, Tensor(a!) first, Tensor(a!) inv, "
@@ -29,8 +29,7 @@ constexpr const char* feature_schema =
     "Tensor(a!) prefix, Tensor(a!) suffix, Tensor(a!) logs_tmp, Tensor(a!) logs, Tensor(a!) state, "
     "Tensor(a!) out, int grid_h, int grid_w, int frame_tile, int steps, bool conv, bool seed, "
     "int stream, int cores, Tensor frame_mean, Tensor down_w, Tensor up_w, Tensor dt_bias, "
-    "Tensor a_log, Tensor text_k, Tensor text_v, Tensor text_beta, Tensor down_tile, Tensor up_tile, "
-    "Tensor text_tile, int width, int length, int text_steps) -> ()";
+    "Tensor a_log, Tensor text_k, Tensor text_v, Tensor text_beta, int width, int length, int text_steps) -> ()";
 void* load_kernel(const char* symbol) {
   Dl_info info{};
   if (!dladdr(reinterpret_cast<void*>(&load_kernel), &info) || !info.dli_fname)
@@ -48,7 +47,9 @@ void* load_kernel(const char* symbol) {
 void launch(StableIValue* stack, uint64_t inputs, uint64_t outputs) {
   using namespace fla_npu_stable::stable;
   using torch::stable::Tensor;
-  if (inputs != BufferCount + 8 + 14 || outputs != 0)
+  constexpr int first = BufferCount + 8;
+  constexpr int frontendInputs = 8;
+  if (inputs != first + frontendInputs + 3 || outputs != 0)
     throw std::invalid_argument("invalid VDN pipeline schema");
   const auto axis0 = unbox<int64_t>(stack[BufferCount]), axis1 = unbox<int64_t>(stack[BufferCount + 1]);
   Tensor query = unbox<Tensor>(stack[Q]);
@@ -70,10 +71,9 @@ void launch(StableIValue* stack, uint64_t inputs, uint64_t outputs) {
   const auto tokens = gh * gw;
   const auto fh = f * h, rows = fh * tokens, features = rows * dim, matrices = fh * square;
   const auto bank = (f + 1) * h * square;
-  constexpr int first = BufferCount + 8;
-  const int64_t width = unbox<int64_t>(stack[first + 11]);
-  const int64_t length = unbox<int64_t>(stack[first + 12]);
-  const int64_t iterations = unbox<int64_t>(stack[first + 13]);
+  const int64_t width = unbox<int64_t>(stack[first + frontendInputs]);
+  const int64_t length = unbox<int64_t>(stack[first + frontendInputs + 1]);
+  const int64_t iterations = unbox<int64_t>(stack[first + frontendInputs + 2]);
   if (width < 1 || width > 65536 || length < 0 || length > 65536 || seed != (length > 0) || iterations < 0 ||
       iterations > 32)
     throw std::invalid_argument("invalid VDN frontend geometry");
@@ -85,6 +85,8 @@ void launch(StableIValue* stack, uint64_t inputs, uint64_t outputs) {
   const int64_t volume = std::max(panel * h * tokens * dim, length * dim);
   const int64_t key = std::max(volume, (f + dim) * width + h * square + h * dim + h + 40);
   const int64_t filter = conv ? h * 8 * 25 * 256 : 0;
+  const bool cubeConv = conv && tokens <= 7792;  // Match _uses_cube_conv in _pipeline.py.
+  const int64_t offsetBytes = cubeConv ? 4 * (6480 + 8192) : 0;
   const std::array<int64_t, BufferCount> counts = {features,
                                                    features,
                                                    features,
@@ -96,9 +98,7 @@ void launch(StableIValue* stack, uint64_t inputs, uint64_t outputs) {
                                                    conv ? h * dim * 5 : 0,
                                                    conv ? h * dim * 25 : 0,
                                                    conv ? h * dim * 5 : 0,
-                                                   256 + 4 * (6480 + 8192),
-                                                   512,
-                                                   512,
+                                                   offsetBytes,
                                                    std::max(planes, length * h),
                                                    filter,
                                                    planes,
@@ -128,11 +128,11 @@ void launch(StableIValue* stack, uint64_t inputs, uint64_t outputs) {
                                                    features};
   const int bf = aoti_torch_dtype_bfloat16(), fp = aoti_torch_dtype_float32();
   const int u8 = aoti_torch_dtype_uint8(), i64 = aoti_torch_dtype_int64();
-  const std::array<int, BufferCount> types = {bf, bf, bf, bf, fp, i64, fp, bf, bf, bf, bf, u8, u8, u8,
+  const std::array<int, BufferCount> types = {bf, bf, bf, bf, fp, i64, fp, bf, bf, bf, bf, u8,
                                               bf, bf, bf, bf, bf, bf,  bf, bf, bf, fp, fp, fp, bf, fp,
                                               fp, fp, fp, fp, fp, fp,  fp, fp, fp, fp, fp, bf, bf};
   std::vector<Tensor> owners;
-  owners.reserve(BufferCount + 11);
+  owners.reserve(BufferCount + frontendInputs);
   std::array<void*, BufferCount> ptrs{}, bases{};
   TensorMeta anchor;
   for (int i = 0; i < BufferCount; ++i) {
@@ -163,15 +163,14 @@ void launch(StableIValue* stack, uint64_t inputs, uint64_t outputs) {
     if (i >= Packed && std::find(bases.begin(), bases.begin() + i, bases[i]) != bases.begin() + i)
       throw std::invalid_argument("overlapping VDN workspace");
   }
-  std::array<void*, 11> extra{};
+  std::array<void*, frontendInputs> extra{};
   std::array<int, 6> strides{};
   int alphaBf16 = 0;
   {
-    std::array<int64_t, 11> sizes{f * width,        128 * width,      h * 128 * 128, h * 128, h,
-                                  length * h * 128, length * h * 128, length * h,    256,     256,
-                                  length ? 512 : 0};
+    const std::array<int64_t, frontendInputs> sizes{
+        f * width, 128 * width, h * square, h * dim, h, length * h * dim, length * h * dim, length * h};
 
-    for (int j = 0; j < 11; ++j) {
+    for (int j = 0; j < frontendInputs; ++j) {
       owners.push_back(unbox<Tensor>(stack[first + j]));
       const auto m = meta_of(owners.back());
       check_same_npu(anchor, m);
@@ -179,10 +178,10 @@ void launch(StableIValue* stack, uint64_t inputs, uint64_t outputs) {
       for (auto n : m.sizes) nelem *= n;
       const bool castWeight = j < 5 && m.scalar_type == bf;
       if (castWeight) alphaBf16 |= 1 << j;
-      const int wanted = j < 5 ? (castWeight ? bf : fp) : (j < 8 ? bf : u8);
+      const int wanted = j < 5 && !castWeight ? fp : bf;
       bool validLayout = m.contiguous;
       int64_t span = nelem;
-      if (nelem && j >= 5 && j <= 7) {
+      if (nelem && j >= 5) {
         const auto shape = j == 7 ? std::vector<int64_t>{h, length} : std::vector<int64_t>{length, h, dim};
         if (m.sizes != shape) throw std::invalid_argument("invalid text layout");
         validLayout = true;
@@ -208,9 +207,6 @@ void launch(StableIValue* stack, uint64_t inputs, uint64_t outputs) {
           strides[(j - 5) * 2 + 1] = headStride;
         }
       }
-      if (j == 8 && nelem == 0) sizes[8] = sizes[9] = sizes[10] = 0;
-      if (j == 8 && nelem && (length > 4096 || length > panel * tokens))
-        throw std::invalid_argument("text exceeds batched frontend scratch");
       if (!validLayout || m.scalar_type != wanted || nelem != sizes[j] || m.storage_offset < 0 ||
           m.storage_numel - m.storage_offset < span)
         throw std::invalid_argument("invalid VDN frontend buffer " + std::to_string(j));

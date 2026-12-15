@@ -24,7 +24,7 @@ REPO_ROOT = SETUP_DIR.parents[1]
 PACKAGE_DIR = SETUP_DIR / "fla_npu"
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 from fla_npu_artifacts import (  # noqa: E402
-    get_distribution_name, get_package_version, get_soc, get_wheel_build_tag,
+    get_distribution_name, get_package_version, get_wheel_build_tag,
     get_wheel_platform_tag,
 )
 from stable_build_policy import (  # noqa: E402
@@ -47,10 +47,9 @@ class CleanBuildPy(_build_py):
         if built_package_dir.exists():
             shutil.rmtree(built_package_dir)
         super().run()
-        if get_soc() == "ascend910b":
-            from build_vdn_pipeline import stage_vdn_pipeline
+        from build_vdn_pipeline import stage_vdn_pipeline
 
-            stage_vdn_pipeline(REPO_ROOT, built_package_dir, Path(self.build_lib).parent / "vdn_pipeline")
+        stage_vdn_pipeline(REPO_ROOT, built_package_dir, Path(self.build_lib).parent / "vdn_pipeline")
         from build_layer_manifest import write_layer_manifest
         write_layer_manifest(built_package_dir)
         writer = runpy.run_path(str(REPO_ROOT / "scripts/package/ops_transformer/scripts/finalize_wheel_opp.py"))

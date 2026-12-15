@@ -14,8 +14,12 @@ using namespace AscendC;
 using namespace Catlass;
 
 #if defined(__DAV_CUBE__)
+// Each job owns an output rectangle and accumulates the entire K dimension
+// in FP32. Two L1 banks each stage up to four L0 steps.
+// Independent release events let MTE2 start the next transfer as soon as
+// MTE1 consumes a bank, without waiting for the product or the writeback.
 template <typename T, bool leftT, bool rightT>
-__aicore__ inline void Matrix(GM_ADDR ap, GM_ADDR bp, GM_ADDR cp, int batch, int m, int n, int k)
+__aicore__ inline void Matrix(GM_ADDR ap, GM_ADDR bp, GM_ADDR cp, int batch, int m, int n, int k, bool ordered = false)
 {
     using LA = typename std::conditional<leftT, layout::ColumnMajor, layout::RowMajor>::type;
     using LB = typename std::conditional<rightT, layout::ColumnMajor, layout::RowMajor>::type;
@@ -27,9 +31,16 @@ __aicore__ inline void Matrix(GM_ADDR ap, GM_ADDR bp, GM_ADDR cp, int batch, int
     using BM = typename Copy::CopyL1ToL0B::LayoutSrc;
     using AL = typename Copy::CopyL1ToL0A::LayoutDst;
     using BL = typename Copy::CopyL1ToL0B::LayoutDst;
+    constexpr int side = 128, kStep = 256 / sizeof(T), kPanel = 4 * kStep;
+    constexpr int l1Size = side * kPanel, l0Size = side * kStep;
+    static_assert(4 * l1Size * sizeof(T) <= Arch::AtlasA2::L1_SIZE);
+    static_assert(2 * l0Size * sizeof(T) <= Arch::AtlasA2::L0A_SIZE);
+    static_assert(2 * l0Size * sizeof(T) <= Arch::AtlasA2::L0B_SIZE);
+    static_assert(2 * side * side * sizeof(float) <= Arch::AtlasA2::L0C_SIZE);
+
     Arch::Resource<Arch::AtlasA2> resource;
     auto a = resource.l1Buf.template GetBufferByByte<T>(0);
-    auto b = resource.l1Buf.template GetBufferByByte<T>(65536);
+    auto b = resource.l1Buf.template GetBufferByByte<T>(2 * l1Size * sizeof(T));
     auto a0 = resource.l0ABuf.template GetBufferByByte<T>(0);
     auto b0 = resource.l0BBuf.template GetBufferByByte<T>(0);
     auto c0 = resource.l0CBuf.template GetBufferByByte<float>(0);
@@ -44,35 +55,112 @@ __aicore__ inline void Matrix(GM_ADDR ap, GM_ADDR bp, GM_ADDR cp, int batch, int
     bG.SetGlobalBuffer((__gm__ T *)bp);
     cG.SetGlobalBuffer((__gm__ T *)cp);
     SetHF32Mode(false);
-    const int mt = (m + 31) / 32, nt = (n + 63) / 64;
-    for (int job = GetBlockIdx(); job < batch * mt * nt; job += GetBlockNum()) {
-        const int j = job / (mt * nt), r = (job / nt % mt) * 32, col = (job % nt) * 64;
-        const uint32_t rows = m - r < 32 ? m - r : 32, cols = n - col < 64 ? n - col : 64;
-        for (int off = 0; off < k; off += 32) {
-            const uint32_t count = k - off < 32 ? k - off : 32;
+    // Use whole Gram matrices when the batch fills the grid. Smaller
+    // batches share a matrix across cores by splitting the output only.
+    const int workers = GetBlockNum();
+    // Split along N when a full and a half-width operand no longer
+    // fit together in L1. FP32 can also divide M for more parallelism.
+    const bool project = rightT && k > side;
+    const bool stripe = leftT && sizeof(T) == 2 && 2 * batch < workers &&
+                        int64_t(side + side / 2) * k * sizeof(T) > Arch::AtlasA2::L1_SIZE;
+    const bool narrow = leftT && 4 * batch < workers && (sizeof(T) == 2 ? stripe : k > 2 * kPanel);
+    const bool thirds = 3 * batch <= workers && 4 * batch > workers;
+    int tileM = rightT ? (project ? 16 : 32) : (stripe || batch >= workers ? side : 64);
+    int tileN = rightT ? (project ? 48 : 64) : tileM;
+    int step = project ? side : (narrow || stripe ? kStep : kPanel);
+    if (narrow) {
+        tileN = sizeof(T) == 2 || 16 * batch <= workers ? 16 : 32;
+        // If the final L0 step is a half tile, use equal-depth panels.
+        // Doubling M and halving N keeps the same job count.
+        constexpr int block = 32 / sizeof(T);
+        const int alignedK = ((k + block - 1) / block) * block;
+        if (tileN == 32 && alignedK % kStep == kStep / 2) {
+            tileM = side;
+            tileN = 16;
+            step = kStep / 2;
+        }
+    } else if (stripe)
+        tileN = thirds ? 48 : 32;
+    const int chunks = (k - 1) / step + 1;
+    const int mt = (m + tileM - 1) / tileM, nt = (n + tileN - 1) / tileN;
+    const int jobs = batch * mt * nt;
+    if (GetBlockIdx() >= jobs)
+        return;
+    for (int i = 0; i < 2; ++i) {
+        SetFlag<HardEvent::MTE1_MTE2>(i);
+        SetFlag<HardEvent::M_MTE1>(i);
+        SetFlag<HardEvent::FIX_M>(i);
+    }
+    int panel = 0, slot = 0, bank = 0;
+    for (int job = GetBlockIdx(); job < jobs; job += workers) {
+        const int j = job / (mt * nt), r = (job / nt % mt) * tileM, col = (job % nt) * tileN;
+        const uint32_t rows = m - r < tileM ? m - r : tileM;
+        const uint32_t cols = n - col < tileN ? n - col : tileN;
+        auto acc = c0[bank * side * side];
+        // Neighboring rows or columns traverse K in opposite directions.
+        // Pair origins are evenly spaced to avoid synchronized weight reads.
+        const int groups = project ? mt : (stripe || narrow ? nt : 1);
+        const int group = project ? r / tileM : col / tileN;
+        const int pairs = groups < 2 ? 1 : groups / 2;
+        const bool rotate = !ordered && groups >= 4 && groups <= workers && pairs <= chunks;
+        const bool reverse = rotate && (group & 1);
+        const int origin = rotate ? chunks / pairs * ((group / 2) % pairs) : 0;
+        for (int i = 0; i < chunks; ++i) {
+            const int index = origin + (reverse ? chunks - 1 - i : i);
+            const int off = (index < chunks ? index : index - chunks) * step;
+            const uint32_t count = k - off < step ? k - off : step;
             auto la = AM::template MakeLayout<T>(rows, count);
             auto lb = BM::template MakeLayout<T>(count, cols);
             auto aoff = int64_t(j) * m * k + (leftT ? int64_t(off) * m + r : int64_t(r) * k + off);
             auto boff = int64_t(j) * n * k + (rightT ? int64_t(col) * k + off : int64_t(off) * n + col);
-            inA(a, aG[aoff], la, LA{rows, count, leftT ? m : k});
-            inB(b, bG[boff], lb, LB{count, cols, rightT ? k : n});
-            PipeBarrier<PIPE_ALL>();
-            loadA(a0, a, AL::template MakeLayout<T>(rows, count), la);
-            loadB(b0, b, BL::template MakeLayout<T>(count, cols), lb);
-            PipeBarrier<PIPE_ALL>();
-            // Use the GEMM fractal layout even for a one-row tail on A2.
-            mm(c0, a0, b0, rows == 1 ? 16 : rows, cols, count, off == 0, 0);
-            PipeBarrier<PIPE_ALL>();
+            auto a1 = a[panel * l1Size], b1 = b[panel * l1Size];
+            WaitFlag<HardEvent::MTE1_MTE2>(panel);
+            inA(a1, aG[aoff], la, LA{rows, count, leftT ? m : k});
+            SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+            inB(b1, bG[boff], lb, LB{count, cols, rightT ? k : n});
+            SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID1);
+            WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+            for (uint32_t p = 0; p < count; p += kStep) {
+                const uint32_t depth = count - p < kStep ? count - p : kStep;
+                auto left = a0[slot * l0Size], right = b0[slot * l0Size];
+                WaitFlag<HardEvent::M_MTE1>(slot);
+                loadA(left, a1[la.GetOffset(MatrixCoord{0, p})], AL::template MakeLayout<T>(rows, depth), la);
+                if (p == 0)
+                    WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID1);
+                loadB(right, b1[lb.GetOffset(MatrixCoord{p, 0})], BL::template MakeLayout<T>(depth, cols), lb);
+                if (p + kStep >= count)
+                    SetFlag<HardEvent::MTE1_MTE2>(panel);
+                SetFlag<HardEvent::MTE1_M>(slot);
+                const bool first = i == 0 && p == 0;
+                if (first)
+                    WaitFlag<HardEvent::FIX_M>(bank);
+                WaitFlag<HardEvent::MTE1_M>(slot);
+                // Use a full GEMM fractal for the A2 single-row tail.
+                mm(acc, left, right, rows == 1 ? 16 : rows, cols, depth, first, 0);
+                SetFlag<HardEvent::M_MTE1>(slot);
+                slot ^= 1;
+            }
+            panel ^= 1;
         }
         auto lc = layout::zN::MakeLayoutInL0C(MakeCoord(rows, cols));
-        save(cG[(int64_t(j) * m + r) * n + col], c0, layout::RowMajor{rows, cols, n}, lc);
-        PipeBarrier<PIPE_ALL>();
+        SetFlag<HardEvent::M_FIX>(bank);
+        WaitFlag<HardEvent::M_FIX>(bank);
+        save(cG[(int64_t(j) * m + r) * n + col], acc, layout::RowMajor{rows, cols, n}, lc);
+        SetFlag<HardEvent::FIX_M>(bank);
+        bank ^= 1;
     }
+    for (int i = 0; i < 2; ++i) {
+        WaitFlag<HardEvent::MTE1_MTE2>(i);
+        WaitFlag<HardEvent::M_MTE1>(i);
+        WaitFlag<HardEvent::FIX_M>(i);
+    }
+    PipeBarrier<PIPE_ALL>();
 }
+
 template <typename T>
-__aicore__ inline void Gram(GM_ADDR left, GM_ADDR right, GM_ADDR result, int batch, int tokens)
+__aicore__ inline void Gram(GM_ADDR left, GM_ADDR right, GM_ADDR result, int batch, int tokens, bool ordered = false)
 {
-    Matrix<T, true, false>(left, right, result, batch, 128, 128, tokens);
+    Matrix<T, true, false>(left, right, result, batch, 128, 128, tokens, ordered);
 }
 #endif
 
@@ -116,7 +204,7 @@ __aicore__ inline void SplitMatrix(GM_ADDR input, GM_ADDR high, GM_ADDR low, int
         const int64_t off = int64_t(j) * E;
         DataCopy(x, src[off], E);
         PipeBarrier<PIPE_ALL>();
-        // VdnVector::Init stores +M for RunFour. Split -M so the residual is I - M X.
+        // VdnNewton::Init stores +M for RunFour. Split -M so the residual is I - M X.
         if constexpr (byRow) {
             Muls(x, x, -1.0f, E);
             PipeBarrier<PIPE_V>();
@@ -220,7 +308,7 @@ __aicore__ inline void CorrectionProduct(GM_ADDR a, GM_ADDR b, GM_ADDR out, int 
 #endif
 
 // Use the same six scratch matrices per AIC as RunFour. The caller's Newton
-// solve has completed before entry. VdnVector::Init stores the positive system matrix.
+// solve has completed before entry. VdnNewton::Init stores the positive system matrix.
 // For video add dX to the estimate. For long text preserve both components
 // for separate multiplication by the value Gram.
 __aicore__ inline void Refine(GM_ADDR system, GM_ADDR estimate, GM_ADDR workspace, GM_ADDR deltaOut, int batch)

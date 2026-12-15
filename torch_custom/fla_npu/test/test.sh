@@ -41,7 +41,7 @@ usage() {
     echo "  prepare_wy_repr_bwd_full, chunk_gated_delta_rule_bwd_dhu,"
     echo "  chunk_bwd_dv_local, causal_conv1d, prepare_wy_repr_bwd_da,"
     echo "  chunk_bwd_dqkwg, gdn_fwd_o, gdn_fwd_h, recompute_w_u_fwd,"
-    echo "  chunk_local_cumsum, chunk_scaled_dot_kkt"
+    echo "  chunk_local_cumsum, chunk_scaled_dot_kkt, vdn_forward"
     exit 1
 }
 

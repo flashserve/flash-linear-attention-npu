@@ -69,7 +69,7 @@ __aicore__ inline GM_ADDR PackBeta(Addresses g)
         return g.extra[7];
     AscendC::GlobalTensor<uint16_t> src, dst;
     src.SetGlobalBuffer((__gm__ uint16_t *)g.extra[7]);
-    dst.SetGlobalBuffer((__gm__ uint16_t *)g.p[Y]);
+    dst.SetGlobalBuffer((__gm__ uint16_t *)g.p[Packed]);
     AscendC::LocalTensor<uint16_t> ub(AscendC::TPosition::VECCALC, 0, 64 * 16);
     const int tiles = (g.length + 63) / 64;
     for (int job = GetBlockIdx(); job < g.h * tiles; job += GetBlockNum() * GetSubBlockNum()) {
@@ -84,7 +84,7 @@ __aicore__ inline GM_ADDR PackBeta(Addresses g)
         DataCopyPad(dst[int64_t(head) * g.length + first], ub, {1, uint32_t(rows) * 2, 0, 0, 0});
         PipeBarrier<PIPE_ALL>();
     }
-    return g.p[Y];
+    return g.p[Packed];
 }
 __aicore__ inline void Gate(Addresses g, GM_ADDR delta)
 {
@@ -135,108 +135,113 @@ __aicore__ inline void Gate(Addresses g, GM_ADDR delta)
     }
 }
 #endif
-#if defined(__DAV_CUBE__)
-__aicore__ inline void Down(Addresses g)
-{
-    Projection::Run(g.extra[0], g.extra[1], g.p[Trans], g.extra[8]);
-}
-__aicore__ inline void Up(Addresses g)
-{
-    Projection::Run(g.p[Trans], g.extra[2], g.p[Prefix], g.extra[9]);
-}
-#endif
 __aicore__ inline void Run(Addresses g)
 {
-    // Prefix is sized for all frames even when the video panel is small.
-    auto delta = g.p[Prefix];
+    const int capacity = g.length ? int(int64_t(g.span) * g.h * g.tokens / g.length) : 0;
+    const bool refine = g.length > 4096;
+    // Use one ascending K order for the entire frontend when refinement
+    // is needed or the text heads do not fit in a single panel.
+    const bool ordered = refine || (g.length && capacity < g.h);
+    CastAlphaInputs(g);
 #if defined(__DAV_CUBE__)
-    Down(g);
+    VdnMath::Matrix<float, false, true>(g.extra[0], g.extra[1], g.p[Trans], 1, g.f, 128, g.width, ordered);
+#endif
+    SyncAll<false>();
+#if defined(__DAV_CUBE__)
+    VdnMath::Matrix<float, false, true>(g.p[Trans], g.extra[2], g.p[Prefix], 1, g.f, g.h * 128, 128, ordered);
+#endif
+    SyncAll<false>();
+#if defined(__DAV_VEC__)
+    Gate(g, g.p[Prefix]);
+#endif
+    SyncAll<false>();
+    // Pack beta once for all heads. Unlike K and V, the scalar gate array
+    // fits in Packed even when a single text sequence exceeds a video panel.
+#if defined(__DAV_VEC__)
+    auto beta = g.length ? PackBeta(g) : g.extra[7];
     PipeBarrier<PIPE_ALL>();
 #endif
-    SyncAll<false>();
-#if defined(__DAV_CUBE__)
-    Up(g);
-#endif
-    SyncAll<false>();
+    const int heads = capacity > 0 ? capacity : 1;
+    for (int head = 0; g.length && head < g.h; head += heads) {
+        Addresses t = g;
+        t.h = g.h - head < heads ? g.h - head : heads;
+        t.f = 1;
+        t.extra[5] += int64_t(head) * g.textStride[1] * 2;
+        t.extra[6] += int64_t(head) * g.textStride[3] * 2;
 #if defined(__DAV_VEC__)
-    Gate(g, delta);
-#endif
-    if (g.length) {
-#if defined(__DAV_VEC__)
-        const auto k = PackText(g, 5, 0, g.p[Query]);
-        const auto v = PackText(g, 6, 2, g.p[WK32]);
-        g.extra[7] = PackBeta(g);
+        const auto k = PackText(t, 5, 0, t.p[Query]);
+        const auto v = PackText(t, 6, 2, t.p[WK32]);
+        t.p[Beta] = beta + int64_t(head) * g.length * 2;
         SyncAll<true>();
-        VdnVector::ProjectedKV(k, v, g.extra[7], g.p[Key], g.p[Value], 1, g.h, g.length);
+        VdnVector::ProjectedKV(k, v, t.p[Beta], t.p[Key], t.p[Value], 1, t.h, t.length);
 #endif
-    }
-    SyncAll<false>();
-    if (!g.length)
-        return;
-    Addresses t = g;
-    t.f = 1;
-    t.p[Beta] = g.extra[7];
+        SyncAll<false>();
 #if defined(__DAV_VEC__)
-    Front::CastKeys(t, g.length);
-#elif defined(__DAV_CUBE__)
-    TextB::Run(g.p[Value], g.p[Key], g.p[B16], g.extra[10] + 256);
-#endif
-    SyncAll<false>();
-#if defined(__DAV_CUBE__)
-    TextA::Run(g.p[WK32], g.p[K32], g.p[GramA], g.extra[10]);
+        Front::CastKeys(t, t.length);
 #else
-    Front::CastB(t);
-    Front::SeedBanks(t, true);
+        VdnMath::Gram<bfloat16_t>(t.p[Value], t.p[Key], t.p[B16], t.h, t.length, ordered);
 #endif
-    SyncAll<false>();
-#if defined(__DAV_VEC__)
-    Front::InitText(g);
-    PipeBarrier<PIPE_ALL>();
-    AscendC::LocalTensor<float> ub(AscendC::TPosition::VECCALC, 0, 16384);
-    AscendC::GlobalTensor<float> eye, x;
-    eye.SetGlobalBuffer((__gm__ float *)g.p[Eye]);
-    x.SetGlobalBuffer((__gm__ float *)g.p[First]);
-#endif
-    SyncAll<false>();
-#if defined(__DAV_VEC__)
-    for (int j = GetBlockIdx(); j < g.h; j += GetBlockNum() * GetSubBlockNum()) {
-        DataCopy(ub, eye, 16384);
-        PipeBarrier<PIPE_ALL>();
-        Muls(ub, ub, g.textScale, 16384);
-        PipeBarrier<PIPE_ALL>();
-        DataCopy(x[j * 16384], ub, 16384);
-        PipeBarrier<PIPE_ALL>();
-    }
-#endif
-    SyncAll<false>();
-    VdnNewton::Params p{g.p[SystemMatrix], g.p[First],    g.p[TwoEye],          g.p[Work],
-                        g.p[Inv],          (uint32_t)g.h, (uint32_t)g.textSteps};
-    VdnNewton::RunFour(p);
-    SyncAll<false>();
+        SyncAll<false>();
 #if defined(__DAV_CUBE__)
-    VdnMath::Matrix<float, false, false>(g.p[B32], g.p[Inv], g.p[Trans], g.h, 128, 128, 128);
+        VdnMath::Gram<float>(t.p[WK32], t.p[K32], t.p[GramA], t.h, t.length, ordered);
+#else
+        Front::CastB(t);
+        Front::SeedBanks(t, true);
 #endif
-    SyncAll<false>();
+        SyncAll<false>();
 #if defined(__DAV_VEC__)
-    // Fan out the same FP32 state to both scan boundaries while it is in UB.
-    AscendC::GlobalTensor<float> prefix, suffix;
-    prefix.SetGlobalBuffer((__gm__ float *)g.p[Prefix]);
-    suffix.SetGlobalBuffer((__gm__ float *)g.p[Suffix] + int64_t(g.f) * g.h * 16384);
-    AscendC::GlobalTensor<float> inj, seed;
-    inj.SetGlobalBuffer((__gm__ float *)g.p[Trans]);
-    seed.SetGlobalBuffer((__gm__ float *)g.p[Seed]);
-    for (int j = GetBlockIdx(); j < g.h; j += GetBlockNum() * GetSubBlockNum()) {
-        DataCopy(ub, inj[j * 16384], 16384);
+        Front::InitText(t);
         PipeBarrier<PIPE_ALL>();
-        Muls(ub, ub, 0.5f, 16384);
-        PipeBarrier<PIPE_ALL>();
-        DataCopy(seed[j * 16384], ub, 16384);
-        DataCopy(prefix[j * 16384], ub, 16384);
-        DataCopy(suffix[j * 16384], ub, 16384);
-        PipeBarrier<PIPE_ALL>();
-    }
+        SyncAll<true>();
+        for (int i = GetBlockIdx(); i < t.h; i += GetBlockNum() * GetSubBlockNum()) {
+            GlobalTensor<float> eye, x;
+            eye.SetGlobalBuffer((__gm__ float *)t.p[Eye]);
+            x.SetGlobalBuffer((__gm__ float *)t.p[First]);
+            LocalTensor<float> u(TPosition::VECCALC, 0, 16384);
+            DataCopy(u, eye, 16384);
+            PipeBarrier<PIPE_ALL>();
+            Muls(u, u, t.textScale, 16384);
+            PipeBarrier<PIPE_ALL>();
+            DataCopy(x[i * 16384], u, 16384);
+            PipeBarrier<PIPE_ALL>();
+        }
 #endif
-    SyncAll<false>();
+        SyncAll<false>();
+        VdnNewton::Params p{t.p[SystemMatrix], t.p[First],    t.p[TwoEye],          t.p[Work],
+                            t.p[Inv],          (uint32_t)t.h, (uint32_t)t.textSteps};
+        VdnNewton::RunFour(p);
+        SyncAll<false>();
+        if (refine)
+            VdnMath::Refine(t.p[SystemMatrix], t.p[Inv], t.p[Work], t.p[GramA], t.h);
+#if defined(__DAV_CUBE__)
+        VdnMath::Matrix<float, false, false>(t.p[B32], t.p[Inv], t.p[Trans], t.h, 128, 128, 128);
+        if (refine)
+            VdnMath::Matrix<float, false, false>(t.p[B32], t.p[GramA], t.p[First], t.h, 128, 128, 128);
+#endif
+        SyncAll<false>();
+#if defined(__DAV_VEC__)
+        GlobalTensor<float> hi, lo, dest;
+        hi.SetGlobalBuffer((__gm__ float *)t.p[Trans]);
+        lo.SetGlobalBuffer((__gm__ float *)t.p[First]);
+        dest.SetGlobalBuffer((__gm__ float *)g.p[Seed] + head * 16384);
+        LocalTensor<float> u(TPosition::VECCALC, 0, 2048);
+        for (int off = GetBlockIdx() * 1024; off < t.h * 16384; off += GetBlockNum() * GetSubBlockNum() * 1024) {
+            DataCopy(u, hi[off], 1024);
+            PipeBarrier<PIPE_ALL>();
+            if (refine) {
+                DataCopy(u[1024], lo[off], 1024);
+                PipeBarrier<PIPE_ALL>();
+                Add(u, u, u[1024], 1024);
+                PipeBarrier<PIPE_V>();
+            }
+            Muls(u, u, 0.5f, 1024);
+            PipeBarrier<PIPE_ALL>();
+            DataCopy(dest[off], u, 1024);
+            PipeBarrier<PIPE_ALL>();
+        }
+#endif
+        SyncAll<false>();
+    }
 }
 } // namespace Prelude
 

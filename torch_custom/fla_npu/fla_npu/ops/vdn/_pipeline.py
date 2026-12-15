@@ -2,6 +2,7 @@
 """VDN workspace planning and kernel launch for 20- and 24-cube Ascend 910B devices."""
 
 import ctypes
+import math
 import struct
 from functools import lru_cache
 from pathlib import Path
@@ -9,24 +10,19 @@ from pathlib import Path
 import torch
 
 from ..ascendc import _stable
-from ._newton import video_schedule
 
-_PACKAGE = Path(__file__).resolve().parent
-_LIBRARY = _PACKAGE / "libvdn_dynamic_device.so"
-_HAS_KERNEL = _LIBRARY.is_file()
+_LIBRARY = Path(__file__).resolve().with_name("libvdn_dynamic_device.so")
 
 
 @lru_cache(maxsize=1)
 def _dynamic_available():
-    if not _HAS_KERNEL:
+    if not _LIBRARY.is_file():
         return False
     try:
         _stable.load()
         library = ctypes.CDLL(str(_LIBRARY))
-        return (
-            hasattr(library, "vdn_dynamic_forward")
-            and (_PACKAGE / "frontend.version").is_file()
-            and hasattr(_stable._dispatcher(), "npu_vdn_pipeline_from_features_dynamic")
+        return hasattr(library, "vdn_dynamic_forward") and hasattr(
+            _stable._dispatcher(), "npu_vdn_pipeline_from_features_dynamic"
         )
     except (OSError, RuntimeError):
         return False
@@ -53,151 +49,21 @@ def _gather_offsets():
     return struct.pack(f"<{len(indices)}I", *indices)
 
 
-@lru_cache(maxsize=32)
-def _conv_table(device, frames, heads, cores, stream_key, grid):
-    height, width = grid
-    channels = heads * 128
-    # Balance M tiles within a double-buffered 64 KiB L0C.
-    blocks = (height * width + 15) // 16
-    limit = (64 * 1024) // (2 * 16 * 16 * 4)
-    tiles = (blocks + limit - 1) // limit
-    m = (blocks + tiles - 1) // tiles
-    # The convolution ABI uses a 256-byte tiling record followed by gather indices.
-    raw = bytearray(256) + _gather_offsets()
-    struct.pack_into(
-        "<50i",
-        raw,
-        0,
-        frames,
-        channels,
-        height,
-        width,
-        channels,
-        5,
-        5,
-        channels // 16,
-        1,
-        1,
-        height,
-        width,
-        1,
-        1,
-        1,
-        1,
-        2,
-        2,
-        2,
-        2,
-        0,
-        0,
-        0,
-        cores // 4,
-        1,
-        1,
-        4,
-        0,
-        0,
-        1,
-        1,
-        m,
-        1,
-        tiles,
-        1,
-        25,
-        1,
-        1,
-        25,
-        channels,
-        16,
-        1,
-        0,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-    )
-    return torch.frombuffer(raw, dtype=torch.uint8).to(device)
+def _uses_cube_conv(tokens):
+    # Keep the 5HD cutoff stable. Switching to the AIV path changes the reduction order.
+    return tokens <= 7792
 
 
 @lru_cache(maxsize=32)
-def _whole_gram(device, stream, frames, tile, heads, tokens, cores, fp):
-    # One K tile if both full-width operands fit into L1. Otherwise
-    # use the native K partition supplied by the SoC tiler.
-    k0, k_l0, size, key = (8, 1, 4, 65665) if fp else (16, 2, 2, 98433)
-    k = (tokens + k0 - 1) // k0
-    aligned = (tokens + 15) // 16 * 16
-    tail = (frames - 1) % tile + 1
-    if 2 * 128 * aligned * size > 512 * 1024 or k % k_l0 or tail * heads < cores:
-        return None
-    # The last word selects the FP32 or BF16 native batched product.
-    raw = bytearray(512)
-    for base, batch in ((0, tile * heads), (256, tail * heads)):
-        per_core = (batch + cores - 1) // cores
-        struct.pack_into(
-            "<50i",
-            raw,
-            base,
-            tokens,
-            128,
-            128,
-            k,
-            8,
-            8,
-            batch,
-            1,
-            1,
-            1,
-            batch,
-            1,
-            1,
-            1,
-            batch,
-            1,
-            1,
-            1,
-            batch,
-            per_core,
-            1,
-            1,
-            cores,
-            1,
-            1,
-            1,
-            1,
-            1,
-            1,
-            8,
-            k_l0,
-            8,
-            k // k_l0,
-            k // k_l0,
-            1,
-            1,
-            k,
-            k,
-            1,
-            per_core,
-            1,
-            1,
-            2 if fp else 1,
-            0,
-            0,
-            int(not fp),
-            0,
-            0,
-            1,
-            14,
-        )
-        struct.pack_into("<i", raw, base + 252, key)
-    return torch.frombuffer(raw, dtype=torch.uint8).to(device)
+def _conv_offsets(device, stream):
+    # Keep the allocation and every use on the same stream, including across LRU evictions.
+    return torch.frombuffer(bytearray(_gather_offsets()), dtype=torch.uint8).to(device)
 
 
-@lru_cache(maxsize=16)
-def _empty_gram(device, stream):
-    return torch.zeros(512, dtype=torch.uint8, device="cpu").to(device)
+def _newton_steps(bound):
+    # The initial residual contracts quadratically until it reaches 1e-7.
+    scale = 2.0 / (2.0 + bound)
+    return math.ceil(math.log2(math.log(1e-7) / math.log1p(-scale)))
 
 
 def _matches(tensor, device, dtype, shape):
@@ -227,7 +93,7 @@ def _panel_size(q, requested, conv):
     return (frames + panels - 1) // panels
 
 
-def forward(q, k, v, beta, alpha, bounds, text_state, *, short_conv, frame_size, frame_tile, frontend, grams):
+def forward(q, k, v, beta, alpha, bounds, text_state, *, short_conv, frame_size, frame_tile, frontend):
     frames, heads, tokens, dim = q.shape
     device, bf = q.device, torch.bfloat16
     if not all(
@@ -267,12 +133,10 @@ def forward(q, k, v, beta, alpha, bounds, text_state, *, short_conv, frame_size,
     if cores not in (20, 24) or vectors != 2 * cores:
         raise RuntimeError("VDN requires a 20/40 or 24/48 AIC/AIV configuration")
 
-    if not _dynamic_available():
-        raise RuntimeError("the dynamic VDN frontend payload is required")
-    return _launch(q, k, v, beta, alpha, bounds, text_state, weights, frame_tile, cores, grid, frontend, grams)
+    return _launch(q, k, v, beta, alpha, bounds, text_state, weights, frame_tile, cores, grid, frontend)
 
 
-def _launch(q, k, v, beta, alpha, bounds, text_state, weights, tile, cores, frame_size, frontend, grams):
+def _launch(q, k, v, beta, alpha, bounds, text_state, weights, tile, cores, frame_size, frontend):
     f, h, s, d = q.shape
     valid = all(0 <= lo <= i <= hi < f for i, (lo, hi) in enumerate(bounds.tolist()))
     if not valid:
@@ -287,14 +151,10 @@ def _launch(q, k, v, beta, alpha, bounds, text_state, weights, tile, cores, fram
     def matrix():
         return fp(f, h, d, d)
 
-    # Allocate and reuse each cached table on the same stream, including across LRU evictions.
-    stream = _stable._current_stream_ptr()
-    tables = [_conv_table(q.device, f, h, cores, stream, frame_size)]
-    for fp32, native in zip((True, False), grams):
-        table = _whole_gram(q.device, stream, f, tile, h, s, cores, fp32)
-        if table is None:
-            table = native if native.numel() else _empty_gram(q.device, stream)
-        tables.append(table)
+    if weights and _uses_cube_conv(s):
+        offsets = _conv_offsets(q.device, torch.npu.current_stream(q.device).stream_id)
+    else:
+        offsets = q.new_empty(0, dtype=torch.uint8)
     inputs = [
         q,
         k,
@@ -305,9 +165,9 @@ def _launch(q, k, v, beta, alpha, bounds, text_state, weights, tile, cores, fram
         text_state if text_state is not None else q,
         *weights.get("k", (q, q)),
         *weights.get("v", (q, q)),
-        *tables,
+        offsets,
     ]
-    width, length = frontend[11:13]
+    width, length = frontend[-2:]
     volume = max(tile * h * s * d, length * d)
     key_volume = max(volume, (f + d) * width + h * d * d + h * d + h + 40)
     planes = min(f, tile + 4) * h * s * d if weights else 0
@@ -343,16 +203,22 @@ def _launch(q, k, v, beta, alpha, bounds, text_state, weights, tile, cores, fram
         bf(block),
         bf(f, h, s, d),
     ]
+    # Account for BF16 rounding in the video and long-text spectral bounds.
+    # Video initializes the first Newton iterate directly, text starts from a scaled identity.
+    video_steps = _newton_steps(s * (33 / 32)) - 1
+    text_bound = length * (33 / 32) if length > 4096 else length
+    text_steps = _newton_steps(text_bound) if length else 0
     _stable._op("npu_vdn_pipeline_from_features_dynamic")(
         *inputs,
         *workspace,
         *frame_size,
         tile,
-        video_schedule(s)[1] - 1,
+        video_steps,
         bool(weights),
         text_state is not None,
-        stream,
+        _stable._current_stream_ptr(),
         cores,
         *frontend,
+        text_steps,
     )
     return workspace[-1]

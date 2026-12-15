@@ -27,6 +27,13 @@ class TestDynamicGeometry(unittest.TestCase):
             cls.addClassCleanup(setattr, backend, "allow_hf32", backend.allow_hf32)
             backend.allow_hf32 = False
 
+    def setUp(self):
+        self.addCleanup(
+            torch.use_deterministic_algorithms,
+            torch.are_deterministic_algorithms_enabled(),
+            warn_only=torch.is_deterministic_algorithms_warn_only_enabled(),
+        )
+
     def call_dynamic(self, *args, **kwargs):
         from fla_npu.ops.ascendc import _stable
         from fla_npu.ops.vdn import vdn_forward_from_features
@@ -45,6 +52,8 @@ class TestDynamicGeometry(unittest.TestCase):
             (3, 7, (23, 40)),
             (2, 14, (42, 24)),
             (2, 1, (68, 128)),
+            (3, 1, (1, 7792)),
+            (3, 1, (1, 7793)),
             (1, 2, (128, 68)),
             (3, 2, (128, 128)),
             (3, 2, (129, 131)),
@@ -168,3 +177,54 @@ class TestDynamicGeometry(unittest.TestCase):
             text_beta=beta.to(self.device),
         )
         check(out, expected(case))
+
+    @torch.inference_mode()
+    def test_singleton_text_stride_on_device(self):
+        device = self.device
+        rng = torch.Generator().manual_seed(1394)
+
+        def tensor(*shape):
+            return torch.randn(*shape, generator=rng).bfloat16().to(device)
+
+        for length, heads in ((1, 2), (3, 1)):
+            with self.subTest(length=length, heads=heads), torch.npu.device(device):
+                torch.use_deterministic_algorithms(True)
+                case = make_case(3, heads, 17, torch.bfloat16, seed=1394)
+                args = (*[x.to(device) for x in case[:4]], case[5])
+                opt = dict(
+                    frame_mean=tensor(3, 128),
+                    down_weight=tensor(128, 128),
+                    up_weight=tensor(heads * 128, 128),
+                    dt_bias=tensor(heads * 128),
+                    a_log=tensor(heads),
+                )
+                tk, tv = tensor(length, heads, 128), tensor(length, heads, 128)
+                beta = tensor(length, heads, 1).sigmoid()
+
+                def invoke(k, v, b):
+                    return self.call_dynamic(*args, text_k=k, text_v=v, text_beta=b, **opt)
+
+                reference = invoke(tk, tv, beta)
+
+                def padded(t):
+                    return t.as_strided(t.shape, tuple(2**43 if n == 1 else d for n, d in zip(t.shape, t.stride())))
+
+                for deterministic in (True, False):
+                    with self.subTest(deterministic=deterministic):
+                        torch.use_deterministic_algorithms(deterministic)
+                        result = invoke(padded(tk), padded(tv), padded(beta))
+                        self.assertTrue(torch.equal(result.cpu().view(torch.int16), reference.cpu().view(torch.int16)))
+
+    @torch.inference_mode()
+    def test_projected_inputs(self):
+        for f, h, length in ((85, 7, 3797), (87, 14, 257), (85, 7, 405), (85, 7, 0)):
+            with self.subTest(frames=f, heads=h, length=length):
+                torch.use_deterministic_algorithms(True)
+                args, kwargs, gold = projected_case(f, h, (27, 15), length, self.device, width=5376)
+                output = self.call_dynamic(*args, **kwargs)
+                check(output, gold)
+                if (f, h, length) == (85, 7, 3797):
+                    torch.use_deterministic_algorithms(False)
+                    other = self.call_dynamic(*args, **kwargs)
+                    check(other, gold)
+                    self.assertTrue(torch.equal(output.cpu().view(torch.int16), other.cpu().view(torch.int16)))

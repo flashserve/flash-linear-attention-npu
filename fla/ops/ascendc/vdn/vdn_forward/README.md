@@ -50,22 +50,47 @@ F 为帧数，H 为本卡头数，S 为每帧 token 数，W 为帧均值宽度�
 ## 单次发射与多核调度
 
 - 所有规格共用 `op_kernel/vdn_forward.cpp` 中的动态实现。帧块大小按单个 BF16 特征缓冲区 512 MiB 和单个 FP32 矩阵缓冲区 128 MiB 的目标预算、索引上限及可选的 frame_tile 上限共同决定。分块后均分帧，卷积按需向两侧各多读两帧，递推状态和输出按完整视频保存。
-- 空间卷积的 M 分块由网格面积和 L0C 容量计算。当两个输入平面及滤波器无法同时放进 L1 时，在同一 kernel 内用向量核按行分块。Gram 按数据类型、L1 容量及实际尾块选择 K 分块。前端按需使用与本机 CANN 匹配的 tiling，长文本按头分组，长度独立于视频。
-- 视频 Newton 缩放使用 S × 33/32 的谱界。S 大于 1024 时保留 FP32 残差修正。不同分块和缩放可能改变 BF16 输出末位。PyTorch 确定性开关两种状态使用相同的 kernel。
+- 启用短卷积时，S ≤ 7792 使用 Cube 空间卷积。每组处理 16 个通道，按 4 组分配通道，其余并行度用于帧，20 核和 24 核分别形成 5×4 和 6×4 的划分。更大的网格由 AIV 按行分块处理。两条路径都在同一个 kernel 内完成。
+- 帧均值投影和 Gram 矩阵乘按数据类型、矩阵形状和核数划分任务。一个输出块的 K 维由同一个核完成 FP32 累加。长文本按工作区容量分组处理各个头。
+- 视频 Newton 缩放使用 S × 33/32 的谱界。S 大于 1024 时保留 FP32 残差修正。分块和累加顺序可能影响 BF16 输出末位。两种 PyTorch 确定性设置使用相同的计算路径。
 
-## 设备实现与构建依赖
+## 设备实现与构建
 
-`op_kernel/vdn_forward.cpp` 定义混合核入口。CMake 将该文件的语言显式设为 `ASC`，由毕昇编译器编译 Ascend C。wheel 构建脚本把设备库和前端 tiling 版本信息一起打包，Stable ABI 负责检查缓冲区并提交一次调用。
+`op_kernel/vdn_forward.cpp` 定义混合核入口。CMake 将该文件的语言设为 `ASC`，由毕昇编译器直接编译 Ascend C 源码。设备库导出 `vdn_dynamic_forward`，Stable ABI 负责校验输入和工作区并提交一次调用。
 
-向量逻辑由 Ascend C 实现，与 Cube 计算在同一个混合核内执行。
+| 头文件 | 职责 |
+| --- | --- |
+| `vdn_forward_prelude.h` | 计算逐帧衰减 α 和可选的文本初态 |
+| `vdn_forward_features.h` | 调度视频分块、卷积及 Q/K/V 预处理 |
+| `vdn_forward_cube_conv.h` | 在 Cube 上做 5×5 空间卷积。每核复用滤波器，输入平面、感受野分块和累加结果均使用双缓冲 |
+| `vdn_forward_vector_conv.h` | 在 AIV 上分块处理大网格空间卷积 |
+| `vdn_forward_vector.h` | 完成五点时间卷积、SiLU、Q/K 归一化及 V 加权，时间卷积各次乘加保留 BF16 舍入 |
+| `vdn_forward_math.h` | 使用 CATLASS 的数据搬运和矩阵乘原语实现投影、Gram 及状态矩阵运算 |
+| `vdn_forward_newton.h` | 对 Gram 矩阵做对称化、加单位阵、初始化及 Newton–Schulz 迭代 |
+| `vdn_forward_scan.h` | 构造帧间转移并双向扫描状态 |
+| `vdn_forward_readout.h` | 根据窗口边界合并状态并写出 BF16 结果 |
 
-- `vdn_forward_vector.h` 从投影后的张量或空间卷积结果读取 Q/K/V。时间卷积逐点完成乘加，乘积和各次累加都保留 BF16 舍入。SiLU 后，Q/K 按 128 维做 L2 归一化，V 乘以 beta。文本 K/V 和关闭卷积时的视频 K/V 共用投影输入路径。
-- `vdn_forward_init.h` 将每个 128×128 的 Gram 矩阵分成四个 64×64 象限，在 AIV 上完成转置、对称化、加单位阵和视频 Newton 初值计算。文本初值按文本长度单独计算。
+按仓库的 Ascend 910B wheel 流程构建，需准备 CANN 的 Ascend C 编译器、PTO 头文件和 CATLASS 子模块。`FLA_NPU_OPS=vdn_forward` 会构建基础 OPP 并将 `libvdn_dynamic_device.so` 打包到 `fla_npu/ops/vdn`。混合筛选时，其余算子决定基础 OPP 的范围。已有兼容基础包时可使用 `build_py --opp-run`。
 
-`frontend_codegen.py` 调用 CANN 的 `opc` 生成投影和 Gram 矩阵乘的设备源码，编译时内联到混合核中。空间卷积使用 `vdn_forward_cube_conv.h`，调用方传入当前帧块的实际长度，尾块按有效行搬运，并限制各核的写回范围。
+设备验证环境为 Ascend 910B3（20 AIC / 40 AIV）和 CANN 9.2.1。24 AIC / 48 AIV 仅做了主机侧分块验证。
 
-## 构建及验证
+## 精度验证与性能测试
 
-构建脚本要求 CANN 8.5 及以上版本。设备验证环境为 Ascend 910B3（20 AIC / 40 AIV）和 CANN 9.2.1，24 AIC / 48 AIV 仅验证了主机分块。构建依赖 Ascend C 编译器、CATLASS、PTO 和 opc。按仓库的 wheel 构建流程执行。只指定 `FLA_NPU_OPS=vdn_forward` 时，打包脚本构建基础 OPP 并额外编译一份大融合设备库。已有兼容基础包时可使用仓库的 `build_py --opp-run` 选项。混合筛选中其余算子决定基础 OPP 的范围。
+测试从帧均值、α 投影权重和可选的已投影文本 K/V、beta 调用 `vdn_forward_from_features`。CPU 标杆计算 α，独立求解文本和视频线性方程组，并复现 K/V 空间与时间卷积的 BF16 舍入。设备用例通过同一动态入口覆盖每帧 405、810、1620 个 token 及邻近网格，还包括尾帧、长文本、非连续文本视图和 PyTorch 的两种确定性设置。
 
-[精度、确定性和性能测试](../../../../../tests/vdn_forward/README.md)
+在仓库根目录运行以下命令。第一条仅检查 CPU 标杆，第二条在安装了 910B wheel 的环境中执行完整测试。
+
+```sh
+python -m unittest discover -s tests/vdn_forward -p test_reference.py
+VDN_TEST_DEVICE=0 python -m unittest discover -s tests/vdn_forward
+```
+
+下面三组命令固定 85 帧、7 头和 3797 个文本 token，测量包含 K/V 卷积、帧均值投影和文本初态的完整入口。`--short-conv` 的参数顺序为高、宽。每组计时前都与 CPU 标杆比较。
+
+```sh
+python tests/vdn_forward/scripts/bench_forward.py --device 0 --frames 85 --heads 7 --short-conv 27 15 --text-length 3797
+python tests/vdn_forward/scripts/bench_forward.py --device 0 --frames 85 --heads 7 --short-conv 27 30 --text-length 3797
+python tests/vdn_forward/scripts/bench_forward.py --device 0 --frames 85 --heads 7 --short-conv 54 30 --text-length 3797
+```
+
+添加 `--deterministic` 可测 PyTorch 确定性模式。脚本关闭 matmul 和卷积的 HF32，预热八次，输出同步墙钟耗时分位数和所选卡的显存分配峰值。该耗时包含 Python 调用和同步开销。要查看纯设备耗时和发射次数，可用 profiler 检查 `VdnUnified` 记录。

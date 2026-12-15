@@ -4,17 +4,15 @@
 
 #include "stable/vdn_buffers.h"
 #include "vdn_forward_cube_conv.h"
-#include <prelude_native.hpp>
 #include "vdn_forward_math.h"
 #include "vdn_forward_vector.h"
-#include "vdn_forward_init.h"
 
 using namespace vdn_forward;
 
 struct Addresses {
     GM_ADDR p[BufferCount];
     int f, h, bridgePanel, steps, conv, seed;
-    GM_ADDR extra[11];
+    GM_ADDR extra[8];
     int alphaBf16;
     int textStride[6];
     int width, length, textSteps;
@@ -33,7 +31,7 @@ __aicore__ inline void Pack(GM_ADDR src, GM_ADDR packed, GM_ADDR tables, int fra
     AscendC::GlobalTensor<uint32_t> offsets;
     input.SetGlobalBuffer((__gm__ uint16_t *)src);
     output.SetGlobalBuffer((__gm__ uint16_t *)packed);
-    offsets.SetGlobalBuffer((__gm__ uint32_t *)(tables + 256 + 6480 * 4));
+    offsets.SetGlobalBuffer((__gm__ uint32_t *)(tables + 6480 * 4));
     AscendC::LocalTensor<uint16_t> u(AscendC::TPosition::VECCALC, 0, 2 * elems);
     AscendC::LocalTensor<uint32_t> index(AscendC::TPosition::VECCALC, 2 * elems * sizeof(uint16_t), elems);
     DataCopy(index, offsets, elems);
@@ -83,7 +81,7 @@ __aicore__ inline void PackWeights(GM_ADDR sp, GM_ADDR tm, GM_ADDR filter, GM_AD
     auto m = buf[6400], x = buf[6816], o = buf[6896];
     AscendC::LocalTensor<uint32_t> indices(AscendC::TPosition::VECCALC, 32768, 6480);
     AscendC::GlobalTensor<uint32_t> offsets;
-    offsets.SetGlobalBuffer((__gm__ uint32_t *)(lut + 256));
+    offsets.SetGlobalBuffer((__gm__ uint32_t *)lut);
     DataCopy(indices, offsets, 6480);
     Duplicate(m[400], uint16_t(0), 16);
     PipeBarrier<PIPE_ALL>();
@@ -194,17 +192,18 @@ __aicore__ inline void CastB(Addresses g)
 // The text solve sets its own initial iterate to textScale * I.
 __aicore__ inline void InitText(Addresses g)
 {
-    VdnVector::Init(g.p[GramA], g.p[SystemMatrix], nullptr, g.p[Eye], g.h, 0.f, 0.f);
+    VdnNewton::Init(g.p[GramA], g.p[SystemMatrix], nullptr, g.p[Eye], g.h, 0.f, 0.f);
 }
 __aicore__ inline void InitVideo(Addresses g)
 {
-    VdnVector::Init(g.p[GramA], g.p[SystemMatrix], g.p[First], g.p[Eye], g.f * g.h, g.twiceScale,
+    VdnNewton::Init(g.p[GramA], g.p[SystemMatrix], g.p[First], g.p[Eye], g.f * g.h, g.twiceScale,
                     g.negativeScaleSquared);
 }
 __aicore__ inline void PackProjection(Addresses g, bool value, GM_ADDR packed, GM_ADDR filter)
 {
-    PackWeights(g.p[value ? Vsp : Ksp], g.p[value ? Vtm : Ktm], filter, g.p[value ? VTime : KTime], g.p[ConvT], g.h);
-    Pack(g.p[value ? V : K], packed, g.p[ConvT], g.span, g.h, g.tokens);
+    PackWeights(g.p[value ? Vsp : Ksp], g.p[value ? Vtm : Ktm], filter, g.p[value ? VTime : KTime], g.p[ConvOffsets],
+                g.h);
+    Pack(g.p[value ? V : K], packed, g.p[ConvOffsets], g.span, g.h, g.tokens);
 }
 __aicore__ inline void Temporal(Addresses g, bool value, int first, int count)
 {
@@ -226,35 +225,24 @@ __aicore__ inline void QueryFeatures(Addresses g, int first, int count)
 }
 #endif
 #if defined(__DAV_CUBE__)
-__aicore__ inline void Spatial(Addresses g, GM_ADDR packed, GM_ADDR filter, int first, int count)
+__aicore__ inline void Spatial(Addresses g, GM_ADDR packed, GM_ADDR filter, int height, int width, int first, int count)
 {
-    const int S = g.tokens;
-    const int64_t bytes = int64_t(first) * g.h * S * D * sizeof(bfloat16_t);
-    VdnCubeConv::Spatial2097177((__gm__ bfloat16_t *)(packed + bytes), (__gm__ bfloat16_t *)filter,
-                                (__gm__ bfloat16_t *)(g.p[ConvOut] + bytes), g.p[ConvT], count);
+    const int64_t bytes = int64_t(first) * g.h * g.tokens * D * sizeof(bfloat16_t);
+    VdnCubeConv::Spatial((__gm__ bfloat16_t *)(packed + bytes), (__gm__ bfloat16_t *)filter,
+                         (__gm__ bfloat16_t *)(g.p[ConvOut] + bytes), count, g.h, height, width);
 }
-#endif
-#if defined(__DAV_CUBE__)
 __aicore__ inline void GramAProduct(Addresses g)
 {
-    auto table = g.p[GramAT];
-    if (*((__gm__ int32_t *)(table + 252)))
-        TextA::Run(g.p[WK32], g.p[K32], g.p[GramA], table);
-    else
-        VdnMath::Gram<float>(g.p[WK32], g.p[K32], g.p[GramA], g.f * g.h, g.tokens);
+    VdnMath::Gram<float>(g.p[WK32], g.p[K32], g.p[GramA], g.f * g.h, g.tokens);
 }
 __aicore__ inline void GramBProduct(Addresses g)
 {
-    auto table = g.p[GramBT];
-    if (*((__gm__ int32_t *)(table + 252)))
-        TextB::Run(g.p[Value], g.p[Key], g.p[B16], table);
-    else
-        VdnMath::Gram<bfloat16_t>(g.p[Value], g.p[Key], g.p[B16], g.f * g.h, g.tokens);
+    VdnMath::Gram<bfloat16_t>(g.p[Value], g.p[Key], g.p[B16], g.f * g.h, g.tokens);
 }
 #endif
 // Split space-time work at a whole AIC frame group. A complete window
 // becomes consumable as soon as its final right neighbour is published.
-__aicore__ inline void ConvPipeline(Addresses g)
+__aicore__ inline void ConvPipeline(Addresses g, int height, int width)
 {
     const int groups = GetBlockNum() / 4;
     const int half = ((g.span / 2 + groups / 2) / groups) * groups;
@@ -273,7 +261,8 @@ __aicore__ inline void ConvPipeline(Addresses g)
             const bool value = wave >= 2, back = wave % 2;
             const int count = back ? g.span - split : split;
             if (count)
-                Spatial(g, value ? packedV : g.p[Packed], value ? filterV : g.p[Filter], back ? split : 0, count);
+                Spatial(g, value ? packedV : g.p[Packed], value ? filterV : g.p[Filter], height, width,
+                        back ? split : 0, count);
         } else
             GramAProduct(g);
 #else

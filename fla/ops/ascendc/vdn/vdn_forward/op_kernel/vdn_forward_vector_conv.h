@@ -10,9 +10,10 @@ namespace VdnVectorConv {
 using namespace AscendC;
 
 #if defined(__DAV_VEC__)
-__aicore__ inline void Prepare(Addresses g, bool value, int tokens, int height, int width, int firstFrame = 0,
-                               int frameCount = -1)
+__aicore__ inline void Prepare(Addresses g, bool value, int height, int width)
 {
+    const int tokens = g.tokens;
+    const int frameCount = g.span;
     constexpr int dim = 128;
     constexpr int tile = 64;
     constexpr int elements = tile * dim;
@@ -58,16 +59,13 @@ __aicore__ inline void Prepare(Addresses g, bool value, int tokens, int height, 
 
     const int tilesInRow = (width - 1) / tile + 1;
     const int64_t tilesInFrame = int64_t(tilesInRow) * height;
-    if (frameCount < 0)
-        frameCount = g.f - firstFrame;
     const int64_t jobs = int64_t(frameCount) * g.h * tilesInFrame;
     int loadedHead = -1;
     for (int64_t job = worker; job < jobs; job += workers) {
         const int64_t frameJob = job / tilesInFrame;
         const int head = frameJob / frameCount;
-        const int localFrame = frameJob % frameCount;
-        const int frame = firstFrame + localFrame;
-        const int64_t frameHead = int64_t(localFrame) * g.h + head;
+        const int frame = frameJob % frameCount;
+        const int64_t frameHead = int64_t(frame) * g.h + head;
         const int y = (job % tilesInFrame) / tilesInRow;
         const int x = (job % tilesInRow) * tile;
         const int n = width - x < tile ? width - x : tile;
