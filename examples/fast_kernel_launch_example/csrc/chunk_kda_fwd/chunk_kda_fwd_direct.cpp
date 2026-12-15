@@ -331,12 +331,13 @@ void LaunchThreeStages(const LaunchPlan &plan, aclrtStream stream)
 
 template <bool SAFE_GATE, typename T, typename BetaT = float>
 __global__ __aicore__ void ChunkKdaPrepareDirectKernel(
-    PrepareKernelArgs p, GM_ADDR initialState, GM_ADDR attnOut,
-    KdaForward::ChunkKdaFwdAddresses addr, DirectKdaTilingData tiling)
+    GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR aLog, GM_ADDR dtBias,
+    GM_ADDR initialState, GM_ADDR cuSeqlens, GM_ADDR chunkIndices, GM_ADDR aqk, GM_ADDR akk,
+    GM_ADDR attnOut, KdaForward::ChunkKdaFwdAddresses addr, GM_ADDR workspace, DirectKdaTilingData tiling)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    AscendC::SetSysWorkspaceForce(p.workspace);
-    GM_ADDR userWorkspace = AscendC::GetUserWorkspace(p.workspace);
+    AscendC::SetSysWorkspaceForce(workspace);
+    GM_ADDR userWorkspace = AscendC::GetUserWorkspace(workspace);
     if (userWorkspace == nullptr) {
         return;
     }
@@ -344,13 +345,13 @@ __global__ __aicore__ void ChunkKdaPrepareDirectKernel(
     addr.qgScaled = userWorkspace;
     addr.uSeed = userWorkspace + tiling.outputScratchOffset;
     KdaForward::RunFrontEnd<SAFE_GATE, T, float, BetaT, DirectKdaTilingData, CHUNK, DIM, DIM>(
-        p.q, p.k, p.v, p.rawGate, p.beta, p.aLog, p.dtBias, initialState, p.cuSeqlens,
-        p.chunkIndices, p.aqk, p.akk, addr, userWorkspace, tiling, pipe);
+        q, k, v, g, beta, aLog, dtBias, initialState, cuSeqlens, chunkIndices,
+        aqk, akk, addr, userWorkspace, tiling, pipe);
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
     if constexpr (std::is_same_v<T, bfloat16_t>) {
         if (tiling.useDenseFwdH) {
             KdaForward::arch35::ChunkKdaFwdFwdH<T, float, DirectKdaTilingData> fwdH;
-            fwdH.Init(addr.gk, initialState, attnOut, addr.finalState, p.aqk, p.akk, addr.w, addr.u,
+            fwdH.Init(addr.gk, initialState, attnOut, addr.finalState, aqk, akk, addr.w, addr.u,
                       addr.qgScaled, addr.kg, addr.vNew, addr.h, tiling);
             fwdH.Process();
         }
@@ -375,11 +376,12 @@ __global__ __aicore__ void ChunkKdaFwdHDirectKernel(
 
 template <typename T, typename BetaT>
 __global__ __aicore__ void ChunkKdaOutputDirectKernel(
-    PrepareKernelArgs p, GM_ADDR initialState, KdaFinalize::FinalizeArgs args, DirectKdaTilingData tiling)
+    GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR gk, GM_ADDR beta, GM_ADDR initialState,
+    KdaFinalize::FinalizeArgs args, GM_ADDR workspace, DirectKdaTilingData tiling)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    AscendC::SetSysWorkspaceForce(p.workspace);
-    GM_ADDR userWorkspace = AscendC::GetUserWorkspace(p.workspace);
+    AscendC::SetSysWorkspaceForce(workspace);
+    GM_ADDR userWorkspace = AscendC::GetUserWorkspace(workspace);
     if (userWorkspace == nullptr) {
         return;
     }
@@ -392,7 +394,7 @@ __global__ __aicore__ void ChunkKdaOutputDirectKernel(
 #endif
     AscendC::TPipe pipe;
     KdaFinalize::RunChunkKdaOutput<T, float, BetaT>(
-        p.q, p.k, p.v, p.gk, p.beta, initialState, p.cuSeqlens, p.chunkIndices,
+        q, k, v, gk, beta, initialState, args.cuSeqlens, args.chunkIndices,
         userWorkspace, args.aqk, args.vNew, args.h, args.attnOut, userWorkspace, tiling, pipe);
 }
 
@@ -405,19 +407,23 @@ void LaunchStages(const LaunchPlan &plan, aclrtStream stream)
     const auto &tiling = plan.direct;
     const auto blocks = tiling.prepareUsedCoreNum;
     KdaForward::ChunkKdaFwdAddresses addr{p.gk, r.finalState, p.w, p.u, p.qg, p.kg, r.vNew, r.h};
+    const auto prepare = [&](auto safeGate) {
+        ChunkKdaPrepareDirectKernel<decltype(safeGate)::value, T, BetaT><<<blocks, nullptr, stream>>>(
+            p.q, p.k, p.v, p.rawGate, p.beta, p.aLog, p.dtBias, r.initialState, p.cuSeqlens,
+            p.chunkIndices, p.aqk, p.akk, f.attnOut, addr, p.workspace, tiling);
+    };
     if (tiling.safeGate) {
-        ChunkKdaPrepareDirectKernel<true, T, BetaT><<<blocks, nullptr, stream>>>(
-            p, r.initialState, f.attnOut, addr, tiling);
+        prepare(std::true_type{});
     } else {
-        ChunkKdaPrepareDirectKernel<false, T, BetaT><<<blocks, nullptr, stream>>>(
-            p, r.initialState, f.attnOut, addr, tiling);
+        prepare(std::false_type{});
     }
     if (tiling.useDenseFwdH) {
         return;
     }
     ChunkKdaFwdHDirectKernel<T><<<blocks, nullptr, stream>>>(
         r.initialState, p.cuSeqlens, p.chunkIndices, addr, p.workspace, tiling);
-    ChunkKdaOutputDirectKernel<T, BetaT><<<blocks, nullptr, stream>>>(p, r.initialState, f, tiling);
+    ChunkKdaOutputDirectKernel<T, BetaT><<<blocks, nullptr, stream>>>(
+        p.q, p.k, p.v, p.gk, p.beta, r.initialState, f, p.workspace, tiling);
 }
 
 std::vector<int64_t> OutputShape(const Shape &shape, std::initializer_list<int64_t> dims)
