@@ -2844,23 +2844,11 @@ def _kda_bwd_arch22_launch(args, optimized=False):
 
     bias_shape = None if args["dt_bias"] is None else args["dt_bias"].shape
     a = (_prepare_kda_bwd_optimized if optimized else _prepare_kda_bwd_arch22)(args)
-    cu_arg = a["cu_seqlens"]
-    ci_arg = a["chunk_indices"]
-    use_device_varlen = (
-        not optimized
-        and a["chunk_size"] == 32
-        and cu_arg is not None
-        and hasattr(cu_arg, "device")
-        and cu_arg.device.type != "cpu"
-    )
-    if not use_device_varlen:
-        cu_arg = _host_ints(cu_arg)
-        ci_arg = _host_ints(ci_arg)
     outputs = _op("npu_chunk_kda_bwd")(
         a["q"], a["k"], a["v"], a["beta"], a["gk"], a["Aqk"], a["Akk"],
         a["w"], a["qg"], a["kg"], a["v_new"], a["h"], a["d_o"],
         a["raw_g"], a["A_log"], a["dt_bias"],
-        cu_arg, ci_arg,
+        _host_ints(a["cu_seqlens"]), _host_ints(a["chunk_indices"]),
         a["scale"], a["chunk_size"], a["safe_gate"], a["use_gate_in_kernel"],
         a["lower_bound"], a["disable_recompute"], a["use_exp2"], a["state_v_first"],
         optimized, a["q_rstd"], a["k_rstd"], a["beta_eff"],
@@ -2906,16 +2894,8 @@ def npu_chunk_kda_bwd(q, k, v, beta, gk, Aqk, Akk, w, qg, kg, v_new, h, d_o,
     allow_gate_off = (
         arch22 and getattr(q, "ndim", 0) in (3, 4)
         and getattr(v, "ndim", 0) == q.ndim
-        and (
-            (q.shape[-1] == v.shape[-1] and q.shape[-1] in (64, 128, 256))
-            or (
-                chunk_size == 32
-                and (
-                    (q.shape[-1] == v.shape[-1] and q.shape[-1] in (60, 64, 100, 128, 256))
-                    or (q.shape[-1] == 64 and v.shape[-1] == 32)
-                )
-            )
-        )
+        and q.shape[-1] == v.shape[-1]
+        and q.shape[-1] in (64, 128, 256)
     )
     if not use_gate_in_kernel and not allow_gate_off:
         raise ValueError("npu_chunk_kda_bwd: use_gate_in_kernel must be True.")
