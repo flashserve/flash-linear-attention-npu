@@ -4,6 +4,7 @@
  * the BSD 3-Clause License (the "License").
  */
 
+#include "kernel_operator.h"
 #include "chunk_fwd_h_tiling_key.h"
 #include "chunk_fwd_h_policy.h"
 
@@ -19,7 +20,6 @@
 #include "arch22/chunk_fwd_h_utils.h"
 #endif
 
-#include "kernel_operator.h"
 #include "lib/matmul_intf.h"
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
 #include "arch22/chunk_fwd_h_p32_gen.h"
