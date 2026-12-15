@@ -734,8 +734,9 @@ aclnnStatus CheckParams(const ChunkKdaFwdParams &params, KdaFwdLayout &layout, K
         OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "aqkOut");
         return ACLNN_ERR_PARAM_NULLPTR;
     }
-    if (!(params.chunkSize == 64)) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "chunkSize", std::to_string(params.chunkSize), "chunkSize only supports 64 on the three-stage path");
+    const bool arch22ChunkCheck = isV2 && GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2201;
+    if (!(params.chunkSize == 64 || (arch22ChunkCheck && params.chunkSize == 32))) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "chunkSize", std::to_string(params.chunkSize), "chunkSize only supports 64 (or 32 on A2/A3 V2) on the three-stage path");
         return ACLNN_ERR_PARAM_INVALID;
     }
     {
@@ -759,7 +760,7 @@ aclnnStatus CheckParams(const ChunkKdaFwdParams &params, KdaFwdLayout &layout, K
                     params.beta->GetDataType() == DataType::DT_FLOAT16)) {
         return ACLNN_ERR_PARAM_INVALID;
     }
-    const bool emptyPacked = arch22 && params.chunkSize == 64 &&
+    const bool emptyPacked = arch22 && (params.chunkSize == 64 || params.chunkSize == 32) &&
         params.cuSeqlensOptional != nullptr && info.seqlen == 0;
     if (!(info.seqlen > 0 || emptyPacked)) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "T", std::to_string(info.seqlen), "sequence length must be greater than 0");
@@ -948,10 +949,10 @@ bool CanUseKdaFwdV2Path(const ChunkKdaFwdParams &params, const KdaShapeInfo &inf
     if (!arch22 && (params.q->GetDataType() != DataType::DT_BF16 || info.kDim != 128 || info.vDim != 128)) {
         return false;
     }
-    if (params.chunkSize != 64) {
+    if (params.chunkSize != 64 && !(arch22 && params.chunkSize == 32)) {
         return false;
     }
-    const bool general = arch22 && (params.q->GetDataType() == DataType::DT_FLOAT16 ||
+    const bool general = arch22 && (params.chunkSize == 32 || params.q->GetDataType() == DataType::DT_FLOAT16 ||
         params.q->GetDataType() == DataType::DT_FLOAT || info.kDim != 128 ||
         info.vDim != 128 || (params.aqkOut && params.aqkOut->GetDataType()==DataType::DT_FLOAT));
     const bool smallPair =
@@ -959,7 +960,7 @@ bool CanUseKdaFwdV2Path(const ChunkKdaFwdParams &params, const KdaShapeInfo &inf
         (info.kDim == 64 && (info.vDim == 64 || info.vDim == 32)) ||
         (info.kDim == 100 && info.vDim == 100);
     const bool k128NonLegacy = info.kDim == 128 && info.vDim == 128 &&
-        (params.q->GetDataType() != DataType::DT_BF16 ||
+        (params.chunkSize == 32 || params.q->GetDataType() != DataType::DT_BF16 ||
          (params.aqkOut && params.aqkOut->GetDataType() == DataType::DT_FLOAT));
     const bool sl2Pair = info.kDim == 256 && info.vDim == 256;
     if (general && !((params.q->GetDataType() == DataType::DT_BF16 ||
@@ -1529,7 +1530,7 @@ aclnnStatus aclnnChunkKdaFwdGetWorkspaceSize(
         return ACLNN_ERR_INNER_CREATE_EXECUTOR;
     }
     auto executorPtr = uniqueExecutor.get();
-    if (params.chunkSize == 32) {
+    if (params.chunkSize == 32 && GetCurrentPlatformInfo().GetCurNpuArch() != NpuArch::DAV_2201) {
         // chunk32 大融合已迁至独立 L0 算子 ChunkKdaFwdFused，仅由
         // aclnnChunkKdaFwdV2 路由；V1 不再接受 chunk_size=32。
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
@@ -1655,7 +1656,7 @@ aclnnStatus aclnnChunkKdaFwdV2GetWorkspaceSize(
         return ACLNN_ERR_INNER_CREATE_EXECUTOR;
     }
     auto executorPtr = uniqueExecutor.get();
-    if (params.chunkSize == 32) {
+    if (params.chunkSize == 32 && GetCurrentPlatformInfo().GetCurNpuArch() != NpuArch::DAV_2201) {
         if (params.q->GetDataType() == DataType::DT_FLOAT) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "q", "FP32 requires the A2/A3 C64 V2 route");
             return ACLNN_ERR_PARAM_INVALID;

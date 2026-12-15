@@ -1654,7 +1654,7 @@ def _kda_c64_pad_reuse_eligible(q, k, v, g, beta, scale, *, chunk_size=64, layou
     device_name = str(torch.npu.get_device_name(q.device))
     if not any(tag in device_name for tag in ("Ascend910B", "Ascend910C", "Ascend910_93")):
         return False
-    if (chunk_size != 64 or layout not in ("BSND", "TND") or
+    if (chunk_size not in (32, 64) or layout not in ("BSND", "TND") or
             not output_final_state or initial_state is None or
             safe_gate or use_gate_in_kernel or A_log is not None or
             dt_bias is not None or state_v_first or
@@ -1838,7 +1838,7 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
     raw_chunk_indices = chunk_indices
     scale, epsilon, use_exp2, lower_bound = _kda_forward_defaults(
         q, scale, epsilon, use_exp2, lower_bound)
-    if chunk_size == 64 and isinstance(q, torch.Tensor) and 0 in q.shape and _is_kda_bwd_arch22(q):
+    if chunk_size in (32, 64) and isinstance(q, torch.Tensor) and 0 in q.shape and _is_kda_bwd_arch22(q):
         _validate_kda_empty_metadata(
             cu_seqlens, chunk_indices, device=q.device,
             tensors=(("k", k), ("v", v), ("g", g), ("beta", beta),
@@ -1869,11 +1869,11 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
     )
     if getattr(k, "ndim", 0) in (3, 4) and getattr(v, "ndim", 0) in (3, 4):
         pair = k.shape[-1], v.shape[-1]
-        if pair == (256, 256) and chunk_size == 64 and isinstance(q, torch.Tensor) and _is_kda_bwd_arch22(q):
+        if pair == (256, 256) and chunk_size in (32, 64) and isinstance(q, torch.Tensor) and _is_kda_bwd_arch22(q):
             _validate_kda_finite_scalars(scale, lower_bound)
             _validate_kda_aux_overlap(raw_inputs, raw_aux)
             return _npu_chunk_kda_fwd_arch22(**options)
-        if chunk_size == 64 and (pair in _KDA_FWD_PAD_DIM or pair in ((64, 64), (128, 128))):
+        if chunk_size in (32, 64) and (pair in _KDA_FWD_PAD_DIM or pair in ((64, 64), (128, 128))):
             if not all(isinstance(x, torch.Tensor) for x in (q, k, v, g, beta)):
                 raise RuntimeError("npu_chunk_kda_fwd: expected tensor q/k/v/g/beta")
             head_axis = (
@@ -1899,7 +1899,7 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
                 and valid_gva
             )
             general_gate = use_gate_in_kernel and (not safe_gate or A_log is None)
-            extended = (q.dtype == torch.float32 or small_bf16 or is_gva
+            extended = (chunk_size == 32 or q.dtype == torch.float32 or small_bf16 or is_gva
                         or general_gate or (0 in q.shape) or use_qk_l2norm_in_kernel
                         or use_beta_sigmoid_in_kernel or allow_neg_eigval or not use_exp2
                         or epsilon != 1e-6 or any(t is not None for t in

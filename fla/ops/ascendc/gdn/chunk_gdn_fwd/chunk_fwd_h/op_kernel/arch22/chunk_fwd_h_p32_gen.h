@@ -5,7 +5,7 @@
 
 namespace GDN::Arch22 {
 struct GeneralFwdHSequence {
-    uint32_t tokens, keyDim, valueDim, valueBegin, valueCount;
+    uint32_t tokens, keyDim, valueDim, valueBegin, valueCount, chunkSize;
     uint64_t keyOffset, valueOffset, stateOffset, snapshotOffset, snapshotStride;
     bool useExp2, stateVFirst;
 };
@@ -155,8 +155,9 @@ public:
     }
     __aicore__ inline void Process(const GeneralFwdHBuffers &buffers,const GeneralFwdHSequence &sequence) {
         b_=buffers; c_=sequence; LoadState();
-        for (uint32_t begin=0,chunk=0;begin<c_.tokens;begin+=64,++chunk)
-            Chunk(begin,(c_.tokens-begin<64 ? c_.tokens-begin : 64U),chunk);
+        const uint32_t bt=c_.chunkSize?c_.chunkSize:64U;
+        for (uint32_t begin=0,chunk=0;begin<c_.tokens;begin+=bt,++chunk)
+            Chunk(begin,(c_.tokens-begin<bt ? c_.tokens-begin : bt),chunk);
         if (b_.finalState!=nullptr) StoreState<StateT>(b_.finalState,c_.stateOffset);
         AscendC::PipeBarrier<PIPE_ALL>();
     }
@@ -181,6 +182,7 @@ __aicore__ inline void RunGeneralState(const GeneralFwdHBuffers &buffers,GM_ADDR
     AscendC::TPipe pipe;GeneralFwdH<StateT> op;op.Init(pipe);
     AscendC::TQue<AscendC::QuePosition::VECIN,1> metadata;pipe.InitBuffer(metadata,1,32);
     const uint32_t heads=t->vNumHead,key=t->kHeadDim,value=t->vHeadDim,tokens=t->seqlen;
+    const uint32_t bt=t->chunkSize?static_cast<uint32_t>(t->chunkSize):64U;
     const uint32_t tiles=(value+31)/32;
     const uint64_t count=static_cast<uint64_t>(t->batch)*heads*tiles;
     for(uint64_t work=AscendC::GetBlockIdx();work<count;work+=AscendC::GetBlockNum()) {
@@ -190,12 +192,12 @@ __aicore__ inline void RunGeneralState(const GeneralFwdHBuffers &buffers,GM_ADDR
         if(t->isVariedLen) {
             for(uint32_t previous=0;previous<=seq;++previous) {
                 ReadStateBounds(metadata,cu,previous,start,stop);
-                if(previous<seq)prefix+=(stop-start+63)/64;
+                if(previous<seq)prefix+=(stop-start+bt-1)/bt;
             }
-        } else prefix=static_cast<uint64_t>(batch)*((tokens+63)/64);
+        } else prefix=static_cast<uint64_t>(batch)*((tokens+bt-1)/bt);
         const uint64_t token=(static_cast<uint64_t>(batch)*heads+head)*tokens+start;
         GeneralFwdHSequence c{};
-        c.tokens=stop-start;c.keyDim=key;c.valueDim=value;c.valueBegin=tile*32;
+        c.tokens=stop-start;c.keyDim=key;c.valueDim=value;c.valueBegin=tile*32;c.chunkSize=bt;
         c.valueCount=value-c.valueBegin<32?value-c.valueBegin:32;
         c.keyOffset=token*key;c.valueOffset=token*value;
         c.stateOffset=(static_cast<uint64_t>(seq)*heads+head)*key*value;
@@ -472,6 +474,7 @@ struct Args {
     GM_ADDR cu; // non-null only for canonical packed mode
     uint32_t batch, heads, tokens, group, exp2, blocks;
     uint32_t kdim, vdim; // real K/V dims (dense BNSD strides)
+    uint32_t chunkSize;
 };
 __aicore__ inline GM_ADDR Offset(GM_ADDR p, uint64_t floats) { return p + floats * 4; }
 __aicore__ inline uint32_t Min(uint32_t a, uint32_t b) { return a < b ? a : b; }
@@ -492,6 +495,7 @@ struct Work {
         tokenBase = 0;
         chunkBase = 0;
         length = a.tokens;
+        const uint32_t bt = a.chunkSize ? a.chunkSize : 64U;
         if (packed) {
             AscendC::GlobalTensor<int64_t> cu;
             cu.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(a.cu));
@@ -501,10 +505,10 @@ struct Work {
             for (uint32_t seq = 0; seq < batch; ++seq) {
                 const uint64_t begin = static_cast<uint64_t>(cu.GetValue(seq));
                 const uint64_t end = static_cast<uint64_t>(cu.GetValue(seq + 1));
-                chunkBase += (end - begin + 63) / 64;
+                chunkBase += (end - begin + bt - 1) / bt;
             }
         }
-        chunks = (length + 63) / 64;
+        chunks = (length + bt - 1) / bt;
     }
     __aicore__ inline uint64_t Input(const Args &a, uint32_t token) const {
         if (packed) return (uint64_t(head) * a.tokens + tokenBase + token) * a.kdim;
@@ -691,8 +695,9 @@ public:
             StoreState(a, w, Offset(a.h, w.Snapshot(a, 0)));
         }
         CrossCoreSetFlag<0x2, PIPE_MTE3>(H_READY);
+        const uint32_t bt = a.chunkSize ? a.chunkSize : 64U;
         for (uint32_t c = 0; c < w.chunks; ++c) {
-            uint32_t start = c * 64, rows = Min(64, w.length - start);
+            uint32_t start = c * bt, rows = Min(bt, w.length - start);
             bool hasP = a.initial || c > 0, update = c + 1 < w.chunks || a.final;
             bool splitGate = false;
             if (active && update) {
@@ -766,8 +771,9 @@ __aicore__ inline void CubeWork(Cube<Q, N> &op, const Args &a,
     constexpr uint32_t SLOT_FLOATS =
         64 * N + 64 * N + Q * N + 64;
     bool hadP = false, hadD = false;
+    const uint32_t bt = a.chunkSize ? a.chunkSize : 64U;
     for (uint32_t c = 0; c < w.chunks; ++c) {
-        uint32_t start = c * 64, rows = Min(64, w.length - start);
+        uint32_t start = c * bt, rows = Min(bt, w.length - start);
         bool hasP = a.initial || c > 0, update = c + 1 < w.chunks || a.final;
         CrossCoreWaitFlag<0x2, PIPE_MTE2>(H_READY);
         if (hasP) {
@@ -842,6 +848,7 @@ struct PackWork {
         tokenBase = 0;
         chunkBase = 0;
         length = a.tokens;
+        const uint32_t bt = a.chunkSize ? a.chunkSize : 64U;
         if (packed) {
             AscendC::GlobalTensor<int64_t> cu;
             cu.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(a.cu));
@@ -851,10 +858,10 @@ struct PackWork {
             for (uint32_t seq = 0; seq < batch; ++seq) {
                 const uint64_t begin = static_cast<uint64_t>(cu.GetValue(seq));
                 const uint64_t end = static_cast<uint64_t>(cu.GetValue(seq + 1));
-                chunkBase += (end - begin + 63) / 64;
+                chunkBase += (end - begin + bt - 1) / bt;
             }
         }
-        chunks = (length + 63) / 64;
+        chunks = (length + bt - 1) / bt;
     }
     __aicore__ inline uint64_t Input(const Args &a, uint32_t token) const {
         if (packed) return (uint64_t(head) * a.tokens + tokenBase + token) * a.kdim;
@@ -1080,8 +1087,9 @@ public:
             }
         }
         CrossCoreSetFlag<0x2, PIPE_MTE3>(H_READY);
+        const uint32_t bt = a.chunkSize ? a.chunkSize : 64U;
         for (uint32_t c = 0; c < w.chunks; ++c) {
-            uint32_t start = c * 64, rows = Min(64, w.length - start);
+            uint32_t start = c * bt, rows = Min(bt, w.length - start);
             bool hasP = a.initial || c > 0, update = c + 1 < w.chunks || a.final;
             bool splitGate = false;
             if (active && update) {
@@ -1156,8 +1164,9 @@ __aicore__ inline void DirectCubeWork(Cube<Q, 64> &op, const Args &a,
     GM_ADDR p = Offset(a.scratch, uint64_t(core) * SLOT_FLOATS);
     GM_ADDR right = Offset(p, 64 * 64);
     GM_ADDR d = Offset(right, 64 * 64);
+    const uint32_t bt = a.chunkSize ? a.chunkSize : 64U;
     for (uint32_t c = 0; c < w.chunks; ++c) {
-        const uint32_t start = c * 64, rows = Min(64, w.length - start);
+        const uint32_t start = c * bt, rows = Min(bt, w.length - start);
         const bool hasP = a.initial || c > 0;
         const bool update = c + 1 < w.chunks || a.final;
         CrossCoreWaitFlag<0x2, PIPE_MTE2>(H_READY);

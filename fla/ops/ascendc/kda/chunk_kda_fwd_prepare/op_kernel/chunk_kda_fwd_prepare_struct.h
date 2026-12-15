@@ -38,6 +38,7 @@ struct PrepareRuntimeTiling {
     uint32_t outputMode = 0;
     uint32_t pipelineVariant = 0;
     bool useExp2 = false;
+    uint32_t chunkSize = 64;
     uint32_t keyDim = 0;
     uint32_t valueDim = 0;
     uint32_t smallAdaptiveRows = 0;

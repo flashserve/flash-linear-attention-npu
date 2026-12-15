@@ -30,6 +30,7 @@ struct FinalizeShape {
     uint64_t seqLen = 0;
     int64_t keyDim = 0;
     int64_t valueDim = 0;
+    int64_t chunkSize = 64;
     bool packed = false;
     bool sequenceMajor = false;
 };
@@ -114,10 +115,12 @@ bool ResolveInputs(gert::TilingContext *context, FinalizeShape &info)
     const gert::Shape &vShape = vNew->GetOriginShape();
     const gert::Shape &hShape = h->GetOriginShape();
     const gert::Shape &oShape = out->GetOriginShape();
-    if (qShape.GetDimNum() == 0 || vShape.GetDimNum() == 0) return false;
+    if (qShape.GetDimNum() == 0 || vShape.GetDimNum() == 0 || aShape.GetDimNum() == 0) return false;
     info.keyDim = qShape.GetDim(qShape.GetDimNum()-1);
     info.valueDim = vShape.GetDim(vShape.GetDimNum()-1);
+    info.chunkSize = aShape.GetDim(aShape.GetDimNum()-1);
     const bool general = context->GetInputDesc(FINALIZE_INPUT_QG_SCALED)->GetDataType() == ge::DT_FLOAT;
+    if (info.chunkSize != 64 && !(general && info.chunkSize == 32)) return false;
     const bool equalPair = info.keyDim == info.valueDim &&
         (info.keyDim == 60 || info.keyDim == 64 || info.keyDim == 100 || info.keyDim == 128 || info.keyDim == 256);
     if ((!general && (info.keyDim != 128 || info.valueDim != 128)) ||
@@ -135,7 +138,7 @@ bool ResolveInputs(gert::TilingContext *context, FinalizeShape &info)
             HasShape(vShape, {1, static_cast<int64_t>(info.heads),
                               static_cast<int64_t>(info.seqLen), info.valueDim});
         if (!HasShape(aShape, {static_cast<int64_t>(info.heads),
-                               static_cast<int64_t>(info.seqLen), 64}) ||
+                               static_cast<int64_t>(info.seqLen), info.chunkSize}) ||
             !vShapeValid) {
             return false;
         }
@@ -153,7 +156,7 @@ bool ResolveInputs(gert::TilingContext *context, FinalizeShape &info)
     info.seqLen = static_cast<uint64_t>(qShape.GetDim(2));
     if (!HasShape(aShape, {static_cast<int64_t>(info.batch),
                            static_cast<int64_t>(info.heads),
-                           static_cast<int64_t>(info.seqLen), 64}) ||
+                           static_cast<int64_t>(info.seqLen), info.chunkSize}) ||
         !HasShape(vShape, {static_cast<int64_t>(info.batch),
                            static_cast<int64_t>(info.heads),
                            static_cast<int64_t>(info.seqLen), info.valueDim})) {
@@ -207,7 +210,8 @@ bool ResolveSequenceInfo(gert::TilingContext *context,
             return false;
         }
         seqNum = info.batch;
-        totalChunks = (info.seqLen - 1) / FINALIZE_CHUNK_ROWS + 1;
+        const uint64_t chunkRows = static_cast<uint64_t>(info.chunkSize);
+        totalChunks = (info.seqLen - 1) / chunkRows + 1;
         return true;
     }
     if (info.batch != 1) {
@@ -241,7 +245,8 @@ bool ResolveSequenceInfo(gert::TilingContext *context,
         }
         const uint64_t length = static_cast<uint64_t>(
             lengths[seq + 1] - lengths[seq]);
-        totalChunks += (length + FINALIZE_CHUNK_ROWS - 1) / FINALIZE_CHUNK_ROWS;
+        const uint64_t chunkRows = static_cast<uint64_t>(info.chunkSize);
+        totalChunks += (length + chunkRows - 1) / chunkRows;
         if (totalChunks > std::numeric_limits<uint32_t>::max()) {
             return false;
         }
@@ -262,7 +267,8 @@ bool ResolveSequenceInfo(gert::TilingContext *context,
     for (uint64_t seq = 0; seq < seqNum; ++seq) {
         const uint64_t length = static_cast<uint64_t>(
             lengths[seq + 1] - lengths[seq]);
-        const uint64_t chunks = (length + FINALIZE_CHUNK_ROWS - 1) / FINALIZE_CHUNK_ROWS;
+        const uint64_t chunkRows = static_cast<uint64_t>(info.chunkSize);
+        const uint64_t chunks = (length + chunkRows - 1) / chunkRows;
         for (uint64_t chunk = 0; chunk < chunks; ++chunk) {
             if (pairs[offset] != static_cast<int64_t>(seq) ||
                 pairs[offset + 1] != static_cast<int64_t>(chunk)) {
@@ -412,7 +418,8 @@ ge::graphStatus Tiling4ChunkKdaFwdFinalize(gert::TilingContext *context)
     uint64_t p32WorkspaceOffset = 0;
     bool p32Path = false;
     bool p32HeadOnly = false;
-    const bool kv256 = general && info.keyDim == 256 && info.valueDim == 256;
+    const bool kv256 = general && info.keyDim == 256 && info.valueDim == 256 &&
+                       info.chunkSize == 64;
     constexpr bool p32PairFallback = false;
     if (general) {
         // P32 fast path qualification: FP32 caches on A2/A3. Device-validated
@@ -509,6 +516,7 @@ ge::graphStatus Tiling4ChunkKdaFwdFinalize(gert::TilingContext *context)
     // workspace must then double per core (see Finalize P32 design).
     tiling.set_p32PairFallback(p32PairFallback);
     tiling.set_p32HeadOnly(p32HeadOnly);
+    tiling.set_chunkSize(static_cast<uint32_t>(info.chunkSize));
     const uint64_t minimumChunksPerCore =
         schedule.chunkWorkItems / schedule.usedCoreNum;
     const uint64_t moverMinimumChunksPerCore = isVarLen

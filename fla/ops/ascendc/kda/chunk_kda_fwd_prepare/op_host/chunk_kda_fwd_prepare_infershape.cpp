@@ -189,7 +189,7 @@ static ge::graphStatus InferShapeChunkKdaFwdPrepare(
             chunkSize = *chunkSizePtr;
         }
     }
-    if (chunkSize != 64) {
+    if (chunkSize != 64 && chunkSize != 32) {
         return ge::GRAPH_FAILED;
     }
 

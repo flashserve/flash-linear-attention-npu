@@ -2162,12 +2162,13 @@ __aicore__ inline void CubeWork(Cube &op, const Args &a, const Work &w, uint32_t
     bool hadP[2] = {false, false};
     bool hadD[2] = {false, false};
     bool wPrefetched = false;
+    const uint32_t bt = a.chunkSize ? a.chunkSize : 64U;
     if (w.chunks > 0 && a.initial != nullptr) {
-        op.StartLoadW(Offset(a.w, w.Input(a, 0)), Min(64, w.length));
+        op.StartLoadW(Offset(a.w, w.Input(a, 0)), Min(bt, w.length));
         wPrefetched = true;
     }
     for (uint32_t c = 0; c < w.chunks; ++c) {
-        const uint32_t start = c * 64, rows = Min(64, w.length - start);
+        const uint32_t start = c * bt, rows = Min(bt, w.length - start);
         const bool hasP = (a.initial != nullptr) || (c > 0);
         const bool update = (c + 1 < w.chunks) || (a.final != nullptr);
         if (update) {
@@ -2199,8 +2200,8 @@ __aicore__ inline void CubeWork(Cube &op, const Args &a, const Work &w, uint32_t
         }
         if (c + 1 < w.chunks) {
             // Overlap next chunk's W[c+1] GM->L1 read with S2 compute (disjoint L1W region).
-            const uint32_t nextStart = (c + 1) * 64;
-            op.StartLoadW(Offset(a.w, w.Input(a, nextStart)), Min(64, w.length - nextStart));
+            const uint32_t nextStart = (c + 1) * bt;
+            op.StartLoadW(Offset(a.w, w.Input(a, nextStart)), Min(bt, w.length - nextStart));
             wPrefetched = true;
         }
         if (update) {

@@ -82,6 +82,7 @@ struct P32Tiling {
     uint32_t keyDim = 0;
     uint32_t valueDim = 0;
     uint32_t valueTiles = 0;
+    uint32_t chunkSize = kRows;
     bool outputSequenceMajor = false;
     bool stateVFirst = false;
     bool pairMode = false;
@@ -122,6 +123,7 @@ struct Work {
         flat = id / (t.valueTiles * t.heads);
         batch = t.isVarLen ? 0 : flat / t.totalChunks;
         chunk = t.isVarLen ? flat : flat % t.totalChunks;
+        const uint32_t bt = t.chunkSize ? t.chunkSize : kRows;
         if (t.isVarLen) {
             const __gm__ int64_t *cu = reinterpret_cast<const __gm__ int64_t *>(t.cuSeqlens);
             const __gm__ int64_t *indices = reinterpret_cast<const __gm__ int64_t *>(t.chunkIndices);
@@ -135,7 +137,7 @@ struct Work {
                 uint32_t prefix = 0;
                 for (uint32_t i = 0; i < t.seqNum; ++i) {
                     const uint32_t length = static_cast<uint32_t>(cu[i + 1] - cu[i]);
-                    const uint32_t count = (length + kRows - 1) / kRows;
+                    const uint32_t count = (length + bt - 1) / bt;
                     if (flat < prefix + count) {
                         seq = i;
                         localChunk = flat - prefix;
@@ -144,14 +146,14 @@ struct Work {
                     prefix += count;
                 }
             }
-            tokenBegin = static_cast<uint32_t>(cu[seq]) + localChunk * kRows;
+            tokenBegin = static_cast<uint32_t>(cu[seq]) + localChunk * bt;
             rows = static_cast<uint32_t>(cu[seq + 1]) - tokenBegin;
         } else {
-            tokenBegin = chunk * kRows;
+            tokenBegin = chunk * bt;
             rows = t.seqLen - tokenBegin;
         }
-        if (rows > kRows) {
-            rows = kRows;
+        if (rows > bt) {
+            rows = bt;
         }
         mp = (rows + 15) / 16 * 16;
         n = t.valueDim - vt * kTile;
@@ -161,7 +163,7 @@ struct Work {
         const uint64_t token =
             (static_cast<uint64_t>(batch) * t.heads + head) * t.seqLen + tokenBegin;
         qOff = token * t.keyDim;
-        aqkOff = token * kRows;
+        aqkOff = token * bt;
         vOff = token * t.valueDim + static_cast<uint64_t>(vt) * kTile;
         hOff = ((static_cast<uint64_t>(batch) * t.totalChunks + chunk) * t.heads + head) *
                t.keyDim * t.valueDim;
@@ -368,7 +370,7 @@ public:
         WaitFlag<HardEvent::MTE1_MTE2>(avFree_);
         auto al = L1At(AqkOff());
         auto bl = L1At(VnewOff());
-        if (validM != mp) {
+        if (validM != mp || as < kTile) {
             ZeroL1(al, kPacketBytes / 32);
         }
         if (validM < kRows || n != kTile) {
@@ -381,7 +383,7 @@ public:
         cp.ndNum = 1;
         cp.dstNzNStride = 1;
         cp.nValue = validM;
-        cp.dValue = kTile;
+        cp.dValue = as;
         cp.srcDValue = as;
         cp.dstNzC0Stride = mp;
         DataCopy(al, ag[offA], cp);
@@ -490,7 +492,7 @@ public:
     {
         const uint32_t cBank = slot;
         BeginAccum(cBank);
-        LoadAv(aqk, vNew, kRows, t.valueDim, w.mp, w.rows, w.n, w.aqkOff, w.vOff);
+        LoadAv(aqk, vNew, t.chunkSize, t.valueDim, w.mp, w.rows, w.n, w.aqkOff, w.vOff);
         const uint32_t packets = (t.keyDim + kTile - 1) / kTile;
         const uint32_t bStride = t.stateVFirst ? t.keyDim : t.valueDim;
         const uint64_t q0 = w.qOff;
@@ -529,8 +531,8 @@ public:
     // resident lifecycle uses the avFree_/avReady_ pair, Vnew the vnFree_/
     // vnReady_ pair, so both can overlap without extra event directions.
     __aicore__ inline void LoadResident(GM_ADDR q, GM_ADDR aqk, uint32_t as,
-                                        uint32_t mp, uint32_t validM, uint32_t k,
-                                        uint64_t qOff, uint64_t aqkOff)
+                                        uint32_t aqkCols, uint32_t mp, uint32_t validM,
+                                        uint32_t k, uint64_t qOff, uint64_t aqkOff)
     {
         WaitFlag<HardEvent::MTE1_MTE2>(avFree_);
         const uint32_t packets = (k + kTile - 1) / kTile;
@@ -554,7 +556,7 @@ public:
             DataCopy(al, ag[qOff + p * kTile], cp);
         }
         auto aqkL1 = L1At(AqkOff());
-        if (validM != mp) {
+        if (validM != mp || aqkCols < kTile) {
             ZeroL1(aqkL1, kPacketBytes / 32);
         }
         GlobalTensor<float> bg;
@@ -563,8 +565,8 @@ public:
         cp.ndNum = 1;
         cp.dstNzNStride = 1;
         cp.nValue = validM;
-        cp.dValue = kTile;
-        cp.srcDValue = kRows;
+        cp.dValue = aqkCols;
+        cp.srcDValue = aqkCols;
         cp.dstNzC0Stride = mp;
         DataCopy(aqkL1, bg[aqkOff], cp);
         SetFlag<HardEvent::MTE2_MTE1>(avReady_);
@@ -618,7 +620,7 @@ public:
                                                GM_ADDR aqk, GM_ADDR vNew, GM_ADDR h,
                                                GM_ADDR result)
     {
-        LoadResident(q, aqk, t.keyDim, w.mp, w.rows, t.keyDim, w.qOff, w.aqkOff);
+        LoadResident(q, aqk, t.keyDim, t.chunkSize, w.mp, w.rows, t.keyDim, w.qOff, w.aqkOff);
         WaitFlag<HardEvent::MTE2_MTE1>(avReady_);
         const uint32_t packets = (t.keyDim + kTile - 1) / kTile;
         const uint32_t bStride = t.stateVFirst ? t.keyDim : t.valueDim;
@@ -672,7 +674,7 @@ public:
                                            GM_ADDR pairQh, GM_ADDR pairAv)
     {
         BeginAccum(0);
-        LoadAv(aqk, vNew, kRows, t.valueDim, w.mp, w.rows, w.n, w.aqkOff, w.vOff);
+        LoadAv(aqk, vNew, t.chunkSize, t.valueDim, w.mp, w.rows, w.n, w.aqkOff, w.vOff);
         const uint32_t packets = (t.keyDim + kTile - 1) / kTile;
         const uint32_t bStride = t.stateVFirst ? t.keyDim : t.valueDim;
         const uint64_t q0 = w.qOff;
@@ -951,6 +953,7 @@ __aicore__ inline void RunP32(GM_ADDR q, GM_ADDR aqk, GM_ADDR vNew, GM_ADDR h, G
     t.keyDim = td.keyDim;
     t.valueDim = td.valueDim;
     t.valueTiles = (td.valueDim + kTile - 1) / kTile;
+    t.chunkSize = td.chunkSize ? td.chunkSize : kRows;
     t.outputSequenceMajor = td.outputSequenceMajor;
     t.stateVFirst = td.stateVFirst;
     t.pairMode = td.p32PairFallback;
@@ -972,7 +975,7 @@ __aicore__ inline void RunP32(GM_ADDR q, GM_ADDR aqk, GM_ADDR vNew, GM_ADDR h, G
 #include "kernel_operator.h"
 namespace KDA::Arch22 {
 struct GeneralFinalizeChunk {
-    uint32_t rows, keyDim, valueDim, valueBegin, valueCount;
+    uint32_t rows, keyDim, valueDim, valueBegin, valueCount, chunkSize;
     uint64_t keyOffset, valueOffset, scoreOffset, stateOffset, outputOffset, outputStride;
     bool stateVFirst;
 };
@@ -1056,7 +1059,7 @@ public:
                 AscendC::Muls(product_,state_[k*32],q,c_.valueCount);Barrier();
                 AscendC::Add(inter_,inter_,product_,c_.valueCount);Barrier();
             }
-            Read(row_,b_.aqk,c_.scoreOffset+i*64,64);
+            Read(row_,b_.aqk,c_.scoreOffset+i*c_.chunkSize,c_.chunkSize);
             for(uint32_t j=0;j<=i;++j){
                 ToScalar();float score=row_.GetValue(j);
                 Read(value_,b_.vNew,c_.valueOffset+j*c_.valueDim+c_.valueBegin,c_.valueCount);
@@ -1094,13 +1097,14 @@ __aicore__ inline void RunGeneralFinalize(const GeneralFinalizeBuffers &buffers,
     AscendC::TQue<AscendC::QuePosition::VECIN,1> metadata;pipe.InitBuffer(metadata,1,32);
     const uint32_t tiles=(t.valueDim+31)/32;
     const uint64_t count=static_cast<uint64_t>(t.totalChunks)*(t.isVarLen?1:t.batch)*t.valueHeadNum*tiles;
+    const uint32_t bt = t.chunkSize ? t.chunkSize : 64U;
     for(uint64_t work=AscendC::GetBlockIdx();work<count;work+=t.usedCoreNum) {
         const uint32_t tile=work%tiles;
         const uint32_t head=(work/tiles)%t.valueHeadNum;
         const uint32_t flatChunk=work/(tiles*t.valueHeadNum);
         const uint32_t batch=t.isVarLen?0:flatChunk/t.totalChunks;
         const uint32_t chunk=flatChunk%t.totalChunks;
-        uint32_t begin=chunk*64,end=t.seqLen;
+        uint32_t begin=chunk*bt,end=t.seqLen;
         if(t.isVarLen) {
             int64_t seq=0,local=chunk,start=0,stop=0;
             if(indices!=nullptr) {
@@ -1109,20 +1113,21 @@ __aicore__ inline void RunGeneralFinalize(const GeneralFinalizeBuffers &buffers,
             } else {
                 for(;seq<t.seqNum;++seq) {
                     ReadFinalizePair(metadata,cu,seq,start,stop);
-                    const int64_t chunks=(stop-start+63)/64;
+                    const int64_t chunks=(stop-start+bt-1)/bt;
                     if(local<chunks)break;
                     local-=chunks;
                 }
             }
-            begin=static_cast<uint32_t>(start+local*64);end=static_cast<uint32_t>(stop);
+            begin=static_cast<uint32_t>(start+local*bt);end=static_cast<uint32_t>(stop);
         }
         const uint64_t token=(static_cast<uint64_t>(batch)*t.valueHeadNum+head)*t.seqLen+begin;
         const uint64_t outToken=t.outputSequenceMajor?
             (static_cast<uint64_t>(batch)*t.seqLen+begin)*t.valueHeadNum+head:token;
         GeneralFinalizeChunk c{};
-        c.rows=end-begin<64?end-begin:64;c.keyDim=t.keyDim;c.valueDim=t.valueDim;
+        c.rows=end-begin<bt?end-begin:bt;c.keyDim=t.keyDim;c.valueDim=t.valueDim;
         c.valueBegin=tile*32;c.valueCount=t.valueDim-c.valueBegin<32?t.valueDim-c.valueBegin:32;
-        c.keyOffset=token*t.keyDim;c.valueOffset=token*t.valueDim;c.scoreOffset=token*64;
+        c.chunkSize=bt;
+        c.keyOffset=token*t.keyDim;c.valueOffset=token*t.valueDim;c.scoreOffset=token*bt;
         c.stateOffset=((static_cast<uint64_t>(batch)*t.totalChunks+chunk)*t.valueHeadNum+head)*t.keyDim*t.valueDim;
         c.outputOffset=outToken*t.valueDim;c.outputStride=static_cast<uint64_t>(t.valueDim)*(t.outputSequenceMajor?t.valueHeadNum:1);
         c.stateVFirst=t.stateVFirst;op.Process(buffers,c);

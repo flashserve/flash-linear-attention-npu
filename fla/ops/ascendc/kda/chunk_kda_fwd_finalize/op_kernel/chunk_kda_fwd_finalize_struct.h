@@ -50,6 +50,7 @@ struct ChunkKdaFwdFinalizeTilingData {
     uint64_t p32WorkspaceOffset;
     bool p32PairFallback;
     bool p32HeadOnly;
+    uint32_t chunkSize;
 };
 
 struct FinalizeChunk {

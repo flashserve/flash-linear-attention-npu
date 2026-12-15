@@ -134,7 +134,8 @@ __global__ __aicore__ void chunk_fwd_h(
             cu_seqlens,
             static_cast<uint32_t>(tilingData->batch),static_cast<uint32_t>(tilingData->vNumHead),
             static_cast<uint32_t>(tilingData->seqlen),vSplits,USE_EXP2 ? 1U : 0U,
-            static_cast<uint32_t>(tilingData->coreBoundCount)};
+            static_cast<uint32_t>(tilingData->coreBoundCount),
+            static_cast<uint32_t>(tilingData->chunkSize)};
         GDN::Arch22::FwdH256::Launch(fast);
 #endif
         return;
@@ -150,7 +151,8 @@ __global__ __aicore__ void chunk_fwd_h(
             static_cast<uint32_t>(tilingData->seqlen),1,USE_EXP2 ? 1U : 0U,
             static_cast<uint32_t>(tilingData->coreBoundCount),
             static_cast<uint32_t>(tilingData->kHeadDim),
-            static_cast<uint32_t>(tilingData->vHeadDim)};
+            static_cast<uint32_t>(tilingData->vHeadDim),
+            static_cast<uint32_t>(tilingData->chunkSize)};
         GDN::Arch22::FwdHGen::Launch<P32_GEN>(gen);
 #endif
         return;

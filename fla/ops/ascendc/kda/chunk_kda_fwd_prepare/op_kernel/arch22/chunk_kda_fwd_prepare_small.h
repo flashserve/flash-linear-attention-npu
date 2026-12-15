@@ -1268,7 +1268,8 @@ public:
         Barrier();
         if(WantOut(8U) && w.owner[lane])WriteRows(a_.kHat,qkCache,kh_,w.rows,key_,kp_);
 
-        for(uint32_t band=0;band<4;++band) {
+        const uint32_t maxBands=(t.chunkSize?t.chunkSize:64U)/16U;
+        for(uint32_t band=0;band<maxBands;++band) {
             const uint32_t begin=band*16,end=begin+16;
             const uint32_t valid=begin<w.rows?
                 (w.rows-begin<16?w.rows-begin:16):0;
@@ -1426,8 +1427,9 @@ public:
 
     __aicore__ inline void Lower(const Work &w,uint32_t lane,uint32_t slot) {
         const auto &t=a_.tiling;const uint32_t h=w.head[lane];
+        const uint32_t bt=t.chunkSize?t.chunkSize:64U;
         const uint64_t record=RecordBase(slot,lane);
-        const uint64_t score=Out(t,w,h,t.valueHeadNum,64);
+        const uint64_t score=Out(t,w,h,t.valueHeadNum,bt);
         // g_[0..4096)=p, g_[4096..8192)=x, kh_[0..4096)=aqk, v_[0..8192)=coefficients.
         auto p=g_,x=g_[4096],aqk=kh_,coefficients=v_;
         auto batchIndices=kh_[4096].ReinterpretCast<int32_t>();
@@ -1461,7 +1463,8 @@ public:
             Barrier();
         }
         // Write Aqk asynchronously while running exact FP32 LeafInverse64 in UB.
-        Write(a_.aqk,score,aqk,w.rows*64,false);
+        if(bt==64U) Write(a_.aqk,score,aqk,w.rows*64,false);
+        else WriteRows(a_.aqk,score,aqk,w.rows,bt,64);
 
         const uint32_t steps=w.rows>1?w.rows-1:0;
         for(uint32_t begin=0;begin<steps;begin+=16) {
@@ -1480,7 +1483,8 @@ public:
         }
         Write(a_.workspace+record+record_.x,0,x,4096,false);
         if(t.outputMode!=0 && WantOut(1U) && a_.akk!=nullptr) {
-            Write(a_.akk,score,x,w.rows*64,false);
+            if(bt==64U) Write(a_.akk,score,x,w.rows*64,false);
+            else WriteRows(a_.akk,score,x,w.rows,bt,64);
         }
         DrainStores();
     }
@@ -1640,7 +1644,8 @@ public:
         auto k=Gm<float>(a_.workspace+base+record_.kPlus);
         auto l1a=L1(lane,l1Layout_.scoreA);
         auto l1b=L1(lane,l1Layout_.scoreB);
-        for(uint32_t band=0;band<4;++band) {
+        const uint32_t maxBands=(a_.tiling.chunkSize?a_.tiling.chunkSize:64U)/16U;
+        for(uint32_t band=0;band<maxBands;++band) {
             const uint32_t n=16*(band+1);
             // The complete Kp reduction remains in one L0C product. Only
             // valid K features have nonzero factors; K60/K100 padding is

@@ -225,9 +225,9 @@ uint64_t CeilDiv(uint64_t value, uint64_t divisor)
 }
 
 bool ResolveSequenceInfo(gert::TilingContext *context,
-                         const PrepareShapeInfo &shape, uint64_t &seqNum,
-                         uint64_t &totalChunks, bool &isVarLen,
-                         uint32_t &maxChunkRows)
+                         const PrepareShapeInfo &shape, uint64_t chunkSize,
+                         uint64_t &seqNum, uint64_t &totalChunks,
+                         bool &isVarLen, uint32_t &maxChunkRows)
 {
     const auto *cuTensor =
         context->GetOptionalInputTensor(PREPARE_INPUT_CU_SEQLENS);
@@ -243,9 +243,9 @@ bool ResolveSequenceInfo(gert::TilingContext *context,
             return false;
         }
         seqNum = static_cast<uint64_t>(shape.batch);
-        totalChunks = CeilDiv(static_cast<uint64_t>(shape.seqLen),
-                              PREPARE_CHUNK_SIZE);
-        maxChunkRows=static_cast<uint32_t>(std::min<int64_t>(shape.seqLen,64));
+        totalChunks = CeilDiv(static_cast<uint64_t>(shape.seqLen), chunkSize);
+        maxChunkRows = static_cast<uint32_t>(
+            std::min<uint64_t>(static_cast<uint64_t>(shape.seqLen), chunkSize));
         return totalChunks != 0;
     }
 
@@ -289,8 +289,10 @@ bool ResolveSequenceInfo(gert::TilingContext *context,
             return false;
         }
         const uint64_t length = static_cast<uint64_t>(cu[seq + 1] - cu[seq]);
-        maxChunkRows=std::max(maxChunkRows,static_cast<uint32_t>(std::min<uint64_t>(length,64)));
-        const uint64_t sequenceChunks = CeilDiv(length, PREPARE_CHUNK_SIZE);
+        maxChunkRows = std::max(
+            maxChunkRows,
+            static_cast<uint32_t>(std::min<uint64_t>(length, chunkSize)));
+        const uint64_t sequenceChunks = CeilDiv(length, chunkSize);
         if (totalChunks > std::numeric_limits<uint64_t>::max() - sequenceChunks) {
             OP_LOGE_WITHOUT_REPORT(
                 context->GetNodeName(), "cu_seqlens: total chunk count overflows uint64");
@@ -326,7 +328,7 @@ bool ResolveSequenceInfo(gert::TilingContext *context,
     uint64_t offset = 0;
     for (uint64_t seq = 0; seq < seqNum; ++seq) {
         const uint64_t length = static_cast<uint64_t>(cu[seq + 1] - cu[seq]);
-        const uint64_t chunks = CeilDiv(length, PREPARE_CHUNK_SIZE);
+        const uint64_t chunks = CeilDiv(length, chunkSize);
         for (uint64_t chunk = 0; chunk < chunks; ++chunk) {
             if (indices[offset] != static_cast<int64_t>(seq) ||
                 indices[offset + 1] != static_cast<int64_t>(chunk)) {
@@ -489,9 +491,12 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
 
         return ge::GRAPH_FAILED;
     }
-    if (*chunkSizePtr != PREPARE_CHUNK_SIZE) {
+    const auto *generalEarlyPtr = attrs->GetAttrPointer<bool>(PREPARE_ATTR_KV256_PATH);
+    const bool generalEarly = generalEarlyPtr != nullptr && *generalEarlyPtr;
+    if (*chunkSizePtr != PREPARE_CHUNK_SIZE &&
+        !(generalEarly && *chunkSizePtr == 32)) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "chunk_size",
-            std::to_string(*chunkSizePtr), "chunk_size 只支持 64");
+            std::to_string(*chunkSizePtr), "chunk_size 只支持 64 (或 A2/A3 general_path 下的 32)");
 
         return ge::GRAPH_FAILED;
     }
@@ -600,7 +605,8 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
     uint64_t totalChunks = 0;
     bool isVarLen = false;
     uint32_t maxChunkRows=0;
-    if (!ResolveSequenceInfo(context, shape, seqNum, totalChunks, isVarLen,maxChunkRows) ||
+    if (!ResolveSequenceInfo(context, shape, static_cast<uint64_t>(*chunkSizePtr),
+                             seqNum, totalChunks, isVarLen, maxChunkRows) ||
         seqNum > std::numeric_limits<uint32_t>::max() ||
         totalChunks > std::numeric_limits<uint32_t>::max()) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "cu_seqlens",
@@ -736,6 +742,7 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
         : (useSl2 ? (0x100U | optOutMask) : 0U);
     tiling.set_pipelineVariant(variant);
     tiling.set_useExp2(*useExp2Ptr);
+    tiling.set_chunkSize(static_cast<uint32_t>(*chunkSizePtr));
 
     context->SetTilingKey(tilingKey);
     context->SetBlockDim(schedule.usedCoreNum);

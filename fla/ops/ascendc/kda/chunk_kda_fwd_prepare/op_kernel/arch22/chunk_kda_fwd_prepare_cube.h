@@ -179,9 +179,10 @@ public:
         const uint64_t mask=(static_cast<uint64_t>(hi)<<32)|lo;
         if(mask){AdaptiveScores(lane,slot,mask);return;}
         LoadScoreBand(base,0,0);
-        for(uint32_t band=0;band<4;++band) {
+        const uint32_t maxBands=(a_.tiling.chunkSize?a_.tiling.chunkSize:64U)/16U;
+        for(uint32_t band=0;band<maxBands;++band) {
             const uint32_t bank=band&1,cSlot=band&1;
-            if(band+1<4)LoadScoreBand(base,band+1,(band+1)&1);
+            if(band+1<maxBands)LoadScoreBand(base,band+1,(band+1)&1);
             const uint32_t n=16*(band+1);
             WaitFlag<HardEvent::MTE2_MTE1>(copyReady_[bank]);
             WaitFlag<HardEvent::FIX_M>(cFree_[cSlot]);
