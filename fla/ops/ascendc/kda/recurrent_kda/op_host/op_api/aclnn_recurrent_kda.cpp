@@ -26,6 +26,8 @@
 #include "opdev/tensor_view_utils.h"
 #include "acl/acl_rt.h"
 
+#include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <cstdio>
@@ -125,6 +127,8 @@ void ReportInvalid(const RecurrentKdaParams &params, const char *name, const cha
 }
 
 static const std::initializer_list<op::DataType> QKV_TYPE_SUPPORT_LIST = {op::DataType::DT_BF16};
+static const std::initializer_list<op::DataType> QKV_A2A3_TYPE_SUPPORT_LIST = {
+    op::DataType::DT_BF16, op::DataType::DT_FLOAT16, op::DataType::DT_FLOAT};
 static const std::initializer_list<op::DataType> STATE_TYPE_SUPPORT_LIST = {op::DataType::DT_BF16,
                                                                              op::DataType::DT_FLOAT};
 static const std::initializer_list<op::DataType> GATE_TYPE_SUPPORT_LIST = {op::DataType::DT_FLOAT,
@@ -192,6 +196,83 @@ static bool SameTensorStorage(const aclTensor *lhs, const aclTensor *rhs)
            lhs->GetStorageAddr() == rhs->GetStorageAddr();
 }
 
+static uint64_t ElementBytes(op::DataType dtype)
+{
+    switch (dtype) {
+        case op::DataType::DT_INT8:
+        case op::DataType::DT_UINT8:
+        case op::DataType::DT_BOOL:
+            return 1;
+        case op::DataType::DT_BF16:
+        case op::DataType::DT_FLOAT16:
+        case op::DataType::DT_INT16:
+            return 2;
+        case op::DataType::DT_FLOAT:
+        case op::DataType::DT_INT32:
+            return 4;
+        case op::DataType::DT_DOUBLE:
+        case op::DataType::DT_INT64:
+            return 8;
+        default:
+            return 0;
+    }
+}
+
+static bool ComputeTensorByteSpan(const aclTensor *tensor, uintptr_t &beginOut, uintptr_t &endOut)
+{
+    beginOut = 0;
+    endOut = 0;
+    if (tensor == nullptr) {
+        return false;
+    }
+    void *storage = tensor->GetStorageAddr();
+    const uint64_t elemBytes = ElementBytes(tensor->GetDataType());
+    if (storage == nullptr || elemBytes == 0) {
+        return false;
+    }
+    const auto &shape = tensor->GetViewShape();
+    const size_t rank = shape.GetDimNum();
+    const auto &strides = tensor->GetViewStrides();
+    if (rank != strides.size()) {
+        return false;
+    }
+    int64_t minRel = 0;
+    int64_t maxRel = 0;
+    for (size_t i = 0; i < rank; ++i) {
+        const int64_t dim = shape.GetDim(i);
+        if (dim <= 0) {
+            return false;
+        }
+        const int64_t span = (dim - 1) * strides[i];
+        if (span < 0) {
+            minRel += span;
+        } else {
+            maxRel += span;
+        }
+    }
+    const int64_t baseOffset = tensor->GetStorageOffset() + tensor->GetViewOffset();
+    if (baseOffset + minRel < 0) {
+        return false;
+    }
+    const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(storage);
+    beginOut = baseAddr + static_cast<uint64_t>(baseOffset + minRel) * elemBytes;
+    endOut = baseAddr + static_cast<uint64_t>(baseOffset + maxRel + 1) * elemBytes;
+    return beginOut < endOut;
+}
+
+static bool TensorViewsOverlap(const aclTensor *lhs, const aclTensor *rhs)
+{
+    if (lhs == nullptr || rhs == nullptr) {
+        return false;
+    }
+    uintptr_t lhsBegin = 0, lhsEnd = 0, rhsBegin = 0, rhsEnd = 0;
+    if (!ComputeTensorByteSpan(lhs, lhsBegin, lhsEnd) ||
+        !ComputeTensorByteSpan(rhs, rhsBegin, rhsEnd)) {
+        return SameTensorStorage(lhs, rhs);
+    }
+    return lhsBegin < rhsEnd && rhsBegin < lhsEnd;
+}
+
 
 
 // All platforms use the same token-major direct-view contract.
@@ -229,8 +310,10 @@ bool IsSupportedQkvView(const aclTensor *tensor, RecurrentKdaLayout layout)
     if (tokenStride < minTokenStride) {
         return false;
     }
+    const uint64_t elemBytes =
+        tensor->GetDataType() == op::DataType::DT_FLOAT ? sizeof(float) : sizeof(uint16_t);
     const uint64_t srcGapElements = static_cast<uint64_t>(tokenStride - featureCount);
-    if (srcGapElements > std::numeric_limits<uint32_t>::max() / sizeof(uint16_t)) {
+    if (srcGapElements > std::numeric_limits<uint32_t>::max() / elemBytes) {
         return false;
     }
 
@@ -356,11 +439,20 @@ bool CheckShape(const RecurrentKdaParams &params, RecurrentKdaLayout layout, boo
         ReportInvalid(params, "value", "npu_recurrent_kda: HV must be divisible by H.");
         return false;
     }
-    if (kDim != 128 || (vDim != 128 && vDim != 256)) {
-        ReportInvalid(params, "query/value",
-                "npu_recurrent_kda: K/V currently support only K=128,V=128 or K=128,V=256, but K=%ld,V=%ld.",
-                kDim, vDim);
-        return false;
+    if (extendedContract) {
+        if (kDim != 128 || (vDim != 128 && vDim != 256)) {
+            ReportInvalid(params, "query/value",
+                    "npu_recurrent_kda: K/V currently support only K=128,V=128 or K=128,V=256, but K=%ld,V=%ld.",
+                    kDim, vDim);
+            return false;
+        }
+    } else {
+        if (kDim <= 0 || kDim > 128 || vDim <= 0 || vDim > 256) {
+            ReportInvalid(params, "query/value",
+                    "npu_recurrent_kda: A2/A3 supports 1<=K<=128 and 1<=V<=256, but K=%ld,V=%ld.",
+                    kDim, vDim);
+            return false;
+        }
     }
     if (!CheckCuSeqlensShape(params.cuSeqlensOptional, "npu_recurrent_kda")) {
         return false;
@@ -386,34 +478,65 @@ bool CheckShape(const RecurrentKdaParams &params, RecurrentKdaLayout layout, boo
         ReportInvalid(params, "attnOut", "npu_recurrent_kda: attnOut shape must match value.");
         return false;
     }
-    if (!SameShape(params.finalState, params.initialStateRef)) {
+    const bool tokenStateOutMode = !extendedContract && !params.inplaceFinalState &&
+        params.outputFinalState && params.ssmStateIndicesOptional != nullptr;
+    if (tokenStateOutMode) {
+        const bool tokenStateShapeMatches =
+            Rank(params.finalState) == 4 &&
+            Dim(params.finalState, DIM0) == totalTokens &&
+            Dim(params.finalState, DIM1) == Dim(params.initialStateRef, DIM1) &&
+            Dim(params.finalState, DIM2) == Dim(params.initialStateRef, DIM2) &&
+            Dim(params.finalState, DIM3) == Dim(params.initialStateRef, DIM3);
+        if (!tokenStateShapeMatches) {
+            ReportInvalid(params, "finalState",
+                "npu_recurrent_kda: A2/A3 non-inplace indexed finalState must have exact shape "
+                "[total_tokens,HV,dim2,dim3].");
+            return false;
+        }
+    } else if (!SameShape(params.finalState, params.initialStateRef)) {
         ReportInvalid(params, "finalState", "npu_recurrent_kda: finalState shape must match initialStateRef.");
         return false;
     }
-    if (extendedContract) {
+    {
         // Reject invalid public State views before enqueueing a copy or reaching
-        // tiling. A bad stride is a parameter error, not an internal L0 failure.
+        // tiling. A bad stride or insufficient storage extent is a parameter error.
         const aclTensor *stateViews[] = {params.initialStateRef, params.finalState};
         for (const auto *tensor : stateViews) {
             const auto &strides = tensor->GetViewStrides();
             const int64_t plane = kDim * vDim;
+            const int64_t dim0 = Dim(tensor, DIM0);
             bool valid = strides.size() == 4;
             if (valid) {
                 valid = strides[0] > 0 && strides[1] >= plane &&
                         strides[2] == Dim(tensor, 3) && strides[3] == 1;
             }
+            const int64_t limit = std::numeric_limits<int64_t>::max();
             if (valid && hv > 1) {
-                const int64_t limit = std::numeric_limits<int64_t>::max();
                 valid = strides[1] <= (limit - plane) / (hv - 1);
             }
-            if (valid) valid = strides[0] >= (hv - 1) * strides[1] + plane;
+            if (valid) {
+                const int64_t slotSpan = (hv - 1) * strides[1] + plane;
+                valid = strides[0] >= slotSpan;
+                if (valid && dim0 > 1) {
+                    valid = strides[0] <= (limit - slotSpan) / (dim0 - 1);
+                }
+                const int64_t storageNumel = tensor->GetStorageShape().GetShapeSize();
+                if (valid && tensor->GetStorageShape().GetDimNum() > 0 && storageNumel > 0) {
+                    const int64_t baseOffset = tensor->GetStorageOffset() + tensor->GetViewOffset();
+                    const int64_t requiredSpan = (dim0 - 1) * strides[0] + slotSpan;
+                    valid = baseOffset >= 0 && baseOffset <= limit - requiredSpan &&
+                            baseOffset + requiredSpan <= storageNumel;
+                }
+            }
             if (!valid) {
                 ReportInvalid(params, tensor == params.initialStateRef ? "initialStateRef" : "finalState",
-                    "State must keep its inner state matrix dense, with positive non-overlapping outer strides.");
+                    "State must keep its inner state matrix dense, with positive non-overlapping outer strides "
+                    "within storage bounds.");
                 return false;
             }
         }
     }
+    const bool needsPerTokenIndex = params.inplaceFinalState || (!tokenStateOutMode && params.outputFinalState);
     if (params.ssmStateIndicesOptional != nullptr) {
         size_t rank = Rank(params.ssmStateIndicesOptional);
         bool packed1d = rank == 1 && Dim(params.ssmStateIndicesOptional, DIM0) >= totalTokens;
@@ -424,25 +547,69 @@ bool CheckShape(const RecurrentKdaParams &params, RecurrentKdaLayout layout, boo
                     "npu_recurrent_kda: ssm_state_indices must be packed [T] or speculative [seq_num,max_step].");
             return false;
         }
+        if (speculative2d && params.cuSeqlensOptional == nullptr && needsPerTokenIndex &&
+            Dim(params.ssmStateIndicesOptional, DIM1) < denseSeqLen) {
+            ReportInvalid(params, "ssm_state_indices",
+                    "npu_recurrent_kda: dense 2D ssm_state_indices width (%ld) must be >= T (%ld) "
+                    "when writing per-token pool slots.",
+                    Dim(params.ssmStateIndicesOptional, DIM1), denseSeqLen);
+            return false;
+        }
     }
-    if (extendedContract && params.ssmStateIndicesOptional == nullptr &&
+    if (params.ssmStateIndicesOptional == nullptr &&
         params.numAcceptedTokensOptional != nullptr) {
         ReportInvalid(params, "num_accepted_tokens",
                 "npu_recurrent_kda: num_accepted_tokens requires ssm_state_indices.");
         return false;
     }
-    if (extendedContract && !params.inplaceFinalState && params.outputFinalState &&
-        SameTensorStorage(params.initialStateRef, params.finalState)) {
+    if (!params.inplaceFinalState && params.outputFinalState &&
+        (extendedContract ? SameTensorStorage(params.initialStateRef, params.finalState)
+                          : TensorViewsOverlap(params.initialStateRef, params.finalState))) {
         ReportInvalid(params, "finalState",
                 "non-inplace output must use storage independent from initialStateRef");
         return false;
+    }
+    {
+        uintptr_t outBegin = 0;
+        uintptr_t outEnd = 0;
+        const bool hasOutSpan = ComputeTensorByteSpan(params.attnOut, outBegin, outEnd);
+        const aclTensor *readInputs[] = {
+            params.initialStateRef, params.query, params.key, params.value, params.gate,
+            params.beta, params.cuSeqlensOptional, params.ssmStateIndicesOptional,
+            params.aLogOptional, params.dtBiasOptional, params.numAcceptedTokensOptional};
+        if (hasOutSpan) {
+            for (const aclTensor *input : readInputs) {
+                if (input == nullptr) {
+                    continue;
+                }
+                uintptr_t inBegin = 0;
+                uintptr_t inEnd = 0;
+                if (ComputeTensorByteSpan(input, inBegin, inEnd) &&
+                    outBegin < inEnd && inBegin < outEnd) {
+                    ReportInvalid(params, "attnOut",
+                            "npu_recurrent_kda: attnOut must not overlap initialStateRef or input tensors.");
+                    return false;
+                }
+            }
+            if (!params.inplaceFinalState && params.outputFinalState &&
+                params.finalState != nullptr) {
+                uintptr_t finBegin = 0;
+                uintptr_t finEnd = 0;
+                if (ComputeTensorByteSpan(params.finalState, finBegin, finEnd) &&
+                    outBegin < finEnd && finBegin < outEnd) {
+                    ReportInvalid(params, "attnOut",
+                            "npu_recurrent_kda: attnOut must not overlap finalState.");
+                    return false;
+                }
+            }
+        }
     }
     if (params.numAcceptedTokensOptional != nullptr &&
         (Rank(params.numAcceptedTokensOptional) != 1 || Dim(params.numAcceptedTokensOptional, DIM0) != seqNum)) {
         ReportInvalid(params, "num_accepted_tokens", "npu_recurrent_kda: num_accepted_tokens length must equal sequence number.");
         return false;
     }
-    if (params.useGateInKernel && params.aLogOptional == nullptr) {
+    if (extendedContract && params.useGateInKernel && params.aLogOptional == nullptr) {
         OP_LOGE_WITH_INVALID_INPUT("aclnnRecurrentKda", "A_log");
         return false;
     }
@@ -465,10 +632,15 @@ bool CheckShape(const RecurrentKdaParams &params, RecurrentKdaLayout layout, boo
             return false;
         }
     }
-    if (params.safeGate && (extendedContract ? !(params.lowerBound >= -5.0 && params.lowerBound < 0.0) :
-                                      (params.lowerBound < -5.0 || params.lowerBound >= 0.0))) {
+    if (!std::isfinite(params.scale)) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON("aclnnRecurrentKda", "scale",
+            std::to_string(params.scale), "must be finite");
+        return false;
+    }
+    if (params.safeGate && !(std::isfinite(params.lowerBound) &&
+                             params.lowerBound >= -5.0 && params.lowerBound < 0.0)) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON("aclnnRecurrentKda", "lower_bound",
-            std::to_string(params.lowerBound), "must be in [-5, 0) when safe_gate=True");
+            std::to_string(params.lowerBound), "must be finite and in [-5, 0) when safe_gate=True");
         return false;
     }
     return true;
@@ -490,7 +662,7 @@ bool CheckNotNull(const RecurrentKdaParams &params)
     return true;
 }
 
-bool CheckDtypeValid(const RecurrentKdaParams &params)
+bool CheckDtypeValid(const RecurrentKdaParams &params, bool extendedContract)
 {
     const auto check = [](const aclTensor *tensor, const char *name, const auto &supported) {
         if (tensor != nullptr && !CheckType(tensor->GetDataType(), supported)) {
@@ -501,13 +673,25 @@ bool CheckDtypeValid(const RecurrentKdaParams &params)
         }
         return true;
     };
-    if (!check(params.query, "query", QKV_TYPE_SUPPORT_LIST)) return false;
-    if (!check(params.key, "key", QKV_TYPE_SUPPORT_LIST)) return false;
-    if (!check(params.value, "value", QKV_TYPE_SUPPORT_LIST)) return false;
+    const auto &qkvSupported = extendedContract ? QKV_TYPE_SUPPORT_LIST : QKV_A2A3_TYPE_SUPPORT_LIST;
+    if (!check(params.query, "query", qkvSupported)) return false;
+    if (!check(params.key, "key", qkvSupported)) return false;
+    if (!check(params.value, "value", qkvSupported)) return false;
+    if (params.key->GetDataType() != params.query->GetDataType() ||
+        params.value->GetDataType() != params.query->GetDataType()) {
+        ReportInvalid(params, "query/key/value", "npu_recurrent_kda: query, key and value must share the same dtype.");
+        return false;
+    }
     if (!check(params.gate, "gate", GATE_TYPE_SUPPORT_LIST)) return false;
     if (!check(params.beta, "beta", GATE_TYPE_SUPPORT_LIST)) return false;
     if (!check(params.initialStateRef, "initialStateRef", STATE_TYPE_SUPPORT_LIST)) return false;
-    if (!check(params.attnOut, "attnOut", QKV_TYPE_SUPPORT_LIST)) return false;
+    if (!check(params.attnOut, "attnOut", qkvSupported)) return false;
+    if (params.attnOut->GetDataType() != params.value->GetDataType()) {
+        OP_LOGE_FOR_INVALID_DTYPE("aclnnRecurrentKda", "attnOut",
+            op::ToString(params.attnOut->GetDataType()).GetString(),
+            op::ToString(params.value->GetDataType()).GetString());
+        return false;
+    }
     if (!check(params.finalState, "finalState", STATE_TYPE_SUPPORT_LIST)) return false;
     if (params.finalState->GetDataType() != params.initialStateRef->GetDataType()) {
         OP_LOGE_FOR_INVALID_DTYPE("aclnnRecurrentKda", "finalState",
@@ -704,8 +888,11 @@ aclnnStatus aclnnRecurrentKdaGetWorkspaceSize(
                               useQkL2normInKernel, useGateInKernel, useBetaSigmoidInKernel,
                               allowNegEigval, safeGate, lowerBound, stateVFirst, attnOut, finalState};
 
+    const bool isA5 = GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_3510;
+    const bool isA6 = GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_9201;
+    const bool extendedContract = isA5 || isA6;
     if (!CheckNotNull(params)) return ACLNN_ERR_PARAM_NULLPTR;
-    if (!CheckDtypeValid(params)) return ACLNN_ERR_PARAM_INVALID;
+    if (!CheckDtypeValid(params, extendedContract)) return ACLNN_ERR_PARAM_INVALID;
     if (params.layout == nullptr) {
         ReportInvalid(params, "layout", "layout must be BSND or TND.");
         return ACLNN_ERR_PARAM_INVALID;
@@ -718,9 +905,6 @@ aclnnStatus aclnnRecurrentKdaGetWorkspaceSize(
         }
         parsedLayout = RecurrentKdaLayout::TND;
     }
-    const bool isA5 = GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_3510;
-    const bool isA6 = GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_9201;
-    const bool extendedContract = isA5 || isA6;
     if (!CheckShape(params, parsedLayout, extendedContract)) return ACLNN_ERR_PARAM_INVALID;
     bool querySupportsDirect = false, keySupportsDirect = false, valueSupportsDirect = false;
     if (!CheckQkvMaterializationSafety(params.query, parsedLayout, "query", querySupportsDirect) ||

@@ -19,6 +19,7 @@
 #include "stable/exec.h"
 
 #include <cstdint>
+#include <cstring>
 #include <optional>
 
 namespace {
@@ -28,6 +29,7 @@ using fla_npu_stable::stable::AclTensorView;
 using fla_npu_stable::stable::TensorMeta;
 using fla_npu_stable::stable::allocate_bytes;
 using fla_npu_stable::stable::allocate_like;
+using fla_npu_stable::stable::allocate_sizes;
 using fla_npu_stable::stable::enum_name;
 using fla_npu_stable::stable::meta_of;
 using fla_npu_stable::stable::meta_of_handle;
@@ -61,10 +63,78 @@ constexpr const char* kSchemaRecurrentKda =
     "bool use_beta_sigmoid_in_kernel, bool allow_neg_eigval, bool safe_gate, "
     "float lower_bound, bool state_v_first, int stream) -> (Tensor, Tensor?)";
 
+constexpr const char* kOverloadRecurrentKdaOut =
+    "npu_recurrent_kda.out(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, "
+    "Tensor(a!) initial_state, Tensor? cu_seqlens, "
+    "Tensor? ssm_state_indices, Tensor? A_log, Tensor? dt_bias, "
+    "Tensor? num_accepted_tokens, int layout, float scale, "
+    "bool output_final_state, bool inplace_final_state, "
+    "bool use_qk_l2norm_in_kernel, bool use_gate_in_kernel, "
+    "bool use_beta_sigmoid_in_kernel, bool allow_neg_eigval, bool safe_gate, "
+    "float lower_bound, bool state_v_first, Tensor? out, int stream) -> (Tensor, Tensor?)";
+
+bool compute_tensor_byte_span(const TensorMeta& meta, uintptr_t* begin_out,
+                              uintptr_t* end_out) {
+  *begin_out = 0;
+  *end_out = 0;
+  if (!meta.defined || meta.data == nullptr) {
+    return false;
+  }
+  const int64_t elem_bytes = fla_npu_stable::stable::element_size(meta.scalar_type);
+  int64_t min_rel = 0;
+  int64_t max_rel = 0;
+  for (int64_t i = 0; i < meta.ndim; ++i) {
+    if (meta.sizes[i] <= 0) {
+      return false;
+    }
+    const int64_t span = (meta.sizes[i] - 1) * meta.strides[i];
+    if (span < 0) {
+      min_rel += span;
+    } else {
+      max_rel += span;
+    }
+  }
+  if (meta.storage_offset + min_rel < 0) {
+    return false;
+  }
+  const uintptr_t base = reinterpret_cast<uintptr_t>(meta.data);
+  *begin_out = base + static_cast<uint64_t>(meta.storage_offset + min_rel) *
+                          static_cast<uint64_t>(elem_bytes);
+  *end_out = base + static_cast<uint64_t>(meta.storage_offset + max_rel + 1) *
+                        static_cast<uint64_t>(elem_bytes);
+  return *begin_out < *end_out;
+}
+
+bool tensors_overlap(const TensorMeta& lhs, const TensorMeta& rhs) {
+  if (!lhs.defined || !rhs.defined || lhs.device_type != rhs.device_type ||
+      lhs.device_index != rhs.device_index) {
+    return false;
+  }
+  uintptr_t lhs_begin = 0, lhs_end = 0, rhs_begin = 0, rhs_end = 0;
+  if (!compute_tensor_byte_span(lhs, &lhs_begin, &lhs_end) ||
+      !compute_tensor_byte_span(rhs, &rhs_begin, &rhs_end)) {
+    return false;
+  }
+  return lhs_begin < rhs_end && rhs_begin < lhs_end;
+}
+
 // This operator only implements the two spellings the reference accepts, so its
 // table is the (BSND, TND) subset rather than the canonical four; the codes
 // must match _stable._ENUM["npu_recurrent_kda"]["layout"].
 constexpr const char* kRecurrentKdaLayoutNames[] = {"BSND", "TND"};
+
+bool is_arch22_soc() {
+  static const bool cached = []() {
+    using SocNameFn = const char* (*)();
+    const auto soc_name = reinterpret_cast<SocNameFn>(
+        fla_npu_stable::Runtime::instance().symbol("aclrtGetSocName"));
+    const char* soc = soc_name ? soc_name() : nullptr;
+    return soc != nullptr && (std::strstr(soc, "Ascend910B") != nullptr ||
+                              std::strstr(soc, "Ascend910C") != nullptr ||
+                              std::strstr(soc, "Ascend910_93") != nullptr);
+  }();
+  return cached;
+}
 
 // The caller's state is read-only in non-inplace mode. When that mode
 // requests a final state, ACLNN writes into a separate output pool.
@@ -81,7 +151,8 @@ void run_recurrent_kda(AtenTensorHandle q, AtenTensorHandle k,
                        bool use_qk_l2norm_in_kernel, bool use_gate_in_kernel,
                        bool use_beta_sigmoid_in_kernel, bool allow_neg_eigval,
                        bool safe_gate, double lower_bound,
-                       bool state_v_first, int64_t stream, Tensor* out,
+                       bool state_v_first, int64_t stream,
+                       const std::optional<Tensor>* out, Tensor* attn_out,
                        std::optional<Tensor>* final_state) {
   auto& rt = fla_npu_stable::Runtime::instance();
   auto get_ws = reinterpret_cast<KdaGetWorkspaceFn>(
@@ -91,25 +162,69 @@ void run_recurrent_kda(AtenTensorHandle q, AtenTensorHandle k,
   // operator call on this thread raises it instead.
   check_async_failure();
 
+  const TensorMeta q_meta = meta_of_handle(q);
+  const TensorMeta k_meta = meta_of_handle(k);
   const TensorMeta v_meta = meta_of_handle(v);
-  *out = allocate_like(v_meta);
-
+  const TensorMeta g_meta = meta_of_handle(g);
+  const TensorMeta beta_meta = meta_of_handle(beta);
   const TensorMeta state_meta = meta_of_handle(initial_state);
-  if (output_final_state && !inplace_final_state) {
-    final_state->emplace(allocate_like(state_meta));
+  const TensorMeta cu_meta = meta_optional_handle(cu_seqlens);
+  const TensorMeta idx_meta = meta_optional_handle(ssm_state_indices);
+  const TensorMeta alog_meta = meta_optional_handle(A_log);
+  const TensorMeta dtb_meta = meta_optional_handle(dt_bias);
+  const TensorMeta accepted_meta = meta_optional_handle(num_accepted_tokens);
+
+  if (out != nullptr && out->has_value()) {
+    const TensorMeta out_meta = meta_of(**out);
+    if (out_meta.sizes != v_meta.sizes ||
+        out_meta.scalar_type != v_meta.scalar_type ||
+        out_meta.device_type != v_meta.device_type ||
+        out_meta.device_index != v_meta.device_index ||
+        !out_meta.contiguous) {
+      throw std::runtime_error(
+          "fla_npu(stable): the output buffer must be contiguous and match v's "
+          "shape, dtype and device");
+    }
+    const TensorMeta* read_inputs[] = {
+        &state_meta, &q_meta, &k_meta, &v_meta, &g_meta, &beta_meta,
+        &cu_meta, &idx_meta, &alog_meta, &dtb_meta, &accepted_meta};
+    for (const TensorMeta* input_meta : read_inputs) {
+      if (tensors_overlap(out_meta, *input_meta)) {
+        throw std::runtime_error(
+            "fla_npu(stable): the output buffer must not overlap initial_state "
+            "or input tensors");
+      }
+    }
+    *attn_out = **out;
+  } else {
+    *attn_out = allocate_like(v_meta);
   }
-  AclTensorView v_q(meta_of_handle(q), kAclFormatNd);
-  AclTensorView v_k(meta_of_handle(k), kAclFormatNd);
+
+  if (output_final_state && !inplace_final_state) {
+    if (is_arch22_soc() && ssm_state_indices.has_value() &&
+        state_meta.ndim == 4 && v_meta.ndim >= 3) {
+      const int64_t total_tokens =
+          (layout == 1) ? v_meta.sizes[0] : (v_meta.sizes[0] * v_meta.sizes[1]);
+      final_state->emplace(allocate_sizes(
+          {total_tokens, state_meta.sizes[1], state_meta.sizes[2],
+           state_meta.sizes[3]},
+          state_meta.scalar_type, state_meta));
+    } else {
+      final_state->emplace(allocate_like(state_meta));
+    }
+  }
+  AclTensorView v_q(q_meta, kAclFormatNd);
+  AclTensorView v_k(k_meta, kAclFormatNd);
   AclTensorView v_v(v_meta, kAclFormatNd);
-  AclTensorView v_g(meta_of_handle(g), kAclFormatNd);
-  AclTensorView v_beta(meta_of_handle(beta), kAclFormatNd);
+  AclTensorView v_g(g_meta, kAclFormatNd);
+  AclTensorView v_beta(beta_meta, kAclFormatNd);
   AclTensorView v_state(state_meta, kAclFormatNd);
-  AclTensorView v_cu(meta_optional_handle(cu_seqlens), kAclFormatNd);
-  AclTensorView v_idx(meta_optional_handle(ssm_state_indices), kAclFormatNd);
-  AclTensorView v_alog(meta_optional_handle(A_log), kAclFormatNd);
-  AclTensorView v_dtb(meta_optional_handle(dt_bias), kAclFormatNd);
-  AclTensorView v_accepted(meta_optional_handle(num_accepted_tokens), kAclFormatNd);
-  AclTensorView v_out(meta_of(*out), kAclFormatNd);
+  AclTensorView v_cu(cu_meta, kAclFormatNd);
+  AclTensorView v_idx(idx_meta, kAclFormatNd);
+  AclTensorView v_alog(alog_meta, kAclFormatNd);
+  AclTensorView v_dtb(dtb_meta, kAclFormatNd);
+  AclTensorView v_accepted(accepted_meta, kAclFormatNd);
+  AclTensorView v_out(meta_of(*attn_out), kAclFormatNd);
   // ACLNN requires a descriptor even when there is no separate output.
   AclTensorView v_final = final_state->has_value()
       ? AclTensorView(meta_of(**final_state), kAclFormatNd)
@@ -162,12 +277,12 @@ void run_recurrent_kda(AtenTensorHandle q, AtenTensorHandle k,
 
 void boxed_recurrent_kda(StableIValue* stack, uint64_t num_inputs,
                          uint64_t num_outputs) {
-  // Slots are read positionally: a schema that gained or lost a parameter would
-  // shift every following one instead of failing to build.
-  if (num_inputs != 23 || num_outputs != 2) {
+  // Slots are read positionally: default schema has 23 inputs (legacy
+  // compatible), `.out` overload adds `Tensor? out` before `int stream` (24).
+  if ((num_inputs != 23 && num_inputs != 24) || num_outputs != 2) {
     throw std::runtime_error(
-        "fla_npu(stable): npu_recurrent_kda takes 23 inputs and 2 outputs, "
-        "the stack declares " + std::to_string(num_inputs) + " and " +
+        "fla_npu(stable): npu_recurrent_kda takes 23 or 24 inputs and 2 "
+        "outputs, the stack declares " + std::to_string(num_inputs) + " and " +
         std::to_string(num_outputs));
   }
   // Same contract as stable_recurrent_gated_delta_rule.cpp: the stack hands
@@ -204,7 +319,14 @@ void boxed_recurrent_kda(StableIValue* stack, uint64_t num_inputs,
   const bool safe_gate = to<bool>(stack[19]);
   const double lower_bound = to<double>(stack[20]);
   const bool state_v_first = to<bool>(stack[21]);
-  const int64_t stream = to<int64_t>(stack[22]);
+  std::optional<Tensor> out_opt;
+  int64_t stream = 0;
+  if (num_inputs == 24) {
+    out_opt = to<std::optional<Tensor>>(stack[22]);
+    stream = to<int64_t>(stack[23]);
+  } else {
+    stream = to<int64_t>(stack[22]);
+  }
 
   Tensor out;
   std::optional<Tensor> final_state;
@@ -226,7 +348,7 @@ void boxed_recurrent_kda(StableIValue* stack, uint64_t num_inputs,
       layout, scale, output_final_state, inplace_final_state,
       use_qk_l2norm_in_kernel, use_gate_in_kernel,
       use_beta_sigmoid_in_kernel, allow_neg_eigval, safe_gate, lower_bound,
-      state_v_first, stream, &out, &final_state);
+      state_v_first, stream, &out_opt, &out, &final_state);
   stack[0] = from(out);
   // Python returns the original tensor in inplace mode.
   stack[1] = from(final_state);

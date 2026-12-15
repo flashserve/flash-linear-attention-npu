@@ -98,6 +98,7 @@ int64_t fla_npu_stable_last_launch_stream() {
 static void register_schemas(StableLibrary& m) {
   m.def(kSchemaRecurrentGdr);
   m.def(kSchemaRecurrentKda);
+  m.def(kOverloadRecurrentKdaOut);
   m.def(kSchema_npu_fast_gelu_custom);
   m.def(kSchema_npu_fast_gelu_custom_backward);
   m.def(kSchema_kda_gate_cumsum);
@@ -143,6 +144,7 @@ static void register_implementations(StableLibrary& m) {
   m.impl("npu_recurrent_gated_delta_rule",
          &fla_npu_stable::stable::boxed_adapter<run_recurrent_gated_delta_rule>);
   m.impl("npu_recurrent_kda", &boxed_recurrent_kda);
+  m.impl("npu_recurrent_kda.out", &boxed_recurrent_kda);
   m.impl("npu_fast_gelu_custom",
          &fla_npu_stable::stable::boxed_adapter<run_npu_fast_gelu_custom>);
   m.impl("npu_fast_gelu_custom_backward",

@@ -110,6 +110,10 @@ struct alignas(8) RecurrentKdaTilingData {
     uint32_t windowSize; // A5 token capacity selected by host tiling; A2/A3 ignore it.
     uint32_t a5VfFlags; // A2/A3 keep their existing flags and resource paths.
     uint32_t a5HeadRatio;
+    uint32_t tokenStateOutput; // A2/A3: write per-token states [B*T, HV, ...] when non-inplace + indexed.
+    uint32_t ssmStateLen;      // A2/A3: total element capacity of ssm_state_indices (0 when absent).
+    uint32_t stateOutCapacity; // A2/A3: dim0 slot capacity of finalState output buffer.
+    uint32_t vBlockNum;        // A2/A3: cross-core V-tile partitions per (batch, head) (0/1 = unsplit).
 };
 #pragma pack(pop)
 
