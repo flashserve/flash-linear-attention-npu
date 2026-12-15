@@ -16,7 +16,7 @@ struct Config {
     uint32_t packed, timeMajor, stateVFirst, normalize, betaMode, gateMode;
     uint32_t useExp2, recompute;
     float scale, epsilon, lowerBound;
-    uint32_t gateTimeMajor=1, betaTimeMajor=1;
+    uint32_t gateTimeMajor=1, betaTimeMajor=1, deviceCuMode=0;
 };
 // All fields are byte offsets in a single block-private workspace slot.
 struct Workspace {

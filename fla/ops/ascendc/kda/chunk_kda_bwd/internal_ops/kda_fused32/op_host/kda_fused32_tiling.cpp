@@ -20,8 +20,8 @@ static ge::graphStatus TilingKdaFused32(gert::TilingContext *ctx) {
     auto dims=attrs->GetListInt(0);
     auto scale=attrs->GetFloat(1),eps=attrs->GetFloat(2),lower=attrs->GetFloat(3);
     auto backward=attrs->GetBool(4);
-    if(!dims || dims->GetSize()!=17 || !scale || !eps || !lower || !backward)
-        return fail("config","expected 17 integer fields and three scalar attributes");
+    if(!dims || dims->GetSize()!=18 || !scale || !eps || !lower || !backward)
+        return fail("config","expected 18 integer fields and three scalar attributes");
     Tiling t{};auto d=dims->GetData();
     uint32_t fields[15];
     for(size_t i=0;i<15;++i){
@@ -30,8 +30,8 @@ static ge::graphStatus TilingKdaFused32(gert::TilingContext *ctx) {
     }
     std::memcpy(&t.config,fields,sizeof(fields));
     auto &c=t.config;c.scale=*scale;c.epsilon=*eps;c.lowerBound=*lower;
-    if(d[15]<0 || d[15]>1 || d[16]<0 || d[16]>1)return fail("layout flags","must be boolean");
-    c.gateTimeMajor=uint32_t(d[15]);c.betaTimeMajor=uint32_t(d[16]);
+    if(d[15]<0 || d[15]>1 || d[16]<0 || d[16]>1 || d[17]<0 || d[17]>1)return fail("layout flags","must be boolean");
+    c.gateTimeMajor=uint32_t(d[15]);c.betaTimeMajor=uint32_t(d[16]);c.deviceCuMode=uint32_t(d[17]);
     if(!c.batch || !c.heads || !c.tokens || !c.sequences || !c.chunks ||
        !((c.keys==c.values && (c.keys==60 || c.keys==64 || c.keys==100 || c.keys==128 || c.keys==256)) ||
          (c.keys==64 && c.values==32)))return fail("dimensions","outside C32 general domain");
@@ -56,8 +56,8 @@ static ge::graphStatus TilingKdaFused32(gert::TilingContext *ctx) {
         KDA_C32_COLUMN_ROUTE(c,columnGroups);
     const bool six=backwardPipeline && isA3 && mix>=6 && c.heads<=mix/6 &&
         KDA_C32_SIX_ROUTE(c,uint64_t(c.heads)*6);
-    const bool cooperative=columns || six || (backwardPipeline && isA3 &&
-        mix>=4 && c.heads<=mix/4 && KDA_C32_COOPERATIVE_ROUTE(c,uint64_t(c.heads)*4));
+    const bool cooperative=!c.deviceCuMode && (columns || six || (backwardPipeline && isA3 &&
+        mix>=4 && c.heads<=mix/4 && KDA_C32_COOPERATIVE_ROUTE(c,uint64_t(c.heads)*4)));
     const uint32_t groupSize=columns?columnGroups:(six?6:4);
     if(backwardPipeline) {
         if(ub<185600)return fail("UB","C32 backward pipeline requires at least 185600 bytes" );

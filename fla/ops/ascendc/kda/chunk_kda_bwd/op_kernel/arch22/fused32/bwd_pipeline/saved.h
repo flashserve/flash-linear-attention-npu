@@ -184,10 +184,20 @@ __aicore__ inline void Publish() {
     AscendC::CrossCoreSetFlag<0x2,PIPE_MTE3>(Saved::RETIRE_READY);
     AscendC::CrossCoreWaitFlag<0x2,PIPE_MTE2>(Saved::RETIRE_ACK);
 }
-__aicore__ inline Sequence Metadata(GM_ADDR data,uint32_t seq) {
-    // Immutable Host-created metadata, never a tensor-data control loop.
-    const __gm__ int64_t *p=reinterpret_cast<__gm__ int64_t*>(data)+uint64_t(seq)*3;
-    return {p[0],p[1],p[2]};
+__aicore__ inline Sequence Metadata(GM_ADDR data,uint32_t seq,uint32_t deviceCuMode=0) {
+    const __gm__ int64_t *p=reinterpret_cast<__gm__ int64_t*>(data);
+    if(!deviceCuMode) {
+        p+=uint64_t(seq)*3;
+        return {p[0],p[1],p[2]};
+    }
+    int64_t firstChunk=0;
+    for(uint32_t k=0;k<seq;++k) {
+        const int64_t len=p[k+1]-p[k];
+        if(len>0)firstChunk+=(len+31)/32;
+    }
+    const int64_t start=p[seq];
+    const int64_t len=p[seq+1]-start;
+    return {start,len,firstChunk};
 }
 
 // Persistent head owner: each head's sequence and parameter reduction stays in
@@ -208,7 +218,7 @@ __aicore__ inline void RunSaved(const B &b,const Config &c,const Plan &plan,uint
         for(uint32_t head=block;head<c.heads;head+=blocks) {
             Views<B> view{b,c,plan,base,head};cube.RetireRecord(); // parameter zero
             for(uint32_t s=0;s<c.sequences;++s) {
-                const auto seq=Metadata(b.sequenceMetadata,s);const uint32_t count=Saved::ChunkCount(seq.length);
+                const auto seq=Metadata(b.sequenceMetadata,s,c.deviceCuMode);const uint32_t count=Saved::ChunkCount(seq.length);
                 rebuild.CubeSequence(cube,view,seq,s);
                 cube.RetireRecord(); // terminal initialization, including empty sequence
                 if(count) {
@@ -252,7 +262,7 @@ __aicore__ inline void RunSaved(const B &b,const Config &c,const Plan &plan,uint
             Views<B> view{b,c,plan,base,head};
             io.Copy<float>({base+plan.accumulator,r.paddedK+1,1},{},1,r.paddedK+1,true);Publish();
             for(uint32_t s=0;s<c.sequences;++s) {
-                const auto seq=Metadata(b.sequenceMetadata,s);const uint32_t count=Saved::ChunkCount(seq.length);
+                const auto seq=Metadata(b.sequenceMetadata,s,c.deviceCuMode);const uint32_t count=Saved::ChunkCount(seq.length);
                 rebuild.VectorSequence(vector,scratch,view,seq,s);
                 const uint32_t height=c.stateVFirst?c.values:c.keys,width=c.stateVFirst?c.keys:c.values;
                 const uint32_t pitch=c.stateVFirst?r.paddedK:r.paddedV;
@@ -306,6 +316,21 @@ __aicore__ inline void RunSaved(const B &b,const Config &c,const Plan &plan,uint
                 if(b.dh0)io.Copy<float>({reinterpret_cast<uint64_t>(b.dh0)+stateOffset,width,1},
                                        {base+plan.terminal,pitch,1},height,width);
                 Publish();
+            }
+            if(c.deviceCuMode) {
+                const int64_t actualT=reinterpret_cast<const __gm__ int64_t*>(b.sequenceMetadata)[c.sequences];
+                if(actualT>=0 && uint64_t(actualT)<c.tokens) {
+                    const uint32_t padRows=uint32_t(c.tokens-uint64_t(actualT));
+                    const uint32_t kStride=c.timeMajor?c.heads*c.keys:c.keys;
+                    const uint32_t vStride=c.timeMajor?c.heads*c.values:c.values;
+                    const uint32_t gStride=c.gateTimeMajor?c.heads*c.keys:c.keys;
+                    const uint32_t bStride=c.betaTimeMajor?c.heads:1;
+                    if(b.dq)io.template ZeroOut<DataT>(reinterpret_cast<uint64_t>(b.dq)+view.Input(uint64_t(actualT),c.keys,c.timeMajor)*sizeof(DataT),padRows,c.keys,kStride);
+                    if(b.dk)io.template ZeroOut<DataT>(reinterpret_cast<uint64_t>(b.dk)+view.Input(uint64_t(actualT),c.keys,c.timeMajor)*sizeof(DataT),padRows,c.keys,kStride);
+                    if(b.dv)io.template ZeroOut<DataT>(reinterpret_cast<uint64_t>(b.dv)+view.Input(uint64_t(actualT),c.values,c.timeMajor)*sizeof(DataT),padRows,c.values,vStride);
+                    if(b.dg)io.template ZeroOut<GateT>(reinterpret_cast<uint64_t>(b.dg)+view.Input(uint64_t(actualT),c.keys,c.gateTimeMajor)*sizeof(GateT),padRows,c.keys,gStride);
+                    if(b.db)io.template ZeroOut<BetaT>(reinterpret_cast<uint64_t>(b.db)+view.Input(uint64_t(actualT),1,c.betaTimeMajor)*sizeof(BetaT),padRows,1,bStride);
+                }
             }
             if(b.dbias)io.Copy<float>({reinterpret_cast<uint64_t>(b.dbias)+uint64_t(head)*c.keys*4,c.keys,1},
                                      {base+plan.accumulator,r.paddedK+1,1},1,c.keys);

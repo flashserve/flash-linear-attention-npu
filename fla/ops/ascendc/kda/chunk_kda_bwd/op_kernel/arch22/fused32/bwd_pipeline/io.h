@@ -85,6 +85,29 @@ public:
             }
         }
     }
+    template<class T>
+    __aicore__ inline void ZeroOut(uint64_t dstAddr,uint32_t rows,uint32_t width,uint32_t rowStride) {
+        using namespace AscendC;
+        if(!rows || !width)return;
+        const uint32_t lane=GetSubBlockIdx();
+        GlobalTensor<T> out;out.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(dstAddr));
+        out.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+        auto z=scratch_.ReinterpretCast<T>();
+        for(uint32_t row=0;row<rows;row+=32) {
+            const uint32_t nr=rows-row<32?rows-row:32;
+            for(uint32_t col=lane*32;col<width;col+=64) {
+                const uint32_t n=width-col<32?width-col:32;
+                Duplicate(scratch_,0.f,1024);
+                SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                DataCopyExtParams wr{uint16_t(nr),uint32_t(n*sizeof(T)),
+                    0,uint32_t((rowStride-n)*sizeof(T)),0};
+                DataCopyPad(out[uint64_t(row)*rowStride+col],z,wr);
+                SetFlag<HardEvent::MTE3_V>(EVENT_ID0);WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+                SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+            }
+        }
+    }
     __aicore__ inline void Accumulate(uint64_t dst,uint64_t src,uint32_t width) {
         using namespace AscendC;
         GlobalTensor<float> a,b;a.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(dst));b.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(src));

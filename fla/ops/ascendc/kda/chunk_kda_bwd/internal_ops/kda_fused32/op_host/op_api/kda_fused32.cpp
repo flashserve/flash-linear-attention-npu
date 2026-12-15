@@ -64,27 +64,44 @@ aclnnStatus KdaFused32(KdaFused32Request &r,aclOpExecutor *executor){
         seq.insert(seq.end(),{start,end-start,Q});
         for(int64_t n=0;n<(end-start+31)/32;++n){canonical.push_back(id);canonical.push_back(n);++Q;}
     };
-    if(r.cu){
+    if(r.cuDevice){
+        if(r.cu || r.chunkIndices)return fail("cu_seqlens","cannot mix device and host cu_seqlens");
+        if(B!=1 || !IsContiguous(r.cuDevice) || r.cuDevice->GetDataType()!=DataType::DT_INT64 ||
+           r.cuDevice->GetViewShape().GetDimNum()!=1 || r.cuDevice->GetViewShape().GetDim(0)<2)
+            return fail("cu_seqlens","device cu_seqlens requires contiguous 1D INT64 [N+1] with B=1");
+        const int64_t numSeqs=r.cuDevice->GetViewShape().GetDim(0)-1;
+        const int64_t ntMax=(T+31)/32+numSeqs-1;
+        Q=ntMax;
+        if(r.backward && !c.recompute && i[17]){
+            const auto &hs=i[17]->GetViewShape();
+            const int64_t qh=packed?(hs.GetDimNum()==4?hs.GetDim(0):0):(hs.GetDimNum()==5?hs.GetDim(1):0);
+            if(qh>0 && qh<=ntMax)Q=qh;
+        }
+        if(Q>UINT32_MAX || numSeqs>UINT32_MAX)return fail("metadata","too many chunks/sequences");
+        c.chunks=Q;c.sequences=numSeqs;c.deviceCuMode=1;
+    }else if(r.cu){
         if(B!=1 || r.cu->Size()<2 || (*r.cu)[0]!=0 || (*r.cu)[r.cu->Size()-1]!=T)return fail("cu_seqlens","expected B=1 and boundaries 0..T");
         for(size_t s=0;s+1<r.cu->Size();++s){
             if((*r.cu)[s]<0 || (*r.cu)[s+1]<(*r.cu)[s] || (*r.cu)[s+1]>T)return fail("cu_seqlens","boundaries must be nondecreasing");
             add(s,(*r.cu)[s],(*r.cu)[s+1]);
         }
+        if(r.chunkIndices){
+            if(r.chunkIndices->Size()!=canonical.size())return fail("chunk_indices","wrong count");
+            for(size_t n=0;n<canonical.size();++n)if((*r.chunkIndices)[n]!=canonical[n])return fail("chunk_indices","requires canonical sequence-major pairs");
+        }
+        if(Q>UINT32_MAX || seq.size()/3>UINT32_MAX)return fail("metadata","too many chunks/sequences");
+        c.chunks=Q;c.sequences=seq.size()/3;c.deviceCuMode=0;
     }else{
         if(packed || r.chunkIndices)return fail("metadata","packed input requires cu_seqlens; chunk_indices requires cu_seqlens");
         for(int64_t b=0;b<B;++b)add(b,b*T,(b+1)*T);
+        if(Q>UINT32_MAX || seq.size()/3>UINT32_MAX)return fail("metadata","too many chunks/sequences");
+        c.chunks=Q;c.sequences=seq.size()/3;c.deviceCuMode=0;
     }
-    if(r.chunkIndices){
-        if(r.chunkIndices->Size()!=canonical.size())return fail("chunk_indices","wrong count");
-        for(size_t n=0;n<canonical.size();++n)if((*r.chunkIndices)[n]!=canonical[n])return fail("chunk_indices","requires canonical sequence-major pairs");
-    }
-    if(Q>UINT32_MAX || seq.size()/3>UINT32_MAX)return fail("metadata","too many chunks/sequences");
-    c.chunks=Q;c.sequences=seq.size()/3;
     auto state=c.stateVFirst?Shape({c.sequences,H,V,K}):Shape({c.sequences,H,K,V});
     auto tape=packed?(c.stateVFirst?Shape({Q,H,V,K}):Shape({Q,H,K,V})):
         (c.stateVFirst?Shape({B,(T+31)/32,H,V,K}):Shape({B,(T+31)/32,H,K,V}));
     // Dense B=1 plus explicit packed boundaries retains the existing rank-5 state cache.
-    if(!packed && r.cu)tape=c.stateVFirst?Shape({1,Q,H,V,K}):Shape({1,Q,H,K,V});
+    if(!packed && (r.cu || r.cuDevice))tape=c.stateVFirst?Shape({1,Q,H,V,K}):Shape({1,Q,H,K,V});
     for(auto n:{7,8})if(i[n] && !Match(i[n],state,fp))return fail("state input","requires FP32 [S,H,K,V] or [S,H,V,K]");
     for(auto n:{1,7})if(o[n] && !Match(o[n],state,fp))return fail("state output","state shape/dtype mismatch");
     if(o[7] && !i[7])return fail("dh0","requires initial_state");
@@ -113,10 +130,10 @@ aclnnStatus KdaFused32(KdaFused32Request &r,aclOpExecutor *executor){
         for(auto n:{20,21,22})if(o[n] && !Match(o[n],scalar,fp))return fail("scalar cache","requires head-major FP32");
         if(o[17] && !Match(o[17],tape,fp))return fail("h","FP32 snapshot shape/layout mismatch");
     }
-    i[23]=executor->ConvertToTensor(seq.data(),seq.size(),DataType::DT_INT64);
+    i[23]=r.cuDevice?r.cuDevice:executor->ConvertToTensor(seq.data(),seq.size(),DataType::DT_INT64);
     if(!i[23])return ACLNN_ERR_INNER_NULLPTR;
     std::vector<int64_t> fields={c.batch,c.heads,c.tokens,c.keys,c.values,c.sequences,c.chunks,c.packed,c.timeMajor,c.stateVFirst,
-        c.normalize,c.betaMode,c.gateMode,c.useExp2,c.recompute,c.gateTimeMajor,c.betaTimeMajor};
+        c.normalize,c.betaMode,c.gateMode,c.useExp2,c.recompute,c.gateTimeMajor,c.betaTimeMajor,c.deviceCuMode};
     auto config=executor->AllocIntArray(fields.data(),fields.size());if(!config)return ACLNN_ERR_INNER_NULLPTR;
     for(auto x:i)Meta(x);
     for(auto x:o)Meta(x);

@@ -23,7 +23,8 @@ static aclnnStatus RunKdaFused32Backward(
     const aclTensor *dvOut, const aclTensor *dbOut,
     const aclTensor *dgOut, const aclTensor *dh0OutOptional,
     const aclTensor *dAOutOptional, const aclTensor *dBiasOutOptional,
-    uint64_t *workspaceSize, aclOpExecutor **executor)
+    uint64_t *workspaceSize, aclOpExecutor **executor,
+    const aclTensor *cuSeqlensDevice = nullptr)
 {
     auto invalid = [&](const char *name, const char *why) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, name, why);
@@ -149,6 +150,26 @@ static aclnnStatus RunKdaFused32Backward(
         }
     }
 
+    const aclTensor *cuDev64 = nullptr;
+    if (cuSeqlensDevice != nullptr) {
+        if (!IsContiguous(cuSeqlensDevice) ||
+            cuSeqlensDevice->GetViewShape().GetDimNum() != 1 ||
+            cuSeqlensDevice->GetViewShape().GetDim(0) < 2) {
+            return invalid("cu_seqlens", "device cu_seqlens must be contiguous 1D [N+1] with N >= 1");
+        }
+        const auto cuType = cuSeqlensDevice->GetDataType();
+        if (cuType == DataType::DT_INT64) {
+            cuDev64 = cuSeqlensDevice;
+        } else if (cuType == DataType::DT_INT32) {
+            cuDev64 = l0op::Cast(cuSeqlensDevice, DataType::DT_INT64, ex);
+            if (!cuDev64) {
+                return ACLNN_ERR_INNER_NULLPTR;
+            }
+        } else {
+            return invalid("cu_seqlens", "device cu_seqlens must be INT32 or INT64");
+        }
+    }
+
     l0op::KdaFused32Request r;
     r.inputs = {
         norm ? nullptr : qIn, norm ? nullptr : kIn, v,
@@ -162,8 +183,9 @@ static aclnnStatus RunKdaFused32Backward(
         dh0OutOptional, dAOutOptional, dBiasOutOptional
     };
     r.backward = true;
-    r.cu = cuSeqlensOptional;
-    r.chunkIndices = chunkIndicesOptional;
+    r.cu = cuDev64 ? nullptr : cuSeqlensOptional;
+    r.chunkIndices = cuDev64 ? nullptr : chunkIndicesOptional;
+    r.cuDevice = cuDev64;
     r.layout = layout;
     auto &c = r.config;
     c.normalize = norm;

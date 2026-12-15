@@ -13,6 +13,7 @@ struct KdaFused32Request {
     std::array<const aclTensor*,24> outputs{};
     KDA::Arch22::Fused32::Config config{};
     const aclIntArray *cu=nullptr,*chunkIndices=nullptr;
+    const aclTensor *cuDevice=nullptr;
     const char *layout=nullptr;
     bool backward=false;
 };
