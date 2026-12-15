@@ -164,7 +164,9 @@ public:
         if (CalcLegacyFixedBytes(tiling, ubCalcCtx) != ge::GRAPH_SUCCESS) return ge::GRAPH_FAILED;
         if (CalcLegacyWorkingBytes(tiling, ubCalcCtx) != ge::GRAPH_SUCCESS) return ge::GRAPH_FAILED;
         if (CalcLegacyStepCoefficient(tiling, ubCalcCtx) != ge::GRAPH_SUCCESS) return ge::GRAPH_FAILED;
-        return SelectLegacyStep(tiling, ubCalcCtx);
+        if (SelectLegacyStep(tiling, ubCalcCtx) != ge::GRAPH_SUCCESS) return ge::GRAPH_FAILED;
+        SelectA2A3VBlockSplit(tiling);
+        return ge::GRAPH_SUCCESS;
     }
 
 private:
@@ -715,6 +717,7 @@ private:
         tiling.tokenStateOutput = tokenStateOut ? 1U : 0U;
         if (isA2A3) {
             tiling.stateOutCapacity = tokenStateOut ? tiling.t : tiling.sBlockNum;
+            tiling.vBlockNum = 1U;
             if (ctx_.hasSsmStateIndices != 0) {
                 const int64_t idxLen = (ctx_.ssmStateShape.GetDimNum() == RKDA_METADATA_RANK2)
                     ? (ctx_.ssmStateShape.GetDim(RKDA_DIM_0) * ctx_.ssmStateShape.GetDim(RKDA_DIM_1))
@@ -726,6 +729,7 @@ private:
         } else {
             tiling.stateOutCapacity = 0U;
             tiling.ssmStateLen = 0U;
+            tiling.vBlockNum = 0U;
         }
     }
 
@@ -777,6 +781,72 @@ private:
         tiling.vectorCoreNum = static_cast<uint32_t>(selectedCoreNum);
         OP_LOGD(ctx_.nodeName, "taskUnits: [%llu], selected vectorCoreNum: [%u]",
                 static_cast<unsigned long long>(taskUnits), tiling.vectorCoreNum);
+    }
+
+    void SelectA2A3VBlockSplit(RecurrentKdaTilingData &tiling) const
+    {
+        if (ctx_.isA5 != 0 || ctx_.isA6 != 0) {
+            tiling.vBlockNum = 0U;
+            return;
+        }
+        tiling.vBlockNum = 1U;
+        const uint64_t maxCoreNum = (ctx_.aivNum > 0) ? ctx_.aivNum : 1;
+        const uint64_t headTasks = static_cast<uint64_t>(tiling.b) * static_cast<uint64_t>(tiling.nv);
+        const uint32_t realV = tiling.dv;
+        const uint32_t vStep = tiling.vStep;
+        constexpr uint32_t vUnit = 8U;
+        const uint32_t totalUnits = (realV + vUnit - 1U) / vUnit;
+        const uint64_t avgSeqLen = (tiling.b > 0) ? (static_cast<uint64_t>(tiling.t) / tiling.b) : 0;
+        if (headTasks == 0 || headTasks >= maxCoreNum || totalUnits <= 1U || vStep == 0 ||
+            (realV <= vStep && avgSeqLen < 16ULL)) {
+            return;
+        }
+
+        const uint64_t maxCandVB = std::min<uint64_t>(
+            totalUnits, (maxCoreNum * 2ULL + headTasks - 1ULL) / headTasks);
+        uint32_t bestVB = 1U;
+        uint64_t bestCores = tiling.vectorCoreNum;
+        uint64_t bestScore = std::numeric_limits<uint64_t>::max();
+        for (uint64_t vb = 1ULL; vb <= maxCandVB; ++vb) {
+            const uint64_t totalTasks = headTasks * vb;
+            const uint64_t tasksPerCore = (totalTasks + maxCoreNum - 1ULL) / maxCoreNum;
+            const uint64_t usedCores = (totalTasks + tasksPerCore - 1ULL) / tasksPerCore;
+            const uint64_t baseTasks = totalTasks / usedCores;
+            const uint64_t extraTasks = totalTasks % usedCores;
+            const uint32_t unitsBase = totalUnits / static_cast<uint32_t>(vb);
+            const uint32_t unitsExtra = totalUnits % static_cast<uint32_t>(vb);
+            uint64_t maxCoreScore = 0;
+            for (uint64_t core = 0; core < usedCores; ++core) {
+                const uint64_t tBegin = core * baseTasks + (core < extraTasks ? core : extraTasks);
+                const uint64_t tEnd = tBegin + baseTasks + (core < extraTasks ? 1ULL : 0ULL);
+                uint64_t coreV = 0;
+                uint64_t corePasses = 0;
+                for (uint64_t t = tBegin; t < tEnd; ++t) {
+                    const uint32_t vIdx = static_cast<uint32_t>(t % vb);
+                    const uint32_t vBegin = (vIdx * unitsBase + (vIdx < unitsExtra ? vIdx : unitsExtra)) * vUnit;
+                    uint32_t vEnd = vBegin + (unitsBase + (vIdx < unitsExtra ? 1U : 0U)) * vUnit;
+                    if (vEnd > realV) {
+                        vEnd = realV;
+                    }
+                    const uint32_t chunkV = vEnd - vBegin;
+                    coreV += chunkV;
+                    corePasses += (chunkV + vStep - 1U) / vStep;
+                }
+                const uint64_t score = coreV * 8ULL + corePasses * 16ULL;
+                if (score > maxCoreScore) {
+                    maxCoreScore = score;
+                }
+            }
+            if (maxCoreScore < bestScore) {
+                bestScore = maxCoreScore;
+                bestVB = static_cast<uint32_t>(vb);
+                bestCores = usedCores;
+            }
+        }
+        tiling.vBlockNum = bestVB;
+        tiling.vectorCoreNum = static_cast<uint32_t>(bestCores);
+        OP_LOGD(ctx_.nodeName, "SelectA2A3VBlockSplit: headTasks=%llu, vBlockNum=%u, vectorCoreNum=%u",
+                static_cast<unsigned long long>(headTasks), tiling.vBlockNum, tiling.vectorCoreNum);
     }
 
     ge::graphStatus CheckShapes(RecurrentKdaTilingData &tiling) const

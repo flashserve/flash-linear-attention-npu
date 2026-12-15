@@ -116,6 +116,11 @@ public:
         acceptedTokensDtype_ = tilingData->acceptedTokensDtype;
         useAddFoldReduce_ = (RKDA_ENABLE_ADD_FOLD_REDUCE != 0);
         vStep_ = tilingData->vStep;
+        vBlockNum_ = (tilingData->vBlockNum > 1U) ? tilingData->vBlockNum : 1U;
+        curVBegin_ = 0U;
+        curVEnd_ = realV_;
+        nextVBegin_ = 0U;
+        nextVEnd_ = realV_;
         stateOutBufferNum_ = (tilingData->stateOutBufferNum == MAX_OUT_BUFFER_NUM) ? MAX_OUT_BUFFER_NUM : BUFFER_NUM;
         attnOutBufferNum_ = (tilingData->attnOutBufferNum == MAX_OUT_BUFFER_NUM) ? MAX_OUT_BUFFER_NUM : BUFFER_NUM;
         restUbSize_ = tilingData->ubRestBytes;
@@ -300,7 +305,10 @@ public:
                     uint64_t head_i = FindNextTaskHead(batch_i, 0);
                     const uint64_t headEnd = TaskHeadEnd(batch_i);
                     while (head_i < headEnd) {
-                        CopyEmptySequenceState(batch_i, head_i);
+                        uint64_t vBegin = 0;
+                        uint64_t vEnd = 0;
+                        HeadVRange(batch_i, head_i, vBegin, vEnd);
+                        CopyEmptySequenceState(batch_i, head_i, vBegin, vEnd);
                         ++head_i;
                     }
                 }
@@ -1121,10 +1129,11 @@ private:
         attnOutQueue_.FreeTensor(attnLocal);
     }
 
-    __aicore__ __attribute__((noinline)) void CopyEmptySequenceState(uint64_t batchIdx, uint64_t head)
+    __aicore__ __attribute__((noinline)) void CopyEmptySequenceState(uint64_t batchIdx, uint64_t head,
+                                                                     uint64_t vBegin, uint64_t vEnd)
     {
-        for (uint64_t v_i = 0; v_i < realV_; v_i += vStep_) {
-            uint32_t curSingleV = v_i + vStep_ > realV_ ? realV_ - v_i : vStep_;
+        for (uint64_t v_i = vBegin; v_i < vEnd; v_i += vStep_) {
+            uint32_t curSingleV = v_i + vStep_ > vEnd ? static_cast<uint32_t>(vEnd - v_i) : vStep_;
             PrefetchState(batchIdx, head, v_i, curSingleV);
             LocalTensor<stateType> stateInLocal = stateInQueue_.DeQue<stateType>();
             LocalTensor<stateType> stateOutLocal = stateOutQueue_.AllocTensor<stateType>();
@@ -1234,10 +1243,32 @@ private:
     {
         const uint64_t headEnd = TaskHeadEnd(batchIdx);
         bool statePrefetched = false;
+        if (vBlockNum_ <= 1U) {
+            while (head < headEnd) {
+                uint64_t nextHead = head + 1;
+                statePrefetched = ProcessHead<ShortTokens>(batchIdx, seq0, seq1, head, stateSlot,
+                                                          statePrefetched, nextHead < headEnd, stateSlot, nextHead);
+                head = nextHead;
+            }
+            return;
+        }
         while (head < headEnd) {
             uint64_t nextHead = head + 1;
+            uint64_t vBegin = 0;
+            uint64_t vEnd = 0;
+            HeadVRange(batchIdx, head, vBegin, vEnd);
+            curVBegin_ = static_cast<uint32_t>(vBegin);
+            curVEnd_ = static_cast<uint32_t>(vEnd);
+            const bool hasNextHead = nextHead < headEnd;
+            if (hasNextHead) {
+                uint64_t nBegin = 0;
+                uint64_t nEnd = 0;
+                HeadVRange(batchIdx, nextHead, nBegin, nEnd);
+                nextVBegin_ = static_cast<uint32_t>(nBegin);
+                nextVEnd_ = static_cast<uint32_t>(nEnd);
+            }
             statePrefetched = ProcessHead<ShortTokens>(batchIdx, seq0, seq1, head, stateSlot,
-                                                      statePrefetched, nextHead < headEnd, stateSlot, nextHead);
+                                                      statePrefetched, hasNextHead, stateSlot, nextHead);
             head = nextHead;
         }
     }
@@ -1247,6 +1278,8 @@ private:
                                       uint64_t head_i, uint64_t stateSlot, bool statePrefetched,
                                       bool hasNextHead, uint64_t nextStateSlot, uint64_t nextHead)
     {
+        const uint64_t vBegin = curVBegin_;
+        const uint64_t vEnd = curVEnd_;
         const int64_t sequenceLength = seq1 - seq0;
         const bool windowed = ShortTokens == 0 && sequenceLength > static_cast<int64_t>(TOKEN_WINDOW);
         if (!windowed) {
@@ -1254,7 +1287,7 @@ private:
             const int32_t shortLength =
                 ShortTokens > 0 ? ShortTokens : static_cast<int32_t>(sequenceLength);
             CopyInQKVGate(seq0, shortLength, head_i, hasNextHead, nextHead);
-            if (realV_ == 0) {
+            if (vBegin >= vEnd) {
                 return false;
             }
         }
@@ -1266,27 +1299,28 @@ private:
                 betaValues.SetValue(token, LoadBeta(head_i + static_cast<uint64_t>(token) * NV_));
             }
         }
-        uint64_t nextVOffset = statePrefetched ? vStep_ : 0;
+        uint64_t nextVOffset = statePrefetched ? (vBegin + vStep_) : vBegin;
         uint32_t queuedBufferNum = statePrefetched ? 1 : 0;
         for (uint32_t bufferIdx = queuedBufferNum;
-             bufferIdx < INPUT_BUFFER_NUM && nextVOffset < realV_; ++bufferIdx) {
+             bufferIdx < INPUT_BUFFER_NUM && nextVOffset < vEnd; ++bufferIdx) {
             uint32_t nextSingleV =
-                nextVOffset + vStep_ > realV_ ? realV_ - nextVOffset : vStep_;
+                nextVOffset + vStep_ > vEnd ? static_cast<uint32_t>(vEnd - nextVOffset) : vStep_;
             PrefetchState(stateSlot, head_i, nextVOffset, nextSingleV);
             nextVOffset += vStep_;
         }
         bool nextStatePrefetched = false;
-        for (uint64_t v_i = 0; v_i < realV_; v_i += vStep_) {
-            uint32_t curSingleV = v_i + vStep_ > realV_ ? realV_ - v_i : vStep_;
+        for (uint64_t v_i = vBegin; v_i < vEnd; v_i += vStep_) {
+            uint32_t curSingleV = v_i + vStep_ > vEnd ? static_cast<uint32_t>(vEnd - v_i) : vStep_;
             LoadPrefetchedState(curSingleV);
-            if (nextVOffset < realV_) {
+            if (nextVOffset < vEnd) {
                 uint32_t nextSingleV =
-                    nextVOffset + vStep_ > realV_ ? realV_ - nextVOffset : vStep_;
+                    nextVOffset + vStep_ > vEnd ? static_cast<uint32_t>(vEnd - nextVOffset) : vStep_;
                 PrefetchState(stateSlot, head_i, nextVOffset, nextSingleV);
                 nextVOffset += vStep_;
-            } else if (hasNextHead && !nextStatePrefetched) {
-                uint32_t nextSingleV = realV_ > vStep_ ? vStep_ : realV_;
-                PrefetchState(nextStateSlot, nextHead, 0, nextSingleV);
+            } else if (hasNextHead && !nextStatePrefetched && nextVBegin_ < nextVEnd_) {
+                const uint32_t nextSpan = nextVEnd_ - nextVBegin_;
+                uint32_t nextSingleV = nextSpan > vStep_ ? vStep_ : nextSpan;
+                PrefetchState(nextStateSlot, nextHead, nextVBegin_, nextSingleV);
                 nextStatePrefetched = true;
             }
             uint64_t pendingAttnOffset = 0;
@@ -1310,7 +1344,7 @@ private:
                     bool hasNextInput = true;
                     if (windowEnd == seq1) {
                         nextStart = seq0;
-                        if (v_i + vStep_ >= realV_) {
+                        if (v_i + vStep_ >= vEnd) {
                             hasNextInput = hasNextHead;
                             nextInputHead = nextHead;
                         }
@@ -1382,7 +1416,7 @@ private:
 
     __aicore__ inline void InitTaskRange(uint64_t coreNum)
     {
-        const uint64_t totalTasks = static_cast<uint64_t>(B_) * NV_;
+        const uint64_t totalTasks = static_cast<uint64_t>(B_) * NV_ * vBlockNum_;
         const uint64_t baseTasks = totalTasks / coreNum;
         const uint64_t extraTasks = totalTasks % coreNum;
         coreTaskBegin_ = blockIdx * baseTasks + (blockIdx < extraTasks ? blockIdx : extraTasks);
@@ -1391,23 +1425,98 @@ private:
 
     __aicore__ inline uint64_t TaskHeadEnd(uint64_t batchIdx) const
     {
-        const uint64_t sequenceBegin = batchIdx * NV_;
+        if (vBlockNum_ <= 1U) {
+            const uint64_t sequenceBegin = batchIdx * NV_;
+            if (coreTaskEnd_ <= sequenceBegin) {
+                return 0;
+            }
+            const uint64_t headEnd = coreTaskEnd_ - sequenceBegin;
+            return headEnd < NV_ ? headEnd : NV_;
+        }
+        return TaskHeadEndSplit(batchIdx);
+    }
+
+    __aicore__ __attribute__((noinline)) uint64_t TaskHeadEndSplit(uint64_t batchIdx) const
+    {
+        const uint64_t seqTaskCount = static_cast<uint64_t>(NV_) * vBlockNum_;
+        const uint64_t sequenceBegin = batchIdx * seqTaskCount;
         if (coreTaskEnd_ <= sequenceBegin) {
             return 0;
         }
-        const uint64_t headEnd = coreTaskEnd_ - sequenceBegin;
-        return headEnd < NV_ ? headEnd : NV_;
+        const uint64_t batchEnd = coreTaskEnd_ < sequenceBegin + seqTaskCount
+                                      ? (coreTaskEnd_ - sequenceBegin)
+                                      : seqTaskCount;
+        if (batchEnd == 0) {
+            return 0;
+        }
+        return ((batchEnd - 1) / vBlockNum_) + 1;
     }
 
     __aicore__ inline uint64_t FindNextTaskHead(uint64_t batchIdx, uint64_t startHead) const
     {
-        const uint64_t sequenceBegin = batchIdx * NV_;
-        const uint64_t requestedBegin = sequenceBegin + startHead;
-        if (coreTaskBegin_ >= sequenceBegin + NV_ || coreTaskEnd_ <= requestedBegin) {
+        if (vBlockNum_ <= 1U) {
+            const uint64_t sequenceBegin = batchIdx * NV_;
+            const uint64_t requestedBegin = sequenceBegin + startHead;
+            if (coreTaskBegin_ >= sequenceBegin + NV_ || coreTaskEnd_ <= requestedBegin) {
+                return NV_;
+            }
+            const uint64_t task = coreTaskBegin_ > requestedBegin ? coreTaskBegin_ : requestedBegin;
+            return task - sequenceBegin;
+        }
+        return FindNextTaskHeadSplit(batchIdx, startHead);
+    }
+
+    __aicore__ __attribute__((noinline)) uint64_t FindNextTaskHeadSplit(uint64_t batchIdx, uint64_t startHead) const
+    {
+        const uint64_t seqTaskCount = static_cast<uint64_t>(NV_) * vBlockNum_;
+        const uint64_t sequenceBegin = batchIdx * seqTaskCount;
+        const uint64_t requestedBegin = sequenceBegin + startHead * vBlockNum_;
+        if (coreTaskBegin_ >= sequenceBegin + seqTaskCount || coreTaskEnd_ <= requestedBegin) {
             return NV_;
         }
         const uint64_t task = coreTaskBegin_ > requestedBegin ? coreTaskBegin_ : requestedBegin;
-        return task - sequenceBegin;
+        return (task - sequenceBegin) / vBlockNum_;
+    }
+
+    __aicore__ __attribute__((noinline)) void ResolveVBlockRange(uint64_t vBlockIdx, uint64_t &vBegin, uint64_t &vEnd) const
+    {
+        if (vBlockNum_ <= 1) {
+            vBegin = 0;
+            vEnd = realV_;
+            return;
+        }
+        constexpr uint32_t vUnit = FP32_NUM_PER_BLOCK;
+        const uint32_t totalUnits = Ceil(realV_, vUnit);
+        const uint32_t unitsBase = totalUnits / vBlockNum_;
+        const uint32_t unitsExtra = totalUnits % vBlockNum_;
+        const uint32_t vb = static_cast<uint32_t>(vBlockIdx);
+        vBegin = static_cast<uint64_t>(vb * unitsBase + (vb < unitsExtra ? vb : unitsExtra)) * vUnit;
+        vEnd = vBegin + static_cast<uint64_t>(unitsBase + (vb < unitsExtra ? 1U : 0U)) * vUnit;
+        if (vEnd > realV_) {
+            vEnd = realV_;
+        }
+    }
+
+    __aicore__ __attribute__((noinline)) void HeadVRange(uint64_t batchIdx, uint64_t headIdx, uint64_t &vBegin, uint64_t &vEnd) const
+    {
+        if (vBlockNum_ <= 1) {
+            vBegin = 0;
+            vEnd = realV_;
+            return;
+        }
+        const uint64_t headTaskBegin =
+            (batchIdx * static_cast<uint64_t>(NV_) + headIdx) * static_cast<uint64_t>(vBlockNum_);
+        const uint64_t headTaskEnd = headTaskBegin + vBlockNum_;
+        const uint64_t tBegin = coreTaskBegin_ > headTaskBegin ? coreTaskBegin_ : headTaskBegin;
+        const uint64_t tEnd = coreTaskEnd_ < headTaskEnd ? coreTaskEnd_ : headTaskEnd;
+        if (tBegin >= tEnd) {
+            vBegin = 0;
+            vEnd = 0;
+            return;
+        }
+        uint64_t tmp = 0;
+        ResolveVBlockRange(tBegin - headTaskBegin, vBegin, tmp);
+        ResolveVBlockRange((tEnd - 1) - headTaskBegin, tmp, vEnd);
     }
 
 private:
@@ -1490,6 +1599,11 @@ private:
     uint64_t stateOutStride2_;
     uint64_t stateOutStride3_;
     uint32_t vStep_;
+    uint32_t vBlockNum_;
+    uint32_t curVBegin_;
+    uint32_t curVEnd_;
+    uint32_t nextVBegin_;
+    uint32_t nextVEnd_;
     uint32_t vUbByteOffset_;
     uint32_t stateOutBufferNum_;
     uint32_t attnOutBufferNum_;

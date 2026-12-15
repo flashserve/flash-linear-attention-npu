@@ -731,6 +731,62 @@ class RecurrentKdaA2A3DeviceRegressionTest(unittest.TestCase):
                     use_gate_in_kernel=True, safe_gate=True, lower_bound=bad_lb,
                 )
 
+    def test_v_tile_cross_core_split_correctness(self):
+        """Cross-core V-tile splitting across K-first/V-first, non-aligned V, and empty varlen sequences."""
+        from fla_npu.ops.ascendc import npu_recurrent_kda
+
+        dev = torch.device("npu")
+        # 1) B*HV=16 < 40 cores, V=128 -> triggers 5-way V-block split across all 40 cores
+        for state_v_first in (False, True):
+            for inplace in (False, True):
+                B, T, H, HV, K, V = 2, 24, 2, 8, 128, 128
+                q = F.normalize(torch.randn(B, T, H, K, device=dev), dim=-1)
+                k = F.normalize(torch.randn(B, T, H, K, device=dev), dim=-1)
+                v = torch.randn(B, T, HV, V, device=dev)
+                g = F.logsigmoid(torch.randn(B, T, HV, K, device=dev))
+                beta = torch.rand(B, T, HV, device=dev) * 0.6 + 0.2
+                shape = (B, HV, V, K) if state_v_first else (B, HV, K, V)
+                h0 = torch.randn(shape, device=dev)
+                h_in = h0.clone()
+                out, ht = npu_recurrent_kda(
+                    q, k, v, g, beta, h_in,
+                    use_qk_l2norm_in_kernel=True,
+                    output_final_state=True, inplace_final_state=inplace,
+                    state_v_first=state_v_first,
+                )
+                torch.npu.synchronize()
+                ref_o, ref_ht = _fp64_recurrent_kda_ref(
+                    q, k, v, g, beta, h0,
+                    use_qk_l2norm=True, state_v_first=state_v_first,
+                )
+                self.assertLess((out.cpu() - ref_o.float()).abs().max().item(), 5e-4)
+                self.assertLess((ht.cpu() - ref_ht.float()).abs().max().item(), 5e-4)
+
+        # 2) Non-power-of-two V=100 with empty varlen segment (exercises split CopyEmptySequenceState)
+        for state_v_first in (False, True):
+            H, HV, K, V = 2, 4, 60, 100
+            q = F.normalize(torch.randn(1, 20, H, K, device=dev), dim=-1)
+            k = F.normalize(torch.randn(1, 20, H, K, device=dev), dim=-1)
+            v = torch.randn(1, 20, HV, V, device=dev)
+            g = F.logsigmoid(torch.randn(1, 20, HV, K, device=dev))
+            beta = torch.rand(1, 20, HV, device=dev) * 0.5 + 0.25
+            cu = torch.tensor([0, 0, 12, 12, 20], dtype=torch.int32, device=dev)
+            shape = (4, HV, V, K) if state_v_first else (4, HV, K, V)
+            h0 = torch.randn(shape, device=dev)
+            out, ht = npu_recurrent_kda(
+                q, k, v, g, beta, h0.clone(),
+                cu_seqlens=cu, output_final_state=True, inplace_final_state=False,
+                state_v_first=state_v_first,
+            )
+            torch.npu.synchronize()
+            ref_o, ref_ht = _fp64_recurrent_kda_ref(
+                q, k, v, g, beta, h0, cu_seqlens=cu, state_v_first=state_v_first,
+            )
+            self.assertLess((out.cpu() - ref_o.float()).abs().max().item(), 5e-4)
+            self.assertLess((ht.cpu() - ref_ht.float()).abs().max().item(), 5e-4)
+            self.assertTrue(torch.equal(ht[0], h0[0]))
+            self.assertTrue(torch.equal(ht[2], h0[2]))
+
 
 if __name__ == "__main__":
     unittest.main()
