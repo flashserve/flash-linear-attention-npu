@@ -69,11 +69,11 @@ public:
                     Sub(ex,g[i*32],g[j*32],32);PipeBarrier<PIPE_V>();
                     Muls(ex,ex,in.exponentDerivative,32);PipeBarrier<PIPE_V>();Exp(ex,ex,32);PipeBarrier<PIPE_V>();
                     Mul(a,k[j*32],ex,32);PipeBarrier<PIPE_V>();
-                    Muls(b,a,s,32);PipeBarrier<PIPE_V>();Add(dq[i*32],dq[i*32],b,32);
-                    Muls(b,a,l*be,32);PipeBarrier<PIPE_V>();Add(dk[i*32],dk[i*32],b,32);
+                    Muls(b,a,s,32);PipeBarrier<PIPE_V>();Add(dq[i*32],dq[i*32],b,32);PipeBarrier<PIPE_V>();
+                    Muls(b,a,l*be,32);PipeBarrier<PIPE_V>();Add(dk[i*32],dk[i*32],b,32);PipeBarrier<PIPE_V>();
                     // beta derivative uses l directly, including beta==0.
                     Mul(b,a,k[i*32],32);PipeBarrier<PIPE_V>();Muls(b,b,l,32);PipeBarrier<PIPE_V>();
-                    Add(betaRow,betaRow,b,32);
+                    Add(betaRow,betaRow,b,32);PipeBarrier<PIPE_V>();
                     Muls(a,q[i*32],s,32);Muls(b,k[i*32],l*be,32);PipeBarrier<PIPE_V>();
                     Add(a,a,b,32);PipeBarrier<PIPE_V>();Mul(a,a,ex,32);PipeBarrier<PIPE_V>();
                     Add(dk[j*32],dk[j*32],a,32);
