@@ -570,22 +570,38 @@ bool CheckShape(const RecurrentKdaParams &params, RecurrentKdaLayout layout, boo
         return false;
     }
     {
+        uintptr_t outBegin = 0;
+        uintptr_t outEnd = 0;
+        const bool hasOutSpan = ComputeTensorByteSpan(params.attnOut, outBegin, outEnd);
         const aclTensor *readInputs[] = {
             params.initialStateRef, params.query, params.key, params.value, params.gate,
             params.beta, params.cuSeqlensOptional, params.ssmStateIndicesOptional,
             params.aLogOptional, params.dtBiasOptional, params.numAcceptedTokensOptional};
-        for (const aclTensor *input : readInputs) {
-            if (TensorViewsOverlap(params.attnOut, input)) {
-                ReportInvalid(params, "attnOut",
-                        "npu_recurrent_kda: attnOut must not overlap initialStateRef or input tensors.");
-                return false;
+        if (hasOutSpan) {
+            for (const aclTensor *input : readInputs) {
+                if (input == nullptr) {
+                    continue;
+                }
+                uintptr_t inBegin = 0;
+                uintptr_t inEnd = 0;
+                if (ComputeTensorByteSpan(input, inBegin, inEnd) &&
+                    outBegin < inEnd && inBegin < outEnd) {
+                    ReportInvalid(params, "attnOut",
+                            "npu_recurrent_kda: attnOut must not overlap initialStateRef or input tensors.");
+                    return false;
+                }
             }
-        }
-        if (!params.inplaceFinalState && params.outputFinalState &&
-            TensorViewsOverlap(params.attnOut, params.finalState)) {
-            ReportInvalid(params, "attnOut",
-                    "npu_recurrent_kda: attnOut must not overlap finalState.");
-            return false;
+            if (!params.inplaceFinalState && params.outputFinalState &&
+                params.finalState != nullptr) {
+                uintptr_t finBegin = 0;
+                uintptr_t finEnd = 0;
+                if (ComputeTensorByteSpan(params.finalState, finBegin, finEnd) &&
+                    outBegin < finEnd && finBegin < outEnd) {
+                    ReportInvalid(params, "attnOut",
+                            "npu_recurrent_kda: attnOut must not overlap finalState.");
+                    return false;
+                }
+            }
         }
     }
     if (params.numAcceptedTokensOptional != nullptr &&

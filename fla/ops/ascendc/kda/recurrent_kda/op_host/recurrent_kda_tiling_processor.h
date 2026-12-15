@@ -947,9 +947,11 @@ private:
         const int64_t vStepAlignment = ctx_.stateVFirst == 0 ? 16 : 8;
         int64_t coeff = CalcVStepCoeff(aDk, stateOutBufferNum, attnOutBufferNum);
         int64_t vStep = (ubSize - usedUbBytes) / coeff / vStepAlignment * vStepAlignment;
-        const int64_t maxVStep = 240 / vStepAlignment * vStepAlignment;
-        if (vStep > maxVStep) {
-            vStep = maxVStep;
+        if (ctx_.isA5 == 0 && ctx_.isA6 == 0) {
+            const int64_t maxVStep = 240 / vStepAlignment * vStepAlignment;
+            if (vStep > maxVStep) {
+                vStep = maxVStep;
+            }
         }
         if (vStep < static_cast<int64_t>(RKDA_MAX_MTP)) {
             return false;

@@ -598,59 +598,38 @@ private:
     {
         LocalTensor<float> uBuf = broadTmpInUb[0];
         LocalTensor<float> loBuf = broadTmpInUb[count];
-        LocalTensor<float> polyBuf = broadTmpInUb[2 * count];
-        LocalTensor<float> wBuf = broadTmpInUb[3 * count];
-        LocalTensor<float> tmpBuf = broadTmpInUb[4 * count];
+        LocalTensor<float> wBuf = broadTmpInUb[2 * count];
+        LocalTensor<float> polyBuf = broadTmpInUb[3 * count];
 
         Abs(uBuf, xBuf, count);
         PipeBarrier<PIPE_V>();
         Muls(uBuf, uBuf, -1.0f, count);
+        Maxs(xBuf, xBuf, 0.0f, count);
         PipeBarrier<PIPE_V>();
         Exp(uBuf, uBuf, count);
         PipeBarrier<PIPE_V>();
 
-        // Split u = exp(-|x|) at 1/16 so small values avoid FP32 1+u cancellation
-        // (e.g. raw=-20, A_log=20) while larger values evaluate log1p(w) stably.
-        Mins(loBuf, uBuf, 0.0625f, count);
+        // Split u = exp(-|x|) at c = 1/64:
+        //   lo = min(u, c), w = (u - lo) / (1 + c) = (u - lo) * (64/65).
+        // When u <= c (including raw=-20, A_log=20), w == 0 so ln(1+w) == 0 and
+        // the 3-term polynomial computes log1p(lo) without FP32 1+u cancellation.
+        // When u > c, lo == c and log1p(c) + log1p((u - c)/(1 + c)) == log1p(u).
+        Mins(loBuf, uBuf, 0.015625f, count);
         PipeBarrier<PIPE_V>();
-        Muls(polyBuf, loBuf, -1.0f / 6.0f, count);
+        Sub(wBuf, uBuf, loBuf, count);
+        Muls(polyBuf, loBuf, 1.0f / 3.0f, count);
         PipeBarrier<PIPE_V>();
-        Adds(polyBuf, polyBuf, 1.0f / 5.0f, count);
-        PipeBarrier<PIPE_V>();
-        Mul(polyBuf, polyBuf, loBuf, count);
-        PipeBarrier<PIPE_V>();
-        Adds(polyBuf, polyBuf, -1.0f / 4.0f, count);
-        PipeBarrier<PIPE_V>();
-        Mul(polyBuf, polyBuf, loBuf, count);
-        PipeBarrier<PIPE_V>();
-        Adds(polyBuf, polyBuf, 1.0f / 3.0f, count);
-        PipeBarrier<PIPE_V>();
-        Mul(polyBuf, polyBuf, loBuf, count);
-        PipeBarrier<PIPE_V>();
+        Muls(wBuf, wBuf, 64.0f / 65.0f, count);
         Adds(polyBuf, polyBuf, -0.5f, count);
         PipeBarrier<PIPE_V>();
+        Adds(wBuf, wBuf, 1.0f, count);
         Mul(polyBuf, polyBuf, loBuf, count);
         PipeBarrier<PIPE_V>();
+        Ln(wBuf, wBuf, count);
         Adds(polyBuf, polyBuf, 1.0f, count);
         PipeBarrier<PIPE_V>();
         Mul(polyBuf, polyBuf, loBuf, count);
-        PipeBarrier<PIPE_V>();
-
-        Sub(wBuf, uBuf, loBuf, count);
-        Adds(tmpBuf, loBuf, 1.0f, count);
-        PipeBarrier<PIPE_V>();
-        Div(wBuf, wBuf, tmpBuf, count);
-        PipeBarrier<PIPE_V>();
-        Muls(tmpBuf, wBuf, 1.0e30f, count);
-        Adds(wBuf, wBuf, 1.0f, count);
-        PipeBarrier<PIPE_V>();
-        Mins(tmpBuf, tmpBuf, 1.0f, count);
-        Ln(wBuf, wBuf, count);
-        PipeBarrier<PIPE_V>();
-        Mul(wBuf, wBuf, tmpBuf, count);
-        PipeBarrier<PIPE_V>();
-        Add(polyBuf, polyBuf, wBuf, count);
-        Maxs(xBuf, xBuf, 0.0f, count);
+        Add(xBuf, xBuf, wBuf, count);
         PipeBarrier<PIPE_V>();
         Add(xBuf, xBuf, polyBuf, count);
         PipeBarrier<PIPE_V>();
@@ -693,7 +672,7 @@ private:
             Muls(gateInUb, gateInUb, lowerBound_, total);
             PipeBarrier<PIPE_V>();
         } else {
-            if (static_cast<uint32_t>(seqLen) * 5U <= vStep_) {
+            if (static_cast<uint32_t>(seqLen) * 4U <= vStep_) {
                 SoftplusVec(gateInUb, total);
             } else {
                 for (int32_t row = 0; row < seqLen; ++row) {
@@ -911,7 +890,7 @@ private:
         LocalTensor<stateType> stateLocal = stateInQueue_.DeQue<stateType>();
         if (stateVFirst_) {
             if constexpr (std::is_same<stateType, float32_t>()) {
-                Adds(stateInUb, stateLocal, 0.0f, alignK_ * curSingleV);
+                DataCopy(stateInUb, stateLocal, alignK_ * curSingleV);
                 if (Ceil(realK_, FP32_NUM_PER_BLOCK) * FP32_NUM_PER_BLOCK < alignK_) {
                     PipeBarrier<PIPE_V>();
                     ZeroGapBlocksFloat<float>(stateInUb, curSingleV, realK_, alignK_);
@@ -936,7 +915,7 @@ private:
             TransposeKFirstToVFirst(stateTransposeLocal, stateLocal, alignedV);
             PipeBarrier<PIPE_V>();
             if constexpr (std::is_same<stateType, float32_t>()) {
-                Adds(stateInUb, stateTransposeLocal, 0.0f, alignK_ * curSingleV);
+                DataCopy(stateInUb, stateTransposeLocal, alignK_ * curSingleV);
             } else {
                 Cast(stateInUb, stateTransposeLocal, AscendC::RoundMode::CAST_NONE, alignK_ * curSingleV);
             }
