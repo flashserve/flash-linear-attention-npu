@@ -265,6 +265,10 @@ inline ge::graphStatus GetShapeDtypeInfo(gert::TilingContext *context, const Cau
     tiling.activationMode = attrInfo.activationMode;
     tiling.padSlotId = attrInfo.padSlotId;
     tiling.hasNullBlock = (attrInfo.nullBlockId >= 0) ? 1 : 0;
+    if (attrInfo.nullBlockId < 0) {
+        OP_LOGW(context, "CausalConv1d nullBlockId=%lld is negative; null block filtering is disabled.",
+                static_cast<long long>(attrInfo.nullBlockId));
+    }
     tiling.nullBlockId = attrInfo.nullBlockId;
     tiling.headNum = attrInfo.headNum;
     tiling.headDim = 0;
