@@ -4,6 +4,8 @@ on:
   workflow_run:
     workflows: ["FLA Operator Review Trigger"]
     types: [completed]
+  issue_comment:
+    types: [created]
   workflow_dispatch:
     inputs:
       pr:
@@ -24,7 +26,11 @@ jobs:
       github.repository == 'flashserve/flash-linear-attention-npu' &&
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
-       (vars.ENABLE_OPERATOR_REVIEW == 'true' &&
+       (github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request && github.event.issue.state == 'open' &&
+        github.event.comment.user.type == 'User' &&
+        github.event.comment.body == '/code-review chuan') ||
+       (github.event_name == 'workflow_run' && vars.ENABLE_OPERATOR_REVIEW == 'true' &&
         github.event.workflow_run.event == 'pull_request' &&
         github.event.workflow_run.path == '.github/workflows/operator-review-trigger.yml' &&
         github.event.workflow_run.run_attempt == 1 &&
@@ -42,6 +48,13 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
+      - name: 按主仓 NPU CI 触发名单核对评论人
+        if: github.event_name == 'issue_comment'
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const { requireAuthorizedCiUser } = require('./.github/scripts/npu_ci_authorization.js');
+            await requireAuthorizedCiUser({ github, context, username: context.payload.comment.user.login });
       - name: 核对 PR 与基线并执行 operator-review
         id: scan
         env:
@@ -74,7 +87,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REVIEW_INFO: ${{ needs.scan.outputs.info }}
-          PUBLISH: ${{ github.event_name == 'workflow_run' || inputs.publish }}
+          PUBLISH: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           DEEPSEEK_MODEL: ${{ vars.DEEPSEEK_MODEL || 'deepseek-v4-pro' }}
         run: python3 -I .github/scripts/fla_review.py report

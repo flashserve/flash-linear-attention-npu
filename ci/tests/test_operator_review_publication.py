@@ -19,7 +19,7 @@ SPEC.loader.exec_module(review)
 
 
 class OperatorReviewPublicationTest(unittest.TestCase):
-    def test_only_pr_open_and_manual_dispatch_trigger_review(self):
+    def test_review_trigger_configuration(self):
         workflows = ROOT / ".github/workflows"
         trigger = workflows / "operator-review-trigger.yml"
         signal = yaml.load(trigger.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
@@ -33,6 +33,38 @@ class OperatorReviewPublicationTest(unittest.TestCase):
         self.assertIn(trigger.name, config["jobs"]["scan"]["if"])
         self.assertIn("workflow_run.run_attempt == 1", config["jobs"]["scan"]["if"])
         self.assertIn("pr", config["on"]["workflow_dispatch"]["inputs"])
+        self.assertEqual(config["on"]["issue_comment"]["types"], ["created"])
+        scan = config["jobs"]["scan"]
+        self.assertIn("github.event.issue.pull_request", scan["if"])
+        self.assertIn("github.event.comment.body == '/code-review chuan'", scan["if"])
+        self.assertIn("github.event.issue.state == 'open'", scan["if"])
+        authorize = next(
+            step
+            for step in scan["steps"]
+            if step.get("if") == "github.event_name == 'issue_comment'"
+        )
+        self.assertLess(
+            scan["steps"].index(authorize),
+            next(i for i, step in enumerate(scan["steps"]) if step.get("id") == "scan"),
+        )
+        self.assertIn("requireAuthorizedCiUser", authorize["with"]["script"])
+        self.assertIn("context.payload.comment.user.login", authorize["with"]["script"])
+        publish = config["jobs"]["review"]["steps"][-1]["env"]["PUBLISH"]
+        self.assertIn(
+            "github.event_name != 'workflow_dispatch' || inputs.publish", publish
+        )
+
+    def test_comment_uses_current_pr_and_accepts_only_standalone_command(self):
+        issue = {"number": 17, "pull_request": {"url": self.pr["html_url"]}}
+        event = {"issue": issue, "comment": {"body": "/code-review chuan"}}
+        self.assertEqual(review.resolve_pr(event), self.pr)
+        self.assertIsNone(review.resolve_pr({**event, "issue": {"number": 17}}))
+        for body in (
+            "please /code-review chuan",
+            "/code-review chuan 42",
+            "/run-npu-ci",
+        ):
+            self.assertIsNone(review.resolve_pr({**event, "comment": {"body": body}}))
 
     def setUp(self):
         self.pr = {

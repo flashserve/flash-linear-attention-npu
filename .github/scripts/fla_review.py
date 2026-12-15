@@ -38,6 +38,14 @@ def repo_api(path, *, pages=False, post=None):
 
 
 def resolve_pr(event):
+    if "issue" in event:
+        issue = event["issue"]
+        if (
+            not issue.get("pull_request")
+            or event["comment"]["body"] != "/code-review chuan"
+        ):
+            return None
+        return github("/" + str(int(issue["number"])))
     if "workflow_run" not in event:
         return github("/" + str(int(event["inputs"]["pr"])))
 

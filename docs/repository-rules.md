@@ -48,7 +48,10 @@ required Code Owners review 保证每个 PR 至少获得一名 Code Owner approv
 
 ### 算子检视行评
 
-启用 `ENABLE_OPERATOR_REVIEW=true` 后，仅首次创建 PR 时自动运行一次 `operator-review`。后续推送提交、重新打开 PR 或重跑 CI 均不会自动检视。需要检视最新代码时，进入 **Actions → FLA Operator Review → Run workflow**，选择 `main` 并填写 PR 编号。默认仅预览，勾选 `publish` 可发布行评。关闭自动检视后仍可手动运行。
+启用 `ENABLE_OPERATOR_REVIEW=true` 后，仅首次创建 PR 时自动运行一次 `operator-review`。后续推送提交、重新打开 PR 或重跑 CI 均不会自动检视。关闭自动检视后仍可用以下两种方式手动运行。
+
+- **PR 评论**。与 `/run-npu-ci` 共用主仓默认分支的 [触发名单](../.github/npu-ci-users.json)。名单中的用户可在开放 PR 的 **Conversation** 页单独新发一条 `/code-review chuan` 评论。工作流自动取得当前 PR 编号，检视最新提交并发布意见。同一目标分支和提交已发布过的检视会跳过。编辑旧评论、回复代码行或在 Issue 中发命令均无效。
+- **Actions**。进入 **Actions → FLA Operator Review → Run workflow**，选择 `main` 并填写 PR 编号。默认仅预览，勾选 `publish` 可发布行评。
 
 面向 `main`、`v26.11.0`、`v26.12.0` 的 PR，`FLA Operator Review` 发布的每条行评都需由目标分支全仓 `CODEOWNERS` 中的一位负责人点击 **Resolve conversation（已解决）**。其他人误点后，先重新打开讨论，再请负责人确认。推送新提交和讨论变为 outdated 都不能替代确认。
 
@@ -73,6 +76,7 @@ required Code Owners review 保证每个 PR 至少获得一名 Code Owner approv
 ```mermaid
 flowchart TD
     A["首次创建 PR，已开启自动检视"] --> B["运行 operator-review"]
+    Q["名单内用户评论 /code-review chuan"] --> B
     P["手动运行 FLA Operator Review 并勾选 publish"] --> B
     B --> C{"有待确认的 Skill 行评吗？"}
     C -->|没有| K["检查两人审批及其他合入条件"]
