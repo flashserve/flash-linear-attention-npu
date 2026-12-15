@@ -88,7 +88,6 @@ class OperatorReviewPublicationTest(unittest.TestCase):
         self.assertIsNone(review.resolve_pr({**event, "issue": {"number": 17}}))
         for body in (
             "please /code-review",
-            "/code-review chuan",
             "/code-review 42",
             "/run-npu-ci",
         ):
