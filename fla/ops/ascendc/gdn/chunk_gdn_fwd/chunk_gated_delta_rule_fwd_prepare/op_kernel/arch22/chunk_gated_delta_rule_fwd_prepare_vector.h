@@ -46,10 +46,13 @@ class Vector {
     static_assert(Local::kArena + KktBatchRows * BT * (2 * sizeof(float) + sizeof(InputT)) +
         KktBatchRows * 8 * sizeof(float) <= Local::kUbBytes, "KKT rows exceed UB");
     static constexpr uint32_t RhsKCache = Local::kUbBytes - 64 * 128 * sizeof(float);
-    // KKT 最后一份广播在 78 KiB 前结束，两头的系数广播区为 [80,144) KiB。
+    // 系数广播区缩为 [80,116) KiB。原有的常驻单位阵和 RHS 缓存不动。
     static constexpr uint32_t RowCoefficients = 80 * 1024;
-    static constexpr uint32_t TransposeIndex = RowCoefficients + Half * 32 * 32 * 8 * sizeof(float);
-    static constexpr uint32_t Identity = TransposeIndex + 32 * 32 * sizeof(float);
+    // k=1..30 的有效系数数目从 30 降到 1，每列补至 8 的整数倍。
+    static constexpr uint32_t PackedColumnCount = 6 * 32 + 8 * 24 + 8 * 16 + 8 * 8;
+    static constexpr uint32_t SolvePitch = 40 * 32;
+    static constexpr uint32_t Identity = RhsKCache - 32 * 32 * sizeof(float);
+    static constexpr uint32_t TransposeIndex = Identity - Half * PackedColumnCount * sizeof(uint32_t);
     // 预mask仅在KKT与RowSolve之间使用尚未生成的coeff；Norm区在该私有模板中禁用。
     static constexpr uint32_t MaskedQkGate = RowCoefficients;
     static constexpr uint32_t MaskedQkRaw = MaskedQkGate + Half * 32 * 32 * sizeof(float);
@@ -366,14 +369,20 @@ class Vector {
     {
         auto indices = r_.template UB<int32_t>(TransposeIndex);
         auto eye = r_.template UB<float>(Identity);
-        CreateVecIndex(indices, int32_t(0), 32);
+        auto strides = r_.template UB<int32_t>(RowCoefficients);
+        CreateVecIndex(strides, int32_t(0), 32);
+        Duplicate(indices, int32_t(0), Half * PackedColumnCount);
         Duplicate(eye, 0.0f, 32 * 32);
         PipeBarrier<PIPE_V>();
-        Muls(indices, indices, int32_t(32 * sizeof(float)), 32);
+        Muls(strides, strides, int32_t(32 * sizeof(float)), 32);
         PipeBarrier<PIPE_V>();
-        for (uint32_t k = 1; k < 32; ++k) {
-            Adds(indices[k * 32], indices, static_cast<int32_t>(k * sizeof(float)), 32);
+        uint32_t first = 0;
+        for (uint32_t k = 1; k < 31; ++k) {
+            Adds(indices[first], strides, static_cast<int32_t>(((k + 1) * 32 + k) * sizeof(float)), 31 - k);
+            first += (31 - k + 7) & ~7u;
         }
+        PipeBarrier<PIPE_V>();
+        Adds(indices[PackedColumnCount], indices, static_cast<int32_t>(SolvePitch * sizeof(float)), PackedColumnCount);
         for (uint32_t i = 0; i < 32; i += 2) {
             uint64_t mask[2] = {0x0000000200000001ULL << i, 0};
             Duplicate(eye[i * 32], 1.0f, mask, 1, 1, 8);
@@ -389,7 +398,10 @@ class Vector {
         constexpr uint32_t Matrix = 32 * 32;
         // 一次更新 8 个目标行的 8 列。最后一组最多多写 7 行，
         // 只写本头私有的零填充，不参与后续有效行的主元或最终写回。
-        constexpr uint32_t Pitch = 40 * 32;
+        constexpr uint32_t Pitch = SolvePitch;
+        static_assert(Half == 2 && Half * PackedColumnCount / 8 <= 255 &&
+            RowCoefficients + Half * PackedColumnCount * 8 * sizeof(float) <= TransposeIndex,
+            "BT32 inter-head triangular coefficient layout exceeds broadcast capacity");
         static_assert(Local::kLeaf + Half * Pitch * sizeof(float) <= Local::kArena,
             "BT32 padded inverse rows must fit the leaf scratch");
         const uint32_t rows = static_cast<uint32_t>(c.valid);
@@ -404,14 +416,12 @@ class Vector {
         }
         PipeBarrier<PIPE_V>();
         // 对 X = (I + L)^(-1) - I 做前代，先固定原始系数 -L[i,k]。
-        for (uint32_t h = 0; h < count; ++h) {
-            Gather(transposed[h * Matrix], x[h * Pitch], indices, 0, Matrix);
-        }
+        // 一次 Gather 读取这一对 head 的有效下三角，再用一条 Brcb 展开。
+        Gather(transposed, x, indices, 0, count * PackedColumnCount);
         PipeBarrier<PIPE_V>();
-        for (uint32_t h = 0; h < count; ++h) {
-            Brcb(coeff[h * Matrix * 8], transposed[h * Matrix], static_cast<uint8_t>(Matrix / 8), {1, 8});
-        }
+        Brcb(coeff, transposed, static_cast<uint8_t>(count * PackedColumnCount / 8), {1, 8});
         PipeBarrier<PIPE_V>();
+        uint32_t first = 0;
         // 每轮用已完成的第 k 行更新下方各行。第 0 行全零，最后再补单位阵。
         // 主元行的非零列都在 [0,k)，从低到高仍按 k 的原顺序累加。
         // 同一主元块广播给 8 行，每行乘一个已展开的系数块。
@@ -420,21 +430,23 @@ class Vector {
             const uint8_t repeats = static_cast<uint8_t>((rows - k - 1 + 7) / 8);
             for (uint32_t h = 0; h < count; ++h) {
                 auto pivot = x[h * Pitch + k * 32];
-                auto scales = coeff[(h * Matrix + k * 32 + k + 1) * 8];
+                auto scales = coeff[(h * PackedColumnCount + first) * 8];
                 MulAddDst(pivot[32], pivot, scales, uint64_t(64), repeats, {4, 0, 1, 32, 0, 8});
                 if (k > 8) {
                     MulAddDst(pivot[40], pivot[8], scales, uint64_t(64), repeats, {4, 0, 1, 32, 0, 8});
                 }
             }
+            first += (31 - k + 7) & ~7u;
             PipeBarrier<PIPE_V>();
         }
         for (; k + 1 < rows; ++k) {
             const uint8_t repeats = static_cast<uint8_t>(rows - k - 1);
             for (uint32_t h = 0; h < count; ++h) {
                 const uint32_t row = h * Pitch + k * 32;
-                MulAddDst(x[row + 32], x[row], coeff[(h * Matrix + k * 32 + k + 1) * 8],
+                MulAddDst(x[row + 32], x[row], coeff[(h * PackedColumnCount + first) * 8],
                           uint64_t(32), repeats, {1, 1, 0, 4, 0, 1});
             }
+            first += (31 - k + 7) & ~7u;
             PipeBarrier<PIPE_V>();
         }
         for (uint32_t h = 0; h < count; ++h) {
