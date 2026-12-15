@@ -1680,12 +1680,17 @@ def _npu_chunk_kda_fwd_base(q, k, v, g, beta, scale, chunk_size=64, *,
                 "backward saved values (q_hat/k_hat/q_rstd/k_rstd/beta_eff).")
     elif (use_qk_l2norm_in_kernel or use_beta_sigmoid_in_kernel
             or allow_neg_eigval or not use_exp2):
-        if (q.dtype != torch.bfloat16 or key_dim != 128 or value_dim != 128
-                or int(chunk_size) != 64):
+        _bf16_k128_v2 = (q.dtype == torch.bfloat16 and key_dim == 128
+                         and value_dim == 128 and int(chunk_size) == 64)
+        _c64_preproc = (q.dtype in (torch.float16, torch.bfloat16)
+                        and ((key_dim == 64 and value_dim == 64)
+                             or (key_dim == 128 and value_dim == 128))
+                        and int(chunk_size) == 64 and bool(use_exp2))
+        if not (_bf16_k128_v2 or _c64_preproc):
             raise RuntimeError(
                 "npu_chunk_kda_fwd: non-default gate/L2norm switches require "
-                "the three-stage scenario (bfloat16 q/k/v, K=V=128, "
-                "chunk_size=64).")
+                "chunk_size=64 with K=V in {64, 128} (FP16/BF16, use_exp2=True) "
+                "or the BF16 K=V=128 three-stage scenario.")
 
     cu_seqlens, chunk_indices = _normalize_chunk_metadata(cu_seqlens, chunk_indices)
     # dense batch:chunk32 融合 kernel 原生支持——
