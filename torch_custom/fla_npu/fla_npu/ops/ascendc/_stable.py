@@ -1167,6 +1167,31 @@ def _reject_conv1d_scheduling(**values):
             "Ascend operator: " + ", ".join(enabled))
 
 
+def _conv1d_query_start_loc_values(query_start_loc, query_start_loc_cpu):
+    """Host view of ``query_start_loc`` for ``validate_data``.
+
+    Only called when validation is requested: reading a device tensor syncs
+    the stream, which the normal hot path must not pay for.
+    """
+
+    if query_start_loc_cpu is not None:
+        return [int(value) for value in query_start_loc_cpu]
+    if query_start_loc is None:
+        return None
+    return [int(value) for value in query_start_loc.detach().cpu().tolist()]
+
+
+def _validate_conv1d_query_start_loc(values, *, total_tokens):
+    if len(values) < 2:
+        raise ValueError("query_start_loc must contain at least [0, total_tokens]")
+    if values[0] != 0 or values[-1] != total_tokens:
+        raise ValueError(
+            "query_start_loc must start at 0 and end at "
+            f"{total_tokens}, got ({values[0]}, {values[-1]})")
+    if any(left > right for left, right in zip(values, values[1:])):
+        raise ValueError(f"query_start_loc must be non-decreasing, got {values}")
+
+
 def npu_causal_conv1d_fn(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -1215,6 +1240,12 @@ def npu_causal_conv1d_fn(
         "none" if activation is None else str(activation))
     if code is None:
         code = _conv1d_activation_code(activation)
+    if validate_data:
+        qsl_values = _conv1d_query_start_loc_values(
+            query_start_loc, query_start_loc_cpu)
+        if qsl_values is not None:
+            _validate_conv1d_query_start_loc(
+                qsl_values, total_tokens=x.shape[0])
     stream = _current_stream_ptr()
     op = _OP_CACHE.get("npu_causal_conv1d_fn")
     if op is None:
@@ -1273,6 +1304,20 @@ def npu_causal_conv1d_update(
         "none" if activation is None else str(activation))
     if code is None:
         code = _conv1d_activation_code(activation)
+    if validate_data:
+        qsl_values = _conv1d_query_start_loc_values(
+            query_start_loc, query_start_loc_cpu)
+        if qsl_values is not None:
+            _validate_conv1d_query_start_loc(
+                qsl_values, total_tokens=x.shape[0])
+            observed_max = max(
+                (right - left for left, right in zip(
+                    qsl_values, qsl_values[1:])),
+                default=0)
+            if max_query_len >= 0 and max_query_len < observed_max:
+                raise ValueError(
+                    f"max_query_len={max_query_len} is smaller than the "
+                    f"observed segment length {observed_max}")
     stream = _current_stream_ptr()
     op = _OP_CACHE.get("npu_causal_conv1d_update")
     if op is None:
