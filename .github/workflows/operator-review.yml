@@ -1,0 +1,78 @@
+name: FLA Operator Review
+
+on:
+  workflow_run:
+    workflows: ["CI 契约测试"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "需要检视的 PR 编号"
+        required: true
+        type: number
+      publish:
+        description: "将检视意见发布到 PR（默认仅生成 Actions 摘要）"
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  scan:
+    name: 算子静态检视
+    if: >-
+      github.repository == 'flashserve/flash-linear-attention-npu' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (vars.ENABLE_OPERATOR_REVIEW == 'true' &&
+        github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.path == '.github/workflows/ci-contract-tests.yml' &&
+        contains(fromJSON('["success","failure"]'), github.event.workflow_run.conclusion)))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      info: ${{ steps.scan.outputs.info }}
+    steps:
+      - name: 检出主线检视脚本和规则
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: 核对 PR 与基线并执行 operator-review
+        id: scan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIT_LFS_SKIP_SMUDGE: '1'
+        run: python3 -I .github/scripts/fla_review.py scan
+
+  review:
+    name: DeepSeek 算子检视
+    needs: scan
+    if: needs.scan.outputs.info != ''
+    concurrency:
+      group: fla-review-${{ fromJSON(needs.scan.outputs.info).number }}
+      cancel-in-progress: false
+    # Limit the operator-review environment to the main branch.
+    environment: operator-review
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: 检出与静态检视相同的主线版本
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: 调用 DeepSeek 并生成检视报告
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_INFO: ${{ needs.scan.outputs.info }}
+          PUBLISH: ${{ github.event_name == 'workflow_run' || inputs.publish }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          DEEPSEEK_MODEL: ${{ vars.DEEPSEEK_MODEL || 'deepseek-v4-pro' }}
+        run: python3 -I .github/scripts/fla_review.py report
