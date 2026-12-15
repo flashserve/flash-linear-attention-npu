@@ -108,6 +108,10 @@ public:
                 if (!ScaleBytes(raw, a.hk) || !ScaleBytes(raw, a.tokens) ||
                     !ScaleBytes(raw, BT * sizeof(float)) || !AddWrite(a.qkRaw, raw)) return;
             }
+            if (a.qkMasked != nullptr) {
+                uint64_t masked = rows;
+                if (!ScaleBytes(masked, BT * sizeof(InputT)) || !AddWrite(a.qkMasked, masked)) return;
+            }
         }
         enabled_ = SafeRead(a.k, keys);
     }
@@ -207,6 +211,11 @@ __aicore__ inline void Run(const Args &args, uint32_t tailChunks = 0, uint32_t f
             }
             for (uint64_t begin = c.headBegin; begin < c.headEnd;) {
                 const uint32_t windows = static_cast<uint32_t>(Min(2, CeilDiv(c.headEnd - begin, Window)));
+                if constexpr (VectorSolve32) {
+                    // 预mask读取raw QK：先完成其FIX，再复用原4/5发布KK与QK就绪。
+                    if (begin == c.headBegin && args.qkMasked != nullptr && args.qkRaw != nullptr)
+                        cube.QueryScores(c);
+                }
                 // 两窗先收到本任务的 raw score，跨窗共用的分数在最后一窗读完后才可覆盖。
                 for (uint32_t i = 0; i < windows; ++i) {
                     const uint32_t slot = (wave + i) & 1;
@@ -215,7 +224,7 @@ __aicore__ inline void Run(const Args &args, uint32_t tailChunks = 0, uint32_t f
                 if constexpr (VectorSolve32) {
                     // 4/5已发布KK：在AIV做KKT/求逆时，每个owned HK仅生成一次独立QK。
                     // 必须在下一work的Scores覆盖retained K之前完成其末次MTE1读取。
-                    if (begin == c.headBegin && args.qkRaw != nullptr) cube.QueryScores(c);
+                    if (begin == c.headBegin && args.qkRaw != nullptr && args.qkMasked == nullptr) cube.QueryScores(c);
                     // 两个 AIV 的最后一次 MTE2 读完成后，允许下一任务的 Scores 与求逆并行。
                     if (c.headEnd - begin <= windows * Window) {
                         CrossCoreWaitFlag<0x2, PIPE_MTE2>(1);

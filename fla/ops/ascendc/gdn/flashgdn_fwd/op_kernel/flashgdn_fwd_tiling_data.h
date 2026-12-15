@@ -47,7 +47,7 @@ struct FlashGdnFwdTilingData {
     // 原 Q 保持物理直读，复用旧打包路径的 Q 偏移字段，保持 ABI11 布局。
     union {
         uint64_t qOffset;
-        uint64_t qkRawOffset;     // FP32 [B,Hk,T,BT]，从 Prepare 保留到 O 完成
+        uint64_t qkRawOffset;     // BF16 [B,Hv,T,BT]，Prepare 产生的掩码后矩阵。
     };
     uint64_t kOffset, vOffset, rawGOffset, betaOffset;
 

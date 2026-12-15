@@ -74,7 +74,12 @@ __aicore__ inline void PrepareFullDomain(const __gm__ FlashGdnFwdTilingData &t, 
     GdnUnifiedPrepare::Args args{};
     args.k = k;
     args.q = q;
-    args.qkRaw = user + t.qkRawOffset;
+    // 并发 Prepare 只处理末 batch 的尾块。其 raw QK 在最后 1/8 的快照区，
+    // 首段 H 至多写到 prefix 号快照，等末段 Prepare 全部读取结束后才覆盖尾部。
+    const uint64_t hBytes = t.batch * p.nt * t.valueHeads * kHeadDim * kHeadDim * sizeof(uint16_t);
+    const uint64_t rawBytes = t.batch * t.keyHeads * t.tokens * kChunkSize * sizeof(float);
+    args.qkRaw = user + t.hOffset + (hBytes - rawBytes);
+    args.qkMasked = user + t.qkRawOffset;
     args.qTokenMajor = t.tokenMajorMask & 1;
     args.v = v;
     args.beta = beta;
@@ -221,7 +226,8 @@ __aicore__ inline OutputPrefix PlanOutputPrefix(const __gm__ FlashGdnFwdTilingDa
     p.shift = static_cast<uint64_t>(h.kDecayWorkspaceOffset - o.vWorkspaceOffset);
     // H 的首段还会预取第 prefix 块，至少要先生产 prefix+1 个块。
     // Prepare 使用首段 scratch；有效范围需完全落在 H 首个工作槽之前。
-    if (h.vWorkspaceOffset >= 0 && t.prepareTiling.userWorkspaceBytes <= static_cast<uint64_t>(h.vWorkspaceOffset)) {
+    if (h.vWorkspaceOffset >= 0 && t.prepareTiling.userWorkspaceBytes <= static_cast<uint64_t>(h.vWorkspaceOffset) &&
+        (prefix + 1) * 8 <= chunks * 7) {
         const uint64_t limit = chunks - prefix - 1;
         const uint64_t budget = t.batch * prefix * idle / cores;
         p.latePrepare = static_cast<uint32_t>(budget < limit ? budget : limit);

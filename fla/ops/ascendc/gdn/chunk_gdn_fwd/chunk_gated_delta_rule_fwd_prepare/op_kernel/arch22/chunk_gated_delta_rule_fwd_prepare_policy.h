@@ -126,6 +126,7 @@ struct Arguments {
     Address q{};           // 原始Q，与K具有相同HK/Dk，物理布局独立。
     Address qkRaw{};       // 可空FP32 [B,HK,T,BT]，仅写valid×valid，行步长BT。
     uint64_t qTokenMajor{};
+    Address qkMasked{};    // 可空BF16 [B,Hv,T,BT]，仅VectorSolve32使用；有效行写满BT列。
 };
 
 namespace Local {

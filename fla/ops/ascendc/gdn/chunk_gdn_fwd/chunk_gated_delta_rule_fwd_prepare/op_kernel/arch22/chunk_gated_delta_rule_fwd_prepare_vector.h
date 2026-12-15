@@ -48,6 +48,17 @@ class Vector {
     static constexpr uint32_t RowCoefficients = 80 * 1024;
     static constexpr uint32_t TransposeIndex = RowCoefficients + Half * 32 * 32 * 8 * sizeof(float);
     static constexpr uint32_t Identity = TransposeIndex + 32 * 32 * sizeof(float);
+    // 预mask仅在KKT与RowSolve之间使用尚未生成的coeff；Norm区在该私有模板中禁用。
+    static constexpr uint32_t MaskedQkGate = RowCoefficients;
+    static constexpr uint32_t MaskedQkRaw = MaskedQkGate + Half * 32 * 32 * sizeof(float);
+    static constexpr uint32_t MaskedQkCausal = MaskedQkRaw + Half * 32 * 32 * sizeof(float);
+    static constexpr uint32_t MaskedQkTyped = MaskedQkCausal + 32 * 32 * sizeof(float);
+    static constexpr uint32_t MaskedQkBits = NormIndices;
+    static constexpr uint32_t MaskedQkOne = MaskedQkBits + 32 * sizeof(uint64_t);
+    static_assert(!VectorSolve32 || (MaskedQkTyped + Half * 32 * 32 * sizeof(InputT) <= TransposeIndex &&
+        MaskedQkOne + 32 <= Local::kContextEnd && MaskedQkGate >=
+        Local::kArena + KktBatchRows * BT * (2 * sizeof(float) + sizeof(InputT)) +
+        KktBatchRows * 8 * sizeof(float)), "QK mask overlaps live KKT/row-solve context");
     static_assert(!VectorSolve32 || (BT == 32 && !QkNorm && V == 128 && !Prepared &&
         Identity + 32 * 32 * sizeof(float) <= RhsKCache &&
         Local::kArena + KktBatchRows * BT * (2 * sizeof(float) + sizeof(InputT)) +
@@ -245,6 +256,13 @@ class Vector {
             !RhsKRangeSafe(inverse, matrix) || !Disjoint(a_.k, keys, inverse, matrix)) {
             return false;
         }
+        if constexpr (VectorSolve32) {
+            if (a_.qkMasked != nullptr) {
+                uint64_t masked = rows;
+                if (!ScaleBytes(masked, BT * sizeof(InputT)) || !RhsKRangeSafe(a_.qkMasked, masked) ||
+                    !Disjoint(a_.k, keys, a_.qkMasked, masked)) return false;
+            }
+        }
         if (a_.betaEff == nullptr && (a_.outputG == 0 || a_.gBth == nullptr)) {
             return true;
         }
@@ -434,6 +452,61 @@ class Vector {
         }
     }
 
+    __aicore__ inline void ProduceMaskedQk(const Chunk &c, uint64_t headBegin,
+                                          uint32_t count, LocalTensor<float> delta)
+    {
+        static_assert(VectorSolve32 && BT == 32 && !Prepared && !QkNorm &&
+            std::is_same<InputT, bfloat16_t>::value, "QK mask requires private BF16 BT32");
+        if (count == 0 || c.valid == 0 || a_.qkMasked == nullptr || a_.qkRaw == nullptr) return;
+        const uint32_t rows = static_cast<uint32_t>(c.valid);
+        const uint32_t elements = count * rows * BT;
+        auto decay = r_.template UB<float>(MaskedQkGate);
+        auto raw = r_.template UB<float>(MaskedQkRaw);
+        auto causal = r_.template UB<float>(MaskedQkCausal);
+        auto typed = r_.template UB<InputT>(MaskedQkTyped);
+        auto zero = r_.template UB<float>(SelectZero);
+        auto one = r_.template UB<float>(MaskedQkOne);
+        auto future = r_.template UB<uint64_t>(MaskedQkBits);
+        // 只复制Sub结果，KKT的原delta、score、beta和广播区均保持。
+        DataCopy(decay, delta, {static_cast<uint16_t>(count * rows), BT / 8, 0, 0});
+        Duplicate(raw, 0.0f, elements);
+        Select(causal, future, zero, one, SELMODE::VSEL_TENSOR_TENSOR_MODE,
+            uint64_t(BT), static_cast<uint8_t>(rows), {1, 0, 0, BT / 8, 0, 0});
+        PipeBarrier<PIPE_V>();
+        r_.template Fence<HardEvent::V_MTE2>();
+        auto qk = Gm<float>(a_.qkRaw, a_.batch * a_.hk * a_.tokens * BT);
+        Invalidate(qk);
+        for (uint32_t h = 0; h < count; ++h) {
+            const uint64_t global = headBegin + sub_ * Half + h;
+            const uint64_t key = global / (a_.hv / a_.hk);
+            const uint64_t offset = ((c.batch * a_.hk + key) * a_.tokens + c.row) * BT;
+            LoadRect(raw[h * rows * BT], qk[offset], rows, rows, BT, BT);
+        }
+        // 与O保持逐步FP32舍入：min(delta,0) -> exp -> 乘含对角mask -> raw QK。
+        Mins(decay, decay, 0.0f, elements);
+        PipeBarrier<PIPE_V>();
+        Exp(decay, decay, elements);
+        PipeBarrier<PIPE_V>();
+        for (uint32_t h = 0; h < count; ++h) {
+            Mul(decay[h * rows * BT], decay[h * rows * BT], causal,
+                uint64_t(BT), static_cast<uint8_t>(rows), {1, 1, 1, BT / 8, BT / 8, BT / 8});
+        }
+        PipeBarrier<PIPE_V>();
+        r_.template Fence<HardEvent::MTE2_V>();
+        Mul(decay, raw, decay, elements);
+        PipeBarrier<PIPE_V>();
+        Cast(typed, decay, RoundMode::CAST_RINT, elements);
+        PipeBarrier<PIPE_V>();
+        r_.template Fence<HardEvent::V_MTE3>();
+        auto output = Gm<InputT>(a_.qkMasked, a_.batch * a_.hv * a_.tokens * BT);
+        DataCopyExtParams cp{static_cast<uint16_t>(rows), BT * sizeof(InputT), 0, 0, 0};
+        for (uint32_t h = 0; h < count; ++h) {
+            const uint64_t global = headBegin + sub_ * Half + h;
+            DataCopyPad(output[HeadOffset(a_, c, global, BT)], typed[h * rows * BT], cp);
+        }
+        // typed的MTE3读者在RowSolve复用coeff之前关闭，期间可与原KKT后处理重叠。
+    }
+
 public:
     __aicore__ inline Vector(Resources &r, const Args &a, WorkspaceLayout p)
         : r_(r), a_(a), p_(p), core_(a.scratch + GroupId() * p.coreBytes), sub_(GetSubBlockIdx())
@@ -453,11 +526,23 @@ public:
             }
         }
         auto triangleMask = r_.template UB<uint64_t>(TriangleMask);
-        for (uint32_t row = 0; row < KktRows; ++row)
+        for (uint32_t row = 0; row < KktRows; ++row) {
             triangleMask.SetValue(row, (KktRows == 64 ? ~0ULL : 0xFFFFFFFFULL) & (~0ULL << row));
+            if constexpr (VectorSolve32) {
+                if (a_.qkMasked != nullptr && a_.qkRaw != nullptr)
+                    r_.template UB<uint64_t>(MaskedQkBits).SetValue(row,
+                        0xFFFFFFFFULL & (~0ULL << (row + 1)));
+            }
+        }
         auto zero = r_.template UB<uint64_t>(SelectZero);
         for (uint32_t word = 0; word < 4; ++word) zero.SetValue(word, uint64_t(0));
         r_.template Fence<HardEvent::S_V>();
+        if constexpr (VectorSolve32) {
+            if (a_.qkMasked != nullptr && a_.qkRaw != nullptr) {
+                Duplicate(r_.template UB<float>(MaskedQkOne), 1.0f, 8);
+                PipeBarrier<PIPE_V>();
+            }
+        }
         if constexpr (!Prepared && BT == 64 && QkvLayout == 0) {
             static_assert(InputBth + BT * 8 * sizeof(float) <= PairTokenIndices &&
                 PairTokenIndices % 32 == 0 &&
@@ -1100,6 +1185,10 @@ public:
                     {1, 0, 1, rs, 1, rs});
             }
             PipeBarrier<PIPE_V>();
+            if constexpr (VectorSolve32) {
+                if (a_.qkMasked != nullptr && a_.qkRaw != nullptr)
+                    ProduceMaskedQk(c, headBegin, count, gate);
+            }
             for (uint32_t col = 0; col < cols; col += 64)
                 Maxs(gate[col], gate[col], -50.0f, Min(64, cols - col), static_cast<uint8_t>(batchRows), {1, 1, rs, rs});
             PipeBarrier<PIPE_V>();
@@ -1160,6 +1249,8 @@ public:
         }
         if constexpr (VectorSolve32) {
             if (releaseScores) CrossCoreSetFlag<0x2, PIPE_MTE2>(1);
+            if (a_.qkMasked != nullptr && a_.qkRaw != nullptr)
+                r_.template Fence<HardEvent::MTE3_V>(); // coeff即将覆盖预mask typed，先关闭末读。
             RowSolve32(c, count, slot, out);
             return;
         }

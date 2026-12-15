@@ -13,6 +13,7 @@ struct PhysicalOQkInputLayout : Catlass::Gemm::Kernel::GDNFwdOHeadMajorQkLayout 
     static constexpr bool PRECOMPUTED_QK = true;
     static constexpr uint32_t ATTN_ROW_STRIDE = 32;
 
+    // 以下偏移保留旧raw-QK兼容语义；本私有入口启用预掩码A，AV改按gOffset定位。
     // qkOffset 仍是 scheduler 的逻辑 head-major Q/K 元素地址，已含 packed CU 起点。
     // 先解成 (batch,key head,absolute token) 行，再进入 Prepare 的 FP32 32 列只读表。
     __aicore__ static inline int64_t AttnOffset(int64_t qkOffset, int64_t, uint32_t width)
@@ -75,7 +76,8 @@ __aicore__ inline void RunPhysicalO(const __gm__ FlashGdnFwdTilingData &t, GM_AD
 {
     using InputLayout = PhysicalOQkInputLayout<QTokenMajor, KTokenMajor>;
     static_assert(kChunkSize == 32, "FlashGDN O uses the same BT32 chunk indices as H");
-    Catlass::Gemm::Kernel::GDNFwdOKernel<bfloat16_t, float, float, true, InputLayout, true, 32> kernel;
+    // qkRawOffset此处约定为BF16 [B,Hv,T,32]，仅valid×valid有定义，尾块行距仍为32。
+    Catlass::Gemm::Kernel::GDNFwdOKernel<bfloat16_t, float, float, true, InputLayout, true, 32, true> kernel;
     kernel.Init(q, k, user + t.vNewOffset, user + t.hOffset,
                 user + t.gCumsumOffset, t.isVarlen ? cu : nullptr, t.isVarlen ? indices : nullptr, output,
                 &local, scratchOverride != nullptr ? scratchOverride : user + t.scratchOffset,

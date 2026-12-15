@@ -121,7 +121,7 @@ template<
     typename WORKSPACE_TYPE,
     bool OutputTokenFirst = false,
     typename QkInputLayout = GDNFwdOHeadMajorQkLayout, bool OverlapDense = false,
-    uint32_t ChunkRows = 0
+    uint32_t ChunkRows = 0, bool UsePremaskedA = false
 >
 class GDNFwdOKernel {
 public:
@@ -130,6 +130,10 @@ public:
     static constexpr uint32_t MASK_TILE_N = ChunkRows == 32 ? 32 : 64;
     static constexpr bool USE_PRECOMPUTED_QK = QkInputLayout::PRECOMPUTED_QK;
     static_assert(!USE_PRECOMPUTED_QK || ChunkRows == 32, "Precomputed QK uses BT32 rows");
+    static constexpr bool USE_PREMASKED_A = UsePremaskedA;
+    static constexpr uint32_t PREMASKED_A_STRIDE = 32;
+    static_assert(!USE_PREMASKED_A || (USE_PRECOMPUTED_QK && ChunkRows == 32),
+        "Premasked A uses Prepare-published BT32 input");
 
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
     using ArchTag = Arch::Ascend950;
@@ -304,13 +308,18 @@ public:
         gmO.SetGlobalBuffer((__gm__ ElementVNEW *)o);
         gmVWorkspace.SetGlobalBuffer((__gm__ ElementOinter *)(user + vWorkspaceOffset));
         gmHWorkspace.SetGlobalBuffer((__gm__ ElementOinter *)(user + hWorkspaceOffset));
-        if constexpr (USE_PRECOMPUTED_QK) {
-            gmAttnWorkspace.SetGlobalBuffer((__gm__ ElementAtten *)rawQk);
+        if constexpr (USE_PREMASKED_A) {
+            // 私有输入为BF16 [B,Hv,T,32]，与原FP32 raw QK共享入口参数。
+            gmAftermaskWorkspace.SetGlobalBuffer((__gm__ ElementAttenMasked *)rawQk);
         } else {
-            gmAttnWorkspace.SetGlobalBuffer((__gm__ ElementAtten *)(user + attnWorkspaceOffset));
+            if constexpr (USE_PRECOMPUTED_QK) {
+                gmAttnWorkspace.SetGlobalBuffer((__gm__ ElementAtten *)rawQk);
+            } else {
+                gmAttnWorkspace.SetGlobalBuffer((__gm__ ElementAtten *)(user + attnWorkspaceOffset));
+            }
+            gmAftermaskWorkspace.SetGlobalBuffer((__gm__ ElementAttenMasked *)(user + aftermaskWorkspaceOffset));
+            gmMask.SetGlobalBuffer((__gm__ ElementMask *)(user + maskWorkspaceOffset));
         }
-        gmAftermaskWorkspace.SetGlobalBuffer((__gm__ ElementAttenMasked *)(user + aftermaskWorkspaceOffset));
-        gmMask.SetGlobalBuffer((__gm__ ElementMask *)(user + maskWorkspaceOffset));
 
         if ASCEND_IS_AIC {
             cubeBlockScheduler.Init(cu_seqlens, chunk_offsets, tilingData, firstChunk, chunkCount, firstCore);
@@ -412,14 +421,14 @@ public:
                 GDNFwdOOffsets& cube2Offsets = cubeBlockScheduler.GetCube23Offsets();
                 GDNFwdOOffsets& cube3Offsets = cubeBlockScheduler.GetCube23Offsets();
                 int64_t cube2OffsetHWork = cube2Offsets.hvWorkOffset;
-                int64_t cube3OffsetAttnMask = cube3Offsets.attnWorkOffset;
+                int64_t cube3OffsetAttnMask = USE_PREMASKED_A ? cube3Offsets.gOffset * PREMASKED_A_STRIDE : cube3Offsets.attnWorkOffset;
                 int64_t cube3OffsetV = cube3Offsets.ovOffset;
                 int64_t cube3OffsetVWork = cube3Offsets.hvWorkOffset;
                 GemmCoord cube2Shape{cube2Offsets.blockTokens, cube2Offsets.vBlockDim, kHeadDim};
                 GemmCoord cube3Shape{cube3Offsets.blockTokens, cube3Offsets.vBlockDim, cube3Offsets.blockTokens};
                 auto tensorHWork = tla::MakeTensor(gmHWorkspace[cube2OffsetHWork], ointerLayout, Catlass::Arch::PositionGM{});
                 auto tensorBlockHWork = GetTile(tensorHWork, tla::MakeCoord(0, 0), tla::MakeShape(cube2Shape.m(), cube2Shape.n()));
-                auto attenLayout = tla::MakeLayout<ElementAtten, LayoutAtten>(coreNum * chunkSize * PING_PONG_STAGES, cube3Offsets.blockTokens);
+                auto attenLayout = tla::MakeLayout<ElementAtten, LayoutAtten>(coreNum * chunkSize * PING_PONG_STAGES, USE_PREMASKED_A ? PREMASKED_A_STRIDE : cube3Offsets.blockTokens);
                 auto tensorAttnMask = tla::MakeTensor(gmAftermaskWorkspace[cube3OffsetAttnMask], attenLayout, Catlass::Arch::PositionGM{});
                 auto tensorBlockAttnMask = GetTile(tensorAttnMask, tla::MakeCoord(0, 0), tla::MakeShape(cube3Shape.m(), cube3Shape.k()));
                 auto tensorV = tla::MakeTensor(gmV[cube3OffsetV], vnewLayout, Catlass::Arch::PositionGM{});
@@ -438,8 +447,10 @@ public:
 
                 // 此处不需要屏障：QH/AV 的 L0C 槽不相交，Cube2 的 FIX 不会与 Cube3 的 Mmad 撞地址；L0A/L0B 仍由 finalWaitFlags 保护
 
-                // 2e: Cube3 AttnMask 装载（依赖 Vec1 的 aftermask 写出）
-                Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec1Done[streamId]);
+                // 2e: Cube3 A 装载；预掩码 A 已由上游发布，原路径仍等待 Vec1。
+                if constexpr (!USE_PREMASKED_A) {
+                    Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec1Done[streamId]);
+                }
                 blockMmadAttenVNEWOvl.copyGmToL1AOnly(tensorBlockAttnMask, cube3Shape);
 
                 // 2f: Cube3 计算（写 VWork）
@@ -552,7 +563,9 @@ public:
 
                 if (needRun && coreIdx < coreNum) {
                     uint32_t streamId = cubeBlockScheduler.GetPrevStageId();
-                    Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec1Done[streamId]);
+                    if constexpr (!USE_PREMASKED_A) {
+                        Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec1Done[streamId]);
+                    }
                     // vec2Done protects the H/V workspace consumed by Cube2/3; Cube1 uses a separate slot.
                     Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec2Done[streamId]);
                     GDNFwdOOffsets& cube2Offsets = cubeBlockScheduler.GetCube23Offsets();
@@ -593,10 +606,10 @@ public:
                 if (needRun && coreIdx < coreNum) {
                     uint32_t streamId = cubeBlockScheduler.GetPrevStageId();
                     GDNFwdOOffsets& cube3Offsets = cubeBlockScheduler.GetCube23Offsets();
-                    int64_t cube3OffsetAttnMask = cube3Offsets.attnWorkOffset;
+                    int64_t cube3OffsetAttnMask = USE_PREMASKED_A ? cube3Offsets.gOffset * PREMASKED_A_STRIDE : cube3Offsets.attnWorkOffset;
                     int64_t cube3OffsetV = cube3Offsets.ovOffset;
                     int64_t cube3OffsetVWork = cube3Offsets.hvWorkOffset;
-                    auto attenLayout = tla::MakeLayout<ElementAtten, LayoutAtten>(coreNum * chunkSize * PING_PONG_STAGES, cube3Offsets.blockTokens);
+                    auto attenLayout = tla::MakeLayout<ElementAtten, LayoutAtten>(coreNum * chunkSize * PING_PONG_STAGES, USE_PREMASKED_A ? PREMASKED_A_STRIDE : cube3Offsets.blockTokens);
                     auto tensorAttnMask = tla::MakeTensor(gmAftermaskWorkspace[cube3OffsetAttnMask], attenLayout, Catlass::Arch::PositionGM{});
                     auto tensorV = tla::MakeTensor(gmV[cube3OffsetV], vnewLayout, Catlass::Arch::PositionGM{});
                     auto tensorVWork = tla::MakeTensor(gmVWorkspace[cube3OffsetVWork], ointerLayout, Catlass::Arch::PositionGM{});
@@ -633,13 +646,15 @@ public:
             Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vecBlockScheduler.vec2Done[0]);
             Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vecBlockScheduler.vec2Done[1]);
 
-            AscendC::LocalTensor<float> maskUbTensor = resource.ubBuf.template GetBufferByByte<float>(0);
-            AscendC::Duplicate<float>(maskUbTensor, (float)0.0, MASK_TILE_N * MASK_TILE_N);
-            AscendC::PipeBarrier<PIPE_V>();
-            for(uint32_t i = 0; i < MASK_TILE_N; ++ i) {
-                AscendC::Duplicate<float>(maskUbTensor[i * MASK_TILE_N], (float)1.0, i + 1);
+            if constexpr (!USE_PREMASKED_A) {
+                AscendC::LocalTensor<float> maskUbTensor = resource.ubBuf.template GetBufferByByte<float>(0);
+                AscendC::Duplicate<float>(maskUbTensor, (float)0.0, MASK_TILE_N * MASK_TILE_N);
+                AscendC::PipeBarrier<PIPE_V>();
+                for(uint32_t i = 0; i < MASK_TILE_N; ++ i) {
+                    AscendC::Duplicate<float>(maskUbTensor[i * MASK_TILE_N], (float)1.0, i + 1);
+                }
+                AscendC::PipeBarrier<PIPE_V>();
             }
-            AscendC::PipeBarrier<PIPE_V>();
 
             bool needRun = false;
             uint32_t pingpongFlag = 0;
@@ -655,24 +670,26 @@ public:
             while (vecBlockScheduler.isRunning) {
                 vecBlockScheduler.InitTask();
 
-                if (vecBlockScheduler.isRunning && coreIdx < coreNum * subBlockNum) {
-                    uint32_t streamId = vecBlockScheduler.GetCurStageId();
-                    if constexpr (!USE_PRECOMPUTED_QK) {
-                        Arch::CrossCoreWaitFlag(vecBlockScheduler.cube1Done[streamId]);
+                if constexpr (!USE_PREMASKED_A) {
+                    if (vecBlockScheduler.isRunning && coreIdx < coreNum * subBlockNum) {
+                        uint32_t streamId = vecBlockScheduler.GetCurStageId();
+                        if constexpr (!USE_PRECOMPUTED_QK) {
+                            Arch::CrossCoreWaitFlag(vecBlockScheduler.cube1Done[streamId]);
+                        }
+                        GDNFwdOOffsets& vec1Offsets = vecBlockScheduler.GetVec1Offsets();
+                        int64_t vec1OffsetAttnMask = vec1Offsets.attnWorkOffset;
+                        int64_t vec1OffsetG = vec1Offsets.gOffset;
+                        int64_t vec1OffsetAttn = QkInputLayout::AttnOffset(
+                            vec1Offsets.qkOffset, vec1Offsets.attnWorkOffset, kHeadDim);
+                        EpilogueGDNFwdOQkmask epilogueGDNFwdOQkmask(resource);
+                        epilogueGDNFwdOQkmask(
+                            gmAftermaskWorkspace[vec1OffsetAttnMask],
+                            gmG[vec1OffsetG], gmAttnWorkspace[vec1OffsetAttn], gmMask,
+                            chunkSize, vec1Offsets.blockTokens, kHeadDim, vHeadDim, pingpongFlag, vec1Offsets.batchIdx, vec1Offsets.headIdx, vec1Offsets.chunkIdx, hvTimesBatch,
+                            QkInputLayout::ATTN_ROW_STRIDE
+                        );
+                        Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vecBlockScheduler.vec1Done[streamId]);
                     }
-                    GDNFwdOOffsets& vec1Offsets = vecBlockScheduler.GetVec1Offsets();
-                    int64_t vec1OffsetAttnMask = vec1Offsets.attnWorkOffset;
-                    int64_t vec1OffsetG = vec1Offsets.gOffset;
-                    int64_t vec1OffsetAttn = QkInputLayout::AttnOffset(
-                        vec1Offsets.qkOffset, vec1Offsets.attnWorkOffset, kHeadDim);
-                    EpilogueGDNFwdOQkmask epilogueGDNFwdOQkmask(resource);
-                    epilogueGDNFwdOQkmask(
-                        gmAftermaskWorkspace[vec1OffsetAttnMask],
-                        gmG[vec1OffsetG], gmAttnWorkspace[vec1OffsetAttn], gmMask,
-                        chunkSize, vec1Offsets.blockTokens, kHeadDim, vHeadDim, pingpongFlag, vec1Offsets.batchIdx, vec1Offsets.headIdx, vec1Offsets.chunkIdx, hvTimesBatch,
-                        QkInputLayout::ATTN_ROW_STRIDE
-                    );
-                    Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vecBlockScheduler.vec1Done[streamId]);
                 }
 
                 // AscendC::PipeBarrier<PIPE_ALL>();
