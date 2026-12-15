@@ -358,32 +358,83 @@ class VectorStage {
             RhsRowScale(dst,dst,small_[1280+jBegin*8],rows);
         }
     }
+    __aicore__ static inline int32_t CeilLog2Pos(float value) {
+        if(!(value>0.0F))return -127;
+        uint32_t bits=0;
+        __builtin_memcpy(&bits,&value,sizeof(bits));
+        const uint32_t expBits=(bits>>23)&0xffU;
+        if(expBits==0xffU)return 128;
+        const int32_t e=static_cast<int32_t>(expBits)-127;
+        return (bits&0x7fffffU)?(e+1):e;
+    }
+    __aicore__ static inline float CausalSpanLimit256(float maxQ,float maxK,bool midpoint) {
+        constexpr float kLn2=0.6931471805599453F;
+        const int32_t eq=CeilLog2Pos(maxQ);
+        const int32_t ek=CeilLog2Pos(maxK);
+        if(eq>=128 || ek>=128)return 0.0F;
+        const int32_t em=eq>ek?eq:ek;
+        // 256 = 2^8
+        float limit=static_cast<float>(122-8-em-ek)*kLn2;
+        if(midpoint) {
+            const float fBound=static_cast<float>(2*(122-em))*kLn2;
+            if(fBound<limit)limit=fBound;
+            if(limit>84.0F)limit=84.0F;
+        } else {
+            const float kBound=static_cast<float>(122-ek)*kLn2;
+            if(kBound<limit)limit=kBound;
+            if(limit>60.0F)limit=60.0F;
+        }
+        return limit>0.0F?limit:0.0F;
+    }
+    __aicore__ inline void BandRowAbsMax256(LocalTensor<float> vals,uint32_t valid,float *out) {
+        if(valid==0)return;
+        Abs(factor_,vals,valid*256);Barrier();
+        BinaryRepeatParams fold{1,1,1,32,32,32};
+        Max(factor_,factor_,factor_[128],64,valid,fold);
+        Max(factor_[64],factor_[64],factor_[192],64,valid,fold);Barrier();
+        Max(factor_,factor_,factor_[64],64,valid,fold);Barrier();
+        WholeReduceMax(small_[1984],factor_,64,valid,1,1,32,ReduceOrder::ORDER_ONLY_VALUE);
+        ScalarReady();
+        for(uint32_t i=0;i<valid;++i)out[i]=small_[1984].GetValue(i);
+    }
+    __aicore__ static inline float GroupMaxQ(const float *qRowMax,uint32_t localStart,uint32_t count) {
+        float m=0.0F;
+        for(uint32_t i=0;i<count;++i) {
+            const float val=qRowMax[localStart+i];
+            if(!(val<=m))m=val;
+        }
+        return m;
+    }
     __aicore__ inline void AdaptiveBand(const Work &w,uint32_t lane,uint32_t bandBegin,
-        uint32_t valid,uint64_t record,uint64_t &mask,uint64_t &minusRows,bool prefixQualified) {
+        uint32_t valid,uint64_t record,uint64_t &mask,uint64_t &minusRows,
+        bool usePrefixAnchor,const float *kPrefMax,const float *qRowMax) {
         const auto &t=a_.tiling;uint32_t begin=bandBegin;
         const uint32_t bandEnd=bandBegin+valid;
         while(begin<bandEnd) {
             uint32_t count=16;
             while(count>bandEnd-begin)count/=2;
-            if(prefixQualified) {
+            if(usePrefixAnchor) {
                 Prefix::Bounds bounds(g_,dma_,small_,factor_,256,t.useExp2,vs_);
                 while(true) {
                     const float span=bounds.Anchor(begin,count);
-                    if(span<=84.0F || count==1)break;
+                    const float limit=t.normMode?84.0F:
+                        CausalSpanLimit256(GroupMaxQ(qRowMax,begin-bandBegin,count),kPrefMax[begin+count-1],true);
+                    if(span<=limit || count==1)break;
                     count/=2;
                 }
             } else {
-                const float spanLimit=(t.normMode?86.0F:60.0F)*
-                    (t.useExp2?1.4426950408889634F:1.0F);
+                const float scaleExp=t.useExp2?1.4426950408889634F:1.0F;
                 while(count>1) {
                     Sub(small_,g_[begin*256],g_[(begin+count-1)*256],256);Barrier();
                     ReduceMax(small_[1920],small_,factor_,256);ScalarReady();
-                    if(small_.GetValue(1920)<=spanLimit)break;
+                    const float limit=(t.normMode?86.0F:
+                        CausalSpanLimit256(GroupMaxQ(qRowMax,begin-bandBegin,count),kPrefMax[begin+count-1],false))*scaleExp;
+                    if(small_.GetValue(1920)<=limit)break;
                     count/=2;
                 }
             }
             const uint32_t end=begin+count;mask|=uint64_t{1}<<(end-1);
-            if(!prefixQualified) {
+            if(!usePrefixAnchor) {
                 if(t.normMode) {
                     Muls(small_[512],g_[begin*256],0.5F,256);
                     Muls(small_[768],g_[(end-1)*256],0.5F,256);Barrier();
@@ -509,9 +560,8 @@ public:
         uint64_t endMask=0,minusRows=0;
         GateScan scan;scan.Init(q_);
         scan.Run(g_,compensated);
-        const bool prefixQualified=t.normMode && !nonIncreasing &&
-            Prefix::Bounds(g_,dma_,small_,factor_,256,t.useExp2,vs_).Eligible(w.rows);
-        const bool adaptive=(nonIncreasing && !mild)||prefixQualified;
+        const bool usePrefixAnchor=!nonIncreasing;
+        const bool adaptive=!(nonIncreasing && mild && t.normMode);
         // Write gk asynchronously while computing beta and k_rstd (g_ is read-only now).
         Write(a_.gk,cache,g_,w.rows*256,false);
 
@@ -531,13 +581,17 @@ public:
             }
         }
         if(w.rows<64) {Duplicate(small_[256],0.0F,64);Barrier();}
+        float kPrefMax[64];
+        float kCurMax=0.0F;
         for(uint32_t band=0;band<4;++band) {
             const uint32_t begin=band*16;
             const uint32_t valid=begin<w.rows?(w.rows-begin<16?w.rows-begin:16):0;
             if(!valid)break;
+            LocalTensor<float> kBand=kh_;
             if constexpr(sizeof(InputT)==sizeof(float)) {
                 if(begin<32) {
-                    BatchNorm(rawK_[begin*256],small_[256+begin],valid,true);
+                    kBand=rawK_[begin*256];
+                    BatchNorm(kBand,small_[256+begin],valid,true);
                 } else {
                     RhsReadRows(kh_,a_.k,keyIn+static_cast<uint64_t>(begin)*qkStride,qkStride,valid);
                     BatchNorm(kh_,small_[256+begin],valid,false);
@@ -545,6 +599,14 @@ public:
             } else {
                 Cast(kh_,rawK_[begin*256],RoundMode::CAST_NONE,valid*256);Barrier();
                 BatchNorm(kh_,small_[256+begin],valid,false);
+            }
+            if(!t.normMode && adaptive) {
+                float bandMax[16];
+                BandRowAbsMax256(kBand,valid,bandMax);
+                for(uint32_t i=0;i<valid;++i) {
+                    if(!(bandMax[i]<=kCurMax))kCurMax=bandMax[i];
+                    kPrefMax[begin+i]=kCurMax;
+                }
             }
         }
         Brcb(small_[1280],small_[256],8,{1,8});Barrier();
@@ -557,6 +619,7 @@ public:
         for(uint32_t band=0;band<4;++band) {
             const uint32_t begin=band*16,end=begin+16;
             const uint32_t valid=begin<w.rows?(w.rows-begin<16?w.rows-begin:16):0;
+            float qRowMax[16];
             if(valid) {
                 if constexpr(sizeof(InputT)==sizeof(float)) {
                     RhsReadRows(q_,a_.q,keyIn+static_cast<uint64_t>(begin)*qkStride,qkStride,valid);
@@ -572,6 +635,9 @@ public:
                     Cast(q_,raw_.ReinterpretCast<InputT>(),RoundMode::CAST_NONE,valid*256);Barrier();
                 }
                 BatchNorm(q_,small_[1024+begin],valid,true);
+                if(!t.normMode && adaptive) {
+                    BandRowAbsMax256(q_,valid,qRowMax);
+                }
             }
             if(valid<16) {Duplicate(q_[valid*256],0.0F,(16-valid)*256);Barrier();}
             if(valid && writeQHat)Write(a_.qHat,qkCache+begin*256,q_,valid*256,false);
@@ -598,7 +664,7 @@ public:
             }
 
             if(adaptive) {
-                if(valid)AdaptiveBand(w,lane,begin,valid,record,endMask,minusRows,prefixQualified);
+                if(valid)AdaptiveBand(w,lane,begin,valid,record,endMask,minusRows,usePrefixAnchor,kPrefMax,qRowMax);
             } else {
                 Muls(small_[512],g_[begin*256],0.5F,256);
                 Muls(small_[768],g_[last*256],0.5F,256);Barrier();

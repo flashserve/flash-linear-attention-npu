@@ -62,13 +62,8 @@ public:
         :g_(g),cache_(cache),dma_(dma),small_(small),factor_(factor),
          exp2_(exp2),vs_(vs) {}
 
-    // Precondition: one real work with 1..64 rows and the exact private
-    // BF128 metadata predicate. Only a successful result makes cache live.
-    __aicore__ inline bool Eligible(uint32_t rows,float upper=80.0F,float recovery=84.0F) {
-        const uint32_t total=rows*K;
-        Muls(dma_,g_,exp2_?0.6931471805599453F:1.0F,total);V();
-        if(!AllNaturalRange(total,upper))return false;
-
+    __aicore__ inline void BuildPrefix(uint32_t rows) {
+        if(rows==0)return;
         if(rows==64) {
             CopyBits(cache_,g_,64*K);
             BinaryRepeatParams local{1,1,1,128,128,128};
@@ -94,6 +89,15 @@ public:
                 Min(cache_[row*K],cache_[(row-1)*K],g_[row*K],K);V();
             }
         }
+    }
+
+    // Precondition: one real work with 1..64 rows and the exact private
+    // BF128 metadata predicate. Only a successful result makes cache live.
+    __aicore__ inline bool Eligible(uint32_t rows,float upper=80.0F,float recovery=84.0F) {
+        const uint32_t total=rows*K;
+        Muls(dma_,g_,exp2_?0.6931471805599453F:1.0F,total);V();
+        if(!AllNaturalRange(total,upper))return false;
+        BuildPrefix(rows);
         Sub(dma_,g_,cache_,total);V();
         if(exp2_) { Muls(dma_,dma_,0.6931471805599453F,total);V(); }
         const uint32_t blocks=total/64;

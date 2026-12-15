@@ -126,24 +126,19 @@ ChunkKdaFwdPrepareOutputs ChunkKdaFwdPrepare(
         q->GetDataType() == DataType::DT_FLOAT ||
         qShape.GetDim(qShape.GetDimNum()-1) != 128 || vShape.GetDim(vShape.GetDimNum()-1) != 128 ||
         (wOut && wOut->GetDataType()==DataType::DT_FLOAT);
-    const auto keyShape = gkOut->GetViewShape();
-    auto scalarShape = keyShape;
-    scalarShape.SetDimNum(keyShape.GetDimNum()-1);
-    // Missing public caches remain private executor tensors on the general path:
-    // Prepare needs them between stages even when the caller does not retain them.
-    const auto cache = [&](const aclTensor *output, const op::Shape &shape, DataType legacyType) {
-        (void)shape;
-        if (generalPath)
-            return OutputOrEmptyDescriptor(output, DataType::DT_FLOAT, executor);
-        return OutputOrEmptyDescriptor(output, legacyType, executor);
+    // Unrequested optional outputs use empty descriptors; Prepare writes only
+    // outputs indicated by its output mask.
+    const auto cache = [&](const aclTensor *output, DataType legacyType) {
+        return OutputOrEmptyDescriptor(
+            output, generalPath ? DataType::DT_FLOAT : legacyType, executor);
     };
-    const aclTensor *akkForKernel = cache(akkOut, aqkOut->GetViewShape(), DataType::DT_BF16);
-    const aclTensor *qgForKernel = cache(qgOut, keyShape, DataType::DT_BF16);
-    const aclTensor *qHatForKernel = cache(qHatOut, keyShape, DataType::DT_BF16);
-    const aclTensor *kHatForKernel = cache(kHatOut, keyShape, DataType::DT_BF16);
-    const aclTensor *qRstdForKernel = cache(qRstdOut, scalarShape, DataType::DT_FLOAT);
-    const aclTensor *kRstdForKernel = cache(kRstdOut, scalarShape, DataType::DT_FLOAT);
-    const aclTensor *betaEffForKernel = cache(betaEffOut, scalarShape, DataType::DT_FLOAT);
+    const aclTensor *akkForKernel = cache(akkOut, DataType::DT_BF16);
+    const aclTensor *qgForKernel = cache(qgOut, DataType::DT_BF16);
+    const aclTensor *qHatForKernel = cache(qHatOut, DataType::DT_BF16);
+    const aclTensor *kHatForKernel = cache(kHatOut, DataType::DT_BF16);
+    const aclTensor *qRstdForKernel = cache(qRstdOut, DataType::DT_FLOAT);
+    const aclTensor *kRstdForKernel = cache(kRstdOut, DataType::DT_FLOAT);
+    const aclTensor *betaEffForKernel = cache(betaEffOut, DataType::DT_FLOAT);
     if (akkForKernel == nullptr || qgForKernel == nullptr ||
         qHatForKernel == nullptr || kHatForKernel == nullptr ||
         qRstdForKernel == nullptr || kRstdForKernel == nullptr ||

@@ -12,7 +12,6 @@
 #include "chunk_kda_fwd_prepare_private_beta_packed.h"
 #include "chunk_kda_fwd_prepare_private_absolute_qg.h"
 #include "chunk_kda_fwd_prepare_private_adaptive_qkplus.h"
-#include "chunk_kda_fwd_prepare_private_raw_norm_whole.h"
 #include "chunk_kda_fwd_prepare_private_rhs128.h"
 
 namespace KdaPrepare::Arch22::Small {
@@ -230,32 +229,44 @@ class VectorStage {
     __aicore__ inline bool LegacyBf128Normalize() const {
         return PrivateBf128Compute() && a_.tiling.normMode==1;
     }
-    __aicore__ inline RawNormBounds::Limits MeasureRawNorm(const Work &w,uint64_t keyIn) {
-        if constexpr(IsSameType<InputT,bfloat16_t>::value) {
-            float maximum=0.0F;
-            if(w.rows==0)return RawNormBounds::Classify(maximum);
-            const uint32_t heads=a_.tiling.inputSequenceMajor?a_.tiling.qkHeadNum:1;
-            const uint32_t gap=(heads-1)*128*sizeof(bfloat16_t);
-            for(uint32_t source=0;source<2;++source) {
-                // Before G/K residency: kh holds BF DMA, dma its exact FP32
-                // lift, and g the absolute/squared values. Existing record
-                // credit/previous Lower retirement precede this borrower.
-                auto transfer=kh_.ReinterpretCast<bfloat16_t>();
-                SetFlag<HardEvent::V_MTE2>(vmte2_);
-                WaitFlag<HardEvent::V_MTE2>(vmte2_);
-                DataCopyExtParams cp{static_cast<uint16_t>(w.rows),128*2,gap,0,0};
-                DataCopyPadExtParams<bfloat16_t> pad{true,0,0,0};
-                DataCopyPad(transfer,Gm<bfloat16_t>(source?a_.k:a_.q)[keyIn],cp,pad);
-                ReadReady();
-                Cast(dma_,transfer,RoundMode::CAST_NONE,w.rows*128);Barrier();
-                float tileMax;
-                if(!RawNormBounds::WholeTile(dma_,g_,factor_,small_,w.rows,vs_,tileMax))
-                    return RawNormBounds::Limits{};
-                if(tileMax>maximum)maximum=tileMax;
-            }
-            return RawNormBounds::Classify(maximum);
+    __aicore__ static inline int32_t CeilLog2Pos(float value) {
+        if(!(value>0.0F))return -127;
+        uint32_t bits=0;
+        __builtin_memcpy(&bits,&value,sizeof(bits));
+        const uint32_t expBits=(bits>>23)&0xffU;
+        if(expBits==0xffU)return 128; // Inf or NaN
+        const int32_t e=static_cast<int32_t>(expBits)-127;
+        return (bits&0x7fffffU)?(e+1):e;
+    }
+    __aicore__ inline float CausalSpanLimit(float maxQ,float maxK,bool midpoint) const {
+        constexpr float kLn2=0.6931471805599453F;
+        const int32_t eq=CeilLog2Pos(maxQ);
+        const int32_t ek=CeilLog2Pos(maxK);
+        if(eq>=128 || ek>=128)return 0.0F;
+        const int32_t em=eq>ek?eq:ek;
+        const int32_t ekp=kp_==128?7:6;
+        // Keep kp_ * max(|q|,|k|) * |k| * exp(span) <= 2^122 < FLT_MAX.
+        float limit=static_cast<float>(122-ekp-em-ek)*kLn2;
+        if(midpoint) {
+            const float fBound=static_cast<float>(2*(122-em))*kLn2;
+            if(fBound<limit)limit=fBound;
+            if(limit>84.0F)limit=84.0F;
+        } else {
+            const float kBound=static_cast<float>(122-ek)*kLn2;
+            if(kBound<limit)limit=kBound;
+            if(limit>60.0F)limit=60.0F;
         }
-        return RawNormBounds::Limits{};
+        return limit>0.0F?limit:0.0F;
+    }
+    __aicore__ inline void ComputeRowAbsMax(LocalTensor<float> dst,
+                                            LocalTensor<float> src,uint32_t rows) {
+        if(rows==0)return;
+        Abs(dma_,src,rows*kp_);Barrier();
+        if(kp_==128) {
+            BinaryRepeatParams half{1,1,1,16,16,16};
+            Max(dma_,dma_,dma_[64],64,rows,half);Barrier();
+        }
+        WholeReduceMax(dst,dma_,64,rows,1,1,kp_/8,ReduceOrder::ORDER_ONLY_VALUE);Barrier();
     }
     __aicore__ inline void NormalizeQ(uint32_t begin,uint32_t rows,bool enabled) {
         auto rstd=small_[1024+begin];
@@ -438,57 +449,69 @@ class VectorStage {
         return Small::RecordBase(GetBlockIdx()/GetSubBlockNum(),
                                  slot,lane,record_);
     }
-    // Isolated normal-range P0 candidate: valid rows are compact in old Q/K
-    // storage. Only KMinus prefixes need the separately bounded arena.
+    __aicore__ static inline float GroupMaxQ(const float *qRowMax,uint32_t localStart,uint32_t count) {
+        float m=0.0F;
+        for(uint32_t i=0;i<count;++i) {
+            const float val=qRowMax[localStart+i];
+            if(!(val<=m))m=val;
+        }
+        return m;
+    }
+    // Adaptive per-group splitting: valid rows are compact in Q/K storage;
+    // only KMinus prefixes need the separately bounded arena. Every decision
+    // for [begin, end) depends strictly on causal rows [0, end).
     __aicore__ inline void AdaptiveBand(const Work &w,uint32_t lane,uint32_t slot,
-        uint32_t band,uint32_t valid,uint64_t record,uint64_t &mask,uint64_t &minusRows,bool prefixQualified,float prefixSpan=84.0F) {
+        uint32_t band,uint32_t valid,uint64_t record,uint64_t &mask,uint64_t &minusRows,
+        bool usePrefixAnchor,bool residentPrefix,const float *kPrefMax,const float *qRowMax) {
         const auto &t=a_.tiling;
         const uint32_t bandBegin=band*16,bandEnd=bandBegin+valid;
         const uint64_t arena=AdaptiveBase(GetBlockIdx()/GetSubBlockNum(),slot,lane,
             t.usedCoreNum,t.smallAdaptiveRows,key_,value_);
         uint32_t begin=bandBegin;
-        // Ordinary norm-on rows have bounded L2 norms: a midpoint span86
-        // keeps even the unmasked upper triangle finite. Norm-off retains
-        // first-anchor/span60 only when the new raw-norm/prefix qualification fails.
-        const float spanLimit=t.normMode?86.0F:60.0F;
         while(begin<bandEnd) {
             uint32_t count=16;
             while(count>bandEnd-begin)count/=2;
-            if(prefixQualified) {
-                if(PrivateBf128Compute()) {
+            if(usePrefixAnchor) {
+                if(residentPrefix) {
                     Prefix::Resident128Bounds bounds(g_,v_,dma_,small_,factor_,t.useExp2,vs_);
                     while(true) {
                         const float span=bounds.Anchor(raw_,bandBegin,begin,count);
-                        if(span<=prefixSpan || count==1)break;
+                        const float limit=t.normMode?84.0F:
+                            CausalSpanLimit(GroupMaxQ(qRowMax,begin-bandBegin,count),kPrefMax[begin+count-1],true);
+                        if(span<=limit || count==1)break;
                         count/=2;
                     }
                 } else {
-                Prefix::Bounds bounds(g_,dma_,small_,factor_,kp_,t.useExp2,vs_);
-                while(true) {
-                    const float span=bounds.Anchor(begin,count);
-                    if(span<=84.0F || count==1)break;
-                    count/=2;
-                }
+                    Prefix::Bounds bounds(g_,dma_,small_,factor_,kp_,t.useExp2,vs_);
+                    while(true) {
+                        const float span=bounds.Anchor(begin,count);
+                        const float limit=t.normMode?84.0F:
+                            CausalSpanLimit(GroupMaxQ(qRowMax,begin-bandBegin,count),kPrefMax[begin+count-1],true);
+                        if(span<=limit || count==1)break;
+                        count/=2;
+                    }
                 }
             } else {
-            while(count>1) {
-                Sub(small_,g_[begin*kp_],g_[(begin+count-1)*kp_],kp_);Barrier();
-                if(t.useExp2) { Muls(small_,small_,0.6931471805599453F,kp_);Barrier(); }
-                ReduceMax(small_[128],small_,factor_,kp_);ScalarReady();
-                if(small_.GetValue(128)<=spanLimit)break;
-                count/=2;
-            }
+                while(count>1) {
+                    Sub(small_,g_[begin*kp_],g_[(begin+count-1)*kp_],kp_);Barrier();
+                    if(t.useExp2) { Muls(small_,small_,0.6931471805599453F,kp_);Barrier(); }
+                    ReduceMax(small_[128],small_,factor_,kp_);ScalarReady();
+                    const float limit=t.normMode?86.0F:
+                        CausalSpanLimit(GroupMaxQ(qRowMax,begin-bandBegin,count),kPrefMax[begin+count-1],false);
+                    if(small_.GetValue(128)<=limit)break;
+                    count/=2;
+                }
             }
             const uint32_t end=begin+count;
             mask|=uint64_t{1}<<(end-1);
-            if(!prefixQualified) {
-            if(t.normMode) {
-                Muls(small_[512],g_[begin*kp_],0.5F,kp_);Barrier();
-                Muls(small_[768],g_[(end-1)*kp_],0.5F,kp_);Barrier();
-                Add(small_[512],small_[512],small_[768],kp_);Barrier();
-            } else {
-                Adds(small_[512],g_[begin*kp_],0.0F,kp_);Barrier();
-            }
+            if(!usePrefixAnchor) {
+                if(t.normMode) {
+                    Muls(small_[512],g_[begin*kp_],0.5F,kp_);Barrier();
+                    Muls(small_[768],g_[(end-1)*kp_],0.5F,kp_);Barrier();
+                    Add(small_[512],small_[512],small_[768],kp_);Barrier();
+                } else {
+                    Adds(small_[512],g_[begin*kp_],0.0F,kp_);Barrier();
+                }
             }
             AdaptiveQKPlusBatch::Compute(q_[(begin-bandBegin)*kp_],
                 v_[(begin-bandBegin)*kp_],g_[begin*kp_],kh_[begin*kp_],
@@ -561,10 +584,6 @@ public:
         const uint64_t qkStride=static_cast<uint64_t>(qkHeads)*key_;
         const uint64_t record=RecordBase(slot,lane);
 
-        RawNormBounds::Limits rawLimits;
-        if(PrivateBf128Compute() && !t.normMode)
-            rawLimits=MeasureRawNorm(w,keyIn);
-
         // G and Khat stay in separate UB banks through RHS. The public
         // k_hat output is optional and is never used as internal scratch.
         if(key_==kp_)
@@ -602,15 +621,16 @@ public:
         } else {
             GateScan scan;scan.Init(q_);scan.Run(g_,false,kp_);
         }
-        // No vector scratch survives subsequent input DMA/normalization.
-        bool prefixQualified=t.smallAdaptiveMode && t.normMode && !nonIncreasing &&
-            (PrivateBf128Compute()
-                ? Prefix::Resident128Bounds(g_,v_,dma_,small_,factor_,t.useExp2,vs_).Eligible(w.rows)
-                : Prefix::Bounds(g_,dma_,small_,factor_,kp_,t.useExp2,vs_).Eligible(w.rows));
-        if(PrivateBf128Compute() && !t.normMode && t.smallAdaptiveMode && rawLimits.qualified)
-            prefixQualified=Prefix::Resident128Bounds(g_,v_,dma_,small_,factor_,t.useExp2,vs_)
-                .Eligible(w.rows,rawLimits.upper,rawLimits.recovery);
-        const bool adaptive=t.smallAdaptiveMode && ((nonIncreasing && !mild)||prefixQualified);
+        // Only norm-on mild non-increasing chunks can safely use the fixed
+        // 16-row midpoint path. All non-monotonic, strong-negative, or norm-off
+        // chunks stay on adaptive causal splitting without whole-chunk bailout.
+        const bool usePrefixAnchor=t.smallAdaptiveMode && !nonIncreasing;
+        const bool adaptive=t.smallAdaptiveMode && !(nonIncreasing && mild && t.normMode);
+        const bool residentPrefix=usePrefixAnchor && (kp_==128);
+        if(residentPrefix && w.rows) {
+            Prefix::Resident128Bounds(g_,v_,dma_,small_,factor_,t.useExp2,vs_)
+                .BuildPrefix(w.rows);
+        }
         uint64_t endMask=0,minusRows=0;
         if(key_==kp_)
             Write(a_.gk,cache,g_,w.rows*key_,false);
@@ -622,6 +642,17 @@ public:
         else
             ReadPaddedRows<InputT>(kh_,a_.k,keyIn,w.rows,key_,kp_,qkHeads);
         NormalizeK(w.rows,t.normMode!=0);
+        float kPrefMax[64];
+        if(!t.normMode && adaptive && w.rows) {
+            ComputeRowAbsMax(small_[2176],kh_,w.rows);
+            ScalarReady();
+            float cur=0.0F;
+            for(uint32_t r=0;r<w.rows;++r) {
+                const float val=small_[2176].GetValue(r);
+                if(!(val<=cur))cur=val;
+                kPrefMax[r]=cur;
+            }
+        }
         LoadBatchBeta(w,lane);
         for(uint32_t row=w.rows;row<64;++row)
             Duplicate(kh_[row*kp_],0.0F,kp_);
@@ -639,13 +670,19 @@ public:
                 ReadPaddedRows<InputT>(q_,a_.q,
                     keyIn+static_cast<uint64_t>(begin)*qkStride,valid,key_,kp_,qkHeads);
             NormalizeQ(begin,valid,t.normMode!=0);
+            float qRowMax[16];
+            if(!t.normMode && adaptive && valid) {
+                ComputeRowAbsMax(small_[2240],q_,valid);
+                ScalarReady();
+                for(uint32_t i=0;i<valid;++i)qRowMax[i]=small_[2240].GetValue(i);
+            }
             for(uint32_t i=valid;i<16;++i)
                 Duplicate(q_[i*kp_],0.0F,kp_);
             Barrier();
             if(WantOut(4U) && w.owner[lane])
                 WriteRows(a_.qHat,qkCache+static_cast<uint64_t>(begin)*key_,
                           q_,valid,key_,kp_);
-            if(prefixQualified && PrivateBf128Compute() && valid) {
+            if(residentPrefix && valid) {
                 // Absolute QG below overwrites v_[0..8KiB). Preserve this
                 // band's real prefix rows before that first overwrite;
                 // future bands remain in v_[8..32KiB) until copied.
@@ -671,8 +708,8 @@ public:
                       factor_,valid,key_,kp_);
 
             if(adaptive) {
-                if(valid)AdaptiveBand(w,lane,slot,band,valid,record,endMask,minusRows,prefixQualified,
-                    !t.normMode&&rawLimits.qualified?rawLimits.span:84.0F);
+                if(valid)AdaptiveBand(w,lane,slot,band,valid,record,endMask,minusRows,
+                    usePrefixAnchor,residentPrefix,kPrefMax,qRowMax);
                 continue;
             }
 

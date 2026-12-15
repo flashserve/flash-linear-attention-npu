@@ -45,6 +45,10 @@ KDA_SMALL_HD constexpr bool Supported(uint32_t key, uint32_t value) {
 
 struct RecordLayout {
     uint64_t qPlus, kPlus, kMinus, raw, rhsK, rhsV;
+    // p, relay0, relay1, identity (4 x 16 KiB = 64 KiB/record, ~5 MiB across
+    // 20 cores x 4 records) are intentionally retained after UB LeafInverse64
+    // adoption to keep RecordFor static layout and tiling/device workspace
+    // offsets unchanged without touching unrelated layout contracts.
     uint64_t p, x, relay0, relay1, identity, control, bytes;
 };
 

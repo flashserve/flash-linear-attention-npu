@@ -193,11 +193,6 @@ bool ResolveShape(gert::TilingContext *context, PrepareLayout layout,
     return HasShape(beta, {info.batch, info.valueHeadNum, info.seqLen});
 }
 
-bool IsGateDtype(ge::DataType dtype)
-{
-    return dtype == ge::DT_BF16 || dtype == ge::DT_FLOAT;
-}
-
 bool DtypeToTemplateToken(ge::DataType dtype, uint64_t &token)
 {
     if (dtype == ge::DT_BF16) {
@@ -660,9 +655,11 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
         shape.kDim==128 && shape.vDim==128 && *useNormPtr && !*useGatePtr;
     scheduleContext.keyDim = static_cast<uint32_t>(shape.kDim);
     scheduleContext.valueDim = static_cast<uint32_t>(shape.vDim);
-    // Only this isolated candidate enables the extra arena. Static safe+norm
-    // never needs a dynamic header; preactivated device-fast still reserves it.
-    scheduleContext.adaptiveSmall=useSmall && !(*useGatePtr && *safeGatePtr && *useNormPtr);
+    // Static safe+norm with lowerBound >= -5 guarantees 16-row span <= 75 and
+    // unit L2 norms, so no dynamic adaptive arena is needed; stronger lower_bound
+    // or any other mode retains the adaptive arena.
+    scheduleContext.adaptiveSmall=useSmall &&
+        !(*useGatePtr && *safeGatePtr && *useNormPtr && *lowerBoundPtr >= -5.0F);
     scheduleContext.adaptiveMaxRows=useSl2?std::min<uint32_t>(shape.seqLen,64):maxChunkRows;
     ChunkKdaFwdPrepareSchedule schedule;
     if (!ChunkKdaFwdPrepareTilingProcessor(scheduleContext).Process(schedule)) {

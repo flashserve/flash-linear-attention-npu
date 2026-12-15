@@ -1528,15 +1528,59 @@ def _kda_forward_cpu_offsets(q, cu_seqlens, cu_seqlens_cpu, layout, initial_stat
 
 def _kda_forward_defaults(q, scale, epsilon, use_exp2, lower_bound):
     """Resolve scalar defaults on logical inputs, before physical padding."""
-    import math
     s = int(q.shape[-1]) ** -0.5 if scale is None else float(scale)
     eps = 1e-6 if epsilon is None else float(epsilon)
     lb = -5.0 if lower_bound is None else float(lower_bound)
-    if not math.isfinite(s):
-        raise ValueError("npu_chunk_kda_fwd: scale must be finite")
-    if not math.isfinite(lb):
-        raise ValueError("npu_chunk_kda_fwd: lower_bound must be finite")
     return (s, eps, True if use_exp2 is None else bool(use_exp2), lb)
+
+
+def _validate_kda_finite_scalars(scale, lower_bound):
+    import math
+    if not math.isfinite(scale):
+        raise ValueError("npu_chunk_kda_fwd: scale must be finite")
+    if not math.isfinite(lower_bound):
+        raise ValueError("npu_chunk_kda_fwd: lower_bound must be finite")
+
+
+def _tensor_byte_span(t):
+    import torch
+    if not isinstance(t, torch.Tensor) or t.numel() == 0:
+        return None
+    item = t.element_size()
+    base = t.data_ptr()
+    min_off = 0
+    max_off = 0
+    for sz, st in zip(t.shape, t.stride()):
+        delta = (sz - 1) * st
+        if delta < 0:
+            min_off += delta
+        else:
+            max_off += delta
+    return (t.device, base + min_off * item, base + (max_off + 1) * item)
+
+
+def _validate_kda_aux_overlap(inputs, aux_outputs):
+    aux_spans = []
+    for name, tensor in aux_outputs:
+        span = _tensor_byte_span(tensor)
+        if span is not None:
+            aux_spans.append((name, span))
+    if not aux_spans:
+        return
+    in_spans = []
+    for name, tensor in inputs:
+        span = _tensor_byte_span(tensor)
+        if span is not None:
+            in_spans.append((name, span))
+    for i, (aname, (adev, alo, ahi)) in enumerate(aux_spans):
+        for iname, (idev, ilo, ihi) in in_spans:
+            if adev == idev and alo < ihi and ilo < ahi:
+                raise ValueError(
+                    f"npu_chunk_kda_fwd: auxiliary output {aname} must not overlap input {iname}")
+        for bname, (bdev, blo, bhi) in aux_spans[i + 1:]:
+            if adev == bdev and alo < bhi and blo < ahi:
+                raise ValueError(
+                    f"npu_chunk_kda_fwd: auxiliary outputs {aname} and {bname} must not overlap")
 
 
 def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
@@ -1636,6 +1680,7 @@ def _chunk_kda_fwd_padded(q, k, v, g, beta, *, initial_state, dt_bias, state_v_f
 
     if not all(isinstance(x, torch.Tensor) for x in (q, k, v, g, beta)):
         raise RuntimeError("npu_chunk_kda_fwd: small KV requires tensor q/k/v/g/beta")
+    _validate_kda_finite_scalars(options["scale"], options["lower_bound"])
     if not _is_kda_bwd_arch22(q):
         raise RuntimeError("npu_chunk_kda_fwd: small KV requires A2/A3")
     if q.dtype not in (torch.float16, torch.bfloat16) or k.dtype != q.dtype or v.dtype != q.dtype:
@@ -1712,6 +1757,16 @@ def _npu_chunk_kda_fwd_arch22(q, k, v, g, beta, scale, chunk_size=64, *,
                       q_hat_out=None, k_hat_out=None, q_rstd_out=None,
                       k_rstd_out=None, beta_eff_out=None):
     import torch
+
+    _validate_kda_finite_scalars(scale, -5.0 if lower_bound is None else float(lower_bound))
+    _validate_kda_aux_overlap(
+        (("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta),
+         ("A_log", A_log), ("dt_bias", dt_bias), ("initial_state", initial_state),
+         ("cu_seqlens", cu_seqlens), ("chunk_indices", chunk_indices)),
+        (("q_hat_out", q_hat_out), ("k_hat_out", k_hat_out),
+         ("q_rstd_out", q_rstd_out), ("k_rstd_out", k_rstd_out),
+         ("beta_eff_out", beta_eff_out)),
+    )
 
     # The general path computes gate and beta in FP32. These promotions preserve every
     # input value; Q/K/V retain their caller-owned dtype and storage.

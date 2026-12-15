@@ -602,8 +602,10 @@ aclnnStatus CheckOutputShapes(const ChunkKdaFwdParams &params, const KdaShapeInf
     }
     const aclTensor *aux[] = {params.qHatOut,params.kHatOut,params.qRstdOut,params.kRstdOut,params.betaEffOut};
     const char *names[] = {"qHatOut","kHatOut","qRstdOut","kRstdOut","betaEffOut"};
+    bool hasAnyAux = false;
     for (size_t index=0;index<5;++index) {
         if (aux[index] == nullptr) continue;
+        hasAnyAux = true;
         const int64_t heads = index == 4 ? info.hvNum : info.hNum;
         const bool matrix = index < 2;
         const bool valid = matrix
@@ -616,6 +618,78 @@ aclnnStatus CheckOutputShapes(const ChunkKdaFwdParams &params, const KdaShapeInf
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME,names[index],
                 "saved output must have canonical head-major shape, cache dtype and contiguous storage");
             return ACLNN_ERR_PARAM_INVALID;
+        }
+    }
+    if (hasAnyAux) {
+        struct AclByteSpan {
+            bool active = false;
+            uintptr_t lo = 0;
+            uintptr_t hi = 0;
+        };
+        auto spanOf = [](const aclTensor *t) -> AclByteSpan {
+            AclByteSpan s;
+            if (t == nullptr || t->IsEmpty()) return s;
+            void *addr = t->GetStorageAddr();
+            if (addr == nullptr) return s;
+            int64_t item = 0;
+            switch (t->GetDataType()) {
+                case DataType::DT_FLOAT16:
+                case DataType::DT_BF16:
+                case DataType::DT_INT16:
+                case DataType::DT_UINT16: item = 2; break;
+                case DataType::DT_FLOAT:
+                case DataType::DT_INT32:
+                case DataType::DT_UINT32: item = 4; break;
+                case DataType::DT_DOUBLE:
+                case DataType::DT_INT64:
+                case DataType::DT_UINT64: item = 8; break;
+                case DataType::DT_INT8:
+                case DataType::DT_UINT8:
+                case DataType::DT_BOOL: item = 1; break;
+                default: return s;
+            }
+            const auto &shape = t->GetViewShape();
+            const auto &strides = t->GetViewStrides();
+            int64_t minElem = 0, maxElem = 0;
+            for (size_t d = 0; d < shape.GetDimNum(); ++d) {
+                const int64_t sz = shape.GetDim(d);
+                if (sz <= 0) return s;
+                const int64_t st = d < strides.size() ? strides[d] : 0;
+                const int64_t delta = (sz - 1) * st;
+                if (delta < 0) minElem += delta;
+                else maxElem += delta;
+            }
+            const auto base = reinterpret_cast<uintptr_t>(addr);
+            const int64_t off = t->GetViewOffset() + t->GetStorageOffset();
+            s.active = true;
+            s.lo = static_cast<uintptr_t>(static_cast<intptr_t>(base) + (off + minElem) * item);
+            s.hi = static_cast<uintptr_t>(static_cast<intptr_t>(base) + (off + maxElem + 1) * item);
+            return s;
+        };
+        auto overlaps = [](const AclByteSpan &a, const AclByteSpan &b) {
+            return a.active && b.active && a.lo < b.hi && b.lo < a.hi;
+        };
+        const aclTensor *roInputs[] = {params.q, params.k, params.v, params.g, params.beta,
+                                       params.aLogOptional, params.dtBiasOptional, params.initialStateOptional};
+        const char *roNames[] = {"q", "k", "v", "g", "beta", "aLog", "dtBias", "initialState"};
+        AclByteSpan auxSpans[5];
+        for (size_t i = 0; i < 5; ++i) auxSpans[i] = spanOf(aux[i]);
+        for (size_t i = 0; i < 5; ++i) {
+            if (!auxSpans[i].active) continue;
+            for (size_t k = 0; k < 8; ++k) {
+                if (overlaps(auxSpans[i], spanOf(roInputs[k]))) {
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, names[i],
+                        std::string("saved output must not overlap read-only input ") + roNames[k]);
+                    return ACLNN_ERR_PARAM_INVALID;
+                }
+            }
+            for (size_t j = i + 1; j < 5; ++j) {
+                if (overlaps(auxSpans[i], auxSpans[j])) {
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, names[i],
+                        std::string("saved outputs must not overlap each other: ") + names[i] + " vs " + names[j]);
+                    return ACLNN_ERR_PARAM_INVALID;
+                }
+            }
         }
     }
     return ACLNN_SUCCESS;
@@ -1431,8 +1505,8 @@ aclnnStatus aclnnChunkKdaFwdV2GetWorkspaceSize(
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "q,k,v,chunkSize", "combination unsupported",
             "ChunkKdaFwdV2 requires BF16 K=V=128 legacy or A2/A3 "
-            "BF16/FP16/FP32 small-KV/KV256 with FP32 g/beta and HK=HV; "
-            "chunkSize=64 and contiguous outputs");
+            "BF16/FP16/FP32 small-KV/KV256 with FP32 g/beta and HV%HK==0; "
+            "chunkSize=64 and contiguous non-overlapping outputs");
         return ACLNN_ERR_PARAM_INVALID;
     }
     const aclnnStatus kdaFwdV2Status =

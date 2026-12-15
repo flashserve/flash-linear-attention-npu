@@ -56,6 +56,78 @@ constexpr const char* kChunkKdaFwdLayoutNames[] = {"BSND", "BNSD", "TND",
 constexpr int64_t kChunkKdaFwdV2MinWorkItems = 4096;
 constexpr double kChunkKdaFwdDefaultEpsilon = 1e-6;
 
+struct KdaByteSpan {
+  bool active = false;
+  int32_t device_type = 0;
+  int32_t device_index = 0;
+  uintptr_t lo = 0;
+  uintptr_t hi = 0;
+};
+
+KdaByteSpan kda_byte_span_of(const TensorMeta& meta) {
+  KdaByteSpan span;
+  if (!meta.defined || meta.data == nullptr) {
+    return span;
+  }
+  const int64_t item = fla_npu_stable::stable::element_size(meta.scalar_type);
+  int64_t min_elem = 0;
+  int64_t max_elem = 0;
+  for (int64_t d = 0; d < meta.ndim; ++d) {
+    const int64_t sz = meta.sizes[static_cast<size_t>(d)];
+    if (sz == 0) {
+      return span;
+    }
+    const int64_t delta = (sz - 1) * meta.strides[static_cast<size_t>(d)];
+    if (delta < 0) {
+      min_elem += delta;
+    } else {
+      max_elem += delta;
+    }
+  }
+  const auto base = reinterpret_cast<uintptr_t>(meta.data);
+  const int64_t lo_off = (meta.storage_offset + min_elem) * item;
+  const int64_t hi_off = (meta.storage_offset + max_elem + 1) * item;
+  span.active = true;
+  span.device_type = meta.device_type;
+  span.device_index = meta.device_index;
+  span.lo = static_cast<uintptr_t>(static_cast<intptr_t>(base) + lo_off);
+  span.hi = static_cast<uintptr_t>(static_cast<intptr_t>(base) + hi_off);
+  return span;
+}
+
+bool kda_spans_overlap(const KdaByteSpan& a, const KdaByteSpan& b) {
+  return a.active && b.active &&
+         a.device_type == b.device_type &&
+         a.device_index == b.device_index &&
+         a.lo < b.hi && b.lo < a.hi;
+}
+
+void check_kda_aux_no_overlap(
+    const std::vector<std::pair<const char*, KdaByteSpan>>& inputs,
+    const std::vector<std::pair<const char*, KdaByteSpan>>& aux_outputs) {
+  for (size_t i = 0; i < aux_outputs.size(); ++i) {
+    const auto& [aname, aspan] = aux_outputs[i];
+    if (!aspan.active) {
+      continue;
+    }
+    for (const auto& [iname, ispan] : inputs) {
+      if (kda_spans_overlap(aspan, ispan)) {
+        throw std::runtime_error(
+            std::string("npu_chunk_kda_fwd: auxiliary output ") + aname +
+            " must not overlap input " + iname);
+      }
+    }
+    for (size_t j = i + 1; j < aux_outputs.size(); ++j) {
+      const auto& [bname, bspan] = aux_outputs[j];
+      if (kda_spans_overlap(aspan, bspan)) {
+        throw std::runtime_error(
+            std::string("npu_chunk_kda_fwd: auxiliary outputs ") + aname +
+            " and " + bname + " must not overlap");
+      }
+    }
+  }
+}
+
 constexpr const char* kSchema_chunk_kda_fwd =
     "npu_chunk_kda_fwd(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, "
     "Tensor? A_log, Tensor? dt_bias, Tensor? initial_state, "
@@ -135,8 +207,11 @@ run_npu_chunk_kda_fwd(
       break;
     }
   }
-  // Keep default V1 cache types for existing FP16 and KV64 calls. The
-  // preactivated BF16 K128 path keeps BF16 exports even with FP32 compute.
+  // Keep V1 cache dtypes for default FP16 equal-head KV64/128 and preactivated
+  // or safe-gate-with-A_log BF16 K=V=128 calls. All other A2/A3 C64 routes
+  // (KV256, FP32, BF16 small-KV, GVA, general_gate, non-default switches, aux
+  // exports, non-strictly-increasing cu_seqlens) route to V2 with FP32 caches
+  // (except preactivated/safe-with-A_log BF128 which exports BF16 caches).
   const bool bf128 = q_dtype == kBFloat16 && k_dim == 128 && v_dim == 128;
   const bool small_bf16 = q_dtype == kBFloat16 &&
       ((k_dim == 60 && v_dim == 60) ||
@@ -222,6 +297,25 @@ run_npu_chunk_kda_fwd(
   }
 
   if (use_v2) {
+    if (wants_saved) {
+      const auto opt_span = [](const std::optional<Tensor>& t) {
+        return t.has_value() ? kda_byte_span_of(meta_of(*t)) : KdaByteSpan{};
+      };
+      check_kda_aux_no_overlap(
+          {{"q", kda_byte_span_of(q_meta)},
+           {"k", kda_byte_span_of(meta_of(k))},
+           {"v", kda_byte_span_of(v_meta)},
+           {"g", kda_byte_span_of(meta_of(g))},
+           {"beta", kda_byte_span_of(meta_of(beta))},
+           {"A_log", opt_span(A_log)},
+           {"dt_bias", opt_span(dt_bias)},
+           {"initial_state", opt_span(initial_state)}},
+          {{"q_hat_out", opt_span(q_hat_out)},
+           {"k_hat_out", opt_span(k_hat_out)},
+           {"q_rstd_out", opt_span(q_rstd_out)},
+           {"k_rstd_out", opt_span(k_rstd_out)},
+           {"beta_eff_out", opt_span(beta_eff_out)}});
+    }
     FLA_STABLE_EXEC(
         "aclnnChunkKdaFwdV2", q_meta, stream, tensor(q_meta),
         tensor(meta_of(k)), tensor(v_meta), tensor(meta_of(g)),

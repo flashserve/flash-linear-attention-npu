@@ -59,7 +59,7 @@ size_t Rank(const aclTensor *tensor)
 // view shape 对齐，否则后续子算子的 tiling 会按退化的一维 storage shape 校验失败。
 void NormalizeTensorMeta(const aclTensor *tensor)
 {
-    if (tensor == nullptr) {
+    if (tensor == nullptr || tensor->GetViewOffset() != 0) {
         return;
     }
     auto *mutableTensor = const_cast<aclTensor *>(tensor);
@@ -114,8 +114,8 @@ aclnnStatus CopyToOutput(const aclTensor *src, const aclTensor *dst, aclOpExecut
 const aclTensor *ReuseOrAlloc(const aclTensor *publicOut, const op::Shape &shape, DataType dtype,
                               aclOpExecutor *executor)
 {
-    if (publicOut != nullptr && IsContiguous(publicOut) && publicOut->GetViewShape() == shape &&
-        publicOut->GetDataType() == dtype) {
+    if (publicOut != nullptr && IsContiguous(publicOut) && publicOut->GetViewOffset() == 0 &&
+        publicOut->GetViewShape() == shape && publicOut->GetDataType() == dtype) {
         NormalizeTensorMeta(publicOut);
         return publicOut;
     }
@@ -377,7 +377,7 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
     const aclTensor *hCompute = nullptr;
     bool hReusedPublic = false;
     if (generalPrep && !adaptState && args.hOut != nullptr && IsContiguous(args.hOut) &&
-        args.hOut->GetDataType() == cacheType) {
+        args.hOut->GetViewOffset() == 0 && args.hOut->GetDataType() == cacheType) {
         if (args.hOut->GetViewShape() == hShape) {
             NormalizeTensorMeta(args.hOut);
             hCompute = args.hOut;
@@ -425,13 +425,15 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
         return ACLNN_ERR_INNER_NULLPTR;
     }
 
-    // ---- 回写：只处理无法直接复用的公开输出 ------------------------------
-    if (privateFp32) {
+    // ---- 回写：只处理无法直接复用的公开输出（dtype 转换或非零 view offset） ----
+    {
         const std::pair<const aclTensor *, const aclTensor *> exports[] = {
-            {aqkCompute, args.aqkOut}, {akkCompute, args.akkOut},
-            {wCompute, args.wOut}, {uCompute, args.uOut},
-            {qgCompute, args.qgOut}, {kgCompute, args.kgOut},
-            {qHatCompute, args.qHatOut}, {kHatCompute, args.kHatOut}};
+            {gkCompute, args.gkOut}, {aqkCompute, args.aqkOut},
+            {akkCompute, args.akkOut}, {wCompute, args.wOut},
+            {uCompute, args.uOut}, {qgCompute, args.qgOut},
+            {kgCompute, args.kgOut}, {qHatCompute, args.qHatOut},
+            {kHatCompute, args.kHatOut}, {qRstdCompute, args.qRstdOut},
+            {kRstdCompute, args.kRstdOut}, {betaEffCompute, args.betaEffOut}};
         for (const auto &entry : exports) {
             if (entry.second != nullptr && entry.first != nullptr && entry.first != entry.second &&
                 CopyToOutput(entry.first, entry.second, executor) != ACLNN_SUCCESS)

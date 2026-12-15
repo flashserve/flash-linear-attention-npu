@@ -214,15 +214,15 @@ public:
         CopiesReady(0);
     }
     __aicore__ inline void Wu(const Work &work,uint32_t slot) {
-        // X remains resident in L1 across both K and V products. Each has
-        // one complete K=64 Cube reduction and one Fixpipe result.
+        // X remains resident in L1 across both K and V products. Entry M_MTE1
+        // retires prior Scores/Wu MMAD before LoadA64 and product 0's LoadWuB;
+        // product 1 waits for product 0's Mmad before reusing L0B.
         for(uint32_t lane=0;lane<2;++lane) {
             if(!work.active[lane])continue;
             WaitFlag<HardEvent::M_MTE1>(abFree_[lane]);
             LoadA64(la_.Get<float>()[lane*4096],L1(lane,l1Layout_.x));
-            SetFlag<HardEvent::M_MTE1>(abFree_[lane]);
         }
-        LoadsReady();
+        PipeBarrier<PIPE_MTE1>();
         for(uint32_t product=0;product<2;++product) {
             const bool value=product!=0;
             const uint32_t columns=value?vp_:kp_;
@@ -230,7 +230,7 @@ public:
             WaitFlag<HardEvent::FIX_M>(cFree_);
             for(uint32_t lane=0;lane<2;++lane) {
                 if(!work.active[lane])continue;
-                WaitFlag<HardEvent::M_MTE1>(abFree_[lane]);
+                if(product>0)WaitFlag<HardEvent::M_MTE1>(abFree_[lane]);
                 auto B=lb_.Get<float>()[lane*8192];
                 LoadWuB(B,L1(lane,value?l1Layout_.rv:l1Layout_.rk),columns);
                 LoadsReady();
