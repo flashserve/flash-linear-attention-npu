@@ -51,8 +51,6 @@
 
 ## 快速开始 | Quick Start
 
-KDA 正向融合算子的 A2/A5 构建方法、直调接口与精度和性能验证见 [chunk_kda_fwd](csrc/chunk_kda_fwd/README.md)。
-
 安装完成后，您可以像使用普通PyTorch操作一样使用NPU算子，以add算子调用为例。
 
 ```python
@@ -74,6 +72,70 @@ cpu_result = cpu_x + cpu_y
 
 assert torch.allclose(cpu_result, npu_result.cpu(), rtol=1e-6)
 print("Verification successful!")
+```
+
+### KDA 正向融合直调
+
+在本示例目录设置 `FAST_KERNEL_OP_NAME=chunk_kda_fwd`，A2 设置 `NPU_ARCH=ascend910b`，
+A5 设置 `NPU_ARCH=ascend950`，然后按上文构建安装。两种入口共用
+[chunk_kda_fwd_direct.cpp](csrc/chunk_kda_fwd/chunk_kda_fwd_direct.cpp)。
+已用外部前缀和的调用继续使用 `torch.ops.ascend_ops.chunk_kda_fwd_direct`，传入连续
+BNSD、FP32 的 `gk` 和 `beta`，原参数和返回顺序保持不变。
+
+`torch.ops.ascend_ops.chunk_kda_fwd` 接收逐步 log 衰减或核内门控原始值，参数与
+`fla_npu.ops.ascendc.chunk_kda_fwd` 的 BF16、chunk64 路径对齐。调用示例如下。
+
+```python
+import torch
+import torch_npu
+import ascend_ops
+
+def normal(*shape):
+    return torch.randn(*shape, device="npu:0", dtype=torch.float32)
+
+q, k = [torch.nn.functional.normalize(normal(1, 128, 2, 128), dim=-1).bfloat16() for _ in range(2)]
+v = normal(1, 128, 4, 128).bfloat16()
+g = torch.nn.functional.logsigmoid(normal(1, 128, 4, 128))
+beta = normal(1, 128, 4).sigmoid().bfloat16()
+result = torch.ops.ascend_ops.chunk_kda_fwd(
+    q, k, v, g, beta, 128 ** -0.5, output_final_state=True,
+    cu_seqlens=[0, 63, 128],  # 定长调用省略
+)
+assert result[0].shape == (1, 128, 4, 128)
+assert result[1].shape == (2, 4, 128, 128)
+```
+
+| 参数 | 要求和默认行为 |
+| --- | --- |
+| `q, k, v, g, beta, scale, chunk_size=64` | Q/K/V 仅 BF16，K=V=128，HV 是 HK 的 1 至 16 倍。g 与 v 同形，beta 去掉最后一维，分别可用 BF16 或 FP32。scale 为有限浮点数。 |
+| `layout="BSND"` | 还支持 BNSD、TND、NTD。打包布局省略 batch 维，输入支持非连续视图。 |
+| `cu_seqlens, chunk_indices` | 默认 None。变长 B=1，传从 0 到 T 的非递减整数列表。块索引为按序列排列的展平整数对，缺省时按各段块数生成。 |
+| `initial_state, output_final_state, state_v_first` | 状态为 FP32 [序列数, HV, K, V]，定长时序列数为 B。可将末两维解释为 V、K。默认无初态，不返回末态，K 在前。 |
+| `use_gate_in_kernel, A_log, dt_bias, safe_gate, lower_bound` | 开启核内门控后必传 FP32 A_log[HV]，可选 FP32 dt_bias[HV*128]。默认 softplus，开启 safe gate 后使用 sigmoid，界限在 [-5, 0)，默认 -5。 |
+| `use_qk_l2norm_in_kernel, epsilon, use_beta_sigmoid_in_kernel, allow_neg_eigval, use_exp2` | QK 归一化、beta 激活和双倍 sigmoid 默认关闭。epsilon 默认 1e-6，双倍 sigmoid 需要开启 beta 激活。指数域默认 exp2。 |
+
+按顺序返回 `out, final_state, gk, Aqk, Akk, w, u, qg, kg, v_new, h, initial_state`。
+out 为序列优先，Aqk/Akk 为头优先且末维为 64。末项保留原初态别名。外部门控或
+`disable_recompute=True` 返回 FP32 gk。后者还返回 w 至 h，单独设置
+`return_intermediate_states=True` 可取 h。可选槽未请求时为 None。
+
+与 Python 相同，默认 HV × 块数达到 4096 或请求非默认归一化、激活、指数参数时
+使用三阶段路径。三阶段支持可选连续写入缓冲区 `q_hat_out, k_hat_out`（BF16
+[B, HK, T, 128]）、`q_rstd_out, k_rstd_out`（FP32 [B, HK, T]）和
+`beta_eff_out`（FP32 [B, HV, T]），各缓冲区不能与输入或彼此重叠。
+空子序列走原分阶段路径，不支持三阶段专用参数。A2 三阶段无初末态时会暂存末态，
+优先复用尚未写入的输出空间，空间不足时分配一个 FP32 状态缓冲区。
+
+在仓库根目录用同版本的 `fla_npu` 和 OPP 验证。性能脚本支持 `--save`、`--no-state`。
+A5 短定长多头场景可用 `diagnose` 单独检查两条路径的重复性，并按完整 Q/K 头组核对，
+诊断不改变 pytest 原始结果。重放 smoke 的输入和种子需要 ATK，A5 使用 arch35。
+
+```bash
+test_file=examples/fast_kernel_launch_example/tests/chunk_kda_fwd/test_chunk_kda_fwd_direct.py
+python3 -m pytest -v "$test_file"
+python3 "$test_file" benchmark --all-dtypes --rounds 100
+python3 "$test_file" smoke --arch arch22
+python3 "$test_file" diagnose
 ```
 
 ## 开发指南：新增一个算子 | Developer Guide: Adding a New Operator
