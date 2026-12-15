@@ -10,13 +10,19 @@ from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-TARGETS = {"main", "v26.11.0", "v26.12.0"}
 PATHS = ("fla/", "torch_custom/", "tests/", "docs/", "examples/")
 SKILL_PATH = Path("docs/agents/skills/operator-review")
 SKILL = Path(__file__).resolve().parents[2] / SKILL_PATH
 MAX_PATCH_CHARS = 75_000
 MAX_COMMENTS = 8
 API = "https://api.deepseek.com/chat/completions"
+
+
+def is_review_target(ref):
+    if ref == "main":
+        return True
+    version = re.fullmatch(r"v([0-9]+)\.([0-9]+)\.([0-9]+)", ref)
+    return version is not None and tuple(map(int, version.groups())) >= (26, 11, 0)
 
 
 def github(path, *, pages=False, post=None):
@@ -40,10 +46,7 @@ def repo_api(path, *, pages=False, post=None):
 def resolve_pr(event):
     if "issue" in event:
         issue = event["issue"]
-        if (
-            not issue.get("pull_request")
-            or event["comment"]["body"] != "/code-review chuan"
-        ):
+        if not issue.get("pull_request") or event["comment"]["body"] != "/code-review":
             return None
         return github("/" + str(int(issue["number"])))
     if "workflow_run" not in event:
@@ -62,7 +65,7 @@ def resolve_pr(event):
     matches = [
         pr
         for pr in github("?" + query, pages=True)
-        if pr["base"]["ref"] in TARGETS
+        if is_review_target(pr["base"]["ref"])
         and pr["head"]["sha"] == run["head_sha"]
         and pr["head"]["ref"] == run["head_branch"]
         and (pr["head"]["repo"] or {}).get("id") == source["id"]
@@ -148,8 +151,8 @@ def scan():
         print("没有唯一匹配的当前 PR，跳过。可手动指定 PR 编号。")
         return
     info = snapshot(pr)
-    if pr["state"] != "open" or info["target"] not in TARGETS:
-        sys.exit("仅支持目标为 main、v26.11.0、v26.12.0 的开放 PR")
+    if pr["state"] != "open" or not is_review_target(info["target"]):
+        sys.exit("仅支持目标为 main 或 v26.11.0 及以上版本分支的开放 PR")
     print(f"PR #{info['number']} -> {info['target']} @ {info['sha']}")
     os.environ.pop("GH_TOKEN", None)
     subprocess.run(
@@ -275,7 +278,7 @@ def report():
         pr = github(path)
         if (
             pr["state"] != "open"
-            or pr["base"]["ref"] not in TARGETS
+            or not is_review_target(pr["base"]["ref"])
             or any(info[k] != v for k, v in snapshot(pr).items())
         ):
             print("PR 或基线已更新，跳过")
@@ -325,7 +328,7 @@ def report():
             review["body"] += (
                 "\n\n合入前，每条行评需由目标分支全仓 Code Owner 点击「已解决」。"
                 "其他人误点时，请先重新打开讨论。系统每小时复查一次。"
-                "触发名单内的用户也可在 PR 的 Conversation 区单独评论 `/commit-solved check` 立即复查。"
+                "触发名单内的用户也可在 PR 的 Conversation 区单独评论 `/commit-solved` 立即复查。"
             )
             # GITHUB_TOKEN-created reviews do not trigger the review workflow.
             # Invalidate an earlier success before any new discussion is visible.
@@ -334,7 +337,7 @@ def report():
                 post={
                     "state": "pending",
                     "context": "Code Owner Approval / 2 designated reviewers",
-                    "description": "等待目标分支 Code Owner 确认 DeepSeek 行评",
+                    "description": "等待目标分支 Code Owner 确认 code-review 行评",
                     "target_url": pr["html_url"],
                 },
             )

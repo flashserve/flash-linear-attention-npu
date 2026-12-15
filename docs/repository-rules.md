@@ -48,14 +48,14 @@ required Code Owners review 保证每个 PR 至少获得一名 Code Owner approv
 
 ### 算子检视行评
 
-开启 `ENABLE_OPERATOR_REVIEW=true` 后，面向 `main`、`v26.11.0`、`v26.12.0` 的 PR 仅在首次创建时自动检视。追加提交和重新打开 PR 不会自动检视。
+开启 `ENABLE_OPERATOR_REVIEW=true` 后，面向 `main` 或 `v26.11.0` 及以上版本分支的 PR 仅在首次创建时自动触发 code-review。版本分支采用 `v主版本.次版本.修订号` 格式，三段均为数字，按数值比较，不设版本上限。追加提交和重新打开 PR 不会自动检视。
 
 在开放 PR 的 **Conversation** 页单独新发一条命令。两条命令与 `/run-npu-ci` 共用[触发名单](../.github/npu-ci-users.json)。
 
 | 命令 | 用途 |
 | --- | --- |
-| `/code-review chuan` | 调用 Skill 检视最新提交并发布行评，同一版本已发布过则跳过。 |
-| `/commit-solved check` | 立即复查行评解决人和审批状态，不调用模型，也不会自动解决讨论。 |
+| `/code-review` | 调用 Skill 检视最新提交并发布行评，同一版本已发布过则跳过。 |
+| `/commit-solved` | 立即复查行评解决人和审批状态，不调用模型，也不会自动解决讨论。 |
 
 也可在 **Actions** 中选择 `main` 并填写 PR 编号。**FLA Operator Review** 默认预览，勾选 `publish` 后发布。**Code Owner Approval** 仅复查合入条件，系统每小时也会自动复查。
 
@@ -66,7 +66,7 @@ required Code Owners review 保证每个 PR 至少获得一名 Code Owner approv
 | 意见一，采纳 | 修改代码、补测并推送。在原行评下回复提交链接和测试结果，`@` Committer 复查。 | 检查修改和测试结果，确认修复后点击「已解决」。 |
 | 意见二，不采纳 | 在原行评下说明理由，附代码或测试依据，`@` Committer 确认。 | 核实依据，认可后点击「已解决」。 |
 | 仍有异议 | 按反馈修改代码或补充说明，再次通知 Committer。 | 说明还需补充什么，保留讨论。 |
-| 两条均已确认 | 查看 `Code Owner Approval` 状态。需要立即刷新时，由名单内用户评论 `/commit-solved check`。 | 按原流程审批，确认所有合入条件满足后再合并。 |
+| 两条均已确认 | 查看 `Code Owner Approval` 状态。需要立即刷新时，由名单内用户评论 `/commit-solved`。 | 按原流程审批，确认所有合入条件满足后再合并。 |
 
 只有目标分支的 5 位全仓负责人点击「已解决」才有效。其他人误点后，请重新打开讨论。全部行评确认后，仍须满足两人审批等合入条件。NPU CI 可并行运行。
 

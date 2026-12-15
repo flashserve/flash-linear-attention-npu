@@ -1,4 +1,4 @@
-"""Exercise the DeepSeek publication contract without a network or credentials."""
+"""Exercise the code-review publication contract without a network or credentials."""
 
 import importlib.util
 import json
@@ -28,7 +28,9 @@ class OperatorReviewPublicationTest(unittest.TestCase):
             Loader=yaml.BaseLoader,
         )
         self.assertEqual(signal["on"]["pull_request"]["types"], ["opened"])
-        self.assertEqual(set(signal["on"]["pull_request"]["branches"]), review.TARGETS)
+        self.assertEqual(
+            signal["on"]["pull_request"]["branches"], ["main", "v[0-9]+.[0-9]+.[0-9]+"]
+        )
         self.assertEqual(config["on"]["workflow_run"]["workflows"], [signal["name"]])
         self.assertIn(trigger.name, config["jobs"]["scan"]["if"])
         self.assertIn("workflow_run.run_attempt == 1", config["jobs"]["scan"]["if"])
@@ -36,7 +38,7 @@ class OperatorReviewPublicationTest(unittest.TestCase):
         self.assertEqual(config["on"]["issue_comment"]["types"], ["created"])
         scan = config["jobs"]["scan"]
         self.assertIn("github.event.issue.pull_request", scan["if"])
-        self.assertIn("github.event.comment.body == '/code-review chuan'", scan["if"])
+        self.assertIn("github.event.comment.body == '/code-review'", scan["if"])
         self.assertIn("github.event.issue.state == 'open'", scan["if"])
         authorize = next(
             step
@@ -54,14 +56,40 @@ class OperatorReviewPublicationTest(unittest.TestCase):
             "github.event_name != 'workflow_dispatch' || inputs.publish", publish
         )
 
+    def test_auto_review_uses_numeric_release_floor_without_a_ceiling(self):
+        source = {"id": 12, "owner": {"login": "contributor"}}
+        self.pr["head"].update(ref="topic", repo=source)
+        event = {
+            "workflow_run": {
+                "head_repository": source,
+                "head_branch": "topic",
+                "head_sha": self.pr["head"]["sha"],
+            }
+        }
+        with patch.object(review, "github", return_value=[self.pr]):
+            for ref in (
+                "main",
+                "v26.11.0",
+                "v26.11.1",
+                "v26.100.0",
+                "v27.1.0",
+                "v100.0.0",
+            ):
+                self.pr["base"]["ref"] = ref
+                self.assertEqual(review.resolve_pr(event), self.pr, ref)
+            for ref in ("v26.9.1", "v26.10.99", "v27.1", "v27.1.0-rc", "27.1.0", "dev"):
+                self.pr["base"]["ref"] = ref
+                self.assertIsNone(review.resolve_pr(event), ref)
+
     def test_comment_uses_current_pr_and_accepts_only_standalone_command(self):
         issue = {"number": 17, "pull_request": {"url": self.pr["html_url"]}}
-        event = {"issue": issue, "comment": {"body": "/code-review chuan"}}
+        event = {"issue": issue, "comment": {"body": "/code-review"}}
         self.assertEqual(review.resolve_pr(event), self.pr)
         self.assertIsNone(review.resolve_pr({**event, "issue": {"number": 17}}))
         for body in (
-            "please /code-review chuan",
-            "/code-review chuan 42",
+            "please /code-review",
+            "/code-review chuan",
+            "/code-review 42",
             "/run-npu-ci",
         ):
             self.assertIsNone(review.resolve_pr({**event, "comment": {"body": body}}))
@@ -98,13 +126,13 @@ async function run(login, body, issue = {number:17, state:'open', pull_request:{
   return checked;
 }
 (async () => {
-  const cmd = '/commit-solved check';
+  const cmd = '/commit-solved';
   assert.equal(await run('LISTED', cmd), 17);
   assert.equal(await run('outsider', cmd), undefined);
   assert.match(denied, /npu-ci-users.json/);
   assert.equal(await run('listed', cmd, {number:17, state:'open'}), undefined);
   assert.equal(await run('listed', cmd, {number:17, state:'closed', pull_request:{}}), undefined);
-  for (const other of [cmd + ' 42', '/code-review chuan', '/run-npu-ci']) {
+  for (const other of [cmd + ' 42', '/commit-solved check', '/code-review', '/run-npu-ci']) {
     assert.equal(await run('listed', other), undefined);
   }
 })().catch(error => {console.error(error); process.exitCode = 1;});
@@ -169,9 +197,10 @@ async function run(login, body, issue = {number:17, state:'open', pull_request:{
             status["context"], "Code Owner Approval / 2 designated reviewers"
         )
         self.assertEqual(status["state"], "pending")
+        self.assertIn("code-review", status["description"])
         self.assertEqual(path, "/pulls/17/reviews")
         self.assertIn("<!-- fla-threads:1 -->", payload["body"])
-        self.assertIn("/commit-solved check", payload["body"])
+        self.assertIn("`/commit-solved`", payload["body"])
         self.assertNotIn("启动 NPU CI", payload["body"])
         self.assertEqual(len(payload["comments"]), 1)
 
@@ -215,7 +244,7 @@ const github = {
   graphql: async (query, {cursor}) => {
     if (query.includes('pullRequests(')) {
       const item = {number: 17, baseRefName: pr.base.ref,
-        reviews: {nodes: [{author: bot, body}], pageInfo: {}},
+        reviews: {nodes: [{author: bot, body: review.body}], pageInfo: {}},
         commits: {nodes: [{commit: {status: {context: previous}}}]}};
       return {repository: {pullRequests: {nodes: [item], pageInfo: {}}}};
     }
@@ -247,6 +276,26 @@ async function check(eventName, login, expected) {
   review.user = {login: 'pr-author'}; // copied marker
   await check('workflow_dispatch', null, 'success');
   review.user = bot;
+  for (const ref of ['v26.11.1', 'v26.100.0', 'v27.1.0', 'v100.0.0']) {
+    pr.base.ref = ref;
+    review.body = body.replace('fla-review:main:', 'fla-review:' + ref + ':');
+    previous = undefined;
+    await check('schedule', null, 'pending');
+    assert.match(status.description, /code-review/);
+    await check('workflow_dispatch', 'weinachuan', 'success');
+  }
+  for (const ref of ['v26.9.1', 'v26.10.99', 'v27.1.0-rc', 'dev']) {
+    pr.base.ref = ref;
+    await check('schedule', null, undefined);
+    await check('workflow_dispatch', null, 'success'); // approval policy still applies
+  }
+  pr.base.ref = 'main';
+  review.body = '';
+  for (const name of ['DeepSeek', 'code-review']) {
+    previous = {state: 'PENDING', description: name};
+    await check('schedule', null, 'success');
+  }
+  review.body = body;
   approvals.pop();
   await check('workflow_dispatch', 'weinachuan', 'pending');
   assert.match(status.description, /1\/2/);

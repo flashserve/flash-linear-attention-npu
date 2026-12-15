@@ -3,7 +3,8 @@ name: FLA Operator Review Trigger
 on:
   pull_request:
     types: [opened]
-    branches: [main, v26.11.0, v26.12.0]
+    # The trusted scan checks the numeric lower bound before calling the model.
+    branches: [main, 'v[0-9]+.[0-9]+.[0-9]+']
 
 # Fork PRs only signal the trusted main workflow. No checkout or secrets.
 permissions: {}

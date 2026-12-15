@@ -29,7 +29,7 @@ jobs:
        (github.event_name == 'issue_comment' &&
         github.event.issue.pull_request && github.event.issue.state == 'open' &&
         github.event.comment.user.type == 'User' &&
-        github.event.comment.body == '/code-review chuan') ||
+        github.event.comment.body == '/code-review') ||
        (github.event_name == 'workflow_run' && vars.ENABLE_OPERATOR_REVIEW == 'true' &&
         github.event.workflow_run.event == 'pull_request' &&
         github.event.workflow_run.path == '.github/workflows/operator-review-trigger.yml' &&
@@ -63,7 +63,7 @@ jobs:
         run: python3 -I .github/scripts/fla_review.py scan
 
   review:
-    name: DeepSeek 算子检视
+    name: code-review 算子检视
     needs: scan
     if: needs.scan.outputs.info != ''
     concurrency:
@@ -83,7 +83,7 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
-      - name: 调用 DeepSeek 并生成检视报告
+      - name: 生成 code-review 检视报告
         env:
           GH_TOKEN: ${{ github.token }}
           REVIEW_INFO: ${{ needs.scan.outputs.info }}

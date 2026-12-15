@@ -3,8 +3,7 @@
 const CODEOWNERS_PATH = '.github/CODEOWNERS';
 const STATUS_CONTEXT = 'Code Owner Approval / 2 designated reviewers';
 const REQUIRED_APPROVALS = 2;
-const REVIEW_TARGETS = new Set(['main', 'v26.11.0', 'v26.12.0']);
-const REVIEW_MARKER = /^<!-- fla-review:(?:main|v26\.11\.0|v26\.12\.0):[0-9a-f]{40} -->/;
+const REVIEW_MARKER = /^<!-- fla-review:([^:]+):[0-9a-f]{40} -->/;
 const EXPECTED_CODEOWNERS = Object.freeze([
   'weinachuan',
   'weiwei-612',
@@ -119,21 +118,34 @@ async function setStatus({ github, context, core, sha, prUrl, state, description
   core.info(`${STATUS_CONTEXT}: ${state} - ${description}`);
 }
 
+function isReviewTarget(ref) {
+  if (ref === 'main') return true;
+  const version = /^v(\d+)\.(\d+)\.\d+$/.exec(ref);
+  if (!version) return false;
+  const major = Number(version[1]);
+  return major > 26 || (major === 26 && Number(version[2]) >= 11);
+}
+
+function hasReviewMarker(body) {
+  const match = REVIEW_MARKER.exec(body);
+  return match !== null && isReviewTarget(match[1]);
+}
+
 // Only trust the bot's review, never the author or text of a reply in a thread.
 // Include earlier commits: a push or an outdated diff is not a resolution.
 function operatorReviews(reviews) {
   const expected = new Map();
   for (const review of reviews) {
-    if (review.user?.login !== 'github-actions[bot]' || !REVIEW_MARKER.test(review.body)) continue;
+    if (review.user?.login !== 'github-actions[bot]' || !hasReviewMarker(review.body)) continue;
     const count = review.body.match(/<!-- fla-threads:(\d+) -->/) || review.body.match(/AI 行评 (\d+) 条/);
-    if (!count || !review.node_id) throw new Error('DeepSeek 检视记录不完整，无法核对行评。');
+    if (!count || !review.node_id) throw new Error('code-review 检视记录不完整，无法核对行评。');
     if (Number(count[1])) expected.set(review.node_id, Number(count[1]));
   }
   return expected;
 }
 
 async function checkThreads({ github, context, pr, reviews, allowedOwners }) {
-  if (!REVIEW_TARGETS.has(pr.base.ref)) return '';
+  if (!isReviewTarget(pr.base.ref)) return '';
   const expected = operatorReviews(reviews);
   if (!expected.size) return '';
   const owners = new Set(allowedOwners.map(normalizeLogin));
@@ -157,7 +169,7 @@ async function checkThreads({ github, context, pr, reviews, allowedOwners }) {
       }`, { ...context.repo, number: pr.number, cursor });
     const pull = repository.pullRequest;
     if (pull.headRefOid !== pr.head.sha || pull.baseRefName !== pr.base.ref) {
-      throw new Error('核对 DeepSeek 行评时 PR 已变化，请重新检查。');
+      throw new Error('核对 code-review 行评时 PR 已变化，请重新检查。');
     }
     const { nodes, pageInfo } = pull.reviewThreads;
     for (const thread of nodes) {
@@ -166,13 +178,13 @@ async function checkThreads({ github, context, pr, reviews, allowedOwners }) {
       expected.set(id, expected.get(id) - 1);
       if (thread.isResolved !== true || !owners.has(normalizeLogin(thread.resolvedBy?.login))) blocked++;
     }
-    if (pageInfo.hasNextPage && !pageInfo.endCursor) throw new Error('DeepSeek 行评分页信息不完整。');
+    if (pageInfo.hasNextPage && !pageInfo.endCursor) throw new Error('code-review 行评分页信息不完整。');
     cursor = pageInfo.hasNextPage ? pageInfo.endCursor : null;
   } while (cursor);
   if ([...expected.values()].some(count => count !== 0)) {
-    throw new Error('DeepSeek 行评数量不符，无法确认所有讨论均已解决。');
+    throw new Error('code-review 行评数量不符，无法确认所有讨论均已解决。');
   }
-  return blocked ? `DeepSeek 有 ${blocked} 条行评须由目标分支 Code Owner 点「已解决」。他人已解决的请先重新打开。` : '';
+  return blocked ? `code-review 有 ${blocked} 条行评须由目标分支 Code Owner 点「已解决」。他人已解决的请先重新打开。` : '';
 }
 
 async function evaluatePullRequest({ github, context, core, pullNumber, previous }) {
@@ -305,12 +317,13 @@ async function refreshDiscussions({ github, context, core }) {
       }`, { ...context.repo, cursor, status: STATUS_CONTEXT });
     const { nodes, pageInfo } = repository.pullRequests;
     for (const pr of nodes) {
-      if (!REVIEW_TARGETS.has(pr.baseRefName)) continue;
+      if (!isReviewTarget(pr.baseRefName)) continue;
       const previous = pr.commits.nodes[0]?.commit.status?.context;
       const marked = pr.reviews.nodes.some(review =>
         ['github-actions', 'github-actions[bot]'].includes(review.author?.login) &&
-        REVIEW_MARKER.test(review.body) && !review.body.includes('<!-- fla-threads:0 -->'));
-      if (!marked && !pr.reviews.pageInfo.hasNextPage && !previous?.description?.includes('DeepSeek')) continue;
+        hasReviewMarker(review.body) && !review.body.includes('<!-- fla-threads:0 -->'));
+      // Also refresh pending statuses written before the rename to code-review.
+      if (!marked && !pr.reviews.pageInfo.hasNextPage && !/code-review|DeepSeek/.test(previous?.description)) continue;
       try {
         await evaluatePullRequest({ github, context, core, pullNumber: pr.number, previous });
       } catch (error) {
