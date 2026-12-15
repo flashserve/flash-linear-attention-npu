@@ -67,7 +67,8 @@ __aicore__ inline bool ValidContract(const __gm__ FlashGdnFwdTilingData &t)
 
 __aicore__ inline void PrepareFullDomain(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR user,
                                        GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta,
-                                       GM_ADDR cu, GM_ADDR indices)
+                                       GM_ADDR cu, GM_ADDR indices,
+                                       uint32_t tailChunks = 0, uint32_t firstCore = 0)
 {
     const auto &p = t.prepareTiling;
     GdnUnifiedPrepare::Args args{};
@@ -99,13 +100,13 @@ __aicore__ inline void PrepareFullDomain(const __gm__ FlashGdnFwdTilingData &t, 
     // 与独立 Prepare 相同：有效 FP32 beta、自然对数增量 g、无额外激活或归一化。
     constexpr bool vectorSolve32 = true;
     if (t.tokenMajorMask == 24) {
-        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 0, false, true, true, vectorSolve32>(args);
+        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 0, false, true, true, vectorSolve32>(args, tailChunks, firstCore);
     } else if ((t.tokenMajorMask & 30) == 30) {
-        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 1, false, true, true, vectorSolve32>(args);
+        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 1, false, true, true, vectorSolve32>(args, tailChunks, firstCore);
     } else if ((t.tokenMajorMask & 6) == 6) {
-        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 1, false, false, true, vectorSolve32>(args);
+        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 1, false, false, true, vectorSolve32>(args, tailChunks, firstCore);
     } else {
-        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 0, false, false, true, vectorSolve32>(args);
+        GdnUnifiedPrepare::Run<bfloat16_t, false, 128, kChunkSize, 0, false, false, true, vectorSolve32>(args, tailChunks, firstCore);
     }
 }
 
@@ -185,6 +186,7 @@ __aicore__ inline void StoreEmptyStates(const __gm__ FlashGdnFwdTilingData &t, G
 // 将 O 整段实际工作区的第一个槽平移到该空段，保留全物理核步长。
 struct OutputPrefix {
     uint32_t firstCore{0};
+    uint32_t latePrepare{0};
     uint32_t count{0};
     uint32_t total{0};
     uint64_t shift{0};
@@ -217,6 +219,13 @@ __aicore__ inline OutputPrefix PlanOutputPrefix(const __gm__ FlashGdnFwdTilingDa
     p.count = static_cast<uint32_t>(prefix);
     p.total = static_cast<uint32_t>(chunks);
     p.shift = static_cast<uint64_t>(h.kDecayWorkspaceOffset - o.vWorkspaceOffset);
+    // H 的首段还会预取第 prefix 块，至少要先生产 prefix+1 个块。
+    // Prepare 使用首段 scratch；有效范围需完全落在 H 首个工作槽之前。
+    if (h.vWorkspaceOffset >= 0 && t.prepareTiling.userWorkspaceBytes <= static_cast<uint64_t>(h.vWorkspaceOffset)) {
+        const uint64_t limit = chunks - prefix - 1;
+        const uint64_t budget = t.batch * prefix * idle / cores;
+        p.latePrepare = static_cast<uint32_t>(budget < limit ? budget : limit);
+    }
     return p;
 }
 
@@ -243,12 +252,13 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR b
     GM_ADDR vForPrepare = (copies & 4) ? user + t.vOffset : v;
     GM_ADDR gHead = (copies & 8) ? user + t.rawGOffset : g;
     GM_ADDR betaHead = (copies & 16) ? user + t.betaOffset : beta;
-    PrepareFullDomain(t, user, q, kForPrepare, vForPrepare, gHead, betaHead, cuSeqlens, indices);
+    const OutputPrefix prefix = PlanOutputPrefix(t);
+    PrepareFullDomain(t, user, q, kForPrepare, vForPrepare, gHead, betaHead, cuSeqlens, indices,
+                      prefix.latePrepare);
     if (t.stageLimit == 1) { AscendC::PipeBarrier<PIPE_ALL>(); return; }
     FinishStage();
     if (t.hasEmptySequences) StoreEmptyStates(t, cuSeqlens, initialState, finalState);
     GM_ADDR betaForH = (t.tokenMajorMask & 16) ? user + t.betaOffset : beta;
-    const OutputPrefix prefix = PlanOutputPrefix(t);
     StateFullDomain(t, user, k, vForPrepare, betaForH, t.tokenMajorMask & ~copies & ~uint64_t{16},
                     cuSeqlens, indices, initialState, finalState, prefix.count);
     if (t.stageLimit == 2) { AscendC::PipeBarrier<PIPE_ALL>(); return; }
@@ -258,6 +268,12 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR b
         if (group >= prefix.firstCore) {
             // 本组已完成 H 事件回收，其他组的状态仍在各自 UB 中。
             AscendC::PipeBarrier<PIPE_ALL>();
+            if (prefix.latePrepare) {
+                PrepareFullDomain(t, user, q, kForPrepare, vForPrepare, gHead, betaHead, cuSeqlens, indices,
+                                  prefix.latePrepare, prefix.firstCore);
+            }
+            // 与正在执行 H 的活跃组会合。之后 H 可读全部尾段，O 可读全部前缀。
+            AscendC::SyncAll<false>();
             OutputFullDomain(t, user, q, k, cuSeqlens, indices, output, 0, prefix.count,
                              prefix.firstCore, user + t.scratchOffset + prefix.shift);
         }

@@ -2169,10 +2169,9 @@ public:
             uint32_t currStage = 0; // 0: C1, 1: C2
             blockMmadWH.preSetFlags();
             if constexpr (VDECAY_RESIDUAL_) {
-                if (publishChunks != 0) {
-                    // 调用方保证定长、只有一批状态链且P小于每条链的chunk数。
-                    // 闲核跳过计算，仍与全部活跃核共同到达这一次发布同步。
-                    if (cubeBlockScheduler.isRunning) {
+                if (publishChunks != 0 && cubeBlockScheduler.isRunning) {
+                    // 空闲组只完成 H 初态同步及事件回收，补算 Prepare 尾段后在外层参与发布。
+                    {
                         for (uint32_t published = 0; published < publishChunks; ++published) {
                             ProcessCubeStage1(blockMmadWH, wLayout, hLayout, vLayout);
                             ProcessCubeStage2(blockMmadKV, blockMmadKVVFirst, kLayout, vworkLayout, hworkLayout, kStride);
@@ -2309,10 +2308,9 @@ public:
 
             uint32_t currStage = 0; // 0: V1, 1: V2
             if constexpr (VDECAY_RESIDUAL_) {
-                if (publishChunks != 0) {
-                    // 调用方保证定长、只有一批状态链且P小于每条链的chunk数。
-                    // 闲核跳过计算，仍与全部活跃核共同到达这一次发布同步。
-                    if (vecBlockScheduler.isRunning) {
+                if (publishChunks != 0 && vecBlockScheduler.isRunning) {
+                    // 空闲组只完成 H 初态同步及事件回收，补算 Prepare 尾段后在外层参与发布。
+                    {
                         for (uint32_t published = 0; published < publishChunks; ++published) {
                             ProcessVectorStage1(epilogueGDNFwdHVnew, betaRowStride);
                             ProcessVectorStage2(epilogueGDNFwdHUpdate);

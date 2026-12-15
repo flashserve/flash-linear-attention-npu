@@ -160,7 +160,7 @@ public:
 
 template <typename InputT, bool Prepared, int V, int BT, int QkvLayout, bool QkNorm = false,
           bool RawBthPrefix = false, bool UOutputFp32 = false, bool VectorSolve32 = false>
-__aicore__ inline void Run(const Args &args)
+__aicore__ inline void Run(const Args &args, uint32_t tailChunks = 0, uint32_t firstCore = 0)
 {
     static_assert(!VectorSolve32 || (BT == 32 && UOutputFp32), "Vector Solve requires FlashGDN BT32");
     static_assert(sizeof(InputT) == 2, "GDN preserves its FP16/BF16 intermediate rounding");
@@ -174,8 +174,15 @@ __aicore__ inline void Run(const Args &args)
     constexpr uint32_t Window = kHeadsPerWindow;
     const uint64_t g = args.hv / args.hk;
     const auto p = MakeWorkspaceLayout(BT, V, g);
-    const uint64_t total = WorkItems(args.batch, args.nt, args.hk, g, BT);
-    const uint64_t group = GroupId();
+    uint64_t total = WorkItems(args.batch, args.nt, args.hk, g, BT);
+    uint64_t group = GroupId();
+    const uint64_t step = GetBlockNum() - firstCore;
+    if constexpr (VectorSolve32) {
+        // 只切最后一个 batch 的完整 chunk。保持绝对 work 编号、batch stride 和物理核槽。
+        const uint64_t tail = static_cast<uint64_t>(tailChunks) * CeilDiv(args.hk, p.hkPerTask);
+        if (firstCore != 0) group = total - tail + (group - firstCore);
+        else total -= tail;
+    }
     if (group >= total) return; // 空物理组不建立资源、不 seed、不等待集合。
     Resources owner(Cube<InputT, V, BT, QkvLayout, UOutputFp32, VectorSolve32>::kCSlots); // 跨 task/wave 仅此一个资源拥有者。
     if ASCEND_IS_AIC {
@@ -185,12 +192,11 @@ __aicore__ inline void Run(const Args &args)
         CrossCoreSetFlag<0x2, PIPE_MTE2>(6);
         CrossCoreSetFlag<0x2, PIPE_MTE2>(7);
         uint64_t wave = 0;
-        const uint64_t step = GetBlockNum();
-        ScoreLookahead<InputT, Prepared, V, BT, UOutputFp32, VectorSolve32> lookahead(args, p, step, step < total - group);
+        ScoreLookahead<InputT, Prepared, V, BT, UOutputFp32, VectorSolve32> lookahead(args, p, GetBlockNum(), step < total - group);
         bool primed = false;
         uint64_t pendingWork = 0;
         Chunk pendingChunk{};
-        for (uint64_t work = group; work < total; work += GetBlockNum()) {
+        for (uint64_t work = group; work < total; work += step) {
             const bool fromPending = primed && pendingWork == work;
             const Chunk c = fromPending ? pendingChunk : Decode<BT>(args, work, p.hkPerTask);
             primed = false;
@@ -276,7 +282,7 @@ __aicore__ inline void Run(const Args &args)
     if ASCEND_IS_AIV {
         Vector<InputT, Prepared, V, BT, QkvLayout, QkNorm, RawBthPrefix, VectorSolve32> vector(owner, args, p);
         uint64_t wave = 0;
-        for (uint64_t work = group; work < total; work += GetBlockNum()) {
+        for (uint64_t work = group; work < total; work += step) {
             const Chunk c = Decode<BT>(args, work, p.hkPerTask);
             if (c.valid == 0) continue;
             if constexpr (QkNorm) {
