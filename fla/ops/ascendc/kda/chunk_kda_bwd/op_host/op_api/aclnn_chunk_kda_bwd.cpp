@@ -150,7 +150,6 @@ bool CopyGradient(const aclTensor *source, const aclTensor *target, aclOpExecuto
 } // namespace
 
 #ifdef KDA_BWD_STAGES_ARCH22
-#include "chunk_kda_bwd_views.h"
 #include "chunk_kda_bwd_general.h"
 #endif
 
