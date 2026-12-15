@@ -12,7 +12,7 @@ kernel 入口在 `__NPU_ARCH__ == 9201` 时选择 arch92 的 MIX 1:1。arch35 �
 
 ### 任务与分核
 
-一个任务处理一个序列的一个 chunk 和一个 value head。令 `G=HV/HK`（1～16 的整数），则 `hk=hv/G`（整除）。任务按 `workId = chunkIdx × HV + hv` 连续编号。定长时 `numChunks = B × ceil(T / chunkSize)`，变长时取 chunk 索引表的行数。host 按平台核数设置 blockDim。令 `N = numChunks × HV`，`q = N / blockDim`（整除），`r = N % blockDim`。核 i 从 `i × q + min(i, r)` 起处理连续任务，前 r 个核各处理 q+1 个，其余核各处理 q 个。
+一个任务处理一个序列的一个 chunk 和一个 value head。令 `G=HV/HK`（1～16 的整数），则 `hk=hv/G`（整除）。任务按 `workId = chunkIdx × HV + hv` 连续编号。定长时 `numChunks = B × ceil(T / chunkSize)`。变长时，一维数组 `chunk_indices` 按 `(seqIdx, localChunk)` 成对存储序列编号和序列内的 chunk 编号。每对索引对应一个 chunk，因此 `numChunks = len(chunk_indices) / 2`。host 按平台核数设置 blockDim。令 `N = numChunks × HV`，`q = N / blockDim`（整除），`r = N % blockDim`。核 i 从 `i × q + min(i, r)` 起处理连续任务，前 r 个核各处理 q+1 个，其余核各处理 q 个。
 
 核内从分到的首个任务起，每包最多处理同一 chunk 的三个连续 hv，在 chunk 末尾或本核区间末尾截短。槽号从 0 开始，AIC 和 AIV 按相同顺序遍历有效槽。例如 B=4、T=512、chunkSize=64、HV=8、HK=2 时，共 32 个 chunk、256 个任务。64 核各处理 4 个任务，偶数核负责对应 chunk 的 hv 0～3，奇数核负责 hv 4～7，每核依次执行 3 槽包和 1 槽包。变长模式按索引表确定序列、起始 token 和有效行数 M，块内计算宽度仍为 64 行。
 
