@@ -18,8 +18,8 @@ BASE_IDS = (
     705, 722, 885, 891, 1007, 1035, 1041, 1100, 1134, 1137, 1143, 1359, 1377, 1456, 1508, 1595, 1629,
     1683, 1728, 1764, 1838, 1945, 1961, 1976, 1994, 2035, 2046, 2122, 2154, 2167, 2213, 2260, 2327, 2374, 2389,
 )
-# G=5 needs the pinned 2501 as well as external L2 with gate off/on (2503/2509).
-SMOKE_IDS = BASE_IDS + tuple(range(2400, 2416)) + (2416, 2451, 2479, 2501, 2503, 2509, 2533, 2544, 2578, 2588)
+# The A5 smoke set stops at G=4 for 26.11.0. Keep higher ratios in the full replay.
+SMOKE_IDS = BASE_IDS + tuple(range(2400, 2416))
 
 # A5 ATK 26.11.11 full replay on 2026-12-09 (FLA 79a52793, tests a010bc87).
 # Replay the historical IDs with the same input policy as the current smoke set.

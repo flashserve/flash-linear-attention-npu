@@ -17,7 +17,11 @@ PROFILES = {"arch22": gen_solve_tri_a2, "arch35": gen_solve_tri}
 
 def accuracy_cases(arch):
     upstream = PROFILES[arch]
-    cases = [upstream._case_json(i, spec) for i, spec in enumerate(upstream.iter_profiles())]
+    # A2 double-benchmark smoke covers only the 64-wide path. Preserve the upstream IDs and seeds.
+    cases = [
+        upstream._case_json(i, spec) for i, spec in enumerate(upstream.iter_profiles())
+        if arch != "arch22" or spec["chunk_size"] == 64
+    ]
     return double_benchmark_cases(cases)
 
 

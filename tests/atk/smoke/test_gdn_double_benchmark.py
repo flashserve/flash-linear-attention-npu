@@ -125,18 +125,18 @@ class DoubleBenchmarkTests(unittest.TestCase):
 
     def test_solve_a2_empty_sequences(self):
         ref = load(SOLVE)
-        spec = dict(soc="ascend910b", layout="tnd", B=1, H=1, T=17, chunk_size=16,
-                    seed=20260817, dtype="bf16", seqlens=[0, 16, 0, 1, 0])
+        spec = dict(soc="ascend910b", layout="tnd", B=1, H=1, T=65, chunk_size=64,
+                    seed=20260817, dtype="bf16", seqlens=[0, 64, 0, 1, 0])
         inputs = ref.build_inputs(spec, torch.device("cpu"))
-        self.assertEqual(inputs["cu_seqlens"], [0, 0, 16, 16, 17, 17])
+        self.assertEqual(inputs["cu_seqlens"], [0, 0, 64, 64, 65, 65])
         self.assertEqual(inputs["chunk_indices"], [1, 0, 3, 0])
         for high in (False, True):
             result, = dispatch(ref, spec, high)
             self.assertEqual(result.dtype, torch.float64 if high else torch.bfloat16)
             self.assertEqual(result[-1, 0, 0].item(), 1)
             self.assertFalse(result[-1, 0, 1:].count_nonzero())
-        for invalid in (dict(soc="ascend950"), dict(seqlens=[-1, 18]),
-                        dict(seqlens=[0, 16]), dict(T=0, seqlens=[0, 0])):
+        for invalid in (dict(soc="ascend950"), dict(seqlens=[-1, 66]),
+                        dict(seqlens=[0, 64]), dict(T=0, seqlens=[0, 0])):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 ref.build_inputs({**spec, **invalid}, torch.device("cpu"))
 

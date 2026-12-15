@@ -7,8 +7,22 @@
 GDN 前向、Prepare 在 A5 上守护，SolveTri 在 A2 和 A5 上守护。
 A5 的 `chunk_gated_delta_rule_fwd` 登记 30 条，`chunk_kda_fwd_fused` 登记 212 条。
 原始输入来源、种子和 CPU 双标杆适配见[标杆与用例来源](BASELINES.md)。
-GDN Prepare 在 A5 登记 82 条。SolveTri 在 A2 登记 208 条，在 A5 登记 200 条。
-`chunk_kda_bwd_recompute` 的 A5 套件共 711 条，仍保持禁用。
+GDN Prepare 在 A5 登记 72 条。SolveTri 在 A2 登记 58 条，在 A5 登记 200 条。
+`chunk_kda_bwd_recompute` 在 A2 和 A5 均启用。A5 的 [6 组用例](cases/chunk_kda_bwd_recompute/arch35/cases.json) 共 709 条，含前向重建的 198 条和其他 5 组的 511 条。输入生成和未纳入的 ID 见[复测记录](BASELINES.md#a5-recompute-守护输入)。
+
+### A5 与 26.11.0 的兼容范围
+
+下列五组按 26.11.0（`cf3db2b`）对应入口的规格登记。要求 HK、HV 为正，HV 能被 HK 整除且比值在 1 到 4 之间。其他版本或其他执行路径按各自的接口约束选例。
+
+| 用例组 | 保留条数 | 移出条数 |
+|---|---:|---:|
+| `chunk_fwd_o-A5-prior-200-bf16` | 64 | 101 |
+| `chunk_gated_delta_rule_bwd-A5-upstream` | 32 | 96 |
+| `chunk_gated_delta_rule_bwd_finalize-A5-upstream` | 16 | 48 |
+| `chunk_gated_delta_rule_fwd_prepare-arch35-upstream` | 72 | 10 |
+| `chunk_gdn_bwd_intra-A5-upstream` | 32 | 96 |
+
+`chunk_fwd_o` 的另外五组保持原样，A5 共保留 410 条。移出的用例在 26.11.0 上触发参数校验，没有精度结果。主线支持的更大头数比可在相应版本单独回放，不能据此推断其他入口的上限。
 
 ## GDN Prepare 和 SolveTri 手动复测
 
@@ -16,7 +30,7 @@ GDN Prepare 在 A5 登记 82 条。SolveTri 在 A2 登记 208 条，在 A5 登�
 
 ### A2 SolveTri
 
-从 [A2 独立生成器](../solve_tri/gen_solve_tri_a2.py) 重建 [208 条双标杆用例](cases/solve_tri/arch22/cases.json)。ID 200–205 包含混合空序列，ID 206–207 覆盖 8193 个 token 的长序列。验证记录见 [A2 测试说明](../solve_tri/README_A2.md)。
+从 [A2 独立生成器](../solve_tri/gen_solve_tri_a2.py) 重建 [58 条双标杆用例](cases/solve_tri/arch22/cases.json)。A2 的 26.11.0 双标杆守护只选择 `chunk_size=64` 的输入，沿用独立清单的原始 ID 和种子。A5 的 200 条保持不变。ID 200–205 包含混合空序列，ID 206–207 覆盖 8193 个 token 的长序列。验证记录见 [A2 测试说明](../solve_tri/README_A2.md)。
 
 ```bash
 dir=tests/atk/smoke/cases/solve_tri
@@ -34,7 +48,7 @@ python3 tests/atk/smoke/run.py run --op solve_tri --platform arch22 --device 0
 
 12 月 9 日归档使用 FLA `79a52793`、测试代码 `a010bc87` 和 ATK 26.11.11。Prepare 的 308 个超差 ID 中，302 个涉及 A，7 个涉及 `g_cumsum`，ID 891 同时涉及两者。SolveTri 的 139 个超差 ID 均涉及逆矩阵输出。
 
-**12 月 13 日 A5 复测**使用 CANN 9.2.0、ATK 26.11.11 和此前安装的 FLA wheel（源码基线 `79a52793`）。下表按当前清单的 ID 统计，五轮合计包含重复执行。两组均未复用 CPU 缓存。
+**12 月 13 日 A5 复测**使用 CANN 9.2.0、ATK 26.11.11 和此前安装的 FLA wheel（源码基线 `79a52793`）。下表按当次清单的 ID 统计，五轮合计包含重复执行。两组均未复用 CPU 缓存。
 
 | 算子 | 每轮通过 / 执行 | 五轮合计 | 历史超差 ID 复测 |
 |---|---:|---:|---|
@@ -43,7 +57,7 @@ python3 tests/atk/smoke/run.py run --op solve_tri --platform arch22 --device 0
 
 Prepare 将核外 Q/K 归一化统一放在 CPU 上完成，核外 gate 使用非正的 log-gate。历史 ID 和种子保留，核外 gate 张量已改变，不能据此认定旧输入的超差已修复。SolveTri 使用 PR #1579 的 `54258c3a` 测试代码，五轮逐例误差指标一致。以上为已有 wheel 的定向复测，最新构建的结果以对应提交的 NPU CI 为准。
 
-两个 `suite.json` 均设置 `"A5": true`，命中变更时执行 Prepare 82 条、SolveTri 200 条。下列命令可在仓库根目录重建清单、核对内容并复测单条用例。去掉 `--case-id 0` 可运行整组。
+两个 `suite.json` 均设置 `"A5": true`，命中变更时执行 Prepare 72 条、SolveTri 200 条。下列命令可在仓库根目录重建清单、核对内容并复测单条用例。去掉 `--case-id 0` 可运行整组。
 
 ```bash
 for op in chunk_gated_delta_rule_fwd_prepare solve_tri; do
@@ -54,22 +68,21 @@ for op in chunk_gated_delta_rule_fwd_prepare solve_tri; do
 done
 ```
 
-### GDN Prepare 的 82 条冒烟用例
+### GDN Prepare 的 72 条冒烟用例
 
-按 [ATK PR 63](https://gitcode.com/Ascend/ATK/pull/63) 的 `atk-quality-guard` 流程，先把组中的用例展开成 ATK 列表，用 `smart`、seed 42 选出 ID 1456。两个形状为 `[1]` 的张量仅用于标记精度。再按 [case_spec 覆盖规则](test_prepare_smoke.py) 从原始 2608 条中选例。
+按 [ATK PR 63](https://gitcode.com/Ascend/ATK/pull/63) 的 `atk-quality-guard` 流程，先把组中的用例展开成 ATK 列表，用 `smart`、seed 42 选出 ID 1456。两个形状为 `[1]` 的张量仅用于标记精度。再按 [case_spec 覆盖规则](test_prepare_smoke.py) 从原始 2608 条中筛选规格内用例，并只统计这些用例可覆盖的目标。
 
 核内 gate 开启时，算子接收原始 logits。关闭时，接口接收 log-gate，按[模型示例](../../../examples/flash_gated_delta_rule.py)约束为非正。两路均用 `seed + 4` 生成标准差为 0.2 的正态样本 x，量化到 g 的声明类型。核外只调整符号，保留幅值。DUT 和两路 CPU 标杆使用同样的规则。
 
 | 核内 gate | case_spec.g_distribution | 传入 g | FP32 | BF16 |
 |---|---|---|---:|---:|
-| 关闭 | `negative_half_normal` | `-abs(x)` | 33 | 9 |
-| 开启 | `normal` | `x` | 33 | 7 |
+| 关闭 | `negative_half_normal` | `-abs(x)` | 28 | 9 |
+| 开启 | `normal` | `x` | 28 | 7 |
 
 | 选取范围 | 条数 | 覆盖要求 |
 |---|---:|---|
-| FP32 门控，HV/HK ≤ 4 | 56 | 覆盖 50 种形状、48 组开关和下表前四行的 8 个联合场景 |
+| FP32 门控，HV/HK ≤ 4 | 56 | 覆盖 50 种形状、48 组开关和下表的 8 个联合场景 |
 | BF16 门控 | 16 | 保留已有的 16 种混合输入组合 |
-| HV/HK > 4 | 10 | 4 种形状均覆盖 `output_a` 开和关。G=5 保留 2501，另测 2503、2509 |
 
 历史 A 超差集中在 `output_a=True` 且 `use_qk_l2norm_in_kernel=False`。要求同一条用例同时满足这两个条件、指定的形状特征和核内 gate 开关。尾块按每段实际长度判定。
 
@@ -79,15 +92,14 @@ done
 | B=4 | 591 | 586 |
 | HK 为奇数 | 627 | 705 |
 | 变长序列含尾块 | 1035 | 1041 |
-| G=HV/HK=5 | 2503 | 2509 |
 
-原 75 条只命中上表的 1041。调整后保留原 338 个场景和 21 个指定历史 ID 的配置，加上表中 10 个场景和 4 个 gate 分布与 dtype 组合，共命中 373 个目标。普通形状中，12 个指定的 A 超差样例已各占一组核外 L2 且输出 A 的开关组合。表中前四行的 8 个场景在当前矩阵中互斥，且都要重复这些开关，所以至少需要 48+8 条。其余两类与普通形状互斥，合计至少 56+16+10 条。覆盖规则没有穷举形状和开关的全部组合。
+当前 72 条命中规格内的全部 352 个目标，每条至少独立覆盖一个目标。原清单中 10 条 HV/HK 大于 4 的用例只在支持该规格的版本上回放。历史回归与全量清单保留原有 ID。
 
 [CPU 数值覆盖测试](test_gdn_double_benchmark.py) 逐条核对量化后 g 的符号、幅值和可选门控参数。对 1035 和 1041，逐段检查 FP64 A 的有效严格下三角同时含有 `0 < |A| ≤ 1e-5` 和 `|A| ≥ 1e-2` 的元素。以上阈值只用于确认样本分布，ATK 精度判据保持不变。
 
-2026-12-13 在 A5 上用同一 FLA wheel 和 ATK 26.11.11 复测。调整前核外 g 正负混合，891、1683、1838、1945、1961、2213、2501 的 `g_cumsum` 超差。按符号约束更新后，全量 2608 条和独立回归 308 条均通过，重叠 ID 的逐输出精度指标一致。82 条冒烟用例在 4 张卡上累计执行 5 轮，每轮 631 个输出全部通过，各轮精度指标一致。
+2026-12-13 在 A5 上用同一 FLA wheel 和 ATK 26.11.11 复测。调整前核外 g 正负混合，891、1683、1838、1945、1961、2213、2501 的 `g_cumsum` 超差。按符号约束更新后，全量 2608 条和独立回归 308 条均通过，重叠 ID 的逐输出精度指标一致。当时的 82 条冒烟用例在 4 张卡上累计执行 5 轮，每轮 631 个输出全部通过，各轮精度指标一致。
 
-`regression` 按 12 月 9 日的 308 个失败 ID 选例，`full` 保留全部 2608 个 ID。两者均使用当前符号规则，核外 g 与历史张量不同。需要原始输入时使用当时的执行器与清单。以下命令输出到临时目录，保留已登记的 82 条清单。清单生成和参数覆盖检查只依赖 Python 标准库。
+以下两个扩展集包含 HV/HK 大于 4 的输入，执行前须确认被测版本支持。`regression` 按 12 月 9 日的 308 个失败 ID 选例，`full` 保留全部 2608 个 ID。两者均使用当前符号规则，核外 g 与历史张量不同。需要原始输入时使用当时的执行器与清单。以下命令输出到临时目录，保留已登记的 72 条清单。清单生成和参数覆盖检查只依赖 Python 标准库。
 
 ```bash
 op=chunk_gated_delta_rule_fwd_prepare

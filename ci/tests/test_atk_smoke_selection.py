@@ -52,6 +52,43 @@ class AtkSmokeSelectionTests(unittest.TestCase):
                                     self.assertEqual(values["soc"], soc)
                                     self.assertEqual(json.loads(values["case_spec"])["soc"], soc)
 
+    def test_solve_tri_a2_smoke_keeps_original_chunk64_cases(self):
+        upstream = json.loads((SMOKE.parent / "solve_tri/atk_solve_tri_a2.json").read_bytes())
+        group, = json.loads((SMOKE / "cases/solve_tri/arch22/cases.json").read_bytes())
+
+        def chunk_size(case):
+            raw = next(item["range_values"] for item in case["inputs"] if item["name"] == "case_spec")
+            return json.loads(raw)["chunk_size"]
+
+        expected = [c for c in upstream if chunk_size(c) == 64]
+        self.assertEqual(len(expected), 58)
+        self.assertEqual(group["count"], len(expected))
+        for actual, original in zip(group["cases"], expected, strict=True):
+            for key in ("id", "default_seed", "inputs"):
+                self.assertEqual(actual[key], original[key])
+
+    def test_a5_release_head_ratios_on_constrained_groups(self):
+        # Other routes, including other ChunkFwdO groups, have different contracts.
+        groups = {
+            "chunk_fwd_o": "A5-prior-200-bf16",
+            "chunk_gated_delta_rule_bwd": "A5-upstream",
+            "chunk_gated_delta_rule_bwd_finalize": "A5-upstream",
+            "chunk_gated_delta_rule_fwd_prepare": "arch35-upstream",
+            "chunk_gdn_bwd_intra": "A5-upstream",
+        }
+        for op, suffix in groups.items():
+            with self.subTest(op=op):
+                data = json.loads((SMOKE / "cases" / op / "arch35/cases.json").read_bytes())
+                group, = [g for g in data if g["group"] == f"{op}-{suffix}"]
+                ratios = set()
+                for case in group["cases"]:
+                    spec = json.loads(next(i["range_values"] for i in case["inputs"] if i["name"] == "case_spec"))
+                    hk, hv = spec["HK"], spec["HV"]
+                    self.assertGreater(hk, 0)
+                    self.assertEqual(hv % hk, 0)
+                    ratios.add(hv // hk)
+                self.assertTrue({1, 4} <= ratios <= {1, 2, 3, 4})
+
     def test_merge_both_platforms_use_the_shared_accuracy_manifest(self):
         runner = runpy.run_path(str(SMOKE / "run.py"))
         op = "merge_fwd_bwd_kernel"
@@ -102,14 +139,26 @@ class AtkSmokeSelectionTests(unittest.TestCase):
                     group, = (g for g in groups if g["group"] == f"{op}-{platform}-cv200")
                     cases = group["cases"]
                     platform_cases[platform] = cases
-                    self.assertEqual([case["id"] for case in cases], list(range(200)))
+                    a5_recompute = op == "chunk_kda_bwd_recompute" and platform == "A5"
+                    omitted = {72, 92} if a5_recompute else set()
+                    self.assertEqual([case["id"] for case in cases], [i for i in range(200) if i not in omitted])
+                    self.assertEqual(group["count"], len(cases))
                     self.assertEqual(group["output"], "native")
                     self.assertTrue(group["require_fp64_golden"])
                     self.assertTrue(all("cv_fused_double_benchmark" in c["standard"]["acc"] for c in cases))
                     if op == "chunk_fwd_h":
                         self.assertEqual(cases, generator["_payloads"](generator["build_accuracy_specs"]()))
-                    else:
-                        for case in cases:
-                            spec = next(i["range_values"] for i in case["inputs"] if i["name"] == "case_spec")
-                            self.assertEqual(json.loads(spec), generator["_spec"](case["id"]))
-            self.assertEqual(platform_cases["A2"], platform_cases["A5"])
+                        continue
+                    if a5_recompute:
+                        self.assertEqual(cases, generator["build_a5_cv_cases"](platform_cases["A2"]))
+                        self.assertEqual(sum(g["count"] for g in groups), 709)
+                        self.assertTrue(json.loads((folder / "suite.json").read_bytes())["platforms"]["A5"])
+                    for case in cases:
+                        field = next(i for i in case["inputs"] if i["name"] == "case_spec")
+                        spec = json.loads(field["range_values"])
+                        if a5_recompute:
+                            self.assertEqual(spec.pop("checkpoint"), "forward_triangular")
+                            self.assertIn(spec.pop("exp_budget"), (3.0, 6.0, 9.0, 10.5))
+                        self.assertEqual(spec, generator["_spec"](case["id"]))
+            if op == "chunk_fwd_h":
+                self.assertEqual(platform_cases["A2"], platform_cases["A5"])
