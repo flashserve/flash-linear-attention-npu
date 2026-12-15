@@ -13,6 +13,7 @@
 #include "../../../chunk_kda_bwd_finalize/op_host/op_api/chunk_kda_bwd_finalize.h"
 #include "../../../chunk_kda_bwd_recompute/op_host/op_api/chunk_kda_bwd_recompute.h"
 #include "../../../../gdn/chunk_gdn_fwd/chunk_fwd_h/op_host/op_api/chunk_fwd_h.h"
+#include "../../../../gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd_h/op_host/op_api/chunk_gated_delta_rule_fwd_h.h"
 #include "../../../../gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_host/op_api/chunk_gated_delta_rule_bwd_dhu.h"
 #include "aclnn_kernels/reshape.h"
 #include "aclnn_kernels/transpose.h"
@@ -148,6 +149,10 @@ bool CopyGradient(const aclTensor *source, const aclTensor *target, aclOpExecuto
 
 } // namespace
 
+#ifdef KDA_BWD_STAGES_ARCH22
+#include "chunk_kda_bwd_general.h"
+#endif
+
 extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
     const aclTensor *q, const aclTensor *k, const aclTensor *v,
     const aclTensor *beta, const aclTensor *gk,
@@ -215,6 +220,31 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
             OP_NAME, qRstdOptional == nullptr ? "q_rstd" : "k_rstd");
         return ACLNN_ERR_PARAM_NULLPTR;
     }
+#ifdef KDA_BWD_STAGES_ARCH22
+    const auto &qRouteShape = q->GetViewShape();
+    const auto &vRouteShape = v->GetViewShape();
+    const bool validRank = (qRouteShape.GetDimNum() == 3 || qRouteShape.GetDimNum() == 4) &&
+                           vRouteShape.GetDimNum() == qRouteShape.GetDimNum();
+    const int64_t qRouteDim = validRank ? qRouteShape.GetDim(qRouteShape.GetDimNum() - 1) : -1;
+    const int64_t vRouteDim = validRank ? vRouteShape.GetDim(vRouteShape.GetDimNum() - 1) : -1;
+    const bool hasBoundaryState =
+        initialStateOptional != nullptr || dhtOptional != nullptr || dh0OutOptional != nullptr;
+    const bool hasFp16Input =
+        v->GetDataType() == DataType::DT_FLOAT16 ||
+        beta->GetDataType() == DataType::DT_FLOAT16 ||
+        (rawGOptional != nullptr && rawGOptional->GetDataType() == DataType::DT_FLOAT16);
+    const bool isGeneralRoute = validRank && (
+        (qRouteDim == 256 && vRouteDim == 256) ||
+        (qRouteDim == 64 && vRouteDim == 64) ||
+        (qRouteDim == 128 && vRouteDim == 128 && (hasBoundaryState || !useGateInKernel || hasFp16Input)));
+    if (isGeneralRoute) {
+        return GeneralChunkKdaBwdGetWorkspaceSize(q,k,v,beta,gk,aqk,akk,wOptional,qgOptional,kgOptional,vNewOptional,hOptional,dO,
+            rawGOptional,aLogOptional,dtBiasOptional,initialStateOptional,dhtOptional,cuSeqlensOptional,chunkIndicesOptional,
+            scale,chunkSize,safeGate,useGateInKernel,lowerBound,disableRecompute,useExp2,stateVFirst,qRstdOptional,kRstdOptional,
+            betaEffOptional,layout,useBetaSigmoidInKernel,allowNegEigval,dqOut,dkOut,dvOut,dbOut,dgOut,dh0OutOptional,
+            dAOutOptional,dBiasOutOptional,workspaceSize,executor);
+    }
+#endif
     if (!useGateInKernel) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
             OP_NAME, "useGateInKernel", "false", "use_gate_in_kernel must be true");

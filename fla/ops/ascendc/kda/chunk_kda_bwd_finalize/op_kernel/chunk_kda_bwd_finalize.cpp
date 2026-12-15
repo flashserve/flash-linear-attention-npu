@@ -6,56 +6,10 @@
 // CANN uses this declaration in the generated MIX wrapper.
 #include "lib/matmul_intf.h"
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
-#include "arch92/chunk_kda_bwd_finalize_cube.h"
-#include "arch92/chunk_kda_bwd_finalize_vector.h"
-
-extern "C" __global__ __aicore__ void chunk_kda_bwd_finalize(
-    GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR gk,
-    GM_ADDR rawG, GM_ADDR beta, GM_ADDR aLog, GM_ADDR dtBias,
-    GM_ADDR akk, GM_ADDR vNew, GM_ADDR h, GM_ADDR dh,
-    GM_ADDR dvScan, GM_ADDR dAqk, GM_ADDR dqRaw,
-    GM_ADDR qRstd, GM_ADDR kRstd,
-    GM_ADDR cuSeqlens, GM_ADDR chunkIndices,
-    GM_ADDR dq, GM_ADDR dk, GM_ADDR dv, GM_ADDR dBeta,
-    GM_ADDR dG, GM_ADDR dALog, GM_ADDR dDtBias,
-    GM_ADDR workspace, GM_ADDR tiling)
-{
-    REGISTER_TILING_DEFAULT(KDA::ChunkKdaBwdFinalizeTilingData);
-    GET_TILING_DATA_WITH_STRUCT(KDA::ChunkKdaBwdFinalizeTilingData, tilingData, tiling);
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_1);
-    if (TILING_KEY_IS(1) || TILING_KEY_IS(2) || TILING_KEY_IS(3) || TILING_KEY_IS(4)) {
-        KERNEL_TASK_TYPE(1, KERNEL_TYPE_MIX_AIC_1_1);
-        KERNEL_TASK_TYPE(2, KERNEL_TYPE_MIX_AIC_1_1);
-        KERNEL_TASK_TYPE(3, KERNEL_TYPE_MIX_AIC_1_1);
-        KERNEL_TASK_TYPE(4, KERNEL_TYPE_MIX_AIC_1_1);
-        GM_ADDR userWorkspace = AscendC::GetUserWorkspace(workspace);
-        if ASCEND_IS_AIC {
-            KDA::Arch92::CubeContext ctx;
-            KDA::Arch92::CubeInit(ctx, v, akk, vNew, h, dh, dvScan,
-                cuSeqlens, chunkIndices, userWorkspace, &tilingData);
-            KDA::Arch92::CubeProcess(ctx);
-        }
-        if ASCEND_IS_AIV {
-            // Retire the main arena before Stage12 allocates its 70-KiB arena.
-            AscendC::TPipe pipe;
-            KDA::Arch92::VectorContext ctx;
-            KDA::Arch92::VectorInit(ctx, q, k, v, gk, beta, h, dh,
-                dAqk, dqRaw, qRstd, dq, dv, kRstd, dk, dBeta,
-                rawG, aLog, dtBias, dG, cuSeqlens, chunkIndices,
-                userWorkspace, &tilingData, &pipe);
-            KDA::Arch92::VectorProcess(ctx);
-        }
-        // AIV-only barrier uses downward flag 14; main stages reserve it.
-        AscendC::SyncAll<true>();
-        if ASCEND_IS_AIV {
-            KDA::Arch92::FinalizeStage12(userWorkspace, dALog, dDtBias, tilingData);
-        }
-    }
-}
-
-#elif !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 3510)
+#if !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 3510)
 #include "arch22/chunk_kda_bwd_finalize.h"
+#include "arch22/chunk_kda_bwd_finalize_general_launch.h"
+#include "arch22/pipeline64/public_launch.h"
 
 extern "C" __global__ __aicore__ void chunk_kda_bwd_finalize(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR gk,
@@ -63,15 +17,91 @@ extern "C" __global__ __aicore__ void chunk_kda_bwd_finalize(
     GM_ADDR akk, GM_ADDR vNew, GM_ADDR h, GM_ADDR dh,
     GM_ADDR dvScan, GM_ADDR dAqk, GM_ADDR dqRaw,
     GM_ADDR qRstd, GM_ADDR kRstd,
-    GM_ADDR cuSeqlens, GM_ADDR chunkIndices,
+    GM_ADDR cuSeqlens, GM_ADDR chunkIndices, GM_ADDR partialA, GM_ADDR partialBias,
     GM_ADDR dq, GM_ADDR dk, GM_ADDR dv, GM_ADDR dBeta,
-    GM_ADDR dG, GM_ADDR dALog, GM_ADDR dDtBias,
+    GM_ADDR dG, GM_ADDR dALog, GM_ADDR dDtBias, GM_ADDR partialAOut, GM_ADDR partialBiasOut,
     GM_ADDR workspace, GM_ADDR tiling)
 {
     REGISTER_TILING_DEFAULT(KDA::Arch22::FinalizeTilingData);
     GET_TILING_DATA_WITH_STRUCT(KDA::Arch22::FinalizeTilingData, t, tiling);
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     GM_ADDR userWorkspace = AscendC::GetUserWorkspace(workspace);
+    KERNEL_TASK_TYPE(201,KERNEL_TYPE_AIV_ONLY);
+    KERNEL_TASK_TYPE(202,KERNEL_TYPE_AIV_ONLY);
+    KERNEL_TASK_TYPE(203,KERNEL_TYPE_MIX_AIC_1_2);
+    KERNEL_TASK_TYPE(302,KERNEL_TYPE_MIX_AIC_1_2);
+    if(TILING_KEY_IS(201) || TILING_KEY_IS(202) || TILING_KEY_IS(203) || TILING_KEY_IS(301) || TILING_KEY_IS(302)){
+        KDA::Arch22::GeneralBwdFinalizeBuffers b{};
+        b.qHat=q;b.kHat=k;b.v=v;b.gk=gk;b.betaEff=beta;b.akk=akk;b.vNew=vNew;b.h=h;b.dh=dh;
+        b.dvScan=dvScan;b.dAqk=dAqk;b.dqRaw=dqRaw;b.qRstd=qRstd;b.kRstd=kRstd;
+        b.rawGate=rawG;b.aLog=aLog;b.bias=dtBias;b.dq=dq;b.dk=dk;b.dv=dv;b.dg=dG;b.dbeta=dBeta;
+        if(TILING_KEY_IS(301) || TILING_KEY_IS(302)) {
+            KDA::Arch22::Pipeline64::RunPublicFixed<DTYPE_V,DTYPE_RAW_G,DTYPE_BETA>(
+                b,cuSeqlens,chunkIndices,partialAOut,partialBiasOut,userWorkspace,t);
+            const bool kv256=(t.keyDim==256 && t.valueDim==256);
+            if(!kv256 || t.gateMode) {
+                // All producer groups publish their unique partials before any
+                // AIV begins the per-head reduction. Batch scheduling is set by
+                // the tiling callback; every AIC and AIV enters this barrier.
+                AscendC::SyncAll<false>();
+                if ASCEND_IS_AIV {
+                    AscendC::TPipe reducePipe;
+                    KDA::Arch22::GeneralBwdFinalize<DTYPE_V,DTYPE_RAW_G,DTYPE_BETA> reducer;
+                    reducer.Init(reducePipe);
+                    for(uint32_t head=AscendC::GetBlockIdx();head<t.heads;head+=2*t.pipeline.blocks)
+                        reducer.ReduceParameters(t.chunks,t.heads,head,t.keyDim,
+                            partialAOut,partialBiasOut,dALog,dDtBias);
+                }
+            } else if ASCEND_IS_AIV {
+                AscendC::TPipe zeroPipe;
+                AscendC::TBuf<AscendC::TPosition::VECCALC> zBuf;
+                zeroPipe.InitBuffer(zBuf,1024);
+                auto z=zBuf.Get<float>();
+                AscendC::Duplicate(z,0.f,256);
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                AscendC::GlobalTensor<float> daGm,dbGm;
+                daGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(dALog));
+                dbGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(dDtBias));
+                AscendC::DataCopyExtParams cpBias{1,t.keyDim*4,0,0,0};
+                for(uint32_t head=AscendC::GetBlockIdx();head<t.heads;head+=2*t.pipeline.blocks) {
+                    AscendC::DataCopyPad(dbGm[uint64_t(head)*t.keyDim],z,cpBias);
+                }
+                if(AscendC::GetBlockIdx()==0) {
+                    for(uint32_t h0=0;h0<t.heads;h0+=256) {
+                        const uint32_t n=t.heads-h0<256?t.heads-h0:256;
+                        AscendC::DataCopyExtParams cpA{1,n*4,0,0,0};
+                        AscendC::DataCopyPad(daGm[h0],z,cpA);
+                    }
+                }
+            }
+            return;
+        }
+        if(TILING_KEY_IS(203)) {
+            if ASCEND_IS_AIV {
+                KDA::Arch22::RunGeneralBwdFinalize<DTYPE_V,DTYPE_RAW_G,DTYPE_BETA>(
+                    b,cuSeqlens,chunkIndices,partialA,partialBias,partialAOut,partialBiasOut,
+                    dALog,dDtBias,userWorkspace,t,false,
+                    AscendC::GetBlockIdx(),t.usedCoreNum*2);
+            }
+            // The producer AIVs and their paired AIC all enter the same
+            // proven MIX barrier before any parameter partial is consumed.
+            AscendC::SyncAll<false>();
+            if ASCEND_IS_AIV {
+                AscendC::TPipe reducePipe;
+                KDA::Arch22::GeneralBwdFinalize<DTYPE_V,DTYPE_RAW_G,DTYPE_BETA> reducer;
+                reducer.Init(reducePipe);
+                for(uint32_t head=AscendC::GetBlockIdx();
+                    head<t.heads;head+=t.usedCoreNum*2)
+                    reducer.ReduceParameters(t.chunks,t.heads,head,t.keyDim,
+                        partialAOut,partialBiasOut,dALog,dDtBias);
+            }
+            return;
+        }
+        KDA::Arch22::RunGeneralBwdFinalize<DTYPE_V,DTYPE_RAW_G,DTYPE_BETA>(b,cuSeqlens,chunkIndices,
+            partialA,partialBias,partialAOut,partialBiasOut,dALog,dDtBias,userWorkspace,t,TILING_KEY_IS(202));return;
+    }
+
     KDA::Arch22::FinalizeTailArgs tail{
         reinterpret_cast<uint64_t>(rawG), reinterpret_cast<uint64_t>(aLog),
         reinterpret_cast<uint64_t>(dtBias), reinterpret_cast<uint64_t>(kRstd),
@@ -134,9 +164,9 @@ extern "C" __global__ __aicore__ void chunk_kda_bwd_finalize(
     GM_ADDR akk, GM_ADDR vNew, GM_ADDR h, GM_ADDR dh,
     GM_ADDR dvScan, GM_ADDR dAqk, GM_ADDR dqRaw,
     GM_ADDR qRstd, GM_ADDR kRstd,
-    GM_ADDR cuSeqlens, GM_ADDR chunkIndices,
+    GM_ADDR cuSeqlens, GM_ADDR chunkIndices, GM_ADDR partialA, GM_ADDR partialBias,
     GM_ADDR dq, GM_ADDR dk, GM_ADDR dv, GM_ADDR dBeta,
-    GM_ADDR dG, GM_ADDR dALog, GM_ADDR dDtBias,
+    GM_ADDR dG, GM_ADDR dALog, GM_ADDR dDtBias, GM_ADDR partialAOut, GM_ADDR partialBiasOut,
     GM_ADDR workspace, GM_ADDR tiling)
 {
     REGISTER_TILING_DEFAULT(KDA::ChunkKdaBwdFinalizeTilingData);

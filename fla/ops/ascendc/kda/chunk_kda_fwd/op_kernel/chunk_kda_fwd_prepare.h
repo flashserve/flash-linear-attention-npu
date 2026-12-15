@@ -1451,6 +1451,139 @@ private:
         rowEnd = (curT * (subBlockIdx + 1)) / subBlockNum;
     }
 
+    __aicore__ inline void RecomputeRawAqkAkkDirectIfUnsafe(
+        uint64_t b, uint64_t h, uint64_t hv, uint64_t start, uint64_t curT,
+        uint64_t rowBegin, uint64_t rowEnd)
+    {
+        const uint64_t chunkElems = curT * K_;
+        if (curT == 0 || K_ == 0 || chunkElems > 8192) {
+            return;
+        }
+        LocalTensor<float> arena = vecBuf_.Get<float>();
+        LocalTensor<float> gBuf = arena;
+        LocalTensor<float> qBuf = arena[chunkElems];
+        LocalTensor<float> kBuf = arena[2 * chunkElems];
+        const uint64_t sBase = 3 * chunkElems;
+        LocalTensor<float> ex = arena[sBase];
+        LocalTensor<float> tmp = arena[sBase + 256];
+        LocalTensor<float> prod = arena[sBase + 512];
+        LocalTensor<float> redWork = arena[sBase + 768];
+        LocalTensor<float> sumOut = arena[sBase + 1024];
+        LocalTensor<float> aqkRow = arena[sBase + 1088];
+        LocalTensor<float> akkRow = arena[sBase + 1216];
+        const uint64_t typedOffset = (sBase + 1408) * sizeof(float) / sizeof(T);
+        LocalTensor<T> typedBuf = vecBuf_.Get<T>()[typedOffset];
+
+        SetFlag<HardEvent::V_MTE2>(vToMte2Event_);
+        WaitFlag<HardEvent::V_MTE2>(vToMte2Event_);
+        if constexpr (IsSameType<GK_T, float>::value) {
+            CopyVectorIn(gBuf, gk_, KVOffset(b, hv, start, 0, K_), chunkElems);
+            SetFlag<HardEvent::MTE2_V>(mte2ToVEvent_);
+            WaitFlag<HardEvent::MTE2_V>(mte2ToVEvent_);
+        } else {
+            LocalTensor<GK_T> gTyped = vecBuf_.Get<GK_T>()[(sBase + 1408) * sizeof(float) / sizeof(GK_T)];
+            CopyVectorIn(gTyped, gk_, KVOffset(b, hv, start, 0, K_), chunkElems);
+            SetFlag<HardEvent::MTE2_V>(mte2ToVEvent_);
+            WaitFlag<HardEvent::MTE2_V>(mte2ToVEvent_);
+            Cast(gBuf, gTyped, RoundMode::CAST_NONE, static_cast<uint32_t>(chunkElems));
+            PipeBarrier<PIPE_V>();
+        }
+
+        // Check gate dynamic range across the chunk. Midpoint-anchored BF16
+        // score factorization breaks when |g[i] - g[ref]| approaches 120.
+        Adds(tmp, gBuf, 0.0f, static_cast<uint32_t>(K_));
+        Adds(prod, gBuf, 0.0f, static_cast<uint32_t>(K_));
+        PipeBarrier<PIPE_V>();
+        for (uint64_t t = 1; t < curT; ++t) {
+            Min(tmp, tmp, gBuf[t * K_], static_cast<uint32_t>(K_));
+            Max(prod, prod, gBuf[t * K_], static_cast<uint32_t>(K_));
+            PipeBarrier<PIPE_V>();
+        }
+        Sub(ex, prod, tmp, static_cast<uint32_t>(K_));
+        PipeBarrier<PIPE_V>();
+        ReduceMax(sumOut, ex, redWork, static_cast<uint32_t>(K_));
+        SetFlag<HardEvent::V_S>(EXP2_EVENT_ID);
+        WaitFlag<HardEvent::V_S>(EXP2_EVENT_ID);
+        const float maxSpan = sumOut.GetValue(0);
+        if (maxSpan <= 100.0f) {
+            SetFlag<HardEvent::S_V>(EXP2_EVENT_ID);
+            WaitFlag<HardEvent::S_V>(EXP2_EVENT_ID);
+            return;
+        }
+        SetFlag<HardEvent::S_V>(EXP2_EVENT_ID);
+        WaitFlag<HardEvent::S_V>(EXP2_EVENT_ID);
+
+        const uint64_t validEnd = rowEnd < curT ? rowEnd : curT;
+        if (rowBegin >= validEnd) {
+            return;
+        }
+        const uint64_t qStride = inputSequenceMajor_ ? H_ * K_ : K_;
+        SetFlag<HardEvent::V_MTE2>(vToMte2Event_);
+        WaitFlag<HardEvent::V_MTE2>(vToMte2Event_);
+        CopyRowsIn(typedBuf, q_, QOffset(b, h, start, 0), curT, K_, qStride);
+        SetFlag<HardEvent::MTE2_V>(mte2ToVEvent_);
+        WaitFlag<HardEvent::MTE2_V>(mte2ToVEvent_);
+        Cast(qBuf, typedBuf, RoundMode::CAST_NONE, static_cast<uint32_t>(chunkElems));
+        PipeBarrier<PIPE_V>();
+        SetFlag<HardEvent::V_MTE2>(vToMte2Event_);
+        WaitFlag<HardEvent::V_MTE2>(vToMte2Event_);
+        CopyRowsIn(typedBuf, k_, QOffset(b, h, start, 0), curT, K_, qStride);
+        SetFlag<HardEvent::MTE2_V>(mte2ToVEvent_);
+        WaitFlag<HardEvent::MTE2_V>(mte2ToVEvent_);
+        Cast(kBuf, typedBuf, RoundMode::CAST_NONE, static_cast<uint32_t>(chunkElems));
+        PipeBarrier<PIPE_V>();
+
+        for (uint64_t row = rowBegin; row < validEnd; ++row) {
+            Duplicate(aqkRow, 0.0f, static_cast<uint32_t>(BT_));
+            Duplicate(akkRow, 0.0f, static_cast<uint32_t>(BT_));
+            PipeBarrier<PIPE_V>();
+            SetFlag<HardEvent::V_S>(EXP2_EVENT_ID);
+            WaitFlag<HardEvent::V_S>(EXP2_EVENT_ID);
+            for (uint64_t col = 0; col <= row; ++col) {
+                Sub(ex, gBuf[row * K_], gBuf[col * K_], static_cast<uint32_t>(K_));
+                PipeBarrier<PIPE_V>();
+                Muls(ex, ex, LN2, static_cast<uint32_t>(K_));
+                PipeBarrier<PIPE_V>();
+                Mins(ex, ex, KDA_EXP_INPUT_MAX, static_cast<uint32_t>(K_));
+                PipeBarrier<PIPE_V>();
+                Maxs(ex, ex, -88.0f, static_cast<uint32_t>(K_));
+                PipeBarrier<PIPE_V>();
+                Exp(ex, ex, static_cast<uint32_t>(K_));
+                PipeBarrier<PIPE_V>();
+                Mul(tmp, kBuf[col * K_], ex, static_cast<uint32_t>(K_));
+                PipeBarrier<PIPE_V>();
+                Mul(prod, qBuf[row * K_], tmp, static_cast<uint32_t>(K_));
+                PipeBarrier<PIPE_V>();
+                ReduceSum(sumOut, prod, redWork, static_cast<uint32_t>(K_));
+                SetFlag<HardEvent::V_S>(EXP2_EVENT_ID);
+                WaitFlag<HardEvent::V_S>(EXP2_EVENT_ID);
+                aqkRow.SetValue(col, sumOut.GetValue(0));
+                if (col < row) {
+                    SetFlag<HardEvent::S_V>(EXP2_EVENT_ID);
+                    WaitFlag<HardEvent::S_V>(EXP2_EVENT_ID);
+                    Mul(prod, kBuf[row * K_], tmp, static_cast<uint32_t>(K_));
+                    PipeBarrier<PIPE_V>();
+                    ReduceSum(sumOut, prod, redWork, static_cast<uint32_t>(K_));
+                    SetFlag<HardEvent::V_S>(EXP2_EVENT_ID);
+                    WaitFlag<HardEvent::V_S>(EXP2_EVENT_ID);
+                    akkRow.SetValue(col, sumOut.GetValue(0));
+                }
+                SetFlag<HardEvent::S_V>(EXP2_EVENT_ID);
+                WaitFlag<HardEvent::S_V>(EXP2_EVENT_ID);
+            }
+            SetFlag<HardEvent::S_MTE3>(EXP2_EVENT_ID);
+            WaitFlag<HardEvent::S_MTE3>(EXP2_EVENT_ID);
+            SetFlag<HardEvent::V_MTE3>(vToMte3Event_);
+            WaitFlag<HardEvent::V_MTE3>(vToMte3Event_);
+            CopyVectorOut(aqk_, AOffset(b, hv, start + row, 0), aqkRow, BT_);
+            CopyVectorOut(akk_, AOffset(b, hv, start + row, 0), akkRow, BT_);
+            SetFlag<HardEvent::MTE3_V>(mte3ToVEvent_);
+            WaitFlag<HardEvent::MTE3_V>(mte3ToVEvent_);
+        }
+        SetFlag<HardEvent::MTE3_MTE2>(mte3ToMte2Events_[0]);
+        WaitFlag<HardEvent::MTE3_MTE2>(mte3ToMte2Events_[0]);
+    }
+
     __aicore__ inline void PrepareAqkAkkSolveInputRows(uint64_t b, uint64_t hv, uint64_t chunkIdx,
                                                        uint64_t start, uint64_t curT, uint64_t rowBegin,
                                                        uint64_t rowEnd, bool storeLToAkk, bool storeLToScratch)
@@ -2132,6 +2265,9 @@ private:
         }
         if (pipelineBlockCount > 0) {
             Catlass::Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_MTE2>(scoreDoneFlag_);
+        }
+        if constexpr (!SAFE_GATE) {
+            RecomputeRawAqkAkkDirectIfUnsafe(b, h, hv, start, curT, solveRowBegin, solveRowEnd);
         }
         if constexpr (SAFE_GATE) {
             if (waitPendingSafeSolve) {

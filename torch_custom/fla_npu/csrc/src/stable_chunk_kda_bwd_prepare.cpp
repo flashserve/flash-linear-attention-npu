@@ -38,6 +38,10 @@ std::tuple<Tensor, Tensor, Tensor> run_npu_chunk_kda_bwd_prepare(
     int64_t stream) {
   namespace layout_math = fla_npu_stable::stable::layout_math;
   const TensorMeta aqk_meta = meta_of(aqk);
+  const TensorMeta v_meta = meta_of(v_new);
+  const TensorMeta h_meta = meta_of(h);
+  const int64_t value_dim = SIZE_OF(v_meta, v_meta.ndim - 1);
+  const int64_t key_dim = SIZE_OF(h_meta, h_meta.ndim - (state_v_first ? 1 : 2));
   std::vector<int64_t> output;
   if (!layout_math::packed(layout)) {
     output.push_back(SIZE_OF(aqk_meta, 0));
@@ -46,8 +50,9 @@ std::tuple<Tensor, Tensor, Tensor> run_npu_chunk_kda_bwd_prepare(
   output.push_back(SIZE_OF(aqk_meta, layout_math::token_axis(layout)));
   output.push_back(64);
   Tensor d_aqk = allocate_sizes(output, kFloat, aqk_meta);
-  output.back() = 128;
-  Tensor dv = allocate_sizes(output, kBFloat16, aqk_meta);
+  output.back() = value_dim;
+  Tensor dv = allocate_sizes(output, aqk_meta.scalar_type == kFloat ? kFloat : kBFloat16, aqk_meta);
+  output.back() = key_dim;
   Tensor dq_raw = allocate_sizes(output, kFloat, aqk_meta);
 
   FLA_STABLE_EXEC(

@@ -1725,12 +1725,17 @@ def _npu_chunk_kda_fwd_base(q, k, v, g, beta, scale, chunk_size=64, *,
                 "backward saved values (q_hat/k_hat/q_rstd/k_rstd/beta_eff).")
     elif (use_qk_l2norm_in_kernel or use_beta_sigmoid_in_kernel
             or allow_neg_eigval or not use_exp2):
-        if (q.dtype != torch.bfloat16 or key_dim != 128 or value_dim != 128
-                or int(chunk_size) != 64):
+        _bf16_k128_v2 = (q.dtype == torch.bfloat16 and key_dim == 128
+                         and value_dim == 128 and int(chunk_size) == 64)
+        _c64_preproc = (q.dtype in (torch.float16, torch.bfloat16)
+                        and ((key_dim == 64 and value_dim == 64)
+                             or (key_dim == 128 and value_dim == 128))
+                        and int(chunk_size) == 64 and bool(use_exp2))
+        if not (_bf16_k128_v2 or _c64_preproc):
             raise RuntimeError(
                 "npu_chunk_kda_fwd: non-default gate/L2norm switches require "
-                "the three-stage scenario (bfloat16 q/k/v, K=V=128, "
-                "chunk_size=64).")
+                "chunk_size=64 with K=V in {64, 128} (FP16/BF16, use_exp2=True) "
+                "or the BF16 K=V=128 three-stage scenario.")
 
     cu_seqlens, chunk_indices = _normalize_chunk_metadata(cu_seqlens, chunk_indices)
     # dense batch:chunk32 融合 kernel 原生支持——
@@ -2438,7 +2443,7 @@ def _kda_bwd_arch22_launch(args, optimized=False):
         optimized, a["q_rstd"], a["k_rstd"], a["beta_eff"],
         _char_code("npu_chunk_kda_bwd", "layout", a["layout"]),
         a["use_beta_sigmoid_in_kernel"], a["allow_neg_eigval"],
-        _current_stream_ptr(),
+        _current_stream_ptr(), a["initial_state"], a["dht"],
     )
     if bias_shape is not None:
         outputs = (*outputs[:-1], outputs[-1].view(bias_shape))
@@ -2474,10 +2479,17 @@ def npu_chunk_kda_bwd(q, k, v, beta, gk, Aqk, Akk, w, qg, kg, v_new, h, d_o,
     )
 
     use_gate_in_kernel = _optional_bool(use_gate_in_kernel, True)
-    if not use_gate_in_kernel:
+    arch22 = _is_kda_bwd_arch22(q)
+    allow_gate_off = (
+        arch22 and getattr(q, "ndim", 0) in (3, 4)
+        and getattr(v, "ndim", 0) == q.ndim
+        and q.shape[-1] == v.shape[-1]
+        and q.shape[-1] in (64, 128, 256)
+    )
+    if not use_gate_in_kernel and not allow_gate_off:
         raise ValueError("npu_chunk_kda_bwd: use_gate_in_kernel must be True.")
 
-    if _is_kda_bwd_arch22(q):
+    if arch22:
         return _kda_bwd_arch22_launch(locals())
     _validate_kda_bwd_a5_options(locals())
     if _select_kda_bwd_optimized(

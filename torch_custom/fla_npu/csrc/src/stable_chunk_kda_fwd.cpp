@@ -23,6 +23,7 @@ namespace {
 using torch::stable::Tensor;
 using fla_npu_stable::stable::TensorMeta;
 using fla_npu_stable::stable::at_shim::kBFloat16;
+using fla_npu_stable::stable::at_shim::kHalf;
 using fla_npu_stable::stable::at_shim::kFloat;
 using fla_npu_stable::stable::allocate_like;
 using fla_npu_stable::stable::allocate_sizes;
@@ -192,13 +193,18 @@ run_npu_chunk_kda_fwd(
       q_meta.scalar_type == kBFloat16 && k_dim == 128 && v_dim == 128 &&
       (chunk_size == 64 || chunk_size == 32) &&
       (chunk_size == 32 || cu_strictly_increasing);
+  const bool v2_preproc_c64 =
+      (q_meta.scalar_type == kHalf || q_meta.scalar_type == kBFloat16) &&
+      ((k_dim == 64 && v_dim == 64) || (k_dim == 128 && v_dim == 128)) &&
+      chunk_size == 64 && use_exp2 &&
+      (switches_requested || wants_saved);
   const int64_t work_items =
       heads * layout_math::chunks(cu, ci, chunk_size, tokens);
   // A6（Ascend960DT / DAV_9201）没有融合单 kernel（aclnnChunkKdaFwd 未注册），
   // 只有三算子组合（V2）可用。work_items 门控只是 A2/A3/A5 上 V2 与 V1 融合
   // 的性能取舍；A6 无 V1 可退，故绕过工作量门槛，v2_scenario 即走 V2。
   const bool arch960 = soc && std::strstr(soc, "Ascend960");
-  const bool use_v2 = kv256 || (v2_scenario &&
+  const bool use_v2 = kv256 || v2_preproc_c64 || (v2_scenario &&
                       (switches_requested || arch960 ||
                        work_items >= kChunkKdaFwdV2MinWorkItems));
 
