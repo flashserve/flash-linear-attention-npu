@@ -201,7 +201,8 @@ __aicore__ inline OutputPrefix PlanOutputPrefix(const __gm__ FlashGdnFwdTilingDa
     const uint64_t idle = cores - active;
     const uint64_t chunks = (t.tokens + kChunkSize - 1) / kChunkSize;
     // 让少量空闲组处理的前缀块数与其可用吞吐成比例，后缀一定非空。
-    const uint64_t prefix = chunks * idle / (cores + idle);
+    // 实测 H/O 整段耗时约 3/2。以同一代价比例均衡剩余 H 与空闲组上的 O。
+    const uint64_t prefix = chunks * (3 * idle) / (2 * cores + 3 * idle);
     if (prefix == 0) return p;
     const auto &h = t.hTiling;
     const auto &o = t.oTiling;
