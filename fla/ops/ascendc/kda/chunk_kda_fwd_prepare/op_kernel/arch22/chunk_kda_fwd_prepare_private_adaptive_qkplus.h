@@ -9,7 +9,8 @@ using namespace AscendC;
 // Anchor's last Vector/Scalar consumer has retired. DMA owns >=8KiB.
 __aicore__ inline void Compute(LocalTensor<float> q,LocalTensor<float> v,
     LocalTensor<float> g,LocalTensor<float> kh,LocalTensor<float> anchor,
-    LocalTensor<float> dma,uint32_t count,uint32_t kp,bool exp2) {
+    LocalTensor<float> dma,uint32_t count,uint32_t kp,bool exp2,
+    bool safeSplit=false) {
     if(!count)return;
     // All block strides1 preserve64 distinct features. Only anchor's
     // repeat stride is0; dst/G advance kp floats (kp/8 blocks) per row.
@@ -20,9 +21,24 @@ __aicore__ inline void Compute(LocalTensor<float> q,LocalTensor<float> v,
     PipeBarrier<PIPE_V>();
     const uint32_t real=count*kp;
     if(exp2){Muls(dma,dma,0.6931471805599453F,real);PipeBarrier<PIPE_V>();}
-    Exp(dma,dma,real);PipeBarrier<PIPE_V>();
-    Mul(q,q,dma,real);PipeBarrier<PIPE_V>();
-    Mul(v,kh,dma,real);PipeBarrier<PIPE_V>();
+    if(!safeSplit) {
+        Exp(dma,dma,real);PipeBarrier<PIPE_V>();
+        Mul(q,q,dma,real);PipeBarrier<PIPE_V>();
+        Mul(v,kh,dma,real);PipeBarrier<PIPE_V>();
+    } else {
+        Mins(dma,dma,320.0F,real);PipeBarrier<PIPE_V>();
+        Maxs(dma,dma,-320.0F,real);PipeBarrier<PIPE_V>();
+        Muls(dma,dma,0.25F,real);PipeBarrier<PIPE_V>();
+        Exp(dma,dma,real);PipeBarrier<PIPE_V>();
+        Mul(q,q,dma,real);PipeBarrier<PIPE_V>();
+        Mul(q,q,dma,real);PipeBarrier<PIPE_V>();
+        Mul(q,q,dma,real);PipeBarrier<PIPE_V>();
+        Mul(q,q,dma,real);PipeBarrier<PIPE_V>();
+        Mul(v,kh,dma,real);PipeBarrier<PIPE_V>();
+        Mul(v,v,dma,real);PipeBarrier<PIPE_V>();
+        Mul(v,v,dma,real);PipeBarrier<PIPE_V>();
+        Mul(v,v,dma,real);PipeBarrier<PIPE_V>();
+    }
     // Both DMA factor reads retire before the existing Kminus overwrite.
 }
 } // namespace KdaPrepare::Arch22::Small::AdaptiveQKPlusBatch

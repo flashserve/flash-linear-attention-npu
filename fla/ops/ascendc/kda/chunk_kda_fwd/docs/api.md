@@ -430,11 +430,15 @@ out = npu_chunk_kda_fwd(q, k, v, g, beta, scale=256**-0.5,
     use_qk_l2norm_in_kernel=True, disable_recompute=False)
 ```
 
-Q/K/V 使用同一种 BF16、FP16 或 FP32，整体 `o` 保持该 dtype，不先降精度。
-`h0/ht` 及 `gk/q_rstd/k_rstd/beta_eff` 保持 FP32；矩阵缓存 dtype 规则为：
-默认等头 FP16 `KV64/128` 走 V1 保留输入 dtype，预激活或带 `A_log` 的 safe-gate
-等头 BF16 `K=V=128` 导出 BF16 缓存，其余 A2/A3 C64 V2 路由（`KV256`、FP32、BF16
-小 KV、GVA、general gate 及非默认开关）导出 FP32 矩阵缓存。
+Q/K/V 使用同一种 BF16、FP16 或 FP32，整体 `o` 保持该 dtype，不先降精度（其中
+`BF16 K=V=100` 且 `use_qk_l2norm_in_kernel=True, use_exp2=False` 的补零适配器路径
+内部按 FP32 路由计算并将 `o` 裁回 BF16，见第 193–194 行说明）。
+`h0/ht` 及 `gk/q_rstd/k_rstd/beta_eff` 保持 FP32；矩阵缓存 dtype 规则与
+`stable_chunk_kda_fwd.cpp` 谓词一致：
+默认等头 FP16 `KV64/128` 走 V1 保留 FP16 缓存；预激活或带 `A_log` 的 safe-gate
+BF16 `K=V=128`（包括等头与原生 GVA，即非 general gate）走 V2 导出 BF16 缓存；
+其余 A2/A3 C64 V2 路由（`KV256`、FP32、BF16 小 KV、非 BF128 原生 GVA、general gate
+及非默认开关）导出 FP32 矩阵缓存。
 Python 对 BF16/FP16 的 `g/beta` 做值保持的 FP32 上转换，Q/K/V 不转换；直接
 ACLNN V2 调用需要 FP32 `g/beta`。支持原 `BSND/BNSD/TND/NTD`、dense、混空 packed、
 尾块、K/V-first 状态及原 norm/beta/gate/exp2 开关。packed 元数据必须从 0

@@ -1605,6 +1605,8 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
     import torch
     from ._kda_policy import _is_kda_bwd_arch22
 
+    raw_cu_seqlens = cu_seqlens
+    raw_chunk_indices = chunk_indices
     scale, epsilon, use_exp2, lower_bound = _kda_forward_defaults(
         q, scale, epsilon, use_exp2, lower_bound)
     if chunk_size == 64 and isinstance(q, torch.Tensor) and 0 in q.shape and _is_kda_bwd_arch22(q):
@@ -1626,9 +1628,21 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
         use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel, allow_neg_eigval=allow_neg_eigval,
         use_exp2=use_exp2, q_hat_out=q_hat_out, k_hat_out=k_hat_out,
         q_rstd_out=q_rstd_out, k_rstd_out=k_rstd_out, beta_eff_out=beta_eff_out)
+    raw_inputs = (
+        ("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta),
+        ("A_log", A_log), ("dt_bias", dt_bias), ("initial_state", initial_state),
+        ("cu_seqlens", raw_cu_seqlens), ("chunk_indices", raw_chunk_indices),
+    )
+    raw_aux = (
+        ("q_hat_out", q_hat_out), ("k_hat_out", k_hat_out),
+        ("q_rstd_out", q_rstd_out), ("k_rstd_out", k_rstd_out),
+        ("beta_eff_out", beta_eff_out),
+    )
     if getattr(k, "ndim", 0) in (3, 4) and getattr(v, "ndim", 0) in (3, 4):
         pair = k.shape[-1], v.shape[-1]
-        if pair == (256, 256):
+        if pair == (256, 256) and chunk_size == 64 and isinstance(q, torch.Tensor) and _is_kda_bwd_arch22(q):
+            _validate_kda_finite_scalars(scale, lower_bound)
+            _validate_kda_aux_overlap(raw_inputs, raw_aux)
             return _npu_chunk_kda_fwd_arch22(**options)
         if chunk_size == 64 and (pair in _KDA_FWD_PAD_DIM or pair in ((64, 64), (128, 128))):
             if not all(isinstance(x, torch.Tensor) for x in (q, k, v, g, beta)):
@@ -1662,6 +1676,8 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
                         or epsilon != 1e-6 or any(t is not None for t in
                             (q_hat_out, k_hat_out, q_rstd_out, k_rstd_out, beta_eff_out)))
             if extended and _is_kda_bwd_arch22(q):
+                _validate_kda_finite_scalars(scale, lower_bound)
+                _validate_kda_aux_overlap(raw_inputs, raw_aux)
                 if pair in ((60, 60), (100, 100)) and use_qk_l2norm_in_kernel and not use_exp2:
                     from ._kda_c64_pad_reuse import forward
                     return forward(_npu_chunk_kda_fwd_arch22, **options)
@@ -1680,9 +1696,9 @@ def _chunk_kda_fwd_padded(q, k, v, g, beta, *, initial_state, dt_bias, state_v_f
 
     if not all(isinstance(x, torch.Tensor) for x in (q, k, v, g, beta)):
         raise RuntimeError("npu_chunk_kda_fwd: small KV requires tensor q/k/v/g/beta")
-    _validate_kda_finite_scalars(options["scale"], options["lower_bound"])
     if not _is_kda_bwd_arch22(q):
         raise RuntimeError("npu_chunk_kda_fwd: small KV requires A2/A3")
+    _validate_kda_finite_scalars(options["scale"], options["lower_bound"])
     if q.dtype not in (torch.float16, torch.bfloat16) or k.dtype != q.dtype or v.dtype != q.dtype:
         raise RuntimeError("npu_chunk_kda_fwd: small KV requires matching FP16 or BF16 q/k/v")
     layout = _char_code("npu_chunk_kda_fwd", "layout", options["layout"])

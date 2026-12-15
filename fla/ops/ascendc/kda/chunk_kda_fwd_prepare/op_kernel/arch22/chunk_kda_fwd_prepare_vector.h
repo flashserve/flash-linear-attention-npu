@@ -162,6 +162,7 @@ class VectorStage {
     LocalTensor<float> g_,q_,kh_,factor_,v_,raw_,dma_,small_;
     LocalTensor<InputT> rawK_;
     TEventID vmte2_,mte2v_,vmte3_,mte3v_,vs_,sv_,smte3_;
+    bool safeExp_[2]{false,false};
 
     __aicore__ inline bool WantOut(uint32_t bit) const {
         return (a_.tiling.pipelineVariant & 0x100U)
@@ -445,21 +446,35 @@ class VectorStage {
             for(uint32_t c=0;c<4;++c)
                 Sub(v_[c*64],g_[begin*256+c*64],small_[512+c*64],
                     static_cast<uint64_t>(64),static_cast<uint8_t>(count),{1,1,1,32,32,0});
-            Barrier();RhsExp(v_,count*256);
-            Mul(q_[local*256],q_[local*256],v_,count*256);
-            Mul(kh_[local*256],kh_[local*256],v_,count*256);Barrier();
+            Barrier();
+            if(!safeExp_[lane]) {
+                RhsExp(v_,count*256);
+                Mul(q_[local*256],q_[local*256],v_,count*256);
+                Mul(kh_[local*256],kh_[local*256],v_,count*256);Barrier();
+            } else {
+                const uint32_t cnt=count*256;
+                if(t.useExp2){Muls(v_,v_,0.6931471805599453F,cnt);Barrier();}
+                Mins(v_,v_,320.0F,cnt);Barrier();
+                Maxs(v_,v_,-320.0F,cnt);Barrier();
+                Muls(v_,v_,0.25F,cnt);Barrier();
+                Exp(v_,v_,cnt);Barrier();
+                for(uint32_t rep=0;rep<4;++rep) {
+                    Mul(q_[local*256],q_[local*256],v_,cnt);
+                    Mul(kh_[local*256],kh_[local*256],v_,cnt);Barrier();
+                }
+            }
             Write(a_.workspace+record+record_.qPlus,begin*256,q_[local*256],count*256,false);
             Write(a_.workspace+record+record_.kPlus,begin*256,kh_[local*256],count*256,true);
             for(uint32_t j=0;j<end;j+=16) {
                 const uint32_t rows=end-j<16?end-j:16;
-                LoadNormalizedKBand(w,lane,j,rows,v_);
                 if(j>0)DrainStores();
+                LoadNormalizedKBand(w,lane,j,rows,v_);
                 for(uint32_t c=0;c<4;++c)
                     Sub(factor_[c*64],small_[512+c*64],g_[j*256+c*64],
                         static_cast<uint64_t>(64),static_cast<uint8_t>(rows),{1,1,1,32,0,32});
-                Barrier();RhsExp(factor_,rows*256);
-                Mul(factor_,v_,factor_,rows*256);Barrier();
-                Write(a_.workspace+record+record_.kMinus,(minusRows+j)*256,factor_,rows*256,false);
+                Barrier();
+                RhsMulExpSafe(v_,v_,factor_,rows*256,safeExp_[lane]);
+                Write(a_.workspace+record+record_.kMinus,(minusRows+j)*256,v_,rows*256,false);
             }
             DrainStores();
             minusRows+=end;begin=end;
@@ -562,6 +577,7 @@ public:
         scan.Run(g_,compensated);
         const bool usePrefixAnchor=!nonIncreasing;
         const bool adaptive=!(nonIncreasing && mild && t.normMode);
+        safeExp_[lane]=!nonIncreasing || !t.normMode;
         // Write gk asynchronously while computing beta and k_rstd (g_ is read-only now).
         Write(a_.gk,cache,g_,w.rows*256,false);
 
@@ -648,14 +664,8 @@ public:
 
             const uint32_t last=w.rows<end?w.rows-1:end-1;
             if(valid) {
-                if(t.useExp2) {
-                    Muls(v_,g_[begin*256],0.6931471805599453F,valid*256);Barrier();
-                    Exp(v_,v_,valid*256);
-                } else {
-                    Exp(v_,g_[begin*256],valid*256);
-                }
-                Barrier();
-                Mul(v_,q_,v_,valid*256);Barrier();
+                Adds(factor_,g_[begin*256],0.0F,valid*256);Barrier();
+                RhsMulExpSafe(v_,q_,factor_,valid*256,safeExp_[lane]);
                 Muls(factor_,v_,t.scale,valid*256);Barrier();
                 if(writeQg)Write(a_.qg,cache+begin*256,v_,valid*256,false);
                 Write(a_.qgScaled,cache+begin*256,factor_,valid*256,true);
@@ -749,6 +759,23 @@ public:
         if(a_.tiling.useExp2){Muls(x,x,0.6931471805599453F,count);Barrier();}
         Exp(x,x,count);Barrier();
     }
+    __aicore__ inline void RhsMulExpSafe(LocalTensor<float> dst,LocalTensor<float> x,
+        LocalTensor<float> d,uint32_t count,bool safeSplit) {
+        if(a_.tiling.useExp2){Muls(d,d,0.6931471805599453F,count);Barrier();}
+        if(!safeSplit) {
+            Exp(d,d,count);Barrier();
+            Mul(dst,x,d,count);Barrier();
+            return;
+        }
+        Mins(d,d,320.0F,count);Barrier();
+        Maxs(d,d,-320.0F,count);Barrier();
+        Muls(d,d,0.25F,count);Barrier();
+        Exp(d,d,count);Barrier();
+        Mul(dst,x,d,count);Barrier();
+        Mul(dst,dst,d,count);Barrier();
+        Mul(dst,dst,d,count);Barrier();
+        Mul(dst,dst,d,count);Barrier();
+    }
     __aicore__ inline void Rhs(const Work &w,uint32_t lane,uint32_t slot) {
         const auto &t=a_.tiling;const uint32_t h=w.head[lane],qh=w.qh[lane];
         const uint64_t record=RecordBase(slot,lane);
@@ -773,18 +800,15 @@ public:
                     Cast(kh_,rawK_[begin*256],RoundMode::CAST_NONE,valid*256);Barrier();
                     RhsRowScale(kh_,kh_,small_[512],valid);
                 }
-                if(t.useExp2) {
-                    Muls(q_,g_[begin*256],0.6931471805599453F,valid*256);Barrier();
-                    Exp(q_,q_,valid*256);Barrier();
-                } else {
-                    Exp(q_,g_[begin*256],valid*256);Barrier();
-                }
-                Mul(q_,kSource,q_,valid*256);Barrier();RhsRowScale(q_,q_,small_[640],valid);
+                Adds(v_,g_[begin*256],0.0F,valid*256);Barrier();
+                RhsMulExpSafe(q_,kSource,v_,valid*256,safeExp_[lane]);
+                RhsRowScale(q_,q_,small_[640],valid);
                 Write(a_.workspace+record+record_.rhsK,begin*256,q_,4096,false);
                 for(uint32_t c=0;c<4;++c)
-                    Sub(v_[c*64],g_[(w.rows-1)*256+c*64],g_[begin*256+c*64],
+                    Sub(factor_[c*64],g_[(w.rows-1)*256+c*64],g_[begin*256+c*64],
                         static_cast<uint64_t>(64),static_cast<uint8_t>(valid),{1,1,1,32,0,32});
-                Barrier();RhsExp(v_,valid*256);Mul(v_,kSource,v_,valid*256);Barrier();
+                Barrier();
+                RhsMulExpSafe(v_,kSource,factor_,valid*256,safeExp_[lane]);
                 Write(a_.kg,cache+begin*256,v_,valid*256,false);
                 RhsReadRows(factor_,a_.v,input+begin*stride,stride,valid);
                 RhsRowScale(factor_,factor_,small_[640],valid);

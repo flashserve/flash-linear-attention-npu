@@ -672,6 +672,11 @@ aclnnStatus CheckOutputShapes(const ChunkKdaFwdParams &params, const KdaShapeInf
         const aclTensor *roInputs[] = {params.q, params.k, params.v, params.g, params.beta,
                                        params.aLogOptional, params.dtBiasOptional, params.initialStateOptional};
         const char *roNames[] = {"q", "k", "v", "g", "beta", "aLog", "dtBias", "initialState"};
+        const aclTensor *otherOuts[] = {params.attnOut, params.finalStateOut, params.gkOut, params.aqkOut,
+                                        params.akkOut, params.wOut, params.uOut, params.qgOut,
+                                        params.kgOut, params.vNewOut, params.hOut};
+        const char *otherOutNames[] = {"attnOut", "finalStateOut", "gkOut", "aqkOut", "akkOut", "wOut",
+                                       "uOut", "qgOut", "kgOut", "vNewOut", "hOut"};
         AclByteSpan auxSpans[5];
         for (size_t i = 0; i < 5; ++i) auxSpans[i] = spanOf(aux[i]);
         for (size_t i = 0; i < 5; ++i) {
@@ -680,6 +685,13 @@ aclnnStatus CheckOutputShapes(const ChunkKdaFwdParams &params, const KdaShapeInf
                 if (overlaps(auxSpans[i], spanOf(roInputs[k]))) {
                     OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, names[i],
                         std::string("saved output must not overlap read-only input ") + roNames[k]);
+                    return ACLNN_ERR_PARAM_INVALID;
+                }
+            }
+            for (size_t m = 0; m < 11; ++m) {
+                if (overlaps(auxSpans[i], spanOf(otherOuts[m]))) {
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, names[i],
+                        std::string("saved output must not overlap output ") + otherOutNames[m]);
                     return ACLNN_ERR_PARAM_INVALID;
                 }
             }

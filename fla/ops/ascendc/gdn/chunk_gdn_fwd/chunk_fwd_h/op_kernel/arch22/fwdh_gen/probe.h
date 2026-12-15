@@ -184,7 +184,8 @@ class Vector {
     }
     __aicore__ inline void S3(const Args &a, const Work<Q, N> &w,
                               uint32_t chunk, GM_ADDR d, GM_ADDR pub,
-                              uint32_t first = 0, uint32_t end = Q) {
+                              uint32_t first = 0, uint32_t end = Q,
+                              bool splitGate = false) {
         using namespace AscendC;
         LoadD(d, first);
         for (uint32_t row = first; row < end; row += 16) {
@@ -197,6 +198,12 @@ class Vector {
             // keeps them zero (the right/D pad columns are zero by construction).
             Mul(state_[row * N], state_[row * N], broadcast_[row * 8], N, 16, rp);
             PipeBarrier<PIPE_V>();
+            if (splitGate) {
+                for (uint32_t rep = 1; rep < 4; ++rep) {
+                    Mul(state_[row * N], state_[row * N], broadcast_[row * 8], N, 16, rp);
+                    PipeBarrier<PIPE_V>();
+                }
+            }
             Add(state_[row * N], state_[row * N], in, 16 * N);
             in_.FreeTensor(in);
             PipeBarrier<PIPE_V>();
@@ -262,6 +269,7 @@ public:
         for (uint32_t c = 0; c < w.chunks; ++c) {
             uint32_t start = c * 64, rows = Min(64, w.length - start);
             bool hasP = a.initial || c > 0, update = c + 1 < w.chunks || a.final;
+            bool splitGate = false;
             if (active && update) {
                 auto in = in_.AllocTensor<float>();
                 GlobalTensor<float> gg;
@@ -272,6 +280,17 @@ public:
                 Muls(gate_, in, a.exp2 ? 0.6931471805599453F : 1.f, Q);
                 in_.FreeTensor(in);
                 PipeBarrier<PIPE_V>();
+                ReduceMax(broadcast_, gate_, broadcast_[Q], Q);
+                SetFlag<HardEvent::V_S>(EVENT_ID0);
+                WaitFlag<HardEvent::V_S>(EVENT_ID0);
+                splitGate = broadcast_.GetValue(0) > 80.0F;
+                SetFlag<HardEvent::S_V>(EVENT_ID0);
+                WaitFlag<HardEvent::S_V>(EVENT_ID0);
+                if (splitGate) {
+                    Mins(gate_, gate_, 320.0F, Q); PipeBarrier<PIPE_V>();
+                    Maxs(gate_, gate_, -320.0F, Q); PipeBarrier<PIPE_V>();
+                    Muls(gate_, gate_, 0.25F, Q); PipeBarrier<PIPE_V>();
+                }
                 Exp(gate_, gate_, Q);
                 PipeBarrier<PIPE_V>();
                 Brcb(broadcast_, gate_, Q / 8, {1, 8});
@@ -293,7 +312,7 @@ public:
                         WaitD(block);
                         if (active) {
                             S3(a, w, c, d, Offset(a.h, w.Snapshot(a, c + 1)),
-                               block * 64, (block + 1) * 64);
+                               block * 64, (block + 1) * 64, splitGate);
                         }
                     }
                     CrossCoreWaitFlag<0x2, PIPE_MTE2>(RIGHT_FREE);
@@ -301,7 +320,7 @@ public:
                     CrossCoreWaitFlag<0x2, PIPE_MTE2>(RIGHT_FREE);
                     CrossCoreWaitFlag<0x2, PIPE_MTE2>(D_READY);
                     if (active) {
-                        S3(a, w, c, d, Offset(a.h, w.Snapshot(a, c + 1)));
+                        S3(a, w, c, d, Offset(a.h, w.Snapshot(a, c + 1)), 0, Q, splitGate);
                     }
                 }
                 CrossCoreSetFlag<0x2, PIPE_MTE2>(D_FREE);

@@ -26,6 +26,7 @@ class VectorStage {
     TBuf<TPosition::VECCALC> ub_;
     LocalTensor<float> g_,q_,kh_,factor_,v_,raw_,dma_,small_;
     TEventID vmte2_,mte2v_,vmte3_,mte3v_,vs_,sv_,smte3_;
+    bool safeExp_[2]{false,false};
     __aicore__ inline bool WantOut(uint32_t bit) const {
         return (a_.tiling.pipelineVariant & 0x80U)
             ? ((a_.tiling.pipelineVariant & bit) != 0U)
@@ -515,12 +516,12 @@ class VectorStage {
             }
             AdaptiveQKPlusBatch::Compute(q_[(begin-bandBegin)*kp_],
                 v_[(begin-bandBegin)*kp_],g_[begin*kp_],kh_[begin*kp_],
-                small_[512],dma_,count,kp_,t.useExp2);
+                small_[512],dma_,count,kp_,t.useExp2,safeExp_[lane]);
             const uint32_t local=begin-bandBegin;
             Write(a_.workspace+record+record_.qPlus,static_cast<uint64_t>(begin)*kp_,q_[local*kp_],count*kp_,false);
             Write(a_.workspace+record+record_.kPlus,static_cast<uint64_t>(begin)*kp_,v_[local*kp_],count*kp_,false);
             const uint32_t n=((end+15)/16)*16;
-            KminusBatch::Compute(dma_,small_[512],g_,kh_,end,n,kp_,t.useExp2);
+            KminusBatch::Compute(dma_,small_[512],g_,kh_,end,n,kp_,t.useExp2,safeExp_[lane],factor_);
             Write(a_.workspace+arena,minusRows*kp_,dma_,n*kp_);
             minusRows+=n;begin=end;
         }
@@ -626,6 +627,7 @@ public:
         // chunks stay on adaptive causal splitting without whole-chunk bailout.
         const bool usePrefixAnchor=t.smallAdaptiveMode && !nonIncreasing;
         const bool adaptive=t.smallAdaptiveMode && !(nonIncreasing && mild && t.normMode);
+        safeExp_[lane]=!nonIncreasing || !t.normMode;
         const bool residentPrefix=usePrefixAnchor && (kp_==128);
         if(residentPrefix && w.rows) {
             Prefix::Resident128Bounds(g_,v_,dma_,small_,factor_,t.useExp2,vs_)
@@ -697,7 +699,7 @@ public:
             }
 
             AbsoluteQGBatch::Compute(v_,factor_,q_,g_[begin*kp_],
-                                     valid,kp_,t.useExp2,t.scale);
+                                     valid,kp_,t.useExp2,t.scale,safeExp_[lane]);
             if(WantOut(2U)) {
                 if(key_==kp_)
                     Write(a_.qg,cache+static_cast<uint64_t>(begin)*key_,v_,valid*key_,false);
@@ -773,8 +775,8 @@ public:
                     valid,value_,vp_,
                     t.inputSequenceMajor?t.valueHeadNum:1);
             if(valid) {
-                RhsBatch128::Compute(q_,v_,factor_,raw_,kh_,g_,small_,
-                                     begin,valid,w.rows,kp_,vp_,t.useExp2);
+                RhsBatch128::Compute(q_,v_,factor_,raw_,kh_,g_,small_,dma_,
+                                     begin,valid,w.rows,kp_,vp_,t.useExp2,safeExp_[lane]);
             }
             Write(a_.workspace+record+record_.rhsK,
                   static_cast<uint64_t>(begin)*kp_,q_,16*kp_,false);

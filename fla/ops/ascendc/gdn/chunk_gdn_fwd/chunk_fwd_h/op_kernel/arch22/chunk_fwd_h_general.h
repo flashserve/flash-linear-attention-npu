@@ -115,6 +115,15 @@ class GeneralFwdH {
         }
         Read<float>(decay_,b_.gk,c_.keyOffset+(begin+rows-1)*c_.keyDim,c_.keyDim);
         if (c_.useExp2) { AscendC::Muls(decay_,decay_,0.6931471805599453F,c_.keyDim); Barrier(); }
+        AscendC::ReduceMax(product_,decay_,accumulator_,c_.keyDim);
+        ToScalar();
+        const bool splitGate = product_.GetValue(0) > 80.0F;
+        AscendC::PipeBarrier<PIPE_ALL>();
+        if (splitGate) {
+            AscendC::Mins(decay_,decay_,320.0F,c_.keyDim); Barrier();
+            AscendC::Maxs(decay_,decay_,-320.0F,c_.keyDim); Barrier();
+            AscendC::Muls(decay_,decay_,0.25F,c_.keyDim); Barrier();
+        }
         AscendC::Exp(decay_,decay_,c_.keyDim); Barrier();
         for (uint32_t k=0;k<c_.keyDim;++k) {
             ToScalar(); float decay=decay_.GetValue(k);
@@ -125,6 +134,11 @@ class GeneralFwdH {
                 AscendC::Add(accumulator_,accumulator_,product_,c_.valueCount); Barrier();
             }
             AscendC::Muls(product_,state_[k*32],decay,c_.valueCount); Barrier();
+            if (splitGate) {
+                for (uint32_t rep=1;rep<4;++rep) {
+                    AscendC::Muls(product_,product_,decay,c_.valueCount); Barrier();
+                }
+            }
             AscendC::Add(state_[k*32],product_,accumulator_,c_.valueCount); Barrier();
         }
     }

@@ -340,6 +340,16 @@ private:
             AscendC::Muls(gateFp32_[slot], gateFp32_[slot], FWD_H_ARCH22_LN2, FWD_H_K);
         }
         AscendC::PipeBarrier<PIPE_V>();
+        AscendC::ReduceMax(cast_[slot], gateFp32_[slot], cast_[slot][FWD_H_K], FWD_H_K);
+        keyGateSplit_[slot] = ReadScalar(cast_[slot], 0, slot) > 80.0f;
+        if (keyGateSplit_[slot]) {
+            AscendC::Mins(gateFp32_[slot], gateFp32_[slot], 320.0f, FWD_H_K);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Maxs(gateFp32_[slot], gateFp32_[slot], -320.0f, FWD_H_K);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Muls(gateFp32_[slot], gateFp32_[slot], 0.25f, FWD_H_K);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
         AscendC::Exp(gateFp32_[slot], gateFp32_[slot], FWD_H_K);
         AscendC::PipeBarrier<PIPE_V>();
     }
@@ -787,6 +797,16 @@ private:
                     AscendC::Mul(CalcBuf(slot, buf)[localRow * FWD_H_V],
                                  CalcBuf(slot, buf)[localRow * FWD_H_V], gateFp32_[slot], FWD_H_V);
                 }
+                if (keyGateSplit_[slot]) {
+                    for (uint32_t rep = 1; rep < 4; ++rep) {
+                        AscendC::PipeBarrier<PIPE_V>();
+                        for (uint32_t localRow = 0; localRow < TILE_ROWS; ++localRow) {
+                            AscendC::Mul(CalcBuf(slot, buf)[localRow * FWD_H_V],
+                                         CalcBuf(slot, buf)[localRow * FWD_H_V],
+                                         gateFp32_[slot], FWD_H_V);
+                        }
+                    }
+                }
             } else {
                 uint32_t dstShape[2] = {TILE_ROWS, FWD_H_V};
                 uint32_t srcShape[2] = {TILE_ROWS, 1};
@@ -795,6 +815,13 @@ private:
                 AscendC::PipeBarrier<PIPE_V>();
 
                 AscendC::Mul(CalcBuf(slot, buf), CalcBuf(slot, buf), cast_[slot], TILE_ELEMENTS);
+                if (keyGateSplit_[slot]) {
+                    for (uint32_t rep = 1; rep < 4; ++rep) {
+                        AscendC::PipeBarrier<PIPE_V>();
+                        AscendC::Mul(CalcBuf(slot, buf), CalcBuf(slot, buf),
+                                     cast_[slot], TILE_ELEMENTS);
+                    }
+                }
             }
             AscendC::PipeBarrier<PIPE_V>();
 
@@ -1004,6 +1031,7 @@ private:
     AscendC::LocalTensor<uint8_t> share_[FWD_H_AIV_HEAD_SLOTS]{};
     AscendC::LocalTensor<bfloat16_t> stateBf16_[FWD_H_AIV_HEAD_SLOTS]{};
     AscendC::LocalTensor<float> stateFp32_[FWD_H_AIV_HEAD_SLOTS]{};
+    bool keyGateSplit_[FWD_H_AIV_HEAD_SLOTS]{};
 };
 
 } // namespace GDN
@@ -1131,7 +1159,7 @@ class Vector {
     AscendC::TBuf<AscendC::TPosition::VECCALC> stateBuf_, gateBuf_, broadcastBuf_;
     AscendC::TQue<AscendC::TPosition::VECIN, 2> in_;
     AscendC::TQue<AscendC::TPosition::VECOUT, 2> out_;
-    event_t vmte3_, mte3v_;
+    event_t vmte3_, mte3v_, vs_, sv_;
     using F = AscendC::LocalTensor<float>;
     F stateBase_, gate_, broadcast_;
 
@@ -1193,7 +1221,7 @@ class Vector {
         in_.EnQue(in);
     }
     __aicore__ inline void S3(const Args &a, const Work &w, uint32_t ps, uint32_t lane,
-                              uint32_t chunk, GM_ADDR d) {
+                              uint32_t chunk, GM_ADDR d, bool splitGate) {
         using namespace AscendC;
         const uint32_t vt = w.vTile;
         const uint32_t step = (vt <= 32U) ? 128U : 64U;
@@ -1213,6 +1241,12 @@ class Vector {
             auto in = in_.DeQue<float>();
             Mul(st[row * vt], st[row * vt], broadcast_[row * 8], vt, static_cast<uint8_t>(step), rp);
             PipeBarrier<PIPE_V>();
+            if (splitGate) {
+                for (uint32_t rep = 1; rep < 4; ++rep) {
+                    Mul(st[row * vt], st[row * vt], broadcast_[row * 8], vt, static_cast<uint8_t>(step), rp);
+                    PipeBarrier<PIPE_V>();
+                }
+            }
             Add(st[row * vt], st[row * vt], in, step * vt);
             in_.FreeTensor(in);
             if (dstBase != nullptr) {
@@ -1235,10 +1269,14 @@ public:
         broadcast_ = broadcastBuf_.Get<float>();
         vmte3_ = static_cast<event_t>(pipe_.AllocEventID<AscendC::HardEvent::V_MTE3>());
         mte3v_ = static_cast<event_t>(pipe_.AllocEventID<AscendC::HardEvent::MTE3_V>());
+        vs_ = static_cast<event_t>(pipe_.AllocEventID<AscendC::HardEvent::V_S>());
+        sv_ = static_cast<event_t>(pipe_.AllocEventID<AscendC::HardEvent::S_V>());
     }
     __aicore__ inline void End() {
         pipe_.ReleaseEventID<AscendC::HardEvent::V_MTE3>(vmte3_);
         pipe_.ReleaseEventID<AscendC::HardEvent::MTE3_V>(mte3v_);
+        pipe_.ReleaseEventID<AscendC::HardEvent::V_S>(vs_);
+        pipe_.ReleaseEventID<AscendC::HardEvent::S_V>(sv_);
     }
     __aicore__ inline void Run(const Args &a, const Work &w, uint32_t core, uint32_t lane) {
         using namespace AscendC;
@@ -1280,6 +1318,7 @@ public:
             const bool hasP = (a.initial != nullptr) || (c > 0);
             const bool update = (c + 1 < w.chunks) || (a.final != nullptr);
             // Prepare gate once per chunk (shared across pairSlots).
+            bool splitGate = false;
             if (update) {
                 auto in = in_.AllocTensor<float>();
                 GlobalTensor<float> gg;
@@ -1291,6 +1330,17 @@ public:
                 else Adds(gate_, in, 0.0F, 256);
                 in_.FreeTensor(in);
                 PipeBarrier<PIPE_V>();
+                ReduceMax(broadcast_, gate_, broadcast_[256], 256);
+                SetFlag<HardEvent::V_S>(vs_);
+                WaitFlag<HardEvent::V_S>(vs_);
+                splitGate = broadcast_.GetValue(0) > 80.0F;
+                SetFlag<HardEvent::S_V>(sv_);
+                WaitFlag<HardEvent::S_V>(sv_);
+                if (splitGate) {
+                    Mins(gate_, gate_, 320.0F, 256); PipeBarrier<PIPE_V>();
+                    Maxs(gate_, gate_, -320.0F, 256); PipeBarrier<PIPE_V>();
+                    Muls(gate_, gate_, 0.25F, 256); PipeBarrier<PIPE_V>();
+                }
                 Exp(gate_, gate_, 256);
                 PipeBarrier<PIPE_V>();
                 Brcb(broadcast_, gate_, 32, {1, 8});
@@ -1307,7 +1357,7 @@ public:
                 for (uint32_t ps = 0; ps < w.pairSlots; ++ps) {
                     GM_ADDR d = w.DSlot(a, core, ps, lane);
                     CrossCoreWaitFlag<0x2, PIPE_MTE2>(DReadyFlag(ps));
-                    S3(a, w, ps, lane, c, d);
+                    S3(a, w, ps, lane, c, d, splitGate);
                     CrossCoreSetFlag<0x2, PIPE_MTE2>(DFreeFlag(ps));
                     if (c + 1 < w.chunks) CrossCoreSetFlag<0x2, PIPE_MTE3>(HReadyFlag(ps));
                 }

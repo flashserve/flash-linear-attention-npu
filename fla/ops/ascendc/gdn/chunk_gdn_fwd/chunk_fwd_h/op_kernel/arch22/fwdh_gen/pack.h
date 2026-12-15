@@ -156,7 +156,7 @@ class PackVector {
     // Masked state update: only rows < k are updated; D rows in [k,align16(k))
     // are read but not applied (invalid rows are never operated on).
     __aicore__ inline void S3(const Args &a, const PackWork<Q> &w, uint32_t chunk, uint32_t k,
-                              GM_ADDR d, GM_ADDR pub, uint32_t first, uint32_t end) {
+                              GM_ADDR d, GM_ADDR pub, uint32_t first, uint32_t end, bool splitGate) {
         using namespace AscendC;
         for (uint32_t row = first; row < end; row += 16) {
             auto in = in_.AllocTensor<float>();
@@ -172,6 +172,12 @@ class PackVector {
                 // zero; the Add below still applies only the `apply` valid rows.
                 Mul(state_[row * 64], state_[row * 64], broadcast_[row * 8], 64, 16, rp);
                 PipeBarrier<PIPE_V>();
+                if (splitGate) {
+                    for (uint32_t rep = 1; rep < 4; ++rep) {
+                        Mul(state_[row * 64], state_[row * 64], broadcast_[row * 8], 64, 16, rp);
+                        PipeBarrier<PIPE_V>();
+                    }
+                }
                 Add(state_[row * 64], state_[row * 64], in, apply * 64);
                 PipeBarrier<PIPE_V>();
             }
@@ -258,6 +264,7 @@ public:
         for (uint32_t c = 0; c < w.chunks; ++c) {
             uint32_t start = c * 64, rows = Min(64, w.length - start);
             bool hasP = a.initial || c > 0, update = c + 1 < w.chunks || a.final;
+            bool splitGate = false;
             if (active && update) {
                 Duplicate(gate_, 1.f, Q);
                 auto in = in_.AllocTensor<float>();
@@ -269,6 +276,17 @@ public:
                 Muls(gate_, in, a.exp2 ? 0.6931471805599453F : 1.f, k);
                 in_.FreeTensor(in);
                 PipeBarrier<PIPE_V>();
+                ReduceMax(broadcast_, gate_, broadcast_[Q], k);
+                SetFlag<HardEvent::V_S>(EVENT_ID0);
+                WaitFlag<HardEvent::V_S>(EVENT_ID0);
+                splitGate = broadcast_.GetValue(0) > 80.0F;
+                SetFlag<HardEvent::S_V>(EVENT_ID0);
+                WaitFlag<HardEvent::S_V>(EVENT_ID0);
+                if (splitGate) {
+                    Mins(gate_, gate_, 320.0F, k); PipeBarrier<PIPE_V>();
+                    Maxs(gate_, gate_, -320.0F, k); PipeBarrier<PIPE_V>();
+                    Muls(gate_, gate_, 0.25F, k); PipeBarrier<PIPE_V>();
+                }
                 Exp(gate_, gate_, k);
                 PipeBarrier<PIPE_V>();
                 Brcb(broadcast_, gate_, Q / 8, {1, 8});
@@ -291,7 +309,7 @@ public:
                         const uint32_t physEnd = Min(block * 64 + 64, (k + 15) / 16 * 16);
                         if (physEnd > block * 64) {
                             S3(a, w, c, k, d, Offset(a.h, w.Snapshot(a, c + 1)),
-                               block * 64, physEnd);
+                               block * 64, physEnd, splitGate);
                         }
                     }
                 }
