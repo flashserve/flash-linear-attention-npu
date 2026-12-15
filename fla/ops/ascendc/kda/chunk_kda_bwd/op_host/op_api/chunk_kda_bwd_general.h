@@ -43,8 +43,8 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     const int64_t B=packed?1:vs.GetDim(0),H=vs.GetDim(base+(tm?1:0)),T=vs.GetDim(base+(tm?0:1));
     const int64_t K=q->GetViewShape().GetDim(rank-1),V=vs.GetDim(rank-1);
     const bool directKv256=(K==256 && V==256);
-    if(B<=0 || H<=0 || T<=0 || !(directKv256 || (K==V && (K==64 || K==128))))
-        return invalid("dimensions","requires equal heads and K=V in {64, 128, 256}");
+    if(B<=0 || H<=0 || T<=0 || !(directKv256 || IsSmallKdaShape(K,V) || (K==V && (K==64 || K==128))))
+        return invalid("dimensions","unsupported C64 K/V or empty token dimensions");
     if(!directKv256 && !useExp2)return invalid("use_exp2","K=V=64/128 requires use_exp2=true in P0");
     if(!directKv256 && useGateInKernel && (!safeGate || !aLogOptional))
         return invalid("gate","raw gate requires safe_gate=true and a_log for K=V=64/128 in P0");
@@ -61,7 +61,11 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     if(directKv256 ? (data!=DataType::DT_FLOAT16 && data!=DataType::DT_BF16 && data!=DataType::DT_FLOAT)
                    : (data!=DataType::DT_FLOAT16 && data!=DataType::DT_BF16))
         return invalid("v",directKv256?"KV256 requires FP16/BF16/FP32":"K=V=64/128 requires FP16 or BF16 in P0");
-    const auto cacheType=directKv256?DataType::DT_FLOAT:data;
+    // V2 exports FP32 caches for extended C64 calls, even with low-precision
+    // tokens. V1 and BF16 KV128 may still export model-dtype matrices.
+    const auto cacheType = aqk->GetDataType();
+    if (cacheType != DataType::DT_FLOAT && (directKv256 || cacheType != data))
+        return invalid("Aqk","expected matching forward cache dtype");
     const auto key=packed?MakeShape({H,T,K}):MakeShape({B,H,T,K});
     const auto val=packed?MakeShape({H,T,V}):MakeShape({B,H,T,V});
     const auto scalar=packed?MakeShape({H,T}):MakeShape({B,H,T});
@@ -168,7 +172,9 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
             BatchView(w,packed,ex),BatchView(u,packed,ex),BatchView(qg,packed,ex),BatchView(kg,packed,ex),BatchView(G,packed,ex),ex,
             directKv256?layout:"",true);
         for(auto *x:recompute)if(!x)return ACLNN_ERR_INNER_NULLPTR;
-        if(directKv256){
+        // The C64 forward supplies a native FP32 state scan at logical K,V.
+        // Preserve the established model-dtype scan for legacy square caches.
+        if (cacheType == DataType::DT_FLOAT || IsSmallKdaShape(K, V)) {
             const auto fwd=l0op::ChunkFwdH(BatchView(kg,packed,ex),BatchView(w,packed,ex),BatchView(u,packed,ex),nullptr,
                 BatchView(G,packed,ex),initialStateOptional,cuSeqlensOptional,chunkIndicesOptional,false,64,true,useExp2,stateVFirst,
                 BatchView(h,packed,ex),BatchView(vn,packed,ex),nullptr,ex);

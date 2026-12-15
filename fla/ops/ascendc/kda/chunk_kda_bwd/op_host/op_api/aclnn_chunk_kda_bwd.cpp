@@ -150,6 +150,7 @@ bool CopyGradient(const aclTensor *source, const aclTensor *target, aclOpExecuto
 } // namespace
 
 #ifdef KDA_BWD_STAGES_ARCH22
+#include "chunk_kda_bwd_views.h"
 #include "chunk_kda_bwd_general.h"
 #endif
 
@@ -235,6 +236,7 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
         (rawGOptional != nullptr && rawGOptional->GetDataType() == DataType::DT_FLOAT16);
     const bool isGeneralRoute = validRank && (
         (qRouteDim == 256 && vRouteDim == 256) ||
+        IsSmallKdaShape(qRouteDim, vRouteDim) ||
         (qRouteDim == 64 && vRouteDim == 64) ||
         (qRouteDim == 128 && vRouteDim == 128 && (hasBoundaryState || !useGateInKernel || hasFp16Input)));
     if (isGeneralRoute) {

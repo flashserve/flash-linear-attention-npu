@@ -1,5 +1,13 @@
 # KDA 反向优化设计
 
+## A2/A3 C64 训练扩展（V2）
+
+先按逻辑 K/V 校验全部输入、输出和缓存。已有 Prepare、DHU、Finalize 与
+Recompute 支持逻辑宽度。小 KV 和 FP32 矩阵缓存重算使用 C64 前向的
+ChunkFwdH，直接以逻辑 K、V 传入 FP32 的 kg/w/u/G、初态，产出 FP32 的
+h 和 v_new。状态占 B×Nc×HV×K×V 个 FP32 元素，packed 按总块数计。
+KV64/128 旧模型精度缓存沿用原有扫描，KV256 路由不变。
+
 ## A2/A3 输出直写
 
 设计规则版本：V2。本轮调整 Finalize 输出寻址及总接口的输出适配，Stage、tiling、workspace
