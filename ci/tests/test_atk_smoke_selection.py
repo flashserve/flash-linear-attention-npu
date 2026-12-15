@@ -52,6 +52,21 @@ class AtkSmokeSelectionTests(unittest.TestCase):
                                     self.assertEqual(values["soc"], soc)
                                     self.assertEqual(json.loads(values["case_spec"])["soc"], soc)
 
+    def test_solve_tri_a2_smoke_keeps_original_chunk64_cases(self):
+        upstream = json.loads((SMOKE.parent / "solve_tri/atk_solve_tri_a2.json").read_bytes())
+        group, = json.loads((SMOKE / "cases/solve_tri/arch22/cases.json").read_bytes())
+
+        def chunk_size(case):
+            raw = next(item["range_values"] for item in case["inputs"] if item["name"] == "case_spec")
+            return json.loads(raw)["chunk_size"]
+
+        expected = [c for c in upstream if chunk_size(c) == 64]
+        self.assertEqual(len(expected), 58)
+        self.assertEqual(group["count"], len(expected))
+        for actual, original in zip(group["cases"], expected, strict=True):
+            for key in ("id", "default_seed", "inputs"):
+                self.assertEqual(actual[key], original[key])
+
     def test_a5_release_head_ratios_on_constrained_groups(self):
         # Other routes, including other ChunkFwdO groups, have different contracts.
         groups = {

@@ -7,7 +7,7 @@
 GDN 前向、Prepare 在 A5 上守护，SolveTri 在 A2 和 A5 上守护。
 A5 的 `chunk_gated_delta_rule_fwd` 登记 30 条，`chunk_kda_fwd_fused` 登记 212 条。
 原始输入来源、种子和 CPU 双标杆适配见[标杆与用例来源](BASELINES.md)。
-GDN Prepare 在 A5 登记 72 条。SolveTri 在 A2 登记 208 条，在 A5 登记 200 条。
+GDN Prepare 在 A5 登记 72 条。SolveTri 在 A2 登记 58 条，在 A5 登记 200 条。
 `chunk_kda_bwd_recompute` 的 A5 套件共 711 条，仍保持禁用。
 
 ### A5 与 26.11.0 的兼容范围
@@ -30,7 +30,7 @@ GDN Prepare 在 A5 登记 72 条。SolveTri 在 A2 登记 208 条，在 A5 登�
 
 ### A2 SolveTri
 
-从 [A2 独立生成器](../solve_tri/gen_solve_tri_a2.py) 重建 [208 条双标杆用例](cases/solve_tri/arch22/cases.json)。ID 200–205 包含混合空序列，ID 206–207 覆盖 8193 个 token 的长序列。验证记录见 [A2 测试说明](../solve_tri/README_A2.md)。
+从 [A2 独立生成器](../solve_tri/gen_solve_tri_a2.py) 重建 [58 条双标杆用例](cases/solve_tri/arch22/cases.json)。A2 的 26.11.0 双标杆守护只选择 `chunk_size=64` 的输入，沿用独立清单的原始 ID 和种子。A5 的 200 条保持不变。ID 200–205 包含混合空序列，ID 206–207 覆盖 8193 个 token 的长序列。验证记录见 [A2 测试说明](../solve_tri/README_A2.md)。
 
 ```bash
 dir=tests/atk/smoke/cases/solve_tri
