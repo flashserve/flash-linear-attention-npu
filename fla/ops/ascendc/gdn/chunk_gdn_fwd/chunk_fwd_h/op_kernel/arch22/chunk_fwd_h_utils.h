@@ -140,6 +140,7 @@ public:
     CATLASS_DEVICE
     ~BlockEpilogue() {}
 
+    template <bool ENTRY_H_QH_ALIAS = false>
     CATLASS_DEVICE
     void operator()(
         AscendC::GlobalTensor<HElementOutput> hOutput,
@@ -191,10 +192,17 @@ public:
         const bool directStateLoad = std::is_same<FinalStateElement, float>::value &&
             storeFinalState && (!isInitialState || useInitialState);
         if (!directStateLoad) {
-            AscendC::DataCopy(hUbTensor, hInputThisSubBlock, mActualThisSubBlock * nActual);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2 + pingpongFlag);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2 + pingpongFlag);
-            AscendC::Cast(calcUbTensor, hUbTensor, AscendC::RoundMode::CAST_NONE, mActualThisSubBlock * nActual);
+            if constexpr (ENTRY_H_QH_ALIAS) {
+                static_assert(std::is_same_v<FinalStateElement, float>, "QH alias requires FP32 resident state");
+                // 私有入口强制 storeFinalState；唯一可达情形为无初态首块的 +0 状态。
+                // QH 已复用入口 H 的 GM 槽，本实例不编译任何 BF16 H 回读。
+                AscendC::Duplicate(calcUbTensor, 0.0f, mActualThisSubBlock * nActual);
+            } else {
+                AscendC::DataCopy(hUbTensor, hInputThisSubBlock, mActualThisSubBlock * nActual);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2 + pingpongFlag);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2 + pingpongFlag);
+                AscendC::Cast(calcUbTensor, hUbTensor, AscendC::RoundMode::CAST_NONE, mActualThisSubBlock * nActual);
+            }
         }
         AscendC::PipeBarrier<PIPE_V>();
         if (storeFinalState && isFinalState && std::is_same<FinalStateElement, float>::value) {
@@ -1974,6 +1982,12 @@ protected:
 
 namespace Catlass::Gemm::Kernel {
 
+struct FwdHNativeQHProcessor {
+    static constexpr bool ENABLED = false;
+    static constexpr bool ALIAS_ENTRY_H = false;
+    template <class Original> using Block = Original;
+};
+
 template<
     typename INPUT_TYPE,
     typename G_TYPE,
@@ -2144,11 +2158,20 @@ public:
     }
     
     __aicore__ inline void Process(uint32_t publishChunks = 0) {
+        FwdHNativeQHProcessor processor;
+        Process(processor, publishChunks);
+    }
+
+    template <class QHProcessor>
+    __aicore__ inline void Process(QHProcessor &processor, uint32_t publishChunks = 0) {
+        static_assert(!QHProcessor::ENABLED || (VDECAY_RESIDUAL_ && U_DIAGONAL_CORRECTION_ &&
+            !STATE_V_FIRST_ && std::is_same_v<STATE_TYPE, float>), "QH alias is a private FP32-state path");
 
         if ASCEND_IS_AIC {
             uint32_t coreNum = AscendC::GetBlockNum();
 
-            BlockMmadWH blockMmadWH(resource);
+            using WHBlock = typename QHProcessor::template Block<BlockMmadWH>;
+            WHBlock blockMmadWH(resource);
             BlockMmadKV blockMmadKV(resource);
             BlockMmadKVVFirst blockMmadKVVFirst(resource);
 
@@ -2173,7 +2196,7 @@ public:
                     // 空闲组只完成 H 初态同步及事件回收，补算 Prepare 尾段后在外层参与发布。
                     {
                         for (uint32_t published = 0; published < publishChunks; ++published) {
-                            ProcessCubeStage1(blockMmadWH, wLayout, hLayout, vLayout);
+                            ProcessCubeStage1(blockMmadWH, wLayout, hLayout, vLayout, processor);
                             ProcessCubeStage2(blockMmadKV, blockMmadKVVFirst, kLayout, vworkLayout, hworkLayout, kStride);
                         }
                     }
@@ -2184,7 +2207,7 @@ public:
             }
             while (cubeBlockScheduler.isRunning) {
                 if (currStage == 0) {
-                    ProcessCubeStage1(blockMmadWH, wLayout, hLayout, vLayout);
+                    ProcessCubeStage1(blockMmadWH, wLayout, hLayout, vLayout, processor);
                 } else {
                     ProcessCubeStage2(blockMmadKV, blockMmadKVVFirst, kLayout, vworkLayout, hworkLayout, kStride);
                 }
@@ -2313,7 +2336,7 @@ public:
                     {
                         for (uint32_t published = 0; published < publishChunks; ++published) {
                             ProcessVectorStage1(epilogueGDNFwdHVnew, betaRowStride);
-                            ProcessVectorStage2(epilogueGDNFwdHUpdate);
+                            ProcessVectorStage2<QHProcessor::ALIAS_ENTRY_H>(epilogueGDNFwdHUpdate);
                         }
                     }
                     // SDK mixed SyncAll使用flag 11/12/13，独立于H业务flag 0..4。
@@ -2325,7 +2348,7 @@ public:
                 if (currStage == 0) {
                     ProcessVectorStage1(epilogueGDNFwdHVnew, betaRowStride);
                 } else {
-                    ProcessVectorStage2(epilogueGDNFwdHUpdate);
+                    ProcessVectorStage2<QHProcessor::ALIAS_ENTRY_H>(epilogueGDNFwdHUpdate);
                 }
                 currStage ^= 0x01;
             }
@@ -2349,9 +2372,9 @@ public:
         }
     }
 
-    template <class WLayout, class HLayout, class VLayout>
+    template <class WHBlock, class QHProcessor, class WLayout, class HLayout, class VLayout>
     __aicore__ inline void ProcessCubeStage1(
-        BlockMmadWH& blockMmadWH, WLayout& wLayout, HLayout& hLayout, VLayout& vLayout)
+        WHBlock& blockMmadWH, WLayout& wLayout, HLayout& hLayout, VLayout& vLayout, QHProcessor& processor)
     {
         /* C1: v_work = w @ h[i] */
         cubeBlockScheduler.InitTasks();
@@ -2374,8 +2397,22 @@ public:
             auto tensorBlockV = GetTile(tensorV, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.n()));
             // vec2Done 保证同流上一迭代 V2 的 h 写/读完成，按槽位（流）
             // 配对而非按 i：流迁移换 i 后按 i 等待会漏等，读写 h 竞态。
+            if constexpr (QHProcessor::ENABLED) {
+                blockMmadWH.RetainEntryH(cubeBlockScheduler.GetStreamSlot(i));
+            }
             blockMmadWH(tensorBlockW, tensorBlockH, tensorBlockV, cube1Shape, cubeBlockScheduler.vec2Done[cubeBlockScheduler.GetStreamSlot(i)]);
             Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(cubeBlockScheduler.cube1Done);
+        }
+        if constexpr (QHProcessor::ENABLED) {
+            // 原 WH 双链先发布；前缀与后缀均在本 helper 完成 QH 后才进入 C2。
+            for (uint32_t i = 0; i < PING_PONG_STAGES; ++i) {
+                const auto &stream = cubeBlockScheduler.GetStream(i);
+                if (cubeBlockScheduler.StreamIsDone(stream)) continue;
+                const auto &offset = cubeBlockScheduler.GetCurTaskOffsets(stream);
+                GemmCoord qhShape{offset.blockTokens, vHeadDim, kHeadDim};
+                processor.ProcessQH(blockMmadWH, qhShape, stream, cubeBlockScheduler,
+                    cubeBlockScheduler.GetStreamSlot(i));
+            }
         }
     }
 
@@ -2539,6 +2576,7 @@ public:
         }
     }
 
+    template <bool ENTRY_H_QH_ALIAS = false>
     __aicore__ inline void ProcessVectorStage2(EpilogueGDNFwdHUpdate& epilogueGDNFwdHUpdate)
     {
         /* V2: h[i+1] += h_work if i < num_chunks - 1 else None */
@@ -2551,7 +2589,7 @@ public:
 
             if (vecBlockScheduler.NeedProcessStage2(stream)) {
                 // step 4:  h[i+1] += h_work if i < num_chunks - 1 else None
-                epilogueGDNFwdHUpdate(
+                epilogueGDNFwdHUpdate.template operator()<ENTRY_H_QH_ALIAS>(
                     gmH[vec2Offsets.hDstOffset], gmFinalState[vec2Offsets.finalStateOffset],
                     gmG[vec2Offsets.gOffset],
                     gmH[vec2Offsets.hSrcOffset],
@@ -2595,9 +2633,11 @@ __aicore__ inline constexpr bool FwdHGatedReusable()
 // gated 复用分支：构造本地 tiling 后调用 preload kernel；
 // USE_EXP2 携带 g 域，STATE_V_FIRST 携带状态布局。
 template <typename GateT, typename StateT, bool USE_EXP2, bool STATE_V_FIRST,
-          bool U_DIAGONAL_CORRECTION = false, bool VDECAY_RESIDUAL = false>
+          bool U_DIAGONAL_CORRECTION = false, bool VDECAY_RESIDUAL = false,
+          class QHProcessor = Catlass::Gemm::Kernel::FwdHNativeQHProcessor>
 __aicore__ inline void RunFwdHGatedReuse(const FwdHKernelArgs &args, GM_ADDR rawV = nullptr,
-    GM_ADDR effectiveBeta = nullptr, uint64_t residualLayoutMask = 0, uint32_t publishChunks = 0)
+    GM_ADDR effectiveBeta = nullptr, uint64_t residualLayoutMask = 0, uint32_t publishChunks = 0,
+    QHProcessor processor = {})
 {
     using DataT = bfloat16_t;
     using GatedKernel = Catlass::Gemm::Kernel::GDNFwdHKernelPreload<DataT, GateT, StateT, float,
@@ -2634,13 +2674,15 @@ __aicore__ inline void RunFwdHGatedReuse(const FwdHKernelArgs &args, GM_ADDR raw
                      args.finalState,
                      gtiling,
                      user, rawV, effectiveBeta, residualLayoutMask);
-    gatedKernel.Process(publishChunks);
+    gatedKernel.Process(processor, publishChunks);
 }
 
 template <typename GateT, typename CompilePolicy, bool STATE_V_FIRST,
-          bool U_DIAGONAL_CORRECTION = false, bool VDECAY_RESIDUAL = false>
+          bool U_DIAGONAL_CORRECTION = false, bool VDECAY_RESIDUAL = false,
+          class QHProcessor = Catlass::Gemm::Kernel::FwdHNativeQHProcessor>
 __aicore__ inline bool RunFwdHGatedDispatch(const FwdHKernelArgs &args, GM_ADDR rawV = nullptr,
-    GM_ADDR effectiveBeta = nullptr, uint64_t residualLayoutMask = 0, uint32_t publishChunks = 0)
+    GM_ADDR effectiveBeta = nullptr, uint64_t residualLayoutMask = 0, uint32_t publishChunks = 0,
+    QHProcessor processor = {})
 {
     if constexpr (FwdHGatedReusable<GateT, CompilePolicy, STATE_V_FIRST>()) {
         // 充分条件：host 的 gatedEngine 位（=gatedEligible，与 blockDim/workspace
@@ -2656,7 +2698,8 @@ __aicore__ inline bool RunFwdHGatedDispatch(const FwdHKernelArgs &args, GM_ADDR 
                 rawV == nullptr || effectiveBeta == nullptr) return false;
         }
         RunFwdHGatedReuse<GateT, GatedStateT, CompilePolicy::USE_EXP2, STATE_V_FIRST,
-            U_DIAGONAL_CORRECTION, VDECAY_RESIDUAL>(args, rawV, effectiveBeta, residualLayoutMask, publishChunks);
+            U_DIAGONAL_CORRECTION, VDECAY_RESIDUAL, QHProcessor>(
+                args, rawV, effectiveBeta, residualLayoutMask, publishChunks, processor);
         return true;
     }
     return false;

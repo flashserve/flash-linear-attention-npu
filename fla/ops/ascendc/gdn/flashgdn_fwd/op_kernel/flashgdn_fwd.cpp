@@ -44,6 +44,10 @@ __aicore__ inline bool ValidContract(const __gm__ FlashGdnFwdTilingData &t)
         p.userWorkspaceBytes != p.scratchBytes || t.aOffset != 0 ||
         p.useQkNorm || p.useGate || p.useDtBias || p.useBetaSigmoid || p.allowNegEigval || p.useExp2 ||
         (!t.isVarlen && p.nt != (t.tokens / kChunkSize + (t.tokens % kChunkSize != 0)))) return false;
+    // QH 复用已消费的完整 H 槽，FP32 的 BT32 有效载荷只占槽前半。
+    if (t.hOffset % 512 || t.hOffset > t.vNewOffset || t.vNewOffset > t.scratchOffset ||
+        t.batch > (t.vNewOffset - t.hOffset) / sizeof(uint16_t) /
+            kHeadDim / kHeadDim / t.valueHeads / p.nt) return false;
     // 原生 H/O 的 task 计数为 uint32；逐项限界，避免乘积在检查前回绕。
     if (t.sequenceCount > UINT32_MAX / t.valueHeads ||
         t.batch > UINT32_MAX / p.nt || t.batch * p.nt > UINT32_MAX / t.valueHeads) return false;
@@ -265,7 +269,7 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR b
     FinishStage();
     if (t.hasEmptySequences) StoreEmptyStates(t, cuSeqlens, initialState, finalState);
     GM_ADDR betaForH = (t.tokenMajorMask & 16) ? user + t.betaOffset : beta;
-    StateFullDomain(t, user, k, vForPrepare, betaForH, t.tokenMajorMask & ~copies & ~uint64_t{16},
+    StateFullDomain(t, user, q, k, vForPrepare, betaForH, t.tokenMajorMask & ~copies & ~uint64_t{16},
                     cuSeqlens, indices, initialState, finalState, prefix.count);
     if (t.stageLimit == 2) { AscendC::PipeBarrier<PIPE_ALL>(); return; }
     if (prefix.count) {

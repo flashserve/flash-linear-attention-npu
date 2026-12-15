@@ -77,11 +77,12 @@ __aicore__ inline void RunPhysicalO(const __gm__ FlashGdnFwdTilingData &t, GM_AD
     using InputLayout = PhysicalOQkInputLayout<QTokenMajor, KTokenMajor>;
     static_assert(kChunkSize == 32, "FlashGDN O uses the same BT32 chunk indices as H");
     // qkRawOffset此处约定为BF16 [B,Hv,T,32]，仅valid×valid有定义，尾块行距仍为32。
-    Catlass::Gemm::Kernel::GDNFwdOKernel<bfloat16_t, float, float, true, InputLayout, true, 32, true> kernel;
+    Catlass::Gemm::Kernel::GDNFwdOKernel<bfloat16_t, float, float, true, InputLayout, true, 32, true, true> kernel;
     kernel.Init(q, k, user + t.vNewOffset, user + t.hOffset,
                 user + t.gCumsumOffset, t.isVarlen ? cu : nullptr, t.isVarlen ? indices : nullptr, output,
                 &local, scratchOverride != nullptr ? scratchOverride : user + t.scratchOffset,
                 user + t.qkRawOffset, firstChunk, chunkCount, firstCore);
+    kernel.BindPrecomputedQH(user + t.hOffset);
     kernel.Process();
 }
 

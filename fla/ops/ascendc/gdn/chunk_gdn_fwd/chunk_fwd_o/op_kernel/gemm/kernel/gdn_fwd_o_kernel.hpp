@@ -121,7 +121,7 @@ template<
     typename WORKSPACE_TYPE,
     bool OutputTokenFirst = false,
     typename QkInputLayout = GDNFwdOHeadMajorQkLayout, bool OverlapDense = false,
-    uint32_t ChunkRows = 0, bool UsePremaskedA = false
+    uint32_t ChunkRows = 0, bool UsePremaskedA = false, bool PrecomputedQH = false
 >
 class GDNFwdOKernel {
 public:
@@ -134,6 +134,9 @@ public:
     static constexpr uint32_t PREMASKED_A_STRIDE = 32;
     static_assert(!USE_PREMASKED_A || (USE_PRECOMPUTED_QK && ChunkRows == 32),
         "Premasked A uses Prepare-published BT32 input");
+    static_assert(!PrecomputedQH || (USE_PREMASKED_A && ChunkRows == 32 &&
+        std::is_same_v<WORKSPACE_TYPE, float> && sizeof(INPUT_TYPE) == 2),
+        "Precomputed QH uses the private BT32 FP32 entry-H handoff");
 
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
     using ArchTag = Arch::Ascend950;
@@ -467,172 +470,252 @@ public:
     }
 #endif
 
+    // 与 df4184a 的生产者一致：原 entry-H BF16 槽前半保存 FP32 QH，行距128。
+    __aicore__ inline void BindPrecomputedQH(GM_ADDR qh) {
+        static_assert(PrecomputedQH, "Only a precomputed-QH instance may bind the entry-H handoff");
+        gmHWorkspace.SetGlobalBuffer(reinterpret_cast<__gm__ ElementOinter *>(qh));
+    }
+
+private:
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+    using AvOnlyBase = BlockMmadAttenVNEWOvl;
+#else
+    using AvOnlyBase = BlockMmadAttenVNEW128;
+#endif
+    class AvOnlyBlock : public AvOnlyBase {
+    public:
+        __aicore__ explicit AvOnlyBlock(Arch::Resource<ArchTag> &res)
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+            : AvOnlyBase(res, 0, 4, 5, 0, 0)
+#else
+            : AvOnlyBase(res)
+#endif
+        {
+            // unitFlag构造未初始化此数组；A2单AV实例只用L0C ready id 0。
+            for (uint32_t i = 0; i < AvOnlyBase::L0C_STAGES; ++i) {
+                this->l0CEventList[i] = i;
+            }
+        }
+    };
+
+    __aicore__ inline void ProcessAvOnly() {
+        uint32_t coreIdx = AscendC::GetBlockIdx();
+        uint32_t coreNum = AscendC::GetBlockNum();
+        AvOnlyBlock blockMmadAV(resource);
+        auto aLayout = tla::MakeLayout<ElementAttenMasked, LayoutAttenMasked>(
+            coreNum * chunkSize * PING_PONG_STAGES, PREMASKED_A_STRIDE);
+        auto vLayout = tla::MakeLayout<ElementVNEW, LayoutVNEW>(shapeBatch * vNumHead * seqlen, vHeadDim);
+        auto workLayout = tla::MakeLayout<ElementOinter, LayoutOinter>(
+            coreNum * chunkSize * PING_PONG_STAGES, cubeBlockScheduler.vBlockSize);
+
+        while (cubeBlockScheduler.isRunning) {
+            cubeBlockScheduler.InitTask();
+            if (cubeBlockScheduler.isRunning && coreIdx < coreNum) {
+                // AIC立即处理当前task；AIV仍按原滞后一拍顺序消费同一stage。
+                uint32_t streamId = cubeBlockScheduler.GetCurStageId();
+                GDNFwdOOffsets &offsets = cubeBlockScheduler.GetCube1Offsets();
+                GemmCoord shape{offsets.blockTokens, offsets.vBlockDim, offsets.blockTokens};
+                auto a = tla::MakeTensor(gmAftermaskWorkspace[offsets.gOffset * PREMASKED_A_STRIDE],
+                    aLayout, Catlass::Arch::PositionGM{});
+                auto v = tla::MakeTensor(gmV[offsets.ovOffset], vLayout, Catlass::Arch::PositionGM{});
+                auto work = tla::MakeTensor(gmVWorkspace[offsets.hvWorkOffset],
+                    workLayout, Catlass::Arch::PositionGM{});
+                auto blockA = GetTile(a, tla::MakeCoord(0, 0), tla::MakeShape(shape.m(), shape.k()));
+                auto blockV = GetTile(v, tla::MakeCoord(0, 0), tla::MakeShape(shape.k(), shape.n()));
+                auto blockWork = GetTile(work, tla::MakeCoord(0, 0), tla::MakeShape(shape.m(), shape.n()));
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+                // 只读输入先装载，工作槽信用只保护后续AV写出。
+                blockMmadAV.preSetL1Flags();
+                blockMmadAV.copyGmToL1(blockA, blockV, shape);
+                Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec2Done[streamId]);
+                blockMmadAV.preSetL0Flags();
+                blockMmadAV.executeCompute(blockWork, shape);
+                blockMmadAV.finalWaitFlags();
+#else
+                Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec2Done[streamId]);
+                blockMmadAV.preSetFlags();
+                blockMmadAV(blockA, blockV, blockWork, shape);
+                blockMmadAV.finalWaitFlags();
+#endif
+                Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(cubeBlockScheduler.cube3Done[streamId]);
+            }
+        }
+        Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec2Done[0]);
+        Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec2Done[1]);
+    }
+
+public:
     __aicore__ inline void Process() {
         if constexpr (ChunkRows != 0) {
             if (chunkSize != ChunkRows) return;
         }
         if ASCEND_IS_AIC {
-            uint32_t coreIdx = AscendC::GetBlockIdx();
-            uint32_t coreNum = AscendC::GetBlockNum();
+            if constexpr (PrecomputedQH) {
+                ProcessAvOnly();
+            } else {
+                uint32_t coreIdx = AscendC::GetBlockIdx();
+                uint32_t coreNum = AscendC::GetBlockNum();
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
-            // BT32 使用独立的 32 行 tile；原生实例保留 64/128 分派。
-            // 多序列 varlen 及显式 OverlapDense 实例复用同一重叠协议。
-            constexpr uint32_t OVERLAP_MIN_VARLEN_SEQS = 4;
-            const bool useOverlapPath = ((ChunkRows == 32 && chunkSize == 32) ||
-                                         chunkSize == 64 || chunkSize == 128) && (vHeadDim <= 128) &&
-                                         (kHeadDim <= 128) && ((isVariedLen == 0 && OverlapDense) || ((isVariedLen != 0) &&
-                                         (tokenBatch >= OVERLAP_MIN_VARLEN_SEQS)));
-            if (useOverlapPath) {
-                if (chunkSize <= 64) {
-                    // chunk32/64：L1 分区与 L0C 三槽均由实际模板形状推导。
-                    ProcessOverlapVarlen<BlockMmadQKOvl, BlockMmadQHOvl, BlockMmadAttenVNEWOvl,
-                        BlockMmadQKOvl::L1A_TILE_SIZE + BlockMmadQKOvl::L1B_TILE_SIZE,
-                        BlockMmadQKOvl::L0C_TILE_SIZE, BlockMmadQKOvl::L0C_TILE_SIZE * 2>(coreIdx, coreNum);
-                } else {
-                    // chunk128：L1 分区由 tile 形状推导；L0C 双槽——QK/QH 共槽 0（该
-                    // 交接有跨核 vec2Done 等待提供间距），AV 独占槽 1
-                    ProcessOverlapVarlen<BlockMmadQKOvl128, BlockMmadQHOvl128, BlockMmadAttenVNEWOvl128,
-                        BlockMmadQKOvl128::L1A_TILE_SIZE + BlockMmadQKOvl128::L1B_TILE_SIZE,
-                        0, BlockMmadQKOvl128::L0C_TILE_SIZE>(coreIdx, coreNum);
-                }
-                return;
-            }
-#endif
-
-            BlockMmadQK blockMmadQK(resource);
-            BlockMmadQH128 blockMmadQH128(resource);
-            BlockMmadQH256 blockMmadQH256(resource);
-            BlockMmadAttenVNEW128 blockMmadAttenVNEW128(resource);
-            BlockMmadAttenVNEW256 blockMmadAttenVNEW256(resource);
-
-            auto qLayout = QkInputLayout::template MakeQLayout<ElementQ, LayoutQ>(shapeBatch, kNumHead, seqlen, kHeadDim);
-            auto kLayout = QkInputLayout::template MakeKLayout<ElementK, LayoutK>(shapeBatch, kNumHead, seqlen, kHeadDim);
-            auto hLayout = tla::MakeLayout<ElementH, LayoutH>(shapeBatch * vNumHead * seqlen * kHeadDim, vHeadDim);
-            auto ointerLayout = tla::MakeLayout<ElementOinter, LayoutOinter>(coreNum * chunkSize * PING_PONG_STAGES, cubeBlockScheduler.vBlockSize);
-            auto vnewLayout = tla::MakeLayout<ElementVNEW, LayoutVNEW>(shapeBatch * vNumHead * seqlen, vHeadDim);
-
-            bool needRun = false;
-
-            // Q 复用：流水线滞后一拍，Cube2 处理的正是 Cube1 上一迭代装载的 task，
-            // 其 Q tile 还在 L1A 槽里；源相同（qkOffset/行数一致）即跳过重复装载，
-            // 数值路径不变
-            int64_t cube1QOffsetSlot[PING_PONG_STAGES] = {-1, -1};
-            uint32_t cube1QRowsSlot[PING_PONG_STAGES] = {0, 0};
-            // Q 复用收益取决于 Q 的空间局部性，用 HV×B 衡量；低头数长序列形态无
-            // 复作可言，达密度阈值才开启。SkipNextADataCopy 依赖 L1A 跨迭代驻留，
-            // 仅在 DAV_2201 上验证过，其他架构一律关闭。
-            // FORM_DENSITY_MIN_HVxB 与 qkmask epilogue 的同名常量是同一阈值，需同步修改。
-            constexpr uint32_t FORM_DENSITY_MIN_HVxB = 16;
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
-            const bool enableQReuse = !USE_PRECOMPUTED_QK && (vNumHead * shapeBatch >= FORM_DENSITY_MIN_HVxB);
-#else
-            const bool enableQReuse = false;
-#endif
-
-            while (cubeBlockScheduler.isRunning) {
-                cubeBlockScheduler.InitTask();
-
-                if constexpr (!USE_PRECOMPUTED_QK) {
-                    if (cubeBlockScheduler.isRunning && coreIdx < coreNum) {
-                        uint32_t streamId = cubeBlockScheduler.GetCurStageId();
-
-                        GDNFwdOOffsets& cube1Offsets = cubeBlockScheduler.GetCube1Offsets();
-                        int64_t cube1OffsetQ = QkInputLayout::QOffset(cube1Offsets.qkOffset, kNumHead, seqlen, kHeadDim);
-                        int64_t cube1OffsetK = QkInputLayout::KOffset(cube1Offsets.qkOffset, kNumHead, seqlen, kHeadDim);
-                        int64_t cube1OffsetAttn = cube1Offsets.attnWorkOffset;
-                        auto attenLayout = tla::MakeLayout<ElementAtten, LayoutAtten>(coreNum * chunkSize * PING_PONG_STAGES, cube1Offsets.blockTokens);
-                        auto tensorQ = tla::MakeTensor(gmQ[cube1OffsetQ], qLayout, Catlass::Arch::PositionGM{});
-                        auto tensorK = tla::MakeTensor(gmK[cube1OffsetK], kLayout, Catlass::Arch::PositionGM{});
-                        auto tensorAttn = tla::MakeTensor(gmAttnWorkspace[cube1OffsetAttn], attenLayout, Catlass::Arch::PositionGM{});
-                        GemmCoord cube1Shape{cube1Offsets.blockTokens, cube1Offsets.blockTokens, kHeadDim};
-                        auto tensorBlockQ = GetTile(tensorQ, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.k()));
-                        auto tensorBlockK = GetTile(tensorK, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.k(), cube1Shape.n()));
-                        auto tensorBlockAttn = GetTile(tensorAttn, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.n()));
-                        // 记录本槽 Q tile 源，供下一迭代 Cube2 复用判定
-                        cube1QOffsetSlot[streamId] = cube1OffsetQ;
-                        cube1QRowsSlot[streamId] = cube1Offsets.blockTokens;
-                        blockMmadQK.preSetFlags();
-                        blockMmadQK(tensorBlockQ, tensorBlockK, tensorBlockAttn, cube1Shape);
-                        blockMmadQK.finalWaitFlags();
-                        Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(cubeBlockScheduler.cube1Done[streamId]);
-
+    #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+                // BT32 使用独立的 32 行 tile；原生实例保留 64/128 分派。
+                // 多序列 varlen 及显式 OverlapDense 实例复用同一重叠协议。
+                constexpr uint32_t OVERLAP_MIN_VARLEN_SEQS = 4;
+                const bool useOverlapPath = ((ChunkRows == 32 && chunkSize == 32) ||
+                                             chunkSize == 64 || chunkSize == 128) && (vHeadDim <= 128) &&
+                                             (kHeadDim <= 128) && ((isVariedLen == 0 && OverlapDense) || ((isVariedLen != 0) &&
+                                             (tokenBatch >= OVERLAP_MIN_VARLEN_SEQS)));
+                if (useOverlapPath) {
+                    if (chunkSize <= 64) {
+                        // chunk32/64：L1 分区与 L0C 三槽均由实际模板形状推导。
+                        ProcessOverlapVarlen<BlockMmadQKOvl, BlockMmadQHOvl, BlockMmadAttenVNEWOvl,
+                            BlockMmadQKOvl::L1A_TILE_SIZE + BlockMmadQKOvl::L1B_TILE_SIZE,
+                            BlockMmadQKOvl::L0C_TILE_SIZE, BlockMmadQKOvl::L0C_TILE_SIZE * 2>(coreIdx, coreNum);
+                    } else {
+                        // chunk128：L1 分区由 tile 形状推导；L0C 双槽——QK/QH 共槽 0（该
+                        // 交接有跨核 vec2Done 等待提供间距），AV 独占槽 1
+                        ProcessOverlapVarlen<BlockMmadQKOvl128, BlockMmadQHOvl128, BlockMmadAttenVNEWOvl128,
+                            BlockMmadQKOvl128::L1A_TILE_SIZE + BlockMmadQKOvl128::L1B_TILE_SIZE,
+                            0, BlockMmadQKOvl128::L0C_TILE_SIZE>(coreIdx, coreNum);
                     }
+                    return;
                 }
-                // AscendC::PipeBarrier<PIPE_ALL>();
+    #endif
 
-                if (needRun && coreIdx < coreNum) {
-                    uint32_t streamId = cubeBlockScheduler.GetPrevStageId();
-                    if constexpr (!USE_PREMASKED_A) {
-                        Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec1Done[streamId]);
-                    }
-                    // vec2Done protects the H/V workspace consumed by Cube2/3; Cube1 uses a separate slot.
-                    Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec2Done[streamId]);
-                    GDNFwdOOffsets& cube2Offsets = cubeBlockScheduler.GetCube23Offsets();
-                    int64_t cube2OffsetQ = QkInputLayout::QOffset(cube2Offsets.qkOffset, kNumHead, seqlen, kHeadDim);
-                    int64_t cube2OffsetH = cube2Offsets.hOffset;
-                    int64_t cube2OffsetHWork = cube2Offsets.hvWorkOffset;
-                    auto tensorQ = tla::MakeTensor(gmQ[cube2OffsetQ], qLayout, Catlass::Arch::PositionGM{});
-                    auto tensorH = tla::MakeTensor(gmH[cube2OffsetH], hLayout, Catlass::Arch::PositionGM{});
-                    auto tensorHWork = tla::MakeTensor(gmHWorkspace[cube2OffsetHWork], ointerLayout, Catlass::Arch::PositionGM{});
-                    GemmCoord cube2Shape{cube2Offsets.blockTokens, cube2Offsets.vBlockDim, kHeadDim};
-                    auto tensorBlockQ = GetTile(tensorQ, tla::MakeCoord(0, 0), tla::MakeShape(cube2Shape.m(), cube2Shape.k()));
-                    auto tensorBlockH = GetTile(tensorH, tla::MakeCoord(0, 0), tla::MakeShape(cube2Shape.k(), cube2Shape.n()));
-                    auto tensorBlockHWork = GetTile(tensorHWork, tla::MakeCoord(0, 0), tla::MakeShape(cube2Shape.m(), cube2Shape.n()));
-                    // Q 复用仅支持单 k-block（kHeadDim<=128）；更大 K 时多 k-block
-                    // 的槽推进不再同步，必须正常装载
-                    if (enableQReuse && kHeadDim <= 128 && cube2OffsetQ == cube1QOffsetSlot[streamId] &&
-                        cube2Offsets.blockTokens == cube1QRowsSlot[streamId]) {
-                        if (cube2Offsets.vBlockDim <= 128) {
-                            blockMmadQH128.SkipNextADataCopy();
-                        } else {
-                            blockMmadQH256.SkipNextADataCopy();
+                BlockMmadQK blockMmadQK(resource);
+                BlockMmadQH128 blockMmadQH128(resource);
+                BlockMmadQH256 blockMmadQH256(resource);
+                BlockMmadAttenVNEW128 blockMmadAttenVNEW128(resource);
+                BlockMmadAttenVNEW256 blockMmadAttenVNEW256(resource);
+
+                auto qLayout = QkInputLayout::template MakeQLayout<ElementQ, LayoutQ>(shapeBatch, kNumHead, seqlen, kHeadDim);
+                auto kLayout = QkInputLayout::template MakeKLayout<ElementK, LayoutK>(shapeBatch, kNumHead, seqlen, kHeadDim);
+                auto hLayout = tla::MakeLayout<ElementH, LayoutH>(shapeBatch * vNumHead * seqlen * kHeadDim, vHeadDim);
+                auto ointerLayout = tla::MakeLayout<ElementOinter, LayoutOinter>(coreNum * chunkSize * PING_PONG_STAGES, cubeBlockScheduler.vBlockSize);
+                auto vnewLayout = tla::MakeLayout<ElementVNEW, LayoutVNEW>(shapeBatch * vNumHead * seqlen, vHeadDim);
+
+                bool needRun = false;
+
+                // Q 复用：流水线滞后一拍，Cube2 处理的正是 Cube1 上一迭代装载的 task，
+                // 其 Q tile 还在 L1A 槽里；源相同（qkOffset/行数一致）即跳过重复装载，
+                // 数值路径不变
+                int64_t cube1QOffsetSlot[PING_PONG_STAGES] = {-1, -1};
+                uint32_t cube1QRowsSlot[PING_PONG_STAGES] = {0, 0};
+                // Q 复用收益取决于 Q 的空间局部性，用 HV×B 衡量；低头数长序列形态无
+                // 复作可言，达密度阈值才开启。SkipNextADataCopy 依赖 L1A 跨迭代驻留，
+                // 仅在 DAV_2201 上验证过，其他架构一律关闭。
+                // FORM_DENSITY_MIN_HVxB 与 qkmask epilogue 的同名常量是同一阈值，需同步修改。
+                constexpr uint32_t FORM_DENSITY_MIN_HVxB = 16;
+    #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+                const bool enableQReuse = !USE_PRECOMPUTED_QK && (vNumHead * shapeBatch >= FORM_DENSITY_MIN_HVxB);
+    #else
+                const bool enableQReuse = false;
+    #endif
+
+                while (cubeBlockScheduler.isRunning) {
+                    cubeBlockScheduler.InitTask();
+
+                    if constexpr (!USE_PRECOMPUTED_QK) {
+                        if (cubeBlockScheduler.isRunning && coreIdx < coreNum) {
+                            uint32_t streamId = cubeBlockScheduler.GetCurStageId();
+
+                            GDNFwdOOffsets& cube1Offsets = cubeBlockScheduler.GetCube1Offsets();
+                            int64_t cube1OffsetQ = QkInputLayout::QOffset(cube1Offsets.qkOffset, kNumHead, seqlen, kHeadDim);
+                            int64_t cube1OffsetK = QkInputLayout::KOffset(cube1Offsets.qkOffset, kNumHead, seqlen, kHeadDim);
+                            int64_t cube1OffsetAttn = cube1Offsets.attnWorkOffset;
+                            auto attenLayout = tla::MakeLayout<ElementAtten, LayoutAtten>(coreNum * chunkSize * PING_PONG_STAGES, cube1Offsets.blockTokens);
+                            auto tensorQ = tla::MakeTensor(gmQ[cube1OffsetQ], qLayout, Catlass::Arch::PositionGM{});
+                            auto tensorK = tla::MakeTensor(gmK[cube1OffsetK], kLayout, Catlass::Arch::PositionGM{});
+                            auto tensorAttn = tla::MakeTensor(gmAttnWorkspace[cube1OffsetAttn], attenLayout, Catlass::Arch::PositionGM{});
+                            GemmCoord cube1Shape{cube1Offsets.blockTokens, cube1Offsets.blockTokens, kHeadDim};
+                            auto tensorBlockQ = GetTile(tensorQ, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.k()));
+                            auto tensorBlockK = GetTile(tensorK, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.k(), cube1Shape.n()));
+                            auto tensorBlockAttn = GetTile(tensorAttn, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.n()));
+                            // 记录本槽 Q tile 源，供下一迭代 Cube2 复用判定
+                            cube1QOffsetSlot[streamId] = cube1OffsetQ;
+                            cube1QRowsSlot[streamId] = cube1Offsets.blockTokens;
+                            blockMmadQK.preSetFlags();
+                            blockMmadQK(tensorBlockQ, tensorBlockK, tensorBlockAttn, cube1Shape);
+                            blockMmadQK.finalWaitFlags();
+                            Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(cubeBlockScheduler.cube1Done[streamId]);
+
                         }
                     }
-                    if (cube2Offsets.vBlockDim <= 128) {
-                        blockMmadQH128.preSetFlags();
-                        blockMmadQH128(tensorBlockQ, tensorBlockH, tensorBlockHWork, cube2Shape);
-                        blockMmadQH128.finalWaitFlags();
-                    } else {
-                        blockMmadQH256.preSetFlags();
-                        blockMmadQH256(tensorBlockQ, tensorBlockH, tensorBlockHWork, cube2Shape);
-                        blockMmadQH256.finalWaitFlags();
-                    }
-                }
+                    // AscendC::PipeBarrier<PIPE_ALL>();
 
-                AscendC::PipeBarrier<PIPE_MTE2>();
-                AscendC::PipeBarrier<PIPE_FIX>();
-
-                if (needRun && coreIdx < coreNum) {
-                    uint32_t streamId = cubeBlockScheduler.GetPrevStageId();
-                    GDNFwdOOffsets& cube3Offsets = cubeBlockScheduler.GetCube23Offsets();
-                    int64_t cube3OffsetAttnMask = USE_PREMASKED_A ? cube3Offsets.gOffset * PREMASKED_A_STRIDE : cube3Offsets.attnWorkOffset;
-                    int64_t cube3OffsetV = cube3Offsets.ovOffset;
-                    int64_t cube3OffsetVWork = cube3Offsets.hvWorkOffset;
-                    auto attenLayout = tla::MakeLayout<ElementAtten, LayoutAtten>(coreNum * chunkSize * PING_PONG_STAGES, USE_PREMASKED_A ? PREMASKED_A_STRIDE : cube3Offsets.blockTokens);
-                    auto tensorAttnMask = tla::MakeTensor(gmAftermaskWorkspace[cube3OffsetAttnMask], attenLayout, Catlass::Arch::PositionGM{});
-                    auto tensorV = tla::MakeTensor(gmV[cube3OffsetV], vnewLayout, Catlass::Arch::PositionGM{});
-                    auto tensorVWork = tla::MakeTensor(gmVWorkspace[cube3OffsetVWork], ointerLayout, Catlass::Arch::PositionGM{});
-                    GemmCoord cube3Shape{cube3Offsets.blockTokens, cube3Offsets.vBlockDim, cube3Offsets.blockTokens};
-                    auto tensorBlockAttnMask = GetTile(tensorAttnMask, tla::MakeCoord(0, 0), tla::MakeShape(cube3Shape.m(), cube3Shape.k()));
-                    auto tensorBlockV = GetTile(tensorV, tla::MakeCoord(0, 0), tla::MakeShape(cube3Shape.k(), cube3Shape.n()));
-                    auto tensorBlockVWork = GetTile(tensorVWork, tla::MakeCoord(0, 0), tla::MakeShape(cube3Shape.m(), cube3Shape.n()));
-                    if (cube3Offsets.vBlockDim <= 128) {
-                        blockMmadAttenVNEW128.preSetFlags();
-                        blockMmadAttenVNEW128(tensorBlockAttnMask, tensorBlockV, tensorBlockVWork, cube3Shape);
-                        blockMmadAttenVNEW128.finalWaitFlags();
-                    } else {
-                        blockMmadAttenVNEW256.preSetFlags();
-                        blockMmadAttenVNEW256(tensorBlockAttnMask, tensorBlockV, tensorBlockVWork, cube3Shape);
-                        blockMmadAttenVNEW256.finalWaitFlags();
+                    if (needRun && coreIdx < coreNum) {
+                        uint32_t streamId = cubeBlockScheduler.GetPrevStageId();
+                        if constexpr (!USE_PREMASKED_A) {
+                            Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec1Done[streamId]);
+                        }
+                        // vec2Done protects the H/V workspace consumed by Cube2/3; Cube1 uses a separate slot.
+                        Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec2Done[streamId]);
+                        GDNFwdOOffsets& cube2Offsets = cubeBlockScheduler.GetCube23Offsets();
+                        int64_t cube2OffsetQ = QkInputLayout::QOffset(cube2Offsets.qkOffset, kNumHead, seqlen, kHeadDim);
+                        int64_t cube2OffsetH = cube2Offsets.hOffset;
+                        int64_t cube2OffsetHWork = cube2Offsets.hvWorkOffset;
+                        auto tensorQ = tla::MakeTensor(gmQ[cube2OffsetQ], qLayout, Catlass::Arch::PositionGM{});
+                        auto tensorH = tla::MakeTensor(gmH[cube2OffsetH], hLayout, Catlass::Arch::PositionGM{});
+                        auto tensorHWork = tla::MakeTensor(gmHWorkspace[cube2OffsetHWork], ointerLayout, Catlass::Arch::PositionGM{});
+                        GemmCoord cube2Shape{cube2Offsets.blockTokens, cube2Offsets.vBlockDim, kHeadDim};
+                        auto tensorBlockQ = GetTile(tensorQ, tla::MakeCoord(0, 0), tla::MakeShape(cube2Shape.m(), cube2Shape.k()));
+                        auto tensorBlockH = GetTile(tensorH, tla::MakeCoord(0, 0), tla::MakeShape(cube2Shape.k(), cube2Shape.n()));
+                        auto tensorBlockHWork = GetTile(tensorHWork, tla::MakeCoord(0, 0), tla::MakeShape(cube2Shape.m(), cube2Shape.n()));
+                        // Q 复用仅支持单 k-block（kHeadDim<=128）；更大 K 时多 k-block
+                        // 的槽推进不再同步，必须正常装载
+                        if (enableQReuse && kHeadDim <= 128 && cube2OffsetQ == cube1QOffsetSlot[streamId] &&
+                            cube2Offsets.blockTokens == cube1QRowsSlot[streamId]) {
+                            if (cube2Offsets.vBlockDim <= 128) {
+                                blockMmadQH128.SkipNextADataCopy();
+                            } else {
+                                blockMmadQH256.SkipNextADataCopy();
+                            }
+                        }
+                        if (cube2Offsets.vBlockDim <= 128) {
+                            blockMmadQH128.preSetFlags();
+                            blockMmadQH128(tensorBlockQ, tensorBlockH, tensorBlockHWork, cube2Shape);
+                            blockMmadQH128.finalWaitFlags();
+                        } else {
+                            blockMmadQH256.preSetFlags();
+                            blockMmadQH256(tensorBlockQ, tensorBlockH, tensorBlockHWork, cube2Shape);
+                            blockMmadQH256.finalWaitFlags();
+                        }
                     }
-                    Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(cubeBlockScheduler.cube3Done[streamId]);
+
+                    AscendC::PipeBarrier<PIPE_MTE2>();
+                    AscendC::PipeBarrier<PIPE_FIX>();
+
+                    if (needRun && coreIdx < coreNum) {
+                        uint32_t streamId = cubeBlockScheduler.GetPrevStageId();
+                        GDNFwdOOffsets& cube3Offsets = cubeBlockScheduler.GetCube23Offsets();
+                        int64_t cube3OffsetAttnMask = USE_PREMASKED_A ? cube3Offsets.gOffset * PREMASKED_A_STRIDE : cube3Offsets.attnWorkOffset;
+                        int64_t cube3OffsetV = cube3Offsets.ovOffset;
+                        int64_t cube3OffsetVWork = cube3Offsets.hvWorkOffset;
+                        auto attenLayout = tla::MakeLayout<ElementAtten, LayoutAtten>(coreNum * chunkSize * PING_PONG_STAGES, USE_PREMASKED_A ? PREMASKED_A_STRIDE : cube3Offsets.blockTokens);
+                        auto tensorAttnMask = tla::MakeTensor(gmAftermaskWorkspace[cube3OffsetAttnMask], attenLayout, Catlass::Arch::PositionGM{});
+                        auto tensorV = tla::MakeTensor(gmV[cube3OffsetV], vnewLayout, Catlass::Arch::PositionGM{});
+                        auto tensorVWork = tla::MakeTensor(gmVWorkspace[cube3OffsetVWork], ointerLayout, Catlass::Arch::PositionGM{});
+                        GemmCoord cube3Shape{cube3Offsets.blockTokens, cube3Offsets.vBlockDim, cube3Offsets.blockTokens};
+                        auto tensorBlockAttnMask = GetTile(tensorAttnMask, tla::MakeCoord(0, 0), tla::MakeShape(cube3Shape.m(), cube3Shape.k()));
+                        auto tensorBlockV = GetTile(tensorV, tla::MakeCoord(0, 0), tla::MakeShape(cube3Shape.k(), cube3Shape.n()));
+                        auto tensorBlockVWork = GetTile(tensorVWork, tla::MakeCoord(0, 0), tla::MakeShape(cube3Shape.m(), cube3Shape.n()));
+                        if (cube3Offsets.vBlockDim <= 128) {
+                            blockMmadAttenVNEW128.preSetFlags();
+                            blockMmadAttenVNEW128(tensorBlockAttnMask, tensorBlockV, tensorBlockVWork, cube3Shape);
+                            blockMmadAttenVNEW128.finalWaitFlags();
+                        } else {
+                            blockMmadAttenVNEW256.preSetFlags();
+                            blockMmadAttenVNEW256(tensorBlockAttnMask, tensorBlockV, tensorBlockVWork, cube3Shape);
+                            blockMmadAttenVNEW256.finalWaitFlags();
+                        }
+                        Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(cubeBlockScheduler.cube3Done[streamId]);
+                    }
+                    needRun = true;
+                    // AscendC::PipeBarrier<PIPE_ALL>();
                 }
-                needRun = true;
-                // AscendC::PipeBarrier<PIPE_ALL>();
+                Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec2Done[0]);
+                Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec2Done[1]);
+
             }
-            Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec2Done[0]);
-            Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec2Done[1]);
         }
 
         if ASCEND_IS_AIV {
@@ -710,6 +793,13 @@ public:
                     int64_t vec2OffsetG = vec2Offsets.gOffset;
                     int64_t vec2OffsetVWork = vec2Offsets.hvWorkOffset;
                     int64_t vec2OffsetHWork = vec2Offsets.hvWorkOffset;
+                    if constexpr (PrecomputedQH) {
+                        static_assert(sizeof(ElementOinter) == 2 * sizeof(ElementH),
+                            "Entry H uses BF16 elements and QH uses FP32 elements");
+                        // 先转换BF16物理槽基址，再加同一FP32列偏移；行距保持128。
+                        vec2OffsetHWork = (vec2Offsets.hOffset - vec2Offsets.vBlockOffset) / 2 +
+                            vec2Offsets.vBlockOffset;
+                    }
                     EpilogueGDNFwdOOutput epilogueGDNFwdOOutput(resource);
                     epilogueGDNFwdOOutput.template operator()<OutputTokenFirst>(
                         gmO[vec2OffsetO],
