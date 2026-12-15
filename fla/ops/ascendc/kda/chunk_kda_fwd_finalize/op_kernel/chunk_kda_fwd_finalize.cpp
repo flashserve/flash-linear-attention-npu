@@ -8,7 +8,6 @@
 #include "chunk_kda_fwd_finalize_tiling_key.h"
 #include "chunk_kda_fwd_finalize_kernel.h"
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
-#include "arch22/chunk_kda_fwd_finalize_general_launch.h"
 #include "arch22/chunk_kda_fwd_finalize_p32.h"
 #endif
 
