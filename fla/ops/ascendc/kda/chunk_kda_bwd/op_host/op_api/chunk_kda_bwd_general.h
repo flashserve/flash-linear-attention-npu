@@ -52,8 +52,8 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
         return invalid("lower_bound","safe gate requires lower_bound < 0");
     if(directKv256 && !disableRecompute && useGateInKernel && !safeGate)
         return invalid("safe_gate","raw-gate recompute requires safe_gate=true");
-    if(stateVFirst && (!directKv256 || !disableRecompute))
-        return invalid("state_v_first","P0 requires K-first state for K=V=64/128 and for recompute");
+    if(directKv256 && stateVFirst && !disableRecompute)
+        return invalid("state_v_first","KV256 recompute requires K-first state");
     if(T>INT64_MAX/B/H/256/16)return invalid("size","workspace size overflow");
     const auto data=v->GetDataType();
     if(directKv256 ? (data!=DataType::DT_FLOAT16 && data!=DataType::DT_BF16 && data!=DataType::DT_FLOAT)
@@ -112,7 +112,7 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
         }
     }else if(chunkIndicesOptional)return invalid("chunk_indices","requires cu_seqlens");
     const int64_t stateRows=stateVFirst?V:K,stateCols=stateVFirst?K:V;
-    const auto state=packed?MakeShape({nc,H,stateRows,stateCols}):MakeShape({B,nc,H,stateRows,stateCols});
+    auto state=packed?MakeShape({nc,H,stateRows,stateCols}):MakeShape({B,nc,H,stateRows,stateCols});
     const auto boundary=MakeShape({cuSeqlensOptional?int64_t(cuSeqlensOptional->Size()-1):B,H,stateRows,stateCols});
     for(auto *x:{initialStateOptional,dhtOptional,dh0OutOptional})
         if(x && !MatchesTensor(x,boundary,DataType::DT_FLOAT))return invalid("state","requires contiguous FP32 [S,H,K,V] or [S,H,V,K]");
@@ -134,6 +134,26 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     auto fp32=[&](const aclTensor *x){return x && x->GetDataType()!=DataType::DT_FLOAT?l0op::Cast(x,DataType::DT_FLOAT,ex):x;};
     auto castData=[&](const aclTensor *x){return x && x->GetDataType()!=data?l0op::Cast(x,data,ex):x;};
     if(cuSeqlensOptional && !chunkIndicesOptional)chunkIndicesOptional=ex->AllocIntArray(generated.data(),generated.size());
+    // Canonicalize once at the C64 boundary so both layouts take the same
+    // scan and score paths, including the FP32 single-chunk shortcut.
+    const auto *externalDh0 = dh0OutOptional;
+    const bool transposeState = stateVFirst && !directKv256;
+    if (transposeState) {
+        state.SetDim(rank - 1, K);
+        state.SetDim(rank, V);
+        auto internalBoundary = boundary;
+        internalBoundary.SetDim(2, K);
+        internalBoundary.SetDim(3, V);
+        if (initialStateOptional && !(initialStateOptional = SwapStateAxes(initialStateOptional, ex)))
+            return ACLNN_ERR_INNER_NULLPTR;
+        if (dhtOptional && !(dhtOptional = SwapStateAxes(dhtOptional, ex)))
+            return ACLNN_ERR_INNER_NULLPTR;
+        if (hOptional && !(hOptional = SwapStateAxes(hOptional, ex)))
+            return ACLNN_ERR_INNER_NULLPTR;
+        if (externalDh0 && !(dh0OutOptional = alloc(internalBoundary, DataType::DT_FLOAT)))
+            return ACLNN_ERR_INNER_NULLPTR;
+        stateVFirst = false;
+    }
     const auto *aqkF=fp32(aqk);
     const auto *akkF=fp32(akk);
     const auto *qh=fp32(savedQ?q:(tm?SwapHeadToken(q,packed,ex):q));
@@ -227,6 +247,8 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
         BatchView(doh,packed,ex),BatchView(dv0,packed,ex),nullptr,BatchView(G,packed,ex),initialStateOptional,dhtOptional,
         cuSeqlensOptional,chunkIndicesOptional,scale,64,useExp2,stateVFirst,BatchView(dh,packed,ex),dh0OutOptional,BatchView(dvscan,packed,ex),ex);
     if(!scan[0] || !scan[2])return ACLNN_ERR_INNER_NULLPTR;
+    if (transposeState && externalDh0 && !CopyGradient(SwapStateAxes(dh0OutOptional, ex), externalDh0, ex))
+        return ACLNN_ERR_INNER_NULLPTR;
     const auto *dq=directKv256?dqOut:alloc(key,data);
     const auto *dk=directKv256?dkOut:alloc(key,data);
     const auto *dv=directKv256?dvOut:alloc(val,data);

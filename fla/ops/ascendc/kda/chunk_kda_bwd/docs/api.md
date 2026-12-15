@@ -6,6 +6,8 @@
 64×64、100×100、128×128 的 FP16/BF16 主输入。调用方沿用前向的 scale，
 默认值按逻辑 K 取 K⁻¹ᐟ²。q/k、w/qg/kg、gk、raw_g 与 dg 的通道宽为 K，
 v、v_new 与 d_o 的通道宽为 V。Aqk/Akk 末维固定 64。状态采用逻辑 K、V。
+state_v_first=True 时 h、initial_state、dht、dh0 末两轴均为 [V,K]，
+否则为 [K,V]。边界状态为 FP32，空段不省略。
 保存时传真实前向缓存，重算时不传 w/qg/kg/v_new/h，预激活模式仍需传 gk。
 核内 gate 支持 safe 和非 safe。safe 的下界在 [-5,0) 内。A_log 和 dt_bias
 可分别缺省，分别等价于单位缩放和零偏置。dA、dbias 仅在有对应输入时返回。

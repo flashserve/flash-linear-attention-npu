@@ -239,7 +239,7 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
         IsSmallKdaShape(qRouteDim, vRouteDim) ||
         (qRouteDim == 64 && vRouteDim == 64) ||
         (qRouteDim == 128 && vRouteDim == 128 && (hasBoundaryState || !useGateInKernel || hasFp16Input ||
-                                                         !safeGate || !aLogOptional)));
+                                                         !safeGate || !aLogOptional || stateVFirst)));
     if (isGeneralRoute) {
         return GeneralChunkKdaBwdGetWorkspaceSize(q,k,v,beta,gk,aqk,akk,wOptional,qgOptional,kgOptional,vNewOptional,hOptional,dO,
             rawGOptional,aLogOptional,dtBiasOptional,initialStateOptional,dhtOptional,cuSeqlensOptional,chunkIndicesOptional,
