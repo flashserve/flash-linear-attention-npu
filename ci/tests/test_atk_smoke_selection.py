@@ -139,14 +139,26 @@ class AtkSmokeSelectionTests(unittest.TestCase):
                     group, = (g for g in groups if g["group"] == f"{op}-{platform}-cv200")
                     cases = group["cases"]
                     platform_cases[platform] = cases
-                    self.assertEqual([case["id"] for case in cases], list(range(200)))
+                    a5_recompute = op == "chunk_kda_bwd_recompute" and platform == "A5"
+                    omitted = {72, 92} if a5_recompute else set()
+                    self.assertEqual([case["id"] for case in cases], [i for i in range(200) if i not in omitted])
+                    self.assertEqual(group["count"], len(cases))
                     self.assertEqual(group["output"], "native")
                     self.assertTrue(group["require_fp64_golden"])
                     self.assertTrue(all("cv_fused_double_benchmark" in c["standard"]["acc"] for c in cases))
                     if op == "chunk_fwd_h":
                         self.assertEqual(cases, generator["_payloads"](generator["build_accuracy_specs"]()))
-                    else:
-                        for case in cases:
-                            spec = next(i["range_values"] for i in case["inputs"] if i["name"] == "case_spec")
-                            self.assertEqual(json.loads(spec), generator["_spec"](case["id"]))
-            self.assertEqual(platform_cases["A2"], platform_cases["A5"])
+                        continue
+                    if a5_recompute:
+                        self.assertEqual(cases, generator["build_a5_cv_cases"](platform_cases["A2"]))
+                        self.assertEqual(sum(g["count"] for g in groups), 709)
+                        self.assertTrue(json.loads((folder / "suite.json").read_bytes())["platforms"]["A5"])
+                    for case in cases:
+                        field = next(i for i in case["inputs"] if i["name"] == "case_spec")
+                        spec = json.loads(field["range_values"])
+                        if a5_recompute:
+                            self.assertEqual(spec.pop("checkpoint"), "forward_triangular")
+                            self.assertIn(spec.pop("exp_budget"), (3.0, 6.0, 9.0, 10.5))
+                        self.assertEqual(spec, generator["_spec"](case["id"]))
+            if op == "chunk_fwd_h":
+                self.assertEqual(platform_cases["A2"], platform_cases["A5"])

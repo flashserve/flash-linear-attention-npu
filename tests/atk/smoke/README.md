@@ -8,7 +8,7 @@ GDN 前向、Prepare 在 A5 上守护，SolveTri 在 A2 和 A5 上守护。
 A5 的 `chunk_gated_delta_rule_fwd` 登记 30 条，`chunk_kda_fwd_fused` 登记 212 条。
 原始输入来源、种子和 CPU 双标杆适配见[标杆与用例来源](BASELINES.md)。
 GDN Prepare 在 A5 登记 72 条。SolveTri 在 A2 登记 58 条，在 A5 登记 200 条。
-`chunk_kda_bwd_recompute` 的 A5 套件共 711 条，仍保持禁用。
+`chunk_kda_bwd_recompute` 在 A2 和 A5 均启用。A5 的 [6 组用例](cases/chunk_kda_bwd_recompute/arch35/cases.json) 共 709 条，含前向重建的 198 条和其他 5 组的 511 条。输入生成和未纳入的 ID 见[复测记录](BASELINES.md#a5-recompute-守护输入)。
 
 ### A5 与 26.11.0 的兼容范围
 
