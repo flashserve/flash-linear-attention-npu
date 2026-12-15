@@ -599,7 +599,8 @@ public:
         if(w.rows<64) {Duplicate(small_[256],0.0F,64);Barrier();}
         float kPrefMax[64];
         float kCurMax=0.0F;
-        for(uint32_t band=0;band<4;++band) {
+        const uint32_t maxBands=(t.chunkSize?t.chunkSize:64U)/16U;
+        for(uint32_t band=0;band<maxBands;++band) {
             const uint32_t begin=band*16;
             const uint32_t valid=begin<w.rows?(w.rows-begin<16?w.rows-begin:16):0;
             if(!valid)break;
@@ -632,7 +633,7 @@ public:
         const bool writeQg=WantOut(2U) && a_.qg!=nullptr;
         const uint64_t record=RecordBase(slot,lane);
 
-        for(uint32_t band=0;band<4;++band) {
+        for(uint32_t band=0;band<maxBands;++band) {
             const uint32_t begin=band*16,end=begin+16;
             const uint32_t valid=begin<w.rows?(w.rows-begin<16?w.rows-begin:16):0;
             float qRowMax[16];
@@ -823,8 +824,9 @@ public:
     }
     __aicore__ inline void Lower(const Work &w,uint32_t lane,uint32_t slot) {
         const auto &t=a_.tiling;const uint32_t h=w.head[lane];
+        const uint32_t bt=t.chunkSize?t.chunkSize:64U;
         const uint64_t record=RecordBase(slot,lane);
-        const uint64_t score=Out(t,w,h,t.valueHeadNum,64);
+        const uint64_t score=Out(t,w,h,t.valueHeadNum,bt);
         // g_[0..4096)=p, g_[4096..8192)=x, g_[8192..16384)=coefficients, q_[0..4096)=aqk.
         auto p=g_,x=g_[4096],coefficients=g_[8192],aqk=q_;
         auto batchIndices=kh_.ReinterpretCast<int32_t>();
@@ -863,7 +865,14 @@ public:
             Barrier();
         }
         // Write Aqk asynchronously while running exact FP32 LeafInverse64 in UB.
-        Write(a_.aqk,score,aqk,w.rows*64,false);
+        if(bt==64U) {
+            Write(a_.aqk,score,aqk,w.rows*64,false);
+        } else if(a_.aqk!=nullptr && w.rows>0) {
+            DataCopyExtParams cp{static_cast<uint16_t>(w.rows),bt*4U,(64U-bt)*4U/32U,0,0};
+            WriteReady();
+            DataCopyPad(Gm<float>(a_.aqk)[score],aqk,cp);
+            DrainStores();
+        }
 
         const uint32_t steps=w.rows>1?w.rows-1:0;
         for(uint32_t begin=0;begin<steps;begin+=16) {
@@ -883,7 +892,14 @@ public:
         }
         Write(a_.workspace+record+record_.x,0,x,4096,false);
         if(t.outputMode!=0 && WantOut(1U) && a_.akk!=nullptr) {
-            Write(a_.akk,score,x,w.rows*64,false);
+            if(bt==64U) {
+                Write(a_.akk,score,x,w.rows*64,false);
+            } else if(w.rows>0) {
+                DataCopyExtParams cp{static_cast<uint16_t>(w.rows),bt*4U,(64U-bt)*4U/32U,0,0};
+                WriteReady();
+                DataCopyPad(Gm<float>(a_.akk)[score],x,cp);
+                DrainStores();
+            }
         }
         DrainStores();
     }

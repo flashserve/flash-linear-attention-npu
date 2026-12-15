@@ -33,17 +33,18 @@ __aicore__ inline uint64_t RotateWork(const PrepareRuntimeTiling &t,uint64_t cur
 }
 __aicore__ inline Work Describe(const PrepareKernelArgs &a,uint64_t job) {
     const auto &t=a.tiling; Work w;
+    const uint32_t bt=t.chunkSize?t.chunkSize:64U;
     uint32_t pairs=(t.valueHeadNum+1)/2, chunk=job/pairs, pair=job%pairs;
     if(t.isVarLen) {
         GlobalTensor<int64_t> ids,cu;
         ids.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(a.chunkIndices));
         cu.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(a.cuSeqlens));
         uint32_t seq=ids.GetValue(2*chunk), local=ids.GetValue(2*chunk+1);
-        uint32_t end=cu.GetValue(seq+1); w.token=cu.GetValue(seq)+64*local;
-        w.rows=w.token<end?(end-w.token<64?end-w.token:64):0;
+        uint32_t end=cu.GetValue(seq+1); w.token=cu.GetValue(seq)+bt*local;
+        w.rows=w.token<end?(end-w.token<bt?end-w.token:bt):0;
     } else {
-        w.batch=chunk/t.totalChunks; w.token=(chunk%t.totalChunks)*64;
-        w.rows=t.seqLen-w.token<64?t.seqLen-w.token:64;
+        w.batch=chunk/t.totalChunks; w.token=(chunk%t.totalChunks)*bt;
+        w.rows=t.seqLen-w.token<bt?t.seqLen-w.token:bt;
     }
     const uint32_t ratio=t.valueHeadNum/t.qkHeadNum;
     for(uint32_t l=0;l<2;++l) {

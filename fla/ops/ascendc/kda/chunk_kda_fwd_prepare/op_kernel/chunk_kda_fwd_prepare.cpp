@@ -89,6 +89,7 @@ __global__ __aicore__ void chunk_kda_fwd_prepare(
     args.tiling.outputMode = tilingData.outputMode;
     args.tiling.pipelineVariant = tilingData.pipelineVariant;
     args.tiling.useExp2 = tilingData.useExp2;
+    args.tiling.chunkSize = tilingData.chunkSize;
 
 #if defined(CHUNK_KDA_PREPARE_RUNTIME_KEYS)
     static_assert(NORM_MODE<=1 && GATE_MODE<=6);

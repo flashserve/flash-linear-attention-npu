@@ -195,9 +195,9 @@ run_npu_chunk_kda_fwd(
       std::strstr(soc, "Ascend910C") || std::strstr(soc, "Ascend910_93"));
   const int64_t qk_heads = SIZE_OF(q_meta, layout_math::head_axis(layout));
   const bool valid_gva = qk_heads > 0 && heads >= qk_heads && (heads % qk_heads == 0);
-  const bool kv256 = arch22 && chunk_size == 64 && k_dim == 256 && v_dim == 256 &&
-      valid_gva;
-  const bool arch22_c64 = arch22 && chunk_size == 64 && valid_gva;
+  const bool kv256 = arch22 && (chunk_size == 64 || chunk_size == 32) &&
+      k_dim == 256 && v_dim == 256 && valid_gva;
+  const bool arch22_c64 = arch22 && (chunk_size == 64 || chunk_size == 32) && valid_gva;
   const bool switches_requested =
       epsilon != kChunkKdaFwdDefaultEpsilon || use_qk_l2norm_in_kernel ||
       use_beta_sigmoid_in_kernel || allow_neg_eigval || !use_exp2;
@@ -221,10 +221,11 @@ run_npu_chunk_kda_fwd(
   const bool is_gva = valid_gva && qk_heads != heads;
   const bool general_gate = use_gate_in_kernel && (!safe_gate || !A_log.has_value());
   const bool extended = arch22_c64 &&
-      (q_dtype == kFloat || small_bf16 || is_gva || general_gate ||
+      (chunk_size == 32 || q_dtype == kFloat || small_bf16 || is_gva || general_gate ||
        switches_requested || wants_saved ||
        !cu_strictly_increasing || (bf128 && !use_gate_in_kernel));
-  const bool fp32_cache = kv256 || (extended && (!bf128 || general_gate));
+  const bool fp32_cache = kv256 || (arch22 && chunk_size == 32) ||
+      (extended && (!bf128 || general_gate));
   const int64_t cache_dtype = fp32_cache ? kFloat : q_dtype;
 
   auto head_sizes = [&](int64_t channel_dim,
@@ -250,8 +251,8 @@ run_npu_chunk_kda_fwd(
   }
   std::optional<Tensor> out_aqk;
   std::optional<Tensor> out_akk;
-  if (chunk_size != 32) {
-    // chunk32 大融合不导出中间量；保留空返回槽且不给 ACLNN 分配/传输出指针。
+  if (chunk_size != 32 || arch22) {
+    // 非 A2/A3 的 chunk32 大融合不导出中间量；A2/A3 C32 走 V2 三算子通用链，正常导出 12 槽。
     out_aqk = allocate_sizes(head_sizes(chunk_size, leading), cache_dtype, q_meta);
     out_akk = allocate_sizes(head_sizes(chunk_size, leading), cache_dtype, q_meta);
   }
@@ -296,7 +297,7 @@ run_npu_chunk_kda_fwd(
                       (switches_requested || arch960 ||
                        work_items >= kChunkKdaFwdV2MinWorkItems));
 
-  if (chunk_size == 32 && wants_saved) {
+  if (chunk_size == 32 && wants_saved && !arch22) {
     throw std::runtime_error(
         "npu_chunk_kda_fwd: chunk_size=32 (fused kernel) does not export "
         "backward saved values (q_hat/k_hat/q_rstd/k_rstd/beta_eff).");

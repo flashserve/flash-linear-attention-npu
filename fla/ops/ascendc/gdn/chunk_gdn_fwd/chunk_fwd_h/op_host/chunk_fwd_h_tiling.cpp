@@ -46,7 +46,7 @@ inline bool UseFwdHP32K256(const FwdHP32Qualification &q) {
         q.headsK<=maxTasks/8 && q.batch<=maxTasks/(q.headsK*8) &&
         q.headsK==q.headsV && q.tokens>=1 &&
         q.tokens<=std::numeric_limits<uint32_t>::max()-63 &&
-        q.chunk==64 && q.k==256 && q.v==256;
+        (q.chunk==64 || q.chunk==32) && q.k==256 && q.v==256;
 }
 }
 // Copyright (c) 2026 Tianjin University, Ltd. SPDX-License-Identifier: BSD-3-Clause
@@ -66,7 +66,8 @@ inline int UseFwdHP32Gen(bool arch22, bool keyGateOnly, bool fp32Caches, bool nd
         !fp32State || stateVFirst || !saveNewValue) {
         return 0;
     }
-    if (batch <= 0 || headsK <= 0 || headsK != headsV || tokens <= 0 || chunk != 64) {
+    if (batch <= 0 || headsK <= 0 || headsK != headsV || tokens <= 0 ||
+        (chunk != 64 && chunk != 32)) {
         return 0;
     }
     // The first packed Cube qualification reuses the proven aligned K64/N64
@@ -319,7 +320,8 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     const bool general = context->GetInputDesc(0)->GetDataType() == ge::DT_FLOAT;
     const bool pair = (logicalKDim == logicalVDim && (logicalKDim == 60 || logicalKDim == 64 ||
         logicalKDim == 100 || logicalKDim == 128 || logicalKDim == 256)) || (logicalKDim == 64 && logicalVDim == 32);
-    if (chunkSize != CHUNK_SIZE_64 || (!general && (logicalKDim != K_DIM_128 || logicalVDim != V_DIM_128)) ||
+    if ((chunkSize != CHUNK_SIZE_64 && !(general && chunkSize == 32)) ||
+        (!general && (logicalKDim != K_DIM_128 || logicalVDim != V_DIM_128)) ||
         (general && (!pair || !useGk || gateTensor->GetDataType() != ge::DT_FLOAT ||
         ascendcPlatform.GetCurNpuArch() != NpuArch::DAV_2201 || layoutValue != GDN::FwdHLayout::BNSD))) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
@@ -411,7 +413,7 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
         workspaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
         plainTiling.batch=sequences;plainTiling.seqlen=logicalSeqlen;
         plainTiling.kNumHead=logicalKHeads;plainTiling.vNumHead=logicalVHeads;
-        plainTiling.kHeadDim=logicalKDim;plainTiling.vHeadDim=logicalVDim;plainTiling.chunkSize=64;
+        plainTiling.kHeadDim=logicalKDim;plainTiling.vHeadDim=logicalVDim;plainTiling.chunkSize=chunkSize;
         plainTiling.useInitialState=useInitialState;plainTiling.storeFinalState=storeFinalState;
         plainTiling.isVariedLen=cuSeqlensTensor!=nullptr;plainTiling.shapeBatch=logicalBatch;
         plainTiling.tokenBatch=logicalBatch;plainTiling.layout=layoutValue;

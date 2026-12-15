@@ -25,6 +25,7 @@ TILING_DATA_FIELD_DEF(uint32_t, valueDim);
 TILING_DATA_FIELD_DEF(uint64_t, p32WorkspaceOffset);
 TILING_DATA_FIELD_DEF(bool, p32PairFallback);
 TILING_DATA_FIELD_DEF(bool, p32HeadOnly);
+TILING_DATA_FIELD_DEF(uint32_t, chunkSize);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(ChunkKdaFwdFinalize, ChunkKdaFwdFinalizeTilingData)

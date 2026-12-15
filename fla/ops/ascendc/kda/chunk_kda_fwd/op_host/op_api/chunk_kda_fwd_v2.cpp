@@ -20,7 +20,7 @@ namespace l0op {
 inline bool KdaPrivateBf128Inputs(const aclTensor *q,const aclTensor *v,
     const char *layout,int64_t chunkSize,bool norm,bool gate) {
     (void)norm;(void)gate; // Internal FP32 computation accepts either normalization or gate mode.
-    if(q==nullptr || v==nullptr || layout==nullptr || chunkSize!=64 ||
+    if(q==nullptr || v==nullptr || layout==nullptr || (chunkSize!=64 && chunkSize!=32) ||
        op::GetCurrentPlatformInfo().GetCurNpuArch()!=NpuArch::DAV_2201 ||
        q->GetDataType()!=op::DataType::DT_BF16 || v->GetDataType()!=op::DataType::DT_BF16)
         return false;
@@ -234,11 +234,12 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
         return CopyToOutput(zeros, args.finalStateOut, executor);
     }
 
-    const bool kv256 = args.kDim==256 && args.vDim==256 && args.chunkSize==64 &&
+    const bool kv256 = args.kDim==256 && args.vDim==256 &&
+        (args.chunkSize==64 || args.chunkSize==32) &&
         GetCurrentPlatformInfo().GetCurNpuArch()==NpuArch::DAV_2201;
     const bool privateFp32 = KdaPrivateBf128Inputs(args.q,args.v,args.layout,
         args.chunkSize,args.useQkL2normInKernel,args.useGateInKernel);
-    const DataType cacheType = (privateFp32 || args.q->GetDataType() == DataType::DT_FLOAT16 ||
+    const DataType cacheType = (args.chunkSize == 32 || privateFp32 || args.q->GetDataType() == DataType::DT_FLOAT16 ||
         args.q->GetDataType() == DataType::DT_FLOAT || args.kDim != 128 || args.vDim != 128 ||
         (GetCurrentPlatformInfo().GetCurNpuArch()==NpuArch::DAV_2201 && args.aqkOut && args.aqkOut->GetDataType()==DataType::DT_FLOAT))
         ? DataType::DT_FLOAT : DataType::DT_BF16;
@@ -274,10 +275,10 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
     // ---- Stage 1: ChunkKdaFwdPrepare -------------------------------------
     const aclTensor *gkCompute =
         ReuseOrAlloc(args.gkOut, valueMatrix(args.kDim), DataType::DT_FLOAT, executor);
-    const aclTensor *aqkCompute = ReuseOrAlloc(args.aqkOut, valueMatrix(KDA_FWD_V2_AQK_COLUMNS),
+    const aclTensor *aqkCompute = ReuseOrAlloc(args.aqkOut, valueMatrix(chunkSize),
                                                cacheType, executor);
     const aclTensor *akkCompute = needAkk
-        ? ReuseOrAlloc(args.akkOut, valueMatrix(KDA_FWD_V2_AQK_COLUMNS), cacheType,
+        ? ReuseOrAlloc(args.akkOut, valueMatrix(chunkSize), cacheType,
                        executor)
         : nullptr;
     const aclTensor *wCompute =
@@ -363,7 +364,7 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
         (args.kDim == 60 || args.kDim == 64 || args.kDim == 100 ||
          args.kDim == 128 || args.kDim == 256)) ||
         (args.kDim == 64 && args.vDim == 32);
-    const bool adaptState = args.stateVFirst && chunkSize == 64 && statePair &&
+    const bool adaptState = args.stateVFirst && (chunkSize == 64 || chunkSize == 32) && statePair &&
         GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2201;
     const bool computeStateVFirst = args.stateVFirst && !adaptState;
     const bool outputFinalState = args.finalStateOut != nullptr;

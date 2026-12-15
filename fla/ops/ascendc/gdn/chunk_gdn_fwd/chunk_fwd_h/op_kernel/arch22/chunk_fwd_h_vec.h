@@ -1091,7 +1091,7 @@ struct Args {
     GM_ADDR w; GM_ADDR u; GM_ADDR kg; GM_ADDR g; GM_ADDR initial;
     GM_ADDR h; GM_ADDR v; GM_ADDR final; GM_ADDR scratch;
     GM_ADDR cu;
-    uint32_t batch, heads, tokens, vSplits, exp2, blocks;
+    uint32_t batch, heads, tokens, vSplits, exp2, blocks, chunkSize;
 };
 __aicore__ inline GM_ADDR Offset(GM_ADDR p, uint64_t floats) { return p + floats * 4; }
 __aicore__ inline uint32_t Min(uint32_t a, uint32_t b) { return a < b ? a : b; }
@@ -1106,14 +1106,15 @@ struct Work {
         pairSlots = splits == 8U ? 1U : 2U;
         vTile = 256U / (splits * pairSlots * 2U);
         vcolBase = splitIdx * (pairSlots * 2U * vTile);
-        tokenBase = 0; chunkBase = 0; length = a.tokens; chunks = (length + 63) / 64;
+        const uint32_t bt = a.chunkSize ? a.chunkSize : 64U;
+        tokenBase = 0; chunkBase = 0; length = a.tokens; chunks = (length + bt - 1) / bt;
         if (a.cu != nullptr) {
             const __gm__ int64_t *cu = reinterpret_cast<const __gm__ int64_t *>(a.cu);
             tokenBase = static_cast<uint32_t>(cu[batch]);
             length = static_cast<uint32_t>(cu[batch + 1] - cu[batch]);
-            chunks = (length + 63) / 64;
+            chunks = (length + bt - 1) / bt;
             for (uint32_t seq = 0; seq < batch; ++seq)
-                chunkBase += (static_cast<uint32_t>(cu[seq + 1] - cu[seq]) + 63) / 64;
+                chunkBase += (static_cast<uint32_t>(cu[seq + 1] - cu[seq]) + bt - 1) / bt;
         }
     }
     __aicore__ inline uint32_t Vcol(uint32_t ps, uint32_t lane) const {
@@ -1313,8 +1314,9 @@ public:
             CrossCoreSetFlag<0x2, PIPE_MTE3>(HReadyFlag(ps));
         }
 
+        const uint32_t bt = a.chunkSize ? a.chunkSize : 64U;
         for (uint32_t c = 0; c < w.chunks; ++c) {
-            const uint32_t start = c * 64, rows = Min(64, w.length - start);
+            const uint32_t start = c * bt, rows = Min(bt, w.length - start);
             const bool hasP = (a.initial != nullptr) || (c > 0);
             const bool update = (c + 1 < w.chunks) || (a.final != nullptr);
             // Prepare gate once per chunk (shared across pairSlots).

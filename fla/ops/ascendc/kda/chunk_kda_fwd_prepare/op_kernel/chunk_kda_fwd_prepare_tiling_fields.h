@@ -27,7 +27,8 @@
     F(uint32_t, gateMode); \
     F(uint32_t, outputMode); \
     F(uint32_t, pipelineVariant); \
-    F(bool, useExp2)
+    F(bool, useExp2); \
+    F(uint32_t, chunkSize)
 
 namespace KdaPrepare {
 struct PrepareTilingWire {
@@ -40,6 +41,7 @@ static_assert(offsetof(PrepareTilingWire, isVarLen) == 44);
 static_assert(offsetof(PrepareTilingWire, normMode) == 48);
 static_assert(offsetof(PrepareTilingWire, pipelineVariant) == 64);
 static_assert(offsetof(PrepareTilingWire, useExp2) == 68);
-static_assert(sizeof(PrepareTilingWire) == 72);
+static_assert(offsetof(PrepareTilingWire, chunkSize) == 72);
+static_assert(sizeof(PrepareTilingWire) == 76);
 } // namespace KdaPrepare
 #endif
