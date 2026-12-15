@@ -450,7 +450,10 @@ a = npu_a
         sys.path.insert(0, str(ROOT / "scripts"))
         from build_layer_manifest import requirements
         operators = requirements()
-        self.assertEqual(len(operators), 39)
+        self.assertEqual(len(operators), 40)
+        kda = operators["npu_kda_recoverssm_commit_compact_fused"]
+        kda_args = kda["requires"]["aclnnKdaRecoverssmCommitCompactFusedGetWorkspaceSize"]
+        self.assertEqual(kda_args.count("tensor_list"), 7)
         gdn2 = operators["npu_chunk_gdn2_fwd"]
         self.assertEqual(gdn2["dispatch"], ["npu_chunk_gdn2_fwd"])
         self.assertEqual(set(gdn2["requires"]), {

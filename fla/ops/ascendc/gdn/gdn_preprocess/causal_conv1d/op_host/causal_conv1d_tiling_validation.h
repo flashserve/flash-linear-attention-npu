@@ -20,7 +20,9 @@
 #include <cstring>
 #include <limits>
 
+#include "platform/platform_info.h"
 #include "platform/platform_infos_def.h"
+#include "platform/soc_spec.h"
 #include "causal_conv1d_tiling_utils.h"
 #include "../op_kernel/causal_conv1d_tiling_data.h"
 #include <string>
@@ -30,18 +32,19 @@ namespace optiling::causal_conv1d_host {
 
 using namespace Ops::Transformer::OpTiling;
 
-namespace {
-} // namespace
-
-inline ge::graphStatus GetPlatformInfo(gert::TilingContext *context, uint64_t &ubSize, uint32_t &coreNum)
+inline ge::graphStatus GetPlatformInfo(gert::TilingContext *context, uint64_t &ubSize, uint32_t &coreNum,
+                                       uint64_t &libApiWorkspaceSize, bool &isRegbase)
 {
     fe::PlatFormInfos *platformInfoPtr = context->GetPlatformInfo();
     OP_CHECK_NULL_WITH_CONTEXT(context, platformInfoPtr);
-    coreNum = platformInfoPtr->GetCoreNum();
+    const platform_ascendc::PlatformAscendC ascendcPlatform(platformInfoPtr);
+    // The kernel is registered as KERNEL_TYPE_MIX_AIV_1_0 and only schedules AIV
+    // blocks, so the grid bound must come from the AIV count.
+    coreNum = ascendcPlatform.GetCoreNumAiv();
     if (coreNum == 0) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-            context->GetNodeName(), "aicNum", "0",
-            "platform must report at least one AIC core for causal_conv1d");
+            context->GetNodeName(), "coreNum", "0",
+            "platform must report at least one AIV core for causal_conv1d");
         return ge::GRAPH_FAILED;
     }
     platformInfoPtr->GetLocalMemSize(fe::LocalMemType::UB, ubSize);
@@ -51,6 +54,9 @@ inline ge::graphStatus GetPlatformInfo(gert::TilingContext *context, uint64_t &u
             "platform must report non-zero UB size for causal_conv1d");
         return ge::GRAPH_FAILED;
     }
+    const NpuArch npuArch = ascendcPlatform.GetCurNpuArch();
+    isRegbase = (npuArch == NpuArch::DAV_3510 || npuArch == NpuArch::DAV_9201);
+    libApiWorkspaceSize = static_cast<uint64_t>(ascendcPlatform.GetLibApiWorkSpaceSize());
     return ge::GRAPH_SUCCESS;
 }
 
@@ -80,7 +86,8 @@ inline ge::graphStatus ResolveMetadataPair(gert::TilingContext *context, uint32_
     const bool hasDevice = IsOptionalInputPresent(context, deviceIndex);
     const bool hasCpu = IsOptionalInputPresent(context, cpuIndex);
     if (hasDevice && hasCpu) {
-        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(context->GetNodeName(), "device/cpu input", "both present",
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(context->GetNodeName(),
+            std::string(deviceName) + "," + cpuName, "both present",
             "device and cpu inputs are mutually exclusive; provide only one");
         return ge::GRAPH_FAILED;
     }
@@ -91,36 +98,25 @@ inline ge::graphStatus ResolveMetadataPair(gert::TilingContext *context, uint32_
 
 inline ge::graphStatus ResolveMetadataInputs(gert::TilingContext *context, ResolvedMetadataInputs &inputs)
 {
+    // ResolveMetadataPair 内部已按 device/cpu 输入名上报，以下分支直接透传，不重复上报
     if (ResolveMetadataPair(context, QUERY_START_LOC_INDEX, QUERY_START_LOC_CPU_INDEX, "queryStartLoc",
                                     "queryStartLocCpu", inputs.queryStartLocIndex,
                                     inputs.queryStartLocUseCpu) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            context->GetNodeName(), "queryStartLoc",
-            "metadata tensor conversion failed");
         return ge::GRAPH_FAILED;
     }
     if (ResolveMetadataPair(context, CACHE_INDICES_INDEX, CACHE_INDICES_CPU_INDEX, "cacheIndices",
                                     "cacheIndicesCpu", inputs.cacheIndicesIndex,
                                     inputs.cacheIndicesUseCpu) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            context->GetNodeName(), "cacheIndices",
-            "metadata tensor conversion failed");
         return ge::GRAPH_FAILED;
     }
     if (ResolveMetadataPair(context, HAS_INITIAL_STATE_INDEX, HAS_INITIAL_STATE_CPU_INDEX, "hasInitialState",
                                     "hasInitialStateCpu", inputs.hasInitialStateIndex,
                                     inputs.hasInitialStateUseCpu) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            context->GetNodeName(), "hasInitialState",
-            "metadata tensor conversion failed");
         return ge::GRAPH_FAILED;
     }
     if (ResolveMetadataPair(context, NUM_ACCEPTED_TOKENS_INDEX, NUM_ACCEPTED_TOKENS_CPU_INDEX,
                                     "numAcceptedTokens", "numAcceptedTokensCpu", inputs.numAcceptedTokensIndex,
                                     inputs.numAcceptedTokensUseCpu) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            context->GetNodeName(), "numAcceptedTokens",
-            "metadata tensor conversion failed");
         return ge::GRAPH_FAILED;
     }
     if (inputs.queryStartLocUseCpu) {
@@ -240,9 +236,8 @@ inline ge::graphStatus GetAttrsInfo(gert::TilingContext *context, CausalConv1dAt
 
     const int64_t *maxQueryLenPtr = attrs->GetAttrPointer<int64_t>(ATTR_MAX_QUERY_LEN_INDEX);
     attrInfo.maxQueryLen = (maxQueryLenPtr == nullptr) ? -1 : *maxQueryLenPtr;
-    if (attrInfo.maxQueryLen < -1 ||
-                    attrInfo.maxQueryLen > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "maxQueryLen", std::to_string(attrInfo.maxQueryLen), "maxQueryLen must be -1 or in int32 ranged");
+    if (attrInfo.maxQueryLen < -1) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "maxQueryLen", std::to_string(attrInfo.maxQueryLen), "maxQueryLen must be -1 or >= 0");
         return ge::GRAPH_FAILED;
     }
     return ge::GRAPH_SUCCESS;
@@ -264,9 +259,7 @@ inline ge::graphStatus GetShapeDtypeInfo(gert::TilingContext *context, const Cau
     const bool isDecodeMode = (attrInfo.runMode == 1);
     ResolvedMetadataInputs metadataInputs;
     if (ResolveMetadataInputs(context, metadataInputs) != ge::GRAPH_SUCCESS) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            context->GetNodeName(), "queryStartLoc,cacheIndices,hasInitialState,numAcceptedTokens",
-            "metadata tensor conversion failed");
+        // ResolveMetadataInputs 内部已按 device/cpu 输入名上报，此处直接透传，不重复上报
         return ge::GRAPH_FAILED;
     }
     tiling.activationMode = attrInfo.activationMode;
@@ -340,6 +333,28 @@ inline ge::graphStatus GetShapeDtypeInfo(gert::TilingContext *context, const Cau
         // ValidateAlignedDim 已带期望值（16 的倍数）上报，这里只返回状态。
         return ge::GRAPH_FAILED;
     }
+
+    const int64_t xRank = xShape.GetDimNum();
+    int64_t xTokenStride = dim;
+    const auto *xStride = context->GetInputStride(X_INDEX);
+    if ((xStride != nullptr) && (xStride->GetDimNum() == static_cast<size_t>(xRank))) {
+        const int64_t innerStride = xStride->GetStride(static_cast<size_t>(xRank - 1));
+        const int64_t rowStride =
+            (xRank == 3) ? xStride->GetStride(1) : xStride->GetStride(0);
+        if ((innerStride != 1) || (rowStride < dim) || (rowStride % DIM_ALIGN_ELEMS != 0)) {
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "x", std::to_string(rowStride),
+                "x requires a contiguous dim axis and a 32B-aligned row stride >= dim");
+            return ge::GRAPH_FAILED;
+        }
+        if ((xRank == 3) && (batch > 1) && (xStride->GetStride(0) != seqLen * rowStride)) {
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "x",
+                std::to_string(xStride->GetStride(0)), "3D x requires batch stride == seqlen * row stride");
+            return ge::GRAPH_FAILED;
+        }
+        xTokenStride = rowStride;
+    }
+    tiling.xTokenStride = xTokenStride;
+
     if (tiling.headNum > 0) {
         if (isDecodeMode) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "headNum", std::to_string(tiling.headNum), "headNum > 0 is only supported when runMode=0");

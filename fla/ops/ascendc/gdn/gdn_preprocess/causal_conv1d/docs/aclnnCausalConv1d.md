@@ -37,7 +37,7 @@ aclnnStatus aclnnCausalConv1d(
 
 | 参数 | 约束 |
 | --- | --- |
-| `x` | FP16/BF16，dim-last。FN 支持 `(T,D)`、`(B,S,D)`；UPDATE 支持 `(B,D)`、`(B,S,D)` 及带 `queryStartLoc` 的 `(T,D)`。 |
+| `x` | FP16/BF16，dim-last。FN 支持 `(T,D)`、`(B,S,D)`；UPDATE 支持 `(B,D)`、`(B,S,D)` 及带 `queryStartLoc` 的 `(T,D)`。允许 dim 尾轴连续的非连续 view：行距 ≥ `D` 且 32B 对齐；3D 且 `B>1` 时 `stride(0)` 必须等于 `S × stride(1)`。 |
 | `weight` | `(W,D)`，`W` 为 2、3、4，`D % 16 == 0`。 |
 | `biasOptional` | 可选 `(D,)`，dtype/device 与 `x` 一致。 |
 | `convStatesOptional` | `(N,L,D)`，`L >= W-1`。FN 可为空，UPDATE 必须为非空；执行时可能原地更新。 |

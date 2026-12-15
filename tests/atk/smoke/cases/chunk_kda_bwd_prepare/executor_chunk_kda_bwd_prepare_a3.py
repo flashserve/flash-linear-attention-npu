@@ -117,8 +117,8 @@ def _cpu_golden(inputs: dict[str, Any], spec: dict[str, Any], high_precision: bo
       dq   = dO @ h          (or dO @ h.T for state_v_first=False)
     Matrix products and scale application use FP64 for Golden (the automatic
     ATK is_benchmark_task) and FP32 for Bench (the explicit ordinary CPU node).
-    Both receive identical BF16 inputs, then convert outputs to the public
-    FP32/BF16/FP32 dtypes required for the native ATK comparison.
+    Both receive identical BF16 inputs. Golden retains FP64 outputs, while
+    Bench uses the public FP32/BF16/FP32 output boundaries.
     """
     aqk, v_new, d_o, h = (inputs[key].cpu() for key in ("aqk", "v_new", "d_o", "h"))
     if spec["layout"] in ("BSND", "TND"):
@@ -129,9 +129,10 @@ def _cpu_golden(inputs: dict[str, Any], spec: dict[str, Any], high_precision: bo
     chunks = int(spec["chunk_size"])
     scale = float(spec["scale"])
     state_v_first = bool(spec["state_v_first"])
-    d_aqk = torch.zeros_like(aqk, dtype=torch.float32, memory_format=torch.contiguous_format)
-    dv = torch.empty_like(v_new, dtype=torch.bfloat16, memory_format=torch.contiguous_format)
-    dq_raw = torch.empty_like(d_o, dtype=torch.float32, memory_format=torch.contiguous_format)
+    d_aqk = torch.zeros_like(aqk, dtype=calc_dtype, memory_format=torch.contiguous_format)
+    dv_dtype = torch.float64 if high_precision else torch.bfloat16
+    dv = torch.empty_like(v_new, dtype=dv_dtype, memory_format=torch.contiguous_format)
+    dq_raw = torch.empty_like(d_o, dtype=calc_dtype, memory_format=torch.contiguous_format)
 
     if mode == "dense":
         batch, heads, tokens, _ = aqk.shape
@@ -196,13 +197,13 @@ def _write_golden_tile(
     q_tile = do_calc @ h_right
     d_tile = aqk_calc[:, :rows].transpose(0, 1) @ do_calc
     if dense:
-        d_aqk[batch, head, begin:end, :rows] = a_tile.float()
-        dv[batch, head, begin:end] = d_tile.to(torch.bfloat16)
-        dq_raw[batch, head, begin:end] = q_tile.float()
+        d_aqk[batch, head, begin:end, :rows] = a_tile
+        dv[batch, head, begin:end] = d_tile
+        dq_raw[batch, head, begin:end] = q_tile
     else:
-        d_aqk[head, begin:end, :rows] = a_tile.float()
-        dv[head, begin:end] = d_tile.to(torch.bfloat16)
-        dq_raw[head, begin:end] = q_tile.float()
+        d_aqk[head, begin:end, :rows] = a_tile
+        dv[head, begin:end] = d_tile
+        dq_raw[head, begin:end] = q_tile
 
 
 def run_cpu(spec: dict[str, Any], high_precision: bool = False):

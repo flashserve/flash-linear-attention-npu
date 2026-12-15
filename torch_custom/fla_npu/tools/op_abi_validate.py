@@ -70,6 +70,7 @@ _EXEC_CALL = re.compile(r'\bFLA_STABLE_EXEC\s*\(\s*"(\w+)"\s*,(.*?)\)\s*;', re.S
 
 _TENSOR_HOLDERS = {
     "TensorArg",
+    "kda_tensor",
     "tensor",
     "optional_tensor",
     "out_tensor",
@@ -194,6 +195,8 @@ def _argument_kinds(args: list[str], owner: dict[str, str]) -> list[str]:
             kinds.append("char_ptr")
         elif callee == "int_array":
             kinds.append(INT_ARRAY)
+        elif callee == "KdaListArg":
+            kinds.append(_abi.TENSOR_LIST)
         elif callee in _TENSOR_HOLDERS:
             kinds.append(TENSOR)
         else:
