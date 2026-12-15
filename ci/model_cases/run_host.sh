@@ -31,8 +31,13 @@ export CI_CONTAINER_COMMAND='bash ci/model_cases/run_package.sh'
 # This entry never selects PR/ATK cases or takes all cards on a preferred CI host.
 unset NPU_CI_PR_NUMBER CI_ATK_BASE_SHA NPU_CI_BASE_SHA CI_OPS CI_FULL_RESOURCE_RUNNER_IPS
 mkdir -p "$CI_HOST_TMPDIR"
+package_args=()
+if [[ -n "${CI_MODEL_LOCAL_BUILD:-}" ]]; then
+    package_args=(--local-build "$CI_MODEL_LOCAL_BUILD")
+    export CI_CONTAINER_COMMAND='bash ci/model_cases/run_package.sh --staged "$CI_TMPDIR/resolved-package.json"'
+fi
 python3 ci/model_cases/package.py --platform "$CI_ACCURACY_PLATFORM" --version "$CI_MODEL_PACKAGE_VERSION" \
-    --channel "$CI_MODEL_CHANNEL" --report "$CI_HOST_TMPDIR/resolved-package.json"
+    --channel "$CI_MODEL_CHANNEL" --report "$CI_HOST_TMPDIR/resolved-package.json" "${package_args[@]}"
 if [[ -n "${GITHUB_ENV:-}" ]]; then echo "MODEL_REPORT_DIR=$CI_HOST_TMPDIR" >> "$GITHUB_ENV"; fi
 set +e
 bash ci/run_ci_container.sh 2>&1 | tee "$CI_HOST_TMPDIR/execution.log"

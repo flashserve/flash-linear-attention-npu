@@ -9,9 +9,12 @@ set -u
 report="${CI_TMPDIR:?}/model-cases"
 mkdir -p "$report"
 python3 ci/atk_release.py
+# A non-root runner may have no user site directory at Python startup.
+target="$(mktemp -d /tmp/fla-model-site-XXXXXXXX)"
+export PYTHONPATH="$target${PYTHONPATH:+:$PYTHONPATH}"
 python3 ci/model_cases/package.py --platform "${CI_ACCURACY_PLATFORM:?}" \
     --channel "${CI_MODEL_CHANNEL:?}" --version "${CI_MODEL_PACKAGE_VERSION:?}" \
-    --report "$report/package.json" --install
+    --report "$report/package.json" --target "$target" --install "$@"
 source ci/installed_opp.sh
 configure_installed_fla_npu_opp
 python3 - "$report/package.json" <<'PY'

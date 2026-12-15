@@ -15,6 +15,10 @@ on:
       package_version:
         description: 完整发布版本号（Daily 必须包含日期和提交号）
         type: string
+      local_build:
+        description: package 模式的本地构建目录名（oneoffs 下）。留空从镜像安装
+        type: string
+        default: ''
       channel:
         description: 镜像发布渠道
         type: choice
@@ -89,6 +93,7 @@ jobs:
           MODEL_SERVERS: ${{ inputs.servers }}
           MODEL_DEFAULT_SERVERS: ${{ vars.MODEL_REGRESSION_SERVERS }}
           MODEL_RUNNER_READ_TOKEN: ${{ secrets.MODEL_RUNNER_READ_TOKEN }}
+          CI_MODEL_LOCAL_BUILD: ${{ inputs.local_build }}
           CI_MODEL_PACKAGE_VERSION: ${{ inputs.package_version }}
           CI_MODEL_CHANNEL: ${{ inputs.channel }}
         run: python3 ci/model_cases/workflow.py prepare
@@ -96,6 +101,8 @@ jobs:
   models:
     name: 模型回归 (${{ matrix.platform }})
     needs: resolve
+    outputs:
+      report_attempt: ${{ github.run_attempt }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
@@ -145,9 +152,11 @@ jobs:
         run: |
           mkdir -p "$MODEL_REPORT_DIR"
           printf '%s\n' "$MODEL_TARGET" > "$MODEL_REPORT_DIR/source.json"
-      - name: 安装发布包并执行完整模型清单
+      - name: 安装指定 wheel 并执行完整模型清单
         if: inputs.source == 'package'
         working-directory: control
+        env:
+          CI_MODEL_LOCAL_BUILD: ${{ inputs.local_build }}
         run: bash ci/model_cases/run_host.sh
       - name: 构建待测源码并执行完整模型清单
         if: inputs.source == 'branch' || inputs.source == 'pr'
@@ -177,6 +186,29 @@ jobs:
             ${{ env.MODEL_REPORT_DIR }}/source.json
           if-no-files-found: warn
           retention-days: 30
+
+  verify-mirror:
+    name: 核验本地 wheel 与镜像 SHA256
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && inputs.source == 'package' && inputs.local_build != '' }}
+    needs: [resolve, models]
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: model-cases-*-${{ github.run_id }}-${{ needs.models.outputs.report_attempt }}
+          path: model-results
+      - name: 按实际安装记录核对镜像文件
+        env:
+          MODEL_MATRIX: ${{ needs.resolve.outputs.matrix }}
+          CI_MODEL_LOCAL_BUILD: ${{ inputs.local_build }}
+          CI_MODEL_PACKAGE_VERSION: ${{ inputs.package_version }}
+          CI_MODEL_CHANNEL: ${{ inputs.channel }}
+        run: python3 ci/model_cases/verify_mirror.py
 
   summarize:
     name: 模型回归汇总
@@ -208,5 +240,6 @@ jobs:
           MODEL_PLATFORMS: ${{ inputs.platforms }}
           MODEL_TARGET: ${{ needs.resolve.outputs.target }}
           CI_MODEL_PACKAGE_VERSION: ${{ inputs.source == 'package' && inputs.package_version || '' }}
+          CI_MODEL_LOCAL_BUILD: ${{ inputs.local_build }}
           CI_ACCURACY_HEAD_SHA: ${{ needs.resolve.outputs.sha }}
         run: python3 ci/model_cases/workflow.py summarize

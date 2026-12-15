@@ -2,13 +2,13 @@
 
 PR CI 只执行 Example/ST 和单算子 ATK；模型回归独立运行，不参与 PR 必需状态。进入 **Actions → NPU 模型回归 → Run workflow**，工作流分支选择默认分支。
 
-## 已发布包验证
+## 按版本验证 wheel
 
 - `source=package`（默认），填写 `channel=nightly/release` 和完整 `package_version`。
 - Daily 必须包含日期及提交号，如 `0.dev20261208+main.da487f9`；Release 如 `26.11.0`。示例不保证始终在镜像保留。
 - `platforms=both/a2/a5`，默认双平台。每个平台完整执行当前清单的 39 条 KDA 和 5 条 GDN。
 - `cache_mode=auto` 默认复用并补齐；`require` 仅复用，缺失或损坏时报 cache_miss，不能通过。该模式由用户选择，不会自动切换。
-- 任务从镜像下载精确 wheel，检查内部版本及实际导入/OPP 路径，不重新编译 DUT。来源规则见[发布与安装说明](../../docs/Daily和Release包发布与安装说明.md)。
+- 留空 `local_build` 时，任务从镜像下载精确 wheel。两种模式都检查内部版本及实际导入和 OPP 路径。来源规则见[发布与安装说明](../../docs/Daily和Release包发布与安装说明.md)。
 
 ```bash
 gh workflow run model-regression.yml --ref main \
@@ -26,6 +26,20 @@ flowchart TD
     C --> E[校验完整性并汇总]
     D --> E
 ```
+
+### 镜像同步期间先测本地包
+
+若所选机器保留了同一批构建产物，填写 `local_build`。模型任务会直接安装各自架构的本地 wheel，跳过镜像预检。示例如下。
+
+```bash
+gh workflow run model-regression.yml --ref main \
+  -f source=package -f channel=release -f package_version=26.11.0 \
+  -f local_build=release-26.11.0-20261215 -f platforms=both
+```
+
+每台机器从 `$CI_ROOT/oneoffs/<local_build>/validated-release.json` 读取本机验证清单。只接受单个目录名。清单需记录成功状态、完整版本、构建提交、CPU 架构和 `wheels`，其中对应 SoC 和架构应有唯一的 wheel，包含文件路径、名称、字节数、SHA256 和安装验证记录。缺包、校验失败或文件越出构建目录时，任务直接失败。SSH 入口使用环境变量 `CI_MODEL_LOCAL_BUILD` 指定同一目录名。
+
+NPU 任务结束后，GitHub 托管节点根据实际安装记录核对各平台构建提交，并从指定渠道下载对应版本和架构的 wheel 比较文件名、字节数及 SHA256。未同步或临时网络错误每分钟重试，最多等一小时。哈希不一致、多个匹配或超时都会使工作流失败。模型用例汇总独立生成，核验阶段无需再次占用 NPU。SSH 单独运行 `run_host.sh` 时需另行核验镜像。
 
 ## 服务器与本机入口
 
