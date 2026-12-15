@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Tianjin University, Ltd. SPDX-License-Identifier: BSD-3-Clause
 #pragma once
+#include "chunk_kda_bwd_c32.h"
 static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     const aclTensor *q, const aclTensor *k, const aclTensor *v,
     const aclTensor *beta, const aclTensor *gk,
@@ -28,7 +29,14 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME,name,why);return ACLNN_ERR_PARAM_INVALID;
     };
     if(GetCurrentPlatformInfo().GetCurNpuArch()!=NpuArch::DAV_2201)return invalid("soc","FP32 cache backward requires A2/A3");
-    if(chunkSize!=64)return invalid("chunk_size","general backward requires C64");
+    if(chunkSize==32){
+        return RunKdaFused32Backward(q,k,v,beta,gk,aqk,akk,wOptional,qgOptional,kgOptional,vNewOptional,hOptional,dO,
+            rawGOptional,aLogOptional,dtBiasOptional,initialStateOptional,dhtOptional,cuSeqlensOptional,chunkIndicesOptional,
+            scale,safeGate,useGateInKernel,lowerBound,disableRecompute,useExp2,stateVFirst,qRstdOptional,kRstdOptional,
+            betaEffOptional,layout,useBetaSigmoidInKernel,allowNegEigval,dqOut,dkOut,dvOut,dbOut,dgOut,dh0OutOptional,
+            dAOutOptional,dBiasOutOptional,workspaceSize,executor);
+    }
+    if(chunkSize!=64)return invalid("chunk_size","general backward requires C32 or C64");
     if(allowNegEigval && !useBetaSigmoidInKernel)
         return invalid("flags","negative eigval requires sigmoid");
     if(!std::isfinite(static_cast<float>(scale)) || !std::isfinite(static_cast<float>(lowerBound)))return invalid("scale/lower_bound","must be finite");
@@ -45,7 +53,8 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     const bool directKv256=(K==256 && V==256);
     if(B<=0 || H<=0 || T<=0 || !(directKv256 || (K==V && (K==64 || K==128))))
         return invalid("dimensions","requires equal heads and K=V in {64, 128, 256}");
-    if(!directKv256 && !useExp2)return invalid("use_exp2","K=V=64/128 requires use_exp2=true in P0");
+    const bool convertExpBase=(!directKv256 && !useExp2);
+    const bool effectiveUseExp2=convertExpBase?true:useExp2;
     if(!directKv256 && useGateInKernel && (!safeGate || !aLogOptional))
         return invalid("gate","raw gate requires safe_gate=true and a_log for K=V=64/128 in P0");
     if(!directKv256 && useGateInKernel && !(lowerBound>=-5.0 && lowerBound<0.0))
@@ -154,17 +163,25 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     const aclTensor *vn=disableRecompute?fp32(vNewOptional):nullptr;
     const aclTensor *h=disableRecompute?fp32(hOptional):nullptr;
     const aclTensor *G=gk;
+    if(convertExpBase && G){
+        const float rcpLn2=1.4426950408889634F;
+        const aclTensor *scaleT=ex->ConvertToTensor(&rcpLn2,1,DataType::DT_FLOAT);
+        G=scaleT?l0op::Mul(G,scaleT,ex):nullptr;
+        if(!G)return ACLNN_ERR_INNER_NULLPTR;
+    }
     if(disableRecompute && (!w || !qg || !kg || !vn || !h || !G))return ACLNN_ERR_INNER_NULLPTR;
     if(!disableRecompute){
         w=alloc(key,DataType::DT_FLOAT);qg=alloc(key,DataType::DT_FLOAT);kg=alloc(key,DataType::DT_FLOAT);
-        vn=alloc(val,DataType::DT_FLOAT);h=alloc(state,DataType::DT_FLOAT);G=alloc(key,DataType::DT_FLOAT);
+        vn=alloc(val,DataType::DT_FLOAT);h=alloc(state,DataType::DT_FLOAT);
+        const aclTensor *gIn=G;
+        G=alloc(key,DataType::DT_FLOAT);
         const auto *u=alloc(val,DataType::DT_FLOAT);
         if(!w || !qg || !kg || !vn || !h || !G || !u)return ACLNN_ERR_INNER_NULLPTR;
         const bool fuseSafeGate=useGateInKernel && safeGate;
-        const aclTensor *gateInput=fuseSafeGate?raw:gk;
+        const aclTensor *gateInput=fuseSafeGate?raw:gIn;
         const auto recompute=l0op::ChunkKdaBwdRecompute(BatchView(qh,packed,ex),BatchView(kh,packed,ex),BatchView(vh,packed,ex),
             BatchView(gateInput,packed,ex),BatchView(bh,packed,ex),BatchView(akkF,packed,ex),log,bias,
-            cuSeqlensOptional,chunkIndicesOptional,64,fuseSafeGate,useExp2,lowerBound,"BNSD",
+            cuSeqlensOptional,chunkIndicesOptional,64,fuseSafeGate,effectiveUseExp2,lowerBound,"BNSD",
             BatchView(w,packed,ex),BatchView(u,packed,ex),BatchView(qg,packed,ex),BatchView(kg,packed,ex),BatchView(G,packed,ex),ex,
             directKv256?layout:"",true);
         for(auto *x:recompute)if(!x)return ACLNN_ERR_INNER_NULLPTR;
@@ -219,7 +236,7 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     for(auto *x:prepare)if(!x)return ACLNN_ERR_INNER_NULLPTR;
     auto scan=l0op::ChunkGatedDeltaRuleBwdDhu(BatchView(qg,packed,ex),BatchView(kg,packed,ex),BatchView(w,packed,ex),
         BatchView(doh,packed,ex),BatchView(dv0,packed,ex),nullptr,BatchView(G,packed,ex),initialStateOptional,dhtOptional,
-        cuSeqlensOptional,chunkIndicesOptional,scale,64,useExp2,stateVFirst,BatchView(dh,packed,ex),dh0OutOptional,BatchView(dvscan,packed,ex),ex);
+        cuSeqlensOptional,chunkIndicesOptional,scale,64,effectiveUseExp2,stateVFirst,BatchView(dh,packed,ex),dh0OutOptional,BatchView(dvscan,packed,ex),ex);
     if(!scan[0] || !scan[2])return ACLNN_ERR_INNER_NULLPTR;
     const auto *dq=directKv256?dqOut:alloc(key,data);
     const auto *dk=directKv256?dkOut:alloc(key,data);
@@ -229,7 +246,7 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     const auto *dA=alloc(MakeShape({H}),DataType::DT_FLOAT),*dbias=alloc(MakeShape({H,K}),DataType::DT_FLOAT);
     if(!dq || !dk || !dv || !db || !dg || !dA || !dbias)return ACLNN_ERR_INNER_NULLPTR;
     const auto result=l0op::ChunkKdaBwdFinalize(qh,kh,vh,G,raw,bh,aLogOptional,dtBiasOptional?bias:nullptr,akkF,vn,h,dh,dvscan,da,dqraw,qRstdOptional,kRstdOptional,
-        cuSeqlensOptional,chunkIndicesOptional,scale,lowerBound,64,safeGate,useGateInKernel,useExp2,stateVFirst,
+        cuSeqlensOptional,chunkIndicesOptional,scale,lowerBound,64,safeGate,useGateInKernel,effectiveUseExp2,stateVFirst,
         useBetaSigmoidInKernel,allowNegEigval,directKv256?layout:(packed?"NTD":"BNSD"),dq,dk,dv,db,dg,dA,dbias,ex,directKv256?layout:"");
     for(auto *x:result)if(!x)return ACLNN_ERR_INNER_NULLPTR;
     if(!directKv256 && (!CopyGradient(tm?SwapHeadToken(dq,packed,ex):dq,dqOut,ex) ||

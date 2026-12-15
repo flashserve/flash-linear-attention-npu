@@ -128,9 +128,15 @@ run_npu_chunk_kda_bwd(
   // With rstd, q/k are FP32 normalized caches. Their gradients belong to the
   // original input dtype, which matches v. Without rstd, q/k are raw inputs.
   const bool normalized_qk = q_rstd.has_value();
-  Tensor out_dq = allocate_sizes(key_shape,
+  auto qk_grad_shape = key_shape;
+  if (arch22 && chunk_size == 32 && q_meta.ndim == v_meta.ndim) {
+    const int64_t qk_heads =
+        SIZE_OF(q_meta, first + (normalized_qk ? 0 : (input_tm ? 1 : 0)));
+    qk_grad_shape.at(first + (input_tm ? 1 : 0)) = qk_heads;
+  }
+  Tensor out_dq = allocate_sizes(qk_grad_shape,
                                  normalized_qk ? v_meta.scalar_type : q_meta.scalar_type, q_meta);
-  Tensor out_dk = allocate_sizes(key_shape,
+  Tensor out_dk = allocate_sizes(qk_grad_shape,
                                  normalized_qk ? v_meta.scalar_type : k_meta.scalar_type, k_meta);
   Tensor out_dv = allocate_sizes(output_shape, v_meta.scalar_type, v_meta);
   Tensor out_db = allocate_sizes(beta_shape, meta_of(beta).scalar_type, q_meta);
@@ -151,7 +157,36 @@ run_npu_chunk_kda_bwd(
   }
 
   // Keep literal ACLNN names so the offline header/argument checker covers both ABIs.
-  if (arch22) {
+  const bool device_varlen =
+      arch22 && chunk_size == 32 && cu_seqlens.has_value() && !cu_seqlens->is_cpu();
+  if (device_varlen) {
+    FLA_STABLE_EXEC(
+        "aclnnChunkKdaBwdDeviceVarlen", q_meta, stream, nd_tensor(q_meta),
+        nd_tensor(k_meta), nd_tensor(v_meta), nd_tensor(meta_of(beta)),
+        nd_optional_tensor(gk), nd_tensor(meta_of(Aqk)), nd_tensor(meta_of(Akk)),
+        nd_optional_tensor(w), nd_optional_tensor(qg), nd_optional_tensor(kg),
+        nd_optional_tensor(v_new), nd_optional_tensor(h),
+        nd_tensor(meta_of(d_o)), nd_optional_tensor(raw_g),
+        nd_optional_tensor(A_log), nd_optional_tensor(dt_bias),
+        nd_optional_tensor(initial_state),
+        nd_optional_tensor(dht), nd_optional_tensor(cu_seqlens),
+        nd_optional_tensor(chunk_indices), scalar(scale), scalar(chunk_size),
+        scalar(safe_gate), scalar(use_gate_in_kernel), scalar(lower_bound),
+        scalar(disable_recompute), scalar(use_exp2), scalar(state_v_first),
+        nd_optional_tensor(q_rstd), nd_optional_tensor(k_rstd),
+        nd_optional_tensor(beta_eff), cstr(kChunkKdaBwdLayoutNames, layout),
+        scalar(use_beta_sigmoid_in_kernel), scalar(allow_neg_eigval),
+        nd_logical_out_tensor(meta_of(out_dq)),
+        nd_logical_out_tensor(meta_of(out_dk)),
+        nd_logical_out_tensor(meta_of(out_dv)),
+        nd_logical_out_tensor(meta_of(out_db)),
+        nd_logical_out_tensor(meta_of(out_dg)),
+        /*dh0=*/nd_logical_out_tensor(out_dh0.has_value() ? meta_of(*out_dh0) : TensorMeta()),
+        nd_logical_out_tensor(out_d_a_log.has_value() ? meta_of(*out_d_a_log)
+                                                      : TensorMeta()),
+        nd_logical_out_tensor(out_d_dt_bias.has_value() ? meta_of(*out_d_dt_bias)
+                                                        : TensorMeta()));
+  } else if (arch22) {
     FLA_STABLE_EXEC(
         "aclnnChunkKdaBwd", q_meta, stream, nd_tensor(q_meta),
         nd_tensor(k_meta), nd_tensor(v_meta), nd_tensor(meta_of(beta)),
