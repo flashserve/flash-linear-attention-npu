@@ -15,8 +15,14 @@
 #include "../../../../gdn/chunk_gdn_fwd/chunk_fwd_h/op_host/op_api/chunk_fwd_h.h"
 #include "../../../../gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd_h/op_host/op_api/chunk_gated_delta_rule_fwd_h.h"
 #include "../../../../gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_host/op_api/chunk_gated_delta_rule_bwd_dhu.h"
+#include "../../internal_ops/kda_fused32/op_host/op_api/kda_fused32.h"
 #include "aclnn_kernels/reshape.h"
 #include "aclnn_kernels/transpose.h"
+namespace l0op {
+const aclTensor *Add(const aclTensor *, const aclTensor *, aclOpExecutor *);
+const aclTensor *Mul(const aclTensor *, const aclTensor *, aclOpExecutor *);
+const aclTensor *ReduceSumOp(const aclTensor *, const aclIntArray *, bool, aclOpExecutor *);
+}
 #endif
 
 #include <initializer_list>
@@ -234,6 +240,7 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
         beta->GetDataType() == DataType::DT_FLOAT16 ||
         (rawGOptional != nullptr && rawGOptional->GetDataType() == DataType::DT_FLOAT16);
     const bool isGeneralRoute = validRank && (
+        chunkSize == 32 ||
         (qRouteDim == 256 && vRouteDim == 256) ||
         (qRouteDim == 64 && vRouteDim == 64) ||
         (qRouteDim == 128 && vRouteDim == 128 && (hasBoundaryState || !useGateInKernel || hasFp16Input)));

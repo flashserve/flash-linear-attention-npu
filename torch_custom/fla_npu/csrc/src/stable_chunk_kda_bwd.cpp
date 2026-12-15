@@ -128,9 +128,15 @@ run_npu_chunk_kda_bwd(
   // With rstd, q/k are FP32 normalized caches. Their gradients belong to the
   // original input dtype, which matches v. Without rstd, q/k are raw inputs.
   const bool normalized_qk = q_rstd.has_value();
-  Tensor out_dq = allocate_sizes(key_shape,
+  auto qk_grad_shape = key_shape;
+  if (arch22 && chunk_size == 32 && q_meta.ndim == v_meta.ndim) {
+    const int64_t qk_heads =
+        SIZE_OF(q_meta, first + (normalized_qk ? 0 : (input_tm ? 1 : 0)));
+    qk_grad_shape.at(first + (input_tm ? 1 : 0)) = qk_heads;
+  }
+  Tensor out_dq = allocate_sizes(qk_grad_shape,
                                  normalized_qk ? v_meta.scalar_type : q_meta.scalar_type, q_meta);
-  Tensor out_dk = allocate_sizes(key_shape,
+  Tensor out_dk = allocate_sizes(qk_grad_shape,
                                  normalized_qk ? v_meta.scalar_type : k_meta.scalar_type, k_meta);
   Tensor out_dv = allocate_sizes(output_shape, v_meta.scalar_type, v_meta);
   Tensor out_db = allocate_sizes(beta_shape, meta_of(beta).scalar_type, q_meta);

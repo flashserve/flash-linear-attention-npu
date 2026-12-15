@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Tianjin University, Ltd. SPDX-License-Identifier: BSD-3-Clause
 #pragma once
+#include "chunk_kda_bwd_c32.h"
 static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     const aclTensor *q, const aclTensor *k, const aclTensor *v,
     const aclTensor *beta, const aclTensor *gk,
@@ -28,7 +29,14 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME,name,why);return ACLNN_ERR_PARAM_INVALID;
     };
     if(GetCurrentPlatformInfo().GetCurNpuArch()!=NpuArch::DAV_2201)return invalid("soc","FP32 cache backward requires A2/A3");
-    if(chunkSize!=64)return invalid("chunk_size","general backward requires C64");
+    if(chunkSize==32){
+        return RunKdaFused32Backward(q,k,v,beta,gk,aqk,akk,wOptional,qgOptional,kgOptional,vNewOptional,hOptional,dO,
+            rawGOptional,aLogOptional,dtBiasOptional,initialStateOptional,dhtOptional,cuSeqlensOptional,chunkIndicesOptional,
+            scale,safeGate,useGateInKernel,lowerBound,disableRecompute,useExp2,stateVFirst,qRstdOptional,kRstdOptional,
+            betaEffOptional,layout,useBetaSigmoidInKernel,allowNegEigval,dqOut,dkOut,dvOut,dbOut,dgOut,dh0OutOptional,
+            dAOutOptional,dBiasOutOptional,workspaceSize,executor);
+    }
+    if(chunkSize!=64)return invalid("chunk_size","general backward requires C32 or C64");
     if(allowNegEigval && !useBetaSigmoidInKernel)
         return invalid("flags","negative eigval requires sigmoid");
     if(!std::isfinite(static_cast<float>(scale)) || !std::isfinite(static_cast<float>(lowerBound)))return invalid("scale/lower_bound","must be finite");

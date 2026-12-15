@@ -2483,8 +2483,16 @@ def npu_chunk_kda_bwd(q, k, v, beta, gk, Aqk, Akk, w, qg, kg, v_new, h, d_o,
     allow_gate_off = (
         arch22 and getattr(q, "ndim", 0) in (3, 4)
         and getattr(v, "ndim", 0) == q.ndim
-        and q.shape[-1] == v.shape[-1]
-        and q.shape[-1] in (64, 128, 256)
+        and (
+            (q.shape[-1] == v.shape[-1] and q.shape[-1] in (64, 128, 256))
+            or (
+                chunk_size == 32
+                and (
+                    (q.shape[-1] == v.shape[-1] and q.shape[-1] in (60, 64, 100, 128, 256))
+                    or (q.shape[-1] == 64 and v.shape[-1] == 32)
+                )
+            )
+        )
     )
     if not use_gate_in_kernel and not allow_gate_off:
         raise ValueError("npu_chunk_kda_bwd: use_gate_in_kernel must be True.")
