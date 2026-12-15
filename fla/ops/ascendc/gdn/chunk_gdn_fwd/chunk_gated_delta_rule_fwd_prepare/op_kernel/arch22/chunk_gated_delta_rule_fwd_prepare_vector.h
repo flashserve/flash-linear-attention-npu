@@ -483,20 +483,20 @@ class Vector {
         auto future = r_.template UB<uint64_t>(MaskedQkBits);
         // 只复制Sub结果，KKT的原delta、score、beta和广播区均保持。
         DataCopy(decay, delta, {static_cast<uint16_t>(count * rows), BT / 8, 0, 0});
-        Duplicate(raw, 0.0f, elements);
+        if constexpr (!PairKkQk) Duplicate(raw, 0.0f, elements);
         Select(causal, future, zero, one, SELMODE::VSEL_TENSOR_TENSOR_MODE,
             uint64_t(BT), static_cast<uint8_t>(rows), {1, 0, 0, BT / 8, 0, 0});
         PipeBarrier<PIPE_V>();
-        r_.template Fence<HardEvent::V_MTE2>();
-        auto qk = Gm<float>(PairKkQk ? core_ : a_.qkRaw,
-            PairKkQk ? p_.scoreBytes / sizeof(float) : a_.batch * a_.hk * a_.tokens * BT);
-        Invalidate(qk);
-        for (uint32_t h = 0; h < count; ++h) {
-            const uint64_t global = headBegin + sub_ * Half + h;
-            const uint64_t key = global / (a_.hv / a_.hk);
-            const uint64_t offset = PairKkQk ? ((key - c.hkBegin) * 2 + 1) * BT * BT :
-                ((c.batch * a_.hk + key) * a_.tokens + c.row) * BT;
-            LoadRect(raw[h * rows * BT], qk[offset], rows, rows, BT, BT);
+        if constexpr (!PairKkQk) {
+            r_.template Fence<HardEvent::V_MTE2>();
+            auto qk = Gm<float>(a_.qkRaw, a_.batch * a_.hk * a_.tokens * BT);
+            Invalidate(qk);
+            for (uint32_t h = 0; h < count; ++h) {
+                const uint64_t global = headBegin + sub_ * Half + h;
+                const uint64_t key = global / (a_.hv / a_.hk);
+                const uint64_t offset = ((c.batch * a_.hk + key) * a_.tokens + c.row) * BT;
+                LoadRect(raw[h * rows * BT], qk[offset], rows, rows, BT, BT);
+            }
         }
         // 与O保持逐步FP32舍入：min(delta,0) -> exp -> 乘含对角mask -> raw QK。
         Mins(decay, decay, 0.0f, elements);
@@ -1179,9 +1179,23 @@ public:
             const uint32_t batchRows = count * rows;
             const uint32_t cols = rowBase + rows;
             r_.template Fence<HardEvent::MTE3_V>();
+            if constexpr (PairKkQk) {
+                // 同一次 Fix 已写两面。先清理 QK 尾部，再共用 scores 的失效和 V→MTE2 保护。
+                Duplicate(r_.template UB<float>(MaskedQkRaw), 0.0f, batchRows * BT);
+                PipeBarrier<PIPE_V>();
+            }
             r_.template Fence<HardEvent::V_MTE2>();
-            for (uint32_t h = 0; h < count; ++h)
+            for (uint32_t h = 0; h < count; ++h) {
                 LoadRect(score[h * rows * BT], scores[hk[h] * (PairKkQk ? 2 : 1) * BT * BT + rowBase * BT], rows, c.valid, BT, BT);
+                if constexpr (PairKkQk) {
+                    auto raw = r_.template UB<float>(MaskedQkRaw);
+                    LoadRect(raw[h * rows * BT], scores[(hk[h] * 2 + 1) * BT * BT], rows, rows, BT, BT);
+                }
+            }
+            if constexpr (PairKkQk) {
+                // 两面 MTE2 末读都已发出，最后一窗不再等本地前代再放行下一组 Scores。
+                if (releaseScores) CrossCoreSetFlag<0x2, PIPE_MTE2>(1);
+            }
             Duplicate(gate, 0.0f, batchRows * BT);
             PipeBarrier<PIPE_V>();
             const uint8_t rs = BT / 8;
@@ -1264,7 +1278,8 @@ public:
             }
         }
         if constexpr (VectorSolve32) {
-            if (releaseScores) CrossCoreSetFlag<0x2, PIPE_MTE2>(1);
+            // 无有效头的半核不会进入条带循环，仍需参与最后一窗的确认。
+            if (releaseScores && (!PairKkQk || count == 0 || c.valid == 0)) CrossCoreSetFlag<0x2, PIPE_MTE2>(1);
             if (a_.qkMasked != nullptr && (PairKkQk || a_.qkRaw != nullptr))
                 r_.template Fence<HardEvent::MTE3_V>(); // coeff即将覆盖预mask typed，先关闭末读。
             RowSolve32(c, count, slot, out);
