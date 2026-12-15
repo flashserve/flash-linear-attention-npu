@@ -2,6 +2,7 @@
 """Check ACLNN return codes, structured error messages and public propagation for RecurrentKda."""
 import argparse
 import ctypes
+import math
 from pathlib import Path
 import re
 import sys
@@ -122,6 +123,12 @@ def check_raw(name, updates, code, parameter, *, status=161002):
             raise AssertionError(f"{name}: expected status {status}, got {result}: {message}")
         if not (has_error_code(message, code) and parameter in message and "aclnnRecurrentKda" in message):
             raise AssertionError(f"{name}: expected {code} for aclnnRecurrentKda {parameter}, got {message!r}")
+        if parameter == "lower_bound":
+            bound = updates["lower_bound"]
+            if math.isfinite(bound) and bound < 0:
+                values = re.findall(r"-\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", message)
+                if not any(float(value) == bound for value in values):
+                    raise AssertionError(f"{name}: missing original lower_bound={bound} in {message!r}")
         if executor.value or workspace.value != 0:
             raise AssertionError(f"{name}: unexpected workspace={workspace.value}, executor={executor.value}")
         print(f"PASS {name}: aclnnStatus={result}; {message.strip()}", flush=True)
@@ -150,6 +157,7 @@ def main():
         ("lower_bound_nan", float("nan")),
         ("lower_bound_inf", float("inf")),
         ("lower_bound_ninf", float("-inf")),
+        ("lower_bound_below_min", -5.00000001),
         ("lower_bound_fp32_underflow", -1e-50),
         ("lower_bound_zero", 0.0),
     ]

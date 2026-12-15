@@ -29,6 +29,8 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <locale>
+#include <sstream>
 #include <cstdio>
 #include <cstdarg>
 #include <utility>
@@ -95,6 +97,15 @@ std::string TensorDescription(const aclTensor *tensor)
     return result + "],dtype=" + ge::TypeUtils::DataTypeToSerialString(tensor->GetDataType());
 }
 
+std::string FormatLowerBound(double value)
+{
+    std::ostringstream stream;
+    stream.imbue(std::locale::classic());
+    stream.precision(std::numeric_limits<double>::max_digits10);
+    stream << value;
+    return stream.str();
+}
+
 void ReportInvalid(const RecurrentKdaParams &params, const char *name, const char *format, ...)
 {
     char expected[768];
@@ -120,7 +131,7 @@ void ReportInvalid(const RecurrentKdaParams &params, const char *name, const cha
         "; use_beta_sigmoid_in_kernel=" + std::to_string(params.useBetaSigmoidInKernel) +
         "; allow_neg_eigval=" + std::to_string(params.allowNegEigval) +
         "; safe_gate=" + std::to_string(params.safeGate) +
-        "; lower_bound=" + std::to_string(params.lowerBound) +
+        "; lower_bound=" + FormatLowerBound(params.lowerBound) +
         "; state_v_first=" + std::to_string(params.stateVFirst);
     OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("aclnnRecurrentKda", name, reason);
 }
@@ -475,7 +486,7 @@ bool CheckShape(const RecurrentKdaParams &params, RecurrentKdaLayout layout, boo
     if (params.safeGate && (!(params.lowerBound >= -5.0 && params.lowerBound < 0.0) ||
                             static_cast<float>(params.lowerBound) == 0.0f)) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "lower_bound",
-            std::to_string(params.lowerBound),
+            FormatLowerBound(params.lowerBound),
             "must be in [-5, 0) and remain negative in FP32 when safe_gate=True");
         return false;
     }
