@@ -15,7 +15,7 @@
 #define CHUNK_GDN_BWD_INTRA_GATE_FP32 1
 #define CHUNK_GDN_BWD_INTRA_BETA_BF16 0
 #define CHUNK_GDN_BWD_INTRA_BETA_FP32 1
-// G_KEY=0 是运行时 G 桶（A2 上 G>4 时选择），实际比例从 tiling->groupSize 读取。
+// G_KEY=0 是 A2/A3、A6 在 G>4 时使用的运行时 G 桶，实际比例由 tiling->groupSize 传入。
 #define CHUNK_GDN_BWD_INTRA_G_RUNTIME 0
 #define G_KEY_GT4 5
 
