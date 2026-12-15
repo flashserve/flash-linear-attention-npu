@@ -20,7 +20,11 @@ API = "https://api.deepseek.com/chat/completions"
 
 
 def github(path, *, pages=False, post=None):
-    cmd = ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/pulls{path}"]
+    return repo_api("/pulls" + path, pages=pages, post=post)
+
+
+def repo_api(path, *, pages=False, post=None):
+    cmd = ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}{path}"]
     if pages:
         cmd.extend(["--paginate", "--slurp"])
     if post is not None:
@@ -306,10 +310,26 @@ def report():
         review = {
             "commit_id": info["sha"],
             "event": "COMMENT",
-            "body": marker + "\n" + summary,
+            "body": marker + f"\n<!-- fla-threads:{len(comments)} -->\n" + summary,
         }
         if comments:
             review["comments"] = comments
+            review["body"] += (
+                "\n\n每条行评需由目标分支 Code Owner 点击「已解决」后才能启动 NPU CI 和合入。"
+                "其他人误点时，请先重新打开讨论。可通过 Code Owner Approval 手动复查。"
+            )
+            # GITHUB_TOKEN-created reviews do not trigger the review workflow.
+            # Invalidate an earlier success before any new discussion is visible.
+            repo_api(
+                "/statuses/" + info["sha"],
+                post={
+                    "state": "pending",
+                    "context": "Code Owner Approval / 2 designated reviewers",
+                    "description": "等待目标分支 Code Owner 确认 DeepSeek 行评",
+                    "target_url": pr["html_url"],
+                },
+            )
+            current()
         github(path + "/reviews", post=review)
 
 

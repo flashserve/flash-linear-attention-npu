@@ -1,6 +1,15 @@
 name: Code Owner Approval
 
 on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "重新核对已解决的 DeepSeek 行评及 Code Owner 审批"
+        type: number
+        required: true
+  # Resolving or reopening a review thread has no native Actions trigger.
+  schedule:
+    - cron: '7,22,37,52 * * * *'
   push:
     branches:
       - main
@@ -37,9 +46,11 @@ jobs:
   evaluate:
     name: Code Owner Approval
     if: >-
-      github.event_name != 'workflow_run' ||
-      (github.event.workflow_run.event == 'pull_request_review' &&
-       github.event.workflow_run.conclusion == 'success')
+      (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') &&
+      (github.event_name != 'schedule' || github.repository == 'flashserve/flash-linear-attention-npu') &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.event == 'pull_request_review' &&
+        github.event.workflow_run.conclusion == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -75,7 +86,9 @@ jobs:
             const gate = require(process.env.CODEOWNER_APPROVAL_SCRIPT);
             try {
               let pullNumber;
-              if (context.eventName === 'workflow_run') {
+              if (context.eventName === 'workflow_dispatch') {
+                pullNumber = gate.parsePullNumber(context.payload.inputs.pr);
+              } else if (context.eventName === 'workflow_run') {
                 pullNumber = gate.parsePullNumber(
                   fs.readFileSync(process.env.CODEOWNER_TRIGGER_PATH, 'utf8'),
                 );

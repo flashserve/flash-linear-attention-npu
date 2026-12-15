@@ -37,6 +37,7 @@ jobs:
           path: ci-control
           sparse-checkout: |
             .github/scripts/npu_ci_authorization.js
+            .github/scripts/codeowner_approval_gate.js
             .github/scripts/npu_ci_checks.js
             .github/scripts/npu_ci_checks.json
           sparse-checkout-cone-mode: false
@@ -129,6 +130,15 @@ jobs:
                 core.setFailed(error.message);
                 return;
               }
+            }
+
+            try {
+              await auth.requireOperatorResolution({ github, context, core, pr });
+            } catch (error) {
+              core.setFailed(error.message);
+              await github.rest.issues.createComment({ ...context.repo, issue_number: prNumber,
+                body: 'NPU CI 未分发。请检查 Code Owner Approval，确认所有 DeepSeek 行评均由目标分支 Code Owner 解决，再重新触发。' });
+              return;
             }
 
             let workflowFile;

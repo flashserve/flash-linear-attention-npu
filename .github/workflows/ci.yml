@@ -69,6 +69,7 @@ jobs:
       statuses: write
     outputs:
       should_run: ${{ steps.prepare.outputs.should_run }}
+      review_attempt: ${{ steps.prepare.outputs.review_attempt }}
       pr_number: ${{ steps.prepare.outputs.pr_number }}
       base_ref: ${{ steps.prepare.outputs.base_ref }}
       base_sha: ${{ steps.prepare.outputs.base_sha }}
@@ -88,6 +89,7 @@ jobs:
           path: ci-control
           sparse-checkout: |
             .github/scripts/npu_ci_authorization.js
+            .github/scripts/codeowner_approval_gate.js
             .github/scripts/npu_ci_checks.js
             .github/scripts/npu_ci_checks.json
           sparse-checkout-cone-mode: false
@@ -242,6 +244,9 @@ jobs:
               }
             }
 
+            if (await auth.requireOperatorResolution({ github, context, core, pr })) {
+              core.setOutput('review_attempt', process.env.NPU_CI_RUN_ATTEMPT);
+            }
             const opsItems = ops.split(',').map((item) => item.trim());
             if (ops.trim() && opsItems.some((item) =>
                   !item || !/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(item))) {
@@ -484,7 +489,10 @@ jobs:
   ascend-npu:
     name: NPU CI 分项执行 (${{ matrix.name }})
     needs: [prepare, route-runners]
-    if: needs.prepare.outputs.should_run == 'true'
+    # Re-running only the matrix would reuse a pre-resolution snapshot.
+    if: >-
+      needs.prepare.outputs.should_run == 'true' &&
+      (needs.prepare.outputs.review_attempt == '' || needs.prepare.outputs.review_attempt == github.run_attempt)
     strategy:
       # A2 and A5 jointly form one aggregate gate. Once either platform fails,
       # the sibling job can no longer make the gate pass and should stop early.
