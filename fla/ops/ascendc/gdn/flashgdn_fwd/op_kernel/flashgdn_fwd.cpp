@@ -212,8 +212,8 @@ __aicore__ inline OutputPrefix PlanOutputPrefix(const __gm__ FlashGdnFwdTilingDa
     const uint64_t idle = cores - active;
     const uint64_t chunks = (t.tokens + kChunkSize - 1) / kChunkSize;
     // 让少量空闲组处理的前缀块数与其可用吞吐成比例，后缀一定非空。
-    // 实测 H/O 整段耗时约 3/2。以同一代价比例均衡剩余 H 与空闲组上的 O。
-    const uint64_t prefix = chunks * (3 * idle) / (2 * cores + 3 * idle);
+    // 预掩码后 H/O 约 2:1，H/Prepare 约 4:3；按同一阶段代价估算两个交叠窗口。
+    const uint64_t prefix = chunks * (2 * idle) / (cores + 2 * idle);
     if (prefix == 0) return p;
     const auto &h = t.hTiling;
     const auto &o = t.oTiling;
@@ -233,7 +233,7 @@ __aicore__ inline OutputPrefix PlanOutputPrefix(const __gm__ FlashGdnFwdTilingDa
     if (h.vWorkspaceOffset >= 0 && t.prepareTiling.userWorkspaceBytes <= static_cast<uint64_t>(h.vWorkspaceOffset) &&
         (prefix + 1) * 8 <= chunks * 7) {
         const uint64_t limit = chunks - prefix - 1;
-        const uint64_t budget = t.batch * prefix * idle / cores;
+        const uint64_t budget = t.batch * prefix * (4 * idle) / (3 * cores);
         p.latePrepare = static_cast<uint32_t>(budget < limit ? budget : limit);
     }
     return p;
