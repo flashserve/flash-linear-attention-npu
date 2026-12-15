@@ -43,7 +43,7 @@ using fla_npu_stable::stable::tensor;
 // npu_chunk_kda_bwd
 // ---------------------------------------------------------------------------
 
-// The single-layout contract is shared by A2/A3 and A5 V2. Platform
+// The single-layout contract is shared by A2/A3 and A5/A6 V2. Platform
 // eligibility is checked here as well as in Python and the selected ACLNN.
 constexpr const char* kChunkKdaBwdLayoutNames[] = {"BSND", "BNSD", "TND", "NTD"};
 
@@ -88,11 +88,12 @@ run_npu_chunk_kda_bwd(
   const bool arch22 = soc && (std::strstr(soc, "Ascend910B") ||
       std::strstr(soc, "Ascend910C") || std::strstr(soc, "Ascend910_93"));
   const bool arch35 = soc && std::strstr(soc, "Ascend950");
-  if (!arch22 && (!arch35 || !optimized)) {
-    throw std::runtime_error("Single-layout backward requires A2/A3 or A5 V2 (optimized=true)");
+  const bool arch92 = soc && std::strstr(soc, "Ascend960");
+  if (!arch22 && ((!arch35 && !arch92) || !optimized)) {
+    throw std::runtime_error("Single-layout backward requires A2/A3 or A5/A6 V2 (optimized=true)");
   }
-  if (arch35 && (beta_eff.has_value() || use_beta_sigmoid_in_kernel || allow_neg_eigval)) {
-    throw std::runtime_error("A5 beta sigmoid backward is reserved: beta_eff=None and both flags False required");
+  if ((arch35 || arch92) && (beta_eff.has_value() || use_beta_sigmoid_in_kernel || allow_neg_eigval)) {
+    throw std::runtime_error("A5/A6 beta sigmoid backward is reserved: beta_eff=None and both flags False required");
   }
   if (disable_recompute && !gk.has_value()) {
     throw std::runtime_error("saved KDA backward requires gk");

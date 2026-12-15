@@ -23,7 +23,8 @@ class AtkSmokeSelectionTests(unittest.TestCase):
             ci = Path(fixture) / "ci"
             ci.mkdir()
             shutil.copy(SMOKE / "run.py", smoke)
-            shutil.copy(REPO / "ci/smoke_cache.py", ci)
+            for helper in ("smoke_digest.py", "smoke_changes.py"):
+                shutil.copy(REPO / "ci" / helper, ci)
             platforms = {
                 "chunk_fwd_h": {"A2": True, "A5": True},
                 "chunk_gated_delta_rule_bwd_dhu": {"A5": True},
@@ -31,12 +32,14 @@ class AtkSmokeSelectionTests(unittest.TestCase):
                 "causal_conv1d": {"A2": True, "A5": True},
                 "chunk_kda_bwd_recompute": {"A2": True, "A5": False},
             }
+            arch_names = {"A2": "arch22", "A5": "arch35"}
             roots = {op: f"fla/ops/ascendc/fixture/{op}" for op in platforms}
             for op, arches in platforms.items():
                 folder = smoke / "cases" / op
                 folder.mkdir(parents=True)
                 (folder / "suite.json").write_text(json.dumps({"source_root": roots[op], "platforms": arches}))
-                for arch in arches:
+                for platform in arches:
+                    arch = arch_names[platform]
                     (folder / arch).mkdir()
                     (folder / arch / "cases.json").write_text("[]")
 
@@ -71,23 +74,23 @@ class AtkSmokeSelectionTests(unittest.TestCase):
             add_file("ci/Dockerfile")
             git("add", "-A")
             git("commit", "-qm", "move and edit operators")
-            self.assertEqual(select("affected", "--platform", "A2").splitlines(), ["chunk_fwd_h"])
-            self.assertEqual(select("affected", "--platform", "A5").splitlines(),
+            self.assertEqual(select("affected", "--platform", "arch22").splitlines(), ["chunk_fwd_h"])
+            self.assertEqual(select("affected", "--platform", "arch35").splitlines(),
                              ["chunk_fwd_h", "chunk_gated_delta_rule_bwd_dhu"])
             self.assertEqual(len(json.loads(select("matrix"))["include"]), 3)
             add_file("docs/common.md")
             add_file(roots["chunk_fwd_h"] + "/README.md")
             add_file(roots["recurrent_kda"] + "/docs/API.MD")
-            add_file("tests/atk/smoke/cases/chunk_fwd_o/A5/README.md")
+            add_file("tests/atk/smoke/cases/chunk_fwd_o/arch35/README.md")
             git("add", ".")
             git("commit", "-qm", "documentation only, including operator directories")
             self.assertEqual(json.loads(select("matrix")), {"include": []})
             add_file(roots["recurrent_kda"] + "/docs/tiling.md")
-            add_file("tests/atk/smoke/cases/chunk_fwd_h/A5/cases.json")
+            add_file("tests/atk/smoke/cases/chunk_fwd_h/arch35/cases.json")
             git("add", ".")
             git("commit", "-qm", "A5 test input and unrelated operator documentation")
-            self.assertEqual(json.loads(select("matrix")), {"include": [{"op": "chunk_fwd_h", "platform": "A5"}]})
-            self.assertEqual(select("affected", "--platform", "A2"), "")
+            self.assertEqual(json.loads(select("matrix")), {"include": [{"op": "chunk_fwd_h", "platform": "arch35"}]})
+            self.assertEqual(select("affected", "--platform", "arch22"), "")
             add_file("tests/atk/chunk_fwd_h/fwd_h_cpu.py")
             git("add", ".")
             git("commit", "-qm", "edit legacy standalone ATK reference")
@@ -95,18 +98,52 @@ class AtkSmokeSelectionTests(unittest.TestCase):
             add_file("tests/atk/smoke/cases/causal_conv1d/suite.json")
             git("add", ".")
             git("commit", "-qm", "register one operator")
-            self.assertEqual(select("affected", "--platform", "A2").splitlines(), ["causal_conv1d"])
-            self.assertEqual(select("affected", "--platform", "A5").splitlines(), ["causal_conv1d"])
+            self.assertEqual(select("affected", "--platform", "arch22").splitlines(), ["causal_conv1d"])
+            self.assertEqual(select("affected", "--platform", "arch35").splitlines(), ["causal_conv1d"])
 
             add_file("tests/atk/smoke/executor.py")
             git("add", ".")
             git("commit", "-qm", "shared ATK test harness")
-            enabled = [{"op": op, "platform": arch} for op, arches in platforms.items() for arch, on in arches.items() if on]
+            enabled = [{"op": op, "platform": arch_names[platform]}
+                       for op, states in platforms.items() for platform, on in states.items() if on]
             self.assertCountEqual(json.loads(select("matrix"))["include"], enabled)
 
             add_file(roots["chunk_kda_bwd_recompute"] + "/op_kernel/recompute.cpp")
             git("add", ".")
             git("commit", "-qm", "change only recompute")
-            self.assertEqual(select("affected", "--platform", "A2").splitlines(), ["chunk_kda_bwd_recompute"])
-            self.assertEqual(select("affected", "--platform", "A5"), "")
-            self.assertEqual(json.loads(select("matrix"))["include"], [{"op": "chunk_kda_bwd_recompute", "platform": "A2"}])
+            self.assertEqual(select("affected", "--platform", "arch22").splitlines(), ["chunk_kda_bwd_recompute"])
+            self.assertEqual(select("affected", "--platform", "arch35"), "")
+            self.assertEqual(json.loads(select("matrix"))["include"], [{"op": "chunk_kda_bwd_recompute", "platform": "arch22"}])
+
+            cmake = add_file("CMakeLists.txt")
+            cmake.write_text('set(COMPILE_OP_MODE "-O2")\n')
+            git("add", ".")
+            git("commit", "-qm", "add global build parameters")
+            self.assertCountEqual(json.loads(select("matrix"))["include"], enabled)
+            cmake.write_text('# Updated comment\nset(COMPILE_OP_MODE "-O2")\n')
+            git("add", ".")
+            git("commit", "-qm", "document build parameters")
+            self.assertEqual(json.loads(select("matrix")), {"include": []})
+            cmake.write_text('set(COMPILE_OP_MODE "-O0")\n')
+            git("add", ".")
+            git("commit", "-qm", "change global build parameters")
+            self.assertCountEqual(json.loads(select("matrix"))["include"], enabled)
+
+            native = "merge_fwd_bwd_kernel"
+            registration = smoke / "cases" / native / "suite.json"
+            registration.parent.mkdir()
+            registration.write_text(json.dumps({
+                "source_root": f"fla/ops/ascendc/cp/{native}", "platforms": {"A2": True, "A5": True},
+                "shared_accuracy_count": 84, "verify_saved_outputs": True, "cache_reference_dirs": [],
+            }))
+            for path in (f"tests/atk/smoke/cases/{native}/atk_{native}.json",
+                         "tests/atk/smoke/saved_outputs.py"):
+                add_file(path)
+                git("add", ".")
+                git("commit", "-qm", "change a native accuracy input")
+                for arch in ("arch22", "arch35"):
+                    self.assertEqual(select("affected", "--platform", arch).splitlines(), [native])
+            add_file(f"tests/atk/{native}/executor_{native}.py")
+            git("add", ".")
+            git("commit", "-qm", "edit the independent standalone merge suite")
+            self.assertEqual(json.loads(select("matrix"))["include"], [])

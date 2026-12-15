@@ -173,9 +173,9 @@ ge::graphStatus ValidateShapes(gert::TilingContext *context,
         return ge::GRAPH_FAILED;
     }
     tiling.headRatio = tiling.HV / tiling.HK;
-    if (tiling.headRatio < 1) {
+    if (tiling.headRatio < 1 || tiling.headRatio > GDN::FinalizeHostArch22::kMaxHeadRatio) {
         const std::string actual = std::to_string(tiling.headRatio);
-        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(OP_NAME, "HV/HK", actual.c_str(), "HV/HK must be >= 1");
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(OP_NAME, "HV/HK", actual.c_str(), "integer in [1, 16] on A2/A3");
         return ge::GRAPH_FAILED;
     }
     if (!FitsProduct({tiling.B, tiling.HV, tiling.T, std::max({tiling.K, tiling.V, tiling.chunkSize}), 128})) {

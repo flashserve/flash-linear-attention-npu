@@ -161,12 +161,6 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
                 return ge::GRAPH_FAILED);
 
     const auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
-    if (ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_9201 &&
-        layoutValue == GDN::FwdHLayout::BSND) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "layout", qkvLayout,
-                                              "BNSD or NTD on DAV_9201");
-        return ge::GRAPH_FAILED;
-    }
 
     ChunkFwdHTilingContext tilingCtx{};
     tilingCtx.seqlen = logicalSeqlen;

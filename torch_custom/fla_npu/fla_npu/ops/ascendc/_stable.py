@@ -14,6 +14,7 @@ State version after a successful call.
 
 from __future__ import annotations
 
+import itertools
 import os
 import sys
 import warnings
@@ -437,6 +438,7 @@ def _register_launcher(path):
     error = register(namespace.encode(), paths.encode())
     if error:
         raise RuntimeError("Stable registration failed: " + error.decode("utf-8", "replace"))
+    _install_kda_list_dispatch(namespace)
 
 
 def _check_overlay_order_capability(path: str) -> None:
@@ -694,6 +696,51 @@ def npu_recurrent_kda(
     if inplace_final_state and output_final_state:
         final_state = initial_state
     return out, final_state
+
+
+_KDA_CALLS = itertools.count()
+_KDA_LIBRARIES = {}
+
+
+def _install_kda_list_dispatch(namespace):
+    import torch
+
+    name = namespace + "::npu_kda_recoverssm_commit_compact_fused"
+    if namespace in _KDA_LIBRARIES or torch._C._dispatch_has_kernel_for_dispatch_key(name, "PrivateUse1"):
+        return
+    library = torch.library.Library(namespace, "IMPL", "PrivateUse1")
+    dispatch = getattr(torch.ops, namespace)
+
+    def commit(conv, state, correction, normalized_key, decay, state_indices, *plan):
+        call = next(_KDA_CALLS)
+        try:
+            for row in itertools.zip_longest(conv, state, correction, normalized_key, decay):
+                dispatch._kda_collect_layer(state_indices, call, *row)
+            dispatch._kda_launch_layers(call, state_indices, *plan)
+        except BaseException:
+            dispatch._kda_discard_layers(state_indices, call)
+            raise
+
+    library.impl("npu_kda_recoverssm_commit_compact_fused", commit)
+    _KDA_LIBRARIES[namespace] = library
+
+
+def npu_kda_recoverssm_commit_compact_fused(
+    conv, state, correction, normalized_key, decay,
+    state_indices, commit_lens, final_state_indices, state_commit_lens=None,
+    boundary_commit_lens=None, boundary_state_indices=None, boundary_recovery_lens=None,
+    *, align_mode=False, null_block_id=-1,
+):
+    """Replay the accepted records and compact the supplied convolution and state pages in place."""
+    conv, state = list(conv), list(state)
+    for page in itertools.chain(conv, state):
+        _refuse_grad_state("npu_kda_recoverssm_commit_compact_fused", page)
+    _op("npu_kda_recoverssm_commit_compact_fused")(
+        conv, state, list(correction), list(normalized_key), list(decay),
+        state_indices, commit_lens, final_state_indices, state_commit_lens,
+        boundary_commit_lens, boundary_state_indices, boundary_recovery_lens,
+        align_mode, null_block_id, _current_stream_ptr())
+    _increment_version()(conv + state)
 
 
 # ---------------------------------------------------------------------------
@@ -2066,14 +2113,14 @@ def npu_chunk_kda_bwd(q, k, v, beta, gk, Aqk, Akk, w, qg, kg, v_new, h, d_o,
                       state_v_first=False, implementation="auto",
                       q_rstd=None, k_rstd=None, layout="BNSD", use_beta_sigmoid_in_kernel=False,
                       allow_neg_eigval=False, beta_eff=None):
-    """Return (dq, dk, dv, db, dg, dh0, dA, dbias), on A2/A3 and A5 V2.
+    """Return (dq, dk, dv, db, dg, dh0, dA, dbias), on A2/A3 and A5/A6 V2.
 
     layout controls q/k/v and dq/dk/dv (BNSD/BSND/NTD/TND).
     With q_rstd/k_rstd, q/k are saved head-major normalized tensors.
     do/raw_g/beta and dg/db are always token-major. With fused sigmoid,
     beta is original logits and beta_eff is required FP32 head-major cache.
     Without fused sigmoid beta is effective beta and beta_eff must be None.
-    A5 V2 reserves fused sigmoid: beta_eff=None and both sigmoid flags False.
+    A5/A6 V2 reserve fused sigmoid: beta_eff=None and both sigmoid flags False.
     All saved Token caches are head-major. 4D varlen calls require B=1.
     dg/db follow raw_g/beta dtypes; A_log/dt_bias and dA/dbias are FP32.
     """
@@ -2330,6 +2377,7 @@ def npu_merge_fwd_bwd_kernel(
 # generic mutation wrapper on top would bump the counter twice for one call, so
 # exactly one side declares the contract for a given backend.
 for _contract_op in (
+        "npu_kda_recoverssm_commit_compact_fused",
         "npu_causal_conv1d_fn",
         "npu_causal_conv1d_update",
         "npu_recurrent_gated_delta_rule",

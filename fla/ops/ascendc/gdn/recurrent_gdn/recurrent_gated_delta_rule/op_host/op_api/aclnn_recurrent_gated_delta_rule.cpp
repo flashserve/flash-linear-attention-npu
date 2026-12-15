@@ -57,7 +57,8 @@ inline bool CheckTypeValid(const aclTensor *t, std::initializer_list<op::DataTyp
 inline bool CheckShapeValid(const aclTensor *t, std::initializer_list<int64_t> expected, const char *name)
 {
     constexpr const char *entity = "aclnnRecurrentGatedDeltaRule";
-    if (!t) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(entity, name, "input argument must not be nullptr"); return false; }
+    if (!t) { OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(entity, name, "input argument must not be nullptr");
+    return false; }
     bool valid = t->GetViewShape().GetDimNum() == expected.size();
     size_t i = 0;
     if (valid) for (auto n : expected) valid = (t->GetViewShape().GetDim(i++) == n) && valid;
@@ -167,7 +168,8 @@ inline aclnnStatus CheckParams(const Params &p)
         {"query",p.q},{"key",p.k},{"value",p.v},{"beta",p.beta},{"state",p.state},
         {"actual_seq_lengths",p.lengths},{"ssm_state_indices",p.indices},{"out",p.out}};
     for (const auto &input : required) {
-        if (!input.second) { OP_LOGE_WITH_INVALID_INPUT(entity, input.first); return ACLNN_ERR_PARAM_NULLPTR; }
+        if (!input.second) { OP_LOGE_WITH_INVALID_INPUT(entity, input.first);
+        return ACLNN_ERR_PARAM_NULLPTR; }
     }
     if (p.gk) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(entity, "gk", "gk is not supported");
@@ -330,8 +332,9 @@ aclnnStatus aclnnRecurrentGatedDeltaRuleGetWorkspaceSize(
         return ACLNN_ERR_PARAM_NULLPTR;
     }
     if (executor == nullptr) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("aclnnRecurrentGatedDeltaRule", "executor",
-            "output argument must not be nullptr");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "aclnnRecurrentGatedDeltaRule", "executor",
+            "executor is nullptr");
         return ACLNN_ERR_PARAM_NULLPTR;
     }
     const rgdn_check::Params params{query, key, value, beta, stateRef, actualSeqLengths,
@@ -348,7 +351,8 @@ aclnnStatus aclnnRecurrentGatedDeltaRuleGetWorkspaceSize(
                          useQkL2NormInKernel, useGateInKernel, useBetaSigmoidInKernel, allowNegEigval),
                   DFX_OUT(stateRef, out));
     auto uniqueExecutor = CREATE_EXECUTOR();
-    if (uniqueExecutor.get() == nullptr) { REPORT_INNER_ERR_MSG("EZ9999", "RecurrentGatedDeltaRule: CREATE_EXECUTOR failed"); return ACLNN_ERR_INNER_CREATE_EXECUTOR; }
+    if (uniqueExecutor.get() == nullptr) { REPORT_INNER_ERR_MSG("EZ9999", "RecurrentGatedDeltaRule: CREATE_EXECUTOR failed");
+    return ACLNN_ERR_INNER_CREATE_EXECUTOR; }
     for (auto tensor : {query, key, value, beta, static_cast<const aclTensor *>(stateRef),
                         actualSeqLengths, ssmStateIndices, g, numAcceptedTokens, aLog, dtBias,
                         static_cast<const aclTensor *>(out)}) {
@@ -366,7 +370,8 @@ aclnnStatus aclnnRecurrentGatedDeltaRuleGetWorkspaceSize(
     const auto valueView = preserveView(value);
     auto stateView = uniqueExecutor->CreateView(stateRef, stateRef->GetViewShape(), stateRef->GetStorageShape(),
                                                stateRef->GetViewStrides(), stateRef->GetViewOffset());
-    if (!(queryView && keyView && valueView && stateView)) { REPORT_INNER_ERR_MSG("EZ9999", "RecurrentGatedDeltaRule: failed to preserve query/key/value/state views"); return ACLNN_ERR_INNER_NULLPTR; }
+    if (!(queryView && keyView && valueView && stateView)) { REPORT_INNER_ERR_MSG("EZ9999", "RecurrentGatedDeltaRule: failed to preserve query/key/value/state views");
+    return ACLNN_ERR_INNER_NULLPTR; }
 
     const auto contiguous = [&](const aclTensor *tensor) -> const aclTensor * {
         return tensor ? l0op::Contiguous(tensor, uniqueExecutor.get()) : nullptr;
@@ -380,13 +385,15 @@ aclnnStatus aclnnRecurrentGatedDeltaRuleGetWorkspaceSize(
     const auto biasContiguous = useGateInKernel ? contiguous(dtBias) : nullptr;
     if (!(betaContiguous && lengthsContiguous && indicesContiguous && (!g || gContiguous) &&
               (!numAcceptedTokens || acceptedContiguous) && (!useGateInKernel || aLogContiguous) &&
-              (!useGateInKernel || !dtBias || biasContiguous))) { REPORT_INNER_ERR_MSG("EZ9999", "RecurrentGatedDeltaRule: input Contiguous failed"); return ACLNN_ERR_INNER_NULLPTR; }
+              (!useGateInKernel || !dtBias || biasContiguous))) { REPORT_INNER_ERR_MSG("EZ9999", "RecurrentGatedDeltaRule: input Contiguous failed");
+              return ACLNN_ERR_INNER_NULLPTR; }
     const auto outRet = l0op::RecurrentGatedDeltaRule(
         queryView, keyView, valueView, betaContiguous, stateView, lengthsContiguous, indicesContiguous,
         gContiguous, nullptr, acceptedContiguous, aLogContiguous, biasContiguous, scaleValue,
         useQkL2NormInKernel, useGateInKernel, useBetaSigmoidInKernel, allowNegEigval, uniqueExecutor.get());
     if (outRet == nullptr) { return ACLNN_ERR_INNER_NULLPTR; }
-    if (l0op::ViewCopy(outRet, out, uniqueExecutor.get()) == nullptr) { REPORT_INNER_ERR_MSG("EZ9999", "RecurrentGatedDeltaRule: output ViewCopy failed"); return ACLNN_ERR_INNER_NULLPTR; }
+    if (l0op::ViewCopy(outRet, out, uniqueExecutor.get()) == nullptr) { REPORT_INNER_ERR_MSG("EZ9999", "RecurrentGatedDeltaRule: output ViewCopy failed");
+    return ACLNN_ERR_INNER_NULLPTR; }
     *workspaceSize = uniqueExecutor->GetWorkspaceSize();
     uniqueExecutor.ReleaseTo(executor);
     return ACLNN_SUCCESS;

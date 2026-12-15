@@ -4,11 +4,11 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+
 
 CI = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CI))
@@ -46,71 +46,95 @@ class SmokeCacheTest(unittest.TestCase):
         path.write_bytes(b"truncated")
         self.assertIsNone(cache.get(key))
 
-    def test_only_complete_operator_is_published_and_reused(self):
-        suite = dict(platform="A2", op="probe", group="probe", count=4)
-        standard = {"acc": {atk.STANDARD: {}}}
-        cases = [dict(id=i, name=f"case-{i}", default_seed=seed, standard=standard)
-                 for i, seed in enumerate([0, 2, None])]
-        cases.append(dict(id=3, name="case-3", standard=standard))
-        runs = []
+    def test_cpu_sources_ignore_kernel_manifest_and_unrelated_operators(self):
+        smoke = self.root / "tests/atk/smoke"
+        for name in ("probe", "common", "sibling", "unrelated"):
+            folder = smoke / "cases" / name
+            folder.mkdir(parents=True)
+            (folder / "executor.py").write_text(name)
+        (smoke / "cpu_dispatch.py").touch()
+        (smoke / "cases/common/unused.py").touch()
+        folder = smoke / "cases/probe"
+        (folder / "suite.json").write_text(json.dumps({"cache_reference_dirs": ["sibling"]}))
+        with patch.object(atk, "ROOT", smoke):
+            initial = atk.cpu_sources("probe")
+            (folder / "cases.json").write_text("new cases")
+            (smoke / "cases/unrelated/executor.py").write_text("new")
+            (smoke / "cases/common/unused.py").write_text("changed")
+            (self.root / "kernel.cpp").touch()
+            (smoke / "executor.py").write_text("changed DUT logging")
+            self.assertEqual(initial, atk.cpu_sources("probe"))
+            (smoke / "cpu_dispatch.py").write_text("changed CPU rounding")
+            self.assertNotEqual(initial, atk.cpu_sources("probe"))
+            (smoke / "cpu_dispatch.py").write_text("")
+            (smoke / "cases/sibling/executor.py").write_text("changed")
+            self.assertNotEqual(initial, atk.cpu_sources("probe"))
 
-        def execute(command, **kwargs):
-            pending = json.loads(Path(command[command.index("-c") + 1]).read_bytes())
-            runs.append({c["id"]: c["default_seed"] for c in pending})
-            folder = Path(command[command.index("-o") + 1])
-            report = folder / "atk_output/run/report"
-            report.mkdir(parents=True)
-            for role in ("dut", "low", "high"):
-                (folder / ("events." + role)).write_text("\n".join(
-                    json.dumps([c["id"], c["name"], [[[1], "bf16"]]]) for c in pending))
-            rows = []
-            for c in pending:
-                passed = not (len(runs) == 2 and c["id"] == 3)
-                rows.append({"用例json信息": c, "cpu_cpu_golden_精度通过": passed, "精度详情": {"outputs": [
-                    {"filename": "output_0.pt", "result": passed, "new_benchmark_indicate": {"ratio": 1}}]}})
-            (report / "native.json").write_text(json.dumps(rows))
-            return subprocess.CompletedProcess(command, 0)
+    def test_literal_dynamic_imports_invalidate_only_consumed_cpu_helpers(self):
+        smoke = self.root / "tests/atk/smoke"
+        folder = smoke / "cases/probe"
+        folder.mkdir(parents=True)
+        (smoke / "cpu_dispatch.py").touch()
+        (folder / "suite.json").write_text(json.dumps({"cache_reference_dirs": []}))
+        helper = folder / "custom_golden.py"
+        for source in [
+            'import importlib\nhelper = importlib.import_module("custom_golden")',
+            'from importlib import import_module as load\nhelper = load(name=".custom_golden", package="probe")',
+        ]:
+            with self.subTest(source=source), patch.object(atk, "ROOT", smoke):
+                (folder / "executor_probe.py").write_text(source)
+                helper.write_text("def f(x): return x + 1")
+                before = atk.cpu_sources("probe", "executor_probe.py")
+                (folder / "unrelated.py").touch()
+                self.assertEqual(before, atk.cpu_sources("probe", "executor_probe.py"))
+                helper.write_text("def f(x): return x + 2")
+                self.assertNotEqual(before, atk.cpu_sources("probe", "executor_probe.py"))
 
-        selected = [(dict(suite, group="first", count=2), cases[:2]),
-                    (dict(suite, group="second", count=2), cases[2:])]
+    def test_device_dependencies_select_the_consumer_without_changing_its_cpu_key(self):
+        smoke = self.root / "tests/atk/smoke"
+        op = smoke / "cases/parent"
+        op.mkdir(parents=True)
+        (op / "suite.json").write_text(json.dumps(dict(cache_reference_dirs=[])))
+        root = "fla/ops/ascendc/kda/parent"
+        child = "fla/ops/ascendc/kda/child"
+        host = self.root / root / "op_host"
+        host.mkdir(parents=True)
+        (self.root / child / "op_host").mkdir(parents=True)
+        (host / "CMakeLists.txt").write_text(f'set(parent_depends "{child}")')
+        with patch.object(atk, "ROOT", smoke):
+            self.assertEqual(atk.selection_kind("parent", "A2", {"parent": root}, {child + "/op_kernel/x.cpp"}), "all")
 
-        def run(name, groups=selected, complete=True):
-            output = self.root / name
-            output.mkdir()
-            atk.run_operator(groups, output, 0, complete=complete)
-            return output
+    def test_private_stable_and_kernel_changes_select_only_registered_consumers(self):
+        roots, catalog = atk.load_catalog()
+        enabled = {(s["op"], s["platform"]) for s in catalog if s.get("ci_enabled", True)}
+        adapters = atk.stable_consumers(roots)
 
-        with patch.object(atk.subprocess, "run", side_effect=execute):
-            with self.assertRaisesRegex(ValueError, "0 missing, 1 failed"):
-                run("failed-second-group")
-            self.assertFalse(list((self.root / "cache").glob("*.json.gz")))
-            run("retry")
-            files = list((self.root / "cache").glob("*.json.gz"))
-            self.assertEqual(len(files), 1)
-            # A fresh runner can restore just the saved operator record.
-            restored = self.root / "restored"
-            restored.mkdir()
-            (restored / files[0].name).write_bytes(files[0].read_bytes())
-            with patch.dict(os.environ, CI_SMOKE_CACHE_DIR=str(restored), CI_ACCURACY_RUN_ID="456"):
-                hit = run("hit")
-            self.assertEqual(len(runs), 4)
-            run("one-group", selected[:1], complete=False)
-            self.assertEqual(list((self.root / "cache").glob("*.json.gz")), files)
-            cases[1]["default_seed"] = 99
-            run("changed-seed")
-            with patch.dict(os.environ, CI_SMOKE_CACHE_DIR=""):
-                run("uncached", [(dict(suite, group="moved", platform="A5"), cases[::-1])])
+        def selected(path):
+            return {pair for pair in enabled if atk.selection_kind(*pair, roots, {path}, adapters)}
 
-        self.assertEqual(runs[:2], runs[2:4])
-        self.assertEqual(runs[0], {0: 0, 1: 2})
-        self.assertTrue(all(0 < value < 2**31 for value in runs[1].values()))
-        self.assertEqual(runs[4], runs[0])
-        self.assertEqual(runs[5:7], [{0: 0, 1: 99}, runs[1]])
-        self.assertEqual(runs[7], {**runs[5], **runs[6]})
-        reused = json.loads((hit / "second/cache/report/reused.json").read_bytes())
-        self.assertEqual([row["id"] for row in reused], [2, 3])
-        self.assertEqual(reused[0]["origin"]["run_id"], "123")
-        self.assertTrue(reused[0]["evidence"]["row"]["cpu_cpu_golden_精度通过"])
+        stable = "torch_custom/fla_npu/csrc/src/stable_"
+        for adapter, op in [("causal_conv1d_bwd", "causal_conv1d_bwd"), ("causal_conv1d_fn", "causal_conv1d")]:
+            self.assertIn((op, "A2"), selected(stable + adapter + ".cpp"))
+            self.assertNotIn(("recurrent_kda", "A5"), selected(stable + adapter + ".cpp"))
+        kernel = roots["chunk_fwd_o"] + "/op_kernel/"
+        self.assertNotIn(("chunk_fwd_o", "A2"), selected(kernel + "arch35/chunk_fwd_o_a5.h"))
+        self.assertIn(("chunk_fwd_o", "A5"), selected(kernel + "arch35/chunk_fwd_o_a5.h"))
+        self.assertIn(("chunk_fwd_o", "A2"), selected(kernel + "chunk_fwd_o.cpp"))
+        self.assertEqual(selected(stable + "ops.cpp"), enabled)
+        self.assertEqual(selected("ci/smoke_digest.py"), enabled)
+        self.assertEqual(selected("ci/smoke_cache.py"), set())
+
+    def test_cmake_hash_inside_a_literal_is_significant(self):
+        for quoted in [b'"before\n#value\nafter"', b"[=[before\n#value\nafter]=]"]:
+            before = b"set(payload " + quoted + b")\n"
+            self.assertNotEqual(atk.cmake_contents(before), atk.cmake_contents(before.replace(b"#value", b"#new")))
+
+    def test_changed_row_ignores_group_count_but_selects_thresholds(self):
+        group = {"group": "a", "reference": "ref.py", "count": 1}
+        case = {"id": 3, "name": "three", "standard": 1}
+        before = atk.selection_signature(group, case)
+        self.assertEqual(before, atk.selection_signature(dict(group, count=2, platform="A2"), case))
+        self.assertNotEqual(before, atk.selection_signature(group, dict(case, standard=2)))
 
     def test_same_case_in_one_platform_file_runs_in_both_modes(self):
         case = dict(id=90, name="probe", api_type="fla_smoke", default_seed=15)
@@ -125,6 +149,6 @@ class SmokeCacheTest(unittest.TestCase):
                 env = run.call_args.kwargs["env"]
                 self.assertEqual(json.loads(Path(command[command.index("-c") + 1]).read_bytes()), [case])
                 self.assertEqual(json.loads(env["FLA_ATK_SUITE"]), suite)
-                observed.append((env.get("CHUNK_FWD_O_A5_OPT"), ResultCache().key("atk-operator-v1", [(suite, [case])])))
+                observed.append((env.get("CHUNK_FWD_O_A5_OPT"), atk.digest([suite, case])))
         self.assertEqual([flag for flag, key in observed], [None, "1"])
         self.assertNotEqual(observed[0][1], observed[1][1])
