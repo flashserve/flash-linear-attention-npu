@@ -66,6 +66,62 @@ class OperatorReviewPublicationTest(unittest.TestCase):
         ):
             self.assertIsNone(review.resolve_pr({**event, "comment": {"body": body}}))
 
+    def test_resolution_command_checks_allowlist_and_targets_current_pr(self):
+        path = ROOT / ".github/workflows/codeowner-approval.yml"
+        workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+        self.assertEqual(workflow["on"]["issue_comment"]["types"], ["created"])
+        job = workflow["jobs"]["evaluate"]
+        checkout = job["steps"][0]["with"]["sparse-checkout"]
+        self.assertIn(".github/scripts/npu_ci_authorization.js", checkout)
+        script = r"""
+const assert = require('node:assert/strict');
+const code = require('fs').readFileSync(0, 'utf8');
+const execute = new (Object.getPrototypeOf(async () => {}).constructor)(
+    'require', 'github', 'context', 'core', code);
+process.env.CODEOWNER_APPROVAL_SCRIPT = './.github/scripts/codeowner_approval_gate.js';
+const gate = require(process.env.CODEOWNER_APPROVAL_SCRIPT);
+let checked, denied;
+gate.run = async ({pullNumber}) => { checked = pullNumber; };
+const github = {rest: {repos: {getContent: async ({path, ref}) => {
+  assert.equal(path, '.github/npu-ci-users.json');
+  assert.equal(ref, 'main');
+  const content = Buffer.from(JSON.stringify({users: ['listed']})).toString('base64');
+  return {data: {type:'file', content}};
+}}}};
+async function run(login, body, issue = {number:17, state:'open', pull_request:{}}) {
+  checked = denied = undefined;
+  const payload = {issue, comment: {body, user:{login, type:'User'}}, repository:{default_branch:'main'}};
+  const context = {eventName:'issue_comment', actor:'listed', payload};
+  const event = {repository:'flashserve/flash-linear-attention-npu',ref:'refs/heads/main',
+                 event_name:'issue_comment',event:payload};
+  if (matches(event)) await execute(require, github, context, {setFailed: e => {denied = e;}});
+  return checked;
+}
+(async () => {
+  const cmd = '/commit-solved check';
+  assert.equal(await run('LISTED', cmd), 17);
+  assert.equal(await run('outsider', cmd), undefined);
+  assert.match(denied, /npu-ci-users.json/);
+  assert.equal(await run('listed', cmd, {number:17, state:'open'}), undefined);
+  assert.equal(await run('listed', cmd, {number:17, state:'closed', pull_request:{}}), undefined);
+  for (const other of [cmd + ' 42', '/code-review chuan', '/run-npu-ci']) {
+    assert.equal(await run('listed', other), undefined);
+  }
+})().catch(error => {console.error(error); process.exitCode = 1;});
+"""
+        # The job condition uses only GitHub context fields and boolean operators.
+        guard = f"const matches = github => ({job['if']});\n"
+        result = subprocess.run(
+            ["node", "-e", guard + script],
+            cwd=ROOT,
+            input=job["steps"][-1]["with"]["script"],
+            check=False,
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def setUp(self):
         self.pr = {
             "number": 17,
@@ -115,6 +171,7 @@ class OperatorReviewPublicationTest(unittest.TestCase):
         self.assertEqual(status["state"], "pending")
         self.assertEqual(path, "/pulls/17/reviews")
         self.assertIn("<!-- fla-threads:1 -->", payload["body"])
+        self.assertIn("/commit-solved check", payload["body"])
         self.assertNotIn("启动 NPU CI", payload["body"])
         self.assertEqual(len(payload["comments"]), 1)
 

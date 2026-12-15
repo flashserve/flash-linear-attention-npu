@@ -48,106 +48,27 @@ required Code Owners review 保证每个 PR 至少获得一名 Code Owner approv
 
 ### 算子检视行评
 
-启用 `ENABLE_OPERATOR_REVIEW=true` 后，仅首次创建 PR 时自动运行一次 `operator-review`。后续推送提交、重新打开 PR 或重跑 CI 均不会自动检视。关闭自动检视后仍可用以下两种方式手动运行。
+开启 `ENABLE_OPERATOR_REVIEW=true` 后，面向 `main`、`v26.11.0`、`v26.12.0` 的 PR 仅在首次创建时自动检视。追加提交和重新打开 PR 不会自动检视。
 
-- **PR 评论**。与 `/run-npu-ci` 共用主仓默认分支的 [触发名单](../.github/npu-ci-users.json)。名单中的用户可在开放 PR 的 **Conversation** 页单独新发一条 `/code-review chuan` 评论。工作流自动取得当前 PR 编号，检视最新提交并发布意见。同一目标分支和提交已发布过的检视会跳过。编辑旧评论、回复代码行或在 Issue 中发命令均无效。
-- **Actions**。进入 **Actions → FLA Operator Review → Run workflow**，选择 `main` 并填写 PR 编号。默认仅预览，勾选 `publish` 可发布行评。
+在开放 PR 的 **Conversation** 页单独新发一条命令。两条命令与 `/run-npu-ci` 共用[触发名单](../.github/npu-ci-users.json)。
 
-面向 `main`、`v26.11.0`、`v26.12.0` 的 PR，`FLA Operator Review` 发布的每条行评都需由目标分支全仓 `CODEOWNERS` 中的一位负责人点击 **Resolve conversation（已解决）**。其他人误点后，先重新打开讨论，再请负责人确认。推送新提交和讨论变为 outdated 都不能替代确认。
-
-这项要求只影响合入。发布行评前，工作流将 `Code Owner Approval / 2 designated reviewers` 置为 pending。全部确认后仍需满足原有的两人审批要求。预览、零行评报告和其他来源的讨论不新增限制。
-
-解决或重新打开讨论后，可进入 **Actions → Code Owner Approval → Run workflow**，选择 `main`，填写 PR 编号立即复查。工作流也会每小时安排一次复查。刷新前可能仍显示上次检查结果。
-
-#### 文件职责
-
-`FLA Operator Review` 负责生成检视意见，`Code Owner Approval` 负责核对已有讨论和审批。两者通过 GitHub 上的 PR 检视记录和提交状态协作。只想刷新合入状态时，运行后者即可，无需再次调用 DeepSeek。
-
-| 文件 | 何时使用 | 主要职责 |
-| --- | --- | --- |
-| [`.github/workflows/operator-review-trigger.yml`](../.github/workflows/operator-review-trigger.yml) | 首次创建目标分支为 `main`、`v26.11.0` 或 `v26.12.0` 的 PR | 监听 `pull_request.opened`。开启自动检视后发出触发信号，不检出 PR 代码，也不读取模型密钥。 |
-| [`.github/workflows/operator-review.yml`](../.github/workflows/operator-review.yml) | 收到自动触发信号、PR 评论命令或 Actions 手动请求 | 在主仓 `main` 上核对触发条件和评论人权限，依次调度只读的 `scan` 任务和使用 `operator-review` 环境的 `review` 任务。 |
-| [`.github/scripts/fla_review.py`](../.github/scripts/fla_review.py) | 上述两个任务分别执行 `scan` 和 `report` 子命令 | 确定 PR 版本，运行 Skill 静态检查，调用 DeepSeek，将模型返回的编号映射到新增代码行，生成摘要并按需发布。 |
-| [`.github/workflows/codeowner-approval.yml`](../.github/workflows/codeowner-approval.yml) | PR 状态、审批或相关规则变化，手动复查，或每小时第 7 分钟 | 确定要复查的 PR，调用审批脚本。定时任务先筛选可能需要更新的开放 PR。 |
-| [`.github/scripts/codeowner_approval_gate.js`](../.github/scripts/codeowner_approval_gate.js) | `Code Owner Approval` 调用 `run()` | 读取目标分支负责人名单，逐条核对行评解决人，统计有效审批，更新当前提交的必需检查状态。 |
-| [`ci/tests/test_operator_review_publication.py`](../ci/tests/test_operator_review_publication.py) | [CI 契约测试](../.github/workflows/ci-contract-tests.yml) 或本地单元测试 | 用模拟数据验证触发条件、预览和发布、行评定位、解决人身份及重新打开讨论后的状态变化。测试不调用真实模型。 |
-| `docs/repository-rules.md`（本文） | 开发者提交 PR、处理行评或排查合入状态时 | 说明操作入口、权限、调用流程和处理示例，不参与工作流执行。 |
-
-#### 工作流调用关系
-
-实线表示执行顺序，虚线表示读取已发布的检视记录。发布行评和复查解决状态分别由两个工作流执行。
-
-```mermaid
-flowchart TD
-    A["首次创建 PR"] --> T["operator-review-trigger.yml"]
-    T -->|首次运行成功| W["operator-review.yml"]
-    C["PR 评论 /code-review chuan"] -->|核对触发名单| W
-    D["Actions 手动输入 PR 编号"] --> W
-    W --> S["scan 任务运行 fla_review.py scan"]
-    S -->|PR 版本和静态候选| R["review 任务运行 fla_review.py report"]
-    R -->|有可检视的新增行| M["DeepSeek 按 Skill 规则检视"]
-    M --> H["生成 Actions 摘要"]
-    H -->|开启发布| P["发布 PR 检视记录，有意见时附行评"]
-    F["PR 或审批事件、手动或定时复查"] --> Y["codeowner-approval.yml"]
-    Y --> G["codeowner_approval_gate.js"]
-    P -.->|读取讨论和解决人| G
-    G --> K["更新 Code Owner Approval 检查状态"]
-```
-
-1. **确定检视对象。** 自动入口按来源仓库、分支和提交 SHA 匹配唯一的开放 PR。评论入口先调用 [`npu_ci_authorization.js`](../.github/scripts/npu_ci_authorization.js) 的 `requireAuthorizedCiUser()`，从主仓默认分支读取 [`npu-ci-users.json`](../.github/npu-ci-users.json) 校验评论人，再取评论所在的 PR 编号。Actions 入口使用填写的 `pr`。三种入口均通过 `resolve_pr()` 获取 PR，记录目标分支、基线和当前提交 SHA。
-2. **静态检查。** `scan()` 先运行 [`check_issue_coverage.py`](agents/skills/operator-review/scripts/check_issue_coverage.py) 校验规则覆盖情况，再用主线的 [`static_review.py`](agents/skills/operator-review/scripts/static_review.py) 检查临时目录中的 PR 代码。`review` 任务从 `needs.scan.outputs.info` 取得 PR 版本、候选数量和部分静态候选，通过 `REVIEW_INFO` 传入 `report()`。
-3. **生成和发布。** `report()` 复核版本并在发布模式下去重。`annotated_diff()` 给可定位的新增行编号。没有可定位的新增行时跳过模型调用。`review` 任务从 `operator-review` 环境获取 `DEEPSEEK_API_KEY`。`ask()` 将 [`SKILL.md`](agents/skills/operator-review/SKILL.md)、[参考规则](agents/skills/operator-review/references)、选取的补丁和静态候选发送给 DeepSeek。`review_comments()` 将返回的编号还原为文件和行号。预览止于 Actions 摘要。正式发布且有行评时，脚本先将必需检查置为 `pending`，再通过 GitHub 发布检视。
-4. **复查合入条件。** 审批事件由 [`codeowner-review-trigger.yml`](../.github/workflows/codeowner-review-trigger.yml) 传递 PR 编号。手动复查使用输入编号，定时复查由 `refreshDiscussions()` 筛选 PR。各入口最终调用 `evaluatePullRequest()`，读取目标分支的 [`CODEOWNERS`](../.github/CODEOWNERS)。`checkThreads()` 根据机器人身份和检视标记选出 Skill 行评，再用 GitHub GraphQL 分页核对讨论状态 `isResolved` 和解决人 `resolvedBy`，包括早期提交上的讨论。`computeActiveApprovals()` 单独统计有效审批。
-
-| `Code Owner Approval / 2 designated reviewers` 状态 | 含义 |
+| 命令 | 用途 |
 | --- | --- |
-| `pending` | 仍有行评未获负责人确认、PR 仍为草稿，或有效审批不足两人。 |
-| `failure` | 读取规则或讨论时出错，或实际讨论数量与发布记录不符。检查日志并在修复后复查。 |
-| `success` | 行评确认和两人审批要求均已满足。合入还需满足其他分支保护条件。 |
+| `/code-review chuan` | 调用 Skill 检视最新提交并发布行评，同一版本已发布过则跳过。 |
+| `/commit-solved check` | 立即复查行评解决人和审批状态，不调用模型，也不会自动解决讨论。 |
 
-[CI 契约测试](../.github/workflows/ci-contract-tests.yml) 独立监听 PR 事件，首次创建、追加提交和重新打开 PR 时都会运行。它会执行上表的测试文件，不触发 DeepSeek 检视。
+也可在 **Actions** 中选择 `main` 并填写 PR 编号。**FLA Operator Review** 默认预览，勾选 `publish` 后发布。**Code Owner Approval** 仅复查合入条件，系统每小时也会自动复查。
 
 #### 如何处理同一个 PR 中的两条不同意见
 
-假设小张提交了一个优化 GDN 算子分块计算的 PR。启用自动检视后，`FLA Operator Review` 使用 `operator-review` Skill 和 DeepSeek 发布了两条行评。小张在每条原始讨论下分别回复，并用 `@用户名` 通知目标分支全仓 `CODEOWNERS` 中的负责人（下称 Committer）。
+| 场景 | 普通开发者 | Committer（目标分支全仓 Code Owner） |
+| --- | --- | --- |
+| 意见一，采纳 | 修改代码、补测并推送。在原行评下回复提交链接和测试结果，`@` Committer 复查。 | 检查修改和测试结果，确认修复后点击「已解决」。 |
+| 意见二，不采纳 | 在原行评下说明理由，附代码或测试依据，`@` Committer 确认。 | 核实依据，认可后点击「已解决」。 |
+| 仍有异议 | 按反馈修改代码或补充说明，再次通知 Committer。 | 说明还需补充什么，保留讨论。 |
+| 两条均已确认 | 查看 `Code Owner Approval` 状态。需要立即刷新时，由名单内用户评论 `/commit-solved check`。 | 按原流程审批，确认所有合入条件满足后再合并。 |
 
-**意见一合理，修改代码后请 Committer 复查。** 机器人指出，分块数按 `seqLen / blockSize` 向下取整会漏掉尾块。例如，序列长度为 130、块大小为 64 时，只会处理前 128 个元素。小张改用向上取整，为尾块增加越界保护，补充测试并推送新提交，然后在原行评下回复。
-
-> `@用户名` 已修复尾块遗漏问题。长度为 130 的用例现在分成 3 块，最后一块只处理剩余的 2 个元素，测试已通过。请复查最新提交，确认后点击「已解决」。
-
-**意见二不采纳，提供依据请 Committer 判断。** 机器人建议在算子内部增加输入类型校验。小张核对调用链，发现本例中所有入口都已经在调用算子前校验类型，于是在原行评下说明理由。
-
-> `@用户名` 建议不重复校验。所有调用路径都经过上层类型检查，不支持的输入在进入算子前就会被拒绝。请查看所附的校验代码和异常输入测试，若认可这项说明，请点击「已解决」。
-
-实际回复时，请把 `@用户名` 替换成负责人的 GitHub 账号，并附上对应的提交、代码行或测试结果链接。Committer 若不认可修复或解释，应在原讨论中说明还需补充什么。即使第一条已确认，只要第二条还没有 Committer 确认，PR 仍不能合入。
-
-```mermaid
-flowchart TD
-    A["首次创建 PR，已开启自动检视"] --> B["运行 operator-review"]
-    Q["名单内用户评论 /code-review chuan"] --> B
-    P["手动运行 FLA Operator Review 并勾选 publish"] --> B
-    B --> C{"有待确认的 Skill 行评吗？"}
-    C -->|没有| K["检查两人审批及其他合入条件"]
-    C -->|有| D{"这条意见合理吗？"}
-    D -->|合理| E["修改代码、补充测试并推送提交"]
-    D -->|不合理| F["说明不采纳原因并附上依据"]
-    E --> G["在原行评下回复并通知 Committer"]
-    F --> G
-    G --> H{"Committer 认可修复或解释吗？"}
-    H -->|否| I["按反馈修改代码或补充说明"]
-    I --> G
-    H -->|是| J["Committer 点击「已解决」"]
-    J --> R["手动或每小时复查行评解决状态"]
-    R --> L{"所有 Skill 行评都由 Committer 解决了吗？"}
-    L -->|否| D
-    L -->|是| K
-    K --> M{"其余合入条件都满足了吗？"}
-    M -->|否| N["等待审批或补齐其他条件"]
-    N --> K
-    M -->|是| O["允许合入 PR"]
-```
-
-**NPU CI 可以并行运行。** 行评只影响 PR 合入，不影响 NPU CI 的启动或重跑。
+只有目标分支的 5 位全仓负责人点击「已解决」才有效。其他人误点后，请重新打开讨论。全部行评确认后，仍须满足两人审批等合入条件。NPU CI 可并行运行。
 
 ## ABI 兼容性
 

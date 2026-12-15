@@ -324,7 +324,8 @@ def report():
             review["comments"] = comments
             review["body"] += (
                 "\n\n合入前，每条行评需由目标分支全仓 Code Owner 点击「已解决」。"
-                "其他人误点时，请先重新打开讨论。每小时复查一次，也可手动运行 Code Owner Approval。"
+                "其他人误点时，请先重新打开讨论。系统每小时复查一次。"
+                "触发名单内的用户也可在 PR 的 Conversation 区单独评论 `/commit-solved check` 立即复查。"
             )
             # GITHUB_TOKEN-created reviews do not trigger the review workflow.
             # Invalidate an earlier success before any new discussion is visible.

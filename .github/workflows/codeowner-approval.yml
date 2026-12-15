@@ -1,6 +1,8 @@
 name: Code Owner Approval
 
 on:
+  issue_comment:
+    types: [created]
   workflow_dispatch:
     inputs:
       pr:
@@ -46,6 +48,11 @@ jobs:
   evaluate:
     name: Code Owner Approval
     if: >-
+      (github.event_name != 'issue_comment' ||
+       (github.repository == 'flashserve/flash-linear-attention-npu' &&
+        github.ref == 'refs/heads/main' && github.event.issue.pull_request &&
+        github.event.issue.state == 'open' && github.event.comment.user.type == 'User' &&
+        github.event.comment.body == '/commit-solved check')) &&
       (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') &&
       (github.event_name != 'schedule' || github.repository == 'flashserve/flash-linear-attention-npu') &&
       (github.event_name != 'workflow_run' ||
@@ -62,6 +69,7 @@ jobs:
           ref: ${{ github.event.pull_request.base.ref || github.ref_name }}
           sparse-checkout: |
             .github/scripts/codeowner_approval_gate.js
+            .github/scripts/npu_ci_authorization.js
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -86,7 +94,13 @@ jobs:
             const gate = require(process.env.CODEOWNER_APPROVAL_SCRIPT);
             try {
               let pullNumber;
-              if (context.eventName === 'workflow_dispatch') {
+              if (context.eventName === 'issue_comment') {
+                const { comment, issue } = context.payload;
+                if (comment.body !== '/commit-solved check') return;
+                const { requireAuthorizedCiUser } = require('./.github/scripts/npu_ci_authorization.js');
+                await requireAuthorizedCiUser({ github, context, username: comment.user.login });
+                pullNumber = gate.parsePullNumber(issue.number);
+              } else if (context.eventName === 'workflow_dispatch') {
                 pullNumber = gate.parsePullNumber(context.payload.inputs.pr);
               } else if (context.eventName === 'workflow_run') {
                 pullNumber = gate.parsePullNumber(
