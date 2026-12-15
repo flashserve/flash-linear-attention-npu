@@ -23,15 +23,10 @@
 
 #include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd_h/op_host/chunk_gated_delta_rule_fwd_h_tiling_processor.h"
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
-#include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd_h/op_kernel/arch35/gemm/kernel/gdn_fwd_h_kernel.hpp"
-#else
-#include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd_h/op_kernel/gemm/kernel/gdn_fwd_h_kernel.hpp"
+#include "fla/ops/ascendc/kda/chunk_kda_fwd/op_kernel/chunk_kda_fwd_common.h"
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+#include "fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_kernel.h"
 #endif
-
-#include "fla/ops/ascendc/kda/chunk_kda_fwd/op_kernel/chunk_kda_fwd_post_wu.h"
-#include "fla/ops/ascendc/kda/chunk_kda_fwd/op_kernel/chunk_kda_fwd_prepare.h"
-#include "fla/ops/ascendc/kda/chunk_kda_fwd/op_kernel/chunk_kda_fwd_finalize.h"
 
 namespace ascend_ops::ChunkKdaFwdDirect {
 namespace {
@@ -58,6 +53,10 @@ struct DirectKdaTilingData {
     bool isVarLen;
     bool safeGate;
     bool inputSequenceMajor;
+    bool computeGateInPrepare;
+    bool hasALog;
+    bool hasDtBias;
+    float lowerBound;
     bool fusePostWu;
     bool skipPostWu;
     int64_t prepareUsedCoreNum;
@@ -164,8 +163,20 @@ __global__ __aicore__ void ChunkKdaPrepareDirectKernel(
         return;
     }
     AscendC::TPipe pipe;
-    KdaPrepare::RunChunkKdaPrepare<SAFE_GATE, T, float, float>(
-        q, k, v, gk, beta, nullptr, nullptr, nullptr, aqk, akk, qg,
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+    // Use the same fixed-size triangular solve as the ACLNN tiling key 2.
+    if constexpr (SAFE_GATE) {
+        if (tiling.chunkSize == 64 && tiling.kHeadDim == 128 && tiling.vHeadDim == 128) {
+            KdaPrepare::RunChunkKdaPrepare<true, T, float, float, DirectKdaTilingData, 64, 128, 128>(
+                q, k, v, gk, nullptr, nullptr, nullptr, beta, nullptr, nullptr, nullptr, aqk, akk, qg,
+                userWorkspace + tiling.prepareQgScaledOffset, userWorkspace + tiling.prepareWSeedOffset,
+                userWorkspace + tiling.prepareUSeedOffset, kg, userWorkspace, tiling, pipe);
+            return;
+        }
+    }
+#endif
+    KdaPrepare::RunChunkKdaPrepare<SAFE_GATE, T, float, float, DirectKdaTilingData, 0, 0, 0>(
+        q, k, v, gk, nullptr, nullptr, nullptr, beta, nullptr, nullptr, nullptr, aqk, akk, qg,
         userWorkspace + tiling.prepareQgScaledOffset,
         userWorkspace + tiling.prepareWSeedOffset,
         userWorkspace + tiling.prepareUSeedOffset,
@@ -262,6 +273,32 @@ __global__ __aicore__ void ChunkKdaOutputDirectKernel(
     if (userWorkspace == nullptr) {
         return;
     }
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+    // The aligned BF16 ACLNN path normally finalizes inside dense FwdH.
+    // The precomputed-gk API launches FwdH separately, so use the standalone
+    // Finalize cube on this shape instead of waiting for an inactive AIV.
+    if constexpr (std::is_same_v<T, bfloat16_t>) {
+        if (tiling.chunkSize == 64 && tiling.kHeadDim == 128 && tiling.vHeadDim == 128 &&
+            tiling.seqlen % tiling.chunkSize == 0) {
+            KdaFinalize::FinalizeArgs args{};
+            args.qgScaled = userWorkspace + tiling.outputQgScaledOffset;
+            args.aqk = aqk;
+            args.vNew = vNew;
+            args.h = h;
+            args.attnOut = attnOut;
+            args.tiling.batch = tiling.batch;
+            args.tiling.seqNum = tiling.seqNum;
+            args.tiling.seqLen = tiling.seqlen;
+            args.tiling.valueHeadNum = tiling.vHeadNum;
+            args.tiling.totalChunks = tiling.totalChunks;
+            args.tiling.usedCoreNum = tiling.outputUsedCoreNum;
+            args.tiling.headsPerPartition = tiling.vHeadNum;
+            args.tiling.outputSequenceMajor = true;
+            KdaFinalize::RunFinalize<false, false, true>(args);
+            return;
+        }
+    }
+#endif
     AscendC::TPipe pipe;
     KdaFinalize::RunChunkKdaOutput<T, float, float>(
         q, k, v, gk, beta, initialState, nullptr, nullptr,

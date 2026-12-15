@@ -51,6 +51,8 @@
 
 ## 快速开始 | Quick Start
 
+KDA 正向融合算子的 A2/A5 构建方法、直调接口与精度和性能验证见 [chunk_kda_fwd](csrc/chunk_kda_fwd/README.md)。
+
 安装完成后，您可以像使用普通PyTorch操作一样使用NPU算子，以add算子调用为例。
 
 ```python

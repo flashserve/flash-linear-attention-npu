@@ -1,0 +1,5 @@
+#include "../chunk_kda_fwd_prepare.cpp"
+
+namespace ascend_ops::ChunkKdaFwdDirect {
+template void LaunchPrepareVariant<@norm@, @beta@, @exp2@>(const LaunchPlan &, aclrtStream);
+}
