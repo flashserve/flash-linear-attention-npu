@@ -322,8 +322,8 @@ async function refreshDiscussions({ github, context, core }) {
       const marked = pr.reviews.nodes.some(review =>
         ['github-actions', 'github-actions[bot]'].includes(review.author?.login) &&
         hasReviewMarker(review.body) && !review.body.includes('<!-- fla-threads:0 -->'));
-      // Also refresh pending statuses written before the rename to code-review.
-      if (!marked && !pr.reviews.pageInfo.hasNextPage && !/code-review|DeepSeek/.test(previous?.description)) continue;
+      if (!marked && !pr.reviews.pageInfo.hasNextPage &&
+          !previous?.description?.includes('code-review')) continue;
       try {
         await evaluatePullRequest({ github, context, core, pullNumber: pr.number, previous });
       } catch (error) {

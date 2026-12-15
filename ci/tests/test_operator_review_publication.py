@@ -291,10 +291,8 @@ async function check(eventName, login, expected) {
   }
   pr.base.ref = 'main';
   review.body = '';
-  for (const name of ['DeepSeek', 'code-review']) {
-    previous = {state: 'PENDING', description: name};
-    await check('schedule', null, 'success');
-  }
+  previous = {state: 'PENDING', description: 'code-review'};
+  await check('schedule', null, 'success');
   review.body = body;
   approvals.pop();
   await check('workflow_dispatch', 'weinachuan', 'pending');
