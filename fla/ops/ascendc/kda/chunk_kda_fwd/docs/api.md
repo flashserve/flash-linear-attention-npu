@@ -384,9 +384,9 @@ assert final_state.shape == (B, H, K, V)
 | legacy | 显式加载后的 `torch.ops.npu.npu_chunk_kda_fwd`；当前 op_plugin 仅接受 chunk64/128，不路由 chunk32 |
 | 受限直调样例 | `torch.ops.ascend_ops.chunk_kda_fwd_direct` |
 
-直调样例仅覆盖 dense BNSD、K=128、V=128，并保留“调用方传入已累计 gk”的低层测试接口；
-直调路径是低层诊断入口，不套用公开的 `K/V` 档位拦截；公开顶层语义与全部参数约束以
-稳定 Python/aclnn 接口为准。
+[直调样例](../../../../../../examples/fast_kernel_launch_example/README.md#kda-正向融合直调)
+接收逐 token 的 `g`，由内核计算 `gk`。支持 BSND、BNSD、TND、NTD，要求 K=V=128、
+chunk_size=64，HV/HK 为 1 至 16 的整数。完整参数约束见样例文档。
 
 ## V2 chunk64 多序列验证范围
 

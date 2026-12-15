@@ -77,13 +77,15 @@ print("Verification successful!")
 ### KDA 正向融合直调
 
 在本示例目录设置 `FAST_KERNEL_OP_NAME=chunk_kda_fwd`，A2 设置 `NPU_ARCH=ascend910b`，
-A5 设置 `NPU_ARCH=ascend950`，然后按上文构建安装。两种入口共用
-[chunk_kda_fwd_direct.cpp](csrc/chunk_kda_fwd/chunk_kda_fwd_direct.cpp)。
-已用外部前缀和的调用继续使用 `torch.ops.ascend_ops.chunk_kda_fwd_direct`，传入连续
-BNSD、FP32 的 `gk` 和 `beta`，原参数和返回顺序保持不变。
+A5 设置 `NPU_ARCH=ascend950`，然后按上文构建安装。直调入口为
+[`torch.ops.ascend_ops.chunk_kda_fwd_direct`](csrc/chunk_kda_fwd/chunk_kda_fwd_direct.cpp)，
+参数和返回值与 `fla_npu.ops.ascendc.chunk_kda_fwd` 在下述范围内对齐。
 
-`torch.ops.ascend_ops.chunk_kda_fwd` 接收逐步 log 衰减或核内门控原始值，参数与
-`fla_npu.ops.ascendc.chunk_kda_fwd` 的 BF16、chunk64 路径对齐。调用示例如下。
+**迁移旧调用时，请将第四个参数从已累加的 `gk` 改为逐 token 的 `g`，删除外部
+`kda_gate_cumsum` 调用。** 默认传入已激活的自然对数衰减。设置
+`use_gate_in_kernel=True` 时传入激活前的值和 `A_log`。两种方式都由内核在每个
+chunk 内计算一次前缀和。原来使用 BNSD 并取回全部中间量的调用请显式传入
+`layout="BNSD", output_final_state=True, disable_recompute=True`。
 
 ```python
 import torch
@@ -97,7 +99,7 @@ q, k = [torch.nn.functional.normalize(normal(1, 128, 2, 128), dim=-1).bfloat16()
 v = normal(1, 128, 4, 128).bfloat16()
 g = torch.nn.functional.logsigmoid(normal(1, 128, 4, 128))
 beta = normal(1, 128, 4).sigmoid().bfloat16()
-result = torch.ops.ascend_ops.chunk_kda_fwd(
+result = torch.ops.ascend_ops.chunk_kda_fwd_direct(
     q, k, v, g, beta, 128 ** -0.5, output_final_state=True,
     cu_seqlens=[0, 63, 128],  # 定长调用省略
 )
@@ -107,15 +109,17 @@ assert result[1].shape == (2, 4, 128, 128)
 
 | 参数 | 要求和默认行为 |
 | --- | --- |
-| `q, k, v, g, beta, scale, chunk_size=64` | Q/K/V 仅 BF16，K=V=128，HV 是 HK 的 1 至 16 倍。g 与 v 同形，beta 去掉最后一维，分别可用 BF16 或 FP32。scale 为有限浮点数。 |
+| `q, k, v, g, beta, scale, chunk_size=64` | Q/K/V 为 BF16，K=V=128，HV 是 HK 的 1 至 16 倍。g 与 v 同形，beta 去掉最后一维，分别可用 BF16 或 FP32。scale 为有限浮点数。 |
 | `layout="BSND"` | 还支持 BNSD、TND、NTD。打包布局省略 batch 维，输入支持非连续视图。 |
 | `cu_seqlens, chunk_indices` | 默认 None。变长 B=1，传从 0 到 T 的非递减整数列表。块索引为按序列排列的展平整数对，缺省时按各段块数生成。 |
 | `initial_state, output_final_state, state_v_first` | 状态为 FP32 [序列数, HV, K, V]，定长时序列数为 B。可将末两维解释为 V、K。默认无初态，不返回末态，K 在前。 |
 | `use_gate_in_kernel, A_log, dt_bias, safe_gate, lower_bound` | 开启核内门控后必传 FP32 A_log[HV]，可选 FP32 dt_bias[HV*128]。默认 softplus，开启 safe gate 后使用 sigmoid，界限在 [-5, 0)，默认 -5。 |
 | `use_qk_l2norm_in_kernel, epsilon, use_beta_sigmoid_in_kernel, allow_neg_eigval, use_exp2` | QK 归一化、beta 激活和双倍 sigmoid 默认关闭。epsilon 默认 1e-6，双倍 sigmoid 需要开启 beta 激活。指数域默认 exp2。 |
 
+原示例中的定长 BNSD FP16 回归仍由单算子路径覆盖，要求 Q/K/V 同为 FP16 且 g 和 beta 均为 FP32。
+
 按顺序返回 `out, final_state, gk, Aqk, Akk, w, u, qg, kg, v_new, h, initial_state`。
-out 为序列优先，Aqk/Akk 为头优先且末维为 64。末项保留原初态别名。外部门控或
+out 为序列优先，Aqk/Akk 为头优先且末维为 64。末项保留原初态别名。`use_gate_in_kernel=False` 或
 `disable_recompute=True` 返回 FP32 gk。后者还返回 w 至 h，单独设置
 `return_intermediate_states=True` 可取 h。可选槽未请求时为 None。
 

@@ -9,6 +9,7 @@ import statistics
 import sys
 import time
 from itertools import accumulate, product
+from math import log
 from pathlib import Path
 
 import pytest
@@ -22,7 +23,7 @@ from fla_npu.ops import ascendc
 BF16, FP32 = torch.bfloat16, torch.float32
 DTYPES = list(product((BF16, FP32), repeat=2))
 NAMES = ("out", "final_state", "gk", "Aqk", "Akk", "w", "u", "qg", "kg", "v_new", "h", "initial_state")
-DIRECT = torch.ops.ascend_ops.chunk_kda_fwd
+DIRECT = torch.ops.ascend_ops.chunk_kda_fwd_direct
 SAVED = ("q_hat_out", "k_hat_out", "q_rstd_out", "k_rstd_out", "beta_eff_out")
 
 
@@ -42,34 +43,15 @@ def test_chunk_kda_fwd_direct_matches_aclnn(dtype, safe_gate):
     v = (torch.randn(batch, h_v, seqlen, vdim) * 0.08).to(dtype).to(device)
     gate_steps = -(torch.rand(batch, h_v, seqlen // chunk_size, chunk_size, kdim) * 0.01 + 0.002)
     raw_gate = (gate_steps.reshape(batch, h_v, seqlen, kdim) * torch.log(torch.tensor(2.0))).to(device)
-    gk = ascendc.kda_gate_cumsum(raw_gate, chunk_size)
     beta = torch.sigmoid(torch.randn(batch, h_v, seqlen)).to(device)
     initial_state = (torch.randn(batch, h_v, kdim, vdim) * 0.02).float().to(device)
 
-    direct = torch.ops.ascend_ops.chunk_kda_fwd_direct(
-        q, k, v, gk, beta, scale, chunk_size,
-        initial_state=initial_state, output_final_state=True, safe_gate=safe_gate,
+    args = (q, k, v, raw_gate, beta, scale, chunk_size)
+    kwargs = dict(
+        layout="BNSD", initial_state=initial_state, output_final_state=True,
+        disable_recompute=True, return_intermediate_states=True, safe_gate=safe_gate,
     )
-    aclnn = ascendc.chunk_kda_fwd(
-        q, k, v, raw_gate, beta, scale, chunk_size, layout="BNSD",
-        initial_state=initial_state, output_final_state=True, disable_recompute=True,
-        return_intermediate_states=True,
-        safe_gate=safe_gate,
-    )
-    assert len(direct) == len(aclnn) == 12
-    for name, actual, reference in zip(
-        (
-            "attn_out", "final_state", "gk", "Aqk", "Akk", "w", "u", "qg", "kg",
-            "v_new", "h", "initial_state_out",
-        ),
-        direct,
-        aclnn,
-    ):
-        if actual is None or reference is None:
-            assert actual is reference, name
-        else:
-            assert torch.isfinite(actual).all().item(), f"direct {name} contains NaN or Inf"
-            torch.testing.assert_close(actual, reference, rtol=2e-2, atol=2e-2, msg=name)
+    compare(args, kwargs)
 
 
 def make_inputs(hk, hv, lengths, layout, dtypes, gate, seed, *, batch=1, save=True,
@@ -136,6 +118,21 @@ def compare(args, kwargs):
         except AssertionError as error:
             errors.append(f"{name} {error}")
     assert not errors, "\n".join(errors)
+    return actual
+
+
+@pytest.mark.parametrize("in_kernel", [False, True])
+@pytest.mark.parametrize("normalize", [False, True])
+def test_gate_accumulates_once_per_chunk(in_kernel, normalize):
+    # Both inputs yield log decay -ln(2). Each chunk must restart at -1 in base 2.
+    args, kw = make_inputs(2, 4, [128], "BNSD", (FP32, FP32), "step", 2026)
+    q, k, v, g, beta = args
+    g.fill_(0.0 if in_kernel else -log(2.0))
+    kw.update(use_gate_in_kernel=in_kernel, use_qk_l2norm_in_kernel=normalize,
+              A_log=g.new_zeros(4) if in_kernel else None)
+    gk = compare((q, k, v, g, beta), kw)[2]
+    expected = -torch.arange(1, 65, dtype=FP32).repeat(2).view(1, 1, 128, 1)
+    torch.testing.assert_close(gk.cpu(), expected.expand_as(gk), rtol=1e-4, atol=1e-4)
 
 
 @pytest.mark.parametrize("ratio", range(1, 17))
