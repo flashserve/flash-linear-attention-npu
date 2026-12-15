@@ -38,6 +38,7 @@ struct FusedTilingData {
     uint32_t hasDtBias;
     uint32_t reserved;
     uint32_t writeH;
+    uint32_t useQkL2norm;
     uint32_t writeQHat;
     uint32_t writeGCumsum;
     uint32_t writeBetaEff;

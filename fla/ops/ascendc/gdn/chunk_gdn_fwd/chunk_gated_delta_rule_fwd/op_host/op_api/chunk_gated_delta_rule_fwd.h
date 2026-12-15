@@ -44,6 +44,7 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwdFused(
     bool outputA,
     bool outputH,
     bool isOutL2norm,
+    bool useQkL2norm,
     aclOpExecutor *executor);
 
 // Main-compatible L0 entry used by the chunk32 and legacy Phase6 ACLNN paths.

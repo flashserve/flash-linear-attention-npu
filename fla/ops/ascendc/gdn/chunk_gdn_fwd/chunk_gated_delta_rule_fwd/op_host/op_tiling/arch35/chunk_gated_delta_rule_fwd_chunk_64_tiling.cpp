@@ -5,6 +5,7 @@
 #include "op_common/log/log.h"
 #include "chunk_gated_delta_rule_fwd_chunk_64_tiling.h"
 #include "../../../op_kernel/internal/arch35/chunk_gated_delta_rule_fwd_arch35_struct.h"
+#include "../../../op_kernel/internal/arch35/chunk_gated_delta_rule_fwd_arch35_tiling_key.h"
 #include "register/op_impl_registry.h"
 #include "tiling/platform/platform_ascendc.h"
 #include "tiling_base/tiling_templates_registry.h"
@@ -180,14 +181,15 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *cont
                     OP_NAME, "aicCoreNum", "0", "Sparse key64 requires AIC cores."),
                 return ge::GRAPH_FAILED);
 
-    // Fixed fused contract: L2Norm=true, exp2=false, beta sigmoid=true.
+    const bool *normAttr = attrs->GetAttrPointer<bool>(14);
+    const bool useQkL2norm = normAttr == nullptr || *normAttr;
     const bool writeQHat = SparseBool(attrs, 9);
     const bool writeH = SparseBool(attrs, 10);
     const bool writeBetaEff = SparseBool(attrs, 11);
     const bool writeGCumsum = SparseBool(attrs, 3);
-    OP_CHECK_IF(!writeBetaEff,
+    OP_CHECK_IF(writeQHat && !useQkL2norm,
                 OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-                    OP_NAME, "betaEffOut", "fixed key64 fused path requires beta_eff output"),
+                    OP_NAME, "is_out_l2norm", "Q/K normalization outputs require use_qk_l2norm"),
                 return ge::GRAPH_FAILED);
     for (size_t index : {size_t(8), size_t(9)}) {
         OP_CHECK_IF(context->GetOutputShape(index) == nullptr,
@@ -256,6 +258,7 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *cont
     td.allowNegEigval = SparseBool(attrs, 8);
     td.outputA = SparseBool(attrs, 13);
     td.writeH = writeH;
+    td.useQkL2norm = useQkL2norm;
     td.writeQHat = writeQHat ? 1U : 0U;
     td.writeGCumsum = writeGCumsum ? 1U : 0U;
     td.writeBetaEff = writeBetaEff ? 1U : 0U;
@@ -340,7 +343,7 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *cont
                 return ge::GRAPH_FAILED);
     raw->SetDataSize(sizeof(td));
     workspace[0] = static_cast<size_t>(totalWorkspace);
-    context->SetTilingKey(64);
+    context->SetTilingKey(GET_TPL_TILING_KEY(GDN_TPL_BF16, static_cast<uint64_t>(64)));
     context->SetBlockDim(td.launchGroups);
     context->SetScheduleMode(1);
     OP_LOGD(OP_NAME,

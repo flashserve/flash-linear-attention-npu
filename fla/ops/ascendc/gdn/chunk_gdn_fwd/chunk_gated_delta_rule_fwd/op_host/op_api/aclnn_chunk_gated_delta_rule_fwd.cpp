@@ -175,10 +175,8 @@ static bool UseChunk64FusedPath(const ChunkGatedDeltaRuleFwdParams &params)
 {
     int64_t hq = 0;
     int64_t hv = 0;
-    // Fixed key64 computes L2Norm + natural-exp gates + beta sigmoid and
-    // accepts every positive integer Hv/Hk. Other combinations use fallback.
     return IsAscend950() && GetA5Chunk64Heads(params, hq, hv) && hv >= hq && hv % hq == 0 &&
-           params.useQkL2norm && !params.useExp2 && params.betaEffOutOptional != nullptr &&
+           !params.useExp2 &&
            params.aLogOptional == nullptr && params.dtBiasOptional == nullptr &&
            params.oOut != nullptr && IsContiguous(params.oOut) && params.oOut->GetViewOffset() == 0;
 }
@@ -1514,8 +1512,8 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
         const aclTensor *kHat = executorPtr->AllocTensor(qkShape, dtype, Format::FORMAT_ND);
         const aclTensor *qRstd = executorPtr->AllocTensor(scalarQkShape, DataType::DT_FLOAT, Format::FORMAT_ND);
         const aclTensor *kRstd = executorPtr->AllocTensor(scalarQkShape, DataType::DT_FLOAT, Format::FORMAT_ND);
-        const aclTensor *betaEffBht = executorPtr->AllocTensor(
-            scalarHvShape, DataType::DT_FLOAT, Format::FORMAT_ND);
+        const aclTensor *betaEffBht = params.betaEffOutOptional == nullptr
+            ? nullptr : executorPtr->AllocTensor(scalarHvShape, DataType::DT_FLOAT, Format::FORMAT_ND);
         const aclTensor *h = params.hOutOptional == nullptr
                                  ? executorPtr->AllocTensor(MakeShape({1}), dtype, Format::FORMAT_ND)
                                  : executorPtr->AllocTensor(hShape, dtype, Format::FORMAT_ND);
@@ -1524,7 +1522,7 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
                                           : params.finalStateOutOptional;
         OP_CHECK_IF(!(gCumsumBht != nullptr && a != nullptr && h != nullptr && finalState != nullptr &&
                       qHat != nullptr && kHat != nullptr && qRstd != nullptr && kRstd != nullptr &&
-                      betaEffBht != nullptr),
+                      (params.betaEffOutOptional == nullptr || betaEffBht != nullptr)),
                     OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
                         OP_NAME, "fusedIntermediate", "required intermediate tensor allocation failed"),
                     return static_cast<aclnnStatus>(169103));
@@ -1553,7 +1551,7 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
             params.aOutOptional != nullptr, params.hOutOptional != nullptr,
             params.qHatOutOptional != nullptr || params.kHatOutOptional != nullptr ||
                 params.qRstdOutOptional != nullptr || params.kRstdOutOptional != nullptr,
-            executorPtr);
+            params.useQkL2norm, executorPtr);
         OP_CHECK_IF(result[0] == nullptr,
                     OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
                         OP_NAME, "fusedResult", "fused kernel returned a null output"),

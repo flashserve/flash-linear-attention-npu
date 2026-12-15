@@ -713,7 +713,7 @@ private:
             dtBias = gmDtBias_.GetValue(loc_.hv);
         }
         PrepareGateBetaVF(ubG_[gateSlot], ubBeta_[gateSlot], aLog, dtBias,
-                          td_.gateSoftplus != 0,
+                          td_.gateSoftplus != 0, td_.writeBetaEff != 0,
                           td_.allowNegEigval != 0 ? 2.0f : 1.0f);
         CumsumEnergyVF(ubG_[gateSlot], ubEnergy_[gateSlot], ubEnergyRecip_[gateSlot], ubShift_);
         SetFlag<HardEvent::V_S>(1);
@@ -1343,7 +1343,7 @@ private:
 
         // Publish K before computing the gate ratio so the AIC can start KKT.
         WaitFlag<HardEvent::MTE2_V>(eventBase);
-        NormalizeRowsNzVF(ubK_[slot], ubKHat_[slot], ubKRstd_[gateSlot]);
+        NormalizeRowsNzVF(ubK_[slot], ubKHat_[slot], ubKRstd_[gateSlot], td_.useQkL2norm != 0);
         SetFlag<HardEvent::V_MTE3>(0);
         WaitFlag<HardEvent::V_MTE3>(0);
         CopyNzToL1(l1K_[l1Slot], ubKHat_[slot], kChunk, kDim, kChunk, 0);
@@ -1371,7 +1371,7 @@ private:
             dtBias = gmDtBias_.GetValue(loc_.hv);
         }
         PrepareGateBetaVF(ubG_[gateSlot], ubBeta_[gateSlot], aLog, dtBias,
-                          td_.gateSoftplus != 0,
+                          td_.gateSoftplus != 0, td_.writeBetaEff != 0,
                           td_.allowNegEigval != 0 ? 2.0f : 1.0f);
         CumsumEnergyVF(ubG_[gateSlot], ubEnergy_[gateSlot],
                        ubEnergyRecip_[gateSlot], ubShift_);
@@ -1382,7 +1382,7 @@ private:
 
         // Publish Q after K's optional export releases the shared rstd scratch.
         WaitFlag<HardEvent::MTE2_V>(eventBase + 2);
-        NormalizeRowsNzVF(ubQ_[slot], ubQHat_[slot], ubKRstd_[gateSlot]);
+        NormalizeRowsNzVF(ubQ_[slot], ubQHat_[slot], ubKRstd_[gateSlot], td_.useQkL2norm != 0);
         SetFlag<HardEvent::V_MTE3>(1);
         WaitFlag<HardEvent::V_MTE3>(1);
         CopyNzToL1(l1QHat_[l1Slot], ubQHat_[slot], kChunk, kDim, kChunk, 0);

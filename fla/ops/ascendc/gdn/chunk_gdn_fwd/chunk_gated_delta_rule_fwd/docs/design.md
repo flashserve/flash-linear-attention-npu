@@ -5,8 +5,8 @@
 ## 1. 目标
 
 本实现只覆盖 Ascend 950 / arch35 的 chunk64 融合路径：BF16 Q/K/V，FP32 gate/beta，
-`K=V=128`，`Hv/Hk` 为任意正整数，`a_log`/`dt_bias` 为空，`o` 连续；固定
-`L2Norm=true`、`useExp2=false`、`betaSigmoid=true` 并输出 `beta_eff`。公开 ACLNN ABI 和
+`K=V=128`，`Hv/Hk` 为任意正整数，`a_log`/`dt_bias` 为空，`o` 连续；要求
+`useExp2=false`。Q/K L2Norm 和 beta sigmoid 可独立开关。关闭 L2Norm 时只执行 BF16 ND 到 NZ 的重排，关闭 sigmoid 时两个阶段均直接读取 beta。公开 ACLNN ABI 和
 Python 十元组返回不变；不匹配条件的调用保留 main 的 prepare/H/O 或 Phase6 分派。
 
 调用链为 `npu_chunk_gated_delta_rule_fwd` → `aclnnChunkGatedDeltaRuleFwd` →
@@ -46,6 +46,13 @@ APrime 走 GM workspace。
 | 5 | Tail | tail T、空链、奇数 chunk、资源 drain | GM/flag |
 
 ### Stage 0：Host，tiling 与 workspace
+
+arch35 的 Host 和 Kernel 共用 `chunk_gated_delta_rule_fwd_arch35_tiling_key.h`。
+模板参数由 `D_T_Q`（输入 Q 的 dtype）和 `ROUTE`（显式列出 1、2、32、64、301）组成；
+host 根据输入 descriptor 和 shape/属性得到参数后调用
+`GET_TPL_TILING_KEY(D_T_Q, route)`。`ASCENDC_TPL_SEL` 为每个设备镜像选择实际 Q dtype，
+并仅在 Q 为 BF16 且初态类型为 FP32 或 BF16 时选择 B30 路径（301）。
+Kernel 通过 `if constexpr` 在编译期选择实现，各实例沿用 MIX AIC 1:2 和原有 tiling 数据布局。
 
 tiling 选择 TilingKey 64，`blockDim = launchGroups`，`SetScheduleMode(1)`。workspace 布局固定为：
 

@@ -1,11 +1,10 @@
-"""chunk_gated_delta_rule_fwd（固定 chunk64 融合入口）的 ATK 用例生成器。
+"""chunk_gated_delta_rule_fwd（chunk64 融合入口）的 ATK 用例生成器。
 
-全部用例固定 L2Norm=true、use_exp2=false、beta sigmoid=true 并输出 beta_eff；
-只变化 shape、layout、状态、GVA 和可选输出，不覆盖 prepare/H/O 回退路径。
+所有用例使用自然指数，覆盖 L2Norm 和 beta sigmoid 的四种组合。
 与 `chunk_kda_fwd` 一样直接写真实算子张量与属性，不使用 marker tensor 或
 序列化的 case_spec。四个产物：
 
-- `atk_chunk_gated_delta_rule_fwd.json`：259 条精度用例（全部 bf16、
+- `atk_chunk_gated_delta_rule_fwd.json`：263 条精度用例（全部 bf16、
   chunk64/V128），覆盖 layout × scenario × 定长/变长 × 状态开关 × 头组合
   × 链长（T=1..131072，最长 2048 chunk）。三个组共用同一骨架，但
   core/state/heads 的长度集合按组轮换，组间差异是结构性的，不只是换种子。末尾追加 4 条长序列。
@@ -234,9 +233,8 @@ def _validate_spec(spec: dict) -> None:
         raise ValueError(f"unsupported chunk_size: {spec['chunk_size']}")
     if spec["V"] != 128:
         raise ValueError(f"unsupported V: {spec['V']}")
-    if (spec["use_exp2"] or not spec["use_qk_l2norm_in_kernel"]
-            or not spec["use_beta_sigmoid_in_kernel"]):
-        raise ValueError("chunk64 cases must use the fixed fused compute contract")
+    if spec["use_exp2"]:
+        raise ValueError("chunk64 sparse requires use_exp2=False")
     if not 0 < spec["HK"] <= spec["HV"]:
         raise ValueError(f"invalid head relation: Hk={spec['HK']}, Hv={spec['HV']}")
     if spec["HV"] % spec["HK"] != 0:
@@ -579,6 +577,18 @@ def _build_profiles() -> list[dict]:
                 profile["case_key"] = f"{dtype}_{profile['label']}"
             profiles.extend(group_profiles)
     profiles.extend(_long_sequence_profiles(len(profiles)))
+    # Hv/Hk > 16 excludes the prepare/H/O fallback.
+    for norm, sigmoid in ((False, False), (False, True), (True, False), (True, True)):
+        label = f"optional_norm{int(norm)}_sigmoid{int(sigmoid)}"
+        spec = _base_spec(
+            "bf16", label, layout="BNSD", scenario="state_initial_final",
+            B=1, HK=1, HV=17, T=129, V=128, chunk_size=64, is_varlen=False,
+            cu=None, seed=SEED_BASE + 900, ordinal=1,
+        )
+        spec.update(case_key=f"bf16_{label}", use_qk_l2norm_in_kernel=norm,
+                    use_beta_sigmoid_in_kernel=sigmoid)
+        _validate_spec(spec)
+        profiles.append(spec)
     keys = [profile["case_key"] for profile in profiles]
     assert len(set(keys)) == len(keys), "case keys must be unique"
     _validate_coverage(profiles)
@@ -586,8 +596,8 @@ def _build_profiles() -> list[dict]:
 
 
 def _validate_coverage(profiles: list[dict]) -> None:
-    if len(profiles) != 259:
-        raise AssertionError(f"expected 259 profiles, got {len(profiles)}")
+    if len(profiles) != 263:
+        raise AssertionError(f"expected 263 profiles, got {len(profiles)}")
     if {profile["dtype"] for profile in profiles} != {"bf16"}:
         raise AssertionError("only bf16 is supported by the chunk64 kernel")
     for key, expected in (
@@ -599,8 +609,8 @@ def _validate_coverage(profiles: list[dict]) -> None:
         ("state_v_first", {False, True}),
         ("output_final_state", {False, True}),
         ("use_exp2", {False}),
-        ("use_qk_l2norm_in_kernel", {True}),
-        ("use_beta_sigmoid_in_kernel", {True}),
+        ("use_qk_l2norm_in_kernel", {False, True}),
+        ("use_beta_sigmoid_in_kernel", {False, True}),
         ("return_intermediate_states", {False, True}),
         ("disable_recompute", {False, True}),
     ):

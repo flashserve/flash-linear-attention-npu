@@ -11,6 +11,7 @@
 #include "../../../op_kernel/internal/operators/chunk_gated_delta_rule_fwd_h/op_kernel/chunk_gated_delta_rule_fwd_h_struct.h"
 #include "../../../op_kernel/internal/gated_delta_rule_state_update_output/chunk_gated_delta_rule_state_update_output_struct.h"
 #include "../../../op_kernel/internal/arch35/chunk_gated_delta_rule_fwd_arch35_struct.h"
+#include "../../../op_kernel/internal/arch35/chunk_gated_delta_rule_fwd_arch35_tiling_key.h"
 
 #include "securec.h"
 #include "tiling/tiling_api.h"
@@ -400,8 +401,10 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35(gert::TilingContext *context
         return ge::GRAPH_FAILED;
     }
     rawTiling->SetDataSize(rawTilingSize);
-    const uint64_t tilingKey = useB30 ? TILING_KEY_B30 :
+    const uint64_t route = useB30 ? TILING_KEY_B30 :
         (vDim == SUPPORTED_V_DIM_256 ? TILING_KEY_V256 : TILING_KEY_V128);
+    const uint64_t qTplDtype = qDesc->GetDataType() == ge::DT_BF16 ? GDN_TPL_BF16 : GDN_TPL_FP16;
+    const uint64_t tilingKey = GET_TPL_TILING_KEY(qTplDtype, route);
     context->SetTilingKey(tilingKey);
     context->SetScheduleMode(1);
     OP_LOGD(context->GetNodeName(),

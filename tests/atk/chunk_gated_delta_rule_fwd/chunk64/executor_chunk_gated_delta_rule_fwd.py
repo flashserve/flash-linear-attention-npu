@@ -92,10 +92,8 @@ def build_inputs(values: dict[str, Any]):
     )
     is_varlen = _bool(values["is_varlen"])
     scenario = _text(values["scenario"]).lower()
-    if (_bool(values.get("use_exp2", False))
-            or not _bool(values.get("use_qk_l2norm_in_kernel", True))
-            or not _bool(values.get("use_beta_sigmoid_in_kernel", True))):
-        raise ValueError("chunk64 executor only accepts the fixed fused compute contract")
+    if _bool(values.get("use_exp2", False)):
+        raise ValueError("chunk64 sparse requires use_exp2=False")
     case = GdnCase(
         batch=q.shape[0],
         k_heads=q.shape[1],
@@ -112,6 +110,8 @@ def build_inputs(values: dict[str, Any]):
         allow_neg_eigval=_bool(values.get("allow_neg_eigval", False)),
         layout=_text(values.get("layout", "BNSD")).upper(),
         state_v_first=_bool(values.get("state_v_first", False)),
+        use_qk_l2norm=_bool(values.get("use_qk_l2norm_in_kernel", True)),
+        use_beta_sigmoid=_bool(values.get("use_beta_sigmoid_in_kernel", True)),
     )
     case.validate()
     if scenario == "dense" and is_varlen:
@@ -193,17 +193,15 @@ def run_npu(role: str, inputs, case: GdnCase):
         chunk_indices=chunk_indices,
         scale=case.scale,
         use_exp2=False,
-        use_qk_l2norm_in_kernel=True,
-        use_beta_sigmoid_in_kernel=True,
+        use_qk_l2norm_in_kernel=case.use_qk_l2norm,
+        use_beta_sigmoid_in_kernel=case.use_beta_sigmoid,
         allow_neg_eigval=case.allow_neg_eigval,
-        # This suite compares g_cumsum and A; beta_eff must also be present to
-        # guarantee that the fixed key64 fused route is selected.
         disable_recompute=True,
         layout=case.layout,
         state_v_first=case.state_v_first,
     )
-    if beta_eff is None:
-        raise RuntimeError("固定 chunk64 融合路径必须返回 beta_eff")
+    if (beta_eff is not None) != case.use_beta_sigmoid:
+        raise RuntimeError("beta_eff presence must match use_beta_sigmoid_in_kernel")
     return _public_outputs((o, final_state, g_cumsum, a), case, "融合算子")
 
 

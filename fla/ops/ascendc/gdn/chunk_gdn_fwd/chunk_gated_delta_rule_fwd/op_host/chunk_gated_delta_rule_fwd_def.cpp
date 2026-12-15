@@ -80,10 +80,9 @@ public:
         this->Attr("is_out_l2norm").AttrType(OPTIONAL).Bool(false);
         this->Attr("output_h").AttrType(OPTIONAL).Bool(false);
         this->Attr("output_beta_eff").AttrType(OPTIONAL).Bool(false);
-        // Sparse key64 fixes L2Norm=true, exp2=false and beta sigmoid=true.
-        // Only its route marker and the independent A-output switch are needed.
         this->Attr("fused_prepare").AttrType(OPTIONAL).Bool(false);
         this->Attr("output_a").AttrType(OPTIONAL).Bool(false);
+        this->Attr("use_qk_l2norm").AttrType(OPTIONAL).Bool(true);
 
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true)

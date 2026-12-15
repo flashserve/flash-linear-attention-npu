@@ -25,6 +25,8 @@ class GdnCase:
     allow_neg_eigval: bool = False
     layout: str = "BNSD"
     state_v_first: bool = False
+    use_qk_l2norm: bool = True
+    use_beta_sigmoid: bool = True
 
     @property
     def output_final_state(self) -> bool:
@@ -148,10 +150,13 @@ def _normalize_rows(x: torch.Tensor, high_precision: bool) -> torch.Tensor:
     return normalized if high_precision else normalized.to(x.dtype)
 
 
-def _fixed_fused_operands(q, k, beta, case: GdnCase, high_precision: bool):
+def _fused_operands(q, k, beta, case: GdnCase, high_precision: bool):
     """Keep golden intermediates in FP64. Only the benchmark models BF16 rounding."""
-    q = _normalize_rows(q, high_precision)
-    k = _normalize_rows(k, high_precision)
+    if case.use_qk_l2norm:
+        q = _normalize_rows(q, high_precision)
+        k = _normalize_rows(k, high_precision)
+    if not case.use_beta_sigmoid:
+        return q, k, beta.double() if high_precision else beta.float()
     beta = torch.sigmoid(beta.double()) if high_precision else 1.0 / (1.0 + torch.exp(-beta.float()))
     if case.allow_neg_eigval:
         beta = beta * 2.0
@@ -453,7 +458,7 @@ def run_golden_reference(
     compute_dtype = torch.float64 if high_precision else torch.float32
     low_precision = not high_precision
     validate_inputs(q, k, v, g, beta, case)
-    q, k, beta = _fixed_fused_operands(q, k, beta, case, high_precision)
+    q, k, beta = _fused_operands(q, k, beta, case, high_precision)
     initial_state = deterministic_initial_state(case)
     output, final_state = _compute_recurrent_outputs(
         q, k, v, g, beta, initial_state, case, compute_dtype, low_precision

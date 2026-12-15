@@ -6,13 +6,12 @@
 #ifndef CHUNK_GATED_DELTA_RULE_FWD_32_COMMON_H
 #define CHUNK_GATED_DELTA_RULE_FWD_32_COMMON_H
 
-#include "../../gdn_onchip_types.h"
+#include "../../gdn_common.h"
 
 namespace GdnFwd32 {
 
-using ::BufferType;
-using ::HardwareInfo;
-using ::OnChipBuffer;
+using GdnFwdCommon::BufferType;
+using GdnFwdCommon::OnChipBuffer;
 
 using namespace AscendC;
 

@@ -6,9 +6,10 @@
 #ifndef MEM_H
 #define MEM_H
 
-// The on-chip buffer types are defined exactly once for the whole operator in
-// op_kernel/internal/gdn_onchip_types.h (global namespace); this header keeps
-// its historical include point for the solve_tri sources.
-#include "../../../gdn_onchip_types.h"
+// Preserve the solve_tri include path for the shared buffer types.
+#include "../../../gdn_common.h"
+
+using GdnFwdCommon::BufferType;
+using GdnFwdCommon::OnChipBuffer;
 
 #endif  // MEM_H

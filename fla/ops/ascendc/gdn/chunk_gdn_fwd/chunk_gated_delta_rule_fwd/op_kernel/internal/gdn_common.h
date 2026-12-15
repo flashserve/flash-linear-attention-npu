@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Tianjin University, Ltd.
  * CANN Open Software License Agreement Version 2.0.
  *
- * Operator-wide sparse contracts, constants, layout metadata and shared helpers.
+ * Shared on-chip buffers and chunk64 sparse contracts, layouts and helpers.
  * Concrete Vector/Cube math and Producer/Consumer schedules stay in arch35.
  */
 #ifndef CHUNK_GATED_DELTA_RULE_FWD_GDN_COMMON_H
@@ -10,23 +10,70 @@
 
 #include <cstdint>
 #include "kernel_operator.h"
-#include "gdn_onchip_types.h"
 #include "arch35/chunk_gated_delta_rule_fwd_arch35_struct.h"
 
-namespace ChunkGatedDeltaRuleFwdChunk64 {
-using namespace AscendC;
+namespace GdnFwdCommon {
 
-// Chain, workspace and layout-independent scalar contracts.
+// Shared by coefficient generation, chunk32 and chunk64. Offsets are in bytes.
+struct HardwareInfo {
+    static uint32_t const l1Size = AscendC::TOTAL_L1_SIZE;
+    static uint32_t const l0ASize = AscendC::TOTAL_L0A_SIZE;
+    static uint32_t const l0BSize = AscendC::TOTAL_L0B_SIZE;
+    static uint32_t const l0CSize = AscendC::TOTAL_L0C_SIZE;
+    static uint32_t const ubSize = AscendC::GetUBSizeInBytes();
+};
 
-constexpr int64_t kChunk = 64;
-constexpr uint32_t kHalfRows = 32U;
-constexpr int64_t kDim = 128;
-constexpr int64_t kHalfDim = 64;
-constexpr int64_t kChunkElems = kChunk * kDim;
-constexpr int64_t kMatrixElems = kChunk * kChunk;
+enum class BufferType : uint32_t {
+    ASCEND_UB,
+    ASCEND_CB,
+    ASCEND_L0A,
+    ASCEND_L0B,
+    ASCEND_L0C,
+    ASCEND_MAX
+};
+
+struct OnChipBuffer {
+    template <typename T>
+    using Tensor = AscendC::LocalTensor<T>;
+
+public:
+    __aicore__ inline OnChipBuffer()
+    {
+        constexpr uint32_t bufferSize[(uint32_t)BufferType::ASCEND_MAX] = {
+            HardwareInfo::ubSize, HardwareInfo::l1Size, HardwareInfo::l0ASize,
+            HardwareInfo::l0BSize, HardwareInfo::l0CSize};
+
+        buffer_[(uint32_t)BufferType::ASCEND_UB] =
+            Tensor<uint8_t>(AscendC::TPosition::VECIN, 0, bufferSize[(uint32_t)BufferType::ASCEND_UB]);
+        buffer_[(uint32_t)BufferType::ASCEND_CB] =
+            Tensor<uint8_t>(AscendC::TPosition::A1, 0, bufferSize[(uint32_t)BufferType::ASCEND_CB]);
+        buffer_[(uint32_t)BufferType::ASCEND_L0A] =
+            Tensor<uint8_t>(AscendC::TPosition::A2, 0, bufferSize[(uint32_t)BufferType::ASCEND_L0A]);
+        buffer_[(uint32_t)BufferType::ASCEND_L0B] =
+            Tensor<uint8_t>(AscendC::TPosition::B2, 0, bufferSize[(uint32_t)BufferType::ASCEND_L0B]);
+        buffer_[(uint32_t)BufferType::ASCEND_L0C] =
+            Tensor<uint8_t>(AscendC::TPosition::CO1, 0, bufferSize[(uint32_t)BufferType::ASCEND_L0C]);
+    }
+
+    template <BufferType bufferType, typename Dtype = float>
+    __aicore__ inline Tensor<Dtype> GetBuffer(const uint32_t offset) const
+    {
+        return buffer_[(uint32_t)bufferType][offset].template ReinterpretCast<Dtype>();
+    }
+
+private:
+    AscendC::LocalTensor<uint8_t> buffer_[(uint32_t)BufferType::ASCEND_MAX];
+};
+
+// Fused forward uses 128-wide heads for both chunk sizes.
+constexpr int kDim = 128;
+constexpr int kHalfDim = kDim / 2;
 constexpr int64_t kStateElems = kDim * kDim;
-constexpr float kChunk64Eps = 1e-6f;
-constexpr float kChunk64ExpSafeLimit = 80.0f;
+constexpr float kL2NormEps = 1e-6f;
+constexpr float kExpSafeLimit = 80.0f;
+constexpr uint32_t kKiB = 1024;
+constexpr uint16_t kAiv1FlagOffset = 16;
+constexpr AscendC::FixpipeConfig kFixUbNz2Nd = {AscendC::CO2Layout::ROW_MAJOR, true};
 
 struct ChainLoc {
     int64_t batch;
@@ -45,9 +92,19 @@ struct ChunkWindow {
     int64_t rows;
 };
 
+} // namespace GdnFwdCommon
+
+namespace ChunkGatedDeltaRuleFwdChunk64 {
+using namespace AscendC;
+using namespace GdnFwdCommon;
+
+constexpr int64_t kChunk = 64;
+constexpr uint32_t kHalfRows = kChunk / 2;
+constexpr int64_t kChunkElems = kChunk * kDim;
+constexpr int64_t kMatrixElems = kChunk * kChunk;
+
 // Producer/Consumer absolute memory maps and capacity assertions.
-constexpr uint32_t kKiB = 1024;
-constexpr uint32_t kUbBudget = 248 * kKiB;
+constexpr uint32_t kUbBudget = HardwareInfo::ubSize;
 
 // Each AIV owns one full 64-row chunk per pair iteration.
 constexpr uint32_t kPUbInputSlotBytes = 16 * kKiB;
@@ -84,7 +141,7 @@ constexpr uint32_t kPL1K = 0;
 constexpr uint32_t kPL1QHat = kPL1K + kPL1SlotCount * kPL1SlotBytes;
 constexpr uint32_t kPL1QSlotBytes = kPL1SlotBytes;
 constexpr uint32_t kPL1End = kPL1QHat + kPL1SlotCount * kPL1QSlotBytes;
-static_assert(kPL1End <= 512 * kKiB);
+static_assert(kPL1End <= HardwareInfo::l1Size);
 
 // Consumer UB, per AIV.
 constexpr uint32_t kCUbStateF = 0;
@@ -133,7 +190,7 @@ constexpr uint32_t kCL1APrimeSlotBytes = 8 * kKiB;
 constexpr uint32_t kCL1T = 256 * kKiB;
 constexpr uint32_t kCL1TSlotBytes = 8 * kKiB;
 constexpr uint32_t kCL1End = kCL1T + 2 * kCL1TSlotBytes;
-static_assert(kCL1End <= 512 * kKiB);
+static_assert(kCL1End <= HardwareInfo::l1Size);
 
 // QExp and APrime coexist, so the QS operand load never waits for the T@Vb mmad and never invalidates APrime.
 constexpr uint32_t kL0Bank0 = 0;
@@ -146,7 +203,7 @@ constexpr uint32_t kL0B0 = 0;                  // W (T@W B), then dB (D-C1 B)
 constexpr uint32_t kL0B1 = kL0BSlotBytes;      // Vb (T@Vb B), then dB2 (D-C2 B)
 constexpr uint32_t kL0B2 = 2 * kL0BSlotBytes;  // H first half (QS C1, W@S C1)
 constexpr uint32_t kL0B3 = 3 * kL0BSlotBytes;  // H second half (QS C2, W@S C2), then vNew
-static_assert(kL0B3 + kL0BSlotBytes <= 64 * kKiB);
+static_assert(kL0B3 + kL0BSlotBytes <= HardwareInfo::l0BSize);
 
 // QS/O keep one 32 KiB accumulator per chunk parity so QS never waits for the previous chunk's O Fixpipe.
 constexpr uint32_t kL0C0 = 0;                // T@Vb + W@S accumulator (32 KiB)
@@ -155,11 +212,10 @@ constexpr uint32_t kL0C2 = 96 * kKiB;        // T@W scratch (32 KiB)
 constexpr uint32_t kL0CQS0 = 128 * kKiB;     // QS/O accumulator, even chunks
 constexpr uint32_t kL0CQS1 = 160 * kKiB;     // QS/O accumulator, odd chunks
 static_assert(kL0C2 - kL0C1 >= 64 * kKiB);   // D keeps two 128x64 panels
-static_assert(kL0CQS1 + 32 * kKiB <= 256 * kKiB);
+static_assert(kL0CQS1 + 32 * kKiB <= HardwareInfo::l0CSize);
 
 // Cross-core generation IDs and synchronization primitives.
 
-constexpr uint16_t kAiv1FlagOffset = 16;
 // AIC mode-0 T/APrime channels.
 constexpr uint16_t kChunk64BarrierFlagIds[2] = {7, 12};
 constexpr uint16_t kChunk64APrimeBarrierFlagIds[2] = {13, 14};

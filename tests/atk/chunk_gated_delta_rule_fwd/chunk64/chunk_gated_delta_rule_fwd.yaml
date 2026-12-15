@@ -5,7 +5,7 @@ name: chunk_gated_delta_rule_fwd
 aclnn_name: ChunkGatedDeltaRuleFwd
 generate: generator_chunk_gated_delta_rule_fwd
 # 生成器按冻结用例设置形状、分段和属性，g 振幅为 min(1, 14 / sqrt(T))。
-dtype_numbers: 259
+dtype_numbers: 263
 extra_numbers: 0
 standard:
   acc:
