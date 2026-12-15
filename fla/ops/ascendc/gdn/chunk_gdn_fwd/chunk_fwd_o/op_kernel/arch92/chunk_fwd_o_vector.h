@@ -288,21 +288,12 @@ public:
 
     __aicore__ inline void Process(uint32_t coreIdx, uint32_t coreNum)
     {
-        const uint32_t headGroupNum = ChunkFwdOHeadGroupNum(tiling_);
-        const uint32_t groupTaskNum = static_cast<uint32_t>(tiling_.chunkNum) * headGroupNum;
-        for (uint32_t task = coreIdx; task < groupTaskNum; task += coreNum) {
-            ChunkFwdOChunkLoc loc;
-            ChunkFwdOResolveChunkLoc(cuSeqlens_, chunkOffsets_, tiling_, task / headGroupNum, loc);
-            if (loc.chunkLen == 0U) {
-                continue;
-            }
-            const int64_t hvBase = static_cast<int64_t>(task % headGroupNum) * tiling_.taskGroupSize;
-            const int64_t remaining = tiling_.vNumHead - hvBase;
-            const uint32_t count = static_cast<uint32_t>(remaining < tiling_.taskGroupSize ?
-                                                         remaining : tiling_.taskGroupSize);
-            for (uint32_t slot = 0; slot < count; ++slot) {
+        ChunkFwdOHeadRound round{coreIdx};
+        while (round.Next(tiling_, coreNum, cuSeqlens_, chunkOffsets_)) {
+            const auto &loc = round.loc;
+            for (uint32_t slot = 0; slot < round.count; ++slot) {
                 WaitFlag<HardEvent::V_MTE2>(gFree_[slot]);
-                LoadStage1G(loc, hvBase + slot, slot);
+                LoadStage1G(loc, round.hvBase + slot, slot);
                 SetFlag<HardEvent::MTE2_V>(gReady_[slot]);
                 WaitFlag<HardEvent::MTE2_V>(gReady_[slot]);
                 auto gateO = ubBuf_.GetWithOffset<float>(bt, ChunkFwdOGateOOffset(slot));
@@ -321,14 +312,14 @@ public:
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_MTE2>(gFree_[slot]);
             }
-            for (uint32_t slot = 0; slot < count; ++slot) {
+            for (uint32_t slot = 0; slot < round.count; ++slot) {
                 if (loc.chunkLen == bt) {
                     ProcessStage3<true>(loc, slot);
                 } else {
                     ProcessStage3<false>(loc, slot);
                 }
             }
-            for (uint32_t slot = 0; slot < count; ++slot) {
+            for (uint32_t slot = 0; slot < round.count; ++slot) {
                 auto os = ubBuf_.GetWithOffset<float>(bt * vDim, ChunkFwdOOsPrimeOffset(slot));
                 auto ol = ubBuf_.GetWithOffset<float>(bt * vDim, ChunkFwdOOlOffset(slot));
                 auto out = ubBuf_.GetWithOffset<bfloat16_t>(bt * vDim, ChunkFwdOOlOffset(slot));
@@ -343,7 +334,7 @@ public:
                 WaitFlag<HardEvent::V_MTE3>(oReady_[slot]);
                 DataCopyExtParams params{static_cast<uint16_t>(loc.chunkLen), vDim * sizeof(bfloat16_t), 0,
                     static_cast<uint32_t>((tiling_.vNumHead - 1) * vDim * sizeof(bfloat16_t)), 0};
-                DataCopyPad(oGm_[ChunkFwdOOOffset(tiling_, loc, hvBase + slot)], out, params);
+                DataCopyPad(oGm_[ChunkFwdOOOffset(tiling_, loc, round.hvBase + slot)], out, params);
             }
             AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(CHUNK_FWD_O_ROUND_DONE);
         }

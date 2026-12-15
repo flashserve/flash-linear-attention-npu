@@ -19,7 +19,7 @@
 | --- | --- | --- |
 | 核配比 | 32 AIC : 64 AIV，MIX 1:2 | 64 AIC : 64 AIV，MIX 1:1 |
 | 单 AIV UB | 248 KB，TBuf 248 KB | 物理 384 KB，按当前 arch92 Prepare 的 376 KB 可用预算设计 |
-| 工作项 | 同一 chunk 最多 4 个 hv，GVA=3 时 3 个；每 AIV 最多 2 个 | 同一 chunk 最多 **3 个 hv**；一个 AIV 处理整组，按 `r=0,1,2` 使用独立槽 |
+| 工作项 | 同一 chunk 最多 4 个 hv，GVA=3 时 3 个；每 AIV 最多 2 个 | 每个 (chunk, hk) 由一个核组负责，核内每轮最多 3 个 hv，槽号从 0 开始 |
 | L0C→UB | 整块 FP32 ND 发往 owner subblock | 整块 FP32 ND 发往唯一 AIV；消除 owner 路由 |
 | UB→L1 | owner AIV 将整块 A_prime 从 ND 按 16 列条带写入 L1 Nz | 单 AIV 生产完整 A_prime，直接写对应 L1 槽；保留 Cube 所需的布局重排 |
 | UB / L1 布局覆盖范围 | 248 KB/AIV；352 KB/AIC | **313.5 KB/AIV；264 KB/AIC** |
@@ -27,7 +27,7 @@
 
 ## 2. 数学依赖与 Stage 划分
 
-设 `c` 为全局 chunk，`r` 为工作项内 head，`hv=hvBase+r`，`hk=hv/GVA`（整数除法）。有效行 `1≤m≤64`。Q/K 为 BF16 [m,128]，来自 hk。H 为 BF16 逻辑 [128,128]，V 为 BF16 [m,128]，g 为 [m]，来自 hv。所有 Cube 累加为 FP32。
+设 `c` 为全局 chunk，`r` 为轮内 head，`hv=hvBase+r`，`hk=hv/GVA`（整数除法）。有效行 `1≤m≤64`。Q/K 为 BF16 [m,128]，来自 hk。H 为 BF16 逻辑 [128,128]，V 为 BF16 [m,128]，g 为 [m]，来自 hv。所有 Cube 累加为 FP32。
 
 ### 2.1 基础公式
 
@@ -74,7 +74,7 @@ Stage 5  O = BF16((O_s_prime + O_l) × scale)
 | APRIME_UB_READY / O_UB_READY | 各 3 个 V_MTE3 | 前者保护 A_prime，后者保护压缩 O，按独立事件分配 |
 | APRIME_READY | 3 个跨核，MTE3 → MTE1，候选 ID 6–8 | A_prime 所有条带写 L1 完成。MTE1 等本 head 该信号以及本地 V ready |
 | OL_READY | 3 个跨核，FIX → V，候选 ID 9–11 | 本 head O_l 写 UB 完成 |
-| ROUND_DONE | 1 个跨核，MTE3 → S，候选 ID 12 | 每个非空工作项最后一个 O 写回之后发布；AIC 在下一组首个 S2 或退出时消耗 |
+| ROUND_DONE | 1 个跨核，MTE3 → S，候选 ID 12 | 每个非空轮次最后一个 O 写回之后发布；AIC 在下一组首个 S2 或退出时消耗 |
 
 ## 4. UB 分配与生命周期
 
@@ -106,7 +106,7 @@ O_l→O 的原址压缩沿行内 64 元素 tile 正向执行。每个 tile 先�
 | A_prime BF16 zN [64,64] | 8 | [192,200) | [200,208) | [208,216) | S3 MTE3 → 本 head AV MTE1 |
 | V BF16 packed [64,128] | 16 | [216,232) | [232,248) | [248,264) | S4 MTE2 → 本 head AV MTE1 |
 
-Q/K slot 是本组首次引用该 hk 的 head offset，H/A_prime/V slot 是 r。L1 分配 **264 KB**，以仓内 arch92 Prepare 记载的 512 KB 为预算，连续余量 **248 KB**。全部基址按 8 KB 对齐。AIC MTE1 消费的是按 CATLASS tag 定义的 A/B packed tile。A_prime 的 16 列 zN 条带排布须与 S4 的 L1A→L0A 视图逐地址对齐。
+Q/K 使用 slot 0，跨同一任务的各轮驻留，slot 1、2 预留。H/A_prime/V slot 是轮内的 r。L1 分配 **264 KB**，以仓内 arch92 Prepare 记载的 512 KB 为预算，连续余量 **248 KB**。全部基址按 8 KB 对齐。AIC MTE1 消费的是按 CATLASS tag 定义的 A/B packed tile。A_prime 的 16 列 zN 条带排布须与 S4 的 L1A→L0A 视图逐地址对齐。
 
 L0A/B/C 各自按 slot 0/1 轮转，字节偏移为 `slot*stride`。单份有效 tile 大小与槽间距分别如下，单位为 KiB（1024 B）；槽间距以 [chunk_fwd_o_common.h](../op_kernel/arch92/chunk_fwd_o_common.h) 的 `CHUNK_FWD_O_L0_{A,B,C}_BYTES` 为准。
 
@@ -120,9 +120,9 @@ L0A/B/C 各自按 slot 0/1 轮转，字节偏移为 `slot*stride`。单份有效
 
 ### 5.2 GM 搬运与 workspace
 
-| 对象 | 工作项流量（n 个 hv、d 个 hk、m 行） | 路径 |
+| 对象 | 工作项流量（n=GVA 个 hv、一个 hk、m 行） | 路径 |
 | --- | ---: | --- |
-| Q/K | 读 `d*m*512 B` | 每 hk 各读一次，MTE2 转 packed L1，同组复用；QK GEMM 仍按 hv 下发 |
+| Q/K | 读 `m*512 B` | 每 hk 各读一次，MTE2 转 packed L1，同组复用；QK GEMM 仍按 hv 下发 |
 | H | 读 `n*32768 B` | MTE2 按 hv 读一次，K/V 视图由 state_v_first 确定 |
 | V | 读 `n*m*256 B` | MTE2 按 hv 读一次，先提交下一 head 的 V |
 | g | 读 `n*m*sizeof(GT) B` | AIV MTE2 按 hv 读一次 |
@@ -137,30 +137,30 @@ L0A/B/C 各自按 slot 0/1 轮转，字节偏移为 `slot*stride`。单份有效
 ```text
 GVA = HV / HK，HV % HK == 0，GVA ∈ [1,16]
 N = 3
-headGroupNum = ceil(HV / N)
-Nwork = chunkNum * headGroupNum
-blockDim = aicCoreNum                            # 与 A5 一致，使用全部 AIC 核数
+Nwork = chunkNum * HK
+blockDim = aicCoreNum
 work = coreIdx, coreIdx + blockDim, ...
-c = work / headGroupNum
-hvBase = (work % headGroupNum) * N
-n = min(N, HV - hvBase)
-hv = hvBase + r，hk = floor(hv / GVA)，r ∈ [0,n)
+c = work / HK
+hk = work % HK
+for offset = 0, N, ... < GVA:
+    hvBase = hk * GVA + offset
+    n = min(N, GVA - offset)
+    hv = hvBase + r，r ∈ [0,n)
 ```
 
 AIC/AIV 用同一 1:1 逻辑 coreIdx 和 blockDim。按用户确认，host 与 A5 一致直接使用 `SetBlockDim(aicCoreNum)`，不按 AIV 核数或工作项数缩减。工作项不足时，无任务的核不进入工作项循环，只完成本地事件初始化与收尾。定长按 batch×chunk 网格展开，变长按元数据 pair 顺序展开，H 选择全局 chunk 对应的快照。零长度 sequence 无合法 chunk 工作项。零工作沿 host 原有空输入约定完成；只对具有正 m 和 n 的工作项进入 Stage 和握手。
 
-图中 S1 和 S5 的 Vector 计算各占一格，S3 的两个 VF 分格。第一轮 Head 0 在 t5 生成 A_prime，t6 原位更新 O_s_prime，同时 MTE3 开始搬运 A_prime。其他 head 采用相同依赖。A_prime 的四次连续条带搬运合为一个 MTE3 格。Q、K 的 GM→L1 搬运分别画格，同一次 GEMM 的 L1→L0A 和 L1→L0B 搬运顺序执行，在 AIC MTE1 合为一格。图示配置取定长 B=1、T=4160、HK=1、HV=3、BT=64、K=V=128、g FP32、`use_exp2=true`、`state_v_first=false`、BSND。共 65 个满块工作项，blockDim=64，两波。Core 0 处理 chunk 0 和 64，其他核各处理一项。每项三 head 共用一份 Q/K，Head 0/1/2 各有独立 H/A_prime/V。GVA=2 或 4 时允许三 head 工作项跨 hk 边界，按每组实际 hk 去重。例如 GVA=4、HV=8 时分为 [0,1,2]、[3,4,5]、[6,7]，每个 chunk 的 Q/K 加载 4 对，A5 按 4 对齐时加载 2 对。性能评估需覆盖该重复搬运。
+图中 S1 和 S5 的 Vector 计算各占一格，S3 的两个 VF 分格。第一轮 Head 0 在 t5 生成 A_prime，t6 原位更新 O_s_prime，同时 MTE3 开始搬运 A_prime。其他 head 采用相同依赖。A_prime 的四次连续条带搬运合为一个 MTE3 格。Q、K 的 GM→L1 搬运分别画格，同一次 GEMM 的 L1→L0A 和 L1→L0B 搬运顺序执行，在 AIC MTE1 合为一格。图示配置取定长 B=1、T=4160、HK=1、HV=3、BT=64、K=V=128、g FP32、`use_exp2=true`、`state_v_first=false`、BSND。共 65 个满块工作项，blockDim=64，两波。Core 0 处理 chunk 0 和 64，其他核各处理一项。每项三 head 共用一份 Q/K，Head 0/1/2 各有独立 H/A_prime/V。
 
-| N | UB KB | 最坏 L1 KB | 结构取舍 |
-| ---: | ---: | ---: | --- |
-| 1 | 104.5 | 88 | 每工作项 n=1，增加工作项数；欠饱和场景可扩大并行的核对数，组内无后续 head 可填流水 |
-| 2 | 209 | 176 | 两 head 驻留，GVA=2/4 对齐时 Q/K 复用更好，可作为对照 |
-| **3** | **313.5** | **264** | 三 head 驻留，GVA=3 完整覆盖一个 hk，Stage 轮次内增加可交叠的 head；存在 HV 尾组和 GVA=2/4 跨 hk 的负载、搬运代价 |
-| 4 | 418 | 352 | UB 超预算。即使去掉全部 A_prime 出口槽，其他独立驻留数据 386 KB，仍超物理 384 KB |
+核间按 (chunk, hk) 轮转，核内按最多三个 hv 分轮，所有轮共用一对 L1 Q/K。GVA=1、2、3 各需一轮，GVA=4 为 3+1，GVA=16 为五轮 3 加一轮 1。每轮都独立发布、消费 ROUND_DONE。仅任务首个 hv 搬入 Q/K，最后一个 hv 的 QH 读完才释放，QK 矩阵乘仍按 hv 执行。
 
-对 GVA=5–16 同样按 hv 每三个分组。组内每个 hk 搬一次 Q/K，相邻组再次引用同一个 hk 时重新搬入。以 HK=1、HV=16 为例，六个工作项各自加载一对 Q/K，最后一组只有 hv=15。
+| B / T / HK / HV，BT=64 | 64 个核组下的任务与取舍 |
+| --- | --- |
+| 1 / 262144 / 2 / 4 | 8192 个任务，每核 128 轮，每轮 2 个 hv，每核从原来的 128 或 384 份均衡为 256 份 |
+| 4 / 512 / 2 / 8 | 64 个任务，每核一个 3+1 任务，共 4 份 |
+| 1 / 8192 / 8 / 32 | 1024 个任务，每核 16 个 3+1 任务，仍为 64 份。每核从 22 轮增加至 32 轮，Q/K 搬入从每 chunk 16 对降至 8 对 |
 
-选择 N=3 作为首版静态方案。L1 按 3 个不同 hk 的最坏情况预算。N=4 若要成立，需改变 A_raw/O_s_prime/O_l/gate 的同时驻留关系与流水。N=2/3 对照时用 `ceil(Nwork/blockDim)` 和末波活跃核数衡量并行度，结合不同 GVA 的 Q/K 重复搬运、单 Vector 串行工作和组间等待分析。当前没有设备数据可判定最快 N。
+三槽占用 313.5 KiB UB，四槽需要 418 KiB，超过物理预算。任务数少于核数时有空核，GVA 较大时同一 hk 的各轮串行。尾轮开销与 Q/K 复用收益需要在 A6 实测。
 
 ## 7. 实现位置与验收
 
@@ -193,6 +193,6 @@ S3 在下三角内执行 Mul，乘后用 Select 写零，再转 BF16。无效 A_
 有效域不改变 A5 的指数、舍入和累加顺序；任意有限 g 并不保证指数有限，输入值域沿用现有用例，不能宣称全值域精度。
 gScratch 的 BF16 输入先加载到寄存器再扩展到 FP32，扩展结果写回该槽，尾行显式归零；每槽 V_MTE2 free 防止下一工作项提前覆盖。
 Q/K free 在该 hk 最后一次 QH 的 MTE1 后归还；H/V 共享事件顺序复用；AB/C 的初始 free 在退出时全部 drain。
-AIC 和 AIV 用同一工作项迭代器解析 chunk、起始 hv 和有效 head 数。当前组 S1 读完各自的 gScratch 后，AIV 的 MTE2 即可预取下一组的 g，与本组 S3/S5 重叠。ROUND_DONE 由本组最后一笔输出 MTE3 发布，AIC 可预取下一组首个 Q/K/H，在首个 S2 的 L1→L0 前或退出时消费该信号。
+AIC 和 AIV 用同一工作项迭代器解析 chunk、起始 hv 和有效 head 数。当前组 S1 读完各自的 gScratch 后，AIV 的 MTE2 即可预取下一组的 g，与本组 S3/S5 重叠。ROUND_DONE 由本组最后一笔输出 MTE3 发布，AIC 可预取下一组首个 H 和新任务的 Q/K，在首个 S2 的 L1→L0 前或退出时消费该信号。
 
 兼容路径最后按实际使用过的 streamId 收回 vec2Done，不能假定单任务使用 slot 0；scheduler 初始 currStage=1。公共 block_mmad 的 CopyL0CToDst 选择为 9201 补齐，3510/2201 保持原分支。

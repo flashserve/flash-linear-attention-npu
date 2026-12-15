@@ -93,53 +93,29 @@ public:
 
     __aicore__ inline void Process(uint32_t coreIdx, uint32_t coreNum)
     {
-        ChunkFwdOChunkLoc loc;
-        const uint32_t headGroupNum = ChunkFwdOHeadGroupNum(tiling_);
-        const uint32_t groupTaskNum = static_cast<uint32_t>(tiling_.chunkNum) * headGroupNum;
+        ChunkFwdOHeadRound round{coreIdx};
         bool stage5GroupPending = false;
-        for (uint32_t groupTaskIdx = coreIdx; groupTaskIdx < groupTaskNum; groupTaskIdx += coreNum) {
-            const uint32_t loopIdx = groupTaskIdx / headGroupNum;
-            const uint32_t headGroupIdx = groupTaskIdx % headGroupNum;
-            const int64_t hvBase = static_cast<int64_t>(headGroupIdx) * tiling_.taskGroupSize;
-            ChunkFwdOResolveChunkLoc(cuSeqlens_, chunkOffsets_, tiling_, loopIdx, loc);
-            if (loc.chunkLen == 0U) {
-                continue;
-            }
-            const int64_t remaining = tiling_.vNumHead - hvBase;
-            const int64_t taskCount = remaining < tiling_.taskGroupSize ? remaining : tiling_.taskGroupSize;
-            // Stage 2: load Q/K/H, compute QK/QH, and publish every HEAD to Stage 3.
+        while (round.Next(tiling_, coreNum, cuSeqlens_, chunkOffsets_)) {
+            const auto &loc = round.loc;
             if ASCEND_IS_AIC {
-                for (int64_t headOffset = 0; headOffset < taskCount; ++headOffset) {
-                    const int64_t hv = hvBase + headOffset;
-                    const int64_t hk = hv / tiling_.hvPerHk;
-                    const int64_t firstHvForHk = hk * tiling_.hvPerHk;
-                    const int64_t firstHvInGroup = firstHvForHk < hvBase ? hvBase : firstHvForHk;
-                    const uint32_t qkL1Slot = static_cast<uint32_t>(firstHvInGroup - hvBase);
-                    const bool loadQK = hv == firstHvInGroup;
-                    const uint32_t localSlot = static_cast<uint32_t>(headOffset);
-                    const bool releaseQK = headOffset + 1 == taskCount ||
-                        (hv + 1) / tiling_.hvPerHk != hk;
+                for (uint32_t slot = 0; slot < round.count; ++slot) {
+                    const int64_t hv = round.hvBase + slot;
+                    const bool loadQK = round.first && slot == 0;
+                    const bool releaseQK = round.last && slot + 1 == round.count;
                     if (tiling_.stateVFirst != 0) {
-                        ProcessStage2Head<true>(loc, hk, hv, localSlot, qkL1Slot,
-                                                static_cast<uint32_t>(headOffset), loadQK, releaseQK,
-                                                stage5GroupPending && headOffset == 0);
+                        ProcessStage2Head<true>(loc, round.hk, hv, slot, loadQK, releaseQK, stage5GroupPending);
                     } else {
-                        ProcessStage2Head<false>(loc, hk, hv, localSlot, qkL1Slot,
-                                                 static_cast<uint32_t>(headOffset), loadQK, releaseQK,
-                                                 stage5GroupPending && headOffset == 0);
+                        ProcessStage2Head<false>(loc, round.hk, hv, slot, loadQK, releaseQK, stage5GroupPending);
                     }
-                    if (headOffset == 0) {
-                        stage5GroupPending = false;
-                    }
+                    stage5GroupPending = false;
                 }
 
                 // Stage 4: keep one V head ahead so that the next GM-to-L1
                 // transfer can overlap the current head's L1-to-L0/MMAD work.
                 const uint32_t mActual = static_cast<uint32_t>(loc.chunkLen);
-                const uint32_t stage4TaskCount = static_cast<uint32_t>(taskCount);
-                for (uint32_t loadHead = 0U; loadHead < stage4TaskCount; ++loadHead) {
+                for (uint32_t loadHead = 0U; loadHead < round.count; ++loadHead) {
                     const TEventID vEvent = L1Event(kL1ResidentHeadCount + loadHead);
-                    const int64_t vOffset = ChunkFwdOVOOffset(tiling_, loc, hvBase + loadHead);
+                    const int64_t vOffset = ChunkFwdOVOOffset(tiling_, loc, round.hvBase + loadHead);
                     auto layoutVGm = tla::MakeLayout<Element, LayoutRM>(kBt, kV);
                     auto tensorVGm = tla::MakeTensor(vGm_[vOffset], layoutVGm, Catlass::Arch::PositionGM{});
                     auto blockV = GetTile(tensorVGm, tla::MakeCoord(0, 0), tla::MakeShape(mActual, kV));
@@ -159,18 +135,13 @@ public:
 
                     const uint32_t computeHead = loadHead - 1U;
                     WaitCrossCoreFlag<PIPE_MTE1>(CHUNK_FWD_O_APRIME_READY + computeHead);
-                    const uint32_t localSlot = computeHead;
-                    ProcessStage4Head(loc, localSlot,
-                                      computeHead);
+                    ProcessStage4Head(loc, computeHead);
                 }
 
-                if (stage4TaskCount > 0U) {
-                    const uint32_t computeHead = stage4TaskCount - 1U;
-                    WaitCrossCoreFlag<PIPE_MTE1>(CHUNK_FWD_O_APRIME_READY + computeHead);
-                    const uint32_t localSlot = computeHead;
-                    ProcessStage4Head(loc, localSlot, computeHead);
-                    stage5GroupPending = true;
-                }
+                const uint32_t lastSlot = round.count - 1U;
+                WaitCrossCoreFlag<PIPE_MTE1>(CHUNK_FWD_O_APRIME_READY + lastSlot);
+                ProcessStage4Head(loc, lastSlot);
+                stage5GroupPending = true;
             }
         }
         if ASCEND_IS_AIC {
@@ -218,12 +189,10 @@ private:
         return static_cast<TEventID>(kL1EventBase + eventIdx);
     }
 
-    __aicore__ inline void ProcessStage4Head(const ChunkFwdOChunkLoc &loc,
-                                             uint32_t localSlot,
-                                             uint32_t headOffset)
+    __aicore__ inline void ProcessStage4Head(const ChunkFwdOChunkLoc &loc, uint32_t localSlot)
     {
         const uint32_t mActual = static_cast<uint32_t>(loc.chunkLen);
-        const TEventID vEvent = L1Event(kL1ResidentHeadCount + headOffset);
+        const TEventID vEvent = L1Event(kL1ResidentHeadCount + localSlot);
 
         // A-prime and V are already resident in L1.
         using LayoutTagL1A = typename TileCopyAV::LayoutTagL1A;
@@ -234,9 +203,9 @@ private:
         using CopyL1ToL0B = typename TileCopyAV::CopyL1ToL0B;
         using TileMmad = Catlass::Gemm::Tile::TileMmadTla<ArchTag, Element, LayoutTagL1A>;
         LocalTensor<Element> l1APrime =
-            resource_.l1Buf.template GetBufferByByte<Element>(ChunkFwdOL1APrimeOffset(headOffset));
+            resource_.l1Buf.template GetBufferByByte<Element>(ChunkFwdOL1APrimeOffset(localSlot));
         LocalTensor<Element> l1V =
-            resource_.l1Buf.template GetBufferByByte<Element>(ChunkFwdOL1VOffset(headOffset));
+            resource_.l1Buf.template GetBufferByByte<Element>(ChunkFwdOL1VOffset(localSlot));
         auto layoutL1APrime = tla::MakeLayout<Element, LayoutTagL1A>(kBt, kBt);
         auto layoutL1V = tla::MakeLayout<Element, LayoutTagL1B>(kBt, kV);
         auto tensorL1APrime = tla::MakeTensor(l1APrime, layoutL1APrime, Catlass::Arch::PositionL1{});
@@ -318,8 +287,7 @@ private:
 
     template <bool StateVFirst>
     __aicore__ inline void ProcessStage2Head(const ChunkFwdOChunkLoc &loc, int64_t hk, int64_t hv,
-                                             uint32_t localSlot,
-                                             uint32_t qkL1Slot, uint32_t hL1Slot, bool loadQK, bool releaseQK,
+                                             uint32_t localSlot, bool loadQK, bool releaseQK,
                                              bool waitPreviousStage5)
     {
         using HLayout = std::conditional_t<StateVFirst, LayoutCM, LayoutRM>;
@@ -327,8 +295,9 @@ private:
                                                                   Element, LayoutRM>;
         const uint32_t m = kBt;
         const uint32_t mActual = static_cast<uint32_t>(loc.chunkLen);
+        constexpr uint32_t qkL1Slot = 0U;
         const TEventID qkEvent = L1Event(qkL1Slot);
-        const TEventID hEvent = L1Event(kL1ResidentHeadCount + hL1Slot);
+        const TEventID hEvent = L1Event(kL1ResidentHeadCount + localSlot);
 
         // Load Q and K once for all GVA HEADs that share the same HK in this group.
         if (loadQK) {
@@ -367,7 +336,7 @@ private:
         auto blockH = GetTile(tensorHGm, tla::MakeCoord(0, 0), tla::MakeShape(kK, kV));
         using CopyGmToL1H = typename TileCopyQH::template CopyGmToL1B<decltype(blockH)>;
         LocalTensor<Element> l1H =
-            resource_.l1Buf.template GetBufferByByte<Element>(ChunkFwdOL1HOffset(hL1Slot));
+            resource_.l1Buf.template GetBufferByByte<Element>(ChunkFwdOL1HOffset(localSlot));
         auto layoutL1H = tla::MakeLayout<Element, LayoutTagL1H>(kK, kV);
         auto tensorL1H = tla::MakeTensor(l1H, layoutL1H, Catlass::Arch::PositionL1{});
         CopyGmToL1H{}(tensorL1H, blockH);
