@@ -277,7 +277,8 @@ public:
 
     __aicore__ inline void Init(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR h, GM_ADDR g,
         GM_ADDR cu_seqlens, GM_ADDR chunk_offsets, GM_ADDR o, const GDN::ChunkFwdOTilingData *tilingData, GM_ADDR user,
-        GM_ADDR rawQk = nullptr) {
+        GM_ADDR rawQk = nullptr, uint32_t firstChunk = 0, uint32_t chunkCount = 0,
+        uint32_t firstCore = 0) {
 
         shapeBatch = tilingData->shapeBatch;
         seqlen = tilingData->seqlen;
@@ -312,11 +313,11 @@ public:
         gmMask.SetGlobalBuffer((__gm__ ElementMask *)(user + maskWorkspaceOffset));
 
         if ASCEND_IS_AIC {
-            cubeBlockScheduler.Init(cu_seqlens, chunk_offsets, tilingData);
+            cubeBlockScheduler.Init(cu_seqlens, chunk_offsets, tilingData, firstChunk, chunkCount, firstCore);
         }
 
         if ASCEND_IS_AIV {
-            vecBlockScheduler.Init(cu_seqlens, chunk_offsets, tilingData);
+            vecBlockScheduler.Init(cu_seqlens, chunk_offsets, tilingData, firstChunk, chunkCount, firstCore);
         }
     }
 

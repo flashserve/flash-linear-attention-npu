@@ -69,14 +69,17 @@ struct PhysicalOQkInputLayout : Catlass::Gemm::Kernel::GDNFwdOHeadMajorQkLayout 
 template <bool QTokenMajor, bool KTokenMajor>
 __aicore__ inline void RunPhysicalO(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR user,
                                    GM_ADDR q, GM_ADDR k, GM_ADDR cu, GM_ADDR indices,
-                                   GM_ADDR output, const GDN::ChunkFwdOTilingData &local)
+                                   GM_ADDR output, const GDN::ChunkFwdOTilingData &local,
+                                   uint32_t firstChunk = 0, uint32_t chunkCount = 0,
+                                   uint32_t firstCore = 0, GM_ADDR scratchOverride = nullptr)
 {
     using InputLayout = PhysicalOQkInputLayout<QTokenMajor, KTokenMajor>;
     static_assert(kChunkSize == 32, "FlashGDN O uses the same BT32 chunk indices as H");
     Catlass::Gemm::Kernel::GDNFwdOKernel<bfloat16_t, float, float, true, InputLayout, true, 32> kernel;
     kernel.Init(q, k, user + t.vNewOffset, user + t.hOffset,
                 user + t.gCumsumOffset, t.isVarlen ? cu : nullptr, t.isVarlen ? indices : nullptr, output,
-                &local, user + t.scratchOffset, user + t.qkRawOffset);
+                &local, scratchOverride != nullptr ? scratchOverride : user + t.scratchOffset,
+                user + t.qkRawOffset, firstChunk, chunkCount, firstCore);
     kernel.Process();
 }
 

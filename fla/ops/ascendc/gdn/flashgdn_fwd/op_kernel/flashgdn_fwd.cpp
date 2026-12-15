@@ -111,7 +111,8 @@ __aicore__ inline void PrepareFullDomain(const __gm__ FlashGdnFwdTilingData &t, 
 
 __aicore__ inline void OutputFullDomain(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR user,
                                       GM_ADDR q, GM_ADDR k, GM_ADDR cu, GM_ADDR indices,
-                                      GM_ADDR output)
+                                      GM_ADDR output, uint32_t firstChunk = 0, uint32_t chunkCount = 0,
+                                      uint32_t firstCore = 0, GM_ADDR scratchOverride = nullptr)
 {
     GDN::ChunkFwdOTilingData local{};
     static_assert(sizeof(local) % sizeof(uint32_t) == 0, "Copy native O tiling in complete words");
@@ -120,18 +121,18 @@ __aicore__ inline void OutputFullDomain(const __gm__ FlashGdnFwdTilingData &t, G
     for (uint32_t i = 0; i < sizeof(local) / sizeof(uint32_t); ++i) destination[i] = source[i];
     const uint64_t qkLayout = t.tokenMajorMask & 3;
     if (qkLayout == 3) {
-        RunPhysicalO<true, true>(t, user, q, k, cu, indices, output, local);
+        RunPhysicalO<true, true>(t, user, q, k, cu, indices, output, local, firstChunk, chunkCount, firstCore, scratchOverride);
         return;
     }
     if (qkLayout == 1) {
-        RunPhysicalO<true, false>(t, user, q, k, cu, indices, output, local);
+        RunPhysicalO<true, false>(t, user, q, k, cu, indices, output, local, firstChunk, chunkCount, firstCore, scratchOverride);
         return;
     }
     if (qkLayout == 2) {
-        RunPhysicalO<false, true>(t, user, q, k, cu, indices, output, local);
+        RunPhysicalO<false, true>(t, user, q, k, cu, indices, output, local, firstChunk, chunkCount, firstCore, scratchOverride);
         return;
     }
-    RunPhysicalO<false, false>(t, user, q, k, cu, indices, output, local);
+    RunPhysicalO<false, false>(t, user, q, k, cu, indices, output, local, firstChunk, chunkCount, firstCore, scratchOverride);
 }
 
 // 原生 H 只调度非空序列。保持空序列的 FP32 末态，普通输入由 host 标志直接跳过。
@@ -179,6 +180,45 @@ __aicore__ inline void StoreEmptyStates(const __gm__ FlashGdnFwdTilingData &t, G
     }
 }
 
+// 仅对全体链等长且一轮可容纳的域。每个物理组在同一轮发布相同前缀。
+// 预留 KDecay 为空，原 H 使用 VWork、VUpdate 的 hi/lo 和 HWork。
+// 将 O 整段实际工作区的第一个槽平移到该空段，保留全物理核步长。
+struct OutputPrefix {
+    uint32_t firstCore{0};
+    uint32_t count{0};
+    uint32_t total{0};
+    uint64_t shift{0};
+};
+
+__aicore__ inline OutputPrefix PlanOutputPrefix(const __gm__ FlashGdnFwdTilingData &t)
+{
+    OutputPrefix p{};
+    if (t.isVarlen || t.stageLimit != 0) return p;
+    const uint64_t chains = t.batch * t.valueHeads;
+    const uint64_t cores = t.cubeCores;
+    const uint64_t active = chains <= cores ? chains : (chains + 1) / 2;
+    if (active >= cores) return p;
+    const uint64_t idle = cores - active;
+    const uint64_t chunks = (t.tokens + kChunkSize - 1) / kChunkSize;
+    // 让少量空闲组处理的前缀块数与其可用吞吐成比例，后缀一定非空。
+    const uint64_t prefix = chunks * idle / (cores + idle);
+    if (prefix == 0) return p;
+    const auto &h = t.hTiling;
+    const auto &o = t.oTiling;
+    if (o.vWorkspaceOffset < 0 || o.maskWorkspaceOffset < o.vWorkspaceOffset ||
+        h.kDecayWorkspaceOffset < o.vWorkspaceOffset || h.hWorkspaceOffset < h.kDecayWorkspaceOffset ||
+        static_cast<uint64_t>(h.hWorkspaceOffset) > t.scratchBytes) return p;
+    const uint64_t slotBytes = static_cast<uint64_t>(h.hWorkspaceOffset - h.kDecayWorkspaceOffset);
+    const uint64_t maskEnd = static_cast<uint64_t>(o.maskWorkspaceOffset - o.vWorkspaceOffset) +
+                             kChunkSize * kChunkSize * sizeof(float);
+    if (maskEnd > slotBytes) return p;
+    p.firstCore = static_cast<uint32_t>(active);
+    p.count = static_cast<uint32_t>(prefix);
+    p.total = static_cast<uint32_t>(chunks);
+    p.shift = static_cast<uint64_t>(h.kDecayWorkspaceOffset - o.vWorkspaceOffset);
+    return p;
+}
+
 __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta,
                           GM_ADDR cuSeqlens, GM_ADDR initialState, GM_ADDR indices, GM_ADDR output,
                           GM_ADDR finalState, GM_ADDR workspace, GM_ADDR tiling)
@@ -207,11 +247,22 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR b
     FinishStage();
     if (t.hasEmptySequences) StoreEmptyStates(t, cuSeqlens, initialState, finalState);
     GM_ADDR betaForH = (t.tokenMajorMask & 16) ? user + t.betaOffset : beta;
+    const OutputPrefix prefix = PlanOutputPrefix(t);
     StateFullDomain(t, user, k, vForPrepare, betaForH, t.tokenMajorMask & ~copies & ~uint64_t{16},
-                    cuSeqlens, indices, initialState, finalState);
+                    cuSeqlens, indices, initialState, finalState, prefix.count);
     if (t.stageLimit == 2) { AscendC::PipeBarrier<PIPE_ALL>(); return; }
+    if (prefix.count) {
+        uint32_t group = AscendC::GetBlockIdx();
+        if ASCEND_IS_AIV { group /= AscendC::GetSubBlockNum(); }
+        if (group >= prefix.firstCore) {
+            // 本组已完成 H 事件回收，其他组的状态仍在各自 UB 中。
+            AscendC::PipeBarrier<PIPE_ALL>();
+            OutputFullDomain(t, user, q, k, cuSeqlens, indices, output, 0, prefix.count,
+                             prefix.firstCore, user + t.scratchOffset + prefix.shift);
+        }
+    }
     FinishStage();
-    OutputFullDomain(t, user, q, k, cuSeqlens, indices, output);
+    OutputFullDomain(t, user, q, k, cuSeqlens, indices, output, prefix.count, prefix.total - prefix.count);
     // 无后续共享 workspace 消费者；保留本核退休，内核完成负责全部物理核的完成。
     AscendC::PipeBarrier<PIPE_ALL>();
 }

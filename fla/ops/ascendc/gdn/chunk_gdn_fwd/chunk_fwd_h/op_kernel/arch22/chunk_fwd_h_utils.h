@@ -2143,7 +2143,7 @@ public:
         }
     }
     
-    __aicore__ inline void Process() {
+    __aicore__ inline void Process(uint32_t publishChunks = 0) {
 
         if ASCEND_IS_AIC {
             uint32_t coreNum = AscendC::GetBlockNum();
@@ -2168,89 +2168,26 @@ public:
             AscendC::SyncAll<false>();    
             uint32_t currStage = 0; // 0: C1, 1: C2
             blockMmadWH.preSetFlags();
+            if constexpr (VDECAY_RESIDUAL_) {
+                if (publishChunks != 0) {
+                    // 调用方保证定长、只有一批状态链且P小于每条链的chunk数。
+                    // 闲核跳过计算，仍与全部活跃核共同到达这一次发布同步。
+                    if (cubeBlockScheduler.isRunning) {
+                        for (uint32_t published = 0; published < publishChunks; ++published) {
+                            ProcessCubeStage1(blockMmadWH, wLayout, hLayout, vLayout);
+                            ProcessCubeStage2(blockMmadKV, blockMmadKVVFirst, kLayout, vworkLayout, hworkLayout, kStride);
+                        }
+                    }
+                    // SDK mixed SyncAll使用flag 11/12/13，独立于H业务flag 0..4。
+                    // PIPE_ALL排空H/Vnew写回；常驻FP32 state和本地信用继续保留。
+                    AscendC::SyncAll<false>();
+                }
+            }
             while (cubeBlockScheduler.isRunning) {
                 if (currStage == 0) {
-                    /* C1: v_work = w @ h[i] */                    
-                    cubeBlockScheduler.InitTasks();
-                    for (uint32_t i = 0; i < PING_PONG_STAGES; ++i) {
-                        const auto& stream = cubeBlockScheduler.GetStream(i);
-                        if (cubeBlockScheduler.StreamIsDone(stream)) {
-                            continue;
-                        }
-
-                        const GDNFwdHOffsets& cube1Offsets = cubeBlockScheduler.GetCurTaskOffsets(stream);
-                        int64_t cube1OffsetW = cube1Offsets.wOffset;
-                        int64_t cube1OffsetH = cube1Offsets.hSrcOffset;
-                        int64_t cube1OffsetVwork = cube1Offsets.vWorkOffset;
-                        auto tensorW = tla::MakeTensor(gmW[cube1OffsetW], wLayout, Catlass::Arch::PositionGM{});
-                        auto tensorH = tla::MakeTensor(gmH[cube1OffsetH], hLayout, Catlass::Arch::PositionGM{});
-                        auto tensorV = tla::MakeTensor(gmVWorkspace[cube1OffsetVwork], vLayout, Catlass::Arch::PositionGM{});
-                        GemmCoord cube1Shape {cube1Offsets.blockTokens, vHeadDim, kHeadDim};
-                        auto tensorBlockW = GetTile(tensorW, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.k()));
-                        auto tensorBlockH = GetTile(tensorH, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.k(), cube1Shape.n()));
-                        auto tensorBlockV = GetTile(tensorV, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.n()));
-                        // vec2Done 保证同流上一迭代 V2 的 h 写/读完成，按槽位（流）
-                        // 配对而非按 i：流迁移换 i 后按 i 等待会漏等，读写 h 竞态。
-                        blockMmadWH(tensorBlockW, tensorBlockH, tensorBlockV, cube1Shape, cubeBlockScheduler.vec2Done[cubeBlockScheduler.GetStreamSlot(i)]);
-                        Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(cubeBlockScheduler.cube1Done);
-                    }
+                    ProcessCubeStage1(blockMmadWH, wLayout, hLayout, vLayout);
                 } else {
-                    /* C2: h[i+1] = k.T @ v_work */
-                    for (uint32_t i = 0; i < PING_PONG_STAGES; ++i) {
-                        const auto& stream = cubeBlockScheduler.GetStream(i);
-                        if (cubeBlockScheduler.StreamIsDone(stream)) {
-                            continue;
-                        }
-                        const GDNFwdHOffsets& cube2Offsets = cubeBlockScheduler.GetCurTaskOffsets(stream);
-
-                        if (cubeBlockScheduler.NeedProcessStage2(stream)) {
-                            // step 3: h[i+1] = k.T @ v_work
-                            int64_t cube2OffsetK = cube2Offsets.wkOffset;
-                            if (layout_ == GDN::FwdHLayout::BSND) {
-                                const uint64_t token = static_cast<uint64_t>(stream.shapeBatchIdx) *
-                                    cubeBlockScheduler.totalTokens + stream.tokenOffset +
-                                    static_cast<uint64_t>(stream.chunkIdx) * chunkSize;
-                                cube2OffsetK = (token * kNumHead + stream.kHeadIdx) * kHeadDim;
-                            }
-                            int64_t cube2OffsetVwork = cube2Offsets.vWorkOffset;
-                            int64_t cube2OffsetH = cube2Offsets.hWorkOffset;
-                            auto tensorHwork = tla::MakeTensor(gmHWorkspace[cube2OffsetH], hworkLayout, Catlass::Arch::PositionGM{});
-                            if constexpr (STATE_V_FIRST_) {
-                                // 等价转置式：(k^T@v)^T = v^T@k，A/B 换视角后 L0C 直接
-                                // 产出物理 [V,K] 零转置开销。A=Vwork 依赖 V1 输出，
-                                // 用等待前置变体 BlockMmadKVVFirst 保证 A 读序。
-                                auto vworkALayout = tla::MakeLayout<ElementV, Catlass::layout::ColumnMajor>(vHeadDim, chunkSize);
-                                auto tensorVworkA = tla::MakeTensor(gmVUpdateWorkspace[cube2OffsetVwork], vworkALayout, Catlass::Arch::PositionGM{});
-                                auto kRowLayout = tla::MakeLayout<ElementK, Catlass::layout::RowMajor>(chunkSize, kStride);
-                                auto tensorKRow = tla::MakeTensor(gmK[cube2OffsetK], kRowLayout, Catlass::Arch::PositionGM{});
-                                GemmCoord cube2ShapeV{vHeadDim, kHeadDim, cube2Offsets.blockTokens};
-                                auto tensorBlockA = GetTile(tensorVworkA, tla::MakeCoord(0, 0), tla::MakeShape(cube2ShapeV.m(), cube2ShapeV.k()));
-                                auto tensorBlockB = GetTile(tensorKRow, tla::MakeCoord(0, 0), tla::MakeShape(cube2ShapeV.k(), cube2ShapeV.n()));
-                                auto tensorBlockHwork = GetTile(tensorHwork, tla::MakeCoord(0, 0), tla::MakeShape(cube2ShapeV.m(), cube2ShapeV.n()));
-                                blockMmadKVVFirst(tensorBlockA, tensorBlockB, tensorBlockHwork, cube2ShapeV, cubeBlockScheduler.vec1Done);
-                            } else {
-                                auto tensorK = tla::MakeTensor(gmK[cube2OffsetK], kLayout, Catlass::Arch::PositionGM{});
-                                auto tensorVwork = tla::MakeTensor(gmVUpdateWorkspace[cube2OffsetVwork], vworkLayout, Catlass::Arch::PositionGM{});
-                                GemmCoord cube2Shape{kHeadDim, vHeadDim, cube2Offsets.blockTokens};
-                                auto tensorBlockK = GetTile(tensorK, tla::MakeCoord(0, 0), tla::MakeShape(cube2Shape.m(), cube2Shape.k()));
-                                auto tensorBlockVwork = GetTile(tensorVwork, tla::MakeCoord(0, 0), tla::MakeShape(cube2Shape.k(), cube2Shape.n()));
-                                auto tensorBlockHwork = GetTile(tensorHwork, tla::MakeCoord(0, 0), tla::MakeShape(cube2Shape.m(), cube2Shape.n()));
-                                if constexpr (VDECAY_RESIDUAL_) {
-                                    auto tensorLo = tla::MakeTensor(gmVUpdateResidualWorkspace[cube2OffsetVwork],
-                                        vworkLayout, Catlass::Arch::PositionGM{});
-                                    auto tensorBlockLo = GetTile(tensorLo, tla::MakeCoord(0, 0),
-                                        tla::MakeShape(cube2Shape.k(), cube2Shape.n()));
-                                    blockMmadKV.MultiplyVDecayResidual(tensorBlockK, tensorBlockVwork, tensorBlockLo,
-                                        tensorBlockHwork, cube2Shape, cubeBlockScheduler.vec1Done);
-                                } else {
-                                    blockMmadKV(tensorBlockK, tensorBlockVwork, tensorBlockHwork, cube2Shape, cubeBlockScheduler.vec1Done);
-                                }
-                            }
-                        } else {
-                            Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec1Done);
-                        }
-                        Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(cubeBlockScheduler.cube2Done);
-                    }
+                    ProcessCubeStage2(blockMmadKV, blockMmadKVVFirst, kLayout, vworkLayout, hworkLayout, kStride);
                 }
                 currStage ^= 0x01;
             }
@@ -2371,128 +2308,26 @@ public:
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3 + pongBaseEvent);
 
             uint32_t currStage = 0; // 0: V1, 1: V2
+            if constexpr (VDECAY_RESIDUAL_) {
+                if (publishChunks != 0) {
+                    // 调用方保证定长、只有一批状态链且P小于每条链的chunk数。
+                    // 闲核跳过计算，仍与全部活跃核共同到达这一次发布同步。
+                    if (vecBlockScheduler.isRunning) {
+                        for (uint32_t published = 0; published < publishChunks; ++published) {
+                            ProcessVectorStage1(epilogueGDNFwdHVnew, betaRowStride);
+                            ProcessVectorStage2(epilogueGDNFwdHUpdate);
+                        }
+                    }
+                    // SDK mixed SyncAll使用flag 11/12/13，独立于H业务flag 0..4。
+                    // PIPE_ALL排空H/Vnew写回；常驻FP32 state和本地信用继续保留。
+                    AscendC::SyncAll<false>();
+                }
+            }
             while (vecBlockScheduler.isRunning) {
                 if (currStage == 0) {
-                    /* V1:
-                     * gmV = gmU - gmVWorkspace
-                     * g_buf = gmG[-1] - gmG
-                     * g_buf = exp(g_buf)
-                     * gmVWorkspace = g_buf * gmV
-                     */
-                    vecBlockScheduler.InitTasks();
-                    if constexpr (VDECAY_RESIDUAL_) {
-                        // 两链输入的 DMA 均先于任一链的 C1 等待。使用槽号取 UB，
-                        // 调度器压缩/迁移流下标时仍与 scratch/event 保持同一代次。
-                        for (uint32_t i = 0; i < PING_PONG_STAGES; ++i) {
-                            const auto& stream = vecBlockScheduler.GetStream(i);
-                            if (vecBlockScheduler.StreamIsDone(stream)) continue;
-                            const auto& offsets = vecBlockScheduler.GetCurTaskOffsets(stream);
-                            // 首块和换链由此处引导。同链后续块已在上一次 V1 末尾下发。
-                            if (!offsets.isInitialState) continue;
-                            const uint64_t localToken = stream.tokenOffset +
-                                static_cast<uint64_t>(stream.chunkIdx) * chunkSize;
-                            const uint64_t flatToken = static_cast<uint64_t>(stream.shapeBatchIdx) *
-                                vecBlockScheduler.totalTokens + localToken;
-                            const uint64_t headRow = (static_cast<uint64_t>(stream.shapeBatchIdx) *
-                                vNumHead + stream.vHeadIdx) * vecBlockScheduler.totalTokens + localToken;
-                            const bool vTokenMajor = (residualLayoutMask_ & 4) != 0;
-                            const bool betaTokenMajor = (residualLayoutMask_ & 16) != 0;
-                            GM_ADDR rawV = rawVInput_ +
-                                (vTokenMajor ? flatToken * vNumHead + stream.vHeadIdx : headRow) *
-                                vHeadDim * sizeof(INPUT_TYPE);
-                            GM_ADDR effectiveBeta = effectiveBetaInput_ +
-                                (betaTokenMajor ? flatToken * vNumHead + stream.vHeadIdx : headRow) * sizeof(float);
-                            const uint64_t vRowStride =
-                                (vTokenMajor ? vNumHead : 1) * static_cast<uint64_t>(vHeadDim);
-                            epilogueGDNFwdHVnew.PrefetchInputs(gmG[offsets.gOffset], gmU[offsets.uvOffset],
-                                offsets.blockTokens, vHeadDim, vecBlockScheduler.GetStreamSlot(i) == 0,
-                                rawV, effectiveBeta, vRowStride, betaRowStride);
-                        }
-                    }
-                    for (uint32_t i = 0; i < PING_PONG_STAGES; ++i) {
-                        const auto& stream = vecBlockScheduler.GetStream(i);
-                        if (vecBlockScheduler.StreamIsDone(stream)) {
-                            continue;
-                        }
-                        const GDNFwdHOffsets& vec1Offsets = vecBlockScheduler.GetCurTaskOffsets(stream);
-                        GM_ADDR rawV = nullptr;
-                        GM_ADDR effectiveBeta = nullptr;
-                        GM_ADDR vDecayResidualOutput = nullptr;
-                        uint64_t vRowStride = 0;
-                        if constexpr (U_DIAGONAL_CORRECTION_) {
-                            const uint64_t localToken = stream.tokenOffset +
-                                static_cast<uint64_t>(stream.chunkIdx) * chunkSize;
-                            const uint64_t flatToken = static_cast<uint64_t>(stream.shapeBatchIdx) *
-                                vecBlockScheduler.totalTokens + localToken;
-                            const uint64_t headRow = (static_cast<uint64_t>(stream.shapeBatchIdx) *
-                                vNumHead + stream.vHeadIdx) * vecBlockScheduler.totalTokens + localToken;
-                            const bool vTokenMajor = (residualLayoutMask_ & 4) != 0;
-                            const bool betaTokenMajor = (residualLayoutMask_ & 16) != 0;
-                            rawV = rawVInput_ + (vTokenMajor ? flatToken * vNumHead + stream.vHeadIdx : headRow) *
-                                vHeadDim * sizeof(INPUT_TYPE);
-                            effectiveBeta = effectiveBetaInput_ +
-                                (betaTokenMajor ? flatToken * vNumHead + stream.vHeadIdx : headRow) * sizeof(float);
-                            vRowStride = (vTokenMajor ? vNumHead : 1) * static_cast<uint64_t>(vHeadDim);
-                        }
-                        if constexpr (VDECAY_RESIDUAL_) {
-                            vDecayResidualOutput = vDecayResidualBase_ +
-                                static_cast<uint64_t>(vec1Offsets.vWorkOffset) * sizeof(ElementV);
-                        }
-                        epilogueGDNFwdHVnew(
-                            gmV[vec1Offsets.uvOffset], gmVUpdateWorkspace[vec1Offsets.vWorkOffset],
-                            gmG[vec1Offsets.gOffset], gmU[vec1Offsets.uvOffset], gmVWorkspace[vec1Offsets.vWorkOffset],
-                            vec1Offsets.blockTokens, vHeadDim,
-                            vecBlockScheduler.cube1Done, vecBlockScheduler.vec1Done,
-                            // isPing 按槽位取（事件组/UB 组与 vWork 槽同键，
-                            // 防流迁移换组断链，见 GetStreamSlot 注释）
-                            vec1Offsets.isInitialState, storeFinalState,
-                            (vecBlockScheduler.GetStreamSlot(i) == 0),
-                            rawV, effectiveBeta, vRowStride, betaRowStride, vDecayResidualOutput
-                        );
-                        if constexpr (VDECAY_RESIDUAL_) {
-                            // 当前 V1 已归还 ID3。只跨当前递推链内的一个块，
-                            // 不预测下一条序列；V2 的 FP32 状态、门控和写回区保持独立。
-                            if (!vec1Offsets.isFinalState) {
-                                const uint64_t step = chunkSize;
-                                const uint64_t remaining = stream.batchTokens -
-                                    (static_cast<uint64_t>(stream.chunkIdx) + 1) * step;
-                                const uint32_t nextRows = static_cast<uint32_t>(remaining < step ? remaining : step);
-                                epilogueGDNFwdHVnew.PrefetchInputs(
-                                    gmG[vec1Offsets.gOffset + step], gmU[vec1Offsets.uvOffset + step * vHeadDim],
-                                    nextRows, vHeadDim, vecBlockScheduler.GetStreamSlot(i) == 0,
-                                    rawV + step * vRowStride * sizeof(INPUT_TYPE),
-                                    effectiveBeta + step * betaRowStride * sizeof(float), vRowStride, betaRowStride);
-                            }
-                        }
-                    }
+                    ProcessVectorStage1(epilogueGDNFwdHVnew, betaRowStride);
                 } else {
-                    /* V2: h[i+1] += h_work if i < num_chunks - 1 else None */
-                    for (uint32_t i = 0; i < PING_PONG_STAGES; ++i) {
-                        const auto& stream = vecBlockScheduler.GetStream(i);
-                        if (vecBlockScheduler.StreamIsDone(stream)) {
-                            continue;
-                        }
-                        const GDNFwdHOffsets& vec2Offsets = vecBlockScheduler.GetCurTaskOffsets(stream);
-
-                        if (vecBlockScheduler.NeedProcessStage2(stream)) {
-                            // step 4:  h[i+1] += h_work if i < num_chunks - 1 else None
-                            epilogueGDNFwdHUpdate(
-                                gmH[vec2Offsets.hDstOffset], gmFinalState[vec2Offsets.finalStateOffset],
-                                gmG[vec2Offsets.gOffset],
-                                gmH[vec2Offsets.hSrcOffset],
-                                gmHWorkspace[vec2Offsets.hWorkOffset],
-                                gmInitialState[vec2Offsets.finalStateOffset],
-                                vec2Offsets.blockTokens, kHeadDim, vHeadDim, vecBlockScheduler.cube2Done,
-                                // isPing 按槽位取（同 V1，防流迁移换组断链）
-                                vec2Offsets.isInitialState, vec2Offsets.isFinalState, storeFinalState, useInitialState,
-                                (vecBlockScheduler.GetStreamSlot(i) == 0)
-                            );
-                        } else {
-                            Arch::CrossCoreWaitFlag(vecBlockScheduler.cube2Done);
-                        }
-                        // 置位侧同 C1 等待侧按槽位配对（见 C1 处注释）
-                        Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vecBlockScheduler.vec2Done[vecBlockScheduler.GetStreamSlot(i)]);
-                    }
+                    ProcessVectorStage2(epilogueGDNFwdHUpdate);
                 }
                 currStage ^= 0x01;
             }
@@ -2515,6 +2350,228 @@ public:
 
         }
     }
+
+    template <class WLayout, class HLayout, class VLayout>
+    __aicore__ inline void ProcessCubeStage1(
+        BlockMmadWH& blockMmadWH, WLayout& wLayout, HLayout& hLayout, VLayout& vLayout)
+    {
+        /* C1: v_work = w @ h[i] */
+        cubeBlockScheduler.InitTasks();
+        for (uint32_t i = 0; i < PING_PONG_STAGES; ++i) {
+            const auto& stream = cubeBlockScheduler.GetStream(i);
+            if (cubeBlockScheduler.StreamIsDone(stream)) {
+                continue;
+            }
+
+            const GDNFwdHOffsets& cube1Offsets = cubeBlockScheduler.GetCurTaskOffsets(stream);
+            int64_t cube1OffsetW = cube1Offsets.wOffset;
+            int64_t cube1OffsetH = cube1Offsets.hSrcOffset;
+            int64_t cube1OffsetVwork = cube1Offsets.vWorkOffset;
+            auto tensorW = tla::MakeTensor(gmW[cube1OffsetW], wLayout, Catlass::Arch::PositionGM{});
+            auto tensorH = tla::MakeTensor(gmH[cube1OffsetH], hLayout, Catlass::Arch::PositionGM{});
+            auto tensorV = tla::MakeTensor(gmVWorkspace[cube1OffsetVwork], vLayout, Catlass::Arch::PositionGM{});
+            GemmCoord cube1Shape {cube1Offsets.blockTokens, vHeadDim, kHeadDim};
+            auto tensorBlockW = GetTile(tensorW, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.k()));
+            auto tensorBlockH = GetTile(tensorH, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.k(), cube1Shape.n()));
+            auto tensorBlockV = GetTile(tensorV, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.n()));
+            // vec2Done 保证同流上一迭代 V2 的 h 写/读完成，按槽位（流）
+            // 配对而非按 i：流迁移换 i 后按 i 等待会漏等，读写 h 竞态。
+            blockMmadWH(tensorBlockW, tensorBlockH, tensorBlockV, cube1Shape, cubeBlockScheduler.vec2Done[cubeBlockScheduler.GetStreamSlot(i)]);
+            Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(cubeBlockScheduler.cube1Done);
+        }
+    }
+
+    template <class KLayout, class VWorkLayout, class HWorkLayout>
+    __aicore__ inline void ProcessCubeStage2(
+        BlockMmadKV& blockMmadKV, BlockMmadKVVFirst& blockMmadKVVFirst,
+        KLayout& kLayout, VWorkLayout& vworkLayout, HWorkLayout& hworkLayout, uint32_t kStride)
+    {
+        /* C2: h[i+1] = k.T @ v_work */
+        for (uint32_t i = 0; i < PING_PONG_STAGES; ++i) {
+            const auto& stream = cubeBlockScheduler.GetStream(i);
+            if (cubeBlockScheduler.StreamIsDone(stream)) {
+                continue;
+            }
+            const GDNFwdHOffsets& cube2Offsets = cubeBlockScheduler.GetCurTaskOffsets(stream);
+
+            if (cubeBlockScheduler.NeedProcessStage2(stream)) {
+                // step 3: h[i+1] = k.T @ v_work
+                int64_t cube2OffsetK = cube2Offsets.wkOffset;
+                if (layout_ == GDN::FwdHLayout::BSND) {
+                    const uint64_t token = static_cast<uint64_t>(stream.shapeBatchIdx) *
+                        cubeBlockScheduler.totalTokens + stream.tokenOffset +
+                        static_cast<uint64_t>(stream.chunkIdx) * chunkSize;
+                    cube2OffsetK = (token * kNumHead + stream.kHeadIdx) * kHeadDim;
+                }
+                int64_t cube2OffsetVwork = cube2Offsets.vWorkOffset;
+                int64_t cube2OffsetH = cube2Offsets.hWorkOffset;
+                auto tensorHwork = tla::MakeTensor(gmHWorkspace[cube2OffsetH], hworkLayout, Catlass::Arch::PositionGM{});
+                if constexpr (STATE_V_FIRST_) {
+                    // 等价转置式：(k^T@v)^T = v^T@k，A/B 换视角后 L0C 直接
+                    // 产出物理 [V,K] 零转置开销。A=Vwork 依赖 V1 输出，
+                    // 用等待前置变体 BlockMmadKVVFirst 保证 A 读序。
+                    auto vworkALayout = tla::MakeLayout<ElementV, Catlass::layout::ColumnMajor>(vHeadDim, chunkSize);
+                    auto tensorVworkA = tla::MakeTensor(gmVUpdateWorkspace[cube2OffsetVwork], vworkALayout, Catlass::Arch::PositionGM{});
+                    auto kRowLayout = tla::MakeLayout<ElementK, Catlass::layout::RowMajor>(chunkSize, kStride);
+                    auto tensorKRow = tla::MakeTensor(gmK[cube2OffsetK], kRowLayout, Catlass::Arch::PositionGM{});
+                    GemmCoord cube2ShapeV{vHeadDim, kHeadDim, cube2Offsets.blockTokens};
+                    auto tensorBlockA = GetTile(tensorVworkA, tla::MakeCoord(0, 0), tla::MakeShape(cube2ShapeV.m(), cube2ShapeV.k()));
+                    auto tensorBlockB = GetTile(tensorKRow, tla::MakeCoord(0, 0), tla::MakeShape(cube2ShapeV.k(), cube2ShapeV.n()));
+                    auto tensorBlockHwork = GetTile(tensorHwork, tla::MakeCoord(0, 0), tla::MakeShape(cube2ShapeV.m(), cube2ShapeV.n()));
+                    blockMmadKVVFirst(tensorBlockA, tensorBlockB, tensorBlockHwork, cube2ShapeV, cubeBlockScheduler.vec1Done);
+                } else {
+                    auto tensorK = tla::MakeTensor(gmK[cube2OffsetK], kLayout, Catlass::Arch::PositionGM{});
+                    auto tensorVwork = tla::MakeTensor(gmVUpdateWorkspace[cube2OffsetVwork], vworkLayout, Catlass::Arch::PositionGM{});
+                    GemmCoord cube2Shape{kHeadDim, vHeadDim, cube2Offsets.blockTokens};
+                    auto tensorBlockK = GetTile(tensorK, tla::MakeCoord(0, 0), tla::MakeShape(cube2Shape.m(), cube2Shape.k()));
+                    auto tensorBlockVwork = GetTile(tensorVwork, tla::MakeCoord(0, 0), tla::MakeShape(cube2Shape.k(), cube2Shape.n()));
+                    auto tensorBlockHwork = GetTile(tensorHwork, tla::MakeCoord(0, 0), tla::MakeShape(cube2Shape.m(), cube2Shape.n()));
+                    if constexpr (VDECAY_RESIDUAL_) {
+                        auto tensorLo = tla::MakeTensor(gmVUpdateResidualWorkspace[cube2OffsetVwork],
+                            vworkLayout, Catlass::Arch::PositionGM{});
+                        auto tensorBlockLo = GetTile(tensorLo, tla::MakeCoord(0, 0),
+                            tla::MakeShape(cube2Shape.k(), cube2Shape.n()));
+                        blockMmadKV.MultiplyVDecayResidual(tensorBlockK, tensorBlockVwork, tensorBlockLo,
+                            tensorBlockHwork, cube2Shape, cubeBlockScheduler.vec1Done);
+                    } else {
+                        blockMmadKV(tensorBlockK, tensorBlockVwork, tensorBlockHwork, cube2Shape, cubeBlockScheduler.vec1Done);
+                    }
+                }
+            } else {
+                Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec1Done);
+            }
+            Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(cubeBlockScheduler.cube2Done);
+        }
+    }
+
+    __aicore__ inline void ProcessVectorStage1(
+        EpilogueGDNFwdHVnew& epilogueGDNFwdHVnew, uint64_t betaRowStride)
+    {
+        /* V1:
+         * gmV = gmU - gmVWorkspace
+         * g_buf = gmG[-1] - gmG
+         * g_buf = exp(g_buf)
+         * gmVWorkspace = g_buf * gmV
+         */
+        vecBlockScheduler.InitTasks();
+        if constexpr (VDECAY_RESIDUAL_) {
+            // 两链输入的 DMA 均先于任一链的 C1 等待。使用槽号取 UB，
+            // 调度器压缩/迁移流下标时仍与 scratch/event 保持同一代次。
+            for (uint32_t i = 0; i < PING_PONG_STAGES; ++i) {
+                const auto& stream = vecBlockScheduler.GetStream(i);
+                if (vecBlockScheduler.StreamIsDone(stream)) continue;
+                const auto& offsets = vecBlockScheduler.GetCurTaskOffsets(stream);
+                // 首块和换链由此处引导。同链后续块已在上一次 V1 末尾下发。
+                if (!offsets.isInitialState) continue;
+                const uint64_t localToken = stream.tokenOffset +
+                    static_cast<uint64_t>(stream.chunkIdx) * chunkSize;
+                const uint64_t flatToken = static_cast<uint64_t>(stream.shapeBatchIdx) *
+                    vecBlockScheduler.totalTokens + localToken;
+                const uint64_t headRow = (static_cast<uint64_t>(stream.shapeBatchIdx) *
+                    vNumHead + stream.vHeadIdx) * vecBlockScheduler.totalTokens + localToken;
+                const bool vTokenMajor = (residualLayoutMask_ & 4) != 0;
+                const bool betaTokenMajor = (residualLayoutMask_ & 16) != 0;
+                GM_ADDR rawV = rawVInput_ +
+                    (vTokenMajor ? flatToken * vNumHead + stream.vHeadIdx : headRow) *
+                    vHeadDim * sizeof(INPUT_TYPE);
+                GM_ADDR effectiveBeta = effectiveBetaInput_ +
+                    (betaTokenMajor ? flatToken * vNumHead + stream.vHeadIdx : headRow) * sizeof(float);
+                const uint64_t vRowStride =
+                    (vTokenMajor ? vNumHead : 1) * static_cast<uint64_t>(vHeadDim);
+                epilogueGDNFwdHVnew.PrefetchInputs(gmG[offsets.gOffset], gmU[offsets.uvOffset],
+                    offsets.blockTokens, vHeadDim, vecBlockScheduler.GetStreamSlot(i) == 0,
+                    rawV, effectiveBeta, vRowStride, betaRowStride);
+            }
+        }
+        for (uint32_t i = 0; i < PING_PONG_STAGES; ++i) {
+            const auto& stream = vecBlockScheduler.GetStream(i);
+            if (vecBlockScheduler.StreamIsDone(stream)) {
+                continue;
+            }
+            const GDNFwdHOffsets& vec1Offsets = vecBlockScheduler.GetCurTaskOffsets(stream);
+            GM_ADDR rawV = nullptr;
+            GM_ADDR effectiveBeta = nullptr;
+            GM_ADDR vDecayResidualOutput = nullptr;
+            uint64_t vRowStride = 0;
+            if constexpr (U_DIAGONAL_CORRECTION_) {
+                const uint64_t localToken = stream.tokenOffset +
+                    static_cast<uint64_t>(stream.chunkIdx) * chunkSize;
+                const uint64_t flatToken = static_cast<uint64_t>(stream.shapeBatchIdx) *
+                    vecBlockScheduler.totalTokens + localToken;
+                const uint64_t headRow = (static_cast<uint64_t>(stream.shapeBatchIdx) *
+                    vNumHead + stream.vHeadIdx) * vecBlockScheduler.totalTokens + localToken;
+                const bool vTokenMajor = (residualLayoutMask_ & 4) != 0;
+                const bool betaTokenMajor = (residualLayoutMask_ & 16) != 0;
+                rawV = rawVInput_ + (vTokenMajor ? flatToken * vNumHead + stream.vHeadIdx : headRow) *
+                    vHeadDim * sizeof(INPUT_TYPE);
+                effectiveBeta = effectiveBetaInput_ +
+                    (betaTokenMajor ? flatToken * vNumHead + stream.vHeadIdx : headRow) * sizeof(float);
+                vRowStride = (vTokenMajor ? vNumHead : 1) * static_cast<uint64_t>(vHeadDim);
+            }
+            if constexpr (VDECAY_RESIDUAL_) {
+                vDecayResidualOutput = vDecayResidualBase_ +
+                    static_cast<uint64_t>(vec1Offsets.vWorkOffset) * sizeof(ElementV);
+            }
+            epilogueGDNFwdHVnew(
+                gmV[vec1Offsets.uvOffset], gmVUpdateWorkspace[vec1Offsets.vWorkOffset],
+                gmG[vec1Offsets.gOffset], gmU[vec1Offsets.uvOffset], gmVWorkspace[vec1Offsets.vWorkOffset],
+                vec1Offsets.blockTokens, vHeadDim,
+                vecBlockScheduler.cube1Done, vecBlockScheduler.vec1Done,
+                // isPing 按槽位取（事件组/UB 组与 vWork 槽同键，
+                // 防流迁移换组断链，见 GetStreamSlot 注释）
+                vec1Offsets.isInitialState, storeFinalState,
+                (vecBlockScheduler.GetStreamSlot(i) == 0),
+                rawV, effectiveBeta, vRowStride, betaRowStride, vDecayResidualOutput
+            );
+            if constexpr (VDECAY_RESIDUAL_) {
+                // 当前 V1 已归还 ID3。只跨当前递推链内的一个块，
+                // 不预测下一条序列；V2 的 FP32 状态、门控和写回区保持独立。
+                if (!vec1Offsets.isFinalState) {
+                    const uint64_t step = chunkSize;
+                    const uint64_t remaining = stream.batchTokens -
+                        (static_cast<uint64_t>(stream.chunkIdx) + 1) * step;
+                    const uint32_t nextRows = static_cast<uint32_t>(remaining < step ? remaining : step);
+                    epilogueGDNFwdHVnew.PrefetchInputs(
+                        gmG[vec1Offsets.gOffset + step], gmU[vec1Offsets.uvOffset + step * vHeadDim],
+                        nextRows, vHeadDim, vecBlockScheduler.GetStreamSlot(i) == 0,
+                        rawV + step * vRowStride * sizeof(INPUT_TYPE),
+                        effectiveBeta + step * betaRowStride * sizeof(float), vRowStride, betaRowStride);
+                }
+            }
+        }
+    }
+
+    __aicore__ inline void ProcessVectorStage2(EpilogueGDNFwdHUpdate& epilogueGDNFwdHUpdate)
+    {
+        /* V2: h[i+1] += h_work if i < num_chunks - 1 else None */
+        for (uint32_t i = 0; i < PING_PONG_STAGES; ++i) {
+            const auto& stream = vecBlockScheduler.GetStream(i);
+            if (vecBlockScheduler.StreamIsDone(stream)) {
+                continue;
+            }
+            const GDNFwdHOffsets& vec2Offsets = vecBlockScheduler.GetCurTaskOffsets(stream);
+
+            if (vecBlockScheduler.NeedProcessStage2(stream)) {
+                // step 4:  h[i+1] += h_work if i < num_chunks - 1 else None
+                epilogueGDNFwdHUpdate(
+                    gmH[vec2Offsets.hDstOffset], gmFinalState[vec2Offsets.finalStateOffset],
+                    gmG[vec2Offsets.gOffset],
+                    gmH[vec2Offsets.hSrcOffset],
+                    gmHWorkspace[vec2Offsets.hWorkOffset],
+                    gmInitialState[vec2Offsets.finalStateOffset],
+                    vec2Offsets.blockTokens, kHeadDim, vHeadDim, vecBlockScheduler.cube2Done,
+                    // isPing 按槽位取（同 V1，防流迁移换组断链）
+                    vec2Offsets.isInitialState, vec2Offsets.isFinalState, storeFinalState, useInitialState,
+                    (vecBlockScheduler.GetStreamSlot(i) == 0)
+                );
+            } else {
+                Arch::CrossCoreWaitFlag(vecBlockScheduler.cube2Done);
+            }
+            // 置位侧同 C1 等待侧按槽位配对（见 C1 处注释）
+            Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vecBlockScheduler.vec2Done[vecBlockScheduler.GetStreamSlot(i)]);
+        }
+    }
+
 
 };
 
@@ -2542,7 +2599,7 @@ __aicore__ inline constexpr bool FwdHGatedReusable()
 template <typename GateT, typename StateT, bool USE_EXP2, bool STATE_V_FIRST,
           bool U_DIAGONAL_CORRECTION = false, bool VDECAY_RESIDUAL = false>
 __aicore__ inline void RunFwdHGatedReuse(const FwdHKernelArgs &args, GM_ADDR rawV = nullptr,
-    GM_ADDR effectiveBeta = nullptr, uint64_t residualLayoutMask = 0)
+    GM_ADDR effectiveBeta = nullptr, uint64_t residualLayoutMask = 0, uint32_t publishChunks = 0)
 {
     using DataT = bfloat16_t;
     using GatedKernel = Catlass::Gemm::Kernel::GDNFwdHKernelPreload<DataT, GateT, StateT, float,
@@ -2579,13 +2636,13 @@ __aicore__ inline void RunFwdHGatedReuse(const FwdHKernelArgs &args, GM_ADDR raw
                      args.finalState,
                      gtiling,
                      user, rawV, effectiveBeta, residualLayoutMask);
-    gatedKernel.Process();
+    gatedKernel.Process(publishChunks);
 }
 
 template <typename GateT, typename CompilePolicy, bool STATE_V_FIRST,
           bool U_DIAGONAL_CORRECTION = false, bool VDECAY_RESIDUAL = false>
 __aicore__ inline bool RunFwdHGatedDispatch(const FwdHKernelArgs &args, GM_ADDR rawV = nullptr,
-    GM_ADDR effectiveBeta = nullptr, uint64_t residualLayoutMask = 0)
+    GM_ADDR effectiveBeta = nullptr, uint64_t residualLayoutMask = 0, uint32_t publishChunks = 0)
 {
     if constexpr (FwdHGatedReusable<GateT, CompilePolicy, STATE_V_FIRST>()) {
         // 充分条件：host 的 gatedEngine 位（=gatedEligible，与 blockDim/workspace
@@ -2601,7 +2658,7 @@ __aicore__ inline bool RunFwdHGatedDispatch(const FwdHKernelArgs &args, GM_ADDR 
                 rawV == nullptr || effectiveBeta == nullptr) return false;
         }
         RunFwdHGatedReuse<GateT, GatedStateT, CompilePolicy::USE_EXP2, STATE_V_FIRST,
-            U_DIAGONAL_CORRECTION, VDECAY_RESIDUAL>(args, rawV, effectiveBeta, residualLayoutMask);
+            U_DIAGONAL_CORRECTION, VDECAY_RESIDUAL>(args, rawV, effectiveBeta, residualLayoutMask, publishChunks);
         return true;
     }
     return false;

@@ -28,18 +28,18 @@ namespace FlashGdn {
 // 生成一次 Vnew、更新一次 FP32 state，并发布下一块所需的 BF16 H。
 // 通用 Cube/Vec 的 FWD_H_CHUNK 固定为 64，本入口只实例化实际 gated 路径。
 __aicore__ inline void RunChunkFwdHCore(const GDN::FwdHKernelArgs &args, GM_ADDR v,
-                                     GM_ADDR effectiveBeta, uint64_t inputLayoutMask)
+                                     GM_ADDR effectiveBeta, uint64_t inputLayoutMask, uint32_t publishChunks = 0)
 {
     static_assert(kChunkSize == 32, "FlashGDN H uses the BT32 gated preload contract");
     if (args.tiling.chunkSize != kChunkSize || args.tiling.gatedEngine != 1) return;
     using Policy = GDN::FwdHCompilePolicy<GDN::FwdHGateMode::SCALAR_G, false, true, true>;
-    GDN::RunFwdHGatedDispatch<float, Policy, false, true, true>(args, v, effectiveBeta, inputLayoutMask);
+    GDN::RunFwdHGatedDispatch<float, Policy, false, true, true>(args, v, effectiveBeta, inputLayoutMask, publishChunks);
 }
 
 __aicore__ inline void StateFullDomain(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR user,
                                      GM_ADDR k, GM_ADDR v, GM_ADDR effectiveBeta, uint64_t inputLayoutMask,
                                      GM_ADDR cu, GM_ADDR indices,
-                                     GM_ADDR initialState, GM_ADDR finalState)
+                                     GM_ADDR initialState, GM_ADDR finalState, uint32_t publishChunks = 0)
 {
     const auto &h = t.hTiling;
     GDN::FwdHKernelArgs args{};
@@ -80,7 +80,7 @@ __aicore__ inline void StateFullDomain(const __gm__ FlashGdnFwdTilingData &t, GM
     args.tiling.gatedEngine = static_cast<uint32_t>(h.gatedEngine);
     // V/beta 与 Prepare 消费相同地址，inputLayoutMask 已清除实际物化的位。
     // 原始 K 的布局仍单独由 h.layout 描述，不随 V/beta 转换改变。
-    RunChunkFwdHCore(args, v, effectiveBeta, inputLayoutMask);
+    RunChunkFwdHCore(args, v, effectiveBeta, inputLayoutMask, publishChunks);
 }
 
 } // namespace FlashGdn
