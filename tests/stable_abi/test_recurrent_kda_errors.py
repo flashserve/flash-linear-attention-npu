@@ -118,17 +118,12 @@ def check_raw(name, updates, code, parameter, *, status=161002):
         runtime._recent_error_message()
         result = api(*args)
         message = runtime._recent_error_message()
-        assert result == status, (name, result, status, message)
-        assert (
-            has_error_code(message, code)
-            and parameter in message
-            and "aclnnRecurrentKda" in message
-        ), (name, message)
-        assert not executor.value and workspace.value == 0, (
-            name,
-            workspace.value,
-            executor.value,
-        )
+        if result != status:
+            raise AssertionError(f"{name}: expected status {status}, got {result}: {message}")
+        if not (has_error_code(message, code) and parameter in message and "aclnnRecurrentKda" in message):
+            raise AssertionError(f"{name}: expected {code} for aclnnRecurrentKda {parameter}, got {message!r}")
+        if executor.value or workspace.value != 0:
+            raise AssertionError(f"{name}: unexpected workspace={workspace.value}, executor={executor.value}")
         print(f"PASS {name}: aclnnStatus={result}; {message.strip()}", flush=True)
     finally:
         context.destroy()
@@ -146,42 +141,20 @@ def main():
         ("scale_ninf", {"scale": float("-inf")}, "EZ0024", "scale"),
         ("scale_fp32_overflow", {"scale": 1e100}, "EZ0024", "scale"),
         ("scale_fp32_neg_overflow", {"scale": -1e100}, "EZ0024", "scale"),
-        (
-            "lower_bound_nan",
-            {
-                "use_gate_in_kernel": True,
-                "safe_gate": True,
-                "A_log": a_log,
-                "lower_bound": float("nan"),
-            },
-            "EZ0024",
-            "lower_bound",
-        ),
-        (
-            "lower_bound_inf",
-            {
-                "use_gate_in_kernel": True,
-                "safe_gate": True,
-                "A_log": a_log,
-                "lower_bound": float("inf"),
-            },
-            "EZ0024",
-            "lower_bound",
-        ),
-        (
-            "lower_bound_ninf",
-            {
-                "use_gate_in_kernel": True,
-                "safe_gate": True,
-                "A_log": a_log,
-                "lower_bound": float("-inf"),
-            },
-            "EZ0024",
-            "lower_bound",
-        ),
     ]
     for case in cases:
         check_raw(*case)
+
+    gate_args = {"use_gate_in_kernel": True, "safe_gate": True, "A_log": a_log}
+    bounds = [
+        ("lower_bound_nan", float("nan")),
+        ("lower_bound_inf", float("inf")),
+        ("lower_bound_ninf", float("-inf")),
+        ("lower_bound_fp32_underflow", -1e-50),
+        ("lower_bound_zero", 0.0),
+    ]
+    for name, bound in bounds:
+        check_raw(name, {**gate_args, "lower_bound": bound}, "EZ0024", "lower_bound")
 
     case = fixture()
     inputs = [case[key].zero_() for key in ("q", "k", "v", "g", "beta", "initial_state")]
@@ -211,7 +184,7 @@ def main():
         else:
             raise AssertionError(f"invalid scale={bad_scale} was accepted")
 
-    print(f"PASS {len(cases)} raw ACLNN errors, 1 public control and 4 public Stable-ABI rejections")
+    print(f"PASS {len(cases) + len(bounds)} raw ACLNN errors, 1 public control and 4 public Stable-ABI rejections")
 
 
 if __name__ == "__main__":

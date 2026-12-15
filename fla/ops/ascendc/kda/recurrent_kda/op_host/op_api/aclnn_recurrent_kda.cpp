@@ -472,9 +472,11 @@ bool CheckShape(const RecurrentKdaParams &params, RecurrentKdaLayout layout, boo
             std::to_string(params.scale), "must be a finite FP32 value");
         return false;
     }
-    if (params.safeGate && !(params.lowerBound >= -5.0 && params.lowerBound < 0.0)) {
+    if (params.safeGate && (!(params.lowerBound >= -5.0 && params.lowerBound < 0.0) ||
+                            static_cast<float>(params.lowerBound) == 0.0f)) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "lower_bound",
-            std::to_string(params.lowerBound), "must be in [-5, 0) when safe_gate=True");
+            std::to_string(params.lowerBound),
+            "must be in [-5, 0) and remain negative in FP32 when safe_gate=True");
         return false;
     }
     return true;
