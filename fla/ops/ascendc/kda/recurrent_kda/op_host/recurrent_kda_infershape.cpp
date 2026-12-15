@@ -22,6 +22,10 @@ namespace ops {
 
 const size_t VALUE_INDEX = 2;
 const size_t STATE_INDEX = 5;
+const size_t SSM_STATE_INDICES_INDEX = 7;
+
+const size_t ATTR_OUTPUT_FINAL_STATE_INDEX = 2;
+const size_t ATTR_INPLACE_FINAL_STATE_INDEX = 3;
 
 const size_t DIM_0 = 0;
 const size_t DIM_1 = 1;
@@ -63,7 +67,30 @@ static ge::graphStatus InferShapeRecurrentKda(InferShapeContext *context)
 
     *shapeOut = *shapeValue;
     *shapeInitialStateOut = *shapeInitialState;
-    *shapeFinalState = *shapeInitialState;
+
+    bool keepTokenStateShape = false;
+    const auto *attrs = context->GetAttrs();
+    const bool hasSsmIndices = context->GetOptionalInputShape(SSM_STATE_INDICES_INDEX) != nullptr;
+    if (attrs != nullptr && hasSsmIndices && shapeInitialState->GetDimNum() == 4 &&
+        (shapeValue->GetDimNum() == 3 || shapeValue->GetDimNum() == 4)) {
+        const bool *outputFinal = attrs->GetAttrPointer<bool>(ATTR_OUTPUT_FINAL_STATE_INDEX);
+        const bool *inplaceFinal = attrs->GetAttrPointer<bool>(ATTR_INPLACE_FINAL_STATE_INDEX);
+        if (outputFinal != nullptr && *outputFinal && inplaceFinal != nullptr && !(*inplaceFinal)) {
+            const int64_t totalTokens = (shapeValue->GetDimNum() == 3)
+                ? shapeValue->GetDim(0)
+                : (shapeValue->GetDim(0) * shapeValue->GetDim(1));
+            if (shapeFinalState->GetDimNum() == 4 &&
+                shapeFinalState->GetDim(0) == totalTokens &&
+                shapeFinalState->GetDim(1) == shapeInitialState->GetDim(1) &&
+                shapeFinalState->GetDim(2) == shapeInitialState->GetDim(2) &&
+                shapeFinalState->GetDim(3) == shapeInitialState->GetDim(3)) {
+                keepTokenStateShape = true;
+            }
+        }
+    }
+    if (!keepTokenStateShape) {
+        *shapeFinalState = *shapeInitialState;
+    }
 
     return ge::GRAPH_SUCCESS;
 }

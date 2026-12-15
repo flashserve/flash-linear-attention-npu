@@ -26,6 +26,7 @@
 #include "opdev/tensor_view_utils.h"
 #include "acl/acl_rt.h"
 
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <cstdio>
@@ -192,6 +193,83 @@ static bool SameTensorStorage(const aclTensor *lhs, const aclTensor *rhs)
 {
     return lhs != nullptr && rhs != nullptr && lhs->GetStorageAddr() != nullptr &&
            lhs->GetStorageAddr() == rhs->GetStorageAddr();
+}
+
+static uint64_t ElementBytes(op::DataType dtype)
+{
+    switch (dtype) {
+        case op::DataType::DT_INT8:
+        case op::DataType::DT_UINT8:
+        case op::DataType::DT_BOOL:
+            return 1;
+        case op::DataType::DT_BF16:
+        case op::DataType::DT_FLOAT16:
+        case op::DataType::DT_INT16:
+            return 2;
+        case op::DataType::DT_FLOAT:
+        case op::DataType::DT_INT32:
+            return 4;
+        case op::DataType::DT_DOUBLE:
+        case op::DataType::DT_INT64:
+            return 8;
+        default:
+            return 0;
+    }
+}
+
+static bool ComputeTensorByteSpan(const aclTensor *tensor, uintptr_t &beginOut, uintptr_t &endOut)
+{
+    beginOut = 0;
+    endOut = 0;
+    if (tensor == nullptr) {
+        return false;
+    }
+    void *storage = tensor->GetStorageAddr();
+    const uint64_t elemBytes = ElementBytes(tensor->GetDataType());
+    if (storage == nullptr || elemBytes == 0) {
+        return false;
+    }
+    const auto &shape = tensor->GetViewShape();
+    const size_t rank = shape.GetDimNum();
+    const auto &strides = tensor->GetViewStrides();
+    if (rank != strides.size()) {
+        return false;
+    }
+    int64_t minRel = 0;
+    int64_t maxRel = 0;
+    for (size_t i = 0; i < rank; ++i) {
+        const int64_t dim = shape.GetDim(i);
+        if (dim <= 0) {
+            return false;
+        }
+        const int64_t span = (dim - 1) * strides[i];
+        if (span < 0) {
+            minRel += span;
+        } else {
+            maxRel += span;
+        }
+    }
+    const int64_t baseOffset = tensor->GetStorageOffset() + tensor->GetViewOffset();
+    if (baseOffset + minRel < 0) {
+        return false;
+    }
+    const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(storage);
+    beginOut = baseAddr + static_cast<uint64_t>(baseOffset + minRel) * elemBytes;
+    endOut = baseAddr + static_cast<uint64_t>(baseOffset + maxRel + 1) * elemBytes;
+    return beginOut < endOut;
+}
+
+static bool TensorViewsOverlap(const aclTensor *lhs, const aclTensor *rhs)
+{
+    if (lhs == nullptr || rhs == nullptr) {
+        return false;
+    }
+    uintptr_t lhsBegin = 0, lhsEnd = 0, rhsBegin = 0, rhsEnd = 0;
+    if (!ComputeTensorByteSpan(lhs, lhsBegin, lhsEnd) ||
+        !ComputeTensorByteSpan(rhs, rhsBegin, rhsEnd)) {
+        return SameTensorStorage(lhs, rhs);
+    }
+    return lhsBegin < rhsEnd && rhsBegin < lhsEnd;
 }
 
 
@@ -399,45 +477,65 @@ bool CheckShape(const RecurrentKdaParams &params, RecurrentKdaLayout layout, boo
         ReportInvalid(params, "attnOut", "npu_recurrent_kda: attnOut shape must match value.");
         return false;
     }
-    const bool allowTokenStateOut = !extendedContract && !params.inplaceFinalState &&
+    const bool tokenStateOutMode = !extendedContract && !params.inplaceFinalState &&
         params.outputFinalState && params.ssmStateIndicesOptional != nullptr;
-    const bool tokenStateShapeMatches = allowTokenStateOut &&
-        Rank(params.finalState) == 4 &&
-        Dim(params.finalState, DIM0) == totalTokens &&
-        Dim(params.finalState, DIM1) == Dim(params.initialStateRef, DIM1) &&
-        Dim(params.finalState, DIM2) == Dim(params.initialStateRef, DIM2) &&
-        Dim(params.finalState, DIM3) == Dim(params.initialStateRef, DIM3);
-    if (!SameShape(params.finalState, params.initialStateRef) && !tokenStateShapeMatches) {
-        ReportInvalid(params, "finalState",
-            allowTokenStateOut
-                ? "npu_recurrent_kda: finalState shape must match initialStateRef or [total_tokens,HV,dim2,dim3]."
-                : "npu_recurrent_kda: finalState shape must match initialStateRef.");
+    if (tokenStateOutMode) {
+        const bool tokenStateShapeMatches =
+            Rank(params.finalState) == 4 &&
+            Dim(params.finalState, DIM0) == totalTokens &&
+            Dim(params.finalState, DIM1) == Dim(params.initialStateRef, DIM1) &&
+            Dim(params.finalState, DIM2) == Dim(params.initialStateRef, DIM2) &&
+            Dim(params.finalState, DIM3) == Dim(params.initialStateRef, DIM3);
+        if (!tokenStateShapeMatches) {
+            ReportInvalid(params, "finalState",
+                "npu_recurrent_kda: A2/A3 non-inplace indexed finalState must have exact shape "
+                "[total_tokens,HV,dim2,dim3].");
+            return false;
+        }
+    } else if (!SameShape(params.finalState, params.initialStateRef)) {
+        ReportInvalid(params, "finalState", "npu_recurrent_kda: finalState shape must match initialStateRef.");
         return false;
     }
-    if (extendedContract) {
+    {
         // Reject invalid public State views before enqueueing a copy or reaching
-        // tiling. A bad stride is a parameter error, not an internal L0 failure.
+        // tiling. A bad stride or insufficient storage extent is a parameter error.
         const aclTensor *stateViews[] = {params.initialStateRef, params.finalState};
         for (const auto *tensor : stateViews) {
             const auto &strides = tensor->GetViewStrides();
             const int64_t plane = kDim * vDim;
+            const int64_t dim0 = Dim(tensor, DIM0);
             bool valid = strides.size() == 4;
             if (valid) {
                 valid = strides[0] > 0 && strides[1] >= plane &&
                         strides[2] == Dim(tensor, 3) && strides[3] == 1;
             }
+            const int64_t limit = std::numeric_limits<int64_t>::max();
             if (valid && hv > 1) {
-                const int64_t limit = std::numeric_limits<int64_t>::max();
                 valid = strides[1] <= (limit - plane) / (hv - 1);
             }
-            if (valid) valid = strides[0] >= (hv - 1) * strides[1] + plane;
+            if (valid) {
+                const int64_t slotSpan = (hv - 1) * strides[1] + plane;
+                valid = strides[0] >= slotSpan;
+                if (valid && dim0 > 1) {
+                    valid = strides[0] <= (limit - slotSpan) / (dim0 - 1);
+                }
+                const int64_t storageNumel = tensor->GetStorageShape().GetShapeSize();
+                if (valid && tensor->GetStorageShape().GetDimNum() > 0 && storageNumel > 0) {
+                    const int64_t baseOffset = tensor->GetStorageOffset() + tensor->GetViewOffset();
+                    const int64_t requiredSpan = (dim0 - 1) * strides[0] + slotSpan;
+                    valid = baseOffset >= 0 && baseOffset <= limit - requiredSpan &&
+                            baseOffset + requiredSpan <= storageNumel;
+                }
+            }
             if (!valid) {
                 ReportInvalid(params, tensor == params.initialStateRef ? "initialStateRef" : "finalState",
-                    "State must keep its inner state matrix dense, with positive non-overlapping outer strides.");
+                    "State must keep its inner state matrix dense, with positive non-overlapping outer strides "
+                    "within storage bounds.");
                 return false;
             }
         }
     }
+    const bool needsPerTokenIndex = params.inplaceFinalState || (!tokenStateOutMode && params.outputFinalState);
     if (params.ssmStateIndicesOptional != nullptr) {
         size_t rank = Rank(params.ssmStateIndicesOptional);
         bool packed1d = rank == 1 && Dim(params.ssmStateIndicesOptional, DIM0) >= totalTokens;
@@ -448,15 +546,24 @@ bool CheckShape(const RecurrentKdaParams &params, RecurrentKdaLayout layout, boo
                     "npu_recurrent_kda: ssm_state_indices must be packed [T] or speculative [seq_num,max_step].");
             return false;
         }
+        if (speculative2d && params.cuSeqlensOptional == nullptr && needsPerTokenIndex &&
+            Dim(params.ssmStateIndicesOptional, DIM1) < denseSeqLen) {
+            ReportInvalid(params, "ssm_state_indices",
+                    "npu_recurrent_kda: dense 2D ssm_state_indices width (%ld) must be >= T (%ld) "
+                    "when writing per-token pool slots.",
+                    Dim(params.ssmStateIndicesOptional, DIM1), denseSeqLen);
+            return false;
+        }
     }
-    if (extendedContract && params.ssmStateIndicesOptional == nullptr &&
+    if (params.ssmStateIndicesOptional == nullptr &&
         params.numAcceptedTokensOptional != nullptr) {
         ReportInvalid(params, "num_accepted_tokens",
                 "npu_recurrent_kda: num_accepted_tokens requires ssm_state_indices.");
         return false;
     }
-    if (extendedContract && !params.inplaceFinalState && params.outputFinalState &&
-        SameTensorStorage(params.initialStateRef, params.finalState)) {
+    if (!params.inplaceFinalState && params.outputFinalState &&
+        (extendedContract ? SameTensorStorage(params.initialStateRef, params.finalState)
+                          : TensorViewsOverlap(params.initialStateRef, params.finalState))) {
         ReportInvalid(params, "finalState",
                 "non-inplace output must use storage independent from initialStateRef");
         return false;

@@ -132,6 +132,17 @@ RecurrentKdaTilingContext RecurrentKdaTiling::BuildProcessorContext() const
     ctx.gateShape = context_->GetInputShape(GATE_INDEX)->GetOriginShape();
     ctx.betaShape = context_->GetInputShape(BETA_INDEX)->GetOriginShape();
     ctx.stateShape = context_->GetInputShape(STATE_INDEX)->GetOriginShape();
+    auto finalStateShape = context_->GetOutputShape(FINAL_STATE_OUTPUT_INDEX);
+    if (finalStateShape != nullptr && finalStateShape->GetOriginShape().GetDimNum() == RKDA_STATE_DIM_NUM) {
+        ctx.finalStateShape = finalStateShape->GetOriginShape();
+        ctx.hasFinalStateShape = true;
+    } else if (finalStateShape != nullptr && finalStateShape->GetStorageShape().GetDimNum() == RKDA_STATE_DIM_NUM) {
+        ctx.finalStateShape = finalStateShape->GetStorageShape();
+        ctx.hasFinalStateShape = true;
+    } else {
+        ctx.finalStateShape = ctx.stateShape;
+        ctx.hasFinalStateShape = false;
+    }
     CopyStateStrides(context_->GetInputStride(STATE_INDEX), ctx.stateInStrides, ctx.hasStateInStrides);
     const size_t stateOutputIndex = tilingData_.inplaceFinalState == 1 ?
                                     INITIAL_STATE_OUTPUT_INDEX : FINAL_STATE_OUTPUT_INDEX;

@@ -70,6 +70,8 @@ struct RecurrentKdaTilingContext {
     gert::Shape gateShape;
     gert::Shape betaShape;
     gert::Shape stateShape;
+    gert::Shape finalStateShape;
+    bool hasFinalStateShape = false;
     gert::Shape cuSeqlensShape;
     gert::Shape ssmStateShape;
     gert::Shape aLogShape;
@@ -429,7 +431,15 @@ private:
         int64_t totalTokens =
             (ctx_.layout == RKDA_LAYOUT_TND) ? queryShape.GetDim(RKDA_DIM_0) :
             queryShape.GetDim(RKDA_DIM_0) * queryShape.GetDim(RKDA_DIM_1);
+        int64_t denseSeqLen =
+            (ctx_.layout == RKDA_LAYOUT_TND) ? queryShape.GetDim(RKDA_DIM_0) :
+            queryShape.GetDim(RKDA_DIM_1);
         int64_t seqNum = SeqNum(queryShape, cuSeqlensShape);
+        const bool isA2A3 = (ctx_.isA5 == 0 && ctx_.isA6 == 0);
+        const bool tokenStateOut =
+            isA2A3 && ctx_.hasSsmStateIndices != 0 && ctx_.inplaceFinalState == 0 && ctx_.outputFinalState != 0;
+        const bool needsPerTokenIndex =
+            ctx_.inplaceFinalState != 0 || (!tokenStateOut && ctx_.outputFinalState != 0);
 
         if (ctx_.hasSsmStateIndices) {
             size_t rank = ctx_.ssmStateShape.GetDimNum();
@@ -439,19 +449,30 @@ private:
                                  ctx_.ssmStateShape.GetDim(RKDA_DIM_0) == seqNum &&
                                  ctx_.ssmStateShape.GetDim(RKDA_DIM_1) > 0;
             if (!packed1d && !speculative2d) {
-        ReportInvalid("ssm_state_indices",
-                                "ssm_state_indices must be packed [T] or speculative [seq_num,max_step].");
-        return ge::GRAPH_FAILED;
-    }
+                ReportInvalid("ssm_state_indices",
+                              "ssm_state_indices must be packed [T] or speculative [seq_num,max_step].");
+                return ge::GRAPH_FAILED;
+            }
+            if (speculative2d && !ctx_.hasCuSeqlens && needsPerTokenIndex &&
+                ctx_.ssmStateShape.GetDim(RKDA_DIM_1) < denseSeqLen) {
+                ReportInvalid("ssm_state_indices",
+                              "dense 2D ssm_state_indices width (%ld) must be >= T (%ld) when writing pool slots.",
+                              ctx_.ssmStateShape.GetDim(RKDA_DIM_1), denseSeqLen);
+                return ge::GRAPH_FAILED;
+            }
         }
         if (ctx_.hasAcceptedTokens) {
+            if (!ctx_.hasSsmStateIndices) {
+                ReportInvalid("num_accepted_tokens", "num_accepted_tokens requires ssm_state_indices.");
+                return ge::GRAPH_FAILED;
+            }
             if (!CheckDim(ctx_.acceptedTokensShape, RKDA_METADATA_RANK1, "num_accepted_tokens")) {
                 return ge::GRAPH_FAILED;
             }
             if (ctx_.acceptedTokensShape.GetDim(RKDA_DIM_0) != seqNum) {
-        ReportInvalid("num_accepted_tokens", "num_accepted_tokens length must equal sequence number.");
-        return ge::GRAPH_FAILED;
-    }
+                ReportInvalid("num_accepted_tokens", "num_accepted_tokens length must equal sequence number.");
+                return ge::GRAPH_FAILED;
+            }
         }
         return ge::GRAPH_SUCCESS;
     }
@@ -588,6 +609,22 @@ private:
                             "state_capacity must equal seq_num.");
         return ge::GRAPH_FAILED;
     }
+        const bool isA2A3 = (ctx_.isA5 == 0 && ctx_.isA6 == 0);
+        const bool tokenStateOut =
+            isA2A3 && ctx_.hasSsmStateIndices != 0 && ctx_.inplaceFinalState == 0 && ctx_.outputFinalState != 0;
+        if (tokenStateOut && ctx_.hasFinalStateShape) {
+            const bool finalMatches =
+                ctx_.finalStateShape.GetDimNum() == RKDA_STATE_DIM_NUM &&
+                ctx_.finalStateShape.GetDim(RKDA_DIM_0) == totalTokens &&
+                ctx_.finalStateShape.GetDim(RKDA_DIM_1) == hvNum &&
+                ctx_.finalStateShape.GetDim(RKDA_DIM_2) == stateShape.GetDim(RKDA_DIM_2) &&
+                ctx_.finalStateShape.GetDim(RKDA_DIM_3) == stateShape.GetDim(RKDA_DIM_3);
+            if (!finalMatches) {
+                ReportInvalid("final_state",
+                              "A2/A3 non-inplace indexed final_state must have shape [total_tokens, HV, dim2, dim3].");
+                return ge::GRAPH_FAILED;
+            }
+        }
 
         if (CheckQkvStrides() != ge::GRAPH_SUCCESS) {
             return ge::GRAPH_FAILED;
@@ -672,9 +709,24 @@ private:
         tiling.cuSeqlensDtype = ctx_.cuSeqlensDtype == ge::DT_INT32 ? 0 : 1;
         tiling.ssmStateIndicesDtype = ctx_.ssmStateIndicesDtype == ge::DT_INT32 ? 0 : 1;
         tiling.acceptedTokensDtype = ctx_.acceptedTokensDtype == ge::DT_INT32 ? 0 : 1;
-        tiling.tokenStateOutput =
-            (ctx_.isA5 == 0 && ctx_.isA6 == 0 && ctx_.hasSsmStateIndices != 0 &&
-             ctx_.inplaceFinalState == 0 && ctx_.outputFinalState != 0) ? 1U : 0U;
+        const bool isA2A3 = (ctx_.isA5 == 0 && ctx_.isA6 == 0);
+        const bool tokenStateOut =
+            isA2A3 && ctx_.hasSsmStateIndices != 0 && ctx_.inplaceFinalState == 0 && ctx_.outputFinalState != 0;
+        tiling.tokenStateOutput = tokenStateOut ? 1U : 0U;
+        if (isA2A3) {
+            tiling.stateOutCapacity = tokenStateOut ? tiling.t : tiling.sBlockNum;
+            if (ctx_.hasSsmStateIndices != 0) {
+                const int64_t idxLen = (ctx_.ssmStateShape.GetDimNum() == RKDA_METADATA_RANK2)
+                    ? (ctx_.ssmStateShape.GetDim(RKDA_DIM_0) * ctx_.ssmStateShape.GetDim(RKDA_DIM_1))
+                    : ctx_.ssmStateShape.GetDim(RKDA_DIM_0);
+                tiling.ssmStateLen = static_cast<uint32_t>(idxLen);
+            } else {
+                tiling.ssmStateLen = 0U;
+            }
+        } else {
+            tiling.stateOutCapacity = 0U;
+            tiling.ssmStateLen = 0U;
+        }
     }
 
     ge::graphStatus CheckShapeValueRangeAndRule(const RecurrentKdaTilingData &tiling) const
@@ -765,8 +817,12 @@ private:
                             SeqNum(ctx_.queryShape, ctx_.cuSeqlensShape) > maxCapacity ||
                             ctx_.stateShape.GetDim(RKDA_DIM_0) > maxCapacity ||
                             (ctx_.hasSsmStateIndices &&
-                             ctx_.ssmStateShape.GetDimNum() == RKDA_METADATA_RANK2 &&
-                             ctx_.ssmStateShape.GetDim(RKDA_DIM_1) > maxCapacity)) {
+                             ((ctx_.ssmStateShape.GetDimNum() == RKDA_METADATA_RANK1 &&
+                               ctx_.ssmStateShape.GetDim(RKDA_DIM_0) > maxCapacity) ||
+                              (ctx_.ssmStateShape.GetDimNum() == RKDA_METADATA_RANK2 &&
+                               (ctx_.ssmStateShape.GetDim(RKDA_DIM_1) > maxCapacity ||
+                                ctx_.ssmStateShape.GetDim(RKDA_DIM_0) >
+                                    maxCapacity / ctx_.ssmStateShape.GetDim(RKDA_DIM_1)))))) {
         ReportInvalid("initial_state", "Token/state capacities exceed uint32 tiling fields.");
         return ge::GRAPH_FAILED;
     }

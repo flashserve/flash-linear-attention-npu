@@ -72,6 +72,10 @@ public:
         NV_ = tilingData->nv;
         realV_ = tilingData->dv;
         stateCapacity_ = tilingData->sBlockNum;
+        stateOutCapacity_ =
+            (tilingData->stateOutCapacity > 0) ? tilingData->stateOutCapacity
+                                               : (tilingData->tokenStateOutput == 1 ? tilingData->t : tilingData->sBlockNum);
+        ssmStateLen_ = tilingData->ssmStateLen;
         queryTokenStride_ = tilingData->queryTokenStride;
         queryHeadStride_ = tilingData->queryHeadStride;
         keyTokenStride_ = tilingData->keyTokenStride;
@@ -104,6 +108,7 @@ public:
         inplaceFinalState_ = (tilingData->inplaceFinalState == 1);
         tokenStateOutput_ = (tilingData->tokenStateOutput == 1);
         shouldStoreState_ = (inplaceFinalState_ || outputFinalState_);
+        needsPerTokenIndex_ = (inplaceFinalState_ || (!tokenStateOutput_ && outputFinalState_));
         gateDtype_ = tilingData->gateDtype;
         betaDtype_ = tilingData->betaDtype;
         cuSeqlensDtype_ = tilingData->cuSeqlensDtype;
@@ -338,6 +343,10 @@ private:
     __aicore__ inline bool ValidateCuSeqlens() const
     {
         if (!hasCuSeqlens_) {
+            if (hasSsmStateIndices_ && ssmStateStride_ > 0 && needsPerTokenIndex_ &&
+                static_cast<int64_t>(seqLen_) > static_cast<int64_t>(ssmStateStride_)) {
+                return false;
+            }
             return true;
         }
         int64_t seq0 = LoadCuSeqlens(0);
@@ -348,7 +357,8 @@ private:
             int64_t seq1 = LoadCuSeqlens(i + 1);
             int64_t length = seq1 - seq0;
             if (seq1 < seq0 || seq1 > static_cast<int64_t>(T_) ||
-                (hasSsmStateIndices_ && ssmStateStride_ > 0 && length > ssmStateStride_)) {
+                (hasSsmStateIndices_ && ssmStateStride_ > 0 && needsPerTokenIndex_ &&
+                 length > static_cast<int64_t>(ssmStateStride_))) {
                 return false;
             }
             seq0 = seq1;
@@ -395,7 +405,22 @@ private:
 
     __aicore__ inline uint64_t LoadStateSlot(uint64_t batchIdx, int64_t seq0, int64_t tokenIdx) const
     {
-        int64_t stateSlot = LoadSsmStateIndex(StateMetadataOffset(batchIdx, seq0, tokenIdx));
+        if (ssmStateStride_ > 0) {
+            if (tokenIdx < seq0) {
+                return INVALID_STATE_SLOT;
+            }
+            const uint64_t step = static_cast<uint64_t>(tokenIdx - seq0);
+            if (step >= static_cast<uint64_t>(ssmStateStride_)) {
+                return INVALID_STATE_SLOT;
+            }
+        } else if (tokenIdx < 0) {
+            return INVALID_STATE_SLOT;
+        }
+        const uint64_t metaOffset = StateMetadataOffset(batchIdx, seq0, tokenIdx);
+        if (ssmStateLen_ > 0 && metaOffset >= static_cast<uint64_t>(ssmStateLen_)) {
+            return INVALID_STATE_SLOT;
+        }
+        int64_t stateSlot = LoadSsmStateIndex(metaOffset);
         if (stateSlot < 0 || stateSlot >= static_cast<int64_t>(stateCapacity_)) {
             return INVALID_STATE_SLOT;
         }
@@ -405,7 +430,10 @@ private:
     __aicore__ inline bool ValidateStateSlots(uint64_t batchIdx, int64_t seq0, int64_t seqLen) const
     {
         if (!hasSsmStateIndices_) {
-            return batchIdx < stateCapacity_;
+            return batchIdx < stateCapacity_ && (!shouldStoreState_ || batchIdx < stateOutCapacity_);
+        }
+        if (tokenStateOutput_ && seq0 + seqLen > static_cast<int64_t>(stateOutCapacity_)) {
+            return false;
         }
         if (hasAcceptedTokens_) {
             int64_t acceptedTokenNum = LoadAcceptedTokens(batchIdx);
@@ -417,10 +445,18 @@ private:
             if (LoadStateSlot(batchIdx, seq0, seq0 + acceptedTokenNum - 1) == INVALID_STATE_SLOT) {
                 return false;
             }
+        } else {
+            if (LoadStateSlot(batchIdx, seq0, seq0) == INVALID_STATE_SLOT) {
+                return false;
+            }
         }
-        if (!tokenStateOutput_) {
+        if (needsPerTokenIndex_) {
+            if (ssmStateStride_ > 0 && seqLen > static_cast<int64_t>(ssmStateStride_)) {
+                return false;
+            }
             for (int64_t step = 0; step < seqLen; ++step) {
-                if (LoadStateSlot(batchIdx, seq0, seq0 + step) == INVALID_STATE_SLOT) {
+                const uint64_t slot = LoadStateSlot(batchIdx, seq0, seq0 + step);
+                if (slot == INVALID_STATE_SLOT || slot >= stateOutCapacity_) {
                     return false;
                 }
             }
@@ -1067,6 +1103,10 @@ private:
                                          uint32_t curSingleV)
     {
         LocalTensor<stateType> stateOutLocal = stateOutQueue_.DeQue<stateType>();
+        if (stateSlot >= stateOutCapacity_) {
+            stateOutQueue_.FreeTensor(stateOutLocal);
+            return;
+        }
         constexpr uint32_t epb = DATA_BLOCK_BYTES / sizeof(stateType);
         if (stateVFirst_) {
             uint64_t stateOffset =
@@ -1250,9 +1290,12 @@ private:
                     uint64_t curQKOffset = static_cast<uint64_t>(seq_i - windowStart) * alignK_;
                     uint64_t curVOffset = static_cast<uint64_t>(seq_i - windowStart) * alignV_ + v_i;
                     uint64_t attnOffset = (static_cast<uint64_t>(seq_i) * NV_ + head_i) * realV_ + v_i;
-                    uint64_t curStateOutSlot =
-                        tokenStateOutput_ ? static_cast<uint64_t>(seq_i) : StateSlotForToken(batchIdx, seq0, seq_i);
                     const bool storeStateNow = shouldStoreState_ && (hasSsmStateIndices_ || seq_i == seq1 - 1);
+                    uint64_t curStateOutSlot = 0;
+                    if (storeStateNow) {
+                        curStateOutSlot =
+                            tokenStateOutput_ ? static_cast<uint64_t>(seq_i) : StateSlotForToken(batchIdx, seq0, seq_i);
+                    }
                     beta_ = betaValues.GetValue(seq_i - windowStart);
                     Compute(curSingleV, curQKOffset, curVOffset, storeStateNow);
                     if (attnOutBufferNum_ == BUFFER_NUM) {
@@ -1392,7 +1435,9 @@ private:
     uint32_t alignV_;
     uint32_t realV_;
     uint32_t stateCapacity_;
+    uint32_t stateOutCapacity_;
     uint32_t ssmStateStride_;
+    uint32_t ssmStateLen_;
     uint64_t queryTokenStride_;
     uint64_t queryHeadStride_;
     uint64_t keyTokenStride_;
@@ -1432,6 +1477,7 @@ private:
     bool inplaceFinalState_;
     bool tokenStateOutput_;
     bool shouldStoreState_;
+    bool needsPerTokenIndex_;
     bool useAddFoldReduce_;
     float beta_;
     float scale_;
