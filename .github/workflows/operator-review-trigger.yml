@@ -1,0 +1,16 @@
+name: FLA Operator Review Trigger
+
+on:
+  pull_request:
+    types: [opened]
+    branches: [main, v26.11.0, v26.12.0]
+
+# Fork PRs only signal the trusted main workflow. No checkout or secrets.
+permissions: {}
+
+jobs:
+  opened:
+    if: vars.ENABLE_OPERATOR_REVIEW == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Opened PR ${{ github.event.pull_request.number }}"

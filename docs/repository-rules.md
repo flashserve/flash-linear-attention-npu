@@ -48,6 +48,8 @@ required Code Owners review 保证每个 PR 至少获得一名 Code Owner approv
 
 ### 算子检视行评
 
+启用 `ENABLE_OPERATOR_REVIEW=true` 后，仅首次创建 PR 时自动运行一次 `operator-review`。后续推送提交、重新打开 PR 或重跑 CI 均不会自动检视。需要检视最新代码时，进入 **Actions → FLA Operator Review → Run workflow**，选择 `main` 并填写 PR 编号。默认仅预览，勾选 `publish` 可发布行评。关闭自动检视后仍可手动运行。
+
 面向 `main`、`v26.11.0`、`v26.12.0` 的 PR，`FLA Operator Review` 发布的每条行评都需由目标分支全仓 `CODEOWNERS` 中的一位负责人点击 **Resolve conversation（已解决）**。其他人误点后，先重新打开讨论，再请负责人确认。推送新提交和讨论变为 outdated 都不能替代确认。
 
 这项要求只影响合入。发布行评前，工作流将 `Code Owner Approval / 2 designated reviewers` 置为 pending。全部确认后仍需满足原有的两人审批要求。预览、零行评报告和其他来源的讨论不新增限制。
@@ -70,7 +72,8 @@ required Code Owners review 保证每个 PR 至少获得一名 Code Owner approv
 
 ```mermaid
 flowchart TD
-    A["提交或更新 PR"] --> B["自动检视"]
+    A["首次创建 PR，已开启自动检视"] --> B["运行 operator-review"]
+    P["手动运行 FLA Operator Review 并勾选 publish"] --> B
     B --> C{"有待确认的 Skill 行评吗？"}
     C -->|没有| K["检查两人审批及其他合入条件"]
     C -->|有| D{"这条意见合理吗？"}
@@ -82,7 +85,7 @@ flowchart TD
     H -->|否| I["按反馈修改代码或补充说明"]
     I --> G
     H -->|是| J["Committer 点击「已解决」"]
-    J --> R["手动复查或等待每小时复查"]
+    J --> R["手动或每小时复查行评解决状态"]
     R --> L{"所有 Skill 行评都由 Committer 解决了吗？"}
     L -->|否| D
     L -->|是| K

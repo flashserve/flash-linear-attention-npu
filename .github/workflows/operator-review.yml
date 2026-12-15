@@ -2,7 +2,7 @@ name: FLA Operator Review
 
 on:
   workflow_run:
-    workflows: ["CI 契约测试"]
+    workflows: ["FLA Operator Review Trigger"]
     types: [completed]
   workflow_dispatch:
     inputs:
@@ -26,8 +26,9 @@ jobs:
       (github.event_name == 'workflow_dispatch' ||
        (vars.ENABLE_OPERATOR_REVIEW == 'true' &&
         github.event.workflow_run.event == 'pull_request' &&
-        github.event.workflow_run.path == '.github/workflows/ci-contract-tests.yml' &&
-        contains(fromJSON('["success","failure"]'), github.event.workflow_run.conclusion)))
+        github.event.workflow_run.path == '.github/workflows/operator-review-trigger.yml' &&
+        github.event.workflow_run.run_attempt == 1 &&
+        github.event.workflow_run.conclusion == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

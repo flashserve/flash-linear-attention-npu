@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
     "fla_review", ROOT / ".github/scripts/fla_review.py"
@@ -17,6 +19,21 @@ SPEC.loader.exec_module(review)
 
 
 class OperatorReviewPublicationTest(unittest.TestCase):
+    def test_only_pr_open_and_manual_dispatch_trigger_review(self):
+        workflows = ROOT / ".github/workflows"
+        trigger = workflows / "operator-review-trigger.yml"
+        signal = yaml.load(trigger.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+        config = yaml.load(
+            (workflows / "operator-review.yml").read_text(encoding="utf-8"),
+            Loader=yaml.BaseLoader,
+        )
+        self.assertEqual(signal["on"]["pull_request"]["types"], ["opened"])
+        self.assertEqual(set(signal["on"]["pull_request"]["branches"]), review.TARGETS)
+        self.assertEqual(config["on"]["workflow_run"]["workflows"], [signal["name"]])
+        self.assertIn(trigger.name, config["jobs"]["scan"]["if"])
+        self.assertIn("workflow_run.run_attempt == 1", config["jobs"]["scan"]["if"])
+        self.assertIn("pr", config["on"]["workflow_dispatch"]["inputs"])
+
     def setUp(self):
         self.pr = {
             "number": 17,
