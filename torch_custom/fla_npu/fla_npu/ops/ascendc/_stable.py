@@ -663,6 +663,11 @@ def npu_recurrent_kda(
 
     scale_value = (float(k.shape[-1]) ** -0.5) if scale is None else float(scale)
     lower = -5.0 if lower_bound is None else float(lower_bound)
+    if scale_value != scale_value or abs(scale_value) == float("inf"):
+        raise RuntimeError(f"npu_recurrent_kda: scale must be finite, got {scale_value}")
+    if safe_gate and not (-5.0 <= lower < 0.0):
+        raise RuntimeError(
+            f"npu_recurrent_kda: lower_bound must be finite and in [-5, 0) when safe_gate=True, got {lower}")
     # Hot path, same shape as npu_recurrent_gated_delta_rule above.
     stream = _current_stream_ptr()
     op = _OP_CACHE.get("npu_recurrent_kda")

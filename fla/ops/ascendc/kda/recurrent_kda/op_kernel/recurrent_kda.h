@@ -594,6 +594,68 @@ private:
         PipeBarrier<PIPE_V>();
     }
 
+    __aicore__ inline void SoftplusVec(LocalTensor<float> xBuf, uint32_t count)
+    {
+        LocalTensor<float> uBuf = broadTmpInUb[0];
+        LocalTensor<float> loBuf = broadTmpInUb[count];
+        LocalTensor<float> polyBuf = broadTmpInUb[2 * count];
+        LocalTensor<float> wBuf = broadTmpInUb[3 * count];
+        LocalTensor<float> tmpBuf = broadTmpInUb[4 * count];
+
+        Abs(uBuf, xBuf, count);
+        PipeBarrier<PIPE_V>();
+        Muls(uBuf, uBuf, -1.0f, count);
+        PipeBarrier<PIPE_V>();
+        Exp(uBuf, uBuf, count);
+        PipeBarrier<PIPE_V>();
+
+        // Split u = exp(-|x|) at 1/16 so small values avoid FP32 1+u cancellation
+        // (e.g. raw=-20, A_log=20) while larger values evaluate log1p(w) stably.
+        Mins(loBuf, uBuf, 0.0625f, count);
+        PipeBarrier<PIPE_V>();
+        Muls(polyBuf, loBuf, -1.0f / 6.0f, count);
+        PipeBarrier<PIPE_V>();
+        Adds(polyBuf, polyBuf, 1.0f / 5.0f, count);
+        PipeBarrier<PIPE_V>();
+        Mul(polyBuf, polyBuf, loBuf, count);
+        PipeBarrier<PIPE_V>();
+        Adds(polyBuf, polyBuf, -1.0f / 4.0f, count);
+        PipeBarrier<PIPE_V>();
+        Mul(polyBuf, polyBuf, loBuf, count);
+        PipeBarrier<PIPE_V>();
+        Adds(polyBuf, polyBuf, 1.0f / 3.0f, count);
+        PipeBarrier<PIPE_V>();
+        Mul(polyBuf, polyBuf, loBuf, count);
+        PipeBarrier<PIPE_V>();
+        Adds(polyBuf, polyBuf, -0.5f, count);
+        PipeBarrier<PIPE_V>();
+        Mul(polyBuf, polyBuf, loBuf, count);
+        PipeBarrier<PIPE_V>();
+        Adds(polyBuf, polyBuf, 1.0f, count);
+        PipeBarrier<PIPE_V>();
+        Mul(polyBuf, polyBuf, loBuf, count);
+        PipeBarrier<PIPE_V>();
+
+        Sub(wBuf, uBuf, loBuf, count);
+        Adds(tmpBuf, loBuf, 1.0f, count);
+        PipeBarrier<PIPE_V>();
+        Div(wBuf, wBuf, tmpBuf, count);
+        PipeBarrier<PIPE_V>();
+        Muls(tmpBuf, wBuf, 1.0e30f, count);
+        Adds(wBuf, wBuf, 1.0f, count);
+        PipeBarrier<PIPE_V>();
+        Mins(tmpBuf, tmpBuf, 1.0f, count);
+        Ln(wBuf, wBuf, count);
+        PipeBarrier<PIPE_V>();
+        Mul(wBuf, wBuf, tmpBuf, count);
+        PipeBarrier<PIPE_V>();
+        Add(polyBuf, polyBuf, wBuf, count);
+        Maxs(xBuf, xBuf, 0.0f, count);
+        PipeBarrier<PIPE_V>();
+        Add(xBuf, xBuf, polyBuf, count);
+        PipeBarrier<PIPE_V>();
+    }
+
     __aicore__ inline void ApplyGateInKernel(uint64_t head, int32_t seqLen)
     {
         uint32_t total = static_cast<uint32_t>(seqLen) * alignK_;
@@ -631,20 +693,13 @@ private:
             Muls(gateInUb, gateInUb, lowerBound_, total);
             PipeBarrier<PIPE_V>();
         } else {
-            Abs(broadTmpInUb, gateInUb, total);
-            PipeBarrier<PIPE_V>();
-            Muls(broadTmpInUb, broadTmpInUb, -1.0f, total);
-            PipeBarrier<PIPE_V>();
-            Exp(broadTmpInUb, broadTmpInUb, total);
-            PipeBarrier<PIPE_V>();
-            Adds(broadTmpInUb, broadTmpInUb, 1.0f, total);
-            PipeBarrier<PIPE_V>();
-            Ln(broadTmpInUb, broadTmpInUb, total);
-            PipeBarrier<PIPE_V>();
-            Maxs(gateInUb, gateInUb, 0.0f, total);
-            PipeBarrier<PIPE_V>();
-            Add(gateInUb, gateInUb, broadTmpInUb, total);
-            PipeBarrier<PIPE_V>();
+            if (static_cast<uint32_t>(seqLen) * 5U <= vStep_) {
+                SoftplusVec(gateInUb, total);
+            } else {
+                for (int32_t row = 0; row < seqLen; ++row) {
+                    SoftplusVec(gateInUb[static_cast<uint32_t>(row) * alignK_], alignK_);
+                }
+            }
             Muls(gateInUb, gateInUb, -expA, total);
             PipeBarrier<PIPE_V>();
         }

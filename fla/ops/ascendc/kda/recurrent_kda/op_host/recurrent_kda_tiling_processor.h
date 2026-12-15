@@ -755,10 +755,9 @@ private:
                             tiling.nv, tiling.nk);
         return ge::GRAPH_FAILED;
     }
-        OP_CHECK_IF(tiling.safeGate && (ctx_.isA5 ? !(tiling.lowerBound >= -5.0f && tiling.lowerBound < 0.0f) :
-                                             (tiling.lowerBound < -5.0f || tiling.lowerBound >= 0.0f)),
+        OP_CHECK_IF(tiling.safeGate && !(tiling.lowerBound >= -5.0f && tiling.lowerBound < 0.0f),
                     OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(ctx_.nodeName, "lower_bound",
-                        std::to_string(tiling.lowerBound), "must be in [-5, 0) when safe_gate is true"),
+                        std::to_string(tiling.lowerBound), "must be finite and in [-5, 0) when safe_gate is true"),
                     return ge::GRAPH_FAILED);
         return ge::GRAPH_SUCCESS;
     }

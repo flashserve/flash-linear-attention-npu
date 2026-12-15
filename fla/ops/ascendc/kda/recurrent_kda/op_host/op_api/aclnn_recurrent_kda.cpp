@@ -26,6 +26,7 @@
 #include "opdev/tensor_view_utils.h"
 #include "acl/acl_rt.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -615,10 +616,15 @@ bool CheckShape(const RecurrentKdaParams &params, RecurrentKdaLayout layout, boo
             return false;
         }
     }
-    if (params.safeGate && (extendedContract ? !(params.lowerBound >= -5.0 && params.lowerBound < 0.0) :
-                                      (params.lowerBound < -5.0 || params.lowerBound >= 0.0))) {
+    if (!std::isfinite(params.scale)) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON("aclnnRecurrentKda", "scale",
+            std::to_string(params.scale), "must be finite");
+        return false;
+    }
+    if (params.safeGate && !(std::isfinite(params.lowerBound) &&
+                             params.lowerBound >= -5.0 && params.lowerBound < 0.0)) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON("aclnnRecurrentKda", "lower_bound",
-            std::to_string(params.lowerBound), "must be in [-5, 0) when safe_gate=True");
+            std::to_string(params.lowerBound), "must be finite and in [-5, 0) when safe_gate=True");
         return false;
     }
     return true;
