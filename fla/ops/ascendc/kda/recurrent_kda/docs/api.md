@@ -31,29 +31,29 @@ Shape 符号统一引用 [KDA 模型符号表](../../README.md#model-shape-symbo
 | `A_log` | 条件必选 | `[H_v]` | FP32 | ND | `use_gate_in_kernel=True` 时，A5/A6 必选；A2/A3 可省略（等价于单位衰减 `exp(0)=1`） |
 | `dt_bias` | 可选 | `[H_v*K]` 或 `[H_v,K]` | FP32 | ND | raw gate 偏置 |
 | `num_accepted_tokens` | 可选 | `[seq_num]` | INT32/INT64 | ND | 必须与 `ssm_state_indices` 一起传 |
-| `out` | 可选（Python 主入口） | 与 `v` 相同 | 与 `v` 相同 | BSND/TND | 预分配连续输出缓冲区；传入时 kernel 直接写入该缓冲区并返回同一张量 |
+| `out` | 可选（Python 主入口） | 与 `v` 相同 | 与 `v` 相同 | BSND/TND | 预分配连续输出缓冲区；传入时通过 `npu_recurrent_kda.out` 写入并返回同一张量，禁止与 `initial_state` 或任何输入张量内存重叠（允许同 storage 不重叠切片） |
 
 ### 2.2 输出
 
 | 名称 | Shape | Dtype | 说明 |
 | --- | --- | --- | --- |
 | `out` | 与 `v` 相同 | 与 `v` 相同 | recurrent 输出 |
-| `final_state` | 与 `initial_state` 同 shape/dtype（A2/A3 传入 `ssm_state_indices` 且 `inplace_final_state=False, output_final_state=True` 时为 `[total_tokens,H_v,K/V,V/K]`） | FP32/BF16 | 原位模式与输入 alias；非原位模式为独立输出；`output_final_state=False` 时 Python 主入口不返回 state |
+| `final_state` | 原位或无索引非原位时与 `initial_state` 同 shape/dtype；A2/A3 传入 `ssm_state_indices` 且 `inplace_final_state=False, output_final_state=True` 时严格要求 `[total_tokens,H_v,V/K,K/V]`（逐 token 写回） | 原生 API 保持与 `initial_state` 相同（FP32/BF16）；上游 `fla_npu.adapters.recurrent_kda` 非原位返回原生 FP32 | 原位模式与输入 alias；非原位模式为独立输出；`output_final_state=False` 时 Python 主入口不返回 state |
 
 ### 2.3 属性
 
 | 名称 | 类型 | 默认值 | 取值范围 | 说明 |
 | --- | --- | --- | --- | --- |
 | `layout` | str | `BSND` | `{"BSND", "TND"}` | 输入布局 |
-| `scale` | float? | Python 为 `K ** -0.5`；aclnn 由调用方传入 | 浮点数 | 乘到 query 上 |
+| `scale` | float? | Python 为 `K ** -0.5`；aclnn 由调用方传入 | 有限浮点数 | 乘到 query 上；NaN/Inf 在 host 侧拒绝 |
 | `output_final_state` | bool | `false` | `{false, true}` | Python 主入口是否返回最终状态 |
 | `inplace_final_state` | bool | `true` | `{false, true}` | 是否把最终状态写回 `initial_state` |
 | `use_qk_l2norm_in_kernel` | bool | `false` | `{false, true}` | 是否在 kernel 内对 q/k 做 L2 normalize |
-| `use_gate_in_kernel` | bool | `false` | `{false, true}` | 是否把 `g` 解释为 raw gate |
+| `use_gate_in_kernel` | bool | `false` | `{false, true}` | 是否把 `g` 解释为 raw gate（采用数值稳定 softplus，避免极小负值下的 FP32 精度抵消） |
 | `use_beta_sigmoid_in_kernel` | bool | `false` | `{false, true}` | 是否在 kernel 内计算 `sigmoid(beta)` |
 | `allow_neg_eigval` | bool | `false` | `{false, true}` | beta sigmoid 后是否乘 2 |
 | `safe_gate` | bool | `false` | `{false, true}` | raw gate 的 safe 分支 |
-| `lower_bound` | float? | `-5.0` | `[-5,0)` when `safe_gate=True` | safe gate 下界 |
+| `lower_bound` | float? | `-5.0` | 有限值且 `[-5,0)` when `safe_gate=True` | safe gate 下界；NaN/Inf/越界在 host 侧拒绝 |
 | `state_v_first` | bool | `false` | `{false, true}` | true 为 `[state_capacity,H_v,V,K]`，false 为 `[state_capacity,H_v,K,V]` |
 
 ## 3. aclnn API
@@ -137,7 +137,9 @@ recurrent_kda(q, k, v, g, beta, initial_state=None, *,
               out=None)
 ```
 
-稳定入口经 Stable-ABI 适配层调用 aclnn（纯 Python `ctypes` 直调保留为参考实现与回退），不依赖 legacy `torch.ops.npu` 注册。`initial_state` 必须显式传入非 `None` 张量。
+稳定入口经 Stable-ABI 适配层调用 aclnn（纯 Python `ctypes` 直调保留为参考实现与回退），不依赖 legacy `torch.ops.npu` 注册。
+Stable dispatcher 保持原有 23 参数默认入口 `fla_npu_stable::npu_recurrent_kda`（`out=None` 时走零额外开销的 23 参数快路径），并以附加重载 `fla_npu_stable::npu_recurrent_kda.out`（24 参数，`stream` 仍在末尾）支持预分配 `out` 缓冲区，不改变现有 ACLNN C ABI。
+`initial_state` 必须显式传入非 `None` 张量。
 签名保留 `initial_state=None` 默认值以保持调用形状兼容；省略该参数或显式传入 `None` 时，
 原位和非原位模式均在 Python 层抛出 `RuntimeError`，消息为
 `npu_recurrent_kda: initial_state must not be None`。
@@ -208,12 +210,28 @@ A6 的 V=256 在 arch92 engine 内按 128 切片串行处理。
 `torch.ops.npu.npu_recurrent_kda` 不属于当前支持范围，也不提供兼容性保证。请使用
 `fla_npu.ops.ascendc` 的稳定入口或 aclnn API。
 
-## 7. 已知限制
+## 7. 允许输入范围、已真机覆盖矩阵与已知限制
+
+### 7.1 允许输入范围与平台覆盖状态
+
+| 维度 | 允许输入范围（Host/Tiling 契约） | A2（`ascend910b` / 910B3）真机已验证规格 | A3（`ascend910_93`）状态 | A5/A6 平台隔离 |
+| --- | --- | --- | --- | --- |
+| `q/k/v/out` dtype | A2/A3: `BF16` / `FP16` / `FP32`（四者一致） | 覆盖全部三种 dtype（`BF16` / `FP16` / `FP32`） | 仅编译验证（`.run` 与 54 个 kernel 对象），真机待验 | 保持仅 `BF16`，未改动 `arch35/arch92` |
+| `g/beta` dtype | `FP32` / `BF16` / `FP16` | 覆盖 `FP32` / `BF16` / `FP16` 组合 | 仅编译验证，真机待验 | 保持原契约 |
+| `initial_state` dtype | `FP32` / `BF16` | 原生 API 覆盖 `FP32` / `BF16`；上游 adapter 非原位返回原生 `FP32` | 仅编译验证，真机待验 | 保持原契约 |
+| `(K, V)` 维度 | A2/A3: `1 <= K <= 128`, `1 <= V <= 256` | 已真机覆盖 `(7,7)`, `(8,8)`, `(9,9)`, `(16,16)`, `(32,24)`, `(60,60)`, `(60,100)`, `(60,160)`, `(64,64)`, `(100,100)`, `(128,128)`, `(128,256)` | 仅编译验证，真机待验 | 保持仅 `(128,128)` 与 `(128,256)` |
+| 布局与模式 | `BSND` / `TND`、`cu_seqlens`、1D/2D `ssm_state_indices`、`num_accepted_tokens`、K-first/V-first、原位/非原位/无状态输出、预分配 `out` | 上游 45/45 Recurrent 用例（`FLA_CI_ENV=0`）、原有 10/10 回归及 `test_npu_recurrent_kda_a2a3.py` 边界/精度/兼容性回归全量通过 | 仅编译验证，真机待验 | A5/A6 tiling/kernel 逻辑保持隔离 |
+
+### 7.2 边界校验与已知限制
 
 - `q/k/v/out` 在 A2/A3 支持 BF16/FP16/FP32（四者 dtype 须一致）；A5/A6 当前仅支持 BF16。
 - `K/V` 在 A2/A3 支持 `1 <= K <= 128` 且 `1 <= V <= 256`；A5/A6 当前仅支持 `K=128,V=128` 或 `K=128,V=256`。
 - A2/A3 非原位无索引 varlen 空序列按位透传对应 `initial_state` 至 `final_state`；带 `ssm_state_indices` 的空序列仍不读取 `ssm_state_indices/num_accepted_tokens`，也不修改状态池。
-- A2/A3 传入 `ssm_state_indices` 且 `inplace_final_state=False, output_final_state=True` 时，输出逐 token 状态 `[total_tokens,H_v,V/K,K/V]`，保持输入状态池不变。
+- A2/A3 传入 `ssm_state_indices` 且 `inplace_final_state=False, output_final_state=True` 时，启用逐 token 状态输出，host 侧（ACLNN / InferShape / Tiling / Stable）严格校验 `final_state` 形状为 `[total_tokens,H_v,V/K,K/V]` 且位于 storage 合法范围内；容量不足或形状不匹配在 host 侧直接以 `ACLNN_ERR_PARAM_INVALID (161002)` 拒绝。
+- Dense 2D `ssm_state_indices` 在需要逐 token 写回状态池的模式（`inplace_final_state=True` 或非逐 token 输出模式）下，host 侧严格校验行宽 `dim1 >= T`；在 A2/A3 `separate`（逐 token 输出）或 `output_final_state=False, inplace_final_state=False` 模式下，仅读取初始槽位，允许行宽 `< T`。device 侧每次读取索引与写回状态前均保留防御性边界检查。
+- `out` 缓冲区在 Stable 与 ACLNN host 侧均执行字节区间重叠校验，禁止与 `initial_state`、`final_state` 或任意输入张量内存重叠（包括完全别名、部分重叠与非零 offset 重叠），允许同一底层 storage 的不重叠切片。
+- `scale` 与 `safe_gate=True` 时的 `lower_bound` 均须为有限浮点数（`lower_bound` 须满足 `-5.0 <= lower_bound < 0.0`），NaN/Inf 在 host 侧拒绝。
+- 上游兼容适配器 `fla_npu.adapters.recurrent_kda` 对齐上游 `fused_recurrent_kda` 契约：非原位且输入状态池非 FP32（如 BF16）时，直接以无损 FP32 初始状态进入 AscendC 计算并返回原生 FP32 `final_state`，不先落盘 BF16 再转回 FP32，且保持调用方输入状态池逐位不变；原生 `fla_npu.ops.ascendc.npu_recurrent_kda` 保持与 `initial_state` 一致的返回状态 dtype 契约。
 - Python/aclnn 入口支持符合 stride 约束的非连续 Q/K/V 与 `initial_state`。
 - Q/K/V 直接访问要求 feature stride=1、head/token 区间不重叠、stride 为正；BSND `B>1` 时
   `batchStride == T * tokenStride`。已验证的 feature-gap、zero-stride、batch-gap view 由 ACLNN
