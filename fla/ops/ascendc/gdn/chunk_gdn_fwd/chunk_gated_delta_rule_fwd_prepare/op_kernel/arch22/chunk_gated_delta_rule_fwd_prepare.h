@@ -14,7 +14,7 @@ namespace GdnUnifiedPrepare {
 
 // 只改变同 owner 的 Scores 发射时点；所有证明失败都沿原顺序。
 template <typename InputT, bool Prepared, int V, int BT, bool UOutputFp32 = false,
-          bool PrivateInverse = false>
+          bool PrivateInverse = false, bool PairKkQk = false>
 class ScoreLookahead {
     struct Range { GM_ADDR address; uint64_t bytes; };
     const Args &a_;
@@ -113,7 +113,7 @@ public:
                 if (!ScaleBytes(masked, BT * sizeof(InputT)) || !AddWrite(a.qkMasked, masked)) return;
             }
         }
-        enabled_ = SafeRead(a.k, keys);
+        enabled_ = SafeRead(a.k, keys) && (!PairKkQk || SafeRead(a.q, keys));
     }
 
     __aicore__ inline bool Next(uint64_t work, uint64_t hksPerTask, Chunk &c) const
@@ -163,9 +163,12 @@ public:
 };
 
 template <typename InputT, bool Prepared, int V, int BT, int QkvLayout, bool QkNorm = false,
-          bool RawBthPrefix = false, bool UOutputFp32 = false, bool VectorSolve32 = false>
+          bool RawBthPrefix = false, bool UOutputFp32 = false, bool VectorSolve32 = false,
+          bool PairKkQk = false>
 __aicore__ inline void Run(const Args &args, uint32_t tailChunks = 0, uint32_t firstCore = 0)
 {
+    static_assert(!PairKkQk || (VectorSolve32 && !Prepared && !QkNorm && BT == 32),
+        "Paired KK/QK requires the private masked BT32 path");
     static_assert(!VectorSolve32 || (BT == 32 && UOutputFp32), "Vector Solve requires FlashGDN BT32");
     static_assert(sizeof(InputT) == 2, "GDN preserves its FP16/BF16 intermediate rounding");
     static_assert(V == 128 || V == 256);
@@ -177,7 +180,7 @@ __aicore__ inline void Run(const Args &args, uint32_t tailChunks = 0, uint32_t f
         "Raw BTH prefix requires unprepared scalar gates");
     constexpr uint32_t Window = kHeadsPerWindow;
     const uint64_t g = args.hv / args.hk;
-    const auto p = MakeWorkspaceLayout(BT, V, g);
+    const auto p = MakeWorkspaceLayout(BT, V, g, PairKkQk);
     uint64_t total = WorkItems(args.batch, args.nt, args.hk, g, BT);
     uint64_t group = GroupId();
     const uint64_t step = GetBlockNum() - firstCore;
@@ -188,15 +191,15 @@ __aicore__ inline void Run(const Args &args, uint32_t tailChunks = 0, uint32_t f
         else total -= tail;
     }
     if (group >= total) return; // 空物理组不建立资源、不 seed、不等待集合。
-    Resources owner(Cube<InputT, V, BT, QkvLayout, UOutputFp32, VectorSolve32>::kCSlots); // 跨 task/wave 仅此一个资源拥有者。
+    Resources owner(Cube<InputT, V, BT, QkvLayout, UOutputFp32, VectorSolve32, PairKkQk>::kCSlots); // 跨 task/wave 仅此一个资源拥有者。
     if ASCEND_IS_AIC {
         SetHF32Mode(false);
-        Cube<InputT, V, BT, QkvLayout, UOutputFp32, VectorSolve32> cube(owner, args, p);
+        Cube<InputT, V, BT, QkvLayout, UOutputFp32, VectorSolve32, PairKkQk> cube(owner, args, p);
         // 整个持久 work 循环仅 seed 一次。Norm模板专用0，1仍留给其它kernel。
         CrossCoreSetFlag<0x2, PIPE_MTE2>(6);
         CrossCoreSetFlag<0x2, PIPE_MTE2>(7);
         uint64_t wave = 0;
-        ScoreLookahead<InputT, Prepared, V, BT, UOutputFp32, VectorSolve32> lookahead(args, p, GetBlockNum(), step < total - group);
+        ScoreLookahead<InputT, Prepared, V, BT, UOutputFp32, VectorSolve32, PairKkQk> lookahead(args, p, GetBlockNum(), step < total - group);
         bool primed = false;
         uint64_t pendingWork = 0;
         Chunk pendingChunk{};
@@ -211,7 +214,7 @@ __aicore__ inline void Run(const Args &args, uint32_t tailChunks = 0, uint32_t f
             }
             for (uint64_t begin = c.headBegin; begin < c.headEnd;) {
                 const uint32_t windows = static_cast<uint32_t>(Min(2, CeilDiv(c.headEnd - begin, Window)));
-                if constexpr (VectorSolve32) {
+                if constexpr (VectorSolve32 && !PairKkQk) {
                     // 预mask读取raw QK：先完成其FIX，再复用原4/5发布KK与QK就绪。
                     if (begin == c.headBegin && args.qkMasked != nullptr && args.qkRaw != nullptr)
                         cube.QueryScores(c);
@@ -224,7 +227,9 @@ __aicore__ inline void Run(const Args &args, uint32_t tailChunks = 0, uint32_t f
                 if constexpr (VectorSolve32) {
                     // 4/5已发布KK：在AIV做KKT/求逆时，每个owned HK仅生成一次独立QK。
                     // 必须在下一work的Scores覆盖retained K之前完成其末次MTE1读取。
-                    if (begin == c.headBegin && args.qkRaw != nullptr && args.qkMasked == nullptr) cube.QueryScores(c);
+                    if constexpr (!PairKkQk) {
+                        if (begin == c.headBegin && args.qkRaw != nullptr && args.qkMasked == nullptr) cube.QueryScores(c);
+                    }
                     // 两个 AIV 的最后一次 MTE2 读完成后，允许下一任务的 Scores 与求逆并行。
                     if (c.headEnd - begin <= windows * Window) {
                         CrossCoreWaitFlag<0x2, PIPE_MTE2>(1);
@@ -289,7 +294,7 @@ __aicore__ inline void Run(const Args &args, uint32_t tailChunks = 0, uint32_t f
         }
     }
     if ASCEND_IS_AIV {
-        Vector<InputT, Prepared, V, BT, QkvLayout, QkNorm, RawBthPrefix, VectorSolve32> vector(owner, args, p);
+        Vector<InputT, Prepared, V, BT, QkvLayout, QkNorm, RawBthPrefix, VectorSolve32, PairKkQk> vector(owner, args, p);
         uint64_t wave = 0;
         for (uint64_t work = group; work < total; work += step) {
             const Chunk c = Decode<BT>(args, work, p.hkPerTask);

@@ -14,9 +14,11 @@
 
 namespace GdnUnifiedPrepare {
 template <typename InputT, int V, int BT, int QkvLayout, bool UOutputFp32 = false,
-          bool VectorSolve32 = false>
+          bool VectorSolve32 = false, bool PairKkQk = false>
 class Cube {
 public:
+    static_assert(!PairKkQk || (BT == 32 && V == 128 && UOutputFp32 && VectorSolve32 &&
+        std::is_same<InputT, bfloat16_t>::value), "Paired scores require private BF16 BT32");
     static constexpr uint64_t kFullCBytes = CeilDiv(BT, 16) * 16 *
         CeilDiv(Max(BT, Max(V, 128)), 16) * 16 * sizeof(float);
     static constexpr uint32_t kCSlots = kFullCBytes <= Local::kL0CBytes / 2 ? 2 : 1;
@@ -135,6 +137,54 @@ private:
         WaitFlag<HardEvent::MTE2_MTE1>(r_.l1Ready);
         // 两个通用lane的信用仍在末次MTE1读后归还；没有新增或复用未闭合event。
         MultiplyL1<InputT, float, true>(left, right, output, valid, valid, 128, BT, 128, true);
+    }
+
+    __aicore__ inline void PairedKeyProduct(const Chunk &c, uint64_t hk, GlobalTensor<float> output)
+    {
+        static_assert(BT == 32 && UOutputFp32 && VectorSolve32,
+            "KK/QK pair is a private Flash BT32 product");
+        using TC = Copy<InputT, float, true>;
+        static_assert(64 * 128 * sizeof(InputT) <= kMergeBankOffset);
+        static_assert(64 * BT * sizeof(float) <= kFullCBytes);
+        const uint32_t valid = static_cast<uint32_t>(c.valid);
+        const uint64_t kOffset = InputOffset<QkvLayout>(a_, c, hk, a_.hk, 128);
+        const uint64_t kStride = QkvLayout == 1 ? a_.hk * 128 : 128;
+        const uint64_t qOffset = a_.qTokenMajor != 0
+            ? ((c.batch * a_.tokens + c.row) * a_.hk + hk) * 128
+            : ((c.batch * a_.hk + hk) * a_.tokens + c.row) * 128;
+        const uint64_t qStride = a_.qTokenMajor != 0 ? a_.hk * 128 : 128;
+        auto kg = Gm<InputT>(a_.k, a_.batch * a_.hk * a_.tokens * 128);
+        auto qg = Gm<InputT>(a_.q, a_.batch * a_.hk * a_.tokens * 128);
+        auto kA = tla::MakeTensor(kg[kOffset],
+            tla::MakeLayoutFromTag(Catlass::layout::RowMajor(valid, 128, kStride)), Catlass::Arch::PositionGM{});
+        auto qA = tla::MakeTensor(qg[qOffset],
+            tla::MakeLayoutFromTag(Catlass::layout::RowMajor(valid, 128, qStride)), Catlass::Arch::PositionGM{});
+        auto kB = tla::MakeTensor(kg[kOffset],
+            tla::MakeLayoutFromTag(Catlass::layout::ColumnMajor(128, valid, kStride)), Catlass::Arch::PositionGM{});
+        auto leftStorage = r_.template L1<InputT>(Local::kGemmA);
+        auto left = tla::MakeTensor(leftStorage,
+            tla::MakeLayout<InputT, typename TC::LayoutTagL1A>(uint32_t{64}, uint32_t{128}),
+            Catlass::Arch::PositionL1{});
+        auto right = tla::MakeTensor(r_.template L1<InputT>(Local::kGemmB),
+            tla::MakeLayout<InputT, typename TC::LayoutTagL1B>(uint32_t{128}, valid), Catlass::Arch::PositionL1{});
+        // 在完整父zN中按坐标叠行，Q始终位于32行；尾块GM只读valid行。
+        auto top = tla::GetTile(left, tla::MakeCoord(0, 0), tla::MakeShape(valid, uint32_t{128}));
+        auto bottom = tla::GetTile(left, tla::MakeCoord(BT, 0), tla::MakeShape(valid, uint32_t{128}));
+        typename TC::template CopyGmToL1A<decltype(kA)> copyA;
+        typename TC::template CopyGmToL1B<decltype(kB)> copyB;
+        WaitFlag<HardEvent::MTE1_MTE2>(r_.l1Free[0]);
+        WaitFlag<HardEvent::MTE1_MTE2>(r_.l1Free[1]);
+        // M64的未用行也定义为+0；清零与三次copy同属MTE2，ready关闭全部写者。
+        AscendC::InitConstValueParams<InputT> clear(1,
+            static_cast<uint16_t>(64 * 128 * sizeof(InputT) / 32), 0, static_cast<InputT>(0));
+        AscendC::InitConstValue(leftStorage, clear);
+        copyA(top, kA);
+        copyA(bottom, qA);
+        copyB(right, kB);
+        SetFlag<HardEvent::MTE2_MTE1>(r_.l1Ready);
+        WaitFlag<HardEvent::MTE2_MTE1>(r_.l1Ready);
+        // GM为[2,BT,BT]，KK/QK的固定起点分别为0和BT*BT。
+        MultiplyL1<InputT, float, true>(left, right, output, 64, valid, 128, BT, 128, true);
     }
 
     template <class T, class C, bool TransB = false>
@@ -357,23 +407,31 @@ public:
 
     __aicore__ inline void Scores(const Chunk &c)
     {
-        auto kg = Gm<InputT>(a_.k, a_.batch * a_.hk * a_.tokens * 128);
-        auto scores = Gm<float>(core_, p_.scoreBytes / sizeof(float));
-        if constexpr (BT == 32 && UOutputFp32) {
-            if (a_.qkRaw != nullptr) {
-                for (uint64_t hk = c.hkBegin; hk < c.hkEnd; ++hk) {
-                    RetainedKeyProduct<false>(c, hk, scores[(hk - c.hkBegin) * BT * BT]);
-                }
-                return;
+        if constexpr (PairKkQk) {
+            auto scores = Gm<float>(core_, p_.scoreBytes / sizeof(float));
+            for (uint64_t hk = c.hkBegin; hk < c.hkEnd; ++hk) {
+                PairedKeyProduct(c, hk, scores[(hk - c.hkBegin) * 2 * BT * BT]);
             }
+        } else {
+            auto kg = Gm<InputT>(a_.k, a_.batch * a_.hk * a_.tokens * 128);
+            auto scores = Gm<float>(core_, p_.scoreBytes / sizeof(float));
+            if constexpr (BT == 32 && UOutputFp32) {
+                if (a_.qkRaw != nullptr) {
+                    for (uint64_t hk = c.hkBegin; hk < c.hkEnd; ++hk) {
+                        RetainedKeyProduct<false>(c, hk, scores[(hk - c.hkBegin) * BT * BT]);
+                    }
+                    return;
+                }
+            }
+            for (uint64_t hk = c.hkBegin; hk < c.hkEnd; ++hk) {
+                const uint64_t offset = InputOffset<QkvLayout>(a_, c, hk, a_.hk, 128);
+                const uint64_t stride = QkvLayout == 1 ? a_.hk * 128 : 128;
+                GmProduct<InputT, float, true>(kg[offset], kg[offset], scores[(hk - c.hkBegin) * BT * BT],
+                    c.valid, c.valid, 128, stride, stride, BT);
+            }
+            // raw score 仅在下一个 HK task 开始时覆盖；本 task 的所有 G>pack waves 只读它。
+
         }
-        for (uint64_t hk = c.hkBegin; hk < c.hkEnd; ++hk) {
-            const uint64_t offset = InputOffset<QkvLayout>(a_, c, hk, a_.hk, 128);
-            const uint64_t stride = QkvLayout == 1 ? a_.hk * 128 : 128;
-            GmProduct<InputT, float, true>(kg[offset], kg[offset], scores[(hk - c.hkBegin) * BT * BT],
-                c.valid, c.valid, 128, stride, stride, BT);
-        }
-        // raw score 仅在下一个 HK task 开始时覆盖；本 task 的所有 G>pack waves 只读它。
     }
 
     __aicore__ inline void QueryScores(const Chunk &c)

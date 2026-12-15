@@ -8,8 +8,10 @@
 
 namespace GdnUnifiedPrepare {
 template <typename InputT, bool Prepared, int V, int BT, int QkvLayout, bool QkNorm = false,
-          bool RawBthPrefix = false, bool VectorSolve32 = false>
+          bool RawBthPrefix = false, bool VectorSolve32 = false, bool PairKkQk = false>
 class Vector {
+    static_assert(!PairKkQk || (VectorSolve32 && BT == 32 && !Prepared && !QkNorm),
+        "Paired score planes require the private masked BT32 consumer");
     static constexpr uint32_t Half = kHeadsPerWindow / 2;
     static constexpr uint32_t KktRows = BT == 64 ? 64 : 32;
     static constexpr uint32_t KktBatchRows = Half * KktRows;
@@ -474,12 +476,14 @@ class Vector {
             uint64_t(BT), static_cast<uint8_t>(rows), {1, 0, 0, BT / 8, 0, 0});
         PipeBarrier<PIPE_V>();
         r_.template Fence<HardEvent::V_MTE2>();
-        auto qk = Gm<float>(a_.qkRaw, a_.batch * a_.hk * a_.tokens * BT);
+        auto qk = Gm<float>(PairKkQk ? core_ : a_.qkRaw,
+            PairKkQk ? p_.scoreBytes / sizeof(float) : a_.batch * a_.hk * a_.tokens * BT);
         Invalidate(qk);
         for (uint32_t h = 0; h < count; ++h) {
             const uint64_t global = headBegin + sub_ * Half + h;
             const uint64_t key = global / (a_.hv / a_.hk);
-            const uint64_t offset = ((c.batch * a_.hk + key) * a_.tokens + c.row) * BT;
+            const uint64_t offset = PairKkQk ? ((key - c.hkBegin) * 2 + 1) * BT * BT :
+                ((c.batch * a_.hk + key) * a_.tokens + c.row) * BT;
             LoadRect(raw[h * rows * BT], qk[offset], rows, rows, BT, BT);
         }
         // 与O保持逐步FP32舍入：min(delta,0) -> exp -> 乘含对角mask -> raw QK。
@@ -1165,7 +1169,7 @@ public:
             r_.template Fence<HardEvent::MTE3_V>();
             r_.template Fence<HardEvent::V_MTE2>();
             for (uint32_t h = 0; h < count; ++h)
-                LoadRect(score[h * rows * BT], scores[hk[h] * BT * BT + rowBase * BT], rows, c.valid, BT, BT);
+                LoadRect(score[h * rows * BT], scores[hk[h] * (PairKkQk ? 2 : 1) * BT * BT + rowBase * BT], rows, c.valid, BT, BT);
             Duplicate(gate, 0.0f, batchRows * BT);
             PipeBarrier<PIPE_V>();
             const uint8_t rs = BT / 8;

@@ -97,7 +97,7 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
     if (!GdnUnifiedPrepare::MakeStandalonePlan(b, hk, hv, tokens, bt, dim, nt, packed,
                                               launchCores, 2ULL * launchCores, false, prep, true)) return false;
     // 独立 Prepare 会按 task 数缩核；融合 launch 的 GetBlockNum() 恒为 launchCores。
-    const auto prepLayout = GdnUnifiedPrepare::MakeWorkspaceLayout(bt, dim, hv / hk);
+    const auto prepLayout = GdnUnifiedPrepare::MakeWorkspaceLayout(bt, dim, hv / hk, true);
     prep.cores = launchCores;
     if (!StandaloneMul(prepLayout.coreBytes, launchCores, prep.scratchBytes)) return false;
     // FlashGDN VectorSolve32的A使用core scratch内既有x双槽，无全域A区。

@@ -43,7 +43,7 @@ struct WorkspaceLayout {
     uint64_t coreBytes;
 };
 
-GDN_UP_CONSTEXPR WorkspaceLayout MakeWorkspaceLayout(uint64_t bt, uint64_t v, uint64_t g)
+GDN_UP_CONSTEXPR WorkspaceLayout MakeWorkspaceLayout(uint64_t bt, uint64_t v, uint64_t g, bool pairKkQk = false)
 {
     WorkspaceLayout p{};
     p.taskHeadCapacity = kTaskTokenBudget / bt;
@@ -61,7 +61,7 @@ GDN_UP_CONSTEXPR WorkspaceLayout MakeWorkspaceLayout(uint64_t bt, uint64_t v, ui
     p.headBytes = Align512(rhsEnd);
     p.slotBytes = p.slotHeadCapacity * p.headBytes;
     // 固定按最大 HK 数预留，host 的每组步长只依赖 BT/V；实际只写 hkPerTask 份。
-    p.scoreBytes = Align512(p.taskHeadCapacity * bt * bt * sizeof(float));
+    p.scoreBytes = Align512(p.taskHeadCapacity * bt * bt * sizeof(float) * (pairKkQk ? 2 : 1));
     p.slotsOffset = p.scoreBytes;
     p.tempOffset = p.slotsOffset + 2 * p.slotBytes;
     p.coreBytes = Align512(p.tempOffset + bt * bt); // 一个最大 (BT/2)^2 FP32 GM 桥。
