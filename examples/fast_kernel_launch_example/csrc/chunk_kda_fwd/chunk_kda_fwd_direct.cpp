@@ -731,13 +731,14 @@ Result ChunkKdaFwdDirect(const at::Tensor &q, const at::Tensor &k, const at::Ten
     TORCH_CHECK(!allowNeg || sigmoid,
                 "chunk_kda_fwd_direct: allow_neg_eigval requires use_beta_sigmoid_in_kernel");
     const bool switches = normalize || sigmoid || !useExp2 || epsilon != DEFAULT_EPSILON;
-    const bool hasEmpty = std::find(shape.counts.begin(), shape.counts.end(), 0) != shape.counts.end();
-    const bool single = hasEmpty || (!switches && shape.hv * shape.chunks < THREE_STAGE_MIN_WORK);
+    const auto minChunks = shape.counts.empty() ? shape.chunks
+                                                : *std::min_element(shape.counts.begin(), shape.counts.end());
+    const bool single = minChunks == 0 || (!switches && shape.hv * shape.chunks < THREE_STAGE_MIN_WORK);
     TORCH_CHECK(q.scalar_type() != at::kHalf || (single && layout == "BNSD" && shape.counts.empty()),
                 "chunk_kda_fwd_direct: FP16 q/k/v require dense BNSD on the single-operator path");
     const bool exportAux = qHatOut || kHatOut || qRstdOut || kRstdOut || betaEffOut;
     TORCH_CHECK(!single || !exportAux, "chunk_kda_fwd_direct: optional saved outputs require the three-stage path");
-    TORCH_CHECK(!hasEmpty || !switches, "chunk_kda_fwd_direct: three-stage switches require nonempty sequences");
+    TORCH_CHECK(minChunks > 0 || !switches, "chunk_kda_fwd_direct: three-stage switches require nonempty sequences");
     const float lower = lowerBound.value_or(-5.0);
     TORCH_CHECK(useGate == aLog.has_value() && (useGate || !dtBias),
                 "chunk_kda_fwd_direct: use_gate_in_kernel requires A_log, and must be enabled with A_log or dt_bias");
@@ -836,15 +837,15 @@ Result ChunkKdaFwdDirect(const at::Tensor &q, const at::Tensor &k, const at::Ten
             p.tiling.gateMode = !useGate ? CHUNK_KDA_FWD_PREPARE_GATE_PRECOMPUTED_STEP :
                                 safeGate ? CHUNK_KDA_FWD_PREPARE_GATE_SAFE_SIGMOID : CHUNK_KDA_FWD_PREPARE_GATE_SOFTPLUS;
             p.tiling.outputMode = aux ? CHUNK_KDA_FWD_PREPARE_OUTPUT_SAVE : CHUNK_KDA_FWD_PREPARE_OUTPUT_FORWARD;
-            bytes = BuildSchedule(shape, plan, cores, sys);
-            // On A2 the no-state FwdH specialization can lose a chunk when neither
-            // end of a chain has a state tensor. Complete the last update into scratch.
-            // Finalize runs afterwards on the same stream and overwrites all of out.
-            if (plan.arch22 && !initial && !storeFinal) {
+            // Without states, a one-chunk sequence skips both FwdH cube stages.
+            // On A2 mixing these with longer chains can corrupt h and vNew.
+            // Finalize overwrites the temporary state in out on the same stream.
+            if (plan.arch22 && !initial && !storeFinal && minChunks == 1 && shape.chunks > shape.sequences) {
                 r.tiling.storeFinalState = true;
                 const size_t stateBytes = shape.sequences * shape.hv * DIM * DIM * sizeof(float);
                 final = out.nbytes() >= stateBytes ? out : at::empty(stateShape, q.options().dtype(at::kFloat));
             }
+            bytes = BuildSchedule(shape, plan, cores, sys);
         }
         auto workspace = at::empty({static_cast<int64_t>(bytes)}, q.options().dtype(at::kByte));
         auto metadata = CopyMetadata(shape, q.device());
