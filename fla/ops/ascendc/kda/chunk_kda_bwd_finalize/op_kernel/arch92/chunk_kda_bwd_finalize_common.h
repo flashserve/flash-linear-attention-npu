@@ -11,7 +11,7 @@ namespace KDA::Arch92 {
 using FinalizeLocalType = float;
 constexpr uint32_t KDA_FINALIZE_CHUNK = 64;
 constexpr uint32_t KDA_FINALIZE_DIM = 128;
-constexpr uint32_t KDA_FINALIZE_HEADS_PER_WINDOW = 2;
+constexpr uint32_t KDA_FINALIZE_HEADS_PER_WINDOW = 1;
 constexpr uint32_t KDA_FINALIZE_AIV_COUNT = 1;
 constexpr uint32_t KDA_FINALIZE_AIV_SLOTS = 2;
 constexpr uint32_t KDA_FINALIZE_WORKSPACE_SLOTS = 2 * KDA_FINALIZE_HEADS_PER_WINDOW;
