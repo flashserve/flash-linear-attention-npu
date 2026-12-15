@@ -206,14 +206,29 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
     tiling.set_blockNum(blockNum);
     tiling.set_varlenMode(headMajorVarlen ? 2 : (isVarlen ? 1 : 0));
     tiling.set_outTokenMajor(!isVarlen && layout != nullptr && std::strcmp(layout, "BSND") == 0 ? 1 : 0);
-    tiling.set_outputGk(OutputRequested(context, OUTPUT_GK_IDX) ? 1 : 0);
-    tiling.set_outputQg(OutputRequested(context, OUTPUT_QG_IDX) ? 1 : 0);
-    tiling.set_outputKg(OutputRequested(context, OUTPUT_KG_IDX) ? 1 : 0);
-    tiling.set_outputVNew(OutputRequested(context, OUTPUT_V_NEW_IDX) ? 1 : 0);
-    tiling.set_outputH(OutputRequested(context, OUTPUT_H_IDX) ? 1 : 0);
-    tiling.set_epsilonBits(Fp32Bits(KDA_FD32_EPSILON));
     const uint64_t gateFlags = (context->GetInputDesc(INPUT_G_IDX)->GetDataType() == ge::DT_FLOAT ? 1 : 0) |
                                (context->GetInputDesc(INPUT_BETA_IDX)->GetDataType() == ge::DT_FLOAT ? 2 : 0);
+    const bool outputGk = OutputRequested(context, OUTPUT_GK_IDX);
+    const bool outputQg = OutputRequested(context, OUTPUT_QG_IDX);
+    const bool outputKg = OutputRequested(context, OUTPUT_KG_IDX);
+    const bool outputVNew = OutputRequested(context, OUTPUT_V_NEW_IDX);
+    const bool outputH = OutputRequested(context, OUTPUT_H_IDX);
+    const bool anyExports = outputGk || outputQg || outputKg || outputVNew || outputH;
+    const bool allExports = outputGk && outputQg && outputKg && outputVNew && outputH;
+    // key 0 is the pre-export base kernel and must never receive requests for
+    // outputs it does not produce. key 1 reuses the base varlen and dtype helpers.
+    if (anyExports && !allExports) {
+        OP_LOGE_FOR_INVALID_VALUE(context->GetNodeName(), "chunk32 export outputs",
+            "partial", "all five outputs together");
+        return ge::GRAPH_FAILED;
+    }
+    context->SetTilingKey(0);
+    tiling.set_outputGk(outputGk ? 1 : 0);
+    tiling.set_outputQg(outputQg ? 1 : 0);
+    tiling.set_outputKg(outputKg ? 1 : 0);
+    tiling.set_outputVNew(outputVNew ? 1 : 0);
+    tiling.set_outputH(outputH ? 1 : 0);
+    tiling.set_epsilonBits(Fp32Bits(KDA_FD32_EPSILON));
     tiling.set_gateFlags(gateFlags);
     tiling.set_cuData(cuData);
     if (isVarlen) {

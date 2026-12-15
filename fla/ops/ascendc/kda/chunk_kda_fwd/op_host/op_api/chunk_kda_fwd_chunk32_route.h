@@ -236,6 +236,15 @@ aclnnStatus CheckChunkKdaFwd32Dtypes(const ChunkKdaFwdParams &params)
 
 aclnnStatus CheckChunkKdaFwd32Outputs(const ChunkKdaFwdParams &params, const KdaShapeInfo &info)
 {
+    const bool anyExports = params.gkOut != nullptr || params.qgOut != nullptr ||
+        params.kgOut != nullptr || params.vNewOut != nullptr || params.hOut != nullptr;
+    const bool allExports = params.gkOut != nullptr && params.qgOut != nullptr &&
+        params.kgOut != nullptr && params.vNewOut != nullptr && params.hOut != nullptr;
+    if (anyExports && !allExports) {
+        OP_LOGE_FOR_INVALID_VALUE("aclnnChunkKdaFwd", "export outputs", "partial",
+            "gk/qg/kg/v_new/h must be requested together");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
     const bool attnValid = info.isRank3
         ? HasShape(params.attnOut, {info.seqlen, info.hvNum, info.vDim})
         : HasShape(params.attnOut, {info.batch, info.seqlen, info.hvNum, info.vDim});
@@ -417,8 +426,10 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
         return contRet;
     }
 
+    const bool hasExports = params.gkOut != nullptr;
     // rank3 dense 只有一个序列，直接复用 varlen 的原生跨步读写，避免输入/输出大转置。
-    if (info.isRank3) {
+    // Scheduled export 第一版使用 dense 任务绑定，不走这条 packed-varlen 捷径。
+    if (info.isRank3 && !hasExports) {
         const int64_t cuVals[] = {0, info.seqlen};
         aclIntArray *cuArr = aclCreateIntArray(cuVals, 2);
         if (!(cuArr != nullptr)) {
@@ -435,7 +446,7 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
     // cu=[0,T,2T,...],[B,S,H,*] 连续视图零成本压成 packed [B*S,H,*],走 varlen
     // 核内直读路径,省掉 q/k/v/g 的 host 大转置(实测占端到端 ~28%)与回拷。
     // B=1 同样成立(cu=[0,T]);BNSD 本就头连续零转置,均不受此影响。
-    if (!info.isRank3 && layout == KdaFwdLayout::BSND) {
+    if (!info.isRank3 && layout == KdaFwdLayout::BSND && !hasExports) {
         std::vector<int64_t> cuVals(info.batch + 1);
         for (int64_t b = 0; b <= info.batch; ++b) {
             cuVals[b] = b * info.seqlen;
@@ -616,7 +627,27 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
         }
     }
 
-    const aclTensor *fused = l0op::KdaChunkForwardFused(
+    const aclTensor *hCompute = params.hOut;
+    if (hasExports && params.stateVFirst) {
+        hCompute = AllocTensor(executor,
+            MakeShape({info.batch, info.totalChunks, info.hvNum, info.kDim, info.vDim}),
+            params.q->GetDataType());
+        if (!(hCompute != nullptr)) {
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: hCompute != nullptr failed", __func__);
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+    }
+
+    const aclTensor *fused = hasExports ? l0op::KdaChunkForwardExport(
+        qNtd, kNtd, vNtd, gNtd, betaNtd, params.aLogOptional, params.dtBiasOptional,
+        initialStateHead, params.scale, params.lowerBound, params.attnOut, finalStateTmp,
+        params.aqkOut, params.akkOut,
+        ChunkKdaFwd32OutputOrPlaceholder(executor, params.gkOut, DataType::DT_FLOAT),
+        ChunkKdaFwd32OutputOrPlaceholder(executor, params.qgOut, params.q->GetDataType()),
+        ChunkKdaFwd32OutputOrPlaceholder(executor, params.kgOut, params.q->GetDataType()),
+        ChunkKdaFwd32OutputOrPlaceholder(executor, params.vNewOut, params.q->GetDataType()),
+        ChunkKdaFwd32OutputOrPlaceholder(executor, hCompute, params.q->GetDataType()),
+        nullptr /* dense 无 cu_seqlens */, executor, "BSND") : l0op::KdaChunkForwardFused(
         qNtd, kNtd, vNtd, gNtd, betaNtd, params.aLogOptional, params.dtBiasOptional,
         initialStateHead, params.scale, params.lowerBound, params.attnOut, finalStateTmp,
         params.aqkOut, params.akkOut,
@@ -629,6 +660,13 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
     if (!(fused != nullptr)) {
         OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: fused != nullptr failed", __func__);
         return ACLNN_ERR_INNER_NULLPTR;
+    }
+    if (hCompute != params.hOut) {
+        const aclTensor *hResult = TransposeLastTwo(hCompute, executor);
+        if (!(hResult != nullptr && l0op::ViewCopy(hResult, params.hOut, executor) != nullptr)) {
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: stateVFirst h ViewCopy failed", __func__);
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
     }
     if (params.finalStateOut != nullptr) {
         const aclTensor *fsBack = l0op::Reshape(
@@ -759,7 +797,30 @@ aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor
         }
     }
 
-    const aclTensor *fused = l0op::KdaChunkForwardFused(
+    const aclTensor *hCompute = params.hOut;
+    if (params.gkOut != nullptr && params.stateVFirst) {
+        const bool rank5 = Rank(params.hOut) == 5;
+        hCompute = AllocTensor(executor,
+            rank5 ? MakeShape({1, info.totalChunks, info.hvNum, info.kDim, info.vDim})
+                  : MakeShape({info.totalChunks, info.hvNum, info.kDim, info.vDim}),
+            params.q->GetDataType());
+        if (!(hCompute != nullptr)) {
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: varlen hCompute != nullptr failed", __func__);
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+    }
+
+    const aclTensor *fused = params.gkOut != nullptr ? l0op::KdaChunkForwardExport(
+        qTok, kTok, vTok, gTok, betaTok, params.aLogOptional, params.dtBiasOptional,
+        initialStateHead, params.scale, params.lowerBound, oTok, finalStateTmp,
+        params.aqkOut, params.akkOut,
+        ChunkKdaFwd32OutputOrPlaceholder(executor, params.gkOut, DataType::DT_FLOAT),
+        ChunkKdaFwd32OutputOrPlaceholder(executor, params.qgOut, params.q->GetDataType()),
+        ChunkKdaFwd32OutputOrPlaceholder(executor, params.kgOut, params.q->GetDataType()),
+        ChunkKdaFwd32OutputOrPlaceholder(executor, params.vNewOut, params.q->GetDataType()),
+        ChunkKdaFwd32OutputOrPlaceholder(executor, hCompute, params.q->GetDataType()),
+        params.cuSeqlensOptional, executor,
+        (bnsdVarlen || std::strcmp(params.layout, "NTD") == 0) ? "NTD" : "TND") : l0op::KdaChunkForwardFused(
         qTok, kTok, vTok, gTok, betaTok, params.aLogOptional, params.dtBiasOptional,
         initialStateHead, params.scale, params.lowerBound, oTok, finalStateTmp,
         params.aqkOut, params.akkOut,
@@ -773,6 +834,13 @@ aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor
     if (!(fused != nullptr)) {
         OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: fused != nullptr failed", __func__);
         return ACLNN_ERR_INNER_NULLPTR;
+    }
+    if (hCompute != params.hOut) {
+        const aclTensor *hResult = TransposeLastTwo(hCompute, executor);
+        if (!(hResult != nullptr && l0op::ViewCopy(hResult, params.hOut, executor) != nullptr)) {
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: varlen stateVFirst h ViewCopy failed", __func__);
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
     }
     return ACLNN_SUCCESS;
 }

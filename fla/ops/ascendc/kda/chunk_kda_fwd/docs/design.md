@@ -101,10 +101,12 @@ Python/legacy 包装层对齐 fla-org `chunk_kda_fwd` 提交
 `0f0f0c97af39343855b43bbbaddcedfda5cb9d77`：
 
 - `Aqk/Akk` 在 chunk32/64 路径返回；chunk32 两个输出均为必选。
-- chunk32 在 `disable_recompute=true` 时额外导出 `gk/qg_scaled/kg/v_new/h`，
-  `return_intermediate_states=true` 时额外导出 `h`；`w/u` 接口保留，当前不导出。
+- chunk32 在 `disable_recompute=true` 时额外导出 `gk/qg_scaled/kg/v_new/h`。
+  五输出采用 all-or-none，`return_intermediate_states=true` 不能单独请求 h，需与
+  `disable_recompute=true` 一起使用；`w/u` 接口保留，当前不导出。
 - `disable_recompute=false` 时不保留 `w/u/qg/kg/v_new`。
-- `disable_recompute=true` 或 `return_intermediate_states=true` 时保留公开 `hOut`。
+- `disable_recompute=true` 时保留全部五个公开输出；`return_intermediate_states=true` 只在
+  chunk64 单独保留公开 `hOut`，chunk32 不单独保留 h。
 - `use_gate_in_kernel=false` 或 `disable_recompute=true` 时保留 `gk`。
 - `final_state` 只在 `output_final_state=true` 时创建公开输出。
 
