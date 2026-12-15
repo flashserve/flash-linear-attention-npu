@@ -52,7 +52,10 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
         return invalid("lower_bound","safe gate requires -5 <= lower_bound < 0");
     if(directKv256 && useGateInKernel && safeGate && !(lowerBound<0.0))
         return invalid("lower_bound","safe gate requires lower_bound < 0");
-    if(!directKv256 && stateVFirst)return invalid("state_v_first","K=V=64/128 requires K-first state in P0");
+    if(!disableRecompute && useGateInKernel && !safeGate)
+        return invalid("safe_gate","raw-gate recompute requires safe_gate=true");
+    if(stateVFirst && (!directKv256 || !disableRecompute))
+        return invalid("state_v_first","P0 requires K-first state for K=V=64/128 and for recompute");
     if(T>INT64_MAX/B/H/256/16)return invalid("size","workspace size overflow");
     const auto data=v->GetDataType();
     if(directKv256 ? (data!=DataType::DT_FLOAT16 && data!=DataType::DT_BF16 && data!=DataType::DT_FLOAT)
@@ -81,7 +84,7 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
     if(qRstdOptional && (!savedQ || !MatchesTensor(qRstdOptional,scalar,DataType::DT_FLOAT) || !MatchesTensor(kRstdOptional,scalar,DataType::DT_FLOAT)))
         return invalid("rstd","normalization requires saved qhat/khat and matching FP32 rstd");
     if(useBetaSigmoidInKernel && !MatchesTensor(betaEffOptional,scalar,DataType::DT_FLOAT))return invalid("beta_eff","sigmoid requires saved FP32 effective beta");
-    if(betaEffOptional && !MatchesTensor(betaEffOptional,scalar,DataType::DT_FLOAT))return invalid("beta_eff","must match head-major FP32 scalar shape");
+    if(!useBetaSigmoidInKernel && betaEffOptional)return invalid("beta_eff","beta_eff requires use_beta_sigmoid_in_kernel=true");
     const auto gateType=rawGOptional?rawGOptional->GetDataType():DataType::DT_FLOAT;
     if(rawGOptional && (!(gateType==DataType::DT_FLOAT16 || gateType==DataType::DT_BF16 || gateType==DataType::DT_FLOAT) || !MatchesTensor(rawGOptional,keyTM,gateType)))
         return invalid("raw_g","token-major FP16/BF16/FP32 gate shape/dtype mismatch");

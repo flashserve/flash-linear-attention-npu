@@ -65,6 +65,7 @@ public:
                 const float be=beta.GetValue(i);
                 for(uint32_t j=in.keyStart;j<=i && j<keyEnd;++j) {
                     const float s=ds.GetValue(i*64+j), l=j<i?dl.GetValue(i*64+j):0.0f;
+                    if(s==0.0f && l==0.0f) continue;
                     Sub(ex,g[i*32],g[j*32],32);PipeBarrier<PIPE_V>();
                     Muls(ex,ex,in.exponentDerivative,32);PipeBarrier<PIPE_V>();Exp(ex,ex,32);PipeBarrier<PIPE_V>();
                     Mul(a,k[j*32],ex,32);PipeBarrier<PIPE_V>();
@@ -91,6 +92,7 @@ public:
         if(in.accumulateBeta) {
             // F5 initializes this lane's partial; every subsequent K panel
             // adds its strictly-lower score contribution exactly once.
+            Duplicate(ex,0.0f,64);
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
             Read(ex,{in.betaPartial+lane_*64*4,64,1},1,0,in.rows,64);
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);

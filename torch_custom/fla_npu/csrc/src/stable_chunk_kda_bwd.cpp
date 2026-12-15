@@ -89,6 +89,12 @@ run_npu_chunk_kda_bwd(
   if (!use_gate_in_kernel || !raw_g.has_value() || !A_log.has_value()) {
     throw std::runtime_error("npu_chunk_kda_bwd: use_gate_in_kernel=True requires raw_g and A_log.");
   }
+  if (initial_state.has_value() || dht.has_value()) {
+    throw std::runtime_error("npu_chunk_kda_bwd: initial_state/dht are not supported on this platform.");
+  }
+  }
+  if (!use_beta_sigmoid_in_kernel && beta_eff.has_value()) {
+    throw std::runtime_error("npu_chunk_kda_bwd: beta_eff requires use_beta_sigmoid_in_kernel=True.");
   }
   const bool arch35 = soc && std::strstr(soc, "Ascend950");
   if (!arch22 && (!arch35 || !optimized)) {
@@ -181,8 +187,8 @@ run_npu_chunk_kda_bwd(
         nd_optional_tensor(v_new), nd_optional_tensor(h),
         nd_tensor(meta_of(d_o)), nd_optional_tensor(raw_g),
         nd_optional_tensor(A_log), nd_optional_tensor(dt_bias),
-        nd_optional_tensor(initial_state),
-        nd_optional_tensor(dht), int_array(cu_seqlens),
+        /*initial_state=*/nd_optional_tensor(std::nullopt),
+        /*dht=*/nd_optional_tensor(std::nullopt), int_array(cu_seqlens),
         int_array(chunk_indices), scalar(scale), scalar(chunk_size),
         scalar(safe_gate), scalar(use_gate_in_kernel), scalar(lower_bound),
         scalar(disable_recompute), scalar(use_exp2), scalar(state_v_first),
