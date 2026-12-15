@@ -132,6 +132,17 @@ RecurrentKdaTilingContext RecurrentKdaTiling::BuildProcessorContext() const
     ctx.gateShape = context_->GetInputShape(GATE_INDEX)->GetOriginShape();
     ctx.betaShape = context_->GetInputShape(BETA_INDEX)->GetOriginShape();
     ctx.stateShape = context_->GetInputShape(STATE_INDEX)->GetOriginShape();
+    auto finalStateShape = context_->GetOutputShape(FINAL_STATE_OUTPUT_INDEX);
+    if (finalStateShape != nullptr && finalStateShape->GetOriginShape().GetDimNum() == RKDA_STATE_DIM_NUM) {
+        ctx.finalStateShape = finalStateShape->GetOriginShape();
+        ctx.hasFinalStateShape = true;
+    } else if (finalStateShape != nullptr && finalStateShape->GetStorageShape().GetDimNum() == RKDA_STATE_DIM_NUM) {
+        ctx.finalStateShape = finalStateShape->GetStorageShape();
+        ctx.hasFinalStateShape = true;
+    } else {
+        ctx.finalStateShape = ctx.stateShape;
+        ctx.hasFinalStateShape = false;
+    }
     CopyStateStrides(context_->GetInputStride(STATE_INDEX), ctx.stateInStrides, ctx.hasStateInStrides);
     const size_t stateOutputIndex = tilingData_.inplaceFinalState == 1 ?
                                     INITIAL_STATE_OUTPUT_INDEX : FINAL_STATE_OUTPUT_INDEX;
@@ -149,6 +160,7 @@ RecurrentKdaTilingContext RecurrentKdaTiling::BuildProcessorContext() const
     ctx.ubSize = compileInfo_.ubSize;
     ctx.isA5 = compileInfo_.isA5 ? 1 : 0;
     ctx.isA6 = compileInfo_.isA6 ? 1 : 0;
+    ctx.queryDtype = context_->GetInputDesc(QUERY_INDEX)->GetDataType();
     ctx.stateDtype = context_->GetInputDesc(STATE_INDEX)->GetDataType();
     ctx.gateDtype = context_->GetInputDesc(GATE_INDEX)->GetDataType();
     ctx.betaDtype = context_->GetInputDesc(BETA_INDEX)->GetDataType();
@@ -332,14 +344,20 @@ ge::graphStatus RecurrentKdaTiling::AnalyzeDtype()
     auto queryDtype = context_->GetInputDesc(QUERY_INDEX)->GetDataType();
     auto keyDtype = context_->GetInputDesc(KEY_INDEX)->GetDataType();
     auto valueDtype = context_->GetInputDesc(VALUE_INDEX)->GetDataType();
-    if (queryDtype != ge::DT_BF16 || keyDtype != ge::DT_BF16 || valueDtype != ge::DT_BF16) {
+    const bool isA5OrA6 = compileInfo_.isA5 || compileInfo_.isA6;
+    const bool qkvDtypeValid = isA5OrA6
+        ? (queryDtype == ge::DT_BF16 && keyDtype == ge::DT_BF16 && valueDtype == ge::DT_BF16)
+        : ((queryDtype == ge::DT_BF16 || queryDtype == ge::DT_FLOAT16 || queryDtype == ge::DT_FLOAT) &&
+           keyDtype == queryDtype && valueDtype == queryDtype);
+    if (!qkvDtypeValid) {
         const std::string qkvDtypeName =
             ge::TypeUtils::DataTypeToSerialString(static_cast<ge::DataType>(queryDtype)) + "/" +
             ge::TypeUtils::DataTypeToSerialString(static_cast<ge::DataType>(keyDtype)) + "/" +
             ge::TypeUtils::DataTypeToSerialString(static_cast<ge::DataType>(valueDtype));
         OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(context_->GetNodeName(), "query/key/value",
                     qkvDtypeName,
-                    "all three inputs must be BF16");
+                    isA5OrA6 ? "all three inputs must be BF16"
+                             : "all three inputs must share the same dtype in {BF16, FP16, FP32}");
         return ge::GRAPH_FAILED;
     }
 

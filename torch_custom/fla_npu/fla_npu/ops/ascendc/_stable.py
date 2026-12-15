@@ -637,12 +637,17 @@ def npu_recurrent_kda(
     safe_gate=False,
     lower_bound=None,
     state_v_first=False,
+    out=None,
 ):
     """Recurrent KDA forward via the Stable-ABI launcher.
 
     ``layout`` is mapped to an int code (BSND=0, TND=1) because the stable
     argument conversions do not carry strings. Non-inplace calls read the
-    input state and return a separate pool when ``output_final_state`` is true.
+    input state and return a separate final state when ``output_final_state``
+    is true (matching the state pool shape by default, or per-token
+    ``[total_tokens, HV, V/K, K/V]`` on A2/A3 when ``ssm_state_indices`` is
+    provided). When ``out`` is provided, the kernel writes directly into that
+    non-overlapping buffer via the ``npu_recurrent_kda.out`` overload.
     """
 
     layout_code = _char_code("npu_recurrent_kda", "layout", layout)
@@ -653,47 +658,87 @@ def npu_recurrent_kda(
         if inplace_final_state:
             _refuse_grad_state("npu_recurrent_kda", initial_state)
         initial_state = initial_state.detach()
+    if out is not None and out.requires_grad:
+        _refuse_grad_state("npu_recurrent_kda", out)
 
-    scale_value = (128.0 ** -0.5) if scale is None else float(scale)
+    scale_value = (float(k.shape[-1]) ** -0.5) if scale is None else float(scale)
     lower = -5.0 if lower_bound is None else float(lower_bound)
+    if scale_value != scale_value or abs(scale_value) == float("inf"):
+        raise RuntimeError(f"npu_recurrent_kda: scale must be finite, got {scale_value}")
+    if safe_gate and not (-5.0 <= lower < 0.0):
+        raise RuntimeError(
+            f"npu_recurrent_kda: lower_bound must be finite and in [-5, 0) when safe_gate=True, got {lower}")
     # Hot path, same shape as npu_recurrent_gated_delta_rule above.
     stream = _current_stream_ptr()
     op = _OP_CACHE.get("npu_recurrent_kda")
     if op is None:
         op = _op("npu_recurrent_kda")
-    out, final_state = op(
-        q,
-        k,
-        v,
-        g,
-        beta,
-        initial_state,
-        cu_seqlens,
-        ssm_state_indices,
-        A_log,
-        dt_bias,
-        num_accepted_tokens,
-        layout_code,
-        scale_value,
-        bool(output_final_state),
-        bool(inplace_final_state),
-        bool(use_qk_l2norm_in_kernel),
-        bool(use_gate_in_kernel),
-        bool(use_beta_sigmoid_in_kernel),
-        bool(allow_neg_eigval),
-        bool(safe_gate),
-        lower,
-        bool(state_v_first),
-        stream,
-    )
+    if out is None:
+        result_out, final_state = op(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state,
+            cu_seqlens,
+            ssm_state_indices,
+            A_log,
+            dt_bias,
+            num_accepted_tokens,
+            layout_code,
+            scale_value,
+            bool(output_final_state),
+            bool(inplace_final_state),
+            bool(use_qk_l2norm_in_kernel),
+            bool(use_gate_in_kernel),
+            bool(use_beta_sigmoid_in_kernel),
+            bool(allow_neg_eigval),
+            bool(safe_gate),
+            lower,
+            bool(state_v_first),
+            stream,
+        )
+    else:
+        result_out, final_state = op.out(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state,
+            cu_seqlens,
+            ssm_state_indices,
+            A_log,
+            dt_bias,
+            num_accepted_tokens,
+            layout_code,
+            scale_value,
+            bool(output_final_state),
+            bool(inplace_final_state),
+            bool(use_qk_l2norm_in_kernel),
+            bool(use_gate_in_kernel),
+            bool(use_beta_sigmoid_in_kernel),
+            bool(allow_neg_eigval),
+            bool(safe_gate),
+            lower,
+            bool(state_v_first),
+            out,
+            stream,
+        )
     if inplace_final_state and initial_state is not None:
         bump = _INC_VERSION
         if bump is None:
             bump = _increment_version()
-        bump((initial_state,))
+        bump((initial_state, out) if out is not None else (initial_state,))
+    elif out is not None:
+        bump = _INC_VERSION
+        if bump is None:
+            bump = _increment_version()
+        bump((out,))
     if inplace_final_state and output_final_state:
         final_state = initial_state
-    return out, final_state
+    return (out if out is not None else result_out), final_state
 
 
 # ---------------------------------------------------------------------------
@@ -2090,12 +2135,17 @@ def _npu_chunk_kda_fwd_base(q, k, v, g, beta, scale, chunk_size=64, *,
                 "backward saved values (q_hat/k_hat/q_rstd/k_rstd/beta_eff).")
     elif (use_qk_l2norm_in_kernel or use_beta_sigmoid_in_kernel
             or allow_neg_eigval or not use_exp2):
-        if (q.dtype != torch.bfloat16 or key_dim != 128 or value_dim != 128
-                or int(chunk_size) != 64):
+        _bf16_k128_v2 = (q.dtype == torch.bfloat16 and key_dim == 128
+                         and value_dim == 128 and int(chunk_size) == 64)
+        _c64_preproc = (q.dtype in (torch.float16, torch.bfloat16)
+                        and ((key_dim == 64 and value_dim == 64)
+                             or (key_dim == 128 and value_dim == 128))
+                        and int(chunk_size) == 64 and bool(use_exp2))
+        if not (_bf16_k128_v2 or _c64_preproc):
             raise RuntimeError(
                 "npu_chunk_kda_fwd: non-default gate/L2norm switches require "
-                "the three-stage scenario (bfloat16 q/k/v, K=V=128, "
-                "chunk_size=64).")
+                "chunk_size=64 with K=V in {64, 128} (FP16/BF16, use_exp2=True) "
+                "or the BF16 K=V=128 three-stage scenario.")
 
     cu_seqlens, chunk_indices = _normalize_chunk_metadata(cu_seqlens, chunk_indices)
     # dense batch:chunk32 融合 kernel 原生支持——
@@ -2804,7 +2854,7 @@ def _kda_bwd_arch22_launch(args, optimized=False):
         optimized, a["q_rstd"], a["k_rstd"], a["beta_eff"],
         _char_code("npu_chunk_kda_bwd", "layout", a["layout"]),
         a["use_beta_sigmoid_in_kernel"], a["allow_neg_eigval"],
-        _current_stream_ptr(),
+        _current_stream_ptr(), a["initial_state"], a["dht"],
     )
     if bias_shape is not None:
         outputs = (*outputs[:-1], outputs[-1].view(bias_shape))
@@ -2840,10 +2890,17 @@ def npu_chunk_kda_bwd(q, k, v, beta, gk, Aqk, Akk, w, qg, kg, v_new, h, d_o,
     )
 
     use_gate_in_kernel = _optional_bool(use_gate_in_kernel, True)
-    if not use_gate_in_kernel:
+    arch22 = _is_kda_bwd_arch22(q)
+    allow_gate_off = (
+        arch22 and getattr(q, "ndim", 0) in (3, 4)
+        and getattr(v, "ndim", 0) == q.ndim
+        and q.shape[-1] == v.shape[-1]
+        and q.shape[-1] in (64, 128, 256)
+    )
+    if not use_gate_in_kernel and not allow_gate_off:
         raise ValueError("npu_chunk_kda_bwd: use_gate_in_kernel must be True.")
 
-    if _is_kda_bwd_arch22(q):
+    if arch22:
         return _kda_bwd_arch22_launch(locals())
     _validate_kda_bwd_a5_options(locals())
     if _select_kda_bwd_optimized(

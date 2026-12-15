@@ -72,6 +72,10 @@ public:
         NV_ = tilingData->nv;
         realV_ = tilingData->dv;
         stateCapacity_ = tilingData->sBlockNum;
+        stateOutCapacity_ =
+            (tilingData->stateOutCapacity > 0) ? tilingData->stateOutCapacity
+                                               : (tilingData->tokenStateOutput == 1 ? tilingData->t : tilingData->sBlockNum);
+        ssmStateLen_ = tilingData->ssmStateLen;
         queryTokenStride_ = tilingData->queryTokenStride;
         queryHeadStride_ = tilingData->queryHeadStride;
         keyTokenStride_ = tilingData->keyTokenStride;
@@ -100,7 +104,11 @@ public:
         allowNegEigval_ = (tilingData->allowNegEigval == 1);
         safeGate_ = (tilingData->safeGate == 1);
         stateVFirst_ = (tilingData->stateVFirst == 1);
-        shouldStoreState_ = (tilingData->inplaceFinalState == 1 || tilingData->outputFinalState == 1);
+        outputFinalState_ = (tilingData->outputFinalState == 1);
+        inplaceFinalState_ = (tilingData->inplaceFinalState == 1);
+        tokenStateOutput_ = (tilingData->tokenStateOutput == 1);
+        shouldStoreState_ = (inplaceFinalState_ || outputFinalState_);
+        needsPerTokenIndex_ = (inplaceFinalState_ || (!tokenStateOutput_ && outputFinalState_));
         gateDtype_ = tilingData->gateDtype;
         betaDtype_ = tilingData->betaDtype;
         cuSeqlensDtype_ = tilingData->cuSeqlensDtype;
@@ -108,6 +116,11 @@ public:
         acceptedTokensDtype_ = tilingData->acceptedTokensDtype;
         useAddFoldReduce_ = (RKDA_ENABLE_ADD_FOLD_REDUCE != 0);
         vStep_ = tilingData->vStep;
+        vBlockNum_ = (tilingData->vBlockNum > 1U) ? tilingData->vBlockNum : 1U;
+        curVBegin_ = 0U;
+        curVEnd_ = realV_;
+        nextVBegin_ = 0U;
+        nextVEnd_ = realV_;
         stateOutBufferNum_ = (tilingData->stateOutBufferNum == MAX_OUT_BUFFER_NUM) ? MAX_OUT_BUFFER_NUM : BUFFER_NUM;
         attnOutBufferNum_ = (tilingData->attnOutBufferNum == MAX_OUT_BUFFER_NUM) ? MAX_OUT_BUFFER_NUM : BUFFER_NUM;
         restUbSize_ = tilingData->ubRestBytes;
@@ -288,6 +301,17 @@ public:
             int64_t seq1 = SequenceEnd(batch_i);
             int64_t seqLen64 = seq1 - seq0;
             if (seqLen64 == 0) {
+                if (!hasSsmStateIndices_ && !inplaceFinalState_ && outputFinalState_) {
+                    uint64_t head_i = FindNextTaskHead(batch_i, 0);
+                    const uint64_t headEnd = TaskHeadEnd(batch_i);
+                    while (head_i < headEnd) {
+                        uint64_t vBegin = 0;
+                        uint64_t vEnd = 0;
+                        HeadVRange(batch_i, head_i, vBegin, vEnd);
+                        CopyEmptySequenceState(batch_i, head_i, vBegin, vEnd);
+                        ++head_i;
+                    }
+                }
                 continue;
             }
             int64_t seqLen = seqLen64;
@@ -327,6 +351,10 @@ private:
     __aicore__ inline bool ValidateCuSeqlens() const
     {
         if (!hasCuSeqlens_) {
+            if (hasSsmStateIndices_ && ssmStateStride_ > 0 && needsPerTokenIndex_ &&
+                static_cast<int64_t>(seqLen_) > static_cast<int64_t>(ssmStateStride_)) {
+                return false;
+            }
             return true;
         }
         int64_t seq0 = LoadCuSeqlens(0);
@@ -337,7 +365,8 @@ private:
             int64_t seq1 = LoadCuSeqlens(i + 1);
             int64_t length = seq1 - seq0;
             if (seq1 < seq0 || seq1 > static_cast<int64_t>(T_) ||
-                (hasSsmStateIndices_ && ssmStateStride_ > 0 && length > ssmStateStride_)) {
+                (hasSsmStateIndices_ && ssmStateStride_ > 0 && needsPerTokenIndex_ &&
+                 length > static_cast<int64_t>(ssmStateStride_))) {
                 return false;
             }
             seq0 = seq1;
@@ -384,7 +413,22 @@ private:
 
     __aicore__ inline uint64_t LoadStateSlot(uint64_t batchIdx, int64_t seq0, int64_t tokenIdx) const
     {
-        int64_t stateSlot = LoadSsmStateIndex(StateMetadataOffset(batchIdx, seq0, tokenIdx));
+        if (ssmStateStride_ > 0) {
+            if (tokenIdx < seq0) {
+                return INVALID_STATE_SLOT;
+            }
+            const uint64_t step = static_cast<uint64_t>(tokenIdx - seq0);
+            if (step >= static_cast<uint64_t>(ssmStateStride_)) {
+                return INVALID_STATE_SLOT;
+            }
+        } else if (tokenIdx < 0) {
+            return INVALID_STATE_SLOT;
+        }
+        const uint64_t metaOffset = StateMetadataOffset(batchIdx, seq0, tokenIdx);
+        if (ssmStateLen_ > 0 && metaOffset >= static_cast<uint64_t>(ssmStateLen_)) {
+            return INVALID_STATE_SLOT;
+        }
+        int64_t stateSlot = LoadSsmStateIndex(metaOffset);
         if (stateSlot < 0 || stateSlot >= static_cast<int64_t>(stateCapacity_)) {
             return INVALID_STATE_SLOT;
         }
@@ -394,17 +438,35 @@ private:
     __aicore__ inline bool ValidateStateSlots(uint64_t batchIdx, int64_t seq0, int64_t seqLen) const
     {
         if (!hasSsmStateIndices_) {
-            return batchIdx < stateCapacity_;
+            return batchIdx < stateCapacity_ && (!shouldStoreState_ || batchIdx < stateOutCapacity_);
+        }
+        if (tokenStateOutput_ && seq0 + seqLen > static_cast<int64_t>(stateOutCapacity_)) {
+            return false;
         }
         if (hasAcceptedTokens_) {
             int64_t acceptedTokenNum = LoadAcceptedTokens(batchIdx);
-            if (acceptedTokenNum <= 0 || acceptedTokenNum > seqLen) {
+            const int64_t maxAccepted =
+                (ssmStateStride_ > 0) ? static_cast<int64_t>(ssmStateStride_) : seqLen;
+            if (acceptedTokenNum <= 0 || acceptedTokenNum > maxAccepted) {
+                return false;
+            }
+            if (LoadStateSlot(batchIdx, seq0, seq0 + acceptedTokenNum - 1) == INVALID_STATE_SLOT) {
+                return false;
+            }
+        } else {
+            if (LoadStateSlot(batchIdx, seq0, seq0) == INVALID_STATE_SLOT) {
                 return false;
             }
         }
-        for (int64_t step = 0; step < seqLen; ++step) {
-            if (LoadStateSlot(batchIdx, seq0, seq0 + step) == INVALID_STATE_SLOT) {
+        if (needsPerTokenIndex_) {
+            if (ssmStateStride_ > 0 && seqLen > static_cast<int64_t>(ssmStateStride_)) {
                 return false;
+            }
+            for (int64_t step = 0; step < seqLen; ++step) {
+                const uint64_t slot = LoadStateSlot(batchIdx, seq0, seq0 + step);
+                if (slot == INVALID_STATE_SLOT || slot >= stateOutCapacity_) {
+                    return false;
+                }
             }
         }
         return true;
@@ -430,9 +492,44 @@ private:
         if (rowBytes >= 32 && rowBytes % 32 == 0) {
             DataCopy(dst, src[offset], static_cast<uint32_t>(count));
         } else {
-            DataCopyParams params{1, static_cast<uint16_t>(rowBytes), 0, 0};
-            DataCopyPadParams padParams{false, 0, 0, 0};
+            constexpr uint32_t epb = DATA_BLOCK_BYTES / sizeof(dataType);
+            const uint32_t rowBlocks = Ceil(static_cast<uint32_t>(count), epb);
+            const uint8_t rightPad = static_cast<uint8_t>(rowBlocks * epb - static_cast<uint32_t>(count));
+            DataCopyExtParams params{1, static_cast<uint32_t>(rowBytes), 0, 0, 0};
+            DataCopyPadExtParams<dataType> padParams{rightPad > 0, 0, rightPad, 0};
             DataCopyPad(dst, src[offset], params, padParams);
+        }
+    }
+
+    template <typename T>
+    __aicore__ inline void CopyRowsPadIn(LocalTensor<T> &dst, GlobalTensor<T> &src, uint64_t offset,
+                                         uint16_t rows, uint32_t realLen, uint32_t alignLen,
+                                         uint64_t srcRowStrideElems)
+    {
+        constexpr uint32_t epb = DATA_BLOCK_BYTES / sizeof(T);
+        const uint32_t rowBlocks = Ceil(realLen, epb);
+        const uint32_t ubRowBlocks = alignLen / epb;
+        const uint32_t gapBlocks = ubRowBlocks - rowBlocks;
+        const uint8_t rightPad = static_cast<uint8_t>(rowBlocks * epb - realLen);
+        DataCopyExtParams params{
+            rows, static_cast<uint32_t>(realLen * sizeof(T)),
+            static_cast<uint32_t>((srcRowStrideElems - realLen) * sizeof(T)),
+            gapBlocks, 0};
+        DataCopyPadExtParams<T> padParams{rightPad > 0, 0, rightPad, 0};
+        DataCopyPad(dst, src[offset], params, padParams);
+    }
+
+    template <typename srcT>
+    __aicore__ __attribute__((noinline)) void ZeroGapBlocksFloat(LocalTensor<float> &dst, uint32_t rows,
+                                                                 uint32_t realLen, uint32_t alignLen)
+    {
+        constexpr uint32_t epb = DATA_BLOCK_BYTES / sizeof(srcT);
+        const uint32_t covered = Ceil(realLen, epb) * epb;
+        if (covered < alignLen) {
+            const uint32_t tailLen = alignLen - covered;
+            for (uint32_t r = 0; r < rows; ++r) {
+                Duplicate(dst[r * alignLen + covered], 0.0f, tailLen);
+            }
         }
     }
 
@@ -505,12 +602,58 @@ private:
         PipeBarrier<PIPE_V>();
     }
 
+    __aicore__ __attribute__((noinline)) void SoftplusVec(LocalTensor<float> xBuf, uint32_t count)
+    {
+        LocalTensor<float> uBuf = broadTmpInUb[0];
+        LocalTensor<float> loBuf = broadTmpInUb[count];
+        LocalTensor<float> wBuf = broadTmpInUb[2 * count];
+        LocalTensor<float> polyBuf = broadTmpInUb[3 * count];
+
+        Abs(uBuf, xBuf, count);
+        PipeBarrier<PIPE_V>();
+        Muls(uBuf, uBuf, -1.0f, count);
+        Maxs(xBuf, xBuf, 0.0f, count);
+        PipeBarrier<PIPE_V>();
+        Exp(uBuf, uBuf, count);
+        PipeBarrier<PIPE_V>();
+
+        // Split u = exp(-|x|) at c = 1/64:
+        //   lo = min(u, c), w = (u - lo) / (1 + c) = (u - lo) * (64/65).
+        // When u <= c (including raw=-20, A_log=20), w == 0 so ln(1+w) == 0 and
+        // the 3-term polynomial computes log1p(lo) without FP32 1+u cancellation.
+        // When u > c, lo == c and log1p(c) + log1p((u - c)/(1 + c)) == log1p(u).
+        Mins(loBuf, uBuf, 0.015625f, count);
+        PipeBarrier<PIPE_V>();
+        Sub(wBuf, uBuf, loBuf, count);
+        Muls(polyBuf, loBuf, 1.0f / 3.0f, count);
+        PipeBarrier<PIPE_V>();
+        Muls(wBuf, wBuf, 64.0f / 65.0f, count);
+        Adds(polyBuf, polyBuf, -0.5f, count);
+        PipeBarrier<PIPE_V>();
+        Adds(wBuf, wBuf, 1.0f, count);
+        Mul(polyBuf, polyBuf, loBuf, count);
+        PipeBarrier<PIPE_V>();
+        Ln(wBuf, wBuf, count);
+        Adds(polyBuf, polyBuf, 1.0f, count);
+        PipeBarrier<PIPE_V>();
+        Mul(polyBuf, polyBuf, loBuf, count);
+        Add(xBuf, xBuf, wBuf, count);
+        PipeBarrier<PIPE_V>();
+        Add(xBuf, xBuf, polyBuf, count);
+        PipeBarrier<PIPE_V>();
+    }
+
     __aicore__ inline void ApplyGateInKernel(uint64_t head, int32_t seqLen)
     {
         uint32_t total = static_cast<uint32_t>(seqLen) * alignK_;
         float expA = hasALog_ ? ReadExpFloat(aLogGm_, head) : 1.0f;
 
         if (hasDtBias_) {
+            if (realK_ < alignK_) {
+                Duplicate(broadTmpInUb, 0.0f, alignK_);
+                PipeBarrier<PIPE_V>();
+                SyncVToMte2();
+            }
             CopyVectorIn(broadTmpInUb, dtBiasGm_, head * realK_, realK_);
             SyncMte2ToV();
             for (int32_t row = 0; row < seqLen; ++row) {
@@ -524,6 +667,8 @@ private:
             PipeBarrier<PIPE_V>();
             Muls(broadTmpInUb, gateInUb, -1.0f, total);
             PipeBarrier<PIPE_V>();
+            Mins(broadTmpInUb, broadTmpInUb, 80.0f, total);
+            PipeBarrier<PIPE_V>();
             Exp(broadTmpInUb, broadTmpInUb, total);
             PipeBarrier<PIPE_V>();
             Adds(broadTmpInUb, broadTmpInUb, 1.0f, total);
@@ -535,12 +680,13 @@ private:
             Muls(gateInUb, gateInUb, lowerBound_, total);
             PipeBarrier<PIPE_V>();
         } else {
-            Exp(gateInUb, gateInUb, total);
-            PipeBarrier<PIPE_V>();
-            Adds(gateInUb, gateInUb, 1.0f, total);
-            PipeBarrier<PIPE_V>();
-            Ln(gateInUb, gateInUb, total);
-            PipeBarrier<PIPE_V>();
+            if (static_cast<uint32_t>(seqLen) * 4U <= vStep_) {
+                SoftplusVec(gateInUb, total);
+            } else {
+                for (int32_t row = 0; row < seqLen; ++row) {
+                    SoftplusVec(gateInUb[static_cast<uint32_t>(row) * alignK_], alignK_);
+                }
+            }
             Muls(gateInUb, gateInUb, -expA, total);
             PipeBarrier<PIPE_V>();
         }
@@ -550,16 +696,16 @@ private:
     __aicore__ inline void CopyPackedGate(LocalTensor<inType> &packed, uint64_t gateOffset, int32_t seqLen)
     {
         LocalTensor<gateType> gateLocal = packed[packedGateOffset_].template ReinterpretCast<gateType>();
-        DataCopyExtParams params{
-            static_cast<uint16_t>(seqLen), static_cast<uint32_t>(realK_ * sizeof(gateType)),
-            static_cast<uint32_t>((NV_ - 1) * realK_ * sizeof(gateType)), 0, 0};
-        DataCopyPadExtParams<gateType> pad{true, 0, static_cast<uint8_t>(alignK_ - realK_), 0};
+        const uint64_t gateRowStride = static_cast<uint64_t>(NV_) * realK_;
         if constexpr (std::is_same<gateType, float32_t>()) {
-            DataCopyPad(gateLocal, gateFloatGm_[gateOffset], params, pad);
+            CopyRowsPadIn<float>(gateLocal, gateFloatGm_, gateOffset, static_cast<uint16_t>(seqLen),
+                                 realK_, alignK_, gateRowStride);
         } else if constexpr (std::is_same<gateType, bfloat16_t>()) {
-            DataCopyPad(gateLocal, gateBf16Gm_[gateOffset], params, pad);
+            CopyRowsPadIn<bfloat16_t>(gateLocal, gateBf16Gm_, gateOffset, static_cast<uint16_t>(seqLen),
+                                      realK_, alignK_, gateRowStride);
         } else {
-            DataCopyPad(gateLocal, gateFp16Gm_[gateOffset], params, pad);
+            CopyRowsPadIn<half>(gateLocal, gateFp16Gm_, gateOffset, static_cast<uint16_t>(seqLen),
+                                realK_, alignK_, gateRowStride);
         }
     }
 
@@ -571,20 +717,12 @@ private:
         LocalTensor<inType> vLocal = packed[packedVOffset_];
         const uint64_t token = static_cast<uint64_t>(seq0);
         const uint64_t qkHead = head / (NV_ / NK_);
-        DataCopyExtParams qParams{
-            static_cast<uint16_t>(seqLen), static_cast<uint32_t>(realK_ * sizeof(inType)),
-            static_cast<uint32_t>((queryTokenStride_ - realK_) * sizeof(inType)), 0, 0};
-        DataCopyExtParams kParams{
-            static_cast<uint16_t>(seqLen), static_cast<uint32_t>(realK_ * sizeof(inType)),
-            static_cast<uint32_t>((keyTokenStride_ - realK_) * sizeof(inType)), 0, 0};
-        DataCopyExtParams vParams{
-            static_cast<uint16_t>(seqLen), static_cast<uint32_t>(realV_ * sizeof(inType)),
-            static_cast<uint32_t>((valueTokenStride_ - realV_) * sizeof(inType)), 0, 0};
-        DataCopyPadExtParams<inType> qkPad{true, 0, static_cast<uint8_t>(alignK_ - realK_), 0};
-        DataCopyPadExtParams<inType> vPad{true, 0, static_cast<uint8_t>(alignV_ - realV_), 0};
-        DataCopyPad(qLocal, queryGm_[token * queryTokenStride_ + qkHead * queryHeadStride_], qParams, qkPad);
-        DataCopyPad(kLocal, keyGm_[token * keyTokenStride_ + qkHead * keyHeadStride_], kParams, qkPad);
-        DataCopyPad(vLocal, valueGm_[token * valueTokenStride_ + head * valueHeadStride_], vParams, vPad);
+        CopyRowsPadIn<inType>(qLocal, queryGm_, token * queryTokenStride_ + qkHead * queryHeadStride_,
+                              static_cast<uint16_t>(seqLen), realK_, alignK_, queryTokenStride_);
+        CopyRowsPadIn<inType>(kLocal, keyGm_, token * keyTokenStride_ + qkHead * keyHeadStride_,
+                              static_cast<uint16_t>(seqLen), realK_, alignK_, keyTokenStride_);
+        CopyRowsPadIn<inType>(vLocal, valueGm_, token * valueTokenStride_ + head * valueHeadStride_,
+                              static_cast<uint16_t>(seqLen), realV_, alignV_, valueTokenStride_);
         uint64_t gateOffset = (token * NV_ + head) * realK_;
         if (gateDtype_ == 0) {
             CopyPackedGate<float>(packed, gateOffset, seqLen);
@@ -611,28 +749,53 @@ private:
 
     }
 
+    __aicore__ inline void UnpackInputsToFloat(LocalTensor<inType> &packed, int32_t seqLen)
+    {
+        LocalTensor<inType> qLocal = packed;
+        LocalTensor<inType> kLocal = packed[packedKOffset_];
+        LocalTensor<inType> vLocal = packed[packedVOffset_];
+        const uint32_t rows = static_cast<uint32_t>(seqLen);
+        const uint32_t kElems = alignK_ * rows;
+        const uint32_t vElems = alignV_ * rows;
+        if (gateDtype_ == 0) {
+            LocalTensor<float> gateLocal = packed[packedGateOffset_].template ReinterpretCast<float>();
+            Adds(gateInUb, gateLocal, 0.0f, kElems);
+            if (Ceil(realK_, FP32_NUM_PER_BLOCK) * FP32_NUM_PER_BLOCK < alignK_) {
+                PipeBarrier<PIPE_V>();
+                ZeroGapBlocksFloat<float>(gateInUb, rows, realK_, alignK_);
+            }
+        } else if (gateDtype_ == 1) {
+            LocalTensor<bfloat16_t> gateLocal =
+                packed[packedGateOffset_].template ReinterpretCast<bfloat16_t>();
+            Cast(gateInUb, gateLocal, AscendC::RoundMode::CAST_NONE, kElems);
+        } else {
+            LocalTensor<half> gateLocal = packed[packedGateOffset_].template ReinterpretCast<half>();
+            Cast(gateInUb, gateLocal, AscendC::RoundMode::CAST_NONE, kElems);
+        }
+        if constexpr (std::is_same<inType, float32_t>()) {
+            Adds(qInUb, qLocal, 0.0f, kElems);
+            Adds(kInUb, kLocal, 0.0f, kElems);
+            Adds(vInUb, vLocal, 0.0f, vElems);
+            if (Ceil(realK_, FP32_NUM_PER_BLOCK) * FP32_NUM_PER_BLOCK < alignK_ ||
+                Ceil(realV_, FP32_NUM_PER_BLOCK) * FP32_NUM_PER_BLOCK < alignV_) {
+                PipeBarrier<PIPE_V>();
+                ZeroGapBlocksFloat<float>(qInUb, rows, realK_, alignK_);
+                ZeroGapBlocksFloat<float>(kInUb, rows, realK_, alignK_);
+                ZeroGapBlocksFloat<float>(vInUb, rows, realV_, alignV_);
+            }
+        } else {
+            Cast(qInUb, qLocal, AscendC::RoundMode::CAST_NONE, kElems);
+            Cast(kInUb, kLocal, AscendC::RoundMode::CAST_NONE, kElems);
+            Cast(vInUb, vLocal, AscendC::RoundMode::CAST_NONE, vElems);
+        }
+        PipeBarrier<PIPE_V>();
+    }
+
     __aicore__ inline void CopyInQKVGate(int64_t seq0, int32_t seqLen, uint64_t head,
                                          bool hasNextHead, uint64_t nextHead)
     {
         LocalTensor<inType> packed = packedInQueue_.DeQue<inType>();
-        LocalTensor<inType> qLocal = packed;
-        LocalTensor<inType> kLocal = packed[packedKOffset_];
-        LocalTensor<inType> vLocal = packed[packedVOffset_];
-        if (gateDtype_ == 0) {
-            LocalTensor<float> gateLocal = packed[packedGateOffset_].template ReinterpretCast<float>();
-            Adds(gateInUb, gateLocal, 0.0f, alignK_ * seqLen);
-        } else if (gateDtype_ == 1) {
-            LocalTensor<bfloat16_t> gateLocal =
-                packed[packedGateOffset_].template ReinterpretCast<bfloat16_t>();
-            Cast(gateInUb, gateLocal, AscendC::RoundMode::CAST_NONE, alignK_ * seqLen);
-        } else {
-            LocalTensor<half> gateLocal = packed[packedGateOffset_].template ReinterpretCast<half>();
-            Cast(gateInUb, gateLocal, AscendC::RoundMode::CAST_NONE, alignK_ * seqLen);
-        }
-        Cast(qInUb, qLocal, AscendC::RoundMode::CAST_NONE, alignK_ * seqLen);
-        Cast(kInUb, kLocal, AscendC::RoundMode::CAST_NONE, alignK_ * seqLen);
-        Cast(vInUb, vLocal, AscendC::RoundMode::CAST_NONE, alignV_ * seqLen);
-        PipeBarrier<PIPE_V>();
+        UnpackInputsToFloat(packed, seqLen);
 
         // Keep the current raw slot owned until the producer acquires the other slot.
         if (hasNextHead) {
@@ -646,24 +809,7 @@ private:
                                        int64_t nextStart, int32_t nextLen, uint64_t nextHead)
     {
         LocalTensor<inType> packed = packedInQueue_.DeQue<inType>();
-        LocalTensor<inType> qLocal = packed;
-        LocalTensor<inType> kLocal = packed[packedKOffset_];
-        LocalTensor<inType> vLocal = packed[packedVOffset_];
-        if (gateDtype_ == 0) {
-            LocalTensor<float> gateLocal = packed[packedGateOffset_].template ReinterpretCast<float>();
-            Adds(gateInUb, gateLocal, 0.0f, alignK_ * seqLen);
-        } else if (gateDtype_ == 1) {
-            LocalTensor<bfloat16_t> gateLocal =
-                packed[packedGateOffset_].template ReinterpretCast<bfloat16_t>();
-            Cast(gateInUb, gateLocal, AscendC::RoundMode::CAST_NONE, alignK_ * seqLen);
-        } else {
-            LocalTensor<half> gateLocal = packed[packedGateOffset_].template ReinterpretCast<half>();
-            Cast(gateInUb, gateLocal, AscendC::RoundMode::CAST_NONE, alignK_ * seqLen);
-        }
-        Cast(qInUb, qLocal, AscendC::RoundMode::CAST_NONE, alignK_ * seqLen);
-        Cast(kInUb, kLocal, AscendC::RoundMode::CAST_NONE, alignK_ * seqLen);
-        Cast(vInUb, vLocal, AscendC::RoundMode::CAST_NONE, alignV_ * seqLen);
-        PipeBarrier<PIPE_V>();
+        UnpackInputsToFloat(packed, seqLen);
 
         // Keep the current raw slot owned until the producer acquires the other slot.
         if (hasNextInput) {
@@ -736,22 +882,13 @@ private:
         if (stateVFirst_) {
             uint64_t stateOffset =
                 stateInStride0_ * stateSlot + stateInStride1_ * head + stateInStride2_ * vOffset;
-            DataCopyExtParams stateInParams{static_cast<uint16_t>(curSingleV),
-                                            static_cast<uint16_t>(realK_ * sizeof(stateType)), 0, 0, 0};
-            DataCopyPadExtParams<stateType> padParams{true, 0, static_cast<uint8_t>(alignK_ - realK_), 0};
-            DataCopyPad(stateLocal, initStateGm_[stateOffset], stateInParams, padParams);
+            CopyRowsPadIn<stateType>(stateLocal, initStateGm_, stateOffset,
+                                     static_cast<uint16_t>(curSingleV), realK_, alignK_, stateInStride2_);
         } else {
             uint64_t stateOffset = stateInStride0_ * stateSlot + stateInStride1_ * head +
                                    stateInStride3_ * vOffset;
-            uint32_t srcStride = static_cast<uint32_t>(
-                (stateInStride2_ - curSingleV) * sizeof(stateType));
-            uint32_t dstStride = static_cast<uint32_t>(
-                (vStep_ - curSingleV) * sizeof(stateType) / DATA_BLOCK_BYTES);
-            DataCopyExtParams stateInParams{static_cast<uint16_t>(realK_),
-                                            static_cast<uint32_t>(curSingleV * sizeof(stateType)),
-                                            srcStride, dstStride, 0};
-            DataCopyPadExtParams<stateType> padParams{false, 0, 0, 0};
-            DataCopyPad(stateLocal, initStateGm_[stateOffset], stateInParams, padParams);
+            CopyRowsPadIn<stateType>(stateLocal, initStateGm_, stateOffset,
+                                     static_cast<uint16_t>(realK_), curSingleV, vStep_, stateInStride2_);
         }
         stateInQueue_.EnQue<stateType>(stateLocal);
     }
@@ -762,18 +899,42 @@ private:
         if (stateVFirst_) {
             if constexpr (std::is_same<stateType, float32_t>()) {
                 DataCopy(stateInUb, stateLocal, alignK_ * curSingleV);
+                if (Ceil(realK_, FP32_NUM_PER_BLOCK) * FP32_NUM_PER_BLOCK < alignK_) {
+                    PipeBarrier<PIPE_V>();
+                    ZeroGapBlocksFloat<float>(stateInUb, curSingleV, realK_, alignK_);
+                }
             } else {
                 Cast(stateInUb, stateLocal, AscendC::RoundMode::CAST_NONE, alignK_ * curSingleV);
             }
+            PipeBarrier<PIPE_V>();
         } else {
+            const uint32_t alignedV =
+                ((curSingleV & (STATE_TRANSPOSE_BLOCK - 1)) == 0)
+                    ? curSingleV
+                    : (Ceil(curSingleV, STATE_TRANSPOSE_BLOCK) * STATE_TRANSPOSE_BLOCK);
+            if (realK_ < alignK_) {
+                if constexpr (std::is_same<stateType, float32_t>()) {
+                    Duplicate(stateLocal[realK_ * vStep_], 0.0f, (alignK_ - realK_) * vStep_);
+                } else {
+                    LocalTensor<uint16_t> stateU16 = stateLocal.template ReinterpretCast<uint16_t>();
+                    Duplicate(stateU16[realK_ * vStep_], static_cast<uint16_t>(0),
+                              (alignK_ - realK_) * vStep_);
+                }
+                PipeBarrier<PIPE_V>();
+            }
             LocalTensor<stateType> stateTransposeLocal = stateTransposeBuf_.Get<stateType>();
-            TransposeKFirstToVFirst(stateTransposeLocal, stateLocal, curSingleV);
+            TransposeKFirstToVFirst(stateTransposeLocal, stateLocal, alignedV);
             PipeBarrier<PIPE_V>();
             if constexpr (std::is_same<stateType, float32_t>()) {
                 Adds(stateInUb, stateTransposeLocal, 0.0f, alignK_ * curSingleV);
             } else {
                 Cast(stateInUb, stateTransposeLocal, AscendC::RoundMode::CAST_NONE, alignK_ * curSingleV);
             }
+            if (curSingleV < alignedV) {
+                PipeBarrier<PIPE_V>();
+                Duplicate(stateInUb[curSingleV * alignK_], 0.0f, (alignedV - curSingleV) * alignK_);
+            }
+            PipeBarrier<PIPE_V>();
         }
         stateInQueue_.FreeTensor(stateLocal);
     }
@@ -863,6 +1024,35 @@ private:
     __aicore__ inline void ReduceSumDispatch(LocalTensor<float> &dstTensor, LocalTensor<float> &srcTensor,
                                              uint32_t rows)
     {
+        if (rows == 0) {
+            return;
+        }
+        if (useAddFoldReduce_ && CanUseK128AddFoldFastPath(rows)) {
+            ReduceSumAddFoldK128(dstTensor, srcTensor, rows);
+            return;
+        }
+        const uint8_t rowRepStride = static_cast<uint8_t>(alignK_ / FP32_NUM_PER_BLOCK);
+        if (alignK_ <= REPEAT_LENTH) {
+            for (uint32_t j = 0; j < rows; j += MAX_REPEAT_TIME) {
+                const uint8_t repeatTime = static_cast<uint8_t>(Std::min(MAX_REPEAT_TIME, rows - j));
+                WholeReduceSum(dstTensor[j], srcTensor[j * alignK_], alignK_, repeatTime, 1, 1, rowRepStride);
+            }
+            return;
+        }
+        if (alignK_ <= 2 * REPEAT_LENTH) {
+            const uint32_t rem = alignK_ - REPEAT_LENTH;
+            for (uint32_t j = 0; j < rows; j += MAX_REPEAT_TIME) {
+                const uint8_t repeatTime = static_cast<uint8_t>(Std::min(MAX_REPEAT_TIME, rows - j));
+                Add(srcTensor[j * alignK_], srcTensor[j * alignK_], srcTensor[j * alignK_ + REPEAT_LENTH],
+                    rem, repeatTime, {1, 1, 1, rowRepStride, rowRepStride, rowRepStride});
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+            for (uint32_t j = 0; j < rows; j += MAX_REPEAT_TIME) {
+                const uint8_t repeatTime = static_cast<uint8_t>(Std::min(MAX_REPEAT_TIME, rows - j));
+                WholeReduceSum(dstTensor[j], srcTensor[j * alignK_], REPEAT_LENTH, repeatTime, 1, 1, rowRepStride);
+            }
+            return;
+        }
         if (useAddFoldReduce_ && alignK_ >= ADD_FOLD_REDUCE_MIN_K) {
             ReduceSumAddFold(dstTensor, srcTensor, rows);
             return;
@@ -870,7 +1060,8 @@ private:
         ReduceSumBaseline(dstTensor, srcTensor, rows);
     }
 
-    __aicore__ inline void Compute(uint32_t curSingleV, uint64_t curQKOffset, uint64_t curVOffset)
+    __aicore__ inline void Compute(uint32_t curSingleV, uint64_t curQKOffset, uint64_t curVOffset,
+                                   bool storeStateNow)
     {
         MatVecMul(stateInUb, gateInUb[curQKOffset], stateInUb, curSingleV, false);
         AscendC::PipeBarrier<PIPE_V>();
@@ -884,21 +1075,22 @@ private:
         AscendC::PipeBarrier<PIPE_V>();
         Muls(deltaInUb, deltaInUb, beta_, curSingleV);
         AscendC::PipeBarrier<PIPE_V>();
-        // Supported V sizes and vStep are multiples of eight rows.
         // Keep one 32-byte block per residual instead of copying it across K.
-        Brcb(broadTmpInUb, deltaInUb, curSingleV / FP32_NUM_PER_BLOCK, {1, FP32_NUM_PER_BLOCK});
+        const uint32_t brcbRepeat = Ceil(curSingleV, FP32_NUM_PER_BLOCK);
+        Brcb(broadTmpInUb, deltaInUb, brcbRepeat, {1, FP32_NUM_PER_BLOCK});
         AscendC::PipeBarrier<PIPE_V>();
         const uint8_t rowStride = static_cast<uint8_t>(alignK_ / FP32_NUM_PER_BLOCK);
         for (uint32_t k = 0; k < alignK_; k += REPEAT_LENTH) {
+            const uint64_t mask = Std::min(REPEAT_LENTH, alignK_ - k);
             MulAddDst(stateInUb[k], broadTmpInUb, kInUb[curQKOffset + k],
-                      REPEAT_LENTH, curSingleV, {1, 0, 1, rowStride, 1, 0});
+                      mask, curSingleV, {1, 0, 1, rowStride, 1, 0});
         }
         AscendC::PipeBarrier<PIPE_V>();
         MatVecMul(stateInUb, qInUb[curQKOffset], broadTmpInUb, curSingleV, false);
         AscendC::PipeBarrier<PIPE_V>();
         ReduceSumDispatch(attnInUb, broadTmpInUb, curSingleV);
         LocalTensor<outType> attnOutLocal = attnOutQueue_.AllocTensor<outType>();
-        if (shouldStoreState_) {
+        if (storeStateNow) {
             LocalTensor<stateType> stateOutLocal = stateOutQueue_.AllocTensor<stateType>();
             if (stateVFirst_) {
                 if constexpr (std::is_same<stateType, float32_t>()) {
@@ -907,45 +1099,78 @@ private:
                     Cast(stateOutLocal, stateInUb, AscendC::RoundMode::CAST_RINT, alignK_ * curSingleV);
                 }
             } else {
+                const uint32_t alignedV = Ceil(curSingleV, STATE_TRANSPOSE_BLOCK) * STATE_TRANSPOSE_BLOCK;
                 if constexpr (std::is_same<stateType, float32_t>()) {
-                    TransposeVFirstToKFirst(stateOutLocal, stateInUb, curSingleV);
+                    TransposeVFirstToKFirst(stateOutLocal, stateInUb, alignedV);
                 } else {
                     LocalTensor<stateType> stateTransposeLocal = stateTransposeBuf_.Get<stateType>();
-                    Cast(stateTransposeLocal, stateInUb, AscendC::RoundMode::CAST_RINT, alignK_ * curSingleV);
+                    Cast(stateTransposeLocal, stateInUb, AscendC::RoundMode::CAST_RINT, alignK_ * alignedV);
                     AscendC::PipeBarrier<PIPE_V>();
-                    TransposeVFirstToKFirst(stateOutLocal, stateTransposeLocal, curSingleV);
+                    TransposeVFirstToKFirst(stateOutLocal, stateTransposeLocal, alignedV);
                 }
             }
             stateOutQueue_.EnQue<stateType>(stateOutLocal);
         }
-        Cast(attnOutLocal, attnInUb, AscendC::RoundMode::CAST_RINT, curSingleV);
+        if constexpr (std::is_same<outType, float32_t>()) {
+            Adds(attnOutLocal, attnInUb, 0.0f, curSingleV);
+        } else if constexpr (std::is_same<outType, half>()) {
+            Cast(attnOutLocal, attnInUb, AscendC::RoundMode::CAST_NONE, curSingleV);
+        } else {
+            Cast(attnOutLocal, attnInUb, AscendC::RoundMode::CAST_RINT, curSingleV);
+        }
         attnOutQueue_.EnQue<outType>(attnOutLocal);
     }
 
     __aicore__ inline void CopyOutAttn(uint64_t attnOffset, uint32_t curSingleV)
     {
         LocalTensor<outType> attnLocal = attnOutQueue_.DeQue<outType>();
-        DataCopyParams attnOutParams{1, static_cast<uint16_t>(curSingleV * sizeof(outType)), 0, 0};
+        DataCopyExtParams attnOutParams{1, static_cast<uint32_t>(curSingleV * sizeof(outType)), 0, 0, 0};
         DataCopyPad(attnOutGm_[attnOffset], attnLocal, attnOutParams);
         attnOutQueue_.FreeTensor(attnLocal);
+    }
+
+    __aicore__ __attribute__((noinline)) void CopyEmptySequenceState(uint64_t batchIdx, uint64_t head,
+                                                                     uint64_t vBegin, uint64_t vEnd)
+    {
+        for (uint64_t v_i = vBegin; v_i < vEnd; v_i += vStep_) {
+            uint32_t curSingleV = v_i + vStep_ > vEnd ? static_cast<uint32_t>(vEnd - v_i) : vStep_;
+            PrefetchState(batchIdx, head, v_i, curSingleV);
+            LocalTensor<stateType> stateInLocal = stateInQueue_.DeQue<stateType>();
+            LocalTensor<stateType> stateOutLocal = stateOutQueue_.AllocTensor<stateType>();
+            const uint32_t copyElems = stateVFirst_ ? (curSingleV * alignK_) : (realK_ * vStep_);
+            DataCopy(stateOutLocal, stateInLocal, copyElems);
+            stateInQueue_.FreeTensor(stateInLocal);
+            stateOutQueue_.EnQue<stateType>(stateOutLocal);
+            CopyOutState(batchIdx, head, v_i, curSingleV);
+        }
     }
 
     __aicore__ inline void CopyOutState(uint64_t stateSlot, uint64_t head, uint64_t vOffset,
                                          uint32_t curSingleV)
     {
         LocalTensor<stateType> stateOutLocal = stateOutQueue_.DeQue<stateType>();
+        if (stateSlot >= stateOutCapacity_) {
+            stateOutQueue_.FreeTensor(stateOutLocal);
+            return;
+        }
+        constexpr uint32_t epb = DATA_BLOCK_BYTES / sizeof(stateType);
         if (stateVFirst_) {
             uint64_t stateOffset =
                 stateOutStride0_ * stateSlot + stateOutStride1_ * head + stateOutStride2_ * vOffset;
-            DataCopyParams stateOutParams{static_cast<uint16_t>(curSingleV),
-                                          static_cast<uint16_t>(realK_ * sizeof(stateType)), 0, 0};
+            const uint32_t rowBlocks = Ceil(realK_, epb);
+            const uint32_t srcStride = (alignK_ / epb) - rowBlocks;
+            const uint32_t dstStride = static_cast<uint32_t>(
+                (stateOutStride2_ - realK_) * sizeof(stateType));
+            DataCopyExtParams stateOutParams{static_cast<uint16_t>(curSingleV),
+                                             static_cast<uint32_t>(realK_ * sizeof(stateType)),
+                                             srcStride, dstStride, 0};
             DataCopyPad(finalStateGm_[stateOffset], stateOutLocal, stateOutParams);
         } else {
             uint64_t stateOffset = stateOutStride0_ * stateSlot + stateOutStride1_ * head +
                                    stateOutStride3_ * vOffset;
-            uint32_t srcStride = static_cast<uint32_t>(
-                (vStep_ - curSingleV) * sizeof(stateType) / DATA_BLOCK_BYTES);
-            uint32_t dstStride = static_cast<uint32_t>(
+            const uint32_t rowBlocks = Ceil(curSingleV, epb);
+            const uint32_t srcStride = (vStep_ / epb) - rowBlocks;
+            const uint32_t dstStride = static_cast<uint32_t>(
                 (stateOutStride2_ - curSingleV) * sizeof(stateType));
             DataCopyExtParams stateOutParams{static_cast<uint16_t>(realK_),
                                              static_cast<uint32_t>(curSingleV * sizeof(stateType)),
@@ -1018,10 +1243,32 @@ private:
     {
         const uint64_t headEnd = TaskHeadEnd(batchIdx);
         bool statePrefetched = false;
+        if (vBlockNum_ <= 1U) {
+            while (head < headEnd) {
+                uint64_t nextHead = head + 1;
+                statePrefetched = ProcessHead<ShortTokens>(batchIdx, seq0, seq1, head, stateSlot,
+                                                          statePrefetched, nextHead < headEnd, stateSlot, nextHead);
+                head = nextHead;
+            }
+            return;
+        }
         while (head < headEnd) {
             uint64_t nextHead = head + 1;
+            uint64_t vBegin = 0;
+            uint64_t vEnd = 0;
+            HeadVRange(batchIdx, head, vBegin, vEnd);
+            curVBegin_ = static_cast<uint32_t>(vBegin);
+            curVEnd_ = static_cast<uint32_t>(vEnd);
+            const bool hasNextHead = nextHead < headEnd;
+            if (hasNextHead) {
+                uint64_t nBegin = 0;
+                uint64_t nEnd = 0;
+                HeadVRange(batchIdx, nextHead, nBegin, nEnd);
+                nextVBegin_ = static_cast<uint32_t>(nBegin);
+                nextVEnd_ = static_cast<uint32_t>(nEnd);
+            }
             statePrefetched = ProcessHead<ShortTokens>(batchIdx, seq0, seq1, head, stateSlot,
-                                                      statePrefetched, nextHead < headEnd, stateSlot, nextHead);
+                                                      statePrefetched, hasNextHead, stateSlot, nextHead);
             head = nextHead;
         }
     }
@@ -1031,6 +1278,8 @@ private:
                                       uint64_t head_i, uint64_t stateSlot, bool statePrefetched,
                                       bool hasNextHead, uint64_t nextStateSlot, uint64_t nextHead)
     {
+        const uint64_t vBegin = curVBegin_;
+        const uint64_t vEnd = curVEnd_;
         const int64_t sequenceLength = seq1 - seq0;
         const bool windowed = ShortTokens == 0 && sequenceLength > static_cast<int64_t>(TOKEN_WINDOW);
         if (!windowed) {
@@ -1038,7 +1287,7 @@ private:
             const int32_t shortLength =
                 ShortTokens > 0 ? ShortTokens : static_cast<int32_t>(sequenceLength);
             CopyInQKVGate(seq0, shortLength, head_i, hasNextHead, nextHead);
-            if (realV_ == 0) {
+            if (vBegin >= vEnd) {
                 return false;
             }
         }
@@ -1050,27 +1299,28 @@ private:
                 betaValues.SetValue(token, LoadBeta(head_i + static_cast<uint64_t>(token) * NV_));
             }
         }
-        uint64_t nextVOffset = statePrefetched ? vStep_ : 0;
+        uint64_t nextVOffset = statePrefetched ? (vBegin + vStep_) : vBegin;
         uint32_t queuedBufferNum = statePrefetched ? 1 : 0;
         for (uint32_t bufferIdx = queuedBufferNum;
-             bufferIdx < INPUT_BUFFER_NUM && nextVOffset < realV_; ++bufferIdx) {
+             bufferIdx < INPUT_BUFFER_NUM && nextVOffset < vEnd; ++bufferIdx) {
             uint32_t nextSingleV =
-                nextVOffset + vStep_ > realV_ ? realV_ - nextVOffset : vStep_;
+                nextVOffset + vStep_ > vEnd ? static_cast<uint32_t>(vEnd - nextVOffset) : vStep_;
             PrefetchState(stateSlot, head_i, nextVOffset, nextSingleV);
             nextVOffset += vStep_;
         }
         bool nextStatePrefetched = false;
-        for (uint64_t v_i = 0; v_i < realV_; v_i += vStep_) {
-            uint32_t curSingleV = v_i + vStep_ > realV_ ? realV_ - v_i : vStep_;
+        for (uint64_t v_i = vBegin; v_i < vEnd; v_i += vStep_) {
+            uint32_t curSingleV = v_i + vStep_ > vEnd ? static_cast<uint32_t>(vEnd - v_i) : vStep_;
             LoadPrefetchedState(curSingleV);
-            if (nextVOffset < realV_) {
+            if (nextVOffset < vEnd) {
                 uint32_t nextSingleV =
-                    nextVOffset + vStep_ > realV_ ? realV_ - nextVOffset : vStep_;
+                    nextVOffset + vStep_ > vEnd ? static_cast<uint32_t>(vEnd - nextVOffset) : vStep_;
                 PrefetchState(stateSlot, head_i, nextVOffset, nextSingleV);
                 nextVOffset += vStep_;
-            } else if (hasNextHead && !nextStatePrefetched) {
-                uint32_t nextSingleV = realV_ > vStep_ ? vStep_ : realV_;
-                PrefetchState(nextStateSlot, nextHead, 0, nextSingleV);
+            } else if (hasNextHead && !nextStatePrefetched && nextVBegin_ < nextVEnd_) {
+                const uint32_t nextSpan = nextVEnd_ - nextVBegin_;
+                uint32_t nextSingleV = nextSpan > vStep_ ? vStep_ : nextSpan;
+                PrefetchState(nextStateSlot, nextHead, nextVBegin_, nextSingleV);
                 nextStatePrefetched = true;
             }
             uint64_t pendingAttnOffset = 0;
@@ -1094,7 +1344,7 @@ private:
                     bool hasNextInput = true;
                     if (windowEnd == seq1) {
                         nextStart = seq0;
-                        if (v_i + vStep_ >= realV_) {
+                        if (v_i + vStep_ >= vEnd) {
                             hasNextInput = hasNextHead;
                             nextInputHead = nextHead;
                         }
@@ -1111,10 +1361,14 @@ private:
                     uint64_t curQKOffset = static_cast<uint64_t>(seq_i - windowStart) * alignK_;
                     uint64_t curVOffset = static_cast<uint64_t>(seq_i - windowStart) * alignV_ + v_i;
                     uint64_t attnOffset = (static_cast<uint64_t>(seq_i) * NV_ + head_i) * realV_ + v_i;
-                    uint64_t curStateSlot = StateSlotForToken(batchIdx, seq0, seq_i);
-                    uint64_t curStateOutSlot = curStateSlot;
+                    const bool storeStateNow = shouldStoreState_ && (hasSsmStateIndices_ || seq_i == seq1 - 1);
+                    uint64_t curStateOutSlot = 0;
+                    if (storeStateNow) {
+                        curStateOutSlot =
+                            tokenStateOutput_ ? static_cast<uint64_t>(seq_i) : StateSlotForToken(batchIdx, seq0, seq_i);
+                    }
                     beta_ = betaValues.GetValue(seq_i - windowStart);
-                    Compute(curSingleV, curQKOffset, curVOffset);
+                    Compute(curSingleV, curQKOffset, curVOffset, storeStateNow);
                     if (attnOutBufferNum_ == BUFFER_NUM) {
                         CopyOutAttn(attnOffset, curSingleV);
                     } else {
@@ -1124,7 +1378,7 @@ private:
                         pendingAttnOffset = attnOffset;
                         hasPendingAttn = true;
                     }
-                    if (shouldStoreState_) {
+                    if (storeStateNow) {
                         if (stateOutBufferNum_ == BUFFER_NUM) {
                             CopyOutState(curStateOutSlot, head_i, v_i, curSingleV);
                         } else {
@@ -1147,7 +1401,7 @@ private:
             if (hasPendingState) {
                 // The final two snapshots can target the same GM slot without another
                 // queue allocation to wait for the preceding MTE3 write.
-                if (seq1 - seq0 > 1 &&
+                if (!tokenStateOutput_ && hasSsmStateIndices_ && seq1 - seq0 > 1 &&
                     pendingStateSlot == StateSlotForToken(batchIdx, seq0, seq1 - 2)) {
                     int32_t eventId = GetTPipePtr()->AllocEventID<HardEvent::MTE3_S>();
                     SetFlag<HardEvent::MTE3_S>(eventId);
@@ -1162,7 +1416,7 @@ private:
 
     __aicore__ inline void InitTaskRange(uint64_t coreNum)
     {
-        const uint64_t totalTasks = static_cast<uint64_t>(B_) * NV_;
+        const uint64_t totalTasks = static_cast<uint64_t>(B_) * NV_ * vBlockNum_;
         const uint64_t baseTasks = totalTasks / coreNum;
         const uint64_t extraTasks = totalTasks % coreNum;
         coreTaskBegin_ = blockIdx * baseTasks + (blockIdx < extraTasks ? blockIdx : extraTasks);
@@ -1171,23 +1425,98 @@ private:
 
     __aicore__ inline uint64_t TaskHeadEnd(uint64_t batchIdx) const
     {
-        const uint64_t sequenceBegin = batchIdx * NV_;
+        if (vBlockNum_ <= 1U) {
+            const uint64_t sequenceBegin = batchIdx * NV_;
+            if (coreTaskEnd_ <= sequenceBegin) {
+                return 0;
+            }
+            const uint64_t headEnd = coreTaskEnd_ - sequenceBegin;
+            return headEnd < NV_ ? headEnd : NV_;
+        }
+        return TaskHeadEndSplit(batchIdx);
+    }
+
+    __aicore__ __attribute__((noinline)) uint64_t TaskHeadEndSplit(uint64_t batchIdx) const
+    {
+        const uint64_t seqTaskCount = static_cast<uint64_t>(NV_) * vBlockNum_;
+        const uint64_t sequenceBegin = batchIdx * seqTaskCount;
         if (coreTaskEnd_ <= sequenceBegin) {
             return 0;
         }
-        const uint64_t headEnd = coreTaskEnd_ - sequenceBegin;
-        return headEnd < NV_ ? headEnd : NV_;
+        const uint64_t batchEnd = coreTaskEnd_ < sequenceBegin + seqTaskCount
+                                      ? (coreTaskEnd_ - sequenceBegin)
+                                      : seqTaskCount;
+        if (batchEnd == 0) {
+            return 0;
+        }
+        return ((batchEnd - 1) / vBlockNum_) + 1;
     }
 
     __aicore__ inline uint64_t FindNextTaskHead(uint64_t batchIdx, uint64_t startHead) const
     {
-        const uint64_t sequenceBegin = batchIdx * NV_;
-        const uint64_t requestedBegin = sequenceBegin + startHead;
-        if (coreTaskBegin_ >= sequenceBegin + NV_ || coreTaskEnd_ <= requestedBegin) {
+        if (vBlockNum_ <= 1U) {
+            const uint64_t sequenceBegin = batchIdx * NV_;
+            const uint64_t requestedBegin = sequenceBegin + startHead;
+            if (coreTaskBegin_ >= sequenceBegin + NV_ || coreTaskEnd_ <= requestedBegin) {
+                return NV_;
+            }
+            const uint64_t task = coreTaskBegin_ > requestedBegin ? coreTaskBegin_ : requestedBegin;
+            return task - sequenceBegin;
+        }
+        return FindNextTaskHeadSplit(batchIdx, startHead);
+    }
+
+    __aicore__ __attribute__((noinline)) uint64_t FindNextTaskHeadSplit(uint64_t batchIdx, uint64_t startHead) const
+    {
+        const uint64_t seqTaskCount = static_cast<uint64_t>(NV_) * vBlockNum_;
+        const uint64_t sequenceBegin = batchIdx * seqTaskCount;
+        const uint64_t requestedBegin = sequenceBegin + startHead * vBlockNum_;
+        if (coreTaskBegin_ >= sequenceBegin + seqTaskCount || coreTaskEnd_ <= requestedBegin) {
             return NV_;
         }
         const uint64_t task = coreTaskBegin_ > requestedBegin ? coreTaskBegin_ : requestedBegin;
-        return task - sequenceBegin;
+        return (task - sequenceBegin) / vBlockNum_;
+    }
+
+    __aicore__ __attribute__((noinline)) void ResolveVBlockRange(uint64_t vBlockIdx, uint64_t &vBegin, uint64_t &vEnd) const
+    {
+        if (vBlockNum_ <= 1) {
+            vBegin = 0;
+            vEnd = realV_;
+            return;
+        }
+        constexpr uint32_t vUnit = FP32_NUM_PER_BLOCK;
+        const uint32_t totalUnits = Ceil(realV_, vUnit);
+        const uint32_t unitsBase = totalUnits / vBlockNum_;
+        const uint32_t unitsExtra = totalUnits % vBlockNum_;
+        const uint32_t vb = static_cast<uint32_t>(vBlockIdx);
+        vBegin = static_cast<uint64_t>(vb * unitsBase + (vb < unitsExtra ? vb : unitsExtra)) * vUnit;
+        vEnd = vBegin + static_cast<uint64_t>(unitsBase + (vb < unitsExtra ? 1U : 0U)) * vUnit;
+        if (vEnd > realV_) {
+            vEnd = realV_;
+        }
+    }
+
+    __aicore__ __attribute__((noinline)) void HeadVRange(uint64_t batchIdx, uint64_t headIdx, uint64_t &vBegin, uint64_t &vEnd) const
+    {
+        if (vBlockNum_ <= 1) {
+            vBegin = 0;
+            vEnd = realV_;
+            return;
+        }
+        const uint64_t headTaskBegin =
+            (batchIdx * static_cast<uint64_t>(NV_) + headIdx) * static_cast<uint64_t>(vBlockNum_);
+        const uint64_t headTaskEnd = headTaskBegin + vBlockNum_;
+        const uint64_t tBegin = coreTaskBegin_ > headTaskBegin ? coreTaskBegin_ : headTaskBegin;
+        const uint64_t tEnd = coreTaskEnd_ < headTaskEnd ? coreTaskEnd_ : headTaskEnd;
+        if (tBegin >= tEnd) {
+            vBegin = 0;
+            vEnd = 0;
+            return;
+        }
+        uint64_t tmp = 0;
+        ResolveVBlockRange(tBegin - headTaskBegin, vBegin, tmp);
+        ResolveVBlockRange((tEnd - 1) - headTaskBegin, tmp, vEnd);
     }
 
 private:
@@ -1252,7 +1581,9 @@ private:
     uint32_t alignV_;
     uint32_t realV_;
     uint32_t stateCapacity_;
+    uint32_t stateOutCapacity_;
     uint32_t ssmStateStride_;
+    uint32_t ssmStateLen_;
     uint64_t queryTokenStride_;
     uint64_t queryHeadStride_;
     uint64_t keyTokenStride_;
@@ -1268,6 +1599,11 @@ private:
     uint64_t stateOutStride2_;
     uint64_t stateOutStride3_;
     uint32_t vStep_;
+    uint32_t vBlockNum_;
+    uint32_t curVBegin_;
+    uint32_t curVEnd_;
+    uint32_t nextVBegin_;
+    uint32_t nextVEnd_;
     uint32_t vUbByteOffset_;
     uint32_t stateOutBufferNum_;
     uint32_t attnOutBufferNum_;
@@ -1288,7 +1624,11 @@ private:
     bool allowNegEigval_;
     bool safeGate_;
     bool stateVFirst_;
+    bool outputFinalState_;
+    bool inplaceFinalState_;
+    bool tokenStateOutput_;
     bool shouldStoreState_;
+    bool needsPerTokenIndex_;
     bool useAddFoldReduce_;
     float beta_;
     float scale_;

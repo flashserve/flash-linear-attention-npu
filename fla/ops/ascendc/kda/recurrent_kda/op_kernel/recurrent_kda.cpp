@@ -64,7 +64,7 @@ recurrent_kda(GM_ADDR query, GM_ADDR key, GM_ADDR value, GM_ADDR gate, GM_ADDR b
     RKDAInitParams initParams{query, key, value, gate, beta, initialState, cuSeqlens, ssmStateIndices,
                               aLog, dtBias, numAcceptedTokens, out, stateOutput};
     TPipe pipe;
-    RKDA<bfloat16_t, bfloat16_t, DTYPE_INITIAL_STATE> op(&tilingData);
+    RKDA<DTYPE_QUERY, DTYPE_ATTN_OUT, DTYPE_INITIAL_STATE> op(&tilingData);
     op.Init(initParams, &pipe);
     op.Process();
 #endif

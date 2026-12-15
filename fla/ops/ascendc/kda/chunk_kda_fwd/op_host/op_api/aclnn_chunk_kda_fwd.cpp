@@ -31,6 +31,19 @@
 #include "opdev/tensor_view_utils.h"
 #include "graph/utils/type_utils.h"
 
+// CANN exports these level-0 helpers in libopapi_math.
+namespace l0op {
+const aclTensor *Abs(const aclTensor *, aclOpExecutor *);
+const aclTensor *Add(const aclTensor *, const aclTensor *, aclOpExecutor *);
+const aclTensor *Div(const aclTensor *, const aclTensor *, aclOpExecutor *);
+const aclTensor *Exp(const aclTensor *, aclOpExecutor *);
+const aclTensor *Minimum(const aclTensor *, const aclTensor *, aclOpExecutor *);
+const aclTensor *Mul(const aclTensor *, const aclTensor *, aclOpExecutor *);
+const aclTensor *Neg(const aclTensor *, aclOpExecutor *);
+const aclTensor *ReduceSumOp(const aclTensor *, const aclIntArray *, bool, aclOpExecutor *);
+const aclTensor *Rsqrt(const aclTensor *, aclOpExecutor *);
+}
+
 using namespace op;
 
 static constexpr const char *OP_NAME = "aclnnChunkKdaFwd";
@@ -972,6 +985,416 @@ bool CanUseKdaFwdV2Path(const ChunkKdaFwdParams &params, const KdaShapeInfo &inf
     return AllOutputsContiguous(params);
 }
 
+bool CanUseKdaFwdPreprocPath(const ChunkKdaFwdParams &params, const KdaShapeInfo &info)
+{
+    const DataType dt = params.q->GetDataType();
+    return (dt == DataType::DT_FLOAT16 || dt == DataType::DT_BF16) &&
+           ((info.kDim == KDA_FWD_KV_DIM_SMALL && info.vDim == KDA_FWD_KV_DIM_SMALL) ||
+            (info.kDim == KDA_FWD_KV_DIM_LARGE && info.vDim == KDA_FWD_KV_DIM_LARGE)) &&
+           params.chunkSize == 64 && params.useExp2;
+}
+
+const aclTensor *ToHeadMajorMatrix(
+    const aclTensor *tensor, KdaFwdLayout layout, aclOpExecutor *executorPtr)
+{
+    if (tensor == nullptr) {
+        return nullptr;
+    }
+    if (layout == KdaFwdLayout::BSND) {
+        return Transpose(tensor, {0, 2, 1, 3}, executorPtr);
+    }
+    if (layout == KdaFwdLayout::TND) {
+        return Transpose(tensor, {1, 0, 2}, executorPtr);
+    }
+    return tensor;
+}
+
+const aclTensor *ToHeadMajorScalar(
+    const aclTensor *tensor, KdaFwdLayout layout, aclOpExecutor *executorPtr)
+{
+    if (tensor == nullptr) {
+        return nullptr;
+    }
+    if (layout == KdaFwdLayout::BSND) {
+        return Transpose(tensor, {0, 2, 1}, executorPtr);
+    }
+    if (layout == KdaFwdLayout::TND) {
+        return Transpose(tensor, {1, 0}, executorPtr);
+    }
+    return tensor;
+}
+
+aclnnStatus PreprocessL2NormTensor(
+    const aclTensor *input, double epsilon, KdaFwdLayout layout, const KdaShapeInfo &info,
+    const aclTensor *hatOut, const aclTensor *rstdOut,
+    const aclTensor *&normalizedOut, aclOpExecutor *executorPtr)
+{
+    const aclTensor *xFp32 = input->GetDataType() == DataType::DT_FLOAT
+        ? input : l0op::Cast(input, DataType::DT_FLOAT, executorPtr);
+    const aclTensor *xSq = xFp32 == nullptr ? nullptr : l0op::Mul(xFp32, xFp32, executorPtr);
+    const int64_t lastDim = info.isRank3 ? 2 : 3;
+    const aclIntArray *axis = executorPtr->AllocIntArray(&lastDim, 1);
+    const aclTensor *sumSq = (xSq == nullptr || axis == nullptr)
+        ? nullptr : l0op::ReduceSumOp(xSq, axis, true, executorPtr);
+    const aclScalar *epsScalar = executorPtr->AllocScalar(static_cast<float>(epsilon));
+    const aclTensor *epsTensor = epsScalar == nullptr
+        ? nullptr : executorPtr->ConvertToTensor(epsScalar, DataType::DT_FLOAT);
+    const aclTensor *denom = (sumSq == nullptr || epsTensor == nullptr)
+        ? nullptr : l0op::Add(sumSq, epsTensor, executorPtr);
+    const aclTensor *rstdKeep = denom == nullptr ? nullptr : l0op::Rsqrt(denom, executorPtr);
+    const aclTensor *xHatFp32 = (xFp32 == nullptr || rstdKeep == nullptr)
+        ? nullptr : l0op::Mul(xFp32, rstdKeep, executorPtr);
+    const aclTensor *xHat = xHatFp32 == nullptr
+        ? nullptr
+        : (input->GetDataType() == DataType::DT_FLOAT
+               ? xHatFp32
+               : l0op::Cast(xHatFp32, input->GetDataType(), executorPtr));
+    if (xHat == nullptr) {
+        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: L2 norm preprocessing failed", __func__);
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
+    normalizedOut = xHat;
+    if (hatOut != nullptr) {
+        const aclTensor *hatHead = ToHeadMajorMatrix(xHat, layout, executorPtr);
+        if (hatHead == nullptr || l0op::ViewCopy(hatHead, hatOut, executorPtr) == nullptr) {
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: hatOut ViewCopy failed", __func__);
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+    }
+    if (rstdOut != nullptr) {
+        op::Shape squeezedShape;
+        if (layout == KdaFwdLayout::BSND) {
+            squeezedShape = MakeShape({info.batch, info.seqlen, info.hNum});
+        } else if (layout == KdaFwdLayout::BNSD) {
+            squeezedShape = MakeShape({info.batch, info.hNum, info.seqlen});
+        } else if (layout == KdaFwdLayout::TND) {
+            squeezedShape = MakeShape({info.seqlen, info.hNum});
+        } else {
+            squeezedShape = MakeShape({info.hNum, info.seqlen});
+        }
+        const aclTensor *rstdSqueezed = l0op::Reshape(rstdKeep, squeezedShape, executorPtr);
+        const aclTensor *rstdHead = ToHeadMajorScalar(rstdSqueezed, layout, executorPtr);
+        if (rstdHead == nullptr || l0op::ViewCopy(rstdHead, rstdOut, executorPtr) == nullptr) {
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: rstdOut ViewCopy failed", __func__);
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+    }
+    return ACLNN_SUCCESS;
+}
+
+bool IsAscend950();
+
+aclnnStatus RunKdaChunkForwardCore(
+    const ChunkKdaFwdParams &params, KdaFwdLayout parsedLayout,
+    const KdaShapeInfo &info, aclOpExecutor *executorPtr)
+{
+    const aclTensor *qHead = params.q;
+    const aclTensor *kHead = params.k;
+    const aclTensor *vHead = params.v;
+    const aclTensor *gHead = params.g;
+    const aclTensor *betaHead = params.beta;
+    if (parsedLayout == KdaFwdLayout::BSND) {
+        betaHead = Transpose(params.beta, {0, 2, 1}, executorPtr);
+    } else if (parsedLayout == KdaFwdLayout::TND) {
+        qHead = Transpose(params.q, {1, 0, 2}, executorPtr);
+        kHead = Transpose(params.k, {1, 0, 2}, executorPtr);
+        vHead = Transpose(params.v, {1, 0, 2}, executorPtr);
+        gHead = Transpose(params.g, {1, 0, 2}, executorPtr);
+        betaHead = Transpose(params.beta, {1, 0}, executorPtr);
+    }
+    if (!(qHead != nullptr && kHead != nullptr && vHead != nullptr && gHead != nullptr && betaHead != nullptr)) {
+        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: qHead != nullptr && kHead != nullptr && vHead != nullptr && gHead != nullptr && betaHead != nullptr failed", __func__);
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
+
+    if (info.isRank3) {
+        qHead = AsRank4(qHead, MakeShape({1, info.hNum, info.seqlen, info.kDim}), executorPtr);
+        kHead = AsRank4(kHead, MakeShape({1, info.hNum, info.seqlen, info.kDim}), executorPtr);
+        vHead = AsRank4(vHead, MakeShape({1, info.hvNum, info.seqlen, info.vDim}), executorPtr);
+        gHead = AsRank4(gHead, MakeShape({1, info.hvNum, info.seqlen, info.kDim}), executorPtr);
+        betaHead = AsRank4(betaHead, MakeShape({1, info.hvNum, info.seqlen}), executorPtr);
+        if (!(qHead != nullptr && kHead != nullptr && vHead != nullptr && gHead != nullptr && betaHead != nullptr)) {
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: qHead != nullptr && kHead != nullptr && vHead != nullptr && gHead != nullptr && betaHead != nullptr failed", __func__);
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+    }
+
+    const op::Shape gkShape4 = MakeShape({info.batch, info.hvNum, info.seqlen, info.kDim});
+    const op::Shape matrixShape4 =
+        MakeShape({info.batch, info.hvNum, info.seqlen, params.chunkSize});
+    const op::Shape kShape4 = MakeShape({info.batch, info.hvNum, info.seqlen, info.kDim});
+    const op::Shape vShape4 = MakeShape({info.batch, info.hvNum, info.seqlen, info.vDim});
+    const op::Shape hShape5 =
+        MakeShape({info.batch, info.totalChunks, info.hvNum, info.kDim, info.vDim});
+    const op::Shape hExportShape5 =
+        params.stateVFirst
+            ? MakeShape({info.batch, info.totalChunks, info.hvNum, info.vDim, info.kDim})
+            : MakeShape({info.batch, info.totalChunks, info.hvNum, info.kDim, info.vDim});
+    const op::Shape stateShape4 =
+        MakeShape({info.seqNum, info.hvNum, info.kDim, info.vDim});
+    const op::Shape placeholderShape = MakeShape({1});
+    const bool useDenseA5FastPath =
+        params.cuSeqlensOptional == nullptr && params.q->GetDataType() == DataType::DT_BF16 &&
+        params.chunkSize == 64 && info.kDim == 128 && info.vDim == 128 &&
+        info.seqlen % params.chunkSize == 0;
+    const bool splitStages =
+        IsAscend950() && info.totalChunks > 1 && !useDenseA5FastPath;
+
+    const aclTensor *gkCompute = params.gkOut;
+    if (gkCompute != nullptr && info.isRank3) {
+        gkCompute = AsRank4(gkCompute, gkShape4, executorPtr);
+    }
+    if (gkCompute == nullptr) {
+        gkCompute = AllocTensor(
+            executorPtr, splitStages ? gkShape4 : placeholderShape,
+            DataType::DT_FLOAT);
+    }
+    if (!(gkCompute != nullptr)) {
+        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: gkCompute != nullptr failed", __func__);
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
+
+    const aclTensor *aqkCompute = params.aqkOut;
+    const aclTensor *akkCompute = params.akkOut;
+    const aclTensor *wExport = params.wOut;
+    const aclTensor *uExport = params.uOut;
+    const aclTensor *qgExport = params.qgOut;
+    const aclTensor *kgExport = params.kgOut;
+    const aclTensor *vNewExport = params.vNewOut;
+    const aclTensor *hExport = params.hOut;
+    if (info.isRank3) {
+        aqkCompute = aqkCompute == nullptr ? nullptr : AsRank4(aqkCompute, matrixShape4, executorPtr);
+        akkCompute = akkCompute == nullptr ? nullptr : AsRank4(akkCompute, matrixShape4, executorPtr);
+        wExport = wExport == nullptr ? nullptr : AsRank4(wExport, kShape4, executorPtr);
+        uExport = uExport == nullptr ? nullptr : AsRank4(uExport, vShape4, executorPtr);
+        qgExport = qgExport == nullptr ? nullptr : AsRank4(qgExport, kShape4, executorPtr);
+        kgExport = kgExport == nullptr ? nullptr : AsRank4(kgExport, kShape4, executorPtr);
+        vNewExport = vNewExport == nullptr ? nullptr : AsRank4(vNewExport, vShape4, executorPtr);
+        if (hExport != nullptr) {
+            hExport = AsRank4(hExport, hExportShape5, executorPtr);
+        }
+    }
+    if (!((params.wOut == nullptr || wExport != nullptr) && (params.uOut == nullptr || uExport != nullptr) && (params.qgOut == nullptr || qgExport != nullptr) && (params.kgOut == nullptr || kgExport != nullptr) && (params.vNewOut == nullptr || vNewExport != nullptr) && (params.hOut == nullptr || hExport != nullptr))) {
+        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: export reshape failed", __func__);
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
+    if (aqkCompute == nullptr) {
+        aqkCompute = AllocTensor(executorPtr, matrixShape4, params.q->GetDataType());
+    }
+    if (akkCompute == nullptr) {
+        akkCompute = AllocTensor(executorPtr, matrixShape4, params.q->GetDataType());
+    }
+    const aclTensor *wCompute = wExport == nullptr
+        ? AllocTensor(executorPtr, splitStages ? kShape4 : placeholderShape,
+                      params.q->GetDataType())
+        : wExport;
+    const aclTensor *uCompute = uExport == nullptr
+        ? AllocTensor(executorPtr, splitStages ? vShape4 : placeholderShape,
+                      params.q->GetDataType())
+        : uExport;
+    const aclTensor *qgCompute = qgExport == nullptr
+        ? AllocTensor(executorPtr, splitStages ? kShape4 : placeholderShape,
+                      params.q->GetDataType())
+        : qgExport;
+    const aclTensor *kgCompute = kgExport == nullptr
+        ? AllocTensor(executorPtr, splitStages ? kShape4 : placeholderShape,
+                      params.q->GetDataType())
+        : kgExport;
+    const aclTensor *vNewCompute = vNewExport == nullptr
+        ? AllocTensor(executorPtr, splitStages ? vShape4 : placeholderShape,
+                      params.q->GetDataType())
+        : vNewExport;
+    const aclTensor *hCompute = AllocTensor(
+        executorPtr, hExport == nullptr && !splitStages ? placeholderShape : hShape5,
+        params.q->GetDataType());
+    if (!(aqkCompute != nullptr && akkCompute != nullptr && wCompute != nullptr && uCompute != nullptr && qgCompute != nullptr && kgCompute != nullptr && vNewCompute != nullptr && hCompute != nullptr)) {
+        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: workspace tensor alloc failed", __func__);
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
+
+    const aclTensor *initialStateCompute = params.initialStateOptional;
+    if (params.stateVFirst && initialStateCompute != nullptr) {
+        initialStateCompute = TransposeLastTwo(initialStateCompute, executorPtr);
+        if (!(initialStateCompute != nullptr)) {
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: initialStateCompute != nullptr failed", __func__);
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+    }
+    const bool outputFinalState = params.finalStateOut != nullptr;
+    const aclTensor *finalStateCompute = AllocTensor(
+        executorPtr, outputFinalState || splitStages ? stateShape4 : placeholderShape,
+        DataType::DT_FLOAT);
+    if (!(finalStateCompute != nullptr)) {
+        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: finalStateCompute != nullptr failed", __func__);
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
+
+    const aclTensor *attnCompute = params.attnOut;
+    if (info.isRank3) {
+        attnCompute = AsRank4(
+            params.attnOut, MakeShape({1, info.seqlen, info.hvNum, info.vDim}), executorPtr);
+        if (!(attnCompute != nullptr)) {
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: attnCompute != nullptr failed", __func__);
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+    }
+
+    const aclTensor *qgScaledCompute = AllocTensor(
+        executorPtr, splitStages ? kShape4 : placeholderShape,
+        params.q->GetDataType());
+    const aclTensor *uSeedCompute = AllocTensor(
+        executorPtr, splitStages ? vShape4 : placeholderShape,
+        params.q->GetDataType());
+    if (!(qgScaledCompute != nullptr && uSeedCompute != nullptr)) {
+        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: qgScaledCompute != nullptr && uSeedCompute != nullptr failed", __func__);
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
+
+    auto launchStage = [&](int64_t stage) {
+        return l0op::KdaChunkForward(
+            qHead, kHead, vHead, gHead, betaHead, params.aLogOptional,
+            params.dtBiasOptional, initialStateCompute, params.cuSeqlensOptional,
+            params.chunkIndicesOptional, params.scale, params.chunkSize,
+            params.safeGate, parsedLayout == KdaFwdLayout::BSND,
+            params.useGateInKernel, params.lowerBound, attnCompute,
+            finalStateCompute, gkCompute, aqkCompute, akkCompute, wCompute,
+            uCompute, qgCompute, kgCompute, vNewCompute, hCompute,
+            qgScaledCompute, uSeedCompute, stage, executorPtr);
+    };
+    l0op::KdaCoreOutputs result{};
+    if (splitStages) {
+        for (int64_t stage = KDA_STAGE_GATE_PREPARE; stage < KDA_STAGE_COUNT;
+             ++stage) {
+            result = launchStage(stage);
+            for (const aclTensor *tensor : result) {
+                if (!(tensor != nullptr)) {
+                    OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: tensor != nullptr failed", __func__);
+                    return ACLNN_ERR_INNER_NULLPTR;
+                }
+            }
+        }
+    } else {
+        result = launchStage(KDA_STAGE_FULL);
+        for (const aclTensor *tensor : result) {
+            if (!(tensor != nullptr)) {
+                OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: tensor != nullptr failed", __func__);
+                return ACLNN_ERR_INNER_NULLPTR;
+            }
+        }
+    }
+
+    if (outputFinalState) {
+        const aclTensor *finalStateResult = result[1];
+        if (params.stateVFirst) {
+            finalStateResult = TransposeLastTwo(finalStateResult, executorPtr);
+            if (!(finalStateResult != nullptr)) {
+                OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: finalStateResult != nullptr failed", __func__);
+                return ACLNN_ERR_INNER_NULLPTR;
+            }
+        }
+        if (!(l0op::ViewCopy(finalStateResult, params.finalStateOut, executorPtr) != nullptr)) {
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: l0op::ViewCopy(finalStateResult, params.finalStateOut, executorPtr) != nullptr failed", __func__);
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+    }
+    if (hExport != nullptr) {
+        const aclTensor *hResult = params.stateVFirst
+            ? TransposeLastTwo(result[10], executorPtr) : result[10];
+        if (!(hResult != nullptr)) {
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: hResult != nullptr failed", __func__);
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+        if (!(l0op::ViewCopy(hResult, hExport, executorPtr) != nullptr)) {
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: l0op::ViewCopy(hResult, hExport, executorPtr) != nullptr failed", __func__);
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+    }
+    return ACLNN_SUCCESS;
+}
+
+aclnnStatus RunKdaChunkForwardWithPreproc(
+    const ChunkKdaFwdParams &params, KdaFwdLayout parsedLayout,
+    const KdaShapeInfo &info, aclOpExecutor *executorPtr)
+{
+    ChunkKdaFwdParams execParams = params;
+    if (params.useQkL2normInKernel) {
+        aclnnStatus qRet = PreprocessL2NormTensor(
+            params.q, params.epsilon, parsedLayout, info,
+            params.qHatOut, params.qRstdOut, execParams.q, executorPtr);
+        if (qRet != ACLNN_SUCCESS) {
+            return qRet;
+        }
+        aclnnStatus kRet = PreprocessL2NormTensor(
+            params.k, params.epsilon, parsedLayout, info,
+            params.kHatOut, params.kRstdOut, execParams.k, executorPtr);
+        if (kRet != ACLNN_SUCCESS) {
+            return kRet;
+        }
+    } else {
+        if (params.qHatOut != nullptr) {
+            const aclTensor *qHead = ToHeadMajorMatrix(params.q, parsedLayout, executorPtr);
+            if (qHead == nullptr || l0op::ViewCopy(qHead, params.qHatOut, executorPtr) == nullptr) {
+                return ACLNN_ERR_INNER_NULLPTR;
+            }
+        }
+        if (params.kHatOut != nullptr) {
+            const aclTensor *kHead = ToHeadMajorMatrix(params.k, parsedLayout, executorPtr);
+            if (kHead == nullptr || l0op::ViewCopy(kHead, params.kHatOut, executorPtr) == nullptr) {
+                return ACLNN_ERR_INNER_NULLPTR;
+            }
+        }
+    }
+    if (params.useBetaSigmoidInKernel) {
+        const aclTensor *betaFp32 = params.beta->GetDataType() == DataType::DT_FLOAT
+            ? params.beta : l0op::Cast(params.beta, DataType::DT_FLOAT, executorPtr);
+        const aclScalar *zeroScalar = executorPtr->AllocScalar(0.0f);
+        const aclScalar *oneScalar = executorPtr->AllocScalar(1.0f);
+        const aclTensor *zero = zeroScalar == nullptr
+            ? nullptr : executorPtr->ConvertToTensor(zeroScalar, DataType::DT_FLOAT);
+        const aclTensor *one = oneScalar == nullptr
+            ? nullptr : executorPtr->ConvertToTensor(oneScalar, DataType::DT_FLOAT);
+        const aclTensor *absB = betaFp32 == nullptr ? nullptr : l0op::Abs(betaFp32, executorPtr);
+        const aclTensor *negAbsB = absB == nullptr ? nullptr : l0op::Neg(absB, executorPtr);
+        const aclTensor *expNegAbsB = negAbsB == nullptr ? nullptr : l0op::Exp(negAbsB, executorPtr);
+        const aclTensor *minB = (betaFp32 == nullptr || zero == nullptr)
+            ? nullptr : l0op::Minimum(betaFp32, zero, executorPtr);
+        const aclTensor *numerator = minB == nullptr ? nullptr : l0op::Exp(minB, executorPtr);
+        const aclTensor *denominator = (expNegAbsB == nullptr || one == nullptr)
+            ? nullptr : l0op::Add(expNegAbsB, one, executorPtr);
+        const aclTensor *betaEff = (numerator == nullptr || denominator == nullptr)
+            ? nullptr : l0op::Div(numerator, denominator, executorPtr);
+        if (betaEff != nullptr && params.allowNegEigval) {
+            const aclScalar *twoScalar = executorPtr->AllocScalar(2.0f);
+            const aclTensor *two = twoScalar == nullptr
+                ? nullptr : executorPtr->ConvertToTensor(twoScalar, DataType::DT_FLOAT);
+            betaEff = two == nullptr ? nullptr : l0op::Mul(betaEff, two, executorPtr);
+        }
+        if (betaEff == nullptr) {
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: beta sigmoid preprocessing failed", __func__);
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+        if (params.betaEffOut != nullptr) {
+            const aclTensor *betaHead = ToHeadMajorScalar(betaEff, parsedLayout, executorPtr);
+            if (betaHead == nullptr || l0op::ViewCopy(betaHead, params.betaEffOut, executorPtr) == nullptr) {
+                return ACLNN_ERR_INNER_NULLPTR;
+            }
+        }
+        execParams.beta = params.beta->GetDataType() == DataType::DT_FLOAT
+            ? betaEff : l0op::Cast(betaEff, params.beta->GetDataType(), executorPtr);
+        if (execParams.beta == nullptr) {
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+    } else if (params.betaEffOut != nullptr) {
+        const aclTensor *betaFp32 = params.beta->GetDataType() == DataType::DT_FLOAT
+            ? params.beta : l0op::Cast(params.beta, DataType::DT_FLOAT, executorPtr);
+        const aclTensor *betaHead = ToHeadMajorScalar(betaFp32, parsedLayout, executorPtr);
+        if (betaHead == nullptr || l0op::ViewCopy(betaHead, params.betaEffOut, executorPtr) == nullptr) {
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+    }
+    return RunKdaChunkForwardCore(execParams, parsedLayout, info, executorPtr);
+}
+
 l0op::KdaFwdV2Args MakeKdaFwdV2Args(const ChunkKdaFwdParams &params,
                                               const KdaShapeInfo &info)
 {
@@ -1127,230 +1550,9 @@ aclnnStatus aclnnChunkKdaFwdGetWorkspaceSize(
         return contigInputs;
     }
 
-    const aclTensor *qHead = params.q;
-    const aclTensor *kHead = params.k;
-    const aclTensor *vHead = params.v;
-    const aclTensor *gHead = params.g;
-    const aclTensor *betaHead = params.beta;
-    if (parsedLayout == KdaFwdLayout::BSND) {
-        // beta is small and its scalar-per-token rows are not DMA friendly in
-        // sequence-major form. Keep only this lightweight transpose.
-        betaHead = Transpose(params.beta, {0, 2, 1}, executorPtr);
-    } else if (parsedLayout == KdaFwdLayout::TND) {
-        qHead = Transpose(params.q, {1, 0, 2}, executorPtr);
-        kHead = Transpose(params.k, {1, 0, 2}, executorPtr);
-        vHead = Transpose(params.v, {1, 0, 2}, executorPtr);
-        gHead = Transpose(params.g, {1, 0, 2}, executorPtr);
-        betaHead = Transpose(params.beta, {1, 0}, executorPtr);
-    }
-    if (!(qHead != nullptr && kHead != nullptr && vHead != nullptr && gHead != nullptr && betaHead != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: qHead != nullptr && kHead != nullptr && vHead != nullptr && gHead != nullptr && betaHead != nullptr failed", __func__);
-        return ACLNN_ERR_INNER_NULLPTR;
-    }
-
-    if (info.isRank3) {
-        qHead = AsRank4(qHead, MakeShape({1, info.hNum, info.seqlen, info.kDim}), executorPtr);
-        kHead = AsRank4(kHead, MakeShape({1, info.hNum, info.seqlen, info.kDim}), executorPtr);
-        vHead = AsRank4(vHead, MakeShape({1, info.hvNum, info.seqlen, info.vDim}), executorPtr);
-        gHead = AsRank4(gHead, MakeShape({1, info.hvNum, info.seqlen, info.kDim}), executorPtr);
-        betaHead = AsRank4(betaHead, MakeShape({1, info.hvNum, info.seqlen}), executorPtr);
-        if (!(qHead != nullptr && kHead != nullptr && vHead != nullptr && gHead != nullptr && betaHead != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: qHead != nullptr && kHead != nullptr && vHead != nullptr && gHead != nullptr && betaHead != nullptr failed", __func__);
-            return ACLNN_ERR_INNER_NULLPTR;
-        }
-    }
-
-    const op::Shape gkShape4 = MakeShape({info.batch, info.hvNum, info.seqlen, info.kDim});
-    const op::Shape matrixShape4 =
-        MakeShape({info.batch, info.hvNum, info.seqlen, params.chunkSize});
-    const op::Shape kShape4 = MakeShape({info.batch, info.hvNum, info.seqlen, info.kDim});
-    const op::Shape vShape4 = MakeShape({info.batch, info.hvNum, info.seqlen, info.vDim});
-    const op::Shape hShape5 =
-        MakeShape({info.batch, info.totalChunks, info.hvNum, info.kDim, info.vDim});
-    const op::Shape hExportShape5 =
-        params.stateVFirst
-            ? MakeShape({info.batch, info.totalChunks, info.hvNum, info.vDim, info.kDim})
-            : MakeShape({info.batch, info.totalChunks, info.hvNum, info.kDim, info.vDim});
-    const op::Shape stateShape4 =
-        MakeShape({info.seqNum, info.hvNum, info.kDim, info.vDim});
-    const op::Shape placeholderShape = MakeShape({1});
-    const bool useDenseA5FastPath =
-        params.cuSeqlensOptional == nullptr && params.q->GetDataType() == DataType::DT_BF16 &&
-        params.chunkSize == 64 && info.kDim == 128 && info.vDim == 128 &&
-        info.seqlen % params.chunkSize == 0;
-    const bool splitStages =
-        IsAscend950() && info.totalChunks > 1 && !useDenseA5FastPath;
-
-    const aclTensor *gkCompute = params.gkOut;
-    if (gkCompute != nullptr && info.isRank3) {
-        gkCompute = AsRank4(gkCompute, gkShape4, executorPtr);
-    }
-    if (gkCompute == nullptr) {
-        gkCompute = AllocTensor(
-            executorPtr, splitStages ? gkShape4 : placeholderShape,
-            DataType::DT_FLOAT);
-    }
-    if (!(gkCompute != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: gkCompute != nullptr failed", __func__);
-        return ACLNN_ERR_INNER_NULLPTR;
-    }
-
-    const aclTensor *aqkCompute = params.aqkOut;
-    const aclTensor *akkCompute = params.akkOut;
-    const aclTensor *wExport = params.wOut;
-    const aclTensor *uExport = params.uOut;
-    const aclTensor *qgExport = params.qgOut;
-    const aclTensor *kgExport = params.kgOut;
-    const aclTensor *vNewExport = params.vNewOut;
-    const aclTensor *hExport = params.hOut;
-    if (info.isRank3) {
-        aqkCompute = aqkCompute == nullptr ? nullptr : AsRank4(aqkCompute, matrixShape4, executorPtr);
-        akkCompute = akkCompute == nullptr ? nullptr : AsRank4(akkCompute, matrixShape4, executorPtr);
-        wExport = wExport == nullptr ? nullptr : AsRank4(wExport, kShape4, executorPtr);
-        uExport = uExport == nullptr ? nullptr : AsRank4(uExport, vShape4, executorPtr);
-        qgExport = qgExport == nullptr ? nullptr : AsRank4(qgExport, kShape4, executorPtr);
-        kgExport = kgExport == nullptr ? nullptr : AsRank4(kgExport, kShape4, executorPtr);
-        vNewExport = vNewExport == nullptr ? nullptr : AsRank4(vNewExport, vShape4, executorPtr);
-        if (hExport != nullptr) {
-            hExport = AsRank4(hExport, hExportShape5, executorPtr);
-        }
-    }
-    if (!((params.wOut == nullptr || wExport != nullptr) && (params.uOut == nullptr || uExport != nullptr) && (params.qgOut == nullptr || qgExport != nullptr) && (params.kgOut == nullptr || kgExport != nullptr) && (params.vNewOut == nullptr || vNewExport != nullptr) && (params.hOut == nullptr || hExport != nullptr))) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: ((params.wOut == nullptr || wExport != nullptr) && (params.uOut == nullptr || uExport != nullptr) && (params.qgOut == nullptr || qgExport != nullptr) && (params.kgOut == nullptr || kgExport != nullptr) && (params.vNewOut == nullptr || vNewExport != nullptr) && (params.hOut == nullptr || hExport != nullptr)) failed", __func__);
-        return ACLNN_ERR_INNER_NULLPTR;
-    }
-    if (aqkCompute == nullptr) {
-        aqkCompute = AllocTensor(executorPtr, matrixShape4, params.q->GetDataType());
-    }
-    if (akkCompute == nullptr) {
-        akkCompute = AllocTensor(executorPtr, matrixShape4, params.q->GetDataType());
-    }
-    const aclTensor *wCompute = wExport == nullptr
-        ? AllocTensor(executorPtr, splitStages ? kShape4 : placeholderShape,
-                      params.q->GetDataType())
-        : wExport;
-    const aclTensor *uCompute = uExport == nullptr
-        ? AllocTensor(executorPtr, splitStages ? vShape4 : placeholderShape,
-                      params.q->GetDataType())
-        : uExport;
-    const aclTensor *qgCompute = qgExport == nullptr
-        ? AllocTensor(executorPtr, splitStages ? kShape4 : placeholderShape,
-                      params.q->GetDataType())
-        : qgExport;
-    const aclTensor *kgCompute = kgExport == nullptr
-        ? AllocTensor(executorPtr, splitStages ? kShape4 : placeholderShape,
-                      params.q->GetDataType())
-        : kgExport;
-    const aclTensor *vNewCompute = vNewExport == nullptr
-        ? AllocTensor(executorPtr, splitStages ? vShape4 : placeholderShape,
-                      params.q->GetDataType())
-        : vNewExport;
-    const aclTensor *hCompute = AllocTensor(
-        executorPtr, hExport == nullptr && !splitStages ? placeholderShape : hShape5,
-        params.q->GetDataType());
-    if (!(aqkCompute != nullptr && akkCompute != nullptr && wCompute != nullptr && uCompute != nullptr && qgCompute != nullptr && kgCompute != nullptr && vNewCompute != nullptr && hCompute != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: aqkCompute != nullptr && akkCompute != nullptr && wCompute != nullptr && uCompute != nullptr && qgCompute != nullptr && kgCompute != nullptr && vNewCompute != nullptr && hCompute != nullptr failed", __func__);
-        return ACLNN_ERR_INNER_NULLPTR;
-    }
-
-    const aclTensor *initialStateCompute = params.initialStateOptional;
-    if (params.stateVFirst && initialStateCompute != nullptr) {
-        initialStateCompute = TransposeLastTwo(initialStateCompute, executorPtr);
-        if (!(initialStateCompute != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: initialStateCompute != nullptr failed", __func__);
-            return ACLNN_ERR_INNER_NULLPTR;
-        }
-    }
-    const bool outputFinalState = params.finalStateOut != nullptr;
-    const aclTensor *finalStateCompute = AllocTensor(
-        executorPtr, outputFinalState || splitStages ? stateShape4 : placeholderShape,
-        DataType::DT_FLOAT);
-    if (!(finalStateCompute != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: finalStateCompute != nullptr failed", __func__);
-        return ACLNN_ERR_INNER_NULLPTR;
-    }
-
-    const aclTensor *attnCompute = params.attnOut;
-    if (info.isRank3) {
-        attnCompute = AsRank4(
-            params.attnOut, MakeShape({1, info.seqlen, info.hvNum, info.vDim}), executorPtr);
-        if (!(attnCompute != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: attnCompute != nullptr failed", __func__);
-            return ACLNN_ERR_INNER_NULLPTR;
-        }
-    }
-
-    const aclTensor *qgScaledCompute = AllocTensor(
-        executorPtr, splitStages ? kShape4 : placeholderShape,
-        params.q->GetDataType());
-    const aclTensor *uSeedCompute = AllocTensor(
-        executorPtr, splitStages ? vShape4 : placeholderShape,
-        params.q->GetDataType());
-    if (!(qgScaledCompute != nullptr && uSeedCompute != nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: qgScaledCompute != nullptr && uSeedCompute != nullptr failed", __func__);
-        return ACLNN_ERR_INNER_NULLPTR;
-    }
-
-    auto launchStage = [&](int64_t stage) {
-        return l0op::KdaChunkForward(
-            qHead, kHead, vHead, gHead, betaHead, params.aLogOptional,
-            params.dtBiasOptional, initialStateCompute, params.cuSeqlensOptional,
-            params.chunkIndicesOptional, params.scale, params.chunkSize,
-            params.safeGate, parsedLayout == KdaFwdLayout::BSND,
-            params.useGateInKernel, params.lowerBound, attnCompute,
-            finalStateCompute, gkCompute, aqkCompute, akkCompute, wCompute,
-            uCompute, qgCompute, kgCompute, vNewCompute, hCompute,
-            qgScaledCompute, uSeedCompute, stage, executorPtr);
-    };
-    l0op::KdaCoreOutputs result{};
-    if (splitStages) {
-        // Physical launch boundaries reset the A5 event state between the
-        // prepare, post-WU, recurrent, and output pipelines.
-        for (int64_t stage = KDA_STAGE_GATE_PREPARE; stage < KDA_STAGE_COUNT;
-             ++stage) {
-            result = launchStage(stage);
-            for (const aclTensor *tensor : result) {
-                if (!(tensor != nullptr)) {
-                    OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: tensor != nullptr failed", __func__);
-                    return ACLNN_ERR_INNER_NULLPTR;
-                }
-            }
-        }
-    } else {
-        result = launchStage(KDA_STAGE_FULL);
-        for (const aclTensor *tensor : result) {
-            if (!(tensor != nullptr)) {
-                OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: tensor != nullptr failed", __func__);
-                return ACLNN_ERR_INNER_NULLPTR;
-            }
-        }
-    }
-
-    if (outputFinalState) {
-        const aclTensor *finalStateResult = result[1];
-        if (params.stateVFirst) {
-            finalStateResult = TransposeLastTwo(finalStateResult, executorPtr);
-            if (!(finalStateResult != nullptr)) {
-                OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: finalStateResult != nullptr failed", __func__);
-                return ACLNN_ERR_INNER_NULLPTR;
-            }
-        }
-        if (!(l0op::ViewCopy(finalStateResult, params.finalStateOut, executorPtr) != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: l0op::ViewCopy(finalStateResult, params.finalStateOut, executorPtr) != nullptr failed", __func__);
-            return ACLNN_ERR_INNER_NULLPTR;
-        }
-    }
-    if (hExport != nullptr) {
-        const aclTensor *hResult = params.stateVFirst
-            ? TransposeLastTwo(result[10], executorPtr) : result[10];
-        if (!(hResult != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: hResult != nullptr failed", __func__);
-            return ACLNN_ERR_INNER_NULLPTR;
-        }
-        if (!(l0op::ViewCopy(hResult, hExport, executorPtr) != nullptr)) {
-            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: l0op::ViewCopy(hResult, hExport, executorPtr) != nullptr failed", __func__);
-            return ACLNN_ERR_INNER_NULLPTR;
-        }
+    const aclnnStatus coreRet = RunKdaChunkForwardCore(params, parsedLayout, info, executorPtr);
+    if (coreRet != ACLNN_SUCCESS) {
+        return coreRet;
     }
 
     *workspaceSize = uniqueExecutor->GetWorkspaceSize();
@@ -1514,9 +1716,19 @@ aclnnStatus aclnnChunkKdaFwdV2GetWorkspaceSize(
     // V2 只实现三个独立算子的组合路径；场景不满足时由 Python 入口回落到
     // aclnnChunkKdaFwd，因此这里直接返回参数错误并说明要求。
     if (!CanUseKdaFwdV2Path(params, info)) {
+        if (CanUseKdaFwdPreprocPath(params, info)) {
+            const aclnnStatus preprocRet =
+                RunKdaChunkForwardWithPreproc(params, parsedLayout, info, executorPtr);
+            if (preprocRet != ACLNN_SUCCESS) {
+                return preprocRet;
+            }
+            *workspaceSize = uniqueExecutor->GetWorkspaceSize();
+            uniqueExecutor.ReleaseTo(executor);
+            return ACLNN_SUCCESS;
+        }
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "q,k,v,chunkSize", "combination unsupported",
-            "ChunkKdaFwdV2 requires BF16 K=V=128 legacy or A2/A3 "
+            "ChunkKdaFwdV2 requires BF16 K=V=128 legacy, C64 K=V in {64,128} FP16/BF16 preproc, or A2/A3 "
             "BF16/FP16/FP32 small-KV/KV256 with FP32 g/beta and HV%HK==0; "
             "chunkSize=64 and contiguous non-overlapping outputs");
         return ACLNN_ERR_PARAM_INVALID;
