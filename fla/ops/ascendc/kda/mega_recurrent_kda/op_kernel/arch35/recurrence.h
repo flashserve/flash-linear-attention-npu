@@ -219,8 +219,8 @@ __simd_vf__ inline void step(__ubuf__ float *state, __ubuf__ float *qkv, __ubuf_
         StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(y + row, dot, m);
     }
 }
-// Keep the FP32 state dependency between tokens. Value rows are independent within one token.
-template <uint16_t ValueRows, uint16_t Count = 0>
+// Keep the FP32 state dependency between tokens with full 8-way row ILP Modulo Scheduling.
+template <uint16_t ValueRows, uint16_t Count = 0, bool WriteState = true>
 __simd_vf__ inline void advanceWindow(__ubuf__ float *state, __ubuf__ float *qkv, __ubuf__ float *dec,
                                       __ubuf__ float *beta, __ubuf__ float *updates, __ubuf__ float *outputs,
                                       uint16_t count, uint16_t valueBegin = 0)
@@ -256,15 +256,19 @@ __simd_vf__ inline void advanceWindow(__ubuf__ float *state, __ubuf__ float *qkv
             Mul(b, correction, k1, m);
             Add(h0, h0, a, m);
             Add(h1, h1, b, m);
-            StoreAlign(state + row * 128, h0, m);
-            StoreAlign(state + row * 128 + 64, h1, m);
+            if constexpr (WriteState) {
+                StoreAlign(state + row * 128, h0, m);
+                StoreAlign(state + row * 128 + 64, h1, m);
+            }
             Mul(a, h0, q0, m);
             Mul(b, h1, q1, m);
             Add(a, a, b, m);
             ReduceSum(dot, a, m);
             StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(outputs + t * ValueRows + row, dot, m);
         }
-        LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+        if constexpr (WriteState) {
+            LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+        }
     }
 }
 // Prepare token-local decay and beta before advancing the FP32 state.
@@ -394,8 +398,75 @@ __simd_vf__ inline void finish(__ubuf__ float *y, __ubuf__ Bf *gate, __ubuf__ fl
         StoreAlign<Bf, StoreDist::DIST_PACK_B32>(out + 64 * i, rounded, m);
     }
 }
+__simd_vf__ inline void finishBatch(__ubuf__ float *y, __ubuf__ Bf *gate, __ubuf__ float *gamma, float eps,
+                                    __ubuf__ Bf *out, uint16_t count)
+{
+    auto m = CreateMask<float, MaskPattern::ALL>();
+    F w0, w1, one;
+    LoadAlign(w0, gamma);
+    LoadAlign(w1, gamma + 64);
+    Duplicate(one, 1.f, m);
+    for (uint16_t j = 0; j < count; ++j) {
+        auto yj = y + uint32_t(j) * 128;
+        auto gj = gate + uint32_t(j) * 128;
+        auto oj = out + uint32_t(j) * 128;
+        F a, b, aa, bb, s, n, g0, g1, act0, act1;
+        RegTensor<Bf> r0, r1;
+        LoadAlign(a, yj);
+        LoadAlign(b, yj + 64);
+        Mul(aa, a, a, m);
+        Mul(bb, b, b, m);
+        Add(aa, aa, bb, m);
+        ReduceSum(s, aa, m);
+        Duplicate<float, HighLowPart::LOWEST>(n, s, m);
+        Muls(n, n, 1.f / 128.f, m);
+        Adds(n, n, eps, m);
+        Sqrt(n, n, m);
+        Div(n, one, n, m);
+
+        readBf(g0, gj, m);
+        logistic(act0, g0, m);
+        Mul(a, a, n, m);
+        Mul(a, a, w0, m);
+        Mul(a, a, act0, m);
+        Cast<Bf, float, narrow>(r0, a, m);
+        StoreAlign<Bf, StoreDist::DIST_PACK_B32>(oj, r0, m);
+
+        readBf(g1, gj + 64, m);
+        logistic(act1, g1, m);
+        Mul(b, b, n, m);
+        Mul(b, b, w1, m);
+        Mul(b, b, act1, m);
+        Cast<Bf, float, narrow>(r1, b, m);
+        StoreAlign<Bf, StoreDist::DIST_PACK_B32>(oj + 64, r1, m);
+    }
+}
 } // namespace vec
 #endif
+
+struct RecurrenceSync {
+    AscendC::TEventID m2v;
+    AscendC::TEventID m2m3;
+    AscendC::TEventID vm3;
+    AscendC::TEventID m3v;
+    AscendC::TEventID vm2;
+    AscendC::TEventID histM3M2;
+    AscendC::TEventID slotM3M2[2];
+    bool pendM3V = false;
+    bool pendVM2 = false;
+    bool pendHistM3M2 = false;
+    bool pendSlotM3M2[2] = {false, false};
+};
+
+struct RecurrencePreload {
+    uint32_t b;
+    uint32_t shortIndex;
+    float aLog;
+    bool completeWindow;
+    bool knownSpan;
+    bool pendM2M3;
+    bool loadedInit;
+};
 
 class Recurrence {
     using Resource = Catlass::Arch::Resource<Arch>;
@@ -429,7 +500,8 @@ public:
             if (row % 16 == 0) {
                 return lo;
             }
-            hi = lo + (a.batch - lo < 16 ? a.batch - lo : 16);
+            const uint32_t cap = lo + 16;
+            hi = (cap < a.batch && prefix(a, cap) > row) ? cap : a.batch;
         }
         while (lo + 1 < hi) {
             uint32_t mid = lo + (hi - lo) / 2;
@@ -441,9 +513,397 @@ public:
         }
         return lo;
     }
+    CATLASS_DEVICE uint32_t collectActive(const RecurrenceArgs &a, uint32_t first, uint32_t rows,
+                                          uint32_t *activeSeqs, uint32_t &longestOut, bool &crossesOut)
+    {
+        uint32_t cnt = 0, longest = 0;
+        bool crosses = false;
+        const uint32_t limit = first + rows;
+        for (uint32_t r = first; r < limit;) {
+            const uint32_t b = owner(a, r);
+            const uint32_t s = prefix(a, b);
+            const uint32_t e = prefix(a, b + 1);
+            if (activeSeqs) {
+                activeSeqs[cnt] = b;
+            }
+            ++cnt;
+            if (e - s > longest) {
+                longest = e - s;
+            }
+            crosses |= (s / 64u != (e - 1u) / 64u);
+            r = e;
+        }
+        longestOut = longest;
+        crossesOut = crosses;
+        return cnt;
+    }
 
 public:
-    template <bool AllowColumnMajor = true, bool MxQkv = false, uint16_t ValueRows = 128>
+    template <bool AllowColumnMajor = true, bool MxQkv = false, uint16_t ValueRows = 128,
+              bool RawFp32Y = (ValueRows < 128), bool CompactHist = false>
+    CATLASS_DEVICE RecurrencePreload preload(Resource &resource, const RecurrenceArgs &a, GM_ADDR carry,
+                                             uint32_t heads, uint32_t head, uint32_t global, uint32_t valid,
+                                             uint32_t wholeSeq, uint16_t valueBegin, GM_ADDR historySnapshot,
+                                             bool reuseHead, uint32_t ph, RecurrenceSync &sync)
+    {
+        RecurrencePreload prep{};
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+        constexpr uint32_t base = 41984 + (MxQkv ? kMxUbOffset : 0);
+        auto state = resource.ubBuf.template GetBufferByByte<float>(base);
+        auto hist = resource.ubBuf.template GetBufferByByte<Bf>(base + 65536);
+        auto weights = resource.ubBuf.template GetBufferByByte<Bf>(base + 65536 + 2304);
+        constexpr uint32_t tmp = base + 65536 + 2304 + 3072;
+        auto f = resource.ubBuf.template GetBufferByByte<float>(tmp);
+        auto bias = f[768], gamma = f[896];
+        const uint32_t width = heads * 128;
+
+        if (sync.pendVM2) {
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(sync.vm2);
+            sync.pendVM2 = false;
+        }
+
+        if (!reuseHead) {
+            for (uint32_t kind = 0; kind < 3; ++kind) {
+                if (a.convLayout == 0) {
+                    AscendC::DataCopyPad(weights[kind * 512], gm<Bf>(a.convW, uint64_t(kind) * width + head * 128),
+                                         AscendC::DataCopyExtParams{4, 256, (3 * width - 128) * 2, 0, 0},
+                                         AscendC::DataCopyPadExtParams<Bf>{});
+                } else {
+                    uint64_t group = a.convLayout == 1 ? uint64_t(kind) * heads + head : kind;
+                    AscendC::DataCopy(weights[kind * 512], gm<Bf>(a.convW, group * 512), 512);
+                }
+            }
+            AscendC::DataCopy(bias, gm<float>(a.bias, head * 128), 128);
+            AscendC::DataCopy(gamma, gm<float>(a.gamma), 128);
+        }
+
+        prep.aLog = gm<float>(a.alphaLog).GetValue(head);
+        uint32_t b = wholeSeq == UINT32_MAX ? owner(a, global) : wholeSeq;
+        while (b + 1 < a.batch && prefix(a, b + 1) <= global) {
+            ++b;
+        }
+        prep.b = b;
+        prep.completeWindow =
+            valid <= 16 && (!carry || global / 64 == (global + valid - 1) / 64) &&
+            (wholeSeq != UINT32_MAX || (prefix(a, b) == global && prefix(a, b + 1) == global + valid));
+        prep.knownSpan = prep.completeWindow;
+        prep.shortIndex = prep.knownSpan ? gm<int32_t>(a.indices).GetValue(b) : 0;
+
+        const uint32_t start = prep.knownSpan ? global : prefix(a, b);
+        const uint32_t t = global - start;
+        prep.loadedInit = (t == 0 || (carry && global % 64 == 0));
+        if (prep.loadedInit) {
+            if (carry && sync.pendSlotM3M2[ph ^ 1u]) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(sync.slotM3M2[ph ^ 1u]);
+                sync.pendSlotM3M2[ph ^ 1u] = false;
+            }
+            if (sync.pendHistM3M2) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(sync.histM3M2);
+                sync.pendHistM3M2 = false;
+            }
+            const uint32_t idx = prep.knownSpan ? prep.shortIndex : gm<int32_t>(a.indices).GetValue(b);
+            const uint64_t convBase = uint64_t(idx) * a.convStride;
+            auto src = t == 0 ? gm<float>(a.checkpoint, uint64_t(idx) * a.checkpointStride + head * 16384)
+                              : gm<float>(carry, head * 16384);
+            AscendC::DataCopy(state, src[valueBegin * 128], ValueRows * 128);
+            const uint32_t accepted = gm<int32_t>(a.accepted).GetValue(b);
+            const uint32_t hs = t ? t - 1 : (accepted ? accepted - 1 : 0);
+            constexpr bool useLiveConv = (ValueRows == 128 && !RawFp32Y);
+            const uint64_t convStart =
+                CompactHist ? 0ull : ((useLiveConv ? convBase + uint64_t(hs) * 3 * width : 0) + head * 128);
+            GM_ADDR convHistory = useLiveConv ? a.conv : historySnapshot;
+            const uint32_t histSrcStride = CompactHist ? 0u : (width - 128u) * 2u;
+            const uint32_t histRowWidth = CompactHist ? 128u : width;
+            const uint32_t wrap = t % 3;
+            const uint32_t first = (3 - wrap) * 3;
+            AscendC::DataCopyPad(
+                hist[wrap * 384], gm<Bf>(convHistory, convStart),
+                AscendC::DataCopyExtParams{static_cast<uint16_t>(first), 256, histSrcStride, 0, 0},
+                AscendC::DataCopyPadExtParams<Bf>{});
+            if (wrap) {
+                AscendC::DataCopyPad(
+                    hist, gm<Bf>(convHistory, convStart + uint64_t(first) * histRowWidth),
+                    AscendC::DataCopyExtParams{static_cast<uint16_t>(9 - first), 256, histSrcStride, 0, 0},
+                    AscendC::DataCopyPadExtParams<Bf>{});
+            }
+        }
+        // Mark completion of BOTH StageSlice(ph) and preload's state/hist/weights on the FIFO MTE2 pipe
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(sync.m2v);
+        prep.pendM2M3 = (valueBegin == 0);
+        if (prep.pendM2M3) {
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(sync.m2m3);
+        }
+#endif
+        return prep;
+    }
+
+    template <bool AllowColumnMajor = true, bool MxQkv = false, uint16_t ValueRows = 128,
+              bool RawFp32Y = (ValueRows < 128), bool CompactHist = false>
+    CATLASS_DEVICE void executePreloaded(Resource &resource, const RecurrenceArgs &a, GM_ADDR gated, GM_ADDR carry,
+                                         uint32_t heads, uint32_t head, uint32_t global, uint32_t ringRow,
+                                         uint32_t valid, AscendC::LocalTensor<Bf> slot, uint16_t valueBegin,
+                                         GM_ADDR historySnapshot, uint32_t ph, RecurrencePreload &prep,
+                                         RecurrenceSync &sync)
+    {
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+        constexpr uint32_t base = 41984 + (MxQkv ? kMxUbOffset : 0);
+        auto state = resource.ubBuf.template GetBufferByByte<float>(base);
+        auto hist = resource.ubBuf.template GetBufferByByte<Bf>(base + 65536);
+        auto weights = resource.ubBuf.template GetBufferByByte<Bf>(base + 65536 + 2304);
+        constexpr uint32_t tmp = base + 65536 + 2304 + 3072;
+        auto f = resource.ubBuf.template GetBufferByByte<float>(tmp);
+        const uint32_t width = heads * 128;
+        auto bias = f[768], gamma = f[896];
+        auto chunk = resource.ubBuf.template GetBufferByByte<float>(tmp + 10 * 512);
+        constexpr uint32_t window = MxQkv && ValueRows == 128 ? 8 : 4;
+        auto chunkDec = chunk[window * 384], chunkBeta = chunkDec[window * 128];
+        auto chunkU = chunkBeta[window * 64], chunkY = chunkU[window * 128];
+        constexpr uint32_t shortOut = tmp + 10 * 512 + (window == 8 ? 7 : 5) * 4096;
+        auto gatedRows = resource.ubBuf.template GetBufferByByte<Bf>(shortOut);
+        auto keyRows = resource.ubBuf.template GetBufferByByte<half>(shortOut + window * 256);
+
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(sync.m2v);
+        bool pendM2M3 = prep.pendM2M3;
+        uint32_t b = prep.b;
+        const bool completeWindow = prep.completeWindow;
+        const bool knownSpan = prep.knownSpan;
+
+        for (uint32_t r = 0; r < valid; ++r) {
+            const uint32_t row = global + r;
+            if (!knownSpan) {
+                while (b + 1 < a.batch && prefix(a, b + 1) <= row) {
+                    ++b;
+                }
+            }
+            const uint32_t start = knownSpan ? global : prefix(a, b);
+            const uint32_t end = knownSpan ? global + valid : prefix(a, b + 1);
+            const uint32_t t = row - start;
+            const uint32_t idx = knownSpan ? prep.shortIndex : gm<int32_t>(a.indices).GetValue(b);
+            const uint64_t convBase = uint64_t(idx) * a.convStride;
+
+            bool wroteHistConv = false;
+            if (r == 0 && prep.loadedInit) {
+                if (t == 0 && valueBegin == 0) {
+                    if (pendM2M3) {
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(sync.m2m3);
+                        pendM2M3 = false;
+                    }
+                    AscendC::DataCopyPad(gm<Bf>(a.conv, convBase + head * 128), hist[384],
+                                         AscendC::DataCopyExtParams{6, 256, 0, (width - 128) * 2, 0});
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(sync.histM3M2);
+                    sync.pendHistM3M2 = true;
+                    wroteHistConv = true;
+                }
+            } else if (r > 0 && (t == 0 || (carry && row % 64 == 0))) {
+                // Fallback if two requests ever share one 16-row slice
+                if (sync.pendM3V) {
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(sync.m3v);
+                    sync.pendM3V = false;
+                }
+                if (sync.pendHistM3M2) {
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(sync.histM3M2);
+                    sync.pendHistM3M2 = false;
+                }
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(sync.vm2);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(sync.vm2);
+                if (carry) {
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(sync.slotM3M2[ph]);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(sync.slotM3M2[ph]);
+                }
+                auto src = t == 0 ? gm<float>(a.checkpoint, uint64_t(idx) * a.checkpointStride + head * 16384)
+                                  : gm<float>(carry, head * 16384);
+                AscendC::DataCopy(state, src[valueBegin * 128], ValueRows * 128);
+                const uint32_t accepted = gm<int32_t>(a.accepted).GetValue(b);
+                const uint32_t hs = t ? t - 1 : (accepted ? accepted - 1 : 0);
+                constexpr bool useLiveConv = (ValueRows == 128 && !RawFp32Y);
+                const uint64_t convStart =
+                    CompactHist ? 0ull : ((useLiveConv ? convBase + uint64_t(hs) * 3 * width : 0) + head * 128);
+                GM_ADDR convHistory = useLiveConv ? a.conv : historySnapshot;
+                const uint32_t histSrcStride = CompactHist ? 0u : (width - 128u) * 2u;
+                const uint32_t histRowWidth = CompactHist ? 128u : width;
+                const uint32_t wrap = t % 3;
+                const uint32_t first = (3 - wrap) * 3;
+                AscendC::DataCopyPad(
+                    hist[wrap * 384], gm<Bf>(convHistory, convStart),
+                    AscendC::DataCopyExtParams{static_cast<uint16_t>(first), 256, histSrcStride, 0, 0},
+                    AscendC::DataCopyPadExtParams<Bf>{});
+                if (wrap) {
+                    AscendC::DataCopyPad(
+                        hist, gm<Bf>(convHistory, convStart + uint64_t(first) * histRowWidth),
+                        AscendC::DataCopyExtParams{static_cast<uint16_t>(9 - first), 256, histSrcStride, 0, 0},
+                        AscendC::DataCopyPadExtParams<Bf>{});
+                }
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(sync.m2v);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(sync.m2v);
+                if (t == 0 && valueBegin == 0) {
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(sync.m2m3);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(sync.m2m3);
+                    AscendC::DataCopyPad(gm<Bf>(a.conv, convBase + head * 128), hist[384],
+                                         AscendC::DataCopyExtParams{6, 256, 0, (width - 128) * 2, 0});
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(sync.histM3M2);
+                    sync.pendHistM3M2 = true;
+                    wroteHistConv = true;
+                }
+            }
+
+            uint32_t count = valid - r < window ? valid - r : window;
+            if (count > end - row) {
+                count = end - row;
+            }
+            if (carry && count > 64 - row % 64) {
+                count = 64 - row % 64;
+            }
+            auto raw = (__ubuf__ Bf *)slot[r * 128].GetPhyAddr();
+            auto history = (__ubuf__ Bf *)hist.GetPhyAddr();
+            auto filter = (__ubuf__ Bf *)weights.GetPhyAddr();
+            auto prepared = (__ubuf__ float *)chunk.GetPhyAddr();
+            if (completeWindow && r >= 3) {
+                vec::shortConvolveAll<false, true>(raw, history, filter, prepared, count, a.scale);
+            } else if (completeWindow && r == 0) {
+                vec::shortConvolveAll(raw, history, filter, prepared, count, a.scale);
+            } else {
+                if (wroteHistConv) {
+                    if (sync.pendM3V) {
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(sync.m3v);
+                        sync.pendM3V = false;
+                    }
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(sync.m3v);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(sync.m3v);
+                }
+                vec::shortConvolveAll<true>(raw, history, filter, prepared, count, a.scale, t % 3);
+            }
+            if (!valueBegin) {
+                if (pendM2M3) {
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(sync.m2m3);
+                    pendM2M3 = false;
+                }
+                for (uint32_t i = 0; i < 3; ++i) {
+                    AscendC::DataCopyPad(
+                        gm<Bf>(a.conv, convBase + uint64_t(2 + t) * 3 * width + i * width + head * 128),
+                        slot[i * 2048 + r * 128],
+                        AscendC::DataCopyExtParams{static_cast<uint16_t>(count), 256, 0, (3 * width - 128) * 2, 0});
+                }
+            }
+            // Wait previous window/slice's MTE3 reads of chunkDec/keyRows/chunkU/gatedRows only right before overwriting them
+            if (sync.pendM3V) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(sync.m3v);
+                sync.pendM3V = false;
+            }
+            vec::shortDecay(
+                (__ubuf__ Bf *)slot[3 * 2048 + r * 128].GetPhyAddr(),
+                (__ubuf__ Bf *)slot[5 * 2048 + r * 16].GetPhyAddr(), (__ubuf__ float *)bias.GetPhyAddr(), prep.aLog,
+                a.lower, (__ubuf__ float *)chunkDec.GetPhyAddr(), (__ubuf__ float *)chunkBeta.GetPhyAddr(), count);
+            AscendC::PipeBarrier<PIPE_V>();
+            auto statePtr = (__ubuf__ float *)state.GetPhyAddr();
+            auto qkvPtr = (__ubuf__ float *)chunk.GetPhyAddr();
+            auto decayPtr = (__ubuf__ float *)chunkDec.GetPhyAddr();
+            auto betaPtr = (__ubuf__ float *)chunkBeta.GetPhyAddr();
+            auto updatePtr = (__ubuf__ float *)chunkU.GetPhyAddr();
+            auto outputPtr = (__ubuf__ float *)chunkY.GetPhyAddr();
+            const bool persistState = (row + count < end);
+            if constexpr (ValueRows == 128) {
+                if (count == 1 && !persistState) {
+                    vec::advanceWindow<128, 1, false>(statePtr, qkvPtr, decayPtr, betaPtr, updatePtr, outputPtr, 1, 0);
+                } else {
+                    vec::advanceWindow<128, 0, true>(statePtr, qkvPtr, decayPtr, betaPtr, updatePtr, outputPtr, count,
+                                                     0);
+                }
+            } else {
+                switch (count) {
+                    case 1:
+                        if (!persistState) {
+                            vec::advanceWindow<ValueRows, 1, false>(statePtr, qkvPtr, decayPtr, betaPtr, updatePtr,
+                                                                    outputPtr, 1, valueBegin);
+                        } else {
+                            vec::advanceWindow<ValueRows, 1, true>(statePtr, qkvPtr, decayPtr, betaPtr, updatePtr,
+                                                                   outputPtr, 1, valueBegin);
+                        }
+                        break;
+                    case 2:
+                        vec::advanceWindow<ValueRows, 2, true>(statePtr, qkvPtr, decayPtr, betaPtr, updatePtr,
+                                                               outputPtr, 2, valueBegin);
+                        break;
+                    case 3:
+                        vec::advanceWindow<ValueRows, 3, true>(statePtr, qkvPtr, decayPtr, betaPtr, updatePtr,
+                                                               outputPtr, 3, valueBegin);
+                        break;
+                    default:
+                        vec::advanceWindow<ValueRows, 4, true>(statePtr, qkvPtr, decayPtr, betaPtr, updatePtr,
+                                                               outputPtr, 4, valueBegin);
+                        break;
+                }
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+            if (!valueBegin) {
+                for (uint32_t j = 0; j < count; ++j) {
+                    if constexpr (ValueRows == 128 && !RawFp32Y) {
+                        vec::finish((__ubuf__ float *)chunkY[j * 128].GetPhyAddr(),
+                                    (__ubuf__ Bf *)slot[4 * 2048 + (r + j) * 128].GetPhyAddr(),
+                                    (__ubuf__ float *)gamma.GetPhyAddr(), a.eps,
+                                    (__ubuf__ Bf *)gatedRows[j * 128].GetPhyAddr());
+                    }
+                    AscendC::Cast(keyRows[j * 128], chunk[j * 384 + 128], AscendC::RoundMode::CAST_RINT, 128);
+                }
+            }
+
+            const bool lastChunk = (r + count >= valid);
+            if (lastChunk) {
+                // Release MTE2 immediately so next slice's preload(state/hist/weights) overlaps with our MTE3 writes!
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(sync.vm2);
+                sync.pendVM2 = true;
+            }
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(sync.vm3);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(sync.vm3);
+
+            const uint64_t at = (uint64_t(head) * a.capacity + t) * 128;
+            if (!valueBegin) {
+                AscendC::DataCopy(gm<float>(a.decay, idx * a.decayStride + at), chunkDec, count * 128);
+                AscendC::DataCopy(gm<half>(a.key, idx * a.keyStride + at), keyRows, count * 128);
+            }
+            if constexpr (ValueRows == 128) {
+                AscendC::DataCopy(gm<float>(a.u, idx * a.uStride + at), chunkU, count * 128);
+            } else {
+                AscendC::DataCopyPad(gm<float>(a.u, idx * a.uStride + at + valueBegin), chunkU,
+                                     AscendC::DataCopyExtParams{static_cast<uint16_t>(count), ValueRows * 4, 0,
+                                                                (128 - ValueRows) * 4, 0});
+            }
+            if constexpr (ValueRows == 128 && !RawFp32Y) {
+                AscendC::DataCopyPad(
+                    gm<Bf>(gated, uint64_t(ringRow + r) * width + head * 128), gatedRows,
+                    AscendC::DataCopyExtParams{static_cast<uint16_t>(count), 256, 0, (width - 128) * 2, 0});
+            } else {
+                AscendC::DataCopyPad(gm<float>(gated, uint64_t(ringRow + r) * width + head * 128 + valueBegin),
+                                     chunkY,
+                                     AscendC::DataCopyExtParams{static_cast<uint16_t>(count), ValueRows * 4, 0,
+                                                                (width - ValueRows) * 4, 0});
+            }
+            if (carry && (row + count) % 64 == 0 && row + count < end) {
+                AscendC::DataCopy(gm<float>(carry, head * 16384 + valueBegin * 128), state, ValueRows * 128);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(sync.m3v);
+            sync.pendM3V = true;
+            if (lastChunk) {
+                if (sync.pendSlotM3M2[ph]) {
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(sync.slotM3M2[ph]);
+                }
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(sync.slotM3M2[ph]);
+                sync.pendSlotM3M2[ph] = true;
+            }
+            if (!knownSpan) {
+                while (b + 1 < a.batch && prefix(a, b + 1) <= row + count) {
+                    ++b;
+                }
+            }
+            r += count - 1;
+        }
+        if (pendM2M3) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(sync.m2m3);
+        }
+#endif
+    }
+
+    template <bool AllowColumnMajor = true, bool MxQkv = false, uint16_t ValueRows = 128,
+              bool RawFp32Y = (ValueRows < 128)>
     CATLASS_DEVICE void consume(Resource &resource, const RecurrenceArgs &a, GM_ADDR gated, GM_ADDR carry,
                                 uint32_t heads, uint32_t head, uint32_t global, uint32_t ringRow, uint32_t valid,
                                 AscendC::LocalTensor<Bf> slot, uint32_t wholeSeq = UINT32_MAX, uint16_t valueBegin = 0,
@@ -488,10 +948,22 @@ public:
         const bool knownSpan = MxQkv ? completeWindow : shortSequence;
         uint32_t shortIndex = knownSpan ? gm<int32_t>(a.indices).GetValue(b) : 0;
         constexpr uint32_t shortOut = tmp + 10 * 512 + (window == 8 ? 7 : 5) * 4096;
+        static_assert(ValueRows == 16 || ValueRows == 32 || ValueRows == 64 || ValueRows == 128,
+                      "Unsupported ValueRows shard width");
+        static_assert(uint32_t(ValueRows) * 128u * sizeof(float) <= 65536u,
+                      "ValueRows state shard exceeds 64 KiB UB state slot");
+        static_assert(shortOut + 2u * window * 256u <= Arch::UB_SIZE,
+                      "Recurrence::consume UB high-water mark exceeds Arch::UB_SIZE");
         auto gatedRows = resource.ubBuf.template GetBufferByByte<Bf>(shortOut);
         auto keyRows = resource.ubBuf.template GetBufferByByte<half>(shortOut + window * 256);
         for (uint32_t r = 0; r < valid; ++r) {
-            uint32_t row = global + r, start = knownSpan ? global : prefix(a, b),
+            uint32_t row = global + r;
+            if (!knownSpan) {
+                while (b + 1 < a.batch && prefix(a, b + 1) <= row) {
+                    ++b;
+                }
+            }
+            uint32_t start = knownSpan ? global : prefix(a, b),
                      end = knownSpan ? global + valid : prefix(a, b + 1), t = row - start;
             const bool useColumnMajor = !MxQkv && ValueRows == 128 && AllowColumnMajor && (end - start) >= 16;
             uint32_t idx = knownSpan ? shortIndex : gm<int32_t>(a.indices).GetValue(b);
@@ -503,8 +975,9 @@ public:
                 AscendC::DataCopy(useColumnMajor && t != 0 ? chunk : state, src[valueBegin * 128], ValueRows * 128);
                 uint32_t accepted = gm<int32_t>(a.accepted).GetValue(b);
                 uint32_t hs = t ? t - 1 : (accepted ? accepted - 1 : 0);
-                const uint64_t convStart = (ValueRows == 128 ? convBase + uint64_t(hs) * 3 * width : 0) + head * 128;
-                GM_ADDR convHistory = ValueRows == 128 ? a.conv : historySnapshot;
+                constexpr bool useLiveConv = (ValueRows == 128 && !RawFp32Y);
+                const uint64_t convStart = (useLiveConv ? convBase + uint64_t(hs) * 3 * width : 0) + head * 128;
+                GM_ADDR convHistory = useLiveConv ? a.conv : historySnapshot;
                 // Gather the three history rows into the cyclic UB buffer, splitting only at its wrap.
                 const uint32_t wrap = t % 3;
                 const uint32_t first = (3 - wrap) * 3;
@@ -569,33 +1042,44 @@ public:
                 auto betaPtr = (__ubuf__ float *)chunkBeta.GetPhyAddr();
                 auto updatePtr = (__ubuf__ float *)chunkU.GetPhyAddr();
                 auto outputPtr = (__ubuf__ float *)chunkY.GetPhyAddr();
+                const bool persistState = (row + count < end);
                 if constexpr (ValueRows == 128) {
-                    vec::advanceWindow<128>(statePtr, qkvPtr, decayPtr, betaPtr, updatePtr, outputPtr, count, 0);
+                    if (count == 1 && !persistState) {
+                        vec::advanceWindow<128, 1, false>(statePtr, qkvPtr, decayPtr, betaPtr, updatePtr, outputPtr,
+                                                          1, 0);
+                    } else {
+                        vec::advanceWindow<128, 0, true>(statePtr, qkvPtr, decayPtr, betaPtr, updatePtr, outputPtr,
+                                                         count, 0);
+                    }
                 } else {
-                    // Keep the token count explicit for each value-row stripe.
                     switch (count) {
                         case 1:
-                            vec::advanceWindow<ValueRows, 1>(statePtr, qkvPtr, decayPtr, betaPtr, updatePtr, outputPtr,
-                                                             1, valueBegin);
+                            if (!persistState) {
+                                vec::advanceWindow<ValueRows, 1, false>(statePtr, qkvPtr, decayPtr, betaPtr, updatePtr,
+                                                                        outputPtr, 1, valueBegin);
+                            } else {
+                                vec::advanceWindow<ValueRows, 1, true>(statePtr, qkvPtr, decayPtr, betaPtr, updatePtr,
+                                                                       outputPtr, 1, valueBegin);
+                            }
                             break;
                         case 2:
-                            vec::advanceWindow<ValueRows, 2>(statePtr, qkvPtr, decayPtr, betaPtr, updatePtr, outputPtr,
-                                                             2, valueBegin);
+                            vec::advanceWindow<ValueRows, 2, true>(statePtr, qkvPtr, decayPtr, betaPtr, updatePtr,
+                                                                   outputPtr, 2, valueBegin);
                             break;
                         case 3:
-                            vec::advanceWindow<ValueRows, 3>(statePtr, qkvPtr, decayPtr, betaPtr, updatePtr, outputPtr,
-                                                             3, valueBegin);
+                            vec::advanceWindow<ValueRows, 3, true>(statePtr, qkvPtr, decayPtr, betaPtr, updatePtr,
+                                                                   outputPtr, 3, valueBegin);
                             break;
                         default:
-                            vec::advanceWindow<ValueRows, 4>(statePtr, qkvPtr, decayPtr, betaPtr, updatePtr, outputPtr,
-                                                             4, valueBegin);
+                            vec::advanceWindow<ValueRows, 4, true>(statePtr, qkvPtr, decayPtr, betaPtr, updatePtr,
+                                                                   outputPtr, 4, valueBegin);
                             break;
                     }
                 }
                 AscendC::PipeBarrier<PIPE_V>();
                 if (!valueBegin) {
                     for (uint32_t j = 0; j < count; ++j) {
-                        if constexpr (ValueRows == 128) {
+                        if constexpr (ValueRows == 128 && !RawFp32Y) {
                             vec::finish((__ubuf__ float *)chunkY[j * 128].GetPhyAddr(),
                                         (__ubuf__ Bf *)slot[4 * 2048 + (r + j) * 128].GetPhyAddr(),
                                         (__ubuf__ float *)gamma.GetPhyAddr(), a.eps,
@@ -617,7 +1101,7 @@ public:
                                          AscendC::DataCopyExtParams{static_cast<uint16_t>(count), ValueRows * 4, 0,
                                                                     (128 - ValueRows) * 4, 0});
                 }
-                if constexpr (ValueRows == 128) {
+                if constexpr (ValueRows == 128 && !RawFp32Y) {
                     AscendC::DataCopyPad(
                         gm<Bf>(gated, uint64_t(ringRow + r) * width + head * 128), gatedRows,
                         AscendC::DataCopyExtParams{static_cast<uint16_t>(count), 256, 0, (width - 128) * 2, 0});
@@ -630,8 +1114,11 @@ public:
                 if (carry && (row + count) % 64 == 0 && row + count < end) {
                     AscendC::DataCopy(gm<float>(carry, head * 16384 + valueBegin * 128), state, ValueRows * 128);
                 }
-                if (row + count == end)
-                    ++b;
+                if (!knownSpan) {
+                    while (b + 1 < a.batch && prefix(a, b + 1) <= row + count) {
+                        ++b;
+                    }
+                }
                 r += count - 1;
                 AscendC::PipeBarrier<PIPE_ALL>();
                 continue;
@@ -675,8 +1162,10 @@ public:
             if (carry && (row + 1) % 64 == 0 && row + 1 < end) {
                 AscendC::DataCopy(gm<float>(carry, head * 16384), useColumnMajor ? chunk : state, 16384);
             }
-            if (row + 1 == end) {
-                ++b;
+            if (!knownSpan) {
+                while (b + 1 < a.batch && prefix(a, b + 1) <= row + 1) {
+                    ++b;
+                }
             }
             AscendC::PipeBarrier<PIPE_ALL>();
         }

@@ -8,7 +8,9 @@
 #include "opdev/op_dfx.h"
 #include "opdev/op_executor.h"
 #include "opdev/op_log.h"
+#include "op_common/log/log.h"
 #include "opdev/tensor_view_utils.h"
+#include <string>
 
 using namespace op;
 namespace l0op {
@@ -31,11 +33,20 @@ extern "C" aclnnStatus aclnnMegaRecurrentKdaMetadataGetWorkspaceSize(const aclTe
     }
     const auto dtype = cuSeqlens->GetDataType();
     const auto soc = GetCurrentPlatformInfo().GetSocVersion();
-    if ((soc != SocVersion::ASCEND950 && soc != SocVersion::ASCEND910B && soc != SocVersion::ASCEND910_93) || tokens < 1 || tokens > INT32_MAX ||
-        cuSeqlens->GetViewShape().GetDimNum() != 1 || cuSeqlens->Numel() < 2 || cuSeqlens->Numel() - 1 > tokens ||
+    if (tokens < 1 || tokens > 384) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "aclnnMegaRecurrentKdaMetadata", "tokens",
+            "tokens=" + std::to_string(tokens) + " is out of supported range [1, 384]");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if ((soc != SocVersion::ASCEND950 && soc != SocVersion::ASCEND910B && soc != SocVersion::ASCEND910_93) ||
+        cuSeqlens->GetViewShape().GetDimNum() != 1 || cuSeqlens->Numel() < 2 ||
         cuSeqlens->GetViewStrides()[0] != 1 || (dtype != DataType::DT_INT32 && dtype != DataType::DT_INT64) ||
         plan->GetViewShape().GetDimNum() != 1 || plan->Numel() != 2 + (tokens + 15) / 16 ||
         plan->GetDataType() != DataType::DT_INT32 || plan->GetViewStrides()[0] != 1) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "aclnnMegaRecurrentKdaMetadata", "cu_seqlens/plan",
+            "invalid cu_seqlens (requires 1D contiguous INT32/INT64 with length B+1 >= 2) or plan tensor");
         return ACLNN_ERR_PARAM_INVALID;
     }
     auto holder = CREATE_EXECUTOR();

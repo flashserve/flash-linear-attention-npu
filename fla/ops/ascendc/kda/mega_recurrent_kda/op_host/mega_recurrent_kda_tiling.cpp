@@ -7,6 +7,7 @@
 #include "../op_kernel/arch22/tiling_data.h"
 #include <cmath>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
@@ -86,25 +87,31 @@ uint32_t GetConvLayout(gert::TilingContext *ctx, int64_t n)
     if (weights == Dims{3, n, 4, kHeadWidth}) {
         return 1;
     }
-    CheckShape(weights, {3, 4, kHeadWidth}, "conv1d weight shape");
+    CheckShape(weights, {3, 4, kHeadWidth}, "conv1d_weight shape (conv_kernel_width must be 4)");
     return 2;
 }
 MegaRecurrentKdaTilingData ReadCommonTiling(gert::TilingContext *ctx, const int64_t *geometryData)
 {
     const auto *attrs = ctx->GetAttrs();
     Dims x = GetDimensions(ctx, Input::HiddenStates);
-    if ((x.size() != 2 && x.size() != 3) || x.back() <= 0 || x.back() > INT32_MAX) {
-        throw std::invalid_argument("hidden_states must be BSH or TH with a positive int32 hidden width");
+    if (x.size() != 2 && x.size() != 3) {
+        throw std::invalid_argument("hidden_states must be BSH (3D) or TH (2D)");
+    }
+    if (x.back() != 7168) {
+        throw std::invalid_argument("Invalid hidden_size=" + std::to_string(x.back()) + ": allowed value is 7168");
     }
     Dims batchDim = GetDimensions(ctx, Input::StateIndices);
-    if (batchDim.size() != 1) {
-        throw std::invalid_argument("state_indices must be a vector");
+    if (batchDim.size() != 1 || batchDim[0] < 1) {
+        throw std::invalid_argument("state_indices must be a non-empty 1D vector (B >= 1)");
     }
     const int64_t batch = batchDim[0], n = geometryData[geometry::Heads],
                   capacity = geometryData[geometry::ReplayCapacity];
-    if (n > UINT32_MAX / (6 * kHeadWidth)) {
-        throw std::invalid_argument("head count exceeds device stride range");
+    if (!(n == 6 || n == 12 || n == 96)) {
+        throw std::invalid_argument("Invalid num_heads=" + std::to_string(n) + ": allowed values are {6, 12, 96}");
     }
+    CheckShape(GetDimensions(ctx, Input::Checkpoint),
+               {geometryData[geometry::PoolSlots], n, kHeadWidth, kHeadWidth},
+               "checkpoint_state shape (head_k_dim and head_v_dim must be 128)");
     CheckProjectionShapes(ctx, batch, n, x.back());
     uint32_t layout = GetConvLayout(ctx, n);
     const bool packed = x.size() == 2;
@@ -115,7 +122,11 @@ MegaRecurrentKdaTilingData ReadCommonTiling(gert::TilingContext *ctx, const int6
     if (packed) {
         CheckShape(GetDimensions(ctx, Input::CuSeqlens), {batch + 1}, "cu_seqlens shape");
     }
-    uint32_t rows = CheckedDimension(packed ? x[0] : kda::checkedProduct(batch, seq));
+    const int64_t rawRows = packed ? x[0] : int64_t(kda::checkedProduct(batch, seq));
+    if (rawRows < 1 || rawRows > 384) {
+        throw std::invalid_argument("Invalid tokens=" + std::to_string(rawRows) + ": allowed range is [1, 384]");
+    }
+    uint32_t rows = static_cast<uint32_t>(rawRows);
     if (geometryData[geometry::WorkspaceBytes] <= 0 ||
         (geometryData[geometry::CrossesTile] < 0 || geometryData[geometry::CrossesTile] > 2)) {
         throw std::invalid_argument("invalid workspace plan");

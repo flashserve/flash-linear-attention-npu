@@ -7,7 +7,9 @@
 #include "opdev/op_dfx.h"
 #include "opdev/op_executor.h"
 #include "opdev/op_log.h"
+#include "op_common/log/log.h"
 #include "opdev/tensor_view_utils.h"
+#include <string>
 #include <cmath>
 #include <algorithm>
 #include <vector>
@@ -91,15 +93,50 @@ bool ReadSlotStride(const aclTensor *tensor, std::initializer_list<int64_t> dims
     return stride >= packed;
 }
 
+bool HasExactShape(const aclTensor *tensor, std::initializer_list<int64_t> dims)
+{
+    const auto &view = tensor->GetViewShape();
+    if (view.GetDimNum() != dims.size()) {
+        return false;
+    }
+    size_t i = 0;
+    for (int64_t d : dims) {
+        if (view.GetDim(i++) != d) {
+            return false;
+        }
+    }
+    return true;
+}
+
 aclnnStatus ReadStateGeometry(const aclTensor *conv_state, const aclTensor *checkpoint_state, const aclTensor *replay_u,
                               const aclTensor *replay_k, const aclTensor *replay_decay, state::Values &geometry)
 {
-    if (conv_state->GetViewShape().GetDimNum() != 3 || replay_u->GetViewShape().GetDimNum() != 4) {
+    if (conv_state->GetViewShape().GetDimNum() != 3 || checkpoint_state->GetViewShape().GetDimNum() != 4 ||
+        replay_u->GetViewShape().GetDimNum() != 4) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("aclnnMegaRecurrentKda", "state_tensors",
+            "conv_state must be 3D and checkpoint_state/replay_u must be 4D");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    const int64_t dv = checkpoint_state->GetViewShape().GetDim(2);
+    const int64_t dk = checkpoint_state->GetViewShape().GetDim(3);
+    if (dk != 128 || dv != 128 || replay_u->GetViewShape().GetDim(3) != 128) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "aclnnMegaRecurrentKda", "head_k_dim/head_v_dim",
+            "head_k_dim=" + std::to_string(dk) + ", head_v_dim=" + std::to_string(dv) +
+            " unsupported; allowed value is 128");
         return ACLNN_ERR_PARAM_INVALID;
     }
     const int64_t slots = conv_state->GetViewShape().GetDim(0), length = conv_state->GetViewShape().GetDim(1);
     const int64_t heads = replay_u->GetViewShape().GetDim(1), capacity = replay_u->GetViewShape().GetDim(2);
-    if (heads <= 0 || heads > UINT32_MAX / (6 * 128) || slots <= 0 || length <= 0 || capacity <= 0) {
+    if (!(heads == 6 || heads == 12 || heads == 96)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "aclnnMegaRecurrentKda", "num_heads",
+            "num_heads=" + std::to_string(heads) + " unsupported; allowed values are {6, 12, 96}");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (slots <= 0 || length < 3 || capacity <= 0) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("aclnnMegaRecurrentKda", "state_pool",
+            "invalid state pool slots, conv_state length (<3) or replay capacity");
         return ACLNN_ERR_PARAM_INVALID;
     }
     geometry[state::PoolSlots] = slots;
@@ -111,6 +148,8 @@ aclnnStatus ReadStateGeometry(const aclTensor *conv_state, const aclTensor *chec
         !ReadSlotStride(replay_u, {slots, heads, capacity, 128}, geometry[state::UStride]) ||
         !ReadSlotStride(replay_k, {slots, heads, capacity, 128}, geometry[state::KStride]) ||
         !ReadSlotStride(replay_decay, {slots, heads, capacity, 128}, geometry[state::DecayStride])) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("aclnnMegaRecurrentKda", "state_strides",
+            "state tensor shapes or inner slot strides do not match num_heads in {6, 12, 96} and head_dim == 128");
         return ACLNN_ERR_PARAM_INVALID;
     }
     return ACLNN_SUCCESS;
@@ -144,7 +183,10 @@ aclnnStatus BuildSequencePlan(const aclTensor *hidden_states, const aclIntArray 
     const int64_t sequence = rank == 3 ? hidden.GetDim(1) : 0;
     try {
         const uint64_t tokens = rank == 3 ? kda::checkedProduct(batch, sequence) : hidden.GetDim(0);
-        if (!tokens || tokens > UINT32_MAX) {
+        if (tokens < 1 || tokens > 384) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                "aclnnMegaRecurrentKda", "tokens",
+                "tokens=" + std::to_string(tokens) + " is out of supported range [1, 384]");
             return ACLNN_ERR_PARAM_INVALID;
         }
         std::vector<int64_t> prefix;
@@ -165,7 +207,8 @@ aclnnStatus BuildSequencePlan(const aclTensor *hidden_states, const aclIntArray 
         }
         geometry[state::WorkspaceBytes] = static_cast<int64_t>(plan.bytes);
         geometry[state::CrossesTile] = plan.kernel == kda::TemplateId::T02;
-    } catch (const std::exception &) {
+    } catch (const std::exception &e) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("aclnnMegaRecurrentKda", "workspace_plan", e.what());
         return ACLNN_ERR_PARAM_INVALID;
     }
     return ACLNN_SUCCESS;
@@ -197,10 +240,20 @@ aclnnStatus BuildDevicePlan(const aclTensor *hidden, const aclTensor *ids, const
         return ACLNN_ERR_PARAM_INVALID;
     }
     const int64_t tokens = packed ? dims.GetDim(0) : batch * seq;
-    if (tokens < batch || tokens > INT32_MAX ||
+    if (tokens < 1 || tokens > 384) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "aclnnMegaRecurrentKda", "tokens",
+            "tokens=" + std::to_string(tokens) + " is out of supported range [1, 384]");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if ((!packed && tokens < batch) || geometry[state::PoolSlots] < batch ||
+        geometry[state::ConvLength] < 3 || geometry[state::ReplayCapacity] < 1 ||
         (packed &&
          ((!IsVector(prefix, DataType::DT_INT32, batch + 1) && !IsVector(prefix, DataType::DT_INT64, batch + 1)) ||
           !IsVector(plan, DataType::DT_INT32, 2 + (tokens + 15) / 16)))) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "aclnnMegaRecurrentKda", "cu_seqlens/metadata/slots",
+            "invalid batch/slot count or cu_seqlens/metadata length");
         return ACLNN_ERR_PARAM_INVALID;
     }
     kda::Shape shape{batch,
@@ -212,8 +265,8 @@ aclnnStatus BuildDevicePlan(const aclTensor *hidden, const aclTensor *ids, const
                      geometry[state::ReplayCapacity]};
     try {
         const bool crosses = !packed && tokens > 64 && 64 % seq != 0;
-        auto bytes = kda::workspaceFor(shape, crosses, 3).bytes;
-        if (packed && tokens > 64) {
+        auto bytes = kda::workspaceFor(shape, false, 3).bytes;
+        if ((packed && tokens > 64) || crosses) {
             bytes = std::max(bytes, kda::workspaceFor(shape, true, 3).bytes);
         }
         if (bytes > INT64_MAX) {
@@ -221,7 +274,8 @@ aclnnStatus BuildDevicePlan(const aclTensor *hidden, const aclTensor *ids, const
         }
         geometry[state::WorkspaceBytes] = bytes;
         geometry[state::CrossesTile] = packed ? 2 : crosses;
-    } catch (const std::exception &) {
+    } catch (const std::exception &e) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("aclnnMegaRecurrentKda", "workspace_plan", e.what());
         return ACLNN_ERR_PARAM_INVALID;
     }
     return ACLNN_SUCCESS;
@@ -331,6 +385,73 @@ GetWorkspaceSize(const aclTensor *hidden_states, const aclTensor *qkv_projection
             (!requirement.allowsSlotStride && !IsContiguous(requirement.tensor))) {
             return ACLNN_ERR_PARAM_INVALID;
         }
+    }
+    const auto &wlInShape = hidden_states->GetViewShape();
+    const auto wlRank = wlInShape.GetDimNum();
+    if (wlRank != 2 && wlRank != 3) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("aclnnMegaRecurrentKda", "hidden_states", "expected 2D (TH) or 3D (BSH)");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    const int64_t wlHidden = wlInShape.GetDim(wlRank - 1);
+    if (wlHidden != 7168) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "aclnnMegaRecurrentKda", "hidden_size",
+            "hidden_size=" + std::to_string(wlHidden) + " unsupported; allowed value is 7168");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    const int64_t totalTokens = wlRank == 2 ? wlInShape.GetDim(0) :
+        (wlInShape.GetDim(0) > 0 && wlInShape.GetDim(1) > 0 && wlInShape.GetDim(0) <= 384 ?
+            wlInShape.GetDim(0) * wlInShape.GetDim(1) :
+            (wlInShape.GetDim(0) == 0 || wlInShape.GetDim(1) == 0 ? 0 : -1));
+    if (totalTokens < 1 || totalTokens > 384) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "aclnnMegaRecurrentKda", "tokens",
+            "tokens=" + std::to_string(wlRank == 2 ? wlInShape.GetDim(0) : totalTokens) +
+            " is out of supported range [1, 384]");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (checkpoint_state->GetViewShape().GetDimNum() != 4 || replay_u->GetViewShape().GetDimNum() != 4) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("aclnnMegaRecurrentKda", "checkpoint_state/replay_u", "must be 4D");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    const int64_t wlDv = checkpoint_state->GetViewShape().GetDim(2);
+    const int64_t wlDk = checkpoint_state->GetViewShape().GetDim(3);
+    if (wlDk != 128 || wlDv != 128 || !HasExactShape(output_norm_weight, {128})) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "aclnnMegaRecurrentKda", "head_k_dim/head_v_dim",
+            "head_k_dim=" + std::to_string(wlDk) + ", head_v_dim=" + std::to_string(wlDv) +
+            " unsupported; allowed value is 128");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    const int64_t wlHeads = replay_u->GetViewShape().GetDim(1);
+    if (!(wlHeads == 6 || wlHeads == 12 || wlHeads == 96)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "aclnnMegaRecurrentKda", "num_heads",
+            "num_heads=" + std::to_string(wlHeads) + " unsupported; allowed values are {6, 12, 96}");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    const int64_t wlWidth = wlHeads * 128;
+    if (!HasExactShape(decay_projection_a_weight, {128, 7168}) ||
+        !HasExactShape(decay_projection_b_weight, {wlWidth, 128}) ||
+        !HasExactShape(beta_projection_weight, {wlHeads, 7168}) ||
+        !HasExactShape(output_gate_projection_weight, {wlWidth, 7168}) ||
+        !HasExactShape(output_projection_weight, {7168, wlWidth}) ||
+        !HasExactShape(a_log, {wlHeads}) ||
+        !HasExactShape(dt_bias, {wlHeads, 128}) ||
+        (!weightScale && !int8Qkv && !HasExactShape(qkv_projection_weight, {3 * wlWidth, 7168})) ||
+        (weightScale && !int8Qkv && !HasExactShape(qkv_projection_weight, {1, 7168, 3 * wlWidth}))) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "aclnnMegaRecurrentKda", "num_qk_heads/num_v_heads",
+            "QKV/Gate/Beta/Decay/Out projection shapes must all match N in {6, 12, 96}, D=128, H=7168");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (!HasExactShape(conv1d_weight, {4, 3 * wlWidth}) &&
+        !HasExactShape(conv1d_weight, {3, wlHeads, 4, 128}) &&
+        !HasExactShape(conv1d_weight, {3, 4, 128})) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "aclnnMegaRecurrentKda", "conv1d_weight",
+            "conv_kernel_width must be 4 (expected [4, 3*N*128], [3, N, 4, 128], or [3, 4, 128])");
+        return ACLNN_ERR_PARAM_INVALID;
     }
     if (out->GetViewShape() != hidden_states->GetViewShape() || !std::isfinite(static_cast<float>(scale)) ||
         !std::isfinite(lower_bound) || lower_bound < -5 || lower_bound > 0 ||

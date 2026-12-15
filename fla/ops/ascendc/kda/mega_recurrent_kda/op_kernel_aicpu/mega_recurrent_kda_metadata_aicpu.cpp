@@ -14,19 +14,31 @@ uint32_t BuildPlan(Tensor &prefix, Tensor &plan)
     if (!ends || !out || batch < 1 || batch > INT32_MAX || entries < 1) {
         return 1;
     }
+    if (static_cast<int64_t>(ends[0]) != 0) {
+        return 1;
+    }
     int64_t tile = 0;
     uint32_t longest = 0;
     bool crosses = false;
     for (int64_t b = 0; b < batch; ++b) {
-        // The model supplies the validated packed prefix. Bound every store by the
-        // output descriptor.
-        const uint32_t start = static_cast<uint32_t>(ends[b]);
-        const uint32_t end = static_cast<uint32_t>(ends[b + 1]);
-        longest = std::max(longest, end - start);
-        crosses |= start / 64 != (end - 1) / 64;
-        while (tile < entries && tile * 16 < end) {
-            out[2 + tile++] = static_cast<int32_t>(b);
+        const int64_t s64 = static_cast<int64_t>(ends[b]);
+        const int64_t e64 = static_cast<int64_t>(ends[b + 1]);
+        if (e64 < s64) {
+            return 1;
         }
+        if (e64 > s64) {
+            const uint32_t start = static_cast<uint32_t>(s64);
+            const uint32_t end = static_cast<uint32_t>(e64);
+            longest = std::max(longest, end - start);
+            crosses |= (start / 64 != (end - 1) / 64);
+            while (tile < entries && tile * 16 < end) {
+                out[2 + tile++] = static_cast<int32_t>(b);
+            }
+        }
+    }
+    const int64_t total = static_cast<int64_t>(ends[batch]);
+    if (total < 1 || total > 384 || (total + 15) / 16 != entries) {
+        return 1;
     }
     out[0] = crosses;
     out[1] = static_cast<int32_t>(longest);

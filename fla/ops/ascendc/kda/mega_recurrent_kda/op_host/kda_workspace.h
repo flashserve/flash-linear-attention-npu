@@ -53,15 +53,23 @@ inline Workspace workspaceFor(const Shape &s, bool crosses, uint32_t projectionS
         throw std::invalid_argument("invalid projection buffer count");
     }
     if (projectionSlots == 3 && !crosses) {
-        const uint64_t rows = s.tokens < 256 ? (uint64_t(s.tokens) + 15) / 16 * 16 : (s.tokens <= 304 ? 304 : 256);
+        const uint64_t rows = s.tokens < 256 ? (uint64_t(s.tokens) + 15) / 16 * 16 : (s.tokens <= 384 ? 384 : 336);
         const uint64_t betaStride = (uint64_t(s.heads) + 15) / 16 * 16;
         uint64_t dynamic = checkedProduct(rows * 2, 6 * uint64_t(s.heads) * 128 + betaStride);
+        if (s.heads <= 12) {
+            dynamic += rows * uint64_t(s.heads) * 512 + 139264;
+        }
         const uint64_t decayBudget = (s.tokens > 128 && s.tokens <= 256) ? rows * 256 : 32768;
         if (dynamic > UINT64_MAX - decayBudget) {
             throw std::overflow_error("projection workspace size");
         }
         bytes = decayBudget + dynamic;
         carryOffset = decayBudget + checkedProduct(rows * 2, checkedProduct(s.heads, 128));
+    } else if (projectionSlots == 3 && crosses) {
+        const uint64_t t01Bytes = workspaceFor(s, false, 3).bytes;
+        if (t01Bytes > bytes) {
+            bytes = t01Bytes;
+        }
     } else if (projectionSlots && !crosses) {
         // 64 rows of Q/K/V, decay, gate and one BF16 beta per head.
         uint64_t payload = checkedProduct(s.heads, 64 * 2 * (5 * 128 + 1));
@@ -86,9 +94,14 @@ Workspace makeTiling(const Shape &s, const PrefixInt *prefix, const int32_t *ind
                      uint32_t projectionSlots = 0)
 {
     static_assert(std::is_same_v<PrefixInt, int32_t> || std::is_same_v<PrefixInt, int64_t>);
-    if (s.batch < 1 || s.heads < 1 || s.tokens < 1 || s.blocks < s.batch || s.convLength < 3 || s.replayCapacity < 1 ||
-        !indices || !accepted) {
-        throw std::invalid_argument("invalid KDA shape or metadata");
+    if (s.batch < 1 || !indices || !accepted || s.blocks < s.batch || s.convLength < 3 || s.replayCapacity < 1) {
+        throw std::invalid_argument("invalid KDA batch, state slots, conv_state length or replay capacity");
+    }
+    if (!(s.heads == 6 || s.heads == 12 || s.heads == 96)) {
+        throw std::invalid_argument("Invalid num_heads: allowed values are {6, 12, 96}");
+    }
+    if (s.tokens < 1 || s.tokens > 384) {
+        throw std::invalid_argument("Invalid tokens: allowed range is [1, 384]");
     }
     if (prefix) {
         if (s.sequence != 0 || prefix[0] != 0 || prefix[s.batch] != s.tokens) {
@@ -112,14 +125,16 @@ Workspace makeTiling(const Shape &s, const PrefixInt *prefix, const int32_t *ind
     int64_t start = 0;
     for (int64_t b = 0; b < s.batch; ++b) {
         int64_t end = prefix ? static_cast<int64_t>(prefix[b + 1]) : start + s.sequence;
-        if (end <= start || end > s.tokens || end - start > s.convLength - 2 || end - start > s.replayCapacity) {
+        if (end < start || end > s.tokens || end - start > s.convLength - 2 || end - start > s.replayCapacity) {
             throw std::invalid_argument("invalid sequence extent or state capacity");
         }
         if (indices[b] < 0 || indices[b] >= s.blocks || !newSlot(indices[b]) || accepted[b] < 0 ||
             accepted[b] > s.convLength - 2) {
             throw std::invalid_argument("invalid state slot or accepted-token count");
         }
-        crosses |= start / 64 != (end - 1) / 64;
+        if (end > start) {
+            crosses |= start / 64 != (end - 1) / 64;
+        }
         start = end;
     }
     return workspaceFor(s, crosses, projectionSlots);

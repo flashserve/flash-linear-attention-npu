@@ -26,9 +26,9 @@ out, conv_state, replay_u, replay_k, replay_decay = npu_mega_recurrent_kda(
 | replay_u / replay_k / replay_decay | FP32 / FP16 / FP32 | `[slots,N,capacity,D]`，capacity 覆盖最长序列 |
 | state_indices / conv_num_accepted_tokens | INT32 | 各为 `[B]`。物理槽互异且落在 [0,slots)，已接受 token 数落在 [0,L−2] |
 | a_log / dt_bias | FP32 | `[N]` / `[N,D]`，输入值有限 |
-| cu_seqlens | INT32 或 INT64 | TH 使用长度 B+1 的严格递增前缀，首尾为 0 和 T。BSH 传 `None` |
+| cu_seqlens | INT32 或 INT64 | TH 使用长度 B+1 的单调不减前缀（`0 == cu[0] <= cu[1] <= ... <= cu[B] == T`，兼容 `L_i = 0` 空序列与 `B > T`）。BSH 传 `None` |
 
-BF16 路径除五个状态池的槽轴可留间隙外，各张量按行主序连续。一个槽的尾部不能与下一个槽重叠。每条序列至少含一个 token。scale、lower_bound、rms_norm_eps 须可用有限 FP32 表示，lower_bound 在 [−5,0] 内，rms_norm_eps 至少为最小正正规 FP32 值。
+BF16 路径除五个状态池的槽轴可留间隙外，各张量按行主序连续。一个槽的尾部不能与下一个槽重叠。TH 变长输入允许含 `L_i = 0` 的空序列槽位（对应状态槽保持零修改，兼容 `B > T`）。scale、lower_bound、rms_norm_eps 须可用有限 FP32 表示，lower_bound 在 [−5,0] 内，rms_norm_eps 至少为最小正正规 FP32 值。
 
 out 为新分配的 BF16 张量，形状与输入相同。其余四项返回原地更新的输入。每个活动槽仅写 conv_state 的前 S+2 行和各 replay 的前 S 行。其他槽、槽间填充和 checkpoint 保持原值。状态池用于推理。
 
@@ -71,3 +71,14 @@ BSH 和 TH 均使用设备上的状态索引和已接受 token 数。TH 支持�
 融合 kernel 从原始 BF16 hidden states 读取每个 token，动态量化为 INT8，使用 INT32 累加，再以 FP32 token scale 和通道 scale 反量化到 BF16，送入四抽头因果卷积。两级 decay、beta 和输出 gate 仍读取原始 BF16 输入。BSH、TH 和跨层 metadata 的用法与上节相同。C++ 使用 `aclnnMegaRecurrentKdaInt8GetWorkspaceSize` 和 `aclnnMegaRecurrentKdaInt8`。
 
 例如模型批次 `B=8,N=6,S=4,D=128` 的投影是 `[32,7168] → [32,2304]`，对应 NZ 权重 `[72,448,16,32]`，scale 为 `[2304]`。可从 `conv_state[slot,2:2+S]` 读回实际送入卷积的 BF16 QKV，与模型的 `DynamicQuantV2 + QuantMatmulWeightNz` 逐项对照。
+
+## 正式锁定的模型支持规格白名单（Ascend 950 封版契约）
+
+Host（`aclnn` / `op_host`）与 Python 绑定层对几何维度与序列前缀实施双层硬校验拦截（超界直接报错返回，0 次非法 AICore launch），同时完整保留 **BF16** 与 **MXFP8** 双数据类型兼容：
+
+- `hidden_size == 7168`
+- `num_qk_heads == num_v_heads == N`，且 `N ∈ {6, 12, 96}`
+- `head_k_dim == 128`，`head_v_dim == 128`
+- `conv_kernel_width == 4`（支持 `[4, 3P]`、`[3, N, 4, 128]`、`[3, 4, 128]` 三种权重布局）
+- 总 Token 数：`1 <= T <= 384`
+- 批次与变长前缀：`B >= 1`；TH 模式下 `cu_seqlens` 长度为 `B + 1` 且满足 `0 == cu[0] <= cu[1] <= ... <= cu[B] == T`（完整支持 DCP 含 `L_i = 0` 空序列及 `B > T` 输入）。
