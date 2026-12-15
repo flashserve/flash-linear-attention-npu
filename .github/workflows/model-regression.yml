@@ -243,3 +243,61 @@ jobs:
           CI_MODEL_LOCAL_BUILD: ${{ inputs.local_build }}
           CI_ACCURACY_HEAD_SHA: ${{ needs.resolve.outputs.sha }}
         run: python3 ci/model_cases/workflow.py summarize
+
+  release-atk:
+    name: Release 全量 ATK (${{ matrix.platform }})
+    needs: [resolve, models, summarize]
+    if: success() && inputs.source == 'package' && inputs.channel == 'release'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    runs-on: ${{ matrix.labels }}
+    timeout-minutes: 1440
+    env:
+      CI_ROOT: ${{ matrix.ci_root }}
+      CI_ACCURACY_PLATFORM: ${{ matrix.platform }}
+      CI_IMAGE: ${{ matrix.image }}
+      CI_MODEL_CHANNEL: release
+      CI_MODEL_CACHE_MODE: ${{ inputs.cache_mode }}
+      CI_MODEL_PACKAGE_VERSION: ${{ inputs.package_version }}
+      CI_MODEL_ATTEMPT: ${{ needs.models.outputs.report_attempt }}
+      ATK_REPORT_DIR: ${{ matrix.ci_root }}/results/release-atk/${{ github.run_id }}-${{ github.run_attempt }}/${{ matrix.platform }}
+    steps:
+      - name: 核对模型回归所在的服务器
+        env:
+          EXPECTED_HOST: ${{ matrix.host }}
+          EXPECTED_CPU: ${{ matrix.cpu }}
+        run: |
+          set -euo pipefail
+          hostname -I | tr ' ' '\n' | grep -Fxq -- "$EXPECTED_HOST"
+          test "$(uname -m)" = "$EXPECTED_CPU"
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: control
+          persist-credentials: false
+      - name: 下载模型任务的实际安装记录
+        uses: actions/download-artifact@v6
+        with:
+          name: model-cases-${{ matrix.platform }}-${{ github.run_id }}-${{ needs.models.outputs.report_attempt }}
+          path: model-receipt
+      - name: 复核同一 wheel 并执行全部启用的守护用例
+        working-directory: control
+        env:
+          CI_MODEL_RECEIPT: ${{ github.workspace }}/model-receipt/model-cases/package.json
+        run: bash ci/model_cases/run_host.sh --release-atk
+      - name: 保存全量 ATK 汇总与逐组证据
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-atk-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.ATK_REPORT_DIR }}/release-atk/*.json
+            ${{ env.ATK_REPORT_DIR }}/release-atk/summary.md
+            ${{ env.ATK_REPORT_DIR }}/release-atk/**/report/*.json
+            ${{ env.ATK_REPORT_DIR }}/release-atk/**/report/*.xlsx
+            ${{ env.ATK_REPORT_DIR }}/release-atk/**/events.*
+            ${{ env.ATK_REPORT_DIR }}/release-atk/**/atk.log
+            ${{ env.ATK_REPORT_DIR }}/execution.log
+          if-no-files-found: error
+          retention-days: 30

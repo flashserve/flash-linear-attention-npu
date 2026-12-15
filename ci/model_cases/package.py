@@ -159,7 +159,26 @@ def verify_stream(stream, spec):
                          f"got {digest.hexdigest()} ({size} bytes)")
 
 
-def install(spec, report, target, staged=None):
+def tested_release(receipt, tier, version, arch):
+    """Use the successful model job's identity, never an index lookup, for ATK."""
+    validate_version(version, "release")
+    data = json.loads(receipt.read_bytes())
+    expected = dict(platform=tier, version=version, architecture=arch, channel="release",
+                    package=f"flash-linear-attention-npu-{tier}")
+    filename = data["filename"]
+    name, found, _, tags = parse_wheel_filename(filename)
+    if (any(data.get(k) != v for k, v in expected.items())
+            or not data.get("imported_path") or not data.get("opp_path")
+            or not re.fullmatch("[0-9a-f]{64}", data["sha256"]) or data["bytes"] <= 0
+            or Path(filename).name != filename or name != expected["package"] or found != Version(version)
+            or not any(t.platform.endswith("_" + arch) for t in tags)):
+        raise ValueError("Release ATK requires the exact wheel installed by the model job")
+    # Paths and runtime fields are collected again inside the new container.
+    return {**expected, **{k: data[k] for k in ("filename", "bytes", "sha256", "source", "build",
+                                                "build_sha", "url") if k in data}}
+
+
+def install(spec, report, target, staged=None, retain_dir=None):
     # The caller runs in a disposable CI container, never a shared host environment.
     with tempfile.TemporaryDirectory(prefix="fla-model-wheel-") as tmp:
         wheel = Path(tmp) / spec["filename"]
@@ -175,6 +194,10 @@ def install(spec, report, target, staged=None):
                     stream.write(block)
             report.update(sha256=sha.hexdigest(), bytes=wheel.stat().st_size)
         check_wheel(wheel, spec)
+        if retain_dir and not staged and spec["channel"] == "release":
+            # Local wheels are already staged there. Never upload binaries as reports.
+            with wheel.open("rb") as src, (retain_dir / wheel.name).open("xb") as dest:
+                shutil.copyfileobj(src, dest)
         subprocess.run([sys.executable, "-m", "pip", "install", "--no-index", "--no-deps",
                         "--target", str(target), str(wheel)], check=True)
     if Version(metadata.version(spec["package"])) != Version(spec["version"]):
@@ -200,12 +223,18 @@ def main():
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--local-build")
     source.add_argument("--staged", type=Path)
+    source.add_argument("--tested-release", type=Path)
+    parser.add_argument("--retain-dir", type=Path)
     parser.add_argument("--target", type=Path)
     parser.add_argument("--install", action="store_true", help="Only inside a disposable test container")
     args = parser.parse_args()
     args.report.parent.mkdir(parents=True, exist_ok=True)
     if args.local_build:
         report = local_spec(args.platform, args.version, args.channel, args.arch, args.local_build, args.report.parent)
+    elif args.tested_release:
+        if args.channel != "release":
+            parser.error("Full ATK requires a release wheel")
+        report = tested_release(args.tested_release, args.platform, args.version, args.arch)
     elif args.staged:
         report = json.loads(args.staged.read_bytes())
         if (report["source"] != "local" or report["platform"] != args.platform or report["version"] != args.version
@@ -219,7 +248,7 @@ def main():
     if args.install:
         if not args.target or args.local_build:
             parser.error("Install requires a private target and a staged or published wheel")
-        install(report.copy(), report, args.target, args.staged)
+        install(report.copy(), report, args.target, args.staged or args.tested_release, args.retain_dir)
         args.report.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
 
