@@ -1910,6 +1910,37 @@ struct BlockMmadTla {
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[0]);
         AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[0]);
         auto kL1 = GetTileA(l1A, 0, 0, m, k);
+        if (k == 32) {
+            // 完整块：以同一个 K 的两个 L0A 切片对应 hi/lo。K 归约顺序仍先 hi 后 lo。
+            static_assert(L0_TILE_K >= 64 && L0A_TILE_SIZE >= 128 * 64 * sizeof(ElementA) &&
+                          L0B_TILE_SIZE >= 64 * 128 * sizeof(ElementB));
+            auto packedA = tla::MakeTensor(l0ATensorList[0],
+                tla::MakeLayout<ElementA, LayoutTagL0A>(m, uint32_t{64}), Arch::PositionL0A{});
+            auto packedB = tla::MakeTensor(l0BTensorList[0],
+                tla::MakeLayout<ElementB, LayoutTagL0B>(uint32_t{64}, n), Arch::PositionL0B{});
+            auto a0 = GetTile(packedA, tla::MakeCoord(0, 0), tla::MakeShape(m, uint32_t{32}));
+            auto a1 = GetTile(packedA, tla::MakeCoord(0, 32), tla::MakeShape(m, uint32_t{32}));
+            copyL1ToL0A(a0, kL1);
+            copyL1ToL0A(a1, kL1);
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[0]);
+            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[0]);
+            for (uint32_t part = 0; part < 2; ++part) {
+                auto src = tla::MakeTensor(l1BTensorList[part], L1B_LAYOUT, Arch::PositionL1{});
+                auto srcTile = GetTile(src, tla::MakeCoord(0, 0), tla::MakeShape(uint32_t{32}, n));
+                auto dstTile = GetTile(packedB, tla::MakeCoord(part * 32, 0), tla::MakeShape(uint32_t{32}, n));
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[part]);
+                copyL1ToL0B(dstTile, srcTile);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[part]);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
+            tileMmad(l0C, packedA, packedB, m, n, uint32_t{64}, true, uint8_t{0b11});
+            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[0]);
+            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[0]);
+            copyC(tensorC, l0C, 0b11);
+            return;
+        }
+        // 尾块按有效行数分别做 hi 和 lo，避免把无效行拼入归约。
         copyL1ToL0A(l0A, kL1);
         AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[0]);
 
