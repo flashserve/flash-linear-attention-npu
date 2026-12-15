@@ -1,8 +1,8 @@
 /** Copyright (c) 2026 Tianjin University, Ltd. SPDX-License-Identifier: BSD-3-Clause */
 #include "aclnn_chunk_gdn2_fwd.h"
 #include "acl/acl.h"
-#include "../chunk_gdn2_fwd_prepare_output_mask.h"
-#include "../../../chunk_gdn2_fwd/op_host/op_api/chunk_gdn2_fwd.h"
+#include "../chunk_gdn2_fwd_output_mask.h"
+#include "chunk_gdn2_fwd.h"
 #include "aclnn_kernels/cast.h"
 #include "aclnn_kernels/contiguous.h"
 #include "aclnn_kernels/reshape.h"

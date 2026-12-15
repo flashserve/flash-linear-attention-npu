@@ -23,19 +23,6 @@
 
 namespace Gdn2Prepare {
 
-template <int DTYPE>
-struct PrepareStorageType;
-
-template <>
-struct PrepareStorageType<CHUNK_GDN2_FWD_PREPARE_TPL_BF16> {
-    using type = bfloat16_t;
-};
-
-template <>
-struct PrepareStorageType<CHUNK_GDN2_FWD_PREPARE_TPL_FP32> {
-    using type = float;
-};
-
 template <typename GateT, typename BetaT, typename CompilePolicy>
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
 __aicore__ inline void RunPrepare(const PrepareKernelArgs &args, bool dualBank = false)

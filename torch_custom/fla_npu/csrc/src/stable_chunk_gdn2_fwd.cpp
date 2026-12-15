@@ -1,5 +1,5 @@
 // Stable-ABI adapter for npu_chunk_gdn2_fwd.
-// aclnn: aclnnChunkGdn2Fwd (A2/A3 fused and BF16 D128 three-stage paths)
+// aclnn: aclnnChunkGdn2Fwd and aclnnChunkGdn2FwdV2 (fused forward)
 //
 // One operator per file: csrc/src/stable_ops.cpp #includes this file into
 // the single translation unit and registers it there.  The per-operator

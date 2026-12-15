@@ -1,7 +1,7 @@
 /** Copyright (c) 2026 Tianjin University, Ltd. SPDX-License-Identifier: BSD-3-Clause */
 #pragma once
 #include "kernel_utils/compat/ascend950_fixpipe.h"
-#include "../../chunk_gdn2_fwd_prepare/op_kernel/chunk_gdn2_fwd_prepare_struct.h"
+#include "prepare/chunk_gdn2_fwd_prepare_struct.h"
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 #if __has_include("../../../kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_kernel.h")
 #include "../../../gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/arch35/chunk_fwd_h_cube.h"

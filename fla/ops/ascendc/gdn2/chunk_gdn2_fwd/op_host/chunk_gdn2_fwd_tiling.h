@@ -8,7 +8,6 @@
 #define CHUNK_GDN2_FWD_TILING_H
 
 #include <cstddef>
-#include "../../chunk_gdn2_fwd_prepare/op_host/chunk_gdn2_fwd_prepare_output_mask.h"
 #include "register/tilingdata_base.h"
 
 namespace optiling {

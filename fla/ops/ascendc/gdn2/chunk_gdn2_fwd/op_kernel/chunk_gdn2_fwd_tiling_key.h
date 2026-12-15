@@ -6,7 +6,7 @@
 #ifndef CHUNK_GDN2_FWD_TILING_KEY_H
 #define CHUNK_GDN2_FWD_TILING_KEY_H
 #include "ascendc/host_api/tiling/template_argument.h"
-#include "../../chunk_gdn2_fwd_prepare/op_kernel/standalone/chunk_gdn2_fwd_prepare_policy.h"
+#include "prepare/chunk_gdn2_fwd_prepare_policy.h"
 namespace Gdn2Prepare {
 ASCENDC_TPL_ARGS_DECL(ChunkGdn2Fwd,
  ASCENDC_TPL_UINT_DECL(NORM_MODE, 1, ASCENDC_TPL_UI_LIST, 0, 1),

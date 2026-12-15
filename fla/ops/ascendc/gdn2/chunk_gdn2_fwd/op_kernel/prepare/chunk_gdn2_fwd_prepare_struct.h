@@ -11,28 +11,6 @@
 
 namespace Gdn2Prepare {
 
-// 与 host 侧 TILING_DATA_FIELD_DEF 的字段顺序和类型严格一致。
-// 该结构只描述 GM 中的序列化布局，运行时计算使用下方的精简副本。
-struct ChunkGdn2FwdPrepareTilingData {
-    uint32_t batch;
-    uint32_t seqNum;
-    uint32_t seqLen;
-    uint32_t qkHeadNum;
-    uint32_t valueHeadNum;
-    uint32_t headDim;
-    uint32_t totalChunks;
-    uint32_t usedCoreNum;
-    uint32_t headsPerPartition;
-    uint32_t stopStage;
-    float epsilon;
-    float lowerBound;
-    float scale;
-    bool isVarLen;
-    bool inputSequenceMajor;
-    bool hasDtBias;
-    bool forwardOnly;
-};
-
 // 入口从框架生成的 tiling 数据中一次性复制这些字段，Stage 不再读取 GM tiling。
 struct PrepareRuntimeTiling {
     uint32_t batch = 0;

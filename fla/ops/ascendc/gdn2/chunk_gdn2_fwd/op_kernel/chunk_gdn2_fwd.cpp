@@ -9,7 +9,7 @@
 #include "chunk_gdn2_fwd_struct.h"
 #include "chunk_gdn2_fwd_backend.h"
 #include "chunk_gdn2_fwd_generic.h"
-#include "../../chunk_gdn2_fwd_prepare/op_kernel/standalone/chunk_gdn2_fwd_prepare_kernel.h"
+#include "prepare/chunk_gdn2_fwd_prepare_kernel.h"
 
 template <uint32_t NORM_MODE, uint32_t GATE_MODE, bool USE_EXP2, bool FP16>
 __global__ __aicore__ void chunk_gdn2_fwd(

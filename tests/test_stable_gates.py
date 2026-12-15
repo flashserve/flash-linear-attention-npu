@@ -434,6 +434,36 @@ class HeaderKindGateTest(unittest.TestCase):
         ("kda_gate_bwd_post_varlen", "chunk_kda_bwd", "aclnnChunkKdaBwd"),
     )
 
+    def test_gdn2_wheel_inventory(self) -> None:
+        release = _load_module("wheel_api", REPO_ROOT / "scripts/check_packaged_wheel_api.py")
+        self.assertIn("chunk_gdn2_fwd", release.ASCENDC_NAMES)
+        self.assertNotIn("chunk_gdn2_fwd_prepare", release.ASCENDC_NAMES)
+        self.assertIn("chunk_gdn2_fwd_prepare", release.FORBIDDEN_ASCENDC_NAMES)
+        self.assertIn("chunk_gdn2_fwd_prepare.json", release.FORBIDDEN_ASCENDC_CONFIGS)
+
+    def test_gdn2_fused_delivery(self) -> None:
+        tool = _load_module("gdn2_fusion", REPO_ROOT / "tests/atk/chunk_gdn2_fwd/dev/check_fusion_only.py")
+        tool.check_source()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            for artifact in ("chunk_gdn2_fwd/ChunkGdn2Fwd_a.o", "aclnn_chunk_gdn2_fwd.h",
+                             "chunk_kda_fwd_prepare/ChunkKdaFwdPrepare_a.o"):
+                path = root / artifact
+                path.parent.mkdir(exist_ok=True)
+                path.touch()
+            tool.check_artifacts(root, tool.FUSED_SYMBOLS)
+            with self.assertRaises(AssertionError):
+                tool.check_artifacts(root, tool.FUSED_SYMBOLS - {"aclnnChunkGdn2FwdV2"})
+            with self.assertRaises(AssertionError):
+                tool.check_artifacts(root, tool.FUSED_SYMBOLS | {"aclnnChunkGdn2FwdPrepare"})
+            for stale in ("aclnn_chunk_gdn2_fwd_prepare.h", "chunk_gdn2_fwd_prepare.py",
+                          "ChunkGdn2FwdPrepare_old.o", "ops-info.json"):
+                path = root / stale
+                path.write_text('{"ChunkGdn2FwdPrepare":{}}' if stale.endswith(".json") else "")
+                with self.subTest(stale=stale), self.assertRaises(AssertionError):
+                    tool.check_artifacts(root, tool.FUSED_SYMBOLS)
+                path.unlink()
+
     def test_gdn2_legacy_and_bounded_tuple_abis(self) -> None:
         tool = _load_tool("op_abi_validate.py")
         text = (SRC_DIR / "stable_chunk_gdn2_fwd.cpp").read_text()
@@ -443,7 +473,9 @@ class HeaderKindGateTest(unittest.TestCase):
             for source, tail in ((text, "bool"), (text.replace("scalar(true)", "scalar(1)"), "int32")):
                 path.write_text(source)
                 calls = tool.adapter_calls(root)
-                selected = tool.filter_adapters(calls, "chunk_gdn2_fwd_prepare")
+                with self.assertRaisesRegex(RuntimeError, "No ABI call sites"):
+                    tool.filter_adapters(calls, "chunk_gdn2_fwd_prepare")
+                selected = tool.filter_adapters(calls, "chunk_gdn2_fwd")
                 self.assertEqual(set(selected), {"aclnnChunkGdn2Fwd", "aclnnChunkGdn2FwdV2"})
                 old = selected["aclnnChunkGdn2Fwd"][1]
                 new = selected["aclnnChunkGdn2FwdV2"][1]
