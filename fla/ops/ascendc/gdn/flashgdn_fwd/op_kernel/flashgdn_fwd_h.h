@@ -64,7 +64,8 @@ __aicore__ inline void StateFullDomain(const __gm__ FlashGdnFwdTilingData &t, GM
     args.initialState = t.hasInitialState ? initialState : nullptr;
     args.cuSeqlens = t.isVarlen ? cu : nullptr;
     args.chunkIndices = t.isVarlen ? indices : nullptr;
-    args.h = user + t.hOffset;
+    // 该区域仅用于每个原始序列的 BF16 快照。前段仍是给 O 消费的 FP32 QH。
+    args.h = user + t.hOffset + t.batch * t.valueHeads * t.tokens * kHeadDim * sizeof(float);
     args.vNew = user + t.vNewOffset;
     args.finalState = finalState;
     args.workspace = user + t.scratchOffset;

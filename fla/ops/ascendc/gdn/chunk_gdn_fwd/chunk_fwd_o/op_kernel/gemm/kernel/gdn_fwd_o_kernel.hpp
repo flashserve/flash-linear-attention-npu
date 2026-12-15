@@ -794,11 +794,8 @@ public:
                     int64_t vec2OffsetVWork = vec2Offsets.hvWorkOffset;
                     int64_t vec2OffsetHWork = vec2Offsets.hvWorkOffset;
                     if constexpr (PrecomputedQH) {
-                        static_assert(sizeof(ElementOinter) == 2 * sizeof(ElementH),
-                            "Entry H uses BF16 elements and QH uses FP32 elements");
-                        // 先转换BF16物理槽基址，再加同一FP32列偏移；行距保持128。
-                        vec2OffsetHWork = (vec2Offsets.hOffset - vec2Offsets.vBlockOffset) / 2 +
-                            vec2Offsets.vBlockOffset;
+                        // FP32 QH 按 [B,Hv,T,Dv] 存储，和 Vnew 的元素编号相同。
+                        vec2OffsetHWork = vec2Offsets.ovOffset;
                     }
                     EpilogueGDNFwdOOutput epilogueGDNFwdOOutput(resource);
                     epilogueGDNFwdOOutput.template operator()<OutputTokenFirst>(

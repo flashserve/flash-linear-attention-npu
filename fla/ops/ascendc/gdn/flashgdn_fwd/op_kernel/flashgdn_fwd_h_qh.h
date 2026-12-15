@@ -113,7 +113,7 @@ public:
         : batch(t.batch), keyHeads(t.keyHeads), valueHeads(t.valueHeads), tokens(t.tokens)
     {
         gmQ.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(q));
-        // 每个 H 槽 32 KiB，QH 的有效 FP32 载荷最多 16 KiB，槽步长保持。
+        // 独立 FP32 QH 连续存为 [B,Hv,T,128]；BF16 H anchor 由主调另传。
         gmQH.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(user + t.hOffset));
     }
 
@@ -132,7 +132,7 @@ public:
         auto qhLayout = tla::MakeLayout<float, Catlass::layout::RowMajor>(shape.m(), shape.n());
         auto q = tla::MakeTensor(gmQ[row * 128], qLayout, Catlass::Arch::PositionGM{});
         static_assert(sizeof(float) == 2 * sizeof(bfloat16_t), "BF16 H / FP32 QH address units");
-        auto qh = tla::MakeTensor(gmQH[offset.hSrcOffset / 2], qhLayout, Catlass::Arch::PositionGM{});
+        auto qh = tla::MakeTensor(gmQH[offset.uvOffset], qhLayout, Catlass::Arch::PositionGM{});
         auto blockQ = GetTile(q, tla::MakeCoord(0, 0), tla::MakeShape(shape.m(), shape.k()));
         auto blockQH = GetTile(qh, tla::MakeCoord(0, 0), tla::MakeShape(shape.m(), shape.n()));
         // 此处没有跨核 Set/Wait；V1 的发布和 C2 的消费保持原数量与次序。

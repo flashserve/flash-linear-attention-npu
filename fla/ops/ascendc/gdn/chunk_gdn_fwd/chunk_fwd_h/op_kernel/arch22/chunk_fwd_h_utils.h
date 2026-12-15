@@ -2267,6 +2267,10 @@ public:
                 uint64_t hOffset =
                     ((static_cast<uint64_t>(shapeBatchIdx) * totalChunks + chunkOffset) * vNumHead + vHeadIdx) *
                     stateBlockSize;
+                if constexpr (QHProcessor::ALIAS_ENTRY_H) {
+                    // 私有 H：按原绝对序列和 value head 固定一份 BF16 anchor。
+                    hOffset = initialStateOffset;
+                }
                 if (useInitialState) {
                     AscendC::LocalTensor<ElementInitialState> stateUbTensor = pingpongFlag ? stateUbTensorPing : stateUbTensorPong;
                     AscendC::LocalTensor<ElementH> hUbTensor = pingpongFlag ? hUbTensorPing : hUbTensorPong;
@@ -2389,7 +2393,8 @@ public:
             int64_t cube1OffsetH = cube1Offsets.hSrcOffset;
             int64_t cube1OffsetVwork = cube1Offsets.vWorkOffset;
             auto tensorW = tla::MakeTensor(gmW[cube1OffsetW], wLayout, Catlass::Arch::PositionGM{});
-            auto tensorH = tla::MakeTensor(gmH[cube1OffsetH], hLayout, Catlass::Arch::PositionGM{});
+            auto tensorH = tla::MakeTensor(gmH[QHProcessor::ALIAS_ENTRY_H ?
+                cube1Offsets.initialStateOffset : cube1OffsetH], hLayout, Catlass::Arch::PositionGM{});
             auto tensorV = tla::MakeTensor(gmVWorkspace[cube1OffsetVwork], vLayout, Catlass::Arch::PositionGM{});
             GemmCoord cube1Shape {cube1Offsets.blockTokens, vHeadDim, kHeadDim};
             auto tensorBlockW = GetTile(tensorW, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.k()));
@@ -2590,9 +2595,10 @@ public:
             if (vecBlockScheduler.NeedProcessStage2(stream)) {
                 // step 4:  h[i+1] += h_work if i < num_chunks - 1 else None
                 epilogueGDNFwdHUpdate.template operator()<ENTRY_H_QH_ALIAS>(
-                    gmH[vec2Offsets.hDstOffset], gmFinalState[vec2Offsets.finalStateOffset],
+                    gmH[ENTRY_H_QH_ALIAS ? vec2Offsets.initialStateOffset : vec2Offsets.hDstOffset],
+                    gmFinalState[vec2Offsets.finalStateOffset],
                     gmG[vec2Offsets.gOffset],
-                    gmH[vec2Offsets.hSrcOffset],
+                    gmH[ENTRY_H_QH_ALIAS ? vec2Offsets.initialStateOffset : vec2Offsets.hSrcOffset],
                     gmHWorkspace[vec2Offsets.hWorkOffset],
                     gmInitialState[vec2Offsets.finalStateOffset],
                     vec2Offsets.blockTokens, kHeadDim, vHeadDim, vecBlockScheduler.cube2Done,

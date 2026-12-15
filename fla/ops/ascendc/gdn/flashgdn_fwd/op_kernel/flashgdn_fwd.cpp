@@ -44,10 +44,12 @@ __aicore__ inline bool ValidContract(const __gm__ FlashGdnFwdTilingData &t)
         p.userWorkspaceBytes != p.scratchBytes || t.aOffset != 0 ||
         p.useQkNorm || p.useGate || p.useDtBias || p.useBetaSigmoid || p.allowNegEigval || p.useExp2 ||
         (!t.isVarlen && p.nt != (t.tokens / kChunkSize + (t.tokens % kChunkSize != 0)))) return false;
-    // QH 复用已消费的完整 H 槽，FP32 的 BT32 有效载荷只占槽前半。
+    // 紧凑 QH 与 BF16 递推槽共用本区，先校验除数和乘法上界，再计算地址。
     if (t.hOffset % 512 || t.hOffset > t.vNewOffset || t.vNewOffset > t.scratchOffset ||
-        t.batch > (t.vNewOffset - t.hOffset) / sizeof(uint16_t) /
-            kHeadDim / kHeadDim / t.valueHeads / p.nt) return false;
+        t.batch > (t.vNewOffset - t.hOffset) / sizeof(float) / kHeadDim / t.valueHeads / t.tokens) return false;
+    const uint64_t qhBytes = t.batch * t.valueHeads * t.tokens * kHeadDim * sizeof(float);
+    if (t.sequenceCount > (t.vNewOffset - t.hOffset - qhBytes) /
+        sizeof(uint16_t) / kHeadDim / kHeadDim / t.valueHeads) return false;
     // 原生 H/O 的 task 计数为 uint32；逐项限界，避免乘积在检查前回绕。
     if (t.sequenceCount > UINT32_MAX / t.valueHeads ||
         t.batch > UINT32_MAX / p.nt || t.batch * p.nt > UINT32_MAX / t.valueHeads) return false;
@@ -78,11 +80,8 @@ __aicore__ inline void PrepareFullDomain(const __gm__ FlashGdnFwdTilingData &t, 
     GdnUnifiedPrepare::Args args{};
     args.k = k;
     args.q = q;
-    // 并发 Prepare 只处理末 batch 的尾块。其 raw QK 在最后 1/8 的快照区，
-    // 首段 H 至多写到 prefix 号快照，等末段 Prepare 全部读取结束后才覆盖尾部。
-    const uint64_t hBytes = t.batch * p.nt * t.valueHeads * kHeadDim * kHeadDim * sizeof(uint16_t);
-    const uint64_t rawBytes = t.batch * t.keyHeads * t.tokens * kChunkSize * sizeof(float);
-    args.qkRaw = user + t.hOffset + (hBytes - rawBytes);
+    // PairKkQk 两个分数面共用每核区，不使用外部 raw QK。
+    args.qkRaw = nullptr;
     args.qkMasked = user + t.qkRawOffset;
     args.qTokenMajor = t.tokenMajorMask & 1;
     args.v = v;

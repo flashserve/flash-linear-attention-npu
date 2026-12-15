@@ -78,7 +78,8 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
         !StandaloneMul(rows, dim * sizeof(uint16_t), vectorBytes) ||
         !StandaloneMul(rows, dim * sizeof(float), uBytes) ||
         !StandaloneMul(rows, sizeof(float), gateBytes) ||
-        !StandaloneMul(chunkHeadTasks, dim * dim * sizeof(uint16_t), hBytes) ||
+        !StandaloneMul(headTasks, dim * dim * sizeof(uint16_t), hBytes) ||
+        !StandaloneAdd(hBytes, uBytes, hBytes) ||
         !StandaloneMul(b, hk, count) || !StandaloneMul(count, tokens, count) ||
         !StandaloneMul(count, dim * sizeof(uint16_t), count) ||
         !StandaloneMul(headTasks, dim * dim * sizeof(float), count)) return false;
@@ -173,11 +174,10 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
     uint64_t keyBytes = 0;
     if (!StandaloneMul(b, tokens, keyBytes) || !StandaloneMul(keyBytes, hk, keyBytes) ||
         !StandaloneMul(keyBytes, dim * sizeof(uint16_t), keyBytes)) return false;
-    // Prepare 先借用 H 区计算原始 QK，跨阶段只保留各 value head 的掩码后 BF16 矩阵。
-    uint64_t rawBytes = 0, qkBytes = 0;
-    if (!StandaloneMul(b, tokens, rawBytes) || !StandaloneMul(rawBytes, hk, rawBytes) ||
-        !StandaloneMul(rawBytes, bt * sizeof(float), rawBytes) || rawBytes > hBytes ||
-        !StandaloneMul(rows, bt * sizeof(uint16_t), qkBytes)) return false;
+    // QH 连续平面占 uBytes，后接每序列每头一个 BF16 初态/递推槽。
+    // KK 和 QK 位于每核 scratch，两者都不需要借用 H。
+    uint64_t qkBytes = 0;
+    if (!StandaloneMul(rows, bt * sizeof(uint16_t), qkBytes)) return false;
     // Prepare 只有单一 QkvLayout 模板参数：K/V 同为 token-major 时原位走 layout1；
     // 混合布局走 layout0，仅把其中的 token-major K 或 V 补为 head-major。
     // H/O 继续使用原始 K，不能用 Prepare 的可选转换地址替代。

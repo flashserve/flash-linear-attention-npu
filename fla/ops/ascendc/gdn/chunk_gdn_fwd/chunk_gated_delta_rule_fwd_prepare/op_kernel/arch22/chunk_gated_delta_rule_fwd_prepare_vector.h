@@ -459,7 +459,7 @@ class Vector {
     {
         static_assert(VectorSolve32 && BT == 32 && !Prepared && !QkNorm &&
             std::is_same<InputT, bfloat16_t>::value, "QK mask requires private BF16 BT32");
-        if (count == 0 || c.valid == 0 || a_.qkMasked == nullptr || a_.qkRaw == nullptr) return;
+        if (count == 0 || c.valid == 0 || a_.qkMasked == nullptr || (!PairKkQk && a_.qkRaw == nullptr)) return;
         const uint32_t rows = static_cast<uint32_t>(c.valid);
         const uint32_t elements = count * rows * BT;
         auto decay = r_.template UB<float>(MaskedQkGate);
@@ -533,7 +533,7 @@ public:
         for (uint32_t row = 0; row < KktRows; ++row) {
             triangleMask.SetValue(row, (KktRows == 64 ? ~0ULL : 0xFFFFFFFFULL) & (~0ULL << row));
             if constexpr (VectorSolve32) {
-                if (a_.qkMasked != nullptr && a_.qkRaw != nullptr)
+                if (a_.qkMasked != nullptr && (PairKkQk || a_.qkRaw != nullptr))
                     r_.template UB<uint64_t>(MaskedQkBits).SetValue(row,
                         0xFFFFFFFFULL & (~0ULL << (row + 1)));
             }
@@ -542,7 +542,7 @@ public:
         for (uint32_t word = 0; word < 4; ++word) zero.SetValue(word, uint64_t(0));
         r_.template Fence<HardEvent::S_V>();
         if constexpr (VectorSolve32) {
-            if (a_.qkMasked != nullptr && a_.qkRaw != nullptr) {
+            if (a_.qkMasked != nullptr && (PairKkQk || a_.qkRaw != nullptr)) {
                 Duplicate(r_.template UB<float>(MaskedQkOne), 1.0f, 8);
                 PipeBarrier<PIPE_V>();
             }
@@ -1190,7 +1190,7 @@ public:
             }
             PipeBarrier<PIPE_V>();
             if constexpr (VectorSolve32) {
-                if (a_.qkMasked != nullptr && a_.qkRaw != nullptr)
+                if (a_.qkMasked != nullptr && (PairKkQk || a_.qkRaw != nullptr))
                     ProduceMaskedQk(c, headBegin, count, gate);
             }
             for (uint32_t col = 0; col < cols; col += 64)
@@ -1253,7 +1253,7 @@ public:
         }
         if constexpr (VectorSolve32) {
             if (releaseScores) CrossCoreSetFlag<0x2, PIPE_MTE2>(1);
-            if (a_.qkMasked != nullptr && a_.qkRaw != nullptr)
+            if (a_.qkMasked != nullptr && (PairKkQk || a_.qkRaw != nullptr))
                 r_.template Fence<HardEvent::MTE3_V>(); // coeff即将覆盖预mask typed，先关闭末读。
             RowSolve32(c, count, slot, out);
             return;
