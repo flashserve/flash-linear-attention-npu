@@ -21,14 +21,19 @@ extern "C" __global__ __aicore__ void kda_gate_bwd_post(
         process.Process();                                                     \
     } while (0)
 
+    // Both gate post registrations use keys 1 and 3 on Arch22, including packed input.
     if (TILING_KEY_IS(1)) {
         RUN_GATE_POST(true, false);
+#if !defined(__NPU_ARCH__) || __NPU_ARCH__ != 2201
     } else if (TILING_KEY_IS(2)) {
         RUN_GATE_POST(true, true);
+#endif
     } else if (TILING_KEY_IS(3)) {
         RUN_GATE_POST(false, false);
+#if !defined(__NPU_ARCH__) || __NPU_ARCH__ != 2201
     } else if (TILING_KEY_IS(4)) {
         RUN_GATE_POST(false, true);
+#endif
     }
 
 #undef RUN_GATE_POST
