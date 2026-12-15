@@ -14,6 +14,7 @@
  */
 #include "op_common/log/log.h"
 #include "recurrent_kda.h"
+#include <string>
 
 #include "aclnn_kernels/common/op_error_check.h"
 #include "opdev/make_op_executor.h"
@@ -72,6 +73,10 @@ const std::array<const aclTensor *, 3> RecurrentKda(
                 useGateInKernel, useBetaSigmoidInKernel, allowNegEigval, safeGate, lowerBoundAttr,
                 stateVFirst));
     if (ret != ACLNN_SUCCESS) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "RecurrentKda", "ADD_TO_LAUNCHER_LIST_AICORE",
+            "failed to add RecurrentKda to the executor launcher list, actual status=" +
+                std::to_string(ret) + ", expected ACLNN_SUCCESS");
         return {nullptr, nullptr, nullptr};
     }
 
