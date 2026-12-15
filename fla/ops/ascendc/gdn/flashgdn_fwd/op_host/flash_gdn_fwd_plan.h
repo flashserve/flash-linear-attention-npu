@@ -194,8 +194,11 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
     if (!AppendRegion(end, t.qkRawOffset, qkBytes) ||
         !AppendRegion(end, t.gCumsumOffset, gateBytes) ||
         !AppendRegion(end, t.wOffset, vectorBytes) || !AppendRegion(end, t.uOffset, uBytes) ||
-        !AppendRegion(end, t.hOffset, hBytes) || !AppendRegion(end, t.vNewOffset, vectorBytes) ||
+        !AppendRegion(end, t.hOffset, hBytes) ||
         !AppendRegion(end, t.scratchOffset, t.scratchBytes)) return false;
+    // W 和 Vnew 都是连续 BF16 [B,Hv,T,128]。WH 读完本块 W 才发布 cube1Done；
+    // 同一块 V1 等该事件后写入 Vnew，此后 O 只读 Vnew。
+    t.vNewOffset = t.wOffset;
     t.aOffset = 0; // 未分配全域A，device仅使用真实私有x槽。
     t.userWorkspaceBytes = end;
     uint64_t totalWorkspace = 0;

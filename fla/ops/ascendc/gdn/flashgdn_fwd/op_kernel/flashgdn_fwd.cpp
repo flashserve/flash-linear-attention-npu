@@ -45,10 +45,12 @@ __aicore__ inline bool ValidContract(const __gm__ FlashGdnFwdTilingData &t)
         p.useQkNorm || p.useGate || p.useDtBias || p.useBetaSigmoid || p.allowNegEigval || p.useExp2 ||
         (!t.isVarlen && p.nt != (t.tokens / kChunkSize + (t.tokens % kChunkSize != 0)))) return false;
     // 紧凑 QH 与 BF16 递推槽共用本区，先校验除数和乘法上界，再计算地址。
-    if (t.hOffset % 512 || t.hOffset > t.vNewOffset || t.vNewOffset > t.scratchOffset ||
-        t.batch > (t.vNewOffset - t.hOffset) / sizeof(float) / kHeadDim / t.valueHeads / t.tokens) return false;
+    if (t.hOffset % 512 || t.hOffset > t.scratchOffset ||
+        t.vNewOffset != t.wOffset || t.wOffset > t.uOffset || t.uOffset > t.hOffset ||
+        t.batch > (t.uOffset - t.wOffset) / sizeof(uint16_t) / kHeadDim / t.valueHeads / t.tokens ||
+        t.batch > (t.scratchOffset - t.hOffset) / sizeof(float) / kHeadDim / t.valueHeads / t.tokens) return false;
     const uint64_t qhBytes = t.batch * t.valueHeads * t.tokens * kHeadDim * sizeof(float);
-    if (t.sequenceCount > (t.vNewOffset - t.hOffset - qhBytes) /
+    if (t.sequenceCount > (t.scratchOffset - t.hOffset - qhBytes) /
         sizeof(uint16_t) / kHeadDim / kHeadDim / t.valueHeads) return false;
     // 原生 H/O 的 task 计数为 uint32；逐项限界，避免乘积在检查前回绕。
     if (t.sequenceCount > UINT32_MAX / t.valueHeads ||
