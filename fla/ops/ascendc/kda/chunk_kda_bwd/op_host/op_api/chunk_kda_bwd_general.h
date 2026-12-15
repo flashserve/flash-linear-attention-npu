@@ -56,9 +56,8 @@ static aclnnStatus GeneralChunkKdaBwdGetWorkspaceSize(
         return invalid("state_v_first","KV256 recompute requires K-first state");
     if(T>INT64_MAX/B/H/256/16)return invalid("size","workspace size overflow");
     const auto data=v->GetDataType();
-    if(directKv256 ? (data!=DataType::DT_FLOAT16 && data!=DataType::DT_BF16 && data!=DataType::DT_FLOAT)
-                   : (data!=DataType::DT_FLOAT16 && data!=DataType::DT_BF16))
-        return invalid("v",directKv256?"KV256 requires FP16/BF16/FP32":"K=V=64/128 requires FP16 or BF16 in P0");
+    if (data != DataType::DT_FLOAT16 && data != DataType::DT_BF16 && data != DataType::DT_FLOAT)
+        return invalid("v","C64 requires FP16, BF16 or FP32");
     // V2 exports FP32 caches for extended C64 calls, even with low-precision
     // tokens. V1 and BF16 KV128 may still export model-dtype matrices.
     const auto cacheType = aqk->GetDataType();
