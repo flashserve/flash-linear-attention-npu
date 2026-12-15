@@ -512,8 +512,8 @@ private:
     }
 
     template <typename srcT>
-    __aicore__ inline void ZeroGapBlocksFloat(LocalTensor<float> &dst, uint32_t rows,
-                                              uint32_t realLen, uint32_t alignLen)
+    __aicore__ __attribute__((noinline)) void ZeroGapBlocksFloat(LocalTensor<float> &dst, uint32_t rows,
+                                                                 uint32_t realLen, uint32_t alignLen)
     {
         constexpr uint32_t epb = DATA_BLOCK_BYTES / sizeof(srcT);
         const uint32_t covered = Ceil(realLen, epb) * epb;
@@ -594,7 +594,7 @@ private:
         PipeBarrier<PIPE_V>();
     }
 
-    __aicore__ inline void SoftplusVec(LocalTensor<float> xBuf, uint32_t count)
+    __aicore__ __attribute__((noinline)) void SoftplusVec(LocalTensor<float> xBuf, uint32_t count)
     {
         LocalTensor<float> uBuf = broadTmpInUb[0];
         LocalTensor<float> loBuf = broadTmpInUb[count];
@@ -900,7 +900,10 @@ private:
             }
             PipeBarrier<PIPE_V>();
         } else {
-            const uint32_t alignedV = Ceil(curSingleV, STATE_TRANSPOSE_BLOCK) * STATE_TRANSPOSE_BLOCK;
+            const uint32_t alignedV =
+                ((curSingleV & (STATE_TRANSPOSE_BLOCK - 1)) == 0)
+                    ? curSingleV
+                    : (Ceil(curSingleV, STATE_TRANSPOSE_BLOCK) * STATE_TRANSPOSE_BLOCK);
             if (realK_ < alignK_) {
                 if constexpr (std::is_same<stateType, float32_t>()) {
                     Duplicate(stateLocal[realK_ * vStep_], 0.0f, (alignK_ - realK_) * vStep_);
@@ -915,7 +918,7 @@ private:
             TransposeKFirstToVFirst(stateTransposeLocal, stateLocal, alignedV);
             PipeBarrier<PIPE_V>();
             if constexpr (std::is_same<stateType, float32_t>()) {
-                DataCopy(stateInUb, stateTransposeLocal, alignK_ * curSingleV);
+                Adds(stateInUb, stateTransposeLocal, 0.0f, alignK_ * curSingleV);
             } else {
                 Cast(stateInUb, stateTransposeLocal, AscendC::RoundMode::CAST_NONE, alignK_ * curSingleV);
             }
@@ -1118,7 +1121,7 @@ private:
         attnOutQueue_.FreeTensor(attnLocal);
     }
 
-    __aicore__ inline void CopyEmptySequenceState(uint64_t batchIdx, uint64_t head)
+    __aicore__ __attribute__((noinline)) void CopyEmptySequenceState(uint64_t batchIdx, uint64_t head)
     {
         for (uint64_t v_i = 0; v_i < realV_; v_i += vStep_) {
             uint32_t curSingleV = v_i + vStep_ > realV_ ? realV_ - v_i : vStep_;
