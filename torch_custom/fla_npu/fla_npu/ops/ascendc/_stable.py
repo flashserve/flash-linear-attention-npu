@@ -2079,7 +2079,8 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
                 kg_out = torch.zeros(hm_k, dtype=torch.float32, device=q.device) if disable_recompute else None
                 vn_out = torch.zeros(hm_v, dtype=torch.float32, device=q.device) if disable_recompute else None
                 h_sh = (0, hv, rows, cols) if rank3 else (1, 0, hv, rows, cols)
-                h_out = torch.empty(h_sh, dtype=torch.float32, device=q.device) if (disable_recompute or return_intermediate_states) else None
+                h_dtype = q.dtype if (return_intermediate_states and not disable_recompute) else torch.float32
+                h_out = torch.empty(h_sh, dtype=h_dtype, device=q.device) if (disable_recompute or return_intermediate_states) else None
                 for name in ("q_hat_out", "k_hat_out", "q_rstd_out", "k_rstd_out", "beta_eff_out"):
                     if options[name] is not None:
                         options[name].zero_()
@@ -2409,7 +2410,10 @@ def _npu_chunk_kda_fwd_arch22(q, k, v, g, beta, scale, chunk_size=64, *,
         q_hat_out, k_hat_out, q_rstd_out, k_rstd_out, beta_eff_out,
         _current_stream_ptr(),
     )
-    return (*result, initial_state)
+    res = (*result, initial_state)
+    if return_intermediate_states and not disable_recompute and res[10] is not None and res[10].dtype != q.dtype:
+        res = (*res[:10], res[10].to(q.dtype), *res[11:])
+    return res
 
 
 def _npu_chunk_kda_fwd_base(q, k, v, g, beta, scale, chunk_size=64, *,
@@ -2583,7 +2587,10 @@ def _npu_chunk_kda_fwd_base(q, k, v, g, beta, scale, chunk_size=64, *,
     if svf_absorb and output_final_state and result[1] is not None:
         # 转回调用方期望的 V-first 布局;尾槽仍返回调用方自己的 initial_state。
         result = (result[0], result[1].transpose(-1, -2).contiguous(), *result[2:])
-    return (*result, caller_initial_state)
+    res = (*result, caller_initial_state)
+    if return_intermediate_states and not disable_recompute and res[10] is not None and res[10].dtype != q.dtype:
+        res = (*res[:10], res[10].to(q.dtype), *res[11:])
+    return res
 
 
 def npu_chunk_kda_bwd_finalize(
