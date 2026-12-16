@@ -2159,13 +2159,28 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
             absorb_svf = need_fast128 and bool(state_v_first)
             rows, cols = (kd, vd) if absorb_svf else ((vd, kd) if state_v_first else (kd, vd))
             sub_opts = dict(options)
-            q_in = q.repeat_interleave(g_rep, dim=head_axis).contiguous() if g_rep > 1 else q
-            k_in = k.repeat_interleave(g_rep, dim=head_axis).contiguous() if g_rep > 1 else k
-            if kd != target:
-                q_in = pad(q_in, (0, target - kd)).contiguous()
-                k_in = pad(k_in, (0, target - kd)).contiguous()
-            v_in = pad(v, (0, target - vd)).contiguous() if vd != target else v
-            g_in = pad(g, (0, target - kd)).contiguous() if kd != target else g
+            if g_rep > 1 and kd != target:
+                def _fwd_rep_pad(x):
+                    sh = list(x.shape)
+                    sh[head_axis:head_axis + 1] = [hk, g_rep]
+                    sh[-1] = target
+                    out = x.new_zeros(sh)
+                    out[..., :kd].copy_(x.unsqueeze(head_axis + 1))
+                    sh_flat = list(x.shape)
+                    sh_flat[head_axis] = hv
+                    sh_flat[-1] = target
+                    return out.view(sh_flat)
+
+                q_in = _fwd_rep_pad(q)
+                k_in = _fwd_rep_pad(k)
+            else:
+                q_in = q.repeat_interleave(g_rep, dim=head_axis) if g_rep > 1 else q
+                k_in = k.repeat_interleave(g_rep, dim=head_axis) if g_rep > 1 else k
+                if kd != target:
+                    q_in = pad(q_in, (0, target - kd))
+                    k_in = pad(k_in, (0, target - kd))
+            v_in = pad(v, (0, target - vd)) if vd != target else v
+            g_in = pad(g, (0, target - kd)) if kd != target else g
             a_log_in = (
                 torch.zeros(hv, dtype=torch.float32, device=q.device)
                 if (need_fast128 and A_log is None) else A_log
@@ -3436,38 +3451,53 @@ def _kda_bwd_arch22_launch(args, optimized=False):
                     if sub.get(st_name) is not None:
                         sub[st_name] = sub[st_name].transpose(-1, -2).contiguous()
                 rows, cols = kd, vd
-            if need_fast128:
+            if g_rep > 1:
+                def _bwd_rep_pad(x):
+                    src = x.transpose(-3, -2) if (has_norm and tm_layout) else x
+                    sh = list(src.shape)
+                    sh[head_axis:head_axis + 1] = [hk, g_rep]
+                    sh[-1] = target
+                    out = torch.zeros(
+                        sh, dtype=torch.bfloat16 if need_fast128 else x.dtype, device=x.device
+                    )
+                    out[..., :kd].copy_(src.unsqueeze(head_axis + 1))
+                    sh_flat = list(src.shape)
+                    sh_flat[head_axis] = hv
+                    sh_flat[-1] = target
+                    return out.view(sh_flat)
+
+                sub["q"] = _bwd_rep_pad(sub["q"])
+                sub["k"] = _bwd_rep_pad(sub["k"])
+                if has_norm:
+                    sub["q_rstd"] = None
+                    sub["k_rstd"] = None
+            elif need_fast128:
                 if sub["q"].dtype != torch.bfloat16:
                     sub["q"] = sub["q"].to(torch.bfloat16)
                 if sub["k"].dtype != torch.bfloat16:
                     sub["k"] = sub["k"].to(torch.bfloat16)
-            if g_rep > 1:
-                sub["q"] = sub["q"].repeat_interleave(g_rep, dim=q_head_axis).contiguous()
-                sub["k"] = sub["k"].repeat_interleave(g_rep, dim=q_head_axis).contiguous()
-                if has_norm:
-                    # Apply L2Norm Jacobian after GQA head reduction (matches general path).
-                    if tm_layout:
-                        sub["q"] = sub["q"].transpose(-3, -2).contiguous()
-                        sub["k"] = sub["k"].transpose(-3, -2).contiguous()
-                    sub["q_rstd"] = None
-                    sub["k_rstd"] = None
             if kd != target:
-                for name in ("q", "k", "gk", "w", "qg", "kg", "raw_g"):
+                pad_k_names = ("gk", "w", "qg", "kg", "raw_g") if g_rep > 1 else ("q", "k", "gk", "w", "qg", "kg", "raw_g")
+                for name in pad_k_names:
                     if sub.get(name) is not None:
-                        sub[name] = pad(sub[name], (0, target - kd)).contiguous()
+                        sub[name] = pad(sub[name], (0, target - kd))
                 sub["dt_bias"] = _kda_pad_dt_bias(sub.get("dt_bias"), hv, kd, target)
             if vd != target:
                 for name in ("v", "v_new", "d_o"):
                     if sub.get(name) is not None:
-                        sub[name] = pad(sub[name], (0, target - vd)).contiguous()
+                        sub[name] = pad(sub[name], (0, target - vd))
             if rows != target or cols != target:
                 for name in ("h", "initial_state", "dht"):
                     if sub.get(name) is not None:
-                        sub[name] = pad(sub[name], (0, target - cols, 0, target - rows)).contiguous()
+                        sub[name] = pad(sub[name], (0, target - cols, 0, target - rows))
             dq, dk, dv, db, dg, dh0, dA, dbias = _kda_bwd_arch22_launch(sub, optimized=optimized)
             if kd != target:
-                dq = None if dq is None else dq[..., :kd].contiguous()
-                dk = None if dk is None else dk[..., :kd].contiguous()
+                if g_rep == 1:
+                    dq = None if dq is None else dq[..., :kd].contiguous()
+                    dk = None if dk is None else dk[..., :kd].contiguous()
+                else:
+                    dq = None if dq is None else dq[..., :kd]
+                    dk = None if dk is None else dk[..., :kd]
                 dg = None if dg is None else dg[..., :kd].contiguous()
                 if dbias is not None and orig_bias_shape is not None:
                     dbias = _kda_crop_dt_bias(dbias, orig_bias_shape, hv, kd, target)
@@ -3477,15 +3507,13 @@ def _kda_bwd_arch22_launch(args, optimized=False):
                 v_dtype = args["v"].dtype
 
                 def _reduce_gqa(grad, hat_orig, rstd_orig):
-                    sh = list(grad.shape)
-                    sh[head_axis:head_axis + 1] = [hk, g_rep]
-                    g_sum = grad.reshape(sh).float().sum(dim=head_axis + 1)
+                    g_sum = grad.unflatten(head_axis, (hk, g_rep)).float().sum(dim=head_axis + 1)
                     if has_norm:
                         hat_f = (hat_orig.transpose(-3, -2) if tm_layout else hat_orig).float()
                         rstd_f = (rstd_orig.transpose(-2, -1) if tm_layout else rstd_orig).float().unsqueeze(-1)
                         dot = (g_sum * hat_f).sum(dim=-1, keepdim=True)
                         g_sum = (g_sum - dot * hat_f) * rstd_f
-                    return g_sum.to(v_dtype).contiguous()
+                    return g_sum.to(v_dtype)
 
                 dq = _reduce_gqa(dq, q_hat_orig, q_rstd_orig)
                 dk = _reduce_gqa(dk, k_hat_orig, k_rstd_orig)
