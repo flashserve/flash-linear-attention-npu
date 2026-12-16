@@ -26,11 +26,8 @@
 #include "opdev/tensor_view_utils.h"
 #include "acl/acl_rt.h"
 
-#include <cmath>
 #include <cstring>
 #include <limits>
-#include <locale>
-#include <sstream>
 #include <cstdio>
 #include <cstdarg>
 #include <utility>
@@ -97,15 +94,6 @@ std::string TensorDescription(const aclTensor *tensor)
     return result + "],dtype=" + ge::TypeUtils::DataTypeToSerialString(tensor->GetDataType());
 }
 
-std::string FormatLowerBound(double value)
-{
-    std::ostringstream stream;
-    stream.imbue(std::locale::classic());
-    stream.precision(std::numeric_limits<double>::max_digits10);
-    stream << value;
-    return stream.str();
-}
-
 void ReportInvalid(const RecurrentKdaParams &params, const char *name, const char *format, ...)
 {
     char expected[768];
@@ -131,7 +119,7 @@ void ReportInvalid(const RecurrentKdaParams &params, const char *name, const cha
         "; use_beta_sigmoid_in_kernel=" + std::to_string(params.useBetaSigmoidInKernel) +
         "; allow_neg_eigval=" + std::to_string(params.allowNegEigval) +
         "; safe_gate=" + std::to_string(params.safeGate) +
-        "; lower_bound=" + FormatLowerBound(params.lowerBound) +
+        "; lower_bound=" + std::to_string(params.lowerBound) +
         "; state_v_first=" + std::to_string(params.stateVFirst);
     OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("aclnnRecurrentKda", name, reason);
 }
@@ -476,19 +464,6 @@ bool CheckShape(const RecurrentKdaParams &params, RecurrentKdaLayout layout, boo
             ReportInvalid(params, "dt_bias", "npu_recurrent_kda: dt_bias must be float32 with shape [HV*K] or [HV,K].");
             return false;
         }
-    }
-    const double maxFloat = static_cast<double>(std::numeric_limits<float>::max());
-    if (!std::isfinite(params.scale) || std::fabs(params.scale) > maxFloat) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "scale",
-            std::to_string(params.scale), "must be a finite FP32 value");
-        return false;
-    }
-    if (params.safeGate && (!(params.lowerBound >= -5.0 && params.lowerBound < 0.0) ||
-                            static_cast<float>(params.lowerBound) == 0.0f)) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "lower_bound",
-            FormatLowerBound(params.lowerBound),
-            "must be in [-5, 0) and remain negative in FP32 when safe_gate=True");
-        return false;
     }
     return true;
 }

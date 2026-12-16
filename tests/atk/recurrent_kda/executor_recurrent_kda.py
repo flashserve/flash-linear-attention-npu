@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import ctypes
 import math
 import sys
 from pathlib import Path
@@ -125,8 +124,6 @@ def recurrent_kda_reference(
     total_tokens, h, dk = q_flat.shape
     _, hv, dv = v_flat.shape
     scale = (dk ** -0.5) if scale is None else scale
-    if not math.isfinite(scale) or abs(scale) > torch.finfo(torch.float32).max:
-        raise ValueError("scale must be a finite FP32 value")
 
     if use_qk_l2norm_in_kernel:
         q_flat = q_flat / torch.sqrt((q_flat * q_flat).sum(dim=-1, keepdim=True) + 1e-6)
@@ -141,8 +138,6 @@ def recurrent_kda_reference(
             gate = gate + dt_bias.to(work_dtype).reshape(hv, dk).unsqueeze(0)
         exp_a = torch.exp(A_log.to(work_dtype)).reshape(1, hv, 1)
         if safe_gate:
-            if not (-5.0 <= lower_bound < 0.0) or ctypes.c_float(lower_bound).value == 0.0:
-                raise ValueError("lower_bound must be in [-5, 0) and remain negative in FP32 when safe_gate=True")
             gate = lower_bound * torch.sigmoid(exp_a * gate)
         else:
             gate = -exp_a * F.softplus(gate)

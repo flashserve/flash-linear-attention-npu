@@ -60,7 +60,7 @@ TND：`T/H_k/H_v/K/V`）均须 ≥ 1，`initial_state` 的 `state_capacity` 维�
 | `use_beta_sigmoid_in_kernel` | bool | `false` | `{false, true}` | 是否在 kernel 内计算 `sigmoid(beta)` |
 | `allow_neg_eigval` | bool | `false` | `{false, true}` | beta sigmoid 后是否乘 2 |
 | `safe_gate` | bool | `false` | `{false, true}` | raw gate 的 safe 分支 |
-| `lower_bound` | float? | `-5.0` | `safe_gate=True` 时在 `[-5,0)` 内且转为 FP32 后仍为负数 | safe gate 下界 |
+| `lower_bound` | float? | `-5.0` | `safe_gate=True` 时推荐 `[-5, 0)`，有限值超出推荐范围仅告警 | safe gate 下界 |
 | `state_v_first` | bool | `false` | `{false, true}` | true 为 `[state_capacity,H_v,V,K]`，false 为 `[state_capacity,H_v,K,V]` |
 
 ## 3. aclnn API
@@ -239,7 +239,6 @@ A6 的 V=256 在 arch92 engine 内按 128 切片串行处理。
 - 仅支持 `layout="BSND"` 和 `layout="TND"`。ACLNN `layout=nullptr` 返回
   `161002`（`ACLNN_ERR_PARAM_INVALID`）。
 - `use_gate_in_kernel=false` 时 `A_log/dt_bias/safe_gate` 必须为空或 false。
-- `scale` 必须为有限 FP32 浮点数（禁止 `NaN`、`±Inf` 以及转为 FP32 后溢出的值）；`safe_gate=true` 时 `lower_bound` 须位于 `[-5, 0)` 且转换为 FP32 后仍为负数。
 
 ## 8. 异常与返回码
 
@@ -247,7 +246,7 @@ A6 的 V=256 在 arch92 engine 内按 128 切片串行处理。
 | --- | --- |
 | workspaceSize 或 executor 为空 | `ACLNN_ERR_PARAM_NULLPTR` |
 | 必选 tensor 为空 | `ACLNN_ERR_PARAM_NULLPTR` |
-| rank/shape/dtype/layout、属性取值（如非有限 `scale`、`safe_gate=true` 时越界、非有限或转为 FP32 后为零的 `lower_bound`）或属性组合非法 | `ACLNN_ERR_PARAM_INVALID` |
+| rank/shape/dtype/layout 或属性组合非法 | `ACLNN_ERR_PARAM_INVALID` |
 | shape 含 0 维（空 tensor） | `ACLNN_ERR_PARAM_INVALID`（`161002`） |
 | 内部 tensor 创建或 L0 调用失败 | `ACLNN_ERR_INNER_NULLPTR` |
 | Python 输入不是 NPU tensor 或 runtime/op_api 未加载 | `RuntimeError` |
