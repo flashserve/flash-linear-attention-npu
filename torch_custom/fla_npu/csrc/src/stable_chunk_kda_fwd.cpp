@@ -153,18 +153,9 @@ run_npu_chunk_kda_fwd(
     out_h = allocate_sizes(h_sizes, q_dtype, q_meta);
   }
 
-  bool cu_strictly_increasing = true;
-  for (size_t idx = 0; idx + 1 < cu.size(); ++idx) {
-    if (cu[idx] >= cu[idx + 1]) {
-      cu_strictly_increasing = false;
-      break;
-    }
-  }
-  // Prefer the V2 entry for supported inputs. Its chunk64 path requires
-  // nonempty sequences, while its chunk32 fused path allows empty sequences.
   const bool use_v2 =
       q_meta.scalar_type == kBFloat16 && k_dim == 128 && v_dim == 128 &&
-      (chunk_size == 32 || (chunk_size == 64 && cu_strictly_increasing));
+      (chunk_size == 32 || chunk_size == 64);
 
   if (chunk_size == 32 && wants_saved) {
     throw std::runtime_error(
