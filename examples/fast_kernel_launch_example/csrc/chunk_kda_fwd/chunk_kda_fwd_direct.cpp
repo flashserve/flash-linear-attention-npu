@@ -7,6 +7,13 @@
  * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
  */
 
+// Match the target-specific options of the existing Prepare and Finalize kernels.
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+#define CHUNK_KDA_PREPARE_RUNTIME_KEYS 1
+#elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#define ENABLE_CV_COMM_VIA_SSBUF true
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -148,9 +155,9 @@ uint64_t AlignUp(uint64_t value)
 struct LaunchPlan {
     DirectKdaTilingData direct{};
     KdaPrepare::PrepareKernelArgs prepare{};
-    GDN::FwdHKernelArgs recurrent{};
+    GDN::FwdHKernelArgs fwdH{};
     KdaFinalize::FinalizeArgs finalize{};
-    uint32_t recurrentBlocks = 0;
+    uint32_t fwdHBlocks = 0;
     bool gateFp32 = false;
     bool betaFp32 = false;
     bool arch22 = false;
@@ -197,11 +204,15 @@ void LaunchMode(const PrepareKernelArgs &args, aclrtStream stream)
 }
 
 template <typename G, typename B, uint32_t Norm, uint32_t Gate>
-void LaunchGate(const PrepareKernelArgs &args, aclrtStream stream)
+void LaunchGate(const LaunchPlan &plan, aclrtStream stream)
 {
-#if defined(CHUNK_KDA_PREPARE_RUNTIME_KEYS)
-    PrepareKernel<G, B, Norm, Gate><<<args.tiling.usedCoreNum, nullptr, stream>>>(args);
-#else
+    const auto &args = plan.prepare;
+    // __NPU_ARCH__ is only defined during device compilation. The host uses the queried architecture.
+    if (plan.arch22) {
+        PrepareKernel<G, B, Norm, Gate><<<args.tiling.usedCoreNum, nullptr, stream>>>(args);
+        return;
+    }
+#if !defined(CHUNK_KDA_PREPARE_RUNTIME_KEYS)
     using Launcher = void (*)(const PrepareKernelArgs &, aclrtStream);
     static constexpr Launcher launch[3][2] = {
         {LaunchMode<G, B, Norm, Gate, 0, false>, LaunchMode<G, B, Norm, Gate, 0, true>},
@@ -213,29 +224,29 @@ void LaunchGate(const PrepareKernelArgs &args, aclrtStream stream)
 }
 
 template <typename G, typename B, uint32_t Norm>
-void LaunchNorm(const PrepareKernelArgs &args, aclrtStream stream)
+void LaunchNorm(const LaunchPlan &plan, aclrtStream stream)
 {
-    switch (args.tiling.gateMode) {
+    switch (plan.prepare.tiling.gateMode) {
         case CHUNK_KDA_FWD_PREPARE_GATE_SOFTPLUS:
-            return LaunchGate<G, B, Norm, CHUNK_KDA_FWD_PREPARE_GATE_SOFTPLUS>(args, stream);
+            return LaunchGate<G, B, Norm, CHUNK_KDA_FWD_PREPARE_GATE_SOFTPLUS>(plan, stream);
         case CHUNK_KDA_FWD_PREPARE_GATE_SAFE_SIGMOID:
-            return LaunchGate<G, B, Norm, CHUNK_KDA_FWD_PREPARE_GATE_SAFE_SIGMOID>(args, stream);
+            return LaunchGate<G, B, Norm, CHUNK_KDA_FWD_PREPARE_GATE_SAFE_SIGMOID>(plan, stream);
         default:
-            return LaunchGate<G, B, Norm, CHUNK_KDA_FWD_PREPARE_GATE_PRECOMPUTED_STEP>(args, stream);
+            return LaunchGate<G, B, Norm, CHUNK_KDA_FWD_PREPARE_GATE_PRECOMPUTED_STEP>(plan, stream);
     }
 }
 
 template <typename G, typename B>
-void LaunchTypedPrepare(const PrepareKernelArgs &args, aclrtStream stream)
+void LaunchTypedPrepare(const LaunchPlan &plan, aclrtStream stream)
 {
-    if (args.tiling.normMode == CHUNK_KDA_FWD_PREPARE_NORM_L2) {
-        return LaunchNorm<G, B, CHUNK_KDA_FWD_PREPARE_NORM_L2>(args, stream);
+    if (plan.prepare.tiling.normMode == CHUNK_KDA_FWD_PREPARE_NORM_L2) {
+        return LaunchNorm<G, B, CHUNK_KDA_FWD_PREPARE_NORM_L2>(plan, stream);
     }
-    LaunchNorm<G, B, CHUNK_KDA_FWD_PREPARE_NORM_IDENTITY>(args, stream);
+    LaunchNorm<G, B, CHUNK_KDA_FWD_PREPARE_NORM_IDENTITY>(plan, stream);
 }
 
 template <bool StoreFinal, bool DenseT16, bool StateVFirst, bool Exp2>
-__global__ __aicore__ void KdaRecurrentKernel(GDN::FwdHKernelArgs args)
+__global__ __aicore__ void KdaFwdHKernel(GDN::FwdHKernelArgs args)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     AscendC::SetSysWorkspaceForce(args.workspace);
@@ -266,22 +277,22 @@ __global__ __aicore__ void KdaRecurrentKernel(GDN::FwdHKernelArgs args)
 }
 
 template <bool StoreFinal, bool DenseT16, bool Exp2>
-void LaunchStateLayout(const LaunchPlan &plan, aclrtStream stream)
+void LaunchFwdHLayout(const LaunchPlan &plan, aclrtStream stream)
 {
     if (plan.finalize.tiling.stateVFirst) {
-        KdaRecurrentKernel<StoreFinal, DenseT16, true, Exp2><<<plan.recurrentBlocks, nullptr, stream>>>(plan.recurrent);
+        KdaFwdHKernel<StoreFinal, DenseT16, true, Exp2><<<plan.fwdHBlocks, nullptr, stream>>>(plan.fwdH);
     } else {
-        KdaRecurrentKernel<StoreFinal, DenseT16, false, Exp2><<<plan.recurrentBlocks, nullptr, stream>>>(plan.recurrent);
+        KdaFwdHKernel<StoreFinal, DenseT16, false, Exp2><<<plan.fwdHBlocks, nullptr, stream>>>(plan.fwdH);
     }
 }
 
 template <bool StoreFinal, bool Exp2>
-void LaunchState(const LaunchPlan &plan, aclrtStream stream)
+void LaunchFwdHTile(const LaunchPlan &plan, aclrtStream stream)
 {
     if (plan.denseT16) {
-        return LaunchStateLayout<StoreFinal, true, Exp2>(plan, stream);
+        return LaunchFwdHLayout<StoreFinal, true, Exp2>(plan, stream);
     }
-    LaunchStateLayout<StoreFinal, false, Exp2>(plan, stream);
+    LaunchFwdHLayout<StoreFinal, false, Exp2>(plan, stream);
 }
 
 __global__ __aicore__ void KdaFinalizeKernel(KdaFinalize::FinalizeArgs args)
@@ -296,13 +307,13 @@ __global__ __aicore__ void KdaFinalizeMoverKernel(KdaFinalize::FinalizeArgs args
     KdaFinalize::DispatchFinalize<true>(args);
 }
 
-void LaunchRecurrent(const LaunchPlan &plan, aclrtStream stream)
+void LaunchFwdH(const LaunchPlan &plan, aclrtStream stream)
 {
-    const bool storeFinal = plan.recurrent.tiling.storeFinalState;
+    const bool storeFinal = plan.fwdH.tiling.storeFinalState;
     if (plan.prepare.tiling.useExp2) {
-        return storeFinal ? LaunchState<true, true>(plan, stream) : LaunchState<false, true>(plan, stream);
+        return storeFinal ? LaunchFwdHTile<true, true>(plan, stream) : LaunchFwdHTile<false, true>(plan, stream);
     }
-    return storeFinal ? LaunchState<true, false>(plan, stream) : LaunchState<false, false>(plan, stream);
+    return storeFinal ? LaunchFwdHTile<true, false>(plan, stream) : LaunchFwdHTile<false, false>(plan, stream);
 }
 
 void LaunchFinalize(const LaunchPlan &plan, aclrtStream stream)
@@ -317,15 +328,14 @@ void LaunchFinalize(const LaunchPlan &plan, aclrtStream stream)
 
 void LaunchThreeStages(const LaunchPlan &plan, aclrtStream stream)
 {
-    const auto &p = plan.prepare;
     if (plan.gateFp32) {
-        plan.betaFp32 ? LaunchTypedPrepare<float, float>(p, stream)
-                      : LaunchTypedPrepare<float, bfloat16_t>(p, stream);
+        plan.betaFp32 ? LaunchTypedPrepare<float, float>(plan, stream)
+                      : LaunchTypedPrepare<float, bfloat16_t>(plan, stream);
     } else {
-        plan.betaFp32 ? LaunchTypedPrepare<bfloat16_t, float>(p, stream)
-                      : LaunchTypedPrepare<bfloat16_t, bfloat16_t>(p, stream);
+        plan.betaFp32 ? LaunchTypedPrepare<bfloat16_t, float>(plan, stream)
+                      : LaunchTypedPrepare<bfloat16_t, bfloat16_t>(plan, stream);
     }
-    LaunchRecurrent(plan, stream);
+    LaunchFwdH(plan, stream);
     LaunchFinalize(plan, stream);
 }
 
@@ -402,14 +412,14 @@ template <typename T, typename BetaT = float>
 void LaunchStages(const LaunchPlan &plan, aclrtStream stream)
 {
     const auto &p = plan.prepare;
-    const auto &r = plan.recurrent;
+    const auto &fwdH = plan.fwdH;
     const auto &f = plan.finalize;
     const auto &tiling = plan.direct;
     const auto blocks = tiling.prepareUsedCoreNum;
-    KdaForward::ChunkKdaFwdAddresses addr{p.gk, r.finalState, p.w, p.u, p.qg, p.kg, r.vNew, r.h};
+    KdaForward::ChunkKdaFwdAddresses addr{p.gk, fwdH.finalState, p.w, p.u, p.qg, p.kg, fwdH.vNew, fwdH.h};
     const auto prepare = [&](auto safeGate) {
         ChunkKdaPrepareDirectKernel<decltype(safeGate)::value, T, BetaT><<<blocks, nullptr, stream>>>(
-            p.q, p.k, p.v, p.rawGate, p.beta, p.aLog, p.dtBias, r.initialState, p.cuSeqlens,
+            p.q, p.k, p.v, p.rawGate, p.beta, p.aLog, p.dtBias, fwdH.initialState, p.cuSeqlens,
             p.chunkIndices, p.aqk, p.akk, f.attnOut, addr, p.workspace, tiling);
     };
     if (tiling.safeGate) {
@@ -421,9 +431,9 @@ void LaunchStages(const LaunchPlan &plan, aclrtStream stream)
         return;
     }
     ChunkKdaFwdHDirectKernel<T><<<blocks, nullptr, stream>>>(
-        r.initialState, p.cuSeqlens, p.chunkIndices, addr, p.workspace, tiling);
+        fwdH.initialState, p.cuSeqlens, p.chunkIndices, addr, p.workspace, tiling);
     ChunkKdaOutputDirectKernel<T, BetaT><<<blocks, nullptr, stream>>>(
-        p.q, p.k, p.v, p.gk, p.beta, r.initialState, f, p.workspace, tiling);
+        p.q, p.k, p.v, p.gk, p.beta, fwdH.initialState, f, p.workspace, tiling);
 }
 
 std::vector<int64_t> OutputShape(const Shape &shape, std::initializer_list<int64_t> dims)
@@ -467,8 +477,8 @@ void SetFwdHInputs(Context &ctx, const Shape &shape, const LaunchPlan &plan, uin
     ctx.shapeBatchDim = shape.batch;
     ctx.hasCuSeqlens = !shape.counts.empty();
     ctx.cuSeqlensDim0 = ctx.hasCuSeqlens ? shape.sequences + 1 : 0;
-    ctx.useInitialState = plan.recurrent.tiling.useInitialState;
-    ctx.storeFinalState = plan.recurrent.tiling.storeFinalState;
+    ctx.useInitialState = plan.fwdH.tiling.useInitialState;
+    ctx.storeFinalState = plan.fwdH.tiling.storeFinalState;
     ctx.chunkSize = CHUNK;
     ctx.aicCoreNum = cores;
 }
@@ -525,8 +535,8 @@ size_t BuildDirectSchedule(const Shape &shape, LaunchPlan &plan, uint32_t blockD
     tiling.chunkSize = CHUNK;
     tiling.totalChunks = shape.chunks;
     tiling.scale = plan.prepare.tiling.scale;
-    tiling.hasInitialState = plan.recurrent.tiling.useInitialState;
-    tiling.storeFinalState = plan.recurrent.tiling.storeFinalState;
+    tiling.hasInitialState = plan.fwdH.tiling.useInitialState;
+    tiling.storeFinalState = plan.fwdH.tiling.storeFinalState;
     tiling.gateUsedCoreNum = 2 * blockDim;
     tiling.storeQG = true;
     const auto config = optiling::arch35::ConfigureChunkKdaFwdArch35(
@@ -668,25 +678,25 @@ size_t BuildSchedule(Shape &shape, LaunchPlan &plan, uint32_t cores, size_t sys)
     }
     ChunkFwdHPlainTilingData ht{};
     size_t hBytes = 0;
-    ChunkFwdHTilingProcessor(hc).Process(ht, plan.recurrentBlocks, hBytes);
-    auto &r = plan.recurrent.tiling;
-    r.batch = ht.batch;
-    r.seqlen = ht.seqlen;
-    r.kNumHead = ht.kNumHead;
-    r.vNumHead = ht.vNumHead;
-    r.kHeadDim = ht.kHeadDim;
-    r.vHeadDim = ht.vHeadDim;
-    r.chunkSize = ht.chunkSize;
-    r.shapeBatch = ht.shapeBatch;
-    r.tokenBatch = ht.tokenBatch;
-    r.vWorkspaceOffset = ht.vWorkspaceOffset;
-    r.vUpdateWorkspaceOffset = ht.vUpdateWorkspaceOffset;
-    r.kDecayWorkspaceOffset = ht.kDecayWorkspaceOffset;
-    r.hWorkspaceOffset = ht.hWorkspaceOffset;
-    r.isVariedLen = varlen;
-    r.coreBoundCount = ht.coreBoundCount;
+    ChunkFwdHTilingProcessor(hc).Process(ht, plan.fwdHBlocks, hBytes);
+    auto &fwdH = plan.fwdH.tiling;
+    fwdH.batch = ht.batch;
+    fwdH.seqlen = ht.seqlen;
+    fwdH.kNumHead = ht.kNumHead;
+    fwdH.vNumHead = ht.vNumHead;
+    fwdH.kHeadDim = ht.kHeadDim;
+    fwdH.vHeadDim = ht.vHeadDim;
+    fwdH.chunkSize = ht.chunkSize;
+    fwdH.shapeBatch = ht.shapeBatch;
+    fwdH.tokenBatch = ht.tokenBatch;
+    fwdH.vWorkspaceOffset = ht.vWorkspaceOffset;
+    fwdH.vUpdateWorkspaceOffset = ht.vUpdateWorkspaceOffset;
+    fwdH.kDecayWorkspaceOffset = ht.kDecayWorkspaceOffset;
+    fwdH.hWorkspaceOffset = ht.hWorkspaceOffset;
+    fwdH.isVariedLen = varlen;
+    fwdH.coreBoundCount = ht.coreBoundCount;
     shape.metadata.insert(shape.metadata.end(), ht.coreTaskBounds, ht.coreTaskBounds + ht.coreBoundCount);
-    plan.denseT16 = arch22 && !varlen && shape.batch * shape.hv <= 2 * plan.recurrentBlocks;
+    plan.denseT16 = arch22 && !varlen && shape.batch * shape.hv <= 2 * plan.fwdHBlocks;
 
     ChunkKdaFwdFinalizeSchedule fs{};
     TORCH_CHECK(ChunkKdaFwdFinalizeTilingProcessor(fc).Process(fs), "chunk_kda_fwd_direct: invalid Finalize schedule");
@@ -798,7 +808,7 @@ Result ChunkKdaFwdDirect(const at::Tensor &q, const at::Tensor &k, const at::Ten
         const bool varlen = !shape.counts.empty();
         LaunchPlan plan{};
         auto &p = plan.prepare;
-        auto &r = plan.recurrent;
+        auto &fwdH = plan.fwdH;
         auto &f = plan.finalize;
         plan.arch22 = platform->GetCurNpuArch() == NpuArch::DAV_2201;
         plan.gateFp32 = g.scalar_type() == at::kFloat;
@@ -806,8 +816,8 @@ Result ChunkKdaFwdDirect(const at::Tensor &q, const at::Tensor &k, const at::Ten
         p.tiling.scale = scale;
         p.tiling.lowerBound = plan.direct.lowerBound = lower;
         p.tiling.hasDtBias = plan.direct.hasDtBias = dtBias.has_value();
-        r.tiling.useInitialState = initial.has_value();
-        r.tiling.storeFinalState = storeFinal;
+        fwdH.tiling.useInitialState = initial.has_value();
+        fwdH.tiling.storeFinalState = storeFinal;
         p.tiling.batch = f.tiling.batch = shape.batch;
         plan.direct.seqNum = p.tiling.seqNum = f.tiling.seqNum = shape.sequences;
         p.tiling.seqLen = f.tiling.seqLen = shape.tokens;
@@ -841,7 +851,7 @@ Result ChunkKdaFwdDirect(const at::Tensor &q, const at::Tensor &k, const at::Ten
             // On A2 mixing these with longer chains can corrupt h and vNew.
             // Finalize overwrites the temporary state in out on the same stream.
             if (plan.arch22 && !initial && !storeFinal && minChunks == 1 && shape.chunks > shape.sequences) {
-                r.tiling.storeFinalState = true;
+                fwdH.tiling.storeFinalState = true;
                 const size_t stateBytes = shape.sequences * shape.hv * DIM * DIM * sizeof(float);
                 final = out.nbytes() >= stateBytes ? out : at::empty(stateShape, q.options().dtype(at::kFloat));
             }
@@ -850,12 +860,13 @@ Result ChunkKdaFwdDirect(const at::Tensor &q, const at::Tensor &k, const at::Ten
         auto workspace = at::empty({static_cast<int64_t>(bytes)}, q.options().dtype(at::kByte));
         auto metadata = CopyMetadata(shape, q.device());
         if (varlen) {
-            p.cuSeqlens = r.cuSeqlens = f.cuSeqlens = Ptr(metadata);
-            p.chunkIndices = r.chunkIndices = f.chunkIndices = Ptr(metadata) + (shape.sequences + 1) * sizeof(int64_t);
+            p.cuSeqlens = fwdH.cuSeqlens = f.cuSeqlens = Ptr(metadata);
+            p.chunkIndices = fwdH.chunkIndices = f.chunkIndices =
+                Ptr(metadata) + (shape.sequences + 1) * sizeof(int64_t);
         }
-        if (r.tiling.coreBoundCount) {
-            r.tiling.coreBoundsGm = metadata.data_ptr<int64_t>() +
-                                    (varlen ? shape.sequences + 1 + shape.chunks * 2 : 0);
+        if (fwdH.tiling.coreBoundCount) {
+            fwdH.tiling.coreBoundsGm = metadata.data_ptr<int64_t>() +
+                                       (varlen ? shape.sequences + 1 + shape.chunks * 2 : 0);
         }
 
         // The original kernels require packed inputs and beta in head-major order.
@@ -890,19 +901,19 @@ Result ChunkKdaFwdDirect(const at::Tensor &q, const at::Tensor &k, const at::Ten
         p.kRstd = Ptr(kRstd);
         p.betaEff = Ptr(betaEff);
         p.workspace = Ptr(workspace);
-        r.k = p.kg;
-        r.w = p.w;
-        r.u = p.u;
-        r.gk = p.gk;
-        r.initialState = Ptr(state);
-        r.h = Ptr(h);
-        r.vNew = Ptr(vNew);
-        r.finalState = Ptr(final);
-        r.workspace = p.workspace;
+        fwdH.k = p.kg;
+        fwdH.w = p.w;
+        fwdH.u = p.u;
+        fwdH.gk = p.gk;
+        fwdH.initialState = Ptr(state);
+        fwdH.h = Ptr(h);
+        fwdH.vNew = Ptr(vNew);
+        fwdH.finalState = Ptr(final);
+        fwdH.workspace = p.workspace;
         f.qgScaled = p.qgScaled;
         f.aqk = p.aqk;
-        f.vNew = r.vNew;
-        f.h = r.h;
+        f.vNew = fwdH.vNew;
+        f.h = fwdH.h;
         f.attnOut = Ptr(out);
 
         // Keep storage alive while torch_npu queues the launches on the caller's stream.
