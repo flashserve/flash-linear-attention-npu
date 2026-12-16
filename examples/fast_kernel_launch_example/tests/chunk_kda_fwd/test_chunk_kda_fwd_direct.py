@@ -1,10 +1,11 @@
 # Copyright (c) 2026 Tianjin University, Ltd.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Compare every returned tensor with the public Python KDA entry point."""
+"""Compare all direct KDA results with the Python stage APIs or the auto-routed Python API."""
 
 import argparse
 import json
+import os
 import statistics
 import sys
 import time
@@ -51,7 +52,12 @@ def test_chunk_kda_fwd_direct_matches_aclnn(dtype, safe_gate):
         layout="BNSD", initial_state=initial_state, output_final_state=True,
         disable_recompute=True, return_intermediate_states=True, safe_gate=safe_gate,
     )
-    compare(args, kwargs)
+    if dtype == torch.float16 or safe_gate:
+        error = "q must be.*BFloat16" if dtype == torch.float16 else "safe_gate requires use_gate_in_kernel"
+        with pytest.raises(RuntimeError, match=error):
+            DIRECT(*args, **kwargs)
+    else:
+        compare(args, kwargs)
 
 
 def make_inputs(hk, hv, lengths, layout, dtypes, gate, seed, *, batch=1, save=True,
@@ -93,13 +99,59 @@ def make_inputs(hk, hv, lengths, layout, dtypes, gate, seed, *, batch=1, save=Tr
     return args, kwargs
 
 
-def compare(args, kwargs):
+def three_stage_reference(q, k, v, g, beta, scale, chunk_size=64, *, layout="BSND", cu_seqlens=None,
+                          chunk_indices=None, initial_state=None, output_final_state=False,
+                          return_intermediate_states=False, state_v_first=False, disable_recompute=False,
+                          **options):
+    """Call the same three public Python operators without the fused API's automatic routing."""
+    saved = [options.pop(name, None) for name in SAVED]
+    metadata = dict(cu_seqlens=cu_seqlens, chunk_indices=chunk_indices)
+    mode = "save" if disable_recompute or any(x is not None for x in saved) else "forward"
+    gk, aqk, akk, w, u, qg, kg, scaled, *aux = ascendc.chunk_kda_fwd_prepare(
+        q, k, v, g, beta, scale, chunk_size, layout=layout, backward_mode=mode, **metadata, **options)
+    assert len(aux) == len(saved)
+    for dst, src in zip(saved, aux):
+        if dst is not None:
+            assert dst.shape == src.shape and dst.dtype == src.dtype
+            dst.copy_(src)
+
+    # FwdH uses a batch dimension even for packed sequences.
+    packed = q.ndim == 3
+
+    def rank4(x):
+        return x.unsqueeze(0) if packed else x
+
+    use_exp2 = options.get("use_exp2")
+    h, v_new, final = ascendc.chunk_fwd_h(
+        rank4(kg), rank4(w), rank4(u), gk=rank4(gk), initial_state=initial_state,
+        output_final_state=output_final_state, chunk_size=chunk_size, use_exp2=True if use_exp2 is None else use_exp2,
+        state_v_first=state_v_first, **metadata)
+    out = ascendc.chunk_kda_fwd_finalize(
+        scaled, aqk, v_new, h, output_layout="TND" if packed else "BSND", state_v_first=state_v_first, **metadata)
+    if packed:
+        v_new, h = v_new.squeeze(0), h.squeeze(0)
+    if not disable_recompute:
+        w = u = qg = kg = v_new = None
+        if not return_intermediate_states:
+            h = None
+        if options.get("use_gate_in_kernel", False):
+            gk = None
+    return out, final, gk, aqk, akk, w, u, qg, kg, v_new, h, initial_state
+
+
+# Replay the same test matrix against either Python reference. The direct op has no route switch.
+REFERENCE = {"stages": three_stage_reference, "public": ascendc.chunk_kda_fwd}[os.getenv("KDA_TEST_REFERENCE", "stages")]
+
+
+def compare(args, kwargs, reference=None):
+    if reference is None:
+        reference = REFERENCE
     initial = kwargs["initial_state"]
     reference_kwargs = dict(kwargs, initial_state=initial.clone() if initial is not None else None)
     saved = [name for name in SAVED if kwargs.get(name) is not None]
     for name in saved:
         reference_kwargs[name] = torch.full_like(kwargs[name], float("nan"))
-    expected = ascendc.chunk_kda_fwd(*args, **reference_kwargs)
+    expected = reference(*args, **reference_kwargs)
     actual = DIRECT(*args, **kwargs)
     assert len(actual) == len(expected) == len(NAMES)
     if initial is not None:
@@ -149,10 +201,15 @@ def test_grouped_heads(ratio, dtypes, gate, layout, lengths):
 
 
 @pytest.mark.parametrize("initial,final,save,states,v_first", product((False, True), repeat=5))
-@pytest.mark.parametrize("lengths", [[1], [0, 63, 0, 1, 65], [2049, 27, 63, 5]])
+@pytest.mark.parametrize("lengths", [[1], [0, 63, 0, 1, 65], [2049, 27, 63, 5], [1, 63, 1, 1, 65]])
 def test_optional_outputs(lengths, initial, final, save, states, v_first):
-    compare(*make_inputs(2, 4, lengths, "BSND", (FP32, BF16), "softplus", 2027,
-                         initial=initial, final=final, save=save, states=states, v_first=v_first))
+    args, kwargs = make_inputs(2, 4, lengths, "BSND", (FP32, BF16), "softplus", 2027,
+                               initial=initial, final=final, save=save, states=states, v_first=v_first)
+    if 0 in lengths:
+        with pytest.raises(RuntimeError, match="cu_seqlens must be strictly increasing"):
+            DIRECT(*args, **kwargs)
+    else:
+        compare(args, kwargs)
 
 
 @pytest.mark.parametrize("dtypes", DTYPES)
@@ -167,10 +224,10 @@ def test_dense_head_reuse(t):
     # HV=32 forces a second head on some A5 cores. All rows of the
     # previous head's final chunk must survive that transition.
     args, kwargs = make_inputs(2, 32, [t], "BNSD", (BF16, BF16), "step", 2044)
-    expected = ascendc.chunk_kda_fwd(*args, **kwargs)
+    expected = REFERENCE(*args, **kwargs)
     errors = []
     for repeat in range(3):
-        for path, op in (("python", ascendc.chunk_kda_fwd), ("direct", DIRECT)):
+        for path, op in (("python", REFERENCE), ("direct", DIRECT)):
             actual = op(*args, **kwargs)
             assert len(actual) == len(expected) == len(NAMES)
             for name, x, y in zip(NAMES, actual, expected):
@@ -186,7 +243,7 @@ def test_dense_head_reuse(t):
 @pytest.mark.parametrize("dtypes", DTYPES)
 @pytest.mark.parametrize("output", ["forward", "save", "aux"])
 def test_three_stage_switches(norm, beta_mode, exp2, gate, dtypes, output):
-    # Non-default epsilon selects V2 even for a small test with all other switches off.
+    # Cover a non-default epsilon independently of the normalization and activation flags.
     packed = output == "aux"
     args, kw = make_inputs(2, 6, [63, 65] if packed else [129], "TND" if packed else "BSND",
                            dtypes, gate, 2029, save=output == "save", v_first=not exp2)
@@ -214,10 +271,10 @@ def test_individual_saved_buffer(saved):
     compare(args, kw)
 
 
-@pytest.mark.parametrize("v2", [False, True])
-def test_noncontiguous_inputs(v2):
+@pytest.mark.parametrize("norm", [False, True])
+def test_noncontiguous_inputs(norm):
     args, kw = make_inputs(2, 4, [127], "BSND", DTYPES[1], "softplus", 2031)
-    kw.update(layout="BNSD", use_qk_l2norm_in_kernel=v2, initial_state=kw["initial_state"].transpose(-1, -2))
+    kw.update(layout="BNSD", use_qk_l2norm_in_kernel=norm, initial_state=kw["initial_state"].transpose(-1, -2))
     compare(tuple(x.transpose(1, 2) for x in args), kw)
 
 
@@ -240,7 +297,44 @@ def test_stateless_mixed_tails(layout, save, norm):
 def test_safe_precomputed_step():
     args, kw = make_inputs(2, 4, [128], "BNSD", (FP32, FP32), "step", 2026)
     kw.update(safe_gate=True)
+    with pytest.raises(RuntimeError, match="safe_gate requires use_gate_in_kernel"):
+        DIRECT(*args, **kw)
+
+
+@pytest.mark.parametrize("lower", [-5.0000001, -1e-50, 0.0, float("inf")])
+def test_invalid_safe_gate_bound(lower):
+    args, kw = make_inputs(2, 4, [65], "BSND", DTYPES[0], "safe", 2027)
+    kw["lower_bound"] = lower
+    with pytest.raises(RuntimeError, match="lower_bound"):
+        DIRECT(*args, **kw)
+
+
+def test_max_heads_and_optional_defaults():
+    args, kw = make_inputs(8, 128, [65], "BSND", DTYPES[1], "safe", 2027)
+    kw.update(epsilon=None, use_exp2=None, use_beta_sigmoid_in_kernel=True)
     compare(args, kw)
+
+
+def test_invalid_saved_buffers():
+    args, kw = make_inputs(2, 4, [65], "BNSD", DTYPES[0], "step", 2026)
+    with pytest.raises(RuntimeError, match="contiguous"):
+        DIRECT(*args, **kw, q_hat_out=args[0].transpose(-1, -2).contiguous().transpose(-1, -2))
+    with pytest.raises(RuntimeError, match="memory location|overlap"):
+        DIRECT(*args, **kw, q_hat_out=args[0])
+
+
+@pytest.mark.parametrize("layout", ["BSND", "BNSD", "TND", "NTD"])
+def test_small_input_default_options(layout):
+    # A writable Prepare result must also work without normalization or activation switches.
+    args, kw = make_inputs(2, 4, [63], layout, (FP32, BF16), "step", 2026, save=False)
+    beta = args[4].transpose(-2, -1) if layout in ("BSND", "TND") else args[4]
+    beta_eff = torch.full(beta.shape, float("nan"), dtype=FP32, device=beta.device)
+    outputs = DIRECT(*args, **kw, beta_eff_out=beta_eff)
+    torch.testing.assert_close(beta_eff, beta.float(), rtol=0, atol=0)
+    expected = compare(args, kw)
+    assert len(outputs) == len(expected) == len(NAMES)
+    for name, x, y in zip(NAMES, outputs, expected):
+        torch.testing.assert_close(x, y, rtol=0, atol=0, msg=name)
 
 
 def test_meta_contract():
@@ -262,7 +356,10 @@ def test_meta_contract():
     ({"cu_seqlens": [0, 64, 65], "chunk_indices": [0, 0, 0, 1]}, "chunk_indices"),
     ({"use_gate_in_kernel": True}, "A_log"), ({"scale": float("nan")}, "scale"),
     ({"allow_neg_eigval": True}, "use_beta_sigmoid"), ({"epsilon": 0.0}, "epsilon"),
-    ({"epsilon": float("inf")}, "epsilon"),
+    ({"epsilon": float("inf")}, "epsilon"), ({"lower_bound": float("nan")}, "lower_bound"),
+    ({"chunk_size": 128}, "chunk_size"),
+    ({"cu_seqlens": [0, 0, 65]}, "strictly increasing"),
+    ({"cu_seqlens": [0, 65, 65], "use_qk_l2norm_in_kernel": True}, "strictly increasing"),
 ])
 def test_invalid_attributes(change, message):
     args, kwargs = make_inputs(2, 4, [65], "BSND", (BF16, FP32), "step", 2026)
@@ -280,7 +377,10 @@ def test_reject_half_inputs(index, name):
         DIRECT(*inputs, **kwargs)
 
 
-@pytest.mark.parametrize("hk,hv,k,v", [(2, 3, 128, 128), (1, 17, 128, 128), (2, 2, 64, 128), (2, 2, 128, 64)])
+@pytest.mark.parametrize("hk,hv,k,v", [
+    (2, 3, 128, 128), (1, 17, 128, 128), (2, 2, 64, 128), (2, 2, 128, 64),
+    (2, 4, 64, 64), (9, 135, 128, 128),
+])
 def test_invalid_dimensions(hk, hv, k, v):
     q = torch.empty(1, 4, hk, k, device="npu", dtype=BF16)
     value = torch.empty(1, 4, hv, v, device="npu", dtype=BF16)
@@ -297,11 +397,12 @@ def per_group_reference(args, kwargs):
     for head in range(hk):
         group = slice(head * ratio, (head + 1) * ratio)
         kw = dict(kwargs, initial_state=kwargs["initial_state"][:, group].contiguous())
+        # Give Prepare the group's own storage, including for contiguous slices at offset zero.
         if kwargs["A_log"] is not None:
-            kw["A_log"] = kwargs["A_log"][group]
+            kw["A_log"] = kwargs["A_log"][group].clone()
         if kwargs["dt_bias"] is not None:
-            kw["dt_bias"] = kwargs["dt_bias"].view(hv, 128)[group].flatten()
-        parts.append(ascendc.chunk_kda_fwd(
+            kw["dt_bias"] = kwargs["dt_bias"].view(hv, 128)[group].flatten().clone()
+        parts.append(REFERENCE(
             q[:, head:head + 1].contiguous(), k[:, head:head + 1].contiguous(),
             v[:, group].contiguous(), g[:, group].contiguous(), beta[:, group].contiguous(), **kw,
         ))
@@ -322,11 +423,11 @@ def differences(actual, reference, tol=2e-2):
 
 def diagnose(ratio, t, dtypes, gate, seed):
     args, kw = make_inputs(2, 2 * ratio, [t], "BNSD", dtypes, gate, seed, v_first=ratio % 2 == 0)
-    reference = ascendc.chunk_kda_fwd(*args, **kw)
+    reference = REFERENCE(*args, **kw)
     direct = DIRECT(*args, **kw)
     errors = {"full": differences(direct, reference), "python_repeat": {}, "direct_repeat": {}}
     for _ in range(3):
-        errors["python_repeat"].update(differences(ascendc.chunk_kda_fwd(*args, **kw), reference))
+        errors["python_repeat"].update(differences(REFERENCE(*args, **kw), reference))
         errors["direct_repeat"].update(differences(DIRECT(*args, **kw), direct, tol=0))
     grouped = per_group_reference(args, kw)
     errors["direct_grouped"] = differences(direct, grouped)
@@ -365,7 +466,7 @@ def replay_smoke(arch):
             kw.update(allow_neg_eigval=spec.get("allow_neg_eigval", False), use_exp2=spec.get("use_exp2", True),
                       scale=spec["scale"], chunk_size=spec["chunk_size"])
             try:
-                compare((inputs.q, inputs.k, inputs.v, inputs.g, inputs.beta), kw)
+                compare((inputs.q, inputs.k, inputs.v, inputs.g, inputs.beta), kw, reference=ascendc.chunk_kda_fwd)
             except (RuntimeError, AssertionError) as error:
                 print("FAIL", case["name"], spec["seed"], error, flush=True)
             else:

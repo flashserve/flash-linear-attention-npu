@@ -385,8 +385,9 @@ assert final_state.shape == (B, H, K, V)
 | 受限直调样例 | `torch.ops.ascend_ops.chunk_kda_fwd_direct` |
 
 [直调样例](../../../../../../examples/fast_kernel_launch_example/README.md#kda-正向融合直调)
-接收逐 token 的 `g`，由内核计算 `gk`。支持 BSND、BNSD、TND、NTD，要求 K=V=128、
-chunk_size=64，HV/HK 为 1 至 16 的整数。完整参数约束见样例文档。
+仅执行 V2 的 Prepare、FwdH、Finalize 三段，接收逐 token 的 `g`，由内核计算 `gk`。
+支持 BSND、BNSD、TND、NTD，要求 BF16 Q/K/V、K=V=128、chunk_size=64、
+0 < HK ≤ HV ≤ 128，HV/HK 为 1 至 16 的整数。变长边界须严格递增。完整约束见样例文档。
 
 ## V2 chunk64 多序列验证范围
 

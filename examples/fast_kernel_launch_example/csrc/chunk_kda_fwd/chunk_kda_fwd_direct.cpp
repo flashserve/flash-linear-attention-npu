@@ -17,9 +17,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <vector>
 #include <tuple>
-#include <type_traits>
+#include <utility>
+#include <vector>
 
 #include <ATen/ATen.h>
 #include <ATen/MemoryOverlap.h>
@@ -30,11 +30,6 @@
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "torch_npu/csrc/framework/OpCommand.h"
 
-#include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd_h/op_host/chunk_gated_delta_rule_fwd_h_tiling_processor.h"
-
-// The common header selects Prepare, PostWu, Finalize and FwdH for the target architecture.
-#include "fla/ops/ascendc/kda/chunk_kda_fwd/op_kernel/chunk_kda_fwd_common.h"
-#include "fla/ops/ascendc/kda/chunk_kda_fwd/op_host/arch35/chunk_kda_fwd_tiling_impl.h"
 #include "fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_struct.h"
 #include "fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_policy.h"
 #include "fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_kernel.h"
@@ -44,7 +39,6 @@
 #include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/arch22/chunk_fwd_h_cube.h"
 #include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/arch22/chunk_fwd_h_vec.h"
 #else
-#include "fla/ops/ascendc/kda/chunk_kda_fwd/op_kernel/arch35/chunk_kda_fwd_fwd_h.h"
 #include "fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_kernel.h"
 #include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/arch35/chunk_fwd_h_cube.h"
 #include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/arch35/chunk_fwd_h_vec.h"
@@ -56,17 +50,10 @@
 namespace ascend_ops::ChunkKdaFwdDirect {
 namespace {
 
-constexpr uint64_t WORKSPACE_ALIGN = 512;
-constexpr uint64_t SOLVE_SCRATCH_SLOTS = 5;
-constexpr uint64_t SOLVE_PIPELINE_DEPTH = 4;
-constexpr uint64_t SCORE_QUEUE_SLOTS = 4;
-constexpr uint64_t SCORE_SCRATCH_PLANES = 3;
-
 constexpr int64_t DIM = 128;
 constexpr int64_t CHUNK = 64;
 constexpr int64_t MAX_GROUP = 16;
-// Keep in sync with kChunkKdaFwdV2MinWorkItems in stable_chunk_kda_fwd.cpp.
-constexpr int64_t THREE_STAGE_MIN_WORK = 4096;
+constexpr int64_t MAX_HEADS = 128;
 constexpr double DEFAULT_EPSILON = 1.0e-6;
 using OptionalTensor = c10::optional<at::Tensor>;
 using Result = std::tuple<at::Tensor, OptionalTensor, OptionalTensor, at::Tensor, at::Tensor,
@@ -86,53 +73,6 @@ struct Shape {
     std::vector<int64_t> metadata;
 };
 
-struct DirectKdaTilingData {
-    int64_t batch;
-    int64_t seqNum;
-    int64_t qHeadNum;
-    int64_t vHeadNum;
-    int64_t seqlen;
-    int64_t kHeadDim;
-    int64_t vHeadDim;
-    int64_t chunkSize;
-    int64_t totalChunks;
-    float scale;
-    bool hasInitialState;
-    bool storeFinalState;
-    bool storeVNew;
-    bool storeH;
-    bool useDenseFwdH;
-    bool isVarLen;
-    bool safeGate;
-    bool inputSequenceMajor;
-    bool fusePostWu;
-    bool fusePostWuIntoFwdH;
-    bool computeGateInPrepare;
-    bool hasALog;
-    bool hasDtBias;
-    bool useGateInKernel;
-    bool storeQG;
-    float lowerBound;
-    int64_t inputRank;
-    int64_t gateDataType;
-    int64_t gateUsedCoreNum;
-    int64_t prepareUsedCoreNum;
-    int64_t prepareAqkFp32Offset;
-    int64_t prepareAkkFp32Offset;
-    int64_t prepareScratchOffset;
-    int64_t postWuUsedCoreNum;
-    int64_t postWuScratchOffset;
-    int64_t vWorkspaceOffset;
-    int64_t vUpdateWorkspaceOffset;
-    int64_t kDecayWorkspaceOffset;
-    int64_t hWorkspaceOffset;
-    int64_t numSeqWorkspaceOffset;
-    int64_t numChunksWorkspaceOffset;
-    int64_t fwdHWorkspaceBaseOffset;
-    int64_t outputUsedCoreNum;
-    int64_t outputScratchOffset;
-};
-
 struct DirectOutputs {
     at::Tensor attnOut;
     at::Tensor finalState;
@@ -147,13 +87,7 @@ struct DirectOutputs {
     at::Tensor h;
 };
 
-uint64_t AlignUp(uint64_t value)
-{
-    return (value + WORKSPACE_ALIGN - 1) / WORKSPACE_ALIGN * WORKSPACE_ALIGN;
-}
-
 struct LaunchPlan {
-    DirectKdaTilingData direct{};
     KdaPrepare::PrepareKernelArgs prepare{};
     GDN::FwdHKernelArgs fwdH{};
     KdaFinalize::FinalizeArgs finalize{};
@@ -339,103 +273,6 @@ void LaunchThreeStages(const LaunchPlan &plan, aclrtStream stream)
     LaunchFinalize(plan, stream);
 }
 
-template <bool SAFE_GATE, typename T, typename BetaT = float>
-__global__ __aicore__ void ChunkKdaPrepareDirectKernel(
-    GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR aLog, GM_ADDR dtBias,
-    GM_ADDR initialState, GM_ADDR cuSeqlens, GM_ADDR chunkIndices, GM_ADDR aqk, GM_ADDR akk,
-    GM_ADDR attnOut, KdaForward::ChunkKdaFwdAddresses addr, GM_ADDR workspace, DirectKdaTilingData tiling)
-{
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    AscendC::SetSysWorkspaceForce(workspace);
-    GM_ADDR userWorkspace = AscendC::GetUserWorkspace(workspace);
-    if (userWorkspace == nullptr) {
-        return;
-    }
-    AscendC::TPipe pipe;
-    addr.qgScaled = userWorkspace;
-    addr.uSeed = userWorkspace + tiling.outputScratchOffset;
-    KdaForward::RunFrontEnd<SAFE_GATE, T, float, BetaT, DirectKdaTilingData, CHUNK, DIM, DIM>(
-        q, k, v, g, beta, aLog, dtBias, initialState, cuSeqlens, chunkIndices,
-        aqk, akk, addr, userWorkspace, tiling, pipe);
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
-    if constexpr (std::is_same_v<T, bfloat16_t>) {
-        if (tiling.useDenseFwdH) {
-            KdaForward::arch35::ChunkKdaFwdFwdH<T, float, DirectKdaTilingData> fwdH;
-            fwdH.Init(addr.gk, initialState, attnOut, addr.finalState, aqk, akk, addr.w, addr.u,
-                      addr.qgScaled, addr.kg, addr.vNew, addr.h, tiling);
-            fwdH.Process();
-        }
-    }
-#endif
-}
-
-template <typename T>
-__global__ __aicore__ void ChunkKdaFwdHDirectKernel(
-    GM_ADDR initialState, GM_ADDR cuSeqlens, GM_ADDR chunkIndices, KdaForward::ChunkKdaFwdAddresses addr,
-    GM_ADDR workspace, DirectKdaTilingData tiling)
-{
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    AscendC::SetSysWorkspaceForce(workspace);
-    GM_ADDR userWorkspace = AscendC::GetUserWorkspace(workspace);
-    if (userWorkspace == nullptr) {
-        return;
-    }
-    KdaForward::RunFwdH<T, Catlass::Gemm::Kernel::GDNFwdHTileShapes128>(
-        initialState, cuSeqlens, chunkIndices, addr, userWorkspace, tiling);
-}
-
-template <typename T, typename BetaT>
-__global__ __aicore__ void ChunkKdaOutputDirectKernel(
-    GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR gk, GM_ADDR beta, GM_ADDR initialState,
-    KdaFinalize::FinalizeArgs args, GM_ADDR workspace, DirectKdaTilingData tiling)
-{
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    AscendC::SetSysWorkspaceForce(workspace);
-    GM_ADDR userWorkspace = AscendC::GetUserWorkspace(workspace);
-    if (userWorkspace == nullptr) {
-        return;
-    }
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
-    if constexpr (std::is_same_v<T, bfloat16_t>) {
-        args.qgScaled = userWorkspace;
-        KdaFinalize::RunFinalize<false, false, true>(args);
-        return;
-    }
-#endif
-    AscendC::TPipe pipe;
-    KdaFinalize::RunChunkKdaOutput<T, float, BetaT>(
-        q, k, v, gk, beta, initialState, args.cuSeqlens, args.chunkIndices,
-        userWorkspace, args.aqk, args.vNew, args.h, args.attnOut, userWorkspace, tiling, pipe);
-}
-
-template <typename T, typename BetaT = float>
-void LaunchStages(const LaunchPlan &plan, aclrtStream stream)
-{
-    const auto &p = plan.prepare;
-    const auto &fwdH = plan.fwdH;
-    const auto &f = plan.finalize;
-    const auto &tiling = plan.direct;
-    const auto blocks = tiling.prepareUsedCoreNum;
-    KdaForward::ChunkKdaFwdAddresses addr{p.gk, fwdH.finalState, p.w, p.u, p.qg, p.kg, fwdH.vNew, fwdH.h};
-    const auto prepare = [&](auto safeGate) {
-        ChunkKdaPrepareDirectKernel<decltype(safeGate)::value, T, BetaT><<<blocks, nullptr, stream>>>(
-            p.q, p.k, p.v, p.rawGate, p.beta, p.aLog, p.dtBias, fwdH.initialState, p.cuSeqlens,
-            p.chunkIndices, p.aqk, p.akk, f.attnOut, addr, p.workspace, tiling);
-    };
-    if (tiling.safeGate) {
-        prepare(std::true_type{});
-    } else {
-        prepare(std::false_type{});
-    }
-    if (tiling.useDenseFwdH) {
-        return;
-    }
-    ChunkKdaFwdHDirectKernel<T><<<blocks, nullptr, stream>>>(
-        fwdH.initialState, p.cuSeqlens, p.chunkIndices, addr, p.workspace, tiling);
-    ChunkKdaOutputDirectKernel<T, BetaT><<<blocks, nullptr, stream>>>(
-        p.q, p.k, p.v, p.gk, p.beta, fwdH.initialState, f, p.workspace, tiling);
-}
-
 std::vector<int64_t> OutputShape(const Shape &shape, std::initializer_list<int64_t> dims)
 {
     std::vector<int64_t> sizes;
@@ -467,108 +304,6 @@ DirectOutputs MakeOutputs(const Shape &shape, const at::TensorOptions &options,
     };
 }
 
-// Both FwdH tilers consume the same head-major intermediates expanded by Prepare.
-template <typename Context>
-void SetFwdHInputs(Context &ctx, const Shape &shape, const LaunchPlan &plan, uint32_t cores)
-{
-    ctx.seqlen = shape.tokens;
-    ctx.kNumHead = ctx.vNumHead = shape.hv;
-    ctx.kHeadDim = ctx.vHeadDim = DIM;
-    ctx.shapeBatchDim = shape.batch;
-    ctx.hasCuSeqlens = !shape.counts.empty();
-    ctx.cuSeqlensDim0 = ctx.hasCuSeqlens ? shape.sequences + 1 : 0;
-    ctx.useInitialState = plan.fwdH.tiling.useInitialState;
-    ctx.storeFinalState = plan.fwdH.tiling.storeFinalState;
-    ctx.chunkSize = CHUNK;
-    ctx.aicCoreNum = cores;
-}
-
-size_t BuildDirectSchedule(const Shape &shape, LaunchPlan &plan, uint32_t blockDim, size_t sysWorkspace, bool qIsBf16)
-{
-    auto &tiling = plan.direct;
-    const uint64_t tokenHeadCount = static_cast<uint64_t>(shape.batch) * shape.hv * shape.tokens;
-    const uint64_t dataBytes = sizeof(uint16_t);
-    const uint64_t phaseBaseOffset = AlignUp(tokenHeadCount * DIM * dataBytes);
-    // Only qgScaled survives from Prepare to Output. All other phases reuse the same space.
-    const uint64_t aqkFp32Offset = 2 * phaseBaseOffset;
-    const uint64_t matrixFp32Bytes = tokenHeadCount * CHUNK * sizeof(float);
-    const uint64_t akkFp32Offset = AlignUp(aqkFp32Offset + matrixFp32Bytes);
-    const uint64_t prepareScratchOffset = AlignUp(akkFp32Offset + matrixFp32Bytes);
-    const uint64_t solvePipelineDepth = tiling.safeGate ? SOLVE_PIPELINE_DEPTH : 1;
-    const uint64_t solveScratch = static_cast<uint64_t>(blockDim) * solvePipelineDepth *
-                                  SOLVE_SCRATCH_SLOTS * CHUNK * CHUNK * sizeof(float);
-    const uint64_t scoreScratch = static_cast<uint64_t>(blockDim) * SCORE_QUEUE_SLOTS *
-                                  SCORE_SCRATCH_PLANES * CHUNK * DIM * dataBytes;
-    const uint64_t prepareEnd = prepareScratchOffset + AlignUp(solveScratch) + scoreScratch;
-    const uint64_t postScratchOffset = aqkFp32Offset;
-    const uint64_t postScratchBytes = static_cast<uint64_t>(shape.batch) * shape.hv *
-                                      shape.chunks * CHUNK * DIM * sizeof(float);
-    const uint64_t postEnd = postScratchOffset + postScratchBytes;
-
-    optiling::ChunkGatedDeltaRuleFwdHTilingContext stateContext{};
-    SetFwdHInputs(stateContext, shape, plan, blockDim);
-    stateContext.dataType = qIsBf16 ?
-        optiling::GDN_FWD_H_DTYPE_BF16 : optiling::GDN_FWD_H_DTYPE_FP16;
-    stateContext.gDataType = optiling::GDN_FWD_H_DTYPE_FP32;
-    stateContext.stateDataType = optiling::GDN_FWD_H_DTYPE_FP32;
-    stateContext.useG = false;
-    stateContext.useGk = true;
-    stateContext.libApiWorkSpaceSize = 0;
-    ChunkGatedDeltaRuleFwdHTilingData stateTilingHost{};
-    size_t stateWorkspaceSize = 0;
-    uint32_t stateBlockDim = 0;
-    optiling::ChunkGatedDeltaRuleFwdHTilingProcessor(stateContext).Process(
-        stateTilingHost, stateBlockDim, stateWorkspaceSize);
-    TORCH_CHECK(stateBlockDim == blockDim, "chunk_kda_fwd_direct: inconsistent state block dim");
-
-    const uint64_t stateEnd = phaseBaseOffset + stateWorkspaceSize;
-    const uint64_t outputElements = tokenHeadCount * DIM;
-    const uint64_t outputEnd = phaseBaseOffset + 2 * outputElements * sizeof(float);
-    const uint64_t userWorkspaceBytes = AlignUp(std::max({prepareEnd, postEnd, stateEnd, outputEnd}));
-
-    tiling.batch = shape.batch;
-    tiling.qHeadNum = shape.hk;
-    tiling.vHeadNum = shape.hv;
-    tiling.seqlen = shape.tokens;
-    tiling.kHeadDim = DIM;
-    tiling.vHeadDim = DIM;
-    tiling.chunkSize = CHUNK;
-    tiling.totalChunks = shape.chunks;
-    tiling.scale = plan.prepare.tiling.scale;
-    tiling.hasInitialState = plan.fwdH.tiling.useInitialState;
-    tiling.storeFinalState = plan.fwdH.tiling.storeFinalState;
-    tiling.gateUsedCoreNum = 2 * blockDim;
-    tiling.storeQG = true;
-    const auto config = optiling::arch35::ConfigureChunkKdaFwdArch35(
-        !plan.arch22, qIsBf16, plan.gateFp32, tiling.hasALog, tiling.useGateInKernel, tiling.safeGate,
-        tiling.isVarLen, tiling.seqlen, tiling.vHeadNum, CHUNK, DIM, DIM, tiling.storeQG,
-        tiling.storeVNew, tiling.storeH);
-    // The dense kernel can reuse a core across heads. Keep the original separate
-    // state and output launches when there are more tasks than cores.
-    tiling.useDenseFwdH = config.useDenseFwdH && tiling.batch * tiling.vHeadNum <= blockDim;
-    tiling.computeGateInPrepare = config.computeGateInPrepare;
-    tiling.fusePostWu = config.fusePostWu;
-    tiling.prepareUsedCoreNum = static_cast<int64_t>(blockDim);
-    tiling.prepareAqkFp32Offset = static_cast<int64_t>(aqkFp32Offset);
-    tiling.prepareAkkFp32Offset = static_cast<int64_t>(akkFp32Offset);
-    tiling.prepareScratchOffset = static_cast<int64_t>(prepareScratchOffset);
-    tiling.postWuUsedCoreNum = static_cast<int64_t>(blockDim);
-    tiling.postWuScratchOffset = static_cast<int64_t>(postScratchOffset);
-    tiling.vWorkspaceOffset = stateTilingHost.vWorkspaceOffset;
-    tiling.vUpdateWorkspaceOffset = stateTilingHost.vUpdateWorkspaceOffset;
-    tiling.kDecayWorkspaceOffset = stateTilingHost.kDecayWorkspaceOffset;
-    tiling.hWorkspaceOffset = stateTilingHost.hWorkspaceOffset;
-    tiling.numSeqWorkspaceOffset = stateTilingHost.numSeqWorkspaceOffset;
-    tiling.numChunksWorkspaceOffset = stateTilingHost.numChunksWorkspaceOffset;
-    tiling.fwdHWorkspaceBaseOffset = static_cast<int64_t>(phaseBaseOffset);
-    tiling.outputUsedCoreNum = static_cast<int64_t>(blockDim);
-    tiling.outputScratchOffset = static_cast<int64_t>(phaseBaseOffset);
-
-    plan.finalize.tiling.usedCoreNum = blockDim;
-    plan.finalize.tiling.headsPerPartition = shape.hv;
-    return sysWorkspace + userWorkspaceBytes;
-}
-
 void CheckTensor(const at::Tensor &x, const char *name, const at::Tensor &q, at::IntArrayRef shape,
                  at::ScalarType dtype, bool allowFloat = false)
 {
@@ -597,22 +332,18 @@ Shape CheckInputs(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
     const int64_t hv = v.size(headAxis);
     TORCH_CHECK(chunkSize == CHUNK, "chunk_kda_fwd_direct: chunk_size must be 64, got ", chunkSize);
     TORCH_CHECK(q.size(-1) == DIM && v.size(-1) == DIM, "chunk_kda_fwd_direct: K and V must be 128");
-    TORCH_CHECK(hk > 0 && hv > 0 && hv % hk == 0 && hv / hk <= MAX_GROUP,
-                "chunk_kda_fwd_direct: HV must be 1..16 times HK, got HV=", hv, ", HK=", hk);
+    TORCH_CHECK(hk > 0 && hv > 0 && hv <= MAX_HEADS && hv % hk == 0 && hv / hk <= MAX_GROUP,
+                "chunk_kda_fwd_direct: HV must be at most 128 and 1..16 times HK, got HV=", hv, ", HK=", hk);
     TORCH_CHECK(batch > 0 && tokens > 0 && tokens <= UINT32_MAX && hv <= UINT32_MAX / batch,
                 "chunk_kda_fwd_direct: invalid batch, token or head count for tiling, got ", v.sizes());
-    // Preserve the original dense FP16 regression with FP32 gate and beta.
-    const bool fp16 = q.scalar_type() == at::kHalf && k.scalar_type() == at::kHalf && v.scalar_type() == at::kHalf;
-    const auto dtype = fp16 ? at::kHalf : at::kBFloat16;
-    const auto gateType = fp16 ? at::kFloat : at::kBFloat16;
     auto valueShape = q.sizes().vec();
     valueShape[headAxis] = hv;
-    CheckTensor(q, "q", q, q.sizes(), dtype);
-    CheckTensor(k, "k", q, q.sizes(), dtype);
-    CheckTensor(g, "g", q, valueShape, gateType, !fp16);
-    CheckTensor(v, "v", q, valueShape, dtype);
+    CheckTensor(q, "q", q, q.sizes(), at::kBFloat16);
+    CheckTensor(k, "k", q, q.sizes(), at::kBFloat16);
+    CheckTensor(g, "g", q, valueShape, at::kBFloat16, true);
+    CheckTensor(v, "v", q, valueShape, at::kBFloat16);
     valueShape.pop_back();
-    CheckTensor(beta, "beta", q, valueShape, gateType, !fp16);
+    CheckTensor(beta, "beta", q, valueShape, at::kBFloat16, true);
 
     Shape shape{batch, tokens, hk, hv, batch, (tokens + chunkSize - 1) / chunkSize, packed, sequenceMajor};
     if (cu.empty()) {
@@ -624,8 +355,8 @@ Shape CheckInputs(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
         shape.chunks = 0;
         shape.metadata.assign(cu.begin(), cu.end());
         for (int64_t i = 0; i < shape.sequences; ++i) {
-            TORCH_CHECK(cu[i + 1] >= cu[i] && cu[i + 1] <= tokens,
-                        "chunk_kda_fwd_direct: invalid cu_seqlens at sequence ", i);
+            TORCH_CHECK(cu[i + 1] > cu[i] && cu[i + 1] <= tokens,
+                        "chunk_kda_fwd_direct: cu_seqlens must be strictly increasing at sequence ", i);
             const int64_t count = (cu[i + 1] - cu[i] + CHUNK - 1) / CHUNK;
             shape.counts.push_back(count);
             shape.chunks += count;
@@ -667,11 +398,20 @@ size_t BuildSchedule(Shape &shape, LaunchPlan &plan, uint32_t cores, size_t sys)
     p.headsPerPartition = ps.headsPerPartition;
 
     ChunkFwdHTilingContext hc{};
-    SetFwdHInputs(hc, shape, plan, cores);
+    // Prepare expands kg to value heads, so FwdH uses HV for both head counts.
+    hc.seqlen = shape.tokens;
+    hc.kNumHead = hc.vNumHead = shape.hv;
+    hc.kHeadDim = hc.vHeadDim = DIM;
+    hc.shapeBatchDim = shape.batch;
+    hc.hasCuSeqlens = varlen;
+    hc.cuSeqlensDim0 = varlen ? shape.sequences + 1 : 0;
+    hc.useInitialState = plan.fwdH.tiling.useInitialState;
+    hc.storeFinalState = plan.fwdH.tiling.storeFinalState;
+    hc.chunkSize = CHUNK;
+    hc.aicCoreNum = cores;
     hc.libApiWorkSpaceSize = sys;
     hc.spreadChainsAllowed = arch22;
-    // Both kernels consume the same per-core head ranges. Weight the ranges
-    // by actual chunks to avoid assigning a long tail to a single core.
+    // FwdH cube and vector tasks share the per-core bounds weighted by chunk count.
     if (varlen) {
         hc.seqChunkCounts = shape.counts.data();
         hc.seqCount = shape.sequences;
@@ -740,22 +480,15 @@ Result ChunkKdaFwdDirect(const at::Tensor &q, const at::Tensor &k, const at::Ten
                 "chunk_kda_fwd_direct: epsilon must be positive and finite, got ", epsilon);
     TORCH_CHECK(!allowNeg || sigmoid,
                 "chunk_kda_fwd_direct: allow_neg_eigval requires use_beta_sigmoid_in_kernel");
-    const bool switches = normalize || sigmoid || !useExp2 || epsilon != DEFAULT_EPSILON;
-    const auto minChunks = shape.counts.empty() ? shape.chunks
-                                                : *std::min_element(shape.counts.begin(), shape.counts.end());
-    const bool single = minChunks == 0 || (!switches && shape.hv * shape.chunks < THREE_STAGE_MIN_WORK);
-    TORCH_CHECK(q.scalar_type() != at::kHalf || (single && layout == "BNSD" && shape.counts.empty()),
-                "chunk_kda_fwd_direct: FP16 q/k/v require dense BNSD on the single-operator path");
     const bool exportAux = qHatOut || kHatOut || qRstdOut || kRstdOut || betaEffOut;
-    TORCH_CHECK(!single || !exportAux, "chunk_kda_fwd_direct: optional saved outputs require the three-stage path");
-    TORCH_CHECK(minChunks > 0 || !switches, "chunk_kda_fwd_direct: three-stage switches require nonempty sequences");
-    const float lower = lowerBound.value_or(-5.0);
+    const double lower = lowerBound.value_or(-5.0);
     TORCH_CHECK(useGate == aLog.has_value() && (useGate || !dtBias),
                 "chunk_kda_fwd_direct: use_gate_in_kernel requires A_log, and must be enabled with A_log or dt_bias");
-    TORCH_CHECK(single || useGate || !safeGate,
-                "chunk_kda_fwd_direct: the three-stage path requires use_gate_in_kernel with safe_gate");
-    TORCH_CHECK(!useGate || !safeGate || (lower >= -5.0F && lower < 0.0F),
-                "chunk_kda_fwd_direct: safe_gate requires lower_bound in [-5, 0), got ", lower);
+    TORCH_CHECK(!safeGate || useGate, "chunk_kda_fwd_direct: safe_gate requires use_gate_in_kernel");
+    // ACLNN checks the lower limit before Prepare converts the attribute to FP32.
+    TORCH_CHECK(std::isfinite(static_cast<float>(lower)) &&
+                    (!safeGate || (lower >= -5.0 && static_cast<float>(lower) < 0.0F)),
+                "chunk_kda_fwd_direct: lower_bound must be finite and in [-5, 0) for safe_gate");
     if (aLog) {
         CheckTensor(*aLog, "A_log", q, {shape.hv}, at::kFloat);
     }
@@ -777,7 +510,7 @@ Result ChunkKdaFwdDirect(const at::Tensor &q, const at::Tensor &k, const at::Ten
             }
         }
     }
-    const bool aux = !single && (save || exportAux);
+    const bool aux = save || exportAux;
     const auto saved = [&](const OptionalTensor &slot, const char *name, std::initializer_list<int64_t> dims,
                            at::ScalarType dtype) {
         if (!slot) {
@@ -797,14 +530,14 @@ Result ChunkKdaFwdDirect(const at::Tensor &q, const at::Tensor &k, const at::Ten
     auto kRstd = saved(kRstdOut, "k_rstd_out", {shape.hk, shape.tokens}, at::kFloat);
     auto betaEff = saved(betaEffOut, "beta_eff_out", {shape.hv, shape.tokens}, at::kFloat);
 
-    auto outputs = MakeOutputs(shape, q.options(), storeFinal, single || aux);
+    auto outputs = MakeOutputs(shape, q.options(), storeFinal, aux);
     auto &[out, final, gk, aqk, akk, w, u, qg, kg, vNew, h] = outputs;
     if (!q.is_meta()) {
         auto *platform = platform_ascendc::PlatformAscendCManager::GetInstance();
         TORCH_CHECK(platform != nullptr, "chunk_kda_fwd_direct: cannot query NPU platform");
         const auto cores = platform->GetCoreNumAic();
         const auto sys = platform->GetLibApiWorkSpaceSize();
-        const bool qIsBf16 = q.scalar_type() == at::kBFloat16;
+        TORCH_CHECK(cores > 0, "chunk_kda_fwd_direct: no compute cores available");
         const bool varlen = !shape.counts.empty();
         LaunchPlan plan{};
         auto &p = plan.prepare;
@@ -814,49 +547,37 @@ Result ChunkKdaFwdDirect(const at::Tensor &q, const at::Tensor &k, const at::Ten
         plan.gateFp32 = g.scalar_type() == at::kFloat;
         plan.betaFp32 = beta.scalar_type() == at::kFloat;
         p.tiling.scale = scale;
-        p.tiling.lowerBound = plan.direct.lowerBound = lower;
-        p.tiling.hasDtBias = plan.direct.hasDtBias = dtBias.has_value();
+        p.tiling.lowerBound = lower;
+        p.tiling.hasDtBias = dtBias.has_value();
         fwdH.tiling.useInitialState = initial.has_value();
         fwdH.tiling.storeFinalState = storeFinal;
         p.tiling.batch = f.tiling.batch = shape.batch;
-        plan.direct.seqNum = p.tiling.seqNum = f.tiling.seqNum = shape.sequences;
+        p.tiling.seqNum = f.tiling.seqNum = shape.sequences;
         p.tiling.seqLen = f.tiling.seqLen = shape.tokens;
         p.tiling.valueHeadNum = f.tiling.valueHeadNum = shape.hv;
         p.tiling.totalChunks = f.tiling.totalChunks = shape.chunks;
-        plan.direct.isVarLen = p.tiling.isVarLen = f.tiling.isVarLen = varlen;
+        p.tiling.isVarLen = f.tiling.isVarLen = varlen;
         f.tiling.outputSequenceMajor = true;
-        f.tiling.stateVFirst = !single && stateVFirst;
+        f.tiling.stateVFirst = stateVFirst;
 
-        size_t bytes;
-        if (single) {
-            auto &tiling = plan.direct;
-            tiling.storeVNew = save;
-            tiling.storeH = save || returnStates;
-            tiling.inputSequenceMajor = shape.sequenceMajor && !shape.packed;
-            tiling.inputRank = 4;
-            tiling.gateDataType = plan.gateFp32 ? 2 : 1;
-            tiling.safeGate = safeGate;
-            tiling.useGateInKernel = tiling.hasALog = useGate;
-            bytes = BuildDirectSchedule(shape, plan, cores, sys, qIsBf16);
-        } else {
-            p.tiling.epsilon = epsilon;
-            p.tiling.useExp2 = useExp2;
-            p.tiling.normMode = normalize ? CHUNK_KDA_FWD_PREPARE_NORM_L2 : CHUNK_KDA_FWD_PREPARE_NORM_IDENTITY;
-            p.tiling.betaMode = !sigmoid ? CHUNK_KDA_FWD_PREPARE_BETA_RAW :
-                                allowNeg ? CHUNK_KDA_FWD_PREPARE_BETA_TWO_SIGMOID : CHUNK_KDA_FWD_PREPARE_BETA_SIGMOID;
-            p.tiling.gateMode = !useGate ? CHUNK_KDA_FWD_PREPARE_GATE_PRECOMPUTED_STEP :
-                                safeGate ? CHUNK_KDA_FWD_PREPARE_GATE_SAFE_SIGMOID : CHUNK_KDA_FWD_PREPARE_GATE_SOFTPLUS;
-            p.tiling.outputMode = aux ? CHUNK_KDA_FWD_PREPARE_OUTPUT_SAVE : CHUNK_KDA_FWD_PREPARE_OUTPUT_FORWARD;
-            // Without states, a one-chunk sequence skips both FwdH cube stages.
-            // On A2 mixing these with longer chains can corrupt h and vNew.
-            // Finalize overwrites the temporary state in out on the same stream.
-            if (plan.arch22 && !initial && !storeFinal && minChunks == 1 && shape.chunks > shape.sequences) {
-                fwdH.tiling.storeFinalState = true;
-                const size_t stateBytes = shape.sequences * shape.hv * DIM * DIM * sizeof(float);
-                final = out.nbytes() >= stateBytes ? out : at::empty(stateShape, q.options().dtype(at::kFloat));
-            }
-            bytes = BuildSchedule(shape, plan, cores, sys);
+        p.tiling.epsilon = epsilon;
+        p.tiling.useExp2 = useExp2;
+        p.tiling.normMode = normalize ? CHUNK_KDA_FWD_PREPARE_NORM_L2 : CHUNK_KDA_FWD_PREPARE_NORM_IDENTITY;
+        p.tiling.betaMode = !sigmoid ? CHUNK_KDA_FWD_PREPARE_BETA_RAW :
+                            allowNeg ? CHUNK_KDA_FWD_PREPARE_BETA_TWO_SIGMOID : CHUNK_KDA_FWD_PREPARE_BETA_SIGMOID;
+        p.tiling.gateMode = !useGate ? CHUNK_KDA_FWD_PREPARE_GATE_PRECOMPUTED_STEP :
+                            safeGate ? CHUNK_KDA_FWD_PREPARE_GATE_SAFE_SIGMOID : CHUNK_KDA_FWD_PREPARE_GATE_SOFTPLUS;
+        p.tiling.outputMode = aux ? CHUNK_KDA_FWD_PREPARE_OUTPUT_SAVE : CHUNK_KDA_FWD_PREPARE_OUTPUT_FORWARD;
+        // Without states, a one-chunk sequence skips both FwdH cube stages.
+        // On DAV_2201 mixing these with longer chains can corrupt h and vNew.
+        // Finalize overwrites the temporary state in out on the same stream.
+        if (plan.arch22 && !initial && !storeFinal && shape.chunks > shape.sequences &&
+            std::find(shape.counts.begin(), shape.counts.end(), 1) != shape.counts.end()) {
+            fwdH.tiling.storeFinalState = true;
+            const size_t stateBytes = shape.sequences * shape.hv * DIM * DIM * sizeof(float);
+            final = out.nbytes() >= stateBytes ? out : at::empty(stateShape, q.options().dtype(at::kFloat));
         }
+        const size_t bytes = BuildSchedule(shape, plan, cores, sys);
         auto workspace = at::empty({static_cast<int64_t>(bytes)}, q.options().dtype(at::kByte));
         auto metadata = CopyMetadata(shape, q.device());
         if (varlen) {
@@ -869,17 +590,12 @@ Result ChunkKdaFwdDirect(const at::Tensor &q, const at::Tensor &k, const at::Ten
                                        (varlen ? shape.sequences + 1 + shape.chunks * 2 : 0);
         }
 
-        // The original kernels require packed inputs and beta in head-major order.
-        const auto input = [&](const at::Tensor &x) {
-            return (single && shape.packed && shape.sequenceMajor ? x.transpose(0, 1) : x).contiguous();
-        };
-        const auto qIn = input(q), kIn = input(k), vIn = input(v), gIn = input(g);
-        const auto betaIn = (single && shape.sequenceMajor ? beta.transpose(-2, -1) : beta).contiguous();
+        auto qIn = q.contiguous(), kIn = k.contiguous(), vIn = v.contiguous();
+        auto gIn = g.contiguous(), betaIn = beta.contiguous();
+        auto state = initial ? initial->contiguous() : at::Tensor{};
         const auto logIn = aLog ? aLog->contiguous() : at::Tensor{};
         const auto biasIn = dtBias ? dtBias->contiguous() : at::Tensor{};
-        auto state = initial ? (single && stateVFirst ? initial->transpose(-1, -2) : *initial).contiguous()
-                             : at::Tensor{};
-        auto qgScaled = single ? at::Tensor{} : at::empty_like(w);
+        auto qgScaled = at::empty_like(w);
         p.q = Ptr(qIn);
         p.k = Ptr(kIn);
         p.v = Ptr(vIn);
@@ -921,28 +637,12 @@ Result ChunkKdaFwdDirect(const at::Tensor &q, const at::Tensor &k, const at::Ten
         std::vector<at::Tensor> buffers{qIn, kIn, vIn, gIn, betaIn, state, logIn, biasIn,
                                         workspace, metadata, qgScaled, qHat, kHat, qRstd,
                                         kRstd, betaEff, gk, aqk, akk, w, u, qg, kg, vNew, h, final, out};
-        auto launch = [plan, stream, single, qIsBf16, buffers = std::move(buffers)]() -> int {
+        auto launch = [plan, stream, buffers = std::move(buffers)]() -> int {
             (void)buffers;
-            if (!single) {
-                LaunchThreeStages(plan, stream);
-            } else if (!qIsBf16) {
-                LaunchStages<half>(plan, stream);
-            } else if (plan.betaFp32) {
-                LaunchStages<bfloat16_t>(plan, stream);
-            } else {
-                LaunchStages<bfloat16_t, bfloat16_t>(plan, stream);
-            }
+            LaunchThreeStages(plan, stream);
             return 0;
         };
         at_npu::native::OpCommand::RunOpApi("ChunkKdaFwdDirect", launch);
-        if (single && stateVFirst) {
-            if (storeFinal) {
-                final = final.transpose(-1, -2).contiguous();
-            }
-            if (save || returnStates) {
-                h = h.transpose(-1, -2).contiguous();
-            }
-        }
     }
     return {out, storeFinal ? OptionalTensor(final) : c10::nullopt, !useGate || save ? OptionalTensor(gk) : c10::nullopt,
             aqk, akk, save ? OptionalTensor(w) : c10::nullopt, save ? OptionalTensor(u) : c10::nullopt,
