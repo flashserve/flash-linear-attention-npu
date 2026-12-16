@@ -1193,6 +1193,15 @@ public:
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(inputReady_[slot]);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputFree_[slot]);
             if (active != 0) {
+                // Form the gate term with the same qPos as the right-hand MMAD.
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Mul(product, query, exponent[tile * ELEMENTS], active * HEAD_DIM);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Mul(product, product, input, active * HEAD_DIM);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Muls(product, product, 1.0f / 65536.0f, active * HEAD_DIM);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Add(dg, dg, product, active * HEAD_DIM);
                 AscendC::Mul(local, input, exponent[tile * ELEMENTS], active * HEAD_DIM);
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Muls(local, local, 1.0f / 65536.0f, active * HEAD_DIM);
@@ -1203,9 +1212,6 @@ public:
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Add(dq, dq, product, active * HEAD_DIM);
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Mul(product, query, local, active * HEAD_DIM);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Add(dg, dg, product, active * HEAD_DIM);
                 if constexpr (Q_NORM) {
                     AscendC::PipeBarrier<PIPE_V>();
                     AscendC::Mul(product, dq, query, active * HEAD_DIM);
@@ -1443,6 +1449,15 @@ public:
                 }
                 AscendC::Cast(key, ub_[UB_K].ReinterpretCast<bfloat16_t>()[first * HEAD_DIM],
                               AscendC::RoundMode::CAST_NONE, count);
+                // Form the gate term with k / exp before scaling right.
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Div(product, key, exponent, count);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Mul(product, product, right, count);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Muls(product, product, 1.0f / 65536.0f, count);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Sub(dg, dg, product, count);
                 AscendC::Mul(left, left, exponent, count);
                 AscendC::Div(right, right, exponent, count);
                 AscendC::PipeBarrier<PIPE_V>();
@@ -1464,10 +1479,9 @@ public:
                 AscendC::Mul(left, left, rowScale, 64, active, {1, 1, 0, 16, 16, 1});
                 AscendC::Mul(left[64], left[64], rowScale, 64, active, {1, 1, 0, 16, 16, 1});
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Sub(product, left, right, count);
                 AscendC::Add(dk, dk, left, count);
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Mul(product, product, key, count);
+                AscendC::Mul(product, left, key, count);
                 AscendC::Add(dk, dk, right, count);
                 AscendC::Brcb(rowScale, ub_[80 * 1024 + 512].ReinterpretCast<float>()[first], ROWS / 8, {1, 8});
                 AscendC::PipeBarrier<PIPE_V>();
