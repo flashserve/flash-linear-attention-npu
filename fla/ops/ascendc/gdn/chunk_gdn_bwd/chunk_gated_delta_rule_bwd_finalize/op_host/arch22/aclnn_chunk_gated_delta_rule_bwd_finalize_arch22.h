@@ -183,6 +183,11 @@ aclnnStatus GetWorkspaceSize(
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(OP_NAME, "v.HV/q.HK", actualValue.c_str(), "HV % HK == 0 with positive heads");
         return ACLNN_ERR_PARAM_INVALID;
     }
+    if (valueHeads / keyHeads > GDN::FinalizeHostArch22::kMaxHeadRatio) {
+        const std::string actualValue = "HV=" + std::to_string(valueHeads) + ", HK=" + std::to_string(keyHeads);
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(OP_NAME, "v.HV/q.HK", actualValue.c_str(), "integer in [1, 16] on A2/A3");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
     if (cuSeqlensOptional == nullptr) {
         const uint64_t lastStart = static_cast<uint64_t>((tokens - 1) / chunkSize * chunkSize);
         if (!GDN::FinalizeHostArch22::ChunkEndFitsUint32(lastStart, static_cast<uint64_t>(chunkSize))) {

@@ -28,6 +28,7 @@ workflow 从表单补标是对遗漏情况的补救；信息缺失、冲突或�
 - `woey`
 - `zhangshuolei-hfut`
 - `chen-linxin`
+- `Ensley0304`
 
 其他成员请 fork 本仓库到个人仓库，并从个人仓库向主仓库提交 Pull Request。
 
@@ -35,9 +36,9 @@ workflow 从表单补标是对遗漏情况的补救；信息缺失、冲突或�
 
 ## 合入检视
 
-PR 合入前仍需要 2 个 approval。该要求由 GitHub 分支保护原生能力处理，不再设置自定义检视 status。
+PR 合入前需要 2 个 approval。GitHub 分支保护和下述指定 Code Owner 检查共同执行审批要求。
 
-仓库级 branch ruleset `Code Owners review` 以 `~ALL` 为目标，自动覆盖既有分支和后续新建分支，并启用 required Code Owners review。`.github/CODEOWNERS` 的全仓 Code Owner 池固定为 `@weinachuan`、`@weiwei-612`、`@chen-linxin`、`@Ensley0304`、`@zhangshuolei-hfut`；ABI 敏感路径会在 `CODEOWNERS` 末尾覆盖为仅 `@weinachuan`。从已更新分支新建的分支会继承该配置。
+仓库级 branch ruleset `Code Owners review` 以 `~ALL` 为目标，自动覆盖既有分支和后续新建分支，并启用 required Code Owners review。`.github/CODEOWNERS` 的全仓 Code Owner 池固定为 `@weinachuan`、`@weiwei-612`、`@chen-linxin`、`@Ensley0304`、`@zhangshuolei-hfut`。ABI 敏感路径按 `CODEOWNERS` 末尾的条目指定负责人。下文列出的六条 ABI 敏感路径均由 `@weinachuan`、`@zhangshuolei-hfut` 或 `@Ensley0304` 审批。从已更新分支新建的分支会继承该配置。
 
 required Code Owners review 保证每个 PR 至少获得一名 Code Owner approval。`Code Owner Approval / 2 designated reviewers` status check 进一步要求两名不同指定 Code Owner 在当前 PR 上保持有效 approval；其他账号的 approval 保留在 PR 中但不计入这两名，因此一个指定 Code Owner 加一个名单外 approval 不能通过门禁。
 
@@ -45,9 +46,33 @@ required Code Owners review 保证每个 PR 至少获得一名 Code Owner approv
 
 `pull_request_review` 在 fork PR 上使用只读权限上下文，不能直接写审批状态。review 事件先由无写权限的 `codeowner-review-trigger.yml` 记录 PR 编号，再由默认分支上的受信任 `workflow_run` 读取该编号并写回状态。
 
+### 算子检视行评
+
+开启 `ENABLE_OPERATOR_REVIEW=true` 后，面向 `main` 或 `v26.11.0` 及以上版本分支的 PR 仅在首次创建时自动触发 code-review。版本分支采用 `v主版本.次版本.修订号` 格式，三段均为数字，按数值比较，不设版本上限。追加提交和重新打开 PR 不会自动检视。
+
+在开放 PR 的 **Conversation** 页单独新发一条命令。两条命令与 `/run-npu-ci` 共用[触发名单](../.github/npu-ci-users.json)。
+
+| 命令 | 用途 |
+| --- | --- |
+| `/code-review` | 调用 Skill 检视最新提交并发布行评，同一版本已发布过则跳过。 |
+| `/commit-solved` | 立即复查行评解决人和审批状态，不调用模型，也不会自动解决讨论。 |
+
+也可在 **Actions** 中选择 `main` 并填写 PR 编号。**FLA Operator Review** 默认预览，勾选 `publish` 后发布。**Code Owner Approval** 仅复查合入条件，系统每小时也会自动复查。
+
+#### 如何处理同一个 PR 中的两条不同意见
+
+| 场景 | 普通开发者 | Committer（目标分支全仓 Code Owner） |
+| --- | --- | --- |
+| 意见一，采纳 | 修改代码、补测并推送。在原行评下回复提交链接和测试结果，`@` Committer 复查。 | 检查修改和测试结果，确认修复后点击「已解决」。 |
+| 意见二，不采纳 | 在原行评下说明理由，附代码或测试依据，`@` Committer 确认。 | 核实依据，认可后点击「已解决」。 |
+| 仍有异议 | 按反馈修改代码或补充说明，再次通知 Committer。 | 说明还需补充什么，保留讨论。 |
+| 两条均已确认 | 查看 `Code Owner Approval` 状态。需要立即刷新时，由名单内用户评论 `/commit-solved`。 | 按原流程审批，确认所有合入条件满足后再合并。 |
+
+只有目标分支的 5 位全仓负责人点击「已解决」才有效。其他人误点后，请重新打开讨论。全部行评确认后，仍须满足两人审批等合入条件。NPU CI 可并行运行。
+
 ## ABI 兼容性
 
-如果 PR 修改了算子 `def`、`aclnn` 接口入参类型、返回值、必选/可选属性，或修改了 `torch` 接口入参类型等可能导致 ABI 不一致的内容，仍必须由 `weinachuan` 检视确认。该要求通过 GitHub 原生 Code Owners review 生效，不再由自定义检视 workflow 自动阻塞。
+如果 PR 修改了算子 `def`、`aclnn` 接口入参类型、返回值、必选或可选属性，或修改了 `torch` 接口入参类型等可能导致 ABI 不一致的内容，必须由对应路径的 Code Owner 检视确认。GitHub 原生 Code Owners review 按变更文件路径执行这项要求。
 
 需要重点关注的 ABI 风险区域：
 
@@ -61,7 +86,9 @@ required Code Owners review 保证每个 PR 至少获得一名 Code Owner approv
 
 ## NPU CI 门禁
 
-常规 NPU 冒烟在第 05 项依次执行 Example/ST和变更命中的算子 ATK。各平台按用例输入和运行环境复用通过结果，失败或缺失的结果重新实测。[登记、缓存与复现](../tests/atk/smoke/README.md)；分支的 KDA/GDN 模型回归在 Actions 中手动启动，见[模型任务](../ci/model_cases/README.md)。
+常规 NPU 冒烟在第 05 项执行 Example/ST 和变更命中的单算子 ATK，不执行 GDN/KDA 模型用例或查询模型 CPU 标杆。ATK 只读本机 `atk-reference/main`，未命中时仅在内存计算，不创建 PR 缓存目录。[登记、缓存与复现](../tests/atk/smoke/README.md)。完整模型清单通过 Actions 的独立[模型回归任务](../ci/model_cases/README.md)手动执行，支持精确发布包版本、main 或 v26.10.0 及以上源码分支，以及面向这些分支的 PR 合并结果。
+
+独立 PR 模型回归固定 GitHub 测试合并 SHA，并核对其父提交为启动时目标分支最新 HEAD 和 PR head，供 A2/A5 共用；运行期间 main 或目标版本分支继续合入，不会让本次快照结果失效。此入口始终只读 main CPU 标杆缓存，auto 未命中时仅在本次任务内存中计算，不回写共享缓存。它不改变下述常规 NPU CI 的门禁策略。
 
 检查项的 context 名称、顺序和阶段映射统一维护在 `.github/scripts/npu_ci_checks.json`；触发、默认状态、结果发布、异常收敛和分支保护配置均读取这份定义。非默认目标分支按固定 base commit 读取其定义，尚未迁移的旧分支兼容读取原 workflow 中的 context。默认状态检查或写入异常时，workflow 失败，并尽力将当前及历史 NPU 状态写为 failure，使旧成功结果失效。
 
@@ -79,6 +106,10 @@ NPU 资源有限，`NPU CI` 不会由 PR 新建、重开或 push 新 commit 自�
 A5 job 使用 `self-hosted,linux,npu,ascend950,flash-linear-attention-npu-a5` 标签，不限制 CPU 架构，可由 x64 或 ARM64 原生 A5 runner 承接。一次触发仍只有 A2、A5 两个设备 job；A5 只选择一台匹配 runner，不增加第三项架构门禁。缺镜像时，首选 runner 的宿主机探测须找到至少一张健康、无进程且能取得 CI 锁的卡。两平台都复用本机镜像，镜像缺失时由正式任务按对应 Dockerfile 构建。A5 使用本机原生架构的 `fla-npu-ci:9.1.0-950` 镜像，配套 CANN 9.2.1、Python 3.12、PyTorch/torch_npu 2.12.0。
 
 A2/A5 共用 Git 源码获取流程：首次 checkout 直连，失败后启用主机 `CI_PROXY_SCRIPT` 的 `proxyon` 并重试；fetch 目标分支和 PR head、补充浅克隆历史也有有限超时及代理重试。源码现场合并后、启动容器前，设备只读取本地 Git，核对 prepare 固定的 base/head SHA、已获取的分支 ref 及两个 commit 的合并祖先关系，不调用 GitHub API。运行中的远程 head 监控通过 Git ref 尽力查询，连接失败只告警并继续。PR 是否仍 open、非草稿、未合并及目标分支是否变化，由 GitHub-hosted prepare/finalize 检查；本地 Git 无法证明这些实时元数据，finalize 无法确认时不发布成功。
+
+ATK 冒烟报告和平台结果 artifact 各自最多上传 4 次。上传失败后依次等待 10、30、60 秒，再用同名 artifact 重传已有文件。任意一次成功即继续，4 次均失败则该平台任务失败。ATK 冒烟报告的重试在清理临时文件前完成。保存冒烟缓存失败只记录告警，后续报告上传照常执行。
+
+汇总端下载失败或双平台报告文件不齐全时采用相同重试策略，兼容仅重跑失败 job 时复用同一次 run 中另一平台的已有报告。汇总端仍校验报告内容、身份、精度和执行矩阵。
 
 PR 合入前，当前 head commit 的 6 个 NPU 状态和自动执行的 `CI 契约测试` 必须全部成功；当 PR 更新 commit 后，旧 commit 上的 CI 成功状态自动失效，需要 CI 触发名单中的账号重新触发 NPU CI。
 

@@ -1,0 +1,15 @@
+{
+  "source_root": "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd_prepare",
+  "platforms": {
+    "A5": true
+  },
+  "cache_reference_dirs": [],
+  "stable_adapters": [
+    "chunk_gated_delta_rule_fwd_prepare"
+  ],
+  "kernel_arch_dirs": [
+    "arch22",
+    "arch35",
+    "arch92"
+  ]
+}

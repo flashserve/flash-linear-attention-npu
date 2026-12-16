@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <utility>
 
 namespace fla_npu_stable {
 namespace stable {
@@ -179,8 +180,10 @@ inline void fill_meta(AtenTensorHandle handle, TensorMeta* meta) {
   meta->storage_numel = storage_bytes / item_size;
   // aclCreateTensor wants the *storage* base address and takes storage_offset
   // separately; the shim's data_ptr already includes the offset.
-  meta->data = static_cast<uint8_t*>(tensor_data) -
-               meta->storage_offset * item_size;
+  if (tensor_data != nullptr) {
+    meta->data = static_cast<uint8_t*>(tensor_data) -
+                 meta->storage_offset * item_size;
+  }
   TORCH_ERROR_CODE_CHECK(
       aoti_torch_get_device_type(handle, &meta->device_type));
   TORCH_ERROR_CODE_CHECK(
@@ -433,6 +436,7 @@ class AclTensorView {
   }
 
   aclTensor* get() const { return ptr_; }
+  aclTensor* release() { return std::exchange(ptr_, nullptr); }
 
  private:
   aclTensor* ptr_ = nullptr;

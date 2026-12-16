@@ -69,6 +69,7 @@ _ASCENDC_OPS = (
     "npu_recurrent_kda",
     "npu_mega_recurrent_kda",
     "npu_mega_recurrent_kda_metadata",
+    "npu_kda_recoverssm_commit_compact_fused",
 )
 
 BACKWARD_OPS = {
@@ -91,6 +92,8 @@ MUTATED_ARGUMENTS = {
     "npu_causal_conv1d_update": ("conv_state",),
     "npu_recurrent_kda": ("initial_state",),
     "npu_mega_recurrent_kda": ("conv_state", "replay_u", "replay_k", "replay_decay"),
+    "npu_kda_recoverssm_commit_compact_fused": ("conv", "state"),
+    "kda_recoverssm_commit_compact_fused": ("conv", "state"),
     "recurrent_gated_delta_rule": ("state",),
     "npu_recurrent_gated_delta_rule": ("state",),
     "npu_merge_fwd_bwd_kernel": ("h",),

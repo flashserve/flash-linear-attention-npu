@@ -430,7 +430,8 @@ def recurrent_kda_reference(
         else:
             cu_seqlens = [0, total_tokens]
     ranges = _seq_ranges(total_tokens, cu_seqlens)
-    state_dtype = initial_state.dtype if initial_state is not None else torch.float32
+    state_dtype = (work_dtype if q.dtype == torch.float64 else
+                   initial_state.dtype if initial_state is not None else torch.float32)
     if initial_state is None:
         state = torch.zeros((len(ranges), hv, dv, dk), dtype=work_dtype, device=q.device)
     else:
@@ -479,6 +480,7 @@ def _visible_outputs(
     ssm_state_indices: Optional[torch.Tensor],
     *,
     triton_final_state: bool = False,
+    high_precision: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     out, final_state = outputs
     inplace_final_state = bool(spec.get("inplace_final_state", False))
@@ -523,7 +525,7 @@ def _visible_outputs(
         # state contract before normalizing every compared value to FP32.
         if triton_final_state and state_dtype == "bf16":
             final_state = final_state.to(torch.bfloat16)
-        if state_dtype == "bf16" or not inplace_final_state:
+        if not high_precision and (state_dtype == "bf16" or not inplace_final_state):
             final_state = final_state.to(torch.float32)
         visible.append(final_state)
     return tuple(visible)
@@ -559,7 +561,8 @@ def run_torch_reference(
         lower_bound=float(spec.get("lower_bound", -5.0)),
         state_v_first=bool(spec.get("state_v_first", False)),
     )
-    return _visible_outputs(outputs, spec, inputs["valid_tokens"], inputs["ssm_state_indices"])
+    return _visible_outputs(outputs, spec, inputs["valid_tokens"], inputs["ssm_state_indices"],
+                            high_precision=high_precision)
 
 
 def run_cpu(spec: dict[str, Any], high_precision: bool = False):

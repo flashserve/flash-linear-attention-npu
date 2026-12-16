@@ -1890,8 +1890,10 @@ globalThis.core = { setFailed: (message) => records.push({ kind: 'failed', paylo
         names = [step.get("name", "") for step in self.matrix_steps]
         cleanup = next(index for index, name in enumerate(names) if name.startswith("清理 "))
         record = next(index for index, name in enumerate(names) if name.startswith("记录 "))
-        upload = next(index for index, name in enumerate(names) if name.startswith("上传 "))
+        step_ids = [step.get("id") for step in self.matrix_steps]
+        upload = step_ids.index("upload_results_1")
         self.assertIn("always()", self.matrix_steps[cleanup]["if"])
+        self.assertLess(step_ids.index("upload_atk_4"), cleanup)
         self.assertLess(cleanup, record)
         self.assertLess(record, upload)
 

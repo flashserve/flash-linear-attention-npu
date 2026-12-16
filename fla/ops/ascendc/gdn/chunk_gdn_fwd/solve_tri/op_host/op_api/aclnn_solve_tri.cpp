@@ -325,6 +325,15 @@ static aclnnStatus ParamsDataContiguous(SolveTriParams &params, aclOpExecutor *e
         return ret;
     }
  
+     if (params.cuSeqlens != nullptr || params.chunkIndices != nullptr) {
+         const std::string layout = params.layout == nullptr ? "bsnd" : params.layout;
+         if (layout == "bsnd" || layout == "bnsd" || layout == "bhtd") {
+             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "cu_seqlens,chunk_indices",
+                 "actual=present; expected both null for layout " + layout);
+             return ACLNN_ERR_PARAM_INVALID;
+         }
+     }
+
      if (!(ParamsDataContiguous(params, executorPtr) == ACLNN_SUCCESS)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
             OP_NAME, "x",

@@ -1,10 +1,12 @@
 """Compare the public KDA forward/backward chain with the ATK dual references."""
 import math
+import time
 from pathlib import Path
 import sys
 from types import SimpleNamespace
 
 import torch
+from cpu_refs import outputs
 from atk.configs.case_config import CaseConfig
 from atk.tasks.post_process.cv_fused_double_benchmark_compare import CvFusedDoubleBenchmarkAccuracyCompare
 
@@ -14,7 +16,7 @@ sys.path[:0] = [str(ROOT), str(SMOKE / "chunk_kda_fwd"), str(SMOKE / "chunk_kda_
 from examples import chunk_kda as model
 from executor_chunk_kda_fwd_v2 import PublicForwardApi
 from executor_chunk_kda_fwd import _PreparedInputs
-import executor_chunk_kda_bwd_A2 as backward
+import executor_chunk_kda_bwd_arch22 as backward
 
 THRESHOLDS = dict(max_re_ratio=5, avg_re_ratio=1.5, root_mean_squared_ratio=1.5)
 GRADIENTS = ("dq", "dk", "dv", "dbeta", "dg")
@@ -78,7 +80,10 @@ def npu_chain(inputs, grad, case, cu, device):
 
 def run_case(case, cu, device, result):
     inputs, grad = make_inputs(case)
+    started = time.monotonic()
     actual, caches = npu_chain(inputs, grad, case, cu, device)
+    timings = result.setdefault("timings", {})
+    timings["npu_seconds"] = time.monotonic() - started
     values = {n: inputs[n].transpose(1, 2).contiguous() for n in ("q", "k", "v", "g", "beta")}
     spec = dict(B=case["B"], H=case["H"], HV=case["H"], T=case["T"], K=128, V=128, layout="BNSD",
                 chunk_size=64, scale=128 ** -0.5, epsilon=1e-6, safe_gate=True, lower_bound=case["lower_bound"],
@@ -87,22 +92,35 @@ def run_case(case, cu, device, result):
                 return_intermediate_states=False, q_dtype="bf16", g_dtype="fp32", beta_dtype="bf16")
     prepared = _PreparedInputs(**values, A_log=inputs["A_log"], dt_bias=inputs["dt_bias"],
                                initial_state=None, cu_seqlens=cu, chunk_indices=None)
-    control = PublicForwardApi._run_cpu_control(prepared, spec)[:2]
-    truth = PublicForwardApi._run_fp64(prepared, spec)[:2]
+    materialized = dict(**values, A_log=inputs["A_log"], dt_bias=inputs["dt_bias"], cu_seqlens=cu)
+    control = outputs("kda-forward/control", case, materialized, spec,
+                      lambda: PublicForwardApi._run_cpu_control(prepared, spec)[:2], result)
+    truth = outputs("kda-forward/high", case, materialized, spec,
+                    lambda: PublicForwardApi._run_fp64(prepared, spec)[:2], result)
     metrics = result["metrics"] = {}
+    started = time.monotonic()
     for i, name in enumerate(("o", "final_state")):
         metrics[name] = compare(actual[i], control[i], truth[i], name)
+    timings["compare_seconds"] = time.monotonic() - started
     del control, truth
 
     caches.update(v=values["v"], beta=values["beta"], raw_g=values["g"], d_o=grad.transpose(1, 2).contiguous(),
                   A_log=inputs["A_log"], dt_bias=inputs["dt_bias"].reshape(case["H"], 128))
     spec.update(mode="varlen" if cu else "dense", layout="BSND", with_l2=True, with_bias=True,
                 beta_mode="plain", raw_g_dtype="fp32", seqlens=[b-a for a, b in zip(cu, cu[1:])] if cu else None)
-    control = backward._cast_cpu_outputs_to_abi(backward.cpu_reference(caches, spec, high_precision=False), spec)
-    truth = backward.cpu_reference(caches, spec, high_precision=True)
+
+    def cpu_control():
+        low = backward.cpu_reference(caches, spec, high_precision=False)
+        return backward._cast_cpu_outputs_to_abi(low, spec)[:len(GRADIENTS)]
+
+    control = outputs("kda-backward/control", case, caches, spec, cpu_control, result)
+    truth = outputs("kda-backward/high", case, caches, spec,
+                    lambda: backward.cpu_reference(caches, spec, high_precision=True)[:len(GRADIENTS)], result)
+    started = time.monotonic()
     for i, name in enumerate(GRADIENTS):
         a, low, high = actual[i + 2], control[i], truth[i]
         if cu and a.ndim == high.ndim + 1 and a.shape[0] == 1:
             low, high = low.unsqueeze(0), high.unsqueeze(0)
         metrics[name] = compare(a, low, high, name)
+    timings["compare_seconds"] += time.monotonic() - started
     return all(item["passed"] for item in metrics.values())

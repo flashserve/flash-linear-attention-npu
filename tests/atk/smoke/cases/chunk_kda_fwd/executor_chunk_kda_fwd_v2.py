@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "chunk_kda_fwd_fuse
 from executor_chunk_kda_fwd import ChunkKdaFwdApi as ForwardReference, _apply_output_policy, _public_kwargs, _spans
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "chunk_kda_fwd_prepare"))
-from executor_chunk_kda_fwd_prepare_a2 import PreparedInputs, run_cpu as prepare_cpu
+from executor_chunk_kda_fwd_prepare_arch22 import PreparedInputs, run_cpu as prepare_cpu
 
 
 def _run_public(inputs, spec):
