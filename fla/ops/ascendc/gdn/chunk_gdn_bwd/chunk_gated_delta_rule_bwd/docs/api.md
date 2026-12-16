@@ -143,7 +143,7 @@ A2/A3 对 `dq/dk/dv/dBeta/dG` 判断与输入和其他梯度的存储重叠，�
 
 ## 返回码
 
-以下配对、属性、shape 和 dtype 约束在 L2 Host 检查。必传指针有效且 executor 创建成功后，任一必选输入为空张量时，`GetWorkspaceSize` 以 `ACLNN_SUCCESS` 和 `workspaceSize=0` 短路，不下发计算。
+以下配对、属性、shape 和 dtype 约束在 L2 Host 检查。在 A2/A3 的 C16、C32 定长 FP32 反向中，`T=0` 且需要 `dh0` 时仍校验参数并写出梯度。有 `dht` 时复制其值，缺省时填零，调用方按返回的工作空间大小正常执行。其余路径在必传指针有效且 executor 创建成功后，任一必选输入为空张量时，`GetWorkspaceSize` 以 `ACLNN_SUCCESS` 和 `workspaceSize=0` 短路，不下发计算。
 
 | 返回码 | 触发条件 |
 | --- | --- |

@@ -117,3 +117,28 @@ def test_c32_backward_rejects_exp2(chunk):
     with pytest.raises(RuntimeError, match="useExp2=1"):
         npu_chunk_gated_delta_rule_bwd(
             q, q, q, g, g, a, q.transpose(1, 2), 0.1, chunk_size=chunk, layout="BNSD", use_exp2=True)
+
+
+@pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="requires DAV_2201")
+@pytest.mark.parametrize("chunk", [16, 32])
+@pytest.mark.parametrize("layout", ["BNSD", "BSND"])
+@pytest.mark.parametrize("has_dht", [False, True])
+def test_empty_state_gradient(chunk, layout, has_dht):
+    import torch_npu  # noqa: F401
+    from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_bwd, npu_chunk_gated_delta_rule_fwd
+
+    device = torch.device(os.environ["GDN_TEST_DEVICE"])
+    if not torch.npu.get_device_name(device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93")):
+        pytest.skip("requires DAV_2201")
+    shape = (2, 1, 0, 32) if layout == "BNSD" else (2, 0, 1, 32)
+    q = torch.empty(shape, device=device, dtype=torch.float32)
+    g = torch.empty(2, 0, 1, device=device, dtype=torch.float32)
+    h0 = torch.ones(2, 1, 32, 32, device=device, dtype=torch.float32)
+    dt = torch.arange(h0.numel(), dtype=torch.float32).reshape_as(h0).to(device).transpose(-1, -2)
+    opts = dict(initial_state=h0, scale=0.1, layout=layout, chunk_size=chunk)
+    o, ht, gc, a, *_ = npu_chunk_gated_delta_rule_fwd(
+        q, q, q, g, g, output_final_state=True, disable_recompute=True, **opts)
+    torch.testing.assert_close(ht, h0, atol=0, rtol=0)
+    grads = npu_chunk_gated_delta_rule_bwd(q, q, q, gc, g, a, o, dht=dt if has_dht else None, **opts)
+    assert all(x.numel() == 0 for x in grads[:5])
+    torch.testing.assert_close(grads[5], dt if has_dht else torch.zeros_like(h0), atol=0, rtol=0)

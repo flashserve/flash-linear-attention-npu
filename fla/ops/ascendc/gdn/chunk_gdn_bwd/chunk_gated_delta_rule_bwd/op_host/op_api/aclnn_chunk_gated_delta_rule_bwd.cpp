@@ -14,6 +14,7 @@
 #include "../../../../chunk_gdn_fwd/chunk_gated_delta_rule_fwd_h/op_host/op_api/chunk_gated_delta_rule_fwd_h.h"
 
 #include "aclnn_kernels/cast.h"
+#include "level0/fill.h"
 #include "aclnn_kernels/contiguous.h"
 #include "aclnn_kernels/reshape.h"
 #include "aclnn_kernels/transpose.h"
@@ -568,12 +569,12 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
             return checkRet;
         }
     }
-    if (!(info.batch > 0 && info.hk > 0 && info.hv > 0 && info.tokens > 0)) {
+    if (!(info.batch > 0 && info.hk > 0 && info.hv > 0 && (info.tokens > 0 || (c32 && info.tokens == 0)))) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "B/HK/HV/T",
             std::to_string(info.batch) + "," + std::to_string(info.hk) + "," +
                 std::to_string(info.hv) + "," + std::to_string(info.tokens),
-            "B/HK/HV/T must be positive");
+            "B/HK/HV must be positive; T must be positive except for empty C16/C32 sequences");
         return ACLNN_ERR_PARAM_INVALID;
     }
     const int64_t width = c32 ? 32 : DIM_128;
@@ -605,7 +606,7 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
             OP_NAME, "B", std::to_string(info.batch), "varlen rank-4 input requires B=1");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (info.sequenceMajor) {
+    if (info.sequenceMajor && info.tokens > 0) {
         // DataCopyExtParams expresses the GM row gap in bytes. The same
         // bound protects public input gathers and gradient output scatters.
         const uint64_t rowBytes = DIM_128 * (params.q->GetDataType() == DataType::DT_FLOAT ?
@@ -941,6 +942,33 @@ aclnnStatus LaunchC32(const Params &p, const ShapeInfo &info, const aclTensor *d
     return ACLNN_SUCCESS;
 }
 
+// With no tokens the state transition is the identity. Only dh0 has data.
+static aclnnStatus EmptyChunkGradient(const Params &params, aclOpExecutor *executor)
+{
+    ShapeInfo info;
+    const auto status = CheckParams(params, info);
+    if (status != ACLNN_SUCCESS) {
+        return status;
+    }
+    const aclTensor *src = params.dht;
+    if (src == nullptr) {
+        const int64_t sizes[] = {info.batch, info.hv, info.keyDim, info.valueDim};
+        const auto *dims = executor->AllocIntArray(sizes, 4);
+        const auto *zero = executor->AllocScalar(0.0f);
+        const auto *shape = dims ? executor->ConvertToTensor(dims, DataType::DT_INT32) : nullptr;
+        const auto *value = zero ? executor->ConvertToTensor(zero, DataType::DT_FLOAT) : nullptr;
+        if (shape && value) {
+            src = l0op::Fill(shape, value, dims, executor);
+        }
+    }
+    if (src == nullptr || l0op::ViewCopy(src, params.dh0Out, executor) == nullptr) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "dh0", "failed to initialize the state gradient for zero-token C16/C32");
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
+    return ACLNN_SUCCESS;
+}
+
 namespace gdn_bwd {
 
 aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
@@ -972,6 +1000,15 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
         if (params.useGateInKernel) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "raw gate", "requires nonempty input");
             return ACLNN_ERR_PARAM_INVALID;
+        }
+        if ((params.chunkSize == 16 || params.chunkSize == CHUNK_32) && IsDav2201Device() &&
+            params.dh0Out != nullptr && !params.dh0Out->IsEmpty() &&
+            params.g->GetViewShape().GetDimNum() == 3 && params.g->GetViewShape().GetDim(1) == 0) {
+            const auto status = EmptyChunkGradient(params, executorPtr);
+            if (status != ACLNN_SUCCESS) {
+                return status;
+            }
+            *workspaceSize = uniqueExecutor->GetWorkspaceSize();
         }
         uniqueExecutor.ReleaseTo(executor);
         return ACLNN_SUCCESS;
