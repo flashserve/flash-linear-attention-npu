@@ -7,11 +7,11 @@
  * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
  */
 
-#ifndef __RECURRENT_KDA_ARCH22_DECODE_ENGINE_INC_
-#define __RECURRENT_KDA_ARCH22_DECODE_ENGINE_INC_
+#ifndef __RECURRENT_KDA_ARCH22_DECODE_H_
+#define __RECURRENT_KDA_ARCH22_DECODE_H_
 
 #include "kernel_operator.h"
-#include "../../recurrent_kda_struct.h"
+#include "../recurrent_kda_struct.h"
 
 namespace RecurrentKdaArch22 {
 
@@ -898,4 +898,4 @@ private:
 
 } // namespace RecurrentKdaArch22
 
-#endif // __RECURRENT_KDA_ARCH22_DECODE_ENGINE_INC_
+#endif // __RECURRENT_KDA_ARCH22_DECODE_H_

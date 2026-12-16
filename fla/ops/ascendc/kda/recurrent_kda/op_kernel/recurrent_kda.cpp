@@ -17,8 +17,8 @@
 #include "arch35/recurrent_kda.h"
 #else
 #include "recurrent_kda.h"
-#include "arch22/short/short_engine.inc"
-#include "arch22/short/decode_engine.inc"
+#include "arch22/recurrent_kda_short.h"
+#include "arch22/recurrent_kda_decode.h"
 #endif
 #include "recurrent_kda_tiling_data.h"
 #include "recurrent_kda_tiling_key.h"
