@@ -39,7 +39,7 @@ __aicore__ inline void RunPublicFixedLane(const GeneralBwdFinalizeBuffers &b,
         begin=static_cast<uint64_t>(start+local*64);end=static_cast<uint64_t>(stop);
       }
       const uint32_t rows=end-begin<64?end-begin:64;
-      const uint32_t bandRows=t.gateMode==0 && l.vp>=64?64:24;
+      const uint32_t bandRows=(t.gateMode==0 && l.vp>=64)?64:16;
       // The compact KV256 band slots stay in the same owner record. Tiny tails
       // retain the legacy borrowed-record fallback and therefore use gen 0.
       const uint32_t generation=(l.k==256 && l.v==256 && l.cg==2)
@@ -142,7 +142,6 @@ __aicore__ inline void RunPublicFixedLane(const GeneralBwdFinalizeBuffers &b,
           for(uint32_t owner=0;owner<heads;++owner) {
             const uint64_t task=chunk*t.heads+firstHead+owner;
             src.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(inputs[owner].tail.parameterPartial));
-            if(!kv256)src.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
             a.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(paOut));
             d.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(pbOut));
             const uint32_t start=GetSubBlockIdx()*(l.kp/2),n=l.k-start<l.kp/2?l.k-start:l.kp/2;

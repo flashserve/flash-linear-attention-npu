@@ -41,10 +41,6 @@ __aicore__ inline uint32_t ColumnBands(Band *bands,uint32_t rows,uint32_t bandRo
 // dL and the gradient accumulator remain in record zero, never in the ring.
 __aicore__ inline void ScorePipelineCube(Cube &cube,const Layout &l,uint64_t base,uint64_t groupBase,
                                          const FinalizeWorkInputs &x,uint32_t bandRows,uint32_t owner) {
-    if((l.k==64 && l.v==64) || (l.k==128 && l.v==128)) {
-        for(uint32_t col=0;col<l.k;col+=64)cube.RetireRecord();
-        return;
-    }
     const bool compact=l.k==256 && l.v==256 && l.cg==2 && CacheScoreScalars(l,x.direct.rows);
     for(uint32_t col=0;col<l.k;col+=64) {
         Band bands[8];const uint32_t count=ColumnBands(bands,x.direct.rows,bandRows,col,l.k-col<64?l.k-col:64);
@@ -82,18 +78,6 @@ __aicore__ inline void ScorePipelineVector(MatrixVector &vector,AscendC::LocalTe
     const bool compact=kv256 && l.cg==2 && CacheScoreScalars(l,x.direct.rows);
     ScoreBand band;band.Init(vector.OperandScratch(),kv256);
     ScoreMerge merge;merge.Init(scratch);DirectScore score;score.Init(scratch);
-    if((l.k==64 && l.v==64) || (l.k==128 && l.v==128)) {
-        for(uint32_t col=0;col<l.k;col+=64) {
-            const uint32_t width=l.k-col<64?l.k-col:64;
-            DirectScoreInputs s{x.direct.q,x.direct.k,x.direct.g,x.ds,
-                {base+l.Offset(Score::Dl),C,1},{base+l.Offset(Key::Dq),l.kp,1},
-                {base+l.Offset(Key::Dk),l.kp,1},{base+l.Offset(Key::Dg),l.kp,1},
-                x.direct.beta,x.direct.betaPartial,x.direct.rows,width,col,x.direct.exponentDerivative,true};
-            score.Run(s);
-            CrossCoreSetFlag<0x2,PIPE_MTE3>(RETIRE_READY);CrossCoreWaitFlag<0x2,PIPE_MTE2>(RETIRE_ACK);
-        }
-        return;
-    }
     for(uint32_t col=0;col<l.k;col+=64) {
         const uint32_t width=l.k-col<64?l.k-col:64;
         band.CacheSources(cache,x.direct.q,x.direct.k,x.direct.g,x.direct.rows,col,width);

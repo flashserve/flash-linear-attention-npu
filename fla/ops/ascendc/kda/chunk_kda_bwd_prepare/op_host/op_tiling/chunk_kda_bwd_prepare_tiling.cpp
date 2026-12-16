@@ -77,11 +77,7 @@ ge::graphStatus Tiling4ChunkKdaBwdPrepare(gert::TilingContext *context)
         platform.GetCurNpuArch() == NpuArch::DAV_3510,
     };
     if(aqkDesc->GetDataType()==ge::DT_FLOAT && platform.GetCurNpuArch()==NpuArch::DAV_2201) {
-        const auto &vShape=context->GetRequiredInputShape(KDA_PREPARE_INPUT_V_NEW)->GetStorageShape();
-        const auto &hShape=context->GetRequiredInputShape(KDA_PREPARE_INPUT_H)->GetStorageShape();
-        const bool packedKv256=cuShape && vShape.GetDim(vShape.GetDimNum()-1)==256 &&
-            hShape.GetDim(hShape.GetDimNum()-1)==256;
-        ctx.aicCoreNum=cuShape && !packedKv256?platform.GetCoreNumAiv():platform.GetCoreNumAic();
+        ctx.aicCoreNum=platform.GetCoreNumAic();
     }
     ctx.isA6 = platform.GetCurNpuArch() == NpuArch::DAV_9201;
     ChunkKdaBwdPrepareTilingProcessor processor(ctx, *tiling);

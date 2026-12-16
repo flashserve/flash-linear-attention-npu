@@ -183,13 +183,13 @@ public:
             return FailCapability("aic_num", "0", "platform must report at least one AIC core");
         }
         blockDim_ = static_cast<uint32_t>(std::min<int64_t>(ctx_.aicCoreNum, tiling_.workTaskNum));
-        const uint64_t generalPath=general?(tiling_.isVariable && tiling_.K==256 && tiling_.V==256?2:1):0;
+        const uint64_t generalPath=general?(tiling_.isVariable?2:1):0;
         tilingKey_ = GET_TPL_TILING_KEY(
             tiling_.inputLayout, tiling_.isVariable,
             static_cast<uint64_t>(ctx_.doTokenMajor ? 1 : 0),generalPath);
         const size_t scratchSize = (general || ctx_.isA5 || ctx_.isA6) ? 0 : static_cast<size_t>(blockDim_) * 65536;
         workspaceSize_ = ctx_.sysWorkspaceSize + scratchSize;
-        if(general && (!tiling_.isVariable || (tiling_.K==256 && tiling_.V==256))) {
+        if(general) {
             if(!KDA::Arch22::Pipeline64::MakeLayout(tiling_.K,tiling_.V,tiling_.totalChunkNum,
                 tiling_.NV,1,ctx_.aicCoreNum,ctx_.sysWorkspaceSize,tiling_.pipeline))
                 return FailValue("workspace","overflow","pipeline workspace must fit address space");

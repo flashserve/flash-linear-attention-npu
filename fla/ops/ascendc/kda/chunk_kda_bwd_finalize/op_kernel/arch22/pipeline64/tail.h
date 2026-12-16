@@ -27,7 +27,6 @@ class Tail {
     __aicore__ inline void Read(F dst,uint64_t address,uint64_t offset,uint32_t n) {
         using namespace AscendC;
         GlobalTensor<T> gm;gm.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(address));
-        if(!kv256_)gm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         auto raw=transfer_.ReinterpretCast<T>();
         DataCopyExtParams cp{1,uint32_t(n*sizeof(T)),0,0,0};
         DataCopyPadExtParams<T> pad{true,0,0,T(0)};
@@ -60,7 +59,6 @@ class Tail {
         small_.SetValue(32,first);small_.SetValue(33,second);
         SetFlag<HardEvent::S_MTE3>(EVENT_ID0);WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
         GlobalTensor<float> gm;gm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(address));
-        if(!kv256_)gm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         DataCopy(gm[lane_*8],small_[32],8);
         CrossCoreSetFlag<0x2,PIPE_MTE3>(RETIRE_READY);
         CrossCoreWaitFlag<0x2,PIPE_MTE2>(RETIRE_ACK);
@@ -85,7 +83,6 @@ public:
         if(aligned!=pitch)Duplicate(transfer_,0.f,1024);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
         GlobalTensor<T> gm;gm.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(address));
-        if(!kv256_)gm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         auto raw=transfer_.ReinterpretCast<T>();
         DataCopyExtParams cp{uint16_t(rows),uint32_t(n*sizeof(T)),uint32_t((stride-n)*sizeof(T)),
             uint32_t((pitch-aligned)/block),0};
@@ -106,7 +103,6 @@ public:
         using namespace AscendC;
         const uint32_t aligned=(n+7)/8*8;
         GlobalTensor<float> gm;gm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(address));
-        if(!kv256_)gm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         DataCopyExtParams cp{uint16_t(rows),uint32_t(n*4),uint32_t((stride-n)*4),
             uint32_t((pitch-aligned)/8),0};
         DataCopyPadExtParams<float> pad{true,0,uint8_t(aligned-n),0.0f};
@@ -123,7 +119,6 @@ public:
         else Cast(raw,src,RoundMode::CAST_RINT,rows*pitch);
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
         GlobalTensor<T> gm;gm.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(address));
-        if(!kv256_)gm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         DataCopyExtParams cp{uint16_t(rows),uint32_t(n*sizeof(T)),uint32_t((pitch-aligned)/block),
             uint32_t((stride-n)*sizeof(T)),0};
         DataCopyPad(gm,raw,cp);
@@ -150,10 +145,6 @@ public:
         GlobalTensor<InputT> gq,gk;
         gq.SetGlobalBuffer(reinterpret_cast<__gm__ InputT*>(dqAddress));
         gk.SetGlobalBuffer(reinterpret_cast<__gm__ InputT*>(dkAddress));
-        if(!kv256_) {
-            gq.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
-            gk.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
-        }
         DataCopyExtParams cq{uint16_t(rows),uint32_t(n*sizeof(InputT)),uint32_t((pitch-alignedIn)/blockIn),
             uint32_t((dqStride-n)*sizeof(InputT)),0};
         DataCopyExtParams ck{uint16_t(rows),uint32_t(n*sizeof(InputT)),uint32_t((pitch-alignedIn)/blockIn),
@@ -181,7 +172,7 @@ public:
             Read<float>(small_,in.aLog,0,1);Exp(small_,small_,1);ScalarReady();a=small_.GetValue(0);
         }
         for(uint32_t end=in.rows;end>0;) {
-            const uint32_t batch=Owner?4:8;
+            const uint32_t batch=Owner?4:(pitch<=32?32:(pitch<=64?16:8));
             const uint32_t count=end<batch?end:batch,first=end-count,elements=count*pitch;
             const uint64_t pos=(uint64_t(first)*l.kp+start)*4;
             ReadBlock<float>(dq,record+l.Offset(Key::Dq)+pos,l.kp,count,n,pitch);

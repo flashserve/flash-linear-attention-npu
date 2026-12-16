@@ -189,7 +189,6 @@ class ScoreBand {
     __aicore__ inline void Read(F dst,Matrix src,uint32_t row,uint32_t col,uint32_t rows,uint32_t n,uint32_t pitch) {
         using namespace AscendC;
         GlobalTensor<float> gm;gm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(src.address));
-        if(!kv256_)gm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         DataCopyExtParams cp{uint16_t(rows),n*4,(src.rowStride-n)*4,(pitch-Pad8(n))/8,0};
         DataCopyPadExtParams<float> pad{true,0,uint8_t(Pad8(n)-n),0.f};
         DataCopyPad(dst,gm[uint64_t(row)*src.rowStride+col],cp,pad);
@@ -197,7 +196,6 @@ class ScoreBand {
     __aicore__ inline void Write(F src,Matrix dst,uint32_t row,uint32_t col,uint32_t rows,uint32_t n,uint32_t pitch) {
         using namespace AscendC;
         GlobalTensor<float> gm;gm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(dst.address));
-        if(!kv256_)gm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         DataCopyExtParams cp{uint16_t(rows),n*4,(pitch-Pad8(n))/8,(dst.rowStride-n)*4,0};
         DataCopyPad(gm[uint64_t(row)*dst.rowStride+col],src,cp);
     }
@@ -247,7 +245,7 @@ public:
         if(n<32) {Duplicate(ep,0.f,2048);PipeBarrier<PIPE_V>();}
         if(n)Adds(ep,values[start],0.f,uint64_t(n),uint8_t(b.m),{1,1,4,8});
         PipeBarrier<PIPE_V>();Muls(em,ep,-1.f,b.m*32);PipeBarrier<PIPE_V>();
-        return largest==largest && largest<=32.f;
+        return largest==largest && largest<=36.f;
     }
     // A physical AIV owns one head and publishes both safety words for that
     // head. The other AIV independently publishes its own owner predicate.

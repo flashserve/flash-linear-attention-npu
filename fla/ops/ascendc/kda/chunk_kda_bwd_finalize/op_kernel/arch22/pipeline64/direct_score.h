@@ -18,20 +18,18 @@ class DirectScore {
     AscendC::TBuf<AscendC::TPosition::VECCALC> buffer_;
     F storage_;
     uint32_t lane_;
-    __aicore__ inline void Read(F dst,Matrix src,uint32_t rows,uint32_t col,uint32_t n,uint32_t pitch) {
+    __aicore__ inline void Read(F dst,Matrix src,uint32_t rowStart,uint32_t rows,uint32_t col,uint32_t n,uint32_t pitch) {
         using namespace AscendC;
         GlobalTensor<float> gm;gm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(src.address));
-        gm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         DataCopyExtParams cp{uint16_t(rows),n*4,(src.rowStride-n)*4,(pitch-Pad8(n))/8,0};
         DataCopyPadExtParams<float> pad{true,0,uint8_t(Pad8(n)-n),0.0f};
-        DataCopyPad(dst,gm[col],cp,pad);
+        DataCopyPad(dst,gm[uint64_t(rowStart)*src.rowStride+col],cp,pad);
     }
-    __aicore__ inline void Write(Matrix dst,F src,uint32_t rows,uint32_t col,uint32_t n,uint32_t pitch) {
+    __aicore__ inline void Write(Matrix dst,F src,uint32_t rowStart,uint32_t rows,uint32_t col,uint32_t n,uint32_t pitch) {
         using namespace AscendC;
         GlobalTensor<float> gm;gm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(dst.address));
-        gm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         DataCopyExtParams cp{uint16_t(rows),n*4,(pitch-Pad8(n))/8,(dst.rowStride-n)*4,0};
-        DataCopyPad(gm[col],src,cp);
+        DataCopyPad(gm[uint64_t(rowStart)*dst.rowStride+col],src,cp);
     }
 public:
     static constexpr uint32_t FLOATS=21056;
@@ -49,21 +47,54 @@ public:
         auto betaRow=ex[256],reduce=ex[320],sum=ex[384],beta=ex[448],db=ex[512];
         Duplicate(db,0.0f,64);
         if(n) {
-            Duplicate(q,0.0f,20480);
+            const bool isDiagBand = (in.queryRows > 0 && in.queryStart == in.keyStart && in.queryRows == in.keyRows);
+            const uint32_t rowBase = isDiagBand ? in.queryStart : 0;
+            const uint32_t rowCnt = isDiagBand ? in.queryRows : in.rows;
+            if(n < 32) {
+                Duplicate(q,0.0f,rowCnt*32);Duplicate(k,0.0f,rowCnt*32);Duplicate(g,0.0f,rowCnt*32);
+                Duplicate(dq,0.0f,rowCnt*32);Duplicate(dk,0.0f,rowCnt*32);Duplicate(dg,0.0f,rowCnt*32);
+            }
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
             const uint32_t col=in.columnStart+start;
-            Read(q,in.q,in.rows,col,n,32);Read(k,in.k,in.rows,col,n,32);Read(g,in.g,in.rows,col,n,32);
-            Read(dq,in.dq,in.rows,col,n,32);Read(dk,in.dk,in.rows,col,n,32);Read(dg,in.dg,in.rows,col,n,32);
-            Read(ds,in.ds,in.rows,0,in.rows,64);Read(dl,in.dl,in.rows,0,in.rows,64);
-            Read(beta,{in.beta,64,1},1,0,in.rows,64);
+            Read(q,in.q,rowBase,rowCnt,col,n,32);Read(k,in.k,rowBase,rowCnt,col,n,32);Read(g,in.g,rowBase,rowCnt,col,n,32);
+            Read(dq,in.dq,rowBase,rowCnt,col,n,32);Read(dk,in.dk,rowBase,rowCnt,col,n,32);Read(dg,in.dg,rowBase,rowCnt,col,n,32);
+            Read(ds,in.ds,rowBase,rowCnt,rowBase,rowCnt,64);Read(dl,in.dl,rowBase,rowCnt,rowBase,rowCnt,64);
+            Read(beta,{in.beta,64,1},0,1,rowBase,rowCnt,64);
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
             SetFlag<HardEvent::MTE2_S>(EVENT_ID0);WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-            const uint32_t queryEnd=in.queryRows?in.queryStart+in.queryRows:in.rows;
-            const uint32_t keyEnd=in.keyRows?in.keyStart+in.keyRows:in.rows;
-            for(uint32_t i=in.queryStart;i<queryEnd;++i) {
+            const uint32_t qStartLoc = isDiagBand ? 0 : in.queryStart;
+            const uint32_t qEndLoc = isDiagBand ? rowCnt : (in.queryRows ? in.queryStart + in.queryRows : in.rows);
+            const uint32_t kStartLoc = isDiagBand ? 0 : in.keyStart;
+            const uint32_t kEndLoc = isDiagBand ? rowCnt : (in.keyRows ? in.keyStart + in.keyRows : in.rows);
+            for(uint32_t i=qStartLoc;i<qEndLoc;++i) {
                 Duplicate(betaRow,0.0f,32);PipeBarrier<PIPE_V>();
                 const float be=beta.GetValue(i);
-                for(uint32_t j=in.keyStart;j<=i && j<keyEnd;++j) {
+                uint32_t j=kStartLoc;
+                const uint32_t jLimit=(i+1<kEndLoc)?(i+1):kEndLoc;
+                for(;j+1<jLimit;j+=2) {
+                    const float s0=ds.GetValue(i*64+j), l0=j<i?dl.GetValue(i*64+j):0.0f;
+                    const float s1=ds.GetValue(i*64+j+1), l1=(j+1)<i?dl.GetValue(i*64+j+1):0.0f;
+                    if(s0==0.0f && l0==0.0f && s1==0.0f && l1==0.0f) continue;
+                    Sub(ex,g[i*32],g[j*32],32);Sub(ex[32],g[i*32],g[(j+1)*32],32);PipeBarrier<PIPE_V>();
+                    Muls(ex,ex,in.exponentDerivative,64);PipeBarrier<PIPE_V>();Exp(ex,ex,64);PipeBarrier<PIPE_V>();
+                    Mul(a,k[j*32],ex,64);PipeBarrier<PIPE_V>();
+                    Muls(b,a,s0,32);Muls(b[32],a[32],s1,32);
+                    Muls(z,a,l0*be,32);Muls(z[32],a[32],l1*be,32);PipeBarrier<PIPE_V>();
+                    Add(b,b,b[32],32);Add(z,z,z[32],32);PipeBarrier<PIPE_V>();
+                    Add(dq[i*32],dq[i*32],b,32);Add(dk[i*32],dk[i*32],z,32);
+                    Muls(b,a,l0,32);Muls(b[32],a[32],l1,32);PipeBarrier<PIPE_V>();
+                    Add(b,b,b[32],32);PipeBarrier<PIPE_V>();Mul(b,b,k[i*32],32);PipeBarrier<PIPE_V>();
+                    Add(betaRow,betaRow,b,32);
+                    Muls(a,q[i*32],s0,32);Muls(a[32],q[i*32],s1,32);
+                    Muls(b,k[i*32],l0*be,32);Muls(b[32],k[i*32],l1*be,32);PipeBarrier<PIPE_V>();
+                    Add(a,a,b,64);PipeBarrier<PIPE_V>();Mul(a,a,ex,64);PipeBarrier<PIPE_V>();
+                    Add(dk[j*32],dk[j*32],a,64);
+                    Mul(z,a,k[j*32],64);PipeBarrier<PIPE_V>();Muls(z,z,in.exponentDerivative,64);PipeBarrier<PIPE_V>();
+                    Sub(dg[j*32],dg[j*32],z,64);PipeBarrier<PIPE_V>();
+                    Add(z,z,z[32],32);PipeBarrier<PIPE_V>();
+                    Add(dg[i*32],dg[i*32],z,32);PipeBarrier<PIPE_V>();
+                }
+                for(;j<jLimit;++j) {
                     const float s=ds.GetValue(i*64+j), l=j<i?dl.GetValue(i*64+j):0.0f;
                     if(s==0.0f && l==0.0f) continue;
                     Sub(ex,g[i*32],g[j*32],32);PipeBarrier<PIPE_V>();
@@ -83,24 +114,24 @@ public:
                 }
                 ReduceSum(sum,betaRow,reduce,n);
                 SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
-                db.SetValue(i,sum.GetValue(0));
+                db.SetValue(rowBase+i,sum.GetValue(0));
             }
             SetFlag<HardEvent::S_MTE3>(EVENT_ID0);WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            Write(in.dq,dq,in.rows,col,n,32);Write(in.dk,dk,in.rows,col,n,32);Write(in.dg,dg,in.rows,col,n,32);
+            Write(in.dq,dq,rowBase,rowCnt,col,n,32);Write(in.dk,dk,rowBase,rowCnt,col,n,32);Write(in.dg,dg,rowBase,rowCnt,col,n,32);
         }
         if(in.accumulateBeta) {
             // F5 initializes this lane's partial; every subsequent K panel
             // adds its strictly-lower score contribution exactly once.
             Duplicate(ex,0.0f,64);
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-            Read(ex,{in.betaPartial+lane_*64*4,64,1},1,0,in.rows,64);
+            Read(ex,{in.betaPartial+lane_*64*4,64,1},0,1,0,in.rows,64);
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
             SetFlag<HardEvent::S_V>(EVENT_ID0);WaitFlag<HardEvent::S_V>(EVENT_ID0);
             Add(db,db,ex,64);
         }
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-        Write({in.betaPartial+lane_*64*4,64,1},db,1,0,in.rows,64);
+        Write({in.betaPartial+lane_*64*4,64,1},db,0,1,0,in.rows,64);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0);WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     }

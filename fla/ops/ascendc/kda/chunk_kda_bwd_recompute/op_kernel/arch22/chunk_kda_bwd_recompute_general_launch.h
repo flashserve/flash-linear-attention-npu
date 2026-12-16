@@ -29,6 +29,10 @@ __aicore__ inline void RunGeneralRecompute(GM_ADDR q,GM_ADDR k,GM_ADDR v,GM_ADDR
         RunRecomputeKv256<ValueT,GateT>(q,k,v,g,beta,a,aLog,bias,cu,indices,w,u,qg,kg,gk,workspace,t);
         return;
     }
+    if((t.K==64 || t.K==128) && (t.V==32 || t.V==64 || t.V==128)) {
+        RunRecomputeSmallCube<ValueT,GateT>(q,k,v,g,beta,a,aLog,bias,cu,indices,w,u,qg,kg,gk,workspace,t);
+        return;
+    }
     uint32_t core=AscendC::GetBlockIdx();
     // The 1:2 cross-core flag waits for both Vector participants. Keep both
     // lanes in this first correctness path; pane ownership replaces duplicate

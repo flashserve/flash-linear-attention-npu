@@ -22,7 +22,6 @@ class ScoreMerge {
     __aicore__ inline void Read(F x,Matrix m,uint32_t row,uint32_t col,uint32_t n) {
         using namespace AscendC;
         GlobalTensor<float> g;g.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(m.address));
-        g.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         DataCopyExtParams cp{1,n*4,0,0,0};
         DataCopyPadExtParams<float> pad{true,0,uint8_t(Pad8(n)-n),0.0f};
         DataCopyPad(x,g[uint64_t(row)*m.rowStride+col],cp,pad);
@@ -34,7 +33,6 @@ class ScoreMerge {
         Add(prior,prior,delta,n);
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
         GlobalTensor<float> g;g.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(m.address));
-        g.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         DataCopyExtParams cp{1,n*4,0,0,0};DataCopyPad(g[uint64_t(row)*m.rowStride+col],prior,cp);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0);WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
@@ -198,7 +196,6 @@ private:
     __aicore__ inline void ReadRows(F dst,Matrix m,uint32_t rows,uint32_t col,uint32_t n,uint32_t begin=0) {
         using namespace AscendC;
         GlobalTensor<float> gm;gm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(m.address));
-        gm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         DataCopyExtParams cp{uint16_t(rows),n*4,(m.rowStride-n)*4,(32-Pad8(n))/8,0};
         DataCopyPadExtParams<float> pad{true,0,uint8_t(Pad8(n)-n),0.f};
         DataCopyPad(dst,gm[uint64_t(begin)*m.rowStride+col],cp,pad);
@@ -206,7 +203,6 @@ private:
     __aicore__ inline void WriteRows(F src,Matrix m,uint32_t rows,uint32_t col,uint32_t n) {
         using namespace AscendC;
         GlobalTensor<float> gm;gm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(m.address));
-        gm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         DataCopyExtParams cp{uint16_t(rows),n*4,(32-Pad8(n))/8,(m.rowStride-n)*4,0};DataCopyPad(gm[col],src,cp);
     }
 };

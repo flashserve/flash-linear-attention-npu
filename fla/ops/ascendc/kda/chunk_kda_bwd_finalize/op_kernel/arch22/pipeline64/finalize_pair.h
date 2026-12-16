@@ -43,7 +43,7 @@ __aicore__ inline void RunFinalizeHeads(GM_ADDR workspace,const Layout &l,
     const uint64_t recordBase=base+l.Record(generation,0);
     const uint32_t rows=x[0].direct.rows;
     const bool kv256=(l.k==256 && l.v==256);
-    const uint32_t bandRows=x[0].tail.gateMode==0 && l.vp>=64?64:(kv256?16:24);
+    const uint32_t bandRows=(x[0].tail.gateMode==0 && l.vp>=64)?64:16;
     const uint32_t futureF0Stage=(precomputed & (1U<<2))?3:1;
     // Full-head F7 + fused panel path covers both norm-on and norm-off KV256.
     const bool panelEligible=kv256 && heads==2 && rows==64 &&
