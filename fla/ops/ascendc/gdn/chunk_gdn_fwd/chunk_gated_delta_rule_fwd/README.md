@@ -119,6 +119,7 @@ Python 在 C64 三段式通过 `use_gate_in_kernel=True` 启用 raw gate，并�
 - DAV_2201 的 C64 稳定入口对上述等宽 FP16/BF16 规格可接收 FP32 beta logits。开启 sigmoid 时返回 FP32 有效 beta，形状为 `[B,T,Hv]`。它包含 `allow_neg_eigval` 选择的倍数，且不受 `disable_recompute` 影响。
 - DAV_2201 的 Python 稳定入口支持 FP16 C64 混合空段 packed 输入，至少保留一个非空段。
 - A2/A3 的 C16 与 C32 共用融合核。每块独立计算门控前缀和及下三角逆矩阵，状态跨块传递。内部 32 行计算面板的无效行补零，公开 A 的形状为 `[B,Hv,T,chunkSize]`。C16 每 16 个 token 导出一次块首状态，空段不占块。
+- A2/A3 C16、C32 的 o 按 BSND 写出，支持四维 BSND 和等长一维底层存储。非连续输出先写连续暂存，再按原视图回填。packed 导出块首状态时，每个向量执行单元沿序列递增维护块偏移，空段不增加偏移。
 - FP32 `chunkSize=16/32` 在 A2/A3 上支持定长 BNSD/BSND、K-first、`K=V=32`。q/k 已归一化，beta 已激活，g 使用自然对数。q/k/v/g/beta 和可选初态均为 FP32。关闭核内激活、核内归一化和中间状态导出。每组核用 56 KiB 工作区，按 chunkSize 个 token 递推。仅前向不导出缓存时，Hv 必须是 Hk 的正整数倍。开启 `disable_recompute` 导出训练缓存时要求 `1 ≤ Hv/Hk ≤ 16`，保存 FP32 累计 gate 和 A，返回 q/k 别名，两个 rstd 均为空。
 - BF16 `chunkSize=16` 支持 A2、A3，`chunkSize=32` 支持 A2、A3 和 A5，分别走 arch22 和 arch35 独立融合 kernel。限制为 BF16 的 q/k/v/beta/o、FP32 的 g、`K=V=128`，并且必须 `useExp2=false`、`useQkL2norm=true`、核内 beta sigmoid。`allowNegEigval` 与 `stateVFirst` 均可为 true/false；前者为 true 时使用 `2*sigmoid(beta)`。layout 支持 `BNSD/BSND/NTD/TND`：BSND/TND 的 q/k/v 在 ACLNN 转为 head-major 后进核，g/beta 由 `[B,T,Hv]` 转为 `[B,Hv,T]` 后进核，o 固定 BSND。aLog/dtBias 必须为空。稳定入口仍返回十元组。支持 MHA、GVA（`Hv` 能被 `Hk` 整除）、定长和变长，变长要求物理 `B=1`。初始状态可选，dtype 为 BF16 或 FP32：无初始状态或 FP32 初始状态时最终状态为 FP32，BF16 初始状态时最终状态为 BF16。
   A2/A3 上每条序列的每个 V 头独立维护 FP32 状态。通常每组核分配 256 KiB 工作区。当序列数乘 V 头数不超过 8、T 至少为 4096 且还有可用核时，单次 kernel 内并行准备分块、按序更新状态、并行计算输出。此时最多保留 256 个分块，额外工作区为 64 MiB，与总序列长度无关。

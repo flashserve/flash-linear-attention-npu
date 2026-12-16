@@ -7,6 +7,8 @@
 #include "opdev/make_op_executor.h"
 #include "opdev/op_dfx.h"
 #include "opdev/op_log.h"
+#include "op_common/log/log.h"
+#include <string>
 
 using namespace op;
 
@@ -77,7 +79,8 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
     const aclTensor *chunkIndices = ConvertMetadata(chunkIndicesOptional, executor);
     if ((cuSeqlensOptional != nullptr && cuSeqlens == nullptr) ||
         (chunkIndicesOptional != nullptr && chunkIndices == nullptr)) {
-        OP_LOGE_WITHOUT_REPORT(ACLNN_ERR_INNER_NULLPTR, "Convert Phase 6 metadata failed.");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "ChunkGatedDeltaRuleFwd", "metadata", "failed to convert cu_seqlens or chunk_indices to tensors");
         return {nullptr, nullptr, nullptr, nullptr};
     }
 
@@ -90,7 +93,10 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
         OP_ATTR(outputFinalState, chunkSize, scale, outputGCumsum, rawGLayout, qkvLayout, oLayout,
                 stateVFirst, allowNegEigval, isOutL2norm, outputH, outputBetaEff));
     if (ret != ACLNN_SUCCESS) {
-        OP_LOGE_WITHOUT_REPORT(ACLNN_ERR_INNER_NULLPTR, "ADD_TO_LAUNCHER_LIST_AICORE ChunkGatedDeltaRuleFwd failed.");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "ChunkGatedDeltaRuleFwd", "ADD_TO_LAUNCHER_LIST_AICORE",
+            std::string("status=") + std::to_string(ret) + ", expected ACLNN_SUCCESS for chunk_size=" +
+                std::to_string(chunkSize));
         return {nullptr, nullptr, nullptr, nullptr};
     }
     return {oOut, finalStateOut, gCumsumBthOut, aOut};

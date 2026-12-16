@@ -12,10 +12,22 @@ namespace {
 struct C32CompileInfo {};
 ge::graphStatus TileC32(gert::TilingContext *ctx)
 {
+    if (!ctx || !ctx->GetAttrs() || !ctx->GetPlatformInfo()) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("ChunkGdnBwdC32", "tiling context",
+                                                "context, attributes and platform must be present");
+        return ge::GRAPH_FAILED;
+    }
     auto *meta = ctx->GetTilingData<ChunkGdnBwdC32Tiling>();
     auto *work = ctx->GetWorkspaceSizes(1);
     const auto *scale = ctx->GetAttrs()->GetAttrPointer<double>(0);
-    if (!meta || !work || !scale || !std::isfinite(*scale)) {
+    if (!meta || !work) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("ChunkGdnBwdC32", "tiling",
+                                                "tiling data and workspace size slot are required");
+        return ge::GRAPH_FAILED;
+    }
+    if (!scale || !std::isfinite(*scale)) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON("ChunkGdnBwdC32", "scale",
+                                              scale ? std::to_string(*scale) : "null", "expected finite scale");
         return ge::GRAPH_FAILED;
     }
     for (int i = 0; i < 9; ++i) {
@@ -54,6 +66,10 @@ ge::graphStatus TileC32(gert::TilingContext *ctx)
         }
     }
     platform_ascendc::PlatformAscendC platform(ctx->GetPlatformInfo());
+    if (platform.GetCoreNumAic() == 0) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON("ChunkGdnBwdC32", "Cube cores", "0", "requires at least one Cube core");
+        return ge::GRAPH_FAILED;
+    }
     meta->tasks = q.GetDim(0) * q.GetDim(1);
     meta->tokens = q.GetDim(2);
     meta->group = v.GetDim(1) / q.GetDim(1);

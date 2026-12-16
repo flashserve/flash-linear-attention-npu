@@ -543,7 +543,13 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
                 params.useGateInKernel || params.useBetaSigmoidInKernel || params.useQkL2normInKernel ||
                 params.cuSeqlens || params.useExp2 || params.stateVFirst)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-            OP_NAME, "chunkSize=16/32", "requires DAV_2201 fixed FP32 K-first with external activations and natural exp");
+            OP_NAME, "chunkSize=16/32",
+            std::string("chunkSize=") + std::to_string(params.chunkSize) +
+                ", q=" + ge::TypeUtils::DataTypeToSerialString(params.q->GetDataType()) +
+                ", g=" + ge::TypeUtils::DataTypeToSerialString(params.g->GetDataType()) +
+                ", beta=" + ge::TypeUtils::DataTypeToSerialString(params.beta->GetDataType()) +
+                ", useExp2=" + std::to_string(params.useExp2) + ", stateVFirst=" + std::to_string(params.stateVFirst) +
+                "; requires DAV_2201 fixed FP32 K-first with external activations and natural exp");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!c32 && params.chunkSize != CHUNK_64) {
@@ -877,6 +883,7 @@ aclnnStatus LaunchC32(const Params &p, const ShapeInfo &info, const aclTensor *d
     const auto *k = head(p.k);
     const auto *v = head(p.v);
     if (!q || !k || !v) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "C16/C32 q/k/v", "failed to prepare contiguous BNSD inputs");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     const auto *h0 = p.initialState ? p.initialState : alloc(MakeShape({1}));
@@ -901,11 +908,16 @@ aclnnStatus LaunchC32(const Params &p, const ShapeInfo &info, const aclTensor *d
     const auto *db = alloc(beta->GetViewShape());
     const auto *dg = alloc(g->GetViewShape());
     if (!h0 || !dht || !dh0 || !dq || !dk || !dv || !db || !dg) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "C16/C32 workspace", "failed to allocate state or gradient buffers");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     auto ret = ADD_TO_LAUNCHER_LIST_AICORE(ChunkGdnBwdC32,
         OP_INPUT(q, k, v, g, beta, p.a, dO, h0, dht), OP_OUTPUT(dq, dk, dv, db, dg, dh0), OP_ATTR(p.scale));
     if (ret != ACLNN_SUCCESS) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "ADD_TO_LAUNCHER_LIST_AICORE ChunkGdnBwdC32",
+            std::string("status=") + std::to_string(ret) + ", expected ACLNN_SUCCESS for FP32 C16/C32 backward");
         return ret;
     }
     // ViewCopy can rebind a contiguous destination to the kernel output.
@@ -922,6 +934,8 @@ aclnnStatus LaunchC32(const Params &p, const ShapeInfo &info, const aclTensor *d
         restore(TransposeContiguous(db, {0, 2, 1}, executor), p.dBetaOut, 3) != ACLNN_SUCCESS ||
         restore(TransposeContiguous(dg, {0, 2, 1}, executor), p.dGOut, 4) != ACLNN_SUCCESS ||
         restore(dh0, p.dh0Out, 5) != ACLNN_SUCCESS) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "C16/C32 outputs", "failed to restore the public gradient layout or storage");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     return ACLNN_SUCCESS;
@@ -1074,7 +1088,7 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
     if (!(qHead != nullptr && kHead != nullptr && vHead != nullptr && dOHead != nullptr &&
                    gHead != nullptr && betaHead != nullptr &&
                    (!params.useBetaSigmoidInKernel || betaRawHead != nullptr))) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: input layout conversion failed.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "inputs", "failed to convert the input layout");
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (params.chunkSize == 16 || params.chunkSize == CHUNK_32) {

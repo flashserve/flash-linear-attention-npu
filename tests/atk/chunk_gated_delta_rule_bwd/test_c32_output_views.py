@@ -100,3 +100,20 @@ def test_bwd_output_views(monkeypatch, chunk, layout, mode):
         outputs, ref = outputs[start:], ref[start:]
     for actual, expected_grad in zip(outputs, ref):
         torch.testing.assert_close(actual, expected_grad, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="requires DAV_2201")
+@pytest.mark.parametrize("chunk", [16, 32])
+def test_c32_backward_rejects_exp2(chunk):
+    import torch_npu  # noqa: F401
+    from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_bwd
+
+    device = torch.device(os.environ["GDN_TEST_DEVICE"])
+    if not torch.npu.get_device_name(device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93")):
+        pytest.skip("DAV_2201 is required")
+    q = torch.zeros(1, 1, 17, 32, device=device)
+    g = torch.zeros(1, 17, 1, device=device)
+    a = torch.zeros(1, 1, 17, chunk, device=device)
+    with pytest.raises(RuntimeError, match="useExp2=1"):
+        npu_chunk_gated_delta_rule_bwd(
+            q, q, q, g, g, a, q.transpose(1, 2), 0.1, chunk_size=chunk, layout="BNSD", use_exp2=True)

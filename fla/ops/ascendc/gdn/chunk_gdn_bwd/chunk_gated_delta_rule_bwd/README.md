@@ -180,3 +180,5 @@ NPU 节点调用公开融合接口，CPU 节点独立串联上述四个阶段的
 有无 initial state、`stateVFirst=true/false`、Q/K L2Norm 开关和 beta sigmoid 开关。
 `aLogOptional/dtBiasOptional` 需要覆盖非空传入但不参与计算；`dALog/dDtBias` 必须验证为
 空输出而不是 shape 为 `[0]` 的 Tensor。
+
+A2/A3 定长 FP32 C16、C32 的内部实现见 [ChunkGdnBwdC32](../chunk_gdn_bwd_c32/README.md)。
