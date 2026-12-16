@@ -247,7 +247,7 @@ public:
     __aicore__ inline bool DiagonalSafe(const Band &b,Matrix g,float base) {
         using namespace AscendC;
         auto values=s_,ref=s_[4096],maximum=s_[4160],reduce=s_[4224];
-        if(b.d<64)Duplicate(s_,0.f,4160);
+        if(b.d<64)Duplicate(s_,0.f,4224);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
         Read(values,g,b.query,b.column,b.m,b.d,64);
         if(b.m>1) {
