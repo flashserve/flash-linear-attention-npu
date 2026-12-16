@@ -76,6 +76,7 @@ public:
             (tilingData->stateOutCapacity > 0) ? tilingData->stateOutCapacity
                                                : (tilingData->tokenStateOutput == 1 ? tilingData->t : tilingData->sBlockNum);
         ssmStateLen_ = tilingData->ssmStateLen;
+        ssmIndexStep_ = tilingData->ssmIndexStep > 1 ? tilingData->ssmIndexStep : 1;
         queryTokenStride_ = tilingData->queryTokenStride;
         queryHeadStride_ = tilingData->queryHeadStride;
         keyTokenStride_ = tilingData->keyTokenStride;
@@ -428,7 +429,7 @@ private:
         if (ssmStateLen_ > 0 && metaOffset >= static_cast<uint64_t>(ssmStateLen_)) {
             return INVALID_STATE_SLOT;
         }
-        int64_t stateSlot = LoadSsmStateIndex(metaOffset);
+        int64_t stateSlot = LoadSsmStateIndex(metaOffset * ssmIndexStep_);
         if (stateSlot < 0 || stateSlot >= static_cast<int64_t>(stateCapacity_)) {
             return INVALID_STATE_SLOT;
         }
@@ -652,8 +653,8 @@ private:
             if (realK_ < alignK_) {
                 Duplicate(broadTmpInUb, 0.0f, alignK_);
                 PipeBarrier<PIPE_V>();
-                SyncVToMte2();
             }
+            SyncVToMte2();
             CopyVectorIn(broadTmpInUb, dtBiasGm_, head * realK_, realK_);
             SyncMte2ToV();
             for (int32_t row = 0; row < seqLen; ++row) {
@@ -1089,6 +1090,7 @@ private:
         MatVecMul(stateInUb, qInUb[curQKOffset], broadTmpInUb, curSingleV, false);
         AscendC::PipeBarrier<PIPE_V>();
         ReduceSumDispatch(attnInUb, broadTmpInUb, curSingleV);
+        AscendC::PipeBarrier<PIPE_V>();
         LocalTensor<outType> attnOutLocal = attnOutQueue_.AllocTensor<outType>();
         if (storeStateNow) {
             LocalTensor<stateType> stateOutLocal = stateOutQueue_.AllocTensor<stateType>();
@@ -1110,6 +1112,7 @@ private:
                 }
             }
             stateOutQueue_.EnQue<stateType>(stateOutLocal);
+            AscendC::PipeBarrier<PIPE_V>();
         }
         if constexpr (std::is_same<outType, float32_t>()) {
             Adds(attnOutLocal, attnInUb, 0.0f, curSingleV);
@@ -1630,6 +1633,8 @@ private:
             for (int32_t token = 0; token < shortLength; ++token) {
                 betaValues.SetValue(token, LoadBeta(head_i + static_cast<uint64_t>(token) * NV_));
             }
+            SetFlag<HardEvent::S_V>(EVENT_ID0);
+            WaitFlag<HardEvent::S_V>(EVENT_ID0);
         }
         uint64_t nextVOffset = statePrefetched ? (vBegin + vStep_) : vBegin;
         uint32_t queuedBufferNum = statePrefetched ? 1 : 0;
@@ -1688,6 +1693,8 @@ private:
                     for (int32_t token = 0; token < windowLen; ++token) {
                         betaValues.SetValue(token, LoadBeta(head_i + static_cast<uint64_t>(token) * NV_));
                     }
+                    SetFlag<HardEvent::S_V>(EVENT_ID0);
+                    WaitFlag<HardEvent::S_V>(EVENT_ID0);
                 }
                 for (int64_t seq_i = windowStart; seq_i < windowEnd; seq_i++) {
                     uint64_t curQKOffset = static_cast<uint64_t>(seq_i - windowStart) * alignK_;
@@ -1916,6 +1923,7 @@ private:
     uint32_t stateOutCapacity_;
     uint32_t ssmStateStride_;
     uint32_t ssmStateLen_;
+    uint32_t ssmIndexStep_;
     uint64_t queryTokenStride_;
     uint64_t queryHeadStride_;
     uint64_t keyTokenStride_;
