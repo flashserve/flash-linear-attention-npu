@@ -65,6 +65,58 @@ aclnnStatus aclnnChunkKdaBwd(
     void *workspace, uint64_t workspaceSize, aclOpExecutor *executor,
     aclrtStream stream);
 
+__attribute__((visibility("default")))
+aclnnStatus aclnnChunkKdaBwdDeviceVarlenGetWorkspaceSize(
+    const aclTensor *q,
+    const aclTensor *k,
+    const aclTensor *v,
+    const aclTensor *beta,
+    const aclTensor *gk,
+    const aclTensor *aqk,
+    const aclTensor *akk,
+    const aclTensor *wOptional,
+    const aclTensor *qgOptional,
+    const aclTensor *kgOptional,
+    const aclTensor *vNewOptional,
+    const aclTensor *hOptional,
+    const aclTensor *dO,
+    const aclTensor *rawGOptional,
+    const aclTensor *aLogOptional,
+    const aclTensor *dtBiasOptional,
+    const aclTensor *initialStateOptional,
+    const aclTensor *dhtOptional,
+    const aclTensor *cuSeqlensOptional,
+    const aclTensor *chunkIndicesOptional,
+    double scale,
+    int64_t chunkSize,
+    bool safeGate,
+    bool useGateInKernel,
+    double lowerBound,
+    bool disableRecompute,
+    bool useExp2,
+    bool stateVFirst,
+    const aclTensor *qRstdOptional,
+    const aclTensor *kRstdOptional,
+    const aclTensor *betaEffOptional,
+    const char *layout,
+    bool useBetaSigmoidInKernel,
+    bool allowNegEigval,
+    const aclTensor *dqOut,
+    const aclTensor *dkOut,
+    const aclTensor *dvOut,
+    const aclTensor *dbOut,
+    const aclTensor *dgOut,
+    const aclTensor *dh0OutOptional,
+    const aclTensor *dAOutOptional,
+    const aclTensor *dBiasOutOptional,
+    uint64_t *workspaceSize,
+    aclOpExecutor **executor);
+
+__attribute__((visibility("default")))
+aclnnStatus aclnnChunkKdaBwdDeviceVarlen(
+    void *workspace, uint64_t workspaceSize, aclOpExecutor *executor,
+    aclrtStream stream);
+
 #ifdef __cplusplus
 }
 #endif
