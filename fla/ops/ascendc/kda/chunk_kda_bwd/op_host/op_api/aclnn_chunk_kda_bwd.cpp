@@ -233,8 +233,6 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
                            vRouteShape.GetDimNum() == qRouteShape.GetDimNum();
     const int64_t qRouteDim = validRank ? qRouteShape.GetDim(qRouteShape.GetDimNum() - 1) : -1;
     const int64_t vRouteDim = validRank ? vRouteShape.GetDim(vRouteShape.GetDimNum() - 1) : -1;
-    const bool hasBoundaryState =
-        initialStateOptional != nullptr || dhtOptional != nullptr || dh0OutOptional != nullptr;
     const bool hasFp16Input =
         v->GetDataType() == DataType::DT_FLOAT16 ||
         beta->GetDataType() == DataType::DT_FLOAT16 ||

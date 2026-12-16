@@ -93,10 +93,9 @@ def fused_recurrent_kda_fwd(
             raise AssertionError(
                 f"out shape {tuple(out.shape)} must match v shape {tuple(v.shape)}"
             )
-        if not inplace_final_state and initial_state is not None and _tensors_overlap(out, initial_state):
+        if initial_state is not None and _tensors_overlap(out, initial_state):
             raise RuntimeError(
-                "fused_recurrent_kda_fwd: out buffer must not overlap read-only initial_state "
-                "when inplace_final_state=False."
+                "fused_recurrent_kda_fwd: out buffer must not overlap initial_state."
             )
         out_buf = out
 
@@ -115,13 +114,26 @@ def fused_recurrent_kda_fwd(
 
     if A_log is not None and A_log.ndim == 0 and hv == 1:
         A_log = A_log.reshape(1)
+    if isinstance(A_log, torch.Tensor) and A_log.dtype != torch.float32:
+        A_log = A_log.float()
+    if isinstance(dt_bias, torch.Tensor) and dt_bias.dtype != torch.float32:
+        dt_bias = dt_bias.float()
 
-    if v.shape[1] == 0 or (cu_seqlens is not None and int(cu_seqlens[-1].item()) == 0):
-        if out_buf is not None:
-            out_buf.zero_()
-            attn_out = out_buf
-        else:
-            attn_out = torch.zeros_like(v)
+    # Zero-sync empty-request early return: avoid device-to-host cu_seqlens[-1].item()
+    # on hot paths; npu_recurrent_kda handles non-indexed empty cu_seqlens natively.
+    empty_cu_cpu = (
+        cu_seqlens is not None and cu_seqlens.device.type == "cpu"
+        and int(cu_seqlens[-1].item()) == 0
+    )
+    empty_indexed = (
+        ssm_state_indices is not None and (
+            int(ssm_state_indices.numel()) == 0
+            or (v.shape[1] == 1 and cu_seqlens is not None and int(cu_seqlens.numel()) == 2
+                and int(cu_seqlens[-1].item()) == 0)
+        )
+    )
+    if v.shape[1] == 0 or empty_cu_cpu or empty_indexed:
+        attn_out = out_buf if out_buf is not None else torch.zeros_like(v)
         if inplace_final_state:
             final_state = initial_state
         elif output_final_state:
