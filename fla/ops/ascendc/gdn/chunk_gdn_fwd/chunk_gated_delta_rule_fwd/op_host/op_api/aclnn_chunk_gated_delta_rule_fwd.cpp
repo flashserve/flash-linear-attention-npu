@@ -531,6 +531,16 @@ static bool UsePreparedCumsum(const ChunkGatedDeltaRuleFwdParams &params,
             params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_128);
 }
 
+// Head-major prefill gates. Preserve legacy BTH for square/ambiguous shapes.
+static bool DirectBht(const ChunkGatedDeltaRuleFwdParams &p, const GdnShapeInfo &i)
+{
+    return i.seqlen != i.hv && p.chunkSize == 64 && IsDav2201Device() &&
+           IsContiguous(p.g) && IsContiguous(p.beta) &&
+           p.g->GetDataType() == DataType::DT_FLOAT && p.beta->GetDataType() == DataType::DT_FLOAT &&
+           HasShape(p.g, {i.batch, i.hv, i.seqlen}) && HasShape(p.beta, {i.batch, i.hv, i.seqlen}) &&
+           UsePreparePath(p);
+}
+
 static aclnnStatus ResolveShapeInfo(const ChunkGatedDeltaRuleFwdParams &params, GdnShapeInfo &info)
 {
     if (std::strcmp(params.layout, "BNSD") == 0) {
@@ -600,13 +610,13 @@ static aclnnStatus ResolveShapeInfo(const ChunkGatedDeltaRuleFwdParams &params, 
             "oOut must use BSND shape [B,T,Hv,V]");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (!(HasShape(params.g, {info.batch, info.seqlen, info.hv}) &&
+    if (!DirectBht(params, info) && !(HasShape(params.g, {info.batch, info.seqlen, info.hv}) &&
           HasShape(params.beta, {info.batch, info.seqlen, info.hv}))) {
         OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
             OP_NAME, "g,beta",
             "g=" + std::string(op::ToString(params.g->GetViewShape()).GetString()) +
                 ",beta=" + std::string(op::ToString(params.beta->GetViewShape()).GetString()),
-            "g and beta must have shape [B,T,Hv]");
+            "expected [B,T,Hv] gates or matching contiguous FP32 [B,Hv,T] on DAV_2201 Chunk64 Prepare");
         return ACLNN_ERR_PARAM_INVALID;
     }
     return ACLNN_SUCCESS;
@@ -1627,12 +1637,14 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
         gUsed = params.g->GetDataType() == DataType::DT_FLOAT
                     ? params.g : l0op::Cast(params.g, DataType::DT_FLOAT, executorPtr);
     }
-    const aclTensor *gRaw = usePreparedCumsum
+    const bool directBht = DirectBht(params, info);
+    const aclTensor *gRaw = directBht || usePreparedCumsum
                                ? gUsed
                                : (gUsed == nullptr ? nullptr
                                   : TransposeContiguous(gUsed, {0, 2, 1}, executorPtr));
-    const aclTensor *betaBht = betaUsed == nullptr ? nullptr
-                                 : TransposeContiguous(betaUsed, {0, 2, 1}, executorPtr);
+    const aclTensor *betaBht = directBht || betaUsed == nullptr
+                                   ? betaUsed
+                                   : TransposeContiguous(betaUsed, {0, 2, 1}, executorPtr);
     GDN_STAGE_CHECK(gRaw != nullptr && betaBht != nullptr, 169102);
 
     if (UsePreparePath(params)) {
