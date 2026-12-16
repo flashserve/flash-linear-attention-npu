@@ -11,7 +11,8 @@ permissions: {}
 
 jobs:
   opened:
-    if: vars.ENABLE_OPERATOR_REVIEW == 'true'
+    # Fork PRs cannot rely on repository variables. The main workflow checks the switch.
+    if: github.repository == 'flashserve/flash-linear-attention-npu'
     runs-on: ubuntu-latest
     steps:
       - run: echo "Opened PR ${{ github.event.pull_request.number }}"
