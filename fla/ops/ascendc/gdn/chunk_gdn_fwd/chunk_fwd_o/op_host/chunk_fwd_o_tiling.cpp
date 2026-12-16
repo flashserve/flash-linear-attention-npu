@@ -18,7 +18,6 @@
 #include <register/op_impl_registry.h>
 #include "tiling_base/data_copy_transpose_tiling.h"
 #include "tiling_base/tiling_templates_registry.h"
-#include "../../chunk_gated_delta_rule_fwd/op_host/op_tiling/arch22/gdn_core_budget.h"
 
 namespace optiling {
 
@@ -79,23 +78,14 @@ ge::graphStatus Tiling4ChunkFwdO(gert::TilingContext *context)
     }
 
     const auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
-    const auto npuArch = ascendcPlatform.GetCurNpuArch();
-    // 本 kernel 的 MIX 配比由 KERNEL_TASK_TYPE 决定（A6=1:1，其余=1:2）。
-    // AICore 软切分后 Cube/Vector 配额可不对称，启动规模取 CANN 预算折算的有效 MIX 组数。
-    const auto coreBudget = GetGdnCoreBudget(ascendcPlatform);
-    if (coreBudget.mixedCube == 0) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-            context->GetNodeName(), "aicNum", "0",
-            "CANN Cube/Vector budget cannot form one MIX group for this kernel");
-        return ge::GRAPH_FAILED;
-    }
-    const uint32_t aicCoreNum = coreBudget.mixedCube;
+    uint32_t aicCoreNum = ascendcPlatform.GetCoreNumAic();
     size_t sysWorkspaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
     const bool *useExp2Ptr = attrPtr->GetAttrPointer<bool>(CHUNK_FWD_O_ATTR_USE_EXP2_IDX);
     const bool useExp2 = useExp2Ptr != nullptr ? *useExp2Ptr : false;
     const bool *stateVFirstPtr = attrPtr->GetAttrPointer<bool>(CHUNK_FWD_O_ATTR_STATE_V_FIRST_IDX);
     const bool stateVFirst = stateVFirstPtr != nullptr ? *stateVFirstPtr : false;
     const char *outputLayout = attrPtr->GetStr(CHUNK_FWD_O_ATTR_OUTPUT_LAYOUT_IDX);
+    const auto npuArch = ascendcPlatform.GetCurNpuArch();
     const bool isA5 = npuArch == NpuArch::DAV_3510;
     const bool isA6 = npuArch == NpuArch::DAV_9201;
     if (useExp2 && !isA5 && !isA6) {

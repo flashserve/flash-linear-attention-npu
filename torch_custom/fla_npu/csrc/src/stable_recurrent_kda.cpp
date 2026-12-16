@@ -20,7 +20,6 @@
 
 #include <cstdint>
 #include <optional>
-#include <string>
 
 namespace {
 
@@ -119,19 +118,13 @@ void run_recurrent_kda(AtenTensorHandle q, AtenTensorHandle k,
 
   uint64_t workspace_size = 0;
   aclOpExecutor* executor = nullptr;
-  fla_npu_stable::stable::detail::PreparedExecutor prepared;
   int get_ret = 0;
-  std::string get_details;
-  std::string get_cleanup_error;
   {
-    // This hand-written entry does not use FLA_STABLE_EXEC, so it applies the
-    // same stream resource contract itself: bind before GetWorkspaceSize, keep
-    // the original CANN code, and surface a failed restore instead of launching.
     StreamResourceScope scope(stream);
-    if (!scope.active()) {
+    if (!scope.ok()) {
       throw std::runtime_error(
           "fla_npu(stable): aclnnRecurrentKda could not bind stream resources: " +
-          scope.reason());
+          std::to_string(scope.error_code()));
     }
     get_ret = get_ws(
         v_q.get(), v_k.get(), v_v.get(), v_g.get(), v_beta.get(), v_state.get(),
@@ -140,27 +133,11 @@ void run_recurrent_kda(AtenTensorHandle q, AtenTensorHandle k,
         inplace_final_state, use_qk_l2norm_in_kernel, use_gate_in_kernel,
         use_beta_sigmoid_in_kernel, allow_neg_eigval, safe_gate, lower_bound,
         state_v_first, v_out.get(), v_final.get(), &workspace_size, &executor);
-    if (get_ret == 0) {
-      prepared.adopt(executor);
-    }
-    if (get_ret != 0) {
-      // Capture the primary error before the scope restores the thread.
-      get_details = rt.recent_error_message();
-    }
-    if (scope.close() == StreamResourceScope::Status::kFailed) {
-      get_cleanup_error = scope.reason();
-    }
   }
   if (get_ret != 0) {
     throw std::runtime_error(
         "fla_npu(stable): aclnnRecurrentKdaGetWorkspaceSize failed: " +
-        std::to_string(get_ret) +
-        (get_details.empty() ? "" : ". Error message: " + get_details));
-  }
-  if (!get_cleanup_error.empty()) {
-    throw std::runtime_error(
-        "fla_npu(stable): aclnnRecurrentKda stream resource restore failed: " +
-        get_cleanup_error);
+        std::to_string(get_ret));
   }
 
   Tensor workspace;
@@ -180,40 +157,24 @@ void run_recurrent_kda(AtenTensorHandle q, AtenTensorHandle k,
       std::move(v_idx), std::move(v_alog), std::move(v_dtb),
       std::move(v_accepted), std::move(v_out), std::move(v_final));
   if (enqueue_launch(rt, "aclnnRecurrentKda", launch, stream, workspace_ptr,
-                     workspace_size, prepared, held)) {
+                     workspace_size, executor, held)) {
     return;
   }
-  // Inline fallback (queue refused): the same resource contract, since the
-  // consumer-thread callback will not run for this launch.
   int launch_ret = 0;
-  std::string launch_details;
-  std::string launch_cleanup_error;
   {
     StreamResourceScope scope(stream);
-    if (!scope.active()) {
+    if (!scope.ok()) {
       throw std::runtime_error(
           "fla_npu(stable): aclnnRecurrentKda could not bind stream resources: " +
-          scope.reason());
+          std::to_string(scope.error_code()));
     }
-    launch_ret = launch(workspace_ptr, workspace_size, prepared.release(),
+    launch_ret = launch(workspace_ptr, workspace_size, executor,
                         reinterpret_cast<void*>(stream));
-    if (launch_ret != 0) {
-      launch_details = rt.recent_error_message();
-    }
-    if (scope.close() == StreamResourceScope::Status::kFailed) {
-      launch_cleanup_error = scope.reason();
-    }
   }
   if (launch_ret != 0) {
     throw std::runtime_error(
         "fla_npu(stable): aclnnRecurrentKda failed: " +
-        std::to_string(launch_ret) +
-        (launch_details.empty() ? "" : ". Error message: " + launch_details));
-  }
-  if (!launch_cleanup_error.empty()) {
-    throw std::runtime_error(
-        "fla_npu(stable): aclnnRecurrentKda stream resource restore failed: " +
-        launch_cleanup_error);
+        std::to_string(launch_ret));
   }
 }
 
