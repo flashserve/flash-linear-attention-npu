@@ -250,14 +250,14 @@ public:
         if(b.d<64)Duplicate(s_,0.f,4224);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
         Read(values,g,b.query,b.column,b.m,b.d,64);
-        if(b.m>1) {
+        if(b.m==16) {
             Read(ref,g,b.query,b.column,1,b.d,64);
             Read(maximum,g,b.query+b.m-1,b.column,1,b.d,64);
         } else {
-            Read(ref,g,b.query,b.column,1,b.d,64);
+            Read(ref,g,b.query+b.m/2,b.column,1,b.d,64);
         }
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-        if(b.m>1) {
+        if(b.m==16) {
             Add(ref,ref,maximum,64);PipeBarrier<PIPE_V>();
             Muls(ref,ref,0.5f,64);PipeBarrier<PIPE_V>();
         }
