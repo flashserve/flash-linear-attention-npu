@@ -19,6 +19,12 @@ NODE = os.environ.get("CODEOWNER_NODE") or shutil.which("node") or shutil.which(
 
 
 class CodeOwnerApprovalGateTest(unittest.TestCase):
+    def test_signed_review_thread_webhook(self):
+        subprocess.run(
+            [NODE, "--test", "ci/tests/review_thread_webhook.test.mjs"],
+            cwd=ROOT, check=True,
+        )
+
     def run_helper(self, operation, **options):
         wrapper = r"""
 const gate = require(process.env.CODEOWNER_APPROVAL_SCRIPT);
@@ -156,6 +162,11 @@ try {
         self.assertEqual(download["uses"], "actions/download-artifact@v4")
         self.assertEqual(download["with"]["run-id"], "${{ github.event.workflow_run.id }}")
         self.assertIn("github.run_id", workflow["concurrency"]["group"])
+        self.assertIn("inputs.pr", workflow["concurrency"]["group"])
+        self.assertEqual(workflow["concurrency"]["queue"], "max")
+        self.assertEqual(events["workflow_dispatch"]["inputs"]["pr"]["type"], "number")
+        self.assertIn("github.ref == 'refs/heads/main'", job["if"])
+        self.assertIn("schedule", events)
         script = job["steps"][2]["with"]["script"]
         self.assertIn("gate.parsePullNumber", script)
         self.assertIn("gate.run", script)
