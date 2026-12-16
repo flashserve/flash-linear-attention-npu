@@ -78,6 +78,8 @@ struct ChunkGatedDeltaRuleBwdFinalizeTilingData {
     // isVariable 在运行时选择定长或变长 offset 计算，不进入 TilingKey。
     // Dense: chunks per sequence. Varlen: 0=generic, >0=canonical
     // equal-length sequences, -1=canonical aligned packed chunks.
+    // <=-2 packs up to three 20-bit prefix lengths for <=4 canonical sequences;
+    // the final sequence length is T minus the decoded prefix lengths.
     int64_t chunkNumForT;
     int64_t totalChunkNum;
     int64_t taskNum;

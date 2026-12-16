@@ -79,6 +79,33 @@ __aicore__ inline void GetChunkInfo(
         return;
     }
 
+    constexpr int64_t packedModeBase = -2;
+    constexpr int64_t packedSequenceLimit = 4;
+    constexpr uint32_t prefixLengthBits = 20;
+    constexpr uint64_t prefixLengthMask = (uint64_t{1} << prefixLengthBits) - 1;
+    if (tiling.chunkNumForT <= packedModeBase && tiling.seqNum <= packedSequenceLimit) {
+        // The host has verified canonical pairs. The last length follows from T.
+        const uint64_t packedLengths = static_cast<uint64_t>(packedModeBase - tiling.chunkNumForT);
+        int64_t localChunk = chunkTaskIdx;
+        int64_t seqStart = 0;
+        for (int64_t seq = 0; seq < tiling.seqNum; ++seq) {
+            const int64_t length = seq + 1 == tiling.seqNum ? tiling.T - seqStart :
+                static_cast<int64_t>((packedLengths >> (seq * prefixLengthBits)) & prefixLengthMask);
+            const int64_t chunks = length / tiling.chunkSize + (length % tiling.chunkSize != 0);
+            if (localChunk < chunks) {
+                info.bIdx = 0;
+                info.tokenStart = seqStart + localChunk * tiling.chunkSize;
+                info.chunkLen = Min(tiling.chunkSize, length - localChunk * tiling.chunkSize);
+                info.stateChunkIdx = chunkTaskIdx;
+                info.valid = info.chunkLen > 0;
+                return;
+            }
+            localChunk -= chunks;
+            seqStart += length;
+        }
+        return;
+    }
+
     if (cuSeqlens == nullptr || chunkIndices == nullptr) {
         return;
     }
