@@ -39,27 +39,7 @@
 
 ## 共用流程
 
-两个入口都调用 [build-regression.yml](../../.github/workflows/build-regression.yml)，共用构建、上传和运行环境。每个分支在 ARM 和 x86 上各编译 910B、A3、950 三个 wheel。六包全部校验通过后，上传和本地回归并行执行，无需等待镜像同步。
-
-```mermaid
-flowchart TD
-    D["daily.yml<br/>定时或手动"] --> W["build-regression.yml<br/>统一调度"]
-    R["release.yml<br/>开关开启后手动运行"] --> W
-    W --> P["package_plan.py<br/>锁定分支、提交和回归计划"]
-    P --> E["prepare_runner.sh<br/>准备两台构建机"]
-    E --> B["build_wheels.py<br/>编译六包"]
-    B --> C["wheel_contract.py<br/>校验构建产物"]
-    C -->|全部通过| U["upload_plan.py<br/>选择目录并上传 wheel"]
-    U --> O["obs_publish.py<br/>查询 OBS 对象大小和 ETag"]
-    C -->|全部通过| H["run_regression.sh<br/>选择设备并启动容器"]
-    H --> I["install_wheel.sh<br/>安装同批本地 wheel"]
-    I --> Q{"regression.py<br/>本次需要模型回归吗？"}
-    Q -->|是| M["模型回归"]
-    Q -->|否| T["全量 ATK"]
-    M -->|成功或失败| T
-    O --> S["汇总上传和回归报告"]
-    T --> S
-```
+两个入口都调用 [build-regression.yml](../../.github/workflows/build-regression.yml)。[构建与回归流程图](../../docs/Daily和Release包发布与安装说明.md#构建与回归流程)展示了六包校验、并行上传和本地回归的执行顺序。
 
 ## 文件调用关系
 
@@ -88,4 +68,4 @@ flowchart TD
 
 ### 辅助文件
 
-[.gitattributes](.gitattributes) 统一此目录下文本文件的换行符为 LF。[开发者指南](../../docs/开发者指南.md) 链接到本 README，便于查找触发方法和执行流程。
+[.gitattributes](.gitattributes) 统一此目录下文本文件的换行符为 LF。
