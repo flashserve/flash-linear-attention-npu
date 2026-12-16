@@ -10,7 +10,6 @@
 #include "aclnn_chunk_kda_fwd_v2.h"
 #include "chunk_kda_fwd_v2.h"
 #include "../../../chunk_kda_fwd_fused/op_host/op_api/chunk_kda_fwd_fused.h"
-#include "../../../chunk_kda_fwd_fused_export/op_host/op_api/chunk_kda_fwd_fused_export.h"
 
 #include <algorithm>
 #include <cstring>

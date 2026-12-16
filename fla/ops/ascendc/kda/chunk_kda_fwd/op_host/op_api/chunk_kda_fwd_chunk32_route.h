@@ -638,7 +638,7 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
         }
     }
 
-    const aclTensor *fused = hasExports ? l0op::KdaChunkForwardExport(
+    const aclTensor *fused = l0op::KdaChunkForwardFused(
         qNtd, kNtd, vNtd, gNtd, betaNtd, params.aLogOptional, params.dtBiasOptional,
         initialStateHead, params.scale, params.lowerBound, params.attnOut, finalStateTmp,
         params.aqkOut, params.akkOut,
@@ -647,15 +647,6 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
         ChunkKdaFwd32OutputOrPlaceholder(executor, params.kgOut, params.q->GetDataType()),
         ChunkKdaFwd32OutputOrPlaceholder(executor, params.vNewOut, params.q->GetDataType()),
         ChunkKdaFwd32OutputOrPlaceholder(executor, hCompute, params.q->GetDataType()),
-        nullptr /* dense 无 cu_seqlens */, executor, "BSND") : l0op::KdaChunkForwardFused(
-        qNtd, kNtd, vNtd, gNtd, betaNtd, params.aLogOptional, params.dtBiasOptional,
-        initialStateHead, params.scale, params.lowerBound, params.attnOut, finalStateTmp,
-        params.aqkOut, params.akkOut,
-        ChunkKdaFwd32OutputOrPlaceholder(executor, params.gkOut, DataType::DT_FLOAT),
-        ChunkKdaFwd32OutputOrPlaceholder(executor, params.qgOut, params.q->GetDataType()),
-        ChunkKdaFwd32OutputOrPlaceholder(executor, params.kgOut, params.q->GetDataType()),
-        ChunkKdaFwd32OutputOrPlaceholder(executor, params.vNewOut, params.q->GetDataType()),
-        ChunkKdaFwd32OutputOrPlaceholder(executor, params.hOut, params.q->GetDataType()),
         nullptr /* dense 无 cu_seqlens */, executor, "BSND");
     if (!(fused != nullptr)) {
         OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: fused != nullptr failed", __func__);
@@ -810,7 +801,7 @@ aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor
         }
     }
 
-    const aclTensor *fused = params.gkOut != nullptr ? l0op::KdaChunkForwardExport(
+    const aclTensor *fused = l0op::KdaChunkForwardFused(
         qTok, kTok, vTok, gTok, betaTok, params.aLogOptional, params.dtBiasOptional,
         initialStateHead, params.scale, params.lowerBound, oTok, finalStateTmp,
         params.aqkOut, params.akkOut,
@@ -819,16 +810,6 @@ aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor
         ChunkKdaFwd32OutputOrPlaceholder(executor, params.kgOut, params.q->GetDataType()),
         ChunkKdaFwd32OutputOrPlaceholder(executor, params.vNewOut, params.q->GetDataType()),
         ChunkKdaFwd32OutputOrPlaceholder(executor, hCompute, params.q->GetDataType()),
-        params.cuSeqlensOptional, executor,
-        (bnsdVarlen || std::strcmp(params.layout, "NTD") == 0) ? "NTD" : "TND") : l0op::KdaChunkForwardFused(
-        qTok, kTok, vTok, gTok, betaTok, params.aLogOptional, params.dtBiasOptional,
-        initialStateHead, params.scale, params.lowerBound, oTok, finalStateTmp,
-        params.aqkOut, params.akkOut,
-        ChunkKdaFwd32OutputOrPlaceholder(executor, params.gkOut, DataType::DT_FLOAT),
-        ChunkKdaFwd32OutputOrPlaceholder(executor, params.qgOut, params.q->GetDataType()),
-        ChunkKdaFwd32OutputOrPlaceholder(executor, params.kgOut, params.q->GetDataType()),
-        ChunkKdaFwd32OutputOrPlaceholder(executor, params.vNewOut, params.q->GetDataType()),
-        ChunkKdaFwd32OutputOrPlaceholder(executor, params.hOut, params.q->GetDataType()),
         params.cuSeqlensOptional, executor,
         (bnsdVarlen || std::strcmp(params.layout, "NTD") == 0) ? "NTD" : "TND");
     if (!(fused != nullptr)) {

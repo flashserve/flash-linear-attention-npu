@@ -222,7 +222,7 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
             "partial", "all five outputs together");
         return ge::GRAPH_FAILED;
     }
-    context->SetTilingKey(0);
+    context->SetTilingKey(allExports ? 1 : 0);
     tiling.set_outputGk(outputGk ? 1 : 0);
     tiling.set_outputQg(outputQg ? 1 : 0);
     tiling.set_outputKg(outputKg ? 1 : 0);
@@ -247,6 +247,6 @@ ge::graphStatus TilingPrepare4ChunkKdaFwdFused(gert::TilingParseContext *context
 }
 
 IMPL_OP_OPTILING(ChunkKdaFwdFused)
-    .Tiling(Tiling4ChunkKdaFwdFused)
+    .Tiling(Tiling4ChunkKdaFwdFused, 16384)
     .TilingParse<ChunkKdaFwdFusedCompileInfo>(TilingPrepare4ChunkKdaFwdFused);
 } // namespace optiling
