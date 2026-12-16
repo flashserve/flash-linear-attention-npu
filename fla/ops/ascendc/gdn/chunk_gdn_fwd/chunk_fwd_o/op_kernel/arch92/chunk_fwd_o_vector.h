@@ -29,48 +29,46 @@ constexpr CastTrait CHUNK_FWD_O_B16_TO_FP32 = {
     RegLayout::ZERO, SatMode::NO_SAT, MaskMergeMode::ZEROING, AscendC::RoundMode::CAST_NONE,
 };
 
-__simd_vf__ inline void ExpandGate64VF(__ubuf__ float *dst, __ubuf__ bfloat16_t *src, uint16_t validRows)
-{
-    // Read the entire BF16 input before expanding it in the same 256-byte slot.
-    RegTensor<bfloat16_t> raw;
-    RegTensor<float> expanded;
-    uint32_t count = validRows;
-    MaskReg validMask = UpdateMask<float>(count);
-    MaskReg fullMask = CreateMask<float, MaskPattern::ALL>();
-    LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(raw, src);
-    Cast<float, bfloat16_t, CHUNK_FWD_O_B16_TO_FP32>(expanded, raw, validMask);
-    StoreAlign(dst, expanded, fullMask);
-}
-
-template <bool UseExp2>
+template <typename GT, bool UseExp2>
 __simd_vf__ inline void Stage1Gate64VF(__ubuf__ float *gateAAddr, __ubuf__ float *gateOAddr,
-                                      __ubuf__ float *gAddr, uint16_t validRows)
+                                      __ubuf__ GT *gAddr, uint16_t validRows)
 {
     constexpr uint16_t kBt = static_cast<uint16_t>(CHUNK_FWD_O_A6_BT);
     MaskReg fullMask = CreateMask<float, MaskPattern::ALL>();
     uint32_t validCount = validRows;
     MaskReg validMask = UpdateMask<float>(validCount);
     RegTensor<float> gReg, zeroReg, gateOReg, gRowReg, rowGateReg;
+    RegTensor<uint32_t> rowIndex;
     Duplicate(zeroReg, 0.0f, fullMask);
-    LoadAlign(gReg, gAddr);
+    if constexpr (std::is_same<GT, float>::value) {
+        LoadAlign(gReg, gAddr);
+    } else {
+        RegTensor<GT> raw;
+        LoadAlign<GT, LoadDist::DIST_UNPACK_B16>(raw, gAddr);
+        Cast<float, GT, CHUNK_FWD_O_B16_TO_FP32>(gReg, raw, validMask);
+    }
     Select(gReg, gReg, zeroReg, validMask);
     if constexpr (UseExp2) {
-        Muls(gateOReg, gReg, CHUNK_FWD_O_LN2, validMask);
-        Exp(gateOReg, gateOReg, validMask);
+        Muls(gateOReg, gReg, CHUNK_FWD_O_LN2, fullMask);
     } else {
-        Exp(gateOReg, gReg, validMask);
+        Adds(gateOReg, gReg, 0.0f, fullMask);
     }
+    Exp(gateOReg, gateOReg, fullMask);
+    Select(gateOReg, gateOReg, zeroReg, validMask);
     StoreAlign(gateOAddr, gateOReg, fullMask);
     for (uint16_t row = 0; row < validRows; ++row) {
-        LoadAlign<float, LoadDist::DIST_BRC_B32>(gRowReg, gAddr + row);
+        Duplicate(rowIndex, static_cast<uint32_t>(row), fullMask);
+        Gather(gRowReg, gReg, rowIndex);
+        Sub(rowGateReg, gRowReg, gReg, fullMask);
         uint32_t causalCount = static_cast<uint32_t>(row) + 1U;
         MaskReg causalMask = UpdateMask<float>(causalCount);
-        // Predicate the arithmetic so upper-triangle differences cannot overflow Exp.
-        Sub(rowGateReg, gRowReg, gReg, causalMask);
+        // Never exponentiate the invalid upper triangle or padding.
+        Select(rowGateReg, rowGateReg, zeroReg, causalMask);
         if constexpr (UseExp2) {
-            Muls(rowGateReg, rowGateReg, CHUNK_FWD_O_LN2, causalMask);
+            Muls(rowGateReg, rowGateReg, CHUNK_FWD_O_LN2, fullMask);
         }
-        Exp(rowGateReg, rowGateReg, causalMask);
+        Exp(rowGateReg, rowGateReg, fullMask);
+        Select(rowGateReg, rowGateReg, zeroReg, causalMask);
         StoreAlign(gateAAddr + static_cast<uint32_t>(row) * kBt, rowGateReg, fullMask);
     }
     for (uint16_t row = validRows; row < kBt; ++row) {
@@ -149,10 +147,14 @@ __simd_vf__ inline void Stage3APrime64VF(__ubuf__ bfloat16_t *aPrimeAddr,
             LoadAlign(gateAReg1, gateAAddr + rowOffset1);
             LoadAlign(gateAReg2, gateAAddr + rowOffset2);
             LoadAlign(gateAReg3, gateAAddr + rowOffset3);
-            Mul(aPrimeReg0, aRawReg0, gateAReg0, lowerMask0);
-            Mul(aPrimeReg1, aRawReg1, gateAReg1, lowerMask1);
-            Mul(aPrimeReg2, aRawReg2, gateAReg2, lowerMask2);
-            Mul(aPrimeReg3, aRawReg3, gateAReg3, lowerMask3);
+            Select(aRawReg0, aRawReg0, zeroReg, lowerMask0);
+            Mul(aPrimeReg0, aRawReg0, gateAReg0, floatMask);
+            Select(aRawReg1, aRawReg1, zeroReg, lowerMask1);
+            Mul(aPrimeReg1, aRawReg1, gateAReg1, floatMask);
+            Select(aRawReg2, aRawReg2, zeroReg, lowerMask2);
+            Mul(aPrimeReg2, aRawReg2, gateAReg2, floatMask);
+            Select(aRawReg3, aRawReg3, zeroReg, lowerMask3);
+            Mul(aPrimeReg3, aRawReg3, gateAReg3, floatMask);
             Select(aPrimeReg0, aPrimeReg0, zeroReg, lowerMask0);
             Select(aPrimeReg1, aPrimeReg1, zeroReg, lowerMask1);
             Select(aPrimeReg2, aPrimeReg2, zeroReg, lowerMask2);
@@ -174,7 +176,8 @@ __simd_vf__ inline void Stage3APrime64VF(__ubuf__ bfloat16_t *aPrimeAddr,
             lowerMask0 = UpdateMask<float>(lowerCount0);
             LoadAlign(aRawReg0, aRawAddr + rowOffset0);
             LoadAlign(gateAReg0, gateAAddr + rowOffset0);
-            Mul(aPrimeReg0, aRawReg0, gateAReg0, lowerMask0);
+            Select(aRawReg0, aRawReg0, zeroReg, lowerMask0);
+            Mul(aPrimeReg0, aRawReg0, gateAReg0, floatMask);
             Select(aPrimeReg0, aPrimeReg0, zeroReg, lowerMask0);
             Cast<bfloat16_t, float, CHUNK_FWD_O_FP32_TO_B16_PACK>(aPrimeBf16Reg0, aPrimeReg0, floatMask);
             StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(aPrimeAddr + rowOffset0, aPrimeBf16Reg0, floatMask);
@@ -298,17 +301,11 @@ public:
                 WaitFlag<HardEvent::MTE2_V>(gReady_[slot]);
                 auto gateO = ubBuf_.GetWithOffset<float>(bt, ChunkFwdOGateOOffset(slot));
                 auto gateA = ubBuf_.GetWithOffset<float>(bt * bt, ChunkFwdOGateAOffset(slot));
-                auto g = ubBuf_.GetWithOffset<float>(bt, ChunkFwdOGScratchOffset(slot));
-                if constexpr (!std::is_same<GT, float>::value) {
-                    AscendC::VF_CALL<ExpandGate64VF>(
-                        reinterpret_cast<__ubuf__ float *>(g.GetPhyAddr()),
-                        reinterpret_cast<__ubuf__ bfloat16_t *>(g.GetPhyAddr()), static_cast<uint16_t>(loc.chunkLen));
-                    PipeBarrier<PIPE_V>();
-                }
-                AscendC::VF_CALL<Stage1Gate64VF<UseExp2>>(
+                auto g = ubBuf_.GetWithOffset<GT>(bt, ChunkFwdOGScratchOffset(slot));
+                AscendC::VF_CALL<Stage1Gate64VF<GT, UseExp2>>(
                     reinterpret_cast<__ubuf__ float *>(gateA.GetPhyAddr()),
                     reinterpret_cast<__ubuf__ float *>(gateO.GetPhyAddr()),
-                    reinterpret_cast<__ubuf__ float *>(g.GetPhyAddr()), static_cast<uint16_t>(loc.chunkLen));
+                    reinterpret_cast<__ubuf__ GT *>(g.GetPhyAddr()), static_cast<uint16_t>(loc.chunkLen));
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_MTE2>(gFree_[slot]);
             }

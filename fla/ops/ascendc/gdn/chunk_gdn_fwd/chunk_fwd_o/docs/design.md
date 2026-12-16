@@ -92,7 +92,7 @@ A6 Vector 用 `AscendC::TOTAL_UB_SIZE` 和 `AscendC::TOTAL_L1_SIZE` 初始化 UB
 
 O_l→O 的原址压缩沿行内 64 元素 tile 正向执行。每个 tile 先读各 256 B 的 O_s_prime/O_l，再把 128 B BF16 写到基址的紧凑前缀，写区末地址不超过当前 tile 的已读末地址，后继 tile 未读 FP32 不被覆盖。保留单 VF 内 load-before-store，核对编译后访问序。
 
-每 head **104.5 KB**，三份 **313.5 KB**。物理余量 **70.5 KB**。生成 A_prime 的 FP32 乘积只在 VF 寄存器内，g 的 BF16→FP32 扩展同样先获取寄存器输入后才覆盖 UB。对 gScratch 的尾行访问优先使用有效 lane mask。
+每 head **104.5 KB**，三份 **313.5 KB**。物理余量 **70.5 KB**。生成 A_prime 的 FP32 乘积和 g 的 BF16→FP32 扩展结果只驻留在 VF 寄存器中。S1 读取 gScratch 后由 G_FREE 允许后续轮次重填该槽。
 
 ## 5. L1、L0 与数据搬运
 
@@ -187,11 +187,9 @@ L1/L0 保留 A5 分配及 block_mmad 容量断言。所有兼容路径 ready 在
 
 ### 稳定性与复用审查
 
-S1 将 BF16 g 在独立 VF 中整行加载、扩展为 FP32 后写回同一 256 B scratch，PIPE_V 屏障后再读。FP32 g 直接使用原 scratch。
-与 A5 一样，逐行用 DIST_BRC_B32 广播 g[i]，向量相减并求指数。A6 把下三角掩码传给 Sub 和 Exp，避免在无效列计算大正指数。
-S3 在下三角内执行 Mul，乘后用 Select 写零，再转 BF16。无效 A_raw 不参与有效乘积。尾块只处理有效行，其余行显式清零。
+优化路径只在有效因果域计算 gate_A：无效差值在 Exp 前置零，Exp 后置零；S3 在乘法前屏蔽无效 A_raw，避免 padding 的 NaN/Inf 传播。
 有效域不改变 A5 的指数、舍入和累加顺序；任意有限 g 并不保证指数有限，输入值域沿用现有用例，不能宣称全值域精度。
-gScratch 的 BF16 输入先加载到寄存器再扩展到 FP32，扩展结果写回该槽，尾行显式归零；每槽 V_MTE2 free 防止下一工作项提前覆盖。
+gScratch 的 BF16 输入先加载到寄存器再扩展到 FP32，扩展结果只驻留寄存器，尾行显式归零；每槽 V_MTE2 free 防止下一工作项提前覆盖。
 Q/K free 在该 hk 最后一次 QH 的 MTE1 后归还；H/V 共享事件顺序复用；AB/C 的初始 free 在退出时全部 drain。
 AIC 和 AIV 用同一工作项迭代器解析 chunk、起始 hv 和有效 head 数。当前组 S1 读完各自的 gScratch 后，AIV 的 MTE2 即可预取下一组的 g，与本组 S3/S5 重叠。ROUND_DONE 由本组最后一笔输出 MTE3 发布，AIC 可预取下一组首个 H 和新任务的 Q/K，在首个 S2 的 L1→L0 前或退出时消费该信号。
 
