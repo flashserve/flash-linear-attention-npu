@@ -1,6 +1,7 @@
 #ifndef KDA_FINALIZE_ARCH22_HOST_H
 #define KDA_FINALIZE_ARCH22_HOST_H
 
+#include "../../op_kernel/chunk_kda_bwd_finalize_tiling_key.h"
 #include <cstring>
 #include <limits>
 #include "../../op_kernel/arch22/chunk_kda_bwd_finalize_common.h"
@@ -38,7 +39,7 @@ inline ge::graphStatus TilingFinalizeArch22(
     t->partialOffset = static_cast<uint64_t>(t->usedCoreNum) * WS_CORE_BYTES;
     const uint64_t partialBytes = static_cast<uint64_t>(t->chunks) * t->heads * PARTIAL_FLOATS * sizeof(float);
     if (partialBytes > maxBytes - t->partialOffset) return fail();
-    context->SetTilingKey(t->hasQkL2Norm ? 102 : 101);
+    context->SetTilingKey(GET_TPL_TILING_KEY(t->hasQkL2Norm ? 102U : 101U));
     context->SetBlockDim(t->usedCoreNum);
     context->SetScheduleMode(1);
     context->GetWorkspaceSizes(1)[0] = ctx.sysWorkspaceSize + t->partialOffset + partialBytes;

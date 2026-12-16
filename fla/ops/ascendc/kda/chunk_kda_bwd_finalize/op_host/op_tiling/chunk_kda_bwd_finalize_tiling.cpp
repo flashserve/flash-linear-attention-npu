@@ -1,3 +1,4 @@
+#include "../../op_kernel/chunk_kda_bwd_finalize_tiling_key.h"
 #include "chunk_kda_bwd_finalize_tiling.h"
 
 #include <cmath>
@@ -495,18 +496,10 @@ ge::graphStatus Tiling4ChunkKdaBwdFinalize(gert::TilingContext *context)
         t->scale=*scale;t->lowerBound=*lowerBound;t->gateMode=*useGate?(*safeGate?2:1):0;
         t->betaMode=*useBetaSigmoid?(*allowNegEigval?2:1):0;t->useExp2=*useExp2;t->stateVFirst=*stateVFirst;
         const bool *reduce=attrs->GetAttrPointer<bool>(11);const bool reducing=reduce && *reduce;
-        const uint64_t tasks=reducing?t->heads:t->chunks*t->heads;
-        t->usedCoreNum=std::max<uint64_t>(1,std::min<uint64_t>(platform.GetCoreNumAiv(),tasks));
         const uint64_t elements=static_cast<uint64_t>(t->batch)*t->heads*t->tokens;
         if(elements>UINT64_MAX/(4*(4*K+1)))return ge::GRAPH_FAILED;
-        const bool packedKv256=t->isVariable && K==256 && !reducing;
-        if(packedKv256)
-            t->usedCoreNum=std::max<uint64_t>(1,std::min<uint64_t>(platform.GetCoreNumAic(),(tasks+1)/2));
-        context->SetTilingKey(reducing?202:(packedKv256?203:201));
-        context->SetBlockDim(t->usedCoreNum);
-        if(packedKv256)context->SetScheduleMode(1);
-        context->GetWorkspaceSizes(1)[0]=platform.GetLibApiWorkSpaceSize()+(reducing?0:elements*(4*K+1)*4);
-        if(!reducing && (!t->isVariable || packedKv256)) {
+        // Packed KV256 uses the same pipeline as dense and reduces within key 302.
+        if (!reducing && (!t->isVariable || K == 256)) {
             const uint32_t aic=std::max<uint32_t>(1,platform.GetCoreNumAic());
             // Do not halve active groups on short/low-head inputs. Pair heads
             // only when the paired work set still fills the available AICs.
@@ -515,10 +508,17 @@ ge::graphStatus Tiling4ChunkKdaBwdFinalize(gert::TilingContext *context)
                 std::max<uint32_t>(1,platform.GetCoreNumAic()),platform.GetLibApiWorkSpaceSize(),t->pipeline))
                 return ge::GRAPH_FAILED;
             t->usedCoreNum=t->pipeline.blocks;
-            context->SetTilingKey(t->isVariable?302:301);context->SetBlockDim(t->usedCoreNum);
+            context->SetTilingKey(GET_TPL_TILING_KEY(t->isVariable ? 302U : 301U));
             if(t->isVariable)context->SetScheduleMode(1);
             context->GetWorkspaceSizes(1)[0]=platform.GetLibApiWorkSpaceSize()+t->pipeline.bytes;
+        } else {
+            const uint64_t tasks = reducing ? t->heads : t->chunks * t->heads;
+            t->usedCoreNum = std::max<uint64_t>(1, std::min<uint64_t>(platform.GetCoreNumAiv(), tasks));
+            context->SetTilingKey(GET_TPL_TILING_KEY(reducing ? 202U : 201U));
+            context->GetWorkspaceSizes(1)[0] = platform.GetLibApiWorkSpaceSize() +
+                (reducing ? 0 : elements * (4 * K + 1) * 4);
         }
+        context->SetBlockDim(t->usedCoreNum);
         context->GetRawTilingData()->SetDataSize(sizeof(*t));return ge::GRAPH_SUCCESS;
     }
     uint32_t aicCoreNum = static_cast<uint32_t>(platform.GetCoreNumAic());
@@ -593,7 +593,7 @@ ge::graphStatus Tiling4ChunkKdaBwdFinalize(gert::TilingContext *context)
     auto *rawTiling = context->GetRawTilingData();
     OP_CHECK_NULL_WITH_CONTEXT(context, rawTiling);
     rawTiling->SetDataSize(sizeof(KDA::ChunkKdaBwdFinalizeTilingData) + 8);
-    context->SetTilingKey(processor.GetTilingKey());
+    context->SetTilingKey(GET_TPL_TILING_KEY(processor.GetTilingKey()));
     context->SetBlockDim(processor.GetBlockDim());
     context->GetWorkspaceSizes(1)[0] = processor.GetWorkspaceSize();
     context->SetScheduleMode(1);

@@ -1,9 +1,9 @@
+#include "chunk_kda_fwd_tiling_key.h"
 #include "kernel_operator.h"
 #include "lib/matmul_intf.h"
 
 #include "chunk_kda_fwd_common.h"
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510) && \
-    (!defined(TILING_KEY_VAR) || TILING_KEY_VAR == 2UL)
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 #define KDA_COMPILE_ARCH35_FAST_PATH 1
 #include "arch35/chunk_kda_fwd_impl.h"
 #else
@@ -53,15 +53,7 @@ __aicore__ inline void DispatchStage(
             addresses.u, addresses.kg, addresses.vNew, userWorkspace,
             tiling, pipe);
     } else if (tiling.stage == KDA_STAGE_FWD_H) {
-        if (tiling.vHeadDim > 128) {
-            RunFwdH<T, Catlass::Gemm::Kernel::GDNFwdHTileShapes256>(
-                initialState, cuSeqlens, chunkIndices, addresses,
-                userWorkspace, tiling);
-        } else {
-            RunFwdH<T, Catlass::Gemm::Kernel::GDNFwdHTileShapes128>(
-                initialState, cuSeqlens, chunkIndices, addresses,
-                userWorkspace, tiling);
-        }
+        DispatchFwdH<T, COMPILE_V>(initialState, cuSeqlens, chunkIndices, addresses, userWorkspace, tiling);
     } else if (tiling.stage == KDA_STAGE_FINALIZE) {
         TPipe pipe;
         KdaFinalize::RunChunkKdaOutput<T, float, BETA_T>(
@@ -182,7 +174,8 @@ __aicore__ inline void DispatchGenericSafeGate(
 
 } // namespace KdaForward
 
-extern "C" __global__ __aicore__ void chunk_kda_fwd(
+template <uint32_t FWD_MODE>
+__global__ __aicore__ void chunk_kda_fwd(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta,
     GM_ADDR a_log, GM_ADDR dt_bias, GM_ADDR initial_state,
     GM_ADDR cu_seqlens, GM_ADDR chunk_indices, GM_ADDR attn_out,
@@ -191,11 +184,9 @@ extern "C" __global__ __aicore__ void chunk_kda_fwd(
     GM_ADDR qg_scaled, GM_ADDR u_seed, GM_ADDR workspace, GM_ADDR tiling)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    KERNEL_TASK_TYPE(1, KERNEL_TYPE_MIX_AIC_1_2);
-    KERNEL_TASK_TYPE(2, KERNEL_TYPE_MIX_AIC_1_2);
     GM_ADDR userWorkspace = AscendC::GetUserWorkspace(workspace);
     GET_TILING_DATA_WITH_STRUCT(ChunkKdaFwdTilingData, tilingData, tiling);
-    if (TILING_KEY_IS(1)) {
+    if constexpr (FWD_MODE == 1) {
         if (tilingData.stage != KdaForward::KDA_STAGE_FULL) {
             KdaForward::DispatchStageSafeGate<DTYPE_Q, DTYPE_BETA,
                 ChunkKdaFwdTilingData, 0, 0, 0>(
@@ -210,7 +201,7 @@ extern "C" __global__ __aicore__ void chunk_kda_fwd(
             q, k, v, g, beta, a_log, dt_bias, initial_state, cu_seqlens,
             chunk_indices, attn_out, final_state, gk, aqk, akk, w, u, qg,
             kg, v_new, h, userWorkspace, tilingData);
-    } else if (TILING_KEY_IS(2)) {
+    } else if constexpr (FWD_MODE == 2) {
         if (tilingData.stage != KdaForward::KDA_STAGE_FULL) {
             KdaForward::DispatchStageSafeGate<DTYPE_Q, DTYPE_BETA,
                 ChunkKdaFwdTilingData, 64, 128, 128>(

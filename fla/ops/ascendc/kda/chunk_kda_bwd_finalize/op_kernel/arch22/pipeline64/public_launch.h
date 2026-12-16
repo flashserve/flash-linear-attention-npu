@@ -162,8 +162,15 @@ __aicore__ inline void RunPublicFixedLane(const GeneralBwdFinalizeBuffers &b,
         }
     }
 }
-template<class InputT,class GateT,class BetaT>
-__aicore__ inline void RunPublicFixed(const GeneralBwdFinalizeBuffers &b,
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201 && !defined(ASCENDC_CPU_DEBUG)
+// Share code across keys, but keep AIC and AIV symbols distinct at link time.
+template <class InputT, class GateT, class BetaT, int32_t CoreType = g_coreType>
+__aicore__ __attribute__((noinline))
+#else
+template <class InputT, class GateT, class BetaT>
+__aicore__ inline
+#endif
+void RunPublicFixed(const GeneralBwdFinalizeBuffers &b,
     GM_ADDR cu,GM_ADDR indices,GM_ADDR paOut,GM_ADDR pbOut,GM_ADDR workspace,
     const FinalizeTilingData &t) {
     using namespace AscendC;

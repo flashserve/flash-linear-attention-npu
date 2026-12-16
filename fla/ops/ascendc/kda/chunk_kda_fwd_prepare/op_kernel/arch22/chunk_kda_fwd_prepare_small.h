@@ -1894,8 +1894,15 @@ public:
 // Copyright (c) 2026. SPDX-License-Identifier: BSD-3-Clause
 
 namespace KdaPrepare::Arch22::Small {
-template<class InputT,class GateT,class BetaT>
-__aicore__ inline void Run(const PrepareKernelArgs &args) {
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201 && !defined(ASCENDC_CPU_DEBUG)
+// Share code across keys, but keep AIC and AIV symbols distinct at link time.
+template <class InputT, class GateT, class BetaT, int32_t CoreType = g_coreType>
+__aicore__ __attribute__((noinline))
+#else
+template <class InputT, class GateT, class BetaT>
+__aicore__ inline
+#endif
+void Run(const PrepareKernelArgs &args) {
     AscendC::TPipe pipe;
     VectorStage<InputT,GateT,BetaT> vector(args,pipe);
     CubeStage cube(args,pipe);

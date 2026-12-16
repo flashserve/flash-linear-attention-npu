@@ -1,3 +1,5 @@
+#include "../op_kernel/kda_gate_bwd_post_tiling_key.h"
+#include "../op_kernel/chunk_kda_bwd_tiling_key.h"
 #include "graph/utils/type_utils.h"
 #include "chunk_kda_bwd_tiling.h"
 
@@ -460,7 +462,7 @@ ge::graphStatus Tiling4ChunkKdaBwd(gert::TilingContext *context)
     const uint64_t totalWorkspace = systemWorkspace + cursor;
 
     context->SetBlockDim(blockDim);
-    context->SetTilingKey(cProcessor.GetTilingKey());
+    context->SetTilingKey(GET_TPL_TILING_KEY(cProcessor.GetTilingKey()));
     context->SetScheduleMode(1);
     context->GetWorkspaceSizes(1)[0] = totalWorkspace;
     return ge::GRAPH_SUCCESS;
@@ -708,7 +710,7 @@ ge::graphStatus Tiling4KdaGateBwdPost(gert::TilingContext *context)
     // Task decoding and token addressing use tiling.isVarLen at runtime.
     // Reuse the same device specialization for dense and packed layouts so
     // the proven A5 reverse-scan pipeline is compiled only once.
-    context->SetTilingKey(*safeGate ? 1U : 3U);
+    context->SetTilingKey(KdaGatePost::Encode(*safeGate));
     context->GetWorkspaceSizes(1)[0] =
         platform.GetLibApiWorkSpaceSize();
     return ge::GRAPH_SUCCESS;

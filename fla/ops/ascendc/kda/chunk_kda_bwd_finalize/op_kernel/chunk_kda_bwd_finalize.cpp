@@ -3,6 +3,7 @@
  * Licensed under the BSD 3-Clause License.
  */
 #include "kernel_operator.h"
+#include "chunk_kda_bwd_finalize_tiling_key.h"
 // CANN uses this declaration in the generated MIX wrapper.
 #include "lib/matmul_intf.h"
 
@@ -11,7 +12,8 @@
 #include "arch22/chunk_kda_bwd_finalize_general_launch.h"
 #include "arch22/pipeline64/public_launch.h"
 
-extern "C" __global__ __aicore__ void chunk_kda_bwd_finalize(
+template <uint32_t FINALIZE_MODE>
+__global__ __aicore__ void chunk_kda_bwd_finalize(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR gk,
     GM_ADDR rawG, GM_ADDR beta, GM_ADDR aLog, GM_ADDR dtBias,
     GM_ADDR akk, GM_ADDR vNew, GM_ADDR h, GM_ADDR dh,
@@ -26,16 +28,13 @@ extern "C" __global__ __aicore__ void chunk_kda_bwd_finalize(
     GET_TILING_DATA_WITH_STRUCT(KDA::Arch22::FinalizeTilingData, t, tiling);
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     GM_ADDR userWorkspace = AscendC::GetUserWorkspace(workspace);
-    KERNEL_TASK_TYPE(201,KERNEL_TYPE_AIV_ONLY);
-    KERNEL_TASK_TYPE(202,KERNEL_TYPE_AIV_ONLY);
-    KERNEL_TASK_TYPE(203,KERNEL_TYPE_MIX_AIC_1_2);
-    KERNEL_TASK_TYPE(302,KERNEL_TYPE_MIX_AIC_1_2);
-    if(TILING_KEY_IS(201) || TILING_KEY_IS(202) || TILING_KEY_IS(203) || TILING_KEY_IS(301) || TILING_KEY_IS(302)){
+    if constexpr (FINALIZE_MODE == 201 || FINALIZE_MODE == 202 || FINALIZE_MODE == 203 ||
+                  FINALIZE_MODE == 301 || FINALIZE_MODE == 302) {
         KDA::Arch22::GeneralBwdFinalizeBuffers b{};
         b.qHat=q;b.kHat=k;b.v=v;b.gk=gk;b.betaEff=beta;b.akk=akk;b.vNew=vNew;b.h=h;b.dh=dh;
         b.dvScan=dvScan;b.dAqk=dAqk;b.dqRaw=dqRaw;b.qRstd=qRstd;b.kRstd=kRstd;
         b.rawGate=rawG;b.aLog=aLog;b.bias=dtBias;b.dq=dq;b.dk=dk;b.dv=dv;b.dg=dG;b.dbeta=dBeta;
-        if(TILING_KEY_IS(301) || TILING_KEY_IS(302)) {
+        if constexpr (FINALIZE_MODE == 301 || FINALIZE_MODE == 302) {
             KDA::Arch22::Pipeline64::RunPublicFixed<DTYPE_V,DTYPE_RAW_G,DTYPE_BETA>(
                 b,cuSeqlens,chunkIndices,partialAOut,partialBiasOut,userWorkspace,t);
             const bool kv256=(t.keyDim==256 && t.valueDim==256);
@@ -75,9 +74,7 @@ extern "C" __global__ __aicore__ void chunk_kda_bwd_finalize(
                     }
                 }
             }
-            return;
-        }
-        if(TILING_KEY_IS(203)) {
+        } else if constexpr (FINALIZE_MODE == 203) {
             if ASCEND_IS_AIV {
                 KDA::Arch22::RunGeneralBwdFinalize<DTYPE_V,DTYPE_RAW_G,DTYPE_BETA>(
                     b,cuSeqlens,chunkIndices,partialA,partialBias,partialAOut,partialBiasOut,
@@ -96,26 +93,20 @@ extern "C" __global__ __aicore__ void chunk_kda_bwd_finalize(
                     reducer.ReduceParameters(t.chunks,t.heads,head,t.keyDim,
                         partialAOut,partialBiasOut,dALog,dDtBias);
             }
-            return;
+        } else {
+            KDA::Arch22::RunGeneralBwdFinalize<DTYPE_V,DTYPE_RAW_G,DTYPE_BETA>(
+                b,cuSeqlens,chunkIndices,partialA,partialBias,partialAOut,partialBiasOut,
+                dALog,dDtBias,userWorkspace,t,FINALIZE_MODE == 202);
         }
-        KDA::Arch22::RunGeneralBwdFinalize<DTYPE_V,DTYPE_RAW_G,DTYPE_BETA>(b,cuSeqlens,chunkIndices,
-            partialA,partialBias,partialAOut,partialBiasOut,dALog,dDtBias,userWorkspace,t,TILING_KEY_IS(202));return;
-    }
-
-    KDA::Arch22::FinalizeTailArgs tail{
-        reinterpret_cast<uint64_t>(rawG), reinterpret_cast<uint64_t>(aLog),
-        reinterpret_cast<uint64_t>(dtBias), reinterpret_cast<uint64_t>(kRstd),
-        reinterpret_cast<uint64_t>(dk), reinterpret_cast<uint64_t>(dG),
-        reinterpret_cast<uint64_t>(dBeta), reinterpret_cast<uint64_t>(userWorkspace + t.partialOffset),
-        reinterpret_cast<uint64_t>(dALog), reinterpret_cast<uint64_t>(dDtBias),
-        t.lowerBound, t.betaMode};
-    if (TILING_KEY_IS(101)) {
-        KDA::Arch22::RunFinalize<false, DTYPE_BETA>(
-            k, v, gk, akk, vNew, h, dh, dvScan, beta, dv, q, dqRaw,
-            t.scale, dAqk, dq, qRstd, cuSeqlens, chunkIndices,
-            userWorkspace, nullptr, nullptr, t, tail);
-    } else if (TILING_KEY_IS(102)) {
-        KDA::Arch22::RunFinalize<true, DTYPE_BETA>(
+    } else if constexpr (FINALIZE_MODE == 101 || FINALIZE_MODE == 102) {
+        KDA::Arch22::FinalizeTailArgs tail{
+            reinterpret_cast<uint64_t>(rawG), reinterpret_cast<uint64_t>(aLog),
+            reinterpret_cast<uint64_t>(dtBias), reinterpret_cast<uint64_t>(kRstd),
+            reinterpret_cast<uint64_t>(dk), reinterpret_cast<uint64_t>(dG),
+            reinterpret_cast<uint64_t>(dBeta), reinterpret_cast<uint64_t>(userWorkspace + t.partialOffset),
+            reinterpret_cast<uint64_t>(dALog), reinterpret_cast<uint64_t>(dDtBias),
+            t.lowerBound, t.betaMode};
+        KDA::Arch22::RunFinalize<FINALIZE_MODE == 102, DTYPE_BETA>(
             k, v, gk, akk, vNew, h, dh, dvScan, beta, dv, q, dqRaw,
             t.scale, dAqk, dq, qRstd, cuSeqlens, chunkIndices,
             userWorkspace, nullptr, nullptr, t, tail);
@@ -158,7 +149,8 @@ __aicore__ inline void ChunkKdaBwdFinalizeImpl(
 
 } // namespace KDA
 
-extern "C" __global__ __aicore__ void chunk_kda_bwd_finalize(
+template <uint32_t FINALIZE_MODE>
+__global__ __aicore__ void chunk_kda_bwd_finalize(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR gk,
     GM_ADDR rawG, GM_ADDR beta, GM_ADDR aLog, GM_ADDR dtBias,
     GM_ADDR akk, GM_ADDR vNew, GM_ADDR h, GM_ADDR dh,
@@ -172,9 +164,7 @@ extern "C" __global__ __aicore__ void chunk_kda_bwd_finalize(
     REGISTER_TILING_DEFAULT(KDA::ChunkKdaBwdFinalizeTilingData);
     GET_TILING_DATA_WITH_STRUCT(KDA::ChunkKdaBwdFinalizeTilingData, tilingData, tiling);
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    if (TILING_KEY_IS(1) || TILING_KEY_IS(2) ||
-        TILING_KEY_IS(3) || TILING_KEY_IS(4)) {
-        KERNEL_TASK_TYPE(1, KERNEL_TYPE_MIX_AIC_1_2);
+    if constexpr (FINALIZE_MODE >= 1 && FINALIZE_MODE <= 4) {
         GM_ADDR userWorkspace = AscendC::GetUserWorkspace(workspace);
         KDA::ChunkKdaBwdFinalizeImpl(
             q, k, v, gk, beta, akk, vNew, h, dh, dvScan,

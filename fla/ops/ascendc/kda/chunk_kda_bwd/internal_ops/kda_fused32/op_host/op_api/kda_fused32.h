@@ -3,7 +3,7 @@
 #include <array>
 #include "aclnn/aclnn_base.h"
 #include "opdev/op_executor.h"
-#include "../../../../op_kernel/arch22/fused32/contract.h"
+#include "../../op_kernel/contract.h"
 
 namespace l0op {
 struct KdaFused32Request {

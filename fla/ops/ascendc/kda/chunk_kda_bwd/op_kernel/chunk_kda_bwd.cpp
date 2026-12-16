@@ -1,3 +1,4 @@
+#include "chunk_kda_bwd_tiling_key.h"
 #include "kernel_operator.h"
 #ifndef TORCH_MODE
 #include "lib/matmul_intf.h"
@@ -111,7 +112,8 @@ __aicore__ inline void RunChunkKdaBwd(
 } // namespace KDA
 
 #ifndef TORCH_MODE
-extern "C" __global__ __aicore__ void chunk_kda_bwd(
+template <uint32_t BWD_MODE>
+__global__ __aicore__ void chunk_kda_bwd(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR beta, GM_ADDR gk,
     GM_ADDR Aqk, GM_ADDR Akk, GM_ADDR w, GM_ADDR qg, GM_ADDR kg,
     GM_ADDR v_new, GM_ADDR h, GM_ADDR d_o, GM_ADDR raw_g, GM_ADDR a_log,
@@ -121,14 +123,6 @@ extern "C" __global__ __aicore__ void chunk_kda_bwd(
     GM_ADDR workspace, GM_ADDR tiling)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    KERNEL_TASK_TYPE(1, KERNEL_TYPE_MIX_AIC_1_2);
-    KERNEL_TASK_TYPE(2, KERNEL_TYPE_MIX_AIC_1_2);
-    KERNEL_TASK_TYPE(3, KERNEL_TYPE_MIX_AIC_1_2);
-    KERNEL_TASK_TYPE(4, KERNEL_TYPE_MIX_AIC_1_2);
-    KERNEL_TASK_TYPE(5, KERNEL_TYPE_MIX_AIC_1_2);
-    KERNEL_TASK_TYPE(6, KERNEL_TYPE_MIX_AIC_1_2);
-    KERNEL_TASK_TYPE(7, KERNEL_TYPE_MIX_AIC_1_2);
-    KERNEL_TASK_TYPE(8, KERNEL_TYPE_MIX_AIC_1_2);
     AscendC::AscendCUtils::SetOverflow(1);
     GM_ADDR userWorkspace = AscendC::GetUserWorkspace(workspace);
     if (userWorkspace == nullptr) {
@@ -152,31 +146,12 @@ extern "C" __global__ __aicore__ void chunk_kda_bwd(
     GM_ADDR dAkk =
         userWorkspace + KDA::KdaBwdWorkspaceByteOffset(tilingData.dAkkOffset);
 
-#define RUN_KDA_BWD(V_DIM, SAFE, VARLEN)                                      \
-    KDA::RunChunkKdaBwd<DTYPE_Q, V_DIM, DTYPE_BETA, SAFE, VARLEN>(            \
-        q, k, v, beta, gk, Aqk, Akk, w, qg, kg, v_new, h, d_o, raw_g,        \
-        a_log, dt_bias, cu_seqlens, chunk_indices, dv0, dq_raw, dAqk, dh,     \
-        dv_scan, dq, dk, dv, db, dg, dAkk, dA, dbias, userWorkspace,          \
-        tilingData)
-
-    if (TILING_KEY_IS(1)) {
-        RUN_KDA_BWD(128, true, false);
-    } else if (TILING_KEY_IS(2)) {
-        RUN_KDA_BWD(128, true, true);
-    } else if (TILING_KEY_IS(3)) {
-        RUN_KDA_BWD(128, false, false);
-    } else if (TILING_KEY_IS(4)) {
-        RUN_KDA_BWD(128, false, true);
-    } else if (TILING_KEY_IS(5)) {
-        RUN_KDA_BWD(256, true, false);
-    } else if (TILING_KEY_IS(6)) {
-        RUN_KDA_BWD(256, true, true);
-    } else if (TILING_KEY_IS(7)) {
-        RUN_KDA_BWD(256, false, false);
-    } else if (TILING_KEY_IS(8)) {
-        RUN_KDA_BWD(256, false, true);
-    }
-
-#undef RUN_KDA_BWD
+    constexpr uint32_t vDim = BWD_MODE <= 4 ? 128 : 256;
+    constexpr bool safeGate = BWD_MODE == 1 || BWD_MODE == 2 || BWD_MODE == 5 || BWD_MODE == 6;
+    constexpr bool varlen = BWD_MODE == 2 || BWD_MODE == 4 || BWD_MODE == 6 || BWD_MODE == 8;
+    KDA::RunChunkKdaBwd<DTYPE_Q, vDim, DTYPE_BETA, safeGate, varlen>(
+        q, k, v, beta, gk, Aqk, Akk, w, qg, kg, v_new, h, d_o, raw_g,
+        a_log, dt_bias, cu_seqlens, chunk_indices, dv0, dq_raw, dAqk, dh,
+        dv_scan, dq, dk, dv, db, dg, dAkk, dA, dbias, userWorkspace, tilingData);
 }
 #endif

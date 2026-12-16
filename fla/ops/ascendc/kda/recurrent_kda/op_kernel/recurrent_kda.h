@@ -693,6 +693,20 @@ private:
         }
     }
 
+    // Keep the BF16 compatibility path. FP16 and FP32 query signatures
+    // already specialize the required gate and beta inputs at build time.
+    template <typename T>
+    __aicore__ static inline uint32_t InputDtype(uint32_t tilingDtype)
+    {
+        if constexpr (std::is_same<inType, bfloat16_t>::value) {
+            return tilingDtype;
+        } else if constexpr (std::is_same<T, float>::value) {
+            return 0;
+        } else {
+            return std::is_same<T, bfloat16_t>::value ? 1U : 2U;
+        }
+    }
+
     template <typename gateType>
     __aicore__ inline void CopyPackedGate(LocalTensor<inType> &packed, uint64_t gateOffset, int32_t seqLen)
     {
@@ -725,9 +739,10 @@ private:
         CopyRowsPadIn<inType>(vLocal, valueGm_, token * valueTokenStride_ + head * valueHeadStride_,
                               static_cast<uint16_t>(seqLen), realV_, alignV_, valueTokenStride_);
         uint64_t gateOffset = (token * NV_ + head) * realK_;
-        if (gateDtype_ == 0) {
+        const uint32_t gateDtype = InputDtype<DTYPE_GATE>(gateDtype_);
+        if (gateDtype == 0) {
             CopyPackedGate<float>(packed, gateOffset, seqLen);
-        } else if (gateDtype_ == 1) {
+        } else if (gateDtype == 1) {
             CopyPackedGate<bfloat16_t>(packed, gateOffset, seqLen);
         } else {
             CopyPackedGate<half>(packed, gateOffset, seqLen);
@@ -758,14 +773,15 @@ private:
         const uint32_t rows = static_cast<uint32_t>(seqLen);
         const uint32_t kElems = alignK_ * rows;
         const uint32_t vElems = alignV_ * rows;
-        if (gateDtype_ == 0) {
+        const uint32_t gateDtype = InputDtype<DTYPE_GATE>(gateDtype_);
+        if (gateDtype == 0) {
             LocalTensor<float> gateLocal = packed[packedGateOffset_].template ReinterpretCast<float>();
             Adds(gateInUb, gateLocal, 0.0f, kElems);
             if (Ceil(realK_, FP32_NUM_PER_BLOCK) * FP32_NUM_PER_BLOCK < alignK_) {
                 PipeBarrier<PIPE_V>();
                 ZeroGapBlocksFloat<float>(gateInUb, rows, realK_, alignK_);
             }
-        } else if (gateDtype_ == 1) {
+        } else if (gateDtype == 1) {
             LocalTensor<bfloat16_t> gateLocal =
                 packed[packedGateOffset_].template ReinterpretCast<bfloat16_t>();
             Cast(gateInUb, gateLocal, AscendC::RoundMode::CAST_NONE, kElems);
@@ -1211,9 +1227,10 @@ private:
 
     __aicore__ inline void CopyInBeta(int64_t seq0, int64_t seq1)
     {
-        if (betaDtype_ == 0) {
+        const uint32_t betaDtype = InputDtype<DTYPE_BETA>(betaDtype_);
+        if (betaDtype == 0) {
             CopyInBetaTyped<float>(seq0, seq1);
-        } else if (betaDtype_ == 1) {
+        } else if (betaDtype == 1) {
             CopyInBetaTyped<bfloat16_t>(seq0, seq1);
         } else {
             CopyInBetaTyped<half>(seq0, seq1);
@@ -1246,9 +1263,10 @@ private:
     {
         auto slot = stateInQueue_.AllocTensor<float>();
         const uint64_t offset = static_cast<uint64_t>(start) * NV_ + head;
-        if (betaDtype_ == 0) {
+        const uint32_t betaDtype = InputDtype<DTYPE_BETA>(betaDtype_);
+        if (betaDtype == 0) {
             CopyRowsPadIn(slot, betaFloatGm_, offset, len, 1, FP32_NUM_PER_BLOCK, NV_);
-        } else if (betaDtype_ == 1) {
+        } else if (betaDtype == 1) {
             auto src = slot.template ReinterpretCast<bfloat16_t>();
             CopyRowsPadIn(src, betaBf16Gm_, offset, len, 1, BF16_NUM_PER_BLOCK, NV_);
         } else {
@@ -1261,10 +1279,11 @@ private:
     __aicore__ inline void PrepareLongBeta(LocalTensor<float> dst, uint32_t len)
     {
         auto slot = stateInQueue_.DeQue<float>();
-        if (betaDtype_ == 0) {
+        const uint32_t betaDtype = InputDtype<DTYPE_BETA>(betaDtype_);
+        if (betaDtype == 0) {
             WholeReduceSum(deltaInUb, slot, 1, len, 1, 1, 1);
         } else {
-            if (betaDtype_ == 1) {
+            if (betaDtype == 1) {
                 Cast(broadTmpInUb, slot.template ReinterpretCast<bfloat16_t>(), RoundMode::CAST_NONE,
                      len * BF16_NUM_PER_BLOCK);
             } else {

@@ -1,3 +1,4 @@
+#include "../op_kernel/chunk_kda_fwd_tiling_key.h"
 #include "chunk_kda_fwd_tiling.h"
 
 #include <algorithm>
@@ -319,7 +320,7 @@ ge::graphStatus Tiling4ChunkKdaFwd(gert::TilingContext *context)
     const uint64_t totalWorkspace = AlignWorkspace(cursor);
 
     context->SetBlockDim(blockDim);
-    context->SetTilingKey(useChunk64K128V128Template ? 2 : 1);
+    context->SetTilingKey(GET_TPL_TILING_KEY(useChunk64K128V128Template ? 2U : 1U));
     context->SetScheduleMode(KDA_BATCH_MODE);
     context->GetWorkspaceSizes(1)[0] = platform.GetLibApiWorkSpaceSize() + totalWorkspace;
 
