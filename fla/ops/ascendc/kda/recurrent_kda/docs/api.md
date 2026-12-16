@@ -52,7 +52,7 @@ TND：`T/H_k/H_v/K/V`）均须 ≥ 1，`initial_state` 的 `state_capacity` 维�
 | 名称 | 类型 | 默认值 | 取值范围 | 说明 |
 | --- | --- | --- | --- | --- |
 | `layout` | str | `BSND` | `{"BSND", "TND"}` | 输入布局 |
-| `scale` | float? | Python 为 `K ** -0.5`；aclnn 由调用方传入 | 浮点数 | 乘到 query 上 |
+| `scale` | float? | Python 为 `K ** -0.5`；aclnn 由调用方传入 | 有限 FP32 浮点数 | 乘到 query 上 |
 | `output_final_state` | bool | `false` | `{false, true}` | Python 主入口是否返回最终状态 |
 | `inplace_final_state` | bool | `true` | `{false, true}` | 是否把最终状态写回 `initial_state` |
 | `use_qk_l2norm_in_kernel` | bool | `false` | `{false, true}` | 是否在 kernel 内对 q/k 做 L2 normalize |
