@@ -167,6 +167,147 @@
         }
     }
 
+    // For the 5-way split with two adjacent tasks per core, each head has
+    // two complete task pairs. Give these a half-width state each. A pair
+    // straddling two heads has no complete pair and only drains its prefetch.
+    __aicore__ inline bool CanRunWide() const
+    {
+        return realK_ == 128 && realV_ == 128 && vBlockNum_ == 5 &&
+               static_cast<uint64_t>(B_) * NV_ * vBlockNum_ == 2ULL * GetBlockNum();
+    }
+
+    // Each queue slot holds at least 32 V columns. Assemble two halves into
+    // a [128, 64] K-first matrix so that one repeat covers an entire V row.
+    __aicore__ inline void WideState(LocalTensor<float> state, uint64_t slot,
+                                     uint64_t head, uint32_t v, bool write)
+    {
+        for (uint32_t i = 0; i < 64; i += 32) {
+            if (!write) {
+                PrefetchState(slot, head, v + i, 32);
+                auto src = stateInQueue_.DeQue<float>();
+                if (stateVFirst_) {
+                    TransposeStateMatrixTyped<float>(state[i], src, 32, 128, 128, 64);
+                } else {
+                    Adds(state[i], src, 0.0f, 32, 128, {1, 1, 8, static_cast<uint8_t>(vStep_ / 8)});
+                }
+                stateInQueue_.FreeTensor(src);
+            } else {
+                auto dst = stateOutQueue_.AllocTensor<float>();
+                if (stateVFirst_) {
+                    TransposeStateMatrixTyped<float>(dst, state[i], 128, 32, 64, 128);
+                } else {
+                    Adds(dst, state[i], 0.0f, 32, 128, {1, 1, static_cast<uint8_t>(vStep_ / 8), 8});
+                }
+                stateOutQueue_.EnQue<float>(dst);
+                CopyOutState(slot, head, v + i, 32);
+            }
+        }
+        PipeBarrier<PIPE_V>();
+    }
+
+    // Fold K into 64 partial vectors, then reduce the rows in FP32.
+    // Each x row is a single 32-byte broadcast block shared by all 64 lanes.
+    __aicore__ inline void WideDot(LocalTensor<float> state, LocalTensor<float> x, LocalTensor<float> dst)
+    {
+        Mul(broadTmpInUb, state, x, 64, 64, {1, 1, 0, 8, 8, 1});
+        PipeBarrier<PIPE_V>();
+        MulAddDst(broadTmpInUb, state[4096], x[512], 64, 64, {1, 1, 0, 8, 8, 1});
+        PipeBarrier<PIPE_V>();
+        for (uint32_t n = 2048; n > 64; n /= 2) {
+            Add(broadTmpInUb, broadTmpInUb, broadTmpInUb[n], n);
+            PipeBarrier<PIPE_V>();
+        }
+        Add(dst, broadTmpInUb, broadTmpInUb[64], 64);
+        PipeBarrier<PIPE_V>();
+    }
+
+    __aicore__ inline void WideSteps(LocalTensor<float> state, LocalTensor<float> buf, uint32_t v, uint32_t len)
+    {
+        // Reuse the unpacked input slot (>=2560 floats) for output, beta,
+        // residual and one broadcast operand. The last access ends at 1664.
+        constexpr uint32_t betaOffset = TOKEN_WINDOW * 64;
+        constexpr uint32_t deltaOffset = betaOffset + TOKEN_WINDOW * FP32_NUM_PER_BLOCK;
+        auto beta = buf[betaOffset];
+        auto delta = buf[deltaOffset];
+        auto x = buf[deltaOffset + 64];
+        PrepareLongBeta(beta, len);
+        for (uint32_t i = 0; i < len; ++i) {
+            Brcb(x, gateInUb[i * 128], 16, {1, 8});
+            PipeBarrier<PIPE_V>();
+            Mul(state, state, x, 64, 128, {1, 1, 0, 8, 8, 1});
+            PipeBarrier<PIPE_V>();
+            Brcb(x, kInUb[i * 128], 16, {1, 8});
+            PipeBarrier<PIPE_V>();
+            WideDot(state, x, delta);
+            Sub(delta, vInUb[i * 128 + v], delta, 64);
+            PipeBarrier<PIPE_V>();
+            Mul(delta, delta, beta[i * 8], 64, 1, {1, 1, 0, 8, 8, 0});
+            PipeBarrier<PIPE_V>();
+            MulAddDst(state, delta, x, 64, 128, {1, 1, 0, 8, 0, 1});
+            PipeBarrier<PIPE_V>();
+            Brcb(x, qInUb[i * 128], 16, {1, 8});
+            PipeBarrier<PIPE_V>();
+            WideDot(state, x, buf[i * 64]);
+        }
+    }
+
+    __aicore__ inline void RunWide(uint64_t head, int64_t seq0, int64_t seq1, uint64_t slot)
+    {
+        const uint32_t pairStart = coreTaskBegin_ % vBlockNum_;
+        if (pairStart == 4) {
+            auto first = packedInQueue_.DeQue<inType>();
+            packedInQueue_.FreeTensor(first);
+            return;
+        }
+        const uint32_t v = (pairStart / 2) * 64;
+        // Combine the original state and scratch regions in tmpBuff. With
+        // vStep 32, shift two blocks into the unused beta region when it
+        // has room. This separates state and reduction reads in UB.
+        const uint32_t skew = (vStep_ == 32 && NV_ >= 2) ? 16 : 0;
+        const uint32_t stateOffset = (vStep_ * 2 + 3 * TOKEN_WINDOW * 128 + skew) * sizeof(float);
+        auto state = tmpBuff.GetWithOffset<float>(128 * 64, stateOffset);
+        WideState(state, slot, head, v, false);
+        // The state output slot is free until the final store. Reuse it
+        // for preprocessing and the 64 x 64 partial products each window.
+        auto saved = broadTmpInUb;
+        PrefetchLongBeta(seq0, TOKEN_WINDOW, head);
+        for (int64_t start = seq0; start < seq1; start += TOKEN_WINDOW) {
+            const uint32_t len = seq1 - start < TOKEN_WINDOW ? seq1 - start : TOKEN_WINDOW;
+            const int64_t next = start + len;
+            if (next < seq1) {
+                const uint32_t nextLen = seq1 - next < TOKEN_WINDOW ? seq1 - next : TOKEN_WINDOW;
+                PrefetchLongBeta(next, nextLen, head);
+                PrefetchPackedInputs(next, nextLen, head);
+            }
+            auto packed = packedInQueue_.DeQue<inType>();
+            auto out = stateOutQueue_.AllocTensor<float>();
+            broadTmpInUb = out;
+            UnpackInputsToFloat(packed, len);
+            PreprocessQKVGate(len, head);
+            auto buf = packed.template ReinterpretCast<float>();
+            WideSteps(state, buf, v, len);
+            auto result = out.template ReinterpretCast<outType>();
+            if constexpr (std::is_same<outType, float32_t>::value) {
+                DataCopy(result, buf, len * 64);
+            } else {
+                constexpr auto mode = std::is_same<outType, half>::value ? RoundMode::CAST_NONE : RoundMode::CAST_RINT;
+                Cast(result, buf, mode, len * 64);
+            }
+            packedInQueue_.FreeTensor(packed);
+            stateOutQueue_.EnQue<float>(out);
+            auto ready = stateOutQueue_.DeQue<float>();
+            auto data = ready.template ReinterpretCast<outType>();
+            DataCopyExtParams params{static_cast<uint16_t>(len), 64 * sizeof(outType), 0,
+                                     static_cast<uint32_t>((NV_ * 128 - 64) * sizeof(outType)), 0};
+            DataCopyPad(attnOutGm_[(start * NV_ + head) * 128 + v], data, params);
+            stateOutQueue_.FreeTensor(ready);
+        }
+        broadTmpInUb = saved;
+        if (shouldStoreState_) {
+            WideState(state, slot, head, v, true);
+        }
+    }
+
     template <int32_t ShortTokens>
     __aicore__ inline void LongHeadTasks(uint64_t batchIdx, int64_t seq0, int64_t seq1,
                                          uint64_t head, uint64_t stateSlot)
@@ -174,6 +315,10 @@
         if constexpr (std::is_same<stateType, float32_t>::value) {
             if (!hasSsmStateIndices_ && vStep_ >= 32 && vStep_ <= 64 && realK_ == realV_ &&
                 (alignK_ == 64 || alignK_ == 112 || alignK_ == 128)) {
+                if (CanRunWide()) {
+                    RunWide(head, seq0, seq1, stateSlot);
+                    return;
+                }
                 const uint64_t end = TaskHeadEnd(batchIdx);
                 bool first = true;
                 for (; head < end; ++head) {

@@ -62,3 +62,37 @@ def test_rk_long_boundary(lengths, v_first, dtype, dim):
     z_ref, last_ref = reference(*step, h_ref, **ref_args)
     torch.testing.assert_close(z.cpu(), z_ref.to(dtype), atol=5e-4, rtol=5e-4)
     torch.testing.assert_close(last.cpu(), last_ref.float(), atol=5e-4, rtol=5e-4)
+
+
+@pytest.mark.parametrize("v_first", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("heads", [1, 4])
+def test_rk_long_half_state_tiles(heads, dtype, v_first):
+    """Cover V halves, including a task pair that crosses two packed segments."""
+    torch.manual_seed(132)
+    lengths = [0, 8, 9, 17] * (4 // heads)
+    total = sum(lengths)
+    cu = torch.tensor([0, *lengths], device="npu", dtype=torch.int64).cumsum(0)
+    q, k = [torch.randn(1, total + 3, 1, 128, device="npu", dtype=dtype) for _ in range(2)]
+    v = torch.randn(1, total + 3, heads, 128, device="npu", dtype=dtype)
+    g = F.logsigmoid(torch.randn(v.shape, device="npu"))
+    beta = torch.randn(v.shape[:-1], device="npu", dtype=dtype)
+    initial = torch.randn(len(lengths), heads, 128, 128, device="npu")
+    saved = initial.clone()
+    ref, last = _load_reference()(
+        q, k, v, g, beta, saved, cu_seqlens=cu, state_v_first=v_first,
+        use_qk_l2norm=True, use_beta_sigmoid=True, allow_neg_eigval=True,
+    )
+    out = torch.full_like(v, -5)
+    actual, ht = npu_recurrent_kda(
+        q, k, v, g, beta, initial, cu_seqlens=cu, out=out, state_v_first=v_first,
+        output_final_state=True, inplace_final_state=False, use_qk_l2norm_in_kernel=True,
+        use_beta_sigmoid_in_kernel=True, allow_neg_eigval=True,
+    )
+    assert actual.data_ptr() == out.data_ptr()
+    assert ht.data_ptr() != initial.data_ptr() and ht.dtype == initial.dtype
+    assert torch.equal(initial, saved)
+    assert torch.equal(ht[::4], saved[::4])
+    assert torch.equal(actual[:, total:], torch.full_like(actual[:, total:], -5))
+    torch.testing.assert_close(ht.cpu(), last.float(), atol=5e-4, rtol=5e-4)
+    torch.testing.assert_close(actual[:, :total].cpu(), ref[:, :total].to(dtype), atol=5e-4, rtol=5e-4)
