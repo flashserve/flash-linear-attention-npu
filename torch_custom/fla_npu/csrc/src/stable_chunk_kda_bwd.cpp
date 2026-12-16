@@ -116,7 +116,7 @@ run_npu_chunk_kda_bwd(
     throw std::runtime_error("KDA backward layout does not match Token rank");
   }
   const size_t first = packed ? 0 : 1;
-  const int64_t key_heads = SIZE_OF(v_meta, first + (input_tm ? 1 : 0));
+  const int64_t value_heads = SIZE_OF(v_meta, first + (input_tm ? 1 : 0));
   auto output_shape = v_meta.sizes;
   auto key_shape = output_shape;
   key_shape.back() = SIZE_OF(q_meta, q_meta.ndim - 1);
@@ -125,9 +125,14 @@ run_npu_chunk_kda_bwd(
   auto beta_shape = gate_shape;
   beta_shape.pop_back();
   // q/k/v gradients follow layout; gate gradients are always token-major.
-  // With rstd, q/k are FP32 normalized caches. Their gradients belong to the
+  // With rstd, q/k are head-major normalized caches. Their gradients belong to the
   // original input dtype, which matches v. Without rstd, q/k are raw inputs.
   const bool normalized_qk = q_rstd.has_value();
+  if (arch22 && q_meta.ndim == v_meta.ndim) {
+    // Only dq/dk follow HK. Gate, beta and parameter gradients follow HV.
+    key_shape.at(first + (input_tm ? 1 : 0)) =
+        SIZE_OF(q_meta, first + (input_tm && !normalized_qk ? 1 : 0));
+  }
   Tensor out_dq = allocate_sizes(key_shape,
                                  normalized_qk ? v_meta.scalar_type : q_meta.scalar_type, q_meta);
   Tensor out_dk = allocate_sizes(key_shape,
@@ -143,10 +148,10 @@ run_npu_chunk_kda_bwd(
   }
   // Parameter gradients are independent of the model token layout.
   if (use_gate_in_kernel) {
-    if (A_log.has_value()) out_d_a_log = allocate_sizes({key_heads}, kFloat, q_meta);
+    if (A_log.has_value()) out_d_a_log = allocate_sizes({value_heads}, kFloat, q_meta);
     if (dt_bias.has_value()) {
       out_d_dt_bias = allocate_sizes(
-          {key_heads, SIZE_OF(q_meta, q_meta.ndim - 1)}, kFloat, q_meta);
+          {value_heads, SIZE_OF(q_meta, q_meta.ndim - 1)}, kFloat, q_meta);
     }
   }
 

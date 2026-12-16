@@ -49,8 +49,11 @@ __aicore__ inline void RunGeneralRecompute(GM_ADDR q,GM_ADDR k,GM_ADDR v,GM_ADDR
             c.keyOffset=(gateTm?tm:token)*t.K;c.keyStride=(gateTm?t.Hv:1)*t.K;
             c.valueOffset=(valueTm?tm:token)*t.V;c.valueStride=(valueTm?t.Hv:1)*t.V;
             c.cacheKeyOffset=token*t.K;c.cacheValueOffset=token*t.V;c.cacheScalarOffset=token;c.scoreOffset=token*64;
-            c.scale=1.0F;c.useExp2=t.useExp2;c.gateMode=t.useGateInKernel?2:3;
+            c.scale=1.0F;c.useExp2=t.useExp2;
             uint32_t bits=t.lowerBoundBits;c.lowerBound=*reinterpret_cast<float *>(&bits);
+            // Mode 3 consumes the supplied cumulative gate. Raw inputs use
+            // the existing stable softplus (1) or bounded sigmoid (2).
+            c.gateMode = !t.useGateInKernel ? 3 : (c.lowerBound == 0.0F ? 1 : 2);
             KdaPrepare::Arch22::GeneralPrepareBuffers b{};
             b.v=v;b.gate=g;b.aLog=t.hasALog?aLog+head*4:nullptr;b.bias=t.hasDtBias?bias+head*t.K*4:nullptr;
             b.qHat=q;b.kHat=k;b.betaEff=beta;b.akk=a;b.gk=gk;b.w=w;b.u=u;b.qg=qg;b.kg=kg;

@@ -233,10 +233,17 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
         v->GetDataType() == DataType::DT_FLOAT16 ||
         beta->GetDataType() == DataType::DT_FLOAT16 ||
         (rawGOptional != nullptr && rawGOptional->GetDataType() == DataType::DT_FLOAT16);
+    const bool tokenMajor = layout && (!std::strcmp(layout, "BSND") || !std::strcmp(layout, "TND"));
+    const auto headAxis = validRank ? vRouteShape.GetDimNum() - (tokenMajor ? 2 : 3) : 0;
+    const bool grouped = validRank && qRouteShape.GetDim(qRstdOptional ? qRouteShape.GetDimNum() - 3 : headAxis)
+        != vRouteShape.GetDim(headAxis);
     const bool isGeneralRoute = validRank && (
         (qRouteDim == 256 && vRouteDim == 256) ||
+        IsSmallKdaShape(qRouteDim, vRouteDim) ||
         (qRouteDim == 64 && vRouteDim == 64) ||
-        (qRouteDim == 128 && vRouteDim == 128 && (hasBoundaryState || !useGateInKernel || hasFp16Input)));
+        (qRouteDim == 128 && vRouteDim == 128 && (hasBoundaryState || !useGateInKernel || hasFp16Input ||
+                                                         aqk->GetDataType() == DataType::DT_FLOAT ||
+                                                         !safeGate || !aLogOptional || stateVFirst || grouped)));
     if (isGeneralRoute) {
         return GeneralChunkKdaBwdGetWorkspaceSize(q,k,v,beta,gk,aqk,akk,wOptional,qgOptional,kgOptional,vNewOptional,hOptional,dO,
             rawGOptional,aLogOptional,dtBiasOptional,initialStateOptional,dhtOptional,cuSeqlensOptional,chunkIndicesOptional,
