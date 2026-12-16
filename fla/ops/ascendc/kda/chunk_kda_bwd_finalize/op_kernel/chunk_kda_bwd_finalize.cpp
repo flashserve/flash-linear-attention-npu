@@ -29,9 +29,15 @@ extern "C" __global__ __aicore__ void chunk_kda_bwd_finalize(
 #if !defined(__NPU_ARCH__) || __NPU_ARCH__ != 2201 || !defined(ORIG_DTYPE_Q) || ORIG_DTYPE_Q == DT_FLOAT
     KERNEL_TASK_TYPE(201,KERNEL_TYPE_AIV_ONLY);
     KERNEL_TASK_TYPE(202,KERNEL_TYPE_AIV_ONLY);
+#if !defined(__NPU_ARCH__) || __NPU_ARCH__ != 2201
     KERNEL_TASK_TYPE(203,KERNEL_TYPE_MIX_AIC_1_2);
+#endif
     KERNEL_TASK_TYPE(302,KERNEL_TYPE_MIX_AIC_1_2);
-    if(TILING_KEY_IS(201) || TILING_KEY_IS(202) || TILING_KEY_IS(203) || TILING_KEY_IS(301) || TILING_KEY_IS(302)){
+    if (TILING_KEY_IS(201) || TILING_KEY_IS(202) ||
+#if !defined(__NPU_ARCH__) || __NPU_ARCH__ != 2201
+        TILING_KEY_IS(203) ||
+#endif
+        TILING_KEY_IS(301) || TILING_KEY_IS(302)) {
         KDA::Arch22::GeneralBwdFinalizeBuffers b{};
         b.qHat=q;b.kHat=k;b.v=v;b.gk=gk;b.betaEff=beta;b.akk=akk;b.vNew=vNew;b.h=h;b.dh=dh;
         b.dvScan=dvScan;b.dAqk=dAqk;b.dqRaw=dqRaw;b.qRstd=qRstd;b.kRstd=kRstd;
@@ -78,6 +84,7 @@ extern "C" __global__ __aicore__ void chunk_kda_bwd_finalize(
             }
             return;
         }
+#if !defined(__NPU_ARCH__) || __NPU_ARCH__ != 2201
         if(TILING_KEY_IS(203)) {
             if ASCEND_IS_AIV {
                 KDA::Arch22::RunGeneralBwdFinalize<DTYPE_V,DTYPE_RAW_G,DTYPE_BETA>(
@@ -99,6 +106,7 @@ extern "C" __global__ __aicore__ void chunk_kda_bwd_finalize(
             }
             return;
         }
+#endif
         KDA::Arch22::RunGeneralBwdFinalize<DTYPE_V,DTYPE_RAW_G,DTYPE_BETA>(b,cuSeqlens,chunkIndices,
             partialA,partialBias,partialAOut,partialBiasOut,dALog,dDtBias,userWorkspace,t,TILING_KEY_IS(202));return;
     }
