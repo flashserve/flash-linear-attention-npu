@@ -1,6 +1,5 @@
 #include <cstring>
 #include "chunk_gated_delta_rule_bwd_finalize_schedule.h"
-#include "../../op_kernel/arch92/chunk_gated_delta_rule_bwd_finalize_policy.h"
 #include "chunk_gated_delta_rule_bwd_finalize_tiling.h"
 #include "../chunk_gated_delta_rule_bwd_finalize_validation.h"
 
@@ -593,13 +592,12 @@ ge::graphStatus TilingFinalize(gert::TilingContext *context)
         uint64_t l1Bytes = 0;
         platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubBytes);
         platform.GetCoreMemSize(platform_ascendc::CoreMemType::L1, l1Bytes);
-        using P1 = FinalizeArch92::FinalizePolicy<1>;
-        using P2 = FinalizeArch92::FinalizePolicy<2>;
-        using P3 = FinalizeArch92::FinalizePolicy<3>;
-        const uint64_t requiredUb = selectedCg == 1 ? P1::UB_TOTAL_BYTES :
-            (selectedCg == 2 ? P2::UB_TOTAL_BYTES : P3::UB_TOTAL_BYTES);
-        const uint64_t requiredL1 = selectedCg == 1 ? P1::L1_TOTAL_BYTES :
-            (selectedCg == 2 ? P2::L1_TOTAL_BYTES : P3::L1_TOTAL_BYTES);
+        constexpr uint64_t ubMainBytesPerHead = 124 * 1024;
+        constexpr uint64_t prefetchStateBytesPerHead = 2 * 128 * 128 * sizeof(uint16_t);
+        constexpr uint64_t l1BytesPerHead = 152 * 1024;
+        const uint64_t requiredUb = selectedCg * (ubMainBytesPerHead +
+            (selectedCg <= 2 ? prefetchStateBytesPerHead : 0));
+        const uint64_t requiredL1 = selectedCg * l1BytesPerHead;
         if (availableCoreNum == 0 || ubBytes < requiredUb || l1Bytes < requiredL1) {
             OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(context->GetNodeName(), "A6 core/UB/L1 capacity",
                 std::to_string(availableCoreNum) + "," + std::to_string(ubBytes) + "," + std::to_string(l1Bytes),
@@ -637,12 +635,6 @@ ge::graphStatus TilingFinalize(gert::TilingContext *context)
         static_cast<uint64_t>(useExp2Value));
     context->SetTilingKey(tilingKey);
     context->SetBlockDim(blockDim);
-    if (isArch92) {
-        OP_LOGD(context->GetNodeName(),
-            "A6 Finalize schedule: CG=%lu, split=%d, chunkMode=%ld, tasks=%ld, blocks=%u",
-            static_cast<unsigned long>(selectedCg), splitGva ? 1 : 0,
-            static_cast<long>(tiling->chunkNumForT), static_cast<long>(tiling->taskNum), blockDim);
-    }
     context->SetScheduleMode(1);
     return ge::GRAPH_SUCCESS;
 }

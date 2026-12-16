@@ -1,46 +1,5 @@
 # ChunkGatedDeltaRuleBwdFinalize ATK 测试说明
 
-## A6 性能候选验证（按 CG 选择与状态预取）
-
-本候选取消四head配置，使用CG=1/2/3，实际UB总量188/376/372KiB，
-L1为152/304/456KiB。G=2..4且Nc×HK小于可用AIC/AIV核数时，
-按独立HV生产partial，经一次最终AIV-only barrier后按原BF16顺序归并。
-G>4保留原FP32奇偶归并。规则且canonical的真实元数据可选择算术调度，
-重排/不规则/值不可得保留通用路径。详见算子设计中的A6性能候选章节。
-
-从仓库根执行资源与调度helper自检：
-
-```bash
-g++ -std=c++17 -O2 -Wall -Wextra -Werror -I. \
-  tests/atk/chunk_gated_delta_rule_bwd_finalize/scripts/check_arch92_resources.cpp \
-  -o "$TMPDIR/finalize_arch92_resources"
-"$TMPDIR/finalize_arch92_resources"
-```
-
-当前检查结果：
-
-| 检查项 | 结果与边界 |
-| --- | --- |
-| CG1/2/3阶段并发UB/L1区间、state池、S4/S5别名消费前缀 | 通过 |
-| 5000组规则/非规则/空序列元数据及canonical重排回退 | 通过；实际源码Host helper |
-| 源码事件及partial所有权模型 | 通过；约818万次事件操作，覆盖CG1/2/3、G1..16、尾块、多wave及归并；未执行Cube/VF算术 |
-| A6入口分派源码CPU模型 | 通过；Cube与设备intrinsic由模型替代，不能视为设备编译 |
-| Host对象构建 | 通过 |
-| A6原生编译 | 未完成；SDK缺失目标SoC平台配置，在进入设备代码编译前失败 |
-| A6精度、确定性与性能 | 未执行；缺少可用A6设备及报告9条case的原始完整输入 |
-| A2/A3/A5构建、设备回归及整体Example ST | 本轮未执行；相关kernel和VF保持原样 |
-| 内存异常检查 | 未执行 |
-
-A6验收必须重放原9条case的原始shape、元数据、dtype、属性和seed；
-不能从摘要B/T字段推造packed长度。先精度、确定性，再用msopprof按相同
-warmup=3、至少5次采样比较Task Duration中位数和离散度。
-依据原case分核类别逐条要求A5/A6：未满核≥1.1、满核≥1.6，未测或不达标均不得报告达标。
-Host调试行给出实际CG、split、chunkMode、tasks和blocks；
-调试日志用于分派核验，正式性能采集关闭调试输出。
-对规则、通用元数据和拆分归约均需确认真实命中，额外覆盖合法pair重排与空序列。
-源码模型和资源自检不能替代上述设备验收。
-
-
 本目录提供 `chunk_gated_delta_rule_bwd_finalize` 的 ATK 精度、性能、确定性和
 内存检查资产。CPU 标杆完整实现 Stage 0--15 公式，不使用零输出或
 NPU 结果作为标杆。
