@@ -24,10 +24,17 @@ extern "C" __global__ __aicore__ void kda_gate_bwd_post_varlen(
         process.Process();                                                     \
     } while (0)
 
-    if (TILING_KEY_IS(1) || TILING_KEY_IS(2)) {
+    // Tiling4KdaGateBwdPost uses the same safe/unsafe keys for both layouts.
+    if (TILING_KEY_IS(1)) {
         RUN_GATE_POST_VARLEN(true);
-    } else if (TILING_KEY_IS(3) || TILING_KEY_IS(4)) {
+    } else if (TILING_KEY_IS(3)) {
         RUN_GATE_POST_VARLEN(false);
+#if !defined(__NPU_ARCH__) || __NPU_ARCH__ != 2201
+    } else if (TILING_KEY_IS(2)) {
+        RUN_GATE_POST_VARLEN(true);
+    } else if (TILING_KEY_IS(4)) {
+        RUN_GATE_POST_VARLEN(false);
+#endif
     }
 
 #undef RUN_GATE_POST_VARLEN
