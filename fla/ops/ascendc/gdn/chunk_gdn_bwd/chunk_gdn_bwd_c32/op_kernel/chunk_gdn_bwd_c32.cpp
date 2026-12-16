@@ -125,7 +125,6 @@ class Vector {
     uint32_t lane;
     int rows;
     uint32_t chunk;
-    float carry;
 
     __aicore__ inline void Exchange()
     {
@@ -276,6 +275,13 @@ class Vector {
     // in dH_t gives a reverse prefix over <dO,O> - <dV,V>.
     __aicore__ inline void GateGradient(const Args &p, GM w, uint64_t at)
     {
+        // Anchor the reverse sum to <H_end, dH_end> for this chunk.
+        // Propagating cancellation error across all chunks biases early tokens.
+        RowDot(sums, state, dh);
+        float carry = 0.0f;
+        for (int i = 0; i < BT; ++i) {
+            carry += sums.GetValue(i);
+        }
         Load(x, w[QH*N]);
         Scale(x, eg);
         Load(y, w[SU*N]);
@@ -286,6 +292,12 @@ class Vector {
         RowDot(dg, x, v);
         for (int i = rows-1; i >= 0; --i) {
             carry += sums.GetValue(i) - dg.GetValue(i);
+            // The first subdiagonal is exp(g_i). A transition below the
+            // normal FP32 range cannot reliably propagate a reverse sum.
+            const float transition = i == 0 ? eg.GetValue(0) : mask.GetValue(i*BT+i-1);
+            if (transition < 0x1p-126f) {
+                carry = 0.0f;
+            }
             dg.SetValue(i, carry);
         }
         WriteRow(View(p.dg)[at], dg);
@@ -507,11 +519,6 @@ public:
         Replay(p, w, w[END*N], w[(END+1)*N], at, at);
         if (!lane) {
             Load(dh, nextDh);
-            RowDot(sums, state, dh);
-            carry = 0.0f;
-            for (int i = 0; i < BT; ++i) {
-                carry += sums.GetValue(i);
-            }
         }
         Reverse(p, t, w, h, w[(END+1)*N], at, at, true);
     }
@@ -541,16 +548,15 @@ public:
                 Duplicate(dh, 0.0f, N);
                 PipeBarrier<PIPE_ALL>();
             }
-            RowDot(sums, state, dh);
-            carry = 0.0f;
-            for (int i = 0; i < BT; ++i) {
-                carry += sums.GetValue(i);
-            }
         }
         for (uint64_t end = chunks; end > 0; --end) {
             uint64_t pos = (end-1)*chunk;
             rows = t.tokens-pos < chunk ? t.tokens-pos : chunk;
             uint64_t slot = (GDN_BWD32_TILES+2*(end-1))*N;
+            if (!lane && end < chunks) {
+                // The next chunk saved this boundary as its input state.
+                Load(state, w[slot+2*N]);
+            }
             Reverse(p, t, w, w[slot], w[slot+N], at+pos, key+pos, head%t.group == 0);
         }
         if (!lane && t.hasInitial) {

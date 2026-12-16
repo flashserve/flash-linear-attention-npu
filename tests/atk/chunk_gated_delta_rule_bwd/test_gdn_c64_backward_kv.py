@@ -261,3 +261,34 @@ def test_backward_c32_parallel_scan(with_state, chunk):
             target = target[:, :-1]
         error = (parallel[i].cpu() - target).norm() / target.norm().clamp_min(1e-8)
         assert error < (0.01 if name in ("dg", "dbeta") else 0.005), name
+
+
+@pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="requires DAV_2201")
+@pytest.mark.parametrize("chunk", [16, 32])
+@pytest.mark.parametrize("tokens,gate", [(4096, -1.), (131071, -1.), (4097, -100.)])
+def test_backward_c32_gate_drift(chunk, tokens, gate):
+    import math
+    import torch_npu  # noqa: F401
+    from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_fwd, npu_chunk_gated_delta_rule_bwd
+
+    device = torch.device(os.environ["GDN_TEST_DEVICE"])
+    if not torch.npu.get_device_name(device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93")):
+        pytest.skip("requires DAV_2201")
+    k = torch.zeros(1, 1, tokens, 32, dtype=torch.float32)
+    k[..., 0] = 1
+    q = k * 0.6
+    q[..., 1] = 0.8
+    v = k * 0.7
+    q, k, v = (x.to(device) for x in (q, k, v))
+    beta = torch.full((1, tokens, 1), 0.6, device=device, dtype=torch.float32)
+    g = torch.full_like(beta, gate)
+    _, _, gc, a, *_ = npu_chunk_gated_delta_rule_fwd(
+        q, k, v, g, beta, scale=1., layout="BNSD", chunk_size=chunk, disable_recompute=True)
+    dg = npu_chunk_gated_delta_rule_bwd(
+        q, k, v, gc, beta, a, k.transpose(1, 2).contiguous(), 1., layout="BNSD", chunk_size=chunk)[4]
+    # One active state entry. H_i = r * H_(i-1) + beta * v, loss = sum(q * H_i).
+    r = math.exp(gate) * (1 - 0.6)
+    i = torch.arange(tokens, dtype=torch.float64)
+    expected = 0.6**2 * 0.7 * r * (1-r**i) * (1-r**(tokens-i)) / (1-r)**2
+    actual = dg.cpu().double().flatten()
+    torch.testing.assert_close(actual, expected, atol=1e-6 if gate == -1. else 1e-7, rtol=1e-4)
