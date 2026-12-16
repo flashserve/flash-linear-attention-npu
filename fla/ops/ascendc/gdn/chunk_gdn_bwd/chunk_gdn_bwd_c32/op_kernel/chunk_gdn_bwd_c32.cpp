@@ -121,7 +121,7 @@ public:
 
 class Vector {
     TBuf<TPosition::VECCALC> storage;
-    Tile state, dh, x, y, z, tmp, mask, v, dout, eg, decay, beta, prefix, sums, db, dg;
+    Tile history, state, dh, x, y, z, tmp, mask, v, dout, eg, decay, beta, prefix, sums, db, dg;
     uint32_t lane;
     int rows;
     uint32_t chunk;
@@ -271,9 +271,81 @@ class Vector {
         Save(w[(lane ? M : S)*N], x);
     }
 
+    // Only used when the reverse sum loses most of its significant bits.
+    // Rebuild H before each update from the same K and U as the Cube replay.
+    // state and v are dead after the fast estimate, so reuse them for Q and K.
+    __aicore__ inline void DirectGateGradient(GM w, GM h, GM u)
+    {
+        Load(v, w[K*N]);
+        Load(state, w[Q*N]);
+        Load(z, u);
+        Load(history, h);
+        for (int i = 0; i < rows; ++i) {
+            const float factor = i == 0 ? eg.GetValue(0) : mask.GetValue(i*BT+i-1);
+            db.SetValue(i, factor);
+            if (i+1 == rows) {
+                break;
+            }
+            for (int j = 0; j < BT; ++j) {
+                Muls(y[j*BT], z[i*BT], v.GetValue(i*BT+j), BT);
+            }
+            Muls(history[(i+1)*N], history[i*N], factor, N);
+            PipeBarrier<PIPE_V>();
+            Add(history[(i+1)*N], history[(i+1)*N], y, N);
+            PipeBarrier<PIPE_V>();
+        }
+        Muls(x, dh, 1.0f, N);
+        PipeBarrier<PIPE_ALL>();
+        for (int i = rows-1; i >= 0; --i) {
+            // D = dH + q outer scaled_do. Reduce K^T D along the key axis.
+            for (int j = 0; j < BT; ++j) {
+                Muls(y[j*BT], dout[i*BT], state.GetValue(i*BT+j), BT);
+            }
+            PipeBarrier<PIPE_V>();
+            Add(x, x, y, N);
+            PipeBarrier<PIPE_V>();
+            for (int j = 0; j < BT; ++j) {
+                Muls(y[j*BT], x[j*BT], v.GetValue(i*BT+j), BT);
+            }
+            for (int n = N/2; n >= BT; n /= 2) {
+                PipeBarrier<PIPE_V>();
+                Add(y, y, y[n], n);
+            }
+            PipeBarrier<PIPE_V>();
+            // dH_prev = exp(g) (I - beta K K^T) D. Project before scaling.
+            const float b = beta.GetValue(i);
+            for (int j = 0; j < BT; ++j) {
+                Muls(z[j*BT], y, v.GetValue(i*BT+j), BT);
+            }
+            PipeBarrier<PIPE_V>();
+            // Keep the small residual (1-beta) instead of rounding beta*D
+            // before subtracting it from an almost identical D.
+            if (b > 0.5f) {
+                Sub(x, x, z, N);
+                PipeBarrier<PIPE_V>();
+                Muls(z, z, 1.0f-b, N);
+                PipeBarrier<PIPE_V>();
+                Add(x, x, z, N);
+            } else {
+                Muls(z, z, b, N);
+                PipeBarrier<PIPE_V>();
+                Sub(x, x, z, N);
+            }
+            PipeBarrier<PIPE_V>();
+            Muls(x, x, db.GetValue(i), N);
+            PipeBarrier<PIPE_V>();
+            RowDot(sums, x, history[i*N]);
+            float dot = 0.0f;
+            for (int j = 0; j < BT; ++j) {
+                dot += sums.GetValue(j);
+            }
+            dg.SetValue(i, dot);
+        }
+    }
+
     // dG_t = <dH_t,H_t> - <dV_t,V_t>. Including the output contribution
     // in dH_t gives a reverse prefix over <dO,O> - <dV,V>.
-    __aicore__ inline void GateGradient(const Args &p, GM w, uint64_t at)
+    __aicore__ inline void GateGradient(const Args &p, GM w, GM h, GM u, uint64_t at)
     {
         // Anchor the reverse sum to <H_end, dH_end> for this chunk.
         // Propagating cancellation error across all chunks biases early tokens.
@@ -290,15 +362,25 @@ class Vector {
         RowDot(sums, x, dout);
         Load(x, w[DV*N]);
         RowDot(dg, x, v);
+        float magnitude = carry < 0 ? -carry : carry;
+        float result = 0.0f;
         for (int i = rows-1; i >= 0; --i) {
-            carry += sums.GetValue(i) - dg.GetValue(i);
+            const float out = sums.GetValue(i);
+            const float value = dg.GetValue(i);
+            magnitude += (out < 0 ? -out : out) + (value < 0 ? -value : value);
+            carry += out - value;
             // The first subdiagonal is exp(g_i). A transition below the
             // normal FP32 range cannot reliably propagate a reverse sum.
             const float transition = i == 0 ? eg.GetValue(0) : mask.GetValue(i*BT+i-1);
             if (transition < 0x1p-126f) {
                 carry = 0.0f;
             }
+            result += carry < 0 ? -carry : carry;
             dg.SetValue(i, carry);
+        }
+        // A loss of ten bits leaves little margin for the FP32 reverse sum.
+        if (result < magnitude * 0x1p-10f) {
+            DirectGateGradient(w, h, u);
         }
         WriteRow(View(p.dg)[at], dg);
     }
@@ -400,7 +482,7 @@ class Vector {
         }
         Save(w[(lane ? P : Z)*N], x);
         if (!lane) {
-            GateGradient(p, w, at);
+            GateGradient(p, w, h, u, at);
         }
         Exchange();
         Gradients(p, w, key, first);
@@ -411,7 +493,8 @@ public:
     {
         chunk = width;
         lane = GetSubBlockIdx();
-        pipe.InitBuffer(storage, (9*N + 7*BT)*sizeof(float));
+        // Up to 32 pre-update states. Total UB is 164.875 KiB for C32.
+        pipe.InitBuffer(storage, ((9+width)*N + 7*BT)*sizeof(float));
         state = storage.Get<float>();
         dh = state[N];
         x = dh[N];
@@ -428,6 +511,7 @@ public:
         sums = prefix[BT];
         db = sums[BT];
         dg = db[BT];
+        history = dg[BT];
     }
 
     __aicore__ inline void Prepare(const Args &p, const Meta &t, GM w, GM maps, uint64_t at)

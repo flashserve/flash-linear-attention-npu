@@ -99,7 +99,7 @@ def test_backward_c64_bf16_v_first_fp32_state(has_state):
 
 
 def check_backward(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht,
-                   dtype, state_dtype, dht_dtype, *, state_v_first=False, chunk_size=64):
+                   dtype, state_dtype, dht_dtype, *, state_v_first=False, chunk_size=64, gate_shift=0.):
     import torch_npu
     from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_bwd, npu_chunk_gated_delta_rule_fwd
 
@@ -117,6 +117,8 @@ def check_backward(dim, layout, tokens, hk, hv, boundaries, has_state, has_dht,
     k = F.normalize(torch.randn(q.shape, generator=rng), dim=-1).to(dtype)
     v = torch.randn(batch, hv, tokens, dim, generator=rng).to(dtype)
     g = F.logsigmoid(torch.rand(batch, tokens, hv, generator=rng))
+    if gate_shift:
+        g = g + gate_shift
     beta = torch.rand(g.shape, generator=rng).sigmoid()
     do = torch.randn(batch, tokens, hv, dim, generator=rng).to(dtype)
     state_shape = (case.sequence_count, hv, dim, dim)
@@ -265,8 +267,19 @@ def test_backward_c32_parallel_scan(with_state, chunk):
 
 @pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="requires DAV_2201")
 @pytest.mark.parametrize("chunk", [16, 32])
-@pytest.mark.parametrize("tokens,gate", [(4096, -1.), (131071, -1.), (4097, -100.)])
-def test_backward_c32_gate_drift(chunk, tokens, gate):
+def test_backward_c32_strong_decay(chunk):
+    # Non-axis-aligned keys, grouped heads, nonzero initial and terminal gradients.
+    check_backward(32, "BSND", 2*chunk+1, 2, 4, None, True, True,
+                   torch.float32, torch.float32, torch.float32, chunk_size=chunk, gate_shift=-15.)
+
+
+@pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="requires DAV_2201")
+@pytest.mark.parametrize("chunk", [16, 32])
+@pytest.mark.parametrize("tokens,gate,beta_value", [
+    (4096, -1., 0.6), (131071, -1., 0.6), (4097, -100., 0.6),
+    (33, -20., 0.6), (33, -15., 0.6), (33, -1., 0.99999), (33, -1., 1.),
+])
+def test_backward_c32_gate_drift(chunk, tokens, gate, beta_value):
     import math
     import torch_npu  # noqa: F401
     from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_fwd, npu_chunk_gated_delta_rule_bwd
@@ -280,15 +293,23 @@ def test_backward_c32_gate_drift(chunk, tokens, gate):
     q[..., 1] = 0.8
     v = k * 0.7
     q, k, v = (x.to(device) for x in (q, k, v))
-    beta = torch.full((1, tokens, 1), 0.6, device=device, dtype=torch.float32)
+    beta = torch.full((1, tokens, 1), beta_value, device=device, dtype=torch.float32)
     g = torch.full_like(beta, gate)
     _, _, gc, a, *_ = npu_chunk_gated_delta_rule_fwd(
         q, k, v, g, beta, scale=1., layout="BNSD", chunk_size=chunk, disable_recompute=True)
     dg = npu_chunk_gated_delta_rule_bwd(
         q, k, v, gc, beta, a, k.transpose(1, 2).contiguous(), 1., layout="BNSD", chunk_size=chunk)[4]
     # One active state entry. H_i = r * H_(i-1) + beta * v, loss = sum(q * H_i).
-    r = math.exp(gate) * (1 - 0.6)
+    b = torch.tensor(beta_value, dtype=torch.float32).item()
+    r = math.exp(gate) * (1 - b)
     i = torch.arange(tokens, dtype=torch.float64)
-    expected = 0.6**2 * 0.7 * r * (1-r**i) * (1-r**(tokens-i)) / (1-r)**2
+    expected = 0.6 * b * 0.7 * r * (1-r**i) * (1-r**(tokens-i)) / (1-r)**2
     actual = dg.cpu().double().flatten()
-    torch.testing.assert_close(actual, expected, atol=1e-6 if gate == -1. else 1e-7, rtol=1e-4)
+    if tokens == 33:
+        # A fixed 1e-7 absolute tolerance would accept all-zero strong-decay gradients.
+        if b == 1.:
+            assert torch.count_nonzero(actual) == 0
+        else:
+            assert (actual - expected).norm() < 0.01 * expected.norm()
+    else:
+        torch.testing.assert_close(actual, expected, atol=1e-6 if gate == -1. else 1e-7, rtol=1e-4)
