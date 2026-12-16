@@ -116,6 +116,20 @@ def fused_recurrent_kda_fwd(
     if A_log is not None and A_log.ndim == 0 and hv == 1:
         A_log = A_log.reshape(1)
 
+    if v.shape[1] == 0 or (cu_seqlens is not None and int(cu_seqlens[-1].item()) == 0):
+        if out_buf is not None:
+            out_buf.zero_()
+            attn_out = out_buf
+        else:
+            attn_out = torch.zeros_like(v)
+        if inplace_final_state:
+            final_state = initial_state
+        elif output_final_state:
+            final_state = init_state.clone()
+        else:
+            final_state = None
+        return attn_out, final_state
+
     safe_gate = bool(use_gate_in_kernel and lower_bound is not None)
     npu_op = _load_npu_recurrent_kda()
     attn_out, final_state = npu_op(
