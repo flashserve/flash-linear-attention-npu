@@ -787,11 +787,35 @@ void SetInputOriginalShape(RecurrentKdaParams &params)
     SetTensorOriginalShape(params.numAcceptedTokensOptional);
 }
 
+// Arch22 can flatten positive, uniformly spaced 2-D index views. Keep all
+// other layouts on the existing materialization path.
+static bool CanUseIndexView(const aclTensor *tensor)
+{
+    if (tensor == nullptr || Rank(tensor) != 2 || IsContiguous(tensor)) {
+        return false;
+    }
+    const auto &strides = tensor->GetViewStrides();
+    const int64_t rows = Dim(tensor, DIM0);
+    const int64_t cols = Dim(tensor, DIM1);
+    const int64_t limit = std::numeric_limits<int64_t>::max();
+    if (strides.size() != 2 || rows <= 0 || cols <= 0 || strides[1] <= 1 ||
+        strides[1] > std::numeric_limits<uint32_t>::max() || cols > limit / strides[1] ||
+        strides[0] != cols * strides[1] || rows > limit / strides[0]) {
+        return false;
+    }
+    const int64_t size = tensor->GetStorageShape().GetShapeSize();
+    const int64_t span = rows * strides[0] - strides[1] + 1;
+    const int64_t off = tensor->GetStorageOffset();
+    const int64_t view = tensor->GetViewOffset();
+    return size >= span && off >= 0 && view >= 0 && off <= size - span && view <= size - span - off;
+}
+
 aclnnStatus PreProcess(
     RecurrentKdaParams &params,
     bool queryNeedsContiguous,
     bool keyNeedsContiguous,
     bool valueNeedsContiguous,
+    bool useIndexView,
     aclOpExecutor *executor)
 {
     SetInputOriginalShape(params);
@@ -813,7 +837,9 @@ aclnnStatus PreProcess(
     if (DataContiguous(params.cuSeqlensOptional, executor) != ACLNN_SUCCESS) {
         return ACLNN_ERR_INNER_NULLPTR;
     }
-    if (DataContiguous(params.ssmStateIndicesOptional, executor) != ACLNN_SUCCESS) {
+    const auto indexStatus = useIndexView ? CreateViewIfNonContiguous(params.ssmStateIndicesOptional, executor) :
+                                           DataContiguous(params.ssmStateIndicesOptional, executor);
+    if (indexStatus != ACLNN_SUCCESS) {
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (DataContiguous(params.aLogOptional, executor) != ACLNN_SUCCESS) {
@@ -918,7 +944,8 @@ aclnnStatus aclnnRecurrentKdaGetWorkspaceSize(
     const bool keyNeedsContiguous = !keySupportsDirect;
     const bool valueNeedsContiguous = !valueSupportsDirect;
     const aclnnStatus preprocessStatus =
-        PreProcess(params, queryNeedsContiguous, keyNeedsContiguous, valueNeedsContiguous, executorPtr);
+        PreProcess(params, queryNeedsContiguous, keyNeedsContiguous, valueNeedsContiguous,
+                   !extendedContract && CanUseIndexView(params.ssmStateIndicesOptional), executorPtr);
     if (preprocessStatus != ACLNN_SUCCESS) {
         return extendedContract ? preprocessStatus : ACLNN_ERR_PARAM_INVALID;
     }

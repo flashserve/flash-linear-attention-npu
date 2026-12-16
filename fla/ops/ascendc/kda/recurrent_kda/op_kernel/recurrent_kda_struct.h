@@ -114,6 +114,7 @@ struct alignas(8) RecurrentKdaTilingData {
     uint32_t ssmStateLen;      // A2/A3: total element capacity of ssm_state_indices (0 when absent).
     uint32_t stateOutCapacity; // A2/A3: dim0 slot capacity of finalState output buffer.
     uint32_t vBlockNum;        // A2/A3: cross-core V-tile partitions per (batch, head) (0/1 = unsplit).
+    uint32_t ssmIndexStep;     // Arch22 uniform index view stride, in elements. Zero denotes dense storage.
 };
 #pragma pack(pop)
 

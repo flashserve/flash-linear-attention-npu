@@ -232,6 +232,18 @@ ge::graphStatus RecurrentKdaTiling::DoOpTiling()
         return ge::GRAPH_FAILED;
     }
 
+    tilingData_.ssmIndexStep = 0;
+    if (!compileInfo_.isA5 && !compileInfo_.isA6 && tilingData_.ssmStateStride > 0) {
+        // Optional inputs preceding the indices may be absent in dense calls.
+        const auto *strides = context_->GetOptionalInputStride(SSM_STATE_INDICES_INDEX);
+        if (strides != nullptr && strides->GetDimNum() == RKDA_METADATA_RANK2) {
+            const int64_t step = strides->GetStride(1);
+            if (step > 1 && step <= UINT32_MAX && strides->GetStride(0) > 0 &&
+                static_cast<uint64_t>(strides->GetStride(0)) == static_cast<uint64_t>(step) * tilingData_.ssmStateStride) {
+                tilingData_.ssmIndexStep = static_cast<uint32_t>(step);
+            }
+        }
+    }
     PrintTilingData();
     return ge::GRAPH_SUCCESS;
 }
@@ -255,6 +267,101 @@ ge::graphStatus RecurrentKdaTiling::DoLibApiTiling()
             kernelMode = fused ? RKDA_TPL_V_FIRST_FUSED : RKDA_TPL_V_FIRST;
         } else {
             kernelMode = fused ? RKDA_TPL_K_FIRST_FUSED : RKDA_TPL_K_FIRST;
+        }
+    } else {
+        const auto queryDtype = context_->GetInputDesc(QUERY_INDEX)->GetDataType();
+        const auto stateDtype = context_->GetInputDesc(STATE_INDEX)->GetDataType();
+        const auto gateDtype = context_->GetInputDesc(GATE_INDEX)->GetDataType();
+        const auto betaDtype = context_->GetInputDesc(BETA_INDEX)->GetDataType();
+        const bool outDtypeMatches = context_->GetOutputDesc(0) != nullptr &&
+                                     context_->GetOutputDesc(0)->GetDataType() == queryDtype;
+
+        const bool rawGate = (tilingData_.useGateInKernel != 0);
+        const bool decodeGateOk = rawGate
+            ? (gateDtype == queryDtype && tilingData_.hasALog != 0 && tilingData_.hasDtBias != 0)
+            : (gateDtype == ge::DT_FLOAT);
+        const uint32_t decodeTasks = tilingData_.b * tilingData_.nv;
+        const uint32_t decodeMaxPerCore = (tilingData_.vectorCoreNum > 0U)
+            ? ((decodeTasks + tilingData_.vectorCoreNum - 1U) / tilingData_.vectorCoreNum) : 0U;
+        const bool decodePackedLeadOk =
+            tilingData_.layout == RKDA_LAYOUT_TND ||
+            context_->GetInputShape(QUERY_INDEX)->GetOriginShape().GetDim(0) == 1;
+        const bool decodeStridesOk =
+            tilingData_.queryHeadStride == tilingData_.dk &&
+            tilingData_.keyHeadStride == tilingData_.dk &&
+            tilingData_.valueHeadStride == tilingData_.dv &&
+            tilingData_.queryTokenStride == static_cast<uint64_t>(tilingData_.nk) * tilingData_.dk &&
+            tilingData_.keyTokenStride == static_cast<uint64_t>(tilingData_.nk) * tilingData_.dk &&
+            tilingData_.valueTokenStride == static_cast<uint64_t>(tilingData_.nv) * tilingData_.dv &&
+            tilingData_.stateInStride1 == static_cast<uint64_t>(tilingData_.dk) * tilingData_.dv &&
+            tilingData_.stateInStride2 == tilingData_.dv &&
+            tilingData_.stateInStride3 == 1 &&
+            tilingData_.stateOutStride1 == tilingData_.stateInStride1 &&
+            tilingData_.stateOutStride2 == tilingData_.dv &&
+            tilingData_.stateOutStride3 == 1;
+        const bool canDecodeEngine =
+            outDtypeMatches &&
+            stateDtype == ge::DT_FLOAT &&
+            (queryDtype == ge::DT_BF16 || queryDtype == ge::DT_FLOAT16) &&
+            betaDtype == queryDtype &&
+            decodeGateOk &&
+            tilingData_.hasCuSeqlens != 0 &&
+            tilingData_.hasSsmStateIndices != 0 &&
+            tilingData_.inplaceFinalState != 0 &&
+            tilingData_.hasAcceptedTokens == 0 &&
+            tilingData_.useBetaSigmoid == 0 &&
+            tilingData_.stateVFirst == 0 &&
+            tilingData_.nk == tilingData_.nv &&
+            tilingData_.nv <= 64U &&
+            (tilingData_.dk == 64U || tilingData_.dk == 128U) &&
+            tilingData_.dv == tilingData_.dk &&
+            tilingData_.t == tilingData_.b &&
+            tilingData_.b > 0U && tilingData_.b <= 512U &&
+            tilingData_.ssmStateStride == 0U &&
+            tilingData_.ssmIndexStep <= 1U &&
+            tilingData_.vBlockNum == 1U &&
+            decodePackedLeadOk &&
+            decodeStridesOk &&
+            decodeMaxPerCore > 0U && decodeMaxPerCore <= 7U && decodeMaxPerCore <= tilingData_.nv;
+
+        if (canDecodeEngine) {
+            if (tilingData_.dk == 64U) {
+                kernelMode = rawGate ? RKDA_TPL_DECODE64_RAW : RKDA_TPL_DECODE64_PRE;
+            } else {
+                kernelMode = rawGate ? RKDA_TPL_K_FIRST_FUSED : RKDA_TPL_V_FIRST_FUSED;
+            }
+        } else {
+            const bool shortSeq = (tilingData_.hasCuSeqlens == 0 && tilingData_.seqLen <= 8U) ||
+                                  (tilingData_.hasCuSeqlens != 0 && tilingData_.t <= 8U);
+            const uint32_t vb = tilingData_.vBlockNum > 1U ? tilingData_.vBlockNum : 1U;
+            const uint32_t totalVUnits = (tilingData_.dv + 7U) >> 3;
+            const uint32_t maxVChunkUnits = (totalVUnits + vb - 1U) / vb;
+            const uint32_t maxVChunk = std::min<uint32_t>(tilingData_.dv, maxVChunkUnits << 3);
+            const uint64_t totalShortTasks =
+                static_cast<uint64_t>(tilingData_.b) * tilingData_.nv * vb;
+            const bool shortStridesOk =
+                tilingData_.stateInStride3 == 1 &&
+                (!(tilingData_.inplaceFinalState != 0 || tilingData_.outputFinalState != 0) ||
+                 tilingData_.stateOutStride3 == 1);
+            const bool canShortEngine =
+                outDtypeMatches &&
+                shortSeq &&
+                stateDtype == ge::DT_FLOAT &&
+                gateDtype == ge::DT_FLOAT &&
+                betaDtype == queryDtype &&
+                (queryDtype == ge::DT_FLOAT || queryDtype == ge::DT_BF16 || queryDtype == ge::DT_FLOAT16) &&
+                tilingData_.useQkL2norm == 0 &&
+                tilingData_.useGateInKernel == 0 &&
+                tilingData_.useBetaSigmoid == 0 &&
+                tilingData_.dk <= 64U &&
+                tilingData_.dv <= 160U &&
+                tilingData_.b > 0U && tilingData_.b <= 256U &&
+                totalShortTasks == static_cast<uint64_t>(tilingData_.vectorCoreNum) &&
+                shortStridesOk &&
+                (tilingData_.stateVFirst != 0 ? (maxVChunk <= 160U) : (maxVChunk <= 64U));
+            if (canShortEngine) {
+                kernelMode = tilingData_.stateVFirst != 0 ? RKDA_TPL_V_FIRST : RKDA_TPL_K_FIRST;
+            }
         }
     }
     tilingKey_ = GET_TPL_TILING_KEY(kernelMode);
