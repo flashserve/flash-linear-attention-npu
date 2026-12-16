@@ -76,8 +76,8 @@ print("Verification successful!")
 
 ### KDA 正向融合直调
 
-在本示例目录设置 `FAST_KERNEL_OP_NAME=chunk_kda_fwd`，A2 设置 `NPU_ARCH=ascend910b`，
-A5 设置 `NPU_ARCH=ascend950`，然后按上文构建安装。直调入口为
+在本示例目录设置 `FAST_KERNEL_OP_NAME=chunk_kda_fwd`，按设备指定 `NPU_ARCH` 后按上文构建安装。
+A2 使用 `ascend910b`，A3 使用 `ascend910_93`，两者共用 `dav-2201` 实现。A5 使用 `ascend950`。直调入口为
 [`torch.ops.ascend_ops.chunk_kda_fwd_direct`](csrc/chunk_kda_fwd/chunk_kda_fwd_direct.cpp)，
 参数和返回值与 `fla_npu.ops.ascendc.chunk_kda_fwd` 在下述范围内对齐。
 
