@@ -159,7 +159,8 @@ public:
             const uint32_t keyRows=(bi==3)?32U:((bi==5)?48U:16U);
             const uint32_t qOff=bi*16U;
             const uint32_t kOff=(bi==0)?0U:(bi==1?16U:(bi==2?32U:(bi==3?48U:(bi==4?80U:(bi==5?96U:144U)))));
-            const uint32_t refRow=(query==key)?(query+8U):query;
+            const bool isDiag=(query==key);
+            auto ref=dq[11776];
             const uint64_t qBytes=uint64_t(qOff)*256ULL,kBytes=uint64_t(kOff)*256ULL;
             const Matrix qPlus{scratchBase+qBytes,64,1};
             const Matrix kPlus{scratchBase+28672ULL+qBytes,64,1};
@@ -173,7 +174,13 @@ public:
             ReadRows(qa,qRes,16,start,32,0);
             ReadRows(ka,daRes,16,start,32,0);
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-            Sub(ep,gv[query*32U],gv[refRow*32U],uint64_t(32),uint8_t(16),{1,1,1,4,4,0});PipeBarrier<PIPE_V>();
+            if(isDiag) {
+                Add(ref,gv[query*32U],gv[(query+15U)*32U],32);PipeBarrier<PIPE_V>();
+                Muls(ref,ref,0.5f,32);PipeBarrier<PIPE_V>();
+                Sub(ep,gv[query*32U],ref,uint64_t(32),uint8_t(16),{1,1,1,4,4,0});PipeBarrier<PIPE_V>();
+            } else {
+                Sub(ep,gv[query*32U],gv[query*32U],uint64_t(32),uint8_t(16),{1,1,1,4,4,0});PipeBarrier<PIPE_V>();
+            }
             Muls(ep,ep,exponentDerivative,512);PipeBarrier<PIPE_V>();
             Exp(ep,ep,512);PipeBarrier<PIPE_V>();
             Mul(qb,qa,ep,512);Mul(kb,ka,ep,512);PipeBarrier<PIPE_V>();
@@ -187,7 +194,11 @@ public:
                 ReadRows(qp,kMinus,16,start,32,begin);
                 ReadRows(qb,kRes,16,start,32,begin);
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                Sub(ep,gv[refRow*32U],gv[(key+begin)*32U],uint64_t(32),uint8_t(16),{1,1,1,4,0,4});PipeBarrier<PIPE_V>();
+                if(isDiag) {
+                    Sub(ep,ref,gv[(key+begin)*32U],uint64_t(32),uint8_t(16),{1,1,1,4,0,4});PipeBarrier<PIPE_V>();
+                } else {
+                    Sub(ep,gv[query*32U],gv[(key+begin)*32U],uint64_t(32),uint8_t(16),{1,1,1,4,0,4});PipeBarrier<PIPE_V>();
+                }
                 Muls(ep,ep,exponentDerivative,512);PipeBarrier<PIPE_V>();
                 Exp(ep,ep,512);PipeBarrier<PIPE_V>();
                 Mul(qa,qb,ep,512);Mul(ka,qb,qp,512);PipeBarrier<PIPE_V>();

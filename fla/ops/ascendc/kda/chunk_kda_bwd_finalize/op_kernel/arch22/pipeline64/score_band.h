@@ -250,8 +250,17 @@ public:
         if(b.d<64)Duplicate(s_,0.f,4160);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
         Read(values,g,b.query,b.column,b.m,b.d,64);
-        Read(ref,g,b.query+b.m/2,b.column,1,b.d,64);
+        if(b.m>1) {
+            Read(ref,g,b.query,b.column,1,b.d,64);
+            Read(maximum,g,b.query+b.m-1,b.column,1,b.d,64);
+        } else {
+            Read(ref,g,b.query,b.column,1,b.d,64);
+        }
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        if(b.m>1) {
+            Add(ref,ref,maximum,64);PipeBarrier<PIPE_V>();
+            Muls(ref,ref,0.5f,64);PipeBarrier<PIPE_V>();
+        }
         Sub(values,values,ref,uint64_t(64),uint8_t(b.m),{1,1,1,8,8,0});PipeBarrier<PIPE_V>();
         Muls(values,values,base,b.m*64);PipeBarrier<PIPE_V>();
         auto absolute=s_[6144];
@@ -265,7 +274,7 @@ public:
         if(n<32) {Duplicate(ep,0.f,2048);PipeBarrier<PIPE_V>();}
         if(n)Adds(ep,values[start],0.f,uint64_t(n),uint8_t(b.m),{1,1,4,8});
         PipeBarrier<PIPE_V>();Muls(em,ep,-1.f,b.m*32);PipeBarrier<PIPE_V>();
-        return largest==largest && largest<=36.f;
+        return largest==largest && largest<=38.f;
     }
     // A physical AIV owns one head and publishes both safety words for that
     // head. The other AIV independently publishes its own owner predicate.
@@ -344,10 +353,17 @@ public:
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
         for(uint32_t bi=0;bi<7;++bi) {
             const auto sp=GetBand16Spec(bi);
-            const uint32_t refRow=(sp.query==sp.key)?(sp.query+8U):sp.query;
             const uint32_t qElems=sp.m*32U,kElems=sp.n*32U;
-            Sub(ep,gv[sp.query*32U],gv[refRow*32U],uint64_t(32),uint8_t(sp.m),{1,1,1,4,4,0});
-            Sub(em,gv[refRow*32U],gv[sp.key*32U],uint64_t(32),uint8_t(sp.n),{1,1,1,4,0,4});
+            if(sp.query==sp.key) {
+                auto ref=s_[13824];
+                Add(ref,gv[sp.query*32U],gv[(sp.query+15U)*32U],32);PipeBarrier<PIPE_V>();
+                Muls(ref,ref,0.5f,32);PipeBarrier<PIPE_V>();
+                Sub(ep,gv[sp.query*32U],ref,uint64_t(32),uint8_t(sp.m),{1,1,1,4,4,0});
+                Sub(em,ref,gv[sp.key*32U],uint64_t(32),uint8_t(sp.n),{1,1,1,4,0,4});
+            } else {
+                Sub(ep,gv[sp.query*32U],gv[sp.query*32U],uint64_t(32),uint8_t(sp.m),{1,1,1,4,4,0});
+                Sub(em,gv[sp.query*32U],gv[sp.key*32U],uint64_t(32),uint8_t(sp.n),{1,1,1,4,0,4});
+            }
             PipeBarrier<PIPE_V>();
             Muls(ep,ep,base,qElems);Muls(em,em,base,kElems);
             PipeBarrier<PIPE_V>();
