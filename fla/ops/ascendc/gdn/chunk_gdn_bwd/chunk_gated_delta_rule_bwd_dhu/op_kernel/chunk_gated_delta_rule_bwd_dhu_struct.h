@@ -64,12 +64,18 @@ ASCENDC_TPL_ARGS_DECL(ChunkGatedDeltaRuleBwdDhu,
 #define DHU_TOKEN_MAJOR 0, 1
 #endif
 
-// Optional scalar g and vector gk may use FP32 or the model dtype in the same binary.
+// The required dh0 output distinguishes mixed-state signatures. On Arch22
+// these always have FP32 gates, even when optional g/gk use placeholders.
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201 && defined(ORIG_DTYPE_DH0) && ORIG_DTYPE_DH0 == DT_FLOAT
+#define DHU_GATE_TYPES(Q_TYPE) TPL_FP32
+#else
+#define DHU_GATE_TYPES(Q_TYPE) Q_TYPE, TPL_FP32
+#endif
 #define DHU_MODEL_SEL(Q_TYPE) \
     ASCENDC_TPL_ARGS_SEL( \
         ASCENDC_TPL_KERNEL_TYPE_SEL(DHU_MIX_TYPE), \
         ASCENDC_TPL_DTYPE_SEL(D_T_Q, Q_TYPE), \
-        ASCENDC_TPL_DTYPE_SEL(D_T_G, Q_TYPE, TPL_FP32), \
+        ASCENDC_TPL_DTYPE_SEL(D_T_G, DHU_GATE_TYPES(Q_TYPE)), \
         ASCENDC_TPL_UINT_SEL(V, ASCENDC_TPL_UI_LIST, 128, 256), \
         ASCENDC_TPL_UINT_SEL(USE_GK, ASCENDC_TPL_UI_LIST, 0, 1), \
         ASCENDC_TPL_BOOL_SEL(DO_TOKEN_MAJOR, DHU_TOKEN_MAJOR), \
@@ -103,6 +109,7 @@ ASCENDC_TPL_SEL(
 #endif
 );
 #undef DHU_MODEL_SEL
+#undef DHU_GATE_TYPES
 #undef DHU_TOKEN_MAJOR
 #undef DHU_MIX_TYPE
 #endif
