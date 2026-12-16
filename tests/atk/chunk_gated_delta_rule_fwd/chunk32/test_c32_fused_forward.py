@@ -7,7 +7,7 @@ import torch
 
 @pytest.mark.parametrize("chunk,lengths", [
     (c, lengths) for c in (16, 32)
-    for lengths in ((1,), (c-1,), (c,), (c+1,), (2*c+1,), (1, c, c+1), (4129,), (1, 63, 65, 3967))
+    for lengths in ((1,), (c-1,), (c,), (c+1,), (2*c+1,), (1, c, c+1), (4129,), (1, 63, 65, 3967), (0, 1, c + 1, 0, c - 1) * 10)
 ] + [(16, (0, 1, 0, 16, 17, 0))])
 @pytest.mark.parametrize("v_first", [False, True])
 @torch.no_grad()

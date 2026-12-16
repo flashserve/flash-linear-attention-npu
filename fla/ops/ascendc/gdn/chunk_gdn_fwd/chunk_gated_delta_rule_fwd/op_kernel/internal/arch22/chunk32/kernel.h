@@ -101,6 +101,10 @@ __aicore__ inline void Run(const Args &p, const Meta &t, GM_ADDR ws)
         return;
     }
     uint32_t group = t.HV / t.HK;
+    // Tasks on a core visit sequences monotonically. Keep the prefix across
+    // heads and advance past each prior sequence at most once per vector lane.
+    uint64_t prefixSeq = 0;
+    uint64_t prefixChunks = 0;
     for (uint64_t task = core; task < tasks; task += t.coreNum) {
         uint64_t seq = task / t.HV;
         uint32_t head = task % t.HV;
@@ -111,9 +115,14 @@ __aicore__ inline void Run(const Args &p, const Meta &t, GM_ADDR ws)
             auto cu = View<int64_t>(p.cu);
             begin = cu.GetValue(seq);
             end = cu.GetValue(seq+1);
-            if (t.seqNum & 0x20000000U) {
-                for (uint32_t s = 0; s < seq; ++s) {
-                    chunk += (cu.GetValue(s+1) - cu.GetValue(s) + t.chunkSize-1) / t.chunkSize;
+            if ASCEND_IS_AIV {
+                if (t.seqNum & 0x20000000U) {
+                    while (prefixSeq < seq) {
+                        const uint64_t len = cu.GetValue(prefixSeq + 1) - cu.GetValue(prefixSeq);
+                        prefixChunks += (len + t.chunkSize - 1) / t.chunkSize;
+                        ++prefixSeq;
+                    }
+                    chunk = prefixChunks;
                 }
             }
         }
