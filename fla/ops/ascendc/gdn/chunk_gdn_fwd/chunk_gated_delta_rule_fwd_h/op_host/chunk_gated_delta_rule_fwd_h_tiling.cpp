@@ -17,6 +17,7 @@
 #include "tiling_base/data_copy_transpose_tiling.h"
 #include "tiling_base/tiling_templates_registry.h"
 #include "chunk_gated_delta_rule_fwd_h_tiling_processor.h"
+#include "../../chunk_gated_delta_rule_fwd/op_host/op_tiling/arch22/gdn_core_budget.h"
 
 namespace optiling {
 
@@ -128,7 +129,6 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdH(gert::TilingContext *context)
     tilingCtx.storeFinalState = storeFinalState;
     tilingCtx.chunkSize = chunkSize;
     tilingCtx.useGk = useGk;
-    tilingCtx.aicCoreNum = ascendcPlatform.GetCoreNumAic();
     tilingCtx.libApiWorkSpaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
 
     if (logicalBatch <= 0 || logicalSeqlen <= 0 || logicalKHeads <= 0 ||
@@ -148,6 +148,18 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdH(gert::TilingContext *context)
             "vHeadDim must be <= " + std::to_string(V_DIM_256));
         return ge::GRAPH_FAILED;
     }
+
+    // 本 kernel 无条件以 MIX_AIC_1_2 编译，启动规模必须取 CANN 预算折算的有效
+    // MIX 组数；不能用裸 Cube 数，也不能零组回填 1 核。显式传 1:2，避免在
+    // DAV_9201 上误用 standalone 的 1:1 默认值。
+    const auto coreBudget = GetGdnCoreBudget(ascendcPlatform, GDN::GDN_VECTOR_SUBBLOCKS);
+    if (!coreBudget.valid) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+            context->GetNodeName(), "aicNum", "0",
+            "CANN Cube/Vector budget cannot form one MIX group for this kernel");
+        return ge::GRAPH_FAILED;
+    }
+    tilingCtx.aicCoreNum = coreBudget.mixedCube;
 
     ::ChunkGatedDeltaRuleFwdHTilingData plainTiling{};
     uint32_t blockDim = 0;

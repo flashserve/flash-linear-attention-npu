@@ -10,6 +10,7 @@
 #define CATLASS_ARCH 2201
 
 #include "../../../../../common/qkv_input_layout.h"
+#include "../../../../../../common/gdn_core_budget_policy.h"
 #include "catlass/arch/arch.hpp"
 #include "catlass/arch/cross_core_sync.hpp"
 #include "catlass/arch/resource.hpp"
@@ -115,9 +116,7 @@ class GDNFwdHKernel {
 public:
 
     static constexpr uint32_t HO_PIPELINE_CHUNK_SIZE = 64;
-    static constexpr uint32_t HO_PIPELINE_VALUE_HEADS = 8;
     static constexpr uint32_t HO_PIPELINE_VALUE_DIM = 128;
-    static constexpr uint32_t HO_PIPELINE_CUBE_CORES = 24;
     static constexpr uint32_t HO_PIPELINE_EVENT_COUNT = 2;
     static constexpr uint32_t HO_PIPELINE_SYNC_UB_OFFSET = 188 * 1024;
     static constexpr uint64_t HO_PIPELINE_WORKSPACE_ALIGNMENT = 512;
@@ -295,10 +294,21 @@ public:
         if constexpr (!kChunkPipeline) {
             return false;
         }
-        return isVariedLen == 0 && batch == 1 && vNumHead == HO_PIPELINE_VALUE_HEADS &&
-               ValueDim() == HO_PIPELINE_VALUE_DIM &&
-               (ChunkSize() == HO_PIPELINE_CHUNK_SIZE || ChunkSize() == 2 * HO_PIPELINE_CHUNK_SIZE) &&
-               AscendC::GetBlockNum() == HO_PIPELINE_CUBE_CORES;
+        // 流水准入由任务形状与通知协议推导，不依赖固定核数或固定 Hv：
+        //   生产者 = H（每个 value head 一个），有效 lane = 每个 head 需要的通知
+        //   bank 数 L = min(N, READY_BANKS)，消费者 = H*L，要求 C >= H + H*L。
+        // 用等价式 C > H && H <= (C - H) / L 避免无符号乘法溢出与除零。
+        // C 来自实际启动规模 GetBlockNum()，随 AICore 软切分配额同比下降。
+        const uint32_t cores = AscendC::GetBlockNum();
+        if (isVariedLen != 0 || batch != 1 ||
+            ValueDim() != HO_PIPELINE_VALUE_DIM ||
+            !(ChunkSize() == HO_PIPELINE_CHUNK_SIZE || ChunkSize() == 2 * HO_PIPELINE_CHUNK_SIZE)) {
+            return false;
+        }
+        const uint32_t chunkNum = (seqlen + ChunkSize() - 1) / ChunkSize();
+        const uint32_t lanes = chunkNum < GDN::GDN_HO_READY_BANKS ? chunkNum : GDN::GDN_HO_READY_BANKS;
+        const uint32_t producers = vNumHead;
+        return lanes > 0 && cores > producers && producers <= (cores - producers) / lanes;
     }
 
     __aicore__ inline AscendC::LocalTensor<int32_t> GetPipelineSyncLocal()

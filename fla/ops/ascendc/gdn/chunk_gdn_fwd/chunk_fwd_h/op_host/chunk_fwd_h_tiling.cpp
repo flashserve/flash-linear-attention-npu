@@ -22,6 +22,7 @@
 #include "tiling_base/tiling_templates_registry.h"
 #include "../op_kernel/chunk_fwd_h_tiling_key.h"
 #include "chunk_fwd_h_tiling_processor.h"
+#include "../../chunk_gated_delta_rule_fwd/op_host/op_tiling/arch22/gdn_core_budget.h"
 
 namespace optiling {
 
@@ -176,7 +177,10 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     tilingCtx.storeFinalState = storeFinalState;
     tilingCtx.layout = layoutValue;
     tilingCtx.chunkSize = chunkSize;
-    tilingCtx.aicCoreNum = ascendcPlatform.GetCoreNumAic();
+    // 本 kernel 的 MIX 配比由 KERNEL_TASK_TYPE 决定（A6=1:1，其余=1:2）。
+    // AICore 软切分后 Cube/Vector 配额可不对称，启动规模取 CANN 预算折算的有效 MIX 组数。
+    const auto coreBudget = GetGdnCoreBudget(ascendcPlatform);
+    tilingCtx.aicCoreNum = coreBudget.mixedCube;
     // gated 复用 eligible（与 kernel 谓词 FwdHGatedReusable 同条件）；仅 DAV_2201
     // ——其余芯片 kernel 无 gated 分支，置 eligible 反致 blockDim/workspace 偏差。
     tilingCtx.gatedEligible = useG &&
@@ -204,7 +208,7 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     if (tilingCtx.aicCoreNum == 0) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
             context->GetNodeName(), "aicNum", "0",
-            "platform must report at least one AIC core");
+            "CANN Cube/Vector budget cannot form one MIX group for this kernel");
         return ge::GRAPH_FAILED;
     }
 

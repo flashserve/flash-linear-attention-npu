@@ -10,6 +10,7 @@
 #include "../../../op_kernel/internal/gated_delta_rule_state_update_output/chunk_gated_delta_rule_state_update_output_struct.h"
 #include "../../../op_kernel/internal/arch35/ho_pipeline_context.h"
 #include "../../../op_kernel/internal/operators/recompute_w_u_fwd/op_host/op_tiling/recompute_w_u_fwd_tiling_processor.h"
+#include "../arch22/gdn_core_budget.h"
 
 #include "securec.h"
 #include "tiling_base/tiling_templates_registry.h"
@@ -259,7 +260,16 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35StateOutput(gert::TilingConte
     }
 
     const auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
-    const uint32_t aicCoreNum = platform.GetCoreNumAic();
+    // arch35 融合 H/O 明确以 MIX_AIC_1_2 编译；显式传入 1:2 配比，避免套用
+    // standalone 在 A6 上的 1:1 默认值。启动规模取 CANN 预算折算的有效 MIX 组数。
+    const auto coreBudget = GetGdnCoreBudget(platform, GDN::GDN_VECTOR_SUBBLOCKS);
+    if (!coreBudget.valid) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "cube/vector budget",
+            "CANN budgets cannot form one MIX_AIC_1_2 group");
+        return ge::GRAPH_FAILED;
+    }
+    const uint32_t aicCoreNum = coreBudget.mixedCube;
     const size_t sysWorkspaceSize = platform.GetLibApiWorkSpaceSize();
     const auto *qDesc = context->GetInputDesc(INPUT_Q);
     const auto *kDesc = context->GetInputDesc(INPUT_K);

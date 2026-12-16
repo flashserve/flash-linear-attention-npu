@@ -12,6 +12,8 @@
 #include "../../../op_kernel/internal/arch22/pipeline/wu_ho/chunk_recompute_wu_fwd_ho_struct.h"
 #include "../../../op_kernel/internal/arch22/chunk_gated_delta_rule_fwd_arch22_struct.h"
 
+#include "gdn_core_budget.h"
+
 #include "securec.h"
 #include "tiling/tiling_api.h"
 #include "tiling/platform/platform_ascendc.h"
@@ -382,10 +384,21 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
                     "require 1 <= B*NT*Hv <= " + std::to_string(MAX_KERNEL_TASKS));
         return ge::GRAPH_FAILED;
     }
-    // A2 判定与实际 AIC/AIV 核数只计算一次：HO 预留判定与后续 ABC 布局复用。
+    // AICore 软切分：Cube/Vector 预算都来自 CANN，折算成有效 MIX_AIC_1_2 核组数。
+    // 启动规模、任务映射、HO 预留与 workspace 全部复用这同一个有效预算。
     const bool useFp32Solve = platform.GetCurNpuArch() == NpuArch::DAV_2201;
-    const uint64_t aicCoreNum = std::max<uint64_t>(1, platform.GetCoreNumAic());
-    const uint64_t aivCoreNum = std::max<uint64_t>(1, platform.GetCoreNumAiv());
+    const GdnCoreBudget coreBudget = GetGdnCoreBudget(platform);
+    OP_LOGD(context->GetNodeName(), "GDN CANN core budget: Cube=%u Vector=%u mixedCube=%u.",
+            coreBudget.cubeNum, coreBudget.vectorNum, coreBudget.mixedCube);
+    if (!coreBudget.valid) {
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
+                    OP_NAME, "Cube,Vector",
+                    std::to_string(coreBudget.cubeNum) + "," + std::to_string(coreBudget.vectorNum),
+                    "CANN core budget cannot form one MIX_AIC_1_2 group (need Cube>=1 and Vector>=2)");
+        return ge::GRAPH_FAILED;
+    }
+    const uint64_t aicCoreNum = coreBudget.mixedCube;
+    const uint64_t aivCoreNum = std::min<uint64_t>(coreBudget.vectorNum, aicCoreNum * 2);
     const uint64_t systemWorkspace = platform.GetLibApiWorkSpaceSize();
 
     // HO 空闲流水：host 仅做“可能命中”的 GM ready 预留判定，真实 0<P<C、

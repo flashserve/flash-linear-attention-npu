@@ -12,6 +12,8 @@
 #include "../../../op_kernel/internal/arch22/stages/recompute_wu/op_host/op_tiling/recompute_w_u_fwd_tiling_processor.h"
 #include "../../../op_kernel/internal/arch22/pipeline/wu_ho/chunk_recompute_wu_fwd_ho_struct.h"
 
+#include "gdn_core_budget.h"
+
 #include "securec.h"
 #include "tiling/platform/platform_ascendc.h"
 #include "tiling_base/tiling_templates_registry.h"
@@ -405,7 +407,18 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22StateOutput(gert::TilingConte
     }
 
     const auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
-    const uint32_t aicCoreNum = platform.GetCoreNumAic();
+    // H/O 的 blockDim、每核 workspace 与 ready 区预留统一使用 CANN 给出的有效 MIX 预算。
+    const GdnCoreBudget coreBudget = GetGdnCoreBudget(platform);
+    OP_LOGD(context->GetNodeName(), "GDN CANN core budget: Cube=%u Vector=%u mixedCube=%u.",
+            coreBudget.cubeNum, coreBudget.vectorNum, coreBudget.mixedCube);
+    if (!coreBudget.valid) {
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
+                    OP_NAME, "Cube,Vector",
+                    std::to_string(coreBudget.cubeNum) + "," + std::to_string(coreBudget.vectorNum),
+                    "CANN core budget cannot form one MIX_AIC_1_2 group (need Cube>=1 and Vector>=2)");
+        return ge::GRAPH_FAILED;
+    }
+    const uint32_t aicCoreNum = coreBudget.mixedCube;
     const size_t sysWorkspaceSize = platform.GetLibApiWorkSpaceSize();
     const auto *qDesc = context->GetInputDesc(INPUT_Q);
     const auto *kDesc = context->GetInputDesc(INPUT_K);

@@ -73,6 +73,7 @@ using _65536 = tla::Int<65536>;
 #endif
 
 #include "kernel_operator.h"
+#include "../../../../../../common/gdn_core_budget_policy.h"
 #include "../../../../../pipeline/chunk_gated_delta_rule_ho_pipeline.h"
 #include "../../chunk_fwd_o_struct.h"
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
@@ -95,9 +96,7 @@ class GDNFwdOKernel {
 public:
 
     static constexpr uint32_t HO_PIPELINE_CHUNK_SIZE = 64;
-    static constexpr uint32_t HO_PIPELINE_VALUE_HEADS = 8;
     static constexpr uint32_t HO_PIPELINE_VALUE_DIM = 128;
-    static constexpr uint32_t HO_PIPELINE_CUBE_CORES = 24;
     static constexpr uint32_t HO_PIPELINE_EVENT_COUNT = 2;
     static constexpr uint32_t HO_PIPELINE_SYNC_UB_OFFSET = 188 * 1024;
     static constexpr uint64_t HO_PIPELINE_WORKSPACE_ALIGNMENT = 512;
@@ -291,10 +290,19 @@ public:
         if constexpr (!kChunkPipeline) {
             return false;
         }
-        return isVariedLen == 0 && shapeBatch == 1 && vNumHead == HO_PIPELINE_VALUE_HEADS &&
-               ValueDim() == HO_PIPELINE_VALUE_DIM &&
-               (ChunkSize() == HO_PIPELINE_CHUNK_SIZE || ChunkSize() == 2 * HO_PIPELINE_CHUNK_SIZE) &&
-               AscendC::GetBlockNum() == HO_PIPELINE_CUBE_CORES;
+        // 与 FwdH 使用同一动态几何条件（不依赖固定核数或固定 Hv）：
+        //   生产者 H、有效 lane L=min(N, READY_BANKS)、消费者 H*L，要求 C >= H + H*L。
+        // C 取实际启动规模 GetBlockNum()；资源不足时走已验证的通用回退路径。
+        const uint32_t cores = AscendC::GetBlockNum();
+        if (isVariedLen != 0 || shapeBatch != 1 ||
+            ValueDim() != HO_PIPELINE_VALUE_DIM ||
+            !(ChunkSize() == HO_PIPELINE_CHUNK_SIZE || ChunkSize() == 2 * HO_PIPELINE_CHUNK_SIZE)) {
+            return false;
+        }
+        const uint32_t chunkNum = (seqlen + ChunkSize() - 1) / ChunkSize();
+        const uint32_t lanes = chunkNum < GDN::GDN_HO_READY_BANKS ? chunkNum : GDN::GDN_HO_READY_BANKS;
+        const uint32_t producers = vNumHead;
+        return lanes > 0 && cores > producers && producers <= (cores - producers) / lanes;
     }
 
     __aicore__ inline AscendC::LocalTensor<int32_t> GetPipelineSyncLocal()

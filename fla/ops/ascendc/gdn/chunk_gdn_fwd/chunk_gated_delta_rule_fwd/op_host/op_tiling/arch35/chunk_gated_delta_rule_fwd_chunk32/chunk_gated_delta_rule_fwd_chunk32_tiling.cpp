@@ -306,11 +306,20 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
     // count for packed input. All layouts use one task per sequence and value head.
     const uint64_t taskCount = static_cast<uint64_t>(stateBatch) * static_cast<uint64_t>(valueHeads);
 
-    uint32_t aicNum = 1;
     uint64_t workspaceBytes = DEFAULT_WORKSPACE_BYTES;
     const platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
     workspaceBytes = platform.GetLibApiWorkSpaceSize();
-    aicNum = std::max<uint32_t>(static_cast<uint32_t>(platform.GetCoreNumAic()), 1U);
+    // chunk32 同样以 MIX_AIC_1_2 编译：有效 MIX 组数 = min(Cube, floor(Vector/2))。
+    // 这里直接使用本文件已包含的 platform_ascendc，避免引入跨包含根的重复头。
+    const uint32_t cubeBudget = platform.GetCoreNumAic();
+    const uint32_t mixByVector = platform.GetCoreNumAiv() / 2;
+    const uint32_t aicNum = cubeBudget < mixByVector ? cubeBudget : mixByVector;
+    if (aicNum == 0) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "cube/vector budget",
+            "CANN budgets cannot form one MIX_AIC_1_2 group");
+        return ge::GRAPH_FAILED;
+    }
     const uint32_t blockDim = static_cast<uint32_t>(std::min<uint64_t>(taskCount, aicNum));
     tiling->coreNum = blockDim;
     size_t *workspace = context->GetWorkspaceSizes(1);

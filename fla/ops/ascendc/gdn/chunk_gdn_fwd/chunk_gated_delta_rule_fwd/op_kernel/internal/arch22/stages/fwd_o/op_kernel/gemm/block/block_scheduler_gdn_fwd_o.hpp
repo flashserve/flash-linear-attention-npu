@@ -11,9 +11,9 @@
 #define CATLASS_GEMM_SCHEDULER_GDN_FWD_O_HPP
 
 #include "../../chunk_fwd_o_struct.h"
+#include "../../../../../../common/gdn_core_budget_policy.h"
 
 constexpr uint32_t GDN_FWD_O_PING_PONG_STAGES = 2;
-constexpr uint32_t GDN_FWD_HO_CONSUMERS_PER_HEAD = 2;
 
 namespace Catlass::Gemm::Block {
 
@@ -77,6 +77,8 @@ struct BlockSchedulerGdnFwdO {
     uint32_t taskIdx;
     uint32_t cubeCoreIdx;
     uint32_t cubeCoreNum;
+    // 旧式 IBSet/IBWait 流水的有效 lane 数 L=min(N, READY_BANKS)，随实际任务形状推导。
+    uint32_t pipelineLanes{0};
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
     uint32_t hWorkStages{GDN_FWD_O_PING_PONG_STAGES};
     uint32_t hWorkSlotMask{GDN_FWD_O_PING_PONG_STAGES - 1};
@@ -165,15 +167,25 @@ struct BlockSchedulerGdnFwdO {
         taskAffinity = enableTaskAffinity;
         if (chunkPipeline) {
             const uint32_t consumerCoreBegin = vNumHead;
-            const uint32_t consumerCoreEnd = consumerCoreBegin +
-                                             vNumHead * GDN_FWD_HO_CONSUMERS_PER_HEAD;
-            if (cubeCoreIdx < consumerCoreBegin || cubeCoreIdx >= consumerCoreEnd) {
+            // 有效 lane 数由任务形状推导，不再固定为 2；单 chunk 时 L=1。
+            pipelineLanes = numChunks < GDN::GDN_HO_READY_BANKS ? numChunks : GDN::GDN_HO_READY_BANKS;
+            // 消费者上界用 uint64 计算，并显式核对不超过实际启动核数，
+            // 避免一侧错误准入时映射到不存在的核组而漏掉任务。
+            const uint64_t consumerCoreEnd =
+                static_cast<uint64_t>(consumerCoreBegin) +
+                static_cast<uint64_t>(vNumHead) * pipelineLanes;
+            if (pipelineLanes == 0 || cubeCoreIdx < consumerCoreBegin ||
+                static_cast<uint64_t>(cubeCoreIdx) >= consumerCoreEnd ||
+                consumerCoreEnd > static_cast<uint64_t>(cubeCoreNum)) {
                 taskIdx = taskNum;
                 isRunning = false;
             } else {
                 const uint32_t consumerIdx = cubeCoreIdx - consumerCoreBegin;
-                pipelineHeadIdx = consumerIdx / GDN_FWD_HO_CONSUMERS_PER_HEAD;
-                pipelineLaneIdx = consumerIdx % GDN_FWD_HO_CONSUMERS_PER_HEAD;
+                // 消费者相对序号 g -> head=floor(g/L)、lane=g%L；每个 (head, lane)
+                // 从 lane 开始、每次 +L 覆盖该 head 的 chunk。O 任务按
+                // chunk-major/head-minor 排布，起始序号 = lane*H + head。
+                pipelineHeadIdx = consumerIdx / pipelineLanes;
+                pipelineLaneIdx = consumerIdx % pipelineLanes;
                 taskIdx = pipelineLaneIdx * vNumHead + pipelineHeadIdx;
                 isRunning = taskIdx < taskNum;
             }
@@ -243,7 +255,7 @@ struct BlockSchedulerGdnFwdO {
                 currStage = (currStage + 1) % GDN_FWD_O_PING_PONG_STAGES;
                 return;
             }
-            taskIdx += GDN_FWD_HO_CONSUMERS_PER_HEAD * vNumHead;
+            taskIdx += pipelineLanes * vNumHead;
         } else if (taskAffinity) {
             while (taskIdx < taskNum && !IsTaskOwnedByCore(taskIdx)) {
                 ++taskIdx;

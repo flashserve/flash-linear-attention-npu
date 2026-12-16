@@ -9,6 +9,7 @@
 #include "op_common/log/log.h"
 #include "register/op_impl_registry.h"
 #include "tiling/platform/platform_ascendc.h"
+#include "../../chunk_gated_delta_rule_fwd/op_host/op_tiling/arch22/gdn_core_budget.h"
 #include "tiling_base/tiling_templates_registry.h"
 #include "arch22/chunk_gated_delta_rule_fwd_prepare_tiling_arch22.h"
 #include <string>
@@ -45,13 +46,16 @@ static ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdPrepare(gert::TilingContext 
     if (ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201) {
         return Tiling4ChunkGatedDeltaRuleFwdPrepareArch22(context);
     }
-    int64_t coreNum = ascendcPlatform.GetCoreNumAic();
-    if (coreNum <= 0) {
-        coreNum = ascendcPlatform.GetCoreNumAiv();
+    // 启动规模由 CANN Cube/Vector 预算折算的有效 MIX 组数决定（A6=1:1，其余=1:2）。
+    // 不足以形成一组时明确失败，不能回填 1 核凭空制造资源。
+    const auto coreBudget = GetGdnCoreBudget(ascendcPlatform);
+    if (!coreBudget.valid) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "cube/vector budget",
+            "CANN budgets cannot form one MIX group for this prepare kernel");
+        return ge::GRAPH_FAILED;
     }
-    if (coreNum <= 0) {
-        coreNum = 1;
-    }
+    const int64_t coreNum = static_cast<int64_t>(coreBudget.mixedCube);
 
     const gert::StorageShape *qShape = context->GetRequiredInputShape(PREPARE_INPUT_Q);
     const gert::StorageShape *kShape = context->GetRequiredInputShape(PREPARE_INPUT_K);
