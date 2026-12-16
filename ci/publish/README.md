@@ -5,6 +5,8 @@
 | [FLA NPU Daily](../../.github/workflows/daily.yml) | 每天北京时间 01:00，或手动运行 | 按仓库变量指定的星期执行 | 每次 |
 | [FLA NPU Release](../../.github/workflows/release.yml) | 每月由维护者手动运行 | 每次 | 每次 |
 
+定时和手动 Daily 都从 [`package_plan.py`](package_plan.py) 的 `DEFAULT_BRANCHES` 读取构建分支。新增版本分支时，将分支名（如 `v26.12.0`）加入该列表。版本正式发布后，Daily 会自动跳过该分支。
+
 ## 手动触发
 
 工作流合入 `main` 后，在仓库的 [Actions](https://github.com/flashserve/flash-linear-attention-npu/actions) 页面操作。两个入口都选择 `main` 作为工作流分支，无需填写额外参数。
