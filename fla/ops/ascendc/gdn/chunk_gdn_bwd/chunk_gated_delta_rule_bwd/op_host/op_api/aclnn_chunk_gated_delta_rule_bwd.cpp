@@ -1094,6 +1094,27 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
         return betaRawContiguous;
     }
 
+    if (params.chunkSize == 16 || params.chunkSize == CHUNK_32) {
+        // Tiling and Transpose inspect the storage shape. A contiguous slice
+        // may still refer to a larger allocation, even when its offset is zero.
+        for (auto *slot : {&params.q, &params.k, &params.v, &params.g, &params.beta,
+                           &params.a, &params.dO, &params.initialState, &params.dht}) {
+            const auto *input = *slot;
+            if (!input || input->GetStorageShape() == input->GetViewShape()) {
+                continue;
+            }
+            auto *view = executorPtr->CreateView(input, input->GetViewShape(), input->GetViewOffset());
+            if (!view) {
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    OP_NAME, "C16/C32 inputs", "failed to create a logical view of a contiguous input");
+                return ACLNN_ERR_INNER_NULLPTR;
+            }
+            view->SetStorageShape(input->GetViewShape());
+            view->SetOriginalShape(input->GetViewShape());
+            *slot = view;
+        }
+    }
+
     const aclTensor *qHead = params.q;
     const aclTensor *kHead = params.k;
     const aclTensor *vHead = params.v;

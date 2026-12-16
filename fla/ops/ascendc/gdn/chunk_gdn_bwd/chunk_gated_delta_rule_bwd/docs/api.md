@@ -112,6 +112,8 @@ C16 和 C32 在 A2/A3 上使用 FP32、K=V=32、定长 BNSD 或 BSND、K-first �
 
 ### 连续性契约
 
+A2/A3 C16、C32 反向按输入视图的逻辑形状执行。连续切片保留原存储偏移，底层分配的额外空间不计入 batch 或元素数。
+
 | 输入 | L2 处理方式 |
 | --- | --- |
 | `q`、`k`、`v`、`A` | 连续张量直接使用。非连续 view 先按各自公开布局单独连续化。 |
@@ -161,3 +163,13 @@ A2/A3 对 `dq/dk/dv/dBeta/dG` 判断与输入和其他梯度的存储重叠，�
 Python 使用 `aclnnChunkGatedDeltaRuleBwdRawGate` 处理 raw gate。Workspace 查询在旧接口输出参数之后追加
 `gRaw` 输入，原 `aclnnChunkGatedDeltaRuleBwd` 参数排列保留。原有 Cube 主干和 Finalize 的反向 chunk 扫描
 接收前向的累计门控。扫描后，向量计算链式导数，参数梯度沿 B/T 归约，`d_g` 返回与原始 logits 相同 dtype。
+
+## C16/C32 反向边界验证
+
+在已安装对应算子包的仓库根目录执行以下命令，覆盖空序列、切片输入和重叠梯度输出。
+
+```bash
+GDN_TEST_DEVICE=npu:0 python -m pytest -q tests/atk/chunk_gated_delta_rule_bwd/test_c32_output_views.py
+```
+
+环境变量 `GDN_TEST_DEVICE` 仅指定测试设备，默认未设置时跳过，非法设备名会使测试失败。取消设置即可恢复默认行为。

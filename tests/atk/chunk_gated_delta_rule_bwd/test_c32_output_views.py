@@ -46,7 +46,10 @@ def _run_bwd(inputs, outputs, chunk, layout):
 @pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="requires DAV_2201")
 @pytest.mark.parametrize("chunk", [16, 32])
 @pytest.mark.parametrize("layout", ["BNSD", "BSND"])
-@pytest.mark.parametrize("mode", ["strided", "input_alias", "output_alias", "partial_alias"])
+@pytest.mark.parametrize("mode", [
+    "strided", "input_alias", "output_alias", "partial_alias",
+    *[f"slice_{name}" for name in ("q", "k", "v", "g", "beta", "A", "do", "h0", "dht")],
+])
 def test_bwd_output_views(monkeypatch, chunk, layout, mode):
     import torch_npu  # noqa: F401
     from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_bwd, npu_chunk_gated_delta_rule_fwd
@@ -70,7 +73,13 @@ def test_bwd_output_views(monkeypatch, chunk, layout, mode):
     inputs = [q, k, v, gc, beta, a, do, h0, dht]
     ref = npu_chunk_gated_delta_rule_bwd(*inputs[:7], dht=dht, **opts)[:6]
     outputs = [torch.empty_like(x) for x in ref]
-    if mode == "strided":
+    if mode.startswith("slice_"):
+        index = ("q", "k", "v", "g", "beta", "A", "do", "h0", "dht").index(mode[6:])
+        src = inputs[index]
+        # The backing tensor has twice the batch size. A lost offset reads zeros.
+        inputs[index] = torch.cat((torch.zeros_like(src), src), dim=0)[1:]
+        assert inputs[index].is_contiguous() and inputs[index].storage_offset() > 0
+    elif mode == "strided":
         backing = [x.new_full((*x.shape, 2), 17) for x in ref[:5]]
         outputs = [x[..., 1] for x in backing] + [torch.empty_like(h0).transpose(-1, -2)]
     elif mode == "input_alias":
