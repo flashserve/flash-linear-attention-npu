@@ -334,9 +334,10 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
         auto factor=work_,values=work_[8192];auto rhs=q_[8192],qg=k_[8192];
         Brcb(blocks_,beta_,8,{1,8});VBarrier();
         Adds(factor,g_,0.0F,count);VBarrier();Factor<Exp2>(factor,count,-80,80);
-        Cast(values,k_,RoundMode::CAST_NONE,count);VBarrier();Mul(values,values,factor,count);VBarrier();
-        Cast(rhs,values,RoundMode::CAST_RINT,count);VBarrier();Cast(values,rhs,RoundMode::CAST_NONE,count);VBarrier();
+        // Match fla-org Triton KDA WY: ((K * beta) * exp(g)) in FP32, single BF16 cast.
+        Cast(values,k_,RoundMode::CAST_NONE,count);VBarrier();
         RowMultiply(values,values,blocks_,w_.rows,128);
+        Mul(values,values,factor,count);VBarrier();
         if(w_.rows<64) {Duplicate(rhs,bfloat16_t(0),8192);VBarrier();}
         Cast(rhs,values,RoundMode::CAST_RINT,count);VBarrier();
         Write(a_.workspace+base_+RhsK,0,rhs,8192,false);
