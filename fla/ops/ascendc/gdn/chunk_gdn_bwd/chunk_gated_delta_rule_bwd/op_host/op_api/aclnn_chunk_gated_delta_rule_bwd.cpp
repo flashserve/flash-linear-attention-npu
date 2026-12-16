@@ -14,7 +14,7 @@
 #include "../../../../chunk_gdn_fwd/chunk_gated_delta_rule_fwd_h/op_host/op_api/chunk_gated_delta_rule_fwd_h.h"
 
 #include "aclnn_kernels/cast.h"
-#include "level0/fill.h"
+#include "../../../../common/gdn_empty_chunk_state.h"
 #include "aclnn_kernels/contiguous.h"
 #include "aclnn_kernels/reshape.h"
 #include "aclnn_kernels/transpose.h"
@@ -950,18 +950,7 @@ static aclnnStatus EmptyChunkGradient(const Params &params, aclOpExecutor *execu
     if (status != ACLNN_SUCCESS) {
         return status;
     }
-    const aclTensor *src = params.dht;
-    if (src == nullptr) {
-        const int64_t sizes[] = {info.batch, info.hv, info.keyDim, info.valueDim};
-        const auto *dims = executor->AllocIntArray(sizes, 4);
-        const auto *zero = executor->AllocScalar(0.0f);
-        const auto *shape = dims ? executor->ConvertToTensor(dims, DataType::DT_INT32) : nullptr;
-        const auto *value = zero ? executor->ConvertToTensor(zero, DataType::DT_FLOAT) : nullptr;
-        if (shape && value) {
-            src = l0op::Fill(shape, value, dims, executor);
-        }
-    }
-    if (src == nullptr || l0op::ViewCopy(src, params.dh0Out, executor) == nullptr) {
+    if (!GDN::CopyEmptyChunkState(params.dht, params.dh0Out, executor)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
             OP_NAME, "dh0", "failed to initialize the state gradient for zero-token C16/C32");
         return ACLNN_ERR_INNER_NULLPTR;

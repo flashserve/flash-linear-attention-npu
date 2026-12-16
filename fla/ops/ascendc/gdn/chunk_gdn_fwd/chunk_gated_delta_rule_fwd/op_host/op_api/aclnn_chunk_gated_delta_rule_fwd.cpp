@@ -17,7 +17,7 @@
 #include "aclnn/aclnn_base.h"
 #include "aclnn_kernels/common/op_error_check.h"
 #include "aclnn_kernels/cast.h"
-#include "level0/fill.h"
+#include "../../../../common/gdn_empty_chunk_state.h"
 #include "aclnn_kernels/contiguous.h"
 #include "aclnn_kernels/reshape.h"
 #include "aclnn_kernels/transpose.h"
@@ -1270,20 +1270,7 @@ static aclnnStatus EmptyChunkState(const ChunkGatedDeltaRuleFwdParams &params, a
     if (status != ACLNN_SUCCESS) {
         return status;
     }
-    const auto *dst = params.finalStateOutOptional;
-    const aclTensor *src = params.initialStateOptional;
-    if (src == nullptr) {
-        const auto &shape = dst->GetViewShape();
-        const int64_t sizes[] = {shape.GetDim(0), shape.GetDim(1), shape.GetDim(2), shape.GetDim(3)};
-        const auto *dims = executor->AllocIntArray(sizes, 4);
-        const auto *zero = executor->AllocScalar(0.0f);
-        const auto *dimTensor = dims ? executor->ConvertToTensor(dims, DataType::DT_INT32) : nullptr;
-        const auto *value = zero ? executor->ConvertToTensor(zero, DataType::DT_FLOAT) : nullptr;
-        if (dimTensor && value) {
-            src = l0op::Fill(dimTensor, value, dims, executor);
-        }
-    }
-    if (src == nullptr || l0op::ViewCopy(src, dst, executor) == nullptr) {
+    if (!GDN::CopyEmptyChunkState(params.initialStateOptional, params.finalStateOutOptional, executor)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
             OP_NAME, "finalStateOut", "failed to initialize C16/C32 state for zero tokens");
         return ACLNN_ERR_INNER_NULLPTR;

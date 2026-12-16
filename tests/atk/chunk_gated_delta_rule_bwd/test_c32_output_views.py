@@ -151,3 +151,35 @@ def test_empty_state_gradient(chunk, layout, has_dht):
     grads = npu_chunk_gated_delta_rule_bwd(q, q, q, gc, g, a, o, dht=dt if has_dht else None, **opts)
     assert all(x.numel() == 0 for x in grads[:5])
     torch.testing.assert_close(grads[5], dt if has_dht else torch.zeros_like(h0), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="requires DAV_2201")
+@pytest.mark.parametrize("chunk", [16, 32])
+@pytest.mark.parametrize("layout", ["BNSD", "BSND"])
+@pytest.mark.parametrize("mode", ["compact_dst", "guard", "overlap", "reverse"])
+def test_empty_gradient_views(monkeypatch, chunk, layout, mode):
+    import torch_npu  # noqa: F401
+
+    device = torch.device(os.environ["GDN_TEST_DEVICE"])
+    if not torch.npu.get_device_name(device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93")):
+        pytest.skip("requires DAV_2201")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "common"))
+    shape = (4, 2, 0, 32) if layout == "BNSD" else (4, 0, 2, 32)
+    q = torch.empty(shape, device=device, dtype=torch.float32)
+    g = q.new_empty((4, 0, 2))
+    a = q.new_empty((4, 2, 0, chunk))
+    do = q.new_empty((4, 0, 2, 32))
+    initial = q.new_ones((4, 2, 32, 32))
+    backing = torch.arange(5 * 2 * 32 * 32, dtype=torch.float32).reshape(5, 2, 32, 32).to(device)
+    src = backing[1:] if mode in ("compact_dst", "reverse") else backing[:4]
+    target = backing if mode in ("overlap", "reverse") else torch.full_like(backing, -7)
+    dst = target[1:] if mode == "overlap" else target[:4]
+    if mode == "compact_dst":
+        dst = torch.empty_like(src)
+    expected = src.cpu()
+    guard = target[0 if mode == "overlap" else -1]
+    untouched = guard.cpu()
+    _run_bwd([q, q, q, g, g, a, do, initial, src],
+             [torch.empty_like(x) for x in (q, q, q, g, g)] + [dst], chunk, layout)
+    torch.testing.assert_close(dst.cpu(), expected, atol=0, rtol=0)
+    torch.testing.assert_close(guard.cpu(), untouched, atol=0, rtol=0)
