@@ -1,4 +1,6 @@
 #include <cstring>
+#include "chunk_gated_delta_rule_bwd_finalize_schedule.h"
+#include "../../op_kernel/arch92/chunk_gated_delta_rule_bwd_finalize_policy.h"
 #include "chunk_gated_delta_rule_bwd_finalize_tiling.h"
 #include "../chunk_gated_delta_rule_bwd_finalize_validation.h"
 
@@ -366,6 +368,17 @@ ge::graphStatus TilingFinalize(gert::TilingContext *context)
         return ge::GRAPH_FAILED;
     }
 
+    if (isArch92 && tiling->isVariable != 0) {
+        const auto *cuTensor = context->GetOptionalInputTensor(INPUT_CU_SEQLENS_IDX);
+        const auto *pairTensor = context->GetOptionalInputTensor(INPUT_CHUNK_INDICES_IDX);
+        if (cuTensor != nullptr && pairTensor != nullptr &&
+            cuTensor->GetDataType() == ge::DT_INT64 && pairTensor->GetDataType() == ge::DT_INT64) {
+            tiling->chunkNumForT = FinalizeSchedule::CanonicalChunkSchedule(
+                cuTensor->GetData<int64_t>(), tiling->seqNum + 1,
+                pairTensor->GetData<int64_t>(), tiling->totalChunkNum * 2, tiling->T, tiling->chunkSize);
+        }
+    }
+
     const uint32_t availableCoreNum = std::min<uint32_t>(platform.GetCoreNumAic(), platform.GetCoreNumAiv());
     const uint32_t aicCoreNum = std::max<uint32_t>(1, availableCoreNum);
     const int64_t maxHeadsPerTask = isArch92 ? 3 : 4;
@@ -401,6 +414,15 @@ ge::graphStatus TilingFinalize(gert::TilingContext *context)
             return ge::GRAPH_FAILED;
         }
         tiling->taskNum = tiling->totalChunkNum * tiling->headGroupNum;
+    }
+
+    // Only underfilled G=2..4 uses one independent HV per task. S15 is
+    // deferred until one final AIV-only barrier, so no core races on dq/dk.
+    if (isArch92 && tiling->headRatio > 1 && tiling->headRatio <= 4 &&
+        totalGvaTaskNum < aicCoreNum) {
+        tiling->taskGroupSize = 1;
+        tiling->headGroupNum = tiling->HV;
+        tiling->taskNum = totalGvaTaskNum * tiling->headRatio;
     }
 
     const auto qDesc = context->GetInputDesc(INPUT_Q_IDX);
@@ -563,15 +585,38 @@ ge::graphStatus TilingFinalize(gert::TilingContext *context)
     tiling->stateVFirst = stateVFirstValue ? 1 : 0;
 
     const uint32_t blockDim = std::max<uint32_t>(1, std::min<uint64_t>(aicCoreNum, tiling->taskNum));
-    // A5: 2 windows x 4 heads. A6: 3 windows x 3 heads.
+    const bool splitGva = isArch92 && tiling->headRatio > 1 && tiling->taskGroupSize == 1;
+    const uint64_t selectedCg = isArch92 ?
+        static_cast<uint64_t>(std::min<int64_t>(3, tiling->taskGroupSize)) : 4;
+    if (isArch92) {
+        uint64_t ubBytes = 0;
+        uint64_t l1Bytes = 0;
+        platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubBytes);
+        platform.GetCoreMemSize(platform_ascendc::CoreMemType::L1, l1Bytes);
+        using P1 = FinalizeArch92::FinalizePolicy<1>;
+        using P2 = FinalizeArch92::FinalizePolicy<2>;
+        using P3 = FinalizeArch92::FinalizePolicy<3>;
+        const uint64_t requiredUb = selectedCg == 1 ? P1::UB_TOTAL_BYTES :
+            (selectedCg == 2 ? P2::UB_TOTAL_BYTES : P3::UB_TOTAL_BYTES);
+        const uint64_t requiredL1 = selectedCg == 1 ? P1::L1_TOTAL_BYTES :
+            (selectedCg == 2 ? P2::L1_TOTAL_BYTES : P3::L1_TOTAL_BYTES);
+        if (availableCoreNum == 0 || ubBytes < requiredUb || l1Bytes < requiredL1) {
+            OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(context->GetNodeName(), "A6 core/UB/L1 capacity",
+                std::to_string(availableCoreNum) + "," + std::to_string(ubBytes) + "," + std::to_string(l1Bytes),
+                "at least one AIC/AIV pair and sufficient memory for the selected CG policy");
+            return ge::GRAPH_FAILED;
+        }
+    }
     const uint64_t vectorBytes = static_cast<uint64_t>(tiling->chunkSize) * tiling->K * sizeof(uint16_t);
     const uint64_t workspaceWindowCount = isArch92 ? 3 : 2;
-    const uint64_t workspaceBufferCount = workspaceWindowCount * static_cast<uint64_t>(maxHeadsPerTask);
+    const uint64_t workspaceBufferCount = workspaceWindowCount * selectedCg;
     constexpr uint64_t workspaceRegionCount = 7;
     const uint64_t privateBytes = tiling->headRatio > 4 ?
         static_cast<uint64_t>(blockDim) * 2 * GDN::GVA_ACC_CORE_BYTES : 0;
+    const uint64_t partialBytes = splitGva ?
+        static_cast<uint64_t>(tiling->taskNum) * 2 * vectorBytes : 0;
     const uint64_t userWorkspace = static_cast<uint64_t>(blockDim) *
-        workspaceBufferCount * workspaceRegionCount * vectorBytes + privateBytes;
+        workspaceBufferCount * workspaceRegionCount * vectorBytes + privateBytes + partialBytes;
     if (userWorkspace > std::numeric_limits<size_t>::max() - platform.GetLibApiWorkSpaceSize()) {
         const std::string actual = "userBytes=" + std::to_string(userWorkspace) +
             ", systemBytes=" + std::to_string(platform.GetLibApiWorkSpaceSize());
@@ -592,6 +637,12 @@ ge::graphStatus TilingFinalize(gert::TilingContext *context)
         static_cast<uint64_t>(useExp2Value));
     context->SetTilingKey(tilingKey);
     context->SetBlockDim(blockDim);
+    if (isArch92) {
+        OP_LOGD(context->GetNodeName(),
+            "A6 Finalize schedule: CG=%lu, split=%d, chunkMode=%ld, tasks=%ld, blocks=%u",
+            static_cast<unsigned long>(selectedCg), splitGva ? 1 : 0,
+            static_cast<long>(tiling->chunkNumForT), static_cast<long>(tiling->taskNum), blockDim);
+    }
     context->SetScheduleMode(1);
     return ge::GRAPH_SUCCESS;
 }

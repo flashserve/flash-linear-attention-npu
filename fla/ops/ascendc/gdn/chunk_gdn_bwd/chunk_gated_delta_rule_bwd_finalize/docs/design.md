@@ -2,6 +2,117 @@
 
 方案设计规则版本：`V2`（#810 增量沿用评审确认的完整 HV owner 映射）
 
+
+## A6 第二轮性能候选（V2增量）
+
+## 基线、目标与证据边界
+
+基于最新main的三head数学和地址基线实现参数化资源。
+PR1640四head实测无收益，因此取消该配置；本方案收益仍须独立验证。
+
+| case | layout/HV/B-T | A5 us | PR1640 us | 目标A5/A6 | A6上限us | 相对PR1640所需加速 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 3-8ce5c8faa516 | BSND/2/4/2048 | 32.60 | 24.87 | 1.6 | 20.3750 | 1.221 |
+| 3-43ef37b4569a | BSND/4/4/2048 | 34.74 | 32.55 | 1.6 | 21.7125 | 1.499 |
+| 3-f136546c1301 | TND/4/4/8195 | 137.09 | 598.27 | 1.6 | 85.6812 | 6.983 |
+| 3-263b74a1b032 | TND/6/4/8195 | 240.24 | 635.76 | 1.6 | 150.1500 | 4.234 |
+| 3-0b54f36a652d | BSND/2/1/1 | 10.06 | 9.67 | 1.1 | 9.1455 | 1.057 |
+| 3-53dd7412d815 | BSND/4/1/1 | 11.52 | 13.12 | 1.1 | 10.4727 | 1.253 |
+| 3-d4074f680247 | TND/2/2/256 | 22.10 | 23.07 | 1.1 | 20.0909 | 1.148 |
+| 3-776e05aa9821 | TND/4/2/256 | 25.73 | 30.54 | 1.1 | 23.3909 | 1.306 |
+| 3-dc6cf7e7c009 | BSND/4/1/512 | 26.10 | 30.59 | 1.1 | 23.7273 | 1.289 |
+
+以上基线来自已提供的实测总结，B/T列沿用报告，不能据此反推packed长度或cu_seqlens。
+原始JSON、SDK和完整timeline尚待补齐。目标采用A5耗时/A6耗时，
+最终同口径warmup=3、至少5次采样，Task Duration中位数及离散度；报告原均值只用于目标预算。
+A6当前设备验收状态待确认，当前环境可见A2；未通过实测不得报告达标。
+
+## 自审后的候选与目标可达性
+
+1. 同一参数化内核采用CG=1/2/3。按合法任务实际head数选择，公开ABI和数学VF不变。
+   CG1/2/3的UB主布局分别124/248/372KiB；加入状态预取池后实际总量为188/376/372KiB，
+   L1为152/304/456KiB；
+   L0A/B/C保持双槽32/32/128KiB，不增加第四份resident。
+   减少inactive事件和workspace跨度，作用于BSND及小shape的固定开销；
+   仅凭容量缩小不能保证达到1.6x，必须profiling验证。
+2. Nc*HK小于AIC/AIV可用核数且G=2..4时，任务由完整HK改为单HV，Nwork=Nc*HV。
+   每个HV只写独立dq/dk BF16 partial，dv/dbeta/dg保持独占输出。
+   所有AIV任务结束后仅执行一次AIV-only SyncAll，预留其downward flag14；
+   参照现有arch92 KDA Finalize的API用法，不采用未确认的1:2映射。
+   barrier前所有S14 MTE3已完成，AIC只参与原pair内闭环、不等待归并。
+   归并task为(chunk,HK)，按r=0..G-1逐次调用原BF16累加VF，
+   norm仅最后一次执行，不使用随机调度atomic。
+   只在真实跨核归约处使用一次全参与同步，避免每stage或每task的全局barrier。
+   最大启动核数=min(Nwork,availableAic,availableAiv)，全部可并行驻留；
+   grid-stride全部生产结束后才到barrier，尾任务与没有归并任务的AIV同样参与。
+3. 元数据快速调度仅由Host读取ValueDepend的真实cu/pairs后选择：
+   规则等长且canonical顺序时用seq/chunk算术映射；
+   所有内部sequence边界按chunk对齐且canonical时按packed chunk映射；
+   无法规则化、重排或值不可得均保留原通用路径；合法空序列仅在边界对齐时可使用packed路径。
+   复用arch92的chunkNumForT编码，不新增公开参数、tiling字段或模板key。
+   保持stateChunkIdx=原pair序号，不能把seq内chunk编号当state NT。
+   该项有机会移除长TND每任务4次依赖性Scalar GM读取，但原始case未确认前不宣称覆盖。
+4. 状态预取用于掩盖S10的h/dh搬运：CG1/2使用独立UB池，在S0后发起MTE2，
+   S10消费前等待单独的MTE2_V事件，主阶段事件可继续复用。
+   CG3沿用原H/DH别名，等待S8搬运完成后仅跨head预取下一槽。
+   所有活跃槽均在本窗口内消费完毕，不能跨窗口覆盖未消费state。
+   各项收益需用独立A/B构建拆解，最终组合候选不预先分摊性能收益。
+
+## Stage、资源和同步详设
+
+S0..S14公式、BF16落盘、每head计算及跨C/V十个flag沿用旧实现。
+一般路径S15保留原归并；split路径S14写global partial，S15移到全局barrier后。
+
+对CG记c，以下UB区间单位KiB，向量每head16、矩阵8、state32：
+K[0,16c)，V[16c,32c)，gate[32c,40c)，VB/dvb[40c,56c)，dAu[56c,64c)，
+kbg/dAw0/a2[64c,80c)，kb[80c,96c)，dA2[96c,104c)，dkbg0[104c,120c)，
+小向量[122c,124c)。CG3的H[40c,72c)、DH[72c,104c)在S10复用。
+CG1/2额外H[124c,156c)、DH[156c,188c)，与整个主布局不重叠；每槽H和DH各32KiB。
+S12 ds=[16c,24c)，doG=[56c,72c)，vDecay=[72c,88c)，dkb=[88c,104c)。
+S13 dkBase=V、dqHv=VB、dkIntra=vDecay；S15 dqAcc=K、dkAcc=doG、
+dqPartial=gate；CG1的dkPartial=V、normQ=kb，避开缩小后别名重叠；
+CG2/3保留旧dkPartial=dkb、normQ=dA2、normK=dkbg0。
+S0→S14的k/gate和S7→S12的dkbg0按原生命周期保留；小向量每head256B、八组。
+各CG均需编译并检查阶段并发区间，尤其Cube S5/S7输出与Vector S4/S6并发。
+
+L1单位KiB：A/do/q[0,16c)，DH[16c,48c)，dA/ds[48c,56c)，
+H[56c,88c)，du/k[88c,104c)，kbg/vNew/doG[104c,120c)，
+vb/kb/vDecay[120c,136c)，dw0[136c,152c)。峰值152c，剩余512-152c。
+实际UB占用CG1/2/3分别188/376/372KiB，顶部连续余量188/0/4KiB；
+CG1/2新增独立state池，不增加L1 resident bank。
+
+每种HardEvent由c推导：AIV MTE2_V为CG1/2的2c、CG3的c，
+V_MTE3/MTE3_V各c，
+MTE3_MTE2=2c+1，V_MTE2=c+2；AIC两组L1事件2c，
+L0事件仍每种2或4。数量均<=8，slot=(slot+1)%c。
+原逐stage mode4 flag0..9与一次SyncAll使用flag14不冲突。
+
+每core workspace七区，每区R=C*(3c)*E，E=64*128*2。
+split额外两区，每区S=Nc*HV*E，按task=chunk*HV+hv独立寻址；
+offsetDQ=7R，offsetDK=7R+S，总量7R+2S；G>4原额外FP32区不变，split只适用于G<=4。
+写入只含有效M行，reducer只读这些行，未写padding不比较。
+例Nc4/HK2/HV4：旧8任务、新16任务，CG1；每HV两份partial写+读64KiB，
+合计1MiB搬运与一次barrier。空间和调度理论合法，收益须超过新归并开销。
+不依赖block启动顺序、GM轮询或AIC/AIV不匹配的核间flag。
+
+split后归并使用独立TPipe生命周期，先销毁主阶段arena再申请约96.5KiB。
+dqAcc、dkAcc、dqPartial、dkPartial、q、k各16KiB及两份rstd各256B；
+MTE2→V、V→MTE2、V→MTE3、MTE3→MTE2逐次闭环，输出完成后才复用下一HK。
+G<=4累加公式及每次BF16舍入次序与原S15一致，新的并行不改变数值顺序。
+G>4仍用原本核奇偶FP32路径，不在本候选中拆核。
+
+## 测试计划与停止条件
+
+主机检查：CG1/2/3全阶段并发区间、事件上限、global partial所有权，
+Nc/HK/G与64核边界、单/多wave、尾chunk、空序列和合法pair重排；
+以实际源码helper测试Host元数据选路，反例必须回退原路径。
+构建当前Host对象，尝试A6编译；SDK缺平台配置时如实记录，不改SDK伪造支持。
+A6实测以这9个原始case逐条验收，shape/dtype/属性缺失不自行补造。
+先测数值与确定性，再按真实mode/CG/blockDim收集Task Duration和timeline。
+未满核须<=A5/1.1，满核须<=A5/1.6；任一case未测或未达均不能宣称本轮达标。
+不运行sanitizer，除非用户显式追加内存异常验证。
+
+
 ## A5 G>4 增量（#810）
 
 接口范围以 [api.md](api.md) 为准。下文旧分组/partial/S15 描述适用于 G≤4；

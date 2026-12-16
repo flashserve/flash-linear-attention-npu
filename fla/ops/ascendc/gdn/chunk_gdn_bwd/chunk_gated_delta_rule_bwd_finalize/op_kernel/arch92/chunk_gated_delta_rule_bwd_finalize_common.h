@@ -13,6 +13,11 @@ constexpr int64_t K_SIZE_128 = 128;
 constexpr int64_t V_SIZE_128 = 128;
 constexpr int64_t UB_ALIGN_BYTES = 32;
 
+__aicore__ inline bool IsSplitGva(const ChunkGatedDeltaRuleBwdFinalizeTilingData &t)
+{
+    return t.headRatio > 1 && t.taskGroupSize == 1;
+}
+
 struct ChunkInfo {
     // 定长模式使用 bIdx 和 batch 内 tokenStart；变长模式的 tokenStart 已经是
     // packed T 上的全局偏移，因此 bIdx 固定为 0。
@@ -53,6 +58,27 @@ __aicore__ inline void GetChunkInfo(
         return;
     }
 
+    // The host enables these paths only after inspecting the actual ValueDepend metadata.
+    if (tiling.chunkNumForT > 0) {
+        const int64_t seq = chunkTaskIdx / tiling.chunkNumForT;
+        const int64_t local = chunkTaskIdx % tiling.chunkNumForT;
+        const int64_t length = tiling.T / tiling.seqNum;
+        info.bIdx = 0;
+        info.tokenStart = seq * length + local * tiling.chunkSize;
+        info.chunkLen = Min(tiling.chunkSize, length - local * tiling.chunkSize);
+        info.stateChunkIdx = chunkTaskIdx;
+        info.valid = seq < tiling.seqNum && info.chunkLen > 0;
+        return;
+    }
+    if (tiling.chunkNumForT == -1) {
+        info.bIdx = 0;
+        info.tokenStart = chunkTaskIdx * tiling.chunkSize;
+        info.chunkLen = Min(tiling.chunkSize, tiling.T - info.tokenStart);
+        info.stateChunkIdx = chunkTaskIdx;
+        info.valid = info.chunkLen > 0;
+        return;
+    }
+
     if (cuSeqlens == nullptr || chunkIndices == nullptr) {
         return;
     }
@@ -77,15 +103,18 @@ __aicore__ inline void GetChunkInfo(
     info.valid = seqStart >= 0 && seqEnd <= tiling.T && tokenStart >= seqStart && info.chunkLen > 0;
 }
 
+template <uint32_t CG = 3>
 __aicore__ inline int64_t GetWorkspaceHeadOffset(
     int64_t coreIdx, int64_t windowSerial, int64_t headOffset)
 {
-    return (coreIdx * WORKSPACE_BUFFER_COUNT +
-        (windowSerial % WINDOW_COUNT) * HEAD_COUNT + headOffset) * VECTOR_ELEMS;
+    using P = FinalizePolicy<CG>;
+    return (coreIdx * P::WORKSPACE_BUFFER_COUNT +
+        (windowSerial % P::WINDOW_COUNT) * P::HEAD_COUNT + headOffset) * VECTOR_ELEMS;
 }
+template <uint32_t CG = 3>
 __aicore__ inline uint32_t NextSlot(uint32_t slot)
 {
-    return (slot + 1U) % SLOT_COUNT;
+    return (slot + 1U) % CG;
 }
 template <pipe_t Pipe>
 __aicore__ inline void SetReady(FinalizeCvFlag flag)

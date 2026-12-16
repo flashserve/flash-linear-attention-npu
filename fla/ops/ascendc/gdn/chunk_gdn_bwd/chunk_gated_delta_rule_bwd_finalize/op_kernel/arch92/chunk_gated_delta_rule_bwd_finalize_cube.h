@@ -12,8 +12,14 @@
 
 namespace GDN::FinalizeArch92 {
 
-template <typename DT>
+template <typename DT, uint32_t CG = 3>
 class ChunkGatedDeltaRuleBwdFinalizeCube {
+    using Policy = FinalizePolicy<CG>;
+    using UB = typename Policy::UB;
+    using L1 = typename Policy::L1;
+    static constexpr uint32_t HEAD_COUNT = CG;
+    static constexpr uint32_t SLOT_COUNT = CG;
+    static constexpr uint32_t L1_EVENT_COUNT = Policy::L1_EVENT_COUNT;
 public:
     __aicore__ inline void Init(
         GM_ADDR q, GM_ADDR k, GM_ADDR vNew, GM_ADDR dO, GM_ADDR du, GM_ADDR h, GM_ADDR dh, GM_ADDR a,
@@ -54,7 +60,7 @@ public:
 
     __aicore__ inline void Process()
     {
-        if (tiling_->headRatio > HEAD_COUNT) {
+        if (!IsSplitGva(*tiling_) && tiling_->headRatio > HEAD_COUNT) {
             ProcessImpl<true>();
         } else {
             ProcessImpl<false>();
@@ -71,10 +77,10 @@ public:
             inputFixToMte2_[slot] = eventPipe.AllocEventID<AscendC::HardEvent::FIX_MTE2>();
         }
         // Two resident-event groups and two L0 slots.
-        for (uint32_t i = 0; i < 6; ++i) {
+        for (uint32_t i = 0; i < L1_EVENT_COUNT; ++i) {
             MTE1_MTE2Events_[i] = eventPipe.AllocEventID<AscendC::HardEvent::MTE1_MTE2>();
         }
-        for (uint32_t i = 0; i < 6; ++i) {
+        for (uint32_t i = 0; i < L1_EVENT_COUNT; ++i) {
             MTE2_MTE1Events_[i] = eventPipe.AllocEventID<AscendC::HardEvent::MTE2_MTE1>();
         }
         for (uint32_t i = 0; i < HEAD_COUNT; ++i) {
@@ -295,10 +301,10 @@ public:
         for (eventIndex = 0; eventIndex < L0_SLOT_COUNT; ++eventIndex) {
             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(FIX_MEvents_[eventIndex]);
         }
-        for (uint32_t i = 0; i < 6; ++i) {
+        for (uint32_t i = 0; i < L1_EVENT_COUNT; ++i) {
             eventPipe.ReleaseEventID<AscendC::HardEvent::MTE1_MTE2>(MTE1_MTE2Events_[i]);
         }
-        for (uint32_t i = 0; i < 6; ++i) {
+        for (uint32_t i = 0; i < L1_EVENT_COUNT; ++i) {
             eventPipe.ReleaseEventID<AscendC::HardEvent::MTE2_MTE1>(MTE2_MTE1Events_[i]);
         }
         for (uint32_t i = 0; i < HEAD_COUNT; ++i) {
@@ -421,12 +427,12 @@ private:
     static constexpr auto UB_DVB_LAYOUT = tla::MakeLayout<DT, LayoutRowMajor>(
         tla::Int<CHUNK_SIZE_64>{}, tla::Int<V_SIZE_128>{});
 
-    static_assert(UB_TOTAL_BYTES <= ArchTag::UB_SIZE);
-    static_assert(L1_TOTAL_BYTES <= ArchTag::L1_SIZE);
+    static_assert(Policy::UB_TOTAL_BYTES <= ArchTag::UB_SIZE);
+    static_assert(Policy::L1_TOTAL_BYTES <= ArchTag::L1_SIZE);
     static_assert(L0_A_BYTES * L0_SLOT_COUNT <= ArchTag::L0A_SIZE);
     static_assert(L0_B_BYTES * L0_SLOT_COUNT <= ArchTag::L0B_SIZE);
     static_assert(L0_C_BYTES * L0_SLOT_COUNT <= ArchTag::L0C_SIZE);
-    static_assert(L1_DW0_OFFSET + HEAD_COUNT * VECTOR_BYTES == L1_TOTAL_BYTES);
+    static_assert(L1_DW0_OFFSET + HEAD_COUNT * VECTOR_BYTES == Policy::L1_TOTAL_BYTES);
     static_assert(UB_DAU_OFFSET + HEAD_COUNT * MATRIX_BYTES == UB::KBG);
 
     __aicore__ inline void ProcessStage1Head(
@@ -1546,12 +1552,12 @@ private:
 
     __aicore__ inline int64_t WorkspaceHeadOffset(int64_t headOffset) const
     {
-        return GetWorkspaceHeadOffset(coreIdx_, workspaceGroupRound_, headOffset);
+        return GetWorkspaceHeadOffset<CG>(coreIdx_, workspaceGroupRound_, headOffset);
     }
 
     AscendC::TEventID inputFixToMte2_[HEAD_COUNT];
-    AscendC::TEventID MTE1_MTE2Events_[6];
-    AscendC::TEventID MTE2_MTE1Events_[6];
+    AscendC::TEventID MTE1_MTE2Events_[L1_EVENT_COUNT];
+    AscendC::TEventID MTE2_MTE1Events_[L1_EVENT_COUNT];
     AscendC::TEventID FIX_MTE1Events_[HEAD_COUNT];
     AscendC::TEventID FIX_MEvents_[L0_SLOT_COUNT];
     AscendC::TEventID M_MTE1Events_[2 * L0_SLOT_COUNT];
