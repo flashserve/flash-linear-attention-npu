@@ -1926,7 +1926,6 @@ def _chunk_kda_fwd_padded(q, k, v, g, beta, *, initial_state, dt_bias, state_v_f
         raise RuntimeError("npu_chunk_kda_fwd: small KV requires tensor q/k/v/g/beta")
     if not _is_kda_bwd_arch22(q):
         raise RuntimeError("npu_chunk_kda_fwd: small KV requires A2/A3")
-    _validate_kda_finite_scalars(options["scale"], options["lower_bound"])
     if q.dtype not in (torch.float16, torch.bfloat16) or k.dtype != q.dtype or v.dtype != q.dtype:
         raise RuntimeError("npu_chunk_kda_fwd: small KV requires matching FP16 or BF16 q/k/v")
     layout = _char_code("npu_chunk_kda_fwd", "layout", options["layout"])
@@ -1986,7 +1985,7 @@ def _chunk_kda_fwd_padded(q, k, v, g, beta, *, initial_state, dt_bias, state_v_f
             crop_state(h), initial_state)
 
 
-def _npu_chunk_kda_fwd_arch22(q, k, v, g, beta, scale, chunk_size=64, *,
+def _npu_chunk_kda_fwd_256(q, k, v, g, beta, scale, chunk_size=64, *,
                       layout="BSND", initial_state=None,
                       output_final_state=False, cu_seqlens=None,
                       chunk_indices=None, safe_gate=False, lower_bound=None,
@@ -2002,17 +2001,7 @@ def _npu_chunk_kda_fwd_arch22(q, k, v, g, beta, scale, chunk_size=64, *,
                       k_rstd_out=None, beta_eff_out=None):
     import torch
 
-    _validate_kda_finite_scalars(scale, -5.0 if lower_bound is None else float(lower_bound))
-    _validate_kda_aux_overlap(
-        (("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta),
-         ("A_log", A_log), ("dt_bias", dt_bias), ("initial_state", initial_state),
-         ("cu_seqlens", cu_seqlens), ("chunk_indices", chunk_indices)),
-        (("q_hat_out", q_hat_out), ("k_hat_out", k_hat_out),
-         ("q_rstd_out", q_rstd_out), ("k_rstd_out", k_rstd_out),
-         ("beta_eff_out", beta_eff_out)),
-    )
-
-    # The general path computes gate and beta in FP32. These promotions preserve every
+    # SL2 computes gate and beta in FP32. These promotions preserve every
     # input value; Q/K/V retain their caller-owned dtype and storage.
     if g.dtype in (torch.float16, torch.bfloat16):
         g = g.float()
@@ -2058,7 +2047,8 @@ def _npu_chunk_kda_fwd_base(q, k, v, g, beta, scale, chunk_size=64, *,
     ``disable_recompute`` is what makes `w`/`u`/`qg`/`kg`/`v_new` real outputs
     rather than null handles, and `chunk_indices` defaults to the canonical
     sequence-major list the kernel expects.  The trailing value is the caller's
-    own initial_state. The requested final state has separate storage.
+    own ``initial_state``, which the operator updates in place (the reference
+    API returns it the same way).
 
     ``epsilon`` / ``use_qk_l2norm_in_kernel`` / ``use_beta_sigmoid_in_kernel``
     / ``allow_neg_eigval`` / ``use_exp2`` 是组合入口的归一化与 gate 语义开关。
@@ -2166,15 +2156,14 @@ def _npu_chunk_kda_fwd_base(q, k, v, g, beta, scale, chunk_size=64, *,
                     "sequence-major order and requires cu_seqlens.")
     elif cu_seqlens and not chunk_indices:
         chunk_indices = _canonical_chunk_indices(cu_seqlens, chunk_size)
-    # Mixed-empty C64 batches use the general FP32-cache route on Arch22.
-    mixed = (cu_seqlens is not None and any(a == b for a, b in zip(cu_seqlens, cu_seqlens[1:])))
-    if int(chunk_size) == 64 and (mixed or g.dtype == torch.float16 or beta.dtype == torch.float16):
+    # Arch22 C64 accepts BF16/FP32 gates. Promote only the FP16 inputs.
+    if int(chunk_size) == 64 and (g.dtype == torch.float16 or beta.dtype == torch.float16):
         from ._kda_policy import _is_kda_bwd_arch22
 
         if _is_kda_bwd_arch22(q):
-            if g.dtype == torch.float16 or (mixed and g.dtype == torch.bfloat16):
+            if g.dtype == torch.float16:
                 g = g.float()
-            if beta.dtype == torch.float16 or (mixed and beta.dtype == torch.bfloat16):
+            if beta.dtype == torch.float16:
                 beta = beta.float()
 
     # chunk32 的 q/k/v 目标只保留 BF16；g/beta 的 BF16/FP32 原生组合由 host 处理。
@@ -2844,11 +2833,23 @@ def _kda_bwd_arch22_launch(args, optimized=False):
 
     bias_shape = None if args["dt_bias"] is None else args["dt_bias"].shape
     a = (_prepare_kda_bwd_optimized if optimized else _prepare_kda_bwd_arch22)(args)
+    cu_arg = a["cu_seqlens"]
+    ci_arg = a["chunk_indices"]
+    use_device_varlen = (
+        not optimized
+        and a["chunk_size"] == 32
+        and cu_arg is not None
+        and hasattr(cu_arg, "device")
+        and cu_arg.device.type != "cpu"
+    )
+    if not use_device_varlen:
+        cu_arg = _host_ints(cu_arg)
+        ci_arg = _host_ints(ci_arg)
     outputs = _op("npu_chunk_kda_bwd")(
         a["q"], a["k"], a["v"], a["beta"], a["gk"], a["Aqk"], a["Akk"],
         a["w"], a["qg"], a["kg"], a["v_new"], a["h"], a["d_o"],
         a["raw_g"], a["A_log"], a["dt_bias"],
-        _host_ints(a["cu_seqlens"]), _host_ints(a["chunk_indices"]),
+        cu_arg, ci_arg,
         a["scale"], a["chunk_size"], a["safe_gate"], a["use_gate_in_kernel"],
         a["lower_bound"], a["disable_recompute"], a["use_exp2"], a["state_v_first"],
         optimized, a["q_rstd"], a["k_rstd"], a["beta_eff"],

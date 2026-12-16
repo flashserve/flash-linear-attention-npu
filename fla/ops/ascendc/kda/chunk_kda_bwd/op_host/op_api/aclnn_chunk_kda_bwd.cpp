@@ -15,8 +15,14 @@
 #include "../../../../gdn/chunk_gdn_fwd/chunk_fwd_h/op_host/op_api/chunk_fwd_h.h"
 #include "../../../../gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd_h/op_host/op_api/chunk_gated_delta_rule_fwd_h.h"
 #include "../../../../gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_host/op_api/chunk_gated_delta_rule_bwd_dhu.h"
+#include "../../internal_ops/kda_fused32/op_host/op_api/kda_fused32.h"
 #include "aclnn_kernels/reshape.h"
 #include "aclnn_kernels/transpose.h"
+namespace l0op {
+const aclTensor *Add(const aclTensor *, const aclTensor *, aclOpExecutor *);
+const aclTensor *Mul(const aclTensor *, const aclTensor *, aclOpExecutor *);
+const aclTensor *ReduceSumOp(const aclTensor *, const aclIntArray *, bool, aclOpExecutor *);
+}
 #endif
 
 #include <initializer_list>
@@ -238,12 +244,13 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
     const bool grouped = validRank && qRouteShape.GetDim(qRstdOptional ? qRouteShape.GetDimNum() - 3 : headAxis)
         != vRouteShape.GetDim(headAxis);
     const bool isGeneralRoute = validRank && (
+        chunkSize == 32 ||
         (qRouteDim == 256 && vRouteDim == 256) ||
         IsSmallKdaShape(qRouteDim, vRouteDim) ||
         (qRouteDim == 64 && vRouteDim == 64) ||
         (qRouteDim == 128 && vRouteDim == 128 && (hasBoundaryState || !useGateInKernel || hasFp16Input ||
                                                          aqk->GetDataType() == DataType::DT_FLOAT ||
-                                                         !safeGate || !aLogOptional || stateVFirst || grouped)));
+                                                         !safeGate || !aLogOptional || stateVFirst || grouped || !useExp2)));
     if (isGeneralRoute) {
         return GeneralChunkKdaBwdGetWorkspaceSize(q,k,v,beta,gk,aqk,akk,wOptional,qgOptional,kgOptional,vNewOptional,hOptional,dO,
             rawGOptional,aLogOptional,dtBiasOptional,initialStateOptional,dhtOptional,cuSeqlensOptional,chunkIndicesOptional,
@@ -872,6 +879,72 @@ extern "C" aclnnStatus aclnnChunkKdaBwd(
     aclrtStream stream)
 {
     L2_DFX_PHASE_2(aclnnChunkKdaBwd);
+    const aclnnStatus runRet = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
+    if (runRet != ACLNN_SUCCESS) {
+        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: operator launch failed, rc=%d", __func__,
+                               static_cast<int>(runRet));
+        return runRet;
+    }
+    return ACLNN_SUCCESS;
+}
+
+extern "C" aclnnStatus aclnnChunkKdaBwdDeviceVarlenGetWorkspaceSize(
+    const aclTensor *q, const aclTensor *k, const aclTensor *v,
+    const aclTensor *beta, const aclTensor *gk,
+    const aclTensor *aqk, const aclTensor *akk,
+    const aclTensor *wOptional, const aclTensor *qgOptional,
+    const aclTensor *kgOptional, const aclTensor *vNewOptional,
+    const aclTensor *hOptional, const aclTensor *dO,
+    const aclTensor *rawGOptional, const aclTensor *aLogOptional,
+    const aclTensor *dtBiasOptional, const aclTensor *initialStateOptional,
+    const aclTensor *dhtOptional,
+    const aclTensor *cuSeqlensOptional,
+    const aclTensor *chunkIndicesOptional,
+    double scale, int64_t chunkSize, bool safeGate,
+    bool useGateInKernel, double lowerBound,
+    bool disableRecompute, bool useExp2, bool stateVFirst,
+    const aclTensor *qRstdOptional, const aclTensor *kRstdOptional,
+    const aclTensor *betaEffOptional, const char *layout,
+    bool useBetaSigmoidInKernel, bool allowNegEigval,
+    const aclTensor *dqOut, const aclTensor *dkOut,
+    const aclTensor *dvOut, const aclTensor *dbOut,
+    const aclTensor *dgOut, const aclTensor *dh0OutOptional,
+    const aclTensor *dAOutOptional, const aclTensor *dBiasOutOptional,
+    uint64_t *workspaceSize, aclOpExecutor **executor)
+{
+    (void)chunkIndicesOptional;
+    if (workspaceSize == nullptr || executor == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, workspaceSize == nullptr ? "workspaceSize" : "executor");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if ((qRstdOptional == nullptr) != (kRstdOptional == nullptr)) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, qRstdOptional == nullptr ? "q_rstd" : "k_rstd");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+#ifdef KDA_BWD_STAGES_ARCH22
+    if (chunkSize == 32 && cuSeqlensOptional != nullptr) {
+        return RunKdaFused32Backward(
+            q, k, v, beta, gk, aqk, akk, wOptional, qgOptional, kgOptional,
+            vNewOptional, hOptional, dO, rawGOptional, aLogOptional, dtBiasOptional,
+            initialStateOptional, dhtOptional, nullptr, nullptr, scale, safeGate,
+            useGateInKernel, lowerBound, disableRecompute, useExp2, stateVFirst,
+            qRstdOptional, kRstdOptional, betaEffOptional, layout,
+            useBetaSigmoidInKernel, allowNegEigval, dqOut, dkOut, dvOut, dbOut,
+            dgOut, dh0OutOptional, dAOutOptional, dBiasOutOptional, workspaceSize,
+            executor, cuSeqlensOptional);
+    }
+#endif
+    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+        OP_NAME, "chunk_size,cu_seqlens",
+        "device-side varlen backward currently requires A2/A3 with chunk_size=32 and non-null cu_seqlens");
+    return ACLNN_ERR_PARAM_INVALID;
+}
+
+extern "C" aclnnStatus aclnnChunkKdaBwdDeviceVarlen(
+    void *workspace, uint64_t workspaceSize, aclOpExecutor *executor,
+    aclrtStream stream)
+{
+    L2_DFX_PHASE_2(aclnnChunkKdaBwdDeviceVarlen);
     const aclnnStatus runRet = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
     if (runRet != ACLNN_SUCCESS) {
         OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: operator launch failed, rc=%d", __func__,
