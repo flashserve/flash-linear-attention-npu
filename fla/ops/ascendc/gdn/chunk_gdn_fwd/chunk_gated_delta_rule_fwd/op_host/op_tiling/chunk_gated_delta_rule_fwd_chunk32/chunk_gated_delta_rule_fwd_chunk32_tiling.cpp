@@ -147,7 +147,7 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
         return ge::GRAPH_FAILED;
     }
     // A caller-owned contiguous o can arrive with its storage collapsed to
-    // numel. The logical BNSD layout is already checked in ACLNN.
+    // numel. The logical BSND layout is already checked in ACLNN.
     uint64_t numel = headTasks;
     if (tokens > 0 && numel > UINT64_MAX / static_cast<uint64_t>(tokens)) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
@@ -173,7 +173,7 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
                     !IsShape(vShape, {batch, valueHeads, tokens, valueDim}) ||
                     !IsShape(betaShape, {batch, valueHeads, tokens}) ||
                     !IsShape(gShape, {batch, valueHeads, tokens}) ||
-                    !(IsShape(oShape, {batch, valueHeads, tokens, valueDim}) || oFlat)) {
+                    !(IsShape(oShape, {batch, tokens, valueHeads, valueDim}) || oFlat)) {
         OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
                     OP_NAME, "k,v,beta,g,o", "storage shape mismatch",
                     "Chunk32 input or output storage shape is invalid");
