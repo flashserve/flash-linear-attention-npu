@@ -56,13 +56,11 @@ def check_step(host, args, lengths):
 
 
 @pytest.mark.parametrize("lengths,heads,layout", [
-    ([4], 1, "BSH"), ([63, 2], 2, "TH"), ([4] * 30, 12, "TH"),
-    ([4] * 33, 3, "TH"), ([4] * 65, 3, "BSH"),
-    ([4] * 15 + [5, 3] + [4] * 13, 12, "TH"),
-    ([1, 64, 2], 5, "TH"), ([255], 3, "TH"), ([257], 3, "TH"),
-    ([3] * 40, 8, "BSH"),
+    ([4] * 8, 6, "BSH"), ([63, 2], 6, "TH"), ([4] * 30, 12, "TH"),
+    ([32, 64, 32], 6, "TH"), ([32, 64, 32], 12, "TH"),
+    ([4] * 8, 96, "BSH"), ([1] * 32, 96, "TH"),
     ([4] * 65, 6, "TH"), ([4] * 96, 6, "BSH"),
-    ([17] * 4, 8, "TH"),
+    ([17] * 4, 6, "TH"),
 ])
 @pytest.mark.parametrize("algorithm", [0, 1])
 def test_mx_qkv(lengths, heads, layout, algorithm):
@@ -73,7 +71,7 @@ def test_mx_qkv(lengths, heads, layout, algorithm):
     if large_pool:
         spec["slots"] = 492
     host = build_inputs(spec)
-    if heads == 8 and lengths == [17] * 4:
+    if heads == 6 and lengths == [17] * 4:
         # Isolate the cross-tile schedule. One product per decay-A output makes its
         # BF16 rounding independent of the CPU and Cube accumulation orders.
         weight = host["decay_projection_a_weight"]
@@ -100,10 +98,10 @@ def test_mx_qkv(lengths, heads, layout, algorithm):
         check_step(host, args, lengths)
 
 
-@pytest.mark.parametrize("hidden,lengths,algorithm", [(4096, [4, 4], 0), (4160, [63, 2], 1), (7168, [1], 0)])
-def test_hidden_width(hidden, lengths, algorithm):
-    host = build_inputs(dict(name="width", lengths=lengths, heads=2, layout="TH", conv="flat", seed=17,
-                             hidden=hidden, qkv_scale_alg=algorithm))
+@pytest.mark.parametrize("heads,lengths,algorithm", [(6, [4, 4], 0), (12, [4] * 8, 1), (96, [1], 0)])
+def test_hidden_width(heads, lengths, algorithm):
+    host = build_inputs(dict(name="width", lengths=lengths, heads=heads, layout="TH", conv="flat", seed=17,
+                             hidden=7168, qkv_scale_alg=algorithm))
     check_step(host, device_inputs(host, torch.device("npu", torch.npu.current_device())), lengths)
 
 
@@ -111,7 +109,7 @@ def test_cross_tile_carry_is_deterministic():
     from fla_npu.ops.ascendc import npu_mega_recurrent_kda, npu_mega_recurrent_kda_metadata
 
     # Rows 128..191 consume one request's carry and publish a different request's carry.
-    lengths = [3, 187, 7, 1, 66, 129, 3]
+    lengths = [3, 175, 7, 1, 66, 129, 3]
     host = build_inputs(dict(name="carry", lengths=lengths, heads=12, layout="TH", conv="flat",
                              slots=8, seed=17, qkv_scale_alg=0))
     device = torch.device("npu", torch.npu.current_device())
@@ -134,18 +132,18 @@ def test_cross_tile_carry_is_deterministic():
 def test_scale_zero_and_bf16_subnormal(algorithm):
     from fla_npu.ops.ascendc import npu_mega_recurrent_kda
 
-    host = build_inputs(dict(name="zero_scale", lengths=[4], heads=1, layout="BSH", conv="flat", seed=23))
+    host = build_inputs(dict(name="zero_scale", lengths=[4], heads=6, layout="BSH", conv="flat", seed=23))
     raw = host["hidden_states"].view(torch.int16).reshape(4, 7168)
     raw.zero_()
     raw[1:, :32] = torch.arange(32, dtype=torch.int16) + torch.tensor([[0], [128], [896]])
     dev = torch.device("npu", torch.npu.current_device())
     args = {k: to_device(v, dev) for k, v in host.items()}
     args["a_log"] = args.pop("A_log")
-    w = torch.zeros(1, 7168, 384)
-    c = torch.arange(384)
+    w = torch.zeros(1, 7168, 2304)
+    c = torch.arange(2304)
     w[0, c % 32, c] = 1
     args["qkv_projection_weight"] = torch_npu.npu_format_cast(w.to(torch.float8_e4m3fn).to(dev), 29)
-    sw = torch.full((1, 112, 384, 2), 127, dtype=torch.uint8)
+    sw = torch.full((1, 112, 2304, 2), 127, dtype=torch.uint8)
     sw[0, 0, :, 0] = 247
     args.update(qkv_projection_weight_scale=sw.to(dev), qkv_scale_alg=algorithm)
     codes, sx = torch_npu.npu_dynamic_mx_quant(
@@ -162,7 +160,7 @@ def test_scale_zero_and_bf16_subnormal(algorithm):
 
 @pytest.fixture(scope="module")
 def mx_inputs():
-    host = build_inputs(dict(name="invalid_mx", lengths=[2], heads=1, layout="TH", conv="flat", seed=19,
+    host = build_inputs(dict(name="invalid_mx", lengths=[2], heads=6, layout="TH", conv="flat", seed=19,
                              qkv_scale_alg=0))
     return device_inputs(host, torch.device("npu", torch.npu.current_device()))
 
@@ -178,7 +176,7 @@ def test_invalid_mx_inputs(mx_inputs, invalid):
     if invalid == "missing_scale":
         args.pop("qkv_projection_weight_scale")
     elif invalid == "bf16_with_scale":
-        args["qkv_projection_weight"] = torch.empty((384, 7168), dtype=torch.bfloat16, device=w.device)
+        args["qkv_projection_weight"] = torch.empty((2304, 7168), dtype=torch.bfloat16, device=w.device)
     elif invalid == "plain_weight":
         args["qkv_projection_weight"] = torch_npu.npu_format_cast(w, 2)
     elif invalid == "packed_scale":

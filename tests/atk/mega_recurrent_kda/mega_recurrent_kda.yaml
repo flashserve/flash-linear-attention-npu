@@ -47,6 +47,6 @@ inputs:
       values: [non_param]
     ranges:
       valid:
-        values: ['{"op":"mega_recurrent_kda","name":"single","heads":1,"lengths":[1],"conv":"shared","layout":"BSH","seed":0}']
+        values: ['{"op":"mega_recurrent_kda","name":"n6_t16_s4","heads":6,"lengths":[4,4,4,4],"conv":"shared","layout":"BSH","seed":0}']
       invalid:
         values: []

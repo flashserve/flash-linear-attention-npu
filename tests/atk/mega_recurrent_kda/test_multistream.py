@@ -24,7 +24,7 @@ def test_independent_streams_match_serial(quantized, lengths, graph_mode):
     args, initial, references, checkpoints = [], [], [], []
     with torch.inference_mode():
         for i in range(2):
-            spec = dict(name="streams", lengths=lengths, heads=6, hidden=4160,
+            spec = dict(name="streams", lengths=lengths, heads=6, hidden=7168,
                         layout="TH", conv="flat", seed=17+i)
             if quantized and a5:
                 spec["qkv_scale_alg"] = i

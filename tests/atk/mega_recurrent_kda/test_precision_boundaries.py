@@ -1,4 +1,4 @@
-"""Precision regressions for the public MegaRecurrentKda operator."""
+"""Precision regressions for the public MegaRecurrentKda operator (locked model whitelist)."""
 
 import pytest
 import torch
@@ -10,13 +10,13 @@ from executor_mega_recurrent_kda import build_inputs, device_inputs, expected_ou
 @pytest.mark.parametrize(
     "lengths,heads,layout,output,atol,rtol",
     [
-        ([1], 7, "BSH", 4, 1.53e-5, 9.77e-4),
-        ([63, 63], 24, "TH", 3, 1.95e-3, 1.95e-3),
-        ([3] * 40, 8, "BSH", 3, 1.95e-3, 1.95e-3),
-        ([3] * 22, 8, "TH", 4, 1.53e-5, 9.77e-4),
-        ([63, 65, 62, 67, 64, 3, 61], 3, "TH", 2, 1.53e-5, 9.77e-4),
-        ([31] * 8 + [8, 1], 8, "TH", 0, 1.56e-2, 1.56e-2),
-        ([16, 48, 4], 8, "TH", 0, 1.56e-2, 1.56e-2),
+        ([1], 6, "BSH", 4, 1.53e-5, 9.77e-4),
+        ([63, 63], 12, "TH", 3, 1.95e-3, 1.95e-3),
+        ([3] * 40, 6, "BSH", 3, 1.95e-3, 1.95e-3),
+        ([3] * 22, 12, "TH", 4, 1.53e-5, 9.77e-4),
+        ([63, 65, 62, 67, 64, 3, 60], 6, "TH", 2, 1.53e-5, 9.77e-4),
+        ([31] * 8 + [8, 1], 6, "TH", 0, 1.56e-2, 1.56e-2),
+        ([16, 48, 4], 12, "TH", 0, 1.56e-2, 1.56e-2),
     ],
 )
 def test_projection_and_history_handoff(lengths, heads, layout, output, atol, rtol):
@@ -51,6 +51,23 @@ def test_projection_and_history_handoff(lengths, heads, layout, output, atol, rt
         previous = result
 
 
+@pytest.mark.parametrize("lengths,heads", [([0, 16, 0, 16, 0], 6), ([0, 12, 0, 20, 0, 0], 12), ([0, 8, 0, 8, 0], 96)])
+def test_empty_seq_zero_slot_clean(lengths, heads):
+    from fla_npu.ops.ascendc import npu_mega_recurrent_kda
+
+    host = build_inputs(dict(name="empty_slot", lengths=lengths, heads=heads, layout="TH", conv="flat", seed=17))
+    args = device_inputs(host, torch.device("npu", torch.npu.current_device()))
+    before_ckpt = args["checkpoint_state"].cpu().clone()
+    before_pools = {k: args[k].cpu().clone() for k in ("conv_state", "replay_u", "replay_k", "replay_decay")}
+    outputs = npu_mega_recurrent_kda(**args)
+    torch.npu.synchronize()
+    assert torch.equal(args["checkpoint_state"].cpu(), before_ckpt)
+    for slot, L in zip(host["state_indices"].tolist(), lengths):
+        if L == 0:
+            for idx, k in enumerate(("conv_state", "replay_u", "replay_k", "replay_decay"), start=1):
+                assert torch.equal(outputs[idx][slot].cpu(), before_pools[k][slot])
+
+
 @pytest.mark.parametrize("lengths,layout", [([4, 4], "BSH"), ([63, 4], "TH")])
 def test_arch22_zero_correction(lengths, layout):
     from fla_npu.ops.ascendc import npu_mega_recurrent_kda
@@ -58,7 +75,7 @@ def test_arch22_zero_correction(lengths, layout):
     chip = torch.npu.get_device_name()
     if not chip.startswith(("Ascend910B", "Ascend910_93")):
         pytest.skip("Checks the Atlas A2/A3 replay representation")
-    host = build_inputs(dict(name="zero", lengths=lengths, heads=3, layout=layout, conv="flat", seed=0))
+    host = build_inputs(dict(name="zero", lengths=lengths, heads=6, layout=layout, conv="flat", seed=0))
     host["hidden_states"].fill_(-0.0)
     host["conv_state"].zero_()
     host["checkpoint_state"].fill_(-0.0)
@@ -71,14 +88,13 @@ def test_arch22_zero_correction(lengths, layout):
         assert torch.count_nonzero(active.view(torch.int32)).item() == 0
 
 
-@pytest.mark.parametrize("hidden,lengths,layout", [
-    (4096, [4, 4], "BSH"), (4097, [4, 4], "BSH"), (17, [63, 2], "TH"), (1, [2], "BSH"),
-    (4112, [63, 2], "TH"), (7168, [2], "BSH"),
+@pytest.mark.parametrize("heads,lengths,layout", [
+    (6, [4, 4], "BSH"), (12, [4] * 8, "TH"), (96, [4, 4], "TH"),
 ])
-def test_hidden_width(hidden, lengths, layout):
+def test_whitelist_model_geometries(heads, lengths, layout):
     from fla_npu.ops.ascendc import npu_mega_recurrent_kda
 
-    host = build_inputs(dict(name="width", hidden=hidden, lengths=lengths, heads=2, layout=layout, conv="flat", seed=17))
+    host = build_inputs(dict(name="width", hidden=7168, lengths=lengths, heads=heads, layout=layout, conv="flat", seed=17))
     args = device_inputs(host, torch.device("npu", torch.npu.current_device()))
     outputs = npu_mega_recurrent_kda(**args)
     assert outputs[0].shape == args["hidden_states"].shape

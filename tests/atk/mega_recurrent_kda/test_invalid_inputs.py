@@ -29,7 +29,7 @@ from executor_mega_recurrent_kda import build_inputs, to_device
 def test_invalid_inputs_preserve_state(invalid):
     from fla_npu.ops.ascendc import npu_mega_recurrent_kda
 
-    host = build_inputs(dict(lengths=[2, 1], heads=1, layout="TH", name="invalid", conv="shared", seed=0))
+    host = build_inputs(dict(lengths=[2, 1], heads=6, layout="TH", name="invalid", conv="shared", seed=0))
     if invalid == "duplicate_slot":
         host["state_indices"][1] = host["state_indices"][0]
     elif invalid == "slot_outside_pool":
@@ -64,3 +64,20 @@ def test_invalid_inputs_preserve_state(invalid):
         npu_mega_recurrent_kda(**args)
         torch.npu.synchronize()
     assert all(torch.equal(args[k].detach().cpu(), old) for k, old in before.items())
+
+
+@pytest.mark.parametrize("bad_kind", ["bad_heads_8", "bad_tokens_385", "bad_hidden_4096"])
+def test_whitelist_bounds_interception(bad_kind):
+    from fla_npu.ops.ascendc import npu_mega_recurrent_kda
+
+    if bad_kind == "bad_heads_8":
+        host = build_inputs(dict(lengths=[4, 4], heads=8, layout="TH", name="inv_h", conv="flat", seed=0))
+    elif bad_kind == "bad_tokens_385":
+        host = build_inputs(dict(lengths=[385], heads=6, layout="TH", name="inv_t", conv="flat", seed=0))
+    else:
+        host = build_inputs(dict(lengths=[4, 4], heads=6, hidden=4096, layout="TH", name="inv_d", conv="flat", seed=0))
+    device = torch.device("npu", torch.npu.current_device())
+    args = {k: to_device(v, device) for k, v in host.items()}
+    args["a_log"] = args.pop("A_log")
+    with pytest.raises((ValueError, RuntimeError)):
+        npu_mega_recurrent_kda(**args)

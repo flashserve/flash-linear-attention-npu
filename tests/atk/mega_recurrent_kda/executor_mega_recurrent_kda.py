@@ -27,7 +27,7 @@ def expected_outputs(inputs):
 
 def build_inputs(spec):
     lengths = spec["lengths"]
-    batch, sequence, heads = len(lengths), max(lengths), spec["heads"]
+    batch, sequence, heads = len(lengths), max(max(lengths), 1), spec["heads"]
     slots = spec.get("slots", batch if spec["name"].startswith("main") else batch + 1)
     inputs, hidden, _ = _make_case(
         batch, sequence, heads, slots, spec["conv"], seed=spec["seed"], hidden=spec.get("hidden", 7168)

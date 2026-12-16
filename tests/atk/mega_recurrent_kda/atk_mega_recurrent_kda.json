@@ -1,731 +1,470 @@
 [
- {
-  "id": 0,
-  "default_seed": 0,
-  "name": "mega_recurrent_kda_single",
-  "aclnn_name": null,
-  "triton_name": null,
-  "kernel_name": null,
-  "version": "v2.1",
-  "expected_error_msg": null,
-  "api": "pytorch",
-  "api_type": "executor_mega_recurrent_kda",
-  "aclnn_api_type": "aclnn_function",
-  "triton_api_type": "triton_function",
-  "fusion_api_type": "fusion_function",
-  "fusion_mode": null,
-  "dist_api_type": "dist_function",
-  "kernel_api_type": "kernel_function",
-  "backward": false,
-  "standard": {
-   "acc": "mixed_tolerance_bm",
-   "perf": "not_key",
-   "mem": 1.1
+  {
+    "id": 0,
+    "default_seed": 0,
+    "name": "mega_recurrent_kda_n6_t16_bsh",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_mega_recurrent_kda",
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "low_precision_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "fp32_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "fp32",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"n6_t16_bsh\",\"lengths\":[4,4,4,4],\"heads\":6,\"layout\":\"BSH\",\"conv\":\"shared\",\"seed\":0}",
+        "backward": false
+      }
+    ]
   },
-  "outputs": null,
-  "inputs": [
-   {
-    "name": "low_precision_marker",
-    "type": "tensor",
-    "required": true,
-    "dtype": "bf16",
-    "shape": [
-     1
-    ],
-    "range_values": [
-     0,
-     0
-    ],
-    "backward": true,
-    "align_32B": null,
-    "outlier_values": null
-   },
-   {
-    "name": "fp32_marker",
-    "type": "tensor",
-    "required": true,
-    "dtype": "fp32",
-    "shape": [
-     1
-    ],
-    "range_values": [
-     0,
-     0
-    ],
-    "backward": true,
-    "align_32B": null,
-    "outlier_values": null
-   },
-   {
-    "name": "case_spec",
-    "type": "attr",
-    "required": true,
-    "dtype": "non_param",
-    "shape": null,
-    "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"single\",\"lengths\":[1],\"heads\":1,\"layout\":\"BSH\",\"conv\":\"shared\",\"seed\":0}",
-    "backward": false,
-    "align_32B": null,
-    "outlier_values": null
-   }
-  ],
-  "acl_json": "",
-  "method_inputs": null,
-  "tensor_input": null,
-  "compute_times": null,
-  "save_name": null,
-  "uuid": null,
-  "downloaded": false,
-  "is_boundary": false,
-  "xrun_cs_name": null,
-  "xrun_data": null,
-  "strategy": null
- },
- {
-  "id": 1,
-  "default_seed": 0,
-  "name": "mega_recurrent_kda_ragged",
-  "aclnn_name": null,
-  "triton_name": null,
-  "kernel_name": null,
-  "version": "v2.1",
-  "expected_error_msg": null,
-  "api": "pytorch",
-  "api_type": "executor_mega_recurrent_kda",
-  "aclnn_api_type": "aclnn_function",
-  "triton_api_type": "triton_function",
-  "fusion_api_type": "fusion_function",
-  "fusion_mode": null,
-  "dist_api_type": "dist_function",
-  "kernel_api_type": "kernel_function",
-  "backward": false,
-  "standard": {
-   "acc": "mixed_tolerance_bm",
-   "perf": "not_key",
-   "mem": 1.1
+  {
+    "id": 1,
+    "default_seed": 0,
+    "name": "mega_recurrent_kda_n6_ragged",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_mega_recurrent_kda",
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "low_precision_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "fp32_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "fp32",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"n6_ragged\",\"lengths\":[1,2,3,4],\"heads\":6,\"layout\":\"TH\",\"conv\":\"per_head\",\"seed\":0}",
+        "backward": false
+      }
+    ]
   },
-  "outputs": null,
-  "inputs": [
-   {
-    "name": "low_precision_marker",
-    "type": "tensor",
-    "required": true,
-    "dtype": "bf16",
-    "shape": [
-     1
-    ],
-    "range_values": [
-     0,
-     0
-    ],
-    "backward": true,
-    "align_32B": null,
-    "outlier_values": null
-   },
-   {
-    "name": "fp32_marker",
-    "type": "tensor",
-    "required": true,
-    "dtype": "fp32",
-    "shape": [
-     1
-    ],
-    "range_values": [
-     0,
-     0
-    ],
-    "backward": true,
-    "align_32B": null,
-    "outlier_values": null
-   },
-   {
-    "name": "case_spec",
-    "type": "attr",
-    "required": true,
-    "dtype": "non_param",
-    "shape": null,
-    "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"ragged\",\"lengths\":[1,2,3,4],\"heads\":3,\"layout\":\"TH\",\"conv\":\"per_head\",\"seed\":0}",
-    "backward": false,
-    "align_32B": null,
-    "outlier_values": null
-   }
-  ],
-  "acl_json": "",
-  "method_inputs": null,
-  "tensor_input": null,
-  "compute_times": null,
-  "save_name": null,
-  "uuid": null,
-  "downloaded": false,
-  "is_boundary": false,
-  "xrun_cs_name": null,
-  "xrun_data": null,
-  "strategy": null
- },
- {
-  "id": 2,
-  "default_seed": 0,
-  "name": "mega_recurrent_kda_cross",
-  "aclnn_name": null,
-  "triton_name": null,
-  "kernel_name": null,
-  "version": "v2.1",
-  "expected_error_msg": null,
-  "api": "pytorch",
-  "api_type": "executor_mega_recurrent_kda",
-  "aclnn_api_type": "aclnn_function",
-  "triton_api_type": "triton_function",
-  "fusion_api_type": "fusion_function",
-  "fusion_mode": null,
-  "dist_api_type": "dist_function",
-  "kernel_api_type": "kernel_function",
-  "backward": false,
-  "standard": {
-   "acc": "mixed_tolerance_bm",
-   "perf": "not_key",
-   "mem": 1.1
+  {
+    "id": 2,
+    "default_seed": 0,
+    "name": "mega_recurrent_kda_cross",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_mega_recurrent_kda",
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "low_precision_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "fp32_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "fp32",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"cross\",\"lengths\":[63,4],\"heads\":6,\"layout\":\"TH\",\"conv\":\"per_head\",\"seed\":0}",
+        "backward": false
+      }
+    ]
   },
-  "outputs": null,
-  "inputs": [
-   {
-    "name": "low_precision_marker",
-    "type": "tensor",
-    "required": true,
-    "dtype": "bf16",
-    "shape": [
-     1
-    ],
-    "range_values": [
-     0,
-     0
-    ],
-    "backward": true,
-    "align_32B": null,
-    "outlier_values": null
-   },
-   {
-    "name": "fp32_marker",
-    "type": "tensor",
-    "required": true,
-    "dtype": "fp32",
-    "shape": [
-     1
-    ],
-    "range_values": [
-     0,
-     0
-    ],
-    "backward": true,
-    "align_32B": null,
-    "outlier_values": null
-   },
-   {
-    "name": "case_spec",
-    "type": "attr",
-    "required": true,
-    "dtype": "non_param",
-    "shape": null,
-    "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"cross\",\"lengths\":[63,4],\"heads\":3,\"layout\":\"TH\",\"conv\":\"per_head\",\"seed\":0}",
-    "backward": false,
-    "align_32B": null,
-    "outlier_values": null
-   }
-  ],
-  "acl_json": "",
-  "method_inputs": null,
-  "tensor_input": null,
-  "compute_times": null,
-  "save_name": null,
-  "uuid": null,
-  "downloaded": false,
-  "is_boundary": false,
-  "xrun_cs_name": null,
-  "xrun_data": null,
-  "strategy": null
- },
- {
-  "id": 3,
-  "default_seed": 0,
-  "name": "mega_recurrent_kda_long",
-  "aclnn_name": null,
-  "triton_name": null,
-  "kernel_name": null,
-  "version": "v2.1",
-  "expected_error_msg": null,
-  "api": "pytorch",
-  "api_type": "executor_mega_recurrent_kda",
-  "aclnn_api_type": "aclnn_function",
-  "triton_api_type": "triton_function",
-  "fusion_api_type": "fusion_function",
-  "fusion_mode": null,
-  "dist_api_type": "dist_function",
-  "kernel_api_type": "kernel_function",
-  "backward": false,
-  "standard": {
-   "acc": "mixed_tolerance_bm",
-   "perf": "not_key",
-   "mem": 1.1
+  {
+    "id": 3,
+    "default_seed": 0,
+    "name": "mega_recurrent_kda_n12_long_bsh",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_mega_recurrent_kda",
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "low_precision_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "fp32_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "fp32",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"n12_long_bsh\",\"lengths\":[129],\"heads\":12,\"layout\":\"BSH\",\"conv\":\"flat\",\"seed\":0}",
+        "backward": false
+      }
+    ]
   },
-  "outputs": null,
-  "inputs": [
-   {
-    "name": "low_precision_marker",
-    "type": "tensor",
-    "required": true,
-    "dtype": "bf16",
-    "shape": [
-     1
-    ],
-    "range_values": [
-     0,
-     0
-    ],
-    "backward": true,
-    "align_32B": null,
-    "outlier_values": null
-   },
-   {
-    "name": "fp32_marker",
-    "type": "tensor",
-    "required": true,
-    "dtype": "fp32",
-    "shape": [
-     1
-    ],
-    "range_values": [
-     0,
-     0
-    ],
-    "backward": true,
-    "align_32B": null,
-    "outlier_values": null
-   },
-   {
-    "name": "case_spec",
-    "type": "attr",
-    "required": true,
-    "dtype": "non_param",
-    "shape": null,
-    "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"long\",\"lengths\":[129],\"heads\":2,\"layout\":\"BSH\",\"conv\":\"flat\",\"seed\":0}",
-    "backward": false,
-    "align_32B": null,
-    "outlier_values": null
-   }
-  ],
-  "acl_json": "",
-  "method_inputs": null,
-  "tensor_input": null,
-  "compute_times": null,
-  "save_name": null,
-  "uuid": null,
-  "downloaded": false,
-  "is_boundary": false,
-  "xrun_cs_name": null,
-  "xrun_data": null,
-  "strategy": null
- },
- {
-  "id": 4,
-  "default_seed": 0,
-  "name": "mega_recurrent_kda_slot_gaps",
-  "aclnn_name": null,
-  "triton_name": null,
-  "kernel_name": null,
-  "version": "v2.1",
-  "expected_error_msg": null,
-  "api": "pytorch",
-  "api_type": "executor_mega_recurrent_kda",
-  "aclnn_api_type": "aclnn_function",
-  "triton_api_type": "triton_function",
-  "fusion_api_type": "fusion_function",
-  "fusion_mode": null,
-  "dist_api_type": "dist_function",
-  "kernel_api_type": "kernel_function",
-  "backward": false,
-  "standard": {
-   "acc": "mixed_tolerance_bm",
-   "perf": "not_key",
-   "mem": 1.1
+  {
+    "id": 4,
+    "default_seed": 0,
+    "name": "mega_recurrent_kda_slot_gaps",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_mega_recurrent_kda",
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "low_precision_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "fp32_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "fp32",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"slot_gaps\",\"lengths\":[5,3,8],\"heads\":6,\"layout\":\"TH\",\"conv\":\"per_head\",\"seed\":0}",
+        "backward": false
+      }
+    ]
   },
-  "outputs": null,
-  "inputs": [
-   {
-    "name": "low_precision_marker",
-    "type": "tensor",
-    "required": true,
-    "dtype": "bf16",
-    "shape": [
-     1
-    ],
-    "range_values": [
-     0,
-     0
-    ],
-    "backward": true,
-    "align_32B": null,
-    "outlier_values": null
-   },
-   {
-    "name": "fp32_marker",
-    "type": "tensor",
-    "required": true,
-    "dtype": "fp32",
-    "shape": [
-     1
-    ],
-    "range_values": [
-     0,
-     0
-    ],
-    "backward": true,
-    "align_32B": null,
-    "outlier_values": null
-   },
-   {
-    "name": "case_spec",
-    "type": "attr",
-    "required": true,
-    "dtype": "non_param",
-    "shape": null,
-    "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"slot_gaps\",\"lengths\":[5,3,8],\"heads\":5,\"layout\":\"TH\",\"conv\":\"per_head\",\"seed\":0}",
-    "backward": false,
-    "align_32B": null,
-    "outlier_values": null
-   }
-  ],
-  "acl_json": "",
-  "method_inputs": null,
-  "tensor_input": null,
-  "compute_times": null,
-  "save_name": null,
-  "uuid": null,
-  "downloaded": false,
-  "is_boundary": false,
-  "xrun_cs_name": null,
-  "xrun_data": null,
-  "strategy": null
- },
- {
-  "id": 5,
-  "default_seed": 0,
-  "name": "mega_recurrent_kda_main_bsh",
-  "aclnn_name": null,
-  "triton_name": null,
-  "kernel_name": null,
-  "version": "v2.1",
-  "expected_error_msg": null,
-  "api": "pytorch",
-  "api_type": "executor_mega_recurrent_kda",
-  "aclnn_api_type": "aclnn_function",
-  "triton_api_type": "triton_function",
-  "fusion_api_type": "fusion_function",
-  "fusion_mode": null,
-  "dist_api_type": "dist_function",
-  "kernel_api_type": "kernel_function",
-  "backward": false,
-  "standard": {
-   "acc": "mixed_tolerance_bm",
-   "perf": "not_key",
-   "mem": 1.1
+  {
+    "id": 5,
+    "default_seed": 0,
+    "name": "mega_recurrent_kda_main_bsh",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_mega_recurrent_kda",
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "low_precision_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "fp32_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "fp32",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"main_bsh\",\"lengths\":[4,4,4,4,4,4,4,4],\"heads\":96,\"layout\":\"BSH\",\"conv\":\"flat\",\"seed\":0}",
+        "backward": false
+      }
+    ]
   },
-  "outputs": null,
-  "inputs": [
-   {
-    "name": "low_precision_marker",
-    "type": "tensor",
-    "required": true,
-    "dtype": "bf16",
-    "shape": [
-     1
-    ],
-    "range_values": [
-     0,
-     0
-    ],
-    "backward": true,
-    "align_32B": null,
-    "outlier_values": null
-   },
-   {
-    "name": "fp32_marker",
-    "type": "tensor",
-    "required": true,
-    "dtype": "fp32",
-    "shape": [
-     1
-    ],
-    "range_values": [
-     0,
-     0
-    ],
-    "backward": true,
-    "align_32B": null,
-    "outlier_values": null
-   },
-   {
-    "name": "case_spec",
-    "type": "attr",
-    "required": true,
-    "dtype": "non_param",
-    "shape": null,
-    "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"main_bsh\",\"lengths\":[4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4],\"heads\":8,\"layout\":\"BSH\",\"conv\":\"flat\",\"seed\":0}",
-    "backward": false,
-    "align_32B": null,
-    "outlier_values": null
-   }
-  ],
-  "acl_json": "",
-  "method_inputs": null,
-  "tensor_input": null,
-  "compute_times": null,
-  "save_name": null,
-  "uuid": null,
-  "downloaded": false,
-  "is_boundary": false,
-  "xrun_cs_name": null,
-  "xrun_data": null,
-  "strategy": null
- },
- {
-  "id": 6,
-  "default_seed": 0,
-  "name": "mega_recurrent_kda_main_th",
-  "aclnn_name": null,
-  "triton_name": null,
-  "kernel_name": null,
-  "version": "v2.1",
-  "expected_error_msg": null,
-  "api": "pytorch",
-  "api_type": "executor_mega_recurrent_kda",
-  "aclnn_api_type": "aclnn_function",
-  "triton_api_type": "triton_function",
-  "fusion_api_type": "fusion_function",
-  "fusion_mode": null,
-  "dist_api_type": "dist_function",
-  "kernel_api_type": "kernel_function",
-  "backward": false,
-  "standard": {
-   "acc": "mixed_tolerance_bm",
-   "perf": "not_key",
-   "mem": 1.1
+  {
+    "id": 6,
+    "default_seed": 0,
+    "name": "mega_recurrent_kda_main_th",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_mega_recurrent_kda",
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "low_precision_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "fp32_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "fp32",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"main_th\",\"lengths\":[4,4,4,4,4,4,4,4],\"heads\":96,\"layout\":\"TH\",\"conv\":\"flat\",\"seed\":0}",
+        "backward": false
+      }
+    ]
   },
-  "outputs": null,
-  "inputs": [
-   {
-    "name": "low_precision_marker",
-    "type": "tensor",
-    "required": true,
-    "dtype": "bf16",
-    "shape": [
-     1
-    ],
-    "range_values": [
-     0,
-     0
-    ],
-    "backward": true,
-    "align_32B": null,
-    "outlier_values": null
-   },
-   {
-    "name": "fp32_marker",
-    "type": "tensor",
-    "required": true,
-    "dtype": "fp32",
-    "shape": [
-     1
-    ],
-    "range_values": [
-     0,
-     0
-    ],
-    "backward": true,
-    "align_32B": null,
-    "outlier_values": null
-   },
-   {
-    "name": "case_spec",
-    "type": "attr",
-    "required": true,
-    "dtype": "non_param",
-    "shape": null,
-    "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"main_th\",\"lengths\":[4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4],\"heads\":8,\"layout\":\"TH\",\"conv\":\"flat\",\"seed\":0}",
-    "backward": false,
-    "align_32B": null,
-    "outlier_values": null
-   }
-  ],
-  "acl_json": "",
-  "method_inputs": null,
-  "tensor_input": null,
-  "compute_times": null,
-  "save_name": null,
-  "uuid": null,
-  "downloaded": false,
-  "is_boundary": false,
-  "xrun_cs_name": null,
-  "xrun_data": null,
-  "strategy": null
- },
- {
-  "id": 7,
-  "default_seed": 0,
-  "name": "mega_recurrent_kda_wrap",
-  "aclnn_name": null,
-  "triton_name": null,
-  "kernel_name": null,
-  "version": "v2.1",
-  "expected_error_msg": null,
-  "api": "pytorch",
-  "api_type": "executor_mega_recurrent_kda",
-  "aclnn_api_type": "aclnn_function",
-  "triton_api_type": "triton_function",
-  "fusion_api_type": "fusion_function",
-  "fusion_mode": null,
-  "dist_api_type": "dist_function",
-  "kernel_api_type": "kernel_function",
-  "backward": false,
-  "standard": {
-   "acc": "mixed_tolerance_bm",
-   "perf": "not_key",
-   "mem": 1.1
+  {
+    "id": 7,
+    "default_seed": 0,
+    "name": "mega_recurrent_kda_dcp_n12",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_mega_recurrent_kda",
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "low_precision_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "fp32_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "fp32",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"dcp_n12\",\"lengths\":[32,64,32],\"heads\":12,\"layout\":\"TH\",\"conv\":\"flat\",\"seed\":0}",
+        "backward": false
+      }
+    ]
   },
-  "outputs": null,
-  "inputs": [
-   {
-    "name": "low_precision_marker",
-    "type": "tensor",
-    "required": true,
-    "dtype": "bf16",
-    "shape": [
-     1
-    ],
-    "range_values": [
-     0,
-     0
-    ],
-    "backward": true,
-    "align_32B": null,
-    "outlier_values": null
-   },
-   {
-    "name": "fp32_marker",
-    "type": "tensor",
-    "required": true,
-    "dtype": "fp32",
-    "shape": [
-     1
-    ],
-    "range_values": [
-     0,
-     0
-    ],
-    "backward": true,
-    "align_32B": null,
-    "outlier_values": null
-   },
-   {
-    "name": "case_spec",
-    "type": "attr",
-    "required": true,
-    "dtype": "non_param",
-    "shape": null,
-    "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"wrap\",\"lengths\":[64,64,64,64,64],\"heads\":2,\"layout\":\"BSH\",\"conv\":\"flat\",\"seed\":0}",
-    "backward": false,
-    "align_32B": null,
-    "outlier_values": null
-   }
-  ],
-  "acl_json": "",
-  "method_inputs": null,
-  "tensor_input": null,
-  "compute_times": null,
-  "save_name": null,
-  "uuid": null,
-  "downloaded": false,
-  "is_boundary": false,
-  "xrun_cs_name": null,
-  "xrun_data": null,
-  "strategy": null
- },
- {
-  "id": 8,
-  "default_seed": 0,
-  "name": "mega_recurrent_kda_max_s",
-  "aclnn_name": null,
-  "triton_name": null,
-  "kernel_name": null,
-  "version": "v2.1",
-  "expected_error_msg": null,
-  "api": "pytorch",
-  "api_type": "executor_mega_recurrent_kda",
-  "aclnn_api_type": "aclnn_function",
-  "triton_api_type": "triton_function",
-  "fusion_api_type": "fusion_function",
-  "fusion_mode": null,
-  "dist_api_type": "dist_function",
-  "kernel_api_type": "kernel_function",
-  "backward": false,
-  "standard": {
-   "acc": "mixed_tolerance_bm",
-   "perf": "not_key",
-   "mem": 1.1
-  },
-  "outputs": null,
-  "inputs": [
-   {
-    "name": "low_precision_marker",
-    "type": "tensor",
-    "required": true,
-    "dtype": "bf16",
-    "shape": [
-     1
-    ],
-    "range_values": [
-     0,
-     0
-    ],
-    "backward": true,
-    "align_32B": null,
-    "outlier_values": null
-   },
-   {
-    "name": "fp32_marker",
-    "type": "tensor",
-    "required": true,
-    "dtype": "fp32",
-    "shape": [
-     1
-    ],
-    "range_values": [
-     0,
-     0
-    ],
-    "backward": true,
-    "align_32B": null,
-    "outlier_values": null
-   },
-   {
-    "name": "case_spec",
-    "type": "attr",
-    "required": true,
-    "dtype": "non_param",
-    "shape": null,
-    "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"max_s\",\"lengths\":[4096],\"heads\":1,\"layout\":\"BSH\",\"conv\":\"shared\",\"seed\":0}",
-    "backward": false,
-    "align_32B": null,
-    "outlier_values": null
-   }
-  ],
-  "acl_json": "",
-  "method_inputs": null,
-  "tensor_input": null,
-  "compute_times": null,
-  "save_name": null,
-  "uuid": null,
-  "downloaded": false,
-  "is_boundary": false,
-  "xrun_cs_name": null,
-  "xrun_data": null,
-  "strategy": null
- }
+  {
+    "id": 8,
+    "default_seed": 0,
+    "name": "mega_recurrent_kda_dcp_empty_bt",
+    "version": "v2.1",
+    "api": "pytorch",
+    "api_type": "executor_mega_recurrent_kda",
+    "standard": {
+      "acc": "mixed_tolerance_bm",
+      "perf": "not_key",
+      "mem": 1.1
+    },
+    "inputs": [
+      {
+        "name": "low_precision_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "bf16",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "fp32_marker",
+        "type": "tensor",
+        "required": true,
+        "dtype": "fp32",
+        "shape": [
+          1
+        ],
+        "range_values": [
+          0,
+          0
+        ],
+        "backward": true
+      },
+      {
+        "name": "case_spec",
+        "type": "attr",
+        "required": true,
+        "dtype": "non_param",
+        "shape": null,
+        "range_values": "{\"op\":\"mega_recurrent_kda\",\"name\":\"dcp_empty_bt\",\"lengths\":[0,16,0,16,0],\"heads\":6,\"layout\":\"TH\",\"conv\":\"flat\",\"seed\":0}",
+        "backward": false
+      }
+    ]
+  }
 ]

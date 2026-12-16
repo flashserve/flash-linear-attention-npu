@@ -36,7 +36,7 @@ def test_sequence_plan(lengths, dtype):
 def test_consumer_matches_legacy(lengths, layout, dtype):
     from fla_npu.ops.ascendc import npu_mega_recurrent_kda, npu_mega_recurrent_kda_metadata
 
-    spec = dict(name="metadata", lengths=lengths, heads=2, layout=layout, conv="flat", seed=19)
+    spec = dict(name="metadata", lengths=lengths, heads=6, layout=layout, conv="flat", seed=19)
     host = build_inputs(spec)
     dev = torch.device("npu", torch.npu.current_device())
     args = {key: to_device(value, dev) for key, value in host.items()}
