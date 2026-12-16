@@ -1985,7 +1985,7 @@ def _chunk_kda_fwd_padded(q, k, v, g, beta, *, initial_state, dt_bias, state_v_f
             crop_state(h), initial_state)
 
 
-def _npu_chunk_kda_fwd_256(q, k, v, g, beta, scale, chunk_size=64, *,
+def _npu_chunk_kda_fwd_arch22(q, k, v, g, beta, scale, chunk_size=64, *,
                       layout="BSND", initial_state=None,
                       output_final_state=False, cu_seqlens=None,
                       chunk_indices=None, safe_gate=False, lower_bound=None,

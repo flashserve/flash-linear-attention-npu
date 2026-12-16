@@ -312,6 +312,25 @@ assert 'torch' not in sys.modules and 'torch_npu' not in sys.modules
                                   (x, x, x, g, beta, 0.125), 8,
                                   [0, 0, 0, 1, 1, 0])
 
+    def test_chunk_kda_fwd_arch22_dispatch(self):
+        torch = self._metadata_torch()
+        policy = importlib.import_module("fla_npu.ops.ascendc._kda_policy")
+        for dim, chunk_size in ((64, 32), (64, 64), (256, 64), (60, 64)):
+            with self.subTest(dim=dim, chunk_size=chunk_size):
+                x = torch.zeros((1, 64, 2, dim), dtype=torch.bfloat16)
+                beta = torch.ones(x.shape[:-1], dtype=x.dtype)
+                dispatch = mock.Mock(return_value=(x,) + (None,) * 10)
+                with mock.patch.object(policy, "_is_kda_bwd_arch22", return_value=True), \
+                        mock.patch.object(self.stable, "_op", return_value=dispatch) as resolve, \
+                        mock.patch.object(self.stable, "_current_stream_ptr", return_value=9):
+                    result = self.ascendc.chunk_kda_fwd(
+                        x, x, x, x, beta, 0.125, chunk_size=chunk_size,
+                        use_qk_l2norm_in_kernel=dim == 60, use_exp2=dim != 60)
+                resolve.assert_called_with("npu_chunk_kda_fwd")
+                dispatch.assert_called_once()
+                self.assertIs(result[0], x)
+                self.assertEqual(dispatch.call_args.args[12], chunk_size)
+
     def test_chunk_kda_fwd_chunk32_tensor_metadata(self):
         torch = self._metadata_torch()
         x = torch.empty((1, 128, 2, 128), dtype=torch.bfloat16)
