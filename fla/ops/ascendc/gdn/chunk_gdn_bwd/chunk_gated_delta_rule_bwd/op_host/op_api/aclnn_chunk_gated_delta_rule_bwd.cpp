@@ -25,6 +25,7 @@
 #include "opdev/tensor_view_utils.h"
 #include "opdev/shape_utils.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -840,8 +841,31 @@ const aclTensor *RawGateGradient(const Params &params, const aclTensor *dActivat
 
 OP_TYPE_REGISTER(ChunkGdnBwdC32);
 
+constexpr uint64_t DH0_ALIAS = uint64_t{1} << 5;
+
+uint64_t BackwardOutputAliasMask(const Params &p)
+{
+    const std::array<const aclTensor *, 16> inputs = {
+        p.q, p.k, p.v, p.g, p.beta, p.a, p.dO, p.initialState, p.dht, p.qRstd, p.kRstd,
+        p.betaRaw, p.aLog, p.dtBias, p.gRaw, nullptr};
+    const std::array<const aclTensor *, 5> outputs = {p.dqOut, p.dkOut, p.dvOut, p.dBetaOut, p.dGOut};
+    const auto mask = GDN::FinalizeHostArch22::GetOutputAliasMask(inputs, outputs);
+    if ((p.chunkSize == 16 || p.chunkSize == CHUNK_32) && p.dh0Out != nullptr) {
+        // Include dh0 in the executor cache key before inputs are transformed.
+        const auto overlaps = [&](const aclTensor *x) {
+            return GDN::FinalizeHostArch22::TensorViewsMayOverlap(p.dh0Out, x);
+        };
+        if (std::any_of(inputs.begin(), inputs.end(), overlaps) ||
+            std::any_of(outputs.begin(), outputs.end(), overlaps)) {
+            return mask | DH0_ALIAS;
+        }
+    }
+    return mask;
+}
+
 aclnnStatus LaunchC32(const Params &p, const ShapeInfo &info, const aclTensor *dO,
-                      const aclTensor *g, const aclTensor *beta, aclOpExecutor *executor)
+                      const aclTensor *g, const aclTensor *beta, uint64_t outputAliasMask,
+                      aclOpExecutor *executor)
 {
     const auto alloc = [executor](const op::Shape &shape) {
         return executor->AllocTensor(shape, DataType::DT_FLOAT, Format::FORMAT_ND);
@@ -857,10 +881,23 @@ aclnnStatus LaunchC32(const Params &p, const ShapeInfo &info, const aclTensor *d
     }
     const auto *h0 = p.initialState ? p.initialState : alloc(MakeShape({1}));
     const auto *dht = p.dht ? p.dht : alloc(MakeShape({1}));
-    const auto *dh0 = p.dh0Out ? p.dh0Out : alloc(MakeShape({1}));
-    const auto *dq = info.sequenceMajor ? alloc(q->GetViewShape()) : p.dqOut;
-    const auto *dk = info.sequenceMajor ? alloc(k->GetViewShape()) : p.dkOut;
-    const auto *dv = info.sequenceMajor ? alloc(v->GetViewShape()) : p.dvOut;
+    // The finalize mask covers dq, dk, dv, dBeta and dG. Scalar gradients
+    // already have private head-major buffers. Check the optional dh0 separately.
+    const auto gradient = [&](const aclTensor *output, const aclTensor *input, size_t index) -> const aclTensor * {
+        if (info.sequenceMajor || !IsContiguous(output) || (outputAliasMask & (uint64_t{1} << index))) {
+            return alloc(input->GetViewShape());
+        }
+        return output;
+    };
+    const auto *dq = gradient(p.dqOut, q, 0);
+    const auto *dk = gradient(p.dkOut, k, 1);
+    const auto *dv = gradient(p.dvOut, v, 2);
+    const aclTensor *dh0 = p.dh0Out;
+    if (dh0 == nullptr) {
+        dh0 = alloc(MakeShape({1}));
+    } else if (!IsContiguous(dh0) || (outputAliasMask & DH0_ALIAS)) {
+        dh0 = alloc(dh0->GetViewShape());
+    }
     const auto *db = alloc(beta->GetViewShape());
     const auto *dg = alloc(g->GetViewShape());
     if (!h0 || !dht || !dh0 || !dq || !dk || !dv || !db || !dg) {
@@ -871,13 +908,20 @@ aclnnStatus LaunchC32(const Params &p, const ShapeInfo &info, const aclTensor *d
     if (ret != ACLNN_SUCCESS) {
         return ret;
     }
-    if (info.sequenceMajor && (ViewCopy(head(dq), p.dqOut, executor) != ACLNN_SUCCESS ||
-        ViewCopy(head(dk), p.dkOut, executor) != ACLNN_SUCCESS ||
-        ViewCopy(head(dv), p.dvOut, executor) != ACLNN_SUCCESS)) {
-        return ACLNN_ERR_INNER_NULLPTR;
-    }
-    if (ViewCopy(TransposeContiguous(db, {0, 2, 1}, executor), p.dBetaOut, executor) != ACLNN_SUCCESS ||
-        ViewCopy(TransposeContiguous(dg, {0, 2, 1}, executor), p.dGOut, executor) != ACLNN_SUCCESS) {
+    // ViewCopy can rebind a contiguous destination to the kernel output.
+    // Use a real copy for aliases, in the public last-writer order.
+    const auto restore = [&](const aclTensor *src, const aclTensor *dst, size_t index) {
+        if (src && dst && IsContiguous(dst) && (outputAliasMask & (uint64_t{1} << index))) {
+            return op::CopyNpuToNpu(src, dst, executor);
+        }
+        return CopyOutputArch22(src, dst, executor);
+    };
+    if (restore(head(dq), p.dqOut, 0) != ACLNN_SUCCESS ||
+        restore(head(dk), p.dkOut, 1) != ACLNN_SUCCESS ||
+        restore(head(dv), p.dvOut, 2) != ACLNN_SUCCESS ||
+        restore(TransposeContiguous(db, {0, 2, 1}, executor), p.dBetaOut, 3) != ACLNN_SUCCESS ||
+        restore(TransposeContiguous(dg, {0, 2, 1}, executor), p.dGOut, 4) != ACLNN_SUCCESS ||
+        restore(dh0, p.dh0Out, 5) != ACLNN_SUCCESS) {
         return ACLNN_ERR_INNER_NULLPTR;
     }
     return ACLNN_SUCCESS;
@@ -1034,7 +1078,7 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
         return ACLNN_ERR_INNER_NULLPTR;
     }
     if (params.chunkSize == 16 || params.chunkSize == CHUNK_32) {
-        const auto status = LaunchC32(params, info, dOHead, gHead, betaHead, executorPtr);
+        const auto status = LaunchC32(params, info, dOHead, gHead, betaHead, finalizeOutputTemporaryMask, executorPtr);
         if (status != ACLNN_SUCCESS) {
             return status;
         }
@@ -1251,11 +1295,7 @@ extern "C" aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
                   dqOut, dkOut, dvOut, dBetaOut, dGOut, dh0OutOptional,
                   dALogOutOptional, dDtBiasOutOptional};
     if (IsDav2201Device()) {
-        const uint64_t finalizeOutputTemporaryMask = GDN::FinalizeHostArch22::GetOutputAliasMask(
-            {q, k, v, g, beta, a, dO, initialStateOptional, dhtOptional,
-             qRstdOptional, kRstdOptional, betaRawOptional, aLogOptional,
-             dtBiasOptional, nullptr, nullptr},
-            {dqOut, dkOut, dvOut, dBetaOut, dGOut});
+        const uint64_t finalizeOutputTemporaryMask = BackwardOutputAliasMask(params);
         L2_DFX_PHASE_1(
             aclnnChunkGatedDeltaRuleBwd,
             DFX_IN(q, k, v, g, beta, a, dO, initialStateOptional, dhtOptional,
@@ -1319,11 +1359,7 @@ extern "C" aclnnStatus aclnnChunkGatedDeltaRuleBwdRawGateGetWorkspaceSize(
                   useExp2, useGateInKernel, useQkL2normInKernel, useBetaSigmoidInKernel,
                   stateVFirst, dqOut, dkOut, dvOut, dBetaOut, dGOut, dh0OutOptional,
                   dALogOutOptional, dDtBiasOutOptional, gRaw};
-    const uint64_t finalizeOutputTemporaryMask = GDN::FinalizeHostArch22::GetOutputAliasMask(
-        {q, k, v, g, beta, a, dO, initialStateOptional, dhtOptional,
-         qRstdOptional, kRstdOptional, betaRawOptional, aLogOptional,
-         dtBiasOptional, gRaw, nullptr},
-        {dqOut, dkOut, dvOut, dBetaOut, dGOut});
+    const uint64_t finalizeOutputTemporaryMask = BackwardOutputAliasMask(params);
     L2_DFX_PHASE_1(
         aclnnChunkGatedDeltaRuleBwdRawGate,
         DFX_IN(q, k, v, g, beta, a, dO, initialStateOptional, dhtOptional, qRstdOptional,
