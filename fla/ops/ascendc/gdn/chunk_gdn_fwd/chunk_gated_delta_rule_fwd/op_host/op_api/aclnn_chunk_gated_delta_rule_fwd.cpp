@@ -17,6 +17,7 @@
 #include "aclnn/aclnn_base.h"
 #include "aclnn_kernels/common/op_error_check.h"
 #include "aclnn_kernels/cast.h"
+#include "level0/fill.h"
 #include "aclnn_kernels/contiguous.h"
 #include "aclnn_kernels/reshape.h"
 #include "aclnn_kernels/transpose.h"
@@ -391,6 +392,10 @@ static aclnnStatus CheckMetadata(const ChunkGatedDeltaRuleFwdParams &params, int
         }
     }
 
+    // Stable represents an empty chunk list with a null aclIntArray.
+    if (seqlen == 0 && params.chunkIndicesOptional == nullptr) {
+        return ACLNN_SUCCESS;
+    }
     const aclIntArray &indices = *params.chunkIndicesOptional;
     const int64_t expectedChunks = ExpectedChunks(params, seqlen);
     if (!(indices.Size() % 2 == 0 && static_cast<int64_t>(indices.Size() / 2) == expectedChunks)) {
@@ -759,13 +764,13 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
     const int64_t keyDim = Dim(params.q, 3);
     const int64_t valueHeads = sequenceMajor ? Dim(params.v, 2) : Dim(params.v, 1);
     const int64_t valueDim = Dim(params.v, 3);
-    if (!(batch > 0 && keyHeads > 0 && valueHeads > 0 && tokens > 0 &&
+    if (!(batch > 0 && keyHeads > 0 && valueHeads > 0 && tokens >= 0 &&
           valueHeads % keyHeads == 0 && keyDim == dim && valueDim == dim)) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "B,Hk,Hv,T,K,V",
             std::to_string(batch) + "," + std::to_string(keyHeads) + "," + std::to_string(valueHeads) +
                 "," + std::to_string(tokens) + "," + std::to_string(keyDim) + "," + std::to_string(valueDim),
-            "chunkSize=16/32 requires positive B/H/T, Hv divisible by Hk, and K=V=128 (BF16) or 32 (FP32)");
+            "chunkSize=16/32 requires positive B/H, T >= 0, Hv divisible by Hk, and K=V=128 (BF16) or 32 (FP32)");
         return ACLNN_ERR_PARAM_INVALID;
     }
     // Requesting A and cumulative g selects the training contract.
@@ -866,7 +871,8 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
             OP_NAME, "scale", std::to_string(params.scale), "chunkSize=16/32 requires a finite scale");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if ((params.cuSeqlensOptional == nullptr) != (params.chunkIndicesOptional == nullptr)) {
+    if ((params.cuSeqlensOptional == nullptr && params.chunkIndicesOptional != nullptr) ||
+        (params.cuSeqlensOptional != nullptr && tokens != 0 && params.chunkIndicesOptional == nullptr)) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "cuSeqlens,chunkIndices",
             std::string(params.cuSeqlensOptional == nullptr ? "cuSeqlens=absent" : "cuSeqlens=present") + "," +
@@ -1256,6 +1262,35 @@ static aclnnStatus CheckParams(const ChunkGatedDeltaRuleFwdParams &params)
 
 } // namespace
 
+// An empty sequence still has a state. Validate the same layout, metadata
+// and state tensors as a non-empty call before scheduling the copy.
+static aclnnStatus EmptyChunkState(const ChunkGatedDeltaRuleFwdParams &params, aclOpExecutor *executor)
+{
+    const auto status = CheckChunk32Params(params);
+    if (status != ACLNN_SUCCESS) {
+        return status;
+    }
+    const auto *dst = params.finalStateOutOptional;
+    const aclTensor *src = params.initialStateOptional;
+    if (src == nullptr) {
+        const auto &shape = dst->GetViewShape();
+        const int64_t sizes[] = {shape.GetDim(0), shape.GetDim(1), shape.GetDim(2), shape.GetDim(3)};
+        const auto *dims = executor->AllocIntArray(sizes, 4);
+        const auto *zero = executor->AllocScalar(0.0f);
+        const auto *dimTensor = dims ? executor->ConvertToTensor(dims, DataType::DT_INT32) : nullptr;
+        const auto *value = zero ? executor->ConvertToTensor(zero, DataType::DT_FLOAT) : nullptr;
+        if (dimTensor && value) {
+            src = l0op::Fill(dimTensor, value, dims, executor);
+        }
+    }
+    if (src == nullptr || l0op::ViewCopy(src, dst, executor) == nullptr) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "finalStateOut", "failed to initialize C16/C32 state for zero tokens");
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
+    return ACLNN_SUCCESS;
+}
+
 static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
     const aclTensor *q,
     const aclTensor *k,
@@ -1311,12 +1346,20 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
         return ACLNN_ERR_INNER_CREATE_EXECUTOR;
     }
     auto executorPtr = uniqueExecutor.get();
+    const bool useChunk32 =
+        params.chunkSize == 16 || params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_32;
     if (CheckZeroShape(params, workspaceSize) != ACLNN_SUCCESS) {
+        if (useChunk32 && IsDav2201Device() && params.finalStateOutOptional != nullptr &&
+            !params.finalStateOutOptional->IsEmpty() && Rank(params.g) == 3 && Dim(params.g, 1) == 0) {
+            const auto status = EmptyChunkState(params, executorPtr);
+            if (status != ACLNN_SUCCESS) {
+                return status;
+            }
+            *workspaceSize = uniqueExecutor->GetWorkspaceSize();
+        }
         uniqueExecutor.ReleaseTo(executor);
         return ACLNN_SUCCESS;
     }
-    const bool useChunk32 =
-        params.chunkSize == 16 || params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_32;
     const aclnnStatus paramStatus =
         useChunk32 ? CheckChunk32Params(params) : CheckParams(params);
     if (!(paramStatus == ACLNN_SUCCESS)) {

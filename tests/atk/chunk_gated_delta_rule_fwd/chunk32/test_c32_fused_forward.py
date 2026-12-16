@@ -189,3 +189,30 @@ def test_fp32_training_group_limit(chunk, ratio):
     o, _, gc, a, *_ = npu_chunk_gated_delta_rule_fwd(*inputs, disable_recompute=True, **opts)
     grads = npu_chunk_gated_delta_rule_bwd(q, q, v, gc, beta, a, torch.ones_like(o), **opts)
     assert all(x.isfinite().all() for x in grads[:5])
+
+
+@pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="requires DAV_2201")
+@pytest.mark.parametrize("chunk", [16, 32])
+@pytest.mark.parametrize("dtype,packed", [(torch.bfloat16, False), (torch.bfloat16, True), (torch.float32, False)])
+@pytest.mark.parametrize("has_state", [False, True])
+@torch.no_grad()
+def test_c32_empty_state(chunk, dtype, packed, has_state):
+    import torch_npu  # noqa: F401
+    from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_fwd
+
+    device = torch.device(os.environ["GDN_TEST_DEVICE"])
+    if not torch.npu.get_device_name(device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93")):
+        pytest.skip("requires DAV_2201")
+    fused = dtype == torch.bfloat16
+    dim = 128 if fused else 32
+    q = torch.empty(1, 1, 0, dim, dtype=dtype, device=device)
+    g = torch.empty(1, 0, 1, dtype=torch.float32, device=device)
+    shape = (2 if packed else 1, 1, dim, dim)
+    state = torch.arange(shape[0] * dim * dim, dtype=dtype).reshape(shape).to(device) if has_state else None
+    o, ht, *_ = npu_chunk_gated_delta_rule_fwd(
+        q, q, q, g, g.to(dtype), initial_state=state, chunk_size=chunk, output_final_state=True,
+        use_qk_l2norm_in_kernel=fused, use_beta_sigmoid_in_kernel=fused, layout="NTD" if packed else "BNSD",
+        cu_seqlens=[0, 0, 0] if packed else None, chunk_indices=[] if packed else None)
+    assert o.numel() == 0
+    expected = state.cpu() if has_state else torch.zeros(shape, dtype=torch.float32)
+    torch.testing.assert_close(ht.cpu(), expected, rtol=0, atol=0)
