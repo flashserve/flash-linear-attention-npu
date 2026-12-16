@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import build_env
-import daily_build
+import build_wheels
 import prepare_publish_dependencies as prep
 from build_env import supported_torch
 
@@ -46,22 +46,22 @@ class SharedImageBuildTests(unittest.TestCase):
                     (wheels / 'flash_linear_attention_npu_a5-0.dev20261113+main.7065b0c-py3-none-manylinux_2_34_aarch64.whl').touch()
                 return build_rc
 
-            with patch.object(daily_build.platform, 'machine', return_value='aarch64'), \
-                 patch.object(daily_build, 'docker_image', return_value='shared-ci:mutable'), \
-                 patch.object(daily_build.os, 'getuid', return_value=1000, create=True), \
-                 patch.object(daily_build.os, 'getgid', return_value=1000, create=True), \
-                 patch.object(daily_build, 'clean_build_state'), \
-                 patch.object(daily_build, 'wheel_check_version_args', return_value=''), \
-                 patch.object(daily_build.subprocess, 'run', side_effect=docker), \
-                 patch.object(daily_build, 'run_logged', side_effect=build):
+            with patch.object(build_wheels.platform, 'machine', return_value='aarch64'), \
+                 patch.object(build_wheels, 'docker_image', return_value='shared-ci:mutable'), \
+                 patch.object(build_wheels.os, 'getuid', return_value=1000, create=True), \
+                 patch.object(build_wheels.os, 'getgid', return_value=1000, create=True), \
+                 patch.object(build_wheels, 'clean_build_state'), \
+                 patch.object(build_wheels, 'wheel_check_version_args', return_value=''), \
+                 patch.object(build_wheels.subprocess, 'run', side_effect=docker), \
+                 patch.object(build_wheels, 'run_logged', side_effect=build):
                 if cleanup_fails:
                     with self.assertRaises(subprocess.CalledProcessError):
-                        daily_build.build_local(repo, 'ascend950', wheels, root / 'log', arch='arm')
+                        build_wheels.build_local(repo, 'ascend950', wheels, root / 'log', arch='arm')
                 elif build_rc:
                     with self.assertRaises(RuntimeError):
-                        daily_build.build_local(repo, 'ascend950', wheels, root / 'log', arch='arm')
+                        build_wheels.build_local(repo, 'ascend950', wheels, root / 'log', arch='arm')
                 else:
-                    result = daily_build.build_local(repo, 'ascend950', wheels, root / 'log', arch='arm')
+                    result = build_wheels.build_local(repo, 'ascend950', wheels, root / 'log', arch='arm')
                     self.assertEqual(len(result), 1)
             self.assertIn('sha256:immutable-ci-id', build_calls[0])
             self.assertNotIn('shared-ci:mutable', build_calls[0])
@@ -70,8 +70,8 @@ class SharedImageBuildTests(unittest.TestCase):
             self.assertIn(f'{repo}:{source}', build_calls[0])
             self.assertIn(f'cd {source}\n', build_calls[0][-1])
             self.assertIn(f'--repo {source}', build_calls[0][-1])
-            self.assertTrue(daily_build.HELPER.is_file())
-            self.assertIn(f'{daily_build.HELPER}:/workspace/prepare_ci_dependencies.py:ro', build_calls[0])
+            self.assertTrue(build_wheels.HELPER.is_file())
+            self.assertIn(f'{build_wheels.HELPER}:/workspace/prepare_ci_dependencies.py:ro', build_calls[0])
             for cmd in (build_calls[0], calls[-1]):
                 self.assertNotIn('/workspace/repo', ' '.join(cmd))
                 self.assertNotIn('--device', cmd)
@@ -190,7 +190,7 @@ class PreparationTests(unittest.TestCase):
     def test_normal_entrypoints_have_one_preparation_step(self):
         for fresh in ("0", "1"):
             with patch.dict(os.environ, {"FLA_PKG_NO_CACHE": fresh, "CI_SEED_THIRD_PARTY": "true"}):
-                command = daily_build.dependency_preparation_command()
+                command = build_wheels.dependency_preparation_command()
                 self.assertEqual(command.count("prepare_publish_dependencies.py"), 1)
                 self.assertEqual("--fresh" in command, fresh == "1")
 
@@ -198,7 +198,7 @@ class PreparationTests(unittest.TestCase):
         for name in ("build", "build_out", "output", "third_party"):
             (self.repo / name).mkdir()
             (self.repo / name / "old-platform-result").touch()
-        daily_build.clean_build_state(self.repo)
+        build_wheels.clean_build_state(self.repo)
         for name in ("build", "build_out", "output", "third_party"):
             self.assertFalse((self.repo / name).exists())
 
@@ -218,9 +218,9 @@ class ReleaseVersionTests(unittest.TestCase):
     def test_matching_dev0_changes_only_version_and_is_idempotent(self):
         before = '__version__ = "26.10.0.dev0"  # marker\nOTHER = 1\n'
         self.file.write_text(before)
-        self.assertEqual(daily_build.prepare_release_version(self.root, '26.10.0'), '26.10.0.dev0')
+        self.assertEqual(build_wheels.prepare_release_version(self.root, '26.10.0'), '26.10.0.dev0')
         self.assertEqual(self.file.read_text(), before.replace('26.10.0.dev0', '26.10.0'))
-        self.assertEqual(daily_build.prepare_release_version(self.root, '26.10.0'), '26.10.0')
+        self.assertEqual(build_wheels.prepare_release_version(self.root, '26.10.0'), '26.10.0')
 
     def test_reject_other_release_prerelease_and_ambiguous_markers(self):
         for version in ('26.9.1.dev0', '26.11.0.dev0', '26.10.0.dev1', '26.10.0rc1', '26.10.0+foo'):
@@ -228,16 +228,16 @@ class ReleaseVersionTests(unittest.TestCase):
                 before = f"__version__ = '{version}'\n"
                 self.file.write_text(before)
                 with self.assertRaises(RuntimeError):
-                    daily_build.prepare_release_version(self.root, '26.10.0')
+                    build_wheels.prepare_release_version(self.root, '26.10.0')
                 self.assertEqual(self.file.read_text(), before)
         self.file.write_text('__version__ = "26.10.0.dev0"\n__version__ = "26.10.0.dev0"\n')
         with self.assertRaises(RuntimeError):
-            daily_build.prepare_release_version(self.root, '26.10.0')
+            build_wheels.prepare_release_version(self.root, '26.10.0')
 
     def test_reject_nonformal_target(self):
         self.file.write_text('__version__ = "26.10.0.dev0"\n')
         with self.assertRaises(RuntimeError):
-            daily_build.prepare_release_version(self.root, '26.10.0.dev0')
+            build_wheels.prepare_release_version(self.root, '26.10.0.dev0')
 
 
 class InstallGateTests(unittest.TestCase):

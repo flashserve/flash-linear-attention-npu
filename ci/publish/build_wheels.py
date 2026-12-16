@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 import build_env
-from daily_ci import atomic_write, prepare_version_hook
+from package_plan import atomic_write, prepare_version_hook
 from prepare_publish_dependencies import HELPER
 from wheel_contract import (ARCH_TO_WHEEL, SOC_TO_PACKAGE, planned_wheels,
                             validate_plan, verify_wheel_version, version_for)

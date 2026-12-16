@@ -5,7 +5,7 @@ import json
 import os
 from pathlib import Path
 
-from daily_ci import atomic_write, stale_latest_keys
+from package_plan import atomic_write, stale_latest_keys
 from wheel_contract import planned_wheels
 import obs_publish as obs
 

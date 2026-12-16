@@ -42,7 +42,7 @@ jobs:
           RELEASE_VERSION: ${{ vars.RELEASE_VERSION }}
           DAILY_MODEL_WEEKDAY: ${{ vars.DAILY_MODEL_WEEKDAY }}
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 ci/publish/daily_ci.py
+        run: python3 ci/publish/package_plan.py
 
   build:
     name: Build and validate / ${{ matrix.branch }} / ${{ matrix.arch }}
@@ -80,7 +80,7 @@ jobs:
       - name: Prepare the native environment
         run: bash ci/publish/prepare_runner.sh
       - name: Build and validate all three native wheels
-        run: python3 ci/publish/daily_build.py
+        run: python3 ci/publish/build_wheels.py
 
   validate:
     name: OBS and regression / ${{ matrix.branch }} / ${{ matrix.platform }}
@@ -130,7 +130,7 @@ jobs:
           upload_pid=$!
           unset OBS_ACCESS_KEY OBS_SECRET_KEY
           status=0
-          bash ci/publish/run_daily_smoke.sh || status=1
+          bash ci/publish/run_regression.sh || status=1
           wait "$upload_pid" || status=1
           exit "$status"
       - name: Publish regression summary

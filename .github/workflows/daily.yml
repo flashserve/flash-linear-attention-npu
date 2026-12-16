@@ -1,4 +1,4 @@
-name: Daily wheels to Huawei mirror
+name: FLA NPU Daily
 
 on:
   workflow_dispatch:

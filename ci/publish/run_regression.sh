@@ -14,7 +14,7 @@ if [[ ${1:-} == inside ]]; then
     fi
     source ci/publish/install_wheel.sh
     install_local_wheel /reports/wheel.json /wheel /reports/installed.json
-    python3 ci/publish/daily_smoke.py run "$2"
+    python3 ci/publish/regression.py run "$2"
     exit
 fi
 
@@ -25,7 +25,7 @@ case "$DAILY_ARCH" in
 esac
 mkdir -p "$REPORTS"
 exec > >(tee "$REPORTS/runner.log") 2>&1
-wheel=$(python3 ci/publish/daily_smoke.py prepare)
+wheel=$(python3 ci/publish/regression.py prepare)
 echo "ATK wheel: ${wheel##*/}"
 ref=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["image"])' "$REPORTS/wheel.json")
 image=$(docker image inspect --format '{{.Id}}' "$ref")
@@ -100,5 +100,5 @@ docker run --rm --name "$name" --network none --shm-size=16g "${args[@]}" \
     -v "$PWD/examples:/repo/examples:ro" \
     -v "$PWD/ci:/repo/ci:ro" -v "$PWD/tests/atk/smoke:/repo/tests/atk/smoke:ro" \
     -v "$wheel:/wheel/${wheel##*/}:ro" -v "$REPORTS:/reports" -w /repo \
-    --entrypoint bash "$image" ci/publish/run_daily_smoke.sh inside "${#devices[@]}" "$(id -u):$(id -g)" &
+    --entrypoint bash "$image" ci/publish/run_regression.sh inside "${#devices[@]}" "$(id -u):$(id -g)" &
 wait "$!"

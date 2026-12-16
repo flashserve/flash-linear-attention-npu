@@ -15,9 +15,9 @@ from unittest.mock import patch
 import zipfile
 
 import build_env
-import daily_build
-import daily_ci as ci
-import daily_smoke as smoke
+import build_wheels
+import package_plan as ci
+import regression as smoke
 import obs_publish as obs
 import upload_plan
 import wheel_contract as wheels
@@ -98,7 +98,7 @@ class TriggerTests(unittest.TestCase):
             return yaml.load((workflows / name).read_text(encoding="utf8"), Loader=yaml.BaseLoader)
 
         for name, channel, switch in [
-            ("daily-mirror.yml", "daily", "vars.DAILY_MIRROR_SCHEDULE"),
+            ("daily.yml", "daily", "vars.DAILY_MIRROR_SCHEDULE"),
             ("release.yml", "release", "vars.RELEASE_ENABLED"),
         ]:
             caller = load(name)
@@ -139,7 +139,7 @@ class TriggerTests(unittest.TestCase):
             (base / "upload_plan.py").write_text(
                 '[[ "$OBS_ACCESS_KEY" == fake && "$OBS_SECRET_KEY" == fake ]] || exit 42\n'
                 'echo uploaded\nexit "$UPLOAD_RC"\n', newline="\n")
-            (base / "run_daily_smoke.sh").write_text(
+            (base / "run_regression.sh").write_text(
                 '[[ -z "${OBS_ACCESS_KEY:-}${OBS_SECRET_KEY:-}" ]] || exit 41\n'
                 'echo tested\nexit "$TEST_RC"\n', newline="\n")
             script = script.replace('"$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/upload_plan.py',
@@ -178,13 +178,13 @@ class NativeBuildTests(unittest.TestCase):
                 raise RuntimeError("CPU check failed")
             return dict(status="success", wheel=path.name, arch=cpu, sha256=build_env.digest(path))
 
-        with patch.dict(os.environ), patch.object(daily_build.platform, "machine", return_value=machine), \
-                patch.object(daily_build.subprocess, "check_output", return_value=head), \
-                patch.object(daily_build, "read_public_version", return_value="26.11.0"), \
-                patch.object(daily_build, "prepare_version_hook"), \
-                patch.object(daily_build, "build_local", side_effect=compile_wheel), \
+        with patch.dict(os.environ), patch.object(build_wheels.platform, "machine", return_value=machine), \
+                patch.object(build_wheels.subprocess, "check_output", return_value=head), \
+                patch.object(build_wheels, "read_public_version", return_value="26.11.0"), \
+                patch.object(build_wheels, "prepare_version_hook"), \
+                patch.object(build_wheels, "build_local", side_effect=compile_wheel), \
                 patch.object(build_env, "ensure_cpu_install", side_effect=check):
-            daily_build.build_native(root, root, plan, branch, arch, "42-1", "sha256:" + "d"*64)
+            build_wheels.build_native(root, root, plan, branch, arch, "42-1", "sha256:" + "d"*64)
 
     def test_six_local_wheels_per_version_feed_upload_and_regression(self):
         for plan in (release(), dict(daily(MONDAY), channel="daily", run_models=False)):

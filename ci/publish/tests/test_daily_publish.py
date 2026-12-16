@@ -6,7 +6,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from daily_ci import prepare_version_hook, stale_latest_keys, wheel_identity
+from package_plan import prepare_version_hook, stale_latest_keys, wheel_identity
 from wheel_contract import version_for, wheel_name, verify_wheel_version
 
 

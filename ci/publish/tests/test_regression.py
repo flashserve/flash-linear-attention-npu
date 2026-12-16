@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import daily_smoke
+import regression
 import wheel_contract
 
 
@@ -42,7 +42,7 @@ class DailySmokeTests(unittest.TestCase):
         for arch, tier, suffix in (("arm", "A2", "aarch64"), ("x86", "A5", "x86_64")):
             for branch in ("main", "v26.11.0"):
                 wheel = self.build(arch, branch)
-                path, meta = daily_smoke.local_wheel(self.root, self.plan, branch, arch, "42-1")
+                path, meta = regression.local_wheel(self.root, self.plan, branch, arch, "42-1")
                 self.assertEqual(path, wheel)
                 self.assertEqual(meta["target"], tier)
                 self.assertIn(f"_{tier.lower()}-", path.name)
@@ -53,28 +53,28 @@ class DailySmokeTests(unittest.TestCase):
         env = dict(FLA_PKG_RUN_ROOT=str(self.root), REPORTS=str(self.root), DAILY_ARCH="arm",
                    DAILY_BRANCH="main", PLAN_JSON=json.dumps(self.plan), RUNNER_NAME="arm-runner",
                    GITHUB_SHA="a"*40, GITHUB_RUN_ID="42", GITHUB_RUN_ATTEMPT="2", FLA_DAILY_RUN_ID="42-2")
-        with patch.dict(os.environ, env), patch.object(sys, "argv", ["daily_smoke.py", "prepare"]), \
-                patch.object(daily_smoke.platform, "machine", return_value="aarch64"):
+        with patch.dict(os.environ, env), patch.object(sys, "argv", ["regression.py", "prepare"]), \
+                patch.object(regression.platform, "machine", return_value="aarch64"):
             with self.assertRaisesRegex(ValueError, "42-2, found 42-1"):
-                daily_smoke.main()
+                regression.main()
             self.assertFalse((self.root / "wheel.json").exists())
             os.environ["FLA_DAILY_RUN_ID"] = "42-1"
-            self.assertEqual(daily_smoke.main(), 0)
+            self.assertEqual(regression.main(), 0)
             self.assertEqual(json.loads((self.root / "wheel.json").read_bytes())["build_id"], "42-1")
 
     def test_local_wheel_checks_full_commit_and_bytes(self):
         wheel = self.build()
         args = (self.root, self.plan, "main", "arm")
         with self.assertRaisesRegex(ValueError, "workflow run"):
-            daily_smoke.local_wheel(*args, "43-1")
-        daily_smoke.local_wheel(*args, "42-1")
+            regression.local_wheel(*args, "43-1")
+        regression.local_wheel(*args, "42-1")
         self.plan["branches"][0]["sha"] = "a"*7 + "b"*33
         with self.assertRaisesRegex(ValueError, "planned version"):
-            daily_smoke.local_wheel(*args, "42-1")
+            regression.local_wheel(*args, "42-1")
         self.plan["branches"][0]["sha"] = "a"*40
         wheel.write_bytes(b"wrong-data")
         with self.assertRaisesRegex(ValueError, "SHA256"):
-            daily_smoke.local_wheel(*args, "42-1")
+            regression.local_wheel(*args, "42-1")
 
     def test_failed_or_missing_cpu_gate_rejected(self):
         manifest = self.build().parents[2] / "manifest.json"
@@ -85,7 +85,7 @@ class DailySmokeTests(unittest.TestCase):
             data["results"][0]["cpu_install_checks"] = rows
             manifest.write_text(json.dumps(data))
             with self.assertRaises(ValueError):
-                daily_smoke.local_wheel(self.root, self.plan, "main", "arm", "42-1")
+                regression.local_wheel(self.root, self.plan, "main", "arm", "42-1")
 
     def test_failure_does_not_stop_remaining_groups_or_upload_tensors(self):
         entries = [dict(op="first", platform="A2"), dict(op="disabled", platform="A2", ci_enabled=False),
@@ -107,7 +107,7 @@ class DailySmokeTests(unittest.TestCase):
                                 seeded_case=lambda op, case: case, run_suite=run_suite)
         meta = dict(target="A2", version="version", runner="runner", sha="a"*40, tests="b"*40,
                     wheel="package.whl", sha256="hash")
-        self.assertEqual(daily_smoke.run(smoke, meta, self.root, 1), 1)
+        self.assertEqual(regression.run(smoke, meta, self.root, 1), 1)
         self.assertEqual(executed, ["first", "last"])
         self.assertTrue((self.root / "first/one/failure.log").is_file())
         self.assertTrue((self.root / "last/one/atk.log").is_file())
@@ -119,7 +119,7 @@ class DailySmokeTests(unittest.TestCase):
 
     def test_no_enabled_groups_fails_closed(self):
         with self.assertRaisesRegex(ValueError, "No enabled cases"):
-            daily_smoke.enabled_groups(SimpleNamespace(load_catalog=lambda: ({}, [])), "A5")
+            regression.enabled_groups(SimpleNamespace(load_catalog=lambda: ({}, [])), "A5")
 
     @unittest.skipUnless(sys.platform == "linux", "Linux runner device policy")
     def test_only_default_arm_may_use_idle_warning_cards_three_and_four(self):
@@ -140,7 +140,7 @@ if (( $2 == 3 || $2 == 4 )); then echo NPU_SELECTED_HEALTH=Warning; else echo NP
             env = dict(os.environ, RUNNER_NAME=host, DAILY_ARCH="arm", GITHUB_RUN_ID="1",
                        REPORTS=str(self.root / host), CI_CACHE_ROOT=str(self.root),
                        CI_NPU_LOCK_DIR=str(self.root), PATH=f"{self.root}:{os.environ['PATH']}")
-            script = (Path(__file__).resolve().parents[1] / "run_daily_smoke.sh")
+            script = (Path(__file__).resolve().parents[1] / "run_regression.sh")
             subprocess.run(["bash", script], cwd=self.root, env=env, check=True, timeout=10)
             args = (self.root / "devices").read_text().splitlines()
             self.assertEqual([p for p in args if p.startswith("/dev/davinci") and p[-1].isdigit()],
@@ -175,7 +175,7 @@ esac
             stub = self.root / name
             stub.write_text("#!/bin/bash\n" + body)
             stub.chmod(0o755)
-        script = (Path(__file__).resolve().parents[1] / "run_daily_smoke.sh")
+        script = (Path(__file__).resolve().parents[1] / "run_regression.sh")
         for rc in (1, 0):
             env = dict(os.environ, DAILY_ARCH="x86", GITHUB_RUN_ID="42", RUNNER_NAME="x86-runner",
                        REPORTS=str(self.root / "reports"), CI_CACHE_ROOT=str(self.root),
@@ -215,7 +215,7 @@ esac
         env = dict(os.environ, DAILY_ARCH="arm", RUNNER_NAME="fla-npu-a2-179-176-2-3",
                    REPORTS=str(self.root / "report"), CI_NPU_LOCK_DIR=str(self.root),
                    GITHUB_RUN_ID="1", PATH=f"{self.root}:{os.environ['PATH']}")
-        result = subprocess.run(["bash", (Path(__file__).resolve().parents[1] / "run_daily_smoke.sh")],
+        result = subprocess.run(["bash", (Path(__file__).resolve().parents[1] / "run_regression.sh")],
                                 cwd=self.root, env=env, timeout=10, capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
         self.assertIn("No idle ascend910b device", result.stdout)

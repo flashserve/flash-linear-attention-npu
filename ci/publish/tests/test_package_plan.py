@@ -7,17 +7,17 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import daily_ci
+import package_plan
 
 
 class DailyPlanTests(unittest.TestCase):
     def test_plan_uses_fixed_shanghai_cutoff(self):
         sha_by_branch = {"main": "a" * 40, "v26.10.0": "b" * 40}
-        with patch.object(daily_ci, "has_formal_release",
+        with patch.object(package_plan, "has_formal_release",
                           return_value=(False, "")), \
-                patch.object(daily_ci, "resolve_commit",
+                patch.object(package_plan, "resolve_commit",
                              side_effect=lambda branch, *_: sha_by_branch[branch]):
-            plan = daily_ci.build_plan(
+            plan = package_plan.build_plan(
                 dt.date(2026, 10, 31), 1,
                 ["main", "v26.10.0"], "owner/repo", "https://api.test", "token")
         self.assertEqual(plan["cutoff"], "2026-10-31T01:00:00+08:00")
@@ -31,9 +31,9 @@ class DailyPlanTests(unittest.TestCase):
         def released(branch, *_):
             return (branch == "v26.10.0", "https://release.test")
 
-        with patch.object(daily_ci, "has_formal_release", side_effect=released), \
-                patch.object(daily_ci, "resolve_commit", return_value="a" * 40):
-            plan = daily_ci.build_plan(
+        with patch.object(package_plan, "has_formal_release", side_effect=released), \
+                patch.object(package_plan, "resolve_commit", return_value="a" * 40):
+            plan = package_plan.build_plan(
                 dt.date(2026, 10, 31), 1,
                 ["main", "v26.10.0"], "owner/repo", "https://api.test", "token")
         self.assertEqual([row["branch"] for row in plan["branches"]], ["main"])
@@ -41,12 +41,12 @@ class DailyPlanTests(unittest.TestCase):
 
     def test_invalid_sha_is_rejected(self):
         plan = {
-            "schema": daily_ci.SCHEMA,
+            "schema": package_plan.SCHEMA,
             "date": "20261031",
             "branches": [{"branch": "main", "sha": "short"}],
         }
         with self.assertRaisesRegex(RuntimeError, "非法"):
-            daily_ci.validate_plan(plan)
+            package_plan.validate_plan(plan)
 
 
 ROOT = Path(__file__).resolve().parents[1]

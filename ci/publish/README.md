@@ -2,7 +2,7 @@
 
 | 入口 | 触发方式 | 模型回归 | 全量 ATK |
 | --- | --- | --- | --- |
-| [Daily](../../.github/workflows/daily-mirror.yml) | 每天北京时间 01:00，或手动运行 | 由仓库变量指定星期 | 每次 |
+| [Daily](../../.github/workflows/daily.yml) | 每天北京时间 01:00，或手动运行 | 由仓库变量指定星期 | 每次 |
 | [Release](../../.github/workflows/release.yml) | 每月由维护者手动运行 | 每次 | 每次 |
 
 ## 仓库变量
@@ -16,7 +16,7 @@
 | `RELEASE_ENABLED` | 设为 `true` 允许手动运行 Release |
 | `RELEASE_VERSION` | 填正式版本号，例如 `26.11.0`，对应分支 `v26.11.0` |
 
-手动运行时，在 Actions 选择 **Daily wheels to Huawei mirror** 或 **FLA NPU Release**，选择 `main`，点击 Run workflow。无需填写其他参数。
+手动运行时，在 Actions 选择 **FLA NPU Daily** 或 **FLA NPU Release**，选择 `main`，点击 Run workflow。无需填写其他参数。
 
 **手动 Daily 会正式上传 OBS 并更新 `latest`。** 手动和定时运行使用同一份计划规则，包括北京时间 01:00 的源码截点和模型回归星期。`DAILY_MIRROR_SCHEDULE` 只控制定时触发。
 
