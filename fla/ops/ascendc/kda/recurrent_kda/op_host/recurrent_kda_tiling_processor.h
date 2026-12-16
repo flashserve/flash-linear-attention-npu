@@ -715,6 +715,7 @@ private:
         const bool tokenStateOut =
             isA2A3 && ctx_.hasSsmStateIndices != 0 && ctx_.inplaceFinalState == 0 && ctx_.outputFinalState != 0;
         tiling.tokenStateOutput = tokenStateOut ? 1U : 0U;
+        tiling.ssmIndexStep = 0U;
         if (isA2A3) {
             tiling.stateOutCapacity = tokenStateOut ? tiling.t : tiling.sBlockNum;
             tiling.vBlockNum = 1U;
@@ -775,8 +776,14 @@ private:
         uint64_t maxCoreNum = (ctx_.aivNum > 0) ? ctx_.aivNum : 1;
         uint64_t selectedCoreNum = (taskUnits < maxCoreNum) ? taskUnits : maxCoreNum;
         if (ctx_.isA5 == 0 && ctx_.isA6 == 0) {
-            const uint64_t tasksPerCore = (taskUnits + maxCoreNum - 1) / maxCoreNum;
-            selectedCoreNum = (taskUnits + tasksPerCore - 1) / tasksPerCore;
+            if (taskUnits >= maxCoreNum && tiling.dk == 64 && tiling.dv == 64 &&
+                tiling.hasCuSeqlens != 0 && tiling.hasSsmStateIndices != 0 &&
+                tiling.inplaceFinalState != 0 && tiling.t == tiling.b) {
+                selectedCoreNum = maxCoreNum;
+            } else {
+                const uint64_t tasksPerCore = (taskUnits + maxCoreNum - 1) / maxCoreNum;
+                selectedCoreNum = (taskUnits + tasksPerCore - 1) / tasksPerCore;
+            }
         }
         tiling.vectorCoreNum = static_cast<uint32_t>(selectedCoreNum);
         OP_LOGD(ctx_.nodeName, "taskUnits: [%llu], selected vectorCoreNum: [%u]",
@@ -800,6 +807,23 @@ private:
         if (headTasks == 0 || headTasks >= maxCoreNum || totalUnits <= 1U || vStep == 0 ||
             (realV <= vStep && avgSeqLen < 16ULL)) {
             return;
+        }
+
+        const bool shortSeq = (tiling.hasCuSeqlens == 0 && tiling.seqLen <= 8U) ||
+                              (tiling.hasCuSeqlens != 0 && tiling.t <= 8U);
+        if (!tiling.stateVFirst && shortSeq &&
+            ctx_.stateDtype == ge::DT_FLOAT && ctx_.gateDtype == ge::DT_FLOAT &&
+            ctx_.betaDtype == ctx_.queryDtype &&
+            !tiling.useQkL2norm && !tiling.useGateInKernel && !tiling.useBetaSigmoid &&
+            tiling.dk <= 64U && realV > 64U && realV <= 160U) {
+            const uint32_t vb = (realV + 63U) / 64U;
+            if (headTasks * vb <= maxCoreNum) {
+                tiling.vBlockNum = vb;
+                tiling.vectorCoreNum = static_cast<uint32_t>(headTasks * vb);
+                OP_LOGD(ctx_.nodeName, "SelectA2A3VBlockSplit(short-kfirst): headTasks=%llu, vBlockNum=%u, vectorCoreNum=%u",
+                        static_cast<unsigned long long>(headTasks), tiling.vBlockNum, tiling.vectorCoreNum);
+                return;
+            }
         }
 
         const uint64_t maxCandVB = std::min<uint64_t>(

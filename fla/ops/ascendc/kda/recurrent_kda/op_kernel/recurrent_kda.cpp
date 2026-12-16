@@ -37,7 +37,7 @@ recurrent_kda(GM_ADDR query, GM_ADDR key, GM_ADDR value, GM_ADDR gate, GM_ADDR b
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     GM_ADDR stateOutput = tilingData.inplaceFinalState == 1 ? initialStateOut : finalState;
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
-    {
+    if constexpr (KERNEL_MODE <= RKDA_TPL_K_FIRST_FUSED) {
         // A6 的 arch92 引擎自行管理静态 UB 和同步资源，V=256 在引擎内按 DIM 切片。
         InitSocState();
         constexpr bool stateVFirst = KERNEL_MODE == RKDA_TPL_V_FIRST || KERNEL_MODE == RKDA_TPL_V_FIRST_FUSED;
@@ -49,7 +49,7 @@ recurrent_kda(GM_ADDR query, GM_ADDR key, GM_ADDR value, GM_ADDR gate, GM_ADDR b
         op.Process();
     }
 #elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
-    {
+    if constexpr (KERNEL_MODE <= RKDA_TPL_K_FIRST_FUSED) {
         // Static Tensor programming owns UB and synchronization without a TPipe.
         InitSocState();
         constexpr bool stateVFirst = KERNEL_MODE != RKDA_TPL_K_FIRST && KERNEL_MODE != RKDA_TPL_K_FIRST_FUSED;
@@ -61,11 +61,35 @@ recurrent_kda(GM_ADDR query, GM_ADDR key, GM_ADDR value, GM_ADDR gate, GM_ADDR b
         op.Process();
     }
 #else
-    RKDAInitParams initParams{query, key, value, gate, beta, initialState, cuSeqlens, ssmStateIndices,
-                              aLog, dtBias, numAcceptedTokens, out, stateOutput};
-    TPipe pipe;
-    RKDA<DTYPE_QUERY, DTYPE_ATTN_OUT, DTYPE_INITIAL_STATE> op(&tilingData);
-    op.Init(initParams, &pipe);
-    op.Process();
+    if constexpr (KERNEL_MODE == RKDA_TPL_V_FIRST || KERNEL_MODE == RKDA_TPL_K_FIRST) {
+        if constexpr (std::is_same<DTYPE_INITIAL_STATE, float>::value &&
+                      std::is_same<DTYPE_GATE, float>::value &&
+                      std::is_same<DTYPE_BETA, DTYPE_QUERY>::value) {
+            RecurrentKdaArch22::ShortCompactEngine<
+                DTYPE_QUERY, DTYPE_ATTN_OUT, KERNEL_MODE == RKDA_TPL_V_FIRST> eng;
+            eng.Run(query, key, value, gate, beta, initialState, cuSeqlens, ssmStateIndices,
+                    numAcceptedTokens, out, stateOutput, tilingData);
+        }
+    } else if constexpr (KERNEL_MODE == RKDA_TPL_V_FIRST_FUSED || KERNEL_MODE == RKDA_TPL_K_FIRST_FUSED ||
+                         KERNEL_MODE == RKDA_TPL_DECODE64_PRE || KERNEL_MODE == RKDA_TPL_DECODE64_RAW) {
+        constexpr bool rawGate = (KERNEL_MODE == RKDA_TPL_K_FIRST_FUSED || KERNEL_MODE == RKDA_TPL_DECODE64_RAW);
+        constexpr uint32_t dimD = (KERNEL_MODE == RKDA_TPL_DECODE64_PRE || KERNEL_MODE == RKDA_TPL_DECODE64_RAW) ? 64U : 128U;
+        if constexpr (std::is_same<DTYPE_INITIAL_STATE, float>::value &&
+                      !std::is_same<DTYPE_QUERY, float>::value &&
+                      std::is_same<DTYPE_BETA, DTYPE_QUERY>::value &&
+                      (rawGate ? std::is_same<DTYPE_GATE, DTYPE_QUERY>::value
+                               : std::is_same<DTYPE_GATE, float>::value)) {
+            RecurrentKdaArch22::DecodeEngine<DTYPE_QUERY, DTYPE_ATTN_OUT, rawGate, dimD> eng;
+            eng.Run(query, key, value, gate, beta, initialState, cuSeqlens, ssmStateIndices,
+                    aLog, dtBias, out, stateOutput, tilingData);
+        }
+    } else {
+        RKDAInitParams initParams{query, key, value, gate, beta, initialState, cuSeqlens, ssmStateIndices,
+                                  aLog, dtBias, numAcceptedTokens, out, stateOutput};
+        TPipe pipe;
+        RKDA<DTYPE_QUERY, DTYPE_ATTN_OUT, DTYPE_INITIAL_STATE> op(&tilingData);
+        op.Init(initParams, &pipe);
+        op.Process();
+    }
 #endif
 }

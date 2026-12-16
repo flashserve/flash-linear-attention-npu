@@ -21,6 +21,13 @@ add_ops_compile_options(
     OPTIONS -Wno-deprecated-declarations
 )
 
+if("${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend910b" OR "${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend910_93")
+    add_ops_compile_options(
+        OP_NAME RecurrentKda
+        OPTIONS --cce-auto-sync=off
+    )
+endif()
+
 if("${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend950")
     add_ops_compile_options(
         OP_NAME RecurrentKda
