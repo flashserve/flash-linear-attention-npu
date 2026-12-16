@@ -66,9 +66,16 @@ __aicore__ inline void RunWork(GM_ADDR workspace,const Layout &l,uint32_t rows,
         vector.RunStage(p,3);
     }
 }
-template<class GradT>
-__aicore__ inline void RunGeneral(const GeneralBwdPrepareBuffers &b,GM_ADDR cu,GM_ADDR indices,GM_ADDR workspace,
-                                const KDA::ChunkKdaBwdPrepareTilingData &t) {
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201 && !defined(ASCENDC_CPU_DEBUG)
+// Share code across keys, but keep AIC and AIV symbols distinct at link time.
+template <class GradT, int32_t CoreType = g_coreType>
+__aicore__ __attribute__((noinline))
+#else
+template <class GradT>
+__aicore__ inline
+#endif
+void RunGeneral(const GeneralBwdPrepareBuffers &b, GM_ADDR cu, GM_ADDR indices, GM_ADDR workspace,
+                const KDA::ChunkKdaBwdPrepareTilingData &t) {
     if(t.K==256 && t.V==256) {
         RunPrepareKv256<GradT>(b,cu,indices,workspace,t);
         return;

@@ -4,9 +4,10 @@
 #include "../../../chunk_kda_bwd_finalize/op_kernel/arch22/bwd_general_math.h"
 #include "../chunk_kda_bwd_prepare_struct.h"
 namespace KDA::Arch22 {
-template<class GradT>
-__aicore__ inline void RunGeneralBwdPrepare(const GeneralBwdPrepareBuffers &b,GM_ADDR cu,GM_ADDR indices,
-    const KDA::ChunkKdaBwdPrepareTilingData &t){
+// Both variable layouts use the same AIV implementation.
+template <class GradT>
+__aicore__ __attribute__((noinline)) void RunGeneralBwdPrepare(
+    const GeneralBwdPrepareBuffers &b, GM_ADDR cu, GM_ADDR indices, const KDA::ChunkKdaBwdPrepareTilingData &t) {
     AscendC::TPipe pipe;GeneralBwdPrepare<GradT> op;op.Init(pipe);
     AscendC::TQue<AscendC::QuePosition::VECIN,1> metadata;pipe.InitBuffer(metadata,1,32);
     for(uint64_t task=AscendC::GetBlockIdx();task<static_cast<uint64_t>(t.totalChunkNum*t.NV);task+=AscendC::GetBlockNum()){
