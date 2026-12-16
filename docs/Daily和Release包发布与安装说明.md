@@ -6,19 +6,35 @@ Daily 用于日常验证，只发布到华为云内源镜像的 [nightly/](https
 
 | 包类型 | 调整前 | 调整后 | 触发方式 |
 | --- | --- | --- | --- |
-| Daily | GitHub Releases | 华为云镜像 `pypi/nightly/` | 每日北京时间 01:00 定时构建 |
-| Release | GitHub Releases | GitHub Releases、华为云镜像 `pypi/` | 手动选择构建，默认不构建 |
+| Daily | GitHub Releases | 华为云镜像 `pypi/nightly/`，并更新 `latest/` | 开启定时任务后每天北京时间 01:00 运行，也可手动触发 |
+| Release | GitHub Releases | GitHub Releases、华为云镜像 `pypi/` | 设置版本号并开启发布开关后手动触发 |
 
-Daily 构建 main 和尚未正式发布的版本分支，当前包括 v26.10.0；覆盖 A2 / A3 / A5 与 ARM / x86。版本分支正式发布后退出 Daily，main 继续构建。
+Daily 构建 `main` 和计划内尚未正式发布的版本分支。Release 构建指定版本分支的最新提交。手动触发步骤和仓库变量见 [CI 发布说明](../ci/publish/README.md)。
+
+### 构建与回归流程
+
+每个分支在 ARM 和 x86 上分别构建 A2、A3、A5 三个 wheel。六个包全部校验通过后，工作流并行执行 OBS 上传和本地回归。回归直接安装本次构建的 wheel，无需等待镜像同步。
+
+Daily 按配置的星期运行模型回归，Release 每次都运行。两者都会执行全量 ATK，即使模型回归跳过或失败。
 
 ```mermaid
-flowchart LR
-    D[每日定时任务] --> DB[构建 Daily 包]
-    DB --> DH[镜像 nightly 历史目录]
-    DB --> DL[镜像 latest 目录]
-    R[手动选择构建 Release] --> RB[构建 Release 包]
-    RB --> RG[GitHub Releases]
-    RB --> RH[镜像正式目录]
+flowchart TD
+    D["daily.yml<br/>定时或手动"] --> W["build-regression.yml<br/>统一调度"]
+    R["release.yml<br/>开关开启后手动运行"] --> W
+    W --> P["package_plan.py<br/>锁定分支、提交和回归计划"]
+    P --> E["prepare_runner.sh<br/>准备两台构建机"]
+    E --> B["build_wheels.py<br/>编译六包"]
+    B --> C["wheel_contract.py<br/>校验构建产物"]
+    C -->|全部通过| U["upload_plan.py<br/>选择目录并上传 wheel"]
+    U --> O["obs_publish.py<br/>查询 OBS 对象大小和 ETag"]
+    C -->|全部通过| H["run_regression.sh<br/>选择设备并启动容器"]
+    H --> I["install_wheel.sh<br/>安装同批本地 wheel"]
+    I --> Q{"regression.py<br/>本次需要模型回归吗？"}
+    Q -->|是| M["模型回归"]
+    Q -->|否| T["全量 ATK"]
+    M -->|成功或失败| T
+    O --> S["汇总上传和回归报告"]
+    T --> S
 ```
 
 此前安装 Daily 需要从 GitHub Release 选择附件、下载 wheel 再安装。现在可直接用 pip 从镜像选择包、分支和日期。

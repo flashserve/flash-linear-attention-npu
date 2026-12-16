@@ -1,0 +1,151 @@
+name: Build and regress local wheels
+
+on:
+  workflow_call:
+    inputs:
+      channel:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fla-daily-mirror
+  cancel-in-progress: false
+
+env:
+  FLA_DAILY_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+  plan:
+    if: >-
+      github.repository == 'flashserve/flash-linear-attention-npu' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      plan: ${{ steps.pin.outputs.plan }}
+      matrix: ${{ steps.pin.outputs.matrix }}
+      attempt: ${{ steps.pin.outputs.attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: ci/publish
+      - name: Pin source commits, runners and regression schedule
+        id: pin
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          RELEASE_ENABLED: ${{ vars.RELEASE_ENABLED }}
+          RELEASE_VERSION: ${{ vars.RELEASE_VERSION }}
+          DAILY_MODEL_WEEKDAY: ${{ vars.DAILY_MODEL_WEEKDAY }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 ci/publish/package_plan.py
+
+  build:
+    name: Build and validate / ${{ matrix.branch }} / ${{ matrix.arch }}
+    needs: plan
+    timeout-minutes: 900
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: [self-hosted, linux, "${{ matrix.cpu }}", "${{ matrix.runner }}"]
+    env:
+      PLAN_JSON: ${{ needs.plan.outputs.plan }}
+      DAILY_ARCH: ${{ matrix.arch }}
+      DAILY_BRANCH: ${{ matrix.branch }}
+      EXPECTED_RUNNER: ${{ matrix.runner }}
+    steps:
+      - name: Check the pinned runner and attempt
+        env:
+          ATTEMPT: ${{ needs.plan.outputs.attempt }}
+        run: |
+          [[ "$RUNNER_NAME" == "$EXPECTED_RUNNER" && "$ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] || {
+            echo "::error::Runner or build attempt changed. Re-run all jobs."
+            exit 1
+          }
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: ci
+      - name: Check out the pinned source separately from the build scripts
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+          path: source
+      - name: Prepare the native environment
+        run: bash ci/publish/prepare_runner.sh
+      - name: Build and validate all three native wheels
+        run: python3 ci/publish/build_wheels.py
+
+  validate:
+    name: OBS and regression / ${{ matrix.branch }} / ${{ matrix.platform }}
+    # Default needs semantics wait for every architecture and require all builds to pass.
+    needs: [plan, build]
+    timeout-minutes: 960
+    environment: daily-mirror
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: [self-hosted, linux, "${{ matrix.cpu }}", "${{ matrix.runner }}"]
+    env:
+      PLAN_JSON: ${{ needs.plan.outputs.plan }}
+      DAILY_ARCH: ${{ matrix.arch }}
+      DAILY_BRANCH: ${{ matrix.branch }}
+      EXPECTED_RUNNER: ${{ matrix.runner }}
+      REPORTS: ${{ inputs.channel }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.branch }}-${{ matrix.platform }}
+    steps:
+      - name: Check the pinned runner and attempt
+        env:
+          ATTEMPT: ${{ needs.plan.outputs.attempt }}
+        run: |
+          [[ "$RUNNER_NAME" == "$EXPECTED_RUNNER" && "$ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] || {
+            echo "::error::Runner or build attempt changed. Re-run all jobs."
+            exit 1
+          }
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            ci
+            examples
+            tests/atk/smoke
+      - name: Upload to OBS and test the same local build in parallel
+        env:
+          OBS_ACCESS_KEY: ${{ secrets.OBS_ACCESS_KEY }}
+          OBS_SECRET_KEY: ${{ secrets.OBS_SECRET_KEY }}
+          CI_NPU_LOCK_DIR: /home/huangjunzhe/ci/tmp/npu-locks
+          CI_CACHE_ROOT: /home/huangjunzhe/ci/cache_root
+        run: |
+          set -euo pipefail
+          export REPORTS="$PWD/$REPORTS"
+          export FLA_PKG_RUN_ROOT="$HOME/.local/state/fla-daily"
+          mkdir -p "$REPORTS"
+          "$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/upload_plan.py &
+          upload_pid=$!
+          unset OBS_ACCESS_KEY OBS_SECRET_KEY
+          status=0
+          bash ci/publish/run_regression.sh || status=1
+          wait "$upload_pid" || status=1
+          exit "$status"
+      - name: Publish regression summary
+        if: always()
+        run: |
+          for section in upload models summary; do
+            if [[ -s "$REPORTS/$section.md" ]]; then cat "$REPORTS/$section.md" >> "$GITHUB_STEP_SUMMARY"; fi
+          done
+          if [[ ! -s "$REPORTS/summary.md" ]]; then
+            echo "### $DAILY_BRANCH · $DAILY_ARCH · ATK 未完成，请检查日志" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ env.REPORTS }}
+          path: ${{ env.REPORTS }}
+          retention-days: 14
+          if-no-files-found: warn
