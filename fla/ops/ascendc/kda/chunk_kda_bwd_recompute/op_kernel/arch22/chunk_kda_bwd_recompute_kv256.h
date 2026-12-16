@@ -401,7 +401,7 @@ __aicore__ inline void RunRecomputeKv256(
     }
 }
 
-// General Cube+Vector recompute for K in {64, 128} and V in {32, 64, 128}.
+// General Cube+Vector recompute for K in {60, 64, 100, 128} and V in {32, 60, 64, 100, 128}.
 // Supports safe_gate=True (sigmoid), safe_gate=False (softplus), and use_gate=False.
 template <class ValueT, class GateT>
 __aicore__ inline void RunRecomputeSmallCube(
@@ -414,10 +414,15 @@ __aicore__ inline void RunRecomputeSmallCube(
     constexpr uint16_t FREE_BASE = 2;
     const uint32_t K = static_cast<uint32_t>(t.K);
     const uint32_t V = static_cast<uint32_t>(t.V);
-    const uint32_t halfK = K / 2U; // 32 or 64
-    const uint32_t halfV = V / 2U; // 16, 32, or 64
+    const uint32_t Kp = (K + 31U) & ~31U; // 64 for 60/64, 128 for 100/128
+    const uint32_t Vp = (V + 31U) & ~31U; // 32 for 32, 64 for 60/64, 128 for 100/128
+    const uint32_t halfK = Kp / 2U;       // 32 or 64 (multiple of 16)
+    const uint32_t halfV = Vp / 2U;       // 16, 32, or 64 (multiple of 16)
     const uint8_t kBlk = static_cast<uint8_t>(halfK / 8U);
     const uint8_t vBlk = static_cast<uint8_t>(halfV / 8U);
+    const bool padK = (K != Kp);
+    const bool padV = (V != Vp);
+    const bool padOut = padK || padV;
     const uint64_t totalTasks = static_cast<uint64_t>(t.chunkNum) * static_cast<uint64_t>(t.Hv);
     const uint64_t stride = static_cast<uint64_t>(t.usedAic);
     const bool valueTm = (t.reserved & 4) != 0;
@@ -433,6 +438,20 @@ __aicore__ inline void RunRecomputeSmallCube(
         const uint32_t lane = GetSubBlockIdx();
         const uint32_t colK = lane * halfK;
         const uint32_t colV = lane * halfV;
+        const uint32_t nK = (K > colK) ? ((K - colK < halfK) ? (K - colK) : halfK) : 0U;
+        const uint32_t nV = (V > colV) ? ((V - colV < halfV) ? (V - colV) : halfV) : 0U;
+        const uint32_t alignedKF = (nK + 7U) & ~7U;
+        const uint32_t alignedVF = (nV + 7U) & ~7U;
+        const uint8_t rightPadKF = static_cast<uint8_t>(alignedKF - nK);
+        const uint8_t rightPadVF = static_cast<uint8_t>(alignedVF - nV);
+        const uint32_t ubStrideKF = (halfK - alignedKF) / 8U;
+        const uint32_t ubStrideVF = (halfV - alignedVF) / 8U;
+        const uint32_t alignedKH = (nK + 15U) & ~15U;
+        const uint32_t alignedVH = (nV + 15U) & ~15U;
+        const uint8_t rightPadKH = static_cast<uint8_t>(alignedKH - nK);
+        const uint8_t rightPadVH = static_cast<uint8_t>(alignedVH - nV);
+        const uint32_t ubStrideKH = (halfK - alignedKH) / 16U;
+        const uint32_t ubStrideVH = (halfV - alignedVH) / 16U;
         GM_ADDR blockWs = workspace + static_cast<uint64_t>(block) * RECOMPUTE_KV256_BLOCK_BYTES;
 
         TPipe pipe;
@@ -469,10 +488,11 @@ __aicore__ inline void RunRecomputeSmallCube(
         const event_t evVMte2 = static_cast<event_t>(pipe.AllocEventID<HardEvent::V_MTE2>());
         const event_t evVMte3 = static_cast<event_t>(pipe.AllocEventID<HardEvent::V_MTE3>());
         const event_t evMte3V = static_cast<event_t>(pipe.AllocEventID<HardEvent::MTE3_V>());
+        const event_t evMte2Mte3 = static_cast<event_t>(pipe.AllocEventID<HardEvent::MTE2_MTE3>());
         const event_t evMte3Mte2 = static_cast<event_t>(pipe.AllocEventID<HardEvent::MTE3_MTE2>());
         const event_t evVS = static_cast<event_t>(pipe.AllocEventID<HardEvent::V_S>());
 
-        GlobalTensor<float> qGm, kGm, betaGm, aLogGm, biasGm, qgGm, kgGm, gkGm;
+        GlobalTensor<float> qGm, kGm, betaGm, aLogGm, biasGm, qgGm, kgGm, gkGm, wGm, uGm;
         GlobalTensor<ValueT> vGm;
         GlobalTensor<GateT> gGm;
         qGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(q));
@@ -485,6 +505,48 @@ __aicore__ inline void RunRecomputeSmallCube(
         qgGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(qg));
         kgGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(kg));
         gkGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(gk));
+        wGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(w));
+        uGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(u));
+
+        auto flushSlot = [&](uint64_t prevTask, uint32_t s) {
+            const uint64_t pChunk = prevTask / static_cast<uint64_t>(t.Hv);
+            const uint64_t pHead = prevTask % static_cast<uint64_t>(t.Hv);
+            uint64_t pBegin = 0, pEnd = 0, pBatch = 0;
+            RecomputeKv256Coords(t, cu, indices, pChunk, pBegin, pEnd, pBatch);
+            const uint32_t pRows = (pEnd - pBegin < 64ULL) ? static_cast<uint32_t>(pEnd - pBegin) : 64U;
+            const uint64_t pTok = (pBatch * static_cast<uint64_t>(t.Hv) + pHead) * static_cast<uint64_t>(t.T) + pBegin;
+            GlobalTensor<float> wTmpGm, uTmpGm;
+            wTmpGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(blockWs + s * RECOMPUTE_KV256_SLOT_BYTES + 65536ULL));
+            uTmpGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(blockWs + s * RECOMPUTE_KV256_SLOT_BYTES + 98304ULL));
+            SetFlag<HardEvent::V_MTE2>(evVMte2);
+            WaitFlag<HardEvent::V_MTE2>(evVMte2);
+            for (uint32_t r0 = 0; r0 < pRows; r0 += 16U) {
+                const uint32_t cnt = (pRows - r0 < 16U) ? (pRows - r0) : 16U;
+                DataCopyPadExtParams<float> npad{false, 0, 0, 0.0f};
+                if (padK) {
+                    DataCopyExtParams rcp{static_cast<uint16_t>(cnt), halfK * 4U, halfK * 4U, 0, 0};
+                    DataCopyPad(o1, wTmpGm[r0 * Kp + colK], rcp, npad);
+                }
+                if (padV) {
+                    DataCopyExtParams rcp{static_cast<uint16_t>(cnt), halfV * 4U, halfV * 4U, 0, 0};
+                    DataCopyPad(o2, uTmpGm[r0 * Vp + colV], rcp, npad);
+                }
+                SetFlag<HardEvent::MTE2_MTE3>(evMte2Mte3);
+                WaitFlag<HardEvent::MTE2_MTE3>(evMte2Mte3);
+                if (padK) {
+                    DataCopyExtParams wcp{static_cast<uint16_t>(cnt), nK * 4U, ubStrideKF, (K - nK) * 4U, 0};
+                    DataCopyPad(wGm[pTok * K + uint64_t(r0) * K + colK], o1, wcp);
+                }
+                if (padV) {
+                    DataCopyExtParams wcp{static_cast<uint16_t>(cnt), nV * 4U, ubStrideVF, (V - nV) * 4U, 0};
+                    DataCopyPad(uGm[pTok * V + uint64_t(r0) * V + colV], o2, wcp);
+                }
+                SetFlag<HardEvent::MTE3_MTE2>(evMte3Mte2);
+                WaitFlag<HardEvent::MTE3_MTE2>(evMte3Mte2);
+            }
+            SetFlag<HardEvent::MTE3_V>(evMte3V);
+            WaitFlag<HardEvent::MTE3_V>(evMte3V);
+        };
 
         uint64_t iter = 0;
         for (uint64_t task = block; task < totalTasks; task += stride, ++iter) {
@@ -502,6 +564,9 @@ __aicore__ inline void RunRecomputeSmallCube(
             const uint64_t tokBaseK = token * static_cast<uint64_t>(K) + colK;
 
             Duplicate(betaL, 0.0f, 64);
+            if (useGate && t.hasDtBias && nK < halfK) {
+                Duplicate(biasL, 0.0f, halfK);
+            }
             SetFlag<HardEvent::V_MTE2>(evVMte2);
             WaitFlag<HardEvent::V_MTE2>(evVMte2);
             {
@@ -511,8 +576,8 @@ __aicore__ inline void RunRecomputeSmallCube(
             }
             float aVal = 1.0f;
             if (useGate && t.hasDtBias) {
-                DataCopyExtParams bc{1, halfK * 4U, 0, 0, 0};
-                DataCopyPadExtParams<float> bp{false, 0, 0, 0.0f};
+                DataCopyExtParams bc{1, nK * 4U, 0, 0, 0};
+                DataCopyPadExtParams<float> bp{rightPadKF != 0U, 0, rightPadKF, 0.0f};
                 DataCopyPad(biasL, biasGm[head * static_cast<uint64_t>(K) + colK], bc, bp);
             }
             if (useGate && t.hasALog) {
@@ -537,18 +602,25 @@ __aicore__ inline void RunRecomputeSmallCube(
             for (uint32_t r0 = 0; r0 < rows; r0 += 16U) {
                 const uint32_t cnt = (rows - r0 < 16U) ? (rows - r0) : 16U;
                 const uint32_t elems = cnt * halfK;
+                if (nK < halfK) {
+                    if constexpr (sizeof(GateT) == 4) {
+                        Duplicate(t1, 0.0f, elems);
+                    } else {
+                        Duplicate(rawF, 0.0f, elems);
+                    }
+                }
                 SetFlag<HardEvent::V_MTE2>(evVMte2);
                 WaitFlag<HardEvent::V_MTE2>(evVMte2);
                 if constexpr (sizeof(GateT) == 4) {
-                    DataCopyExtParams gc{static_cast<uint16_t>(cnt), halfK * 4U,
-                                         static_cast<uint32_t>((gRowStride - halfK) * 4U), 0, 0};
-                    DataCopyPadExtParams<float> gp{false, 0, 0, 0.0f};
+                    DataCopyExtParams gc{static_cast<uint16_t>(cnt), nK * 4U,
+                                         static_cast<uint32_t>((gRowStride - nK) * 4U), ubStrideKF, 0};
+                    DataCopyPadExtParams<float> gp{rightPadKF != 0U, 0, rightPadKF, 0.0f};
                     DataCopyPad(t1, gGm[gBase + uint64_t(r0) * gRowStride], gc, gp);
                 } else {
                     auto gRaw = rawF.ReinterpretCast<GateT>();
-                    DataCopyExtParams gc{static_cast<uint16_t>(cnt), static_cast<uint32_t>(halfK * sizeof(GateT)),
-                                         static_cast<uint32_t>((gRowStride - halfK) * sizeof(GateT)), 0, 0};
-                    DataCopyPadExtParams<GateT> gp{false, 0, 0, GateT(0)};
+                    DataCopyExtParams gc{static_cast<uint16_t>(cnt), static_cast<uint32_t>(nK * sizeof(GateT)),
+                                         static_cast<uint32_t>((gRowStride - nK) * sizeof(GateT)), ubStrideKH, 0};
+                    DataCopyPadExtParams<GateT> gp{rightPadKH != 0U, 0, rightPadKH, GateT(0)};
                     DataCopyPad(gRaw, gGm[gBase + uint64_t(r0) * gRowStride], gc, gp);
                 }
                 SetFlag<HardEvent::MTE2_V>(evMte2V);
@@ -614,7 +686,7 @@ __aicore__ inline void RunRecomputeSmallCube(
             SetFlag<HardEvent::V_MTE3>(evVMte3);
             WaitFlag<HardEvent::V_MTE3>(evVMte3);
             {
-                DataCopyExtParams wc{static_cast<uint16_t>(rows), halfK * 4U, 0, halfK * 4U, 0};
+                DataCopyExtParams wc{static_cast<uint16_t>(rows), nK * 4U, ubStrideKF, (K - nK) * 4U, 0};
                 DataCopyPad(gkGm[tokBaseK], gkL, wc);
             }
             Adds(lastGL, gkL[(rows - 1U) * halfK], 0.0f, halfK);
@@ -624,11 +696,16 @@ __aicore__ inline void RunRecomputeSmallCube(
 
             const uint32_t slot = static_cast<uint32_t>(iter & 1ULL);
             if (iter >= 2ULL) {
-                CrossCoreWaitFlag<0x2, PIPE_MTE3>(FREE_BASE + slot);
+                if (padOut) {
+                    CrossCoreWaitFlag<0x2, PIPE_MTE2>(FREE_BASE + slot);
+                    flushSlot(task - 2ULL * stride, slot);
+                } else {
+                    CrossCoreWaitFlag<0x2, PIPE_MTE3>(FREE_BASE + slot);
+                }
             }
             GlobalTensor<float> wRhsGm, uRhsGm;
             wRhsGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(blockWs + slot * RECOMPUTE_KV256_SLOT_BYTES));
-            uRhsGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(blockWs + slot * RECOMPUTE_KV256_SLOT_BYTES + 65536ULL));
+            uRhsGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(blockWs + slot * RECOMPUTE_KV256_SLOT_BYTES + 32768ULL));
 
             const float expScale = useExp2 ? 0.6931471805599453f : 1.0f;
             for (uint32_t r0 = 0; r0 < 64U; r0 += 16U) {
@@ -639,30 +716,42 @@ __aicore__ inline void RunRecomputeSmallCube(
                     WaitFlag<HardEvent::V_MTE3>(evVMte3);
                     DataCopyExtParams zK{16, halfK * 4U, 0, halfK * 4U, 0};
                     DataCopyExtParams zV{16, halfV * 4U, 0, halfV * 4U, 0};
-                    DataCopyPad(wRhsGm[r0 * K + colK], o1, zK);
-                    DataCopyPad(uRhsGm[r0 * V + colV], o1, zV);
+                    DataCopyPad(wRhsGm[r0 * Kp + colK], o1, zK);
+                    DataCopyPad(uRhsGm[r0 * Vp + colV], o1, zV);
                     SetFlag<HardEvent::MTE3_V>(evMte3V);
                     WaitFlag<HardEvent::MTE3_V>(evMte3V);
                     continue;
                 }
                 const uint32_t elemsK = cnt * halfK;
                 const uint32_t elemsV = cnt * halfV;
+                if (nK < halfK) {
+                    Duplicate(qL, 0.0f, elemsK);
+                    Duplicate(kL, 0.0f, elemsK);
+                }
+                if (nV < halfV) {
+                    if constexpr (sizeof(ValueT) == 4) {
+                        Duplicate(vL, 0.0f, elemsV);
+                    } else {
+                        Duplicate(rawF, 0.0f, elemsV);
+                    }
+                }
                 SetFlag<HardEvent::V_MTE2>(evVMte2);
                 WaitFlag<HardEvent::V_MTE2>(evVMte2);
                 {
-                    DataCopyExtParams fcp{static_cast<uint16_t>(cnt), halfK * 4U, halfK * 4U, 0, 0};
-                    DataCopyPadExtParams<float> fpad{false, 0, 0, 0.0f};
+                    DataCopyExtParams fcp{static_cast<uint16_t>(cnt), nK * 4U, (K - nK) * 4U, ubStrideKF, 0};
+                    DataCopyPadExtParams<float> fpad{rightPadKF != 0U, 0, rightPadKF, 0.0f};
                     DataCopyPad(qL, qGm[tokBaseK + uint64_t(r0) * K], fcp, fpad);
                     DataCopyPad(kL, kGm[tokBaseK + uint64_t(r0) * K], fcp, fpad);
                     if constexpr (sizeof(ValueT) == 4) {
-                        DataCopyExtParams vcp{static_cast<uint16_t>(cnt), halfV * 4U,
-                                              static_cast<uint32_t>((vRowStride - halfV) * 4U), 0, 0};
-                        DataCopyPad(vL, vGm[vBase + uint64_t(r0) * vRowStride], vcp, fpad);
+                        DataCopyExtParams vcp{static_cast<uint16_t>(cnt), nV * 4U,
+                                              static_cast<uint32_t>((vRowStride - nV) * 4U), ubStrideVF, 0};
+                        DataCopyPadExtParams<float> vpad{rightPadVF != 0U, 0, rightPadVF, 0.0f};
+                        DataCopyPad(vL, vGm[vBase + uint64_t(r0) * vRowStride], vcp, vpad);
                     } else {
                         auto vRaw = rawF.ReinterpretCast<ValueT>();
-                        DataCopyExtParams vcp{static_cast<uint16_t>(cnt), static_cast<uint32_t>(halfV * sizeof(ValueT)),
-                                              static_cast<uint32_t>((vRowStride - halfV) * sizeof(ValueT)), 0, 0};
-                        DataCopyPadExtParams<ValueT> vpad{false, 0, 0, ValueT(0)};
+                        DataCopyExtParams vcp{static_cast<uint16_t>(cnt), static_cast<uint32_t>(nV * sizeof(ValueT)),
+                                              static_cast<uint32_t>((vRowStride - nV) * sizeof(ValueT)), ubStrideVH, 0};
+                        DataCopyPadExtParams<ValueT> vpad{rightPadVH != 0U, 0, rightPadVH, ValueT(0)};
                         DataCopyPad(vRaw, vGm[vBase + uint64_t(r0) * vRowStride], vcp, vpad);
                     }
                 }
@@ -692,10 +781,10 @@ __aicore__ inline void RunRecomputeSmallCube(
                 SetFlag<HardEvent::V_MTE3>(evVMte3);
                 WaitFlag<HardEvent::V_MTE3>(evVMte3);
                 {
-                    DataCopyExtParams wc{static_cast<uint16_t>(cnt), halfK * 4U, 0, halfK * 4U, 0};
+                    DataCopyExtParams wc{static_cast<uint16_t>(cnt), nK * 4U, ubStrideKF, (K - nK) * 4U, 0};
                     DataCopyExtParams wsCp{16, halfK * 4U, 0, halfK * 4U, 0};
                     DataCopyPad(qgGm[tokBaseK + uint64_t(r0) * K], o1, wc);
-                    DataCopyPad(wRhsGm[r0 * K + colK], o2, wsCp);
+                    DataCopyPad(wRhsGm[r0 * Kp + colK], o2, wsCp);
                 }
                 SetFlag<HardEvent::MTE3_V>(evMte3V);
                 WaitFlag<HardEvent::MTE3_V>(evMte3V);
@@ -717,10 +806,10 @@ __aicore__ inline void RunRecomputeSmallCube(
                 SetFlag<HardEvent::V_MTE3>(evVMte3);
                 WaitFlag<HardEvent::V_MTE3>(evVMte3);
                 {
-                    DataCopyExtParams wc{static_cast<uint16_t>(cnt), halfK * 4U, 0, halfK * 4U, 0};
+                    DataCopyExtParams wc{static_cast<uint16_t>(cnt), nK * 4U, ubStrideKF, (K - nK) * 4U, 0};
                     DataCopyExtParams wsCp{16, halfV * 4U, 0, halfV * 4U, 0};
                     DataCopyPad(kgGm[tokBaseK + uint64_t(r0) * K], o1, wc);
-                    DataCopyPad(uRhsGm[r0 * V + colV], o2, wsCp);
+                    DataCopyPad(uRhsGm[r0 * Vp + colV], o2, wsCp);
                 }
                 SetFlag<HardEvent::MTE3_V>(evMte3V);
                 WaitFlag<HardEvent::MTE3_V>(evMte3V);
@@ -731,12 +820,19 @@ __aicore__ inline void RunRecomputeSmallCube(
         }
 
         for (uint64_t i = (iter > 2ULL ? iter - 2ULL : 0ULL); i < iter; ++i) {
-            CrossCoreWaitFlag<0x2, PIPE_MTE3>(FREE_BASE + static_cast<uint16_t>(i & 1ULL));
+            const uint32_t s = static_cast<uint32_t>(i & 1ULL);
+            if (padOut) {
+                CrossCoreWaitFlag<0x2, PIPE_MTE2>(FREE_BASE + s);
+                flushSlot(block + i * stride, s);
+            } else {
+                CrossCoreWaitFlag<0x2, PIPE_MTE3>(FREE_BASE + s);
+            }
         }
         pipe.ReleaseEventID<HardEvent::MTE2_V>(evMte2V);
         pipe.ReleaseEventID<HardEvent::V_MTE2>(evVMte2);
         pipe.ReleaseEventID<HardEvent::V_MTE3>(evVMte3);
         pipe.ReleaseEventID<HardEvent::MTE3_V>(evMte3V);
+        pipe.ReleaseEventID<HardEvent::MTE2_MTE3>(evMte2Mte3);
         pipe.ReleaseEventID<HardEvent::MTE3_MTE2>(evMte3Mte2);
         pipe.ReleaseEventID<HardEvent::V_S>(evVS);
     }
@@ -757,10 +853,12 @@ __aicore__ inline void RunRecomputeSmallCube(
             const uint64_t token = (batch * static_cast<uint64_t>(t.Hv) + head) * static_cast<uint64_t>(t.T) + begin;
             const uint32_t slot = static_cast<uint32_t>(iter & 1ULL);
             const uint64_t wRhsAddr = reinterpret_cast<uint64_t>(blockWs) + slot * RECOMPUTE_KV256_SLOT_BYTES;
-            const uint64_t uRhsAddr = wRhsAddr + 65536ULL;
+            const uint64_t uRhsAddr = wRhsAddr + 32768ULL;
+            const uint64_t wTmpAddr = wRhsAddr + 65536ULL;
+            const uint64_t uTmpAddr = wRhsAddr + 98304ULL;
             const uint64_t aAddr = reinterpret_cast<uint64_t>(a) + token * 64ULL * 4ULL;
-            const uint64_t wOutAddr = reinterpret_cast<uint64_t>(w) + token * static_cast<uint64_t>(K) * 4ULL;
-            const uint64_t uOutAddr = reinterpret_cast<uint64_t>(u) + token * static_cast<uint64_t>(V) * 4ULL;
+            const uint64_t wOutAddr = padK ? wTmpAddr : (reinterpret_cast<uint64_t>(w) + token * static_cast<uint64_t>(K) * 4ULL);
+            const uint64_t uOutAddr = padV ? uTmpAddr : (reinterpret_cast<uint64_t>(u) + token * static_cast<uint64_t>(V) * 4ULL);
 
             CrossCoreWaitFlag<0x2, PIPE_MTE2>(READY_BASE + slot);
             cube.BeginRes();
@@ -768,15 +866,19 @@ __aicore__ inline void RunRecomputeSmallCube(
             cube.ReadyRes();
 
             cube.Gemm(0, 0, false, true, 0, 0,
-                      wRhsAddr, K, false, true, 0, 0,
-                      wOutAddr, K, true,
-                      64, K, 64, rows, K, 64);
+                      wRhsAddr, Kp, false, true, 0, 0,
+                      wOutAddr, Kp, true,
+                      64, Kp, 64, rows, Kp, 64);
             cube.Gemm(0, 0, false, true, 0, 0,
-                      uRhsAddr, V, false, true, 0, 0,
-                      uOutAddr, V, true,
-                      64, V, 64, rows, V, 64);
+                      uRhsAddr, Vp, false, true, 0, 0,
+                      uOutAddr, Vp, true,
+                      64, Vp, 64, rows, Vp, 64);
             cube.EndRes();
-            CrossCoreSetFlag<0x2, PIPE_MTE2>(FREE_BASE + slot);
+            if (padOut) {
+                CrossCoreSetFlag<0x2, PIPE_FIX>(FREE_BASE + slot);
+            } else {
+                CrossCoreSetFlag<0x2, PIPE_MTE2>(FREE_BASE + slot);
+            }
         }
         cube.End();
     }

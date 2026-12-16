@@ -29,7 +29,7 @@ __aicore__ inline void RunGeneralRecompute(GM_ADDR q,GM_ADDR k,GM_ADDR v,GM_ADDR
         RunRecomputeKv256<ValueT,GateT>(q,k,v,g,beta,a,aLog,bias,cu,indices,w,u,qg,kg,gk,workspace,t);
         return;
     }
-    if((t.K==64 || t.K==128) && (t.V==32 || t.V==64 || t.V==128)) {
+    if((t.K==60 || t.K==64 || t.K==100 || t.K==128) && (t.V==32 || t.V==60 || t.V==64 || t.V==100 || t.V==128)) {
         RunRecomputeSmallCube<ValueT,GateT>(q,k,v,g,beta,a,aLog,bias,cu,indices,w,u,qg,kg,gk,workspace,t);
         return;
     }

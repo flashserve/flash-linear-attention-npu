@@ -2154,7 +2154,7 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
         )
         if need_fast128 or need_general_pad:
             from torch.nn.functional import pad
-            target = 128 if (need_fast128 or max(kd, vd) > 64) else 64
+            target = 128 if need_fast128 else (64 if max(kd, vd) <= 64 else (100 if max(kd, vd) <= 100 else 128))
             g_rep = (hv // hk) if need_fast128 else 1
             absorb_svf = need_fast128 and bool(state_v_first)
             rows, cols = (kd, vd) if absorb_svf else ((vd, kd) if state_v_first else (kd, vd))
@@ -3417,7 +3417,7 @@ def _kda_bwd_arch22_launch(args, optimized=False):
         need_general_pad = not need_fast128 and (kd, vd) not in _KDA_ARCH22_NATIVE_KV
         if need_fast128 or need_general_pad:
             from torch.nn.functional import pad
-            target = 128 if (need_fast128 or max(kd, vd) > 64) else 64
+            target = 128 if need_fast128 else (64 if max(kd, vd) <= 64 else (100 if max(kd, vd) <= 100 else 128))
             g_rep = (hv // hk) if need_fast128 else 1
             dummy_a_log = need_fast128 and args.get("A_log") is None
             absorb_svf = need_fast128 and state_v_first

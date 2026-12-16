@@ -102,7 +102,7 @@ ge::graphStatus Tiling4ChunkKdaBwdRecompute(gert::TilingContext *context)
             }
         }else tiling->chunkNum=tiling->B*((tiling->T+63)/64);
         const bool fastKv256=(K==256 && V==256);
-        const bool fastSmallCube=(K==64 || K==128) && (V==32 || V==64 || V==128);
+        const bool fastSmallCube=(K==60 || K==64 || K==100 || K==128) && (V==32 || V==60 || V==64 || V==100 || V==128);
         const bool fastCube=fastKv256 || fastSmallCube;
         const int64_t aicCap=std::max<int64_t>(1,ascendcPlatform.GetCoreNumAic());
         const int64_t totalTasks=tiling->chunkNum*tiling->Hv;
