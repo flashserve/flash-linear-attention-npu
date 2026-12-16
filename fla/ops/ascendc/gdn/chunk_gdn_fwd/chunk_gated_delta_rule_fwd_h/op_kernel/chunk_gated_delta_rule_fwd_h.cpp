@@ -12,6 +12,8 @@
  * \brief
  */
 
+#include "kernel_operator.h"
+#include "chunk_gated_delta_rule_fwd_h_tiling_key.h"
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 #include "arch35/gemm/kernel/gdn_fwd_h_kernel.hpp"
 #include "arch35/gemm/kernel/gdn_fwd_h_kernel_preload.hpp"
@@ -140,23 +142,19 @@ __aicore__ inline void ChunkGatedDeltaRuleFwdHDispatch(GM_ADDR k, GM_ADDR w, GM_
 
 } // namespace GDN
 
-extern "C" __global__ __aicore__ void chunk_gated_delta_rule_fwd_h(GM_ADDR k, GM_ADDR w, GM_ADDR u, GM_ADDR g,
+template <uint32_t V_DIM>
+__global__ __aicore__ void chunk_gated_delta_rule_fwd_h(GM_ADDR k, GM_ADDR w, GM_ADDR u, GM_ADDR g,
                                                          GM_ADDR gk, GM_ADDR inital_state, GM_ADDR cu_seqlens, GM_ADDR chunk_indices,
                                                          GM_ADDR h, GM_ADDR v_new, GM_ADDR final_state,
                                                          GM_ADDR workspace, GM_ADDR tiling)
 {
     GM_ADDR user = AscendC::GetUserWorkspace(workspace);
 
-    if (TILING_KEY_IS(1)) {
-        KERNEL_TASK_TYPE(1, KERNEL_TYPE_MIX_AIC_1_2);
+    if constexpr (V_DIM == 128) {
         GDN::ChunkGatedDeltaRuleFwdHDispatch<DTYPE_K, Catlass::Gemm::Kernel::GDNFwdHTileShapes128, 128>(
             k, w, u, g, gk, inital_state, cu_seqlens, chunk_indices, h, v_new, final_state, tiling, user);
-    // The Arch22 FP32 preload path requires K=V=128 in both ACLNN and tiling.
-#if !defined(__NPU_ARCH__) || __NPU_ARCH__ != 2201 || !defined(ORIG_DTYPE_K) || ORIG_DTYPE_K != DT_FLOAT
-    } else if (TILING_KEY_IS(2)) {
-        KERNEL_TASK_TYPE(2, KERNEL_TYPE_MIX_AIC_1_2);
+    } else if constexpr (V_DIM == 256) {
         GDN::ChunkGatedDeltaRuleFwdHDispatch<DTYPE_K, Catlass::Gemm::Kernel::GDNFwdHTileShapes256, 256>(
             k, w, u, g, gk, inital_state, cu_seqlens, chunk_indices, h, v_new, final_state, tiling, user);
-#endif
     }
 }

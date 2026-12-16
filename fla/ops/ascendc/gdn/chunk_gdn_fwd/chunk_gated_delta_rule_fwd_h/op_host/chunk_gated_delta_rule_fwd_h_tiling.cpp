@@ -12,6 +12,7 @@
  * \brief
  */
 
+#include "../op_kernel/chunk_gated_delta_rule_fwd_h_tiling_key.h"
 #include "chunk_gated_delta_rule_fwd_h_tiling.h"
 #include <register/op_impl_registry.h>
 #include "tiling_base/data_copy_transpose_tiling.h"
@@ -51,8 +52,6 @@ static constexpr size_t ATTR_LOGICAL_V_HEADS_IDX = 5;
 static constexpr size_t ATTR_LOGICAL_K_DIM_IDX = 6;
 static constexpr size_t ATTR_LOGICAL_V_DIM_IDX = 7;
 
-static constexpr uint32_t TILING_KEY_V128 = 1;
-static constexpr uint32_t TILING_KEY_V256 = 2;
 static constexpr int64_t V_DIM_128 = 128;
 static constexpr int64_t V_DIM_256 = 256;
 
@@ -162,7 +161,7 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdH(gert::TilingContext *context)
     ChunkGatedDeltaRuleFwdHTilingProcessor processor(tilingCtx);
     processor.Process(plainTiling, blockDim, workspaceSize);
 
-    uint32_t tilingKey = plainTiling.vHeadDim > V_DIM_128 ? TILING_KEY_V256 : TILING_KEY_V128;
+    const uint64_t tilingKey = GET_TPL_TILING_KEY(plainTiling.vHeadDim > V_DIM_128 ? 256U : 128U);
     context->SetTilingKey(tilingKey);
     OP_LOGD(context->GetNodeName(), "tilingKey: %u (vHeadDim=%ld)", tilingKey, plainTiling.vHeadDim);
 

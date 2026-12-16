@@ -1,4 +1,5 @@
 // Copyright (c) 2026 Tianjin University, Ltd. SPDX-License-Identifier: BSD-3-Clause
+#include "../op_kernel/kda_fused32_tiling_key.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -68,7 +69,7 @@ static ge::graphStatus TilingKdaFused32(gert::TilingContext *ctx) {
     std::memcpy(ctx->GetRawTilingData()->GetData(), &t, sizeof(t));
     ctx->GetRawTilingData()->SetDataSize(sizeof(t));
     ctx->SetBlockDim(t.blocks);
-    ctx->SetTilingKey(c.recompute ? 4 : 2);
+    ctx->SetTilingKey(GET_TPL_TILING_KEY(c.recompute ? 4U : 2U));
     ctx->GetWorkspaceSizes(1)[0] = system + t.backwardPlan.bytes * t.blocks;
     return ge::GRAPH_SUCCESS;
 }
