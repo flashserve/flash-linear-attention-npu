@@ -185,6 +185,7 @@ public:
                 ld.repeatTimes = kr / 8; ld.srcStride = m / 16;
                 for (uint32_t row = 0; row < m / 16; ++row) {
                     LoadData(a2[row * kr * 16], a1[row * 128], ld);
+                    if(!kv256_)PipeBarrier<PIPE_MTE1>();
                 }
             }
             if (transposeB) {
@@ -206,9 +207,9 @@ public:
             mm.m = m; mm.n = n; mm.k = kr;
             mm.cmatrixInitVal = begin == 0 && !accumulate;
             mm.kDirectionAlign = transposeA;
-            // Prevent L0C read-after-write hazard on Ascend 910B when accumulating
-            // into the same L0C buffer across small-M or multi-K Mmad instructions.
-            if (kv256_ && !mm.cmatrixInitVal) PipeBarrier<PIPE_M>();
+            // Prevent L0C read-after-write hazard on Ascend 910B/910_93 when accumulating
+            // into the same L0C buffer across small-M, publish=false->accumulate, or multi-K Mmad.
+            if (!mm.cmatrixInitVal) PipeBarrier<PIPE_M>();
             Mmad(c, a2, b2, mm);
             if(dynamic_)Set<HardEvent::M_MTE1>(l0Free_[slot]);
             else {Set<HardEvent::M_MTE1>(slot);Wait<HardEvent::M_MTE1>(slot);}

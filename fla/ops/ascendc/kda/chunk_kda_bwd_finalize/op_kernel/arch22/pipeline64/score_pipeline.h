@@ -99,9 +99,7 @@ __aicore__ inline void ScorePipelineVector(MatrixVector &vector,AscendC::LocalTe
                 // Fixpipe publishes the final FP32 planes directly. No AIV
                 // result repacking and no result-slot credit is needed here.
                 CrossCoreWaitFlag<0x2,PIPE_MTE2>(SCORE_NATIVE_READY);
-                if(kv256) {
-                    SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
-                }
+                SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
                 CrossCoreSetFlag<0x2,PIPE_MTE3>(RETIRE_READY);CrossCoreWaitFlag<0x2,PIPE_MTE2>(RETIRE_ACK);
             } else vector.RunStage(stage,safe?5:0,true);
             bool nextSafe=false;
