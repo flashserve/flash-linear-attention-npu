@@ -216,3 +216,21 @@ def test_c32_empty_state(chunk, dtype, packed, has_state):
     assert o.numel() == 0
     expected = state.cpu() if has_state else torch.zeros(shape, dtype=torch.float32)
     torch.testing.assert_close(ht.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="requires DAV_2201")
+@pytest.mark.parametrize("chunk", [16, 32])
+def test_c32_dispatch_requires_beta_sigmoid(chunk):
+    import torch_npu  # noqa: F401
+    from fla_npu.ops.ascendc import _stable
+
+    device = torch.device(os.environ["GDN_TEST_DEVICE"])
+    if not torch.npu.get_device_name(device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93")):
+        pytest.skip("requires DAV_2201")
+    name = "npu_chunk_gated_delta_rule_fwd"
+    q = torch.ones(1, 1, 1, 128, dtype=torch.bfloat16, device=device)
+    g = torch.zeros(1, 1, 1, dtype=torch.float32, device=device)
+    with pytest.raises(RuntimeError, match="use_beta_sigmoid_in_kernel=True"):
+        _stable._op(name)(
+            q, q, q, g, g.bfloat16(), None, None, None, _stable._char_code(name, "layout", "BNSD"),
+            1., chunk, False, True, False, False, False, False, False, False, _stable._current_stream_ptr())

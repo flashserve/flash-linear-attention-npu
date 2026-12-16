@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <stdexcept>
 #include <tuple>
 #include <vector>
 
@@ -82,6 +83,12 @@ run_npu_chunk_gated_delta_rule_fwd(
     std::optional<Tensor> a_log, std::optional<Tensor> dt_bias) {
   namespace layout_math = fla_npu_stable::stable::layout_math;
   const TensorMeta q_meta = meta_of(q);
+  if ((chunk_size == 16 || chunk_size == 32) &&
+      q_meta.scalar_type == fla_npu_stable::stable::at_shim::kBFloat16 &&
+      !use_beta_sigmoid_in_kernel) {
+    throw std::runtime_error(
+        "BF16 chunk_size=16/32 requires use_beta_sigmoid_in_kernel=True.");
+  }
   const TensorMeta k_meta = meta_of(k);
   const TensorMeta v_meta = meta_of(v);
   const std::vector<int64_t> cu = int_values(cu_seqlens);
