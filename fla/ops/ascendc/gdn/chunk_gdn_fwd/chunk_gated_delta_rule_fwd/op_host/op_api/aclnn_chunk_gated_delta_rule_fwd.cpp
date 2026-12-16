@@ -1346,6 +1346,29 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
         // BSND o directly. Only the inputs are transposed here.
         const bool sequenceMajor = std::strcmp(params.layout, "BSND") == 0 ||
                                    std::strcmp(params.layout, "TND") == 0;
+        // The kernel writes dense buffers. Transposed hats and scalar caches
+        // already use executor storage and their own public-layout copy below.
+        struct OutputView {
+            const aclTensor **slot;
+            const aclTensor *destination;
+        };
+        const OutputView direct[] = {
+            {&params.oOut, oOut}, {&params.finalStateOutOptional, finalStateOutOptional},
+            {&params.aOutOptional, aOutOptional}, {&params.hOutOptional, hOutOptional},
+            {&params.qRstdOutOptional, qRstdOutOptional}, {&params.kRstdOutOptional, kRstdOutOptional},
+            {&params.qHatOutOptional, sequenceMajor ? nullptr : qHatOutOptional},
+            {&params.kHatOutOptional, sequenceMajor ? nullptr : kHatOutOptional}};
+        for (const auto &view : direct) {
+            const auto *dst = view.destination;
+            if (dst != nullptr && !IsContiguous(dst)) {
+                *view.slot = executorPtr->AllocTensor(dst->GetViewShape(), dst->GetDataType(), Format::FORMAT_ND);
+                if (*view.slot == nullptr) {
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "C16/C32 output", "failed to allocate contiguous output storage");
+                    return ACLNN_ERR_INNER_NULLPTR;
+                }
+            }
+        }
         const int64_t batch = Dim(params.q, 0);
         const int64_t hv = sequenceMajor ? Dim(params.v, 2) : Dim(params.v, 1);
         const int64_t kDim = Dim(params.q, 3);
@@ -1428,6 +1451,19 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
             exportH ? params.hOutOptional
                     : executorPtr->AllocTensor(MakeShape({1}), params.q->GetDataType(), Format::FORMAT_ND),
             exportH, betaArg, exportBeta, executorPtr);
+        if (chunk32Result[0] == nullptr || chunk32Result[1] == nullptr) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                OP_NAME, "C16/C32 launch", "expected output and state descriptors, got null");
+            return static_cast<aclnnStatus>(169115);
+        }
+        for (const auto &view : direct) {
+            if (view.destination != nullptr && *view.slot != view.destination &&
+                ViewCopyIfPresent(*view.slot, view.destination, executorPtr) != ACLNN_SUCCESS) {
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    OP_NAME, "C16/C32 output", "failed to restore the strided output view");
+                return ACLNN_ERR_INNER_NULLPTR;
+            }
+        }
         if (exportL2 && sequenceMajor) {
             const aclTensor *qHatBsnd = TransposeContiguous(qHatHead, {0, 2, 1, 3}, executorPtr);
             const aclTensor *kHatBsnd = TransposeContiguous(kHatHead, {0, 2, 1, 3}, executorPtr);
@@ -1454,10 +1490,6 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
                 return ACLNN_ERR_INNER_NULLPTR;
             }
         }
-        GDN_STAGE_CHECK(chunk32Result[0] != nullptr &&
-                            chunk32Result[1] != nullptr,
-                        169115);
-
         *workspaceSize = uniqueExecutor->GetWorkspaceSize();
         uniqueExecutor.ReleaseTo(executor);
         return ACLNN_SUCCESS;
