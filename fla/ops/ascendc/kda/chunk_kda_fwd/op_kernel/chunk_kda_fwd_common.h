@@ -240,22 +240,34 @@ __aicore__ inline void RunFwdH(
     stateOp.Process();
 }
 
-template <typename T, typename BETA_T, typename TilingData>
+template <typename T, uint32_t COMPILE_V, typename TilingData>
+__aicore__ inline void DispatchFwdH(
+    GM_ADDR initialState, GM_ADDR cuSeqlens, GM_ADDR chunkIndices,
+    const ChunkKdaFwdAddresses &addresses, GM_ADDR userWorkspace, const TilingData &tiling)
+{
+    // Key 2 fixes V at 128. Only the generic key needs the wider FwdH tile on Arch22.
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
+    if constexpr (COMPILE_V != 128)
+#endif
+    {
+        if (tiling.vHeadDim > 128) {
+            RunFwdH<T, Catlass::Gemm::Kernel::GDNFwdHTileShapes256>(
+                initialState, cuSeqlens, chunkIndices, addresses, userWorkspace, tiling);
+            return;
+        }
+    }
+    RunFwdH<T, Catlass::Gemm::Kernel::GDNFwdHTileShapes128>(
+        initialState, cuSeqlens, chunkIndices, addresses, userWorkspace, tiling);
+}
+
+template <typename T, typename BETA_T, typename TilingData, uint32_t COMPILE_V = 0>
 __aicore__ inline void RunGenericBackEnd(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR beta, GM_ADDR initialState,
     GM_ADDR cuSeqlens, GM_ADDR chunkIndices, GM_ADDR aqk, GM_ADDR attnOut,
     const ChunkKdaFwdAddresses &addresses, GM_ADDR userWorkspace,
     const TilingData &tiling)
 {
-    if (tiling.vHeadDim > 128) {
-        RunFwdH<T, Catlass::Gemm::Kernel::GDNFwdHTileShapes256>(
-            initialState, cuSeqlens, chunkIndices, addresses,
-            userWorkspace, tiling);
-    } else {
-        RunFwdH<T, Catlass::Gemm::Kernel::GDNFwdHTileShapes128>(
-            initialState, cuSeqlens, chunkIndices, addresses,
-            userWorkspace, tiling);
-    }
+    DispatchFwdH<T, COMPILE_V>(initialState, cuSeqlens, chunkIndices, addresses, userWorkspace, tiling);
     SyncAll<false>();
     TPipe pipe;
     KdaFinalize::RunChunkKdaOutput<T, float, BETA_T>(
@@ -264,22 +276,14 @@ __aicore__ inline void RunGenericBackEnd(
         addresses.vNew, addresses.h, attnOut, userWorkspace, tiling, pipe);
 }
 
-template <typename T, typename BETA_T, typename TilingData>
+template <typename T, typename BETA_T, typename TilingData, uint32_t COMPILE_V = 0>
 __aicore__ inline void RunGenericBackEnd(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR beta, GM_ADDR initialState,
     GM_ADDR cuSeqlens, GM_ADDR chunkIndices, GM_ADDR aqk, GM_ADDR attnOut,
     const ChunkKdaFwdAddresses &addresses, GM_ADDR userWorkspace,
     const TilingData &tiling, TPipe &pipe)
 {
-    if (tiling.vHeadDim > 128) {
-        RunFwdH<T, Catlass::Gemm::Kernel::GDNFwdHTileShapes256>(
-            initialState, cuSeqlens, chunkIndices, addresses,
-            userWorkspace, tiling);
-    } else {
-        RunFwdH<T, Catlass::Gemm::Kernel::GDNFwdHTileShapes128>(
-            initialState, cuSeqlens, chunkIndices, addresses,
-            userWorkspace, tiling);
-    }
+    DispatchFwdH<T, COMPILE_V>(initialState, cuSeqlens, chunkIndices, addresses, userWorkspace, tiling);
     SyncAll<false>();
     KdaFinalize::RunChunkKdaOutput<T, float, BETA_T>(
         q, k, v, addresses.gk, beta, initialState, cuSeqlens,
@@ -323,7 +327,7 @@ __aicore__ inline void RunGeneric(
             q, k, v, g, beta, aLog, dtBias, initialState, cuSeqlens,
             chunkIndices, aqk, akk, addresses, userWorkspace, tiling, pipe);
     }
-    RunGenericBackEnd<T, BETA_T, TilingData>(
+    RunGenericBackEnd<T, BETA_T, TilingData, COMPILE_V>(
         q, k, v, beta, initialState, cuSeqlens, chunkIndices, aqk,
         attnOut, addresses, userWorkspace, tiling);
 #endif

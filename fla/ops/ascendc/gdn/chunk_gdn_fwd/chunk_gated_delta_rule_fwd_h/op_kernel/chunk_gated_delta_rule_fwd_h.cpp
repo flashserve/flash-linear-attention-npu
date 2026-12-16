@@ -90,6 +90,7 @@ __aicore__ inline void ChunkGatedDeltaRuleFwdHDispatchGate(
 {
     constexpr int64_t DTYPE_BF16 = 1;
     constexpr int64_t DTYPE_FP32 = 2;
+    // A BF16 K signature admits BF16 and FP32 gates. FP16 K also admits BF16 gates.
     if (gateDataType == DTYPE_FP32) {
         ChunkGatedDeltaRuleFwdHLaunchTyped<DataT, float, StateT, TileShapes, useExp2, V_DIM>(
             k, w, u, g, gk, inital_state, cu_seqlens, chunk_indices, h, v_new,
@@ -98,10 +99,12 @@ __aicore__ inline void ChunkGatedDeltaRuleFwdHDispatchGate(
         ChunkGatedDeltaRuleFwdHLaunchTyped<DataT, bfloat16_t, StateT, TileShapes, useExp2, V_DIM>(
             k, w, u, g, gk, inital_state, cu_seqlens, chunk_indices, h, v_new,
             final_state, tiling, user, useGk, useG);
+#if !defined(__NPU_ARCH__) || __NPU_ARCH__ != 2201 || !defined(ORIG_DTYPE_K) || ORIG_DTYPE_K != DT_BF16
     } else {
         ChunkGatedDeltaRuleFwdHLaunchTyped<DataT, half, StateT, TileShapes, useExp2, V_DIM>(
             k, w, u, g, gk, inital_state, cu_seqlens, chunk_indices, h, v_new,
             final_state, tiling, user, useGk, useG);
+#endif
     }
 }
 
@@ -148,9 +151,12 @@ extern "C" __global__ __aicore__ void chunk_gated_delta_rule_fwd_h(GM_ADDR k, GM
         KERNEL_TASK_TYPE(1, KERNEL_TYPE_MIX_AIC_1_2);
         GDN::ChunkGatedDeltaRuleFwdHDispatch<DTYPE_K, Catlass::Gemm::Kernel::GDNFwdHTileShapes128, 128>(
             k, w, u, g, gk, inital_state, cu_seqlens, chunk_indices, h, v_new, final_state, tiling, user);
+    // The Arch22 FP32 preload path requires K=V=128 in both ACLNN and tiling.
+#if !defined(__NPU_ARCH__) || __NPU_ARCH__ != 2201 || !defined(ORIG_DTYPE_K) || ORIG_DTYPE_K != DT_FLOAT
     } else if (TILING_KEY_IS(2)) {
         KERNEL_TASK_TYPE(2, KERNEL_TYPE_MIX_AIC_1_2);
         GDN::ChunkGatedDeltaRuleFwdHDispatch<DTYPE_K, Catlass::Gemm::Kernel::GDNFwdHTileShapes256, 256>(
             k, w, u, g, gk, inital_state, cu_seqlens, chunk_indices, h, v_new, final_state, tiling, user);
+#endif
     }
 }
