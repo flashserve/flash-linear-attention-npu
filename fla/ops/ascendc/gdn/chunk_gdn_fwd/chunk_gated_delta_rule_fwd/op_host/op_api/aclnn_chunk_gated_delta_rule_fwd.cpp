@@ -768,6 +768,13 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
             "chunkSize=16/32 requires positive B/H/T, Hv divisible by Hk, and K=V=128 (BF16) or 32 (FP32)");
         return ACLNN_ERR_PARAM_INVALID;
     }
+    // Requesting A and cumulative g selects the training contract.
+    if (fp32 && params.aOutOptional != nullptr && valueHeads / keyHeads > 16) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+            OP_NAME, "Hv/Hk", std::to_string(valueHeads / keyHeads),
+            "FP32 C16/C32 training requires an integer in [1, 16]");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
     if (!((sequenceMajor
                ? (HasShape(params.k, {batch, tokens, keyHeads, keyDim}) &&
                   HasShape(params.v, {batch, tokens, valueHeads, valueDim}))

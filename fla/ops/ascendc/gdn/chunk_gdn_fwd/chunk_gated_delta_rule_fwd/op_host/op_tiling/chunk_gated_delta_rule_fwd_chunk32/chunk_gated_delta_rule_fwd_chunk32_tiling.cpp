@@ -286,6 +286,12 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
     }
     const bool *outGA = context->GetAttrs()->GetAttrPointer<bool>(ATTR_OUTPUT_G_CUMSUM);
     if (outGA != nullptr && *outGA) {
+        if (fp32 && valueHeads / keyHeads > 16) {
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+                OP_NAME, "Hv/Hk", std::to_string(valueHeads / keyHeads),
+                "FP32 C16/C32 training requires an integer in [1, 16]");
+            return ge::GRAPH_FAILED;
+        }
         seqNum |= 0x40000000u;
     }
     const bool *outH = context->GetAttrs()->GetAttrPointer<bool>(ATTR_OUTPUT_H);

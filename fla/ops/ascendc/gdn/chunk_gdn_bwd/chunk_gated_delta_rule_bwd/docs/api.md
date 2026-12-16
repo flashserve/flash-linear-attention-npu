@@ -50,7 +50,7 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwd(
 
 | 平台 | NPU 架构 | `Hv / Hk` |
 | --- | --- | --- |
-| A2 Ascend 910B、A3 Ascend 910C | `DAV_2201` | 1～4 的整数 |
+| A2 Ascend 910B、A3 Ascend 910C | `DAV_2201` | C16/C32 FP32 为 1～16 的整数，C64 沿用原有约束 |
 | A5 Ascend 950 | `DAV_3510` | 1～16 的整数 |
 
 C16 和 C32 在 A2/A3 上使用 FP32、K=V=32、定长 BNSD 或 BSND、K-first 状态和自然指数。Q/K 归一化和 beta 激活由调用方完成，关闭核内激活和 raw gate。传入前向保存的累计 g 和 A（形状 [B,Hv,T,chunk_size]），初态与末态梯度分别可选。其余参数表中的 64 列 A 和中间算子限制适用于 C64。

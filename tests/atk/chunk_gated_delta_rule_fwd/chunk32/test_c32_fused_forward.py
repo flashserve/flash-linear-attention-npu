@@ -161,3 +161,31 @@ def test_c32_fp32_no_initial_or_cache(chunk):
     torch.testing.assert_close(out.cpu(), torch.full((1, 32, 1, 32), 0.5))
     with pytest.raises(RuntimeError, match="FP32 C16/C32"):
         forward(*args, chunk_size=chunk, use_beta_sigmoid_in_kernel=True)
+
+
+@pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="requires DAV_2201")
+@pytest.mark.parametrize("chunk", [16, 32])
+@pytest.mark.parametrize("ratio", [5, 16, 17])
+@torch.no_grad()
+def test_fp32_training_group_limit(chunk, ratio):
+    import torch_npu  # noqa: F401
+    from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_bwd, npu_chunk_gated_delta_rule_fwd
+
+    device = torch.device(os.environ["GDN_TEST_DEVICE"])
+    if not torch.npu.get_device_name(device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93")):
+        pytest.skip("DAV_2201 is required")
+    q = torch.full((1, 1, 35, 32), 32 ** -0.5, device=device)
+    v = torch.ones(1, ratio, 35, 32, device=device)
+    g = torch.full((1, 35, ratio), -0.1, device=device)
+    beta = torch.full_like(g, 0.5)
+    opts = dict(scale=0.1, chunk_size=chunk, layout="BNSD")
+    inputs = (q, q, v, g, beta)
+    if ratio > 16:
+        out = npu_chunk_gated_delta_rule_fwd(*inputs, disable_recompute=False, **opts)[0]
+        assert out.isfinite().all()
+        with pytest.raises(RuntimeError, match="Hv/Hk"):
+            npu_chunk_gated_delta_rule_fwd(*inputs, disable_recompute=True, **opts)
+        return
+    o, _, gc, a, *_ = npu_chunk_gated_delta_rule_fwd(*inputs, disable_recompute=True, **opts)
+    grads = npu_chunk_gated_delta_rule_bwd(q, q, v, gc, beta, a, torch.ones_like(o), **opts)
+    assert all(x.isfinite().all() for x in grads[:5])
