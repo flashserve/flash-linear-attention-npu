@@ -2076,53 +2076,92 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
         split_res = _kda_fwd_gate_reset_split(options)
         if split_res is not None:
             return split_res
-    # Step 4: Non-native (K, V) <= 128 on Arch22 via zero-padding to 64 or 128.
+    # Step 4: Fast BF16 C64 (128, 128) reuse for small KV / GQA / A_log=None / state_v_first,
+    # plus general zero-padding for non-native (K, V) <= 128 on Arch22.
     if (getattr(k, "ndim", 0) in (3, 4) and getattr(v, "ndim", 0) == getattr(k, "ndim", 0)
             and chunk_size in (32, 64) and isinstance(q, torch.Tensor)
-            and _is_kda_bwd_arch22(q)):
+            and 0 not in q.shape and _is_kda_bwd_arch22(q)):
         kd, vd = int(k.shape[-1]), int(v.shape[-1])
-        if (kd, vd) not in _KDA_ARCH22_NATIVE_KV and 1 <= kd <= 128 and 1 <= vd <= 128:
+        rank3 = q.ndim == 3
+        head_axis = (1 if layout == "TND" else 0) if rank3 else (2 if layout == "BSND" else 1)
+        head_hm_axis = 0 if rank3 else 1
+        hk = int(q.shape[head_axis])
+        hv = int(v.shape[head_axis])
+        fast128_ok = (
+            1 <= kd <= 128 and 1 <= vd <= 128
+            and int(chunk_size) == 64
+            and q.dtype == torch.bfloat16 and k.dtype == torch.bfloat16 and v.dtype == torch.bfloat16
+            and beta.dtype in (torch.bfloat16, torch.float32)
+            and g.dtype in (torch.bfloat16, torch.float32)
+            and bool(use_gate_in_kernel) and bool(safe_gate)
+            and -5.0 <= float(lower_bound) < 0.0
+            and bool(use_exp2) and float(epsilon) == 1e-6
+            and not bool(use_beta_sigmoid_in_kernel) and not bool(allow_neg_eigval)
+            and hk > 0 and hv >= hk and hv % hk == 0
+        )
+        need_fast128 = fast128_ok and (
+            kd != 128 or vd != 128 or hk != hv or A_log is None or bool(state_v_first)
+        )
+        need_general_pad = (
+            not need_fast128
+            and (kd, vd) not in _KDA_ARCH22_NATIVE_KV
+            and 1 <= kd <= 128 and 1 <= vd <= 128
+        )
+        if need_fast128 or need_general_pad:
             from torch.nn.functional import pad
-            rank3 = q.ndim == 3
-            head_axis = (1 if layout == "TND" else 0) if rank3 else (2 if layout == "BSND" else 1)
-            hk = int(q.shape[head_axis])
-            hv = int(v.shape[head_axis])
-            use_fast_128 = (
-                q.dtype == torch.bfloat16 and k.dtype == torch.bfloat16 and v.dtype == torch.bfloat16
-                and int(chunk_size) == 64 and hk == hv
-                and not (use_gate_in_kernel and (not safe_gate or A_log is None))
-                and not use_beta_sigmoid_in_kernel and not allow_neg_eigval and bool(use_exp2)
-                and float(epsilon) == 1e-6
-            )
-            target = 128 if (max(kd, vd) > 64 or use_fast_128) else 64
+            target = 128 if (need_fast128 or max(kd, vd) > 64) else 64
+            g_rep = (hv // hk) if need_fast128 else 1
+            absorb_svf = need_fast128 and bool(state_v_first)
             rows, cols = (vd, kd) if state_v_first else (kd, vd)
             sub_opts = dict(options)
-            hat_dtype_q = (
-                torch.bfloat16 if (target == 128 and use_fast_128)
-                else (q_hat_out.dtype if q_hat_out is not None else q.dtype)
+            q_in = q.repeat_interleave(g_rep, dim=head_axis).contiguous() if g_rep > 1 else q
+            k_in = k.repeat_interleave(g_rep, dim=head_axis).contiguous() if g_rep > 1 else k
+            if kd != target:
+                q_in = pad(q_in, (0, target - kd)).contiguous()
+                k_in = pad(k_in, (0, target - kd)).contiguous()
+            v_in = pad(v, (0, target - vd)).contiguous() if vd != target else v
+            g_in = pad(g, (0, target - kd)).contiguous() if kd != target else g
+            a_log_in = (
+                torch.zeros(hv, dtype=torch.float32, device=q.device)
+                if (need_fast128 and A_log is None) else A_log
             )
-            hat_dtype_k = (
-                torch.bfloat16 if (target == 128 and use_fast_128)
-                else (k_hat_out.dtype if k_hat_out is not None else k.dtype)
+            dt_bias_in = _kda_pad_dt_bias(dt_bias, hv, kd, target)
+            init_in = initial_state
+            if absorb_svf and init_in is not None:
+                init_in = init_in.transpose(-1, -2).contiguous()
+                rows, cols = kd, vd
+            init_in = (
+                pad(init_in, (0, target - cols, 0, target - rows)).contiguous()
+                if init_in is not None and (rows != target or cols != target) else init_in
             )
+
+            def _alloc_hat(orig_t):
+                if orig_t is None:
+                    return None
+                ht_dtype = torch.bfloat16 if need_fast128 else orig_t.dtype
+                if kd == target and g_rep == 1 and orig_t.dtype == ht_dtype:
+                    return orig_t
+                sh = list(orig_t.shape)
+                if g_rep > 1:
+                    sh[head_hm_axis] = hv
+                sh[-1] = target
+                return torch.empty(sh, dtype=ht_dtype, device=orig_t.device)
+
+            def _alloc_rstd(orig_t):
+                if orig_t is None or g_rep == 1:
+                    return orig_t
+                sh = list(orig_t.shape)
+                sh[head_hm_axis] = hv
+                return torch.empty(sh, dtype=orig_t.dtype, device=orig_t.device)
+
             sub_opts.update(
-                q=pad(q, (0, target - kd)).contiguous() if kd != target else q,
-                k=pad(k, (0, target - kd)).contiguous() if kd != target else k,
-                v=pad(v, (0, target - vd)).contiguous() if vd != target else v,
-                g=pad(g, (0, target - kd)).contiguous() if kd != target else g,
-                dt_bias=_kda_pad_dt_bias(dt_bias, hv, kd, target),
-                initial_state=(
-                    pad(initial_state, (0, target - cols, 0, target - rows)).contiguous()
-                    if initial_state is not None else None
-                ),
-                q_hat_out=(
-                    torch.empty((*q_hat_out.shape[:-1], target), dtype=hat_dtype_q, device=q_hat_out.device)
-                    if q_hat_out is not None and (kd != target or hat_dtype_q != q_hat_out.dtype) else q_hat_out
-                ),
-                k_hat_out=(
-                    torch.empty((*k_hat_out.shape[:-1], target), dtype=hat_dtype_k, device=k_hat_out.device)
-                    if k_hat_out is not None and (kd != target or hat_dtype_k != k_hat_out.dtype) else k_hat_out
-                ),
+                q=q_in, k=k_in, v=v_in, g=g_in,
+                A_log=a_log_in, dt_bias=dt_bias_in, initial_state=init_in,
+                state_v_first=False if absorb_svf else state_v_first,
+                q_hat_out=_alloc_hat(q_hat_out),
+                k_hat_out=_alloc_hat(k_hat_out),
+                q_rstd_out=_alloc_rstd(q_rstd_out),
+                k_rstd_out=_alloc_rstd(k_rstd_out),
             )
             res = list(npu_chunk_kda_fwd(**sub_opts))
             if vd != target:
@@ -2135,10 +2174,28 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
             if rows != target or cols != target:
                 res[1] = None if res[1] is None else res[1][..., :rows, :cols].contiguous()
                 res[10] = None if res[10] is None else res[10][..., :rows, :cols].contiguous()
-            if q_hat_out is not None and sub_opts["q_hat_out"] is not q_hat_out:
-                q_hat_out.copy_(sub_opts["q_hat_out"][..., :kd])
-            if k_hat_out is not None and sub_opts["k_hat_out"] is not k_hat_out:
-                k_hat_out.copy_(sub_opts["k_hat_out"][..., :kd])
+            if absorb_svf:
+                if res[1] is not None:
+                    res[1] = res[1].transpose(-1, -2).contiguous()
+                if res[10] is not None:
+                    res[10] = res[10].transpose(-1, -2).contiguous()
+
+            def _copy_back_hm(dst, src, crop_last=None):
+                if dst is None or src is dst:
+                    return
+                view = src
+                if g_rep > 1:
+                    sl = [slice(None)] * view.ndim
+                    sl[head_hm_axis] = slice(0, hv, g_rep)
+                    view = view[tuple(sl)]
+                if crop_last is not None:
+                    view = view[..., :crop_last]
+                dst.copy_(view)
+
+            _copy_back_hm(q_hat_out, sub_opts["q_hat_out"], kd)
+            _copy_back_hm(k_hat_out, sub_opts["k_hat_out"], kd)
+            _copy_back_hm(q_rstd_out, sub_opts["q_rstd_out"], None)
+            _copy_back_hm(k_rstd_out, sub_opts["k_rstd_out"], None)
             res[-1] = initial_state
             return tuple(res)
     raw_inputs = (
@@ -3226,65 +3283,127 @@ def _kda_bwd_arch22_launch(args, optimized=False):
             dh0 = dh0_out
         return dq, dk, dv, db, dg, dh0, dA, dbias
 
-    # Step 4: Non-native (K, V) <= 128 zero-padding to 64 or 128.
+    # Step 4: Fast BF16 C64 (128, 128) reuse for small KV / GQA / A_log=None / state_v_first,
+    # plus general zero-padding for non-native (K, V) <= 128 on Arch22.
     kd, vd = int(args["q"].shape[-1]), int(args["v"].shape[-1])
-    if (not optimized and (kd, vd) not in _KDA_ARCH22_NATIVE_KV
-            and 1 <= kd <= 128 and 1 <= vd <= 128):
-        from torch.nn.functional import pad
+    if not optimized and 1 <= kd <= 128 and 1 <= vd <= 128:
         state_v_first = bool(args.get("state_v_first", False))
-        rows, cols = (vd, kd) if state_v_first else (kd, vd)
         rank3 = args["v"].ndim == 3
         layout = args["layout"]
+        tm_layout = layout in ("BSND", "TND")
         head_axis = (1 if layout == "TND" else 0) if rank3 else (2 if layout == "BSND" else 1)
-        q_head_axis = (0 if rank3 else 1) if args.get("q_rstd") is not None else head_axis
+        head_hm_axis = 0 if rank3 else 1
+        has_norm = args.get("q_rstd") is not None
+        q_head_axis = head_hm_axis if has_norm else head_axis
         hk = int(args["q"].shape[q_head_axis])
         hv = int(args["v"].shape[head_axis])
-        use_fast_128 = (
+        raw_g_t = args.get("raw_g")
+        beta_t = args["beta"]
+        lb_val = float(-5.0 if args.get("lower_bound") is None else args["lower_bound"])
+        fast128_ok = (
             args["v"].dtype == torch.bfloat16
-            and int(args.get("chunk_size", 64)) == 64 and hk == hv
-            and not (bool(args.get("use_gate_in_kernel", True))
-                     and (not bool(args.get("safe_gate", True)) or args.get("A_log") is None))
+            and args["Aqk"].dtype == torch.bfloat16
+            and int(args.get("chunk_size", 64)) == 64
+            and beta_t.dtype in (torch.bfloat16, torch.float32)
+            and (raw_g_t is None or raw_g_t.dtype in (torch.bfloat16, torch.float32))
+            and bool(args.get("use_gate_in_kernel", True))
+            and bool(args.get("safe_gate", True))
+            and -5.0 <= lb_val < 0.0
+            and bool(args.get("use_exp2", True))
             and not bool(args.get("use_beta_sigmoid_in_kernel", False))
             and not bool(args.get("allow_neg_eigval", False))
-            and bool(args.get("use_exp2", True))
+            and hk > 0 and hv >= hk and hv % hk == 0
         )
-        target = 128 if (max(kd, vd) > 64 or use_fast_128) else 64
-        orig_bias_shape = None if args.get("dt_bias") is None else args["dt_bias"].shape
-        sub = dict(args)
-        if target == 128 and use_fast_128:
-            if args.get("q_rstd") is not None and sub["q"].dtype != torch.bfloat16:
-                sub["q"] = sub["q"].to(torch.bfloat16)
-            if args.get("k_rstd") is not None and sub["k"].dtype != torch.bfloat16:
-                sub["k"] = sub["k"].to(torch.bfloat16)
-        if kd != target:
-            for name in ("q", "k", "gk", "w", "qg", "kg", "raw_g"):
-                if sub.get(name) is not None:
-                    sub[name] = pad(sub[name], (0, target - kd)).contiguous()
-            sub["dt_bias"] = _kda_pad_dt_bias(sub.get("dt_bias"), hv, kd, target)
-        if vd != target:
-            for name in ("v", "v_new", "d_o"):
-                if sub.get(name) is not None:
-                    sub[name] = pad(sub[name], (0, target - vd)).contiguous()
-        if rows != target or cols != target:
-            for name in ("h", "initial_state", "dht"):
-                if sub.get(name) is not None:
-                    sub[name] = pad(sub[name], (0, target - cols, 0, target - rows)).contiguous()
-        dq, dk, dv, db, dg, dh0, dA, dbias = _kda_bwd_arch22_launch(sub, optimized=optimized)
-        if kd != target:
-            dq = None if dq is None else dq[..., :kd].contiguous()
-            dk = None if dk is None else dk[..., :kd].contiguous()
-            dg = None if dg is None else dg[..., :kd].contiguous()
-            if dbias is not None and orig_bias_shape is not None:
-                dbias = _kda_crop_dt_bias(dbias, orig_bias_shape, hv, kd, target)
-        if vd != target:
-            dv = None if dv is None else dv[..., :vd].contiguous()
-        if rows != target or cols != target:
-            dh0 = None if dh0 is None else dh0[..., :rows, :cols].contiguous()
-        if dA is not None and a_log_orig_dtype is not None and dA.dtype != a_log_orig_dtype:
-            dA = dA.to(a_log_orig_dtype)
-        if dbias is not None and dt_bias_orig_dtype is not None and dbias.dtype != dt_bias_orig_dtype:
-            dbias = dbias.to(dt_bias_orig_dtype)
-        return dq, dk, dv, db, dg, dh0, dA, dbias
+        need_fast128 = fast128_ok and (
+            kd != 128 or vd != 128 or hk != hv
+            or args.get("A_log") is None or state_v_first
+        )
+        need_general_pad = not need_fast128 and (kd, vd) not in _KDA_ARCH22_NATIVE_KV
+        if need_fast128 or need_general_pad:
+            from torch.nn.functional import pad
+            target = 128 if (need_fast128 or max(kd, vd) > 64) else 64
+            g_rep = (hv // hk) if need_fast128 else 1
+            dummy_a_log = need_fast128 and args.get("A_log") is None
+            absorb_svf = need_fast128 and state_v_first
+            rows, cols = (vd, kd) if state_v_first else (kd, vd)
+            orig_bias_shape = None if args.get("dt_bias") is None else args["dt_bias"].shape
+            sub = dict(args)
+            q_hat_orig = args["q"]
+            k_hat_orig = args["k"]
+            q_rstd_orig = args.get("q_rstd")
+            k_rstd_orig = args.get("k_rstd")
+            if dummy_a_log:
+                sub["A_log"] = torch.zeros(hv, dtype=torch.float32, device=args["v"].device)
+            if absorb_svf:
+                sub["state_v_first"] = False
+                for st_name in ("h", "initial_state", "dht"):
+                    if sub.get(st_name) is not None:
+                        sub[st_name] = sub[st_name].transpose(-1, -2).contiguous()
+                rows, cols = kd, vd
+            if need_fast128:
+                if sub["q"].dtype != torch.bfloat16:
+                    sub["q"] = sub["q"].to(torch.bfloat16)
+                if sub["k"].dtype != torch.bfloat16:
+                    sub["k"] = sub["k"].to(torch.bfloat16)
+            if g_rep > 1:
+                sub["q"] = sub["q"].repeat_interleave(g_rep, dim=q_head_axis).contiguous()
+                sub["k"] = sub["k"].repeat_interleave(g_rep, dim=q_head_axis).contiguous()
+                if has_norm:
+                    # Apply L2Norm Jacobian after GQA head reduction (matches general path).
+                    if tm_layout:
+                        sub["q"] = sub["q"].transpose(-3, -2).contiguous()
+                        sub["k"] = sub["k"].transpose(-3, -2).contiguous()
+                    sub["q_rstd"] = None
+                    sub["k_rstd"] = None
+            if kd != target:
+                for name in ("q", "k", "gk", "w", "qg", "kg", "raw_g"):
+                    if sub.get(name) is not None:
+                        sub[name] = pad(sub[name], (0, target - kd)).contiguous()
+                sub["dt_bias"] = _kda_pad_dt_bias(sub.get("dt_bias"), hv, kd, target)
+            if vd != target:
+                for name in ("v", "v_new", "d_o"):
+                    if sub.get(name) is not None:
+                        sub[name] = pad(sub[name], (0, target - vd)).contiguous()
+            if rows != target or cols != target:
+                for name in ("h", "initial_state", "dht"):
+                    if sub.get(name) is not None:
+                        sub[name] = pad(sub[name], (0, target - cols, 0, target - rows)).contiguous()
+            dq, dk, dv, db, dg, dh0, dA, dbias = _kda_bwd_arch22_launch(sub, optimized=optimized)
+            if kd != target:
+                dq = None if dq is None else dq[..., :kd].contiguous()
+                dk = None if dk is None else dk[..., :kd].contiguous()
+                dg = None if dg is None else dg[..., :kd].contiguous()
+                if dbias is not None and orig_bias_shape is not None:
+                    dbias = _kda_crop_dt_bias(dbias, orig_bias_shape, hv, kd, target)
+            if vd != target:
+                dv = None if dv is None else dv[..., :vd].contiguous()
+            if g_rep > 1:
+                v_dtype = args["v"].dtype
+
+                def _reduce_gqa(grad, hat_orig, rstd_orig):
+                    sh = list(grad.shape)
+                    sh[head_axis:head_axis + 1] = [hk, g_rep]
+                    g_sum = grad.reshape(sh).float().sum(dim=head_axis + 1)
+                    if has_norm:
+                        hat_f = (hat_orig.transpose(-3, -2) if tm_layout else hat_orig).float()
+                        rstd_f = (rstd_orig.transpose(-2, -1) if tm_layout else rstd_orig).float().unsqueeze(-1)
+                        dot = (g_sum * hat_f).sum(dim=-1, keepdim=True)
+                        g_sum = (g_sum - dot * hat_f) * rstd_f
+                    return g_sum.to(v_dtype).contiguous()
+
+                dq = _reduce_gqa(dq, q_hat_orig, q_rstd_orig)
+                dk = _reduce_gqa(dk, k_hat_orig, k_rstd_orig)
+            if dummy_a_log:
+                dA = None
+            if rows != target or cols != target:
+                dh0 = None if dh0 is None else dh0[..., :rows, :cols].contiguous()
+            if absorb_svf and dh0 is not None:
+                dh0 = dh0.transpose(-1, -2).contiguous()
+            if dA is not None and a_log_orig_dtype is not None and dA.dtype != a_log_orig_dtype:
+                dA = dA.to(a_log_orig_dtype)
+            if dbias is not None and dt_bias_orig_dtype is not None and dbias.dtype != dt_bias_orig_dtype:
+                dbias = dbias.to(dt_bias_orig_dtype)
+            return dq, dk, dv, db, dg, dh0, dA, dbias
 
     bias_shape = None if args["dt_bias"] is None else args["dt_bias"].shape
     a = (_prepare_kda_bwd_optimized if optimized else _prepare_kda_bwd_arch22)(args)
@@ -3299,6 +3418,8 @@ def _kda_bwd_arch22_launch(args, optimized=False):
     )
     if not use_device_varlen:
         cu_arg = _host_ints(cu_arg)
+        if cu_arg is not None and ci_arg is None:
+            ci_arg = _canonical_chunk_indices(cu_arg, a["chunk_size"])
         ci_arg = _host_ints(ci_arg)
     outputs = _op("npu_chunk_kda_bwd")(
         a["q"], a["k"], a["v"], a["beta"], a["gk"], a["Aqk"], a["Akk"],
