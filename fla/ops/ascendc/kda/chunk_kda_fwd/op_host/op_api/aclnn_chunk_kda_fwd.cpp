@@ -797,7 +797,7 @@ bool AllOutputsContiguous(const ChunkKdaFwdParams &params)
 }
 
 // V2 场景判据：三个独立算子的公共约束（BF16、K=V=128、chunk=64、输出可直接写回、
-// cu_seqlens 严格递增）全部满足时才允许走组合实现。
+// cu_seqlens 非递减）全部满足时才允许走组合实现。
 bool CanUseKdaFwdV2Path(const ChunkKdaFwdParams &params, const KdaShapeInfo &info)
 {
     if (params.q->GetDataType() != DataType::DT_BF16) {
@@ -808,15 +808,6 @@ bool CanUseKdaFwdV2Path(const ChunkKdaFwdParams &params, const KdaShapeInfo &inf
     }
     if (params.chunkSize != 64) {
         return false;
-    }
-    // 本算子的 L2 允许 cuSeqlens 非递减（即空序列），三个独立算子要求严格递增。
-    if (params.cuSeqlensOptional != nullptr) {
-        const aclIntArray *cuSeqlens = params.cuSeqlensOptional;
-        for (size_t idx = 0; idx + 1 < cuSeqlens->Size(); ++idx) {
-            if ((*cuSeqlens)[idx] >= (*cuSeqlens)[idx + 1]) {
-                return false;
-            }
-        }
     }
     // 状态的 shape 与 FP32 约束已由 CheckParams 校验；三算子链沿用同一契约。
     return AllOutputsContiguous(params);
@@ -1391,7 +1382,7 @@ aclnnStatus aclnnChunkKdaFwdV2GetWorkspaceSize(
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "q,k,v,chunkSize", "combination unsupported",
             "ChunkKdaFwdV2 只支持三算子组合场景：q/k/v 为 BF16、K=V=128、chunkSize=64、"
-            "公开输出连续且 cu_seqlens 严格递增，请改用 aclnnChunkKdaFwd");
+            "公开输出连续且 cu_seqlens 非递减，请改用 aclnnChunkKdaFwd");
         return ACLNN_ERR_PARAM_INVALID;
     }
     const aclnnStatus kdaFwdV2Status =

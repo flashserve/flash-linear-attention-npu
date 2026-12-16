@@ -250,11 +250,10 @@ aclnn L2 只描述张量与算法契约，不接收或解释 autograd 重计算�
 | chunk32 大融合 | `aclnnChunkKdaFwdV2GetWorkspaceSize`（唯一入口；V1 对 chunk_size=32 明确拒绝） | `RunChunkKdaFwd32Fused -> l0op::KdaChunkForwardFused -> ChunkKdaFwdFused`，核内 L2 norm/beta sigmoid/safe gate |
 
 chunk64 V2 支持范围：`q/k/v` 为 BF16、`K=V=128`、`chunk_size=64`、公开输出连续、
-`cu_seqlens` 严格递增；不满足时返回 `ACLNN_ERR_PARAM_INVALID`（提示改用融合入口）。
-Python 在该场景按既有工作量/开关规则优先调用 V2，其余 chunk64 场景回落到
-`aclnnChunkKdaFwd`。chunk32 因强制核内 L2 norm 和 beta sigmoid，Python 总是选择 V2；
-V2 的 chunk32 分支不再套用 chunk64 的“输出连续、cu 严格递增”组合判据，而使用 fused
-专用校验，允许空序列。
+`cu_seqlens` 非递减，首项为 0、末项为 T，且 T > 0。相邻相等的边界表示空序列。
+空序列不生成 chunk，但保留状态槽位。请求最终状态时，空序列返回对应初始状态，未提供初始状态则返回零。
+显式传入 `chunk_indices` 时使用原始序列编号。适配层优先选择 V2，其余受支持的 chunk64 场景回落到
+`aclnnChunkKdaFwd`。chunk32 沿用 V2 的 fused 专用校验。
 
 V2 chunk64 的形参尾部另有 5 个可选输出指针
 `qHatOut/kHatOut/qRstdOut/kRstdOut/betaEffOut`，传 `nullptr` 表示不导出；同一个输入下，
