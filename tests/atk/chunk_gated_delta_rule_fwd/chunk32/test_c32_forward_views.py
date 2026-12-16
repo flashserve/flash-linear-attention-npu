@@ -10,7 +10,7 @@ import torch
 @pytest.mark.skipif(not os.getenv("GDN_TEST_DEVICE"), reason="requires DAV_2201")
 @pytest.mark.parametrize("chunk", [16, 32])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("mode", ["dense", "flat", "strided"])
+@pytest.mark.parametrize("mode", ["dense", "flat", "strided", "offset"])
 @torch.no_grad()
 def test_c32_output_views(monkeypatch, chunk, dtype, mode):
     import torch_npu  # noqa: F401
@@ -54,7 +54,12 @@ def test_c32_output_views(monkeypatch, chunk, dtype, mode):
             if x is None:
                 dst.append(None)
                 continue
-            if mode == "strided":
+            if mode == "offset":
+                backing = x.new_full((2, *x.shape[1:]), 17)
+                out = backing[1:]
+                guards.append(backing[:1])
+                shape = backing.shape
+            elif mode == "strided":
                 backing = x.new_full((*x.shape[:-1], x.shape[-1] * 2), 17)
                 out = backing[..., 1::2]
                 guards.append(backing[..., ::2])

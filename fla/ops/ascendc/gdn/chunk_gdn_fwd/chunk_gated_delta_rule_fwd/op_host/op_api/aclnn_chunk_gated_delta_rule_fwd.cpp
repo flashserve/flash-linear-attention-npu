@@ -1490,12 +1490,22 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
             qRstdArg = executorPtr->AllocTensor(MakeShape({1}), DataType::DT_FLOAT, Format::FORMAT_ND);
             kRstdArg = executorPtr->AllocTensor(MakeShape({1}), DataType::DT_FLOAT, Format::FORMAT_ND);
         }
+        // A contiguous slice can have a larger backing allocation. Expose
+        // the logical BSND shape to tiling without discarding the view offset.
+        const aclTensor *output = params.oOut;
+        if (IsDav2201Device() && output->GetStorageShape() != output->GetViewShape()) {
+            output = A2PrepareTensorView(output, executorPtr);
+            if (output == nullptr) {
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "oOut", "cannot create a BSND output view");
+                return ACLNN_ERR_INNER_NULLPTR;
+            }
+        }
         auto chunk32Result = l0op::ChunkGatedDeltaRuleFwd(
             qHead, kHead, vHead, gBht, betaBht, gBht, nullptr,
             params.initialStateOptional, params.cuSeqlensOptional,
             params.chunkIndicesOptional, true,
             params.chunkSize, params.scale, exportGA,
-            params.oOut, finalState, gCumsumArg, aArg,
+            output, finalState, gCumsumArg, aArg,
             0, 0, 0, params.stateVFirst, params.allowNegEigval,
             qHatHead, kHatHead, qRstdArg, kRstdArg, exportL2,
             exportH ? params.hOutOptional
