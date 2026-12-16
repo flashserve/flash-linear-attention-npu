@@ -465,6 +465,12 @@ bool CheckShape(const RecurrentKdaParams &params, RecurrentKdaLayout layout, boo
             return false;
         }
     }
+    if (params.safeGate && (extendedContract ? !(params.lowerBound >= -5.0 && params.lowerBound < 0.0) :
+                                      (params.lowerBound < -5.0 || params.lowerBound >= 0.0))) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON("aclnnRecurrentKda", "lower_bound",
+            std::to_string(params.lowerBound), "must be in [-5, 0) when safe_gate=True");
+        return false;
+    }
     return true;
 }
 
