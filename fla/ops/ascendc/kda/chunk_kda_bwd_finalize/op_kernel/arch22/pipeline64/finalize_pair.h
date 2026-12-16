@@ -52,7 +52,9 @@ __aicore__ inline void RunFinalizeHeads(GM_ADDR workspace,const Layout &l,
         (x[0].tail.gateMode==2 && x[0].tail.lowerBound<=0.f));
     const bool bandedEligible=kv256 && heads==2 && rows==64 &&
         x[0].tail.gateMode!=0 && monotoneOk;
-    const bool tailOwner=kv256 && heads<=2 && (x[0].tail.normalize || panelEligible || bandedEligible);
+    const bool smallBandedEligible=!kv256 && (l.k==64 || l.k==128) && l.v>=64 &&
+        heads==2 && rows==64 && x[0].tail.gateMode!=0 && monotoneOk && l.depth==2;
+    const bool tailOwner=(heads==2) || (kv256 && heads<=2 && (x[0].tail.normalize || panelEligible || bandedEligible));
     if ASCEND_IS_AIC {
         Cube &cube=*cubeContext;
         if(!(precomputed & FUTURE_F0_READY))
@@ -126,6 +128,8 @@ __aicore__ inline void RunFinalizeHeads(GM_ADDR workspace,const Layout &l,
         } else if(!panelEligible && !bandedEligible && heads==2 && rows==64 && l.k==256 && l.v==256 &&
            ScoreOwnerProbeCube(cube,l,x,heads)) {
             ScoreOwnerCube(cube,l,recordBase,base,x,heads);
+        } else if(smallBandedEligible && ScoreOwnerProbeCube(cube,l,x,heads)) {
+            ScoreOwnerSmallBanded16Cube(cube,l,recordBase,base,x);
         } else if(heads==1 || heads==2) {
             for(uint32_t h=0;h<heads;++h)
                 ScorePipelineCube(cube,l,recordBase+h*l.recordBytes,base,x[h],bandRows,h);
@@ -234,9 +238,7 @@ __aicore__ inline void RunFinalizeHeads(GM_ADDR workspace,const Layout &l,
                     (i==3 && (precomputed & (1U<<4))));
                 if(i==0) {
                     CrossCoreWaitFlag<0x2,PIPE_MTE2>(SCORE_NATIVE_READY);
-                    if(kv256) {
-                        SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
-                    }
+                    SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
                     // Dw is dead once DaKey (bit 3) and Drk (bit 7) are both precomputed!
                     if(physical<heads && !((precomputed & (1U<<3)) && (precomputed & (1U<<7))))
                         vector.NegateOwnerDw(recordBase+physical*l.recordBytes+
@@ -259,9 +261,7 @@ __aicore__ inline void RunFinalizeHeads(GM_ADDR workspace,const Layout &l,
             } else if(native) {
                 // A prior F5 publishes one credit for both precomputed stages.
                 CrossCoreWaitFlag<0x2,PIPE_MTE2>(SCORE_NATIVE_READY);
-                if(kv256) {
-                    SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
-                }
+                SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
                 CrossCoreSetFlag<0x2,PIPE_MTE3>(RETIRE_READY);CrossCoreWaitFlag<0x2,PIPE_MTE2>(RETIRE_ACK);
             } else vector.RunStageOwner(stage,heads,true);
         }
@@ -302,6 +302,8 @@ __aicore__ inline void RunFinalizeHeads(GM_ADDR workspace,const Layout &l,
         } else if(!panelEligible && !bandedEligible && heads==2 && rows==64 && l.k==256 && l.v==256 &&
            ScoreOwnerProbeVector(vector,l,x,heads)) {
             ScoreOwnerVector(vector,scratch,l,recordBase,x,heads);
+        } else if(smallBandedEligible && ScoreOwnerSmallBanded16ProbeVector(vector,l,x,heads)) {
+            ScoreOwnerSmallBanded16Vector(vector,scratch,l,recordBase,base,x);
         } else if(heads==1 || heads==2) {
             for(uint32_t h=0;h<heads;++h)
                 ScorePipelineVector(vector,scratch,sourceCache,l,recordBase+h*l.recordBytes,base,x[h],bandRows,h);

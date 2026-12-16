@@ -172,7 +172,7 @@ public:
             Read<float>(small_,in.aLog,0,1);Exp(small_,small_,1);ScalarReady();a=small_.GetValue(0);
         }
         for(uint32_t end=in.rows;end>0;) {
-            const uint32_t batch=Owner?4:(pitch<=32?32:(pitch<=64?16:8));
+            const uint32_t batch=(pitch<=32?32:(pitch<=64?16:(pitch<=128?8:4)));
             const uint32_t count=end<batch?end:batch,first=end-count,elements=count*pitch;
             const uint64_t pos=(uint64_t(first)*l.kp+start)*4;
             ReadBlock<float>(dq,record+l.Offset(Key::Dq)+pos,l.kp,count,n,pitch);
@@ -592,7 +592,7 @@ public:
             const uint32_t count=end<8?end:8,first=end-count;
             const uint64_t firstOffset=uint64_t(first)*l.kp+start;
             const bool directPlanes=(n%8==0 && pitch==n);
-            if(!in.gateMode && directPlanes) {
+            if(directPlanes) {
                 // One V->MTE2 edge per pane, then all five planes are queued
                 // and awaited once (CAND3).
                 SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
@@ -668,20 +668,11 @@ public:
                 (uint64_t(first)*in.dg.rowStride+start)*sizeof(GateT),
                 in.dg.rowStride,count,n,pitch);
             if constexpr(sizeof(InputT)==2) {
-                if(!in.gateMode) {
-                    WriteBlockPair<InputT>(dqBatch,in.dq.address+
-                        (uint64_t(first)*in.dq.rowStride+start)*sizeof(InputT),in.dq.rowStride,
-                        dkBatch,in.dk.address+
-                        (uint64_t(first)*in.dk.rowStride+start)*sizeof(InputT),in.dk.rowStride,
-                        count,n,pitch);
-                } else {
-                    WriteBlock<InputT>(dqBatch,in.dq.address+
-                        (uint64_t(first)*in.dq.rowStride+start)*sizeof(InputT),
-                        in.dq.rowStride,count,n,pitch);
-                    WriteBlock<InputT>(dkBatch,in.dk.address+
-                        (uint64_t(first)*in.dk.rowStride+start)*sizeof(InputT),
-                        in.dk.rowStride,count,n,pitch);
-                }
+                WriteBlockPair<InputT>(dqBatch,in.dq.address+
+                    (uint64_t(first)*in.dq.rowStride+start)*sizeof(InputT),in.dq.rowStride,
+                    dkBatch,in.dk.address+
+                    (uint64_t(first)*in.dk.rowStride+start)*sizeof(InputT),in.dk.rowStride,
+                    count,n,pitch);
             } else {
                 WriteBlock<InputT>(dqBatch,in.dq.address+
                     (uint64_t(first)*in.dq.rowStride+start)*sizeof(InputT),
