@@ -128,8 +128,13 @@ __aicore__ inline void RunFinalizeHeads(GM_ADDR workspace,const Layout &l,
         } else if(!panelEligible && !bandedEligible && heads==2 && rows==64 && l.k==256 && l.v==256 &&
            ScoreOwnerProbeCube(cube,l,x,heads)) {
             ScoreOwnerCube(cube,l,recordBase,base,x,heads);
-        } else if(smallBandedEligible && ScoreOwnerProbeCube(cube,l,x,heads)) {
-            ScoreOwnerSmallBanded16Cube(cube,l,recordBase,base,x);
+        } else if(smallBandedEligible) {
+            uint32_t headModes[2]={0U,0U};
+            const uint32_t smallMode=ScoreOwnerSmallBandedProbeCube(cube,x,headModes);
+            if(smallMode==2U) ScoreOwnerSmallBanded32Cube(cube,l,recordBase,base,x);
+            else if(smallMode==1U) ScoreOwnerSmallBanded16Cube(cube,l,recordBase,base,x);
+            else for(uint32_t h=0;h<heads;++h)
+                ScorePipelineCube(cube,l,recordBase+h*l.recordBytes,base,x[h],headModes[h]==2U?32U:bandRows,h);
         } else if(heads==1 || heads==2) {
             for(uint32_t h=0;h<heads;++h)
                 ScorePipelineCube(cube,l,recordBase+h*l.recordBytes,base,x[h],bandRows,h);
@@ -302,8 +307,13 @@ __aicore__ inline void RunFinalizeHeads(GM_ADDR workspace,const Layout &l,
         } else if(!panelEligible && !bandedEligible && heads==2 && rows==64 && l.k==256 && l.v==256 &&
            ScoreOwnerProbeVector(vector,l,x,heads)) {
             ScoreOwnerVector(vector,scratch,l,recordBase,x,heads);
-        } else if(smallBandedEligible && ScoreOwnerSmallBanded16ProbeVector(vector,l,x,heads)) {
-            ScoreOwnerSmallBanded16Vector(vector,scratch,l,recordBase,base,x);
+        } else if(smallBandedEligible) {
+            uint32_t headModes[2]={0U,0U};
+            const uint32_t smallMode=ScoreOwnerSmallBandedProbeVector(vector,l,x,headModes);
+            if(smallMode==2U) ScoreOwnerSmallBanded32Vector(vector,scratch,l,recordBase,base,x);
+            else if(smallMode==1U) ScoreOwnerSmallBanded16Vector(vector,scratch,l,recordBase,base,x);
+            else for(uint32_t h=0;h<heads;++h)
+                ScorePipelineVector(vector,scratch,sourceCache,l,recordBase+h*l.recordBytes,base,x[h],headModes[h]==2U?32U:bandRows,h);
         } else if(heads==1 || heads==2) {
             for(uint32_t h=0;h<heads;++h)
                 ScorePipelineVector(vector,scratch,sourceCache,l,recordBase+h*l.recordBytes,base,x[h],bandRows,h);

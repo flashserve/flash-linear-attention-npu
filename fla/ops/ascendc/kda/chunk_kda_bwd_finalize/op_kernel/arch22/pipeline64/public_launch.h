@@ -20,6 +20,7 @@ __aicore__ inline void RunPublicFixedLane(const GeneralBwdFinalizeBuffers &b,
     const uint64_t base=reinterpret_cast<uint64_t>(group);
     const uint64_t chunksPerBatch=(t.tokens+63)/64;
     const uint64_t headGroups=(t.heads+l.cg-1)/l.cg;
+    const uint64_t hgStep=(l.blocks>=headGroups && l.blocks%headGroups==0)?(l.blocks/headGroups):1ULL;
     GlobalTensor<int64_t> cuMeta,indexMeta;
     if(t.isVariable) {
       cuMeta.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(cu));
@@ -28,7 +29,8 @@ __aicore__ inline void RunPublicFixedLane(const GeneralBwdFinalizeBuffers &b,
     uint64_t iteration=0;
     uint32_t carriedPrecomputed=0;
     for(uint64_t work=block;work<uint64_t(t.chunks)*headGroups;work+=l.blocks,++iteration) {
-      const uint64_t chunk=work/headGroups,firstHead=(work%headGroups)*l.cg;
+      const uint64_t chunk=work/headGroups;
+      const uint64_t firstHead=(((work%headGroups)+(chunk/hgStep))%headGroups)*l.cg;
       const uint32_t heads=t.heads-firstHead<l.cg?t.heads-firstHead:l.cg;
       uint64_t begin=(chunk%chunksPerBatch)*64,end=t.tokens;
       if(t.isVariable) {
@@ -88,7 +90,7 @@ __aicore__ inline void RunPublicFixedLane(const GeneralBwdFinalizeBuffers &b,
            inputs[0].tail.normalize &&
            nextWork<uint64_t(t.chunks)*headGroups) {
           const uint64_t nextChunk=nextWork/headGroups;
-          const uint32_t nextFirstHead=uint32_t(nextWork%headGroups)*l.cg;
+          const uint32_t nextFirstHead=uint32_t((((nextWork%headGroups)+(nextChunk/hgStep))%headGroups)*l.cg);
           uint64_t nextBegin=(nextChunk%chunksPerBatch)*64,nextEnd=t.tokens;
           if(t.isVariable) {
             const int64_t seq=indexMeta.GetValue(nextChunk*2);

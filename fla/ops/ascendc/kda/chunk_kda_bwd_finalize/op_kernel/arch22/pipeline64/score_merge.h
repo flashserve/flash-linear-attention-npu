@@ -142,6 +142,53 @@ public:
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0);WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     }
+    // Merge all 3 B=32 bands into resident dq/dk/dg[0..6143] for one 32-col half.
+    __aicore__ inline void RunSmallBanded32(uint64_t scratchBase,uint32_t col,
+                                            Matrix g,float exponentDerivative) {
+        using namespace AscendC;
+        const uint32_t start=lane_*32U;
+        auto dq=storage_,dk=dq[2048],dg=dq[4096],gv=dq[6144];
+        auto qp=dq[8192],kp=dq[9216],ep=dq[10240],qa=dq[11264],ka=dq[12288],qb=dq[13312],kb=dq[14336];
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        ReadRows(gv,g,64,col+start,32,0);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        for(uint32_t bi=0;bi<3;++bi) {
+            const uint32_t query=(bi==0)?0U:32U,key=(bi==2)?32U:0U;
+            const uint32_t refRow=(bi==0)?16U:((bi==1)?32U:48U);
+            const uint64_t off=uint64_t(bi)*8192ULL;
+            const Matrix qPlus{scratchBase+off,64,1};
+            const Matrix kPlus{scratchBase+24576ULL+off,64,1};
+            const Matrix kMinus{scratchBase+49152ULL+off,64,1};
+            const Matrix qRes{scratchBase+73728ULL+off,64,1};
+            const Matrix daRes{scratchBase+98304ULL+off,64,1};
+            const Matrix kRes{scratchBase+122880ULL+off,64,1};
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+            ReadRows(qp,qPlus,32,start,32,0);
+            ReadRows(kp,kPlus,32,start,32,0);
+            ReadRows(qa,qRes,32,start,32,0);
+            ReadRows(ka,daRes,32,start,32,0);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            Sub(ep,gv[query*32U],gv[refRow*32U],uint64_t(32),uint8_t(32),{1,1,1,4,4,0});PipeBarrier<PIPE_V>();
+            Muls(ep,ep,exponentDerivative,1024);PipeBarrier<PIPE_V>();
+            Exp(ep,ep,1024);PipeBarrier<PIPE_V>();
+            Mul(qb,qa,ep,1024);Mul(kb,ka,ep,1024);PipeBarrier<PIPE_V>();
+            Add(dq[query*32U],dq[query*32U],qb,1024);Add(dk[query*32U],dk[query*32U],kb,1024);PipeBarrier<PIPE_V>();
+            Mul(qb,qa,qp,1024);Mul(kb,ka,kp,1024);PipeBarrier<PIPE_V>();
+            Add(qb,qb,kb,1024);PipeBarrier<PIPE_V>();
+            Muls(qb,qb,exponentDerivative,1024);PipeBarrier<PIPE_V>();
+            Add(dg[query*32U],dg[query*32U],qb,1024);PipeBarrier<PIPE_V>();
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+            ReadRows(qp,kMinus,32,start,32,0);
+            ReadRows(qb,kRes,32,start,32,0);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            Sub(ep,gv[refRow*32U],gv[key*32U],uint64_t(32),uint8_t(32),{1,1,1,4,0,4});PipeBarrier<PIPE_V>();
+            Muls(ep,ep,exponentDerivative,1024);PipeBarrier<PIPE_V>();
+            Exp(ep,ep,1024);PipeBarrier<PIPE_V>();
+            Mul(qa,qb,ep,1024);Mul(ka,qb,qp,1024);PipeBarrier<PIPE_V>();
+            Muls(ka,ka,-exponentDerivative,1024);Add(dk[key*32U],dk[key*32U],qa,1024);PipeBarrier<PIPE_V>();
+            Add(dg[key*32U],dg[key*32U],ka,1024);PipeBarrier<PIPE_V>();
+        }
+    }
     // Merge all 7 B=16 bands into resident dq/dk/dg[0..6143] for one 32-col half,
     // recomputing expPlus/expMinus on the fly from UB-resident g[6144..8191].
     __aicore__ inline void RunSmallBanded16(uint64_t scratchBase,uint32_t col,

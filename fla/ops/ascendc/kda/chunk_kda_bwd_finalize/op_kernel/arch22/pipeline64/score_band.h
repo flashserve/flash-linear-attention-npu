@@ -98,6 +98,26 @@ __aicore__ inline ScoreInputs Banded16Products(const Layout &l,uint64_t record,
     }
     return x;
 }
+// Owner-parallel B=32 banded score layout for K in {64, 128}, V>=64 using
+// generation-1 scratchBase (>=272 KiB per head; uses 192 KiB total).
+__aicore__ inline ScoreInputs SmallBanded32Products(uint64_t scratchBase,uint32_t bi) {
+    const uint32_t qRow=(bi==0)?0U:32U,kRow=(bi==2)?32U:0U;
+    const uint64_t off=uint64_t(bi)*8192ULL,rkkOff=uint64_t(bi)*4096ULL;
+    const uint64_t dsOff=4ULL*(uint64_t(qRow)*C+kRow);
+    ScoreInputs x{};
+    x.ds={scratchBase+212992ULL+dsOff,C,1};
+    x.dlBeta={scratchBase+229376ULL+dsOff,C,1};
+    x.queryRows=32;x.keyRows=32;x.columns=64;
+    x.qPlus={scratchBase+off,64,1};
+    x.kPlus={scratchBase+24576ULL+off,64,1};
+    x.kMinus={scratchBase+49152ULL+off,64,1};
+    x.query={scratchBase+73728ULL+off,64,1};
+    x.da={scratchBase+98304ULL+off,64,1};
+    x.key={scratchBase+122880ULL+off,64,1};
+    x.middle=x.key;
+    x.rkk={scratchBase+147456ULL+rkkOff,32,1};
+    return x;
+}
 // Owner-parallel B=16 banded score layout for K in {64, 128}, V>=64 using the
 // unused generation-1 record (>=272 KiB per head) as scratch.
 __aicore__ inline ScoreInputs SmallBanded16Products(uint64_t scratchBase,uint32_t bi) {
@@ -339,6 +359,67 @@ public:
         Write(sr,{scratchBase+212992ULL,64,1},start,0,32,64,64);
         Write(lr,{scratchBase+229376ULL,64,1},start,0,32,64,64);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0);WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    }
+    __aicore__ inline void PrepareSmallBanded32(uint64_t scratchBase,uint32_t column,
+        Matrix q,Matrix k,Matrix g,float base) {
+        using namespace AscendC;
+        const uint32_t start=lane_*32;
+        auto qv=s_,kv=s_[2048],gv=s_[4096];
+        auto ep=s_[6144],em=s_[9216],qp=s_[12288];
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        Read(qv,q,0,column+start,64,32,32);
+        Read(kv,k,0,column+start,64,32,32);
+        Read(gv,g,0,column+start,64,32,32);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        Sub(ep,      gv,       gv[16*32],uint64_t(32),uint8_t(32),{1,1,1,4,4,0});
+        Sub(ep[1024],gv[32*32],gv[32*32],uint64_t(32),uint8_t(32),{1,1,1,4,4,0});
+        Sub(ep[2048],gv[32*32],gv[48*32],uint64_t(32),uint8_t(32),{1,1,1,4,4,0});
+        Sub(em,      gv[16*32],gv,       uint64_t(32),uint8_t(32),{1,1,1,4,0,4});
+        Sub(em[1024],gv[32*32],gv,       uint64_t(32),uint8_t(32),{1,1,1,4,0,4});
+        Sub(em[2048],gv[48*32],gv[32*32],uint64_t(32),uint8_t(32),{1,1,1,4,0,4});
+        PipeBarrier<PIPE_V>();
+        Muls(ep,ep,base,6144);PipeBarrier<PIPE_V>();
+        Exp(ep,ep,6144);PipeBarrier<PIPE_V>();
+        Mul(qp,      qv,       ep,      1024);
+        Mul(qp[1024],qv[1024], ep[1024],1024);
+        Mul(qp[2048],qv[1024], ep[2048],1024);
+        Mul(ep,      kv,       ep,      1024);
+        Mul(ep[1024],kv[1024], ep[1024],1024);
+        Mul(ep[2048],kv[1024], ep[2048],1024);
+        Mul(em,      kv,       em,      1024);
+        Mul(em[1024],kv,       em[1024],1024);
+        Mul(em[2048],kv[1024], em[2048],1024);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        const auto x0=SmallBanded32Products(scratchBase,0);
+        Write(qp,x0.qPlus,0,start,96,32,32);
+        Write(ep,x0.kPlus,0,start,96,32,32);
+        Write(em,x0.kMinus,0,start,96,32,32);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID0);WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    }
+    __aicore__ inline void BetaSmallBanded32(const Layout &l,uint64_t record,uint64_t scratchBase,
+                                             uint64_t betaPartial) {
+        using namespace AscendC;
+        auto a=s_,d=s_[1024],sum=s_[2048],acc=s_[2112],prior=s_[2176];
+        Duplicate(acc,0.f,64);PipeBarrier<PIPE_V>();
+        for(uint32_t bi=0;bi<3;++bi) {
+            const uint32_t qRow=(bi==0)?0U:32U,kRow=(bi==2)?32U:0U;
+            const auto x=SmallBanded32Products(scratchBase,bi);
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+            Read(a,x.rkk,0,0,32,32,32);
+            Read(d,{record+l.Offset(Score::Dl),64,1},qRow,kRow,32,32,32);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            Mul(a,a,d,1024);PipeBarrier<PIPE_V>();
+            WholeReduceSum(sum,a,32,32,1,1,4);PipeBarrier<PIPE_V>();
+            Add(acc[qRow],acc[qRow],sum,32);PipeBarrier<PIPE_V>();
+        }
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        Read(prior,{betaPartial,64,1},0,0,1,64,64);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        Add(prior,prior,acc,64);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        Write(prior,{betaPartial,64,1},0,0,1,64,64);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID0);WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     }
     __aicore__ inline void PrepareSmallBanded16(uint64_t scratchBase,uint32_t column,
         Matrix q,Matrix k,Matrix g,float base) {
