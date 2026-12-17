@@ -1,4 +1,4 @@
-"""Build the three wheels for one pinned source on its native runner."""
+"""Build and validate one native wheel for a pinned source."""
 from __future__ import annotations
 
 import json
@@ -14,8 +14,7 @@ from pathlib import Path
 import build_env
 from package_plan import atomic_write, prepare_version_hook
 from prepare_publish_dependencies import HELPER
-from wheel_contract import (ARCH_TO_WHEEL, SOC_TO_PACKAGE, planned_wheels,
-                            validate_plan, verify_wheel_version, version_for)
+from wheel_contract import ARCH_TO_WHEEL, checked_wheel, verify_wheel_version
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 BUILD_JOB_LIMIT = int(os.environ.get("FLA_PKG_BUILD_JOBS", "64"))
@@ -234,9 +233,10 @@ def build_local(repo_root: Path, soc: str, wheel_dir: Path, log_file: Path,
     return wheels
 
 
-def build_native(repo, root, plan, branch, arch, run_id, image):
-    row, = (r for r in validate_plan(plan) if r["branch"] == branch)
-    sha = row["sha"]
+def build_native(repo, root, plan, row, run_id, image, results):
+    """Append to this branch's manifest only after the native CPU check succeeds."""
+    sha, branch, arch, soc = (row[k] for k in ("sha", "branch", "arch", "soc"))
+    version = row["version"]
     if platform.machine() != ARCH_TO_WHEEL[arch]:
         raise RuntimeError("Build requires the native runner for this architecture")
     head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
@@ -249,36 +249,29 @@ def build_native(repo, root, plan, branch, arch, run_id, image):
     for name in ("FLA_NPU_PACKAGE_VERSION", "FLA_NPU_DISABLE_LOCAL_VERSION", "FLA_NPU_BUILD_OFFLINE_BUNDLE"):
         os.environ.pop(name, None)
     if channel == "daily":
-        version = version_for(branch, plan["date"], sha)
         os.environ["FLA_NPU_PACKAGE_VERSION"] = version
         prepare_version_hook(repo)
     else:
-        version = plan["release_version"]
         prepare_release_version(repo, version)
         os.environ.update(FLA_NPU_DISABLE_LOCAL_VERSION="TRUE", FLA_NPU_BUILD_OFFLINE_BUNDLE="TRUE")
 
     out = root / "out" / channel / branch
-    manifest = out / "manifest.json"
-    manifest.unlink(missing_ok=True)
-    results = []
-    for soc in SOC_TO_PACKAGE:
-        slot = f"{soc}-{arch}"
-        folder = out / "wheels" / slot
-        if folder.exists():
-            shutil.rmtree(folder)
-        folder.mkdir(parents=True)
-        wheel, = build_local(repo, soc, folder, out / "logs" / f"{slot}.log", arch=arch, x86_image=image)
-        verify_wheel_version(wheel, version)
-        receipt = build_env.ensure_cpu_install(wheel, arch)
-        results.append(dict(soc=soc, arch=arch, status="success", wheels=[wheel.name],
-                            cpu_install_checks=[receipt]))
-    atomic_write(manifest, dict(branch=branch, head_sha=sha, package_version=version,
-                                release_version=plan.get("release_version", ""), build_type=channel,
-                                daily_date=plan["date"], daily_run_id=run_id, image=image, results=results))
-    planned_wheels(root, plan, branch, arch, run_id)
-
-
-if __name__ == "__main__":
-    env = os.environ
-    build_native(Path("source").resolve(), Path(env["FLA_PKG_RUN_ROOT"]), json.loads(env["PLAN_JSON"]),
-                 env["DAILY_BRANCH"], env["DAILY_ARCH"], env["FLA_DAILY_RUN_ID"], env["FLA_PKG_DOCKER_IMAGE"])
+    if not results:
+        (out / "manifest.json").unlink(missing_ok=True)
+    slot = f"{soc}-{arch}"
+    folder = out / "wheels" / slot
+    if folder.exists():
+        shutil.rmtree(folder)
+    folder.mkdir(parents=True)
+    wheel, = build_local(repo, soc, folder, out / "logs" / f"{slot}.log", arch=arch, x86_image=image)
+    verify_wheel_version(wheel, version)
+    receipt = build_env.ensure_cpu_install(wheel, arch)
+    result = dict(soc=soc, arch=arch, status="success", wheels=[wheel.name],
+                  cpu_install_checks=[receipt])
+    # Readers can open the manifest while the next wheel is being built.
+    atomic_write(out / "manifest.json", dict(
+        branch=branch, head_sha=sha, package_version=version, release_version=plan.get("release_version", ""),
+        build_type=channel, daily_date=plan["date"], daily_run_id=run_id, image=image, results=[*results, result]))
+    verified = checked_wheel(root, plan, row, run_id)
+    results.append(result)
+    return verified

@@ -1,12 +1,8 @@
-"""Publish the exact three native wheels from one Actions plan to OBS."""
+"""Publish one validated native wheel to OBS."""
 import base64
 import hashlib
-import json
-import os
-from pathlib import Path
 
-from package_plan import atomic_write, stale_latest_keys
-from wheel_contract import planned_wheels
+from package_plan import stale_latest_keys
 import obs_publish as obs
 
 
@@ -82,25 +78,13 @@ def publish(client, wheel, info):
     return dict(info, size=identity.size, md5=identity.etag, objects=results)
 
 
-def main():
-    env = os.environ
-    reports = Path(env["REPORTS"])
-    wheels = planned_wheels(Path(env["FLA_PKG_RUN_ROOT"]), json.loads(env["PLAN_JSON"]),
-                            env["DAILY_BRANCH"], env["DAILY_ARCH"], env["FLA_DAILY_RUN_ID"])
-    if not env.get("OBS_ACCESS_KEY") or not env.get("OBS_SECRET_KEY"):
+def upload(wheel, info, access_key, secret_key):
+    if not access_key or not secret_key:
         raise RuntimeError("Missing OBS credentials")
-    client = obs.build_client(obs.DEFAULT_ENDPOINT, env["OBS_ACCESS_KEY"], env["OBS_SECRET_KEY"])
-    receipts = []
+    client = obs.build_client(obs.DEFAULT_ENDPOINT, access_key, secret_key)
     try:
-        for wheel, info in wheels:
-            receipts.append(publish(client, wheel, info))
-            atomic_write(reports / "upload.json", {"verified": receipts})
-            print(f"OBS verified {wheel.name} sha256={info['sha256']}", flush=True)
+        receipt = publish(client, wheel, info)
+        print(f"OBS verified {wheel.name} sha256={info['sha256']}", flush=True)
+        return receipt
     finally:
-        (reports / "upload.md").write_text(
-            f"### OBS 源端校验 · {len(receipts)}/{len(wheels)} 个 wheel 通过\n", encoding="utf-8")
         client.close()
-
-
-if __name__ == "__main__":
-    main()

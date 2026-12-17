@@ -5,10 +5,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -17,6 +17,7 @@ import zipfile
 import build_env
 import build_wheels
 import package_plan as ci
+import pipeline
 import regression as smoke
 import obs_publish as obs
 import upload_plan
@@ -89,7 +90,7 @@ class TriggerTests(unittest.TestCase):
             with patch.object(ci, "request_json", return_value=ref), self.assertRaises(ValueError):
                 ci.workflow_plan("release", "workflow_dispatch", SETTINGS, MONDAY)
 
-    def test_trigger_modes_and_shared_build_barrier(self):
+    def test_trigger_modes_and_independent_native_jobs(self):
         import yaml
 
         workflows = Path(__file__).resolve().parents[3] / ".github/workflows"
@@ -104,7 +105,7 @@ class TriggerTests(unittest.TestCase):
             caller = load(name)
             triggers = {"workflow_dispatch": ""}
             if channel == "daily":
-                triggers["schedule"] = [{"cron": "0 17 * * *"}]
+                triggers["schedule"] = [{"cron": "30 16 * * *"}]
             self.assertEqual(caller["on"], triggers)
             job, = caller["jobs"].values()
             self.assertEqual(job["uses"], "./.github/workflows/build-regression.yml")
@@ -118,43 +119,122 @@ class TriggerTests(unittest.TestCase):
         shared = load("build-regression.yml")
         self.assertEqual(list(shared["on"]), ["workflow_call"])
         jobs = shared["jobs"]
-        self.assertEqual(set(jobs), {"plan", "build", "validate"})
-        self.assertEqual(jobs["validate"]["needs"], ["plan", "build"])
-        self.assertNotIn("if", jobs["validate"])
-        self.assertNotIn("continue-on-error", jobs["build"])
-        self.assertEqual(jobs["build"]["strategy"], jobs["validate"]["strategy"])
-        self.assertEqual(jobs["build"]["runs-on"], jobs["validate"]["runs-on"])
+        self.assertEqual(set(jobs), {"plan", "native"})
+        native = jobs["native"]
+        self.assertEqual(native["needs"], "plan")
+        self.assertEqual(native["environment"], "daily-mirror")
+        self.assertEqual(native["strategy"]["fail-fast"], "false")
+        self.assertNotIn("continue-on-error", native)
+        self.assertEqual([step["run"] for step in native["steps"]
+                          if "OBS_SECRET_KEY" in step.get("env", {})],
+                         ['"$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/pipeline.py'])
+        for plan in (release(), daily(MONDAY)):
+            rows = ci.build_matrix(plan)["include"]
+            self.assertEqual([(r["arch"], r["platform"]) for r in rows], [("arm", "A2"), ("x86", "A5")])
+            self.assertEqual({r["runner"] for r in rows}, set(ci.DEFAULT_RUNNERS.values()))
 
-    @unittest.skipUnless(shutil.which("bash"), "Bash required for Actions shell contracts")
-    def test_upload_and_regression_propagate_independent_failures(self):
-        import yaml
 
-        path = Path(__file__).resolve().parents[3] / ".github/workflows/build-regression.yml"
-        steps = yaml.load(path.read_text(encoding="utf8"), Loader=yaml.BaseLoader)["jobs"]["validate"]["steps"]
-        script, = (step["run"] for step in steps if "ci/publish/upload_plan.py" in step.get("run", ""))
+class PipelineTests(unittest.TestCase):
+    def exercise(self, plan, arch, fail=""):
+        target = wheels.TARGETS[arch][0]
+        branches = [row["branch"] for row in plan["branches"]]
+        builds, uploads, tests = [], [], []
+        started_upload = threading.Event()
+        started_test = threading.Event()
+        next_build = threading.Event()
         with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp) / "ci/publish"
-            base.mkdir(parents=True)
-            # The fake publisher runs under Bash. Neither command touches Docker, OBS or a device.
-            (base / "upload_plan.py").write_text(
-                '[[ "$OBS_ACCESS_KEY" == fake && "$OBS_SECRET_KEY" == fake ]] || exit 42\n'
-                'echo uploaded\nexit "$UPLOAD_RC"\n', newline="\n")
-            (base / "run_regression.sh").write_text(
-                '[[ -z "${OBS_ACCESS_KEY:-}${OBS_SECRET_KEY:-}" ]] || exit 41\n'
-                'echo tested\nexit "$TEST_RC"\n', newline="\n")
-            script = script.replace('"$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/upload_plan.py',
-                                    'bash ci/publish/upload_plan.py')
-            for regression_rc in (0, 1):
-                for upload_rc in (0, 1):
-                    with self.subTest(regression_rc=regression_rc, upload_rc=upload_rc):
-                        env = dict(os.environ, REPORTS="reports",
-                                   OBS_ACCESS_KEY="fake", OBS_SECRET_KEY="fake",
-                                   TEST_RC=str(regression_rc), UPLOAD_RC=str(upload_rc))
-                        result = subprocess.run(["bash", "-c", script], cwd=tmp, env=env,
-                                                text=True, capture_output=True, timeout=15)
-                        self.assertIn("tested", result.stdout, result.stderr)
-                        self.assertIn("uploaded", result.stdout)
-                        self.assertEqual(result.returncode, int(regression_rc or upload_rc))
+            reports = Path(tmp) / "reports"
+            env = dict(PLAN_JSON=json.dumps(plan), DAILY_ARCH=arch, REPORTS=str(reports),
+                       FLA_PKG_RUN_ROOT=tmp, FLA_DAILY_RUN_ID="42-1", FLA_PKG_DOCKER_IMAGE="img",
+                       OBS_ACCESS_KEY="key", OBS_SECRET_KEY="secret")
+
+            def build(repo, root, plan, row, run_id, image, results):
+                self.assertNotIn("OBS_SECRET_KEY", os.environ)
+                self.assertNotIn("OBS_ACCESS_KEY", os.environ)
+                self.assertEqual((repo.name, row["arch"], run_id), (row["branch"], arch, "42-1"))
+                if len(builds) == 1:
+                    if fail != "target":
+                        self.assertTrue(started_test.wait(5))
+                        self.assertTrue(started_upload.wait(5))
+                    next_build.set()
+                builds.append((row["branch"], row["soc"]))
+                if (fail == "target" and len(builds) == 1) or (fail == "other" and len(builds) == 3):
+                    raise RuntimeError("CPU validation failed")
+                results.append(row)
+                return repo / row["soc"], row
+
+            def publish(wheel, info, key, secret):
+                self.assertEqual((key, secret), ("key", "secret"))
+                uploads.append((info["branch"], info["soc"]))
+                started_upload.set()
+                self.assertTrue(next_build.wait(5))
+                if fail == "upload" and len(uploads) == 1:
+                    raise RuntimeError("OBS failed")
+                return info
+
+            def test(command, *, env, check):
+                self.assertTrue(check)
+                self.assertEqual(command, ["bash", "ci/publish/run_regression.sh"])
+                self.assertNotIn("OBS_SECRET_KEY", env)
+                self.assertNotIn("OBS_ACCESS_KEY", env)
+                branch = env["DAILY_BRANCH"]
+                self.assertEqual(Path(env["REPORTS"]), reports / branch)
+                tests.append((branch, env["DAILY_ARCH"]))
+                started_test.set()
+                self.assertTrue(next_build.wait(5))
+                if fail == "regression" and len(tests) == 1:
+                    raise subprocess.CalledProcessError(1, command)
+                return subprocess.CompletedProcess(command, 0)
+
+            with patch.dict(os.environ, env), patch.object(pipeline, "checkout", side_effect=lambda p, sha: p.mkdir()), \
+                    patch.object(pipeline, "build_native", side_effect=build), \
+                    patch.object(pipeline, "upload", side_effect=publish), \
+                    patch.object(pipeline.subprocess, "run", side_effect=test):
+                self.assertEqual(pipeline.run(), int(bool(fail)))
+            self.assertEqual(builds[:len(branches)], [(b, target) for b in branches])
+            self.assertCountEqual(builds, [(b, soc) for b in branches for soc in wheels.SOC_TO_PACKAGE])
+            rejected = {"target": 0, "other": 2}.get(fail)
+            self.assertEqual(uploads, [row for i, row in enumerate(builds) if i != rejected])
+            self.assertEqual(tests, [(b, arch) for b in branches[int(fail == "target"):]])
+            for branch in branches:
+                verified = json.loads((reports / branch / "upload.json").read_bytes())["verified"]
+                expected = [soc for b, soc in uploads[int(fail == "upload"):] if b == branch]
+                self.assertEqual([r["soc"] for r in verified], expected)
+
+    def test_daily_selected_branches_and_release_version_only(self):
+        branches = ("main", "v26.10.0", "v26.11.0", "v26.12.0")
+        with patch.object(ci, "DEFAULT_BRANCHES", branches), \
+                patch.object(ci, "has_formal_release", side_effect=lambda b, *_: (b in branches[1:3], "")), \
+                patch.object(ci, "resolve_commit", return_value=SHA):
+            plan = ci.workflow_plan("daily", "schedule", {}, MONDAY)
+        self.assertEqual([r["branch"] for r in plan["branches"]], ["main", "v26.12.0"])
+        for arch in ("arm", "x86"):
+            self.exercise(plan, arch)
+            self.exercise(release(), arch)
+
+    def test_partial_checkout_cannot_build_or_publish(self):
+        def partial(repo, sha):
+            repo.mkdir()
+            raise RuntimeError("incomplete checkout")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(PLAN_JSON=json.dumps(release()), DAILY_ARCH="arm", FLA_PKG_RUN_ROOT=tmp,
+                       REPORTS=tmp, FLA_DAILY_RUN_ID="42-1", FLA_PKG_DOCKER_IMAGE="img")
+            with patch.dict(os.environ, env), patch.object(pipeline, "checkout", side_effect=partial) as checkout, \
+                    patch.object(pipeline, "build_native") as build, patch.object(pipeline, "upload") as upload, \
+                    patch.object(pipeline.subprocess, "run") as test:
+                self.assertEqual(pipeline.run(), 1)
+                checkout.assert_called_once()
+                build.assert_not_called()
+                upload.assert_not_called()
+                test.assert_not_called()
+
+    def test_independent_failures_do_not_cancel_other_work(self):
+        plan = dict(daily(MONDAY), channel="daily")
+        plan["branches"].append({"branch": "v26.12.0", "sha": "b" * 40})
+        for failure in ("target", "other", "upload", "regression"):
+            with self.subTest(failure=failure):
+                self.exercise(plan, "x86", failure)
 
 
 class NativeBuildTests(unittest.TestCase):
@@ -184,7 +264,14 @@ class NativeBuildTests(unittest.TestCase):
                 patch.object(build_wheels, "prepare_version_hook"), \
                 patch.object(build_wheels, "build_local", side_effect=compile_wheel), \
                 patch.object(build_env, "ensure_cpu_install", side_effect=check):
-            build_wheels.build_native(root, root, plan, branch, arch, "42-1", "sha256:" + "d"*64)
+            results = []
+            rows = [r for r in wheels.expected_rows(plan) if r["arch"] == arch]
+            rows.sort(key=lambda r: r["soc"] != wheels.TARGETS[arch][0])
+            for row in rows:
+                path, info = build_wheels.build_native(root, root, plan, row, "42-1", "sha256:" + "d"*64, results)
+                if len(results) == 1:
+                    local, meta = smoke.local_wheel(root, plan, branch, arch, "42-1")
+                    self.assertEqual((local, meta["sha256"]), (path, info["sha256"]))
 
     def test_six_local_wheels_per_version_feed_upload_and_regression(self):
         for plan in (release(), dict(daily(MONDAY), channel="daily", run_models=False)):
@@ -195,7 +282,7 @@ class NativeBuildTests(unittest.TestCase):
                     root = Path(tmp)
                     self.build(root, plan, arch)
                     args = (root, plan, branch, arch)
-                    uploads = upload_plan.planned_wheels(*args, "42-1")
+                    uploads = wheels.planned_wheels(*args, "42-1")
                     local, meta = smoke.local_wheel(*args, "42-1")
                     self.assertEqual(len(uploads), 3)
                     self.assertIn((local, meta["sha256"]), [(w, i["sha256"]) for w, i in uploads])
@@ -203,20 +290,26 @@ class NativeBuildTests(unittest.TestCase):
                     self.assertEqual(meta["target"], wheels.TARGETS[arch][1])
                     names.update(path.name for path, _ in uploads)
                     with self.assertRaises(ValueError):
-                        upload_plan.planned_wheels(*args, "42-2")
+                        wheels.planned_wheels(*args, "42-2")
                     local.write_bytes(b"changed")
-                    for consumer in (upload_plan.planned_wheels, smoke.local_wheel):
+                    for consumer in (wheels.planned_wheels, smoke.local_wheel):
                         with self.assertRaises(ValueError):
                             consumer(*args, "42-1")
             self.assertEqual(len(names), 6)
 
-    def test_invalid_build_fails_before_publishing_a_manifest(self):
+    def test_invalid_wheel_never_enters_the_manifest(self):
         for options in (dict(missing=True), dict(gate_error=True), dict(head="b" * 40)):
             with self.subTest(**options), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 with self.assertRaises((RuntimeError, ValueError)):
                     self.build(root, release(), "arm", **options)
-                self.assertFalse(list(root.rglob("manifest.json")))
+                manifests = list(root.rglob("manifest.json"))
+                if options.get("missing"):
+                    manifest, = manifests
+                    self.assertEqual([r["soc"] for r in json.loads(manifest.read_bytes())["results"]],
+                                     ["ascend910b"])
+                else:
+                    self.assertFalse(manifests)
 
 
 class RegressionTests(unittest.TestCase):

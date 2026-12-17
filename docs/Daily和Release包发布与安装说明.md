@@ -6,34 +6,36 @@ Daily 用于日常验证，只发布到华为云内源镜像的 [nightly/](https
 
 | 包类型 | 调整前 | 调整后 | 触发方式 |
 | --- | --- | --- | --- |
-| Daily | GitHub Releases | 华为云镜像 `pypi/nightly/`，并更新 `latest/` | 开启定时任务后每天北京时间 01:00 运行，也可手动触发 |
+| Daily | GitHub Releases | 华为云镜像 `pypi/nightly/`，并更新 `latest/` | 每天北京时间 00:30 定时触发，也可手动触发 |
 | Release | GitHub Releases | GitHub Releases、华为云镜像 `pypi/` | 设置版本号并开启发布开关后手动触发 |
 
-Daily 构建 `main` 和计划内尚未正式发布的版本分支。Release 构建指定版本分支的最新提交。手动触发步骤和仓库变量见 [CI 发布说明](../ci/publish/README.md)。
+Daily 按北京时间当天 00:15 的源码截点构建 `main` 和计划内尚未正式发布的版本分支。定时任务使用 UTC 前一天 16:30 的 Cron 表达式，手动触发沿用相同截点。Release 构建指定版本分支的最新提交。手动触发步骤和仓库变量见 [CI 发布说明](../ci/publish/README.md)。
 
 ### 构建与回归流程
 
-每个分支在 ARM 和 x86 上分别构建 A2、A3、A5 三个 wheel。六个包全部校验通过后，工作流并行执行 OBS 上传和本地回归。回归直接安装本次构建的 wheel，无需等待镜像同步。
+ARM 和 x86 各自处理发布计划中的分支。Daily 只选 `main` 和尚未正式发布的版本分支。Release 只选 `RELEASE_VERSION` 对应的版本分支，`main` 仅提供工作流和测试脚本。
 
-Daily 按配置的星期运行模型回归，Release 每次都运行。两者都会执行全量 ATK，即使模型回归跳过或失败。
+每台机器优先为各分支编译回归用包，ARM 先编 A2，x86 先编 A5。每个 wheel 通过版本、架构、CPU 安装和 SHA-256 校验后立即进入 OBS 上传队列。回归用包同时进入本机的回归队列，直接安装已校验的本地文件，无需等待其他包、另一台机器、OBS 上传或镜像同步。
+
+同机的回归按分支依次用卡，期间继续编译和上传其余档位的包。Daily 按配置的星期执行模型回归，Release 每次都执行。模型回归跳过或失败时，仍会执行该平台的全量 ATK。某个包失败时，已上传的包保留，其他独立任务继续执行，最终工作流标记为失败。
 
 ```mermaid
 flowchart TD
-    D["daily.yml<br/>定时或手动"] --> W["build-regression.yml<br/>统一调度"]
-    R["release.yml<br/>开关开启后手动运行"] --> W
-    W --> P["package_plan.py<br/>锁定分支、提交和回归计划"]
-    P --> E["prepare_runner.sh<br/>准备两台构建机"]
-    E --> B["build_wheels.py<br/>编译六包"]
-    B --> C["wheel_contract.py<br/>校验构建产物"]
-    C -->|全部通过| U["upload_plan.py<br/>选择目录并上传 wheel"]
-    U --> O["obs_publish.py<br/>查询 OBS 对象大小和 ETag"]
-    C -->|全部通过| H["run_regression.sh<br/>选择设备并启动容器"]
-    H --> I["install_wheel.sh<br/>安装同批本地 wheel"]
-    I --> Q{"regression.py<br/>本次需要模型回归吗？"}
+    D["Daily · 定时或手动<br/>main 和尚未正式发布的版本分支"] --> P["锁定分支、提交和回归计划"]
+    R["Release · 手动<br/>仅指定版本分支"] --> P
+    P --> A["ARM · 各分支优先编译 A2<br/>再编译 A3、A5"]
+    P --> X["x86 · 各分支优先编译 A5<br/>再编译 A2、A3"]
+    A --> C["每个 wheel 在本机独立校验"]
+    X --> C
+    C -->|每个通过的包| U["上传 OBS 并核对大小和 ETag"]
+    C -->|仅通过的 A2 ARM 或 A5 x86| H["本机按分支排队<br/>锁定设备并安装该 wheel"]
+    H --> Q{"本次需要模型回归吗？"}
     Q -->|是| M["模型回归"]
     Q -->|否| T["全量 ATK"]
     M -->|成功或失败| T
-    O --> S["汇总上传和回归报告"]
+    C -->|失败的包| F["记录失败并继续其他包"]
+    F --> S["按平台和分支汇总构建、上传及回归报告"]
+    U --> S
     T --> S
 ```
 
