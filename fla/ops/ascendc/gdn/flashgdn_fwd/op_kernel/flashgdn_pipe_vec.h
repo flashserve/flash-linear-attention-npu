@@ -14,7 +14,7 @@ struct PrepareVec {
     static constexpr uint32_t GPad = 0, BPad = 1024, Prefix = 2048;
     static constexpr uint32_t G = 3072, Beta = 3200, ExpG = 3328;
     static constexpr uint32_t Factor = 3456, Residual = 3584, Broadcast = 3712;
-    static constexpr uint32_t TokenIndex = 4736, Input = 5120, Fp = 13312, Output = 29696;
+    static constexpr uint32_t TokenIndex = 4736, GateRows = 4864, Input = 5120, Fp = 13312, Output = 29696;
     static constexpr uint32_t Kk = 37888, Qk = 41984, Delta = 46080, Work = 50176;
     static constexpr uint32_t X = 54272, Packed = 59392, PackedIndex = 61696;
     static constexpr uint32_t Coeff = 64000, Eye = 82432, GammaEye = 86528;
@@ -57,6 +57,9 @@ struct PrepareVec {
         Duplicate(gamma, 0.0f, 2048);
         Duplicate(strict, 0.0f, 1024);
         Duplicate(causal, 0.0f, 1024);
+        PipeBarrier<PIPE_V>();
+        // 保存 0..31，后续只发 Vector 指令生成字节偏移，不在热循环用 Scalar 重写索引。
+        Muls(Ub<int32_t>(GateRows, 32), tokenIndex, int32_t{1}, 32);
         PipeBarrier<PIPE_V>();
         Muls(tokenIndex, tokenIndex, int32_t{32}, 32);
         PipeBarrier<PIPE_V>();
@@ -105,9 +108,7 @@ struct PrepareVec {
             const DataCopyExtParams copy{1, static_cast<uint32_t>((kRows - 1) * step + sizeof(float)), 0, 0, 0};
             const DataCopyPadExtParams<float> pad{false, 0, 0, 0.0f};
             DataCopyPad(span, Gm<float>(pointer), copy, pad);
-            CreateVecIndex(index, int32_t{0}, kRows);
-            PipeBarrier<PIPE_V>();
-            Muls(index, index, static_cast<int32_t>(step), kRows);
+            Muls(index, Ub<int32_t>(GateRows, kRows), static_cast<int32_t>(step), kRows);
             PipeBarrier<PIPE_V>();
             Fence<HardEvent::MTE2_V>();
             Gather(values, span, index.template ReinterpretCast<uint32_t>(), 0, kRows);
