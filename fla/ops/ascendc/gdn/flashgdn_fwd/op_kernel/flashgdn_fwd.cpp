@@ -30,8 +30,11 @@ __aicore__ inline bool ValidContract(const __gm__ FlashGdnFwdTilingData &t)
         t.valueHeads % t.keyHeads != 0 || t.isVarlen > 1 || t.hasInitialState > 1 ||
         t.hasEmptySequences > 1 || t.cubeCores != AscendC::GetBlockNum() ||
         (t.isVarlen ? t.batch != 1 : t.sequenceCount != t.batch || t.hasEmptySequences != 0) ||
-        t.stageLimit > 2 || t.scratchOffset > t.userWorkspaceBytes ||
-        t.scratchBytes > t.userWorkspaceBytes - t.scratchOffset) return false;
+        t.stageLimit > 2) return false;
+    // 仅旧路径消费全域 scratch。Stream32 在得出实际槽数后单独校验。
+    if ((t.stageLimit != 0 || t.cubeCores <= 1) &&
+        (t.scratchOffset > t.userWorkspaceBytes ||
+         t.scratchBytes > t.userWorkspaceBytes - t.scratchOffset)) return false;
     if (!FullLayoutContractValid(t)) return false;
     const auto &p = t.prepareTiling;
     const auto &h = t.hTiling;
@@ -264,7 +267,7 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR b
         stream.o = output;
         stream.init = initialState;
         stream.ht = finalState;
-        stream.Setup(t, user, cuSeqlens);
+        if (!stream.Setup(t, user, cuSeqlens)) return;
         stream.Run();
         return;
     }

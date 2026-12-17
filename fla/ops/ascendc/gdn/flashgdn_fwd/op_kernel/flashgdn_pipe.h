@@ -51,7 +51,7 @@ struct Plan {
     uint32_t mask;
     float scale;
 
-    __aicore__ inline void Setup(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR user, GM_ADDR seq)
+    __aicore__ inline bool Setup(const __gm__ FlashGdnFwdTilingData &t, GM_ADDR user, GM_ADDR seq)
     {
         total = t.cubeCores;
         scores = (total + 4) / 5;
@@ -72,11 +72,16 @@ struct Plan {
         flags = user;
         ready = flags + slots * 3 * LINE;
         flagsBytes = (slots * 3 + scoreCount) * LINE;
+        // ValidContract 已限定链数与总块头数，按实际布局计算最后一个分数槽的末端。
+        const uint64_t required = flagsBytes + 32768 + 2048 + (hasSeed ? chains * 32768 : 0) +
+                                  slots * RECORD + scoreCount * 8192;
+        if (required > t.userWorkspaceBytes) return false;
         zero = flags + flagsBytes;
         eye = zero + 32768;
         seeds = eye + 2048;
         records = seeds + (hasSeed ? chains * 32768 : 0);
         matrices = records + slots * RECORD;
+        return true;
     }
     __aicore__ inline uint32_t Begin(uint32_t s) const
     {

@@ -207,7 +207,8 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
         !StandaloneMul(scoresBytes, 8192 + 128, scoresBytes) ||
         !StandaloneAdd(scoresBytes, rings * (40960 + 3 * 128) + 32768 + 2048, streamBytes) ||
         !StandaloneAdd(streamBytes, hasInitial ? headTasks * 32768 : 0, streamBytes)) return false;
-    end = std::max(end, streamBytes);
+    // 与 Run 选择同一路径。多核完整流水不访问串行三阶段的全域缓冲。
+    if (t.stageLimit == 0 && t.cubeCores > 1) end = streamBytes;
     t.userWorkspaceBytes = end;
     uint64_t totalWorkspace = 0;
     return StandaloneAdd(sys, end, totalWorkspace) && totalWorkspace <= std::numeric_limits<size_t>::max();
