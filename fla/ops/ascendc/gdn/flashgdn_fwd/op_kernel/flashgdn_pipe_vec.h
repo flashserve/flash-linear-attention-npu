@@ -9,7 +9,7 @@ namespace Stream32 {
 using namespace AscendC;
 
 // 每个 AIV 独立准备一个 chunk/value head；Job 中的源指针已定位到该头首行。
-// UB [0,119296) 独占，Run 返回前关闭全部 GM 写入。
+// UB [0,135680) 独占，Run 返回前关闭全部 GM 写入。
 struct PrepareVec {
     static constexpr uint32_t GPad = 0, BPad = 1024, Prefix = 2048;
     static constexpr uint32_t G = 3072, Beta = 3200, ExpG = 3328;
@@ -19,7 +19,14 @@ struct PrepareVec {
     static constexpr uint32_t X = 54272, Packed = 59392, PackedIndex = 61696;
     static constexpr uint32_t Coeff = 64000, Eye = 82432, GammaEye = 86528;
     static constexpr uint32_t Strict = 94720, Causal = 98816, MatrixTmp = 102912;
-    static constexpr uint32_t UbBytes = MatrixTmp + 32 * 128 * sizeof(float);
+    // 保留 Input 供 K、短 stride 标量暂存及后续 L 舍入；V/Q 原始 BF16 独立存放。
+    static constexpr uint32_t VInput = MatrixTmp + 32 * 128 * sizeof(float);
+    static constexpr uint32_t QInput = VInput + 32 * 128 * sizeof(bfloat16_t);
+    static constexpr uint32_t UbBytes = QInput + 32 * 128 * sizeof(bfloat16_t);
+    static_assert(Input + 32 * 128 * sizeof(bfloat16_t) <= Fp);
+    static_assert(MatrixTmp + 32 * 128 * sizeof(float) <= VInput);
+    static_assert(VInput + 32 * 128 * sizeof(bfloat16_t) <= QInput);
+    static_assert(UbBytes <= 192 * 1024);
     static constexpr uint32_t PackedCount = 576;
 
     template <class T>
@@ -137,15 +144,10 @@ struct PrepareVec {
         Fence<HardEvent::MTE2_V>();
     }
 
-    __aicore__ inline void LoadMatrix(GM_ADDR pointer, uint64_t stride, uint32_t valid)
+    __aicore__ inline void QueueMatrix(GM_ADDR pointer, uint64_t stride, uint32_t valid,
+                                       uint32_t offset)
     {
-        auto input = Ub<bfloat16_t>(Input, 4096);
-        Fence<HardEvent::V_MTE2>();
-        if (valid < 32) {
-            Duplicate(input[valid * 128].template ReinterpretCast<uint32_t>(),
-                      uint32_t{0}, (32 - valid) * 64);
-            Fence<HardEvent::V_MTE2>();
-        }
+        auto input = Ub<bfloat16_t>(offset, 4096);
         if (valid != 0) {
             auto src = Gm<bfloat16_t>(pointer);
             const DataCopyPadExtParams<bfloat16_t> pad{false, 0, 0, 0};
@@ -159,8 +161,34 @@ struct PrepareVec {
                     DataCopyPad(input[row * 128], src[row * stride], copy, pad);
             }
         }
+    }
+
+    __aicore__ inline void LoadQkv(const Job &j)
+    {
+        const uint32_t valid = j.valid;
+        Fence<HardEvent::V_MTE2>();
+        // 先完成三份尾行清零，再连续下发全部搬运，首个 Cast 前只等待一次。
+        if (valid < 32) {
+            auto kInput = Ub<bfloat16_t>(Input, 4096);
+            auto vInput = Ub<bfloat16_t>(VInput, 4096);
+            auto qInput = Ub<bfloat16_t>(QInput, 4096);
+            Duplicate(kInput[valid * 128].template ReinterpretCast<uint32_t>(),
+                      uint32_t{0}, (32 - valid) * 64);
+            Duplicate(vInput[valid * 128].template ReinterpretCast<uint32_t>(),
+                      uint32_t{0}, (32 - valid) * 64);
+            Duplicate(qInput[valid * 128].template ReinterpretCast<uint32_t>(),
+                      uint32_t{0}, (32 - valid) * 64);
+            Fence<HardEvent::V_MTE2>();
+        }
+        QueueMatrix(j.k, j.kStride, valid, Input);
+        QueueMatrix(j.v, j.vStride, valid, VInput);
+        QueueMatrix(j.q, j.qStride, valid, QInput);
         Fence<HardEvent::MTE2_V>();
-        Cast(Ub<float>(Fp, 4096), input, RoundMode::CAST_NONE, 4096);
+    }
+
+    __aicore__ inline void CastMatrix(uint32_t offset)
+    {
+        Cast(Ub<float>(Fp, 4096), Ub<bfloat16_t>(offset, 4096), RoundMode::CAST_NONE, 4096);
         PipeBarrier<PIPE_V>();
     }
 
@@ -260,14 +288,15 @@ struct PrepareVec {
             Exp(Ub<float>(Residual, 32), Ub<float>(Residual, 32), 32);
         }
         PipeBarrier<PIPE_V>();
-        LoadMatrix(j.k, j.kStride, valid);
+        LoadQkv(j);
+        CastMatrix(Input);
         StoreFactor(j.rec, 0, Ub<float>(Factor, 32), valid);
         StoreFactor(j.rec, 24576, Ub<float>(Residual, 32), valid);
-        LoadMatrix(j.v, j.vStride, valid);
+        CastMatrix(VInput);
         StoreFactor(j.rec, 16384, Ub<float>(Beta, 32), valid);
         Muls(Ub<float>(Factor, 32), Ub<float>(ExpG, 32), j.scale, 32);
         PipeBarrier<PIPE_V>();
-        LoadMatrix(j.q, j.qStride, valid);
+        CastMatrix(QInput);
         StoreFactor(j.rec, 8192, Ub<float>(Factor, 32), valid);
         Muls(Ub<float>(MatrixTmp, 2048), Ub<float>(GammaEye, 2048), lastExp, 2048);
         PipeBarrier<PIPE_V>();
