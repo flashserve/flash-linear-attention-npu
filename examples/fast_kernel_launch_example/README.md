@@ -256,4 +256,3 @@ dq, dk, dv, d_beta, d_g, dh0, _, _ = torch.ops.ascend_ops.chunk_gated_delta_rule
 
 4. 参考[安装步骤](#安装步骤--installation-steps)章节重新构建Wheel包并安装。
 5. 基于pytest测试算子API，请参考[test_add.py](tests/add/test_add.py)的实现。
-

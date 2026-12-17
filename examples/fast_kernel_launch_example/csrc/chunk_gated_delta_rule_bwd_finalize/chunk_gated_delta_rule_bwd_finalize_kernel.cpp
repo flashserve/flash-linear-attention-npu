@@ -156,4 +156,3 @@ __global__ __aicore__ void chunk_gated_delta_rule_bwd_finalize(
     }
 #endif
 }
-
