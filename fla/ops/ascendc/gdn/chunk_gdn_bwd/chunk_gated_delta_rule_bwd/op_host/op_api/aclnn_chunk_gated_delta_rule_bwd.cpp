@@ -14,6 +14,7 @@
 #include "../../../../chunk_gdn_fwd/chunk_gated_delta_rule_fwd_h/op_host/op_api/chunk_gated_delta_rule_fwd_h.h"
 
 #include "aclnn_kernels/cast.h"
+#include "../../../../common/gdn_empty_chunk_state.h"
 #include "aclnn_kernels/contiguous.h"
 #include "aclnn_kernels/reshape.h"
 #include "aclnn_kernels/transpose.h"
@@ -25,6 +26,7 @@
 #include "opdev/tensor_view_utils.h"
 #include "opdev/shape_utils.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -74,6 +76,7 @@ constexpr int64_t kA5PublishedMaxG = 16;
 
 constexpr int64_t DIM_128 = 128;
 constexpr int64_t CHUNK_64 = 64;
+constexpr int64_t CHUNK_32 = 32;
 
 enum class Layout { BNSD, BSND };
 
@@ -535,9 +538,24 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "raw gate", "requires DAV_2201 and natural exponential");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (params.chunkSize != CHUNK_64) {
+    const bool c32 = params.chunkSize == 16 || params.chunkSize == CHUNK_32;
+    if (c32 && (!IsDav2201Device() || params.q->GetDataType() != DataType::DT_FLOAT ||
+                params.beta->GetDataType() != DataType::DT_FLOAT || params.g->GetDataType() != DataType::DT_FLOAT ||
+                params.useGateInKernel || params.useBetaSigmoidInKernel || params.useQkL2normInKernel ||
+                params.cuSeqlens || params.useExp2 || params.stateVFirst)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "chunkSize=16/32",
+            std::string("chunkSize=") + std::to_string(params.chunkSize) +
+                ", q=" + ge::TypeUtils::DataTypeToSerialString(params.q->GetDataType()) +
+                ", g=" + ge::TypeUtils::DataTypeToSerialString(params.g->GetDataType()) +
+                ", beta=" + ge::TypeUtils::DataTypeToSerialString(params.beta->GetDataType()) +
+                ", useExp2=" + std::to_string(params.useExp2) + ", stateVFirst=" + std::to_string(params.stateVFirst) +
+                "; requires DAV_2201 fixed FP32 K-first with external activations and natural exp");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (!c32 && params.chunkSize != CHUNK_64) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-            OP_NAME, "chunkSize", std::to_string(params.chunkSize), "chunkSize must be 64");
+            OP_NAME, "chunkSize", std::to_string(params.chunkSize), "chunkSize must be 16, 32 or 64");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!std::isfinite(params.scale)) {
@@ -551,18 +569,19 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
             return checkRet;
         }
     }
-    if (!(info.batch > 0 && info.hk > 0 && info.hv > 0 && info.tokens > 0)) {
+    if (!(info.batch > 0 && info.hk > 0 && info.hv > 0 && (info.tokens > 0 || (c32 && info.tokens == 0)))) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "B/HK/HV/T",
             std::to_string(info.batch) + "," + std::to_string(info.hk) + "," +
                 std::to_string(info.hv) + "," + std::to_string(info.tokens),
-            "B/HK/HV/T must be positive");
+            "B/HK/HV must be positive; T must be positive except for empty C16/C32 sequences");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (!(info.keyDim == DIM_128 && info.valueDim == DIM_128)) {
+    const int64_t width = c32 ? 32 : DIM_128;
+    if (info.keyDim != width || info.valueDim != width) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "K/V", std::to_string(info.keyDim) + "," + std::to_string(info.valueDim),
-            "K and V must both be 128");
+            "K and V must both be " + std::to_string(width));
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (info.hv % info.hk != 0 || info.hv / info.hk > kA5PublishedMaxG) {
@@ -587,7 +606,7 @@ aclnnStatus CheckParams(const Params &params, ShapeInfo &info)
             OP_NAME, "B", std::to_string(info.batch), "varlen rank-4 input requires B=1");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (info.sequenceMajor) {
+    if (info.sequenceMajor && info.tokens > 0) {
         // DataCopyExtParams expresses the GM row gap in bytes. The same
         // bound protects public input gathers and gradient output scatters.
         const uint64_t rowBytes = DIM_128 * (params.q->GetDataType() == DataType::DT_FLOAT ?
@@ -827,6 +846,118 @@ const aclTensor *RawGateGradient(const Params &params, const aclTensor *dActivat
     return dRaw;
 }
 
+OP_TYPE_REGISTER(ChunkGdnBwdC32);
+
+constexpr uint64_t DH0_ALIAS = uint64_t{1} << 5;
+
+uint64_t BackwardOutputAliasMask(const Params &p)
+{
+    const std::array<const aclTensor *, 16> inputs = {
+        p.q, p.k, p.v, p.g, p.beta, p.a, p.dO, p.initialState, p.dht, p.qRstd, p.kRstd,
+        p.betaRaw, p.aLog, p.dtBias, p.gRaw, nullptr};
+    const std::array<const aclTensor *, 5> outputs = {p.dqOut, p.dkOut, p.dvOut, p.dBetaOut, p.dGOut};
+    const auto mask = GDN::FinalizeHostArch22::GetOutputAliasMask(inputs, outputs);
+    if ((p.chunkSize == 16 || p.chunkSize == CHUNK_32) && p.dh0Out != nullptr) {
+        // Include dh0 in the executor cache key before inputs are transformed.
+        const auto overlaps = [&](const aclTensor *x) {
+            return GDN::FinalizeHostArch22::TensorViewsMayOverlap(p.dh0Out, x);
+        };
+        if (std::any_of(inputs.begin(), inputs.end(), overlaps) ||
+            std::any_of(outputs.begin(), outputs.end(), overlaps)) {
+            return mask | DH0_ALIAS;
+        }
+    }
+    return mask;
+}
+
+aclnnStatus LaunchC32(const Params &p, const ShapeInfo &info, const aclTensor *dO,
+                      const aclTensor *g, const aclTensor *beta, uint64_t outputAliasMask,
+                      aclOpExecutor *executor)
+{
+    const auto alloc = [executor](const op::Shape &shape) {
+        return executor->AllocTensor(shape, DataType::DT_FLOAT, Format::FORMAT_ND);
+    };
+    const auto head = [&](const aclTensor *x) {
+        return info.sequenceMajor ? TransposeContiguous(x, {0, 2, 1, 3}, executor) : x;
+    };
+    const auto *q = head(p.q);
+    const auto *k = head(p.k);
+    const auto *v = head(p.v);
+    if (!q || !k || !v) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "C16/C32 q/k/v", "failed to prepare contiguous BNSD inputs");
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
+    const auto *h0 = p.initialState ? p.initialState : alloc(MakeShape({1}));
+    const auto *dht = p.dht ? p.dht : alloc(MakeShape({1}));
+    // The finalize mask covers dq, dk, dv, dBeta and dG. Scalar gradients
+    // already have private head-major buffers. Check the optional dh0 separately.
+    const auto gradient = [&](const aclTensor *output, const aclTensor *input, size_t index) -> const aclTensor * {
+        if (info.sequenceMajor || !IsContiguous(output) || (outputAliasMask & (uint64_t{1} << index))) {
+            return alloc(input->GetViewShape());
+        }
+        return output;
+    };
+    const auto *dq = gradient(p.dqOut, q, 0);
+    const auto *dk = gradient(p.dkOut, k, 1);
+    const auto *dv = gradient(p.dvOut, v, 2);
+    const aclTensor *dh0 = p.dh0Out;
+    if (dh0 == nullptr) {
+        dh0 = alloc(MakeShape({1}));
+    } else if (!IsContiguous(dh0) || (outputAliasMask & DH0_ALIAS)) {
+        dh0 = alloc(dh0->GetViewShape());
+    }
+    const auto *db = alloc(beta->GetViewShape());
+    const auto *dg = alloc(g->GetViewShape());
+    if (!h0 || !dht || !dh0 || !dq || !dk || !dv || !db || !dg) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "C16/C32 workspace", "failed to allocate state or gradient buffers");
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
+    auto ret = ADD_TO_LAUNCHER_LIST_AICORE(ChunkGdnBwdC32,
+        OP_INPUT(q, k, v, g, beta, p.a, dO, h0, dht), OP_OUTPUT(dq, dk, dv, db, dg, dh0), OP_ATTR(p.scale));
+    if (ret != ACLNN_SUCCESS) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "ADD_TO_LAUNCHER_LIST_AICORE ChunkGdnBwdC32",
+            std::string("status=") + std::to_string(ret) + ", expected ACLNN_SUCCESS for FP32 C16/C32 backward");
+        return ret;
+    }
+    // ViewCopy can rebind a contiguous destination to the kernel output.
+    // Use a real copy for aliases, in the public last-writer order.
+    const auto restore = [&](const aclTensor *src, const aclTensor *dst, size_t index) {
+        if (src && dst && IsContiguous(dst) && (outputAliasMask & (uint64_t{1} << index))) {
+            return op::CopyNpuToNpu(src, dst, executor);
+        }
+        return CopyOutputArch22(src, dst, executor);
+    };
+    if (restore(head(dq), p.dqOut, 0) != ACLNN_SUCCESS ||
+        restore(head(dk), p.dkOut, 1) != ACLNN_SUCCESS ||
+        restore(head(dv), p.dvOut, 2) != ACLNN_SUCCESS ||
+        restore(TransposeContiguous(db, {0, 2, 1}, executor), p.dBetaOut, 3) != ACLNN_SUCCESS ||
+        restore(TransposeContiguous(dg, {0, 2, 1}, executor), p.dGOut, 4) != ACLNN_SUCCESS ||
+        restore(dh0, p.dh0Out, 5) != ACLNN_SUCCESS) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "C16/C32 outputs", "failed to restore the public gradient layout or storage");
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
+    return ACLNN_SUCCESS;
+}
+
+// With no tokens the state transition is the identity. Only dh0 has data.
+static aclnnStatus EmptyChunkGradient(const Params &params, aclOpExecutor *executor)
+{
+    ShapeInfo info;
+    const auto status = CheckParams(params, info);
+    if (status != ACLNN_SUCCESS) {
+        return status;
+    }
+    if (!GDN::CopyEmptyChunkState(params.dht, params.dh0Out, executor)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "dh0", "failed to initialize the state gradient for zero-token C16/C32");
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
+    return ACLNN_SUCCESS;
+}
+
 namespace gdn_bwd {
 
 aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
@@ -858,6 +989,15 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
         if (params.useGateInKernel) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "raw gate", "requires nonempty input");
             return ACLNN_ERR_PARAM_INVALID;
+        }
+        if ((params.chunkSize == 16 || params.chunkSize == CHUNK_32) && IsDav2201Device() &&
+            params.dh0Out != nullptr && !params.dh0Out->IsEmpty() &&
+            params.g->GetViewShape().GetDimNum() == 3 && params.g->GetViewShape().GetDim(1) == 0) {
+            const auto status = EmptyChunkGradient(params, executorPtr);
+            if (status != ACLNN_SUCCESS) {
+                return status;
+            }
+            *workspaceSize = uniqueExecutor->GetWorkspaceSize();
         }
         uniqueExecutor.ReleaseTo(executor);
         return ACLNN_SUCCESS;
@@ -943,6 +1083,27 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
         return betaRawContiguous;
     }
 
+    if (params.chunkSize == 16 || params.chunkSize == CHUNK_32) {
+        // Tiling and Transpose inspect the storage shape. A contiguous slice
+        // may still refer to a larger allocation, even when its offset is zero.
+        for (auto *slot : {&params.q, &params.k, &params.v, &params.g, &params.beta,
+                           &params.a, &params.dO, &params.initialState, &params.dht}) {
+            const auto *input = *slot;
+            if (!input || input->GetStorageShape() == input->GetViewShape()) {
+                continue;
+            }
+            auto *view = executorPtr->CreateView(input, input->GetViewShape(), input->GetViewOffset());
+            if (!view) {
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    OP_NAME, "C16/C32 inputs", "failed to create a logical view of a contiguous input");
+                return ACLNN_ERR_INNER_NULLPTR;
+            }
+            view->SetStorageShape(input->GetViewShape());
+            view->SetOriginalShape(input->GetViewShape());
+            *slot = view;
+        }
+    }
+
     const aclTensor *qHead = params.q;
     const aclTensor *kHead = params.k;
     const aclTensor *vHead = params.v;
@@ -974,8 +1135,17 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
     if (!(qHead != nullptr && kHead != nullptr && vHead != nullptr && dOHead != nullptr &&
                    gHead != nullptr && betaHead != nullptr &&
                    (!params.useBetaSigmoidInKernel || betaRawHead != nullptr))) {
-        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: input layout conversion failed.", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(OP_NAME, "inputs", "failed to convert the input layout");
         return ACLNN_ERR_INNER_NULLPTR;
+    }
+    if (params.chunkSize == 16 || params.chunkSize == CHUNK_32) {
+        const auto status = LaunchC32(params, info, dOHead, gHead, betaHead, finalizeOutputTemporaryMask, executorPtr);
+        if (status != ACLNN_SUCCESS) {
+            return status;
+        }
+        *workspaceSize = uniqueExecutor->GetWorkspaceSize();
+        uniqueExecutor.ReleaseTo(executor);
+        return ACLNN_SUCCESS;
     }
     if (params.stateVFirst) {
         initialStateKv = TransposeContiguous(params.initialState, {0, 1, 3, 2}, executorPtr);
@@ -1186,11 +1356,7 @@ extern "C" aclnnStatus aclnnChunkGatedDeltaRuleBwdGetWorkspaceSize(
                   dqOut, dkOut, dvOut, dBetaOut, dGOut, dh0OutOptional,
                   dALogOutOptional, dDtBiasOutOptional};
     if (IsDav2201Device()) {
-        const uint64_t finalizeOutputTemporaryMask = GDN::FinalizeHostArch22::GetOutputAliasMask(
-            {q, k, v, g, beta, a, dO, initialStateOptional, dhtOptional,
-             qRstdOptional, kRstdOptional, betaRawOptional, aLogOptional,
-             dtBiasOptional, nullptr, nullptr},
-            {dqOut, dkOut, dvOut, dBetaOut, dGOut});
+        const uint64_t finalizeOutputTemporaryMask = BackwardOutputAliasMask(params);
         L2_DFX_PHASE_1(
             aclnnChunkGatedDeltaRuleBwd,
             DFX_IN(q, k, v, g, beta, a, dO, initialStateOptional, dhtOptional,
@@ -1254,11 +1420,7 @@ extern "C" aclnnStatus aclnnChunkGatedDeltaRuleBwdRawGateGetWorkspaceSize(
                   useExp2, useGateInKernel, useQkL2normInKernel, useBetaSigmoidInKernel,
                   stateVFirst, dqOut, dkOut, dvOut, dBetaOut, dGOut, dh0OutOptional,
                   dALogOutOptional, dDtBiasOutOptional, gRaw};
-    const uint64_t finalizeOutputTemporaryMask = GDN::FinalizeHostArch22::GetOutputAliasMask(
-        {q, k, v, g, beta, a, dO, initialStateOptional, dhtOptional,
-         qRstdOptional, kRstdOptional, betaRawOptional, aLogOptional,
-         dtBiasOptional, gRaw, nullptr},
-        {dqOut, dkOut, dvOut, dBetaOut, dGOut});
+    const uint64_t finalizeOutputTemporaryMask = BackwardOutputAliasMask(params);
     L2_DFX_PHASE_1(
         aclnnChunkGatedDeltaRuleBwdRawGate,
         DFX_IN(q, k, v, g, beta, a, dO, initialStateOptional, dhtOptional, qRstdOptional,

@@ -21,47 +21,7 @@ public:
         const std::initializer_list<ge::Format> formats = {
             ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND};
 
-        this->Input("q").ParamType(REQUIRED).DataType(inputTypes).Format(formats)
-            .UnknownShapeFormat(formats).AutoContiguous();
-        this->Input("k").ParamType(REQUIRED).DataType(inputTypes).Format(formats)
-            .UnknownShapeFormat(formats).AutoContiguous();
-        this->Input("v").ParamType(REQUIRED).DataType(inputTypes).Format(formats)
-            .UnknownShapeFormat(formats).AutoContiguous();
-        this->Input("beta").ParamType(REQUIRED).DataType(gateTypes).Format(formats)
-            .UnknownShapeFormat(formats).AutoContiguous();
-        this->Input("a_storage").ParamType(REQUIRED).DataType(inputTypes).Format(formats)
-            .UnknownShapeFormat(formats).AutoContiguous();
-        this->Input("raw_g").ParamType(REQUIRED).DataType(gateTypes).Format(formats)
-            .UnknownShapeFormat(formats).AutoContiguous();
-        this->Input("gk").ParamType(OPTIONAL).DataType(gateTypes).Format(formats)
-            .UnknownShapeFormat(formats).AutoContiguous();
-        this->Input("initial_state").ParamType(OPTIONAL).DataType(stateTypes).Format(formats)
-            .UnknownShapeFormat(formats).AutoContiguous();
-        this->Input("cu_seqlens").ParamType(OPTIONAL).ValueDepend(OPTIONAL).DataType(indexTypes)
-            .Format(formats).UnknownShapeFormat(formats).AutoContiguous();
-        this->Input("chunk_indices").ParamType(OPTIONAL).ValueDepend(OPTIONAL).DataType(indexTypes)
-            .Format(formats).UnknownShapeFormat(formats).AutoContiguous();
-
-        this->Output("o").ParamType(REQUIRED).DataType(inputTypes).Format(formats)
-            .UnknownShapeFormat(formats);
-        this->Output("final_state").ParamType(REQUIRED).DataType(stateTypes).Format(formats)
-            .UnknownShapeFormat(formats);
-        this->Output("g_cumsum_bth").ParamType(REQUIRED).DataType(gateTypes).Format(formats)
-            .UnknownShapeFormat(formats);
-        this->Output("A").ParamType(REQUIRED).DataType(inputTypes).Format(formats)
-            .UnknownShapeFormat(formats);
-        this->Output("q_hat").ParamType(OPTIONAL).DataType(inputTypes).Format(formats)
-            .UnknownShapeFormat(formats);
-        this->Output("k_hat").ParamType(OPTIONAL).DataType(inputTypes).Format(formats)
-            .UnknownShapeFormat(formats);
-        this->Output("q_rstd").ParamType(OPTIONAL).DataType(gateTypes).Format(formats)
-            .UnknownShapeFormat(formats);
-        this->Output("k_rstd").ParamType(OPTIONAL).DataType(gateTypes).Format(formats)
-            .UnknownShapeFormat(formats);
-        this->Output("h").ParamType(OPTIONAL).DataType(inputTypes).Format(formats)
-            .UnknownShapeFormat(formats);
-        this->Output("beta_eff").ParamType(OPTIONAL).DataType(gateTypes).Format(formats)
-            .UnknownShapeFormat(formats);
+        DefineIO(*this, inputTypes, gateTypes, stateTypes, indexTypes, formats);
 
         this->Attr("output_final_state").AttrType(REQUIRED).Bool(false);
         this->Attr("chunk_size").AttrType(REQUIRED).Int(64);
@@ -94,9 +54,66 @@ public:
             .ExtendCfgInfo("prebuildPattern.value", "Opaque")
             .ExtendCfgInfo("coreType.value", "AiCore")
             .ExtendCfgInfo("jitCompile.flag", "static_false,dynamic_false");
-        this->AICore().AddConfig("ascend910b", config);
-        this->AICore().AddConfig("ascend910_93", config);
         this->AICore().AddConfig("ascend950", config);
+        // Only DAV_2201 implements the FP32 C32 training signature.
+        OpAICoreConfig arch22(config);
+        DefineIO(arch22,
+            {ge::DT_BF16, ge::DT_FLOAT16, ge::DT_BF16, ge::DT_FLOAT16, ge::DT_FLOAT},
+            {ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT},
+            {ge::DT_BF16, ge::DT_FLOAT16, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT},
+            {ge::DT_INT64, ge::DT_INT64, ge::DT_INT64, ge::DT_INT64, ge::DT_INT64},
+            {ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND});
+        this->AICore().AddConfig("ascend910b", arch22);
+        this->AICore().AddConfig("ascend910_93", arch22);
+    }
+
+private:
+    using Types = std::initializer_list<ge::DataType>;
+    template<class Target>
+    static void DefineIO(Target &target, Types inputTypes, Types gateTypes, Types stateTypes,
+                         Types indexTypes, std::initializer_list<ge::Format> formats)
+    {
+        target.Input("q").ParamType(REQUIRED).DataType(inputTypes).Format(formats)
+            .UnknownShapeFormat(formats).AutoContiguous();
+        target.Input("k").ParamType(REQUIRED).DataType(inputTypes).Format(formats)
+            .UnknownShapeFormat(formats).AutoContiguous();
+        target.Input("v").ParamType(REQUIRED).DataType(inputTypes).Format(formats)
+            .UnknownShapeFormat(formats).AutoContiguous();
+        target.Input("beta").ParamType(REQUIRED).DataType(gateTypes).Format(formats)
+            .UnknownShapeFormat(formats).AutoContiguous();
+        target.Input("a_storage").ParamType(REQUIRED).DataType(inputTypes).Format(formats)
+            .UnknownShapeFormat(formats).AutoContiguous();
+        target.Input("raw_g").ParamType(REQUIRED).DataType(gateTypes).Format(formats)
+            .UnknownShapeFormat(formats).AutoContiguous();
+        target.Input("gk").ParamType(OPTIONAL).DataType(gateTypes).Format(formats)
+            .UnknownShapeFormat(formats).AutoContiguous();
+        target.Input("initial_state").ParamType(OPTIONAL).DataType(stateTypes).Format(formats)
+            .UnknownShapeFormat(formats).AutoContiguous();
+        target.Input("cu_seqlens").ParamType(OPTIONAL).ValueDepend(OPTIONAL).DataType(indexTypes)
+            .Format(formats).UnknownShapeFormat(formats).AutoContiguous();
+        target.Input("chunk_indices").ParamType(OPTIONAL).ValueDepend(OPTIONAL).DataType(indexTypes)
+            .Format(formats).UnknownShapeFormat(formats).AutoContiguous();
+
+        target.Output("o").ParamType(REQUIRED).DataType(inputTypes).Format(formats)
+            .UnknownShapeFormat(formats);
+        target.Output("final_state").ParamType(REQUIRED).DataType(stateTypes).Format(formats)
+            .UnknownShapeFormat(formats);
+        target.Output("g_cumsum_bth").ParamType(REQUIRED).DataType(gateTypes).Format(formats)
+            .UnknownShapeFormat(formats);
+        target.Output("A").ParamType(REQUIRED).DataType(inputTypes).Format(formats)
+            .UnknownShapeFormat(formats);
+        target.Output("q_hat").ParamType(OPTIONAL).DataType(inputTypes).Format(formats)
+            .UnknownShapeFormat(formats);
+        target.Output("k_hat").ParamType(OPTIONAL).DataType(inputTypes).Format(formats)
+            .UnknownShapeFormat(formats);
+        target.Output("q_rstd").ParamType(OPTIONAL).DataType(gateTypes).Format(formats)
+            .UnknownShapeFormat(formats);
+        target.Output("k_rstd").ParamType(OPTIONAL).DataType(gateTypes).Format(formats)
+            .UnknownShapeFormat(formats);
+        target.Output("h").ParamType(OPTIONAL).DataType(inputTypes).Format(formats)
+            .UnknownShapeFormat(formats);
+        target.Output("beta_eff").ParamType(OPTIONAL).DataType(gateTypes).Format(formats)
+            .UnknownShapeFormat(formats);
     }
 };
 

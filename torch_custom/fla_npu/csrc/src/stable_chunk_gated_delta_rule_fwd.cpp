@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <stdexcept>
 #include <tuple>
 #include <vector>
 
@@ -82,6 +83,12 @@ run_npu_chunk_gated_delta_rule_fwd(
     std::optional<Tensor> a_log, std::optional<Tensor> dt_bias) {
   namespace layout_math = fla_npu_stable::stable::layout_math;
   const TensorMeta q_meta = meta_of(q);
+  if ((chunk_size == 16 || chunk_size == 32) &&
+      q_meta.scalar_type == fla_npu_stable::stable::at_shim::kBFloat16 &&
+      !use_beta_sigmoid_in_kernel) {
+    throw std::runtime_error(
+        "BF16 chunk_size=16/32 requires use_beta_sigmoid_in_kernel=True.");
+  }
   const TensorMeta k_meta = meta_of(k);
   const TensorMeta v_meta = meta_of(v);
   const std::vector<int64_t> cu = int_values(cu_seqlens);
@@ -140,8 +147,7 @@ run_npu_chunk_gated_delta_rule_fwd(
   // with normalisation off still returns the caller's q/k.
   std::optional<Tensor> out_q_hat;
   std::optional<Tensor> out_k_hat;
-  if (disable_recompute &&
-      (chunk_size == 32 || use_qk_l2norm_in_kernel)) {
+  if (disable_recompute && use_qk_l2norm_in_kernel) {
     out_q_hat = allocate_sizes(q_meta.sizes, q_meta.scalar_type, q_meta);
     out_k_hat = allocate_sizes(k_meta.sizes, k_meta.scalar_type, k_meta);
   } else if (disable_recompute) {
@@ -150,8 +156,7 @@ run_npu_chunk_gated_delta_rule_fwd(
   }
   std::optional<Tensor> out_q_rstd;
   std::optional<Tensor> out_k_rstd;
-  if (disable_recompute &&
-      (chunk_size == 32 || use_qk_l2norm_in_kernel)) {
+  if (disable_recompute && use_qk_l2norm_in_kernel) {
     // BNS regardless of the input layout -- the kernel enforces this shape.
     out_q_rstd = allocate_sizes({batch, key_heads, tokens}, kFloat, q_meta);
     out_k_rstd = allocate_sizes({batch, key_heads, tokens}, kFloat, q_meta);
