@@ -8,8 +8,9 @@ namespace FlashGdn::Stream32 {
 constexpr uint32_t NEGK = 0, QG = 8192, VB = 16384, KRES = 24576;
 constexpr uint32_t GAMMA = 32768, SOL = 36864, ATT = 38912;
 constexpr uint32_t RECORD = 40960, DEPTH = 8, LINE = 64;
+using DeviceAddress = __gm__ uint8_t *;
 struct Job {
-    GM_ADDR q, k, v, g, beta, o, seed, ht, rec, score, flag, scoreFlag, eye, zero;
+    DeviceAddress q, k, v, g, beta, o, seed, ht, rec, score, flag, scoreFlag, eye, zero;
     uint64_t qStride, kStride, vStride, gStride, betaStride, outStride;
     uint32_t valid, local, epoch;
     float scale;
@@ -44,7 +45,7 @@ struct Plan {
     uint32_t total, scores, states, hv, hk, ratio, tokens, seqs;
     uint64_t chains, slots, scoreCount, flagsBytes;
     bool packed, hasSeed;
-    GM_ADDR q, k, v, g, beta, o, init, ht, eye, zero, seeds, records, flags, matrices, ready;
+    DeviceAddress q, k, v, g, beta, o, init, ht, eye, zero, seeds, records, flags, matrices, ready;
     AscendC::GlobalTensor<int64_t> cu;
     uint32_t mask;
     float scale;
