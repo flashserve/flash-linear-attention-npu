@@ -2298,8 +2298,14 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
                 and pair in ((60, 60), (64, 32), (64, 64), (100, 100))
                 and valid_gva
             )
+            small_fp16_100 = (
+                q.dtype == torch.float16 and k.dtype == torch.float16
+                and v.dtype == torch.float16
+                and pair == (100, 100)
+                and valid_gva
+            )
             general_gate = use_gate_in_kernel and (not safe_gate or A_log is None)
-            extended = (chunk_size == 32 or q.dtype == torch.float32 or small_bf16 or is_gva
+            extended = (chunk_size == 32 or q.dtype == torch.float32 or small_bf16 or small_fp16_100 or is_gva
                         or general_gate or (0 in q.shape) or use_qk_l2norm_in_kernel
                         or use_beta_sigmoid_in_kernel or allow_neg_eigval or not use_exp2
                         or epsilon != 1e-6 or any(t is not None for t in
