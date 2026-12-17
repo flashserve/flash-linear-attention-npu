@@ -396,19 +396,41 @@ class SourceTests(unittest.TestCase):
         self.assertIn(other, self.objects)
         self.assertTrue(all(key.startswith(obs.NIGHTLY_PREFIX + "/") for key in self.puts))
 
-    def test_release_never_writes_nightly_or_overwrites_other_bytes(self):
-        info = dict(self.info, channel="release")
-        path = self.wheel.with_name(f"{self.package}-26.11.0-py3-none-manylinux_2_34_aarch64.whl")
-        self.wheel.rename(path)
-        self.wheel = path
-        report = upload_plan.publish(self, self.wheel, info)
-        key, = report["objects"]
-        self.assertEqual(key, f"{obs.PREFIX_ROOT}/flash-linear-attention-npu-a2/{self.wheel.name}")
-        self.assertEqual(upload_plan.publish(self, self.wheel, info)["objects"][key], "verified-existing")
-        self.objects[key] = obs.RemoteObject(self.wheel.stat().st_size, "f" * 32)
-        with self.assertRaises(RuntimeError):
-            upload_plan.publish(self, self.wheel, info)
-        self.assertEqual(len(self.puts), 1)
+    def test_release_replaces_six_wheels_and_skips_identical_retries(self):
+        expected = {}
+        for commit in ("a", "b"):
+            for package in wheels.SOC_TO_PACKAGE.values():
+                for arch in wheels.ARCH_TO_WHEEL.values():
+                    name = f"{package}-26.11.0-py3-none-manylinux_2_34_{arch}.whl"
+                    wheel = self.wheel.with_name(name)
+                    # Same length across builds: size alone cannot identify the content.
+                    data = f"{name}:{commit}".encode()
+                    wheel.write_bytes(data)
+                    info = dict(package=package, channel="release", sha=commit * 40,
+                                sha256=build_env.digest(wheel))
+                    key = f"{obs.PREFIX_ROOT}/{package.replace('_', '-')}/{name}"
+                    expected[key] = obs.RemoteObject(len(data), hashlib.md5(data, usedforsecurity=False).hexdigest())
+                    self.assertEqual(upload_plan.publish(self, wheel, info)["objects"], {key: "uploaded"})
+                    retry = upload_plan.publish(self, wheel, info)
+                    self.assertEqual(retry["objects"], {key: "verified-existing"})
+            self.assertEqual(self.objects, expected)
+        self.assertEqual(len(self.puts), 12)
+        self.assertFalse(self.removed)
+
+    def test_release_fails_when_put_succeeds_but_previous_bytes_remain(self):
+        wheel = self.wheel.with_name(f"{self.package}-26.11.0-py3-none-manylinux_2_34_aarch64.whl")
+        wheel.write_bytes(b"old")
+        info = dict(self.info, channel="release", sha256=build_env.digest(wheel))
+        key, = upload_plan.publish(self, wheel, info)["objects"]
+        previous = self.objects[key]
+        wheel.write_bytes(b"new")
+        info["sha256"] = build_env.digest(wheel)
+        with patch.object(self, "putFile", return_value=SimpleNamespace(status=200)) as put:
+            with self.assertRaisesRegex(RuntimeError, "size/ETag verification failed"):
+                upload_plan.publish(self, wheel, info)
+            put.assert_called_once()
+        self.assertEqual(self.objects[key], previous)
+        self.assertFalse(self.removed)
 
     def test_successful_put_with_wrong_etag_does_not_authorize_cleanup(self):
         with patch.object(self, "putFile", return_value=SimpleNamespace(status=200)), self.assertRaises(RuntimeError):
