@@ -24,15 +24,13 @@ struct ScoreCube {
         bfloat16_t, Catlass::layout::ColumnMajor,
         float, Catlass::layout::RowMajor>;
 
-    AscendC::LocalTensor<bfloat16_t> left_, right_, l0a_, l0b_;
+    AscendC::LocalTensor<bfloat16_t> left_, l0a_, l0b_;
     AscendC::LocalTensor<float> l0c_;
 
     __aicore__ inline void Init()
     {
-        // L1 [0,16 KiB) 为 [K;Q]，后 8 KiB 为共享 K 转置视图。
+        // L1 [0,16 KiB) 只放 [K;Q]，L0B 从同一份 K 取数。
         left_ = AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::A1, 0, 64 * 128);
-        right_ = AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::A1,
-            64 * 128 * sizeof(bfloat16_t), 128 * 32);
         l0a_ = AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::A2, 0, 64 * 128);
         l0b_ = AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::B2, 0, 128 * 32);
         l0c_ = AscendC::LocalTensor<float>(AscendC::TPosition::CO1, 0, 64 * 32);
@@ -44,18 +42,11 @@ struct ScoreCube {
         auto left = tla::MakeTensor(left_,
             tla::MakeLayout<bfloat16_t, typename Copy::LayoutTagL1A>(uint32_t{64}, uint32_t{128}),
             Catlass::Arch::PositionL1{});
-        auto right = tla::MakeTensor(right_,
-            tla::MakeLayout<bfloat16_t, typename Copy::LayoutTagL1B>(uint32_t{128}, uint32_t{32}),
-            Catlass::Arch::PositionL1{});
-
         if (valid < 32) {
-            // 两个输入都补零，完整 64x32 输出的无效行列也定义为有限值。
+            // 同时补零 K、Q 的尾行，右矩阵与左矩阵共享 K 的补零区。
             AscendC::InitConstValueParams<bfloat16_t> clearA(1,
                 64 * 128 * sizeof(bfloat16_t) / 32, 0, static_cast<bfloat16_t>(0));
-            AscendC::InitConstValueParams<bfloat16_t> clearB(1,
-                128 * 32 * sizeof(bfloat16_t) / 32, 0, static_cast<bfloat16_t>(0));
             AscendC::InitConstValue(left_, clearA);
-            AscendC::InitConstValue(right_, clearB);
             AscendC::PipeBarrier<PIPE_MTE2>();
         }
         if (valid != 0) {
@@ -68,20 +59,13 @@ struct ScoreCube {
             auto qA = tla::MakeTensor(gmQ,
                 tla::MakeLayoutFromTag(Catlass::layout::RowMajor(valid, 128, j.qStride)),
                 Catlass::Arch::PositionGM{});
-            auto kB = tla::MakeTensor(gmK,
-                tla::MakeLayoutFromTag(Catlass::layout::ColumnMajor(128, valid, j.kStride)),
-                Catlass::Arch::PositionGM{});
             auto top = tla::GetTile(left, tla::MakeCoord(0, 0),
                 tla::MakeShape(valid, uint32_t{128}));
             auto bottom = tla::GetTile(left, tla::MakeCoord(32, 0),
                 tla::MakeShape(valid, uint32_t{128}));
-            auto key = tla::GetTile(right, tla::MakeCoord(0, 0),
-                tla::MakeShape(uint32_t{128}, valid));
             typename Copy::template CopyGmToL1A<decltype(kA)> copyA;
-            typename Copy::template CopyGmToL1B<decltype(kB)> copyB;
             copyA(top, kA);
             copyA(bottom, qA);
-            copyB(key, kB);
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
@@ -95,9 +79,16 @@ struct ScoreCube {
         auto c0 = tla::MakeTensor(l0c_, tla::MakeLayoutL0C(uint32_t{64}, uint32_t{32}),
             Catlass::Arch::PositionL0C{});
         typename Copy::CopyL1ToL0A loadA;
-        typename Copy::CopyL1ToL0B loadB;
         loadA(a0, left);
-        loadB(b0, right);
+        // 每 16 列有 K0、K1、Q0、Q1 四个 16×16 块。L0B 只取前两个。
+        // nZ 的 Kᵀ 与 zN 的 K 块内字节相同，无需再转置。
+        AscendC::LoadData2DParams key{};
+        key.repeatTimes = 8;
+        key.srcStride = 4;
+        key.dstGap = 1;
+        key.ifTranspose = false;
+        AscendC::LoadData(l0b_, left_, key);
+        AscendC::LoadData(l0b_[256], left_[256], key);
         AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
         Catlass::Gemm::Tile::TileMmadTla<Arch, bfloat16_t, typename Copy::LayoutTagL1A> mm;
