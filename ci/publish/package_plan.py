@@ -19,6 +19,7 @@ from wheel_contract import SCHEMA, SHA_RE, TARGETS, validate_date, validate_plan
 # timezone keeps the planner portable even on minimal Python installations
 # without the optional tzdata package.
 TIMEZONE = dt.timezone(dt.timedelta(hours=8), name="Asia/Shanghai")
+DAILY_CUTOFF = dt.time(0, 15)  # Asia/Shanghai, 15 minutes before the scheduled run
 DEFAULT_REPO = "flashserve/flash-linear-attention-npu"
 DEFAULT_BRANCHES = ("main", "v26.10.0", "v26.11.0", "v26.12.0")
 DEFAULT_RUNNERS = {
@@ -129,10 +130,9 @@ def resolve_commit(branch: str, repo: str, api: str, token: str,
     return sha
 
 
-def build_plan(day: dt.date, cutoff_hour: int, branches: list[str],
+def build_plan(day: dt.date, branches: list[str],
                repo: str, api: str, token: str) -> dict:
-    cutoff_local = dt.datetime.combine(
-        day, dt.time(hour=cutoff_hour), tzinfo=TIMEZONE)
+    cutoff_local = dt.datetime.combine(day, DAILY_CUTOFF, tzinfo=TIMEZONE)
     cutoff_utc = cutoff_local.astimezone(dt.timezone.utc)
     selected: list[dict[str, str]] = []
     skipped: list[dict[str, str]] = []
@@ -185,7 +185,7 @@ def workflow_plan(channel, event, env, day):
         weekday = env.get("DAILY_MODEL_WEEKDAY") or "0"
         if not re.fullmatch("[0-7]", weekday):
             raise ValueError("DAILY_MODEL_WEEKDAY must be 0 (off) or 1..7 (Monday..Sunday)")
-        plan = build_plan(day, 1, list(DEFAULT_BRANCHES), DEFAULT_REPO, api, token)
+        plan = build_plan(day, list(DEFAULT_BRANCHES), DEFAULT_REPO, api, token)
         plan["run_models"] = day.isoweekday() == int(weekday)
     else:
         raise ValueError(f"Unsupported channel: {channel}")
@@ -288,10 +288,13 @@ def prepare_version_hook(repo: Path) -> None:
 
 
 def build_matrix(plan):
+    # Each physical runner builds across the selected branches while its NPU queue drains.
+    if not validate_plan(plan):
+        raise ValueError("No branches to build")
     return {"include": [
-        dict(row, arch=arch, runner=runner, platform=TARGETS[arch][1],
+        dict(arch=arch, runner=runner, platform=TARGETS[arch][1],
              cpu="ARM64" if arch == "arm" else "X64")
-        for row in validate_plan(plan) for arch, runner in DEFAULT_RUNNERS.items()
+        for arch, runner in DEFAULT_RUNNERS.items()
     ]}
 
 
