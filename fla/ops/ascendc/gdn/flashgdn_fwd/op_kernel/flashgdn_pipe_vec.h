@@ -200,7 +200,7 @@ struct PrepareVec {
         PipeBarrier<PIPE_V>();
     }
 
-    __aicore__ inline void Run(const Job &j)
+    __aicore__ inline void Run(Job &j)
     {
         const uint32_t valid = j.valid;
         LoadScalar(j.g, j.gStride, GPad, valid);
@@ -253,7 +253,7 @@ struct PrepareVec {
         DataCopy(Gm<bfloat16_t>(j.rec + 32768), Ub<bfloat16_t>(Output, 2048), 2048);
         Fence<HardEvent::MTE3_S>();
         PublishFactor(j);
-        WaitScore(j);
+        if (!WaitScore(j)) { Post(j.flag + 12, 2); j.failed = true; return; }
 
         auto scores = Gm<float>(j.score);
         DataCacheCleanAndInvalid<float, CacheLine::ENTIRE_DATA_CACHE, DcciDst::CACHELINE_OUT>(scores);

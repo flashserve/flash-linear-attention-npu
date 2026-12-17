@@ -96,7 +96,7 @@ struct StateCube {
         constantsLoaded = false;
     }
 
-    __aicore__ inline void Run(const Job &j)
+    __aicore__ inline void Run(Job &j)
     {
         const uint32_t oldH = (80 + 32 * (j.local & 1U)) * KB;
         const uint32_t newH = (112 - 32 * (j.local & 1U)) * KB;
@@ -139,7 +139,7 @@ struct StateCube {
         Fence<AscendC::HardEvent::MTE1_M>();
         Multiply(64 * KB, 32 * KB, 0, 128, 128, true);
 
-        WaitSolve(j);
+        if (!WaitSolve(j)) { Post(j.flag + 8, 3); j.failed = true; return; }
         ReadNd<32, 128>(16 * KB, j.rec + 24576);
         ReadNd<32, 32>(24 * KB, j.rec + 36864);
         ReadNd<32, 32>(26 * KB, j.rec + 38912);
