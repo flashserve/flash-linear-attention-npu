@@ -4,8 +4,13 @@
  */
 // Use CANN's graph types before torch_npu's bundled ACL headers.
 #include "graph/ge_error_codes.h"
-#include "../gdn_direct.h"
+#include "../chunk_gated_delta_rule_bwd/chunk_gated_delta_rule_bwd_direct.h"
+// The shared host tiling processor is written for the aclnn build.
+// Include it without TORCH_MODE, then restore the example host compiler mode.
+#pragma push_macro("TORCH_MODE")
+#undef TORCH_MODE
 #include "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_host/op_tiling/chunk_gated_delta_rule_bwd_dhu_tiling_processor.h"
+#pragma pop_macro("TORCH_MODE")
 #include "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/chunk_gated_delta_rule_bwd_dhu.cpp"
 
 namespace ascend_ops::gdn {

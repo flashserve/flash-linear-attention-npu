@@ -77,7 +77,7 @@ print("Verification successful!")
 ## GDN 反向直调
 
 在本目录下设置 `NPU_ARCH`。A2 用 `ascend910b`，A3 用 `ascend910_93`，A5 用 `ascend950`。
-安装当前仓的 `fla_npu` 后，可用以下命令构建并与 `fla_npu.ops.ascendc` 逐元素比较。
+安装当前仓的 `fla_npu` 后，可用以下命令构建。测试文件直接加载 `tests/atk` 中对应算子的 CPU golden，进行逐元素对照。
 
 ```bash
 export NPU_ARCH=ascend910b
@@ -86,7 +86,7 @@ bash build_and_test.sh chunk_gated_delta_rule_bwd_dhu
 bash build_and_test.sh chunk_gated_delta_rule_bwd
 ```
 
-选择 `chunk_gated_delta_rule_bwd` 会同时编入下表四个单算子，可独立调用各阶段。
+选择 `chunk_gated_delta_rule_bwd` 会同时编入下表四个单算子，可独立调用各阶段。构建系统继续使用原有的 `recursive_add_subdirectory()`，每个算子在自己的 `ascend910b`、`ascend910_93` 或 `ascend950` 子目录中声明架构编译参数。
 也可以把任一单算子名传给 `build_and_test.sh` 单独构建。所有入口均在 `torch.ops.ascend_ops` 下。
 
 | 顺序 | 单算子 | 主要输出 |
@@ -256,3 +256,4 @@ dq, dk, dv, d_beta, d_g, dh0, _, _ = torch.ops.ascend_ops.chunk_gated_delta_rule
 
 4. 参考[安装步骤](#安装步骤--installation-steps)章节重新构建Wheel包并安装。
 5. 基于pytest测试算子API，请参考[test_add.py](tests/add/test_add.py)的实现。
+

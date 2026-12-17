@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Tianjin University, Ltd.
  * Licensed under the BSD 3-Clause License.
  */
-#include "../gdn_direct.h"
+#include "chunk_gated_delta_rule_bwd_direct.h"
 
 namespace ascend_ops::gdn {
 namespace {

@@ -3,7 +3,7 @@
  * Licensed under the BSD 3-Clause License.
  */
 #include "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gdn_bwd_intra/op_kernel/chunk_gdn_bwd_intra_tiling_key.h"
-#include "../gdn_direct.h"
+#include "../chunk_gated_delta_rule_bwd/chunk_gated_delta_rule_bwd_direct.h"
 #include "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gdn_bwd_intra/op_host/chunk_gdn_bwd_intra_schedule.h"
 #include "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gdn_bwd_intra/op_kernel/chunk_gdn_bwd_intra.cpp"
 

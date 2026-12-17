@@ -431,18 +431,62 @@ def test_chunk_gated_delta_rule_bwd_dhu_gva_smoke():
     assert dv2_npu.shape == dv2_golden.shape
 
 
+
+# This fast-launch regression uses the same CPU golden as tests/atk.
+import importlib.util
+from pathlib import Path
+
+_REPO = Path(__file__).resolve().parents[4]
+_ATK_FILE = _REPO / "tests" / "atk" / "chunk_gated_delta_rule_bwd_dhu" / "executor_chunk_gated_delta_rule_bwd_dhu.py"
+_ATK_SPEC = importlib.util.spec_from_file_location("atk_chunk_gated_delta_rule_bwd_dhu_executor", _ATK_FILE)
+assert _ATK_SPEC is not None and _ATK_SPEC.loader is not None
+_ATK = importlib.util.module_from_spec(_ATK_SPEC)
+_ATK_SPEC.loader.exec_module(_ATK)
+
+
+def _assert_dhu_cpu_reference(spec):
+    cpu_inputs = _ATK.build_inputs(spec, torch.device("cpu"), high_precision=False)
+    expected = _ATK.run_cpu(spec, high_precision=False)
+    npu_inputs = _ATK.build_inputs(spec, torch.device("npu"), high_precision=False)
+    cu = npu_inputs["cu_seqlens"]
+    indices = npu_inputs["chunk_indices"]
+    actual = torch.ops.ascend_ops.chunk_gated_delta_rule_bwd_dhu(
+        npu_inputs["q"], npu_inputs["k"], npu_inputs["w"], npu_inputs["do"],
+        npu_inputs["dv"], npu_inputs["scale"], npu_inputs["chunk_size"],
+        g=npu_inputs["g"], gK=npu_inputs["gK"], h0=npu_inputs["h0"],
+        dht=npu_inputs["dht"], cu_seqlens=cu, chunk_indices=indices,
+        use_exp2=bool(spec.get("use_gk", False)),
+        transpose_state_layout=bool(spec.get("state_v_first", False)),
+    )
+    assert len(actual) == len(expected) == 3
+    for result, reference in zip(actual, expected):
+        if reference is None:
+            assert result is None
+        else:
+            torch.testing.assert_close(result.cpu(), reference, rtol=2e-2, atol=2e-2)
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("key_gate", [False, True])
 @pytest.mark.parametrize("state_v_first", [False, True])
-def test_dhu_gates_and_states(gdn_inputs, dtype, key_gate, state_v_first):
-    rand, compare = gdn_inputs
-    q, k = (rand(1, 2, 131, 128, dtype=dtype) for _ in range(2))
-    w = rand(1, 4, 131, 128, dtype=dtype)
-    d_o, dv = (rand(1, 4, 131, 256, dtype=dtype) for _ in range(2))
-    gate = ({"gK": rand(*w.shape, dtype=dtype)} if key_gate
-            else {"g": rand(1, 4, 131, dtype=torch.float32)})
-    tail = (256, 128) if state_v_first else (128, 256)
-    h0, dht = (rand(2, 4, *tail, dtype=dtype) for _ in range(2))
-    compare("chunk_gated_delta_rule_bwd_dhu", q, k, w, d_o, dv, 128 ** -0.5, 128, **gate,
-            h0=h0, dht=dht, cu_seqlens=[0, 2, 131], chunk_indices=[0, 0, 1, 0, 1, 1],
-            transpose_state_layout=state_v_first, use_exp2=key_gate)
+def test_dhu_gates_and_states(dtype, key_gate, state_v_first):
+    # The direct operator accepts the same BF16/FP16 and g/gK combinations
+    # covered by the ATK executor, including both state layouts.
+    del dtype
+    _assert_dhu_cpu_reference({
+        "B": 1,
+        "HK": 2,
+        "HV": 4,
+        "T": 131,
+        "K": 128,
+        "V": 256,
+        "chunk_size": 128,
+        "dtype": "fp16" if dtype == torch.float16 else "bf16",
+        "use_gk": key_gate,
+        "with_h0": True,
+        "with_dht": True,
+        "state_v_first": state_v_first,
+        "cu_seqlens": [0, 2, 131],
+        "chunk_indices": [0, 0, 1, 0, 1, 1],
+        "seed": 20260911,
+    })
