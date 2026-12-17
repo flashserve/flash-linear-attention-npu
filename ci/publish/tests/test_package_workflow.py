@@ -133,6 +133,30 @@ class TriggerTests(unittest.TestCase):
             rows = ci.build_matrix(plan)["include"]
             self.assertEqual([(r["arch"], r["platform"]) for r in rows], [("arm", "A2"), ("x86", "A5")])
             self.assertEqual({r["runner"] for r in rows}, set(ci.DEFAULT_RUNNERS.values()))
+            arm, x86 = rows
+            self.assertEqual(arm["runner"], "fla-npu-a2-179-176-3-3")
+            self.assertEqual(arm["previous_runner"], "fla-npu-a2-179-176-2-3")
+            self.assertEqual(x86["runner"], "fla-npu-a5-179-228-2-2")
+            self.assertEqual(x86["previous_runner"], "")
+        self.assertIn("matrix.previous_runner", native["steps"][0]["env"]["PREVIOUS_RUNNER"])
+
+    @unittest.skipUnless(sys.platform == "linux", "Bash runner guard")
+    def test_only_pinned_arm_may_use_its_previous_name(self):
+        import yaml
+
+        path = Path(__file__).resolve().parents[3] / ".github/workflows/build-regression.yml"
+        step = yaml.load(path.read_text(encoding="utf8"), Loader=yaml.BaseLoader)["jobs"]["native"]["steps"][0]
+        arm, x86 = ci.build_matrix(release())["include"]
+        for row, name, attempt, allowed in (
+            (arm, arm["runner"], "1", True), (arm, arm["previous_runner"], "1", True),
+            (arm, arm["previous_runner"], "2", False), (arm, "fla-npu-a2-179-184-3-3", "1", False),
+            (x86, x86["runner"], "1", True), (x86, arm["previous_runner"], "1", False),
+            (x86, "", "1", False),
+        ):
+            env = dict(os.environ, RUNNER_NAME=name, EXPECTED_RUNNER=row["runner"],
+                       PREVIOUS_RUNNER=row["previous_runner"], ATTEMPT="1", GITHUB_RUN_ATTEMPT=attempt)
+            result = subprocess.run(["bash", "-ec", step["run"]], env=env, capture_output=True)
+            self.assertEqual(result.returncode, 0 if allowed else 1, (name, attempt, result.stderr))
 
 
 class PipelineTests(unittest.TestCase):
