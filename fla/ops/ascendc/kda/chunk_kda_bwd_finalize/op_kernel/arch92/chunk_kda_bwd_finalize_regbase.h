@@ -371,25 +371,18 @@ __simd_vf__ inline void FinalizeStage2VF(__ubuf__ bfloat16_t *zbNd, __ubuf__ flo
 // Stage3 StatePre.  One VF invocation consumes one 32-row band slice of a
 // head/chunk.  The two 64-lane FP32 register halves cover K/V=128 without a
 // second pass.  gk is the resident raw log-gate frame; exp2(g) factors are
-// recomputed inline with the same Muls(LN2)/Exp sequence Stage0 used to
-// materialize.  gateState accumulates across bands through its persistent
-// slot in the original row order; the rH term is added by the last band only.
+// computed once here and handed off to Stage4 via expG, while dqRaw is scaled
+// in place into dqBase (consumed by Stage4 and Stage7).  gateState accumulation
+// and the final-row rH term are handled by Stage4.
 template <typename BetaT>
 __simd_vf__ inline void FinalizeStage3VF(__ubuf__ float *dkState, __ubuf__ float *dvb, __ubuf__ bfloat16_t *dv,
-                                         __ubuf__ float *gateState, __ubuf__ float *dbV, __ubuf__ float *dqRaw,
-                                         __ubuf__ float *expG, __ubuf__ float *gk, __ubuf__ bfloat16_t *k,
-                                         __ubuf__ bfloat16_t *v,
-                                         __ubuf__ BetaT *beta, __ubuf__ float *gkLast, __ubuf__ float *rH, float scale,
-                                         uint16_t validRows, uint16_t rowBegin, uint16_t rows)
+                                         __ubuf__ float *dbV, __ubuf__ float *dqRaw, __ubuf__ float *expG,
+                                         __ubuf__ float *gk, __ubuf__ bfloat16_t *v, __ubuf__ BetaT *beta,
+                                         __ubuf__ float *gkLast, float scale, uint16_t rows)
 {
-    // gate/dq are produced by Stage4 now: Stage3 only keeps the state decay,
-    // dv, dbV and the exp(g) handoff. This removes one k load and the
-    // dqRaw load/store from the hot Stage3 path.
-    (void)gateState;
-    (void)k;
-    (void)rH;
-    (void)validRows;
-    (void)rowBegin;
+    // gateState accumulation moved to Stage4, removing the redundant k load
+    // from Stage3 while keeping state decay, dv, dbV, exp(g) handoff, and
+    // in-place dqBase scaling.
     MaskReg fpMask = FinalizeMask<float, 64>();
     MaskReg bfMask = FinalizeMask<half, 128>();
     RegTensor<float> last0;
@@ -560,16 +553,18 @@ __simd_vf__ inline void FinalizeStage3VF(__ubuf__ float *dkState, __ubuf__ float
 // Stage4 BaseFinalize, one 32-row band slice per invocation.  dkState is
 // updated in place to dkBase and dbV to dbBase; dg is written straight to
 // its per-head resident frame (band offset applied by the caller).  dqBase
-// and the resident raw g frame stay live for later stages; the exp2(g)
-// factor is recomputed inline from g.  gateState joins dg only on the
-// chunk's global last row.
+// (already scaled by scale in Stage3) stays live for Stage7, and expG carries
+// the band-local exp2(g) factors computed in Stage3.  gateState accumulates
+// across bands in row order and joins rH*exp2(gkLast) into dg on the chunk's
+// global last row.
 template <typename BetaT>
 __simd_vf__ inline void FinalizeStage4VF(__ubuf__ float *dkState, __ubuf__ float *dqBase, __ubuf__ float *dKgbRaw,
                                          __ubuf__ float *dg, __ubuf__ float *expG, __ubuf__ bfloat16_t *q,
                                          __ubuf__ bfloat16_t *k, __ubuf__ BetaT *beta, __ubuf__ float *gateState,
                                          __ubuf__ float *dbV, __ubuf__ float *gkLast, __ubuf__ float *rH,
-                                         float scale, uint16_t validRows, uint16_t rowBegin, uint16_t rows)
+                                         uint16_t validRows, uint16_t rowBegin, uint16_t rows)
 {
+    LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
     MaskReg fpMask = FinalizeMask<float, 64>();
     MaskReg bfMask = FinalizeMask<half, 128>();
     RegTensor<float> gate0;
@@ -597,8 +592,6 @@ __simd_vf__ inline void FinalizeStage4VF(__ubuf__ float *dkState, __ubuf__ float
         FinalizeLoadPair(dq0, dq1, dqBase + rowOffset);
         FinalizeLoadPair(dkg0, dkg1, dKgbRaw + rowOffset);
         FinalizeLoadPair(exp0, exp1, expG + rowOffset);
-
-        (void)scale;
 
         RegTensor<bfloat16_t> betaBf;
         RegTensor<float> betaFp;

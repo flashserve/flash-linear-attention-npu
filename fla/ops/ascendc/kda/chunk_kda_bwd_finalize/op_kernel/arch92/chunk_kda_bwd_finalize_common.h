@@ -89,9 +89,12 @@ constexpr uint32_t kLocalKn = 32 * 1024;
 constexpr uint32_t kLocalQp = 64 * 1024;
 constexpr uint32_t kLocalBp = 96 * 1024;
 constexpr uint32_t kLocalRawD = 128 * 1024;
+constexpr uint32_t kStage3ExpG = 32 * 1024; // 16 KiB [32,48) KiB, disjoint from ResultBase(0) [0,32) KiB
 constexpr uint32_t kDkBase = 96 * 1024;
 constexpr uint32_t kDqBase = 112 * 1024;
 constexpr uint32_t kBaseX = 128 * 1024; // dv_b -> dKgb_raw -> bandExp
+static_assert(KDA_FINALIZE_HEADS_PER_WINDOW == 1,
+              "kStage3ExpG [32,48) KiB requires ResultBase(1) to be unused.");
 
 constexpr uint32_t kL1A = 0;
 constexpr uint32_t kL1DwHi = 32 * 1024;
