@@ -498,12 +498,14 @@ ge::graphStatus Tiling4ChunkKdaBwdFinalize(gert::TilingContext *context)
         const bool *reduce=attrs->GetAttrPointer<bool>(11);const bool reducing=reduce && *reduce;
         const uint64_t elements=static_cast<uint64_t>(t->batch)*t->heads*t->tokens;
         if(elements>UINT64_MAX/(4*(4*K+1)))return ge::GRAPH_FAILED;
-        // Packed KV256 uses the same pipeline as dense and reduces within key 302.
-        if (!reducing && (!t->isVariable || K == 256)) {
+        // All packed/dense general layouts use Pipeline64 (key 301/302) and reduce in-launch.
+        if (!reducing) {
             const uint32_t aic=std::max<uint32_t>(1,platform.GetCoreNumAic());
-            // Do not halve active groups on short/low-head inputs. Pair heads
-            // only when the paired work set still fills the available AICs.
-            const uint32_t cg=uint64_t(t->chunks)*((t->heads+1)/2)>=aic?2:1;
+            // Do not halve active groups on short/low-head inputs. For K<=128,
+            // pairing does not enable owner-parallelism, so only pair when work
+            // is large enough to avoid tail load imbalance across AICs.
+            const uint64_t pairedWork = uint64_t(t->chunks) * ((t->heads + 1) / 2);
+            const uint32_t cg = ((K == 256 && V == 256 && pairedWork >= aic) || pairedWork >= 2 * aic) ? 2 : 1;
             if(!KDA::Arch22::Pipeline64::MakeLayout(K,V,t->chunks,t->heads,cg,
                 std::max<uint32_t>(1,platform.GetCoreNumAic()),platform.GetLibApiWorkSpaceSize(),t->pipeline))
                 return ge::GRAPH_FAILED;

@@ -149,7 +149,7 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleBwdDhu(gert::TilingContext *context)
         context->SetTilingKey(GET_TPL_TILING_KEY(10ULL,30ULL,128ULL,1ULL,0ULL,1ULL));
         context->SetBlockDim(std::max<int64_t>(1,std::min<int64_t>(ascendcPlatform.GetCoreNumAiv(),tiling->taskNum)));
         context->GetWorkspaceSizes(1)[0]=ascendcPlatform.GetLibApiWorkSpaceSize();
-        if(!tiling->stateVFirst && (!tiling->isVariable || (K==V && (K==64 || K==128 || K==256)))) {
+        if(!tiling->stateVFirst) {
             const uint32_t aicNum=std::max<uint32_t>(1,ascendcPlatform.GetCoreNumAic());
             uint32_t sliceW=64U;
             if(K==256 && V==256) {

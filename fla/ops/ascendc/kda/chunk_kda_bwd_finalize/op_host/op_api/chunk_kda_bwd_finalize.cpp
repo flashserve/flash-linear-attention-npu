@@ -166,11 +166,9 @@ const std::array<const aclTensor *, 7> ChunkKdaBwdFinalize(
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("ChunkKdaBwdFinalize", "launcher", "Finalize stage launch preparation failed");
         return {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     }
-    // Key 302 performs the KV256 packed reduction in the same MIX launch.
-    // Other packed general layouts keep the separate key-202 reduction path.
-    const bool packedKv256=general && cuSeqlensOptional &&
-        q->GetViewShape().GetDim(rank-1)==256;
-    if(general && (rank3 || cuSeqlensOptional) && !packedKv256){
+    // Key 302 performs the packed reduction in the same MIX launch for all general shapes.
+    const bool packedInLaunchReduce=general && cuSeqlensOptional;
+    if(general && (rank3 || cuSeqlensOptional) && !packedInLaunchReduce){
         // Key 202 only produces parameter gradients. Giving the executor
         // two producers for a workspace tensor can recycle the first
         // launch's model gradients before their layout conversions.

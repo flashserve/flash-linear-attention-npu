@@ -218,10 +218,11 @@ run_npu_chunk_kda_fwd(
       ((k_dim == 60 && v_dim == 60) ||
        (k_dim == 64 && (v_dim == 32 || v_dim == 64)) ||
        (k_dim == 100 && v_dim == 100));
+  const bool small_fp16_100 = q_dtype == kHalf && k_dim == 100 && v_dim == 100;
   const bool is_gva = valid_gva && qk_heads != heads;
   const bool general_gate = use_gate_in_kernel && (!safe_gate || !A_log.has_value());
   const bool extended = arch22_c64 &&
-      (chunk_size == 32 || q_dtype == kFloat || small_bf16 || is_gva || general_gate ||
+      (chunk_size == 32 || q_dtype == kFloat || small_bf16 || small_fp16_100 || is_gva || general_gate ||
        switches_requested || wants_saved ||
        !cu_strictly_increasing || (bf128 && !use_gate_in_kernel));
   const bool fp32_cache = kv256 || (arch22 && chunk_size == 32) ||

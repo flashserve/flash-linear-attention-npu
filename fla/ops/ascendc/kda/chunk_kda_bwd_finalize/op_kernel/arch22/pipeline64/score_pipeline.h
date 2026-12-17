@@ -39,15 +39,41 @@ __aicore__ inline uint32_t ColumnBands(Band *bands,uint32_t rows,uint32_t bandRo
 // Each record is free after its F7 last read. Preparing i+1 precedes F7(i):
 // the AIC can execute the next band's two result credits during that F7.
 // dL and the gradient accumulator remain in record zero, never in the ring.
+// Single-slot 16-row subdivision when a 64x64 gateMode==0 band fails DiagonalSafe.
+// Uses only record=base (slot=0) so futureGeneration is never touched.
+__aicore__ inline void ScorePipelineSub16Cube(Cube &cube,const Layout &l,uint64_t base,uint64_t groupBase,
+                                              const FinalizeWorkInputs &x,uint32_t col,uint32_t width) {
+    const bool compact=l.k==256 && l.v==256 && l.cg==2 && CacheScoreScalars(l,x.direct.rows);
+    Band sub[8];const uint32_t subCount=ColumnBands(sub,64,16,col,width);
+    for(uint32_t index=0;index<subCount;++index) {
+        bool safe=MonotoneRectangle(x,sub[index]);
+        if(!safe) {
+            cube.RetireRecord();safe=cube.BandSafe(x.tail.exchange);
+            if(sub[index].query!=sub[index].key)cube.RetireRecord();
+        } else cube.RetireRecord();
+        cube.InvalidateScratch(groupBase,l.inputs);
+        const bool native=safe && NativeScoreBand(sub[index]);
+        if(safe)for(uint32_t order=0;order<5;++order) {
+            const uint32_t i=native?(order==1?2:order==2?1:order):order;
+            const auto operands=PipelineBandProducts(l,base,sub[index],base,64,0,compact);
+            auto p=DescribeScore(static_cast<ScoreProduct>(i),l,base,operands);
+            if(native && i==3)p.out=operands.key;
+            for(uint32_t j=0;j<Tiles(p);++j) {
+                auto t=GetTile(p,j);cube.Multiply(t.mp,t.np,Pad8(p.k),p.a.rowStride==1,p.b.rowStride==1,
+                    DirectOperand(p)?&p:nullptr,t.row,t.col,native,native && i==3,!(native && i==1));
+            }
+        }
+        if(native)AscendC::CrossCoreSetFlag<0x2,PIPE_FIX>(SCORE_NATIVE_READY);
+        cube.RetireRecord(); // Cube done
+        cube.RetireRecord(); // AIV merge done, slot 0 free
+    }
+}
 __aicore__ inline void ScorePipelineCube(Cube &cube,const Layout &l,uint64_t base,uint64_t groupBase,
                                          const FinalizeWorkInputs &x,uint32_t bandRows,uint32_t owner) {
-    if((l.k==64 && l.v==64) || (l.k==128 && l.v==128)) {
-        for(uint32_t col=0;col<l.k;col+=64)cube.RetireRecord();
-        return;
-    }
     const bool compact=l.k==256 && l.v==256 && l.cg==2 && CacheScoreScalars(l,x.direct.rows);
     for(uint32_t col=0;col<l.k;col+=64) {
-        Band bands[8];const uint32_t count=ColumnBands(bands,x.direct.rows,bandRows,col,l.k-col<64?l.k-col:64);
+        const uint32_t width=l.k-col<64?l.k-col:64;
+        Band bands[8];const uint32_t count=ColumnBands(bands,x.direct.rows,bandRows,col,width);
         for(uint32_t index=0;index<count;++index) {
             const uint32_t slot=index%2;
             const uint64_t record=compact?base:base+l.Record(slot,0);
@@ -70,8 +96,55 @@ __aicore__ inline void ScorePipelineCube(Cube &cube,const Layout &l,uint64_t bas
             }
             if(native)AscendC::CrossCoreSetFlag<0x2,PIPE_FIX>(SCORE_NATIVE_READY);
             cube.RetireRecord();
+            if(!safe && bandRows==64 && x.direct.rows==64 && count==1) {
+                ScorePipelineSub16Cube(cube,l,base,groupBase,x,col,width);
+            }
         }
         cube.RetireRecord(); // final F7 and gradient column writeback
+    }
+}
+__aicore__ inline void ScorePipelineSub16Vector(MatrixVector &vector,ScoreBand &band,ScoreMerge &merge,DirectScore &score,
+    AscendC::LocalTensor<float> scratch,const Layout &l,uint64_t base,const FinalizeWorkInputs &x,uint32_t col,uint32_t width) {
+    using namespace AscendC;
+    const bool kv256=(l.k==256 && l.v==256);
+    const bool compact=kv256 && l.cg==2 && CacheScoreScalars(l,64);
+    Band sub[8];const uint32_t subCount=ColumnBands(sub,64,16,col,width);
+    for(uint32_t index=0;index<subCount;++index) {
+        const auto sb=sub[index];
+        const bool safe=band.Prepare(l,base,sb,x.direct.q,x.direct.k,x.direct.g,x.ds,
+            x.direct.beta,x.tail.exchange,x.direct.exponentDerivative,base,
+            MonotoneRectangle(x,sb),CacheScoreScalars(l,64),sb.query==sb.key,false,compact,0,true,false);
+        Product stage[5];
+        for(uint32_t i=0;i<5;++i)stage[i]=DescribeScore(static_cast<ScoreProduct>(i),l,base,
+            PipelineBandProducts(l,base,sb,base,64,0,compact));
+        if(safe && NativeScoreBand(sb)) {
+            CrossCoreWaitFlag<0x2,PIPE_MTE2>(SCORE_NATIVE_READY);
+            SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+            CrossCoreSetFlag<0x2,PIPE_MTE3>(RETIRE_READY);CrossCoreWaitFlag<0x2,PIPE_MTE2>(RETIRE_ACK);
+        } else vector.RunStage(stage,safe?5:0,true);
+        if(safe) {
+            auto args=BandMerge(l,base,sb,x.direct.exponentDerivative,0,compact);
+            args.dq={base+l.Offset(Key::Dq),l.kp,1};args.dk={base+l.Offset(Key::Dk),l.kp,1};args.dg={base+l.Offset(Key::Dg),l.kp,1};
+            merge.RunBand(l,base,args,true,NativeScoreBand(sb));
+            band.Beta(l,base,sb,x.direct.betaPartial,base,compact,0);
+        } else if(sb.query==sb.key && sb.m<=16 && sb.n==sb.m) {
+            DirectScoreInputs s{x.direct.q,x.direct.k,x.direct.g,x.ds,
+                {base+l.Offset(Score::Dl),C,1},{base+l.Offset(Key::Dq),l.kp,1},
+                {base+l.Offset(Key::Dk),l.kp,1},{base+l.Offset(Key::Dg),l.kp,1},
+                x.direct.beta,x.direct.betaPartial,64,sb.d,col,x.direct.exponentDerivative,true,
+                sb.query,sb.m,sb.key,sb.n};
+            score.RunResident16(s,scratch,scratch[2048],scratch[4096]);
+        } else {
+            merge.Column(l,base,64,col,width,true);
+            band.DisableSources();merge.DisableCachedExp();
+            DirectScoreInputs s{x.direct.q,x.direct.k,x.direct.g,x.ds,
+                {base+l.Offset(Score::Dl),C,1},{base+l.Offset(Key::Dq),l.kp,1},
+                {base+l.Offset(Key::Dk),l.kp,1},{base+l.Offset(Key::Dg),l.kp,1},
+                x.direct.beta,x.direct.betaPartial,64,sb.d,col,x.direct.exponentDerivative,true,
+                sb.query,sb.m,sb.key,sb.n};
+            score.Run(s);merge.Column(l,base,64,col,width,false);
+        }
+        CrossCoreSetFlag<0x2,PIPE_MTE3>(RETIRE_READY);CrossCoreWaitFlag<0x2,PIPE_MTE2>(RETIRE_ACK);
     }
 }
 __aicore__ inline void ScorePipelineVector(MatrixVector &vector,AscendC::LocalTensor<float> scratch,
@@ -82,18 +155,6 @@ __aicore__ inline void ScorePipelineVector(MatrixVector &vector,AscendC::LocalTe
     const bool compact=kv256 && l.cg==2 && CacheScoreScalars(l,x.direct.rows);
     ScoreBand band;band.Init(vector.OperandScratch(),kv256);
     ScoreMerge merge;merge.Init(scratch);DirectScore score;score.Init(scratch);
-    if((l.k==64 && l.v==64) || (l.k==128 && l.v==128)) {
-        for(uint32_t col=0;col<l.k;col+=64) {
-            const uint32_t width=l.k-col<64?l.k-col:64;
-            DirectScoreInputs s{x.direct.q,x.direct.k,x.direct.g,x.ds,
-                {base+l.Offset(Score::Dl),C,1},{base+l.Offset(Key::Dq),l.kp,1},
-                {base+l.Offset(Key::Dk),l.kp,1},{base+l.Offset(Key::Dg),l.kp,1},
-                x.direct.beta,x.direct.betaPartial,x.direct.rows,width,col,x.direct.exponentDerivative,true};
-            score.Run(s);
-            CrossCoreSetFlag<0x2,PIPE_MTE3>(RETIRE_READY);CrossCoreWaitFlag<0x2,PIPE_MTE2>(RETIRE_ACK);
-        }
-        return;
-    }
     for(uint32_t col=0;col<l.k;col+=64) {
         const uint32_t width=l.k-col<64?l.k-col:64;
         band.CacheSources(cache,x.direct.q,x.direct.k,x.direct.g,x.direct.rows,col,width);
@@ -115,9 +176,7 @@ __aicore__ inline void ScorePipelineVector(MatrixVector &vector,AscendC::LocalTe
                 // Fixpipe publishes the final FP32 planes directly. No AIV
                 // result repacking and no result-slot credit is needed here.
                 CrossCoreWaitFlag<0x2,PIPE_MTE2>(SCORE_NATIVE_READY);
-                if(kv256) {
-                    SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
-                }
+                SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
                 CrossCoreSetFlag<0x2,PIPE_MTE3>(RETIRE_READY);CrossCoreWaitFlag<0x2,PIPE_MTE2>(RETIRE_ACK);
             } else vector.RunStage(stage,safe?5:0,true);
             bool nextSafe=false;
@@ -131,6 +190,16 @@ __aicore__ inline void ScorePipelineVector(MatrixVector &vector,AscendC::LocalTe
                 args.dq={base+l.Offset(Key::Dq),l.kp,1};args.dk={base+l.Offset(Key::Dk),l.kp,1};args.dg={base+l.Offset(Key::Dg),l.kp,1};
                 merge.RunBand(l,record,args,true,NativeScoreBand(b));
                 band.Beta(l,record,b,x.direct.betaPartial,base,compact,slot);
+            } else if(bandRows==64 && x.direct.rows==64 && count==1) {
+                cacheMergeExp=false;merge.DisableCachedExp();
+                ScorePipelineSub16Vector(vector,band,merge,score,scratch,l,base,x,col,width);
+            } else if(b.query==b.key && b.m<=16 && b.n==b.m) {
+                DirectScoreInputs s{x.direct.q,x.direct.k,x.direct.g,x.ds,
+                    {base+l.Offset(Score::Dl),C,1},{base+l.Offset(Key::Dq),l.kp,1},
+                    {base+l.Offset(Key::Dk),l.kp,1},{base+l.Offset(Key::Dg),l.kp,1},
+                    x.direct.beta,x.direct.betaPartial,x.direct.rows,b.d,col,x.direct.exponentDerivative,true,
+                    b.query,b.m,b.key,b.n};
+                score.RunResident16(s,scratch,scratch[2048],scratch[4096]);
             } else {
                 merge.Column(l,base,x.direct.rows,col,width,true);
                 // DirectScore may reuse the arena tail occupied by the
@@ -677,5 +746,194 @@ __aicore__ inline void ScoreOwnerBanded32Vector(MatrixVector &vector,
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     }
     vector.RetireDummy(); // Free3 + beta/param commit
+}
+// Owner-parallel B=32 (mode=2) / B=16 (mode=1) banded score route for K in {64, 128}, V>=64, heads==2, rows==64.
+// Also outputs per-head modes so mixed pairs (e.g. head 0 B32-safe, head 1 unsafe) can
+// still use bandRows=32 on the safe head during ScorePipeline fallback.
+__aicore__ inline uint32_t ScoreOwnerSmallBandedProbeCube(Cube &cube,const FinalizeWorkInputs *x,uint32_t *headModes) {
+    using namespace AscendC;
+    cube.RetireRecord();
+    SetFlag<HardEvent::MTE2_S>(EVENT_ID0);WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+    uint32_t mode=2;
+    for(uint32_t h=0;h<2;++h) {
+        GlobalTensor<float> flags;flags.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(x[h].tail.exchange));
+        DataCacheCleanAndInvalid<float,CacheLine::SINGLE_CACHE_LINE>(flags);
+        const float v=flags.GetValue(0);
+        const uint32_t m=(v>=1.5f)?2U:((v>=0.5f)?1U:0U);
+        headModes[h]=m;
+        if(m<mode)mode=m;
+    }
+    return mode;
+}
+__aicore__ inline uint32_t ScoreOwnerSmallBandedProbeVector(MatrixVector &vector,const Layout &l,
+                                                            const FinalizeWorkInputs *x,uint32_t *headModes) {
+    using namespace AscendC;
+    ScoreBand probe;probe.Init(vector.OperandScratch());
+    const uint32_t h=GetSubBlockIdx();
+    bool safe32=true;
+    for(uint32_t col=0;col<l.k && safe32;col+=64) {
+        const Band b0{0,0,col,32,32,64},b1{32,32,col,32,32,64};
+        safe32=safe32 && probe.DiagonalSafe(b0,x[h].direct.g,x[h].direct.exponentDerivative)
+                      && probe.DiagonalSafe(b1,x[h].direct.g,x[h].direct.exponentDerivative);
+    }
+    uint32_t localMode=safe32?2U:0U;
+    if(!safe32) {
+        bool safe16=true;
+        for(uint32_t col=0;col<l.k && safe16;col+=64) {
+            for(uint32_t q=0;q<64 && safe16;q+=16) {
+                const Band b{q,q,col,16,16,64};
+                safe16=safe16 && probe.DiagonalSafe(b,x[h].direct.g,x[h].direct.exponentDerivative);
+            }
+        }
+        localMode=safe16?1U:0U;
+    }
+    auto words=vector.OperandScratch()[10432];
+    Duplicate(words,static_cast<float>(localMode),16);
+    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    GlobalTensor<float> gm;gm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(x[h].tail.exchange));
+    DataCopyExtParams cp{1,16*4,0,0,0};
+    DataCopyPad(gm,words,cp);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    vector.RetireDummy();
+    uint32_t mode=2;
+    for(uint32_t i=0;i<2;++i) {
+        GlobalTensor<float> flags;flags.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(x[i].tail.exchange));
+        DataCacheCleanAndInvalid<float,CacheLine::SINGLE_CACHE_LINE>(flags);
+        const float v=flags.GetValue(0);
+        const uint32_t m=(v>=1.5f)?2U:((v>=0.5f)?1U:0U);
+        headModes[i]=m;
+        if(m<mode)mode=m;
+    }
+    return mode;
+}
+__aicore__ inline void ScoreOwnerSmallBanded32Cube(Cube &cube,const Layout &l,uint64_t recordBase,
+    uint64_t groupBase,const FinalizeWorkInputs *x) {
+    using namespace AscendC;
+    for(uint32_t col=0;col<l.k;col+=64) {
+        cube.RetireRecord(); // AIVs finished preparing scalars (col==0) + factors for col
+        cube.InvalidateScratch(groupBase,l.inputs);
+        for(uint32_t h=0;h<2;++h) {
+            const uint64_t record=recordBase+h*l.recordBytes;
+            const uint64_t scratchBase=groupBase+l.Record(1,h);
+            for(uint32_t bi=0;bi<3;++bi) {
+                const auto operands=SmallBanded32Products(scratchBase,bi);
+                for(uint32_t phase=0;phase<4;++phase) {
+                    const uint32_t count=phase==2?2:1;
+                    for(uint32_t part=0;part<count;++part) {
+                        const uint32_t kind=phase==0?0:phase==1?2:phase==3?4:(part==0?1:3);
+                        auto p=DescribeScore(static_cast<ScoreProduct>(kind),l,record,operands);
+                        const bool hold=phase==2 && part==0,accumulate=phase==2 && part==1;
+                        if(accumulate)p.out=operands.key;
+                        for(uint32_t j=0;j<Tiles(p);++j) {
+                            const auto t=GetTile(p,j);
+                            cube.Multiply(t.mp,t.np,Pad8(p.k),p.a.rowStride==1,p.b.rowStride==1,
+                                          &p,t.row,t.col,true,accumulate,!hold);
+                        }
+                    }
+                }
+            }
+        }
+        CrossCoreSetFlag<0x2,PIPE_FIX>(SCORE_NATIVE_READY);
+        cube.RetireRecord(); // Seen(col)
+        cube.RetireRecord(); // Done(col)
+    }
+}
+__aicore__ inline void ScoreOwnerSmallBanded32Vector(MatrixVector &vector,
+    AscendC::LocalTensor<float> scratch,const Layout &l,uint64_t recordBase,
+    uint64_t groupBase,const FinalizeWorkInputs *x) {
+    using namespace AscendC;
+    const uint32_t h=GetSubBlockIdx();
+    const uint64_t record=recordBase+h*l.recordBytes;
+    const uint64_t scratchBase=groupBase+l.Record(1,h);
+    ScoreBand band;band.Init(vector.OperandScratch());
+    ScoreMerge merge;merge.Init(scratch);
+    for(uint32_t half=0;half<2;++half) {
+        band.SetVirtualHalf(half);
+        band.PrepareSmallScalars(l,record,scratchBase,x[h].ds,x[h].direct.beta);
+    }
+    for(uint32_t col=0;col<l.k;col+=64) {
+        for(uint32_t half=0;half<2;++half) {
+            band.SetVirtualHalf(half);
+            band.PrepareSmallBanded32(scratchBase,col,x[h].direct.q,x[h].direct.k,
+                                      x[h].direct.g,x[h].direct.exponentDerivative);
+        }
+        vector.RetireDummy(); // Factors ready for col
+        CrossCoreWaitFlag<0x2,PIPE_MTE2>(SCORE_NATIVE_READY);
+        SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+        vector.RetireDummy(); // Seen(col)
+        for(uint32_t half=0;half<2;++half) {
+            merge.SetVirtualHalf(half);
+            merge.Column(l,record,64,col,64,false);
+            merge.RunSmallBanded32(scratchBase,col,x[h].direct.g,x[h].direct.exponentDerivative);
+            merge.Column(l,record,64,col,64,true);
+        }
+        band.BetaSmallBanded32(l,record,scratchBase,x[h].direct.betaPartial);
+        vector.RetireDummy(); // Done(col)
+    }
+}
+__aicore__ inline void ScoreOwnerSmallBanded16Cube(Cube &cube,const Layout &l,uint64_t recordBase,
+    uint64_t groupBase,const FinalizeWorkInputs *x) {
+    using namespace AscendC;
+    for(uint32_t col=0;col<l.k;col+=64) {
+        cube.RetireRecord(); // AIVs finished preparing scalars (col==0) + factors for col
+        cube.InvalidateScratch(groupBase,l.inputs);
+        for(uint32_t h=0;h<2;++h) {
+            const uint64_t record=recordBase+h*l.recordBytes;
+            const uint64_t scratchBase=groupBase+l.Record(1,h);
+            for(uint32_t bi=0;bi<7;++bi) {
+                const auto operands=SmallBanded16Products(scratchBase,bi);
+                for(uint32_t phase=0;phase<4;++phase) {
+                    const uint32_t count=phase==2?2:1;
+                    for(uint32_t part=0;part<count;++part) {
+                        const uint32_t kind=phase==0?0:phase==1?2:phase==3?4:(part==0?1:3);
+                        auto p=DescribeScore(static_cast<ScoreProduct>(kind),l,record,operands);
+                        const bool hold=phase==2 && part==0,accumulate=phase==2 && part==1;
+                        if(accumulate)p.out=operands.key;
+                        for(uint32_t j=0;j<Tiles(p);++j) {
+                            const auto t=GetTile(p,j);
+                            cube.Multiply(t.mp,t.np,Pad8(p.k),p.a.rowStride==1,p.b.rowStride==1,
+                                          &p,t.row,t.col,true,accumulate,!hold);
+                        }
+                    }
+                }
+            }
+        }
+        CrossCoreSetFlag<0x2,PIPE_FIX>(SCORE_NATIVE_READY);
+        cube.RetireRecord(); // Seen(col)
+        cube.RetireRecord(); // Done(col)
+    }
+}
+__aicore__ inline void ScoreOwnerSmallBanded16Vector(MatrixVector &vector,
+    AscendC::LocalTensor<float> scratch,const Layout &l,uint64_t recordBase,
+    uint64_t groupBase,const FinalizeWorkInputs *x) {
+    using namespace AscendC;
+    const uint32_t h=GetSubBlockIdx();
+    const uint64_t record=recordBase+h*l.recordBytes;
+    const uint64_t scratchBase=groupBase+l.Record(1,h);
+    ScoreBand band;band.Init(vector.OperandScratch());
+    ScoreMerge merge;merge.Init(scratch);
+    for(uint32_t half=0;half<2;++half) {
+        band.SetVirtualHalf(half);
+        band.PrepareSmallScalars(l,record,scratchBase,x[h].ds,x[h].direct.beta);
+    }
+    for(uint32_t col=0;col<l.k;col+=64) {
+        for(uint32_t half=0;half<2;++half) {
+            band.SetVirtualHalf(half);
+            band.PrepareSmallBanded16(scratchBase,col,x[h].direct.q,x[h].direct.k,
+                                      x[h].direct.g,x[h].direct.exponentDerivative);
+        }
+        vector.RetireDummy(); // Factors ready for col
+        CrossCoreWaitFlag<0x2,PIPE_MTE2>(SCORE_NATIVE_READY);
+        SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+        vector.RetireDummy(); // Seen(col)
+        for(uint32_t half=0;half<2;++half) {
+            merge.SetVirtualHalf(half);
+            merge.Column(l,record,64,col,64,false);
+            merge.RunSmallBanded16(scratchBase,col,x[h].direct.g,x[h].direct.exponentDerivative);
+            merge.Column(l,record,64,col,64,true);
+        }
+        band.BetaSmallBanded16(l,record,scratchBase,x[h].direct.betaPartial);
+        vector.RetireDummy(); // Done(col)
+    }
 }
 } // namespace KDA::Arch22::Pipeline64

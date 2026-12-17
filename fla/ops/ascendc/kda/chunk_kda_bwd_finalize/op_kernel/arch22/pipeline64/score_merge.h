@@ -22,7 +22,6 @@ class ScoreMerge {
     __aicore__ inline void Read(F x,Matrix m,uint32_t row,uint32_t col,uint32_t n) {
         using namespace AscendC;
         GlobalTensor<float> g;g.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(m.address));
-        g.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         DataCopyExtParams cp{1,n*4,0,0,0};
         DataCopyPadExtParams<float> pad{true,0,uint8_t(Pad8(n)-n),0.0f};
         DataCopyPad(x,g[uint64_t(row)*m.rowStride+col],cp,pad);
@@ -34,7 +33,6 @@ class ScoreMerge {
         Add(prior,prior,delta,n);
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
         GlobalTensor<float> g;g.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(m.address));
-        g.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         DataCopyExtParams cp{1,n*4,0,0,0};DataCopyPad(g[uint64_t(row)*m.rowStride+col],prior,cp);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0);WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
@@ -144,6 +142,118 @@ public:
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0);WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     }
+    // Merge all 3 B=32 bands into resident dq/dk/dg[0..6143] for one 32-col half.
+    __aicore__ inline void RunSmallBanded32(uint64_t scratchBase,uint32_t col,
+                                            Matrix g,float exponentDerivative) {
+        using namespace AscendC;
+        const uint32_t start=lane_*32U;
+        auto dq=storage_,dk=dq[2048],dg=dq[4096],gv=dq[6144];
+        auto qp=dq[8192],kp=dq[9216],ep=dq[10240],qa=dq[11264],ka=dq[12288],qb=dq[13312],kb=dq[14336];
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        ReadRows(gv,g,64,col+start,32,0);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        for(uint32_t bi=0;bi<3;++bi) {
+            const uint32_t query=(bi==0)?0U:32U,key=(bi==2)?32U:0U;
+            const uint32_t refRow=(bi==0)?16U:((bi==1)?32U:48U);
+            const uint64_t off=uint64_t(bi)*8192ULL;
+            const Matrix qPlus{scratchBase+off,64,1};
+            const Matrix kPlus{scratchBase+24576ULL+off,64,1};
+            const Matrix kMinus{scratchBase+49152ULL+off,64,1};
+            const Matrix qRes{scratchBase+73728ULL+off,64,1};
+            const Matrix daRes{scratchBase+98304ULL+off,64,1};
+            const Matrix kRes{scratchBase+122880ULL+off,64,1};
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+            ReadRows(qp,qPlus,32,start,32,0);
+            ReadRows(kp,kPlus,32,start,32,0);
+            ReadRows(qa,qRes,32,start,32,0);
+            ReadRows(ka,daRes,32,start,32,0);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            Sub(ep,gv[query*32U],gv[refRow*32U],uint64_t(32),uint8_t(32),{1,1,1,4,4,0});PipeBarrier<PIPE_V>();
+            Muls(ep,ep,exponentDerivative,1024);PipeBarrier<PIPE_V>();
+            Exp(ep,ep,1024);PipeBarrier<PIPE_V>();
+            Mul(qb,qa,ep,1024);Mul(kb,ka,ep,1024);PipeBarrier<PIPE_V>();
+            Add(dq[query*32U],dq[query*32U],qb,1024);Add(dk[query*32U],dk[query*32U],kb,1024);PipeBarrier<PIPE_V>();
+            Mul(qb,qa,qp,1024);Mul(kb,ka,kp,1024);PipeBarrier<PIPE_V>();
+            Add(qb,qb,kb,1024);PipeBarrier<PIPE_V>();
+            Muls(qb,qb,exponentDerivative,1024);PipeBarrier<PIPE_V>();
+            Add(dg[query*32U],dg[query*32U],qb,1024);PipeBarrier<PIPE_V>();
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+            ReadRows(qp,kMinus,32,start,32,0);
+            ReadRows(qb,kRes,32,start,32,0);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            Sub(ep,gv[refRow*32U],gv[key*32U],uint64_t(32),uint8_t(32),{1,1,1,4,0,4});PipeBarrier<PIPE_V>();
+            Muls(ep,ep,exponentDerivative,1024);PipeBarrier<PIPE_V>();
+            Exp(ep,ep,1024);PipeBarrier<PIPE_V>();
+            Mul(qa,qb,ep,1024);Mul(ka,qb,qp,1024);PipeBarrier<PIPE_V>();
+            Muls(ka,ka,-exponentDerivative,1024);Add(dk[key*32U],dk[key*32U],qa,1024);PipeBarrier<PIPE_V>();
+            Add(dg[key*32U],dg[key*32U],ka,1024);PipeBarrier<PIPE_V>();
+        }
+    }
+    // Merge all 7 B=16 bands into resident dq/dk/dg[0..6143] for one 32-col half,
+    // recomputing expPlus/expMinus on the fly from UB-resident g[6144..8191].
+    __aicore__ inline void RunSmallBanded16(uint64_t scratchBase,uint32_t col,
+                                            Matrix g,float exponentDerivative) {
+        using namespace AscendC;
+        const uint32_t start=lane_*32U;
+        auto dq=storage_,dk=dq[2048],dg=dq[4096],gv=dq[6144];
+        auto qp=dq[8192],kp=dq[8704],ep=dq[9216],qa=dq[9728],ka=dq[10240],qb=dq[10752],kb=dq[11264];
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        ReadRows(gv,g,64,col+start,32,0);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        for(uint32_t bi=0;bi<7;++bi) {
+            const uint32_t query=(bi==0)?0U:(bi<=2?16U:(bi<=4?32U:48U));
+            const uint32_t key=(bi==0 || bi==1 || bi==3 || bi==5)?0U:query;
+            const uint32_t keyRows=(bi==3)?32U:((bi==5)?48U:16U);
+            const uint32_t qOff=bi*16U;
+            const uint32_t kOff=(bi==0)?0U:(bi==1?16U:(bi==2?32U:(bi==3?48U:(bi==4?80U:(bi==5?96U:144U)))));
+            const bool isDiag=(query==key);
+            auto ref=dq[11776];
+            const uint64_t qBytes=uint64_t(qOff)*256ULL,kBytes=uint64_t(kOff)*256ULL;
+            const Matrix qPlus{scratchBase+qBytes,64,1};
+            const Matrix kPlus{scratchBase+28672ULL+qBytes,64,1};
+            const Matrix kMinus{scratchBase+57344ULL+kBytes,64,1};
+            const Matrix qRes{scratchBase+98304ULL+qBytes,64,1};
+            const Matrix daRes{scratchBase+126976ULL+qBytes,64,1};
+            const Matrix kRes{scratchBase+155648ULL+kBytes,64,1};
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+            ReadRows(qp,qPlus,16,start,32,0);
+            ReadRows(kp,kPlus,16,start,32,0);
+            ReadRows(qa,qRes,16,start,32,0);
+            ReadRows(ka,daRes,16,start,32,0);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            if(isDiag) {
+                Add(ref,gv[query*32U],gv[(query+15U)*32U],32);PipeBarrier<PIPE_V>();
+                Muls(ref,ref,0.5f,32);PipeBarrier<PIPE_V>();
+                Sub(ep,gv[query*32U],ref,uint64_t(32),uint8_t(16),{1,1,1,4,4,0});PipeBarrier<PIPE_V>();
+            } else {
+                Sub(ep,gv[query*32U],gv[query*32U],uint64_t(32),uint8_t(16),{1,1,1,4,4,0});PipeBarrier<PIPE_V>();
+            }
+            Muls(ep,ep,exponentDerivative,512);PipeBarrier<PIPE_V>();
+            Exp(ep,ep,512);PipeBarrier<PIPE_V>();
+            Mul(qb,qa,ep,512);Mul(kb,ka,ep,512);PipeBarrier<PIPE_V>();
+            Add(dq[query*32U],dq[query*32U],qb,512);Add(dk[query*32U],dk[query*32U],kb,512);PipeBarrier<PIPE_V>();
+            Mul(qb,qa,qp,512);Mul(kb,ka,kp,512);PipeBarrier<PIPE_V>();
+            Add(qb,qb,kb,512);PipeBarrier<PIPE_V>();
+            Muls(qb,qb,exponentDerivative,512);PipeBarrier<PIPE_V>();
+            Add(dg[query*32U],dg[query*32U],qb,512);PipeBarrier<PIPE_V>();
+            for(uint32_t begin=0;begin<keyRows;begin+=16U) {
+                SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+                ReadRows(qp,kMinus,16,start,32,begin);
+                ReadRows(qb,kRes,16,start,32,begin);
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                if(isDiag) {
+                    Sub(ep,ref,gv[(key+begin)*32U],uint64_t(32),uint8_t(16),{1,1,1,4,0,4});PipeBarrier<PIPE_V>();
+                } else {
+                    Sub(ep,gv[query*32U],gv[(key+begin)*32U],uint64_t(32),uint8_t(16),{1,1,1,4,0,4});PipeBarrier<PIPE_V>();
+                }
+                Muls(ep,ep,exponentDerivative,512);PipeBarrier<PIPE_V>();
+                Exp(ep,ep,512);PipeBarrier<PIPE_V>();
+                Mul(qa,qb,ep,512);Mul(ka,qb,qp,512);PipeBarrier<PIPE_V>();
+                Muls(ka,ka,-exponentDerivative,512);Add(dk[(key+begin)*32U],dk[(key+begin)*32U],qa,512);PipeBarrier<PIPE_V>();
+                Add(dg[(key+begin)*32U],dg[(key+begin)*32U],ka,512);PipeBarrier<PIPE_V>();
+            }
+        }
+    }
     __aicore__ inline void Init(AscendC::TPipe &pipe) {
         pipe.InitBuffer(buffer_,8*256);Init(buffer_.Get<float>());
     }
@@ -198,7 +308,6 @@ private:
     __aicore__ inline void ReadRows(F dst,Matrix m,uint32_t rows,uint32_t col,uint32_t n,uint32_t begin=0) {
         using namespace AscendC;
         GlobalTensor<float> gm;gm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(m.address));
-        gm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         DataCopyExtParams cp{uint16_t(rows),n*4,(m.rowStride-n)*4,(32-Pad8(n))/8,0};
         DataCopyPadExtParams<float> pad{true,0,uint8_t(Pad8(n)-n),0.f};
         DataCopyPad(dst,gm[uint64_t(begin)*m.rowStride+col],cp,pad);
@@ -206,7 +315,6 @@ private:
     __aicore__ inline void WriteRows(F src,Matrix m,uint32_t rows,uint32_t col,uint32_t n) {
         using namespace AscendC;
         GlobalTensor<float> gm;gm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(m.address));
-        gm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         DataCopyExtParams cp{uint16_t(rows),n*4,(32-Pad8(n))/8,(m.rowStride-n)*4,0};DataCopyPad(gm[col],src,cp);
     }
 };

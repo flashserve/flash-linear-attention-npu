@@ -98,6 +98,46 @@ __aicore__ inline ScoreInputs Banded16Products(const Layout &l,uint64_t record,
     }
     return x;
 }
+// Owner-parallel B=32 banded score layout for K in {64, 128}, V>=64 using
+// generation-1 scratchBase (>=272 KiB per head; uses 192 KiB total).
+__aicore__ inline ScoreInputs SmallBanded32Products(uint64_t scratchBase,uint32_t bi) {
+    const uint32_t qRow=(bi==0)?0U:32U,kRow=(bi==2)?32U:0U;
+    const uint64_t off=uint64_t(bi)*8192ULL,rkkOff=uint64_t(bi)*4096ULL;
+    const uint64_t dsOff=4ULL*(uint64_t(qRow)*C+kRow);
+    ScoreInputs x{};
+    x.ds={scratchBase+212992ULL+dsOff,C,1};
+    x.dlBeta={scratchBase+229376ULL+dsOff,C,1};
+    x.queryRows=32;x.keyRows=32;x.columns=64;
+    x.qPlus={scratchBase+off,64,1};
+    x.kPlus={scratchBase+24576ULL+off,64,1};
+    x.kMinus={scratchBase+49152ULL+off,64,1};
+    x.query={scratchBase+73728ULL+off,64,1};
+    x.da={scratchBase+98304ULL+off,64,1};
+    x.key={scratchBase+122880ULL+off,64,1};
+    x.middle=x.key;
+    x.rkk={scratchBase+147456ULL+rkkOff,32,1};
+    return x;
+}
+// Owner-parallel B=16 banded score layout for K in {64, 128}, V>=64 using the
+// unused generation-1 record (>=272 KiB per head) as scratch.
+__aicore__ inline ScoreInputs SmallBanded16Products(uint64_t scratchBase,uint32_t bi) {
+    const auto sp=GetBand16Spec(bi);
+    const uint64_t qBytes=uint64_t(sp.qOff)*256ULL,kBytes=uint64_t(sp.kOff)*256ULL;
+    const uint64_t dsOff=4ULL*(uint64_t(sp.query)*C+sp.key);
+    ScoreInputs x{};
+    x.ds={scratchBase+212992ULL+dsOff,C,1};
+    x.dlBeta={scratchBase+229376ULL+dsOff,C,1};
+    x.queryRows=sp.m;x.keyRows=sp.n;x.columns=64;
+    x.qPlus={scratchBase+qBytes,64,1};
+    x.kPlus={scratchBase+28672ULL+qBytes,64,1};
+    x.kMinus={scratchBase+57344ULL+kBytes,64,1};
+    x.query={scratchBase+98304ULL+qBytes,64,1};
+    x.da={scratchBase+126976ULL+qBytes,64,1};
+    x.key={scratchBase+155648ULL+kBytes,64,1};
+    x.middle=x.key;
+    x.rkk={scratchBase+196608ULL+uint64_t(sp.rkkOff)*4ULL,sp.n,1};
+    return x;
+}
 __aicore__ inline ScoreInputs BandProducts(const Layout &l,uint64_t record,const Band &b) {
     const uint32_t pitch=Pad16(b.n);
     return {{record+l.Offset(Value::Rv),pitch,1},{record+l.Offset(Value::Rv)+Pad16(b.m)*pitch*4,pitch,1},
@@ -189,7 +229,6 @@ class ScoreBand {
     __aicore__ inline void Read(F dst,Matrix src,uint32_t row,uint32_t col,uint32_t rows,uint32_t n,uint32_t pitch) {
         using namespace AscendC;
         GlobalTensor<float> gm;gm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(src.address));
-        if(!kv256_)gm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         DataCopyExtParams cp{uint16_t(rows),n*4,(src.rowStride-n)*4,(pitch-Pad8(n))/8,0};
         DataCopyPadExtParams<float> pad{true,0,uint8_t(Pad8(n)-n),0.f};
         DataCopyPad(dst,gm[uint64_t(row)*src.rowStride+col],cp,pad);
@@ -197,7 +236,6 @@ class ScoreBand {
     __aicore__ inline void Write(F src,Matrix dst,uint32_t row,uint32_t col,uint32_t rows,uint32_t n,uint32_t pitch) {
         using namespace AscendC;
         GlobalTensor<float> gm;gm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(dst.address));
-        if(!kv256_)gm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         DataCopyExtParams cp{uint16_t(rows),n*4,(pitch-Pad8(n))/8,(dst.rowStride-n)*4,0};
         DataCopyPad(gm[uint64_t(row)*dst.rowStride+col],src,cp);
     }
@@ -229,11 +267,20 @@ public:
     __aicore__ inline bool DiagonalSafe(const Band &b,Matrix g,float base) {
         using namespace AscendC;
         auto values=s_,ref=s_[4096],maximum=s_[4160],reduce=s_[4224];
-        if(b.d<64)Duplicate(s_,0.f,4160);
+        if(b.d<64)Duplicate(s_,0.f,4224);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
         Read(values,g,b.query,b.column,b.m,b.d,64);
-        Read(ref,g,b.query+b.m/2,b.column,1,b.d,64);
+        if(b.m==16) {
+            Read(ref,g,b.query,b.column,1,b.d,64);
+            Read(maximum,g,b.query+b.m-1,b.column,1,b.d,64);
+        } else {
+            Read(ref,g,b.query+b.m/2,b.column,1,b.d,64);
+        }
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        if(b.m==16) {
+            Add(ref,ref,maximum,64);PipeBarrier<PIPE_V>();
+            Muls(ref,ref,0.5f,64);PipeBarrier<PIPE_V>();
+        }
         Sub(values,values,ref,uint64_t(64),uint8_t(b.m),{1,1,1,8,8,0});PipeBarrier<PIPE_V>();
         Muls(values,values,base,b.m*64);PipeBarrier<PIPE_V>();
         auto absolute=s_[6144];
@@ -247,7 +294,7 @@ public:
         if(n<32) {Duplicate(ep,0.f,2048);PipeBarrier<PIPE_V>();}
         if(n)Adds(ep,values[start],0.f,uint64_t(n),uint8_t(b.m),{1,1,4,8});
         PipeBarrier<PIPE_V>();Muls(em,ep,-1.f,b.m*32);PipeBarrier<PIPE_V>();
-        return largest==largest && largest<=32.f;
+        return largest==largest && largest<=38.f;
     }
     // A physical AIV owns one head and publishes both safety words for that
     // head. The other AIV independently publishes its own owner predicate.
@@ -291,6 +338,153 @@ public:
         Write(sr,{record+l.Offset(Value::Do),64,1},start,0,count,64,64);
         Write(lr,{record+l.Offset(Value::Do)+C*C*4,64,1},start,0,count,64,64);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0);WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    }
+    __aicore__ inline void PrepareSmallScalars(const Layout &l,uint64_t record,uint64_t scratchBase,
+                                               Matrix ds,uint64_t beta) {
+        using namespace AscendC;
+        const uint32_t start=lane_*32U;
+        auto sr=s_,lr=s_[2048],br=s_[4096],bc=s_[4160];
+        Duplicate(s_,0.f,4672);SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        Read(sr,ds,start,0,32,64,64);
+        Read(lr,{record+l.Offset(Score::Dl),64,1},start,0,32,64,64);
+        Read(br,{beta,64,1},0,start,1,32,64);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        Brcb(bc,br,4,{1,8});PipeBarrier<PIPE_V>();
+        Mul(lr,lr,bc,uint64_t(64),uint8_t(32),{1,1,0,8,8,1});PipeBarrier<PIPE_V>();
+        for(uint32_t r=0;r<32;++r) {
+            const uint32_t valid=start+r+1;
+            if(valid<64) {uint64_t mask[2]={~((1ULL<<valid)-1),0};Duplicate(sr[r*64],0.f,mask,1,1,8);}
+        }
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        Write(sr,{scratchBase+212992ULL,64,1},start,0,32,64,64);
+        Write(lr,{scratchBase+229376ULL,64,1},start,0,32,64,64);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID0);WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    }
+    __aicore__ inline void PrepareSmallBanded32(uint64_t scratchBase,uint32_t column,
+        Matrix q,Matrix k,Matrix g,float base) {
+        using namespace AscendC;
+        const uint32_t start=lane_*32;
+        auto qv=s_,kv=s_[2048],gv=s_[4096];
+        auto ep=s_[6144],em=s_[9216],qp=s_[12288];
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        Read(qv,q,0,column+start,64,32,32);
+        Read(kv,k,0,column+start,64,32,32);
+        Read(gv,g,0,column+start,64,32,32);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        Sub(ep,      gv,       gv[16*32],uint64_t(32),uint8_t(32),{1,1,1,4,4,0});
+        Sub(ep[1024],gv[32*32],gv[32*32],uint64_t(32),uint8_t(32),{1,1,1,4,4,0});
+        Sub(ep[2048],gv[32*32],gv[48*32],uint64_t(32),uint8_t(32),{1,1,1,4,4,0});
+        Sub(em,      gv[16*32],gv,       uint64_t(32),uint8_t(32),{1,1,1,4,0,4});
+        Sub(em[1024],gv[32*32],gv,       uint64_t(32),uint8_t(32),{1,1,1,4,0,4});
+        Sub(em[2048],gv[48*32],gv[32*32],uint64_t(32),uint8_t(32),{1,1,1,4,0,4});
+        PipeBarrier<PIPE_V>();
+        Muls(ep,ep,base,6144);PipeBarrier<PIPE_V>();
+        Exp(ep,ep,6144);PipeBarrier<PIPE_V>();
+        Mul(qp,      qv,       ep,      1024);
+        Mul(qp[1024],qv[1024], ep[1024],1024);
+        Mul(qp[2048],qv[1024], ep[2048],1024);
+        Mul(ep,      kv,       ep,      1024);
+        Mul(ep[1024],kv[1024], ep[1024],1024);
+        Mul(ep[2048],kv[1024], ep[2048],1024);
+        Mul(em,      kv,       em,      1024);
+        Mul(em[1024],kv,       em[1024],1024);
+        Mul(em[2048],kv[1024], em[2048],1024);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        const auto x0=SmallBanded32Products(scratchBase,0);
+        Write(qp,x0.qPlus,0,start,96,32,32);
+        Write(ep,x0.kPlus,0,start,96,32,32);
+        Write(em,x0.kMinus,0,start,96,32,32);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID0);WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    }
+    __aicore__ inline void BetaSmallBanded32(const Layout &l,uint64_t record,uint64_t scratchBase,
+                                             uint64_t betaPartial) {
+        using namespace AscendC;
+        auto a=s_,d=s_[1024],sum=s_[2048],acc=s_[2112],prior=s_[2176];
+        Duplicate(acc,0.f,64);PipeBarrier<PIPE_V>();
+        for(uint32_t bi=0;bi<3;++bi) {
+            const uint32_t qRow=(bi==0)?0U:32U,kRow=(bi==2)?32U:0U;
+            const auto x=SmallBanded32Products(scratchBase,bi);
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+            Read(a,x.rkk,0,0,32,32,32);
+            Read(d,{record+l.Offset(Score::Dl),64,1},qRow,kRow,32,32,32);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            Mul(a,a,d,1024);PipeBarrier<PIPE_V>();
+            WholeReduceSum(sum,a,32,32,1,1,4);PipeBarrier<PIPE_V>();
+            Add(acc[qRow],acc[qRow],sum,32);PipeBarrier<PIPE_V>();
+        }
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        Read(prior,{betaPartial,64,1},0,0,1,64,64);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        Add(prior,prior,acc,64);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        Write(prior,{betaPartial,64,1},0,0,1,64,64);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID0);WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    }
+    __aicore__ inline void PrepareSmallBanded16(uint64_t scratchBase,uint32_t column,
+        Matrix q,Matrix k,Matrix g,float base) {
+        using namespace AscendC;
+        const uint32_t start=lane_*32;
+        auto qv=s_,kv=s_[2048],gv=s_[4096];
+        auto ep=s_[6144],em=s_[7680],qp=s_[9216],kp=s_[10752],km=s_[12288];
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        Read(qv,q,0,column+start,64,32,32);
+        Read(kv,k,0,column+start,64,32,32);
+        Read(gv,g,0,column+start,64,32,32);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        for(uint32_t bi=0;bi<7;++bi) {
+            const auto sp=GetBand16Spec(bi);
+            const uint32_t qElems=sp.m*32U,kElems=sp.n*32U;
+            if(sp.query==sp.key) {
+                auto ref=s_[13824];
+                Add(ref,gv[sp.query*32U],gv[(sp.query+15U)*32U],32);PipeBarrier<PIPE_V>();
+                Muls(ref,ref,0.5f,32);PipeBarrier<PIPE_V>();
+                Sub(ep,gv[sp.query*32U],ref,uint64_t(32),uint8_t(sp.m),{1,1,1,4,4,0});
+                Sub(em,ref,gv[sp.key*32U],uint64_t(32),uint8_t(sp.n),{1,1,1,4,0,4});
+            } else {
+                Sub(ep,gv[sp.query*32U],gv[sp.query*32U],uint64_t(32),uint8_t(sp.m),{1,1,1,4,4,0});
+                Sub(em,gv[sp.query*32U],gv[sp.key*32U],uint64_t(32),uint8_t(sp.n),{1,1,1,4,0,4});
+            }
+            PipeBarrier<PIPE_V>();
+            Muls(ep,ep,base,qElems);Muls(em,em,base,kElems);
+            PipeBarrier<PIPE_V>();
+            Exp(ep,ep,qElems);Exp(em,em,kElems);
+            PipeBarrier<PIPE_V>();
+            Mul(qp,qv[sp.query*32U],ep,qElems);
+            Mul(kp,kv[sp.query*32U],ep,qElems);
+            Mul(km,kv[sp.key*32U],em,kElems);
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            const auto x=SmallBanded16Products(scratchBase,bi);
+            Write(qp,x.qPlus,0,start,sp.m,32,32);
+            Write(kp,x.kPlus,0,start,sp.m,32,32);
+            Write(km,x.kMinus,0,start,sp.n,32,32);
+            SetFlag<HardEvent::MTE3_V>(EVENT_ID0);WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        }
+    }
+    __aicore__ inline void BetaSmallBanded16(const Layout &l,uint64_t record,uint64_t scratchBase,
+                                             uint64_t betaPartial) {
+        using namespace AscendC;
+        auto a=s_,d=s_[1024],sum=s_[2048],acc=s_[2112],prior=s_[2176];
+        Duplicate(acc,0.f,64);PipeBarrier<PIPE_V>();
+        for(uint32_t bi=0;bi<7;++bi) {
+            const auto sp=GetBand16Spec(bi);
+            const auto x=SmallBanded16Products(scratchBase,bi);
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+            Read(a,x.rkk,0,0,sp.m,sp.n,64);
+            Read(d,{record+l.Offset(Score::Dl),64,1},sp.query,sp.key,sp.m,sp.n,64);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            Mul(a,a,d,uint64_t(sp.n),uint8_t(sp.m),{1,1,1,8,8,8});PipeBarrier<PIPE_V>();
+            WholeReduceSum(sum,a,sp.n,sp.m,1,1,8);PipeBarrier<PIPE_V>();
+            Add(acc[sp.query],acc[sp.query],sum,sp.m);PipeBarrier<PIPE_V>();
+        }
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        Read(prior,{betaPartial,64,1},0,0,1,64,64);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        Add(prior,prior,acc,64);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        Write(prior,{betaPartial,64,1},0,0,1,64,64);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID0);WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     }
     // Batched B=32 factor preparation: 3 contiguous 64x32 reads, ONE batched Muls+Exp
     // for all 3 bands (6144 floats), and 3 contiguous 96x32 writes with ONE MTE3 drain.

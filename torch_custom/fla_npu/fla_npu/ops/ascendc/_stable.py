@@ -660,6 +660,11 @@ def npu_recurrent_kda(
         initial_state = initial_state.detach()
     if out is not None and out.requires_grad:
         _refuse_grad_state("npu_recurrent_kda", out)
+    torch = _modules()[0]
+    if isinstance(A_log, torch.Tensor) and A_log.dtype != torch.float32:
+        A_log = A_log.float()
+    if isinstance(dt_bias, torch.Tensor) and dt_bias.dtype != torch.float32:
+        dt_bias = dt_bias.float()
 
     scale_value = (float(k.shape[-1]) ** -0.5) if scale is None else float(scale)
     lower = -5.0 if lower_bound is None else float(lower_bound)
@@ -1563,9 +1568,9 @@ def _kda_forward_cpu_offsets(q, cu_seqlens, cu_seqlens_cpu, layout, initial_stat
         tokens = int(q.shape[1 if layout == "BSND" else 2])
     else:
         raise ValueError("cu_seqlens_cpu requires packed TND/NTD or batch-one BSND/BNSD input")
-    if (len(values) < 2 or values[0] != 0 or values[-1] != tokens or
+    if (len(values) < 2 or values[0] != 0 or values[-1] > tokens or
             any(a > b for a, b in zip(values, values[1:]))):
-        raise ValueError("cu_seqlens_cpu must be nondecreasing with endpoints 0 and the logical token count")
+        raise ValueError("cu_seqlens_cpu must be nondecreasing with endpoints 0 and <= the logical token count")
     if initial_state is not None and initial_state.shape[0] != len(values) - 1:
         raise ValueError("initial_state sequence count must match cu_seqlens_cpu")
     return values
@@ -1812,6 +1817,176 @@ def _kda_c64_pad_reuse_forward(native_fn, q, k, v, g, beta, scale, chunk_size=64
     return tuple(result)
 
 
+_KDA_ARCH22_NATIVE_KV = frozenset({
+    (64, 64), (128, 128), (60, 60), (100, 100), (64, 32), (256, 256),
+})
+
+
+def _kda_build_gate_reset_plan(bt_reset, B, T):
+    bt_reset_cpu = bt_reset.cpu().tolist()
+    cu_list = [0]
+    first_seg = []
+    last_seg = []
+    reset_flat_indices = []
+    for b in range(B):
+        resets_b = [t for t, flag in enumerate(bt_reset_cpu[b]) if flag]
+        for t in resets_b:
+            reset_flat_indices.append(b * T + t)
+        if resets_b and resets_b[0] == 0:
+            starts = resets_b
+            has_init = False
+        else:
+            starts = [0] + resets_b
+            has_init = True
+        seg_start_idx = len(cu_list) - 1
+        for s_idx, st in enumerate(starts):
+            en = starts[s_idx + 1] if s_idx + 1 < len(starts) else T
+            cu_list.append(b * T + en)
+        seg_end_idx = len(cu_list) - 2
+        first_seg.append(seg_start_idx if has_init else None)
+        last_seg.append(seg_end_idx)
+    return dict(
+        cu_list=cu_list,
+        num_segs=len(cu_list) - 1,
+        first_seg=first_seg,
+        last_seg=last_seg,
+        reset_flat_indices=reset_flat_indices,
+    )
+
+
+def _kda_extract_cu_last(cu_seqlens):
+    if cu_seqlens is None:
+        return None
+    if hasattr(cu_seqlens, "numel"):
+        if int(cu_seqlens.numel()) < 2:
+            return None
+        return int(cu_seqlens[-1].item())
+    if len(cu_seqlens) < 2:
+        return None
+    return int(cu_seqlens[-1])
+
+
+def _kda_slice_axis(t, axis, length):
+    if t is None:
+        return None
+    slices = [slice(None)] * t.ndim
+    slices[axis] = slice(0, length)
+    return t[tuple(slices)].contiguous()
+
+
+def _kda_zero_pad_axis(t, axis, target_len):
+    if t is None or int(t.shape[axis]) == target_len:
+        return t
+    import torch
+    shape = list(t.shape)
+    shape[axis] = target_len
+    out = torch.zeros(shape, dtype=t.dtype, device=t.device)
+    slices = [slice(None)] * t.ndim
+    slices[axis] = slice(0, int(t.shape[axis]))
+    out[tuple(slices)].copy_(t)
+    return out
+
+
+def _kda_pad_dt_bias(dt_bias, hv, kd, target):
+    if dt_bias is None or kd == target:
+        return dt_bias
+    from torch.nn.functional import pad
+    if dt_bias.ndim == 2 and dt_bias.shape == (hv, kd):
+        return pad(dt_bias, (0, target - kd)).contiguous()
+    if dt_bias.numel() == hv * kd:
+        return pad(dt_bias.reshape(hv, kd), (0, target - kd)).flatten().contiguous()
+    return dt_bias
+
+
+def _kda_crop_dt_bias(dbias, orig_shape, hv, kd, target):
+    if dbias is None or kd == target:
+        return dbias
+    if dbias.numel() == hv * target:
+        return dbias.reshape(hv, target)[..., :kd].contiguous().view(orig_shape)
+    return dbias.view(orig_shape)
+
+
+def _kda_fwd_gate_reset_split(options):
+    import torch
+    q, k, v, g, beta = options["q"], options["k"], options["v"], options["g"], options["beta"]
+    B, T, HK, K = q.shape
+    HV, V = int(v.shape[2]), int(v.shape[3])
+    reset_mask = torch.isneginf(g)
+    bt_reset = reset_mask.any(dim=(-2, -1))
+    if not bool((reset_mask == bt_reset.unsqueeze(-1).unsqueeze(-1)).all().item()):
+        raise ValueError(
+            "npu_chunk_kda_fwd: -inf gate reset must be uniform across heads and K channels per token"
+        )
+    plan = _kda_build_gate_reset_plan(bt_reset, B, T)
+    cu_list = plan["cu_list"]
+    num_segs = plan["num_segs"]
+    first_seg = plan["first_seg"]
+    last_seg = plan["last_seg"]
+    reset_flat_indices = plan["reset_flat_indices"]
+
+    q_flat = q.reshape(1, B * T, HK, K).contiguous()
+    k_flat = k.reshape(1, B * T, HK, K).contiguous()
+    v_flat = v.reshape(1, B * T, HV, V).contiguous()
+    g_flat = g.reshape(1, B * T, HV, K)
+    if reset_flat_indices:
+        g_flat = torch.where(bt_reset.reshape(1, B * T, 1, 1), 0.0, g_flat)
+    elif not g_flat.is_contiguous():
+        g_flat = g_flat.contiguous()
+    beta_flat = beta.reshape(1, B * T, HV).contiguous()
+
+    init_orig = options["initial_state"]
+    if init_orig is not None:
+        init_seg = torch.zeros((num_segs, *init_orig.shape[1:]), dtype=init_orig.dtype, device=init_orig.device)
+        for b, s_id in enumerate(first_seg):
+            if s_id is not None:
+                init_seg[s_id].copy_(init_orig[b])
+    else:
+        init_seg = None
+
+    def _alloc_flat_aux(t):
+        if t is None:
+            return None
+        return torch.empty((1, t.shape[1], B * T, *t.shape[3:]), dtype=t.dtype, device=t.device)
+
+    sub_opts = dict(options)
+    sub_opts.update(
+        q=q_flat, k=k_flat, v=v_flat, g=g_flat, beta=beta_flat,
+        initial_state=init_seg, cu_seqlens=cu_list, chunk_indices=None,
+        q_hat_out=_alloc_flat_aux(options["q_hat_out"]),
+        k_hat_out=_alloc_flat_aux(options["k_hat_out"]),
+        q_rstd_out=_alloc_flat_aux(options["q_rstd_out"]),
+        k_rstd_out=_alloc_flat_aux(options["k_rstd_out"]),
+        beta_eff_out=_alloc_flat_aux(options["beta_eff_out"]),
+    )
+    res = list(npu_chunk_kda_fwd(**sub_opts))
+
+    def _unflatten_head_major(t):
+        if t is None:
+            return None
+        h_dim = t.shape[1]
+        tail = t.shape[3:]
+        return t.reshape(1, h_dim, B, T, *tail).squeeze(0).permute(1, 0, 2, *range(3, 3 + len(tail))).contiguous()
+
+    res[0] = res[0].reshape(B, T, HV, V).contiguous()
+    if res[1] is not None:
+        last_idx = torch.tensor(last_seg, dtype=torch.long, device=res[1].device)
+        res[1] = res[1].index_select(0, last_idx).contiguous()
+    for idx_i in range(2, 10):
+        res[idx_i] = _unflatten_head_major(res[idx_i])
+    for name in ("q_hat_out", "k_hat_out", "q_rstd_out", "k_rstd_out", "beta_eff_out"):
+        if options[name] is not None and sub_opts[name] is not None:
+            options[name].copy_(_unflatten_head_major(sub_opts[name]))
+    # Stamp -inf onto reset token positions in gk so backward reconstructs
+    # the exact split plan directly from gk (no global dict / no address reuse).
+    if res[2] is not None and reset_flat_indices:
+        res[2] = torch.where(bt_reset.unsqueeze(1).unsqueeze(-1), float("-inf"), res[2])
+    res[-1] = init_orig
+    return tuple(res)
+
+
+_KDA_RESET_CHECKED = [False]
+
+
 def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
                       layout="BSND", initial_state=None,
                       output_final_state=False, cu_seqlens=None,
@@ -1846,6 +2021,21 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
                      ("q_hat_out", q_hat_out), ("k_hat_out", k_hat_out),
                      ("q_rstd_out", q_rstd_out), ("k_rstd_out", k_rstd_out),
                      ("beta_eff_out", beta_eff_out)))
+    raw_inputs = (
+        ("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta),
+        ("A_log", A_log), ("dt_bias", dt_bias), ("initial_state", initial_state),
+        ("cu_seqlens", raw_cu_seqlens), ("chunk_indices", raw_chunk_indices),
+    )
+    raw_aux = (
+        ("q_hat_out", q_hat_out), ("k_hat_out", k_hat_out),
+        ("q_rstd_out", q_rstd_out), ("k_rstd_out", k_rstd_out),
+        ("beta_eff_out", beta_eff_out),
+    )
+    _validate_kda_aux_overlap(raw_inputs, raw_aux)
+    if isinstance(A_log, torch.Tensor) and A_log.dtype != torch.float32:
+        A_log = A_log.float()
+    if isinstance(dt_bias, torch.Tensor) and dt_bias.dtype != torch.float32:
+        dt_bias = dt_bias.float()
     cu_seqlens = _kda_forward_cpu_offsets(q, cu_seqlens, cu_seqlens_cpu, layout, initial_state)
     options = dict(
         q=q, k=k, v=v, g=g, beta=beta, scale=scale, chunk_size=chunk_size, layout=layout,
@@ -1857,6 +2047,229 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
         use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel, allow_neg_eigval=allow_neg_eigval,
         use_exp2=use_exp2, q_hat_out=q_hat_out, k_hat_out=k_hat_out,
         q_rstd_out=q_rstd_out, k_rstd_out=k_rstd_out, beta_eff_out=beta_eff_out)
+    # Step 2: Reserved trailing capacity (cu_seqlens[-1] < T_buf) on Arch22.
+    if (cu_seqlens is not None and isinstance(q, torch.Tensor)
+            and layout in ("BSND", "BNSD", "TND", "NTD") and _is_kda_bwd_arch22(q)):
+        rank3 = q.ndim == 3
+        t_axis = (0 if layout == "TND" else 1) if rank3 else (1 if layout == "BSND" else 2)
+        head_t_axis = 1 if rank3 else 2
+        t_buf = int(q.shape[t_axis])
+        valid_t = _kda_extract_cu_last(cu_seqlens)
+        if valid_t is not None and 0 <= valid_t < t_buf:
+            if valid_t == 0:
+                head_axis = (1 if layout == "TND" else 0) if rank3 else (2 if layout == "BSND" else 1)
+                hv = int(v.shape[head_axis])
+                kd, vd = int(k.shape[-1]), int(v.shape[-1])
+                num_seqs = (int(cu_seqlens.numel()) if hasattr(cu_seqlens, "numel") else len(cu_seqlens)) - 1
+                rows, cols = (vd, kd) if state_v_first else (kd, vd)
+                o_zero = torch.zeros_like(v)
+                if output_final_state:
+                    ht_out = (
+                        initial_state.clone() if initial_state is not None
+                        else torch.zeros((num_seqs, hv, rows, cols), dtype=torch.float32, device=q.device)
+                    )
+                else:
+                    ht_out = None
+                hm_k = (hv, t_buf, kd) if rank3 else (1, hv, t_buf, kd)
+                hm_v = (hv, t_buf, vd) if rank3 else (1, hv, t_buf, vd)
+                hm_m = (hv, t_buf, int(chunk_size)) if rank3 else (1, hv, t_buf, int(chunk_size))
+                gk_out = torch.zeros(hm_k, dtype=torch.float32, device=q.device) if (not use_gate_in_kernel or disable_recompute) else None
+                aqk_out = torch.zeros(hm_m, dtype=torch.float32, device=q.device)
+                akk_out = torch.zeros(hm_m, dtype=torch.float32, device=q.device)
+                w_out = torch.zeros(hm_k, dtype=torch.float32, device=q.device) if disable_recompute else None
+                u_out = torch.zeros(hm_v, dtype=torch.float32, device=q.device) if disable_recompute else None
+                qg_out = torch.zeros(hm_k, dtype=torch.float32, device=q.device) if disable_recompute else None
+                kg_out = torch.zeros(hm_k, dtype=torch.float32, device=q.device) if disable_recompute else None
+                vn_out = torch.zeros(hm_v, dtype=torch.float32, device=q.device) if disable_recompute else None
+                h_sh = (0, hv, rows, cols) if rank3 else (1, 0, hv, rows, cols)
+                h_dtype = q.dtype if (return_intermediate_states and not disable_recompute) else torch.float32
+                h_out = torch.empty(h_sh, dtype=h_dtype, device=q.device) if (disable_recompute or return_intermediate_states) else None
+                for name in ("q_hat_out", "k_hat_out", "q_rstd_out", "k_rstd_out", "beta_eff_out"):
+                    if options[name] is not None:
+                        options[name].zero_()
+                return (o_zero, ht_out, gk_out, aqk_out, akk_out, w_out, u_out, qg_out, kg_out, vn_out, h_out, initial_state)
+            sub_opts = dict(options)
+            sub_opts.update(
+                q=_kda_slice_axis(q, t_axis, valid_t),
+                k=_kda_slice_axis(k, t_axis, valid_t),
+                v=_kda_slice_axis(v, t_axis, valid_t),
+                g=_kda_slice_axis(g, t_axis, valid_t),
+                beta=_kda_slice_axis(beta, t_axis, valid_t),
+            )
+            aux_names = ("q_hat_out", "k_hat_out", "q_rstd_out", "k_rstd_out", "beta_eff_out")
+            for name in aux_names:
+                orig_aux = options[name]
+                if orig_aux is not None:
+                    sh = list(orig_aux.shape)
+                    sh[head_t_axis] = valid_t
+                    sub_opts[name] = torch.empty(sh, dtype=orig_aux.dtype, device=orig_aux.device)
+            prev_rc = _KDA_RESET_CHECKED[0]
+            _KDA_RESET_CHECKED[0] = True
+            try:
+                res = list(npu_chunk_kda_fwd(**sub_opts))
+            finally:
+                _KDA_RESET_CHECKED[0] = prev_rc
+            res[0] = _kda_zero_pad_axis(res[0], t_axis, t_buf)
+            for idx_i in range(2, 10):
+                res[idx_i] = _kda_zero_pad_axis(res[idx_i], head_t_axis, t_buf)
+            for name in aux_names:
+                orig_aux = options[name]
+                if orig_aux is not None and sub_opts[name] is not None:
+                    orig_aux.zero_()
+                    slices = [slice(None)] * orig_aux.ndim
+                    slices[head_t_axis] = slice(0, valid_t)
+                    orig_aux[tuple(slices)].copy_(sub_opts[name])
+            res[-1] = initial_state
+            return tuple(res)
+    # Step 3: FP32 dense gate = -inf hard reset via synthetic varlen split.
+    if (not _KDA_RESET_CHECKED[0] and not use_gate_in_kernel and cu_seqlens is None and layout == "BSND"
+            and isinstance(q, torch.Tensor) and isinstance(g, torch.Tensor)
+            and q.ndim == 4 and g.dtype == torch.float32
+            and _is_kda_bwd_arch22(q) and bool(torch.isneginf(g).any().item())):
+        split_res = _kda_fwd_gate_reset_split(options)
+        if split_res is not None:
+            return split_res
+    # Step 4: Fast BF16 C64 (128, 128) reuse for small KV / GQA / A_log=None / state_v_first,
+    # plus general zero-padding for non-native (K, V) <= 128 on Arch22.
+    if (getattr(k, "ndim", 0) in (3, 4) and getattr(v, "ndim", 0) == getattr(k, "ndim", 0)
+            and chunk_size in (32, 64) and isinstance(q, torch.Tensor)
+            and 0 not in q.shape and _is_kda_bwd_arch22(q)):
+        kd, vd = int(k.shape[-1]), int(v.shape[-1])
+        rank3 = q.ndim == 3
+        head_axis = (1 if layout == "TND" else 0) if rank3 else (2 if layout == "BSND" else 1)
+        head_hm_axis = 0 if rank3 else 1
+        hk = int(q.shape[head_axis])
+        hv = int(v.shape[head_axis])
+        fast128_ok = (
+            1 <= kd <= 128 and 1 <= vd <= 128
+            and int(chunk_size) == 64
+            and q.dtype == torch.bfloat16 and k.dtype == torch.bfloat16 and v.dtype == torch.bfloat16
+            and beta.dtype in (torch.bfloat16, torch.float32)
+            and g.dtype in (torch.bfloat16, torch.float32)
+            and bool(use_gate_in_kernel) and bool(safe_gate)
+            and -5.0 <= float(lower_bound) < 0.0
+            and bool(use_exp2) and float(epsilon) == 1e-6
+            and not bool(use_beta_sigmoid_in_kernel) and not bool(allow_neg_eigval)
+            and hk > 0 and hv >= hk and hv % hk == 0
+        )
+        need_fast128 = fast128_ok and (
+            kd != 128 or vd != 128 or hk != hv or A_log is None or bool(state_v_first)
+        )
+        need_general_pad = (
+            not need_fast128
+            and (kd, vd) not in _KDA_ARCH22_NATIVE_KV
+            and 1 <= kd <= 128 and 1 <= vd <= 128
+        )
+        if need_fast128 or need_general_pad:
+            from torch.nn.functional import pad
+            target = 128 if need_fast128 else (64 if max(kd, vd) <= 64 else (100 if max(kd, vd) <= 100 else 128))
+            g_rep = (hv // hk) if need_fast128 else 1
+            absorb_svf = need_fast128 and bool(state_v_first)
+            rows, cols = (kd, vd) if absorb_svf else ((vd, kd) if state_v_first else (kd, vd))
+            sub_opts = dict(options)
+            if g_rep > 1 and kd != target:
+                def _fwd_rep_pad(x):
+                    sh = list(x.shape)
+                    sh[head_axis:head_axis + 1] = [hk, g_rep]
+                    sh[-1] = target
+                    out = x.new_zeros(sh)
+                    out[..., :kd].copy_(x.unsqueeze(head_axis + 1))
+                    sh_flat = list(x.shape)
+                    sh_flat[head_axis] = hv
+                    sh_flat[-1] = target
+                    return out.view(sh_flat)
+
+                q_in = _fwd_rep_pad(q)
+                k_in = _fwd_rep_pad(k)
+            else:
+                q_in = q.repeat_interleave(g_rep, dim=head_axis) if g_rep > 1 else q
+                k_in = k.repeat_interleave(g_rep, dim=head_axis) if g_rep > 1 else k
+                if kd != target:
+                    q_in = pad(q_in, (0, target - kd))
+                    k_in = pad(k_in, (0, target - kd))
+            v_in = pad(v, (0, target - vd)) if vd != target else v
+            g_in = pad(g, (0, target - kd)) if kd != target else g
+            a_log_in = (
+                torch.zeros(hv, dtype=torch.float32, device=q.device)
+                if (need_fast128 and A_log is None) else A_log
+            )
+            dt_bias_in = _kda_pad_dt_bias(dt_bias, hv, kd, target)
+            init_in = initial_state
+            if absorb_svf and init_in is not None:
+                init_in = init_in.transpose(-1, -2).contiguous()
+            init_in = (
+                pad(init_in, (0, target - cols, 0, target - rows)).contiguous()
+                if init_in is not None and (rows != target or cols != target) else init_in
+            )
+
+            def _alloc_hat(orig_t):
+                if orig_t is None:
+                    return None
+                ht_dtype = torch.bfloat16 if need_fast128 else orig_t.dtype
+                if kd == target and g_rep == 1 and orig_t.dtype == ht_dtype:
+                    return orig_t
+                sh = list(orig_t.shape)
+                if g_rep > 1:
+                    sh[head_hm_axis] = hv
+                sh[-1] = target
+                return torch.empty(sh, dtype=ht_dtype, device=orig_t.device)
+
+            def _alloc_rstd(orig_t):
+                if orig_t is None or g_rep == 1:
+                    return orig_t
+                sh = list(orig_t.shape)
+                sh[head_hm_axis] = hv
+                return torch.empty(sh, dtype=orig_t.dtype, device=orig_t.device)
+
+            sub_opts.update(
+                q=q_in, k=k_in, v=v_in, g=g_in,
+                A_log=a_log_in, dt_bias=dt_bias_in, initial_state=init_in,
+                state_v_first=False if absorb_svf else state_v_first,
+                q_hat_out=_alloc_hat(q_hat_out),
+                k_hat_out=_alloc_hat(k_hat_out),
+                q_rstd_out=_alloc_rstd(q_rstd_out),
+                k_rstd_out=_alloc_rstd(k_rstd_out),
+            )
+            prev_rc = _KDA_RESET_CHECKED[0]
+            _KDA_RESET_CHECKED[0] = True
+            try:
+                res = list(npu_chunk_kda_fwd(**sub_opts))
+            finally:
+                _KDA_RESET_CHECKED[0] = prev_rc
+            if vd != target:
+                res[0] = None if res[0] is None else res[0][..., :vd].contiguous()
+                for idx_i in (6, 9):
+                    res[idx_i] = None if res[idx_i] is None else res[idx_i][..., :vd].contiguous()
+            if kd != target:
+                for idx_i in (2, 5, 7, 8):
+                    res[idx_i] = None if res[idx_i] is None else res[idx_i][..., :kd].contiguous()
+            if rows != target or cols != target:
+                res[1] = None if res[1] is None else res[1][..., :rows, :cols].contiguous()
+                res[10] = None if res[10] is None else res[10][..., :rows, :cols].contiguous()
+            if absorb_svf:
+                if res[1] is not None:
+                    res[1] = res[1].transpose(-1, -2).contiguous()
+                if res[10] is not None:
+                    res[10] = res[10].transpose(-1, -2).contiguous()
+
+            def _copy_back_hm(dst, src, crop_last=None):
+                if dst is None or src is dst:
+                    return
+                view = src
+                if g_rep > 1:
+                    sl = [slice(None)] * view.ndim
+                    sl[head_hm_axis] = slice(0, hv, g_rep)
+                    view = view[tuple(sl)]
+                if crop_last is not None:
+                    view = view[..., :crop_last]
+                dst.copy_(view)
+
+            _copy_back_hm(q_hat_out, sub_opts["q_hat_out"], kd)
+            _copy_back_hm(k_hat_out, sub_opts["k_hat_out"], kd)
+            _copy_back_hm(q_rstd_out, sub_opts["q_rstd_out"], None)
+            _copy_back_hm(k_rstd_out, sub_opts["k_rstd_out"], None)
+            res[-1] = initial_state
+            return tuple(res)
     raw_inputs = (
         ("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta),
         ("A_log", A_log), ("dt_bias", dt_bias), ("initial_state", initial_state),
@@ -1898,8 +2311,14 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
                 and pair in ((60, 60), (64, 32), (64, 64), (100, 100))
                 and valid_gva
             )
+            small_fp16_100 = (
+                q.dtype == torch.float16 and k.dtype == torch.float16
+                and v.dtype == torch.float16
+                and pair == (100, 100)
+                and valid_gva
+            )
             general_gate = use_gate_in_kernel and (not safe_gate or A_log is None)
-            extended = (chunk_size == 32 or q.dtype == torch.float32 or small_bf16 or is_gva
+            extended = (chunk_size == 32 or q.dtype == torch.float32 or small_bf16 or small_fp16_100 or is_gva
                         or general_gate or (0 in q.shape) or use_qk_l2norm_in_kernel
                         or use_beta_sigmoid_in_kernel or allow_neg_eigval or not use_exp2
                         or epsilon != 1e-6 or any(t is not None for t in
@@ -2025,7 +2444,10 @@ def _npu_chunk_kda_fwd_arch22(q, k, v, g, beta, scale, chunk_size=64, *,
         q_hat_out, k_hat_out, q_rstd_out, k_rstd_out, beta_eff_out,
         _current_stream_ptr(),
     )
-    return (*result, initial_state)
+    res = (*result, initial_state)
+    if return_intermediate_states and not disable_recompute and res[10] is not None and res[10].dtype != q.dtype:
+        res = (*res[:10], res[10].to(q.dtype), *res[11:])
+    return res
 
 
 def _npu_chunk_kda_fwd_base(q, k, v, g, beta, scale, chunk_size=64, *,
@@ -2199,7 +2621,10 @@ def _npu_chunk_kda_fwd_base(q, k, v, g, beta, scale, chunk_size=64, *,
     if svf_absorb and output_final_state and result[1] is not None:
         # 转回调用方期望的 V-first 布局;尾槽仍返回调用方自己的 initial_state。
         result = (result[0], result[1].transpose(-1, -2).contiguous(), *result[2:])
-    return (*result, caller_initial_state)
+    res = (*result, caller_initial_state)
+    if return_intermediate_states and not disable_recompute and res[10] is not None and res[10].dtype != q.dtype:
+        res = (*res[:10], res[10].to(q.dtype), *res[11:])
+    return res
 
 
 def npu_chunk_kda_bwd_finalize(
@@ -2829,7 +3254,309 @@ def _kda_bwd_optimized_launch(args):
 
 def _kda_bwd_arch22_launch(args, optimized=False):
     """Share argument assembly; select original L2 on A2/A3 or V2 on A5."""
+    import torch
     from ._kda_policy import _prepare_kda_bwd_arch22, _prepare_kda_bwd_optimized
+
+    args = dict(args)
+    for _cname in ("q", "k", "v", "d_o", "beta", "raw_g"):
+        _ct = args.get(_cname)
+        if isinstance(_ct, torch.Tensor) and not _ct.is_contiguous():
+            args[_cname] = _ct.contiguous()
+    # Step 1: Auto-cast non-FP32 A_log / dt_bias to FP32 and cast grads back.
+    a_log_orig_dtype = (
+        args["A_log"].dtype if isinstance(args.get("A_log"), torch.Tensor) else None
+    )
+    dt_bias_orig_dtype = (
+        args["dt_bias"].dtype if isinstance(args.get("dt_bias"), torch.Tensor) else None
+    )
+    if a_log_orig_dtype is not None and a_log_orig_dtype != torch.float32:
+        args["A_log"] = args["A_log"].float()
+    if dt_bias_orig_dtype is not None and dt_bias_orig_dtype != torch.float32:
+        args["dt_bias"] = args["dt_bias"].float()
+
+    # Step 2: Reserved trailing capacity (cu_seqlens[-1] < T_buf).
+    cu_in = args.get("cu_seqlens")
+    if not optimized and cu_in is not None and isinstance(args.get("d_o"), torch.Tensor):
+        layout = args["layout"]
+        q_t = args["q"]
+        rank3 = q_t.ndim == 3
+        head_t_axis = 1 if rank3 else 2
+        tok_t_axis = 0 if rank3 else 1
+        qkv_t_axis = (0 if layout == "TND" else 1) if rank3 else (1 if layout == "BSND" else 2)
+        q_t_axis = head_t_axis if args.get("q_rstd") is not None else qkv_t_axis
+        k_t_axis = head_t_axis if args.get("k_rstd") is not None else qkv_t_axis
+        t_buf = int(args["d_o"].shape[tok_t_axis])
+        valid_t = _kda_extract_cu_last(cu_in)
+        if valid_t is not None and 0 <= valid_t < t_buf:
+            if valid_t == 0:
+                dq_shape = list(args["v"].shape)
+                head_axis = (1 if layout == "TND" else 0) if rank3 else (2 if layout == "BSND" else 1)
+                q_head_axis = (0 if rank3 else 1) if args.get("q_rstd") is not None else head_axis
+                dq_shape[head_axis] = int(args["q"].shape[q_head_axis])
+                dq_shape[-1] = int(args["q"].shape[-1])
+                dq_z = torch.zeros(dq_shape, dtype=args["v"].dtype, device=args["v"].device)
+                dk_z = torch.zeros(dq_shape, dtype=args["v"].dtype, device=args["v"].device)
+                dv_z = torch.zeros_like(args["v"])
+                db_z = torch.zeros_like(args["beta"])
+                dg_dtype = args["raw_g"].dtype if args.get("raw_g") is not None else torch.float32
+                dg_shape = (*args["beta"].shape, int(args["q"].shape[-1]))
+                dg_z = torch.zeros(dg_shape, dtype=dg_dtype, device=args["v"].device)
+                init_t = args.get("initial_state")
+                dht_t = args.get("dht")
+                if init_t is not None:
+                    dh0_z = dht_t.clone() if dht_t is not None else torch.zeros_like(init_t)
+                else:
+                    dh0_z = None
+                dA_z = (
+                    torch.zeros_like(args["A_log"], dtype=a_log_orig_dtype or torch.float32)
+                    if args.get("A_log") is not None else None
+                )
+                dbias_z = (
+                    torch.zeros_like(args["dt_bias"], dtype=dt_bias_orig_dtype or torch.float32)
+                    if args.get("dt_bias") is not None else None
+                )
+                return dq_z, dk_z, dv_z, db_z, dg_z, dh0_z, dA_z, dbias_z
+            sub = dict(args)
+            sub["q"] = _kda_slice_axis(args["q"], q_t_axis, valid_t)
+            sub["k"] = _kda_slice_axis(args["k"], k_t_axis, valid_t)
+            sub["v"] = _kda_slice_axis(args["v"], qkv_t_axis, valid_t)
+            for name in ("d_o", "raw_g", "beta"):
+                sub[name] = _kda_slice_axis(args.get(name), tok_t_axis, valid_t)
+            for name in ("gk", "Aqk", "Akk", "w", "qg", "kg", "v_new", "q_rstd", "k_rstd", "beta_eff"):
+                sub[name] = _kda_slice_axis(args.get(name), head_t_axis, valid_t)
+            prev_rc = _KDA_RESET_CHECKED[0]
+            _KDA_RESET_CHECKED[0] = True
+            try:
+                dq, dk, dv, db, dg, dh0, dA, dbias = _kda_bwd_arch22_launch(sub, optimized=optimized)
+            finally:
+                _KDA_RESET_CHECKED[0] = prev_rc
+            dq = _kda_zero_pad_axis(dq, qkv_t_axis, t_buf)
+            dk = _kda_zero_pad_axis(dk, qkv_t_axis, t_buf)
+            dv = _kda_zero_pad_axis(dv, qkv_t_axis, t_buf)
+            db = _kda_zero_pad_axis(db, tok_t_axis, t_buf)
+            dg = _kda_zero_pad_axis(dg, tok_t_axis, t_buf)
+            if dA is not None and a_log_orig_dtype is not None and dA.dtype != a_log_orig_dtype:
+                dA = dA.to(a_log_orig_dtype)
+            if dbias is not None and dt_bias_orig_dtype is not None and dbias.dtype != dt_bias_orig_dtype:
+                dbias = dbias.to(dt_bias_orig_dtype)
+            return dq, dk, dv, db, dg, dh0, dA, dbias
+
+    # Step 3: Stateless FP32 gate = -inf hard reset reconstruction from gk.
+    gk_t = args.get("gk")
+    if (not _KDA_RESET_CHECKED[0] and not optimized and cu_in is None
+            and not bool(args.get("use_gate_in_kernel", True))
+            and isinstance(gk_t, torch.Tensor) and gk_t.ndim == 4
+            and gk_t.dtype == torch.float32
+            and bool(torch.isneginf(gk_t).any().item())):
+        B, HV, T, K = gk_t.shape
+        q_t = args["q"]
+        HK = int(q_t.shape[1 if args.get("q_rstd") is not None else 2])
+        V = int(args["v"].shape[-1])
+        reset_hm = torch.isneginf(gk_t)
+        bt_reset = reset_hm.any(dim=(1, 3))
+        if not bool((reset_hm == bt_reset.unsqueeze(1).unsqueeze(-1)).all().item()):
+            raise ValueError(
+                "npu_chunk_kda_bwd: -inf gate reset must be uniform across heads and K channels per token"
+            )
+        plan = _kda_build_gate_reset_plan(bt_reset, B, T)
+
+        def _flatten_hm(t):
+            if t is None:
+                return None
+            h_dim = t.shape[1]
+            tail = t.shape[3:]
+            return t.permute(1, 0, 2, *range(3, 3 + len(tail))).reshape(1, h_dim, B * T, *tail).contiguous()
+
+        sub = dict(args)
+        sub["q"] = _flatten_hm(args["q"]) if args.get("q_rstd") is not None else args["q"].reshape(1, B * T, HK, K).contiguous()
+        sub["k"] = _flatten_hm(args["k"]) if args.get("k_rstd") is not None else args["k"].reshape(1, B * T, HK, K).contiguous()
+        sub["v"] = args["v"].reshape(1, B * T, HV, V).contiguous()
+        sub["d_o"] = args["d_o"].reshape(1, B * T, HV, V).contiguous()
+        sub["beta"] = args["beta"].reshape(1, B * T, HV).contiguous()
+        if args.get("raw_g") is not None:
+            rg = args["raw_g"].reshape(1, B * T, HV, K)
+            if plan["reset_flat_indices"]:
+                rg = torch.where(bt_reset.reshape(1, B * T, 1, 1), 0.0, rg)
+            elif not rg.is_contiguous():
+                rg = rg.contiguous()
+            sub["raw_g"] = rg
+        gk_flat = _flatten_hm(gk_t)
+        if plan["reset_flat_indices"]:
+            gk_flat = torch.where(bt_reset.reshape(1, 1, B * T, 1), 0.0, gk_flat)
+        sub["gk"] = gk_flat
+        for name in ("Aqk", "Akk", "w", "qg", "kg", "v_new", "q_rstd", "k_rstd", "beta_eff"):
+            sub[name] = _flatten_hm(args.get(name))
+        init_orig = args.get("initial_state")
+        if init_orig is not None:
+            init_seg = torch.zeros((plan["num_segs"], *init_orig.shape[1:]), dtype=init_orig.dtype, device=init_orig.device)
+            for b, s_id in enumerate(plan["first_seg"]):
+                if s_id is not None:
+                    init_seg[s_id].copy_(init_orig[b])
+            sub["initial_state"] = init_seg
+        dht_orig = args.get("dht")
+        if dht_orig is not None:
+            dht_seg = torch.zeros((plan["num_segs"], *dht_orig.shape[1:]), dtype=dht_orig.dtype, device=dht_orig.device)
+            for b, s_id in enumerate(plan["last_seg"]):
+                dht_seg[s_id].copy_(dht_orig[b])
+            sub["dht"] = dht_seg
+        sub["cu_seqlens"] = plan["cu_list"]
+        sub["chunk_indices"] = None
+        dq, dk, dv, db, dg, dh0, dA, dbias = _kda_bwd_arch22_launch(sub, optimized=optimized)
+        dq = dq.reshape(B, T, HK, K).contiguous()
+        dk = dk.reshape(B, T, HK, K).contiguous()
+        dv = dv.reshape(B, T, HV, V).contiguous()
+        db = db.reshape(B, T, HV).contiguous()
+        if dg is not None:
+            if plan["reset_flat_indices"]:
+                dg = torch.where(bt_reset.reshape(1, B * T, 1, 1), 0.0, dg)
+            dg = dg.reshape(B, T, HV, K).contiguous()
+        if dh0 is not None:
+            dh0_out = torch.zeros((B, *dh0.shape[1:]), dtype=dh0.dtype, device=dh0.device)
+            for b, s_id in enumerate(plan["first_seg"]):
+                if s_id is not None:
+                    dh0_out[b].copy_(dh0[s_id])
+            dh0 = dh0_out
+        return dq, dk, dv, db, dg, dh0, dA, dbias
+
+    # Step 4: Fast BF16 C64 (128, 128) reuse for small KV / GQA / A_log=None / state_v_first,
+    # plus general zero-padding for non-native (K, V) <= 128 on Arch22.
+    kd, vd = int(args["q"].shape[-1]), int(args["v"].shape[-1])
+    if not optimized and 1 <= kd <= 128 and 1 <= vd <= 128:
+        state_v_first = bool(args.get("state_v_first", False))
+        rank3 = args["v"].ndim == 3
+        layout = args["layout"]
+        tm_layout = layout in ("BSND", "TND")
+        head_axis = (1 if layout == "TND" else 0) if rank3 else (2 if layout == "BSND" else 1)
+        head_hm_axis = 0 if rank3 else 1
+        has_norm = args.get("q_rstd") is not None
+        q_head_axis = head_hm_axis if has_norm else head_axis
+        hk = int(args["q"].shape[q_head_axis])
+        hv = int(args["v"].shape[head_axis])
+        raw_g_t = args.get("raw_g")
+        beta_t = args["beta"]
+        lb_val = float(-5.0 if args.get("lower_bound") is None else args["lower_bound"])
+        fast128_ok = (
+            args["v"].dtype == torch.bfloat16
+            and args["Aqk"].dtype == torch.bfloat16
+            and int(args.get("chunk_size", 64)) == 64
+            and beta_t.dtype in (torch.bfloat16, torch.float32)
+            and (raw_g_t is None or raw_g_t.dtype in (torch.bfloat16, torch.float32))
+            and bool(args.get("use_gate_in_kernel", True))
+            and bool(args.get("safe_gate", True))
+            and -5.0 <= lb_val < 0.0
+            and bool(args.get("use_exp2", True))
+            and not bool(args.get("use_beta_sigmoid_in_kernel", False))
+            and not bool(args.get("allow_neg_eigval", False))
+            and hk > 0 and hv >= hk and hv % hk == 0
+        )
+        need_fast128 = fast128_ok and (
+            kd != 128 or vd != 128 or hk != hv
+            or args.get("A_log") is None or state_v_first
+        )
+        need_general_pad = not need_fast128 and (kd, vd) not in _KDA_ARCH22_NATIVE_KV
+        if need_fast128 or need_general_pad:
+            from torch.nn.functional import pad
+            target = 128 if need_fast128 else (64 if max(kd, vd) <= 64 else (100 if max(kd, vd) <= 100 else 128))
+            g_rep = (hv // hk) if need_fast128 else 1
+            dummy_a_log = need_fast128 and args.get("A_log") is None
+            absorb_svf = need_fast128 and state_v_first
+            rows, cols = (vd, kd) if state_v_first else (kd, vd)
+            orig_bias_shape = None if args.get("dt_bias") is None else args["dt_bias"].shape
+            sub = dict(args)
+            q_hat_orig = args["q"]
+            k_hat_orig = args["k"]
+            q_rstd_orig = args.get("q_rstd")
+            k_rstd_orig = args.get("k_rstd")
+            if dummy_a_log:
+                sub["A_log"] = torch.zeros(hv, dtype=torch.float32, device=args["v"].device)
+            if absorb_svf:
+                sub["state_v_first"] = False
+                for st_name in ("h", "initial_state", "dht"):
+                    if sub.get(st_name) is not None:
+                        sub[st_name] = sub[st_name].transpose(-1, -2).contiguous()
+                rows, cols = kd, vd
+            if g_rep > 1:
+                def _bwd_rep_pad(x):
+                    src = x.transpose(-3, -2) if (has_norm and tm_layout) else x
+                    sh = list(src.shape)
+                    sh[head_axis:head_axis + 1] = [hk, g_rep]
+                    sh[-1] = target
+                    out = torch.zeros(
+                        sh, dtype=torch.bfloat16 if need_fast128 else x.dtype, device=x.device
+                    )
+                    out[..., :kd].copy_(src.unsqueeze(head_axis + 1))
+                    sh_flat = list(src.shape)
+                    sh_flat[head_axis] = hv
+                    sh_flat[-1] = target
+                    return out.view(sh_flat)
+
+                sub["q"] = _bwd_rep_pad(sub["q"])
+                sub["k"] = _bwd_rep_pad(sub["k"])
+                if has_norm:
+                    sub["q_rstd"] = None
+                    sub["k_rstd"] = None
+            elif need_fast128:
+                if sub["q"].dtype != torch.bfloat16:
+                    sub["q"] = sub["q"].to(torch.bfloat16)
+                if sub["k"].dtype != torch.bfloat16:
+                    sub["k"] = sub["k"].to(torch.bfloat16)
+            if kd != target:
+                pad_k_names = ("gk", "w", "qg", "kg", "raw_g") if g_rep > 1 else ("q", "k", "gk", "w", "qg", "kg", "raw_g")
+                for name in pad_k_names:
+                    if sub.get(name) is not None:
+                        sub[name] = pad(sub[name], (0, target - kd))
+                sub["dt_bias"] = _kda_pad_dt_bias(sub.get("dt_bias"), hv, kd, target)
+            if vd != target:
+                for name in ("v", "v_new", "d_o"):
+                    if sub.get(name) is not None:
+                        sub[name] = pad(sub[name], (0, target - vd))
+            if rows != target or cols != target:
+                for name in ("h", "initial_state", "dht"):
+                    if sub.get(name) is not None:
+                        sub[name] = pad(sub[name], (0, target - cols, 0, target - rows))
+            prev_rc = _KDA_RESET_CHECKED[0]
+            _KDA_RESET_CHECKED[0] = True
+            try:
+                dq, dk, dv, db, dg, dh0, dA, dbias = _kda_bwd_arch22_launch(sub, optimized=optimized)
+            finally:
+                _KDA_RESET_CHECKED[0] = prev_rc
+            if kd != target:
+                if g_rep == 1:
+                    dq = None if dq is None else dq[..., :kd].contiguous()
+                    dk = None if dk is None else dk[..., :kd].contiguous()
+                else:
+                    dq = None if dq is None else dq[..., :kd]
+                    dk = None if dk is None else dk[..., :kd]
+                dg = None if dg is None else dg[..., :kd].contiguous()
+                if dbias is not None and orig_bias_shape is not None:
+                    dbias = _kda_crop_dt_bias(dbias, orig_bias_shape, hv, kd, target)
+            if vd != target:
+                dv = None if dv is None else dv[..., :vd].contiguous()
+            if g_rep > 1:
+                v_dtype = args["v"].dtype
+
+                def _reduce_gqa(grad, hat_orig, rstd_orig):
+                    g_sum = grad.unflatten(head_axis, (hk, g_rep)).float().sum(dim=head_axis + 1)
+                    if has_norm:
+                        hat_f = (hat_orig.transpose(-3, -2) if tm_layout else hat_orig).float()
+                        rstd_f = (rstd_orig.transpose(-2, -1) if tm_layout else rstd_orig).float().unsqueeze(-1)
+                        dot = (g_sum * hat_f).sum(dim=-1, keepdim=True)
+                        g_sum = (g_sum - dot * hat_f) * rstd_f
+                    return g_sum.to(v_dtype)
+
+                dq = _reduce_gqa(dq, q_hat_orig, q_rstd_orig)
+                dk = _reduce_gqa(dk, k_hat_orig, k_rstd_orig)
+            if dummy_a_log:
+                dA = None
+            if rows != target or cols != target:
+                dh0 = None if dh0 is None else dh0[..., :rows, :cols].contiguous()
+            if absorb_svf and dh0 is not None:
+                dh0 = dh0.transpose(-1, -2).contiguous()
+            if dA is not None and a_log_orig_dtype is not None and dA.dtype != a_log_orig_dtype:
+                dA = dA.to(a_log_orig_dtype)
+            if dbias is not None and dt_bias_orig_dtype is not None and dbias.dtype != dt_bias_orig_dtype:
+                dbias = dbias.to(dt_bias_orig_dtype)
+            return dq, dk, dv, db, dg, dh0, dA, dbias
 
     bias_shape = None if args["dt_bias"] is None else args["dt_bias"].shape
     a = (_prepare_kda_bwd_optimized if optimized else _prepare_kda_bwd_arch22)(args)
@@ -2844,6 +3571,8 @@ def _kda_bwd_arch22_launch(args, optimized=False):
     )
     if not use_device_varlen:
         cu_arg = _host_ints(cu_arg)
+        if cu_arg is not None and ci_arg is None:
+            ci_arg = _canonical_chunk_indices(cu_arg, a["chunk_size"])
         ci_arg = _host_ints(ci_arg)
     outputs = _op("npu_chunk_kda_bwd")(
         a["q"], a["k"], a["v"], a["beta"], a["gk"], a["Aqk"], a["Akk"],
@@ -2859,7 +3588,12 @@ def _kda_bwd_arch22_launch(args, optimized=False):
     )
     if bias_shape is not None:
         outputs = (*outputs[:-1], outputs[-1].view(bias_shape))
-    return outputs
+    dq, dk, dv, db, dg, dh0, dA, dbias = outputs
+    if dA is not None and a_log_orig_dtype is not None and dA.dtype != a_log_orig_dtype:
+        dA = dA.to(a_log_orig_dtype)
+    if dbias is not None and dt_bias_orig_dtype is not None and dbias.dtype != dt_bias_orig_dtype:
+        dbias = dbias.to(dt_bias_orig_dtype)
+    return dq, dk, dv, db, dg, dh0, dA, dbias
 
 
 def npu_chunk_kda_bwd(q, k, v, beta, gk, Aqk, Akk, w, qg, kg, v_new, h, d_o,
@@ -2896,7 +3630,8 @@ def npu_chunk_kda_bwd(q, k, v, beta, gk, Aqk, Akk, w, qg, kg, v_new, h, d_o,
         arch22 and getattr(q, "ndim", 0) in (3, 4)
         and getattr(v, "ndim", 0) == q.ndim
         and ((q.shape[-1] == v.shape[-1] and q.shape[-1] in (64, 128, 256))
-             or (q.shape[-1], v.shape[-1]) in _KDA_FWD_PAD_DIM)
+             or (q.shape[-1], v.shape[-1]) in _KDA_FWD_PAD_DIM
+             or (1 <= q.shape[-1] <= 128 and 1 <= v.shape[-1] <= 128))
     )
     if not use_gate_in_kernel and not allow_gate_off:
         raise ValueError("npu_chunk_kda_bwd: use_gate_in_kernel must be True.")

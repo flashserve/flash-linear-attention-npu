@@ -20,7 +20,6 @@ class DirectContributions {
     __aicore__ inline void Read(F dst,Matrix m,uint32_t row,uint32_t col,uint32_t rows,uint32_t cols,uint32_t pitch) {
         using namespace AscendC;
         GlobalTensor<float> gm;gm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(m.address));
-        if(!kv256_)gm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         DataCopyExtParams cp{uint16_t(rows),cols*4,(m.rowStride-cols)*4,(pitch-Pad8(cols))/8,0};
         DataCopyPadExtParams<float> pad{true,0,uint8_t(Pad8(cols)-cols),0.0f};
         DataCopyPad(dst,gm[uint64_t(row)*m.rowStride+col],cp,pad);
@@ -28,7 +27,6 @@ class DirectContributions {
     __aicore__ inline void Write(F src,Matrix m,uint32_t col,uint32_t rows,uint32_t cols,uint32_t pitch) {
         using namespace AscendC;
         GlobalTensor<float> gm;gm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(m.address));
-        if(!kv256_)gm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         DataCopyExtParams cp{uint16_t(rows),cols*4,(pitch-Pad8(cols))/8,(m.rowStride-cols)*4,0};
         DataCopyPad(gm[col],src,cp);
     }

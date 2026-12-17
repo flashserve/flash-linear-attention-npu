@@ -64,7 +64,6 @@ class Cube {
         if(protectedSlot_==8)protectedSlot_=slot;
         auto dst=resident_.Get<float>()[slot*8192];
         GlobalTensor<float> src;src.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(address));
-        if(!kv256_)src.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         DataCopy(dst,src,cp);
         residentTags_[slot]={address,cp.nValue,cp.dValue,cp.srcDValue,cp.dstNzC0Stride,true};
         return dst;
@@ -94,10 +93,6 @@ public:
         }
         inputs_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(inputs));
         results_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(results));
-        if(!kv256) {
-            inputs_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-            results_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-        }
         packets_ = packets;
         outputs_ = outputs;
         dynamic_=dynamic;
@@ -212,9 +207,9 @@ public:
             mm.m = m; mm.n = n; mm.k = kr;
             mm.cmatrixInitVal = begin == 0 && !accumulate;
             mm.kDirectionAlign = transposeA;
-            // Prevent L0C read-after-write hazard on Ascend 910B when accumulating
-            // into the same L0C buffer across small-M or multi-K Mmad instructions.
-            if (kv256_ && !mm.cmatrixInitVal) PipeBarrier<PIPE_M>();
+            // Prevent L0C read-after-write hazard on Ascend 910B/910_93 when accumulating
+            // into the same L0C buffer across small-M, publish=false->accumulate, or multi-K Mmad.
+            if (!mm.cmatrixInitVal) PipeBarrier<PIPE_M>();
             Mmad(c, a2, b2, mm);
             if(dynamic_)Set<HardEvent::M_MTE1>(l0Free_[slot]);
             else {Set<HardEvent::M_MTE1>(slot);Wait<HardEvent::M_MTE1>(slot);}
@@ -229,7 +224,6 @@ public:
         auto fp = FixpipeParamsV220(n, m, m, writeBack?direct->out.rowStride:n, false);
         if(writeBack) {
             GlobalTensor<float> dst;dst.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(direct->out.address));
-            if(!kv256_)dst.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
             Fixpipe<float,float,CFG_ROW_MAJOR>(dst[uint64_t(row)*direct->out.rowStride+col],c,fp);
         } else {
             Fixpipe<float, float, CFG_ROW_MAJOR>(results_[(transported_%BANKS) * RESULT_BANK_BYTES / 4], c, fp);

@@ -66,7 +66,6 @@ class MatrixVector {
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
         if(rows && cols) {
             GlobalTensor<float> src;src.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(view.address));
-            if(!kv256_)src.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
             DataCopyExtParams cp{uint16_t(rows),cols*4,(stride-cols)*4,(pc-Pad8(cols))/8,0};
             DataCopyPadExtParams<float> pad{true,0,uint8_t(Pad8(cols)-cols),0.0f};
             DataCopyPad(dst,src[uint64_t(row+begin)*stride+col],cp,pad);
@@ -85,10 +84,6 @@ public:
         prepare_=input_.Get<float>()[8192];
         inputs_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(input));
         results_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(result));
-        if(!kv256) {
-            inputs_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-            results_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-        }
         lane_=AscendC::GetSubBlockIdx();outputs_=outputs;
         dynamic_=dynamic;
         kv256_=kv256;
@@ -252,11 +247,9 @@ public:
         if(p.epilogue==Epilogue::ScaleLower)Muls(x,x,p.scale,t.mp*half);
         PipeBarrier<PIPE_V>();
         GlobalTensor<float> dst;dst.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(p.out.address));
-        if(!kv256_)dst.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         if(p.epilogue==Epilogue::Add && valid) {
             GlobalTensor<float> priorSource;
             priorSource.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(p.addSource?p.addSource:p.out.address));
-            if(!kv256_)priorSource.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
             auto old=previous_.Get<float>();
             DataCopyExtParams rd{uint16_t(t.m),valid*4,(p.out.rowStride-valid)*4,(half-Pad8(valid))/8,0};
             DataCopyPadExtParams<float> tail{true,0,uint8_t(Pad8(valid)-valid),0.0f};
@@ -301,7 +294,6 @@ public:
     __aicore__ inline void NegateOwnerDw(uint64_t address,uint32_t rows,uint32_t pitch) {
         using namespace AscendC;
         GlobalTensor<float> dw;dw.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(address));
-        if(!kv256_)dw.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         auto tile=result_.Get<float>();
         const DataCopyExtParams rd{uint16_t(rows),64*4,(pitch-64)*4,0,0};
         const DataCopyPadExtParams<float> pad{true,0,0,0.f};
@@ -324,10 +316,6 @@ public:
         GlobalTensor<float> da,value;
         da.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(daAddress));
         value.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(valueAddress));
-        if(!kv256_) {
-            da.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
-            value.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
-        }
         auto lhs=result_.Get<float>(),rhs=previous_.Get<float>();
         const DataCopyExtParams rd{uint16_t(rows),64*4,0,0,0};
         const DataCopyPadExtParams<float> pad{true,0,0,0.f};

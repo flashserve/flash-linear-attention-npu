@@ -233,8 +233,6 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
                            vRouteShape.GetDimNum() == qRouteShape.GetDimNum();
     const int64_t qRouteDim = validRank ? qRouteShape.GetDim(qRouteShape.GetDimNum() - 1) : -1;
     const int64_t vRouteDim = validRank ? vRouteShape.GetDim(vRouteShape.GetDimNum() - 1) : -1;
-    const bool hasBoundaryState =
-        initialStateOptional != nullptr || dhtOptional != nullptr || dh0OutOptional != nullptr;
     const bool hasFp16Input =
         v->GetDataType() == DataType::DT_FLOAT16 ||
         beta->GetDataType() == DataType::DT_FLOAT16 ||
@@ -248,7 +246,7 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
         (qRouteDim == 256 && vRouteDim == 256) ||
         IsSmallKdaShape(qRouteDim, vRouteDim) ||
         (qRouteDim == 64 && vRouteDim == 64) ||
-        (qRouteDim == 128 && vRouteDim == 128 && (hasBoundaryState || !useGateInKernel || hasFp16Input ||
+        (qRouteDim == 128 && vRouteDim == 128 && (!useGateInKernel || hasFp16Input ||
                                                          aqk->GetDataType() == DataType::DT_FLOAT ||
                                                          !safeGate || !aLogOptional || stateVFirst || grouped || !useExp2)));
     if (isGeneralRoute) {
@@ -290,13 +288,8 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
             "A2/A3 requires chunkSize=64, useExp2=true and stateVFirst=false");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (initialStateOptional != nullptr || dhtOptional != nullptr || dh0OutOptional != nullptr) {
-        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-            OP_NAME, "initialState,dht,dh0",
-            std::string(initialStateOptional != nullptr ? "initialState=present" : "initialState=absent") + "," +
-                (dhtOptional != nullptr ? "dht=present" : "dht=absent") + "," +
-                (dh0OutOptional != nullptr ? "dh0=present" : "dh0=absent"),
-            "initial_state/dht/dh0 are not supported");
+    if (dh0OutOptional != nullptr && initialStateOptional == nullptr) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "dh0", "present", "dh0 requires initial_state");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if ((cuSeqlensOptional == nullptr) != (chunkIndicesOptional == nullptr)) {
@@ -363,6 +356,23 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
         (packed ? MakeShape({T,H,128}) : MakeShape({B,T,H,128})) : token;
     const auto gateToken = packed ? MakeShape({T,H,128}) : MakeShape({B,T,H,128});
     const auto gateScalar = packed ? MakeShape({T,H}) : MakeShape({B,T,H});
+    const int64_t seqCount = variable ? static_cast<int64_t>(cuSeqlensOptional->Size()) - 1 : B;
+    const auto boundary = MakeShape({seqCount, H, 128, 128});
+    for (const auto *st : {initialStateOptional, dhtOptional, dh0OutOptional}) {
+        if (st != nullptr && !MatchesTensor(st, boundary, DataType::DT_FLOAT)) {
+            OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
+                OP_NAME, "initial_state/dht/dh0", ShapeDesc(st),
+                "requires contiguous FP32 [S,H,128,128]");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+    }
+    for (const auto *st : {initialStateOptional, dhtOptional}) {
+        if (st != nullptr && dh0OutOptional != nullptr &&
+            st->GetStorageAddr() == dh0OutOptional->GetStorageAddr()) {
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(OP_NAME, "dh0", "aliased", "dh0 must not alias input states");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+    }
     const auto betaShape = gateScalar;
     if (!(MatchesTensor(q, qRstdOptional ? token : externalToken, DataType::DT_BF16) &&
           MatchesTensor(k, kRstdOptional ? token : externalToken, DataType::DT_BF16) &&
@@ -542,7 +552,7 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
         return ACLNN_ERR_INNER_CREATE_EXECUTOR;
     }
     auto *ex = uniqueExecutor.get();
-    NormalizeOriginalShapes({q, k, v, beta, betaEffOptional, gk, aqk, akk, wOptional, qgOptional,
+    NormalizeOriginalShapes({initialStateOptional, dhtOptional, dh0OutOptional, q, k, v, beta, betaEffOptional, gk, aqk, akk, wOptional, qgOptional,
         kgOptional, vNewOptional, hOptional, dO, rawGOptional, aLogOptional,
         dtBiasOptional, qRstdOptional, kRstdOptional, dqOut, dkOut, dvOut, dbOut,
         dgOut, dAOutOptional, dBiasOutOptional});
@@ -608,7 +618,7 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
         }
         const auto forward = l0op::ChunkFwdH(
             BatchView(kg, packed, ex), BatchView(w, packed, ex), BatchView(u, packed, ex),
-            nullptr, BatchView(gk, packed, ex), nullptr, cuSeqlensOptional, chunkIndicesOptional,
+            nullptr, BatchView(gk, packed, ex), initialStateOptional, cuSeqlensOptional, chunkIndicesOptional,
             false, chunkSize, true, useExp2, stateVFirst,
             BatchView(h, packed, ex), BatchView(vNew, packed, ex), nullptr, ex);
         if (!(forward[0] && forward[1])) {
@@ -644,8 +654,8 @@ extern "C" aclnnStatus aclnnChunkKdaBwdGetWorkspaceSize(
     const auto scan = l0op::ChunkGatedDeltaRuleBwdDhu(
         BatchView(qg, packed, ex), BatchView(kg, packed, ex), BatchView(w, packed, ex),
         BatchView(dOHead, packed, ex), BatchView(dvLocal, packed, ex), nullptr,
-        BatchView(gk, packed, ex), nullptr, nullptr, cuSeqlensOptional, chunkIndicesOptional,
-        scale, chunkSize, useExp2, false, BatchView(dh, packed, ex), nullptr,
+        BatchView(gk, packed, ex), initialStateOptional, dhtOptional, cuSeqlensOptional, chunkIndicesOptional,
+        scale, chunkSize, useExp2, false, BatchView(dh, packed, ex), dh0OutOptional,
         BatchView(dvScan, packed, ex), ex);
     if (!(scan[0] && scan[2])) {
         OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: scan[0] && scan[2] failed", __func__);
