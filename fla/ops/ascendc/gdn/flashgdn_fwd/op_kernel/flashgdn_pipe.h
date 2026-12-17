@@ -233,6 +233,46 @@ struct Plan {
             serial += chunks;
         }
     }
+#if defined(__DAV_C220_VEC__)
+    // 两条递推流共享五个生产者。各流继续使用自己的序号、记录槽及代次。
+    __aicore__ inline void ProcessPair(PrepareVec &kernel, uint32_t id)
+    {
+        kernel.Init();
+        const uint32_t pairs = states / 2;
+        const uint32_t cid = id % pairs;
+        uint32_t rank = id / pairs;
+        uint32_t serial0 = 0, serial1 = 0;
+        for (uint64_t ch = cid; ch < chains; ch += states) {
+            const uint64_t peer = ch + pairs;
+            const uint32_t s0 = ch / hv, s1 = peer / hv;
+            const uint32_t h0 = ch % hv, h1 = peer % hv;
+            const uint32_t start0 = Begin(s0), len0 = Length(s0);
+            const uint32_t start1 = peer < chains ? Begin(s1) : 0;
+            const uint32_t len1 = peer < chains ? Length(s1) : 0;
+            const uint32_t n0 = (len0 + 31) / 32, n1 = (len1 + 31) / 32;
+            const uint32_t common = n0 < n1 ? n0 : n1;
+            // 公共段交错下发，长链剩余块连续分给五个生产者。跨链保留轮次。
+            for (; rank < n0 + n1; rank += 5) {
+                const bool paired = rank < 2 * common;
+                const bool second = paired ? (rank & 1U) != 0 : n1 > n0;
+                const uint32_t c = paired ? rank / 2 : rank - common;
+                Job j{};
+                Bind(j, second ? s1 : s0, second ? h1 : h0, second ? start1 : start0,
+                     second ? len1 : len0, c);
+                const uint32_t pos = (second ? serial1 : serial0) + c;
+                const uint32_t slot = (second ? cid + pairs : cid) * DEPTH + pos % DEPTH;
+                j.epoch = pos / DEPTH + 1;
+                j.rec = records + uint64_t(slot) * RECORD;
+                j.flag = flags + slot * 3 * LINE;
+                if (j.epoch > 1) Wait(j.flag + 2 * LINE, j.epoch - 1);
+                kernel.Run(j);
+            }
+            rank -= n0 + n1;
+            serial0 += n0;
+            serial1 += n1;
+        }
+    }
+#endif
     __aicore__ inline void Run()
     {
         const uint32_t id = AscendC::GetBlockIdx();
@@ -250,8 +290,12 @@ struct Plan {
         }
 #elif defined(__DAV_C220_VEC__)
         PrepareVec kernel;
-        const uint32_t cid = id % states;
-        Process<PrepareVec, true>(kernel, cid, id / states, (2 * total + states - 1 - cid) / states);
+        if (states * 5 == total * 4) {
+            ProcessPair(kernel, id);
+        } else {
+            const uint32_t cid = id % states;
+            Process<PrepareVec, true>(kernel, cid, id / states, (2 * total + states - 1 - cid) / states);
+        }
 #endif
         AscendC::PipeBarrier<PIPE_ALL>();
     }
