@@ -429,3 +429,20 @@ def test_chunk_gated_delta_rule_bwd_dhu_gva_smoke():
 
     assert dh_npu.shape == dh_golden.shape
     assert dv2_npu.shape == dv2_golden.shape
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("key_gate", [False, True])
+@pytest.mark.parametrize("state_v_first", [False, True])
+def test_dhu_gates_and_states(gdn_inputs, dtype, key_gate, state_v_first):
+    rand, compare = gdn_inputs
+    q, k = (rand(1, 2, 131, 128, dtype=dtype) for _ in range(2))
+    w = rand(1, 4, 131, 128, dtype=dtype)
+    d_o, dv = (rand(1, 4, 131, 256, dtype=dtype) for _ in range(2))
+    gate = ({"gK": rand(*w.shape, dtype=dtype)} if key_gate
+            else {"g": rand(1, 4, 131, dtype=torch.float32)})
+    tail = (256, 128) if state_v_first else (128, 256)
+    h0, dht = (rand(2, 4, *tail, dtype=dtype) for _ in range(2))
+    compare("chunk_gated_delta_rule_bwd_dhu", q, k, w, d_o, dv, 128 ** -0.5, 128, **gate,
+            h0=h0, dht=dht, cu_seqlens=[0, 2, 131], chunk_indices=[0, 0, 1, 0, 1, 1],
+            transpose_state_layout=state_v_first, use_exp2=key_gate)

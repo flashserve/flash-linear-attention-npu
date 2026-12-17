@@ -358,8 +358,14 @@ private:
             return ge::GRAPH_FAILED;
         }
         if (ctx_.gDataType != ge::DT_FLOAT && ctx_.gDataType != ctx_.qDataType) {
+#ifdef TORCH_MODE
+            // CANN's TypeUtils returns a string with the GE ABI, which can differ from PyTorch's.
+            const auto gateType = std::to_string(static_cast<int>(ctx_.gDataType));
+#else
+            const auto gateType = ge::TypeUtils::DataTypeToSerialString(ctx_.gDataType);
+#endif
             OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
-                ctx_.nodeName, "g/gk", ge::TypeUtils::DataTypeToSerialString(ctx_.gDataType),
+                ctx_.nodeName, "g/gk", gateType,
                 "the dtype of g or gk must be float32 or match q and k");
             return ge::GRAPH_FAILED;
         }
@@ -644,11 +650,13 @@ private:
             static_cast<uint64_t>(tiling_.workspaceElemsPerSubBlock) * qSize;
         workspaceSize_ = ctx_.sysWorkspaceSize + static_cast<size_t>(userWorkspaceBytes);
 
+#ifndef TORCH_MODE
         using namespace GDN;
         tilingKey_ = GET_TPL_TILING_KEY(
             static_cast<uint64_t>(DtypeKey(ctx_.qDataType)), static_cast<uint64_t>(DtypeKey(ctx_.gDataType)),
             static_cast<uint64_t>(tiling_.V), static_cast<uint64_t>(ctx_.hasGk ? 1 : 0),
             static_cast<uint64_t>(doTokenMajor_ ? 1 : 0));
+#endif
         return ge::GRAPH_SUCCESS;
     }
 

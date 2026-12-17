@@ -38,17 +38,20 @@ macro(add_sources ARGS)
 
     message(STATUS "CMAKE_CURRENT_SOURCE_DIR = ${CMAKE_CURRENT_SOURCE_DIR}")
 
-    # get parent dir name as OP_NAME
-    get_filename_component(PARENT_DIR ${CMAKE_CURRENT_SOURCE_DIR} DIRECTORY)
-    get_filename_component(OP_NAME ${PARENT_DIR} NAME)
+    if(${ARGC} EQUAL 2)
+        set(OP_NAME "${ARGV1}")
+        set(SOURCE_FILES "${OP_NAME}/${OP_NAME}.cpp")
+    else()
+        get_filename_component(PARENT_DIR ${CMAKE_CURRENT_SOURCE_DIR} DIRECTORY)
+        get_filename_component(OP_NAME ${PARENT_DIR} NAME)
+        file(GLOB_RECURSE SOURCE_FILES RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp)
+    endif()
     message(STATUS "OP_NAME: ${OP_NAME}")
 
     # get compile flags for current op
     set(COMPILE_FLAGS "${ARGS} -xasc ")
     message(STATUS "COMPILE FLAGS: ${COMPILE_FLAGS}")
 
-    # recursively get source files
-    file(GLOB_RECURSE SOURCE_FILES RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp)
     message(STATUS "SOURCE FILES: ${SOURCE_FILES}")
     if(SOURCE_FILES STREQUAL "")
         message(FATAL_ERROR "No source files found in ${CMAKE_CURRENT_SOURCE_DIR}")
