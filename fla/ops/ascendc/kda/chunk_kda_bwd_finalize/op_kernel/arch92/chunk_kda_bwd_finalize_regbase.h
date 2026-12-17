@@ -389,10 +389,13 @@ __simd_vf__ inline void FinalizeStage3VF(__ubuf__ float *dkState, __ubuf__ float
     RegTensor<float> last1;
     FinalizeLoadPair(last0, last1, gkLast);
 
-    uint16_t row = 0;
-    for (; row + 1 < rows; row += 2) {
+    // Interleave independent operations from two rows; handle an odd tail separately.
+    for (uint16_t pair = 0; pair < FinalizeLoopBound(rows / 2, 16); ++pair) {
+        if (2U * pair + 1U >= rows)
+            continue;
+        const uint16_t row = static_cast<uint16_t>(2U * pair);
         const uint32_t offA = static_cast<uint32_t>(row) * KDA_FINALIZE_DIM;
-        const uint32_t offB = static_cast<uint32_t>(row + 1) * KDA_FINALIZE_DIM;
+        const uint32_t offB = static_cast<uint32_t>(row + 1U) * KDA_FINALIZE_DIM;
 
         RegTensor<float> gA0, gA1, gB0, gB1;
         RegTensor<float> stA0, stA1, stB0, stB1;
@@ -491,8 +494,9 @@ __simd_vf__ inline void FinalizeStage3VF(__ubuf__ float *dkState, __ubuf__ float
         FinalizeStorePair(dqRaw + offA, dqA0, dqA1, fpMask);
         FinalizeStorePair(dqRaw + offB, dqB0, dqB1, fpMask);
     }
-    for (; row < rows; ++row) {
-        const uint32_t rowOffset = static_cast<uint32_t>(row) * KDA_FINALIZE_DIM;
+    const uint16_t tailRow = static_cast<uint16_t>(rows & ~1U);
+    if (tailRow < rows) {
+        const uint32_t rowOffset = static_cast<uint32_t>(tailRow) * KDA_FINALIZE_DIM;
         RegTensor<float> g0, g1, decay0, decay1, state0, state1;
         FinalizeLoadPair(g0, g1, gk + rowOffset);
         Sub(decay0, last0, g0, fpMask);
@@ -511,9 +515,9 @@ __simd_vf__ inline void FinalizeStage3VF(__ubuf__ float *dkState, __ubuf__ float
         RegTensor<bfloat16_t> betaBf;
         RegTensor<float> betaFp;
         if constexpr (AscendC::IsSameType<BetaT, float>::value) {
-            FinalizeLoadIn<float, true>(betaFp, beta + row);
+            FinalizeLoadIn<float, true>(betaFp, beta + tailRow);
         } else {
-            FinalizeLoadIn<bfloat16_t, true>(betaBf, beta + row);
+            FinalizeLoadIn<bfloat16_t, true>(betaBf, beta + tailRow);
             Cast<float, bfloat16_t, ctHalf2Fp32Zero>(betaFp, betaBf, bfMask);
         }
         RegTensor<float> dv0, dv1;
@@ -531,7 +535,7 @@ __simd_vf__ inline void FinalizeStage3VF(__ubuf__ float *dkState, __ubuf__ float
         Mul(v1, v1, dvb1, fpMask);
         Add(product, v0, v1, fpMask);
         ReduceSum(sum, product, fpMask);
-        DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(dbV + row, sum, fpMask);
+        DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(dbV + tailRow, sum, fpMask);
 
         RegTensor<float> exp0, exp1;
         Muls(exp0, g0, KDA_FINALIZE_LN2, fpMask);
