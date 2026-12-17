@@ -63,7 +63,7 @@ for attempt in {1..20}; do
     candidates=$(bash ci/detect_npu.sh --candidates)
     for id in $candidates; do
         limited=false
-        if [[ "$RUNNER_NAME" == fla-npu-a2-179-176-3-3 || "$RUNNER_NAME" == fla-npu-a2-179-176-2-3 ]]; then
+        if [[ "$RUNNER_NAME" == fla-npu-a2-179-176-3-3 ]]; then
             [[ "$id" == 3 || "$id" == 4 ]] || continue
             limited=true
         fi

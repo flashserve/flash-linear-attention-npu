@@ -136,8 +136,7 @@ if (( $2 == 3 || $2 == 4 )); then echo NPU_SELECTED_HEALTH=Warning; else echo NP
             stub = self.root / name
             stub.write_text("#!/bin/bash\n" + body + "\n")
             stub.chmod(0o755)
-        for host, expected in (("fla-npu-a2-179-176-3-3", ["3"]),
-                               ("fla-npu-a2-179-176-2-3", ["3"]), ("manual-arm", ["0", "1"])):
+        for host, expected in (("fla-npu-a2-179-176-3-3", ["3"]), ("manual-arm", ["0", "1"])):
             env = dict(os.environ, RUNNER_NAME=host, DAILY_ARCH="arm", GITHUB_RUN_ID="1",
                        REPORTS=str(self.root / host), CI_CACHE_ROOT=str(self.root),
                        CI_NPU_LOCK_DIR=str(self.root), PATH=f"{self.root}:{os.environ['PATH']}")

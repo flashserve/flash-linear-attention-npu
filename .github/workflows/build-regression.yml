@@ -56,16 +56,14 @@ jobs:
     env:
       PLAN_JSON: ${{ needs.plan.outputs.plan }}
       DAILY_ARCH: ${{ matrix.arch }}
+      EXPECTED_RUNNER: ${{ matrix.runner }}
       REPORTS: ${{ inputs.channel }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.platform }}
     steps:
       - name: Check the pinned runner and attempt
         env:
-          EXPECTED_RUNNER: ${{ matrix.runner }}
-          PREVIOUS_RUNNER: ${{ matrix.previous_runner }}
           ATTEMPT: ${{ needs.plan.outputs.attempt }}
         run: |
-          [[ "$ATTEMPT" == "$GITHUB_RUN_ATTEMPT" && ( "$RUNNER_NAME" == "$EXPECTED_RUNNER" ||
-             ( -n "$PREVIOUS_RUNNER" && "$RUNNER_NAME" == "$PREVIOUS_RUNNER" ) ) ]] || {
+          [[ "$RUNNER_NAME" == "$EXPECTED_RUNNER" && "$ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] || {
             echo "::error::Runner or build attempt changed. Re-run all jobs."
             exit 1
           }

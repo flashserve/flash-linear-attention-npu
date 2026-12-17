@@ -26,8 +26,6 @@ DEFAULT_RUNNERS = {
     "arm": "fla-npu-a2-179-176-3-3",
     "x86": "fla-npu-a5-179-228-2-2",
 }
-# This A2 host changed IP before its runner registration could be renamed.
-PREVIOUS_RUNNERS = {"arm": "fla-npu-a2-179-176-2-3"}
 
 
 def is_formal_release(release: dict, branch: str) -> bool:
@@ -294,7 +292,7 @@ def build_matrix(plan):
     if not validate_plan(plan):
         raise ValueError("No branches to build")
     return {"include": [
-        dict(arch=arch, runner=runner, previous_runner=PREVIOUS_RUNNERS.get(arch, ""), platform=TARGETS[arch][1],
+        dict(arch=arch, runner=runner, platform=TARGETS[arch][1],
              cpu="ARM64" if arch == "arm" else "X64")
         for arch, runner in DEFAULT_RUNNERS.items()
     ]}
