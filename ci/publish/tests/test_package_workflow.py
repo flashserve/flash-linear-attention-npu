@@ -109,6 +109,7 @@ class TriggerTests(unittest.TestCase):
             self.assertEqual(caller["on"], triggers)
             job, = caller["jobs"].values()
             self.assertEqual(job["uses"], "./.github/workflows/build-regression.yml")
+            self.assertEqual(job.get("secrets"), "inherit", name)
             self.assertEqual(job["with"], {"channel": channel})
             self.assertIn(switch, job["if"])
             self.assertIn("github.ref == 'refs/heads/main'", job["if"])

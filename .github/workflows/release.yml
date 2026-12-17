@@ -13,5 +13,6 @@ jobs:
       github.ref == 'refs/heads/main' &&
       github.event_name == 'workflow_dispatch' && vars.RELEASE_ENABLED == 'true'
     uses: ./.github/workflows/build-regression.yml
+    secrets: inherit
     with:
       channel: release
