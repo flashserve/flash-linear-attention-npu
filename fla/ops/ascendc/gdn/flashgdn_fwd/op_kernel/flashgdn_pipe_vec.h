@@ -259,12 +259,23 @@ struct PrepareVec {
         LoadScalar(j.beta, j.betaStride, BPad, valid);
         auto prefix = Ub<float>(Prefix, 256);
         auto gpad = Ub<float>(GPad, 256);
-        Adds(prefix, gpad, 0.0f, 8);
+        // LoadScalar 已等待 MTE2_V，两个槽在各级间轮转，源和目的整槽分离。
+        // 每行 8 个 FP32；尾行沿用 LoadScalar 的零填充，各级覆盖全部 32 行。
+        Adds(prefix, gpad, 0.0f, 8); // shift 1
+        Add(prefix[8], gpad[8], gpad, 248);
         PipeBarrier<PIPE_V>();
-        for (uint32_t row = 1; row < 32; ++row) {
-            Add(prefix[row * 8], prefix[(row - 1) * 8], gpad[row * 8], 8);
-            PipeBarrier<PIPE_V>();
-        }
+        Adds(gpad, prefix, 0.0f, 16); // shift 2
+        Add(gpad[16], prefix[16], prefix, 240);
+        PipeBarrier<PIPE_V>();
+        Adds(prefix, gpad, 0.0f, 32); // shift 4
+        Add(prefix[32], gpad[32], gpad, 224);
+        PipeBarrier<PIPE_V>();
+        Adds(gpad, prefix, 0.0f, 64); // shift 8
+        Add(gpad[64], prefix[64], prefix, 192);
+        PipeBarrier<PIPE_V>();
+        Adds(prefix, gpad, 0.0f, 128); // shift 16
+        Add(prefix[128], gpad[128], gpad, 128);
+        PipeBarrier<PIPE_V>();
         Gather(Ub<float>(G, 32), prefix, Ub<uint32_t>(TokenIndex, 32), 0, 32);
         Gather(Ub<float>(Beta, 32), Ub<float>(BPad, 256), Ub<uint32_t>(TokenIndex, 32), 0, 32);
         PipeBarrier<PIPE_V>();
