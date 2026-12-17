@@ -1984,6 +1984,9 @@ def _kda_fwd_gate_reset_split(options):
     return tuple(res)
 
 
+_KDA_RESET_CHECKED = [False]
+
+
 def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
                       layout="BSND", initial_state=None,
                       output_final_state=False, cu_seqlens=None,
@@ -2100,7 +2103,12 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
                     sh = list(orig_aux.shape)
                     sh[head_t_axis] = valid_t
                     sub_opts[name] = torch.empty(sh, dtype=orig_aux.dtype, device=orig_aux.device)
-            res = list(npu_chunk_kda_fwd(**sub_opts))
+            prev_rc = _KDA_RESET_CHECKED[0]
+            _KDA_RESET_CHECKED[0] = True
+            try:
+                res = list(npu_chunk_kda_fwd(**sub_opts))
+            finally:
+                _KDA_RESET_CHECKED[0] = prev_rc
             res[0] = _kda_zero_pad_axis(res[0], t_axis, t_buf)
             for idx_i in range(2, 10):
                 res[idx_i] = _kda_zero_pad_axis(res[idx_i], head_t_axis, t_buf)
@@ -2114,7 +2122,7 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
             res[-1] = initial_state
             return tuple(res)
     # Step 3: FP32 dense gate = -inf hard reset via synthetic varlen split.
-    if (not use_gate_in_kernel and cu_seqlens is None and layout == "BSND"
+    if (not _KDA_RESET_CHECKED[0] and not use_gate_in_kernel and cu_seqlens is None and layout == "BSND"
             and isinstance(q, torch.Tensor) and isinstance(g, torch.Tensor)
             and q.ndim == 4 and g.dtype == torch.float32
             and _is_kda_bwd_arch22(q) and bool(torch.isneginf(g).any().item())):
@@ -2222,7 +2230,12 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale=None, chunk_size=64, *,
                 q_rstd_out=_alloc_rstd(q_rstd_out),
                 k_rstd_out=_alloc_rstd(k_rstd_out),
             )
-            res = list(npu_chunk_kda_fwd(**sub_opts))
+            prev_rc = _KDA_RESET_CHECKED[0]
+            _KDA_RESET_CHECKED[0] = True
+            try:
+                res = list(npu_chunk_kda_fwd(**sub_opts))
+            finally:
+                _KDA_RESET_CHECKED[0] = prev_rc
             if vd != target:
                 res[0] = None if res[0] is None else res[0][..., :vd].contiguous()
                 for idx_i in (6, 9):
@@ -3311,7 +3324,12 @@ def _kda_bwd_arch22_launch(args, optimized=False):
                 sub[name] = _kda_slice_axis(args.get(name), tok_t_axis, valid_t)
             for name in ("gk", "Aqk", "Akk", "w", "qg", "kg", "v_new", "q_rstd", "k_rstd", "beta_eff"):
                 sub[name] = _kda_slice_axis(args.get(name), head_t_axis, valid_t)
-            dq, dk, dv, db, dg, dh0, dA, dbias = _kda_bwd_arch22_launch(sub, optimized=optimized)
+            prev_rc = _KDA_RESET_CHECKED[0]
+            _KDA_RESET_CHECKED[0] = True
+            try:
+                dq, dk, dv, db, dg, dh0, dA, dbias = _kda_bwd_arch22_launch(sub, optimized=optimized)
+            finally:
+                _KDA_RESET_CHECKED[0] = prev_rc
             dq = _kda_zero_pad_axis(dq, qkv_t_axis, t_buf)
             dk = _kda_zero_pad_axis(dk, qkv_t_axis, t_buf)
             dv = _kda_zero_pad_axis(dv, qkv_t_axis, t_buf)
@@ -3325,7 +3343,7 @@ def _kda_bwd_arch22_launch(args, optimized=False):
 
     # Step 3: Stateless FP32 gate = -inf hard reset reconstruction from gk.
     gk_t = args.get("gk")
-    if (not optimized and cu_in is None
+    if (not _KDA_RESET_CHECKED[0] and not optimized and cu_in is None
             and not bool(args.get("use_gate_in_kernel", True))
             and isinstance(gk_t, torch.Tensor) and gk_t.ndim == 4
             and gk_t.dtype == torch.float32
@@ -3496,7 +3514,12 @@ def _kda_bwd_arch22_launch(args, optimized=False):
                 for name in ("h", "initial_state", "dht"):
                     if sub.get(name) is not None:
                         sub[name] = pad(sub[name], (0, target - cols, 0, target - rows))
-            dq, dk, dv, db, dg, dh0, dA, dbias = _kda_bwd_arch22_launch(sub, optimized=optimized)
+            prev_rc = _KDA_RESET_CHECKED[0]
+            _KDA_RESET_CHECKED[0] = True
+            try:
+                dq, dk, dv, db, dg, dh0, dA, dbias = _kda_bwd_arch22_launch(sub, optimized=optimized)
+            finally:
+                _KDA_RESET_CHECKED[0] = prev_rc
             if kd != target:
                 if g_rep == 1:
                     dq = None if dq is None else dq[..., :kd].contiguous()
