@@ -160,7 +160,8 @@ struct StateCube {
         Release(j);
 
         Fence<AscendC::HardEvent::FIX_M>();
-        Multiply(32 * KB, 24 * KB, 32 * KB, 32, 32, true);
+        // 保留 32 KiB 处的 FP32 Corr，原地累加 (A-I) * BF16(Corr)。
+        Multiply(32 * KB, 24 * KB, 32 * KB, 32, 32, false);
         Fence<AscendC::HardEvent::M_FIX>();
         StoreNz(40 * KB, 32 * KB, 32);
         Fence<AscendC::HardEvent::FIX_MTE1>();

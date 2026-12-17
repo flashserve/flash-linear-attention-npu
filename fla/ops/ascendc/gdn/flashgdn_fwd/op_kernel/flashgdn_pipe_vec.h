@@ -219,7 +219,7 @@ struct PrepareVec {
             first += (31 - k + 7) & ~7u;
             PipeBarrier<PIPE_V>();
         }
-        if (valid != 0) Add(x, x, Ub<float>(Eye, 1024), valid * 32);
+        // 只交付 A-I，单位对角项由 Cube 中保留的 FP32 Corr 提供。
         if (valid < 32) Duplicate(x[valid * 32], 0.0f, (32 - valid) * 32);
         PipeBarrier<PIPE_V>();
     }
