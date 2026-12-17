@@ -32,6 +32,7 @@ using fla_npu_stable::stable::meta_of;
 using fla_npu_stable::stable::nd_optional_tensor;
 using fla_npu_stable::stable::nd_out_tensor;
 using fla_npu_stable::stable::nd_tensor;
+using fla_npu_stable::stable::nd_optional_tensor;
 using fla_npu_stable::stable::optional_tensor;
 using fla_npu_stable::stable::out_tensor;
 using fla_npu_stable::stable::scalar;
@@ -80,7 +81,7 @@ run_npu_chunk_kda_bwd_recompute(
   FLA_STABLE_EXEC("aclnnChunkKdaBwdRecompute", v_meta, stream,
                   tensor(meta_of(q)), tensor(meta_of(k)), tensor(v_meta),
                   tensor(g_meta), tensor(meta_of(beta)), tensor(meta_of(a)),
-                  optional_tensor(A_log), optional_tensor(dt_bias),
+                  nd_optional_tensor(A_log), nd_optional_tensor(dt_bias),
                   int_array(cu_seqlens), int_array(chunk_indices),
                   scalar(chunk_size), scalar(use_exp2), scalar(lower_bound),
                   cstr(kChunkKdaBwdRecomputeLayoutNames, input_layout),

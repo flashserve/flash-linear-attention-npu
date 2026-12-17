@@ -1,0 +1,55 @@
+"""Device-side single-kernel static chunk index builder for NPU Graph mode."""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _prepare_chunk_indices_static_kernel(
+    cu_seqlens,
+    chunk_indices,
+    chunk_offsets,
+    N: tl.constexpr,
+    CHUNK_SIZE: tl.constexpr,
+    NT_MAX: tl.constexpr,
+):
+    acc = 0
+    tl.store(chunk_offsets + 0, acc)
+    for i_n in range(N):
+        bos = tl.load(cu_seqlens + i_n).to(tl.int32)
+        eos = tl.load(cu_seqlens + i_n + 1).to(tl.int32)
+        length = eos - bos
+        n_chunks = (length + CHUNK_SIZE - 1) // CHUNK_SIZE
+        for i_t in range(n_chunks):
+            slot = acc + i_t
+            if slot < NT_MAX:
+                tl.store(chunk_indices + slot * 2, i_n)
+                tl.store(chunk_indices + slot * 2 + 1, i_t)
+        acc = acc + n_chunks
+        tl.store(chunk_offsets + i_n + 1, acc)
+    for slot in range(acc, NT_MAX):
+        tl.store(chunk_indices + slot * 2, -1)
+        tl.store(chunk_indices + slot * 2 + 1, 0)
+
+
+def prepare_chunk_indices_static_fast(
+    cu_seqlens: torch.LongTensor,
+    chunk_size: int,
+    nt_max: int,
+) -> tuple[torch.LongTensor, torch.LongTensor]:
+    """Single-launch device-side replacement for ``prepare_chunk_indices_static``."""
+    n_seqs = int(cu_seqlens.shape[0]) - 1
+    chunk_indices = torch.empty((nt_max, 2), dtype=cu_seqlens.dtype, device=cu_seqlens.device)
+    chunk_offsets = torch.empty((n_seqs + 1,), dtype=cu_seqlens.dtype, device=cu_seqlens.device)
+    _prepare_chunk_indices_static_kernel[(1,)](
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
+        N=n_seqs,
+        CHUNK_SIZE=int(chunk_size),
+        NT_MAX=int(nt_max),
+    )
+    return chunk_indices, chunk_offsets
