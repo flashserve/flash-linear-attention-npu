@@ -11,8 +11,9 @@
 
 recursive_add_subdirectory()
 
-# Build the shared stages independently on each supported platform.
-set(GDN_BWD_STAGES chunk_fwd_h chunk_gated_delta_rule_bwd_dhu)
+# Compile the same sources standalone or as the four stages of the composite.
+set(GDN_BWD_STAGES chunk_gdn_bwd_intra chunk_fwd_h chunk_gated_delta_rule_bwd_dhu
+                   chunk_gated_delta_rule_bwd_finalize)
 if(NPU_ARCH MATCHES "^(ascend910b|ascend910_93)$")
     set(GDN_ARCH dav-2201)
 elseif(NPU_ARCH STREQUAL "ascend950")
@@ -20,11 +21,12 @@ elseif(NPU_ARCH STREQUAL "ascend950")
 else()
     return()
 endif()
-foreach(op IN LISTS GDN_BWD_STAGES)
-    if(NOT FAST_KERNEL_OP_NAME OR FAST_KERNEL_OP_NAME STREQUAL op)
+foreach(op IN LISTS GDN_BWD_STAGES ITEMS chunk_gated_delta_rule_bwd)
+    if(NOT FAST_KERNEL_OP_NAME OR FAST_KERNEL_OP_NAME STREQUAL "chunk_gated_delta_rule_bwd"
+       OR FAST_KERNEL_OP_NAME STREQUAL op)
         set(flags "--npu-arch=${GDN_ARCH} --cce-auto-sync=off")
-        # DHU also disables the end-of-kernel dcache flush on A5.
-        if(NPU_ARCH STREQUAL "ascend950" AND op STREQUAL "chunk_gated_delta_rule_bwd_dhu")
+        # DHU and Finalize also disable the end-of-kernel dcache flush on A5.
+        if(NPU_ARCH STREQUAL "ascend950" AND op MATCHES "_bwd_(dhu|finalize)$")
             string(APPEND flags " --cce-no-dcache-flush")
         endif()
         add_sources("${flags}" ${op})

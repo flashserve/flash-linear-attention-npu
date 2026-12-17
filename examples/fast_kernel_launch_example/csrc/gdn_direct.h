@@ -54,7 +54,7 @@ inline bool GateType(const Tensor &tensor, const Tensor &base)
     return tensor.scalar_type() == at::kFloat || tensor.scalar_type() == base.scalar_type();
 }
 
-enum class Chunks { Ordered, Padded };
+enum class Chunks { Ordered, Padded, Permuted, Subset };
 
 struct Shape {
     int64_t b, hk, hv, t, v, chunk, sequences, chunks;
@@ -107,8 +107,29 @@ struct Shape {
             return;
         }
         const auto first = metadata.begin() + cu->size();
-        TORCH_CHECK(indices->size() == 2 * chunks && std::equal(indices->begin(), indices->end(), first),
+        if (indices->size() == 2 * chunks && std::equal(indices->begin(), indices->end(), first)) {
+            return;
+        }
+        TORCH_CHECK(mode == Chunks::Permuted || mode == Chunks::Subset,
                     "chunk_indices must be in sequence-major order");
+        // Intra and Finalize index independent chunks. Preserve the caller's order for h and dh.
+        TORCH_CHECK(indices->size() % 2 == 0 && (mode == Chunks::Subset || indices->size() == 2 * chunks),
+                    "invalid chunk_indices length");
+        std::vector<int64_t> offsets(sequences + 1);
+        for (int64_t i = 0; i < sequences; ++i) {
+            offsets[i + 1] = offsets[i] + counts[i];
+        }
+        std::vector<bool> seen(chunks);
+        for (size_t i = 0; i < indices->size(); i += 2) {
+            const int64_t seq = (*indices)[i], local = (*indices)[i + 1];
+            TORCH_CHECK(seq >= 0 && seq < sequences && local >= 0 && local < counts[seq], "invalid chunk index");
+            const auto id = offsets[seq] + local;
+            TORCH_CHECK(!seen[id], "duplicate chunk index");
+            seen[id] = true;
+        }
+        metadata.erase(first, metadata.end());
+        metadata.insert(metadata.end(), indices->begin(), indices->end());
+        chunks = indices->size() / 2;
     }
 };
 
@@ -188,6 +209,10 @@ inline void Dispatch(bool flag, F f)
     }
 }
 
+Stage Intra(const Shape &s, const Platform &p, const Tensor &q, const Tensor &k, const Tensor &v,
+            const Tensor &g, const Tensor &beta, const Tensor &a, const Tensor &dO,
+            const Tensor &w, const Tensor &u, const Tensor &dvLocal, float scale, bool useExp2);
+
 Stage FwdH(Shape &s, const Platform &platform, const Tensor &k, const Tensor &w, const Tensor &u,
            const Tensor &gate, const Tensor &initial, const Tensor &h, const Tensor &vNew,
            const Tensor &final, bool useExp2, bool stateVFirst);
@@ -195,5 +220,17 @@ Stage FwdH(Shape &s, const Platform &platform, const Tensor &k, const Tensor &w,
 Stage Dhu(const Shape &s, const Platform &platform, const Tensor &q, const Tensor &k, const Tensor &w,
           const Tensor &dO, const Tensor &dv, const Tensor &gate, const Tensor &dht,
           const Tensor &dh, const Tensor &dh0, const Tensor &dv2, float scale, bool useExp2, bool stateVFirst);
+
+struct FinalizeInputs {
+    Tensor q, k, v, vNew, dO, du, g, beta, h, dh, a;
+    Tensor qRstd, kRstd, betaRaw;
+};
+
+struct Gradients {
+    Tensor dq, dk, dv, dBeta, dG;
+};
+
+Stage Finalize(const Shape &s, const Platform &p, const FinalizeInputs &in, const Gradients &out,
+               float scale, bool norm, bool sigmoid, bool stateVFirst, bool useExp2);
 
 } // namespace ascend_ops::gdn
