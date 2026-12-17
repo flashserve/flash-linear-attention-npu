@@ -2,15 +2,19 @@
  * Copyright (c) 2026 Tianjin University, Ltd.
  * Licensed under the BSD 3-Clause License.
  */
-// Use CANN's graph types before torch_npu's bundled ACL headers.
-#include "graph/ge_error_codes.h"
-#include "../chunk_gated_delta_rule_bwd/chunk_gated_delta_rule_bwd_direct.h"
-// The shared host tiling processor is written for the aclnn build.
-// Include it without TORCH_MODE, then restore the example host compiler mode.
+// Parse host tiling before kernel_operator.h introduces the device printf overload.
+#include "op_common/log/log.h"
 #pragma push_macro("TORCH_MODE")
 #undef TORCH_MODE
+// GE and PyTorch may use different std::string ABIs. Keep the dtype check and
+// its diagnostic without calling GE's string-returning formatter from torch.
+#pragma push_macro("OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON")
+#undef OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON
+#define OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(node, names, types, reason) OP_LOGE(node, "%s: %s", names, reason)
 #include "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_host/op_tiling/chunk_gated_delta_rule_bwd_dhu_tiling_processor.h"
+#pragma pop_macro("OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON")
 #pragma pop_macro("TORCH_MODE")
+#include "../chunk_gated_delta_rule_bwd/chunk_gated_delta_rule_bwd_direct.h"
 #include "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/chunk_gated_delta_rule_bwd_dhu.cpp"
 
 namespace ascend_ops::gdn {

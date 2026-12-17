@@ -28,18 +28,24 @@ def _assert_cpu_reference(spec):
         use_exp2=bool(spec.get("use_gk", False)),
         transpose_state_layout=bool(spec.get("state_v_first", False)),
     )
+    _check_outputs(actual, expected, inputs["q"].dtype)
+
+
+def _check_outputs(actual, expected, dtype):
     assert len(actual) == len(expected) == 3
     for result, reference in zip(actual, expected):
         if reference is None:
             assert result is None
         else:
-            torch.testing.assert_close(result.cpu(), reference, rtol=2e-2, atol=2e-2)
+            assert result.dtype == dtype
+            torch.testing.assert_close(result.cpu().float(), reference.float(), rtol=1e-2, atol=1e-2)
 
 
 @pytest.mark.parametrize("dtype", ["bf16", "fp16"])
 @pytest.mark.parametrize("v_dim,chunk_size", [(128, 64), (256, 128)])
 @pytest.mark.parametrize("use_gk", [False, True])
-def test_chunk_gated_delta_rule_bwd_dhu(dtype, v_dim, chunk_size, use_gk):
+@pytest.mark.parametrize("state_v_first", [False, True])
+def test_chunk_gated_delta_rule_bwd_dhu(dtype, v_dim, chunk_size, use_gk, state_v_first):
     _assert_cpu_reference({
         "B": 1,
         "HK": 2,
@@ -52,7 +58,7 @@ def test_chunk_gated_delta_rule_bwd_dhu(dtype, v_dim, chunk_size, use_gk):
         "use_gk": use_gk,
         "with_h0": True,
         "with_dht": True,
-        "state_v_first": use_gk,
+        "state_v_first": state_v_first,
         "cu_seqlens": [0, 2, 131],
         "seed": 20260911 + v_dim + int(use_gk),
     })
@@ -66,3 +72,37 @@ def test_chunk_gated_delta_rule_bwd_dhu_rejects_unpaired_metadata():
             g=torch.randn((1, 2, 64), device="npu", dtype=torch.bfloat16),
             cu_seqlens=[0, 64], chunk_indices=None,
         )
+
+
+def test_chunk_gated_delta_rule_bwd_dhu_interface_exist():
+    assert hasattr(torch.ops.ascend_ops, "chunk_gated_delta_rule_bwd_dhu")
+
+
+@pytest.mark.parametrize("hk,hv,tokens,dtype,gate_dtype", [
+    (2, 4, 128, torch.float16, torch.float16),
+    (2, 4, 128, torch.bfloat16, torch.bfloat16),
+    (2, 4, 128, torch.bfloat16, torch.float32),
+    (2, 4, 128, torch.float16, torch.float32),
+    (4, 4, 128, torch.bfloat16, torch.bfloat16),
+    (4, 8, 512, torch.bfloat16, torch.bfloat16),
+    (4, 8, 512, torch.bfloat16, torch.float32),
+    (2, 4, 256, torch.bfloat16, torch.bfloat16),
+])
+def test_dhu_without_state(hk, hv, tokens, dtype, gate_dtype):
+    # Keep the original direct-launch inputs and use the same reference as ATK.
+    ref = _ATK._cpu_reference_module
+    torch.manual_seed(0)
+    q, k, w, do, dv, g = ref.create_bwd_dhu_random_inputs(1, hk, hv, tokens, 128, 128, dtype, gate_dtype)
+    varlen = tokens == 512
+    scale = ref.scale_for_compute_dtype(ref.effective_scale(0.011 if varlen else 0.088, 128), dtype)
+    cu = ref.generate_cu_seqlens(4, tokens) if varlen else None
+    indices = ref.prepare_chunk_indices(cu, 64) if varlen else None
+    expected = ref.chunk_gated_delta_rule_bwd_dhu_cpu(
+        q, k, w, do, dv, g=g, scale=scale, chunk_size=64, cu_seqlens=cu,
+        chunk_indices=indices, golden_mode="npu", nt_first=True,
+    )
+    actual = torch.ops.ascend_ops.chunk_gated_delta_rule_bwd_dhu(
+        q.npu(), k.npu(), w.npu(), do.npu(), dv.npu(), scale, 64,
+        g=g.npu(), cu_seqlens=cu, chunk_indices=indices,
+    )
+    _check_outputs(actual, expected, dtype)

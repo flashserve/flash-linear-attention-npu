@@ -18,7 +18,7 @@ Tensor SequenceMajor(const Tensor &x, at::ScalarType dtype)
     return x.transpose(1, 2).contiguous().to(dtype);
 }
 
-BackwardResult ChunkGatedDeltaRuleBwd(
+BackwardResult ChunkGatedDeltaRuleBwdDirect(
     const Tensor &q, const Tensor &k, const Tensor &v, const Tensor &g, const Tensor &beta, const Tensor &a,
     const Tensor &dO, double scale, int64_t chunk, Ints cu, Ints indices, const OptionalTensor &initial,
     const OptionalTensor &dht, const OptionalTensor &qRstd, const OptionalTensor &kRstd,
@@ -72,6 +72,8 @@ BackwardResult ChunkGatedDeltaRuleBwd(
     const auto gateType = g.scalar_type() == at::kFloat || beta.scalar_type() == at::kFloat
                           ? at::kFloat : at::kBFloat16;
     const auto opt = q.options();
+    // Queue the dO transpose while the host prepares the outputs and stage buffers.
+    auto dOHead = q.is_meta() ? Tensor{} : dO.transpose(1, 2).contiguous();
     auto dh0 = initial ? at::empty(initial->sizes(), opt) : Tensor{};
     Gradients out{at::empty(q.sizes(), opt), at::empty(k.sizes(), opt), at::empty(v.sizes(), opt),
                   at::empty({s.b, s.hv, s.t}, opt.dtype(gateType)),
@@ -85,7 +87,7 @@ BackwardResult ChunkGatedDeltaRuleBwd(
         auto initialKv = initial ? (stateVFirst ? initial->transpose(2, 3) : *initial).contiguous() : Tensor{};
         // FwdH finishes consuming u before DHU writes dv2 to the same buffer.
         FinalizeInputs in{q.contiguous(), k.contiguous(), v.contiguous(), at::empty_like(w),
-                          dO.transpose(1, 2).contiguous(), u, HeadMajor(g, gateType), HeadMajor(beta, gateType),
+                          dOHead, u, HeadMajor(g, gateType), HeadMajor(beta, gateType),
                           h, at::empty_like(h), a.contiguous(), norm ? qRstd->contiguous() : Tensor{},
                           norm ? kRstd->contiguous() : Tensor{}, sigmoid ? HeadMajor(*betaRaw, gateType) : Tensor{}};
         Run("ChunkGatedDeltaRuleBwdDirect", q, s, {
@@ -102,7 +104,7 @@ BackwardResult ChunkGatedDeltaRuleBwd(
 
 TORCH_LIBRARY_FRAGMENT(EXTENSION_MODULE_NAME, m)
 {
-    m.def("chunk_gated_delta_rule_bwd(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, Tensor A, Tensor d_o, "
+    m.def("chunk_gated_delta_rule_bwd_direct(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, Tensor A, Tensor d_o, "
           "float scale, *, int chunk_size=64, int[]? cu_seqlens=None, int[]? chunk_indices=None, "
           "Tensor? initial_state=None, Tensor? dht=None, Tensor? q_rstd=None, Tensor? k_rstd=None, "
           "Tensor? beta_raw=None, bool use_exp2=False, bool use_qk_l2norm_in_kernel=False, "
@@ -113,11 +115,11 @@ TORCH_LIBRARY_FRAGMENT(EXTENSION_MODULE_NAME, m)
 
 TORCH_LIBRARY_IMPL(EXTENSION_MODULE_NAME, Meta, m)
 {
-    m.impl("chunk_gated_delta_rule_bwd", ChunkGatedDeltaRuleBwd);
+    m.impl("chunk_gated_delta_rule_bwd_direct", ChunkGatedDeltaRuleBwdDirect);
 }
 
 TORCH_LIBRARY_IMPL(EXTENSION_MODULE_NAME, PrivateUse1, m)
 {
-    m.impl("chunk_gated_delta_rule_bwd", ChunkGatedDeltaRuleBwd);
+    m.impl("chunk_gated_delta_rule_bwd_direct", ChunkGatedDeltaRuleBwdDirect);
 }
 } // namespace ascend_ops::gdn

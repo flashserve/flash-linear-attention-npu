@@ -77,7 +77,7 @@ print("Verification successful!")
 ## GDN 反向直调
 
 在本目录下设置 `NPU_ARCH`。A2 用 `ascend910b`，A3 用 `ascend910_93`，A5 用 `ascend950`。
-安装当前仓的 `fla_npu` 后，可用以下命令构建。测试文件直接加载 `tests/atk` 中对应算子的 CPU golden，进行逐元素对照。
+安装当前仓的 `fla_npu`，并按 [ATK 测试说明](../../tests/atk/README.md) 准备 ATK 环境。示例测试使用对应算子的 CPU 标杆，组合入口还会与 `fla_npu.ops.ascendc.npu_chunk_gated_delta_rule_bwd` 逐元素核对。
 
 ```bash
 export NPU_ARCH=ascend910b
@@ -86,7 +86,7 @@ bash build_and_test.sh chunk_gated_delta_rule_bwd_dhu
 bash build_and_test.sh chunk_gated_delta_rule_bwd
 ```
 
-选择 `chunk_gated_delta_rule_bwd` 会同时编入下表四个单算子，可独立调用各阶段。构建系统继续使用原有的 `recursive_add_subdirectory()`，每个算子在自己的 `ascend910b`、`ascend910_93` 或 `ascend950` 子目录中声明架构编译参数。
+构建目标 `chunk_gated_delta_rule_bwd` 注册组合入口 `torch.ops.ascend_ops.chunk_gated_delta_rule_bwd_direct` 和下表四个可独立调用的单算子。构建系统继续使用原有的 `recursive_add_subdirectory()`，每个算子在自己的 `ascend910b`、`ascend910_93` 或 `ascend950` 子目录中声明架构编译参数。
 也可以把任一单算子名传给 `build_and_test.sh` 单独构建。所有入口均在 `torch.ops.ascend_ops` 下。
 
 | 顺序 | 单算子 | 主要输出 |
@@ -105,7 +105,7 @@ import torch_npu
 import ascend_ops
 
 # q、k、v、g_cumsum 和 A 沿用前向保存的结果。这里假设前向未开启归一化和 beta sigmoid。
-dq, dk, dv, d_beta, d_g, dh0, _, _ = torch.ops.ascend_ops.chunk_gated_delta_rule_bwd(
+dq, dk, dv, d_beta, d_g, dh0, _, _ = torch.ops.ascend_ops.chunk_gated_delta_rule_bwd_direct(
     q, k, v, g_cumsum, beta, A, d_o, 128 ** -0.5,
     layout="BNSD", chunk_size=64, use_exp2=False,
     cu_seqlens=[0, 64, 64, 130],

@@ -18,7 +18,6 @@ _SPEC.loader.exec_module(_ATK)
 
 
 def _assert_cpu_reference(spec):
-    cpu_inputs = _ATK.build_inputs(spec, torch.device("cpu"))
     expected = _ATK.run_cpu(spec, high_precision=False)
     npu_inputs = _ATK.build_inputs(spec, torch.device("npu"))
     actual = torch.ops.ascend_ops.chunk_gdn_bwd_intra(
@@ -31,7 +30,8 @@ def _assert_cpu_reference(spec):
     )
     assert len(actual) == len(expected) == 3
     for result, reference in zip(actual, expected):
-        torch.testing.assert_close(result.cpu(), reference, rtol=2e-2, atol=2e-2)
+        assert result.dtype == npu_inputs["q"].dtype
+        torch.testing.assert_close(result.cpu().float(), reference.float(), rtol=2e-2, atol=2e-2)
 
 
 @pytest.mark.parametrize("ratio", [1, 3, 4, 5, 16])

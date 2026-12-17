@@ -2,6 +2,7 @@
 # Licensed under the BSD 3-Clause License.
 
 import importlib.util
+import sys
 from pathlib import Path
 
 import ascend_ops  # noqa: F401
@@ -14,13 +15,17 @@ _ATK_FILE = _REPO / "tests" / "atk" / "chunk_fwd_h" / "executor_chunk_fwd_h.py"
 _SPEC = importlib.util.spec_from_file_location("atk_chunk_fwd_h_executor", _ATK_FILE)
 assert _SPEC is not None and _SPEC.loader is not None
 _ATK = importlib.util.module_from_spec(_SPEC)
+sys.modules[_SPEC.name] = _ATK
 _SPEC.loader.exec_module(_ATK)
 
 
 def _assert_cpu_reference(spec):
     """Compare the direct launch with the existing tests/atk CPU golden."""
     cpu_inputs = _ATK.build_inputs(spec, torch.device("cpu"))
-    expected = _ATK.run_cpu(spec, cpu_inputs)
+    arch = "arch22" if torch.npu.get_device_name().startswith("Ascend910") else "arch35"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("GDN_ATK_BENCHMARK_ARCH", arch)
+        expected = _ATK.run_cpu(spec, cpu_inputs)
     npu_inputs = _ATK.build_inputs(spec, torch.device("npu"))
     actual = torch.ops.ascend_ops.chunk_fwd_h(
         npu_inputs.k,
@@ -37,7 +42,7 @@ def _assert_cpu_reference(spec):
         use_exp2=bool(spec["use_exp2"]),
         state_v_first=bool(spec["state_v_first"]),
     )
-    assert len(actual) == len(expected)
+    assert len(actual) == len(expected) == 3
     for result, reference in zip(actual, expected):
         if reference is None:
             assert result is None
