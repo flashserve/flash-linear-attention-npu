@@ -93,6 +93,29 @@ struct PrepareVec {
     {
         auto dst = Ub<float>(offset, 256);
         Fence<HardEvent::V_MTE2>();
+        // 标量行距短于 128 B 时，取连续包围区间，再从 UB 选出本头的 32 项。
+        // 临时复用矩阵载入前空闲的 Input 与 Fp，选取范围止于最后一个有效元素。
+        if (valid == 32 && stride != 0 && stride < 128 / sizeof(float)) {
+            constexpr uint32_t kRows = 32;
+            static_assert(Input + kRows * 128 <= Fp);
+            auto span = Ub<float>(Input, kRows * 32);
+            auto index = Ub<int32_t>(Fp, kRows);
+            auto values = Ub<float>(Fp + kRows * sizeof(int32_t), kRows);
+            const uint32_t step = static_cast<uint32_t>(stride) * sizeof(float);
+            const DataCopyExtParams copy{1, static_cast<uint32_t>((kRows - 1) * step + sizeof(float)), 0, 0, 0};
+            const DataCopyPadExtParams<float> pad{false, 0, 0, 0.0f};
+            DataCopyPad(span, Gm<float>(pointer), copy, pad);
+            CreateVecIndex(index, int32_t{0}, kRows);
+            PipeBarrier<PIPE_V>();
+            Muls(index, index, static_cast<int32_t>(step), kRows);
+            PipeBarrier<PIPE_V>();
+            Fence<HardEvent::MTE2_V>();
+            Gather(values, span, index.template ReinterpretCast<uint32_t>(), 0, kRows);
+            PipeBarrier<PIPE_V>();
+            Brcb(dst, values, 4, {1, 8});
+            PipeBarrier<PIPE_V>();
+            return;
+        }
         if (valid < 32) {
             Duplicate(dst[valid * 8], 0.0f, (32 - valid) * 8);
             Fence<HardEvent::V_MTE2>();
