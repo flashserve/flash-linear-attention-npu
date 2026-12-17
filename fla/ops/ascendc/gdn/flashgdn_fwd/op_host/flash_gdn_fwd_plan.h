@@ -200,6 +200,14 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
     // 同一块 V1 等该事件后写入 Vnew，此后 O 只读 Vnew。
     t.vNewOffset = t.wOffset;
     t.aOffset = 0; // 未分配全域A，device仅使用真实私有x槽。
+    // 正式流水独占整片 workspace。分数按序列起点与共享的 K 头排布。
+    uint64_t scoresBytes = 0, streamBytes = 0;
+    const uint64_t rings = (launchCores - (launchCores + 4) / 5) * 8ULL;
+    if (!StandaloneMul(t.batch * t.tokens / 32 + t.sequenceCount, t.keyHeads, scoresBytes) ||
+        !StandaloneMul(scoresBytes, 8192 + 64, scoresBytes) ||
+        !StandaloneAdd(scoresBytes, rings * (40960 + 3 * 64) + 32768 + 2048, streamBytes) ||
+        !StandaloneAdd(streamBytes, hasInitial ? headTasks * 32768 : 0, streamBytes)) return false;
+    end = std::max(end, streamBytes);
     t.userWorkspaceBytes = end;
     uint64_t totalWorkspace = 0;
     return StandaloneAdd(sys, end, totalWorkspace) && totalWorkspace <= std::numeric_limits<size_t>::max();

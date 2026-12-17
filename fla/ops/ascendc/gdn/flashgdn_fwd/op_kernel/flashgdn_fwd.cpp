@@ -11,6 +11,8 @@
 #include "lib/matmul_intf.h"
 #include FLA_FLASHGDN_DEPENDENCY(chunk_gated_delta_rule_fwd_prepare/op_kernel/arch22/chunk_gated_delta_rule_fwd_prepare.h)
 
+#include "flashgdn_pipe.h"
+
 namespace FlashGdn {
 
 __aicore__ inline void FinishStage()
@@ -249,6 +251,21 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR b
     if ((t.isVarlen && (cuSeqlens == nullptr || indices == nullptr)) ||
         (t.hasInitialState && initialState == nullptr)) return;
     GM_ADDR user = AscendC::GetUserWorkspace(workspace);
+    if (t.stageLimit == 0 && t.cubeCores > 1) {
+        if (t.hasEmptySequences) StoreEmptyStates(t, cuSeqlens, initialState, finalState);
+        Stream32::Plan stream;
+        stream.q = q;
+        stream.k = k;
+        stream.v = v;
+        stream.g = g;
+        stream.beta = beta;
+        stream.o = output;
+        stream.init = initialState;
+        stream.ht = finalState;
+        stream.Setup(t, user, cuSeqlens);
+        stream.Run();
+        return;
+    }
     // Prepare has a native token-major K/V implementation. Only mixed K/V storage
     // or original token-major scalar gates need workspace conversion.
     const uint64_t kvMask = t.tokenMajorMask & 6;

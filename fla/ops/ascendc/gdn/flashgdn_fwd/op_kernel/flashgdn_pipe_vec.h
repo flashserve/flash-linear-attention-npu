@@ -1,0 +1,332 @@
+// Copyright (c) 2026 Huawei Technologies Co., Ltd.
+// SPDX-License-Identifier: BSD-3-Clause
+#ifndef FLA_FLASHGDN_PIPE_VEC_H
+#define FLA_FLASHGDN_PIPE_VEC_H
+
+namespace FlashGdn {
+namespace Stream32 {
+#if defined(__DAV_C220_VEC__)
+using namespace AscendC;
+
+// 每个 AIV 独立准备一个 chunk/value head；Job 中的源指针已定位到该头首行。
+// UB [0,119296) 独占，Run 返回前关闭全部 GM 写入。
+struct PrepareVec {
+    static constexpr uint32_t GPad = 0, BPad = 1024, Prefix = 2048;
+    static constexpr uint32_t G = 3072, Beta = 3200, ExpG = 3328;
+    static constexpr uint32_t Factor = 3456, Residual = 3584, Broadcast = 3712;
+    static constexpr uint32_t TokenIndex = 4736, Input = 5120, Fp = 13312, Output = 29696;
+    static constexpr uint32_t Kk = 37888, Qk = 41984, Delta = 46080, Work = 50176;
+    static constexpr uint32_t X = 54272, Packed = 59392, PackedIndex = 61696;
+    static constexpr uint32_t Coeff = 64000, Eye = 82432, GammaEye = 86528;
+    static constexpr uint32_t Strict = 94720, Causal = 98816, MatrixTmp = 102912;
+    static constexpr uint32_t UbBytes = MatrixTmp + 32 * 128 * sizeof(float);
+    static constexpr uint32_t PackedCount = 576;
+
+    template <class T>
+    __aicore__ inline LocalTensor<T> Ub(uint32_t bytes, uint32_t elements = 1)
+    {
+        return LocalTensor<T>(TPosition::VECCALC, bytes, elements);
+    }
+
+    template <class T>
+    __aicore__ inline GlobalTensor<T> Gm(GM_ADDR address)
+    {
+        GlobalTensor<T> result;
+        result.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(address));
+        return result;
+    }
+
+    template <HardEvent Event>
+    __aicore__ inline void Fence()
+    {
+        SetFlag<Event>(EVENT_ID0);
+        WaitFlag<Event>(EVENT_ID0);
+    }
+
+    __aicore__ inline void Init()
+    {
+        auto tokenIndex = Ub<int32_t>(TokenIndex, 32);
+        CreateVecIndex(tokenIndex, int32_t{0}, 32);
+        auto index = Ub<uint32_t>(PackedIndex, PackedCount);
+        auto eye = Ub<float>(Eye, 1024);
+        auto gamma = Ub<float>(GammaEye, 2048);
+        auto strict = Ub<float>(Strict, 1024);
+        auto causal = Ub<float>(Causal, 1024);
+        Duplicate(index, uint32_t{0}, PackedCount);
+        Duplicate(eye, 0.0f, 1024);
+        Duplicate(gamma, 0.0f, 2048);
+        Duplicate(strict, 0.0f, 1024);
+        Duplicate(causal, 0.0f, 1024);
+        PipeBarrier<PIPE_V>();
+        Muls(tokenIndex, tokenIndex, int32_t{32}, 32);
+        PipeBarrier<PIPE_V>();
+        // 每个主元下方的系数补到 8 行，直接供 Brcb 和 MulAddDst 消费。
+        uint32_t first = 0;
+        Fence<HardEvent::V_S>();
+        for (uint32_t k = 1; k < 31; ++k) {
+            for (uint32_t row = k + 1; row < 32; ++row)
+                index.SetValue(first + row - k - 1, (row * 32 + k) * sizeof(float));
+            first += (31 - k + 7) & ~7u;
+        }
+        Fence<HardEvent::S_V>();
+        for (uint32_t row = 0; row < 32; ++row) {
+            uint64_t diag[2] = {uint64_t{1} << row, 0};
+            uint64_t lower[2] = {(uint64_t{1} << row) - 1, 0};
+            uint64_t inclusive[2] = {(uint64_t{1} << (row + 1)) - 1, 0};
+            Duplicate(eye[row * 32], 1.0f, diag, 1, 1, 4);
+            if (row != 0) Duplicate(strict[row * 32], 1.0f, lower, 1, 1, 4);
+            Duplicate(causal[row * 32], 1.0f, inclusive, 1, 1, 4);
+        }
+        for (uint32_t tile = 0; tile < 8; ++tile) {
+            for (uint32_t row = 0; row < 16; ++row) {
+                uint64_t diag[2] = {uint64_t{1} << row, 0};
+                Duplicate(gamma[tile * 256 + row * 16], 1.0f, diag, 1, 1, 2);
+            }
+        }
+        PipeBarrier<PIPE_V>();
+        ResetMask();
+    }
+
+    // 标量输入按 32B 填充行读入，可处理 token-major 和任意大步长。
+    __aicore__ inline void LoadScalar(GM_ADDR pointer, uint64_t stride,
+                                     uint32_t offset, uint32_t valid)
+    {
+        auto dst = Ub<float>(offset, 256);
+        Fence<HardEvent::V_MTE2>();
+        if (valid < 32) {
+            Duplicate(dst[valid * 8], 0.0f, (32 - valid) * 8);
+            Fence<HardEvent::V_MTE2>();
+        }
+        if (valid != 0) {
+            auto src = Gm<float>(pointer);
+            const DataCopyPadExtParams<float> pad{true, 0, 7, 0.0f};
+            if (stride != 0 && stride - 1 <= UINT32_MAX / sizeof(float)) {
+                const DataCopyExtParams copy{static_cast<uint16_t>(valid), sizeof(float),
+                    static_cast<uint32_t>((stride - 1) * sizeof(float)), 0, 0};
+                DataCopyPad(dst, src, copy, pad);
+            } else {
+                const DataCopyExtParams copy{1, sizeof(float), 0, 0, 0};
+                for (uint32_t row = 0; row < valid; ++row)
+                    DataCopyPad(dst[row * 8], src[row * stride], copy, pad);
+            }
+        }
+        Fence<HardEvent::MTE2_V>();
+    }
+
+    __aicore__ inline void LoadMatrix(GM_ADDR pointer, uint64_t stride, uint32_t valid)
+    {
+        auto input = Ub<bfloat16_t>(Input, 4096);
+        Fence<HardEvent::V_MTE2>();
+        if (valid < 32) {
+            Duplicate(input[valid * 128].template ReinterpretCast<uint32_t>(),
+                      uint32_t{0}, (32 - valid) * 64);
+            Fence<HardEvent::V_MTE2>();
+        }
+        if (valid != 0) {
+            auto src = Gm<bfloat16_t>(pointer);
+            const DataCopyPadExtParams<bfloat16_t> pad{false, 0, 0, 0};
+            if (stride >= 128 && stride - 128 <= UINT32_MAX / sizeof(bfloat16_t)) {
+                const DataCopyExtParams copy{static_cast<uint16_t>(valid), 256,
+                    static_cast<uint32_t>((stride - 128) * sizeof(bfloat16_t)), 0, 0};
+                DataCopyPad(input, src, copy, pad);
+            } else {
+                const DataCopyExtParams copy{1, 256, 0, 0, 0};
+                for (uint32_t row = 0; row < valid; ++row)
+                    DataCopyPad(input[row * 128], src[row * stride], copy, pad);
+            }
+        }
+        Fence<HardEvent::MTE2_V>();
+        Cast(Ub<float>(Fp, 4096), input, RoundMode::CAST_NONE, 4096);
+        PipeBarrier<PIPE_V>();
+    }
+
+    __aicore__ inline void StoreFactor(GM_ADDR rec, uint32_t offset,
+                                      LocalTensor<float> factor, uint32_t valid)
+    {
+        auto broadcast = Ub<float>(Broadcast, 256);
+        auto tmp = Ub<float>(MatrixTmp, 4096);
+        Brcb(broadcast, factor, 4, {1, 8});
+        PipeBarrier<PIPE_V>();
+        for (uint32_t col = 0; col < 128; col += 64)
+            Mul(tmp[col], Ub<float>(Fp, 4096)[col], broadcast, uint64_t{64}, uint8_t{32},
+                {1, 1, 0, 16, 16, 1});
+        PipeBarrier<PIPE_V>();
+        Fence<HardEvent::MTE3_V>();
+        auto output = Ub<bfloat16_t>(Output, 4096);
+        Cast(output, tmp, RoundMode::CAST_RINT, 4096);
+        PipeBarrier<PIPE_V>();
+        if (valid < 32) {
+            Duplicate(output[valid * 128].template ReinterpretCast<uint32_t>(),
+                      uint32_t{0}, (32 - valid) * 64);
+            PipeBarrier<PIPE_V>();
+        }
+        Fence<HardEvent::V_MTE3>();
+        DataCopy(Gm<bfloat16_t>(rec + offset), output, 4096);
+    }
+
+    __aicore__ inline void Solve(uint32_t valid)
+    {
+        auto x = Ub<float>(X, 40 * 32);
+        auto coeff = Ub<float>(Coeff, PackedCount * 8);
+        auto packed = Ub<float>(Packed, PackedCount);
+        Muls(x, Ub<float>(Work, 1024), -1.0f, 1024);
+        Duplicate(x[32 * 32], 0.0f, 8 * 32);
+        PipeBarrier<PIPE_V>();
+        Gather(packed, x, Ub<uint32_t>(PackedIndex, PackedCount), 0, PackedCount);
+        PipeBarrier<PIPE_V>();
+        Brcb(coeff, packed, PackedCount / 8, {1, 8});
+        PipeBarrier<PIPE_V>();
+        uint32_t first = 0;
+        uint32_t k = 1;
+        for (; k <= 16 && k + 1 < valid; ++k) {
+            const uint8_t repeats = static_cast<uint8_t>((valid - k - 1 + 7) / 8);
+            auto pivot = x[k * 32];
+            MulAddDst(pivot[32], pivot, coeff[first * 8], uint64_t{64}, repeats,
+                      {4, 0, 1, 32, 0, 8});
+            if (k > 8)
+                MulAddDst(pivot[40], pivot[8], coeff[first * 8], uint64_t{64}, repeats,
+                          {4, 0, 1, 32, 0, 8});
+            first += (31 - k + 7) & ~7u;
+            PipeBarrier<PIPE_V>();
+        }
+        for (; k + 1 < valid; ++k) {
+            MulAddDst(x[(k + 1) * 32], x[k * 32], coeff[first * 8], uint64_t{32},
+                      static_cast<uint8_t>(valid - k - 1), {1, 1, 0, 4, 0, 1});
+            first += (31 - k + 7) & ~7u;
+            PipeBarrier<PIPE_V>();
+        }
+        if (valid != 0) Add(x, x, Ub<float>(Eye, 1024), valid * 32);
+        if (valid < 32) Duplicate(x[valid * 32], 0.0f, (32 - valid) * 32);
+        PipeBarrier<PIPE_V>();
+    }
+
+    __aicore__ inline void Run(const Job &j)
+    {
+        const uint32_t valid = j.valid;
+        LoadScalar(j.g, j.gStride, GPad, valid);
+        LoadScalar(j.beta, j.betaStride, BPad, valid);
+        auto prefix = Ub<float>(Prefix, 256);
+        auto gpad = Ub<float>(GPad, 256);
+        Adds(prefix, gpad, 0.0f, 8);
+        PipeBarrier<PIPE_V>();
+        for (uint32_t row = 1; row < 32; ++row) {
+            Add(prefix[row * 8], prefix[(row - 1) * 8], gpad[row * 8], 8);
+            PipeBarrier<PIPE_V>();
+        }
+        Gather(Ub<float>(G, 32), prefix, Ub<uint32_t>(TokenIndex, 32), 0, 32);
+        Gather(Ub<float>(Beta, 32), Ub<float>(BPad, 256), Ub<uint32_t>(TokenIndex, 32), 0, 32);
+        PipeBarrier<PIPE_V>();
+        Exp(Ub<float>(ExpG, 32), Ub<float>(G, 32), 32);
+        PipeBarrier<PIPE_V>();
+        Mul(Ub<float>(Factor, 32), Ub<float>(Beta, 32), Ub<float>(ExpG, 32), 32);
+        PipeBarrier<PIPE_V>();
+        Muls(Ub<float>(Factor, 32), Ub<float>(Factor, 32), -1.0f, 32);
+        PipeBarrier<PIPE_V>();
+        Fence<HardEvent::V_S>();
+        const float lastG = valid == 0 ? 0.0f : Ub<float>(G, 32).GetValue(valid - 1);
+        const float lastExp = valid == 0 ? 1.0f : Ub<float>(ExpG, 32).GetValue(valid - 1);
+        Fence<HardEvent::S_V>();
+        // 保持单 token 块的单位相对衰减。
+        if (valid <= 1) Duplicate(Ub<float>(Residual, 32), 1.0f, 32);
+        else {
+            Muls(Ub<float>(Residual, 32), Ub<float>(G, 32), -1.0f, 32);
+            PipeBarrier<PIPE_V>();
+            Adds(Ub<float>(Residual, 32), Ub<float>(Residual, 32), lastG, 32);
+            PipeBarrier<PIPE_V>();
+            Exp(Ub<float>(Residual, 32), Ub<float>(Residual, 32), 32);
+        }
+        PipeBarrier<PIPE_V>();
+        LoadMatrix(j.k, j.kStride, valid);
+        StoreFactor(j.rec, 0, Ub<float>(Factor, 32), valid);
+        StoreFactor(j.rec, 24576, Ub<float>(Residual, 32), valid);
+        LoadMatrix(j.v, j.vStride, valid);
+        StoreFactor(j.rec, 16384, Ub<float>(Beta, 32), valid);
+        Muls(Ub<float>(Factor, 32), Ub<float>(ExpG, 32), j.scale, 32);
+        PipeBarrier<PIPE_V>();
+        LoadMatrix(j.q, j.qStride, valid);
+        StoreFactor(j.rec, 8192, Ub<float>(Factor, 32), valid);
+        Muls(Ub<float>(MatrixTmp, 2048), Ub<float>(GammaEye, 2048), lastExp, 2048);
+        PipeBarrier<PIPE_V>();
+        Fence<HardEvent::MTE3_V>();
+        Cast(Ub<bfloat16_t>(Output, 2048), Ub<float>(MatrixTmp, 2048), RoundMode::CAST_RINT, 2048);
+        Fence<HardEvent::V_MTE3>();
+        DataCopy(Gm<bfloat16_t>(j.rec + 32768), Ub<bfloat16_t>(Output, 2048), 2048);
+        Fence<HardEvent::MTE3_S>();
+        PublishFactor(j);
+        WaitScore(j);
+
+        auto scores = Gm<float>(j.score);
+        DataCacheCleanAndInvalid<float, CacheLine::ENTIRE_DATA_CACHE, DcciDst::CACHELINE_OUT>(scores);
+        DataSyncBarrier<MemDsbT::DDR>();
+        Fence<HardEvent::V_MTE2>();
+        DataCopy(Ub<float>(Kk, 1024), scores, 1024);
+        DataCopy(Ub<float>(Qk, 1024), scores[1024], 1024);
+        auto delta = Ub<float>(Delta, 1024);
+        auto work = Ub<float>(Work, 1024);
+        auto gdense = Ub<float>(G, 32);
+        Copy(delta, gdense, uint64_t{32}, uint8_t{32}, {1, 1, 4, 0});
+        Brcb(Ub<float>(Broadcast, 256), gdense, 4, {1, 8});
+        PipeBarrier<PIPE_V>();
+        Sub(delta, Ub<float>(Broadcast, 256), delta, uint64_t{32}, uint8_t{32}, {1, 0, 1, 4, 1, 4});
+        PipeBarrier<PIPE_V>();
+        Mins(work, delta, 0.0f, 1024);
+        PipeBarrier<PIPE_V>();
+        Exp(work, work, 1024);
+        PipeBarrier<PIPE_V>();
+        Mul(work, work, Ub<float>(Causal, 1024), 1024);
+        Fence<HardEvent::MTE2_V>();
+        Mul(work, work, Ub<float>(Qk, 1024), 1024);
+        PipeBarrier<PIPE_V>();
+        Muls(work, work, j.scale, 1024);
+        PipeBarrier<PIPE_V>();
+        // 因果上三角与无效行显式清零，避免 score padding 参与尾块。
+        for (uint32_t row = 0; row < valid; ++row) {
+            if (row < 31) {
+                uint64_t mask[2] = {(uint64_t{0xffffffff} << (row + 1)) & uint64_t{0xffffffff}, 0};
+                Duplicate(work[row * 32], 0.0f, mask, 1, 1, 4);
+            }
+        }
+        if (valid < 32) Duplicate(work[valid * 32], 0.0f, (32 - valid) * 32);
+        PipeBarrier<PIPE_V>();
+        Fence<HardEvent::MTE3_V>();
+        Cast(Ub<bfloat16_t>(Output, 1024), work, RoundMode::CAST_RINT, 1024);
+        Fence<HardEvent::V_MTE3>();
+        DataCopy(Gm<bfloat16_t>(j.rec + 38912), Ub<bfloat16_t>(Output, 1024), 1024);
+
+        Maxs(work, delta, -50.0f, 1024);
+        PipeBarrier<PIPE_V>();
+        Mins(work, work, 50.0f, 1024);
+        PipeBarrier<PIPE_V>();
+        Exp(work, work, 1024);
+        Brcb(Ub<float>(Broadcast, 256), Ub<float>(Beta, 32), 4, {1, 8});
+        PipeBarrier<PIPE_V>();
+        Mul(work, work, Ub<float>(Broadcast, 256), uint64_t{32}, uint8_t{32}, {1, 1, 0, 4, 4, 1});
+        PipeBarrier<PIPE_V>();
+        Mul(work, work, Ub<float>(Kk, 1024), 1024);
+        PipeBarrier<PIPE_V>();
+        Mul(work, work, Ub<float>(Strict, 1024), 1024);
+        PipeBarrier<PIPE_V>();
+        for (uint32_t row = 0; row < valid; ++row) {
+            uint64_t mask[2] = {(uint64_t{0xffffffff} << row) & uint64_t{0xffffffff}, 0};
+            Duplicate(work[row * 32], 0.0f, mask, 1, 1, 4);
+        }
+        if (valid < 32) Duplicate(work[valid * 32], 0.0f, (32 - valid) * 32);
+        PipeBarrier<PIPE_V>();
+        // L 的 BF16 边界与原私有 Prepare 一致。
+        Cast(Ub<bfloat16_t>(Input, 1024), work, RoundMode::CAST_RINT, 1024);
+        PipeBarrier<PIPE_V>();
+        Cast(work, Ub<bfloat16_t>(Input, 1024), RoundMode::CAST_NONE, 1024);
+        PipeBarrier<PIPE_V>();
+        Solve(valid);
+        Fence<HardEvent::MTE3_V>();
+        Cast(Ub<bfloat16_t>(Output, 1024), Ub<float>(X, 1024), RoundMode::CAST_RINT, 1024);
+        Fence<HardEvent::V_MTE3>();
+        DataCopy(Gm<bfloat16_t>(j.rec + 36864), Ub<bfloat16_t>(Output, 1024), 1024);
+        Fence<HardEvent::MTE3_S>();
+        PublishSolve(j);
+    }
+};
+#endif
+} // namespace Stream32
+} // namespace FlashGdn
+#endif
