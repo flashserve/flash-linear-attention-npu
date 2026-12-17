@@ -204,8 +204,8 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
     uint64_t scoresBytes = 0, streamBytes = 0;
     const uint64_t rings = (launchCores - (launchCores + 4) / 5) * 8ULL;
     if (!StandaloneMul(t.batch * t.tokens / 32 + t.sequenceCount, t.keyHeads, scoresBytes) ||
-        !StandaloneMul(scoresBytes, 8192 + 64, scoresBytes) ||
-        !StandaloneAdd(scoresBytes, rings * (40960 + 3 * 64) + 32768 + 2048, streamBytes) ||
+        !StandaloneMul(scoresBytes, 8192 + 128, scoresBytes) ||
+        !StandaloneAdd(scoresBytes, rings * (40960 + 3 * 128) + 32768 + 2048, streamBytes) ||
         !StandaloneAdd(streamBytes, hasInitial ? headTasks * 32768 : 0, streamBytes)) return false;
     end = std::max(end, streamBytes);
     t.userWorkspaceBytes = end;

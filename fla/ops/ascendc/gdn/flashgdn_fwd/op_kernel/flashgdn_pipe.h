@@ -7,7 +7,8 @@
 namespace FlashGdn::Stream32 {
 constexpr uint32_t NEGK = 0, QG = 8192, VB = 16384, KRES = 24576;
 constexpr uint32_t GAMMA = 32768, SOL = 36864, ATT = 38912;
-constexpr uint32_t RECORD = 40960, DEPTH = 8, LINE = 64;
+// A2 的 WriteGmBypassDCache 仅支持每 128 B 中的前 32 B；不同代数使用独立对齐行。
+constexpr uint32_t RECORD = 40960, DEPTH = 8, LINE = 128;
 using DeviceAddress = __gm__ uint8_t *;
 struct Job {
     DeviceAddress q, k, v, g, beta, o, seed, ht, rec, score, flag, scoreFlag, eye, zero;
@@ -15,7 +16,6 @@ struct Job {
     uint32_t valid, local, epoch;
     float scale;
     bool first, last;
-    bool failed;
 };
 
 __aicore__ inline void Post(GM_ADDR ptr, uint32_t value)
@@ -23,18 +23,16 @@ __aicore__ inline void Post(GM_ADDR ptr, uint32_t value)
     AscendC::WriteGmBypassDCache<int32_t>(reinterpret_cast<__gm__ int32_t *>(ptr), static_cast<int32_t>(value));
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
 }
-__aicore__ inline bool Wait(GM_ADDR ptr, uint32_t value)
+__aicore__ inline void Wait(GM_ADDR ptr, uint32_t value)
 {
-    uint32_t budget = 100000;
     while (AscendC::ReadGmBypassDCache<int32_t>(reinterpret_cast<__gm__ int32_t *>(ptr)) <
-           static_cast<int32_t>(value)) { if (--budget == 0) return false; }
+           static_cast<int32_t>(value)) {}
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
-    return true;
 }
 __aicore__ inline void PublishFactor(const Job &j) { Post(j.flag, j.epoch); }
 __aicore__ inline void PublishSolve(const Job &j) { Post(j.flag + LINE, j.epoch); }
-__aicore__ inline bool WaitScore(const Job &j) { return Wait(j.scoreFlag, 1); }
-__aicore__ inline bool WaitSolve(const Job &j) { return Wait(j.flag + LINE, j.epoch); }
+__aicore__ inline void WaitScore(const Job &j) { Wait(j.scoreFlag, 1); }
+__aicore__ inline void WaitSolve(const Job &j) { Wait(j.flag + LINE, j.epoch); }
 __aicore__ inline void Release(const Job &j) { Post(j.flag + 2 * LINE, j.epoch); }
 } // namespace FlashGdn::Stream32
 
@@ -221,12 +219,11 @@ struct Plan {
                 j.rec = records + uint64_t(slot) * RECORD;
                 j.flag = flags + slot * 3 * LINE;
                 if constexpr (Vector) {
-                    if (j.epoch > 1 && !Wait(j.flag + 2 * LINE, j.epoch - 1)) { Post(j.flag + 16, 4); return; }
+                    if (j.epoch > 1) Wait(j.flag + 2 * LINE, j.epoch - 1);
                 } else {
-                    if (!Wait(j.flag, j.epoch)) { Post(j.flag + 8, 1); return; }
+                    Wait(j.flag, j.epoch);
                 }
                 kernel.Run(j);
-                if (j.failed) return;
             }
             serial += chunks;
         }
@@ -252,22 +249,6 @@ struct Plan {
         Process<PrepareVec, true>(kernel, cid, id / states, (2 * total + states - 1 - cid) / states);
 #endif
         AscendC::PipeBarrier<PIPE_ALL>();
-        AscendC::SyncAll<false>();
-#if defined(__DAV_C220_VEC__)
-        // 仅诊断：小样本末态的第一块输出调度标志，严禁用于精度或性能验收。
-        if (id == 0) {
-            for (uint32_t i = 0; i < slots * 3 && i < 1024; ++i) {
-                auto ptr = reinterpret_cast<__gm__ int32_t *>(flags + i * LINE);
-                for (uint32_t j = 0; j < 5; ++j) {
-                    Post(ht + i * 32 + j * 4, AscendC::ReadGmBypassDCache<int32_t>(ptr + j));
-                }
-            }
-            for (uint32_t i = 0; i < scoreCount && i < 1024; ++i) {
-                Post(ht + 32768 + i * 4, AscendC::ReadGmBypassDCache<int32_t>(
-                    reinterpret_cast<__gm__ int32_t *>(ready + i * LINE)));
-            }
-        }
-#endif
     }
 };
 } // namespace FlashGdn::Stream32
