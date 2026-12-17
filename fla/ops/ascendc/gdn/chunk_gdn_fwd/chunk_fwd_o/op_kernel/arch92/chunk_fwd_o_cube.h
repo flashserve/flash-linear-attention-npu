@@ -93,55 +93,68 @@ public:
 
     __aicore__ inline void Process(uint32_t coreIdx, uint32_t coreNum)
     {
-        ChunkFwdOHeadRound round{coreIdx};
+        const int64_t taskNum = tiling_.chunkNum * tiling_.kNumHead;
         bool stage5GroupPending = false;
-        while (round.Next(tiling_, coreNum, cuSeqlens_, chunkOffsets_)) {
-            const auto &loc = round.loc;
-            if ASCEND_IS_AIC {
-                for (uint32_t slot = 0; slot < round.count; ++slot) {
-                    const int64_t hv = round.hvBase + slot;
-                    const bool loadQK = round.first && slot == 0;
-                    const bool releaseQK = round.last && slot + 1 == round.count;
-                    if (tiling_.stateVFirst != 0) {
-                        ProcessStage2Head<true>(loc, round.hk, hv, slot, loadQK, releaseQK, stage5GroupPending);
-                    } else {
-                        ProcessStage2Head<false>(loc, round.hk, hv, slot, loadQK, releaseQK, stage5GroupPending);
-                    }
-                    stage5GroupPending = false;
-                }
+        for (int64_t task = coreIdx; task < taskNum; task += coreNum) {
+            const uint32_t chunk = static_cast<uint32_t>(task / tiling_.kNumHead);
+            const int64_t hk = task % tiling_.kNumHead;
+            ChunkFwdOChunkLoc loc{};
+            ChunkFwdOResolveChunkLoc(cuSeqlens_, chunkOffsets_, tiling_, chunk, loc);
+            if (loc.chunkLen == 0U) {
+                continue;
+            }
 
-                // Stage 4: keep one V head ahead so that the next GM-to-L1
-                // transfer can overlap the current head's L1-to-L0/MMAD work.
-                const uint32_t mActual = static_cast<uint32_t>(loc.chunkLen);
-                for (uint32_t loadHead = 0U; loadHead < round.count; ++loadHead) {
-                    const TEventID vEvent = L1Event(kL1ResidentHeadCount + loadHead);
-                    const int64_t vOffset = ChunkFwdOVOOffset(tiling_, loc, round.hvBase + loadHead);
-                    auto layoutVGm = tla::MakeLayout<Element, LayoutRM>(kBt, kV);
-                    auto tensorVGm = tla::MakeTensor(vGm_[vOffset], layoutVGm, Catlass::Arch::PositionGM{});
-                    auto blockV = GetTile(tensorVGm, tla::MakeCoord(0, 0), tla::MakeShape(mActual, kV));
-                    using LayoutTagL1V = typename TileCopyAV::LayoutTagL1B;
-                    using CopyGmToL1V = typename TileCopyAV::template CopyGmToL1B<decltype(blockV)>;
-                    LocalTensor<Element> l1V = resource_.l1Buf.template GetBufferByByte<Element>(
-                        ChunkFwdOL1VOffset(loadHead));
-                    auto layoutL1V = tla::MakeLayout<Element, LayoutTagL1V>(kBt, kV);
-                    auto tensorL1V = tla::MakeTensor(l1V, layoutL1V, Catlass::Arch::PositionL1{});
-                    WaitFlag<HardEvent::MTE1_MTE2>(vEvent);
-                    CopyGmToL1V{}(tensorL1V, blockV);
-                    SetFlag<HardEvent::MTE2_MTE1>(vEvent);
-
-                    if (loadHead == 0U) {
-                        continue;
+            for (int64_t offset = 0; offset < tiling_.hvPerHk; offset += tiling_.taskGroupSize) {
+                const int64_t hvBase = hk * tiling_.hvPerHk + offset;
+                const int64_t remaining = tiling_.hvPerHk - offset;
+                const uint32_t count = static_cast<uint32_t>(
+                    remaining < tiling_.taskGroupSize ? remaining : tiling_.taskGroupSize);
+                if ASCEND_IS_AIC {
+                    for (uint32_t slot = 0; slot < count; ++slot) {
+                        const int64_t hv = hvBase + slot;
+                        const bool loadQK = offset == 0 && slot == 0;
+                        const bool releaseQK = offset + slot + 1 == tiling_.hvPerHk;
+                        if (tiling_.stateVFirst != 0) {
+                            ProcessStage2Head<true>(loc, hk, hv, slot, loadQK, releaseQK, stage5GroupPending);
+                        } else {
+                            ProcessStage2Head<false>(loc, hk, hv, slot, loadQK, releaseQK, stage5GroupPending);
+                        }
+                        stage5GroupPending = false;
                     }
 
-                    const uint32_t computeHead = loadHead - 1U;
-                    WaitCrossCoreFlag<PIPE_MTE1>(CHUNK_FWD_O_APRIME_READY + computeHead);
-                    ProcessStage4Head(loc, computeHead);
-                }
+                    // Stage 4: keep one V head ahead so that the next GM-to-L1
+                    // transfer can overlap the current head's L1-to-L0/MMAD work.
+                    const uint32_t mActual = static_cast<uint32_t>(loc.chunkLen);
+                    for (uint32_t loadHead = 0U; loadHead < count; ++loadHead) {
+                        const TEventID vEvent = L1Event(kL1ResidentHeadCount + loadHead);
+                        const int64_t vOffset = ChunkFwdOVOOffset(tiling_, loc, hvBase + loadHead);
+                        auto layoutVGm = tla::MakeLayout<Element, LayoutRM>(kBt, kV);
+                        auto tensorVGm = tla::MakeTensor(vGm_[vOffset], layoutVGm, Catlass::Arch::PositionGM{});
+                        auto blockV = GetTile(tensorVGm, tla::MakeCoord(0, 0), tla::MakeShape(mActual, kV));
+                        using LayoutTagL1V = typename TileCopyAV::LayoutTagL1B;
+                        using CopyGmToL1V = typename TileCopyAV::template CopyGmToL1B<decltype(blockV)>;
+                        LocalTensor<Element> l1V = resource_.l1Buf.template GetBufferByByte<Element>(
+                            ChunkFwdOL1VOffset(loadHead));
+                        auto layoutL1V = tla::MakeLayout<Element, LayoutTagL1V>(kBt, kV);
+                        auto tensorL1V = tla::MakeTensor(l1V, layoutL1V, Catlass::Arch::PositionL1{});
+                        WaitFlag<HardEvent::MTE1_MTE2>(vEvent);
+                        CopyGmToL1V{}(tensorL1V, blockV);
+                        SetFlag<HardEvent::MTE2_MTE1>(vEvent);
 
-                const uint32_t lastSlot = round.count - 1U;
-                WaitCrossCoreFlag<PIPE_MTE1>(CHUNK_FWD_O_APRIME_READY + lastSlot);
-                ProcessStage4Head(loc, lastSlot);
-                stage5GroupPending = true;
+                        if (loadHead == 0U) {
+                            continue;
+                        }
+
+                        const uint32_t computeHead = loadHead - 1U;
+                        WaitCrossCoreFlag<PIPE_MTE1>(CHUNK_FWD_O_APRIME_READY + computeHead);
+                        ProcessStage4Head(loc, computeHead);
+                    }
+
+                    const uint32_t lastSlot = count - 1U;
+                    WaitCrossCoreFlag<PIPE_MTE1>(CHUNK_FWD_O_APRIME_READY + lastSlot);
+                    ProcessStage4Head(loc, lastSlot);
+                    stage5GroupPending = true;
+                }
             }
         }
         if ASCEND_IS_AIC {

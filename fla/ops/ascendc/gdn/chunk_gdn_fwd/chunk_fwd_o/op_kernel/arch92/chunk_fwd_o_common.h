@@ -178,47 +178,6 @@ __aicore__ inline void ChunkFwdOResolveChunkLoc(GM_ADDR cuSeqlens, GM_ADDR chunk
     loc.chunkLen = loc.tokenEnd - loc.tokenStart;
 }
 
-// The paired AIC and AIV walk the same (chunk, hk) tasks. Only the three
-// per-head slots rotate between rounds; the task keeps its Q/K pair in L1.
-struct ChunkFwdOHeadRound {
-    int64_t task;
-    int64_t offset = 0;
-    ChunkFwdOChunkLoc loc{};
-    int64_t hk = 0;
-    int64_t hvBase = 0;
-    uint32_t count = 0;
-    bool first = false;
-    bool last = false;
-
-    __aicore__ inline bool Next(const ChunkFwdOTilingData &tiling, uint32_t coreNum,
-                                GM_ADDR cuSeqlens, GM_ADDR chunkOffsets)
-    {
-        while (task < tiling.chunkNum * tiling.kNumHead) {
-            first = offset == 0;
-            if (first) {
-                const uint32_t chunk = static_cast<uint32_t>(task / tiling.kNumHead);
-                ChunkFwdOResolveChunkLoc(cuSeqlens, chunkOffsets, tiling, chunk, loc);
-                if (loc.chunkLen == 0U) {
-                    task += coreNum;
-                    continue;
-                }
-                hk = task % tiling.kNumHead;
-            }
-            hvBase = hk * tiling.hvPerHk + offset;
-            const int64_t remaining = tiling.hvPerHk - offset;
-            count = static_cast<uint32_t>(remaining < tiling.taskGroupSize ? remaining : tiling.taskGroupSize);
-            offset += count;
-            last = offset == tiling.hvPerHk;
-            if (last) {
-                task += coreNum;
-                offset = 0;
-            }
-            return true;
-        }
-        return false;
-    }
-};
-
 __aicore__ inline int64_t ChunkFwdOQKOffset(const ChunkFwdOTilingData &tiling, const ChunkFwdOChunkLoc &loc,
                                             int64_t hk)
 {

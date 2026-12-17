@@ -291,49 +291,62 @@ public:
 
     __aicore__ inline void Process(uint32_t coreIdx, uint32_t coreNum)
     {
-        ChunkFwdOHeadRound round{coreIdx};
-        while (round.Next(tiling_, coreNum, cuSeqlens_, chunkOffsets_)) {
-            const auto &loc = round.loc;
-            for (uint32_t slot = 0; slot < round.count; ++slot) {
-                WaitFlag<HardEvent::V_MTE2>(gFree_[slot]);
-                LoadStage1G(loc, round.hvBase + slot, slot);
-                SetFlag<HardEvent::MTE2_V>(gReady_[slot]);
-                WaitFlag<HardEvent::MTE2_V>(gReady_[slot]);
-                auto gateO = ubBuf_.GetWithOffset<float>(bt, ChunkFwdOGateOOffset(slot));
-                auto gateA = ubBuf_.GetWithOffset<float>(bt * bt, ChunkFwdOGateAOffset(slot));
-                auto g = ubBuf_.GetWithOffset<GT>(bt, ChunkFwdOGScratchOffset(slot));
-                AscendC::VF_CALL<Stage1Gate64VF<GT, UseExp2>>(
-                    reinterpret_cast<__ubuf__ float *>(gateA.GetPhyAddr()),
-                    reinterpret_cast<__ubuf__ float *>(gateO.GetPhyAddr()),
-                    reinterpret_cast<__ubuf__ GT *>(g.GetPhyAddr()), static_cast<uint16_t>(loc.chunkLen));
-                PipeBarrier<PIPE_V>();
-                SetFlag<HardEvent::V_MTE2>(gFree_[slot]);
+        const int64_t taskNum = tiling_.chunkNum * tiling_.kNumHead;
+        for (int64_t task = coreIdx; task < taskNum; task += coreNum) {
+            const uint32_t chunk = static_cast<uint32_t>(task / tiling_.kNumHead);
+            const int64_t hk = task % tiling_.kNumHead;
+            ChunkFwdOChunkLoc loc{};
+            ChunkFwdOResolveChunkLoc(cuSeqlens_, chunkOffsets_, tiling_, chunk, loc);
+            if (loc.chunkLen == 0U) {
+                continue;
             }
-            for (uint32_t slot = 0; slot < round.count; ++slot) {
-                if (loc.chunkLen == bt) {
-                    ProcessStage3<true>(loc, slot);
-                } else {
-                    ProcessStage3<false>(loc, slot);
+
+            for (int64_t offset = 0; offset < tiling_.hvPerHk; offset += tiling_.taskGroupSize) {
+                const int64_t hvBase = hk * tiling_.hvPerHk + offset;
+                const int64_t remaining = tiling_.hvPerHk - offset;
+                const uint32_t count = static_cast<uint32_t>(
+                    remaining < tiling_.taskGroupSize ? remaining : tiling_.taskGroupSize);
+                for (uint32_t slot = 0; slot < count; ++slot) {
+                    WaitFlag<HardEvent::V_MTE2>(gFree_[slot]);
+                    LoadStage1G(loc, hvBase + slot, slot);
+                    SetFlag<HardEvent::MTE2_V>(gReady_[slot]);
+                    WaitFlag<HardEvent::MTE2_V>(gReady_[slot]);
+                    auto gateO = ubBuf_.GetWithOffset<float>(bt, ChunkFwdOGateOOffset(slot));
+                    auto gateA = ubBuf_.GetWithOffset<float>(bt * bt, ChunkFwdOGateAOffset(slot));
+                    auto g = ubBuf_.GetWithOffset<GT>(bt, ChunkFwdOGScratchOffset(slot));
+                    AscendC::VF_CALL<Stage1Gate64VF<GT, UseExp2>>(
+                        reinterpret_cast<__ubuf__ float *>(gateA.GetPhyAddr()),
+                        reinterpret_cast<__ubuf__ float *>(gateO.GetPhyAddr()),
+                        reinterpret_cast<__ubuf__ GT *>(g.GetPhyAddr()), static_cast<uint16_t>(loc.chunkLen));
+                    PipeBarrier<PIPE_V>();
+                    SetFlag<HardEvent::V_MTE2>(gFree_[slot]);
                 }
+                for (uint32_t slot = 0; slot < count; ++slot) {
+                    if (loc.chunkLen == bt) {
+                        ProcessStage3<true>(loc, slot);
+                    } else {
+                        ProcessStage3<false>(loc, slot);
+                    }
+                }
+                for (uint32_t slot = 0; slot < count; ++slot) {
+                    auto os = ubBuf_.GetWithOffset<float>(bt * vDim, ChunkFwdOOsPrimeOffset(slot));
+                    auto ol = ubBuf_.GetWithOffset<float>(bt * vDim, ChunkFwdOOlOffset(slot));
+                    auto out = ubBuf_.GetWithOffset<bfloat16_t>(bt * vDim, ChunkFwdOOlOffset(slot));
+                    AscendC::CrossCoreWaitFlag<0x4, PIPE_V>(CHUNK_FWD_O_OL_READY + slot);
+                    PipeBarrier<PIPE_V>();
+                    AscendC::VF_CALL<Stage5Fuse64VF>(
+                        reinterpret_cast<__ubuf__ bfloat16_t *>(out.GetPhyAddr()),
+                        reinterpret_cast<__ubuf__ float *>(os.GetPhyAddr()),
+                        reinterpret_cast<__ubuf__ float *>(ol.GetPhyAddr()), tiling_.scale,
+                        static_cast<uint16_t>(loc.chunkLen));
+                    SetFlag<HardEvent::V_MTE3>(oReady_[slot]);
+                    WaitFlag<HardEvent::V_MTE3>(oReady_[slot]);
+                    DataCopyExtParams params{static_cast<uint16_t>(loc.chunkLen), vDim * sizeof(bfloat16_t), 0,
+                        static_cast<uint32_t>((tiling_.vNumHead - 1) * vDim * sizeof(bfloat16_t)), 0};
+                    DataCopyPad(oGm_[ChunkFwdOOOffset(tiling_, loc, hvBase + slot)], out, params);
+                }
+                AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(CHUNK_FWD_O_ROUND_DONE);
             }
-            for (uint32_t slot = 0; slot < round.count; ++slot) {
-                auto os = ubBuf_.GetWithOffset<float>(bt * vDim, ChunkFwdOOsPrimeOffset(slot));
-                auto ol = ubBuf_.GetWithOffset<float>(bt * vDim, ChunkFwdOOlOffset(slot));
-                auto out = ubBuf_.GetWithOffset<bfloat16_t>(bt * vDim, ChunkFwdOOlOffset(slot));
-                AscendC::CrossCoreWaitFlag<0x4, PIPE_V>(CHUNK_FWD_O_OL_READY + slot);
-                PipeBarrier<PIPE_V>();
-                AscendC::VF_CALL<Stage5Fuse64VF>(
-                    reinterpret_cast<__ubuf__ bfloat16_t *>(out.GetPhyAddr()),
-                    reinterpret_cast<__ubuf__ float *>(os.GetPhyAddr()),
-                    reinterpret_cast<__ubuf__ float *>(ol.GetPhyAddr()), tiling_.scale,
-                    static_cast<uint16_t>(loc.chunkLen));
-                SetFlag<HardEvent::V_MTE3>(oReady_[slot]);
-                WaitFlag<HardEvent::V_MTE3>(oReady_[slot]);
-                DataCopyExtParams params{static_cast<uint16_t>(loc.chunkLen), vDim * sizeof(bfloat16_t), 0,
-                    static_cast<uint32_t>((tiling_.vNumHead - 1) * vDim * sizeof(bfloat16_t)), 0};
-                DataCopyPad(oGm_[ChunkFwdOOOffset(tiling_, loc, round.hvBase + slot)], out, params);
-            }
-            AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(CHUNK_FWD_O_ROUND_DONE);
         }
         for (uint32_t slot = 0; slot < kHeads; ++slot) {
             WaitFlag<HardEvent::V_MTE2>(gFree_[slot]);
