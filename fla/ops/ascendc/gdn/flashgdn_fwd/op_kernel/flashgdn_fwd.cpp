@@ -253,6 +253,8 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR b
     GM_ADDR user = AscendC::GetUserWorkspace(workspace);
     if (t.stageLimit == 0 && t.cubeCores > 1) {
         if (t.hasEmptySequences) StoreEmptyStates(t, cuSeqlens, initialState, finalState);
+        // CreateVecIndex 等基础 API 通过当前 TPipe 获取临时事件，裸地址视图也需要有效的事件上下文。
+        AscendC::TPipe pipe;
         Stream32::Plan stream;
         stream.q = q;
         stream.k = k;

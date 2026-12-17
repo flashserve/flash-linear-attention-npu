@@ -274,6 +274,7 @@ struct PrepareVec {
         Exp(work, work, 1024);
         PipeBarrier<PIPE_V>();
         Mul(work, work, Ub<float>(Causal, 1024), 1024);
+        PipeBarrier<PIPE_V>();
         Fence<HardEvent::MTE2_V>();
         Mul(work, work, Ub<float>(Qk, 1024), 1024);
         PipeBarrier<PIPE_V>();
