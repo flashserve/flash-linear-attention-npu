@@ -182,6 +182,9 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     tilingCtx.gatedEligible = useG &&
         ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201;
     tilingCtx.libApiWorkSpaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
+    // BF16 state must round after every chunk, including at segment boundaries.
+    tilingCtx.cpEligible = ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201 &&
+        resolvedStateDataType == ge::DT_FLOAT;
 
     // P1: per-sequence chunk counts (ListInt attr #11, built by l0op from the
     // host-readable cu_seqlens). Empty/absent list keeps the uniform partition.
@@ -243,11 +246,13 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     uint32_t blockDim = 0;
     size_t workspaceSize = 0;
     ChunkFwdHTilingProcessor processor(tilingCtx);
-    processor.Process(plainTiling, blockDim, workspaceSize);
+    uint64_t cpMinChunks = 0;
+    processor.Process(plainTiling, blockDim, workspaceSize, &cpMinChunks);
 
     // T16：dense 且总 head 任务数（batch × vNumHead）≤ 2×blockDim 时选 1（每
     // AIV 单 head 链，单 slot 大缓冲布局）；超限则 slot1 链缓冲与大缓冲重叠，走 T8。
-    const bool denseT16Eligible = !plainTiling.isVariedLen &&
+    const bool cpArch22 = plainTiling.cpSegments >= 3;
+    const bool denseT16Eligible = !cpArch22 && !plainTiling.isVariedLen &&
         plainTiling.batch * plainTiling.vNumHead <= 2 * static_cast<int64_t>(blockDim) &&
         plainTiling.seqlen > 0 &&
         ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201;
@@ -255,17 +260,37 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     using namespace GDN;
     const uint64_t tilingKey = GET_TPL_TILING_KEY(
         gateDtypeToken,
-        static_cast<uint64_t>(logicalVDim),
+        static_cast<uint64_t>(cpArch22 ? 0 : logicalVDim),
         static_cast<uint64_t>(useGk ? 1 : 0),
         static_cast<uint64_t>(useExp2 ? 1 : 0),
         static_cast<uint64_t>(stateDtypeToken == CHUNK_FWD_H_TPL_FP32 ? 1 : 0),
         static_cast<uint64_t>(stateVFirst ? 1 : 0),
-        static_cast<uint64_t>(storeFinalState ? 1 : 0),
+        static_cast<uint64_t>(!cpArch22 && storeFinalState ? 1 : 0),
         static_cast<uint64_t>(denseT16Eligible ? 1 : 0));
     context->SetTilingKey(tilingKey);
     OP_LOGD(context->GetNodeName(), "tilingKey: %lu", static_cast<unsigned long>(tilingKey));
 
+    OP_LOGD(context->GetNodeName(),
+            "ChunkFwdH plan path=%s chains=%ld minChunks=%lu segments=%ld block=%u offset=%ld bytes=%zu key=%lu",
+            cpArch22 ? "cp_fp32" : (plainTiling.gatedEngine ? "gated" : "generic"),
+            plainTiling.batch * plainTiling.vNumHead, static_cast<unsigned long>(cpMinChunks),
+            plainTiling.cpSegments, blockDim,
+            plainTiling.cpWorkspaceOffset, workspaceSize, static_cast<unsigned long>(tilingKey));
     context->SetBlockDim(blockDim);
+    if (cpArch22) {
+        constexpr uint32_t scheduleMode = 1;
+        const auto scheduleRc = context->SetScheduleMode(scheduleMode);
+        OP_CHECK_IF(
+            scheduleRc != ge::GRAPH_SUCCESS,
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                context->GetNodeName(), "tiling",
+                "SetScheduleMode failed: mode=" + std::to_string(scheduleMode) +
+                    ", actual status=" + std::to_string(scheduleRc) +
+                    ", expected status=" + std::to_string(ge::GRAPH_SUCCESS) +
+                    ", cpSegments=" + std::to_string(plainTiling.cpSegments) +
+                    ", blockDim=" + std::to_string(blockDim)),
+            return ge::GRAPH_FAILED);
+    }
     size_t *currentWorkspace = context->GetWorkspaceSizes(1);
     currentWorkspace[0] = workspaceSize;
     OP_LOGD(context->GetNodeName(),"workspace = [%zu]", currentWorkspace[0]);
@@ -290,6 +315,8 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     tiling.set_coreBoundCount(plainTiling.coreBoundCount);
     tiling.set_coreTaskBounds(plainTiling.coreTaskBounds);
     tiling.set_gatedEngine(plainTiling.gatedEngine);
+    tiling.set_cpSegments(plainTiling.cpSegments);
+    tiling.set_cpWorkspaceOffset(plainTiling.cpWorkspaceOffset);
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
 

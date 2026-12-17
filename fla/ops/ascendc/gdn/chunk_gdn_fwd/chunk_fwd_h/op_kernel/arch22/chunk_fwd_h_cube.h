@@ -80,6 +80,74 @@ public:
         }
     }
 
+public:
+    __aicore__ inline void ProcessCp(const FwdHWorkUnit &unit)
+    {
+        ProcessWorkUnit(unit, false);
+        DrainEvents();
+    }
+
+    // The prefix owns L1/L0 exclusively, independently of the BF16 scan slots.
+    __aicore__ inline void MergeCpFp32(GM_ADDR left, GM_ADDR right, GM_ADDR output)
+    {
+        using Row = Catlass::layout::RowMajor;
+        using Tile = Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, float, Row, float, Row, float, Row>;
+        using Mmad = Catlass::Gemm::Tile::TileMmadTla<ArchTag, float, typename Tile::LayoutTagL1A>;
+        constexpr uint32_t dim = FWD_H_K;
+        constexpr uint32_t side = dim / 2;
+        static_assert(FWD_H_K == FWD_H_V && dim == 128, "CP prefix requires square states");
+        AscendC::SetHF32Mode(false);
+        AscendC::GlobalTensor<float> gmA, gmB, gmC;
+        gmA.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(left));
+        gmB.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(right));
+        gmC.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(output));
+        auto layout = tla::MakeLayout<float, Row>(dim, dim);
+        auto a = tla::MakeTensor(gmA, layout, Catlass::Arch::PositionGM{});
+        auto b = tla::MakeTensor(gmB, layout, Catlass::Arch::PositionGM{});
+        auto c = tla::MakeTensor(gmC, layout, Catlass::Arch::PositionGM{});
+        auto la = tla::MakeTensor(l1Buf_.Get<float>(), tla::MakeLayout<float, typename Tile::LayoutTagL1A>(
+            dim, dim), Catlass::Arch::PositionL1{});
+        auto lb = tla::MakeTensor(l1Buf_.Get<float>()[dim * dim],
+            tla::MakeLayout<float, typename Tile::LayoutTagL1B>(dim, dim), Catlass::Arch::PositionL1{});
+        auto za = tla::MakeTensor(l0ABuf_.Get<float>(),
+            tla::MakeLayout<float, typename Tile::LayoutTagL0A>(side, dim), Catlass::Arch::PositionL0A{});
+        auto zb = tla::MakeTensor(l0BBuf_.Get<float>(),
+            tla::MakeLayout<float, typename Tile::LayoutTagL0B>(dim, side), Catlass::Arch::PositionL0B{});
+        auto zc = tla::MakeTensor(l0CBuf_.Get<float>(), tla::MakeLayoutL0C(side, side),
+                                  Catlass::Arch::PositionL0C{});
+        typename Tile::template CopyGmToL1A<decltype(a)> copyA;
+        typename Tile::template CopyGmToL1B<decltype(b)> copyB;
+        typename Tile::CopyL1ToL0A loadA;
+        typename Tile::CopyL1ToL0B loadB;
+        Mmad multiply;
+        copyA(la, a);
+        copyB(lb, b);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(WDoneEvent(0));
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(WDoneEvent(0));
+        for (uint32_t row = 0; row < dim; row += side) {
+            for (uint32_t col = 0; col < dim; col += side) {
+                AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(L0AFreeEvent(0));
+                if (col == 0) {
+                    loadA(za, tla::GetTile(la, tla::MakeCoord(row, 0), tla::MakeShape(side, dim)));
+                }
+                loadB(zb, tla::GetTile(lb, tla::MakeCoord(0, col), tla::MakeShape(dim, side)));
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(L0AReadyEvent(0));
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(L0AReadyEvent(0));
+                AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(FixFreeEvent(0));
+                multiply(zc, za, zb, true, 0);
+                AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(L0AFreeEvent(0));
+                AscendC::SetFlag<AscendC::HardEvent::M_FIX>(FixDoneEvent(0));
+                AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(FixDoneEvent(0));
+                // GetTile retains the full 128-float destination stride for each quadrant.
+                auto dst = tla::GetTile(c, tla::MakeCoord(row, col), tla::MakeShape(side, side));
+                typename Tile::template CopyL0CToGm<decltype(dst)> store;
+                store(dst, zc, 0);
+                AscendC::SetFlag<AscendC::HardEvent::FIX_M>(FixFreeEvent(0));
+            }
+        }
+        DrainEvents();
+    }
+
 private:
     using ArchTag = Catlass::Arch::AtlasA2;
     using PType = std::conditional_t<CompilePolicy::STATE_FP32, float, bfloat16_t>;

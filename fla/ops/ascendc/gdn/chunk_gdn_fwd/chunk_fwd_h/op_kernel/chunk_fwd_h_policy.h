@@ -186,6 +186,9 @@ struct FwdHRuntimeTiling {
     // 也降级通用路径，保证 kernel 分派与 host 资源形状（blockDim/workspace）
     // 恒一致。
     uint32_t gatedEngine = 0;
+    uint32_t cpSegments = 0;
+    uint64_t cpWorkspaceOffset = 0;
+    bool cpZeroU = false;
 };
 
 struct FwdHKernelArgs {

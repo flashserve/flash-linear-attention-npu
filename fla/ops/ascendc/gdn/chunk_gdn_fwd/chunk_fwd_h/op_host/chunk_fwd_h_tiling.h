@@ -47,6 +47,8 @@ TILING_DATA_FIELD_DEF_ARR(int64_t, 32, coreTaskBounds);
 // 段）由本值决定，kernel 服从 host，两侧谓词失配时安全降级通用路径而非
 // blockDim/workspace 错配（flag 配对残致死锁/越界）。
 TILING_DATA_FIELD_DEF(int64_t, gatedEngine);
+TILING_DATA_FIELD_DEF(int64_t, cpSegments);
+TILING_DATA_FIELD_DEF(int64_t, cpWorkspaceOffset);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(ChunkFwdH, ChunkFwdHTilingData)
