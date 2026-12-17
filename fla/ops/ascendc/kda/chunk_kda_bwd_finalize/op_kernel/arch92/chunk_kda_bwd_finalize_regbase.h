@@ -390,9 +390,8 @@ __simd_vf__ inline void FinalizeStage3VF(__ubuf__ float *dkState, __ubuf__ float
     FinalizeLoadPair(last0, last1, gkLast);
 
     // Interleave independent operations from two rows; handle an odd tail separately.
-    for (uint16_t pair = 0; pair < FinalizeLoopBound(rows / 2, 16); ++pair) {
-        if (2U * pair + 1U >= rows)
-            continue;
+    const uint16_t pairs = rows / 2U;
+    for (uint16_t pair = 0; pair < pairs; ++pair) {
         const uint16_t row = static_cast<uint16_t>(2U * pair);
         const uint32_t offA = static_cast<uint32_t>(row) * KDA_FINALIZE_DIM;
         const uint32_t offB = static_cast<uint32_t>(row + 1U) * KDA_FINALIZE_DIM;
@@ -494,7 +493,7 @@ __simd_vf__ inline void FinalizeStage3VF(__ubuf__ float *dkState, __ubuf__ float
         FinalizeStorePair(dqRaw + offA, dqA0, dqA1, fpMask);
         FinalizeStorePair(dqRaw + offB, dqB0, dqB1, fpMask);
     }
-    const uint16_t tailRow = static_cast<uint16_t>(rows & ~1U);
+    const uint16_t tailRow = static_cast<uint16_t>(pairs * 2U);
     if (tailRow < rows) {
         const uint32_t rowOffset = static_cast<uint32_t>(tailRow) * KDA_FINALIZE_DIM;
         RegTensor<float> g0, g1, decay0, decay1, state0, state1;
@@ -580,9 +579,7 @@ __simd_vf__ inline void FinalizeStage4VF(__ubuf__ float *dkState, __ubuf__ float
         FinalizeLoadPair(gate0, gate1, gateState);
     }
 
-    for (uint16_t row = 0; row < FinalizeLoopBound(rows, 32); ++row) {
-        if (row >= rows)
-            continue;
+    for (uint16_t row = 0; row < rows; ++row) {
         const uint32_t rowOffset = static_cast<uint32_t>(row) * KDA_FINALIZE_DIM;
         RegTensor<float> state0;
         RegTensor<float> state1;
@@ -661,27 +658,33 @@ __simd_vf__ inline void FinalizeStage4VF(__ubuf__ float *dkState, __ubuf__ float
         Mul(dkgKe1, dkgKe1, betaFp, fpMask);
         Sub(dg0, dg0, dkgKe0, fpMask);
         Sub(dg1, dg1, dkgKe1, fpMask);
-        if (rowBegin + row + 1U == validRows) {
-            RegTensor<float> last0;
-            RegTensor<float> last1;
-            RegTensor<float> rh0;
-            RegTensor<float> rh1;
-            RegTensor<float> le0;
-            RegTensor<float> le1;
-            FinalizeLoadPair(last0, last1, gkLast);
-            FinalizeLoadPair(rh0, rh1, rH);
-            Muls(le0, last0, KDA_FINALIZE_LN2, fpMask);
-            Muls(le1, last1, KDA_FINALIZE_LN2, fpMask);
-            Exp(le0, le0, fpMask);
-            Exp(le1, le1, fpMask);
-            Mul(rh0, rh0, le0, fpMask);
-            Mul(rh1, rh1, le1, fpMask);
-            Add(gate0, gate0, rh0, fpMask);
-            Add(gate1, gate1, rh1, fpMask);
-            Add(dg0, dg0, gate0, fpMask);
-            Add(dg1, dg1, gate1, fpMask);
-        }
         FinalizeStorePair(dg + rowOffset, dg0, dg1, fpMask);
+    }
+    if (rows > 0 && rowBegin + rows == validRows) {
+        LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+        const uint32_t lastOffset = static_cast<uint32_t>(rows - 1U) * KDA_FINALIZE_DIM;
+        RegTensor<float> last0;
+        RegTensor<float> last1;
+        RegTensor<float> rh0;
+        RegTensor<float> rh1;
+        RegTensor<float> le0;
+        RegTensor<float> le1;
+        RegTensor<float> dgLast0;
+        RegTensor<float> dgLast1;
+        FinalizeLoadPair(last0, last1, gkLast);
+        FinalizeLoadPair(rh0, rh1, rH);
+        Muls(le0, last0, KDA_FINALIZE_LN2, fpMask);
+        Muls(le1, last1, KDA_FINALIZE_LN2, fpMask);
+        Exp(le0, le0, fpMask);
+        Exp(le1, le1, fpMask);
+        Mul(rh0, rh0, le0, fpMask);
+        Mul(rh1, rh1, le1, fpMask);
+        Add(gate0, gate0, rh0, fpMask);
+        Add(gate1, gate1, rh1, fpMask);
+        FinalizeLoadPair(dgLast0, dgLast1, dg + lastOffset);
+        Add(dgLast0, dgLast0, gate0, fpMask);
+        Add(dgLast1, dgLast1, gate1, fpMask);
+        FinalizeStorePair(dg + lastOffset, dgLast0, dgLast1, fpMask);
     }
     FinalizeStorePair(gateState, gate0, gate1, fpMask);
 }
