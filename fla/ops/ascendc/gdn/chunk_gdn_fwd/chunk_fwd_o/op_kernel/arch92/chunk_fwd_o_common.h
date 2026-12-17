@@ -139,6 +139,17 @@ constexpr uint16_t CHUNK_FWD_O_APRIME_READY = 6U;
 constexpr uint16_t CHUNK_FWD_O_OL_READY = 9U;
 constexpr uint16_t CHUNK_FWD_O_ROUND_DONE = 12U;
 
+// Split consecutive (chunk, hv) pairs evenly, assigning the remainder to lower core indices.
+__aicore__ inline void ChunkFwdOCoreTaskRange(const ChunkFwdOTilingData &tiling, uint32_t coreIdx,
+                                             uint32_t coreNum, int64_t &begin, int64_t &end)
+{
+    const int64_t total = tiling.chunkNum * tiling.vNumHead;
+    const int64_t perCore = total / coreNum;
+    const int64_t extra = total % coreNum;
+    begin = coreIdx * perCore + (coreIdx < extra ? coreIdx : extra);
+    end = begin + perCore + (coreIdx < extra ? 1 : 0);
+}
+
 struct ChunkFwdOChunkLoc {
     uint32_t batchIdx;
     uint32_t localChunkIdx;

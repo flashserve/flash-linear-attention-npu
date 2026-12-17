@@ -93,27 +93,34 @@ public:
 
     __aicore__ inline void Process(uint32_t coreIdx, uint32_t coreNum)
     {
-        const int64_t taskNum = tiling_.chunkNum * tiling_.kNumHead;
+        int64_t begin = 0;
+        int64_t end = 0;
+        ChunkFwdOCoreTaskRange(tiling_, coreIdx, coreNum, begin, end);
         bool stage5GroupPending = false;
-        for (int64_t task = coreIdx; task < taskNum; task += coreNum) {
-            const uint32_t chunk = static_cast<uint32_t>(task / tiling_.kNumHead);
-            const int64_t hk = task % tiling_.kNumHead;
+        for (int64_t task = begin; task < end;) {
+            const uint32_t chunk = static_cast<uint32_t>(task / tiling_.vNumHead);
+            const int64_t hvBegin = task % tiling_.vNumHead;
+            const int64_t chunkRemain = tiling_.vNumHead - hvBegin;
+            const int64_t hvEnd = hvBegin + (end - task < chunkRemain ? end - task : chunkRemain);
+            task += hvEnd - hvBegin;
             ChunkFwdOChunkLoc loc{};
             ChunkFwdOResolveChunkLoc(cuSeqlens_, chunkOffsets_, tiling_, chunk, loc);
             if (loc.chunkLen == 0U) {
                 continue;
             }
 
-            for (int64_t offset = 0; offset < tiling_.hvPerHk; offset += tiling_.taskGroupSize) {
-                const int64_t hvBase = hk * tiling_.hvPerHk + offset;
-                const int64_t remaining = tiling_.hvPerHk - offset;
+            for (int64_t hvBase = hvBegin; hvBase < hvEnd; hvBase += tiling_.taskGroupSize) {
+                const int64_t remaining = hvEnd - hvBase;
                 const uint32_t count = static_cast<uint32_t>(
                     remaining < tiling_.taskGroupSize ? remaining : tiling_.taskGroupSize);
                 if ASCEND_IS_AIC {
                     for (uint32_t slot = 0; slot < count; ++slot) {
                         const int64_t hv = hvBase + slot;
-                        const bool loadQK = offset == 0 && slot == 0;
-                        const bool releaseQK = offset + slot + 1 == tiling_.hvPerHk;
+                        const int64_t hk = hv / tiling_.hvPerHk;
+                        // Load and release at the local HK boundaries, even if they fall inside a pack.
+                        const int64_t firstHv = hk * tiling_.hvPerHk;
+                        const bool loadQK = hv == hvBegin || hv == firstHv;
+                        const bool releaseQK = hv + 1 == hvEnd || hv + 1 == firstHv + tiling_.hvPerHk;
                         if (tiling_.stateVFirst != 0) {
                             ProcessStage2Head<true>(loc, hk, hv, slot, loadQK, releaseQK, stage5GroupPending);
                         } else {
@@ -308,11 +315,12 @@ private:
                                                                   Element, LayoutRM>;
         const uint32_t m = kBt;
         const uint32_t mActual = static_cast<uint32_t>(loc.chunkLen);
-        constexpr uint32_t qkL1Slot = 0U;
+        // Consecutive HKs in a pack use distinct slots. The same HK keeps its slot across packs.
+        const uint32_t qkL1Slot = static_cast<uint32_t>(hk % kL1ResidentHeadCount);
         const TEventID qkEvent = L1Event(qkL1Slot);
         const TEventID hEvent = L1Event(kL1ResidentHeadCount + localSlot);
 
-        // Load Q and K once for all GVA HEADs that share the same HK in this group.
+        // Load once per (chunk, hk) on this core.
         if (loadQK) {
             WaitFlag<HardEvent::MTE1_MTE2>(qkEvent);
             const int64_t qOffset = ChunkFwdOQKOffset(tiling_, loc, hk);
@@ -355,8 +363,8 @@ private:
         CopyGmToL1H{}(tensorL1H, blockH);
         SetFlag<HardEvent::MTE2_MTE1>(hEvent);
 
-        // Let the next task's independent Q/K/H transfers overlap the previous
-        // task's Stage 5. Consume the ordered group token before touching L0/UB.
+        // Overlap the next pack's independent L1 loads with Stage 5 of the previous pack.
+        // Consume ROUND_DONE before touching L0/UB.
         if (waitPreviousStage5) {
             WaitCrossCoreFlag<PIPE_S>(CHUNK_FWD_O_ROUND_DONE);
         }
