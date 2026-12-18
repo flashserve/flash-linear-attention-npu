@@ -112,6 +112,8 @@ Buffer 生命周期：
 
 同步：
 
+- 导出 `q_hat` 时，Vector 将 BF16 面板转为 ND，写入原始 Q 的 UB 槽。
+  `V_MTE3(1)` 保证转换完成后 MTE3 才读取该槽。搬出完成后才能重新加载原始 Q。
 - `kProdK=8` / `kProdQ=9`：owner AIV 在 normalized K/Q 的 UB→L1 copy 后发布 mode-4 事件；
   AIC 只等待该 owner。
 - normalized K/Q 的 mode-0 generation：K 使用 10/11，Q 使用 14/15；Producer 在 pair `p` 发布，

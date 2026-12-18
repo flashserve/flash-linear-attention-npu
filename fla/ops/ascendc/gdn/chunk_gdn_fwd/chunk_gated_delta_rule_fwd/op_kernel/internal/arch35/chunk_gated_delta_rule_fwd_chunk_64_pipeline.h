@@ -1471,6 +1471,9 @@ private:
         const ChunkWindow window{loc_.tokenBegin + chunk * kChunk, chunk + 1 == loc_.chunks ? loc_.tailRows : kChunk};
         const uint32_t rows = static_cast<uint32_t>(window.rows);
         Bf16PanelsToNd(ubQ_[slot], ubQHat_[slot]);
+        // Finish the ND conversion before MTE3 reads the reused raw-Q buffer.
+        SetFlag<HardEvent::V_MTE3>(1);
+        WaitFlag<HardEvent::V_MTE3>(1);
         const int64_t offset = (loc_.batch * td_.keyHeads + loc_.kh) * td_.tokens + window.tokenStart;
         CopyUbToGm(gmQHat_, offset * kDim, ubQ_[slot], rows * static_cast<uint32_t>(kDim));
         CopyUbToGm(gmQRstd_, offset, ubKRstd_[gateSlot], rows);
