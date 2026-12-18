@@ -235,41 +235,78 @@ struct Plan {
     }
 #if defined(__DAV_C220_VEC__)
     // 两条递推流共享五个生产者。各流继续使用自己的序号、记录槽及代次。
+    // 各流独立编号。固定生产者依次取 0/2 或 1/3，共享生产者取 4，周期为 5。
+    struct StreamCursor {
+        uint64_t chain;
+        uint32_t cid, pos, step;
+        uint32_t first, end, seq, head, start, len;
+        Job job;
+    };
+    __aicore__ inline bool NextBlock(StreamCursor &x)
+    {
+        while (x.pos >= x.end) {
+            if (x.chain >= chains) return false;
+            x.seq = x.chain / hv;
+            x.head = x.chain % hv;
+            x.start = Begin(x.seq);
+            x.len = Length(x.seq);
+            x.first = x.end;
+            x.end += (x.len + 31) / 32;
+            x.chain += states;
+        }
+        Job &j = x.job;
+        Bind(j, x.seq, x.head, x.start, x.len, x.pos - x.first);
+        const uint32_t slot = x.cid * DEPTH + x.pos % DEPTH;
+        j.epoch = x.pos / DEPTH + 1;
+        j.rec = records + uint64_t(slot) * RECORD;
+        j.flag = flags + slot * 3 * LINE;
+        x.pos += x.step;
+        if (x.step != 5) x.step = 5 - x.step;
+        return true;
+    }
+    __aicore__ inline bool CanIssue(const Job &j)
+    {
+        // 仅作双路选取，实际消费沿用原来的 Wait 和 DDR 屏障。
+        if (j.epoch > 1 && AscendC::ReadGmBypassDCache<int32_t>(
+                reinterpret_cast<__gm__ int32_t *>(j.flag + 2 * LINE)) < static_cast<int32_t>(j.epoch - 1)) {
+            return false;
+        }
+        return AscendC::ReadGmBypassDCache<int32_t>(
+            reinterpret_cast<__gm__ int32_t *>(j.scoreFlag)) >= 1;
+    }
     __aicore__ inline void ProcessPair(PrepareVec &kernel, uint32_t id)
     {
         kernel.Init();
         const uint32_t pairs = states / 2;
         const uint32_t cid = id % pairs;
-        uint32_t rank = id / pairs;
-        uint32_t serial0 = 0, serial1 = 0;
-        for (uint64_t ch = cid; ch < chains; ch += states) {
-            const uint64_t peer = ch + pairs;
-            const uint32_t s0 = ch / hv, s1 = peer / hv;
-            const uint32_t h0 = ch % hv, h1 = peer % hv;
-            const uint32_t start0 = Begin(s0), len0 = Length(s0);
-            const uint32_t start1 = peer < chains ? Begin(s1) : 0;
-            const uint32_t len1 = peer < chains ? Length(s1) : 0;
-            const uint32_t n0 = (len0 + 31) / 32, n1 = (len1 + 31) / 32;
-            const uint32_t common = n0 < n1 ? n0 : n1;
-            // 公共段交错下发，长链剩余块连续分给五个生产者。跨链保留轮次。
-            for (; rank < n0 + n1; rank += 5) {
-                const bool paired = rank < 2 * common;
-                const bool second = paired ? (rank & 1U) != 0 : n1 > n0;
-                const uint32_t c = paired ? rank / 2 : rank - common;
-                Job j{};
-                Bind(j, second ? s1 : s0, second ? h1 : h0, second ? start1 : start0,
-                     second ? len1 : len0, c);
-                const uint32_t pos = (second ? serial1 : serial0) + c;
-                const uint32_t slot = (second ? cid + pairs : cid) * DEPTH + pos % DEPTH;
-                j.epoch = pos / DEPTH + 1;
-                j.rec = records + uint64_t(slot) * RECORD;
-                j.flag = flags + slot * 3 * LINE;
-                if (j.epoch > 1) Wait(j.flag + 2 * LINE, j.epoch - 1);
-                kernel.Run(j);
+        const uint32_t lane = id / pairs;
+        const bool shared = lane == 4;
+        const uint32_t owner = cid + ((lane & 1U) ? pairs : 0);
+        StreamCursor a{}, b{};
+        a.chain = a.cid = owner;
+        a.pos = shared ? 4 : lane / 2;
+        a.step = shared ? 5 : 2;
+        b.chain = b.cid = cid + pairs;
+        b.pos = 4;
+        b.step = 5;
+        bool left = NextBlock(a);
+        bool right = shared && NextBlock(b);
+        bool preferRight = false;
+        while (left || right) {
+            bool second = !left;
+            if (left && right) {
+                // 两路都有任务时，轮流优先。未释放的槽或未发布的分数不阻塞另一侧。
+                second = preferRight;
+                while (!CanIssue(second ? b.job : a.job)) {
+                    second = !second;
+                }
+                preferRight = !second;
             }
-            rank -= n0 + n1;
-            serial0 += n0;
-            serial1 += n1;
+            const Job &j = second ? b.job : a.job;
+            if (j.epoch > 1) Wait(j.flag + 2 * LINE, j.epoch - 1);
+            kernel.Run(j);
+            if (second) right = NextBlock(b);
+            else left = NextBlock(a);
         }
     }
 #endif
