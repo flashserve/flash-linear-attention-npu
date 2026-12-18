@@ -150,6 +150,8 @@ struct StateCube {
         ReadNd<32, 128>(16 * KB, j.rec + 24576);
         ReadNd<32, 32>(24 * KB, j.rec + 36864);
         ReadNd<32, 32>(26 * KB, j.rec + 38912);
+        // 本代槽内最后一次读取已下发，确认只在三笔读取都完成后生效。
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(static_cast<event_t>(0));
         Fence<AscendC::HardEvent::MTE2_MTE1>();
         // Kres 行主序 [32,128] 的 NZ 块连续转置，形成 [128,32]。
         AscendC::LoadData2DParams transpose{};
@@ -162,8 +164,7 @@ struct StateCube {
         Left<32, 32>(26 * KB, 26 * KB);
         Right<32, 128>(32 * KB, 32 * KB);
         Fence<AscendC::HardEvent::MTE1_M>();
-        // seed 与槽内所有 GM 读均已退出，后续只消费片上副本。
-        Fence<AscendC::HardEvent::MTE2_S>();
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(static_cast<event_t>(0));
         Release(j);
 
         Fence<AscendC::HardEvent::FIX_M>();
