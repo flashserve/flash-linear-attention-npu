@@ -33,7 +33,8 @@ def _files(root, role):
     return files
 
 
-def check_saved_outputs(root: Path, cases, evidence):
+def failed_output_ids(root: Path, cases, evidence):
+    """Return numerical failures only after checking every saved tensor."""
     roles = [_files(root, name) for name in ("npu_npu_dut", "cpu_cpu_golden", "cpu_benchmark")]
     expected = {case["id"]: case for case in cases}
     shapes = {(case["id"], f"output_{i}.pt"): shape
@@ -57,5 +58,10 @@ def check_saved_outputs(root: Path, cases, evidence):
         if not passed:
             failed.add(case_id)
     print(f"Saved DUT outputs: {len(expected) - len(failed)}/{len(expected)} passed", flush=True)
+    return failed
+
+
+def check_saved_outputs(root: Path, cases, evidence):
+    failed = failed_output_ids(root, cases, evidence)
     if failed:
         raise ValueError(f"Saved DUT output comparison failed for case IDs {sorted(failed)}")

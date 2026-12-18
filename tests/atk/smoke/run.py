@@ -244,6 +244,14 @@ def verify_upstream_checkout(path):
         raise ValueError("work_tool checkout must include FLA_ATK")
 
 
+class AccuracyFailure(ValueError):
+    """A complete ATK report with numerical failures, keyed by case ID and name."""
+
+    def __init__(self, failures, report):
+        self.failures = tuple(failures)
+        super().__init__(f"0 missing, {len(failures)} failed: {failures[:20]} ({report})")
+
+
 def metrics_passed(row, shapes):
     details = row["精度详情"]
     if isinstance(details, str):
@@ -259,12 +267,13 @@ def metrics_passed(row, shapes):
         if isinstance(entry, dict)
     ]
     expected_files = {f"output_{i}.pt" for i in range(len(shapes))}
-    return not (
-        row.get("cpu_cpu_golden_精度通过") is not True
+    if (
+        not isinstance(row.get("cpu_cpu_golden_精度通过"), bool)
+        or row.get("运行结果", "SUCCESS") != "SUCCESS"
         or len(outputs) != len(expected_files)
         or {e.get("filename") for e in outputs} != expected_files
         or any(
-            e.get("result") is not True
+            not isinstance(e.get("result"), bool)
             or not (
                 e.get("new_benchmark_indicate")
                 or any(
@@ -274,10 +283,12 @@ def metrics_passed(row, shapes):
             )
             for e in outputs
         )
-    )
+    ):
+        raise ValueError("Invalid or incomplete ATK output metrics")
+    return row["cpu_cpu_golden_精度通过"] and all(e["result"] for e in outputs)
 
 
-def check_report(folder, cases):
+def check_report(folder, cases, *, verify_saved_outputs=False):
     reports = list(folder.glob("atk_output/*/report/*.json")) or list(
         folder.glob("atk_output/*/report/*.xlsx")
     )
@@ -331,17 +342,26 @@ def check_report(folder, cases):
             raise ValueError(f"Unexpected report entry {key} in {report}")
         seen.add(key)
         shapes = roles["dut"][key]
-        if metrics_passed(row, shapes):
-            # ATK's unused performance columns contain NaN in accuracy-only runs.
-            accuracy = {field: row[field] for field in ("用例json信息", "cpu_cpu_golden_精度通过", "精度详情")}
-            evidence[key] = {"row": accuracy, "shapes": shapes}
-        else:
+        if not metrics_passed(row, shapes):
             failures.append(key)
-    if seen != expected or failures:
+        # ATK's unused performance columns contain NaN in accuracy-only runs.
+        accuracy = {field: row[field] for field in ("用例json信息", "cpu_cpu_golden_精度通过", "精度详情")}
+        evidence[key] = {"row": accuracy, "shapes": shapes}
+    if seen != expected:
         raise ValueError(
             f"{len(expected - seen)} missing, {len(failures)} failed: {failures[:20]} ({report})"
         )
-    return [evidence[c["id"], c["name"]] for c in cases]
+    records = [evidence[c["id"], c["name"]] for c in cases]
+    if verify_saved_outputs:
+        # Validate every first-pass output before allowing a subset to be retried.
+        from saved_outputs import failed_output_ids
+
+        output_root, = folder.glob("atk_output/*/output")
+        failed_ids = failed_output_ids(output_root, cases, records)
+        failures = sorted(set(failures) | {key for key in expected if key[0] in failed_ids})
+    if failures:
+        raise AccuracyFailure(failures, report)
+    return records
 
 
 def seeded_case(op, case):
@@ -434,13 +454,7 @@ def run_suite(suite, cases, output, device):
         (report_dir / "cpu-cache.json").write_text(json.dumps(counts), encoding="utf8")
         print(f"[CI][ATK] {suite['group']}: {counts}", flush=True)
     run.check_returncode()
-    evidence = check_report(folder, cases)
-    if suite.get("verify_saved_outputs"):
-        from saved_outputs import check_saved_outputs
-
-        output_root, = folder.glob("atk_output/*/output")
-        check_saved_outputs(output_root, cases, evidence)
-    return evidence
+    return check_report(folder, cases, verify_saved_outputs=suite.get("verify_saved_outputs", False))
 
 
 def cpu_source_files(op, reference=None):
