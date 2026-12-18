@@ -74,6 +74,51 @@ assert torch.allclose(cpu_result, npu_result.cpu(), rtol=1e-6)
 print("Verification successful!")
 ```
 
+## GDN 反向直调
+
+在本目录下设置 `NPU_ARCH`。A2 用 `ascend910b`，A3 用 `ascend910_93`，A5 用 `ascend950`。
+安装当前仓的 `fla_npu`，并按 [ATK 测试说明](../../tests/atk/README.md) 准备 ATK 环境。示例测试使用对应算子的 CPU 标杆，组合入口还会与 `fla_npu.ops.ascendc.npu_chunk_gated_delta_rule_bwd` 逐元素核对。
+
+```bash
+export NPU_ARCH=ascend910b
+bash build_and_test.sh chunk_fwd_h
+bash build_and_test.sh chunk_gated_delta_rule_bwd_dhu
+bash build_and_test.sh chunk_gated_delta_rule_bwd
+```
+
+构建目标 `chunk_gated_delta_rule_bwd` 注册组合入口 `torch.ops.ascend_ops.chunk_gated_delta_rule_bwd_direct` 和下表四个可独立调用的单算子。构建系统继续使用原有的 `recursive_add_subdirectory()`，每个算子在自己的 `ascend910b`、`ascend910_93` 或 `ascend950` 子目录中声明架构编译参数。
+也可以把任一单算子名传给 `build_and_test.sh` 单独构建。所有入口均在 `torch.ops.ascend_ops` 下。
+
+| 顺序 | 单算子 | 主要输出 |
+| --- | --- | --- |
+| 1 | `chunk_gdn_bwd_intra` | `w, u, dv_local` |
+| 2 | `chunk_fwd_h` | `h, v_new, final_state`。反向重算无需末状态 |
+| 3 | `chunk_gated_delta_rule_bwd_dhu` | `dh, dh0, dv2`。只有提供 `h0` 时才返回 `dh0` 张量 |
+| 4 | `chunk_gated_delta_rule_bwd_finalize` | `dq, dk, dv, d_beta, d_g` |
+
+Host 准备各段的分块参数，在当前 NPU 流上依次提交四个核。变长索引只拷贝一次。
+四段共用按最大需求分配的工作区。第 2 段读完 `u` 后，第 3 段用它保存 `dv2`。
+
+```python
+import torch
+import torch_npu
+import ascend_ops
+
+# q、k、v、g_cumsum 和 A 沿用前向保存的结果。这里假设前向未开启归一化和 beta sigmoid。
+dq, dk, dv, d_beta, d_g, dh0, _, _ = torch.ops.ascend_ops.chunk_gated_delta_rule_bwd_direct(
+    q, k, v, g_cumsum, beta, A, d_o, 128 ** -0.5,
+    layout="BNSD", chunk_size=64, use_exp2=False,
+    cu_seqlens=[0, 64, 64, 130],
+)
+```
+
+- 大融合使用 [GDN 反向接口](../../fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd/docs/api.md) 的参数顺序和八项返回值。`K=V=128`，`chunk_size=64`，`HV/HK` 为 1 到 16 的整数。
+- `q/k/v/A/d_o` 为 BF16。`BNSD/NTD` 下 `q/k` 为 `[B,HK,T,128]`，`v` 为 `[B,HV,T,128]`。`BSND/TND` 交换这三者的头轴和序列轴。`d_o` 固定为 `[B,T,HV,128]`，`A` 为 `[B,HV,T,64]`。
+- `g` 是块内已累加的门控值。它和 `beta` 均为 `[B,T,HV]`，各自支持 BF16 或 FP32。两者混用时按 FP32 计算，返回梯度恢复各自的精度。单算子入口的标量门控用 `[B,HV,T]`。
+- 定长时省略 `cu_seqlens/chunk_indices`。变长时 `B=1`，索引传主机整数列表。上例的 `T=130`，中间是空序列。组合入口和 `chunk_fwd_h` 可自动补齐 `chunk_indices=[0,0,2,0,2,1]`。其余三个单算子要求成对提供。
+- `initial_state/dht` 为可选 BF16 张量。`state_v_first` 控制状态的末两维。归一化反向需同时提供 `q_rstd/k_rstd`，sigmoid 反向需 `beta_raw`。不支持 `use_gate_in_kernel=True`，最后两个预留梯度返回 `None`。
+- `chunk_fwd_h` 从 `g` 和 `gk` 中选一个。使用 `gk` 时传已处理的 `k`，其头数等于 `HV`。`chunk_gated_delta_rule_bwd_dhu` 的逐通道参数名是 `gK`，需要 `use_exp2=True`，状态布局参数名为 `transpose_state_layout`。单独调用 DHU 还支持 FP16、`V=256` 和 `chunk_size=128`。
+
 ## 开发指南：新增一个算子 | Developer Guide: Adding a New Operator
 
 为了实现一个新算子(如`add`)，您只需要提供一个C++实现即可。
