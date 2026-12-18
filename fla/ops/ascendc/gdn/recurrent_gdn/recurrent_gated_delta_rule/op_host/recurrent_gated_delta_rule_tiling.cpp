@@ -476,8 +476,8 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
         return ge::GRAPH_SUCCESS;
     }
     if (compileInfo_.isA6) {
-        // A6/arch92: RGDRV2 uses the same 4-token / 3-bank layout as arch35, plus one
-        // extra BF16 State conversion buffer (stateIo_ in
+        // A6/arch92: RGDRV2 uses the same 4-token / 3-bank layout as arch35, plus two
+        // BF16 checkpoint buffers (stateIo_ in
         // op_kernel/arch92/recurrent_gated_delta_rule.h) and two strided copy staging
         // buffers (stridedStaging_ / stridedOffsets_).
         constexpr uint64_t tokenTile = 4;
@@ -495,7 +495,7 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
             inputBuffers * tokenTile * dataBlockBytes +
             inputBuffers * tokenTile * dataBlockBytes +
             inputBuffers * tokenTile * dim * bf16Bytes +
-            (stateIsFp32 ? 0U : dim * dim * bf16Bytes) +
+            (stateIsFp32 ? 0U : 2U * dim * dim * bf16Bytes) +
             dim * dataBlockBytes +
             dim * sizeof(uint32_t);
         if (pipelineBytes + ubGuardBytes > compileInfo_.ubSize ||

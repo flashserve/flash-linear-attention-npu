@@ -23,6 +23,7 @@ using namespace AscendC::MicroAPI;
 constexpr uint32_t TOKEN_TILE = 4;
 constexpr uint32_t INPUT_BUFFERS = 2;
 constexpr uint32_t STATE_BANKS = 3;
+constexpr uint32_t STATE_IO_BUFFERS = 2;
 constexpr uint32_t DATA_BLOCK_BYTES = 32;
 constexpr uint32_t BF16_PER_BLOCK = DATA_BLOCK_BYTES / sizeof(bfloat16_t);
 constexpr uint16_t FP32_PER_REG = VECTOR_REG_WIDTH / sizeof(float);
@@ -215,9 +216,10 @@ __simd_vf__ inline void RecurrentGatedDeltaRuleVf(
         for (row = 0; row < REQUIRED_DIM; row += 2) {
             rowOffset = static_cast<uint32_t>(row) * REQUIRED_DIM;
             if constexpr (INITIAL_STATE && !std::is_same<stateType, float>::value) {
-                LoadAlign<stateType, LoadDist::DIST_NORM>(statePacked, stateIo + rowOffset);
+                __ubuf__ stateType *initialState = (__ubuf__ stateType *)stateIn;
+                LoadAlign<stateType, LoadDist::DIST_NORM>(statePacked, initialState + rowOffset);
                 LoadAlign<stateType, LoadDist::DIST_NORM>(
-                    statePackedNext, stateIo + rowOffset + REQUIRED_DIM);
+                    statePackedNext, initialState + rowOffset + REQUIRED_DIM);
                 Cast<float, stateType, B16_TO_FP32_ZERO>(state0, statePacked, maskB16);
                 Cast<float, stateType, B16_TO_FP32_ONE>(state1, statePacked, maskB16);
                 Cast<float, stateType, B16_TO_FP32_ZERO>(state2, statePackedNext, maskB16);
@@ -266,6 +268,14 @@ __simd_vf__ inline void RecurrentGatedDeltaRuleVf(
                 stateOut + rowOffset, state0, state1, maskFp32);
             StoreAlign<float, StoreDist::DIST_INTLV_B32>(
                 stateOut + rowOffset + REQUIRED_DIM, state2, state3, maskFp32);
+            if constexpr (!std::is_same<stateType, float>::value) {
+                Cast<stateType, float, FP32_TO_B16_ONE>(statePacked, state1, maskFp32);
+                Cast<stateType, float, FP32_TO_B16_ZERO>(statePacked, state0, maskFp32);
+                StoreAlign(stateIo + rowOffset, statePacked, maskB16);
+                Cast<stateType, float, FP32_TO_B16_ONE>(statePackedNext, state3, maskFp32);
+                Cast<stateType, float, FP32_TO_B16_ZERO>(statePackedNext, state2, maskFp32);
+                StoreAlign(stateIo + rowOffset + REQUIRED_DIM, statePackedNext, maskB16);
+            }
             if constexpr (std::is_same<outType, float>::value) {
                 StoreUnAlign(outputAddr, outSum, outputStore, 1);
                 StoreUnAlign(outputAddr, outSumNext, outputStore, 1);
@@ -286,7 +296,7 @@ constexpr uint8_t MUTEX_S_V = 2;
 constexpr uint8_t INPUT_MUTEX[INPUT_BUFFERS] = {3, 4};
 constexpr uint8_t OUTPUT_MUTEX[INPUT_BUFFERS] = {5, 6};
 constexpr uint8_t STATE_MUTEX[STATE_BANKS] = {7, 8, 9};
-constexpr uint8_t STATE_IO_MUTEX = 11;
+constexpr uint8_t STATE_IO_MUTEX[STATE_IO_BUFFERS] = {10, 11};
 struct RGDRV2InitParams {
     GM_ADDR query;
     GM_ADDR key;
@@ -421,8 +431,10 @@ private:
             offset += outputElements * sizeof(outType);
         }
         if constexpr (!std::is_same<stateType, float>::value) {
-            stateIo_ = LocalTensor<stateType>(TPosition::VECCALC, offset, stateElements);
-            offset += stateElements * sizeof(stateType);
+            for (uint32_t buffer = 0; buffer < STATE_IO_BUFFERS; ++buffer) {
+                stateIo_[buffer] = LocalTensor<stateType>(TPosition::VECCALC, offset, stateElements);
+                offset += stateElements * sizeof(stateType);
+            }
         }
         stridedStaging_ = LocalTensor<inType>(
             TPosition::VECCALC, offset, REQUIRED_DIM * DATA_BLOCK_BYTES / sizeof(inType));
@@ -747,17 +759,16 @@ private:
               bool BETA_SIGMOID, bool ALLOW_NEGATIVE, bool INITIAL_STATE>
     __aicore__ inline void ComputeOne(uint32_t inputBuffer, uint32_t outputBuffer,
                                      uint16_t token, uint32_t srcBank, uint32_t dstBank,
+                                     uint32_t stateIoBuffer,
                                      float aLog, float dtBias)
     {
         constexpr uint32_t gStride = DATA_BLOCK_BYTES / sizeof(gType);
         constexpr uint32_t betaStride = DATA_BLOCK_BYTES / sizeof(betaType);
         __ubuf__ stateType *stateIoAddr;
         if constexpr (std::is_same<stateType, float>::value) {
-            stateIoAddr = (__ubuf__ stateType *)stateBanks_[srcBank].GetPhyAddr();
-        } else if constexpr (INITIAL_STATE) {
-            stateIoAddr = (__ubuf__ stateType *)stateBanks_[srcBank].GetPhyAddr();
+            stateIoAddr = (__ubuf__ stateType *)stateBanks_[dstBank].GetPhyAddr();
         } else {
-            stateIoAddr = (__ubuf__ stateType *)stateIo_.GetPhyAddr();
+            stateIoAddr = (__ubuf__ stateType *)stateIo_[stateIoBuffer].GetPhyAddr();
         }
         RecurrentGatedDeltaRuleVf<VfMode::COMPUTE, inType, outType, stateType,
                                   gType, betaType, HAS_G, NORMALIZE_QK,
@@ -774,27 +785,15 @@ private:
             scale_, aLog, dtBias);
     }
 
-    __aicore__ inline void ConvertStateForStore(uint32_t bank)
-    {
-        __ubuf__ float *stateAddr = (__ubuf__ float *)stateBanks_[bank].GetPhyAddr();
-        __ubuf__ stateType *stateIoAddr = (__ubuf__ stateType *)stateIo_.GetPhyAddr();
-        RecurrentGatedDeltaRuleVf<VfMode::STORE_STATE, inType, outType, stateType,
-                                  gType, betaType, false, false, false, false, false, false>(
-            stateAddr, stateAddr, stateIoAddr,
-            (__ubuf__ inType *)stateAddr, (__ubuf__ inType *)stateAddr,
-            (__ubuf__ inType *)stateAddr, (__ubuf__ gType *)stateAddr,
-            (__ubuf__ betaType *)stateAddr, (__ubuf__ outType *)stateIoAddr,
-            0.0f, 0.0f, 0.0f);
-    }
-
-    __aicore__ inline void CopyStateOut(uint32_t bank, uint64_t stateSlot, uint64_t head)
+    __aicore__ inline void CopyStateOut(uint32_t bank, uint32_t stateIoBuffer,
+                                        uint64_t stateSlot, uint64_t head)
     {
         const uint64_t offset = stateOutStride0_ * stateSlot + stateOutStride1_ * head;
         DataCopyExtParams params{REQUIRED_DIM, REQUIRED_DIM * sizeof(stateType), 0, 0, 0};
         if constexpr (std::is_same<stateType, float>::value) {
             DataCopyPad(finalStateGm_[offset], stateBanks_[bank], params);
         } else {
-            DataCopyPad(finalStateGm_[offset], stateIo_, params);
+            DataCopyPad(finalStateGm_[offset], stateIo_[stateIoBuffer], params);
         }
     }
 
@@ -847,21 +846,29 @@ private:
                     return;
                 }
                 const uint32_t nextBank = (currentBank + 1U) % STATE_BANKS;
+                // Keep the checkpoint slot alive for MTE3 while Vector uses the other slot.
+                const uint32_t stateIoBuffer =
+                    static_cast<uint32_t>(seqIndex - task.seq0) % STATE_IO_BUFFERS;
                 Mutex::Lock<PIPE_V>(STATE_MUTEX[nextBank]);
                 if constexpr (std::is_same<stateType, float>::value) {
                     ComputeOne<HAS_G, NORMALIZE_QK, RAW_GATE,
                                BETA_SIGMOID, ALLOW_NEGATIVE, false>(
-                        inputBuffer, outputBuffer, token, currentBank, nextBank, aLog, dtBias);
-                } else if (tileIndex == 0 && token == 0) {
-                    Mutex::Lock<PIPE_V>(STATE_IO_MUTEX);
-                    ComputeOne<HAS_G, NORMALIZE_QK, RAW_GATE,
-                               BETA_SIGMOID, ALLOW_NEGATIVE, true>(
-                        inputBuffer, outputBuffer, token, currentBank, nextBank, aLog, dtBias);
-                    Mutex::Unlock<PIPE_V>(STATE_IO_MUTEX);
+                        inputBuffer, outputBuffer, token, currentBank, nextBank,
+                        stateIoBuffer, aLog, dtBias);
                 } else {
-                    ComputeOne<HAS_G, NORMALIZE_QK, RAW_GATE,
-                               BETA_SIGMOID, ALLOW_NEGATIVE, false>(
-                        inputBuffer, outputBuffer, token, currentBank, nextBank, aLog, dtBias);
+                    Mutex::Lock<PIPE_V>(STATE_IO_MUTEX[stateIoBuffer]);
+                    if (tileIndex == 0 && token == 0) {
+                        ComputeOne<HAS_G, NORMALIZE_QK, RAW_GATE,
+                                   BETA_SIGMOID, ALLOW_NEGATIVE, true>(
+                            inputBuffer, outputBuffer, token, currentBank, nextBank,
+                            stateIoBuffer, aLog, dtBias);
+                    } else {
+                        ComputeOne<HAS_G, NORMALIZE_QK, RAW_GATE,
+                                   BETA_SIGMOID, ALLOW_NEGATIVE, false>(
+                            inputBuffer, outputBuffer, token, currentBank, nextBank,
+                            stateIoBuffer, aLog, dtBias);
+                    }
+                    Mutex::Unlock<PIPE_V>(STATE_IO_MUTEX[stateIoBuffer]);
                 }
                 Mutex::Unlock<PIPE_V>(STATE_MUTEX[nextBank]);
                 if (hasNextTask && tokenCount > 1 && seqIndex == prefetchToken) {
@@ -876,17 +883,17 @@ private:
                     inputReady = true;
                 }
                 if (shouldStoreState_) {
+                    // BF16 MTE3 reads staging; only FP32 output owns the State bank.
                     if constexpr (!std::is_same<stateType, float>::value) {
-                        Mutex::Lock<PIPE_V>(STATE_IO_MUTEX);
-                        ConvertStateForStore(nextBank);
-                        Mutex::Unlock<PIPE_V>(STATE_IO_MUTEX);
-                        Mutex::Lock<PIPE_MTE3>(STATE_IO_MUTEX);
+                        Mutex::Lock<PIPE_MTE3>(STATE_IO_MUTEX[stateIoBuffer]);
+                    } else {
+                        Mutex::Lock<PIPE_MTE3>(STATE_MUTEX[nextBank]);
                     }
-                    Mutex::Lock<PIPE_MTE3>(STATE_MUTEX[nextBank]);
-                    CopyStateOut(nextBank, outputSlot, task.head);
-                    Mutex::Unlock<PIPE_MTE3>(STATE_MUTEX[nextBank]);
+                    CopyStateOut(nextBank, stateIoBuffer, outputSlot, task.head);
                     if constexpr (!std::is_same<stateType, float>::value) {
-                        Mutex::Unlock<PIPE_MTE3>(STATE_IO_MUTEX);
+                        Mutex::Unlock<PIPE_MTE3>(STATE_IO_MUTEX[stateIoBuffer]);
+                    } else {
+                        Mutex::Unlock<PIPE_MTE3>(STATE_MUTEX[nextBank]);
                     }
                 }
                 currentBank = nextBank;
@@ -920,7 +927,7 @@ private:
     GlobalTensor<stateType> finalStateGm_;
 
     LocalTensor<float> stateBanks_[STATE_BANKS];
-    LocalTensor<stateType> stateIo_;
+    LocalTensor<stateType> stateIo_[STATE_IO_BUFFERS];
     LocalTensor<inType> qTile_[INPUT_BUFFERS];
     LocalTensor<inType> kTile_[INPUT_BUFFERS];
     LocalTensor<inType> vTile_[INPUT_BUFFERS];
