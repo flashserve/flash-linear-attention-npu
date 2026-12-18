@@ -276,7 +276,7 @@ struct PrepareState {
         hasDtBias = td.hasGateDtBias;
         allowNegEigval = td.scaleBetaByTwoWhenNegEigval;
         useExp2 = td.useExp2ForGateCumsum;
-        totalChunks = td.totalChunkTileCount;
+        totalHeadTasks = td.totalChunkTileCount;
         outputA = td.hasAOutput;
         if (chunkSize <= 0) {
             chunkSize = kGdnChunkSize;
@@ -289,11 +289,17 @@ struct PrepareState {
         }
     }
 
-    __aicore__ inline int64_t TasksPerPack() const { return kTasksPerRound; }
+    struct TaskRange {
+        int64_t begin;
+        int64_t end;
+    };
 
-    __aicore__ inline int64_t PackCount() const
+    __aicore__ inline TaskRange CoreTaskRange() const
     {
-        return (totalChunks / HV) * CeilDiv(HV, kTasksPerRound);
+        const int64_t perCore = totalHeadTasks / numCore;
+        const int64_t extra = totalHeadTasks % numCore;
+        const int64_t begin = coreIdx * perCore + (coreIdx < extra ? coreIdx : extra);
+        return {begin, begin + perCore + (coreIdx < extra ? 1 : 0)};
     }
 
     __aicore__ inline int64_t PackWorkId(int64_t base, int64_t, int64_t taskIdx) const
@@ -306,14 +312,13 @@ struct PrepareState {
         int64_t nThis;
     };
 
-    // Never carry a partial head pack across a sequence-chunk boundary.
-    __aicore__ inline PackWalk MakePackWalk(int64_t pack, int64_t packSize) const
+    // Keep K/KKT sharing local to one chunk within this core's task range.
+    __aicore__ inline PackWalk MakePackWalk(int64_t base, int64_t end) const
     {
-        const int64_t packsPerChunk = CeilDiv(HV, packSize);
-        const int64_t headStart = (pack % packsPerChunk) * packSize;
-        const int64_t remain = HV - headStart;
-        return { (pack / packsPerChunk) * HV + headStart,
-                 remain < packSize ? remain : packSize };
+        const int64_t chunkRemain = HV - base % HV;
+        const int64_t remain = end - base;
+        const int64_t count = remain < chunkRemain ? remain : chunkRemain;
+        return {base, count < kTasksPerRound ? count : kTasksPerRound};
     }
 
     // A split HK group is recomputed independently in each pack.
@@ -341,7 +346,7 @@ struct PrepareState {
     int64_t B, HK, HV, T, K, V, HRatio, chunkSize;
     int64_t isVariable, hasChunkIndices;
     int64_t useQkL2norm, useGateInKernel, useBetaSigmoid, hasDtBias, allowNegEigval, useExp2;
-    int64_t totalChunks, outputA;
+    int64_t totalHeadTasks, outputA;
     int64_t coreIdx, numCore, subBlock, auxReady;
 };
 
