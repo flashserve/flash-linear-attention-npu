@@ -20,113 +20,24 @@ $$Y = (I + A)^{-1}$$
 
 ---
 
-## 2. 接口定义
+## 支持范围
 
-### 2.1 ACLNN 接口
+| 项目 | 支持情况 |
+| --- | --- |
+| 设备 | Ascend A2、A3、A5 |
+| 输入与输出 dtype | FP16、BF16，输出 dtype 与输入一致 |
+| chunk 大小 | 16、32、64、128，由输入末维决定 |
+| 定长布局 | BSND、BNSD。ACLNN 同时接受 BHTD 作为 BNSD 的别名 |
+| 变长布局 | TND、NTD，须提供累计长度及 chunk 索引 |
 
-```cpp
-// 获取执行所需的 workspace 大小
-aclnnStatus aclnnSolveTriGetWorkspaceSize(
-    const aclTensor *x,
-    const aclIntArray *cuSeqlens,
-    const aclIntArray *chunkIndices,
-    const char *layout,
-    const aclTensor *xOut,
-    uint64_t *workspaceSize,
-    aclOpExecutor **executor);
+## 属性
 
-// 执行算子计算
-aclnnStatus aclnnSolveTri(
-    void *workspace,
-    uint64_t workspaceSize,
-    aclOpExecutor *executor,
-    aclrtStream stream);
-```
+`layout` 默认为 `bsnd`。参数、返回码和调用示例见 [接口文档](docs/api.md)。
 
-### 2.2 PyTorch 接口
+## 已知限制
 
-```python
-torch.ops.npu.npu_solve_tri(
-    x: Tensor,
-    cu_seqlens: Optional[List[int]] = None,
-    chunk_indices: Optional[List[int]] = None,
-    layout: str = "bsnd"
-) -> Tensor
-```
+- 每个 chunk 的输入需为严格下三角矩阵。算子不检查输入的矩阵元素。
+- 定长布局要求两个变长数组均为空。变长布局允许元数据包含空序列，打包后的总 token 数必须为正。
+- 尾块只保证实际行数对应的方阵结果，填充区域无数值约定。
 
----
-
-## 3. 输入参数
-
-| 参数 | 数据类型 | 是否必须 | 描述 |
-|------|----------|----------|------|
-| x | FLOAT16/BFLOAT16 | 是 | 输入下三角矩阵 |
-| cu_seqlens | INT64 | TND/NTD 模式必须 | 累积序列长度 |
-| chunk_indices | INT64 | TND/NTD 模式必须 | 展平的 `(seq_id, chunk_id)` 对 |
-| layout | string | 否 | 数据布局，支持 "bsnd"、"bnsd"、"tnd"、"ntd"，默认 "bsnd" |
-
----
-
-## 4. 输入约束
-
-1. **数据类型**：输入 x 仅支持 FLOAT16 和 BFLOAT16
-2. **chunkSize**：最后一维支持 16、32、64 和 128；批次、head 和 token 维度均须为正。
-3. **变长模式**：`tnd` 和 `ntd` 必须同时提供 `cu_seqlens` 和 `chunk_indices`；定长布局不得提供这两个参数。`cu_seqlens` 从 0 开始、以 `total_T` 结束且非递减，相邻相等表示空序列；目前不支持所有序列均为空。
-4. **chunk 索引**：展平数组中的每对为原始序列编号和该序列内从 0 开始的 chunk 编号，每个非空 chunk 必须恰好出现一次。各对可按任意顺序排列。尾部不足一个 chunk 时只计算有效矩阵区域。
-5. **输出**：ACLNN 的 `xOut` 必须与 `x` 的 shape 和 dtype 一致且连续。Python 包装层返回新分配的同 shape、同 dtype 输出。
-
-完整接口约束参见 [docs/api.md](docs/api.md)，实现概述参见 [docs/design.md](docs/design.md)。
-
-本次新增的 shape、dtype、layout、输出及变长元数据校验和结构化错误仅用于 A2/A3。A5 沿用当前上游检查行为，调用方仍须满足其原有输入约束；不能将 A2/A3 的非法输入拦截结果视作 A5 的保证。
-
----
-
-## 5. 输出参数
-
-| 输出 | 数据类型 | 描述 |
-|------|----------|------|
-| xOut | FLOAT16/BFLOAT16 | 输出矩阵，shape 与输入一致 |
-
----
-
-## 6. 算子实现
-
-### 6.1 算法原理
-
-A2/A3 的 chunk 64 路径使用 AIC/AIV 协同求解，chunk 16/32/128 使用 FP32 Vector 前向替代。A5 按 chunk size 分发到对应实现。FP32 是内部计算或中间存储精度，不表示公开接口接受 FP32 输入。
-
-新增 workspace 计算和 kernel 优化仅用于 A2/A3。A5 使用当前上游的 workspace 计算和 kernel 分发，`arch35` 实现未因本 PR 改动。注册配置按平台分开，A2/A3 使用 `PrecisionReduceFlag(false)`，A5 保留基线的 `true`；该字段控制混合精度类型选择，不改变 kernel 内部的 FP32 运算。
-
-## 7. 目录结构
-
-```
-solve_tri/
-├── docs/
-│   ├── aclnnSolveTri.md
-│   ├── api.md
-│   └── design.md
-├── op_host/
-│   ├── op_api/
-│   │   ├── aclnn_solve_tri.cpp
-│   │   ├── aclnn_solve_tri.h
-│   │   └── solve_tri.cpp
-│   ├── solve_tri_def.cpp
-│   ├── solve_tri_tiling.cpp
-│   ├── solve_tri_tiling.h
-│   └── CMakeLists.txt
-├── op_kernel/
-│   ├── arch35/
-│   │   ├── mem.h
-│   │   ├── solve_tri_ascend950.h
-│   │   └── solve_tri_ascend950_common.h
-│   ├── solve_tri.cpp
-│   ├── solve_tri_common.h
-│   ├── solve_tri_cube.h
-│   ├── solve_tri_fp32.h
-│   ├── solve_tri_vector.h
-│   └── solve_tri_vector_fp32.h
-├── test/
-│   └── test.py
-├── CMakeLists.txt
-└── README.md
-```
+分块公式、流水和同步见 [设计文档](docs/design.md)。精度、契约和内存检测的执行入口见 [ATK 测试](../../../../../../tests/atk/solve_tri/README.md)。

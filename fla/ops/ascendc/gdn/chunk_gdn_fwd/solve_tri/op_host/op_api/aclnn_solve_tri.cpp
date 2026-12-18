@@ -298,17 +298,15 @@ static aclnnStatus ParamsDataContiguous(SolveTriParams &params, aclOpExecutor *e
      SolveTriParams params{x, cuSeqlens, chunkIndices, layout, xOut};
      const bool isA2A3 = GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2201;
 
-     if (isA2A3) {
-         if (workspaceSize == nullptr) {
-             InvalidArgument("workspaceSize", "actual=nullptr; expected a non-null pointer");
-             return ACLNN_ERR_PARAM_NULLPTR;
-         }
-         if (executor == nullptr) {
-             InvalidArgument("executor", "actual=nullptr; expected a non-null pointer");
-             return ACLNN_ERR_PARAM_NULLPTR;
-         }
-     }
- 
+    if (workspaceSize == nullptr) {
+        InvalidArgument("workspaceSize", "actual=nullptr; expected a non-null pointer");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (executor == nullptr) {
+        InvalidArgument("executor", "actual=nullptr; expected a non-null pointer");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+
      L2_DFX_PHASE_1(aclnnSolveTri, DFX_IN(x, cuSeqlens, chunkIndices, layout), DFX_OUT(xOut));
  
      auto uniqueExecutor = CREATE_EXECUTOR();

@@ -39,6 +39,30 @@ using namespace AscendC;
 //   ub_fp32Nz8        : FP32 16×8 分型（I / FullA / 叶子逆，给 Cube）
 // ============================================================================
 
+namespace SolveTri128Sync {
+constexpr uint16_t kFixToLoad = 0;
+constexpr uint16_t kOperandLoadToFix = 0;
+constexpr uint16_t kOperandLoadToMatmul = 0;
+constexpr uint16_t kDataLoadToFix = 0;
+constexpr uint16_t kLoadToVector = 0;
+constexpr uint16_t kStoreToVector = 0;
+constexpr uint16_t kLeafStoreToVector = 1;
+constexpr uint16_t kMatmulToFix = 0;
+constexpr uint16_t kMergeMatmulToFix = 1;
+constexpr uint16_t kMatmulToOperandReuse = 2;
+constexpr uint16_t kScalarToVector = 0;
+constexpr uint16_t kVectorToLoad = 0;
+constexpr uint16_t kVectorToStore = 0;
+constexpr uint16_t kLeafVectorToStore = 1;
+constexpr uint16_t kVectorToScalar = 0;
+
+constexpr uint16_t kWorkspaceReady = 0x1;
+constexpr uint16_t kLeavesReady = 0x2;
+constexpr uint16_t kAuxReady = 0x3;
+static_assert(kStoreToVector != kLeafStoreToVector && kVectorToStore != kLeafVectorToStore &&
+              kMatmulToFix != kMergeMatmulToFix);
+} // namespace SolveTri128Sync
+
 constexpr uint32_t kChunk128 = 128;
 constexpr int32_t kNumFracs128 = static_cast<int32_t>(kChunk128 / 16); // 8，L0C/UB 16×16
 constexpr int32_t kNumMFracs128 = kNumFracs128;                        // 8，FP32 NZ M 向
@@ -165,8 +189,8 @@ public:
                                           AscendC::LocalTensor<float> l0CTensor, uint32_t cur)
     {
         FixpipeL0cToGmNzCs(gm_ws, l0CTensor, cur, cur, cur, kChunk128 * 8);
-        SetFlag<AscendC::HardEvent::FIX_MTE2>(0);
-        WaitFlag<AscendC::HardEvent::FIX_MTE2>(0);
+        SetFlag<AscendC::HardEvent::FIX_MTE2>(SolveTri128Sync::kFixToLoad);
+        WaitFlag<AscendC::HardEvent::FIX_MTE2>(SolveTri128Sync::kFixToLoad);
         CopyGmNzRectToL1(l1Tensor, cur, cur);
     }
 
@@ -176,8 +200,8 @@ public:
                                              uint32_t srcN, uint32_t blockSize)
     {
         FixpipeL0cToGmNzCs(gm_ws, l0CTensor, blockSize, blockSize, srcN, kChunk128 * 8);
-        SetFlag<AscendC::HardEvent::FIX_MTE2>(0);
-        WaitFlag<AscendC::HardEvent::FIX_MTE2>(0);
+        SetFlag<AscendC::HardEvent::FIX_MTE2>(SolveTri128Sync::kFixToLoad);
+        WaitFlag<AscendC::HardEvent::FIX_MTE2>(SolveTri128Sync::kFixToLoad);
         CopyGmNzRectToL1(l1Tensor, blockSize, blockSize);
     }
 
@@ -265,16 +289,16 @@ public:
     __aicore__ inline void GenLocalVcsAux()
     {
         AscendC::Duplicate(ub_vcs_I_fp32, (float)0, static_cast<int32_t>(kVcsPackedElems32));
-        SetFlag<AscendC::HardEvent::V_S>(0);
-        WaitFlag<AscendC::HardEvent::V_S>(0);
+        SetFlag<AscendC::HardEvent::V_S>(SolveTri128Sync::kVectorToScalar);
+        WaitFlag<AscendC::HardEvent::V_S>(SolveTri128Sync::kVectorToScalar);
         for (uint32_t i = 0; i < kVcs32; i++) {
             ub_vcs_I_fp32.SetValue(i * kVcs32 + i, 1.0f);
             ub_vcs_I_fp32.SetValue(kVcs32NzElems + i * kVcs32 + i, 1.0f);
         }
         AscendC::Duplicate(ub_idx_b32, (uint32_t)0, 8);
         ub_idx_b32.SetValue(0, (uint32_t)0);
-        SetFlag<AscendC::HardEvent::S_V>(0);
-        WaitFlag<AscendC::HardEvent::S_V>(0);
+        SetFlag<AscendC::HardEvent::S_V>(SolveTri128Sync::kScalarToVector);
+        WaitFlag<AscendC::HardEvent::S_V>(SolveTri128Sync::kScalarToVector);
     }
 
     // 仅 sub0：128×128 NZ I / Zero → FP32 16×8 后上 L1。blk16 仅 aux 阶段使用。
@@ -295,16 +319,16 @@ public:
         AscendC::Cast(ub_fp32Nz16, ub_inDtypeScratch, AscendC::RoundMode::CAST_NONE, chunkElems);
         NzFp32Blk16ToBlk8(ub_fp32Nz8, ub_fp32Nz16, kChunk128);
 
-        SetFlag<AscendC::HardEvent::V_MTE3>(0);
-        WaitFlag<AscendC::HardEvent::V_MTE3>(0);
+        SetFlag<AscendC::HardEvent::V_MTE3>(SolveTri128Sync::kVectorToStore);
+        WaitFlag<AscendC::HardEvent::V_MTE3>(SolveTri128Sync::kVectorToStore);
         ub_to_l1(l1_I, ub_fp32Nz8, kChunk128);
         Duplicate(ub_fp32Nz16, (float)0, chunkElems);
-        SetFlag<AscendC::HardEvent::V_MTE3>(1);
-        WaitFlag<AscendC::HardEvent::V_MTE3>(1);
+        SetFlag<AscendC::HardEvent::V_MTE3>(SolveTri128Sync::kLeafVectorToStore);
+        WaitFlag<AscendC::HardEvent::V_MTE3>(SolveTri128Sync::kLeafVectorToStore);
         ub_to_l1(l1_Zero, ub_fp32Nz16, kChunk128);
-        AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(0x3);
-        SetFlag<AscendC::HardEvent::MTE3_V>(0);
-        WaitFlag<AscendC::HardEvent::MTE3_V>(0);
+        AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(SolveTri128Sync::kAuxReady);
+        SetFlag<AscendC::HardEvent::MTE3_V>(SolveTri128Sync::kStoreToVector);
+        WaitFlag<AscendC::HardEvent::MTE3_V>(SolveTri128Sync::kStoreToVector);
     }
 
     // 本 Vector：全局叶子 [base, base+2)，打包 32×64 VCS，结果 2×32×32 NZ
@@ -321,8 +345,8 @@ public:
 
         uint16_t src_blk_stride = static_cast<uint16_t>(row_stride / 16 - 1);
         uint16_t des_blk_stride = static_cast<uint16_t>(kVcs32 / 16 - 1); // 1，32×32 连续行
-        SetFlag<AscendC::HardEvent::V_MTE2>(0);
-        WaitFlag<AscendC::HardEvent::V_MTE2>(0);
+        SetFlag<AscendC::HardEvent::V_MTE2>(SolveTri128Sync::kVectorToLoad);
+        WaitFlag<AscendC::HardEvent::V_MTE2>(SolveTri128Sync::kVectorToLoad);
         for (uint64_t li = 0; li < kLeavesPerVec32; li++) {
             uint64_t gLeaf = leafBase + li;
             if (gLeaf >= numCurLeaves) {
@@ -343,8 +367,8 @@ public:
                                   AscendC::DataCopyParams(rows, 1, src_blk_stride, des_blk_stride));
             }
         }
-        SetFlag<AscendC::HardEvent::MTE2_V>(0);
-        WaitFlag<AscendC::HardEvent::MTE2_V>(0);
+        SetFlag<AscendC::HardEvent::MTE2_V>(SolveTri128Sync::kLoadToVector);
+        WaitFlag<AscendC::HardEvent::MTE2_V>(SolveTri128Sync::kLoadToVector);
         AscendC::Muls(ub_vcs_A, ub_vcs_A, (InDtype)(-1.0f), kVcsPackedElems32);
         AscendC::Cast(ub_vcs_A_fp32, ub_vcs_A, AscendC::RoundMode::CAST_NONE, kVcsPackedElems32);
 
@@ -379,8 +403,8 @@ public:
     {
         constexpr int32_t chunkElems = static_cast<int32_t>(kWsElems128);
         AscendC::Duplicate(ub_FullA, (InDtype)0, chunkElems);
-        SetFlag<AscendC::HardEvent::V_MTE2>(0);
-        WaitFlag<AscendC::HardEvent::V_MTE2>(0);
+        SetFlag<AscendC::HardEvent::V_MTE2>(SolveTri128Sync::kVectorToLoad);
+        WaitFlag<AscendC::HardEvent::V_MTE2>(SolveTri128Sync::kVectorToLoad);
         AscendC::Nd2NzParams p;
         p.ndNum = 1;
         p.nValue = static_cast<uint32_t>(actual_size);
@@ -391,8 +415,8 @@ public:
         p.dstNzC0Stride = kChunk128;
         p.dstNzMatrixStride = 0;
         AscendC::DataCopy(ub_FullA, gm_a[x_gm_offset], p);
-        SetFlag<AscendC::HardEvent::MTE2_V>(0);
-        WaitFlag<AscendC::HardEvent::MTE2_V>(0);
+        SetFlag<AscendC::HardEvent::MTE2_V>(SolveTri128Sync::kLoadToVector);
+        WaitFlag<AscendC::HardEvent::MTE2_V>(SolveTri128Sync::kLoadToVector);
         AscendC::Muls(ub_FullA, ub_FullA, (InDtype)(-1.0f), chunkElems);
         AscendC::Cast(ub_FullA_fp32_blk16, ub_FullA, AscendC::RoundMode::CAST_NONE, chunkElems);
         NzFp32Blk16ToBlk8(ub_FullA_fp32_blk8, ub_FullA_fp32_blk16, kChunk128);
@@ -404,8 +428,8 @@ public:
     {
         AscendC::Cast(ub_inDtypeScratch, ub_vcs_res_nz, AscendC::RoundMode::CAST_RINT,
                       static_cast<int32_t>(kVcs32NzElems));
-        SetFlag<AscendC::HardEvent::V_MTE3>(0);
-        WaitFlag<AscendC::HardEvent::V_MTE3>(0);
+        SetFlag<AscendC::HardEvent::V_MTE3>(SolveTri128Sync::kVectorToStore);
+        WaitFlag<AscendC::HardEvent::V_MTE3>(SolveTri128Sync::kVectorToStore);
         const uint32_t nWrite = static_cast<uint32_t>(cur);
         const uint32_t rows = static_cast<uint32_t>(actual_size);
         for (uint32_t tr = 0; tr < nWrite; tr += 16) {
@@ -495,8 +519,8 @@ public:
         loadB.sid = 0;
         AscendC::LoadData(l0B, l1B, loadB);
 
-        SetFlag<AscendC::HardEvent::MTE1_M>(0);
-        WaitFlag<AscendC::HardEvent::MTE1_M>(0);
+        SetFlag<AscendC::HardEvent::MTE1_M>(SolveTri128Sync::kOperandLoadToMatmul);
+        WaitFlag<AscendC::HardEvent::MTE1_M>(SolveTri128Sync::kOperandLoadToMatmul);
 
         AscendC::MmadParams mmad;
         mmad.m = n;
@@ -516,8 +540,8 @@ public:
         const bool shareL0 = (cur > 64);
         MbhMatmulToL0C(l1A0, l1B0, l0a_X, l0b_X, l0C, cur, true);
         if (shareL0) {
-            SetFlag<AscendC::HardEvent::M_MTE1>(2);
-            WaitFlag<AscendC::HardEvent::M_MTE1>(2);
+            SetFlag<AscendC::HardEvent::M_MTE1>(SolveTri128Sync::kMatmulToOperandReuse);
+            WaitFlag<AscendC::HardEvent::M_MTE1>(SolveTri128Sync::kMatmulToOperandReuse);
             MbhMatmulToL0C(l1A1, l1B1, l0a_X, l0b_X, l0C, cur, false);
         } else {
             MbhMatmulToL0C(l1A1, l1B1, l0a_Y, l0b_Y, l0C, cur, false);
@@ -530,22 +554,22 @@ public:
     __aicore__ inline void WriteMergedDiagToL1(int64_t cur, int32_t nextBlock,
                                                int32_t drvStart, int32_t othStart)
     {
-        SetFlag<AscendC::HardEvent::MTE1_FIX>(0);
-        WaitFlag<AscendC::HardEvent::MTE1_FIX>(0);
+        SetFlag<AscendC::HardEvent::MTE1_FIX>(SolveTri128Sync::kOperandLoadToFix);
+        WaitFlag<AscendC::HardEvent::MTE1_FIX>(SolveTri128Sync::kOperandLoadToFix);
         FixpipeL0cToL1MBH(l1_X, l0c_Zero, kChunk128, kChunk128);
         FixpipeL0cToL1MBH(l1_INPUT, l0c_Zero, kChunk128, kChunk128);
-        SetFlag<AscendC::HardEvent::M_FIX>(1);
-        WaitFlag<AscendC::HardEvent::M_FIX>(1);
-        SetFlag<AscendC::HardEvent::MTE2_FIX>(0);
-        WaitFlag<AscendC::HardEvent::MTE2_FIX>(0);
+        SetFlag<AscendC::HardEvent::M_FIX>(SolveTri128Sync::kMergeMatmulToFix);
+        WaitFlag<AscendC::HardEvent::M_FIX>(SolveTri128Sync::kMergeMatmulToFix);
+        SetFlag<AscendC::HardEvent::MTE2_FIX>(SolveTri128Sync::kDataLoadToFix);
+        WaitFlag<AscendC::HardEvent::MTE2_FIX>(SolveTri128Sync::kDataLoadToFix);
 
         // 整块 cur×cur 经 ChannelSplit 落到 128-wide workspace，再按对角块搬回 L1。
         // 不能从 L0C 偏置做 64×64 Fixpipe：随后 GM→L1 的 MTE2 若只等 FIX_MTE1，
         // 后写的 BR 块会来不及进 L1，下一层读到清零后的 X（BR 全 0）。
         FixpipeL0cToGmNzCs(gm_ws, l0c_Y, static_cast<uint32_t>(cur), static_cast<uint32_t>(cur),
                            static_cast<uint32_t>(cur), kChunk128 * 8);
-        SetFlag<AscendC::HardEvent::FIX_MTE2>(0);
-        WaitFlag<AscendC::HardEvent::FIX_MTE2>(0);
+        SetFlag<AscendC::HardEvent::FIX_MTE2>(SolveTri128Sync::kFixToLoad);
+        WaitFlag<AscendC::HardEvent::FIX_MTE2>(SolveTri128Sync::kFixToLoad);
 
         int32_t numBlocks = static_cast<int32_t>(cur) / nextBlock;
         int32_t mFracsBlk = nextBlock / 16;
@@ -573,8 +597,8 @@ public:
                                        int32_t drvStart, int32_t othStart)
     {
         MbhPairToL0C(l1_I, l1_I, l1_X, l1_MNEG, l0c_X, cur);
-        SetFlag<AscendC::HardEvent::M_FIX>(0);
-        WaitFlag<AscendC::HardEvent::M_FIX>(0);
+        SetFlag<AscendC::HardEvent::M_FIX>(SolveTri128Sync::kMatmulToFix);
+        WaitFlag<AscendC::HardEvent::M_FIX>(SolveTri128Sync::kMatmulToFix);
         FixpipeL0cToL1(l1_Y, l0c_X, static_cast<uint32_t>(cur));
 
         AscendC::PipeBarrier<PIPE_ALL>();
@@ -584,8 +608,8 @@ public:
         if (!lastLevel) {
             WriteMergedDiagToL1(cur, blockSize * 2, drvStart, othStart);
         } else {
-            SetFlag<AscendC::HardEvent::M_FIX>(1);
-            WaitFlag<AscendC::HardEvent::M_FIX>(1);
+            SetFlag<AscendC::HardEvent::M_FIX>(SolveTri128Sync::kMergeMatmulToFix);
+            WaitFlag<AscendC::HardEvent::M_FIX>(SolveTri128Sync::kMergeMatmulToFix);
             FixpipeL0cToGM(gm_out[x_gm_offset], l0c_Y,
                            static_cast<uint32_t>(actual_size), static_cast<uint32_t>(cur),
                            static_cast<uint32_t>(row_stride));
@@ -616,9 +640,9 @@ public:
 
                 AivVcsLocalLeaves(x_gm_offset, row_stride, cur, actual_size);
 
-                AscendC::CrossCoreWaitFlag<0x2>(0x1);
-                SetFlag<AscendC::HardEvent::V_MTE3>(0);
-                WaitFlag<AscendC::HardEvent::V_MTE3>(0);
+                AscendC::CrossCoreWaitFlag<0x2>(SolveTri128Sync::kWorkspaceReady);
+                SetFlag<AscendC::HardEvent::V_MTE3>(SolveTri128Sync::kVectorToStore);
+                WaitFlag<AscendC::HardEvent::V_MTE3>(SolveTri128Sync::kVectorToStore);
                 if (cur <= 32) {
                     if (sub_block_idx == 0) {
                         WriteVcsLeafMte3(actual_size, cur, x_gm_offset, row_stride);
@@ -627,17 +651,17 @@ public:
                     AivScatterLeavesToL1(cur, drvStart, othStart);
                     if (sub_block_idx == 0) {
                         // FullA 复用 big0/big1：必须等 scatter 读完 blk8
-                        SetFlag<AscendC::HardEvent::MTE3_V>(1);
-                        WaitFlag<AscendC::HardEvent::MTE3_V>(1);
+                        SetFlag<AscendC::HardEvent::MTE3_V>(SolveTri128Sync::kLeafStoreToVector);
+                        WaitFlag<AscendC::HardEvent::MTE3_V>(SolveTri128Sync::kLeafStoreToVector);
                         AivPrepFullA(x_gm_offset, row_stride, actual_size);
-                        SetFlag<AscendC::HardEvent::V_MTE3>(1);
-                        WaitFlag<AscendC::HardEvent::V_MTE3>(1);
+                        SetFlag<AscendC::HardEvent::V_MTE3>(SolveTri128Sync::kLeafVectorToStore);
+                        WaitFlag<AscendC::HardEvent::V_MTE3>(SolveTri128Sync::kLeafVectorToStore);
                         ub_to_l1(l1_MNEG, ub_FullA_fp32_blk8, kChunk128);
                     }
                 }
-                SetFlag<AscendC::HardEvent::MTE3_V>(0);
-                WaitFlag<AscendC::HardEvent::MTE3_V>(0);
-                AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(0x2);
+                SetFlag<AscendC::HardEvent::MTE3_V>(SolveTri128Sync::kStoreToVector);
+                WaitFlag<AscendC::HardEvent::MTE3_V>(SolveTri128Sync::kStoreToVector);
+                AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(SolveTri128Sync::kLeavesReady);
             }
         }
 
@@ -649,16 +673,16 @@ public:
                 ComputeTile(loop_idx, x_gm_offset, cur, actual_size);
 
                 if (loop_idx == core_idx) {
-                    AscendC::CrossCoreWaitFlag<0x4>(0x3);
+                    AscendC::CrossCoreWaitFlag<0x4>(SolveTri128Sync::kAuxReady);
                     MbhMatmulToL0C(l1_Zero, l1_Zero, l0a_X, l0b_X, l0c_Zero, kChunk128, true);
-                    SetFlag<AscendC::HardEvent::M_FIX>(0);
-                    WaitFlag<AscendC::HardEvent::M_FIX>(0);
+                    SetFlag<AscendC::HardEvent::M_FIX>(SolveTri128Sync::kMatmulToFix);
+                    WaitFlag<AscendC::HardEvent::M_FIX>(SolveTri128Sync::kMatmulToFix);
                 }
 
                 FixpipeL0cToL1MBH(l1_X, l0c_Zero, kChunk128, kChunk128);
                 FixpipeL0cToL1MBH(l1_INPUT, l0c_Zero, kChunk128, kChunk128);
-                AscendC::CrossCoreSetFlag<0x2, PIPE_MTE2>(0x1);
-                AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE1>(0x2);
+                AscendC::CrossCoreSetFlag<0x2, PIPE_MTE2>(SolveTri128Sync::kWorkspaceReady);
+                AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE1>(SolveTri128Sync::kLeavesReady);
 
                 if (cur <= 32) {
                     // 写回已由 AIV MTE3 完成
