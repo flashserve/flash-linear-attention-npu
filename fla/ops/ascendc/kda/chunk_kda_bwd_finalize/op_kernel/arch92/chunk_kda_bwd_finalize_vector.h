@@ -189,13 +189,26 @@ __aicore__ inline void VectorStage1(VectorContext &ctx, const FinalizeChunkInfo 
     auto lowNd = UbBytes(ctx, kPreKeLo).ReinterpretCast<bfloat16_t>();
 
     const int64_t token = FinalizeTokenOffset(*ctx.tiling_, chunk, head, KDA_FINALIZE_DIM);
+    const int64_t betaOffset = FinalizeTokenOffset(*ctx.tiling_, chunk, head, 1);
     const int64_t hState = FinalizeHOffset(*ctx.tiling_, chunk, head);
     const int64_t state = FinalizeDhOffset(*ctx.tiling_, chunk, head);
     LoadModelRows(ctx, kUb, ctx.k_, token, chunk.validRows * KDA_FINALIZE_DIM, ctx.tiling_->qkTokenMajor);
     AscendC::DataCopy(gkUb, ctx.gk_[token], chunk.validRows * KDA_FINALIZE_DIM);
     AscendC::DataCopy(hUb, ctx.h_[hState], KDA_FINALIZE_STATE_ELEMS);
     AscendC::DataCopy(dhUb, ctx.dh_[state], KDA_FINALIZE_STATE_ELEMS);
-    InputReady(ctx, owner);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ctx.mte2ToV_[owner]);
+
+    // Prefetch Stage3's beta and q into persistent HeadBase(0) slots so their
+    // GM->UB MTE2 overlaps with FinalizeStage0VF and VectorDwResidual.
+    auto betaUb = UbBytes(ctx, HeadBase(owner) + kBeta).ReinterpretCast<DTYPE_BETA>();
+    auto qUb = UbBytes(ctx, HeadBase(owner) + kHeadQ).ReinterpretCast<bfloat16_t>();
+    AscendC::DataCopyExtParams betaCopy{1, static_cast<uint32_t>(chunk.validRows * sizeof(DTYPE_BETA)), 0, 0, 0};
+    AscendC::DataCopyPadExtParams<DTYPE_BETA> betaPad{true, 0, 0, static_cast<DTYPE_BETA>(0)};
+    AscendC::DataCopyPad(betaUb, ctx.beta_[betaOffset], betaCopy, betaPad);
+    LoadModelRows(ctx, qUb, ctx.q_, token, chunk.validRows * KDA_FINALIZE_DIM, ctx.tiling_->qkTokenMajor);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ctx.mte2ToV_[1]);
+
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ctx.mte2ToV_[owner]);
     FinalizeStage0VF(
         reinterpret_cast<__ubuf__ bfloat16_t *>(kENd.GetPhyAddr()),
         reinterpret_cast<__ubuf__ bfloat16_t *>(lowNd.GetPhyAddr()),
@@ -223,16 +236,18 @@ __aicore__ inline void VectorStage3(VectorContext &ctx, const FinalizeChunkInfo 
     auto zW = UbBytes(ctx, kZw + owner * KDA_FINALIZE_MATRIX_FP32_BYTES).ReinterpretCast<float>();
     auto betaUb = UbBytes(ctx, HeadBase(owner) + kBeta).ReinterpretCast<DTYPE_BETA>();
     auto zBNd = UbBytes(ctx, kZb).ReinterpretCast<bfloat16_t>();
+    // beta and q were prefetched in VectorStage1; wait for them before Stage2VF.
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ctx.mte2ToV_[1]);
 
-    auto qUb = UbBytes(ctx, HeadBase(owner) + kHeadQ).ReinterpretCast<bfloat16_t>();
-    const int64_t betaOffset = FinalizeTokenOffset(*ctx.tiling_, chunk, head, 1);
-    const int64_t token = FinalizeTokenOffset(*ctx.tiling_, chunk, head, KDA_FINALIZE_DIM);
+    // Prefetch Band 0's dAqk into kLocalRawD [128,144) KiB (disjoint from
+    // Stage3's kZb [112,128) KiB and VectorTzaResidual [0,24) KiB) so its MTE2
+    // overlaps with FinalizeStage2VF, VectorTzaResidual, and Cube Stage4/6.
+    auto dAqkFp32 = UbBytes(ctx, kLocalRawD).ReinterpretCast<float>();
+    const int64_t matrixToken = FinalizeTokenOffset(*ctx.tiling_, chunk, head, KDA_FINALIZE_CHUNK);
+    const uint32_t matrixElems = static_cast<uint32_t>(chunk.validRows) * KDA_FINALIZE_CHUNK;
+    AscendC::DataCopy(dAqkFp32, ctx.dAqk_[matrixToken], matrixElems);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ctx.mte2ToV_[1]);
 
-    AscendC::DataCopyExtParams betaCopy{1, static_cast<uint32_t>(chunk.validRows * sizeof(DTYPE_BETA)), 0, 0, 0};
-    AscendC::DataCopyPadExtParams<DTYPE_BETA> betaPad{true, 0, 0, static_cast<DTYPE_BETA>(0)};
-    AscendC::DataCopyPad(betaUb, ctx.beta_[betaOffset], betaCopy, betaPad);
-    LoadModelRows(ctx, qUb, ctx.q_, token, chunk.validRows * KDA_FINALIZE_DIM, ctx.tiling_->qkTokenMajor);
-    InputReady(ctx, owner);
     FinalizeStage2VF(
         reinterpret_cast<__ubuf__ bfloat16_t *>(zBNd.GetPhyAddr()), reinterpret_cast<__ubuf__ float *>(zV.GetPhyAddr()),
         reinterpret_cast<__ubuf__ float *>(zW.GetPhyAddr()),
@@ -280,14 +295,10 @@ __aicore__ inline void VectorStage7(VectorContext &ctx, const FinalizeChunkInfo 
     auto g = UbBytes(ctx, HeadBase(owner) + kHeadG).ReinterpretCast<float>();
     auto beta = UbBytes(ctx, HeadBase(owner) + kBeta).ReinterpretCast<DTYPE_BETA>();
     auto dAqkFp32 = UbBytes(ctx, kLocalRawD).ReinterpretCast<float>();
-
-    const int64_t matrixToken = FinalizeTokenOffset(*ctx.tiling_, chunk, head, KDA_FINALIZE_CHUNK);
-    const uint32_t matrixElems = static_cast<uint32_t>(chunk.validRows) * KDA_FINALIZE_CHUNK;
     if (rowBegin == 0) {
-        AscendC::DataCopy(dAqkFp32, ctx.dAqk_[matrixToken], matrixElems);
+        // dAqkFp32 was prefetched in VectorStage3 into kLocalRawD.
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ctx.mte2ToV_[1]);
     }
-
-    InputReady(ctx, owner);
     auto center = UbBytes(ctx, HeadBase(owner) + kCenter).ReinterpretCast<float>();
     auto bandExpPos = UbBytes(ctx, kBandExpPos).ReinterpretCast<float>();
     auto bandExpNeg = UbBytes(ctx, kBandExpNeg).ReinterpretCast<float>();
@@ -353,6 +364,9 @@ __aicore__ inline void VectorStage5(VectorContext &ctx, const FinalizeChunkInfo 
     auto exp2G = UbBytes(ctx, kExp2G).ReinterpretCast<float>();
 
     auto dvb = UbBytes(ctx, kBaseX).ReinterpretCast<float>();
+    // Dedicated UB slot [32,48) KiB for wsDkg so its GM->UB MTE2 runs in
+    // parallel with FinalizeStage3VF (disjoint from ResultBase(0) [0,32) KiB).
+    auto dkgRaw = UbBytes(ctx, kDkgRaw).ReinterpretCast<float>();
     auto v = UbBytes(ctx, RightBase(owner)).ReinterpretCast<bfloat16_t>();
     auto dv = UbBytes(ctx, RightBase(owner) + 8 * 1024).ReinterpretCast<bfloat16_t>();
     auto q = UbBytes(ctx, HeadBase(owner) + kHeadQ).ReinterpretCast<bfloat16_t>();
@@ -366,6 +380,8 @@ __aicore__ inline void VectorStage5(VectorContext &ctx, const FinalizeChunkInfo 
     auto gateState = UbBytes(ctx, HeadBase(owner) + kGateState).ReinterpretCast<float>();
     auto dbV = UbBytes(ctx, HeadBase(owner) + kDbBase).ReinterpretCast<float>();
     auto dg = UbBytes(ctx, HeadBase(owner) + kHeadDg).ReinterpretCast<float>();
+    auto qRstd = UbBytes(ctx, HeadBase(owner) + kQrstd).ReinterpretCast<float>();
+    auto kRstd = UbBytes(ctx, HeadBase(owner) + kKrstd).ReinterpretCast<float>();
 
     auto wsDkState = ctx.workspace_[ws + KDA_FINALIZE_WS_DK_STATE_RAW].ReinterpretCast<float>();
     auto wsDvb = ctx.workspace_[ws + KDA_FINALIZE_WS_DVB].ReinterpretCast<float>();
@@ -374,7 +390,21 @@ __aicore__ inline void VectorStage5(VectorContext &ctx, const FinalizeChunkInfo 
     AscendC::DataCopy(dvb, wsDvb[offset], elems);
     AscendC::DataCopy(dqRaw, ctx.dqRaw_[token + offset], elems);
     LoadModelRows(ctx, v, ctx.v_, token + offset, elems, ctx.tiling_->vTokenMajor);
-    InputReady(ctx, owner);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ctx.mte2ToV_[owner]);
+
+    // Launch Stage4's wsDkg and Stage7/9's optional rstd loads on the prefetch
+    // channel so they overlap with FinalizeStage3VF.
+    AscendC::DataCopy(dkgRaw, wsDkg[offset], elems);
+    if (ctx.tiling_->hasQkL2Norm != 0U) {
+        const AscendC::DataCopyExtParams scalarCopy{1, static_cast<uint32_t>(rows * sizeof(float)), 0, 0, 0};
+        const AscendC::DataCopyPadExtParams<float> scalarPad{false, 0, 0, 0.0f};
+        const int64_t rstdOffset = (token + offset) / KDA_FINALIZE_DIM;
+        AscendC::DataCopyPad(qRstd, ctx.qRstd_[rstdOffset], scalarCopy, scalarPad);
+        AscendC::DataCopyPad(kRstd, ctx.kRstd_[rstdOffset], scalarCopy, scalarPad);
+    }
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ctx.mte2ToV_[1]);
+
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ctx.mte2ToV_[owner]);
     FinalizeStage3VF(
         reinterpret_cast<__ubuf__ float *>(dkState.GetPhyAddr()), reinterpret_cast<__ubuf__ float *>(dvb.GetPhyAddr()),
         reinterpret_cast<__ubuf__ bfloat16_t *>(dv.GetPhyAddr()),
@@ -393,14 +423,10 @@ __aicore__ inline void VectorStage5(VectorContext &ctx, const FinalizeChunkInfo 
             static_cast<uint16_t>(rows), KDA_FINALIZE_DIM * sizeof(bfloat16_t), 0,
             tokenMajor ? static_cast<uint32_t>((ctx.tiling_->NV - 1) * KDA_FINALIZE_DIM * sizeof(bfloat16_t)) : 0U, 0});
     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ctx.ownerEgress_[owner]);
-    // VF3 must finish reading dv_b before the DMA loads dKgb into the same address.
-    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ctx.stateVToMte2_);
-    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ctx.stateVToMte2_);
-    AscendC::DataCopy(dvb, wsDkg[offset], elems);
-    InputReady(ctx, owner);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ctx.mte2ToV_[1]);
     FinalizeStage4VF(reinterpret_cast<__ubuf__ float *>(dkState.GetPhyAddr()),
                      reinterpret_cast<__ubuf__ float *>(dqRaw.GetPhyAddr()),
-                     reinterpret_cast<__ubuf__ float *>(dvb.GetPhyAddr()),
+                     reinterpret_cast<__ubuf__ float *>(dkgRaw.GetPhyAddr()),
                      reinterpret_cast<__ubuf__ float *>(dg[offset].GetPhyAddr()),
                      reinterpret_cast<__ubuf__ float *>(exp2G[offset].GetPhyAddr()),
                      reinterpret_cast<__ubuf__ bfloat16_t *>(q[offset].GetPhyAddr()),
@@ -418,7 +444,6 @@ __aicore__ inline void VectorStage9And11(VectorContext &ctx, const FinalizeChunk
 {
     const uint32_t rows = FinalizeMin(KDA_FINALIZE_INTRA_ROWS, chunk.validRows - rowBegin);
     const uint32_t offset = rowBegin * KDA_FINALIZE_DIM;
-    const int64_t token = FinalizeTokenOffset(*ctx.tiling_, chunk, head, KDA_FINALIZE_DIM) + offset;
     auto result = UbBytes(ctx, ResultBase(owner)).ReinterpretCast<float>();
     auto left = result[KDA_FINALIZE_INTRA_ROWS * KDA_FINALIZE_DIM];
     auto right = UbBytes(ctx, RightBase(owner)).ReinterpretCast<float>();
@@ -441,15 +466,26 @@ __aicore__ inline void VectorStage9And11(VectorContext &ctx, const FinalizeChunk
     auto qRstd = UbBytes(ctx, HeadBase(owner) + kQrstd).ReinterpretCast<float>();
     auto kRstd = UbBytes(ctx, HeadBase(owner) + kKrstd).ReinterpretCast<float>();
     auto dbOut = UbBytes(ctx, HeadBase(owner) + kDbOut).ReinterpretCast<DTYPE_BETA>();
-    const AscendC::DataCopyExtParams scalarCopy{1, static_cast<uint32_t>(rows * sizeof(float)), 0, 0, 0};
-    const AscendC::DataCopyPadExtParams<float> scalarPad{false, 0, 0, 0.0f};
     const bool hasNorm = ctx.tiling_->hasQkL2Norm != 0U;
-    if (hasNorm) {
-        AscendC::DataCopyPad(qRstd, ctx.qRstd_[token / KDA_FINALIZE_DIM], scalarCopy, scalarPad);
-        AscendC::DataCopyPad(kRstd, ctx.kRstd_[token / KDA_FINALIZE_DIM], scalarCopy, scalarPad);
+
+    // On the final band, kHeadG (gk) is no longer read after Stage3VF. Prefetch
+    // VectorGate's rawG, dtBias, and aLog now so their GM->UB MTE2 overlaps with
+    // FinalizeStage7VF, Cube Stage10, and FinalizeStage9And10VF.
+    if (rowBegin + rows == chunk.validRows) {
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ctx.stateVToMte2_);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ctx.stateVToMte2_);
+        auto raw = UbBytes(ctx, HeadBase(owner) + kHeadG).ReinterpretCast<DTYPE_RAW_G>();
+        auto bias = UbBytes(ctx, HeadBase(owner) + kBias).ReinterpretCast<float>();
+        auto log = UbBytes(ctx, HeadBase(owner) + kALog).ReinterpretCast<float>();
+        const int64_t chunkToken = FinalizeTokenOffset(*ctx.tiling_, chunk, head, KDA_FINALIZE_DIM);
+        LoadModelRows(ctx, raw, ctx.rawG_, chunkToken, chunk.validRows * KDA_FINALIZE_DIM, ctx.tiling_->rawTokenMajor);
+        AscendC::DataCopy(bias, ctx.dtBias_[head * KDA_FINALIZE_DIM], KDA_FINALIZE_DIM);
+        AscendC::DataCopyPad(log, ctx.aLog_[head], AscendC::DataCopyExtParams{1, sizeof(float), 0, 0, 0},
+                             AscendC::DataCopyPadExtParams<float>{false, 0, 0, static_cast<float>(0)});
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ctx.mte2ToV_[1]);
     }
+
     AscendC::CrossCoreWaitFlag<KDA_FINALIZE_CROSS_MODE, PIPE_V>(KDA_FINALIZE_DQ_LOCAL_READY_BASE + owner);
-    InputReady(ctx, owner);
     if (hasNorm) {
         FinalizeStage7VF<true>(
             reinterpret_cast<__ubuf__ bfloat16_t *>(dqOut.GetPhyAddr()),
@@ -540,12 +576,8 @@ __aicore__ inline void VectorGate(VectorContext &ctx, const FinalizeChunkInfo &c
     auto log = UbBytes(ctx, HeadBase(owner) + kALog).ReinterpretCast<float>();
     auto da = UbBytes(ctx, HeadBase(owner) + kPartialA).ReinterpretCast<float>();
     auto db = UbBytes(ctx, HeadBase(owner) + kPartialBias).ReinterpretCast<float>();
-    const int64_t token = FinalizeTokenOffset(*ctx.tiling_, chunk, head, KDA_FINALIZE_DIM);
-    LoadModelRows(ctx, raw, ctx.rawG_, token, chunk.validRows * KDA_FINALIZE_DIM, ctx.tiling_->rawTokenMajor);
-    AscendC::DataCopy(bias, ctx.dtBias_[head * KDA_FINALIZE_DIM], KDA_FINALIZE_DIM);
-    AscendC::DataCopyPad(log, ctx.aLog_[head], AscendC::DataCopyExtParams{1, sizeof(float), 0, 0, 0},
-                         AscendC::DataCopyPadExtParams<float>{false, 0, 0, static_cast<float>(0)});
-    InputReady(ctx, owner);
+    // raw, bias, and log were prefetched in the final band's VectorStage9And11.
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ctx.mte2ToV_[1]);
     auto packedG = UbBytes(ctx, kGateOut).ReinterpretCast<DTYPE_D_G>();
     if constexpr (sizeof(DTYPE_D_G) == 4) {
         packedG = dg.ReinterpretCast<DTYPE_D_G>();
