@@ -65,7 +65,7 @@ aclnnStatus aclnnChunkFwdH(
 | `g` | BF16/FP32 | g-only `[B,HV,T]` |
 | `gk` | BF16/FP32 | gk-only `[B,HV,T,128]` |
 | `initial_state` | BF16/FP32 | 可空；`[N,HV,128,128]`，末两维物理顺序由 `state_v_first` 决定 |
-| `cu_seqlens` | host int array | 可空；变长时从 0 开始、以 T 结束且严格递增 |
+| `cu_seqlens` | host int array | 可空；变长时从 0 开始、以 T 结束且非递减 |
 | `chunk_indices` | host int array | 可空；必须为 canonical sequence-major pair 序列 |
 
 `g` 与 `gk` 必须且只能提供一个。g-only 要求 `HV%HK==0`；gk-only 要求 `k` 的 head 数等于
@@ -100,3 +100,6 @@ FP32。aclnn 调用者可通过 final_state 输出 dtype 选择 BF16 或 FP32。
 | `ACLNN_ERR_INNER_CREATE_EXECUTOR` | executor 创建失败 |
 | `ACLNN_ERR_INNER_NULLPTR` | Contiguous/ViewCopy 等内部算子未返回有效 tensor |
 | `ACLNN_ERR_INNER` | kernel executor 执行失败 |
+
+
+修订说明（2026-12-12）：包含空序列的 packed 调用合法，cu_seqlens 非递减；整次调用沿用普通路径。BF16 状态的 CP 固定 S=1，逐 chunk 舍入不变；多段摘要只用于 FP32 状态。四段性能属于旧版本，当前五段数据须关联修订源码及本轮验证记录。
