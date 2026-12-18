@@ -5,7 +5,7 @@
 #ifndef CHUNK_KDA_BWD_FINALIZE_ARCH22_CUBE_H
 #define CHUNK_KDA_BWD_FINALIZE_ARCH22_CUBE_H
 
-#include "chunk_kda_bwd_finalize_common.h"
+#include "chunk_kda_bwd_finalize_execution.h"
 #include "kernel_operator.h"
 
 namespace KDA::Arch22 {
@@ -14,9 +14,12 @@ constexpr AscendC::FixpipeConfig FIX_NZ = {AscendC::CO2Layout::NZ, false};
 
 class ChunkKdaBwdFinalizeCube {
 public:
+    template <typename Tiling>
     __aicore__ inline void Init(GM_ADDR v, GM_ADDR akk, GM_ADDR vNew, GM_ADDR h, GM_ADDR dh, GM_ADDR dvScan,
-                                GM_ADDR workspace, AscendC::TPipe *pipe)
+                                GM_ADDR workspace, AscendC::TPipe *pipe, const Tiling &tiling)
     {
+        const auto *execution = GetGvaExecution(tiling);
+        activeHeads_ = execution ? execution->firstHead + 1 : tiling.heads;
         v_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(v));
         akk_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(akk));
         vNew_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(vNew));
@@ -364,7 +367,7 @@ public:
             AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(BAND_READY);
             const bool compact = FINALIZE_K && !CAPTURE && chunk.validRows == CHUNK_SIZE && start == 0;
             for (uint32_t owner = 0; owner < HEADS_PER_WORK; ++owner) {
-                if (firstHead + owner >= tiling.heads) {
+                if (firstHead + owner >= activeHeads_) {
                     continue;
                 }
                 auto l1 = l1Buf_.Get<uint8_t>()[L1_STAGE8 + owner * L1_STAGE8_HEAD_BYTES];
@@ -391,7 +394,7 @@ public:
                 // Each phase uses one L0 slot per head and keeps the two MMADs in flight.
                 for (uint32_t matrix = 0; matrix < 2; ++matrix) {
                     for (uint32_t owner = 0; owner < HEADS_PER_WORK; ++owner) {
-                        if (firstHead + owner >= tiling.heads) {
+                        if (firstHead + owner >= activeHeads_) {
                             continue;
                         }
                         auto l1 = l1Buf_.Get<uint8_t>()[L1_STAGE8 + owner * L1_STAGE8_HEAD_BYTES];
@@ -414,7 +417,7 @@ public:
                     auto fix = AscendC::FixpipeParamsV220(128, 32, 32, 128, false);
                     fix.quantPre = QuantMode_t::NoQuant;
                     for (uint32_t owner = 0; owner < HEADS_PER_WORK; ++owner) {
-                        if (firstHead + owner >= tiling.heads) {
+                        if (firstHead + owner >= activeHeads_) {
                             continue;
                         }
                         AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(resultReady_[owner]);
@@ -430,7 +433,7 @@ public:
                 }
             } else {
                 for (uint32_t owner = 0; owner < HEADS_PER_WORK; ++owner) {
-                    if (firstHead + owner >= tiling.heads) {
+                    if (firstHead + owner >= activeHeads_) {
                         if constexpr (FINALIZE_Q) {
                             AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(S8_SECOND_READY);
                         }
@@ -491,7 +494,7 @@ public:
         AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(BAND_READY);
         for (uint32_t matrix = 0; matrix < 2; ++matrix) {
             for (uint32_t owner = 0; owner < HEADS_PER_WORK; ++owner) {
-                if (firstHead + owner >= tiling.heads) {
+                if (firstHead + owner >= activeHeads_) {
                     continue;
                 }
                 auto l1 = l1Buf_.Get<uint8_t>()[L1_STAGE8 + owner * L1_STAGE8_HEAD_BYTES];
@@ -508,7 +511,7 @@ public:
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(keReady_[owner]);
             }
             for (uint32_t owner = 0; owner < HEADS_PER_WORK; ++owner) {
-                if (firstHead + owner >= tiling.heads) {
+                if (firstHead + owner >= activeHeads_) {
                     continue;
                 }
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(keReady_[owner]);
@@ -523,7 +526,7 @@ public:
                 }
             }
             for (uint32_t owner = 0; owner < HEADS_PER_WORK; ++owner) {
-                if (firstHead + owner >= tiling.heads) {
+                if (firstHead + owner >= activeHeads_) {
                     continue;
                 }
                 AscendC::SetHF32Mode(false);
@@ -553,7 +556,7 @@ public:
                 }
             }
             for (uint32_t owner = 0; owner < HEADS_PER_WORK; ++owner) {
-                if (firstHead + owner < tiling.heads) {
+                if (firstHead + owner < activeHeads_) {
                     AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(keFree_[owner]);
                 }
             }
@@ -597,6 +600,7 @@ public:
     }
 
 private:
+    int64_t activeHeads_ = 0;
     // Shared mechanics only: the Stage method owns the formula and result path.
     template <typename T>
     __aicore__ inline void CopyToL1(AscendC::LocalTensor<T> dst, AscendC::GlobalTensor<T> src, uint32_t rows,

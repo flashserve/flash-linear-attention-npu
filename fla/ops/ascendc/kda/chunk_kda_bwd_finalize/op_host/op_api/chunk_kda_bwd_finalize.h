@@ -2,6 +2,7 @@
 #define OP_API_INC_LEVEL0_OP_CHUNK_KDA_BWD_FINALIZE_H
 
 #include <array>
+#include "aclnn/aclnn_base.h"
 #include "opdev/op_executor.h"
 
 namespace l0op {
