@@ -195,7 +195,7 @@ public:
 	const uint32_t v_corr_b_auto_unroll_id_1_slot = 1;
 	const uint32_t y2_auto_unroll_id_1_slot = 0;
 
-	const uint32_t addrL0A[9] = {0, 24, 24, 48, 48, 58, 59, 63};
+	static constexpr uint32_t addrL0A[9] = {0, 24, 24, 48, 48, 58, 59, 63};
 	const uint32_t kplus_kminus_a_slot = 0;
 	const uint32_t qplus_kminus_a_slot = 2;
 	const uint32_t inv_aux1_a_slot = 5;
@@ -217,7 +217,7 @@ public:
 	const uint32_t y2_a_auto_unroll_id_1_slot = 2;
 	const uint32_t iter_out_b_a_auto_unroll_id_1_slot = 0;
 
-	const uint32_t addrL0B[9] = {0, 32, 32, 48, 48, 48, 49, 49};
+	static constexpr uint32_t addrL0B[9] = {0, 32, 32, 48, 48, 48, 49, 49};
 	const uint32_t kplus_kminus_b_slot = 0;
 	const uint32_t qplus_kminus_b_slot = 2;
 	const uint32_t inv_aux1_b_slot = 5;
@@ -239,7 +239,7 @@ public:
 	const uint32_t y2_b_auto_unroll_id_1_slot = 2;
 	const uint32_t iter_out_b_b_auto_unroll_id_1_slot = 0;
 
-	const uint32_t addrL0C[9] = {0, 16, 32, 48, 64, 80, 96, 112};
+	static constexpr uint32_t addrL0C[9] = {0, 16, 32, 48, 64, 80, 96, 112};
 	const uint32_t kplus_kminus_c_slot = 5;
 	const uint32_t qplus_kminus_c_slot = 2;
 	const uint32_t inv_aux1_c_slot = 2;
@@ -283,8 +283,10 @@ public:
 
 	// Define operator functions
 
+	template <typename Address = Kernel<T, IsVarlen, HasTail>>
 	__aicore__ inline void matmul_kplus_kminus(int loop_id, uint32_t kplus_kminus_c_slot, uint32_t kplus_kminus_a_slot, uint32_t kplus_kminus_b_slot);
 
+	template <typename Address = Kernel<T, IsVarlen, HasTail>>
 	__aicore__ inline void matmul_kplus_qplus_score_a(int loop_id, uint32_t kds1_c_slot, uint32_t qds1_c_slot, uint32_t kplus_qplus_score_a_a_slot, uint32_t kplus_qplus_score_a_b_slot);
 	__aicore__ inline void matmul_state_acc_a(int loop_id, uint32_t y1_c_slot, uint32_t y1_a_slot, uint32_t y1_b_slot);
 	__aicore__ inline void matmul_iter_out_a(int loop_id, uint32_t out1_c_slot, uint32_t score_delta_a_c1_slot, uint32_t score_delta_a_c2_slot, uint32_t score_delta_a_c3_slot, uint32_t score_delta_a_c4_slot, uint32_t iter_out_a_a_slot, uint32_t iter_out_a_b_slot, uint32_t qds1_c_slot);

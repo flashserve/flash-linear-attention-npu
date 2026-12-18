@@ -150,7 +150,7 @@ public:
 	const uint32_t v_kds2_auto_unroll_id_1 = 15;
 	const uint32_t y2_auto_unroll_id_1 = 20;
 
-	const uint32_t addrL0A[9] = {0, 10, 26, 26, 26, 36, 36, 36};
+	static constexpr uint32_t addrL0A[9] = {0, 10, 26, 26, 26, 36, 36, 36};
 	const uint32_t kdki_a = 7;
 	const uint32_t qdki_a = 7;
 	const uint32_t kds_qds1_a = 1;
@@ -168,7 +168,7 @@ public:
 	const uint32_t y2_a_auto_unroll_id_1 = 7;
 	const uint32_t iter_out2_a_auto_unroll_id_1 = 0;
 
-	const uint32_t addrL0B[9] = {0, 8, 40, 40, 40, 48, 48, 48};
+	static constexpr uint32_t addrL0B[9] = {0, 8, 40, 40, 40, 48, 48, 48};
 	const uint32_t kdki_b = 7;
 	const uint32_t qdki_b = 7;
 	const uint32_t kds_qds1_b = 1;
@@ -186,7 +186,7 @@ public:
 	const uint32_t y2_b_auto_unroll_id_1 = 7;
 	const uint32_t iter_out2_b_auto_unroll_id_1 = 0;
 
-	const uint32_t addrL0C[9] = {0, 16, 32, 48, 64, 80, 96, 112};
+	static constexpr uint32_t addrL0C[9] = {0, 16, 32, 48, 64, 80, 96, 112};
 	const uint32_t kdki_c = 0;
 	const uint32_t qdki_c = 3;
 	const uint32_t kds1_c = 5;
@@ -257,71 +257,6 @@ public:
 		this->template mmad<128, 32, 32>(s_delta_l0c_3, kr_l0a, y_l0b_3);
 		this->template mmad<128, 32, 32>(s_delta_l0c_4, kr_l0a, y_l0b_4);
 	}
-	__aicore__ inline void matmul_kdki(int loop_id, uint32_t kdki_c, uint32_t kdki_a, uint32_t kdki_b) {
-		auto kd_l0a_1 = L0a<bfloat16_t>(addrL0A[kdki_a]*l0_addr_unit);
-		auto kd_l0a_2 = L0a<bfloat16_t>(addrL0A[kdki_a]*l0_addr_unit + 32*128*2);
-		auto kd2_l0a_1 = L0a<bfloat16_t>(addrL0A[kdki_a]*l0_addr_unit + 2*32*128*2);
-		auto kd2_l0a_2 = L0a<bfloat16_t>(addrL0A[kdki_a]*l0_addr_unit + 2*32*128*2 + 16*128*2);
-		auto ki1_l0b_1 = L0b<bfloat16_t>(addrL0B[kdki_b]*l0_addr_unit);
-		auto ki2_l0b_1 = L0b<bfloat16_t>(addrL0B[kdki_b]*l0_addr_unit + 16*128*2);
-		auto ki1_l0b_2 = L0b<bfloat16_t>(addrL0B[kdki_b]*l0_addr_unit + 32*128*2);
-		auto ki2_l0b_2 = L0b<bfloat16_t>(addrL0B[kdki_b]*l0_addr_unit + 16*128*2 + 32*128*2);
-		auto kdki1_l0c_1 = L0c<float>(addrL0C[kdki_c]*l0_addr_unit);
-		auto kdki1_l0c_2 = L0c<float>(addrL0C[kdki_c]*l0_addr_unit + 32*16*4);
-		auto kdki2_l0c_1 = L0c<float>(addrL0C[kdki_c]*l0_addr_unit + 64*16*4 + 16*16*4);
-		auto kdki2_l0c_2 = L0c<float>(addrL0C[kdki_c]*l0_addr_unit + 64*16*4 + 16*16*4*3);
-
-		this->template mmad<32, 128, 16>(kdki1_l0c_1, kd_l0a_1, ki1_l0b_1);
-		this->template mmad<32, 128, 16>(kdki1_l0c_2, kd_l0a_2, ki1_l0b_2);
-		this->template mmad<16, 128, 16>(kdki2_l0c_1, kd2_l0a_1, ki2_l0b_1);
-		this->template mmad<16, 128, 16>(kdki2_l0c_2, kd2_l0a_2, ki2_l0b_2);
-	}
-	__aicore__ inline void matmul_qdki(int loop_id, uint32_t qdki_c, uint32_t qdki_a, uint32_t qdki_b) {
-		matmul_kdki(loop_id, qdki_c, qdki_a, qdki_b);
-	}
-	__aicore__ inline void matmul_kds_qds2(int loop_id, uint32_t kds2_c, uint32_t qds2_c, uint32_t kds_qds2_a, uint32_t kds_qds2_b) {
-		matmul_kds_qds1(loop_id, kds2_c, qds2_c, kds_qds2_a, kds_qds2_b);
-	}
-	__aicore__ inline void matmul_y2(int loop_id, uint32_t y2_c, uint32_t y2_a, uint32_t y2_b) {
-		matmul_y1(loop_id, y2_c, y2_a, y2_b);
-	}
-	__aicore__ inline void matmul_iter_out2(int loop_id, uint32_t out2_c, uint32_t s2_delta_c1, uint32_t s2_delta_c2, uint32_t s2_delta_c3, uint32_t s2_delta_c4, uint32_t iter_out2_a, uint32_t iter_out2_b, uint32_t qds2_c) {
-		matmul_iter_out1(loop_id, out2_c, s2_delta_c1, s2_delta_c2, s2_delta_c3, s2_delta_c4, iter_out2_a, iter_out2_b, qds2_c);
-	}
-	__aicore__ inline void matmul_kds_qds1(int loop_id, uint32_t kds1_c, uint32_t qds1_c, uint32_t kds_qds1_a, uint32_t kds_qds1_b) {
-		auto kd_l0a = L0a<bfloat16_t>(addrL0A[kds_qds1_a]*l0_addr_unit);
-		auto qd_l0a = L0a<bfloat16_t>(addrL0A[kds_qds1_a]*l0_addr_unit + 32*128*2);
-		auto s_l0b = L0b<bfloat16_t>(addrL0B[kds_qds1_b]*l0_addr_unit);
-
-		this->template mmad<32, 128, 128>(
-			L0c<float>(addrL0C[kds1_c]*l0_addr_unit), kd_l0a, s_l0b);
-		this->template mmad<32, 128, 128>(
-			L0c<float>(addrL0C[qds1_c]*l0_addr_unit), qd_l0a, s_l0b);
-	}
-	__aicore__ inline void matmul_y1_auto_unroll_id_1(int loop_id, uint32_t y1_c_auto_unroll_id_1, uint32_t y1_a_auto_unroll_id_1, uint32_t y1_b_auto_unroll_id_1) {
-		matmul_y1(loop_id, y1_c_auto_unroll_id_1, y1_a_auto_unroll_id_1, y1_b_auto_unroll_id_1);
-	}
-	__aicore__ inline void matmul_iter_out1_auto_unroll_id_1(int loop_id, uint32_t out1_c_auto_unroll_id_1, uint32_t s1_delta_c1_auto_unroll_id_1, uint32_t s1_delta_c2_auto_unroll_id_1, uint32_t s1_delta_c3_auto_unroll_id_1, uint32_t s1_delta_c4_auto_unroll_id_1, uint32_t iter_out1_a_auto_unroll_id_1, uint32_t iter_out1_b_auto_unroll_id_1, uint32_t qds1_c_auto_unroll_id_1) {
-		matmul_iter_out1(loop_id, out1_c_auto_unroll_id_1, s1_delta_c1_auto_unroll_id_1, s1_delta_c2_auto_unroll_id_1, s1_delta_c3_auto_unroll_id_1, s1_delta_c4_auto_unroll_id_1, iter_out1_a_auto_unroll_id_1, iter_out1_b_auto_unroll_id_1, qds1_c_auto_unroll_id_1);
-	}
-	__aicore__ inline void matmul_kdki_auto_unroll_id_1(int loop_id, uint32_t kdki_c_auto_unroll_id_1, uint32_t kdki_a_auto_unroll_id_1, uint32_t kdki_b_auto_unroll_id_1) {
-		matmul_kdki(loop_id, kdki_c_auto_unroll_id_1, kdki_a_auto_unroll_id_1, kdki_b_auto_unroll_id_1);
-	}
-	__aicore__ inline void matmul_qdki_auto_unroll_id_1(int loop_id, uint32_t qdki_c_auto_unroll_id_1, uint32_t qdki_a_auto_unroll_id_1, uint32_t qdki_b_auto_unroll_id_1) {
-		matmul_qdki(loop_id, qdki_c_auto_unroll_id_1, qdki_a_auto_unroll_id_1, qdki_b_auto_unroll_id_1);
-	}
-	__aicore__ inline void matmul_kds_qds2_auto_unroll_id_1(int loop_id, uint32_t kds2_c_auto_unroll_id_1, uint32_t qds2_c_auto_unroll_id_1, uint32_t kds_qds2_a_auto_unroll_id_1, uint32_t kds_qds2_b_auto_unroll_id_1) {
-		matmul_kds_qds2(loop_id, kds2_c_auto_unroll_id_1, qds2_c_auto_unroll_id_1, kds_qds2_a_auto_unroll_id_1, kds_qds2_b_auto_unroll_id_1);
-	}
-	__aicore__ inline void matmul_y2_auto_unroll_id_1(int loop_id, uint32_t y2_c_auto_unroll_id_1, uint32_t y2_a_auto_unroll_id_1, uint32_t y2_b_auto_unroll_id_1) {
-		matmul_y2(loop_id, y2_c_auto_unroll_id_1, y2_a_auto_unroll_id_1, y2_b_auto_unroll_id_1);
-	}
-	__aicore__ inline void matmul_iter_out2_auto_unroll_id_1(int loop_id, uint32_t out2_c_auto_unroll_id_1, uint32_t s2_delta_c1_auto_unroll_id_1, uint32_t s2_delta_c2_auto_unroll_id_1, uint32_t s2_delta_c3_auto_unroll_id_1, uint32_t s2_delta_c4_auto_unroll_id_1, uint32_t iter_out2_a_auto_unroll_id_1, uint32_t iter_out2_b_auto_unroll_id_1, uint32_t qds2_c_auto_unroll_id_1) {
-		matmul_iter_out2(loop_id, out2_c_auto_unroll_id_1, s2_delta_c1_auto_unroll_id_1, s2_delta_c2_auto_unroll_id_1, s2_delta_c3_auto_unroll_id_1, s2_delta_c4_auto_unroll_id_1, iter_out2_a_auto_unroll_id_1, iter_out2_b_auto_unroll_id_1, qds2_c_auto_unroll_id_1);
-	}
-	__aicore__ inline void matmul_kds_qds1_auto_unroll_id_1(int loop_id, uint32_t kds1_c_auto_unroll_id_1, uint32_t qds1_c_auto_unroll_id_1, uint32_t kds_qds1_a_auto_unroll_id_1, uint32_t kds_qds1_b_auto_unroll_id_1) {
-		matmul_kds_qds1(loop_id, kds1_c_auto_unroll_id_1, qds1_c_auto_unroll_id_1, kds_qds1_a_auto_unroll_id_1, kds_qds1_b_auto_unroll_id_1);
-	}
 	__aicore__ inline void l1_to_ub_akk(int loop_id, uint32_t akk_nz_ub, uint32_t mm) {
 		this->template copy_l1_to_ub<0, 1024, 2>(Ub<float>(addrUB[akk_nz_ub]*ub_addr_unit), L1b<float>(addrL1[mm]*l1_addr_unit));
 		this->template copy_l1_to_ub<1, 1024, 2>(Ub<float>(addrUB[akk_nz_ub]*ub_addr_unit), L1b<float>(addrL1[mm]*l1_addr_unit + 32*32*2));
@@ -382,9 +317,6 @@ public:
 		this->template copy_l1_to_l0b<16, 128, 16>(ki2_1, ki2_l0b_1);
 		this->template copy_l1_to_l0b<16, 128, 16>(ki1_2, ki1_l0b_2);
 		this->template copy_l1_to_l0b<16, 128, 16>(ki2_2, ki2_l0b_2);
-	}
-	__aicore__ inline void l1_to_l0ab_qdki(int loop_id, uint32_t qdki_a, uint32_t qdki_b, uint32_t qd, uint32_t qd2, uint32_t ki) {
-		l1_to_l0ab_kdki(loop_id, qdki_a, qdki_b, qd, qd2, ki);
 	}
 	__aicore__ inline void l1_to_l0ab_kds_qds2(int loop_id, uint32_t kds_qds2_a, uint32_t kds_qds2_b, uint32_t kd, uint32_t qd, uint32_t s2) {
 		auto kd_2 = L1b<bfloat16_t>(addrL1[kd]*l1_addr_unit + 32*128*2);
@@ -454,33 +386,6 @@ public:
 	__aicore__ inline void l1_to_ub_akk_auto_unroll_id_1(int loop_id, uint32_t akk_nz_ub_auto_unroll_id_1, uint32_t mm_auto_unroll_id_1) {
 		l1_to_ub_akk(loop_id, akk_nz_ub_auto_unroll_id_1, mm_auto_unroll_id_1);
 }
-	__aicore__ inline void l1_to_l0ab_y1_auto_unroll_id_1(int loop_id, uint32_t y1_a_auto_unroll_id_1, uint32_t y1_b_auto_unroll_id_1, uint32_t mm_auto_unroll_id_1, uint32_t v_kds1_auto_unroll_id_1) {
-		l1_to_l0ab_y1(loop_id, y1_a_auto_unroll_id_1, y1_b_auto_unroll_id_1, mm_auto_unroll_id_1, v_kds1_auto_unroll_id_1);
-	}
-	__aicore__ inline void l1_to_l0ab_iter_out1_auto_unroll_id_1(int loop_id, uint32_t iter_out1_a_auto_unroll_id_1, uint32_t iter_out1_b_auto_unroll_id_1, uint32_t kr_auto_unroll_id_1, uint32_t mqk_auto_unroll_id_1, uint32_t y1_auto_unroll_id_1) {
-		l1_to_l0ab_iter_out1(loop_id, iter_out1_a_auto_unroll_id_1, iter_out1_b_auto_unroll_id_1, kr_auto_unroll_id_1, mqk_auto_unroll_id_1, y1_auto_unroll_id_1);
-	}
-	__aicore__ inline void l1_to_l0ab_kdki_auto_unroll_id_1(int loop_id, uint32_t kdki_a_auto_unroll_id_1, uint32_t kdki_b_auto_unroll_id_1, uint32_t kd_auto_unroll_id_1, uint32_t kd2_auto_unroll_id_1, uint32_t ki_auto_unroll_id_1) {
-		l1_to_l0ab_kdki(loop_id, kdki_a_auto_unroll_id_1, kdki_b_auto_unroll_id_1, kd_auto_unroll_id_1, kd2_auto_unroll_id_1, ki_auto_unroll_id_1);
-	}
-	__aicore__ inline void l1_to_l0ab_qdki_auto_unroll_id_1(int loop_id, uint32_t qdki_a_auto_unroll_id_1, uint32_t qdki_b_auto_unroll_id_1, uint32_t qd_auto_unroll_id_1, uint32_t qd2_auto_unroll_id_1, uint32_t ki_auto_unroll_id_1) {
-		l1_to_l0ab_qdki(loop_id, qdki_a_auto_unroll_id_1, qdki_b_auto_unroll_id_1, qd_auto_unroll_id_1, qd2_auto_unroll_id_1, ki_auto_unroll_id_1);
-	}
-	__aicore__ inline void l1_to_l0ab_kds_qds2_auto_unroll_id_1(int loop_id, uint32_t kds_qds2_a_auto_unroll_id_1, uint32_t kds_qds2_b_auto_unroll_id_1, uint32_t kd_auto_unroll_id_1, uint32_t qd_auto_unroll_id_1, uint32_t s2_auto_unroll_id_1) {
-		l1_to_l0ab_kds_qds2(loop_id, kds_qds2_a_auto_unroll_id_1, kds_qds2_b_auto_unroll_id_1, kd_auto_unroll_id_1, qd_auto_unroll_id_1, s2_auto_unroll_id_1);
-	}
-	__aicore__ inline void l1_to_ub_gamma_auto_unroll_id_1(int loop_id, uint32_t gamma_ub_auto_unroll_id_1, uint32_t beta2_ub_auto_unroll_id_1, uint32_t gamma_auto_unroll_id_1, uint32_t beta_auto_unroll_id_1) {
-		l1_to_ub_gamma(loop_id, gamma_ub_auto_unroll_id_1, beta2_ub_auto_unroll_id_1, gamma_auto_unroll_id_1, beta_auto_unroll_id_1);
-	}
-	__aicore__ inline void l1_to_l0ab_y2_auto_unroll_id_1(int loop_id, uint32_t y2_a_auto_unroll_id_1, uint32_t y2_b_auto_unroll_id_1, uint32_t mm_auto_unroll_id_1, uint32_t v_kds2_auto_unroll_id_1) {
-		l1_to_l0ab_y2(loop_id, y2_a_auto_unroll_id_1, y2_b_auto_unroll_id_1, mm_auto_unroll_id_1, v_kds2_auto_unroll_id_1);
-	}
-	__aicore__ inline void l1_to_l0ab_iter_out2_auto_unroll_id_1(int loop_id, uint32_t iter_out2_a_auto_unroll_id_1, uint32_t iter_out2_b_auto_unroll_id_1, uint32_t kr_auto_unroll_id_1, uint32_t mqk_auto_unroll_id_1, uint32_t y2_auto_unroll_id_1) {
-		l1_to_l0ab_iter_out2(loop_id, iter_out2_a_auto_unroll_id_1, iter_out2_b_auto_unroll_id_1, kr_auto_unroll_id_1, mqk_auto_unroll_id_1, y2_auto_unroll_id_1);
-	}
-	__aicore__ inline void l1_to_l0ab_kds_qds1_auto_unroll_id_1(int loop_id, uint32_t kds_qds1_a_auto_unroll_id_1, uint32_t kds_qds1_b_auto_unroll_id_1, uint32_t kd_auto_unroll_id_1, uint32_t qd_auto_unroll_id_1, uint32_t s1_auto_unroll_id_1) {
-		l1_to_l0ab_kds_qds1(loop_id, kds_qds1_a_auto_unroll_id_1, kds_qds1_b_auto_unroll_id_1, kd_auto_unroll_id_1, qd_auto_unroll_id_1, s1_auto_unroll_id_1);
-	}
 	__aicore__ inline void l0c_to_l1_y1(int loop_id, uint32_t y1, uint32_t y1_c) {
 		this->template copy_l0c_to_l1_bf16<32, 128>(
 			L1b<bfloat16_t>(addrL1[y1]*l1_addr_unit),
@@ -500,31 +405,10 @@ public:
 			Ub<float>(addrUB[s1_delta_ub1]*ub_addr_unit),
 			L0c<float>(addrL0C[s1_delta_c1]*l0_addr_unit));
 	}
-	__aicore__ inline void l0c_to_ub_2_iter1(int loop_id, uint32_t s1_delta_ub2, uint32_t s1_delta_c2) {
-		l0c_to_ub_1_iter1(loop_id, s1_delta_ub2, s1_delta_c2);
-	}
-	__aicore__ inline void l0c_to_ub_4_iter1(int loop_id, uint32_t s1_delta_ub4, uint32_t s1_delta_c4) {
-		l0c_to_ub_1_iter1(loop_id, s1_delta_ub4, s1_delta_c4);
-	}
-	__aicore__ inline void l0c_to_ub_3_iter1(int loop_id, uint32_t s1_delta_ub3, uint32_t s1_delta_c3) {
-		l0c_to_ub_1_iter1(loop_id, s1_delta_ub3, s1_delta_c3);
-	}
-	__aicore__ inline void l0c_to_ub_out1(int loop_id, uint32_t out1_ub, uint32_t out1_c) {
-		l0c_to_ub_kds1(loop_id, out1_ub, out1_c);
-	}
-	__aicore__ inline void l0c_to_ub_qdki(int loop_id, uint32_t qdki_ub, uint32_t qdki_c) {
-		l0c_to_ub_kdki(loop_id, qdki_ub, qdki_c);
-	}
 	__aicore__ inline void l0c_to_ub_kdki(int loop_id, uint32_t kdki_ub, uint32_t kdki_c) {
 		this->template copy_l0c_to_ub_f32<false, 64, 32>(
 			Ub<float>(addrUB[kdki_ub]*ub_addr_unit),
 			L0c<float>(addrL0C[kdki_c]*l0_addr_unit));
-	}
-	__aicore__ inline void l0c_to_ub_kds_qds2(int loop_id, uint32_t kds2_ub, uint32_t kds2_c) {
-		l0c_to_ub_kds1(loop_id, kds2_ub, kds2_c);
-	}
-	__aicore__ inline void l0c_to_l1_y2(int loop_id, uint32_t y2, uint32_t y2_c) {
-		l0c_to_l1_y1(loop_id, y2, y2_c);
 	}
 	__aicore__ inline void l0c_to_gm_v_new2(int loop_id, uint32_t y2_c) {
 		__cc__ void *src = (__cc__ void*)get_imm(addrL0C[y2_c]*1024);
@@ -535,30 +419,12 @@ public:
 			(uint64_t)QuantMode_t::F322BF16, 0, false, true,
 			0, 0, false, false, 0, false, false, false, false, false, false);
 }
-	__aicore__ inline void l0c_to_ub_2_iter2(int loop_id, uint32_t s2_delta_ub2, uint32_t s2_delta_c2) {
-		l0c_to_ub_2_iter1(loop_id, s2_delta_ub2, s2_delta_c2);
-	}
-	__aicore__ inline void l0c_to_ub_1_iter2(int loop_id, uint32_t s2_delta_ub1, uint32_t s2_delta_c1) {
-		l0c_to_ub_1_iter1(loop_id, s2_delta_ub1, s2_delta_c1);
-	}
-	__aicore__ inline void l0c_to_ub_4_iter2(int loop_id, uint32_t s2_delta_ub4, uint32_t s2_delta_c4) {
-		l0c_to_ub_4_iter1(loop_id, s2_delta_ub4, s2_delta_c4);
-	}
-	__aicore__ inline void l0c_to_ub_3_iter2(int loop_id, uint32_t s2_delta_ub3, uint32_t s2_delta_c3) {
-		l0c_to_ub_3_iter1(loop_id, s2_delta_ub3, s2_delta_c3);
-	}
-	__aicore__ inline void l0c_to_ub_out2(int loop_id, uint32_t out2_ub, uint32_t out2_c) {
-		l0c_to_ub_out1(loop_id, out2_ub, out2_c);
-	}
 	__aicore__ inline void l0c_to_ub_kds1(int loop_id, uint32_t kds1_ub, uint32_t kds1_c) {
 		auto kds_ub = Ub<bfloat16_t>(addrUB[kds1_ub]*ub_addr_unit);
 		this->template copy_l0c_to_ub_bf16<true, 0, 32, 128>(
 			kds_ub, L0c<float>(addrL0C[kds1_c]*l0_addr_unit));
 		this->template copy_l0c_to_ub_bf16<true, 1, 32, 128>(
 			kds_ub, L0c<float>(addrL0C[kds1_c]*l0_addr_unit + 16*16*4));
-	}
-	__aicore__ inline void l0c_to_l1_y1_auto_unroll_id_1(int loop_id, uint32_t y1_auto_unroll_id_1, uint32_t y1_c_auto_unroll_id_1) {
-		l0c_to_l1_y1(loop_id, y1_auto_unroll_id_1, y1_c_auto_unroll_id_1);
 	}
 	__aicore__ inline void l0c_to_gm_v_new1_auto_unroll_id_1(int loop_id, uint32_t y1_c_auto_unroll_id_1) {
 		__cc__ void *src = (__cc__ void*)get_imm(addrL0C[y1_c_auto_unroll_id_1]*1024);
@@ -569,33 +435,6 @@ public:
 			(uint64_t)QuantMode_t::F322BF16, 0, false, true,
 			0, 0, false, false, 0, false, false, false, false, false, false);
 }
-	__aicore__ inline void l0c_to_ub_1_iter1_auto_unroll_id_1(int loop_id, uint32_t s1_delta_ub1_auto_unroll_id_1, uint32_t s1_delta_c1_auto_unroll_id_1) {
-		l0c_to_ub_1_iter1(loop_id, s1_delta_ub1_auto_unroll_id_1, s1_delta_c1_auto_unroll_id_1);
-	}
-	__aicore__ inline void l0c_to_ub_2_iter1_auto_unroll_id_1(int loop_id, uint32_t s1_delta_ub2_auto_unroll_id_1, uint32_t s1_delta_c2_auto_unroll_id_1) {
-		l0c_to_ub_2_iter1(loop_id, s1_delta_ub2_auto_unroll_id_1, s1_delta_c2_auto_unroll_id_1);
-	}
-	__aicore__ inline void l0c_to_ub_4_iter1_auto_unroll_id_1(int loop_id, uint32_t s1_delta_ub4_auto_unroll_id_1, uint32_t s1_delta_c4_auto_unroll_id_1) {
-		l0c_to_ub_4_iter1(loop_id, s1_delta_ub4_auto_unroll_id_1, s1_delta_c4_auto_unroll_id_1);
-	}
-	__aicore__ inline void l0c_to_ub_3_iter1_auto_unroll_id_1(int loop_id, uint32_t s1_delta_ub3_auto_unroll_id_1, uint32_t s1_delta_c3_auto_unroll_id_1) {
-		l0c_to_ub_3_iter1(loop_id, s1_delta_ub3_auto_unroll_id_1, s1_delta_c3_auto_unroll_id_1);
-	}
-	__aicore__ inline void l0c_to_ub_out1_auto_unroll_id_1(int loop_id, uint32_t out1_ub_auto_unroll_id_1, uint32_t out1_c_auto_unroll_id_1) {
-		l0c_to_ub_out1(loop_id, out1_ub_auto_unroll_id_1, out1_c_auto_unroll_id_1);
-	}
-	__aicore__ inline void l0c_to_ub_qdki_auto_unroll_id_1(int loop_id, uint32_t qdki_ub_auto_unroll_id_1, uint32_t qdki_c_auto_unroll_id_1) {
-		l0c_to_ub_qdki(loop_id, qdki_ub_auto_unroll_id_1, qdki_c_auto_unroll_id_1);
-	}
-	__aicore__ inline void l0c_to_ub_kdki_auto_unroll_id_1(int loop_id, uint32_t kdki_ub_auto_unroll_id_1, uint32_t kdki_c_auto_unroll_id_1) {
-		l0c_to_ub_kdki(loop_id, kdki_ub_auto_unroll_id_1, kdki_c_auto_unroll_id_1);
-	}
-	__aicore__ inline void l0c_to_ub_kds_qds2_auto_unroll_id_1(int loop_id, uint32_t kds2_ub_auto_unroll_id_1, uint32_t kds2_c_auto_unroll_id_1) {
-		l0c_to_ub_kds_qds2(loop_id, kds2_ub_auto_unroll_id_1, kds2_c_auto_unroll_id_1);
-	}
-	__aicore__ inline void l0c_to_l1_y2_auto_unroll_id_1(int loop_id, uint32_t y2_auto_unroll_id_1, uint32_t y2_c_auto_unroll_id_1) {
-		l0c_to_l1_y2(loop_id, y2_auto_unroll_id_1, y2_c_auto_unroll_id_1);
-	}
 	__aicore__ inline void l0c_to_gm_v_new2_auto_unroll_id_1(int loop_id, uint32_t y2_c_auto_unroll_id_1) {
 		__cc__ void *src = (__cc__ void*)get_imm(addrL0C[y2_c_auto_unroll_id_1]*1024);
 		uint64_t row = 128 * (uint64_t)loop_id + 96;
@@ -605,24 +444,6 @@ public:
 			(uint64_t)QuantMode_t::F322BF16, 0, false, true,
 			0, 0, false, false, 0, false, false, false, false, false, false);
 }
-	__aicore__ inline void l0c_to_ub_2_iter2_auto_unroll_id_1(int loop_id, uint32_t s2_delta_ub2_auto_unroll_id_1, uint32_t s2_delta_c2_auto_unroll_id_1) {
-		l0c_to_ub_2_iter2(loop_id, s2_delta_ub2_auto_unroll_id_1, s2_delta_c2_auto_unroll_id_1);
-	}
-	__aicore__ inline void l0c_to_ub_1_iter2_auto_unroll_id_1(int loop_id, uint32_t s2_delta_ub1_auto_unroll_id_1, uint32_t s2_delta_c1_auto_unroll_id_1) {
-		l0c_to_ub_1_iter2(loop_id, s2_delta_ub1_auto_unroll_id_1, s2_delta_c1_auto_unroll_id_1);
-	}
-	__aicore__ inline void l0c_to_ub_4_iter2_auto_unroll_id_1(int loop_id, uint32_t s2_delta_ub4_auto_unroll_id_1, uint32_t s2_delta_c4_auto_unroll_id_1) {
-		l0c_to_ub_4_iter2(loop_id, s2_delta_ub4_auto_unroll_id_1, s2_delta_c4_auto_unroll_id_1);
-	}
-	__aicore__ inline void l0c_to_ub_3_iter2_auto_unroll_id_1(int loop_id, uint32_t s2_delta_ub3_auto_unroll_id_1, uint32_t s2_delta_c3_auto_unroll_id_1) {
-		l0c_to_ub_3_iter2(loop_id, s2_delta_ub3_auto_unroll_id_1, s2_delta_c3_auto_unroll_id_1);
-	}
-	__aicore__ inline void l0c_to_ub_out2_auto_unroll_id_1(int loop_id, uint32_t out2_ub_auto_unroll_id_1, uint32_t out2_c_auto_unroll_id_1) {
-		l0c_to_ub_out2(loop_id, out2_ub_auto_unroll_id_1, out2_c_auto_unroll_id_1);
-	}
-	__aicore__ inline void l0c_to_ub_kds1_auto_unroll_id_1(int loop_id, uint32_t kds1_ub_auto_unroll_id_1, uint32_t kds1_c_auto_unroll_id_1) {
-		l0c_to_ub_kds1(loop_id, kds1_ub_auto_unroll_id_1, kds1_c_auto_unroll_id_1);
-	}
 	// Define Kernel Process
 	__aicore__ inline void Process(int N) {
 
@@ -633,12 +454,12 @@ public:
 		for(int iter = 0; iter < iterN - 1 && iter < N; iter ++) {
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s1_delta_ub3);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s1_delta_c3);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_3_iter1(iter - 1, s1_delta_ub3, s1_delta_c3);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s1_delta_ub3, s1_delta_c3);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s1_delta_c3);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s1_delta_ub3);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s1_delta_ub4);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s1_delta_c4);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_4_iter1(iter - 1, s1_delta_ub4, s1_delta_c4);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s1_delta_ub4, s1_delta_c4);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s1_delta_ub4);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s1_delta_c4);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<VtoFIX_UBRelease>(s2_delta_ub2);
@@ -660,12 +481,12 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_MTE1, PIPE_M, kds_qds2_a);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, kds2_c);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, qds2_c);
-			if (iter - 1 >= 0 && iter - 1 < N)  matmul_kds_qds2(iter - 1, kds2_c, qds2_c, kds_qds2_a, kds_qds2_b);
+			if (iter - 1 >= 0 && iter - 1 < N)  matmul_kplus_qplus_score_a<KernelExport>(iter - 1, kds2_c, qds2_c, kds_qds2_a, kds_qds2_b);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, kds2_c);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_MTE1, kds_qds2_a);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(kds2_ub);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, kds2_c);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kds_qds2(iter - 1, kds2_ub, kds2_c);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kds1(iter - 1, kds2_ub, kds2_c);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, kds2_c);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(kds2_ub);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(s2_delta_ub3);
@@ -678,7 +499,7 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(kd2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(out1_ub);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, out1_c);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_out1(iter - 1, out1_ub, out1_c);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kds1(iter - 1, out1_ub, out1_c);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoMTE3_UBReady>(out1_ub);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(v_kds2);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, out1_c);
@@ -699,12 +520,12 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(ki_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, y2_c);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_MTE1, PIPE_M, y2_a);
-			if (iter - 1 >= 0 && iter - 1 < N)  matmul_y2(iter - 1, y2_c, y2_a, y2_b);
+			if (iter - 1 >= 0 && iter - 1 < N)  matmul_y1(iter - 1, y2_c, y2_a, y2_b);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, y2_c);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_MTE1, y2_a);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, y2_c);
 			 get_buf(PIPE_FIX, y2, 0);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_l1_y2(iter - 1, y2, y2_c);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_l1_y1(iter - 1, y2, y2_c);
 			 rls_buf(PIPE_FIX, y2, 0);
 			 get_buf(PIPE_MTE1, kr, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_MTE1, iter_out2_a);
@@ -725,7 +546,7 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_MTE1, PIPE_M, iter_out2_a);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, s2_delta_c4);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, s2_delta_c3);
-			if (iter - 1 >= 0 && iter - 1 < N)  matmul_iter_out2(iter - 1, out2_c, s2_delta_c1, s2_delta_c2, s2_delta_c3, s2_delta_c4, iter_out2_a, iter_out2_b, qds2_c);
+			if (iter - 1 >= 0 && iter - 1 < N)  matmul_iter_out1(iter - 1, out2_c, s2_delta_c1, s2_delta_c2, s2_delta_c3, s2_delta_c4, iter_out2_a, iter_out2_b, qds2_c);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, s2_delta_c4);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, s2_delta_c1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, s2_delta_c2);
@@ -734,17 +555,17 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, out2_c);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s2_delta_ub1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s2_delta_c1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter2(iter - 1, s2_delta_ub1, s2_delta_c1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s2_delta_ub1, s2_delta_c1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s2_delta_c1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<VtoFIX_UBRelease>(s2_delta_ub2);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s2_delta_c2);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_2_iter2(iter - 1, s2_delta_ub2, s2_delta_c2);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s2_delta_ub2, s2_delta_c2);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s2_delta_c2);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub2);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s2_delta_ub4);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s2_delta_c4);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_4_iter2(iter - 1, s2_delta_ub4, s2_delta_c4);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s2_delta_ub4, s2_delta_c4);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s2_delta_c4);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub4);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toMTE1_L1Ready>(kd_auto_unroll_id_1);
@@ -754,7 +575,7 @@ public:
 			 get_buf(PIPE_MTE1, kd2_auto_unroll_id_1, 0);
 			 get_buf(PIPE_MTE1, ki_auto_unroll_id_1, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_MTE1, kdki_a_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_kdki_auto_unroll_id_1(iter - 1, kdki_a_auto_unroll_id_1, kdki_b_auto_unroll_id_1, kd_auto_unroll_id_1, kd2_auto_unroll_id_1, ki_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_kdki(iter - 1, kdki_a_auto_unroll_id_1, kdki_b_auto_unroll_id_1, kd_auto_unroll_id_1, kd2_auto_unroll_id_1, ki_auto_unroll_id_1);
 			 rls_buf(PIPE_MTE1, kd2_auto_unroll_id_1, 0);
 			 rls_buf(PIPE_MTE1, ki_auto_unroll_id_1, 0);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(qd);
@@ -763,12 +584,12 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<VtoFIX_UBRelease>(kdki_ub_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s2_delta_ub3);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s2_delta_c3);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_3_iter2(iter - 1, s2_delta_ub3, s2_delta_c3);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s2_delta_ub3, s2_delta_c3);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub3);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s2_delta_c3);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_MTE1, PIPE_M, kdki_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, kdki_c_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  matmul_kdki_auto_unroll_id_1(iter - 1, kdki_c_auto_unroll_id_1, kdki_a_auto_unroll_id_1, kdki_b_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  matmul_kplus_kminus<KernelExport>(iter - 1, kdki_c_auto_unroll_id_1, kdki_a_auto_unroll_id_1, kdki_b_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_MTE1, kdki_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, kdki_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toMTE1_L1Ready>(qd2_auto_unroll_id_1);
@@ -777,7 +598,7 @@ public:
 			 get_buf(PIPE_MTE1, qd_auto_unroll_id_1, 0);
 			 get_buf(PIPE_MTE1, qd2_auto_unroll_id_1, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_MTE1, qdki_a_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_qdki_auto_unroll_id_1(iter - 1, qdki_a_auto_unroll_id_1, qdki_b_auto_unroll_id_1, qd_auto_unroll_id_1, qd2_auto_unroll_id_1, ki_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_kdki(iter - 1, qdki_a_auto_unroll_id_1, qdki_b_auto_unroll_id_1, qd_auto_unroll_id_1, qd2_auto_unroll_id_1, ki_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_MTE1, PIPE_M, qdki_a_auto_unroll_id_1);
 			 rls_buf(PIPE_MTE1, qd_auto_unroll_id_1, 0);
 			 rls_buf(PIPE_MTE1, ki_auto_unroll_id_1, 0);
@@ -789,12 +610,12 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<VtoFIX_UBRelease>(qdki_ub_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, qdki_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_MTE1, PIPE_M, qdki_a_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  matmul_qdki_auto_unroll_id_1(iter - 1, qdki_c_auto_unroll_id_1, qdki_a_auto_unroll_id_1, qdki_b_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  matmul_kplus_kminus<KernelExport>(iter - 1, qdki_c_auto_unroll_id_1, qdki_a_auto_unroll_id_1, qdki_b_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_MTE1, qdki_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, qdki_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<VtoFIX_UBRelease>(kdki_ub_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, kdki_c_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kdki_auto_unroll_id_1(iter - 1, kdki_ub_auto_unroll_id_1, kdki_c_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kdki(iter - 1, kdki_ub_auto_unroll_id_1, kdki_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, kdki_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(s1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(kdki_ub_auto_unroll_id_1);
@@ -806,8 +627,8 @@ public:
 			 get_buf(PIPE_MTE1, gamma_auto_unroll_id_1, 0);
 			 get_buf(PIPE_MTE1, beta_auto_unroll_id_1, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, qdki_c_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_qdki_auto_unroll_id_1(iter - 1, qdki_ub_auto_unroll_id_1, qdki_c_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_ub_gamma_auto_unroll_id_1(iter - 1, gamma_ub_auto_unroll_id_1, beta2_ub_auto_unroll_id_1, gamma_auto_unroll_id_1, beta_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kdki(iter - 1, qdki_ub_auto_unroll_id_1, qdki_c_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_ub_gamma(iter - 1, gamma_ub_auto_unroll_id_1, beta2_ub_auto_unroll_id_1, gamma_auto_unroll_id_1, beta_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(qdki_ub_auto_unroll_id_1);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(qd2);
 			 rls_buf(PIPE_MTE1, beta_auto_unroll_id_1, 0);
@@ -822,7 +643,7 @@ public:
 			 get_buf(PIPE_MTE1, kd_auto_unroll_id_1, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_MTE1, kds_qds1_a_auto_unroll_id_1);
 			 get_buf(PIPE_MTE1, qd_auto_unroll_id_1, 0);
-			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_kds_qds1_auto_unroll_id_1(iter - 1, kds_qds1_a_auto_unroll_id_1, kds_qds1_b_auto_unroll_id_1, kd_auto_unroll_id_1, qd_auto_unroll_id_1, s1_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_kds_qds1(iter - 1, kds_qds1_a_auto_unroll_id_1, kds_qds1_b_auto_unroll_id_1, kd_auto_unroll_id_1, qd_auto_unroll_id_1, s1_auto_unroll_id_1);
 			 rls_buf(PIPE_MTE1, s1_auto_unroll_id_1, 0);
 			 rls_buf(PIPE_MTE1, kd_auto_unroll_id_1, 0);
 			 rls_buf(PIPE_MTE1, qd_auto_unroll_id_1, 0);
@@ -832,19 +653,19 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, kds1_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, qds1_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_MTE1, PIPE_M, kds_qds1_a_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  matmul_kds_qds1_auto_unroll_id_1(iter - 1, kds1_c_auto_unroll_id_1, qds1_c_auto_unroll_id_1, kds_qds1_a_auto_unroll_id_1, kds_qds1_b_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  matmul_kplus_qplus_score_a<KernelExport>(iter - 1, kds1_c_auto_unroll_id_1, qds1_c_auto_unroll_id_1, kds_qds1_a_auto_unroll_id_1, kds_qds1_b_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, kds1_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_MTE1, kds_qds1_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(s1_delta_ub3_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<VtoFIX_UBRelease>(s1_delta_ub2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<VtoFIX_UBRelease>(kds1_ub_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, kds1_c_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kds1_auto_unroll_id_1(iter - 1, kds1_ub_auto_unroll_id_1, kds1_c_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kds1(iter - 1, kds1_ub_auto_unroll_id_1, kds1_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, kds1_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(kds1_ub_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(out2_ub);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, out2_c);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_out2(iter - 1, out2_ub, out2_c);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kds1(iter - 1, out2_ub, out2_c);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(mm_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoMTE3_UBReady>(out2_ub);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, out2_c);
@@ -856,19 +677,19 @@ public:
 			 get_buf(PIPE_MTE1, v_kds1_auto_unroll_id_1, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_MTE1, y1_a_auto_unroll_id_1);
 			 get_buf(PIPE_MTE1, mm_auto_unroll_id_1, 0);
-			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_y1_auto_unroll_id_1(iter - 1, y1_a_auto_unroll_id_1, y1_b_auto_unroll_id_1, mm_auto_unroll_id_1, v_kds1_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_y1(iter - 1, y1_a_auto_unroll_id_1, y1_b_auto_unroll_id_1, mm_auto_unroll_id_1, v_kds1_auto_unroll_id_1);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(s1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_MTE1, PIPE_M, y1_a_auto_unroll_id_1);
 			 rls_buf(PIPE_MTE1, v_kds1_auto_unroll_id_1, 0);
 			 rls_buf(PIPE_MTE1, mm_auto_unroll_id_1, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_MTE1, PIPE_M, y1_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, y1_c_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  matmul_y1_auto_unroll_id_1(iter - 1, y1_c_auto_unroll_id_1, y1_a_auto_unroll_id_1, y1_b_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  matmul_y1(iter - 1, y1_c_auto_unroll_id_1, y1_a_auto_unroll_id_1, y1_b_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_MTE1, y1_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, y1_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, y1_c_auto_unroll_id_1);
 			 get_buf(PIPE_FIX, y1_auto_unroll_id_1, 0);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_l1_y1_auto_unroll_id_1(iter - 1, y1_auto_unroll_id_1, y1_c_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_l1_y1(iter - 1, y1_auto_unroll_id_1, y1_c_auto_unroll_id_1);
 			 rls_buf(PIPE_FIX, y1_auto_unroll_id_1, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toMTE1_L1Ready>(mqk_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toMTE1_L1Ready>(kr_auto_unroll_id_1);
@@ -876,7 +697,7 @@ public:
 			 get_buf(PIPE_MTE1, mqk_auto_unroll_id_1, 0);
 			 get_buf(PIPE_MTE1, kr_auto_unroll_id_1, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_MTE1, iter_out1_a_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_iter_out1_auto_unroll_id_1(iter - 1, iter_out1_a_auto_unroll_id_1, iter_out1_b_auto_unroll_id_1, kr_auto_unroll_id_1, mqk_auto_unroll_id_1, y1_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_iter_out1(iter - 1, iter_out1_a_auto_unroll_id_1, iter_out1_b_auto_unroll_id_1, kr_auto_unroll_id_1, mqk_auto_unroll_id_1, y1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_MTE1, PIPE_M, iter_out1_a_auto_unroll_id_1);
 			 rls_buf(PIPE_MTE1, mqk_auto_unroll_id_1, 0);
 			 rls_buf(PIPE_MTE1, kr_auto_unroll_id_1, 0);
@@ -889,7 +710,7 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_MTE1, PIPE_M, iter_out1_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, s1_delta_c3_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_ub_akk_auto_unroll_id_1(iter - 1, akk_nz_ub_auto_unroll_id_1, mm_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  matmul_iter_out1_auto_unroll_id_1(iter - 1, out1_c_auto_unroll_id_1, s1_delta_c1_auto_unroll_id_1, s1_delta_c2_auto_unroll_id_1, s1_delta_c3_auto_unroll_id_1, s1_delta_c4_auto_unroll_id_1, iter_out1_a_auto_unroll_id_1, iter_out1_b_auto_unroll_id_1, qds1_c_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  matmul_iter_out1(iter - 1, out1_c_auto_unroll_id_1, s1_delta_c1_auto_unroll_id_1, s1_delta_c2_auto_unroll_id_1, s1_delta_c3_auto_unroll_id_1, s1_delta_c4_auto_unroll_id_1, iter_out1_a_auto_unroll_id_1, iter_out1_b_auto_unroll_id_1, qds1_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, out1_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_MTE1, iter_out1_a_auto_unroll_id_1);
 			 rls_buf(PIPE_MTE1, mm_auto_unroll_id_1, 0);
@@ -900,25 +721,25 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE1toV_UBReady>(akk_nz_ub_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<VtoFIX_UBRelease>(s1_delta_ub2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s1_delta_c2_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_2_iter1_auto_unroll_id_1(iter - 1, s1_delta_ub2_auto_unroll_id_1, s1_delta_c2_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s1_delta_ub2_auto_unroll_id_1, s1_delta_c2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s1_delta_c2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s1_delta_ub2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_gm_v_new1_auto_unroll_id_1(iter - 1, y1_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, y1_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<VtoFIX_UBRelease>(s1_delta_ub1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s1_delta_c1_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1_auto_unroll_id_1(iter - 1, s1_delta_ub1_auto_unroll_id_1, s1_delta_c1_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s1_delta_ub1_auto_unroll_id_1, s1_delta_c1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s1_delta_ub1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s1_delta_c1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s1_delta_ub3_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s1_delta_c3_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_3_iter1_auto_unroll_id_1(iter - 1, s1_delta_ub3_auto_unroll_id_1, s1_delta_c3_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s1_delta_ub3_auto_unroll_id_1, s1_delta_c3_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s1_delta_ub3_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s1_delta_c3_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(s1_delta_ub4_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s1_delta_ub4_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s1_delta_c4_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_4_iter1_auto_unroll_id_1(iter - 1, s1_delta_ub4_auto_unroll_id_1, s1_delta_c4_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s1_delta_ub4_auto_unroll_id_1, s1_delta_c4_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s1_delta_c4_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s1_delta_ub4_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(s2_auto_unroll_id_1);
@@ -929,7 +750,7 @@ public:
 			 get_buf(PIPE_MTE1, s2_auto_unroll_id_1, 0);
 			 get_buf(PIPE_MTE1, kd_auto_unroll_id_1, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_MTE1, kds_qds2_a_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_kds_qds2_auto_unroll_id_1(iter - 1, kds_qds2_a_auto_unroll_id_1, kds_qds2_b_auto_unroll_id_1, kd_auto_unroll_id_1, qd_auto_unroll_id_1, s2_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_kds_qds2(iter - 1, kds_qds2_a_auto_unroll_id_1, kds_qds2_b_auto_unroll_id_1, kd_auto_unroll_id_1, qd_auto_unroll_id_1, s2_auto_unroll_id_1);
 			 rls_buf(PIPE_MTE1, kd_auto_unroll_id_1, 0);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(kd_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(kds2_ub_auto_unroll_id_1);
@@ -940,12 +761,12 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, qds2_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_MTE1, PIPE_M, kds_qds2_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, kds2_c_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  matmul_kds_qds2_auto_unroll_id_1(iter - 1, kds2_c_auto_unroll_id_1, qds2_c_auto_unroll_id_1, kds_qds2_a_auto_unroll_id_1, kds_qds2_b_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  matmul_kplus_qplus_score_a<KernelExport>(iter - 1, kds2_c_auto_unroll_id_1, qds2_c_auto_unroll_id_1, kds_qds2_a_auto_unroll_id_1, kds_qds2_b_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, kds2_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_MTE1, kds_qds2_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(kds2_ub_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, kds2_c_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kds_qds2_auto_unroll_id_1(iter - 1, kds2_ub_auto_unroll_id_1, kds2_c_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kds1(iter - 1, kds2_ub_auto_unroll_id_1, kds2_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(kds2_ub_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, kds2_c_auto_unroll_id_1);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(kd2);
@@ -958,7 +779,7 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(out1_ub_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(out1_ub_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, out1_c_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_out1_auto_unroll_id_1(iter - 1, out1_ub_auto_unroll_id_1, out1_c_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kds1(iter - 1, out1_ub_auto_unroll_id_1, out1_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(s2_delta_ub1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(v_kds2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoMTE3_UBReady>(out1_ub_auto_unroll_id_1);
@@ -967,7 +788,7 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_MTE1, y2_a_auto_unroll_id_1);
 			 get_buf(PIPE_MTE1, mm_auto_unroll_id_1, 0);
 			 get_buf(PIPE_MTE1, v_kds2_auto_unroll_id_1, 0);
-			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_y2_auto_unroll_id_1(iter - 1, y2_a_auto_unroll_id_1, y2_b_auto_unroll_id_1, mm_auto_unroll_id_1, v_kds2_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_y2(iter - 1, y2_a_auto_unroll_id_1, y2_b_auto_unroll_id_1, mm_auto_unroll_id_1, v_kds2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(s2_delta_ub3_auto_unroll_id_1);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(gamma);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(kr);
@@ -980,19 +801,19 @@ public:
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(v_kds2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_MTE1, PIPE_M, y2_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, y2_c_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  matmul_y2_auto_unroll_id_1(iter - 1, y2_c_auto_unroll_id_1, y2_a_auto_unroll_id_1, y2_b_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  matmul_y1(iter - 1, y2_c_auto_unroll_id_1, y2_a_auto_unroll_id_1, y2_b_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_MTE1, y2_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, y2_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, y2_c_auto_unroll_id_1);
 			 get_buf(PIPE_FIX, y2_auto_unroll_id_1, 0);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_l1_y2_auto_unroll_id_1(iter - 1, y2_auto_unroll_id_1, y2_c_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_l1_y1(iter - 1, y2_auto_unroll_id_1, y2_c_auto_unroll_id_1);
 			 rls_buf(PIPE_FIX, y2_auto_unroll_id_1, 0);
 			 get_buf(PIPE_MTE1, kr_auto_unroll_id_1, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_MTE1, iter_out2_a_auto_unroll_id_1);
 			 get_buf(PIPE_MTE1, mqk_auto_unroll_id_1, 0);
 			 get_buf(PIPE_MTE1, y2_auto_unroll_id_1, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_gm_v_new2_auto_unroll_id_1(iter - 1, y2_c_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_iter_out2_auto_unroll_id_1(iter - 1, iter_out2_a_auto_unroll_id_1, iter_out2_b_auto_unroll_id_1, kr_auto_unroll_id_1, mqk_auto_unroll_id_1, y2_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_iter_out2(iter - 1, iter_out2_a_auto_unroll_id_1, iter_out2_b_auto_unroll_id_1, kr_auto_unroll_id_1, mqk_auto_unroll_id_1, y2_auto_unroll_id_1);
 			 rls_buf(PIPE_MTE1, mqk_auto_unroll_id_1, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_MTE1, PIPE_M, iter_out2_a_auto_unroll_id_1);
 			 rls_buf(PIPE_MTE1, y2_auto_unroll_id_1, 0);
@@ -1006,7 +827,7 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, s2_delta_c4_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_MTE1, PIPE_M, iter_out2_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, s2_delta_c1_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  matmul_iter_out2_auto_unroll_id_1(iter - 1, out2_c_auto_unroll_id_1, s2_delta_c1_auto_unroll_id_1, s2_delta_c2_auto_unroll_id_1, s2_delta_c3_auto_unroll_id_1, s2_delta_c4_auto_unroll_id_1, iter_out2_a_auto_unroll_id_1, iter_out2_b_auto_unroll_id_1, qds2_c_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  matmul_iter_out1(iter - 1, out2_c_auto_unroll_id_1, s2_delta_c1_auto_unroll_id_1, s2_delta_c2_auto_unroll_id_1, s2_delta_c3_auto_unroll_id_1, s2_delta_c4_auto_unroll_id_1, iter_out2_a_auto_unroll_id_1, iter_out2_b_auto_unroll_id_1, qds2_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, s2_delta_c2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_MTE1, iter_out2_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, s2_delta_c3_auto_unroll_id_1);
@@ -1015,17 +836,17 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, s2_delta_c1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s2_delta_ub1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s2_delta_c1_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter2_auto_unroll_id_1(iter - 1, s2_delta_ub1_auto_unroll_id_1, s2_delta_c1_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s2_delta_ub1_auto_unroll_id_1, s2_delta_c1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s2_delta_c1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<VtoFIX_UBRelease>(s2_delta_ub2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s2_delta_c2_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_2_iter2_auto_unroll_id_1(iter - 1, s2_delta_ub2_auto_unroll_id_1, s2_delta_c2_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s2_delta_ub2_auto_unroll_id_1, s2_delta_c2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s2_delta_c2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<VtoFIX_UBRelease>(s2_delta_ub4_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s2_delta_c4_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_4_iter2_auto_unroll_id_1(iter - 1, s2_delta_ub4_auto_unroll_id_1, s2_delta_c4_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s2_delta_ub4_auto_unroll_id_1, s2_delta_c4_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub4_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s2_delta_c4_auto_unroll_id_1);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.WaitIntraBlock<MTE3toMTE1_L1Ready>(ki);
@@ -1044,12 +865,12 @@ public:
 			if (iter - 0 >= 0 && iter - 0 < N)  set_flag(PIPE_MTE1, PIPE_M, kdki_a);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s2_delta_ub3_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s2_delta_c3_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_3_iter2_auto_unroll_id_1(iter - 1, s2_delta_ub3_auto_unroll_id_1, s2_delta_c3_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s2_delta_ub3_auto_unroll_id_1, s2_delta_c3_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub3_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s2_delta_c3_auto_unroll_id_1);
 			if (iter - 0 >= 0 && iter - 0 < N)  wait_flag(PIPE_MTE1, PIPE_M, kdki_a);
 			if (iter - 0 >= 0 && iter - 0 < N)  wait_flag(PIPE_FIX, PIPE_M, kdki_c);
-			if (iter - 0 >= 0 && iter - 0 < N)  matmul_kdki(iter - 0, kdki_c, kdki_a, kdki_b);
+			if (iter - 0 >= 0 && iter - 0 < N)  matmul_kplus_kminus<KernelExport>(iter - 0, kdki_c, kdki_a, kdki_b);
 			if (iter - 0 >= 0 && iter - 0 < N)  set_flag(PIPE_M, PIPE_MTE1, kdki_a);
 			if (iter - 0 >= 0 && iter - 0 < N)  set_flag(PIPE_M, PIPE_FIX, kdki_c);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.WaitIntraBlock<MTE3toMTE1_L1Ready>(qd2);
@@ -1058,7 +879,7 @@ public:
 			 get_buf(PIPE_MTE1, qd2, 0);
 			 get_buf(PIPE_MTE1, ki, 0);
 			if (iter - 0 >= 0 && iter - 0 < N)  wait_flag(PIPE_M, PIPE_MTE1, qdki_a);
-			if (iter - 0 >= 0 && iter - 0 < N)  l1_to_l0ab_qdki(iter - 0, qdki_a, qdki_b, qd, qd2, ki);
+			if (iter - 0 >= 0 && iter - 0 < N)  l1_to_l0ab_kdki(iter - 0, qdki_a, qdki_b, qd, qd2, ki);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(qd2_auto_unroll_id_1);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(gamma_auto_unroll_id_1);
 			 rls_buf(PIPE_MTE1, ki, 0);
@@ -1068,7 +889,7 @@ public:
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<VtoMTE1_UBRelease>(gamma_ub);
 			if (iter - 0 >= 0 && iter - 0 < N)  wait_flag(PIPE_FIX, PIPE_M, qdki_c);
 			if (iter - 0 >= 0 && iter - 0 < N)  wait_flag(PIPE_MTE1, PIPE_M, qdki_a);
-			if (iter - 0 >= 0 && iter - 0 < N)  matmul_qdki(iter - 0, qdki_c, qdki_a, qdki_b);
+			if (iter - 0 >= 0 && iter - 0 < N)  matmul_kplus_kminus<KernelExport>(iter - 0, qdki_c, qdki_a, qdki_b);
 			if (iter - 0 >= 0 && iter - 0 < N)  set_flag(PIPE_M, PIPE_FIX, qdki_c);
 			if (iter - 0 >= 0 && iter - 0 < N)  set_flag(PIPE_M, PIPE_MTE1, qdki_a);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(kdki_ub);
@@ -1086,7 +907,7 @@ public:
 			 get_buf(PIPE_MTE1, beta, 0);
 			 get_buf(PIPE_MTE1, gamma, 0);
 			if (iter - 0 >= 0 && iter - 0 < N)  l1_to_ub_gamma(iter - 0, gamma_ub, beta2_ub, gamma, beta);
-			if (iter - 0 >= 0 && iter - 0 < N)  l0c_to_ub_qdki(iter - 0, qdki_ub, qdki_c);
+			if (iter - 0 >= 0 && iter - 0 < N)  l0c_to_ub_kdki(iter - 0, qdki_ub, qdki_c);
 			 rls_buf(PIPE_MTE1, gamma, 0);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(v_kds1);
 			if (iter - 0 >= 0 && iter - 0 < N)  set_flag(PIPE_FIX, PIPE_M, qdki_c);
@@ -1109,7 +930,7 @@ public:
 			if (iter - 0 >= 0 && iter - 0 < N)  wait_flag(PIPE_MTE1, PIPE_M, kds_qds1_a);
 			if (iter - 0 >= 0 && iter - 0 < N)  wait_flag(PIPE_FIX, PIPE_M, qds1_c);
 			if (iter - 0 >= 0 && iter - 0 < N)  wait_flag(PIPE_FIX, PIPE_M, kds1_c);
-			if (iter - 0 >= 0 && iter - 0 < N)  matmul_kds_qds1(iter - 0, kds1_c, qds1_c, kds_qds1_a, kds_qds1_b);
+			if (iter - 0 >= 0 && iter - 0 < N)  matmul_kplus_qplus_score_a<KernelExport>(iter - 0, kds1_c, qds1_c, kds_qds1_a, kds_qds1_b);
 			if (iter - 0 >= 0 && iter - 0 < N)  set_flag(PIPE_M, PIPE_MTE1, kds_qds1_a);
 			if (iter - 0 >= 0 && iter - 0 < N)  set_flag(PIPE_M, PIPE_FIX, kds1_c);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<VtoFIX_UBRelease>(out2_ub_auto_unroll_id_1);
@@ -1120,7 +941,7 @@ public:
 			if (iter - 0 >= 0 && iter - 0 < N)  set_flag(PIPE_FIX, PIPE_M, kds1_c);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<VtoFIX_UBRelease>(out2_ub_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, out2_c_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_out2_auto_unroll_id_1(iter - 1, out2_ub_auto_unroll_id_1, out2_c_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kds1(iter - 1, out2_ub_auto_unroll_id_1, out2_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, out2_c_auto_unroll_id_1);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<VtoFIX_UBRelease>(s1_delta_ub1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoMTE3_UBReady>(out2_ub_auto_unroll_id_1);
@@ -1179,7 +1000,7 @@ public:
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<MTE1toV_UBReady>(akk_nz_ub);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s1_delta_ub2);
 			if (iter - 0 >= 0 && iter - 0 < N)  wait_flag(PIPE_M, PIPE_FIX, s1_delta_c2);
-			if (iter - 0 >= 0 && iter - 0 < N)  l0c_to_ub_2_iter1(iter - 0, s1_delta_ub2, s1_delta_c2);
+			if (iter - 0 >= 0 && iter - 0 < N)  l0c_to_ub_1_iter1(iter - 0, s1_delta_ub2, s1_delta_c2);
 			if (iter - 0 >= 0 && iter - 0 < N)  set_flag(PIPE_FIX, PIPE_M, s1_delta_c2);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s1_delta_ub2);
 			if (iter - 0 >= 0 && iter - 0 < N)  l0c_to_gm_v_new1(iter - 0, y1_c);
@@ -1194,12 +1015,12 @@ public:
 		for(int iter = iterN - 1; iter < N; iter ++) {
 			syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s1_delta_ub3);
 			wait_flag(PIPE_M, PIPE_FIX, s1_delta_c3);
-			l0c_to_ub_3_iter1(iter - 1, s1_delta_ub3, s1_delta_c3);
+			l0c_to_ub_1_iter1(iter - 1, s1_delta_ub3, s1_delta_c3);
 			set_flag(PIPE_FIX, PIPE_M, s1_delta_c3);
 			syncCV.SetIntraBlock<FIXtoV_UBReady>(s1_delta_ub3);
 			syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s1_delta_ub4);
 			wait_flag(PIPE_M, PIPE_FIX, s1_delta_c4);
-			l0c_to_ub_4_iter1(iter - 1, s1_delta_ub4, s1_delta_c4);
+			l0c_to_ub_1_iter1(iter - 1, s1_delta_ub4, s1_delta_c4);
 			syncCV.SetIntraBlock<FIXtoV_UBReady>(s1_delta_ub4);
 			set_flag(PIPE_FIX, PIPE_M, s1_delta_c4);
 			syncCV.SetIntraBlock<VtoFIX_UBRelease>(s2_delta_ub2);
@@ -1221,12 +1042,12 @@ public:
 			wait_flag(PIPE_MTE1, PIPE_M, kds_qds2_a);
 			wait_flag(PIPE_FIX, PIPE_M, kds2_c);
 			wait_flag(PIPE_FIX, PIPE_M, qds2_c);
-			matmul_kds_qds2(iter - 1, kds2_c, qds2_c, kds_qds2_a, kds_qds2_b);
+			matmul_kplus_qplus_score_a<KernelExport>(iter - 1, kds2_c, qds2_c, kds_qds2_a, kds_qds2_b);
 			set_flag(PIPE_M, PIPE_FIX, kds2_c);
 			set_flag(PIPE_M, PIPE_MTE1, kds_qds2_a);
 			syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(kds2_ub);
 			wait_flag(PIPE_M, PIPE_FIX, kds2_c);
-			l0c_to_ub_kds_qds2(iter - 1, kds2_ub, kds2_c);
+			l0c_to_ub_kds1(iter - 1, kds2_ub, kds2_c);
 			set_flag(PIPE_FIX, PIPE_M, kds2_c);
 			syncCV.SetIntraBlock<FIXtoV_UBReady>(kds2_ub);
 			syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(s2_delta_ub3);
@@ -1239,7 +1060,7 @@ public:
 			syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(kd2_auto_unroll_id_1);
 			syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(out1_ub);
 			wait_flag(PIPE_M, PIPE_FIX, out1_c);
-			l0c_to_ub_out1(iter - 1, out1_ub, out1_c);
+			l0c_to_ub_kds1(iter - 1, out1_ub, out1_c);
 			syncCV.SetIntraBlock<FIXtoMTE3_UBReady>(out1_ub);
 			syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(v_kds2);
 			set_flag(PIPE_FIX, PIPE_M, out1_c);
@@ -1260,12 +1081,12 @@ public:
 			syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(ki_auto_unroll_id_1);
 			wait_flag(PIPE_FIX, PIPE_M, y2_c);
 			wait_flag(PIPE_MTE1, PIPE_M, y2_a);
-			matmul_y2(iter - 1, y2_c, y2_a, y2_b);
+			matmul_y1(iter - 1, y2_c, y2_a, y2_b);
 			set_flag(PIPE_M, PIPE_FIX, y2_c);
 			set_flag(PIPE_M, PIPE_MTE1, y2_a);
 			wait_flag(PIPE_M, PIPE_FIX, y2_c);
 			get_buf(PIPE_FIX, y2, 0);
-			l0c_to_l1_y2(iter - 1, y2, y2_c);
+			l0c_to_l1_y1(iter - 1, y2, y2_c);
 			rls_buf(PIPE_FIX, y2, 0);
 			get_buf(PIPE_MTE1, kr, 0);
 			wait_flag(PIPE_M, PIPE_MTE1, iter_out2_a);
@@ -1286,7 +1107,7 @@ public:
 			wait_flag(PIPE_MTE1, PIPE_M, iter_out2_a);
 			wait_flag(PIPE_FIX, PIPE_M, s2_delta_c4);
 			wait_flag(PIPE_FIX, PIPE_M, s2_delta_c3);
-			matmul_iter_out2(iter - 1, out2_c, s2_delta_c1, s2_delta_c2, s2_delta_c3, s2_delta_c4, iter_out2_a, iter_out2_b, qds2_c);
+			matmul_iter_out1(iter - 1, out2_c, s2_delta_c1, s2_delta_c2, s2_delta_c3, s2_delta_c4, iter_out2_a, iter_out2_b, qds2_c);
 			set_flag(PIPE_M, PIPE_FIX, s2_delta_c4);
 			set_flag(PIPE_M, PIPE_FIX, s2_delta_c1);
 			set_flag(PIPE_M, PIPE_FIX, s2_delta_c2);
@@ -1295,17 +1116,17 @@ public:
 			set_flag(PIPE_M, PIPE_FIX, out2_c);
 			syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s2_delta_ub1);
 			wait_flag(PIPE_M, PIPE_FIX, s2_delta_c1);
-			l0c_to_ub_1_iter2(iter - 1, s2_delta_ub1, s2_delta_c1);
+			l0c_to_ub_1_iter1(iter - 1, s2_delta_ub1, s2_delta_c1);
 			syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub1);
 			set_flag(PIPE_FIX, PIPE_M, s2_delta_c1);
 			syncCV.WaitIntraBlock<VtoFIX_UBRelease>(s2_delta_ub2);
 			wait_flag(PIPE_M, PIPE_FIX, s2_delta_c2);
-			l0c_to_ub_2_iter2(iter - 1, s2_delta_ub2, s2_delta_c2);
+			l0c_to_ub_1_iter1(iter - 1, s2_delta_ub2, s2_delta_c2);
 			set_flag(PIPE_FIX, PIPE_M, s2_delta_c2);
 			syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub2);
 			syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s2_delta_ub4);
 			wait_flag(PIPE_M, PIPE_FIX, s2_delta_c4);
-			l0c_to_ub_4_iter2(iter - 1, s2_delta_ub4, s2_delta_c4);
+			l0c_to_ub_1_iter1(iter - 1, s2_delta_ub4, s2_delta_c4);
 			set_flag(PIPE_FIX, PIPE_M, s2_delta_c4);
 			syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub4);
 			syncCV.WaitIntraBlock<MTE3toMTE1_L1Ready>(kd_auto_unroll_id_1);
@@ -1315,7 +1136,7 @@ public:
 			get_buf(PIPE_MTE1, kd2_auto_unroll_id_1, 0);
 			get_buf(PIPE_MTE1, ki_auto_unroll_id_1, 0);
 			wait_flag(PIPE_M, PIPE_MTE1, kdki_a_auto_unroll_id_1);
-			l1_to_l0ab_kdki_auto_unroll_id_1(iter - 1, kdki_a_auto_unroll_id_1, kdki_b_auto_unroll_id_1, kd_auto_unroll_id_1, kd2_auto_unroll_id_1, ki_auto_unroll_id_1);
+			l1_to_l0ab_kdki(iter - 1, kdki_a_auto_unroll_id_1, kdki_b_auto_unroll_id_1, kd_auto_unroll_id_1, kd2_auto_unroll_id_1, ki_auto_unroll_id_1);
 			rls_buf(PIPE_MTE1, kd2_auto_unroll_id_1, 0);
 			rls_buf(PIPE_MTE1, ki_auto_unroll_id_1, 0);
 			syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(qd);
@@ -1324,12 +1145,12 @@ public:
 			syncCV.SetIntraBlock<VtoFIX_UBRelease>(kdki_ub_auto_unroll_id_1);
 			syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s2_delta_ub3);
 			wait_flag(PIPE_M, PIPE_FIX, s2_delta_c3);
-			l0c_to_ub_3_iter2(iter - 1, s2_delta_ub3, s2_delta_c3);
+			l0c_to_ub_1_iter1(iter - 1, s2_delta_ub3, s2_delta_c3);
 			syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub3);
 			set_flag(PIPE_FIX, PIPE_M, s2_delta_c3);
 			wait_flag(PIPE_MTE1, PIPE_M, kdki_a_auto_unroll_id_1);
 			wait_flag(PIPE_FIX, PIPE_M, kdki_c_auto_unroll_id_1);
-			matmul_kdki_auto_unroll_id_1(iter - 1, kdki_c_auto_unroll_id_1, kdki_a_auto_unroll_id_1, kdki_b_auto_unroll_id_1);
+			matmul_kplus_kminus<KernelExport>(iter - 1, kdki_c_auto_unroll_id_1, kdki_a_auto_unroll_id_1, kdki_b_auto_unroll_id_1);
 			set_flag(PIPE_M, PIPE_MTE1, kdki_a_auto_unroll_id_1);
 			set_flag(PIPE_M, PIPE_FIX, kdki_c_auto_unroll_id_1);
 			syncCV.WaitIntraBlock<MTE3toMTE1_L1Ready>(qd2_auto_unroll_id_1);
@@ -1338,7 +1159,7 @@ public:
 			get_buf(PIPE_MTE1, qd_auto_unroll_id_1, 0);
 			get_buf(PIPE_MTE1, qd2_auto_unroll_id_1, 0);
 			wait_flag(PIPE_M, PIPE_MTE1, qdki_a_auto_unroll_id_1);
-			l1_to_l0ab_qdki_auto_unroll_id_1(iter - 1, qdki_a_auto_unroll_id_1, qdki_b_auto_unroll_id_1, qd_auto_unroll_id_1, qd2_auto_unroll_id_1, ki_auto_unroll_id_1);
+			l1_to_l0ab_kdki(iter - 1, qdki_a_auto_unroll_id_1, qdki_b_auto_unroll_id_1, qd_auto_unroll_id_1, qd2_auto_unroll_id_1, ki_auto_unroll_id_1);
 			set_flag(PIPE_MTE1, PIPE_M, qdki_a_auto_unroll_id_1);
 			rls_buf(PIPE_MTE1, qd_auto_unroll_id_1, 0);
 			rls_buf(PIPE_MTE1, ki_auto_unroll_id_1, 0);
@@ -1350,12 +1171,12 @@ public:
 			syncCV.SetIntraBlock<VtoFIX_UBRelease>(qdki_ub_auto_unroll_id_1);
 			wait_flag(PIPE_FIX, PIPE_M, qdki_c_auto_unroll_id_1);
 			wait_flag(PIPE_MTE1, PIPE_M, qdki_a_auto_unroll_id_1);
-			matmul_qdki_auto_unroll_id_1(iter - 1, qdki_c_auto_unroll_id_1, qdki_a_auto_unroll_id_1, qdki_b_auto_unroll_id_1);
+			matmul_kplus_kminus<KernelExport>(iter - 1, qdki_c_auto_unroll_id_1, qdki_a_auto_unroll_id_1, qdki_b_auto_unroll_id_1);
 			set_flag(PIPE_M, PIPE_MTE1, qdki_a_auto_unroll_id_1);
 			set_flag(PIPE_M, PIPE_FIX, qdki_c_auto_unroll_id_1);
 			syncCV.WaitIntraBlock<VtoFIX_UBRelease>(kdki_ub_auto_unroll_id_1);
 			wait_flag(PIPE_M, PIPE_FIX, kdki_c_auto_unroll_id_1);
-			l0c_to_ub_kdki_auto_unroll_id_1(iter - 1, kdki_ub_auto_unroll_id_1, kdki_c_auto_unroll_id_1);
+			l0c_to_ub_kdki(iter - 1, kdki_ub_auto_unroll_id_1, kdki_c_auto_unroll_id_1);
 			set_flag(PIPE_FIX, PIPE_M, kdki_c_auto_unroll_id_1);
 			syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(s1_auto_unroll_id_1);
 			syncCV.SetIntraBlock<FIXtoV_UBReady>(kdki_ub_auto_unroll_id_1);
@@ -1367,8 +1188,8 @@ public:
 			get_buf(PIPE_MTE1, gamma_auto_unroll_id_1, 0);
 			get_buf(PIPE_MTE1, beta_auto_unroll_id_1, 0);
 			wait_flag(PIPE_M, PIPE_FIX, qdki_c_auto_unroll_id_1);
-			l0c_to_ub_qdki_auto_unroll_id_1(iter - 1, qdki_ub_auto_unroll_id_1, qdki_c_auto_unroll_id_1);
-			l1_to_ub_gamma_auto_unroll_id_1(iter - 1, gamma_ub_auto_unroll_id_1, beta2_ub_auto_unroll_id_1, gamma_auto_unroll_id_1, beta_auto_unroll_id_1);
+			l0c_to_ub_kdki(iter - 1, qdki_ub_auto_unroll_id_1, qdki_c_auto_unroll_id_1);
+			l1_to_ub_gamma(iter - 1, gamma_ub_auto_unroll_id_1, beta2_ub_auto_unroll_id_1, gamma_auto_unroll_id_1, beta_auto_unroll_id_1);
 			syncCV.SetIntraBlock<FIXtoV_UBReady>(qdki_ub_auto_unroll_id_1);
 			syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(qd2);
 			rls_buf(PIPE_MTE1, beta_auto_unroll_id_1, 0);
@@ -1383,7 +1204,7 @@ public:
 			get_buf(PIPE_MTE1, kd_auto_unroll_id_1, 0);
 			wait_flag(PIPE_M, PIPE_MTE1, kds_qds1_a_auto_unroll_id_1);
 			get_buf(PIPE_MTE1, qd_auto_unroll_id_1, 0);
-			l1_to_l0ab_kds_qds1_auto_unroll_id_1(iter - 1, kds_qds1_a_auto_unroll_id_1, kds_qds1_b_auto_unroll_id_1, kd_auto_unroll_id_1, qd_auto_unroll_id_1, s1_auto_unroll_id_1);
+			l1_to_l0ab_kds_qds1(iter - 1, kds_qds1_a_auto_unroll_id_1, kds_qds1_b_auto_unroll_id_1, kd_auto_unroll_id_1, qd_auto_unroll_id_1, s1_auto_unroll_id_1);
 			rls_buf(PIPE_MTE1, s1_auto_unroll_id_1, 0);
 			rls_buf(PIPE_MTE1, kd_auto_unroll_id_1, 0);
 			rls_buf(PIPE_MTE1, qd_auto_unroll_id_1, 0);
@@ -1393,19 +1214,19 @@ public:
 			wait_flag(PIPE_FIX, PIPE_M, kds1_c_auto_unroll_id_1);
 			wait_flag(PIPE_FIX, PIPE_M, qds1_c_auto_unroll_id_1);
 			wait_flag(PIPE_MTE1, PIPE_M, kds_qds1_a_auto_unroll_id_1);
-			matmul_kds_qds1_auto_unroll_id_1(iter - 1, kds1_c_auto_unroll_id_1, qds1_c_auto_unroll_id_1, kds_qds1_a_auto_unroll_id_1, kds_qds1_b_auto_unroll_id_1);
+			matmul_kplus_qplus_score_a<KernelExport>(iter - 1, kds1_c_auto_unroll_id_1, qds1_c_auto_unroll_id_1, kds_qds1_a_auto_unroll_id_1, kds_qds1_b_auto_unroll_id_1);
 			set_flag(PIPE_M, PIPE_FIX, kds1_c_auto_unroll_id_1);
 			set_flag(PIPE_M, PIPE_MTE1, kds_qds1_a_auto_unroll_id_1);
 			syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(s1_delta_ub3_auto_unroll_id_1);
 			syncCV.SetIntraBlock<VtoFIX_UBRelease>(s1_delta_ub2_auto_unroll_id_1);
 			syncCV.WaitIntraBlock<VtoFIX_UBRelease>(kds1_ub_auto_unroll_id_1);
 			wait_flag(PIPE_M, PIPE_FIX, kds1_c_auto_unroll_id_1);
-			l0c_to_ub_kds1_auto_unroll_id_1(iter - 1, kds1_ub_auto_unroll_id_1, kds1_c_auto_unroll_id_1);
+			l0c_to_ub_kds1(iter - 1, kds1_ub_auto_unroll_id_1, kds1_c_auto_unroll_id_1);
 			set_flag(PIPE_FIX, PIPE_M, kds1_c_auto_unroll_id_1);
 			syncCV.SetIntraBlock<FIXtoV_UBReady>(kds1_ub_auto_unroll_id_1);
 			syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(out2_ub);
 			wait_flag(PIPE_M, PIPE_FIX, out2_c);
-			l0c_to_ub_out2(iter - 1, out2_ub, out2_c);
+			l0c_to_ub_kds1(iter - 1, out2_ub, out2_c);
 			syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(mm_auto_unroll_id_1);
 			syncCV.SetIntraBlock<FIXtoMTE3_UBReady>(out2_ub);
 			set_flag(PIPE_FIX, PIPE_M, out2_c);
@@ -1417,19 +1238,19 @@ public:
 			get_buf(PIPE_MTE1, v_kds1_auto_unroll_id_1, 0);
 			wait_flag(PIPE_M, PIPE_MTE1, y1_a_auto_unroll_id_1);
 			get_buf(PIPE_MTE1, mm_auto_unroll_id_1, 0);
-			l1_to_l0ab_y1_auto_unroll_id_1(iter - 1, y1_a_auto_unroll_id_1, y1_b_auto_unroll_id_1, mm_auto_unroll_id_1, v_kds1_auto_unroll_id_1);
+			l1_to_l0ab_y1(iter - 1, y1_a_auto_unroll_id_1, y1_b_auto_unroll_id_1, mm_auto_unroll_id_1, v_kds1_auto_unroll_id_1);
 			syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(s1_auto_unroll_id_1);
 			set_flag(PIPE_MTE1, PIPE_M, y1_a_auto_unroll_id_1);
 			rls_buf(PIPE_MTE1, v_kds1_auto_unroll_id_1, 0);
 			rls_buf(PIPE_MTE1, mm_auto_unroll_id_1, 0);
 			wait_flag(PIPE_MTE1, PIPE_M, y1_a_auto_unroll_id_1);
 			wait_flag(PIPE_FIX, PIPE_M, y1_c_auto_unroll_id_1);
-			matmul_y1_auto_unroll_id_1(iter - 1, y1_c_auto_unroll_id_1, y1_a_auto_unroll_id_1, y1_b_auto_unroll_id_1);
+			matmul_y1(iter - 1, y1_c_auto_unroll_id_1, y1_a_auto_unroll_id_1, y1_b_auto_unroll_id_1);
 			set_flag(PIPE_M, PIPE_MTE1, y1_a_auto_unroll_id_1);
 			set_flag(PIPE_M, PIPE_FIX, y1_c_auto_unroll_id_1);
 			wait_flag(PIPE_M, PIPE_FIX, y1_c_auto_unroll_id_1);
 			get_buf(PIPE_FIX, y1_auto_unroll_id_1, 0);
-			l0c_to_l1_y1_auto_unroll_id_1(iter - 1, y1_auto_unroll_id_1, y1_c_auto_unroll_id_1);
+			l0c_to_l1_y1(iter - 1, y1_auto_unroll_id_1, y1_c_auto_unroll_id_1);
 			rls_buf(PIPE_FIX, y1_auto_unroll_id_1, 0);
 			syncCV.WaitIntraBlock<MTE3toMTE1_L1Ready>(mqk_auto_unroll_id_1);
 			syncCV.WaitIntraBlock<MTE3toMTE1_L1Ready>(kr_auto_unroll_id_1);
@@ -1437,7 +1258,7 @@ public:
 			get_buf(PIPE_MTE1, mqk_auto_unroll_id_1, 0);
 			get_buf(PIPE_MTE1, kr_auto_unroll_id_1, 0);
 			wait_flag(PIPE_M, PIPE_MTE1, iter_out1_a_auto_unroll_id_1);
-			l1_to_l0ab_iter_out1_auto_unroll_id_1(iter - 1, iter_out1_a_auto_unroll_id_1, iter_out1_b_auto_unroll_id_1, kr_auto_unroll_id_1, mqk_auto_unroll_id_1, y1_auto_unroll_id_1);
+			l1_to_l0ab_iter_out1(iter - 1, iter_out1_a_auto_unroll_id_1, iter_out1_b_auto_unroll_id_1, kr_auto_unroll_id_1, mqk_auto_unroll_id_1, y1_auto_unroll_id_1);
 			set_flag(PIPE_MTE1, PIPE_M, iter_out1_a_auto_unroll_id_1);
 			rls_buf(PIPE_MTE1, mqk_auto_unroll_id_1, 0);
 			rls_buf(PIPE_MTE1, kr_auto_unroll_id_1, 0);
@@ -1450,7 +1271,7 @@ public:
 			wait_flag(PIPE_MTE1, PIPE_M, iter_out1_a_auto_unroll_id_1);
 			wait_flag(PIPE_FIX, PIPE_M, s1_delta_c3_auto_unroll_id_1);
 			l1_to_ub_akk_auto_unroll_id_1(iter - 1, akk_nz_ub_auto_unroll_id_1, mm_auto_unroll_id_1);
-			matmul_iter_out1_auto_unroll_id_1(iter - 1, out1_c_auto_unroll_id_1, s1_delta_c1_auto_unroll_id_1, s1_delta_c2_auto_unroll_id_1, s1_delta_c3_auto_unroll_id_1, s1_delta_c4_auto_unroll_id_1, iter_out1_a_auto_unroll_id_1, iter_out1_b_auto_unroll_id_1, qds1_c_auto_unroll_id_1);
+			matmul_iter_out1(iter - 1, out1_c_auto_unroll_id_1, s1_delta_c1_auto_unroll_id_1, s1_delta_c2_auto_unroll_id_1, s1_delta_c3_auto_unroll_id_1, s1_delta_c4_auto_unroll_id_1, iter_out1_a_auto_unroll_id_1, iter_out1_b_auto_unroll_id_1, qds1_c_auto_unroll_id_1);
 			set_flag(PIPE_M, PIPE_FIX, out1_c_auto_unroll_id_1);
 			set_flag(PIPE_M, PIPE_MTE1, iter_out1_a_auto_unroll_id_1);
 			rls_buf(PIPE_MTE1, mm_auto_unroll_id_1, 0);
@@ -1461,25 +1282,25 @@ public:
 			syncCV.SetIntraBlock<MTE1toV_UBReady>(akk_nz_ub_auto_unroll_id_1);
 			syncCV.WaitIntraBlock<VtoFIX_UBRelease>(s1_delta_ub2_auto_unroll_id_1);
 			wait_flag(PIPE_M, PIPE_FIX, s1_delta_c2_auto_unroll_id_1);
-			l0c_to_ub_2_iter1_auto_unroll_id_1(iter - 1, s1_delta_ub2_auto_unroll_id_1, s1_delta_c2_auto_unroll_id_1);
+			l0c_to_ub_1_iter1(iter - 1, s1_delta_ub2_auto_unroll_id_1, s1_delta_c2_auto_unroll_id_1);
 			set_flag(PIPE_FIX, PIPE_M, s1_delta_c2_auto_unroll_id_1);
 			syncCV.SetIntraBlock<FIXtoV_UBReady>(s1_delta_ub2_auto_unroll_id_1);
 			l0c_to_gm_v_new1_auto_unroll_id_1(iter - 1, y1_c_auto_unroll_id_1);
 			set_flag(PIPE_FIX, PIPE_M, y1_c_auto_unroll_id_1);
 			syncCV.WaitIntraBlock<VtoFIX_UBRelease>(s1_delta_ub1_auto_unroll_id_1);
 			wait_flag(PIPE_M, PIPE_FIX, s1_delta_c1_auto_unroll_id_1);
-			l0c_to_ub_1_iter1_auto_unroll_id_1(iter - 1, s1_delta_ub1_auto_unroll_id_1, s1_delta_c1_auto_unroll_id_1);
+			l0c_to_ub_1_iter1(iter - 1, s1_delta_ub1_auto_unroll_id_1, s1_delta_c1_auto_unroll_id_1);
 			syncCV.SetIntraBlock<FIXtoV_UBReady>(s1_delta_ub1_auto_unroll_id_1);
 			set_flag(PIPE_FIX, PIPE_M, s1_delta_c1_auto_unroll_id_1);
 			syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s1_delta_ub3_auto_unroll_id_1);
 			wait_flag(PIPE_M, PIPE_FIX, s1_delta_c3_auto_unroll_id_1);
-			l0c_to_ub_3_iter1_auto_unroll_id_1(iter - 1, s1_delta_ub3_auto_unroll_id_1, s1_delta_c3_auto_unroll_id_1);
+			l0c_to_ub_1_iter1(iter - 1, s1_delta_ub3_auto_unroll_id_1, s1_delta_c3_auto_unroll_id_1);
 			syncCV.SetIntraBlock<FIXtoV_UBReady>(s1_delta_ub3_auto_unroll_id_1);
 			set_flag(PIPE_FIX, PIPE_M, s1_delta_c3_auto_unroll_id_1);
 			syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(s1_delta_ub4_auto_unroll_id_1);
 			syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s1_delta_ub4_auto_unroll_id_1);
 			wait_flag(PIPE_M, PIPE_FIX, s1_delta_c4_auto_unroll_id_1);
-			l0c_to_ub_4_iter1_auto_unroll_id_1(iter - 1, s1_delta_ub4_auto_unroll_id_1, s1_delta_c4_auto_unroll_id_1);
+			l0c_to_ub_1_iter1(iter - 1, s1_delta_ub4_auto_unroll_id_1, s1_delta_c4_auto_unroll_id_1);
 			set_flag(PIPE_FIX, PIPE_M, s1_delta_c4_auto_unroll_id_1);
 			syncCV.SetIntraBlock<FIXtoV_UBReady>(s1_delta_ub4_auto_unroll_id_1);
 			syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(s2_auto_unroll_id_1);
@@ -1490,7 +1311,7 @@ public:
 			get_buf(PIPE_MTE1, s2_auto_unroll_id_1, 0);
 			get_buf(PIPE_MTE1, kd_auto_unroll_id_1, 0);
 			wait_flag(PIPE_M, PIPE_MTE1, kds_qds2_a_auto_unroll_id_1);
-			l1_to_l0ab_kds_qds2_auto_unroll_id_1(iter - 1, kds_qds2_a_auto_unroll_id_1, kds_qds2_b_auto_unroll_id_1, kd_auto_unroll_id_1, qd_auto_unroll_id_1, s2_auto_unroll_id_1);
+			l1_to_l0ab_kds_qds2(iter - 1, kds_qds2_a_auto_unroll_id_1, kds_qds2_b_auto_unroll_id_1, kd_auto_unroll_id_1, qd_auto_unroll_id_1, s2_auto_unroll_id_1);
 			rls_buf(PIPE_MTE1, kd_auto_unroll_id_1, 0);
 			syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(kd_auto_unroll_id_1);
 			syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(kds2_ub_auto_unroll_id_1);
@@ -1501,12 +1322,12 @@ public:
 			wait_flag(PIPE_FIX, PIPE_M, qds2_c_auto_unroll_id_1);
 			wait_flag(PIPE_MTE1, PIPE_M, kds_qds2_a_auto_unroll_id_1);
 			wait_flag(PIPE_FIX, PIPE_M, kds2_c_auto_unroll_id_1);
-			matmul_kds_qds2_auto_unroll_id_1(iter - 1, kds2_c_auto_unroll_id_1, qds2_c_auto_unroll_id_1, kds_qds2_a_auto_unroll_id_1, kds_qds2_b_auto_unroll_id_1);
+			matmul_kplus_qplus_score_a<KernelExport>(iter - 1, kds2_c_auto_unroll_id_1, qds2_c_auto_unroll_id_1, kds_qds2_a_auto_unroll_id_1, kds_qds2_b_auto_unroll_id_1);
 			set_flag(PIPE_M, PIPE_FIX, kds2_c_auto_unroll_id_1);
 			set_flag(PIPE_M, PIPE_MTE1, kds_qds2_a_auto_unroll_id_1);
 			syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(kds2_ub_auto_unroll_id_1);
 			wait_flag(PIPE_M, PIPE_FIX, kds2_c_auto_unroll_id_1);
-			l0c_to_ub_kds_qds2_auto_unroll_id_1(iter - 1, kds2_ub_auto_unroll_id_1, kds2_c_auto_unroll_id_1);
+			l0c_to_ub_kds1(iter - 1, kds2_ub_auto_unroll_id_1, kds2_c_auto_unroll_id_1);
 			syncCV.SetIntraBlock<FIXtoV_UBReady>(kds2_ub_auto_unroll_id_1);
 			set_flag(PIPE_FIX, PIPE_M, kds2_c_auto_unroll_id_1);
 			syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(kd2);
@@ -1519,7 +1340,7 @@ public:
 			syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(out1_ub_auto_unroll_id_1);
 			syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(out1_ub_auto_unroll_id_1);
 			wait_flag(PIPE_M, PIPE_FIX, out1_c_auto_unroll_id_1);
-			l0c_to_ub_out1_auto_unroll_id_1(iter - 1, out1_ub_auto_unroll_id_1, out1_c_auto_unroll_id_1);
+			l0c_to_ub_kds1(iter - 1, out1_ub_auto_unroll_id_1, out1_c_auto_unroll_id_1);
 			syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(s2_delta_ub1_auto_unroll_id_1);
 			syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(v_kds2_auto_unroll_id_1);
 			syncCV.SetIntraBlock<FIXtoMTE3_UBReady>(out1_ub_auto_unroll_id_1);
@@ -1528,7 +1349,7 @@ public:
 			wait_flag(PIPE_M, PIPE_MTE1, y2_a_auto_unroll_id_1);
 			get_buf(PIPE_MTE1, mm_auto_unroll_id_1, 0);
 			get_buf(PIPE_MTE1, v_kds2_auto_unroll_id_1, 0);
-			l1_to_l0ab_y2_auto_unroll_id_1(iter - 1, y2_a_auto_unroll_id_1, y2_b_auto_unroll_id_1, mm_auto_unroll_id_1, v_kds2_auto_unroll_id_1);
+			l1_to_l0ab_y2(iter - 1, y2_a_auto_unroll_id_1, y2_b_auto_unroll_id_1, mm_auto_unroll_id_1, v_kds2_auto_unroll_id_1);
 			syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(s2_delta_ub3_auto_unroll_id_1);
 			syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(gamma);
 			syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(kr);
@@ -1541,19 +1362,19 @@ public:
 			syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(v_kds2_auto_unroll_id_1);
 			wait_flag(PIPE_MTE1, PIPE_M, y2_a_auto_unroll_id_1);
 			wait_flag(PIPE_FIX, PIPE_M, y2_c_auto_unroll_id_1);
-			matmul_y2_auto_unroll_id_1(iter - 1, y2_c_auto_unroll_id_1, y2_a_auto_unroll_id_1, y2_b_auto_unroll_id_1);
+			matmul_y1(iter - 1, y2_c_auto_unroll_id_1, y2_a_auto_unroll_id_1, y2_b_auto_unroll_id_1);
 			set_flag(PIPE_M, PIPE_MTE1, y2_a_auto_unroll_id_1);
 			set_flag(PIPE_M, PIPE_FIX, y2_c_auto_unroll_id_1);
 			wait_flag(PIPE_M, PIPE_FIX, y2_c_auto_unroll_id_1);
 			get_buf(PIPE_FIX, y2_auto_unroll_id_1, 0);
-			l0c_to_l1_y2_auto_unroll_id_1(iter - 1, y2_auto_unroll_id_1, y2_c_auto_unroll_id_1);
+			l0c_to_l1_y1(iter - 1, y2_auto_unroll_id_1, y2_c_auto_unroll_id_1);
 			rls_buf(PIPE_FIX, y2_auto_unroll_id_1, 0);
 			get_buf(PIPE_MTE1, kr_auto_unroll_id_1, 0);
 			wait_flag(PIPE_M, PIPE_MTE1, iter_out2_a_auto_unroll_id_1);
 			get_buf(PIPE_MTE1, mqk_auto_unroll_id_1, 0);
 			get_buf(PIPE_MTE1, y2_auto_unroll_id_1, 0);
 			l0c_to_gm_v_new2_auto_unroll_id_1(iter - 1, y2_c_auto_unroll_id_1);
-			l1_to_l0ab_iter_out2_auto_unroll_id_1(iter - 1, iter_out2_a_auto_unroll_id_1, iter_out2_b_auto_unroll_id_1, kr_auto_unroll_id_1, mqk_auto_unroll_id_1, y2_auto_unroll_id_1);
+			l1_to_l0ab_iter_out2(iter - 1, iter_out2_a_auto_unroll_id_1, iter_out2_b_auto_unroll_id_1, kr_auto_unroll_id_1, mqk_auto_unroll_id_1, y2_auto_unroll_id_1);
 			rls_buf(PIPE_MTE1, mqk_auto_unroll_id_1, 0);
 			set_flag(PIPE_MTE1, PIPE_M, iter_out2_a_auto_unroll_id_1);
 			rls_buf(PIPE_MTE1, y2_auto_unroll_id_1, 0);
@@ -1567,7 +1388,7 @@ public:
 			wait_flag(PIPE_FIX, PIPE_M, s2_delta_c4_auto_unroll_id_1);
 			wait_flag(PIPE_MTE1, PIPE_M, iter_out2_a_auto_unroll_id_1);
 			wait_flag(PIPE_FIX, PIPE_M, s2_delta_c1_auto_unroll_id_1);
-			matmul_iter_out2_auto_unroll_id_1(iter - 1, out2_c_auto_unroll_id_1, s2_delta_c1_auto_unroll_id_1, s2_delta_c2_auto_unroll_id_1, s2_delta_c3_auto_unroll_id_1, s2_delta_c4_auto_unroll_id_1, iter_out2_a_auto_unroll_id_1, iter_out2_b_auto_unroll_id_1, qds2_c_auto_unroll_id_1);
+			matmul_iter_out1(iter - 1, out2_c_auto_unroll_id_1, s2_delta_c1_auto_unroll_id_1, s2_delta_c2_auto_unroll_id_1, s2_delta_c3_auto_unroll_id_1, s2_delta_c4_auto_unroll_id_1, iter_out2_a_auto_unroll_id_1, iter_out2_b_auto_unroll_id_1, qds2_c_auto_unroll_id_1);
 			set_flag(PIPE_M, PIPE_FIX, s2_delta_c2_auto_unroll_id_1);
 			set_flag(PIPE_M, PIPE_MTE1, iter_out2_a_auto_unroll_id_1);
 			set_flag(PIPE_M, PIPE_FIX, s2_delta_c3_auto_unroll_id_1);
@@ -1576,17 +1397,17 @@ public:
 			set_flag(PIPE_M, PIPE_FIX, s2_delta_c1_auto_unroll_id_1);
 			syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s2_delta_ub1_auto_unroll_id_1);
 			wait_flag(PIPE_M, PIPE_FIX, s2_delta_c1_auto_unroll_id_1);
-			l0c_to_ub_1_iter2_auto_unroll_id_1(iter - 1, s2_delta_ub1_auto_unroll_id_1, s2_delta_c1_auto_unroll_id_1);
+			l0c_to_ub_1_iter1(iter - 1, s2_delta_ub1_auto_unroll_id_1, s2_delta_c1_auto_unroll_id_1);
 			syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub1_auto_unroll_id_1);
 			set_flag(PIPE_FIX, PIPE_M, s2_delta_c1_auto_unroll_id_1);
 			syncCV.WaitIntraBlock<VtoFIX_UBRelease>(s2_delta_ub2_auto_unroll_id_1);
 			wait_flag(PIPE_M, PIPE_FIX, s2_delta_c2_auto_unroll_id_1);
-			l0c_to_ub_2_iter2_auto_unroll_id_1(iter - 1, s2_delta_ub2_auto_unroll_id_1, s2_delta_c2_auto_unroll_id_1);
+			l0c_to_ub_1_iter1(iter - 1, s2_delta_ub2_auto_unroll_id_1, s2_delta_c2_auto_unroll_id_1);
 			syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub2_auto_unroll_id_1);
 			set_flag(PIPE_FIX, PIPE_M, s2_delta_c2_auto_unroll_id_1);
 			syncCV.WaitIntraBlock<VtoFIX_UBRelease>(s2_delta_ub4_auto_unroll_id_1);
 			wait_flag(PIPE_M, PIPE_FIX, s2_delta_c4_auto_unroll_id_1);
-			l0c_to_ub_4_iter2_auto_unroll_id_1(iter - 1, s2_delta_ub4_auto_unroll_id_1, s2_delta_c4_auto_unroll_id_1);
+			l0c_to_ub_1_iter1(iter - 1, s2_delta_ub4_auto_unroll_id_1, s2_delta_c4_auto_unroll_id_1);
 			syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub4_auto_unroll_id_1);
 			set_flag(PIPE_FIX, PIPE_M, s2_delta_c4_auto_unroll_id_1);
 			syncCV.WaitIntraBlock<MTE3toMTE1_L1Ready>(ki);
@@ -1605,12 +1426,12 @@ public:
 			set_flag(PIPE_MTE1, PIPE_M, kdki_a);
 			syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s2_delta_ub3_auto_unroll_id_1);
 			wait_flag(PIPE_M, PIPE_FIX, s2_delta_c3_auto_unroll_id_1);
-			l0c_to_ub_3_iter2_auto_unroll_id_1(iter - 1, s2_delta_ub3_auto_unroll_id_1, s2_delta_c3_auto_unroll_id_1);
+			l0c_to_ub_1_iter1(iter - 1, s2_delta_ub3_auto_unroll_id_1, s2_delta_c3_auto_unroll_id_1);
 			syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub3_auto_unroll_id_1);
 			set_flag(PIPE_FIX, PIPE_M, s2_delta_c3_auto_unroll_id_1);
 			wait_flag(PIPE_MTE1, PIPE_M, kdki_a);
 			wait_flag(PIPE_FIX, PIPE_M, kdki_c);
-			matmul_kdki(iter - 0, kdki_c, kdki_a, kdki_b);
+			matmul_kplus_kminus<KernelExport>(iter - 0, kdki_c, kdki_a, kdki_b);
 			set_flag(PIPE_M, PIPE_MTE1, kdki_a);
 			set_flag(PIPE_M, PIPE_FIX, kdki_c);
 			syncCV.WaitIntraBlock<MTE3toMTE1_L1Ready>(qd2);
@@ -1619,7 +1440,7 @@ public:
 			get_buf(PIPE_MTE1, qd2, 0);
 			get_buf(PIPE_MTE1, ki, 0);
 			wait_flag(PIPE_M, PIPE_MTE1, qdki_a);
-			l1_to_l0ab_qdki(iter - 0, qdki_a, qdki_b, qd, qd2, ki);
+			l1_to_l0ab_kdki(iter - 0, qdki_a, qdki_b, qd, qd2, ki);
 			syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(qd2_auto_unroll_id_1);
 			syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(gamma_auto_unroll_id_1);
 			rls_buf(PIPE_MTE1, ki, 0);
@@ -1629,7 +1450,7 @@ public:
 			syncCV.SetIntraBlock<VtoMTE1_UBRelease>(gamma_ub);
 			wait_flag(PIPE_FIX, PIPE_M, qdki_c);
 			wait_flag(PIPE_MTE1, PIPE_M, qdki_a);
-			matmul_qdki(iter - 0, qdki_c, qdki_a, qdki_b);
+			matmul_kplus_kminus<KernelExport>(iter - 0, qdki_c, qdki_a, qdki_b);
 			set_flag(PIPE_M, PIPE_FIX, qdki_c);
 			set_flag(PIPE_M, PIPE_MTE1, qdki_a);
 			syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(kdki_ub);
@@ -1647,7 +1468,7 @@ public:
 			get_buf(PIPE_MTE1, beta, 0);
 			get_buf(PIPE_MTE1, gamma, 0);
 			l1_to_ub_gamma(iter - 0, gamma_ub, beta2_ub, gamma, beta);
-			l0c_to_ub_qdki(iter - 0, qdki_ub, qdki_c);
+			l0c_to_ub_kdki(iter - 0, qdki_ub, qdki_c);
 			rls_buf(PIPE_MTE1, gamma, 0);
 			syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(v_kds1);
 			set_flag(PIPE_FIX, PIPE_M, qdki_c);
@@ -1670,7 +1491,7 @@ public:
 			wait_flag(PIPE_MTE1, PIPE_M, kds_qds1_a);
 			wait_flag(PIPE_FIX, PIPE_M, qds1_c);
 			wait_flag(PIPE_FIX, PIPE_M, kds1_c);
-			matmul_kds_qds1(iter - 0, kds1_c, qds1_c, kds_qds1_a, kds_qds1_b);
+			matmul_kplus_qplus_score_a<KernelExport>(iter - 0, kds1_c, qds1_c, kds_qds1_a, kds_qds1_b);
 			set_flag(PIPE_M, PIPE_MTE1, kds_qds1_a);
 			set_flag(PIPE_M, PIPE_FIX, kds1_c);
 			syncCV.SetIntraBlock<VtoFIX_UBRelease>(out2_ub_auto_unroll_id_1);
@@ -1681,7 +1502,7 @@ public:
 			set_flag(PIPE_FIX, PIPE_M, kds1_c);
 			syncCV.WaitIntraBlock<VtoFIX_UBRelease>(out2_ub_auto_unroll_id_1);
 			wait_flag(PIPE_M, PIPE_FIX, out2_c_auto_unroll_id_1);
-			l0c_to_ub_out2_auto_unroll_id_1(iter - 1, out2_ub_auto_unroll_id_1, out2_c_auto_unroll_id_1);
+			l0c_to_ub_kds1(iter - 1, out2_ub_auto_unroll_id_1, out2_c_auto_unroll_id_1);
 			set_flag(PIPE_FIX, PIPE_M, out2_c_auto_unroll_id_1);
 			syncCV.SetIntraBlock<VtoFIX_UBRelease>(s1_delta_ub1);
 			syncCV.SetIntraBlock<FIXtoMTE3_UBReady>(out2_ub_auto_unroll_id_1);
@@ -1740,7 +1561,7 @@ public:
 			syncCV.SetIntraBlock<MTE1toV_UBReady>(akk_nz_ub);
 			syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s1_delta_ub2);
 			wait_flag(PIPE_M, PIPE_FIX, s1_delta_c2);
-			l0c_to_ub_2_iter1(iter - 0, s1_delta_ub2, s1_delta_c2);
+			l0c_to_ub_1_iter1(iter - 0, s1_delta_ub2, s1_delta_c2);
 			set_flag(PIPE_FIX, PIPE_M, s1_delta_c2);
 			syncCV.SetIntraBlock<FIXtoV_UBReady>(s1_delta_ub2);
 			l0c_to_gm_v_new1(iter - 0, y1_c);
@@ -1755,12 +1576,12 @@ public:
 		for(int iter = N; iter < N + iterN - 1; iter ++) {
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s1_delta_ub3);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s1_delta_c3);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_3_iter1(iter - 1, s1_delta_ub3, s1_delta_c3);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s1_delta_ub3, s1_delta_c3);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s1_delta_c3);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s1_delta_ub3);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s1_delta_ub4);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s1_delta_c4);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_4_iter1(iter - 1, s1_delta_ub4, s1_delta_c4);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s1_delta_ub4, s1_delta_c4);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s1_delta_ub4);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s1_delta_c4);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<VtoFIX_UBRelease>(s2_delta_ub2);
@@ -1782,12 +1603,12 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_MTE1, PIPE_M, kds_qds2_a);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, kds2_c);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, qds2_c);
-			if (iter - 1 >= 0 && iter - 1 < N)  matmul_kds_qds2(iter - 1, kds2_c, qds2_c, kds_qds2_a, kds_qds2_b);
+			if (iter - 1 >= 0 && iter - 1 < N)  matmul_kplus_qplus_score_a<KernelExport>(iter - 1, kds2_c, qds2_c, kds_qds2_a, kds_qds2_b);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, kds2_c);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_MTE1, kds_qds2_a);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(kds2_ub);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, kds2_c);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kds_qds2(iter - 1, kds2_ub, kds2_c);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kds1(iter - 1, kds2_ub, kds2_c);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, kds2_c);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(kds2_ub);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(s2_delta_ub3);
@@ -1800,7 +1621,7 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(kd2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(out1_ub);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, out1_c);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_out1(iter - 1, out1_ub, out1_c);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kds1(iter - 1, out1_ub, out1_c);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoMTE3_UBReady>(out1_ub);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(v_kds2);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, out1_c);
@@ -1821,12 +1642,12 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(ki_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, y2_c);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_MTE1, PIPE_M, y2_a);
-			if (iter - 1 >= 0 && iter - 1 < N)  matmul_y2(iter - 1, y2_c, y2_a, y2_b);
+			if (iter - 1 >= 0 && iter - 1 < N)  matmul_y1(iter - 1, y2_c, y2_a, y2_b);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, y2_c);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_MTE1, y2_a);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, y2_c);
 			 get_buf(PIPE_FIX, y2, 0);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_l1_y2(iter - 1, y2, y2_c);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_l1_y1(iter - 1, y2, y2_c);
 			 rls_buf(PIPE_FIX, y2, 0);
 			 get_buf(PIPE_MTE1, kr, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_MTE1, iter_out2_a);
@@ -1847,7 +1668,7 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_MTE1, PIPE_M, iter_out2_a);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, s2_delta_c4);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, s2_delta_c3);
-			if (iter - 1 >= 0 && iter - 1 < N)  matmul_iter_out2(iter - 1, out2_c, s2_delta_c1, s2_delta_c2, s2_delta_c3, s2_delta_c4, iter_out2_a, iter_out2_b, qds2_c);
+			if (iter - 1 >= 0 && iter - 1 < N)  matmul_iter_out1(iter - 1, out2_c, s2_delta_c1, s2_delta_c2, s2_delta_c3, s2_delta_c4, iter_out2_a, iter_out2_b, qds2_c);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, s2_delta_c4);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, s2_delta_c1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, s2_delta_c2);
@@ -1856,17 +1677,17 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, out2_c);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s2_delta_ub1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s2_delta_c1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter2(iter - 1, s2_delta_ub1, s2_delta_c1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s2_delta_ub1, s2_delta_c1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s2_delta_c1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<VtoFIX_UBRelease>(s2_delta_ub2);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s2_delta_c2);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_2_iter2(iter - 1, s2_delta_ub2, s2_delta_c2);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s2_delta_ub2, s2_delta_c2);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s2_delta_c2);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub2);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s2_delta_ub4);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s2_delta_c4);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_4_iter2(iter - 1, s2_delta_ub4, s2_delta_c4);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s2_delta_ub4, s2_delta_c4);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s2_delta_c4);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub4);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toMTE1_L1Ready>(kd_auto_unroll_id_1);
@@ -1876,7 +1697,7 @@ public:
 			 get_buf(PIPE_MTE1, kd2_auto_unroll_id_1, 0);
 			 get_buf(PIPE_MTE1, ki_auto_unroll_id_1, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_MTE1, kdki_a_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_kdki_auto_unroll_id_1(iter - 1, kdki_a_auto_unroll_id_1, kdki_b_auto_unroll_id_1, kd_auto_unroll_id_1, kd2_auto_unroll_id_1, ki_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_kdki(iter - 1, kdki_a_auto_unroll_id_1, kdki_b_auto_unroll_id_1, kd_auto_unroll_id_1, kd2_auto_unroll_id_1, ki_auto_unroll_id_1);
 			 rls_buf(PIPE_MTE1, kd2_auto_unroll_id_1, 0);
 			 rls_buf(PIPE_MTE1, ki_auto_unroll_id_1, 0);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(qd);
@@ -1885,12 +1706,12 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<VtoFIX_UBRelease>(kdki_ub_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s2_delta_ub3);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s2_delta_c3);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_3_iter2(iter - 1, s2_delta_ub3, s2_delta_c3);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s2_delta_ub3, s2_delta_c3);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub3);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s2_delta_c3);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_MTE1, PIPE_M, kdki_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, kdki_c_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  matmul_kdki_auto_unroll_id_1(iter - 1, kdki_c_auto_unroll_id_1, kdki_a_auto_unroll_id_1, kdki_b_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  matmul_kplus_kminus<KernelExport>(iter - 1, kdki_c_auto_unroll_id_1, kdki_a_auto_unroll_id_1, kdki_b_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_MTE1, kdki_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, kdki_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toMTE1_L1Ready>(qd2_auto_unroll_id_1);
@@ -1899,7 +1720,7 @@ public:
 			 get_buf(PIPE_MTE1, qd_auto_unroll_id_1, 0);
 			 get_buf(PIPE_MTE1, qd2_auto_unroll_id_1, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_MTE1, qdki_a_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_qdki_auto_unroll_id_1(iter - 1, qdki_a_auto_unroll_id_1, qdki_b_auto_unroll_id_1, qd_auto_unroll_id_1, qd2_auto_unroll_id_1, ki_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_kdki(iter - 1, qdki_a_auto_unroll_id_1, qdki_b_auto_unroll_id_1, qd_auto_unroll_id_1, qd2_auto_unroll_id_1, ki_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_MTE1, PIPE_M, qdki_a_auto_unroll_id_1);
 			 rls_buf(PIPE_MTE1, qd_auto_unroll_id_1, 0);
 			 rls_buf(PIPE_MTE1, ki_auto_unroll_id_1, 0);
@@ -1911,12 +1732,12 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<VtoFIX_UBRelease>(qdki_ub_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, qdki_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_MTE1, PIPE_M, qdki_a_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  matmul_qdki_auto_unroll_id_1(iter - 1, qdki_c_auto_unroll_id_1, qdki_a_auto_unroll_id_1, qdki_b_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  matmul_kplus_kminus<KernelExport>(iter - 1, qdki_c_auto_unroll_id_1, qdki_a_auto_unroll_id_1, qdki_b_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_MTE1, qdki_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, qdki_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<VtoFIX_UBRelease>(kdki_ub_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, kdki_c_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kdki_auto_unroll_id_1(iter - 1, kdki_ub_auto_unroll_id_1, kdki_c_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kdki(iter - 1, kdki_ub_auto_unroll_id_1, kdki_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, kdki_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(s1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(kdki_ub_auto_unroll_id_1);
@@ -1928,8 +1749,8 @@ public:
 			 get_buf(PIPE_MTE1, gamma_auto_unroll_id_1, 0);
 			 get_buf(PIPE_MTE1, beta_auto_unroll_id_1, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, qdki_c_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_qdki_auto_unroll_id_1(iter - 1, qdki_ub_auto_unroll_id_1, qdki_c_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_ub_gamma_auto_unroll_id_1(iter - 1, gamma_ub_auto_unroll_id_1, beta2_ub_auto_unroll_id_1, gamma_auto_unroll_id_1, beta_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kdki(iter - 1, qdki_ub_auto_unroll_id_1, qdki_c_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_ub_gamma(iter - 1, gamma_ub_auto_unroll_id_1, beta2_ub_auto_unroll_id_1, gamma_auto_unroll_id_1, beta_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(qdki_ub_auto_unroll_id_1);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(qd2);
 			 rls_buf(PIPE_MTE1, beta_auto_unroll_id_1, 0);
@@ -1944,7 +1765,7 @@ public:
 			 get_buf(PIPE_MTE1, kd_auto_unroll_id_1, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_MTE1, kds_qds1_a_auto_unroll_id_1);
 			 get_buf(PIPE_MTE1, qd_auto_unroll_id_1, 0);
-			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_kds_qds1_auto_unroll_id_1(iter - 1, kds_qds1_a_auto_unroll_id_1, kds_qds1_b_auto_unroll_id_1, kd_auto_unroll_id_1, qd_auto_unroll_id_1, s1_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_kds_qds1(iter - 1, kds_qds1_a_auto_unroll_id_1, kds_qds1_b_auto_unroll_id_1, kd_auto_unroll_id_1, qd_auto_unroll_id_1, s1_auto_unroll_id_1);
 			 rls_buf(PIPE_MTE1, s1_auto_unroll_id_1, 0);
 			 rls_buf(PIPE_MTE1, kd_auto_unroll_id_1, 0);
 			 rls_buf(PIPE_MTE1, qd_auto_unroll_id_1, 0);
@@ -1954,19 +1775,19 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, kds1_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, qds1_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_MTE1, PIPE_M, kds_qds1_a_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  matmul_kds_qds1_auto_unroll_id_1(iter - 1, kds1_c_auto_unroll_id_1, qds1_c_auto_unroll_id_1, kds_qds1_a_auto_unroll_id_1, kds_qds1_b_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  matmul_kplus_qplus_score_a<KernelExport>(iter - 1, kds1_c_auto_unroll_id_1, qds1_c_auto_unroll_id_1, kds_qds1_a_auto_unroll_id_1, kds_qds1_b_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, kds1_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_MTE1, kds_qds1_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(s1_delta_ub3_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<VtoFIX_UBRelease>(s1_delta_ub2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<VtoFIX_UBRelease>(kds1_ub_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, kds1_c_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kds1_auto_unroll_id_1(iter - 1, kds1_ub_auto_unroll_id_1, kds1_c_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kds1(iter - 1, kds1_ub_auto_unroll_id_1, kds1_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, kds1_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(kds1_ub_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(out2_ub);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, out2_c);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_out2(iter - 1, out2_ub, out2_c);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kds1(iter - 1, out2_ub, out2_c);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(mm_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoMTE3_UBReady>(out2_ub);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, out2_c);
@@ -1978,19 +1799,19 @@ public:
 			 get_buf(PIPE_MTE1, v_kds1_auto_unroll_id_1, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_MTE1, y1_a_auto_unroll_id_1);
 			 get_buf(PIPE_MTE1, mm_auto_unroll_id_1, 0);
-			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_y1_auto_unroll_id_1(iter - 1, y1_a_auto_unroll_id_1, y1_b_auto_unroll_id_1, mm_auto_unroll_id_1, v_kds1_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_y1(iter - 1, y1_a_auto_unroll_id_1, y1_b_auto_unroll_id_1, mm_auto_unroll_id_1, v_kds1_auto_unroll_id_1);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(s1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_MTE1, PIPE_M, y1_a_auto_unroll_id_1);
 			 rls_buf(PIPE_MTE1, v_kds1_auto_unroll_id_1, 0);
 			 rls_buf(PIPE_MTE1, mm_auto_unroll_id_1, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_MTE1, PIPE_M, y1_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, y1_c_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  matmul_y1_auto_unroll_id_1(iter - 1, y1_c_auto_unroll_id_1, y1_a_auto_unroll_id_1, y1_b_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  matmul_y1(iter - 1, y1_c_auto_unroll_id_1, y1_a_auto_unroll_id_1, y1_b_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_MTE1, y1_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, y1_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, y1_c_auto_unroll_id_1);
 			 get_buf(PIPE_FIX, y1_auto_unroll_id_1, 0);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_l1_y1_auto_unroll_id_1(iter - 1, y1_auto_unroll_id_1, y1_c_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_l1_y1(iter - 1, y1_auto_unroll_id_1, y1_c_auto_unroll_id_1);
 			 rls_buf(PIPE_FIX, y1_auto_unroll_id_1, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toMTE1_L1Ready>(mqk_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toMTE1_L1Ready>(kr_auto_unroll_id_1);
@@ -1998,7 +1819,7 @@ public:
 			 get_buf(PIPE_MTE1, mqk_auto_unroll_id_1, 0);
 			 get_buf(PIPE_MTE1, kr_auto_unroll_id_1, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_MTE1, iter_out1_a_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_iter_out1_auto_unroll_id_1(iter - 1, iter_out1_a_auto_unroll_id_1, iter_out1_b_auto_unroll_id_1, kr_auto_unroll_id_1, mqk_auto_unroll_id_1, y1_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_iter_out1(iter - 1, iter_out1_a_auto_unroll_id_1, iter_out1_b_auto_unroll_id_1, kr_auto_unroll_id_1, mqk_auto_unroll_id_1, y1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_MTE1, PIPE_M, iter_out1_a_auto_unroll_id_1);
 			 rls_buf(PIPE_MTE1, mqk_auto_unroll_id_1, 0);
 			 rls_buf(PIPE_MTE1, kr_auto_unroll_id_1, 0);
@@ -2011,7 +1832,7 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_MTE1, PIPE_M, iter_out1_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, s1_delta_c3_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_ub_akk_auto_unroll_id_1(iter - 1, akk_nz_ub_auto_unroll_id_1, mm_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  matmul_iter_out1_auto_unroll_id_1(iter - 1, out1_c_auto_unroll_id_1, s1_delta_c1_auto_unroll_id_1, s1_delta_c2_auto_unroll_id_1, s1_delta_c3_auto_unroll_id_1, s1_delta_c4_auto_unroll_id_1, iter_out1_a_auto_unroll_id_1, iter_out1_b_auto_unroll_id_1, qds1_c_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  matmul_iter_out1(iter - 1, out1_c_auto_unroll_id_1, s1_delta_c1_auto_unroll_id_1, s1_delta_c2_auto_unroll_id_1, s1_delta_c3_auto_unroll_id_1, s1_delta_c4_auto_unroll_id_1, iter_out1_a_auto_unroll_id_1, iter_out1_b_auto_unroll_id_1, qds1_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, out1_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_MTE1, iter_out1_a_auto_unroll_id_1);
 			 rls_buf(PIPE_MTE1, mm_auto_unroll_id_1, 0);
@@ -2022,25 +1843,25 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE1toV_UBReady>(akk_nz_ub_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<VtoFIX_UBRelease>(s1_delta_ub2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s1_delta_c2_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_2_iter1_auto_unroll_id_1(iter - 1, s1_delta_ub2_auto_unroll_id_1, s1_delta_c2_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s1_delta_ub2_auto_unroll_id_1, s1_delta_c2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s1_delta_c2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s1_delta_ub2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_gm_v_new1_auto_unroll_id_1(iter - 1, y1_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, y1_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<VtoFIX_UBRelease>(s1_delta_ub1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s1_delta_c1_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1_auto_unroll_id_1(iter - 1, s1_delta_ub1_auto_unroll_id_1, s1_delta_c1_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s1_delta_ub1_auto_unroll_id_1, s1_delta_c1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s1_delta_ub1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s1_delta_c1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s1_delta_ub3_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s1_delta_c3_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_3_iter1_auto_unroll_id_1(iter - 1, s1_delta_ub3_auto_unroll_id_1, s1_delta_c3_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s1_delta_ub3_auto_unroll_id_1, s1_delta_c3_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s1_delta_ub3_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s1_delta_c3_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(s1_delta_ub4_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s1_delta_ub4_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s1_delta_c4_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_4_iter1_auto_unroll_id_1(iter - 1, s1_delta_ub4_auto_unroll_id_1, s1_delta_c4_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s1_delta_ub4_auto_unroll_id_1, s1_delta_c4_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s1_delta_c4_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s1_delta_ub4_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(s2_auto_unroll_id_1);
@@ -2051,7 +1872,7 @@ public:
 			 get_buf(PIPE_MTE1, s2_auto_unroll_id_1, 0);
 			 get_buf(PIPE_MTE1, kd_auto_unroll_id_1, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_MTE1, kds_qds2_a_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_kds_qds2_auto_unroll_id_1(iter - 1, kds_qds2_a_auto_unroll_id_1, kds_qds2_b_auto_unroll_id_1, kd_auto_unroll_id_1, qd_auto_unroll_id_1, s2_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_kds_qds2(iter - 1, kds_qds2_a_auto_unroll_id_1, kds_qds2_b_auto_unroll_id_1, kd_auto_unroll_id_1, qd_auto_unroll_id_1, s2_auto_unroll_id_1);
 			 rls_buf(PIPE_MTE1, kd_auto_unroll_id_1, 0);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(kd_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(kds2_ub_auto_unroll_id_1);
@@ -2062,12 +1883,12 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, qds2_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_MTE1, PIPE_M, kds_qds2_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, kds2_c_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  matmul_kds_qds2_auto_unroll_id_1(iter - 1, kds2_c_auto_unroll_id_1, qds2_c_auto_unroll_id_1, kds_qds2_a_auto_unroll_id_1, kds_qds2_b_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  matmul_kplus_qplus_score_a<KernelExport>(iter - 1, kds2_c_auto_unroll_id_1, qds2_c_auto_unroll_id_1, kds_qds2_a_auto_unroll_id_1, kds_qds2_b_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, kds2_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_MTE1, kds_qds2_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(kds2_ub_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, kds2_c_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kds_qds2_auto_unroll_id_1(iter - 1, kds2_ub_auto_unroll_id_1, kds2_c_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kds1(iter - 1, kds2_ub_auto_unroll_id_1, kds2_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(kds2_ub_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, kds2_c_auto_unroll_id_1);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(kd2);
@@ -2080,7 +1901,7 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(out1_ub_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(out1_ub_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, out1_c_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_out1_auto_unroll_id_1(iter - 1, out1_ub_auto_unroll_id_1, out1_c_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kds1(iter - 1, out1_ub_auto_unroll_id_1, out1_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(s2_delta_ub1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(v_kds2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoMTE3_UBReady>(out1_ub_auto_unroll_id_1);
@@ -2089,7 +1910,7 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_MTE1, y2_a_auto_unroll_id_1);
 			 get_buf(PIPE_MTE1, mm_auto_unroll_id_1, 0);
 			 get_buf(PIPE_MTE1, v_kds2_auto_unroll_id_1, 0);
-			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_y2_auto_unroll_id_1(iter - 1, y2_a_auto_unroll_id_1, y2_b_auto_unroll_id_1, mm_auto_unroll_id_1, v_kds2_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_y2(iter - 1, y2_a_auto_unroll_id_1, y2_b_auto_unroll_id_1, mm_auto_unroll_id_1, v_kds2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<MTE3toFIX_UBRelease>(s2_delta_ub3_auto_unroll_id_1);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(gamma);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<MTE3toMTE1_L1Ready>(kr);
@@ -2102,19 +1923,19 @@ public:
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(v_kds2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_MTE1, PIPE_M, y2_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, y2_c_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  matmul_y2_auto_unroll_id_1(iter - 1, y2_c_auto_unroll_id_1, y2_a_auto_unroll_id_1, y2_b_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  matmul_y1(iter - 1, y2_c_auto_unroll_id_1, y2_a_auto_unroll_id_1, y2_b_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_MTE1, y2_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, y2_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, y2_c_auto_unroll_id_1);
 			 get_buf(PIPE_FIX, y2_auto_unroll_id_1, 0);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_l1_y2_auto_unroll_id_1(iter - 1, y2_auto_unroll_id_1, y2_c_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_l1_y1(iter - 1, y2_auto_unroll_id_1, y2_c_auto_unroll_id_1);
 			 rls_buf(PIPE_FIX, y2_auto_unroll_id_1, 0);
 			 get_buf(PIPE_MTE1, kr_auto_unroll_id_1, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_MTE1, iter_out2_a_auto_unroll_id_1);
 			 get_buf(PIPE_MTE1, mqk_auto_unroll_id_1, 0);
 			 get_buf(PIPE_MTE1, y2_auto_unroll_id_1, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_gm_v_new2_auto_unroll_id_1(iter - 1, y2_c_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_iter_out2_auto_unroll_id_1(iter - 1, iter_out2_a_auto_unroll_id_1, iter_out2_b_auto_unroll_id_1, kr_auto_unroll_id_1, mqk_auto_unroll_id_1, y2_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l1_to_l0ab_iter_out2(iter - 1, iter_out2_a_auto_unroll_id_1, iter_out2_b_auto_unroll_id_1, kr_auto_unroll_id_1, mqk_auto_unroll_id_1, y2_auto_unroll_id_1);
 			 rls_buf(PIPE_MTE1, mqk_auto_unroll_id_1, 0);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_MTE1, PIPE_M, iter_out2_a_auto_unroll_id_1);
 			 rls_buf(PIPE_MTE1, y2_auto_unroll_id_1, 0);
@@ -2128,7 +1949,7 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, s2_delta_c4_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_MTE1, PIPE_M, iter_out2_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_FIX, PIPE_M, s2_delta_c1_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  matmul_iter_out2_auto_unroll_id_1(iter - 1, out2_c_auto_unroll_id_1, s2_delta_c1_auto_unroll_id_1, s2_delta_c2_auto_unroll_id_1, s2_delta_c3_auto_unroll_id_1, s2_delta_c4_auto_unroll_id_1, iter_out2_a_auto_unroll_id_1, iter_out2_b_auto_unroll_id_1, qds2_c_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  matmul_iter_out1(iter - 1, out2_c_auto_unroll_id_1, s2_delta_c1_auto_unroll_id_1, s2_delta_c2_auto_unroll_id_1, s2_delta_c3_auto_unroll_id_1, s2_delta_c4_auto_unroll_id_1, iter_out2_a_auto_unroll_id_1, iter_out2_b_auto_unroll_id_1, qds2_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, s2_delta_c2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_MTE1, iter_out2_a_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, s2_delta_c3_auto_unroll_id_1);
@@ -2137,17 +1958,17 @@ public:
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_M, PIPE_FIX, s2_delta_c1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s2_delta_ub1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s2_delta_c1_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter2_auto_unroll_id_1(iter - 1, s2_delta_ub1_auto_unroll_id_1, s2_delta_c1_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s2_delta_ub1_auto_unroll_id_1, s2_delta_c1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s2_delta_c1_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<VtoFIX_UBRelease>(s2_delta_ub2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s2_delta_c2_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_2_iter2_auto_unroll_id_1(iter - 1, s2_delta_ub2_auto_unroll_id_1, s2_delta_c2_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s2_delta_ub2_auto_unroll_id_1, s2_delta_c2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s2_delta_c2_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<VtoFIX_UBRelease>(s2_delta_ub4_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s2_delta_c4_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_4_iter2_auto_unroll_id_1(iter - 1, s2_delta_ub4_auto_unroll_id_1, s2_delta_c4_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s2_delta_ub4_auto_unroll_id_1, s2_delta_c4_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub4_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s2_delta_c4_auto_unroll_id_1);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.WaitIntraBlock<MTE3toMTE1_L1Ready>(ki);
@@ -2166,12 +1987,12 @@ public:
 			if (iter - 0 >= 0 && iter - 0 < N)  set_flag(PIPE_MTE1, PIPE_M, kdki_a);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s2_delta_ub3_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, s2_delta_c3_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_3_iter2_auto_unroll_id_1(iter - 1, s2_delta_ub3_auto_unroll_id_1, s2_delta_c3_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_1_iter1(iter - 1, s2_delta_ub3_auto_unroll_id_1, s2_delta_c3_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s2_delta_ub3_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, s2_delta_c3_auto_unroll_id_1);
 			if (iter - 0 >= 0 && iter - 0 < N)  wait_flag(PIPE_MTE1, PIPE_M, kdki_a);
 			if (iter - 0 >= 0 && iter - 0 < N)  wait_flag(PIPE_FIX, PIPE_M, kdki_c);
-			if (iter - 0 >= 0 && iter - 0 < N)  matmul_kdki(iter - 0, kdki_c, kdki_a, kdki_b);
+			if (iter - 0 >= 0 && iter - 0 < N)  matmul_kplus_kminus<KernelExport>(iter - 0, kdki_c, kdki_a, kdki_b);
 			if (iter - 0 >= 0 && iter - 0 < N)  set_flag(PIPE_M, PIPE_MTE1, kdki_a);
 			if (iter - 0 >= 0 && iter - 0 < N)  set_flag(PIPE_M, PIPE_FIX, kdki_c);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.WaitIntraBlock<MTE3toMTE1_L1Ready>(qd2);
@@ -2180,7 +2001,7 @@ public:
 			 get_buf(PIPE_MTE1, qd2, 0);
 			 get_buf(PIPE_MTE1, ki, 0);
 			if (iter - 0 >= 0 && iter - 0 < N)  wait_flag(PIPE_M, PIPE_MTE1, qdki_a);
-			if (iter - 0 >= 0 && iter - 0 < N)  l1_to_l0ab_qdki(iter - 0, qdki_a, qdki_b, qd, qd2, ki);
+			if (iter - 0 >= 0 && iter - 0 < N)  l1_to_l0ab_kdki(iter - 0, qdki_a, qdki_b, qd, qd2, ki);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(qd2_auto_unroll_id_1);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(gamma_auto_unroll_id_1);
 			 rls_buf(PIPE_MTE1, ki, 0);
@@ -2190,7 +2011,7 @@ public:
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<VtoMTE1_UBRelease>(gamma_ub);
 			if (iter - 0 >= 0 && iter - 0 < N)  wait_flag(PIPE_FIX, PIPE_M, qdki_c);
 			if (iter - 0 >= 0 && iter - 0 < N)  wait_flag(PIPE_MTE1, PIPE_M, qdki_a);
-			if (iter - 0 >= 0 && iter - 0 < N)  matmul_qdki(iter - 0, qdki_c, qdki_a, qdki_b);
+			if (iter - 0 >= 0 && iter - 0 < N)  matmul_kplus_kminus<KernelExport>(iter - 0, qdki_c, qdki_a, qdki_b);
 			if (iter - 0 >= 0 && iter - 0 < N)  set_flag(PIPE_M, PIPE_FIX, qdki_c);
 			if (iter - 0 >= 0 && iter - 0 < N)  set_flag(PIPE_M, PIPE_MTE1, qdki_a);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(kdki_ub);
@@ -2208,7 +2029,7 @@ public:
 			 get_buf(PIPE_MTE1, beta, 0);
 			 get_buf(PIPE_MTE1, gamma, 0);
 			if (iter - 0 >= 0 && iter - 0 < N)  l1_to_ub_gamma(iter - 0, gamma_ub, beta2_ub, gamma, beta);
-			if (iter - 0 >= 0 && iter - 0 < N)  l0c_to_ub_qdki(iter - 0, qdki_ub, qdki_c);
+			if (iter - 0 >= 0 && iter - 0 < N)  l0c_to_ub_kdki(iter - 0, qdki_ub, qdki_c);
 			 rls_buf(PIPE_MTE1, gamma, 0);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<MTE1toMTE3_L1Release>(v_kds1);
 			if (iter - 0 >= 0 && iter - 0 < N)  set_flag(PIPE_FIX, PIPE_M, qdki_c);
@@ -2231,7 +2052,7 @@ public:
 			if (iter - 0 >= 0 && iter - 0 < N)  wait_flag(PIPE_MTE1, PIPE_M, kds_qds1_a);
 			if (iter - 0 >= 0 && iter - 0 < N)  wait_flag(PIPE_FIX, PIPE_M, qds1_c);
 			if (iter - 0 >= 0 && iter - 0 < N)  wait_flag(PIPE_FIX, PIPE_M, kds1_c);
-			if (iter - 0 >= 0 && iter - 0 < N)  matmul_kds_qds1(iter - 0, kds1_c, qds1_c, kds_qds1_a, kds_qds1_b);
+			if (iter - 0 >= 0 && iter - 0 < N)  matmul_kplus_qplus_score_a<KernelExport>(iter - 0, kds1_c, qds1_c, kds_qds1_a, kds_qds1_b);
 			if (iter - 0 >= 0 && iter - 0 < N)  set_flag(PIPE_M, PIPE_MTE1, kds_qds1_a);
 			if (iter - 0 >= 0 && iter - 0 < N)  set_flag(PIPE_M, PIPE_FIX, kds1_c);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<VtoFIX_UBRelease>(out2_ub_auto_unroll_id_1);
@@ -2242,7 +2063,7 @@ public:
 			if (iter - 0 >= 0 && iter - 0 < N)  set_flag(PIPE_FIX, PIPE_M, kds1_c);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.WaitIntraBlock<VtoFIX_UBRelease>(out2_ub_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  wait_flag(PIPE_M, PIPE_FIX, out2_c_auto_unroll_id_1);
-			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_out2_auto_unroll_id_1(iter - 1, out2_ub_auto_unroll_id_1, out2_c_auto_unroll_id_1);
+			if (iter - 1 >= 0 && iter - 1 < N)  l0c_to_ub_kds1(iter - 1, out2_ub_auto_unroll_id_1, out2_c_auto_unroll_id_1);
 			if (iter - 1 >= 0 && iter - 1 < N)  set_flag(PIPE_FIX, PIPE_M, out2_c_auto_unroll_id_1);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<VtoFIX_UBRelease>(s1_delta_ub1);
 			if (iter - 1 >= 0 && iter - 1 < N)  syncCV.SetIntraBlock<FIXtoMTE3_UBReady>(out2_ub_auto_unroll_id_1);
@@ -2301,7 +2122,7 @@ public:
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<MTE1toV_UBReady>(akk_nz_ub);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.WaitIntraBlock<MTE3toFIX_UBRelease>(s1_delta_ub2);
 			if (iter - 0 >= 0 && iter - 0 < N)  wait_flag(PIPE_M, PIPE_FIX, s1_delta_c2);
-			if (iter - 0 >= 0 && iter - 0 < N)  l0c_to_ub_2_iter1(iter - 0, s1_delta_ub2, s1_delta_c2);
+			if (iter - 0 >= 0 && iter - 0 < N)  l0c_to_ub_1_iter1(iter - 0, s1_delta_ub2, s1_delta_c2);
 			if (iter - 0 >= 0 && iter - 0 < N)  set_flag(PIPE_FIX, PIPE_M, s1_delta_c2);
 			if (iter - 0 >= 0 && iter - 0 < N)  syncCV.SetIntraBlock<FIXtoV_UBReady>(s1_delta_ub2);
 			if (iter - 0 >= 0 && iter - 0 < N)  l0c_to_gm_v_new1(iter - 0, y1_c);

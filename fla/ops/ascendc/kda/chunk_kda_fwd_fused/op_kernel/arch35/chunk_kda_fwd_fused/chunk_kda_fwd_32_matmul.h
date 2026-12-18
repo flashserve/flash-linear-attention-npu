@@ -218,20 +218,21 @@ template <uint64_t m_slot, uint64_t k, uint64_t n>
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
+template <typename Address>
 	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::matmul_kplus_kminus(int loop_id, uint32_t kplus_kminus_c_slot, uint32_t kplus_kminus_a_slot, uint32_t kplus_kminus_b_slot) {
-		AscendC::LocalTensor<T> kd_l0a_1 = L0a<T>(addrL0A[kplus_kminus_a_slot]*l0_addr_unit);
-		AscendC::LocalTensor<T> kd_l0a_2 = L0a<T>(addrL0A[kplus_kminus_a_slot]*l0_addr_unit + chunk_size*key_dim*sizeof(T));
-		AscendC::LocalTensor<T> kd2_l0a_1 = L0a<T>(addrL0A[kplus_kminus_a_slot]*l0_addr_unit + 2*chunk_size*key_dim*sizeof(T));
-		AscendC::LocalTensor<T> kd2_l0a_2 = L0a<T>(addrL0A[kplus_kminus_a_slot]*l0_addr_unit + 2*chunk_size*key_dim*sizeof(T) + chunk_half_rows*key_dim*sizeof(T));
-		AscendC::LocalTensor<T> ki1_l0b_1 = L0b<T>(addrL0B[kplus_kminus_b_slot]*l0_addr_unit);
-		AscendC::LocalTensor<T> ki2_l0b_1 = L0b<T>(addrL0B[kplus_kminus_b_slot]*l0_addr_unit + chunk_half_rows*key_dim*sizeof(T));
-		AscendC::LocalTensor<T> ki1_l0b_2 = L0b<T>(addrL0B[kplus_kminus_b_slot]*l0_addr_unit + chunk_size*key_dim*sizeof(T));
-		AscendC::LocalTensor<T> ki2_l0b_2 = L0b<T>(addrL0B[kplus_kminus_b_slot]*l0_addr_unit + chunk_half_rows*key_dim*sizeof(T) + chunk_size*key_dim*sizeof(T));
+		AscendC::LocalTensor<T> kd_l0a_1 = L0a<T>(Address::addrL0A[kplus_kminus_a_slot]*l0_addr_unit);
+		AscendC::LocalTensor<T> kd_l0a_2 = L0a<T>(Address::addrL0A[kplus_kminus_a_slot]*l0_addr_unit + chunk_size*key_dim*sizeof(T));
+		AscendC::LocalTensor<T> kd2_l0a_1 = L0a<T>(Address::addrL0A[kplus_kminus_a_slot]*l0_addr_unit + 2*chunk_size*key_dim*sizeof(T));
+		AscendC::LocalTensor<T> kd2_l0a_2 = L0a<T>(Address::addrL0A[kplus_kminus_a_slot]*l0_addr_unit + 2*chunk_size*key_dim*sizeof(T) + chunk_half_rows*key_dim*sizeof(T));
+		AscendC::LocalTensor<T> ki1_l0b_1 = L0b<T>(Address::addrL0B[kplus_kminus_b_slot]*l0_addr_unit);
+		AscendC::LocalTensor<T> ki2_l0b_1 = L0b<T>(Address::addrL0B[kplus_kminus_b_slot]*l0_addr_unit + chunk_half_rows*key_dim*sizeof(T));
+		AscendC::LocalTensor<T> ki1_l0b_2 = L0b<T>(Address::addrL0B[kplus_kminus_b_slot]*l0_addr_unit + chunk_size*key_dim*sizeof(T));
+		AscendC::LocalTensor<T> ki2_l0b_2 = L0b<T>(Address::addrL0B[kplus_kminus_b_slot]*l0_addr_unit + chunk_half_rows*key_dim*sizeof(T) + chunk_size*key_dim*sizeof(T));
 
-		AscendC::LocalTensor<float> kdki1_l0c_1 = L0c<float>(addrL0C[kplus_kminus_c_slot]*l0_addr_unit);
-		AscendC::LocalTensor<float> kdki1_l0c_2 = L0c<float>(addrL0C[kplus_kminus_c_slot]*l0_addr_unit + chunk_size*fractal_len*sizeof(float));
-		AscendC::LocalTensor<float> kdki2_l0c_1 = L0c<float>(addrL0C[kplus_kminus_c_slot]*l0_addr_unit + state_k_half*fractal_len*sizeof(float) + fractal_elems*sizeof(float)*1);
-		AscendC::LocalTensor<float> kdki2_l0c_2 = L0c<float>(addrL0C[kplus_kminus_c_slot]*l0_addr_unit + state_k_half*fractal_len*sizeof(float) + fractal_elems*sizeof(float)*3);
+		AscendC::LocalTensor<float> kdki1_l0c_1 = L0c<float>(Address::addrL0C[kplus_kminus_c_slot]*l0_addr_unit);
+		AscendC::LocalTensor<float> kdki1_l0c_2 = L0c<float>(Address::addrL0C[kplus_kminus_c_slot]*l0_addr_unit + chunk_size*fractal_len*sizeof(float));
+		AscendC::LocalTensor<float> kdki2_l0c_1 = L0c<float>(Address::addrL0C[kplus_kminus_c_slot]*l0_addr_unit + state_k_half*fractal_len*sizeof(float) + fractal_elems*sizeof(float)*1);
+		AscendC::LocalTensor<float> kdki2_l0c_2 = L0c<float>(Address::addrL0C[kplus_kminus_c_slot]*l0_addr_unit + state_k_half*fractal_len*sizeof(float) + fractal_elems*sizeof(float)*3);
 
 		this->template mmad<chunk_size,key_dim,chunk_half_rows>(kdki1_l0c_1, kd_l0a_1, ki1_l0b_1);
 		this->template mmad<chunk_size,key_dim,chunk_half_rows>(kdki1_l0c_2, kd_l0a_2, ki1_l0b_2);
@@ -241,13 +242,14 @@ template <typename T, bool IsVarlen, bool HasTail>
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
+template <typename Address>
 	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::matmul_kplus_qplus_score_a(int loop_id, uint32_t kds1_c_slot, uint32_t qds1_c_slot, uint32_t kplus_qplus_score_a_a_slot, uint32_t kplus_qplus_score_a_b_slot) {
-		AscendC::LocalTensor<T> kd_l0a = L0a<T>(addrL0A[kplus_qplus_score_a_a_slot]*l0_addr_unit);
-		AscendC::LocalTensor<T> qd_l0a = L0a<T>(addrL0A[kplus_qplus_score_a_a_slot]*l0_addr_unit + chunk_size*key_dim*sizeof(T));
-		AscendC::LocalTensor<T> s_l0b = L0b<T>(addrL0B[kplus_qplus_score_a_b_slot]*l0_addr_unit);
+		AscendC::LocalTensor<T> kd_l0a = L0a<T>(Address::addrL0A[kplus_qplus_score_a_a_slot]*l0_addr_unit);
+		AscendC::LocalTensor<T> qd_l0a = L0a<T>(Address::addrL0A[kplus_qplus_score_a_a_slot]*l0_addr_unit + chunk_size*key_dim*sizeof(T));
+		AscendC::LocalTensor<T> s_l0b = L0b<T>(Address::addrL0B[kplus_qplus_score_a_b_slot]*l0_addr_unit);
 
-		AscendC::LocalTensor<float> kds_l0c = L0c<float>(addrL0C[kds1_c_slot]*l0_addr_unit);
-		AscendC::LocalTensor<float> qds_l0c = L0c<float>(addrL0C[qds1_c_slot]*l0_addr_unit);
+		AscendC::LocalTensor<float> kds_l0c = L0c<float>(Address::addrL0C[kds1_c_slot]*l0_addr_unit);
+		AscendC::LocalTensor<float> qds_l0c = L0c<float>(Address::addrL0C[qds1_c_slot]*l0_addr_unit);
 
 		this->template mmad<chunk_size,key_dim,value_dim>(kds_l0c, kd_l0a, s_l0b);
 		this->template mmad<chunk_size,key_dim,value_dim>(qds_l0c, qd_l0a, s_l0b);
