@@ -125,7 +125,7 @@ aclnnStatus aclnnChunkFwdO(
 - `h` 的形状为 dense `[B, numChunks, HV, K, V]`；传入 cu_seqlens 时为 `[totalChunks, HV, K, V]`。head 维与 `v` 对齐，`K` 维与 `q/k` 对齐，`V` 维与 `v` 对齐。
 - `q`、`k`、`v`、`h`、`oOut` 必须使用相同 dtype（`FLOAT16` 或 `BFLOAT16` 之一）。
 - `g` 的 dtype 可为 `FLOAT`或与 `q` 相同，即 `q=BFLOAT16` 时 `g ∈ {FLOAT, BFLOAT16}`，`q=FLOAT16` 时 `g ∈ {FLOAT, FLOAT16}`。
-- GVA 约束：`HV % HK == 0`，映射关系为 `hk = hv / (HV / HK)`。
+- GVA 约束：`HV % HK == 0`，映射关系为 `hk = hv / (HV / HK)`；`HV / HK` 取值范围为 1~16（GVA=1 即 HK==HV 的非分组场景）。
 - 当前实现要求 `K = 128`。
 - 当前实现要求 `V = 128` 或 `256`。
 - `chunkSize` 当前仅支持 `64` 或 `128`。
@@ -153,13 +153,14 @@ aclnnStatus aclnnChunkFwdO(
 - `oOut`: 按 `outputLayout` 为 `[B, HV, T, V]`、`[B, T, HV, V]`、`[T, HV, V]` 或 `[HV, T, V]`
 - `g`: `[B, HV, T]`
 - `h`: dense `[B, numChunks, HV, K, V]`；varlen `[1, totalChunks, HV, K, V]`。
-- `HV % HK == 0`
+- `HV % HK == 0`（GVA），且 `HV / HK ∈ [1, 16]`
 
 额外限制：
 
 - `K = 128`
 - `V ∈ {128, 256}`
 - `chunkSize ∈ {64, 128}`
+- GVA（`HV / HK`）取值范围为 1~16
 
 ### 4.3 变长模式（VarLen）
 

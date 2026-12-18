@@ -28,7 +28,8 @@ h, v_new, final_state = chunk_fwd_h(
 
 `g` 与 `gk` 必须且只能提供一个：
 
-- g-only：`k` 是 raw key，shape 为 `[B, HK, T, 128]`，要求 `HV % HK == 0`。
+- g-only：`k` 是 raw key，shape 为 `[B, HK, T, 128]`，要求 `HV % HK == 0` 且
+  `HV / HK` 取值范围为 1~16（GVA=1 即 HK==HV 的非分组场景）。
 - gk-only：`k` 是 Prepare 阶段已经生成的 `kg`，shape 为 `[B, HV, T, 128]`；本算子不会再次把 `gk` 乘到 `k` 上。
 
 ## 支持范围
@@ -96,7 +97,7 @@ host 会在需要时连续化，`h/v_new/final_state` 输出必须是连续 ND�
 
 - A2、A3、A5。
 - `K=V=128`、`chunk_size=64`、`save_new_value=true`。
-- `g` 与 `gk` 必须且只能提供一个：g-only 要求 `HV % HK == 0`。
+- `g` 与 `gk` 必须且只能提供一个：g-only 要求 `HV % HK == 0` 且 `HV / HK ∈ [1, 16]`。
 
 ## 变长序列
 

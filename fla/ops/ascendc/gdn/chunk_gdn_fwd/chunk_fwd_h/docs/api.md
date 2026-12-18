@@ -68,7 +68,8 @@ aclnnStatus aclnnChunkFwdH(
 | `cu_seqlens` | host int array | 可空；变长时从 0 开始、以 T 结束且严格递增 |
 | `chunk_indices` | host int array | 可空；必须为 canonical sequence-major pair 序列 |
 
-`g` 与 `gk` 必须且只能提供一个。g-only 要求 `HV%HK==0`；gk-only 要求 `k` 的 head 数等于
+`g` 与 `gk` 必须且只能提供一个。g-only 要求 `HV%HK==0` 且 `HV/HK ∈ [1, 16]`
+（GVA=1 即 HK==HV 的非分组场景）；gk-only 要求 `k` 的 head 数等于
 HV，本算子不会再次把 gk 应用到 prepared kg。
 
 `B/HK/HV/T` 必须为正；固定 `K=V=128`、`chunk_size=64`、`save_new_value=true`。

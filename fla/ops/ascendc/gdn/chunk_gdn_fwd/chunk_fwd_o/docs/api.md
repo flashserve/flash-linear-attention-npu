@@ -7,7 +7,8 @@
 | A5/A6 优化 | BSND / TND | BF16 / BF16 或 FP32 | 128 / 128 / 64 | use_exp2、state_v_first 均支持 true/false；HV/HK=1..16 |
 | A5/A6 兼容 | BNSD / NTD | BF16 或 FP16 / FP32 或与主 dtype 相同 | 128 / 128 或 256 / 64 或 128 | use_exp2=false、state_v_first=false |
 
-输入 q/k=[B,HK,T,K]，v=[B,HV,T,V]，g=[B,HV,T]，HV 是 HK 的整数倍。
+输入 q/k=[B,HK,T,K]，v=[B,HV,T,V]，g=[B,HV,T]，HV 是 HK 的整数倍，且 HV/HK ∈ [1, 16]
+（GVA=1 即 HK==HV 的非分组场景）。
 h 定长为 [B,ceil(T/BT),HV,K,V]，变长为 [1,totalChunks,HV,K,V]；state_v_first=true 时末两维交换。
 输出分别为 [B,HV,T,V]、[B,T,HV,V]、[HV,T,V]、[T,HV,V]，与 layout 对应。
 变长同时提供 INT64 cu_seqlens 和扁平化 [seq_id,local_chunk_id] chunk_offsets，B=1。

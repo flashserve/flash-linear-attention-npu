@@ -101,7 +101,7 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdDhu(
 - `q`、`k`、`w`、`dO`、`dv`、`dhOut`、`dv2Out` 必须使用相同 dtype（`FLOAT16` 或 `BFLOAT16` 之一）；`h0Optional`、`dhtOptional`、`dh0Out`（若提供）也必须与 `q` 同 dtype。
 - `g`/`gk` 的 dtype 可为 `FLOAT` 或与 `q` 相同，即 `q=BFLOAT16` 时 `g`/`gk` ∈ {FLOAT, BF16}，`q=FLOAT16` 时 `g`/`gk` ∈ {FLOAT, FLOAT16}。
 - 当 `h0Optional` 非空时 `dh0Out` 不能为空，当 `h0Optional` 为空时 `dh0Out` 可传空指针。
-- **GVA 约束**：`HV % HK == 0`；读 `q`/`k` 时使用 `hq = hv / (HV / HK)`，读/写 `w`/`dO`/`dv`/`g`/`dh`/`dv2` 使用 value head 索引 `hv`。
+- **GVA 约束**：`HV % HK == 0` 且 `HV / HK` 取值范围为 1~16（GVA=1 即 HK==HV 的非分组场景）；读 `q`/`k` 时使用 `hq = hv / (HV / HK)`，读/写 `w`/`dO`/`dv`/`g`/`dh`/`dv2` 使用 value head 索引 `hv`。
 - 当前实现仅支持 `K = 128`；其他 `K` 尺寸会在 tiling 阶段被拒绝。
 - A2/A3/A5 支持 `V = 128` 或 `V = 256`；A6（`ascend960dt`）仅支持 `V = 128`，
   其他值由 tiling 明确拒绝。
@@ -151,13 +151,14 @@ aclnnStatus aclnnChunkGatedDeltaRuleBwdDhu(
 - `gOptional`: `[B, HV, T]`
 - `gkOptional`: `[B, HV, T, K]`（若提供）
 - `h0Optional, dhtOptional, dhOut`: head 维为 `HV`
-- `HV % HK == 0`（GVA）
+- `HV % HK == 0`（GVA），且 `HV / HK ∈ [1, 16]`
 
 额外限制：
 
 - `K = 128`
 - `V ∈ {128, 256}`
 - `chunkSize ∈ {64, 128}`
+- GVA（`HV / HK`）取值范围为 1~16
 
 ---
 

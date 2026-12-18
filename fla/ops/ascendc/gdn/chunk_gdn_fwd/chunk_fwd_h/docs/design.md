@@ -38,7 +38,8 @@ gk-only:
 规划在 chunk 循环前完成。每个 AIC round 最多四个 head：AIV0 处理 round head 0/2，
 AIV1 处理 1/3；两个 AIV 各有 local slot 0/1。
 
-g-only 先按 `group_size=HV/HK` 划分共享 raw K 的 value-head 组：
+g-only 先按 `group_size=HV/HK` 划分共享 raw K 的 value-head 组，`HV/HK` 取值范围为
+1~16（GVA=1 即 HK==HV 的非分组场景）：
 
 - `HK:HV=1:3`：每轮三个 value head，一个 kg slot，只读一次 raw K。
 - `HK:HV=1:2`：每轮四个 value head，两个 kg slot，各 raw K 只读一次。
