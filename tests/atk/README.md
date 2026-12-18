@@ -151,7 +151,8 @@ bash tests/atk/run_test_cpu.sh -op=<op_name>
 | `-soc=<soc>`          | SOC 标识，支持`ascend910b/A2`、`ascend910_93/A3`、`ascend950/A5`；默认 `auto`，由 `npu-smi` 自动探测 |
 
 `all` 包含 `accuracy`、`performance`、`determinism` 和 `mssanitizer`，并在运行前检查三份
-用例 JSON 均可解析且非空。`gen_cases` 不在 `all` 中，必须显式指定。
+用例 JSON 均可解析且非空。脚本在各阶段使用当前加载的算子包，内存检测阶段只运行 `MSS_TOOL`
+选定的一种工具，默认是 `memcheck`。`gen_cases` 不在 `all` 中，必须显式指定。
 
 示例：
 
@@ -223,11 +224,32 @@ bash tests/atk/run_test_cpu.sh -op=<op_name> -scope=determinism
 
 ### 内存检测执行
 
-内存检测由 `mssanitizer` 包裹 ATK `run` 任务：
+正式内存检测须使用从待测源码构建的 **sanitizer 插桩包**。从算子仓根目录为目标 SoC 和算子
+编译插桩包，例如在 A2 上检测 `chunk_kda_fwd_prepare`：
 
 ```bash
-bash tests/atk/run_test_cpu.sh -op=<op_name> -scope=mssanitizer
+bash build.sh --pkg --soc=ascend910b --ops=chunk_kda_fwd_prepare \
+  --vendor_name=fla_npu --ops-compile-options -sanitizer
 ```
+
+安装并加载本轮插桩包后，执行内存检测。`mssanitizer` 包裹 ATK `run` 任务，编译和切换算子包
+由测试者完成。确认 ATK 实际加载插桩 kernel，例如用 `nm` 核对所加载 `.o` 的
+`__sanitizer_report_*` 符号。普通包上的 `memcheck` 可能只执行部分检查。
+
+```bash
+bash tests/atk/run_test_cpu.sh -op=chunk_kda_fwd_prepare -scope=mssanitizer
+```
+
+涉及流水同步、异步搬运、跨核交接或 UB/workspace 缓冲区复用的改动，须在常规 `memcheck` 之外，
+用插桩包对实际命中改动路径的用例单独执行 `racecheck`：
+
+```bash
+MSS_TOOL=racecheck bash tests/atk/run_test_cpu.sh -op=chunk_kda_fwd_prepare -scope=mssanitizer
+```
+
+命令结束后核对 `mssanitizer` 原始日志，确认目标 kernel 启动并完成所选工具的检测。如果提示
+`No active sanitizer tool on kernel`、缺少检测记录或检测未完成，结论记为无效。验收以原始日志为准，
+区分工具报出的错误、未排查告警与通过结果。进程退出码和 ATK 汇总均不能替代该检查。
 
 ### 精度候选用例生成
 
@@ -258,9 +280,9 @@ bash tests/atk/run_test_cpu.sh -op=<op_name> -scope=gen_cases
 4. 对每个受影响算子执行 `accuracy`；精度通过后，该版本才可以进入正式验收。
 
 正式验收前，根据用户模型 case 准备 `_perf.json`，根据全部可达 TilingKey 准备 `_mss.json`，
-并在算子 ATK README 中完成三类映射。正式验收时固定代码、CPU 标杆、三份测试文件和构建结果，
-不设置 case 范围，对每个受影响算子执行 `all`；精度阶段必须执行全部 `(case, seed)` 组合，所有
-组合均通过后才能判定精度验收通过。
+并在算子 ATK README 中完成三类映射。正式验收时固定源码、CPU 标杆和三份测试文件，不设置 case 范围，
+对每个受影响算子执行 `all` 覆盖的四个阶段。精度、性能和确定性使用待交付构建，内存检测切换到同一源码
+版本的插桩构建，按 `-scope` 分别执行。精度阶段的全部 `(case, seed)` 组合均通过后，才能判定精度验收通过。
 
 ## 算子索引
 
@@ -359,6 +381,7 @@ from _ascendc_common_executor import _case_spec
 - CPU 标杆、测试文件和被测代码版本，以及参考实现对齐或用户确认情况。
 - 目标 SoC、执行的测试动作和结果；精度用例总数、失败数和必要的错误分类。
 - 逻辑分支、边界、异常、TilingKey、确定性和内存检查的覆盖结论。
+- 内存检测的插桩构建、工具名及原始日志。涉及同步或缓冲区复用的改动，记录 `racecheck` 命中的用例和结论。
 - 接口或功能修改的新增、变化和原有场景回归结论。
 - 性能相关改动的目标用例、优化前后数据、统计方式、瓶颈变化及其他支持场景的变化。
 
