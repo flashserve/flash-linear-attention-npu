@@ -53,10 +53,6 @@ ge::graphStatus Tiling4ChunkKdaBwdRecompute(gert::TilingContext *context)
     const bool isAscend950 = ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_3510;
     const bool isAscend960 = ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_9201;
     const bool enableCompactWorkspace = isAscend950 || isAscend960;
-    if (!enableCompactWorkspace && context->GetOutputShape(4) == nullptr) {
-        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "buffer");
-        return ge::GRAPH_FAILED;
-    }
     const char *modelLayout = attrPtr->GetStr(5);
     const bool mixed = modelLayout && modelLayout[0];
     const bool modelTm = mixed && (std::strcmp(modelLayout, "BSND") == 0 || std::strcmp(modelLayout, "TND") == 0);
@@ -69,13 +65,13 @@ ge::graphStatus Tiling4ChunkKdaBwdRecompute(gert::TilingContext *context)
             "Unsupported Recompute model_layout on this platform");
         return ge::GRAPH_FAILED;
     }
-    if (mixed && isAscend960) {
-        OP_LOGE_FOR_INVALID_FORMAT_WITH_REASON(context->GetNodeName(), "model_layout", modelLayout,
-                                               "A6 arch92 does not support mixed model layout yet");
+    const auto *gkShape = context->GetOutputShape(KDA_RECOMPUTE_GK_OUTPUT_IDX);
+    if ((mixed || !enableCompactWorkspace) && gkShape == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "gk");
         return ge::GRAPH_FAILED;
     }
     if (mixed) {
-        const auto &canonical = context->GetOutputShape(4)->GetStorageShape();
+        const auto &canonical = gkShape->GetStorageShape();
         if (canonical.GetDimNum() != 4) {
             return ge::GRAPH_FAILED;
         }
@@ -104,10 +100,10 @@ ge::graphStatus Tiling4ChunkKdaBwdRecompute(gert::TilingContext *context)
     }
     ChunkKdaBwdRecomputeTilingContext ctx{
         context->GetNodeName(),
-        mixed ? context->GetOutputShape(4) : context->GetRequiredInputShape(KDA_RECOMPUTE_Q_IDX),
-        mixed ? context->GetOutputShape(4) : context->GetRequiredInputShape(KDA_RECOMPUTE_K_IDX),
-        mixed ? context->GetOutputShape(4) : context->GetRequiredInputShape(KDA_RECOMPUTE_V_IDX),
-        mixed ? context->GetOutputShape(4) : context->GetRequiredInputShape(KDA_RECOMPUTE_G_IDX),
+        mixed ? gkShape : context->GetRequiredInputShape(KDA_RECOMPUTE_Q_IDX),
+        mixed ? gkShape : context->GetRequiredInputShape(KDA_RECOMPUTE_K_IDX),
+        mixed ? gkShape : context->GetRequiredInputShape(KDA_RECOMPUTE_V_IDX),
+        mixed ? gkShape : context->GetRequiredInputShape(KDA_RECOMPUTE_G_IDX),
         context->GetRequiredInputShape(KDA_RECOMPUTE_BETA_IDX),
         context->GetRequiredInputShape(KDA_RECOMPUTE_A_IDX),
         context->GetOptionalInputShape(KDA_RECOMPUTE_A_LOG_IDX),
@@ -133,7 +129,9 @@ ge::graphStatus Tiling4ChunkKdaBwdRecompute(gert::TilingContext *context)
         return ge::GRAPH_FAILED;
     }
 
-    tiling->reserved = mixed ? (1 | (qkTm ? 2 : 0) | (modelTm ? 4 : 0)) : 0;
+    tiling->reserved = (mixed ? KDA::RECOMPUTE_G_TOKEN_MAJOR : 0) |
+                       (qkTm ? KDA::RECOMPUTE_QK_TOKEN_MAJOR : 0) |
+                       (modelTm ? KDA::RECOMPUTE_V_TOKEN_MAJOR : 0);
     context->SetTilingKey(processor.GetTilingKey());
     uint32_t aicNum = ascendcPlatform.GetCoreNumAic();
     uint32_t aivNum = (isAscend950 || isAscend960) ? ascendcPlatform.GetCoreNumAiv() : 0;

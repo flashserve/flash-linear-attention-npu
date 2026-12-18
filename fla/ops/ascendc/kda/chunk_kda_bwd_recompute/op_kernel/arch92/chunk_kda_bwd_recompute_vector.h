@@ -100,10 +100,13 @@ private:
         using namespace KdaBwdRecomputeArch92;
         const uint32_t s = work.slot;
         WaitFlag<HardEvent::V_MTE2>(inputFree_[s]);
-        CopyGmToUb(Input<GateType>(s, kG), gmG_[work.valueOffset], work.rows * kChannels);
-        CopyGmToUb(Input<QkType>(s, kQ), gmQ_[work.qkOffset], work.rows * kChannels);
-        CopyGmToUb(Input<QkType>(s, kK), gmK_[work.qkOffset], work.rows * kChannels);
-        CopyGmToUb(Input<QkType>(s, kV), gmV_[work.valueOffset], work.rows * kChannels);
+        const bool gTm = (td_.reserved & RECOMPUTE_G_TOKEN_MAJOR) != 0;
+        const bool qkTm = (td_.reserved & RECOMPUTE_QK_TOKEN_MAJOR) != 0;
+        const bool vTm = (td_.reserved & RECOMPUTE_V_TOKEN_MAJOR) != 0;
+        CopyModelRows(Input<GateType>(s, kG), gmG_, work, work.valueOffset, td_.Hv, gTm);
+        CopyModelRows(Input<QkType>(s, kQ), gmQ_, work, work.qkOffset, td_.Hk, qkTm);
+        CopyModelRows(Input<QkType>(s, kK), gmK_, work, work.qkOffset, td_.Hk, qkTm);
+        CopyModelRows(Input<QkType>(s, kV), gmV_, work, work.valueOffset, td_.Hv, vTm);
         constexpr uint32_t betaOffset = std::is_same<BetaType, float>::value ? kBetaFp32 : kBetaRaw;
         CopyGmToUb(Meta<BetaType>(s, betaOffset), gmBeta_[work.betaOffset], work.rows);
         if (td_.hasDtBias) {
