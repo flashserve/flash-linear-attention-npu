@@ -154,7 +154,8 @@ __simd_vf__ inline void FwdHPrepareScalarGateArch35Vf(__ubuf__ float *gateScale,
     }
 }
 
-template <bool HAS_P, bool SCALAR_G, bool WRITE_RIGHT, bool ZERO_STATE, typename PType>
+template <bool HAS_P, bool SCALAR_G, bool WRITE_RIGHT, bool ZERO_STATE, typename PType,
+          bool WRITE_V_NEW = true, bool ZERO_U = false>
 __simd_vf__ inline void FwdHStage1Arch35Vf(__ubuf__ bfloat16_t *uAndVNew,
                                            __ubuf__ PType *p,
                                            __ubuf__ float *gateScale,
@@ -182,6 +183,10 @@ __simd_vf__ inline void FwdHStage1Arch35Vf(__ubuf__ bfloat16_t *uAndVNew,
         }
     }
 
+    RegTensor<float> zeroU;
+    if constexpr (ZERO_U) {
+        Duplicate(zeroU, 0.0f, mask32);
+    }
     RegTensor<float> u0;
     RegTensor<float> u1;
     RegTensor<float> p0;
@@ -197,7 +202,9 @@ __simd_vf__ inline void FwdHStage1Arch35Vf(__ubuf__ bfloat16_t *uAndVNew,
         for (uint16_t col = 0; col < FWD_H_V; col += BF16_PER_REG) {
             const uint32_t bf16Offset = rowBf16Offset + col;
             const uint32_t fp32Offset = rowFp32Offset + col;
-            FwdHLoadAsFloat<bfloat16_t>(u0, u1, uAndVNew + bf16Offset, mask16);
+            if constexpr (!ZERO_U) {
+                FwdHLoadAsFloat<bfloat16_t>(u0, u1, uAndVNew + bf16Offset, mask16);
+            }
             if constexpr (HAS_P) {
                 if constexpr (std::is_same<PType, float>::value) {
                     FwdHLoadFloatPair(p0, p1, p + fp32Offset);
@@ -208,9 +215,16 @@ __simd_vf__ inline void FwdHStage1Arch35Vf(__ubuf__ bfloat16_t *uAndVNew,
                 Duplicate(p0, 0.0f, mask32);
                 Duplicate(p1, 0.0f, mask32);
             }
-            Sub(u0, u0, p0, mask32);
-            Sub(u1, u1, p1, mask32);
-            FwdHStoreBf16(uAndVNew + bf16Offset, u0, u1, mask32, mask16);
+            if constexpr (ZERO_U) {
+                Sub(u0, zeroU, p0, mask32);
+                Sub(u1, zeroU, p1, mask32);
+            } else {
+                Sub(u0, u0, p0, mask32);
+                Sub(u1, u1, p1, mask32);
+            }
+            if constexpr (WRITE_V_NEW) {
+                FwdHStoreBf16(uAndVNew + bf16Offset, u0, u1, mask32, mask16);
+            }
 
             if constexpr (WRITE_RIGHT) {
                 if constexpr (SCALAR_G) {
@@ -333,6 +347,26 @@ __simd_vf__ inline void FwdHSMinusOneArch35Vf(__ubuf__ float *state,
     }
 }
 
+__simd_vf__ inline void FwdHCpIdentityArch35Vf(__ubuf__ float *state)
+{
+    MaskReg mask=CreateMask<float,MaskPattern::ALL>();
+    RegTensor<int32_t> index;
+    RegTensor<float> zero,one,result;
+    Duplicate(zero,0.0f,mask);
+    Duplicate(one,1.0f,mask);
+    Arange(index,0);
+    for(uint16_t row=0;row<128;++row) {
+        for(uint16_t half=0;half<2;++half) {
+            RegTensor<int32_t> column;
+            Adds(column,index,int32_t(half*64),mask);
+            MaskReg diagonal;
+            CompareScalar<int32_t,AscendC::CMPMODE::EQ>(diagonal,column,int32_t(row),mask);
+            Select(result,one,zero,diagonal);
+            StoreAlign(state+uint32_t(row)*128+half*64,result,mask);
+        }
+    }
+}
+
 template <typename GateT, typename CompilePolicy, bool STATE_V_FIRST>
 class ChunkFwdHVecArch35 {
 public:
@@ -350,6 +384,8 @@ public:
 
     __aicore__ inline void Process()
     {
+        if(args_.tiling.cpReplay) { ProcessCp(); return; }
+
         const FwdHCoreHeadRange range =
             FwdHResolveCoreHeadRange(args_.tiling, coreIdx_, coreNum_);
         const uint32_t headsPerSequence = static_cast<uint32_t>(args_.tiling.vNumHead);
@@ -383,6 +419,18 @@ public:
     }
 
 private:
+    __aicore__ inline void ProcessCp() {
+        const auto original=args_.initialState;
+        const auto &plan=args_.tiling.cpPlan;
+        const auto work=FwdHCpResolveWork(plan,coreIdx_,coreNum_,plan.stage==3);
+        const uint32_t passes=plan.stage==1 && work.segment>0 ? 2 : 1;
+        for(uint32_t pass=0;pass<passes;++pass) {
+            args_.tiling.cpSummaryPass=pass;
+            auto unit=FwdHCpReplayUnit(args_,original,work.segment*plan.heads+work.head,work.count);
+            ProcessWorkUnit(unit,pass+1<passes);
+        }
+        DrainLocalEvents();
+    }
     template <typename T>
     __aicore__ inline AscendC::LocalTensor<T> UbAt(uint32_t byteOffset)
     {
@@ -576,9 +624,14 @@ private:
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(IoFreeEvent(slot));
         AscendC::GlobalTensor<float> initial;
         initial.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(args_.initialState));
-        const uint64_t stateBase = FwdHStateOffset<STATE_V_FIRST>(
+        const uint64_t stateBase = FwdHInitialStateOffset<STATE_V_FIRST>(
             args_.tiling, unit.sequence.sequence, head.hv, 0, 0);
-        AscendC::DataCopy(SminusStateSlot(slot), initial[stateBase], FWD_H_K * FWD_H_V);
+        if(args_.tiling.cpReplay && args_.tiling.cpPlan.stage==1 && args_.tiling.cpSummaryPass==1) {
+            AscendC::VF_CALL<FwdHCpIdentityArch35Vf>(
+                reinterpret_cast<__ubuf__ float *>(SminusStateSlot(slot).GetPhyAddr()));
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(7);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(7);
+        } else AscendC::DataCopy(SminusStateSlot(slot), initial[stateBase], FWD_H_K * FWD_H_V);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(IoReadyEvent(slot));
     }
 
@@ -669,16 +722,27 @@ private:
             AscendC::CrossCoreWaitFlag<0x4, PIPE_V>(
                 FwdHAivLocalFlag(FWD_H_P_READY_FLAG, head.localSlot));
         }
-        if constexpr (CompilePolicy::GATE_MODE == FwdHGateMode::SCALAR_G) {
-            AscendC::VF_CALL<FwdHStage1Arch35Vf<HAS_P, true, WRITE_RIGHT, ZERO_STATE, PType>>(
-                reinterpret_cast<__ubuf__ bfloat16_t *>(WorkBf16Slot(inputSlot).GetPhyAddr()), p,
-                reinterpret_cast<__ubuf__ float *>(GateScaleSlot(inputSlot).GetPhyAddr()), right, state,
-                static_cast<uint16_t>(chunk.validTokens));
+        constexpr bool SCALAR_G = CompilePolicy::GATE_MODE == FwdHGateMode::SCALAR_G;
+        const bool summaryScan = FwdHIsCpSummaryScan(args_.tiling);
+        // gk does not scale the right operand. Stage2 can load the published v_new directly.
+        const bool useVNewAsRight = !SCALAR_G && WRITE_RIGHT && FwdHCpUseVNewAsRight(args_.tiling);
+        auto *work = reinterpret_cast<__ubuf__ bfloat16_t *>(WorkBf16Slot(inputSlot).GetPhyAddr());
+        auto *gateScale = reinterpret_cast<__ubuf__ float *>(GateScaleSlot(inputSlot).GetPhyAddr());
+        const uint16_t validTokens = static_cast<uint16_t>(chunk.validTokens);
+        if (useVNewAsRight) {
+            AscendC::VF_CALL<FwdHStage1Arch35Vf<HAS_P, SCALAR_G, false, ZERO_STATE, PType>>(
+                work, p, gateScale, right, state, validTokens);
+        } else if (!summaryScan) {
+            AscendC::VF_CALL<FwdHStage1Arch35Vf<HAS_P, SCALAR_G, WRITE_RIGHT, ZERO_STATE, PType>>(
+                work, p, gateScale, right, state, validTokens);
+        } else if (args_.tiling.cpSummaryPass == 0) {
+            AscendC::VF_CALL<FwdHStage1Arch35Vf<HAS_P, SCALAR_G, WRITE_RIGHT, ZERO_STATE, PType, false>>(
+                work, p, gateScale, right, state, validTokens);
         } else {
-            AscendC::VF_CALL<FwdHStage1Arch35Vf<HAS_P, false, WRITE_RIGHT, ZERO_STATE, PType>>(
-                reinterpret_cast<__ubuf__ bfloat16_t *>(WorkBf16Slot(inputSlot).GetPhyAddr()), p,
-                reinterpret_cast<__ubuf__ float *>(GateScaleSlot(inputSlot).GetPhyAddr()), right, state,
-                static_cast<uint16_t>(chunk.validTokens));
+            // The transition scan uses U=+0. Keep the subtraction in FP32 and
+            // form the right operand directly, without populating the U bank.
+            AscendC::VF_CALL<FwdHStage1Arch35Vf<HAS_P, SCALAR_G, WRITE_RIGHT, ZERO_STATE, PType, false, true>>(
+                work, p, gateScale, right, state, validTokens);
         }
         if constexpr (HAS_P) {
             AscendC::CrossCoreSetFlag<0x4, PIPE_V>(
@@ -699,12 +763,16 @@ private:
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(IoDoneEvent(slot));
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(IoDoneEvent(slot));
         }
-        AscendC::DataCopy(vNew[UOffset(unit, chunk, head)], WorkBf16Slot(inputSlot),
-                          chunk.validTokens * FWD_H_V);
+        if (!summaryScan) {
+            AscendC::DataCopy(vNew[UOffset(unit, chunk, head)], WorkBf16Slot(inputSlot),
+                              chunk.validTokens * FWD_H_V);
+        }
         if constexpr (WRITE_RIGHT) {
             const uint64_t rightOffset = FwdHCoreSlotOffset(coreIdx_, head.roundHead,
                                                             FWD_H_CHUNK * FWD_H_V);
-            AscendC::DataCopy(rightGm[rightOffset], RightSlot(slot), chunk.validTokens * FWD_H_V);
+            if (!useVNewAsRight) {
+                AscendC::DataCopy(rightGm[rightOffset], RightSlot(slot), chunk.validTokens * FWD_H_V);
+            }
             if constexpr (!CompilePolicy::STATE_FP32) {
                 AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(
                     FwdHAivLocalFlag(FWD_H_RIGHT_READY_FLAG, head.localSlot));
@@ -737,11 +805,13 @@ private:
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(GateFreeEvent(inputSlot));
             }
         }
-        AscendC::GlobalTensor<bfloat16_t> u;
-        u.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.u));
-        u.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-        AscendC::DataCopy(WorkBf16Slot(inputSlot), u[UOffset(unit, chunk, head)],
-                          chunk.validTokens * FWD_H_V);
+        if (!(FwdHIsCpSummaryScan(args_.tiling) && args_.tiling.cpSummaryPass == 1)) {
+            AscendC::GlobalTensor<bfloat16_t> u;
+            u.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.u));
+            u.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+            AscendC::DataCopy(WorkBf16Slot(inputSlot), u[UOffset(unit, chunk, head)],
+                              chunk.validTokens * FWD_H_V);
+        }
         if constexpr (CompilePolicy::GATE_MODE == FwdHGateMode::SCALAR_G) {
             if (writeRight) {
                 CopyGateToUb(unit, chunk, head, inputSlot);
@@ -764,7 +834,7 @@ private:
         // Stage1：V_new=cast_BF16(fp32(U)-fp32(P))；g-only 同时生成
         // V_new_g=cast_BF16(E(g_last-g_i)*V_new_fp32)，gk-only 的右矩阵就是 V_new。
         const bool hasP = !(chunk.first && args_.tiling.useInitialState == 0);
-        const bool writeRight = args_.tiling.storeFinalState != 0 || !chunk.last;
+        const bool writeRight = args_.tiling.storeFinalState != 0 || !chunk.last || args_.tiling.cpBoundaryUpdate;
         const bool zeroState = chunk.first && args_.tiling.useInitialState == 0;
         const uint32_t localHeads = FwdHAivHeadCount(unit.headRound.activeHeadCount, aiv_);
         if constexpr (CompilePolicy::STATE_FP32) {
@@ -808,7 +878,7 @@ private:
                 if (chunk.first && args_.tiling.useInitialState != 0) {
                     AscendC::GlobalTensor<bfloat16_t> initial;
                     initial.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.initialState));
-                    const uint64_t stateOffset = FwdHStateOffset<STATE_V_FIRST>(
+                    const uint64_t stateOffset = FwdHInitialStateOffset<STATE_V_FIRST>(
                         args_.tiling, unit.sequence.sequence, head.hv, 0, 0);
                     AscendC::DataCopy(StateBf16Slot(slot), initial[stateOffset], FWD_H_K * FWD_H_V);
                 }
@@ -950,18 +1020,24 @@ private:
             if (args_.tiling.storeFinalState != 0) {
                 if constexpr (CompilePolicy::STATE_FP32) {
                     AscendC::GlobalTensor<float> finalState;
-                    finalState.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(args_.finalState));
-                    const uint64_t offset = FwdHStateOffset<STATE_V_FIRST>(
-                        args_.tiling, unit.sequence.sequence, head.hv, 0, 0);
+                    GM_ADDR output=args_.finalState;
+                    if(args_.tiling.cpReplay && args_.tiling.cpPlan.stage==1)
+                        output=args_.workspace+(args_.tiling.cpSegment==0 ? args_.tiling.cpPlan.initOffset : 0);
+                    finalState.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(output));
+                    const uint64_t offset = FwdHFinalStateOffset<STATE_V_FIRST>(
+                        args_.tiling, unit.sequence.sequence, head.hv);
                     AscendC::DataCopy(finalState[offset], StateFp32(stateSlot), FWD_H_K * FWD_H_V);
                     if constexpr (ZERO_INIT && !RESIDENT_FP32_STATE) {
                         WaitStateWritebackBeforeVectorReuse(slot);
                     }
                 } else {
                     AscendC::GlobalTensor<bfloat16_t> finalState;
-                    finalState.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.finalState));
-                    const uint64_t offset = FwdHStateOffset<STATE_V_FIRST>(
-                        args_.tiling, unit.sequence.sequence, head.hv, 0, 0);
+                    GM_ADDR output=args_.finalState;
+                    if(args_.tiling.cpReplay && args_.tiling.cpPlan.stage==1)
+                        output=args_.workspace+args_.tiling.cpPlan.initOffset;
+                    finalState.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(output));
+                    const uint64_t offset = FwdHFinalStateOffset<STATE_V_FIRST>(
+                        args_.tiling, unit.sequence.sequence, head.hv);
                     AscendC::DataCopy(finalState[offset], StateBf16Slot(slot), FWD_H_K * FWD_H_V);
                 }
             }
@@ -1005,10 +1081,15 @@ private:
                     if (args_.tiling.useInitialState != 0) {
                         AscendC::GlobalTensor<float> initial;
                         initial.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(args_.initialState));
-                        const uint64_t initialOffset = FwdHStateOffset<STATE_V_FIRST>(
+                        const uint64_t initialOffset = FwdHInitialStateOffset<STATE_V_FIRST>(
                             args_.tiling, unit.sequence.sequence, head.hv, 0, 0);
-                        AscendC::DataCopy(StateFp32(head.localSlot), initial[initialOffset],
-                                          FWD_H_K * FWD_H_V);
+                        if(args_.tiling.cpReplay && args_.tiling.cpPlan.stage==1 && args_.tiling.cpSummaryPass==1) {
+                            AscendC::VF_CALL<FwdHCpIdentityArch35Vf>(
+                                reinterpret_cast<__ubuf__ float *>(StateFp32(head.localSlot).GetPhyAddr()));
+                            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(7);
+                            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(7);
+                        } else AscendC::DataCopy(StateFp32(head.localSlot), initial[initialOffset],
+                                                FWD_H_K * FWD_H_V);
                     }
                 } else if constexpr (!RESIDENT_FP32_STATE) {
                     AscendC::GlobalTensor<float> state;
@@ -1102,7 +1183,7 @@ private:
 
     __aicore__ inline bool NeedsStage3(const FwdHChunkSpan &chunk) const
     {
-        return args_.tiling.storeFinalState != 0 || !chunk.last;
+        return args_.tiling.storeFinalState != 0 || !chunk.last || args_.tiling.cpBoundaryUpdate;
     }
 
     __aicore__ inline void ProcessSingleHeadPipeline(const FwdHWorkUnit &unit)
@@ -1154,7 +1235,7 @@ private:
         RunSMinusOne(unit);
         if constexpr (CompilePolicy::STATE_FP32 &&
                       CompilePolicy::GATE_MODE == FwdHGateMode::SCALAR_G) {
-            if (unit.headRound.activeHeadCount == 1) {
+            if (unit.headRound.activeHeadCount == 1 && !args_.tiling.cpReplay) {
                 ProcessSingleHeadPipeline(unit);
             } else {
                 for (uint32_t chunkId = 0; chunkId < unit.sequence.chunkCount; ++chunkId) {
@@ -1190,7 +1271,7 @@ private:
                 }
             }
         }
-        const bool lastHasStage2 = args_.tiling.storeFinalState != 0;
+        const bool lastHasStage2 = args_.tiling.storeFinalState != 0 || args_.tiling.cpBoundaryUpdate;
         if (lastHasStage2) {
             for (uint32_t coreHeadId = 0; coreHeadId < localHeads; ++coreHeadId) {
                 const FwdHHeadBinding &head = unit.headRound.heads[aiv_ + 2 * coreHeadId];
