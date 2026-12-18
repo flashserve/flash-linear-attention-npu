@@ -87,10 +87,6 @@ constexpr uint32_t CHUNK_FWD_O_L1_APRIME_SLOT_BYTES = 8U * 1024U;
 constexpr uint32_t CHUNK_FWD_O_L1_V_BASE = 216U * 1024U;
 constexpr uint32_t CHUNK_FWD_O_L1_V_SLOT_BYTES = 16U * 1024U;
 
-// Local MTE1/MTE2 events. Q/K use the slot directly, H and V alternate on the second bank.
-constexpr uint32_t CHUNK_FWD_O_L1_HV_EVENT_BASE = 3U;
-constexpr uint32_t CHUNK_FWD_O_L1_EVENT_COUNT = CHUNK_FWD_O_L1_HV_EVENT_BASE + CHUNK_FWD_O_L1_RESIDENT_HEAD_COUNT;
-
 constexpr uint32_t CHUNK_FWD_O_L0_BUFFER_COUNT = 2U;
 constexpr uint32_t CHUNK_FWD_O_L0_A_BYTES = 32U * 1024U;
 constexpr uint32_t CHUNK_FWD_O_L0_B_BYTES = 32U * 1024U;
@@ -156,6 +152,7 @@ __aicore__ inline void ChunkFwdOCoreTaskRange(const ChunkFwdOTilingData &tiling,
 
 struct ChunkFwdOChunkLoc {
     int64_t batchIdx;
+    int64_t localChunkIdx;
     int64_t globalChunkIdx;
     int64_t tokenStart;
     uint32_t chunkLen;
@@ -165,61 +162,71 @@ __aicore__ inline void ChunkFwdOResolveChunkLoc(GM_ADDR cuSeqlens, GM_ADDR chunk
                                                 const ChunkFwdOTilingData &tiling, int64_t loopIdx,
                                                 ChunkFwdOChunkLoc &loc)
 {
-    loc.globalChunkIdx = loopIdx;
+    const int64_t chunkSize = tiling.chunkSize;
     int64_t seqEnd = tiling.seqlen;
     if (tiling.isVariedLen == 0) {
-        loc.batchIdx = loopIdx / tiling.numChunksPerBatch;
-        loc.tokenStart = (loopIdx % tiling.numChunksPerBatch) * tiling.chunkSize;
+        const int64_t chunksPerBatch = tiling.numChunksPerBatch;
+        loc.batchIdx = loopIdx / chunksPerBatch;
+        loc.localChunkIdx = loopIdx % chunksPerBatch;
+        loc.globalChunkIdx = loopIdx;
+        loc.tokenStart = loc.localChunkIdx * chunkSize;
     } else {
         AscendC::GlobalTensor<int64_t> cuSeqlensTensor;
         AscendC::GlobalTensor<int64_t> chunkOffsetsTensor;
         cuSeqlensTensor.SetGlobalBuffer((__gm__ int64_t *)cuSeqlens);
         chunkOffsetsTensor.SetGlobalBuffer((__gm__ int64_t *)chunkOffsets);
         const int64_t seqIdx = chunkOffsetsTensor.GetValue(loopIdx * 2);
-        const int64_t localChunk = chunkOffsetsTensor.GetValue(loopIdx * 2 + 1);
-        loc.batchIdx = 0;
-        loc.tokenStart = cuSeqlensTensor.GetValue(seqIdx) + localChunk * tiling.chunkSize;
+        loc.localChunkIdx = chunkOffsetsTensor.GetValue(loopIdx * 2 + 1);
+        const int64_t curSeqBegin = cuSeqlensTensor.GetValue(seqIdx);
         seqEnd = cuSeqlensTensor.GetValue(seqIdx + 1);
+        loc.batchIdx = 0;
+        loc.globalChunkIdx = loopIdx;
+        loc.tokenStart = curSeqBegin + loc.localChunkIdx * chunkSize;
     }
     const int64_t remaining = seqEnd - loc.tokenStart;
-    const int64_t validRows = remaining < tiling.chunkSize ? remaining : tiling.chunkSize;
+    const int64_t validRows = remaining < chunkSize ? remaining : chunkSize;
     loc.chunkLen = validRows > 0 ? static_cast<uint32_t>(validRows) : 0U;
 }
 
 __aicore__ inline int64_t ChunkFwdOQKOffset(const ChunkFwdOTilingData &tiling, const ChunkFwdOChunkLoc &loc,
                                             int64_t hk)
 {
-    const int64_t row = loc.batchIdx * tiling.kNumHead + hk;
-    return (row * tiling.seqlen + loc.tokenStart) * tiling.kHeadDim;
+    const int64_t row = static_cast<int64_t>(loc.batchIdx) * tiling.kNumHead + hk;
+    return (row * tiling.seqlen + static_cast<int64_t>(loc.tokenStart)) * tiling.kHeadDim;
 }
 
 __aicore__ inline int64_t ChunkFwdOVOOffset(const ChunkFwdOTilingData &tiling, const ChunkFwdOChunkLoc &loc,
                                             int64_t hv)
 {
-    const int64_t row = loc.batchIdx * tiling.vNumHead + hv;
-    return (row * tiling.seqlen + loc.tokenStart) * tiling.vHeadDim;
+    const int64_t row = static_cast<int64_t>(loc.batchIdx) * tiling.vNumHead + hv;
+    return (row * tiling.seqlen + static_cast<int64_t>(loc.tokenStart)) * tiling.vHeadDim;
 }
 
 __aicore__ inline int64_t ChunkFwdOOOffset(const ChunkFwdOTilingData &tiling, const ChunkFwdOChunkLoc &loc,
                                            int64_t hv)
 {
     // A6 writes O in sequence-major BSND/TND layout; V remains head-major.
-    const int64_t token = loc.batchIdx * tiling.seqlen + loc.tokenStart;
+    const int64_t token = static_cast<int64_t>(loc.batchIdx) * tiling.seqlen +
+                          static_cast<int64_t>(loc.tokenStart);
     return (token * tiling.vNumHead + hv) * tiling.vHeadDim;
 }
 
 __aicore__ inline int64_t ChunkFwdOGOffset(const ChunkFwdOTilingData &tiling, const ChunkFwdOChunkLoc &loc,
                                            int64_t hv)
 {
-    const int64_t row = loc.batchIdx * tiling.vNumHead + hv;
-    return row * tiling.seqlen + loc.tokenStart;
+    const int64_t row = static_cast<int64_t>(loc.batchIdx) * tiling.vNumHead + hv;
+    return row * tiling.seqlen + static_cast<int64_t>(loc.tokenStart);
 }
 
 __aicore__ inline int64_t ChunkFwdOHOffset(const ChunkFwdOTilingData &tiling, const ChunkFwdOChunkLoc &loc,
                                            int64_t hv)
 {
-    // Dense H flattens (batch, local chunk) in the same order as the global chunk index.
-    return (loc.globalChunkIdx * tiling.vNumHead + hv) * tiling.kHeadDim * tiling.vHeadDim;
+    if (tiling.isVariedLen != 0) {
+        return (static_cast<int64_t>(loc.globalChunkIdx) * tiling.vNumHead + hv) * tiling.kHeadDim * tiling.vHeadDim;
+    }
+    return ((static_cast<int64_t>(loc.batchIdx) * tiling.numChunksPerBatch +
+             static_cast<int64_t>(loc.localChunkIdx)) * tiling.vNumHead + hv) *
+           tiling.kHeadDim * tiling.vHeadDim;
 }
 
 } // namespace GDN

@@ -19,7 +19,7 @@
 | --- | --- | --- |
 | 核配比 | 32 AIC : 64 AIV，MIX 1:2 | 64 AIC : 64 AIV，MIX 1:1 |
 | 单 AIV UB | 248 KB，TBuf 248 KB | 物理 384 KB，按当前 arch92 Prepare 的 376 KB 可用预算设计 |
-| 工作项 | 两个 AIV 分担同一 chunk 的一组 hv，组长上限为 4（GVA=3 时为 3） | 按 (chunk, hv) 连续均分，单 AIV 处理整包。每包最多 3 个 hv，不跨 chunk，包内槽号从 0 开始 |
+| 工作项 | 同一 chunk 最多 4 个 hv，GVA=3 时 3 个；每 AIV 最多 2 个 | 按 (chunk, hv) 连续均分，每包最多 3 个 hv，不跨 chunk。包内槽号从 0 开始 |
 | L0C→UB | 整块 FP32 ND 发往 owner subblock | 整块 FP32 ND 发往唯一 AIV；消除 owner 路由 |
 | UB→L1 | owner AIV 将整块 A_prime 从 ND 按 16 列条带写入 L1 Nz | 单 AIV 生产完整 A_prime，直接写对应 L1 槽；保留 Cube 所需的布局重排 |
 | UB / L1 布局覆盖范围 | 248 KB/AIV；352 KB/AIC | **313.5 KB/AIV；264 KB/AIC** |
@@ -160,36 +160,9 @@ AIC/AIV 用同一 1:1 逻辑 coreIdx 和 blockDim。按用户确认，host 与 A
 
 图中 S1 和 S5 的 Vector 计算各占一格，S3 的两个 VF 分格。第一轮 Head 0 在 t5 生成 A_prime，t6 原位更新 O_s_prime，同时 MTE3 开始搬运 A_prime。其他 head 采用相同依赖。A_prime 的四次连续条带搬运合为一个 MTE3 格。Q、K 的 GM→L1 搬运分别画格，同一次 GEMM 的 L1→L0A 和 L1→L0B 搬运顺序执行，在 AIC MTE1 合为一格。图示配置取定长 B=1、T=4160、HK=1、HV=3、BT=64、K=V=128、g FP32、`use_exp2=true`、`state_v_first=false`、BSND。共 65 个满块、195 个 hv 任务。64 个核组中前 3 个各处理 4 个 hv，其余各处理 3 个。Core 0 处理 chunk 0 的三个 hv 和 chunk 1 的首个 hv。图中三 head 共用一份 Q/K 的部分对应 chunk 0。
 
-Host 的 `chunkNum` 和 `vNumHead` 均为 `int64_t`。两侧从 task 到 chunk 编号、变长索引对下标、token 起点和 GM 元素偏移都用有符号 64 位计算。有效行数最多 64，包内槽号为 0～2。任务总数超过 2³² 时仍按原区间公式分核。
-
-### 6.1 Q/K 槽位与核组边界
-
-各 AIC 的 L1 和本地事件相互独立。`Init` 在每个 AIC 上为 Q/K 的 0～2 和 H/V 的 3～5 各置一次 `MTE1_MTE2`（free）。H 与 V 按包内槽号顺序复用同一个事件，A_prime 使用独立的跨核 flag 6～8。第 5.1 节中各张量的物理区间互不相交。
-
-本核首次访问 (chunk, hk) 时等待 free，MTE2 写 Q/K 后发布 `MTE2_MTE1`（ready），MTE1 在首次读取前消费 ready。后续 hv 按 MTE1 的顺序复用，仍各自计算 QK。最后一个本地 hv 的 QH 读完 Q 后归还 free，退出时逐槽收齐。即使核组边界切开一个 hk，两侧也各自从自己的 free 开始。
-
-以 HK=4、HV=16 为例，假设同一核组处理完整的 chunk 0 及 chunk 1 的开头。表中 V 编号在每个 chunk 内从 0 开始。
-
-| chunk / 包 | hv | hk → Q/K 槽 | 搬入与释放 |
-| --- | --- | --- | --- |
-| 0 / 0 | V0～V2 | 0 → 0 | V0 搬入，包末保留 |
-| 0 / 1 | V3～V5 | 0 → 0，1 → 1 | V3 释放槽 0，V4 搬入槽 1 |
-| 0 / 2 | V6～V8 | 1 → 1，2 → 2 | V7 释放槽 1，V8 搬入槽 2 |
-| 0 / 3 | V9～V11 | 2 → 2 | V11 释放槽 2 |
-| 0 / 4 | V12～V14 | 3 → 0 | V12 等槽 0 的 free，覆盖旧 HK0 |
-| 0 / 5 | V15 | 3 → 0 | 单 head 尾包，V15 释放槽 0 |
-| 1 / 0 | V0～V2 | 0 → 0 | V0 等槽 0 的 free，重新搬入新 chunk 的 HK0 |
+核内按 hv 递增处理。一个包可以跨 hk，同一个 hk 也可以跨包。每个非空包发布并消费一次 `ROUND_DONE`。只在本核当前 chunk 的首个 hv 或新 hk 的首个 hv 搬入 Q/K，在该 hk 的最后一个本地 hv 完成 QH 的 MTE1 读后释放。核组边界切开一个 hk 时，两侧独立加载和释放。每个 hv 仍分别计算 QK。
 
 例如 GVA=4 且本核负责 V0～V7 时，三包依次为 [V0,V1,V2]、[V3,V4,V5]、[V6,V7]。V3 读完释放 HK0，V4 加载 HK1，V6 继续复用 HK1，V7 读完释放。若本核只负责 V2～V4，则 V2 加载 HK0，V3 释放 HK0，V4 加载并释放 HK1。
-
-### 6.2 空块、尾包与 UB 复用
-
-- AIC 和 AIV 先推进 task，再同时跳过有效行数为 0 的块。空块不产生包，不操作 Q/K 事件，也不改变上一包的待收信号。正常变长输入中，空序列不生成索引对。
-- 每个非空包只处理 `slot < count`。S1 读完 gScratch 后通过 `gFree_` 允许下一次 MTE2 重填，下一次 S1 等 `gReady_`。门控结果由同一 Vector 管线上的 S3 消费。gScratch 与 S5 正在搬出的 O 不重叠。
-- 每包最后一笔 O 搬出后，AIV 在 MTE3 上发一次 `ROUND_DONE`，包括 1、2 个 head 的尾包。AIC 在下一非空包首次 S2 的 L1→L0 前消费，防止新一包的 Fixpipe 提前覆盖 UB。换 chunk 不额外收发。若本核共有 P>0 个包，包间等待 P−1 次，退出再等 1 次。P=0 时两侧均不收发。
-- 例如本核依次处理 4 个 hv、空块、1 个 hv，分包为 3+1、0、1。共发布 3 次，第二包、跨空块后的首包和退出时各消费一次。
-
-### 6.3 典型分核结果
 
 | B / T / HK / HV，BT=64 | 64 个核组下的分配 | 每核包数 | 全部核组 Q/K 逻辑加载对数 |
 | --- | --- | ---: | ---: |
