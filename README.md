@@ -1,26 +1,24 @@
-<h1 align="center">flash-linear-attention-npu</h1>
-
 <p align="center">
-  <a href="docs/op_list.md"><img src="https://img.shields.io/badge/docs-算子概览-brightgreen.svg?style=flat" alt="算子概览"></a>
-  <a href="docs/开发者指南.md"><img src="https://img.shields.io/badge/docs-开发者指南-green.svg?style=flat" alt="开发者指南"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-BSD_3--Clause_%26%26_CANN_OPEN_2.0-blue.svg?style=flat" alt="许可证：BSD 3-Clause &amp;&amp; CANN OPEN 2.0"></a>
-  <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/贡献指南-teal?style=flat" alt="贡献指南"></a>
-  <a href="examples/README.md"><img src="https://img.shields.io/badge/sample-样例实践-orange.svg?style=flat" alt="样例实践"></a>
+  <img src="docs/images/fla-npu.png" alt="FLA-NPU" width="282">
 </p>
 
----
+<p align="center">
+  <a href="#quick-start">快速上手</a> ·
+  <a href="docs/op_list.md">算子索引</a> ·
+  <a href="#gdn-example">PyTorch 示例</a> ·
+  <a href="#vllm-ascend">vLLM-Ascend</a> ·
+  <a href="#performance">性能测试</a>
+</p>
 
-## 🔥Latest News
+## 🚀 项目简介
 
-- [2026/09] torch_npu 解耦；新增算子：KDA 正反向（`recurrent_kda` / `chunk_kda_fwd`）、GDN 大融合（fused forward / backward finalize）。
+**FLA-NPU**（flash-linear-attention-npu）是面向昇腾 NPU 的高性能线性注意力算子库，由天津大学主导开发，与昇腾技术团队联合开源。项目提供 **Gated DeltaNet（GDN）** 和 **Kimi Delta Attention（KDA）** 等线性注意力的训练与推理算子，已接入 [vLLM-Ascend](#vllm-ascend)。
+
+## 🔥 Latest News
+
+- [2026/09] 完成与 `torch_npu` 的解耦，新增 KDA 递推与分块前向算子（`recurrent_kda` / `chunk_kda_fwd`）和 GDN 融合算子（fused forward / backward finalize）。
 - [2026/06] 发布 v26.6.0 预编译 wheel，覆盖 A2 / A3 / A5 目标，可在 [Release v26.6.0](https://github.com/flashserve/flash-linear-attention-npu/releases/tag/v26.6.0) 下载。
 - [2026/03] flash-linear-attention-npu 项目首次上线。
-
-## 🚀概述
-
-flash-linear-attention-npu 算子库由天津大学主导开发，是一个面向昇腾架构的高性能线性注意力算子库，对标 Flash-Linear-Attention 项目，旨在为昇腾平台提供高效的线性注意力计算实现。
-
-所有 AscendC 算子统一通过 Stable ABI 调用。wheel 声明 `torch>=2.7.1`、`torch_npu>=2.7.1` 运行时依赖；源码构建不自动安装框架，使用 `--no-deps` 安装 wheel 时也需自行准备与 CANN/Python 配套的 torch、torch_npu 和 triton-ascend。Stable launcher 构建仍需要 torch 的链接库；不需要 torchnpugen 或 legacy 扩展。依赖匹配关系与检查方式见下文 Step 1 / Step 2。
 
 <a id="quick-start"></a>
 
@@ -120,80 +118,54 @@ bash tests/atk/run_test_cpu.sh -op=<算子名> -npu_device_id=0
 
 `-op` 使用 `tests/atk` 下的测试工程目录名；算子工程名及 ATK 使用说明见 [算子概览](docs/op_list.md#atk-op-options)。
 
+## 🧩 算子与接口
+
+<a id="gdn-example"></a>
+
+- **GDN**　[分块前向](fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd/README.md) · [分块反向](fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd/README.md) · [递推解码](fla/ops/ascendc/gdn/recurrent_gdn/recurrent_gated_delta_rule/README.md) · [PyTorch 示例](examples/flash_gated_delta_rule.py)
+- **KDA**　[分块前向](fla/ops/ascendc/kda/chunk_kda_fwd/README.md) · [分块反向](fla/ops/ascendc/kda/chunk_kda_bwd/docs/api.md) · [递推解码](fla/ops/ascendc/kda/recurrent_kda/README.md) · [PyTorch 示例](examples/chunk_kda.py)
+
+[完整算子索引](docs/op_list.md) · [兼容与迁移指南](docs/兼容与迁移指南.md)
+
+<a id="vllm-ascend"></a>
+
+自 **vLLM-Ascend [v0.30.0 正式版](https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/community/versioning_policy.md#L24-L30)** 起，A2、A3 和 950DT 的[官方镜像](https://docs.vllm.ai/projects/ascend/en/latest/getting_started/installation.html)均预装 FLA-NPU。通过 pip 部署时，请参照[版本兼容表](https://docs.vllm.ai/projects/ascend/en/latest/community/versioning_policy.html)单独安装与机型匹配的算子包。
+
+<a id="performance"></a>
+
+## 📊 GDN 前向与反向性能
+
+- **分块前向（A5）**　将预处理、状态递推和输出计算融合为一次内核调用后，30 组配置相比分阶段执行加速 **1.19×–2.69×**。[前向测试记录](https://github.com/flashserve/flash-linear-attention-npu/pull/951)
+- **分块反向（A2、A5）**　在 BSND 和 TND 布局的 9 组用例中，省去 6 次转置后，完整反向耗时在 A2 上降低 **8.74%–29.97%**，在 A5 上降低 **12.64%–31.97%**。[反向测试记录](https://github.com/flashserve/flash-linear-attention-npu/pull/1315)
+
+<details>
+<summary>前向测试 · 6 种头数与 5 档序列长度</summary>
+
+在昇腾 A5（950PR）上，基线为 `chunk_size=64` 时三个阶段的设备耗时之和，融合实现使用 `chunk_size=32`。以 28 头、40K 序列为例，耗时从 5.76 ms 降至 2.18 ms，降低 62.1%。
+
+![GDN 分块前向在 30 组配置下的加速比与 40K 序列耗时](docs/images/gdn-a5-results.png)
+
+测试采用 BNSD 定长布局、MHA、`B=1`、`K=V=128`。融合输入的 Q、K、V 和 beta 为 BF16，g 为 FP32。设备耗时取自 MSProf 的 `Task Duration`。[ATK 测试用例](tests/atk/chunk_gated_delta_rule_fwd/chunk32/README.md)
+
+</details>
+
+<details>
+<summary>反向测试 · BSND 和 TND 布局的耗时降幅</summary>
+
+优化前，算子需要转置 Q、K、V，再将对应的 3 个梯度转回原布局。优化后，算子直接按原布局读写。[PR #1315](https://github.com/flashserve/flash-linear-attention-npu/pull/1315) 共测试 18 组用例。下图展示其中涉及这 6 次转置的全部 9 组，编号与原记录一致。
+
+![GDN 反向在 6 组 BSND 和 3 组 TND 用例下的耗时降幅](docs/images/gdn-backward-layouts.png)
+
+</details>
+
 <a id="developer-guide"></a>
 
-## 开发者指引
+## 🤝 贡献与反馈
 
-开发者相关操作（单独编译单算子、一键编包、增加新算子、确认 wheel 来自最新源码）按场景拆分为独立文档；测试单算子和端到端验证见上文 Step 3：
-
-- [开发者指南](docs/开发者指南.md)
-- [在线 / 离线使用与编译指南](docs/离线编译与使用指南.md)（直接使用 wheel、在线编译后离线二次编译、全离线编译）
-
-旧版本（v26.6.0 及更早）用户升级与兼容迁移见[兼容与迁移指南](docs/兼容与迁移指南.md)。
-
-## 维护文档
-
-- 算子介绍、API 索引及弃用备注见 [算子概览](docs/op_list.md)。
-- NPU CI 维护说明见 [`docs/Fla-npu仓CI部署教程.md`](docs/Fla-npu仓CI部署教程.md)。
-- 旧版本用户升级与兼容迁移见 [`docs/兼容与迁移指南.md`](docs/兼容与迁移指南.md)。
-- 开发者分场景指南见 [`docs/开发者指南.md`](docs/开发者指南.md)。
-
-## 🔍目录结构
-
-关键目录如下：
-
-```
-├── cmake                              # 项目工程编译目录
-├── common                             # 项目公共头文件和公共源码
-├── fla                                # 算子库核心包
-│   └── ops
-│       ├── ascendc                    # AscendC 算子实现
-│       │   ├── common                 # 公共模块（GroupedMatMul 等）
-│       │   └── gdn                    # GDN 算子
-│       │       ├── chunk_gdn_fwd      # 前向传播算子
-│       │       │   ├── chunk_fwd_h
-│       │       │   ├── chunk_fwd_o
-│       │       │   ├── chunk_gated_delta_rule_fwd_h
-│       │       │   └── recompute_w_u_fwd
-│       │       ├── chunk_gdn_bwd      # 反向传播算子
-│       │       │   ├── chunk_bwd_dqkwg
-│       │       │   ├── chunk_bwd_dv_local
-│       │       │   ├── chunk_gated_delta_rule_bwd_dhu
-│       │       │   ├── prepare_wy_repr_bwd_da
-│       │       │   └── prepare_wy_repr_bwd_full
-│       │       ├── gdn_preprocess     # 预处理算子
-│       │       │   └── causal_conv1d
-│       │       └── recurrent_gdn      # 推理算子
-│       │           └── recurrent_gated_delta_rule
-│       └── triton                     # Triton 算子实现
-├── torch_custom                       # 自定义PyTorch算子适配
-├── examples                           # 端到端算子开发和调用示例
-│   └── flash_gated_delta_rule.py      # 完整GDN接入调用示例
-├── scripts                            # 脚本目录，包含算子构建相关配置文件
-├── docs                               # 文档目录（兼容迁移指南、开发者指南等）
-├── tests                              # 测试工程目录
-├── gdn-verify.sh                      # GDN 一键验证脚本
-├── CMakeLists.txt
-├── README.md
-├── build.sh                           # 项目工程编译脚本
-├── install_deps.sh                    # 安装依赖包脚本
-├── CONTRIBUTING.md                    # 贡献指南
-├── SECURITY.md                        # 安全声明
-├── LICENSE                            # 仓库级许可证说明
-├── LICENSES                           # 许可证全文
-├── NOTICE                             # 来源与再分发说明
-└── requirements.txt                   # 本项目需要的第三方依赖包
-```
-
-## 📝相关信息
-
-- [算子概览与 API 索引](docs/op_list.md)
-- [贡献指南](CONTRIBUTING.md)
-- [样例实践](examples/README.md)
-- [安全声明](SECURITY.md)
-- [许可证](LICENSE)
-- [NOTICE](NOTICE)
-- [问题反馈](https://github.com/flashserve/flash-linear-attention-npu/issues)
+- **贡献代码**前请阅读[贡献指南](CONTRIBUTING.md)。新增算子可参考[开发者指南](docs/开发者指南.md)、[示例工程](examples/README.md)和 [PyTorch 适配层](torch_custom/fla_npu/README.md)。
+- **编译与安装**可参考[离线编译与使用指南](docs/离线编译与使用指南.md)和 [Wheel 增量安装指南](docs/Wheel增量安装指南.md)。
+- **维护仓库**请参阅[仓库规则](docs/repository-rules.md)和 [NPU CI 部署说明](docs/Fla-npu仓CI部署教程.md)。
+- **反馈问题**时，请在 [Issues](https://github.com/flashserve/flash-linear-attention-npu/issues) 中提供机型、软件版本、输入形状、数据类型和最小复现代码。安全问题请参阅[安全声明](SECURITY.md)。
 
 ## ⚖️许可证说明
 
