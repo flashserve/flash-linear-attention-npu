@@ -295,7 +295,7 @@ public:
         int64_t end = 0;
         ChunkFwdOCoreTaskRange(tiling_, coreIdx, coreNum, begin, end);
         for (int64_t task = begin; task < end;) {
-            const uint32_t chunk = static_cast<uint32_t>(task / tiling_.vNumHead);
+            const int64_t chunk = task / tiling_.vNumHead;
             const int64_t hvBegin = task % tiling_.vNumHead;
             const int64_t chunkRemain = tiling_.vNumHead - hvBegin;
             const int64_t hvEnd = hvBegin + (end - task < chunkRemain ? end - task : chunkRemain);
@@ -303,6 +303,7 @@ public:
             ChunkFwdOChunkLoc loc{};
             ChunkFwdOResolveChunkLoc(cuSeqlens_, chunkOffsets_, tiling_, chunk, loc);
             if (loc.chunkLen == 0U) {
+                // Match the AIC skip. An empty chunk produces no ROUND_DONE.
                 continue;
             }
 
@@ -311,6 +312,7 @@ public:
                 const uint32_t count = static_cast<uint32_t>(
                     remaining < tiling_.taskGroupSize ? remaining : tiling_.taskGroupSize);
                 for (uint32_t slot = 0; slot < count; ++slot) {
+                    // Only S1 reads gScratch. It can be refilled independently of the S5 output.
                     WaitFlag<HardEvent::V_MTE2>(gFree_[slot]);
                     LoadStage1G(loc, hvBase + slot, slot);
                     SetFlag<HardEvent::MTE2_V>(gReady_[slot]);
@@ -349,6 +351,7 @@ public:
                         static_cast<uint32_t>((tiling_.vNumHead - 1) * vDim * sizeof(bfloat16_t)), 0};
                     DataCopyPad(oGm_[ChunkFwdOOOffset(tiling_, loc, hvBase + slot)], out, params);
                 }
+                // One notification after the last output transfer, including partial packs.
                 AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(CHUNK_FWD_O_ROUND_DONE);
             }
         }

@@ -53,7 +53,7 @@ public:
     static constexpr uint32_t kV = static_cast<uint32_t>(CHUNK_FWD_O_A6_V);
     static constexpr uint32_t kL0BufferCount = CHUNK_FWD_O_L0_BUFFER_COUNT;
     static constexpr uint32_t kL1ResidentHeadCount = CHUNK_FWD_O_L1_RESIDENT_HEAD_COUNT;
-    static constexpr uint32_t kL1EventCount = 2U * kL1ResidentHeadCount;
+    static constexpr uint32_t kL1EventCount = CHUNK_FWD_O_L1_EVENT_COUNT;
     static constexpr TEventID kL1EventBase = 0;
 
     __aicore__ inline ChunkFwdOA6CubeProcess(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR h, GM_ADDR g,
@@ -77,6 +77,8 @@ public:
         hGm_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         if ASCEND_IS_AIC {
             SetLoadDataPaddingValue<Element>(static_cast<Element>(0));
+            // Each AIC owns its free events, including when a core boundary splits one HK.
+            // The first local load consumes free, the last local MTE1 read returns it.
             for (uint32_t eventIdx = 0; eventIdx < kL1EventCount; ++eventIdx) {
                 SetFlag<HardEvent::MTE1_MTE2>(L1Event(eventIdx));
             }
@@ -98,7 +100,7 @@ public:
         ChunkFwdOCoreTaskRange(tiling_, coreIdx, coreNum, begin, end);
         bool stage5GroupPending = false;
         for (int64_t task = begin; task < end;) {
-            const uint32_t chunk = static_cast<uint32_t>(task / tiling_.vNumHead);
+            const int64_t chunk = task / tiling_.vNumHead;
             const int64_t hvBegin = task % tiling_.vNumHead;
             const int64_t chunkRemain = tiling_.vNumHead - hvBegin;
             const int64_t hvEnd = hvBegin + (end - task < chunkRemain ? end - task : chunkRemain);
@@ -106,6 +108,7 @@ public:
             ChunkFwdOChunkLoc loc{};
             ChunkFwdOResolveChunkLoc(cuSeqlens_, chunkOffsets_, tiling_, chunk, loc);
             if (loc.chunkLen == 0U) {
+                // No pack on either side. Keep the previous ROUND_DONE pending until S2 or exit.
                 continue;
             }
 
@@ -133,7 +136,7 @@ public:
                     // transfer can overlap the current head's L1-to-L0/MMAD work.
                     const uint32_t mActual = static_cast<uint32_t>(loc.chunkLen);
                     for (uint32_t loadHead = 0U; loadHead < count; ++loadHead) {
-                        const TEventID vEvent = L1Event(kL1ResidentHeadCount + loadHead);
+                        const TEventID vEvent = L1Event(CHUNK_FWD_O_L1_HV_EVENT_BASE + loadHead);
                         const int64_t vOffset = ChunkFwdOVOOffset(tiling_, loc, hvBase + loadHead);
                         auto layoutVGm = tla::MakeLayout<Element, LayoutRM>(kBt, kV);
                         auto tensorVGm = tla::MakeTensor(vGm_[vOffset], layoutVGm, Catlass::Arch::PositionGM{});
@@ -212,7 +215,7 @@ private:
     __aicore__ inline void ProcessStage4Head(const ChunkFwdOChunkLoc &loc, uint32_t localSlot)
     {
         const uint32_t mActual = static_cast<uint32_t>(loc.chunkLen);
-        const TEventID vEvent = L1Event(kL1ResidentHeadCount + localSlot);
+        const TEventID vEvent = L1Event(CHUNK_FWD_O_L1_HV_EVENT_BASE + localSlot);
 
         // A-prime and V are already resident in L1.
         using LayoutTagL1A = typename TileCopyAV::LayoutTagL1A;
@@ -318,7 +321,7 @@ private:
         // Consecutive HKs in a pack use distinct slots. The same HK keeps its slot across packs.
         const uint32_t qkL1Slot = static_cast<uint32_t>(hk % kL1ResidentHeadCount);
         const TEventID qkEvent = L1Event(qkL1Slot);
-        const TEventID hEvent = L1Event(kL1ResidentHeadCount + localSlot);
+        const TEventID hEvent = L1Event(CHUNK_FWD_O_L1_HV_EVENT_BASE + localSlot);
 
         // Load once per (chunk, hk) on this core.
         if (loadQK) {
