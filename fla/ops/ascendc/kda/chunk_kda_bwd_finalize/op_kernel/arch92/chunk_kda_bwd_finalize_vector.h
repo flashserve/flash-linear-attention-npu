@@ -70,11 +70,6 @@ __aicore__ inline void ReleaseShared(VectorContext &ctx)
     AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(ctx.sharedMte2Free_);
     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ctx.sharedVFree_);
 }
-__aicore__ inline void InputReady(VectorContext &ctx, uint32_t owner)
-{
-    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ctx.mte2ToV_[owner]);
-    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ctx.mte2ToV_[owner]);
-}
 __aicore__ inline void OutputReady(VectorContext &ctx, uint32_t owner)
 {
     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ctx.vToMte3_[owner]);
@@ -240,13 +235,16 @@ __aicore__ inline void VectorStage3(VectorContext &ctx, const FinalizeChunkInfo 
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ctx.mte2ToV_[1]);
 
     // Prefetch Band 0's dAqk into kLocalRawD [128,144) KiB (disjoint from
-    // Stage3's kZb [112,128) KiB and VectorTzaResidual [0,24) KiB) so its MTE2
-    // overlaps with FinalizeStage2VF, VectorTzaResidual, and Cube Stage4/6.
+    // Stage3's kZb [112,128) KiB and VectorTzaResidual [0,24) KiB) on
+    // mte2ToV_[owner], NOT mte2ToV_[1]: PIPE_MTE2 is already ordered after
+    // VectorStage1's WaitFlag(mte2ToV_[owner]) via AcquireShared(MTE3_MTE2),
+    // whereas PIPE_V may not yet have consumed VectorStage1's mte2ToV_[1]
+    // while blocked on CrossCoreWaitFlag(ZW_READY).
     auto dAqkFp32 = UbBytes(ctx, kLocalRawD).ReinterpretCast<float>();
     const int64_t matrixToken = FinalizeTokenOffset(*ctx.tiling_, chunk, head, KDA_FINALIZE_CHUNK);
     const uint32_t matrixElems = static_cast<uint32_t>(chunk.validRows) * KDA_FINALIZE_CHUNK;
     AscendC::DataCopy(dAqkFp32, ctx.dAqk_[matrixToken], matrixElems);
-    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ctx.mte2ToV_[1]);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ctx.mte2ToV_[owner]);
 
     FinalizeStage2VF(
         reinterpret_cast<__ubuf__ bfloat16_t *>(zBNd.GetPhyAddr()), reinterpret_cast<__ubuf__ float *>(zV.GetPhyAddr()),
@@ -296,8 +294,8 @@ __aicore__ inline void VectorStage7(VectorContext &ctx, const FinalizeChunkInfo 
     auto beta = UbBytes(ctx, HeadBase(owner) + kBeta).ReinterpretCast<DTYPE_BETA>();
     auto dAqkFp32 = UbBytes(ctx, kLocalRawD).ReinterpretCast<float>();
     if (rowBegin == 0) {
-        // dAqkFp32 was prefetched in VectorStage3 into kLocalRawD.
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ctx.mte2ToV_[1]);
+        // dAqkFp32 was prefetched in VectorStage3 into kLocalRawD on mte2ToV_[owner].
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ctx.mte2ToV_[owner]);
     }
     auto center = UbBytes(ctx, HeadBase(owner) + kCenter).ReinterpretCast<float>();
     auto bandExpPos = UbBytes(ctx, kBandExpPos).ReinterpretCast<float>();

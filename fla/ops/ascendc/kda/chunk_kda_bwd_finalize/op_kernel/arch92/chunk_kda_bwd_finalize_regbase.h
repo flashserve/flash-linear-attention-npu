@@ -758,6 +758,7 @@ __simd_vf__ inline void FinalizeStage5VF(__ubuf__ FinalizeLocalType *dAkkNd, __u
                                          __ubuf__ float *bandExpPos, __ubuf__ float *bandExpNeg, uint16_t validRows,
                                          uint16_t rowBegin, uint16_t rowEnd)
 {
+    LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
     MaskReg fpMask = FinalizeMask<float, 64>();
     MaskReg bfMask = FinalizeMask<half, 128>();
     RegTensor<float> zero;
