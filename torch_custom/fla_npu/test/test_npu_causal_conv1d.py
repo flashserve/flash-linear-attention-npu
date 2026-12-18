@@ -476,6 +476,266 @@ class TestCausalConv1d(unittest.TestCase):
         self.assertTensorClose(y, y_ref)
         self.assertTensorClose(conv_states, ref_conv_states_to_op(conv_states_ref))
 
+    def test_causal_conv1d_update_large_dim_null_block_matches_cpu_golden(self):
+        batch, dim, width, state_len, lines = 4, 8192, 2, 1, 6
+        cache_indices = [5, 0, 2, 4]
+        generator = torch.Generator().manual_seed(20260817)
+        x = (torch.randn(batch, dim, generator=generator) * 2).to(torch.bfloat16)
+        weight_op = (torch.randn(width, dim, generator=generator) * 0.3).to(
+            torch.bfloat16
+        )
+        conv_states = (torch.randn(lines, state_len, dim, generator=generator) * 2).to(
+            torch.bfloat16
+        )
+        conv_states = conv_states.npu()
+        x_npu = x.npu()
+        weight_npu = weight_op.npu()
+        conv_states_ref = op_conv_states_to_ref(conv_states)
+        weight_ref = op_weight_to_ref(weight_op)
+        x_ref = x.float()
+        state_indices = torch.tensor(
+            cache_indices, dtype=torch.int32, device=x_npu.device
+        )
+
+        expected = torch.zeros_like(x_ref)
+        for seq_idx, cache_idx in enumerate(cache_indices):
+            if cache_idx == 0:
+                continue
+            expected[seq_idx : seq_idx + 1] = causal_conv1d_update_ref(
+                x_ref[seq_idx : seq_idx + 1],
+                conv_states_ref[cache_idx : cache_idx + 1],
+                weight_ref,
+                bias=None,
+                activation=None,
+                cache_seqlens=None,
+            )
+        conv_states_expected = ref_conv_states_to_op(conv_states_ref)
+        conv_states_dut = conv_states.clone()
+        weight_before = weight_npu.clone()
+
+        y = ascendc_ops.causal_conv1d_update(
+            x_npu.clone(),
+            conv_states_dut,
+            weight_npu,
+            None,
+            None,
+            state_indices,
+            None,
+            None,
+            1,
+        )
+        torch.npu.synchronize()
+
+        for seq_idx in (0, 2, 3):
+            self.assertTensorClose(
+                y[seq_idx : seq_idx + 1],
+                expected[seq_idx : seq_idx + 1],
+                rtol=1e-1,
+                atol=2e-1,
+            )
+        self.assertTensorClose(
+            conv_states_dut, conv_states_expected, rtol=1e-1, atol=2e-1
+        )
+        self.assertTrue(torch.equal(weight_npu, weight_before))
+
+    def test_causal_conv1d_rejects_negative_null_block(self):
+        dim, width = 16, 4
+        x = make_tensor((2, dim), start=1.0)
+        weight_op = make_tensor((width, dim), start=101.0)
+        conv_states = make_tensor((2, width - 1, dim), start=301.0)
+        state_indices = torch.tensor([0, 1], dtype=torch.int32, device=x.device)
+
+        for bad_null_block in (-2, -3):
+            with self.assertRaisesRegex(RuntimeError, "nullBlockId"):
+                ascendc_ops.causal_conv1d_update(
+                    x.clone(),
+                    conv_states.clone(),
+                    weight_op,
+                    None,
+                    None,
+                    state_indices,
+                    None,
+                    None,
+                    -1,
+                    null_block_id=bad_null_block,
+                )
+
+        x_varlen = make_tensor((4, dim), start=1.0)
+        query_start_loc = torch.tensor([0, 4], dtype=torch.int32, device=x.device)
+        cache_indices = torch.tensor([1], dtype=torch.int32, device=x.device)
+        has_initial_state = torch.tensor([True], dtype=torch.bool, device=x.device)
+        with self.assertRaisesRegex(RuntimeError, "nullBlockId"):
+            ascendc_ops.causal_conv1d_fn(
+                x_varlen,
+                weight_op,
+                None,
+                conv_states,
+                query_start_loc,
+                cache_indices=cache_indices,
+                has_initial_state=has_initial_state,
+                null_block_id=-2,
+            )
+
+    def test_causal_conv1d_update_null_block_semantics(self):
+        dim, width = 16, 4
+        x = make_tensor((2, dim), start=1.0)
+        weight_op = make_tensor((width, dim), start=101.0)
+        conv_states = make_tensor((2, width - 1, dim), start=301.0)
+        weight_ref = op_weight_to_ref(weight_op)
+        x_ref = x.detach().cpu().float()
+
+        # The vLLM default null_block_id=0 must reject -1 as out of range on
+        # host metadata instead of treating it as a pad sentinel.
+        with self.assertRaisesRegex(RuntimeError, "cacheIndices"):
+            ascendc_ops.causal_conv1d_update(
+                x.clone(),
+                conv_states.clone(),
+                weight_op,
+                None,
+                None,
+                None,
+                None,
+                None,
+                -1,
+                conv_state_indices_cpu=[1, -1],
+            )
+
+        # Host metadata path accepts a non-negative null-block sentinel and
+        # skips the matching row.
+        conv_states_3 = make_tensor((3, width - 1, dim), start=301.0)
+        conv_states_ref = op_conv_states_to_ref(conv_states_3)
+        conv_states_dut = conv_states_3.clone()
+        y = ascendc_ops.causal_conv1d_update(
+            x.clone(),
+            conv_states_dut,
+            weight_op,
+            None,
+            None,
+            None,
+            None,
+            None,
+            -1,
+            null_block_id=2,
+            conv_state_indices_cpu=[1, 2],
+        )
+        torch.npu.synchronize()
+        expected_seq0 = causal_conv1d_update_ref(
+            x_ref[0:1],
+            conv_states_ref[1:2],
+            weight_ref,
+            bias=None,
+            activation=None,
+            cache_seqlens=None,
+        )
+        self.assertTensorClose(
+            y[0:1], expected_seq0, rtol=1e-1, atol=2e-1
+        )
+        self.assertTensorClose(
+            conv_states_dut,
+            ref_conv_states_to_op(conv_states_ref),
+            rtol=1e-1,
+            atol=2e-1,
+        )
+
+        # null_block_id=None disables null-block filtering so state line 0 runs.
+        conv_states_ref = op_conv_states_to_ref(conv_states)
+        conv_states_dut = conv_states.clone()
+        state_indices = torch.tensor([0, 1], dtype=torch.int32, device=x.device)
+        y = ascendc_ops.causal_conv1d_update(
+            x.clone(),
+            conv_states_dut,
+            weight_op,
+            None,
+            None,
+            state_indices,
+            None,
+            None,
+            -1,
+            null_block_id=None,
+        )
+        torch.npu.synchronize()
+        expected = causal_conv1d_update_ref(
+            x_ref,
+            conv_states_ref,
+            weight_ref,
+            bias=None,
+            activation=None,
+            cache_seqlens=None,
+        )
+        self.assertTensorClose(y, expected, rtol=1e-1, atol=2e-1)
+        self.assertTensorClose(
+            conv_states_dut,
+            ref_conv_states_to_op(conv_states_ref),
+            rtol=1e-1,
+            atol=2e-1,
+        )
+
+        # -1 is the disabled sentinel, so explicit null_block_id=-1 behaves
+        # like None and processes state line 0.
+        conv_states_ref = op_conv_states_to_ref(conv_states)
+        conv_states_dut = conv_states.clone()
+        y = ascendc_ops.causal_conv1d_update(
+            x.clone(),
+            conv_states_dut,
+            weight_op,
+            None,
+            None,
+            state_indices,
+            None,
+            None,
+            -1,
+            null_block_id=-1,
+        )
+        torch.npu.synchronize()
+        expected = causal_conv1d_update_ref(
+            x_ref,
+            conv_states_ref,
+            weight_ref,
+            bias=None,
+            activation=None,
+            cache_seqlens=None,
+        )
+        self.assertTensorClose(y, expected, rtol=1e-1, atol=2e-1)
+        self.assertTensorClose(
+            conv_states_dut,
+            ref_conv_states_to_op(conv_states_ref),
+            rtol=1e-1,
+            atol=2e-1,
+        )
+
+        # The default null_block_id=0 still skips state line 0.
+        conv_states_ref = op_conv_states_to_ref(conv_states)
+        conv_states_dut = conv_states.clone()
+        y = ascendc_ops.causal_conv1d_update(
+            x.clone(),
+            conv_states_dut,
+            weight_op,
+            None,
+            None,
+            state_indices,
+            None,
+            None,
+            -1,
+        )
+        torch.npu.synchronize()
+        expected_seq1 = causal_conv1d_update_ref(
+            x_ref[1:2],
+            conv_states_ref[1:2],
+            weight_ref,
+            bias=None,
+            activation=None,
+            cache_seqlens=None,
+        )
+        self.assertTensorClose(
+            y[1:2], expected_seq1, rtol=1e-1, atol=2e-1
+        )
+        self.assertTensorClose(
+            conv_states_dut,
+            ref_conv_states_to_op(conv_states_ref),
+            rtol=1e-1,
+            atol=2e-1,
+        )
+
     def test_vllm_style_varlen_update_uses_max_query_len(self):
         dim, width, total_tokens = 16, 3, 5
         x = make_tensor((total_tokens, dim), start=1.0)
