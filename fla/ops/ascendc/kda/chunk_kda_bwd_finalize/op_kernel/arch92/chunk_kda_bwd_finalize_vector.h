@@ -185,6 +185,7 @@ __aicore__ inline void VectorStage1(VectorContext &ctx, const FinalizeChunkInfo 
     auto dhUb = UbBytes(ctx, kPreDh).ReinterpretCast<bfloat16_t>();
     auto kENd = UbBytes(ctx, kPreKeHi).ReinterpretCast<bfloat16_t>();
     auto rH = UbBytes(ctx, HeadBase(owner) + kRh).ReinterpretCast<float>();
+    auto exp2G = UbBytes(ctx, kExp2G).ReinterpretCast<float>();
     auto lowNd = UbBytes(ctx, kPreKeLo).ReinterpretCast<bfloat16_t>();
 
     const int64_t token = FinalizeTokenOffset(*ctx.tiling_, chunk, head, KDA_FINALIZE_DIM);
@@ -198,7 +199,9 @@ __aicore__ inline void VectorStage1(VectorContext &ctx, const FinalizeChunkInfo 
     FinalizeStage0VF(
         reinterpret_cast<__ubuf__ bfloat16_t *>(kENd.GetPhyAddr()),
         reinterpret_cast<__ubuf__ bfloat16_t *>(lowNd.GetPhyAddr()),
-        reinterpret_cast<__ubuf__ float *>(rH.GetPhyAddr()), reinterpret_cast<__ubuf__ bfloat16_t *>(kUb.GetPhyAddr()),
+        reinterpret_cast<__ubuf__ float *>(rH.GetPhyAddr()),
+        reinterpret_cast<__ubuf__ float *>(exp2G.GetPhyAddr()),
+        reinterpret_cast<__ubuf__ bfloat16_t *>(kUb.GetPhyAddr()),
         reinterpret_cast<__ubuf__ float *>(gkUb.GetPhyAddr()),
         reinterpret_cast<__ubuf__ bfloat16_t *>(hUb.GetPhyAddr()),
         reinterpret_cast<__ubuf__ bfloat16_t *>(dhUb.GetPhyAddr()), static_cast<uint16_t>(chunk.validRows));
@@ -286,6 +289,8 @@ __aicore__ inline void VectorStage7(VectorContext &ctx, const FinalizeChunkInfo 
 
     InputReady(ctx, owner);
     auto center = UbBytes(ctx, HeadBase(owner) + kCenter).ReinterpretCast<float>();
+    auto bandExpPos = UbBytes(ctx, kBandExpPos).ReinterpretCast<float>();
+    auto bandExpNeg = UbBytes(ctx, kBandExpNeg).ReinterpretCast<float>();
     const uint32_t rowEnd = FinalizeMin(rowBegin + KDA_FINALIZE_INTRA_ROWS, chunk.validRows);
     FinalizeIntraCenterVF(reinterpret_cast<__ubuf__ float *>(g.GetPhyAddr()) + rowBegin * 128,
                           reinterpret_cast<__ubuf__ float *>(center.GetPhyAddr()), rowEnd - rowBegin);
@@ -301,8 +306,11 @@ __aicore__ inline void VectorStage7(VectorContext &ctx, const FinalizeChunkInfo 
                      reinterpret_cast<__ubuf__ bfloat16_t *>(k.GetPhyAddr()),
                      reinterpret_cast<__ubuf__ float *>(g.GetPhyAddr()),
                      reinterpret_cast<__ubuf__ DTYPE_BETA *>(beta.GetPhyAddr()),
-                     reinterpret_cast<__ubuf__ float *>(center.GetPhyAddr()), static_cast<uint16_t>(chunk.validRows),
-                     rowBegin, rowEnd);
+                     reinterpret_cast<__ubuf__ float *>(center.GetPhyAddr()),
+                     reinterpret_cast<__ubuf__ float *>(bandExpPos.GetPhyAddr()),
+                     reinterpret_cast<__ubuf__ float *>(bandExpNeg.GetPhyAddr()),
+                     static_cast<uint16_t>(chunk.validRows), static_cast<uint16_t>(rowBegin),
+                     static_cast<uint16_t>(rowEnd));
     if (chunk.validRows < KDA_FINALIZE_CHUNK) {
         FinalizeStage5TailVF(reinterpret_cast<__ubuf__ FinalizeLocalType *>(dAqkNd.GetPhyAddr()),
                              reinterpret_cast<__ubuf__ FinalizeLocalType *>(dAkkNd.GetPhyAddr()),
@@ -340,11 +348,9 @@ __aicore__ inline void VectorStage5(VectorContext &ctx, const FinalizeChunkInfo 
 
     auto dkState = UbBytes(ctx, kDkBase).ReinterpretCast<float>();
     auto dqRaw = UbBytes(ctx, kDqBase).ReinterpretCast<float>();
-    // Band-local exp(g) handoff from Stage3 to Stage4. Must not alias
-    // ResultBase(0) [0,32) KiB (kLocalD) because Cube Stage8 writes [dq; left]
-    // there concurrently after DQ_LOCAL_FREE; kStage3ExpG [32,48) KiB is free
-    // after AcquireShared() once VectorStage7 finishes copying kLocalKn to L1.
-    auto expG = UbBytes(ctx, kStage3ExpG).ReinterpretCast<float>();
+    // Full-chunk exp2(g) cached by Stage0 in unused HeadBase(1) [256,288) KiB,
+    // disjoint from Cube Stage8's ResultBase(0) [0,32) KiB.
+    auto exp2G = UbBytes(ctx, kExp2G).ReinterpretCast<float>();
 
     auto dvb = UbBytes(ctx, kBaseX).ReinterpretCast<float>();
     auto v = UbBytes(ctx, RightBase(owner)).ReinterpretCast<bfloat16_t>();
@@ -352,7 +358,9 @@ __aicore__ inline void VectorStage5(VectorContext &ctx, const FinalizeChunkInfo 
     auto q = UbBytes(ctx, HeadBase(owner) + kHeadQ).ReinterpretCast<bfloat16_t>();
     auto k = UbBytes(ctx, HeadBase(owner) + kHeadK).ReinterpretCast<bfloat16_t>();
     auto g = UbBytes(ctx, HeadBase(owner) + kHeadG).ReinterpretCast<float>();
-    auto gkLast = g[static_cast<uint32_t>(chunk.validRows - 1) * KDA_FINALIZE_DIM];
+    const uint32_t lastRowOffset = static_cast<uint32_t>(chunk.validRows - 1) * KDA_FINALIZE_DIM;
+    auto gkLast = g[lastRowOffset];
+    auto expGLast = exp2G[lastRowOffset];
     auto beta = UbBytes(ctx, HeadBase(owner) + kBeta).ReinterpretCast<DTYPE_BETA>();
     auto rH = UbBytes(ctx, HeadBase(owner) + kRh).ReinterpretCast<float>();
     auto gateState = UbBytes(ctx, HeadBase(owner) + kGateState).ReinterpretCast<float>();
@@ -371,7 +379,7 @@ __aicore__ inline void VectorStage5(VectorContext &ctx, const FinalizeChunkInfo 
         reinterpret_cast<__ubuf__ float *>(dkState.GetPhyAddr()), reinterpret_cast<__ubuf__ float *>(dvb.GetPhyAddr()),
         reinterpret_cast<__ubuf__ bfloat16_t *>(dv.GetPhyAddr()),
         reinterpret_cast<__ubuf__ float *>(dbV.GetPhyAddr()), reinterpret_cast<__ubuf__ float *>(dqRaw.GetPhyAddr()),
-        reinterpret_cast<__ubuf__ float *>(expG.GetPhyAddr()),
+        reinterpret_cast<__ubuf__ float *>(exp2G[offset].GetPhyAddr()),
         reinterpret_cast<__ubuf__ float *>(g[offset].GetPhyAddr()),
         reinterpret_cast<__ubuf__ bfloat16_t *>(v.GetPhyAddr()),
         reinterpret_cast<__ubuf__ DTYPE_BETA *>(beta[rowBegin].GetPhyAddr()),
@@ -394,13 +402,13 @@ __aicore__ inline void VectorStage5(VectorContext &ctx, const FinalizeChunkInfo 
                      reinterpret_cast<__ubuf__ float *>(dqRaw.GetPhyAddr()),
                      reinterpret_cast<__ubuf__ float *>(dvb.GetPhyAddr()),
                      reinterpret_cast<__ubuf__ float *>(dg[offset].GetPhyAddr()),
-                     reinterpret_cast<__ubuf__ float *>(expG.GetPhyAddr()),
+                     reinterpret_cast<__ubuf__ float *>(exp2G[offset].GetPhyAddr()),
                      reinterpret_cast<__ubuf__ bfloat16_t *>(q[offset].GetPhyAddr()),
                      reinterpret_cast<__ubuf__ bfloat16_t *>(k[offset].GetPhyAddr()),
                      reinterpret_cast<__ubuf__ DTYPE_BETA *>(beta[rowBegin].GetPhyAddr()),
                      reinterpret_cast<__ubuf__ float *>(gateState.GetPhyAddr()),
                      reinterpret_cast<__ubuf__ float *>(dbV.GetPhyAddr()),
-                     reinterpret_cast<__ubuf__ float *>(gkLast.GetPhyAddr()),
+                     reinterpret_cast<__ubuf__ float *>(expGLast.GetPhyAddr()),
                      reinterpret_cast<__ubuf__ float *>(rH.GetPhyAddr()), static_cast<uint16_t>(chunk.validRows),
                      static_cast<uint16_t>(rowBegin), static_cast<uint16_t>(rows));
 }
@@ -409,7 +417,6 @@ __aicore__ inline void VectorStage9And11(VectorContext &ctx, const FinalizeChunk
                                          uint32_t owner, uint32_t rowBegin)
 {
     const uint32_t rows = FinalizeMin(KDA_FINALIZE_INTRA_ROWS, chunk.validRows - rowBegin);
-    const uint32_t elems = rows * KDA_FINALIZE_DIM;
     const uint32_t offset = rowBegin * KDA_FINALIZE_DIM;
     const int64_t token = FinalizeTokenOffset(*ctx.tiling_, chunk, head, KDA_FINALIZE_DIM) + offset;
     auto result = UbBytes(ctx, ResultBase(owner)).ReinterpretCast<float>();
@@ -422,58 +429,86 @@ __aicore__ inline void VectorStage9And11(VectorContext &ctx, const FinalizeChunk
     auto dkBase = UbBytes(ctx, kDkBase).ReinterpretCast<float>();
 
     auto dqOut = UbBytes(ctx, ResultBase(owner)).ReinterpretCast<bfloat16_t>();
-    auto dkOut = UbBytes(ctx, RightBase(owner)).ReinterpretCast<bfloat16_t>();
+    auto dkOut = UbBytes(ctx, kDkOut).ReinterpretCast<bfloat16_t>();
 
-    auto g = UbBytes(ctx, HeadBase(owner) + kHeadG).ReinterpretCast<float>()[offset];
-    auto center = UbBytes(ctx, HeadBase(owner) + kCenter).ReinterpretCast<float>();
-    auto bandExp = UbBytes(ctx, kBaseX).ReinterpretCast<float>();
+    auto bandExpPos = UbBytes(ctx, kBandExpPos).ReinterpretCast<float>();
+    auto bandExpNeg = UbBytes(ctx, kBandExpNeg).ReinterpretCast<float>();
     auto q = UbBytes(ctx, HeadBase(owner) + kHeadQ).ReinterpretCast<bfloat16_t>()[offset];
     auto k = UbBytes(ctx, HeadBase(owner) + kHeadK).ReinterpretCast<bfloat16_t>()[offset];
     auto beta = UbBytes(ctx, HeadBase(owner) + kBeta).ReinterpretCast<DTYPE_BETA>()[rowBegin];
     auto diagonal = UbBytes(ctx, HeadBase(owner) + kDiagonal).ReinterpretCast<float>()[rowBegin];
     auto dbBase = UbBytes(ctx, HeadBase(owner) + kDbBase).ReinterpretCast<float>();
-    auto dbDelta = UbBytes(ctx, HeadBase(owner) + kDbDelta).ReinterpretCast<float>();
     auto qRstd = UbBytes(ctx, HeadBase(owner) + kQrstd).ReinterpretCast<float>();
     auto kRstd = UbBytes(ctx, HeadBase(owner) + kKrstd).ReinterpretCast<float>();
     auto dbOut = UbBytes(ctx, HeadBase(owner) + kDbOut).ReinterpretCast<DTYPE_BETA>();
     const AscendC::DataCopyExtParams scalarCopy{1, static_cast<uint32_t>(rows * sizeof(float)), 0, 0, 0};
     const AscendC::DataCopyPadExtParams<float> scalarPad{false, 0, 0, 0.0f};
-    if (ctx.tiling_->hasQkL2Norm != 0U) {
+    const bool hasNorm = ctx.tiling_->hasQkL2Norm != 0U;
+    if (hasNorm) {
         AscendC::DataCopyPad(qRstd, ctx.qRstd_[token / KDA_FINALIZE_DIM], scalarCopy, scalarPad);
         AscendC::DataCopyPad(kRstd, ctx.kRstd_[token / KDA_FINALIZE_DIM], scalarCopy, scalarPad);
     }
     AscendC::CrossCoreWaitFlag<KDA_FINALIZE_CROSS_MODE, PIPE_V>(KDA_FINALIZE_DQ_LOCAL_READY_BASE + owner);
     InputReady(ctx, owner);
-    FinalizeStage7VF(
-        reinterpret_cast<__ubuf__ bfloat16_t *>(dqOut.GetPhyAddr()),
-        reinterpret_cast<__ubuf__ float *>(dg[offset].GetPhyAddr()),
-        reinterpret_cast<__ubuf__ float *>(result.GetPhyAddr()),
-        reinterpret_cast<__ubuf__ float *>(dqBase.GetPhyAddr()), reinterpret_cast<__ubuf__ float *>(g.GetPhyAddr()),
-        reinterpret_cast<__ubuf__ float *>(center.GetPhyAddr()),
-        reinterpret_cast<__ubuf__ bfloat16_t *>(q.GetPhyAddr()), reinterpret_cast<__ubuf__ float *>(qRstd.GetPhyAddr()),
-        ctx.tiling_->hasQkL2Norm, rows, reinterpret_cast<__ubuf__ float *>(diagonal.GetPhyAddr()),
-        reinterpret_cast<__ubuf__ bfloat16_t *>(k.GetPhyAddr()),
-        reinterpret_cast<__ubuf__ float *>(bandExp.GetPhyAddr()));
+    if (hasNorm) {
+        FinalizeStage7VF<true>(
+            reinterpret_cast<__ubuf__ bfloat16_t *>(dqOut.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(dg[offset].GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(result.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(dqBase.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(bandExpPos.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ bfloat16_t *>(q.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(qRstd.GetPhyAddr()), static_cast<uint16_t>(rows),
+            reinterpret_cast<__ubuf__ float *>(diagonal.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ bfloat16_t *>(k.GetPhyAddr()));
+    } else {
+        FinalizeStage7VF<false>(
+            reinterpret_cast<__ubuf__ bfloat16_t *>(dqOut.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(dg[offset].GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(result.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(dqBase.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(bandExpPos.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ bfloat16_t *>(q.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(qRstd.GetPhyAddr()), static_cast<uint16_t>(rows),
+            reinterpret_cast<__ubuf__ float *>(diagonal.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ bfloat16_t *>(k.GetPhyAddr()));
+    }
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ctx.ownerEgress_[owner]);
     AscendC::CrossCoreSetFlag<KDA_FINALIZE_CROSS_MODE, PIPE_V>(KDA_FINALIZE_KE_READY_BASE + owner);
     AscendC::CrossCoreWaitFlag<KDA_FINALIZE_CROSS_MODE, PIPE_V>(KDA_FINALIZE_ZW_READY_BASE + owner);
-    FinalizeStage9VF(reinterpret_cast<__ubuf__ float *>(left.GetPhyAddr()),
-                     reinterpret_cast<__ubuf__ float *>(right.GetPhyAddr()),
-                     reinterpret_cast<__ubuf__ float *>(dbDelta.GetPhyAddr()),
-                     reinterpret_cast<__ubuf__ float *>(dg[offset].GetPhyAddr()),
-                     reinterpret_cast<__ubuf__ float *>(bandExp.GetPhyAddr()),
-                     reinterpret_cast<__ubuf__ bfloat16_t *>(k.GetPhyAddr()),
-                     reinterpret_cast<__ubuf__ DTYPE_BETA *>(beta.GetPhyAddr()), rows,
-                     reinterpret_cast<__ubuf__ float *>(diagonal.GetPhyAddr()),
-                     reinterpret_cast<__ubuf__ bfloat16_t *>(q.GetPhyAddr()));
-    FinalizeStage10VF(reinterpret_cast<__ubuf__ bfloat16_t *>(dkOut.GetPhyAddr()),
-                      reinterpret_cast<__ubuf__ DTYPE_BETA *>(dbOut.GetPhyAddr()),
-                      reinterpret_cast<__ubuf__ float *>(left.GetPhyAddr()),
-                      reinterpret_cast<__ubuf__ float *>(dkBase.GetPhyAddr()),
-                      reinterpret_cast<__ubuf__ float *>(dbDelta.GetPhyAddr()),
-                      reinterpret_cast<__ubuf__ float *>(dbBase.GetPhyAddr()),
-                      reinterpret_cast<__ubuf__ bfloat16_t *>(k.GetPhyAddr()),
-                      reinterpret_cast<__ubuf__ float *>(kRstd.GetPhyAddr()), ctx.tiling_->hasQkL2Norm, rows);
+    if (hasNorm) {
+        FinalizeStage9And10VF<DTYPE_BETA, true>(
+            reinterpret_cast<__ubuf__ bfloat16_t *>(dkOut.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ DTYPE_BETA *>(dbOut.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(left.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(right.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(dkBase.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(dbBase.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(dg[offset].GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(bandExpPos.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(bandExpNeg.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ bfloat16_t *>(k.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ DTYPE_BETA *>(beta.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(kRstd.GetPhyAddr()), static_cast<uint16_t>(rows),
+            reinterpret_cast<__ubuf__ float *>(diagonal.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ bfloat16_t *>(q.GetPhyAddr()));
+    } else {
+        FinalizeStage9And10VF<DTYPE_BETA, false>(
+            reinterpret_cast<__ubuf__ bfloat16_t *>(dkOut.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ DTYPE_BETA *>(dbOut.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(left.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(right.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(dkBase.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(dbBase.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(dg[offset].GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(bandExpPos.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(bandExpNeg.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ bfloat16_t *>(k.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ DTYPE_BETA *>(beta.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float *>(kRstd.GetPhyAddr()), static_cast<uint16_t>(rows),
+            reinterpret_cast<__ubuf__ float *>(diagonal.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ bfloat16_t *>(q.GetPhyAddr()));
+    }
     OutputReady(ctx, owner);
     const bool tokenMajor = ctx.tiling_->outputTokenMajor != 0U;
     const uint64_t out = FinalizeOutputOffset(*ctx.tiling_, chunk, head, rowBegin, KDA_FINALIZE_DIM, tokenMajor);
@@ -511,19 +546,17 @@ __aicore__ inline void VectorGate(VectorContext &ctx, const FinalizeChunkInfo &c
     AscendC::DataCopyPad(log, ctx.aLog_[head], AscendC::DataCopyExtParams{1, sizeof(float), 0, 0, 0},
                          AscendC::DataCopyPadExtParams<float>{false, 0, 0, static_cast<float>(0)});
     InputReady(ctx, owner);
-    FinalizeStage11VF<DTYPE_RAW_G>(
-        reinterpret_cast<__ubuf__ float *>(dg.GetPhyAddr()), reinterpret_cast<__ubuf__ DTYPE_RAW_G *>(raw.GetPhyAddr()),
-        reinterpret_cast<__ubuf__ float *>(bias.GetPhyAddr()), reinterpret_cast<__ubuf__ float *>(log.GetPhyAddr()),
-        reinterpret_cast<__ubuf__ float *>(da.GetPhyAddr()), reinterpret_cast<__ubuf__ float *>(db.GetPhyAddr()),
-        chunk.validRows, ctx.tiling_->lowerBound);
-
-    auto packedG = raw.ReinterpretCast<DTYPE_D_G>();
-    if constexpr (sizeof(DTYPE_D_G) == 2) {
-        FinalizeGatePackVF(reinterpret_cast<__ubuf__ bfloat16_t *>(packedG.GetPhyAddr()),
-                           reinterpret_cast<__ubuf__ float *>(dg.GetPhyAddr()), chunk.validRows);
-    } else {
+    auto packedG = UbBytes(ctx, kGateOut).ReinterpretCast<DTYPE_D_G>();
+    if constexpr (sizeof(DTYPE_D_G) == 4) {
         packedG = dg.ReinterpretCast<DTYPE_D_G>();
     }
+    FinalizeStage11VF<DTYPE_RAW_G, DTYPE_D_G>(
+        reinterpret_cast<__ubuf__ DTYPE_D_G *>(packedG.GetPhyAddr()),
+        reinterpret_cast<__ubuf__ float *>(dg.GetPhyAddr()),
+        reinterpret_cast<__ubuf__ DTYPE_RAW_G *>(raw.GetPhyAddr()),
+        reinterpret_cast<__ubuf__ float *>(bias.GetPhyAddr()), reinterpret_cast<__ubuf__ float *>(log.GetPhyAddr()),
+        reinterpret_cast<__ubuf__ float *>(da.GetPhyAddr()), reinterpret_cast<__ubuf__ float *>(db.GetPhyAddr()),
+        static_cast<uint16_t>(chunk.validRows), ctx.tiling_->lowerBound);
     OutputReady(ctx, owner);
     const int64_t partial = head * ctx.tiling_->totalChunkNum + chunkTask;
     const bool tokenMajor = ctx.tiling_->gateOutputTokenMajor != 0U;

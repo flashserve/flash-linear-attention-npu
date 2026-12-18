@@ -10,12 +10,7 @@
 #define CHUNK_KDA_BWD_FINALIZE_ARCH92_REGBASE_H
 using namespace AscendC::MicroAPI;
 
-// Constant VF loop bounds; each caller predicates rows outside the valid tile.
-__simd_callee__ inline uint16_t FinalizeLoopBound(uint16_t rows, uint16_t maximum)
-{
-    (void)rows;
-    return maximum;
-}
+// Arch92 VF loops use uint16_t bounds directly with zero runtime guards inside loops.
 
 template <typename T, uint32_t ELEMENTS>
 __simd_callee__ inline MaskReg FinalizeMask()
@@ -150,11 +145,8 @@ __simd_vf__ inline void FinalizeStage5TailVF(__ubuf__ float *daq, __ubuf__ float
     FinalizeLocalNzIndex(index, mask);
     RegTensor<float> zero;
     Duplicate(zero, 0.0f, mask);
-    const uint16_t paddedRows = (validRows + 7U) / 8U * 8U;
-    for (uint16_t tail = 0; tail < FinalizeLoopBound(paddedRows - validRows, 7); ++tail) {
-        const uint16_t row = validRows + tail;
-        if (row >= paddedRows)
-            continue;
+    const uint16_t paddedRows = static_cast<uint16_t>((validRows + 7U) / 8U * 8U);
+    for (uint16_t row = validRows; row < paddedRows; ++row) {
         Scatter(daq + row * 8, zero, index, mask);
         Scatter(dak + row * 8, zero, index, mask);
         FinalizeStoreLocalPair(kn + row * 8, zero, zero, mask, index);
@@ -163,11 +155,12 @@ __simd_vf__ inline void FinalizeStage5TailVF(__ubuf__ float *daq, __ubuf__ float
     }
 }
 
-// Stage0 emits paired NZ kE for contiguous UB-to-L1 copies. The raw log gates
-// stay resident in the g frame; consumers recompute Exp(g*LN2) inline.
+// Stage0 emits paired NZ kE for contiguous UB-to-L1 copies and caches
+// exp2(g) in the HeadBase(1) UB scratch so Stage3/Stage4 reuse it without
+// recomputing Exp(g*LN2).
 __simd_vf__ inline void FinalizeStage0VF(__ubuf__ bfloat16_t *kENd, __ubuf__ bfloat16_t *lowNd, __ubuf__ float *rH,
-                                         __ubuf__ bfloat16_t *k, __ubuf__ float *gk, __ubuf__ bfloat16_t *h,
-                                         __ubuf__ bfloat16_t *dh, uint16_t validRows)
+                                         __ubuf__ float *exp2G, __ubuf__ bfloat16_t *k, __ubuf__ float *gk,
+                                         __ubuf__ bfloat16_t *h, __ubuf__ bfloat16_t *dh, uint16_t validRows)
 {
     MaskReg fpMask = FinalizeMask<float, 64>();
     MaskReg bfMask = FinalizeMask<half, 128>();
@@ -187,17 +180,16 @@ __simd_vf__ inline void FinalizeStage0VF(__ubuf__ bfloat16_t *kENd, __ubuf__ bfl
     Add(nzIndex, column, block, bfMask);
 
     // The kE plane rows and the rH reduction rows touch disjoint UB ranges.
-    // Fuse both loops so the rH loads and multiplies fill the kE exp/scatter
-    // latency; two rH rows per iteration cover the full K dimension.
-    for (uint16_t row = 0; row < FinalizeLoopBound(validRows, 64); ++row) {
-        if (row >= validRows)
-            continue;
+    // Fuse both loops and interleave two rH rows per iteration to hide
+    // CastHalf2Float / ReduceSum latency.
+    for (uint16_t row = 0; row < validRows; ++row) {
         const uint32_t rowOffset = static_cast<uint32_t>(row) * KDA_FINALIZE_DIM;
         FinalizeLoadPair(g0, g1, gk + rowOffset);
         Muls(e0, g0, KDA_FINALIZE_LN2, fpMask);
         Muls(e1, g1, KDA_FINALIZE_LN2, fpMask);
         Exp(e0, e0, fpMask);
         Exp(e1, e1, fpMask);
+        FinalizeStorePair(exp2G + rowOffset, e0, e1, fpMask);
 
         FinalizeLoadIn<bfloat16_t, false>(kb, k + rowOffset);
         CastHalf2Float<bfloat16_t>(k0, k1, kb, bfMask);
@@ -212,34 +204,29 @@ __simd_vf__ inline void FinalizeStage0VF(__ubuf__ bfloat16_t *kENd, __ubuf__ bfl
         FinalizeCastBf16(out, high0, high1, fpMask);
         Scatter(lowNd + row * 16, out, nzIndex, bfMask);
 
-        // r_h[k] = sum_v h[k,v] * dh[k,v].
-        const uint32_t rhOffset = 2 * rowOffset;
-        RegTensor<bfloat16_t> hb;
-        RegTensor<bfloat16_t> dhb;
-        RegTensor<float> h0;
-        RegTensor<float> h1;
-        RegTensor<float> dh0;
-        RegTensor<float> dh1;
-        RegTensor<float> product;
-        RegTensor<float> sum;
-        FinalizeLoadIn<bfloat16_t, false>(hb, h + rhOffset);
-        FinalizeLoadIn<bfloat16_t, false>(dhb, dh + rhOffset);
-        CastHalf2Float<bfloat16_t>(h0, h1, hb, bfMask);
-        CastHalf2Float<bfloat16_t>(dh0, dh1, dhb, bfMask);
-        Mul(h0, h0, dh0, fpMask);
-        Mul(h1, h1, dh1, fpMask);
-        Add(product, h0, h1, fpMask);
-        ReduceSum(sum, product, fpMask);
-        DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(rH + 2 * row, sum, fpMask);
-        FinalizeLoadIn<bfloat16_t, false>(hb, h + rhOffset + KDA_FINALIZE_DIM);
-        FinalizeLoadIn<bfloat16_t, false>(dhb, dh + rhOffset + KDA_FINALIZE_DIM);
-        CastHalf2Float<bfloat16_t>(h0, h1, hb, bfMask);
-        CastHalf2Float<bfloat16_t>(dh0, dh1, dhb, bfMask);
-        Mul(h0, h0, dh0, fpMask);
-        Mul(h1, h1, dh1, fpMask);
-        Add(product, h0, h1, fpMask);
-        ReduceSum(sum, product, fpMask);
-        DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(rH + 2 * row + 1, sum, fpMask);
+        // r_h[k] = sum_v h[k,v] * dh[k,v] (2 interleaved rows per iteration).
+        const uint32_t rhOffset = 2U * rowOffset;
+        RegTensor<bfloat16_t> hbA, dhbA, hbB, dhbB;
+        RegTensor<float> hA0, hA1, dhA0, dhA1, hB0, hB1, dhB0, dhB1;
+        RegTensor<float> prodA, prodB, sumA, sumB;
+        FinalizeLoadIn<bfloat16_t, false>(hbA, h + rhOffset);
+        FinalizeLoadIn<bfloat16_t, false>(dhbA, dh + rhOffset);
+        FinalizeLoadIn<bfloat16_t, false>(hbB, h + rhOffset + KDA_FINALIZE_DIM);
+        FinalizeLoadIn<bfloat16_t, false>(dhbB, dh + rhOffset + KDA_FINALIZE_DIM);
+        CastHalf2Float<bfloat16_t>(hA0, hA1, hbA, bfMask);
+        CastHalf2Float<bfloat16_t>(dhA0, dhA1, dhbA, bfMask);
+        CastHalf2Float<bfloat16_t>(hB0, hB1, hbB, bfMask);
+        CastHalf2Float<bfloat16_t>(dhB0, dhB1, dhbB, bfMask);
+        Mul(hA0, hA0, dhA0, fpMask);
+        Mul(hA1, hA1, dhA1, fpMask);
+        Mul(hB0, hB0, dhB0, fpMask);
+        Mul(hB1, hB1, dhB1, fpMask);
+        Add(prodA, hA0, hA1, fpMask);
+        Add(prodB, hB0, hB1, fpMask);
+        ReduceSum(sumA, prodA, fpMask);
+        ReduceSum(sumB, prodB, fpMask);
+        DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(rH + 2U * row, sumA, fpMask);
+        DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(rH + 2U * row + 1U, sumB, fpMask);
     }
 
     // Short chunks leave the rH rows beyond 2 * validRows to this loop.
@@ -302,11 +289,9 @@ __simd_vf__ inline void FinalizeStage2VF(__ubuf__ bfloat16_t *zbNd, __ubuf__ flo
     Muls(block, block, uint16_t(1008), indexMask);
     Add(nzIndex, column, block, indexMask);
     // Interleave independent operations from two rows; handle an odd tail separately.
-    uint16_t row = 0;
-    for (uint16_t pair = 0; pair < FinalizeLoopBound(validRows / 2, 32); ++pair) {
-        if (2U * pair + 1U >= validRows)
-            continue;
-        row = 2U * pair;
+    const uint16_t pairs = validRows / 2U;
+    for (uint16_t pair = 0; pair < pairs; ++pair) {
+        const uint16_t row = static_cast<uint16_t>(2U * pair);
         const uint32_t offsetA = static_cast<uint32_t>(row) * KDA_FINALIZE_CHUNK;
         const uint32_t offsetB = static_cast<uint32_t>(row + 1U) * KDA_FINALIZE_CHUNK;
         RegTensor<float> zvA, zwA, resultA;
@@ -339,10 +324,10 @@ __simd_vf__ inline void FinalizeStage2VF(__ubuf__ bfloat16_t *zbNd, __ubuf__ flo
         Cast<bfloat16_t, float, KDA_FINALIZE_FP32_TO_BF16_RNE>(packedB, highB, fpMask);
         FinalizeStoreNz64(zbNd + 4096 + row * 16, packedA, nzIndex);
         FinalizeStoreNz64(zbNd + 4096 + (row + 1U) * 16, packedB, nzIndex);
-        row += 2U;
     }
-    if (row < validRows) {
-        const uint32_t rowOffset = static_cast<uint32_t>(row) * KDA_FINALIZE_CHUNK;
+    const uint16_t tailRow = static_cast<uint16_t>(pairs * 2U);
+    if (tailRow < validRows) {
+        const uint32_t rowOffset = static_cast<uint32_t>(tailRow) * KDA_FINALIZE_CHUNK;
         RegTensor<float> zv;
         RegTensor<float> zw;
         RegTensor<float> result;
@@ -351,16 +336,16 @@ __simd_vf__ inline void FinalizeStage2VF(__ubuf__ bfloat16_t *zbNd, __ubuf__ flo
         FinalizeLoad64(zw, zW + rowOffset);
         Sub(result, zv, zw, fpMask);
         Mul(result, result, betaFp, fpMask);
-        uint32_t lowerCount = row;
+        uint32_t lowerCount = tailRow;
         MaskReg lower = UpdateMask<float>(lowerCount);
         Select(result, result, zero, lower);
         Cast<bfloat16_t, float, KDA_FINALIZE_FP32_TO_BF16_RNE>(packed, result, fpMask);
-        FinalizeStoreNz64(zbNd + row * 16, packed, nzIndex);
+        FinalizeStoreNz64(zbNd + tailRow * 16, packed, nzIndex);
         RegTensor<float> high;
         Cast<float, bfloat16_t, ctHalf2Fp32Zero>(high, packed, fpMask);
         Sub(high, result, high, fpMask);
         Cast<bfloat16_t, float, KDA_FINALIZE_FP32_TO_BF16_RNE>(packed, high, fpMask);
-        FinalizeStoreNz64(zbNd + 4096 + row * 16, packed, nzIndex);
+        FinalizeStoreNz64(zbNd + 4096 + tailRow * 16, packed, nzIndex);
     }
     if (validRows < KDA_FINALIZE_CHUNK) {
         FinalizeZeroNzTail(zbNd, validRows, KDA_FINALIZE_CHUNK);
@@ -370,19 +355,15 @@ __simd_vf__ inline void FinalizeStage2VF(__ubuf__ bfloat16_t *zbNd, __ubuf__ flo
 
 // Stage3 StatePre.  One VF invocation consumes one 32-row band slice of a
 // head/chunk.  The two 64-lane FP32 register halves cover K/V=128 without a
-// second pass.  gk is the resident raw log-gate frame; exp2(g) factors are
-// computed once here and handed off to Stage4 via expG, while dqRaw is scaled
-// in place into dqBase (consumed by Stage4 and Stage7).  gateState accumulation
-// and the final-row rH term are handled by Stage4.
+// second pass.  exp2G carries the exp2(g) factors cached by Stage0 so Stage3
+// only computes the relative decay exp2(g_last - g), dv, dbV, and in-place
+// dqBase scaling.
 template <typename BetaT>
 __simd_vf__ inline void FinalizeStage3VF(__ubuf__ float *dkState, __ubuf__ float *dvb, __ubuf__ bfloat16_t *dv,
-                                         __ubuf__ float *dbV, __ubuf__ float *dqRaw, __ubuf__ float *expG,
+                                         __ubuf__ float *dbV, __ubuf__ float *dqRaw, __ubuf__ float *exp2G,
                                          __ubuf__ float *gk, __ubuf__ bfloat16_t *v, __ubuf__ BetaT *beta,
                                          __ubuf__ float *gkLast, float scale, uint16_t rows)
 {
-    // gateState accumulation moved to Stage4, removing the redundant k load
-    // from Stage3 while keeping state decay, dv, dbV, exp(g) handoff, and
-    // in-place dqBase scaling.
     MaskReg fpMask = FinalizeMask<float, 64>();
     MaskReg bfMask = FinalizeMask<half, 128>();
     RegTensor<float> last0;
@@ -469,19 +450,10 @@ __simd_vf__ inline void FinalizeStage3VF(__ubuf__ float *dkState, __ubuf__ float
         DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(dbV + row, sumA, fpMask);
         DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(dbV + row + 1, sumB, fpMask);
 
+        // Reuse exp2(g) cached by Stage0 to produce dqBase in place.
         RegTensor<float> expA0, expA1, expB0, expB1;
-        Muls(expA0, gA0, KDA_FINALIZE_LN2, fpMask);
-        Muls(expA1, gA1, KDA_FINALIZE_LN2, fpMask);
-        Muls(expB0, gB0, KDA_FINALIZE_LN2, fpMask);
-        Muls(expB1, gB1, KDA_FINALIZE_LN2, fpMask);
-        Exp(expA0, expA0, fpMask);
-        Exp(expA1, expA1, fpMask);
-        Exp(expB0, expB0, fpMask);
-        Exp(expB1, expB1, fpMask);
-        FinalizeStorePair(expG + offA, expA0, expA1, fpMask);
-        FinalizeStorePair(expG + offB, expB0, expB1, fpMask);
-
-        // dqBase is still consumed by Stage7, so Stage3 keeps producing it.
+        FinalizeLoadPair(expA0, expA1, exp2G + offA);
+        FinalizeLoadPair(expB0, expB1, exp2G + offB);
         Mul(dqA0, dqA0, expA0, fpMask);
         Mul(dqA1, dqA1, expA1, fpMask);
         Mul(dqB0, dqB0, expB0, fpMask);
@@ -536,14 +508,8 @@ __simd_vf__ inline void FinalizeStage3VF(__ubuf__ float *dkState, __ubuf__ float
         ReduceSum(sum, product, fpMask);
         DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(dbV + tailRow, sum, fpMask);
 
-        RegTensor<float> exp0, exp1;
-        Muls(exp0, g0, KDA_FINALIZE_LN2, fpMask);
-        Muls(exp1, g1, KDA_FINALIZE_LN2, fpMask);
-        Exp(exp0, exp0, fpMask);
-        Exp(exp1, exp1, fpMask);
-        FinalizeStorePair(expG + rowOffset, exp0, exp1, fpMask);
-
-        RegTensor<float> dq0, dq1;
+        RegTensor<float> exp0, exp1, dq0, dq1;
+        FinalizeLoadPair(exp0, exp1, exp2G + rowOffset);
         FinalizeLoadPair(dq0, dq1, dqRaw + rowOffset);
         Mul(dq0, dq0, exp0, fpMask);
         Mul(dq1, dq1, exp1, fpMask);
@@ -556,15 +522,14 @@ __simd_vf__ inline void FinalizeStage3VF(__ubuf__ float *dkState, __ubuf__ float
 // Stage4 BaseFinalize, one 32-row band slice per invocation.  dkState is
 // updated in place to dkBase and dbV to dbBase; dg is written straight to
 // its per-head resident frame (band offset applied by the caller).  dqBase
-// (already scaled by scale in Stage3) stays live for Stage7, and expG carries
-// the band-local exp2(g) factors computed in Stage3.  gateState accumulates
-// across bands in row order and joins rH*exp2(gkLast) into dg on the chunk's
-// global last row.
+// (already scaled by scale in Stage3) stays live for Stage7, and exp2G carries
+// the exp2(g) factors cached by Stage0.  gateState accumulates across bands in
+// exact row order and joins rH*exp2(gkLast) into dg after the final band loop.
 template <typename BetaT>
 __simd_vf__ inline void FinalizeStage4VF(__ubuf__ float *dkState, __ubuf__ float *dqBase, __ubuf__ float *dKgbRaw,
-                                         __ubuf__ float *dg, __ubuf__ float *expG, __ubuf__ bfloat16_t *q,
+                                         __ubuf__ float *dg, __ubuf__ float *exp2G, __ubuf__ bfloat16_t *q,
                                          __ubuf__ bfloat16_t *k, __ubuf__ BetaT *beta, __ubuf__ float *gateState,
-                                         __ubuf__ float *dbV, __ubuf__ float *gkLast, __ubuf__ float *rH,
+                                         __ubuf__ float *dbV, __ubuf__ float *expGLast, __ubuf__ float *rH,
                                          uint16_t validRows, uint16_t rowBegin, uint16_t rows)
 {
     LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
@@ -579,34 +544,133 @@ __simd_vf__ inline void FinalizeStage4VF(__ubuf__ float *dkState, __ubuf__ float
         FinalizeLoadPair(gate0, gate1, gateState);
     }
 
-    for (uint16_t row = 0; row < rows; ++row) {
-        const uint32_t rowOffset = static_cast<uint32_t>(row) * KDA_FINALIZE_DIM;
-        RegTensor<float> state0;
-        RegTensor<float> state1;
-        RegTensor<float> dq0;
-        RegTensor<float> dq1;
-        RegTensor<float> dkg0;
-        RegTensor<float> dkg1;
-        RegTensor<float> exp0;
-        RegTensor<float> exp1;
+    // Interleave independent operations across two rows while preserving exact
+    // row-by-row FP addition order for gate0/gate1.
+    const uint16_t pairs = rows / 2U;
+    for (uint16_t pair = 0; pair < pairs; ++pair) {
+        const uint16_t row = static_cast<uint16_t>(2U * pair);
+        const uint32_t offA = static_cast<uint32_t>(row) * KDA_FINALIZE_DIM;
+        const uint32_t offB = static_cast<uint32_t>(row + 1U) * KDA_FINALIZE_DIM;
+
+        RegTensor<float> stA0, stA1, stB0, stB1;
+        RegTensor<float> dkgA0, dkgA1, dkgB0, dkgB1;
+        RegTensor<float> expA0, expA1, expB0, expB1;
+        FinalizeLoadPair(stA0, stA1, dkState + offA);
+        FinalizeLoadPair(stB0, stB1, dkState + offB);
+        FinalizeLoadPair(dkgA0, dkgA1, dKgbRaw + offA);
+        FinalizeLoadPair(dkgB0, dkgB1, dKgbRaw + offB);
+        FinalizeLoadPair(expA0, expA1, exp2G + offA);
+        FinalizeLoadPair(expB0, expB1, exp2G + offB);
+
+        RegTensor<bfloat16_t> betaBfA, betaBfB;
+        RegTensor<float> betaFpA, betaFpB;
+        if constexpr (AscendC::IsSameType<BetaT, float>::value) {
+            FinalizeLoadIn<float, true>(betaFpA, beta + row);
+            FinalizeLoadIn<float, true>(betaFpB, beta + row + 1U);
+        } else {
+            FinalizeLoadIn<bfloat16_t, true>(betaBfA, beta + row);
+            FinalizeLoadIn<bfloat16_t, true>(betaBfB, beta + row + 1U);
+            Cast<float, bfloat16_t, ctHalf2Fp32Zero>(betaFpA, betaBfA, bfMask);
+            Cast<float, bfloat16_t, ctHalf2Fp32Zero>(betaFpB, betaBfB, bfMask);
+        }
+
+        RegTensor<float> dkgExpA0, dkgExpA1, dkgExpB0, dkgExpB1;
+        RegTensor<float> dkTermA0, dkTermA1, dkTermB0, dkTermB1;
+        Mul(dkgExpA0, expA0, dkgA0, fpMask);
+        Mul(dkgExpA1, expA1, dkgA1, fpMask);
+        Mul(dkgExpB0, expB0, dkgB0, fpMask);
+        Mul(dkgExpB1, expB1, dkgB1, fpMask);
+        Mul(dkTermA0, dkgExpA0, betaFpA, fpMask);
+        Mul(dkTermA1, dkgExpA1, betaFpA, fpMask);
+        Mul(dkTermB0, dkgExpB0, betaFpB, fpMask);
+        Mul(dkTermB1, dkgExpB1, betaFpB, fpMask);
+        Sub(dkTermA0, stA0, dkTermA0, fpMask);
+        Sub(dkTermA1, stA1, dkTermA1, fpMask);
+        Sub(dkTermB0, stB0, dkTermB0, fpMask);
+        Sub(dkTermB1, stB1, dkTermB1, fpMask);
+        FinalizeStorePair(dkState + offA, dkTermA0, dkTermA1, fpMask);
+        FinalizeStorePair(dkState + offB, dkTermB0, dkTermB1, fpMask);
+
+        RegTensor<float> dqA0, dqA1, dqB0, dqB1;
+        RegTensor<bfloat16_t> qBfA, qBfB, kBfA, kBfB;
+        RegTensor<float> qA0, qA1, qB0, qB1, kA0, kA1, kB0, kB1;
+        FinalizeLoadPair(dqA0, dqA1, dqBase + offA);
+        FinalizeLoadPair(dqB0, dqB1, dqBase + offB);
+        FinalizeLoadIn<bfloat16_t, false>(qBfA, q + offA);
+        FinalizeLoadIn<bfloat16_t, false>(qBfB, q + offB);
+        FinalizeLoadIn<bfloat16_t, false>(kBfA, k + offA);
+        FinalizeLoadIn<bfloat16_t, false>(kBfB, k + offB);
+        CastHalf2Float<bfloat16_t>(qA0, qA1, qBfA, bfMask);
+        CastHalf2Float<bfloat16_t>(qB0, qB1, qBfB, bfMask);
+        CastHalf2Float<bfloat16_t>(kA0, kA1, kBfA, bfMask);
+        CastHalf2Float<bfloat16_t>(kB0, kB1, kBfB, bfMask);
+
+        RegTensor<float> dgA0, dgA1, dgB0, dgB1;
+        RegTensor<float> stKA0, stKA1, stKB0, stKB1;
+        RegTensor<float> dkgKeA0, dkgKeA1, dkgKeB0, dkgKeB1;
+        Mul(dgA0, qA0, dqA0, fpMask);
+        Mul(dgA1, qA1, dqA1, fpMask);
+        Mul(dgB0, qB0, dqB0, fpMask);
+        Mul(dgB1, qB1, dqB1, fpMask);
+        Mul(stKA0, kA0, stA0, fpMask);
+        Mul(stKA1, kA1, stA1, fpMask);
+        Mul(stKB0, kB0, stB0, fpMask);
+        Mul(stKB1, kB1, stB1, fpMask);
+        Add(gate0, gate0, stKA0, fpMask);
+        Add(gate1, gate1, stKA1, fpMask);
+        Add(gate0, gate0, stKB0, fpMask);
+        Add(gate1, gate1, stKB1, fpMask);
+        Sub(dgA0, dgA0, stKA0, fpMask);
+        Sub(dgA1, dgA1, stKA1, fpMask);
+        Sub(dgB0, dgB0, stKB0, fpMask);
+        Sub(dgB1, dgB1, stKB1, fpMask);
+        Mul(dkgKeA0, dkgExpA0, kA0, fpMask);
+        Mul(dkgKeA1, dkgExpA1, kA1, fpMask);
+        Mul(dkgKeB0, dkgExpB0, kB0, fpMask);
+        Mul(dkgKeB1, dkgExpB1, kB1, fpMask);
+
+        RegTensor<float> redA, redB, sumA, sumB, dbA, dbB;
+        Add(redA, dkgKeA0, dkgKeA1, fpMask);
+        Add(redB, dkgKeB0, dkgKeB1, fpMask);
+        ReduceSum(sumA, redA, fpMask);
+        ReduceSum(sumB, redB, fpMask);
+        FinalizeLoadIn<float, true>(dbA, dbV + row);
+        FinalizeLoadIn<float, true>(dbB, dbV + row + 1U);
+        Sub(dbA, dbA, sumA, fpMask);
+        Sub(dbB, dbB, sumB, fpMask);
+        DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(dbV + row, dbA, fpMask);
+        DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(dbV + row + 1U, dbB, fpMask);
+
+        Mul(dkgKeA0, dkgKeA0, betaFpA, fpMask);
+        Mul(dkgKeA1, dkgKeA1, betaFpA, fpMask);
+        Mul(dkgKeB0, dkgKeB0, betaFpB, fpMask);
+        Mul(dkgKeB1, dkgKeB1, betaFpB, fpMask);
+        Sub(dgA0, dgA0, dkgKeA0, fpMask);
+        Sub(dgA1, dgA1, dkgKeA1, fpMask);
+        Sub(dgB0, dgB0, dkgKeB0, fpMask);
+        Sub(dgB1, dgB1, dkgKeB1, fpMask);
+        FinalizeStorePair(dg + offA, dgA0, dgA1, fpMask);
+        FinalizeStorePair(dg + offB, dgB0, dgB1, fpMask);
+    }
+    const uint16_t tailRow = static_cast<uint16_t>(pairs * 2U);
+    if (tailRow < rows) {
+        const uint32_t rowOffset = static_cast<uint32_t>(tailRow) * KDA_FINALIZE_DIM;
+        RegTensor<float> state0, state1, dq0, dq1, dkg0, dkg1, exp0, exp1;
         FinalizeLoadPair(state0, state1, dkState + rowOffset);
         FinalizeLoadPair(dq0, dq1, dqBase + rowOffset);
         FinalizeLoadPair(dkg0, dkg1, dKgbRaw + rowOffset);
-        FinalizeLoadPair(exp0, exp1, expG + rowOffset);
+        FinalizeLoadPair(exp0, exp1, exp2G + rowOffset);
 
         RegTensor<bfloat16_t> betaBf;
         RegTensor<float> betaFp;
         if constexpr (AscendC::IsSameType<BetaT, float>::value) {
-            FinalizeLoadIn<float, true>(betaFp, beta + row);
+            FinalizeLoadIn<float, true>(betaFp, beta + tailRow);
         } else {
-            FinalizeLoadIn<bfloat16_t, true>(betaBf, beta + row);
+            FinalizeLoadIn<bfloat16_t, true>(betaBf, beta + tailRow);
             Cast<float, bfloat16_t, ctHalf2Fp32Zero>(betaFp, betaBf, bfMask);
         }
 
-        RegTensor<float> dkTerm0;
-        RegTensor<float> dkTerm1;
-        RegTensor<float> dkgExp0;
-        RegTensor<float> dkgExp1;
+        RegTensor<float> dkTerm0, dkTerm1, dkgExp0, dkgExp1;
         Mul(dkgExp0, exp0, dkg0, fpMask);
         Mul(dkgExp1, exp1, dkg1, fpMask);
         Mul(dkTerm0, dkgExp0, betaFp, fpMask);
@@ -615,29 +679,18 @@ __simd_vf__ inline void FinalizeStage4VF(__ubuf__ float *dkState, __ubuf__ float
         Sub(dkTerm1, state1, dkTerm1, fpMask);
         FinalizeStorePair(dkState + rowOffset, dkTerm0, dkTerm1, fpMask);
 
-        RegTensor<bfloat16_t> qBf;
-        RegTensor<bfloat16_t> kBf;
-        RegTensor<float> q0;
-        RegTensor<float> q1;
-        RegTensor<float> k0;
-        RegTensor<float> k1;
+        RegTensor<bfloat16_t> qBf, kBf;
+        RegTensor<float> q0, q1, k0, k1;
         FinalizeLoadIn<bfloat16_t, false>(qBf, q + rowOffset);
         FinalizeLoadIn<bfloat16_t, false>(kBf, k + rowOffset);
         CastHalf2Float<bfloat16_t>(q0, q1, qBf, bfMask);
         CastHalf2Float<bfloat16_t>(k0, k1, kBf, bfMask);
 
-        RegTensor<float> dg0;
-        RegTensor<float> dg1;
-        RegTensor<float> stateK0;
-        RegTensor<float> stateK1;
-        RegTensor<float> dkgKe0;
-        RegTensor<float> dkgKe1;
+        RegTensor<float> dg0, dg1, stateK0, stateK1, dkgKe0, dkgKe1;
         Mul(dg0, q0, dq0, fpMask);
         Mul(dg1, q1, dq1, fpMask);
         Mul(stateK0, k0, state0, fpMask);
         Mul(stateK1, k1, state1, fpMask);
-        // Gate accumulation moved here, reusing stateK == k*state (identical
-        // operands and order to the former Stage3 accumulation).
         Add(gate0, gate0, stateK0, fpMask);
         Add(gate1, gate1, stateK1, fpMask);
         Sub(dg0, dg0, stateK0, fpMask);
@@ -645,14 +698,12 @@ __simd_vf__ inline void FinalizeStage4VF(__ubuf__ float *dkState, __ubuf__ float
         Mul(dkgKe0, dkgExp0, k0, fpMask);
         Mul(dkgKe1, dkgExp1, k1, fpMask);
 
-        RegTensor<float> reduceInput;
-        RegTensor<float> reduceSum;
-        RegTensor<float> dbBase;
+        RegTensor<float> reduceInput, reduceSum, dbBase;
         Add(reduceInput, dkgKe0, dkgKe1, fpMask);
         ReduceSum(reduceSum, reduceInput, fpMask);
-        FinalizeLoadIn<float, true>(dbBase, dbV + row);
+        FinalizeLoadIn<float, true>(dbBase, dbV + tailRow);
         Sub(dbBase, dbBase, reduceSum, fpMask);
-        DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(dbV + row, dbBase, fpMask);
+        DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(dbV + tailRow, dbBase, fpMask);
 
         Mul(dkgKe0, dkgKe0, betaFp, fpMask);
         Mul(dkgKe1, dkgKe1, betaFp, fpMask);
@@ -663,20 +714,9 @@ __simd_vf__ inline void FinalizeStage4VF(__ubuf__ float *dkState, __ubuf__ float
     if (rows > 0 && rowBegin + rows == validRows) {
         LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
         const uint32_t lastOffset = static_cast<uint32_t>(rows - 1U) * KDA_FINALIZE_DIM;
-        RegTensor<float> last0;
-        RegTensor<float> last1;
-        RegTensor<float> rh0;
-        RegTensor<float> rh1;
-        RegTensor<float> le0;
-        RegTensor<float> le1;
-        RegTensor<float> dgLast0;
-        RegTensor<float> dgLast1;
-        FinalizeLoadPair(last0, last1, gkLast);
+        RegTensor<float> rh0, rh1, le0, le1, dgLast0, dgLast1;
+        FinalizeLoadPair(le0, le1, expGLast);
         FinalizeLoadPair(rh0, rh1, rH);
-        Muls(le0, last0, KDA_FINALIZE_LN2, fpMask);
-        Muls(le1, last1, KDA_FINALIZE_LN2, fpMask);
-        Exp(le0, le0, fpMask);
-        Exp(le1, le1, fpMask);
         Mul(rh0, rh0, le0, fpMask);
         Mul(rh1, rh1, le1, fpMask);
         Add(gate0, gate0, rh0, fpMask);
@@ -715,7 +755,8 @@ __simd_vf__ inline void FinalizeStage5VF(__ubuf__ FinalizeLocalType *dAkkNd, __u
                                          __ubuf__ float *dAqkOut, __ubuf__ float *dAqk, __ubuf__ float *diagonal,
                                          __ubuf__ float *dAkkRaw, __ubuf__ bfloat16_t *q, __ubuf__ bfloat16_t *k,
                                          __ubuf__ float *g, __ubuf__ BetaT *beta, __ubuf__ float *center,
-                                         uint16_t validRows, uint16_t rowBegin, uint16_t rowEnd)
+                                         __ubuf__ float *bandExpPos, __ubuf__ float *bandExpNeg, uint16_t validRows,
+                                         uint16_t rowBegin, uint16_t rowEnd)
 {
     MaskReg fpMask = FinalizeMask<float, 64>();
     MaskReg bfMask = FinalizeMask<half, 128>();
@@ -727,11 +768,10 @@ __simd_vf__ inline void FinalizeStage5VF(__ubuf__ FinalizeLocalType *dAkkNd, __u
     MaskReg one = CreateMask<float, MaskPattern::VL1>();
     RegTensor<uint32_t> nzIndex;
     FinalizeLocalNzIndex(nzIndex, fpMask);
-    for (uint16_t row = 0; row < FinalizeLoopBound(validRows, 64); ++row) {
-        if (row >= validRows)
-            continue;
-        const uint32_t matrixOffset = static_cast<uint32_t>(row) * KDA_FINALIZE_CHUNK;
-        if (rowBegin == 0) {
+
+    if (rowBegin == 0) {
+        for (uint16_t row = 0; row < validRows; ++row) {
+            const uint32_t matrixOffset = static_cast<uint32_t>(row) * KDA_FINALIZE_CHUNK;
             RegTensor<float> raw0;
             FinalizeLoad64(raw0, dAkkRaw + matrixOffset);
             Muls(raw0, raw0, -KDA_FINALIZE_LOCAL_SCALE, fpMask);
@@ -748,98 +788,233 @@ __simd_vf__ inline void FinalizeStage5VF(__ubuf__ FinalizeLocalType *dAkkNd, __u
             Muls(value, value, KDA_FINALIZE_LOCAL_SCALE, fpMask);
             Scatter(dAqkOut + row * 8, value, nzIndex, fpMask);
         }
+    }
 
+    // Prefix rows [0, rowBegin): only kNeg is needed for causal Stage8 GEMM.
+    for (uint16_t row = 0; row < rowBegin; ++row) {
         const uint32_t vectorOffset = static_cast<uint32_t>(row) * KDA_FINALIZE_DIM;
-        RegTensor<float> e0;
-        RegTensor<float> e1;
-        FinalizeLoadPair(e0, e1, g + vectorOffset);
-
+        RegTensor<float> e0, e1, k0, k1, kNeg0, kNeg1;
         RegTensor<bfloat16_t> kBf;
-        RegTensor<float> k0;
-        RegTensor<float> k1;
-        RegTensor<float> kNeg0;
-        RegTensor<float> kNeg1;
+        FinalizeLoadPair(e0, e1, g + vectorOffset);
         FinalizeLoadIn<bfloat16_t, false>(kBf, k + vectorOffset);
         CastHalf2Float<bfloat16_t>(k0, k1, kBf, bfMask);
-        // Only pack the causal K range read by the two band GEMMs.
-        if (row < rowEnd) {
-            Sub(kNeg0, center0, e0, fpMask);
-            Sub(kNeg1, center1, e1, fpMask);
-            Muls(kNeg0, kNeg0, KDA_FINALIZE_LN2, fpMask);
-            Muls(kNeg1, kNeg1, KDA_FINALIZE_LN2, fpMask);
-            Exp(kNeg0, kNeg0, fpMask);
-            Exp(kNeg1, kNeg1, fpMask);
-            Mul(kNeg0, kNeg0, k0, fpMask);
-            Mul(kNeg1, kNeg1, k1, fpMask);
-            FinalizeStoreLocalPair(kNegNd + row * 8, kNeg0, kNeg1, fpMask, nzIndex);
+        Sub(kNeg0, center0, e0, fpMask);
+        Sub(kNeg1, center1, e1, fpMask);
+        Muls(kNeg0, kNeg0, KDA_FINALIZE_LN2, fpMask);
+        Muls(kNeg1, kNeg1, KDA_FINALIZE_LN2, fpMask);
+        Exp(kNeg0, kNeg0, fpMask);
+        Exp(kNeg1, kNeg1, fpMask);
+        Mul(kNeg0, kNeg0, k0, fpMask);
+        Mul(kNeg1, kNeg1, k1, fpMask);
+        FinalizeStoreLocalPair(kNegNd + row * 8, kNeg0, kNeg1, fpMask, nzIndex);
+    }
+
+    // Active band rows [rowBegin, rowEnd): produce kNeg, qPos, bkPos and cache
+    // exp2(g - center) and exp2(center - g) so Stage7/Stage9 skip Exp and Div.
+    const uint16_t bandRows = static_cast<uint16_t>(rowEnd - rowBegin);
+    for (uint16_t local = 0; local < bandRows; ++local) {
+        const uint16_t row = static_cast<uint16_t>(rowBegin + local);
+        const uint32_t vectorOffset = static_cast<uint32_t>(row) * KDA_FINALIZE_DIM;
+        const uint32_t localOffset = static_cast<uint32_t>(local) * KDA_FINALIZE_DIM;
+        RegTensor<float> g0, g1, expPos0, expPos1, expNeg0, expNeg1;
+        RegTensor<bfloat16_t> kBf, qBf;
+        RegTensor<float> k0, k1, q0, q1, kNeg0, kNeg1;
+        FinalizeLoadPair(g0, g1, g + vectorOffset);
+        FinalizeLoadIn<bfloat16_t, false>(kBf, k + vectorOffset);
+        CastHalf2Float<bfloat16_t>(k0, k1, kBf, bfMask);
+
+        Sub(expNeg0, center0, g0, fpMask);
+        Sub(expNeg1, center1, g1, fpMask);
+        Muls(expNeg0, expNeg0, KDA_FINALIZE_LN2, fpMask);
+        Muls(expNeg1, expNeg1, KDA_FINALIZE_LN2, fpMask);
+        Exp(expNeg0, expNeg0, fpMask);
+        Exp(expNeg1, expNeg1, fpMask);
+        FinalizeStorePair(bandExpNeg + localOffset, expNeg0, expNeg1, fpMask);
+        Mul(kNeg0, expNeg0, k0, fpMask);
+        Mul(kNeg1, expNeg1, k1, fpMask);
+        FinalizeStoreLocalPair(kNegNd + row * 8, kNeg0, kNeg1, fpMask, nzIndex);
+
+        Sub(expPos0, g0, center0, fpMask);
+        Sub(expPos1, g1, center1, fpMask);
+        Muls(expPos0, expPos0, KDA_FINALIZE_LN2, fpMask);
+        Muls(expPos1, expPos1, KDA_FINALIZE_LN2, fpMask);
+        Exp(expPos0, expPos0, fpMask);
+        Exp(expPos1, expPos1, fpMask);
+        FinalizeStorePair(bandExpPos + localOffset, expPos0, expPos1, fpMask);
+
+        FinalizeLoadIn<bfloat16_t, false>(qBf, q + vectorOffset);
+        CastHalf2Float<bfloat16_t>(q0, q1, qBf, bfMask);
+        Mul(q0, q0, expPos0, fpMask);
+        Mul(q1, q1, expPos1, fpMask);
+        FinalizeStoreLocalPair(qPosNd + row * 8, q0, q1, fpMask, nzIndex);
+
+        RegTensor<bfloat16_t> betaBf;
+        RegTensor<float> betaFp;
+        if constexpr (AscendC::IsSameType<BetaT, float>::value) {
+            FinalizeLoadIn<float, true>(betaFp, beta + row);
+        } else {
+            FinalizeLoadIn<bfloat16_t, true>(betaBf, beta + row);
+            Cast<float, bfloat16_t, ctHalf2Fp32Zero>(betaFp, betaBf, bfMask);
         }
-        if (row >= rowBegin) {
-            Sub(e0, e0, center0, fpMask);
-            Sub(e1, e1, center1, fpMask);
-            Muls(e0, e0, KDA_FINALIZE_LN2, fpMask);
-            Muls(e1, e1, KDA_FINALIZE_LN2, fpMask);
-            Exp(e0, e0, fpMask);
-            Exp(e1, e1, fpMask);
-            RegTensor<bfloat16_t> qBf;
-            RegTensor<float> q0, q1;
-            FinalizeLoadIn<bfloat16_t, false>(qBf, q + vectorOffset);
-            CastHalf2Float<bfloat16_t>(q0, q1, qBf, bfMask);
-            Mul(q0, q0, e0, fpMask);
-            Mul(q1, q1, e1, fpMask);
-            FinalizeStoreLocalPair(qPosNd + row * 8, q0, q1, fpMask, nzIndex);
-            RegTensor<bfloat16_t> betaBf;
-            RegTensor<float> betaFp;
-            if constexpr (AscendC::IsSameType<BetaT, float>::value) {
-                FinalizeLoadIn<float, true>(betaFp, beta + row);
-            } else {
-                FinalizeLoadIn<bfloat16_t, true>(betaBf, beta + row);
-                Cast<float, bfloat16_t, ctHalf2Fp32Zero>(betaFp, betaBf, bfMask);
-            }
-            Mul(k0, k0, e0, fpMask);
-            Mul(k1, k1, e1, fpMask);
-            Mul(k0, k0, betaFp, fpMask);
-            Mul(k1, k1, betaFp, fpMask);
-            FinalizeStoreLocalPair(bkPosNd + row * 8, k0, k1, fpMask, nzIndex);
+        Mul(k0, k0, expPos0, fpMask);
+        Mul(k1, k1, expPos1, fpMask);
+        Mul(k0, k0, betaFp, fpMask);
+        Mul(k1, k1, betaFp, fpMask);
+        FinalizeStoreLocalPair(bkPosNd + row * 8, k0, k1, fpMask, nzIndex);
+    }
+
+    // Suffix rows [rowEnd, validRows): only qPos and bkPos are needed for Stage10.
+    for (uint16_t row = rowEnd; row < validRows; ++row) {
+        const uint32_t vectorOffset = static_cast<uint32_t>(row) * KDA_FINALIZE_DIM;
+        RegTensor<float> e0, e1, k0, k1, q0, q1;
+        RegTensor<bfloat16_t> kBf, qBf;
+        FinalizeLoadPair(e0, e1, g + vectorOffset);
+        Sub(e0, e0, center0, fpMask);
+        Sub(e1, e1, center1, fpMask);
+        Muls(e0, e0, KDA_FINALIZE_LN2, fpMask);
+        Muls(e1, e1, KDA_FINALIZE_LN2, fpMask);
+        Exp(e0, e0, fpMask);
+        Exp(e1, e1, fpMask);
+        FinalizeLoadIn<bfloat16_t, false>(qBf, q + vectorOffset);
+        CastHalf2Float<bfloat16_t>(q0, q1, qBf, bfMask);
+        Mul(q0, q0, e0, fpMask);
+        Mul(q1, q1, e1, fpMask);
+        FinalizeStoreLocalPair(qPosNd + row * 8, q0, q1, fpMask, nzIndex);
+
+        FinalizeLoadIn<bfloat16_t, false>(kBf, k + vectorOffset);
+        CastHalf2Float<bfloat16_t>(k0, k1, kBf, bfMask);
+        RegTensor<bfloat16_t> betaBf;
+        RegTensor<float> betaFp;
+        if constexpr (AscendC::IsSameType<BetaT, float>::value) {
+            FinalizeLoadIn<float, true>(betaFp, beta + row);
+        } else {
+            FinalizeLoadIn<bfloat16_t, true>(betaBf, beta + row);
+            Cast<float, bfloat16_t, ctHalf2Fp32Zero>(betaFp, betaBf, bfMask);
         }
+        Mul(k0, k0, e0, fpMask);
+        Mul(k1, k1, e1, fpMask);
+        Mul(k0, k0, betaFp, fpMask);
+        Mul(k1, k1, betaFp, fpMask);
+        FinalizeStoreLocalPair(bkPosNd + row * 8, k0, k1, fpMask, nzIndex);
     }
 }
 
-// Stage7 consumes the FP32 Cube result, writes the final BF16 dq, and updates
-// dg_base in FP32 for the later K and gate stages.  The band factor is
-// computed once and retained in the band-local scratch for Stage9.
+// Stage7 consumes the FP32 Cube result and the cached bandExpPos from Stage5,
+// writes the final BF16 dq, and updates dg_base in FP32 for later K/gate stages.
+template <bool HasQkL2Norm>
 __simd_vf__ inline void FinalizeStage7VF(__ubuf__ bfloat16_t *dqOut, __ubuf__ float *dgBase, __ubuf__ float *dqLocalRaw,
-                                         __ubuf__ float *dqBase, __ubuf__ float *g, __ubuf__ float *center,
-                                         __ubuf__ bfloat16_t *q, __ubuf__ float *qRstd, uint32_t hasQkL2Norm,
-                                         uint16_t validRows, __ubuf__ float *diagonal, __ubuf__ bfloat16_t *k,
-                                         __ubuf__ float *bandExp)
+                                         __ubuf__ float *dqBase, __ubuf__ float *bandExpPos, __ubuf__ bfloat16_t *q,
+                                         __ubuf__ float *qRstd, uint16_t validRows, __ubuf__ float *diagonal,
+                                         __ubuf__ bfloat16_t *k)
 {
     LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
     MaskReg fpMask = FinalizeMask<float, 64>();
     MaskReg bfMask = FinalizeMask<half, 128>();
-    RegTensor<float> center0;
-    RegTensor<float> center1;
-    FinalizeLoadPair(center0, center1, center);
-    for (uint16_t row = 0; row < FinalizeLoopBound(validRows, 64); ++row) {
-        if (row >= validRows)
-            continue;
-        const uint32_t offset = static_cast<uint32_t>(row) * KDA_FINALIZE_DIM;
-        RegTensor<float> raw0;
-        RegTensor<float> raw1;
-        RegTensor<float> exp0;
-        RegTensor<float> exp1;
-        RegTensor<float> dq0;
-        RegTensor<float> dq1;
+    const uint16_t pairs = validRows / 2U;
+    for (uint16_t pair = 0; pair < pairs; ++pair) {
+        const uint16_t row = static_cast<uint16_t>(2U * pair);
+        const uint32_t offA = static_cast<uint32_t>(row) * KDA_FINALIZE_DIM;
+        const uint32_t offB = static_cast<uint32_t>(row + 1U) * KDA_FINALIZE_DIM;
+        RegTensor<float> rawA0, rawA1, rawB0, rawB1, expA0, expA1, expB0, expB1;
+        FinalizeLoadPair(rawA0, rawA1, dqLocalRaw + offA);
+        FinalizeLoadPair(rawB0, rawB1, dqLocalRaw + offB);
+        FinalizeLoadPair(expA0, expA1, bandExpPos + offA);
+        FinalizeLoadPair(expB0, expB1, bandExpPos + offB);
+        Mul(rawA0, rawA0, expA0, fpMask);
+        Mul(rawA1, rawA1, expA1, fpMask);
+        Mul(rawB0, rawB0, expB0, fpMask);
+        Mul(rawB1, rawB1, expB1, fpMask);
+        Muls(rawA0, rawA0, 1.0f / KDA_FINALIZE_LOCAL_SCALE, fpMask);
+        Muls(rawA1, rawA1, 1.0f / KDA_FINALIZE_LOCAL_SCALE, fpMask);
+        Muls(rawB0, rawB0, 1.0f / KDA_FINALIZE_LOCAL_SCALE, fpMask);
+        Muls(rawB1, rawB1, 1.0f / KDA_FINALIZE_LOCAL_SCALE, fpMask);
+
+        RegTensor<float> dqA0, dqA1, dqB0, dqB1;
+        FinalizeLoadPair(dqA0, dqA1, dqBase + offA);
+        FinalizeLoadPair(dqB0, dqB1, dqBase + offB);
+        Add(dqA0, dqA0, rawA0, fpMask);
+        Add(dqA1, dqA1, rawA1, fpMask);
+        Add(dqB0, dqB0, rawB0, fpMask);
+        Add(dqB1, dqB1, rawB1, fpMask);
+
+        RegTensor<bfloat16_t> qBfA, qBfB;
+        RegTensor<float> qA0, qA1, qB0, qB1;
+        FinalizeLoadIn<bfloat16_t, false>(qBfA, q + offA);
+        FinalizeLoadIn<bfloat16_t, false>(qBfB, q + offB);
+        CastHalf2Float<bfloat16_t>(qA0, qA1, qBfA, bfMask);
+        CastHalf2Float<bfloat16_t>(qB0, qB1, qBfB, bfMask);
+
+        RegTensor<float> dgA0, dgA1, dgB0, dgB1, prodA0, prodA1, prodB0, prodB1;
+        FinalizeLoadPair(dgA0, dgA1, dgBase + offA);
+        FinalizeLoadPair(dgB0, dgB1, dgBase + offB);
+        Mul(prodA0, qA0, rawA0, fpMask);
+        Mul(prodA1, qA1, rawA1, fpMask);
+        Mul(prodB0, qB0, rawB0, fpMask);
+        Mul(prodB1, qB1, rawB1, fpMask);
+        Add(dgA0, dgA0, prodA0, fpMask);
+        Add(dgA1, dgA1, prodA1, fpMask);
+        Add(dgB0, dgB0, prodB0, fpMask);
+        Add(dgB1, dgB1, prodB1, fpMask);
+        FinalizeStorePair(dgBase + offA, dgA0, dgA1, fpMask);
+        FinalizeStorePair(dgBase + offB, dgB0, dgB1, fpMask);
+
+        RegTensor<bfloat16_t> kbA, kbB;
+        RegTensor<float> kA0, kA1, kB0, kB1, diagA, diagB;
+        FinalizeLoadIn<bfloat16_t, false>(kbA, k + offA);
+        FinalizeLoadIn<bfloat16_t, false>(kbB, k + offB);
+        CastHalf2Float<bfloat16_t>(kA0, kA1, kbA, bfMask);
+        CastHalf2Float<bfloat16_t>(kB0, kB1, kbB, bfMask);
+        DataCopy<float, LoadDist::DIST_BRC_B32>(diagA, diagonal + row);
+        DataCopy<float, LoadDist::DIST_BRC_B32>(diagB, diagonal + row + 1U);
+        Mul(kA0, kA0, diagA, fpMask);
+        Mul(kA1, kA1, diagA, fpMask);
+        Mul(kB0, kB0, diagB, fpMask);
+        Mul(kB1, kB1, diagB, fpMask);
+        Add(dqA0, dqA0, kA0, fpMask);
+        Add(dqA1, dqA1, kA1, fpMask);
+        Add(dqB0, dqB0, kB0, fpMask);
+        Add(dqB1, dqB1, kB1, fpMask);
+
+        if constexpr (HasQkL2Norm) {
+            RegTensor<float> dotA, dotB, rsA, rsB, dotBrcA, dotBrcB;
+            Mul(prodA0, dqA0, qA0, fpMask);
+            Mul(prodA1, dqA1, qA1, fpMask);
+            Mul(prodB0, dqB0, qB0, fpMask);
+            Mul(prodB1, dqB1, qB1, fpMask);
+            Add(prodA0, prodA0, prodA1, fpMask);
+            Add(prodB0, prodB0, prodB1, fpMask);
+            ReduceSum(dotA, prodA0, fpMask);
+            ReduceSum(dotB, prodB0, fpMask);
+            DataCopy<float, LoadDist::DIST_BRC_B32>(rsA, qRstd + row);
+            DataCopy<float, LoadDist::DIST_BRC_B32>(rsB, qRstd + row + 1U);
+            Duplicate(dotBrcA, dotA, fpMask);
+            Duplicate(dotBrcB, dotB, fpMask);
+            Mul(prodA0, qA0, dotBrcA, fpMask);
+            Mul(prodA1, qA1, dotBrcA, fpMask);
+            Mul(prodB0, qB0, dotBrcB, fpMask);
+            Mul(prodB1, qB1, dotBrcB, fpMask);
+            Sub(dqA0, dqA0, prodA0, fpMask);
+            Sub(dqA1, dqA1, prodA1, fpMask);
+            Sub(dqB0, dqB0, prodB0, fpMask);
+            Sub(dqB1, dqB1, prodB1, fpMask);
+            Mul(dqA0, dqA0, rsA, fpMask);
+            Mul(dqA1, dqA1, rsA, fpMask);
+            Mul(dqB0, dqB0, rsB, fpMask);
+            Mul(dqB1, dqB1, rsB, fpMask);
+        }
+
+        RegTensor<bfloat16_t> packedA, packedB;
+        FinalizeCastBf16(packedA, dqA0, dqA1, fpMask);
+        FinalizeCastBf16(packedB, dqB0, dqB1, fpMask);
+        StoreAlign(dqOut + offA, packedA, bfMask);
+        StoreAlign(dqOut + offB, packedB, bfMask);
+    }
+    const uint16_t tailRow = static_cast<uint16_t>(pairs * 2U);
+    if (tailRow < validRows) {
+        const uint32_t offset = static_cast<uint32_t>(tailRow) * KDA_FINALIZE_DIM;
+        RegTensor<float> raw0, raw1, exp0, exp1, dq0, dq1;
         FinalizeLoadPair(raw0, raw1, dqLocalRaw + offset);
-        // Restore the band factor in registers, before the original gradient
-        // arithmetic. Keep the two scaling operations and their rounding order.
-        FinalizeLoadPair(exp0, exp1, g + offset);
-        Sub(exp0, exp0, center0, fpMask);
-        Sub(exp1, exp1, center1, fpMask);
-        Muls(exp0, exp0, KDA_FINALIZE_LN2, fpMask);
-        Muls(exp1, exp1, KDA_FINALIZE_LN2, fpMask);
-        Exp(exp0, exp0, fpMask);
-        Exp(exp1, exp1, fpMask);
-        FinalizeStorePair(bandExp + offset, exp0, exp1, fpMask);
+        FinalizeLoadPair(exp0, exp1, bandExpPos + offset);
         Mul(raw0, raw0, exp0, fpMask);
         Mul(raw1, raw1, exp1, fpMask);
         Muls(raw0, raw0, 1.0f / KDA_FINALIZE_LOCAL_SCALE, fpMask);
@@ -849,15 +1024,11 @@ __simd_vf__ inline void FinalizeStage7VF(__ubuf__ bfloat16_t *dqOut, __ubuf__ fl
         Add(dq1, dq1, raw1, fpMask);
 
         RegTensor<bfloat16_t> qBf;
-        RegTensor<float> q0;
-        RegTensor<float> q1;
+        RegTensor<float> q0, q1;
         FinalizeLoadIn<bfloat16_t, false>(qBf, q + offset);
         CastHalf2Float<bfloat16_t>(q0, q1, qBf, bfMask);
 
-        RegTensor<float> dg0;
-        RegTensor<float> dg1;
-        RegTensor<float> product0;
-        RegTensor<float> product1;
+        RegTensor<float> dg0, dg1, product0, product1;
         FinalizeLoadPair(dg0, dg1, dgBase + offset);
         Mul(product0, q0, raw0, fpMask);
         Mul(product1, q1, raw1, fpMask);
@@ -865,30 +1036,23 @@ __simd_vf__ inline void FinalizeStage7VF(__ubuf__ bfloat16_t *dqOut, __ubuf__ fl
         Add(dg1, dg1, product1, fpMask);
         FinalizeStorePair(dgBase + offset, dg0, dg1, fpMask);
 
-        // exp2(g_i-g_i) is exactly one and its gate derivative is zero.
-        // Keep this diagonal outside the scaled GEMMs, avoiding subtraction
-        // of two rounded, dominant diagonal terms in the small gate gradient.
         RegTensor<bfloat16_t> kb;
         RegTensor<float> k0, k1, diag;
         FinalizeLoadIn<bfloat16_t, false>(kb, k + offset);
         CastHalf2Float<bfloat16_t>(k0, k1, kb, bfMask);
-        DataCopy<float, LoadDist::DIST_BRC_B32>(diag, diagonal + row);
+        DataCopy<float, LoadDist::DIST_BRC_B32>(diag, diagonal + tailRow);
         Mul(k0, k0, diag, fpMask);
         Mul(k1, k1, diag, fpMask);
         Add(dq0, dq0, k0, fpMask);
         Add(dq1, dq1, k1, fpMask);
 
-        if (hasQkL2Norm != 0U) {
-            RegTensor<float> dot;
-            RegTensor<float> rstd;
+        if constexpr (HasQkL2Norm) {
+            RegTensor<float> dot, rstd, dotBrc;
             Mul(product0, dq0, q0, fpMask);
             Mul(product1, dq1, q1, fpMask);
             Add(product0, product0, product1, fpMask);
             ReduceSum(dot, product0, fpMask);
-            DataCopy<float, LoadDist::DIST_BRC_B32>(rstd, qRstd + row);
-            // ReduceSum only guarantees lane 0; broadcast it in-register
-            // instead of a UB scratch round trip.
-            RegTensor<float> dotBrc;
+            DataCopy<float, LoadDist::DIST_BRC_B32>(rstd, qRstd + tailRow);
             Duplicate(dotBrc, dot, fpMask);
             Mul(product0, q0, dotBrc, fpMask);
             Mul(product1, q1, dotBrc, fpMask);
@@ -904,47 +1068,222 @@ __simd_vf__ inline void FinalizeStage7VF(__ubuf__ bfloat16_t *dqOut, __ubuf__ fl
     }
 }
 
-template <typename BetaT>
-__simd_vf__ inline void FinalizeStage9VF(__ubuf__ float *left, __ubuf__ float *right, __ubuf__ float *dbDelta,
-                                         __ubuf__ float *dg, __ubuf__ float *bandExp, __ubuf__ bfloat16_t *k,
-                                         __ubuf__ BetaT *beta, uint16_t rows, __ubuf__ float *diagonal,
-                                         __ubuf__ bfloat16_t *q)
+// Fused Stage9 + Stage10: keeps dkDelta (left) and dbDelta in registers,
+// replaces FP32 Div with Mul(bandExpNeg), reuses k for K L2Norm backward, and
+// emits dkOut and strided dbOut directly in a single 2-row unrolled VF.
+template <typename BetaT, bool HasNorm>
+__simd_vf__ inline void FinalizeStage9And10VF(__ubuf__ bfloat16_t *dkOut, __ubuf__ BetaT *dbOut, __ubuf__ float *left,
+                                              __ubuf__ float *right, __ubuf__ float *dkBase, __ubuf__ float *dbBase,
+                                              __ubuf__ float *dg, __ubuf__ float *bandExpPos,
+                                              __ubuf__ float *bandExpNeg, __ubuf__ bfloat16_t *k,
+                                              __ubuf__ BetaT *beta, __ubuf__ float *kRstd, uint16_t rows,
+                                              __ubuf__ float *diagonal, __ubuf__ bfloat16_t *q)
 {
     LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
     MaskReg mask = FinalizeMask<float, 64>();
     MaskReg bfMask = FinalizeMask<half, 128>();
-    MaskReg one = CreateMask<float, MaskPattern::VL1>();
-    for (uint16_t row = 0; row < FinalizeLoopBound(rows, 32); ++row) {
-        if (row >= rows)
-            continue;
-        uint32_t offset = row * KDA_FINALIZE_DIM;
-        RegTensor<float> l0, l1, r0, r1, e0, e1, k0, k1, g0, g1, b;
+    uint32_t count = 1;
+    MaskReg scalarMask = UpdateMask<float>(count);
+    const uint16_t pairs = rows / 2U;
+    for (uint16_t pair = 0; pair < pairs; ++pair) {
+        const uint16_t row = static_cast<uint16_t>(2U * pair);
+        const uint32_t offA = static_cast<uint32_t>(row) * KDA_FINALIZE_DIM;
+        const uint32_t offB = static_cast<uint32_t>(row + 1U) * KDA_FINALIZE_DIM;
+
+        RegTensor<float> lA0, lA1, lB0, lB1, rA0, rA1, rB0, rB1;
+        RegTensor<float> ePosA0, ePosA1, ePosB0, ePosB1, eNegA0, eNegA1, eNegB0, eNegB1;
+        FinalizeLoadPair(lA0, lA1, left + offA);
+        FinalizeLoadPair(lB0, lB1, left + offB);
+        FinalizeLoadPair(rA0, rA1, right + offA);
+        FinalizeLoadPair(rB0, rB1, right + offB);
+        FinalizeLoadPair(ePosA0, ePosA1, bandExpPos + offA);
+        FinalizeLoadPair(ePosB0, ePosB1, bandExpPos + offB);
+        FinalizeLoadPair(eNegA0, eNegA1, bandExpNeg + offA);
+        FinalizeLoadPair(eNegB0, eNegB1, bandExpNeg + offB);
+
+        Mul(lA0, lA0, ePosA0, mask);
+        Mul(lA1, lA1, ePosA1, mask);
+        Mul(lB0, lB0, ePosB0, mask);
+        Mul(lB1, lB1, ePosB1, mask);
+        Muls(lA0, lA0, 1.0f / KDA_FINALIZE_LOCAL_SCALE, mask);
+        Muls(lA1, lA1, 1.0f / KDA_FINALIZE_LOCAL_SCALE, mask);
+        Muls(lB0, lB0, 1.0f / KDA_FINALIZE_LOCAL_SCALE, mask);
+        Muls(lB1, lB1, 1.0f / KDA_FINALIZE_LOCAL_SCALE, mask);
+        Mul(rA0, rA0, eNegA0, mask);
+        Mul(rA1, rA1, eNegA1, mask);
+        Mul(rB0, rB0, eNegB0, mask);
+        Mul(rB1, rB1, eNegB1, mask);
+        Muls(rA0, rA0, 1.0f / KDA_FINALIZE_LOCAL_SCALE, mask);
+        Muls(rA1, rA1, 1.0f / KDA_FINALIZE_LOCAL_SCALE, mask);
+        Muls(rB0, rB0, 1.0f / KDA_FINALIZE_LOCAL_SCALE, mask);
+        Muls(rB1, rB1, 1.0f / KDA_FINALIZE_LOCAL_SCALE, mask);
+
+        RegTensor<bfloat16_t> kbA, kbB, bbA, bbB;
+        RegTensor<float> kA0, kA1, kB0, kB1, bA, bB;
+        FinalizeLoadIn<bfloat16_t, false>(kbA, k + offA);
+        FinalizeLoadIn<bfloat16_t, false>(kbB, k + offB);
+        CastHalf2Float<bfloat16_t>(kA0, kA1, kbA, bfMask);
+        CastHalf2Float<bfloat16_t>(kB0, kB1, kbB, bfMask);
+        if constexpr (AscendC::IsSameType<BetaT, float>::value) {
+            DataCopy<float, LoadDist::DIST_BRC_B32>(bA, beta + row);
+            DataCopy<float, LoadDist::DIST_BRC_B32>(bB, beta + row + 1U);
+        } else {
+            DataCopy<bfloat16_t, LoadDist::DIST_BRC_B16>(bbA, beta + row);
+            DataCopy<bfloat16_t, LoadDist::DIST_BRC_B16>(bbB, beta + row + 1U);
+            Cast<float, bfloat16_t, ctHalf2Fp32Zero>(bA, bbA, mask);
+            Cast<float, bfloat16_t, ctHalf2Fp32Zero>(bB, bbB, mask);
+        }
+
+        // db = dbBase + sum_d(left * k), stored directly to 32B-strided dbOut.
+        RegTensor<float> pA0, pA1, pB0, pB1, sumA, sumB, dbA, dbB;
+        Mul(pA0, lA0, kA0, mask);
+        Mul(pA1, lA1, kA1, mask);
+        Mul(pB0, lB0, kB0, mask);
+        Mul(pB1, lB1, kB1, mask);
+        Add(pA0, pA0, pA1, mask);
+        Add(pB0, pB0, pB1, mask);
+        ReduceSum(sumA, pA0, mask);
+        ReduceSum(sumB, pB0, mask);
+        DataCopy<float, LoadDist::DIST_BRC_B32>(dbA, dbBase + row);
+        DataCopy<float, LoadDist::DIST_BRC_B32>(dbB, dbBase + row + 1U);
+        Add(dbA, dbA, sumA, scalarMask);
+        Add(dbB, dbB, sumB, scalarMask);
+        if constexpr (AscendC::IsSameType<BetaT, float>::value) {
+            StoreAlign(dbOut + row * 8U, dbA, scalarMask);
+            StoreAlign(dbOut + (row + 1U) * 8U, dbB, scalarMask);
+        } else {
+            RegTensor<bfloat16_t> packedBA, packedBB;
+            Cast<bfloat16_t, float, KDA_FINALIZE_FP32_TO_BF16_RNE>(packedBA, dbA, scalarMask);
+            Cast<bfloat16_t, float, KDA_FINALIZE_FP32_TO_BF16_RNE>(packedBB, dbB, scalarMask);
+            StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(dbOut + row * 16U, packedBA, scalarMask);
+            StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(dbOut + (row + 1U) * 16U, packedBB, scalarMask);
+        }
+
+        Mul(lA0, lA0, bA, mask);
+        Mul(lA1, lA1, bA, mask);
+        Mul(lB0, lB0, bB, mask);
+        Mul(lB1, lB1, bB, mask);
+        Sub(pA0, lA0, rA0, mask);
+        Sub(pA1, lA1, rA1, mask);
+        Sub(pB0, lB0, rB0, mask);
+        Sub(pB1, lB1, rB1, mask);
+        Mul(pA0, pA0, kA0, mask);
+        Mul(pA1, pA1, kA1, mask);
+        Mul(pB0, pB0, kB0, mask);
+        Mul(pB1, pB1, kB1, mask);
+        RegTensor<float> gA0, gA1, gB0, gB1;
+        FinalizeLoadPair(gA0, gA1, dg + offA);
+        FinalizeLoadPair(gB0, gB1, dg + offB);
+        Add(gA0, gA0, pA0, mask);
+        Add(gA1, gA1, pA1, mask);
+        Add(gB0, gB0, pB0, mask);
+        Add(gB1, gB1, pB1, mask);
+        FinalizeStorePair(dg + offA, gA0, gA1, mask);
+        FinalizeStorePair(dg + offB, gB0, gB1, mask);
+
+        Add(lA0, lA0, rA0, mask);
+        Add(lA1, lA1, rA1, mask);
+        Add(lB0, lB0, rB0, mask);
+        Add(lB1, lB1, rB1, mask);
+        RegTensor<bfloat16_t> qbA, qbB;
+        RegTensor<float> qA0, qA1, qB0, qB1, diagA, diagB;
+        FinalizeLoadIn<bfloat16_t, false>(qbA, q + offA);
+        FinalizeLoadIn<bfloat16_t, false>(qbB, q + offB);
+        CastHalf2Float<bfloat16_t>(qA0, qA1, qbA, bfMask);
+        CastHalf2Float<bfloat16_t>(qB0, qB1, qbB, bfMask);
+        DataCopy<float, LoadDist::DIST_BRC_B32>(diagA, diagonal + row);
+        DataCopy<float, LoadDist::DIST_BRC_B32>(diagB, diagonal + row + 1U);
+        Mul(qA0, qA0, diagA, mask);
+        Mul(qA1, qA1, diagA, mask);
+        Mul(qB0, qB0, diagB, mask);
+        Mul(qB1, qB1, diagB, mask);
+        Add(lA0, lA0, qA0, mask);
+        Add(lA1, lA1, qA1, mask);
+        Add(lB0, lB0, qB0, mask);
+        Add(lB1, lB1, qB1, mask);
+
+        RegTensor<float> baseA0, baseA1, baseB0, baseB1;
+        FinalizeLoadPair(baseA0, baseA1, dkBase + offA);
+        FinalizeLoadPair(baseB0, baseB1, dkBase + offB);
+        Add(lA0, lA0, baseA0, mask);
+        Add(lA1, lA1, baseA1, mask);
+        Add(lB0, lB0, baseB0, mask);
+        Add(lB1, lB1, baseB1, mask);
+
+        if constexpr (HasNorm) {
+            RegTensor<float> dotA, dotB, rsA, rsB, dotBrcA, dotBrcB;
+            Mul(pA0, lA0, kA0, mask);
+            Mul(pA1, lA1, kA1, mask);
+            Mul(pB0, lB0, kB0, mask);
+            Mul(pB1, lB1, kB1, mask);
+            Add(pA0, pA0, pA1, mask);
+            Add(pB0, pB0, pB1, mask);
+            ReduceSum(dotA, pA0, mask);
+            ReduceSum(dotB, pB0, mask);
+            DataCopy<float, LoadDist::DIST_BRC_B32>(rsA, kRstd + row);
+            DataCopy<float, LoadDist::DIST_BRC_B32>(rsB, kRstd + row + 1U);
+            Duplicate(dotBrcA, dotA, mask);
+            Duplicate(dotBrcB, dotB, mask);
+            Mul(pA0, kA0, dotBrcA, mask);
+            Mul(pA1, kA1, dotBrcA, mask);
+            Mul(pB0, kB0, dotBrcB, mask);
+            Mul(pB1, kB1, dotBrcB, mask);
+            Sub(lA0, lA0, pA0, mask);
+            Sub(lA1, lA1, pA1, mask);
+            Sub(lB0, lB0, pB0, mask);
+            Sub(lB1, lB1, pB1, mask);
+            Mul(lA0, lA0, rsA, mask);
+            Mul(lA1, lA1, rsA, mask);
+            Mul(lB0, lB0, rsB, mask);
+            Mul(lB1, lB1, rsB, mask);
+        }
+
+        RegTensor<bfloat16_t> packedA, packedB;
+        FinalizeCastBf16(packedA, lA0, lA1, mask);
+        FinalizeCastBf16(packedB, lB0, lB1, mask);
+        StoreAlign(dkOut + offA, packedA, bfMask);
+        StoreAlign(dkOut + offB, packedB, bfMask);
+    }
+    const uint16_t tailRow = static_cast<uint16_t>(pairs * 2U);
+    if (tailRow < rows) {
+        const uint32_t offset = static_cast<uint32_t>(tailRow) * KDA_FINALIZE_DIM;
+        RegTensor<float> l0, l1, r0, r1, ePos0, ePos1, eNeg0, eNeg1, k0, k1, g0, g1, b;
         RegTensor<bfloat16_t> kb, bb;
         FinalizeLoadPair(l0, l1, left + offset);
         FinalizeLoadPair(r0, r1, right + offset);
-        FinalizeLoadPair(e0, e1, bandExp + offset);
-        Mul(l0, l0, e0, mask);
-        Mul(l1, l1, e1, mask);
+        FinalizeLoadPair(ePos0, ePos1, bandExpPos + offset);
+        FinalizeLoadPair(eNeg0, eNeg1, bandExpNeg + offset);
+        Mul(l0, l0, ePos0, mask);
+        Mul(l1, l1, ePos1, mask);
         Muls(l0, l0, 1.0f / KDA_FINALIZE_LOCAL_SCALE, mask);
         Muls(l1, l1, 1.0f / KDA_FINALIZE_LOCAL_SCALE, mask);
-        Div(r0, r0, e0, mask);
-        Div(r1, r1, e1, mask);
+        Mul(r0, r0, eNeg0, mask);
+        Mul(r1, r1, eNeg1, mask);
         Muls(r0, r0, 1.0f / KDA_FINALIZE_LOCAL_SCALE, mask);
         Muls(r1, r1, 1.0f / KDA_FINALIZE_LOCAL_SCALE, mask);
         FinalizeLoadIn<bfloat16_t, false>(kb, k + offset);
         CastHalf2Float<bfloat16_t>(k0, k1, kb, bfMask);
         if constexpr (AscendC::IsSameType<BetaT, float>::value) {
-            DataCopy<float, LoadDist::DIST_BRC_B32>(b, beta + row);
+            DataCopy<float, LoadDist::DIST_BRC_B32>(b, beta + tailRow);
         } else {
-            DataCopy<bfloat16_t, LoadDist::DIST_BRC_B16>(bb, beta + row);
+            DataCopy<bfloat16_t, LoadDist::DIST_BRC_B16>(bb, beta + tailRow);
             Cast<float, bfloat16_t, ctHalf2Fp32Zero>(b, bb, mask);
         }
-        RegTensor<float> p0, p1, sum;
+        RegTensor<float> p0, p1, sum, db;
         Mul(p0, l0, k0, mask);
         Mul(p1, l1, k1, mask);
         Add(p0, p0, p1, mask);
         ReduceSum(sum, p0, mask);
-        DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(dbDelta + row, sum, one);
+        DataCopy<float, LoadDist::DIST_BRC_B32>(db, dbBase + tailRow);
+        Add(db, db, sum, scalarMask);
+        if constexpr (AscendC::IsSameType<BetaT, float>::value) {
+            StoreAlign(dbOut + tailRow * 8U, db, scalarMask);
+        } else {
+            RegTensor<bfloat16_t> packedB;
+            Cast<bfloat16_t, float, KDA_FINALIZE_FP32_TO_BF16_RNE>(packedB, db, scalarMask);
+            StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(dbOut + tailRow * 16U, packedB, scalarMask);
+        }
+
         Mul(l0, l0, b, mask);
         Mul(l1, l1, b, mask);
         Sub(p0, l0, r0, mask);
@@ -955,146 +1294,45 @@ __simd_vf__ inline void FinalizeStage9VF(__ubuf__ float *left, __ubuf__ float *r
         Add(g0, g0, p0, mask);
         Add(g1, g1, p1, mask);
         FinalizeStorePair(dg + offset, g0, g1, mask);
+
         Add(l0, l0, r0, mask);
         Add(l1, l1, r1, mask);
         RegTensor<bfloat16_t> qb;
-        RegTensor<float> q0, q1, diag;
+        RegTensor<float> q0, q1, diag, base0, base1;
         FinalizeLoadIn<bfloat16_t, false>(qb, q + offset);
         CastHalf2Float<bfloat16_t>(q0, q1, qb, bfMask);
-        DataCopy<float, LoadDist::DIST_BRC_B32>(diag, diagonal + row);
+        DataCopy<float, LoadDist::DIST_BRC_B32>(diag, diagonal + tailRow);
         Mul(q0, q0, diag, mask);
         Mul(q1, q1, diag, mask);
         Add(l0, l0, q0, mask);
         Add(l1, l1, q1, mask);
-        FinalizeStorePair(left + offset, l0, l1, mask);
-    }
-}
+        FinalizeLoadPair(base0, base1, dkBase + offset);
+        Add(l0, l0, base0, mask);
+        Add(l1, l1, base1, mask);
 
-template <typename BetaT>
-__simd_vf__ inline void FinalizeStage10VF(__ubuf__ bfloat16_t *out, __ubuf__ BetaT *dbOut, __ubuf__ float *delta,
-                                          __ubuf__ float *base, __ubuf__ float *dbDelta, __ubuf__ float *dbBase,
-                                          __ubuf__ bfloat16_t *k, __ubuf__ float *rstd, uint32_t hasNorm, uint16_t rows)
-{
-    LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
-    MaskReg mask = FinalizeMask<float, 64>();
-    MaskReg bfMask = FinalizeMask<half, 128>();
-    // Interleave independent operations from two rows; handle an odd tail separately.
-    uint16_t row = 0;
-    for (uint16_t pair = 0; pair < FinalizeLoopBound(rows / 2, 16); ++pair) {
-        if (2U * pair + 1U >= rows)
-            continue;
-        row = 2U * pair;
-        uint32_t offsetA = row * KDA_FINALIZE_DIM;
-        uint32_t offsetB = (row + 1U) * KDA_FINALIZE_DIM;
-        RegTensor<float> dA0, dA1, bA0, bA1;
-        RegTensor<float> dB0, dB1, bB0, bB1;
-        FinalizeLoadPair(dA0, dA1, delta + offsetA);
-        FinalizeLoadPair(dB0, dB1, delta + offsetB);
-        FinalizeLoadPair(bA0, bA1, base + offsetA);
-        FinalizeLoadPair(bB0, bB1, base + offsetB);
-        Add(dA0, dA0, bA0, mask);
-        Add(dB0, dB0, bB0, mask);
-        Add(dA1, dA1, bA1, mask);
-        Add(dB1, dB1, bB1, mask);
-        if (hasNorm != 0U) {
-            RegTensor<bfloat16_t> kbA, kbB;
-            RegTensor<float> kA0, kA1, pA0, pA1, dotA, rsA;
-            RegTensor<float> kB0, kB1, pB0, pB1, dotB, rsB;
-            FinalizeLoadIn<bfloat16_t, false>(kbA, k + offsetA);
-            FinalizeLoadIn<bfloat16_t, false>(kbB, k + offsetB);
-            CastHalf2Float<bfloat16_t>(kA0, kA1, kbA, bfMask);
-            CastHalf2Float<bfloat16_t>(kB0, kB1, kbB, bfMask);
-            Mul(pA0, dA0, kA0, mask);
-            Mul(pB0, dB0, kB0, mask);
-            Mul(pA1, dA1, kA1, mask);
-            Mul(pB1, dB1, kB1, mask);
-            Add(pA0, pA0, pA1, mask);
-            Add(pB0, pB0, pB1, mask);
-            ReduceSum(dotA, pA0, mask);
-            ReduceSum(dotB, pB0, mask);
-            DataCopy<float, LoadDist::DIST_BRC_B32>(rsA, rstd + row);
-            DataCopy<float, LoadDist::DIST_BRC_B32>(rsB, rstd + row + 1U);
-            // ReduceSum only guarantees lane 0; broadcast it in-register
-            // instead of a UB scratch round trip.
-            RegTensor<float> dotBrcA, dotBrcB;
-            Duplicate(dotBrcA, dotA, mask);
-            Duplicate(dotBrcB, dotB, mask);
-            Mul(pA0, kA0, dotBrcA, mask);
-            Mul(pB0, kB0, dotBrcB, mask);
-            Mul(pA1, kA1, dotBrcA, mask);
-            Mul(pB1, kB1, dotBrcB, mask);
-            Sub(dA0, dA0, pA0, mask);
-            Sub(dB0, dB0, pB0, mask);
-            Sub(dA1, dA1, pA1, mask);
-            Sub(dB1, dB1, pB1, mask);
-            Mul(dA0, dA0, rsA, mask);
-            Mul(dB0, dB0, rsB, mask);
-            Mul(dA1, dA1, rsA, mask);
-            Mul(dB1, dB1, rsB, mask);
-        }
-        RegTensor<bfloat16_t> packedA, packedB;
-        Cast<bfloat16_t, float, KDA_FINALIZE_FP32_TO_BF16_RNE_ONE>(packedA, dA1, mask);
-        Cast<bfloat16_t, float, KDA_FINALIZE_FP32_TO_BF16_RNE_ONE>(packedB, dB1, mask);
-        Cast<bfloat16_t, float, KDA_FINALIZE_FP32_TO_BF16_RNE>(packedA, dA0, mask);
-        Cast<bfloat16_t, float, KDA_FINALIZE_FP32_TO_BF16_RNE>(packedB, dB0, mask);
-        StoreAlign(out + offsetA, packedA, bfMask);
-        StoreAlign(out + offsetB, packedB, bfMask);
-        row += 2U;
-    }
-    if (row < rows) {
-        uint32_t offset = row * KDA_FINALIZE_DIM;
-        RegTensor<float> d0, d1, b0, b1;
-        FinalizeLoadPair(d0, d1, delta + offset);
-        FinalizeLoadPair(b0, b1, base + offset);
-        Add(d0, d0, b0, mask);
-        Add(d1, d1, b1, mask);
-        if (hasNorm != 0U) {
-            RegTensor<bfloat16_t> kb;
-            RegTensor<float> k0, k1, p0, p1, dot, rs;
-            FinalizeLoadIn<bfloat16_t, false>(kb, k + offset);
-            CastHalf2Float<bfloat16_t>(k0, k1, kb, bfMask);
-            Mul(p0, d0, k0, mask);
-            Mul(p1, d1, k1, mask);
+        if constexpr (HasNorm) {
+            RegTensor<float> dot, rs, dotBrc;
+            Mul(p0, l0, k0, mask);
+            Mul(p1, l1, k1, mask);
             Add(p0, p0, p1, mask);
             ReduceSum(dot, p0, mask);
-            DataCopy<float, LoadDist::DIST_BRC_B32>(rs, rstd + row);
-            // ReduceSum only guarantees lane 0; broadcast it in-register
-            // instead of a UB scratch round trip.
-            RegTensor<float> dotBrc;
+            DataCopy<float, LoadDist::DIST_BRC_B32>(rs, kRstd + tailRow);
             Duplicate(dotBrc, dot, mask);
             Mul(p0, k0, dotBrc, mask);
             Mul(p1, k1, dotBrc, mask);
-            Sub(d0, d0, p0, mask);
-            Sub(d1, d1, p1, mask);
-            Mul(d0, d0, rs, mask);
-            Mul(d1, d1, rs, mask);
+            Sub(l0, l0, p0, mask);
+            Sub(l1, l1, p1, mask);
+            Mul(l0, l0, rs, mask);
+            Mul(l1, l1, rs, mask);
         }
+
         RegTensor<bfloat16_t> packed;
-        Cast<bfloat16_t, float, KDA_FINALIZE_FP32_TO_BF16_RNE_ONE>(packed, d1, mask);
-        Cast<bfloat16_t, float, KDA_FINALIZE_FP32_TO_BF16_RNE>(packed, d0, mask);
-        StoreAlign(out + offset, packed, bfMask);
-    }
-    // One 32-byte UB row per scalar enables a single strided token-major DMA.
-    uint32_t count = 1;
-    MaskReg scalarMask = UpdateMask<float>(count);
-    for (uint16_t row = 0; row < FinalizeLoopBound(rows, 32); ++row) {
-        if (row >= rows)
-            continue;
-        RegTensor<float> db, deltaB;
-        DataCopy<float, LoadDist::DIST_BRC_B32>(db, dbBase + row);
-        DataCopy<float, LoadDist::DIST_BRC_B32>(deltaB, dbDelta + row);
-        Add(db, db, deltaB, scalarMask);
-        if constexpr (AscendC::IsSameType<BetaT, float>::value) {
-            StoreAlign(dbOut + row * 8, db, scalarMask);
-        } else {
-            RegTensor<bfloat16_t> packedB;
-            Cast<bfloat16_t, float, KDA_FINALIZE_FP32_TO_BF16_RNE>(packedB, db, scalarMask);
-            StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(dbOut + row * 16, packedB, scalarMask);
-        }
+        FinalizeCastBf16(packed, l0, l1, mask);
+        StoreAlign(dkOut + offset, packed, bfMask);
     }
 }
 
-// The dW residual has 128 columns. Produce one NZ row per iteration.
+// The dW residual has 128 columns. Produce two interleaved NZ rows per iteration.
 __simd_vf__ inline void FinalizeDwResidualVF(__ubuf__ bfloat16_t *dst, __ubuf__ float *src)
 {
     MaskReg fpMask = FinalizeMask<float, 64>();
@@ -1105,9 +1343,9 @@ __simd_vf__ inline void FinalizeDwResidualVF(__ubuf__ bfloat16_t *dst, __ubuf__ 
     Muls(block, block, uint16_t(1008), bfMask);
     Add(nzIndex, column, block, bfMask);
     static_assert(KDA_FINALIZE_CHUNK % 2U == 0U, "unrolled pairs need an even trip");
-    // Interleave independent operations from two rows; keep the tail outside the loop.
-    uint16_t row = 0;
-    for (; row + 1U < KDA_FINALIZE_CHUNK; row += 2U) {
+    constexpr uint16_t pairs = KDA_FINALIZE_CHUNK / 2U;
+    for (uint16_t pair = 0; pair < pairs; ++pair) {
+        const uint16_t row = static_cast<uint16_t>(2U * pair);
         RegTensor<float> valueA0, valueA1, highA0, highA1;
         RegTensor<float> valueB0, valueB1, highB0, highB1;
         RegTensor<bfloat16_t> packedA, packedB;
@@ -1130,19 +1368,6 @@ __simd_vf__ inline void FinalizeDwResidualVF(__ubuf__ bfloat16_t *dst, __ubuf__ 
         Scatter(dst + row * 16, packedA, nzIndex, bfMask);
         Scatter(dst + (row + 1U) * 16, packedB, nzIndex, bfMask);
     }
-    if (row < KDA_FINALIZE_CHUNK) {
-        RegTensor<float> value0, value1, high0, high1;
-        RegTensor<bfloat16_t> packed;
-        FinalizeLoadPair(value0, value1, src + row * 128);
-        Cast<bfloat16_t, float, KDA_FINALIZE_FP32_TO_BF16_RNE_ONE>(packed, value1, fpMask);
-        Cast<bfloat16_t, float, KDA_FINALIZE_FP32_TO_BF16_RNE>(packed, value0, fpMask);
-        CastHalf2Float<bfloat16_t>(high0, high1, packed, bfMask);
-        Sub(value0, value0, high0, fpMask);
-        Sub(value1, value1, high1, fpMask);
-        Cast<bfloat16_t, float, KDA_FINALIZE_FP32_TO_BF16_RNE_ONE>(packed, value1, fpMask);
-        Cast<bfloat16_t, float, KDA_FINALIZE_FP32_TO_BF16_RNE>(packed, value0, fpMask);
-        Scatter(dst + row * 16, packed, nzIndex, bfMask);
-    }
 }
 
 __simd_vf__ inline void FinalizeResidualVF(__ubuf__ bfloat16_t *dst, __ubuf__ float *src, uint16_t blocks)
@@ -1155,12 +1380,9 @@ __simd_vf__ inline void FinalizeResidualVF(__ubuf__ bfloat16_t *dst, __ubuf__ fl
     Muls(block, block, uint16_t(1008), indexMask);
     Add(nzIndex, column, block, indexMask);
     // Interleave independent operations from two blocks; handle an odd tail separately.
-    // The loop variable is named blk to avoid redefining the function-scope RegTensor named block.
-    uint16_t blk = 0;
-    for (uint16_t pair = 0; pair < FinalizeLoopBound(blocks / 2, 32); ++pair) {
-        if (2U * pair + 1U >= blocks)
-            continue;
-        blk = 2U * pair;
+    const uint16_t pairs = blocks / 2U;
+    for (uint16_t pair = 0; pair < pairs; ++pair) {
+        const uint16_t blk = static_cast<uint16_t>(2U * pair);
         RegTensor<float> valueA, highA;
         RegTensor<float> valueB, highB;
         RegTensor<bfloat16_t> packedA, packedB;
@@ -1176,17 +1398,17 @@ __simd_vf__ inline void FinalizeResidualVF(__ubuf__ bfloat16_t *dst, __ubuf__ fl
         Cast<bfloat16_t, float, KDA_FINALIZE_FP32_TO_BF16_RNE>(packedB, valueB, mask);
         FinalizeStoreNz64(dst + blk * 16U, packedA, nzIndex);
         FinalizeStoreNz64(dst + (blk + 1U) * 16U, packedB, nzIndex);
-        blk += 2U;
     }
-    if (blk < blocks) {
+    const uint16_t tailBlk = static_cast<uint16_t>(pairs * 2U);
+    if (tailBlk < blocks) {
         RegTensor<float> value, high;
         RegTensor<bfloat16_t> packed;
-        FinalizeLoad64(value, src + blk * 64U);
+        FinalizeLoad64(value, src + tailBlk * 64U);
         Cast<bfloat16_t, float, KDA_FINALIZE_FP32_TO_BF16_RNE>(packed, value, mask);
         Cast<float, bfloat16_t, ctHalf2Fp32Zero>(high, packed, mask);
         Sub(value, value, high, mask);
         Cast<bfloat16_t, float, KDA_FINALIZE_FP32_TO_BF16_RNE>(packed, value, mask);
-        FinalizeStoreNz64(dst + blk * 16U, packed, nzIndex);
+        FinalizeStoreNz64(dst + tailBlk * 16U, packed, nzIndex);
     }
 }
 
