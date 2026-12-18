@@ -97,16 +97,19 @@ __aicore__ inline void RestoreFnLocalPartialsRegbase(
     }
 }
 
-template <typename T, int32_t kTemplateWidth, bool hasActivation>
+// hasBias: bias 在 silu 之前加进 output（out = act(acc + bias)），只读不参与
+// state 递推，寄存器开销 1 个 RegTensor<float>。默认 false 时与上游等价。
+template <typename T, int32_t kTemplateWidth, bool hasActivation, bool hasBias = false>
 __aicore__ inline void ComputeFnRollingTokenRegbase(
     LocalTensor<T> ring, LocalTensor<float> weightF, LocalTensor<float> state0F, LocalTensor<float> state1F,
-    LocalTensor<float> state2F, LocalTensor<T> out, uint32_t dataCount, uint32_t tileStep)
+    LocalTensor<float> state2F, LocalTensor<float> biasF, LocalTensor<T> out, uint32_t dataCount, uint32_t tileStep)
 {
     __ubuf__ T *ringAddr = (__ubuf__ T *)ring.GetPhyAddr();
     __ubuf__ float *weightAddr = (__ubuf__ float *)weightF.GetPhyAddr();
     __ubuf__ float *state0Addr = (__ubuf__ float *)state0F.GetPhyAddr();
     __ubuf__ float *state1Addr = (__ubuf__ float *)state1F.GetPhyAddr();
     __ubuf__ float *state2Addr = (__ubuf__ float *)state2F.GetPhyAddr();
+    __ubuf__ float *biasAddr = (__ubuf__ float *)biasF.GetPhyAddr();
     __ubuf__ T *outAddr = (__ubuf__ T *)out.GetPhyAddr();
 
     uint16_t colLoopTimes = static_cast<uint16_t>(Ceil(dataCount, REGBASE_VECTOR_LENGTH));
@@ -123,6 +126,7 @@ __aicore__ inline void ComputeFnRollingTokenRegbase(
         RegTensor<float> state1F;
         RegTensor<float> state2F;
         RegTensor<float> outputF;
+        RegTensor<float> biasRegF;
         RegTensor<float> tmpF;
         MaskReg pregLoop;
         for (uint16_t j = 0; j < colLoopTimes; ++j) {
@@ -168,6 +172,12 @@ __aicore__ inline void ComputeFnRollingTokenRegbase(
                 StoreAlign<float>(state2Addr + j * REGBASE_VECTOR_LENGTH, state2F, pregLoop);
             }
             StoreAlign<float>(state0Addr + j * REGBASE_VECTOR_LENGTH, state0F, pregLoop);
+
+            // hasBias：bias 叠加在激活之前（vllm 语义 out = act(acc + bias)）。
+            if constexpr (hasBias) {
+                LoadAlign<float>(biasRegF, biasAddr + j * REGBASE_VECTOR_LENGTH);
+                Add(outputF, outputF, biasRegF, pregLoop);
+            }
 
             if constexpr (hasActivation) {
                 Muls(tmpF, outputF, -1.0f, pregLoop);
@@ -289,11 +299,11 @@ __aicore__ inline void ComputeUpdateWindowRegbase(LocalTensor<T> window, LocalTe
     }
 }
 
-template <typename T, int32_t kTemplateWidth, bool hasActivation>
+template <typename T, int32_t kTemplateWidth, bool hasActivation, bool hasBias = false>
 __aicore__ inline void ComputeFnRollingTokenPairRegbase(
     LocalTensor<T> ringA, LocalTensor<T> ringB, LocalTensor<float> weightF, LocalTensor<float> state0F,
-    LocalTensor<float> state1F, LocalTensor<float> state2F, LocalTensor<T> outA, LocalTensor<T> outB,
-    uint32_t dataCount, uint32_t tileStep)
+    LocalTensor<float> state1F, LocalTensor<float> state2F, LocalTensor<float> biasF, LocalTensor<T> outA,
+    LocalTensor<T> outB, uint32_t dataCount, uint32_t tileStep)
 {
     __ubuf__ T *ringAAddr = (__ubuf__ T *)ringA.GetPhyAddr();
     __ubuf__ T *ringBAddr = (__ubuf__ T *)ringB.GetPhyAddr();
@@ -301,6 +311,7 @@ __aicore__ inline void ComputeFnRollingTokenPairRegbase(
     __ubuf__ float *state0Addr = (__ubuf__ float *)state0F.GetPhyAddr();
     __ubuf__ float *state1Addr = (__ubuf__ float *)state1F.GetPhyAddr();
     __ubuf__ float *state2Addr = (__ubuf__ float *)state2F.GetPhyAddr();
+    __ubuf__ float *biasAddr = (__ubuf__ float *)biasF.GetPhyAddr();
     __ubuf__ T *outAAddr = (__ubuf__ T *)outA.GetPhyAddr();
     __ubuf__ T *outBAddr = (__ubuf__ T *)outB.GetPhyAddr();
 
@@ -318,6 +329,7 @@ __aicore__ inline void ComputeFnRollingTokenPairRegbase(
         RegTensor<float> state1F;
         RegTensor<float> state2F;
         RegTensor<float> outputF;
+        RegTensor<float> biasRegF;
         RegTensor<float> tmpF;
         MaskReg pregLoop;
         for (uint16_t j = 0; j < colLoopTimes; ++j) {
@@ -349,6 +361,10 @@ __aicore__ inline void ComputeFnRollingTokenPairRegbase(
             } else if constexpr (kTemplateWidth == 4) {
                 Mul(tmpF, tokenF, weight3F, pregLoop);
                 Add(outputF, state0F, tmpF, pregLoop);
+            }
+            if constexpr (hasBias) {
+                LoadAlign<float>(biasRegF, biasAddr + j * REGBASE_VECTOR_LENGTH);
+                Add(outputF, outputF, biasRegF, pregLoop);
             }
             if constexpr (hasActivation) {
                 Muls(tmpF, outputF, -1.0f, pregLoop);
@@ -387,6 +403,10 @@ __aicore__ inline void ComputeFnRollingTokenPairRegbase(
             } else if constexpr (kTemplateWidth == 4) {
                 Mul(tmpF, tokenF, weight3F, pregLoop);
                 Add(outputF, state0F, tmpF, pregLoop);
+            }
+            if constexpr (hasBias) {
+                LoadAlign<float>(biasRegF, biasAddr + j * REGBASE_VECTOR_LENGTH);
+                Add(outputF, outputF, biasRegF, pregLoop);
             }
             if constexpr (hasActivation) {
                 Muls(tmpF, outputF, -1.0f, pregLoop);

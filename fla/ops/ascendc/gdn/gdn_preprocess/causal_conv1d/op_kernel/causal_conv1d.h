@@ -584,7 +584,13 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::RestoreFnLocalPartials(int32_t baseD
 
     auto cl = CalcBufLayout::FromCalcBuf(calcBuf, TileStep());
     LocalTensor<float> &weightF = cl.weightF;
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+    // 9201 hasBias: state2F lives in the dedicated currF slot (biasF keeps bias),
+    // matching ProcessFnRollingTokenOut/Pair so the partial state round-trips.
+    LocalTensor<float> &state2F = cl.currF;
+#else
     LocalTensor<float> &state2F = cl.biasF;
+#endif
     LocalTensor<float> &state1F = cl.accF;
     LocalTensor<float> &state0F = cl.tmpF;
     LocalTensor<float> &currF = cl.currF;
@@ -681,6 +687,8 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::AdvanceFnLocalPartials(int32_t slotC
 
     auto cl = CalcBufLayout::FromCalcBuf(calcBuf, TileStep());
     LocalTensor<float> &weightF = cl.weightF;
+    // Only the arch32 ProcessFnRollingToken path calls Advance; 9201 goes through
+    // ProcessFnRollingTokenOut/Pair, so the legacy biasF binding stays valid here.
     LocalTensor<float> &state2F = cl.biasF;
     LocalTensor<float> &state1F = cl.accF;
     LocalTensor<float> &state0F = cl.tmpF;
@@ -759,9 +767,18 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessFnRollingTokenOut(int32_t sta
 {
     auto cl = CalcBufLayout::FromCalcBuf(calcBuf, TileStep());
     LocalTensor<float> &weightF = cl.weightF;
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+    // 9201 hasBias: state2F moves to the dedicated currF slot so biasF keeps the
+    // bias, letting the FnRolling path take bias-bearing Fwd cases.
+    LocalTensor<float> &state2F = cl.currF;
+#else
     LocalTensor<float> &state2F = cl.biasF;
+#endif
     LocalTensor<float> &state1F = cl.accF;
     LocalTensor<float> &state0F = cl.tmpF;
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+    LocalTensor<float> &biasF = cl.biasF;
+#endif
     LocalTensor<T> ring = inBuf.Get<T>();
     LocalTensor<T> outT = outBuf.Get<T>();
     const bool hasActivation = HasActivation();
@@ -772,6 +789,29 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessFnRollingTokenOut(int32_t sta
         outSlotDirty = false;
     }
 
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+    const bool hasBias = HasBias();
+    if (hasBias) {
+        if (hasActivation) {
+            ComputeFnRollingTokenRegbase<T, kTemplateWidth, true, true>(
+                ring[slotCurr * TileStep()], weightF[w0Idx * TileStep()], state0F, state1F, state2F, biasF, outSlotT,
+                baseDim, TileStep());
+        } else {
+            ComputeFnRollingTokenRegbase<T, kTemplateWidth, false, true>(
+                ring[slotCurr * TileStep()], weightF[w0Idx * TileStep()], state0F, state1F, state2F, biasF, outSlotT,
+                baseDim, TileStep());
+        }
+    } else if (hasActivation) {
+        ComputeFnRollingTokenRegbase<T, kTemplateWidth, true, false>(
+            ring[slotCurr * TileStep()], weightF[w0Idx * TileStep()], state0F, state1F, state2F, biasF, outSlotT,
+            baseDim, TileStep());
+    } else {
+        ComputeFnRollingTokenRegbase<T, kTemplateWidth, false, false>(
+            ring[slotCurr * TileStep()], weightF[w0Idx * TileStep()], state0F, state1F, state2F, biasF, outSlotT,
+            baseDim, TileStep());
+    }
+#else
+    // 3510 keeps the upstream signature (no bias parameter, bias gate closed).
     if (hasActivation) {
         ComputeFnRollingTokenRegbase<T, kTemplateWidth, true>(
             ring[slotCurr * TileStep()], weightF[w0Idx * TileStep()], state0F, state1F, state2F, outSlotT, baseDim,
@@ -781,6 +821,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessFnRollingTokenOut(int32_t sta
             ring[slotCurr * TileStep()], weightF[w0Idx * TileStep()], state0F, state1F, state2F, outSlotT, baseDim,
             TileStep());
     }
+#endif
     PipeBarrier<PIPE_V>();
 
     SetFlag<HardEvent::V_MTE3>(outVToMte3Event_[outSlot]);
@@ -798,9 +839,16 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessFnRollingTokenPair(int32_t st
 {
     auto cl = CalcBufLayout::FromCalcBuf(calcBuf, TileStep());
     LocalTensor<float> &weightF = cl.weightF;
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+    LocalTensor<float> &state2F = cl.currF;
+#else
     LocalTensor<float> &state2F = cl.biasF;
+#endif
     LocalTensor<float> &state1F = cl.accF;
     LocalTensor<float> &state0F = cl.tmpF;
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+    LocalTensor<float> &biasF = cl.biasF;
+#endif
     LocalTensor<T> ring = inBuf.Get<T>();
     LocalTensor<T> outT = outBuf.Get<T>();
     const bool hasActivation = HasActivation();
@@ -812,6 +860,29 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessFnRollingTokenPair(int32_t st
         outSlotDirty = false;
     }
 
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+    const bool hasBias = HasBias();
+    if (hasBias) {
+        if (hasActivation) {
+            ComputeFnRollingTokenPairRegbase<T, kTemplateWidth, true, true>(
+                ring[slotA * TileStep()], ring[(slotA + 1) * TileStep()], weightF[w0Idx * TileStep()], state0F,
+                state1F, state2F, biasF, outA, outB, baseDim, TileStep());
+        } else {
+            ComputeFnRollingTokenPairRegbase<T, kTemplateWidth, false, true>(
+                ring[slotA * TileStep()], ring[(slotA + 1) * TileStep()], weightF[w0Idx * TileStep()], state0F,
+                state1F, state2F, biasF, outA, outB, baseDim, TileStep());
+        }
+    } else if (hasActivation) {
+        ComputeFnRollingTokenPairRegbase<T, kTemplateWidth, true, false>(
+            ring[slotA * TileStep()], ring[(slotA + 1) * TileStep()], weightF[w0Idx * TileStep()], state0F, state1F,
+            state2F, biasF, outA, outB, baseDim, TileStep());
+    } else {
+        ComputeFnRollingTokenPairRegbase<T, kTemplateWidth, false, false>(
+            ring[slotA * TileStep()], ring[(slotA + 1) * TileStep()], weightF[w0Idx * TileStep()], state0F, state1F,
+            state2F, biasF, outA, outB, baseDim, TileStep());
+    }
+#else
+    // 3510 keeps the upstream signature (no bias parameter, bias gate closed).
     if (hasActivation) {
         ComputeFnRollingTokenPairRegbase<T, kTemplateWidth, true>(
             ring[slotA * TileStep()], ring[(slotA + 1) * TileStep()], weightF[w0Idx * TileStep()], state0F, state1F,
@@ -821,6 +892,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessFnRollingTokenPair(int32_t st
             ring[slotA * TileStep()], ring[(slotA + 1) * TileStep()], weightF[w0Idx * TileStep()], state0F, state1F,
             state2F, outA, outB, baseDim, TileStep());
     }
+#endif
     PipeBarrier<PIPE_V>();
 
     SetFlag<HardEvent::V_MTE3>(outVToMte3Event_[outSlot]);
@@ -1452,7 +1524,13 @@ __aicore__ inline bool CAUSAL_CONV1D_CLASS::HasConvStates() const
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
 __aicore__ inline bool CAUSAL_CONV1D_CLASS::IsFnRollingFastPathEnabled() const
 {
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+    // 9201 keeps the bias in the RegBase FnRolling path (biasF slot, applied
+    // before activation), so bias-bearing Fwd cases skip the generic slow path.
+    return !kIsUpdateMode && (tilingData_ != nullptr) && (tilingData_->hasNumAcceptedTokens == 0);
+#else
     return !kIsUpdateMode && (tilingData_ != nullptr) && (tilingData_->hasNumAcceptedTokens == 0) && !HasBias();
+#endif
 }
 
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
