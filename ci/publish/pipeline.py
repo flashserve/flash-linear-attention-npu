@@ -1,6 +1,7 @@
 """Run one native builder, one OBS queue and one device queue per architecture."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 import subprocess
@@ -10,16 +11,66 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from build_wheels import build_native
-from package_plan import atomic_write
+from package_plan import DEFAULT_REPO, atomic_write, request_json
 from upload_plan import upload
-from wheel_contract import SOC_TO_PACKAGE, TARGETS, expected_rows
+from wheel_contract import SHA_RE, SOC_TO_PACKAGE, TARGETS, expected_rows
+
+UPSTREAM = f"https://github.com/{DEFAULT_REPO}.git"
+# Bound the number of single-blob requests per branch. Use a fresh fetch for larger gaps.
+MAX_BLOB_REQUESTS = 32
 
 
-def checkout(repo, sha):
-    # The Actions checkout contains all refs. Keep build mounts independent of
-    # the control checkout and of each other, including their Git object files.
-    subprocess.run(["git", "clone", "-q", "--no-hardlinks", "--no-checkout", ".", str(repo)], check=True)
-    subprocess.run(["git", "-C", str(repo), "checkout", "-q", "--detach", sha], check=True)
+def restore_blobs(git, sha, token):
+    # A partial clone can have the commit and all trees but lack source blobs.
+    # Check only this snapshot, not unrelated history or submodule commits.
+    tree = subprocess.check_output([*git, "ls-tree", "-r", sha])
+    entries = (line.split(maxsplit=3) for line in tree.splitlines())
+    blobs = sorted({oid for _, kind, oid, _ in entries if kind == b"blob"})
+    types = subprocess.check_output([*git, "cat-file", "--batch-check=%(objecttype)"],
+                                    input=b"\n".join(blobs) + b"\n").splitlines()
+    missing = [oid.decode("ascii") for oid, kind in zip(blobs, types, strict=True) if kind != b"blob"]
+    if not blobs or len(missing) > MAX_BLOB_REQUESTS:
+        raise ValueError(f"Incomplete source tree for {sha}: {len(missing)} missing blobs")
+    if missing:
+        print(f"::warning::Restoring {len(missing)} missing blobs for {sha}", flush=True)
+    for oid in missing:
+        data = request_json(f"https://api.github.com/repos/{DEFAULT_REPO}/git/blobs/{oid}", token, attempts=3)
+        if data.get("encoding") != "base64" or data.get("sha") != oid:
+            raise RuntimeError(f"Unexpected GitHub blob for {oid}")
+        contents = base64.b64decode(data["content"])
+        actual = subprocess.check_output([*git, "hash-object", "-w", "--stdin"], input=contents)
+        if actual.strip().decode("ascii") != oid:
+            raise RuntimeError(f"Git blob integrity check failed for {oid}")
+
+
+def checkout_tree(repo, sha, token):
+    git = ["git", "-C", str(repo)]
+    restore_blobs(git, sha, token)
+    subprocess.run([*git, "checkout", "-q", "--detach", sha], check=True)
+    if subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip() != sha:
+        raise ValueError(f"Unexpected checkout for {sha}")
+    subprocess.run([*git, "diff", "--quiet", sha, "--"], check=True)
+
+
+def checkout(repo, sha, token=""):
+    if not SHA_RE.fullmatch(sha):
+        raise ValueError("Expected a pinned commit SHA")
+    with tempfile.TemporaryDirectory(dir=repo.parent) as tmp:
+        source = Path(tmp) / "local"
+        try:
+            subprocess.run(["git", "clone", "-q", "--no-hardlinks", "--no-checkout", ".", str(source)],
+                           check=True)
+            checkout_tree(source, sha, token)
+        except (subprocess.CalledProcessError, ValueError) as exc:
+            # A fetch into the same repository may skip objects reachable from a known commit.
+            print(f"::warning::Local checkout failed ({exc}), fetching pinned commit {sha}", flush=True)
+            source = Path(tmp) / "upstream"
+            subprocess.run(["git", "init", "-q", str(source)], check=True)
+            subprocess.run(["git", "-C", str(source), "fetch", "--quiet", "--depth=1", "--no-tags",
+                            "--no-recurse-submodules", UPSTREAM, sha],
+                           check=True, env=dict(os.environ, GIT_TERMINAL_PROMPT="0"), timeout=300)
+            checkout_tree(source, sha, token)
+        source.rename(repo)
 
 
 def attempt(label, action, *args, **kwargs):
@@ -35,6 +86,7 @@ def attempt(label, action, *args, **kwargs):
 
 def run():
     credentials = os.environ.pop("OBS_ACCESS_KEY", ""), os.environ.pop("OBS_SECRET_KEY", "")
+    token = os.environ.pop("GITHUB_TOKEN", "")
     env = os.environ.copy()
     plan = json.loads(env["PLAN_JSON"])
     arch = env["DAILY_ARCH"]
@@ -65,7 +117,7 @@ def run():
             repo = Path(sources) / branch
             if branch in unavailable:
                 continue
-            if not repo.exists() and not attempt(f"Checkout {branch}", checkout, repo, row["sha"]):
+            if not repo.exists() and not attempt(f"Checkout {branch}", checkout, repo, row["sha"], token):
                 # A failed checkout can leave a valid HEAD but incomplete source files.
                 unavailable.add(branch)
                 failed = True

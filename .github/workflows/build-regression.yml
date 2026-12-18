@@ -77,6 +77,7 @@ jobs:
         run: bash ci/publish/prepare_runner.sh
       - name: Build regression wheels first and publish each validated wheel
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           OBS_ACCESS_KEY: ${{ secrets.OBS_ACCESS_KEY }}
           OBS_SECRET_KEY: ${{ secrets.OBS_SECRET_KEY }}
           CI_NPU_LOCK_DIR: /home/huangjunzhe/ci/tmp/npu-locks
