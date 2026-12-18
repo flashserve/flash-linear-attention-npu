@@ -1,0 +1,123 @@
+{
+  "fla_commit": "b0de6fc886300ef99b019591cd67abca3f77527b",
+  "reference_mode": "original FLA Triton Ascend, separate source tree",
+  "source_sha256": {
+    "fla/ops/gdn2/chunk_fwd.py": "fd0616717c1847562a9a8d71035c0d00e433ea0848af1a624df85de0c8ff3139",
+    "fla/ops/gdn2/chunk_intra.py": "8d88d591baacd4981867d2a423b63aae702e1f99b884ee37d8c6865f41e5158b",
+    "fla/ops/gdn2/wy_fast.py": "0655ab9c9ff37b1bd7eadb434fd2c309cdbb6e70f4c69f58b7f24dcf784385d5",
+    "fla/ops/common/backends/triton_ascend/chunk_delta_h.py": "6ec430af03abe32b8be76c55c727a784df134b01ef311ff5c6e50140d32cac43"
+  },
+  "compile_adaptations": [
+    {
+      "compile_option": "enable_ubuf_saving",
+      "original": true,
+      "change": "omitted for older compiler; formulas unchanged"
+    }
+  ],
+  "torch": "2.7.1+cpu",
+  "triton": "3.2.0",
+  "shape_b_s_h_k_v": [
+    1,
+    16,
+    1,
+    64,
+    64
+  ],
+  "seed": 20261117,
+  "timing_seconds_including_JIT": 2.15097729023546,
+  "observations": {
+    "attn_out": {
+      "max_abs": 8.435258230104874e-05,
+      "mean_abs": 1.0929853092701745e-05,
+      "fla_dtype": "torch.bfloat16",
+      "finite": true
+    },
+    "final_state": {
+      "max_abs": 0.0008474593588605195,
+      "mean_abs": 7.867620577234197e-05,
+      "fla_dtype": "torch.float32",
+      "finite": true
+    }
+  },
+  "intermediate_observations": {
+    "gk": {
+      "max_abs": 2.1774618041980887e-07,
+      "mean_abs": 3.486880077554737e-08,
+      "rounding_floor_max_abs": 5.9005657915278675e-08,
+      "max_abs_vs_rounded_cpu": 2.384185791015625e-07,
+      "fla_dtype": "torch.float32",
+      "finite": true
+    },
+    "Aqk": {
+      "max_abs": 8.088868344202638e-05,
+      "mean_abs": 7.619905609906598e-06,
+      "rounding_floor_max_abs": 8.088868344202638e-05,
+      "max_abs_vs_rounded_cpu": 0.0,
+      "fla_dtype": "torch.bfloat16",
+      "finite": true
+    },
+    "Akk": {
+      "max_abs": 0.00042581132198013516,
+      "mean_abs": 2.772801680087827e-05,
+      "rounding_floor_max_abs": 0.00042581132198013516,
+      "max_abs_vs_rounded_cpu": 0.0,
+      "fla_dtype": "torch.bfloat16",
+      "finite": true
+    },
+    "w": {
+      "max_abs": 0.0012349304195065636,
+      "mean_abs": 6.438572113170478e-05,
+      "rounding_floor_max_abs": 0.0007181945804934364,
+      "max_abs_vs_rounded_cpu": 0.001953125,
+      "fla_dtype": "torch.bfloat16",
+      "finite": true
+    },
+    "u": {
+      "max_abs": 0.001521161785293823,
+      "mean_abs": 0.00015463963551477178,
+      "rounding_floor_max_abs": 0.0009392121745997462,
+      "max_abs_vs_rounded_cpu": 0.001953125,
+      "fla_dtype": "torch.bfloat16",
+      "finite": true
+    },
+    "qg": {
+      "max_abs": 0.0008216638784507291,
+      "mean_abs": 8.78405873178057e-05,
+      "rounding_floor_max_abs": 0.0008216638784507291,
+      "max_abs_vs_rounded_cpu": 0.0,
+      "fla_dtype": "torch.bfloat16",
+      "finite": true
+    },
+    "kg": {
+      "max_abs": 0.0009004330618254119,
+      "mean_abs": 8.392247253558617e-05,
+      "rounding_floor_max_abs": 0.0009004330618254119,
+      "max_abs_vs_rounded_cpu": 0.0,
+      "fla_dtype": "torch.bfloat16",
+      "finite": true
+    },
+    "v_new": {
+      "max_abs": 0.0022659607451820385,
+      "mean_abs": 0.00018970362689297177,
+      "rounding_floor_max_abs": 0.0009458139796343357,
+      "max_abs_vs_rounded_cpu": 0.001953125,
+      "fla_dtype": "torch.bfloat16",
+      "finite": true
+    },
+    "h": {
+      "max_abs": 6.094388663768768e-05,
+      "mean_abs": 1.1013153326966396e-05,
+      "rounding_floor_max_abs": 6.094388663768768e-05,
+      "max_abs_vs_rounded_cpu": 0.0,
+      "fla_dtype": "torch.bfloat16",
+      "finite": true
+    },
+    "fwd_h_state_identity": {
+      "max_abs": 0.0005051065847956962,
+      "meaning": "final state versus exp(FLA Glast)*initial + FLA kg.T @ stored FLA v_new",
+      "limitation": "stored v_new is BF16; this does not emulate pre-store internal precision"
+    }
+  },
+  "status": "executed_not_precision_accepted",
+  "scope": "single fixed-FLA environment probe; no AscendC DUT, threshold or L1 acceptance"
+}

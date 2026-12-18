@@ -1,0 +1,261 @@
+{
+  "ct_version": "0.6.1",
+  "implementation_role": "ascendc_prepare_stage1",
+  "full_forward_acceptance": false,
+  "bench_source": "CPU FP32 staged operand arithmetic; FP64 truth; full FLA acceptance remains separate",
+  "checks": {
+    "qplus": {
+      "mixed_pass": true,
+      "rtol": 0.008,
+      "atol": 0.0005,
+      "max_abs_error": 0.0009723390807547805,
+      "ct_l1_success": true,
+      "ct_result": {
+        "success": true,
+        "metrics_test": {
+          "max_re": 0.0038716217291062767,
+          "mean_re": 0.0013065080226223765,
+          "rmse": 0.00015499345002888902,
+          "small_err_count": 0,
+          "small_total_count": 590,
+          "total_count": 16640
+        },
+        "metrics_bench": {
+          "max_re": 0.0038716217291062767,
+          "mean_re": 0.0013065080226223765,
+          "rmse": 0.00015499345002888902,
+          "small_err_count": 0,
+          "small_total_count": 590,
+          "total_count": 16640
+        },
+        "ratios": {
+          "max_re_ratio": 0.9911351626512068,
+          "mean_re_ratio": 0.3344660537913284,
+          "rmse_ratio": 0.03967832320739559,
+          "small_err_ratio": 0.0
+        },
+        "small_value_stats": {
+          "total_count": 16640,
+          "small_total_count": 590,
+          "small_total_percent": 3.545673076923077,
+          "test_small_err_count": 0,
+          "test_small_err_percent": 0.0,
+          "bench_small_err_count": 0,
+          "bench_small_err_percent": 0.0
+        },
+        "data_stats": {
+          "test": {
+            "count": 16640,
+            "finite_count": 16640,
+            "nan_count": 0,
+            "inf_count": 0,
+            "max": 0.416015625,
+            "min": -0.47265625,
+            "mean": -0.0006815737180519276,
+            "median": -0.0008335113525390625,
+            "var": 0.008958655905399083
+          },
+          "golden": {
+            "count": 16640,
+            "finite_count": 16640,
+            "nan_count": 0,
+            "inf_count": 0,
+            "max": 0.41540737803625544,
+            "min": -0.4727164219346985,
+            "mean": -0.0006817675944021695,
+            "median": -0.0008330331330084836,
+            "var": 0.008958503282877645
+          },
+          "bench": {
+            "count": 16640,
+            "finite_count": 16640,
+            "nan_count": 0,
+            "inf_count": 0,
+            "max": 0.416015625,
+            "min": -0.47265625,
+            "mean": -0.0006815737180519276,
+            "median": -0.0008335113525390625,
+            "var": 0.008958655905399083
+          }
+        },
+        "checks": {
+          "inf_nan": true,
+          "max_re": true,
+          "mean_re": true,
+          "rmse": true,
+          "small_err": true
+        },
+        "diagnosis": null
+      }
+    },
+    "kplus": {
+      "mixed_pass": true,
+      "rtol": 0.008,
+      "atol": 0.0005,
+      "max_abs_error": 0.0009092150760125484,
+      "ct_l1_success": true,
+      "ct_result": {
+        "success": true,
+        "metrics_test": {
+          "max_re": 0.00444541224694128,
+          "mean_re": 0.0014231729916318041,
+          "rmse": 9.693826006776669e-05,
+          "small_err_count": 0,
+          "small_total_count": 2486,
+          "total_count": 16640
+        },
+        "metrics_bench": {
+          "max_re": 0.0038502878413251354,
+          "mean_re": 0.0014228674127474516,
+          "rmse": 9.693697401890737e-05,
+          "small_err_count": 0,
+          "small_total_count": 2486,
+          "total_count": 16640
+        },
+        "ratios": {
+          "max_re_ratio": 1.1380255352169677,
+          "mean_re_ratio": 0.36433228585774186,
+          "rmse_ratio": 0.024816194577348273,
+          "small_err_ratio": 0.0
+        },
+        "small_value_stats": {
+          "total_count": 16640,
+          "small_total_count": 2486,
+          "small_total_percent": 14.939903846153847,
+          "test_small_err_count": 0,
+          "test_small_err_percent": 0.0,
+          "bench_small_err_count": 0,
+          "bench_small_err_percent": 0.0
+        },
+        "data_stats": {
+          "test": {
+            "count": 16640,
+            "finite_count": 16640,
+            "nan_count": 0,
+            "inf_count": 0,
+            "max": 0.357421875,
+            "min": -0.322265625,
+            "mean": -0.0004770146514392064,
+            "median": -1.4543533325195312e-05,
+            "var": 0.0029719200424741707
+          },
+          "golden": {
+            "count": 16640,
+            "finite_count": 16640,
+            "nan_count": 0,
+            "inf_count": 0,
+            "max": 0.3573024072687264,
+            "min": -0.3224265700613443,
+            "mean": -0.00047720736336056,
+            "median": -1.4525783494255892e-05,
+            "var": 0.0029717133754807753
+          },
+          "bench": {
+            "count": 16640,
+            "finite_count": 16640,
+            "nan_count": 0,
+            "inf_count": 0,
+            "max": 0.357421875,
+            "min": -0.322265625,
+            "mean": -0.0004770183194173464,
+            "median": -1.4543533325195312e-05,
+            "var": 0.0029719199406934016
+          }
+        },
+        "checks": {
+          "inf_nan": true,
+          "max_re": true,
+          "mean_re": true,
+          "rmse": true,
+          "small_err": true
+        },
+        "diagnosis": null
+      }
+    },
+    "kminus": {
+      "mixed_pass": true,
+      "rtol": 0.008,
+      "atol": 0.0005,
+      "max_abs_error": 0.0009690993943886062,
+      "ct_l1_success": true,
+      "ct_result": {
+        "success": true,
+        "metrics_test": {
+          "max_re": 0.006873987276883101,
+          "mean_re": 0.0013704106371283868,
+          "rmse": 0.0001067904015014716,
+          "small_err_count": 0,
+          "small_total_count": 4361,
+          "total_count": 41216
+        },
+        "metrics_bench": {
+          "max_re": 0.003880081020221265,
+          "mean_re": 0.0013702633700848287,
+          "rmse": 0.0001067706459993174,
+          "small_err_count": 0,
+          "small_total_count": 4361,
+          "total_count": 41216
+        },
+        "ratios": {
+          "max_re_ratio": 1.759740742882074,
+          "mean_re_ratio": 0.350825123104867,
+          "rmse_ratio": 0.02733834278437673,
+          "small_err_ratio": 0.0
+        },
+        "small_value_stats": {
+          "total_count": 41216,
+          "small_total_count": 4361,
+          "small_total_percent": 10.580842391304348,
+          "test_small_err_count": 0,
+          "test_small_err_percent": 0.0,
+          "bench_small_err_count": 0,
+          "bench_small_err_percent": 0.0
+        },
+        "data_stats": {
+          "test": {
+            "count": 41216,
+            "finite_count": 41216,
+            "nan_count": 0,
+            "inf_count": 0,
+            "max": 0.4140625,
+            "min": -0.458984375,
+            "mean": -0.0001397246794242944,
+            "median": 7.772445678710938e-05,
+            "var": 0.003972499936651952
+          },
+          "golden": {
+            "count": 41216,
+            "finite_count": 41216,
+            "nan_count": 0,
+            "inf_count": 0,
+            "max": 0.4149339093900709,
+            "min": -0.45887316461503236,
+            "mean": -0.00014003416180730386,
+            "median": 7.772653503702287e-05,
+            "var": 0.003972439536896398
+          },
+          "bench": {
+            "count": 41216,
+            "finite_count": 41216,
+            "nan_count": 0,
+            "inf_count": 0,
+            "max": 0.4140625,
+            "min": -0.458984375,
+            "mean": -0.00013973948803169202,
+            "median": 7.772445678710938e-05,
+            "var": 0.0039724979154914875
+          }
+        },
+        "checks": {
+          "inf_nan": true,
+          "max_re": true,
+          "mean_re": true,
+          "rmse": true,
+          "small_err": true
+        },
+        "diagnosis": null
+      }
+    }
+  },
+  "success": true
+}

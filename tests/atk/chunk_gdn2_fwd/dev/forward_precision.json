@@ -1,0 +1,26 @@
+{
+  "scope": "development BF16/FP16 forward checks; not a formal project threshold",
+  "registered_before_first_full_forward_run": "2026-11-18",
+  "gk": {
+    "rtol": 1e-05,
+    "atol": 1e-06
+  },
+  "bf16_computation_outputs_including_fp32_final_state": {
+    "rtol": 0.008,
+    "atol": 0.0005
+  },
+  "reason": "final_state storage is FP32, but its W/U/KG and v_new operands carry BF16 rounding",
+  "ct": {
+    "version": "0.6.1",
+    "level": "L1",
+    "bench": "fixed FLA device result",
+    "threshold_overrides": false
+  },
+  "fp16_computation_outputs_including_fp32_final_state": {
+    "rtol": 0.001,
+    "atol": 5e-05
+  },
+  "acceptance": "ct_l1_only",
+  "acceptance_source": "User explicitly confirmed: 以ct工具为准 (2026-11-18)",
+  "mixed_tolerance_role": "development diagnostics only; provisional values chosen by the implementer, not project-book thresholds or CT thresholds"
+}

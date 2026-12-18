@@ -1,0 +1,31 @@
+{
+  "fused": {
+    "collection_scope": "one first-call trace for dispatch identity only; not performance acceptance",
+    "profile": "tests/atk/chunk_gdn2_fwd/runs/profile_route_fused_20261118/PROF_000001_20261118050952006_EAERADNKOHQFFHJB/mindstudio_profiler_output/op_summary_20261118051001.csv",
+    "core_kernel_types": [
+      "ChunkGdn2Fwd"
+    ],
+    "auxiliary_kernel_types": [
+      "TransposeV2",
+      "TransposeV2",
+      "TransposeV2",
+      "Transpose",
+      "Transpose",
+      "Transpose"
+    ]
+  },
+  "compose": {
+    "collection_scope": "one first-call trace for dispatch identity only; not performance acceptance",
+    "profile": "tests/atk/chunk_gdn2_fwd/runs/profile_route_compose_20261118/PROF_000001_20261118051006799_ELQEEHGQCIACLLMA/mindstudio_profiler_output/op_summary_20261118051015.csv",
+    "core_kernel_types": [
+      "ChunkGdn2FwdPrepare",
+      "ChunkFwdH",
+      "ChunkKdaFwdFinalize"
+    ],
+    "auxiliary_kernel_types": [
+      "TransposeV2",
+      "TransposeV2",
+      "TransposeV2"
+    ]
+  }
+}

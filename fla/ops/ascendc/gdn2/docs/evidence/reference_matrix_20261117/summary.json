@@ -1,0 +1,113 @@
+{
+  "scope": "fixed FLA on Ascend and CPU candidate only; no AscendC DUT acceptance",
+  "cases": [
+    {
+      "case": "bf16_d64",
+      "shape": [
+        1,
+        16,
+        1,
+        64,
+        64
+      ],
+      "observations": {
+        "attn_out": {
+          "max_abs": 8.435258230104874e-05,
+          "mean_abs": 1.0929853092701745e-05,
+          "fla_dtype": "torch.bfloat16",
+          "finite": true
+        },
+        "final_state": {
+          "max_abs": 0.0008474593588605195,
+          "mean_abs": 7.867620577234197e-05,
+          "fla_dtype": "torch.float32",
+          "finite": true
+        }
+      },
+      "cpu_candidate_ct_l1_pass": true,
+      "ascendc_acceptance": false,
+      "evidence": "bf16_d64/reference_report.json"
+    },
+    {
+      "case": "bf16_d128_varlen",
+      "shape": [
+        1,
+        130,
+        2,
+        128,
+        128
+      ],
+      "observations": {
+        "attn_out": {
+          "max_abs": 8.32778759773771e-05,
+          "mean_abs": 6.766304373619409e-06,
+          "fla_dtype": "torch.bfloat16",
+          "finite": true
+        },
+        "final_state": {
+          "max_abs": 0.000749495920970164,
+          "mean_abs": 4.47200017915625e-05,
+          "fla_dtype": "torch.float32",
+          "finite": true
+        }
+      },
+      "cpu_candidate_ct_l1_pass": true,
+      "ascendc_acceptance": false,
+      "evidence": "bf16_d128_varlen/reference_report.json"
+    },
+    {
+      "case": "fp16_d64",
+      "shape": [
+        1,
+        65,
+        2,
+        64,
+        64
+      ],
+      "observations": {
+        "attn_out": {
+          "max_abs": 2.0218785963320267e-05,
+          "mean_abs": 1.6903419079683685e-06,
+          "fla_dtype": "torch.float16",
+          "finite": true
+        },
+        "final_state": {
+          "max_abs": 9.092431047180022e-05,
+          "mean_abs": 1.0356789972799288e-05,
+          "fla_dtype": "torch.float32",
+          "finite": true
+        }
+      },
+      "cpu_candidate_ct_l1_pass": true,
+      "ascendc_acceptance": false,
+      "evidence": "fp16_d64/reference_report.json"
+    },
+    {
+      "case": "fp16_d128_varlen",
+      "shape": [
+        1,
+        130,
+        2,
+        128,
+        128
+      ],
+      "observations": {
+        "attn_out": {
+          "max_abs": 9.945010390817466e-06,
+          "mean_abs": 8.572744780804774e-07,
+          "fla_dtype": "torch.float16",
+          "finite": true
+        },
+        "final_state": {
+          "max_abs": 8.269423286028088e-05,
+          "mean_abs": 5.623393983134121e-06,
+          "fla_dtype": "torch.float32",
+          "finite": true
+        }
+      },
+      "cpu_candidate_ct_l1_pass": true,
+      "ascendc_acceptance": false,
+      "evidence": "fp16_d128_varlen/reference_report.json"
+    }
+  ]
+}
