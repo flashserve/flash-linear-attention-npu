@@ -164,12 +164,13 @@ struct StateCube {
         Left<32, 32>(26 * KB, 26 * KB);
         Right<32, 128>(32 * KB, 32 * KB);
         Fence<AscendC::HardEvent::MTE1_M>();
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(static_cast<event_t>(0));
-        Release(j);
-
         Fence<AscendC::HardEvent::FIX_M>();
         // 保留 32 KiB 处的 FP32 Corr，原地累加 (A-I) * BF16(Corr)。
         Multiply(32 * KB, 24 * KB, 32 * KB, 32, 32, false);
+        // 先下发原位累加，确认本代 GM 读取完成后再允许 Vector 复用槽。
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(static_cast<event_t>(0));
+        Release(j);
+
         Fence<AscendC::HardEvent::M_FIX>();
         StoreNz(40 * KB, 32 * KB, 32);
         Fence<AscendC::HardEvent::FIX_MTE1>();
