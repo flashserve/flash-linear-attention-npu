@@ -80,10 +80,10 @@ aclnnStatus aclnnPrepareWyReprBwdFull(
 
 | 参数名 | 输入/输出 | 描述 | 数据类型 | 数据格式 | 维度（Shape） | 非连续 Tensor |
 |---|---|---|---|---|---|---|
-| `dkOut` | 输出 | Key 梯度输出张量 | `FLOAT16`、`BFLOAT16` | `ND` | `[B, HK, T, K]` | 支持 |
-| `dvOut` | 输出 | Value 梯度输出张量 | `FLOAT16`、`BFLOAT16` | `ND` | `[B, HV, T, V]` | 支持 |
-| `dbetaOut` | 输出 | Beta 梯度输出张量 | `FLOAT16`、`BFLOAT16`、`FLOAT` | `ND` | `[B, HV, T]` | 支持 |
-| `dgOut` | 输出 | Gate 梯度输出张量 | `FLOAT16`、`BFLOAT16`、`FLOAT` | `ND` | `[B, HV, T]` | 支持 |
+| `dkOut` | 输出 | Key 梯度输出张量 | `FLOAT16`、`BFLOAT16` | `ND` | `[B, HK, T, K]` | 不支持 |
+| `dvOut` | 输出 | Value 梯度输出张量 | `FLOAT16`、`BFLOAT16` | `ND` | `[B, HV, T, V]` | 不支持 |
+| `dbetaOut` | 输出 | Beta 梯度输出张量 | `FLOAT16`、`BFLOAT16`、`FLOAT` | `ND` | `[B, HV, T]` | 不支持 |
+| `dgOut` | 输出 | Gate 梯度输出张量 | `FLOAT16`、`BFLOAT16`、`FLOAT` | `ND` | `[B, HV, T]` | 不支持 |
 | `workspaceSize` | 输出 | Device 侧所需 workspace 大小 | `uint64_t` | - | 标量 | - |
 | `executor` | 输出 | 算子执行器，封装了计算流程 | `aclOpExecutor*` | - | - | - |
 

@@ -99,7 +99,7 @@ aclnnStatus aclnnPrepareWyReprBwdDa(
 
 | 参数名 | 输入/输出 | 描述 | 数据类型 | 数据格式 | 维度（Shape） | 非连续 Tensor |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `dAOut` | 输出 | A 矩阵梯度输出张量 | `FLOAT16`、`BFLOAT16` | `ND` | `[B, H, T, BT]` | 支持 |
+| `dAOut` | 输出 | A 矩阵梯度输出张量 | `FLOAT16`、`BFLOAT16` | `ND` | `[B, H, T, BT]` | 不支持 |
 | `workspaceSize` | 输出 | Device 侧所需 workspace 大小 | `uint64_t` | - | 标量 | - |
 | `executor` | 输出 | 算子执行器 | `aclOpExecutor*` | - | - | - |
 
