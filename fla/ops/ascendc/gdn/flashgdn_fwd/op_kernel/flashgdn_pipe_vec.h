@@ -56,12 +56,12 @@ struct PrepareVec {
         CreateVecIndex(tokenIndex, int32_t{0}, 32);
         auto index = Ub<uint32_t>(PackedIndex, PackedCount);
         auto eye = Ub<float>(Eye, 1024);
-        auto gamma = Ub<float>(GammaEye, 2048);
+        auto gamma = Ub<float>(GammaEye, 256);
         auto strict = Ub<float>(Strict, 1024);
         auto causal = Ub<float>(Causal, 1024);
         Duplicate(index, uint32_t{0}, PackedCount);
         Duplicate(eye, 0.0f, 1024);
-        Duplicate(gamma, 0.0f, 2048);
+        Duplicate(gamma, 0.0f, 256);
         Duplicate(strict, 0.0f, 1024);
         Duplicate(causal, 0.0f, 1024);
         PipeBarrier<PIPE_V>();
@@ -87,11 +87,9 @@ struct PrepareVec {
             if (row != 0) Duplicate(strict[row * 32], 1.0f, lower, 1, 1, 4);
             Duplicate(causal[row * 32], 1.0f, inclusive, 1, 1, 4);
         }
-        for (uint32_t tile = 0; tile < 8; ++tile) {
-            for (uint32_t row = 0; row < 16; ++row) {
-                uint64_t diag[2] = {uint64_t{1} << row, 0};
-                Duplicate(gamma[tile * 256 + row * 16], 1.0f, diag, 1, 1, 2);
-            }
+        for (uint32_t row = 0; row < 16; ++row) {
+            uint64_t diag[2] = {uint64_t{1} << row, 0};
+            Duplicate(gamma[row * 16], 1.0f, diag, 1, 1, 2);
         }
         PipeBarrier<PIPE_V>();
         ResetMask();
@@ -309,12 +307,12 @@ struct PrepareVec {
         PipeBarrier<PIPE_V>();
         CastMatrix(QInput);
         StoreFactor(j.rec, 8192, Ub<float>(Factor, 32), valid);
-        Muls(Ub<float>(MatrixTmp, 2048), Ub<float>(GammaEye, 2048), lastExp, 2048);
+        Muls(Ub<float>(MatrixTmp, 256), Ub<float>(GammaEye, 256), lastExp, 256);
         PipeBarrier<PIPE_V>();
         Fence<HardEvent::MTE3_V>();
-        Cast(Ub<bfloat16_t>(Output, 2048), Ub<float>(MatrixTmp, 2048), RoundMode::CAST_RINT, 2048);
+        Cast(Ub<bfloat16_t>(Output, 256), Ub<float>(MatrixTmp, 256), RoundMode::CAST_RINT, 256);
         Fence<HardEvent::V_MTE3>();
-        DataCopy(Gm<bfloat16_t>(j.rec + 32768), Ub<bfloat16_t>(Output, 2048), 2048);
+        DataCopy(Gm<bfloat16_t>(j.rec + 32768), Ub<bfloat16_t>(Output, 256), 256);
         Fence<HardEvent::MTE3_S>();
         PublishFactor(j);
         WaitScore(j);

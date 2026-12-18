@@ -9,7 +9,7 @@ namespace FlashGdn::Stream32 {
 struct StateCube {
     // L1（KiB）：K-/Q/Kres 0/8/16，A/Attn/I 24/26/28，
     // Corr/Vnew 32/40，Gamma 48，H 双槽 80/112，最高 144。
-    // L0A 最高 64 KiB，L0B 最高 48 KiB；L0C 的 H 为 [64,128) KiB。
+    // L0A 最高 64 KiB，L0B 最高 48.5 KiB；L0C 的 H 为 [64,128) KiB。
     static constexpr uint32_t KB = 1024;
     static constexpr AscendC::FixpipeConfig NZ{AscendC::CO2Layout::NZ, false};
     static constexpr AscendC::FixpipeConfig ND{AscendC::CO2Layout::ROW_MAJOR, false};
@@ -70,11 +70,11 @@ struct StateCube {
 
     __aicore__ inline void Multiply(uint32_t dstBytes, uint32_t leftBytes,
                                     uint32_t rightBytes, uint32_t rows,
-                                    uint32_t inner, bool initialize)
+                                    uint32_t inner, bool initialize, uint32_t columns = 128)
     {
         AscendC::MmadParams p{};
         p.m = rows;
-        p.n = 128;
+        p.n = columns;
         p.k = inner;
         p.cmatrixInitVal = initialize;
         AscendC::Mmad(c[dstBytes / 4], a[leftBytes / 2], b[rightBytes / 2], p);
@@ -91,7 +91,7 @@ struct StateCube {
     {
         l1 = AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::A1, 0, 144 * KB / 2);
         a = AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::A2, 0, 64 * KB / 2);
-        b = AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::B2, 0, 48 * KB / 2);
+        b = AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::B2, 0, 48 * KB / 2 + 256);
         c = AscendC::LocalTensor<float>(AscendC::TPosition::CO1, 0, 128 * KB / 4);
         constantsLoaded = false;
     }
@@ -131,13 +131,20 @@ struct StateCube {
         Multiply(0, 8 * KB, 0, 32, 128, true);
         AscendC::GlobalTensor<bfloat16_t> gamma;
         gamma.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(j.rec + 32768));
-        // 八个 16×16 对角块嵌入 128×128 NZ，块间跨过八个零块。
-        AscendC::DataCopyParams diagonal{8, 16, 0, 128};
-        AscendC::DataCopy(l1[48 * KB / 2], gamma, diagonal);
+        // H 的 64 个 NZ 块顺序不变，视为 [1024,16] 右乘同一个 γI16。
+        // H 独占 L0A [32,64) KiB，γI16 独占 L0B [48,48.5) KiB。
+        AscendC::DataCopy(l1[48 * KB / 2], gamma, 256);
+        AscendC::LoadData2DParams stateBlocks{};
+        stateBlocks.repeatTimes = 64;
+        stateBlocks.srcStride = 1;
+        stateBlocks.dstGap = 0;
+        stateBlocks.ifTranspose = false;
+        AscendC::LoadData(a[32 * KB / 2], l1[oldH / 2], stateBlocks);
         Fence<AscendC::HardEvent::MTE2_MTE1>();
-        Left<128, 128>(32 * KB, 48 * KB);
+        Right<16, 16>(48 * KB, 48 * KB);
         Fence<AscendC::HardEvent::MTE1_M>();
-        Multiply(64 * KB, 32 * KB, 0, 128, 128, true);
+        // L0C 的物理块序与 [128,128] 相同，后续 ΔH 直接累加。
+        Multiply(64 * KB, 32 * KB, 48 * KB, 1024, 16, true, 16);
 
         WaitSolve(j);
         ReadNd<32, 128>(16 * KB, j.rec + 24576);
