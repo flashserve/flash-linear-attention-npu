@@ -31,12 +31,23 @@ class OperatorReviewPublicationTest(unittest.TestCase):
         self.assertEqual(
             signal["on"]["pull_request"]["branches"], ["main", "v[0-9]+.[0-9]+.[0-9]+"]
         )
+        # Fork PRs must be able to signal main without access to repository variables.
+        self.assertEqual(signal["permissions"], {})
+        self.assertEqual(
+            signal["jobs"]["opened"]["if"],
+            "github.repository == 'flashserve/flash-linear-attention-npu'",
+        )
         self.assertEqual(config["on"]["workflow_run"]["workflows"], [signal["name"]])
         self.assertIn(trigger.name, config["jobs"]["scan"]["if"])
         self.assertIn("workflow_run.run_attempt == 1", config["jobs"]["scan"]["if"])
         self.assertIn("pr", config["on"]["workflow_dispatch"]["inputs"])
         self.assertEqual(config["on"]["issue_comment"]["types"], ["created"])
         scan = config["jobs"]["scan"]
+        self.assertIn(
+            "github.event_name == 'workflow_run' && vars.ENABLE_OPERATOR_REVIEW == 'true'",
+            scan["if"],
+        )
+        self.assertIn("github.event.workflow_run.conclusion == 'success'", scan["if"])
         self.assertIn("github.event.issue.pull_request", scan["if"])
         self.assertIn("github.event.comment.body == '/code-review'", scan["if"])
         self.assertIn("github.event.issue.state == 'open'", scan["if"])
