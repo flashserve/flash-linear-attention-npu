@@ -773,6 +773,7 @@ def build_reproduction(
         _shell_assignment("CI_SOC", soc),
         _shell_assignment("FLA_NPU_SOC", soc),
         _shell_assignment("CI_RUN_STANDALONE_WHEEL_LAYOUT_CHECK", "true"),
+        _shell_assignment("CI_REQUIRE_PRELOADED_IMAGE", "false"),
     ]
     reproduction_stage = failed_stage or ("opp-package" if ops else "")
     if reproduction_stage:
@@ -782,7 +783,6 @@ def build_reproduction(
             [
                 _shell_assignment("CI_IMAGE", "fla-npu-ci:9.1.0-950"),
                 _shell_assignment("CI_DOCKERFILE", "ci/Dockerfile.ascend950"),
-                _shell_assignment("CI_REQUIRE_PRELOADED_IMAGE", "true"),
                 _shell_assignment("CI_TMPDIR", "/tmp/fla-npu-ci"),
             ]
         )
