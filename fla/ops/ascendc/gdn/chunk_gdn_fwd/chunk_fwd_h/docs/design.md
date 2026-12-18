@@ -33,6 +33,36 @@ gk-only:
 
 最终 chunk 不请求 `final_state` 时，只生成当前 `H` 和 `V_new`，跳过 Stage2/Stage3。
 
+## A5 T01：按 chunk 分段
+
+A5 (`DAV_3510`) 的 BNSD 输入中，g-only 要求 `HV/HK <= 16`，gk-only 保持
+`HK=HV` 和 prepared Kg 契约。dense 使用 `B_eff=B`，packed 使用
+`B_eff=len(cu_seqlens)-1`。查询实际 Cube 核数 AIC 后，`B_eff*HV <= AIC//2`
+进入 CP，否则保留原分支。包含空序列的合法 packed 调用保留原分支；CP 处理非空序列。
+
+CP 只有一个独立 key。通过原 V_DIM LIST 追加内部 sentinel 0 注册，现有 key 的编码保持不变；
+目标 CANN 9.2.0-beta.2 构建 metadata 中 CP key 为 266。sentinel 不表示公开支持 V=0。
+实际 V 仍固定为 128，CP 计划在同一入口内选择 gate/state dtype、layout、exp 和阶段。
+
+每条逻辑序列逐 head wave（最多 8 个 head）执行 Scan → Prefix → Replay，三次启动在同一流中有序执行。
+Scan 为前 S-1 段生成 FP32 仿射摘要 M/R，Prefix 生成非首段初态，Replay 保留原逐 chunk 的 cast 与状态更新。
+FP32 数学对象在 Cube 边界分解成 BF16 高位与 BF16 残差；投影/增量使用两个积，前缀使用四个积。
+摘要不模拟原逐 chunk 的状态舍入，因而精度必须用原普通精度及 FP64 双标杆验证，不能声称与顺序基线逐位相同。
+
+分段按 `floor(j*C/S)` 平衡，默认 `S=min(32,max(1,C/8),max(1,AIC/wave_heads))`。
+28 核、8 head、176 chunk 时得到 S=3；该启发式不代表已达到性能目标。
+S=1 只执行 CP Replay，仍使用 CP key。
+
+共享 scratch 包含摘要、初态、right、常量大小元数据和 16 MiB guard，按最大 wave 申请，
+不按逻辑序列数累加。它是 ACL executor 的内部 uint8 张量，有明确的输出生产者和输入消费者。
+公开 Python/aclnn 入口仍只有原三个输出。内部启动始终保留 scratch 输出槽；不使用该槽的原分支
+传零长度张量，避免 nullptr 导致启动器省略输出并错移 workspace/tiling 参数。
+公开 workspace 请求还包含 CANN 系统 workspace，内存验收须以完整调用的分配峰值计数。
+
+Scan/Prefix 的共享 GM 访问关闭 L2 缓存。gate UB 槽在重用前后执行完整流水同步；
+Replay 维持原 ready/free 协议，非末段的最后 chunk 仍更新本段状态，但只由原序列的最后一段写 final_state。
+packed 的 h 仍按原序列的 global chunk 编号写入，不暴露 segment 编号。
+
 ## 3. head round 规划
 
 规划在 chunk 循环前完成。每个 AIC round 最多四个 head：AIV0 处理 round head 0/2，
