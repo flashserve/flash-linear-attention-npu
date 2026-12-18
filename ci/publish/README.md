@@ -2,7 +2,7 @@
 
 | 入口 | 触发方式 | 模型回归 | 全量 ATK |
 | --- | --- | --- | --- |
-| [FLA NPU Daily](../../.github/workflows/Nightly-CI-Version-pipeline_fla.yml) | 每天北京时间 00:30，或手动运行 | 按仓库变量指定的星期执行 | 每次 |
+| [FLA NPU Daily](../../.github/workflows/daily.yml) | 每天北京时间 00:30，或手动运行 | 按仓库变量指定的星期执行 | 每次 |
 | [FLA NPU Release](../../.github/workflows/release.yml) | 每月由维护者手动运行 | 每次 | 每次 |
 
 ## 手动触发
@@ -54,7 +54,7 @@
 
 | 文件 | 调用关系与职责 |
 | --- | --- |
-| [Nightly-CI-Version-pipeline_fla.yml](../../.github/workflows/Nightly-CI-Version-pipeline_fla.yml) 和 [release.yml](../../.github/workflows/release.yml) | 检查触发条件，向共用工作流传入 `daily` 或 `release`。 |
+| [daily.yml](../../.github/workflows/daily.yml) 和 [release.yml](../../.github/workflows/release.yml) | 检查触发条件，向共用工作流传入 `daily` 或 `release`。 |
 | [build-regression.yml](../../.github/workflows/build-regression.yml) | 依次调度计划、双机构建和验证。等待上传与回归都结束后汇总结果，任一项失败都会反映在任务状态中。 |
 | [package_plan.py](package_plan.py) | 生成分支、提交 SHA、构建机器和模型回归计划。Daily 选择 `main` 和计划内尚未正式发布的版本分支，Release 选择指定版本分支。 |
 | [prepare_runner.sh](prepare_runner.sh) | 调用 `build_env.py` 检查本机镜像，按 [requirements-publish.txt](requirements-publish.txt) 安装指定版本的 OBS SDK。 |

@@ -99,7 +99,7 @@ class TriggerTests(unittest.TestCase):
             return yaml.load((workflows / name).read_text(encoding="utf8"), Loader=yaml.BaseLoader)
 
         for name, channel, switch in [
-            ("Nightly-CI-Version-pipeline_fla.yml", "daily", "vars.DAILY_MIRROR_SCHEDULE"),
+            ("daily.yml", "daily", "vars.DAILY_MIRROR_SCHEDULE"),
             ("release.yml", "release", "vars.RELEASE_ENABLED"),
         ]:
             caller = load(name)
