@@ -26,6 +26,14 @@ class Runtime {
   // when a symbol cannot be resolved.
   void* symbol(const std::string& name);
 
+  // Non-throwing lookup for the aclrt* runtime entry points that live in
+  // libascendcl rather than the op_api libraries.  Search order is the global
+  // namespace (the ACL runtime is normally loaded there), then libascendcl, then
+  // the usual custom-to-base symbol() lookup.  Returns nullptr when the loaded
+  // CANN does not export the symbol, so an old runtime degrades instead of
+  // throwing.
+  void* acl_rt_symbol(const std::string& name);
+
   // Read CANN's thread-local ErrorManager immediately after a failed call.
   // Missing diagnostic symbols never replace the original aclnn status.
   std::string recent_error_message();
