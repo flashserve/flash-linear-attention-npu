@@ -1,4 +1,5 @@
-#include "gen_utils_v.h"
+#pragma once
+
 #include "kernel_operator.h"
 #include "kernel_tensor.h"
 
@@ -92,9 +93,14 @@ constexpr static AscendC::MicroAPI::CastTrait f2bfOne = {
 
 
 
-class KDAImpl
+
+
+
+
+class KernelExport : public Kernel<bfloat16_t>
 {
-public: 
+public:
+	SyncCV syncCV;
 	__gm__ void *g_gm, *q_gm, *k_gm, *v_gm, *b_gm, *dt_gm, *tmp_gm, *o_gm, *aqk_gm, *akk_gm, *gk_gm, *qg_gm, *kg_gm, *h_gm;
 	uint64_t gate_flags = 0;  // bit0: g FP32; bit1: beta FP32
 	__gm__ void *a_gm;
@@ -1038,43 +1044,35 @@ public:
 		}
 
 
-};
-
-
-
-class KernelExport : public Kernel<bfloat16_t>
-{
-public:
-	SyncCV syncCV;
-	KDAImpl kdaImp;
 
 	__aicore__ inline void UseBaseView()
 	{
-		seq_len = kdaImp.N * tokens_per_group;
-		total_tokens = kdaImp.N * tokens_per_group;
-		subid = kdaImp.subid;
-		scale16 = kdaImp.scale16;
-		gate_scale = kdaImp.gate_scale;
-		a = kdaImp.a;
-		gate_flags = kdaImp.gate_flags;
-		has_tail_ = 0;
-		is_varlen = 0;
-		hv_real = kdaImp.hv_num;
-		nheads_qk = kdaImp.hv_num;
-		out_token_major = 1;
-		strict_tril_mask = kdaImp.strict_tril_mask;
-		identity = kdaImp.identity;
-		dt_ub = kdaImp.dt_ub;
-		task_empty = 0;
+		auto &base = static_cast<Kernel<bfloat16_t>&>(*this);
+		base.seq_len = N * tokens_per_group;
+		base.total_tokens = N * tokens_per_group;
+		base.subid = subid;
+		base.scale16 = scale16;
+		base.gate_scale = gate_scale;
+		base.a = a;
+		base.gate_flags = gate_flags;
+		base.has_tail_ = 0;
+		base.is_varlen = 0;
+		base.hv_real = hv_num;
+		base.nheads_qk = hv_num;
+		base.out_token_major = 1;
+		base.strict_tril_mask = strict_tril_mask;
+		base.identity = identity;
+		base.dt_ub = dt_ub;
+		base.task_empty = 0;
 		for (uint32_t id = 0; id < 2; ++id) {
-			g_ub[id] = kdaImp.g_ub[id];
-			q_ub[id] = kdaImp.q_ub[id];
-			k_ub[id] = kdaImp.k_ub[id];
-			tmp_ub[id] = kdaImp.tmp_ub[id];
+			base.g_ub[id] = g_ub[id];
+			base.q_ub[id] = q_ub[id];
+			base.k_ub[id] = k_ub[id];
+			base.tmp_ub[id] = tmp_ub[id];
 		}
 		for (uint32_t id = 0; id < 4; ++id) {
-			v_ub[id] = kdaImp.v_ub[id];
-			b_ub[id] = kdaImp.b_ub[id];
+			base.v_ub[id] = v_ub[id];
+			base.b_ub[id] = b_ub[id];
 		}
 	}
 
@@ -1305,10 +1303,10 @@ public:
 		__ubuf__ void *qq2_ub_addr = (__ubuf__ void*)get_imm(addrUB[qn1_ub]*512);
 		__ubuf__ void *kk2_ub_addr = (__ubuf__ void*)get_imm(addrUB[kn1_ub]*512);
 		
-		if (kdaImp.gate_flags & 1) {
-			kdaImp.vec_prepare_g3<0, true, true>(gg1_ub_addr, gamma_ub_addr, beta_ub_addr, qq2_ub_addr, kk2_ub_addr);
+		if (gate_flags & 1) {
+			vec_prepare_g3<0, true, true>(gg1_ub_addr, gamma_ub_addr, beta_ub_addr, qq2_ub_addr, kk2_ub_addr);
 		} else {
-			kdaImp.vec_prepare_g3<0, false, false>(gg1_ub_addr, gamma_ub_addr, beta_ub_addr, qq2_ub_addr, kk2_ub_addr);
+			vec_prepare_g3<0, false, false>(gg1_ub_addr, gamma_ub_addr, beta_ub_addr, qq2_ub_addr, kk2_ub_addr);
 		}
 	}
 	__aicore__ inline void vec_prepare_g2(int loop_id, uint32_t gg_ub, uint32_t gamma2_pre_ub, uint32_t qn_ub, uint32_t kn_ub, uint32_t beta_ub, uint32_t gg1_ub, uint32_t gamma1_pre_ub, uint32_t beta1_ub, uint32_t qn1_ub, uint32_t kn1_ub) {
@@ -1322,7 +1320,7 @@ public:
 		__ubuf__ void *s1_delta_ub_addr = (__ubuf__ void*)get_imm(addrUB[s1_delta_ub1]*512);
 		__ubuf__ void *s2_delta_ub_addr = (__ubuf__ void*)get_imm(addrUB[s1_delta_ub2]*512);
 
-		kdaImp.vec_h_nz_to_nd(s_ub_addr, h_nd_ub_addr);
+		vec_h_nz_to_nd(s_ub_addr, h_nd_ub_addr);
 		this->template vec_iter_half<0,0>(s_ub_addr, s1_delta_ub_addr, s2_delta_ub_addr, gamma_ub_addr);
 	}
 	__aicore__ inline void vec_iter_final1(int loop_id, uint32_t s2_ub, uint32_t s2_partial_ub, uint32_t s1_delta_ub3, uint32_t s1_delta_ub4, uint32_t gamma_ub) {
@@ -1373,19 +1371,19 @@ public:
 		__ubuf__ void *kds_ub_addr = (__ubuf__ void*)get_imm(addrUB[kds2_ub]*512);
 		__ubuf__ void *v_kds_ub_addr = (__ubuf__ void*)get_imm(addrUB[v_kds2_ub]*512);
 
-		kdaImp.vec_v_kds<0,1>(v_kds_ub_addr, kds_ub_addr, beta_ub_addr);
+		vec_v_kds<0,1>(v_kds_ub_addr, kds_ub_addr, beta_ub_addr);
 	}
 	__aicore__ inline void vec_tril_inv1(int loop_id, uint32_t m1_ub, uint32_t l_ub) {
 		__ubuf__ void *m1_ub_addr = (__ubuf__ void*)get_imm(addrUB[m1_ub]*512);
 		__ubuf__ void *l_ub_addr = (__ubuf__ void*)get_imm(addrUB[l_ub]*512);
-		this->identity = kdaImp.identity;
+		this->identity = identity;
 		this->Kernel<bfloat16_t>::vec_tril_inv1(m1_ub_addr, l_ub_addr);
 }
 	__aicore__ inline void vec_tril_inv2(int loop_id, uint32_t m_ub, uint32_t l_ub, uint32_t m1_ub) {
 		__ubuf__ void *m_ub_addr = (__ubuf__ void*)get_imm(addrUB[m_ub]*512);
 		__ubuf__ void *l_ub_addr = (__ubuf__ void*)get_imm(addrUB[l_ub]*512);
 		__ubuf__ void *m1_ub_addr = (__ubuf__ void*)get_imm(addrUB[m1_ub]*512);
-		this->identity = kdaImp.identity;
+		this->identity = identity;
 		this->Kernel<bfloat16_t>::vec_tril_inv2(m_ub_addr, m1_ub_addr, l_ub_addr);
 }
 	__aicore__ inline void vec_iter_partial2(int loop_id, uint32_t s1_partial_ub, uint32_t h2_nd_ub, uint32_t ss2_ub, uint32_t s2_delta_ub1, uint32_t s2_delta_ub2, uint32_t gamma_ub) {
@@ -1396,7 +1394,7 @@ public:
 		__ubuf__ void *s1_delta_ub_addr = (__ubuf__ void*)get_imm(addrUB[s2_delta_ub1]*512);
 		__ubuf__ void *s2_delta_ub_addr = (__ubuf__ void*)get_imm(addrUB[s2_delta_ub2]*512);
 		
-		kdaImp.vec_h_nz_to_nd(s_ub_addr, h_nd_ub_addr);
+		vec_h_nz_to_nd(s_ub_addr, h_nd_ub_addr);
 		this->template vec_iter_half<0,1>(s_ub_addr, s1_delta_ub_addr, s2_delta_ub_addr, gamma_ub_addr);
 	}
 	__aicore__ inline void vec_iter_final2(int loop_id, uint32_t s1_ub_auto_unroll_id_1, uint32_t s1_partial_ub, uint32_t s2_delta_ub3, uint32_t s2_delta_ub4, uint32_t gamma_ub) {
@@ -1421,14 +1419,14 @@ public:
 		__ubuf__ void *gg_ub_addr = (__ubuf__ void*)get_imm(addrUB[gg_ub]*512);
 		__ubuf__ void *gamma_ub_addr = (__ubuf__ void*)get_imm(addrUB[gamma_pre_ub]*512);
 
-		kdaImp.vec_prepare_qdkd_kikr<0>(qd_ub_addr, qd2_ub_addr, kd_ub_addr, kd2_ub_addr, ki_ub_addr, kr_ub_addr, gg_ub_addr, gamma_ub_addr, gk_nd_ub_addr, qg_nd_ub_addr, kg_nd_ub_addr);
+		vec_prepare_qdkd_kikr<0>(qd_ub_addr, qd2_ub_addr, kd_ub_addr, kd2_ub_addr, ki_ub_addr, kr_ub_addr, gg_ub_addr, gamma_ub_addr, gk_nd_ub_addr, qg_nd_ub_addr, kg_nd_ub_addr);
 	}
 	__aicore__ inline void vec_v_kds1(int loop_id, uint32_t v_kds1_ub, uint32_t kds1_ub, uint32_t beta2_ub) {
 		__ubuf__ void *beta_ub_addr = (__ubuf__ void*)get_imm(addrUB[beta2_ub]*512);
 		__ubuf__ void *kds_ub_addr = (__ubuf__ void*)get_imm(addrUB[kds1_ub]*512);
 		__ubuf__ void *v_kds_ub_addr = (__ubuf__ void*)get_imm(addrUB[v_kds1_ub]*512);
 
-		kdaImp.vec_v_kds<0,0>(v_kds_ub_addr, kds_ub_addr, beta_ub_addr);
+		vec_v_kds<0,0>(v_kds_ub_addr, kds_ub_addr, beta_ub_addr);
 	}
 	__aicore__ inline void vec_akk_nz_to_nd(int loop_id, uint32_t akk_nd_ub, uint32_t akk_nz_ub) {
 		__ubuf__ bfloat16_t *src = (__ubuf__ bfloat16_t *)get_imm(addrUB[akk_nz_ub]*512);
@@ -1463,10 +1461,10 @@ public:
 		__ubuf__ void *qq2_ub_addr = (__ubuf__ void*)get_imm(addrUB[qn1_ub_auto_unroll_id_1]*512);
 		__ubuf__ void *kk2_ub_addr = (__ubuf__ void*)get_imm(addrUB[kn1_ub_auto_unroll_id_1]*512);
 		
-		if (kdaImp.gate_flags & 1) {
-			kdaImp.vec_prepare_g3<1, true, true>(gg1_ub_addr, gamma_ub_addr, beta_ub_addr, qq2_ub_addr, kk2_ub_addr);
+		if (gate_flags & 1) {
+			vec_prepare_g3<1, true, true>(gg1_ub_addr, gamma_ub_addr, beta_ub_addr, qq2_ub_addr, kk2_ub_addr);
 		} else {
-			kdaImp.vec_prepare_g3<1, false, false>(gg1_ub_addr, gamma_ub_addr, beta_ub_addr, qq2_ub_addr, kk2_ub_addr);
+			vec_prepare_g3<1, false, false>(gg1_ub_addr, gamma_ub_addr, beta_ub_addr, qq2_ub_addr, kk2_ub_addr);
 		}
 	}
 	__aicore__ inline void vec_prepare_g2_auto_unroll_id_1(int loop_id, uint32_t gg_ub_auto_unroll_id_1, uint32_t gamma2_pre_ub_auto_unroll_id_1, uint32_t qn_ub_auto_unroll_id_1, uint32_t kn_ub_auto_unroll_id_1, uint32_t beta_ub_auto_unroll_id_1, uint32_t gg1_ub_auto_unroll_id_1, uint32_t gamma1_pre_ub_auto_unroll_id_1, uint32_t beta1_ub_auto_unroll_id_1, uint32_t qn1_ub_auto_unroll_id_1, uint32_t kn1_ub_auto_unroll_id_1) {
@@ -1486,19 +1484,19 @@ public:
 		__ubuf__ void *kds_ub_addr = (__ubuf__ void*)get_imm(addrUB[kds2_ub_auto_unroll_id_1]*512);
 		__ubuf__ void *v_kds_ub_addr = (__ubuf__ void*)get_imm(addrUB[v_kds2_ub_auto_unroll_id_1]*512);
 
-		kdaImp.vec_v_kds<1,1>(v_kds_ub_addr, kds_ub_addr, beta_ub_addr);
+		vec_v_kds<1,1>(v_kds_ub_addr, kds_ub_addr, beta_ub_addr);
 	}
 	__aicore__ inline void vec_tril_inv1_auto_unroll_id_1(int loop_id, uint32_t m1_ub_auto_unroll_id_1, uint32_t l_ub_auto_unroll_id_1) {
 		__ubuf__ void *m1_ub_addr = (__ubuf__ void*)get_imm(addrUB[m1_ub_auto_unroll_id_1]*512);
 		__ubuf__ void *l_ub_addr = (__ubuf__ void*)get_imm(addrUB[l_ub_auto_unroll_id_1]*512);
-		this->identity = kdaImp.identity;
+		this->identity = identity;
 		this->Kernel<bfloat16_t>::vec_tril_inv1(m1_ub_addr, l_ub_addr);
 }
 	__aicore__ inline void vec_tril_inv2_auto_unroll_id_1(int loop_id, uint32_t m_ub_auto_unroll_id_1, uint32_t l_ub_auto_unroll_id_1, uint32_t m1_ub_auto_unroll_id_1) {
 		__ubuf__ void *m_ub_addr = (__ubuf__ void*)get_imm(addrUB[m_ub_auto_unroll_id_1]*512);
 		__ubuf__ void *l_ub_addr = (__ubuf__ void*)get_imm(addrUB[l_ub_auto_unroll_id_1]*512);
 		__ubuf__ void *m1_ub_addr = (__ubuf__ void*)get_imm(addrUB[m1_ub_auto_unroll_id_1]*512);
-		this->identity = kdaImp.identity;
+		this->identity = identity;
 		this->Kernel<bfloat16_t>::vec_tril_inv2(m_ub_addr, m1_ub_addr, l_ub_addr);
 }
 	__aicore__ inline void vec_iter_partial2_auto_unroll_id_1(int loop_id, uint32_t s1_partial_ub_auto_unroll_id_1, uint32_t h2_nd_ub_auto_unroll_id_1, uint32_t ss2_ub_auto_unroll_id_1, uint32_t s2_delta_ub1_auto_unroll_id_1, uint32_t s2_delta_ub2_auto_unroll_id_1, uint32_t gamma_ub_auto_unroll_id_1) {
@@ -1521,14 +1519,14 @@ public:
 		__ubuf__ void *gg_ub_addr = (__ubuf__ void*)get_imm(addrUB[gg_ub_auto_unroll_id_1]*512);
 		__ubuf__ void *gamma_ub_addr = (__ubuf__ void*)get_imm(addrUB[gamma_pre_ub_auto_unroll_id_1]*512);
 
-		kdaImp.vec_prepare_qdkd_kikr<1>(qd_ub_addr, qd2_ub_addr, kd_ub_addr, kd2_ub_addr, ki_ub_addr, kr_ub_addr, gg_ub_addr, gamma_ub_addr, gk_nd_ub_addr, qg_nd_ub_addr, kg_nd_ub_addr);
+		vec_prepare_qdkd_kikr<1>(qd_ub_addr, qd2_ub_addr, kd_ub_addr, kd2_ub_addr, ki_ub_addr, kr_ub_addr, gg_ub_addr, gamma_ub_addr, gk_nd_ub_addr, qg_nd_ub_addr, kg_nd_ub_addr);
 	}
 	__aicore__ inline void vec_v_kds1_auto_unroll_id_1(int loop_id, uint32_t v_kds1_ub_auto_unroll_id_1, uint32_t kds1_ub_auto_unroll_id_1, uint32_t beta2_ub_auto_unroll_id_1) {
 		__ubuf__ void *beta_ub_addr = (__ubuf__ void*)get_imm(addrUB[beta2_ub_auto_unroll_id_1]*512);
 		__ubuf__ void *kds_ub_addr = (__ubuf__ void*)get_imm(addrUB[kds1_ub_auto_unroll_id_1]*512);
 		__ubuf__ void *v_kds_ub_addr = (__ubuf__ void*)get_imm(addrUB[v_kds1_ub_auto_unroll_id_1]*512);
 
-		kdaImp.vec_v_kds<1,0>(v_kds_ub_addr, kds_ub_addr, beta_ub_addr);
+		vec_v_kds<1,0>(v_kds_ub_addr, kds_ub_addr, beta_ub_addr);
 	}
 	__aicore__ inline void vec_akk_nz_to_nd_auto_unroll_id_1(int loop_id, uint32_t akk_nd_ub_auto_unroll_id_1, uint32_t akk_nz_ub_auto_unroll_id_1) {
 		__ubuf__ bfloat16_t *src = (__ubuf__ bfloat16_t *)get_imm(addrUB[akk_nz_ub_auto_unroll_id_1]*512);
@@ -1559,27 +1557,27 @@ public:
 	__aicore__ inline void ub_to_l1_v_kds1(int loop_id, uint32_t v_kds1, uint32_t v_kds1_ub) {
 		this->template ub_l1_src_strided_dst_strided_nz<16, 128, 2>(
 			Ub(addrUB[v_kds1_ub]*ub_addr_unit),
-			L1b(addrL1[v_kds1]*l1_addr_unit + 16*16*2*kdaImp.subid));
+			L1b(addrL1[v_kds1]*l1_addr_unit + 16*16*2*subid));
 	}
 	__aicore__ inline void ub_to_l1_qdkd(int loop_id, uint32_t qd, uint32_t kd, uint32_t kd2, uint32_t qd2, uint32_t qd_ub, uint32_t kd_ub, uint32_t kd2_ub, uint32_t qd2_ub) {
 		this->template ub_l1_src_strided_nz<32, 128, 2>(
-			Ub(addrUB[qd_ub]*ub_addr_unit), L1b(addrL1[qd]*l1_addr_unit + 32*128*2*kdaImp.subid));
+			Ub(addrUB[qd_ub]*ub_addr_unit), L1b(addrL1[qd]*l1_addr_unit + 32*128*2*subid));
 		this->template ub_l1_src_strided_nz<16, 128, 2>(
-			Ub(addrUB[qd2_ub]*ub_addr_unit), L1b(addrL1[qd2]*l1_addr_unit + 16*128*2*kdaImp.subid));
+			Ub(addrUB[qd2_ub]*ub_addr_unit), L1b(addrL1[qd2]*l1_addr_unit + 16*128*2*subid));
 		this->template ub_l1_src_strided_nz<32, 128, 2>(
-			Ub(addrUB[kd_ub]*ub_addr_unit), L1b(addrL1[kd]*l1_addr_unit + 32*128*2*kdaImp.subid));
+			Ub(addrUB[kd_ub]*ub_addr_unit), L1b(addrL1[kd]*l1_addr_unit + 32*128*2*subid));
 		this->template ub_l1_src_strided_nz<16, 128, 2>(
-			Ub(addrUB[kd2_ub]*ub_addr_unit), L1b(addrL1[kd2]*l1_addr_unit + 16*128*2*kdaImp.subid));
+			Ub(addrUB[kd2_ub]*ub_addr_unit), L1b(addrL1[kd2]*l1_addr_unit + 16*128*2*subid));
 	}
 	__aicore__ inline void ub_to_l1_kikr(int loop_id, uint32_t ki, uint32_t kr, uint32_t gamma, uint32_t beta, uint32_t ki_ub, uint32_t kr_ub, uint32_t gamma_pre_ub, uint32_t beta_ub) {
 		this->template ub_l1_src_strided_nz<32, 128, 2>(
-			Ub(addrUB[ki_ub]*ub_addr_unit), L1b(addrL1[ki]*l1_addr_unit + 32*128*2*kdaImp.subid));
+			Ub(addrUB[ki_ub]*ub_addr_unit), L1b(addrL1[ki]*l1_addr_unit + 32*128*2*subid));
 		this->template ub_l1_src_strided_nz<32, 128, 2>(
-			Ub(addrUB[kr_ub]*ub_addr_unit), L1b(addrL1[kr]*l1_addr_unit + 32*128*2*kdaImp.subid));
+			Ub(addrUB[kr_ub]*ub_addr_unit), L1b(addrL1[kr]*l1_addr_unit + 32*128*2*subid));
 		this->template ub_l1_single<1, 128, 4>(
-			Ub(addrUB[gamma_pre_ub]*ub_addr_unit), L1b(addrL1[gamma]*l1_addr_unit + 512*kdaImp.subid));
+			Ub(addrUB[gamma_pre_ub]*ub_addr_unit), L1b(addrL1[gamma]*l1_addr_unit + 512*subid));
 		this->template ub_l1_single<1, 32, 4>(
-			Ub(addrUB[beta_ub]*ub_addr_unit), L1b(addrL1[beta]*l1_addr_unit + 128*kdaImp.subid));
+			Ub(addrUB[beta_ub]*ub_addr_unit), L1b(addrL1[beta]*l1_addr_unit + 128*subid));
 	}
 	__aicore__ inline void ub_to_l1_s2(int loop_id, uint32_t s2, uint32_t ss2_ub, uint32_t s2_ub) {
 		ub_to_l1_s1(loop_id, s2, ss2_ub, s2_ub);
@@ -1587,7 +1585,7 @@ public:
 	__aicore__ inline void ub_to_l1_mqk(int loop_id, uint32_t mqk, uint32_t mqk_ub) {
 		this->template ub_l1_single<32, 32, 2>(
 			Ub(addrUB[mqk_ub]*ub_addr_unit),
-			L1b(addrL1[mqk]*l1_addr_unit + 32*32*2*kdaImp.subid));
+			L1b(addrL1[mqk]*l1_addr_unit + 32*32*2*subid));
 	}
 	__aicore__ inline void ub_to_l1_v_kds2(int loop_id, uint32_t v_kds2, uint32_t v_kds2_ub) {
 		ub_to_l1_v_kds1(loop_id, v_kds2, v_kds2_ub);
@@ -1595,34 +1593,34 @@ public:
 	__aicore__ inline void ub_to_gm_out1(int loop_id, uint32_t out1_ub) {
 		AscendC::LocalTensor<bfloat16_t> src(AscendC::TPosition::VECCALC, addrUB[out1_ub]*512, 16*128);
 		AscendC::GlobalTensor<bfloat16_t> gm;
-		gm.SetGlobalBuffer((__gm__ bfloat16_t *)kdaImp.o_gm
-			+ (32*kdaImp.out_cnt + 16*kdaImp.subid)*kdaImp.hv_num*128);
+		gm.SetGlobalBuffer((__gm__ bfloat16_t *)o_gm
+			+ (32*out_cnt + 16*subid)*hv_num*128);
 		AscendC::DataCopyParams copy_params;
 		copy_params.blockCount = 16;
 		copy_params.blockLen = 8;
 		copy_params.srcStride = 0;
-		copy_params.dstStride = (kdaImp.hv_num - 1) * 8;
+		copy_params.dstStride = (hv_num - 1) * 8;
 		AscendC::DataCopy(gm, src, copy_params);
-		kdaImp.out_cnt ++;
+		out_cnt ++;
 	}
 	__aicore__ inline void ub_to_l1_mm(int loop_id, uint32_t mm, uint32_t m_ub) {
 		this->template ub_l1_single<32, 32, 2>(
 			Ub(addrUB[m_ub]*ub_addr_unit),
-			L1b(addrL1[mm]*l1_addr_unit + 32*32*2*kdaImp.subid));
+			L1b(addrL1[mm]*l1_addr_unit + 32*32*2*subid));
 	}
 	__aicore__ inline void ub_to_l1_s1(int loop_id, uint32_t s1, uint32_t ss1_ub, uint32_t s1_ub) {
 		this->template ub_l1_dst_strided_nz<64, 128, 2>(
 			Ub(addrUB[s1_ub]*ub_addr_unit),
-			L1b(addrL1[s1]*l1_addr_unit + 64*16*2*kdaImp.subid));
+			L1b(addrL1[s1]*l1_addr_unit + 64*16*2*subid));
 	}
 	__aicore__ inline void ub_to_gm_out2(int loop_id, uint32_t out2_ub) {
 		ub_to_gm_out1(loop_id, out2_ub);
 	}
 	__aicore__ inline void ub_to_gm_aqk(int loop_id, uint32_t aqk_nd_ub) {
-		uint64_t row = 128 * (uint64_t)loop_id + 0 + 32 * kdaImp.subid;
+		uint64_t row = 128 * (uint64_t)loop_id + 0 + 32 * subid;
 		AscendC::LocalTensor<bfloat16_t> src(AscendC::TPosition::VECCALC, addrUB[aqk_nd_ub]*512, 32*48);
 		AscendC::GlobalTensor<bfloat16_t> gm;
-		gm.SetGlobalBuffer((__gm__ bfloat16_t *)kdaImp.aqk_gm + row * 32);
+		gm.SetGlobalBuffer((__gm__ bfloat16_t *)aqk_gm + row * 32);
 		AscendC::DataCopyParams copy_params;
 		copy_params.blockCount = 32;
 		copy_params.blockLen = 2;
@@ -1632,31 +1630,31 @@ public:
 }
 	__aicore__ inline void ub_to_gm_akk(int loop_id, uint32_t akk_nd_ub) {
 		__ubuf__ void *nd_ub = (__ubuf__ void*)get_imm(addrUB[akk_nd_ub]*512);
-		uint64_t row = 128 * (uint64_t)loop_id + 0 + 32 * kdaImp.subid;
-		__gm__ void *gm = (__gm__ void *)((__gm__ bfloat16_t *)kdaImp.akk_gm + row * 32);
+		uint64_t row = 128 * (uint64_t)loop_id + 0 + 32 * subid;
+		__gm__ void *gm = (__gm__ void *)((__gm__ bfloat16_t *)akk_gm + row * 32);
 		AscendC::GlobalTensor<bfloat16_t> gm_view;
 		gm_view.SetGlobalBuffer((__gm__ bfloat16_t *)gm);
 		this->template ub_gm_single<32, 32, 2>(gm_view, nd_ub);
 }
 	__aicore__ inline void ub_to_gm_gk(int loop_id, uint32_t gk_nd_ub) {
-		uint64_t row = 128 * (uint64_t)loop_id + 0 + 32 * kdaImp.subid;
+		uint64_t row = 128 * (uint64_t)loop_id + 0 + 32 * subid;
 		AscendC::LocalTensor<float> src(AscendC::TPosition::VECCALC, addrUB[gk_nd_ub]*512, 32*128);
 		AscendC::GlobalTensor<float> gm;
-		gm.SetGlobalBuffer((__gm__ float *)kdaImp.gk_gm + row * 128);
+		gm.SetGlobalBuffer((__gm__ float *)gk_gm + row * 128);
 		AscendC::DataCopy(gm, src, (uint32_t)(32*128));
 }
 	__aicore__ inline void ub_to_gm_qg(int loop_id, uint32_t qg_nd_ub) {
 		__ubuf__ void *nd_ub = (__ubuf__ void*)get_imm(addrUB[qg_nd_ub]*512);
-		uint64_t row = 128 * (uint64_t)loop_id + 0 + 32 * kdaImp.subid;
-		__gm__ void *gm = (__gm__ void *)((__gm__ bfloat16_t *)kdaImp.qg_gm + row * 128);
+		uint64_t row = 128 * (uint64_t)loop_id + 0 + 32 * subid;
+		__gm__ void *gm = (__gm__ void *)((__gm__ bfloat16_t *)qg_gm + row * 128);
 		AscendC::GlobalTensor<bfloat16_t> gm_view;
 		gm_view.SetGlobalBuffer((__gm__ bfloat16_t *)gm);
 		this->template ub_gm_single<32, 128, 2>(gm_view, nd_ub);
 }
 	__aicore__ inline void ub_to_gm_kg(int loop_id, uint32_t kg_nd_ub) {
 		__ubuf__ void *nd_ub = (__ubuf__ void*)get_imm(addrUB[kg_nd_ub]*512);
-		uint64_t row = 128 * (uint64_t)loop_id + 0 + 32 * kdaImp.subid;
-		__gm__ void *gm = (__gm__ void *)((__gm__ bfloat16_t *)kdaImp.kg_gm + row * 128);
+		uint64_t row = 128 * (uint64_t)loop_id + 0 + 32 * subid;
+		__gm__ void *gm = (__gm__ void *)((__gm__ bfloat16_t *)kg_gm + row * 128);
 		AscendC::GlobalTensor<bfloat16_t> gm_view;
 		gm_view.SetGlobalBuffer((__gm__ bfloat16_t *)gm);
 		this->template ub_gm_single<32, 128, 2>(gm_view, nd_ub);
@@ -1666,8 +1664,8 @@ public:
 		AscendC::LocalTensor<bfloat16_t> src(AscendC::TPosition::VECCALC,
 			addrUB[h1_nd_ub]*512, 64*128);
 		AscendC::GlobalTensor<bfloat16_t> gm;
-		gm.SetGlobalBuffer((__gm__ bfloat16_t *)kdaImp.h_gm
-			+ chunk*kdaImp.hv_num*128*128 + 64*128*kdaImp.subid);
+		gm.SetGlobalBuffer((__gm__ bfloat16_t *)h_gm
+			+ chunk*hv_num*128*128 + 64*128*subid);
 		AscendC::DataCopy(gm, src, (uint32_t)(64*128));
 	}
 	__aicore__ inline void ub_to_gm_h2(int loop_id, uint32_t h2_nd_ub) {
@@ -1675,8 +1673,8 @@ public:
 		AscendC::LocalTensor<bfloat16_t> src(AscendC::TPosition::VECCALC,
 			addrUB[h2_nd_ub]*512, 64*128);
 		AscendC::GlobalTensor<bfloat16_t> gm;
-		gm.SetGlobalBuffer((__gm__ bfloat16_t *)kdaImp.h_gm
-			+ chunk*kdaImp.hv_num*128*128 + 64*128*kdaImp.subid);
+		gm.SetGlobalBuffer((__gm__ bfloat16_t *)h_gm
+			+ chunk*hv_num*128*128 + 64*128*subid);
 		AscendC::DataCopy(gm, src, (uint32_t)(64*128));
 	}
 	__aicore__ inline void ub_to_l1_v_kds1_auto_unroll_id_1(int loop_id, uint32_t v_kds1_auto_unroll_id_1, uint32_t v_kds1_ub_auto_unroll_id_1) {
@@ -1710,10 +1708,10 @@ public:
 		ub_to_gm_out2(loop_id, out2_ub_auto_unroll_id_1);
 	}
 	__aicore__ inline void ub_to_gm_aqk_auto_unroll_id_1(int loop_id, uint32_t aqk_nd_ub_auto_unroll_id_1) {
-		uint64_t row = 128 * (uint64_t)loop_id + 64 + 32 * kdaImp.subid;
+		uint64_t row = 128 * (uint64_t)loop_id + 64 + 32 * subid;
 		AscendC::LocalTensor<bfloat16_t> src(AscendC::TPosition::VECCALC, addrUB[aqk_nd_ub_auto_unroll_id_1]*512, 32*48);
 		AscendC::GlobalTensor<bfloat16_t> gm;
-		gm.SetGlobalBuffer((__gm__ bfloat16_t *)kdaImp.aqk_gm + row * 32);
+		gm.SetGlobalBuffer((__gm__ bfloat16_t *)aqk_gm + row * 32);
 		AscendC::DataCopyParams copy_params;
 		copy_params.blockCount = 32;
 		copy_params.blockLen = 2;
@@ -1723,31 +1721,31 @@ public:
 }
 	__aicore__ inline void ub_to_gm_akk_auto_unroll_id_1(int loop_id, uint32_t akk_nd_ub_auto_unroll_id_1) {
 		__ubuf__ void *nd_ub = (__ubuf__ void*)get_imm(addrUB[akk_nd_ub_auto_unroll_id_1]*512);
-		uint64_t row = 128 * (uint64_t)loop_id + 64 + 32 * kdaImp.subid;
-		__gm__ void *gm = (__gm__ void *)((__gm__ bfloat16_t *)kdaImp.akk_gm + row * 32);
+		uint64_t row = 128 * (uint64_t)loop_id + 64 + 32 * subid;
+		__gm__ void *gm = (__gm__ void *)((__gm__ bfloat16_t *)akk_gm + row * 32);
 		AscendC::GlobalTensor<bfloat16_t> gm_view;
 		gm_view.SetGlobalBuffer((__gm__ bfloat16_t *)gm);
 		this->template ub_gm_single<32, 32, 2>(gm_view, nd_ub);
 }
 	__aicore__ inline void ub_to_gm_gk_auto_unroll_id_1(int loop_id, uint32_t gk_nd_ub_auto_unroll_id_1) {
-		uint64_t row = 128 * (uint64_t)loop_id + 64 + 32 * kdaImp.subid;
+		uint64_t row = 128 * (uint64_t)loop_id + 64 + 32 * subid;
 		AscendC::LocalTensor<float> src(AscendC::TPosition::VECCALC, addrUB[gk_nd_ub_auto_unroll_id_1]*512, 32*128);
 		AscendC::GlobalTensor<float> gm;
-		gm.SetGlobalBuffer((__gm__ float *)kdaImp.gk_gm + row * 128);
+		gm.SetGlobalBuffer((__gm__ float *)gk_gm + row * 128);
 		AscendC::DataCopy(gm, src, (uint32_t)(32*128));
 }
 	__aicore__ inline void ub_to_gm_qg_auto_unroll_id_1(int loop_id, uint32_t qg_nd_ub_auto_unroll_id_1) {
 		__ubuf__ void *nd_ub = (__ubuf__ void*)get_imm(addrUB[qg_nd_ub_auto_unroll_id_1]*512);
-		uint64_t row = 128 * (uint64_t)loop_id + 64 + 32 * kdaImp.subid;
-		__gm__ void *gm = (__gm__ void *)((__gm__ bfloat16_t *)kdaImp.qg_gm + row * 128);
+		uint64_t row = 128 * (uint64_t)loop_id + 64 + 32 * subid;
+		__gm__ void *gm = (__gm__ void *)((__gm__ bfloat16_t *)qg_gm + row * 128);
 		AscendC::GlobalTensor<bfloat16_t> gm_view;
 		gm_view.SetGlobalBuffer((__gm__ bfloat16_t *)gm);
 		this->template ub_gm_single<32, 128, 2>(gm_view, nd_ub);
 }
 	__aicore__ inline void ub_to_gm_kg_auto_unroll_id_1(int loop_id, uint32_t kg_nd_ub_auto_unroll_id_1) {
 		__ubuf__ void *nd_ub = (__ubuf__ void*)get_imm(addrUB[kg_nd_ub_auto_unroll_id_1]*512);
-		uint64_t row = 128 * (uint64_t)loop_id + 64 + 32 * kdaImp.subid;
-		__gm__ void *gm = (__gm__ void *)((__gm__ bfloat16_t *)kdaImp.kg_gm + row * 128);
+		uint64_t row = 128 * (uint64_t)loop_id + 64 + 32 * subid;
+		__gm__ void *gm = (__gm__ void *)((__gm__ bfloat16_t *)kg_gm + row * 128);
 		AscendC::GlobalTensor<bfloat16_t> gm_view;
 		gm_view.SetGlobalBuffer((__gm__ bfloat16_t *)gm);
 		this->template ub_gm_single<32, 128, 2>(gm_view, nd_ub);
@@ -1757,8 +1755,8 @@ public:
 		AscendC::LocalTensor<bfloat16_t> src(AscendC::TPosition::VECCALC,
 			addrUB[h1_nd_ub_auto_unroll_id_1]*512, 64*128);
 		AscendC::GlobalTensor<bfloat16_t> gm;
-		gm.SetGlobalBuffer((__gm__ bfloat16_t *)kdaImp.h_gm
-			+ chunk*kdaImp.hv_num*128*128 + 64*128*kdaImp.subid);
+		gm.SetGlobalBuffer((__gm__ bfloat16_t *)h_gm
+			+ chunk*hv_num*128*128 + 64*128*subid);
 		AscendC::DataCopy(gm, src, (uint32_t)(64*128));
 	}
 	__aicore__ inline void ub_to_gm_h2_auto_unroll_id_1(int loop_id, uint32_t h2_nd_ub_auto_unroll_id_1) {
@@ -1766,8 +1764,8 @@ public:
 		AscendC::LocalTensor<bfloat16_t> src(AscendC::TPosition::VECCALC,
 			addrUB[h2_nd_ub_auto_unroll_id_1]*512, 64*128);
 		AscendC::GlobalTensor<bfloat16_t> gm;
-		gm.SetGlobalBuffer((__gm__ bfloat16_t *)kdaImp.h_gm
-			+ chunk*kdaImp.hv_num*128*128 + 64*128*kdaImp.subid);
+		gm.SetGlobalBuffer((__gm__ bfloat16_t *)h_gm
+			+ chunk*hv_num*128*128 + 64*128*subid);
 		AscendC::DataCopy(gm, src, (uint32_t)(64*128));
 	}
 	// Define Kernel Process
@@ -1778,7 +1776,7 @@ public:
 		syncCV.Init();
 
 		get_buf(PIPE_V, s1_ub, 0);
-		kdaImp.InitState((__ubuf__ void *)get_imm(addrUB[s1_ub]*512));
+		InitState((__ubuf__ void *)get_imm(addrUB[s1_ub]*512));
 		rls_buf(PIPE_V, s1_ub, 0);
 
 		
@@ -3536,15 +3534,15 @@ __aicore__ inline void RunScheduledAiv(uint64_t N, uint64_t hv_num, uint64_t sca
                             __gm__ void *o, __gm__ void *tmp, __gm__ void *aqk, __gm__ void *akk, __gm__ void *gk, __gm__ void *qg, __gm__ void *kg, __gm__ void *v_new, __gm__ void *h, uint64_t gateFlags)
 {
     KernelExport kda;
-    kda.kdaImp.gate_flags = gateFlags;
-    kda.kdaImp.Init(N, scale, gate_scale, a, g, q, k, v, beta, dt, tmp, o);
-    kda.subid = kda.kdaImp.subid;
-    kda.kdaImp.hv_num = (uint32_t)hv_num;
-    kda.kdaImp.aqk_gm = (__gm__ void *)((__gm__ bfloat16_t *)aqk + N*128*32*kda.kdaImp.coreid);
-    kda.kdaImp.akk_gm = (__gm__ void *)((__gm__ bfloat16_t *)akk + N*128*32*kda.kdaImp.coreid);
-    kda.kdaImp.gk_gm = (__gm__ void *)((__gm__ float *)gk + N*128*128*kda.kdaImp.coreid);
-    kda.kdaImp.qg_gm = (__gm__ void *)((__gm__ bfloat16_t *)qg + N*128*128*kda.kdaImp.coreid);
-    kda.kdaImp.kg_gm = (__gm__ void *)((__gm__ bfloat16_t *)kg + N*128*128*kda.kdaImp.coreid);
-    kda.kdaImp.h_gm = (__gm__ void *)((__gm__ bfloat16_t *)h + 128*128*kda.kdaImp.coreid);
+    kda.gate_flags = gateFlags;
+    kda.Init(N, scale, gate_scale, a, g, q, k, v, beta, dt, tmp, o);
+    kda.hv_num = (uint32_t)hv_num;
+    kda.UseBaseView();
+    kda.aqk_gm = (__gm__ void *)((__gm__ bfloat16_t *)aqk + N*128*32*kda.coreid);
+    kda.akk_gm = (__gm__ void *)((__gm__ bfloat16_t *)akk + N*128*32*kda.coreid);
+    kda.gk_gm = (__gm__ void *)((__gm__ float *)gk + N*128*128*kda.coreid);
+    kda.qg_gm = (__gm__ void *)((__gm__ bfloat16_t *)qg + N*128*128*kda.coreid);
+    kda.kg_gm = (__gm__ void *)((__gm__ bfloat16_t *)kg + N*128*128*kda.coreid);
+    kda.h_gm = (__gm__ void *)((__gm__ bfloat16_t *)h + 128*128*kda.coreid);
     kda.Process(N);
 }

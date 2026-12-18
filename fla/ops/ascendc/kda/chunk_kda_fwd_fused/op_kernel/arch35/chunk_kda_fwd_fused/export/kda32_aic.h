@@ -1,4 +1,4 @@
-#include "gen_utils_c.h"
+#pragma once
 
 class KernelExport : public Kernel<bfloat16_t>
 {

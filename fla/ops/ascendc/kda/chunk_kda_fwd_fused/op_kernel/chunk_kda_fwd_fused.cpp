@@ -6,11 +6,11 @@
 #include "arch35/chunk_kda_fwd_fused/chunk_kda_fwd_32.h"
 #if defined(__DAV_C310_CUBE__)
 namespace KdaExport {
-#include "arch35/chunk_kda_fwd_fused/export/kda32_aic.cce"
+#include "arch35/chunk_kda_fwd_fused/export/kda32_aic.h"
 }
 #elif defined(__DAV_C310_VEC__)
 namespace KdaExport {
-#include "arch35/chunk_kda_fwd_fused/export/kda32_aiv.cce"
+#include "arch35/chunk_kda_fwd_fused/export/kda32_aiv.h"
 }
 #endif
 #else
