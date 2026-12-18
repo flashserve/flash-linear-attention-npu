@@ -311,7 +311,8 @@ public:
         vecRow_ = tiling_->vecRow > 0 ? static_cast<uint32_t>(tiling_->vecRow) : 8U;
         totalChunkNum_ = tiling_->totalChunkNum;
         headsPerTask_ = tiling_->headsPerTask;
-        headWindowNum_ = tiling_->headWindowNum;
+        vCols_ = DhuValueCols(*tiling_);
+        localTermQ_ = std::is_same<DT, bfloat16_t>::value && DhuUseLocalTermQ(*tiling_);
         taskNum_ = tiling_->taskNum;
         stateVFirst_ = tiling_->stateVFirst != 0;
         scale_ = tiling_->scale;
@@ -344,9 +345,9 @@ public:
         const int64_t blockNum = static_cast<int64_t>(AscendC::GetBlockNum());
 
         for (int64_t taskIdx = coreIdx; taskIdx < taskNum_; taskIdx += blockNum) {
-            const int64_t seqIdx = taskIdx / headWindowNum_;
-            const int64_t headWindowIdx = taskIdx - seqIdx * headWindowNum_;
-            const int64_t hvBase = headWindowIdx * headsPerTask_;
+            const DhuTask task = DhuDecodeTask(*tiling_, taskIdx, vCols_);
+            const int64_t seqIdx = task.seqIdx;
+            const int64_t hvBase = task.hvBase;
             const int64_t headCnt = Min(headsPerTask_, HV_ - hvBase);
             const int64_t taskRound = (taskIdx - coreIdx) / blockNum;
             const int64_t windowStartSlot = (taskRound & 1) * WORKSPACE_HEAD_STRIDE;
@@ -357,7 +358,7 @@ public:
             SeqInfo seqInfo;
             GetSeqInfo(cuSeqlens_, *tiling_, seqIdx, seqInfo);
             if (!seqInfo.valid) {
-                if (hasDh0_ && seqInfo.empty) {
+                if (hasDh0_ && seqInfo.empty && task.vOffset == 0) {
                     AscendC::GlobalTensor<uint16_t> emptyDh0;
                     const int64_t offset = (seqIdx * HV_ + hvBase) * K_ * V_;
                     emptyDh0.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t *>(dh0Addr_) + offset);
@@ -371,14 +372,15 @@ public:
                     // Initialize the resident state without touching the GM workspace.
                     AscendC::LocalTensor<float> stateFp32 = stateBuf_[headOffset];
                     if (hasDht_) {
-                        const int64_t dhtBase = (seqIdx * HV_ + hvBase + headOffset) * K_ * V_;
+                        const int64_t dhtBase = (seqIdx * HV_ + hvBase + headOffset) * K_ * V_ +
+                            (stateVFirst_ ? task.vOffset * K_ : task.vOffset);
                         for (int64_t rowOffset = 0; rowOffset < K_; rowOffset += vecRow_) {
-                            LoadDhtRows(stateFp32[rowOffset * V_], dhtBase, rowOffset,
+                            LoadDhtRows(stateFp32[rowOffset * vCols_], dhtBase, rowOffset,
                                         Min(vecRow_, K_ - rowOffset));
                         }
                     } else {
                         AscendC::VF_CALL<FillFloatRegbase>((__ubuf__ float *)reinterpret_cast<uint64_t>(stateFp32.GetPhyAddr()),
-                                         0.0f, static_cast<uint16_t>(K_ * V_));
+                                         0.0f, static_cast<uint16_t>(K_ * vCols_));
                     }
                     AscendC::PipeBarrier<PIPE_V>();
                     continue;
@@ -387,7 +389,7 @@ public:
                 const int64_t stateBase = StateWorkspaceFloatOffset(workspaceBase, 0);
                 for (int64_t rowOffset = 0; rowOffset < K_; rowOffset += vecRow_) {
                     const int64_t curRows = Min(vecRow_, K_ - rowOffset);
-                    const uint32_t elems = static_cast<uint32_t>(curRows * V_);
+                    const uint32_t elems = static_cast<uint32_t>(curRows * vCols_);
                     const uint32_t stateIdx = curStatePingPong_;
                     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(stateVToMte2Event_[stateIdx]);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(stateMte3ToMte2Event_[stateIdx]);
@@ -423,7 +425,7 @@ public:
                     const int64_t qBase = (tiling_->layout == GDN::DhuLayout::BSND)
                         ? ((chunkInfo.bIdx * T_ + chunkInfo.tokenStart) * HK_ + hq) * K_
                         : ((chunkInfo.bIdx * HK_ + hq) * T_ + chunkInfo.tokenStart) * K_;
-                    const int64_t dhBase = DhOffset(chunkInfo.bIdx, hv, chunkInfo.outputChunkIdx);
+                    const int64_t dhBase = DhOffset(chunkInfo.bIdx, hv, chunkInfo.outputChunkIdx) + task.vOffset;
                     AscendC::LocalTensor<float> gateFactor =
                         gateFactorAllFp32_.template Get<float>()[headOffset * DhuArch92::GATE_ELEMENTS];
                     if constexpr (USE_GK == 0) {
@@ -463,12 +465,12 @@ public:
 
                     for (int64_t rowOffset = 0; rowOffset < K_; rowOffset += vecRow_) {
                         const int64_t curRows = Min(vecRow_, K_ - rowOffset);
-                        const uint32_t elems = static_cast<uint32_t>(curRows * V_);
+                        const uint32_t elems = static_cast<uint32_t>(curRows * vCols_);
                         if (stateResident_) {
                             // 驻留态：state 常驻 UB 槽位，行 tile 原位读改（无 GM 往返）。
                             // dh 输出 decay 前状态、随后原位 decay，均由 V pipe 顺序保证
                             AscendC::LocalTensor<float> stateFp32 =
-                                stateBuf_[headOffset][rowOffset * V_];
+                                stateBuf_[headOffset][rowOffset * vCols_];
                             CopyOutFp32Rows(dhGm_, stateFp32, dhBase + rowOffset * V_, elems);
                             if constexpr (USE_GK == 0) {
                                 const int64_t lastRow = chunkInfo.chunkLen - 1;
@@ -482,7 +484,7 @@ public:
                                     (__ubuf__ float *)reinterpret_cast<uint64_t>(stateFp32.GetPhyAddr()),
                                     (__ubuf__ float *)reinterpret_cast<uint64_t>(stateFp32.GetPhyAddr()),
                                     ((__ubuf__ float *)reinterpret_cast<uint64_t>(gateFactor.GetPhyAddr())) + rowOffset,
-                                    static_cast<uint16_t>(curRows), static_cast<uint16_t>(V_));
+                                    static_cast<uint16_t>(curRows), static_cast<uint16_t>(vCols_));
                             }
                             AscendC::PipeBarrier<PIPE_V>();
                             continue;
@@ -504,7 +506,7 @@ public:
                                 (__ubuf__ float *)reinterpret_cast<uint64_t>(stateFp32.GetPhyAddr()),
                                 (__ubuf__ float *)reinterpret_cast<uint64_t>(stateFp32.GetPhyAddr()),
                                 ((__ubuf__ float *)reinterpret_cast<uint64_t>(gateFactor.GetPhyAddr())) + rowOffset,
-                                static_cast<uint16_t>(curRows), static_cast<uint16_t>(V_));
+                                static_cast<uint16_t>(curRows), static_cast<uint16_t>(vCols_));
                         }
                         AscendC::PipeBarrier<PIPE_V>();
                         CopyOutStateRows(stateIdx, stateFp32, stateBase + rowOffset * V_, elems);
@@ -533,7 +535,7 @@ public:
                             const int64_t curRows = Min(vecRow_, chunkInfo.chunkLen - rowOffset);
                             const uint32_t qIdx = CopyInRows(
                                 qGm_, qInputBuf_[curQInputPingPong_], qBase + rowOffset * qRowStride,
-                                static_cast<uint32_t>(curRows * K_), qRowStride);
+                                static_cast<uint32_t>(curRows * K_), qRowStride, static_cast<uint32_t>(K_));
                             AscendC::LocalTensor<float> qFp32 = qFp32Buf_.template Get<float>();
                             CastInputRows(qFp32, qInputBuf_[qIdx], static_cast<uint32_t>(curRows * K_), qIdx);
                             AscendC::PipeBarrier<PIPE_V>();
@@ -578,21 +580,21 @@ public:
                     DhuWaitReady<DhuReadyFlag::DvState, PIPE_MTE2>();
                     const int64_t hv = hvBase + headOffset;
                     const int64_t dvBase =
-                        ((chunkInfo.bIdx * HV_ + hv) * T_ + chunkInfo.tokenStart) * V_;
+                        ((chunkInfo.bIdx * HV_ + hv) * T_ + chunkInfo.tokenStart) * V_ + task.vOffset;
                     const int64_t workspaceBase = WorkspaceBase(coreIdx, windowStartSlot + headOffset);
                     const int64_t dvStateBase = workspaceBase + dvStateWorkspaceOffset_;
                     uint32_t cvListId = 0;
                     for (int64_t rowOffset = 0; rowOffset < chunkInfo.chunkLen; rowOffset += vecRow_) {
                         const int64_t curRows = Min(vecRow_, chunkInfo.chunkLen - rowOffset);
-                        const int64_t rowElems = rowOffset * V_;
-                        const uint32_t elems = static_cast<uint32_t>(curRows * V_);
+                        const int64_t rowElems = rowOffset * vCols_;
+                        const uint32_t elems = static_cast<uint32_t>(curRows * vCols_);
                         AscendC::LocalTensor<float> outFp32 = outFp32Buf_.template Get<float>();
                         ReadCubeRows(outFp32, dvStateBase + rowElems, elems, cvListId);
                         if constexpr (!std::is_same<DT, bfloat16_t>::value) {
                             AscendC::PipeBarrier<PIPE_V>();
                         }
                         const uint32_t dvIdx = CopyInRows(
-                            dvGm_, qInputBuf_[curQInputPingPong_], dvBase + rowElems, elems);
+                            dvGm_, qInputBuf_[curQInputPingPong_], dvBase + rowOffset * V_, elems, V_, vCols_);
                         AscendC::LocalTensor<float> dvFp32 = qFp32Buf_.template Get<float>();
                         CastInputRows(dvFp32, qInputBuf_[dvIdx], elems, dvIdx);
                         AscendC::PipeBarrier<PIPE_V>();
@@ -610,10 +612,10 @@ public:
                                 (__ubuf__ float *)reinterpret_cast<uint64_t>(outFp32.GetPhyAddr()),
                                 ((__ubuf__ float *)reinterpret_cast<uint64_t>(dvGateFactor.GetPhyAddr())) + rowOffset,
                                 (__ubuf__ float *)reinterpret_cast<uint64_t>(dvFp32.GetPhyAddr()),
-                                static_cast<uint16_t>(curRows), static_cast<uint16_t>(V_));
+                                static_cast<uint16_t>(curRows), static_cast<uint16_t>(vCols_));
                             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event_[outputIdx]);
                             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event_[outputIdx]);
-                            AscendC::DataCopy(dv2Gm_[dvBase + rowElems], outputBuf_[outputIdx], elems);
+                            CopyOutValueRows(dv2Gm_, dvBase + rowOffset * V_, outputBuf_[outputIdx], elems);
                             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent_[outputIdx]);
                             curOutputPingPong_ = DhuNextSlot(curOutputPingPong_);
                         } else {
@@ -624,7 +626,7 @@ public:
                                 (__ubuf__ float *)reinterpret_cast<uint64_t>(dvFp32.GetPhyAddr()),
                                 static_cast<uint16_t>(elems));
                             AscendC::PipeBarrier<PIPE_V>();
-                            CopyOutFp32Rows(dv2Gm_, outFp32, dvBase + rowElems, elems);
+                            CopyOutFp32Rows(dv2Gm_, outFp32, dvBase + rowOffset * V_, elems);
                         }
                     }
                     DhuSetReady<DhuReadyFlag::Dv2, PIPE_MTE3>();
@@ -639,14 +641,20 @@ public:
                     AscendC::LocalTensor<float> termQFp32 = qFp32Buf_.template Get<float>();
                     AscendC::LocalTensor<float> outFp32 = outFp32Buf_.template Get<float>();
                     uint32_t cvListId = 0;
-
+                    if (localTermQ_) {
+                        AscendC::CrossCoreWaitFlag<0x4, PIPE_V>(TERM_Q_SLOT);
+                    }
                     for (int64_t rowOffset = 0; rowOffset < K_; rowOffset += vecRow_) {
                         const int64_t curRows = Min(vecRow_, K_ - rowOffset);
-                        const uint32_t elems = static_cast<uint32_t>(curRows * V_);
-                        const int64_t rowElems = rowOffset * V_;
-                        const uint32_t termQIdx = CopyInRows(
-                            workspaceGm_, qInputBuf_[curQInputPingPong_], termQBase + rowElems, elems);
-                        CastInputRows(termQFp32, qInputBuf_[termQIdx], elems, termQIdx);
+                        const uint32_t elems = static_cast<uint32_t>(curRows * vCols_);
+                        const int64_t rowElems = rowOffset * vCols_;
+                        if (localTermQ_) {
+                            CastCvRows(termQFp32, matrixCvBuf_[TERM_Q_SLOT][rowElems], elems);
+                        } else {
+                            const uint32_t termQIdx = CopyInRows(
+                                workspaceGm_, qInputBuf_[curQInputPingPong_], termQBase + rowElems, elems);
+                            CastInputRows(termQFp32, qInputBuf_[termQIdx], elems, termQIdx);
+                        }
                         // termW 填充（CV 握手 / GM 读）所有路径必须执行：
                         // 驻留态跳过它会导致 AIV 不消费 CV tile、mode-4 握手失衡
                         uint32_t stateIdx = 0;
@@ -672,6 +680,9 @@ public:
                             CopyOutStateRows(stateIdx, stateFp32, stateBase + rowElems, elems);
                         }
                     }
+                    if (localTermQ_) {
+                        AscendC::CrossCoreSetFlag<0x4, PIPE_V>(TERM_Q_SLOT);
+                    }
                 }
             }
 
@@ -682,14 +693,15 @@ public:
                     const int64_t hv = hvBase + headOffset;
                     // dh0 偏移按 main 侧 cd357a66 融合接口约定简化（不再按变长
                     // outputChunkIdx 查找）
-                    const int64_t dh0Base = (seqIdx * HV_ + hv) * K_ * V_;
+                    const int64_t dh0Base = (seqIdx * HV_ + hv) * K_ * V_ +
+                        (stateVFirst_ ? task.vOffset * K_ : task.vOffset);
                     if (stateResident_) {
                         // 驻留态：state 常驻 UB 槽位，直接行 tile 输出（无 GM 读回）
                         for (int64_t rowOffset = 0; rowOffset < K_; rowOffset += vecRow_) {
                             const int64_t curRows = Min(vecRow_, K_ - rowOffset);
-                            const uint32_t elems = static_cast<uint32_t>(curRows * V_);
+                            const uint32_t elems = static_cast<uint32_t>(curRows * vCols_);
                             AscendC::LocalTensor<float> stateFp32 =
-                                stateBuf_[headOffset][rowOffset * V_];
+                                stateBuf_[headOffset][rowOffset * vCols_];
                             if (stateVFirst_) {
                                 CopyOutFp32RowsVFirst(dh0Gm_, stateFp32, dh0Base, rowOffset, curRows);
                             } else {
@@ -702,7 +714,7 @@ public:
                     if (!stateVFirst_) {
                         for (int64_t rowOffset = 0; rowOffset < K_; rowOffset += vecRow_) {
                             const int64_t curRows = Min(vecRow_, K_ - rowOffset);
-                            const uint32_t elems = static_cast<uint32_t>(curRows * V_);
+                            const uint32_t elems = static_cast<uint32_t>(curRows * vCols_);
                             const uint32_t stateIdx = CopyInStateRows(
                                 stateBuf_[curStatePingPong_], stateBase + rowOffset * V_, elems);
                             AscendC::LocalTensor<float> stateFp32 = stateBuf_[stateIdx];
@@ -731,14 +743,16 @@ private:
         const uint32_t inputBytes = tileElements * sizeof(DT);
         const uint32_t outputRows = vecRow_ < 16U ? 16U : vecRow_;
         const uint32_t outputBytes = outputRows * DhuArch92::VALUE_DIM * sizeof(DT);
-        const uint32_t stateElements = stateResident_ ? DhuArch92::VALUE_DIM * DhuArch92::VALUE_DIM : tileElements;
+        const uint32_t stateElements = stateResident_ ? DhuArch92::VALUE_DIM * vCols_ : tileElements;
         const uint32_t scratchBytes = tileElements * sizeof(float);
         constexpr uint32_t gateBytes = DhuArch92::GATE_ELEMENTS * sizeof(GT);
         constexpr uint32_t gateCacheBytes = DhuArch92::HEADS_PER_TASK * DhuArch92::GATE_ELEMENTS * sizeof(float);
         // CV is first in UB. Cube uses the same slot stride starting from byte 0.
         if constexpr (std::is_same<DT, bfloat16_t>::value) {
             for (uint32_t slot = 0; slot < CV_BUFFER_COUNT; ++slot) {
-                pipe_->InitBuffer(matrixCvStorage_[slot], inputBytes);
+                const uint32_t cvBytes = localTermQ_ && slot == TERM_Q_SLOT
+                    ? DhuArch92::VALUE_DIM * vCols_ * sizeof(DT) : inputBytes;
+                pipe_->InitBuffer(matrixCvStorage_[slot], cvBytes);
                 matrixCvBuf_[slot] = matrixCvStorage_[slot].template Get<DT>();
             }
         }
@@ -754,7 +768,8 @@ private:
             pipe_->InitBuffer(outputStorage_[slot], outputBytes);
             outputBuf_[slot] = outputStorage_[slot].template Get<DT>();
         }
-        for (uint32_t slot = 0; slot < BUFFER_COUNT; ++slot) {
+        const uint32_t stateSlots = stateResident_ ? static_cast<uint32_t>(headsPerTask_) : BUFFER_COUNT;
+        for (uint32_t slot = 0; slot < stateSlots; ++slot) {
             pipe_->InitBuffer(stateStorage_[slot], stateElements * sizeof(float));
             stateBuf_[slot] = stateStorage_[slot].template Get<float>();
         }
@@ -831,15 +846,21 @@ private:
         }
     }
 
+    __aicore__ inline void CastCvRows(AscendC::LocalTensor<float> dst, AscendC::LocalTensor<DT> src,
+                                      uint32_t elements)
+    {
+        AscendC::VF_CALL<CastLocalToFloatRegbase<DT>>(
+            (__ubuf__ float *)reinterpret_cast<uint64_t>(dst.GetPhyAddr()),
+            (__ubuf__ DT *)reinterpret_cast<uint64_t>(src.GetPhyAddr()),
+            static_cast<uint16_t>(elements));
+    }
+
     __aicore__ inline void ReadCubeRows(AscendC::LocalTensor<float> dst, int64_t offset,
                                           uint32_t elements, uint32_t &slot)
     {
         if constexpr (std::is_same<DT, bfloat16_t>::value) {
             AscendC::CrossCoreWaitFlag<0x4, PIPE_V>(slot);
-            AscendC::VF_CALL<CastLocalToFloatRegbase<DT>>(
-                (__ubuf__ float *)reinterpret_cast<uint64_t>(dst.GetPhyAddr()),
-                (__ubuf__ DT *)reinterpret_cast<uint64_t>(matrixCvBuf_[slot].GetPhyAddr()),
-                static_cast<uint16_t>(elements));
+            CastCvRows(dst, matrixCvBuf_[slot], elements);
             AscendC::CrossCoreSetFlag<0x4, PIPE_V>(slot);
             slot = DhuNextSlot(slot);
         } else {
@@ -851,15 +872,16 @@ private:
     template <typename CopyType>
     __aicore__ inline uint32_t CopyInRows(AscendC::GlobalTensor<CopyType> &inputTensor,
                                           AscendC::LocalTensor<CopyType> dstTensor, int64_t inputOffset,
-                                          uint32_t elements, int64_t rowStride = 0)
+                                          uint32_t elements, int64_t rowStride = 0,
+                                          uint32_t cols = DhuArch92::VALUE_DIM)
     {
         const uint32_t inputIdx = curQInputPingPong_;
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(qVToMte2Event_[inputIdx]);
-        if (rowStride > K_) {
-            const uint32_t rows = elements / static_cast<uint32_t>(K_);
+        if (rowStride > cols) {
+            const uint32_t rows = elements / cols;
             const AscendC::DataCopyExtParams copy{static_cast<uint16_t>(rows),
-                static_cast<uint32_t>(K_ * sizeof(CopyType)),
-                static_cast<uint32_t>((rowStride - K_) * sizeof(CopyType)), 0, 0};
+                static_cast<uint32_t>(cols * sizeof(CopyType)),
+                static_cast<uint32_t>((rowStride - cols) * sizeof(CopyType)), 0, 0};
             const AscendC::DataCopyPadExtParams<CopyType> pad{false, 0, 0, 0};
             AscendC::DataCopyPad(dstTensor, inputTensor[inputOffset], copy, pad);
         } else {
@@ -907,6 +929,18 @@ private:
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(gateVToMte2Event_);
     }
 
+    __aicore__ inline void CopyOutValueRows(AscendC::GlobalTensor<DT> &dst, int64_t offset,
+                                            AscendC::LocalTensor<DT> src, uint32_t elements)
+    {
+        if (vCols_ == V_) {
+            AscendC::DataCopy(dst[offset], src, elements);
+            return;
+        }
+        const AscendC::DataCopyExtParams copy{static_cast<uint16_t>(elements / vCols_),
+            static_cast<uint32_t>(vCols_ * sizeof(DT)), 0, static_cast<uint32_t>((V_ - vCols_) * sizeof(DT)), 0};
+        AscendC::DataCopyPad(dst[offset], src, copy);
+    }
+
     __aicore__ inline void CopyOutFp32Rows(AscendC::GlobalTensor<DT> &outTensor,
                                            AscendC::LocalTensor<float> srcTensor, int64_t outOffset,
                                            uint32_t elements)
@@ -921,7 +955,7 @@ private:
         // （删除该 Wait 会导致 MTE3 先于 VF cast 读缓冲的数据竞争）
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event_[outputIdx]);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event_[outputIdx]);
-        AscendC::DataCopy(outTensor[outOffset], outputBuf_[outputIdx], elements);
+        CopyOutValueRows(outTensor, outOffset, outputBuf_[outputIdx], elements);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent_[outputIdx]);
         curOutputPingPong_ = DhuNextSlot(curOutputPingPong_);
     }
@@ -932,8 +966,8 @@ private:
     {
         if (!stateVFirst_) {
             const uint32_t inputIdx = curQInputPingPong_;
-            const uint32_t elements = static_cast<uint32_t>(rowCount * V_);
-            CopyInRows(dhtGm_, qInputBuf_[inputIdx], stateBase + rowOffset * V_, elements);
+            const uint32_t elements = static_cast<uint32_t>(rowCount * vCols_);
+            CopyInRows(dhtGm_, qInputBuf_[inputIdx], stateBase + rowOffset * V_, elements, V_, vCols_);
             CastInputRows(dstTensor, qInputBuf_[inputIdx], elements, inputIdx);
             AscendC::PipeBarrier<PIPE_V>();
             return;
@@ -949,7 +983,7 @@ private:
             AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(dhtMte3ToMte2Event_);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(dhtMte3ToMte2Event_);
             AscendC::DataCopyExtParams copyParams{
-                static_cast<uint16_t>(V_), static_cast<uint32_t>(curRows * sizeof(DT)),
+                static_cast<uint16_t>(vCols_), static_cast<uint32_t>(curRows * sizeof(DT)),
                 static_cast<uint32_t>((K_ - curRows) * sizeof(DT)), 0, 0};
             AscendC::DataCopyPadExtParams<DT> padParams{false, 0, 0, 0};
             AscendC::DataCopyPad(outputBuf_[0], dhtGm_[stateBase + rowOffset + tileRow], copyParams, padParams);
@@ -958,9 +992,9 @@ private:
             TransposeStateTile(outputBuf_[1], outputBuf_[0], true);
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::VF_CALL<CastLocalToFloatRegbase<DT>>(
-                (__ubuf__ float *)reinterpret_cast<uint64_t>(dstTensor[tileRow * V_].GetPhyAddr()),
+                (__ubuf__ float *)reinterpret_cast<uint64_t>(dstTensor[tileRow * vCols_].GetPhyAddr()),
                 (__ubuf__ DT *)reinterpret_cast<uint64_t>(outputBuf_[1].GetPhyAddr()),
-                static_cast<uint16_t>(curRows * V_));
+                static_cast<uint16_t>(curRows * vCols_));
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(qVToMte2Event_[SCRATCH_SLOT]);
         }
@@ -977,14 +1011,14 @@ private:
         uint64_t srcList[TRANSPOSE_ROWS];
         const uint64_t dstAddr = reinterpret_cast<uint64_t>(dstTensor.GetPhyAddr());
         const uint64_t srcAddr = reinterpret_cast<uint64_t>(srcTensor.GetPhyAddr());
-        const uint16_t repeatTimes = static_cast<uint16_t>(V_ / ELEMS_PER_BLOCK);
+        const uint16_t repeatTimes = static_cast<uint16_t>(vCols_ / ELEMS_PER_BLOCK);
         AscendC::TransDataTo5HDParams transposeParams{
             false, false, static_cast<uint8_t>(repeatTimes),
             static_cast<uint16_t>(repeatTimes > 1 ? (vFirstInput ? 1 : TRANSPOSE_ROWS) : 0),
             static_cast<uint16_t>(repeatTimes > 1 ? (vFirstInput ? TRANSPOSE_ROWS : 1) : 0)};
         for (uint32_t row = 0; row < TRANSPOSE_ROWS; ++row) {
-            srcList[row] = srcAddr + row * (vFirstInput ? TRANSPOSE_ROWS : V_) * sizeof(uint16_t);
-            dstList[row] = dstAddr + row * (vFirstInput ? V_ : TRANSPOSE_ROWS) * sizeof(uint16_t);
+            srcList[row] = srcAddr + row * (vFirstInput ? TRANSPOSE_ROWS : vCols_) * sizeof(uint16_t);
+            dstList[row] = dstAddr + row * (vFirstInput ? vCols_ : TRANSPOSE_ROWS) * sizeof(uint16_t);
         }
         AscendC::TransDataTo5HD<uint16_t>(dstList, srcList, transposeParams);
     }
@@ -1002,15 +1036,15 @@ private:
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent_[SRC_OUTPUT_IDX]);
         for (int64_t tileRow = 0; tileRow < rowCount; tileRow += TRANSPOSE_ROWS) {
             const int64_t curRows = Min(TRANSPOSE_ROWS, rowCount - tileRow);
-            const uint32_t elems = static_cast<uint32_t>(curRows * V_);
-            AscendC::Cast(outputBuf_[SRC_OUTPUT_IDX], srcTensor[tileRow * V_],
+            const uint32_t elems = static_cast<uint32_t>(curRows * vCols_);
+            AscendC::Cast(outputBuf_[SRC_OUTPUT_IDX], srcTensor[tileRow * vCols_],
                           AscendC::RoundMode::CAST_RINT, elems);
             AscendC::PipeBarrier<PIPE_V>();
             TransposeStateTile(outputBuf_[DST_OUTPUT_IDX], outputBuf_[SRC_OUTPUT_IDX]);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event_[DST_OUTPUT_IDX]);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event_[DST_OUTPUT_IDX]);
             const AscendC::DataCopyExtParams copyParams{
-                static_cast<uint16_t>(V_), static_cast<uint32_t>(curRows * sizeof(DT)),
+                static_cast<uint16_t>(vCols_), static_cast<uint32_t>(curRows * sizeof(DT)),
                 static_cast<uint32_t>((TRANSPOSE_ROWS - curRows) * sizeof(DT)),
                 static_cast<uint32_t>((K_ - curRows) * sizeof(DT)), 0};
             AscendC::DataCopyPad(outTensor[outBase + rowOffset + tileRow],
@@ -1026,7 +1060,7 @@ private:
     {
         for (int64_t rowOffset = 0; rowOffset < K_; rowOffset += vecRow_) {
             const int64_t curRows = Min(vecRow_, K_ - rowOffset);
-            const uint32_t elems = static_cast<uint32_t>(curRows * V_);
+            const uint32_t elems = static_cast<uint32_t>(curRows * vCols_);
             const uint32_t stateIdx = CopyInStateRows(
                 stateBuf_[curStatePingPong_], stateBase + rowOffset * V_, elems);
             AscendC::LocalTensor<float> stateFp32 = stateBuf_[stateIdx];
@@ -1134,7 +1168,8 @@ private:
     uint32_t vecRow_ = 8;
     int64_t totalChunkNum_ = 0;
     int64_t headsPerTask_ = 0;
-    int64_t headWindowNum_ = 0;
+    uint32_t vCols_ = 0;
+    bool localTermQ_ = false;
     int64_t taskNum_ = 0;
     float scale_ = 1.0f;
     bool hasDh0_ = false;
