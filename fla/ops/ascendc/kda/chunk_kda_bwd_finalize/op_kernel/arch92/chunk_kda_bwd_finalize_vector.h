@@ -60,15 +60,31 @@ struct VectorContext {
     uint32_t zBPublishCount_[2] = {0, 0};
 };
 
-__aicore__ inline void AcquireShared(VectorContext &ctx)
+__aicore__ inline void AcquireSharedV(VectorContext &ctx)
+{
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ctx.sharedVFree_);
+}
+__aicore__ inline void ReleaseSharedV(VectorContext &ctx)
+{
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ctx.sharedVFree_);
+}
+__aicore__ inline void AcquireSharedMte2(VectorContext &ctx)
 {
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ctx.sharedMte2Free_);
-    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ctx.sharedVFree_);
+}
+__aicore__ inline void ReleaseSharedMte2(VectorContext &ctx)
+{
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(ctx.sharedMte2Free_);
+}
+__aicore__ inline void AcquireShared(VectorContext &ctx)
+{
+    AcquireSharedMte2(ctx);
+    AcquireSharedV(ctx);
 }
 __aicore__ inline void ReleaseShared(VectorContext &ctx)
 {
-    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(ctx.sharedMte2Free_);
-    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ctx.sharedVFree_);
+    ReleaseSharedMte2(ctx);
+    ReleaseSharedV(ctx);
 }
 __aicore__ inline void OutputReady(VectorContext &ctx, uint32_t owner)
 {
@@ -219,7 +235,7 @@ __aicore__ inline void VectorStage1(VectorContext &ctx, const FinalizeChunkInfo 
     AscendC::DataCopy(kEL1, kENd, 8192);
     AscendC::DataCopy(L1Bf16(ctx, 128 * 1024 + owner * KDA_FINALIZE_VECTOR_BF16_BYTES), lowNd, 8192);
 
-    ReleaseShared(ctx);
+    ReleaseSharedV(ctx);
 }
 
 __aicore__ inline void VectorStage3(VectorContext &ctx, const FinalizeChunkInfo &chunk, int64_t head, uint32_t owner)
@@ -258,7 +274,7 @@ __aicore__ inline void VectorStage3(VectorContext &ctx, const FinalizeChunkInfo 
     AscendC::DataCopy(zBL1, zBNd, 2 * KDA_FINALIZE_MATRIX_ELEMS);
     AscendC::CrossCoreSetFlag<KDA_FINALIZE_CROSS_MODE, PIPE_MTE3>(KDA_FINALIZE_ZB_READY_BASE + owner);
     ++ctx.zBPublishCount_[owner];
-    ReleaseShared(ctx);
+    ReleaseSharedV(ctx);
 }
 
 // Each FP32 NZ plane contains 64 consecutive 32-byte row blocks.
@@ -279,7 +295,7 @@ __aicore__ inline void CopyLocalRows(AscendC::LocalTensor<float> dst, AscendC::L
 __aicore__ inline void VectorStage7(VectorContext &ctx, const FinalizeChunkInfo &chunk, int64_t head, uint32_t owner,
                                     uint32_t rowBegin)
 {
-    AcquireShared(ctx);
+    AcquireSharedV(ctx);
 
     auto dAkkRaw = UbBytes(ctx, HeadBase(owner) + kHeadDg).ReinterpretCast<float>();
 
@@ -559,13 +575,13 @@ __aicore__ inline void VectorStage9And11(VectorContext &ctx, const FinalizeChunk
                              gateTokenMajor ? static_cast<uint32_t>((ctx.tiling_->NV - 1) * sizeof(DTYPE_BETA)) : 0U,
                              0});
     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ctx.ownerEgress_[owner]);
-    ReleaseShared(ctx);
+    ReleaseSharedV(ctx);
 }
 
 __aicore__ inline void VectorGate(VectorContext &ctx, const FinalizeChunkInfo &chunk, int64_t chunkTask, int64_t head,
                                   uint32_t owner)
 {
-    AcquireShared(ctx);
+    AcquireSharedV(ctx);
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ctx.ownerEgress_[owner]);
 
     auto dg = UbBytes(ctx, HeadBase(owner) + kHeadDg).ReinterpretCast<float>();
@@ -606,7 +622,7 @@ __aicore__ inline void VectorGate(VectorContext &ctx, const FinalizeChunkInfo &c
 
 __aicore__ inline void VectorDwResidual(VectorContext &ctx, uint32_t owner)
 {
-    AcquireShared(ctx);
+    AcquireSharedV(ctx);
     AscendC::CrossCoreWaitFlag<KDA_FINALIZE_CROSS_MODE, PIPE_V>(KDA_FINALIZE_ZB_READY_BASE + owner);
     auto raw = UbBytes(ctx, kDwRaw).ReinterpretCast<float>();
     auto low = UbBytes(ctx, kDwLo).ReinterpretCast<bfloat16_t>();
@@ -618,7 +634,7 @@ __aicore__ inline void VectorDwResidual(VectorContext &ctx, uint32_t owner)
 }
 __aicore__ inline void VectorTzaResidual(VectorContext &ctx, uint32_t owner)
 {
-    AcquireShared(ctx);
+    AcquireSharedV(ctx);
     AscendC::CrossCoreWaitFlag<KDA_FINALIZE_CROSS_MODE, PIPE_V>(KDA_FINALIZE_ZW_READY_BASE + owner);
     auto raw = UbBytes(ctx, kTzaRaw).ReinterpretCast<float>();
     auto low = UbBytes(ctx, kTzaLo).ReinterpretCast<bfloat16_t>();
@@ -627,7 +643,7 @@ __aicore__ inline void VectorTzaResidual(VectorContext &ctx, uint32_t owner)
     AscendC::DataCopy(L1Bf16(ctx, kL1Tza + (2 * owner + 1) * KDA_FINALIZE_MATRIX_BF16_BYTES), low,
                       KDA_FINALIZE_MATRIX_ELEMS);
     AscendC::CrossCoreSetFlag<KDA_FINALIZE_CROSS_MODE, PIPE_MTE3>(KDA_FINALIZE_KE_READY_BASE + owner);
-    ReleaseShared(ctx);
+    ReleaseSharedV(ctx);
 }
 
 __aicore__ inline void VectorDrain(VectorContext &ctx)
