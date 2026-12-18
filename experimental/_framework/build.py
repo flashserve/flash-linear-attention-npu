@@ -20,7 +20,8 @@ STABLE = ROOT / "torch_custom/fla_npu"
 VENDOR = "fla_npu_experimental_transformer"
 PACKAGE = "fla_npu_experimental"
 LIBRARY = "libfla_npu_experimental_stable.so"
-WRAPPERS = {"fused_recurrent_rwkv8": ("_stable_experimental", "fused_recurrent_rwkv8")}
+WRAPPERS = {"fused_recurrent_rwkv8": ("_stable_experimental", "fused_recurrent_rwkv8"),
+            "flash_kda_fwd_c32": ("_stable_experimental", "flash_kda_fwd_c32")}
 
 
 def module(name, path):
@@ -174,7 +175,7 @@ def build_wheel(data, install_root, output, compiler):
         stamp, hashes = fingerprint(data)
         builder = module("experimental_private_builder", ROOT / "experimental/torch_custom/build_stable.py")
         builder.compile_launcher([unit, STABLE / "csrc/src/runtime.cpp"], package / LIBRARY, stamp,
-            compiler=compiler, extra_flags=["-I" + str(ROOT / "experimental/torch_custom"),
+            compiler=compiler, extra_flags=["-I" + str(ROOT), "-I" + str(ROOT / "experimental/torch_custom"),
             "-Dfla_npu_stable=fla_npu_experimental_runtime",
             "-Dfla_npu_stable_overlay_order_version=fla_npu_experimental_overlay_order_version"])
         # Keep the same ELF and C ABI floor as main; never silently relax it.
