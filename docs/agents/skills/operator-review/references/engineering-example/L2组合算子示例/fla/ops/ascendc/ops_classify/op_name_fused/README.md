@@ -10,6 +10,8 @@
   4. 支持范围要写死（dtype/layout/chunk_size/连续性），不支持时返回 ACLNN_ERR_PARAM_INVALID。
 -->
 
+> 本文为组合算子的工程示例；子算子实现和设备验收需在真实工程中补齐。
+
 ## 组合关系
 
 ```text
@@ -19,7 +21,7 @@ OpNameFused(x, g, ...) =
 ```
 
 两次调用在同一个 aclOpExecutor 内登记，一次 `GetWorkspaceSize` + 一次 launch 完成；
-中间张量由 executor 内部持有，不对外暴露。
+中间张量由 executor 内部持有，不对外暴露。一次 launch 指一次公开调用，内部可以调度多个 kernel。
 
 ## 输入输出
 
@@ -44,3 +46,26 @@ OpNameFused(x, g, ...) =
    `<算子>_depends` 展开依赖闭包，否则会在调用本入口时报 `aclnnStatus=561103` +
    `Config_Error(EZ1013): ... the JSON configuration file of operator ... cannot be found`。
    这是依赖配置缺失，不是数值问题；发布前要用一次"只列本算子"的过滤构建验证包自洽。
+
+## 调用与返回值
+
+```python
+import torch
+import torch_npu
+from fla_npu.ops.ascendc import op_name_fused
+
+x = torch.randn(1, 64, 2, 128, device="npu", dtype=torch.bfloat16)
+g = torch.randn(1, 64, 2, device="npu", dtype=torch.bfloat16)
+y, state, x_norm, tail = op_name_fused(
+    x, g, layout="BSND", chunk_size=64,
+    return_saved=True, with_tail=True,
+)
+```
+
+固定返回 `(y, state, x_norm, tail)`；`return_saved=False` 时 state/x_norm 均为 None，
+`with_tail=False` 时 tail 为 None。按本示例三档策略，with_tail=True 必须同时 return_saved=True。
+不满足支持范围时由 L2 报错，调用方显式选择单算子入口，不静默禁用 tail。
+
+## 配套文档
+
+[API](docs/api.md) | [组合设计](docs/design.md) | [ATK 测试](../../../../../tests/atk/op_name_fused/README.md)

@@ -28,6 +28,8 @@ y, state, x_norm = op_name(
 ```
 
 `return_saved=False` 时 `state`、`x_norm` 返回 `None`，且结果与 `True` 时逐位一致，只有是否落公开 GM 的区别。
+返回 tuple 始终为 `(y, state, x_norm)`，不会因保存策略减少槽位；完整输入构造见
+[算子 README](../README.md#调用示例)。
 
 ## aclnn L2
 
@@ -45,6 +47,9 @@ aclnnStatus aclnnOpNameGetWorkspaceSize(
 aclnnStatus aclnnOpName(void *workspace, uint64_t workspaceSize,
                             aclOpExecutor *executor, aclrtStream stream);
 ```
+
+先调用 GetWorkspaceSize 校验并登记任务，再分配返回大小的 workspace，使用同一 executor
+和有效 stream 调用 Launch；输入、输出及 workspace 均须保持到 stream 执行完成后再释放。
 
 输出指针组合只支持两档，其它组合返回 `ACLNN_ERR_PARAM_INVALID`：
 
@@ -66,14 +71,15 @@ aclnnStatus aclnnOpName(void *workspace, uint64_t workspaceSize,
 | 输入 | 连续性要求 | L2 的处理方式 |
 | --- | --- | --- |
 | `x`、`g`、`a_log` | **要求连续** | 非连续时对**该输入**做一次 `l0op::Contiguous`（算子内部按紧凑行主序寻址） |
-| `initial_state` / `state` | 支持非连续（按 stride 寻址） | 用 `CreateView` 传递，**不做连续化**：保持调用方 stride 与原地写回语义 |
+| `initial_state` / `state` | 支持非连续（按 stride 寻址） | 用 `CreateView` 传递，**不做连续化**：保持调用方 stride；涉及原地写回时保持原对象语义 |
 
 布局改写（layout 物化、`reshape`/`transpose`、打包 TND 视图）只在确实需要时做一次明确的 `Contiguous`
 或 `ViewCopy`，并在这里注明这次拷贝的代价；其余情况按 view 传递。适配层（Stable-ABI）不做任何 dense 拷贝。
 
 ## 原地（in-place）语义
 
-本算子若支持把 state 写回调用方张量，语义按层落地；缺任一层都会让契约不完整：
+当前示例的 `initial_state` 是输入，`state` 是独立导出结果，没有原地更新开关。
+真实算子若支持把 state 写回调用方张量，应保留本节并按以下层次补充：
 
 | 层 | 落点 | 要求 |
 | --- | --- | --- |
@@ -95,7 +101,8 @@ aclnnStatus aclnnOpName(void *workspace, uint64_t workspaceSize,
 
 校验归属：上表所有拦截都在 **host 侧**完成——参数与档位组合在 L2 `CheckParams`，平台差异、shape/dtype
 二次确认与规模上限在 tiling 校验；kernel 只消费已判定合法的输入与 tiling 数据，不再重复校验、
-不返回错误码、不用日志当拦截（kernel 侧出现校验分支属分层缺陷，见规范 §4.1 第 9 条）。
+不返回错误码、不用日志当拦截。Python/Stable 只整理参数、补齐默认值、分配输出并调用，
+不提前拦截参数或支持范围错误。
 
 ## dtype 契约（按平台校验）
 
