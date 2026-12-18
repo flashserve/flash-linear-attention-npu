@@ -167,10 +167,15 @@ def main() -> int:
         raise AssertionError(f"removed backend payload remains: {forbidden}")
     from fla_npu.ops.ascendc import _stable
     _stable.load()
-    if set(ascendc._ASCENDC_OPS) != {"npu_" + n for n in ASCENDC_NAMES}:
+    if set(ascendc._STABLE_OPS) != {"npu_" + n for n in ASCENDC_NAMES}:
         raise AssertionError("installed public operator inventory differs from the release contract")
-    for name in ascendc._ASCENDC_OPS:
+    for name in ascendc._STABLE_OPS:
         _stable._op(name)  # Verify all actual registrations, without running kernels.
+    for name in ascendc._CATLASS_DSL_OPS:
+        module = name.removeprefix("npu_")
+        shipped = (package_root / "ops/catlass_dsl" / f"{module}.py").is_file()
+        if shipped != (name in ascendc._ASCENDC_OPS and hasattr(ascendc, module)):
+            raise AssertionError(f"DSL operator selection disagrees with wheel contents: {module}")
 
     for name in ASCENDC_NAMES:
         _require_attr(ascendc, name, "fla_npu.ops.ascendc")

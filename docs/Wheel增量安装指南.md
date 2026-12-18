@@ -26,6 +26,7 @@ python -m pip install --force-reinstall --no-deps /path/to/base.whl
 | --- | --- | --- |
 | run-only（`.run`） | 包内算子的 OPP | 已有适配层，以及未覆盖的 OPP |
 | wheel 包 | 声明的适配层入口和包内 OPP | 未覆盖的适配层入口及 OPP |
+| A5 纯 DSL 增量 wheel | 选定的 DSL 入口和 Python kernel 源码 | 全部现有 OPP 及其他入口 |
 
 **普通 `pip install 新wheel` 更新整个 base。** 要把 wheel 作为增量安装，使用下文的
 `python -m fla_npu_opp_manage --overlay --source ...`。
@@ -146,6 +147,16 @@ FLA_NPU_OVERLAY_OPS=chunk_fwd_o python scripts/build_wheel.py
 `FLA_NPU_OPS` 决定构建哪些 OPP 算子及其依赖；
 `FLA_NPU_OVERLAY_OPS` 把要替换的 Python/Stable 公共入口写入 wheel 的 `layer_manifest.json`（`exports`）。
 安装器按这个列表选择适配层。省略时默认声明全部公共入口，即使 OPP 只编译了一个算子。
+
+A5 上只更新一个 CATLASS TLA Python DSL 算子时，构建和安装都使用与 base 匹配的 CPython 小版本：
+
+```sh
+FLA_NPU_SOC=ascend950 FLA_NPU_OPS=tla_add FLA_NPU_OVERLAY_OPS=tla_add \
+  python scripts/build_wheel.py --wheel-dir dist/tla-overlay
+python -m fla_npu_opp_manage --overlay --source dist/tla-overlay/*.whl
+```
+
+该包仅提供适配层，目标环境需要先安装支持纯 DSL 增量的完整 base，以及匹配的 `ascend-catlass-dsl`。重启业务进程后，首次调用使用新层源码编译，后续同特化调用复用 executor。移除增量并重启后从 base 选择入口。验证调用见[开发者指南](开发者指南.md#a5-catlass-tla-算子)。
 
 ## 5. 什么情况下启用，状态怎么变化
 

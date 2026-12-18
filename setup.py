@@ -1,7 +1,6 @@
 import glob
 import importlib
 import os
-import shlex
 import shutil
 import stat
 import subprocess
@@ -34,7 +33,7 @@ TRITON_CORE_PACKAGE = "fla_npu.ops.triton.triton_core"
 TRITON_CORE_SOURCE = REPO_ROOT / "fla" / "ops" / "triton" / "triton_core"
 
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
-from check_build_ops import validate_ops_filter as _validate_ops_filter  # noqa: E402
+from wheel_ops import native_ops_filter, stage_dsl_sources  # noqa: E402
 import npu_compat  # noqa: E402
 from stable_build_policy import (  # noqa: E402
     RUNTIME_REQUIREMENTS, reject_legacy_artifacts,
@@ -46,6 +45,7 @@ from fla_npu_artifacts import (  # noqa: E402
     get_soc,
     get_wheel_build_tag,
     get_wheel_platform_tag,
+    wheel_python_tag, wheel_requires_python, wheel_extras, wheel_build_selection,
 )
 
 
@@ -241,23 +241,11 @@ def _install_run_package(run_file, install_path):
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def _check_ops_filter(ops_filter):
-    """Reject unsupported FLA_NPU_OPS names before build.sh runs (issue #482)."""
-    if not ops_filter:
-        return
-    if not _validate_ops_filter(
-        ops_filter,
-        source="FLA_NPU_OPS",
-        origin="FLA_NPU_OPS environment variable",
-        repo_root=REPO_ROOT,
-    ):
-        raise SystemExit(1)
-
-
 def _build_run_package():
     soc = get_soc()
-    ops_filter = os.getenv("FLA_NPU_OPS", "").strip()
-    _check_ops_filter(ops_filter)
+    ops_filter = native_ops_filter(REPO_ROOT)
+    if ops_filter is None:
+        return None
     build_out = REPO_ROOT / "build_out"
     if build_out.exists():
         shutil.rmtree(build_out)
@@ -270,9 +258,8 @@ def _build_run_package():
     ]
     if ops_filter:
         cmd.append(f"--ops={ops_filter}")
-    build_args = os.getenv("FLA_NPU_BUILD_ARGS", "").strip()
-    if build_args:
-        cmd.extend(shlex.split(build_args))
+    _, native_args = wheel_build_selection()
+    cmd.extend(native_args)
     _run(cmd, REPO_ROOT)
 
     return _find_single_run_package()
@@ -488,9 +475,8 @@ def _stage_offline_bundle(build_lib: Path) -> None:
 def _build_stable_inplace():
     """Compile libfla_npu_stable.so into the source package before staging.
 
-    The artifact is a plain shared library (no CPython module init), so it ships
-    as package data: no CPython ABI, and the wheel tag keeps the Python/ABI tags
-    free (``py3-none-<platform>``) even though the payload is platform-specific.
+    The launcher is a plain shared library packaged as platform-specific data.
+    Wheels containing TLA sources also select a CPython minor for the DSL.
     """
 
     validate_build_options()
@@ -533,10 +519,12 @@ class FlaNpuBuildPy(_build_py):
         if built_package_dir.exists():
             shutil.rmtree(built_package_dir)
         super().run()
-        run_package = _RUN_PACKAGE or _find_single_run_package()
-        _stage_run_package(run_package, Path(self.build_lib) / "fla_npu" / "opp")
+        adapter_only = native_ops_filter(REPO_ROOT) is None
+        stage_dsl_sources(built_package_dir, adapter_only=adapter_only)
+        if not adapter_only:
+            _stage_run_package(_RUN_PACKAGE or _find_single_run_package(), built_package_dir / "opp")
         from build_layer_manifest import write_layer_manifest
-        write_layer_manifest(built_package_dir)
+        write_layer_manifest(built_package_dir, adapter_only=adapter_only)
         _stage_offline_bundle(Path(self.build_lib))
         opp_env_src = REPO_ROOT / "torch_custom" / "fla_npu"
         for name in ("fla_npu_coexist.py", "fla_npu_opp_env.py", "fla_npu_opp_env.pth", "fla_npu_opp_manage.py", "fla_npu_wheel_overlay.py"):
@@ -554,10 +542,7 @@ class FlaNpuBuildPy(_build_py):
 
 
 class BinaryDistribution(Distribution):
-    """Never pure: the payload is a host-specific launcher plus its OPP.
-
-    The launcher has no CPython module, so the Python and ABI tags stay free.
-    """
+    """Every wheel carries a host-specific Stable launcher."""
 
     def is_pure(self):
         return False
@@ -582,13 +567,7 @@ if _bdist_wheel is not None:
                 self.build_number = build_tag
 
         def get_tag(self):
-            # py3-none-manylinux_<glibc>_<arch>: the payload is a host launcher
-            # plus the OPP, not a CPython extension, so the wheel is not
-            # Python-versioned; "any" would let pip install an aarch64 payload
-            # on x86_64 where the .so cannot load.  Local and published builds
-            # return the same tag -- scripts/fla_npu_artifacts.py owns the glibc
-            # watermark and scripts/check_pypi_wheel.py asserts it per .so.
-            return "py3", "none", get_wheel_platform_tag()
+            return wheel_python_tag(), "none", get_wheel_platform_tag()
 
         def run(self):
             _write_runtime_meta()
@@ -629,6 +608,7 @@ setup(
     ],
     distclass=BinaryDistribution,
     cmdclass=CMDCLASS,
-    python_requires=">=3.9",
+    python_requires=wheel_requires_python(),
     install_requires=_read_requirements() + RUNTIME_REQUIREMENTS,
+    extras_require=wheel_extras(),
 )

@@ -1,0 +1,17 @@
+# syntax=docker/dockerfile:1
+# Build a native release environment on the A5 runner. See docs/开发者指南.md §6.3.
+FROM ghcr.io/astral-sh/uv:0.8.24 AS uv
+FROM fla-npu-ci:9.1.0-950
+COPY --from=uv /uv /usr/local/bin/uv
+ARG PYTHON_MINOR
+ENV UV_PYTHON_INSTALL_DIR=/opt/fla-cpython
+RUN case "${PYTHON_MINOR}" in 3.10|3.11|3.12|3.13) ;; *) exit 2 ;; esac && \
+    uv python install "${PYTHON_MINOR}" && \
+    "$(uv python find --managed-python "${PYTHON_MINOR}")" -m venv /opt/fla-tla
+COPY requirements.txt /tmp/fla-release-requirements.txt
+# The supplied wheelhouse contains the coherent CPU torch / torch_npu / DSL
+# wheels for this interpreter and all their Python dependencies.
+RUN --mount=type=bind,from=wheelhouse,target=/wheelhouse \
+    /opt/fla-tla/bin/python -m pip install --no-index --find-links=/wheelhouse \
+    'setuptools>=70.1,<82' wheel pybind11 packaging 'torch>=2.9' torch_npu \
+    'ascend-catlass-dsl>=2.1' -r /tmp/fla-release-requirements.txt

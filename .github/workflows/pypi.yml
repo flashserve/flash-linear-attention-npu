@@ -53,7 +53,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write  # required for trusted publishing (OIDC) to PyPI
 
 jobs:
   # The (SoC, arch) rows are filtered here rather than by a job-level ``if``:
@@ -71,7 +70,7 @@ jobs:
       - name: 按 soc / arch 过滤 (SoC, arch) 行
         id: rows
         env:
-          # One row is one published wheel and one runner: the wheel embeds host
+          # Each row chooses a native builder: the wheel embeds host
           # libraries compiled on that runner (the OPP host libraries and the
           # Stable-ABI launcher), and FLA_NPU_ARCH only labels the artifact.  A
           # new arch therefore means a new row here once its runner is registered.
@@ -95,29 +94,44 @@ jobs:
                 "soc": "ascend950",
                 "tier": "a5",
                 "arch": "x86_64",
-                "runner_labels": "[\"self-hosted\",\"linux\",\"x64\",\"npu\",\"ascend950\",\"flash-linear-attention-npu-a5\"]",
-                "image": "fla-npu-ci:9.1.0-950"
+                "runner_labels": "[\"self-hosted\",\"linux\",\"x64\",\"npu\",\"ascend950\",\"flash-linear-attention-npu-a5\"]"
+              },
+              {
+                "soc": "ascend950",
+                "tier": "a5",
+                "arch": "aarch64",
+                "runner_labels": "[\"self-hosted\",\"linux\",\"arm64\",\"npu\",\"ascend950\",\"flash-linear-attention-npu-a5\"]"
               }
             ]
           REQUESTED_SOC: ${{ inputs.soc }}
           REQUESTED_ARCH: ${{ inputs.arch }}
+        shell: python
         run: |
-          set -euo pipefail
-          rows=$(printf '%s' "$ROWS" | jq -c --arg soc "$REQUESTED_SOC" --arg arch "$REQUESTED_ARCH" \
-            'map(select(($soc == "all" or .soc == $soc) and ($arch == "all" or .arch == $arch)))')
-          if [ "$(printf '%s' "$rows" | jq 'length')" -eq 0 ]; then
-            echo "::error::没有匹配的 (SoC, arch) 行：soc=$REQUESTED_SOC arch=$REQUESTED_ARCH"
-            exit 1
-          fi
-          # Only what was built may be published, and each tier has its own
-          # environment because PyPI wants one trusted publisher per project.
-          publish=$(printf '%s' "$rows" | jq -c \
-            'map(.tier) | map({tier: ., env_pypi: ("pypi-" + .), env_testpypi: ("testpypi-" + .)})')
-          echo "build_matrix=$(printf '%s' "$rows" | jq -c '{include: .}')" >> "$GITHUB_OUTPUT"
-          echo "publish_matrix=$(printf '%s' "$publish" | jq -c '{include: .}')" >> "$GITHUB_OUTPUT"
+          import json
+          import os
+
+          soc, arch = os.environ["REQUESTED_SOC"], os.environ["REQUESTED_ARCH"]
+          builds = []
+          for row in json.loads(os.environ["ROWS"]):
+              if soc not in ("all", row["soc"]) or arch not in ("all", row["arch"]):
+                  continue
+              if row["tier"] == "a5":
+                  for version in ("3.10", "3.11", "3.12", "3.13"):
+                      builds.append(dict(row, python=version, image=f"fla-npu-ci:tla-py{version}"))
+              else:
+                  builds.append(row)
+          if not builds:
+              raise SystemExit(f"No configured builders for soc={soc} arch={arch}")
+          publishers = [
+              dict(tier=tier, env_pypi=f"pypi-{tier}", env_testpypi=f"testpypi-{tier}")
+              for tier in sorted({row["tier"] for row in builds})
+          ]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("build_matrix=" + json.dumps({"include": builds}), file=output)
+              print("publish_matrix=" + json.dumps({"include": publishers}), file=output)
 
   build:
-    name: "build ${{ matrix.soc }} / ${{ matrix.arch }}"
+    name: "build ${{ matrix.soc }} / ${{ matrix.arch }} ${{ matrix.python }}"
     needs: select
     runs-on: ${{ fromJSON(matrix.runner_labels) }}
     timeout-minutes: 240
@@ -138,12 +152,15 @@ jobs:
       FLA_NPU_BRANCH_NAME: ${{ github.ref_name }}
       FLA_NPU_COMMIT_ID: ${{ github.sha }}
       CI_IMAGE: ${{ matrix.image }}
+      EXPECT_PYTHON: ${{ matrix.python }}
       # Same warm cache the NPU CI uses, so the embedded offline bundle is built
       # from a seeded third_party tree instead of a network fetch.
       CI_CACHE_ROOT: ${{ vars.FLA_NPU_CI_CACHE_ROOT || '/workspace/flash-linear-attention-npu-ci/cache' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Build and verify wheel in the CI image
         env:
@@ -156,37 +173,74 @@ jobs:
           set -euo pipefail
           third_party_cache="${CI_CACHE_ROOT}/third_party"
           mkdir -p "$third_party_cache"
-          docker run --rm --network host \
+          if [[ -n "$EXPECT_PYTHON" ]] && ! docker image inspect "$CI_IMAGE" >/dev/null 2>&1; then
+            wheelhouse="${CI_CACHE_ROOT}/tla-wheelhouse/${FLA_NPU_ARCH}/cp${EXPECT_PYTHON/./}"
+            if [[ ! -d "$wheelhouse" ]]; then
+              echo "::error::Preload $CI_IMAGE or provide the matching release wheels in $wheelhouse (docs/开发者指南.md §6.3)"
+              exit 1
+            fi
+            docker image inspect fla-npu-ci:9.1.0-950 >/dev/null
+            docker buildx build --load -f ci/Dockerfile.tla-wheel \
+              --build-arg PYTHON_MINOR="$EXPECT_PYTHON" --build-context wheelhouse="$wheelhouse" \
+              -t "$CI_IMAGE" .
+          fi
+          docker run --rm --pull=never --network host \
             -v "$PWD:/workspace/repo" \
             -v "$third_party_cache:/workspace/repo/third_party" \
             -w /workspace/repo \
             -e FLA_NPU_DISABLE_LOCAL_VERSION -e FLA_NPU_BUILD_OFFLINE_BUNDLE \
-            -e FLA_NPU_SOC -e FLA_NPU_ARCH -e FLA_NPU_EXPECT_TIER -e VERSION_MODE_GUARD \
+            -e FLA_NPU_SOC -e FLA_NPU_ARCH -e FLA_NPU_EXPECT_TIER -e VERSION_MODE_GUARD -e EXPECT_PYTHON \
             -e FLA_NPU_BRANCH_NAME -e FLA_NPU_COMMIT_ID \
             "$CI_IMAGE" bash -lc '
               set -euo pipefail
               source /usr/local/Ascend/ascend-toolkit/set_env.sh
+              if [[ -n "$EXPECT_PYTHON" ]]; then
+                source /opt/fla-tla/bin/activate
+                [[ "$(python -V)" == "Python ${EXPECT_PYTHON}."* ]]
+              fi
               # The launcher links against the host torch at build time, so the
               # image must expose an importable torch before the wheel is built.
               python -c "import torch; print(\"[pypi] torch\", torch.__version__)"
               python -m pip install -q -r requirements.txt
               bash ci/prepare_ci_cache.sh
               python scripts/build_wheel.py
+              if [[ -n "$EXPECT_PYTHON" ]]; then
+                wheels=(dist/*-cp${EXPECT_PYTHON/./}-none-*.whl)
+                [[ ${#wheels[@]} -eq 1 && -f "${wheels[0]}" ]]
+              fi
               python scripts/check_pypi_wheel.py dist/*.whl \
                 --expect-tier "$FLA_NPU_EXPECT_TIER" \
                 --expect-arch "$FLA_NPU_ARCH" \
                 --require-offline-bundle $VERSION_MODE_GUARD
             '
 
+      - name: Verify installed TLA wheel on Ascend 950
+        if: matrix.tier == 'a5'
+        env:
+          CI_REQUIRE_PRELOADED_IMAGE: "true"
+          CI_SOC: ascend950
+          CI_REQUIRE_HEALTHY_NPU: "true"
+          CI_CONTAINER_COMMAND: |
+            set -eo pipefail
+            source /usr/local/Ascend/ascend-toolkit/set_env.sh
+            source /opt/fla-tla/bin/activate
+            python -m pip install --no-deps /workspace/repo/dist/*.whl
+            cd /tmp
+            python /workspace/repo/tests/catlass_dsl/test_tla_add_npu.py
+        run: bash ci/run_ci_container.sh
+
       - name: Upload wheel
         uses: actions/upload-artifact@v4
         with:
-          name: wheel-${{ matrix.soc }}-${{ matrix.arch }}
+          name: wheel-${{ matrix.soc }}-${{ matrix.arch }}${{ matrix.python && format('-py{0}', matrix.python) || '' }}
           path: dist/*.whl
           if-no-files-found: error
 
   publish:
     name: "Publish ${{ matrix.tier }} to ${{ inputs.pypi_repo }}"
+    permissions:
+      contents: read
+      id-token: write  # only this job needs PyPI trusted publishing
     needs: [select, build]
     # Both the tier list and the environment names come from the rows the build
     # actually ran, so a dispatch that built only a2 cannot publish a3 or a5.

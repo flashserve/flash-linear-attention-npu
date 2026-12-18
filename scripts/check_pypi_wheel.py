@@ -251,9 +251,11 @@ def check_wheel(
             f"{wheel.name}: distribution {parts['distribution']!r} does not match "
             f"tier {tier!r} (expected {expected_distribution})"
         )
-    if (parts["python_tag"], parts["abi_tag"]) != ("py3", "none"):
+    python_tag = parts["python_tag"]
+    is_dsl_tag = tier == "a5" and python_tag in {"cp310", "cp311", "cp312", "cp313"}
+    if parts["abi_tag"] != "none" or (python_tag != "py3" and not is_dsl_tag):
         raise CheckFailure(
-            f"{wheel.name}: expected the ABI-free py3-none tags, got "
+            f"{wheel.name}: invalid Python/ABI tags for {tier}: "
             f"{parts['python_tag']}-{parts['abi_tag']}"
         )
     if parts["build_tag"]:
@@ -304,7 +306,29 @@ def check_wheel(
                     f"{wheel.name}: METADATA Version {version!r} != {expect_version!r}{hint}"
                 )
         requires_python = " ".join(fields.get("Requires-Python", []))
-        if "3.9" not in requires_python:
+        dsl_root = "fla_npu/ops/catlass_dsl/"
+        has_dsl = any(path.startswith(dsl_root) for path in installed)
+        if has_dsl != is_dsl_tag:
+            raise CheckFailure(f"{wheel.name}: CATLASS DSL payload does not match the Python tag")
+        if has_dsl:
+            expected_python = f"==3.{python_tag[3:]}.*"
+            if requires_python != expected_python:
+                raise CheckFailure(f"{wheel.name}: Requires-Python must be {expected_python}")
+            wheel_fields = [n for n in names if n.endswith(".dist-info/WHEEL")]
+            tag = f"Tag: {python_tag}-none-{expected_platform}"
+            if len(wheel_fields) != 1 or [line for line in archive.read(wheel_fields[0]).decode().splitlines()
+                                          if line.startswith("Tag:")] != [tag]:
+                raise CheckFailure(f"{wheel.name}: internal WHEEL tag must match the filename ({tag})")
+            kernels = [p for p in installed if p.startswith(dsl_root + "kernels/") and p.endswith(".py")
+                       and not Path(p).name.startswith("_")]
+            if not kernels or dsl_root + "runtime.py" not in installed:
+                raise CheckFailure(f"{wheel.name}: missing CATLASS DSL runtime or kernel sources")
+            if not any(dsl_root + Path(p).name in installed for p in kernels):
+                raise CheckFailure(f"{wheel.name}: missing CATLASS DSL Python wrapper")
+            if "catlass" not in fields.get("Provides-Extra", []) or not any(
+                    re.match(r"ascend[-_]catlass[-_]dsl\b", dep, re.I) for dep in fields.get("Requires-Dist", [])):
+                raise CheckFailure(f"{wheel.name}: missing the catlass runtime extra")
+        elif "3.9" not in requires_python:
             raise CheckFailure(
                 f"{wheel.name}: Requires-Python {requires_python!r} does not cover 3.9"
             )
