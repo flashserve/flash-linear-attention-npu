@@ -854,22 +854,7 @@ def _run_positive_npu(inputs: _PreparedInputs, spec: dict):
     if route == "direct_launch":
         import ascend_ops  # noqa: F401
 
-        gk = _gate_cumsum(inputs, spec).permute(0, 2, 1, 3).contiguous()
-        beta = inputs.beta.to(torch.float32).contiguous()
-        outputs = list(torch.ops.ascend_ops.chunk_kda_fwd_direct(
-            inputs.q,
-            inputs.k,
-            inputs.v,
-            gk,
-            beta,
-            float(spec["scale"]),
-            int(spec["chunk_size"]),
-            initial_state=inputs.initial_state,
-            output_final_state=_as_bool(spec["output_final_state"]),
-            safe_gate=_as_bool(spec["safe_gate"]),
-        ))
-        outputs[10] = outputs[10].permute(0, 2, 1, 3, 4).contiguous()
-        return _apply_output_policy(tuple(outputs) + (inputs.initial_state,), spec)
+        return torch.ops.ascend_ops.chunk_kda_fwd_direct(*args, **_public_kwargs(inputs, spec))
     raise ValueError(f"unsupported route: {route}")
 
 
