@@ -9,7 +9,7 @@ import sys
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from package import resolve, validate_version
+from package import resolve, validate_build, validate_version
 from run import plan
 
 def matrix(platforms, custom="", defaults=""):
@@ -119,19 +119,27 @@ def main():
     selected = os.getenv("MODEL_PLATFORMS", "both")
     version = os.getenv("CI_MODEL_PACKAGE_VERSION", "")
     if args.action == "prepare":
+        build = os.getenv("CI_MODEL_LOCAL_BUILD", "")
+        if build:
+            if os.environ["MODEL_SOURCE"] != "package":
+                raise ValueError("Only package mode accepts local_build")
+            validate_build(build)
         result = matrix(selected, os.getenv("MODEL_SERVERS", ""), os.getenv("MODEL_DEFAULT_SERVERS", ""))
         bind_runners(result, registered_runners(os.environ["GITHUB_REPOSITORY"], os.getenv("MODEL_RUNNER_READ_TOKEN", "")))
         if os.environ["MODEL_SOURCE"] == "package":
             channel = os.environ["CI_MODEL_CHANNEL"]
             validate_version(version, channel)
-            for row in result["include"]:
-                resolve(row["platform"], version, channel, row["cpu"])
+            if not build:
+                for row in result["include"]:
+                    resolve(row["platform"], version, channel, row["cpu"])
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             output.write("matrix=" + json.dumps(result, separators=(",", ":")) + "\n")
     else:
         tiers = ("a2", "a5") if selected == "both" else (selected,)
         ok, summary = aggregate(args.root, tiers, version, os.environ["CI_ACCURACY_HEAD_SHA"],
                                 os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
+        if os.getenv("CI_MODEL_LOCAL_BUILD"):
+            summary += "\n模型结果来自本地 wheel。构建提交及镜像 SHA256 请查看独立核验任务。\n"
         target = json.loads(os.getenv("MODEL_TARGET", "{}"))
         if target:
             summary += "\n源码与测试版本\n\n```json\n" + json.dumps(target, ensure_ascii=False, indent=2) + "\n```\n"
