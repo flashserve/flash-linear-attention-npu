@@ -180,6 +180,11 @@ static_assert(kFlagS6DoneBase + kTasksPerRound - 1 < kFlagS7Done, "S6 flags over
 static_assert(kFlagS7Done < 16, "S7 exceeds the A6 flag ID range");
 
 // Intra-AIV HardEvent ids. Same numeric id is reused after Wait.
+constexpr uint16_t kCubeBank0Event = 0;
+constexpr uint16_t kCubeBank1Event = 1;
+constexpr uint16_t kPackWorkspaceReuseEvent = 0;
+static_assert(kCubeBank0Event != kCubeBank1Event);
+
 constexpr uint16_t kHeUb0 = 0;     // S0 I, S1 q/k, S3 L-ready, S6 v
 constexpr uint16_t kHeUb1 = 1;     // S1 tail pad, S6 k'
 constexpr uint16_t kHeS3Pack = 4;  // S3 pack leaves vs -L UB→L1

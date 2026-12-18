@@ -116,7 +116,7 @@ inline ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdPrepareArch22(gert::TilingCo
         memcpy_s(raw->GetData(), raw->GetCapacity(), &tiling, sizeof(tiling)) != EOK)
         return ge::GRAPH_FAILED;
     raw->SetDataSize(sizeof(tiling));
-    context->SetTilingKey(22);
+    context->SetTilingKey(GET_TPL_TILING_KEY(GDN_PREPARE_STANDALONE_KEY));
     context->SetBlockDim(static_cast<uint32_t>(tiling.cores));
     workspaceSizes[0] = static_cast<size_t>(workspaceBytes);
     return ge::GRAPH_SUCCESS;

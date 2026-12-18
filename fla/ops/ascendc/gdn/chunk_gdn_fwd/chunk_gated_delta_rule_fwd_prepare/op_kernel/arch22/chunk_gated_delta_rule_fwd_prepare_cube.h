@@ -355,7 +355,7 @@ public:
             if (first + count == activeHeads) {
                 // 整包的全部 A/Kbg/Vb GM 读取已发出；从 MTE2 发布保证最后一个读已完成。
                 // 此后最后 pair 的 MMAD/FIX 仍可执行，下一 pack 可重用另一个/此 GM 版本。
-                CrossCoreSetFlag<0x2, PIPE_MTE2>(6 + slot);
+                CrossCoreSetFlag<0x2, PIPE_MTE2>(kSlotFreeBase + slot);
             }
             WaitFlag<HardEvent::MTE2_MTE1>(r_.l1Ready);
             if (prefetchSecond && first == 0) {

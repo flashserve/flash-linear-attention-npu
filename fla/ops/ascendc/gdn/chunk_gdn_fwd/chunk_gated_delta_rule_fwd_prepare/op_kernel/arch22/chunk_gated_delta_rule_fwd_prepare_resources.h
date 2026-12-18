@@ -10,6 +10,15 @@ namespace GdnUnifiedPrepare {
 using namespace AscendC;
 using Args = Arguments<GM_ADDR>;
 
+constexpr uint16_t kQkNormReady = 0;
+constexpr uint16_t kVectorReadyBase = 2;
+constexpr uint16_t kCubeReadyBase = 4;
+constexpr uint16_t kSlotFreeBase = 6;
+constexpr uint16_t kFlagSlots = 2;
+static_assert(kQkNormReady < kVectorReadyBase && kVectorReadyBase + kFlagSlots <= kCubeReadyBase &&
+              kCubeReadyBase + kFlagSlots <= kSlotFreeBase);
+
+
 struct Chunk {
     uint64_t batch, index, row, valid, hkBegin, hkEnd, headBegin, headEnd;
 };

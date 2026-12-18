@@ -54,12 +54,13 @@ __aicore__ inline void FillVcsIdentity(AscendC::LocalTensor<float> ubVcsI,
 {
     VcsIdentityVF(ubVcsI);
     AscendC::Duplicate(ubIdxB32, (uint32_t)0, 8);
-    AscendC::SetFlag<AscendC::HardEvent::V_S>(0);
-    AscendC::WaitFlag<AscendC::HardEvent::V_S>(0);
+    constexpr uint16_t scalarEvent = 0;
+    AscendC::SetFlag<AscendC::HardEvent::V_S>(scalarEvent);
+    AscendC::WaitFlag<AscendC::HardEvent::V_S>(scalarEvent);
     ubIdxB32.SetValue(0, (uint32_t)0);
     ubIdxB32.SetValue(1, (uint32_t)kVcs32);
-    AscendC::SetFlag<AscendC::HardEvent::S_V>(0);
-    AscendC::WaitFlag<AscendC::HardEvent::S_V>(0);
+    AscendC::SetFlag<AscendC::HardEvent::S_V>(scalarEvent);
+    AscendC::WaitFlag<AscendC::HardEvent::S_V>(scalarEvent);
 }
 
 // Contiguous UB→L1. Zeros are identical in ND and cube-NZ, so no format convert.
