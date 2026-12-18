@@ -27,6 +27,24 @@ class PublishedModelsTest(unittest.TestCase):
             with self.subTest(version=version), self.assertRaises(ValueError):
                 package.validate_version(version, "nightly")
 
+    def test_release_post_versions_are_exact(self):
+        for version in ("26.10.0", "26.10.0.post0", "26.10.0.post1", "26.10.0.post12"):
+            with self.subTest(version=version):
+                self.assertEqual(package.validate_version(version, "release"), version)
+        for version in ("26.10.0.post", "26.10.0.post-1", "26.10.0.post1.*", ">=26.10.0.post1",
+                        "26.10.0rc1", "26.10.0.post1+local", "26.10.0.post1\n"):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                package.validate_version(version, "release")
+        for tier, arch in (("a2", "aarch64"), ("a5", "x86_64")):
+            index = package.MIRROR + f"flash-linear-attention-npu-{tier}/"
+            names = [f"flash_linear_attention_npu_{tier}-{v}-py3-none-manylinux_2_34_{cpu}.whl"
+                     for v in ("26.10.0", "26.10.0.post1", "26.10.0.post2")
+                     for cpu in ("aarch64", "x86_64")]
+            html = "".join(f'<a href="{name}">{name}</a>' for name in names)
+            selected = package.select_wheel(html, index, tier, "26.10.0.post1", arch)
+            self.assertEqual(selected["filename"],
+                             f"flash_linear_attention_npu_{tier}-26.10.0.post1-py3-none-manylinux_2_34_{arch}.whl")
+
     def test_exact_local_version_and_architecture_not_latest(self):
         index = package.MIRROR + "nightly/flash-linear-attention-npu-a2/"
         requested = "0.dev20261208+main.da487f9"

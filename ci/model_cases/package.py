@@ -26,7 +26,7 @@ MIRROR = "https://mirrors.huaweicloud.com/ascend/repos/pypi/"
 
 
 def validate_version(version, channel):
-    pattern = (r"\d+\.\d+\.\d+" if channel == "release" else
+    pattern = (r"\d+\.\d+\.\d+(?:\.post\d+)?" if channel == "release" else
                r"\d+(?:\.\d+){0,2}\.dev\d{8}\+(?:main\.)?[0-9a-f]{7,40}")
     if channel not in ("nightly", "release") or not re.fullmatch(pattern, version):
         raise ValueError("Supply a complete published version (daily requires date and commit), not latest or a range")
