@@ -31,7 +31,7 @@ class DailyPlanTests(unittest.TestCase):
     def test_cron_and_commit_query_cross_midnight_in_beijing(self):
         import yaml
 
-        workflow = Path(__file__).resolve().parents[3] / ".github/workflows/daily.yml"
+        workflow = Path(__file__).resolve().parents[3] / ".github/workflows/Nightly-CI-Version-pipeline_fla.yml"
         schedule, = yaml.load(workflow.read_text(encoding="utf8"), Loader=yaml.BaseLoader)["on"]["schedule"]
         self.assertNotIn("timezone", schedule)  # GitHub cron defaults to UTC.
         minute, hour, *_ = schedule["cron"].split()
