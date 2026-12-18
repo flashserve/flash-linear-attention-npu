@@ -1,547 +1,10 @@
 #include "gen_utils_c.h"
 
-class KDAImpl
-{
-public: 
-
-	//for debug use
-	__gm__ void *tmp_gm, *v_new_gm;
-	int arrive_cnt = 0;
-
-	template<uint64_t m, uint64_t n>
-	__aicore__ inline void l0c_gm_f32(__gm__ void *gm_dst, __cc__ void *l0c) {
-		uint64_t cfg0 = 0;
-        //[3:0]: reserved
-        //[15:4]: src N size
-        cfg0 += (n << 4);
-        //[31:16]: src M size, m has to be divided by 2, so as to only send the first half of the matrix to Vec 0 with single dst mode.
-        cfg0 += (m << 16);
-        //[63:32]: if NZ2ND enabled, this is the dst loop2 stride in unit of element, loop2_dst_stride, set to src N
-        cfg0 += (n << 32);
-
-        uint64_t cfg1 = 0;
-        //[15:0]: src loop1 stride, in unit of C0 Size - that is, equal to the height
-        cfg1 = m;
-        //[17:16]: DUAL DESTINATION mode ctrl, 00 - single dst, 01 - dual dst & split M, 10 - dual dst * split N. SET TO 0 here
-        //cfg1 += (1<<16);
-		//[18]: SubBlock id. Set to 0 first
-        //cfg1 += (dst_id<<18);
-        //[28:19]: reserved
-        //[29]: the most significant bit of 6-bit Pre-Stage Quant Mode ctrl bit, with [38:34] together. (Set to 0 here for simple F32->F16, discarded) Set to 1 here for Scalar-mode F32->F16 
-        ///////////// for no quantization, {[29], [38:34]} = 6'b000000
-        ///////////// for simple F32->F16, {[29], [38:34]} = 6'b000001
-        ///////////// for Scalar-mode F32->F16, {[29], [38:34]} = 6'b100000
-        ///////////// for Vector-mode F32->F16, {[29], [38:34]} = 6'b011111
-        ///////////// for Vector-mode F32->F16, {[29], [38:34]} = 6'b011111
-        ///////////// For Scalar-mode F32->F32, {[29], [38:34]} = 6'b001111
-        ///////////// For Vector-mode F32->F32, {[29], [38:34]} = 6'b001110
-        ///////////// for Scalar-mode F32->BF16, {[29], [38:34]} = 6'b100001
-        //cfg1 += (((uint64_t)1)<<29);
-        //[31:30]: ctrl bit for Clip ReLU in pre-stage, Set to 0 as none
-        //[33:32]: unit-flag ctrl bit, Set to 0 for now
-        //[38:34]: Lower 5 bits of the 6-bit Pre-Stage Quant Mode ctrl bit, with [29] together. (Set to 1 here for simple F32->F16, discarded) Set to 0 here for Scalar-mode F32->F16 
-        //cfg1 += (((uint64_t)1)<<34);
-        //[41:39]: pre-stage ReLU mode control bits, Set to 0 for No ReLU
-        //[42]: channel split ctrl for F32 data output, Set to 0 to disable
-        //[43]: NZ2ND ctrl bit, Set to 1 here
-        cfg1 += (((uint64_t)1)<<43);
-        //[48:44]: post-stage quant mode ctrl bits. Not supported in David, so Set to 0
-        //[51:49]: Post-stage ReLU mode ctrl bits. Set to 0 for No post-stage ReLU.
-        //[52]: Clip ReLU ctrl bit in post stage. Set to 0.
-        //[53]: LoopEnhance mode ctrl bit. Set to 0 to disable.
-        //[56: 54]: element-wise operation indicator, not supported in David, so set to 0
-        //[57]: element-wise anti-quant, not supported, set to 0
-        //[58]: channal merge configuration bit in LoopEnhance mode, set to 0 for now
-        //[59]: C0 padding config bit. With NZ2ND, this bit takes no effect, so set to 0 for now.
-        //[60]: enable bit for winograd post process. not supported, so set to 0.
-        //[61]: M-dimension broadcast enable bit for element-wise operation. Not supported, set to 0.
-        //[62]: NZ2DN control bit, set to 0 here.
-        //[63]: Reserved
-
-        /*//SPR.FPC, can be configured with [void set_fpc(uint64_t config)]
-        //[7:0], [15:8], [23:16], [31:24], [39:32] - all kinds of quant parameter addresses, not used here.
-        //[62:40], reserved. [63], the L0C unit flag clean bit for unit-flag mechanism. Not used here.
-        
-        //SPR.QUANT_PRE for fixpipe pre-stage quantization: [void set_quant_pre(uint64_t config)]
-        uint64_t quant_pre = 0;
-        // only set [31:13] fot M1: use TF32, 1 sign bit, 8 exponent bits, 10 mantissa bits
-        quant_pre += ( ( (0<<18) + (127<<10) + 0) << 13); // if use 1.0 as M1
-        //quant_pre += ss;
-        set_quant_pre(quant_pre);
-
-        //SPR.RELU_ALPHA, SPR.QUANT_POST, SPR.FIX_CLIP_RELU, obviously not required to config here.
-        
-        //SPR.LOOP3_PARA is valid when NZ2ND_EN or NZ2DN_EN or LoopEnhance_EN is enabled. Should be configured here.
-        //[15:0], loop3_size (must be larger than 0), set to 1
-        uint64_t loop3_para = 1;
-        //[31:16], src loop3 stride in unit of C0_SIZE. Since Loop3_size is 1, this is not actually valid here, so set to 0
-        //[63:32], dst loop3 stride in unit of element. Since Loop3_size is 1, this is not actually valid here, so set to 0
-        set_loop3_para(loop3_para);
-
-        //SPR.LOOP4_PARA is only valid when LoopEnhance mode is enabled, obviously not required to config here.
-        //SPR.CHANNEL_PARA is only valid when LoopEnhance mode or NZ2DN mode is enabled. Obviously not required here.
-        //SPR.ELT_ANTIQ_PARA, SPR.ELT_SRC_PARA, obviously not reuqired to config here.
-
-        //SPR.CTRL
-        //[48]: Saturation Ctrl bit for BF16/FP16 compute in Fixpipe. 0 will turn INF to MAX, and NaN to 0.
-        //[49]: FP8 NaN preservation mode. 0 will turn NaN to 0.
-        // We set this register in Init(). */
-
-        //void copy_matrix_cc_to_ub(__ubuf__ float *dst_addr, __cc__ float *src_addr, uint64_t config0, uint64_t config1);
-        //void copy_matrix_cc_to_ub(__ubuf__ half *dst_addr, __cc__ float *src_addr, uint64_t config0, uint64_t config1);
-        copy_matrix_cc_to_gm((__gm__ float *)gm_dst, (__cc__ float *)l0c, cfg0, cfg1);
-	}
-
-	// For compute use
-	__aicore__ inline void Init()
-	{
-		// Init Fixpipe
-		//SPR.FPC, can be configured with [void set_fpc(uint64_t config)]
-        //[7:0], [15:8], [23:16], [31:24], [39:32] - all kinds of quant parameter addresses, not used here.
-        //[62:40], reserved. [63], the L0C unit flag clean bit for unit-flag mechanism. Not used here.
-        
-        //SPR.QUANT_PRE for fixpipe pre-stage quantization: [void set_quant_pre(uint64_t config)]
-        uint64_t quant_pre = 0;
-        // only set [31:13] fot M1: use TF32, 1 sign bit, 8 exponent bits, 10 mantissa bits
-        quant_pre += ( ( ((uint64_t)0<<(uint64_t)18) + ((uint64_t)127<<(uint64_t)10) + (uint64_t)0) << (uint64_t)13); // if use 1.0 as M1
-        //quant_pre += ss;
-        set_quant_pre(quant_pre);
-
-        //SPR.RELU_ALPHA, SPR.QUANT_POST, SPR.FIX_CLIP_RELU, obviously not required to config here.
-        
-        //SPR.LOOP3_PARA is valid when NZ2ND_EN or NZ2DN_EN or LoopEnhance_EN is enabled. Should be configured here.
-        //[15:0], loop3_size (must be larger than 0), set to 1
-        uint64_t loop3_para = 1;
-        //[31:16], src loop3 stride in unit of C0_SIZE. Since Loop3_size is 1, this is not actually valid here, so set to 0
-        //[63:32], dst loop3 stride in unit of element. Since Loop3_size is 1, this is not actually valid here, so set to 0
-        set_loop3_para(loop3_para);
-
-        //SPR.LOOP4_PARA is only valid when LoopEnhance mode is enabled, obviously not required to config here.
-        //SPR.CHANNEL_PARA is only valid when LoopEnhance mode or NZ2DN mode is enabled. Obviously not required here.
-        //SPR.ELT_ANTIQ_PARA, SPR.ELT_SRC_PARA, obviously not reuqired to config here.
-
-        //SPR.CTRL
-        //[48]: Saturation Ctrl bit for BF16/FP16 compute in Fixpipe. 0 will turn INF to MAX, and NaN to 0.
-        //[49]: FP8 NaN preservation mode. 0 will turn NaN to 0.
-        // We set this register in Init().
-
-		// Init Mmad Config Reg
-        uint64_t ctrl = get_ctrl();
-        //[45]: HiF8 ctrl bit, set to 0;
-        ctrl = ctrl & (~((uint64_t)1 << 45));
-        //[48]: Saturation Ctrl, Set to 1 to saturate;
-        ctrl = ctrl | ((uint64_t)1 << 48);
-        //[51]: mmad direction ctrl (M or N), set to 1 for N first
-        ctrl = ctrl | ((uint64_t)1 << 51);
-        //[49]: FP8 NaN preservation mode. 0 will turn NaN to 0. Either is OK, so not set here.
-        set_ctrl(ctrl);
-	}
-
-	template<uint64_t m, uint64_t n, uint64_t m_stride>
-	__aicore__ inline void l1_l0a(__cbuf__ void *l1, __ca__ void *l0a) {
-		uint64_t cfg0 = 0;
-        //[15:0]: m_start_pos of first src fractal, set to 0
-        //[31:16]: k_start_pos of first src fractal, set to 0
-        //[39:32]: m_step, in unit of 16
-        cfg0 += ((m>>4) << 32);
-        //[47:40]: k_step, in unit of 32Byte, use 16
-        cfg0 += ((n>>4) << 40);
-        //[63:48]: reserved
-
-        uint64_t cfg1 = 0;
-        //[15:0]: src stride in k dim, in unit of fractal
-        cfg1 = ((m + m_stride)>>4); // equal to src m_step
-        //[31:16]: dst stride in k dim, in unit of fractal
-        cfg1 += ((m>>4) << 16); // equal to src m_step
-        //[63:32]: reserved
-        load_cbuf_to_ca((__ca__ bfloat16_t *)l0a, (__cbuf__ bfloat16_t *)l1, cfg0, cfg1, false);
-	}
-
-	template<uint64_t m, uint64_t n, uint64_t m_stride>
-	__aicore__ inline void l1_l0b(__cbuf__ void *l1, __cb__ void *l0b) {
-		uint64_t cfg0 = 0;
-        //[15:0]: m_start_pos of first src fractal, set to 0
-        //[31:16]: k_start_pos of first src fractal, set to 0
-        //[39:32]: m_step, in unit of 16
-        cfg0 += ((m>>4) << 32);
-        //[47:40]: k_step, in unit of 32Byte, use 16
-        cfg0 += ((n>>4) << 40);
-        //[63:48]: reserved
-
-        uint64_t cfg1 = 0;
-        //[15:0]: src stride in k dim, in unit of fractal
-        cfg1 = ((m + m_stride)>>4); // equal to src m_step
-        //[31:16]: dst stride in k dim, in unit of fractal
-        cfg1 += ((m>>4) << 16); // equal to src m_step
-        //[63:32]: reserved
-        load_cbuf_to_cb((__cb__ bfloat16_t *)l0b, (__cbuf__ bfloat16_t *)l1, cfg0, cfg1, false);
-	}
-
-	template<uint64_t m, uint64_t n, uint64_t m_stride>
-	__aicore__ inline void l1_l0a_transpose(__cbuf__ void *l1, __ca__ void *l0a) {
-		uint64_t cfg0 = 0;
-        //[15:0]: m_start_pos of first src fractal, set to 0
-        //[31:16]: k_start_pos of first src fractal, set to 0
-        //[39:32]: m_step, in unit of 16
-        cfg0 += ((m>>4) << 32);
-        //[47:40]: k_step, in unit of 32Byte, use 16
-        cfg0 += ((n>>4) << 40);
-        //[63:48]: reserved
-
-        uint64_t cfg1 = 0;
-        //[15:0]: src stride in k dim, in unit of fractal
-        cfg1 = ((m + m_stride)>>4); // equal to src m_step
-        //[31:16]: dst stride in k dim, in unit of fractal
-        cfg1 += ((n>>4) << 16); // equal to src m_step
-        //[63:32]: reserved
-        load_cbuf_to_ca((__ca__ bfloat16_t *)l0a, (__cbuf__ bfloat16_t *)l1, cfg0, cfg1, true);
-	}
-
-	template<uint64_t m, uint64_t n, uint64_t m_stride>
-	__aicore__ inline void l1_l0b_transpose(__cbuf__ void *l1, __cb__ void *l0b) {
-		uint64_t cfg0 = 0;
-        //[15:0]: m_start_pos of first src fractal, set to 0
-        //[31:16]: k_start_pos of first src fractal, set to 0
-        //[39:32]: m_step, in unit of 16
-        cfg0 += ((m>>4) << 32);
-        //[47:40]: k_step, in unit of 32Byte, use 16
-        cfg0 += ((n>>4) << 40);
-        //[63:48]: reserved
-
-        uint64_t cfg1 = 0;
-        //[15:0]: src stride in k dim, in unit of fractal
-        cfg1 = ((m + m_stride)>>4); // equal to src m_step
-        //[31:16]: dst stride in k dim, in unit of fractal
-        cfg1 += ((n>>4) << 16); // equal to src m_step
-        //[63:32]: reserved
-        load_cbuf_to_cb((__cb__ bfloat16_t *)l0b, (__cbuf__ bfloat16_t *)l1, cfg0, cfg1, true);
-	}
-
-	template<uint64_t m, uint64_t n>
-	__aicore__ inline void l0c_l1_bf16(__cbuf__ void *l1, __cc__ void *l0c) {
-		uint64_t cfg0 = 0;
-        //[3:0]: reserved
-        //[15:4]: src N size
-        cfg0 += (n << 4);
-        //[31:16]: src M size, m has to be divided by 2, so as to only send the first half of the matrix to Vec 0 with single dst mode.
-        cfg0 += (m << 16);
-        //[63:32]: if NZ2ND enabled, this is the dst loop2 stride in unit of element, loop2_dst_stride, set to src N
-		cfg0 += ((m<<4) << 32);
-
-        uint64_t cfg1 = 0;
-        //[15:0]: src loop1 stride, in unit of C0 Size - that is, equal to the height
-        cfg1 = m;
-        //[17:16]: DUAL DESTINATION mode ctrl, 00 - single dst, 01 - dual dst & split M, 10 - dual dst * split N. SET TO 0 here
-        //[18]: SubBlock id. Set to 0 first
-        //cfg1 += (dst_id<<18);
-        //[28:19]: reserved
-        //[29]: the most significant bit of 6-bit Pre-Stage Quant Mode ctrl bit, with [38:34] together. (Set to 0 here for simple F32->F16, discarded) Set to 1 here for Scalar-mode F32->F16 
-        ///////////// for no quantization, {[29], [38:34]} = 6'b000000
-        ///////////// for simple F32->F16, {[29], [38:34]} = 6'b000001
-        ///////////// for Scalar-mode F32->F16, {[29], [38:34]} = 6'b100000
-        ///////////// for Vector-mode F32->F16, {[29], [38:34]} = 6'b011111
-        ///////////// for Vector-mode F32->F16, {[29], [38:34]} = 6'b011111
-        ///////////// For Scalar-mode F32->F32, {[29], [38:34]} = 6'b001111
-        ///////////// For Vector-mode F32->F32, {[29], [38:34]} = 6'b001110
-		///////////// for Scalar-mode F32->F16, {[29], [38:34]} = 6'b100001
-        ///////////// for Scalar-mode F32->BF16, {[29], [38:34]} = 6'b100010
-        cfg1 += (((uint64_t)1)<<29);
-        //[31:30]: ctrl bit for Clip ReLU in pre-stage, Set to 0 as none
-        //[33:32]: unit-flag ctrl bit, Set to 0 for now
-        //[38:34]: Lower 5 bits of the 6-bit Pre-Stage Quant Mode ctrl bit, with [29] together. (Set to 1 here for simple F32->F16, discarded) Set to 0 here for Scalar-mode F32->F16 
-        cfg1 += (((uint64_t)1)<<35);
-        //[41:39]: pre-stage ReLU mode control bits, Set to 0 for No ReLU
-        //[42]: channel split ctrl for F32 data output, Set to 0 to disable
-        //[43]: NZ2ND ctrl bit, Set to 1 here
-        //if constexpr (nz2nd) cfg1 += (((uint64_t)1)<<43);
-        //[48:44]: post-stage quant mode ctrl bits. Not supported in David, so Set to 0
-        //[51:49]: Post-stage ReLU mode ctrl bits. Set to 0 for No post-stage ReLU.
-        //[52]: Clip ReLU ctrl bit in post stage. Set to 0.
-        //[53]: LoopEnhance mode ctrl bit. Set to 0 to disable.
-        //[56: 54]: element-wise operation indicator, not supported in David, so set to 0
-        //[57]: element-wise anti-quant, not supported, set to 0
-        //[58]: channal merge configuration bit in LoopEnhance mode, set to 0 for now
-        //[59]: C0 padding config bit. With NZ2ND, this bit takes no effect, so set to 0 for now.
-        //[60]: enable bit for winograd post process. not supported, so set to 0.
-        //[61]: M-dimension broadcast enable bit for element-wise operation. Not supported, set to 0.
-        //[62]: NZ2DN control bit, set to 0 here.
-        //[63]: Reserved
-
-        /*//SPR.FPC, can be configured with [void set_fpc(uint64_t config)]
-        //[7:0], [15:8], [23:16], [31:24], [39:32] - all kinds of quant parameter addresses, not used here.
-        //[62:40], reserved. [63], the L0C unit flag clean bit for unit-flag mechanism. Not used here.
-        
-        //SPR.QUANT_PRE for fixpipe pre-stage quantization: [void set_quant_pre(uint64_t config)]
-        uint64_t quant_pre = 0;
-        // only set [31:13] fot M1: use TF32, 1 sign bit, 8 exponent bits, 10 mantissa bits
-        quant_pre += ( ( (0<<18) + (127<<10) + 0) << 13); // if use 1.0 as M1
-        //quant_pre += ss;
-        set_quant_pre(quant_pre);
-
-        //SPR.RELU_ALPHA, SPR.QUANT_POST, SPR.FIX_CLIP_RELU, obviously not required to config here.
-        
-        //SPR.LOOP3_PARA is valid when NZ2ND_EN or NZ2DN_EN or LoopEnhance_EN is enabled. Should be configured here.
-        //[15:0], loop3_size (must be larger than 0), set to 1
-        uint64_t loop3_para = 1;
-        //[31:16], src loop3 stride in unit of C0_SIZE. Since Loop3_size is 1, this is not actually valid here, so set to 0
-        //[63:32], dst loop3 stride in unit of element. Since Loop3_size is 1, this is not actually valid here, so set to 0
-        set_loop3_para(loop3_para);
-
-        //SPR.LOOP4_PARA is only valid when LoopEnhance mode is enabled, obviously not required to config here.
-        //SPR.CHANNEL_PARA is only valid when LoopEnhance mode or NZ2DN mode is enabled. Obviously not required here.
-        //SPR.ELT_ANTIQ_PARA, SPR.ELT_SRC_PARA, obviously not reuqired to config here.
-
-        //SPR.CTRL
-        //[48]: Saturation Ctrl bit for BF16/FP16 compute in Fixpipe. 0 will turn INF to MAX, and NaN to 0.
-        //[49]: FP8 NaN preservation mode. 0 will turn NaN to 0.
-        // We set this register in Init(). */
-
-        //void copy_matrix_cc_to_ub(__ubuf__ float *dst_addr, __cc__ float *src_addr, uint64_t config0, uint64_t config1);
-        //void copy_matrix_cc_to_ub(__ubuf__ half *dst_addr, __cc__ float *src_addr, uint64_t config0, uint64_t config1);
-        copy_matrix_cc_to_cbuf((__cbuf__ bfloat16_t *)l1, (__cc__ float *)l0c, cfg0, cfg1);
-	}
-
-	template<bool nz2nd, uint64_t dst_id, uint64_t m, uint64_t n>
-	__aicore__ inline void l0c_ub_bf16(__ubuf__ void *ub, __cc__ void *l0c) {
-		uint64_t cfg0 = 0;
-        //[3:0]: reserved
-        //[15:4]: src N size
-        cfg0 += (n << 4);
-        //[31:16]: src M size, m has to be divided by 2, so as to only send the first half of the matrix to Vec 0 with single dst mode.
-        cfg0 += ((m>>1) << 16);
-        //[63:32]: if NZ2ND enabled, this is the dst loop2 stride in unit of element, loop2_dst_stride, set to src N
-        if constexpr (nz2nd) cfg0 += (n << 32);
-		else cfg0 += ((m<<3) << 32);  // m/2*16
-
-        uint64_t cfg1 = 0;
-        //[15:0]: src loop1 stride, in unit of C0 Size - that is, equal to the height
-        cfg1 = m;
-        //[17:16]: DUAL DESTINATION mode ctrl, 00 - single dst, 01 - dual dst & split M, 10 - dual dst * split N. SET TO 0 here
-        //[18]: SubBlock id. Set to 0 first
-        cfg1 += (dst_id<<18);
-        //[28:19]: reserved
-        //[29]: the most significant bit of 6-bit Pre-Stage Quant Mode ctrl bit, with [38:34] together. (Set to 0 here for simple F32->F16, discarded) Set to 1 here for Scalar-mode F32->F16 
-        ///////////// for no quantization, {[29], [38:34]} = 6'b000000
-        ///////////// for simple F32->F16, {[29], [38:34]} = 6'b000001
-        ///////////// for Scalar-mode F32->F16, {[29], [38:34]} = 6'b100000
-        ///////////// for Vector-mode F32->F16, {[29], [38:34]} = 6'b011111
-        ///////////// for Vector-mode F32->F16, {[29], [38:34]} = 6'b011111
-        ///////////// For Scalar-mode F32->F32, {[29], [38:34]} = 6'b001111
-        ///////////// For Vector-mode F32->F32, {[29], [38:34]} = 6'b001110
-        ///////////// for Scalar-mode F32->F16, {[29], [38:34]} = 6'b100001
-        ///////////// for Scalar-mode F32->BF16, {[29], [38:34]} = 6'b100010
-        cfg1 += (((uint64_t)1)<<29);
-        //[31:30]: ctrl bit for Clip ReLU in pre-stage, Set to 0 as none
-        //[33:32]: unit-flag ctrl bit, Set to 0 for now
-        //[38:34]: Lower 5 bits of the 6-bit Pre-Stage Quant Mode ctrl bit, with [29] together. (Set to 1 here for simple F32->F16, discarded) Set to 0 here for Scalar-mode F32->F16 
-        cfg1 += (((uint64_t)1)<<35);
-        //[41:39]: pre-stage ReLU mode control bits, Set to 0 for No ReLU
-        //[42]: channel split ctrl for F32 data output, Set to 0 to disable
-        //[43]: NZ2ND ctrl bit, Set to 1 here
-        if constexpr (nz2nd) cfg1 += (((uint64_t)1)<<43);
-        //[48:44]: post-stage quant mode ctrl bits. Not supported in David, so Set to 0
-        //[51:49]: Post-stage ReLU mode ctrl bits. Set to 0 for No post-stage ReLU.
-        //[52]: Clip ReLU ctrl bit in post stage. Set to 0.
-        //[53]: LoopEnhance mode ctrl bit. Set to 0 to disable.
-        //[56: 54]: element-wise operation indicator, not supported in David, so set to 0
-        //[57]: element-wise anti-quant, not supported, set to 0
-        //[58]: channal merge configuration bit in LoopEnhance mode, set to 0 for now
-        //[59]: C0 padding config bit. With NZ2ND, this bit takes no effect, so set to 0 for now.
-        //[60]: enable bit for winograd post process. not supported, so set to 0.
-        //[61]: M-dimension broadcast enable bit for element-wise operation. Not supported, set to 0.
-        //[62]: NZ2DN control bit, set to 0 here.
-        //[63]: Reserved
-
-        /*//SPR.FPC, can be configured with [void set_fpc(uint64_t config)]
-        //[7:0], [15:8], [23:16], [31:24], [39:32] - all kinds of quant parameter addresses, not used here.
-        //[62:40], reserved. [63], the L0C unit flag clean bit for unit-flag mechanism. Not used here.
-        
-        //SPR.QUANT_PRE for fixpipe pre-stage quantization: [void set_quant_pre(uint64_t config)]
-        uint64_t quant_pre = 0;
-        // only set [31:13] fot M1: use TF32, 1 sign bit, 8 exponent bits, 10 mantissa bits
-        quant_pre += ( ( (0<<18) + (127<<10) + 0) << 13); // if use 1.0 as M1
-        //quant_pre += ss;
-        set_quant_pre(quant_pre);
-
-        //SPR.RELU_ALPHA, SPR.QUANT_POST, SPR.FIX_CLIP_RELU, obviously not required to config here.
-        
-        //SPR.LOOP3_PARA is valid when NZ2ND_EN or NZ2DN_EN or LoopEnhance_EN is enabled. Should be configured here.
-        //[15:0], loop3_size (must be larger than 0), set to 1
-        uint64_t loop3_para = 1;
-        //[31:16], src loop3 stride in unit of C0_SIZE. Since Loop3_size is 1, this is not actually valid here, so set to 0
-        //[63:32], dst loop3 stride in unit of element. Since Loop3_size is 1, this is not actually valid here, so set to 0
-        set_loop3_para(loop3_para);
-
-        //SPR.LOOP4_PARA is only valid when LoopEnhance mode is enabled, obviously not required to config here.
-        //SPR.CHANNEL_PARA is only valid when LoopEnhance mode or NZ2DN mode is enabled. Obviously not required here.
-        //SPR.ELT_ANTIQ_PARA, SPR.ELT_SRC_PARA, obviously not reuqired to config here.
-
-        //SPR.CTRL
-        //[48]: Saturation Ctrl bit for BF16/FP16 compute in Fixpipe. 0 will turn INF to MAX, and NaN to 0.
-        //[49]: FP8 NaN preservation mode. 0 will turn NaN to 0.
-        // We set this register in Init(). */
-
-        //void copy_matrix_cc_to_ub(__ubuf__ float *dst_addr, __cc__ float *src_addr, uint64_t config0, uint64_t config1);
-        //void copy_matrix_cc_to_ub(__ubuf__ half *dst_addr, __cc__ float *src_addr, uint64_t config0, uint64_t config1);
-        copy_matrix_cc_to_ub((__ubuf__ bfloat16_t *)ub, (__cc__ float *)l0c, cfg0, cfg1);
-	}
-
-	template<bool nz2nd, uint64_t m, uint64_t n>
-	__aicore__ inline void l0c_ub_f32(__ubuf__ void *ub, __cc__ void *l0c) {
-		uint64_t cfg0 = 0;
-        //[3:0]: reserved
-        //[15:4]: src N size
-        cfg0 += (n << 4);
-        //[31:16]: src M size, m has to be divided by 2, so as to only send the first half of the matrix to Vec 0 with single dst mode.
-        cfg0 += (m << 16);
-        //[63:32]: if NZ2ND enabled, this is the dst loop2 stride in unit of element, loop2_dst_stride, set to src N
-        if constexpr (nz2nd) cfg0 += (n << 32);
-		else cfg0 += ((m<<3) << 32);  // m/2*16
-
-        uint64_t cfg1 = 0;
-        //[15:0]: src loop1 stride, in unit of C0 Size - that is, equal to the height
-        cfg1 = m;
-        //[17:16]: DUAL DESTINATION mode ctrl, 00 - single dst, 01 - dual dst & split M, 10 - dual dst * split N. SET TO 0 here
-        cfg1 += (1<<16);
-		//[18]: SubBlock id. Set to 0 first
-        //cfg1 += (dst_id<<18);
-        //[28:19]: reserved
-        //[29]: the most significant bit of 6-bit Pre-Stage Quant Mode ctrl bit, with [38:34] together. (Set to 0 here for simple F32->F16, discarded) Set to 1 here for Scalar-mode F32->F16 
-        ///////////// for no quantization, {[29], [38:34]} = 6'b000000
-        ///////////// for simple F32->F16, {[29], [38:34]} = 6'b000001
-        ///////////// for Scalar-mode F32->F16, {[29], [38:34]} = 6'b100000
-        ///////////// for Vector-mode F32->F16, {[29], [38:34]} = 6'b011111
-        ///////////// for Vector-mode F32->F16, {[29], [38:34]} = 6'b011111
-        ///////////// For Scalar-mode F32->F32, {[29], [38:34]} = 6'b001111
-        ///////////// For Vector-mode F32->F32, {[29], [38:34]} = 6'b001110
-        ///////////// for Scalar-mode F32->BF16, {[29], [38:34]} = 6'b100001
-        //cfg1 += (((uint64_t)1)<<29);
-        //[31:30]: ctrl bit for Clip ReLU in pre-stage, Set to 0 as none
-        //[33:32]: unit-flag ctrl bit, Set to 0 for now
-        //[38:34]: Lower 5 bits of the 6-bit Pre-Stage Quant Mode ctrl bit, with [29] together. (Set to 1 here for simple F32->F16, discarded) Set to 0 here for Scalar-mode F32->F16 
-        //cfg1 += (((uint64_t)1)<<34);
-        //[41:39]: pre-stage ReLU mode control bits, Set to 0 for No ReLU
-        //[42]: channel split ctrl for F32 data output, Set to 0 to disable
-        //[43]: NZ2ND ctrl bit, Set to 1 here
-        if constexpr (nz2nd) cfg1 += (((uint64_t)1)<<43);
-        //[48:44]: post-stage quant mode ctrl bits. Not supported in David, so Set to 0
-        //[51:49]: Post-stage ReLU mode ctrl bits. Set to 0 for No post-stage ReLU.
-        //[52]: Clip ReLU ctrl bit in post stage. Set to 0.
-        //[53]: LoopEnhance mode ctrl bit. Set to 0 to disable.
-        //[56: 54]: element-wise operation indicator, not supported in David, so set to 0
-        //[57]: element-wise anti-quant, not supported, set to 0
-        //[58]: channal merge configuration bit in LoopEnhance mode, set to 0 for now
-        //[59]: C0 padding config bit. With NZ2ND, this bit takes no effect, so set to 0 for now.
-        //[60]: enable bit for winograd post process. not supported, so set to 0.
-        //[61]: M-dimension broadcast enable bit for element-wise operation. Not supported, set to 0.
-        //[62]: NZ2DN control bit, set to 0 here.
-        //[63]: Reserved
-
-        /*//SPR.FPC, can be configured with [void set_fpc(uint64_t config)]
-        //[7:0], [15:8], [23:16], [31:24], [39:32] - all kinds of quant parameter addresses, not used here.
-        //[62:40], reserved. [63], the L0C unit flag clean bit for unit-flag mechanism. Not used here.
-        
-        //SPR.QUANT_PRE for fixpipe pre-stage quantization: [void set_quant_pre(uint64_t config)]
-        uint64_t quant_pre = 0;
-        // only set [31:13] fot M1: use TF32, 1 sign bit, 8 exponent bits, 10 mantissa bits
-        quant_pre += ( ( (0<<18) + (127<<10) + 0) << 13); // if use 1.0 as M1
-        //quant_pre += ss;
-        set_quant_pre(quant_pre);
-
-        //SPR.RELU_ALPHA, SPR.QUANT_POST, SPR.FIX_CLIP_RELU, obviously not required to config here.
-        
-        //SPR.LOOP3_PARA is valid when NZ2ND_EN or NZ2DN_EN or LoopEnhance_EN is enabled. Should be configured here.
-        //[15:0], loop3_size (must be larger than 0), set to 1
-        uint64_t loop3_para = 1;
-        //[31:16], src loop3 stride in unit of C0_SIZE. Since Loop3_size is 1, this is not actually valid here, so set to 0
-        //[63:32], dst loop3 stride in unit of element. Since Loop3_size is 1, this is not actually valid here, so set to 0
-        set_loop3_para(loop3_para);
-
-        //SPR.LOOP4_PARA is only valid when LoopEnhance mode is enabled, obviously not required to config here.
-        //SPR.CHANNEL_PARA is only valid when LoopEnhance mode or NZ2DN mode is enabled. Obviously not required here.
-        //SPR.ELT_ANTIQ_PARA, SPR.ELT_SRC_PARA, obviously not reuqired to config here.
-
-        //SPR.CTRL
-        //[48]: Saturation Ctrl bit for BF16/FP16 compute in Fixpipe. 0 will turn INF to MAX, and NaN to 0.
-        //[49]: FP8 NaN preservation mode. 0 will turn NaN to 0.
-        // We set this register in Init(). */
-
-        //void copy_matrix_cc_to_ub(__ubuf__ float *dst_addr, __cc__ float *src_addr, uint64_t config0, uint64_t config1);
-        //void copy_matrix_cc_to_ub(__ubuf__ half *dst_addr, __cc__ float *src_addr, uint64_t config0, uint64_t config1);
-        copy_matrix_cc_to_ub((__ubuf__ bfloat16_t *)ub, (__cc__ float *)l0c, cfg0, cfg1);
-	}
-
-	template<uint64_t vid, uint64_t len, uint64_t element_size>
-	__aicore__ inline void l1_ub(__ubuf__ void * ub, __cbuf__ void * l1)
-	{
-		// [0]: sub_blockid
-        uint64_t cfg = vid;
-        // [3:1]: reserved
-        // [15:4]: number of bursts
-        cfg += ((uint64_t)1) << 4;
-        // [31:16]: length of burst in unit of 32B - m*2/32 = m/16 = (m>>4)
-        cfg += ((len*element_size)>>5) << 16;
-        // [47:32]: src gap from previous end to next start, in unit of 32B, set to 0
-        // [63:48]: dst gap from previous end to next start, in unit of 32B, set to 0
-
-        copy_cbuf_to_ubuf(ub, l1, cfg);
-	}
-
-	template<uint64_t m, uint64_t k, uint64_t n>
-	__aicore__ inline void mmad(__cc__ void * l0c, __ca__ void * l0a, __cb__ void * l0b)
-	{
-		uint64_t cfg = 0;
-        //[11:0]: M
-        cfg = m;
-        //[23:12]: K
-        cfg += (k << 12);
-        //[35:24]: N
-        cfg += (n << 24);
-        //[54:36]: reserved
-        //[56:55]: unit-flag ctrl, can be {0,2,3}. set to 0
-        //[58:57]: reserved
-        //[59]: data type ctrl - 0 for {b8, 32*16}, 1 for {b16, 16*16}. Set to 1
-        //[60]: reserved
-        //[61]: GEMV disable bit, set to 1 to disable
-        cfg += ((uint64_t)1 << 61);
-        //[62]: source control bit, set to 0
-        //[63]: value control bit, set to clear
-        cfg += ((uint64_t)1 << 63);
-
-        mad((__cc__ float*)l0c, (__ca__ bfloat16_t*)l0a, (__cb__ bfloat16_t*)l0b, cfg);
-	}
-
-	template<uint64_t m, uint64_t k, uint64_t n>
-	__aicore__ inline void mmad_acc(__cc__ void * l0c, __ca__ void * l0a, __cb__ void * l0b)
-	{
-		uint64_t cfg = 0;
-        //[11:0]: M
-        cfg = m;
-        //[23:12]: K
-        cfg += (k << 12);
-        //[35:24]: N
-        cfg += (n << 24);
-        //[54:36]: reserved
-        //[56:55]: unit-flag ctrl, can be {0,2,3}. set to 0
-        //[58:57]: reserved
-        //[59]: data type ctrl - 0 for {b8, 32*16}, 1 for {b16, 16*16}. Set to 1
-        //[60]: reserved
-        //[61]: GEMV disable bit, set to 1 to disable
-        cfg += ((uint64_t)1 << 61);
-        //[62]: source control bit, set to 0
-        //[63]: value control bit, set to accumulate
-        //cfg += ((uint64_t)1 << 63);
-
-        mad((__cc__ float*)l0c, (__ca__ bfloat16_t*)l0a, (__cb__ bfloat16_t*)l0b, cfg);
-	}
-};
-
-
-class Kernel
+class KernelExport : public Kernel<bfloat16_t>
 {
 public:
 	SyncCV syncCV;
-	KDAImpl kdaImp;
+	__gm__ void *v_new_gm;
 
 	// Define Buffer Addresses and Variables' Buffer IDs
 
@@ -764,74 +227,54 @@ public:
 	// Define operator functions
 
 	__aicore__ inline void matmul_y1(int loop_id, uint32_t y1_c, uint32_t y1_a, uint32_t y1_b) {
-		__ca__ void *m_l0a_addr = (__ca__ void *)get_imm(addrL0A[y1_a]*1024);
-		__cb__ void *v_kds_l0b_addr = (__cb__ void *)get_imm(addrL0B[y1_b]*1024);
-
-		__cc__ void *y_l0c_addr = (__cc__ void *)get_imm(addrL0C[y1_c]*1024);
-
-		kdaImp.mmad<32,32,128>(y_l0c_addr, m_l0a_addr, v_kds_l0b_addr);
-
-		// // debug
-		// pipe_barrier(PIPE_ALL);
-		// if(kdaImp.arrive_cnt == 1) {
-		// 	// for(int i = 0; i < 32*128; i ++) ((__ubuf__ uint16_t *)(g_ub[id]))[i] = 0;
-		// 	//ub_gm_single<32,128,2>(tmp_gm, k_ub[id]);
-		// 	kdaImp.l0c_gm_f32<32,128>(kdaImp.tmp_gm, y_l0c_addr);
-		// 	//ub_gm_single<1,32,4>(tmp_gm, dt_ub[id]);
-		// }
-		// kdaImp.arrive_cnt ++;
-		// pipe_barrier(PIPE_ALL);
+		this->template mmad<32, 32, 128>(
+			L0c<float>(addrL0C[y1_c]*l0_addr_unit),
+			L0a<bfloat16_t>(addrL0A[y1_a]*l0_addr_unit),
+			L0b<bfloat16_t>(addrL0B[y1_b]*l0_addr_unit));
 	}
 	__aicore__ inline void matmul_iter_out1(int loop_id, uint32_t out1_c, uint32_t s1_delta_c1, uint32_t s1_delta_c2, uint32_t s1_delta_c3, uint32_t s1_delta_c4, uint32_t iter_out1_a, uint32_t iter_out1_b, uint32_t qds1_c) {
-		__ca__ void *kr_l0a_addr = (__ca__ void *)get_imm(addrL0A[iter_out1_a]*1024);
-		__ca__ void *mqk_l0a_addr = (__ca__ void *)get_imm(addrL0A[iter_out1_a]*1024 + 32*128*2);
-		__cb__ void *y_l0b_addr1 = (__cb__ void *)get_imm(addrL0B[iter_out1_b]*1024);
-		__cb__ void *y_l0b_addr2 = (__cb__ void *)get_imm(addrL0B[iter_out1_b]*1024 + 32*32*2);
-		__cb__ void *y_l0b_addr3 = (__cb__ void *)get_imm(addrL0B[iter_out1_b]*1024 + 32*32*2*2);
-		__cb__ void *y_l0b_addr4 = (__cb__ void *)get_imm(addrL0B[iter_out1_b]*1024 + 32*32*2*3);
+		auto kr_l0a = L0a<bfloat16_t>(addrL0A[iter_out1_a]*l0_addr_unit);
+		auto mqk_l0a = L0a<bfloat16_t>(addrL0A[iter_out1_a]*l0_addr_unit + 32*128*2);
+		auto y_l0b_1 = L0b<bfloat16_t>(addrL0B[iter_out1_b]*l0_addr_unit);
+		auto y_l0b_2 = L0b<bfloat16_t>(addrL0B[iter_out1_b]*l0_addr_unit + 32*32*2);
+		auto y_l0b_3 = L0b<bfloat16_t>(addrL0B[iter_out1_b]*l0_addr_unit + 32*32*2*2);
+		auto y_l0b_4 = L0b<bfloat16_t>(addrL0B[iter_out1_b]*l0_addr_unit + 32*32*2*3);
+		auto s_delta_l0c_1 = L0c<float>(addrL0C[s1_delta_c1]*l0_addr_unit);
+		auto s_delta_l0c_2 = L0c<float>(addrL0C[s1_delta_c2]*l0_addr_unit);
+		auto s_delta_l0c_3 = L0c<float>(addrL0C[s1_delta_c3]*l0_addr_unit);
+		auto s_delta_l0c_4 = L0c<float>(addrL0C[s1_delta_c4]*l0_addr_unit);
+		auto out_l0c_1 = L0c<float>(addrL0C[out1_c]*l0_addr_unit);
+		auto out_l0c_2 = L0c<float>(addrL0C[out1_c]*l0_addr_unit + 32*32*4);
+		auto out_l0c_3 = L0c<float>(addrL0C[out1_c]*l0_addr_unit + 32*32*4*2);
+		auto out_l0c_4 = L0c<float>(addrL0C[out1_c]*l0_addr_unit + 32*32*4*3);
 
-		__cc__ void *s_delta_l0c_addr1 = (__cc__ void *)get_imm(addrL0C[s1_delta_c1]*1024);
-		__cc__ void *s_delta_l0c_addr2 = (__cc__ void *)get_imm(addrL0C[s1_delta_c2]*1024);
-		__cc__ void *s_delta_l0c_addr3 = (__cc__ void *)get_imm(addrL0C[s1_delta_c3]*1024);
-		__cc__ void *s_delta_l0c_addr4 = (__cc__ void *)get_imm(addrL0C[s1_delta_c4]*1024);
-
-		__cc__ void *out_l0c_addr1 = (__cc__ void *)get_imm(addrL0C[out1_c]*1024);
-		__cc__ void *out_l0c_addr2 = (__cc__ void *)get_imm(addrL0C[out1_c]*1024 + 32*32*4);
-		__cc__ void *out_l0c_addr3 = (__cc__ void *)get_imm(addrL0C[out1_c]*1024 + 32*32*4*2);
-		__cc__ void *out_l0c_addr4 = (__cc__ void *)get_imm(addrL0C[out1_c]*1024 + 32*32*4*3);
-
-		kdaImp.mmad_acc<32,32,32>(out_l0c_addr1, mqk_l0a_addr, y_l0b_addr1);
-		kdaImp.mmad_acc<32,32,32>(out_l0c_addr2, mqk_l0a_addr, y_l0b_addr2);
-		kdaImp.mmad_acc<32,32,32>(out_l0c_addr3, mqk_l0a_addr, y_l0b_addr3);
-		kdaImp.mmad_acc<32,32,32>(out_l0c_addr4, mqk_l0a_addr, y_l0b_addr4);
-
-		kdaImp.mmad<128,32,32>(s_delta_l0c_addr1, kr_l0a_addr, y_l0b_addr1);
-		kdaImp.mmad<128,32,32>(s_delta_l0c_addr2, kr_l0a_addr, y_l0b_addr2);
-		kdaImp.mmad<128,32,32>(s_delta_l0c_addr3, kr_l0a_addr, y_l0b_addr3);
-		kdaImp.mmad<128,32,32>(s_delta_l0c_addr4, kr_l0a_addr, y_l0b_addr4);
+		this->template mmad_acc<32, 32, 32>(out_l0c_1, mqk_l0a, y_l0b_1);
+		this->template mmad_acc<32, 32, 32>(out_l0c_2, mqk_l0a, y_l0b_2);
+		this->template mmad_acc<32, 32, 32>(out_l0c_3, mqk_l0a, y_l0b_3);
+		this->template mmad_acc<32, 32, 32>(out_l0c_4, mqk_l0a, y_l0b_4);
+		this->template mmad<128, 32, 32>(s_delta_l0c_1, kr_l0a, y_l0b_1);
+		this->template mmad<128, 32, 32>(s_delta_l0c_2, kr_l0a, y_l0b_2);
+		this->template mmad<128, 32, 32>(s_delta_l0c_3, kr_l0a, y_l0b_3);
+		this->template mmad<128, 32, 32>(s_delta_l0c_4, kr_l0a, y_l0b_4);
 	}
 	__aicore__ inline void matmul_kdki(int loop_id, uint32_t kdki_c, uint32_t kdki_a, uint32_t kdki_b) {
-		__ca__ void *kd_l0a_addr1 = (__ca__ void *)get_imm(addrL0A[kdki_a]*1024);
-		__ca__ void *kd_l0a_addr2 = (__ca__ void *)get_imm(addrL0A[kdki_a]*1024 + 32*128*2);
-		__ca__ void *kd2_l0a_addr1 = (__ca__ void *)get_imm(addrL0A[kdki_a]*1024 + 2*32*128*2);
-		__ca__ void *kd2_l0a_addr2 = (__ca__ void *)get_imm(addrL0A[kdki_a]*1024 + 2*32*128*2 + 16*128*2);
-		__cb__ void *ki1_l0b_addr1 = (__cb__ void *)get_imm(addrL0B[kdki_b]*1024);
-		__cb__ void *ki2_l0b_addr1 = (__cb__ void *)get_imm(addrL0B[kdki_b]*1024 + 16*128*2);
-		__cb__ void *ki1_l0b_addr2 = (__cb__ void *)get_imm(addrL0B[kdki_b]*1024 + 32*128*2);
-		__cb__ void *ki2_l0b_addr2 = (__cb__ void *)get_imm(addrL0B[kdki_b]*1024 + 16*128*2 + 32*128*2);
+		auto kd_l0a_1 = L0a<bfloat16_t>(addrL0A[kdki_a]*l0_addr_unit);
+		auto kd_l0a_2 = L0a<bfloat16_t>(addrL0A[kdki_a]*l0_addr_unit + 32*128*2);
+		auto kd2_l0a_1 = L0a<bfloat16_t>(addrL0A[kdki_a]*l0_addr_unit + 2*32*128*2);
+		auto kd2_l0a_2 = L0a<bfloat16_t>(addrL0A[kdki_a]*l0_addr_unit + 2*32*128*2 + 16*128*2);
+		auto ki1_l0b_1 = L0b<bfloat16_t>(addrL0B[kdki_b]*l0_addr_unit);
+		auto ki2_l0b_1 = L0b<bfloat16_t>(addrL0B[kdki_b]*l0_addr_unit + 16*128*2);
+		auto ki1_l0b_2 = L0b<bfloat16_t>(addrL0B[kdki_b]*l0_addr_unit + 32*128*2);
+		auto ki2_l0b_2 = L0b<bfloat16_t>(addrL0B[kdki_b]*l0_addr_unit + 16*128*2 + 32*128*2);
+		auto kdki1_l0c_1 = L0c<float>(addrL0C[kdki_c]*l0_addr_unit);
+		auto kdki1_l0c_2 = L0c<float>(addrL0C[kdki_c]*l0_addr_unit + 32*16*4);
+		auto kdki2_l0c_1 = L0c<float>(addrL0C[kdki_c]*l0_addr_unit + 64*16*4 + 16*16*4);
+		auto kdki2_l0c_2 = L0c<float>(addrL0C[kdki_c]*l0_addr_unit + 64*16*4 + 16*16*4*3);
 
-		__cc__ void *kdki1_l0c_addr1 = (__cc__ void *)get_imm(addrL0C[kdki_c]*1024);
-		__cc__ void *kdki1_l0c_addr2 = (__cc__ void *)get_imm(addrL0C[kdki_c]*1024 + 32*16*4);
-		__cc__ void *kdki2_l0c_addr1 = (__cc__ void *)get_imm(addrL0C[kdki_c]*1024 + 64*16*4 + 16*16*4*1);
-		__cc__ void *kdki2_l0c_addr2 = (__cc__ void *)get_imm(addrL0C[kdki_c]*1024 + 64*16*4 + 16*16*4*3);
-
-		kdaImp.mmad<32,128,16>(kdki1_l0c_addr1, kd_l0a_addr1, ki1_l0b_addr1);
-		kdaImp.mmad<32,128,16>(kdki1_l0c_addr2, kd_l0a_addr2, ki1_l0b_addr2);
-		// kdaImp.mmad<32,128,16>(kdki1_l0c_addr2, kd_l0a_addr2, ki1_l0b_addr1);
-		kdaImp.mmad<16,128,16>(kdki2_l0c_addr1, kd2_l0a_addr1, ki2_l0b_addr1);
-		kdaImp.mmad<16,128,16>(kdki2_l0c_addr2, kd2_l0a_addr2, ki2_l0b_addr2);
-		// kdaImp.mmad<16,128,16>(kdki2_l0c_addr2, kd2_l0a_addr2, ki2_l0b_addr1);
-
+		this->template mmad<32, 128, 16>(kdki1_l0c_1, kd_l0a_1, ki1_l0b_1);
+		this->template mmad<32, 128, 16>(kdki1_l0c_2, kd_l0a_2, ki1_l0b_2);
+		this->template mmad<16, 128, 16>(kdki2_l0c_1, kd2_l0a_1, ki2_l0b_1);
+		this->template mmad<16, 128, 16>(kdki2_l0c_2, kd2_l0a_2, ki2_l0b_2);
 	}
 	__aicore__ inline void matmul_qdki(int loop_id, uint32_t qdki_c, uint32_t qdki_a, uint32_t qdki_b) {
 		matmul_kdki(loop_id, qdki_c, qdki_a, qdki_b);
@@ -846,30 +289,14 @@ public:
 		matmul_iter_out1(loop_id, out2_c, s2_delta_c1, s2_delta_c2, s2_delta_c3, s2_delta_c4, iter_out2_a, iter_out2_b, qds2_c);
 	}
 	__aicore__ inline void matmul_kds_qds1(int loop_id, uint32_t kds1_c, uint32_t qds1_c, uint32_t kds_qds1_a, uint32_t kds_qds1_b) {
-		__ca__ void *kd_l0a_addr = (__ca__ void *)get_imm(addrL0A[kds_qds1_a]*1024);
-		__ca__ void *qd_l0a_addr = (__ca__ void *)get_imm(addrL0A[kds_qds1_a]*1024 + 32*128*2);
-		__cb__ void *s_l0b_addr = (__cb__ void *)get_imm(addrL0B[kds_qds1_b]*1024);
+		auto kd_l0a = L0a<bfloat16_t>(addrL0A[kds_qds1_a]*l0_addr_unit);
+		auto qd_l0a = L0a<bfloat16_t>(addrL0A[kds_qds1_a]*l0_addr_unit + 32*128*2);
+		auto s_l0b = L0b<bfloat16_t>(addrL0B[kds_qds1_b]*l0_addr_unit);
 
-		__cc__ void *kds_l0c_addr = (__cc__ void *)get_imm(addrL0C[kds1_c]*1024);
-		__cc__ void *qds_l0c_addr = (__cc__ void *)get_imm(addrL0C[qds1_c]*1024);
-
-		// pipe_barrier(PIPE_ALL);
-		// for(volatile uint64_t i = 0; i < 1000*1000*100; i ++);
-		// pipe_barrier(PIPE_ALL);
-
-		kdaImp.mmad<32,128,128>(kds_l0c_addr, kd_l0a_addr, s_l0b_addr);
-		kdaImp.mmad<32,128,128>(qds_l0c_addr, qd_l0a_addr, s_l0b_addr);
-
-		// // debug
-		// pipe_barrier(PIPE_ALL);
-		// if(kdaImp.arrive_cnt == 0) {
-		// 	// for(int i = 0; i < 32*128; i ++) ((__ubuf__ uint16_t *)(g_ub[id]))[i] = 0;
-		// 	//ub_gm_single<32,128,2>(tmp_gm, k_ub[id]);
-		// 	kdaImp.l0c_gm_f32<32,128>(kdaImp.tmp_gm, kds_l0c_addr);
-		// 	//ub_gm_single<1,32,4>(tmp_gm, dt_ub[id]);
-		// }
-		// kdaImp.arrive_cnt ++;
-		// pipe_barrier(PIPE_ALL);
+		this->template mmad<32, 128, 128>(
+			L0c<float>(addrL0C[kds1_c]*l0_addr_unit), kd_l0a, s_l0b);
+		this->template mmad<32, 128, 128>(
+			L0c<float>(addrL0C[qds1_c]*l0_addr_unit), qd_l0a, s_l0b);
 	}
 	__aicore__ inline void matmul_y1_auto_unroll_id_1(int loop_id, uint32_t y1_c_auto_unroll_id_1, uint32_t y1_a_auto_unroll_id_1, uint32_t y1_b_auto_unroll_id_1) {
 		matmul_y1(loop_id, y1_c_auto_unroll_id_1, y1_a_auto_unroll_id_1, y1_b_auto_unroll_id_1);
@@ -896,182 +323,136 @@ public:
 		matmul_kds_qds1(loop_id, kds1_c_auto_unroll_id_1, qds1_c_auto_unroll_id_1, kds_qds1_a_auto_unroll_id_1, kds_qds1_b_auto_unroll_id_1);
 	}
 	__aicore__ inline void l1_to_ub_akk(int loop_id, uint32_t akk_nz_ub, uint32_t mm) {
-		__ubuf__ void *nz_ub = (__ubuf__ void*)get_imm(addrUB[akk_nz_ub]*512);
-		__cbuf__ void *m0 = (__cbuf__ void*)get_imm(addrL1[mm]*1024);
-		__cbuf__ void *m1 = (__cbuf__ void*)get_imm(addrL1[mm]*1024 + 32*32*2);
-		kdaImp.l1_ub<0, 1024, 2>(nz_ub, m0);
-		kdaImp.l1_ub<1, 1024, 2>(nz_ub, m1);
+		this->template copy_l1_to_ub<0, 1024, 2>(Ub<float>(addrUB[akk_nz_ub]*ub_addr_unit), L1b<float>(addrL1[mm]*l1_addr_unit));
+		this->template copy_l1_to_ub<1, 1024, 2>(Ub<float>(addrUB[akk_nz_ub]*ub_addr_unit), L1b<float>(addrL1[mm]*l1_addr_unit + 32*32*2));
 }
 	__aicore__ inline void l1_to_l0ab_y1(int loop_id, uint32_t y1_a, uint32_t y1_b, uint32_t mm, uint32_t v_kds1) {
-		__cbuf__ void *m1_addr = (__cbuf__ void *)get_imm(addrL1[mm]*1024);
-		__cbuf__ void *v_kds1_addr = (__cbuf__ void *)get_imm(addrL1[v_kds1]*1024);
+		auto m1 = L1b<bfloat16_t>(addrL1[mm]*l1_addr_unit);
+		auto v_kds = L1b<bfloat16_t>(addrL1[v_kds1]*l1_addr_unit);
+		auto m_l0a = L0a<bfloat16_t>(addrL0A[y1_a]*l0_addr_unit);
+		auto v_kds_l0b = L0b<bfloat16_t>(addrL0B[y1_b]*l0_addr_unit);
 
-		__ca__ void *m_l0a_addr = (__ca__ void *)get_imm(addrL0A[y1_a]*1024);
-		__cb__ void *v_kds_l0b_addr = (__cb__ void *)get_imm(addrL0B[y1_b]*1024);
-
-		kdaImp.l1_l0a<32,32,0>(m1_addr, m_l0a_addr);
-		kdaImp.l1_l0b_transpose<32,128,0>(v_kds1_addr, v_kds_l0b_addr);
+		this->template copy_l1_to_l0a<32, 32, 0>(m1, m_l0a);
+		this->template copy_l1_to_l0b_transpose<32, 128, 0>(v_kds, v_kds_l0b);
 	}
 	__aicore__ inline void l1_to_l0ab_iter_out1(int loop_id, uint32_t iter_out1_a, uint32_t iter_out1_b, uint32_t kr, uint32_t mqk, uint32_t y1) {
-		__cbuf__ void *kr1_addr = (__cbuf__ void *)get_imm(addrL1[kr]*1024);
-		__cbuf__ void *mqk1_addr = (__cbuf__ void *)get_imm(addrL1[mqk]*1024);
-		__cbuf__ void *y1_addr1 = (__cbuf__ void *)get_imm(addrL1[y1]*1024);
-		__cbuf__ void *y1_addr2 = (__cbuf__ void *)get_imm(addrL1[y1]*1024 + 32*32*2);
-		__cbuf__ void *y1_addr3 = (__cbuf__ void *)get_imm(addrL1[y1]*1024 + 32*32*2*2);
-		__cbuf__ void *y1_addr4 = (__cbuf__ void *)get_imm(addrL1[y1]*1024 + 32*32*2*3);
+		auto kr1 = L1b<bfloat16_t>(addrL1[kr]*l1_addr_unit);
+		auto mqk1 = L1b<bfloat16_t>(addrL1[mqk]*l1_addr_unit);
+		auto y1_1 = L1b<bfloat16_t>(addrL1[y1]*l1_addr_unit);
+		auto y1_2 = L1b<bfloat16_t>(addrL1[y1]*l1_addr_unit + 32*32*2);
+		auto y1_3 = L1b<bfloat16_t>(addrL1[y1]*l1_addr_unit + 32*32*2*2);
+		auto y1_4 = L1b<bfloat16_t>(addrL1[y1]*l1_addr_unit + 32*32*2*3);
+		auto kr_l0a = L0a<bfloat16_t>(addrL0A[iter_out1_a]*l0_addr_unit);
+		auto mqk_l0a = L0a<bfloat16_t>(addrL0A[iter_out1_a]*l0_addr_unit + 32*128*2);
+		auto y_l0b_1 = L0b<bfloat16_t>(addrL0B[iter_out1_b]*l0_addr_unit);
+		auto y_l0b_2 = L0b<bfloat16_t>(addrL0B[iter_out1_b]*l0_addr_unit + 32*32*2);
+		auto y_l0b_3 = L0b<bfloat16_t>(addrL0B[iter_out1_b]*l0_addr_unit + 32*32*2*2);
+		auto y_l0b_4 = L0b<bfloat16_t>(addrL0B[iter_out1_b]*l0_addr_unit + 32*32*2*3);
 
-		__ca__ void *kr_l0a_addr = (__ca__ void *)get_imm(addrL0A[iter_out1_a]*1024);
-		__ca__ void *mqk_l0a_addr = (__ca__ void *)get_imm(addrL0A[iter_out1_a]*1024 + 32*128*2);
-		__cb__ void *y_l0b_addr1 = (__cb__ void *)get_imm(addrL0B[iter_out1_b]*1024);
-		__cb__ void *y_l0b_addr2 = (__cb__ void *)get_imm(addrL0B[iter_out1_b]*1024 + 32*32*2);
-		__cb__ void *y_l0b_addr3 = (__cb__ void *)get_imm(addrL0B[iter_out1_b]*1024 + 32*32*2*2);
-		__cb__ void *y_l0b_addr4 = (__cb__ void *)get_imm(addrL0B[iter_out1_b]*1024 + 32*32*2*3);
-
-		kdaImp.l1_l0a_transpose<32,128,0>(kr1_addr, kr_l0a_addr);
-		kdaImp.l1_l0a<32,32,0>(mqk1_addr, mqk_l0a_addr);
-		kdaImp.l1_l0b_transpose<32,32,0>(y1_addr1, y_l0b_addr1);
-		kdaImp.l1_l0b_transpose<32,32,0>(y1_addr2, y_l0b_addr2);
-		kdaImp.l1_l0b_transpose<32,32,0>(y1_addr3, y_l0b_addr3);
-		kdaImp.l1_l0b_transpose<32,32,0>(y1_addr4, y_l0b_addr4);
+		this->template copy_l1_to_l0a_transpose<32, 128, 0>(kr1, kr_l0a);
+		this->template copy_l1_to_l0a<32, 32, 0>(mqk1, mqk_l0a);
+		this->template copy_l1_to_l0b_transpose<32, 32, 0>(y1_1, y_l0b_1);
+		this->template copy_l1_to_l0b_transpose<32, 32, 0>(y1_2, y_l0b_2);
+		this->template copy_l1_to_l0b_transpose<32, 32, 0>(y1_3, y_l0b_3);
+		this->template copy_l1_to_l0b_transpose<32, 32, 0>(y1_4, y_l0b_4);
 	}
 	__aicore__ inline void l1_to_l0ab_kdki(int loop_id, uint32_t kdki_a, uint32_t kdki_b, uint32_t kd, uint32_t kd2, uint32_t ki) {
-		__cbuf__ void *kd_addr1 = (__cbuf__ void *)get_imm(addrL1[kd]*1024);
-		__cbuf__ void *kd_addr2 = (__cbuf__ void *)get_imm(addrL1[kd]*1024 + 32*128*2);
-		__cbuf__ void *kd2_addr1 = (__cbuf__ void *)get_imm(addrL1[kd2]*1024);
-		__cbuf__ void *kd2_addr2 = (__cbuf__ void *)get_imm(addrL1[kd2]*1024 + 16*128*2);
-		__cbuf__ void *ki1_addr1 = (__cbuf__ void *)get_imm(addrL1[ki]*1024);
-		__cbuf__ void *ki2_addr1 = (__cbuf__ void *)get_imm(addrL1[ki]*1024 + 16*16*2);
-		__cbuf__ void *ki1_addr2 = (__cbuf__ void *)get_imm(addrL1[ki]*1024 + 32*128*2);
-		__cbuf__ void *ki2_addr2 = (__cbuf__ void *)get_imm(addrL1[ki]*1024 + 16*16*2 + 32*128*2);
+		auto kd_1 = L1b<bfloat16_t>(addrL1[kd]*l1_addr_unit);
+		auto kd_2 = L1b<bfloat16_t>(addrL1[kd]*l1_addr_unit + 32*128*2);
+		auto kd2_1 = L1b<bfloat16_t>(addrL1[kd2]*l1_addr_unit);
+		auto kd2_2 = L1b<bfloat16_t>(addrL1[kd2]*l1_addr_unit + 16*128*2);
+		auto ki1_1 = L1b<bfloat16_t>(addrL1[ki]*l1_addr_unit);
+		auto ki2_1 = L1b<bfloat16_t>(addrL1[ki]*l1_addr_unit + 16*16*2);
+		auto ki1_2 = L1b<bfloat16_t>(addrL1[ki]*l1_addr_unit + 32*128*2);
+		auto ki2_2 = L1b<bfloat16_t>(addrL1[ki]*l1_addr_unit + 16*16*2 + 32*128*2);
+		auto kd_l0a_1 = L0a<bfloat16_t>(addrL0A[kdki_a]*l0_addr_unit);
+		auto kd_l0a_2 = L0a<bfloat16_t>(addrL0A[kdki_a]*l0_addr_unit + 32*128*2);
+		auto kd2_l0a_1 = L0a<bfloat16_t>(addrL0A[kdki_a]*l0_addr_unit + 2*32*128*2);
+		auto kd2_l0a_2 = L0a<bfloat16_t>(addrL0A[kdki_a]*l0_addr_unit + 2*32*128*2 + 16*128*2);
+		auto ki1_l0b_1 = L0b<bfloat16_t>(addrL0B[kdki_b]*l0_addr_unit);
+		auto ki2_l0b_1 = L0b<bfloat16_t>(addrL0B[kdki_b]*l0_addr_unit + 16*128*2);
+		auto ki1_l0b_2 = L0b<bfloat16_t>(addrL0B[kdki_b]*l0_addr_unit + 32*128*2);
+		auto ki2_l0b_2 = L0b<bfloat16_t>(addrL0B[kdki_b]*l0_addr_unit + 16*128*2 + 32*128*2);
 
-		__ca__ void *kd_l0a_addr1 = (__ca__ void *)get_imm(addrL0A[kdki_a]*1024);
-		__ca__ void *kd_l0a_addr2 = (__ca__ void *)get_imm(addrL0A[kdki_a]*1024 + 32*128*2);
-		__ca__ void *kd2_l0a_addr1 = (__ca__ void *)get_imm(addrL0A[kdki_a]*1024 + 2*32*128*2);
-		__ca__ void *kd2_l0a_addr2 = (__ca__ void *)get_imm(addrL0A[kdki_a]*1024 + 2*32*128*2 + 16*128*2);
-		__cb__ void *ki1_l0b_addr1 = (__cb__ void *)get_imm(addrL0B[kdki_b]*1024);
-		__cb__ void *ki2_l0b_addr1 = (__cb__ void *)get_imm(addrL0B[kdki_b]*1024 + 16*128*2);
-		__cb__ void *ki1_l0b_addr2 = (__cb__ void *)get_imm(addrL0B[kdki_b]*1024 + 32*128*2);
-		__cb__ void *ki2_l0b_addr2 = (__cb__ void *)get_imm(addrL0B[kdki_b]*1024 + 16*128*2 + 32*128*2);
-
-		kdaImp.l1_l0a<32,128,0>(kd_addr1, kd_l0a_addr1);
-		kdaImp.l1_l0a<32,128,0>(kd_addr2, kd_l0a_addr2);
-		kdaImp.l1_l0a<16,128,0>(kd2_addr1, kd2_l0a_addr1);
-		kdaImp.l1_l0a<16,128,0>(kd2_addr2, kd2_l0a_addr2);
-		kdaImp.l1_l0b<16,128,16>(ki1_addr1, ki1_l0b_addr1);
-		kdaImp.l1_l0b<16,128,16>(ki2_addr1, ki2_l0b_addr1);
-		kdaImp.l1_l0b<16,128,16>(ki1_addr2, ki1_l0b_addr2);
-		kdaImp.l1_l0b<16,128,16>(ki2_addr2, ki2_l0b_addr2);
+		this->template copy_l1_to_l0a<32, 128, 0>(kd_1, kd_l0a_1);
+		this->template copy_l1_to_l0a<32, 128, 0>(kd_2, kd_l0a_2);
+		this->template copy_l1_to_l0a<16, 128, 0>(kd2_1, kd2_l0a_1);
+		this->template copy_l1_to_l0a<16, 128, 0>(kd2_2, kd2_l0a_2);
+		this->template copy_l1_to_l0b<16, 128, 16>(ki1_1, ki1_l0b_1);
+		this->template copy_l1_to_l0b<16, 128, 16>(ki2_1, ki2_l0b_1);
+		this->template copy_l1_to_l0b<16, 128, 16>(ki1_2, ki1_l0b_2);
+		this->template copy_l1_to_l0b<16, 128, 16>(ki2_2, ki2_l0b_2);
 	}
 	__aicore__ inline void l1_to_l0ab_qdki(int loop_id, uint32_t qdki_a, uint32_t qdki_b, uint32_t qd, uint32_t qd2, uint32_t ki) {
-		// __cbuf__ void *qd_addr1 = (__cbuf__ void *)get_imm(addrL1[qd]*1024);
-		// __cbuf__ void *qd_addr2 = (__cbuf__ void *)get_imm(addrL1[qd]*1024 + 32*128*2);
-		// __cbuf__ void *qd2_addr1 = (__cbuf__ void *)get_imm(addrL1[qd2]*1024);
-		// __cbuf__ void *qd2_addr2 = (__cbuf__ void *)get_imm(addrL1[qd2]*1024 + 16*128*2);
-		// __cbuf__ void *ki1_addr1 = (__cbuf__ void *)get_imm(addrL1[ki]*1024);
-		// __cbuf__ void *ki2_addr1 = (__cbuf__ void *)get_imm(addrL1[ki]*1024 + 16*16*2);
-		// __cbuf__ void *ki1_addr2 = (__cbuf__ void *)get_imm(addrL1[ki]*1024 + 32*128*2);
-		// __cbuf__ void *ki2_addr2 = (__cbuf__ void *)get_imm(addrL1[ki]*1024 + 16*16*2 + 32*128*2);
-
-		// __ca__ void *qd_l0a_addr1 = (__ca__ void *)get_imm(addrL0A[qdki_a]*1024);
-		// __ca__ void *qd_l0a_addr2 = (__ca__ void *)get_imm(addrL0A[qdki_a]*1024 + 32*128*2);
-		// __ca__ void *qd2_l0a_addr1 = (__ca__ void *)get_imm(addrL0A[qdki_a]*1024 + 2*32*128*2);
-		// __ca__ void *qd2_l0a_addr2 = (__ca__ void *)get_imm(addrL0A[qdki_a]*1024 + 2*32*128*2 + 16*128*2);
-		// __cb__ void *ki1_l0b_addr1 = (__cb__ void *)get_imm(addrL0B[qdki_b]*1024);
-		// __cb__ void *ki2_l0b_addr1 = (__cb__ void *)get_imm(addrL0B[qdki_b]*1024 + 16*128*2);
-		// __cb__ void *ki1_l0b_addr2 = (__cb__ void *)get_imm(addrL0B[qdki_b]*1024 + 32*128*2);
-		// __cb__ void *ki2_l0b_addr2 = (__cb__ void *)get_imm(addrL0B[qdki_b]*1024 + 16*128*2 + 32*128*2);
-
-		// kdaImp.l1_l0a<32,128,0>(qd_addr1, qd_l0a_addr1);
-		// kdaImp.l1_l0a<32,128,0>(qd_addr2, qd_l0a_addr2);
-		// kdaImp.l1_l0a<16,128,0>(qd2_addr1, qd2_l0a_addr1);
-		// kdaImp.l1_l0a<16,128,0>(qd2_addr2, qd2_l0a_addr2);
-		// kdaImp.l1_l0b<16,128,16>(ki1_addr1, ki1_l0b_addr1);
-		// kdaImp.l1_l0b<16,128,16>(ki2_addr1, ki2_l0b_addr1);
-		// kdaImp.l1_l0b<16,128,16>(ki1_addr2, ki1_l0b_addr2);
-		// kdaImp.l1_l0b<16,128,16>(ki2_addr2, ki2_l0b_addr2);
 		l1_to_l0ab_kdki(loop_id, qdki_a, qdki_b, qd, qd2, ki);
 	}
 	__aicore__ inline void l1_to_l0ab_kds_qds2(int loop_id, uint32_t kds_qds2_a, uint32_t kds_qds2_b, uint32_t kd, uint32_t qd, uint32_t s2) {
-		__cbuf__ void *kd_addr2 = (__cbuf__ void *)get_imm(addrL1[kd]*1024 + 32*128*2);
-		__cbuf__ void *qd_addr2 = (__cbuf__ void *)get_imm(addrL1[qd]*1024 + 32*128*2);
-		__cbuf__ void *s_addr2 = (__cbuf__ void *)get_imm(addrL1[s2]*1024);
+		auto kd_2 = L1b<bfloat16_t>(addrL1[kd]*l1_addr_unit + 32*128*2);
+		auto qd_2 = L1b<bfloat16_t>(addrL1[qd]*l1_addr_unit + 32*128*2);
+		auto s_2 = L1b<bfloat16_t>(addrL1[s2]*l1_addr_unit);
+		auto kd_l0a = L0a<bfloat16_t>(addrL0A[kds_qds2_a]*l0_addr_unit);
+		auto qd_l0a = L0a<bfloat16_t>(addrL0A[kds_qds2_a]*l0_addr_unit + 32*128*2);
+		auto s_l0b = L0b<bfloat16_t>(addrL0B[kds_qds2_b]*l0_addr_unit);
 
-		__ca__ void *kd_l0a_addr = (__ca__ void *)get_imm(addrL0A[kds_qds2_a]*1024);
-		__ca__ void *qd_l0a_addr = (__ca__ void *)get_imm(addrL0A[kds_qds2_a]*1024 + 32*128*2);
-		__cb__ void *s_l0b_addr = (__cb__ void *)get_imm(addrL0B[kds_qds2_b]*1024);
-
-		kdaImp.l1_l0a<32,128,0>(kd_addr2, kd_l0a_addr);
-		kdaImp.l1_l0a<32,128,0>(qd_addr2, qd_l0a_addr);
-		kdaImp.l1_l0b_transpose<128,128,0>(s_addr2, s_l0b_addr);
+		this->template copy_l1_to_l0a<32, 128, 0>(kd_2, kd_l0a);
+		this->template copy_l1_to_l0a<32, 128, 0>(qd_2, qd_l0a);
+		this->template copy_l1_to_l0b_transpose<128, 128, 0>(s_2, s_l0b);
 	}
 	__aicore__ inline void l1_to_ub_gamma(int loop_id, uint32_t gamma_ub, uint32_t beta2_ub, uint32_t gamma, uint32_t beta) {
-		__ubuf__ void *gamma_ub_addr = (__ubuf__ void *)get_imm(addrUB[gamma_ub]*512);
-		__ubuf__ void *beta_ub_addr = (__ubuf__ void *)get_imm(addrUB[beta2_ub]*512);
+		auto gamma_ub_view = Ub<float>(addrUB[gamma_ub]*ub_addr_unit);
+		auto beta_ub_view = Ub<float>(addrUB[beta2_ub]*ub_addr_unit);
+		auto gamma_view = L1b<float>(addrL1[gamma]*l1_addr_unit);
+		auto beta_view = L1b<float>(addrL1[beta]*l1_addr_unit);
 
-		__cbuf__ void *gamma_addr = (__cbuf__ void *)get_imm(addrL1[gamma]*1024);
-		__cbuf__ void *beta_addr = (__cbuf__ void *)get_imm(addrL1[beta]*1024);
-
-		kdaImp.l1_ub<0, 256, 4>(gamma_ub_addr, gamma_addr);
-		kdaImp.l1_ub<0, 64, 4>(beta_ub_addr, beta_addr);
-		kdaImp.l1_ub<1, 256, 4>(gamma_ub_addr, gamma_addr);
-		kdaImp.l1_ub<1, 64, 4>(beta_ub_addr, beta_addr);
+		this->template copy_l1_to_ub<0, 256, 4>(gamma_ub_view, gamma_view);
+		this->template copy_l1_to_ub<0, 64, 4>(beta_ub_view, beta_view);
+		this->template copy_l1_to_ub<1, 256, 4>(gamma_ub_view, gamma_view);
+		this->template copy_l1_to_ub<1, 64, 4>(beta_ub_view, beta_view);
 	}
 	__aicore__ inline void l1_to_l0ab_y2(int loop_id, uint32_t y2_a, uint32_t y2_b, uint32_t mm, uint32_t v_kds2) {
-		__cbuf__ void *m2_addr = (__cbuf__ void *)get_imm(addrL1[mm]*1024 + 32*32*2);
-		//__cbuf__ void *m2_addr = (__cbuf__ void *)get_imm(addrL1[mm]*1024);
-		__cbuf__ void *v_kds2_addr = (__cbuf__ void *)get_imm(addrL1[v_kds2]*1024);
+		auto m2 = L1b<bfloat16_t>(addrL1[mm]*l1_addr_unit + 32*32*2);
+		auto v_kds = L1b<bfloat16_t>(addrL1[v_kds2]*l1_addr_unit);
+		auto m_l0a = L0a<bfloat16_t>(addrL0A[y2_a]*l0_addr_unit);
+		auto v_kds_l0b = L0b<bfloat16_t>(addrL0B[y2_b]*l0_addr_unit);
 
-		__ca__ void *m_l0a_addr = (__ca__ void *)get_imm(addrL0A[y2_a]*1024);
-		__cb__ void *v_kds_l0b_addr = (__cb__ void *)get_imm(addrL0B[y2_b]*1024);
-
-		kdaImp.l1_l0a<32,32,0>(m2_addr, m_l0a_addr);
-		kdaImp.l1_l0b_transpose<32,128,0>(v_kds2_addr, v_kds_l0b_addr);
+		this->template copy_l1_to_l0a<32, 32, 0>(m2, m_l0a);
+		this->template copy_l1_to_l0b_transpose<32, 128, 0>(v_kds, v_kds_l0b);
 	}
 	__aicore__ inline void l1_to_l0ab_iter_out2(int loop_id, uint32_t iter_out2_a, uint32_t iter_out2_b, uint32_t kr, uint32_t mqk, uint32_t y2) {
-		__cbuf__ void *kr2_addr = (__cbuf__ void *)get_imm(addrL1[kr]*1024 + 32*128*2);
-		__cbuf__ void *mqk2_addr = (__cbuf__ void *)get_imm(addrL1[mqk]*1024 + 32*32*2);
-		__cbuf__ void *y2_addr1 = (__cbuf__ void *)get_imm(addrL1[y2]*1024);
-		__cbuf__ void *y2_addr2 = (__cbuf__ void *)get_imm(addrL1[y2]*1024 + 32*32*2);
-		__cbuf__ void *y2_addr3 = (__cbuf__ void *)get_imm(addrL1[y2]*1024 + 32*32*2*2);
-		__cbuf__ void *y2_addr4 = (__cbuf__ void *)get_imm(addrL1[y2]*1024 + 32*32*2*3);
+		auto kr2 = L1b<bfloat16_t>(addrL1[kr]*l1_addr_unit + 32*128*2);
+		auto mqk2 = L1b<bfloat16_t>(addrL1[mqk]*l1_addr_unit + 32*32*2);
+		auto y2_1 = L1b<bfloat16_t>(addrL1[y2]*l1_addr_unit);
+		auto y2_2 = L1b<bfloat16_t>(addrL1[y2]*l1_addr_unit + 32*32*2);
+		auto y2_3 = L1b<bfloat16_t>(addrL1[y2]*l1_addr_unit + 32*32*2*2);
+		auto y2_4 = L1b<bfloat16_t>(addrL1[y2]*l1_addr_unit + 32*32*2*3);
+		auto kr_l0a = L0a<bfloat16_t>(addrL0A[iter_out2_a]*l0_addr_unit);
+		auto mqk_l0a = L0a<bfloat16_t>(addrL0A[iter_out2_a]*l0_addr_unit + 32*128*2);
+		auto y_l0b_1 = L0b<bfloat16_t>(addrL0B[iter_out2_b]*l0_addr_unit);
+		auto y_l0b_2 = L0b<bfloat16_t>(addrL0B[iter_out2_b]*l0_addr_unit + 32*32*2);
+		auto y_l0b_3 = L0b<bfloat16_t>(addrL0B[iter_out2_b]*l0_addr_unit + 32*32*2*2);
+		auto y_l0b_4 = L0b<bfloat16_t>(addrL0B[iter_out2_b]*l0_addr_unit + 32*32*2*3);
 
-		__ca__ void *kr_l0a_addr = (__ca__ void *)get_imm(addrL0A[iter_out2_a]*1024);
-		__ca__ void *mqk_l0a_addr = (__ca__ void *)get_imm(addrL0A[iter_out2_a]*1024 + 32*128*2);
-		__cb__ void *y_l0b_addr1 = (__cb__ void *)get_imm(addrL0B[iter_out2_b]*1024);
-		__cb__ void *y_l0b_addr2 = (__cb__ void *)get_imm(addrL0B[iter_out2_b]*1024 + 32*32*2);
-		__cb__ void *y_l0b_addr3 = (__cb__ void *)get_imm(addrL0B[iter_out2_b]*1024 + 32*32*2*2);
-		__cb__ void *y_l0b_addr4 = (__cb__ void *)get_imm(addrL0B[iter_out2_b]*1024 + 32*32*2*3);
-
-		kdaImp.l1_l0a_transpose<32,128,0>(kr2_addr, kr_l0a_addr);
-		kdaImp.l1_l0a<32,32,0>(mqk2_addr, mqk_l0a_addr);
-		kdaImp.l1_l0b_transpose<32,32,0>(y2_addr1, y_l0b_addr1);
-		kdaImp.l1_l0b_transpose<32,32,0>(y2_addr2, y_l0b_addr2);
-		kdaImp.l1_l0b_transpose<32,32,0>(y2_addr3, y_l0b_addr3);
-		kdaImp.l1_l0b_transpose<32,32,0>(y2_addr4, y_l0b_addr4);
+		this->template copy_l1_to_l0a_transpose<32, 128, 0>(kr2, kr_l0a);
+		this->template copy_l1_to_l0a<32, 32, 0>(mqk2, mqk_l0a);
+		this->template copy_l1_to_l0b_transpose<32, 32, 0>(y2_1, y_l0b_1);
+		this->template copy_l1_to_l0b_transpose<32, 32, 0>(y2_2, y_l0b_2);
+		this->template copy_l1_to_l0b_transpose<32, 32, 0>(y2_3, y_l0b_3);
+		this->template copy_l1_to_l0b_transpose<32, 32, 0>(y2_4, y_l0b_4);
 	}
 	__aicore__ inline void l1_to_l0ab_kds_qds1(int loop_id, uint32_t kds_qds1_a, uint32_t kds_qds1_b, uint32_t kd, uint32_t qd, uint32_t s1) {
-		__cbuf__ void *kd_addr1 = (__cbuf__ void *)get_imm(addrL1[kd]*1024);
-		__cbuf__ void *qd_addr1 = (__cbuf__ void *)get_imm(addrL1[qd]*1024);
-		__cbuf__ void *s_addr1 = (__cbuf__ void *)get_imm(addrL1[s1]*1024);
+		auto kd_1 = L1b<bfloat16_t>(addrL1[kd]*l1_addr_unit);
+		auto qd_1 = L1b<bfloat16_t>(addrL1[qd]*l1_addr_unit);
+		auto s_1 = L1b<bfloat16_t>(addrL1[s1]*l1_addr_unit);
+		auto kd_l0a = L0a<bfloat16_t>(addrL0A[kds_qds1_a]*l0_addr_unit);
+		auto qd_l0a = L0a<bfloat16_t>(addrL0A[kds_qds1_a]*l0_addr_unit + 32*128*2);
+		auto s_l0b = L0b<bfloat16_t>(addrL0B[kds_qds1_b]*l0_addr_unit);
 
-		__ca__ void *kd_l0a_addr = (__ca__ void *)get_imm(addrL0A[kds_qds1_a]*1024);
-		__ca__ void *qd_l0a_addr = (__ca__ void *)get_imm(addrL0A[kds_qds1_a]*1024 + 32*128*2);
-		__cb__ void *s_l0b_addr = (__cb__ void *)get_imm(addrL0B[kds_qds1_b]*1024);
-
-		// pipe_barrier(PIPE_ALL);
-		// for(volatile uint64_t i = 0; i < 1000*1000*100; i ++);
-		// pipe_barrier(PIPE_ALL);
-
-		kdaImp.l1_l0a<32,128,0>(kd_addr1, kd_l0a_addr);
-		kdaImp.l1_l0a<32,128,0>(qd_addr1, qd_l0a_addr);
-		kdaImp.l1_l0b_transpose<128,128,0>(s_addr1, s_l0b_addr);
+		this->template copy_l1_to_l0a<32, 128, 0>(kd_1, kd_l0a);
+		this->template copy_l1_to_l0a<32, 128, 0>(qd_1, qd_l0a);
+		this->template copy_l1_to_l0b_transpose<128, 128, 0>(s_1, s_l0b);
 	}
 	__aicore__ inline void l1_to_ub_akk_auto_unroll_id_1(int loop_id, uint32_t akk_nz_ub_auto_unroll_id_1, uint32_t mm_auto_unroll_id_1) {
-		__ubuf__ void *nz_ub = (__ubuf__ void*)get_imm(addrUB[akk_nz_ub_auto_unroll_id_1]*512);
-		__cbuf__ void *m0 = (__cbuf__ void*)get_imm(addrL1[mm_auto_unroll_id_1]*1024);
-		__cbuf__ void *m1 = (__cbuf__ void*)get_imm(addrL1[mm_auto_unroll_id_1]*1024 + 32*32*2);
-		kdaImp.l1_ub<0, 1024, 2>(nz_ub, m0);
-		kdaImp.l1_ub<1, 1024, 2>(nz_ub, m1);
+		l1_to_ub_akk(loop_id, akk_nz_ub_auto_unroll_id_1, mm_auto_unroll_id_1);
 }
 	__aicore__ inline void l1_to_l0ab_y1_auto_unroll_id_1(int loop_id, uint32_t y1_a_auto_unroll_id_1, uint32_t y1_b_auto_unroll_id_1, uint32_t mm_auto_unroll_id_1, uint32_t v_kds1_auto_unroll_id_1) {
 		l1_to_l0ab_y1(loop_id, y1_a_auto_unroll_id_1, y1_b_auto_unroll_id_1, mm_auto_unroll_id_1, v_kds1_auto_unroll_id_1);
@@ -1101,25 +482,23 @@ public:
 		l1_to_l0ab_kds_qds1(loop_id, kds_qds1_a_auto_unroll_id_1, kds_qds1_b_auto_unroll_id_1, kd_auto_unroll_id_1, qd_auto_unroll_id_1, s1_auto_unroll_id_1);
 	}
 	__aicore__ inline void l0c_to_l1_y1(int loop_id, uint32_t y1, uint32_t y1_c) {
-		__cc__ void *y1_l0c_addr = (__cc__ void *)get_imm(addrL0C[y1_c]*1024);
-		__cbuf__ void *y1_l1_addr = (__cbuf__ void *)get_imm(addrL1[y1]*1024);
-
-		kdaImp.l0c_l1_bf16<32,128>(y1_l1_addr, y1_l0c_addr);
+		this->template copy_l0c_to_l1_bf16<32, 128>(
+			L1b<bfloat16_t>(addrL1[y1]*l1_addr_unit),
+			L0c<float>(addrL0C[y1_c]*l0_addr_unit));
 	}
 	__aicore__ inline void l0c_to_gm_v_new1(int loop_id, uint32_t y1_c) {
 		__cc__ void *src = (__cc__ void*)get_imm(addrL0C[y1_c]*1024);
 		uint64_t row = 128 * (uint64_t)loop_id + 0;
-		__gm__ void *gm = (__gm__ void *)((__gm__ bfloat16_t *)kdaImp.v_new_gm + row * 128);
+		__gm__ void *gm = (__gm__ void *)((__gm__ bfloat16_t *)v_new_gm + row * 128);
 		copy_matrix_cc_to_gm((__gm__ bfloat16_t *)gm, (__cc__ float *)src,
 			0, 128, 32, 128, 32, 0, 0, 0,
 			(uint64_t)QuantMode_t::F322BF16, 0, false, true,
 			0, 0, false, false, 0, false, false, false, false, false, false);
 }
 	__aicore__ inline void l0c_to_ub_1_iter1(int loop_id, uint32_t s1_delta_ub1, uint32_t s1_delta_c1) {
-		__cc__ void *s_delta_l0c_addr1 = (__cc__ void *)get_imm(addrL0C[s1_delta_c1]*1024);
-		__ubuf__ void *s_delta_ub_addr1 = (__ubuf__ void *)get_imm(addrUB[s1_delta_ub1]*512);
-
-		kdaImp.l0c_ub_f32<false,128,32>(s_delta_ub_addr1, s_delta_l0c_addr1);
+		this->template copy_l0c_to_ub_f32<false, 128, 32>(
+			Ub<float>(addrUB[s1_delta_ub1]*ub_addr_unit),
+			L0c<float>(addrL0C[s1_delta_c1]*l0_addr_unit));
 	}
 	__aicore__ inline void l0c_to_ub_2_iter1(int loop_id, uint32_t s1_delta_ub2, uint32_t s1_delta_c2) {
 		l0c_to_ub_1_iter1(loop_id, s1_delta_ub2, s1_delta_c2);
@@ -1137,11 +516,9 @@ public:
 		l0c_to_ub_kdki(loop_id, qdki_ub, qdki_c);
 	}
 	__aicore__ inline void l0c_to_ub_kdki(int loop_id, uint32_t kdki_ub, uint32_t kdki_c) {
-		__cc__ void *kdki_l0c_addr = (__cc__ void *)get_imm(addrL0C[kdki_c]*1024);
-		
-		__ubuf__ void *kdki_ub_addr = (__ubuf__ void *)get_imm(addrUB[kdki_ub]*512);
-
-		kdaImp.l0c_ub_f32<false,64,32>(kdki_ub_addr, kdki_l0c_addr);
+		this->template copy_l0c_to_ub_f32<false, 64, 32>(
+			Ub<float>(addrUB[kdki_ub]*ub_addr_unit),
+			L0c<float>(addrL0C[kdki_c]*l0_addr_unit));
 	}
 	__aicore__ inline void l0c_to_ub_kds_qds2(int loop_id, uint32_t kds2_ub, uint32_t kds2_c) {
 		l0c_to_ub_kds1(loop_id, kds2_ub, kds2_c);
@@ -1152,7 +529,7 @@ public:
 	__aicore__ inline void l0c_to_gm_v_new2(int loop_id, uint32_t y2_c) {
 		__cc__ void *src = (__cc__ void*)get_imm(addrL0C[y2_c]*1024);
 		uint64_t row = 128 * (uint64_t)loop_id + 32;
-		__gm__ void *gm = (__gm__ void *)((__gm__ bfloat16_t *)kdaImp.v_new_gm + row * 128);
+		__gm__ void *gm = (__gm__ void *)((__gm__ bfloat16_t *)v_new_gm + row * 128);
 		copy_matrix_cc_to_gm((__gm__ bfloat16_t *)gm, (__cc__ float *)src,
 			0, 128, 32, 128, 32, 0, 0, 0,
 			(uint64_t)QuantMode_t::F322BF16, 0, false, true,
@@ -1174,13 +551,11 @@ public:
 		l0c_to_ub_out1(loop_id, out2_ub, out2_c);
 	}
 	__aicore__ inline void l0c_to_ub_kds1(int loop_id, uint32_t kds1_ub, uint32_t kds1_c) {
-		__cc__ void *kds_l0c_addr1 = (__cc__ void *)get_imm(addrL0C[kds1_c]*1024);
-		__cc__ void *kds_l0c_addr2 = (__cc__ void *)get_imm(addrL0C[kds1_c]*1024 + 16*16*4);
-		__ubuf__ void *kds_ub_addr = (__ubuf__ void *)get_imm(addrUB[kds1_ub]*512);
-
-		kdaImp.l0c_ub_bf16<true,0,32,128>(kds_ub_addr, kds_l0c_addr1);
-		kdaImp.l0c_ub_bf16<true,1,32,128>(kds_ub_addr, kds_l0c_addr2);
-		// kdaImp.l0c_ub_f32<false,16,128>(kds_ub_addr, kds_l0c_addr1);
+		auto kds_ub = Ub<bfloat16_t>(addrUB[kds1_ub]*ub_addr_unit);
+		this->template copy_l0c_to_ub_bf16<true, 0, 32, 128>(
+			kds_ub, L0c<float>(addrL0C[kds1_c]*l0_addr_unit));
+		this->template copy_l0c_to_ub_bf16<true, 1, 32, 128>(
+			kds_ub, L0c<float>(addrL0C[kds1_c]*l0_addr_unit + 16*16*4));
 	}
 	__aicore__ inline void l0c_to_l1_y1_auto_unroll_id_1(int loop_id, uint32_t y1_auto_unroll_id_1, uint32_t y1_c_auto_unroll_id_1) {
 		l0c_to_l1_y1(loop_id, y1_auto_unroll_id_1, y1_c_auto_unroll_id_1);
@@ -1188,7 +563,7 @@ public:
 	__aicore__ inline void l0c_to_gm_v_new1_auto_unroll_id_1(int loop_id, uint32_t y1_c_auto_unroll_id_1) {
 		__cc__ void *src = (__cc__ void*)get_imm(addrL0C[y1_c_auto_unroll_id_1]*1024);
 		uint64_t row = 128 * (uint64_t)loop_id + 64;
-		__gm__ void *gm = (__gm__ void *)((__gm__ bfloat16_t *)kdaImp.v_new_gm + row * 128);
+		__gm__ void *gm = (__gm__ void *)((__gm__ bfloat16_t *)v_new_gm + row * 128);
 		copy_matrix_cc_to_gm((__gm__ bfloat16_t *)gm, (__cc__ float *)src,
 			0, 128, 32, 128, 32, 0, 0, 0,
 			(uint64_t)QuantMode_t::F322BF16, 0, false, true,
@@ -1224,7 +599,7 @@ public:
 	__aicore__ inline void l0c_to_gm_v_new2_auto_unroll_id_1(int loop_id, uint32_t y2_c_auto_unroll_id_1) {
 		__cc__ void *src = (__cc__ void*)get_imm(addrL0C[y2_c_auto_unroll_id_1]*1024);
 		uint64_t row = 128 * (uint64_t)loop_id + 96;
-		__gm__ void *gm = (__gm__ void *)((__gm__ bfloat16_t *)kdaImp.v_new_gm + row * 128);
+		__gm__ void *gm = (__gm__ void *)((__gm__ bfloat16_t *)v_new_gm + row * 128);
 		copy_matrix_cc_to_gm((__gm__ bfloat16_t *)gm, (__cc__ float *)src,
 			0, 128, 32, 128, 32, 0, 0, 0,
 			(uint64_t)QuantMode_t::F322BF16, 0, false, true,
@@ -2947,9 +2322,8 @@ __aicore__ inline void RunScheduledAic(uint64_t N, uint64_t scale, uint64_t gate
                             __gm__ void *q, __gm__ void *k, __gm__ void *v, __gm__ void *g, __gm__ void *beta, __gm__ void *dt,
                             __gm__ void *o, __gm__ void *tmp, __gm__ void *aqk, __gm__ void *akk, __gm__ void *gk, __gm__ void *qg, __gm__ void *kg, __gm__ void *v_new, __gm__ void *h)
 {
-    Kernel kda;
-    kda.kdaImp.tmp_gm = tmp;
-    kda.kdaImp.v_new_gm = (__gm__ void *)((__gm__ bfloat16_t *)v_new + N*128*128*get_block_idx());
-    kda.kdaImp.Init();
+    KernelExport kda;
+    kda.v_new_gm = (__gm__ void *)((__gm__ bfloat16_t *)v_new + N*128*128*get_block_idx());
+    kda.Init();
     kda.Process(N);
 }
