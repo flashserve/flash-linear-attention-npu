@@ -57,7 +57,9 @@ required Code Owners review 保证每个 PR 至少获得一名 Code Owner approv
 | `/code-review` | 调用 Skill 检视最新提交并发布行评，同一版本已发布过则跳过。 |
 | `/commit-solved` | 立即复查行评解决人和审批状态，不调用模型，也不会自动解决讨论。 |
 
-也可在 **Actions** 中选择 `main` 并填写 PR 编号。**FLA Operator Review** 默认预览，勾选 `publish` 后发布。**Code Owner Approval** 仅复查合入条件，系统每小时也会自动复查。
+仓库管理员按[行评 Webhook 配置教程](review-thread-webhook.md)启用接收器后，每次解决或重新打开机器人行评都会自动触发 **Code Owner Approval**，无需评论命令。复查只更新合入状态，不调用模型或 NPU CI。请等待当前 PR 最新一次复查完成，连续操作以 GitHub 的最新讨论状态为准。
+
+系统保留每小时自动复查。也可在 **Actions** 中选择 `main` 并填写 PR 编号。**Code Owner Approval** 仅复查合入条件，**FLA Operator Review** 默认预览，勾选 `publish` 后发布。
 
 #### 如何处理同一个 PR 中的两条不同意见
 
@@ -66,9 +68,9 @@ required Code Owners review 保证每个 PR 至少获得一名 Code Owner approv
 | 意见一，采纳 | 修改代码、补测并推送。在原行评下回复提交链接和测试结果，`@` Committer 复查。 | 检查修改和测试结果，确认修复后点击「已解决」。 |
 | 意见二，不采纳 | 在原行评下说明理由，附代码或测试依据，`@` Committer 确认。 | 核实依据，认可后点击「已解决」。 |
 | 仍有异议 | 按反馈修改代码或补充说明，再次通知 Committer。 | 说明还需补充什么，保留讨论。 |
-| 两条均已确认 | 查看 `Code Owner Approval` 状态。需要立即刷新时，由名单内用户评论 `/commit-solved`。 | 按原流程审批，确认所有合入条件满足后再合并。 |
+| 两条均已确认 | 查看最新提交的 `Code Owner Approval` 状态。自动复查异常时，名单内用户可评论 `/commit-solved` 补查。 | 按原流程审批，确认所有合入条件满足后再合并。 |
 
-只有目标分支的 5 位全仓负责人点击「已解决」才有效。其他人误点后，请重新打开讨论。全部行评确认后，仍须满足两人审批等合入条件。NPU CI 可并行运行。
+[GitHub 允许 PR 作者及目标仓有写权限的人解决讨论](https://docs.github.com/en/pull-requests/how-tos/review-pull-requests/commenting-on-a-pull-request#resolving-conversations)。页面会折叠讨论并记录实际点击人。FLA 门禁逐条核对 `isResolved` 和 `resolvedBy`，只有目标分支的 5 位全仓负责人中任一人确认才计入。普通作者自行解决后仍为 `pending`，请重新打开讨论，由全仓负责人复查并点击「已解决」。全部行评确认后，仍须满足两人审批等合入条件。NPU CI 可并行运行。
 
 ## ABI 兼容性
 

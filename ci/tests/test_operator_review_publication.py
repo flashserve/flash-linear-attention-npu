@@ -199,6 +199,7 @@ async function run(login, body, issue = {number:17, state:'open', pull_request:{
         self.assertIn("code-review", status["description"])
         self.assertEqual(path, "/pulls/17/reviews")
         self.assertIn("<!-- fla-threads:1 -->", payload["body"])
+        self.assertIn("Webhook", payload["body"])
         self.assertIn("`/commit-solved`", payload["body"])
         self.assertNotIn("启动 NPU CI", payload["body"])
         self.assertEqual(len(payload["comments"]), 1)
@@ -214,7 +215,7 @@ async function run(login, body, issue = {number:17, state:'open', pull_request:{
         self.assertIn("<!-- fla-threads:0 -->", payload["body"])
         self.assertNotIn("comments", payload)
 
-    def test_manual_and_hourly_merge_checks_use_the_published_review(self):
+    def test_dispatched_and_hourly_merge_checks_use_the_published_review(self):
         review.report()
         # Pass the actual publication marker to the gate, with a newer PR head.
         script = r"""
@@ -235,6 +236,11 @@ const github = {
       getContent: async ({ref}) => {
         assert.equal(ref, pr.base.ref);
         return {data: {type: 'file', content: ownerFile}};
+      },
+      getCombinedStatusForRef: async ({ref}) => {
+        assert.equal(ref, pr.head.sha);
+        const statuses = previous ? [{...previous, state: previous.state.toLowerCase()}] : [];
+        return {data: {statuses}};
       },
       createCommitStatus: async value => { status = value; },
     },
@@ -266,8 +272,14 @@ async function check(eventName, login, expected) {
 }
 (async () => {
   await check('workflow_dispatch', null, 'pending');
+  assert.match(status.description, /未解决 1 条/);
   await check('workflow_dispatch', 'pr-author', 'pending');
-  await check('schedule', 'ENSLEY0304', 'success');
+  assert.match(status.description, /1 条已解决但解决人非全仓 Code Owner/);
+  await check('workflow_dispatch', 'pr-author', undefined); // redelivery
+  await check('workflow_dispatch', null, 'pending'); // reopen
+  await check('workflow_dispatch', 'ENSLEY0304', 'success');
+  await check('workflow_dispatch', null, 'pending'); // reopen after success
+  await check('schedule', 'ENSLEY0304', 'success'); // missed delivery
   await check('schedule', 'ENSLEY0304', undefined); // unchanged
   await check('schedule', null, 'pending'); // reopened
   await assert.rejects(check('workflow_dispatch', 'missing', 'failure'));
@@ -285,6 +297,7 @@ async function check(eventName, login, expected) {
   }
   for (const ref of ['v26.9.1', 'v26.10.99', 'v27.1.0-rc', 'dev']) {
     pr.base.ref = ref;
+    previous = undefined;
     await check('schedule', null, undefined);
     await check('workflow_dispatch', null, 'success'); // approval policy still applies
   }
