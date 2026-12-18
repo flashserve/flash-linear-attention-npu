@@ -142,7 +142,6 @@ aclnnStatus aclnnChunkFwdO(
   - 变长模式仅支持 `B = 1`
 - Torch 公开接口的 `use_exp2` 和 `output_layout` 默认值分别为 `False` 和 `"BNSD"`。
 - A5/A6 上使用 `BSND/TND` 输出且满足 BF16、`K=V=128`、`chunkSize=64`、`HV/HK in [1,16]` 时，`useExp2=true/false` 均走优化实现。
-- A6 优化路径按 `(chunk, hv)` 分核。任务数 `numChunks * HV`、chunk 编号和 GM 元素偏移均使用 INT64。各张量的元素数及偏移须在 INT64 范围内，例如 `h` 要求 `numChunks * HV * 128 * 128 <= 2^63 - 1`（此处 numChunks 为所有 batch 的 chunk 总数）。实际规模还受设备内存和搬运参数限制。
 - 非 exp2 的 `BNSD/NTD` 输出继续走兼容实现；`useExp2=true` 和 `stateVFirst=true` 仅支持上述 A5/A6 优化实现。
 
 ### 4.2 形状约束（强约束）

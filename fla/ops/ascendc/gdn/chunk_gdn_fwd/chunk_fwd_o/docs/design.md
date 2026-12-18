@@ -209,7 +209,6 @@ Host 的 `chunkNum` 和 `vNumHead` 均为 `int64_t`。两侧从 task 到 chunk �
 | `op_kernel/chunk_fwd_o_tiling_key.h`、`chunk_fwd_o.cpp` | A6 的可选 key 使用 MIX_AIC_1_1，task type 与 host key 一致；`__NPU_ARCH__==9201` 走显式 arch92 入口 |
 | 新 `op_kernel/arch92/chunk_fwd_o_{common,cube,vector}.h` | UB/L1 地址、按 hv 计算的 QK/QH/AV、整 tile Fixpipe、S1/S3/S5 VF（S3 两次 VF）、五组跨核语义 flag 和本地 HardEvent 生命周期 |
 | `tests/atk/chunk_fwd_o/` 及 Torch 调用 | 对齐 CPU/DUT 的 E、输出布局与 dtype，增加 A6 组合、尾块和跨工作项复用回归 |
-| `python3 tests/pta/check_a6_head_packs.py`（从算子目录运行） | A6 上逐 head 独立调用，再与整包输出逐元素零容差比较。覆盖核组切分同一 hk、跨 hk 包、单/双 head 尾包、槽位回绕和变长空序列。该检查仅验证调度一致性 |
 
 
 ### 兼容路径差异
