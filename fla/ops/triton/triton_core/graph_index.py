@@ -10,6 +10,7 @@ import triton.language as tl
 @triton.jit
 def _prepare_chunk_indices_static_kernel(
     cu_seqlens,
+    cu_stride,
     chunk_indices,
     chunk_offsets,
     N: tl.constexpr,
@@ -19,8 +20,8 @@ def _prepare_chunk_indices_static_kernel(
     acc = 0
     tl.store(chunk_offsets + 0, acc)
     for i_n in range(N):
-        bos = tl.load(cu_seqlens + i_n).to(tl.int32)
-        eos = tl.load(cu_seqlens + i_n + 1).to(tl.int32)
+        bos = tl.load(cu_seqlens + i_n * cu_stride).to(tl.int32)
+        eos = tl.load(cu_seqlens + (i_n + 1) * cu_stride).to(tl.int32)
         length = eos - bos
         n_chunks = (length + CHUNK_SIZE - 1) // CHUNK_SIZE
         for i_t in range(n_chunks):
@@ -42,10 +43,12 @@ def prepare_chunk_indices_static_fast(
 ) -> tuple[torch.LongTensor, torch.LongTensor]:
     """Single-launch device-side replacement for ``prepare_chunk_indices_static``."""
     n_seqs = int(cu_seqlens.shape[0]) - 1
+    cu_stride = int(cu_seqlens.stride(0))
     chunk_indices = torch.empty((nt_max, 2), dtype=cu_seqlens.dtype, device=cu_seqlens.device)
     chunk_offsets = torch.empty((n_seqs + 1,), dtype=cu_seqlens.dtype, device=cu_seqlens.device)
     _prepare_chunk_indices_static_kernel[(1,)](
         cu_seqlens=cu_seqlens,
+        cu_stride=cu_stride,
         chunk_indices=chunk_indices,
         chunk_offsets=chunk_offsets,
         N=n_seqs,

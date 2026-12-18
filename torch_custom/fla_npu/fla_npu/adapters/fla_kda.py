@@ -33,6 +33,7 @@ from .recurrent_kda import (
 )
 
 _ORIGINAL_CHUNK_FUNCTION: Optional[type] = None
+_INSTALLED_RECURRENT_ADAPTER: bool = False
 _CALL_COUNTS: "collections.Counter[str]" = collections.Counter()
 
 
@@ -736,7 +737,7 @@ class FlaNpuChunkKDAFunction(torch.autograd.Function):
         return o_ret, out[1]
 
     @staticmethod
-    def backward(ctx, do: torch.Tensor, dht: Optional[torch.Tensor]):
+    def backward(ctx, do: Optional[torch.Tensor], dht: Optional[torch.Tensor]):
         mode = getattr(ctx, "_mode", "graph")
         if mode == "graph":
             from fla.ops.common.gate import fused_beta_sigmoid_bwd
@@ -748,7 +749,10 @@ class FlaNpuChunkKDAFunction(torch.autograd.Function):
                 A_log, dt_bias, Aqk, Akk, w, u, qg, kg, v_new, h,
                 initial_state, cu_seqlens, chunk_indices, chunk_offsets,
             ) = ctx.saved_tensors
-            do_in = do.float() if getattr(ctx, "promote_fp32", False) else do
+            if do is None:
+                do_in = torch.zeros_like(v)
+            else:
+                do_in = do.float() if getattr(ctx, "promote_fp32", False) else do
             dq, dk, dv, db, dg, dh0, dA, dbias = chunk_kda_bwd(
                 q=q,
                 k=k,
@@ -831,7 +835,7 @@ class FlaNpuChunkKDAFunction(torch.autograd.Function):
             ci_host = _canonical_chunk_indices(cu_host, chunk_size)
             initial_state = expand_h0(initial_state_saved, context=cp_context)
 
-            do_bsnd = do.contiguous()
+            do_bsnd = torch.zeros_like(v) if do is None else do.contiguous()
             do_bnsd = _to_bnsd(do_bsnd)
             q_bnsd = q_hat if q_hat is not None else _to_bnsd(q)
             k_bnsd = k_hat if k_hat is not None else _to_bnsd(k)
@@ -1018,7 +1022,10 @@ class FlaNpuChunkKDAFunction(torch.autograd.Function):
             gk, aqk, akk, w, u, qg, kg, vn, h,
         ) = ctx.saved_tensors
         gva_fp32_expand = getattr(ctx, "gva_fp32_expand", False)
-        do_run = do.float().contiguous() if gva_fp32_expand else do.contiguous()
+        if do is None:
+            do_run = torch.zeros_like(v)
+        else:
+            do_run = do.float().contiguous() if gva_fp32_expand else do.contiguous()
         dq, dk, dv, db, dg, dh, da, dbias = ac.npu_chunk_kda_bwd(
             q if qh is None else qh,
             k if kh is None else kh,
@@ -1063,11 +1070,11 @@ class FlaNpuChunkKDAFunction(torch.autograd.Function):
 
 def install_fla_kda_adapter() -> bool:
     """Install the AscendC KDA/CP production adapter onto ``fla.ops.kda``."""
-    global _ORIGINAL_CHUNK_FUNCTION
+    global _ORIGINAL_CHUNK_FUNCTION, _INSTALLED_RECURRENT_ADAPTER
     if _ORIGINAL_CHUNK_FUNCTION is not None:
         return False
 
-    install_fla_recurrent_kda_adapter()
+    _INSTALLED_RECURRENT_ADAPTER = bool(install_fla_recurrent_kda_adapter())
     chunk_mod = importlib.import_module("fla.ops.kda.chunk")
     _ORIGINAL_CHUNK_FUNCTION = chunk_mod.ChunkKDAFunction
     chunk_mod.ChunkKDAFunction = FlaNpuChunkKDAFunction
@@ -1076,14 +1083,16 @@ def install_fla_kda_adapter() -> bool:
 
 def remove_fla_kda_adapter() -> bool:
     """Restore upstream ``fla.ops.kda.chunk.ChunkKDAFunction``."""
-    global _ORIGINAL_CHUNK_FUNCTION
+    global _ORIGINAL_CHUNK_FUNCTION, _INSTALLED_RECURRENT_ADAPTER
     if _ORIGINAL_CHUNK_FUNCTION is None:
         return False
     chunk_mod = importlib.import_module("fla.ops.kda.chunk")
     if chunk_mod.ChunkKDAFunction is FlaNpuChunkKDAFunction:
         chunk_mod.ChunkKDAFunction = _ORIGINAL_CHUNK_FUNCTION
     _ORIGINAL_CHUNK_FUNCTION = None
-    remove_fla_recurrent_kda_adapter()
+    if _INSTALLED_RECURRENT_ADAPTER:
+        remove_fla_recurrent_kda_adapter()
+        _INSTALLED_RECURRENT_ADAPTER = False
     return True
 
 
