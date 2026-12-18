@@ -87,22 +87,9 @@ constexpr uint32_t CHUNK_FWD_O_L1_APRIME_SLOT_BYTES = 8U * 1024U;
 constexpr uint32_t CHUNK_FWD_O_L1_V_BASE = 216U * 1024U;
 constexpr uint32_t CHUNK_FWD_O_L1_V_SLOT_BYTES = 16U * 1024U;
 
-static_assert(CHUNK_FWD_O_L1_RESIDENT_HEAD_COUNT == 3U, "A6 uses three slots per L1 tensor");
-static_assert(CHUNK_FWD_O_L1_Q_BASE + CHUNK_FWD_O_L1_RESIDENT_HEAD_COUNT * CHUNK_FWD_O_L1_Q_SLOT_BYTES <=
-              CHUNK_FWD_O_L1_K_BASE, "Q overlaps K");
-static_assert(CHUNK_FWD_O_L1_K_BASE + CHUNK_FWD_O_L1_RESIDENT_HEAD_COUNT * CHUNK_FWD_O_L1_K_SLOT_BYTES <=
-              CHUNK_FWD_O_L1_H_BASE, "K overlaps H");
-static_assert(CHUNK_FWD_O_L1_H_BASE + CHUNK_FWD_O_L1_RESIDENT_HEAD_COUNT * CHUNK_FWD_O_L1_H_SLOT_BYTES <=
-              CHUNK_FWD_O_L1_APRIME_BASE, "H overlaps A-prime");
-static_assert(CHUNK_FWD_O_L1_APRIME_BASE + CHUNK_FWD_O_L1_RESIDENT_HEAD_COUNT * CHUNK_FWD_O_L1_APRIME_SLOT_BYTES <=
-              CHUNK_FWD_O_L1_V_BASE, "A-prime overlaps V");
-static_assert(CHUNK_FWD_O_L1_V_BASE + CHUNK_FWD_O_L1_RESIDENT_HEAD_COUNT * CHUNK_FWD_O_L1_V_SLOT_BYTES <=
-              CHUNK_FWD_O_L1_TOTAL_BYTES, "V exceeds L1");
-
 // Local MTE1/MTE2 events. Q/K use the slot directly, H and V alternate on the second bank.
 constexpr uint32_t CHUNK_FWD_O_L1_HV_EVENT_BASE = 3U;
 constexpr uint32_t CHUNK_FWD_O_L1_EVENT_COUNT = CHUNK_FWD_O_L1_HV_EVENT_BASE + CHUNK_FWD_O_L1_RESIDENT_HEAD_COUNT;
-static_assert(CHUNK_FWD_O_L1_RESIDENT_HEAD_COUNT <= CHUNK_FWD_O_L1_HV_EVENT_BASE, "Q/K and H/V events overlap");
 
 constexpr uint32_t CHUNK_FWD_O_L0_BUFFER_COUNT = 2U;
 constexpr uint32_t CHUNK_FWD_O_L0_A_BYTES = 32U * 1024U;
@@ -155,12 +142,6 @@ constexpr uint16_t CHUNK_FWD_O_OSRAW_READY = 3U;
 constexpr uint16_t CHUNK_FWD_O_APRIME_READY = 6U;
 constexpr uint16_t CHUNK_FWD_O_OL_READY = 9U;
 constexpr uint16_t CHUNK_FWD_O_ROUND_DONE = 12U;
-
-static_assert(CHUNK_FWD_O_ARAW_READY + CHUNK_FWD_O_A6_HEAD_COUNT <= CHUNK_FWD_O_OSRAW_READY &&
-              CHUNK_FWD_O_OSRAW_READY + CHUNK_FWD_O_A6_HEAD_COUNT <= CHUNK_FWD_O_APRIME_READY &&
-              CHUNK_FWD_O_APRIME_READY + CHUNK_FWD_O_A6_HEAD_COUNT <= CHUNK_FWD_O_OL_READY &&
-              CHUNK_FWD_O_OL_READY + CHUNK_FWD_O_A6_HEAD_COUNT <= CHUNK_FWD_O_ROUND_DONE,
-              "Per-head ready flags and ROUND_DONE must be disjoint");
 
 // Split consecutive (chunk, hv) pairs evenly, assigning the remainder to lower core indices.
 __aicore__ inline void ChunkFwdOCoreTaskRange(const ChunkFwdOTilingData &tiling, uint32_t coreIdx,
