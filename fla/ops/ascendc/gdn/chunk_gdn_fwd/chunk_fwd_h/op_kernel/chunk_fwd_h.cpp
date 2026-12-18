@@ -17,6 +17,9 @@
 #include "arch22/chunk_fwd_h_cube.h"
 #include "arch22/chunk_fwd_h_vec.h"
 #include "arch22/chunk_fwd_h_utils.h"
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+#include "arch22/chunk_fwd_h_cp.h"
+#endif
 #endif
 
 #include "kernel_operator.h"
@@ -52,6 +55,14 @@ template <typename GateT, typename CompilePolicy, bool STATE_V_FIRST>
 __aicore__ inline void RunFwdHTyped(const FwdHKernelArgs &args)
 {
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+    if constexpr (CompilePolicy::STORE_FINAL && !CompilePolicy::DENSE_T16) {
+        if ASCEND_IS_AIV {
+            if (args.tiling.isVariedLen) {
+                using StateT = std::conditional_t<CompilePolicy::STATE_FP32, float, bfloat16_t>;
+                FwdHStoreEmptyStates<StateT>(args);
+            }
+        }
+    }
     if (RunFwdHGatedDispatch<GateT, CompilePolicy, STATE_V_FIRST>(args)) {
         return;
     }
@@ -142,9 +153,21 @@ __global__ __aicore__ void chunk_fwd_h(
     }
     args.tiling.coreBoundsGm = tilingData->coreTaskBounds;
     args.tiling.gatedEngine = static_cast<uint32_t>(tilingData->gatedEngine);
-    using Traits = GDN::FwdHKernelTraits<
-        D_T_G, V_DIM, USE_GK, USE_EXP2, STATE_FP32, STATE_V_FIRST, STORE_FINAL, DENSE_T16>;
-    GDN::RunFwdHTyped<typename Traits::GateT, typename Traits::CompilePolicy,
-                      Traits::STATE_V_FIRST_VALUE>(args);
+    if constexpr (V_DIM == 0) {
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+        static_assert(STATE_FP32, "A2 CP requires FP32 state");
+        args.tiling.cpSegments = static_cast<uint32_t>(tilingData->cpSegments);
+        args.tiling.cpWorkspaceOffset = static_cast<uint64_t>(tilingData->cpWorkspaceOffset);
+        using GateT = typename GDN::FwdHGateDTypeTraits<D_T_G>::type;
+        using CpPolicy = GDN::FwdHCompilePolicy<
+            USE_GK ? GDN::FwdHGateMode::KEY_GK : GDN::FwdHGateMode::SCALAR_G, USE_EXP2, STATE_FP32, true, true>;
+        GDN::RunFwdHCpArch22<GateT, CpPolicy, STATE_V_FIRST>(args);
+#endif
+    } else {
+        using Traits = GDN::FwdHKernelTraits<
+            D_T_G, V_DIM, USE_GK, USE_EXP2, STATE_FP32, STATE_V_FIRST, STORE_FINAL, DENSE_T16>;
+        GDN::RunFwdHTyped<typename Traits::GateT, typename Traits::CompilePolicy,
+                          Traits::STATE_V_FIRST_VALUE>(args);
+    }
 }
 #endif
