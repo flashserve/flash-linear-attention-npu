@@ -14,6 +14,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import numpy as np
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_DIR = REPO_ROOT / "torch_custom" / "fla_npu"
 OPS_DIR = PACKAGE_DIR / "fla_npu" / "ops" / "ascendc"
@@ -342,6 +344,40 @@ class ChunkFwdHCheckpointApiTest(unittest.TestCase):
                     checkpoint_offsets=BadTensor(dtype="torch.bool"),
                     checkpoint_state_out=object(),
                 )
+
+    def test_checkpoint_offsets_require_index_integers(self) -> None:
+        out = object()
+        for bad in (
+            [64.5],
+            [64.0],
+            np.array([64.5], dtype=np.float16),
+            np.array([64.5], dtype=np.float32),
+            np.array([64.0], dtype=np.float32),
+            np.array([64.5], dtype=np.float64),
+            [True],
+            np.array([True], dtype=np.bool_),
+            ["64"],
+            [None],
+        ):
+            with (
+                self.subTest(bad=bad),
+                self.assertRaisesRegex(TypeError, "must be integers"),
+            ):
+                self.stable._normalize_checkpoint_offsets(
+                    "npu_chunk_fwd_h", bad, out
+                )
+
+        for good in (
+            [64, 128],
+            np.array([64, 128], dtype=np.int32),
+            np.array([64, 128], dtype=np.int64),
+        ):
+            with self.subTest(good=good):
+                offsets = self.stable._normalize_checkpoint_offsets(
+                    "npu_chunk_fwd_h", good, out
+                )
+                self.assertEqual(offsets, [64, 128])
+                self.assertTrue(all(type(v) is int for v in offsets))
 
     def test_mutated_arguments_and_cpp_offline_invariants(self) -> None:
         init_src = (OPS_DIR / "__init__.py").read_text(encoding="utf-8")

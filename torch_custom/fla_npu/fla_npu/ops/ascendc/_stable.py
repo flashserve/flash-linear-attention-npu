@@ -15,6 +15,7 @@ State version after a successful call.
 from __future__ import annotations
 
 import itertools
+import operator
 import os
 import sys
 import warnings
@@ -1449,11 +1450,15 @@ def _normalize_checkpoint_offsets(op_name, checkpoint_offsets, checkpoint_state_
         )
     offsets = []
     for item in raw_vals:
-        if isinstance(item, (bool, float)):
-            raise TypeError(
-                f"{op_name}: checkpoint_offsets elements must be integers, got {type(item).__name__}."
-            )
-        offsets.append(int(item))
+        if not isinstance(item, bool):
+            try:
+                offsets.append(operator.index(item))
+                continue
+            except TypeError:
+                pass
+        raise TypeError(
+            f"{op_name}: checkpoint_offsets elements must be integers, got {type(item).__name__}."
+        )
     return offsets
 
 
