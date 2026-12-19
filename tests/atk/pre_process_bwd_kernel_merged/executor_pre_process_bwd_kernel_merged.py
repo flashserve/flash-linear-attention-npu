@@ -88,17 +88,19 @@ def build_inputs(spec: dict, device: torch.device) -> dict:
         "gk": None,
     }
     gate = str(spec.get("gate", "none"))
-    # gate="both" 用于反向用例：同时给出 g 与 gk，校验算子必须按互斥拦截（返回 ACLNN_ERR_PARAM_INVALID = 161002）。
+    # gate="both" 用于反向用例：同时给出 g 与 gk，校验算子必须按互斥拦截。
     if gate in ("g", "both"):
         gate_dtype = (torch.float32 if spec.get("g_dtype") == "fp32" else model_dtype)
         # 反向用例 neg_07：g 按 [B,Hk,T] 构造（正常 GVA 路径要求 [B,Hv,T]），必须被拦截。
         gate_heads = key_heads if str(spec.get("g_head", "Hv")) == "Hk" else value_heads
         inputs["g"] = _gate((batch, gate_heads, total_tokens), gate_dtype, device, seed + 6)
     if gate in ("gk", "both"):
-        # 反向用例 neg_08：gk 按 FP32 构造（要求与 q/k 同 dtype），必须被拦截。
-        gk_dtype = (torch.float32 if str(spec.get("gk_dtype", "model")) == "fp32" else model_dtype)
-        inputs["gk"] = _kda_gate((batch, value_heads, total_tokens, k_dim), model,
-                                 gk_dtype, device, seed + 7)
+        # Generate FP32 gates directly so the reference never rounds them through the model dtype.
+        gate_type = spec.get("gk_dtype", "model")
+        if gate_type == "model":
+            gate_type = model
+        inputs["gk"] = _kda_gate((batch, value_heads, total_tokens, k_dim), gate_type,
+                                 _orig_dtype(gate_type), device, seed + 7)
     return inputs
 
 
@@ -119,7 +121,7 @@ def _validate_outputs(outputs, spec: dict, tensors: dict) -> None:
 
 _ACLNN_CODES = {
     "ACLNN_ERR_PARAM_NULLPTR": 161001,
-    "ACLNN_ERR_PARAM_INVALID": 161002,
+    "ACLNN_ERR_INNER_NULLPTR": 561103,
 }
 
 
@@ -133,10 +135,8 @@ def _negative_expected_code(spec: dict):
         if text not in _ACLNN_CODES:
             raise RuntimeError(f"{OP_NAME}: unknown expected_return_code {text!r}")
         return _ACLNN_CODES[text]
-    # 期望码缺失时用 case_key 兜底识别反向用例（本算子的反向用例统一以 neg_ 命名，
-    # 期望码统一是 ACLNN_ERR_PARAM_INVALID = 161002）；避免依赖 ATK 传递哪些字段。
     if "neg_" in str(spec.get("case_key", "")):
-        return _ACLNN_CODES["ACLNN_ERR_PARAM_INVALID"]
+        raise ValueError(f"{OP_NAME}: negative case missing expected_return_code")
     return None
 
 
@@ -204,33 +204,21 @@ def run_npu(spec: dict, input_data: InputDataset):
                     f"{OP_NAME}: negative case {spec.get('case_key')} returned {got}, "
                     f"expected {want}: {exc}"
                 ) from exc
-            # 报文断言 1：优先检查结构化 EZ；CANN 运行时自带报文可能不含本仓 EZ 编号，
-            # 此时只告警不阻塞（返回码已在上方强校验）。
-            if re.search(r"EZ\d{4}", str(exc)) is None:
-                print(
-                    f"WARN {OP_NAME}: negative case {spec.get('case_key')} has no structured "
-                    f"EZ code; raw exception: {exc}"
-                )
-            # 报文断言 2：expected_error_msg 里写了 EZ 编号/参数名时必须出现在实际异常文本里。
-            expected_text = str(spec.get("expected_error_msg") or "")
-            ez = re.search(r"EZ(\d{4})", expected_text)
-            if ez is not None and ez.group(0) not in str(exc):
+            # Several tiling failures share the same ACLNN status. Check the cause as well.
+            expected = str(spec["expected_error_msg"])
+            detail = re.search(r"(EZ\d{4}) Parameter (\S+) of PreProcessBwdKernelMerged", expected)
+            if detail is None:
+                raise ValueError(f"{OP_NAME}: missing tiling diagnostic in {expected}") from exc
+            ez, param = detail.groups()
+            pattern = rf"{ez}\): Parameters? {re.escape(param)} of PreProcessBwdKernelMerged\b"
+            if not re.search(pattern, str(exc)):
                 raise RuntimeError(
-                    f"{OP_NAME}: negative case {spec.get('case_key')} message missing "
-                    f"{ez.group(0)}; raw exception: {exc}"
+                    f"{OP_NAME}: {spec['case_key']} expected {ez} for {param}, got {exc}"
                 ) from exc
-            for param in re.findall(r"Parameter\s+(\w+)\s+of", expected_text):
-                if f"Parameter {param} " not in str(exc):
-                    raise RuntimeError(
-                        f"{OP_NAME}: negative case {spec.get('case_key')} message missing "
-                        f"parameter name {param}; raw exception: {exc}"
-                    ) from exc
             # 返回码与声明一致：抛出与用例 expected_error_msg **完全一致**的文本，
             # 交由 ATK 的"预期失败"判定（照 tests/atk/chunk_kda_fwd 的口径）。
             print(f"NPU negative case intercepted as expected: {spec['case_key']} code={got}", flush=True)
-            raise RuntimeError(str(spec.get("expected_error_msg")
-                                   or "{} ({}): {}".format(spec["expected_return_code"], got,
-                                                           spec.get("note", ""))))
+            raise RuntimeError(expected) from exc
         raise RuntimeError(
             f"{OP_NAME}: negative case {spec.get('case_key')} unexpectedly succeeded, "
             f"expected code {want}"
