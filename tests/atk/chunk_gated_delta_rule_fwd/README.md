@@ -124,7 +124,10 @@ bash tests/atk/run_test_cpu.sh -op=chunk_gated_delta_rule_fwd -npu_device_id=0 -
 在 Ascend 950 上使用相同的 BF16 输入重复执行 chunk64 融合前向。用独立 prepare 的结果逐元素检查
 `q_hat`，覆盖两组不等长序列、尾块和 GVA。两组用例各执行指定次数，任意一次不一致时脚本返回非零。
 
+单元测试每组检查 32768 次导出。由于问题偶发，可用第二条命令增加重复次数。
+
 ```bash
+python3 -m pytest -q tests/atk/chunk_gated_delta_rule_fwd/scripts/test_q_hat.py
 python3 tests/atk/chunk_gated_delta_rule_fwd/scripts/check_q_hat.py --repeats 65536
 ```
 
