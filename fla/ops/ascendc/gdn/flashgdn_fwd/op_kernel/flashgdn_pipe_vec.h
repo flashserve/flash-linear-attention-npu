@@ -161,7 +161,7 @@ struct PrepareVec {
         }
     }
 
-    __aicore__ inline void LoadQkv(const Job &j)
+    __aicore__ inline void QueueQkv(const Job &j)
     {
         const uint32_t valid = j.valid;
         Fence<HardEvent::V_MTE2>();
@@ -181,7 +181,7 @@ struct PrepareVec {
         QueueMatrix(j.k, j.kStride, valid, Input);
         QueueMatrix(j.v, j.vStride, valid, VInput);
         QueueMatrix(j.q, j.qStride, valid, QInput);
-        Fence<HardEvent::MTE2_V>();
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
     }
 
     __aicore__ inline void CastMatrix(uint32_t offset)
@@ -255,6 +255,8 @@ struct PrepareVec {
         const uint32_t valid = j.valid;
         LoadScalar(j.g, j.gStride, GPad, valid);
         LoadScalar(j.beta, j.betaStride, BPad, valid);
+        // 短步长 g、beta 已用完 Input 暂存区。搬入本块 QKV，与前缀和重叠。
+        QueueQkv(j);
         auto prefix = Ub<float>(Prefix, 256);
         auto gpad = Ub<float>(GPad, 256);
         // LoadScalar 已等待 MTE2_V，两个槽在各级间轮转，源和目的整槽分离。
@@ -297,7 +299,7 @@ struct PrepareVec {
             Exp(Ub<float>(Residual, 32), Ub<float>(Residual, 32), 32);
         }
         PipeBarrier<PIPE_V>();
-        LoadQkv(j);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
         CastMatrix(Input);
         StoreFactor(j.rec, 0, Ub<float>(Factor, 32), valid);
         StoreFactor(j.rec, 24576, Ub<float>(Residual, 32), valid);
