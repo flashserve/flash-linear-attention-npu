@@ -1087,5 +1087,59 @@ class TestCausalConv1d(unittest.TestCase):
                     torch.npu.synchronize()
 
 
+    def _assert_update_matches_ref(self, batch, seqlen, dim, width):
+        """Run one update shape and compare both the output and the new state.
+
+        ``seqlen`` above the update window size exercises the multi-window path:
+        the kernel walks the tokens in several blocks and each block rebuilds
+        its history from the previous block, so a stale read there shows up as
+        a wrong tail token.
+        """
+        x = make_tensor((batch, seqlen, dim), start=1.0)
+        x_before = x.clone()
+        weight = make_tensor((width, dim), start=101.0)
+        bias = make_tensor((dim,), start=201.0)
+        conv_state = make_tensor((batch, width - 1, dim), start=301.0)
+        conv_state_ref = op_conv_states_to_ref(conv_state)
+
+        returned = ascendc_ops.causal_conv1d_update(
+            x, conv_state, weight, bias, activation="silu")
+        torch.npu.synchronize()
+
+        # The reference rolls conv_state in place and returns only the output.
+        expected_out = causal_conv1d_update_ref(
+            op_batch_x_to_ref(x_before),
+            conv_state_ref.clone(),
+            op_weight_to_ref(weight),
+            bias=bias.detach().cpu().float(),
+            activation="silu")
+        # The default path copies the aclnn result into ``x`` and returns it
+        # (the same contract as upstream), so the caller sees the output in x.
+        self.assertEqual(returned.data_ptr(), x.data_ptr())
+        self.assertTrue(
+            torch.allclose(
+                x.detach().cpu().float(),
+                expected_out.permute(0, 2, 1).contiguous().float(),
+                rtol=1e-1, atol=2e-1))
+        self.assertTrue(
+            torch.allclose(
+                conv_state.detach().cpu().float(),
+                ref_conv_states_to_op(conv_state_ref).float(),
+                rtol=1e-1, atol=2e-1))
+
+    def test_causal_conv1d_update_default_path_matches_ref(self):
+        """Single-window decode shape (one token per sequence is the common
+        case) and a multi-window shape that crosses the update window size."""
+        for seqlen in (3, 10):
+            with self.subTest(seqlen=seqlen):
+                self._assert_update_matches_ref(
+                    batch=2, seqlen=seqlen, dim=16, width=3)
+
+    def test_causal_conv1d_update_multi_window_tail(self):
+        """Tokens past the first window must not read the previous window's
+        output instead of its input (regression for the aliased write path)."""
+        self._assert_update_matches_ref(batch=4, seqlen=17, dim=32, width=4)
+
+
 if __name__ == "__main__":
     unittest.main()

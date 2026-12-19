@@ -17,9 +17,22 @@
 
 #include "log/log.h"
 #include "tiling_base/tiling_util.h"
+#include "tiling/platform/platform_ascendc.h"
 #include "../op_kernel/causal_conv1d_tiling_key.h"
 
 namespace optiling::causal_conv1d_host {
+
+// A6（Ascend960DT / DAV_9201）判定：仅该架构启用本轮的 host tiling 优化策略，
+// 其余版本走原 tiling 路径，避免影响 A5 等既有形态。判据与仓库其他算子一致，
+// 使用架构枚举而不是 SOC 名称字符串/平台版本枚举。
+inline bool IsAscend960DT(gert::TilingContext *context)
+{
+    if (context == nullptr || context->GetPlatformInfo() == nullptr) {
+        return false;
+    }
+    const platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
+    return platform.GetCurNpuArch() == NpuArch::DAV_9201;
+}
 
 constexpr uint32_t X_INDEX = 0;
 constexpr uint32_t WEIGHT_INDEX = 1;
