@@ -60,38 +60,6 @@ struct VectorContext {
     uint32_t zBPublishCount_[2] = {0, 0};
 };
 
-__aicore__ inline void AcquireSharedV(VectorContext &ctx)
-{
-    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ctx.sharedVFree_);
-}
-__aicore__ inline void ReleaseSharedV(VectorContext &ctx)
-{
-    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ctx.sharedVFree_);
-}
-__aicore__ inline void AcquireSharedMte2(VectorContext &ctx)
-{
-    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ctx.sharedMte2Free_);
-}
-__aicore__ inline void ReleaseSharedMte2(VectorContext &ctx)
-{
-    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(ctx.sharedMte2Free_);
-}
-__aicore__ inline void AcquireShared(VectorContext &ctx)
-{
-    AcquireSharedMte2(ctx);
-    AcquireSharedV(ctx);
-}
-__aicore__ inline void ReleaseShared(VectorContext &ctx)
-{
-    ReleaseSharedMte2(ctx);
-    ReleaseSharedV(ctx);
-}
-__aicore__ inline void OutputReady(VectorContext &ctx, uint32_t owner)
-{
-    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ctx.vToMte3_[owner]);
-    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ctx.vToMte3_[owner]);
-}
-
 __aicore__ inline void VectorInit(VectorContext &ctx, GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR gk, GM_ADDR beta,
                                   GM_ADDR h, GM_ADDR dh, GM_ADDR dAqk, GM_ADDR dqRaw, GM_ADDR qRstd, GM_ADDR dq,
                                   GM_ADDR dv, GM_ADDR kRstd, GM_ADDR dk, GM_ADDR dBeta, GM_ADDR rawG, GM_ADDR aLog,
@@ -189,7 +157,8 @@ __aicore__ inline AscendC::LocalTensor<bfloat16_t> L1Bf16(VectorContext &ctx, ui
 
 __aicore__ inline void VectorStage1(VectorContext &ctx, const FinalizeChunkInfo &chunk, int64_t head, uint32_t owner)
 {
-    AcquireShared(ctx);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ctx.sharedMte2Free_);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ctx.sharedVFree_);
     auto kUb = UbBytes(ctx, HeadBase(owner) + kHeadK).ReinterpretCast<bfloat16_t>();
     auto gkUb = UbBytes(ctx, HeadBase(owner) + kHeadG).ReinterpretCast<float>();
     auto hUb = UbBytes(ctx, kPreH).ReinterpretCast<bfloat16_t>();
@@ -230,17 +199,19 @@ __aicore__ inline void VectorStage1(VectorContext &ctx, const FinalizeChunkInfo 
         reinterpret_cast<__ubuf__ bfloat16_t *>(hUb.GetPhyAddr()),
         reinterpret_cast<__ubuf__ bfloat16_t *>(dhUb.GetPhyAddr()), static_cast<uint16_t>(chunk.validRows));
 
-    OutputReady(ctx, owner);
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ctx.vToMte3_[owner]);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ctx.vToMte3_[owner]);
     auto kEL1 = L1Bf16(ctx, 96 * 1024 + owner * KDA_FINALIZE_VECTOR_BF16_BYTES);
     AscendC::DataCopy(kEL1, kENd, 8192);
     AscendC::DataCopy(L1Bf16(ctx, 128 * 1024 + owner * KDA_FINALIZE_VECTOR_BF16_BYTES), lowNd, 8192);
 
-    ReleaseSharedV(ctx);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ctx.sharedVFree_);
 }
 
 __aicore__ inline void VectorStage3(VectorContext &ctx, const FinalizeChunkInfo &chunk, int64_t head, uint32_t owner)
 {
-    AcquireShared(ctx);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ctx.sharedMte2Free_);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ctx.sharedVFree_);
     AscendC::CrossCoreWaitFlag<KDA_FINALIZE_CROSS_MODE, PIPE_V>(KDA_FINALIZE_ZV_READY_BASE + owner);
     AscendC::CrossCoreWaitFlag<KDA_FINALIZE_CROSS_MODE, PIPE_V>(KDA_FINALIZE_ZW_READY_BASE + owner);
     auto zV = UbBytes(ctx, kZv + owner * KDA_FINALIZE_MATRIX_FP32_BYTES).ReinterpretCast<float>();
@@ -253,7 +224,7 @@ __aicore__ inline void VectorStage3(VectorContext &ctx, const FinalizeChunkInfo 
     // Prefetch Band 0's dAqk into kLocalRawD [128,144) KiB (disjoint from
     // Stage3's kZb [112,128) KiB and VectorTzaResidual [0,24) KiB) on
     // mte2ToV_[owner], NOT mte2ToV_[1]: PIPE_MTE2 is already ordered after
-    // VectorStage1's WaitFlag(mte2ToV_[owner]) via AcquireShared(MTE3_MTE2),
+    // VectorStage1's WaitFlag(mte2ToV_[owner]) via WaitFlag<MTE3_MTE2>(sharedMte2Free_),
     // whereas PIPE_V may not yet have consumed VectorStage1's mte2ToV_[1]
     // while blocked on CrossCoreWaitFlag(ZW_READY).
     auto dAqkFp32 = UbBytes(ctx, kLocalRawD).ReinterpretCast<float>();
@@ -266,7 +237,8 @@ __aicore__ inline void VectorStage3(VectorContext &ctx, const FinalizeChunkInfo 
         reinterpret_cast<__ubuf__ bfloat16_t *>(zBNd.GetPhyAddr()), reinterpret_cast<__ubuf__ float *>(zV.GetPhyAddr()),
         reinterpret_cast<__ubuf__ float *>(zW.GetPhyAddr()),
         reinterpret_cast<__ubuf__ DTYPE_BETA *>(betaUb.GetPhyAddr()), static_cast<uint16_t>(chunk.validRows));
-    OutputReady(ctx, owner);
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ctx.vToMte3_[owner]);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ctx.vToMte3_[owner]);
     auto zBL1 = L1Bf16(ctx, 160 * 1024 + owner * 2 * KDA_FINALIZE_MATRIX_BF16_BYTES);
     if (ctx.zBPublishCount_[owner] != 0U) {
         AscendC::CrossCoreWaitFlag<KDA_FINALIZE_CROSS_MODE, PIPE_MTE3>(KDA_FINALIZE_ZB_FREE_BASE + owner);
@@ -274,7 +246,7 @@ __aicore__ inline void VectorStage3(VectorContext &ctx, const FinalizeChunkInfo 
     AscendC::DataCopy(zBL1, zBNd, 2 * KDA_FINALIZE_MATRIX_ELEMS);
     AscendC::CrossCoreSetFlag<KDA_FINALIZE_CROSS_MODE, PIPE_MTE3>(KDA_FINALIZE_ZB_READY_BASE + owner);
     ++ctx.zBPublishCount_[owner];
-    ReleaseSharedV(ctx);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ctx.sharedVFree_);
 }
 
 // Each FP32 NZ plane contains 64 consecutive 32-byte row blocks.
@@ -295,7 +267,7 @@ __aicore__ inline void CopyLocalRows(AscendC::LocalTensor<float> dst, AscendC::L
 __aicore__ inline void VectorStage7(VectorContext &ctx, const FinalizeChunkInfo &chunk, int64_t head, uint32_t owner,
                                     uint32_t rowBegin)
 {
-    AcquireSharedV(ctx);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ctx.sharedVFree_);
 
     auto dAkkRaw = UbBytes(ctx, HeadBase(owner) + kHeadDg).ReinterpretCast<float>();
 
@@ -344,7 +316,8 @@ __aicore__ inline void VectorStage7(VectorContext &ctx, const FinalizeChunkInfo 
                              reinterpret_cast<__ubuf__ FinalizeLocalType *>(bkPosNd.GetPhyAddr()), chunk.validRows);
     }
 
-    OutputReady(ctx, owner);
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ctx.vToMte3_[owner]);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ctx.vToMte3_[owner]);
     auto local =
         L1Bf16(ctx, KDA_FINALIZE_LOCAL_BASE + owner * KDA_FINALIZE_LOCAL_BYTES).ReinterpretCast<FinalizeLocalType>();
     const uint16_t paddedRows = (chunk.validRows + 7U) / 8U * 8U;
@@ -357,13 +330,15 @@ __aicore__ inline void VectorStage7(VectorContext &ctx, const FinalizeChunkInfo 
     CopyLocalRows<16>(local[KDA_FINALIZE_LOCAL_Q_POS / sizeof(float)], qPosNd, rowBegin, paddedRows);
     CopyLocalRows<16>(local[KDA_FINALIZE_LOCAL_BK_POS / sizeof(float)], bkPosNd, rowBegin, paddedRows);
     AscendC::CrossCoreSetFlag<KDA_FINALIZE_CROSS_MODE, PIPE_MTE3>(KDA_FINALIZE_LOCAL_READY_BASE + owner);
-    ReleaseShared(ctx);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(ctx.sharedMte2Free_);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ctx.sharedVFree_);
 }
 
 __aicore__ inline void VectorStage5(VectorContext &ctx, const FinalizeChunkInfo &chunk, int64_t head, uint32_t owner,
                                     int64_t coreIdx, uint64_t groupGeneration, uint32_t rowBegin)
 {
-    AcquireShared(ctx);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ctx.sharedMte2Free_);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ctx.sharedVFree_);
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ctx.ownerEgress_[owner]);
     const uint32_t rows = FinalizeMin(KDA_FINALIZE_INTRA_ROWS, chunk.validRows - rowBegin);
     const uint32_t elems = rows * KDA_FINALIZE_DIM;
@@ -428,7 +403,8 @@ __aicore__ inline void VectorStage5(VectorContext &ctx, const FinalizeChunkInfo 
         reinterpret_cast<__ubuf__ bfloat16_t *>(v.GetPhyAddr()),
         reinterpret_cast<__ubuf__ DTYPE_BETA *>(beta[rowBegin].GetPhyAddr()),
         reinterpret_cast<__ubuf__ float *>(gkLast.GetPhyAddr()), ctx.tiling_->scale, static_cast<uint16_t>(rows));
-    OutputReady(ctx, owner);
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ctx.vToMte3_[owner]);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ctx.vToMte3_[owner]);
     const bool tokenMajor = ctx.tiling_->outputTokenMajor != 0U;
     const uint64_t out = FinalizeOutputOffset(*ctx.tiling_, chunk, head, rowBegin, KDA_FINALIZE_DIM, tokenMajor);
     AscendC::DataCopyPad(
@@ -559,7 +535,8 @@ __aicore__ inline void VectorStage9And11(VectorContext &ctx, const FinalizeChunk
             reinterpret_cast<__ubuf__ float *>(diagonal.GetPhyAddr()),
             reinterpret_cast<__ubuf__ bfloat16_t *>(q.GetPhyAddr()));
     }
-    OutputReady(ctx, owner);
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ctx.vToMte3_[owner]);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ctx.vToMte3_[owner]);
     const bool tokenMajor = ctx.tiling_->outputTokenMajor != 0U;
     const uint64_t out = FinalizeOutputOffset(*ctx.tiling_, chunk, head, rowBegin, KDA_FINALIZE_DIM, tokenMajor);
     const AscendC::DataCopyExtParams matrixCopy{
@@ -575,13 +552,13 @@ __aicore__ inline void VectorStage9And11(VectorContext &ctx, const FinalizeChunk
                              gateTokenMajor ? static_cast<uint32_t>((ctx.tiling_->NV - 1) * sizeof(DTYPE_BETA)) : 0U,
                              0});
     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ctx.ownerEgress_[owner]);
-    ReleaseSharedV(ctx);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ctx.sharedVFree_);
 }
 
 __aicore__ inline void VectorGate(VectorContext &ctx, const FinalizeChunkInfo &chunk, int64_t chunkTask, int64_t head,
                                   uint32_t owner)
 {
-    AcquireSharedV(ctx);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ctx.sharedVFree_);
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ctx.ownerEgress_[owner]);
 
     auto dg = UbBytes(ctx, HeadBase(owner) + kHeadDg).ReinterpretCast<float>();
@@ -603,7 +580,8 @@ __aicore__ inline void VectorGate(VectorContext &ctx, const FinalizeChunkInfo &c
         reinterpret_cast<__ubuf__ float *>(bias.GetPhyAddr()), reinterpret_cast<__ubuf__ float *>(log.GetPhyAddr()),
         reinterpret_cast<__ubuf__ float *>(da.GetPhyAddr()), reinterpret_cast<__ubuf__ float *>(db.GetPhyAddr()),
         static_cast<uint16_t>(chunk.validRows), ctx.tiling_->lowerBound);
-    OutputReady(ctx, owner);
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ctx.vToMte3_[owner]);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ctx.vToMte3_[owner]);
     const int64_t partial = head * ctx.tiling_->totalChunkNum + chunkTask;
     const bool tokenMajor = ctx.tiling_->gateOutputTokenMajor != 0U;
     const uint64_t out = FinalizeOutputOffset(*ctx.tiling_, chunk, head, 0, KDA_FINALIZE_DIM, tokenMajor);
@@ -617,38 +595,43 @@ __aicore__ inline void VectorGate(VectorContext &ctx, const FinalizeChunkInfo &c
     AscendC::DataCopy(ctx.workspace_[ctx.tiling_->dtBiasPartialOffset].ReinterpretCast<float>()[partial * 128], db,
                       128);
     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ctx.ownerEgress_[owner]);
-    ReleaseShared(ctx);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(ctx.sharedMte2Free_);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ctx.sharedVFree_);
 }
 
 __aicore__ inline void VectorDwResidual(VectorContext &ctx, uint32_t owner)
 {
-    AcquireSharedV(ctx);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ctx.sharedVFree_);
     AscendC::CrossCoreWaitFlag<KDA_FINALIZE_CROSS_MODE, PIPE_V>(KDA_FINALIZE_ZB_READY_BASE + owner);
     auto raw = UbBytes(ctx, kDwRaw).ReinterpretCast<float>();
     auto low = UbBytes(ctx, kDwLo).ReinterpretCast<bfloat16_t>();
     FinalizeDwResidualVF((__ubuf__ bfloat16_t *)low.GetPhyAddr(), (__ubuf__ float *)raw.GetPhyAddr());
-    OutputReady(ctx, owner);
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ctx.vToMte3_[owner]);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ctx.vToMte3_[owner]);
     AscendC::DataCopy(L1Bf16(ctx, kL1DwLo + owner * KDA_FINALIZE_VECTOR_BF16_BYTES), low, KDA_FINALIZE_VECTOR_ELEMS);
     AscendC::CrossCoreSetFlag<KDA_FINALIZE_CROSS_MODE, PIPE_MTE3>(KDA_FINALIZE_KE_READY_BASE + owner);
-    ReleaseShared(ctx);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(ctx.sharedMte2Free_);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ctx.sharedVFree_);
 }
 __aicore__ inline void VectorTzaResidual(VectorContext &ctx, uint32_t owner)
 {
-    AcquireSharedV(ctx);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ctx.sharedVFree_);
     AscendC::CrossCoreWaitFlag<KDA_FINALIZE_CROSS_MODE, PIPE_V>(KDA_FINALIZE_ZW_READY_BASE + owner);
     auto raw = UbBytes(ctx, kTzaRaw).ReinterpretCast<float>();
     auto low = UbBytes(ctx, kTzaLo).ReinterpretCast<bfloat16_t>();
     FinalizeResidualVF((__ubuf__ bfloat16_t *)low.GetPhyAddr(), (__ubuf__ float *)raw.GetPhyAddr(), 64);
-    OutputReady(ctx, owner);
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ctx.vToMte3_[owner]);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ctx.vToMte3_[owner]);
     AscendC::DataCopy(L1Bf16(ctx, kL1Tza + (2 * owner + 1) * KDA_FINALIZE_MATRIX_BF16_BYTES), low,
                       KDA_FINALIZE_MATRIX_ELEMS);
     AscendC::CrossCoreSetFlag<KDA_FINALIZE_CROSS_MODE, PIPE_MTE3>(KDA_FINALIZE_KE_READY_BASE + owner);
-    ReleaseSharedV(ctx);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ctx.sharedVFree_);
 }
 
 __aicore__ inline void VectorDrain(VectorContext &ctx)
 {
-    AcquireShared(ctx);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ctx.sharedMte2Free_);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ctx.sharedVFree_);
     for (uint32_t owner = 0; owner < 2; ++owner) {
         if (ctx.zBPublishCount_[owner] != 0) {
             AscendC::CrossCoreWaitFlag<KDA_FINALIZE_CROSS_MODE, PIPE_MTE3>(KDA_FINALIZE_ZB_FREE_BASE + owner);
