@@ -15,6 +15,7 @@
 #include "../../../../gdn/chunk_gdn_fwd/chunk_fwd_h/op_host/op_api/chunk_fwd_h.h"
 
 #include <initializer_list>
+#include <vector>
 
 #include "aclnn_kernels/contiguous.h"
 #include "aclnn_kernels/reshape.h"
@@ -113,6 +114,51 @@ const aclTensor *MaybeReshapeToHeadMajor4(const aclTensor *tensor, bool packed, 
 }
 
 
+bool HasEmptySequence(const aclIntArray *cu)
+{
+    for (size_t i = 1; cu != nullptr && i < cu->Size(); ++i) {
+        if ((*cu)[i] == (*cu)[i - 1]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Only token-based stages use compact offsets. FwdH needs the original IDs
+// to address initial and final states, including slots after an empty span.
+const aclIntArray *CompactOffsets(const aclIntArray *cu, aclOpExecutor *executor)
+{
+    std::vector<int64_t> offsets;
+    offsets.reserve(cu->Size());
+    offsets.push_back(0);
+    for (size_t i = 1; i < cu->Size(); ++i) {
+        if ((*cu)[i] != offsets.back()) {
+            offsets.push_back((*cu)[i]);
+        }
+    }
+    return executor->AllocIntArray(offsets.data(), offsets.size());
+}
+
+bool PrefillFinalState(const KdaFwdV2Args &args, aclOpExecutor *executor)
+{
+    // Some FwdH kernels skip empty spans entirely. Nonempty slots are
+    // overwritten by FwdH, so one copy suffices for all empty spans.
+    if (args.finalStateOut == nullptr) {
+        return true;
+    }
+    const aclTensor *source = args.initialState;
+    if (source == nullptr) {
+        const aclScalar *zero = executor->AllocScalar(0.0f);
+        const aclTensor *scalar = zero == nullptr ? nullptr : executor->ConvertToTensor(zero, DataType::DT_FLOAT);
+        if (scalar == nullptr) {
+            return false;
+        }
+        source = executor->CreateView(scalar, args.finalStateOut->GetViewShape(), scalar->GetStorageShape(),
+                                      op::Strides{0, 0, 0, 0}, 0);
+    }
+    return source != nullptr && l0op::ViewCopy(source, args.finalStateOut, executor) != nullptr;
+}
+
 } // namespace
 
 int64_t KdaFwdV2OutputMode(const KdaFwdV2Args &args)
@@ -179,6 +225,18 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
                       : MakeShape({args.batch, args.qkHeads, args.seqLen});
     };
 
+    const aclIntArray *tokenCu = args.cuSeqlens;
+    const aclIntArray *tokenIndices = args.chunkIndices;
+    if (HasEmptySequence(tokenCu)) {
+        tokenCu = CompactOffsets(tokenCu, executor);
+        // Canonical pairs were validated against the original sequence IDs.
+        // Let Prepare and Finalize derive their pairs from compact offsets.
+        tokenIndices = nullptr;
+        if (tokenCu == nullptr || !PrefillFinalState(args, executor)) {
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+    }
+
     // ---- Stage 1: ChunkKdaFwdPrepare -------------------------------------
     const aclTensor *gkCompute =
         ReuseOrAlloc(args.gkOut, valueMatrix(args.kDim), DataType::DT_FLOAT, executor);
@@ -227,8 +285,8 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
     }
 
     const auto prepareResult = l0op::ChunkKdaFwdPrepare(
-        args.q, args.k, args.v, args.g, args.beta, args.aLog, args.dtBias, args.cuSeqlens,
-        args.chunkIndices, args.layout, args.scale, chunkSize, args.epsilon,
+        args.q, args.k, args.v, args.g, args.beta, args.aLog, args.dtBias, tokenCu,
+        tokenIndices, args.layout, args.scale, chunkSize, args.epsilon,
         args.useQkL2normInKernel, args.useGateInKernel, args.useBetaSigmoidInKernel,
         args.allowNegEigval, args.safeGate, args.lowerBound, args.useExp2, gkCompute,
         aqkCompute, akkCompute,
@@ -290,7 +348,7 @@ aclnnStatus KdaFwdV2(const KdaFwdV2Args &args, aclOpExecutor *executor)
     // ---- Stage 3: ChunkKdaFwdFinalize ------------------------------------
     // Finalize 自己完成 attnOut 的布局落盘，rank-3 输入同样原生支持。
     const aclTensor *finalizeResult = l0op::ChunkKdaFwdFinalize(
-        qgScaledCompute, aqkCompute, vNewCompute, hCompute, args.cuSeqlens, args.chunkIndices,
+        qgScaledCompute, aqkCompute, vNewCompute, hCompute, tokenCu, tokenIndices,
         args.attnLayout, args.stateVFirst, args.attnOut, executor);
     if (!(finalizeResult != nullptr)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
