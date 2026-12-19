@@ -17,22 +17,53 @@
 
 #include <cstdint>
 
-enum FnExecutionPlan : int64_t {
-    FN_EXECUTION_PLAN_INVALID = 0,
-    FN_EXECUTION_PLAN_CUTBS = 1,
-    FN_EXECUTION_PLAN_CUTBSD = 2,
-};
+// UB budget shared by host tiling and kernel buffer layout. The slot counts
+// here drive both the host byte-per-element estimate and the kernel layout.
+inline constexpr int32_t kMaxWidth = 4;
+inline constexpr int32_t kElemBytes = 2;
+inline constexpr int32_t kRingSlotCnt = 5;
+// RegBase archs spend the dead currF float slot on two more output slots so a
+// token pair writes a ping-pong buffer while MTE3 drains; the measured deeper
+// input prefetch variant (3 pair buffers, 2 out slots) regressed 16-33%, see
+// docs/fn-hotloop-perf.md. Arch32 keeps the legacy 2-slot/currF layout.
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
+inline constexpr int32_t kOutSlotCnt = 4;
+inline constexpr int32_t kCalcSlotCnt = kMaxWidth + 3;
+#else
+inline constexpr int32_t kOutSlotCnt = 2;
+inline constexpr int32_t kCalcSlotCnt = kMaxWidth + 4;
+#endif
+inline constexpr int32_t kBytesPerElem = kRingSlotCnt * kElemBytes + kOutSlotCnt * kElemBytes +
+                                         kCalcSlotCnt * static_cast<int32_t>(sizeof(float));
+// Compile-time update tile stride tiers. The update hot path keeps
+// const-folded offsets, so the stride is a tiling-key dimension rather than a
+// runtime value; host caps candidates at the widest tier fitting the UB budget
+// and then selects the narrowest tier that covers the chosen tile.
+inline constexpr int32_t kUpdateStrideTierCnt = 3;
+inline constexpr int32_t kUpdateStrideTiers[kUpdateStrideTierCnt] = {4096, 5120, 8192};
 
-inline constexpr int64_t ResolveFnExecutionPlan(int64_t baseDimCnt)
+// UPDATE RegBase UB layout (arch35/arch92): rows
+//   [weight kMaxWidth | bias 1 | window W + (kMaxWidth-1) | out W]
+// all at the compile-time stride. The window holds the (kMaxWidth-1) history
+// rows followed by W token rows, so the newest tap row of token t is at
+// (kMaxWidth-1+t) and the last kMaxWidth-1 rows of the sequence sit at
+// [lastWinLen, lastWinLen+kMaxWidth-1) for the state writeback.
+// Rows x elements x 2B must fit UB per tier: 24x5120x2 = 245,760 (950),
+// 16x8192x2 = 262,144 (960).
+inline constexpr int32_t kUpdateWinTokenCnt[kUpdateStrideTierCnt] = {8, 8, 4};
+inline constexpr int32_t kUpdateFixedRowCnt = kMaxWidth + 1;
+inline constexpr int32_t kUpdateTotalRowCnt(int32_t tier)
 {
-    if (baseDimCnt <= 0) {
-        return FN_EXECUTION_PLAN_INVALID;
-    }
-    if (baseDimCnt <= 1) {
-        return FN_EXECUTION_PLAN_CUTBS;
-    }
-    return FN_EXECUTION_PLAN_CUTBSD;
+    return kUpdateFixedRowCnt + (kMaxWidth - 1) + 2 * kUpdateWinTokenCnt[tier];
 }
+// RegBase UPDATE footprint per tier: rows x stride x 2 B. The host update cap
+// must use this table instead of the FN/arch32 kBytesPerElem layout; otherwise
+// the 48 B/column RegBase tiers are under-counted by 2 B/column.
+inline constexpr int32_t kUpdateRegbaseFootprintBytes[kUpdateStrideTierCnt] = {
+    kUpdateStrideTiers[0] * kUpdateTotalRowCnt(0) * kElemBytes,
+    kUpdateStrideTiers[1] * kUpdateTotalRowCnt(1) * kElemBytes,
+    kUpdateStrideTiers[2] * kUpdateTotalRowCnt(2) * kElemBytes,
+};
 
 struct CausalConv1dTilingData {
 
@@ -86,6 +117,8 @@ struct CausalConv1dTilingData {
     int64_t hasNullBlock;
     int64_t nullBlockId;
     int64_t maxQueryLen;
+    // Appended after maxQueryLen so existing field offsets are unchanged.
+    int64_t xTokenStride;
 
 };
 #endif

@@ -14,21 +14,26 @@ BOUND_SAMPLING_SEED = 20261118
 def daily_plan(catalog, day):
     cases = catalog["cases"]
     ids = [case["id"] for case in cases]
-    if len(set(ids)) != 39 or len(ids) != 39 or not FIXED_BOUNDS.keys() <= set(ids):
-        raise ValueError("Expected the 39 model cases including the three fixed cases")
-    rng = Random(BOUND_SAMPLING_SEED)
-    sampled_ids = sorted(set(ids) - FIXED_BOUNDS.keys())
-    rng.shuffle(sampled_ids)
+    if len(set(ids)) != len(ids):
+        raise ValueError("Duplicate KDA model IDs")
     bounds = dict(FIXED_BOUNDS)
-    for group, (start, end) in enumerate(BOUND_RANGES):
-        samples = rng.sample(range(start, end + 1), 12)
-        for case_id, hundredths in zip(sampled_ids[group * 12:(group + 1) * 12], samples):
-            bounds[case_id] = hundredths / 100
+    # Reconstruct the old 39-case catalog when comparing a pre-migration Git base.
+    if len(ids) == 39 and FIXED_BOUNDS.keys() <= set(ids) and all("lower_bound" not in c for c in cases):
+        rng = Random(BOUND_SAMPLING_SEED)
+        sampled_ids = sorted(set(ids) - FIXED_BOUNDS.keys())
+        rng.shuffle(sampled_ids)
+        for group, (start, end) in enumerate(BOUND_RANGES):
+            samples = rng.sample(range(start, end + 1), 12)
+            for case_id, hundredths in zip(sampled_ids[group * 12:(group + 1) * 12], samples):
+                bounds[case_id] = hundredths / 100
     resolved = []
     for case in cases:
         case_id = case["id"]
         tensor_seed = int.from_bytes(hashlib.sha256(case_id.encode()).digest()[:4], "big")
-        resolved.append(dict(case, lower_bound=bounds[case_id], tensor_seed=tensor_seed))
+        bound = case.get("lower_bound", bounds.get(case_id))
+        if bound is None:
+            bound = -Random(tensor_seed).randint(1, 500) / 100
+        resolved.append(dict(case, lower_bound=bound, tensor_seed=tensor_seed))
     return {
         "date": day.isoformat(), "sampling_seed": BOUND_SAMPLING_SEED, "safe_gate": True,
         "head_dim": catalog["head_dim"], "cases": resolved, "cu_seqlens": catalog["cu_seqlens"],

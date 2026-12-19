@@ -6,19 +6,39 @@ Daily 用于日常验证，只发布到华为云内源镜像的 [nightly/](https
 
 | 包类型 | 调整前 | 调整后 | 触发方式 |
 | --- | --- | --- | --- |
-| Daily | GitHub Releases | 华为云镜像 `pypi/nightly/` | 每日北京时间 01:00 定时构建 |
-| Release | GitHub Releases | GitHub Releases、华为云镜像 `pypi/` | 手动选择构建，默认不构建 |
+| Daily | GitHub Releases | 华为云镜像 `pypi/nightly/`，并更新 `latest/` | 每天北京时间 00:30 定时触发，也可手动触发 |
+| Release | GitHub Releases | GitHub Releases、华为云镜像 `pypi/` | 设置版本号并开启发布开关后手动触发 |
 
-Daily 构建 main 和尚未正式发布的版本分支，当前包括 v26.10.0；覆盖 A2 / A3 / A5 与 ARM / x86。版本分支正式发布后退出 Daily，main 继续构建。
+Daily 按北京时间当天 00:15 的源码截点构建 `main` 和计划内尚未正式发布的版本分支。定时任务使用 UTC 前一天 16:30 的 Cron 表达式，手动触发沿用相同截点。Release 构建指定版本分支的最新提交。手动触发步骤和仓库变量见 [CI 发布说明](../ci/publish/README.md)。
+
+Release 可以沿用版本号重新发布。OBS 中没有同名包时直接上传，已有同名包且大小和 ETag 与本地文件一致时跳过上传，否则覆盖同名对象。上传后再次核对大小和 ETag，校验失败时任务报错。重新下载同版本包时，建议核对 GitHub Release 附件中的 `SHA256SUMS`。
+
+### 构建与回归流程
+
+ARM 和 x86 各自处理发布计划中的分支。Daily 只选 `main` 和尚未正式发布的版本分支。Release 只选 `RELEASE_VERSION` 对应的版本分支，`main` 仅提供工作流和测试脚本。
+
+每台机器优先为各分支编译回归用包，ARM 先编 A2，x86 先编 A5。每个 wheel 通过版本、架构、CPU 安装和 SHA-256 校验后立即进入 OBS 上传队列。回归用包同时进入本机的回归队列，直接安装已校验的本地文件，无需等待其他包、另一台机器、OBS 上传或镜像同步。
+
+同机的回归按分支依次用卡，期间继续编译和上传其余档位的包。Daily 按配置的星期执行模型回归，Release 每次都执行。模型回归跳过或失败时，仍会执行该平台的全量 ATK。某个包失败时，已上传的包保留，其他独立任务继续执行，最终工作流标记为失败。
 
 ```mermaid
-flowchart LR
-    D[每日定时任务] --> DB[构建 Daily 包]
-    DB --> DH[镜像 nightly 历史目录]
-    DB --> DL[镜像 latest 目录]
-    R[手动选择构建 Release] --> RB[构建 Release 包]
-    RB --> RG[GitHub Releases]
-    RB --> RH[镜像正式目录]
+flowchart TD
+    D["Daily · 定时或手动<br/>main 和尚未正式发布的版本分支"] --> P["锁定分支、提交和回归计划"]
+    R["Release · 手动<br/>仅指定版本分支"] --> P
+    P --> A["ARM · 各分支优先编译 A2<br/>再编译 A3、A5"]
+    P --> X["x86 · 各分支优先编译 A5<br/>再编译 A2、A3"]
+    A --> C["每个 wheel 在本机独立校验"]
+    X --> C
+    C -->|每个通过的包| U["上传 OBS 并核对大小和 ETag"]
+    C -->|仅通过的 A2 ARM 或 A5 x86| H["本机按分支排队<br/>锁定设备并安装该 wheel"]
+    H --> Q{"本次需要模型回归吗？"}
+    Q -->|是| M["模型回归"]
+    Q -->|否| T["全量 ATK"]
+    M -->|成功或失败| T
+    C -->|失败的包| F["记录失败并继续其他包"]
+    F --> S["按平台和分支汇总构建、上传及回归报告"]
+    U --> S
+    T --> S
 ```
 
 此前安装 Daily 需要从 GitHub Release 选择附件、下载 wheel 再安装。现在可直接用 pip 从镜像选择包、分支和日期。

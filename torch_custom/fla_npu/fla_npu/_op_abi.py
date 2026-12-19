@@ -12,18 +12,19 @@ from pathlib import Path
 
 
 TENSOR = "tensor"
+TENSOR_LIST = "tensor_list"
 INT_ARRAY = "int_array"
 ACL_SCALAR = "acl_scalar"
 
 _BASE_TYPES = {
-    "aclTensor": "aclTensor", "aclIntArray": "aclIntArray",
+    "aclTensorList": "aclTensorList", "aclTensor": "aclTensor", "aclIntArray": "aclIntArray",
     "aclScalar": "aclScalar", "aclOpExecutor": "executor",
     "aclrtStream": "stream", "void": "void", "char": "char",
     "double": "double", "float": "float", "bool": "bool",
     "uint64_t": "uint64", "int64_t": "int64",
     "uint32_t": "uint32", "int32_t": "int32",
 }
-_POINTER_KINDS = {"aclTensor*": TENSOR, "aclIntArray*": INT_ARRAY,
+_POINTER_KINDS = {"aclTensorList*": TENSOR_LIST, "aclTensor*": TENSOR, "aclIntArray*": INT_ARRAY,
                   "aclScalar*": ACL_SCALAR, "char*": "char_ptr"}
 _FUNCTION = re.compile(r"aclnnStatus\s+(aclnn\w+)\s*\((.*?)\)\s*;", re.S)
 _WORKSPACE_TAIL = ("uint64*", "executor**")

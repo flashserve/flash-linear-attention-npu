@@ -2,12 +2,14 @@
 from contextlib import chdir
 import json
 import math
+import time
 from pathlib import Path
 import re
 import sys
 import tempfile
 
 import torch
+from cpu_refs import outputs
 import torch.nn.functional as F
 import torch_npu
 from fla_npu.ops.ascendc import chunk_gated_delta_rule_fwd, recurrent_gated_delta_rule
@@ -73,6 +75,7 @@ def run_prefill(case, dim, chunk, device, platform, result):
             *inputs, chunk_size=chunk, layout="BNSD", use_exp2=False,
             use_qk_l2norm_in_kernel=False, disable_recompute=False, scale=scale)
 
+    started = time.monotonic()
     if platform == "a5":
         profiler = torch_npu.profiler
         with tempfile.TemporaryDirectory(prefix="gdn-a5-trace-") as scratch, chdir(scratch):
@@ -84,9 +87,16 @@ def run_prefill(case, dim, chunk, device, platform, result):
             result["route"] = kernel_sequence(trace_file)
     else:
         values = forward()
+    torch.npu.synchronize()
+    result["timings"] = {"npu_seconds": time.monotonic() - started}
     shape = GdnCase(1, hk, hv, t, dim, dim, chunk, scale, "dense")
-    output = run_golden_reference(q, k, v, g, beta, shape, q.dtype)[0]
+    def cpu_prefill():
+        return (run_golden_reference(q, k, v, g, beta, shape, q.dtype)[0],)
+
+    output, = outputs("prefill", case, (q, k, v, g, beta), vars(shape), cpu_prefill, result)
+    started = time.monotonic()
     result["output"] = compare(values[0].cpu(), output.transpose(1, 2).bfloat16())
+    result["timings"]["compare_seconds"] = time.monotonic() - started
     return result["output"]["passed"] and (platform != "a5" or result["route"]["passed"])
 
 
@@ -102,14 +112,18 @@ def run_decode(case, dim, device, result):
     slots = torch.arange(t, dtype=torch.int32)
     scale = dim ** -0.5
     actual_state = state.to(device)
+    started = time.monotonic()
     actual = recurrent_gated_delta_rule(q.to(device), k.to(device), v.to(device), actual_state,
                                        beta=beta.to(device), g=gate.to(device), scale=scale,
                                        actual_seq_lengths=lengths.to(device), ssm_state_indices=slots.to(device))
     torch.npu.synchronize()
+    result["timings"] = {"npu_seconds": time.monotonic() - started}
     inputs = _prepare_inputs(dict(query=q, key=k, value=v, state=state, beta=beta, scale=scale,
                                   actual_seq_lengths=lengths, ssm_state_indices=slots, g=gate),
                              high_precision=True)
-    expected, updated = _run_fp64_composed(inputs)
+    expected, updated = outputs("decode", case, inputs, {}, lambda: _run_fp64_composed(inputs), result)
+    started = time.monotonic()
     result["output"] = compare(actual.cpu(), expected.to(v.dtype))
     result["state"] = compare(actual_state.cpu(), updated.to(state.dtype))
+    result["timings"]["compare_seconds"] = time.monotonic() - started
     return result["output"]["passed"] and result["state"]["passed"]

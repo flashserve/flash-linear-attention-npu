@@ -102,11 +102,36 @@ def _forward_checkpoint(s):
     return s
 
 
+def _prepare_gate(s, budget):
+    """按块、按通道反推原始 gate，使量化后的两路指数输入都落在 [-11, 11]。"""
+    if not (s["use_gate"] and s["use_exp2"] and "dt_bias" in s and s["lower_bound"] < 0 and 0 < budget < 11):
+        raise ValueError("exp_budget requires safe gate, exp2, bias, negative lower_bound and 0 < budget < 11")
+    factor = s["A_log"].double().exp()[None, :, None, None]
+    bias = s["dt_bias"].double()[None, :, None, :]
+    for start, end in _input_chunks(s):
+        gate = s["g"][:, :, start:end]
+        # 等比缩放 sigmoid 概率，保留块内分布。反解后写回实际输入 dtype。
+        prob = torch.sigmoid((gate.double() + bias) * factor)
+        prob = prob * (budget / (-s["lower_bound"] * prob.sum(2, keepdim=True)))
+        if not ((prob > 0) & (prob < 1)).all():
+            raise ValueError("Invalid probability for inverse gate")
+        gate.copy_(torch.logit(prob) / factor - bias)
+
+        # 增量非正，前缀和与末行减前缀都在 [末行, 0]，这里使用自然对数单位。
+        steps = s["lower_bound"] * torch.sigmoid((gate.double() + bias) * factor)
+        total = steps.sum(2)
+        if not ((total >= -11) & (total <= 0)).all():
+            raise ValueError("Quantized gate exceeds the Exp input range")
+
+
 def build_inputs(spec: dict[str, Any], device: torch.device, high_precision: bool = False) -> dict[str, Any]:
     if spec.get("checkpoint") != "forward_triangular":
         return _random_inputs(spec, device, high_precision)
 
-    raw = _forward_checkpoint(_random_inputs(spec, torch.device("cpu"), False))
+    raw = _random_inputs(spec, torch.device("cpu"), False)
+    if "exp_budget" in spec:
+        _prepare_gate(raw, spec["exp_budget"])
+    raw = _forward_checkpoint(raw)
     return {
         key: value.to(device=device, dtype=torch.float64 if high_precision else value.dtype)
         if torch.is_tensor(value) else value

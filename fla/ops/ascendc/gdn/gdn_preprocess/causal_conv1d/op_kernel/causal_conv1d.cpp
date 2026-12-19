@@ -17,18 +17,18 @@
 
 namespace {
 
-template <typename T, uint32_t runModeKey, uint32_t widthKey, uint32_t fnPlanKey>
+template <typename T, uint32_t runModeKey, uint32_t widthKey, uint32_t strideKey>
 __aicore__ inline void RunCausalConv1d(GM_ADDR x, GM_ADDR weight, GM_ADDR bias, GM_ADDR convStates,
                                        GM_ADDR queryStartLoc, GM_ADDR cacheIndices, GM_ADDR hasInitialState,
                                        GM_ADDR numAcceptedTokens, GM_ADDR y, GM_ADDR workspace,
                                        const CausalConv1dTilingData *tilingData)
 {
     if constexpr (runModeKey == CAUSAL_CONV1D_TPL_RUN_MODE_FN) {
-        NsCausalConv1d::RunCausalConv1dFn<T, widthKey, fnPlanKey>(
+        NsCausalConv1d::RunCausalConv1dFn<T, widthKey>(
             x, weight, bias, convStates, queryStartLoc, cacheIndices, hasInitialState, numAcceptedTokens, y, workspace,
             tilingData);
     } else {
-        NsCausalConv1d::RunCausalConv1dUpdate<T>(
+        NsCausalConv1d::RunCausalConv1dUpdate<T, strideKey>(
             x, weight, bias, convStates, queryStartLoc, cacheIndices, hasInitialState, numAcceptedTokens, y, workspace,
             tilingData);
     }
@@ -36,7 +36,7 @@ __aicore__ inline void RunCausalConv1d(GM_ADDR x, GM_ADDR weight, GM_ADDR bias, 
 
 }
 
-template <uint32_t runModeKey, uint32_t widthKey, uint32_t fnPlanKey>
+template <uint32_t runModeKey, uint32_t widthKey, uint32_t strideKey>
 __global__ __aicore__ void causal_conv1d(GM_ADDR x, GM_ADDR weight, GM_ADDR bias, GM_ADDR convStates,
                                          GM_ADDR queryStartLoc, GM_ADDR cacheIndices, GM_ADDR hasInitialState,
                                          GM_ADDR numAcceptedTokens, GM_ADDR queryStartLocCpu, GM_ADDR cacheIndicesCpu,
@@ -60,7 +60,7 @@ __global__ __aicore__ void causal_conv1d(GM_ADDR x, GM_ADDR weight, GM_ADDR bias
     GM_ADDR resolvedNumAcceptedTokens =
         (tilingData.numAcceptedTokensUseCpu != 0) ? numAcceptedTokensCpu : numAcceptedTokens;
 
-    RunCausalConv1d<DTYPE_X, runModeKey, widthKey, fnPlanKey>(
+    RunCausalConv1d<DTYPE_X, runModeKey, widthKey, strideKey>(
         x, weight, bias, convStates, resolvedQueryStartLoc, resolvedCacheIndices, resolvedHasInitialState,
         resolvedNumAcceptedTokens, y, userWorkspace, &tilingData);
 }

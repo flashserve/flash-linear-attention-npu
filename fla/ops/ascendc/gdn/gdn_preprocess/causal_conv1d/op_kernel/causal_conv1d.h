@@ -31,8 +31,8 @@ namespace NsCausalConv1d {
 using namespace AscendC;
 using namespace NsCausalConv1dCommon;
 
-#define CAUSAL_CONV1D_TEMPLATE_ARGS typename T, uint32_t runModeKey, uint32_t widthKey, uint32_t fnPlanKey
-#define CAUSAL_CONV1D_CLASS CausalConv1d<T, runModeKey, widthKey, fnPlanKey>
+#define CAUSAL_CONV1D_TEMPLATE_ARGS typename T, uint32_t runModeKey, uint32_t widthKey, uint32_t strideKey
+#define CAUSAL_CONV1D_CLASS CausalConv1d<T, runModeKey, widthKey, strideKey>
 
 enum SeqTaskWindowMode : int32_t {
     SEQ_TASK_WINDOW_MODE_VARLEN = 0,
@@ -41,7 +41,6 @@ enum SeqTaskWindowMode : int32_t {
 };
 
 inline constexpr int32_t INIT_STATE_SYNCALL_NEED_SIZE = 8;
-inline constexpr int32_t INIT_STATE_SYNCALL_MAX_BLOCKS = 64;
 
 struct SeqTaskWindow {
     bool valid = false;
@@ -72,7 +71,7 @@ __aicore__ inline SeqTaskWindow BuildSeqTaskWindowVarlen(int32_t startVal, int32
 __aicore__ inline int32_t RetreatRingSlot(int32_t slot, int32_t delta)
 {
     int32_t prev = slot - delta;
-    return (prev >= 0) ? prev : (prev + RING_SLOTS);
+    return (prev >= 0) ? prev : (prev + kRingSlotCnt);
 }
 
 __aicore__ inline SeqTaskWindow BuildSeqTaskWindowBatch(int32_t seq, int32_t seqLen)
@@ -115,15 +114,16 @@ public:
 protected:
     static constexpr bool kIsUpdateMode = (runModeKey == CAUSAL_CONV1D_TPL_RUN_MODE_UPDATE);
     static constexpr int32_t kTemplateWidth = DecodeWidthTplKey(widthKey);
+    static constexpr int32_t kUpdateStride = kUpdateStrideTiers[strideKey];
     static constexpr bool kHasCompileTimeWidth =
         (runModeKey == CAUSAL_CONV1D_TPL_RUN_MODE_FN) && (kTemplateWidth >= 2) && (kTemplateWidth <= MAX_WIDTH);
-    static constexpr FnExecutionPlan kFnExecutionPlan = static_cast<FnExecutionPlan>(fnPlanKey);
 
     __aicore__ inline void ResetRuntimeState(const CausalConv1dTilingData *tilingData);
+    __aicore__ inline int32_t ResolveTileStep(const CausalConv1dTilingData *tilingData) const;
     __aicore__ inline void InitSharedBuffersAndEvents();
     __aicore__ inline void LoadWeightAndBias(int32_t channelStart, int32_t baseDim);
     __aicore__ inline void InitRing(int32_t cacheIdx, bool hasInit, int32_t stateTokenOffset, int32_t start,
-                                    int32_t len, int32_t channelStart, int32_t baseDim, int32_t dim);
+                                    int32_t len, int32_t channelStart, int32_t baseDim, int64_t xStride);
     __aicore__ inline void InitRingSeqSplit(int32_t seq, int32_t cacheIdx, bool hasInit, int32_t seqStart,
                                             int32_t tileStart, int32_t tileLen, int32_t channelStart, int32_t baseDim,
                                             int32_t dim);
@@ -133,10 +133,15 @@ protected:
     __aicore__ inline void ComputeFnRollingOutput(int32_t slotCurr, int32_t baseDim);
     __aicore__ inline void AdvanceFnLocalPartials(int32_t slotCurr, int32_t baseDim);
     __aicore__ inline void CopyFnRollingInputBatch(int32_t start, int32_t firstToken, int32_t tokenCount,
-                                                   int32_t dstSlot, int32_t channelStart, int32_t baseDim,
-                                                   int32_t dim);
+                                                   int32_t dstSlot, int32_t channelStart, int32_t baseDim);
     __aicore__ inline void ProcessFnRollingToken(int32_t start, int32_t len, int32_t t, int32_t slotCurr,
                                                  int32_t channelStart, int32_t baseDim, int32_t dim);
+    __aicore__ inline void ProcessFnRollingTokenOut(int32_t start, int32_t t, int32_t slotCurr,
+                                                    int32_t outSlot, bool &outSlotDirty, int32_t channelStart,
+                                                    int32_t baseDim, int32_t dim);
+    __aicore__ inline void ProcessFnRollingTokenPair(int32_t start, int32_t t, int32_t slotA,
+                                                     int32_t outSlot, bool &outSlotDirty, int32_t channelStart,
+                                                     int32_t baseDim, int32_t dim);
     __aicore__ inline void RunSeqFnRolling(int32_t start, int32_t len, int32_t channelStart, int32_t baseDim,
                                            int32_t dim);
     __aicore__ inline void RunSeq(int32_t start, int32_t len, int32_t channelStart, int32_t baseDim, int32_t dim);
@@ -145,7 +150,8 @@ protected:
     __aicore__ inline void WriteBackState(int32_t cacheIdx, int32_t len, int32_t channelStart, int32_t baseDim,
                                           int32_t dim);
     __aicore__ inline void WriteBackFnState(int32_t seq, int32_t cacheIdx, bool hasInit, int32_t seqStart,
-                                            int32_t seqLen, int32_t channelStart, int32_t baseDim, int32_t dim);
+                                            int32_t seqLen, int32_t chunkLen, int32_t channelStart, int32_t baseDim,
+                                            int32_t dim);
     __aicore__ inline void WriteBackStateSpec(int32_t cacheIdx, bool hasInit, int32_t stateTokenOffset, int32_t start,
                                               int32_t len, int32_t channelStart, int32_t baseDim, int32_t dim);
     __aicore__ inline void DrainTaskMte3();
@@ -163,6 +169,7 @@ protected:
     __aicore__ inline int64_t ReadCacheIndex(int32_t index) const;
     __aicore__ inline int64_t ReadHasInitialState(int32_t index) const;
     __aicore__ inline int64_t ReadNumAcceptedTokens(int32_t index) const;
+    __aicore__ inline int64_t XRowOffset(int64_t token, int64_t xStride) const;
     __aicore__ inline void MaybeWriteBackSeqSplitTailChunk(int32_t chunkStart, int32_t chunkLen, int32_t seqStart,
                                                            int32_t seqLen, int32_t seq, int32_t cacheIdx,
                                                            bool hasInit, int32_t channelStart, int32_t baseDim,
@@ -178,7 +185,6 @@ protected:
     __aicore__ inline bool HasActivation() const;
     __aicore__ inline bool HasBias() const;
     __aicore__ inline bool HasConvStates() const;
-    __aicore__ inline bool IsUpdateMode() const;
     __aicore__ inline bool IsFnRollingFastPathEnabled() const;
     __aicore__ inline bool HasExplicitFnTokenSeqRanges() const;
     __aicore__ inline bool IsUpdateSpecDecodingEnabled() const;
@@ -191,7 +197,7 @@ protected:
 
     TEventID weightBiasMte2ToVEvent_;
     TEventID stateMte2ToVEvent_;
-    TEventID inputMte2ToVEvent_[RING_SLOTS];
+    TEventID inputMte2ToVEvent_[kRingSlotCnt];
     TEventID inputVToMte2Event_;
     TEventID rollingPairVToMte2Event_[2];
     TEventID outMte3ToVEvent_[2];
@@ -226,20 +232,46 @@ protected:
     GlobalTensor<T> initStateWorkspaceGm_;
 
     const CausalConv1dTilingData *tilingData_{nullptr};
+    int32_t tileStep_{0};
+
+    __aicore__ inline int32_t TileStep() const
+    {
+        if constexpr (kIsUpdateMode) {
+            return kUpdateStride;
+        }
+        return tileStep_;
+    }
 };
+
+template <CAUSAL_CONV1D_TEMPLATE_ARGS>
+__aicore__ inline int32_t CAUSAL_CONV1D_CLASS::ResolveTileStep(const CausalConv1dTilingData *tilingData) const
+{
+    int32_t step = (tilingData != nullptr) ? static_cast<int32_t>(tilingData->baseDim) : 0;
+    if (step <= 0) {
+        step = TILE_STEP_ALIGN;
+    }
+    // Update buffers are indexed with the compile-time stride; clamp to it so
+    // an out-of-contract tiling degrades to the Process() guard instead of
+    // writing past the UB buffers.
+    if constexpr (kIsUpdateMode) {
+        step = (step < kUpdateStride) ? step : kUpdateStride;
+    }
+    return step;
+}
 
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
 __aicore__ inline void CAUSAL_CONV1D_CLASS::ResetRuntimeState(const CausalConv1dTilingData *tilingData)
 {
     tilingData_ = tilingData;
+    tileStep_ = ResolveTileStep(tilingData);
 }
 
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
 __aicore__ inline void CAUSAL_CONV1D_CLASS::InitSharedBuffersAndEvents()
 {
-    pipe.InitBuffer(inBuf, RING_SLOTS * MAX_BLOCK_DIM * sizeof(T));
-    pipe.InitBuffer(outBuf, 2 * MAX_BLOCK_DIM * sizeof(T));
-    pipe.InitBuffer(calcBuf, (MAX_WIDTH + 4) * MAX_BLOCK_DIM * sizeof(float));
+    pipe.InitBuffer(inBuf, kRingSlotCnt * TileStep() * sizeof(T));
+    pipe.InitBuffer(outBuf, kOutSlotCnt * TileStep() * sizeof(T));
+    pipe.InitBuffer(calcBuf, kCalcSlotCnt * TileStep() * sizeof(float));
     AllocEvents();
 }
 
@@ -248,7 +280,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::AllocEvents()
 {
     weightBiasMte2ToVEvent_ = GetTPipePtr()->AllocEventID<HardEvent::MTE2_V>();
     stateMte2ToVEvent_ = GetTPipePtr()->AllocEventID<HardEvent::MTE2_V>();
-    for (int32_t i = 0; i < RING_SLOTS; ++i) {
+    for (int32_t i = 0; i < kRingSlotCnt; ++i) {
         inputMte2ToVEvent_[i] = GetTPipePtr()->AllocEventID<HardEvent::MTE2_V>();
     }
     inputVToMte2Event_ = GetTPipePtr()->AllocEventID<HardEvent::V_MTE2>();
@@ -278,7 +310,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ReleaseEvents()
 {
     GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_V>(weightBiasMte2ToVEvent_);
     GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_V>(stateMte2ToVEvent_);
-    for (int32_t i = 0; i < RING_SLOTS; ++i) {
+    for (int32_t i = 0; i < kRingSlotCnt; ++i) {
         GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_V>(inputMte2ToVEvent_[i]);
     }
     GetTPipePtr()->ReleaseEventID<HardEvent::V_MTE2>(inputVToMte2Event_);
@@ -310,7 +342,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::LoadWeightAndBias(int32_t channelSta
     const int32_t width = static_cast<int32_t>(tilingData_->width);
     const int32_t jStart = MAX_WIDTH - width;
     const bool hasBias = HasBias();
-    auto cl = CalcBufLayout::FromCalcBuf(calcBuf);
+    auto cl = CalcBufLayout::FromCalcBuf(calcBuf, TileStep());
     LocalTensor<float> &weightF = cl.weightF;
     LocalTensor<float> &biasF = cl.biasF;
     LocalTensor<T> weightT;
@@ -319,11 +351,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::LoadWeightAndBias(int32_t channelSta
     if constexpr (!std::is_same<T, float>::value) {
 
         weightT = inBuf.Get<T>();
-        biasT = weightT[MAX_WIDTH * MAX_BLOCK_DIM];
-    }
-
-    for (int32_t j = 0; j < jStart; ++j) {
-        Duplicate(weightF[j * MAX_BLOCK_DIM], 0.0f, baseDim);
+        biasT = weightT[MAX_WIDTH * TileStep()];
     }
 
     for (int32_t j = 0; j < width; ++j) {
@@ -331,9 +359,9 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::LoadWeightAndBias(int32_t channelSta
         const int64_t weightOffset = static_cast<int64_t>(j) * dim + channelStart;
 
         if constexpr (std::is_same<T, float>::value) {
-            DataCopy(weightF[jDst * MAX_BLOCK_DIM], weightGm[weightOffset], baseDim);
+            DataCopy(weightF[jDst * TileStep()], weightGm[weightOffset], baseDim);
         } else {
-            DataCopy(weightT[jDst * MAX_BLOCK_DIM], weightGm[weightOffset], baseDim);
+            DataCopy(weightT[jDst * TileStep()], weightGm[weightOffset], baseDim);
         }
     }
 
@@ -351,17 +379,13 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::LoadWeightAndBias(int32_t channelSta
     if constexpr (!std::is_same<T, float>::value) {
         for (int32_t j = 0; j < width; ++j) {
             const int32_t jDst = jStart + j;
-            Cast(weightF[jDst * MAX_BLOCK_DIM], weightT[jDst * MAX_BLOCK_DIM], RoundMode::CAST_NONE, baseDim);
+            Cast(weightF[jDst * TileStep()], weightT[jDst * TileStep()], RoundMode::CAST_NONE, baseDim);
         }
         if (hasBias) {
             Cast(biasF, biasT, RoundMode::CAST_NONE, baseDim);
         }
 
         PipeBarrier<PIPE_V>();
-    }
-
-    if (!hasBias) {
-        Duplicate(biasF, 0.0f, baseDim);
     }
 
     if constexpr (!std::is_same<T, float>::value) {
@@ -374,7 +398,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::LoadWeightAndBias(int32_t channelSta
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
 __aicore__ inline void CAUSAL_CONV1D_CLASS::InitRing(int32_t cacheIdx, bool hasInit, int32_t stateTokenOffset,
                                                      int32_t start, int32_t len, int32_t channelStart,
-                                                     int32_t baseDim, int32_t dim)
+                                                     int32_t baseDim, int64_t xStride)
 {
     const int64_t convStateStride0 = tilingData_->convStateStride0;
     const int64_t convStateStride1 = tilingData_->convStateStride1;
@@ -382,26 +406,19 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::InitRing(int32_t cacheIdx, bool hasI
     const int32_t ringStart = MAX_WIDTH - width;
     LocalTensor<T> ring = inBuf.Get<T>();
 
-    for (int32_t i = 0; i < ringStart; ++i) {
-        Duplicate(ring[i * MAX_BLOCK_DIM], static_cast<T>(0), baseDim);
-    }
-    if (ringStart > 0) {
-        PipeBarrier<PIPE_V>();
-    }
-
     if (hasInit) {
         for (int32_t i = 0; i < (width - 1); ++i) {
             const int32_t pos = stateTokenOffset + i;
             const int64_t stateOffset = static_cast<int64_t>(cacheIdx) * convStateStride0 +
                                         static_cast<int64_t>(pos) * convStateStride1 + channelStart;
-            DataCopy(ring[(ringStart + i) * MAX_BLOCK_DIM], convStatesGm[stateOffset], baseDim);
+            DataCopy(ring[(ringStart + i) * TileStep()], convStatesGm[stateOffset], baseDim);
         }
 
         SetFlag<HardEvent::MTE2_V>(stateMte2ToVEvent_);
         WaitFlag<HardEvent::MTE2_V>(stateMte2ToVEvent_);
     } else {
         for (int32_t i = 0; i < (width - 1); ++i) {
-            Duplicate(ring[(ringStart + i) * MAX_BLOCK_DIM], static_cast<T>(0), baseDim);
+            Duplicate(ring[(ringStart + i) * TileStep()], static_cast<T>(0), baseDim);
         }
 
         PipeBarrier<PIPE_V>();
@@ -409,8 +426,8 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::InitRing(int32_t cacheIdx, bool hasI
 
     if (len > 0) {
         const int32_t slot0 = SlotCurr(0);
-        const int64_t xOffset = static_cast<int64_t>(start) * dim + channelStart;
-        DataCopy(ring[slot0 * MAX_BLOCK_DIM], xGm[xOffset], baseDim);
+        const int64_t xOffset = static_cast<int64_t>(start) * xStride + channelStart;
+        DataCopy(ring[slot0 * TileStep()], xGm[xOffset], baseDim);
 
         SetFlag<HardEvent::MTE2_V>(inputMte2ToVEvent_[slot0]);
     }
@@ -472,7 +489,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::RunSeq(int32_t start, int32_t len, i
 
     const int32_t width = static_cast<int32_t>(tilingData_->width);
     const int32_t jStart = MAX_WIDTH - width;
-    auto cl = CalcBufLayout::FromCalcBuf(calcBuf);
+    auto cl = CalcBufLayout::FromCalcBuf(calcBuf, TileStep());
     LocalTensor<float> &weightF = cl.weightF;
     LocalTensor<float> &biasF = cl.biasF;
     LocalTensor<float> &accF = cl.accF;
@@ -488,9 +505,10 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::RunSeq(int32_t start, int32_t len, i
 
         if (t + 1 < len) {
             const int32_t slotNext = SlotPrefetch(t);
-            const int64_t xOffsetNext = static_cast<int64_t>(start + t + 1) * dim + channelStart;
+            const int64_t xOffsetNext =
+                XRowOffset(static_cast<int64_t>(start + t + 1), tilingData_->xTokenStride) + channelStart;
             WaitFlag<HardEvent::V_MTE2>(inputVToMte2Event_);
-            DataCopy(ring[slotNext * MAX_BLOCK_DIM], xGm[xOffsetNext], baseDim);
+            DataCopy(ring[slotNext * TileStep()], xGm[xOffsetNext], baseDim);
             SetFlag<HardEvent::MTE2_V>(inputMte2ToVEvent_[slotNext]);
         }
 
@@ -505,13 +523,13 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::RunSeq(int32_t start, int32_t len, i
         for (int32_t j = jStart; j < MAX_WIDTH; ++j) {
             const int32_t tap = (MAX_WIDTH - 1) - j;
             const int32_t slot = (tap == 0) ? slotCurr : SlotHist(t, tap);
-            Cast(tmpF, ring[slot * MAX_BLOCK_DIM], RoundMode::CAST_NONE, baseDim);
+            Cast(tmpF, ring[slot * TileStep()], RoundMode::CAST_NONE, baseDim);
             PipeBarrier<PIPE_V>();
             if (!accInitialized) {
-                Mul(accF, tmpF, weightF[j * MAX_BLOCK_DIM], baseDim);
+                Mul(accF, tmpF, weightF[j * TileStep()], baseDim);
                 accInitialized = true;
             } else {
-                MulAddDst(accF, tmpF, weightF[j * MAX_BLOCK_DIM], baseDim);
+                MulAddDst(accF, tmpF, weightF[j * TileStep()], baseDim);
             }
         }
 
@@ -522,7 +540,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::RunSeq(int32_t start, int32_t len, i
         }
 
         const int32_t outSlot = t & 1;
-        LocalTensor<T> outSlotT = outT[outSlot * MAX_BLOCK_DIM];
+        LocalTensor<T> outSlotT = outT[outSlot * TileStep()];
         if (t >= 2) {
 
             WaitFlag<HardEvent::MTE3_V>(outMte3ToVEvent_[outSlot]);
@@ -564,7 +582,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::RestoreFnLocalPartials(int32_t baseD
         return;
     }
 
-    auto cl = CalcBufLayout::FromCalcBuf(calcBuf);
+    auto cl = CalcBufLayout::FromCalcBuf(calcBuf, TileStep());
     LocalTensor<float> &weightF = cl.weightF;
     LocalTensor<float> &state2F = cl.biasF;
     LocalTensor<float> &state1F = cl.accF;
@@ -575,54 +593,54 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::RestoreFnLocalPartials(int32_t baseD
     constexpr int32_t w0Idx = MAX_WIDTH - kTemplateWidth;
 
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
-    RestoreFnLocalPartialsRegbase<T, kTemplateWidth>(ring[ringStart * MAX_BLOCK_DIM],
-                                                     weightF[w0Idx * MAX_BLOCK_DIM], state0F, state1F, state2F,
-                                                     baseDim, MAX_BLOCK_DIM);
+    RestoreFnLocalPartialsRegbase<T, kTemplateWidth>(ring[ringStart * TileStep()],
+                                                     weightF[w0Idx * TileStep()], state0F, state1F, state2F,
+                                                     baseDim, TileStep());
 #else
     if constexpr (kTemplateWidth == 2) {
         Duplicate(state2F, 0.0f, baseDim);
         Duplicate(state1F, 0.0f, baseDim);
         PipeBarrier<PIPE_V>();
 
-        Cast(currF, ring[ringStart * MAX_BLOCK_DIM], RoundMode::CAST_NONE, baseDim);
+        Cast(currF, ring[ringStart * TileStep()], RoundMode::CAST_NONE, baseDim);
         PipeBarrier<PIPE_V>();
-        Mul(state0F, currF, weightF[w0Idx * MAX_BLOCK_DIM], baseDim);
+        Mul(state0F, currF, weightF[w0Idx * TileStep()], baseDim);
         PipeBarrier<PIPE_V>();
     } else if constexpr (kTemplateWidth == 3) {
         Duplicate(state2F, 0.0f, baseDim);
         PipeBarrier<PIPE_V>();
 
-        Cast(currF, ring[ringStart * MAX_BLOCK_DIM], RoundMode::CAST_NONE, baseDim);
+        Cast(currF, ring[ringStart * TileStep()], RoundMode::CAST_NONE, baseDim);
         PipeBarrier<PIPE_V>();
-        Mul(state0F, currF, weightF[w0Idx * MAX_BLOCK_DIM], baseDim);
+        Mul(state0F, currF, weightF[w0Idx * TileStep()], baseDim);
         PipeBarrier<PIPE_V>();
 
-        Cast(currF, ring[(ringStart + 1) * MAX_BLOCK_DIM], RoundMode::CAST_NONE, baseDim);
+        Cast(currF, ring[(ringStart + 1) * TileStep()], RoundMode::CAST_NONE, baseDim);
         PipeBarrier<PIPE_V>();
-        Mul(state1F, currF, weightF[w0Idx * MAX_BLOCK_DIM], baseDim);
+        Mul(state1F, currF, weightF[w0Idx * TileStep()], baseDim);
         PipeBarrier<PIPE_V>();
-        MulAddDst(state0F, currF, weightF[(w0Idx + 1) * MAX_BLOCK_DIM], baseDim);
+        MulAddDst(state0F, currF, weightF[(w0Idx + 1) * TileStep()], baseDim);
         PipeBarrier<PIPE_V>();
     } else if constexpr (kTemplateWidth == 4) {
-        Cast(currF, ring[ringStart * MAX_BLOCK_DIM], RoundMode::CAST_NONE, baseDim);
+        Cast(currF, ring[ringStart * TileStep()], RoundMode::CAST_NONE, baseDim);
         PipeBarrier<PIPE_V>();
-        Mul(state0F, currF, weightF[w0Idx * MAX_BLOCK_DIM], baseDim);
-        PipeBarrier<PIPE_V>();
-
-        Cast(currF, ring[(ringStart + 1) * MAX_BLOCK_DIM], RoundMode::CAST_NONE, baseDim);
-        PipeBarrier<PIPE_V>();
-        Mul(state1F, currF, weightF[w0Idx * MAX_BLOCK_DIM], baseDim);
-        PipeBarrier<PIPE_V>();
-        MulAddDst(state0F, currF, weightF[(w0Idx + 1) * MAX_BLOCK_DIM], baseDim);
+        Mul(state0F, currF, weightF[w0Idx * TileStep()], baseDim);
         PipeBarrier<PIPE_V>();
 
-        Cast(currF, ring[(ringStart + 2) * MAX_BLOCK_DIM], RoundMode::CAST_NONE, baseDim);
+        Cast(currF, ring[(ringStart + 1) * TileStep()], RoundMode::CAST_NONE, baseDim);
         PipeBarrier<PIPE_V>();
-        Mul(state2F, currF, weightF[w0Idx * MAX_BLOCK_DIM], baseDim);
+        Mul(state1F, currF, weightF[w0Idx * TileStep()], baseDim);
         PipeBarrier<PIPE_V>();
-        MulAddDst(state1F, currF, weightF[(w0Idx + 1) * MAX_BLOCK_DIM], baseDim);
+        MulAddDst(state0F, currF, weightF[(w0Idx + 1) * TileStep()], baseDim);
         PipeBarrier<PIPE_V>();
-        MulAddDst(state0F, currF, weightF[(w0Idx + 2) * MAX_BLOCK_DIM], baseDim);
+
+        Cast(currF, ring[(ringStart + 2) * TileStep()], RoundMode::CAST_NONE, baseDim);
+        PipeBarrier<PIPE_V>();
+        Mul(state2F, currF, weightF[w0Idx * TileStep()], baseDim);
+        PipeBarrier<PIPE_V>();
+        MulAddDst(state1F, currF, weightF[(w0Idx + 1) * TileStep()], baseDim);
+        PipeBarrier<PIPE_V>();
+        MulAddDst(state0F, currF, weightF[(w0Idx + 2) * TileStep()], baseDim);
         PipeBarrier<PIPE_V>();
     }
 #endif
@@ -635,25 +653,15 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ComputeFnRollingOutput(int32_t slotC
         return;
     }
 
-    auto cl = CalcBufLayout::FromCalcBuf(calcBuf);
+    auto cl = CalcBufLayout::FromCalcBuf(calcBuf, TileStep());
     LocalTensor<float> &weightF = cl.weightF;
     LocalTensor<float> &state0F = cl.tmpF;
     LocalTensor<float> &currF = cl.currF;
     LocalTensor<T> ring = inBuf.Get<T>();
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
-    const bool hasActivation = HasActivation();
-    if (hasActivation) {
-        ComputeFnRollingOutputRegbase<T, true>(ring[slotCurr * MAX_BLOCK_DIM], currF, state0F,
-                                               weightF[3 * MAX_BLOCK_DIM], baseDim);
-    } else {
-        ComputeFnRollingOutputRegbase<T, false>(ring[slotCurr * MAX_BLOCK_DIM], currF, state0F,
-                                                weightF[3 * MAX_BLOCK_DIM], baseDim);
-    }
-#else
-    Cast(currF, ring[slotCurr * MAX_BLOCK_DIM], RoundMode::CAST_NONE, baseDim);
+    Cast(currF, ring[slotCurr * TileStep()], RoundMode::CAST_NONE, baseDim);
     PipeBarrier<PIPE_V>();
-    MulAddDst(state0F, currF, weightF[3 * MAX_BLOCK_DIM], baseDim);
+    MulAddDst(state0F, currF, weightF[3 * TileStep()], baseDim);
     PipeBarrier<PIPE_V>();
 
     const bool hasActivation = HasActivation();
@@ -662,7 +670,6 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ComputeFnRollingOutput(int32_t slotC
         PipeBarrier<PIPE_V>();
         Silu(currF, state0F, baseDim);
     }
-#endif
 }
 
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
@@ -672,7 +679,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::AdvanceFnLocalPartials(int32_t slotC
         return;
     }
 
-    auto cl = CalcBufLayout::FromCalcBuf(calcBuf);
+    auto cl = CalcBufLayout::FromCalcBuf(calcBuf, TileStep());
     LocalTensor<float> &weightF = cl.weightF;
     LocalTensor<float> &state2F = cl.biasF;
     LocalTensor<float> &state1F = cl.accF;
@@ -681,77 +688,173 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::AdvanceFnLocalPartials(int32_t slotC
     LocalTensor<T> ring = inBuf.Get<T>();
     constexpr int32_t w0Idx = MAX_WIDTH - kTemplateWidth;
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
-    AdvanceFnLocalPartialsRegbase<T, kTemplateWidth>(ring[slotCurr * MAX_BLOCK_DIM],
-                                                     weightF[w0Idx * MAX_BLOCK_DIM], state0F, state1F, state2F,
-                                                     baseDim, MAX_BLOCK_DIM);
-#else
-    Cast(currF, ring[slotCurr * MAX_BLOCK_DIM], RoundMode::CAST_NONE, baseDim);
+    Cast(currF, ring[slotCurr * TileStep()], RoundMode::CAST_NONE, baseDim);
     PipeBarrier<PIPE_V>();
 
     if constexpr (kTemplateWidth == 2) {
-        Mul(state0F, currF, weightF[w0Idx * MAX_BLOCK_DIM], baseDim);
+        Mul(state0F, currF, weightF[w0Idx * TileStep()], baseDim);
         PipeBarrier<PIPE_V>();
     } else if constexpr (kTemplateWidth == 3) {
-        Mul(state0F, currF, weightF[(w0Idx + 1) * MAX_BLOCK_DIM], baseDim);
+        Mul(state0F, currF, weightF[(w0Idx + 1) * TileStep()], baseDim);
         PipeBarrier<PIPE_V>();
         Add(state0F, state0F, state1F, baseDim);
         PipeBarrier<PIPE_V>();
 
-        Mul(state1F, currF, weightF[w0Idx * MAX_BLOCK_DIM], baseDim);
+        Mul(state1F, currF, weightF[w0Idx * TileStep()], baseDim);
         PipeBarrier<PIPE_V>();
     } else if constexpr (kTemplateWidth == 4) {
-        Mul(state0F, currF, weightF[(w0Idx + 2) * MAX_BLOCK_DIM], baseDim);
+        Mul(state0F, currF, weightF[(w0Idx + 2) * TileStep()], baseDim);
         PipeBarrier<PIPE_V>();
         Add(state0F, state0F, state1F, baseDim);
         PipeBarrier<PIPE_V>();
 
-        Mul(state1F, currF, weightF[(w0Idx + 1) * MAX_BLOCK_DIM], baseDim);
+        Mul(state1F, currF, weightF[(w0Idx + 1) * TileStep()], baseDim);
         PipeBarrier<PIPE_V>();
         Add(state1F, state1F, state2F, baseDim);
         PipeBarrier<PIPE_V>();
 
-        Mul(state2F, currF, weightF[w0Idx * MAX_BLOCK_DIM], baseDim);
+        Mul(state2F, currF, weightF[w0Idx * TileStep()], baseDim);
         PipeBarrier<PIPE_V>();
     }
-#endif
 }
 
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
 __aicore__ inline void CAUSAL_CONV1D_CLASS::CopyFnRollingInputBatch(int32_t start, int32_t firstToken,
                                                                    int32_t tokenCount, int32_t dstSlot,
-                                                                   int32_t channelStart, int32_t baseDim, int32_t dim)
+                                                                   int32_t channelStart, int32_t baseDim)
 {
 
     const int32_t pairBuffer = dstSlot / 2;
     WaitFlag<HardEvent::V_MTE2>(rollingPairVToMte2Event_[pairBuffer]);
     LocalTensor<T> ring = inBuf.Get<T>();
-    const int64_t xOffset = static_cast<int64_t>(start + firstToken) * dim + channelStart;
+    const int64_t xOffset =
+        XRowOffset(static_cast<int64_t>(start + firstToken), tilingData_->xTokenStride) + channelStart;
     const int32_t blockLen = baseDim * static_cast<int32_t>(sizeof(T)) / 32;
-    const int32_t srcStride = (dim - baseDim) * static_cast<int32_t>(sizeof(T)) / 32;
-    const int32_t dstStride = (MAX_BLOCK_DIM - baseDim) * static_cast<int32_t>(sizeof(T)) / 32;
+    const int64_t srcStride =
+        (tilingData_->xTokenStride - static_cast<int64_t>(baseDim)) * static_cast<int64_t>(sizeof(T)) / 32;
+    const int32_t dstStride = (TileStep() - baseDim) * static_cast<int32_t>(sizeof(T)) / 32;
 
     const bool canUseCompactBatch =
         tokenCount > 1 && blockLen <= 65535 && srcStride <= 65535 && dstStride <= 65535;
     if (canUseCompactBatch) {
         const DataCopyParams copyParams{static_cast<uint16_t>(tokenCount), static_cast<uint16_t>(blockLen),
                                         static_cast<uint16_t>(srcStride), static_cast<uint16_t>(dstStride)};
-        DataCopy(ring[dstSlot * MAX_BLOCK_DIM], xGm[xOffset], copyParams);
+        DataCopy(ring[dstSlot * TileStep()], xGm[xOffset], copyParams);
     } else {
         for (int32_t i = 0; i < tokenCount; ++i) {
-            const int64_t tokenOffset = static_cast<int64_t>(start + firstToken + i) * dim + channelStart;
-            DataCopy(ring[(dstSlot + i) * MAX_BLOCK_DIM], xGm[tokenOffset], baseDim);
+            const int64_t tokenOffset =
+                XRowOffset(static_cast<int64_t>(start + firstToken + i), tilingData_->xTokenStride) + channelStart;
+            DataCopy(ring[(dstSlot + i) * TileStep()], xGm[tokenOffset], baseDim);
         }
     }
     SetFlag<HardEvent::MTE2_V>(inputMte2ToVEvent_[dstSlot]);
 }
+
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
+template <CAUSAL_CONV1D_TEMPLATE_ARGS>
+__aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessFnRollingTokenOut(int32_t start, int32_t t,
+                                                                     int32_t slotCurr, int32_t outSlot,
+                                                                     bool &outSlotDirty, int32_t channelStart,
+                                                                     int32_t baseDim, int32_t dim)
+{
+    auto cl = CalcBufLayout::FromCalcBuf(calcBuf, TileStep());
+    LocalTensor<float> &weightF = cl.weightF;
+    LocalTensor<float> &state2F = cl.biasF;
+    LocalTensor<float> &state1F = cl.accF;
+    LocalTensor<float> &state0F = cl.tmpF;
+    LocalTensor<T> ring = inBuf.Get<T>();
+    LocalTensor<T> outT = outBuf.Get<T>();
+    const bool hasActivation = HasActivation();
+    constexpr int32_t w0Idx = MAX_WIDTH - kTemplateWidth;
+    LocalTensor<T> outSlotT = outT[2 * outSlot * TileStep()];
+    if (outSlotDirty) {
+        WaitFlag<HardEvent::MTE3_V>(outMte3ToVEvent_[outSlot]);
+        outSlotDirty = false;
+    }
+
+    if (hasActivation) {
+        ComputeFnRollingTokenRegbase<T, kTemplateWidth, true>(
+            ring[slotCurr * TileStep()], weightF[w0Idx * TileStep()], state0F, state1F, state2F, outSlotT, baseDim,
+            TileStep());
+    } else {
+        ComputeFnRollingTokenRegbase<T, kTemplateWidth, false>(
+            ring[slotCurr * TileStep()], weightF[w0Idx * TileStep()], state0F, state1F, state2F, outSlotT, baseDim,
+            TileStep());
+    }
+    PipeBarrier<PIPE_V>();
+
+    SetFlag<HardEvent::V_MTE3>(outVToMte3Event_[outSlot]);
+    WaitFlag<HardEvent::V_MTE3>(outVToMte3Event_[outSlot]);
+    WriteFnOutput(outSlotT, start + t, channelStart, baseDim, dim);
+    SetFlag<HardEvent::MTE3_V>(outMte3ToVEvent_[outSlot]);
+    outSlotDirty = true;
+}
+
+template <CAUSAL_CONV1D_TEMPLATE_ARGS>
+__aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessFnRollingTokenPair(int32_t start, int32_t t,
+                                                                      int32_t slotA, int32_t outSlot,
+                                                                      bool &outSlotDirty, int32_t channelStart,
+                                                                      int32_t baseDim, int32_t dim)
+{
+    auto cl = CalcBufLayout::FromCalcBuf(calcBuf, TileStep());
+    LocalTensor<float> &weightF = cl.weightF;
+    LocalTensor<float> &state2F = cl.biasF;
+    LocalTensor<float> &state1F = cl.accF;
+    LocalTensor<float> &state0F = cl.tmpF;
+    LocalTensor<T> ring = inBuf.Get<T>();
+    LocalTensor<T> outT = outBuf.Get<T>();
+    const bool hasActivation = HasActivation();
+    constexpr int32_t w0Idx = MAX_WIDTH - kTemplateWidth;
+    LocalTensor<T> outA = outT[2 * outSlot * TileStep()];
+    LocalTensor<T> outB = outT[(2 * outSlot + 1) * TileStep()];
+    if (outSlotDirty) {
+        WaitFlag<HardEvent::MTE3_V>(outMte3ToVEvent_[outSlot]);
+        outSlotDirty = false;
+    }
+
+    if (hasActivation) {
+        ComputeFnRollingTokenPairRegbase<T, kTemplateWidth, true>(
+            ring[slotA * TileStep()], ring[(slotA + 1) * TileStep()], weightF[w0Idx * TileStep()], state0F, state1F,
+            state2F, outA, outB, baseDim, TileStep());
+    } else {
+        ComputeFnRollingTokenPairRegbase<T, kTemplateWidth, false>(
+            ring[slotA * TileStep()], ring[(slotA + 1) * TileStep()], weightF[w0Idx * TileStep()], state0F, state1F,
+            state2F, outA, outB, baseDim, TileStep());
+    }
+    PipeBarrier<PIPE_V>();
+
+    SetFlag<HardEvent::V_MTE3>(outVToMte3Event_[outSlot]);
+    WaitFlag<HardEvent::V_MTE3>(outVToMte3Event_[outSlot]);
+    if (tilingData_->headNum <= 0) {
+        // Both pair rows are adjacent in UB, so a column-split y write is one
+        // 2D copy instead of one 1D copy per token.
+        const int32_t blockLen = baseDim * static_cast<int32_t>(sizeof(T)) / 32;
+        const int32_t srcStride = (TileStep() - baseDim) * static_cast<int32_t>(sizeof(T)) / 32;
+        const int64_t dstGap = (static_cast<int64_t>(dim) - baseDim) * static_cast<int64_t>(sizeof(T)) / 32;
+        if (blockLen <= 65535 && srcStride <= 65535 && dstGap >= 0 && dstGap <= 65535) {
+            const DataCopyParams copyParams{2, static_cast<uint16_t>(blockLen), static_cast<uint16_t>(srcStride),
+                                            static_cast<uint16_t>(dstGap)};
+            const int64_t outOffset = static_cast<int64_t>(start + t) * dim + channelStart;
+            DataCopy(yGm[outOffset], outA, copyParams);
+        } else {
+            WriteFnOutput(outA, start + t, channelStart, baseDim, dim);
+            WriteFnOutput(outB, start + t + 1, channelStart, baseDim, dim);
+        }
+    } else {
+        WriteFnOutput(outA, start + t, channelStart, baseDim, dim);
+        WriteFnOutput(outB, start + t + 1, channelStart, baseDim, dim);
+    }
+    SetFlag<HardEvent::MTE3_V>(outMte3ToVEvent_[outSlot]);
+    outSlotDirty = true;
+}
+#endif
 
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
 __aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessFnRollingToken(int32_t start, int32_t len, int32_t t,
                                                                   int32_t slotCurr, int32_t channelStart,
                                                                   int32_t baseDim, int32_t dim)
 {
-    auto cl = CalcBufLayout::FromCalcBuf(calcBuf);
+    auto cl = CalcBufLayout::FromCalcBuf(calcBuf, TileStep());
     LocalTensor<float> &weightF = cl.weightF;
     LocalTensor<float> &state2F = cl.biasF;
     LocalTensor<float> &state1F = cl.accF;
@@ -766,24 +869,11 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessFnRollingToken(int32_t start,
 #endif
 
     const int32_t outSlot = t & 1;
-    LocalTensor<T> outSlotT = outT[outSlot * MAX_BLOCK_DIM];
+    LocalTensor<T> outSlotT = outT[outSlot * TileStep()];
     if (t >= 2) {
         WaitFlag<HardEvent::MTE3_V>(outMte3ToVEvent_[outSlot]);
     }
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
-    constexpr int32_t w0Idx = MAX_WIDTH - kTemplateWidth;
-    if (hasActivation) {
-        ComputeFnRollingTokenRegbase<T, kTemplateWidth, true>(
-            ring[slotCurr * MAX_BLOCK_DIM], weightF[w0Idx * MAX_BLOCK_DIM], state0F, state1F, state2F, outSlotT,
-            baseDim, MAX_BLOCK_DIM);
-    } else {
-        ComputeFnRollingTokenRegbase<T, kTemplateWidth, false>(
-            ring[slotCurr * MAX_BLOCK_DIM], weightF[w0Idx * MAX_BLOCK_DIM], state0F, state1F, state2F, outSlotT,
-            baseDim, MAX_BLOCK_DIM);
-    }
-    PipeBarrier<PIPE_V>();
-#else
     if constexpr (IsSameType<T, float>::value) {
         if (hasActivation) {
             DataCopy(outSlotT, currF, baseDim);
@@ -800,7 +890,6 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessFnRollingToken(int32_t start,
 
     AdvanceFnLocalPartials(slotCurr, baseDim);
     PipeBarrier<PIPE_V>();
-#endif
 
     SetFlag<HardEvent::V_MTE3>(outVToMte3Event_[outSlot]);
 
@@ -832,15 +921,22 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::RunSeqFnRolling(int32_t start, int32
 
     int32_t nextToken = 1;
     int32_t currentPairSlot = kPairSlot0;
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
+    bool outSlotDirty[2] = {false, false};
+#endif
     if (nextToken < len) {
 
         SetFlag<HardEvent::V_MTE2>(rollingPairVToMte2Event_[0]);
         const int32_t tokenCount = ((len - nextToken) < kTokensPerCopy) ? (len - nextToken) : kTokensPerCopy;
-        CopyFnRollingInputBatch(start, nextToken, tokenCount, currentPairSlot, channelStart, baseDim, dim);
+        CopyFnRollingInputBatch(start, nextToken, tokenCount, currentPairSlot, channelStart, baseDim);
         nextToken += tokenCount;
     }
 
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
+    ProcessFnRollingTokenOut(start, 0, slot0, 0, outSlotDirty[0], channelStart, baseDim, dim);
+#else
     ProcessFnRollingToken(start, len, 0, slot0, channelStart, baseDim, dim);
+#endif
     if (nextToken < len) {
 
         SetFlag<HardEvent::V_MTE2>(rollingPairVToMte2Event_[1]);
@@ -854,13 +950,25 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::RunSeqFnRolling(int32_t start, int32
         if (nextToken < len) {
             const int32_t nextTokenCount =
                 ((len - nextToken) < kTokensPerCopy) ? (len - nextToken) : kTokensPerCopy;
-            CopyFnRollingInputBatch(start, nextToken, nextTokenCount, nextPairSlot, channelStart, baseDim, dim);
+            CopyFnRollingInputBatch(start, nextToken, nextTokenCount, nextPairSlot, channelStart, baseDim);
             nextToken += nextTokenCount;
         }
 
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
+        const int32_t pairIdx = (t - 1) / 2;
+        const int32_t outSlot = (pairIdx + 1) & 1;
+        if (tokenCount == 2) {
+            ProcessFnRollingTokenPair(start, t, currentPairSlot, outSlot, outSlotDirty[outSlot], channelStart,
+                                      baseDim, dim);
+        } else {
+            ProcessFnRollingTokenOut(start, t, currentPairSlot, outSlot, outSlotDirty[outSlot], channelStart,
+                                     baseDim, dim);
+        }
+#else
         for (int32_t i = 0; i < tokenCount; ++i) {
             ProcessFnRollingToken(start, len, t + i, currentPairSlot + i, channelStart, baseDim, dim);
         }
+#endif
 
         if (nextToken < len) {
 
@@ -871,6 +979,13 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::RunSeqFnRolling(int32_t start, int32
         t += tokenCount;
         currentPairSlot = nextPairSlot;
     }
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
+    for (int32_t s = 0; s < 2; ++s) {
+        if (outSlotDirty[s]) {
+            WaitFlag<HardEvent::MTE3_V>(outMte3ToVEvent_[s]);
+        }
+    }
+#endif
 }
 
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
@@ -906,14 +1021,14 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::WriteBackState(int32_t cacheIdx, int
         const int32_t tap = (width - 2) - pos;
         const int32_t slot = RetreatRingSlot(lastSlot, tap);
         const int64_t stateOffset = stateBaseOffset + static_cast<int64_t>(pos) * convStateStride1;
-        DataCopy(convStatesGm[stateOffset], ring[slot * MAX_BLOCK_DIM], baseDim);
+        DataCopy(convStatesGm[stateOffset], ring[slot * TileStep()], baseDim);
     }
 }
 
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
 __aicore__ inline void CAUSAL_CONV1D_CLASS::WriteBackFnState(int32_t seq, int32_t cacheIdx, bool hasInit,
-                                                             int32_t seqStart, int32_t seqLen, int32_t channelStart,
-                                                             int32_t baseDim, int32_t dim)
+                                                             int32_t seqStart, int32_t seqLen, int32_t chunkLen,
+                                                             int32_t channelStart, int32_t baseDim, int32_t dim)
 {
     if constexpr (!kHasCompileTimeWidth) {
         return;
@@ -927,29 +1042,49 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::WriteBackFnState(int32_t seq, int32_
     bool hasGmCopy = false;
     bool hasVectorInit = false;
 
+    if (chunkLen >= historyCount) {
+        // The last chunk's ring still holds the tail tokens (the pair-prefetch
+        // path keeps the last two pairs in slots 0..3), so write the state rows
+        // straight from UB instead of re-reading them from x.
+        SetFlag<HardEvent::MTE2_MTE3>(stateShiftMte2ToMte3Event_);
+        WaitFlag<HardEvent::MTE2_MTE3>(stateShiftMte2ToMte3Event_);
+        const int64_t stateBaseOffset =
+            static_cast<int64_t>(cacheIdx) * tilingData_->convStateStride0 + channelStart;
+        for (int32_t pos = 0; pos < historyCount; ++pos) {
+            const int32_t token = chunkLen - historyCount + pos;
+            const int32_t slot = (token == 0) ? SlotCurr(0) : ((((token - 1) >> 1) & 1) << 1) + ((token - 1) & 1);
+            const int64_t stateOffset = stateBaseOffset + static_cast<int64_t>(pos) * tilingData_->convStateStride1;
+            DataCopy(convStatesGm[stateOffset], stateT[slot * TileStep()], baseDim);
+        }
+        return;
+    }
     if (seqLen >= historyCount) {
         const int32_t firstToken = seqStart + seqLen - historyCount;
-        const int64_t xOffset = static_cast<int64_t>(firstToken) * dim + channelStart;
+        const int64_t xOffset = XRowOffset(firstToken, tilingData_->xTokenStride) + channelStart;
         const int32_t blockLen = baseDim * static_cast<int32_t>(sizeof(T)) / 32;
-        const int32_t srcStride = (dim - baseDim) * static_cast<int32_t>(sizeof(T)) / 32;
-        const int32_t dstStride = (MAX_BLOCK_DIM - baseDim) * static_cast<int32_t>(sizeof(T)) / 32;
+        const int64_t srcStride =
+            (tilingData_->xTokenStride - static_cast<int64_t>(baseDim)) * static_cast<int64_t>(sizeof(T)) / 32;
+        const int32_t dstStride = (TileStep() - baseDim) * static_cast<int32_t>(sizeof(T)) / 32;
         if (historyCount > 1 && blockLen <= 65535 && srcStride <= 65535 && dstStride <= 65535) {
             const DataCopyParams copyParams{static_cast<uint16_t>(historyCount), static_cast<uint16_t>(blockLen),
                                             static_cast<uint16_t>(srcStride), static_cast<uint16_t>(dstStride)};
             DataCopy(stateT, xGm[xOffset], copyParams);
         } else {
             for (int32_t pos = 0; pos < historyCount; ++pos) {
-                const int64_t tokenOffset = static_cast<int64_t>(firstToken + pos) * dim + channelStart;
-                DataCopy(stateT[pos * MAX_BLOCK_DIM], xGm[tokenOffset], baseDim);
+                const int64_t tokenOffset =
+                    XRowOffset(static_cast<int64_t>(firstToken + pos), tilingData_->xTokenStride) + channelStart;
+                DataCopy(stateT[pos * TileStep()], xGm[tokenOffset], baseDim);
             }
         }
         hasGmCopy = true;
     } else {
         for (int32_t pos = 0; pos < historyCount; ++pos) {
             const int32_t relativeToken = seqLen - historyCount + pos;
-            LocalTensor<T> stateSlot = stateT[pos * MAX_BLOCK_DIM];
+            LocalTensor<T> stateSlot = stateT[pos * TileStep()];
             if (relativeToken >= 0) {
-                const int64_t xOffset = static_cast<int64_t>(seqStart + relativeToken) * dim + channelStart;
+                const int64_t xOffset =
+                    XRowOffset(static_cast<int64_t>(seqStart + relativeToken), tilingData_->xTokenStride) +
+                    channelStart;
                 DataCopy(stateSlot, xGm[xOffset], baseDim);
                 hasGmCopy = true;
             } else if (hasInit) {
@@ -984,15 +1119,11 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::WriteBackFnState(int32_t seq, int32_
     const int64_t stateBaseOffset = static_cast<int64_t>(cacheIdx) * tilingData_->convStateStride0 + channelStart;
     const int64_t dstGap = tilingData_->convStateStride1 - baseDim;
     const int32_t blockLen = baseDim * static_cast<int32_t>(sizeof(T)) / 32;
-    const int32_t srcStride = (MAX_BLOCK_DIM - baseDim) * static_cast<int32_t>(sizeof(T)) / 32;
+    const int32_t srcStride = (TileStep() - baseDim) * static_cast<int32_t>(sizeof(T)) / 32;
     constexpr int64_t elementsPerBlock = 32 / static_cast<int64_t>(sizeof(T));
     const int64_t dstStride = dstGap / elementsPerBlock;
-    bool canBatchStateWrite = historyCount > 1 && blockLen <= 65535 && srcStride <= 65535 && dstGap >= 0 &&
-                              dstGap % elementsPerBlock == 0 && dstStride <= 65535;
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
-
-    canBatchStateWrite = false;
-#endif
+    const bool canBatchStateWrite = historyCount > 1 && blockLen <= 65535 && srcStride <= 65535 && dstGap >= 0 &&
+                                    dstGap % elementsPerBlock == 0 && dstStride <= 65535;
     if (canBatchStateWrite) {
         const DataCopyParams copyParams{static_cast<uint16_t>(historyCount), static_cast<uint16_t>(blockLen),
                                         static_cast<uint16_t>(srcStride), static_cast<uint16_t>(dstStride)};
@@ -1000,7 +1131,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::WriteBackFnState(int32_t seq, int32_
     } else {
         for (int32_t pos = 0; pos < historyCount; ++pos) {
             const int64_t stateOffset = stateBaseOffset + static_cast<int64_t>(pos) * tilingData_->convStateStride1;
-            DataCopy(convStatesGm[stateOffset], stateT[pos * MAX_BLOCK_DIM], baseDim);
+            DataCopy(convStatesGm[stateOffset], stateT[pos * TileStep()], baseDim);
         }
     }
 }
@@ -1033,8 +1164,8 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::WriteBackStateSpec(int32_t cacheIdx,
     }
 
     LocalTensor<T> ring = inBuf.Get<T>();
-    LocalTensor<T> buf0 = ring[0 * MAX_BLOCK_DIM];
-    LocalTensor<T> buf1 = ring[1 * MAX_BLOCK_DIM];
+    LocalTensor<T> buf0 = ring[0 * TileStep()];
+    LocalTensor<T> buf1 = ring[1 * TileStep()];
 
     if (hasInit) {
         const int32_t srcPos0 = stateTokenOffset + 1;
@@ -1065,7 +1196,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::WriteBackStateSpec(int32_t cacheIdx,
         WaitFlag<HardEvent::MTE3_MTE2>(stateShiftMte3ToMte2Event_);
     }
 
-    const int64_t xOffset0 = static_cast<int64_t>(start) * dim + channelStart;
+    const int64_t xOffset0 = XRowOffset(start, tilingData_->xTokenStride) + channelStart;
     DataCopy(buf0, xGm[xOffset0], baseDim);
     SetFlag<HardEvent::MTE2_MTE3>(specWritebackMte2ToMte3Event_[0]);
 
@@ -1078,7 +1209,8 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::WriteBackStateSpec(int32_t cacheIdx,
         WaitFlag<HardEvent::MTE2_MTE3>(specWritebackMte2ToMte3Event_[curr]);
 
         if (t + 1 < len) {
-            const int64_t xOffsetNext = static_cast<int64_t>(start + t + 1) * dim + channelStart;
+            const int64_t xOffsetNext =
+                XRowOffset(static_cast<int64_t>(start + t + 1), tilingData_->xTokenStride) + channelStart;
             if (t > 0) {
                 WaitFlag<HardEvent::MTE3_MTE2>(specWritebackMte3ToMte2Event_[next]);
             }
@@ -1218,6 +1350,7 @@ template <int32_t kWindowMode>
 __aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessDefaultByWindowMode()
 {
     const int32_t dim = tilingData_->dim;
+    const int64_t xTokenStride = tilingData_->xTokenStride;
     const int32_t batch = tilingData_->batch;
     const int32_t seqLen = tilingData_->seqLen;
     const int32_t baseDim = static_cast<int32_t>(tilingData_->baseDim);
@@ -1231,7 +1364,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessDefaultByWindowMode()
     const uint32_t blockIdx = GetBlockIdx();
     const uint32_t blockNum = GetBlockNum();
 
-    if (baseDim <= 0 || baseDimCnt <= 0 || baseDim > MAX_BLOCK_DIM || width < 2 || width > MAX_WIDTH) {
+    if (baseDim <= 0 || baseDimCnt <= 0 || baseDim > TileStep() || width < 2 || width > MAX_WIDTH) {
         ReleaseEvents();
         return;
     }
@@ -1271,7 +1404,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessDefaultByWindowMode()
 
         LoadWeightAndBias(channelStart, curBaseDim);
 
-        InitRing(cacheIdx, hasInit, stateTokenOffset, start, len, channelStart, curBaseDim, dim);
+        InitRing(cacheIdx, hasInit, stateTokenOffset, start, len, channelStart, curBaseDim, xTokenStride);
         RunSeq(start, len, channelStart, curBaseDim, dim);
 
         if (isSpecDecodingGlobal) {
@@ -1293,6 +1426,12 @@ __aicore__ inline const CausalConv1dTilingData *CAUSAL_CONV1D_CLASS::GetTilingDa
 }
 
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
+__aicore__ inline int64_t CAUSAL_CONV1D_CLASS::XRowOffset(int64_t token, int64_t xStride) const
+{
+    return token * xStride;
+}
+
+template <CAUSAL_CONV1D_TEMPLATE_ARGS>
 __aicore__ inline bool CAUSAL_CONV1D_CLASS::HasActivation() const
 {
     return (tilingData_ != nullptr) && (tilingData_->activationMode != 0);
@@ -1311,16 +1450,9 @@ __aicore__ inline bool CAUSAL_CONV1D_CLASS::HasConvStates() const
 }
 
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
-__aicore__ inline bool CAUSAL_CONV1D_CLASS::IsUpdateMode() const
-{
-    return kIsUpdateMode;
-}
-
-template <CAUSAL_CONV1D_TEMPLATE_ARGS>
 __aicore__ inline bool CAUSAL_CONV1D_CLASS::IsFnRollingFastPathEnabled() const
 {
-    return !kIsUpdateMode && (tilingData_ != nullptr) && (kFnExecutionPlan != FN_EXECUTION_PLAN_INVALID) &&
-           (tilingData_->hasNumAcceptedTokens == 0) && !HasBias();
+    return !kIsUpdateMode && (tilingData_ != nullptr) && (tilingData_->hasNumAcceptedTokens == 0) && !HasBias();
 }
 
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>

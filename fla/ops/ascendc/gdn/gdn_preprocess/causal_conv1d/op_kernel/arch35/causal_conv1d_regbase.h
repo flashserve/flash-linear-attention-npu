@@ -186,156 +186,242 @@ __aicore__ inline void ComputeFnRollingTokenRegbase(
     }
 }
 
-template <typename T, bool hasActivation>
-__aicore__ inline void ComputeFnRollingOutputRegbase(LocalTensor<T> ring, LocalTensor<float> currF,
-                                                     LocalTensor<float> state0F, LocalTensor<float> weightF,
-                                                     uint32_t dataCount)
+// One UPDATE window: conv over `winLen` tokens of the window region, where
+// region row r holds token (winStart - (kMaxWidth-1) + r). The newest tap of
+// token t is region row (kMaxWidth-1+t); weight rows keep the op layout so
+// row kWidth-1 is the newest tap.
+template <typename T, int32_t kWidth, bool kHasBias, bool kHasActivation>
+__aicore__ inline void ComputeUpdateWindowRegbase(LocalTensor<T> window, LocalTensor<T> weight, LocalTensor<T> bias,
+                                                  LocalTensor<T> out, uint32_t winLen, uint32_t dataCount,
+                                                  uint32_t rowStride)
 {
-    __ubuf__ T *ringAddr = (__ubuf__ T *)ring.GetPhyAddr();
-    __ubuf__ float *currFAddr = (__ubuf__ float *)currF.GetPhyAddr();
-    __ubuf__ float *state0FAddr = (__ubuf__ float *)state0F.GetPhyAddr();
-    __ubuf__ float *weightFAddr = (__ubuf__ float *)weightF.GetPhyAddr();
+    __ubuf__ T *winAddr = (__ubuf__ T *)window.GetPhyAddr();
+    __ubuf__ T *weightAddr = (__ubuf__ T *)weight.GetPhyAddr();
+    __ubuf__ T *biasAddr = (__ubuf__ T *)bias.GetPhyAddr();
+    __ubuf__ T *outAddr = (__ubuf__ T *)out.GetPhyAddr();
 
     uint16_t colLoopTimes = static_cast<uint16_t>(Ceil(dataCount, REGBASE_VECTOR_LENGTH));
     __VEC_SCOPE__
     {
-        RegTensor<T> ring;
-        RegTensor<float> currF;
-        RegTensor<float> state0F;
-        RegTensor<float> weightF;
-        RegTensor<float> tmp;
+        LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+        RegTensor<T> tokenT;
+        RegTensor<float> tokenF;
+        RegTensor<float> weight0F;
+        RegTensor<float> weight1F;
+        RegTensor<float> weight2F;
+        RegTensor<float> weight3F;
+        RegTensor<float> biasF;
+        RegTensor<float> accF;
+        RegTensor<float> tmpF;
         MaskReg pregLoop;
         for (uint16_t j = 0; j < colLoopTimes; ++j) {
             pregLoop = UpdateMask<float>(dataCount);
-            DataCopy<T, LoadDist::DIST_UNPACK_B16>(ring, ringAddr + j * REGBASE_VECTOR_LENGTH);
-            DataCopy(state0F, state0FAddr + j * REGBASE_VECTOR_LENGTH);
-            DataCopy(weightF, weightFAddr + j * REGBASE_VECTOR_LENGTH);
-            Cast<float, T, CAST_TRAIT_B16_TO_B32>(currF, ring, pregLoop);
-            Mul(currF, currF, weightF, pregLoop);
-            Add(state0F, state0F, currF, pregLoop);
-            if constexpr (hasActivation) {
-                Muls(tmp, state0F, -1.0f, pregLoop);
-                Exp(tmp, tmp, pregLoop);
-                Adds(tmp, tmp, 1.0f, pregLoop);
-                Div(currF, state0F, tmp, pregLoop);
-                DataCopy(currFAddr + j * REGBASE_VECTOR_LENGTH, currF, pregLoop);
-            } else {
-                DataCopy(state0FAddr + j * REGBASE_VECTOR_LENGTH, state0F, pregLoop);
+            LoadAlign<T, LoadDist::DIST_UNPACK_B16>(tokenT, weightAddr + j * REGBASE_VECTOR_LENGTH);
+            Cast<float, T, CAST_TRAIT_B16_TO_B32>(weight0F, tokenT, pregLoop);
+            LoadAlign<T, LoadDist::DIST_UNPACK_B16>(tokenT, weightAddr + rowStride + j * REGBASE_VECTOR_LENGTH);
+            Cast<float, T, CAST_TRAIT_B16_TO_B32>(weight1F, tokenT, pregLoop);
+            if constexpr (kWidth >= 3) {
+                LoadAlign<T, LoadDist::DIST_UNPACK_B16>(tokenT, weightAddr + 2 * rowStride + j * REGBASE_VECTOR_LENGTH);
+                Cast<float, T, CAST_TRAIT_B16_TO_B32>(weight2F, tokenT, pregLoop);
+            }
+            if constexpr (kWidth >= 4) {
+                LoadAlign<T, LoadDist::DIST_UNPACK_B16>(tokenT, weightAddr + 3 * rowStride + j * REGBASE_VECTOR_LENGTH);
+                Cast<float, T, CAST_TRAIT_B16_TO_B32>(weight3F, tokenT, pregLoop);
+            }
+            if constexpr (kHasBias) {
+                LoadAlign<T, LoadDist::DIST_UNPACK_B16>(tokenT, biasAddr + j * REGBASE_VECTOR_LENGTH);
+                Cast<float, T, CAST_TRAIT_B16_TO_B32>(biasF, tokenT, pregLoop);
+            }
+            for (uint16_t t = 0; t < winLen; ++t) {
+                LoadAlign<T, LoadDist::DIST_UNPACK_B16>(
+                    tokenT, winAddr + ((kMaxWidth - 1) + t) * rowStride + j * REGBASE_VECTOR_LENGTH);
+                Cast<float, T, CAST_TRAIT_B16_TO_B32>(tokenF, tokenT, pregLoop);
+                if constexpr (kWidth == 2) {
+                    Mul(accF, tokenF, weight1F, pregLoop);
+                } else if constexpr (kWidth == 3) {
+                    Mul(accF, tokenF, weight2F, pregLoop);
+                } else {
+                    Mul(accF, tokenF, weight3F, pregLoop);
+                }
+                LoadAlign<T, LoadDist::DIST_UNPACK_B16>(
+                    tokenT, winAddr + ((kMaxWidth - 2) + t) * rowStride + j * REGBASE_VECTOR_LENGTH);
+                Cast<float, T, CAST_TRAIT_B16_TO_B32>(tokenF, tokenT, pregLoop);
+                if constexpr (kWidth == 2) {
+                    Mul(tmpF, tokenF, weight0F, pregLoop);
+                } else if constexpr (kWidth == 3) {
+                    Mul(tmpF, tokenF, weight1F, pregLoop);
+                } else {
+                    Mul(tmpF, tokenF, weight2F, pregLoop);
+                }
+                Add(accF, accF, tmpF, pregLoop);
+                if constexpr (kWidth >= 3) {
+                    LoadAlign<T, LoadDist::DIST_UNPACK_B16>(
+                        tokenT, winAddr + ((kMaxWidth - 3) + t) * rowStride + j * REGBASE_VECTOR_LENGTH);
+                    Cast<float, T, CAST_TRAIT_B16_TO_B32>(tokenF, tokenT, pregLoop);
+                    if constexpr (kWidth == 3) {
+                        Mul(tmpF, tokenF, weight0F, pregLoop);
+                    } else {
+                        Mul(tmpF, tokenF, weight1F, pregLoop);
+                    }
+                    Add(accF, accF, tmpF, pregLoop);
+                }
+                if constexpr (kWidth >= 4) {
+                    LoadAlign<T, LoadDist::DIST_UNPACK_B16>(
+                        tokenT, winAddr + (0 + t) * rowStride + j * REGBASE_VECTOR_LENGTH);
+                    Cast<float, T, CAST_TRAIT_B16_TO_B32>(tokenF, tokenT, pregLoop);
+                    Mul(tmpF, tokenF, weight0F, pregLoop);
+                    Add(accF, accF, tmpF, pregLoop);
+                }
+                if constexpr (kHasBias) {
+                    Add(accF, accF, biasF, pregLoop);
+                }
+                if constexpr (kHasActivation) {
+                    Muls(tmpF, accF, -1.0f, pregLoop);
+                    Exp(tmpF, tmpF, pregLoop);
+                    Adds(tmpF, tmpF, 1.0f, pregLoop);
+                    Div(accF, accF, tmpF, pregLoop);
+                }
+                Cast<T, float, CAST_TRAIT_B32_TO_B16>(tokenT, accF, pregLoop);
+                StoreAlign<T, StoreDist::DIST_PACK_B32>(
+                    outAddr + t * rowStride + j * REGBASE_VECTOR_LENGTH, tokenT, pregLoop);
             }
         }
     }
 }
 
-template <typename T>
-static __simd_vf__ inline void AdvanceFnLocalPartialsWidthTwo(__ubuf__ T *ringAddr,
-                                                              __ubuf__ float *weight0FAddr,
-                                                              __ubuf__ float *state0FAddr, uint32_t dataCount,
-                                                              uint16_t colLoopTimes)
+template <typename T, int32_t kTemplateWidth, bool hasActivation>
+__aicore__ inline void ComputeFnRollingTokenPairRegbase(
+    LocalTensor<T> ringA, LocalTensor<T> ringB, LocalTensor<float> weightF, LocalTensor<float> state0F,
+    LocalTensor<float> state1F, LocalTensor<float> state2F, LocalTensor<T> outA, LocalTensor<T> outB,
+    uint32_t dataCount, uint32_t tileStep)
 {
-    RegTensor<T> ring;
-    RegTensor<float> currF;
-    RegTensor<float> weight0F;
-    RegTensor<float> state0F;
-    MaskReg pregLoop;
-    for (uint16_t j = 0; j < colLoopTimes; ++j) {
-        pregLoop = UpdateMask<float>(dataCount);
-        DataCopy<T, LoadDist::DIST_UNPACK_B16>(ring, ringAddr + j * REGBASE_VECTOR_LENGTH);
-        DataCopy(weight0F, weight0FAddr + j * REGBASE_VECTOR_LENGTH);
-        Cast<float, T, CAST_TRAIT_B16_TO_B32>(currF, ring, pregLoop);
-        Mul(state0F, currF, weight0F, pregLoop);
-        DataCopy(state0FAddr + j * REGBASE_VECTOR_LENGTH, state0F, pregLoop);
-    }
-}
+    __ubuf__ T *ringAAddr = (__ubuf__ T *)ringA.GetPhyAddr();
+    __ubuf__ T *ringBAddr = (__ubuf__ T *)ringB.GetPhyAddr();
+    __ubuf__ float *weightAddr = (__ubuf__ float *)weightF.GetPhyAddr();
+    __ubuf__ float *state0Addr = (__ubuf__ float *)state0F.GetPhyAddr();
+    __ubuf__ float *state1Addr = (__ubuf__ float *)state1F.GetPhyAddr();
+    __ubuf__ float *state2Addr = (__ubuf__ float *)state2F.GetPhyAddr();
+    __ubuf__ T *outAAddr = (__ubuf__ T *)outA.GetPhyAddr();
+    __ubuf__ T *outBAddr = (__ubuf__ T *)outB.GetPhyAddr();
 
-template <typename T>
-static __simd_vf__ inline void AdvanceFnLocalPartialsWidthThree(
-    __ubuf__ T *ringAddr, __ubuf__ float *weight0FAddr, __ubuf__ float *weight1FAddr,
-    __ubuf__ float *state0FAddr, __ubuf__ float *state1FAddr, uint32_t dataCount, uint16_t colLoopTimes)
-{
-    RegTensor<T> ring;
-    RegTensor<float> currF;
-    RegTensor<float> weight0F;
-    RegTensor<float> weight1F;
-    RegTensor<float> state0F;
-    RegTensor<float> state1F;
-    MaskReg pregLoop;
-    for (uint16_t j = 0; j < colLoopTimes; ++j) {
-        pregLoop = UpdateMask<float>(dataCount);
-        DataCopy<T, LoadDist::DIST_UNPACK_B16>(ring, ringAddr + j * REGBASE_VECTOR_LENGTH);
-        DataCopy(state1F, state1FAddr + j * REGBASE_VECTOR_LENGTH);
-        Cast<float, T, CAST_TRAIT_B16_TO_B32>(currF, ring, pregLoop);
-        DataCopy(weight1F, weight1FAddr + j * REGBASE_VECTOR_LENGTH);
-        Mul(state0F, currF, weight1F, pregLoop);
-        DataCopy(weight0F, weight0FAddr + j * REGBASE_VECTOR_LENGTH);
-        Add(state0F, state0F, state1F, pregLoop);
-        Mul(state1F, currF, weight0F, pregLoop);
-        DataCopy(state0FAddr + j * REGBASE_VECTOR_LENGTH, state0F, pregLoop);
-        DataCopy(state1FAddr + j * REGBASE_VECTOR_LENGTH, state1F, pregLoop);
-    }
-}
-
-template <typename T>
-static __simd_vf__ inline void AdvanceFnLocalPartialsWidthFour(
-    __ubuf__ T *ringAddr, __ubuf__ float *weight0FAddr, __ubuf__ float *weight1FAddr,
-    __ubuf__ float *weight2FAddr, __ubuf__ float *state0FAddr, __ubuf__ float *state1FAddr,
-    __ubuf__ float *state2FAddr, uint32_t dataCount, uint16_t colLoopTimes)
-{
-    RegTensor<T> ring;
-    RegTensor<float> currF;
-    RegTensor<float> weight0F;
-    RegTensor<float> weight1F;
-    RegTensor<float> weight2F;
-    RegTensor<float> state0F;
-    RegTensor<float> state1F;
-    RegTensor<float> state2F;
-    MaskReg pregLoop;
-    for (uint16_t j = 0; j < colLoopTimes; ++j) {
-        pregLoop = UpdateMask<float>(dataCount);
-        DataCopy<T, LoadDist::DIST_UNPACK_B16>(ring, ringAddr + j * REGBASE_VECTOR_LENGTH);
-        DataCopy(state1F, state1FAddr + j * REGBASE_VECTOR_LENGTH);
-        DataCopy(state2F, state2FAddr + j * REGBASE_VECTOR_LENGTH);
-        Cast<float, T, CAST_TRAIT_B16_TO_B32>(currF, ring, pregLoop);
-        DataCopy(weight2F, weight2FAddr + j * REGBASE_VECTOR_LENGTH);
-        Mul(state0F, currF, weight2F, pregLoop);
-        DataCopy(weight1F, weight1FAddr + j * REGBASE_VECTOR_LENGTH);
-        Add(state0F, state0F, state1F, pregLoop);
-        Mul(state1F, currF, weight1F, pregLoop);
-        DataCopy(weight0F, weight0FAddr + j * REGBASE_VECTOR_LENGTH);
-        Add(state1F, state1F, state2F, pregLoop);
-        Mul(state2F, currF, weight0F, pregLoop);
-        DataCopy(state0FAddr + j * REGBASE_VECTOR_LENGTH, state0F, pregLoop);
-        DataCopy(state1FAddr + j * REGBASE_VECTOR_LENGTH, state1F, pregLoop);
-        DataCopy(state2FAddr + j * REGBASE_VECTOR_LENGTH, state2F, pregLoop);
-    }
-}
-
-template <typename T, int32_t kTemplateWidth>
-__aicore__ inline void AdvanceFnLocalPartialsRegbase(LocalTensor<T> ring, LocalTensor<float> weightF,
-                                                     LocalTensor<float> state0F, LocalTensor<float> state1F,
-                                                     LocalTensor<float> state2F, uint32_t dataCount,
-                                                     uint32_t weightStep)
-{
     uint16_t colLoopTimes = static_cast<uint16_t>(Ceil(dataCount, REGBASE_VECTOR_LENGTH));
+    __VEC_SCOPE__
+    {
+        LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+        RegTensor<T> tokenT;
+        RegTensor<float> tokenF;
+        RegTensor<float> weight0F;
+        RegTensor<float> weight1F;
+        RegTensor<float> weight2F;
+        RegTensor<float> weight3F;
+        RegTensor<float> state0F;
+        RegTensor<float> state1F;
+        RegTensor<float> state2F;
+        RegTensor<float> outputF;
+        RegTensor<float> tmpF;
+        MaskReg pregLoop;
+        for (uint16_t j = 0; j < colLoopTimes; ++j) {
+            pregLoop = UpdateMask<float>(dataCount);
+            LoadAlign<float>(weight0F, weightAddr + j * REGBASE_VECTOR_LENGTH);
+            LoadAlign<float>(weight1F, weightAddr + tileStep + j * REGBASE_VECTOR_LENGTH);
+            if constexpr (kTemplateWidth >= 3) {
+                LoadAlign<float>(weight2F, weightAddr + 2 * tileStep + j * REGBASE_VECTOR_LENGTH);
+            }
+            if constexpr (kTemplateWidth >= 4) {
+                LoadAlign<float>(weight3F, weightAddr + 3 * tileStep + j * REGBASE_VECTOR_LENGTH);
+            }
+            LoadAlign<float>(state0F, state0Addr + j * REGBASE_VECTOR_LENGTH);
+            if constexpr (kTemplateWidth >= 3) {
+                LoadAlign<float>(state1F, state1Addr + j * REGBASE_VECTOR_LENGTH);
+            }
+            if constexpr (kTemplateWidth >= 4) {
+                LoadAlign<float>(state2F, state2Addr + j * REGBASE_VECTOR_LENGTH);
+            }
 
-    __ubuf__ T *ringAddr = (__ubuf__ T *)ring.GetPhyAddr();
-    __ubuf__ float *weight0FAddr = (__ubuf__ float *)weightF.GetPhyAddr();
-    __ubuf__ float *state0FAddr = (__ubuf__ float *)state0F.GetPhyAddr();
-    if constexpr (kTemplateWidth == 2) {
-        AscendC::VF_CALL<AdvanceFnLocalPartialsWidthTwo<T>>(ringAddr, weight0FAddr, state0FAddr, dataCount,
-                                                            colLoopTimes);
-    } else if constexpr (kTemplateWidth == 3) {
-        __ubuf__ float *weight1FAddr = weight0FAddr + weightStep;
-        __ubuf__ float *state1FAddr = (__ubuf__ float *)state1F.GetPhyAddr();
-        AscendC::VF_CALL<AdvanceFnLocalPartialsWidthThree<T>>(
-            ringAddr, weight0FAddr, weight1FAddr, state0FAddr, state1FAddr, dataCount, colLoopTimes);
-    } else if constexpr (kTemplateWidth == 4) {
-        __ubuf__ float *weight1FAddr = weight0FAddr + weightStep;
-        __ubuf__ float *weight2FAddr = weight1FAddr + weightStep;
-        __ubuf__ float *state1FAddr = (__ubuf__ float *)state1F.GetPhyAddr();
-        __ubuf__ float *state2FAddr = (__ubuf__ float *)state2F.GetPhyAddr();
-        AscendC::VF_CALL<AdvanceFnLocalPartialsWidthFour<T>>(
-            ringAddr, weight0FAddr, weight1FAddr, weight2FAddr, state0FAddr, state1FAddr, state2FAddr, dataCount,
-            colLoopTimes);
+            LoadAlign<T, LoadDist::DIST_UNPACK_B16>(tokenT, ringAAddr + j * REGBASE_VECTOR_LENGTH);
+            Cast<float, T, CAST_TRAIT_B16_TO_B32>(tokenF, tokenT, pregLoop);
+            if constexpr (kTemplateWidth == 2) {
+                Mul(tmpF, tokenF, weight1F, pregLoop);
+                Add(outputF, state0F, tmpF, pregLoop);
+            } else if constexpr (kTemplateWidth == 3) {
+                Mul(tmpF, tokenF, weight2F, pregLoop);
+                Add(outputF, state0F, tmpF, pregLoop);
+            } else if constexpr (kTemplateWidth == 4) {
+                Mul(tmpF, tokenF, weight3F, pregLoop);
+                Add(outputF, state0F, tmpF, pregLoop);
+            }
+            if constexpr (hasActivation) {
+                Muls(tmpF, outputF, -1.0f, pregLoop);
+                Exp(tmpF, tmpF, pregLoop);
+                Adds(tmpF, tmpF, 1.0f, pregLoop);
+                Div(outputF, outputF, tmpF, pregLoop);
+            }
+            if constexpr (IsSameType<T, float>::value) {
+                StoreAlign<float>(outAAddr + j * REGBASE_VECTOR_LENGTH, outputF, pregLoop);
+            } else {
+                Cast<T, float, CAST_TRAIT_B32_TO_B16>(tokenT, outputF, pregLoop);
+                StoreAlign<T, StoreDist::DIST_PACK_B32>(outAAddr + j * REGBASE_VECTOR_LENGTH, tokenT, pregLoop);
+            }
+            if constexpr (kTemplateWidth == 2) {
+                Mul(state0F, tokenF, weight0F, pregLoop);
+            } else if constexpr (kTemplateWidth == 3) {
+                Mul(tmpF, tokenF, weight1F, pregLoop);
+                Add(state0F, state1F, tmpF, pregLoop);
+                Mul(state1F, tokenF, weight0F, pregLoop);
+            } else if constexpr (kTemplateWidth == 4) {
+                Mul(tmpF, tokenF, weight2F, pregLoop);
+                Add(state0F, state1F, tmpF, pregLoop);
+                Mul(tmpF, tokenF, weight1F, pregLoop);
+                Add(state1F, state2F, tmpF, pregLoop);
+                Mul(state2F, tokenF, weight0F, pregLoop);
+            }
+
+            LoadAlign<T, LoadDist::DIST_UNPACK_B16>(tokenT, ringBAddr + j * REGBASE_VECTOR_LENGTH);
+            Cast<float, T, CAST_TRAIT_B16_TO_B32>(tokenF, tokenT, pregLoop);
+            if constexpr (kTemplateWidth == 2) {
+                Mul(tmpF, tokenF, weight1F, pregLoop);
+                Add(outputF, state0F, tmpF, pregLoop);
+            } else if constexpr (kTemplateWidth == 3) {
+                Mul(tmpF, tokenF, weight2F, pregLoop);
+                Add(outputF, state0F, tmpF, pregLoop);
+            } else if constexpr (kTemplateWidth == 4) {
+                Mul(tmpF, tokenF, weight3F, pregLoop);
+                Add(outputF, state0F, tmpF, pregLoop);
+            }
+            if constexpr (hasActivation) {
+                Muls(tmpF, outputF, -1.0f, pregLoop);
+                Exp(tmpF, tmpF, pregLoop);
+                Adds(tmpF, tmpF, 1.0f, pregLoop);
+                Div(outputF, outputF, tmpF, pregLoop);
+            }
+            if constexpr (IsSameType<T, float>::value) {
+                StoreAlign<float>(outBAddr + j * REGBASE_VECTOR_LENGTH, outputF, pregLoop);
+            } else {
+                Cast<T, float, CAST_TRAIT_B32_TO_B16>(tokenT, outputF, pregLoop);
+                StoreAlign<T, StoreDist::DIST_PACK_B32>(outBAddr + j * REGBASE_VECTOR_LENGTH, tokenT, pregLoop);
+            }
+            if constexpr (kTemplateWidth == 2) {
+                Mul(state0F, tokenF, weight0F, pregLoop);
+            } else if constexpr (kTemplateWidth == 3) {
+                Mul(tmpF, tokenF, weight1F, pregLoop);
+                Add(state0F, state1F, tmpF, pregLoop);
+                Mul(state1F, tokenF, weight0F, pregLoop);
+            } else if constexpr (kTemplateWidth == 4) {
+                Mul(tmpF, tokenF, weight2F, pregLoop);
+                Add(state0F, state1F, tmpF, pregLoop);
+                Mul(tmpF, tokenF, weight1F, pregLoop);
+                Add(state1F, state2F, tmpF, pregLoop);
+                Mul(state2F, tokenF, weight0F, pregLoop);
+            }
+
+            StoreAlign<float>(state0Addr + j * REGBASE_VECTOR_LENGTH, state0F, pregLoop);
+            if constexpr (kTemplateWidth >= 3) {
+                StoreAlign<float>(state1Addr + j * REGBASE_VECTOR_LENGTH, state1F, pregLoop);
+            }
+            if constexpr (kTemplateWidth >= 4) {
+                StoreAlign<float>(state2Addr + j * REGBASE_VECTOR_LENGTH, state2F, pregLoop);
+            }
+        }
     }
 }
 

@@ -1,0 +1,439 @@
+"""Offline contracts for the common Daily and Release Actions path."""
+import base64
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+import zipfile
+
+import build_env
+import build_wheels
+import package_plan as ci
+import pipeline
+import regression as smoke
+import obs_publish as obs
+import upload_plan
+import wheel_contract as wheels
+
+MONDAY = dt.date(2026, 12, 14)
+SHA = "a" * 40
+SETTINGS = {"RELEASE_ENABLED": "true", "RELEASE_VERSION": "26.11.0"}
+REF = {"ref": "refs/heads/v26.11.0", "object": {"type": "commit", "sha": SHA}}
+
+
+def daily(day, *args):
+    return {"date": day.strftime("%Y%m%d"), "schema": ci.SCHEMA,
+            "branches": [{"branch": "main", "sha": SHA}]}
+
+
+def release():
+    with patch.object(ci, "request_json", return_value=REF) as get:
+        plan = ci.workflow_plan("release", "workflow_dispatch", SETTINGS, MONDAY)
+        assert get.call_args.args[0].endswith("/git/ref/heads/v26.11.0")
+    return plan
+
+
+class TriggerTests(unittest.TestCase):
+    @patch.object(ci, "build_plan", side_effect=daily)
+    def test_one_model_day_or_disabled(self, build):
+        for weekday in range(8):
+            env = {"DAILY_MODEL_WEEKDAY": str(weekday)}
+            plans = [ci.workflow_plan("daily", "schedule", env, MONDAY + dt.timedelta(days=i)) for i in range(7)]
+            self.assertEqual([i for i, plan in enumerate(plans, 1) if plan["run_models"]],
+                             [weekday] if weekday else [])
+            self.assertTrue(all(len(wheels.expected_rows(p)) == 6 for p in plans))
+        self.assertFalse(ci.workflow_plan("daily", "schedule", {}, MONDAY)["run_models"])
+        with self.assertRaises(ValueError):
+            ci.workflow_plan("daily", "push", {}, MONDAY)
+
+    @patch.object(ci, "build_plan", side_effect=daily)
+    def test_manual_daily_reuses_scheduled_plan_even_when_timer_is_off(self, build):
+        for weekday in ("0", "1", "7"):
+            env = {"DAILY_MODEL_WEEKDAY": weekday, "DAILY_MIRROR_SCHEDULE": "enabled"}
+            scheduled = ci.workflow_plan("daily", "schedule", env, MONDAY)
+            scheduled_call = build.call_args
+            env["DAILY_MIRROR_SCHEDULE"] = "disabled"
+            manual = ci.workflow_plan("daily", "workflow_dispatch", env, MONDAY)
+            self.assertEqual(build.call_args, scheduled_call)
+            self.assertEqual(manual, scheduled)
+            self.assertEqual(ci.build_matrix(manual), ci.build_matrix(scheduled))
+
+    def test_invalid_configuration_fails_before_network(self):
+        with patch.object(ci, "request_json") as request:
+            for weekday in ("8", "-1", "Mon", "01"):
+                with self.assertRaises(ValueError):
+                    ci.workflow_plan("daily", "schedule", {"DAILY_MODEL_WEEKDAY": weekday}, MONDAY)
+            for env in ({}, dict(SETTINGS, RELEASE_ENABLED="false"), dict(SETTINGS, RELEASE_VERSION=""),
+                        dict(SETTINGS, RELEASE_VERSION="26.11.0.post1"), dict(SETTINGS, RELEASE_VERSION="../main")):
+                with self.assertRaises(ValueError):
+                    ci.workflow_plan("release", "workflow_dispatch", env, MONDAY)
+            with self.assertRaises(ValueError):
+                ci.workflow_plan("release", "schedule", SETTINGS, MONDAY)
+            request.assert_not_called()
+
+    def test_release_always_runs_models_and_pins_six_wheels(self):
+        plan = release()
+        self.assertTrue(plan["run_models"])
+        rows = wheels.expected_rows(plan)
+        self.assertEqual(len(rows), 6)
+        self.assertEqual({(r["sha"], r["branch"], r["version"]) for r in rows},
+                         {(SHA, "v26.11.0", "26.11.0")})
+        for ref in (dict(REF, ref="refs/tags/v26.11.0"), dict(REF, object=dict(type="commit", sha="1234567"))):
+            with patch.object(ci, "request_json", return_value=ref), self.assertRaises(ValueError):
+                ci.workflow_plan("release", "workflow_dispatch", SETTINGS, MONDAY)
+
+    def test_trigger_modes_and_independent_native_jobs(self):
+        import yaml
+
+        workflows = Path(__file__).resolve().parents[3] / ".github/workflows"
+
+        def load(name):
+            return yaml.load((workflows / name).read_text(encoding="utf8"), Loader=yaml.BaseLoader)
+
+        for name, channel, switch in [
+            ("Nightly-CI-Version-pipeline_fla.yml", "daily", "vars.DAILY_MIRROR_SCHEDULE"),
+            ("release.yml", "release", "vars.RELEASE_ENABLED"),
+        ]:
+            caller = load(name)
+            triggers = {"workflow_dispatch": ""}
+            if channel == "daily":
+                triggers["schedule"] = [{"cron": "30 16 * * *"}]
+            self.assertEqual(caller["on"], triggers)
+            job, = caller["jobs"].values()
+            self.assertEqual(job["uses"], "./.github/workflows/build-regression.yml")
+            self.assertEqual(job.get("secrets"), "inherit", name)
+            self.assertEqual(job["with"], {"channel": channel})
+            self.assertIn(switch, job["if"])
+            self.assertIn("github.ref == 'refs/heads/main'", job["if"])
+            if channel == "daily":
+                self.assertIn("github.event_name == 'workflow_dispatch' ||", job["if"])
+                self.assertIn("github.event_name == 'schedule' && vars.DAILY_MIRROR_SCHEDULE == 'enabled'",
+                              job["if"])
+        shared = load("build-regression.yml")
+        self.assertEqual(list(shared["on"]), ["workflow_call"])
+        jobs = shared["jobs"]
+        self.assertEqual(set(jobs), {"plan", "native"})
+        native = jobs["native"]
+        self.assertEqual(native["needs"], "plan")
+        self.assertEqual(native["environment"], "daily-mirror")
+        self.assertEqual(native["strategy"]["fail-fast"], "false")
+        self.assertNotIn("continue-on-error", native)
+        self.assertEqual([step["run"] for step in native["steps"]
+                          if "OBS_SECRET_KEY" in step.get("env", {})],
+                         ['"$FLA_PKG_RUN_ROOT/venv/bin/python" ci/publish/pipeline.py'])
+        for plan in (release(), daily(MONDAY)):
+            rows = ci.build_matrix(plan)["include"]
+            self.assertEqual([(r["arch"], r["platform"]) for r in rows], [("arm", "A2"), ("x86", "A5")])
+            self.assertEqual({r["runner"] for r in rows}, set(ci.DEFAULT_RUNNERS.values()))
+
+
+class PipelineTests(unittest.TestCase):
+    def exercise(self, plan, arch, fail=""):
+        target = wheels.TARGETS[arch][0]
+        branches = [row["branch"] for row in plan["branches"]]
+        builds, uploads, tests = [], [], []
+        started_upload = threading.Event()
+        started_test = threading.Event()
+        next_build = threading.Event()
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp) / "reports"
+            env = dict(PLAN_JSON=json.dumps(plan), DAILY_ARCH=arch, REPORTS=str(reports),
+                       FLA_PKG_RUN_ROOT=tmp, FLA_DAILY_RUN_ID="42-1", FLA_PKG_DOCKER_IMAGE="img",
+                       OBS_ACCESS_KEY="key", OBS_SECRET_KEY="secret")
+
+            def build(repo, root, plan, row, run_id, image, results):
+                self.assertNotIn("OBS_SECRET_KEY", os.environ)
+                self.assertNotIn("OBS_ACCESS_KEY", os.environ)
+                self.assertEqual((repo.name, row["arch"], run_id), (row["branch"], arch, "42-1"))
+                if len(builds) == 1:
+                    if fail != "target":
+                        self.assertTrue(started_test.wait(5))
+                        self.assertTrue(started_upload.wait(5))
+                    next_build.set()
+                builds.append((row["branch"], row["soc"]))
+                if (fail == "target" and len(builds) == 1) or (fail == "other" and len(builds) == 3):
+                    raise RuntimeError("CPU validation failed")
+                results.append(row)
+                return repo / row["soc"], row
+
+            def publish(wheel, info, key, secret):
+                self.assertEqual((key, secret), ("key", "secret"))
+                uploads.append((info["branch"], info["soc"]))
+                started_upload.set()
+                self.assertTrue(next_build.wait(5))
+                if fail == "upload" and len(uploads) == 1:
+                    raise RuntimeError("OBS failed")
+                return info
+
+            def test(command, *, env, check):
+                self.assertTrue(check)
+                self.assertEqual(command, ["bash", "ci/publish/run_regression.sh"])
+                self.assertNotIn("OBS_SECRET_KEY", env)
+                self.assertNotIn("OBS_ACCESS_KEY", env)
+                branch = env["DAILY_BRANCH"]
+                self.assertEqual(Path(env["REPORTS"]), reports / branch)
+                tests.append((branch, env["DAILY_ARCH"]))
+                started_test.set()
+                self.assertTrue(next_build.wait(5))
+                if fail == "regression" and len(tests) == 1:
+                    raise subprocess.CalledProcessError(1, command)
+                return subprocess.CompletedProcess(command, 0)
+
+            with patch.dict(os.environ, env), patch.object(pipeline, "checkout", side_effect=lambda p, sha: p.mkdir()), \
+                    patch.object(pipeline, "build_native", side_effect=build), \
+                    patch.object(pipeline, "upload", side_effect=publish), \
+                    patch.object(pipeline.subprocess, "run", side_effect=test):
+                self.assertEqual(pipeline.run(), int(bool(fail)))
+            self.assertEqual(builds[:len(branches)], [(b, target) for b in branches])
+            self.assertCountEqual(builds, [(b, soc) for b in branches for soc in wheels.SOC_TO_PACKAGE])
+            rejected = {"target": 0, "other": 2}.get(fail)
+            self.assertEqual(uploads, [row for i, row in enumerate(builds) if i != rejected])
+            self.assertEqual(tests, [(b, arch) for b in branches[int(fail == "target"):]])
+            for branch in branches:
+                verified = json.loads((reports / branch / "upload.json").read_bytes())["verified"]
+                expected = [soc for b, soc in uploads[int(fail == "upload"):] if b == branch]
+                self.assertEqual([r["soc"] for r in verified], expected)
+
+    def test_daily_selected_branches_and_release_version_only(self):
+        branches = ("main", "v26.10.0", "v26.11.0", "v26.12.0")
+        with patch.object(ci, "DEFAULT_BRANCHES", branches), \
+                patch.object(ci, "has_formal_release", side_effect=lambda b, *_: (b in branches[1:3], "")), \
+                patch.object(ci, "resolve_commit", return_value=SHA):
+            plan = ci.workflow_plan("daily", "schedule", {}, MONDAY)
+        self.assertEqual([r["branch"] for r in plan["branches"]], ["main", "v26.12.0"])
+        for arch in ("arm", "x86"):
+            self.exercise(plan, arch)
+            self.exercise(release(), arch)
+
+    def test_partial_checkout_cannot_build_or_publish(self):
+        def partial(repo, sha):
+            repo.mkdir()
+            raise RuntimeError("incomplete checkout")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(PLAN_JSON=json.dumps(release()), DAILY_ARCH="arm", FLA_PKG_RUN_ROOT=tmp,
+                       REPORTS=tmp, FLA_DAILY_RUN_ID="42-1", FLA_PKG_DOCKER_IMAGE="img")
+            with patch.dict(os.environ, env), patch.object(pipeline, "checkout", side_effect=partial) as checkout, \
+                    patch.object(pipeline, "build_native") as build, patch.object(pipeline, "upload") as upload, \
+                    patch.object(pipeline.subprocess, "run") as test:
+                self.assertEqual(pipeline.run(), 1)
+                checkout.assert_called_once()
+                build.assert_not_called()
+                upload.assert_not_called()
+                test.assert_not_called()
+
+    def test_independent_failures_do_not_cancel_other_work(self):
+        plan = dict(daily(MONDAY), channel="daily")
+        plan["branches"].append({"branch": "v26.12.0", "sha": "b" * 40})
+        for failure in ("target", "other", "upload", "regression"):
+            with self.subTest(failure=failure):
+                self.exercise(plan, "x86", failure)
+
+
+class NativeBuildTests(unittest.TestCase):
+    def build(self, root, plan, arch, gate_error=False, missing=False, head=SHA):
+        branch = plan["branches"][0]["branch"]
+        machine = wheels.ARCH_TO_WHEEL[arch]
+        version = plan.get("release_version") or wheels.version_for(branch, plan["date"], SHA)
+
+        def compile_wheel(repo, soc, folder, log, **kwargs):
+            if missing and soc == "ascend910_93":
+                return []
+            name = wheels.wheel_name(wheels.SOC_TO_PACKAGE[soc], branch, plan["date"], SHA,
+                                     machine, plan.get("release_version", ""))
+            path = folder / name
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("fixture.dist-info/METADATA", f"Version: {version}\n")
+            return [path]
+
+        def check(path, cpu):
+            if gate_error:
+                raise RuntimeError("CPU check failed")
+            return dict(status="success", wheel=path.name, arch=cpu, sha256=build_env.digest(path))
+
+        with patch.dict(os.environ), patch.object(build_wheels.platform, "machine", return_value=machine), \
+                patch.object(build_wheels.subprocess, "check_output", return_value=head), \
+                patch.object(build_wheels, "read_public_version", return_value="26.11.0"), \
+                patch.object(build_wheels, "prepare_version_hook"), \
+                patch.object(build_wheels, "build_local", side_effect=compile_wheel), \
+                patch.object(build_env, "ensure_cpu_install", side_effect=check):
+            results = []
+            rows = [r for r in wheels.expected_rows(plan) if r["arch"] == arch]
+            rows.sort(key=lambda r: r["soc"] != wheels.TARGETS[arch][0])
+            for row in rows:
+                path, info = build_wheels.build_native(root, root, plan, row, "42-1", "sha256:" + "d"*64, results)
+                if len(results) == 1:
+                    local, meta = smoke.local_wheel(root, plan, branch, arch, "42-1")
+                    self.assertEqual((local, meta["sha256"]), (path, info["sha256"]))
+
+    def test_six_local_wheels_per_version_feed_upload_and_regression(self):
+        for plan in (release(), dict(daily(MONDAY), channel="daily", run_models=False)):
+            branch = plan["branches"][0]["branch"]
+            names = set()
+            for arch in wheels.ARCH_TO_WHEEL:
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    self.build(root, plan, arch)
+                    args = (root, plan, branch, arch)
+                    uploads = wheels.planned_wheels(*args, "42-1")
+                    local, meta = smoke.local_wheel(*args, "42-1")
+                    self.assertEqual(len(uploads), 3)
+                    self.assertIn((local, meta["sha256"]), [(w, i["sha256"]) for w, i in uploads])
+                    self.assertEqual(meta["run_models"], plan["run_models"])
+                    self.assertEqual(meta["target"], wheels.TARGETS[arch][1])
+                    names.update(path.name for path, _ in uploads)
+                    with self.assertRaises(ValueError):
+                        wheels.planned_wheels(*args, "42-2")
+                    local.write_bytes(b"changed")
+                    for consumer in (wheels.planned_wheels, smoke.local_wheel):
+                        with self.assertRaises(ValueError):
+                            consumer(*args, "42-1")
+            self.assertEqual(len(names), 6)
+
+    def test_invalid_wheel_never_enters_the_manifest(self):
+        for options in (dict(missing=True), dict(gate_error=True), dict(head="b" * 40)):
+            with self.subTest(**options), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                with self.assertRaises((RuntimeError, ValueError)):
+                    self.build(root, release(), "arm", **options)
+                manifests = list(root.rglob("manifest.json"))
+                if options.get("missing"):
+                    manifest, = manifests
+                    self.assertEqual([r["soc"] for r in json.loads(manifest.read_bytes())["results"]],
+                                     ["ascend910b"])
+                else:
+                    self.assertFalse(manifests)
+
+
+class RegressionTests(unittest.TestCase):
+    def exercise(self, enabled, model_rc, atk_rc):
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            meta = dict(run_models=enabled, sha=SHA, version="26.11.0", date="20261214", target="A5")
+            order = []
+
+            def model(cmd, env):
+                self.assertIn("2026-12-14", cmd)
+                self.assertIn("a5", cmd)
+                order.append("model")
+                if model_rc is None:
+                    raise OSError("launch failed")
+                dest = Path(cmd[-1])
+                dest.mkdir()
+                (dest / "summary.json").write_text(json.dumps(dict(
+                    cases={"example": model_rc == 0}, passed=model_rc == 0, expected=1,
+                    head_sha=env["CI_ACCURACY_HEAD_SHA"], package_version=env["CI_MODEL_PACKAGE_VERSION"])))
+                return SimpleNamespace(returncode=model_rc)
+
+            def atk(*args):
+                order.append("atk")
+                return atk_rc
+
+            with patch.object(smoke.subprocess, "run", side_effect=model), patch.object(smoke, "run", side_effect=atk):
+                result = smoke.run_regressions(None, meta, reports, 1)
+            self.assertEqual(order, ["model", "atk"] if enabled else ["atk"])
+            self.assertEqual(result, int(bool(atk_rc) or (enabled and model_rc != 0)))
+
+    def test_atk_runs_once_after_models_even_if_failed_or_missing(self):
+        for model_rc in (0, 1, None):
+            for atk_rc in (0, 1):
+                self.exercise(True, model_rc, atk_rc)
+
+    def test_atk_runs_once_without_models(self):
+        for atk_rc in (0, 1):
+            self.exercise(False, None, atk_rc)
+
+
+class SourceTests(unittest.TestCase):
+    def setUp(self):
+        self.objects = {}
+        self.removed = []
+        self.puts = []
+        self.package = wheels.SOC_TO_PACKAGE["ascend910b"]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.wheel = Path(tmp.name) / wheels.wheel_name(self.package, "main", "20261214", SHA, "aarch64")
+        self.wheel.write_bytes(b"built bytes")
+        self.info = dict(package=self.package, channel="daily", sha256=build_env.digest(self.wheel))
+        headers = patch.dict(sys.modules, {"obs": SimpleNamespace(PutObjectHeader=SimpleNamespace)})
+        headers.start()
+        self.addCleanup(headers.stop)
+
+    def listObjects(self, bucket, prefix, **kwargs):
+        contents = [SimpleNamespace(key=k, etag=v.etag, size=v.size)
+                    for k, v in self.objects.items() if k.startswith(prefix)]
+        return SimpleNamespace(status=200, body=SimpleNamespace(contents=contents, isTruncated=False))
+
+    def putFile(self, bucket, key, path, headers):
+        data = Path(path).read_bytes()
+        md5 = hashlib.md5(data, usedforsecurity=False)
+        self.assertEqual(base64.b64decode(headers.md5), md5.digest())
+        self.assertEqual(headers.contentLength, len(data))
+        self.puts.append(key)
+        self.objects[key] = obs.RemoteObject(len(data), md5.hexdigest())
+        return SimpleNamespace(status=200)
+
+    def deleteObject(self, bucket, key):
+        self.removed.append(key)
+        del self.objects[key]
+        return SimpleNamespace(status=204)
+
+    def test_daily_verifies_both_keys_and_retires_only_same_slot(self):
+        prefix = obs.NIGHTLY_PREFIX + "/flash-linear-attention-npu-a2/latest/"
+        old = prefix + self.wheel.name.replace("20261214", "20261213")
+        other = old.replace("aarch64", "x86_64")
+        self.objects[old] = self.objects[other] = obs.RemoteObject(3, "0" * 32)
+        report = upload_plan.publish(self, self.wheel, self.info)
+        self.assertEqual(len(report["objects"]), 2)
+        self.assertEqual(self.removed, [old])
+        self.assertIn(other, self.objects)
+        self.assertTrue(all(key.startswith(obs.NIGHTLY_PREFIX + "/") for key in self.puts))
+
+    def test_release_replaces_six_wheels_and_skips_identical_retries(self):
+        expected = {}
+        for commit in ("a", "b"):
+            for package in wheels.SOC_TO_PACKAGE.values():
+                for arch in wheels.ARCH_TO_WHEEL.values():
+                    name = f"{package}-26.11.0-py3-none-manylinux_2_34_{arch}.whl"
+                    wheel = self.wheel.with_name(name)
+                    # Same length across builds: size alone cannot identify the content.
+                    data = f"{name}:{commit}".encode()
+                    wheel.write_bytes(data)
+                    info = dict(package=package, channel="release", sha=commit * 40,
+                                sha256=build_env.digest(wheel))
+                    key = f"{obs.PREFIX_ROOT}/{package.replace('_', '-')}/{name}"
+                    expected[key] = obs.RemoteObject(len(data), hashlib.md5(data, usedforsecurity=False).hexdigest())
+                    self.assertEqual(upload_plan.publish(self, wheel, info)["objects"], {key: "uploaded"})
+                    retry = upload_plan.publish(self, wheel, info)
+                    self.assertEqual(retry["objects"], {key: "verified-existing"})
+            self.assertEqual(self.objects, expected)
+        self.assertEqual(len(self.puts), 12)
+        self.assertFalse(self.removed)
+
+    def test_release_fails_when_put_succeeds_but_previous_bytes_remain(self):
+        wheel = self.wheel.with_name(f"{self.package}-26.11.0-py3-none-manylinux_2_34_aarch64.whl")
+        wheel.write_bytes(b"old")
+        info = dict(self.info, channel="release", sha256=build_env.digest(wheel))
+        key, = upload_plan.publish(self, wheel, info)["objects"]
+        previous = self.objects[key]
+        wheel.write_bytes(b"new")
+        info["sha256"] = build_env.digest(wheel)
+        with patch.object(self, "putFile", return_value=SimpleNamespace(status=200)) as put:
+            with self.assertRaisesRegex(RuntimeError, "size/ETag verification failed"):
+                upload_plan.publish(self, wheel, info)
+            put.assert_called_once()
+        self.assertEqual(self.objects[key], previous)
+        self.assertFalse(self.removed)
+
+    def test_successful_put_with_wrong_etag_does_not_authorize_cleanup(self):
+        with patch.object(self, "putFile", return_value=SimpleNamespace(status=200)), self.assertRaises(RuntimeError):
+            upload_plan.publish(self, self.wheel, self.info)
+        self.assertFalse(self.removed)

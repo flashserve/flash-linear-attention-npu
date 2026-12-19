@@ -1,0 +1,88 @@
+"""Publish one validated native wheel to OBS."""
+import base64
+import hashlib
+
+from package_plan import stale_latest_keys
+import obs_publish as obs
+
+
+def obs_prefix(channel, package):
+    base = obs.NIGHTLY_PREFIX if channel == "daily" else obs.PREFIX_ROOT
+    return f"{base}/{package.replace('_', '-')}"
+
+
+def list_project(client, bucket, prefix):
+    status, message, objects = obs.list_all(client, bucket, prefix + "/")
+    if not obs.is_ok(status):
+        raise RuntimeError(f"OBS listing failed: {prefix}: {status} {message}")
+    return objects
+
+
+def stat_object(client, key):
+    status, message, objects = obs.list_all(client, obs.DEFAULT_BUCKET, key, page_size=10)
+    if not obs.is_ok(status):
+        raise RuntimeError(f"OBS listing failed: {key}: {status} {message}")
+    return objects.get(key)
+
+
+def ensure_object(client, wheel, key, identity):
+    existing = stat_object(client, key)
+    if existing == identity:
+        return "verified-existing"
+
+    from obs import PutObjectHeader
+    md5 = base64.b64encode(bytes.fromhex(identity.etag)).decode("ascii")
+    headers = PutObjectHeader(md5=md5, contentLength=identity.size)
+    response = client.putFile(obs.DEFAULT_BUCKET, key, str(wheel), headers=headers)
+    status, message = obs.resp_status(response)
+    if not obs.is_ok(status) or stat_object(client, key) != identity:
+        raise RuntimeError(f"OBS PUT or size/ETag verification failed: {key}: {status} {message}")
+    return "uploaded"
+
+
+def publish(client, wheel, info):
+    channel = info["channel"]
+    prefix = obs_prefix(channel, info["package"])
+    # Only a single PUT gives the MD5 ETag used as the source-side receipt.
+    if wheel.stat().st_size > obs.MULTIPART_THRESHOLD:
+        raise ValueError(f"Cannot verify a multipart wheel using MD5: {wheel.name}")
+    digest = hashlib.md5(usedforsecurity=False)
+    sha = hashlib.sha256()
+    with wheel.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+            sha.update(block)
+    if sha.hexdigest() != info["sha256"]:
+        raise ValueError(f"Wheel changed after validation: {wheel.name}")
+    identity = obs.RemoteObject(wheel.stat().st_size, digest.hexdigest())
+    keys = [f"{prefix}/{wheel.name}"]
+    if channel == "daily":
+        latest = prefix + "/latest"
+        stale_latest_keys(list_project(client, obs.DEFAULT_BUCKET, latest), latest, [wheel.name])
+        keys.append(f"{latest}/{wheel.name}")
+    results = {key: ensure_object(client, wheel, key, identity) for key in keys}
+    if channel == "daily":
+        # Check both destinations again before retiring older versions of this slot.
+        listing = list_project(client, obs.DEFAULT_BUCKET, latest)
+        if listing.get(keys[1]) != identity or stat_object(client, keys[0]) != identity:
+            raise RuntimeError("OBS objects changed before latest cleanup")
+        stale = stale_latest_keys(listing, latest, [wheel.name])
+        if len(stale) > 200:
+            raise RuntimeError("Too many obsolete latest objects")
+        for key in stale:
+            status, message = obs.resp_status(client.deleteObject(obs.DEFAULT_BUCKET, key))
+            if not obs.is_ok(status):
+                raise RuntimeError(f"Could not retire {key}: {status} {message}")
+    return dict(info, size=identity.size, md5=identity.etag, objects=results)
+
+
+def upload(wheel, info, access_key, secret_key):
+    if not access_key or not secret_key:
+        raise RuntimeError("Missing OBS credentials")
+    client = obs.build_client(obs.DEFAULT_ENDPOINT, access_key, secret_key)
+    try:
+        receipt = publish(client, wheel, info)
+        print(f"OBS verified {wheel.name} sha256={info['sha256']}", flush=True)
+        return receipt
+    finally:
+        client.close()
