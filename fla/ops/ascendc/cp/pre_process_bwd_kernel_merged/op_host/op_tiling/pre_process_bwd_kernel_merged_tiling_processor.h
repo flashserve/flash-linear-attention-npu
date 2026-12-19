@@ -233,11 +233,11 @@ public:
             "gk must be [B,Hv,T,K]");
         return ge::GRAPH_FAILED;
     }
-            if (ctx_.gkDtype != ctx_.qDtype) {
+            if (ctx_.gkDtype != ctx_.qDtype && ctx_.gkDtype != ge::DT_FLOAT) {
         OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(ctx_.nodeName, "q/k,gk",
             ge::TypeUtils::DataTypeToSerialString(ctx_.qDtype) + "," +
                 ge::TypeUtils::DataTypeToSerialString(ctx_.gkDtype),
-            "gk dtype must be the same as q/k dtype");
+            "gk dtype must be FP32 or the same as q/k dtype");
         return ge::GRAPH_FAILED;
     }
             gateMode_ = PRE_PROCESS_BWD_KERNEL_MERGED_GATE_MODE_PER_K;

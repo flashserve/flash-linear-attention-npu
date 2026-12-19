@@ -21,10 +21,11 @@ PreProcessBwdKernelMerged(
 | `d_o` | BF16 / FP16 | `[B, Hv, T, V]` | 是 | 输出梯度 `dO` |
 | `dv` | BF16 / FP16 | `[B, Hv, T, V]` | 是 | `dv_local`：不含 `K̄ @ dH` 项的本地 `dV` |
 | `g` | BF16 / FP16 / FP32 | `[B, Hv, T]` | 否 | GDN 的 chunk-local 累计标量 log2 gate |
-| `gk` | BF16 / FP16 | `[B, Hv, T, K]` | 否 | KDA/GDN2 的 chunk-local 累计逐 K log2 gate |
+| `gk` | BF16 / FP16 / FP32 | `[B, Hv, T, K]` | 否 | KDA/GDN2 的 chunk-local 累计逐 K log2 gate |
 | `cu_seqlens` | INT64 | `[N+1]` | 否 | 本 segment 的 `[bos, eos)`；传入时要求 `B == 1` |
 
-`g` 与 `gk` 必须二选一或同时缺省；同时非空时 host 直接拦截。
+`g` 与 `gk` 互斥，可同时省略。传入的门控张量可为 FP32 或与 `q/k` 同 dtype。
+KDA 可直接传入 FP32 的 `gk`，无需降精度。
 
 ### 2.2 属性
 
@@ -87,17 +88,17 @@ kernel 侧不使用 `TILING_KEY_IS` 分支，由 key 直接选中模板实例。
 | 模板参数 | 取值 | 含义 |
 | --- | --- | --- |
 | `D_T_Q` | `10` / `20` | `q`/`k`/`w`/`d_o`/`dv` 的 dtype：BF16 / FP16 |
-| `D_T_G` | `10` / `20` / `30` | 标量 gate `g` 的 dtype：BF16 / FP16 / FP32；无门控与 `gk` 路径取与 `D_T_Q` 相同 |
+| `D_T_G` | `10` / `20` / `30` | `g` 或 `gk` 的实际 dtype，无门控时与 `D_T_Q` 相同 |
 | `GATE_MODE` | `0` / `1` / `2` | 无门控 / 标量门控 `g` / 逐 K 门控 `gk` |
 
-`ASCENDC_TPL_SEL` 共放开 8 种合法组合（BF16/FP16 × {无门控、标量 g(BF16)、标量 g(FP32)、gk}）。
+`ASCENDC_TPL_SEL` 支持 10 种组合。BF16 和 FP16 各支持无门控、同 dtype 的 `g`、FP32 的 `g`、同 dtype 的 `gk` 和 FP32 的 `gk`。
 
 ## 5. 返回码与拦截
 
 | 返回码 | 触发条件 |
 | --- | --- |
 | `ACLNN_ERR_PARAM_NULLPTR` | `q`/`k`/`w`/`d_o`/`dv`/`dhm` 为空 |
-| `ACLNN_ERR_PARAM_INVALID` | tiling 校验失败：`k` 与 `q` shape 不一致；`w` 不是 `[B,Hv,T,K]`；`dv` 与 `d_o` shape 不一致；`Hv % Hk != 0`；`K != 128` 或 `V != 128`（本版只支持 `K = V = 128`：状态行按 64 行分组、列按 16 元素成组、Vector 逐行读写依赖该行宽）；`chunk_size != 64`；`g`/`gk` 同时非空；`g`/`gk` shape 与 dtype 不匹配；`cu_seqlens` 少于 2 项；`B > 1`（无论 dense 还是 varlen） |
+| `ACLNN_ERR_INNER_NULLPTR`（561103） | tiling 校验失败时 L0 未返回输出。检查具体的 EZ 编号与参数名。可能原因包括 `k` 与 `q` shape 不一致；`w` 不是 `[B,Hv,T,K]`；`dv` 与 `d_o` shape 不一致；`Hv % Hk != 0`；`K != 128` 或 `V != 128`（本版只支持 `K = V = 128`：状态行按 64 行分组、列按 16 元素成组、Vector 逐行读写依赖该行宽）；`chunk_size != 64`；`g`/`gk` 同时非空；`g`/`gk` shape 与 dtype 不匹配；`cu_seqlens` 少于 2 项；`B > 1`（无论 dense 还是 varlen） |
 
 报错文本会给出实际 shape、`Hk`/`Hv` 与触发的约束，便于定位；`g`/`gk` 同时非空的报错会明确指出二者互斥。
 

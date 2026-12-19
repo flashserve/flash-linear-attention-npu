@@ -28,8 +28,8 @@ using fla_npu_stable::stable::int_array;
 using fla_npu_stable::stable::int_values;
 using fla_npu_stable::stable::meta_of;
 using fla_npu_stable::stable::nd_logical_out_tensor;
+using fla_npu_stable::stable::nd_optional_tensor;
 using fla_npu_stable::stable::nd_tensor;
-using fla_npu_stable::stable::optional_tensor;
 using fla_npu_stable::stable::out_tensor;
 using fla_npu_stable::stable::scalar;
 
@@ -90,8 +90,8 @@ run_npu_chunk_kda_fwd_prepare(
   FLA_STABLE_EXEC(
       "aclnnChunkKdaFwdPrepare", q_meta, stream, nd_tensor(q_meta),
       nd_tensor(meta_of(k)), nd_tensor(meta_of(v)), nd_tensor(meta_of(g)),
-      nd_tensor(meta_of(beta)), optional_tensor(A_log),
-      optional_tensor(dt_bias),
+      nd_tensor(meta_of(beta)), nd_optional_tensor(A_log),
+      nd_optional_tensor(dt_bias),
       int_array(cu), int_array(ci), cstr(kChunkKdaFwdPrepareLayoutNames, layout),
       scalar(scale), scalar(chunk_size), scalar(epsilon),
       scalar(use_qk_l2norm_in_kernel), scalar(use_gate_in_kernel),
