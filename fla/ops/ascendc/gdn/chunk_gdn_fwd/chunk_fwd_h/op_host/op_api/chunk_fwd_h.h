@@ -32,6 +32,29 @@ const std::array<const aclTensor *, 3> ChunkFwdH(
     const aclTensor *finalStateOut,
     aclOpExecutor *executor,
     const char *layout = "BNSD");
+
+const std::array<const aclTensor *, 3> ChunkFwdHWithCheckpoint(
+    const aclTensor *k,
+    const aclTensor *w,
+    const aclTensor *u,
+    const aclTensor *g,
+    const aclTensor *gkOptional,
+    const aclTensor *initialStateOptional,
+    const aclIntArray *cuSeqlensOptional,
+    const aclIntArray *chunkIndicesOptional,
+    bool outputFinalState,
+    int64_t chunkSize,
+    bool saveNewValue,
+    bool useExp2,
+    bool stateVFirst,
+    const aclTensor *hOut,
+    const aclTensor *vNewOut,
+    const aclTensor *finalStateOut,
+    const aclIntArray *checkpointOffsetsOptional,
+    const aclTensor *checkpointStateOut,
+    bool storeCheckpoint,
+    aclOpExecutor *executor,
+    const char *layout = "BNSD");
 }
 
 #endif

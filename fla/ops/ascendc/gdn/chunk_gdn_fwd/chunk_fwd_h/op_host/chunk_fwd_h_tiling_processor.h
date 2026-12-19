@@ -53,6 +53,7 @@ struct ChunkFwdHTilingContext {
     bool useInitialState;
     // attrs
     bool storeFinalState;
+    bool storeCheckpoint = false;
     int64_t layout = GDN::FwdHLayout::BNSD;
     int64_t chunkSize;
     // P1: per-sequence chunk counts read from cu_seqlens on host (aclnn/l0op layer);
@@ -159,6 +160,7 @@ public:
         tiling.chunkSize = chunkSize;
         tiling.useInitialState = ctx_.useInitialState;
         tiling.storeFinalState = ctx_.storeFinalState;
+        tiling.storeCheckpoint = ctx_.storeCheckpoint;
         tiling.isVariedLen = isVariedLen;
         tiling.shapeBatch = shapeBatch;
         tiling.tokenBatch = tokenBatch;
