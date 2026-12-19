@@ -9,6 +9,34 @@ from fla_npu.ops.ascendc import chunk_fwd_o
 out = chunk_fwd_o(...)
 ```
 
+### KDA 与上下文并行
+
+安装 wheel 后可直接导入算子，无需安装 `fla-org`。上层框架负责选择后端、保存反向所需张量、
+组织跨卡通信和捕获计算图。导入这些入口不会替换上游的 `ChunkKDAFunction`。
+
+| 用途 | `fla_npu.ops.ascendc` 公开入口 |
+| --- | --- |
+| KDA 整体前反向 | `chunk_kda_fwd`、`chunk_kda_bwd` |
+| 分阶段前向 | `chunk_kda_fwd_prepare`、`chunk_fwd_h`、`chunk_kda_fwd_finalize` |
+| 分阶段反向 | `chunk_kda_bwd_recompute`、`chunk_kda_bwd_prepare`、`chunk_gated_delta_rule_bwd_dhu`、`chunk_kda_bwd_finalize` |
+| CP 预处理与合并 | `pre_process_fwd_kernel_merged`、`pre_process_bwd_kernel_merged`、`merge_fwd_bwd_kernel` |
+
+变长图回放时，可通过 Triton 入口在设备上生成固定大小的索引。每次回放可更新
+`cu_seqlens` 的值，序列数上限、分块长度和缓冲区容量保持不变。
+
+```python
+from fla_npu.ops.triton import prepare_chunk_indices_static
+
+# cu_seqlens 是从 0 开始、非递减的 NPU int32 或 int64 一维张量。
+# 末尾用空序列补齐至 max_num_seqs + 1 个元素。max_tokens 是总 token 数上限。
+nt_max = (max_tokens + chunk_size - 1) // chunk_size + max_num_seqs - 1
+indices, offsets = prepare_chunk_indices_static(cu_seqlens, chunk_size, nt_max)
+```
+
+`indices` 的形状为 `[nt_max, 2]`，每行给出序列号和序列内块号，空余行填 `(-1, 0)`。
+`offsets` 的形状为 `[max_num_seqs + 1]`，记录各序列的累计块数。两个输出与输入同设备、
+同 dtype。调用方须保证每次回放的实际总块数不超过 `nt_max`，偏移和计数在 int32 范围内。
+
 ## 1. 新增算子适配
 
 一次适配 = **新建 1 个算子文件 + 1 行 include + 2 行注册 + 1 个 Python wrapper + 1 行 public 名**。

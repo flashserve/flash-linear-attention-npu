@@ -32,8 +32,6 @@ using fla_npu_stable::stable::meta_of;
 using fla_npu_stable::stable::nd_optional_tensor;
 using fla_npu_stable::stable::nd_out_tensor;
 using fla_npu_stable::stable::nd_tensor;
-using fla_npu_stable::stable::nd_optional_tensor;
-using fla_npu_stable::stable::optional_tensor;
 using fla_npu_stable::stable::out_tensor;
 using fla_npu_stable::stable::scalar;
 using fla_npu_stable::stable::size_of;

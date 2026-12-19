@@ -37,11 +37,24 @@ def _prepare_chunk_indices_static_kernel(
 
 
 def prepare_chunk_indices_static_fast(
-    cu_seqlens: torch.LongTensor,
+    cu_seqlens: torch.Tensor,
     chunk_size: int,
     nt_max: int,
-) -> tuple[torch.LongTensor, torch.LongTensor]:
-    """Single-launch device-side replacement for ``prepare_chunk_indices_static``."""
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build fixed-capacity chunk indices and offsets on the current NPU stream.
+
+    Pass nondecreasing int32 or int64 sequence offsets starting at zero.
+    Offsets and counts must fit in int32. The caller supplies enough slots
+    for all chunks across all sequences on every replay. Unused rows contain
+    (-1, 0). Both outputs retain the input dtype and device.
+    """
+    # Only inspect metadata here. Reading device values would break graph capture.
+    if cu_seqlens.ndim != 1 or cu_seqlens.numel() == 0:
+        raise ValueError("cu_seqlens must be a nonempty 1D tensor")
+    if cu_seqlens.dtype not in (torch.int32, torch.int64):
+        raise TypeError("cu_seqlens must have dtype int32 or int64")
+    if chunk_size <= 0 or nt_max < 0:
+        raise ValueError("chunk_size must be positive and nt_max must be nonnegative")
     n_seqs = int(cu_seqlens.shape[0]) - 1
     cu_stride = int(cu_seqlens.stride(0))
     chunk_indices = torch.empty((nt_max, 2), dtype=cu_seqlens.dtype, device=cu_seqlens.device)
