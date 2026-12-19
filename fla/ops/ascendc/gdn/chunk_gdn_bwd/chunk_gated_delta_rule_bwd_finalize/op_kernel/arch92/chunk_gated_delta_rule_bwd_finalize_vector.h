@@ -5,8 +5,14 @@
 
 namespace GDN::FinalizeArch92 {
 template <typename DT, typename GT, typename BT, bool USE_QK_L2NORM, bool USE_BETA_SIGMOID,
-          bool USE_EXP2>
+          bool USE_EXP2, uint32_t CG = 3>
 class ChunkGatedDeltaRuleBwdFinalizeVector {
+    using Policy = FinalizePolicy<CG>;
+    using UB = typename Policy::UB;
+    static constexpr uint32_t HEAD_COUNT = CG;
+    static constexpr uint32_t SLOT_COUNT = CG;
+    static constexpr uint32_t UB_TOTAL_BYTES = Policy::UB_TOTAL_BYTES;
+    static constexpr uint32_t SMALL_SLOT_BYTES = Policy::SMALL_SLOT_BYTES;
 public:
     __aicore__ inline void Init(
         GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR vNew, GM_ADDR dO,
@@ -114,6 +120,9 @@ public:
         uint32_t eventIndex = 0;
         for (eventIndex = 0; eventIndex < SLOT_COUNT; ++eventIndex) {
             mte2ToV_[eventIndex] = pipe_->AllocEventID<AscendC::HardEvent::MTE2_V>();
+            if constexpr (Policy::PREFETCH_STATE) {
+                stateLoaded_[eventIndex] = pipe_->AllocEventID<AscendC::HardEvent::MTE2_V>();
+            }
             vToMte3_[eventIndex] = pipe_->AllocEventID<AscendC::HardEvent::V_MTE3>();
             mte3ToV_[eventIndex] = pipe_->AllocEventID<AscendC::HardEvent::MTE3_V>();
             mte3ToMte2_[eventIndex] = pipe_->AllocEventID<AscendC::HardEvent::MTE3_MTE2>();
@@ -139,18 +148,28 @@ public:
         mergeAcc_ = ubBuf_.GetWithOffset<float>(VECTOR_ELEMS, UB::DQ_ACC);
     }
 
+    __aicore__ inline void SetSplitPartials(GM_ADDR dq, GM_ADDR dk)
+    {
+        splitDq_.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(dq));
+        splitDk_.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(dk));
+    }
+
     __aicore__ inline void Process()
     {
-        if (tiling_->headRatio > 4) {
-            ProcessImpl<true>();
-        } else {
-            ProcessImpl<false>();
+        if constexpr (CG == 3) {
+            if (tiling_->headRatio > 4) {
+                ProcessImpl<true>();
+                return;
+            }
         }
+        ProcessImpl<false>();
     }
 
     template <bool GVA_GT4>
     __aicore__ inline void ProcessImpl()
     {
+        // One non-split GVA group fits in the resident S13 slots.
+        const bool residentGva = CG > 1 && tiling_->headRatio == CG && tiling_->taskGroupSize == CG;
         int64_t taskIdx = 0;
         int64_t chunkTaskIdx = 0;
         int64_t headGroupIdx = 0;
@@ -163,7 +182,6 @@ public:
         int64_t gOffset = 0;
         int64_t kOffset = 0;
         int64_t vOffset = 0;
-        int64_t stateOffset = 0;
         int64_t vectorBase = 0;
         int64_t qOffset = 0;
         int64_t workspaceVectorOffset = 0;
@@ -219,18 +237,19 @@ public:
             if constexpr (GVA_GT4) {
                 InitializeGvaAccumulators();
             }
-            const int64_t windowCount = tiling_->headRatio > HEAD_COUNT ?
+            const int64_t windowCount = !IsSplitGva(*tiling_) && tiling_->headRatio > HEAD_COUNT ?
                 (tiling_->headRatio + HEAD_COUNT - 1) / HEAD_COUNT : 1;
             for (int64_t window = 0; window < windowCount; ++window) {
                 const bool isLastWindow = (window + 1 == windowCount);
-                hvBase = tiling_->headRatio > HEAD_COUNT ?
+                hvBase = !IsSplitGva(*tiling_) && tiling_->headRatio > HEAD_COUNT ?
                     headGroupIdx * tiling_->headRatio + window * HEAD_COUNT :
                     headGroupIdx * tiling_->taskGroupSize;
                 taskCount = Min(static_cast<int64_t>(HEAD_COUNT),
-                    tiling_->headRatio > HEAD_COUNT ?
+                    !IsSplitGva(*tiling_) && tiling_->headRatio > HEAD_COUNT ?
                         tiling_->headRatio - window * HEAD_COUNT : tiling_->taskGroupSize);
                 workspaceGroupRound = windowBank;
-                int64_t qCachedHk[SLOT_COUNT] = {-1, -1, -1};
+                int64_t qCachedHk[SLOT_COUNT];
+                for (uint32_t slot = 0; slot < SLOT_COUNT; ++slot) { qCachedHk[slot] = -1; }
                 streamSlot_ = 0;
                 for (uint32_t slot = 0; slot < SLOT_COUNT; ++slot) {
                     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(stateVToMte2_[slot]);
@@ -294,14 +313,22 @@ public:
                     vectorCopyParams = {
                         1, static_cast<uint32_t>(chunk.chunkLen * K_SIZE_128 * sizeof(DT)), 0, 0, 0};
 
-                    workspaceVectorOffset = GetWorkspaceHeadOffset(
+                    workspaceVectorOffset = GetWorkspaceHeadOffset<CG>(
                         coreIdx_, workspaceGroupRound, headOffset);
                     AscendC::DataCopyPad(
                         kbgOutGm_[workspaceVectorOffset], kbg_[streamSlot_], vectorCopyParams);
                     AscendC::DataCopyPad(
                         vbOutGm_[workspaceVectorOffset], vb_[streamSlot_], vectorCopyParams);
                     SetReady<PIPE_MTE3>(FinalizeCvFlag::S0Ready);
-                    streamSlot_ = NextSlot(streamSlot_);
+                    streamSlot_ = NextSlot<CG>(streamSlot_);
+                }
+
+                // CG1/2 keep h/dh outside the main arena. Their independent MTE2_V
+                // tokens can remain ready while the regular stage events are reused.
+                if constexpr (Policy::PREFETCH_STATE) {
+                    for (uint32_t slot = 0; slot < static_cast<uint32_t>(taskCount); ++slot) {
+                        LoadStateHead(chunk, hvBase + slot, slot);
+                    }
                 }
 
                 streamSlot_ = 0;
@@ -319,12 +346,12 @@ public:
                     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vToMte3_[streamSlot_]);
                     vectorCopyParams = {
                         1, static_cast<uint32_t>(chunk.chunkLen * K_SIZE_128 * sizeof(DT)), 0, 0, 0};
-                    workspaceVectorOffset = GetWorkspaceHeadOffset(
+                    workspaceVectorOffset = GetWorkspaceHeadOffset<CG>(
                         coreIdx_, workspaceGroupRound, headOffset);
                     AscendC::DataCopyPad(
                         kbWorkspaceGm_[workspaceVectorOffset],
                         kb_[streamSlot_], vectorCopyParams);
-                    streamSlot_ = NextSlot(streamSlot_);
+                    streamSlot_ = NextSlot<CG>(streamSlot_);
                 }
 
                 streamSlot_ = 0;
@@ -338,12 +365,12 @@ public:
                         static_cast<uint16_t>(chunk.chunkLen));
                     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vToMte3_[streamSlot_]);
                     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vToMte3_[streamSlot_]);
-                    workspaceVectorOffset = GetWorkspaceHeadOffset(
+                    workspaceVectorOffset = GetWorkspaceHeadOffset<CG>(
                         coreIdx_, workspaceGroupRound, headOffset);
                     AscendC::DataCopyPad(
                         dA0OutGm_[workspaceVectorOffset], dAw0_[streamSlot_], matrixCopyParams);
                     SetReady<PIPE_MTE3>(FinalizeCvFlag::S4Ready);
-                    streamSlot_ = NextSlot(streamSlot_);
+                    streamSlot_ = NextSlot<CG>(streamSlot_);
                 }
 
                 streamSlot_ = 0;
@@ -374,7 +401,7 @@ public:
                     }
                     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(mte3ToV_[streamSlot_]);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(mte3ToV_[streamSlot_]);
-                    streamSlot_ = NextSlot(streamSlot_);
+                    streamSlot_ = NextSlot<CG>(streamSlot_);
                 }
 
                 streamSlot_ = 0;
@@ -397,16 +424,16 @@ public:
                         static_cast<uint16_t>(chunk.chunkLen));
                     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vToMte3_[streamSlot_]);
                     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vToMte3_[streamSlot_]);
-                    workspaceVectorOffset = GetWorkspaceHeadOffset(
+                    workspaceVectorOffset = GetWorkspaceHeadOffset<CG>(
                         coreIdx_, workspaceGroupRound, headOffset);
                     AscendC::DataCopyPad(
                         dA0OutGm_[workspaceVectorOffset], dA2_[streamSlot_], matrixCopyParams);
                     SetReady<PIPE_MTE3>(FinalizeCvFlag::S8Ready);
                     AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(mte3ToMte2_[streamSlot_]);
-                    streamSlot_ = NextSlot(streamSlot_);
+                    streamSlot_ = NextSlot<CG>(streamSlot_);
                 }
 
-                // h/dh overlap all S8 matrix slots: wait for their final MTE3 reads.
+                // CG3 h/dh reuse S8 storage. All policies drain the stage-copy tokens here.
                 for (uint32_t slot = 0; slot < static_cast<uint32_t>(taskCount); ++slot) {
                     AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(mte3ToMte2_[slot]);
                 }
@@ -415,23 +442,32 @@ public:
                 }
 
                 streamSlot_ = 0;
+                if constexpr (!Policy::PREFETCH_STATE) {
+                    // CG3 prefetches the next independent slot while VF consumes this one.
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(stateVToMte2_[0]);
+                    LoadStateHead(chunk, hvBase, 0);
+                }
                 for (headOffset = 0; headOffset < taskCount; ++headOffset) {
-                    hv = hvBase + headOffset;
-                    gOffset = (chunk.bIdx * tiling_->HV + hv) * tiling_->T + chunk.tokenStart;
-                    stateOffset =
-                        ((chunk.bIdx * stateChunkNum_ + chunk.stateChunkIdx) * tiling_->HV + hv) *
-                        STATE_ELEMS;
-                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(stateVToMte2_[streamSlot_]);
-                    AscendC::DataCopy(hState_[streamSlot_], hGm_[stateOffset], STATE_ELEMS);
-                    AscendC::DataCopy(dhState_[streamSlot_], dhGm_[stateOffset], STATE_ELEMS);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[streamSlot_]);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[streamSlot_]);
+                    if constexpr (Policy::PREFETCH_STATE) {
+                        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(stateVToMte2_[streamSlot_]);
+                    } else {
+                        const uint32_t next = static_cast<uint32_t>(headOffset + 1);
+                        if (next < static_cast<uint32_t>(taskCount)) {
+                            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(stateVToMte2_[next]);
+                            LoadStateHead(chunk, hvBase + next, next);
+                        }
+                    }
+                    if constexpr (Policy::PREFETCH_STATE) {
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(stateLoaded_[streamSlot_]);
+                    } else {
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[streamSlot_]);
+                    }
                     Stage10VF<DT>(
                         reinterpret_cast<__ubuf__ DT *>(hState_[streamSlot_].GetPhyAddr()),
                         reinterpret_cast<__ubuf__ DT *>(dhState_[streamSlot_].GetPhyAddr()),
                         reinterpret_cast<__ubuf__ float *>(gLast_[streamSlot_].GetPhyAddr()));
                     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(stateVToMte2_[streamSlot_]);
-                    streamSlot_ = NextSlot(streamSlot_);
+                    streamSlot_ = NextSlot<CG>(streamSlot_);
                 }
 
                 for (uint32_t slot = 0; slot < SLOT_COUNT; ++slot) {
@@ -442,12 +478,9 @@ public:
                     hv = hvBase + headOffset;
                     gOffset = (chunk.bIdx * tiling_->HV + hv) * tiling_->T + chunk.tokenStart;
                     vectorBase = gOffset * K_SIZE_128;
-                    workspaceVectorOffset = GetWorkspaceHeadOffset(
+                    workspaceVectorOffset = GetWorkspaceHeadOffset<CG>(
                         coreIdx_, workspaceGroupRound, headOffset);
-                    // S11 publishes ds0 and the earlier S9 GM writes. Gate the dependent loads as well as VF.
-                    WaitReady<PIPE_V>(FinalizeCvFlag::S11Ready);
-                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(stage12VToMte2_);
-                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(stage12VToMte2_);
+                    // S10 released these slots. The original inputs do not depend on S11.
                     AscendC::DataCopy(
                         doG_[streamSlot_], doGm_[vectorBase], chunk.chunkLen * V_SIZE_128);
                     AscendC::DataCopy(
@@ -457,6 +490,10 @@ public:
                             {1, static_cast<uint32_t>(chunk.chunkLen * sizeof(BT)), 0, 0, 0},
                             {false, 0, 0, 0});
                     }
+                    // S11 publishes ds0 and the earlier S9 GM writes. Gate the dependent loads as well as VF.
+                    WaitReady<PIPE_V>(FinalizeCvFlag::S11Ready);
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(stage12VToMte2_);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(stage12VToMte2_);
                     AscendC::DataCopy(
                         dkb_[streamSlot_], dkbInGm_[workspaceVectorOffset], chunk.chunkLen * K_SIZE_128);
                     AscendC::DataCopy(
@@ -496,11 +533,12 @@ public:
                         doGOutGm_[workspaceVectorOffset], doG_[streamSlot_], vectorCopyParams);
                     AscendC::DataCopyPad(
                         dk0Stage13OutGm_[workspaceVectorOffset], vDecay_[streamSlot_], vectorCopyParams);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(mte3ToV_[streamSlot_]);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(mte3ToV_[streamSlot_]);
                     SetReady<PIPE_MTE3>(FinalizeCvFlag::S12Ready);
-                    streamSlot_ = NextSlot(streamSlot_);
+                    streamSlot_ = NextSlot<CG>(streamSlot_);
                 }
+                // S12 heads use disjoint slots. Drain MTE3 once before S14 reuses doG for q.
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(mte3ToV_[0]);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(mte3ToV_[0]);
                 streamSlot_ = 0;
                 for (headOffset = 0; headOffset < taskCount; ++headOffset) {
                     WaitReady<PIPE_V>(FinalizeCvFlag::S13Ready);
@@ -544,8 +582,14 @@ public:
                     if constexpr (GVA_GT4) {
                         AccumulateGva(dqIntraStage13_[streamSlot_], 0, chunk.chunkLen, localHv % 2);
                         AccumulateGva(dk0Stage13_[streamSlot_], VECTOR_ELEMS, chunk.chunkLen, localHv % 2);
-                    } else {
-                        workspaceVectorOffset = GetWorkspaceHeadOffset(
+                    } else if (IsSplitGva(*tiling_)) {
+                        const int64_t splitOffset = taskIdx * VECTOR_ELEMS;
+                        AscendC::DataCopyPad(splitDq_[splitOffset],
+                            dqIntraStage13_[streamSlot_], vectorCopyParams);
+                        AscendC::DataCopyPad(splitDk_[splitOffset],
+                            dk0Stage13_[streamSlot_], vectorCopyParams);
+                    } else if (!residentGva) {
+                        workspaceVectorOffset = GetWorkspaceHeadOffset<CG>(
                             coreIdx_, workspaceGroupRound, headOffset);
                         AscendC::DataCopyPad(
                             dqStage12OutGm_[workspaceVectorOffset],
@@ -558,7 +602,7 @@ public:
                         dgOutGm_[gOffset],
                         decay_[streamSlot_].template ReinterpretCast<GT>(),
                         {1, static_cast<uint32_t>(chunk.chunkLen * sizeof(GT)), 0, 0, 0});
-                    streamSlot_ = NextSlot(streamSlot_);
+                    streamSlot_ = NextSlot<CG>(streamSlot_);
                 }
 
                 SetReady<PIPE_MTE3>(FinalizeCvFlag::S14Free);
@@ -567,9 +611,11 @@ public:
                 }
                 // Only the last window runs S15. The next S0 consumes the events in other windows.
                 if (isLastWindow) {
-                    // The S15 GM reads must follow the S14 stores.
-                    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(stage14Mte3ToMte2_);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(stage14Mte3ToMte2_);
+                    if (!residentGva) {
+                        // The S15 GM reads must follow the S14 stores.
+                        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(stage14Mte3ToMte2_);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(stage14Mte3ToMte2_);
+                    }
                     for (uint32_t slot = 0; slot < SLOT_COUNT; ++slot) {
                         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(stateVToMte2_[slot]);
                     }
@@ -579,7 +625,10 @@ public:
                     if (isLastWindow) {
                         MergeGvaAccumulators(chunk, headGroupIdx);
                     }
-                } else if (isLastWindow) {
+                } else if (residentGva) {
+                    // All heads share the same q offset and the same HK.
+                    ReduceResidentGva(chunk, headGroupIdx, qOffset);
+                } else if (isLastWindow && !IsSplitGva(*tiling_)) {
                     const int64_t reduceHvBase = tiling_->headRatio == 4 ?
                         headGroupIdx * tiling_->headRatio : hvBase;
                     stage15Begin = 0;
@@ -592,7 +641,7 @@ public:
                         hv = reduceHvBase + stage15Head;
                         gOffset = (chunk.bIdx * tiling_->HV + hv) * tiling_->T +
                             chunk.tokenStart;
-                        workspaceVectorOffset = GetWorkspaceHeadOffset(
+                        workspaceVectorOffset = GetWorkspaceHeadOffset<CG>(
                             coreIdx_,
                             tiling_->headRatio == 4 ?
                                 workspaceGroupRound - 1 + stage15Head / HEAD_COUNT : workspaceGroupRound,
@@ -669,20 +718,7 @@ public:
                                 static_cast<uint16_t>(chunk.chunkLen));
                         }
                         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(stage15VToMte2_);
-                        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vToMte3_[0]);
-                        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vToMte3_[0]);
-                        if ((tiling_->layout == FinalizeLayout::BSND)) {
-                            const AscendC::DataCopyExtParams outputCopyParams = {
-                                static_cast<uint16_t>(chunk.chunkLen),
-                                static_cast<uint32_t>(K_SIZE_128 * sizeof(DT)),
-                                0,
-                                static_cast<uint32_t>((tiling_->HK - 1) * K_SIZE_128 * sizeof(DT)), 0};
-                            AscendC::DataCopyPad(dqOutGm_[qOffset], dqAcc_[stage15Output], outputCopyParams);
-                            AscendC::DataCopyPad(dkOutGm_[qOffset], dkAcc_[stage15Output], outputCopyParams);
-                        } else {
-                            AscendC::DataCopyPad(dqOutGm_[qOffset], dqAcc_[stage15Output], vectorCopyParams);
-                            AscendC::DataCopyPad(dkOutGm_[qOffset], dkAcc_[stage15Output], vectorCopyParams);
-                        }
+                        StoreStage15(chunk, qOffset, dqAcc_[stage15Output], dkAcc_[stage15Output]);
                     }
                 }
                 // Re-arm only slots consumed by S0; inactive tail slots retain their initial tokens.
@@ -706,6 +742,9 @@ public:
                 stage12Mte3ToMte2_[eventIndex]);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(stateVToMte2_[eventIndex]);
             pipe_->ReleaseEventID<AscendC::HardEvent::MTE2_V>(mte2ToV_[eventIndex]);
+            if constexpr (Policy::PREFETCH_STATE) {
+                pipe_->ReleaseEventID<AscendC::HardEvent::MTE2_V>(stateLoaded_[eventIndex]);
+            }
             pipe_->ReleaseEventID<AscendC::HardEvent::V_MTE3>(vToMte3_[eventIndex]);
             pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_V>(mte3ToV_[eventIndex]);
             pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(mte3ToMte2_[eventIndex]);
@@ -720,6 +759,67 @@ public:
     }
 
 private:
+    __aicore__ inline void StoreStage15(const ChunkInfo &chunk, int64_t qOffset,
+        AscendC::LocalTensor<DT> dq, AscendC::LocalTensor<DT> dk)
+    {
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vToMte3_[0]);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vToMte3_[0]);
+        AscendC::DataCopyExtParams params = {
+            1, static_cast<uint32_t>(chunk.chunkLen * K_SIZE_128 * sizeof(DT)), 0, 0, 0};
+        if (tiling_->layout == FinalizeLayout::BSND) {
+            params = {static_cast<uint16_t>(chunk.chunkLen), static_cast<uint32_t>(K_SIZE_128 * sizeof(DT)),
+                0, static_cast<uint32_t>((tiling_->HK - 1) * K_SIZE_128 * sizeof(DT)), 0};
+        }
+        AscendC::DataCopyPad(dqOutGm_[qOffset], dq, params);
+        AscendC::DataCopyPad(dkOutGm_[qOffset], dk, params);
+    }
+
+    __aicore__ inline void ReduceResidentGva(const ChunkInfo &chunk, int64_t hk, int64_t qOffset)
+    {
+        const uint16_t rows = static_cast<uint16_t>(chunk.chunkLen);
+        if constexpr (USE_QK_L2NORM) {
+            // S12 has drained the betaRaw slots. Overlap rstd loads with the reduction.
+            const int64_t offset = (chunk.bIdx * tiling_->HK + hk) * tiling_->T + chunk.tokenStart;
+            const AscendC::DataCopyExtParams params = {1, static_cast<uint32_t>(rows * sizeof(float)), 0, 0, 0};
+            AscendC::DataCopyPad(qRstdStage15_, qRstdGm_[offset], params, {false, 0, 0, 0});
+            AscendC::DataCopyPad(kRstdStage15_, kRstdGm_[offset], params, {false, 0, 0, 0});
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[0]);
+        }
+
+        // Accumulate in S14 slot zero, preserving head order and BF16 rounding at each add.
+        auto *dq = reinterpret_cast<__ubuf__ DT *>(dqIntraStage13_[0].GetPhyAddr());
+        auto *dk = reinterpret_cast<__ubuf__ DT *>(dk0Stage13_[0].GetPhyAddr());
+        for (uint32_t slot = 1; slot < CG; ++slot) {
+            AscendC::PipeBarrier<PIPE_V>();
+            Stage15AccumulateVF<DT>(dq, dk,
+                reinterpret_cast<__ubuf__ DT *>(dqIntraStage13_[slot].GetPhyAddr()),
+                reinterpret_cast<__ubuf__ DT *>(dk0Stage13_[slot].GetPhyAddr()), rows);
+        }
+        if constexpr (USE_QK_L2NORM) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[0]);
+            AscendC::PipeBarrier<PIPE_V>();
+            Stage15NormVF<DT>(dq, dk,
+                reinterpret_cast<__ubuf__ DT *>(qStage14_[0].GetPhyAddr()),
+                reinterpret_cast<__ubuf__ DT *>(k_[0].GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float *>(qRstdStage15_.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float *>(kRstdStage15_.GetPhyAddr()), rows);
+        }
+        StoreStage15(chunk, qOffset, dqIntraStage13_[0], dk0Stage13_[0]);
+    }
+
+    __aicore__ inline void LoadStateHead(const ChunkInfo &chunk, int64_t hv, uint32_t slot)
+    {
+        const int64_t offset =
+            ((chunk.bIdx * stateChunkNum_ + chunk.stateChunkIdx) * tiling_->HV + hv) * STATE_ELEMS;
+        AscendC::DataCopy(hState_[slot], hGm_[offset], STATE_ELEMS);
+        AscendC::DataCopy(dhState_[slot], dhGm_[offset], STATE_ELEMS);
+        if constexpr (Policy::PREFETCH_STATE) {
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(stateLoaded_[slot]);
+        } else {
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[slot]);
+        }
+    }
+
     __aicore__ inline void InitializeGvaAccumulators()
     {
         {
@@ -834,6 +934,8 @@ private:
     static_assert(sizeof(DT) == sizeof(uint16_t), "A6 Finalize uses BF16 operands.");
     static_assert(UB::DQ_ACC + SLOT_COUNT * VECTOR_BYTES <= UB::DK_BASE);
     static_assert(UB::DK_ACC + SLOT_COUNT * VECTOR_BYTES <= UB::DK_INTRA);
+    AscendC::GlobalTensor<DT> splitDq_;
+    AscendC::GlobalTensor<DT> splitDk_;
     AscendC::GlobalTensor<float> gvaAcc_[2];
     AscendC::LocalTensor<float> scratch_;
     AscendC::LocalTensor<float> mergeAcc_;
@@ -917,6 +1019,7 @@ private:
     AscendC::LocalTensor<float> decay_[SLOT_COUNT];
     AscendC::LocalTensor<float> bg_[SLOT_COUNT];
     AscendC::TEventID mte2ToV_[SLOT_COUNT];
+    AscendC::TEventID stateLoaded_[SLOT_COUNT];
     AscendC::TEventID vToMte3_[SLOT_COUNT];
     AscendC::TEventID mte3ToV_[SLOT_COUNT];
     AscendC::TEventID mte3ToMte2_[SLOT_COUNT];
