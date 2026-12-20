@@ -2,7 +2,7 @@
 
 | 入口 | 触发方式 | 模型回归 | 全量 ATK |
 | --- | --- | --- | --- |
-| [FLA NPU Daily](../../.github/workflows/Nightly-CI-Version-pipeline_fla.yml) | 每天北京时间 00:30，或手动运行 | 按仓库变量指定的星期执行 | 每次 |
+| [FLA NPU Daily](../../.github/workflows/Nightly-CI-Version-pipeline_fla.yml) | 每天北京时间 00:30，或手动运行 | 按仓库变量指定的星期执行 | 仅 `v26.12.0` |
 | [FLA NPU Release](../../.github/workflows/release.yml) | 每月由维护者手动运行 | 每次 | 每次 |
 
 ## 手动触发
@@ -15,6 +15,8 @@
 2. 在 **Branch** 中选择 `main`，再次点击 **Run workflow** 确认。
 
 **手动 Daily 会上传 OBS 并更新 `latest`。** 它与定时任务使用相同的北京时间 00:15 源码截点和模型回归规则。关闭定时开关后仍可手动执行。
+
+Daily 入口通过 `daily_atk_branch` 指定 `v26.12.0` 在 A2 ARM 和 A5 x86 上跑全量 ATK。`main` 继续编包、上传和按计划跑模型，未安排模型时不占用 NPU。`v26.12.0` 正式发布并退出 Daily 构建计划后，Daily 跳过全量 ATK，Summary 会标明跳过状态。
 
 ### Release
 
@@ -64,7 +66,7 @@
 | [obs_publish.py](obs_publish.py) | 为 `upload_plan.py` 创建 OBS 客户端、查询对象并解析响应。凭证来自 `daily-mirror` 环境的 `OBS_ACCESS_KEY` 和 `OBS_SECRET_KEY`。 |
 | [run_regression.sh](run_regression.sh) | 调用 `regression.py prepare` 选择 910B ARM 或 950 x86 的本地包，锁定空闲 NPU，启动容器并依次执行安装和回归。 |
 | [install_wheel.sh](install_wheel.sh) | 在容器内离线安装本地 wheel，核对版本、实际导入路径和 OPP 路径。 |
-| [regression.py](regression.py) | 按计划调用[模型执行器](../model_cases/run.py)，再用 [ATK 执行器](../../tests/atk/smoke/run.py) 跑该平台启用的全部守护用例。模型跳过或失败时仍执行 ATK。 |
+| [regression.py](regression.py) | 按计划调用[模型执行器](../model_cases/run.py)。仅对计划中的 ATK 分支调用 [ATK 执行器](../../tests/atk/smoke/run.py) 跑平台启用的全部守护用例，模型跳过或失败时仍执行。 |
 
 ### 辅助文件
 

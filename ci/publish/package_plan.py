@@ -180,13 +180,18 @@ def workflow_plan(channel, event, env, day):
             raise ValueError(f"Expected an exact release branch refs/heads/{branch}")
         plan = dict(schema="fla-npu-release-plan-v1", date=day.strftime("%Y%m%d"),
                     repo=DEFAULT_REPO, timezone="Asia/Shanghai", release_version=version,
-                    branches=[dict(branch=branch, sha=obj["sha"])], run_models=True)
+                    branches=[dict(branch=branch, sha=obj["sha"])], run_models=True, atk_branch=branch)
     elif channel == "daily" and event in ("schedule", "workflow_dispatch"):
         weekday = env.get("DAILY_MODEL_WEEKDAY") or "0"
         if not re.fullmatch("[0-7]", weekday):
             raise ValueError("DAILY_MODEL_WEEKDAY must be 0 (off) or 1..7 (Monday..Sunday)")
+        atk_branch = env.get("DAILY_ATK_BRANCH")
+        if atk_branch == "main" or atk_branch not in DEFAULT_BRANCHES:
+            raise ValueError("DAILY_ATK_BRANCH must name a configured version branch")
         plan = build_plan(day, list(DEFAULT_BRANCHES), DEFAULT_REPO, api, token)
         plan["run_models"] = day.isoweekday() == int(weekday)
+        # A formal release leaves the Daily build plan. Never fall back to main.
+        plan["atk_branch"] = atk_branch if any(b["branch"] == atk_branch for b in plan["branches"]) else None
     else:
         raise ValueError(f"Unsupported channel: {channel}")
     plan["channel"] = channel

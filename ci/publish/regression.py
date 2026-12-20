@@ -110,6 +110,8 @@ def run_regressions(smoke, meta, reports, devices):
     else:
         message = "本次未安排"
     (reports / "models.md").write_text(f"### {meta['target']} 模型回归 · {message}\n", encoding="utf-8")
+    if not meta["run_atk"]:
+        return model_status
     # Full ATK is independent of the optional model verdict, including failures.
     atk_status = run(smoke, meta, reports, devices)
     return model_status or atk_status
@@ -120,11 +122,12 @@ def main():
         env = os.environ
         root = Path(env.get("FLA_PKG_RUN_ROOT", Path.home() / ".local/state/fla-daily"))
         run_id = env["FLA_DAILY_RUN_ID"]
-        wheel, meta = local_wheel(root, json.loads(env["PLAN_JSON"]), env["DAILY_BRANCH"],
-                                  env["DAILY_ARCH"], run_id)
+        plan = json.loads(env["PLAN_JSON"])
+        wheel, meta = local_wheel(root, plan, env["DAILY_BRANCH"], env["DAILY_ARCH"], run_id)
         if platform.machine() != meta["wheel_arch"]:
             raise ValueError(f"Wrong CPU for {wheel.name}")
-        meta.update(runner=env["RUNNER_NAME"], tests=env["GITHUB_SHA"])
+        meta.update(runner=env["RUNNER_NAME"], tests=env["GITHUB_SHA"],
+                    run_atk=meta["branch"] == plan["atk_branch"])
         (Path(env["REPORTS"]) / "wheel.json").write_text(json.dumps(meta, indent=2))
         print(wheel)
         return 0

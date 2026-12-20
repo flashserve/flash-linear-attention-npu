@@ -62,6 +62,11 @@ def run():
             branch, soc = row["branch"], row["soc"]
             dest = reports / branch
             dest.mkdir(parents=True, exist_ok=True)
+            run_atk = branch == plan["atk_branch"]
+            if soc == target and not run_atk:
+                (dest / "summary.md").write_text("### 全量 ATK · 按计划跳过\n", encoding="utf-8")
+                if not plan["run_models"]:
+                    (dest / "models.md").write_text("### 模型回归 · 本次未安排\n", encoding="utf-8")
             repo = Path(sources) / branch
             if branch in unavailable:
                 continue
@@ -81,7 +86,7 @@ def run():
                 print(f"::error::Build or verification failed for {label}", flush=True)
                 continue
             pending.append(publisher.submit(attempt, f"OBS {label}", publish, wheel, info))
-            if soc == target:
+            if soc == target and (run_atk or plan["run_models"]):
                 test_env = dict(env, DAILY_BRANCH=branch, REPORTS=str(dest))
                 print(f"Queued local regression for {label}", flush=True)
                 pending.append(devices.submit(attempt, f"Regression {label}", subprocess.run,
