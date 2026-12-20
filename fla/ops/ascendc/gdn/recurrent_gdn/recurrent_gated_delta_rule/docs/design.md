@@ -113,12 +113,14 @@ A6（`ascend960dt`，`__NPU_ARCH__ == 9201`）复用 A5 的任务域与 tile 划
   缓存未命中；TilingKey 仍只编入三个 dtype 维度。
 - 跨 MTE2/Vector/MTE3 的依赖由显式 mutex 管理，不依赖 `--cce-auto-sync=on`。
 - BF16 checkpoint 的转换与计算融合；两份 staging slot 和独立 mutex 保护 producer /
-  MTE3 consumer 生命周期；同一序列内通过标量寄存器比较上一在途 `outputSlot`（无栈数组或乘法），
-  仅在同槽连续覆盖时插入 `PIPE_MTE3` 屏障保证写回顺序；State 读写统一走 `DataCopyPad`，
-  在末两维连续（`stateStrides[2] == 128`）时合并为 `blockCount = 1` 的单块连续 DMA 快路径，
-  否则按 128 行跨步搬运，兼顾单包高吞吐与非 32B 对齐 `storage_offset` 视图兼容。逐 token
-  checkpoint 及其 State slot 映射不变，递推继续使用 FP32 bank，不把 BF16 checkpoint
-  反馈到下一 token。
+  MTE3 consumer 生命周期；通过单步滑窗预读下一 token 的物理 `outputSlot`（无 `accepted` 时
+  首 token 直接复用初始 `task.stateSlot`，零额外 GM 读取），当相邻 token 映射至同一物理槽位时
+  无损折叠跳过必然被下一步覆盖的中间 BF16 转换与 MTE3 写回，仅在切换物理槽位或序列末 token
+  时落盘（MTP 多槽位场景仍逐 token 完整写出）；FP32 非相邻重槽通过标量寄存器检测并插入
+  `PIPE_MTE3` 屏障保序；State 读写统一走 `DataCopyPad`，在末两维连续（`stateStrides[2] == 128`）
+  时合并为 `blockCount = 1` 的单块连续 DMA 快路径，否则按 128 行跨步搬运，兼顾单包高吞吐与
+  非 32B 对齐 `storage_offset` 视图兼容。所有最终可见的逐 token checkpoint 及其 State slot
+  映射不变，递推继续使用 FP32 bank，不把 BF16 checkpoint 反馈到下一 token。
 - 每个 BF16 staging slot 大小为 `128*128*2 = 32 KiB`，由跨 task 持久化的 `stateIoPhase`
   奇偶轮换；移除 4,608 B 死代码暂存并新增 512 B `outputScratch_` 后，相对双缓冲版净减少
   4 KiB UB（BF16 路径 271,360 B，FP32 路径 205,824 B）。Vector 获取 slot mutex 后写满

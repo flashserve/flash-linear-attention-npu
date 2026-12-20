@@ -44,6 +44,8 @@ constexpr uint32_t RGDR_VF_NORM_QK = 1U << 1;
 constexpr uint32_t RGDR_VF_RAW_GATE = 1U << 2;
 constexpr uint32_t RGDR_VF_BETA_SIGMOID = 1U << 3;
 constexpr uint32_t RGDR_VF_ALLOW_NEG = 1U << 4;
+constexpr uint32_t RGDR_VF_WRITE_FP32_STATE = 1U << 5;
+constexpr uint32_t RGDR_VF_WRITE_BF16_STATE = 1U << 6;
 
 template <typename inType, typename outType, typename stateType,
           typename gType, typename betaType, bool INITIAL_STATE>
@@ -53,14 +55,15 @@ __simd_vf__ inline void RecurrentGatedDeltaRuleVf(
     __ubuf__ inType *keyRaw, __ubuf__ inType *queryRaw, __ubuf__ inType *valueRaw,
     __ubuf__ gType *gRaw, __ubuf__ betaType *betaRaw,
     __ubuf__ outType *output, __ubuf__ float *outputScratch,
-    float scale, float aLog, float dtBias,
-    uint32_t vfFlags, bool writeFp32State)
+    float scale, float aLog, float dtBias, uint32_t vfFlags)
 {
     const bool hasG = (vfFlags & RGDR_VF_HAS_G) != 0U;
     const bool normalizeQk = (vfFlags & RGDR_VF_NORM_QK) != 0U;
     const bool rawGate = (vfFlags & RGDR_VF_RAW_GATE) != 0U;
     const bool betaSigmoid = (vfFlags & RGDR_VF_BETA_SIGMOID) != 0U;
     const bool allowNegative = (vfFlags & RGDR_VF_ALLOW_NEG) != 0U;
+    const bool writeFp32State = (vfFlags & RGDR_VF_WRITE_FP32_STATE) != 0U;
+    const bool writeBf16State = (vfFlags & RGDR_VF_WRITE_BF16_STATE) != 0U;
 
     MaskReg maskFp32 = CreateMask<float, MaskPattern::ALL>();
     MaskReg maskB16 = CreateMask<half, MaskPattern::ALL>();
@@ -259,6 +262,8 @@ __simd_vf__ inline void RecurrentGatedDeltaRuleVf(
         ReduceSum(outSumNext, out2, maskFp32);
 
         if constexpr (std::is_same<stateType, float>::value) {
+            (void)writeFp32State;
+            (void)writeBf16State;
             StoreAlign<float, StoreDist::DIST_INTLV_B32>(
                 stateOut + rowOffset, state0, state1, maskFp32);
             StoreAlign<float, StoreDist::DIST_INTLV_B32>(
@@ -270,12 +275,14 @@ __simd_vf__ inline void RecurrentGatedDeltaRuleVf(
                 StoreAlign<float, StoreDist::DIST_INTLV_B32>(
                     stateOut + rowOffset + REQUIRED_DIM, state2, state3, maskFp32);
             }
-            Cast<stateType, float, FP32_TO_B16_ONE>(statePacked, state1, maskFp32);
-            Cast<stateType, float, FP32_TO_B16_ZERO>(statePacked, state0, maskFp32);
-            StoreAlign(stateIo + rowOffset, statePacked, maskB16);
-            Cast<stateType, float, FP32_TO_B16_ONE>(statePackedNext, state3, maskFp32);
-            Cast<stateType, float, FP32_TO_B16_ZERO>(statePackedNext, state2, maskFp32);
-            StoreAlign(stateIo + rowOffset + REQUIRED_DIM, statePackedNext, maskB16);
+            if (writeBf16State) {
+                Cast<stateType, float, FP32_TO_B16_ONE>(statePacked, state1, maskFp32);
+                Cast<stateType, float, FP32_TO_B16_ZERO>(statePacked, state0, maskFp32);
+                StoreAlign(stateIo + rowOffset, statePacked, maskB16);
+                Cast<stateType, float, FP32_TO_B16_ONE>(statePackedNext, state3, maskFp32);
+                Cast<stateType, float, FP32_TO_B16_ZERO>(statePackedNext, state2, maskFp32);
+                StoreAlign(stateIo + rowOffset + REQUIRED_DIM, statePackedNext, maskB16);
+            }
         }
         if constexpr (std::is_same<outType, float>::value) {
             (void)outputFloatAddr;
@@ -648,7 +655,7 @@ private:
     __aicore__ inline void ComputeOne(uint32_t inputBuffer, uint32_t outputBuffer,
                                       uint16_t token, uint32_t srcBank, uint32_t dstBank,
                                       uint32_t stateIoBuffer,
-                                      float aLog, float dtBias, bool writeFp32State)
+                                      float aLog, float dtBias, uint32_t tokenVfFlags)
     {
         constexpr uint32_t gStride = DATA_BLOCK_BYTES / sizeof(gType);
         constexpr uint32_t betaStride = DATA_BLOCK_BYTES / sizeof(betaType);
@@ -669,7 +676,7 @@ private:
             (__ubuf__ betaType *)betaTile_[inputBuffer][token * betaStride].GetPhyAddr(),
             (__ubuf__ outType *)attnTileOut_[outputBuffer][token * REQUIRED_DIM].GetPhyAddr(),
             (__ubuf__ float *)outputScratch_.GetPhyAddr(),
-            scale_, aLog, dtBias, vfFlags_, writeFp32State);
+            scale_, aLog, dtBias, tokenVfFlags);
     }
 
     __aicore__ inline void CopyStateOut(uint32_t bank, uint32_t stateIoBuffer,
@@ -721,6 +728,8 @@ private:
         const int64_t prefetchToken = task.seq1 - (tokenCount > 1 ? 2 : 1);
         uint32_t currentBank = initialBank;
         uint32_t tileIndex = 0;
+        uint64_t curSlot = hasAcceptedTokens_ ?
+            LoadStateSlot(task.batch, task.seq0, task.seq0) : task.stateSlot;
         uint64_t prevSlot0 = INVALID_STATE_SLOT;
         uint64_t prevSlot1 = INVALID_STATE_SLOT;
         for (int64_t start = task.seq0; start < task.seq1; start += TOKEN_TILE, ++tileIndex) {
@@ -733,31 +742,44 @@ private:
 
             for (uint16_t token = 0; token < rows; ++token) {
                 const int64_t seqIndex = start + token;
-                const uint64_t outputSlot = LoadStateSlot(task.batch, task.seq0, seqIndex);
+                const uint64_t outputSlot = curSlot;
                 if (outputSlot == INVALID_STATE_SLOT) {
                     Mutex::Unlock<PIPE_V>(INPUT_MUTEX[inputBuffer]);
                     Mutex::Unlock<PIPE_V>(OUTPUT_MUTEX[outputBuffer]);
                     return false;
                 }
+                const bool isLastToken = (seqIndex + 1) == task.seq1;
+                const uint64_t nextSlot = isLastToken ?
+                    INVALID_STATE_SLOT : LoadStateSlot(task.batch, task.seq0, seqIndex + 1);
+                curSlot = nextSlot;
+                // Lossless adjacent-slot folding: skip intermediate checkpoint cast and
+                // MTE3 store when the immediately following token overwrites the same slot.
+                const bool storeCheckpoint = isLastToken || (nextSlot != outputSlot);
                 const uint32_t nextBank = (currentBank + 1U) % STATE_BANKS;
-                // Persistent phase across tasks ensures T=1 and odd-T decode tasks
-                // alternate between stateIo_[0] and stateIo_[1] for full V/MTE3 overlap.
+                // Persistent phase across emitted checkpoints ensures T=1 and odd-emit
+                // tasks alternate between stateIo_[0] and stateIo_[1] for V/MTE3 overlap.
                 const uint32_t stateIoBuffer = stateIoPhase;
-                const bool writeFp32State = (seqIndex + 1) < task.seq1;
+                const uint32_t tokenVfFlags = vfFlags_ |
+                    (!isLastToken ? RGDR_VF_WRITE_FP32_STATE : 0U) |
+                    (storeCheckpoint ? RGDR_VF_WRITE_BF16_STATE : 0U);
                 Mutex::Lock<PIPE_V>(STATE_MUTEX[nextBank]);
                 if constexpr (std::is_same<stateType, float>::value) {
                     ComputeOne<false>(inputBuffer, outputBuffer, token, currentBank, nextBank,
-                                      stateIoBuffer, aLog, dtBias, true);
+                                      stateIoBuffer, aLog, dtBias, tokenVfFlags);
                 } else {
-                    Mutex::Lock<PIPE_V>(STATE_IO_MUTEX[stateIoBuffer]);
+                    if (storeCheckpoint) {
+                        Mutex::Lock<PIPE_V>(STATE_IO_MUTEX[stateIoBuffer]);
+                    }
                     if (tileIndex == 0 && token == 0) {
                         ComputeOne<true>(inputBuffer, outputBuffer, token, currentBank, nextBank,
-                                         stateIoBuffer, aLog, dtBias, writeFp32State);
+                                         stateIoBuffer, aLog, dtBias, tokenVfFlags);
                     } else {
                         ComputeOne<false>(inputBuffer, outputBuffer, token, currentBank, nextBank,
-                                          stateIoBuffer, aLog, dtBias, writeFp32State);
+                                          stateIoBuffer, aLog, dtBias, tokenVfFlags);
                     }
-                    Mutex::Unlock<PIPE_V>(STATE_IO_MUTEX[stateIoBuffer]);
+                    if (storeCheckpoint) {
+                        Mutex::Unlock<PIPE_V>(STATE_IO_MUTEX[stateIoBuffer]);
+                    }
                 }
                 Mutex::Unlock<PIPE_V>(STATE_MUTEX[nextBank]);
                 if (hasNextTask && tokenCount > 1 && seqIndex == prefetchToken) {
@@ -771,32 +793,31 @@ private:
                     CopyFirstInputTile(nextTask, inputBuffer ^ 1U);
                     inputReady = true;
                 }
-                // Cross-request write slots are disjoint by API contract; within a
-                // multi-token sequence, only the 1 (BF16) or 2 (FP32) unretired MTE3
-                // writes can collide on the same outputSlot.
                 if constexpr (!std::is_same<stateType, float>::value) {
+                    (void)prevSlot0;
                     (void)prevSlot1;
-                    if (outputSlot == prevSlot0) {
-                        PipeBarrier<PIPE_MTE3>();
+                    if (storeCheckpoint) {
+                        Mutex::Lock<PIPE_MTE3>(STATE_IO_MUTEX[stateIoBuffer]);
+                        CopyStateOut(nextBank, stateIoBuffer, outputSlot, task.head);
+                        Mutex::Unlock<PIPE_MTE3>(STATE_IO_MUTEX[stateIoBuffer]);
+                        stateIoPhase ^= 1U;
                     }
-                    prevSlot0 = outputSlot;
-                    Mutex::Lock<PIPE_MTE3>(STATE_IO_MUTEX[stateIoBuffer]);
                 } else {
-                    if (outputSlot == prevSlot0 || outputSlot == prevSlot1) {
-                        PipeBarrier<PIPE_MTE3>();
-                        prevSlot1 = INVALID_STATE_SLOT;
+                    if (storeCheckpoint) {
+                        if (outputSlot == prevSlot0 || outputSlot == prevSlot1) {
+                            PipeBarrier<PIPE_MTE3>();
+                            prevSlot1 = INVALID_STATE_SLOT;
+                        } else {
+                            prevSlot1 = prevSlot0;
+                        }
+                        prevSlot0 = outputSlot;
+                        Mutex::Lock<PIPE_MTE3>(STATE_MUTEX[nextBank]);
+                        CopyStateOut(nextBank, stateIoBuffer, outputSlot, task.head);
+                        Mutex::Unlock<PIPE_MTE3>(STATE_MUTEX[nextBank]);
                     } else {
                         prevSlot1 = prevSlot0;
+                        prevSlot0 = INVALID_STATE_SLOT;
                     }
-                    prevSlot0 = outputSlot;
-                    Mutex::Lock<PIPE_MTE3>(STATE_MUTEX[nextBank]);
-                }
-                CopyStateOut(nextBank, stateIoBuffer, outputSlot, task.head);
-                if constexpr (!std::is_same<stateType, float>::value) {
-                    Mutex::Unlock<PIPE_MTE3>(STATE_IO_MUTEX[stateIoBuffer]);
-                    stateIoPhase ^= 1U;
-                } else {
-                    Mutex::Unlock<PIPE_MTE3>(STATE_MUTEX[nextBank]);
                 }
                 currentBank = nextBank;
             }
