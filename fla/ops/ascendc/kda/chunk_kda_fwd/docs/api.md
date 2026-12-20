@@ -83,6 +83,7 @@ outputs = chunk_kda_fwd(
 [归一化 / gate 开关](#归一化--gate-开关)。`allow_neg_eigval` 要求同时启用 beta sigmoid。
 `Aqk/Akk/w/u/qg/kg/v_new/h` 及可选的 `q_hat/k_hat` 使用矩阵缓存 dtype。
 通用 V2、KV256 与 A2/A3 C64 BF16 小 KV（60×60/64×32/64×64/100×100）使用 FP32。
+A2/A3 C64 的 FP16 100×100 和预激活 gate（`use_gate_in_kernel=False`）的 FP16 64×64 也使用 V2，外部计算和核内融合 beta sigmoid 均使用 FP32 矩阵缓存。Q/K/V 和注意力输出保持 FP16。
 BF16 128×128 预激活 gate 路径保持 BF16 导出，内部使用 FP32 中间量。默认 V1 路径沿用输入 dtype。`gk/rstd/beta_eff` 为 FP32。
 
 `chunk_size=32` 使用独立 L0 算子 `ChunkKdaFwdFused`（`fla/ops/ascendc/kda/chunk_kda_fwd_fused/`，issue #829）的单 kernel 大融合实现，由 `aclnnChunkKdaFwdV2` 路由；`aclnnChunkKdaFwd`（V1）收到 `chunk_size=32` 返回 `ACLNN_ERR_PARAM_INVALID`。当前契约：
@@ -435,7 +436,7 @@ Q/K/V 使用同一种 BF16、FP16 或 FP32，整体 `o` 保持该 dtype，不先
 内部按 FP32 路由计算并将 `o` 裁回 BF16，见第 193–194 行说明）。
 `h0/ht` 及 `gk/q_rstd/k_rstd/beta_eff` 保持 FP32；矩阵缓存 dtype 规则与
 `stable_chunk_kda_fwd.cpp` 谓词一致：
-默认等头 FP16 `KV64/128` 走 V1 保留 FP16 缓存；预激活或带 `A_log` 的 safe-gate
+默认等头 FP16 `KV128` 和带 `A_log` 的等头 FP16 `KV64` 核内 safe gate 走 V1 保留 FP16 缓存；预激活或带 `A_log` 的 safe-gate
 BF16 `K=V=128`（包括等头与原生 GVA，即非 general gate）走 V2 导出 BF16 缓存；
 其余 A2/A3 C64 V2 路由（`KV256`、FP32、BF16 小 KV、非 BF128 原生 GVA、general gate
 及非默认开关）导出 FP32 矩阵缓存。

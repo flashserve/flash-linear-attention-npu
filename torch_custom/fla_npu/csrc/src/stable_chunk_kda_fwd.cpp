@@ -208,21 +208,20 @@ run_npu_chunk_kda_fwd(
       break;
     }
   }
-  // Keep V1 cache dtypes for default FP16 equal-head KV64/128 and preactivated
-  // or safe-gate-with-A_log BF16 K=V=128 calls. All other A2/A3 C64 routes
-  // (KV256, FP32, BF16 small-KV, GVA, general_gate, non-default switches, aux
-  // exports, non-strictly-increasing cu_seqlens) route to V2 with FP32 caches
-  // (except preactivated/safe-with-A_log BF128 which exports BF16 caches).
+  // For preactivated FP16 KV64, use V2's FP32 caches with both external
+  // and fused beta sigmoid. Keep this in sync with npu_chunk_kda_fwd.
   const bool bf128 = q_dtype == kBFloat16 && k_dim == 128 && v_dim == 128;
   const bool small_bf16 = q_dtype == kBFloat16 &&
       ((k_dim == 60 && v_dim == 60) ||
        (k_dim == 64 && (v_dim == 32 || v_dim == 64)) ||
        (k_dim == 100 && v_dim == 100));
-  const bool small_fp16_100 = q_dtype == kHalf && k_dim == 100 && v_dim == 100;
+  const bool small_fp16_v2 = q_dtype == kHalf &&
+      ((k_dim == 100 && v_dim == 100) ||
+       (k_dim == 64 && v_dim == 64 && !use_gate_in_kernel));
   const bool is_gva = valid_gva && qk_heads != heads;
   const bool general_gate = use_gate_in_kernel && (!safe_gate || !A_log.has_value());
   const bool extended = arch22_c64 &&
-      (chunk_size == 32 || q_dtype == kFloat || small_bf16 || small_fp16_100 || is_gva || general_gate ||
+      (chunk_size == 32 || q_dtype == kFloat || small_bf16 || small_fp16_v2 || is_gva || general_gate ||
        switches_requested || wants_saved ||
        !cu_strictly_increasing || (bf128 && !use_gate_in_kernel));
   const bool fp32_cache = kv256 || (arch22 && chunk_size == 32) ||
