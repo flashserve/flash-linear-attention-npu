@@ -427,10 +427,8 @@ public:
                 strideBatch, strideHead, nextTask);
             const uint32_t nextInitialBank = hasNextTask ?
                 NextInitialBank(initialBank, static_cast<uint32_t>(task.seq1 - task.seq0)) : 0;
-            if (!ProcessHead(task, initialBank, nextTask, nextInitialBank, hasNextTask,
-                             bufferPhase, stateIoPhase, inputReady)) {
-                return;
-            }
+            ProcessHead(task, initialBank, nextTask, nextInitialBank, hasNextTask,
+                        bufferPhase, stateIoPhase, inputReady);
             if (!hasNextTask) {
                 return;
             }
@@ -522,7 +520,7 @@ private:
             const uint64_t stateSlot = ResolveInitialStateSlot(batch, seq0,
                                                                static_cast<int32_t>(seq1 - seq0));
             if (stateSlot == INVALID_STATE_SLOT) {
-                return false;
+                continue;
             }
             const uint64_t qkHead = qkGroupShift_ != 0xFFU ?
                 static_cast<uint64_t>(head >> qkGroupShift_) :
@@ -570,7 +568,9 @@ private:
         int64_t token = seq0;
         if (hasAcceptedTokens_) {
             const int64_t accepted = static_cast<int64_t>(acceptedInt32Gm_.GetValue(batch));
-            if (accepted <= 0 || accepted > seqLen) {
+            const int64_t acceptedLimit = ssmStateStride_ > 0 ?
+                static_cast<int64_t>(ssmStateStride_) : static_cast<int64_t>(seqLen);
+            if (accepted <= 0 || accepted > acceptedLimit) {
                 return INVALID_STATE_SLOT;
             }
             token += accepted - 1;
@@ -705,7 +705,7 @@ private:
         DataCopyPad(attnOutGm_[offset], attnTileOut_[buffer], params);
     }
 
-    __aicore__ inline bool ProcessHead(const TaskInfo &task, uint32_t initialBank,
+    __aicore__ inline void ProcessHead(const TaskInfo &task, uint32_t initialBank,
                                        const TaskInfo &nextTask, uint32_t nextInitialBank,
                                        bool hasNextTask, uint32_t &bufferPhase,
                                        uint32_t &stateIoPhase, bool &inputReady)
@@ -743,18 +743,15 @@ private:
             for (uint16_t token = 0; token < rows; ++token) {
                 const int64_t seqIndex = start + token;
                 const uint64_t outputSlot = curSlot;
-                if (outputSlot == INVALID_STATE_SLOT) {
-                    Mutex::Unlock<PIPE_V>(INPUT_MUTEX[inputBuffer]);
-                    Mutex::Unlock<PIPE_V>(OUTPUT_MUTEX[outputBuffer]);
-                    return false;
-                }
                 const bool isLastToken = (seqIndex + 1) == task.seq1;
                 const uint64_t nextSlot = isLastToken ?
                     INVALID_STATE_SLOT : LoadStateSlot(task.batch, task.seq0, seqIndex + 1);
                 curSlot = nextSlot;
-                // Lossless adjacent-slot folding: skip intermediate checkpoint cast and
-                // MTE3 store when the immediately following token overwrites the same slot.
-                const bool storeCheckpoint = isLastToken || (nextSlot != outputSlot);
+                // Lossless adjacent-slot folding & sentinel skip: skip checkpoint cast
+                // and MTE3 store when outputSlot is a padding sentinel (-1 / out-of-range)
+                // or when the immediately following token overwrites the same physical slot.
+                const bool storeCheckpoint = (outputSlot != INVALID_STATE_SLOT) &&
+                                             (isLastToken || (nextSlot != outputSlot));
                 const uint32_t nextBank = (currentBank + 1U) % STATE_BANKS;
                 // Persistent phase across emitted checkpoints ensures T=1 and odd-emit
                 // tasks alternate between stateIo_[0] and stateIo_[1] for V/MTE3 overlap.
@@ -829,7 +826,6 @@ private:
             Mutex::Unlock<PIPE_MTE3>(OUTPUT_MUTEX[outputBuffer]);
         }
         bufferPhase = (bufferPhase + tileIndex) & 1U;
-        return true;
     }
 
 private:
