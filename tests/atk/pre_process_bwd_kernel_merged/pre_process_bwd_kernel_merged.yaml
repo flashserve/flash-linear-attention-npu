@@ -108,7 +108,7 @@ inputs:
     type: tensor
     required: false
     dtypes:
-      values: [bf16, fp16]
+      values: [bf16, fp16, fp32]
     ranges:
       valid:
         values: [[-16.0, 0.0]]

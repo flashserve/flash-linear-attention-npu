@@ -120,8 +120,10 @@ ASCENDC_EXTERN_C ge::graphStatus Tiling4PreProcessBwdKernelMerged(gert::TilingCo
     const int dTQ = (qInputDesc->GetDataType() == ge::DT_BF16) ? PRE_PROCESS_BWD_KERNEL_MERGED_TPL_BF16
                                                               : PRE_PROCESS_BWD_KERNEL_MERGED_TPL_FP16;
     int dTG = dTQ;
-    if (processor.GetGateMode() == PRE_PROCESS_BWD_KERNEL_MERGED_GATE_MODE_SCALAR &&
-        gInputDesc != nullptr && gInputDesc->GetDataType() == ge::DT_FLOAT) {
+    if ((processor.GetGateMode() == PRE_PROCESS_BWD_KERNEL_MERGED_GATE_MODE_SCALAR &&
+         gInputDesc != nullptr && gInputDesc->GetDataType() == ge::DT_FLOAT) ||
+        (processor.GetGateMode() == PRE_PROCESS_BWD_KERNEL_MERGED_GATE_MODE_PER_K &&
+         gkInputDesc != nullptr && gkInputDesc->GetDataType() == ge::DT_FLOAT)) {
         dTG = PRE_PROCESS_BWD_KERNEL_MERGED_TPL_FP32;
     }
     const uint64_t tilingKey =

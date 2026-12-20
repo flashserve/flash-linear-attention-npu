@@ -438,15 +438,25 @@ private:
             PipeBarrier<PIPE_V>();
         } else if (useGk != 0) {
             GuardScratchRewrite();
-            AscendC::GlobalTensor<DT> gkSrc;
-            gkSrc.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(gkAddr_));
-            LocalTensor<DT> gkLast = s0DT_.Get<DT>();
-            AscendC::DataCopyExtParams gkParams{1, static_cast<uint32_t>(kDim * sizeof(DT)), 0, 0, 0};
-            AscendC::DataCopyPadExtParams<DT> gkPad{false, 0, 0, 0};
-            AscendC::DataCopyPad(gkLast, gkSrc[(hv * this->tiling_.T + t0 + rows - 1) * kDim], gkParams, gkPad);
-            SetFlag<HardEvent::MTE2_V>(CDHP_EV_MTE2_V);
-            WaitFlag<HardEvent::MTE2_V>(CDHP_EV_MTE2_V);
-            AscendC::Cast(decayF, gkLast, AscendC::RoundMode::CAST_NONE, kDim);
+            if constexpr (PreProcessBwdKernelMergedSameType<GT, float>::value) {
+                AscendC::GlobalTensor<float> gkSrcF;
+                gkSrcF.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(gkAddr_));
+                AscendC::DataCopyExtParams gkParamsF{1, static_cast<uint32_t>(kDim * sizeof(float)), 0, 0, 0};
+                AscendC::DataCopyPad(decayF, gkSrcF[(hv * this->tiling_.T + t0 + rows - 1) * kDim], gkParamsF,
+                                     AscendC::DataCopyPadExtParams<float>{false, 0, 0, 0});
+                SetFlag<HardEvent::MTE2_V>(CDHP_EV_MTE2_V);
+                WaitFlag<HardEvent::MTE2_V>(CDHP_EV_MTE2_V);
+            } else {
+                AscendC::GlobalTensor<GT> gkSrc;
+                gkSrc.SetGlobalBuffer(reinterpret_cast<__gm__ GT *>(gkAddr_));
+                LocalTensor<GT> gkLast = s0DT_.Get<GT>();
+                AscendC::DataCopyExtParams gkParams{1, static_cast<uint32_t>(kDim * sizeof(GT)), 0, 0, 0};
+                AscendC::DataCopyPadExtParams<GT> gkPad{false, 0, 0, 0};
+                AscendC::DataCopyPad(gkLast, gkSrc[(hv * this->tiling_.T + t0 + rows - 1) * kDim], gkParams, gkPad);
+                SetFlag<HardEvent::MTE2_V>(CDHP_EV_MTE2_V);
+                WaitFlag<HardEvent::MTE2_V>(CDHP_EV_MTE2_V);
+                AscendC::Cast(decayF, gkLast, AscendC::RoundMode::CAST_NONE, kDim);
+            }
             PipeBarrier<PIPE_V>();
             AscendC::Muls(decayF, decayF, CDHP_LN2, kDim);
             PipeBarrier<PIPE_V>();

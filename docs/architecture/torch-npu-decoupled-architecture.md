@@ -272,6 +272,10 @@ from fla_npu.ops.triton import chunk_local_cumsum
 
 ### 4.2 自动求导
 
+KDA 的 wheel 接口按[算子与阶段](../../torch_custom/fla_npu/README.md#kda-与上下文并行)提供。
+调用方持有 Chunk KDA 的 autograd 上下文，负责衔接前反向、CP 通信和图回放。
+导入算子无需加载上游 Python 包，也不会改写上游的自动求导类。
+
 解耦后不使用 torch_npu derivatives 生成。高层入口通过 Python `torch.autograd.Function` 绑定 forward/backward：
 
 1. raw forward / raw backward 按 aclnn ABI 实现：仅通过适配层（`csrc/src/stable_<op>.cpp` + `_stable.py`）。

@@ -4,17 +4,17 @@
 
 | 文件 / 目录 | 说明 |
 | --- | --- |
-| `gen_pre_process_bwd_kernel_merged.py` 内联用例表 | 用例设计来源：12 条正向（K = V = 128、chunk_size = 64）+ 13 条反向拦截，由生成器展开成三份 `atk_*.json` |
+| `gen_pre_process_bwd_kernel_merged.py` 内联用例表 | 用例设计来源：14 条正向（K = V = 128、chunk_size = 64）+ 13 条反向拦截，由生成器展开成三份 `atk_*.json` |
 | `pre_process_bwd_kernel_merged.yaml` | ATK 用例 schema（`atk case -f` 用；标准 `mixed_tolerance_bm`） |
 | `gen_pre_process_bwd_kernel_merged.py` | 由 `gen_<op>.py` 内联用例表 展开出精度 / 性能 / 内存三份 ATK 用例矩阵；同时注册 `-scope=gen_cases` 用的 generator |
 | `executor_pre_process_bwd_kernel_merged.py` | ATK executor：按 `case_spec` 确定性构造输入，NPU 走 `fla_npu.ops.ascendc`，CPU 走 `scripts/reference.py` 标杆 |
-| `atk_pre_process_bwd_kernel_merged.json` | 精度矩阵（12 条，`standard.acc` 用 ATK 原生 `output_dtype_overrides` 按模型 dtype 判 `dhm`） |
+| `atk_pre_process_bwd_kernel_merged.json` | 精度矩阵（14 条，`standard.acc` 用 ATK 原生 `output_dtype_overrides` 按模型 dtype 判 `dhm`） |
 | `atk_pre_process_bwd_kernel_merged_perf.json` | 性能精简矩阵（4 条：dense / varlen / 32 chunk 长链 / Hv=96 多 head 分核） |
-| `atk_pre_process_bwd_kernel_merged_mss.json` | 内存检测与确定性矩阵（5 条，覆盖 4 种模板参数组合 + varlen） |
+| `atk_pre_process_bwd_kernel_merged_mss.json` | 内存检测与确定性矩阵（7 条，含 varlen 和两种模型 dtype 下的 FP32 逐 K 门控） |
 | `scripts/reference.py` | CPU 全精度参考：`preprocess_reference` 给出 `dhm = [E_r \| P_r]`；`dh_scan_direct` 用非零 `dht` 反扫得到真实 `dh0`；`check_affine` 校验 `dh0 == P_r @ dht + E_r` |
 | `scripts/bench_cp_chunk_delta_h_v052.py` | GPU（H20）基线：fla-core 0.5.2 的 CP 三个 kernel device 耗时（60 个测量点），口径见下文「GPU（H20）基线脚本」 |
 | `scripts/bench_cp_chunk_delta_h.py` | GPU（H20）基线：main/更新版本（含 zigzag 布局，120 个测量点） |
-| `atk_pre_process_bwd_kernel_merged.json` 的 13 条反向用例 | 由 `gen_<op>.py` 生成、带 `expected_return_code`，走 `atk ... --task run` 核对返回码（A5/A2 均 13/13） |
+| `atk_pre_process_bwd_kernel_merged.json` 的 13 条反向用例 | 由 `gen_<op>.py` 生成、带 `expected_return_code`，走 `atk ... --task run` 核对返回码、EZ 编号和参数名 |
 
 ## ATK 一键执行（规范入口）
 
@@ -29,7 +29,20 @@ bash tests/atk/run_test_cpu.sh \
 本算子目录的 `atk_*.json` 与生成器都取自 `gen_<op>.py` 内联用例表，改用例只需改 `gen_<op>.py` 内联用例表 后重跑
 `python tests/atk/pre_process_bwd_kernel_merged/gen_pre_process_bwd_kernel_merged.py --summary`。
 
-### ATK 精度结果（已执行）
+### A3 验证
+
+在 Ascend 910_93 上使用 CANN 9.3.0.P009、PyTorch 2.10.0、torch_npu 2.10.0 和 ATK 26.9.8。
+通过 wheel 的 `fla_npu.ops.ascendc.pre_process_bwd_kernel_merged` 调用，CPU 标杆保持不变。
+
+| 项目 | 结果 | 覆盖内容 |
+| --- | --- | --- |
+| 精度 | 14/14 | 保留原 12 项，增加 BF16 和 FP16 主输入各一项。新增两项直接生成 FP32 `gk`，使用原 `mixed_tolerance_bm` 标准 |
+| 异常 | 13/13 | `neg_08` 验证 BF16 主输入配 FP16 `gk` 时触发 EZ0021。每项均核对状态码、EZ 编号和触发参数 |
+| 确定性 | 7/7 | `accuracy_dc` 每项重复 10 次 |
+| 内存检测 | 7/7 | `mssanitizer --tool=memcheck` |
+| 设备性能采集 | 4/4 | `performance_device` 完成 4 项采集，仅统计执行情况 |
+
+### A5 和 A2 历史精度结果（原 12 项）
 
 | 平台 | 命令 | 结果 |
 | --- | --- | --- |
@@ -37,20 +50,18 @@ bash tests/atk/run_test_cpu.sh \
 | A2 / `ascend910b` | 同上（该机自带 ATK 版本低于 runner 要求，改用本机已有 ATK 26.9.8 运行） | **12/12 通过**，`Total Task: 12, success 12, failed 0`，`acc_pass_result: Pass` |
 | A5 / `ascend950` | `... -scope=performance`（3 条：dense / varlen / 32 chunk） | **3/3 执行成功**，device 中位耗时 270.7 / 274.1 / 1066.7 µs（见下） |
 
-上面两条精度行是把同一份 `atk_<op>.json` 用 `atk node ... --task accuracy` 直接执行的结果；同一份用例也可以走
-`run_test_cpu.sh -scope=accuracy`。`fla_npu.ops.ascendc` 在本机稳定入口不可用时会自动回退 ctypes 参考通路，
-两条通路共用同一份手写 aclnn，稳定入口本身另有验证（见下文"稳定入口"一节）。
+历史结果仅对应当时的 12 项精度矩阵。当前 wheel 使用 Stable ABI 入口。
 
 `-scope=accuracy` 会走 `--bm_device cpu`，CPU 标杆的比较任务经 ATK 的 broker 队列派发；该 broker 默认占用
 本机 `127.0.0.1:9090`。若 9090 已被其它服务占用（本机即是），runner 会在 compare 阶段报
 `Unrecoverable error: JSONDecodeError('Expecting value: line 1 column 1 (char 0)')` 并卡住；runner 没有暴露端口参数。
-此时用同一份用例显式指定空闲端口即可，实测 12/12 通过：
+可以指定同一个空闲端口并以单进程运行当前 14 项精度用例。
 
 ```bash
 atk node --name npu_dut --backend npu --devices <device_id> -p <free_port> --output_path <out> \
   node --name cpu_golden --backend cpu -p <free_port> --output_path <out> \
   task -c ./atk_pre_process_bwd_kernel_merged.json --task accuracy --bm_device cpu \
-  -p ./executor_pre_process_bwd_kernel_merged.py -s 0 -e 12 -to 2000
+  -p ./executor_pre_process_bwd_kernel_merged.py -s 0 -e 14 -sp -to 2000
 ```
 
 判据是 ATK 原生 `mixed_tolerance_bm`；`dhm` 虽是 FP32，但链上状态按设计用模型 dtype 传递，
@@ -78,8 +89,7 @@ atk node --name npu_dut --backend npu --devices <device_id> --output_path <out> 
 时逐 head 同步开销"的直接体现，也是 A2 侧后续要压的点（见 `docs/design.md` §31.2 的 `kda`（Hv=64）档）。
 （此前记录过的 270.7 / 274.1 / 1066.7 µs 是更早的实现版本，且当时 `cu_seqlens` 没送到 executor、
 varlen 那一条实际按 dense 跑的，已作废。）
-`-scope=determinism` / `-scope=mssanitizer` 使用同一份 `atk_<op>_mss.json`（5 条，覆盖 4 种模板参数组合），
-本版未执行。
+`-scope=determinism` / `-scope=mssanitizer` 使用同一份 `atk_<op>_mss.json`。
 
 ### ATK 反向拦截结果（已执行，`--task run`）
 
@@ -88,17 +98,12 @@ varlen 那一条实际按 dense 跑的，已作废。）
 ```bash
 atk node --backend npu --devices <device_id> task \
   -c ./atk_pre_process_bwd_kernel_merged.json --task run \
-  -p ./executor_pre_process_bwd_kernel_merged.py -s 12 -e 25
+  -p ./executor_pre_process_bwd_kernel_merged.py -s 14 -e 27 -sp
 ```
 
-| 平台 | 结果 |
-| --- | --- |
-| A5 / `ascend950` | `Total Task: 13, success 13, failed 0`，13 条命中的 `aclnnStatus` 均为 161001 |
-| A2 / `ascend910b` | `Total Task: 13, success 13, failed 0`，同上 |
-
-判据：executor 先从算子异常文本里取 `aclnnStatus=<code>` 与用例声明的 `expected_return_code` 比对，
-一致后才抛出与用例 `expected_error_msg` 完全一致的文本，交由 ATK 的"预期失败"判定（与
-`tests/atk/chunk_kda_fwd` 同一口径）。返回码不符或算子没有拦截时，用例记为失败。
+本组非法输入触发 tiling 校验失败。[ACLNN 接口](../../../fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_host/op_api/aclnn_pre_process_bwd_kernel_merged.cpp)
+在 L0 未返回输出时上报 `ACLNN_ERR_INNER_NULLPTR`（561103）。executor 同时检查具体错误编号及参数名，
+确保每个用例命中预期约束。未报错、返回码错误或根因不符均视为失败。
 
 接入时踩到的两个 ATK 行为（记下来避免误判）：
 
