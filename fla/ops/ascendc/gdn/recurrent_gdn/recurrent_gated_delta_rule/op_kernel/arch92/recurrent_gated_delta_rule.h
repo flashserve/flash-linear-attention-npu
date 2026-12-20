@@ -413,6 +413,10 @@ public:
         uint32_t bufferPhase = 0;
         uint32_t stateIoPhase = 0;
         bool inputReady = false;
+        uint64_t pendingStateWrites[OUT_STATE_SLOTS];
+        for (uint32_t i = 0; i < OUT_STATE_SLOTS; ++i) {
+            pendingStateWrites[i] = INVALID_STATE_SLOT;
+        }
         CopyInitialState(task, initialBank);
         while (true) {
             const bool hasNextTask = PrepareNextTask(
@@ -420,8 +424,10 @@ public:
                 strideBatch, strideHead, nextTask);
             const uint32_t nextInitialBank = hasNextTask ?
                 NextInitialBank(initialBank, static_cast<uint32_t>(task.seq1 - task.seq0)) : 0;
-            ProcessHead(task, initialBank, nextTask, nextInitialBank, hasNextTask,
-                        bufferPhase, stateIoPhase, inputReady);
+            if (!ProcessHead(task, initialBank, nextTask, nextInitialBank, hasNextTask,
+                             bufferPhase, stateIoPhase, inputReady, pendingStateWrites)) {
+                return;
+            }
             if (!hasNextTask) {
                 return;
             }
@@ -431,6 +437,9 @@ public:
     }
 
 private:
+    static constexpr uint32_t OUT_STATE_SLOTS =
+        std::is_same<stateType, float>::value ? STATE_BANKS : STATE_IO_BUFFERS;
+
     struct TaskInfo {
         uint64_t batch;
         uint64_t head;
@@ -573,16 +582,12 @@ private:
     {
         const uint64_t stateOffset = stateInStride0_ * task.stateSlot + stateInStride1_ * task.head;
         LocalTensor<stateType> stateInput = stateBanks_[bank].template ReinterpretCast<stateType>();
+        const DataCopyExtParams params{
+            REQUIRED_DIM, REQUIRED_DIM * sizeof(stateType),
+            static_cast<uint32_t>((stateInStride2_ - REQUIRED_DIM) * sizeof(stateType)), 0, 0};
+        const DataCopyPadExtParams<stateType> pad{false, 0, 0, static_cast<stateType>(0)};
         Mutex::Lock<PIPE_MTE2>(STATE_MUTEX[bank]);
-        if (stateInStride2_ == REQUIRED_DIM && ((stateOffset * sizeof(stateType)) & 31U) == 0U) {
-            DataCopy(stateInput, initStateGm_[stateOffset], REQUIRED_DIM * REQUIRED_DIM);
-        } else {
-            DataCopyExtParams params{
-                REQUIRED_DIM, REQUIRED_DIM * sizeof(stateType),
-                static_cast<uint32_t>((stateInStride2_ - REQUIRED_DIM) * sizeof(stateType)), 0, 0};
-            DataCopyPadExtParams<stateType> pad{false, 0, 0, static_cast<stateType>(0)};
-            DataCopyPad(stateInput, initStateGm_[stateOffset], params, pad);
-        }
+        DataCopyPad(stateInput, initStateGm_[stateOffset], params, pad);
         Mutex::Unlock<PIPE_MTE2>(STATE_MUTEX[bank]);
     }
 
@@ -671,19 +676,28 @@ private:
             scale_, aLog, dtBias, vfFlags_, writeFp32State);
     }
 
+    __aicore__ inline void OrderStateSnapshotWrites(
+        uint32_t activeSlot, uint64_t writeKey, uint64_t (&pendingWrites)[OUT_STATE_SLOTS])
+    {
+        // PIPE_V's mutex handshake already retired the previous MTE3 write from activeSlot.
+        pendingWrites[activeSlot] = INVALID_STATE_SLOT;
+        for (uint32_t slot = 0; slot < OUT_STATE_SLOTS; ++slot) {
+            if (pendingWrites[slot] == writeKey) {
+                PipeBarrier<PIPE_MTE3>();
+                for (uint32_t cleared = 0; cleared < OUT_STATE_SLOTS; ++cleared) {
+                    pendingWrites[cleared] = INVALID_STATE_SLOT;
+                }
+                break;
+            }
+        }
+        pendingWrites[activeSlot] = writeKey;
+    }
+
     __aicore__ inline void CopyStateOut(uint32_t bank, uint32_t stateIoBuffer,
                                         uint64_t stateSlot, uint64_t head)
     {
         const uint64_t offset = stateOutStride0_ * stateSlot + stateOutStride1_ * head;
-        if (stateOutStride2_ == REQUIRED_DIM && ((offset * sizeof(stateType)) & 31U) == 0U) {
-            if constexpr (std::is_same<stateType, float>::value) {
-                DataCopy(finalStateGm_[offset], stateBanks_[bank], REQUIRED_DIM * REQUIRED_DIM);
-            } else {
-                DataCopy(finalStateGm_[offset], stateIo_[stateIoBuffer], REQUIRED_DIM * REQUIRED_DIM);
-            }
-            return;
-        }
-        DataCopyExtParams params{
+        const DataCopyExtParams params{
             REQUIRED_DIM, REQUIRED_DIM * sizeof(stateType), 0,
             static_cast<uint32_t>((stateOutStride2_ - REQUIRED_DIM) * sizeof(stateType)), 0};
         if constexpr (std::is_same<stateType, float>::value) {
@@ -701,10 +715,11 @@ private:
         DataCopyPad(attnOutGm_[offset], attnTileOut_[buffer], params);
     }
 
-    __aicore__ inline void ProcessHead(const TaskInfo &task, uint32_t initialBank,
+    __aicore__ inline bool ProcessHead(const TaskInfo &task, uint32_t initialBank,
                                        const TaskInfo &nextTask, uint32_t nextInitialBank,
                                        bool hasNextTask, uint32_t &bufferPhase,
-                                       uint32_t &stateIoPhase, bool &inputReady)
+                                       uint32_t &stateIoPhase, bool &inputReady,
+                                       uint64_t (&pendingStateWrites)[OUT_STATE_SLOTS])
     {
         if (!inputReady) {
             CopyFirstInputTile(task, bufferPhase);
@@ -736,7 +751,9 @@ private:
                 const int64_t seqIndex = start + token;
                 const uint64_t outputSlot = LoadStateSlot(task.batch, task.seq0, seqIndex);
                 if (outputSlot == INVALID_STATE_SLOT) {
-                    return;
+                    Mutex::Unlock<PIPE_V>(INPUT_MUTEX[inputBuffer]);
+                    Mutex::Unlock<PIPE_V>(OUTPUT_MUTEX[outputBuffer]);
+                    return false;
                 }
                 const uint32_t nextBank = (currentBank + 1U) % STATE_BANKS;
                 // Persistent phase across tasks ensures T=1 and odd-T decode tasks
@@ -770,6 +787,10 @@ private:
                     CopyFirstInputTile(nextTask, inputBuffer ^ 1U);
                     inputReady = true;
                 }
+                const uint32_t outBufIdx =
+                    std::is_same<stateType, float>::value ? nextBank : stateIoBuffer;
+                const uint64_t writeKey = outputSlot * static_cast<uint64_t>(NV_) + task.head;
+                OrderStateSnapshotWrites(outBufIdx, writeKey, pendingStateWrites);
                 // BF16 MTE3 reads staging; only FP32 output owns the State bank.
                 if constexpr (!std::is_same<stateType, float>::value) {
                     Mutex::Lock<PIPE_MTE3>(STATE_IO_MUTEX[stateIoBuffer]);
@@ -793,6 +814,7 @@ private:
             Mutex::Unlock<PIPE_MTE3>(OUTPUT_MUTEX[outputBuffer]);
         }
         bufferPhase = (bufferPhase + tileIndex) & 1U;
+        return true;
     }
 
 private:
