@@ -113,10 +113,12 @@ A6（`ascend960dt`，`__NPU_ARCH__ == 9201`）复用 A5 的任务域与 tile 划
   缓存未命中；TilingKey 仍只编入三个 dtype 维度。
 - 跨 MTE2/Vector/MTE3 的依赖由显式 mutex 管理，不依赖 `--cce-auto-sync=on`。
 - BF16 checkpoint 的转换与计算融合；两份 staging slot 和独立 mutex 保护 producer /
-  MTE3 consumer 生命周期；当在途快照命中相同 `(outputSlot, head)` 时插入 `PIPE_MTE3`
-  屏障保证同址覆盖顺序；State 读写按 `stateStrides[2]` 使用 `DataCopyPad` 以兼容非 32B
-  对齐的 `storage_offset` 与行填充视图。逐 token checkpoint 及其 State slot 映射不变，
-  递推继续使用 FP32 bank，不把 BF16 checkpoint 反馈到下一 token。
+  MTE3 consumer 生命周期；同一序列内通过标量寄存器比较上一在途 `outputSlot`（无栈数组或乘法），
+  仅在同槽连续覆盖时插入 `PIPE_MTE3` 屏障保证写回顺序；State 读写统一走 `DataCopyPad`，
+  在末两维连续（`stateStrides[2] == 128`）时合并为 `blockCount = 1` 的单块连续 DMA 快路径，
+  否则按 128 行跨步搬运，兼顾单包高吞吐与非 32B 对齐 `storage_offset` 视图兼容。逐 token
+  checkpoint 及其 State slot 映射不变，递推继续使用 FP32 bank，不把 BF16 checkpoint
+  反馈到下一 token。
 - 每个 BF16 staging slot 大小为 `128*128*2 = 32 KiB`，由跨 task 持久化的 `stateIoPhase`
   奇偶轮换；移除 4,608 B 死代码暂存并新增 512 B `outputScratch_` 后，相对双缓冲版净减少
   4 KiB UB（BF16 路径 271,360 B，FP32 路径 205,824 B）。Vector 获取 slot mutex 后写满
