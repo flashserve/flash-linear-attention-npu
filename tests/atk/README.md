@@ -6,7 +6,8 @@ ATK 命令，不在脚本内导出 `PYTHONPATH`。本文件维护 ATK 资产、�
 或精度定位。
 
 > **正式验收须单独执行[内存检测](#内存检测执行)。** 用待交付包跑精度、性能和确定性，
-> 再用同一源码的 sanitizer 插桩包分别跑 `memcheck` 和 `racecheck`。逐项核对目标 kernel 的原始日志后再判定结果。
+> 再用同一源码的 sanitizer 插桩包分别执行 `memcheck`、`racecheck`、`initcheck` 和 `synccheck`。
+> 四项全部必测，逐项核对目标 kernel 的原始日志后再判定结果。
 
 ## 目录结构
 
@@ -155,7 +156,7 @@ bash tests/atk/run_test_cpu.sh -op=<op_name>
 
 `all` 包含 `accuracy`、`performance`、`determinism` 和 `mssanitizer`，并在运行前检查三份
 用例 JSON 均可解析且非空。一次 `-scope=all` 全程使用当前加载的包，内存检测只运行 `MSS_TOOL`
-指定的一项（默认 `memcheck`）。正式验收按[执行阶段](#执行阶段)分包运行。`gen_cases` 需单独执行。
+指定的一项（默认 `memcheck`），单次运行不能完成四项验收。正式验收按[执行阶段](#执行阶段)分包运行。`gen_cases` 需单独执行。
 
 示例：
 
@@ -245,16 +246,18 @@ python -m fla_npu_opp_manage --status
 nm '<目标 kernel 的 .o 路径>' | grep '__sanitizer_report_'
 ```
 
-**2. 分别运行检测。** 脚本用 `mssanitizer` 包裹 ATK 的 `run` 任务。正式验收执行完整的
+**2. 运行四项必测工具。** 脚本用 `mssanitizer` 包裹 ATK 的 `run` 任务。每项都须执行完整的
 `atk_<op>_mss.json`，覆盖全部可达 TilingKey 和改动涉及的异步搬运、跨核交接、缓冲区复用等路径。
 
 ```bash
 MSS_TOOL=memcheck  bash tests/atk/run_test_cpu.sh -op="$op" -soc="$soc" -scope=mssanitizer
 MSS_TOOL=racecheck bash tests/atk/run_test_cpu.sh -op="$op" -soc="$soc" -scope=mssanitizer
+MSS_TOOL=initcheck bash tests/atk/run_test_cpu.sh -op="$op" -soc="$soc" -scope=mssanitizer
+MSS_TOOL=synccheck bash tests/atk/run_test_cpu.sh -op="$op" -soc="$soc" -scope=mssanitizer
 ```
 
-`memcheck` 检查越界等访存问题，`racecheck` 检查读写竞争。涉及未初始化读取或同步指令使用时，
-按相同方式将 `MSS_TOOL` 设为 `initcheck` 或 `synccheck` 补测。
+`memcheck` 检查越界等访存问题，`racecheck` 检查读写竞争，`initcheck` 检查未初始化读取，
+`synccheck` 检查同步指令使用。每项保留独立日志，使用默认路径即可。
 
 **3. 按工具核对原始日志。** 打开脚本打印的每份 `MSS_LOG_PATH`，结合用例和实际 TilingKey 核对目标 kernel。
 
@@ -264,6 +267,7 @@ MSS_TOOL=racecheck bash tests/atk/run_test_cpu.sh -op="$op" -soc="$soc" -scope=m
 | 报告错误或告警 | 定位到用例和 kernel，记录错误及告警的排查结论。未排查完不能判通过 |
 | 所有预期用例均完成，目标 kernel 的 `Start <tool> sanitizer on kernel` 与 `Sanitizer finished on kernel` 成对出现，且无未解决问题 | 该工具检测通过 |
 
+**四项均通过，内存检测才算通过。** 任一项未执行、检测无效或存在未解决问题，均不得判定验收通过。
 普通包也可能启动部分 `memcheck` 检查。仅凭进程退出码、ATK 汇总或日志末行无法证明检测生效。
 
 ### 精度候选用例生成
@@ -298,7 +302,7 @@ bash tests/atk/run_test_cpu.sh -op=<op_name> -scope=gen_cases
 并在算子 ATK README 中完成三类映射。固定源码、CPU 标杆和三份测试文件，对每个受影响算子全量执行：
 
 1. 用待交付包分别执行 `accuracy`、`performance` 和 `determinism`。精度须通过全部 `(case, seed)` 组合。
-2. 切换到同一源码版本的插桩包，按[内存检测执行](#内存检测执行)完成检测。回测性能前须恢复待交付包。
+2. 切换到同一源码版本的插桩包，按[内存检测执行](#内存检测执行)完成全部四项检查并逐项记录结论。回测性能前须恢复待交付包。
 
 ## 算子索引
 
