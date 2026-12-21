@@ -136,7 +136,7 @@ class TriggerTests(unittest.TestCase):
 
 
 class PipelineTests(unittest.TestCase):
-    def exercise(self, plan, arch, fail=""):
+    def exercise(self, plan, arch, queued, fail=""):
         target = wheels.TARGETS[arch][0]
         branches = [row["branch"] for row in plan["branches"]]
         builds, uploads, tests = [], [], []
@@ -155,7 +155,8 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual((repo.name, row["arch"], run_id), (row["branch"], arch, "42-1"))
                 if len(builds) == 1:
                     if fail != "target":
-                        self.assertTrue(started_test.wait(5))
+                        if branches[0] in queued:
+                            self.assertTrue(started_test.wait(5))
                         self.assertTrue(started_upload.wait(5))
                     next_build.set()
                 builds.append((row["branch"], row["soc"]))
@@ -196,7 +197,9 @@ class PipelineTests(unittest.TestCase):
             self.assertCountEqual(builds, [(b, soc) for b in branches for soc in wheels.SOC_TO_PACKAGE])
             rejected = {"target": 0, "other": 2}.get(fail)
             self.assertEqual(uploads, [row for i, row in enumerate(builds) if i != rejected])
-            self.assertEqual(tests, [(b, arch) for b in branches[int(fail == "target"):]])
+            self.assertEqual(tests, [(b, arch) for b in queued if (b, target) in uploads])
+            if "main" in branches:
+                self.assertIn("按计划跳过", (reports / "main/summary.md").read_text(encoding="utf-8"))
             for branch in branches:
                 verified = json.loads((reports / branch / "upload.json").read_bytes())["verified"]
                 expected = [soc for b, soc in uploads[int(fail == "upload"):] if b == branch]
@@ -210,8 +213,10 @@ class PipelineTests(unittest.TestCase):
             plan = ci.workflow_plan("daily", "schedule", {}, MONDAY)
         self.assertEqual([r["branch"] for r in plan["branches"]], ["main", "v26.12.0"])
         for arch in ("arm", "x86"):
-            self.exercise(plan, arch)
-            self.exercise(release(), arch)
+            self.exercise(plan, arch, ["v26.12.0"])
+            self.exercise(dict(plan, run_models=True), arch, ["main", "v26.12.0"])
+            self.exercise(dict(plan, branches=plan["branches"][:1]), arch, [])
+            self.exercise(release(), arch, ["v26.11.0"])
 
     def test_partial_checkout_cannot_build_or_publish(self):
         def partial(repo, sha):
@@ -235,7 +240,8 @@ class PipelineTests(unittest.TestCase):
         plan["branches"].append({"branch": "v26.12.0", "sha": "b" * 40})
         for failure in ("target", "other", "upload", "regression"):
             with self.subTest(failure=failure):
-                self.exercise(plan, "x86", failure)
+                self.exercise(plan, "x86", ["v26.12.0"], failure)
+                self.exercise(dict(plan, run_models=True), "x86", ["main", "v26.12.0"], failure)
 
 
 class NativeBuildTests(unittest.TestCase):
@@ -314,10 +320,12 @@ class NativeBuildTests(unittest.TestCase):
 
 
 class RegressionTests(unittest.TestCase):
-    def exercise(self, enabled, model_rc, atk_rc):
+    def exercise(self, enabled, model_rc, atk_rc, *, channel="daily", branch="v26.12.0"):
         with tempfile.TemporaryDirectory() as tmp:
             reports = Path(tmp)
-            meta = dict(run_models=enabled, sha=SHA, version="26.11.0", date="20261214", target="A5")
+            version = branch[1:] if channel == "release" else wheels.version_for(branch, "20261214", SHA)
+            meta = dict(channel=channel, branch=branch, run_models=enabled, sha=SHA,
+                        version=version, date="20261214", target="A5")
             order = []
 
             def model(cmd, env):
@@ -339,8 +347,16 @@ class RegressionTests(unittest.TestCase):
 
             with patch.object(smoke.subprocess, "run", side_effect=model), patch.object(smoke, "run", side_effect=atk):
                 result = smoke.run_regressions(None, meta, reports, 1)
-            self.assertEqual(order, ["model", "atk"] if enabled else ["atk"])
+            self.assertEqual(order, (["model"] if enabled else []) + (["atk"] if atk_rc is not None else []))
             self.assertEqual(result, int(bool(atk_rc) or (enabled and model_rc != 0)))
+
+    def test_daily_other_branches_only_run_models_and_preserve_failures(self):
+        for branch in ("main", "v26.11.0"):
+            for model_rc in (0, 1, None):
+                self.exercise(True, model_rc, None, branch=branch)
+
+    def test_release_ignores_daily_atk_limit(self):
+        self.exercise(True, 0, 1, channel="release", branch="v26.11.0")
 
     def test_atk_runs_once_after_models_even_if_failed_or_missing(self):
         for model_rc in (0, 1, None):

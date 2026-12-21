@@ -14,6 +14,13 @@ from pathlib import Path
 
 from wheel_contract import local_wheel
 
+# Temporary Daily limit while NPU capacity is constrained.
+DAILY_ATK_BRANCHES = {"v26.12.0"}
+
+
+def should_run_atk(channel, branch):
+    return channel != "daily" or branch in DAILY_ATK_BRANCHES
+
 
 def enabled_groups(smoke, target):
     _, entries = smoke.load_catalog()
@@ -110,6 +117,8 @@ def run_regressions(smoke, meta, reports, devices):
     else:
         message = "本次未安排"
     (reports / "models.md").write_text(f"### {meta['target']} 模型回归 · {message}\n", encoding="utf-8")
+    if not should_run_atk(meta["channel"], meta["branch"]):
+        return model_status
     # Full ATK is independent of the optional model verdict, including failures.
     atk_status = run(smoke, meta, reports, devices)
     return model_status or atk_status
