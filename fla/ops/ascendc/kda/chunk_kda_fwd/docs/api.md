@@ -227,7 +227,8 @@ aclnn L2 只描述张量与算法契约，不接收或解释 autograd 重计算�
 
 - chunk64 的 `attnOut/aqkOut` 是必选输出；`akkOut` 与 op def 一致为可选，传 `nullptr`
   时算子内部自建不导出的占位张量，三算子组合入口随之落到 Prepare 的 `none` 档
-  （少一次 `Akk` 搬出）。chunk32 要求 `attnOut/aqkOut/akkOut` 均非空，详见下面的 chunk32 输出契约。
+  （少一次 `Akk` 搬出）。chunk32 同样只要求 `attnOut/aqkOut` 非空；`akkOut` 缺省时由 fused L0
+  按 `Aqk` 的完整形状分配内部缓冲区，不向调用方导出，详见下面的 chunk32 输出契约。
 - `finalStateOut/gkOut/wOut/uOut/qgOut/kgOut/vNewOut/hOut` 均为相互独立的可选输出。
 - `w/u/qg/kg/vNew/h` 的 L0 阶段固定写内部 compute 张量；对应可选输出非空时，L2 通过
   `ViewCopy` 导出，为空时只保留前向内部生命周期。`gkOut` 非空时直接复用为 `gkCompute`，
@@ -266,7 +267,7 @@ V2 chunk64 的形参尾部另有 5 个可选输出指针
 
 #### chunk32 aclnn 输出契约
 
-- `q/k/v/g/beta/attnOut/aqkOut/akkOut` 必须非空；`aLogOptional/dtBiasOptional` 在 fused L2 同样必须非空。
+- `q/k/v/g/beta/attnOut/aqkOut` 必须非空；`aLogOptional/dtBiasOptional` 在 fused L2 同样必须非空。
   Python 层的 `dt_bias=None` 零填充不属于 aclnn 的可空语义。
 - `initialStateOptional/finalStateOut` 可独立为空；请求 state IO 时 L2 要求
   `stateVFirst=false`，shape 为 `[N,HV,128,128]`、dtype FP32。未请求 `finalStateOut` 时，
@@ -274,7 +275,8 @@ V2 chunk64 的形参尾部另有 5 个可选输出指针
 - `gkOut/qgOut/kgOut/vNewOut/hOut` 可独立为空，非空时导出对应结果；`wOut/uOut`
   以及 V2 的 5 个反向保存值指针必须全部为 `nullptr`，任一非空返回 `ACLNN_ERR_PARAM_INVALID`。
 - fused 直接写出 `Aqk/Akk`，dtype 为 BF16，dense 布局为 `[B,HV,T,32]`，packed varlen
-  为 `[HV,T_total,32]`，输出必须连续。两个输出均为必选，空指针返回参数错误。
+  为 `[HV,T_total,32]`，公开输出必须连续。`Aqk` 必选；`Akk` 可选，空指针时使用同形状内部
+  缓冲区承接核内写出，不返回给调用方。
 - `gk` 为 FP32，dense 为 `[B,HV,T,K]`，packed varlen 为 `[HV,T_total,K]`。
   `qg_scaled/kg/v_new` 与 q 同为 BF16，dense 为 `[B,HV,T,D]`，packed varlen 为 `[HV,T_total,D]`，
   其中 qg/kg 的 `D=K`，v_new 的 `D=V`。`h` 与 q 同为 BF16，dense 为

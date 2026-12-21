@@ -100,7 +100,7 @@ L2 不理解 autograd 重计算策略。`final_state/gk/w/u/qg/kg/v_new/h` 是�
 Python/legacy 包装层对齐 fla-org `chunk_kda_fwd` 提交
 `0f0f0c97af39343855b43bbbaddcedfda5cb9d77`：
 
-- `Aqk/Akk` 在 chunk32/64 路径返回；chunk32 两个输出均为必选。
+- `Aqk/Akk` 在 chunk32/64 路径返回；chunk32 的 aclnn 仅要求 `Aqk` 非空，`Akk` 缺省时使用内部缓冲区。
 - chunk32 在 `disable_recompute=true` 时额外导出 `gk/qg_scaled/kg/v_new/h`。
   五输出采用 all-or-none，`return_intermediate_states=true` 不能单独请求 h，需与
   `disable_recompute=true` 一起使用；`w/u` 接口保留，当前不导出。

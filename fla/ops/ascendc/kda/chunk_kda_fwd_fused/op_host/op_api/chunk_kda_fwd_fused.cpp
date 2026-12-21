@@ -51,10 +51,27 @@ const aclTensor *KdaChunkForwardFused(
         const_cast<aclTensor *>(actualCuSeqlens)->SetOriginalFormat(Format::FORMAT_ND);
     }
 
+    // Akk 是可选公开输出，但 fused kernel 的计算流水仍会实际写出它。
+    // 缺省时按 Aqk 的完整形状分配内部缓冲区，不能用 1 元素 dummy，否则越界。
+    const aclTensor *akkCompute = akk;
+    if (akkCompute == nullptr) {
+        if (aqk == nullptr) {
+            OP_LOGE_WITHOUT_REPORT(ACLNN_ERR_PARAM_NULLPTR,
+                                   "KdaChunkForwardFused requires aqk to allocate internal Akk.");
+            return nullptr;
+        }
+        akkCompute = executor->AllocTensor(aqk->GetViewShape(), aqk->GetDataType(), Format::FORMAT_ND);
+        if (akkCompute == nullptr) {
+            OP_LOGE_WITHOUT_REPORT(ACLNN_ERR_INNER_NULLPTR,
+                                   "failed to allocate internal Akk output.");
+            return nullptr;
+        }
+    }
+
     auto ret = ADD_TO_LAUNCHER_LIST_AICORE(
         ChunkKdaFwdFused,
         OP_INPUT(q, k, v, g, beta, aLogExp, dtBias, initialState, actualCuSeqlens),
-        OP_OUTPUT(o, finalState, aqk, akk, gk, qg, kg, vNew, h),
+        OP_OUTPUT(o, finalState, aqk, akkCompute, gk, qg, kg, vNew, h),
         OP_ATTR(layout, scale, static_cast<float>(lowerBound)));
     if (ret != ACLNN_SUCCESS) {
         OP_LOGE_WITHOUT_REPORT(ACLNN_ERR_INNER_NULLPTR, "ADD_TO_LAUNCHER_LIST_AICORE ChunkKdaFwdFused failed.");

@@ -333,9 +333,10 @@ aclnnStatus CheckChunkKdaFwd32Outputs(const ChunkKdaFwdParams &params, const Kda
 aclnnStatus CheckChunkKdaFwd32Params(const ChunkKdaFwdParams &params, KdaFwdLayout &layout,
                                      KdaShapeInfo &info)
 {
-    const aclTensor *required[] = {params.q, params.k, params.v, params.g, params.beta, params.attnOut, params.aqkOut, params.akkOut};
-    const char *names[] = {"q", "k", "v", "g", "beta", "attnOut", "aqkOut", "akkOut"};
-    for (size_t i = 0; i < 8; ++i) {
+    // attnOut/aqkOut 必选；akkOut 缺省时由 fused L0 分配同形状内部缓冲区。
+    const aclTensor *required[] = {params.q, params.k, params.v, params.g, params.beta, params.attnOut, params.aqkOut};
+    const char *names[] = {"q", "k", "v", "g", "beta", "attnOut", "aqkOut"};
+    for (size_t i = 0; i < 7; ++i) {
         if (required[i] == nullptr) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON("aclnnChunkKdaFwd", names[i], "input argument must not be nullptr");
             return ACLNN_ERR_PARAM_NULLPTR;
