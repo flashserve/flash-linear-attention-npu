@@ -1,6 +1,6 @@
 # ChunkKdaBwdRecompute 设计
 
-方案设计规则版本：`V1`。公开接口与支持范围以 [api.md](api.md) 为准。
+方案设计规则版本：`V2`。公开接口与支持范围以 [api.md](api.md) 为准。
 
 ## 阶段边界
 
@@ -63,6 +63,33 @@ TilingKey 由 `GET_TPL_TILING_KEY(D_T_G, D_T_BETA, K_DIM)` 生成，覆盖
 不做数值 key 二次分派。
 
 ## Stage 划分
+
+### A6 输入搬运与任务映射
+
+沿用 arch92 的 1:1 配对和 CG=1。每核从 block id 开始按 usedAic 跨步取任务，
+单个 AIV 处理一个 head 的全部通道，slot 为本核轮次模 2。V0 从 GM 直读至原有
+UB 输入区，满块用一次 VF，尾块沿用 gate 和结果两次 VF。C1/C2 从 L1 读取
+vb/kbg，写回 head-major u/w。只改变 V0 的 GM 源地址和行距，分核、同步和
+TilingKey 不变。
+
+| reserved | 场景 | q/k | v | g |
+| --- | --- | --- | --- | --- |
+| 0 | 独立入口 | head-major | head-major | head-major |
+| 1 | BNSD/NTD | head-major | head-major | token-major |
+| 5 | BSND/TND，有 rstd | head-major | token-major | token-major |
+| 7 | BSND/TND，无 rstd | token-major | token-major | token-major |
+
+定长取批内起始行 t，变长取 packed 全局起始行 t 且 b=0。混合布局由 host 校验
+等 head 数，token-major 的首元素为 `((b*T+t)*H+h)*128`，每次搬 M 个
+128 通道的块，源块间隔为 `(H-1)*128*sizeof(dtype)` 字节，UB 连续。
+head-major 仍从 `((b*H+h)*T+t)*128` 连续搬 M 行，独立 GQA 的 q/k
+使用 HK 和 `h/hvPerHk`。M 受当前序列末尾和 64 行上限约束。beta、A 和
+所有输出始终使用 head-major 地址。布局由属性指定，T=H 时也不从 shape 猜测。
+
+每个任务读取 q/k/v 各 256M 字节，g 读取 256M 或 512M 字节。双缓冲
+IN/OUT/META 分别为 2×80、2×96、2×2 KiB，合计 356 KiB，剩余连续 20 KiB。
+IN/META 由 V 消费完后释放，OUT 由 MTE3 写出后释放。L1 保持 144 KiB，
+其中 A 双槽共 16 KiB，RHS 双槽共 128 KiB。无新增 GM 临时区或中间 cast。
 
 ### A5 快路径（`useGateInKernel && useExp2`）
 
@@ -134,10 +161,9 @@ AIC 消费当前页时填写下一页。尾 chunk 按有效行数读写，公开
 核内 HardEvent 覆盖 MTE2↔V、MTE3↔MTE2、MTE1↔MTE2、M↔MTE1、FIX↔M。
 空任务区间的核不发 flag。
 
-A6 使用单 AIV，slot 0/1 不再映射到两个 AIV 的 `+16` 偏移；ready/free 和
-跨核 handshake 的 ID 由 arch92 的同步表统一给出。A6 arch92 当前只支持
-`input_layout=BNSD/NTD` 的 dense 输入，不支持 A5 后加的 mixed `model_layout`
-组合；Host 对该组合明确返回参数错误，避免静默读错布局。
+A6 使用单 AIV，slot s 的 ready/free 分别为 `6+2*s`、`7+2*s`。
+MTE3 发布两份 RHS 后发 ready，AIC 完成两份 L1 读取后发 free。
+AIV 在重用 slot 前等待 free，退出时回收最后一次发布对应的 free。
 
 ## Host / 属性透传
 
@@ -150,6 +176,8 @@ OpDef 输出登记顺序为 `w/u/qg/kg/gk(optional)`。属性：
 | `use_exp2` | bool | 与快路径选择相关 |
 | `lower_bound` | float | 以 bit 模式写入 tiling，避免 host/device 浮点填充差 |
 | `input_layout` | string | 仅 `BNSD`/`NTD` |
+| `model_layout` | string | 内部模型布局，空串表示独立调用 |
+| `qk_head_major` | bool | 内部 q/k 布局覆盖，有 rstd 时为 true |
 
 变长：`isVariable` 由是否提供 `cu_seqlens` 决定；有变长时必须同时提供
 `chunk_indices`，`B` 置 1，`chunkNum = len(chunk_indices)/2`。定长时
