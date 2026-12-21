@@ -125,7 +125,7 @@ struct StateCube {
         Fence<AscendC::HardEvent::M_FIX>();
         StoreNz(32 * KB, 32 * KB, 32);
         Fence<AscendC::HardEvent::FIX_MTE1>();
-        Fence<AscendC::HardEvent::FIX_MTE2>();
+        AscendC::SetFlag<AscendC::HardEvent::FIX_MTE2>(static_cast<event_t>(0));
 
         // Qplus·H 与 Gamma·H 独立于三角求解，先发给 Cube。
         Multiply(0, 8 * KB, 0, 32, 128, true);
@@ -153,6 +153,7 @@ struct StateCube {
         // 本代槽内最后一次读取已下发，确认只在三笔读取都完成后生效。
         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(static_cast<event_t>(0));
         Fence<AscendC::HardEvent::MTE2_MTE1>();
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE2>(static_cast<event_t>(0));
         // Kres 行主序 [32,128] 的 NZ 块连续转置，形成 [128,32]。
         AscendC::LoadData2DParams transpose{};
         transpose.repeatTimes = 16;
