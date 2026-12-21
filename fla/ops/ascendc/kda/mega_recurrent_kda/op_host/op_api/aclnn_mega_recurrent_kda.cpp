@@ -222,8 +222,10 @@ bool IsVector(const aclTensor *tensor, op::DataType dtype, int64_t length)
 aclnnStatus BuildDevicePlan(const aclTensor *hidden, const aclTensor *ids, const aclTensor *counts,
                             const aclTensor *prefix, const aclTensor *plan, state::Values &geometry)
 {
-    const auto soc = GetCurrentPlatformInfo().GetSocVersion();
-    if ((soc != SocVersion::ASCEND950 && soc != SocVersion::ASCEND910B && soc != SocVersion::ASCEND910_93)) {
+    const auto arch = GetCurrentPlatformInfo().GetCurNpuArch();
+    if (arch != NpuArch::DAV_3510 && arch != NpuArch::DAV_2201) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "aclnnMegaRecurrentKda", "soc", "unsupported NPU architecture for MegaRecurrentKda");
         return ACLNN_ERR_PARAM_INVALID;
     }
     const auto &dims = hidden->GetViewShape();
@@ -453,9 +455,27 @@ GetWorkspaceSize(const aclTensor *hidden_states, const aclTensor *qkv_projection
             "conv_kernel_width must be 4 (expected [4, 3*N*128], [3, N, 4, 128], or [3, 4, 128])");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (out->GetViewShape() != hidden_states->GetViewShape() || !std::isfinite(static_cast<float>(scale)) ||
-        !std::isfinite(lower_bound) || lower_bound < -5 || lower_bound > 0 ||
-        !std::isfinite(static_cast<float>(rms_norm_eps)) || rms_norm_eps < std::numeric_limits<float>::min()) {
+    if (out->GetViewShape() != hidden_states->GetViewShape()) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "aclnnMegaRecurrentKda", "out", "out shape must match hidden_states");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (!std::isfinite(scale)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "aclnnMegaRecurrentKda", "scale",
+            "scale=" + std::to_string(scale) + " must be finite");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (!std::isfinite(lower_bound) || lower_bound < -5 || lower_bound > 0) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "aclnnMegaRecurrentKda", "lower_bound",
+            "lower_bound=" + std::to_string(lower_bound) + " must be finite and in [-5, 0]");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (!std::isfinite(rms_norm_eps) || rms_norm_eps < std::numeric_limits<float>::min()) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "aclnnMegaRecurrentKda", "rms_norm_eps",
+            "rms_norm_eps=" + std::to_string(rms_norm_eps) + " must be finite and >= FLT_MIN");
         return ACLNN_ERR_PARAM_INVALID;
     }
     const uintptr_t outBegin = reinterpret_cast<uintptr_t>(out->GetData());
@@ -482,11 +502,11 @@ GetWorkspaceSize(const aclTensor *hidden_states, const aclTensor *qkv_projection
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (int8Qkv) {
-        const auto soc = GetCurrentPlatformInfo().GetSocVersion();
+        const auto arch = GetCurrentPlatformInfo().GetCurNpuArch();
         const auto &view = qkv_projection_weight->GetViewShape();
         const auto &storage = qkv_projection_weight->GetStorageShape();
         const auto &replay = replay_u->GetViewShape();
-        if ((soc != SocVersion::ASCEND910B && soc != SocVersion::ASCEND910_93) ||
+        if (arch != NpuArch::DAV_2201 ||
             replay.GetDimNum() != 4 || replay.GetDim(1) <= 0 || replay.GetDim(1) > INT32_MAX / 384) {
             return ACLNN_ERR_PARAM_INVALID;
         }
@@ -499,7 +519,7 @@ GetWorkspaceSize(const aclTensor *hidden_states, const aclTensor *qkv_projection
             !IsDisjointFromOutput(weightScale, outBegin, outEnd)) return ACLNN_ERR_PARAM_INVALID;
     } else if (weightScale) {
         const auto &view = qkv_projection_weight->GetViewShape();
-        if (GetCurrentPlatformInfo().GetSocVersion() != SocVersion::ASCEND950 || (mxAlg != 0 && mxAlg != 1) ||
+        if (GetCurrentPlatformInfo().GetCurNpuArch() != NpuArch::DAV_3510 || (mxAlg != 0 && mxAlg != 1) ||
             view.GetDimNum() != 3 || view.GetDim(0) != 1 || view.GetDim(1) != hidden ||
             replay_u->GetViewShape().GetDimNum() != 4 ||
             view.GetDim(2) / 384 != replay_u->GetViewShape().GetDim(1) || view.GetDim(2) % 384 ||
@@ -518,6 +538,11 @@ GetWorkspaceSize(const aclTensor *hidden_states, const aclTensor *qkv_projection
             groups.GetDim(2) != cols || groups.GetDim(3) != 2) {
             return ACLNN_ERR_PARAM_INVALID;
         }
+    } else if (qkv_projection_weight->GetStorageFormat() != op::Format::FORMAT_ND) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "aclnnMegaRecurrentKda", "qkv_projection_weight",
+            "BF16 qkv_projection_weight requires FORMAT_ND");
+        return ACLNN_ERR_PARAM_INVALID;
     }
     auto holder = CREATE_EXECUTOR();
     if (!holder.get()) {

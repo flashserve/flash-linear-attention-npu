@@ -12,3 +12,8 @@ if(BUILD_OPEN_PROJECT)
     target_sources(op_host_aclnnExc PRIVATE mega_recurrent_kda_def.cpp)
 endif()
 add_modules_sources(OPTYPE mega_recurrent_kda ACLNNTYPE aclnn_exclude)
+add_ops_compile_options(
+    OP_NAME MegaRecurrentKda
+    OPTIONS --cce-auto-sync=off
+            -Wno-deprecated-declarations
+)

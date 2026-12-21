@@ -134,9 +134,25 @@ MegaRecurrentKdaTilingData ReadCommonTiling(gert::TilingContext *ctx, const int6
     auto scale = attrs ? attrs->GetAttrPointer<float>(0) : nullptr;
     auto lower = attrs ? attrs->GetAttrPointer<float>(1) : nullptr;
     auto eps = attrs ? attrs->GetAttrPointer<float>(2) : nullptr;
-    if (!scale || !lower || !eps || !std::isfinite(*scale) || !std::isfinite(*lower) || *lower < -5 || *lower > 0 ||
-        !std::isfinite(*eps) || *eps < std::numeric_limits<float>::min()) {
-        throw std::invalid_argument("invalid scale, lower_bound or rms_norm_eps");
+    if (!scale) {
+        throw std::invalid_argument("scale attribute is required");
+    }
+    if (!std::isfinite(*scale)) {
+        throw std::invalid_argument("Invalid scale=" + std::to_string(*scale) + ": must be finite");
+    }
+    if (!lower) {
+        throw std::invalid_argument("lower_bound attribute is required");
+    }
+    if (!std::isfinite(*lower) || *lower < -5.f || *lower > 0.f) {
+        throw std::invalid_argument("Invalid lower_bound=" + std::to_string(*lower) +
+                                    ": must be finite and in [-5, 0]");
+    }
+    if (!eps) {
+        throw std::invalid_argument("rms_norm_eps attribute is required");
+    }
+    if (!std::isfinite(*eps) || *eps < std::numeric_limits<float>::min()) {
+        throw std::invalid_argument("Invalid rms_norm_eps=" + std::to_string(*eps) +
+                                    ": must be finite and >= FLT_MIN");
     }
     MegaRecurrentKdaTilingData common{};
     common.convStride = uint64_t(geometryData[geometry::ConvStride]);
@@ -191,10 +207,10 @@ ge::graphStatus SetDeviceTiling(gert::TilingContext *ctx, const MegaRecurrentKda
     if (!cores) {
         return ge::GRAPH_FAILED;
     }
-    const auto soc = platform.GetSocVersion();
+    const auto arch = platform.GetCurNpuArch();
     const auto systemBytes = platform.GetLibApiWorkSpaceSize();
     const bool int8Qkv = ctx->GetInputDesc(static_cast<size_t>(Input::QkvWeight))->GetDataType() == ge::DT_INT8;
-    if (soc == platform_ascendc::SocVersion::ASCEND950) {
+    if (arch == NpuArch::DAV_3510) {
         if (int8Qkv) {
             return ge::GRAPH_FAILED;
         }
@@ -222,7 +238,7 @@ ge::graphStatus SetDeviceTiling(gert::TilingContext *ctx, const MegaRecurrentKda
         const uint64_t key = data.crosses == 2 ? 4 : (data.crosses ? 2 : (longSequenceBatch ? 3 : 1));
         return PublishTiling(ctx, data, geometryData[geometry::WorkspaceBytes], systemBytes, cores, key);
     }
-    if (soc != platform_ascendc::SocVersion::ASCEND910B && soc != platform_ascendc::SocVersion::ASCEND910_93) {
+    if (arch != NpuArch::DAV_2201) {
         return ge::GRAPH_FAILED;
     }
 

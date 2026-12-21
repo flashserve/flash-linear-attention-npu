@@ -69,7 +69,7 @@ out, conv_state, replay_u, replay_k, replay_decay = npu_mega_recurrent_kda(
 | `output_norm_weight` | FP32 | `[128]` | 输入值有限 |
 | `cu_seqlens` | INT32 / INT64 / `None` | TH 传 `[B + 1]`，BSH 传 `None` | 满足 `0 == cu[0] <= cu[1] <= ... <= cu[B] == T`（允许 `L_i = 0` 空序列与 `B > T`） |
 
-除五个状态池的槽轴可留间隙外，各张量按行主序连续，槽间不得重叠。TH 变长输入允许含 `L_i = 0` 的空序列槽位（对应物理状态槽保持 **0 字节修改**）。`scale`、`lower_bound`、`rms_norm_eps` 须为有限 FP32 值，其中 `lower_bound ∈ [-5, 0]`，`rms_norm_eps >= FLT_MIN`。
+除五个状态池的槽轴可留间隙外，各张量按行主序连续，槽间不得重叠。TH 变长输入允许含 `L_i = 0` 的空序列槽位（对应物理状态槽保持 **0 字节修改**）。`scale`、`lower_bound`、`rms_norm_eps` 须为有限 FP32 值，其中 `scale` 允许为 0（按 0 缩放），`lower_bound ∈ [-5, 0]`，`rms_norm_eps >= FLT_MIN`。
 
 `out` 为新分配的 BF16 张量，形状与 `hidden_states` 相同；其余四项（`conv_state`、`replay_u`、`replay_k`、`replay_decay`）原地更新返回。每个活跃序列槽仅写 `conv_state` 的前 `L_i + 2` 行与 `replay_*` 的前 `L_i` 行，空序列槽（`L_i = 0`）、未使用槽、槽间填充与 `checkpoint_state` 均保持原值。
 

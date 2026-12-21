@@ -28,19 +28,37 @@ extern "C" aclnnStatus aclnnMegaRecurrentKdaMetadataGetWorkspaceSize(const aclTe
                                                                      const aclTensor *plan, uint64_t *workspaceSize,
                                                                      aclOpExecutor **executor)
 {
-    if (!cuSeqlens || !plan || !workspaceSize || !executor) {
+    if (!cuSeqlens) {
+        OP_LOGE_WITH_INVALID_INPUT("aclnnMegaRecurrentKdaMetadata", "cuSeqlens");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (!plan) {
+        OP_LOGE_WITH_INVALID_INPUT("aclnnMegaRecurrentKdaMetadata", "plan");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (!workspaceSize) {
+        OP_LOGE_WITH_INVALID_INPUT("aclnnMegaRecurrentKdaMetadata", "workspaceSize");
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (!executor) {
+        OP_LOGE_WITH_INVALID_INPUT("aclnnMegaRecurrentKdaMetadata", "executor");
         return ACLNN_ERR_PARAM_NULLPTR;
     }
     const auto dtype = cuSeqlens->GetDataType();
-    const auto soc = GetCurrentPlatformInfo().GetSocVersion();
+    const auto arch = GetCurrentPlatformInfo().GetCurNpuArch();
+    if (arch != NpuArch::DAV_3510 && arch != NpuArch::DAV_2201) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "aclnnMegaRecurrentKdaMetadata", "soc",
+            "unsupported NPU architecture for MegaRecurrentKdaMetadata");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
     if (tokens < 1 || tokens > 384) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
             "aclnnMegaRecurrentKdaMetadata", "tokens",
             "tokens=" + std::to_string(tokens) + " is out of supported range [1, 384]");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if ((soc != SocVersion::ASCEND950 && soc != SocVersion::ASCEND910B && soc != SocVersion::ASCEND910_93) ||
-        cuSeqlens->GetViewShape().GetDimNum() != 1 || cuSeqlens->Numel() < 2 ||
+    if (cuSeqlens->GetViewShape().GetDimNum() != 1 || cuSeqlens->Numel() < 2 ||
         cuSeqlens->GetViewStrides()[0] != 1 || (dtype != DataType::DT_INT32 && dtype != DataType::DT_INT64) ||
         plan->GetViewShape().GetDimNum() != 1 || plan->Numel() != 2 + (tokens + 15) / 16 ||
         plan->GetDataType() != DataType::DT_INT32 || plan->GetViewStrides()[0] != 1) {

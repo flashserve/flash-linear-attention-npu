@@ -43,7 +43,7 @@ Vector 完成该组 gated 输出后，仅向实际读取输出投影的 Cube 发
 ## Atlas A2/A3 实现
 
 公共 Python、Stable ABI 和 ACLNN 接口复用相同的形状校验、模板选择和状态槽映射。
-Host tiling 通过 `GetSocVersion()` 识别芯片。A2/A3 使用 `arch22/` 的分核与 workspace 布局，在混合 kernel 内选择 T01 或 T02。Ascend 950 使用 `arch35/`。TilingKey 1 和 3 对应 T01 的短序列与长序列实现，TilingKey 2 对应 T02。
+Host tiling 通过 `GetCurNpuArch()` 识别芯片。A2/A3 使用 `arch22/` 的分核与 workspace 布局，在混合 kernel 内选择 T01 或 T02。Ascend 950 使用 `arch35/`。TilingKey 1 和 3 对应 T01 的短序列与长序列实现，TilingKey 2 对应 T02。
 Cube 按 64 行块发布投影。每个 Vector 核按序列和 head 领取递推任务。T01 的序列完整落在一块内，同一核可合并该块多个任务的完成计数。T02 仅在进入下一块时等待该块投影就绪，FP32 递推状态和卷积历史保留在核内 UB。每块的所有任务写完 gated 后，Cube 即可读取对应的输出投影输入。两种模板都按物理槽步长原地写回。
 
 两层 decay 投影由 Cube 使用 BF16 输入、FP32 累加，每层都由 Fixpipe 写出 BF16。
