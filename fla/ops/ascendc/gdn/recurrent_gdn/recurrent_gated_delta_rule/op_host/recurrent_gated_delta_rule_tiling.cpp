@@ -477,9 +477,8 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
     }
     if (compileInfo_.isA6) {
         // A6/arch92: RGDRV2 uses the same 4-token / 3-bank layout as arch35, plus two
-        // BF16 checkpoint buffers (stateIo_ in
-        // op_kernel/arch92/recurrent_gated_delta_rule.h) and one 128-element FP32
-        // output reduction scratch buffer (outputScratch_).
+        // BF16 checkpoint buffers (stateIo_[2] in
+        // op_kernel/arch92/recurrent_gated_delta_rule.h).
         constexpr uint64_t tokenTile = 4;
         constexpr uint64_t stateBanks = 3;
         constexpr uint64_t inputBuffers = 2;
@@ -495,8 +494,7 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
             inputBuffers * tokenTile * dataBlockBytes +
             inputBuffers * tokenTile * dataBlockBytes +
             inputBuffers * tokenTile * dim * bf16Bytes +
-            (stateIsFp32 ? 0U : 2U * dim * dim * bf16Bytes) +
-            dim * fp32Bytes;
+            (stateIsFp32 ? 0U : 2U * dim * dim * bf16Bytes);
         if (pipelineBytes + ubGuardBytes > compileInfo_.ubSize ||
             pipelineBytes > std::numeric_limits<uint32_t>::max()) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(

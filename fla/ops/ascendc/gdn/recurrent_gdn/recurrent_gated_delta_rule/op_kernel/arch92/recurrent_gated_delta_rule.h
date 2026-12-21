@@ -39,32 +39,18 @@ constexpr CastTrait B16_TO_FP32_ZERO = {
 constexpr CastTrait B16_TO_FP32_ONE = {
     RegLayout::ONE, SatMode::SAT, MaskMergeMode::ZEROING, RoundMode::CAST_NONE};
 
-constexpr uint32_t RGDR_VF_HAS_G = 1U << 0;
-constexpr uint32_t RGDR_VF_NORM_QK = 1U << 1;
-constexpr uint32_t RGDR_VF_RAW_GATE = 1U << 2;
-constexpr uint32_t RGDR_VF_BETA_SIGMOID = 1U << 3;
-constexpr uint32_t RGDR_VF_ALLOW_NEG = 1U << 4;
-constexpr uint32_t RGDR_VF_WRITE_FP32_STATE = 1U << 5;
-constexpr uint32_t RGDR_VF_WRITE_BF16_STATE = 1U << 6;
-
 template <typename inType, typename outType, typename stateType,
-          typename gType, typename betaType, bool INITIAL_STATE>
+          typename gType, typename betaType,
+          bool HAS_G, bool NORMALIZE_QK, bool RAW_GATE,
+          bool BETA_SIGMOID, bool ALLOW_NEGATIVE,
+          bool INITIAL_STATE, bool WRITE_FP32_STATE, bool WRITE_BF16_STATE>
 __simd_vf__ inline void RecurrentGatedDeltaRuleVf(
     __ubuf__ float *stateOut, __ubuf__ float *stateIn,
     __ubuf__ stateType *stateIo,
     __ubuf__ inType *keyRaw, __ubuf__ inType *queryRaw, __ubuf__ inType *valueRaw,
     __ubuf__ gType *gRaw, __ubuf__ betaType *betaRaw,
-    __ubuf__ outType *output, __ubuf__ float *outputScratch,
-    float scale, float aLog, float dtBias, uint32_t vfFlags)
+    __ubuf__ outType *output, float scale, float aLog, float dtBias)
 {
-    const bool hasG = (vfFlags & RGDR_VF_HAS_G) != 0U;
-    const bool normalizeQk = (vfFlags & RGDR_VF_NORM_QK) != 0U;
-    const bool rawGate = (vfFlags & RGDR_VF_RAW_GATE) != 0U;
-    const bool betaSigmoid = (vfFlags & RGDR_VF_BETA_SIGMOID) != 0U;
-    const bool allowNegative = (vfFlags & RGDR_VF_ALLOW_NEG) != 0U;
-    const bool writeFp32State = (vfFlags & RGDR_VF_WRITE_FP32_STATE) != 0U;
-    const bool writeBf16State = (vfFlags & RGDR_VF_WRITE_BF16_STATE) != 0U;
-
     MaskReg maskFp32 = CreateMask<float, MaskPattern::ALL>();
     MaskReg maskB16 = CreateMask<half, MaskPattern::ALL>();
     MaskReg maskFirst = CreateMask<float, MaskPattern::VL1>();
@@ -73,11 +59,6 @@ __simd_vf__ inline void RecurrentGatedDeltaRuleVf(
     RegTensor<inType> queryPacked;
     RegTensor<inType> valuePacked;
     RegTensor<inType> valuePackedNext;
-    RegTensor<gType> gPacked;
-    RegTensor<betaType> betaPacked;
-    RegTensor<stateType> statePacked;
-    RegTensor<stateType> statePackedNext;
-    RegTensor<outType> outputPacked;
     RegTensor<float> key0;
     RegTensor<float> key1;
     RegTensor<float> updateKey0;
@@ -90,29 +71,19 @@ __simd_vf__ inline void RecurrentGatedDeltaRuleVf(
     RegTensor<float> state3;
     RegTensor<float> value;
     RegTensor<float> valueNext;
-    RegTensor<float> scalarGate;
     RegTensor<float> beta;
     RegTensor<float> one;
     RegTensor<float> queryWork;
-    RegTensor<float> keyWork;
-    RegTensor<float> queryNorm;
-    RegTensor<float> keyNorm;
-    RegTensor<float> queryInvNorm;
-    RegTensor<float> keyInvNorm;
-    RegTensor<float> expA;
     RegTensor<float> dot0;
-    RegTensor<float> dot1;
     RegTensor<float> dot;
     RegTensor<float> dotNext;
     RegTensor<float> delta;
     RegTensor<float> deltaNext;
     RegTensor<float> out0;
-    RegTensor<float> out1;
     RegTensor<float> out2;
     RegTensor<float> outSum;
     RegTensor<float> outSumNext;
     UnalignRegForStore outputStore;
-    __ubuf__ float *outputFloatAddr = outputScratch;
     __ubuf__ outType *outputAddr = output;
     uint32_t rowOffset = 0;
     uint16_t row = 0;
@@ -124,8 +95,17 @@ __simd_vf__ inline void RecurrentGatedDeltaRuleVf(
     Cast<float, inType, B16_TO_FP32_ONE>(key1, keyPacked, maskB16);
     Cast<float, inType, B16_TO_FP32_ONE>(query1, queryPacked, maskB16);
 
-    Duplicate(one, 1.0f, maskFp32);
-    if (normalizeQk) {
+    if constexpr (NORMALIZE_QK || BETA_SIGMOID) {
+        Duplicate(one, 1.0f, maskFp32);
+    }
+    if constexpr (NORMALIZE_QK) {
+        RegTensor<float> dot1;
+        RegTensor<float> out1;
+        RegTensor<float> keyWork;
+        RegTensor<float> queryNorm;
+        RegTensor<float> keyNorm;
+        RegTensor<float> queryInvNorm;
+        RegTensor<float> keyInvNorm;
         Mul(dot0, query0, query0, maskFp32);
         Mul(out0, key0, key0, maskFp32);
         Mul(dot1, query1, query1, maskFp32);
@@ -150,59 +130,68 @@ __simd_vf__ inline void RecurrentGatedDeltaRuleVf(
     Muls(query0, query0, scale, maskFp32);
     Muls(query1, query1, scale, maskFp32);
 
-    if (hasG) {
+    RegTensor<float> scalarGate;
+    if constexpr (HAS_G) {
         if constexpr (std::is_same<gType, float>::value) {
             LoadAlign<float, LoadDist::DIST_BRC_B32>(scalarGate, gRaw);
         } else {
+            RegTensor<gType> gPacked;
             LoadAlign<gType, LoadDist::DIST_BRC_B16>(gPacked, gRaw);
             Cast<float, gType, B16_TO_FP32_ZERO>(scalarGate, gPacked, maskB16);
         }
+    } else {
+        (void)gRaw;
     }
 
     if constexpr (std::is_same<betaType, float>::value) {
         LoadAlign<float, LoadDist::DIST_BRC_B32>(beta, betaRaw);
     } else {
+        RegTensor<betaType> betaPacked;
         LoadAlign<betaType, LoadDist::DIST_BRC_B16>(betaPacked, betaRaw);
         Cast<float, betaType, B16_TO_FP32_ZERO>(beta, betaPacked, maskB16);
     }
 
-    if (hasG && rawGate) {
+    if constexpr (HAS_G && RAW_GATE) {
         Adds(scalarGate, scalarGate, dtBias, maskFp32);
+    } else {
+        (void)aLog;
+        (void)dtBias;
     }
-    if (betaSigmoid) {
+    if constexpr (BETA_SIGMOID) {
         Muls(beta, beta, -1.0f, maskFp32);
     }
-    if (hasG && rawGate) {
+    RegTensor<float> expA;
+    if constexpr (HAS_G && RAW_GATE) {
         Duplicate(expA, aLog, maskFp32);
     }
-    if (hasG && !rawGate) {
+    if constexpr (HAS_G && !RAW_GATE) {
         Exp(scalarGate, scalarGate, maskFp32);
     }
-    if (hasG && rawGate) {
+    if constexpr (HAS_G && RAW_GATE) {
         Exp(expA, expA, maskFp32);
     }
-    if (betaSigmoid) {
+    if constexpr (BETA_SIGMOID) {
         Exp(beta, beta, maskFp32);
     }
-    if (hasG && rawGate) {
+    if constexpr (HAS_G && RAW_GATE) {
         Exp(queryWork, scalarGate, maskFp32);
     }
-    if (betaSigmoid) {
+    if constexpr (BETA_SIGMOID) {
         Adds(beta, beta, 1.0f, maskFp32);
     }
-    if (hasG && rawGate) {
+    if constexpr (HAS_G && RAW_GATE) {
         Adds(queryWork, queryWork, 1.0f, maskFp32);
     }
-    if (betaSigmoid) {
+    if constexpr (BETA_SIGMOID) {
         Div(beta, one, beta, maskFp32);
     }
-    if (hasG && rawGate) {
+    if constexpr (HAS_G && RAW_GATE) {
         Ln(queryWork, queryWork, maskFp32);
     }
-    if (betaSigmoid && allowNegative) {
+    if constexpr (BETA_SIGMOID && ALLOW_NEGATIVE) {
         Muls(beta, beta, 2.0f, maskFp32);
     }
-    if (hasG && rawGate) {
+    if constexpr (HAS_G && RAW_GATE) {
         Mul(scalarGate, queryWork, expA, maskFp32);
         Muls(scalarGate, scalarGate, -1.0f, maskFp32);
         Exp(scalarGate, scalarGate, maskFp32);
@@ -210,17 +199,26 @@ __simd_vf__ inline void RecurrentGatedDeltaRuleVf(
     Mul(updateKey0, key0, beta, maskFp32);
     Mul(updateKey1, key1, beta, maskFp32);
 
+    if constexpr (!WRITE_FP32_STATE) {
+        (void)stateOut;
+    }
+    if constexpr (!WRITE_BF16_STATE) {
+        (void)stateIo;
+    }
+
     for (row = 0; row < REQUIRED_DIM; row += 2) {
         rowOffset = static_cast<uint32_t>(row) * REQUIRED_DIM;
         if constexpr (INITIAL_STATE && !std::is_same<stateType, float>::value) {
+            RegTensor<stateType> stateInPacked;
+            RegTensor<stateType> stateInPackedNext;
             __ubuf__ stateType *initialState = (__ubuf__ stateType *)stateIn;
-            LoadAlign<stateType, LoadDist::DIST_NORM>(statePacked, initialState + rowOffset);
+            LoadAlign<stateType, LoadDist::DIST_NORM>(stateInPacked, initialState + rowOffset);
             LoadAlign<stateType, LoadDist::DIST_NORM>(
-                statePackedNext, initialState + rowOffset + REQUIRED_DIM);
-            Cast<float, stateType, B16_TO_FP32_ZERO>(state0, statePacked, maskB16);
-            Cast<float, stateType, B16_TO_FP32_ONE>(state1, statePacked, maskB16);
-            Cast<float, stateType, B16_TO_FP32_ZERO>(state2, statePackedNext, maskB16);
-            Cast<float, stateType, B16_TO_FP32_ONE>(state3, statePackedNext, maskB16);
+                stateInPackedNext, initialState + rowOffset + REQUIRED_DIM);
+            Cast<float, stateType, B16_TO_FP32_ZERO>(state0, stateInPacked, maskB16);
+            Cast<float, stateType, B16_TO_FP32_ONE>(state1, stateInPacked, maskB16);
+            Cast<float, stateType, B16_TO_FP32_ZERO>(state2, stateInPackedNext, maskB16);
+            Cast<float, stateType, B16_TO_FP32_ONE>(state3, stateInPackedNext, maskB16);
         } else {
             LoadAlign<float, LoadDist::DIST_DINTLV_B32>(state0, state1, stateIn + rowOffset);
             LoadAlign<float, LoadDist::DIST_DINTLV_B32>(
@@ -229,7 +227,7 @@ __simd_vf__ inline void RecurrentGatedDeltaRuleVf(
         LoadAlign<inType, LoadDist::DIST_BRC_B16>(valuePacked, valueRaw + row);
         LoadAlign<inType, LoadDist::DIST_BRC_B16>(valuePackedNext, valueRaw + row + 1);
 
-        if (hasG) {
+        if constexpr (HAS_G) {
             Mul(state0, state0, scalarGate, maskFp32);
             Mul(state2, state2, scalarGate, maskFp32);
             Mul(state1, state1, scalarGate, maskFp32);
@@ -261,48 +259,34 @@ __simd_vf__ inline void RecurrentGatedDeltaRuleVf(
         ReduceSum(outSum, out0, maskFp32);
         ReduceSum(outSumNext, out2, maskFp32);
 
-        if constexpr (std::is_same<stateType, float>::value) {
-            (void)writeFp32State;
-            (void)writeBf16State;
+        if constexpr (WRITE_FP32_STATE) {
             StoreAlign<float, StoreDist::DIST_INTLV_B32>(
                 stateOut + rowOffset, state0, state1, maskFp32);
             StoreAlign<float, StoreDist::DIST_INTLV_B32>(
                 stateOut + rowOffset + REQUIRED_DIM, state2, state3, maskFp32);
-        } else {
-            if (writeFp32State) {
-                StoreAlign<float, StoreDist::DIST_INTLV_B32>(
-                    stateOut + rowOffset, state0, state1, maskFp32);
-                StoreAlign<float, StoreDist::DIST_INTLV_B32>(
-                    stateOut + rowOffset + REQUIRED_DIM, state2, state3, maskFp32);
-            }
-            if (writeBf16State) {
-                Cast<stateType, float, FP32_TO_B16_ONE>(statePacked, state1, maskFp32);
-                Cast<stateType, float, FP32_TO_B16_ZERO>(statePacked, state0, maskFp32);
-                StoreAlign(stateIo + rowOffset, statePacked, maskB16);
-                Cast<stateType, float, FP32_TO_B16_ONE>(statePackedNext, state3, maskFp32);
-                Cast<stateType, float, FP32_TO_B16_ZERO>(statePackedNext, state2, maskFp32);
-                StoreAlign(stateIo + rowOffset + REQUIRED_DIM, statePackedNext, maskB16);
-            }
+        }
+        if constexpr (!std::is_same<stateType, float>::value && WRITE_BF16_STATE) {
+            RegTensor<stateType> stateOutPacked;
+            RegTensor<stateType> stateOutPackedNext;
+            Cast<stateType, float, FP32_TO_B16_ONE>(stateOutPacked, state1, maskFp32);
+            Cast<stateType, float, FP32_TO_B16_ZERO>(stateOutPacked, state0, maskFp32);
+            StoreAlign(stateIo + rowOffset, stateOutPacked, maskB16);
+            Cast<stateType, float, FP32_TO_B16_ONE>(stateOutPackedNext, state3, maskFp32);
+            Cast<stateType, float, FP32_TO_B16_ZERO>(stateOutPackedNext, state2, maskFp32);
+            StoreAlign(stateIo + rowOffset + REQUIRED_DIM, stateOutPackedNext, maskB16);
         }
         if constexpr (std::is_same<outType, float>::value) {
-            (void)outputFloatAddr;
             StoreUnAlign(outputAddr, outSum, outputStore, 1);
             StoreUnAlign(outputAddr, outSumNext, outputStore, 1);
         } else {
-            StoreUnAlign(outputFloatAddr, outSum, outputStore, 1);
-            StoreUnAlign(outputFloatAddr, outSumNext, outputStore, 1);
+            RegTensor<outType> outputPacked;
+            Cast<outType, float, FP32_TO_B16_ZERO>(outputPacked, outSum, maskFirst);
+            StoreUnAlign(outputAddr, outputPacked, outputStore, 1);
+            Cast<outType, float, FP32_TO_B16_ZERO>(outputPacked, outSumNext, maskFirst);
+            StoreUnAlign(outputAddr, outputPacked, outputStore, 1);
         }
     }
-    if constexpr (std::is_same<outType, float>::value) {
-        StoreUnAlignPost(outputAddr, outputStore, 0);
-    } else {
-        StoreUnAlignPost(outputFloatAddr, outputStore, 0);
-        LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
-        LoadAlign<float, LoadDist::DIST_DINTLV_B32>(out0, out1, outputScratch);
-        Cast<outType, float, FP32_TO_B16_ONE>(outputPacked, out1, maskFp32);
-        Cast<outType, float, FP32_TO_B16_ZERO>(outputPacked, out0, maskFp32);
-        StoreAlign(outputAddr, outputPacked, maskB16);
-    }
+    StoreUnAlignPost(outputAddr, outputStore, 0);
 }
 
 constexpr uint8_t INPUT_MUTEX[INPUT_BUFFERS] = {3, 4};
@@ -368,13 +352,10 @@ public:
         hasAcceptedTokens_ = tilingData->hasAcceptedTokens != 0;
         hasG_ = tilingData->hasGama != 0;
         hasDtBias_ = tilingData->hasDtBias != 0;
+        useQkL2norm_ = tilingData->useQkL2NormInKernel != 0;
         useGateInKernel_ = tilingData->useGateInKernel != 0;
-        const bool useBetaSigmoid = tilingData->useBetaSigmoidInKernel != 0;
-        vfFlags_ = (hasG_ || useGateInKernel_ ? RGDR_VF_HAS_G : 0U) |
-                   (tilingData->useQkL2NormInKernel != 0 ? RGDR_VF_NORM_QK : 0U) |
-                   (useGateInKernel_ ? RGDR_VF_RAW_GATE : 0U) |
-                   (useBetaSigmoid ? RGDR_VF_BETA_SIGMOID : 0U) |
-                   (useBetaSigmoid && tilingData->allowNegEigval != 0 ? RGDR_VF_ALLOW_NEG : 0U);
+        useBetaSigmoid_ = tilingData->useBetaSigmoidInKernel != 0;
+        allowNegEigval_ = tilingData->allowNegEigval != 0;
     }
 
     __aicore__ inline void Init(const RGDRV2InitParams &params)
@@ -398,42 +379,12 @@ public:
 
     __aicore__ inline void Process()
     {
-        const uint64_t taskNum = static_cast<uint64_t>(B_) * NV_;
-        const uint64_t taskStride = GetBlockNum();
-        if (blockIdx_ >= taskNum) {
-            return;
-        }
-        uint64_t taskIdx = blockIdx_;
-        uint64_t curBatch = taskIdx / NV_;
-        uint32_t curHead = static_cast<uint32_t>(taskIdx - curBatch * NV_);
-        const uint64_t strideBatch = taskStride / NV_;
-        const uint32_t strideHead = static_cast<uint32_t>(taskStride - strideBatch * NV_);
-
-        TaskInfo task{};
-        TaskInfo nextTask{};
-        if (!PrepareNextTask(taskIdx, curBatch, curHead, taskNum, taskStride,
-                             strideBatch, strideHead, task)) {
-            return;
-        }
-
-        uint32_t initialBank = 0;
-        uint32_t bufferPhase = 0;
-        uint32_t stateIoPhase = 0;
-        bool inputReady = false;
-        CopyInitialState(task, initialBank);
-        while (true) {
-            const bool hasNextTask = PrepareNextTask(
-                taskIdx, curBatch, curHead, taskNum, taskStride,
-                strideBatch, strideHead, nextTask);
-            const uint32_t nextInitialBank = hasNextTask ?
-                NextInitialBank(initialBank, static_cast<uint32_t>(task.seq1 - task.seq0)) : 0;
-            ProcessHead(task, initialBank, nextTask, nextInitialBank, hasNextTask,
-                        bufferPhase, stateIoPhase, inputReady);
-            if (!hasNextTask) {
-                return;
-            }
-            task = nextTask;
-            initialBank = nextInitialBank;
+        if (useGateInKernel_) {
+            DispatchQk<true, true>();
+        } else if (hasG_) {
+            DispatchQk<true, false>();
+        } else {
+            DispatchQk<false, false>();
         }
     }
 
@@ -481,7 +432,74 @@ private:
                 offset += stateElements * sizeof(stateType);
             }
         }
-        outputScratch_ = LocalTensor<float>(TPosition::VECCALC, offset, REQUIRED_DIM);
+    }
+
+    template <bool HAS_G, bool RAW_GATE>
+    __aicore__ inline void DispatchQk()
+    {
+        if (useQkL2norm_) {
+            DispatchBeta<HAS_G, true, RAW_GATE>();
+        } else {
+            DispatchBeta<HAS_G, false, RAW_GATE>();
+        }
+    }
+
+    template <bool HAS_G, bool NORMALIZE_QK, bool RAW_GATE>
+    __aicore__ inline void DispatchBeta()
+    {
+        if (useBetaSigmoid_) {
+            if (allowNegEigval_) {
+                ProcessImpl<HAS_G, NORMALIZE_QK, RAW_GATE, true, true>();
+            } else {
+                ProcessImpl<HAS_G, NORMALIZE_QK, RAW_GATE, true, false>();
+            }
+        } else {
+            ProcessImpl<HAS_G, NORMALIZE_QK, RAW_GATE, false, false>();
+        }
+    }
+
+    template <bool HAS_G, bool NORMALIZE_QK, bool RAW_GATE,
+              bool BETA_SIGMOID, bool ALLOW_NEGATIVE>
+    __aicore__ inline void ProcessImpl()
+    {
+        const uint64_t taskNum = static_cast<uint64_t>(B_) * NV_;
+        const uint64_t taskStride = GetBlockNum();
+        if (blockIdx_ >= taskNum) {
+            return;
+        }
+        uint64_t taskIdx = blockIdx_;
+        uint64_t curBatch = taskIdx / NV_;
+        uint32_t curHead = static_cast<uint32_t>(taskIdx - curBatch * NV_);
+        const uint64_t strideBatch = taskStride / NV_;
+        const uint32_t strideHead = static_cast<uint32_t>(taskStride - strideBatch * NV_);
+
+        TaskInfo task{};
+        TaskInfo nextTask{};
+        if (!PrepareNextTask(taskIdx, curBatch, curHead, taskNum, taskStride,
+                             strideBatch, strideHead, task)) {
+            return;
+        }
+
+        uint32_t initialBank = 0;
+        uint32_t bufferPhase = 0;
+        uint32_t stateIoPhase = 0;
+        bool inputReady = false;
+        CopyInitialState(task, initialBank);
+        while (true) {
+            const bool hasNextTask = PrepareNextTask(
+                taskIdx, curBatch, curHead, taskNum, taskStride,
+                strideBatch, strideHead, nextTask);
+            const uint32_t nextInitialBank = hasNextTask ?
+                NextInitialBank(initialBank, static_cast<uint32_t>(task.seq1 - task.seq0)) : 0;
+            ProcessHead<HAS_G, NORMALIZE_QK, RAW_GATE, BETA_SIGMOID, ALLOW_NEGATIVE>(
+                task, initialBank, nextTask, nextInitialBank, hasNextTask,
+                bufferPhase, stateIoPhase, inputReady);
+            if (!hasNextTask) {
+                return;
+            }
+            task = nextTask;
+            initialBank = nextInitialBank;
+        }
     }
 
     __aicore__ inline uint32_t NextInitialBank(uint32_t initialBank, uint32_t tokenCount) const
@@ -580,14 +598,11 @@ private:
 
     __aicore__ inline void CopyInitialState(const TaskInfo &task, uint32_t bank)
     {
-        constexpr uint32_t stateElements = static_cast<uint32_t>(REQUIRED_DIM) * REQUIRED_DIM;
         const uint64_t stateOffset = stateInStride0_ * task.stateSlot + stateInStride1_ * task.head;
         LocalTensor<stateType> stateInput = stateBanks_[bank].template ReinterpretCast<stateType>();
-        const bool dense = (stateInStride2_ == REQUIRED_DIM);
         const DataCopyExtParams params{
-            static_cast<uint16_t>(dense ? 1U : REQUIRED_DIM),
-            static_cast<uint32_t>((dense ? stateElements : static_cast<uint32_t>(REQUIRED_DIM)) * sizeof(stateType)),
-            static_cast<uint32_t>(dense ? 0U : (stateInStride2_ - REQUIRED_DIM) * sizeof(stateType)), 0, 0};
+            REQUIRED_DIM, REQUIRED_DIM * sizeof(stateType),
+            static_cast<uint32_t>((stateInStride2_ - REQUIRED_DIM) * sizeof(stateType)), 0, 0};
         const DataCopyPadExtParams<stateType> pad{false, 0, 0, static_cast<stateType>(0)};
         Mutex::Lock<PIPE_MTE2>(STATE_MUTEX[bank]);
         DataCopyPad(stateInput, initStateGm_[stateOffset], params, pad);
@@ -611,6 +626,7 @@ private:
         DataCopyPad(dst, src[baseOffset], params, pad);
     }
 
+    template <bool HAS_G>
     __aicore__ inline void CopyInputTile(uint32_t buffer, int64_t start, int64_t end,
                                          uint64_t qkHead, uint64_t valueHead)
     {
@@ -627,7 +643,7 @@ private:
         CopyQkvRows(vTile_[buffer], valueGm_, vOffset, valueTokenStride_, rows);
 
         const uint64_t scalarOffset = static_cast<uint64_t>(start) * NV_ + valueHead;
-        if (hasG_) {
+        if constexpr (HAS_G) {
             constexpr uint32_t scalarRow = DATA_BLOCK_BYTES / sizeof(gType);
             DataCopyExtParams params{rows, static_cast<uint32_t>(sizeof(gType)),
                                      static_cast<uint32_t>((NV_ - 1) * sizeof(gType)), 0, 0};
@@ -644,18 +660,21 @@ private:
         Mutex::Unlock<PIPE_MTE2>(INPUT_MUTEX[buffer]);
     }
 
+    template <bool HAS_G>
     __aicore__ inline void CopyFirstInputTile(const TaskInfo &task, uint32_t buffer)
     {
         const int64_t end = task.seq0 + TOKEN_TILE < task.seq1 ?
                             task.seq0 + TOKEN_TILE : task.seq1;
-        CopyInputTile(buffer, task.seq0, end, task.qkHead, task.head);
+        CopyInputTile<HAS_G>(buffer, task.seq0, end, task.qkHead, task.head);
     }
 
-    template <bool INITIAL_STATE>
+    template <bool HAS_G, bool NORMALIZE_QK, bool RAW_GATE,
+              bool BETA_SIGMOID, bool ALLOW_NEGATIVE,
+              bool INITIAL_STATE, bool WRITE_FP32_STATE, bool WRITE_BF16_STATE>
     __aicore__ inline void ComputeOne(uint32_t inputBuffer, uint32_t outputBuffer,
                                       uint16_t token, uint32_t srcBank, uint32_t dstBank,
                                       uint32_t stateIoBuffer,
-                                      float aLog, float dtBias, uint32_t tokenVfFlags)
+                                      float aLog, float dtBias)
     {
         constexpr uint32_t gStride = DATA_BLOCK_BYTES / sizeof(gType);
         constexpr uint32_t betaStride = DATA_BLOCK_BYTES / sizeof(betaType);
@@ -665,7 +684,10 @@ private:
         } else {
             stateIoAddr = (__ubuf__ stateType *)stateIo_[stateIoBuffer].GetPhyAddr();
         }
-        RecurrentGatedDeltaRuleVf<inType, outType, stateType, gType, betaType, INITIAL_STATE>(
+        RecurrentGatedDeltaRuleVf<inType, outType, stateType, gType, betaType,
+                                  HAS_G, NORMALIZE_QK, RAW_GATE,
+                                  BETA_SIGMOID, ALLOW_NEGATIVE,
+                                  INITIAL_STATE, WRITE_FP32_STATE, WRITE_BF16_STATE>(
             (__ubuf__ float *)stateBanks_[dstBank].GetPhyAddr(),
             (__ubuf__ float *)stateBanks_[srcBank].GetPhyAddr(),
             stateIoAddr,
@@ -675,21 +697,16 @@ private:
             (__ubuf__ gType *)gTile_[inputBuffer][token * gStride].GetPhyAddr(),
             (__ubuf__ betaType *)betaTile_[inputBuffer][token * betaStride].GetPhyAddr(),
             (__ubuf__ outType *)attnTileOut_[outputBuffer][token * REQUIRED_DIM].GetPhyAddr(),
-            (__ubuf__ float *)outputScratch_.GetPhyAddr(),
-            scale_, aLog, dtBias, tokenVfFlags);
+            scale_, aLog, dtBias);
     }
 
     __aicore__ inline void CopyStateOut(uint32_t bank, uint32_t stateIoBuffer,
                                         uint64_t stateSlot, uint64_t head)
     {
-        constexpr uint32_t stateElements = static_cast<uint32_t>(REQUIRED_DIM) * REQUIRED_DIM;
         const uint64_t offset = stateOutStride0_ * stateSlot + stateOutStride1_ * head;
-        const bool dense = (stateOutStride2_ == REQUIRED_DIM);
         const DataCopyExtParams params{
-            static_cast<uint16_t>(dense ? 1U : REQUIRED_DIM),
-            static_cast<uint32_t>((dense ? stateElements : static_cast<uint32_t>(REQUIRED_DIM)) * sizeof(stateType)),
-            0,
-            static_cast<uint32_t>(dense ? 0U : (stateOutStride2_ - REQUIRED_DIM) * sizeof(stateType)), 0};
+            REQUIRED_DIM, REQUIRED_DIM * sizeof(stateType), 0,
+            static_cast<uint32_t>((stateOutStride2_ - REQUIRED_DIM) * sizeof(stateType)), 0};
         if constexpr (std::is_same<stateType, float>::value) {
             DataCopyPad(finalStateGm_[offset], stateBanks_[bank], params);
         } else {
@@ -705,13 +722,15 @@ private:
         DataCopyPad(attnOutGm_[offset], attnTileOut_[buffer], params);
     }
 
+    template <bool HAS_G, bool NORMALIZE_QK, bool RAW_GATE,
+              bool BETA_SIGMOID, bool ALLOW_NEGATIVE>
     __aicore__ inline void ProcessHead(const TaskInfo &task, uint32_t initialBank,
                                        const TaskInfo &nextTask, uint32_t nextInitialBank,
                                        bool hasNextTask, uint32_t &bufferPhase,
                                        uint32_t &stateIoPhase, bool &inputReady)
     {
         if (!inputReady) {
-            CopyFirstInputTile(task, bufferPhase);
+            CopyFirstInputTile<HAS_G>(task, bufferPhase);
         }
         inputReady = false;
         Mutex::Lock<PIPE_V>(STATE_MUTEX[initialBank]);
@@ -720,11 +739,11 @@ private:
         const int64_t tokenCount = task.seq1 - task.seq0;
         if (hasNextTask && tokenCount == 1) {
             PrefetchInitialState(nextTask, nextInitialBank);
-            CopyFirstInputTile(nextTask, bufferPhase ^ 1U);
+            CopyFirstInputTile<HAS_G>(nextTask, bufferPhase ^ 1U);
             inputReady = true;
         }
-        const float aLog = useGateInKernel_ ? aLogGm_.GetValue(task.head) : 0.0f;
-        const float dtBias = useGateInKernel_ && hasDtBias_ ? dtBiasGm_.GetValue(task.head) : 0.0f;
+        const float aLog = RAW_GATE ? aLogGm_.GetValue(task.head) : 0.0f;
+        const float dtBias = (RAW_GATE && hasDtBias_) ? dtBiasGm_.GetValue(task.head) : 0.0f;
         const int64_t prefetchToken = task.seq1 - (tokenCount > 1 ? 2 : 1);
         uint32_t currentBank = initialBank;
         uint32_t tileIndex = 0;
@@ -756,23 +775,57 @@ private:
                 // Persistent phase across emitted checkpoints ensures T=1 and odd-emit
                 // tasks alternate between stateIo_[0] and stateIo_[1] for V/MTE3 overlap.
                 const uint32_t stateIoBuffer = stateIoPhase;
-                const uint32_t tokenVfFlags = vfFlags_ |
-                    (!isLastToken ? RGDR_VF_WRITE_FP32_STATE : 0U) |
-                    (storeCheckpoint ? RGDR_VF_WRITE_BF16_STATE : 0U);
                 Mutex::Lock<PIPE_V>(STATE_MUTEX[nextBank]);
                 if constexpr (std::is_same<stateType, float>::value) {
-                    ComputeOne<false>(inputBuffer, outputBuffer, token, currentBank, nextBank,
-                                      stateIoBuffer, aLog, dtBias, tokenVfFlags);
+                    ComputeOne<HAS_G, NORMALIZE_QK, RAW_GATE,
+                               BETA_SIGMOID, ALLOW_NEGATIVE,
+                               false, true, false>(
+                        inputBuffer, outputBuffer, token, currentBank, nextBank,
+                        stateIoBuffer, aLog, dtBias);
                 } else {
                     if (storeCheckpoint) {
                         Mutex::Lock<PIPE_V>(STATE_IO_MUTEX[stateIoBuffer]);
                     }
                     if (tileIndex == 0 && token == 0) {
-                        ComputeOne<true>(inputBuffer, outputBuffer, token, currentBank, nextBank,
-                                         stateIoBuffer, aLog, dtBias, tokenVfFlags);
+                        if (storeCheckpoint && isLastToken) {
+                            ComputeOne<HAS_G, NORMALIZE_QK, RAW_GATE,
+                                       BETA_SIGMOID, ALLOW_NEGATIVE,
+                                       true, false, true>(
+                                inputBuffer, outputBuffer, token, currentBank, nextBank,
+                                stateIoBuffer, aLog, dtBias);
+                        } else if (storeCheckpoint) {
+                            ComputeOne<HAS_G, NORMALIZE_QK, RAW_GATE,
+                                       BETA_SIGMOID, ALLOW_NEGATIVE,
+                                       true, true, true>(
+                                inputBuffer, outputBuffer, token, currentBank, nextBank,
+                                stateIoBuffer, aLog, dtBias);
+                        } else {
+                            ComputeOne<HAS_G, NORMALIZE_QK, RAW_GATE,
+                                       BETA_SIGMOID, ALLOW_NEGATIVE,
+                                       true, true, false>(
+                                inputBuffer, outputBuffer, token, currentBank, nextBank,
+                                stateIoBuffer, aLog, dtBias);
+                        }
                     } else {
-                        ComputeOne<false>(inputBuffer, outputBuffer, token, currentBank, nextBank,
-                                          stateIoBuffer, aLog, dtBias, tokenVfFlags);
+                        if (storeCheckpoint && isLastToken) {
+                            ComputeOne<HAS_G, NORMALIZE_QK, RAW_GATE,
+                                       BETA_SIGMOID, ALLOW_NEGATIVE,
+                                       false, false, true>(
+                                inputBuffer, outputBuffer, token, currentBank, nextBank,
+                                stateIoBuffer, aLog, dtBias);
+                        } else if (storeCheckpoint) {
+                            ComputeOne<HAS_G, NORMALIZE_QK, RAW_GATE,
+                                       BETA_SIGMOID, ALLOW_NEGATIVE,
+                                       false, true, true>(
+                                inputBuffer, outputBuffer, token, currentBank, nextBank,
+                                stateIoBuffer, aLog, dtBias);
+                        } else {
+                            ComputeOne<HAS_G, NORMALIZE_QK, RAW_GATE,
+                                       BETA_SIGMOID, ALLOW_NEGATIVE,
+                                       false, true, false>(
+                                inputBuffer, outputBuffer, token, currentBank, nextBank,
+                                stateIoBuffer, aLog, dtBias);
+                        }
                     }
                     if (storeCheckpoint) {
                         Mutex::Unlock<PIPE_V>(STATE_IO_MUTEX[stateIoBuffer]);
@@ -785,9 +838,9 @@ private:
                 if (token == 0 && end < task.seq1) {
                     const int64_t nextEnd = end + TOKEN_TILE < task.seq1 ?
                                             end + TOKEN_TILE : task.seq1;
-                    CopyInputTile(inputBuffer ^ 1U, end, nextEnd, task.qkHead, task.head);
+                    CopyInputTile<HAS_G>(inputBuffer ^ 1U, end, nextEnd, task.qkHead, task.head);
                 } else if (token == 0 && hasNextTask && !inputReady) {
-                    CopyFirstInputTile(nextTask, inputBuffer ^ 1U);
+                    CopyFirstInputTile<HAS_G>(nextTask, inputBuffer ^ 1U);
                     inputReady = true;
                 }
                 if constexpr (!std::is_same<stateType, float>::value) {
@@ -851,7 +904,6 @@ private:
     LocalTensor<gType> gTile_[INPUT_BUFFERS];
     LocalTensor<betaType> betaTile_[INPUT_BUFFERS];
     LocalTensor<outType> attnTileOut_[INPUT_BUFFERS];
-    LocalTensor<float> outputScratch_;
 
     uint32_t B_;
     uint32_t T_;
@@ -877,11 +929,13 @@ private:
     uint64_t stateOutStride0_;
     uint64_t stateOutStride1_;
     uint64_t stateOutStride2_;
-    uint32_t vfFlags_;
     bool hasAcceptedTokens_;
     bool hasG_;
     bool hasDtBias_;
+    bool useQkL2norm_;
     bool useGateInKernel_;
+    bool useBetaSigmoid_;
+    bool allowNegEigval_;
     float scale_;
     uint64_t blockIdx_;
 };
