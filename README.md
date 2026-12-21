@@ -16,6 +16,9 @@
 
 ## 🔥 Latest News
 
+- [2026/12] **v26.11.0** 优化 A2、A3、A5 上的 GDN 递推解码，A5 上的 KDA 融合前向支持 `chunk_size=32`。PyTorch 适配层和算子包（OPP）支持独立增量安装。
+- [2026/11] **v26.10.0** A5 上的 GDN 融合前向支持 `chunk_size=32`，A2、A3 上的 KDA 反向计算可接入上下文并行（CP）。
+- [2026/10] **v26.9.1** 新增 KDA 分块反向和 GDN 融合反向接口，AscendC 算子默认通过 Stable ABI 调用。
 - [2026/09] 完成与 `torch_npu` 的解耦，新增 KDA 递推与分块前向算子（`recurrent_kda` / `chunk_kda_fwd`）和 GDN 融合算子（fused forward / backward finalize）。
 - [2026/06] 发布 v26.6.0 预编译 wheel，覆盖 A2 / A3 / A5 目标，可在 [Release v26.6.0](https://github.com/flashserve/flash-linear-attention-npu/releases/tag/v26.6.0) 下载。
 - [2026/03] flash-linear-attention-npu 项目首次上线。
@@ -174,3 +177,7 @@ bash tests/atk/run_test_cpu.sh -op=<算子名> -npu_device_id=0
 ## 🙏致谢
 
 本项目的部分实现参考了 [ops-transformer](https://gitcode.com/cann/ops-transformer) 仓库，感谢华为 CANN 社区及相关开发团队的开源贡献。
+
+## ⭐ Star History
+
+![FLA-NPU 的 GitHub Star 数量变化趋势](docs/images/star-history.png)
