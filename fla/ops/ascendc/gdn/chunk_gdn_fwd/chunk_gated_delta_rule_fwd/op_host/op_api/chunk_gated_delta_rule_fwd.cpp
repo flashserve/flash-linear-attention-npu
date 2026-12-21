@@ -152,7 +152,9 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
     const aclTensor *qRstdOut, const aclTensor *kRstdOut,
     bool isOutL2norm, const aclTensor *hOut, bool outputH,
     const aclTensor *betaEffOut, bool outputBetaEff,
-    aclOpExecutor *executor)
+    aclOpExecutor *executor,
+    const aclTensor *checkpointOffsets,
+    const aclTensor *checkpointState)
 {
     L0_DFX(ChunkGatedDeltaRuleFwd, q, k, v, beta, aStorage, rawG, gkOptional, initialStateOptional,
            cuSeqlensOptional, chunkIndicesOptional, outputFinalState, chunkSize, scale, outputGCumsum,
@@ -168,12 +170,24 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
             "cu_seqlens/chunk_indices conversion returned null; expected valid metadata tensors");
         return {nullptr, nullptr, nullptr, nullptr};
     }
+    // Hold both optional positions when the launcher packs null slots.
+    // Aliasing the final output disables checkpoint I/O before any offset read.
+    if (chunkSize == 32 && checkpointOffsets == nullptr) {
+        op::Shape dummy;
+        dummy.SetDimNum(1);
+        dummy.SetDim(0, 1);
+        checkpointOffsets = executor->AllocTensor(dummy, DataType::DT_INT32, Format::FORMAT_ND);
+        if (checkpointOffsets == nullptr) {
+            return {nullptr, nullptr, nullptr, nullptr};
+        }
+        checkpointState = finalStateOut;
+    }
     const aclError ret = ADD_TO_LAUNCHER_LIST_AICORE(
         ChunkGatedDeltaRuleFwd,
         OP_INPUT(q, k, v, beta, aStorage, rawG, gkOptional, initialStateOptional,
-                 cuSeqlens, chunkIndices),
+                 cuSeqlens, chunkIndices, checkpointOffsets),
         OP_OUTPUT(oOut, finalStateOut, gCumsumBthOut, aOut, qHatOut, kHatOut, qRstdOut, kRstdOut,
-                  hOut, betaEffOut),
+                  hOut, betaEffOut, checkpointState),
         OP_ATTR(outputFinalState, chunkSize, scale, outputGCumsum, rawGLayout, qkvLayout, oLayout,
                 stateVFirst, allowNegEigval, isOutL2norm, outputH, outputBetaEff,
                 false, false, false));

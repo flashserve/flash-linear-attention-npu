@@ -42,6 +42,10 @@ public:
         this->Input("chunk_indices").ParamType(OPTIONAL).ValueDepend(OPTIONAL).DataType(indexTypes)
             .Format(formats).UnknownShapeFormat(formats).AutoContiguous();
 
+        this->Input("checkpoint_offsets").ParamType(OPTIONAL)
+            .DataType({ge::DT_INT32, ge::DT_INT32, ge::DT_INT32, ge::DT_INT32})
+            .Format(formats).UnknownShapeFormat(formats).AutoContiguous();
+
         this->Output("o").ParamType(REQUIRED).DataType(inputTypes).Format(formats)
             .UnknownShapeFormat(formats);
         this->Output("final_state").ParamType(REQUIRED).DataType(stateTypes).Format(formats)
@@ -62,6 +66,9 @@ public:
             .UnknownShapeFormat(formats);
         this->Output("beta_eff").ParamType(OPTIONAL).DataType(gateTypes).Format(formats)
             .UnknownShapeFormat(formats);
+
+        this->Output("checkpoint_state").ParamType(OPTIONAL).DataType(stateTypes)
+            .Format(formats).UnknownShapeFormat(formats);
 
         this->Attr("output_final_state").AttrType(REQUIRED).Bool(false);
         this->Attr("chunk_size").AttrType(REQUIRED).Int(64);

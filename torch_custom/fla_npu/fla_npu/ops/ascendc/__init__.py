@@ -408,7 +408,10 @@ def _make_raw_wrapper(name: str) -> Callable:
     wrapper.__doc__ = f"Call the direct Ascend C binding for {name}."
     # Stable wrappers own the published parameter/default/annotation contract.
     # Reading their signatures is safe before torch or the launcher is loaded.
-    wrapper.__signature__ = inspect.signature(getattr(_stable, name))
+    stable_op = getattr(_stable, name)
+    wrapper.__signature__ = inspect.signature(stable_op)
+    if hasattr(stable_op, "fp32_checkpoint_chunk_sizes"):
+        wrapper.fp32_checkpoint_chunk_sizes = stable_op.fp32_checkpoint_chunk_sizes
     return wrapper
 
 

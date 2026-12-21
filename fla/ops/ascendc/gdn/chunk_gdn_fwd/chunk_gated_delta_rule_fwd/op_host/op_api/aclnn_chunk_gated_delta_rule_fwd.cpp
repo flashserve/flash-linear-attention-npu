@@ -1266,6 +1266,8 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
     const aclTensor *gCumsumOutOptional,
     const aclTensor *aOutOptional,
     const aclTensor *hOutOptional,
+    const aclTensor *checkpointOffsets,
+    const aclTensor *checkpointState,
     uint64_t *workspaceSize,
     aclOpExecutor **executor)
 {
@@ -1285,6 +1287,19 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
     }
     if (!(CheckRequiredInputs(params) == ACLNN_SUCCESS)) {
         return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if ((checkpointOffsets == nullptr) != (checkpointState == nullptr)) {
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (checkpointOffsets != nullptr &&
+        (chunkSize != 32 || !IsAscend950() || cuSeqlensOptional == nullptr || !stateVFirst ||
+         finalStateOutOptional == nullptr ||
+         (finalStateOutOptional->GetDataType() != DataType::DT_FLOAT &&
+          finalStateOutOptional->GetDataType() != DataType::DT_BF16) ||
+         checkpointOffsets->GetDataType() != DataType::DT_INT32 ||
+         checkpointState->GetDataType() != finalStateOutOptional->GetDataType() ||
+         !IsContiguous(checkpointOffsets) || !IsContiguous(checkpointState))) {
+        return ACLNN_ERR_PARAM_INVALID;
     }
     auto uniqueExecutor = CREATE_EXECUTOR();
     if (uniqueExecutor.get() == nullptr) {
@@ -1355,6 +1370,11 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
                 : params.initialStateOptional->GetDataType();
         const int64_t stateDim0 = params.stateVFirst ? vDim : kDim;
         const int64_t stateDim1 = params.stateVFirst ? kDim : vDim;
+        if (checkpointOffsets != nullptr &&
+            (!HasShape(checkpointOffsets, {seqNum}) ||
+             !HasShape(checkpointState, {seqNum, hv, stateDim0, stateDim1}))) {
+            return ACLNN_ERR_PARAM_INVALID;
+        }
         const aclTensor *finalState =
             params.finalStateOutOptional == nullptr
                 ? executorPtr->AllocTensor(
@@ -1417,7 +1437,7 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
             qHatHead, kHatHead, qRstdArg, kRstdArg, exportL2,
             exportH ? params.hOutOptional
                     : executorPtr->AllocTensor(MakeShape({1}), DataType::DT_BF16, Format::FORMAT_ND),
-            exportH, betaArg, exportBeta, executorPtr);
+            exportH, betaArg, exportBeta, executorPtr, checkpointOffsets, checkpointState);
         if (exportL2 && sequenceMajor) {
             const aclTensor *qHatBsnd = TransposeContiguous(qHatHead, {0, 2, 1, 3}, executorPtr);
             const aclTensor *kHatBsnd = TransposeContiguous(kHatHead, {0, 2, 1, 3}, executorPtr);
@@ -1991,7 +2011,7 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwdGetWorkspaceSize(
         layout, scale, chunkSize, useExp2, useQkL2norm, allowNegEigval, stateVFirst, oOut,
         finalStateOutOptional, qHatOutOptional,
         kHatOutOptional, qRstdOutOptional, kRstdOutOptional, betaEffOutOptional, gCumsumOutOptional, aOutOptional,
-        hOutOptional, workspaceSize, executor);
+        hOutOptional, nullptr, nullptr, workspaceSize, executor);
 }
 
 aclnnStatus aclnnChunkGatedDeltaRuleFwd(
@@ -2006,6 +2026,55 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwd(
         return runRet;
     }
     return ACLNN_SUCCESS;
+}
+
+aclnnStatus aclnnChunkGatedDeltaRuleFwdWithCheckpointGetWorkspaceSize(
+    const aclTensor *q,
+    const aclTensor *k,
+    const aclTensor *v,
+    const aclTensor *g,
+    const aclTensor *beta,
+    const aclTensor *aLogOptional,
+    const aclTensor *dtBiasOptional,
+    const aclTensor *initialStateOptional,
+    const aclIntArray *cuSeqlensOptional,
+    const aclIntArray *chunkIndicesOptional,
+    const char *layout,
+    double scale,
+    int64_t chunkSize,
+    bool useExp2,
+    bool useQkL2norm,
+    bool allowNegEigval,
+    bool stateVFirst,
+    const aclTensor *oOut,
+    const aclTensor *finalStateOutOptional,
+    const aclTensor *qHatOutOptional,
+    const aclTensor *kHatOutOptional,
+    const aclTensor *qRstdOutOptional,
+    const aclTensor *kRstdOutOptional,
+    const aclTensor *betaEffOutOptional,
+    const aclTensor *gCumsumOutOptional,
+    const aclTensor *aOutOptional,
+    const aclTensor *hOutOptional,
+    const aclTensor *checkpointOffsets,
+    const aclTensor *checkpointState,
+    uint64_t *workspaceSize,
+    aclOpExecutor **executor)
+{
+    if (checkpointOffsets == nullptr || checkpointState == nullptr) {
+        return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    return ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
+        q, k, v, g, beta, aLogOptional, dtBiasOptional, initialStateOptional, cuSeqlensOptional, chunkIndicesOptional,
+        layout, scale, chunkSize, useExp2, useQkL2norm, allowNegEigval, stateVFirst, oOut, finalStateOutOptional,
+        qHatOutOptional, kHatOutOptional, qRstdOutOptional, kRstdOutOptional, betaEffOutOptional,
+        gCumsumOutOptional, aOutOptional, hOutOptional, checkpointOffsets, checkpointState, workspaceSize, executor);
+}
+
+aclnnStatus aclnnChunkGatedDeltaRuleFwdWithCheckpoint(
+    void *workspace, uint64_t workspaceSize, aclOpExecutor *executor, aclrtStream stream)
+{
+    return aclnnChunkGatedDeltaRuleFwd(workspace, workspaceSize, executor, stream);
 }
 
 #ifdef __cplusplus
