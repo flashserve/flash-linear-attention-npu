@@ -1,24 +1,60 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #pragma once
-#include "chunk_gdn2_fwd_tiling_data.h"
-#include "chunk_gdn2_fwd_score.h"
-
+#include "kernel_operator.h"
 namespace Gdn2Forward {
+namespace V = AscendC;
+struct PanelConfig {
+    uint32_t heads;
+    float lowerBound, scale;
+};
+constexpr uint32_t Panel = 16;
+constexpr uint32_t ScoreRows = 2 * Panel;
+
+constexpr uint32_t PeerOffset = 16;
+constexpr uint32_t OperandReady = 1;
+constexpr uint32_t OperandFree = 3;
+constexpr uint32_t ScoreReady = 5;
+constexpr uint32_t ScoreFree = 7;
+
+__aicore__ inline uint32_t EventPhase(uint32_t panel)
+{
+    return (panel / 15) & 1;
+}
+
+__aicore__ inline uint32_t LeftElements(uint32_t width)
+{
+    return ScoreRows * width;
+}
 constexpr uint32_t PeerBytes = 56 * 1024;
 constexpr uint32_t ResultOffset = 152 * 1024;
 
 #if defined(__DAV_C310_VEC__)
-using FP = __ubuf__ float*;
+template <V::HardEvent event>
+__aicore__ inline void Complete()
+{
+    V::SetFlag<event>(0);
+    V::WaitFlag<event>(0);
+}
+using FP = __ubuf__ float *;
 using F = V::LocalTensor<float>;
 using B = V::LocalTensor<bfloat16_t>;
-__aicore__ inline FP Addr(F x) { return reinterpret_cast<FP>(x.GetPhyAddr()); }
-__aicore__ inline F Buf(uint32_t kb) { return F(V::TPosition::VECCALC, kb * 1024, 16384); }
-__aicore__ inline B HalfBuf(uint32_t kb) { return B(V::TPosition::VECCALC, kb * 1024, 8192); }
+__aicore__ inline FP Addr(F x)
+{
+    return reinterpret_cast<FP>(x.GetPhyAddr());
+}
+__aicore__ inline F Buf(uint32_t kb)
+{
+    return F(V::TPosition::VECCALC, kb * 1024, 16384);
+}
+__aicore__ inline B HalfBuf(uint32_t kb)
+{
+    return B(V::TPosition::VECCALC, kb * 1024, 8192);
+}
 
 // Independent decay coordinates for each half of K. Applied to the two
 // operands, the center cancels in both QK/KK and the state projection.
-__simd_vf__ inline void Factors(FP raw, FP g, FP bias, FP lhs, FP rhs, FP state, FP kt,
-                               FP gamma, uint32_t n, float alpha, float bound)
+__simd_vf__ inline void Factors(FP raw, FP g, FP bias, FP lhs, FP rhs, FP state, FP kt, FP gamma, uint32_t n,
+                                float alpha, float bound)
 {
     using namespace V::MicroAPI;
     MaskReg m = CreateMask<float, MaskPattern::ALL>();
@@ -948,14 +984,36 @@ __simd_vf__ inline void Update(FP state, FP gamma, FP kt, FP y, uint32_t n)
     }
 }
 
-class FastVector : public ScoreVector<bfloat16_t, float> {
+class PanelVector {
 public:
-    __aicore__ inline FastVector(const TilingData& td) : ScoreVector(td) {}
+    using Main = bfloat16_t;
+    using Gate = float;
+    const PanelConfig &td;
+    __aicore__ inline explicit PanelVector(const PanelConfig &config) : td(config)
+    {
+    }
+    V::GlobalTensor<Main> qGlobal, kGlobal, vGlobal, eraseGlobal, writeGlobal;
+    V::GlobalTensor<Gate> gGlobal;
+    V::GlobalTensor<float> aLogGlobal, biasGlobal;
+    __aicore__ inline void Bind(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR erase, GM_ADDR write, GM_ADDR aLog,
+                                GM_ADDR dtBias)
+    {
+        qGlobal.SetGlobalBuffer(reinterpret_cast<__gm__ Main *>(q));
+        kGlobal.SetGlobalBuffer(reinterpret_cast<__gm__ Main *>(k));
+        vGlobal.SetGlobalBuffer(reinterpret_cast<__gm__ Main *>(v));
+        gGlobal.SetGlobalBuffer(reinterpret_cast<__gm__ Gate *>(g));
+        eraseGlobal.SetGlobalBuffer(reinterpret_cast<__gm__ Main *>(erase));
+        writeGlobal.SetGlobalBuffer(reinterpret_cast<__gm__ Main *>(write));
+        aLogGlobal.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(aLog));
+        biasGlobal.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(dtBias));
+    }
+    __aicore__ inline static void VecDone()
+    {
+        V::PipeBarrier<PIPE_V>();
+    }
+
     V::GlobalTensor<bfloat16_t> out, hs;
     V::GlobalTensor<float> ht;
-#if defined(GDN2_TRACE)
-    GM_ADDR trace;
-#endif
     uint32_t seqNo = 0;
     __aicore__ inline void LoadWindow(uint64_t off, uint32_t col, uint32_t n)
     {
@@ -971,8 +1029,7 @@ public:
     }
     // The next projection uses an independent sequence-head. Its operand slot
     // can be released before its result is consumed, so only one FIX slot is needed.
-    __aicore__ inline void Consume(uint32_t slot, uint64_t off, uint32_t n,
-                                  uint32_t peer, uint32_t ticket)
+    __aicore__ inline void Consume(uint32_t slot, uint64_t off, uint32_t n, uint32_t peer, uint32_t ticket)
     {
         const uint32_t phase = EventPhase(ticket);
         V::CrossCoreWaitFlag<4, PIPE_V>(ScoreReady + phase);
@@ -982,27 +1039,30 @@ public:
         V::Cast(HalfBuf(172), Buf(168), V::RoundMode::CAST_RINT, 1024);
         Complete<V::HardEvent::V_MTE3>();
         V::DataCopy(out[off + peer * 64], HalfBuf(172), V::DataCopyParams(n, 4, 0, td.heads * 8 - 4));
-        V::VF_CALL<Update>(Addr(Buf(slot ? 180 : 112)), Addr(Buf(177 + slot * 2)),
-                           Addr(Buf(slot ? 212 : 144)), Addr(Buf(164)), n);
+        V::VF_CALL<Update>(Addr(Buf(slot ? 180 : 112)), Addr(Buf(177 + slot * 2)), Addr(Buf(slot ? 212 : 144)),
+                           Addr(Buf(164)), n);
         Complete<V::HardEvent::MTE3_V>();
     }
 
-    __aicore__ inline void Pair(uint32_t sh, uint32_t jump, uint32_t length, uint64_t begin, uint64_t base, bool packed, bool saveState, bool saveChunks)
+    __aicore__ inline void Pair(uint32_t sh, uint32_t jump, uint32_t length, uint64_t begin, uint64_t base, bool packed,
+                                bool saveState, bool saveChunks)
     {
         const uint32_t peer = V::GetSubBlockIdx();
         const uint32_t col = peer * 64;
         const uint32_t h = td.heads;
         const uint64_t first = (begin * h + sh % h) * 128;
-        const uint64_t second = ((packed ? begin : uint64_t{(sh+jump)/h}*length) * h + (sh+jump) % h) * 128;
+        const uint64_t second = ((packed ? begin : uint64_t{(sh + jump) / h} * length) * h + (sh + jump) % h) * 128;
         const uint64_t stride = h * 128;
         const uint32_t steps = (length + 15) / 16 * 2;
         V::Duplicate(Buf(112), 0.0f, 8192);
         V::Duplicate(Buf(180), 0.0f, 8192);
-        V::DataCopy(Buf(176), biasGlobal[(sh%h)*128], 128);
-        V::DataCopy(Buf(178), biasGlobal[((sh+jump)%h)*128], 128);
+        V::DataCopy(Buf(176), biasGlobal[(sh % h) * 128], 128);
+        V::DataCopy(Buf(178), biasGlobal[((sh + jump) % h) * 128], 128);
         auto logs = Buf(174);
-        V::Duplicate(logs, aLogGlobal.GetValue(sh%h), 8);
-        V::Duplicate(logs[8], aLogGlobal.GetValue((sh+jump)%h), 8);
+        V::Duplicate(logs, aLogGlobal.GetValue(sh % h), 8);
+        V::Duplicate(logs[8], aLogGlobal.GetValue((sh + jump) % h), 8);
+        VecDone();
+        V::Mins(logs, logs, 88.f, 16);
         VecDone();
         V::Exp(logs, logs, 16);
         Complete<V::HardEvent::V_S>();
@@ -1014,62 +1074,53 @@ public:
         for (uint32_t j = 0; j < steps; ++j) {
             uint32_t slot = j & 1;
             uint32_t pos = j / 2 * 16;
-            uint32_t n = length-pos < 16 ? length-pos : 16;
+            uint32_t n = length - pos < 16 ? length - pos : 16;
             uint64_t off = (slot ? second : first) + pos * stride;
             auto state = Buf(slot ? 180 : 112);
             if (saveChunks && pos % 64 == 0) {
                 uint32_t id = sh + slot * jump;
-                uint64_t chunk = (packed ? base : uint64_t{id/h} * ((length+63)/64)) + pos/64;
+                uint64_t chunk = (packed ? base : uint64_t{id / h} * ((length + 63) / 64)) + pos / 64;
                 V::Cast(HalfBuf(228), state, V::RoundMode::CAST_RINT, 8192);
                 Complete<V::HardEvent::V_MTE3>();
-                V::DataCopy(hs[((chunk*h + id%h)*128 + col)*128], HalfBuf(228), 8192);
+                V::DataCopy(hs[((chunk * h + id % h) * 128 + col) * 128], HalfBuf(228), 8192);
                 Complete<V::HardEvent::MTE3_V>();
             }
-#if defined(GDN2_TRACE)
-            Stamp(trace, seqNo, peer, 0);
-#endif
             Complete<V::HardEvent::MTE2_V>();
             V::Cast(Buf(24), HalfBuf(0), V::RoundMode::CAST_NONE, 8192);
             VecDone();
-            V::VF_CALL<Factors>(Addr(Buf(24)), Addr(Buf(16)), Addr(Buf(176+slot*2)), Addr(Buf(56)),
-                Addr(Buf(72)), Addr(state), Addr(Buf(slot ? 212 : 144)), Addr(Buf(177+slot*2)), n, slot ? a1 : a0, td.lowerBound);
-#if defined(GDN2_TRACE)
-            Stamp(trace, seqNo, peer, 1);
-#endif
+            V::VF_CALL<Factors>(Addr(Buf(24)), Addr(Buf(16)), Addr(Buf(176 + slot * 2)), Addr(Buf(56)), Addr(Buf(72)),
+                                Addr(state), Addr(Buf(slot ? 212 : 144)), Addr(Buf(177 + slot * 2)), n, slot ? a1 : a0,
+                                td.lowerBound);
             const uint32_t phase = EventPhase(seqNo++);
             Complete<V::HardEvent::V_MTE3>();
             if (j + 1 < steps) {
                 Complete<V::HardEvent::V_MTE2>();
                 const uint32_t next = pos + slot * 16;
-                LoadWindow((slot ? first : second) + next * stride, col, length-next < 16 ? length-next : 16);
+                LoadWindow((slot ? first : second) + next * stride, col, length - next < 16 ? length - next : 16);
             }
             V::DataCopy(F(V::TPosition::A1, peer * PeerBytes, 14336), Buf(56), 14336);
             V::CrossCoreSetFlag<4, PIPE_MTE3>(OperandReady + phase);
-#if defined(GDN2_TRACE)
-            Stamp(trace, seqNo - 1, peer, 2);
-#endif
-            V::Mul(Buf(220+slot*4), Buf(48), Buf(52), 1024);
+            V::Mul(Buf(220 + slot * 4), Buf(48), Buf(52), 1024);
             VecDone();
             V::CrossCoreWaitFlag<4, PIPE_MTE3>(OperandFree + phase);
-            if (j) Consume(slot ^ 1, lastOff, lastRows, peer, seqNo-2);
-            else Complete<V::HardEvent::MTE3_V>();
-#if defined(GDN2_TRACE)
-            Stamp(trace, seqNo - 1, peer, 3);
-#endif
+            if (j)
+                Consume(slot ^ 1, lastOff, lastRows, peer, seqNo - 2);
+            else
+                Complete<V::HardEvent::MTE3_V>();
             lastOff = off;
             lastRows = n;
         }
-        Consume(1, lastOff, lastRows, peer, seqNo-1);
+        Consume(1, lastOff, lastRows, peer, seqNo - 1);
         Complete<V::HardEvent::V_MTE2>();
         if (saveState) {
             Complete<V::HardEvent::V_MTE3>();
-            V::DataCopy(ht[(uint64_t{sh} * 128 + col)*128], Buf(112), 8192);
-            V::DataCopy(ht[(uint64_t{sh+jump} * 128 + col)*128], Buf(180), 8192);
+            V::DataCopy(ht[(uint64_t{sh} * 128 + col) * 128], Buf(112), 8192);
+            V::DataCopy(ht[(uint64_t{sh + jump} * 128 + col) * 128], Buf(180), 8192);
             Complete<V::HardEvent::MTE3_V>();
         }
     }
-    __aicore__ inline void Run(uint64_t sh, uint64_t start, uint64_t end, uint64_t base,
-                              bool saveState, bool saveChunks)
+    __aicore__ inline void Run(uint64_t sh, uint64_t start, uint64_t end, uint64_t base, bool saveState,
+                               bool saveChunks)
     {
         uint32_t h = sh % td.heads;
         uint32_t peer = V::GetSubBlockIdx();
@@ -1079,7 +1130,7 @@ public:
         V::DataCopy(Buf(176), biasGlobal[h * 128], 128);
         float loga = aLogGlobal.GetValue(h);
         auto alphaBuf = Buf(178);
-        V::Duplicate(alphaBuf, loga, 8);
+        V::Duplicate(alphaBuf, loga > 88.f ? 88.f : loga, 8);
         VecDone();
         V::Exp(alphaBuf, alphaBuf, 8);
         Complete<V::HardEvent::V_S>();
@@ -1092,7 +1143,8 @@ public:
         auto y = Buf(164);
         auto o = Buf(168);
         auto cast = HalfBuf(172);
-        if (start < end) LoadWindow((start * td.heads + h) * 128, col, end - start < 16 ? end - start : 16);
+        if (start < end)
+            LoadWindow((start * td.heads + h) * 128, col, end - start < 16 ? end - start : 16);
         for (uint64_t t = start; t < end; t += 16) {
             uint32_t n = end - t < 16 ? end - t : 16;
             uint64_t off = (t * td.heads + h) * 128;
@@ -1102,17 +1154,11 @@ public:
                 V::DataCopy(hs[((base++ * td.heads + h) * 128 + col) * 128], HalfBuf(180), 8192);
                 Complete<V::HardEvent::MTE3_V>();
             }
-#if defined(GDN2_TRACE)
-            Stamp(trace, seqNo, peer, 0);
-#endif
             Complete<V::HardEvent::MTE2_V>();
             V::Cast(Buf(24), HalfBuf(0), V::RoundMode::CAST_NONE, 8192);
             VecDone();
-            V::VF_CALL<Factors>(Addr(Buf(24)), Addr(Buf(16)), Addr(Buf(176)), Addr(left),
-                Addr(right), Addr(state), Addr(kt), Addr(gamma), n, alpha, td.lowerBound);
-#if defined(GDN2_TRACE)
-            Stamp(trace, seqNo, peer, 1);
-#endif
+            V::VF_CALL<Factors>(Addr(Buf(24)), Addr(Buf(16)), Addr(Buf(176)), Addr(left), Addr(right), Addr(state),
+                                Addr(kt), Addr(gamma), n, alpha, td.lowerBound);
             const uint32_t phase = EventPhase(seqNo++);
             Complete<V::HardEvent::V_MTE3>();
             if (t + 16 < end) {
@@ -1122,37 +1168,18 @@ public:
             V::DataCopy(F(V::TPosition::A1, peer * PeerBytes, 14336), left, 14336);
 
             V::CrossCoreSetFlag<4, PIPE_MTE3>(OperandReady + phase);
-#if defined(GDN2_TRACE)
-            Stamp(trace, seqNo - 1, peer, 2);
-#endif
             V::Mul(Buf(48), Buf(48), Buf(52), 1024);
             VecDone();
-#if defined(GDN2_TRACE)
-            Stamp(trace, seqNo - 1, peer, 3);
-#endif
             V::CrossCoreWaitFlag<4, PIPE_MTE3>(OperandFree + phase);
             V::CrossCoreWaitFlag<4, PIPE_V>(ScoreReady + phase);
-#if defined(GDN2_TRACE)
-            Stamp(trace, seqNo - 1, peer, 4);
-#endif
             V::VF_CALL<Residual>(Addr(Buf(48)), Addr(score), Addr(y), Addr(o), n, td.scale);
             V::CrossCoreSetFlag<4, PIPE_V>(ScoreFree + phase);
             VecDone();
-#if defined(GDN2_TRACE)
-            Stamp(trace, seqNo - 1, peer, 5);
-#endif
             V::Cast(cast, o, V::RoundMode::CAST_RINT, 1024);
             Complete<V::HardEvent::V_MTE3>();
             V::DataCopy(out[off + col], cast, V::DataCopyParams(n, 4, 0, td.heads * 8 - 4));
-#if defined(GDN2_TRACE)
-            Stamp(trace, seqNo - 1, peer, 6);
-#endif
             V::VF_CALL<Update>(Addr(state), Addr(gamma), Addr(kt), Addr(y), n);
-#if defined(GDN2_TRACE)
-            Stamp(trace, seqNo - 1, peer, 7);
-#endif
             Complete<V::HardEvent::MTE3_V>();
-
         }
         Complete<V::HardEvent::V_MTE2>();
         if (saveState) {
@@ -1164,23 +1191,19 @@ public:
 };
 #endif
 #if defined(__DAV_C310_CUBE__)
-constexpr V::FixpipeConfig FastUbCopy{V::CO2Layout::ROW_MAJOR, true};
+constexpr V::FixpipeConfig PanelUbCopy{V::CO2Layout::ROW_MAJOR, true};
 
-class FastCube {
+class PanelCube {
 public:
-    __aicore__ inline explicit FastCube(uint32_t width) : stride(width) {}
+    __aicore__ inline explicit PanelCube(uint32_t width) : stride(width)
+    {
+    }
 
-#if defined(GDN2_TRACE)
-    GM_ADDR trace;
-#endif
     __aicore__ inline void Submit(uint32_t peer)
     {
         const uint32_t flag = peer * PeerOffset;
         const uint32_t phase = EventPhase(submitted[peer]);
         V::CrossCoreWaitFlag<4, PIPE_MTE1>(OperandReady + flag + phase);
-#if defined(GDN2_TRACE)
-        Stamp(trace, submitted[peer], peer, 0);
-#endif
         auto lhs = V::LocalTensor<float>(V::TPosition::A1, peer * PeerBytes, LeftElements(stride));
         auto rhs = V::LocalTensor<float>(V::TPosition::A1, peer * PeerBytes + 16384, 80 * stride);
         auto a = V::LocalTensor<float>(V::TPosition::A2, 0, LeftElements(stride));
@@ -1208,14 +1231,8 @@ public:
         params.n = 80;
         params.k = stride;
         params.cmatrixInitVal = true;
-#if defined(GDN2_TRACE)
-        Stamp(trace, submitted[peer], peer, 1);
-#endif
         V::Mmad(c, a, b, params);
 
-#if defined(GDN2_TRACE)
-        Stamp(trace, submitted[peer], peer, 2);
-#endif
         if (occupied[peer]) {
             V::CrossCoreWaitFlag<4, PIPE_FIX>(ScoreFree + flag + EventPhase(submitted[peer] - 1));
         }
@@ -1229,10 +1246,7 @@ public:
         fix.quantPre = QuantMode_t::NoQuant;
         fix.subBlockId = peer;
         auto out = V::LocalTensor<float>(V::TPosition::VECCALC, ResultOffset, ScoreRows * 80);
-        V::Fixpipe<float, float, FastUbCopy>(out, c, fix);
-#if defined(GDN2_TRACE)
-        Stamp(trace, submitted[peer], peer, 3);
-#endif
+        V::Fixpipe<float, float, PanelUbCopy>(out, c, fix);
         V::CrossCoreSetFlag<4, PIPE_FIX>(ScoreReady + flag + phase);
 
         V::SetFlag<V::HardEvent::FIX_M>(0);
@@ -1261,3 +1275,72 @@ private:
 #endif
 
 } // namespace Gdn2Forward
+
+using namespace Gdn2Forward;
+__aicore__ inline void Gdn2Panel(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR b, GM_ADDR w, GM_ADDR al,
+                                 GM_ADDR bias, GM_ADDR cu, GM_ADDR out, GM_ADDR ht, GM_ADDR hs, uint32_t seq,
+                                 uint32_t len, uint32_t heads, uint32_t groups, float scale, float bound)
+{
+#if defined(__DAV_C310_VEC__) || defined(__DAV_C310_CUBE__)
+    V::GlobalTensor<int64_t> ranges;
+    if (cu)
+        ranges.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(cu));
+#if defined(__DAV_C310_VEC__)
+    PanelConfig td{};
+    td.heads = heads;
+    td.scale = scale;
+    td.lowerBound = bound;
+    PanelVector op(td);
+    op.Bind(q, k, v, g, b, w, al, bias);
+    op.out.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(out));
+    if (ht)
+        op.ht.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(ht));
+    if (hs)
+        op.hs.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(hs));
+    uint32_t id = V::GetBlockIdx() / V::GetSubBlockNum();
+#else
+    PanelCube op(128);
+    uint32_t id = V::GetBlockIdx();
+#endif
+    const bool pairPacked = cu && heads % 2 == 0 && seq * heads >= groups * 2;
+    const uint32_t tasks = pairPacked ? seq * heads / 2 : seq * heads;
+    for (uint32_t task = id; task < tasks; task += groups) {
+        const bool paired = pairPacked || (!cu && task + groups < tasks);
+        const uint32_t sh = pairPacked ? 2 * task : task;
+        uint32_t i = sh / heads;
+        uint64_t start = cu ? ranges.GetValue(i) : uint64_t{i} * len;
+        uint64_t end = cu ? ranges.GetValue(i + 1) : start + len;
+        if (start == end)
+            continue;
+#if defined(__DAV_C310_VEC__)
+        uint64_t base = uint64_t{i} * ((len + 63) / 64);
+        if (cu && hs) {
+            base = 0;
+            for (uint32_t j = 0; j < i; ++j)
+                base += (ranges.GetValue(j + 1) - ranges.GetValue(j) + 63) / 64;
+        }
+        if (paired) {
+            op.Pair(sh, cu ? 1 : groups, end - start, start, base, cu != nullptr, ht != nullptr, hs != nullptr);
+            if (!cu)
+                task += groups;
+            continue;
+        }
+        op.Run(sh, start, end, base, ht != nullptr, hs != nullptr);
+#else
+        for (uint64_t t = start; t < end; t += 16) {
+            op.Submit(0);
+            op.Submit(1);
+            if (paired) {
+                op.Submit(0);
+                op.Submit(1);
+            }
+        }
+        if (paired && !cu)
+            task += groups;
+#endif
+    }
+#if defined(__DAV_C310_CUBE__)
+    op.Drain();
+#endif
+#endif
+}
