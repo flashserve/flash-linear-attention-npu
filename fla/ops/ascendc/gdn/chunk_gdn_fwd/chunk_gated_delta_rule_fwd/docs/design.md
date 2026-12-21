@@ -47,43 +47,20 @@ APrime 走 GM workspace。
 
 ### Stage 0：Host，tiling 与 workspace
 
-arch35 的 Host 和 Kernel 共用 `chunk_gated_delta_rule_fwd_arch35_tiling_key.h`。
-模板参数由 `D_T_Q`（输入 Q 的 dtype）和 `ROUTE`（显式列出 1、2、32、64、301）组成；
-host 根据输入 descriptor 和 shape/属性得到参数后调用
-`GET_TPL_TILING_KEY(D_T_Q, route)`。`ASCENDC_TPL_SEL` 为每个设备镜像选择实际 Q dtype，
-并仅在 Q 为 BF16 且初态类型为 FP32 或 BF16 时选择 B30 路径（301）。
-Kernel 通过 `if constexpr` 在编译期选择实现，各实例沿用 MIX AIC 1:2 和原有 tiling 数据布局。
+Chunk64 固定使用 TilingKey 64、`blockDim = launchGroups` 和 `SetScheduleMode(1)`。
+每对核循环复用 16 个 chunk 槽位。设 `P = launchGroups / 2`，环形缓冲共占 **768 × P KiB**，与序列长度 T 无关。
 
-Host 固定选择 TilingKey 64，使用 `blockDim = launchGroups`、`SetScheduleMode(1)`。
-AIC 共用一套调度，AIV 在进入 chain 循环前按 `td.gateBth` 选择门控读写方式。
-两种布局共用同一组环形缓冲。令 `P = launchGroups / 2`，`N = P * 16`。
+| 区域 | 偏移 (KiB) | 大小 (KiB) | 布局 |
+| --- | ---: | ---: | --- |
+| APrime | 0 | 128 × P | BF16 NZ |
+| 内部 T | 128 × P | 128 × P | BF16 ND |
+| 归一化 Q | 256 × P | 256 × P | BF16 NZ |
+| 归一化 K | 512 × P | 256 × P | BF16 NZ |
 
-| 区域 | 起始 offset（字节） | 字节数 | 布局 |
-| --- | --- | --- | --- |
-| APrime | 0 | M = N × 64 × 64 × 2 | BF16 NZ |
-| 内部 T | M | M | BF16 ND |
-| normalized Q | 2M | Q = N × 64 × 128 × 2 | BF16 NZ |
-| normalized K | 2M + Q | Q | BF16 NZ |
+按 `[chainIdx % P][chunk & 15]` 寻址。每轮由共享同一 K 头的首条活跃链写入 Q/K，换轮前所有 AIV 通过 flag 13 同步。公开 A 独立写回。
 
-每对核占 768 KiB。内核工作区为 `P * 768 KiB` 加平台 lib API 保留量。
-`td.normalizedQKOffset = 2M`。每轮的链用 `chainIdx % P` 定位行，序列内的
-chunk 用 `chunk & 15` 定位列。T 和 APrime 的偶、奇列连续。公开 A 按原始 token
-偏移另写，不能用它保存会被覆盖的内部 T。
-
-同一轮中，共享 K 头的第一条活跃链发布 Q/K。跨轮切开一组 V 头时，新一轮重新发布。
-环中可容纳 8 个 pair，超过两个在途 generation 和流水预取距离。沿用各通道原有的
-全局握手，换轮时所有 AIV（含空闲核）排空后通过 flag 13 同步，避免跨轮覆盖。
-
-ACLNN 的连续输入输出路径为平台工作区、环形缓冲和门控转换共用一个 96 MiB 的固定预算。
-连续 BNSD/NTD 且 `B * T * Hv <= 2^21` 时，Host 将门控转为 FP32 BHT 连续存放。
-超过门控缓存容量或使用 BSND/TND 时，直接按 BTH 分块读取 g/beta，在 UB 中收拢各行，
-需要时按列写出 beta_eff 和 g_cumsum。序列优先的 QKV 按行搬运。按列读写时，单位矩阵只存
-8 行，每行 128 个 FP32，按列偏移选择当前 64 列，腾出 12 KiB 存放列搬运数据。
-两种布局均使用同一条 64 路由。模板参数 `Direct` 只控制 AIV 内部的读写和 UB 布局。直接读写 BTH 的代码放在独立的非内联函数中。
-
-连续的可选输出由内核直接写入，未请求的输出只保留占位符。用户输入、返回的 O、
-状态和显式请求的中间结果不计入工作区。外部非连续视图可能触发 Contiguous 或
-ViewCopy，ACLNN 始终以实际执行器需求为下限，不能截断已规划的临时内存。
+BNSD/NTD 且 `B * T * Hv <= 2^21` 时，Host 将 g/beta 转为 FP32 BHT。其余情况由 AIV 按 BTH 分块读取。
+ACLNN 申请量为 `max(96 MiB, 执行器实际需求)`，包含平台保留空间、环形缓冲和门控转换。非连续视图可能需要额外拷贝。
 
 ### Stage 1：Producer AIV，preprocess、inverse 与 QKMask
 
