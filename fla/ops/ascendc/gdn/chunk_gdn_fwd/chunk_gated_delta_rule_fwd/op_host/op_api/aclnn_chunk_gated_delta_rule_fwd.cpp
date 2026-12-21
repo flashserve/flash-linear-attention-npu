@@ -41,6 +41,8 @@ extern "C" {
 #endif
 
 namespace {
+// Include the public Python spelling in diagnostics while retaining the ACLNN name.
+constexpr const char *INITIAL_STATE_NAME = "initial_state (initialState)";
 constexpr int64_t HEAD_DIM_128 = 128;
 constexpr int64_t CHUNK_GATED_DELTA_RULE_FWD_V256 = 256;
 constexpr int64_t CHUNK_GATED_DELTA_RULE_FWD_CHUNK_32 = 32;
@@ -384,14 +386,14 @@ static aclnnStatus CheckMetadata(const ChunkGatedDeltaRuleFwdParams &params, int
 
     const aclIntArray &cu = *params.cuSeqlensOptional;
     if (cu.Size() < 2) {
-        OP_LOGE_FOR_INVALID_LISTSIZE(OP_NAME, "cuSeqlens", std::to_string(cu.Size()), ">= 2");
+        OP_LOGE_FOR_INVALID_LISTSIZE(OP_NAME, "cu_seqlens (cuSeqlens)", std::to_string(cu.Size()), ">= 2");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (!(cu[0] == 0 && cu[cu.Size() - 1] == seqlen)) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "cuSeqlens[0],cuSeqlens[last]",
             std::to_string(cu[0]) + "," + std::to_string(cu[cu.Size() - 1]),
-            "cuSeqlens must start at 0 and end at T=" + std::to_string(seqlen));
+            "cu_seqlens must start at 0 and end at T=" + std::to_string(seqlen));
         return ACLNN_ERR_PARAM_INVALID;
     }
     for (size_t idx = 0; idx + 1 < cu.Size(); ++idx) {
@@ -399,7 +401,7 @@ static aclnnStatus CheckMetadata(const ChunkGatedDeltaRuleFwdParams &params, int
             OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
                 OP_NAME, "cuSeqlens[idx],cuSeqlens[idx+1]",
                 std::to_string(cu[idx]) + "," + std::to_string(cu[idx + 1]),
-                "cuSeqlens must be nondecreasing");
+                "cu_seqlens must be nondecreasing");
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
@@ -858,7 +860,7 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
             OP_NAME, "cuSeqlens,chunkIndices",
             std::string(params.cuSeqlensOptional == nullptr ? "cuSeqlens=absent" : "cuSeqlens=present") + "," +
                 (params.chunkIndicesOptional == nullptr ? "chunkIndices=absent" : "chunkIndices=present"),
-            "cuSeqlens and chunkIndices must be both present or both absent");
+            "cu_seqlens and chunk_indices must be both present or both absent");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (params.cuSeqlensOptional != nullptr && batch != 1) {
@@ -877,7 +879,8 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
     const int64_t stateDim0 = params.stateVFirst ? valueDim : keyDim;
     const int64_t stateDim1 = params.stateVFirst ? keyDim : valueDim;
     {
-        const aclnnStatus checkStatus = CheckStateShape(params.initialStateOptional, "initialState", seqNum, valueHeads, stateDim0, stateDim1);
+        const aclnnStatus checkStatus = CheckStateShape(
+            params.initialStateOptional, INITIAL_STATE_NAME, seqNum, valueHeads, stateDim0, stateDim1);
         if (checkStatus != ACLNN_SUCCESS) {
             return checkStatus;
         }
@@ -892,7 +895,7 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
         const DataType stateDtype = params.initialStateOptional->GetDataType();
         if (!(stateDtype == DataType::DT_BF16 || stateDtype == DataType::DT_FLOAT)) {
             OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
-                OP_NAME, "initialState", ge::TypeUtils::DataTypeToSerialString(stateDtype),
+                OP_NAME, INITIAL_STATE_NAME, ge::TypeUtils::DataTypeToSerialString(stateDtype),
                 "chunkSize=32 initialState must be BF16 or FP32");
             return ACLNN_ERR_PARAM_INVALID;
         }
@@ -1082,7 +1085,7 @@ static aclnnStatus CheckParams(const ChunkGatedDeltaRuleFwdParams &params)
             OP_NAME, "cuSeqlens,chunkIndices",
             std::string(params.cuSeqlensOptional == nullptr ? "cuSeqlens=absent" : "cuSeqlens=present") + "," +
                 (params.chunkIndicesOptional == nullptr ? "chunkIndices=absent" : "chunkIndices=present"),
-            "cuSeqlens and chunkIndices must be both present or both absent");
+            "cu_seqlens and chunk_indices must be both present or both absent");
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (params.cuSeqlensOptional != nullptr && info.batch != 1) {
@@ -1100,7 +1103,7 @@ static aclnnStatus CheckParams(const ChunkGatedDeltaRuleFwdParams &params)
     const int64_t seqNum = SeqNum(params, info.batch);
     const int64_t stateDim0 = params.stateVFirst ? info.vDim : info.kDim;
     const int64_t stateDim1 = params.stateVFirst ? info.kDim : info.vDim;
-    if (!(CheckStateShape(params.initialStateOptional, "initialState", seqNum, info.hv, stateDim0, stateDim1) ==
+    if (!(CheckStateShape(params.initialStateOptional, INITIAL_STATE_NAME, seqNum, info.hv, stateDim0, stateDim1) ==
                   ACLNN_SUCCESS)) {
         return ACLNN_ERR_PARAM_INVALID;
     }
@@ -1216,7 +1219,7 @@ static aclnnStatus CheckParams(const ChunkGatedDeltaRuleFwdParams &params)
         const DataType stateDtype = params.initialStateOptional->GetDataType();
         if (!(stateDtype == DataType::DT_FLOAT || stateDtype == dtype)) {
             OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
-                OP_NAME, "initialState", ge::TypeUtils::DataTypeToSerialString(stateDtype),
+                OP_NAME, INITIAL_STATE_NAME, ge::TypeUtils::DataTypeToSerialString(stateDtype),
                 "initialState dtype must be float32 or match q/k/v");
             return ACLNN_ERR_PARAM_INVALID;
         }
@@ -1326,7 +1329,8 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
     if (betaContiguous != ACLNN_SUCCESS) {
         return betaContiguous;
     }
-    const aclnnStatus initialStateOptionalContiguous = MakeContiguous(params.initialStateOptional, executorPtr, "initialState");
+    const aclnnStatus initialStateOptionalContiguous =
+        MakeContiguous(params.initialStateOptional, executorPtr, INITIAL_STATE_NAME);
     if (initialStateOptionalContiguous != ACLNN_SUCCESS) {
         return initialStateOptionalContiguous;
     }
