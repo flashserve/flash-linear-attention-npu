@@ -269,6 +269,114 @@ __simd_vf__ inline void MulRowsByFactorsAddCastOutRegbase(__ubuf__ DT *dst, __ub
     }
 }
 
+// A full split tile has one FP32 register per V row and two per Q row.
+template <typename DT>
+__simd_callee__ inline void LoadSplitRow(RegTensor<float> &dst, __ubuf__ DT *src, MaskReg &mask)
+{
+    RegTensor<DT> packed;
+    LoadAlign<DT, LoadDist::DIST_UNPACK_B16>(packed, src);
+    Cast<float, DT, ctHalf2Fp32Zero>(dst, packed, mask);
+}
+
+template <typename DT>
+__simd_callee__ inline void StoreSplitRow(__ubuf__ DT *dst, RegTensor<float> &src, MaskReg &mask)
+{
+    RegTensor<DT> packed;
+    Cast<DT, float, BWD_DHU_FP32_TO_DT_PACK<DT>>(packed, src, mask);
+    StoreAlign<DT, StoreDist::DIST_PACK_B32>(dst, packed, mask);
+}
+
+template <typename GT>
+__simd_vf__ inline void SplitGateRegbase(__ubuf__ float *gateFactor, __ubuf__ float *dvGateFactor,
+                                        __ubuf__ GT *gate, bool useExp2)
+{
+    constexpr float ln2 = 0.69314718055994530942f;
+    MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+    RegTensor<float> g;
+    if constexpr (std::is_same<GT, float>::value) {
+        LoadAlign(g, gate);
+    } else {
+        LoadSplitRow(g, gate, mask);
+    }
+    RegTensor<uint32_t> index;
+    RegTensor<float> last;
+    RegTensor<float> diff;
+    Duplicate(index, CV_TILE_ROWS - 1, mask);
+    Gather(last, g, index);
+    Sub(diff, last, g, mask);
+    if (useExp2) {
+        Muls(diff, diff, ln2, mask);
+        Muls(g, g, ln2, mask);
+    }
+    Exp(g, g, mask);
+    Exp(diff, diff, mask);
+    StoreAlign(gateFactor, g, mask);
+    StoreAlign(dvGateFactor, diff, mask);
+}
+
+template <typename DT>
+__simd_vf__ inline void SplitQgRegbase(__ubuf__ DT *dst, __ubuf__ DT *q, __ubuf__ float *gateFactor)
+{
+    MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+    RegTensor<float> factor;
+    RegTensor<float> lo;
+    RegTensor<float> hi;
+    for (uint16_t row = 0; row < CV_TILE_ROWS; ++row) {
+        const uint32_t offset = row * DhuArch92::VALUE_DIM;
+        LoadIn<float, true>(factor, gateFactor + row);
+        LoadSplitRow(lo, q + offset, mask);
+        LoadSplitRow(hi, q + offset + CV_TILE_ROWS, mask);
+        Mul(lo, lo, factor, mask);
+        Mul(hi, hi, factor, mask);
+        StoreSplitRow(dst + offset, lo, mask);
+        StoreSplitRow(dst + offset + CV_TILE_ROWS, hi, mask);
+    }
+}
+
+template <typename DT>
+__simd_vf__ inline void SplitDv2Regbase(__ubuf__ DT *dst, __ubuf__ DT *dvState, __ubuf__ DT *dv,
+                                       __ubuf__ float *dvGateFactor)
+{
+    MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+    RegTensor<float> factor;
+    RegTensor<float> value;
+    RegTensor<float> add;
+    for (uint16_t row = 0; row < CV_TILE_ROWS; ++row) {
+        const uint32_t offset = row * CV_TILE_ROWS;
+        LoadIn<float, true>(factor, dvGateFactor + row);
+        LoadSplitRow(value, dvState + offset, mask);
+        LoadSplitRow(add, dv + offset, mask);
+        Mul(value, value, factor, mask);
+        Add(value, value, add, mask);
+        StoreSplitRow(dst + offset, value, mask);
+    }
+}
+
+template <typename DT>
+__simd_vf__ inline void SplitStateUpdateRegbase(__ubuf__ float *state, __ubuf__ DT *termQ,
+                                               __ubuf__ DT *termW, __ubuf__ float *decay, float scale)
+{
+    MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+    RegTensor<float> factor;
+    RegTensor<float> current;
+    RegTensor<float> q;
+    RegTensor<float> w;
+    LoadIn<float, true>(factor, decay);
+    #pragma unroll 2
+    for (uint16_t row = 0; row < CV_TILE_ROWS; ++row) {
+        const uint32_t offset = row * CV_TILE_ROWS;
+        LoadAlign(current, state + offset);
+        LoadSplitRow(q, termQ + offset, mask);
+        LoadSplitRow(w, termW + offset, mask);
+        // Preserve the original FP32 order: (state * decay) + (termQ * scale - termW).
+        Mul(current, current, factor, mask);
+        Muls(q, q, scale, mask);
+        Sub(q, q, w, mask);
+        Add(current, current, q, mask);
+        StoreAlign(state + offset, current, mask);
+    }
+}
+
 template <typename DT, typename GT, int USE_GK>
 class ChunkGatedDeltaRuleBwdDhuVector {
 public:
@@ -330,8 +438,7 @@ public:
 
     __aicore__ inline void Process()
     {
-        constexpr uint32_t qgL1PaddedRows = 128;
-        constexpr uint32_t matrixTileBytes = qgL1PaddedRows * 128 * sizeof(DT);
+        constexpr uint32_t matrixTileBytes = QG_L1_PADDED_ROWS * 128 * sizeof(DT);
         constexpr uint32_t qgL1ScratchOffset = 4 * matrixTileBytes;
         AscendC::LocalTensor<uint8_t> l1Buffer(AscendC::TPosition::A1, 0, 512 * 1024);
         AscendC::LocalTensor<DT> qgL1Scratch[WORKSPACE_HEAD_STRIDE] = {
@@ -412,6 +519,14 @@ public:
                 GetChunkInfoBySeqChunk(chunkIndices_, *tiling_, seqInfo, chunkIdx, chunkInfo);
                 if (!chunkInfo.valid) {
                     continue;
+                }
+                if constexpr (std::is_same<DT, bfloat16_t>::value && USE_GK == 0 &&
+                              AscendC::VECTOR_REG_WIDTH == CV_TILE_ROWS * sizeof(float)) {
+                    if (localTermQ_ && vCols_ == CV_TILE_ROWS && chunkSize_ == CV_TILE_ROWS &&
+                        chunkInfo.chunkLen == CV_TILE_ROWS) {
+                        ProcessSplitChunks(task, seqInfo, chunkInfo, qgL1Scratch[0]);
+                        break;
+                    }
                 }
 
                 for (int64_t headOffset = 0; headOffset < headCnt; ++headOffset) {
@@ -518,9 +633,6 @@ public:
                     // MTE3 写同 pipe 保序。
                     DhuSetReady<DhuReadyFlag::Dh, PIPE_MTE3>();
 
-                    constexpr uint32_t c0Elems = 32 / sizeof(DT);
-                    AscendC::DataCopyEnhancedParams qgCopyEnhanced;
-                    qgCopyEnhanced.blockMode = AscendC::BlockMode::BLOCK_MODE_VECTOR;
                     uint32_t qgScratchSlot = static_cast<uint32_t>(headOffset);
                     bool produceQG = true;
                     if constexpr (USE_GK != 0) {
@@ -557,19 +669,7 @@ public:
                                 AscendC::Duplicate(outputBuf_[outputIdx][validElements], static_cast<DT>(0),
                                                    static_cast<uint32_t>((copyRows - curRows) * K_));
                             }
-                            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event_[outputIdx]);
-                            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event_[outputIdx]);
-                            const AscendC::DataCopyParams qgCopyParams{
-                                static_cast<uint16_t>(copyRows), 1,
-                                static_cast<uint16_t>(K_ / c0Elems - 1), 0};
-                            for (int64_t colOffset = 0; colOffset < K_; colOffset += c0Elems) {
-                                const int64_t l1Offset =
-                                    (colOffset / c0Elems) * qgL1PaddedRows * c0Elems + rowOffset * c0Elems;
-                                AscendC::DataCopy(qgL1[l1Offset], outputBuf_[outputIdx][colOffset],
-                                                  qgCopyParams, qgCopyEnhanced);
-                            }
-                            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent_[outputIdx]);
-                            curOutputPingPong_ = DhuNextSlot(curOutputPingPong_);
+                            CopyQgToL1(qgL1, rowOffset, copyRows);
                         }
                     }
                     // dvGateFactor 已在 stage1 头部与 gateFactor 一次 Load 合并产出
@@ -736,6 +836,146 @@ public:
 
 private:
     static constexpr uint32_t BUFFER_COUNT = DhuArch92::SLOT_COUNT;
+    static constexpr uint32_t QG_L1_PADDED_ROWS = 128;
+
+    __aicore__ inline void CopyQgToL1(AscendC::LocalTensor<DT> qgL1, int64_t rowOffset, int64_t copyRows)
+    {
+        const uint32_t outputIdx = curOutputPingPong_;
+        constexpr uint32_t c0Elems = 32 / sizeof(DT);
+        AscendC::DataCopyEnhancedParams qgCopyEnhanced;
+        qgCopyEnhanced.blockMode = AscendC::BlockMode::BLOCK_MODE_VECTOR;
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event_[outputIdx]);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event_[outputIdx]);
+        const AscendC::DataCopyParams qgCopyParams{
+            static_cast<uint16_t>(copyRows), 1,
+            static_cast<uint16_t>(K_ / c0Elems - 1), 0};
+        for (int64_t colOffset = 0; colOffset < K_; colOffset += c0Elems) {
+            const int64_t l1Offset =
+                (colOffset / c0Elems) * QG_L1_PADDED_ROWS * c0Elems + rowOffset * c0Elems;
+            AscendC::DataCopy(qgL1[l1Offset], outputBuf_[outputIdx][colOffset],
+                              qgCopyParams, qgCopyEnhanced);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent_[outputIdx]);
+        curOutputPingPong_ = DhuNextSlot(curOutputPingPong_);
+    }
+
+    struct SplitInputs {
+        uint32_t gateIdx;
+        uint32_t qIdx;
+        int64_t dvBase;
+    };
+
+    template <typename T>
+    __aicore__ inline __ubuf__ T *UbPtr(AscendC::LocalTensor<T> tensor)
+    {
+        return reinterpret_cast<__ubuf__ T *>(tensor.GetPhyAddr());
+    }
+
+    __aicore__ inline SplitInputs PrefetchSplitInputs(const DhuTask &task, const ChunkInfo &chunk)
+    {
+        const int64_t gateBase = (chunk.bIdx * HV_ + task.hvBase) * T_ + chunk.tokenStart;
+        const int64_t hq = task.hvBase / HRatio_;
+        const bool tokenMajor = tiling_->layout == GDN::DhuLayout::BSND;
+        const int64_t qBase = tokenMajor ? ((chunk.bIdx * T_ + chunk.tokenStart) * HK_ + hq) * K_
+                                         : ((chunk.bIdx * HK_ + hq) * T_ + chunk.tokenStart) * K_;
+        const uint32_t gateIdx = CopyInGateRows(gateGm_, gateInputBuf_[curGateInputPingPong_],
+                                                gateBase, CV_TILE_ROWS);
+        const uint32_t qIdx = CopyInRows(qGm_, qInputBuf_[curQInputPingPong_], qBase,
+                                         CV_TILE_ROWS * K_, tokenMajor ? HK_ * K_ : K_, K_);
+        return {gateIdx, qIdx, gateBase * V_ + task.vOffset};
+    }
+
+    __aicore__ inline void ProduceSplitQg(const SplitInputs &inputs, AscendC::LocalTensor<DT> qgL1)
+    {
+        AscendC::LocalTensor<float> gateFactor = gateFactorAllFp32_.template Get<float>();
+        AscendC::LocalTensor<float> dvGateFactor = dvGateFactorAllFp32_.template Get<float>();
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(gateMte2ToVEvent_);
+        AscendC::VF_CALL<SplitGateRegbase<GT>>(UbPtr(gateFactor), UbPtr(dvGateFactor),
+                                              UbPtr(gateInputBuf_[inputs.gateIdx]), tiling_->useExp2 != 0);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(gateVToMte2Event_);
+        AscendC::PipeBarrier<PIPE_V>();
+
+        const uint32_t outputIdx = curOutputPingPong_;
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(qMte2ToVEvent_[inputs.qIdx]);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent_[outputIdx]);
+        AscendC::VF_CALL<SplitQgRegbase<DT>>(UbPtr(outputBuf_[outputIdx]), UbPtr(qInputBuf_[inputs.qIdx]),
+                                            UbPtr(gateFactor));
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(qVToMte2Event_[inputs.qIdx]);
+        CopyQgToL1(qgL1, 0, CV_TILE_ROWS);
+        DhuSetReady<DhuReadyFlag::Qg, PIPE_MTE3>();
+    }
+
+    __aicore__ inline void ProduceSplitDv2(int64_t dvBase, uint32_t dvIdx)
+    {
+        constexpr uint32_t dvStateSlot = 0;
+        const uint32_t outputIdx = curOutputPingPong_;
+        DhuWaitReady<DhuReadyFlag::DvState, PIPE_MTE2>();
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(qMte2ToVEvent_[dvIdx]);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent_[outputIdx]);
+        AscendC::CrossCoreWaitFlag<0x4, PIPE_V>(dvStateSlot);
+        AscendC::VF_CALL<SplitDv2Regbase<DT>>(
+            UbPtr(outputBuf_[outputIdx]), UbPtr(matrixCvBuf_[dvStateSlot]), UbPtr(qInputBuf_[dvIdx]),
+            UbPtr(dvGateFactorAllFp32_.template Get<float>()));
+        AscendC::CrossCoreSetFlag<0x4, PIPE_V>(dvStateSlot);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(qVToMte2Event_[dvIdx]);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event_[outputIdx]);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event_[outputIdx]);
+        CopyOutValueRows(dv2Gm_, dvBase, outputBuf_[outputIdx], CV_TILE_ROWS * vCols_);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent_[outputIdx]);
+        curOutputPingPong_ = DhuNextSlot(outputIdx);
+        DhuSetReady<DhuReadyFlag::Dv2, PIPE_MTE3>();
+    }
+
+    __aicore__ inline void UpdateSplitState()
+    {
+        AscendC::LocalTensor<float> gateFactor = gateFactorAllFp32_.template Get<float>();
+        DhuWaitReady<DhuReadyFlag::TermW, PIPE_MTE2>();
+        // Slot 2 covers all K rows. Return each termW slot after its last VF read.
+        AscendC::CrossCoreWaitFlag<0x4, PIPE_V>(TERM_Q_SLOT);
+        constexpr uint32_t stateTiles = DhuArch92::VALUE_DIM / CV_TILE_ROWS;
+        static_assert(stateTiles == TERM_Q_SLOT, "termW slots must precede termQ");
+        const float scaleLocal = scale_;
+        for (uint32_t slot = 0; slot < stateTiles; ++slot) {
+            const uint32_t offset = slot * CV_TILE_ROWS * vCols_;
+            AscendC::CrossCoreWaitFlag<0x4, PIPE_V>(slot);
+            AscendC::VF_CALL<SplitStateUpdateRegbase<DT>>(
+                UbPtr(stateBuf_[0][offset]), UbPtr(matrixCvBuf_[TERM_Q_SLOT][offset]),
+                UbPtr(matrixCvBuf_[slot]), UbPtr(gateFactor) + CV_TILE_ROWS - 1, scaleLocal);
+            AscendC::CrossCoreSetFlag<0x4, PIPE_V>(slot);
+        }
+        AscendC::CrossCoreSetFlag<0x4, PIPE_V>(TERM_Q_SLOT);
+        AscendC::PipeBarrier<PIPE_V>();
+    }
+
+    // In reverse order only the first chunk can be short. The caller handles that tail separately.
+    __aicore__ inline void ProcessSplitChunks(const DhuTask &task, const SeqInfo &seqInfo, ChunkInfo &chunk,
+                                             AscendC::LocalTensor<DT> qgL1)
+    {
+        SplitInputs inputs = PrefetchSplitInputs(task, chunk);
+        int64_t idx = chunk.chunkIdx;
+        while (chunk.valid) {
+            // The full 128 x 64 pre-decay state fits in one 64 x 128 BF16 output slot.
+            const int64_t dhBase = DhOffset(chunk.bIdx, task.hvBase, chunk.outputChunkIdx) + task.vOffset;
+            CopyOutFp32Rows(dhGm_, stateBuf_[0], dhBase, K_ * vCols_);
+            DhuSetReady<DhuReadyFlag::Dh, PIPE_MTE3>();
+
+            const uint32_t dvIdx = CopyInRows(dvGm_, qInputBuf_[curQInputPingPong_], inputs.dvBase,
+                                              CV_TILE_ROWS * vCols_, V_, vCols_);
+            ProduceSplitQg(inputs, qgL1);
+            ProduceSplitDv2(inputs.dvBase, dvIdx);
+
+            // Only raw inputs advance. The current gate factors remain live until the state update.
+            chunk.valid = false;
+            while (--idx >= 0) {
+                GetChunkInfoBySeqChunk(chunkIndices_, *tiling_, seqInfo, idx, chunk);
+                if (chunk.valid) {
+                    inputs = PrefetchSplitInputs(task, chunk);
+                    break;
+                }
+            }
+            UpdateSplitState();
+        }
+    }
 
     __aicore__ inline void InitArch92Ub()
     {
