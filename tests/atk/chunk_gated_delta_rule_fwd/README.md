@@ -119,19 +119,6 @@ bash tests/atk/run_test_cpu.sh -op=chunk_gated_delta_rule_fwd -npu_device_id=0 -
 
 正式结论必须记录代码 commit、ATK/CANN 版本、SoC、实际加载的 OPP、case JSON 哈希和原始报告。
 
-## A5 上的 q_hat 导出回归
-
-在 Ascend 950 上使用相同的 BF16 输入重复执行 chunk64 前向。用独立 prepare 的结果逐元素检查
-`q_hat`，覆盖两组不等长序列、尾块和 GVA。两组用例各执行指定次数，任意一次不一致时脚本返回非零。
-
-单元测试在三段式路径每组检查 32768 次导出，另测头数比 17 和请求空序列最终状态时的融合回退。
-第二条命令可增加两组原始用例的重复次数。
-
-```bash
-python3 -m pytest -q tests/atk/chunk_gated_delta_rule_fwd/scripts/test_q_hat.py
-python3 tests/atk/chunk_gated_delta_rule_fwd/scripts/check_q_hat.py --repeats 65536
-```
-
 ## 十项返回接口回归
 
 历史测试文件名保留，当前内容验证 Stable 参数转发和实际输出契约；ACLNN 原型由共享 ABI 检查器验证。
