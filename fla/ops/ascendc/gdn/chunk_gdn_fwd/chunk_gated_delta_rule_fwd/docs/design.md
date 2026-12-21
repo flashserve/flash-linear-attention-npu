@@ -4,7 +4,7 @@
 
 ## 1. 目标
 
-本实现只覆盖 Ascend 950 / arch35 的 chunk64 融合路径：BF16 Q/K/V，FP32 gate/beta，
+本实现只覆盖 Ascend 950 / arch35 的 chunk64 融合路径：BF16 Q/K/V，FP32 或 BF16 gate/beta，
 `K=V=128`，`Hv/Hk` 为任意正整数，`a_log`/`dt_bias` 为空，`o` 连续；要求
 `useExp2=false`。Q/K L2Norm 和 beta sigmoid 可独立开关。关闭 L2Norm 时只执行 BF16 ND 到 NZ 的重排，关闭 sigmoid 时两个阶段均直接读取 beta。公开 ACLNN ABI 和
 Python 十元组返回不变；不匹配条件的调用保留 main 的 prepare/H/O 或 Phase6 分派。
@@ -54,22 +54,36 @@ host 根据输入 descriptor 和 shape/属性得到参数后调用
 并仅在 Q 为 BF16 且初态类型为 FP32 或 BF16 时选择 B30 路径（301）。
 Kernel 通过 `if constexpr` 在编译期选择实现，各实例沿用 MIX AIC 1:2 和原有 tiling 数据布局。
 
-tiling 选择 TilingKey 64，`blockDim = launchGroups`，`SetScheduleMode(1)`。workspace 布局固定为：
+Host 固定选择 TilingKey 64，使用 `blockDim = launchGroups`、`SetScheduleMode(1)`。
+AIC 共用一套调度，AIV 在进入 chain 循环前按 `td.gateBth` 选择门控读写方式。
+两种布局共用同一组环形缓冲。令 `P = launchGroups / 2`，`N = P * 16`。
 
-| 区域 | 起始 offset | 大小 | 内容 |
+| 区域 | 起始 offset（字节） | 字节数 | 布局 |
 | --- | --- | --- | --- |
-| APrime | 0 | `chunkCount*Hv*64*64*2` B | 每个 chunk/hv 的 BF16 NZ APrime |
-| normalized Q | `aPrimeBytes` | `chunkCount*Hk*64*128*2` B | 每个 chunk/hk 的 BF16 NZ QHat |
-| normalized K | `aPrimeBytes + normQBytes` | 同 normalized Q | 每个 chunk/hk 的 BF16 NZ KHat |
-| lib API | user workspace 末尾 | `GetLibApiWorkSpaceSize()` | 平台保留 |
+| APrime | 0 | M = N × 64 × 64 × 2 | BF16 NZ |
+| 内部 T | M | M | BF16 ND |
+| normalized Q | 2M | Q = N × 64 × 128 × 2 | BF16 NZ |
+| normalized K | 2M + Q | Q | BF16 NZ |
 
-`td.workspaceOffset = 0`，`td.normalizedQKOffset = aPrimeBytes`，
-`td.workspaceBytes = aPrimeBytes + 2*normQBytes`；总 workspace 再加平台保留大小。
-三个区域都是 8 KiB 对齐的整数倍，因此不需要额外 padding。APrime 和 normalized Q/K 的每个
-record 都按 global chunk 唯一，Producer 覆盖本地 UB/L1 slot 前不等待 Consumer ack。
-GVA 下同一 K 头对应多个连续的 V 头。每组首个 V 头负责将 normalized Q/K 写入共享 GM，
-其余 V 头仍执行本地 L1 上传和全局 K/Q 同步。链按 V 头递增分配，首个写入者与读取者处于
-同一轮或更早一轮，后续轮次复用已发布的记录。
+每对核占 768 KiB。内核工作区为 `P * 768 KiB` 加平台 lib API 保留量。
+`td.normalizedQKOffset = 2M`。每轮的链用 `chainIdx % P` 定位行，序列内的
+chunk 用 `chunk & 15` 定位列。T 和 APrime 的偶、奇列连续。公开 A 按原始 token
+偏移另写，不能用它保存会被覆盖的内部 T。
+
+同一轮中，共享 K 头的第一条活跃链发布 Q/K。跨轮切开一组 V 头时，新一轮重新发布。
+环中可容纳 8 个 pair，超过两个在途 generation 和流水预取距离。沿用各通道原有的
+全局握手，换轮时所有 AIV（含空闲核）排空后通过 flag 13 同步，避免跨轮覆盖。
+
+ACLNN 的连续输入输出路径为平台工作区、环形缓冲和门控转换共用一个 96 MiB 的固定预算。
+连续 BNSD/NTD 且 `B * T * Hv <= 2^21` 时，Host 将门控转为 FP32 BHT 连续存放。
+超过门控缓存容量或使用 BSND/TND 时，直接按 BTH 分块读取 g/beta，在 UB 中收拢各行，
+需要时按列写出 beta_eff 和 g_cumsum。序列优先的 QKV 按行搬运。按列读写时，单位矩阵只存
+8 行，每行 128 个 FP32，按列偏移选择当前 64 列，腾出 12 KiB 存放列搬运数据。
+两种布局均使用同一条 64 路由。模板参数 `Direct` 只控制 AIV 内部的读写和 UB 布局。直接读写 BTH 的代码放在独立的非内联函数中。
+
+连续的可选输出由内核直接写入，未请求的输出只保留占位符。用户输入、返回的 O、
+状态和显式请求的中间结果不计入工作区。外部非连续视图可能触发 Contiguous 或
+ViewCopy，ACLNN 始终以实际执行器需求为下限，不能截断已规划的临时内存。
 
 ### Stage 1：Producer AIV，preprocess、inverse 与 QKMask
 
@@ -96,7 +110,15 @@ APrime = QKMask(QKT)                     // BF16 NZ, 共享 gate ratio 和 causa
 ```
 
 forward substitution 在 64-lane Vector 上分八组、每组八行完成；前面已算出的 X 行从 UB 读取。
-`L` 只在构造时 clamp，QKMask 使用的共享 ratio 不 clamp。T 是内部结果，不是公开输出。
+`L` 只在构造时 clamp，QKMask 使用的共享 ratio 不 clamp。内部 T 和公开 A 的存储地址独立。
+
+Producer 用向量比较和选择构造求逆所需的单位矩阵，保持与门控布局相对应的完整或压缩存储。
+Q/K 归一化交错执行相邻两行的归约、开方和除法，行内计算次序不变。
+Producer 将门控范围归约结果交给标量流水后，先发射 Q 归一化和 NZ 搬运，
+再读取范围并决定是否走 energy ratio 快速路径。QHat 导出需要额外的 V→MTE3
+事件，确保 NZ→ND 转换完成。门控槽内偏移 384 至 447 的 64 个 FP32 保存
+取负后的 beta，供前代求解使用，原始 beta_eff 仍可独立导出。每组八行按列依次
+更新后续行，保持每个目标行的累加顺序。
 
 Buffer 生命周期：
 

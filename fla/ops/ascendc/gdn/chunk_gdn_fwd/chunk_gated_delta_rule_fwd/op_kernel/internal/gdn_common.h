@@ -76,6 +76,8 @@ constexpr uint16_t kAiv1FlagOffset = 16;
 constexpr AscendC::FixpipeConfig kFixUbNz2Nd = {AscendC::CO2Layout::ROW_MAJOR, true};
 
 struct ChainLoc {
+    uint32_t matrixBase;
+    uint32_t normBase;
     int64_t batch;
     int64_t seq;
     int64_t hv;

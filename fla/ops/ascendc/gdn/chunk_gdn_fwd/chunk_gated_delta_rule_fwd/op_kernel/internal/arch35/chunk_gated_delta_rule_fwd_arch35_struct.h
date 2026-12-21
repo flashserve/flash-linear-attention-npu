@@ -12,6 +12,9 @@ namespace ChunkGatedDeltaRuleFwdChunk64 {
 
 // Host/device contract for the chunk64 two-group implementation. Field order
 // and alignment are part of the serialized internal tiling ABI.
+constexpr uint32_t kRingChunks = 16;
+static_assert((kRingChunks & (kRingChunks - 1)) == 0 && kRingChunks >= 16);
+
 struct FusedTilingData {
     int64_t batch;
     int64_t sequenceCount;
@@ -36,7 +39,10 @@ struct FusedTilingData {
     uint32_t varlen;
     uint32_t hasALog;
     uint32_t hasDtBias;
-    uint32_t reserved;
+    uint8_t gateBth;
+    uint8_t sequenceMajor;
+    uint8_t gateBf16;
+    uint8_t betaBf16;
     uint32_t writeH;
     uint32_t useQkL2norm;
     uint32_t writeQHat;
