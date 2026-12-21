@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "kernel_operator.h"
 #include "lib/matmul_intf.h"
+#include "vdn_forward_tiling_key.h"
 #include "vdn_forward_scan.h"
 #include "vdn_forward_readout.h"
 #include "vdn_forward_prelude.h"
@@ -8,37 +9,42 @@
 
 using namespace AscendC;
 
-__aicore__ inline void PanelFeatures(Addresses g, int height, int width, bool keepQuery)
+// The Cube convolution overlaps temporal filtering and Gram A construction.
+// Publish Gram B before the vector workers convert it to FP32.
+__aicore__ inline void CubeConvFeatures(Addresses g, int height, int width, bool keepQuery)
 {
-    // Keep the double-buffered 5HD path within the 910B L1 budget.
-    const bool cube = g.conv && g.p[ConvOffsets] != nullptr;
-    if (cube) {
-        Front::ConvPipeline(g, height, width);
+    Front::ConvPipeline(g, height, width);
 #if defined(__DAV_CUBE__)
-        Front::GramBProduct(g);
+    Front::GramBProduct(g);
 #else
-        if (keepQuery)
-            Front::QueryFeatures(g, 0, g.f / 2);
-        Front::InitVideo(g);
-#endif
-        SyncAll<false>();
-#if defined(__DAV_VEC__)
-        Front::CastB(g);
-#endif
-        SyncAll<false>();
-        return;
+    if (keepQuery) {
+        Front::QueryFeatures(g, 0, g.f / 2);
     }
+    Front::InitVideo(g);
+#endif
+    SyncAll<false>();
+#if defined(__DAV_VEC__)
+    Front::CastB(g);
+#endif
+    SyncAll<false>();
+}
+
+// Vector convolution and already projected K/V share the same Gram pipeline.
+__aicore__ inline void VectorFeatures(Addresses g, int height, int width, bool keepQuery)
+{
 #if defined(__DAV_VEC__)
     if (g.conv) {
-        for (int v = 0; v < 2; ++v) {
-            VdnVectorConv::Prepare(g, v, height, width);
+        for (int value = 0; value < 2; ++value) {
+            VdnVectorConv::Prepare(g, value, height, width);
             SyncAll<true>();
-            Front::Temporal(g, v, 0, g.f);
+            Front::Temporal(g, value, 0, g.f);
             SyncAll<true>();
         }
-    } else
+    } else {
         VdnVector::ProjectedKV(g.p[K], g.p[V], g.p[Beta], g.p[Key], g.p[Value], g.f, g.h, g.tokens);
+    }
 #endif
+    // Gram B consumes the BF16 keys while the vector cores make FP32 keys for Gram A.
     SyncAll<false>();
 #if defined(__DAV_VEC__)
     Front::CastKeys(g, g.tokens);
@@ -49,8 +55,9 @@ __aicore__ inline void PanelFeatures(Addresses g, int height, int width, bool ke
 #if defined(__DAV_CUBE__)
     Front::GramAProduct(g);
 #else
-    if (keepQuery)
+    if (keepQuery) {
         Front::QueryFeatures(g, 0, g.f / 2);
+    }
     Front::CastB(g);
 #endif
     SyncAll<false>();
@@ -60,6 +67,7 @@ __aicore__ inline void PanelFeatures(Addresses g, int height, int width, bool ke
     SyncAll<false>();
 }
 
+template <int HeadDim>
 __aicore__ inline void RunVdnForward(Addresses g, int height, int width, int tile)
 {
     Prelude::Run(g);
@@ -87,12 +95,16 @@ __aicore__ inline void RunVdnForward(Addresses g, int height, int width, int til
         t.p[Trans] += job * 16384 * 4;
         t.p[Prefix] += job * 16384 * 4;
         t.p[Suffix] += job * 16384 * 4;
-        PanelFeatures(t, height, width, keepQuery);
+        if (g.p[ConvOffsets] != nullptr) {
+            CubeConvFeatures(t, height, width, keepQuery);
+        } else {
+            VectorFeatures(t, height, width, keepQuery);
+        }
         Vdn::FactorTile(t);
     }
 #if defined(__DAV_CUBE__)
     VdnScanTilingData scan{g.f, g.h};
-    Vdn::Scan<128>((__gm__ float *)g.p[Trans], (__gm__ float *)g.p[Prefix], (__gm__ float *)g.p[Suffix], scan);
+    Vdn::Scan<HeadDim>((__gm__ float *)g.p[Trans], (__gm__ float *)g.p[Prefix], (__gm__ float *)g.p[Suffix], scan);
 #else
     if (keepQuery)
         Front::QueryFeatures(g, g.f / 2, g.f - g.f / 2);
@@ -129,16 +141,15 @@ __aicore__ inline void RunVdnForward(Addresses g, int height, int width, int til
     }
 }
 
-extern "C" __global__ __aicore__ void vdn_forward(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR beta, GM_ADDR bounds,
-                                                  GM_ADDR frameMean, GM_ADDR downWeight, GM_ADDR upWeight,
-                                                  GM_ADDR dtBias, GM_ADDR aLog, GM_ADDR textK, GM_ADDR textV,
-                                                  GM_ADDR textBeta, GM_ADDR kSpatial, GM_ADDR kTemporal,
-                                                  GM_ADDR vSpatial, GM_ADDR vTemporal, GM_ADDR out, GM_ADDR workspace,
-                                                  GM_ADDR tiling)
+template <int HEAD_DIM>
+__global__ __aicore__ void vdn_forward(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR beta, GM_ADDR bounds, GM_ADDR frameMean,
+                                       GM_ADDR downWeight, GM_ADDR upWeight, GM_ADDR dtBias, GM_ADDR aLog,
+                                       GM_ADDR textK, GM_ADDR textV, GM_ADDR textBeta, GM_ADDR kSpatial,
+                                       GM_ADDR kTemporal, GM_ADDR vSpatial, GM_ADDR vTemporal, GM_ADDR out,
+                                       GM_ADDR workspace, GM_ADDR tiling)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    REGISTER_TILING_DEFAULT(VdnForwardTilingData);
-    GET_TILING_DATA_WITH_STRUCT(VdnForwardTilingData, td, tiling);
+    GET_TILING_DATA(td, tiling);
     GM_ADDR scratch = AscendC::GetUserWorkspace(workspace);
     Addresses g{};
     g.p[Q] = q;
@@ -183,5 +194,5 @@ extern "C" __global__ __aicore__ void vdn_forward(GM_ADDR q, GM_ADDR k, GM_ADDR 
     g.span = td.tile;
     g.twiceScale = td.twiceScale;
     g.negativeScaleSquared = td.negativeScaleSquared;
-    RunVdnForward(g, td.gridH, td.gridW, td.tile);
+    RunVdnForward<HEAD_DIM>(g, td.gridH, td.gridW, td.tile);
 }

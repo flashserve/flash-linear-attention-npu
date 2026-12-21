@@ -88,7 +88,7 @@ def vdn_forward_from_features(
     frame_tile=None,
     value_first=False,
 ):
-    """Compute the out-of-window VDN readout in one mixed AIC/AIV kernel on 910B.
+    """Compute the out-of-window VDN readout in one mixed AIC/AIV kernel on 910B or 910C.
 
     F is the frame count (1 to 1024), H the local head count (1 to 64),
     S the positive token count per frame, and W the frame-mean width
@@ -161,12 +161,10 @@ def vdn_forward_from_features(
         raise ValueError("VDN text length must be <= 65536")
 
     grid, weights = _validate_video(q, k, v, beta, bounds, short_conv, frame_size)
-    if "910B" not in torch.npu.get_device_name(q.device):
-        raise RuntimeError("VDN requires an Ascend 910B device")
+    if not torch.npu.get_device_name(q.device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93")):
+        raise RuntimeError("VDN requires an Ascend 910B or 910C device")
     if torch.npu.matmul.allow_hf32 or torch.npu.conv.allow_hf32:
         raise ValueError("the FP32 VDN frontend requires HF32 disabled")
-
-    import torch_npu
 
     with torch.npu.device(q.device), torch.autocast(device_type=q.device.type, enabled=False):
         if torch.npu.is_current_stream_capturing():
@@ -180,11 +178,6 @@ def vdn_forward_from_features(
                 raise ValueError("text K/V require aligned rows and all text strides must fit signed 32-bit offsets")
         else:
             tk = tv = tb = None
-        operands = [q, k, v, beta, *inputs, *(w for pair in weights.values() for w in pair)]
-        if length:
-            operands.extend((tk, tv, tb))
-        if any(torch_npu.get_npu_format(t) not in (0, 2) or t.is_neg() or t.is_conj() for t in operands):
-            raise ValueError("VDN frontend inputs require base NPU format without lazy negative or conjugate views")
         if not all(t.is_contiguous() for t in inputs) or any(
             t.data_ptr() % 32 for t in (frame_mean, down_weight, up_weight, dt_bias)
         ):

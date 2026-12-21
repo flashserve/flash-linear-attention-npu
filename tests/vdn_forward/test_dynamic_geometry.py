@@ -107,6 +107,42 @@ class TestDynamicGeometry(unittest.TestCase):
                 check(self.call_dynamic(*args, **kwargs), gold)
 
     @torch.inference_mode()
+    def test_packed_frame_slices(self):
+        args, kwargs, gold = projected_case(5, 3, (3, 7), 11, self.device)
+        sliced = []
+        for tensor in args[:3]:
+            # A frame slice has a nonzero storage offset before the model's H/S transpose.
+            packed = tensor.transpose(1, 2)
+            storage = torch.cat((packed[:1], packed), dim=0)
+            view = storage[1:].transpose(1, 2)
+            self.assertGreater(view.storage_offset(), 0)
+            sliced.append(view)
+        actual = self.call_dynamic(*sliced, *args[3:], **kwargs)
+        check(actual, gold)
+        self.assertTrue(actual.is_contiguous())
+        reference = self.call_dynamic(*args, **kwargs)
+        self.assertTrue(torch.equal(actual.cpu().view(torch.int16), reference.cpu().view(torch.int16)))
+
+    @torch.inference_mode()
+    def test_incomplete_optional_groups(self):
+        from fla_npu.ops.ascendc import npu_vdn_forward
+
+        args, kwargs, _ = projected_case(3, 2, (3, 5), 7, self.device)
+        required = (*args[:4], args[4].to(self.device))
+        projection = {name: kwargs[name] for name in ("frame_mean", "down_weight", "up_weight", "dt_bias", "a_log")}
+        conv = kwargs["short_conv"]
+        groups = (
+            dict(text_k=kwargs["text_k"], text_v=kwargs["text_v"], text_beta=kwargs["text_beta"].T),
+            dict(k_spatial=conv["k"][0], k_temporal=conv["k"][1], v_spatial=conv["v"][0], v_temporal=conv["v"][1]),
+        )
+        for group in groups:
+            for name, tensor in group.items():
+                for partial in ({name: tensor}, {k: v for k, v in group.items() if k != name}):
+                    with self.subTest(present=list(partial)):
+                        with self.assertRaisesRegex((RuntimeError, ValueError), "together"):
+                            npu_vdn_forward(*required, **projection, **partial, grid_h=3, grid_w=5)
+
+    @torch.inference_mode()
     def test_rejects_invalid_inputs(self):
         from fla_npu.ops.vdn import vdn_forward_from_features
 

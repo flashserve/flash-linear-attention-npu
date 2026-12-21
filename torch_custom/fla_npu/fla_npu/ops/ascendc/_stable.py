@@ -2296,8 +2296,18 @@ def npu_vdn_forward(
     of zero lets the host tiler select the panel size.
     """
     import torch
+    import torch_npu
 
+    inputs = (q, k, v, beta, bounds, frame_mean, down_weight, up_weight, dt_bias,
+              a_log, text_k, text_v, text_beta, k_spatial, k_temporal, v_spatial, v_temporal)
+    if q.device.type != "npu" or any(t.device != q.device for t in inputs if t is not None):
+        raise ValueError("VDN requires all inputs on the same NPU")
     with torch.npu.device(q.device):
+        # The Stable ABI sees ND descriptors. Check the actual format before
+        # dispatch, including calls made directly through npu_vdn_forward.
+        if any(torch_npu.get_npu_format(t) not in (0, 2) or t.is_neg() or t.is_conj()
+               for t in inputs if t is not None):
+            raise ValueError("VDN inputs require base NPU format without lazy negative or conjugate views")
         return _op("npu_vdn_forward")(
             q, k, v, beta, bounds, frame_mean, down_weight, up_weight, dt_bias,
             a_log, text_k, text_v, text_beta, k_spatial, k_temporal, v_spatial,

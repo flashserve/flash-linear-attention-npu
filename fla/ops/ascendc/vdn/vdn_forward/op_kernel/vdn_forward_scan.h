@@ -194,8 +194,12 @@ __aicore__ inline void LogPrefix(Addresses g)
             unsigned channel = j * lanes;
             auto sum = local, partial = local[lanes];
             auto rows = local[4 * lanes];
-            // Keep the reference FP32 cumsum grouping on both hardware configurations.
-            const uint32_t groups = frames < workers ? frames : workers;
+            // A reduced core quota may leave too many frames per worker.
+            // Bound each group by the space remaining after the scratch rows.
+            constexpr unsigned maxRows = (vectorTile * 3 - 4 * lanes) / lanes;
+            const unsigned minGroups = (frames + maxRows - 1) / maxRows;
+            const unsigned target = workers < minGroups ? minGroups : workers;
+            const unsigned groups = frames < target ? frames : target;
             Duplicate(sum, 0.f, lanes);
             for (int g = 0; g < groups; ++g) {
                 int size = frames / groups + (g < frames % groups);

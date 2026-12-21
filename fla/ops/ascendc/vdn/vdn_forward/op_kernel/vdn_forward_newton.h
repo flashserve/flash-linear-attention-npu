@@ -322,19 +322,14 @@ __aicore__ inline void TransposeQuadrant(const LocalTensor<float> &dst, const Lo
     }
 }
 
-// Each group of four AIVs owns a 128x128 matrix. Both supported launch
-// configurations have a whole number of groups, so a worker always processes
-// the same quadrant. Text uses a separate scaled identity as its initial iterate.
-__aicore__ inline void Init(GM_ADDR gram, GM_ADDR system, GM_ADDR first, GM_ADDR eye, int matrices, float twiceScale,
-                            float negativeScaleSquared)
+// Workers assigned to one quadrant stride through matrices independently.
+__aicore__ inline void InitQuadrant(int quadrant, int firstMatrix, int groups, GM_ADDR gram, GM_ADDR system,
+                                    GM_ADDR first, GM_ADDR eye, int matrices, float twiceScale,
+                                    float negativeScaleSquared)
 {
     constexpr int dim = 128, side = dim / 2, elements = side * side;
-    const int worker = GetBlockIdx();
-    const int groups = GetBlockNum() * GetSubBlockNum() / 4;
-    if (worker / 4 >= matrices)
-        return;
-    const int row = (worker / 2 % 2) * side;
-    const int col = (worker % 2) * side;
+    const int row = (quadrant / 2) * side;
+    const int col = (quadrant % 2) * side;
     const int tile = row * dim + col, mirror = col * dim + row;
     const DataCopyParams load{side, side / 8, (dim - side) / 8, 0};
     const DataCopyParams store{side, side / 8, 0, (dim - side) / 8};
@@ -363,7 +358,7 @@ __aicore__ inline void Init(GM_ADDR gram, GM_ADDR system, GM_ADDR first, GM_ADDR
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
     int bank = 0;
-    for (int j = worker / 4; j < matrices; j += groups) {
+    for (int j = firstMatrix; j < matrices; j += groups) {
         const int64_t base = int64_t(j) * dim * dim;
         auto m = ub[(3 + 2 * bank) * elements];
         auto x = ub[(4 + 2 * bank) * elements];
@@ -406,6 +401,24 @@ __aicore__ inline void Init(GM_ADDR gram, GM_ADDR system, GM_ADDR first, GM_ADDR
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
     PipeBarrier<PIPE_ALL>();
+}
+
+__aicore__ inline void Init(GM_ADDR gram, GM_ADDR system, GM_ADDR first, GM_ADDR eye, int matrices, float twiceScale,
+                            float negativeScaleSquared)
+{
+    const int worker = GetBlockIdx();
+    const int workers = GetBlockNum() * GetSubBlockNum();
+    const int firstMatrix = worker / 4;
+    if (firstMatrix >= matrices) {
+        return;
+    }
+    // Each full group owns four quadrants. With fewer than four AIVs a
+    // worker finishes its first quadrant before reusing UB for the next.
+    const int lanes = workers < 4 ? workers : 4;
+    for (int q = worker % lanes; q < 4; q += lanes) {
+        const int groups = (workers + lanes - 1 - q % lanes) / lanes;
+        InitQuadrant(q, firstMatrix, groups, gram, system, first, eye, matrices, twiceScale, negativeScaleSquared);
+    }
 }
 } // namespace VdnNewton
 #endif

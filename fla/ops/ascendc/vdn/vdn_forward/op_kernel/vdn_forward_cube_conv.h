@@ -53,16 +53,19 @@ __aicore__ inline void ConvolvePlane(__cbuf__ bfloat16_t *plane, __cb__ bfloat16
     }
 }
 
-// NC1HWC0 in and out. Four channel partitions share five or six frame
-// partitions. One L0B filter stays resident across its entire frame range.
+// Each channel partition strides through frames with the workers assigned to it.
+// The last, partial group contributes only to the partitions it actually owns.
 __aicore__ inline void Spatial(__gm__ bfloat16_t *input, __gm__ bfloat16_t *filter, __gm__ bfloat16_t *output,
                                int count, int heads, int height, int width)
 {
     const int tokens = height * width;
     const int groups = heads * 8;
     const int id = AscendC::GetBlockIdx();
-    const int frameGroups = AscendC::GetBlockNum() / 4;
-    const int frameStart = id / 4;
+    const int cores = AscendC::GetBlockNum();
+    const int partitions = cores < 4 ? cores : 4;
+    const int lane = id % partitions;
+    const int frameGroups = (cores + partitions - 1 - lane) / partitions;
+    const int frameStart = id / partitions;
     if (frameStart >= count)
         return;
     auto *planes = (__cbuf__ bfloat16_t *)get_imm(0);
@@ -80,7 +83,7 @@ __aicore__ inline void Spatial(__gm__ bfloat16_t *input, __gm__ bfloat16_t *filt
         set_flag(PIPE_FIX, PIPE_M, i);
     }
     int nextFilter = 0, nextPlane = 0, nextPatch = 0, nextResult = 0;
-    for (int group = id % 4; group < groups; group += 4) {
+    for (int group = lane; group < groups; group += partitions) {
         auto *weights = filters + nextFilter * FilterBank;
         wait_flag(PIPE_M, PIPE_MTE2, nextFilter);
         load_gm_to_cb(weights, filter + group * Taps * Channels * Channels, 0, Taps, 1, 0, 0, inc);

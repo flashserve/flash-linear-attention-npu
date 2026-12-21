@@ -14,8 +14,8 @@ class TestVDNForward(unittest.TestCase):
         from fla_npu.ops.vdn import vdn_forward_from_features
 
         device = torch.device("npu", int(os.environ.get("TEST_DEVICE_ID", 0)))
-        if "910B" not in torch.npu.get_device_name(device):
-            self.skipTest("requires Ascend 910B")
+        if not torch.npu.get_device_name(device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93")):
+            self.skipTest("requires Ascend 910B or 910C")
         for backend in (torch.npu.matmul, torch.npu.conv):
             self.addCleanup(setattr, backend, "allow_hf32", backend.allow_hf32)
             backend.allow_hf32 = False

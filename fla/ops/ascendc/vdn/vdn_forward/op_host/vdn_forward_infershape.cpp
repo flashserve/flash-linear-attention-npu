@@ -12,7 +12,13 @@ static ge::graphStatus InferShapeVdnForward(gert::InferShapeContext *context)
     auto *out = context->GetOutputShape(0);
     OP_CHECK_NULL_WITH_CONTEXT(context, q);
     OP_CHECK_NULL_WITH_CONTEXT(context, out);
+    if (q->GetDimNum() != 4) {
+        return ge::GRAPH_FAILED;
+    }
+    // The Inner API receives packed FSHD and returns contiguous FHSD.
     *out = *q;
+    out->SetDim(1, q->GetDim(2));
+    out->SetDim(2, q->GetDim(1));
     return ge::GRAPH_SUCCESS;
 }
 

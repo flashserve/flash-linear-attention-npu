@@ -2,7 +2,7 @@
 #ifndef FLA_NPU_VDN_FORWARD_FEATURES_H
 #define FLA_NPU_VDN_FORWARD_FEATURES_H
 
-#include "vdn_forward_tiling_data.h"
+#include "vdn_forward_buffers.h"
 #include "vdn_forward_cube_conv.h"
 #include "vdn_forward_math.h"
 #include "vdn_forward_vector.h"
@@ -50,10 +50,18 @@ __aicore__ inline void InitGatherOffsets(GM_ADDR dst)
             }
             ub.SetValue(i, offset);
         }
-        PipeBarrier<PIPE_ALL>();
+        // Only the scalar producer and the outgoing DMA share this buffer.
+        SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
         DataCopy(table[start], ub, count);
-        PipeBarrier<PIPE_ALL>();
+        SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
     }
+    // SeedBanks reuses UB offset zero on both the vector and MTE2 pipelines.
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
 }
 
 __aicore__ inline void Pack(GM_ADDR src, GM_ADDR packed, GM_ADDR tables, int frames, int heads, int S)
@@ -276,7 +284,7 @@ __aicore__ inline void GramBProduct(Addresses g)
 // becomes consumable as soon as its final right neighbour is published.
 __aicore__ inline void ConvPipeline(Addresses g, int height, int width)
 {
-    const int groups = GetBlockNum() / 4;
+    const int groups = (GetBlockNum() + 3) / 4;
     const int half = ((g.span / 2 + groups / 2) / groups) * groups;
     const int split = half > 0 && half < g.span ? half : g.span;
     const int ready = split == g.span ? g.f : split - g.left - 2;
