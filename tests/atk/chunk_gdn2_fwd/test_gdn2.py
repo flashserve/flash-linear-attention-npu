@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from reference import reference
+from reference import reference, reference_fp64
 
 torch_npu = pytest.importorskip("torch_npu")
 from fla_npu.ops.ascendc import npu_chunk_gdn2_fwd as gdn2
@@ -84,26 +84,6 @@ def test_forward(i):
         compare(y, ref)
 
 
-@pytest.mark.parametrize("i", range(20))
-@pytest.mark.parametrize("cache", [False, True])
-def test_backward(i, cache):
-    packed = bool((i + i // 4) % 2)
-    xs, cu, opts = inputs(i, WIDTHS[i % 10], TYPES[i // 4], packed, 32 if i % 3 else 64)
-    cpu = [x.requires_grad_() if x is not None else None for x in xs]
-    npu = [x.detach().npu().requires_grad_() if x is not None else None for x in xs]
-    out, ht, _ = invoke(reference, cpu, cu, **opts)
-    grad, dht = torch.randn_like(out) * .1, torch.randn_like(ht) * .1
-    torch.autograd.backward((out, ht), (grad, dht))
-    result, final, h = invoke(gdn2, npu, cu.npu() if packed else None, disable_recompute=cache, **opts)
-    assert h is None
-    torch.autograd.backward((result, final), (grad.npu(), dht.npu()))
-    for index, (a, b) in enumerate(zip(npu, cpu)):
-        if a is not None:
-            compare(a.grad, b.grad)
-            if packed and index < 6:
-                assert torch.count_nonzero(a.grad[:, 68:]).item() == 0
-
-
 @torch.inference_mode()
 def test_boundary_cases():
     for length in (1, 15, 63, 64, 65, 70, 100, 128, 160, 256):
@@ -150,21 +130,17 @@ def test_prefix(cache):
         o, ht, h = gdn2(*npu, chunk_size=32, use_bw_sigmoid_in_kernel=True, allow_neg_eigval=True,
                         use_qk_l2norm_in_kernel=True, disable_recompute=cache)
         assert ht is None and h is None
-        o[:, :prefix].sum().backward()
-        for leaf in npu:
-            assert leaf.grad[:, prefix:].count_nonzero().item() == 0
-        return [o[:, :prefix].cpu(), *(x.grad[:, :prefix].cpu() for x in npu)]
+        return o[:, :prefix].detach().cpu()
 
     expected = evaluate(data)
     for z in data:
         z[:, prefix:] *= .25
-    for a, b in zip(evaluate(data), expected):
-        compare(a, b)
+    compare(evaluate(data), expected)
 
 
 def test_validation():
     x = torch.ones(1, 3, 1, 32).npu()
-    for bad in (dict(metadata=x), dict(seqused=x), dict(layout="TND"), dict(chunk_size=16),
+    for bad in (dict(metadata=x), dict(seqused=x), dict(disable_recompute=1), dict(layout="TND"), dict(chunk_size=16),
                 dict(use_gate_in_kernel=True), dict(use_bw_sigmoid_in_kernel=1), dict(scale=float("inf")),
                 dict(use_gate_in_kernel=True, safe_gate=True, lower_bound=-7.), dict(A_log=x),
                 dict(initial_state=x), dict(cu_seqlens_cpu=torch.tensor([0, 3])),
@@ -174,28 +150,40 @@ def test_validation():
             gdn2(*([x] * 6), **bad)
     with torch.inference_mode(), pytest.raises(ValueError):
         gdn2(*([x] * 6), return_intermediate_states=True, disable_recompute=True)
+    with torch.inference_mode():
+        out, ht, h = gdn2(*([x] * 6), disable_recompute=True)
+        assert out.grad_fn is None and ht is None and h is None
+
+
+def check_forward_cache(xs, cu, opts, cache):
+    npu = [x.npu() if x is not None else None for x in xs]
+    npu[0].requires_grad_()
+    with torch.inference_mode():
+        expected, ht, history = invoke(reference_fp64, xs, cu, return_intermediate_states=True, **opts)
+    offsets = cu.npu() if cu is not None else None
+    out, final, h = invoke(gdn2, npu, offsets, disable_recompute=cache, **opts)
+    assert h is None
+    valid = int(cu[-1]) if cu is not None else out.shape[1]
+    compare(out[:, :valid].detach(), expected[:, :valid].to(xs[2].dtype))
+    if ht is None:
+        assert final is None
+    else:
+        compare(final.detach(), ht.float())
+    states = [t for t in out.grad_fn.saved_tensors if t is not None and t.ndim == 5]
+    if cache:
+        assert len(states) == 1 and states[0].device == out.device
+        compare(states[0], history.float())
+    else:
+        assert not states
 
 
 @pytest.mark.parametrize("chunk", [32, 64])
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("cache", [False, True])
 @pytest.mark.parametrize("width", WIDTHS)
-def test_panel_training(chunk, packed, cache, width):
+def test_forward_cache(chunk, packed, cache, width):
     xs, cu, opts = inputs(7, width, TYPES[1], packed, chunk)
-    # A bounded gate with both internal activations and nonzero VK state.
-    cpu = [x.requires_grad_() for x in xs]
-    npu = [x.detach().npu().requires_grad_() for x in xs]
-    expected, ht, _ = invoke(reference, cpu, cu, **opts)
-    out, final, _ = invoke(gdn2, npu, cu.npu() if packed else None, disable_recompute=cache, **opts)
-    grad = torch.randn_like(expected) * .1
-    dht = torch.randn_like(ht) * .1
-    torch.autograd.backward((expected, ht), (grad, dht))
-    torch.autograd.backward((out, final), (grad.npu(), dht.npu()))
-    valid = 68 if packed else out.shape[1]
-    compare(out[:, :valid], expected[:, :valid])
-    compare(final, ht)
-    for a, b in zip(cpu, npu):
-        compare(b.grad, a.grad)
+    check_forward_cache(xs, cu, opts, cache)
 
 
 @torch.inference_mode()
@@ -220,52 +208,35 @@ def test_attribute_cache():
 
 
 @pytest.mark.parametrize("cache", [False, True])
-def test_training_without_public_states(cache):
+def test_cache_without_public_states(cache):
     # KV checkpoints must keep their layout even without h0 and ht.
-    xs, cu, opts = inputs(7, (128, 128), TYPES[1], False, 32)
+    xs, cu, opts = inputs(7, (128, 64), TYPES[1], False, 32)
     xs[6] = None
     opts.update(state_v_first=False, output_final_state=False)
-    cpu = [x.requires_grad_() if x is not None else None for x in xs]
-    npu = [x.detach().npu().requires_grad_() if x is not None else None for x in xs]
-    ref, _, _ = invoke(reference, cpu, cu, **opts)
-    out, ht, h = invoke(gdn2, npu, cu, disable_recompute=cache, **opts)
-    assert ht is None and h is None
-    grad = torch.randn_like(ref) * .1
-    ref.backward(grad)
-    out.backward(grad.npu())
-    for a, b in zip(cpu, npu):
-        if a is not None:
-            compare(b.grad, a.grad)
+    check_forward_cache(xs, cu, opts, cache)
 
 
 @pytest.mark.parametrize("negative", [False, True])
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("cache", [False, True])
 def test_explicit_dual_gate(negative, packed, cache):
-    """Compare raw logits to a differentiable, external pair of sigmoid operations."""
+    """Compare raw logits to explicit sigmoid operations."""
     xs, cu, opts = inputs(7, (64, 128), TYPES[0], packed, 32 if packed else 64)
     opts["allow_neg_eigval"] = negative
     valid = 68 if packed else xs[0].shape[1]
-    # Keep unused logits finite for the external sigmoid's own backward.
     for t in xs[4:6]:
         t[:, 0] = 0
-        t[:, valid:] = 0
-    cpu = [x.requires_grad_() for x in xs]
-    npu = [x.detach().npu().requires_grad_() for x in xs]
-    external = cpu.copy()
-    external[4] = cpu[4].sigmoid() * (2 if negative else 1)
-    external[5] = cpu[5].sigmoid()
+    npu = [x.npu() for x in xs]
+    npu[0].requires_grad_()
+    external = xs.copy()
+    external[4] = xs[4].sigmoid() * (2 if negative else 1)
+    external[5] = xs[5].sigmoid()
     explicit = dict(opts, use_bw_sigmoid_in_kernel=False)
     expected, ht, _ = invoke(reference, external, cu, **explicit)
     offsets = cu.npu() if packed else None
     out, final, _ = invoke(gdn2, npu, offsets, disable_recompute=cache, **opts)
-    grad, dht = torch.randn_like(expected) * .1, torch.randn_like(ht) * .1
-    torch.autograd.backward((expected, ht), (grad, dht))
-    torch.autograd.backward((out, final), (grad.npu(), dht.npu()))
-    compare(out[:, :valid], expected[:, :valid])
-    compare(final, ht)
-    for a, b in zip(npu, cpu):
-        compare(a.grad, b.grad)
+    compare(out[:, :valid].detach(), expected[:, :valid])
+    compare(final.detach(), ht)
     with torch.inference_mode():
         _, _, history = invoke(gdn2, npu, offsets, return_intermediate_states=True, **opts)
         _, _, gold = invoke(reference, external, cu, return_intermediate_states=True, **explicit)

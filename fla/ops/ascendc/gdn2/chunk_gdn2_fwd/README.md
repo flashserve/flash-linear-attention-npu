@@ -38,7 +38,7 @@ with torch.inference_mode():
   容量不参与计算。h 的前两维为 [1,各段 chunk 数之和]。Host 核验设备边界与
   可选 CPU 镜像，会引入同步开销。
 
-## 调度与训练
+## 前向调度
 
 [Host](op_host/chunk_gdn2_fwd_tiling.cpp) 根据类型、宽度、状态布局和门参数选择
 [计算内核](op_kernel/chunk_gdn2_fwd.cpp)。A3 上 BF16 主输入、FP32 有界 raw gate 且状态为
@@ -52,9 +52,12 @@ token。向量核把门激活和归一化按块计算，逐行更新 UB 内的�
 累加输出投影。其他宽度走通用向量路径。16 个 token 是内核的处理粒度，
 公开的入口状态仍按 chunk_size 的 32 或 64 个 token 保存。
 
-训练时 disable_recompute=True 保留私有 FP32 chunk 入口状态，False 在反向时重新
-调用前向生成入口状态。反向使用 PyTorch NPU 分块矩阵运算和跨块状态梯度递推。
-私有缓存不占用公开返回槽。
+## 前向缓存
+
+本算子仅提供前向计算。启用梯度记录且至少一个输入需要梯度时，
+`disable_recompute=True` 将每个 chunk 更新前的 FP32 状态保存在 PyTorch 上下文中，
+`False`（默认）不保存这些状态。两种情况下公开返回的 `h` 均为 `None`。
+该选项不改变公开 ACLNN 接口，也不改变推理模式下的缓存分配。
 
 ## 构建与验证
 
@@ -68,4 +71,4 @@ python -m pytest -q tests/atk/chunk_gdn2_fwd/test_gdn2.py
 ```
 
 [精度用例](../../../../../tests/atk/chunk_gdn2_fwd/test_gdn2.py) 使用独立的 CPU FP64
-逐 token 递推，检查有效区、空段、尾块、终态和入口状态、双门梯度及两种缓存策略。
+逐 token 递推，检查有效区、空段、尾块、终态和入口状态、双门激活及前向缓存开关。

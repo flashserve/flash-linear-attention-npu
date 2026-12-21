@@ -1561,7 +1561,8 @@ def npu_chunk_gdn2_fwd(
         check("dt_bias", dt_bias, (heads * keys,), torch.float32)
 
     inputs = (q, k, v, g, b_gate, w_gate, initial_state, A_log, dt_bias)
-    training = torch.is_grad_enabled() and any(t.requires_grad for t in inputs if t is not None)
+    needs_context = torch.is_grad_enabled() and any(t.requires_grad for t in inputs if t is not None)
+    save_states = needs_context and disable_recompute
     sequences = batch
     if cu_seqlens is None:
         if cu_seqlens_cpu is not None:
@@ -1578,7 +1579,7 @@ def npu_chunk_gdn2_fwd(
                     or cu_seqlens_cpu.dtype != torch.int64 or cu_seqlens_cpu.shape != cu_seqlens.shape):
                 raise ValueError(f"cu_seqlens_cpu must be CPU int64 with shape {cu_seqlens.shape}")
             cu_seqlens_cpu = cu_seqlens_cpu.clone(memory_format=torch.contiguous_format)
-        elif training or return_intermediate_states:
+        elif save_states or return_intermediate_states:
             cu_seqlens_cpu = cu_seqlens.cpu()
         # The host phase reads device offsets before submitting work to the stream.
         if q.device.type == "npu":
@@ -1587,21 +1588,28 @@ def npu_chunk_gdn2_fwd(
         dims = (values, keys) if state_v_first else (keys, values)
         check("initial_state", initial_state, (sequences, heads, *dims), torch.float32)
 
-    def launch(tensors, final, history, training_cache=False):
+    def launch(tensors):
         q, k, v, g, b, w, initial, alpha, bias = tensors
         return _op("npu_chunk_gdn2_fwd")(
             q, k, v, g, b, w, None, initial, alpha, bias, cu_seqlens, cu_seqlens_cpu, None,
             float(scale), use_qk_l2norm_in_kernel, use_gate_in_kernel, use_bw_sigmoid_in_kernel,
             allow_neg_eigval, lower_bound is not None, float(lower_bound or 0), 0, chunk_size,
-            safe_gate, state_v_first, final, history, training_cache, _current_stream_ptr())
+            safe_gate, state_v_first, output_final_state, return_intermediate_states,
+            save_states, _current_stream_ptr())
 
-    if not training:
-        return launch(inputs, output_final_state, return_intermediate_states)
-    from ._gdn2_autograd import ChunkGdn2, Options
-    options = Options(scale, chunk_size, use_qk_l2norm_in_kernel, use_gate_in_kernel,
-                      use_bw_sigmoid_in_kernel, allow_neg_eigval, lower_bound, state_v_first,
-                      output_final_state, disable_recompute)
-    out, final = ChunkGdn2.apply(*inputs, cu_seqlens, cu_seqlens_cpu, options, launch)
+    if not needs_context:
+        return launch(inputs)
+
+    class _Gdn2Forward(torch.autograd.Function):
+        """Keep private chunk states alive with the outputs. Only forward is supported."""
+
+        @staticmethod
+        def forward(ctx, *tensors):
+            out, final, states = launch(tensors)
+            ctx.save_for_backward(*tensors, cu_seqlens, cu_seqlens_cpu, states)
+            return out, final
+
+    out, final = _Gdn2Forward.apply(*inputs)
     return out, final, None
 
 
