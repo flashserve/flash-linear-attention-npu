@@ -87,7 +87,9 @@ outputs = chunk_kda_fwd(
 - 必须 `use_qk_l2norm_in_kernel=true`、`use_beta_sigmoid_in_kernel=true`、
   `allow_neg_eigval=false`、`use_exp2=true`；chunk32 的 epsilon 固定为 `1e-6`，Python、
   Stable 与 aclnn V2 对其它值一律拒绝（返回 `ACLNN_ERR_PARAM_INVALID`），不会静默丢弃。
-- `Aqk/Akk` 均为必选输出；`disable_recompute=true` 时额外导出 `gk/qg_scaled/kg/v_new/h`。
+- `attnOut/aqkOut` 为必选输出，`akkOut` 可选；`akkOut=nullptr` 时由 fused L0 分配同形状内部
+  缓冲区，不向 aclnn 调用方导出。Python/stable 默认仍返回 `Aqk/Akk`；`disable_recompute=true`
+  时额外导出 `gk/qg_scaled/kg/v_new/h`。
   chunk32 五输出采用 all-or-none，`return_intermediate_states=true` 不能单独请求 h，需与
   `disable_recompute=true` 一起使用。`w/u` 和另外 5 个反向保存值仍不导出。
 - `chunk_indices` 仅接受与 `cu_seqlens` 对应的 canonical sequence-major 顺序。
