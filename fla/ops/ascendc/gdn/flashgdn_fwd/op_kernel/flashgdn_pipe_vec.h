@@ -9,22 +9,28 @@ namespace Stream32 {
 using namespace AscendC;
 
 // 每个 AIV 独立准备一个 chunk/value head；Job 中的源指针已定位到该头首行。
-// UB [0,168960) 独占，Run 返回前关闭全部 GM 写入。
+// UB [0,188416) 独占，Run 返回前关闭全部 GM 写入。
 struct PrepareVec {
     static constexpr uint32_t GPad = 0, BPad = 1024, Prefix = 2048;
     static constexpr uint32_t G = 3072, Beta = 3200, ExpG = 3328;
     static constexpr uint32_t Factor = 3456, Residual = 3584, Broadcast = 3712;
     static constexpr uint32_t TokenIndex = 4736, GateRows = 4864, Input = 5120, Fp = 13312, Output = 29696;
-    static constexpr uint32_t Kk = 37888, Qk = 41984, Delta = 46080, Work = 50176;
-    static constexpr uint32_t X = 54272, Packed = 59392, PackedIndex = 61696;
-    static constexpr uint32_t Coeff = 64000, Eye = 82432, GammaEye = 86528;
-    static constexpr uint32_t Strict = 94720, Causal = 98816, MatrixTmp = 102912;
+    static constexpr uint32_t Kk = 31744, Qk = 35840, Delta = 39936, Work = 44032;
+    static constexpr uint32_t X = 48128, Packed = 53248, PackedIndex = 55552;
+    static constexpr uint32_t Coeff = 57856, Eye = 76288, GammaEye = 80384;
+    static constexpr uint32_t Strict = 81408, Causal = 85504, MatrixTmp = 89600;
     // 保留 Input 供 K、短 stride 标量暂存及后续 L 舍入；V/Q 原始 BF16 独立存放。
     static constexpr uint32_t VInput = MatrixTmp + 32 * 128 * sizeof(float);
     static constexpr uint32_t QInput = VInput + 32 * 128 * sizeof(bfloat16_t);
     // 各因子的 UB 偏移与 GM 记录一致。旧 Output 只用于注意力和解。
     static constexpr uint32_t FactorOut = QInput + 32 * 128 * sizeof(bfloat16_t);
-    static constexpr uint32_t UbBytes = FactorOut + GAMMA + 16 * 16 * sizeof(bfloat16_t);
+    // 原始 K/Q 的 FP32 视图独立于每份任务重用的 Fp、Input 和门控输出。
+    static constexpr uint32_t KFloat = FactorOut + GAMMA + 16 * 16 * sizeof(bfloat16_t);
+    static constexpr uint32_t QFloat = KFloat + 32 * 128 * sizeof(float);
+    static constexpr uint32_t UbBytes = QFloat + 32 * 128 * sizeof(float);
+    static_assert(Output + 1024 * sizeof(bfloat16_t) <= Kk);
+    static_assert(GammaEye + 256 * sizeof(float) <= Strict);
+    static_assert(KFloat == 155648 && UbBytes == 188416);
     static_assert(QG == 8192 && VB == 2 * QG && KRES == 3 * QG && GAMMA == 4 * QG);
     static_assert(FactorOut % 32 == 0);
     static_assert(Input + 32 * 128 * sizeof(bfloat16_t) <= Fp);
@@ -188,9 +194,9 @@ struct PrepareVec {
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
     }
 
-    __aicore__ inline void CastMatrix(uint32_t offset)
+    __aicore__ inline void CastMatrix(uint32_t offset, uint32_t dst = Fp)
     {
-        Cast(Ub<float>(Fp, 4096), Ub<bfloat16_t>(offset, 4096), RoundMode::CAST_NONE, 4096);
+        Cast(Ub<float>(dst, 4096), Ub<bfloat16_t>(offset, 4096), RoundMode::CAST_NONE, 4096);
         PipeBarrier<PIPE_V>();
     }
 
@@ -200,10 +206,11 @@ struct PrepareVec {
     {
         auto broadcast = Ub<float>(Broadcast, 256);
         auto tmp = Ub<float>(MatrixTmp, 4096);
+        constexpr uint32_t source = Offset == VB ? Fp : (Offset == QG ? QFloat : KFloat);
         Brcb(broadcast, factor, 4, {1, 8});
         PipeBarrier<PIPE_V>();
         for (uint32_t col = 0; col < 128; col += 64)
-            Mul(tmp[col], Ub<float>(Fp, 4096)[col], broadcast, uint64_t{64}, uint8_t{32},
+            Mul(tmp[col], Ub<float>(source, 4096)[col], broadcast, uint64_t{64}, uint8_t{32},
                 {1, 1, 0, 16, 16, 1});
         PipeBarrier<PIPE_V>();
         static_assert(Offset == NEGK || Offset == KRES || Offset == VB || Offset == QG);
@@ -308,14 +315,14 @@ struct PrepareVec {
         }
         PipeBarrier<PIPE_V>();
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-        CastMatrix(Input);
+        CastMatrix(Input, KFloat);
         StoreFactor<NEGK>(j.rec, Ub<float>(Factor, 32), valid);
         StoreFactor<KRES>(j.rec, Ub<float>(Residual, 32), valid);
         CastMatrix(VInput);
         StoreFactor<VB>(j.rec, Ub<float>(Beta, 32), valid);
         Muls(Ub<float>(Factor, 32), Ub<float>(ExpG, 32), j.scale, 32);
         PipeBarrier<PIPE_V>();
-        CastMatrix(QInput);
+        CastMatrix(QInput, QFloat);
         StoreFactor<QG>(j.rec, Ub<float>(Factor, 32), valid);
         Muls(Ub<float>(MatrixTmp, 256), Ub<float>(GammaEye, 256), lastExp, 256);
         PipeBarrier<PIPE_V>();
