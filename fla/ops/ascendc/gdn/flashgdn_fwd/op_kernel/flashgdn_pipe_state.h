@@ -115,6 +115,8 @@ struct StateCube {
         }
         Left<32, 128>(0, 0);
         Left<32, 128>(8 * KB, 8 * KB);
+        // 本链上一块的 FIX 已写好 H 才能装载。事件 1 不与本块 Corr 和 X 的事件 0 复用。
+        if (!j.first) AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE1>(static_cast<event_t>(1));
         Right<128, 128>(0, oldH);
         Right<32, 128>(32 * KB, 32 * KB);
         Fence<AscendC::HardEvent::MTE1_M>();
@@ -190,6 +192,7 @@ struct StateCube {
             AscendC::Fixpipe<float, float, ND>(ht, c[64 * KB / 4], p);
         } else {
             StoreNz(newH, 64 * KB, 128);
+            AscendC::SetFlag<AscendC::HardEvent::FIX_MTE1>(static_cast<event_t>(1));
         }
         AscendC::GlobalTensor<bfloat16_t> out;
         out.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(j.o));
@@ -198,12 +201,20 @@ struct StateCube {
         p.quantPre = QuantMode_t::F322BF16;
         AscendC::Fixpipe<bfloat16_t, float, ND>(out, c, p);
 
-        // 由四条流水依赖保护下一块。标量可以提前选取下一个任务，链尾才等全部写回。
-        Fence<AscendC::HardEvent::FIX_MTE1>();
-        Fence<AscendC::HardEvent::FIX_MTE2>();
-        Fence<AscendC::HardEvent::FIX_M>();
-        Fence<AscendC::HardEvent::M_MTE1>();
-        if (j.last) Fence<AscendC::HardEvent::FIX_S>();
+        if (j.last) {
+            // 链尾恢复完整排空，下一条链可以装入任意种子，单块链不挂跨块事件。
+            Fence<AscendC::HardEvent::FIX_MTE1>();
+            Fence<AscendC::HardEvent::FIX_MTE2>();
+            Fence<AscendC::HardEvent::FIX_M>();
+            Fence<AscendC::HardEvent::M_MTE1>();
+            Fence<AscendC::HardEvent::FIX_S>();
+        } else {
+            // 上面 X 写回后的 FIX_MTE2 已隔开低位 L1。下一块的 K/Q/V 在
+            // [0,16) 和 [32,40) KiB，可与 [80,144) KiB 的 H 和 GM 输出写回重叠。
+            // M 读完才允许 MTE1 复用 L0A/B，FIX 取完输出才允许 M 覆盖 L0C。
+            Fence<AscendC::HardEvent::M_MTE1>();
+            Fence<AscendC::HardEvent::FIX_M>();
+        }
     }
 };
 
