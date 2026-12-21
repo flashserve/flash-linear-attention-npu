@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #pragma once
 #include "kernel_operator.h"
+#if defined(__DAV_C310_VEC__)
+#include "arch35/chunk_gdn2_fwd_stream_vf.h"
+#endif
 namespace Gdn2Forward {
 using namespace AscendC;
 namespace recurrent {
@@ -263,6 +266,37 @@ __aicore__ inline void Step(const TD &td, GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_AD
     Fence();
     Write<T>(Buffer(32), out, y, width, tile);
 }
+#if defined(__DAV_C310_VEC__)
+template <class T, class G, class TD>
+__aicore__ inline void Batch(const TD &td, GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR b, GM_ADDR w,
+                             GM_ADDR out, uint64_t token, uint32_t col, uint32_t width, uint32_t count, float alpha)
+{
+    uint32_t rows = td.keyWidth, tile = td.tile;
+    uint64_t x = token * rows, y = token * td.valueWidth + col;
+    uint32_t skip = (td.heads - 1) * rows, gap = td.heads * td.valueWidth - width;
+    Read<T>(Buffer(sizeof(T) == 4 ? 128 : 32), q, x, rows, rows, count, skip);
+    Read<T>(Buffer(sizeof(T) == 4 ? 144 : 40), k, x, rows, rows, count, skip);
+    Read<T>(Buffer(sizeof(T) == 4 ? 160 : 48), b, x, rows, rows, count, skip);
+    Read<G>(Buffer(sizeof(G) == 4 ? 176 : 56), g, x, rows, rows, count, skip);
+    Read<T>(Buffer(sizeof(T) == 4 ? 192 : 96), v, y, width, tile, count, gap);
+    Read<T>(Buffer(sizeof(T) == 4 ? 208 : 104), w, y, width, tile, count, gap);
+    Sync();
+    Convert<T>(Buffer(128), Buffer(32), rows * count);
+    Convert<T>(Buffer(144), Buffer(40), rows * count);
+    Convert<T>(Buffer(160), Buffer(48), rows * count);
+    Convert<G>(Buffer(176), Buffer(56), rows * count);
+    Convert<T>(Buffer(192), Buffer(96), tile * count);
+    Convert<T>(Buffer(208), Buffer(104), tile * count);
+    Fence();
+    AscendC::VF_CALL<ActivatePanel>(Addr(Buffer(128)), Addr(Buffer(126)), Addr(Buffer(116)), rows, tile, count,
+                                    td.flags, alpha, td.lower);
+    Fence();
+    AscendC::VF_CALL<RecurrentPanel>(Addr(Buffer(0)), Addr(Buffer(128)), Addr(Buffer(112)), rows, tile, td.scale,
+                                     count);
+    Fence();
+    Write<T>(Buffer(112), out, y, width, tile, count, gap);
+}
+#endif
 } // namespace recurrent
 template <class T, class G, class TD>
 __aicore__ inline void Stream(const TD &td, GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR b, GM_ADDR w,
@@ -329,6 +363,14 @@ __aicore__ inline void Stream(const TD &td, GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_
                 else
                     Save<T>(hs, base, col, width, tile, key, rows, val, vk);
             }
+#if defined(__DAV_C310_VEC__)
+            if (rows == key && td.heads <= UINT32_MAX / 4 / key && td.heads <= UINT32_MAX / 4 / val) {
+                uint32_t count = end - t > 16 ? 16 : end - t;
+                Batch<T, G>(td, q, k, v, g, b, w, out, t * td.heads + head, col, width, count, alpha);
+                t += count - 1;
+                continue;
+            }
+#endif
             Step<T, G>(td, q, k, v, g, b, w, out, t * td.heads + head, col, width, rows, alpha);
         }
         if (ht)

@@ -38,13 +38,19 @@ with torch.inference_mode():
   容量不参与计算。h 的前两维为 [1,各段 chunk 数之和]。Host 核验设备边界与
   可选 CPU 镜像，会引入同步开销。
 
-## A3 调度与训练
+## 调度与训练
 
 [Host](op_host/chunk_gdn2_fwd_tiling.cpp) 根据类型、宽度、状态布局和门参数选择
-[计算内核](op_kernel/chunk_gdn2_fwd.cpp)。BF16 主输入、FP32 有界 raw gate 且状态为
+[计算内核](op_kernel/chunk_gdn2_fwd.cpp)。A3 上 BF16 主输入、FP32 有界 raw gate 且状态为
 VK 或无状态时，满足分块条件的九种宽度使用 Cube 和 Vector 协同处理 16 个 token。
 其余配置使用 AIV 按 V 分片，FP32 状态驻留在 UB。两条路径都在同一个前向计算
 kernel 中完成可选归一化、门激活、递推和输出。
+
+A5 对满足分块条件的 128×128 有界门输入使用 Cube 和 Vector 协同计算。
+其余场景按 V 分片。K 对齐到 16 且行步长可由 DMA 表示时，一次搬运至多 16 个
+token。向量核把门激活和归一化按块计算，逐行更新 UB 内的状态，在更新时直接
+累加输出投影。其他宽度走通用向量路径。16 个 token 是内核的处理粒度，
+公开的入口状态仍按 chunk_size 的 32 或 64 个 token 保存。
 
 训练时 disable_recompute=True 保留私有 FP32 chunk 入口状态，False 在反向时重新
 调用前向生成入口状态。反向使用 PyTorch NPU 分块矩阵运算和跨块状态梯度递推。
@@ -52,7 +58,8 @@ kernel 中完成可选归一化、门激活、递推和输出。
 
 ## 构建与验证
 
-在仓库根目录加载 CANN 环境后构建 OPP。根据[开发者指南](../../../../../docs/开发者指南.md)
+在仓库根目录加载 CANN 环境后构建 OPP。A5 构建时将下方的 `ascend910_93` 换为 `ascend950`。
+根据[开发者指南](../../../../../docs/开发者指南.md)
 安装包含当前算子和 Stable ABI 的 fla_npu 后运行测试。
 
 ```bash
