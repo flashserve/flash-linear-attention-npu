@@ -111,7 +111,7 @@ outputs = chunk_kda_fwd(
 | 1 | `final_state` | `output_final_state=true` | `[N,H_v,K,V]`，`state_v_first=true` 时末两维交换 |
 | 2 | `gk` | `use_gate_in_kernel=false` 或 `disable_recompute=true` | head-major |
 | 3 | `Aqk` | `chunk_size=32/64` | head-major |
-| 4 | `Akk` | `chunk_size=32/64`；chunk32 必传 | head-major |
+| 4 | `Akk` | `chunk_size=32/64`；aclnn 均可选，未传时不导出 | head-major |
 | 5–6 | `w` / `u` | chunk64 且 `disable_recompute=true`；chunk32 返回 `None` | head-major |
 | 7 | `qg` | chunk64 且 `disable_recompute=true`；chunk32 为 `qg_scaled` | head-major |
 | 8 | `kg` | `disable_recompute=true` | head-major |
