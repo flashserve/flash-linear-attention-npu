@@ -116,6 +116,19 @@ static bool IsNativeQkvLayout(const ChunkGatedDeltaRuleFwdParams &params)
            (std::strcmp(params.layout, "BSND") == 0 || std::strcmp(params.layout, "TND") == 0);
 }
 
+static bool HasStrictlyIncreasingOffsets(const aclIntArray *cuSeqlens)
+{
+    if (cuSeqlens == nullptr) {
+        return true;
+    }
+    for (size_t i = 1; i < cuSeqlens->Size(); ++i) {
+        if ((*cuSeqlens)[i - 1] >= (*cuSeqlens)[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool UseA2PreparePath(const ChunkGatedDeltaRuleFwdParams &params)
 {
     if (!IsDav2201Device() || params.q == nullptr || params.k == nullptr || params.v == nullptr ||
@@ -130,13 +143,8 @@ static bool UseA2PreparePath(const ChunkGatedDeltaRuleFwdParams &params)
     if (!sequenceMajor && !headMajor) {
         return false;
     }
-    if (params.cuSeqlensOptional != nullptr) {
-        for (size_t i = 1; i < params.cuSeqlensOptional->Size(); ++i) {
-            if ((*params.cuSeqlensOptional)[i - 1] >= (*params.cuSeqlensOptional)[i]) {
-                // ChunkFwdH does not publish a state for an empty sequence.
-                return false;
-            }
-        }
+    if (!HasStrictlyIncreasingOffsets(params.cuSeqlensOptional)) {
+        return false;
     }
     const size_t headDim = sequenceMajor ? 2 : 1;
     const int64_t hk = params.k->GetViewShape().GetDim(headDim);
@@ -1475,7 +1483,11 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
     const bool outputFinalState = params.finalStateOutOptional != nullptr;
     const bool usePreparedCumsum = UsePreparedCumsum(params, info);
 
-    if (UseChunk64FusedPath(params)) {
+    const bool usePrepare = UsePreparePath(params);
+    // Prefer Prepare/H/O on Ascend 950. ChunkFwdH skips empty sequences, so only
+    // the fused kernel can preserve their initial state in the final-state output.
+    if (UseChunk64FusedPath(params) &&
+        (!usePrepare || (outputFinalState && !HasStrictlyIncreasingOffsets(params.cuSeqlensOptional)))) {
         const aclTensor *gFused = params.g->GetDataType() == DataType::DT_FLOAT
                                       ? params.g
                                       : l0op::Cast(params.g, DataType::DT_FLOAT, executorPtr);
@@ -1635,7 +1647,7 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
                                  : TransposeContiguous(betaUsed, {0, 2, 1}, executorPtr);
     GDN_STAGE_CHECK(gRaw != nullptr && betaBht != nullptr, 169102);
 
-    if (UsePreparePath(params)) {
+    if (usePrepare) {
         const op::Shape qkShape = MakeShape({batch, hq, seqlen, kDim});
         const op::Shape scalarQkShape = MakeShape({batch, hq, seqlen});
         const op::Shape scalarHvShape = MakeShape({batch, hv, seqlen});

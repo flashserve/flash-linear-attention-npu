@@ -84,7 +84,9 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwd(
 | `return_intermediate_states` | bool | 控制 `h` 是否输出；不影响 `disable_recompute` |
 | `state_v_first` | bool | 为 true 时 state/h 的末两维物理顺序为 `[V,K]`，否则 `[K,V]` |
 
-融合路径的选择条件如下；任一条不满足时按 main 既有逻辑回退到 prepare/H/O 或 Phase6：
+Ascend 950 的 chunk64 前向优先使用 Prepare/H/O。下列融合条件同时满足时，仅在
+`Hv/Hk > 16` 或变长输入含空序列且请求最终状态时使用融合路径。后者需要为每条空序列
+写回初始状态，未提供初始状态时写零。
 
 - `chunk_size == 64`，SoC 为 Ascend 950 / arch35；
 - `q/k/v` 为 BF16，`K=V=128`，`Hv % Hk == 0` 且 `Hv/Hk` 为任意正整数；
@@ -92,8 +94,7 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwd(
 - `use_exp2=false`，Q/K L2Norm 和 beta sigmoid 可分别开关；
 - `o` 为连续 ND 且 view offset 为 0。
 
-`o` 之外的扩展输出是否参与选择由调用方是否传入对应可选输出决定；不匹配上述条件的调用保持
-原有分派和校验。
+不匹配上述融合条件的调用保持原有分派和校验。
 
 ## 返回
 
