@@ -33,7 +33,7 @@ show_usage() {
   DETERMINISM_START/END          确定性 case 范围
   MSS_START/MSS_END              mssanitizer case 范围
   MSS_TOOL                       mssanitizer 工具，默认 memcheck
-  MSS_LOG_PATH                   ATK -msl 日志路径，默认 ${ATK_OUTPUT_ROOT}/mssanitizer_<op>_<时间戳>.log
+  MSS_LOG_PATH                   mssanitizer 与 ATK 共用的日志路径，默认 ${ATK_OUTPUT_ROOT}/mssanitizer_<op>_<时间戳>.log
   GEN_CASES_DTYPE_NUMBERS        生成用例时传给 atk case -dt，默认 100；双 dtype 算子生成 200 条
   GEN_CASES_EXTRA_NUMBERS        生成用例时传给 atk case -en，默认 0
   GEN_CASES_SEED                 生成用例随机种子，默认 20260813
@@ -439,7 +439,8 @@ if should_run mssanitizer; then
   log_info "ATK mssanitizer 日志：${MSS_LOG_PATH}"
   set_case_range_args "内存检测 case 范围" "$MSS_START" "$MSS_END"
   touch "$MSS_LOG_PATH"
-  mssanitizer --tool="$MSS_TOOL" -- \
+  # ATK 按用例读取同一份日志，info 级别保留 kernel 的检测起止记录。
+  mssanitizer --tool="$MSS_TOOL" --log-level=info --log-file="$MSS_LOG_PATH" -- \
     "$ATK_BIN" node --name npu_dut --backend npu --devices "$NPU_DEVICE_ID" \
     task \
       -c "atk_${OP}_mss.json" \
@@ -448,7 +449,7 @@ if should_run mssanitizer; then
       --mssanitizer \
       -msl "$MSS_LOG_PATH" \
       "${CASE_RANGE_ARGS[@]}"
-  log_info "完成内存检测"
+  log_info "已执行 ${MSS_TOOL}，请核对目标 kernel 的检测起止记录、跳过提示和告警。日志见 ${MSS_LOG_PATH}"
   record_ran_type mssanitizer
 fi
 

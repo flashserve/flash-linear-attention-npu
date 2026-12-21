@@ -74,7 +74,7 @@ GPU 和 Triton Ascend 路径都使用相同输入与 CPU 标杆比较。用户�
 | 2. 标杆生成 | [`02-标杆生成.md`](02-标杆生成.md) | 已确认接口、用户提供的参考实现或 CPU 标杆 | CPU 标杆、已校准值域、混合容差和对齐用例 | CPU 标杆完成对齐或验收，值域已校准且所有差异均已解决 |
 | 3. 方案设计 | [`03-方案设计.md`](03-方案设计.md) | `docs/api.md`、CPU 标杆、目标 SoC/性能要求，以及存在性能目标时的用户模型 case | 记录当前规则版本的 `docs/design.md` 与开发期 `docs/validation.md` | 完整设计通过当前版本 `R01`–`R21` 检查和整体评审；存在性能目标时逐模型 case 的基线、目标和统计方式完整 |
 | 4. 算子开发 | [`04-算子开发.md`](04-算子开发.md) | `docs/api.md`、已评审的 `docs/design.md`、开发期 `docs/validation.md`、CPU 标杆和阶段 4 开发参考 | op_host、tiling、kernel、op_api、适配代码和开发期实现追溯 | 最小合法精度用例能够运行并通过 |
-| 5. 算子测试 | [`05-算子测试.md`](05-算子测试.md) | 当前实现、CPU 标杆、`docs/api.md`、`docs/design.md` 与开发期 `docs/validation.md` | 完整的精度、性能、内存检测与确定性用例文件，以及 ATK README 中的覆盖与验收结论 | 三类用例及其映射完整，`all` 和其它必测项通过；存在性能目标时逐模型 case 给出达标结论；最终结果已归档且 `docs/validation.md` 已删除 |
+| 5. 算子测试 | [`05-算子测试.md`](05-算子测试.md) | 当前实现、CPU 标杆、`docs/api.md`、`docs/design.md` 与开发期 `docs/validation.md` | 完整的精度、性能、内存检测与确定性用例文件，以及 ATK README 中的覆盖与验收结论 | 三类用例及其映射完整，待交付包的精度、性能、确定性和插桩包的[内存检测](../../tests/atk/README.md#内存检测执行)等必测项通过；存在性能目标时逐模型 case 给出达标结论；最终结果已归档且 `docs/validation.md` 已删除 |
 
 前一阶段的结论发生变化时，从发生变化的阶段开始，重新检查并更新后续所有阶段的文档、代码和测试。
 

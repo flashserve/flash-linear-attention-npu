@@ -5,6 +5,9 @@
 ATK 命令，不在脚本内导出 `PYTHONPATH`。本文件维护 ATK 资产、执行和结果记录，不负责值域校准
 或精度定位。
 
+> **正式验收须单独执行[内存检测](#内存检测执行)。** 用待交付包跑精度、性能和确定性，
+> 再用同一源码的 sanitizer 插桩包分别跑 `memcheck` 和 `racecheck`。逐项核对目标 kernel 的原始日志后再判定结果。
+
 ## 目录结构
 
 ```text
@@ -131,7 +134,7 @@ npu-smi info
 | `DC_TIMEOUT`           | 确定性阶段超时时间，默认`3600`                                                       |
 | `PERFORMANCE_TIMEOUT`  | 性能阶段超时时间，默认`2000`                                                         |
 | `MSS_TOOL`             | mssanitizer 工具，默认`memcheck`                                                     |
-| `MSS_LOG_PATH`         | ATK`-msl` 日志路径；默认 `${ATK_OUTPUT_ROOT}/mssanitizer_<op>_<时间戳>.log`        |
+| `MSS_LOG_PATH`         | mssanitizer 写入、ATK 通过 `-msl` 读取的日志。指定时使用独立的绝对路径，默认 `${ATK_OUTPUT_ROOT}/mssanitizer_<op>_<时间戳>.log` |
 
 ## 统一脚本
 
@@ -151,8 +154,8 @@ bash tests/atk/run_test_cpu.sh -op=<op_name>
 | `-soc=<soc>`          | SOC 标识，支持`ascend910b/A2`、`ascend910_93/A3`、`ascend950/A5`；默认 `auto`，由 `npu-smi` 自动探测 |
 
 `all` 包含 `accuracy`、`performance`、`determinism` 和 `mssanitizer`，并在运行前检查三份
-用例 JSON 均可解析且非空。脚本在各阶段使用当前加载的算子包，内存检测阶段只运行 `MSS_TOOL`
-选定的一种工具，默认是 `memcheck`。`gen_cases` 不在 `all` 中，必须显式指定。
+用例 JSON 均可解析且非空。一次 `-scope=all` 全程使用当前加载的包，内存检测只运行 `MSS_TOOL`
+指定的一项（默认 `memcheck`）。正式验收按[执行阶段](#执行阶段)分包运行。`gen_cases` 需单独执行。
 
 示例：
 
@@ -161,7 +164,6 @@ bash tests/atk/run_test_cpu.sh -op=causal_conv1d
 bash tests/atk/run_test_cpu.sh -op=causal_conv1d -scope=accuracy
 bash tests/atk/run_test_cpu.sh -op=causal_conv1d -scope=performance
 bash tests/atk/run_test_cpu.sh -op=causal_conv1d -scope=determinism
-bash tests/atk/run_test_cpu.sh -op=causal_conv1d -scope=mssanitizer
 bash tests/atk/run_test_cpu.sh -op=causal_conv1d -scope=gen_cases
 ```
 
@@ -224,32 +226,45 @@ bash tests/atk/run_test_cpu.sh -op=<op_name> -scope=determinism
 
 ### 内存检测执行
 
-正式内存检测须使用从待测源码构建的 **sanitizer 插桩包**。从算子仓根目录为目标 SoC 和算子
-编译插桩包，例如在 A2 上检测 `chunk_kda_fwd_prepare`：
+**1. 编译并加载插桩包。** 在已安装配套 wheel 的 ATK 环境中，从仓库根目录执行。将 `op` 和
+`soc` 替换为实际算子目录名和目标芯片。若 ATK 目录名与构建名不同，`--ops` 使用实际构建名。
 
 ```bash
-bash build.sh --pkg --soc=ascend910b --ops=chunk_kda_fwd_prepare \
+op='<op_name>'
+soc='<soc>'  # ascend910b、ascend910_93 或 ascend950
+bash build.sh --pkg --soc="$soc" --ops="$op" \
   --vendor_name=fla_npu --ops-compile-options -sanitizer
+bash 'build_out/<本次生成的文件名>.run' --install
+python -m fla_npu_opp_manage --status
 ```
 
-安装并加载本轮插桩包后，执行内存检测。`mssanitizer` 包裹 ATK `run` 任务，编译和切换算子包
-由测试者完成。确认 ATK 实际加载插桩 kernel，例如用 `nm` 核对所加载 `.o` 的
-`__sanitizer_report_*` 符号。普通包上的 `memcheck` 可能只执行部分检查。
+按[增量安装指南](../../docs/Wheel增量安装指南.md)核对生效的 OPP 路径，重启已有的 ATK worker。
+在该路径下找到目标 kernel 对应的 `.o`，检查插桩符号，例如：
 
 ```bash
-bash tests/atk/run_test_cpu.sh -op=chunk_kda_fwd_prepare -scope=mssanitizer
+nm '<目标 kernel 的 .o 路径>' | grep '__sanitizer_report_'
 ```
 
-涉及流水同步、异步搬运、跨核交接或 UB/workspace 缓冲区复用的改动，须在常规 `memcheck` 之外，
-用插桩包对实际命中改动路径的用例单独执行 `racecheck`：
+**2. 分别运行检测。** 脚本用 `mssanitizer` 包裹 ATK 的 `run` 任务。正式验收执行完整的
+`atk_<op>_mss.json`，覆盖全部可达 TilingKey 和改动涉及的异步搬运、跨核交接、缓冲区复用等路径。
 
 ```bash
-MSS_TOOL=racecheck bash tests/atk/run_test_cpu.sh -op=chunk_kda_fwd_prepare -scope=mssanitizer
+MSS_TOOL=memcheck  bash tests/atk/run_test_cpu.sh -op="$op" -soc="$soc" -scope=mssanitizer
+MSS_TOOL=racecheck bash tests/atk/run_test_cpu.sh -op="$op" -soc="$soc" -scope=mssanitizer
 ```
 
-命令结束后核对 `mssanitizer` 原始日志，确认目标 kernel 启动并完成所选工具的检测。如果提示
-`No active sanitizer tool on kernel`、缺少检测记录或检测未完成，结论记为无效。验收以原始日志为准，
-区分工具报出的错误、未排查告警与通过结果。进程退出码和 ATK 汇总均不能替代该检查。
+`memcheck` 检查越界等访存问题，`racecheck` 检查读写竞争。涉及未初始化读取或同步指令使用时，
+按相同方式将 `MSS_TOOL` 设为 `initcheck` 或 `synccheck` 补测。
+
+**3. 按工具核对原始日志。** 打开脚本打印的每份 `MSS_LOG_PATH`，结合用例和实际 TilingKey 核对目标 kernel。
+
+| 原始日志与运行记录 | 处理方式 |
+| --- | --- |
+| 目标 kernel 出现 `No active sanitizer tool on kernel`、工具被跳过、缺少起止记录，或无法确认插桩包已加载 | 记为检测无效。核对编译选项和实际加载路径后重跑，即使末尾出现 `No error detected` 也不能判通过 |
+| 报告错误或告警 | 定位到用例和 kernel，记录错误及告警的排查结论。未排查完不能判通过 |
+| 所有预期用例均完成，目标 kernel 的 `Start <tool> sanitizer on kernel` 与 `Sanitizer finished on kernel` 成对出现，且无未解决问题 | 该工具检测通过 |
+
+普通包也可能启动部分 `memcheck` 检查。仅凭进程退出码、ATK 汇总或日志末行无法证明检测生效。
 
 ### 精度候选用例生成
 
@@ -280,9 +295,10 @@ bash tests/atk/run_test_cpu.sh -op=<op_name> -scope=gen_cases
 4. 对每个受影响算子执行 `accuracy`；精度通过后，该版本才可以进入正式验收。
 
 正式验收前，根据用户模型 case 准备 `_perf.json`，根据全部可达 TilingKey 准备 `_mss.json`，
-并在算子 ATK README 中完成三类映射。正式验收时固定源码、CPU 标杆和三份测试文件，不设置 case 范围，
-对每个受影响算子执行 `all` 覆盖的四个阶段。精度、性能和确定性使用待交付构建，内存检测切换到同一源码
-版本的插桩构建，按 `-scope` 分别执行。精度阶段的全部 `(case, seed)` 组合均通过后，才能判定精度验收通过。
+并在算子 ATK README 中完成三类映射。固定源码、CPU 标杆和三份测试文件，对每个受影响算子全量执行：
+
+1. 用待交付包分别执行 `accuracy`、`performance` 和 `determinism`。精度须通过全部 `(case, seed)` 组合。
+2. 切换到同一源码版本的插桩包，按[内存检测执行](#内存检测执行)完成检测。回测性能前须恢复待交付包。
 
 ## 算子索引
 
@@ -381,7 +397,7 @@ from _ascendc_common_executor import _case_spec
 - CPU 标杆、测试文件和被测代码版本，以及参考实现对齐或用户确认情况。
 - 目标 SoC、执行的测试动作和结果；精度用例总数、失败数和必要的错误分类。
 - 逻辑分支、边界、异常、TilingKey、确定性和内存检查的覆盖结论。
-- 内存检测的插桩构建、工具名及原始日志。涉及同步或缓冲区复用的改动，记录 `racecheck` 命中的用例和结论。
+- 内存检测的插桩包及加载路径、各工具命中的用例和 kernel、原始日志位置、告警分析与逐项结论。
 - 接口或功能修改的新增、变化和原有场景回归结论。
 - 性能相关改动的目标用例、优化前后数据、统计方式、瓶颈变化及其他支持场景的变化。
 
