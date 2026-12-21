@@ -2,12 +2,12 @@
 #ifndef FLA_NPU_VDN_FORWARD_FEATURES_H
 #define FLA_NPU_VDN_FORWARD_FEATURES_H
 
-#include "stable/vdn_buffers.h"
+#include "vdn_forward_tiling_data.h"
 #include "vdn_forward_cube_conv.h"
 #include "vdn_forward_math.h"
 #include "vdn_forward_vector.h"
 
-using namespace vdn_forward;
+using namespace VdnBuffer;
 
 struct Addresses {
     GM_ADDR p[BufferCount];
@@ -24,6 +24,38 @@ namespace Front {
 using namespace AscendC;
 constexpr int D = 128;
 #if defined(__DAV_VEC__)
+// Build the two gather tables once per launch, distributed over the AIVs.
+// The panel barrier after SeedBanks makes the indices visible to every AIV.
+__aicore__ inline void InitGatherOffsets(GM_ADDR dst)
+{
+    constexpr int chunk = 128;
+    GlobalTensor<uint32_t> table;
+    table.SetGlobalBuffer((__gm__ uint32_t *)dst);
+    LocalTensor<uint32_t> ub(TPosition::VECCALC, 0, chunk);
+    for (int start = GetBlockIdx() * chunk; start < GATHER_COUNT; start += GetBlockNum() * GetSubBlockNum() * chunk) {
+        const int count = start + chunk <= GATHER_COUNT ? chunk : GATHER_COUNT - start;
+        for (int i = 0; i < count; ++i) {
+            const int idx = start + i;
+            uint32_t offset;
+            if (idx < 6400) {
+                // Expand a depthwise 5x5 filter into diagonal 16x16 blocks.
+                const int lane = (idx / 16) % 16;
+                offset = lane == idx % 16 ? 2 * (lane * 25 + idx / 256) : 800;
+            } else if (idx < 6480) {
+                offset = 2 * ((idx % 16) * 5 + (idx - 6400) / 16);
+            } else {
+                const int pos = idx - 6480;
+                const int group = pos / 512, row = pos / 16 % 32;
+                offset = 2 * ((row * 16 + group) * 16 + pos % 16);
+            }
+            ub.SetValue(i, offset);
+        }
+        PipeBarrier<PIPE_ALL>();
+        DataCopy(table[start], ub, count);
+        PipeBarrier<PIPE_ALL>();
+    }
+}
+
 __aicore__ inline void Pack(GM_ADDR src, GM_ADDR packed, GM_ADDR tables, int frames, int heads, int S)
 {
     constexpr int tokens = 32, groups = 16, lanes = 16, elems = tokens * groups * lanes;

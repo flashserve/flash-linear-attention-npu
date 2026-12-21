@@ -38,10 +38,30 @@ class TestDynamicGeometry(unittest.TestCase):
         from fla_npu.ops.ascendc import _stable
         from fla_npu.ops.vdn import vdn_forward_from_features
 
-        with patch.object(_stable, "_op", wraps=_stable._op) as lookup:
+        op = _stable._op("npu_vdn_forward")
+        with patch.object(_stable, "_op", return_value=unittest.mock.Mock(wraps=op)) as lookup:
             out = vdn_forward_from_features(*args, **kwargs)
-        lookup.assert_called_once_with("npu_vdn_pipeline_from_features_dynamic")
+        lookup.assert_called_with("npu_vdn_forward")
+        lookup.return_value.assert_called_once()
         return out
+
+    @torch.inference_mode()
+    def test_projection_dtypes(self):
+        # Round every projection input once. Re-express the same values as
+        # FP32 or BF16 independently to exercise every host dtype mask.
+        args, kwargs, _ = projected_case(5, 3, (3, 5), 19, self.device)
+        names = ("frame_mean", "down_weight", "up_weight", "dt_bias", "a_log")
+        rounded = [kwargs[name].to(torch.bfloat16) for name in names]
+        reference = None
+        for mask in range(32):
+            with self.subTest(mask=mask):
+                for i, name in enumerate(names):
+                    kwargs[name] = rounded[i] if mask & (1 << i) else rounded[i].float()
+                result = self.call_dynamic(*args, **kwargs).cpu().view(torch.int16)
+                if reference is None:
+                    reference = result
+                    self.assertGreater(reference.count_nonzero().item(), 0)
+                self.assertTrue(torch.equal(result, reference))
 
     @torch.inference_mode()
     def test_video_grids(self):

@@ -1,6 +1,6 @@
 # VDN 视频线性注意力大融合
 
-`fla_npu.ops.vdn.vdn_forward_from_features` 在 Ascend 910B 上一次发射 `VdnUnified`，由多个 AIC 和 AIV 协同计算。调用方提供投影后的视频 Q/K/V、视频 beta、窗口边界、逐帧均值和衰减投影参数，可选提供已投影的文本 K/V 和 sigmoid 后的文本 beta。
+`fla_npu.ops.vdn.vdn_forward_from_features` 在 Ascend 910B 上一次发射 `VdnForward`，由多个 AIC 和 AIV 协同计算。调用方提供投影后的视频 Q/K/V、视频 beta、窗口边界、逐帧均值和衰减投影参数，可选提供已投影的文本 K/V 和 sigmoid 后的文本 beta。
 
 算子内部计算逐帧衰减 α 和文本初态，完成可选的 K/V 短卷积、SiLU、Q/K L2 归一化、FP32 Newton–Schulz 求逆、双向扫描，以及窗口外状态的合并与读出。返回单个 BF16 张量 `[F,H,S,128]`。模型侧负责局部窗口注意力、后续 RMSNorm、门控和输出投影。
 
@@ -56,7 +56,11 @@ F 为帧数，H 为本卡头数，S 为每帧 token 数，W 为帧均值宽度�
 
 ## 设备实现与构建
 
-`op_kernel/vdn_forward.cpp` 定义混合核入口。CMake 将该文件的语言设为 `ASC`，由毕昇编译器直接编译 Ascend C 源码。设备库导出 `vdn_dynamic_forward`，Stable ABI 负责校验输入和工作区并提交一次调用。
+Python 入口整理窗口边界和可选参数，调用 `fla_npu.ops.ascendc.npu_vdn_forward`。Stable ABI 通过 [aclnnVdnForward](docs/aclnnVdnForward.md) 查询工作区大小并提交计算。Q/K/V 和投影文本保留输入视图的步长和存储偏移。
+
+`op_host/vdn_forward_tiling.cpp` 读取实际核数和输入布局，计算帧块、读出分块、Newton 迭代参数和工作区偏移。`op_kernel/vdn_forward_tiling_data.h` 定义两侧共享的参数。各段工作区按 512 字节对齐，使 128 列 FP32 矩阵的每行都对齐到 512 字节。使用 64 位字节偏移定位各段，块内元素偏移须能用有符号 32 位表示。
+
+`op_kernel/vdn_forward.cpp` 是唯一的设备入口。启用 Cube 空间卷积时，AIV 分工生成 gather 索引，复用首个特征块前的核间同步。五个衰减投影输入各自可以是 BF16 或 FP32。OPP 为 32 种类型组合注册二进制，所有组合共用同一份动态实现。
 
 | 头文件 | 职责 |
 | --- | --- |
@@ -70,7 +74,11 @@ F 为帧数，H 为本卡头数，S 为每帧 token 数，W 为帧均值宽度�
 | `vdn_forward_scan.h` | 构造帧间转移并双向扫描状态 |
 | `vdn_forward_readout.h` | 根据窗口边界合并状态并写出 BF16 结果 |
 
-按仓库的 Ascend 910B wheel 流程构建，需准备 CANN 的 Ascend C 编译器、PTO 头文件和 CATLASS 子模块。`FLA_NPU_OPS=vdn_forward` 会构建基础 OPP 并将 `libvdn_dynamic_device.so` 打包到 `fla_npu/ops/vdn`。混合筛选时，其余算子决定基础 OPP 的范围。已有兼容基础包时可使用 `build_py --opp-run`。
+构建需要 Ascend C 编译器、PTO 头文件和 CATLASS。按仓库的算子筛选方式将 VDN 编入 OPP 和 wheel。
+
+```sh
+FLA_NPU_SOC=ascend910b FLA_NPU_OPS=vdn_forward python scripts/build_wheel.py
+```
 
 设备验证环境为 Ascend 910B3（20 AIC / 40 AIV）和 CANN 9.2.1。24 AIC / 48 AIV 仅做了主机侧分块验证。
 
@@ -93,4 +101,4 @@ python tests/vdn_forward/scripts/bench_forward.py --device 0 --frames 85 --heads
 python tests/vdn_forward/scripts/bench_forward.py --device 0 --frames 85 --heads 7 --short-conv 54 30 --text-length 3797
 ```
 
-添加 `--deterministic` 可测 PyTorch 确定性模式。脚本关闭 matmul 和卷积的 HF32，预热八次，输出同步墙钟耗时分位数和所选卡的显存分配峰值。该耗时包含 Python 调用和同步开销。要查看纯设备耗时和发射次数，可用 profiler 检查 `VdnUnified` 记录。
+添加 `--deterministic` 可测 PyTorch 确定性模式。脚本关闭 matmul 和卷积的 HF32，预热八次，输出同步墙钟耗时分位数和所选卡的显存分配峰值。该耗时包含 Python 调用和同步开销。要查看纯设备耗时和发射次数，可用 profiler 检查 `VdnForward` 记录。

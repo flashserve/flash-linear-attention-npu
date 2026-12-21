@@ -67,6 +67,7 @@ _ASCENDC_OPS = (
     "npu_merge_fwd_bwd_kernel",
     "npu_kda_gate_cumsum",
     "npu_recurrent_kda",
+    "npu_vdn_forward",
 )
 
 BACKWARD_OPS = {

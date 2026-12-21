@@ -3,7 +3,7 @@
 
 import torch
 
-from . import _pipeline
+from ..ascendc import npu_vdn_forward
 
 
 def _fits_text_layout(tensor, *, key_or_value):
@@ -19,6 +19,53 @@ def _fits_text_layout(tensor, *, key_or_value):
         row_span = (heads - 1) * strides[1] + dim
         return strides[2] == 1 and (heads == 1 or strides[1] >= dim) and (length == 1 or strides[0] >= row_span)
     return True
+
+
+def _matches(tensor, device, dtype, shape):
+    return (
+        tensor.device == device
+        and tensor.dtype == dtype
+        and tensor.shape == shape
+        and tensor.is_contiguous()
+        and tensor.data_ptr() % 32 == 0
+        and not tensor.is_neg()
+        and not tensor.is_conj()
+    )
+
+
+def _validate_video(q, k, v, beta, bounds, short_conv, frame_size):
+    frames, heads, tokens, dim = q.shape
+    device, bf = q.device, torch.bfloat16
+    if not all(
+        x.ndim == 4 and _matches(x.transpose(1, 2), device, bf, (frames, tokens, heads, dim)) for x in (q, k, v)
+    ):
+        raise ValueError("Q/K/V must be aligned BF16 views of contiguous [F,S,H,128] on the video device")
+    if not _matches(beta, device, bf, (frames, heads, tokens)):
+        raise ValueError("beta must be aligned contiguous BF16 [F,H,S] on the video device")
+    if bounds.shape != (frames, 2) or bounds.device.type != "cpu" or bounds.dtype != torch.int64:
+        raise ValueError("bounds must be CPU int64 [F,2]")
+
+    weights = short_conv or {}
+    if frame_size is not None:
+        grid = tuple(frame_size)
+        if len(grid) != 2 or any(type(axis) is not int or axis < 1 for axis in grid) or grid[0] * grid[1] != tokens:
+            raise ValueError("frame_size must be a positive (height, width) pair with height*width=S")
+    if weights:
+        if set(weights) != {"k", "v"} or frame_size is None:
+            raise ValueError("short_conv requires K and V weights and frame_size=(height, width)")
+        for pair in weights.values():
+            if (
+                len(pair) != 2
+                or not _matches(pair[0], device, bf, (heads * dim, 1, 5, 5))
+                or not _matches(pair[1], device, bf, (heads * dim, 5))
+            ):
+                raise ValueError("short_conv requires aligned contiguous BF16 [H*128,1,5,5] and [H*128,5] weights")
+    else:
+        grid = (1, tokens)
+
+    if not all(0 <= lo <= i <= hi < frames for i, (lo, hi) in enumerate(bounds.tolist())):
+        raise ValueError("bounds must satisfy 0 <= lo <= frame <= hi < F")
+    return grid, weights
 
 
 def vdn_forward_from_features(
@@ -113,8 +160,7 @@ def vdn_forward_from_features(
     if length > 65536:
         raise ValueError("VDN text length must be <= 65536")
 
-    if not _pipeline._dynamic_available():
-        raise RuntimeError("the 910B VDN pipeline payload is unavailable")
+    grid, weights = _validate_video(q, k, v, beta, bounds, short_conv, frame_size)
     if "910B" not in torch.npu.get_device_name(q.device):
         raise RuntimeError("VDN requires an Ascend 910B device")
     if torch.npu.matmul.allow_hf32 or torch.npu.conv.allow_hf32:
@@ -133,8 +179,10 @@ def vdn_forward_from_features(
             ) or not _fits_text_layout(tb, key_or_value=False):
                 raise ValueError("text K/V require aligned rows and all text strides must fit signed 32-bit offsets")
         else:
-            tk = tv = tb = q.new_empty(0)
-        operands = (*inputs, tk, tv, tb) if length else inputs
+            tk = tv = tb = None
+        operands = [q, k, v, beta, *inputs, *(w for pair in weights.values() for w in pair)]
+        if length:
+            operands.extend((tk, tv, tb))
         if any(torch_npu.get_npu_format(t) not in (0, 2) or t.is_neg() or t.is_conj() for t in operands):
             raise ValueError("VDN frontend inputs require base NPU format without lazy negative or conjugate views")
         if not all(t.is_contiguous() for t in inputs) or any(
@@ -142,32 +190,11 @@ def vdn_forward_from_features(
         ):
             raise ValueError("alpha operands must be contiguous, with 32-byte aligned mean, weights and bias")
 
-        bias = dt_bias.view(-1)
-        tile = _pipeline._panel_size(q, frame_tile, bool(short_conv))
-        alpha = torch.empty((f, h, d), dtype=torch.float32, device=q.device)
-        state = alpha.new_empty((h, d, d)) if length else None
-        frontend = (
-            frame_mean,
-            down_weight,
-            up_weight,
-            bias,
-            a_log,
-            tk,
-            tv,
-            tb,
-            frame_mean.shape[1],
-            length,
-        )
-        return _pipeline.forward(
-            q,
-            k,
-            v,
-            beta,
-            alpha,
-            bounds,
-            state,
-            short_conv=short_conv,
-            frame_size=frame_size,
-            frame_tile=tile,
-            frontend=frontend,
+        k_spatial, k_temporal = weights.get("k", (None, None))
+        v_spatial, v_temporal = weights.get("v", (None, None))
+        return npu_vdn_forward(
+            q, k, v, beta, bounds.contiguous().to(q.device),
+            frame_mean, down_weight, up_weight, dt_bias.view(-1), a_log,
+            tk, tv, tb, k_spatial, k_temporal, v_spatial, v_temporal,
+            grid_h=grid[0], grid_w=grid[1], frame_tile=min(frame_tile or 0, 1024),
         )

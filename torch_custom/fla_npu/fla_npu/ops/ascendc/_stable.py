@@ -2285,6 +2285,26 @@ def npu_chunk_kda_bwd(q, k, v, beta, gk, Aqk, Akk, w, qg, kg, v_new, h, d_o,
     return tuple(restored)
 
 
+def npu_vdn_forward(
+    q, k, v, beta, bounds, frame_mean, down_weight, up_weight, dt_bias, a_log,
+    text_k=None, text_v=None, text_beta=None, k_spatial=None, k_temporal=None,
+    v_spatial=None, v_temporal=None, *, grid_h, grid_w, frame_tile=0,
+):
+    """Launch VDN with NPU bounds [F,2] and optional projected text beta [H,L].
+
+    Q/K/V are [F,H,S,128] views of packed [F,S,H,128] storage. A frame_tile
+    of zero lets the host tiler select the panel size.
+    """
+    import torch
+
+    with torch.npu.device(q.device):
+        return _op("npu_vdn_forward")(
+            q, k, v, beta, bounds, frame_mean, down_weight, up_weight, dt_bias,
+            a_log, text_k, text_v, text_beta, k_spatial, k_temporal, v_spatial,
+            v_temporal, grid_h, grid_w, frame_tile, _current_stream_ptr(),
+        )
+
+
 def npu_merge_fwd_bwd_kernel(
         h, ag_hm, pre_or_post_num_ranks, rank, *, forward=True,
         state_v_first=False):

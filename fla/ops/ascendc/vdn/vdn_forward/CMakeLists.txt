@@ -1,18 +1,18 @@
-cmake_minimum_required(VERSION 3.16)
-# This standalone payload is built by the wheel staging step, outside the OPP.
-if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
-  return()
+# -----------------------------------------------------------------------------------------------------------
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+file(GLOB CURRENT_DIRS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/*)
+if(NOT ENABLE_TEST AND NOT BENCHMARK)
+    list(REMOVE_ITEM CURRENT_DIRS tests)
 endif()
-find_package(ASC REQUIRED)
-project(vdn_forward LANGUAGES ASC CXX)
-set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-
-set(kernel_source op_kernel/vdn_forward.cpp)
-set_source_files_properties("${kernel_source}" PROPERTIES LANGUAGE ASC)
-add_library(vdn_dynamic_device SHARED "${kernel_source}")
-target_compile_options(vdn_dynamic_device PRIVATE --npu-arch=dav-2201 -std=c++17 -O2)
-target_compile_definitions(vdn_dynamic_device PRIVATE CATLASS_ARCH=2201)
-target_include_directories(vdn_dynamic_device PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../third_party/catlass/include"
-  "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../torch_custom/fla_npu/csrc/include")
-target_link_libraries(vdn_dynamic_device PRIVATE ascendcl)
+foreach(SUB_DIR ${CURRENT_DIRS})
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${SUB_DIR}/CMakeLists.txt")
+        add_subdirectory(${SUB_DIR})
+    endif()
+endforeach()

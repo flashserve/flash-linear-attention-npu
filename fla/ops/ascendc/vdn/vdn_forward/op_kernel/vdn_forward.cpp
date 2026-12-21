@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "kernel_operator.h"
+#include "lib/matmul_intf.h"
 #include "vdn_forward_scan.h"
-#include <acl/acl.h>
 #include "vdn_forward_readout.h"
 #include "vdn_forward_prelude.h"
 #include "vdn_forward_vector_conv.h"
@@ -60,11 +60,13 @@ __aicore__ inline void PanelFeatures(Addresses g, int height, int width, bool ke
     SyncAll<false>();
 }
 
-__global__ __aicore__ __mix__(1, 2) void VdnUnified(Addresses g, int height, int width, int tile)
+__aicore__ inline void RunVdnForward(Addresses g, int height, int width, int tile)
 {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     Prelude::Run(g);
 #if defined(__DAV_VEC__)
+    if (g.p[ConvOffsets] != nullptr) {
+        Front::InitGatherOffsets(g.p[ConvOffsets]);
+    }
     Front::SeedBanks(g);
 #endif
     SyncAll<false>();
@@ -126,38 +128,60 @@ __global__ __aicore__ __mix__(1, 2) void VdnUnified(Addresses g, int height, int
             SyncAll<false>();
     }
 }
-extern "C" void vdn_dynamic_forward(void **buf, void **ext, int f, int h, int tile, int steps, int conv, int seed,
-                                    int gh, int gw, float twiceScale, float negativeScaleSquared, int width, int length,
-                                    int textSteps, float textScale, aclrtStream stream, int cores, const int *strides,
-                                    int alphaBf16)
-{
-    Addresses g{};
-    for (int i = 0; i < BufferCount; ++i)
-        g.p[i] = static_cast<uint8_t *>(buf[i]);
-    g.f = f;
-    g.h = h;
-    g.steps = steps;
-    g.conv = conv;
-    g.seed = seed;
-    g.width = width;
-    g.length = length;
-    g.textSteps = textSteps;
-    g.textScale = textScale;
 
-    for (int i = 0; i < 8; ++i)
-        g.extra[i] = static_cast<uint8_t *>(ext[i]);
-    for (int i = 0; i < 6; ++i)
-        g.textStride[i] = strides[i];
-    g.alphaBf16 = alphaBf16;
-    g.tokens = gh * gw;
-    g.span = tile;
-    g.left = 0;
-    g.twiceScale = twiceScale;
-    g.negativeScaleSquared = negativeScaleSquared;
-    // Shorter panels let readout start sooner when there are fewer head
-    // jobs per frame. Larger head counts amortize the panel barriers.
-    const int panels = h <= 8 ? 4 : 2;
-    const int rows = 4 * ((f + 2 * panels) / (4 * panels));
-    g.bridgePanel = rows < 1 ? 1 : (rows < tile ? rows : tile);
-    VdnUnified<<<cores, nullptr, stream>>>(g, gh, gw, tile);
+extern "C" __global__ __aicore__ void vdn_forward(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR beta, GM_ADDR bounds,
+                                                  GM_ADDR frameMean, GM_ADDR downWeight, GM_ADDR upWeight,
+                                                  GM_ADDR dtBias, GM_ADDR aLog, GM_ADDR textK, GM_ADDR textV,
+                                                  GM_ADDR textBeta, GM_ADDR kSpatial, GM_ADDR kTemporal,
+                                                  GM_ADDR vSpatial, GM_ADDR vTemporal, GM_ADDR out, GM_ADDR workspace,
+                                                  GM_ADDR tiling)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    REGISTER_TILING_DEFAULT(VdnForwardTilingData);
+    GET_TILING_DATA_WITH_STRUCT(VdnForwardTilingData, td, tiling);
+    GM_ADDR scratch = AscendC::GetUserWorkspace(workspace);
+    Addresses g{};
+    g.p[Q] = q;
+    g.p[K] = k;
+    g.p[V] = v;
+    g.p[Beta] = beta;
+    g.p[Bounds] = bounds;
+    g.p[Ksp] = kSpatial;
+    g.p[Ktm] = kTemporal;
+    g.p[Vsp] = vSpatial;
+    g.p[Vtm] = vTemporal;
+    g.p[Y] = out;
+    for (int i = Alpha; i < BufferCount; ++i) {
+        g.p[i] = scratch + td.offsets[i - Alpha];
+    }
+    if (!td.cubeConv) {
+        g.p[ConvOffsets] = nullptr;
+    }
+    g.extra[0] = frameMean;
+    g.extra[1] = downWeight;
+    g.extra[2] = upWeight;
+    g.extra[3] = dtBias;
+    g.extra[4] = aLog;
+    g.extra[5] = textK;
+    g.extra[6] = textV;
+    g.extra[7] = textBeta;
+    g.f = td.frames;
+    g.h = td.heads;
+    g.bridgePanel = td.bridgePanel;
+    g.steps = td.steps;
+    g.conv = td.conv;
+    g.seed = td.length > 0;
+    g.width = td.width;
+    g.length = td.length;
+    g.textSteps = td.textSteps;
+    g.textScale = td.textScale;
+    for (int i = 0; i < 6; ++i) {
+        g.textStride[i] = td.textStride[i];
+    }
+    g.alphaBf16 = td.alphaBf16;
+    g.tokens = td.gridH * td.gridW;
+    g.span = td.tile;
+    g.twiceScale = td.twiceScale;
+    g.negativeScaleSquared = td.negativeScaleSquared;
+    RunVdnForward(g, td.gridH, td.gridW, td.tile);
 }

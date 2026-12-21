@@ -255,14 +255,9 @@ def _check_ops_filter(ops_filter):
 
 
 def _build_run_package():
-    from build_vdn_pipeline import split_vdn_selection
-
     soc = get_soc()
-    selection = os.getenv("FLA_NPU_OPS", "").strip()
-    ops_filter, build_vdn = split_vdn_selection(selection)
+    ops_filter = os.getenv("FLA_NPU_OPS", "").strip()
     _check_ops_filter(ops_filter)
-    if selection and not ops_filter and build_vdn:
-        print("[fla-npu build] VDN is a standalone device payload; building the base OPP for this wheel.")
     build_out = REPO_ROOT / "build_out"
     if build_out.exists():
         shutil.rmtree(build_out)
@@ -538,9 +533,6 @@ class FlaNpuBuildPy(_build_py):
         if built_package_dir.exists():
             shutil.rmtree(built_package_dir)
         super().run()
-        from build_vdn_pipeline import stage_vdn_pipeline
-
-        stage_vdn_pipeline(REPO_ROOT, built_package_dir, Path(self.build_lib).parent / "vdn_pipeline")
         run_package = _RUN_PACKAGE or _find_single_run_package()
         _stage_run_package(run_package, Path(self.build_lib) / "fla_npu" / "opp")
         from build_layer_manifest import write_layer_manifest
