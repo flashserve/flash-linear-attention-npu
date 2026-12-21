@@ -14,6 +14,13 @@ from pathlib import Path
 
 from wheel_contract import local_wheel
 
+# Temporary Daily limit while NPU capacity is constrained.
+DAILY_ATK_BRANCHES = {"v26.12.0"}
+
+
+def should_run_atk(channel, branch):
+    return channel != "daily" or branch in DAILY_ATK_BRANCHES
+
 
 def enabled_groups(smoke, target):
     _, entries = smoke.load_catalog()
@@ -110,7 +117,7 @@ def run_regressions(smoke, meta, reports, devices):
     else:
         message = "本次未安排"
     (reports / "models.md").write_text(f"### {meta['target']} 模型回归 · {message}\n", encoding="utf-8")
-    if not meta["run_atk"]:
+    if not should_run_atk(meta["channel"], meta["branch"]):
         return model_status
     # Full ATK is independent of the optional model verdict, including failures.
     atk_status = run(smoke, meta, reports, devices)
@@ -122,12 +129,11 @@ def main():
         env = os.environ
         root = Path(env.get("FLA_PKG_RUN_ROOT", Path.home() / ".local/state/fla-daily"))
         run_id = env["FLA_DAILY_RUN_ID"]
-        plan = json.loads(env["PLAN_JSON"])
-        wheel, meta = local_wheel(root, plan, env["DAILY_BRANCH"], env["DAILY_ARCH"], run_id)
+        wheel, meta = local_wheel(root, json.loads(env["PLAN_JSON"]), env["DAILY_BRANCH"],
+                                  env["DAILY_ARCH"], run_id)
         if platform.machine() != meta["wheel_arch"]:
             raise ValueError(f"Wrong CPU for {wheel.name}")
-        meta.update(runner=env["RUNNER_NAME"], tests=env["GITHUB_SHA"],
-                    run_atk=meta["branch"] == plan["atk_branch"])
+        meta.update(runner=env["RUNNER_NAME"], tests=env["GITHUB_SHA"])
         (Path(env["REPORTS"]) / "wheel.json").write_text(json.dumps(meta, indent=2))
         print(wheel)
         return 0

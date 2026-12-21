@@ -19,9 +19,8 @@ class DailySmokeTests(unittest.TestCase):
         self.addCleanup(work.cleanup)
         self.root = Path(work.name)
         self.plan = {"schema": "fla-npu-daily-plan-v1", "date": "20261214",
-                     "atk_branch": "v26.12.0",
                      "branches": [{"branch": "main", "sha": "a"*40},
-                                  {"branch": "v26.12.0", "sha": "b"*40}]}
+                                  {"branch": "v26.11.0", "sha": "b"*40}]}
 
     def build(self, arch="arm", branch="main"):
         soc = wheel_contract.TARGETS[arch][0]
@@ -41,7 +40,7 @@ class DailySmokeTests(unittest.TestCase):
 
     def test_one_native_wheel_per_version_and_platform(self):
         for arch, tier, suffix in (("arm", "A2", "aarch64"), ("x86", "A5", "x86_64")):
-            for branch in ("main", "v26.12.0"):
+            for branch in ("main", "v26.11.0"):
                 wheel = self.build(arch, branch)
                 path, meta = regression.local_wheel(self.root, self.plan, branch, arch, "42-1")
                 self.assertEqual(path, wheel)
@@ -62,20 +61,6 @@ class DailySmokeTests(unittest.TestCase):
             os.environ["FLA_DAILY_RUN_ID"] = "42-1"
             self.assertEqual(regression.main(), 0)
             self.assertEqual(json.loads((self.root / "wheel.json").read_bytes())["build_id"], "42-1")
-
-    def test_prepare_pins_atk_only_for_the_planned_branch_on_model_day(self):
-        env = dict(FLA_PKG_RUN_ROOT=str(self.root), REPORTS=str(self.root), FLA_DAILY_RUN_ID="42-1",
-                   PLAN_JSON=json.dumps(dict(self.plan, run_models=True)), RUNNER_NAME="runner", GITHUB_SHA="c"*40)
-        for arch, cpu in wheel_contract.ARCH_TO_WHEEL.items():
-            for branch, run_atk in (("main", False), ("v26.12.0", True)):
-                self.build(arch, branch)
-                with patch.dict(os.environ, env, DAILY_ARCH=arch, DAILY_BRANCH=branch), \
-                        patch.object(sys, "argv", ["regression.py", "prepare"]), \
-                        patch.object(regression.platform, "machine", return_value=cpu):
-                    self.assertEqual(regression.main(), 0)
-                meta = json.loads((self.root / "wheel.json").read_bytes())
-                self.assertTrue(meta["run_models"])
-                self.assertEqual(meta["run_atk"], run_atk)
 
     def test_local_wheel_checks_full_commit_and_bytes(self):
         wheel = self.build()

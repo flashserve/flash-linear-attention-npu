@@ -25,7 +25,6 @@ import wheel_contract as wheels
 
 MONDAY = dt.date(2026, 12, 14)
 SHA = "a" * 40
-DAILY = {"DAILY_ATK_BRANCH": "v26.12.0"}
 SETTINGS = {"RELEASE_ENABLED": "true", "RELEASE_VERSION": "26.11.0"}
 REF = {"ref": "refs/heads/v26.11.0", "object": {"type": "commit", "sha": SHA}}
 
@@ -46,19 +45,19 @@ class TriggerTests(unittest.TestCase):
     @patch.object(ci, "build_plan", side_effect=daily)
     def test_one_model_day_or_disabled(self, build):
         for weekday in range(8):
-            env = dict(DAILY, DAILY_MODEL_WEEKDAY=str(weekday))
+            env = {"DAILY_MODEL_WEEKDAY": str(weekday)}
             plans = [ci.workflow_plan("daily", "schedule", env, MONDAY + dt.timedelta(days=i)) for i in range(7)]
             self.assertEqual([i for i, plan in enumerate(plans, 1) if plan["run_models"]],
                              [weekday] if weekday else [])
             self.assertTrue(all(len(wheels.expected_rows(p)) == 6 for p in plans))
-        self.assertFalse(ci.workflow_plan("daily", "schedule", DAILY, MONDAY)["run_models"])
+        self.assertFalse(ci.workflow_plan("daily", "schedule", {}, MONDAY)["run_models"])
         with self.assertRaises(ValueError):
             ci.workflow_plan("daily", "push", {}, MONDAY)
 
     @patch.object(ci, "build_plan", side_effect=daily)
     def test_manual_daily_reuses_scheduled_plan_even_when_timer_is_off(self, build):
         for weekday in ("0", "1", "7"):
-            env = dict(DAILY, DAILY_MODEL_WEEKDAY=weekday, DAILY_MIRROR_SCHEDULE="enabled")
+            env = {"DAILY_MODEL_WEEKDAY": weekday, "DAILY_MIRROR_SCHEDULE": "enabled"}
             scheduled = ci.workflow_plan("daily", "schedule", env, MONDAY)
             scheduled_call = build.call_args
             env["DAILY_MIRROR_SCHEDULE"] = "disabled"
@@ -71,10 +70,7 @@ class TriggerTests(unittest.TestCase):
         with patch.object(ci, "request_json") as request:
             for weekday in ("8", "-1", "Mon", "01"):
                 with self.assertRaises(ValueError):
-                    ci.workflow_plan("daily", "schedule", dict(DAILY, DAILY_MODEL_WEEKDAY=weekday), MONDAY)
-            for env in ({}, {"DAILY_ATK_BRANCH": "main"}, {"DAILY_ATK_BRANCH": "v99.99.0"}):
-                with self.assertRaisesRegex(ValueError, "DAILY_ATK_BRANCH"):
-                    ci.workflow_plan("daily", "schedule", env, MONDAY)
+                    ci.workflow_plan("daily", "schedule", {"DAILY_MODEL_WEEKDAY": weekday}, MONDAY)
             for env in ({}, dict(SETTINGS, RELEASE_ENABLED="false"), dict(SETTINGS, RELEASE_VERSION=""),
                         dict(SETTINGS, RELEASE_VERSION="26.11.0.post1"), dict(SETTINGS, RELEASE_VERSION="../main")):
                 with self.assertRaises(ValueError):
@@ -86,7 +82,6 @@ class TriggerTests(unittest.TestCase):
     def test_release_always_runs_models_and_pins_six_wheels(self):
         plan = release()
         self.assertTrue(plan["run_models"])
-        self.assertEqual(plan["atk_branch"], "v26.11.0")
         rows = wheels.expected_rows(plan)
         self.assertEqual(len(rows), 6)
         self.assertEqual({(r["sha"], r["branch"], r["version"]) for r in rows},
@@ -115,10 +110,7 @@ class TriggerTests(unittest.TestCase):
             job, = caller["jobs"].values()
             self.assertEqual(job["uses"], "./.github/workflows/build-regression.yml")
             self.assertEqual(job.get("secrets"), "inherit", name)
-            inputs = {"channel": channel}
-            if channel == "daily":
-                inputs["daily_atk_branch"] = "v26.12.0"
-            self.assertEqual(job["with"], inputs)
+            self.assertEqual(job["with"], {"channel": channel})
             self.assertIn(switch, job["if"])
             self.assertIn("github.ref == 'refs/heads/main'", job["if"])
             if channel == "daily":
@@ -129,8 +121,6 @@ class TriggerTests(unittest.TestCase):
         self.assertEqual(list(shared["on"]), ["workflow_call"])
         jobs = shared["jobs"]
         self.assertEqual(set(jobs), {"plan", "native"})
-        pin, = (s for s in jobs["plan"]["steps"] if s.get("id") == "pin")
-        self.assertEqual(pin["env"]["DAILY_ATK_BRANCH"], "${{ inputs.daily_atk_branch }}")
         native = jobs["native"]
         self.assertEqual(native["needs"], "plan")
         self.assertEqual(native["environment"], "daily-mirror")
@@ -208,10 +198,9 @@ class PipelineTests(unittest.TestCase):
             rejected = {"target": 0, "other": 2}.get(fail)
             self.assertEqual(uploads, [row for i, row in enumerate(builds) if i != rejected])
             self.assertEqual(tests, [(b, arch) for b in queued if (b, target) in uploads])
+            if "main" in branches:
+                self.assertIn("按计划跳过", (reports / "main/summary.md").read_text(encoding="utf-8"))
             for branch in branches:
-                if branch != plan["atk_branch"]:
-                    summary = (reports / branch / "summary.md").read_text(encoding="utf-8")
-                    self.assertIn("全量 ATK · 按计划跳过", summary)
                 verified = json.loads((reports / branch / "upload.json").read_bytes())["verified"]
                 expected = [soc for b, soc in uploads[int(fail == "upload"):] if b == branch]
                 self.assertEqual([r["soc"] for r in verified], expected)
@@ -221,22 +210,13 @@ class PipelineTests(unittest.TestCase):
         with patch.object(ci, "DEFAULT_BRANCHES", branches), \
                 patch.object(ci, "has_formal_release", side_effect=lambda b, *_: (b in branches[1:3], "")), \
                 patch.object(ci, "resolve_commit", return_value=SHA):
-            plan = ci.workflow_plan("daily", "schedule", DAILY, MONDAY)
-            models = ci.workflow_plan("daily", "workflow_dispatch", dict(DAILY, DAILY_MODEL_WEEKDAY="1"), MONDAY)
+            plan = ci.workflow_plan("daily", "schedule", {}, MONDAY)
         self.assertEqual([r["branch"] for r in plan["branches"]], ["main", "v26.12.0"])
-        self.assertEqual(plan["atk_branch"], "v26.12.0")
-        self.assertEqual(models, dict(plan, run_models=True))
         for arch in ("arm", "x86"):
             self.exercise(plan, arch, ["v26.12.0"])
-            self.exercise(models, arch, ["main", "v26.12.0"])
+            self.exercise(dict(plan, run_models=True), arch, ["main", "v26.12.0"])
+            self.exercise(dict(plan, branches=plan["branches"][:1]), arch, [])
             self.exercise(release(), arch, ["v26.11.0"])
-
-    def test_released_atk_branch_does_not_fall_back_to_main(self):
-        with patch.object(ci, "has_formal_release", side_effect=lambda b, *_: (b != "main", "")), \
-                patch.object(ci, "resolve_commit", return_value=SHA):
-            plan = ci.workflow_plan("daily", "schedule", DAILY, MONDAY)
-        self.assertIsNone(plan["atk_branch"])
-        self.exercise(plan, "arm", [])
 
     def test_partial_checkout_cannot_build_or_publish(self):
         def partial(repo, sha):
@@ -256,7 +236,7 @@ class PipelineTests(unittest.TestCase):
                 test.assert_not_called()
 
     def test_independent_failures_do_not_cancel_other_work(self):
-        plan = dict(daily(MONDAY), channel="daily", run_models=False, atk_branch="v26.12.0")
+        plan = dict(daily(MONDAY), channel="daily")
         plan["branches"].append({"branch": "v26.12.0", "sha": "b" * 40})
         for failure in ("target", "other", "upload", "regression"):
             with self.subTest(failure=failure):
@@ -340,10 +320,12 @@ class NativeBuildTests(unittest.TestCase):
 
 
 class RegressionTests(unittest.TestCase):
-    def exercise(self, enabled, model_rc, atk_rc, *, run_atk=True):
+    def exercise(self, enabled, model_rc, atk_rc, *, channel="daily", branch="v26.12.0"):
         with tempfile.TemporaryDirectory() as tmp:
             reports = Path(tmp)
-            meta = dict(run_models=enabled, run_atk=run_atk, sha=SHA, version="26.11.0", date="20261214", target="A5")
+            version = branch[1:] if channel == "release" else wheels.version_for(branch, "20261214", SHA)
+            meta = dict(channel=channel, branch=branch, run_models=enabled, sha=SHA,
+                        version=version, date="20261214", target="A5")
             order = []
 
             def model(cmd, env):
@@ -365,12 +347,16 @@ class RegressionTests(unittest.TestCase):
 
             with patch.object(smoke.subprocess, "run", side_effect=model), patch.object(smoke, "run", side_effect=atk):
                 result = smoke.run_regressions(None, meta, reports, 1)
-            self.assertEqual(order, (["model"] if enabled else []) + (["atk"] if run_atk else []))
-            self.assertEqual(result, int((run_atk and bool(atk_rc)) or (enabled and model_rc != 0)))
+            self.assertEqual(order, (["model"] if enabled else []) + (["atk"] if atk_rc is not None else []))
+            self.assertEqual(result, int(bool(atk_rc) or (enabled and model_rc != 0)))
 
-    def test_model_only_keeps_verdict_without_running_atk(self):
-        for model_rc in (0, 1, None):
-            self.exercise(True, model_rc, 1, run_atk=False)
+    def test_daily_other_branches_only_run_models_and_preserve_failures(self):
+        for branch in ("main", "v26.11.0"):
+            for model_rc in (0, 1, None):
+                self.exercise(True, model_rc, None, branch=branch)
+
+    def test_release_ignores_daily_atk_limit(self):
+        self.exercise(True, 0, 1, channel="release", branch="v26.11.0")
 
     def test_atk_runs_once_after_models_even_if_failed_or_missing(self):
         for model_rc in (0, 1, None):

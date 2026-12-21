@@ -19,4 +19,3 @@ jobs:
     secrets: inherit
     with:
       channel: daily
-      daily_atk_branch: v26.12.0

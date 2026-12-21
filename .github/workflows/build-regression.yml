@@ -6,9 +6,6 @@ on:
       channel:
         type: string
         required: true
-      daily_atk_branch:
-        type: string
-        required: false
 
 permissions:
   contents: read
@@ -44,7 +41,6 @@ jobs:
           RELEASE_ENABLED: ${{ vars.RELEASE_ENABLED }}
           RELEASE_VERSION: ${{ vars.RELEASE_VERSION }}
           DAILY_MODEL_WEEKDAY: ${{ vars.DAILY_MODEL_WEEKDAY }}
-          DAILY_ATK_BRANCH: ${{ inputs.daily_atk_branch }}
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 ci/publish/package_plan.py
 

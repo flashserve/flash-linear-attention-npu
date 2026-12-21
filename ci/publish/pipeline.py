@@ -9,6 +9,7 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import regression
 from build_wheels import build_native
 from package_plan import atomic_write
 from upload_plan import upload
@@ -37,6 +38,7 @@ def run():
     credentials = os.environ.pop("OBS_ACCESS_KEY", ""), os.environ.pop("OBS_SECRET_KEY", "")
     env = os.environ.copy()
     plan = json.loads(env["PLAN_JSON"])
+    run_models = plan.get("run_models", False)
     arch = env["DAILY_ARCH"]
     target = TARGETS[arch][0]
     rows = [r for r in expected_rows(plan) if r["arch"] == arch]
@@ -62,10 +64,10 @@ def run():
             branch, soc = row["branch"], row["soc"]
             dest = reports / branch
             dest.mkdir(parents=True, exist_ok=True)
-            run_atk = branch == plan["atk_branch"]
+            run_atk = regression.should_run_atk(plan["channel"], branch)
             if soc == target and not run_atk:
                 (dest / "summary.md").write_text("### 全量 ATK · 按计划跳过\n", encoding="utf-8")
-                if not plan["run_models"]:
+                if not run_models:
                     (dest / "models.md").write_text("### 模型回归 · 本次未安排\n", encoding="utf-8")
             repo = Path(sources) / branch
             if branch in unavailable:
@@ -86,7 +88,7 @@ def run():
                 print(f"::error::Build or verification failed for {label}", flush=True)
                 continue
             pending.append(publisher.submit(attempt, f"OBS {label}", publish, wheel, info))
-            if soc == target and (run_atk or plan["run_models"]):
+            if soc == target and (run_atk or run_models):
                 test_env = dict(env, DAILY_BRANCH=branch, REPORTS=str(dest))
                 print(f"Queued local regression for {label}", flush=True)
                 pending.append(devices.submit(attempt, f"Regression {label}", subprocess.run,
