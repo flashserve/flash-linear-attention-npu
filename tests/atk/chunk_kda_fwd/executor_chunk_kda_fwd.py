@@ -38,22 +38,6 @@ from atk.tasks.api_execute import register
 from atk.tasks.api_execute.base_api import BaseApi
 
 
-def _register_mixed_tolerance_bm_if_missing() -> None:
-    """Keep the official comparison usable with ATK versions that only ship single_bm."""
-    try:
-        from atk.tasks.task_plugins_register import ACCURACY_REGISTRY
-        import atk.tasks.post_process.single_benchmark_compare as sbc
-    except Exception:
-        return
-    if "mixed_tolerance_bm" not in ACCURACY_REGISTRY:
-        ACCURACY_REGISTRY.register_with_key(
-            "mixed_tolerance_bm",
-            sbc.SingleBenchmarkAccuracyCompare,
-        )
-
-
-_register_mixed_tolerance_bm_if_missing()
-
 
 _DTYPES = {
     "bf16": torch.bfloat16,
