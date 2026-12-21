@@ -27,7 +27,7 @@ def check_export(offsets, repeats):
     options = dict(
         chunk_size=64, cu_seqlens=offsets, chunk_indices=indices, use_qk_l2norm_in_kernel=True
     )
-    # Prepare consumes BNSD inputs. The fused forward below consumes BSND.
+    # Prepare consumes BNSD inputs. The full forward below consumes BSND.
     inputs = [x.transpose(1, 2).contiguous() for x in (q, k, v, g, beta)]
     reference = ascendc.npu_chunk_gated_delta_rule_fwd_prepare(*inputs, **options)[0]
     expected = reference.transpose(1, 2).contiguous()
