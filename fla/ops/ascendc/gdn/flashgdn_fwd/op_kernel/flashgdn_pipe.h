@@ -235,10 +235,10 @@ struct Plan {
     }
 #if defined(__DAV_C220_VEC__)
     // 两条递推流共享五个生产者。各流继续使用自己的序号、记录槽及代次。
-    // 各流独立编号。固定生产者依次取 0/2 或 1/3，共享生产者取 4，周期为 5。
+    // 相邻两流独立编号，每个生产者处理各自流上相同的模 5 余数。
     struct StreamCursor {
         uint64_t chain;
-        uint32_t cid, pos, step;
+        uint32_t cid, pos;
         uint32_t first, end, seq, head, start, len;
         Job job;
     };
@@ -260,17 +260,16 @@ struct Plan {
         j.epoch = x.pos / DEPTH + 1;
         j.rec = records + uint64_t(slot) * RECORD;
         j.flag = flags + slot * 3 * LINE;
-        x.pos += x.step;
-        if (x.step != 5) x.step = 5 - x.step;
+        x.pos += 5;
         return true;
     }
-    __aicore__ inline bool CanIssue(const Job &j)
+    __aicore__ inline bool SlotReady(const Job &j)
     {
-        // 仅作双路选取，实际消费沿用原来的 Wait 和 DDR 屏障。
-        if (j.epoch > 1 && AscendC::ReadGmBypassDCache<int32_t>(
-                reinterpret_cast<__gm__ int32_t *>(j.flag + 2 * LINE)) < static_cast<int32_t>(j.epoch - 1)) {
-            return false;
-        }
+        return j.epoch <= 1 || AscendC::ReadGmBypassDCache<int32_t>(
+            reinterpret_cast<__gm__ int32_t *>(j.flag + 2 * LINE)) >= static_cast<int32_t>(j.epoch - 1);
+    }
+    __aicore__ inline bool ScoreReady(const Job &j)
+    {
         return AscendC::ReadGmBypassDCache<int32_t>(
             reinterpret_cast<__gm__ int32_t *>(j.scoreFlag)) >= 1;
     }
@@ -280,24 +279,22 @@ struct Plan {
         const uint32_t pairs = states / 2;
         const uint32_t cid = id % pairs;
         const uint32_t lane = id / pairs;
-        const bool shared = lane == 4;
-        const uint32_t owner = cid + ((lane & 1U) ? pairs : 0);
         StreamCursor a{}, b{};
-        a.chain = a.cid = owner;
-        a.pos = shared ? 4 : lane / 2;
-        a.step = shared ? 5 : 2;
-        b.chain = b.cid = cid + pairs;
-        b.pos = 4;
-        b.step = 5;
+        a.chain = a.cid = 2 * cid;
+        b.chain = b.cid = a.cid + 1;
+        a.pos = b.pos = lane;
         bool left = NextBlock(a);
-        bool right = shared && NextBlock(b);
-        bool preferRight = false;
+        bool right = NextBlock(b);
+        bool preferRight = (lane & 1U) != 0;
         while (left || right) {
             bool second = !left;
             if (left && right) {
-                // 两路都有任务时，轮流优先。未释放的槽或未发布的分数不阻塞另一侧。
                 second = preferRight;
-                while (!CanIssue(second ? b.job : a.job)) {
+                // 仅在两边槽都忙时轮询。分数相同可直接开始准备，异步等分留在发布因子后。
+                while (!SlotReady(second ? b.job : a.job)) second = !second;
+                const Job &pick = second ? b.job : a.job;
+                const Job &peer = second ? a.job : b.job;
+                if (pick.score != peer.score && !ScoreReady(pick) && SlotReady(peer) && ScoreReady(peer)) {
                     second = !second;
                 }
                 preferRight = !second;
