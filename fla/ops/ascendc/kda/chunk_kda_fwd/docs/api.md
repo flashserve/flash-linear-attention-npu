@@ -87,9 +87,8 @@ outputs = chunk_kda_fwd(
 - 必须 `use_qk_l2norm_in_kernel=true`、`use_beta_sigmoid_in_kernel=true`、
   `allow_neg_eigval=false`、`use_exp2=true`；chunk32 的 epsilon 固定为 `1e-6`，Python、
   Stable 与 aclnn V2 对其它值一律拒绝（返回 `ACLNN_ERR_PARAM_INVALID`），不会静默丢弃。
-- `attnOut/aqkOut` 为必选输出，`akkOut` 可选；`akkOut=nullptr` 时由 fused L0 分配同形状内部
-  缓冲区，不向 aclnn 调用方导出。Python/stable 默认仍返回 `Aqk/Akk`；`disable_recompute=true`
-  时额外导出 `gk/qg_scaled/kg/v_new/h`。
+- `attnOut/aqkOut` 为必选输出，`akkOut` 可选。Python/stable 默认仍返回 `Aqk/Akk`；
+  `disable_recompute=true` 时额外导出 `gk/qg_scaled/kg/v_new/h`。
   chunk32 五输出采用 all-or-none，`return_intermediate_states=true` 不能单独请求 h，需与
   `disable_recompute=true` 一起使用。`w/u` 和另外 5 个反向保存值仍不导出。
 - `chunk_indices` 仅接受与 `cu_seqlens` 对应的 canonical sequence-major 顺序。
@@ -227,10 +226,8 @@ aclnnStatus aclnnChunkKdaFwd(
 
 aclnn L2 只描述张量与算法契约，不接收或解释 autograd 重计算策略：
 
-- chunk64 的 `attnOut/aqkOut` 是必选输出；`akkOut` 与 op def 一致为可选，传 `nullptr`
-  时算子内部自建不导出的占位张量，三算子组合入口随之落到 Prepare 的 `none` 档
-  （少一次 `Akk` 搬出）。chunk32 同样只要求 `attnOut/aqkOut` 非空；`akkOut` 缺省时由 fused L0
-  按 `Aqk` 的完整形状分配内部缓冲区，不向调用方导出，详见下面的 chunk32 输出契约。
+- chunk32/64 的 `attnOut/aqkOut` 是必选输出；`akkOut` 与 op def 一致为可选，传 `nullptr`
+  时不导出。chunk64 三算子组合入口此时落到 Prepare 的 `none` 档（少一次 `Akk` 搬出）。
 - `finalStateOut/gkOut/wOut/uOut/qgOut/kgOut/vNewOut/hOut` 均为相互独立的可选输出。
 - `w/u/qg/kg/vNew/h` 的 L0 阶段固定写内部 compute 张量；对应可选输出非空时，L2 通过
   `ViewCopy` 导出，为空时只保留前向内部生命周期。`gkOut` 非空时直接复用为 `gkCompute`，
@@ -277,8 +274,7 @@ V2 chunk64 的形参尾部另有 5 个可选输出指针
 - `gkOut/qgOut/kgOut/vNewOut/hOut` 可独立为空，非空时导出对应结果；`wOut/uOut`
   以及 V2 的 5 个反向保存值指针必须全部为 `nullptr`，任一非空返回 `ACLNN_ERR_PARAM_INVALID`。
 - fused 直接写出 `Aqk/Akk`，dtype 为 BF16，dense 布局为 `[B,HV,T,32]`，packed varlen
-  为 `[HV,T_total,32]`，公开输出必须连续。`Aqk` 必选；`Akk` 可选，空指针时使用同形状内部
-  缓冲区承接核内写出，不返回给调用方。
+  为 `[HV,T_total,32]`，公开输出必须连续。`Aqk` 必选；`Akk` 可选。
 - `gk` 为 FP32，dense 为 `[B,HV,T,K]`，packed varlen 为 `[HV,T_total,K]`。
   `qg_scaled/kg/v_new` 与 q 同为 BF16，dense 为 `[B,HV,T,D]`，packed varlen 为 `[HV,T_total,D]`，
   其中 qg/kg 的 `D=K`，v_new 的 `D=V`。`h` 与 q 同为 BF16，dense 为
