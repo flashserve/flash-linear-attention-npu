@@ -1075,9 +1075,10 @@ template <uint32_t id, bool gate_f32, bool beta_f32, bool varlen, bool tail>
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
-template <uint32_t id>
+template <uint32_t id, bool ExportNd>
 	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::vec_prepare_qplus_kplus_kminus_kres(__ubuf__ void *qplus_ub, __ubuf__ void *qplusb_ub, __ubuf__ void *kplus_ub, __ubuf__ void *kplusb_ub,
-		__ubuf__ void *kminus_ub, __ubuf__ void *kres_ub, __ubuf__ void *gate_sc_ub, __ubuf__ void *gamma_ub)
+		__ubuf__ void *kminus_ub, __ubuf__ void *kres_ub, __ubuf__ void *gate_sc_ub, __ubuf__ void *gamma_ub,
+		__ubuf__ void *gk_nd_ub, __ubuf__ void *qg_nd_ub, __ubuf__ void *kg_nd_ub)
 	{
 		uint32_t scale_bits = (uint32_t)scale16 << bits_per_16b_elem;
 		float scale = *((float *)&scale_bits);
@@ -1188,10 +1189,16 @@ template <uint32_t id>
 				Cast<T, float, f2bfZero>((RegTensor<T> &)vreg_kres1_f32_low, vreg_kres1_f32_low, preg_all);
 				Or((RegTensor<uint16_t> &)vreg_pack, (RegTensor<uint16_t> &)vreg_kres1_f32_low, (RegTensor<uint16_t> &)vreg_kres1_f32_high, preg_all);
 				DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>((__ubuf__ T *)kres_ub + i*block_elems_16b, vreg_pack, 33, preg_all);
+				if constexpr (ExportNd) {
+					DataCopy((__ubuf__ T *)kg_nd_ub + i*key_dim, vreg_pack, preg_all);
+				}
 				Cast<T, float, f2bfOne>((RegTensor<T> &)vreg_kres2_f32_high, vreg_kres2_f32_high, preg_all);
 				Cast<T, float, f2bfZero>((RegTensor<T> &)vreg_kres2_f32_low, vreg_kres2_f32_low, preg_all);
 				Or((RegTensor<uint16_t> &)vreg_pack, (RegTensor<uint16_t> &)vreg_kres2_f32_low, (RegTensor<uint16_t> &)vreg_kres2_f32_high, preg_all);
 				DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>((__ubuf__ T *)kres_ub + i*block_elems_16b + chunk_half_rows*block_elems_16b, vreg_pack, 33, preg_all);
+				if constexpr (ExportNd) {
+					DataCopy((__ubuf__ T *)kg_nd_ub + (i + chunk_half_rows)*key_dim, vreg_pack, preg_all);
+				}
 
 				// 前半 kPlus。
 				Mul(vreg_gg1, vreg_kk1_f32_low, vreg_gs1_exp, preg_all);
@@ -1233,6 +1240,9 @@ template <uint32_t id>
 				Cast<T, float, f2bfOne>((RegTensor<T> &)vreg_gg3, vreg_gg3, preg_all);
 				Or((RegTensor<uint16_t> &)vreg_pack, (RegTensor<uint16_t> &)vreg_gg1, (RegTensor<uint16_t> &)vreg_gg3, preg_all);
 				DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>((__ubuf__ T *)qplus_ub + i*block_elems_16b, vreg_pack, 33, preg_all);
+				if constexpr (ExportNd) {
+					DataCopy((__ubuf__ T *)qg_nd_ub + i*key_dim, vreg_pack, preg_all);
+				}
 
 				Mul(vreg_gg1, vreg_qq2_f32_low, vreg_gss3_exp, preg_all);
 				Mul(vreg_gg3, vreg_qq2_f32_high, vreg_gss4_exp, preg_all);
@@ -1246,6 +1256,26 @@ template <uint32_t id>
 				Cast<T, float, f2bfOne>((RegTensor<T> &)vreg_gg4, vreg_gg4, preg_all);
 				Or((RegTensor<uint16_t> &)vreg_pack, (RegTensor<uint16_t> &)vreg_gg2, (RegTensor<uint16_t> &)vreg_gg4, preg_all);
 				DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>((__ubuf__ T *)qplus_ub + i*block_elems_16b + chunk_half_rows*block_elems_16b, vreg_pack, 33, preg_all);
+				if constexpr (ExportNd) {
+					DataCopy((__ubuf__ T *)qg_nd_ub + (i + chunk_half_rows)*key_dim, vreg_pack, preg_all);
+
+					// Public gk: cumulative natural-log gate converted to log2 units.
+					constexpr float log2e = 1.44269504088896340736f;
+					Add(vreg_gg1, vreg_gss3, vreg_gs3, preg_all);
+					Add(vreg_gg2, vreg_gss4, vreg_gs4, preg_all);
+					Muls(vreg_gg1, vreg_gg1, log2e, preg_all);
+					Muls(vreg_gg2, vreg_gg2, log2e, preg_all);
+					Muls(vreg_gg3, vreg_gs1, log2e, preg_all);
+					Muls(vreg_gg4, vreg_gs2, log2e, preg_all);
+					Interleave((RegTensor<uint32_t> &)vreg_gg3, (RegTensor<uint32_t> &)vreg_gg4,
+						(RegTensor<uint32_t> &)vreg_gg3, (RegTensor<uint32_t> &)vreg_gg4);
+					Interleave((RegTensor<uint32_t> &)vreg_gg1, (RegTensor<uint32_t> &)vreg_gg2,
+						(RegTensor<uint32_t> &)vreg_gg1, (RegTensor<uint32_t> &)vreg_gg2);
+					DataCopy((__ubuf__ float *)gk_nd_ub + i*key_dim, vreg_gg3, preg_all);
+					DataCopy((__ubuf__ float *)gk_nd_ub + i*key_dim + half_channels, vreg_gg4, preg_all);
+					DataCopy((__ubuf__ float *)gk_nd_ub + (i + chunk_half_rows)*key_dim, vreg_gg1, preg_all);
+					DataCopy((__ubuf__ float *)gk_nd_ub + (i + chunk_half_rows)*key_dim + half_channels, vreg_gg2, preg_all);
+				}
 
 			}
 			// T=1:kRes 因子恒为 2^(γ−G)=2^0=1(γ≡G),行 0 直接写归一化 k
@@ -1254,6 +1284,9 @@ template <uint32_t id>
 				RegTensor<T> vreg_k0;
 				DataCopy(vreg_k0, (__ubuf__ T *)k_ub[id]);
 				DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>((__ubuf__ T *)kres_ub, vreg_k0, 33, preg_all);
+				if constexpr (ExportNd) {
+					DataCopy((__ubuf__ T *)kg_nd_ub, vreg_k0, preg_all);
+				}
 			}
 		}
 
