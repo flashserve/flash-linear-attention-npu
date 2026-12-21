@@ -57,13 +57,13 @@ struct PrepareVec {
         auto index = Ub<uint32_t>(PackedIndex, PackedCount);
         auto eye = Ub<float>(Eye, 1024);
         auto gamma = Ub<float>(GammaEye, 256);
-        auto strict = Ub<float>(Strict, 1024);
-        auto causal = Ub<float>(Causal, 1024);
+        auto strict = Ub<uint32_t>(Strict, 1024);
+        auto causal = Ub<uint32_t>(Causal, 1024);
         Duplicate(index, uint32_t{0}, PackedCount);
         Duplicate(eye, 0.0f, 1024);
         Duplicate(gamma, 0.0f, 256);
-        Duplicate(strict, 0.0f, 1024);
-        Duplicate(causal, 0.0f, 1024);
+        Duplicate(strict, uint32_t{0}, 1024);
+        Duplicate(causal, uint32_t{0}, 1024);
         PipeBarrier<PIPE_V>();
         // 保存 0..31，后续只发 Vector 指令生成字节偏移，不在热循环用 Scalar 重写索引。
         Muls(Ub<int32_t>(GateRows, 32), tokenIndex, int32_t{1}, 32);
@@ -84,8 +84,8 @@ struct PrepareVec {
             uint64_t lower[2] = {(uint64_t{1} << row) - 1, 0};
             uint64_t inclusive[2] = {(uint64_t{1} << (row + 1)) - 1, 0};
             Duplicate(eye[row * 32], 1.0f, diag, 1, 1, 4);
-            if (row != 0) Duplicate(strict[row * 32], 1.0f, lower, 1, 1, 4);
-            Duplicate(causal[row * 32], 1.0f, inclusive, 1, 1, 4);
+            if (row != 0) Duplicate(strict[row * 32], uint32_t{0xffffffff}, lower, 1, 1, 4);
+            Duplicate(causal[row * 32], uint32_t{0xffffffff}, inclusive, 1, 1, 4);
         }
         for (uint32_t row = 0; row < 16; ++row) {
             uint64_t diag[2] = {uint64_t{1} << row, 0};
@@ -337,21 +337,18 @@ struct PrepareVec {
         PipeBarrier<PIPE_V>();
         Exp(work, work, 1024);
         PipeBarrier<PIPE_V>();
-        Mul(work, work, Ub<float>(Causal, 1024), 1024);
-        PipeBarrier<PIPE_V>();
         Fence<HardEvent::MTE2_V>();
         Mul(work, work, Ub<float>(Qk, 1024), 1024);
         PipeBarrier<PIPE_V>();
         Muls(work, work, j.scale, 1024);
         PipeBarrier<PIPE_V>();
-        // 因果上三角与无效行显式清零，避免 score padding 参与尾块。
-        for (uint32_t row = 0; row < valid; ++row) {
-            if (row < 31) {
-                uint64_t mask[2] = {(uint64_t{0xffffffff} << (row + 1)) & uint64_t{0xffffffff}, 0};
-                Duplicate(work[row * 32], 0.0f, mask, 1, 1, 4);
-            }
+        // 低半字和高半字同时保留或清零，屏蔽区恒为正零。尾行另行覆盖。
+        auto bits = work.template ReinterpretCast<uint16_t>();
+        And(bits, bits, Ub<uint16_t>(Causal, 2048), 2048);
+        if (valid < 32) {
+            PipeBarrier<PIPE_V>();
+            Duplicate(work[valid * 32], 0.0f, (32 - valid) * 32);
         }
-        if (valid < 32) Duplicate(work[valid * 32], 0.0f, (32 - valid) * 32);
         PipeBarrier<PIPE_V>();
         Fence<HardEvent::MTE3_V>();
         Cast(Ub<bfloat16_t>(Output, 1024), work, RoundMode::CAST_RINT, 1024);
@@ -369,13 +366,11 @@ struct PrepareVec {
         PipeBarrier<PIPE_V>();
         Mul(work, work, Ub<float>(Kk, 1024), 1024);
         PipeBarrier<PIPE_V>();
-        Mul(work, work, Ub<float>(Strict, 1024), 1024);
-        PipeBarrier<PIPE_V>();
-        for (uint32_t row = 0; row < valid; ++row) {
-            uint64_t mask[2] = {(uint64_t{0xffffffff} << row) & uint64_t{0xffffffff}, 0};
-            Duplicate(work[row * 32], 0.0f, mask, 1, 1, 4);
+        And(bits, bits, Ub<uint16_t>(Strict, 2048), 2048);
+        if (valid < 32) {
+            PipeBarrier<PIPE_V>();
+            Duplicate(work[valid * 32], 0.0f, (32 - valid) * 32);
         }
-        if (valid < 32) Duplicate(work[valid * 32], 0.0f, (32 - valid) * 32);
         PipeBarrier<PIPE_V>();
         // L 的 BF16 边界与原私有 Prepare 一致。
         Cast(Ub<bfloat16_t>(Input, 1024), work, RoundMode::CAST_RINT, 1024);
