@@ -36,5 +36,7 @@ install(DIRECTORY "${_flashgdn_dependencies}/internal"
 add_ops_compile_options(
     OP_NAME FlashGdnFwd
     OPTIONS --cce-auto-sync=off
+            -DReadGmBypassDCache=ReadGmByPassDCache
+            -DWriteGmBypassDCache=WriteGmByPassDCache
             -Wno-deprecated-declarations
 )
