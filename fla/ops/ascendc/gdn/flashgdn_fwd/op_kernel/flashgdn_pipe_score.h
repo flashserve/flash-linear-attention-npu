@@ -24,20 +24,26 @@ struct ScoreCube {
         bfloat16_t, Catlass::layout::ColumnMajor,
         float, Catlass::layout::RowMajor>;
 
-    AscendC::LocalTensor<bfloat16_t> left_, l0a_, l0b_;
-    AscendC::LocalTensor<float> l0c_;
+    // 两组独立视图，每组 L1/L0A/L0B/L0C 用量分别为 16/16/8/8 KiB。
+    // 只保留上一份尚待发布的标志。连续编号按实际任务推进，跳过的空段不占槽。
+    DeviceAddress pendingFlag = nullptr;
+    uint32_t bank = 0;
 
-    __aicore__ inline void Init()
+    __aicore__ inline void PublishPending()
     {
-        // L1 [0,16 KiB) 只放 [K;Q]，L0B 从同一份 K 取数。
-        left_ = AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::A1, 0, 64 * 128);
-        l0a_ = AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::A2, 0, 64 * 128);
-        l0b_ = AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::B2, 0, 128 * 32);
-        l0c_ = AscendC::LocalTensor<float>(AscendC::TPosition::CO1, 0, 64 * 32);
+        if (pendingFlag != nullptr) {
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(static_cast<event_t>(bank ^ 1U));
+            Post(pendingFlag, 1);
+        }
     }
 
     __aicore__ inline void Run(const Job &j)
     {
+        const event_t event = static_cast<event_t>(bank);
+        auto left_ = AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::A1, bank * 16384, 64 * 128);
+        auto l0a_ = AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::A2, bank * 16384, 64 * 128);
+        auto l0b_ = AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::B2, bank * 8192, 128 * 32);
+        auto l0c_ = AscendC::LocalTensor<float>(AscendC::TPosition::CO1, bank * 8192, 64 * 32);
         const uint32_t valid = j.valid < 32 ? j.valid : 32;
         auto left = tla::MakeTensor(left_,
             tla::MakeLayout<bfloat16_t, typename Copy::LayoutTagL1A>(uint32_t{64}, uint32_t{128}),
@@ -67,8 +73,8 @@ struct ScoreCube {
             copyA(top, kA);
             copyA(bottom, qA);
         }
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(event);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(event);
 
         auto a0 = tla::MakeTensor(l0a_,
             tla::MakeLayout<bfloat16_t, typename Copy::LayoutTagL0A>(uint32_t{64}, uint32_t{128}),
@@ -89,12 +95,12 @@ struct ScoreCube {
         key.ifTranspose = false;
         AscendC::LoadData(l0b_, left_, key);
         AscendC::LoadData(l0b_[256], left_[256], key);
-        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
+        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(event);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(event);
         Catlass::Gemm::Tile::TileMmadTla<Arch, bfloat16_t, typename Copy::LayoutTagL1A> mm;
         mm(c0, a0, b0, uint32_t{64}, uint32_t{32}, uint32_t{128}, true, uint8_t{0});
-        AscendC::SetFlag<AscendC::HardEvent::M_FIX>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(EVENT_ID0);
+        AscendC::SetFlag<AscendC::HardEvent::M_FIX>(event);
+        AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(event);
 
         AscendC::GlobalTensor<float> gmScore;
         gmScore.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(j.score), 2 * 32 * 32);
@@ -102,9 +108,17 @@ struct ScoreCube {
             tla::MakeLayoutFromTag(Catlass::layout::RowMajor(64, 32)), Catlass::Arch::PositionGM{});
         typename Copy::template CopyL0CToGm<decltype(scores)> store;
         store(scores, c0, uint8_t{0});
-        // 返回后调度者发布就绪标记；所有片上视图可立即复用。
-        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(EVENT_ID0);
+        // 本块整条指令链已发出，此时才等待上一块写回。下轮才复用上一块空间。
+        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(event);
+        PublishPending();
+        pendingFlag = j.scoreFlag;
+        bank ^= 1U;
+    }
+
+    __aicore__ inline void Finish()
+    {
+        PublishPending();
+        pendingFlag = nullptr;
     }
 };
 

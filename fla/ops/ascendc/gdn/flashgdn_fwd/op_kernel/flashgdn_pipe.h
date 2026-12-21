@@ -178,8 +178,7 @@ struct Plan {
 #if defined(__DAV_C220_CUBE__)
     __aicore__ inline void ProduceScores(uint32_t rank)
     {
-        ScoreCube kernel;
-        kernel.Init();
+        ScoreCube kernel{};
         // 按状态链消费次序产生 KK/QK。每组共享 K 的第一个 V 头触发一次生产。
         for (uint64_t first = 0; first < chains; first += states) {
             uint64_t limit = first + states < chains ? first + states : chains;
@@ -202,9 +201,10 @@ struct Plan {
                 Job j{};
                 Bind(j, s, (idx % hk) * ratio, Begin(s), length, c);
                 kernel.Run(j);
-                Post(j.scoreFlag, 1);
             }
         }
+        // 包括单任务、奇数任务和跨序列最后一个有效块。
+        kernel.Finish();
     }
 #endif
     template<class Op, bool Vector>
