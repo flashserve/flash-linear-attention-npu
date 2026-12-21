@@ -198,12 +198,12 @@ struct StateCube {
         p.quantPre = QuantMode_t::F322BF16;
         AscendC::Fixpipe<bfloat16_t, float, ND>(out, c, p);
 
-        // 下次 Run 可以立即复用 L0、写入因子区并读取下一份 H。
+        // 由四条流水依赖保护下一块。标量可以提前选取下一个任务，链尾才等全部写回。
         Fence<AscendC::HardEvent::FIX_MTE1>();
         Fence<AscendC::HardEvent::FIX_MTE2>();
         Fence<AscendC::HardEvent::FIX_M>();
         Fence<AscendC::HardEvent::M_MTE1>();
-        Fence<AscendC::HardEvent::FIX_S>();
+        if (j.last) Fence<AscendC::HardEvent::FIX_S>();
     }
 };
 
