@@ -38,6 +38,9 @@ struct PrepareVec {
     static_assert(VInput + 32 * 128 * sizeof(bfloat16_t) <= QInput);
     static_assert(UbBytes <= 192 * 1024);
     static constexpr uint32_t PackedCount = 576;
+    // 对每个 AIV，缓存在上次完整求解后有效。输入步长来自本次调用固定的布局。
+    DeviceAddress prevScore = nullptr, prevQ = nullptr, prevK = nullptr;
+    uint32_t prevValid = 0;
 
     template <class T>
     __aicore__ inline LocalTensor<T> Ub(uint32_t bytes, uint32_t elements = 1)
@@ -171,7 +174,7 @@ struct PrepareVec {
         }
     }
 
-    __aicore__ inline void QueueQkv(const Job &j)
+    __aicore__ inline void QueueQkv(const Job &j, bool hit)
     {
         const uint32_t valid = j.valid;
         Fence<HardEvent::V_MTE2>();
@@ -188,9 +191,9 @@ struct PrepareVec {
                       uint32_t{0}, (32 - valid) * 64);
             Fence<HardEvent::V_MTE2>();
         }
-        QueueMatrix(j.k, j.kStride, valid, Input);
+        if (!hit) QueueMatrix(j.k, j.kStride, valid, Input);
         QueueMatrix(j.v, j.vStride, valid, VInput);
-        QueueMatrix(j.q, j.qStride, valid, QInput);
+        if (!hit) QueueMatrix(j.q, j.qStride, valid, QInput);
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
     }
 
@@ -271,7 +274,9 @@ struct PrepareVec {
         LoadScalar(j.g, j.gStride, GPad, valid);
         LoadScalar(j.beta, j.betaStride, BPad, valid);
         // 短步长 g、beta 已用完 Input 暂存区。搬入本块 QKV，与前缀和重叠。
-        QueueQkv(j);
+        // score 按序列、key head 及块唯一。仅复用门控前的只读数据。
+        const bool hit = prevScore == j.score && prevK == j.k && prevQ == j.q && prevValid == j.valid;
+        QueueQkv(j, hit);
         auto prefix = Ub<float>(Prefix, 256);
         auto gpad = Ub<float>(GPad, 256);
         // LoadScalar 已等待 MTE2_V，两个槽在各级间轮转，源和目的整槽分离。
@@ -315,14 +320,14 @@ struct PrepareVec {
         }
         PipeBarrier<PIPE_V>();
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-        CastMatrix(Input, KFloat);
+        if (!hit) CastMatrix(Input, KFloat);
         StoreFactor<NEGK>(j.rec, Ub<float>(Factor, 32), valid);
         StoreFactor<KRES>(j.rec, Ub<float>(Residual, 32), valid);
         CastMatrix(VInput);
         StoreFactor<VB>(j.rec, Ub<float>(Beta, 32), valid);
         Muls(Ub<float>(Factor, 32), Ub<float>(ExpG, 32), j.scale, 32);
         PipeBarrier<PIPE_V>();
-        CastMatrix(QInput, QFloat);
+        if (!hit) CastMatrix(QInput, QFloat);
         StoreFactor<QG>(j.rec, Ub<float>(Factor, 32), valid);
         Muls(Ub<float>(MatrixTmp, 256), Ub<float>(GammaEye, 256), lastExp, 256);
         PipeBarrier<PIPE_V>();
@@ -334,14 +339,16 @@ struct PrepareVec {
         // 全部五笔完成才能发布。后续注意力写出前的 MTE3_V 也先于下一块复用。
         Fence<HardEvent::MTE3_S>();
         PublishFactor(j);
-        WaitScore(j);
+        if (!hit) {
+            WaitScore(j);
 
-        auto scores = Gm<float>(j.score);
-        DataCacheCleanAndInvalid<float, CacheLine::ENTIRE_DATA_CACHE, DcciDst::CACHELINE_OUT>(scores);
-        DataSyncBarrier<MemDsbT::DDR>();
-        Fence<HardEvent::V_MTE2>();
-        DataCopy(Ub<float>(Kk, 1024), scores, 1024);
-        DataCopy(Ub<float>(Qk, 1024), scores[1024], 1024);
+            auto scores = Gm<float>(j.score);
+            DataCacheCleanAndInvalid<float, CacheLine::ENTIRE_DATA_CACHE, DcciDst::CACHELINE_OUT>(scores);
+            DataSyncBarrier<MemDsbT::DDR>();
+            Fence<HardEvent::V_MTE2>();
+            DataCopy(Ub<float>(Kk, 1024), scores, 1024);
+            DataCopy(Ub<float>(Qk, 1024), scores[1024], 1024);
+        }
         auto delta = Ub<float>(Delta, 1024);
         auto work = Ub<float>(Work, 1024);
         auto gdense = Ub<float>(G, 32);
@@ -354,7 +361,7 @@ struct PrepareVec {
         PipeBarrier<PIPE_V>();
         Exp(work, work, 1024);
         PipeBarrier<PIPE_V>();
-        Fence<HardEvent::MTE2_V>();
+        if (!hit) Fence<HardEvent::MTE2_V>();
         Mul(work, work, Ub<float>(Qk, 1024), 1024);
         PipeBarrier<PIPE_V>();
         Muls(work, work, j.scale, 1024);
@@ -401,6 +408,10 @@ struct PrepareVec {
         DataCopy(Gm<bfloat16_t>(j.rec + 36864), Ub<bfloat16_t>(Output, 1024), 1024);
         Fence<HardEvent::MTE3_S>();
         PublishSolve(j);
+        prevScore = j.score;
+        prevQ = j.q;
+        prevK = j.k;
+        prevValid = j.valid;
     }
 };
 #endif
