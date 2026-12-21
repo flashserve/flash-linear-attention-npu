@@ -218,21 +218,20 @@ template <uint64_t m_slot, uint64_t k, uint64_t n>
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
-template <typename Address>
 	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::matmul_kplus_kminus(int loop_id, uint32_t kplus_kminus_c_slot, uint32_t kplus_kminus_a_slot, uint32_t kplus_kminus_b_slot) {
-		AscendC::LocalTensor<T> kd_l0a_1 = L0a<T>(Address::addrL0A[kplus_kminus_a_slot]*l0_addr_unit);
-		AscendC::LocalTensor<T> kd_l0a_2 = L0a<T>(Address::addrL0A[kplus_kminus_a_slot]*l0_addr_unit + chunk_size*key_dim*sizeof(T));
-		AscendC::LocalTensor<T> kd2_l0a_1 = L0a<T>(Address::addrL0A[kplus_kminus_a_slot]*l0_addr_unit + 2*chunk_size*key_dim*sizeof(T));
-		AscendC::LocalTensor<T> kd2_l0a_2 = L0a<T>(Address::addrL0A[kplus_kminus_a_slot]*l0_addr_unit + 2*chunk_size*key_dim*sizeof(T) + chunk_half_rows*key_dim*sizeof(T));
-		AscendC::LocalTensor<T> ki1_l0b_1 = L0b<T>(Address::addrL0B[kplus_kminus_b_slot]*l0_addr_unit);
-		AscendC::LocalTensor<T> ki2_l0b_1 = L0b<T>(Address::addrL0B[kplus_kminus_b_slot]*l0_addr_unit + chunk_half_rows*key_dim*sizeof(T));
-		AscendC::LocalTensor<T> ki1_l0b_2 = L0b<T>(Address::addrL0B[kplus_kminus_b_slot]*l0_addr_unit + chunk_size*key_dim*sizeof(T));
-		AscendC::LocalTensor<T> ki2_l0b_2 = L0b<T>(Address::addrL0B[kplus_kminus_b_slot]*l0_addr_unit + chunk_half_rows*key_dim*sizeof(T) + chunk_size*key_dim*sizeof(T));
+		AscendC::LocalTensor<T> kd_l0a_1 = L0a<T>(addrL0A[kplus_kminus_a_slot]*l0_addr_unit);
+		AscendC::LocalTensor<T> kd_l0a_2 = L0a<T>(addrL0A[kplus_kminus_a_slot]*l0_addr_unit + chunk_size*key_dim*sizeof(T));
+		AscendC::LocalTensor<T> kd2_l0a_1 = L0a<T>(addrL0A[kplus_kminus_a_slot]*l0_addr_unit + 2*chunk_size*key_dim*sizeof(T));
+		AscendC::LocalTensor<T> kd2_l0a_2 = L0a<T>(addrL0A[kplus_kminus_a_slot]*l0_addr_unit + 2*chunk_size*key_dim*sizeof(T) + chunk_half_rows*key_dim*sizeof(T));
+		AscendC::LocalTensor<T> ki1_l0b_1 = L0b<T>(addrL0B[kplus_kminus_b_slot]*l0_addr_unit);
+		AscendC::LocalTensor<T> ki2_l0b_1 = L0b<T>(addrL0B[kplus_kminus_b_slot]*l0_addr_unit + chunk_half_rows*key_dim*sizeof(T));
+		AscendC::LocalTensor<T> ki1_l0b_2 = L0b<T>(addrL0B[kplus_kminus_b_slot]*l0_addr_unit + chunk_size*key_dim*sizeof(T));
+		AscendC::LocalTensor<T> ki2_l0b_2 = L0b<T>(addrL0B[kplus_kminus_b_slot]*l0_addr_unit + chunk_half_rows*key_dim*sizeof(T) + chunk_size*key_dim*sizeof(T));
 
-		AscendC::LocalTensor<float> kdki1_l0c_1 = L0c<float>(Address::addrL0C[kplus_kminus_c_slot]*l0_addr_unit);
-		AscendC::LocalTensor<float> kdki1_l0c_2 = L0c<float>(Address::addrL0C[kplus_kminus_c_slot]*l0_addr_unit + chunk_size*fractal_len*sizeof(float));
-		AscendC::LocalTensor<float> kdki2_l0c_1 = L0c<float>(Address::addrL0C[kplus_kminus_c_slot]*l0_addr_unit + state_k_half*fractal_len*sizeof(float) + fractal_elems*sizeof(float)*1);
-		AscendC::LocalTensor<float> kdki2_l0c_2 = L0c<float>(Address::addrL0C[kplus_kminus_c_slot]*l0_addr_unit + state_k_half*fractal_len*sizeof(float) + fractal_elems*sizeof(float)*3);
+		AscendC::LocalTensor<float> kdki1_l0c_1 = L0c<float>(addrL0C[kplus_kminus_c_slot]*l0_addr_unit);
+		AscendC::LocalTensor<float> kdki1_l0c_2 = L0c<float>(addrL0C[kplus_kminus_c_slot]*l0_addr_unit + chunk_size*fractal_len*sizeof(float));
+		AscendC::LocalTensor<float> kdki2_l0c_1 = L0c<float>(addrL0C[kplus_kminus_c_slot]*l0_addr_unit + state_k_half*fractal_len*sizeof(float) + fractal_elems*sizeof(float)*1);
+		AscendC::LocalTensor<float> kdki2_l0c_2 = L0c<float>(addrL0C[kplus_kminus_c_slot]*l0_addr_unit + state_k_half*fractal_len*sizeof(float) + fractal_elems*sizeof(float)*3);
 
 		this->template mmad<chunk_size,key_dim,chunk_half_rows>(kdki1_l0c_1, kd_l0a_1, ki1_l0b_1);
 		this->template mmad<chunk_size,key_dim,chunk_half_rows>(kdki1_l0c_2, kd_l0a_2, ki1_l0b_2);
@@ -242,14 +241,13 @@ template <typename Address>
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
-template <typename Address>
 	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::matmul_kplus_qplus_score_a(int loop_id, uint32_t kds1_c_slot, uint32_t qds1_c_slot, uint32_t kplus_qplus_score_a_a_slot, uint32_t kplus_qplus_score_a_b_slot) {
-		AscendC::LocalTensor<T> kd_l0a = L0a<T>(Address::addrL0A[kplus_qplus_score_a_a_slot]*l0_addr_unit);
-		AscendC::LocalTensor<T> qd_l0a = L0a<T>(Address::addrL0A[kplus_qplus_score_a_a_slot]*l0_addr_unit + chunk_size*key_dim*sizeof(T));
-		AscendC::LocalTensor<T> s_l0b = L0b<T>(Address::addrL0B[kplus_qplus_score_a_b_slot]*l0_addr_unit);
+		AscendC::LocalTensor<T> kd_l0a = L0a<T>(addrL0A[kplus_qplus_score_a_a_slot]*l0_addr_unit);
+		AscendC::LocalTensor<T> qd_l0a = L0a<T>(addrL0A[kplus_qplus_score_a_a_slot]*l0_addr_unit + chunk_size*key_dim*sizeof(T));
+		AscendC::LocalTensor<T> s_l0b = L0b<T>(addrL0B[kplus_qplus_score_a_b_slot]*l0_addr_unit);
 
-		AscendC::LocalTensor<float> kds_l0c = L0c<float>(Address::addrL0C[kds1_c_slot]*l0_addr_unit);
-		AscendC::LocalTensor<float> qds_l0c = L0c<float>(Address::addrL0C[qds1_c_slot]*l0_addr_unit);
+		AscendC::LocalTensor<float> kds_l0c = L0c<float>(addrL0C[kds1_c_slot]*l0_addr_unit);
+		AscendC::LocalTensor<float> qds_l0c = L0c<float>(addrL0C[qds1_c_slot]*l0_addr_unit);
 
 		this->template mmad<chunk_size,key_dim,value_dim>(kds_l0c, kd_l0a, s_l0b);
 		this->template mmad<chunk_size,key_dim,value_dim>(qds_l0c, qd_l0a, s_l0b);
@@ -463,11 +461,34 @@ template <typename T, bool IsVarlen, bool HasTail>
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
-	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::copy_l0c_to_l1_y1(int loop_id, uint32_t stateAccA_slot, uint32_t y1_c_slot) {
+	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::copy_l0c_to_l1_y1(int loop_id, uint32_t stateAccA_slot, uint32_t y1_c_slot, uint32_t chunkInGroup) {
 		AscendC::LocalTensor<float> y1_l0c = L0c<float>(addrL0C[y1_c_slot]*l0_addr_unit);
 		AscendC::LocalTensor<T> y1_l1 = L1b<T>(addrL1[stateAccA_slot]*l1_addr_unit);
 
 		this->template copy_l0c_to_l1_bf16<chunk_size,value_dim>(y1_l1, y1_l0c);
+		if (output_v_new) {
+			const int64_t rowBase = tokens_per_group * (int64_t)loop_id + chunk_size * (int64_t)chunkInGroup;
+			int64_t validRows = chunk_size;
+			if (has_tail_) {
+				validRows = (int64_t)seq_len - rowBase;
+				validRows = validRows < 0 ? 0 : (validRows > chunk_size ? chunk_size : validRows);
+			}
+			if (validRows > 0) {
+				AscendC::SetFixpipeNz2ndFlag(1, 1, 1);
+				AscendC::DataCopyCO12DstParams p;
+				p.sid = 0;
+				p.nSize = value_dim;
+				p.mSize = validRows;
+				p.dstStride = value_dim;
+				p.srcStride = chunk_size;
+				p.quantPre = QuantMode_t::F322BF16;
+				p.reluPre = false;
+				p.unitFlag = 0;
+				p.nz2ndEn = true;
+				const int64_t globalRow = task_head * total_tokens + task_tokens + rowBase;
+				AscendC::DataCopy(v_new_gm[globalRow * value_dim], y1_l0c, p);
+			}
+		}
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -529,7 +550,7 @@ template <bool STEADY>
 		    AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(y1_c_slot);
 		}
 		AscendC::Mutex::Lock<PIPE_FIX>(stateAccA_slot);
-		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count))  copy_l0c_to_l1_y1(iter - 1, stateAccA_slot, y1_c_slot);
+		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count))  copy_l0c_to_l1_y1(iter - 1, stateAccA_slot, y1_c_slot, 0);
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -828,7 +849,7 @@ template <bool STEADY>
 		    AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(y2_c_slot);
 		}
 		AscendC::Mutex::Lock<PIPE_FIX>(stateAccB_slot);
-		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count))  copy_l0c_to_l1_y1(iter - 1, stateAccB_slot, y2_c_slot);
+		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count))  copy_l0c_to_l1_y1(iter - 1, stateAccB_slot, y2_c_slot, 1);
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -1044,7 +1065,7 @@ template <bool STEADY>
 		AscendC::Mutex::Lock<PIPE_FIX>(y1_auto_unroll_id_1_slot);
 		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count)) {
 		    AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(y1_c_auto_unroll_id_1_slot);
-		    copy_l0c_to_l1_y1(iter - 1, y1_auto_unroll_id_1_slot, y1_c_auto_unroll_id_1_slot);
+		    copy_l0c_to_l1_y1(iter - 1, y1_auto_unroll_id_1_slot, y1_c_auto_unroll_id_1_slot, 2);
 		}
 	}
 
@@ -1361,7 +1382,7 @@ template <bool STEADY>
 		AscendC::Mutex::Lock<PIPE_FIX>(y2_auto_unroll_id_1_slot);
 		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count)) {
 		    AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(y2_c_auto_unroll_id_1_slot);
-		    copy_l0c_to_l1_y1(iter - 1, y2_auto_unroll_id_1_slot, y2_c_auto_unroll_id_1_slot);
+		    copy_l0c_to_l1_y1(iter - 1, y2_auto_unroll_id_1_slot, y2_c_auto_unroll_id_1_slot, 3);
 		}
 	}
 
@@ -1628,6 +1649,22 @@ template <typename T, bool IsVarlen, bool HasTail>
 					continue;
 				}
 				groupCount = (int)((len + tokens_per_group - 1) / tokens_per_group);
+			}
+			if (output_v_new) {
+				task_tokens = 0;
+				task_head = task;
+				if (is_varlen) {
+					const uint32_t seq = task / (uint32_t)hv_real;
+					const __gm__ int64_t *cu = (const __gm__ int64_t *)cu_base;
+					task_tokens = (uint64_t)cu[seq];
+					seq_len = (uint64_t)(cu[seq + 1] - cu[seq]);
+					task_head = task % (uint32_t)hv_real;
+				} else {
+					seq_len = total_tokens;
+					task_head = hv_real ? task % (uint32_t)hv_real : task;
+					task_tokens = hv_real ? (task / (uint32_t)hv_real) * (uint64_t)hv_real * seq_len : 0;
+				}
+				has_tail_ = (seq_len % tokens_per_group != 0) ? 1 : 0;
 			}
 			syncCV.Init();
 

@@ -136,8 +136,7 @@ Python 入口 `fla_npu.ops.ascendc.chunk_kda_fwd` 通过关键字参数
 - `chunk_size` 支持 `64` 和 `32`。chunk32 仅走 Ascend950 的 arch35 融合路径，要求
   BF16 q/k/v、`K=V=128`、safe gate、核内 q/k L2 normalization 和 beta sigmoid；
   支持 GVA、dense/varlen、尾块及 initial/final state，导出 `Aqk/Akk`；`disable_recompute=true`
-  时额外导出 `gk/qg_scaled/kg/v_new/h`。chunk32 五输出采用 all-or-none，
-  `return_intermediate_states=true` 不能单独请求 h，需与 `disable_recompute=true` 一起使用。
+  时额外导出 `gk/qg_scaled/kg/v_new/h`，`return_intermediate_states=true` 时额外导出 `h`。
   `w/u` 接口保留，当前不导出。
 - TND/NTD 均支持多 head。
 - 变长调用最多 1024 条逻辑序列，rank-4 变长输入要求 B=1。

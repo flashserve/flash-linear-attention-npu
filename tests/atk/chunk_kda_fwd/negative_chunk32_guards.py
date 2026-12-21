@@ -31,12 +31,14 @@ def _check_zero_heads(varlen: bool) -> None:
         q = torch.empty((0, 128, 128), dtype=torch.bfloat16, device="npu")
         beta = torch.empty((0, 128), dtype=torch.float32, device="npu")
         attn_out = torch.empty((128, 0, 128), dtype=torch.bfloat16, device="npu")
+        aqk = torch.empty((0, 128, 32), dtype=torch.bfloat16, device="npu")
         cu = [0, 128]
     else:
         layout = "BSND"
         q = torch.empty((1, 128, 0, 128), dtype=torch.bfloat16, device="npu")
         beta = torch.empty((1, 128, 0), dtype=torch.float32, device="npu")
         attn_out = torch.empty_like(q)
+        aqk = torch.empty((1, 0, 128, 32), dtype=torch.bfloat16, device="npu")
         cu = None
     k = torch.empty_like(q)
     v = torch.empty_like(q)
@@ -58,7 +60,7 @@ def _check_zero_heads(varlen: bool) -> None:
                 ctypes.c_double(1.0e-6), ctypes.c_bool(True), ctypes.c_bool(True),
                 ctypes.c_bool(False), ctypes.c_bool(True),
                 ctx.tensor(attn_out, "attn_out"), ctx.tensor(None, "final_state"),
-                ctx.tensor(None, "gk"), ctx.tensor(None, "Aqk"), ctx.tensor(None, "Akk"),
+                ctx.tensor(None, "gk"), ctx.tensor(aqk, "Aqk"), ctx.tensor(None, "Akk"),
                 ctx.tensor(None, "w"), ctx.tensor(None, "u"), ctx.tensor(None, "qg"),
                 ctx.tensor(None, "kg"), ctx.tensor(None, "v_new"), ctx.tensor(None, "h"),
                 ctx.tensor(None, "q_hat"), ctx.tensor(None, "k_hat"),
@@ -86,6 +88,7 @@ def _call_head_or_lower_bound(head_num: int, lower_bound: float) -> str | None:
     a_log = torch.zeros((head_num,), dtype=torch.float32, device="npu")
     dt_bias = torch.zeros((head_num * DIM,), dtype=torch.float32, device="npu")
     attn_out = torch.zeros_like(q)
+    aqk = torch.zeros((1, head_num, SEQLEN, 32), dtype=q.dtype, device="npu")
     layout_buffer = ctypes.create_string_buffer("BSND".encode("utf-8"))
     try:
         _raw_abi.reject_workspace(
@@ -101,7 +104,7 @@ def _call_head_or_lower_bound(head_num: int, lower_bound: float) -> str | None:
                 ctypes.c_double(1.0e-6), ctypes.c_bool(True), ctypes.c_bool(True),
                 ctypes.c_bool(False), ctypes.c_bool(True),
                 ctx.tensor(attn_out, "attn_out"), ctx.tensor(None, "final_state"),
-                ctx.tensor(None, "gk"), ctx.tensor(None, "Aqk"), ctx.tensor(None, "Akk"),
+                ctx.tensor(None, "gk"), ctx.tensor(aqk, "Aqk"), ctx.tensor(None, "Akk"),
                 ctx.tensor(None, "w"), ctx.tensor(None, "u"), ctx.tensor(None, "qg"),
                 ctx.tensor(None, "kg"), ctx.tensor(None, "v_new"), ctx.tensor(None, "h"),
                 ctx.tensor(None, "q_hat"), ctx.tensor(None, "k_hat"),
@@ -138,14 +141,15 @@ def _base_tensors(k_dim: int = DIM, q_dtype: torch.dtype = torch.bfloat16,
     a_log = torch.zeros((HEADS,), dtype=torch.float32, device="npu")
     dt_bias = torch.zeros((HEADS * k_dim,), dtype=torch.float32, device="npu")
     attn_out = torch.zeros((batch, SEQLEN, HEADS, DIM), dtype=torch.bfloat16, device="npu")
+    aqk = torch.zeros((batch, HEADS, SEQLEN, 32), dtype=q.dtype, device="npu")
     cu = [0, SEQLEN] if varlen else None
-    return q, k, v, g, beta, a_log, dt_bias, attn_out, cu
+    return q, k, v, g, beta, a_log, dt_bias, attn_out, aqk, cu
 
 
 def _call_v2(label: str, *, safe_gate=True, a_log="real", dt_bias="real",
              k_dim=DIM, q_dtype=torch.bfloat16, layout="BSND", varlen=False,
              gk_out=None, batch=1) -> str | None:
-    q, k, v, g, beta, a_log_t, dt_bias_t, attn_out, cu = _base_tensors(
+    q, k, v, g, beta, a_log_t, dt_bias_t, attn_out, aqk, cu = _base_tensors(
         k_dim=k_dim, q_dtype=q_dtype, layout=layout, varlen=varlen, batch=batch)
     layout_buffer = ctypes.create_string_buffer(layout.encode("utf-8"))
     try:
@@ -164,7 +168,7 @@ def _call_v2(label: str, *, safe_gate=True, a_log="real", dt_bias="real",
                 ctypes.c_double(1.0e-6), ctypes.c_bool(True), ctypes.c_bool(True),
                 ctypes.c_bool(False), ctypes.c_bool(True),
                 ctx.tensor(attn_out, "attn_out"), ctx.tensor(None, "final_state"),
-                ctx.tensor(gk_out, "gk"), ctx.tensor(None, "Aqk"), ctx.tensor(None, "Akk"),
+                ctx.tensor(gk_out, "gk"), ctx.tensor(aqk, "Aqk"), ctx.tensor(None, "Akk"),
                 ctx.tensor(None, "w"), ctx.tensor(None, "u"), ctx.tensor(None, "qg"),
                 ctx.tensor(None, "kg"), ctx.tensor(None, "v_new"), ctx.tensor(None, "h"),
                 ctx.tensor(None, "q_hat"), ctx.tensor(None, "k_hat"),
@@ -196,6 +200,7 @@ def _check_v1_rejects_chunk32() -> None:
     a_log = torch.zeros((HEADS,), dtype=torch.float32, device="npu")
     dt_bias = torch.zeros((HEADS * DIM,), dtype=torch.float32, device="npu")
     attn_out = torch.zeros_like(q)
+    aqk = torch.zeros((1, HEADS, SEQLEN, 32), dtype=torch.bfloat16, device="npu")
     layout_buffer = ctypes.create_string_buffer("BSND".encode("utf-8"))
     try:
         _raw_abi.reject_workspace(
@@ -209,7 +214,7 @@ def _check_v1_rejects_chunk32() -> None:
                 ctypes.c_double(DIM ** -0.5), ctypes.c_int64(32), ctypes.c_bool(True),
                 ctypes.c_double(-5.0), ctypes.c_bool(True), ctypes.c_bool(False),
                 ctx.tensor(attn_out, "attn_out"), ctx.tensor(None, "final_state"),
-                ctx.tensor(None, "gk"), ctx.tensor(None, "Aqk"), ctx.tensor(None, "Akk"),
+                ctx.tensor(None, "gk"), ctx.tensor(aqk, "Aqk"), ctx.tensor(None, "Akk"),
                 ctx.tensor(None, "w"), ctx.tensor(None, "u"), ctx.tensor(None, "qg"),
                 ctx.tensor(None, "kg"), ctx.tensor(None, "v_new"), ctx.tensor(None, "h"),
             ],
@@ -254,8 +259,8 @@ def main() -> int:
     _expect_guard("B>1 BNSD varlen", _call_v2("bnsd_batch2", layout="BNSD", varlen=True, batch=2),
                   "Parameter B of aclnnChunkKdaFwd", "1 for rank4 varlen")
     gk = torch.zeros((1, SEQLEN, HEADS, DIM), dtype=torch.float32, device="npu")
-    _expect_guard("gkOut provided", _call_v2("gk", gk_out=gk),
-                  "Parameter gkOut of aclnnChunkKdaFwd", "provided")
+    _expect_guard("gkOut invalid shape", _call_v2("gk", gk_out=gk),
+                  "Parameter gkOut of aclnnChunkKdaFwd", "shape")
     print("PASS: all 7 chunk32 guards reject via aclnnChunkKdaFwdV2 with parameter context")
 
     _check_v1_rejects_chunk32()

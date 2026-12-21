@@ -58,6 +58,10 @@ public:
 	// varlen:AIC 从 tiling GM 的 cu_seqlens 解析每任务组数,
 	// 空序列与 AIV 同步跳过(同一数据,判定确定性一致)。
 	uint64_t is_varlen = 0, hv_real = 0, cu_base = 0;
+	uint64_t seq_len = 0, total_tokens = 0, has_tail_ = 0;
+	uint64_t task_head = 0, task_tokens = 0;
+	uint32_t output_v_new = 0;
+	AscendC::GlobalTensor<T> v_new_gm;
 
 	// Define Buffer Addresses and Variables' Buffer IDs
 
@@ -195,7 +199,7 @@ public:
 	const uint32_t v_corr_b_auto_unroll_id_1_slot = 1;
 	const uint32_t y2_auto_unroll_id_1_slot = 0;
 
-	static constexpr uint32_t addrL0A[9] = {0, 24, 24, 48, 48, 58, 59, 63};
+	const uint32_t addrL0A[9] = {0, 24, 24, 48, 48, 58, 59, 63};
 	const uint32_t kplus_kminus_a_slot = 0;
 	const uint32_t qplus_kminus_a_slot = 2;
 	const uint32_t inv_aux1_a_slot = 5;
@@ -217,7 +221,7 @@ public:
 	const uint32_t y2_a_auto_unroll_id_1_slot = 2;
 	const uint32_t iter_out_b_a_auto_unroll_id_1_slot = 0;
 
-	static constexpr uint32_t addrL0B[9] = {0, 32, 32, 48, 48, 48, 49, 49};
+	const uint32_t addrL0B[9] = {0, 32, 32, 48, 48, 48, 49, 49};
 	const uint32_t kplus_kminus_b_slot = 0;
 	const uint32_t qplus_kminus_b_slot = 2;
 	const uint32_t inv_aux1_b_slot = 5;
@@ -239,7 +243,7 @@ public:
 	const uint32_t y2_b_auto_unroll_id_1_slot = 2;
 	const uint32_t iter_out_b_b_auto_unroll_id_1_slot = 0;
 
-	static constexpr uint32_t addrL0C[9] = {0, 16, 32, 48, 64, 80, 96, 112};
+	const uint32_t addrL0C[9] = {0, 16, 32, 48, 64, 80, 96, 112};
 	const uint32_t kplus_kminus_c_slot = 5;
 	const uint32_t qplus_kminus_c_slot = 2;
 	const uint32_t inv_aux1_c_slot = 2;
@@ -283,10 +287,8 @@ public:
 
 	// Define operator functions
 
-	template <typename Address = Kernel<T, IsVarlen, HasTail>>
 	__aicore__ inline void matmul_kplus_kminus(int loop_id, uint32_t kplus_kminus_c_slot, uint32_t kplus_kminus_a_slot, uint32_t kplus_kminus_b_slot);
 
-	template <typename Address = Kernel<T, IsVarlen, HasTail>>
 	__aicore__ inline void matmul_kplus_qplus_score_a(int loop_id, uint32_t kds1_c_slot, uint32_t qds1_c_slot, uint32_t kplus_qplus_score_a_a_slot, uint32_t kplus_qplus_score_a_b_slot);
 	__aicore__ inline void matmul_state_acc_a(int loop_id, uint32_t y1_c_slot, uint32_t y1_a_slot, uint32_t y1_b_slot);
 	__aicore__ inline void matmul_iter_out_a(int loop_id, uint32_t out1_c_slot, uint32_t score_delta_a_c1_slot, uint32_t score_delta_a_c2_slot, uint32_t score_delta_a_c3_slot, uint32_t score_delta_a_c4_slot, uint32_t iter_out_a_a_slot, uint32_t iter_out_a_b_slot, uint32_t qds1_c_slot);
@@ -304,7 +306,7 @@ public:
 	__aicore__ inline void copy_l0c_to_ub_kplus_kminus(int loop_id, uint32_t kplus_kminus_ub_slot, uint32_t kplus_kminus_c_slot);
 
 	__aicore__ inline void copy_l0c_to_ub_kds1(int loop_id, uint32_t kds1_ub_slot, uint32_t kds1_c_slot);
-	__aicore__ inline void copy_l0c_to_l1_y1(int loop_id, uint32_t stateAccA_slot, uint32_t y1_c_slot);
+	__aicore__ inline void copy_l0c_to_l1_y1(int loop_id, uint32_t stateAccA_slot, uint32_t y1_c_slot, uint32_t chunkInGroup);
 
 	__aicore__ inline void copy_score_delta_l0c_to_ub(int loop_id, uint32_t score_delta_a_ub1_slot, uint32_t score_delta_a_c1_slot);
 
@@ -522,11 +524,17 @@ public:
 	uint64_t cu_base = 0;          // tiling GM 上 cu_seqlens 数组的裸地址
 	uint64_t task_empty = 0;       // BindTask 产出:本任务是否空序列
 	uint64_t task_tokens = 0;      // 本任务 token 起点(packed 空间)
+	uint64_t task_chunk_base = 0;  // h 的 canonical 全局 chunk 起点
 	uint32_t qk_group = 1;
 	// GM 基址(未按任务偏移),BindTask 每次重绑视图;uint64_t 裸地址
 	//(GM_ADDR 带 __gm__ 地址空间限定,不能作类成员)
 	uint64_t a_base, g_base, q_base, k_base, v_base, b_base, dt_base, tmp_base, o_base;
 	uint64_t istate_base, fstate_base, aqk_base, akk_base;
+	uint64_t gk_base, qg_base, kg_base, v_new_base, h_base;
+	AscendC::GlobalTensor<float> gk_gm;
+	AscendC::GlobalTensor<T> qg_gm, kg_gm, v_new_gm, h_gm;
+	uint32_t task_head = 0;
+	uint32_t output_gk = 0, output_qg = 0, output_kg = 0, output_v_new = 0, output_h = 0;
 
 	__ubuf__ void *g_ub[2], *q_ub[2], *k_ub[2], *v_ub[4], *b_ub[4], *dt_ub, *tmp_ub[2], *strict_tril_mask, *identity;
 
@@ -568,6 +576,13 @@ public:
 	// VF 已在同槽 +2KiB 处生成公开 ND；单次连续 DataCopy 写出。
 	__aicore__ inline void StoreScoreNdToGm(AscendC::GlobalTensor<T> &dst,
 		const AscendC::LocalTensor<uint8_t> &src, int loopId, bool isAutoSlot);
+
+	__aicore__ inline void BindRecomputeOutputs(GM_ADDR gk, GM_ADDR qg, GM_ADDR kg,
+		GM_ADDR vNew, GM_ADDR h, const __gm__ KdaFd32TilingData *td);
+	__aicore__ inline void BindRecomputeTask();
+	__aicore__ inline void StorePreviousHToGm(__ubuf__ void *sUb, int loopId, int chunkInGroup);
+	template <uint32_t id>
+	__aicore__ inline void StoreGkToGm(int loopId);
 
 	template<uint64_t m, uint64_t n, uint64_t element_size>
 	__aicore__ inline void ub_gm_single(const AscendC::GlobalTensor<typename AscendC::Std::conditional<element_size == 4, float, T>::type> &mem,
@@ -621,10 +636,9 @@ public:
     template <uint32_t id, bool gate_f32, bool beta_f32, bool varlen, bool tail>
 	__aicore__ inline void vec_prepare_g3(__ubuf__ void *gate_sc1_ub, __ubuf__ void *gamma_ub, __ubuf__ void *beta_ub, __ubuf__ void *qq2_ub, __ubuf__ void *kk2_ub);
 
-    template <uint32_t id, bool ExportNd = false>
+    template <uint32_t id>
 	__aicore__ inline void vec_prepare_qplus_kplus_kminus_kres(__ubuf__ void *qplus_ub, __ubuf__ void *qplusb_ub, __ubuf__ void *kplus_ub, __ubuf__ void *kplusb_ub,
-		__ubuf__ void *kminus_ub, __ubuf__ void *kres_ub, __ubuf__ void *gate_sc_ub, __ubuf__ void *gamma_ub,
-		__ubuf__ void *gk_nd_ub = nullptr, __ubuf__ void *qg_nd_ub = nullptr, __ubuf__ void *kg_nd_ub = nullptr);
+		__ubuf__ void *kminus_ub, __ubuf__ void *kres_ub, __ubuf__ void *gate_sc_ub, __ubuf__ void *gamma_ub, int loopId);
 
 	__aicore__ inline void vec_tril(__ubuf__ void *masked_qk_ub, __ubuf__ void *l_ub, __ubuf__ void *kplus_kminus_ub, __ubuf__ void *qplus_kminus_ub, __ubuf__ void *beta_ub);
 
@@ -1031,9 +1045,8 @@ __aicore__ inline void Run(
     GM_ADDR w, GM_ADDR u, GM_ADDR qg, GM_ADDR kg, GM_ADDR vNew, GM_ADDR h,
     GM_ADDR qgScaled, GM_ADDR uSeed, GM_ADDR workspace, GM_ADDR tiling)
 {
-    (void)cuSeqlens; (void)chunkIndices; (void)gk;
-    (void)w; (void)u; (void)qg; (void)kg; (void)vNew; (void)h;
-    (void)qgScaled; (void)uSeed;
+    (void)cuSeqlens; (void)chunkIndices;
+    (void)w; (void)u; (void)qgScaled; (void)uSeed;
     const __gm__ KdaFd32TilingData *td = reinterpret_cast<const __gm__ KdaFd32TilingData *>(tiling);
 #if defined(__DAV_C310_CUBE__)
     (void)q; (void)k; (void)v; (void)g; (void)beta; (void)aLog; (void)dtBias;
@@ -1045,6 +1058,9 @@ __aicore__ inline void Run(
     kda.is_varlen = td->varlenMode;
     kda.hv_real = td->hvNumReal;
     kda.cu_base = (uint64_t)((__gm__ uint8_t *)tiling + offsetof(KdaFd32TilingData, cuData));
+    kda.total_tokens = td->seqLen;
+    kda.output_v_new = (uint32_t)td->outputVNew;
+    kda.v_new_gm.SetGlobalBuffer((__gm__ bfloat16_t *)vNew);
     kda.Init();
     kda.Process((int)td->nChunks);
 #elif defined(__DAV_C310_VEC__)
@@ -1058,6 +1074,7 @@ __aicore__ inline void Run(
                         (uint64_t)((__gm__ uint8_t *)tiling + offsetof(KdaFd32TilingData, cuData)),
                         td->epsilonBits, td->gateFlags);
         kda.BindScoreOutputs(aqk, akk);
+        kda.BindRecomputeOutputs(gk, qg, kg, vNew, h, td);
         kda.out_token_major = td->outTokenMajor;
         kda.Process((int)td->nChunks);
     } else if (td->varlenMode == 0) {
@@ -1070,6 +1087,7 @@ __aicore__ inline void Run(
                         (uint64_t)((__gm__ uint8_t *)tiling + offsetof(KdaFd32TilingData, cuData)),
                         td->epsilonBits, td->gateFlags);
         kda.BindScoreOutputs(aqk, akk);
+        kda.BindRecomputeOutputs(gk, qg, kg, vNew, h, td);
         kda.out_token_major = td->outTokenMajor;
         kda.Process((int)td->nChunks);
     } else {
@@ -1082,6 +1100,7 @@ __aicore__ inline void Run(
                         (uint64_t)((__gm__ uint8_t *)tiling + offsetof(KdaFd32TilingData, cuData)),
                         td->epsilonBits, td->gateFlags);
         kda.BindScoreOutputs(aqk, akk);
+        kda.BindRecomputeOutputs(gk, qg, kg, vNew, h, td);
         kda.out_token_major = td->outTokenMajor;
         kda.Process((int)td->nChunks);
     }

@@ -88,9 +88,8 @@ outputs = chunk_kda_fwd(
   `allow_neg_eigval=false`、`use_exp2=true`；chunk32 的 epsilon 固定为 `1e-6`，Python、
   Stable 与 aclnn V2 对其它值一律拒绝（返回 `ACLNN_ERR_PARAM_INVALID`），不会静默丢弃。
 - `attnOut/aqkOut` 为必选输出，`akkOut` 可选。Python/stable 默认仍返回 `Aqk/Akk`；
-  `disable_recompute=true` 时额外导出 `gk/qg_scaled/kg/v_new/h`。
-  chunk32 五输出采用 all-or-none，`return_intermediate_states=true` 不能单独请求 h，需与
-  `disable_recompute=true` 一起使用。`w/u` 和另外 5 个反向保存值仍不导出。
+  `disable_recompute=true` 时额外导出 `gk/qg_scaled/kg/v_new/h`，
+  `return_intermediate_states=true` 时额外导出 `h`。`w/u` 和另外 5 个反向保存值仍不导出。
 - `chunk_indices` 仅接受与 `cu_seqlens` 对应的 canonical sequence-major 顺序。
 - Python 的 `dt_bias=None` 会补成 FP32 零张量；aclnn chunk32 路径本身要求
   `aLogOptional/dtBiasOptional` 非空。Python 的 `state_v_first=true` 在调用前后转置，
@@ -115,7 +114,7 @@ outputs = chunk_kda_fwd(
 | 7 | `qg` | chunk64 且 `disable_recompute=true`；chunk32 为 `qg_scaled` | head-major |
 | 8 | `kg` | `disable_recompute=true` | head-major |
 | 9 | `v_new` | `disable_recompute=true` | head-major |
-| 10 | `h` | chunk64 且 `disable_recompute=true` 或 `return_intermediate_states=true`；chunk32 仅在 `disable_recompute=true` 时随五输出一起返回 | sequence-major |
+| 10 | `h` | `disable_recompute=true` 或 `return_intermediate_states=true` | sequence-major |
 | 11 | `initial_state` | 始终 | Python 层对入参 `initial_state` 的原对象透传（算子就地更新），不是 aclnn 输出 |
 
 保留策略与 fla-org
