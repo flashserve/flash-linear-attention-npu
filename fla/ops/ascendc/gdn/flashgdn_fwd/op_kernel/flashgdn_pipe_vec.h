@@ -9,7 +9,7 @@ namespace Stream32 {
 using namespace AscendC;
 
 // 每个 AIV 独立准备一个 chunk/value head；Job 中的源指针已定位到该头首行。
-// UB [0,135680) 独占，Run 返回前关闭全部 GM 写入。
+// UB [0,168960) 独占，Run 返回前关闭全部 GM 写入。
 struct PrepareVec {
     static constexpr uint32_t GPad = 0, BPad = 1024, Prefix = 2048;
     static constexpr uint32_t G = 3072, Beta = 3200, ExpG = 3328;
@@ -22,7 +22,11 @@ struct PrepareVec {
     // 保留 Input 供 K、短 stride 标量暂存及后续 L 舍入；V/Q 原始 BF16 独立存放。
     static constexpr uint32_t VInput = MatrixTmp + 32 * 128 * sizeof(float);
     static constexpr uint32_t QInput = VInput + 32 * 128 * sizeof(bfloat16_t);
-    static constexpr uint32_t UbBytes = QInput + 32 * 128 * sizeof(bfloat16_t);
+    // 各因子的 UB 偏移与 GM 记录一致。旧 Output 只用于注意力和解。
+    static constexpr uint32_t FactorOut = QInput + 32 * 128 * sizeof(bfloat16_t);
+    static constexpr uint32_t UbBytes = FactorOut + GAMMA + 16 * 16 * sizeof(bfloat16_t);
+    static_assert(QG == 8192 && VB == 2 * QG && KRES == 3 * QG && GAMMA == 4 * QG);
+    static_assert(FactorOut % 32 == 0);
     static_assert(Input + 32 * 128 * sizeof(bfloat16_t) <= Fp);
     static_assert(MatrixTmp + 32 * 128 * sizeof(float) <= VInput);
     static_assert(VInput + 32 * 128 * sizeof(bfloat16_t) <= QInput);
@@ -190,7 +194,8 @@ struct PrepareVec {
         PipeBarrier<PIPE_V>();
     }
 
-    __aicore__ inline void StoreFactor(GM_ADDR rec, uint32_t offset,
+    template <uint32_t Offset>
+    __aicore__ inline void StoreFactor(GM_ADDR rec,
                                       LocalTensor<float> factor, uint32_t valid)
     {
         auto broadcast = Ub<float>(Broadcast, 256);
@@ -201,8 +206,8 @@ struct PrepareVec {
             Mul(tmp[col], Ub<float>(Fp, 4096)[col], broadcast, uint64_t{64}, uint8_t{32},
                 {1, 1, 0, 16, 16, 1});
         PipeBarrier<PIPE_V>();
-        Fence<HardEvent::MTE3_V>();
-        auto output = Ub<bfloat16_t>(Output, 4096);
+        static_assert(Offset == NEGK || Offset == KRES || Offset == VB || Offset == QG);
+        auto output = Ub<bfloat16_t>(FactorOut + Offset, 4096);
         Cast(output, tmp, RoundMode::CAST_RINT, 4096);
         PipeBarrier<PIPE_V>();
         if (valid < 32) {
@@ -210,8 +215,11 @@ struct PrepareVec {
                       uint32_t{0}, (32 - valid) * 64);
             PipeBarrier<PIPE_V>();
         }
-        Fence<HardEvent::V_MTE3>();
-        DataCopy(Gm<bfloat16_t>(rec + offset), output, 4096);
+        // 同块五次写回使用独立事件，避免前一次等待尚未消费时再次置位。
+        constexpr event_t ready = static_cast<event_t>(Offset / QG);
+        SetFlag<HardEvent::V_MTE3>(ready);
+        WaitFlag<HardEvent::V_MTE3>(ready);
+        DataCopy(Gm<bfloat16_t>(rec + Offset), output, 4096);
     }
 
     __aicore__ inline void Solve(uint32_t valid)
@@ -301,20 +309,22 @@ struct PrepareVec {
         PipeBarrier<PIPE_V>();
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
         CastMatrix(Input);
-        StoreFactor(j.rec, 0, Ub<float>(Factor, 32), valid);
-        StoreFactor(j.rec, 24576, Ub<float>(Residual, 32), valid);
+        StoreFactor<NEGK>(j.rec, Ub<float>(Factor, 32), valid);
+        StoreFactor<KRES>(j.rec, Ub<float>(Residual, 32), valid);
         CastMatrix(VInput);
-        StoreFactor(j.rec, 16384, Ub<float>(Beta, 32), valid);
+        StoreFactor<VB>(j.rec, Ub<float>(Beta, 32), valid);
         Muls(Ub<float>(Factor, 32), Ub<float>(ExpG, 32), j.scale, 32);
         PipeBarrier<PIPE_V>();
         CastMatrix(QInput);
-        StoreFactor(j.rec, 8192, Ub<float>(Factor, 32), valid);
+        StoreFactor<QG>(j.rec, Ub<float>(Factor, 32), valid);
         Muls(Ub<float>(MatrixTmp, 256), Ub<float>(GammaEye, 256), lastExp, 256);
         PipeBarrier<PIPE_V>();
-        Fence<HardEvent::MTE3_V>();
-        Cast(Ub<bfloat16_t>(Output, 256), Ub<float>(MatrixTmp, 256), RoundMode::CAST_RINT, 256);
-        Fence<HardEvent::V_MTE3>();
-        DataCopy(Gm<bfloat16_t>(j.rec + 32768), Ub<bfloat16_t>(Output, 256), 256);
+        auto gamma = Ub<bfloat16_t>(FactorOut + GAMMA, 256);
+        Cast(gamma, Ub<float>(MatrixTmp, 256), RoundMode::CAST_RINT, 256);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID4);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID4);
+        DataCopy(Gm<bfloat16_t>(j.rec + GAMMA), gamma, 256);
+        // 全部五笔完成才能发布。后续注意力写出前的 MTE3_V 也先于下一块复用。
         Fence<HardEvent::MTE3_S>();
         PublishFactor(j);
         WaitScore(j);
