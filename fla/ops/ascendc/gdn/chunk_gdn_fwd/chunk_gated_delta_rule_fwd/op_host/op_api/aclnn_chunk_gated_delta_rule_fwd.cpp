@@ -81,6 +81,7 @@ struct ChunkGatedDeltaRuleFwdParams {
     const aclTensor *gCumsumOutOptional = nullptr;
     const aclTensor *aOutOptional = nullptr;
     const aclTensor *hOutOptional = nullptr;
+    bool hasEmptySequence = false;  // Set by CheckMetadata before path selection.
 };
 
 enum class GdnLayout { BNSD, BSND, NTD, TND };
@@ -116,19 +117,6 @@ static bool IsNativeQkvLayout(const ChunkGatedDeltaRuleFwdParams &params)
            (std::strcmp(params.layout, "BSND") == 0 || std::strcmp(params.layout, "TND") == 0);
 }
 
-static bool HasStrictlyIncreasingOffsets(const aclIntArray *cuSeqlens)
-{
-    if (cuSeqlens == nullptr) {
-        return true;
-    }
-    for (size_t i = 1; i < cuSeqlens->Size(); ++i) {
-        if ((*cuSeqlens)[i - 1] >= (*cuSeqlens)[i]) {
-            return false;
-        }
-    }
-    return true;
-}
-
 static bool UseA2PreparePath(const ChunkGatedDeltaRuleFwdParams &params)
 {
     if (!IsDav2201Device() || params.q == nullptr || params.k == nullptr || params.v == nullptr ||
@@ -140,10 +128,7 @@ static bool UseA2PreparePath(const ChunkGatedDeltaRuleFwdParams &params)
                                std::strcmp(params.layout, "TND") == 0;
     const bool headMajor = std::strcmp(params.layout, "BNSD") == 0 ||
                            std::strcmp(params.layout, "NTD") == 0;
-    if (!sequenceMajor && !headMajor) {
-        return false;
-    }
-    if (!HasStrictlyIncreasingOffsets(params.cuSeqlensOptional)) {
+    if ((!sequenceMajor && !headMajor) || params.hasEmptySequence) {
         return false;
     }
     const size_t headDim = sequenceMajor ? 2 : 1;
@@ -384,10 +369,23 @@ static aclnnStatus CheckStateShape(const aclTensor *state, const char *name, int
     return ACLNN_SUCCESS;
 }
 
-static aclnnStatus CheckMetadata(const ChunkGatedDeltaRuleFwdParams &params, int64_t seqlen)
+static aclnnStatus CheckMetadata(ChunkGatedDeltaRuleFwdParams &params, int64_t batch, int64_t seqlen)
 {
+    if ((params.cuSeqlensOptional == nullptr) != (params.chunkIndicesOptional == nullptr)) {
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
+            OP_NAME, "cuSeqlens,chunkIndices",
+            std::string(params.cuSeqlensOptional == nullptr ? "cuSeqlens=absent" : "cuSeqlens=present") + "," +
+                (params.chunkIndicesOptional == nullptr ? "chunkIndices=absent" : "chunkIndices=present"),
+            "cuSeqlens and chunkIndices must be both present or both absent");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
     if (params.cuSeqlensOptional == nullptr) {
         return ACLNN_SUCCESS;
+    }
+    if (batch != 1) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+            OP_NAME, "B", std::to_string(batch), "varlen rank-4 input requires physical B=1");
+        return ACLNN_ERR_PARAM_INVALID;
     }
 
     const aclIntArray &cu = *params.cuSeqlensOptional;
@@ -407,8 +405,11 @@ static aclnnStatus CheckMetadata(const ChunkGatedDeltaRuleFwdParams &params, int
             OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
                 OP_NAME, "cuSeqlens[idx],cuSeqlens[idx+1]",
                 std::to_string(cu[idx]) + "," + std::to_string(cu[idx + 1]),
-                "cuSeqlens must be nondecreasing");
+                "cuSeqlens must be nondecreasing at sequence " + std::to_string(idx));
             return ACLNN_ERR_PARAM_INVALID;
+        }
+        if (cu[idx] == cu[idx + 1]) {
+            params.hasEmptySequence = true;
         }
     }
 
@@ -622,18 +623,6 @@ static aclnnStatus ResolveShapeInfo(const ChunkGatedDeltaRuleFwdParams &params, 
 
 static aclnnStatus CheckSupportedL2Contract(const ChunkGatedDeltaRuleFwdParams &params)
 {
-    if (params.layout == nullptr) {
-        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "layout");
-        return ACLNN_ERR_PARAM_NULLPTR;
-    }
-    if (IsDav2201Device()) {
-        if (!(params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64 ||
-              params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_128)) {
-            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-                OP_NAME, "chunkSize", std::to_string(params.chunkSize), "chunkSize must be 64 or 128");
-            return ACLNN_ERR_PARAM_INVALID;
-        }
-    }
     const bool isAscend960DT = IsAscend960DT();
     const bool usePrepare = UsePreparePath(params) || UseChunk64FusedPath(params);
     if (isAscend960DT && !usePrepare) {
@@ -693,7 +682,7 @@ static aclnnStatus CheckSupportedL2Contract(const ChunkGatedDeltaRuleFwdParams &
     return ACLNN_SUCCESS;
 }
 
-static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params)
+static aclnnStatus CheckChunk32Params(ChunkGatedDeltaRuleFwdParams &params)
 {
     if (!IsAscend950()) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
@@ -816,6 +805,10 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
+    const aclnnStatus metadataStatus = CheckMetadata(params, batch, tokens);
+    if (metadataStatus != ACLNN_SUCCESS) {
+        return metadataStatus;
+    }
     if (params.hOutOptional != nullptr) {
         const op::Shape &hShape = params.hOutOptional->GetViewShape();
         if (!(hShape.GetDimNum() == 5 && hShape.GetDim(0) == batch &&
@@ -861,26 +854,6 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
             OP_NAME, "scale", std::to_string(params.scale), "chunkSize=32 requires a finite scale");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if ((params.cuSeqlensOptional == nullptr) != (params.chunkIndicesOptional == nullptr)) {
-        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-            OP_NAME, "cuSeqlens,chunkIndices",
-            std::string(params.cuSeqlensOptional == nullptr ? "cuSeqlens=absent" : "cuSeqlens=present") + "," +
-                (params.chunkIndicesOptional == nullptr ? "chunkIndices=absent" : "chunkIndices=present"),
-            "cuSeqlens and chunkIndices must be both present or both absent");
-        return ACLNN_ERR_PARAM_INVALID;
-    }
-    if (params.cuSeqlensOptional != nullptr && batch != 1) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-            OP_NAME, "B", std::to_string(batch), "chunkSize=32 varlen input requires physical B=1");
-        return ACLNN_ERR_PARAM_INVALID;
-    }
-    {
-        const aclnnStatus checkStatus = CheckMetadata(params, tokens);
-        if (checkStatus != ACLNN_SUCCESS) {
-            return checkStatus;
-        }
-    };
-
     const int64_t seqNum = SeqNum(params, batch);
     const int64_t stateDim0 = params.stateVFirst ? valueDim : keyDim;
     const int64_t stateDim1 = params.stateVFirst ? keyDim : valueDim;
@@ -920,15 +893,29 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
     return ACLNN_SUCCESS;
 }
 
-static aclnnStatus CheckParams(const ChunkGatedDeltaRuleFwdParams &params)
+static aclnnStatus CheckParams(ChunkGatedDeltaRuleFwdParams &params)
 {
-    const aclnnStatus supportedContractStatus = CheckSupportedL2Contract(params);
-    if (supportedContractStatus != ACLNN_SUCCESS) {
-        return supportedContractStatus;
+    if (params.layout == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "layout");
+        return ACLNN_ERR_PARAM_NULLPTR;
     }
     GdnShapeInfo info;
     if (!(ResolveShapeInfo(params, info) == ACLNN_SUCCESS)) {
         return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (!(params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64 ||
+          params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_128)) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+            OP_NAME, "chunkSize", std::to_string(params.chunkSize), "chunkSize must be 64 or 128");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    const aclnnStatus metadataStatus = CheckMetadata(params, info.batch, info.seqlen);
+    if (metadataStatus != ACLNN_SUCCESS) {
+        return metadataStatus;
+    }
+    const aclnnStatus supportedContractStatus = CheckSupportedL2Contract(params);
+    if (supportedContractStatus != ACLNN_SUCCESS) {
+        return supportedContractStatus;
     }
     const size_t qkvRank = 4;
     const size_t scalarRank = 3;
@@ -981,7 +968,6 @@ static aclnnStatus CheckParams(const ChunkGatedDeltaRuleFwdParams &params)
         }
     };
 
-    const int64_t chunks = ExpectedChunks(params, info.seqlen);
     if (!(info.batch > 0 && info.hq > 0 && info.hv > 0 && info.seqlen > 0)) {
         OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
             OP_NAME, "B,Hk,Hv,T",
@@ -1070,6 +1056,7 @@ static aclnnStatus CheckParams(const ChunkGatedDeltaRuleFwdParams &params)
     if (params.hOutOptional != nullptr) {
         const int64_t stateDim0 = params.stateVFirst ? info.vDim : info.kDim;
         const int64_t stateDim1 = params.stateVFirst ? info.kDim : info.vDim;
+        const int64_t chunks = ExpectedChunks(params, info.seqlen);
         const bool valid = HasShape(params.hOutOptional,
                                     {info.batch, chunks, info.hv, stateDim0, stateDim1});
         if (!valid) {
@@ -1079,32 +1066,6 @@ static aclnnStatus CheckParams(const ChunkGatedDeltaRuleFwdParams &params)
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
-    if (!(params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64 ||
-          params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_128)) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-            OP_NAME, "chunkSize", std::to_string(params.chunkSize), "chunkSize must be 64 or 128");
-        return ACLNN_ERR_PARAM_INVALID;
-    }
-    if ((params.cuSeqlensOptional == nullptr) != (params.chunkIndicesOptional == nullptr)) {
-        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-            OP_NAME, "cuSeqlens,chunkIndices",
-            std::string(params.cuSeqlensOptional == nullptr ? "cuSeqlens=absent" : "cuSeqlens=present") + "," +
-                (params.chunkIndicesOptional == nullptr ? "chunkIndices=absent" : "chunkIndices=present"),
-            "cuSeqlens and chunkIndices must be both present or both absent");
-        return ACLNN_ERR_PARAM_INVALID;
-    }
-    if (params.cuSeqlensOptional != nullptr && info.batch != 1) {
-        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
-            OP_NAME, "B", std::to_string(info.batch), "varlen rank-4 input requires physical B=1");
-        return ACLNN_ERR_PARAM_INVALID;
-    }
-    {
-        const aclnnStatus checkStatus = CheckMetadata(params, info.seqlen);
-        if (checkStatus != ACLNN_SUCCESS) {
-            return checkStatus;
-        }
-    };
-
     const int64_t seqNum = SeqNum(params, info.batch);
     const int64_t stateDim0 = params.stateVFirst ? info.vDim : info.kDim;
     const int64_t stateDim1 = params.stateVFirst ? info.kDim : info.vDim;
@@ -1171,7 +1132,14 @@ static aclnnStatus CheckParams(const ChunkGatedDeltaRuleFwdParams &params)
             "qRstdOutOptional/kRstdOutOptional/betaEffOutOptional must be float32");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    if (UsePreparePath(params) && IsDav2201Device()) {
+    const bool usePrepare = UsePreparePath(params);
+    if (usePrepare && IsDav2201Device()) {
+        if (params.hasEmptySequence) {
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+                OP_NAME, "cuSeqlens", "empty sequence",
+                "DAV_2201 Prepare/H/O requires strictly increasing cuSeqlens");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
         if (!UseA2PreparePath(params)) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
                 OP_NAME, "prepare_path",
@@ -1208,7 +1176,16 @@ static aclnnStatus CheckParams(const ChunkGatedDeltaRuleFwdParams &params)
                 return ACLNN_ERR_PARAM_INVALID;
             }
         }
-    } else if (UsePreparePath(params)) {
+    } else if (usePrepare) {
+        // Ascend 950 ChunkFwdH skips empty sequences. Only the fused kernel can export their state.
+        if (IsAscend950() && params.hasEmptySequence && params.finalStateOutOptional != nullptr &&
+            !UseChunk64FusedPath(params)) {
+            OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
+                OP_NAME, "cuSeqlens,finalStateOut", "empty sequence,present",
+                "Ascend 950 requires strictly increasing cuSeqlens when finalStateOut is requested "
+                "and the chunk64 fused path is unavailable");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
         if (!(dtype == DataType::DT_BF16 && info.vDim == HEAD_DIM_128 &&
               params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64 &&
               info.hv / info.hq <= PREPARE_PATH_MAX_HV_PER_HK)) {
@@ -1482,12 +1459,9 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
     const int64_t seqNum = SeqNum(params, batch);
     const bool outputFinalState = params.finalStateOutOptional != nullptr;
     const bool usePreparedCumsum = UsePreparedCumsum(params, info);
-
     const bool usePrepare = UsePreparePath(params);
-    // Prefer Prepare/H/O on Ascend 950. ChunkFwdH skips empty sequences, so only
-    // the fused kernel can preserve their initial state in the final-state output.
-    if (UseChunk64FusedPath(params) &&
-        (!usePrepare || (outputFinalState && !HasStrictlyIncreasingOffsets(params.cuSeqlensOptional)))) {
+
+    if (UseChunk64FusedPath(params) && (!usePrepare || (outputFinalState && params.hasEmptySequence))) {
         const aclTensor *gFused = params.g->GetDataType() == DataType::DT_FLOAT
                                       ? params.g
                                       : l0op::Cast(params.g, DataType::DT_FLOAT, executorPtr);
