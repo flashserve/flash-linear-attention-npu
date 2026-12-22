@@ -20,7 +20,7 @@ namespace RecurrentGatedDeltaRuleV2 {
 using namespace AscendC;
 using namespace AscendC::MicroAPI;
 
-constexpr uint32_t TOKEN_TILE = 4;
+constexpr uint32_t TOKEN_TILE = 32;
 constexpr uint32_t INPUT_BUFFERS = 2;
 constexpr uint32_t STATE_BANKS = 3;
 constexpr uint32_t STATE_IO_BUFFERS = 2;
@@ -44,160 +44,145 @@ template <typename inType, typename outType, typename stateType,
           bool HAS_G, bool NORMALIZE_QK, bool RAW_GATE,
           bool BETA_SIGMOID, bool ALLOW_NEGATIVE,
           bool INITIAL_STATE, bool WRITE_FP32_STATE, bool WRITE_BF16_STATE>
-__simd_vf__ inline void RecurrentGatedDeltaRuleVf(
+__simd_callee__ inline void RecurrentGatedDeltaRuleStepVf(
     __ubuf__ float *stateOut, __ubuf__ float *stateIn,
     __ubuf__ stateType *stateIo,
     __ubuf__ inType *keyRaw, __ubuf__ inType *queryRaw, __ubuf__ inType *valueRaw,
     __ubuf__ gType *gRaw, __ubuf__ betaType *betaRaw,
-    __ubuf__ outType *output, float scale, float aLog, float dtBias)
+    __ubuf__ outType *output, uint16_t vRows,
+    float scale, float aLog, float dtBias)
 {
     MaskReg maskFp32 = CreateMask<float, MaskPattern::ALL>();
     MaskReg maskB16 = CreateMask<half, MaskPattern::ALL>();
     MaskReg maskFirst = CreateMask<float, MaskPattern::VL1>();
 
-    RegTensor<inType> keyPacked;
-    RegTensor<inType> queryPacked;
-    RegTensor<inType> valuePacked;
-    RegTensor<inType> valuePackedNext;
     RegTensor<float> key0;
     RegTensor<float> key1;
     RegTensor<float> updateKey0;
     RegTensor<float> updateKey1;
     RegTensor<float> query0;
     RegTensor<float> query1;
-    RegTensor<float> state0;
-    RegTensor<float> state1;
-    RegTensor<float> state2;
-    RegTensor<float> state3;
-    RegTensor<float> value;
-    RegTensor<float> valueNext;
-    RegTensor<float> beta;
-    RegTensor<float> one;
-    RegTensor<float> queryWork;
-    RegTensor<float> dot0;
-    RegTensor<float> dot;
-    RegTensor<float> dotNext;
-    RegTensor<float> delta;
-    RegTensor<float> deltaNext;
-    RegTensor<float> out0;
-    RegTensor<float> out2;
-    RegTensor<float> outSum;
-    RegTensor<float> outSumNext;
-    UnalignRegForStore outputStore;
-    __ubuf__ outType *outputAddr = output;
-    uint32_t rowOffset = 0;
-    uint16_t row = 0;
-
-    LoadAlign<inType, LoadDist::DIST_NORM>(keyPacked, keyRaw);
-    LoadAlign<inType, LoadDist::DIST_NORM>(queryPacked, queryRaw);
-    Cast<float, inType, B16_TO_FP32_ZERO>(key0, keyPacked, maskB16);
-    Cast<float, inType, B16_TO_FP32_ZERO>(query0, queryPacked, maskB16);
-    Cast<float, inType, B16_TO_FP32_ONE>(key1, keyPacked, maskB16);
-    Cast<float, inType, B16_TO_FP32_ONE>(query1, queryPacked, maskB16);
-
-    if constexpr (NORMALIZE_QK || BETA_SIGMOID) {
-        Duplicate(one, 1.0f, maskFp32);
-    }
-    if constexpr (NORMALIZE_QK) {
-        RegTensor<float> dot1;
-        RegTensor<float> out1;
-        RegTensor<float> keyWork;
-        RegTensor<float> queryNorm;
-        RegTensor<float> keyNorm;
-        RegTensor<float> queryInvNorm;
-        RegTensor<float> keyInvNorm;
-        Mul(dot0, query0, query0, maskFp32);
-        Mul(out0, key0, key0, maskFp32);
-        Mul(dot1, query1, query1, maskFp32);
-        Mul(out1, key1, key1, maskFp32);
-        Add(queryWork, dot0, dot1, maskFp32);
-        Add(keyWork, out0, out1, maskFp32);
-        ReduceSum(queryNorm, queryWork, maskFp32);
-        ReduceSum(keyNorm, keyWork, maskFp32);
-        Adds(queryNorm, queryNorm, 1.0e-6f, maskFirst);
-        Adds(keyNorm, keyNorm, 1.0e-6f, maskFirst);
-        Sqrt(queryNorm, queryNorm, maskFirst);
-        Sqrt(keyNorm, keyNorm, maskFirst);
-        Div(queryInvNorm, one, queryNorm, maskFirst);
-        Div(keyInvNorm, one, keyNorm, maskFirst);
-        Duplicate(queryWork, queryInvNorm, maskFp32);
-        Duplicate(keyWork, keyInvNorm, maskFp32);
-        Mul(query0, query0, queryWork, maskFp32);
-        Mul(key0, key0, keyWork, maskFp32);
-        Mul(query1, query1, queryWork, maskFp32);
-        Mul(key1, key1, keyWork, maskFp32);
-    }
-    Muls(query0, query0, scale, maskFp32);
-    Muls(query1, query1, scale, maskFp32);
-
     RegTensor<float> scalarGate;
-    if constexpr (HAS_G) {
-        if constexpr (std::is_same<gType, float>::value) {
-            LoadAlign<float, LoadDist::DIST_BRC_B32>(scalarGate, gRaw);
-        } else {
-            RegTensor<gType> gPacked;
-            LoadAlign<gType, LoadDist::DIST_BRC_B16>(gPacked, gRaw);
-            Cast<float, gType, B16_TO_FP32_ZERO>(scalarGate, gPacked, maskB16);
+
+    {
+        RegTensor<inType> keyPacked;
+        RegTensor<inType> queryPacked;
+        LoadAlign<inType, LoadDist::DIST_NORM>(keyPacked, keyRaw);
+        LoadAlign<inType, LoadDist::DIST_NORM>(queryPacked, queryRaw);
+        Cast<float, inType, B16_TO_FP32_ZERO>(key0, keyPacked, maskB16);
+        Cast<float, inType, B16_TO_FP32_ZERO>(query0, queryPacked, maskB16);
+        Cast<float, inType, B16_TO_FP32_ONE>(key1, keyPacked, maskB16);
+        Cast<float, inType, B16_TO_FP32_ONE>(query1, queryPacked, maskB16);
+
+        RegTensor<float> one;
+        if constexpr (NORMALIZE_QK || BETA_SIGMOID) {
+            Duplicate(one, 1.0f, maskFp32);
         }
-    } else {
-        (void)gRaw;
-    }
+        if constexpr (NORMALIZE_QK) {
+            RegTensor<float> dot0;
+            RegTensor<float> dot1;
+            RegTensor<float> out0;
+            RegTensor<float> out1;
+            RegTensor<float> queryWork;
+            RegTensor<float> keyWork;
+            RegTensor<float> queryNorm;
+            RegTensor<float> keyNorm;
+            RegTensor<float> queryInvNorm;
+            RegTensor<float> keyInvNorm;
+            Mul(dot0, query0, query0, maskFp32);
+            Mul(out0, key0, key0, maskFp32);
+            Mul(dot1, query1, query1, maskFp32);
+            Mul(out1, key1, key1, maskFp32);
+            Add(queryWork, dot0, dot1, maskFp32);
+            Add(keyWork, out0, out1, maskFp32);
+            ReduceSum(queryNorm, queryWork, maskFp32);
+            ReduceSum(keyNorm, keyWork, maskFp32);
+            Adds(queryNorm, queryNorm, 1.0e-6f, maskFirst);
+            Adds(keyNorm, keyNorm, 1.0e-6f, maskFirst);
+            Sqrt(queryNorm, queryNorm, maskFirst);
+            Sqrt(keyNorm, keyNorm, maskFirst);
+            Div(queryInvNorm, one, queryNorm, maskFirst);
+            Div(keyInvNorm, one, keyNorm, maskFirst);
+            Duplicate(queryWork, queryInvNorm, maskFp32);
+            Duplicate(keyWork, keyInvNorm, maskFp32);
+            Mul(query0, query0, queryWork, maskFp32);
+            Mul(key0, key0, keyWork, maskFp32);
+            Mul(query1, query1, queryWork, maskFp32);
+            Mul(key1, key1, keyWork, maskFp32);
+        }
+        Muls(query0, query0, scale, maskFp32);
+        Muls(query1, query1, scale, maskFp32);
 
-    if constexpr (std::is_same<betaType, float>::value) {
-        LoadAlign<float, LoadDist::DIST_BRC_B32>(beta, betaRaw);
-    } else {
-        RegTensor<betaType> betaPacked;
-        LoadAlign<betaType, LoadDist::DIST_BRC_B16>(betaPacked, betaRaw);
-        Cast<float, betaType, B16_TO_FP32_ZERO>(beta, betaPacked, maskB16);
-    }
+        if constexpr (HAS_G) {
+            if constexpr (std::is_same<gType, float>::value) {
+                LoadAlign<float, LoadDist::DIST_BRC_B32>(scalarGate, gRaw);
+            } else {
+                RegTensor<gType> gPacked;
+                LoadAlign<gType, LoadDist::DIST_BRC_B16>(gPacked, gRaw);
+                Cast<float, gType, B16_TO_FP32_ZERO>(scalarGate, gPacked, maskB16);
+            }
+        } else {
+            (void)gRaw;
+        }
 
-    if constexpr (HAS_G && RAW_GATE) {
-        Adds(scalarGate, scalarGate, dtBias, maskFp32);
-    } else {
-        (void)aLog;
-        (void)dtBias;
+        RegTensor<float> beta;
+        if constexpr (std::is_same<betaType, float>::value) {
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(beta, betaRaw);
+        } else {
+            RegTensor<betaType> betaPacked;
+            LoadAlign<betaType, LoadDist::DIST_BRC_B16>(betaPacked, betaRaw);
+            Cast<float, betaType, B16_TO_FP32_ZERO>(beta, betaPacked, maskB16);
+        }
+
+        RegTensor<float> gateWork;
+        RegTensor<float> expA;
+        if constexpr (HAS_G && RAW_GATE) {
+            Adds(scalarGate, scalarGate, dtBias, maskFp32);
+        } else {
+            (void)aLog;
+            (void)dtBias;
+        }
+        if constexpr (BETA_SIGMOID) {
+            Muls(beta, beta, -1.0f, maskFp32);
+        }
+        if constexpr (HAS_G && RAW_GATE) {
+            Duplicate(expA, aLog, maskFp32);
+        }
+        if constexpr (HAS_G && !RAW_GATE) {
+            Exp(scalarGate, scalarGate, maskFp32);
+        }
+        if constexpr (HAS_G && RAW_GATE) {
+            Exp(expA, expA, maskFp32);
+        }
+        if constexpr (BETA_SIGMOID) {
+            Exp(beta, beta, maskFp32);
+        }
+        if constexpr (HAS_G && RAW_GATE) {
+            Exp(gateWork, scalarGate, maskFp32);
+        }
+        if constexpr (BETA_SIGMOID) {
+            Adds(beta, beta, 1.0f, maskFp32);
+        }
+        if constexpr (HAS_G && RAW_GATE) {
+            Adds(gateWork, gateWork, 1.0f, maskFp32);
+        }
+        if constexpr (BETA_SIGMOID) {
+            Div(beta, one, beta, maskFp32);
+        }
+        if constexpr (HAS_G && RAW_GATE) {
+            Ln(gateWork, gateWork, maskFp32);
+        }
+        if constexpr (BETA_SIGMOID && ALLOW_NEGATIVE) {
+            Muls(beta, beta, 2.0f, maskFp32);
+        }
+        if constexpr (HAS_G && RAW_GATE) {
+            Mul(scalarGate, gateWork, expA, maskFp32);
+            Muls(scalarGate, scalarGate, -1.0f, maskFp32);
+            Exp(scalarGate, scalarGate, maskFp32);
+        }
+        Mul(updateKey0, key0, beta, maskFp32);
+        Mul(updateKey1, key1, beta, maskFp32);
     }
-    if constexpr (BETA_SIGMOID) {
-        Muls(beta, beta, -1.0f, maskFp32);
-    }
-    RegTensor<float> expA;
-    if constexpr (HAS_G && RAW_GATE) {
-        Duplicate(expA, aLog, maskFp32);
-    }
-    if constexpr (HAS_G && !RAW_GATE) {
-        Exp(scalarGate, scalarGate, maskFp32);
-    }
-    if constexpr (HAS_G && RAW_GATE) {
-        Exp(expA, expA, maskFp32);
-    }
-    if constexpr (BETA_SIGMOID) {
-        Exp(beta, beta, maskFp32);
-    }
-    if constexpr (HAS_G && RAW_GATE) {
-        Exp(queryWork, scalarGate, maskFp32);
-    }
-    if constexpr (BETA_SIGMOID) {
-        Adds(beta, beta, 1.0f, maskFp32);
-    }
-    if constexpr (HAS_G && RAW_GATE) {
-        Adds(queryWork, queryWork, 1.0f, maskFp32);
-    }
-    if constexpr (BETA_SIGMOID) {
-        Div(beta, one, beta, maskFp32);
-    }
-    if constexpr (HAS_G && RAW_GATE) {
-        Ln(queryWork, queryWork, maskFp32);
-    }
-    if constexpr (BETA_SIGMOID && ALLOW_NEGATIVE) {
-        Muls(beta, beta, 2.0f, maskFp32);
-    }
-    if constexpr (HAS_G && RAW_GATE) {
-        Mul(scalarGate, queryWork, expA, maskFp32);
-        Muls(scalarGate, scalarGate, -1.0f, maskFp32);
-        Exp(scalarGate, scalarGate, maskFp32);
-    }
-    Mul(updateKey0, key0, beta, maskFp32);
-    Mul(updateKey1, key1, beta, maskFp32);
 
     if constexpr (!WRITE_FP32_STATE) {
         (void)stateOut;
@@ -206,87 +191,225 @@ __simd_vf__ inline void RecurrentGatedDeltaRuleVf(
         (void)stateIo;
     }
 
-    for (row = 0; row < REQUIRED_DIM; row += 2) {
-        rowOffset = static_cast<uint32_t>(row) * REQUIRED_DIM;
+    UnalignRegForStore outputStore;
+    __ubuf__ outType *outputAddr = output;
+    #pragma unroll 1
+    for (uint16_t row = 0; row < vRows; row += 4) {
+        const uint32_t rowOffset0 = static_cast<uint32_t>(row) * REQUIRED_DIM;
+        const uint32_t rowOffset1 = rowOffset0 + REQUIRED_DIM;
+        const uint32_t rowOffset2 = rowOffset0 + 2U * REQUIRED_DIM;
+        const uint32_t rowOffset3 = rowOffset0 + 3U * REQUIRED_DIM;
+
+        RegTensor<float> s0, s1, s2, s3, s4, s5, s6, s7;
         if constexpr (INITIAL_STATE && !std::is_same<stateType, float>::value) {
-            RegTensor<stateType> stateInPacked;
-            RegTensor<stateType> stateInPackedNext;
             __ubuf__ stateType *initialState = (__ubuf__ stateType *)stateIn;
-            LoadAlign<stateType, LoadDist::DIST_NORM>(stateInPacked, initialState + rowOffset);
-            LoadAlign<stateType, LoadDist::DIST_NORM>(
-                stateInPackedNext, initialState + rowOffset + REQUIRED_DIM);
-            Cast<float, stateType, B16_TO_FP32_ZERO>(state0, stateInPacked, maskB16);
-            Cast<float, stateType, B16_TO_FP32_ONE>(state1, stateInPacked, maskB16);
-            Cast<float, stateType, B16_TO_FP32_ZERO>(state2, stateInPackedNext, maskB16);
-            Cast<float, stateType, B16_TO_FP32_ONE>(state3, stateInPackedNext, maskB16);
+            RegTensor<stateType> sp0, sp1, sp2, sp3;
+            LoadAlign<stateType, LoadDist::DIST_NORM>(sp0, initialState + rowOffset0);
+            LoadAlign<stateType, LoadDist::DIST_NORM>(sp1, initialState + rowOffset1);
+            LoadAlign<stateType, LoadDist::DIST_NORM>(sp2, initialState + rowOffset2);
+            LoadAlign<stateType, LoadDist::DIST_NORM>(sp3, initialState + rowOffset3);
+            Cast<float, stateType, B16_TO_FP32_ZERO>(s0, sp0, maskB16);
+            Cast<float, stateType, B16_TO_FP32_ONE>(s1, sp0, maskB16);
+            Cast<float, stateType, B16_TO_FP32_ZERO>(s2, sp1, maskB16);
+            Cast<float, stateType, B16_TO_FP32_ONE>(s3, sp1, maskB16);
+            Cast<float, stateType, B16_TO_FP32_ZERO>(s4, sp2, maskB16);
+            Cast<float, stateType, B16_TO_FP32_ONE>(s5, sp2, maskB16);
+            Cast<float, stateType, B16_TO_FP32_ZERO>(s6, sp3, maskB16);
+            Cast<float, stateType, B16_TO_FP32_ONE>(s7, sp3, maskB16);
         } else {
-            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(state0, state1, stateIn + rowOffset);
-            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(
-                state2, state3, stateIn + rowOffset + REQUIRED_DIM);
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(s0, s1, stateIn + rowOffset0);
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(s2, s3, stateIn + rowOffset1);
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(s4, s5, stateIn + rowOffset2);
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(s6, s7, stateIn + rowOffset3);
         }
-        LoadAlign<inType, LoadDist::DIST_BRC_B16>(valuePacked, valueRaw + row);
-        LoadAlign<inType, LoadDist::DIST_BRC_B16>(valuePackedNext, valueRaw + row + 1);
 
         if constexpr (HAS_G) {
-            Mul(state0, state0, scalarGate, maskFp32);
-            Mul(state2, state2, scalarGate, maskFp32);
-            Mul(state1, state1, scalarGate, maskFp32);
-            Mul(state3, state3, scalarGate, maskFp32);
+            Mul(s0, s0, scalarGate, maskFp32);
+            Mul(s1, s1, scalarGate, maskFp32);
+            Mul(s2, s2, scalarGate, maskFp32);
+            Mul(s3, s3, scalarGate, maskFp32);
+            Mul(s4, s4, scalarGate, maskFp32);
+            Mul(s5, s5, scalarGate, maskFp32);
+            Mul(s6, s6, scalarGate, maskFp32);
+            Mul(s7, s7, scalarGate, maskFp32);
         }
 
-        Cast<float, inType, B16_TO_FP32_ZERO>(value, valuePacked, maskB16);
-        Cast<float, inType, B16_TO_FP32_ZERO>(valueNext, valuePackedNext, maskB16);
-        Mul(dot0, state0, key0, maskFp32);
-        Mul(out0, state2, key0, maskFp32);
-        MulAddDst(dot0, state1, key1, maskFp32);
-        MulAddDst(out0, state3, key1, maskFp32);
-        ReduceSum(dot, dot0, maskFp32);
-        ReduceSum(dotNext, out0, maskFp32);
-        Duplicate(dot, dot, maskFp32);
-        Duplicate(dotNext, dotNext, maskFp32);
+        RegTensor<float> w0, w1, w2, w3;
+        RegTensor<float> d0, d1, d2, d3;
+        Mul(w0, s0, key0, maskFp32);
+        Mul(w1, s2, key0, maskFp32);
+        Mul(w2, s4, key0, maskFp32);
+        Mul(w3, s6, key0, maskFp32);
+        MulAddDst(w0, s1, key1, maskFp32);
+        MulAddDst(w1, s3, key1, maskFp32);
+        MulAddDst(w2, s5, key1, maskFp32);
+        MulAddDst(w3, s7, key1, maskFp32);
+        ReduceSum(d0, w0, maskFp32);
+        ReduceSum(d1, w1, maskFp32);
+        ReduceSum(d2, w2, maskFp32);
+        ReduceSum(d3, w3, maskFp32);
 
-        Sub(delta, value, dot, maskFp32);
-        Sub(deltaNext, valueNext, dotNext, maskFp32);
-        MulAddDst(state0, delta, updateKey0, maskFp32);
-        MulAddDst(state2, deltaNext, updateKey0, maskFp32);
-        MulAddDst(state1, delta, updateKey1, maskFp32);
-        MulAddDst(state3, deltaNext, updateKey1, maskFp32);
+        // Overlap 4 value loads + casts with the long-pipe ReduceSum latency.
+        {
+            RegTensor<inType> vp0, vp1, vp2, vp3;
+            LoadAlign<inType, LoadDist::DIST_BRC_B16>(vp0, valueRaw + row);
+            LoadAlign<inType, LoadDist::DIST_BRC_B16>(vp1, valueRaw + row + 1);
+            LoadAlign<inType, LoadDist::DIST_BRC_B16>(vp2, valueRaw + row + 2);
+            LoadAlign<inType, LoadDist::DIST_BRC_B16>(vp3, valueRaw + row + 3);
+            Cast<float, inType, B16_TO_FP32_ZERO>(w0, vp0, maskB16);
+            Cast<float, inType, B16_TO_FP32_ZERO>(w1, vp1, maskB16);
+            Cast<float, inType, B16_TO_FP32_ZERO>(w2, vp2, maskB16);
+            Cast<float, inType, B16_TO_FP32_ZERO>(w3, vp3, maskB16);
+        }
+        Duplicate(d0, d0, maskFp32);
+        Duplicate(d1, d1, maskFp32);
+        Duplicate(d2, d2, maskFp32);
+        Duplicate(d3, d3, maskFp32);
 
-        Mul(out0, state0, query0, maskFp32);
-        Mul(out2, state2, query0, maskFp32);
-        MulAddDst(out0, state1, query1, maskFp32);
-        MulAddDst(out2, state3, query1, maskFp32);
-        ReduceSum(outSum, out0, maskFp32);
-        ReduceSum(outSumNext, out2, maskFp32);
+        Sub(w0, w0, d0, maskFp32);
+        Sub(w1, w1, d1, maskFp32);
+        Sub(w2, w2, d2, maskFp32);
+        Sub(w3, w3, d3, maskFp32);
+        MulAddDst(s0, w0, updateKey0, maskFp32);
+        MulAddDst(s1, w0, updateKey1, maskFp32);
+        MulAddDst(s2, w1, updateKey0, maskFp32);
+        MulAddDst(s3, w1, updateKey1, maskFp32);
+        MulAddDst(s4, w2, updateKey0, maskFp32);
+        MulAddDst(s5, w2, updateKey1, maskFp32);
+        MulAddDst(s6, w3, updateKey0, maskFp32);
+        MulAddDst(s7, w3, updateKey1, maskFp32);
 
+        Mul(w0, s0, query0, maskFp32);
+        Mul(w1, s2, query0, maskFp32);
+        Mul(w2, s4, query0, maskFp32);
+        Mul(w3, s6, query0, maskFp32);
+        MulAddDst(w0, s1, query1, maskFp32);
+        MulAddDst(w1, s3, query1, maskFp32);
+        MulAddDst(w2, s5, query1, maskFp32);
+        MulAddDst(w3, s7, query1, maskFp32);
+        ReduceSum(d0, w0, maskFp32);
+        ReduceSum(d1, w1, maskFp32);
+        ReduceSum(d2, w2, maskFp32);
+        ReduceSum(d3, w3, maskFp32);
+
+        // Overlap state UB stores (and optional BF16 checkpoint casts) with output ReduceSums.
         if constexpr (WRITE_FP32_STATE) {
-            StoreAlign<float, StoreDist::DIST_INTLV_B32>(
-                stateOut + rowOffset, state0, state1, maskFp32);
-            StoreAlign<float, StoreDist::DIST_INTLV_B32>(
-                stateOut + rowOffset + REQUIRED_DIM, state2, state3, maskFp32);
+            StoreAlign<float, StoreDist::DIST_INTLV_B32>(stateOut + rowOffset0, s0, s1, maskFp32);
+            StoreAlign<float, StoreDist::DIST_INTLV_B32>(stateOut + rowOffset1, s2, s3, maskFp32);
+            StoreAlign<float, StoreDist::DIST_INTLV_B32>(stateOut + rowOffset2, s4, s5, maskFp32);
+            StoreAlign<float, StoreDist::DIST_INTLV_B32>(stateOut + rowOffset3, s6, s7, maskFp32);
         }
         if constexpr (!std::is_same<stateType, float>::value && WRITE_BF16_STATE) {
-            RegTensor<stateType> stateOutPacked;
-            RegTensor<stateType> stateOutPackedNext;
-            Cast<stateType, float, FP32_TO_B16_ONE>(stateOutPacked, state1, maskFp32);
-            Cast<stateType, float, FP32_TO_B16_ZERO>(stateOutPacked, state0, maskFp32);
-            StoreAlign(stateIo + rowOffset, stateOutPacked, maskB16);
-            Cast<stateType, float, FP32_TO_B16_ONE>(stateOutPackedNext, state3, maskFp32);
-            Cast<stateType, float, FP32_TO_B16_ZERO>(stateOutPackedNext, state2, maskFp32);
-            StoreAlign(stateIo + rowOffset + REQUIRED_DIM, stateOutPackedNext, maskB16);
+            RegTensor<stateType> sp0, sp1, sp2, sp3;
+            Cast<stateType, float, FP32_TO_B16_ONE>(sp0, s1, maskFp32);
+            Cast<stateType, float, FP32_TO_B16_ZERO>(sp0, s0, maskFp32);
+            StoreAlign(stateIo + rowOffset0, sp0, maskB16);
+            Cast<stateType, float, FP32_TO_B16_ONE>(sp1, s3, maskFp32);
+            Cast<stateType, float, FP32_TO_B16_ZERO>(sp1, s2, maskFp32);
+            StoreAlign(stateIo + rowOffset1, sp1, maskB16);
+            Cast<stateType, float, FP32_TO_B16_ONE>(sp2, s5, maskFp32);
+            Cast<stateType, float, FP32_TO_B16_ZERO>(sp2, s4, maskFp32);
+            StoreAlign(stateIo + rowOffset2, sp2, maskB16);
+            Cast<stateType, float, FP32_TO_B16_ONE>(sp3, s7, maskFp32);
+            Cast<stateType, float, FP32_TO_B16_ZERO>(sp3, s6, maskFp32);
+            StoreAlign(stateIo + rowOffset3, sp3, maskB16);
         }
         if constexpr (std::is_same<outType, float>::value) {
-            StoreUnAlign(outputAddr, outSum, outputStore, 1);
-            StoreUnAlign(outputAddr, outSumNext, outputStore, 1);
+            StoreUnAlign(outputAddr, d0, outputStore, 1);
+            StoreUnAlign(outputAddr, d1, outputStore, 1);
+            StoreUnAlign(outputAddr, d2, outputStore, 1);
+            StoreUnAlign(outputAddr, d3, outputStore, 1);
         } else {
-            RegTensor<outType> outputPacked;
-            Cast<outType, float, FP32_TO_B16_ZERO>(outputPacked, outSum, maskFirst);
-            StoreUnAlign(outputAddr, outputPacked, outputStore, 1);
-            Cast<outType, float, FP32_TO_B16_ZERO>(outputPacked, outSumNext, maskFirst);
-            StoreUnAlign(outputAddr, outputPacked, outputStore, 1);
+            RegTensor<outType> out0, out1, out2, out3;
+            Cast<outType, float, FP32_TO_B16_ZERO>(out0, d0, maskFirst);
+            Cast<outType, float, FP32_TO_B16_ZERO>(out1, d1, maskFirst);
+            Cast<outType, float, FP32_TO_B16_ZERO>(out2, d2, maskFirst);
+            Cast<outType, float, FP32_TO_B16_ZERO>(out3, d3, maskFirst);
+            StoreUnAlign(outputAddr, out0, outputStore, 1);
+            StoreUnAlign(outputAddr, out1, outputStore, 1);
+            StoreUnAlign(outputAddr, out2, outputStore, 1);
+            StoreUnAlign(outputAddr, out3, outputStore, 1);
         }
     }
     StoreUnAlignPost(outputAddr, outputStore, 0);
+}
+
+template <typename inType, typename outType, typename stateType,
+          typename gType, typename betaType,
+          bool HAS_G, bool NORMALIZE_QK, bool RAW_GATE,
+          bool BETA_SIGMOID, bool ALLOW_NEGATIVE,
+          bool INITIAL_STATE, bool WRITE_FP32_STATE, bool WRITE_BF16_STATE>
+__simd_vf__ inline void RecurrentGatedDeltaRuleVf(
+    __ubuf__ float *stateOut, __ubuf__ float *stateIn,
+    __ubuf__ stateType *stateIo,
+    __ubuf__ inType *keyRaw, __ubuf__ inType *queryRaw, __ubuf__ inType *valueRaw,
+    __ubuf__ gType *gRaw, __ubuf__ betaType *betaRaw,
+    __ubuf__ outType *output, uint16_t vRows,
+    float scale, float aLog, float dtBias)
+{
+    RecurrentGatedDeltaRuleStepVf<
+        inType, outType, stateType, gType, betaType,
+        HAS_G, NORMALIZE_QK, RAW_GATE, BETA_SIGMOID, ALLOW_NEGATIVE,
+        INITIAL_STATE, WRITE_FP32_STATE, WRITE_BF16_STATE>(
+        stateOut, stateIn, stateIo, keyRaw, queryRaw, valueRaw,
+        gRaw, betaRaw, output, vRows, scale, aLog, dtBias);
+}
+
+template <typename inType, typename outType, typename stateType,
+          typename gType, typename betaType,
+          bool HAS_G, bool NORMALIZE_QK, bool RAW_GATE,
+          bool BETA_SIGMOID, bool ALLOW_NEGATIVE,
+          bool INITIAL_STATE, bool LAST_WRITE_FP32_STATE, bool LAST_WRITE_BF16_STATE>
+__simd_vf__ inline void RecurrentGatedDeltaRuleRunVf(
+    __ubuf__ float *stateOut, __ubuf__ float *stateIn,
+    __ubuf__ stateType *stateIo,
+    __ubuf__ inType *keyRaw, __ubuf__ inType *queryRaw, __ubuf__ inType *valueRaw,
+    __ubuf__ gType *gRaw, __ubuf__ betaType *betaRaw,
+    __ubuf__ outType *output, uint16_t vRows, uint16_t runLen,
+    float scale, float aLog, float dtBias)
+{
+    constexpr uint32_t gStride = DATA_BLOCK_BYTES / sizeof(gType);
+    constexpr uint32_t betaStride = DATA_BLOCK_BYTES / sizeof(betaType);
+
+    RecurrentGatedDeltaRuleStepVf<
+        inType, outType, stateType, gType, betaType,
+        HAS_G, NORMALIZE_QK, RAW_GATE, BETA_SIGMOID, ALLOW_NEGATIVE,
+        INITIAL_STATE, true, false>(
+        stateOut, stateIn, stateIo, keyRaw, queryRaw, valueRaw,
+        gRaw, betaRaw, output, vRows, scale, aLog, dtBias);
+    LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+
+    #pragma unroll 1
+    for (uint16_t step = 1; step + 1 < runLen; ++step) {
+        const uint32_t stepIdx = static_cast<uint32_t>(step);
+        RecurrentGatedDeltaRuleStepVf<
+            inType, outType, stateType, gType, betaType,
+            HAS_G, NORMALIZE_QK, RAW_GATE, BETA_SIGMOID, ALLOW_NEGATIVE,
+            false, true, false>(
+            stateOut, stateOut, stateIo,
+            keyRaw + stepIdx * REQUIRED_DIM,
+            queryRaw + stepIdx * REQUIRED_DIM,
+            valueRaw + stepIdx * vRows,
+            gRaw + stepIdx * gStride,
+            betaRaw + stepIdx * betaStride,
+            output + stepIdx * vRows,
+            vRows, scale, aLog, dtBias);
+        LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+    }
+
+    const uint32_t last = static_cast<uint32_t>(runLen - 1U);
+    RecurrentGatedDeltaRuleStepVf<
+        inType, outType, stateType, gType, betaType,
+        HAS_G, NORMALIZE_QK, RAW_GATE, BETA_SIGMOID, ALLOW_NEGATIVE,
+        false, LAST_WRITE_FP32_STATE, LAST_WRITE_BF16_STATE>(
+        stateOut, stateOut, stateIo,
+        keyRaw + last * REQUIRED_DIM,
+        queryRaw + last * REQUIRED_DIM,
+        valueRaw + last * vRows,
+        gRaw + last * gStride,
+        betaRaw + last * betaStride,
+        output + last * vRows,
+        vRows, scale, aLog, dtBias);
 }
 
 constexpr uint8_t INPUT_MUTEX[INPUT_BUFFERS] = {3, 4};
@@ -323,6 +446,13 @@ public:
         T_ = tilingData->t;
         NK_ = tilingData->nk;
         NV_ = tilingData->nv;
+        vStep_ = static_cast<uint16_t>(
+            (tilingData->vStep == 32U || tilingData->vStep == 64U) ?
+            tilingData->vStep : REQUIRED_DIM);
+        const uint32_t vSlices = REQUIRED_DIM / vStep_;
+        vSliceShift_ = vSlices == 4U ? 2U : (vSlices == 2U ? 1U : 0U);
+        vSliceMask_ = vSlices - 1U;
+        nvSlices_ = NV_ << vSliceShift_;
         qkGroupSize_ = NV_ / NK_;
         qkGroupShift_ = 0xFFU;
         if ((qkGroupSize_ & (qkGroupSize_ - 1U)) == 0U) {
@@ -396,6 +526,7 @@ private:
         uint64_t stateSlot;
         int64_t seq0;
         int64_t seq1;
+        uint16_t vOffset;
     };
 
     __aicore__ inline void InitBuffers()
@@ -462,21 +593,21 @@ private:
               bool BETA_SIGMOID, bool ALLOW_NEGATIVE>
     __aicore__ inline void ProcessImpl()
     {
-        const uint64_t taskNum = static_cast<uint64_t>(B_) * NV_;
+        const uint64_t taskNum = static_cast<uint64_t>(B_) * nvSlices_;
         const uint64_t taskStride = GetBlockNum();
         if (blockIdx_ >= taskNum) {
             return;
         }
         uint64_t taskIdx = blockIdx_;
-        uint64_t curBatch = taskIdx / NV_;
-        uint32_t curHead = static_cast<uint32_t>(taskIdx - curBatch * NV_);
-        const uint64_t strideBatch = taskStride / NV_;
-        const uint32_t strideHead = static_cast<uint32_t>(taskStride - strideBatch * NV_);
+        uint64_t curBatch = taskIdx / nvSlices_;
+        uint32_t curHeadSlice = static_cast<uint32_t>(taskIdx - curBatch * nvSlices_);
+        const uint64_t strideBatch = taskStride / nvSlices_;
+        const uint32_t strideHeadSlice = static_cast<uint32_t>(taskStride - strideBatch * nvSlices_);
 
         TaskInfo task{};
         TaskInfo nextTask{};
-        if (!PrepareNextTask(taskIdx, curBatch, curHead, taskNum, taskStride,
-                             strideBatch, strideHead, task)) {
+        if (!PrepareNextTask(taskIdx, curBatch, curHeadSlice, taskNum, taskStride,
+                             strideBatch, strideHeadSlice, task)) {
             return;
         }
 
@@ -487,10 +618,9 @@ private:
         CopyInitialState(task, initialBank);
         while (true) {
             const bool hasNextTask = PrepareNextTask(
-                taskIdx, curBatch, curHead, taskNum, taskStride,
-                strideBatch, strideHead, nextTask);
-            const uint32_t nextInitialBank = hasNextTask ?
-                NextInitialBank(initialBank, static_cast<uint32_t>(task.seq1 - task.seq0)) : 0;
+                taskIdx, curBatch, curHeadSlice, taskNum, taskStride,
+                strideBatch, strideHeadSlice, nextTask);
+            uint32_t nextInitialBank = 0;
             ProcessHead<HAS_G, NORMALIZE_QK, RAW_GATE, BETA_SIGMOID, ALLOW_NEGATIVE>(
                 task, initialBank, nextTask, nextInitialBank, hasNextTask,
                 bufferPhase, stateIoPhase, inputReady);
@@ -502,27 +632,20 @@ private:
         }
     }
 
-    __aicore__ inline uint32_t NextInitialBank(uint32_t initialBank, uint32_t tokenCount) const
-    {
-        if (tokenCount == 1) {
-            return (initialBank + STATE_BANKS - 1U) % STATE_BANKS;
-        }
-        return (initialBank + tokenCount - 2U) % STATE_BANKS;
-    }
-
-    __aicore__ inline bool PrepareNextTask(uint64_t &taskIdx, uint64_t &curBatch, uint32_t &curHead,
+    __aicore__ inline bool PrepareNextTask(uint64_t &taskIdx, uint64_t &curBatch,
+                                           uint32_t &curHeadSlice,
                                            uint64_t taskNum, uint64_t taskStride,
-                                           uint64_t strideBatch, uint32_t strideHead,
+                                           uint64_t strideBatch, uint32_t strideHeadSlice,
                                            TaskInfo &task)
     {
         while (taskIdx < taskNum) {
             const uint64_t batch = curBatch;
-            const uint32_t head = curHead;
+            const uint32_t headSlice = curHeadSlice;
             taskIdx += taskStride;
             curBatch += strideBatch;
-            curHead += strideHead;
-            if (curHead >= NV_) {
-                curHead -= NV_;
+            curHeadSlice += strideHeadSlice;
+            if (curHeadSlice >= nvSlices_) {
+                curHeadSlice -= nvSlices_;
                 ++curBatch;
             }
             UpdateSeq(batch);
@@ -540,10 +663,12 @@ private:
             if (stateSlot == INVALID_STATE_SLOT) {
                 continue;
             }
+            const uint32_t head = headSlice >> vSliceShift_;
+            const uint16_t vOffset = static_cast<uint16_t>((headSlice & vSliceMask_) * vStep_);
             const uint64_t qkHead = qkGroupShift_ != 0xFFU ?
                 static_cast<uint64_t>(head >> qkGroupShift_) :
                 static_cast<uint64_t>(head / qkGroupSize_);
-            task = {batch, static_cast<uint64_t>(head), qkHead, stateSlot, seq0, seq1};
+            task = {batch, static_cast<uint64_t>(head), qkHead, stateSlot, seq0, seq1, vOffset};
             return true;
         }
         return false;
@@ -573,12 +698,16 @@ private:
                batch * ssmStateStride_ + static_cast<uint64_t>(token - seq0);
     }
 
-    __aicore__ inline uint64_t LoadStateSlot(uint64_t batch, int64_t seq0, int64_t token) const
+    __aicore__ inline uint64_t LoadStateSlotAt(uint64_t metaOffset) const
     {
-        const int64_t slot = static_cast<int64_t>(
-            stateIndicesInt32Gm_.GetValue(StateMetadataOffset(batch, seq0, token)));
+        const int64_t slot = static_cast<int64_t>(stateIndicesInt32Gm_.GetValue(metaOffset));
         return slot >= 0 && slot < static_cast<int64_t>(stateCapacity_) ?
                static_cast<uint64_t>(slot) : INVALID_STATE_SLOT;
+    }
+
+    __aicore__ inline uint64_t LoadStateSlot(uint64_t batch, int64_t seq0, int64_t token) const
+    {
+        return LoadStateSlotAt(StateMetadataOffset(batch, seq0, token));
     }
 
     __aicore__ inline uint64_t ResolveInitialStateSlot(uint64_t batch, int64_t seq0, int32_t seqLen) const
@@ -598,10 +727,12 @@ private:
 
     __aicore__ inline void CopyInitialState(const TaskInfo &task, uint32_t bank)
     {
-        const uint64_t stateOffset = stateInStride0_ * task.stateSlot + stateInStride1_ * task.head;
+        const uint64_t stateOffset = stateInStride0_ * task.stateSlot +
+                                     stateInStride1_ * task.head +
+                                     stateInStride2_ * task.vOffset;
         LocalTensor<stateType> stateInput = stateBanks_[bank].template ReinterpretCast<stateType>();
         const DataCopyExtParams params{
-            REQUIRED_DIM, REQUIRED_DIM * sizeof(stateType),
+            vStep_, REQUIRED_DIM * sizeof(stateType),
             static_cast<uint32_t>((stateInStride2_ - REQUIRED_DIM) * sizeof(stateType)), 0, 0};
         const DataCopyPadExtParams<stateType> pad{false, 0, 0, static_cast<stateType>(0)};
         Mutex::Lock<PIPE_MTE2>(STATE_MUTEX[bank]);
@@ -617,10 +748,11 @@ private:
     }
 
     __aicore__ inline void CopyQkvRows(LocalTensor<inType> &dst, GlobalTensor<inType> &src,
-                                       uint64_t baseOffset, uint64_t tokenStride, uint16_t rows)
+                                       uint64_t baseOffset, uint64_t tokenStride,
+                                       uint16_t cols, uint16_t rows)
     {
-        DataCopyExtParams params{rows, REQUIRED_DIM * sizeof(inType),
-                                 static_cast<uint32_t>((tokenStride - REQUIRED_DIM) * sizeof(inType)),
+        DataCopyExtParams params{rows, static_cast<uint32_t>(cols * sizeof(inType)),
+                                 static_cast<uint32_t>((tokenStride - cols) * sizeof(inType)),
                                  0, 0};
         DataCopyPadExtParams<inType> pad{false, 0, 0, static_cast<inType>(0)};
         DataCopyPad(dst, src[baseOffset], params, pad);
@@ -628,19 +760,19 @@ private:
 
     template <bool HAS_G>
     __aicore__ inline void CopyInputTile(uint32_t buffer, int64_t start, int64_t end,
-                                         uint64_t qkHead, uint64_t valueHead)
+                                         uint64_t qkHead, uint64_t valueHead, uint16_t vOffset)
     {
         const uint16_t rows = static_cast<uint16_t>(end - start);
         const uint64_t qOffset = static_cast<uint64_t>(start) * queryTokenStride_ +
                                  qkHead * queryHeadStride_;
         const uint64_t kOffset = static_cast<uint64_t>(start) * keyTokenStride_ +
                                  qkHead * keyHeadStride_;
-        const uint64_t vOffset = static_cast<uint64_t>(start) * valueTokenStride_ +
-                                 valueHead * valueHeadStride_;
+        const uint64_t vGmOffset = static_cast<uint64_t>(start) * valueTokenStride_ +
+                                   valueHead * valueHeadStride_ + vOffset;
         Mutex::Lock<PIPE_MTE2>(INPUT_MUTEX[buffer]);
-        CopyQkvRows(qTile_[buffer], queryGm_, qOffset, queryTokenStride_, rows);
-        CopyQkvRows(kTile_[buffer], keyGm_, kOffset, keyTokenStride_, rows);
-        CopyQkvRows(vTile_[buffer], valueGm_, vOffset, valueTokenStride_, rows);
+        CopyQkvRows(qTile_[buffer], queryGm_, qOffset, queryTokenStride_, REQUIRED_DIM, rows);
+        CopyQkvRows(kTile_[buffer], keyGm_, kOffset, keyTokenStride_, REQUIRED_DIM, rows);
+        CopyQkvRows(vTile_[buffer], valueGm_, vGmOffset, valueTokenStride_, vStep_, rows);
 
         const uint64_t scalarOffset = static_cast<uint64_t>(start) * NV_ + valueHead;
         if constexpr (HAS_G) {
@@ -665,7 +797,7 @@ private:
     {
         const int64_t end = task.seq0 + TOKEN_TILE < task.seq1 ?
                             task.seq0 + TOKEN_TILE : task.seq1;
-        CopyInputTile<HAS_G>(buffer, task.seq0, end, task.qkHead, task.head);
+        CopyInputTile<HAS_G>(buffer, task.seq0, end, task.qkHead, task.head, task.vOffset);
     }
 
     template <bool HAS_G, bool NORMALIZE_QK, bool RAW_GATE,
@@ -693,19 +825,78 @@ private:
             stateIoAddr,
             (__ubuf__ inType *)kTile_[inputBuffer][token * REQUIRED_DIM].GetPhyAddr(),
             (__ubuf__ inType *)qTile_[inputBuffer][token * REQUIRED_DIM].GetPhyAddr(),
-            (__ubuf__ inType *)vTile_[inputBuffer][token * REQUIRED_DIM].GetPhyAddr(),
+            (__ubuf__ inType *)vTile_[inputBuffer][static_cast<uint32_t>(token) * vStep_].GetPhyAddr(),
             (__ubuf__ gType *)gTile_[inputBuffer][token * gStride].GetPhyAddr(),
             (__ubuf__ betaType *)betaTile_[inputBuffer][token * betaStride].GetPhyAddr(),
-            (__ubuf__ outType *)attnTileOut_[outputBuffer][token * REQUIRED_DIM].GetPhyAddr(),
-            scale_, aLog, dtBias);
+            (__ubuf__ outType *)attnTileOut_[outputBuffer][static_cast<uint32_t>(token) * vStep_].GetPhyAddr(),
+            vStep_, scale_, aLog, dtBias);
+    }
+
+    template <bool HAS_G, bool NORMALIZE_QK, bool RAW_GATE,
+              bool BETA_SIGMOID, bool ALLOW_NEGATIVE,
+              bool INITIAL_STATE, bool WRITE_FP32_STATE, bool WRITE_BF16_STATE>
+    __aicore__ inline void ComputeRun(uint32_t inputBuffer, uint32_t outputBuffer,
+                                      uint16_t runStart, uint16_t runLen,
+                                      uint32_t srcBank, uint32_t dstBank,
+                                      uint32_t stateIoBuffer,
+                                      float aLog, float dtBias)
+    {
+        constexpr uint32_t gStride = DATA_BLOCK_BYTES / sizeof(gType);
+        constexpr uint32_t betaStride = DATA_BLOCK_BYTES / sizeof(betaType);
+        __ubuf__ stateType *stateIoAddr;
+        if constexpr (std::is_same<stateType, float>::value) {
+            stateIoAddr = (__ubuf__ stateType *)stateBanks_[dstBank].GetPhyAddr();
+        } else {
+            stateIoAddr = (__ubuf__ stateType *)stateIo_[stateIoBuffer].GetPhyAddr();
+        }
+        RecurrentGatedDeltaRuleRunVf<inType, outType, stateType, gType, betaType,
+                                     HAS_G, NORMALIZE_QK, RAW_GATE,
+                                     BETA_SIGMOID, ALLOW_NEGATIVE,
+                                     INITIAL_STATE, WRITE_FP32_STATE, WRITE_BF16_STATE>(
+            (__ubuf__ float *)stateBanks_[dstBank].GetPhyAddr(),
+            (__ubuf__ float *)stateBanks_[srcBank].GetPhyAddr(),
+            stateIoAddr,
+            (__ubuf__ inType *)kTile_[inputBuffer][runStart * REQUIRED_DIM].GetPhyAddr(),
+            (__ubuf__ inType *)qTile_[inputBuffer][runStart * REQUIRED_DIM].GetPhyAddr(),
+            (__ubuf__ inType *)vTile_[inputBuffer][static_cast<uint32_t>(runStart) * vStep_].GetPhyAddr(),
+            (__ubuf__ gType *)gTile_[inputBuffer][runStart * gStride].GetPhyAddr(),
+            (__ubuf__ betaType *)betaTile_[inputBuffer][runStart * betaStride].GetPhyAddr(),
+            (__ubuf__ outType *)attnTileOut_[outputBuffer][static_cast<uint32_t>(runStart) * vStep_].GetPhyAddr(),
+            vStep_, runLen, scale_, aLog, dtBias);
+    }
+
+    template <bool HAS_G, bool NORMALIZE_QK, bool RAW_GATE,
+              bool BETA_SIGMOID, bool ALLOW_NEGATIVE,
+              bool INITIAL_STATE, bool WRITE_FP32_STATE, bool WRITE_BF16_STATE>
+    __aicore__ inline void DispatchCompute(uint32_t inputBuffer, uint32_t outputBuffer,
+                                           uint16_t runStart, uint16_t runLen,
+                                           uint32_t srcBank, uint32_t dstBank,
+                                           uint32_t stateIoBuffer,
+                                           float aLog, float dtBias)
+    {
+        if (runLen == 1U) {
+            ComputeOne<HAS_G, NORMALIZE_QK, RAW_GATE,
+                       BETA_SIGMOID, ALLOW_NEGATIVE,
+                       INITIAL_STATE, WRITE_FP32_STATE, WRITE_BF16_STATE>(
+                inputBuffer, outputBuffer, runStart, srcBank, dstBank,
+                stateIoBuffer, aLog, dtBias);
+        } else {
+            ComputeRun<HAS_G, NORMALIZE_QK, RAW_GATE,
+                       BETA_SIGMOID, ALLOW_NEGATIVE,
+                       INITIAL_STATE, WRITE_FP32_STATE, WRITE_BF16_STATE>(
+                inputBuffer, outputBuffer, runStart, runLen, srcBank, dstBank,
+                stateIoBuffer, aLog, dtBias);
+        }
     }
 
     __aicore__ inline void CopyStateOut(uint32_t bank, uint32_t stateIoBuffer,
-                                        uint64_t stateSlot, uint64_t head)
+                                        uint64_t stateSlot, uint64_t head, uint16_t vOffset)
     {
-        const uint64_t offset = stateOutStride0_ * stateSlot + stateOutStride1_ * head;
+        const uint64_t offset = stateOutStride0_ * stateSlot +
+                                stateOutStride1_ * head +
+                                stateOutStride2_ * vOffset;
         const DataCopyExtParams params{
-            REQUIRED_DIM, REQUIRED_DIM * sizeof(stateType), 0,
+            vStep_, REQUIRED_DIM * sizeof(stateType), 0,
             static_cast<uint32_t>((stateOutStride2_ - REQUIRED_DIM) * sizeof(stateType)), 0};
         if constexpr (std::is_same<stateType, float>::value) {
             DataCopyPad(finalStateGm_[offset], stateBanks_[bank], params);
@@ -714,18 +905,20 @@ private:
         }
     }
 
-    __aicore__ inline void CopyAttnOut(uint32_t buffer, int64_t start, uint16_t rows, uint64_t head)
+    __aicore__ inline void CopyAttnOut(uint32_t buffer, int64_t start, uint16_t rows,
+                                       uint64_t head, uint16_t vOffset)
     {
-        const uint64_t offset = (static_cast<uint64_t>(start) * NV_ + head) * REQUIRED_DIM;
-        DataCopyExtParams params{rows, REQUIRED_DIM * sizeof(outType), 0,
-                                 static_cast<uint32_t>((NV_ - 1) * REQUIRED_DIM * sizeof(outType)), 0};
+        const uint64_t offset = (static_cast<uint64_t>(start) * NV_ + head) * REQUIRED_DIM + vOffset;
+        DataCopyExtParams params{
+            rows, static_cast<uint32_t>(vStep_ * sizeof(outType)), 0,
+            static_cast<uint32_t>((static_cast<uint64_t>(NV_) * REQUIRED_DIM - vStep_) * sizeof(outType)), 0};
         DataCopyPad(attnOutGm_[offset], attnTileOut_[buffer], params);
     }
 
     template <bool HAS_G, bool NORMALIZE_QK, bool RAW_GATE,
               bool BETA_SIGMOID, bool ALLOW_NEGATIVE>
     __aicore__ inline void ProcessHead(const TaskInfo &task, uint32_t initialBank,
-                                       const TaskInfo &nextTask, uint32_t nextInitialBank,
+                                       const TaskInfo &nextTask, uint32_t &nextInitialBank,
                                        bool hasNextTask, uint32_t &bufferPhase,
                                        uint32_t &stateIoPhase, bool &inputReady)
     {
@@ -738,17 +931,18 @@ private:
 
         const int64_t tokenCount = task.seq1 - task.seq0;
         if (hasNextTask && tokenCount == 1) {
+            nextInitialBank = (initialBank + STATE_BANKS - 1U) % STATE_BANKS;
             PrefetchInitialState(nextTask, nextInitialBank);
             CopyFirstInputTile<HAS_G>(nextTask, bufferPhase ^ 1U);
             inputReady = true;
         }
         const float aLog = RAW_GATE ? aLogGm_.GetValue(task.head) : 0.0f;
         const float dtBias = (RAW_GATE && hasDtBias_) ? dtBiasGm_.GetValue(task.head) : 0.0f;
-        const int64_t prefetchToken = task.seq1 - (tokenCount > 1 ? 2 : 1);
+        const uint64_t baseMetaOffset = StateMetadataOffset(task.batch, task.seq0, task.seq0);
         uint32_t currentBank = initialBank;
         uint32_t tileIndex = 0;
         uint64_t curSlot = hasAcceptedTokens_ ?
-            LoadStateSlot(task.batch, task.seq0, task.seq0) : task.stateSlot;
+            LoadStateSlotAt(baseMetaOffset) : task.stateSlot;
         uint64_t prevSlot0 = INVALID_STATE_SLOT;
         uint64_t prevSlot1 = INVALID_STATE_SLOT;
         for (int64_t start = task.seq0; start < task.seq1; start += TOKEN_TILE, ++tileIndex) {
@@ -759,71 +953,81 @@ private:
             Mutex::Lock<PIPE_V>(INPUT_MUTEX[inputBuffer]);
             Mutex::Lock<PIPE_V>(OUTPUT_MUTEX[outputBuffer]);
 
-            for (uint16_t token = 0; token < rows; ++token) {
-                const int64_t seqIndex = start + token;
-                const uint64_t outputSlot = curSlot;
-                const bool isLastToken = (seqIndex + 1) == task.seq1;
-                const uint64_t nextSlot = isLastToken ?
-                    INVALID_STATE_SLOT : LoadStateSlot(task.batch, task.seq0, seqIndex + 1);
-                curSlot = nextSlot;
-                // Lossless adjacent-slot folding & sentinel skip: skip checkpoint cast
-                // and MTE3 store when outputSlot is a padding sentinel (-1 / out-of-range)
-                // or when the immediately following token overwrites the same physical slot.
-                const bool storeCheckpoint = (outputSlot != INVALID_STATE_SLOT) &&
-                                             (isLastToken || (nextSlot != outputSlot));
+            uint16_t runStart = 0;
+            bool tilePrefetched = false;
+            while (runStart < rows) {
+                uint16_t runEnd = runStart;
+                uint64_t outputSlot = INVALID_STATE_SLOT;
+                bool storeCheckpoint = false;
+                bool isLastToken = false;
+                // Group maximal contiguous runs of tokens without intermediate GM checkpoints
+                // inside this 32-token tile into a single multi-token VF launch and mutex window.
+                while (true) {
+                    const int64_t seqIndex = start + runEnd;
+                    outputSlot = curSlot;
+                    isLastToken = (seqIndex + 1) == task.seq1;
+                    const uint64_t nextSlot = isLastToken ? INVALID_STATE_SLOT :
+                        LoadStateSlotAt(baseMetaOffset + static_cast<uint64_t>((seqIndex + 1) - task.seq0));
+                    curSlot = nextSlot;
+                    storeCheckpoint = (outputSlot != INVALID_STATE_SLOT) &&
+                                      (isLastToken || (nextSlot != outputSlot));
+                    if (storeCheckpoint || (runEnd + 1U) == rows) {
+                        break;
+                    }
+                    ++runEnd;
+                }
+                const uint16_t runLen = static_cast<uint16_t>(runEnd - runStart + 1U);
                 const uint32_t nextBank = (currentBank + 1U) % STATE_BANKS;
-                // Persistent phase across emitted checkpoints ensures T=1 and odd-emit
-                // tasks alternate between stateIo_[0] and stateIo_[1] for V/MTE3 overlap.
                 const uint32_t stateIoBuffer = stateIoPhase;
                 Mutex::Lock<PIPE_V>(STATE_MUTEX[nextBank]);
                 if constexpr (std::is_same<stateType, float>::value) {
-                    ComputeOne<HAS_G, NORMALIZE_QK, RAW_GATE,
-                               BETA_SIGMOID, ALLOW_NEGATIVE,
-                               false, true, false>(
-                        inputBuffer, outputBuffer, token, currentBank, nextBank,
+                    DispatchCompute<HAS_G, NORMALIZE_QK, RAW_GATE,
+                                    BETA_SIGMOID, ALLOW_NEGATIVE,
+                                    false, true, false>(
+                        inputBuffer, outputBuffer, runStart, runLen, currentBank, nextBank,
                         stateIoBuffer, aLog, dtBias);
                 } else {
                     if (storeCheckpoint) {
                         Mutex::Lock<PIPE_V>(STATE_IO_MUTEX[stateIoBuffer]);
                     }
-                    if (tileIndex == 0 && token == 0) {
+                    if (tileIndex == 0 && runStart == 0) {
                         if (storeCheckpoint && isLastToken) {
-                            ComputeOne<HAS_G, NORMALIZE_QK, RAW_GATE,
-                                       BETA_SIGMOID, ALLOW_NEGATIVE,
-                                       true, false, true>(
-                                inputBuffer, outputBuffer, token, currentBank, nextBank,
+                            DispatchCompute<HAS_G, NORMALIZE_QK, RAW_GATE,
+                                            BETA_SIGMOID, ALLOW_NEGATIVE,
+                                            true, false, true>(
+                                inputBuffer, outputBuffer, runStart, runLen, currentBank, nextBank,
                                 stateIoBuffer, aLog, dtBias);
                         } else if (storeCheckpoint) {
-                            ComputeOne<HAS_G, NORMALIZE_QK, RAW_GATE,
-                                       BETA_SIGMOID, ALLOW_NEGATIVE,
-                                       true, true, true>(
-                                inputBuffer, outputBuffer, token, currentBank, nextBank,
+                            DispatchCompute<HAS_G, NORMALIZE_QK, RAW_GATE,
+                                            BETA_SIGMOID, ALLOW_NEGATIVE,
+                                            true, true, true>(
+                                inputBuffer, outputBuffer, runStart, runLen, currentBank, nextBank,
                                 stateIoBuffer, aLog, dtBias);
                         } else {
-                            ComputeOne<HAS_G, NORMALIZE_QK, RAW_GATE,
-                                       BETA_SIGMOID, ALLOW_NEGATIVE,
-                                       true, true, false>(
-                                inputBuffer, outputBuffer, token, currentBank, nextBank,
+                            DispatchCompute<HAS_G, NORMALIZE_QK, RAW_GATE,
+                                            BETA_SIGMOID, ALLOW_NEGATIVE,
+                                            true, true, false>(
+                                inputBuffer, outputBuffer, runStart, runLen, currentBank, nextBank,
                                 stateIoBuffer, aLog, dtBias);
                         }
                     } else {
                         if (storeCheckpoint && isLastToken) {
-                            ComputeOne<HAS_G, NORMALIZE_QK, RAW_GATE,
-                                       BETA_SIGMOID, ALLOW_NEGATIVE,
-                                       false, false, true>(
-                                inputBuffer, outputBuffer, token, currentBank, nextBank,
+                            DispatchCompute<HAS_G, NORMALIZE_QK, RAW_GATE,
+                                            BETA_SIGMOID, ALLOW_NEGATIVE,
+                                            false, false, true>(
+                                inputBuffer, outputBuffer, runStart, runLen, currentBank, nextBank,
                                 stateIoBuffer, aLog, dtBias);
                         } else if (storeCheckpoint) {
-                            ComputeOne<HAS_G, NORMALIZE_QK, RAW_GATE,
-                                       BETA_SIGMOID, ALLOW_NEGATIVE,
-                                       false, true, true>(
-                                inputBuffer, outputBuffer, token, currentBank, nextBank,
+                            DispatchCompute<HAS_G, NORMALIZE_QK, RAW_GATE,
+                                            BETA_SIGMOID, ALLOW_NEGATIVE,
+                                            false, true, true>(
+                                inputBuffer, outputBuffer, runStart, runLen, currentBank, nextBank,
                                 stateIoBuffer, aLog, dtBias);
                         } else {
-                            ComputeOne<HAS_G, NORMALIZE_QK, RAW_GATE,
-                                       BETA_SIGMOID, ALLOW_NEGATIVE,
-                                       false, true, false>(
-                                inputBuffer, outputBuffer, token, currentBank, nextBank,
+                            DispatchCompute<HAS_G, NORMALIZE_QK, RAW_GATE,
+                                            BETA_SIGMOID, ALLOW_NEGATIVE,
+                                            false, true, false>(
+                                inputBuffer, outputBuffer, runStart, runLen, currentBank, nextBank,
                                 stateIoBuffer, aLog, dtBias);
                         }
                     }
@@ -832,23 +1036,28 @@ private:
                     }
                 }
                 Mutex::Unlock<PIPE_V>(STATE_MUTEX[nextBank]);
-                if (hasNextTask && tokenCount > 1 && seqIndex == prefetchToken) {
+                if (hasNextTask && tokenCount > 1 && isLastToken) {
+                    nextInitialBank = (nextBank + 1U) % STATE_BANKS;
                     PrefetchInitialState(nextTask, nextInitialBank);
                 }
-                if (token == 0 && end < task.seq1) {
-                    const int64_t nextEnd = end + TOKEN_TILE < task.seq1 ?
-                                            end + TOKEN_TILE : task.seq1;
-                    CopyInputTile<HAS_G>(inputBuffer ^ 1U, end, nextEnd, task.qkHead, task.head);
-                } else if (token == 0 && hasNextTask && !inputReady) {
-                    CopyFirstInputTile<HAS_G>(nextTask, inputBuffer ^ 1U);
-                    inputReady = true;
+                if (!tilePrefetched) {
+                    tilePrefetched = true;
+                    if (end < task.seq1) {
+                        const int64_t nextEnd = end + TOKEN_TILE < task.seq1 ?
+                                                end + TOKEN_TILE : task.seq1;
+                        CopyInputTile<HAS_G>(inputBuffer ^ 1U, end, nextEnd,
+                                             task.qkHead, task.head, task.vOffset);
+                    } else if (hasNextTask && !inputReady) {
+                        CopyFirstInputTile<HAS_G>(nextTask, inputBuffer ^ 1U);
+                        inputReady = true;
+                    }
                 }
                 if constexpr (!std::is_same<stateType, float>::value) {
                     (void)prevSlot0;
                     (void)prevSlot1;
                     if (storeCheckpoint) {
                         Mutex::Lock<PIPE_MTE3>(STATE_IO_MUTEX[stateIoBuffer]);
-                        CopyStateOut(nextBank, stateIoBuffer, outputSlot, task.head);
+                        CopyStateOut(nextBank, stateIoBuffer, outputSlot, task.head, task.vOffset);
                         Mutex::Unlock<PIPE_MTE3>(STATE_IO_MUTEX[stateIoBuffer]);
                         stateIoPhase ^= 1U;
                     }
@@ -862,7 +1071,7 @@ private:
                         }
                         prevSlot0 = outputSlot;
                         Mutex::Lock<PIPE_MTE3>(STATE_MUTEX[nextBank]);
-                        CopyStateOut(nextBank, stateIoBuffer, outputSlot, task.head);
+                        CopyStateOut(nextBank, stateIoBuffer, outputSlot, task.head, task.vOffset);
                         Mutex::Unlock<PIPE_MTE3>(STATE_MUTEX[nextBank]);
                     } else {
                         prevSlot1 = prevSlot0;
@@ -870,12 +1079,13 @@ private:
                     }
                 }
                 currentBank = nextBank;
+                runStart = static_cast<uint16_t>(runEnd + 1U);
             }
 
             Mutex::Unlock<PIPE_V>(INPUT_MUTEX[inputBuffer]);
             Mutex::Unlock<PIPE_V>(OUTPUT_MUTEX[outputBuffer]);
             Mutex::Lock<PIPE_MTE3>(OUTPUT_MUTEX[outputBuffer]);
-            CopyAttnOut(outputBuffer, start, rows, task.head);
+            CopyAttnOut(outputBuffer, start, rows, task.head, task.vOffset);
             Mutex::Unlock<PIPE_MTE3>(OUTPUT_MUTEX[outputBuffer]);
         }
         bufferPhase = (bufferPhase + tileIndex) & 1U;
@@ -913,6 +1123,10 @@ private:
     bool seqValid_;
     uint32_t NK_;
     uint32_t NV_;
+    uint32_t nvSlices_;
+    uint32_t vSliceShift_;
+    uint32_t vSliceMask_;
+    uint16_t vStep_;
     uint32_t qkGroupSize_;
     uint32_t qkGroupShift_;
     uint32_t stateCapacity_;
