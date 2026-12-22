@@ -3,7 +3,7 @@ name: FLA NPU Daily
 on:
   workflow_dispatch:
   schedule:
-    - cron: '30 15 * * *' # 15:30 UTC = 23:30 Asia/Shanghai for the next day's Daily
+    - cron: '0 22 * * *' # 22:00 UTC = 06:00 Asia/Shanghai on the next day
 
 permissions:
   contents: read

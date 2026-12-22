@@ -21,14 +21,14 @@ class DailyPlanTests(unittest.TestCase):
             plan = package_plan.build_plan(
                 dt.date(2026, 10, 31),
                 ["main", "v26.10.0"], "owner/repo", "https://api.test", "token")
-        self.assertEqual(plan["cutoff"], "2026-10-30T23:15:00+08:00")
-        self.assertEqual(plan["cutoff_utc"], "2026-10-30T15:15:00Z")
+        self.assertEqual(plan["cutoff"], "2026-10-31T05:45:00+08:00")
+        self.assertEqual(plan["cutoff_utc"], "2026-10-30T21:45:00Z")
         self.assertEqual(
             [(row["branch"], row["sha"]) for row in plan["branches"]],
             list(sha_by_branch.items()),
         )
 
-    def test_daily_keeps_next_day_plan_across_midnight_in_beijing(self):
+    def test_daily_keeps_same_batch_until_next_shanghai_trigger(self):
         import yaml
 
         workflow = Path(__file__).resolve().parents[3] / ".github/workflows/Nightly-CI-Version-pipeline_fla.yml"
@@ -37,29 +37,32 @@ class DailyPlanTests(unittest.TestCase):
         minute, hour, *_ = schedule["cron"].split()
         trigger = dt.datetime(2026, 12, 31, int(hour), int(minute), tzinfo=dt.timezone.utc)
         local = trigger.astimezone(package_plan.TIMEZONE)
-        self.assertEqual(local.isoformat(), "2026-12-31T23:30:00+08:00")
-        for event, delay in (("schedule", 0), ("schedule", 30), ("schedule", 420), ("workflow_dispatch", 720)):
-            now = trigger + dt.timedelta(minutes=delay)
+        self.assertEqual(local.isoformat(), "2027-01-01T06:00:00+08:00")
+        for event, delay in (("schedule", 0), ("schedule", 7), ("schedule", 18), ("workflow_dispatch", 23)):
+            now = trigger + dt.timedelta(hours=delay)
             with self.subTest(event=event, delay=delay), patch.object(package_plan, "DEFAULT_BRANCHES", ("main",)), \
                     patch.object(package_plan, "request_json", return_value=[{"sha": "a" * 40}]) as get:
                 plan = package_plan.workflow_plan("daily", event, {"DAILY_MODEL_WEEKDAY": "5"}, now)
                 self.assertEqual(plan["date"], "20270101")
-                self.assertTrue(plan["run_models"])  # Friday's wheels, triggered on Thursday.
-                self.assertEqual(plan["cutoff"], "2026-12-31T23:15:00+08:00")
+                self.assertTrue(plan["run_models"])  # Friday's batch, even after local midnight.
+                self.assertEqual(plan["cutoff"], "2027-01-01T05:45:00+08:00")
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(get.call_args.args[0]).query)
-                self.assertEqual(query["until"], ["2026-12-31T15:15:00Z"])
+                self.assertEqual(query["until"], ["2026-12-31T21:45:00Z"])
                 self.assertEqual(trigger - package_plan.parse_iso(query["until"][0]), dt.timedelta(minutes=15))
 
     def test_manual_daily_rolls_over_at_trigger_not_cutoff(self):
-        now = dt.datetime(2026, 12, 22, 23, 29, 59, tzinfo=package_plan.TIMEZONE)
+        now = dt.datetime(2026, 12, 23, 5, 59, 59, tzinfo=package_plan.TIMEZONE)
+        env = {"DAILY_MODEL_WEEKDAY": "3"}
         with patch.object(package_plan, "DEFAULT_BRANCHES", ("main",)), \
                 patch.object(package_plan, "resolve_commit", return_value="a" * 40):
-            before = package_plan.workflow_plan("daily", "workflow_dispatch", {}, now)
-            after = package_plan.workflow_plan("daily", "workflow_dispatch", {}, now + dt.timedelta(seconds=1))
+            before = package_plan.workflow_plan("daily", "workflow_dispatch", env, now)
+            after = package_plan.workflow_plan("daily", "workflow_dispatch", env, now + dt.timedelta(seconds=1))
         self.assertEqual(before["date"], "20261222")
-        self.assertEqual(before["cutoff"], "2026-12-21T23:15:00+08:00")
+        self.assertEqual(before["cutoff"], "2026-12-22T05:45:00+08:00")
+        self.assertFalse(before["run_models"])
         self.assertEqual(after["date"], "20261223")
-        self.assertEqual(after["cutoff"], "2026-12-22T23:15:00+08:00")
+        self.assertEqual(after["cutoff"], "2026-12-23T05:45:00+08:00")
+        self.assertTrue(after["run_models"])
 
     def test_formal_release_branch_is_excluded(self):
         def released(branch, *_):

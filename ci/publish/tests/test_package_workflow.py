@@ -23,7 +23,7 @@ import obs_publish as obs
 import upload_plan
 import wheel_contract as wheels
 
-MONDAY = dt.datetime(2026, 12, 14, tzinfo=ci.TIMEZONE)
+MONDAY = dt.datetime(2026, 12, 14, 6, tzinfo=ci.TIMEZONE)
 SHA = "a" * 40
 SETTINGS = {"RELEASE_ENABLED": "true", "RELEASE_VERSION": "26.11.0"}
 REF = {"ref": "refs/heads/v26.11.0", "object": {"type": "commit", "sha": SHA}}
@@ -90,9 +90,9 @@ class TriggerTests(unittest.TestCase):
             with patch.object(ci, "request_json", return_value=ref), self.assertRaises(ValueError):
                 ci.workflow_plan("release", "workflow_dispatch", SETTINGS, MONDAY)
 
-    def test_release_keeps_local_date_after_daily_trigger(self):
+    def test_release_keeps_local_date_before_daily_trigger(self):
         with patch.object(ci, "request_json", return_value=REF):
-            plan = ci.workflow_plan("release", "workflow_dispatch", SETTINGS, MONDAY.replace(hour=23, minute=30))
+            plan = ci.workflow_plan("release", "workflow_dispatch", SETTINGS, MONDAY.replace(hour=5, minute=59))
         self.assertEqual(plan["date"], "20261214")
 
     def test_trigger_modes_and_independent_native_jobs(self):
@@ -110,7 +110,7 @@ class TriggerTests(unittest.TestCase):
             caller = load(name)
             triggers = {"workflow_dispatch": ""}
             if channel == "daily":
-                triggers["schedule"] = [{"cron": "30 15 * * *"}]
+                triggers["schedule"] = [{"cron": "0 22 * * *"}]
             self.assertEqual(caller["on"], triggers)
             job, = caller["jobs"].values()
             self.assertEqual(job["uses"], "./.github/workflows/build-regression.yml")
