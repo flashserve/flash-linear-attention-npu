@@ -9,7 +9,7 @@ namespace Stream32 {
 using namespace AscendC;
 
 // 每个 AIV 独立准备一个 chunk/value head；Job 中的源指针已定位到该头首行。
-// UB [0,188416) 独占，Run 返回前关闭全部 GM 写入。
+// UB [0,194560) 独占，Run 返回前关闭全部 GM 写入。
 struct PrepareVec {
     static constexpr uint32_t GPad = 0, BPad = 1024, Prefix = 2048;
     static constexpr uint32_t G = 3072, Beta = 3200, ExpG = 3328;
@@ -27,10 +27,14 @@ struct PrepareVec {
     // 原始 K/Q 的 FP32 视图独立于每份任务重用的 Fp、Input 和门控输出。
     static constexpr uint32_t KFloat = FactorOut + GAMMA + 16 * 16 * sizeof(bfloat16_t);
     static constexpr uint32_t QFloat = KFloat + 32 * 128 * sizeof(float);
-    static constexpr uint32_t UbBytes = QFloat + 32 * 128 * sizeof(float);
+    static constexpr uint32_t QFactor = Broadcast;
+    static constexpr uint32_t Columns = QFloat + 32 * 128 * sizeof(float);
+    static constexpr uint32_t UbBytes = Columns + 6 * 1024;
+    static_assert(G + 128 == Beta && Beta + 128 == ExpG && ExpG + 128 == Factor);
+    static_assert(Factor + 128 == Residual && Residual + 128 == QFactor && QFactor + 128 <= TokenIndex);
     static_assert(Output + 1024 * sizeof(bfloat16_t) <= Kk);
     static_assert(GammaEye + 256 * sizeof(float) <= Strict);
-    static_assert(KFloat == 155648 && UbBytes == 188416);
+    static_assert(KFloat == 155648 && UbBytes == 194560);
     static_assert(QG == 8192 && VB == 2 * QG && KRES == 3 * QG && GAMMA == 4 * QG);
     static_assert(FactorOut % 32 == 0);
     static_assert(Input + 32 * 128 * sizeof(bfloat16_t) <= Fp);
@@ -208,11 +212,9 @@ struct PrepareVec {
     template <uint32_t Offset>
     __aicore__ inline void ComputeFactor(LocalTensor<float> factor, uint32_t valid)
     {
-        auto broadcast = Ub<float>(Broadcast, 256);
+        auto broadcast = factor;
         auto tmp = Ub<float>(MatrixTmp, 4096);
         constexpr uint32_t source = Offset == VB ? Fp : (Offset == QG ? QFloat : KFloat);
-        Brcb(broadcast, factor, 4, {1, 8});
-        PipeBarrier<PIPE_V>();
         for (uint32_t col = 0; col < 128; col += 64)
             Mul(tmp[col], Ub<float>(source, 4096)[col], broadcast, uint64_t{64}, uint8_t{32},
                 {1, 1, 0, 16, 16, 1});
@@ -360,12 +362,13 @@ struct PrepareVec {
         PipeBarrier<PIPE_V>();
         Muls(Ub<float>(Factor, 32), Ub<float>(Factor, 32), -1.0f, 32);
         PipeBarrier<PIPE_V>();
-        // 最后有效行保留 8 个同值 FP32。最后一级前缀已读完 GPad，可复用到 γ 输出完成。
+        // 三组各 32 项一次广播，G 和 Beta 在后段构造 Delta 与 L 时继续读。
         const uint32_t last = valid == 0 ? 0 : valid - 1;
-        auto expRows = Ub<float>(GPad, 256);
-        auto gRows = Ub<float>(Broadcast, 256);
-        Brcb(expRows, Ub<float>(ExpG, 32), 4, {1, 8});
-        Brcb(gRows, Ub<float>(G, 32), 4, {1, 8});
+        auto gRows = Ub<float>(Columns, 256);
+        auto betaRows = Ub<float>(Columns + 1024, 256);
+        auto expRows = Ub<float>(Columns + 2048, 256);
+        Brcb(Ub<float>(Columns, 768), Ub<float>(G, 96), 12, {1, 8});
+        Muls(Ub<float>(QFactor, 32), Ub<float>(ExpG, 32), j.scale, 32);
         PipeBarrier<PIPE_V>();
         // 保持单 token 块的单位相对衰减。
         if (valid <= 1) Duplicate(Ub<float>(Residual, 32), 1.0f, 32);
@@ -378,23 +381,23 @@ struct PrepareVec {
             Exp(Ub<float>(Residual, 32), Ub<float>(Residual, 32), 32);
         }
         PipeBarrier<PIPE_V>();
+        Brcb(Ub<float>(Columns + 3072, 768), Ub<float>(Factor, 96), 12, {1, 8});
+        PipeBarrier<PIPE_V>();
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
         if (!hit) CastMatrix(Input, KFloat);
         // MTE2 只从用户输入搬入，NEGK 输出与待发布的解分开。
-        ComputeFactor<NEGK>(Ub<float>(Factor, 32), valid);
+        ComputeFactor<NEGK>(Ub<float>(Columns + 3072, 256), valid);
         if constexpr (Pair) {
             // 上面的本块工作只用输入和独立 UB。先发布旧解，再等槽和写入新记录。
             FinishSolve();
             if (j.epoch > 1) Wait(j.flag + 2 * LINE, j.epoch - 1);
         }
         WriteFactor<NEGK>(j.rec);
-        StoreFactor<KRES>(j.rec, Ub<float>(Residual, 32), valid);
+        StoreFactor<KRES>(j.rec, Ub<float>(Columns + 4096, 256), valid);
         CastMatrix(VInput);
-        StoreFactor<VB>(j.rec, Ub<float>(Beta, 32), valid);
-        Muls(Ub<float>(Factor, 32), Ub<float>(ExpG, 32), j.scale, 32);
-        PipeBarrier<PIPE_V>();
+        StoreFactor<VB>(j.rec, betaRows, valid);
         if (!hit) CastMatrix(QInput, QFloat);
-        StoreFactor<QG>(j.rec, Ub<float>(Factor, 32), valid);
+        StoreFactor<QG>(j.rec, Ub<float>(Columns + 5120, 256), valid);
         Mul(Ub<float>(MatrixTmp, 256), Ub<float>(GammaEye, 256), expRows[last * 8],
             uint64_t{64}, uint8_t{4}, {1, 1, 0, 8, 8, 0});
         PipeBarrier<PIPE_V>();
@@ -412,9 +415,8 @@ struct PrepareVec {
         auto work = Ub<float>(Work, 1024);
         auto gdense = Ub<float>(G, 32);
         Copy(delta, gdense, uint64_t{32}, uint8_t{32}, {1, 1, 4, 0});
-        Brcb(Ub<float>(Broadcast, 256), gdense, 4, {1, 8});
         PipeBarrier<PIPE_V>();
-        Sub(delta, Ub<float>(Broadcast, 256), delta, uint64_t{32}, uint8_t{32}, {1, 0, 1, 4, 1, 4});
+        Sub(delta, gRows, delta, uint64_t{32}, uint8_t{32}, {1, 0, 1, 4, 1, 4});
         PipeBarrier<PIPE_V>();
         Mins(work, delta, 0.0f, 1024);
         PipeBarrier<PIPE_V>();
@@ -455,9 +457,8 @@ struct PrepareVec {
         Mins(work, work, 50.0f, 1024);
         PipeBarrier<PIPE_V>();
         Exp(work, work, 1024);
-        Brcb(Ub<float>(Broadcast, 256), Ub<float>(Beta, 32), 4, {1, 8});
         PipeBarrier<PIPE_V>();
-        Mul(work, work, Ub<float>(Broadcast, 256), uint64_t{32}, uint8_t{32}, {1, 1, 0, 4, 4, 1});
+        Mul(work, work, betaRows, uint64_t{32}, uint8_t{32}, {1, 1, 0, 4, 4, 1});
         PipeBarrier<PIPE_V>();
         Mul(work, work, Ub<float>(Kk, 1024), 1024);
         PipeBarrier<PIPE_V>();
