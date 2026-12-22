@@ -202,7 +202,12 @@ inline bool BuildPlan(FlashGdnFwdTilingData &t, int64_t b, int64_t tokens, int64
     t.aOffset = 0; // 未分配全域A，device仅使用真实私有x槽。
     // 正式流水独占整片 workspace。分数按序列起点与共享的 K 头排布。
     uint64_t scoresBytes = 0, streamBytes = 0;
-    const uint64_t rings = (launchCores - (launchCores + 4) / 5) * 8ULL;
+    // 与 Stream32::Setup 的任务预算一致，每条递推流保留八个独立槽。
+    const uint32_t scores = (launchCores + 4) / 5;
+    uint32_t states = launchCores - scores;
+    if (scores >= 4 && states * 5 == launchCores * 4 && states % 2 == 0 && headTasks >= states + 2 &&
+        2ULL * (t.valueHeads / t.keyHeads) * (scores - 2) > states + 2) states += 2;
+    const uint64_t rings = states * 8ULL;
     if (!StandaloneMul(t.batch * t.tokens / 32 + t.sequenceCount, t.keyHeads, scoresBytes) ||
         !StandaloneMul(scoresBytes, 8192 + 128, scoresBytes) ||
         !StandaloneAdd(scoresBytes, rings * (40960 + 3 * 128) + 32768 + 2048, streamBytes) ||

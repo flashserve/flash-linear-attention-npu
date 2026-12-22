@@ -13,7 +13,7 @@ using DeviceAddress = __gm__ uint8_t *;
 struct Job {
     DeviceAddress q, k, v, g, beta, o, seed, ht, rec, score, flag, scoreFlag, eye, zero;
     uint64_t qStride, kStride, vStride, gStride, betaStride, outStride;
-    uint32_t valid, local, epoch;
+    uint32_t valid, local, epoch, gateLane;
     float scale;
     bool first, last;
 };
@@ -62,6 +62,12 @@ struct Plan {
         tokens = t.tokens;
         seqs = t.sequenceCount;
         chains = uint64_t(seqs) * hv;
+        // KK/QK 任务约半个递推任务。只在减两核后打分仍有余量、完整双流可用时调整。
+        if (scores >= 4 && states * 5 == total * 4 && states % 2 == 0 && chains >= states + 2 &&
+            2ULL * ratio * (scores - 2) > states + 2) {
+            scores -= 2;
+            states += 2;
+        }
         packed = t.isVarlen;
         hasSeed = t.hasInitialState;
         scale = t.oTiling.scale;
@@ -113,6 +119,11 @@ struct Plan {
         j.vStride = (mask & 4 ? uint64_t(hv) : 1) * 128;
         j.gStride = mask & 8 ? hv : 1;
         j.betaStride = mask & 16 ? hv : 1;
+        // 两路标量均按头连续且行距不小于 128 B，才尝试相邻列。
+        // 短行保留 LoadScalar 的连续包围读取，奇数头的末列仍按单头处理。
+        j.gateLane = (mask & 24U) == 24U && j.gStride >= 128 / sizeof(float) &&
+                     j.gStride == j.betaStride && ratio > 1 && (h ^ 1U) < hv &&
+                     hv - 2 <= UINT32_MAX / sizeof(float) ? (h & 1U) : 2U;
         j.outStride = uint64_t(hv) * 128;
         j.q = q + Row(b,row,kh,hk,1) * 256;
         j.k = k + Row(b,row,kh,hk,2) * 256;
@@ -207,12 +218,24 @@ struct Plan {
         kernel.Finish();
     }
 #endif
+    // 每五轮完整分配后，供给多一个 Vector 的双流组再取一轮完整链。
+    // 链内没有重分配。与 Vector 游标共用该步进，打分仍按全局链号产生。
+    __aicore__ inline uint64_t Advance(uint64_t chain, uint32_t cid) const
+    {
+        if (scores == (total + 4) / 5) return chain + states;
+        const uint32_t bonus = 2 * ((2 * total) % (states / 2));
+        const uint32_t full = 5 * states;
+        const uint32_t offset = static_cast<uint32_t>(chain % (full + bonus));
+        if (offset >= full) return chain + bonus;
+        if (cid >= bonus && offset >= full - states) return chain + states + bonus;
+        return chain + states;
+    }
     template<class Op, bool Vector>
     __aicore__ inline void Process(Op &kernel, uint32_t cid, uint32_t start, uint32_t stride)
     {
         kernel.Init();
         uint32_t serial = 0;
-        for (uint64_t ch = cid; ch < chains; ch += states) {
+        for (uint64_t ch = cid; ch < chains; ch = Advance(ch, cid)) {
             uint32_t s = ch / hv, head = ch % hv;
             uint32_t begin = Begin(s), len = Length(s), chunks = (len + 31) / 32;
             for (uint32_t c = start; c < chunks; c += stride) {
@@ -234,11 +257,11 @@ struct Plan {
         }
     }
 #if defined(__DAV_C220_VEC__)
-    // 两条递推流共享五个生产者。各流继续使用自己的序号、记录槽及代次。
-    // 相邻两流独立编号，每个生产者处理各自流上相同的模 5 余数。
+    // 两条递推流共享一组生产者。各流继续使用自己的序号、记录槽及代次。
+    // 相邻两流独立编号，每个生产者处理各自流上相同的模组宽余数。
     struct StreamCursor {
         uint64_t chain;
-        uint32_t cid, pos;
+        uint32_t cid, pos, step;
         uint32_t first, end, seq, head, start, len;
         Job job;
     };
@@ -252,7 +275,7 @@ struct Plan {
             x.len = Length(x.seq);
             x.first = x.end;
             x.end += (x.len + 31) / 32;
-            x.chain += states;
+            x.chain = Advance(x.chain, x.cid);
         }
         Job &j = x.job;
         Bind(j, x.seq, x.head, x.start, x.len, x.pos - x.first);
@@ -260,7 +283,7 @@ struct Plan {
         j.epoch = x.pos / DEPTH + 1;
         j.rec = records + uint64_t(slot) * RECORD;
         j.flag = flags + slot * 3 * LINE;
-        x.pos += 5;
+        x.pos += x.step;
         return true;
     }
     __aicore__ inline bool SlotReady(const Job &j)
@@ -283,6 +306,7 @@ struct Plan {
         a.chain = a.cid = 2 * cid;
         b.chain = b.cid = a.cid + 1;
         a.pos = b.pos = lane;
+        a.step = b.step = (2 * total + pairs - 1 - cid) / pairs;
         bool left = NextBlock(a);
         bool right = NextBlock(b);
         // 首次装入依赖初始化。后续装入由前一轮 Solve 前的低位 UB 交接保护。
@@ -342,7 +366,7 @@ struct Plan {
         }
 #elif defined(__DAV_C220_VEC__)
         PrepareVec kernel;
-        if (states * 5 == total * 4) {
+        if (states * 5 == total * 4 || scores < (total + 4) / 5) {
             ProcessPair(kernel, id);
         } else {
             const uint32_t cid = id % states;

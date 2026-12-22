@@ -9,7 +9,7 @@ namespace Stream32 {
 using namespace AscendC;
 
 // 每个 AIV 独立准备一个 chunk/value head；Job 中的源指针已定位到该头首行。
-// UB [0,194560) 独占，Run 返回前关闭全部 GM 写入。
+// UB [0,194560) 独占。双流的解由 FinishSolve 确认写完并发布。
 struct PrepareVec {
     static constexpr uint32_t GPad = 0, BPad = 1024, Prefix = 2048;
     static constexpr uint32_t G = 3072, Beta = 3200, ExpG = 3328;
@@ -45,6 +45,9 @@ struct PrepareVec {
     // 对每个 AIV，缓存在上次完整求解后有效。输入步长来自本次调用固定的布局。
     DeviceAddress prevScore = nullptr, prevQ = nullptr, prevK = nullptr;
     uint32_t prevValid = 0;
+    DeviceAddress mateG = nullptr, mateBeta = nullptr;
+    static constexpr uint32_t OddIndex = GateRows + 128;
+    static_assert(OddIndex + 128 <= Input);
 
     template <class T>
     __aicore__ inline LocalTensor<T> Ub(uint32_t bytes, uint32_t elements = 1)
@@ -86,6 +89,8 @@ struct PrepareVec {
         Muls(Ub<int32_t>(GateRows, 32), tokenIndex, int32_t{1}, 32);
         PipeBarrier<PIPE_V>();
         Muls(tokenIndex, tokenIndex, int32_t{32}, 32);
+        PipeBarrier<PIPE_V>();
+        Adds(Ub<int32_t>(OddIndex, 32), tokenIndex, int32_t{4}, 32);
         PipeBarrier<PIPE_V>();
         // 每个主元下方的系数补到 8 行，直接供 Brcb 和 MulAddDst 消费。
         uint32_t first = 0;
@@ -160,6 +165,27 @@ struct PrepareVec {
             }
         }
         Fence<HardEvent::MTE2_V>();
+    }
+
+    // 两个独立的 FP32 门控列同一笔读入，行内其余六个位置填零。
+    __aicore__ inline void LoadGates(const Job &j)
+    {
+        auto gp = Ub<float>(GPad, 256);
+        auto bp = Ub<float>(BPad, 256);
+        if (j.valid < 32) {
+            Duplicate(gp[j.valid * 8], 0.0f, (32 - j.valid) * 8);
+            Duplicate(bp[j.valid * 8], 0.0f, (32 - j.valid) * 8);
+            Fence<HardEvent::V_MTE2>();
+        }
+        const uint32_t delta = j.gateLane * sizeof(float);
+        const DataCopyPadExtParams<float> pad{true, 0, 6, 0.0f};
+        const DataCopyExtParams copy{static_cast<uint16_t>(j.valid), 8,
+            static_cast<uint32_t>((j.gStride - 2) * sizeof(float)), 0, 0};
+        DataCopyPad(gp, Gm<float>(j.g - delta), copy, pad);
+        DataCopyPad(bp, Gm<float>(j.beta - delta), copy, pad);
+        Fence<HardEvent::MTE2_V>();
+        mateG = j.g - delta + (4 - delta);
+        mateBeta = j.beta - delta + (4 - delta);
     }
 
     __aicore__ inline void QueueMatrix(GM_ADDR pointer, uint64_t stride, uint32_t valid,
@@ -328,33 +354,43 @@ struct PrepareVec {
     __aicore__ inline void Run(const Job &j)
     {
         const uint32_t valid = j.valid;
-        LoadScalar<Pair>(j.g, j.gStride, GPad, valid);
-        LoadScalar<true, true>(j.beta, j.betaStride, BPad, valid);
-        // 首次或上一块交接已保护 G、β、QKV 五个目标。索引仅由 V 按序复用。
-        // score 按序列、key head 及块唯一。仅复用门控前的只读数据。
         const bool hit = prevScore == j.score && prevK == j.k && prevQ == j.q && prevValid == j.valid;
+        const bool dual = Pair && j.gateLane < 2;
+        const bool retained = dual && hit && j.g == mateG && j.beta == mateBeta;
+        if (!retained) {
+            if (dual) LoadGates(j);
+            else {
+                mateG = mateBeta = nullptr;
+                LoadScalar<Pair>(j.g, j.gStride, GPad, valid);
+                LoadScalar<true, true>(j.beta, j.betaStride, BPad, valid);
+            }
+        }
         QueueQkv(j, hit);
         auto prefix = Ub<float>(Prefix, 256);
         auto gpad = Ub<float>(GPad, 256);
-        // LoadScalar 已等待 MTE2_V，两个槽在各级间轮转，源和目的整槽分离。
-        // 每行 8 个 FP32；尾行沿用 LoadScalar 的零填充，各级覆盖全部 32 行。
-        Adds(prefix, gpad, 0.0f, 8); // shift 1
-        Add(prefix[8], gpad[8], gpad, 248);
-        PipeBarrier<PIPE_V>();
-        Adds(gpad, prefix, 0.0f, 16); // shift 2
-        Add(gpad[16], prefix[16], prefix, 240);
-        PipeBarrier<PIPE_V>();
-        Adds(prefix, gpad, 0.0f, 32); // shift 4
-        Add(prefix[32], gpad[32], gpad, 224);
-        PipeBarrier<PIPE_V>();
-        Adds(gpad, prefix, 0.0f, 64); // shift 8
-        Add(gpad[64], prefix[64], prefix, 192);
-        PipeBarrier<PIPE_V>();
-        Adds(prefix, gpad, 0.0f, 128); // shift 16
-        Add(prefix[128], gpad[128], gpad, 128);
-        PipeBarrier<PIPE_V>();
-        Gather(Ub<float>(G, 32), prefix, Ub<uint32_t>(TokenIndex, 32), 0, 32);
-        Gather(Ub<float>(Beta, 32), Ub<float>(BPad, 256), Ub<uint32_t>(TokenIndex, 32), 0, 32);
+        // Prefix 与 BPad 在两次调用之间没有别名。两列按相同树形顺序各算各的前缀。
+        if (!retained) {
+            // 两路输入均已等待 MTE2_V，两个槽在各级间轮转，源和目的整槽分离。
+            // 每行 8 个 FP32；尾行沿用 LoadScalar 的零填充，各级覆盖全部 32 行。
+            Adds(prefix, gpad, 0.0f, 8); // shift 1
+            Add(prefix[8], gpad[8], gpad, 248);
+            PipeBarrier<PIPE_V>();
+            Adds(gpad, prefix, 0.0f, 16); // shift 2
+            Add(gpad[16], prefix[16], prefix, 240);
+            PipeBarrier<PIPE_V>();
+            Adds(prefix, gpad, 0.0f, 32); // shift 4
+            Add(prefix[32], gpad[32], gpad, 224);
+            PipeBarrier<PIPE_V>();
+            Adds(gpad, prefix, 0.0f, 64); // shift 8
+            Add(gpad[64], prefix[64], prefix, 192);
+            PipeBarrier<PIPE_V>();
+            Adds(prefix, gpad, 0.0f, 128); // shift 16
+            Add(prefix[128], gpad[128], gpad, 128);
+            PipeBarrier<PIPE_V>();
+        }
+        auto index = Ub<uint32_t>(dual && j.gateLane == 1 ? OddIndex : TokenIndex, 32);
+        Gather(Ub<float>(G, 32), prefix, index, 0, 32);
+        Gather(Ub<float>(Beta, 32), Ub<float>(BPad, 256), index, 0, 32);
         PipeBarrier<PIPE_V>();
         Exp(Ub<float>(ExpG, 32), Ub<float>(G, 32), 32);
         PipeBarrier<PIPE_V>();
