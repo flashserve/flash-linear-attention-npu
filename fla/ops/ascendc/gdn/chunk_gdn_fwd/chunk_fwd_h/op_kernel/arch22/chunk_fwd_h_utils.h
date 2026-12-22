@@ -1887,6 +1887,8 @@ public:
                         }
                         Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(cubeBlockScheduler.cube2Done);
                     }
+                    // Order C2 writes to the shared L0C buffer before the next C1 phase.
+                    AscendC::PipeBarrier<PIPE_M>();
                 }
                 currStage ^= 0x01;
             }
