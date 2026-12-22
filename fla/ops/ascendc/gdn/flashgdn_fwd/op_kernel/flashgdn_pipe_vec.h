@@ -459,18 +459,22 @@ struct PrepareVec {
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
         if (!hit) CastMatrix(Input, KFloat);
         // MTE2 只从用户输入搬入，NEGK 输出与待发布的解分开。
+        // 只早发片上计算。各自的 V→MTE3 事件待旧解发布、记录槽可写后才消费。
         ComputeFactor<NEGK>(Ub<float>(Columns + 3072, 256), valid);
+        ComputeFactor<KRES>(Ub<float>(Columns + 4096, 256), valid);
+        CastMatrix(VInput);
+        ComputeFactor<VB>(betaRows, valid);
+        if (!hit) CastMatrix(QInput, QFloat);
+        ComputeFactor<QG>(Ub<float>(Columns + 5120, 256), valid);
         if constexpr (Pair) {
             // 上面的本块工作只用输入和独立 UB。先发布旧解，再等槽和写入新记录。
             FinishSolve();
             if (j.epoch > 1) Wait(j.flag + 2 * LINE, j.epoch - 1);
         }
         WriteFactor<NEGK>(j.rec);
-        StoreFactor<KRES>(j.rec, Ub<float>(Columns + 4096, 256), valid);
-        CastMatrix(VInput);
-        StoreFactor<VB>(j.rec, betaRows, valid);
-        if (!hit) CastMatrix(QInput, QFloat);
-        StoreFactor<QG>(j.rec, Ub<float>(Columns + 5120, 256), valid);
+        WriteFactor<KRES>(j.rec);
+        WriteFactor<VB>(j.rec);
+        WriteFactor<QG>(j.rec);
         Mul(Ub<float>(MatrixTmp, 256), Ub<float>(GammaEye, 256), expRows[last * 8],
             uint64_t{64}, uint8_t{4}, {1, 1, 0, 8, 8, 0});
         PipeBarrier<PIPE_V>();
