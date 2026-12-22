@@ -289,10 +289,17 @@ struct Plan {
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(static_cast<event_t>(0));
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(static_cast<event_t>(0));
         bool preferRight = (lane & 1U) != 0;
+        bool diverted = false;
         while (left || right) {
             bool second = !left;
             if (left && right) {
                 second = preferRight;
+                // 优先保持已有复用。错位且下一个不是同一分数时，让落后一方先尝试一次。
+                // 选择不改变就绪要求。偏离轮换后下一轮恢复，不能围着慢流等。
+                if (!diverted && a.pos != b.pos &&
+                    (second ? b.job : a.job).score != kernel.prevScore) {
+                    second = b.pos < a.pos;
+                }
                 // 仅在两边槽都忙时轮询。分数相同可直接开始准备，异步等分留在发布因子后。
                 if (!SlotReady(second ? b.job : a.job)) {
                     second = !second;
@@ -306,6 +313,7 @@ struct Plan {
                 if (pick.score != peer.score && !ScoreReady(pick) && SlotReady(peer) && ScoreReady(peer)) {
                     second = !second;
                 }
+                diverted = second != preferRight;
                 preferRight = !second;
             }
             const Job &j = second ? b.job : a.job;
