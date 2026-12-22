@@ -3,7 +3,8 @@
 
 import torch
 
-from .reference import reference
+from .vdn_forward_cpu import apply_short_conv as apply_short_conv
+from .vdn_forward_cpu import reference, vdn_forward_golden
 
 
 def make_case(frames, heads, tokens, dtype, *, text=True, strided=True, seed=431):
@@ -54,31 +55,6 @@ def short_conv_weights(heads, dtype, seed=915):
     }
 
 
-def apply_short_conv(case, frame_size, weights):
-    """CPU oracle. Reproduce the feature dtype at the spatial output and each temporal tap."""
-    height, width = frame_size
-    frames, heads, tokens, dim = case[0].shape
-    channels = heads * dim
-    prepared = list(case)
-    for idx, name in enumerate(("q", "k", "v")):
-        if name not in weights:
-            continue
-        spatial_weight, temporal_weight = weights[name]
-        dtype = case[idx].dtype
-        volume = case[idx].transpose(2, 3).reshape(frames, channels, height, width).float()
-        volume = volume.contiguous(memory_format=torch.channels_last)
-        spatial = torch.nn.functional.conv2d(volume, spatial_weight.float(), padding=2, groups=channels)
-        spatial = spatial.to(dtype).reshape(frames, heads, dim, tokens).transpose(2, 3)
-        padded = torch.nn.functional.pad(spatial, (0, 0, 0, 0, 0, 0, 2, 2))
-        accum = torch.zeros_like(spatial)
-        taps = temporal_weight.reshape(heads, dim, 5).float()
-        for tap in range(5):
-            product = (padded[tap : tap + frames].float() * taps[None, :, None, :, tap]).to(dtype)
-            accum = (accum.float() + product.float()).to(dtype)
-        prepared[idx] = accum
-    return prepared
-
-
 def projected_case(frames, heads, grid, length, device, *, width=128, convolution=True, seed=714, frame_tile=None):
     """Build public inputs and an independent CPU result for the fused entry."""
     rng = torch.Generator().manual_seed(seed)
@@ -95,8 +71,7 @@ def projected_case(frames, heads, grid, length, device, *, width=128, convolutio
     up = (sample(heads * 128, 128) * 0.08).to(bf)
     bias = sample(heads * 128) - 4
     rate = sample(heads)
-    delta = torch.nn.functional.linear(torch.nn.functional.linear(mean, down.float()), up.float()) + bias
-    case[4] = torch.exp(-rate.exp()[None, :, None] * torch.nn.functional.softplus(delta.reshape(frames, heads, 128)))
+    text_k = text_v = text_beta = None
     kwargs = dict(
         frame_mean=mean.to(device),
         down_weight=down.to(device),
@@ -108,14 +83,8 @@ def projected_case(frames, heads, grid, length, device, *, width=128, convolutio
     if length:
         packed = sample(length, heads, 3, 128).to(bf)
         gates = sample(length, heads + 2).sigmoid().to(bf)
-        key, value, gate = packed[:, :, 0], packed[:, :, 2], gates[:, 1 : heads + 1]
-        key = torch.nn.functional.normalize(torch.nn.functional.silu(key), dim=-1, eps=1e-6).transpose(0, 1)
-        value = (torch.nn.functional.silu(value) * gate.unsqueeze(-1)).transpose(0, 1)
-        k = key.float()
-        gram = (k * gate.T.float().unsqueeze(-1)).mT @ k
-        matrix = torch.eye(128) + 0.5 * (gram + gram.mT)
-        cross = (value.float().mT @ k).to(bf).float()
-        case[6] = 0.5 * torch.linalg.solve(matrix.mT, cross.mT).mT
+        text_k, text_v = packed[:, :, 0], packed[:, :, 2]
+        text_beta = gates[:, 1 : heads + 1].transpose(0, 1)
         packed = packed.to(device)
         gates = gates.to(device)
         kwargs.update(text_k=packed[:, :, 0], text_v=packed[:, :, 2], text_beta=gates[:, 1 : heads + 1])
@@ -125,4 +94,9 @@ def projected_case(frames, heads, grid, length, device, *, width=128, convolutio
             frame_size=grid, short_conv={name: tuple(t.to(device) for t in pair) for name, pair in weights.items()}
         )
     args = (*[t.to(device) for t in case[:4]], case[5])
-    return args, kwargs, expected(apply_short_conv(case, grid, weights) if convolution else case)
+    gold = vdn_forward_golden(
+        *case[:4], case[5], mean, down, up, bias, rate,
+        text_k, text_v, text_beta, *weights.get("k", (None, None)), *weights.get("v", (None, None)),
+        grid_h=grid[0], grid_w=grid[1],
+    )
+    return args, kwargs, gold

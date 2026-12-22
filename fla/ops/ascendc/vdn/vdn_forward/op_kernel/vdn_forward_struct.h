@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: BSD-3-Clause
-#ifndef FLA_NPU_VDN_FORWARD_BUFFERS_H
-#define FLA_NPU_VDN_FORWARD_BUFFERS_H
+#ifndef VDN_FORWARD_STRUCT_H
+#define VDN_FORWARD_STRUCT_H
 
 #include <cstdint>
+#include "ascendc/host_api/tiling/template_argument.h"
+
+ASCENDC_TPL_ARGS_DECL(VdnForward, ASCENDC_TPL_UINT_DECL(HEAD_DIM, ASCENDC_TPL_1_BW, ASCENDC_TPL_UI_LIST, 128));
+
+ASCENDC_TPL_SEL(ASCENDC_TPL_ARGS_SEL(ASCENDC_TPL_UINT_SEL(HEAD_DIM, ASCENDC_TPL_UI_LIST, 128)));
+
+// Buffer IDs are shared with host tiling. Only entries from Alpha onwards
+// have workspace offsets, in the order used by SaveToBuffer.
 
 namespace VdnBuffer {
 enum Buffer {
@@ -49,4 +57,5 @@ enum Buffer {
 };
 constexpr uint32_t GATHER_COUNT = 6480 + 8192;
 } // namespace VdnBuffer
-#endif // FLA_NPU_VDN_FORWARD_BUFFERS_H
+
+#endif // VDN_FORWARD_STRUCT_H

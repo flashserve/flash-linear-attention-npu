@@ -3,7 +3,7 @@ import unittest
 
 import torch
 
-from scripts.reference import reference
+from scripts.vdn_forward_cpu import reference
 
 
 class TestWindowAndState(unittest.TestCase):

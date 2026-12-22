@@ -68,6 +68,45 @@ def _validate_video(q, k, v, beta, bounds, short_conv, frame_size):
     return grid, weights
 
 
+def _validate_projection(q, frame_mean, down_weight, up_weight, dt_bias, a_log):
+    f, h, _, d = q.shape
+    if (
+        frame_mean.ndim != 2
+        or frame_mean.shape[0] != f
+        or not 1 <= frame_mean.shape[1] <= 65536
+        or down_weight.shape != (128, frame_mean.shape[1])
+        or up_weight.shape != (h * d, 128)
+        or dt_bias.numel() != h * d
+        or a_log.shape != (h,)
+    ):
+        raise ValueError(
+            "expected frame_mean [F,W], down [128,W], up [H*128,128], H*128 biases and a_log [H], with 1 <= W <= 65536"
+        )
+    inputs = (frame_mean, down_weight, up_weight, dt_bias, a_log)
+    if any(t.device != q.device or t.dtype not in (torch.float32, torch.bfloat16) for t in inputs):
+        raise ValueError("alpha inputs must be FP32 or BF16 on the video device")
+    return inputs
+
+
+def _validate_text(q, text_k, text_v, text_beta):
+    _, h, _, d = q.shape
+    text = (text_k, text_v, text_beta)
+    if any(t is not None for t in text):
+        if any(t is None or t.dtype != torch.bfloat16 or t.device != q.device for t in text):
+            raise ValueError("text K, V and beta must be supplied together in BF16 on the video device")
+        if (
+            text_k.ndim != 3
+            or text_k.shape[1:] != (h, d)
+            or text_v.shape != text_k.shape
+            or text_beta.shape not in ((text_k.shape[0], h), (text_k.shape[0], h, 1))
+        ):
+            raise ValueError("text input shapes must be [L,H,128], [L,H,128] and [L,H] or [L,H,1]")
+    length = 0 if text_k is None else text_k.shape[0]
+    if length > 65536:
+        raise ValueError("VDN text length must be <= 65536")
+    return length
+
+
 def vdn_forward_from_features(
     q,
     k,
@@ -127,39 +166,11 @@ def vdn_forward_from_features(
     f, h, s, d = q.shape
     if not (1 <= f <= 1024 and 1 <= h <= 64 and s > 0 and d == 128):
         raise ValueError("VDN requires 1 <= F <= 1024, 1 <= H <= 64, positive S and D=128")
-    if (
-        frame_mean.ndim != 2
-        or frame_mean.shape[0] != f
-        or not 1 <= frame_mean.shape[1] <= 65536
-        or down_weight.shape != (128, frame_mean.shape[1])
-        or up_weight.shape != (h * d, 128)
-        or dt_bias.numel() != h * d
-        or a_log.shape != (h,)
-    ):
-        raise ValueError(
-            "expected frame_mean [F,W], down [128,W], up [H*128,128], H*128 biases and a_log [H], with 1 <= W <= 65536"
-        )
-    inputs = (frame_mean, down_weight, up_weight, dt_bias, a_log)
-    if any(t.device != q.device or t.dtype not in (torch.float32, torch.bfloat16) for t in inputs):
-        raise ValueError("alpha inputs must be FP32 or BF16 on the video device")
+    inputs = _validate_projection(q, frame_mean, down_weight, up_weight, dt_bias, a_log)
     if frame_tile is not None and (type(frame_tile) is not int or frame_tile < 1 or frame_tile & (frame_tile - 1)):
         raise ValueError("frame_tile must be a positive power of two")
 
-    text = (text_k, text_v, text_beta)
-    if any(t is not None for t in text):
-        if any(t is None or t.dtype != torch.bfloat16 or t.device != q.device for t in text):
-            raise ValueError("text K, V and beta must be supplied together in BF16 on the video device")
-        if (
-            text_k.ndim != 3
-            or text_k.shape[1:] != (h, d)
-            or text_v.shape != text_k.shape
-            or text_beta.shape not in ((text_k.shape[0], h), (text_k.shape[0], h, 1))
-        ):
-            raise ValueError("text input shapes must be [L,H,128], [L,H,128] and [L,H] or [L,H,1]")
-    length = 0 if text_k is None else text_k.shape[0]
-    if length > 65536:
-        raise ValueError("VDN text length must be <= 65536")
-
+    length = _validate_text(q, text_k, text_v, text_beta)
     grid, weights = _validate_video(q, k, v, beta, bounds, short_conv, frame_size)
     if not torch.npu.get_device_name(q.device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93")):
         raise RuntimeError("VDN requires an Ascend 910B or 910C device")

@@ -40,7 +40,7 @@ Ascend C 使用 `fla_npu.ops.ascendc`，同时提供带 `npu_` 前缀和不带�
 | KDA | [`npu_recurrent_kda`](../fla/ops/ascendc/kda/recurrent_kda/README.md) | `recurrent_kda` | 递推推理 | - |
 | KDA | [`npu_kda_recoverssm_commit_compact_fused`](../fla/ops/ascendc/kda/kda_recoverssm_commit_compact_fused/README.md) | `kda_recoverssm_commit_compact_fused` | RecoverSSM 状态提交与卷积历史整理 | ATK 工程名为 `kda_recoverssm_commit_compact_fused` |
 | KDA | `npu_kda_gate_cumsum` | `kda_gate_cumsum` | 门控累加 | 暂缺README；已弃用（日落）；2027年1月15日（v26.12.0）移除；替代：`npu_chunk_kda_fwd` |
-| VDN | [`npu_vdn_forward`](../fla/ops/ascendc/vdn/vdn_forward/README.md) | `vdn_forward` | 视频线性注意力前向 | [模型入口 `vdn_forward_from_features`](../fla/ops/ascendc/vdn/vdn_forward/docs/api.md) |
+| VDN | [`npu_vdn_forward`](../fla/ops/ascendc/vdn/vdn_forward/docs/api.md) | `vdn_forward` | 视频线性注意力前向 | 模型入口 `vdn_forward_from_features` |
 | 卷积 | [`npu_causal_conv1d_fn`](../fla/ops/ascendc/gdn/gdn_preprocess/causal_conv1d/README.md) | `causal_conv1d` | FN/prefill | - |
 | 卷积 | [`npu_causal_conv1d_update`](../fla/ops/ascendc/gdn/gdn_preprocess/causal_conv1d/README.md) | `causal_conv1d` | UPDATE/decode | - |
 | 卷积 | [`npu_causal_conv1d_bwd`](../fla/ops/ascendc/gdn/gdn_preprocess/causal_conv1d_bwd/README.md) | `causal_conv1d_bwd` | 卷积反向 | - |

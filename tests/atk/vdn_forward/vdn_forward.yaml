@@ -1,0 +1,31 @@
+api: pytorch
+api_type: executor_vdn_forward
+version: v2.1
+name: vdn_forward
+generate: generator_vdn_forward
+dtype_numbers: 1
+extra_numbers: 0
+standard:
+  acc: mixed_tolerance_bm
+  perf: not_key
+inputs:
+  - {name: q, type: tensor, required: true, dtypes: {values: [bf16]}, ranges: {valid: {values: [[-0.15, 0.15]]}, invalid: {values: []}}, shapes: {dim_numbers: {values: [4]}, dim_values: {values: [5, 3, 405, 128]}}}
+  - {name: k, type: tensor, required: true, dtypes: {values: [bf16]}, ranges: {valid: {values: [[-0.15, 0.15]]}, invalid: {values: []}}, shapes: {dim_numbers: {values: [4]}, dim_values: {values: [5, 3, 405, 128]}}}
+  - {name: v, type: tensor, required: true, dtypes: {values: [bf16]}, ranges: {valid: {values: [[-1.0, 1.0]]}, invalid: {values: []}}, shapes: {dim_numbers: {values: [4]}, dim_values: {values: [5, 3, 405, 128]}}}
+  - {name: beta, type: tensor, required: true, dtypes: {values: [bf16]}, ranges: {valid: {values: [[0.05, 0.95]]}, invalid: {values: []}}, shapes: {dim_numbers: {values: [3]}, dim_values: {values: [5, 3, 405]}}}
+  - {name: bounds, type: attr, required: true, dtypes: {values: [non_param]}, ranges: {valid: {values: ['[[0, 0], [1, 1], [2, 2], [3, 3], [4, 4]]']}, invalid: {values: []}}}
+  - {name: frame_mean, type: tensor, required: true, dtypes: {values: [fp32]}, ranges: {valid: {values: [[-1.0, 1.0]]}, invalid: {values: []}}, shapes: {dim_numbers: {values: [2]}, dim_values: {values: [5, 128]}}}
+  - {name: down_weight, type: tensor, required: true, dtypes: {values: [bf16]}, ranges: {valid: {values: [[-0.025, 0.025]]}, invalid: {values: []}}, shapes: {dim_numbers: {values: [2]}, dim_values: {values: [128, 128]}}}
+  - {name: up_weight, type: tensor, required: true, dtypes: {values: [bf16]}, ranges: {valid: {values: [[-0.14, 0.14]]}, invalid: {values: []}}, shapes: {dim_numbers: {values: [2]}, dim_values: {values: [384, 128]}}}
+  - {name: dt_bias, type: tensor, required: true, dtypes: {values: [fp32]}, ranges: {valid: {values: [[-5.0, -3.0]]}, invalid: {values: []}}, shapes: {dim_numbers: {values: [1]}, dim_values: {values: [384]}}}
+  - {name: a_log, type: tensor, required: true, dtypes: {values: [fp32]}, ranges: {valid: {values: [[-1.0, 1.0]]}, invalid: {values: []}}, shapes: {dim_numbers: {values: [1]}, dim_values: {values: [3]}}}
+  - {name: text_k, type: tensor, required: true, dtypes: {values: [bf16]}, ranges: {valid: {values: [[-1.0, 1.0]]}, invalid: {values: []}}, shapes: {dim_numbers: {values: [3]}, dim_values: {values: [31, 3, 128]}}}
+  - {name: text_v, type: tensor, required: true, dtypes: {values: [bf16]}, ranges: {valid: {values: [[-1.0, 1.0]]}, invalid: {values: []}}, shapes: {dim_numbers: {values: [3]}, dim_values: {values: [31, 3, 128]}}}
+  - {name: text_beta, type: tensor, required: true, dtypes: {values: [bf16]}, ranges: {valid: {values: [[0.05, 0.95]]}, invalid: {values: []}}, shapes: {dim_numbers: {values: [2]}, dim_values: {values: [3, 31]}}}
+  - {name: k_spatial, type: tensor, required: true, dtypes: {values: [bf16]}, ranges: {valid: {values: [[-0.35, 0.35]]}, invalid: {values: []}}, shapes: {dim_numbers: {values: [4]}, dim_values: {values: [384, 1, 5, 5]}}}
+  - {name: k_temporal, type: tensor, required: true, dtypes: {values: [bf16]}, ranges: {valid: {values: [[-0.7, 0.7]]}, invalid: {values: []}}, shapes: {dim_numbers: {values: [2]}, dim_values: {values: [384, 5]}}}
+  - {name: v_spatial, type: tensor, required: true, dtypes: {values: [bf16]}, ranges: {valid: {values: [[-0.35, 0.35]]}, invalid: {values: []}}, shapes: {dim_numbers: {values: [4]}, dim_values: {values: [384, 1, 5, 5]}}}
+  - {name: v_temporal, type: tensor, required: true, dtypes: {values: [bf16]}, ranges: {valid: {values: [[-0.7, 0.7]]}, invalid: {values: []}}, shapes: {dim_numbers: {values: [2]}, dim_values: {values: [384, 5]}}}
+  - {name: grid_h, type: attr, required: true, dtypes: {values: [int]}, ranges: {valid: {values: [27]}, invalid: {values: []}}}
+  - {name: grid_w, type: attr, required: true, dtypes: {values: [int]}, ranges: {valid: {values: [15]}, invalid: {values: []}}}
+  - {name: frame_tile, type: attr, required: true, dtypes: {values: [int]}, ranges: {valid: {values: [0]}, invalid: {values: []}}}

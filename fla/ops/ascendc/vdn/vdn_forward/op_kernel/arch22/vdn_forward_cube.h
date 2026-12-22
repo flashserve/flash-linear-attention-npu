@@ -1,15 +1,131 @@
 // SPDX-License-Identifier: BSD-3-Clause
-#ifndef FLA_NPU_VDN_FORWARD_MATH_H
-#define FLA_NPU_VDN_FORWARD_MATH_H
+#ifndef VDN_FORWARD_CUBE_H
+#define VDN_FORWARD_CUBE_H
 
-#include "kernel_operator.h"
-#include "vdn_forward_newton.h"
+#include "vdn_forward_workspace.h"
+#ifndef K_MAX_SHAPE_DIM
+#define K_MAX_SHAPE_DIM 0
+#endif
 #include "catlass/arch/resource.hpp"
 #include "catlass/gemm/gemm_type.hpp"
 #include "catlass/gemm/tile/tile_copy.hpp"
 #include "catlass/gemm/tile/tile_mmad.hpp"
 
-namespace VdnMath {
+namespace VDN {
+
+#if defined(__DAV_CUBE__)
+namespace SpatialCube {
+constexpr int Channels = 16;
+constexpr int Taps = 25;
+constexpr int Rows = 512;
+constexpr int StepK = 32;
+constexpr int PlaneBank = 256 * 1024 / sizeof(bfloat16_t);
+constexpr int FilterBank = 16 * 1024 / sizeof(bfloat16_t);
+constexpr int PatchBank = Rows * StepK;
+constexpr int ResultBank = Rows * Channels;
+static_assert(2 * PatchBank * sizeof(bfloat16_t) <= 64 * 1024);
+static_assert(Taps * Channels * Channels <= FilterBank);
+
+// A plane holds all spatial positions of a single 16-channel group.
+// Load3D emits a pair of 5x5 taps per K step in the diagonal filter's
+// order. Always issue a whole 16-row fractal, even for the last pixel.
+__aicore__ inline void ConvolvePlane(__cbuf__ bfloat16_t *plane, __cb__ bfloat16_t *filter, __gm__ bfloat16_t *out,
+                                     int tokens, int &nextPatch, int &nextResult)
+{
+    auto *patches = (__ca__ bfloat16_t *)get_imm(0);
+    auto *results = (__cc__ float *)get_imm(0);
+    for (int start = 0; start < tokens; start += Rows) {
+        const int valid = tokens - start < Rows ? tokens - start : Rows;
+        const int m = (valid + 15) & ~15;
+        const int bank = nextResult;
+        auto *acc = results + bank * ResultBank;
+        wait_flag(PIPE_FIX, PIPE_M, bank);
+        for (int k = 0; k < Taps * Channels; k += StepK) {
+            const int n = Taps * Channels - k < StepK ? Taps * Channels - k : StepK;
+            auto *patch = patches + nextPatch * PatchBank;
+            wait_flag(PIPE_M, PIPE_MTE1, nextPatch);
+            img2colv2_cbuf_to_ca((__ca__ half *)patch, (__cbuf__ half *)plane, n, m, k, start, 1, 1, 5, 5, 1, 1, 0, 0,
+                                 0, 0, Channels);
+            set_flag(PIPE_MTE1, PIPE_M, nextPatch);
+            wait_flag(PIPE_MTE1, PIPE_M, nextPatch);
+            mad(acc, patch, filter + k * Channels, m, n, Channels, 0, 0, 0, k == 0);
+            if (m < 160) {
+                pipe_barrier(PIPE_M);
+            }
+            set_flag(PIPE_M, PIPE_MTE1, nextPatch);
+            nextPatch ^= 1;
+        }
+        set_flag(PIPE_M, PIPE_FIX, bank);
+        wait_flag(PIPE_M, PIPE_FIX, bank);
+        copy_matrix_cc_to_gm(out + start * Channels, acc, 0, Channels, valid, tokens, m, 0, F322BF16, 0, 0, 0);
+        set_flag(PIPE_FIX, PIPE_M, bank);
+        nextResult ^= 1;
+    }
+}
+
+// Each channel partition strides through frames with the workers assigned to it.
+// The last, partial group contributes only to the partitions it actually owns.
+__aicore__ inline void Spatial(__gm__ bfloat16_t *input, __gm__ bfloat16_t *filter, __gm__ bfloat16_t *output,
+                               int count, int heads, int height, int width)
+{
+    const int tokens = height * width;
+    const int groups = heads * 8;
+    const int id = AscendC::GetBlockIdx();
+    const int cores = AscendC::GetBlockNum();
+    const int partitions = cores < 4 ? cores : 4;
+    const int lane = id % partitions;
+    const int frameGroups = (cores + partitions - 1 - lane) / partitions;
+    const int frameStart = id / partitions;
+    if (frameStart >= count) {
+        return;
+    }
+    auto *planes = (__cbuf__ bfloat16_t *)get_imm(0);
+    auto *filters = (__cb__ bfloat16_t *)get_imm(0);
+    // Two pixels on each side. Extra bottom padding covers unused rows
+    // of the last M fractal, including a one-column feature map.
+    set_padding(0);
+    set_l1_3d_size(0);
+    set_fmatrix(uint64_t(width) | (uint64_t(height) << 16) | (uint64_t(2) << 32) | (uint64_t(2) << 40) |
+                (uint64_t(2) << 48) | (uint64_t(17) << 56));
+    for (int i = 0; i < 2; ++i) {
+        set_flag(PIPE_M, PIPE_MTE2, i);
+        set_flag(PIPE_MTE1, PIPE_MTE2, i);
+        set_flag(PIPE_M, PIPE_MTE1, i);
+        set_flag(PIPE_FIX, PIPE_M, i);
+    }
+    int nextFilter = 0, nextPlane = 0, nextPatch = 0, nextResult = 0;
+    for (int group = lane; group < groups; group += partitions) {
+        auto *weights = filters + nextFilter * FilterBank;
+        wait_flag(PIPE_M, PIPE_MTE2, nextFilter);
+        load_gm_to_cb(weights, filter + group * Taps * Channels * Channels, 0, Taps, 1, 0, 0, inc);
+        set_flag(PIPE_MTE2, PIPE_M, nextFilter);
+        wait_flag(PIPE_MTE2, PIPE_M, nextFilter);
+        for (int frame = frameStart; frame < count; frame += frameGroups) {
+            const int64_t offset = (int64_t(frame) * groups + group) * tokens * Channels;
+            auto *plane = planes + nextPlane * PlaneBank;
+            wait_flag(PIPE_MTE1, PIPE_MTE2, nextPlane);
+            copy_gm_to_cbuf(plane, input + offset, 0, 1, tokens, 0, 0, PAD_NONE);
+            set_flag(PIPE_MTE2, PIPE_MTE1, nextPlane);
+            wait_flag(PIPE_MTE2, PIPE_MTE1, nextPlane);
+            ConvolvePlane(plane, weights, output + offset, tokens, nextPatch, nextResult);
+            set_flag(PIPE_MTE1, PIPE_MTE2, nextPlane);
+            nextPlane ^= 1;
+        }
+        set_flag(PIPE_M, PIPE_MTE2, nextFilter);
+        nextFilter ^= 1;
+    }
+    for (int i = 0; i < 2; ++i) {
+        wait_flag(PIPE_M, PIPE_MTE2, i);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, i);
+        wait_flag(PIPE_M, PIPE_MTE1, i);
+        wait_flag(PIPE_FIX, PIPE_M, i);
+    }
+    pipe_barrier(PIPE_ALL);
+}
+} // namespace SpatialCube
+#endif
+
+namespace MatrixOps {
 using namespace AscendC;
 using namespace Catlass;
 
@@ -79,13 +195,15 @@ __aicore__ inline void Matrix(GM_ADDR ap, GM_ADDR bp, GM_ADDR cp, int batch, int
             tileN = 16;
             step = kStep / 2;
         }
-    } else if (stripe)
+    } else if (stripe) {
         tileN = thirds ? 48 : 32;
+    }
     const int chunks = (k - 1) / step + 1;
     const int mt = (m + tileM - 1) / tileM, nt = (n + tileN - 1) / tileN;
     const int jobs = batch * mt * nt;
-    if (GetBlockIdx() >= jobs)
+    if (GetBlockIdx() >= jobs) {
         return;
+    }
     for (int i = 0; i < 2; ++i) {
         SetFlag<HardEvent::MTE1_MTE2>(i);
         SetFlag<HardEvent::M_MTE1>(i);
@@ -125,15 +243,18 @@ __aicore__ inline void Matrix(GM_ADDR ap, GM_ADDR bp, GM_ADDR cp, int batch, int
                 auto left = a0[slot * l0Size], right = b0[slot * l0Size];
                 WaitFlag<HardEvent::M_MTE1>(slot);
                 loadA(left, a1[la.GetOffset(MatrixCoord{0, p})], AL::template MakeLayout<T>(rows, depth), la);
-                if (p == 0)
+                if (p == 0) {
                     WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID1);
+                }
                 loadB(right, b1[lb.GetOffset(MatrixCoord{p, 0})], BL::template MakeLayout<T>(depth, cols), lb);
-                if (p + kStep >= count)
+                if (p + kStep >= count) {
                     SetFlag<HardEvent::MTE1_MTE2>(panel);
+                }
                 SetFlag<HardEvent::MTE1_M>(slot);
                 const bool first = i == 0 && p == 0;
-                if (first)
+                if (first) {
                     WaitFlag<HardEvent::FIX_M>(bank);
+                }
                 WaitFlag<HardEvent::MTE1_M>(slot);
                 // Use a full GEMM fractal for the A2 single-row tail.
                 mm(acc, left, right, rows == 1 ? 16 : rows, cols, depth, first, 0);
@@ -163,208 +284,31 @@ __aicore__ inline void Gram(GM_ADDR left, GM_ADDR right, GM_ADDR result, int bat
     Matrix<T, true, false>(left, right, result, batch, 128, 128, tokens, ordered);
 }
 #endif
+} // namespace MatrixOps
 
-#if defined(__DAV_VEC__)
-// Each scale is a power of two. Keep the same exponent truncation as
-// the scalar split, then broadcast one unit per row or per column.
-template <bool rows>
-__aicore__ inline void Scale(AscendC::LocalTensor<float> dst, AscendC::LocalTensor<float> src,
-                             AscendC::LocalTensor<float> units, AscendC::LocalTensor<float> work)
+namespace Features {
+#if defined(__DAV_CUBE__)
+__aicore__ inline void Spatial(ForwardContext ctx, GM_ADDR packed, GM_ADDR filter, int height, int width, int first,
+                               int count)
 {
-    if constexpr (rows) {
-        Brcb(work, units, 16, {1, 8});
-        PipeBarrier<PIPE_V>();
-        BinaryRepeatParams p{1, 1, 0, 16, 16, 1};
-        Mul(dst, src, work, 64, 128, p);
-        Mul(dst[64], src[64], work, 64, 128, p);
-    } else {
-        BinaryRepeatParams p{1, 1, 1, 16, 16, 0};
-        Mul(dst, src, units, 64, 128, p);
-        Mul(dst[64], src[64], units[64], 64, 128, p);
-    }
+    const int64_t bytes = int64_t(first) * ctx.heads * ctx.tokens * D * sizeof(bfloat16_t);
+    SpatialCube::Spatial((__gm__ bfloat16_t *)(packed + bytes), (__gm__ bfloat16_t *)filter,
+                         (__gm__ bfloat16_t *)(ctx.buffers[ConvOut] + bytes), count, ctx.heads, height, width);
 }
 
-template <bool byRow>
-__aicore__ inline void SplitMatrix(GM_ADDR input, GM_ADDR high, GM_ADDR low, int batch)
+__aicore__ inline void GramAProduct(ForwardContext ctx)
 {
-    constexpr int D = 128;
-    constexpr int E = D * D;
-    GlobalTensor<float> src, dstHi, dstLo;
-    src.SetGlobalBuffer((__gm__ float *)input);
-    dstHi.SetGlobalBuffer((__gm__ float *)high);
-    dstLo.SetGlobalBuffer((__gm__ float *)low);
-    LocalTensor<float> x(TPosition::VECCALC, 0, E);
-    LocalTensor<float> hi(TPosition::VECCALC, E * sizeof(float), E);
-    LocalTensor<float> tmp(TPosition::VECCALC, 2 * E * sizeof(float), 4 * D + E / 2);
-    auto maxima = tmp;
-    auto units = tmp[D];
-    auto inverseUnits = tmp[2 * D];
-    auto work = tmp[3 * D];
-    for (int j = GetBlockIdx(); j < batch; j += GetBlockNum() * GetSubBlockNum()) {
-        const int64_t off = int64_t(j) * E;
-        DataCopy(x, src[off], E);
-        PipeBarrier<PIPE_ALL>();
-        // VdnNewton::Init stores +M for RunFour. Split -M so the residual is I - M X.
-        if constexpr (byRow) {
-            Muls(x, x, -1.0f, E);
-            PipeBarrier<PIPE_V>();
-        }
-        Abs(hi, x, E);
-        PipeBarrier<PIPE_V>();
-        if constexpr (byRow) {
-            BinaryRepeatParams p{1, 1, 1, 8, 16, 16};
-            Max(work, hi, hi[64], 64, 128, p);
-            PipeBarrier<PIPE_V>();
-            WholeReduceMax(maxima, work, 64, 128, 1, 1, 8, ReduceOrder::ORDER_ONLY_VALUE);
-        } else {
-            for (int span = E / 2; span > D; span /= 2) {
-                Max(hi, hi, hi[span], span);
-                PipeBarrier<PIPE_V>();
-            }
-            Max(maxima, hi, hi[D], D);
-        }
-        PipeBarrier<PIPE_V>();
-        Maxs(maxima, maxima, 1.e-30f, D);
-        PipeBarrier<PIPE_V>();
-        auto e = maxima.ReinterpretCast<uint32_t>();
-        auto a = units.ReinterpretCast<int32_t>(), b = inverseUnits.ReinterpretCast<int32_t>();
-        ShiftRight(e, e, uint32_t(23), D);
-        PipeBarrier<PIPE_V>();
-        Adds(a, maxima.ReinterpretCast<int32_t>(), int32_t(-7), D);
-        Duplicate(b, int32_t(254), D);
-        PipeBarrier<PIPE_V>();
-        Sub(b, b, a, D);
-        PipeBarrier<PIPE_V>();
-        ShiftLeft(units.ReinterpretCast<uint32_t>(), units.ReinterpretCast<uint32_t>(), uint32_t(23), D);
-        ShiftLeft(inverseUnits.ReinterpretCast<uint32_t>(), inverseUnits.ReinterpretCast<uint32_t>(), uint32_t(23), D);
-        PipeBarrier<PIPE_V>();
-        Scale<byRow>(hi, x, inverseUnits, work);
-        PipeBarrier<PIPE_V>();
-        // Cast via signed int32 so the integer rounding is observable.
-        Cast(hi.ReinterpretCast<int32_t>(), hi, RoundMode::CAST_RINT, E);
-        PipeBarrier<PIPE_V>();
-        Cast(hi, hi.ReinterpretCast<int32_t>(), RoundMode::CAST_NONE, E);
-        PipeBarrier<PIPE_ALL>();
-        Scale<byRow>(hi, hi, units, work);
-        PipeBarrier<PIPE_V>();
-        Sub(x, x, hi, E);
-        PipeBarrier<PIPE_ALL>();
-        DataCopy(dstHi[off], hi, E);
-        DataCopy(dstLo[off], x, E);
-        PipeBarrier<PIPE_ALL>();
-    }
+    MatrixOps::Gram<float>(ctx.buffers[WK32], ctx.buffers[K32], ctx.buffers[GramA], ctx.frames * ctx.heads, ctx.tokens);
 }
 
-__aicore__ inline void Accumulate(GM_ADDR accum, GM_ADDR term, int batch, bool addEye)
+__aicore__ inline void GramBProduct(ForwardContext ctx)
 {
-    constexpr int D = 128;
-    constexpr int E = D * D;
-    GlobalTensor<float> y, x;
-    y.SetGlobalBuffer((__gm__ float *)accum);
-    x.SetGlobalBuffer((__gm__ float *)term);
-    LocalTensor<float> a(TPosition::VECCALC, 0, E);
-    LocalTensor<float> b(TPosition::VECCALC, E * sizeof(float), E);
-    for (int j = GetBlockIdx(); j < batch; j += GetBlockNum() * GetSubBlockNum()) {
-        const int64_t off = int64_t(j) * E;
-        DataCopy(a, y[off], E);
-        if (!addEye)
-            DataCopy(b, x[off], E);
-        PipeBarrier<PIPE_ALL>();
-        if (addEye) {
-            for (int d = 0; d < D; ++d)
-                a.SetValue(d * (D + 1), a.GetValue(d * (D + 1)) + 1.f);
-        } else {
-            Add(a, a, b, E);
-        }
-        PipeBarrier<PIPE_ALL>();
-        DataCopy(y[off], a, E);
-        PipeBarrier<PIPE_ALL>();
-    }
+    MatrixOps::Gram<bfloat16_t>(ctx.buffers[Value], ctx.buffers[Key], ctx.buffers[B16], ctx.frames * ctx.heads,
+                                ctx.tokens);
 }
 #endif
+} // namespace Features
 
-#if defined(__DAV_CUBE__)
-// The correction operates on at most one 128 x 128 matrix per AIC.
-__aicore__ inline void CorrectionProduct(GM_ADDR a, GM_ADDR b, GM_ADDR out, int count)
-{
-    using namespace VdnNewton;
-    const int job = GetBlockIdx();
-    if (job >= count)
-        return;
-    Arch::Resource<Arch::AtlasA2> resource;
-    ResidentGemmK32Pipeline mm(resource);
-    auto left = resource.l1Buf.template GetBufferByByte<float>(0);
-    auto right = resource.l1Buf.template GetBufferByByte<float>(MATRIX_BYTES);
-    GlobalTensor<float> ga, gb, gc;
-    ga.SetGlobalBuffer((__gm__ float *)a);
-    gb.SetGlobalBuffer((__gm__ float *)b);
-    gc.SetGlobalBuffer((__gm__ float *)out);
-    const int offset = job * ELEMENTS;
-    mm.PrefetchPair(left, right, ga[offset], gb[offset]);
-    mm.WaitPair();
-    mm.Multiply(left, right, gc[offset]);
-    PipeBarrier<PIPE_ALL>();
-}
-#endif
+} // namespace VDN
 
-// Use the same six scratch matrices per AIC as RunFour. The caller's Newton
-// solve has completed before entry. VdnNewton::Init stores the positive system matrix.
-// For video add dX to the estimate. For long text preserve both components
-// for separate multiplication by the value Gram.
-__aicore__ inline void Refine(GM_ADDR system, GM_ADDR estimate, GM_ADDR workspace, GM_ADDR deltaOut, int batch)
-{
-    constexpr int D = 128;
-    constexpr int64_t bytes = D * D * sizeof(float);
-    const int group = GetBlockNum();
-    auto mh = workspace;
-    auto ml = mh + group * bytes;
-    auto xh = ml + group * bytes;
-    auto xl = xh + group * bytes;
-    auto residual = xl + group * bytes;
-    auto temp = residual + group * bytes;
-    SyncAll<false>();
-    for (int first = 0; first < batch; first += group) {
-        int n = batch - first < group ? batch - first : group;
-        auto m = system + first * bytes;
-        auto x = estimate + first * bytes;
-#if defined(__DAV_VEC__)
-        SplitMatrix<true>(m, mh, ml, n);
-        SplitMatrix<false>(x, xh, xl, n);
-#endif
-        SyncAll<false>();
-#if defined(__DAV_CUBE__)
-        CorrectionProduct(mh, xh, residual, n);
-#endif
-        SyncAll<false>();
-#if defined(__DAV_CUBE__)
-        CorrectionProduct(mh, xl, temp, n);
-#else
-        Accumulate(residual, residual, n, true);
-#endif
-        SyncAll<false>();
-#if defined(__DAV_VEC__)
-        Accumulate(residual, temp, n, false);
-#endif
-        SyncAll<false>();
-#if defined(__DAV_CUBE__)
-        CorrectionProduct(ml, x, temp, n);
-#endif
-        SyncAll<false>();
-#if defined(__DAV_VEC__)
-        Accumulate(residual, temp, n, false);
-#endif
-        SyncAll<false>();
-#if defined(__DAV_CUBE__)
-        CorrectionProduct(x, residual, deltaOut ? deltaOut + first * bytes : temp, n);
-#endif
-        SyncAll<false>();
-#if defined(__DAV_VEC__)
-        if (!deltaOut)
-            Accumulate(x, temp, n, false);
-#endif
-        SyncAll<false>();
-    }
-}
-} // namespace VdnMath
-
-#endif // FLA_NPU_VDN_FORWARD_MATH_H
+#endif // VDN_FORWARD_CUBE_H

@@ -2378,15 +2378,15 @@ def npu_chunk_kda_bwd(q, k, v, beta, gk, Aqk, Akk, w, qg, kg, v_new, h, d_o,
 
 
 def npu_vdn_forward(
-    q, k, v, beta, bounds, frame_mean, down_weight, up_weight, dt_bias, a_log,
-    text_k=None, text_v=None, text_beta=None, k_spatial=None, k_temporal=None,
-    v_spatial=None, v_temporal=None, *, grid_h, grid_w, frame_tile=0,
-):
+        q, k, v, beta, bounds, frame_mean, down_weight, up_weight, dt_bias, a_log,
+        text_k=None, text_v=None, text_beta=None, k_spatial=None, k_temporal=None,
+        v_spatial=None, v_temporal=None, *, grid_h, grid_w, frame_tile=0):
     """Launch VDN with NPU bounds [F,2] and optional projected text beta [H,L].
 
     Q/K/V are [F,H,S,128] views of packed [F,S,H,128] storage. A frame_tile
     of zero lets the host tiler select the panel size.
     """
+
     import torch
     import torch_npu
 

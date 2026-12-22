@@ -3,6 +3,7 @@
 #include "log/log.h"
 
 namespace ops {
+
 static ge::graphStatus InferShapeVdnForward(gert::InferShapeContext *context)
 {
     if (context == nullptr) {
@@ -15,7 +16,7 @@ static ge::graphStatus InferShapeVdnForward(gert::InferShapeContext *context)
     if (q->GetDimNum() != 4) {
         return ge::GRAPH_FAILED;
     }
-    // The Inner API receives packed FSHD and returns contiguous FHSD.
+    // Inner 接口的 Q/K/V 按 FSHD 存储，输出为连续的 FHSD。
     *out = *q;
     out->SetDim(1, q->GetDim(2));
     out->SetDim(2, q->GetDim(1));
@@ -31,4 +32,5 @@ static ge::graphStatus InferDataTypeVdnForward(gert::InferDataTypeContext *conte
 }
 
 IMPL_OP_INFERSHAPE(VdnForward).InferShape(InferShapeVdnForward).InferDataType(InferDataTypeVdnForward);
+
 } // namespace ops

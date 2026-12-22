@@ -1,31 +1,33 @@
 // SPDX-License-Identifier: BSD-3-Clause
-#ifndef FLA_NPU_VDN_FORWARD_SCAN_H
-#define FLA_NPU_VDN_FORWARD_SCAN_H
-
-#include "kernel_operator.h"
-#include <cstdint>
-
-struct VdnScanTilingData {
-    int32_t frames;
-    int32_t heads;
-};
+#ifndef VDN_FORWARD_SCAN_H
+#define VDN_FORWARD_SCAN_H
 
 #if defined(__DAV_C220_CUBE__)
 #define MEMORY_BASE
 #include <pto/pto-inst.hpp>
 #undef MEMORY_BASE
+#endif
+#include "vdn_forward_newton.h"
 
-namespace Vdn {
+namespace VDN {
+
+struct ScanTiling {
+    int32_t frames;
+    int32_t heads;
+};
+
+#if defined(__DAV_C220_CUBE__)
+namespace ScanOps {
 template <uint32_t HeadDim>
 __aicore__ inline void Scan(__gm__ float *transition, __gm__ float *prefix, __gm__ float *suffix,
-                            const VdnScanTilingData &tiling)
+                            const ScanTiling &tiling)
 {
     using namespace pto;
     using Matrix = pto::GlobalTensor<float, pto::Shape<1, 1, 1, HeadDim, HeadDim>,
                                      pto::Stride<HeadDim * HeadDim, HeadDim * HeadDim, HeadDim * HeadDim, HeadDim, 1>,
                                      pto::Layout::ND>;
     using L1Matrix =
-        Tile<TileType::Mat, float, HeadDim, HeadDim, BLayout::ColMajor, HeadDim, HeadDim, SLayout::RowMajor>;
+        pto::Tile<TileType::Mat, float, HeadDim, HeadDim, BLayout::ColMajor, HeadDim, HeadDim, SLayout::RowMajor>;
     AscendC::SetHF32Mode(false);
     L1Matrix state, matrix;
     TileLeft<float, HeadDim, HeadDim> lhs;
@@ -65,32 +67,35 @@ __aicore__ inline void Scan(__gm__ float *transition, __gm__ float *prefix, __gm
         }
     }
 }
-} // namespace Vdn
+} // namespace ScanOps
 #endif
 
-#include "vdn_forward_features.h"
-
-namespace Vdn {
+namespace ScanOps {
 using namespace AscendC;
 
-__aicore__ inline void FactorTile(Addresses g)
+__aicore__ inline void FactorTile(ForwardContext ctx)
 {
-    auto transition = g.p[Trans], prefix = g.p[Prefix], suffix = g.p[Suffix];
-    auto alpha = g.p[Alpha];
-    auto systemMatrix = g.p[SystemMatrix], x = g.p[First], bgram = g.p[B32];
-    auto inv = g.p[Inv], eye2 = g.p[TwoEye], workspace = g.p[Work];
-    const int frames = g.f, heads = g.h;
+    auto transition = ctx.buffers[Trans], prefix = ctx.buffers[Prefix], suffix = ctx.buffers[Suffix];
+    auto alpha = ctx.buffers[Alpha];
+    auto systemMatrix = ctx.buffers[SystemMatrix], x = ctx.buffers[First], bgram = ctx.buffers[B32];
+    auto inv = ctx.buffers[Inv], eye2 = ctx.buffers[TwoEye], workspace = ctx.buffers[Work];
+    const int frames = ctx.frames, heads = ctx.heads;
     constexpr int E = 128 * 128;
-    VdnNewton::Params np{
-        systemMatrix, x, eye2, workspace, inv, static_cast<uint32_t>(frames * heads), static_cast<uint32_t>(g.steps)};
-    VdnNewton::RunFour(np);
-    if (g.tokens > 1024) {
+    Newton::Params np{systemMatrix,
+                      x,
+                      eye2,
+                      workspace,
+                      inv,
+                      static_cast<uint32_t>(frames * heads),
+                      static_cast<uint32_t>(ctx.newtonSteps)};
+    Newton::RunFour(np);
+    if (ctx.tokens > 1024) {
         SyncAll<false>();
-        VdnMath::Refine(systemMatrix, inv, workspace, nullptr, frames * heads);
+        MatrixOps::Refine(systemMatrix, inv, workspace, nullptr, frames * heads);
     }
 #if defined(__DAV_CUBE__)
     {
-        using namespace VdnNewton;
+        using namespace Newton;
         Catlass::Arch::Resource<Catlass::Arch::AtlasA2> resource;
         ResidentGemmK32Pipeline mm(resource);
         auto aa = resource.l1Buf.template GetBufferByByte<float>(0);
@@ -102,8 +107,9 @@ __aicore__ inline void FactorTile(Addresses g)
         reverse.SetGlobalBuffer((__gm__ float *)suffix);
         const int owner = GetBlockIdx(), workers = GetBlockNum(), total = frames * heads;
         const int64_t first = int64_t(owner) * E;
-        if (owner < total)
+        if (owner < total) {
             mm.PrefetchPair(aa, bb, A[first], B[first]);
+        }
         int bank = 0;
         for (int j = owner; j < total; j += workers) {
             const int64_t off = int64_t(j) * E;
@@ -139,8 +145,9 @@ __aicore__ inline void FactorTile(Addresses g)
             DataCopy(ub, M[off], E);
             DataCopy(sc, A[j * 128], 128);
             PipeBarrier<PIPE_ALL>();
-            for (int c = 0; c < 16; ++c)
+            for (int c = 0; c < 16; ++c) {
                 Brcb(ub[E + c * 8], sc, 16, {16, 128});
+            }
             PipeBarrier<PIPE_V>();
             Mul(ub, ub, ub[E], E);
             PipeBarrier<PIPE_ALL>();
@@ -153,10 +160,10 @@ __aicore__ inline void FactorTile(Addresses g)
 }
 
 #if defined(__DAV_VEC__)
-__aicore__ inline void LogPrefix(Addresses g)
+__aicore__ inline void LogPrefix(ForwardContext ctx)
 {
-    int frames = g.f, heads = g.h;
-    auto alpha = g.p[Alpha], intermediates = g.p[LogsTmp], logs = g.p[Logs];
+    int frames = ctx.frames, heads = ctx.heads;
+    auto alpha = ctx.buffers[Alpha], intermediates = ctx.buffers[LogsTmp], logs = ctx.buffers[Logs];
     {
         constexpr uint32_t D = 128;
         constexpr uint32_t vectorTile = 1024;
@@ -177,10 +184,11 @@ __aicore__ inline void LogPrefix(Addresses g)
                 DataCopy(local, src[off], len);
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                if (pass)
+                if (pass) {
                     Ln(local[vectorTile], local, len);
-                else
+                } else {
                     Maxs(local[vectorTile], local, 1.e-12f, len);
+                }
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 DataCopy(dst[off], local[vectorTile], len);
@@ -201,9 +209,9 @@ __aicore__ inline void LogPrefix(Addresses g)
             const unsigned target = workers < minGroups ? minGroups : workers;
             const unsigned groups = frames < target ? frames : target;
             Duplicate(sum, 0.f, lanes);
-            for (int g = 0; g < groups; ++g) {
-                int size = frames / groups + (g < frames % groups);
-                int first = g * (frames / groups) + (g < frames % groups ? g : frames % groups);
+            for (int ctx = 0; ctx < groups; ++ctx) {
+                int size = frames / groups + (ctx < frames % groups);
+                int first = ctx * (frames / groups) + (ctx < frames % groups ? ctx : frames % groups);
                 DataCopyParams load{(uint16_t)size, (uint16_t)(lanes / 8), (uint16_t)((heads * D - lanes) / 8), 0};
                 DataCopy(rows, logv[int64_t(first) * heads * D + channel], load);
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
@@ -244,5 +252,147 @@ __aicore__ inline void LogPrefix(Addresses g)
 }
 #endif
 
-} // namespace Vdn
-#endif // FLA_NPU_VDN_FORWARD_SCAN_H
+} // namespace ScanOps
+
+namespace Readout {
+
+constexpr int32_t HEAD_DIM = 128;
+constexpr int32_t TILE_ROWS = 64;
+struct Panel {
+    int64_t frames;
+    int64_t heads;
+    int64_t start;
+    int64_t count;
+};
+
+using namespace AscendC;
+
+__aicore__ inline void Gather(GM_ADDR prefix, GM_ADDR suffix, GM_ADDR bounds, GM_ADDR logs, GM_ADDR out,
+                              const Panel &tile)
+{
+    constexpr int32_t elements = TILE_ROWS * HEAD_DIM;
+    constexpr int32_t fp32Lanes = 64;
+    TPipe pipe;
+    TBuf<AscendC::TPosition::VECCALC> buf;
+    pipe.InitBuffer(buf, (2 * elements + 4 * HEAD_DIM) * sizeof(float) + elements * sizeof(bfloat16_t));
+    auto prefixTile = buf.Get<float>();
+    auto suffixTile = prefixTile[elements];
+    auto leftBoundary = prefixTile[2 * elements];
+    auto rightBoundary = leftBoundary[HEAD_DIM];
+    auto leftWeight = rightBoundary[HEAD_DIM];
+    auto rightWeight = leftWeight[HEAD_DIM];
+    auto converted = rightWeight[HEAD_DIM].template ReinterpretCast<bfloat16_t>();
+
+    AscendC::GlobalTensor<float> prefixBank, suffixBank, logBank;
+    AscendC::GlobalTensor<bfloat16_t> output;
+    AscendC::GlobalTensor<int64_t> indices;
+    prefixBank.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(prefix));
+    suffixBank.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(suffix));
+    logBank.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(logs));
+    indices.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(bounds));
+    output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(out));
+
+    const int64_t frameStride = tile.heads * HEAD_DIM * HEAD_DIM;
+    const int64_t jobs = tile.count * tile.heads;
+    BinaryRepeatParams broadcast{1, 1, 1, 16, 16, 0};
+    for (int64_t job = GetBlockIdx(); job < jobs; job += GetBlockNum() * GetSubBlockNum()) {
+        const int64_t frame = tile.start + job / tile.heads;
+        const int64_t head = job % tile.heads;
+        const int64_t lo = indices.GetValue(2 * frame);
+        const int64_t hi = indices.GetValue(2 * frame + 1);
+        // Direct device calls can supply unchecked indices. Limit reads to the two state banks.
+        const int64_t before = lo < 0 ? 0 : (lo > frame ? frame : lo);
+        const int64_t after = (hi < frame ? frame : (hi >= tile.frames ? tile.frames - 1 : hi)) + 1;
+        DataCopy(leftBoundary, logBank[(before * tile.heads + head) * HEAD_DIM], HEAD_DIM);
+        DataCopy(rightBoundary, logBank[(after * tile.heads + head) * HEAD_DIM], HEAD_DIM);
+        DataCopy(leftWeight, logBank[((frame + 1) * tile.heads + head) * HEAD_DIM], HEAD_DIM);
+        DataCopy(rightWeight, logBank[(frame * tile.heads + head) * HEAD_DIM], HEAD_DIM);
+        SetFlag<HardEvent::MTE2_V>(0);
+        WaitFlag<HardEvent::MTE2_V>(0);
+        Sub(leftWeight, leftWeight, leftBoundary, HEAD_DIM);
+        Sub(rightWeight, rightBoundary, rightWeight, HEAD_DIM);
+        PipeBarrier<PIPE_V>();
+        Exp(leftWeight, leftWeight, HEAD_DIM);
+        Exp(rightWeight, rightWeight, HEAD_DIM);
+        PipeBarrier<PIPE_V>();
+        for (int32_t row = 0; row < HEAD_DIM; row += TILE_ROWS) {
+            const int64_t offset = head * HEAD_DIM * HEAD_DIM + row * HEAD_DIM;
+            DataCopy(prefixTile, prefixBank[before * frameStride + offset], elements);
+            DataCopy(suffixTile, suffixBank[after * frameStride + offset], elements);
+            SetFlag<HardEvent::MTE2_V>(0);
+            WaitFlag<HardEvent::MTE2_V>(0);
+            for (int32_t lane = 0; lane < HEAD_DIM; lane += fp32Lanes) {
+                Mul(prefixTile[lane], prefixTile[lane], leftWeight[lane], fp32Lanes, TILE_ROWS, broadcast);
+                Mul(suffixTile[lane], suffixTile[lane], rightWeight[lane], fp32Lanes, TILE_ROWS, broadcast);
+            }
+            PipeBarrier<PIPE_V>();
+            Add(prefixTile, prefixTile, suffixTile, elements);
+            PipeBarrier<PIPE_V>();
+            Cast(converted, prefixTile, AscendC::RoundMode::CAST_RINT, elements);
+            SetFlag<HardEvent::V_MTE3>(0);
+            WaitFlag<HardEvent::V_MTE3>(0);
+            const int64_t outOffset = job * HEAD_DIM * HEAD_DIM + row * HEAD_DIM;
+            DataCopy(output[outOffset], converted, elements);
+            // Both DMA buffers and the cast scratch are reused by the next row tile.
+            PipeBarrier<PIPE_ALL>();
+        }
+    }
+}
+
+using namespace Catlass;
+CATLASS_DEVICE void Project(GM_ADDR q, GM_ADDR state, GM_ADDR out, int matrices, int tokens)
+{
+    constexpr uint32_t D = 128;
+    using A = Gemm::GemmType<bfloat16_t, layout::RowMajor>;
+    using B = Gemm::GemmType<bfloat16_t, layout::ColumnMajor>;
+    using C = Gemm::GemmType<bfloat16_t, layout::RowMajor>;
+    using Copy = Gemm::Tile::TileCopy<Arch::AtlasA2, A, B, C>;
+    using Am = typename Copy::CopyL1ToL0A::LayoutSrc;
+    using Bm = typename Copy::CopyL1ToL0B::LayoutSrc;
+    using Al = typename Copy::CopyL1ToL0A::LayoutDst;
+    using Bl = typename Copy::CopyL1ToL0B::LayoutDst;
+    Arch::Resource<Arch::AtlasA2> resource;
+    auto a = resource.l1Buf.template GetBufferByByte<bfloat16_t>(0);
+    auto b = resource.l1Buf.template GetBufferByByte<bfloat16_t>(D * D * sizeof(bfloat16_t));
+    auto left = resource.l0ABuf.template GetBufferByByte<bfloat16_t>(0);
+    auto right = resource.l0BBuf.template GetBufferByByte<bfloat16_t>(0);
+    auto acc = resource.l0CBuf.template GetBufferByByte<float>(0);
+    typename Copy::CopyGmToL1A inA;
+    typename Copy::CopyGmToL1B inB;
+    typename Copy::CopyL1ToL0A loadA;
+    typename Copy::CopyL1ToL0B loadB;
+    typename Copy::CopyL0CToGm save;
+    Gemm::Tile::TileMmad<Arch::AtlasA2, A, B, void> mm;
+    AscendC::GlobalTensor<bfloat16_t> Q, S, Y;
+    Q.SetGlobalBuffer((__gm__ bfloat16_t *)q);
+    S.SetGlobalBuffer((__gm__ bfloat16_t *)state);
+    Y.SetGlobalBuffer((__gm__ bfloat16_t *)out);
+    AscendC::SetHF32Mode(false);
+    const auto lb = Bm::template MakeLayout<bfloat16_t>(D, D);
+    for (int job = AscendC::GetBlockIdx(); job < matrices; job += AscendC::GetBlockNum()) {
+        inB(b, S[int64_t(job) * D * D], lb, layout::ColumnMajor{D, D});
+        AscendC::PipeBarrier<PIPE_ALL>();
+        loadB(right, b, Bl::template MakeLayout<bfloat16_t>(D, D), lb);
+        AscendC::PipeBarrier<PIPE_ALL>();
+        for (int start = 0; start < tokens; start += D) {
+            const uint32_t m = tokens - start < D ? tokens - start : D;
+            const auto la = Am::template MakeLayout<bfloat16_t>(m, D);
+            const auto lc = layout::zN::MakeLayoutInL0C(MakeCoord(m, D));
+            const auto offset = (int64_t(job) * tokens + start) * D;
+            inA(a, Q[offset], la, layout::RowMajor{m, D});
+            AscendC::PipeBarrier<PIPE_ALL>();
+            loadA(left, a, Al::template MakeLayout<bfloat16_t>(m, D), la);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            // A2 selects GEMV for m=1; the L0A input has normal fractal layout.
+            mm(acc, left, right, m == 1 ? 16 : m, D, D, true, 0);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            save(Y[offset], acc, layout::RowMajor{m, D}, lc);
+            AscendC::PipeBarrier<PIPE_ALL>();
+        }
+    }
+}
+} // namespace Readout
+
+} // namespace VDN
+
+#endif // VDN_FORWARD_SCAN_H
