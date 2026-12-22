@@ -346,8 +346,8 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     tiling.channels = channels;
     tiling.history = history;
     tiling.cacheTokens = slots;
-    tiling.rowsPerAiv = A5Rows;
-    tiling.tokensPerSlot = a5 ? A5TokenTile : A2A3TokenTile;
+    tiling.rowsPerAiv = RowsPerAiv;
+    tiling.tokensPerSlot = TokenTile;
     tiling.valueHeadsPerKeyHead = heads / keyHeads;
     tiling.alignMode = *align;
     tiling.nullBlockId = *sentinel;

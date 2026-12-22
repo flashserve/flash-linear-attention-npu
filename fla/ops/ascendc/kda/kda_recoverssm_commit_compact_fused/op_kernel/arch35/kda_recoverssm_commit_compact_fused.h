@@ -24,7 +24,7 @@ constexpr CastTrait ToFloat = {RegLayout::ZERO, SatMode::NO_SAT, MaskMergeMode::
 
 // 每组状态行在寄存器内连续重放，批内 token 之间不读写 UB 工作状态。
 constexpr uint16_t RegisterRows = 4;
-static_assert(A5Rows % RegisterRows == 0);
+static_assert(RowsPerAiv % RegisterRows == 0);
 using RowGroup = RegTensor<float>[RegisterRows];
 
 // statePool_（2 槽）专用于只读输入状态，finalPool_（2 槽）专用于终态输出，boundaryPool_（2 槽）专用于 boundary 快照；
@@ -49,7 +49,7 @@ __simd_vf__ inline void UpdateStateBatch(__ubuf__ float *stateIn,
     for (uint16_t half = 0; half < 2; ++half) {
         const uint16_t colOff = half * Lanes;
 #pragma unroll 1
-        for (uint16_t row = 0; row < A5Rows; row += RegisterRows) {
+        for (uint16_t row = 0; row < RowsPerAiv; row += RegisterRows) {
             RowGroup acc;
             RegTensor<bfloat16_t> packed;
 #pragma unroll
@@ -94,7 +94,7 @@ __simd_vf__ inline void UpdateStateBatch(__ubuf__ float *stateIn,
                 MulAddDst(acc[3], f3, keyVec, mask);
                 gPtr += KeyDim;
                 kPtr += KeyDim;
-                cPtr += A5Rows;
+                cPtr += RowsPerAiv;
             }
             if constexpr (Capture) {
 #pragma unroll
@@ -137,7 +137,7 @@ __simd_vf__ inline void UpdateStateBatch(__ubuf__ float *stateIn,
                         MulAddDst(acc[3], f3, keyVec, mask);
                         gPtr += KeyDim;
                         kPtr += KeyDim;
-                        cPtr += A5Rows;
+                        cPtr += RowsPerAiv;
                     }
                 }
             }
@@ -161,7 +161,7 @@ using namespace AscendC;
 
 template <uint32_t Mode> class CommitKernel
 {
-    static constexpr uint32_t RowsPerHeadTile = A5Rows;
+    static constexpr uint32_t RowsPerHeadTile = RowsPerAiv;
     using State = std::conditional_t<(Mode & StateBf16Mask) != 0, bfloat16_t, float>;
     using Correction = float;
     using Key = bfloat16_t;
@@ -221,14 +221,14 @@ public:
         if (firstStep < workLimit) {
             PreloadLayerPtrs(WorkLayer(firstStep));
         }
-        constexpr uint32_t correctionBytes = A5TokenTile * A5Rows * sizeof(float);
+        constexpr uint32_t correctionBytes = TokenTile * RowsPerAiv * sizeof(float);
         constexpr uint32_t liveBytes = std::is_same_v<State, float> ? A5LiveSlotBytes : A5PackedStateSlotBytes;
         pipe_.InitBuffer(kPool_, A5InputSlots * A5CoefficientSlotBytes);
         pipe_.InitBuffer(gPool_, A5InputSlots * A5CoefficientSlotBytes);
         pipe_.InitBuffer(cPool_, A5InputSlots * correctionBytes);
         pipe_.InitBuffer(statePool_, A5StateSlots * liveBytes);
         pipe_.InitBuffer(finalPool_, A5FinalSlots * liveBytes);
-        pipe_.InitBuffer(boundaryPool_, A5BndSlots * A5Rows * A5StateRowBytes);
+        pipe_.InitBuffer(boundaryPool_, A5BndSlots * RowsPerAiv * A5StateRowBytes);
         pipe_.InitBuffer(conv_, ConvBufBytes);
         for (uint32_t s = 0; s < A5StateSlots; ++s) {
             stateInFree_[s] = pipe_.AllocEventID<HardEvent::V_MTE2>();
@@ -385,7 +385,7 @@ private:
             gm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         }
         const bool aligned = (reinterpret_cast<uint64_t>(gm.GetPhyAddr()) & (CopyBlockBytes - 1ULL)) == 0ULL;
-        constexpr uint32_t elems = A5Rows * KeyDim;
+        constexpr uint32_t elems = RowsPerAiv * KeyDim;
         if (aligned) {
             if constexpr (Load) {
                 DataCopy(ub, gm, elems);
@@ -597,7 +597,7 @@ private:
 
     __aicore__ inline LocalTensor<Correction> CorrectionSlotTensor(uint32_t slot)
     {
-        constexpr uint32_t slotElems = A5TokenTile * A5Rows;
+        constexpr uint32_t slotElems = TokenTile * RowsPerAiv;
         return cPool_.Get<Correction>()[slot * slotElems];
     }
 
@@ -626,13 +626,13 @@ private:
         const bool decayAligned =
             (reinterpret_cast<uint64_t>(decaySource.GetPhyAddr()) & (CopyBlockBytes - 1ULL)) == 0ULL;
         if (corrAligned) {
-            constexpr uint16_t rowBlocks = A5Rows * sizeof(Correction) / CopyBlockBytes;
-            constexpr uint16_t gapBlocks = (ValueDim - A5Rows) * sizeof(Correction) / CopyBlockBytes;
+            constexpr uint16_t rowBlocks = RowsPerAiv * sizeof(Correction) / CopyBlockBytes;
+            constexpr uint16_t gapBlocks = (ValueDim - RowsPerAiv) * sizeof(Correction) / CopyBlockBytes;
             DataCopy(correctionInput, correctionSource, {static_cast<uint16_t>(count), rowBlocks, gapBlocks, 0});
         } else {
             for (uint32_t t = 0; t < count; ++t) {
                 TransferVector<true>(correctionSource[static_cast<uint64_t>(t) * ValueDim],
-                                     correctionInput[t * A5Rows], A5Rows);
+                                     correctionInput[t * RowsPerAiv], RowsPerAiv);
             }
         }
         if (keyAligned) {
@@ -663,7 +663,7 @@ private:
 
     __aicore__ inline LocalTensor<float> BoundarySlotTensor(uint32_t slot)
     {
-        return boundaryPool_.Get<float>()[slot * (A5Rows * A5StateRowFloats)];
+        return boundaryPool_.Get<float>()[slot * (RowsPerAiv * A5StateRowFloats)];
     }
 
     // 准备当前头的状态和第一批系数，状态已预取时直接复用。

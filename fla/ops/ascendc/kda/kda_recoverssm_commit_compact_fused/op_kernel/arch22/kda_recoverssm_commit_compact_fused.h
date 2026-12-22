@@ -15,9 +15,9 @@ using namespace AscendC;
 
 template <uint32_t Mode> class CommitKernel
 {
-    static constexpr uint32_t RowsPerHeadTile = A2A3Rows;
+    static constexpr uint32_t RowsPerHeadTile = RowsPerAiv;
     static constexpr uint32_t SingleCoeffSlotBytes =
-        A2CoefficientOffset + A2A3TokenTile * KeyDim * (sizeof(float) + sizeof(bfloat16_t));
+        A2CoefficientOffset + TokenTile * KeyDim * (sizeof(float) + sizeof(bfloat16_t));
     static_assert(2U * SingleCoeffSlotBytes == A2CoefficientPairBytes);
     using State = std::conditional_t<(Mode & StateBf16Mask) != 0, bfloat16_t, float>;
     using Correction = float;
@@ -63,7 +63,7 @@ public:
                                reinterpret_cast<uint64_t>(base);
         }
 
-        constexpr uint32_t correctionBytes = A2A3TokenTile * A2A3Rows * sizeof(float);
+        constexpr uint32_t correctionBytes = TokenTile * RowsPerAiv * sizeof(float);
         pipe_.InitBuffer(k0_, SingleCoeffSlotBytes);
         pipe_.InitBuffer(g0_, SingleCoeffSlotBytes);
         pipe_.InitBuffer(c0_, correctionBytes);
@@ -76,10 +76,10 @@ public:
             pipe_.InitBuffer(final0_, A2LiveSlotBytes);
             pipe_.InitBuffer(final1_, A2LiveSlotBytes);
         } else {
-            pipe_.InitBuffer(final0_, A2A3Rows * PackedStateRowBytes);
-            pipe_.InitBuffer(final1_, A2A3Rows * PackedStateRowBytes);
-            pipe_.InitBuffer(boundary_, 2 * A2A3Rows * PackedStateRowBytes);
-            pipe_.InitBuffer(bndPacked_, 2 * A2A3Rows * PackedStateRowBytes);
+            pipe_.InitBuffer(final0_, RowsPerAiv * PackedStateRowBytes);
+            pipe_.InitBuffer(final1_, RowsPerAiv * PackedStateRowBytes);
+            pipe_.InitBuffer(boundary_, 2 * RowsPerAiv * PackedStateRowBytes);
+            pipe_.InitBuffer(bndPacked_, 2 * RowsPerAiv * PackedStateRowBytes);
         }
         pipe_.InitBuffer(scratch_, ScratchBytes);
         pipe_.InitBuffer(conv_, ConvBufBytes);
@@ -411,7 +411,7 @@ private:
         const bool aligned = (reinterpret_cast<uint64_t>(gm.GetPhyAddr()) & (CopyBlockBytes - 1ULL)) == 0ULL;
         if (aligned) {
             if constexpr (std::is_same_v<State, bfloat16_t>) {
-                constexpr uint32_t elems = A2A3Rows * KeyDim;
+                constexpr uint32_t elems = RowsPerAiv * KeyDim;
                 if constexpr (Load) {
                     DataCopy(ub, gm, elems);
                 } else {
@@ -451,10 +451,10 @@ private:
         constexpr uint32_t lanes = KeyDim / 2;
         for (uint32_t col = 0; col < KeyDim; col += lanes) {
             if constexpr (Pack) {
-                Cast(packed[col], live[col], RoundMode::CAST_RINT, lanes, A2A3Rows,
+                Cast(packed[col], live[col], RoundMode::CAST_RINT, lanes, RowsPerAiv,
                      {1, 1, packedRowBlocks, StateRowBlocks});
             } else {
-                Cast(live[col], packed[col], RoundMode::CAST_NONE, lanes, A2A3Rows,
+                Cast(live[col], packed[col], RoundMode::CAST_NONE, lanes, RowsPerAiv,
                      {1, 1, StateRowBlocks, packedRowBlocks});
             }
         }
@@ -610,7 +610,7 @@ private:
         auto key = KeyCoefficient(slot);
         auto gate = DecayCoefficient(slot);
         const auto correctionInput = slot == 0 ? c0_.Get<Correction>() : c1_.Get<Correction>();
-        constexpr uint32_t maxElems = A2A3TokenTile * KeyDim;
+        constexpr uint32_t maxElems = TokenTile * KeyDim;
         const auto keyInput = key[maxElems].template ReinterpretCast<bfloat16_t>();
         const auto decayInput = gate[maxElems].template ReinterpretCast<bfloat16_t>();
         const uint64_t keyHead = KeyHead(head);
@@ -638,13 +638,13 @@ private:
             TransferVector<true>(g_[headOffset], decayInput, elements);
         }
         if (corrAligned) {
-            constexpr uint16_t rowBlocks = A2A3Rows * sizeof(Correction) / CopyBlockBytes;
-            constexpr uint16_t gapBlocks = (ValueDim - A2A3Rows) * sizeof(Correction) / CopyBlockBytes;
+            constexpr uint16_t rowBlocks = RowsPerAiv * sizeof(Correction) / CopyBlockBytes;
+            constexpr uint16_t gapBlocks = (ValueDim - RowsPerAiv) * sizeof(Correction) / CopyBlockBytes;
             DataCopy(correctionInput, corrSrc, {static_cast<uint16_t>(count), rowBlocks, gapBlocks, 0});
         } else {
             for (uint32_t t = 0; t < count; ++t) {
                 TransferVector<true>(corrSrc[static_cast<uint64_t>(t) * ValueDim],
-                                     correctionInput[t * A2A3Rows], A2A3Rows);
+                                     correctionInput[t * RowsPerAiv], RowsPerAiv);
             }
         }
     }
@@ -653,7 +653,7 @@ private:
     {
         auto key = KeyCoefficient(slot);
         auto gate = DecayCoefficient(slot);
-        constexpr uint32_t maxElems = A2A3TokenTile * KeyDim;
+        constexpr uint32_t maxElems = TokenTile * KeyDim;
         const uint32_t elements = count * KeyDim;
         Cast(key, key[maxElems].template ReinterpretCast<bfloat16_t>(), RoundMode::CAST_NONE, elements);
         Cast(gate, gate[maxElems].template ReinterpretCast<bfloat16_t>(), RoundMode::CAST_NONE, elements);
@@ -1126,11 +1126,11 @@ private:
         auto rf1_c0 = scratch[1728];                  // +6912 B (BG 8, 避开 live[0])
         const uint32_t rows = data_->rowsPerAiv;
         // 整段仅做 1 次 64x128 VMUL，同时与批量 key 缩放及首步 Brcb 共用一个 barrier
-        Brcb(rf0_c0, correction[begin * rows], A2A3Rows / floatsPerBlock, {1, floatsPerBlock});
-        Brcb(rf0_c1, correction[begin * rows], A2A3Rows / floatsPerBlock, {1, floatsPerBlock});
+        Brcb(rf0_c0, correction[begin * rows], RowsPerAiv / floatsPerBlock, {1, floatsPerBlock});
+        Brcb(rf0_c1, correction[begin * rows], RowsPerAiv / floatsPerBlock, {1, floatsPerBlock});
         auto totalDecay = gate[begin * KeyDim];
         for (uint32_t col = 0; col < KeyDim; col += lanes) {
-            Mul(live[col], previous[col], totalDecay[col], lanes, A2A3Rows, {1, 1, 1, rowBlocks, rowBlocks, 0});
+            Mul(live[col], previous[col], totalDecay[col], lanes, RowsPerAiv, {1, 1, 1, rowBlocks, rowBlocks, 0});
         }
         PipeBarrier<PIPE_V>();
         // 剥离尾步消除热循环内 if 分支，保证干净的硬件循环发射。
@@ -1141,10 +1141,10 @@ private:
             auto next_c0 = cur == 0 ? rf1_c0 : rf0_c0;
             auto next_c1 = cur == 0 ? rf1_c1 : rf0_c1;
             auto tk = key[t * KeyDim];
-            MulAddDst(live[0], tk[0], rf_c0, lanes, A2A3Rows, {1, 1, 0, rowBlocks, 0, 1});
-            MulAddDst(live[lanes], tk[lanes], rf_c1, lanes, A2A3Rows, {1, 1, 0, rowBlocks, 0, 1});
-            Brcb(next_c0, correction[(t + 1) * rows], A2A3Rows / floatsPerBlock, {1, floatsPerBlock});
-            Brcb(next_c1, correction[(t + 1) * rows], A2A3Rows / floatsPerBlock, {1, floatsPerBlock});
+            MulAddDst(live[0], tk[0], rf_c0, lanes, RowsPerAiv, {1, 1, 0, rowBlocks, 0, 1});
+            MulAddDst(live[lanes], tk[lanes], rf_c1, lanes, RowsPerAiv, {1, 1, 0, rowBlocks, 0, 1});
+            Brcb(next_c0, correction[(t + 1) * rows], RowsPerAiv / floatsPerBlock, {1, floatsPerBlock});
+            Brcb(next_c1, correction[(t + 1) * rows], RowsPerAiv / floatsPerBlock, {1, floatsPerBlock});
             PipeBarrier<PIPE_V>();
         }
         const uint32_t lastIdx = end - 1;
@@ -1152,8 +1152,8 @@ private:
         auto lastRf0 = lastCur == 0 ? rf0_c0 : rf1_c0;
         auto lastRf1 = lastCur == 0 ? rf0_c1 : rf1_c1;
         auto lastTk = key[lastIdx * KeyDim];
-        MulAddDst(live[0], lastTk[0], lastRf0, lanes, A2A3Rows, {1, 1, 0, rowBlocks, 0, 1});
-        MulAddDst(live[lanes], lastTk[lanes], lastRf1, lanes, A2A3Rows, {1, 1, 0, rowBlocks, 0, 1});
+        MulAddDst(live[0], lastTk[0], lastRf0, lanes, RowsPerAiv, {1, 1, 0, rowBlocks, 0, 1});
+        MulAddDst(live[lanes], lastTk[lanes], lastRf1, lanes, RowsPerAiv, {1, 1, 0, rowBlocks, 0, 1});
         PipeBarrier<PIPE_V>();
     }
 
@@ -1169,14 +1169,14 @@ private:
         constexpr uint8_t rowBlocks = StateRowBlocks;
         auto rf_c1 = scratch[0];
         auto rf_c0 = scratch[576];
-        Brcb(rf_c0, correction, A2A3Rows / floatsPerBlock, {1, floatsPerBlock});
-        Brcb(rf_c1, correction, A2A3Rows / floatsPerBlock, {1, floatsPerBlock});
+        Brcb(rf_c0, correction, RowsPerAiv / floatsPerBlock, {1, floatsPerBlock});
+        Brcb(rf_c1, correction, RowsPerAiv / floatsPerBlock, {1, floatsPerBlock});
         for (uint32_t col = 0; col < KeyDim; col += lanes) {
-            Mul(live[col], previous[col], decay[col], lanes, A2A3Rows, {1, 1, 1, rowBlocks, rowBlocks, 0});
+            Mul(live[col], previous[col], decay[col], lanes, RowsPerAiv, {1, 1, 1, rowBlocks, rowBlocks, 0});
         }
         PipeBarrier<PIPE_V>();
-        MulAddDst(live[0], key[0], rf_c0, lanes, A2A3Rows, {1, 1, 0, rowBlocks, 0, 1});
-        MulAddDst(live[lanes], key[lanes], rf_c1, lanes, A2A3Rows, {1, 1, 0, rowBlocks, 0, 1});
+        MulAddDst(live[0], key[0], rf_c0, lanes, RowsPerAiv, {1, 1, 0, rowBlocks, 0, 1});
+        MulAddDst(live[lanes], key[lanes], rf_c1, lanes, RowsPerAiv, {1, 1, 0, rowBlocks, 0, 1});
         PipeBarrier<PIPE_V>();
     }
 

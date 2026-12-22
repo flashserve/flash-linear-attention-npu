@@ -86,7 +86,7 @@ work 和地址用 64 位计算，除法向下取整。必传请求数组始终�
 ### 2.2 Stage 0 数据流与资源
 
 #### Stage 0 KDA 重放与卷积整理
-A2/A3 与 A5 均采用 **64 行/AIV**、每槽容纳 **8 个 token**（`A2A3TokenTile = A5TokenTile = 8`）的输入双缓冲，并将输入状态槽、独立终态输出槽与边界快照槽解耦：
+A2/A3 与 A5 均采用 **64 行/AIV**（`RowsPerAiv = 64`）、每槽容纳 **8 个 token**（`TokenTile = 8`）的输入双缓冲，并将输入状态槽、独立终态输出槽与边界快照槽解耦：
 
 - **A5（`arch35`）**：配置 2 个只读输入状态槽（`statePool_`）+ 2 个独立终态输出槽（`finalPool_`）+ 2 个边界快照槽（`boundaryPool_`）+ 2 组输入系数槽（`kPool_/gPool_/cPool_`）+ 独立卷积区（FP32 `28 KiB` / BF16 `56 KiB`）。`statePool_` 仅保存输入初态，VF 结束即通过 `V_MTE2` 释放，使下一头 State 与 `k/g/c` 同步预取，与 `MTE3` 写回彻底解耦；`Head 0` 提交数据搬入后立即并发搬运/写回卷积窗口，入口使用 Wave 0/Wave 1 `dc_preload` 与 `ICachePreLoad(7)` 隐藏冷读开销。每个 UB token 批次调用一次 `UpdateStateBatch` VF，按左右半行（64 列）每轮 4 行寄存连续重放，批内不经 UB 往返。
 - **A2/A3（`arch22`）**：

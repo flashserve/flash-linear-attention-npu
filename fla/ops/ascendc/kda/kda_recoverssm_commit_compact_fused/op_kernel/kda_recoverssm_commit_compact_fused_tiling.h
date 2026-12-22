@@ -13,10 +13,8 @@ constexpr uint32_t ConvTileBytes = 256;
 constexpr uint32_t StateCastRows = 8;
 constexpr uint32_t KeyDim = 128;
 constexpr uint32_t ValueDim = 128;
-constexpr uint32_t A2A3Rows = 64;
-constexpr uint32_t A5Rows = 64;
-constexpr uint32_t A2A3TokenTile = 8;
-constexpr uint32_t A5TokenTile = 8;
+constexpr uint32_t RowsPerAiv = 64;
+constexpr uint32_t TokenTile = 8;
 constexpr uint32_t StateRowBytes = KeyDim * sizeof(float) + CopyBlockBytes;
 constexpr uint32_t StateRowFloats = StateRowBytes / sizeof(float);
 constexpr uint32_t StateRowBlocks = StateRowBytes / CopyBlockBytes;
@@ -54,14 +52,14 @@ constexpr uint32_t LiveStateSlotBytes(uint32_t rows, bool needsPackedInput)
     return rows * (StateRowBytes + (needsPackedInput ? PackedStateRowBytes : 0));
 }
 
-constexpr uint32_t A2CoefficientSlotBytes = CoefficientSlotBytes(A2A3TokenTile, false);
+constexpr uint32_t A2CoefficientSlotBytes = CoefficientSlotBytes(TokenTile, false);
 constexpr uint32_t A2CoefficientPairBytes =
-    ((A2CoefficientOffset + 2U * A2A3TokenTile * KeyDim * (sizeof(float) + sizeof(uint16_t)) +
+    ((A2CoefficientOffset + 2U * TokenTile * KeyDim * (sizeof(float) + sizeof(uint16_t)) +
       A2BankGroupPeriod - 1U) / A2BankGroupPeriod) * A2BankGroupPeriod;
-constexpr uint32_t A5CoefficientSlotBytes = CoefficientSlotBytes(A5TokenTile, true);
-constexpr uint32_t A2LiveSlotBytes = LiveStateSlotBytes(A2A3Rows, false);
-constexpr uint32_t A5LiveSlotBytes = A5Rows * A5StateRowBytes;
-constexpr uint32_t A5PackedStateSlotBytes = A5Rows * PackedStateRowBytes;
+constexpr uint32_t A5CoefficientSlotBytes = CoefficientSlotBytes(TokenTile, true);
+constexpr uint32_t A2LiveSlotBytes = LiveStateSlotBytes(RowsPerAiv, false);
+constexpr uint32_t A5LiveSlotBytes = RowsPerAiv * A5StateRowBytes;
+constexpr uint32_t A5PackedStateSlotBytes = RowsPerAiv * PackedStateRowBytes;
 constexpr uint32_t A5StateSlots = 2;
 constexpr uint32_t A5FinalSlots = 2;
 constexpr uint32_t A5InputSlots = 2;
@@ -71,23 +69,21 @@ constexpr uint32_t A5BndSlots = 2;
 constexpr uint32_t CommitUbBytes(bool a5, bool bf16, uint64_t slots)
 {
     (void)slots;
-    const uint32_t rows = A2A3Rows;
-    const uint32_t tokens = a5 ? A5TokenTile : A2A3TokenTile;
     const uint32_t pairBytes = a5 ? (2U * A5CoefficientSlotBytes) : A2CoefficientPairBytes;
     const uint32_t numInputSlots = a5 ? A5InputSlots : 2U;
-    const uint32_t inputBytes = numInputSlots * (pairBytes + tokens * rows * sizeof(float));
+    const uint32_t inputBytes = numInputSlots * (pairBytes + TokenTile * RowsPerAiv * sizeof(float));
     // A5 2-AIV (64 行/AIV, 512B 无填充行): 2 输入状态槽 + 2 终态输出槽 + 2 输入系数槽 + 2 boundary 槽 + 28 KiB (FP32) / 56 KiB (BF16) Conv。
     // A2 2-AIV (64 行/AIV, T=8, 分模式压满 189.75 / 192 KiB UB):
     //   FP32: 2 输入/边界槽 (state0/1) + 2 独立终态槽 (final0/1) + 16 KiB Conv = 189.75 KiB；
     //   BF16: 1 FP32 工作槽 (live_) + 2 packed 输入槽 + 2 packed 终态槽 + 2 packed 边界槽 + 22 KiB Conv = 189.75 KiB。
     const uint32_t numStateSlots = a5 ? A5StateSlots : (bf16 ? 1U : 2U);
     const uint32_t snapshotBytes = a5
-        ? (A5BndSlots * rows * A5StateRowBytes)
-        : (bf16 ? 2 * rows * PackedStateRowBytes : 0U);
-    const uint32_t bndPackedBytes = (!a5 && bf16) ? 2 * rows * PackedStateRowBytes : 0U;
+        ? (A5BndSlots * RowsPerAiv * A5StateRowBytes)
+        : (bf16 ? 2 * RowsPerAiv * PackedStateRowBytes : 0U);
+    const uint32_t bndPackedBytes = (!a5 && bf16) ? 2 * RowsPerAiv * PackedStateRowBytes : 0U;
     const uint32_t a5LiveBytes = bf16 ? A5PackedStateSlotBytes : A5LiveSlotBytes;
     const uint32_t liveBytes = a5 ? a5LiveBytes : A2LiveSlotBytes;
-    const uint32_t a2FinalBytes = 2U * (bf16 ? (rows * PackedStateRowBytes) : A2LiveSlotBytes);
+    const uint32_t a2FinalBytes = 2U * (bf16 ? (RowsPerAiv * PackedStateRowBytes) : A2LiveSlotBytes);
     const uint32_t finalBytes = a5 ? (A5FinalSlots * a5LiveBytes) : a2FinalBytes;
     const uint32_t convBytes =
         a5 ? (bf16 ? A5Bf16ConvUbBytes : A5Fp32ConvUbBytes) : (bf16 ? A2Bf16ConvUbBytes : A2Fp32ConvUbBytes);
@@ -127,7 +123,7 @@ inline bool ShouldBypassStateL2(const CommitTiling &tiling, bool bf16, uint64_t 
 // 只计算整批共享的 A5 策略，具体请求的快照目标和地址由 kernel 确认。
 inline void ConfigureA5StateIo(CommitTiling &tiling, bool bf16, uint64_t l2Bytes = 0)
 {
-    const bool shortWindow = tiling.cacheTokens <= A5TokenTile;
+    const bool shortWindow = tiling.cacheTokens <= TokenTile;
     tiling.streamStates = shortWindow && tiling.layers >= tiling.groups && tiling.workCount > tiling.groups;
     tiling.canBypassStateL2 = ShouldBypassStateL2(tiling, bf16, l2Bytes) ? 1U : 0U;
 }
