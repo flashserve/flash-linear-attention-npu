@@ -28,6 +28,7 @@ workflow 从表单补标是对遗漏情况的补救；信息缺失、冲突或�
 - `woey`
 - `zhangshuolei-hfut`
 - `chen-linxin`
+- `Ensley0304`
 
 其他成员请 fork 本仓库到个人仓库，并从个人仓库向主仓库提交 Pull Request。
 
@@ -35,7 +36,7 @@ workflow 从表单补标是对遗漏情况的补救；信息缺失、冲突或�
 
 ## 合入检视
 
-PR 合入前仍需要 2 个 approval。该要求由 GitHub 分支保护原生能力处理，不再设置自定义检视 status。
+PR 合入前需要 2 个 approval。GitHub 分支保护和下述指定 Code Owner 检查共同执行审批要求。
 
 仓库级 branch ruleset `Code Owners review` 以 `~ALL` 为目标，自动覆盖既有分支和后续新建分支，并启用 required Code Owners review。`.github/CODEOWNERS` 的全仓 Code Owner 池固定为 `@weinachuan`、`@weiwei-612`、`@chen-linxin`、`@Ensley0304`、`@zhangshuolei-hfut`。ABI 敏感路径按 `CODEOWNERS` 末尾的条目指定负责人。下文列出的六条 ABI 敏感路径均由 `@weinachuan`、`@zhangshuolei-hfut` 或 `@Ensley0304` 审批。从已更新分支新建的分支会继承该配置。
 
@@ -44,6 +45,30 @@ required Code Owners review 保证每个 PR 至少获得一名 Code Owner approv
 该检查始终读取 PR 当前目标分支中的 `CODEOWNERS`，不使用可能过期的 `base.sha`。当 `CODEOWNERS`、检查脚本或 workflow 合入默认分支时，workflow 会自动重新计算所有面向默认分支的 open PR，因此已有 PR 无需等待新的 review 或 push 事件即可应用最新名单和检查逻辑。
 
 `pull_request_review` 在 fork PR 上使用只读权限上下文，不能直接写审批状态。review 事件先由无写权限的 `codeowner-review-trigger.yml` 记录 PR 编号，再由默认分支上的受信任 `workflow_run` 读取该编号并写回状态。
+
+### 算子检视行评
+
+开启 `ENABLE_OPERATOR_REVIEW=true` 后，面向 `main` 或 `v26.11.0` 及以上版本分支的 PR 仅在首次创建时自动触发 code-review。版本分支采用 `v主版本.次版本.修订号` 格式，三段均为数字，按数值比较，不设版本上限。追加提交和重新打开 PR 不会自动检视。
+
+在开放 PR 的 **Conversation** 页单独新发一条命令。两条命令与 `/run-npu-ci` 共用[触发名单](../.github/npu-ci-users.json)。
+
+| 命令 | 用途 |
+| --- | --- |
+| `/code-review` | 调用 Skill 检视最新提交并发布行评，同一版本已发布过则跳过。 |
+| `/commit-solved` | 立即复查行评解决人和审批状态，不调用模型，也不会自动解决讨论。 |
+
+也可在 **Actions** 中选择 `main` 并填写 PR 编号。**FLA Operator Review** 默认预览，勾选 `publish` 后发布。**Code Owner Approval** 仅复查合入条件，系统每小时也会自动复查。
+
+#### 如何处理同一个 PR 中的两条不同意见
+
+| 场景 | 普通开发者 | Committer（目标分支全仓 Code Owner） |
+| --- | --- | --- |
+| 意见一，采纳 | 修改代码、补测并推送。在原行评下回复提交链接和测试结果，`@` Committer 复查。 | 检查修改和测试结果，确认修复后点击「已解决」。 |
+| 意见二，不采纳 | 在原行评下说明理由，附代码或测试依据，`@` Committer 确认。 | 核实依据，认可后点击「已解决」。 |
+| 仍有异议 | 按反馈修改代码或补充说明，再次通知 Committer。 | 说明还需补充什么，保留讨论。 |
+| 两条均已确认 | 查看 `Code Owner Approval` 状态。需要立即刷新时，由名单内用户评论 `/commit-solved`。 | 按原流程审批，确认所有合入条件满足后再合并。 |
+
+只有目标分支的 5 位全仓负责人点击「已解决」才有效。其他人误点后，请重新打开讨论。全部行评确认后，仍须满足两人审批等合入条件。NPU CI 可并行运行。
 
 ## ABI 兼容性
 

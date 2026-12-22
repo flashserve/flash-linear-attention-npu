@@ -31,7 +31,13 @@ def parse_args(argv=None):
     parser.add_argument("--rtol", type=float)
     parser.add_argument("--atol", type=float)
     parser.add_argument("--dump", type=Path, help="save CPU inputs, reference and each completed NPU result")
+    parser.add_argument("--baseline", type=Path, help="require exact equality with a previous NPU --dump")
     args = parser.parse_args(argv)
+    if args.baseline is not None:
+        if args.cpu_only:
+            parser.error("--baseline requires an NPU run")
+        if args.dump is not None and args.dump.resolve() == args.baseline.resolve():
+            parser.error("--dump must differ from --baseline")
     if min(args.batch, args.heads, args.tokens, args.repeats) <= 0 or args.device < 0:
         parser.error("batch/heads/tokens/repeats must be positive; device must be nonnegative")
     if args.mode != "saved" and (args.heads > 256 or args.heads % 8):
@@ -76,6 +82,18 @@ def compare(torch, got, expected, label, args):
         torch.testing.assert_close(actual, target, rtol=args.rtol, atol=args.atol, equal_nan=False)
 
 
+def load_baseline(torch, args, inputs, modes):
+    baseline = torch.load(args.baseline, map_location="cpu", weights_only=True)
+    for key in ("layout", "scale", "lower_bound", "cu_seqlens", "chunk_indices", "rstd"):
+        if baseline["config"][key] != getattr(args, key):
+            raise ValueError(f"baseline differs in {key}")
+    torch.testing.assert_close(inputs, baseline["inputs"], rtol=0, atol=0)
+    for mode in modes:
+        if not baseline["actual"].get(mode):
+            raise ValueError(f"baseline contains no {mode} NPU output")
+    return {mode: baseline["actual"][mode][0] for mode in modes}
+
+
 def run(args):
     import torch
     from bwd_reference import CACHE_NAMES, OUTPUT_NAMES, build_case, public_tensors
@@ -94,6 +112,8 @@ def run(args):
             raise RuntimeError(f"CPU {name}: NaN/Inf")
     print(f"[CPU] ready in {time.perf_counter() - start:.2f}s; "
           "no NPU forward fused interface called", flush=True)
+    modes = ("saved", "recompute") if args.mode == "both" else (args.mode,)
+    baseline = load_baseline(torch, args, inputs, modes) if args.baseline is not None else None
     results = {}
 
     def save():
@@ -135,7 +155,6 @@ def run(args):
     device = torch.device(f"npu:{args.device}")
     device_inputs = {name: x.to(device) if x is not None else None for name, x in inputs.items()}
     torch.npu.synchronize()
-    modes = ("saved", "recompute") if args.mode == "both" else (args.mode,)
     output_types = dict(dq=inputs["q"].dtype, dk=inputs["k"].dtype, dv=inputs["v"].dtype,
                         db=inputs["beta"].dtype, dg=inputs["raw_g"].dtype,
                         dA=torch.float32, dbias=torch.float32)
@@ -162,6 +181,11 @@ def run(args):
             actual = {n: None if x is None else x.detach().cpu() for n, x in zip(OUTPUT_NAMES, outputs)}
             results[mode].append(actual)
             save()
+            if baseline is not None:
+                torch.testing.assert_close(actual, baseline[mode], rtol=0, atol=0)
+                print(f"[CMP] {mode} matches baseline exactly", flush=True)
+            if repeat:
+                torch.testing.assert_close(actual, results[mode][0], rtol=0, atol=0)
             for name in OUTPUT_NAMES:
                 got, want = actual[name], reference[name]
                 if want is None:
@@ -175,9 +199,6 @@ def run(args):
                     compare(torch, got, want, f"{mode}/{name}", args)
                 except AssertionError as exc:
                     failures.append(f"{mode}/{repeat + 1}/{name}: {exc}")
-                if repeat:
-                    compare(torch, got, results[mode][0][name], f"repeat/{mode}/{name}",
-                            argparse.Namespace(rtol=None))
     if args.mode == "both":
         print("[CMP] saved versus recompute (diagnostic, different cache rounding)", flush=True)
         for name in OUTPUT_NAMES:

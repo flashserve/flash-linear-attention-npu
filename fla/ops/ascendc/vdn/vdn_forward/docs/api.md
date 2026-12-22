@@ -31,6 +31,8 @@ F 为帧数，H 为本卡头数，S 为每帧 token 数，W 为帧均值宽度�
 
 ## 调用示例
 
+示例直接使用模型提供的 Q/K/V，三者均为上表所述的 `[F,H,S,128]` 视图，底层按 `[F,S,H,128]` 连续存储。
+
 ```python
 import torch
 import torch_npu
@@ -39,10 +41,6 @@ from fla_npu.ops.vdn import vdn_forward_from_features
 torch.npu.matmul.allow_hf32 = False
 torch.npu.conv.allow_hf32 = False
 with torch.inference_mode():
-    # q_packed、k_packed、v_packed 各为连续的 BF16 [F,S,H,128]。
-    q = q_packed.transpose(1, 2)
-    k = k_packed.transpose(1, 2)
-    v = v_packed.transpose(1, 2)
     output = vdn_forward_from_features(
         q, k, v, beta, bounds,
         frame_mean=frame_mean, down_weight=down_weight, up_weight=up_weight,

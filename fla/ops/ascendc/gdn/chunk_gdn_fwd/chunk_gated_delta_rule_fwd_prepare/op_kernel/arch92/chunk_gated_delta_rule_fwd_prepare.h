@@ -632,14 +632,10 @@ public:
     {
         Stage0_GenerateResidentAux();
 
-        const int64_t packSize = TasksPerPack();
-        const int64_t nPacks = PackCount();
-        for (int64_t pack = coreIdx; pack < nPacks; pack += numCore) {
-            const PackWalk cur = MakePackWalk(pack, packSize);
-            PackWalk prev{};
-            if (pack != coreIdx) {
-                prev = MakePackWalk(pack - numCore, packSize);
-            }
+        const TaskRange range = CoreTaskRange();
+        PackWalk prev{};
+        for (int64_t base = range.begin; base < range.end;) {
+            const PackWalk cur = MakePackWalk(base, range.end);
             for (int64_t t = subBlock; t < cur.nThis; t += PREPARE_AIV_COUNT) {
                 ChunkRange chunk;
                 int64_t hv;
@@ -657,7 +653,7 @@ public:
             // S1/S3 of this pack can overlap previous C5/C7 because their
             // UB windows are disjoint from retained W/U. Drain before S6
             // publishes readiness for C7 to overwrite those output windows.
-            if (pack != coreIdx) {
+            if (prev.nThis > 0) {
                 WaitAicStage7Done();
                 DrainPackWuToGm(prev.base, prev.nThis);
             }
@@ -673,12 +669,12 @@ public:
                 Stage6_AivOne(chunk, hv, t);
                 NotifyAicStage6Done(t);
             }
+            prev = cur;
+            base += cur.nThis;
         }
-        if (coreIdx < nPacks) {
-            const int64_t pack = coreIdx + (nPacks - 1 - coreIdx) / numCore * numCore;
-            const PackWalk last = MakePackWalk(pack, packSize);
+        if (prev.nThis > 0) {
             WaitAicStage7Done();
-            DrainPackWuToGm(last.base, last.nThis);
+            DrainPackWuToGm(prev.base, prev.nThis);
         }
         // Every slot retains one free credit, including never-used tail slots.
         for (int64_t t = 0; t < kTasksPerRound; ++t) {
@@ -695,13 +691,12 @@ public:
         SetFlag<HardEvent::FIX_M>(0);
         SetFlag<HardEvent::FIX_M>(1);
         SetFlag<HardEvent::FIX_MTE1>(0);
-        const int64_t packSize = TasksPerPack();
-        for (int64_t t = 0; t < packSize; ++t) {
+        for (int64_t t = 0; t < kTasksPerRound; ++t) {
             NotifyAivStage4Done(t);
         }
-        const int64_t nPacks = PackCount();
-        for (int64_t pack = coreIdx; pack < nPacks; pack += numCore) {
-            const PackWalk cur = MakePackWalk(pack, packSize);
+        const TaskRange range = CoreTaskRange();
+        for (int64_t base = range.begin; base < range.end;) {
+            const PackWalk cur = MakePackWalk(base, range.end);
             WaitFlag<HardEvent::FIX_MTE1>(0);
             for (int64_t t = 0; t < cur.nThis; ++t) {
                 if (!OwnsHk(PackWorkId(cur.base, cur.nThis, t) % HV, t)) {
@@ -748,6 +743,7 @@ public:
             }
             NotifyAivStage7Done();
             SetFlag<HardEvent::FIX_MTE1>(0);
+            base += cur.nThis;
         }
         WaitFlag<HardEvent::FIX_MTE1>(0);
         for (uint16_t bank = 0; bank < 2; ++bank) {
