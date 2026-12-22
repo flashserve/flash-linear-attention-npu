@@ -32,7 +32,7 @@ PAGE_DTYPES = (
 @torch.no_grad()
 def golden(conv_layers, state_layers, correction_layers, normalized_key_layers,
            decay_layers, state_indices, commit_lens, final_state_indices,
-           state_commit_lens=None, boundary_commit_lens=None,
+           boundary_commit_lens=None,
            boundary_state_indices=None, boundary_recovery_lens=None,
            *, align_mode=False, null_block_id=-1):
     """CPU reference for the layered, strided in-place updates."""
@@ -58,7 +58,7 @@ def golden(conv_layers, state_layers, correction_layers, normalized_key_layers,
         raise ValueError("Incompatible page dimensions")
     vectors = [state_indices, commit_lens, final_state_indices]
     if align_mode:
-        vectors.extend([state_commit_lens, boundary_commit_lens,
+        vectors.extend([boundary_commit_lens,
               boundary_state_indices, boundary_recovery_lens])
     if any(x is None or x.device.type != "cpu" or x.dtype != torch.int32
            or x.shape != (batch,) for x in vectors):
@@ -72,13 +72,13 @@ def golden(conv_layers, state_layers, correction_layers, normalized_key_layers,
             raise ValueError("Invalid active commit row")
         boundary, cut = None, 0
         if align_mode:
-            ordinary, aligned, index, length = (int(x[b]) for x in vectors[3:])
-            if (ordinary, aligned) == (0, steps):
+            aligned, index, length = (int(x[b]) for x in vectors[3:])
+            if aligned == steps:
                 if not (null_block_id < index < blocks and index >= 0 and 1 <= length <= steps
                         and (index != dst or length == steps)):
                     raise ValueError("Invalid boundary snapshot")
                 boundary, cut = index, length
-            elif (ordinary, aligned) != (steps, 0):
+            elif aligned != 0:
                 raise ValueError("Invalid ordinary/boundary length partition")
         plan.append((b, src, steps, dst, boundary, cut))
     for conv, state, correction, key, decay in zip(*groups):
@@ -182,8 +182,7 @@ def make_inputs(device, dtype, slots, aligned, conv_dtype, *, layout=None, strid
     lengths = [slots, min(2, slots), min(1, slots), 0, min(1, slots)]
     plan = [vector([6, 2, 4, 7, 0]), vector(lengths), vector([7, 3, 4, 2, 1])]
     if aligned:
-        plan.extend((vector([0, 0, lengths[2], 0, lengths[4]]),
-                     vector([lengths[0], lengths[1], 0, 0, 0]),
+        plan.extend((vector([lengths[0], lengths[1], 0, 0, 0]),
                      vector([6, 3, 0, 0, 0]),
                      vector([min(9, slots), lengths[1], 0, 0, 0])))
     written = set() if slots == 0 else ({3, 4, 6, 7} if aligned else {3, 4, 7})
@@ -271,7 +270,7 @@ def model_inputs(kind, state_dtype, conv_dtype, device):
     plan = [rows, lengths, rows.clone()]
     if boundary:
         indices = torch.where(lengths > 0, rows + batch, -1)
-        plan.extend((torch.zeros_like(lengths), lengths.clone(), indices, (lengths + 1) // 2))
+        plan.extend((lengths.clone(), indices, (lengths + 1) // 2))
 
     def replicate(page):
         pool = empty_nd((LAYERS, *page.shape), page.dtype, device)

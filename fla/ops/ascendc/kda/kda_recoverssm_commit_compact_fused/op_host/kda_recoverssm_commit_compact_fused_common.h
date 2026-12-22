@@ -19,7 +19,6 @@ enum InputIndex : size_t {
     StateIndicesInput,
     CommitLensInput,
     FinalIndicesInput,
-    StateLensInput,
     BoundaryCommitInput,
     BoundaryIndicesInput,
     BoundaryLensInput,

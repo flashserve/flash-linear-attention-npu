@@ -16,7 +16,7 @@ using namespace KdaRecoverssm;
 template <uint32_t KERNEL_MODE>
 __global__ __aicore__ void kda_recoverssm_commit_compact_fused(
     GM_ADDR stateRef, GM_ADDR correctionRef, GM_ADDR convRef, GM_ADDR keyRef, GM_ADDR decayRef,
-    GM_ADDR stateIndices, GM_ADDR commitLens, GM_ADDR finalIndices, GM_ADDR stateLens, GM_ADDR boundaryCommit,
+    GM_ADDR stateIndices, GM_ADDR commitLens, GM_ADDR finalIndices, GM_ADDR boundaryCommit,
     GM_ADDR boundaryIndices, GM_ADDR boundaryLens, GM_ADDR stateOut, GM_ADDR convOut, GM_ADDR usrWorkspace, GM_ADDR tiling)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
@@ -38,12 +38,11 @@ __global__ __aicore__ void kda_recoverssm_commit_compact_fused(
     }
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 #if !defined(ASCENDC_CPU_DEBUG)
-    // Wave 1（<= 7 MSHR）：与 InitSocState + CommitKernel 构造并行预取请求元数据向量。
+    // Wave 1（<= 6 MSHR）：与 InitSocState + CommitKernel 构造并行预取请求元数据向量。
     dc_preload(reinterpret_cast<__gm__ uint64_t *>(commitLens), 0);
     dc_preload(reinterpret_cast<__gm__ uint64_t *>(stateIndices), 0);
     dc_preload(reinterpret_cast<__gm__ uint64_t *>(finalIndices), 0);
     if (data.alignMode != 0) {
-        dc_preload(reinterpret_cast<__gm__ uint64_t *>(stateLens), 0);
         dc_preload(reinterpret_cast<__gm__ uint64_t *>(boundaryCommit), 0);
         dc_preload(reinterpret_cast<__gm__ uint64_t *>(boundaryIndices), 0);
         dc_preload(reinterpret_cast<__gm__ uint64_t *>(boundaryLens), 0);
@@ -52,7 +51,7 @@ __global__ __aicore__ void kda_recoverssm_commit_compact_fused(
     InitSocState();
 #endif
     CommitKernel<KERNEL_MODE> op;
-    op.Init(data, stateRef, correctionRef, convRef, keyRef, decayRef, stateIndices, commitLens, finalIndices, stateLens, boundaryCommit,
+    op.Init(data, stateRef, correctionRef, convRef, keyRef, decayRef, stateIndices, commitLens, finalIndices, boundaryCommit,
             boundaryIndices, boundaryLens);
     op.Process();
 }

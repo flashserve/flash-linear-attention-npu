@@ -29,10 +29,8 @@ constexpr uint32_t A2CoefficientOffset = A2BankGroupPeriod / 2;
 constexpr uint32_t ConvUbBytes = 4096;
 constexpr uint32_t A2Fp32ConvUbBytes = 16384;
 constexpr uint32_t A2Bf16ConvUbBytes = 22528;
-constexpr uint32_t A2ConvUbBytes = A2Fp32ConvUbBytes;
 constexpr uint32_t A5Fp32ConvUbBytes = 28672;
 constexpr uint32_t A5Bf16ConvUbBytes = 57344;
-constexpr uint32_t A5ConvUbBytes = A5Fp32ConvUbBytes;
 constexpr uint32_t UbGuard = 2048;
 // 向量 Cast 的 BF16 输入至少占用一个对齐块。
 constexpr uint32_t CastGuardBytes = CopyBlockBytes;
@@ -68,7 +66,6 @@ constexpr uint32_t A5StateSlots = 2;
 constexpr uint32_t A5FinalSlots = 2;
 constexpr uint32_t A5InputSlots = 2;
 constexpr uint32_t A5BndSlots = 2;
-constexpr uint32_t A5Fp32BndSlots = A5BndSlots;
 
 // 计算输入和工作状态双缓冲、终态输出双缓冲、快照、卷积暂存区及 A2/A3 临时区的 UB 用量。
 constexpr uint32_t CommitUbBytes(bool a5, bool bf16, uint64_t slots)
@@ -110,7 +107,7 @@ struct PageStrides {
     uint64_t decay[PageRank];
 };
 constexpr uint64_t WorkspaceLimit = 200ULL * 1024 * 1024;
-constexpr uint32_t PlanVectors = 7;
+constexpr uint32_t PlanVectors = 6;
 struct CommitTiling {
     PageStrides stride;
     uint64_t layers, blocks, heads, requests, workCount, groups, valueHeadsPerKeyHead;
@@ -122,10 +119,13 @@ struct CommitTiling {
     uint32_t canBypassStateL2;
 };
 
-// 当估算总 State 搬运量（读+写）超过 L2 容量一半时关闭 State 的 L2 缓存，避免大工作集写分配与脏行驱逐；
-// 小工作集保留 L2 缓存以利用 L2 命中与写回缓冲。
+// 当状态行连续且估算总 State 搬运量（读+写）超过 L2 容量一半时关闭 State 的 L2 缓存，
+// 避免大工作集写分配与脏行驱逐；小工作集或非连续状态行保留 L2 缓存。
 inline bool ShouldBypassStateL2(const CommitTiling &tiling, bool bf16, uint64_t l2Bytes)
 {
+    if (tiling.stride.state[RowAxis] != KeyDim) {
+        return false;
+    }
     const uint64_t l2Threshold = l2Bytes / 2ULL;
     const uint64_t perHeadTraffic =
         static_cast<uint64_t>(ValueDim) * KeyDim * (bf16 ? sizeof(uint16_t) : sizeof(float)) *
