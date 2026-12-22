@@ -206,8 +206,7 @@ struct PrepareVec {
     }
 
     template <uint32_t Offset>
-    __aicore__ inline void StoreFactor(GM_ADDR rec,
-                                      LocalTensor<float> factor, uint32_t valid)
+    __aicore__ inline void ComputeFactor(LocalTensor<float> factor, uint32_t valid)
     {
         auto broadcast = Ub<float>(Broadcast, 256);
         auto tmp = Ub<float>(MatrixTmp, 4096);
@@ -230,8 +229,21 @@ struct PrepareVec {
         // 同块五次写回使用独立事件，避免前一次等待尚未消费时再次置位。
         constexpr event_t ready = static_cast<event_t>(Offset / QG);
         SetFlag<HardEvent::V_MTE3>(ready);
+    }
+
+    template <uint32_t Offset>
+    __aicore__ inline void WriteFactor(GM_ADDR rec)
+    {
+        constexpr event_t ready = static_cast<event_t>(Offset / QG);
         WaitFlag<HardEvent::V_MTE3>(ready);
-        DataCopy(Gm<bfloat16_t>(rec + Offset), output, 4096);
+        DataCopy(Gm<bfloat16_t>(rec + Offset), Ub<bfloat16_t>(FactorOut + Offset, 4096), 4096);
+    }
+
+    template <uint32_t Offset>
+    __aicore__ inline void StoreFactor(GM_ADDR rec, LocalTensor<float> factor, uint32_t valid)
+    {
+        ComputeFactor<Offset>(factor, valid);
+        WriteFactor<Offset>(rec);
     }
 
     // 满 32 行时，系数起点和更新行数在编译期固定。主元依赖和屏障仍逐行保留。
@@ -348,28 +360,34 @@ struct PrepareVec {
         PipeBarrier<PIPE_V>();
         Muls(Ub<float>(Factor, 32), Ub<float>(Factor, 32), -1.0f, 32);
         PipeBarrier<PIPE_V>();
-        if constexpr (Pair) {
-            // 五级前缀和及门控向量仅依赖本块输入，尚未访问新槽。必须先发布旧解才能等下一代槽，也避免任何新记录写入。
-            FinishSolve();
-            if (j.epoch > 1) Wait(j.flag + 2 * LINE, j.epoch - 1);
-        }
-        Fence<HardEvent::V_S>();
-        const float lastG = valid == 0 ? 0.0f : Ub<float>(G, 32).GetValue(valid - 1);
-        const float lastExp = valid == 0 ? 1.0f : Ub<float>(ExpG, 32).GetValue(valid - 1);
-        Fence<HardEvent::S_V>();
+        // 最后有效行保留 8 个同值 FP32。最后一级前缀已读完 GPad，可复用到 γ 输出完成。
+        const uint32_t last = valid == 0 ? 0 : valid - 1;
+        auto expRows = Ub<float>(GPad, 256);
+        auto gRows = Ub<float>(Broadcast, 256);
+        Brcb(expRows, Ub<float>(ExpG, 32), 4, {1, 8});
+        Brcb(gRows, Ub<float>(G, 32), 4, {1, 8});
+        PipeBarrier<PIPE_V>();
         // 保持单 token 块的单位相对衰减。
         if (valid <= 1) Duplicate(Ub<float>(Residual, 32), 1.0f, 32);
         else {
             Muls(Ub<float>(Residual, 32), Ub<float>(G, 32), -1.0f, 32);
             PipeBarrier<PIPE_V>();
-            Adds(Ub<float>(Residual, 32), Ub<float>(Residual, 32), lastG, 32);
+            Add(Ub<float>(Residual, 32), Ub<float>(Residual, 32), gRows[last * 8],
+                uint64_t{32}, uint8_t{1}, {1, 1, 0, 4, 4, 0});
             PipeBarrier<PIPE_V>();
             Exp(Ub<float>(Residual, 32), Ub<float>(Residual, 32), 32);
         }
         PipeBarrier<PIPE_V>();
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
         if (!hit) CastMatrix(Input, KFloat);
-        StoreFactor<NEGK>(j.rec, Ub<float>(Factor, 32), valid);
+        // MTE2 只从用户输入搬入，NEGK 输出与待发布的解分开。
+        ComputeFactor<NEGK>(Ub<float>(Factor, 32), valid);
+        if constexpr (Pair) {
+            // 上面的本块工作只用输入和独立 UB。先发布旧解，再等槽和写入新记录。
+            FinishSolve();
+            if (j.epoch > 1) Wait(j.flag + 2 * LINE, j.epoch - 1);
+        }
+        WriteFactor<NEGK>(j.rec);
         StoreFactor<KRES>(j.rec, Ub<float>(Residual, 32), valid);
         CastMatrix(VInput);
         StoreFactor<VB>(j.rec, Ub<float>(Beta, 32), valid);
@@ -377,7 +395,8 @@ struct PrepareVec {
         PipeBarrier<PIPE_V>();
         if (!hit) CastMatrix(QInput, QFloat);
         StoreFactor<QG>(j.rec, Ub<float>(Factor, 32), valid);
-        Muls(Ub<float>(MatrixTmp, 256), Ub<float>(GammaEye, 256), lastExp, 256);
+        Mul(Ub<float>(MatrixTmp, 256), Ub<float>(GammaEye, 256), expRows[last * 8],
+            uint64_t{64}, uint8_t{4}, {1, 1, 0, 8, 8, 0});
         PipeBarrier<PIPE_V>();
         auto gamma = Ub<bfloat16_t>(FactorOut + GAMMA, 256);
         Cast(gamma, Ub<float>(MatrixTmp, 256), RoundMode::CAST_RINT, 256);
