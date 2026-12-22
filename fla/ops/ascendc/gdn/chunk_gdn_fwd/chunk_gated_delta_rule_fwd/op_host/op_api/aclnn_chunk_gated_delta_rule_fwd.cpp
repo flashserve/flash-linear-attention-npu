@@ -1552,15 +1552,40 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
                         OP_NAME, "fusedResult", "fused kernel returned a null output"),
                     return static_cast<aclnnStatus>(169104));
 
-        // Keep the existing view-copy semantics for sliced output tensors.
-        const auto finish = [&](const aclTensor *src, const aclTensor *dst) {
-            return src == dst || dst == nullptr || ViewCopyIfPresent(src, dst, executorPtr) == ACLNN_SUCCESS;
-        };
-        if (!finish(a, params.aOutOptional) || !finish(h, params.hOutOptional) ||
-            !finish(qHat, params.qHatOutOptional) || !finish(kHat, params.kHatOutOptional) ||
-            !finish(qRstd, params.qRstdOutOptional) || !finish(kRstd, params.kRstdOutOptional)) {
-            return ACLNN_ERR_INNER_NULLPTR;
+        if (params.qHatOutOptional != nullptr && qHat != params.qHatOutOptional) {
+            OP_CHECK_IF(ViewCopyIfPresent(qHat, params.qHatOutOptional, executorPtr) != ACLNN_SUCCESS,
+                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                            OP_NAME, "qHatOutOptional", "output tensor conversion failed"),
+                        return ACLNN_ERR_INNER_NULLPTR);
         }
+        if (params.kHatOutOptional != nullptr && kHat != params.kHatOutOptional) {
+            OP_CHECK_IF(ViewCopyIfPresent(kHat, params.kHatOutOptional, executorPtr) != ACLNN_SUCCESS,
+                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                            OP_NAME, "kHatOutOptional", "output tensor conversion failed"),
+                        return ACLNN_ERR_INNER_NULLPTR);
+        }
+        if (params.qRstdOutOptional != nullptr && qRstd != params.qRstdOutOptional) {
+            OP_CHECK_IF(ViewCopyIfPresent(qRstd, params.qRstdOutOptional, executorPtr) != ACLNN_SUCCESS,
+                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                            OP_NAME, "qRstdOutOptional", "output tensor conversion failed"),
+                        return ACLNN_ERR_INNER_NULLPTR);
+        }
+        if (params.kRstdOutOptional != nullptr && kRstd != params.kRstdOutOptional) {
+            OP_CHECK_IF(ViewCopyIfPresent(kRstd, params.kRstdOutOptional, executorPtr) != ACLNN_SUCCESS,
+                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                            OP_NAME, "kRstdOutOptional", "output tensor conversion failed"),
+                        return ACLNN_ERR_INNER_NULLPTR);
+        }
+        OP_CHECK_IF(a != params.aOutOptional &&
+                        ViewCopyIfPresent(a, params.aOutOptional, executorPtr) != ACLNN_SUCCESS,
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "aOutOptional", "output tensor conversion failed"),
+                    return ACLNN_ERR_INNER_NULLPTR);
+        OP_CHECK_IF(h != params.hOutOptional &&
+                        ViewCopyIfPresent(h, params.hOutOptional, executorPtr) != ACLNN_SUCCESS,
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "hOutOptional", "output tensor conversion failed"),
+                    return ACLNN_ERR_INNER_NULLPTR);
         if (params.gCumsumOutOptional != nullptr) {
             const aclTensor *gCumsumBth = TransposeContiguous(gCumsumBht, {0, 2, 1}, executorPtr);
             OP_CHECK_IF(ViewCopyIfPresent(gCumsumBth, params.gCumsumOutOptional, executorPtr) != ACLNN_SUCCESS,
