@@ -76,6 +76,10 @@ struct ChunkGatedDeltaRuleBwdFinalizeTilingData {
 
     // chunk 调度信息。逻辑任务是 (chunk, headGroup)，不按行拆分 head。
     // isVariable 在运行时选择定长或变长 offset 计算，不进入 TilingKey。
+    // Dense: chunks per sequence. Varlen: 0=generic, >0=canonical
+    // equal-length sequences, -1=canonical aligned packed chunks.
+    // <=-2 packs up to three 20-bit prefix lengths for <=4 canonical sequences;
+    // the final sequence length is T minus the decoded prefix lengths.
     int64_t chunkNumForT;
     int64_t totalChunkNum;
     int64_t taskNum;
@@ -83,6 +87,7 @@ struct ChunkGatedDeltaRuleBwdFinalizeTilingData {
     int64_t isVariable;
     int64_t stateVFirst;
 
+    // Split G=2..4 may use taskGroupSize=1 and headGroupNum=HV.
     // G<=3: taskGroupSize 是不超过 3 的 GVA 整数倍，组内 HK 完整。
     // G>=4: 每个任务承包一个 HK，taskGroupSize=3 是物理窗口宽度。
     // headGroupNum 是每个 chunk 的 HV 方向逻辑任务数。
