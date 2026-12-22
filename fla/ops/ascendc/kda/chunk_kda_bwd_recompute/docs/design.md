@@ -126,7 +126,10 @@ AIC 消费当前页时填写下一页。尾 chunk 按有效行数读写，公开
 | ready | 6 (+16×slot) | AIV → AIC | 当前 slot 的 `kbg/vb` 已在 L1 |
 | free | 7 (+16×slot) | AIC → AIV | Cube 已消费，AIV 可覆盖该 slot |
 
-核内 HardEvent 覆盖 MTE2↔V、MTE3↔MTE2、MTE1↔MTE2、M↔MTE1、FIX↔M。
+核内 HardEvent 覆盖 MTE2↔V、MTE2↔S、MTE3↔MTE2、MTE1↔MTE2、M↔MTE1、FIX↔M。
+`A_log` 在 kernel 入口一次性 GM→UB：快路径 VF 和 fallback Vector 计算等
+`MTE2_V`；fallback 用 Scalar `GetValue` 读取同一 UB 前再等 `MTE2_S`。
+`hasALog=false` 时不搬 `A_log`，也不发这两次等待。
 空任务区间的核不发 flag。
 
 ## Host / 属性透传
