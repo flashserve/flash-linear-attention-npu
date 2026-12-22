@@ -229,13 +229,25 @@ struct Plan {
         if (cid >= bonus && offset >= full - states) return chain + states + bonus;
         return chain + states;
     }
+    // 仅旋转完整轮内等宽供给的后缀。轮首偏两个头时，使每四条相邻流从同一 K 头内起步。
+    // Advance 和记录槽仍按逻辑编号前进，绑定输入和状态时统一映射为物理链。
+    __aicore__ inline uint64_t HeadChain(uint64_t logical, uint32_t cid) const
+    {
+        if (scores == (total + 4) / 5 || (ratio & 3U) != 0) return logical;
+        const uint32_t first = 2 * ((2 * total) % (states / 2));
+        const uint64_t wave = logical - cid;
+        if (cid < first || (first & 3U) != 0 || (wave & 3U) != 2 || wave + states > chains)
+            return logical;
+        return cid + 2 < states ? logical + 2 : logical - (states - first - 2);
+    }
     template<class Op, bool Vector>
     __aicore__ inline void Process(Op &kernel, uint32_t cid, uint32_t start, uint32_t stride)
     {
         kernel.Init();
         uint32_t serial = 0;
         for (uint64_t ch = cid; ch < chains; ch = Advance(ch, cid)) {
-            uint32_t s = ch / hv, head = ch % hv;
+            const uint64_t real = HeadChain(ch, cid);
+            uint32_t s = real / hv, head = real % hv;
             uint32_t begin = Begin(s), len = Length(s), chunks = (len + 31) / 32;
             for (uint32_t c = start; c < chunks; c += stride) {
                 Job j{};
@@ -268,8 +280,9 @@ struct Plan {
     {
         while (x.pos >= x.end) {
             if (x.chain >= chains) return false;
-            x.seq = x.chain / hv;
-            x.head = x.chain % hv;
+            const uint64_t real = HeadChain(x.chain, x.cid);
+            x.seq = real / hv;
+            x.head = real % hv;
             x.start = Begin(x.seq);
             x.len = Length(x.seq);
             x.first = x.end;
@@ -295,12 +308,52 @@ struct Plan {
         return AscendC::ReadGmBypassDCache<int32_t>(
             reinterpret_cast<__gm__ int32_t *>(j.scoreFlag)) >= 1;
     }
+    // 两个相邻流对共用同一批 Vector。每条流仍有独立的序号、代次和解通知。
+    __aicore__ inline void ProcessFour(PrepareVec &kernel, uint32_t basePair,
+                                       uint32_t lane, uint32_t width)
+    {
+        StreamCursor x[4]{};
+        uint32_t live = 0;
+        for (uint32_t i = 0; i < 4; ++i) {
+            x[i].chain = x[i].cid = basePair * 2 + i;
+            x[i].pos = lane;
+            x[i].step = width;
+            if (NextBlock(x[i])) live |= 1U << i;
+        }
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(static_cast<event_t>(0));
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(static_cast<event_t>(0));
+        // 从不同流启动，按轮转次序只取可写槽，不为命中等待另一条流。
+        uint32_t next = (lane & 1U) * 2U;
+        while (live != 0) {
+            uint32_t i = next;
+            while ((live & (1U << i)) == 0 || !SlotReady(x[i].job)) {
+                i = (i + 1U) & 3U;
+                if (i == next) {
+                    kernel.FinishSolve();
+                }
+            }
+            next = (i + 1U) & 3U;
+            kernel.Run<true>(x[i].job);
+            if (!NextBlock(x[i])) live &= ~(1U << i);
+        }
+        kernel.FinishSolve();
+    }
+
     __aicore__ inline void ProcessPair(PrepareVec &kernel, uint32_t id)
     {
         kernel.Init(hv);
         const uint32_t pairs = states / 2;
         const uint32_t cid = id % pairs;
         const uint32_t lane = id / pairs;
+        // 只对能容纳四个同源头的任务、完整相邻两对、同宽且总宽不超过记录深度的组扩展。
+        const uint32_t first = cid & ~1U;
+        const uint32_t producers = 2 * total;
+        const uint32_t width = (producers + pairs - 1 - first) / pairs;
+        if (ratio >= 4 && first + 1 < pairs && width * 2 <= DEPTH &&
+            width == (producers + pairs - 2 - first) / pairs) {
+            ProcessFour(kernel, first, lane * 2 + (cid & 1U), width * 2);
+            return;
+        }
         StreamCursor a{}, b{};
         a.chain = a.cid = 2 * cid;
         b.chain = b.cid = a.cid + 1;
