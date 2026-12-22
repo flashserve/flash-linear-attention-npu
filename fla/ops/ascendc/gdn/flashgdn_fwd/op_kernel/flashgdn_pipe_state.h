@@ -7,7 +7,7 @@ namespace FlashGdn::Stream32 {
 #if defined(__DAV_C220_CUBE__)
 
 struct StateCube {
-    // L1（KiB）：K-/Q/Kres 0/8/16，A/Attn/I 24/26/28，
+    // L1（KiB）：K-/Q/V 合用 [0,24)，A/Attn 合用 [24,28)，I 28，Kres 52，
     // Corr/Vnew 32/40，Gamma 48，H 双槽 80/112，最高 144。
     // L0A 最高 64 KiB，L0B 最高 48.5 KiB；L0C 的 H 为 [64,128) KiB。
     static constexpr uint32_t KB = 1024;
@@ -40,12 +40,12 @@ struct StateCube {
     }
 
     // NZ [K/16,M/16,16,16] -> L0A [M/16,K/16,16,16]。
-    template<uint32_t Rows, uint32_t Inner>
+    template<uint32_t Rows, uint32_t Inner, uint32_t Leading = Rows>
     __aicore__ inline void Left(uint32_t dstBytes, uint32_t srcBytes)
     {
         AscendC::LoadData2DParams p{};
         p.repeatTimes = Inner / 16;
-        p.srcStride = Rows / 16;
+        p.srcStride = Leading / 16;
         p.dstGap = 0;
         p.ifTranspose = false;
         for (uint32_t row = 0; row < Rows / 16; ++row) {
@@ -54,12 +54,12 @@ struct StateCube {
         }
     }
 
-    template<uint32_t Inner, uint32_t Cols>
+    template<uint32_t Inner, uint32_t Cols, uint32_t Leading = Inner>
     __aicore__ inline void Right(uint32_t dstBytes, uint32_t srcBytes)
     {
         AscendC::LoadData2DParams p{};
         p.repeatTimes = Cols / 16;
-        p.srcStride = Inner / 16;
+        p.srcStride = Leading / 16;
         p.dstGap = 0;
         p.ifTranspose = true;
         for (uint32_t k = 0; k < Inner / 16; ++k) {
@@ -105,19 +105,18 @@ struct StateCube {
             ReadNd<32, 32>(28 * KB, j.eye);
         }
         if (j.first) ReadNd<128, 128>(oldH, j.seed);
-        ReadNd<32, 128>(0, j.rec);
-        ReadNd<32, 128>(8 * KB, j.rec + 8192);
-        ReadNd<32, 128>(32 * KB, j.rec + 16384);
+        // 三份 32×128 在 GM 连续，视为一个 96×128，NZ 每列六个块。
+        ReadNd<96, 128>(0, j.rec);
         Fence<AscendC::HardEvent::MTE2_MTE1>();
         if (!constantsLoaded) {
             Left<32, 32>(28 * KB, 28 * KB);
             constantsLoaded = true;
         }
-        Left<32, 128>(0, 0);
-        Left<32, 128>(8 * KB, 8 * KB);
+        Left<32, 128, 96>(0, 0);
+        Left<32, 128, 96>(8 * KB, 1 * KB);
         // 链首由本块加载种子。链内的 H 已由前一块发起装载，与本批其余 L0 操作数共同交接。
         if (j.first) Right<128, 128>(0, oldH);
-        Right<32, 128>(32 * KB, 32 * KB);
+        Right<32, 128, 96>(32 * KB, 2 * KB);
         Fence<AscendC::HardEvent::MTE1_M>();
 
         // L0A 高 32 KiB 已交接，旧 H 已就绪。预装与 Corr 的计算和写回重叠。
@@ -150,10 +149,10 @@ struct StateCube {
         Multiply(64 * KB, 32 * KB, 48 * KB, 1024, 16, true, 16);
 
         WaitSolve(j);
-        ReadNd<32, 128>(16 * KB, j.rec + 24576);
-        ReadNd<32, 32>(24 * KB, j.rec + 36864);
-        ReadNd<32, 32>(26 * KB, j.rec + 38912);
-        // 本代槽内最后一次读取已下发，确认只在三笔读取都完成后生效。
+        // KRES 不能在首批读取。解和注意力仍按原顺序连续存放。
+        ReadNd<32, 128>(52 * KB, j.rec + 24576);
+        ReadNd<64, 32>(24 * KB, j.rec + 36864);
+        // 本代槽内最后一次读取已下发，确认只在两笔读取都完成后生效。
         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(static_cast<event_t>(0));
         Fence<AscendC::HardEvent::MTE2_MTE1>();
         AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE2>(static_cast<event_t>(0));
@@ -163,9 +162,8 @@ struct StateCube {
         transpose.srcStride = 1;
         transpose.dstGap = 0;
         transpose.ifTranspose = true;
-        AscendC::LoadData(a[16 * KB / 2], l1[16 * KB / 2], transpose);
-        Left<32, 32>(24 * KB, 24 * KB);
-        Left<32, 32>(26 * KB, 26 * KB);
+        AscendC::LoadData(a[16 * KB / 2], l1[52 * KB / 2], transpose);
+        Left<64, 32>(24 * KB, 24 * KB);
         Right<32, 128>(32 * KB, 32 * KB);
         Fence<AscendC::HardEvent::MTE1_M>();
         Fence<AscendC::HardEvent::FIX_M>();
@@ -211,7 +209,7 @@ struct StateCube {
             Fence<AscendC::HardEvent::FIX_S>();
         } else {
             // 上面 X 写回后的 FIX_MTE2 已隔开低位 L1。下一块的 K/Q/V 在
-            // [0,16) 和 [32,40) KiB，可与 [80,144) KiB 的 H 和 GM 输出写回重叠。
+            // [0,24) KiB，可与 [80,144) KiB 的 H 和 GM 输出写回重叠。
             // M 读完才允许 MTE1 复用 L0A/B，FIX 取完输出才允许 M 覆盖 L0C。
             Fence<AscendC::HardEvent::M_MTE1>();
             // 上一轮 MMAD 释放 L0B，FIX 交出新 H。只在同链内跨块，O 的 FIX 不读 H。
