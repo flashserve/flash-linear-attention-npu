@@ -19,20 +19,29 @@
 
 // UB budget shared by host tiling and kernel buffer layout. The slot counts
 // here drive both the host byte-per-element estimate and the kernel layout.
+// An arch implementation header may predefine the slot macros before including
+// this file; without one the legacy arch32 layout applies.
 inline constexpr int32_t kMaxWidth = 4;
 inline constexpr int32_t kElemBytes = 2;
 inline constexpr int32_t kRingSlotCnt = 5;
+#ifndef CAUSAL_CONV1D_OUT_SLOT_CNT
+#define CAUSAL_CONV1D_OUT_SLOT_CNT 2
+#endif
+#ifndef CAUSAL_CONV1D_CALC_SLOT_EXTRA
+#define CAUSAL_CONV1D_CALC_SLOT_EXTRA 4
+#endif
+#ifndef CAUSAL_CONV1D_FN_STATE2_IN_CURR
+#define CAUSAL_CONV1D_FN_STATE2_IN_CURR 0
+#endif
 // RegBase archs spend the dead currF float slot on two more output slots so a
 // token pair writes a ping-pong buffer while MTE3 drains; the measured deeper
 // input prefetch variant (3 pair buffers, 2 out slots) regressed 16-33%, see
 // docs/fn-hotloop-perf.md. Arch32 keeps the legacy 2-slot/currF layout.
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
-inline constexpr int32_t kOutSlotCnt = 4;
-inline constexpr int32_t kCalcSlotCnt = kMaxWidth + 3;
-#else
-inline constexpr int32_t kOutSlotCnt = 2;
-inline constexpr int32_t kCalcSlotCnt = kMaxWidth + 4;
-#endif
+inline constexpr int32_t kOutSlotCnt = CAUSAL_CONV1D_OUT_SLOT_CNT;
+inline constexpr int32_t kCalcSlotCnt = kMaxWidth + CAUSAL_CONV1D_CALC_SLOT_EXTRA;
+// Arch implementations that keep bias in biasF and the state2 recurrence in
+// currF set this flag; otherwise state2 aliases onto biasF.
+inline constexpr bool kFnState2InCurrSlot = (CAUSAL_CONV1D_FN_STATE2_IN_CURR != 0);
 inline constexpr int32_t kBytesPerElem = kRingSlotCnt * kElemBytes + kOutSlotCnt * kElemBytes +
                                          kCalcSlotCnt * static_cast<int32_t>(sizeof(float));
 // Compile-time update tile stride tiers. The update hot path keeps

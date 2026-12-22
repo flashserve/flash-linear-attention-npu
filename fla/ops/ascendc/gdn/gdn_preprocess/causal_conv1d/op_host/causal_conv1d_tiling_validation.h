@@ -23,6 +23,8 @@
 #include "platform/platform_info.h"
 #include "platform/platform_infos_def.h"
 #include "platform/soc_spec.h"
+#include "tiling/platform/platform_ascendc.h"
+#include "arch92/causal_conv1d_tiling_arch_sel.h"
 #include "causal_conv1d_tiling_utils.h"
 #include "../op_kernel/causal_conv1d_tiling_data.h"
 #include <string>
@@ -54,8 +56,7 @@ inline ge::graphStatus GetPlatformInfo(gert::TilingContext *context, uint64_t &u
             "platform must report non-zero UB size for causal_conv1d");
         return ge::GRAPH_FAILED;
     }
-    const NpuArch npuArch = ascendcPlatform.GetCurNpuArch();
-    isRegbase = (npuArch == NpuArch::DAV_3510 || npuArch == NpuArch::DAV_9201);
+    isRegbase = CausalConv1dArch::IsRegbaseArch(ascendcPlatform.GetCurNpuArch());
     libApiWorkspaceSize = static_cast<uint64_t>(ascendcPlatform.GetLibApiWorkSpaceSize());
     return ge::GRAPH_SUCCESS;
 }

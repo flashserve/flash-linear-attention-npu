@@ -45,7 +45,7 @@ public:
         this->numAcceptedTokensGm.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(numAcceptedTokens));
         this->numAcceptedTokensI32Gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(numAcceptedTokens));
         this->yGm.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(y));
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
+#if defined(CAUSAL_CONV1D_USE_REGBASE)
         this->pipe.InitBuffer(this->inBuf, kTotalRows * this->TileStep() * sizeof(T));
         AllocUpdateEvents();
 #else
@@ -66,7 +66,7 @@ public:
             return;
         }
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
+#if defined(CAUSAL_CONV1D_USE_REGBASE)
         ProcessUpdateRegbase();
 #else
         this->ProcessDefault();
@@ -84,7 +84,7 @@ private:
     static constexpr int32_t kTotalRows = kOutRow0 + kWinTokens;
     static constexpr int32_t kSpecKeepRows = kMaxWidth - 2;
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
+#if defined(CAUSAL_CONV1D_USE_REGBASE)
     TEventID updateMte2ToVEvent_;
     TEventID updateVToMte2Event_;
     TEventID updateMte2ToMte3Event_;
@@ -115,7 +115,7 @@ private:
 
     __aicore__ inline void ReleaseTaskResources()
     {
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
+#if defined(CAUSAL_CONV1D_USE_REGBASE)
         ReleaseUpdateEvents();
 #else
         this->ReleaseEvents();
@@ -127,7 +127,7 @@ private:
         return this->inBuf.template Get<T>()[row * this->TileStep()];
     }
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
+#if defined(CAUSAL_CONV1D_USE_REGBASE)
     // 2D row copy with a per-row fallback when a row gap is not expressible in
     // 32B blocks (x row stride is a runtime view stride).
     __aicore__ inline void CopyRowsGmToUb(LocalTensor<T> dst, GlobalTensor<T> src, int64_t srcOffset, int32_t rows,
@@ -170,6 +170,14 @@ private:
         }
     }
 
+#if defined(CAUSAL_CONV1D_UPDATE_ARCH)
+    __aicore__ inline void ShiftUpdateHistoryFromPreviousWindow(int32_t baseDim)
+    {
+        CausalConv1dArch::ShiftUpdateHistoryFromPreviousWindow(Row(kWindowRow0), this->tilingData_, baseDim,
+                                                              this->TileStep(), kWinTokens);
+    }
+#endif
+
     __aicore__ inline void LoadUpdateWeightsAndBias(int32_t channelStart, int32_t baseDim)
     {
         const int32_t dim = static_cast<int32_t>(this->tilingData_->dim);
@@ -201,13 +209,21 @@ private:
                            this->tilingData_->xTokenStride, baseDim);
             return;
         }
-        // Window k>0 re-reads its history rows from x so the region stays one
-        // contiguous run: row histRow0+r holds token winStart-histCount+r.
+#if defined(CAUSAL_CONV1D_UPDATE_ARCH)
+        ShiftUpdateHistoryFromPreviousWindow(baseDim);
+        SetFlag<HardEvent::V_MTE2>(updateVToMte2Event_);
+        WaitFlag<HardEvent::V_MTE2>(updateVToMte2Event_);
+        const int64_t xOffset =
+            this->XRowOffset(static_cast<int64_t>(start) + winStart, this->tilingData_->xTokenStride) + channelStart;
+        CopyRowsGmToUb(region[kHistRows * this->TileStep()], this->xGm, xOffset, winLen,
+                       this->tilingData_->xTokenStride, baseDim);
+#else
         const int64_t xOffset = this->XRowOffset(static_cast<int64_t>(start) + winStart - histCount,
                                                  this->tilingData_->xTokenStride) +
                                 channelStart;
         CopyRowsGmToUb(region[histRow0 * this->TileStep()], this->xGm, xOffset, winLen + histCount,
                        this->tilingData_->xTokenStride, baseDim);
+#endif
     }
 
     template <int32_t kWidth>

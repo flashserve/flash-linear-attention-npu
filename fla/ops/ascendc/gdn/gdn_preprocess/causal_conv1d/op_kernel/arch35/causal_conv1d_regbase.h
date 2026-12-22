@@ -15,6 +15,16 @@
 #ifndef CAUSAL_CONV1D_REGBASE_H
 #define CAUSAL_CONV1D_REGBASE_H
 
+// Arch selection consumed by the shared headers: this arch runs the RegBase FN
+// and UPDATE pipelines, keeps four output slots, and trims the calc buffer to
+// the tiles actually addressed (currF stays unbacked).
+#define CAUSAL_CONV1D_USE_REGBASE 1
+#define CAUSAL_CONV1D_OUT_SLOT_CNT 4
+#define CAUSAL_CONV1D_CALC_SLOT_EXTRA 3
+
+#include "kernel_operator.h"
+#include "../causal_conv1d_common.h"
+
 namespace NsCausalConv1d {
 
 using namespace AscendC;

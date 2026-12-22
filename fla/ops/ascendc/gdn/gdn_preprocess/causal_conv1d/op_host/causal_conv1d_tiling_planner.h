@@ -16,6 +16,7 @@
 #define CAUSAL_CONV1D_TILING_PLANNER_H
 
 #include "causal_conv1d_tiling_utils.h"
+#include "arch92/causal_conv1d_tiling_arch_sel.h"
 #include "../op_kernel/causal_conv1d_tiling_data.h"
 
 namespace optiling::causal_conv1d_host {
@@ -23,6 +24,16 @@ namespace optiling::causal_conv1d_host {
 using namespace Ops::Transformer::OpTiling;
 
 inline int64_t ComputeUbLimitedBaseDim(uint64_t ubSize);
+
+inline int64_t ComputeFnUbLimitedBaseDim(gert::TilingContext *context, uint64_t ubSize)
+{
+    const int32_t bytesPerElem = CausalConv1dArch::FnBudgetBytesPerElem(context);
+    if (ubSize <= static_cast<uint64_t>(FN_UB_RESERVED_BYTES) || bytesPerElem <= 0) {
+        return 0;
+    }
+    const int64_t budgetBytes = static_cast<int64_t>(ubSize) - FN_UB_RESERVED_BYTES;
+    return AlignDownInt64(budgetBytes / bytesPerElem, DIM_ALIGN_ELEMS);
+}
 
 // Widest update stride tier whose real UB footprint fits the platform budget.
 // RegBase UPDATE uses the row layout in kUpdateRegbaseFootprintBytes; arch32
@@ -180,7 +191,7 @@ inline DimTileChoice ChooseFnTokenDimCoSplitBaseDimChoice(gert::TilingContext *c
         return {};
     }
 
-    const int64_t ubLimitedBaseDim = ComputeUbLimitedBaseDim(ubSize);
+    const int64_t ubLimitedBaseDim = ComputeFnUbLimitedBaseDim(context, ubSize);
     if (ubLimitedBaseDim <= 0) {
         OP_LOGD(context, "FnDimCoSplit: UB budget is too small to form a valid baseDim.");
         return {};
@@ -320,8 +331,9 @@ inline FnHostPlan ChooseFnHostPlan(gert::TilingContext *context, const CausalCon
 
     // The per-core tile stride is sized from the platform UB capacity, so the
     // single-column fast path is available up to that dynamic limit instead of
-    // a fixed 4096.
-    const int64_t maxBaseDim = ComputeUbLimitedBaseDim(ubSize);
+    // a fixed 4096. The per-column byte cost comes from the arch hook because an
+    // arch may spend extra calc/output slots on the FN path.
+    const int64_t maxBaseDim = ComputeFnUbLimitedBaseDim(context, ubSize);
     if (maxBaseDim <= 0) {
         return plan;
     }
@@ -330,6 +342,7 @@ inline FnHostPlan ChooseFnHostPlan(gert::TilingContext *context, const CausalCon
         plan.baseDimChoice = ChooseFnTokenFirstBaseDimChoice(tiling.dim, maxBaseDim);
     } else {
         plan.baseDimChoice = ChooseFnTokenDimCoSplitBaseDimChoice(context, tiling.dim, ubSize, coreNum);
+        CausalConv1dArch::RefineFnBaseDimChoice(context, tiling, ubSize, coreNum, plan.baseDimChoice);
     }
 
     if (plan.baseDimChoice.baseDim <= 0 || plan.baseDimChoice.baseDimCnt <= 0) {
