@@ -29,7 +29,8 @@ using RowGroup = RegTensor<float>[RegisterRows];
 
 // statePool_（2 槽）专用于只读输入状态，finalPool_（2 槽）专用于终态输出，boundaryPool_（2 槽）专用于 boundary 快照；
 // 输入状态槽在 VF 结束后立刻通过 V_MTE2 释放，与 MTE3 写回完全解耦。
-// 外层按左右半行（half=0/1，各 64 列）分两轮、每轮 4 行寄存，保证 PUSH_PB 零溢出（WAIT_FLAGI.V.S=2）且零 UB 交换。
+// 外层将 (half=0/1, rowGroup=0..15) 合并为单层 32-tile 平铺循环（每轮 4 行 x 64 列寄存，顺序与 2x16 完全一致），
+// 内层仅保留 token 循环，保证 PUSH_PB 零溢出且减少嵌套循环开销。
 template <bool PackedInput, bool PackedOutput, bool Capture, bool HasSuffix, typename State>
 __simd_vf__ inline void UpdateStateBatch(__ubuf__ float *stateIn,
                                          __ubuf__ bfloat16_t *__restrict__ keyBf16,
@@ -37,7 +38,10 @@ __simd_vf__ inline void UpdateStateBatch(__ubuf__ float *stateIn,
                                          __ubuf__ float *__restrict__ correction, __ubuf__ State *__restrict__ snapshot,
                                          uint64_t packedMeta)
 {
-    constexpr uint16_t ranges = (Capture && HasSuffix) ? 2 : 1;
+    constexpr uint16_t RowGroups = A5Rows / RegisterRows;
+    constexpr uint16_t TotalTiles = 2 * RowGroups;
+    static_assert(RegisterRows == 4);
+    static_assert(RowGroups == 16);
     const int32_t outByteDelta = static_cast<int32_t>(static_cast<uint32_t>(packedMeta >> 32));
     auto *stateOut =
         reinterpret_cast<__ubuf__ float *>(reinterpret_cast<__ubuf__ uint8_t *>(stateIn) + outByteDelta);
@@ -45,76 +49,103 @@ __simd_vf__ inline void UpdateStateBatch(__ubuf__ float *stateIn,
     const uint16_t suffixCount = static_cast<uint16_t>((packedMeta >> 16) & 0xFFFFU);
     MaskReg mask = CreateMask<float, MaskPattern::ALL>();
 #pragma unroll 1
-    for (uint16_t half = 0; half < 2; ++half) {
-        const uint16_t colOff = half * Lanes;
+    for (uint16_t tile = 0; tile < TotalTiles; ++tile) {
+        const uint16_t row = (tile & (RowGroups - 1U)) * RegisterRows;
+        const uint16_t colOff = (tile >> 4) * Lanes;
+        RowGroup acc;
+        RegTensor<bfloat16_t> packed;
+#pragma unroll
+        for (uint16_t i = 0; i < RegisterRows; ++i) {
+            if constexpr (PackedInput) {
+                auto *inPtr = reinterpret_cast<__ubuf__ State *>(stateIn) + (row + i) * KeyDim + colOff;
+                LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(packed, inPtr);
+                Cast<float, bfloat16_t, ToFloat>(acc[i], packed, mask);
+            } else {
+                auto *inPtr = stateIn + (row + i) * A5StateRowFloats + colOff;
+                LoadAlign(acc[i], inPtr);
+            }
+        }
+        auto *__restrict__ gPtr = gateBf16 + colOff;
+        auto *__restrict__ kPtr = keyBf16 + colOff;
+        auto *__restrict__ cPtr = correction + row;
 #pragma unroll 1
-        for (uint16_t row = 0; row < A5Rows; row += RegisterRows) {
-            RowGroup acc;
-            RegTensor<bfloat16_t> packed;
+        for (uint16_t t = 0; t < prefixCount; ++t) {
+            RegTensor<bfloat16_t> p0;
+            RegTensor<bfloat16_t> p1;
+            RegTensor<float> gateVec;
+            RegTensor<float> keyVec;
+            RegTensor<float> factor;
+            LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(p0, gPtr);
+            LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(p1, kPtr);
+            Cast<float, bfloat16_t, ToFloat>(gateVec, p0, mask);
+            Cast<float, bfloat16_t, ToFloat>(keyVec, p1, mask);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(factor, cPtr + 0);
+            Mul(acc[0], acc[0], gateVec, mask);
+            MulAddDst(acc[0], factor, keyVec, mask);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(factor, cPtr + 1);
+            Mul(acc[1], acc[1], gateVec, mask);
+            MulAddDst(acc[1], factor, keyVec, mask);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(factor, cPtr + 2);
+            Mul(acc[2], acc[2], gateVec, mask);
+            MulAddDst(acc[2], factor, keyVec, mask);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(factor, cPtr + 3);
+            Mul(acc[3], acc[3], gateVec, mask);
+            MulAddDst(acc[3], factor, keyVec, mask);
+            gPtr += KeyDim;
+            kPtr += KeyDim;
+            cPtr += A5Rows;
+        }
+        if constexpr (Capture) {
 #pragma unroll
             for (uint16_t i = 0; i < RegisterRows; ++i) {
-                if constexpr (PackedInput) {
-                    auto *inPtr = reinterpret_cast<__ubuf__ State *>(stateIn) + (row + i) * KeyDim + colOff;
-                    LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(packed, inPtr);
-                    Cast<float, bfloat16_t, ToFloat>(acc[i], packed, mask);
+                if constexpr (std::is_same_v<State, float>) {
+                    auto *snapPtr = snapshot + (row + i) * A5StateRowFloats + colOff;
+                    StoreAlign(snapPtr, acc[i], mask);
                 } else {
-                    auto *inPtr = stateIn + (row + i) * A5StateRowFloats + colOff;
-                    LoadAlign(acc[i], inPtr);
+                    auto *snapPtr = snapshot + (row + i) * KeyDim + colOff;
+                    Cast<bfloat16_t, float, ToBf16>(packed, acc[i], mask);
+                    StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(snapPtr, packed, mask);
                 }
             }
-            auto *__restrict__ gPtr = gateBf16 + colOff;
-            auto *__restrict__ kPtr = keyBf16 + colOff;
-            auto *__restrict__ cPtr = correction + row;
-#pragma unroll
-            for (uint16_t range = 0; range < ranges; ++range) {
-                const uint16_t steps = range == 0 ? prefixCount : suffixCount;
+            if constexpr (HasSuffix) {
 #pragma unroll 1
-                for (uint16_t t = 0; t < steps; ++t) {
+                for (uint16_t t = 0; t < suffixCount; ++t) {
                     RegTensor<bfloat16_t> p0;
                     RegTensor<bfloat16_t> p1;
                     RegTensor<float> gateVec;
                     RegTensor<float> keyVec;
+                    RegTensor<float> factor;
                     LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(p0, gPtr);
                     LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(p1, kPtr);
                     Cast<float, bfloat16_t, ToFloat>(gateVec, p0, mask);
                     Cast<float, bfloat16_t, ToFloat>(keyVec, p1, mask);
-#pragma unroll
-                    for (uint16_t i = 0; i < RegisterRows; ++i) {
-                        RegTensor<float> factor;
-                        LoadAlign<float, LoadDist::DIST_BRC_B32>(factor, cPtr + i);
-                        Mul(acc[i], acc[i], gateVec, mask);
-                        MulAddDst(acc[i], factor, keyVec, mask);
-                    }
+                    LoadAlign<float, LoadDist::DIST_BRC_B32>(factor, cPtr + 0);
+                    Mul(acc[0], acc[0], gateVec, mask);
+                    MulAddDst(acc[0], factor, keyVec, mask);
+                    LoadAlign<float, LoadDist::DIST_BRC_B32>(factor, cPtr + 1);
+                    Mul(acc[1], acc[1], gateVec, mask);
+                    MulAddDst(acc[1], factor, keyVec, mask);
+                    LoadAlign<float, LoadDist::DIST_BRC_B32>(factor, cPtr + 2);
+                    Mul(acc[2], acc[2], gateVec, mask);
+                    MulAddDst(acc[2], factor, keyVec, mask);
+                    LoadAlign<float, LoadDist::DIST_BRC_B32>(factor, cPtr + 3);
+                    Mul(acc[3], acc[3], gateVec, mask);
+                    MulAddDst(acc[3], factor, keyVec, mask);
                     gPtr += KeyDim;
                     kPtr += KeyDim;
                     cPtr += A5Rows;
                 }
-                if constexpr (Capture) {
-                    if (range == 0) {
-#pragma unroll
-                        for (uint16_t i = 0; i < RegisterRows; ++i) {
-                            if constexpr (std::is_same_v<State, float>) {
-                                auto *snapPtr = snapshot + (row + i) * A5StateRowFloats + colOff;
-                                StoreAlign(snapPtr, acc[i], mask);
-                            } else {
-                                auto *snapPtr = snapshot + (row + i) * KeyDim + colOff;
-                                Cast<bfloat16_t, float, ToBf16>(packed, acc[i], mask);
-                                StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(snapPtr, packed, mask);
-                            }
-                        }
-                    }
-                }
             }
+        }
 #pragma unroll
-            for (uint16_t i = 0; i < RegisterRows; ++i) {
-                if constexpr (PackedOutput) {
-                    auto *outPtr = reinterpret_cast<__ubuf__ State *>(stateOut) + (row + i) * KeyDim + colOff;
-                    Cast<bfloat16_t, float, ToBf16>(packed, acc[i], mask);
-                    StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(outPtr, packed, mask);
-                } else {
-                    auto *outPtr = stateOut + (row + i) * A5StateRowFloats + colOff;
-                    StoreAlign(outPtr, acc[i], mask);
-                }
+        for (uint16_t i = 0; i < RegisterRows; ++i) {
+            if constexpr (PackedOutput) {
+                auto *outPtr = reinterpret_cast<__ubuf__ State *>(stateOut) + (row + i) * KeyDim + colOff;
+                Cast<bfloat16_t, float, ToBf16>(packed, acc[i], mask);
+                StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(outPtr, packed, mask);
+            } else {
+                auto *outPtr = stateOut + (row + i) * A5StateRowFloats + colOff;
+                StoreAlign(outPtr, acc[i], mask);
             }
         }
     }

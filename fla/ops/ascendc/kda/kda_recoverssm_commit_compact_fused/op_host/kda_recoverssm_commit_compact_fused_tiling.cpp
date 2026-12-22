@@ -103,6 +103,93 @@ ge::graphStatus CheckContiguousStrides(gert::TilingContext *context, size_t inpu
     return ge::GRAPH_SUCCESS;
 }
 
+// 统一校验单个动态 TensorList 的层数、层 0 与跨层描述符/dtype、维度秩与连续行优先步长。
+ge::graphStatus CheckTensorList(gert::TilingContext *context, size_t group, uint64_t &layers, size_t expectedRank)
+{
+    const auto *info = context->GetIrInputInstanceInfo(group);
+    if (!info) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), Names[group]);
+        return ge::GRAPH_FAILED;
+    }
+    const auto count = info->GetInstanceNum();
+    if (group == StateRefInput) {
+        layers = count;
+        if (layers == 0 || layers > UINT32_MAX) {
+            OP_LOGE_FOR_INVALID_LISTSIZE(
+                context->GetNodeName(), Names[group], std::to_string(layers),
+                "[1, " + std::to_string(UINT32_MAX) + "]");
+            return ge::GRAPH_FAILED;
+        }
+    } else if (count != layers) {
+        OP_LOGE_FOR_INVALID_LISTSIZE(
+            context->GetNodeName(), Names[group], std::to_string(count), std::to_string(layers));
+        return ge::GRAPH_FAILED;
+    }
+    const auto *firstShape = context->GetDynamicInputShape(group, 0);
+    const auto *firstDesc = context->GetDynamicInputDesc(group, 0);
+    if (!firstShape || !firstDesc) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), Names[group]);
+        return ge::GRAPH_FAILED;
+    }
+    const auto firstType = firstDesc->GetDataType();
+    const auto &rule = PageTypes[group];
+    if (std::find(rule.types.begin(), rule.types.end(), firstType) == rule.types.end()) {
+        OP_LOGE_FOR_INVALID_DTYPE(
+            context->GetNodeName(), Names[group], "GE dtype " + std::to_string(static_cast<int>(firstType)),
+            rule.description);
+        return ge::GRAPH_FAILED;
+    }
+    for (size_t layer = 1; layer < layers; ++layer) {
+        const auto *desc = context->GetDynamicInputDesc(group, layer);
+        const std::string layerParam = std::string(Names[group]) + "[" + std::to_string(layer) + "]";
+        if (!desc) {
+            OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), layerParam);
+            return ge::GRAPH_FAILED;
+        }
+        if (desc->GetDataType() != firstType) {
+            OP_LOGE_FOR_INVALID_DTYPE(
+                context->GetNodeName(), layerParam,
+                "GE dtype " + std::to_string(static_cast<int>(desc->GetDataType())),
+                "GE dtype " + std::to_string(static_cast<int>(firstType)) + " (same as layer 0)");
+            return ge::GRAPH_FAILED;
+        }
+    }
+    const auto &shape = firstShape->GetOriginShape();
+    if (shape.GetDimNum() != expectedRank) {
+        OP_LOGE_FOR_INVALID_SHAPEDIM(
+            context->GetNodeName(), Names[group], std::to_string(shape.GetDimNum()), std::to_string(expectedRank));
+        return ge::GRAPH_FAILED;
+    }
+    return CheckContiguousStrides(context, group);
+}
+
+// 统一校验单个一维请求向量的描述符、dtype、秩、长度与连续步长。
+ge::graphStatus CheckRequestVector(gert::TilingContext *context, size_t input, int64_t expectedRequests)
+{
+    const auto *shape = context->GetDynamicInputShape(input, 0);
+    const auto *desc = context->GetDynamicInputDesc(input, 0);
+    if (!shape || !desc) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), Names[input]);
+        return ge::GRAPH_FAILED;
+    }
+    const auto type = desc->GetDataType();
+    if (std::find(RequestType.types.begin(), RequestType.types.end(), type) == RequestType.types.end()) {
+        OP_LOGE_FOR_INVALID_DTYPE(
+            context->GetNodeName(), Names[input], "GE dtype " + std::to_string(static_cast<int>(type)),
+            RequestType.description);
+        return ge::GRAPH_FAILED;
+    }
+    const auto &origin = shape->GetOriginShape();
+    if (origin.GetDimNum() != 1) {
+        OP_LOGE_FOR_INVALID_SHAPEDIM(context->GetNodeName(), Names[input], std::to_string(origin.GetDimNum()), "1");
+        return ge::GRAPH_FAILED;
+    }
+    if (expectedRequests > 0 && CheckShape(context, input, {expectedRequests}) != ge::GRAPH_SUCCESS) {
+        return ge::GRAPH_FAILED;
+    }
+    return CheckContiguousStrides(context, input);
+}
+
 // 按架构确定状态矩阵的行划分，并按 State 数据类型选择 kernel 特化。
 // 写出 tiling 数据和系统 workspace 大小。
 ge::graphStatus TileCommit(gert::TilingContext *context)
@@ -118,80 +205,20 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
         OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "null_block_id");
         return ge::GRAPH_FAILED;
     }
+    constexpr size_t PageRanks[StateIndicesInput] = {4, 4, 3, 4, 4};
     uint64_t layers = 0;
     for (size_t group = 0; group < StateIndicesInput; ++group) {
-        const auto *info = context->GetIrInputInstanceInfo(group);
-        if (!info) {
-            OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), Names[group]);
-            return ge::GRAPH_FAILED;
-        }
-        const auto count = info->GetInstanceNum();
-        if (group == StateRefInput) {
-            layers = count;
-            if (layers == 0 || layers > UINT32_MAX) {
-                OP_LOGE_FOR_INVALID_LISTSIZE(
-                    context->GetNodeName(), Names[group], std::to_string(layers),
-                    "[1, " + std::to_string(UINT32_MAX) + "]");
-                return ge::GRAPH_FAILED;
-            }
-        } else if (count != layers) {
-            OP_LOGE_FOR_INVALID_LISTSIZE(
-                context->GetNodeName(), Names[group], std::to_string(count), std::to_string(layers));
+        if (CheckTensorList(context, group, layers, PageRanks[group]) != ge::GRAPH_SUCCESS) {
             return ge::GRAPH_FAILED;
         }
     }
-    for (size_t i = 0; i < InputCount; ++i) {
-        if (!context->GetDynamicInputShape(i, 0) || !context->GetDynamicInputDesc(i, 0)) {
-            OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), Names[i]);
-            return ge::GRAPH_FAILED;
-        }
-        const auto type = context->GetDynamicInputDesc(i, 0)->GetDataType();
-        const auto &rule = i < StateIndicesInput ? PageTypes[i] : RequestType;
-        if (std::find(rule.types.begin(), rule.types.end(), type) == rule.types.end()) {
-            OP_LOGE_FOR_INVALID_DTYPE(
-                context->GetNodeName(), Names[i], "GE dtype " + std::to_string(static_cast<int>(type)),
-                rule.description);
-            return ge::GRAPH_FAILED;
-        }
+    if (CheckRequestVector(context, StateIndicesInput, 0) != ge::GRAPH_SUCCESS) {
+        return ge::GRAPH_FAILED;
     }
     const auto &state = context->GetDynamicInputShape(StateRefInput, 0)->GetOriginShape();
     const auto &conv = context->GetDynamicInputShape(ConvRefInput, 0)->GetOriginShape();
     const auto &key = context->GetDynamicInputShape(KeyInput, 0)->GetOriginShape();
     const auto &batch = context->GetDynamicInputShape(StateIndicesInput, 0)->GetOriginShape();
-    for (size_t group = 0; group < StateIndicesInput; ++group) {
-        const auto firstType = context->GetDynamicInputDesc(group, 0)->GetDataType();
-        for (size_t layer = 1; layer < layers; ++layer) {
-            const auto *desc = context->GetDynamicInputDesc(group, layer);
-            const std::string layerParam = std::string(Names[group]) + "[" + std::to_string(layer) + "]";
-            if (!desc) {
-                OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), layerParam);
-                return ge::GRAPH_FAILED;
-            }
-            if (desc->GetDataType() != firstType) {
-                OP_LOGE_FOR_INVALID_DTYPE(
-                    context->GetNodeName(), layerParam,
-                    "GE dtype " + std::to_string(static_cast<int>(desc->GetDataType())),
-                    "GE dtype " + std::to_string(static_cast<int>(firstType)) + " (same as layer 0)");
-                return ge::GRAPH_FAILED;
-            }
-        }
-    }
-    if (state.GetDimNum() != 4) {
-        OP_LOGE_FOR_INVALID_SHAPEDIM(context->GetNodeName(), Names[StateRefInput], std::to_string(state.GetDimNum()), "4");
-        return ge::GRAPH_FAILED;
-    }
-    if (conv.GetDimNum() != 3) {
-        OP_LOGE_FOR_INVALID_SHAPEDIM(context->GetNodeName(), Names[ConvRefInput], std::to_string(conv.GetDimNum()), "3");
-        return ge::GRAPH_FAILED;
-    }
-    if (key.GetDimNum() != 4) {
-        OP_LOGE_FOR_INVALID_SHAPEDIM(context->GetNodeName(), Names[KeyInput], std::to_string(key.GetDimNum()), "4");
-        return ge::GRAPH_FAILED;
-    }
-    if (batch.GetDimNum() != 1) {
-        OP_LOGE_FOR_INVALID_SHAPEDIM(context->GetNodeName(), Names[StateIndicesInput], std::to_string(batch.GetDimNum()), "1");
-        return ge::GRAPH_FAILED;
-    }
     const auto blocks = state.GetDim(0);
     const auto heads = state.GetDim(1);
     const auto channels = conv.GetDim(1);
@@ -217,6 +244,11 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
         CheckShape(context, DecayInput, {key.GetDim(0), keyHeads, slots, KeyDim}) != ge::GRAPH_SUCCESS ||
         CheckShape(context, CorrectionRefInput, {key.GetDim(0), heads, slots, ValueDim}) != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
+    }
+    for (size_t i = 1; i < PlanVectors; ++i) {
+        if (CheckRequestVector(context, StateIndicesInput + i, requests) != ge::GRAPH_SUCCESS) {
+            return ge::GRAPH_FAILED;
+        }
     }
     if (context->GetPlatformInfo() == nullptr) {
         OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "platform_info");
@@ -257,11 +289,6 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     }
     const uint32_t mode = bf16 ? StateBf16Mask : 0U;
     CommitTiling tiling{};
-    for (size_t group = 0; group < StateIndicesInput; ++group) {
-        if (CheckContiguousStrides(context, group) != ge::GRAPH_SUCCESS) {
-            return ge::GRAPH_FAILED;
-        }
-    }
     tiling.layers = layers;
     tiling.blocks = blocks;
     tiling.heads = heads;
@@ -282,12 +309,6 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
         ConfigureA5StateIo(tiling, bf16, l2Bytes);
     } else {
         tiling.canBypassStateL2 = ShouldBypassStateL2(tiling, bf16, l2Bytes) ? 1U : 0U;
-    }
-    for (size_t i = 0; i < PlanVectors; ++i) {
-        if (CheckShape(context, StateIndicesInput + i, {requests}) != ge::GRAPH_SUCCESS ||
-            CheckContiguousStrides(context, StateIndicesInput + i) != ge::GRAPH_SUCCESS) {
-            return ge::GRAPH_FAILED;
-        }
     }
     auto *raw = context->GetRawTilingData();
     auto *workspace = context->GetWorkspaceSizes(1);
