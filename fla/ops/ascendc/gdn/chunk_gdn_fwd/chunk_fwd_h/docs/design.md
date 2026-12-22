@@ -1,5 +1,7 @@
 # ChunkFwdH 设计
 
+方案设计规则版本：`V2`
+
 ## 1. 目标与边界
 
 `ChunkFwdH` 是独立的 Ascend C 算子，符号为 `ChunkFwdH`、`aclnnChunkFwdH` 和
@@ -81,6 +83,11 @@ value-head consumer，则该份 `K` 只从 GM 读取一次并使用 bypass；con
 AIV 读取 `U` 和 P，计算 `V_new`；g-only 同时生成带相对 gate 的 BF16 right，gk-only
 直接以 BF16 `V_new` 作为 right。`V_new` 写 GM。right 必须经 MTE3 写 GM workspace，禁止
 UB 直搬 L1。
+
+arch22 的分块路径 `ConsumeStage1Head` 在 FP32 state 无初态时写出全零的首块 H。
+每个 head 在 `raw_[slot]` 的 buf 0 中只生成一次 BF16 零块，经一次 `V_MTE3` 同步后，
+MTE3 重复读取该块，按每次 8 行或 16 行写满 128 行。整组搬运只消费一次
+`IoFreeEvent(slot, 0)`，最后一次搬运后才通过 `MTE3_MTE2` 归还，供后续装载复用。
 
 A5 从 MTE2 后开始的全部向量计算由 RegBase VF 完成。g-only 的完整 chunk 先将 64 个
 `exp(g_last-g_i)` 一次性向量化写入 gate-scale bank，Stage1 逐行广播该结果，不再重复执行

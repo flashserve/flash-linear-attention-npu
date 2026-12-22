@@ -778,18 +778,19 @@ private:
                 // STATE_FP32：stateBf16_ 区已被常驻 state 占用，H0=0 的 h 输出经
                 // raw_（S1 结束后空闲）作零值中转；禁止经 io_/calc_（末 tile 的
                 // v_new MTE3 仍在途，V 写会与其竞态）。
+                // 只清零一次，避免下一轮 Duplicate 覆盖 MTE3 仍在读取的零块。
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(IoFreeEvent(slot, 0));
+                AscendC::LocalTensor<bfloat16_t> zeroTile =
+                    raw_[slot].template ReinterpretCast<bfloat16_t>();
+                AscendC::Duplicate(zeroTile, static_cast<bfloat16_t>(0), TILE_ELEMENTS);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(IoDoneEvent(slot, 0));
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(IoDoneEvent(slot, 0));
                 for (uint32_t row = 0; row < FWD_H_K; row += TILE_ROWS) {
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(IoFreeEvent(slot, 0));
-                    AscendC::LocalTensor<bfloat16_t> zeroTile =
-                        raw_[slot].template ReinterpretCast<bfloat16_t>();
-                    AscendC::Duplicate(zeroTile, static_cast<bfloat16_t>(0), TILE_ELEMENTS);
-                    AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(IoDoneEvent(slot, 0));
-                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(IoDoneEvent(slot, 0));
                     AscendC::DataCopy(h[HOffset(unit, chunk, head) + row * FWD_H_V],
                                       zeroTile, TILE_ELEMENTS);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(IoFreeEvent(slot, 0));
                 }
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(IoFreeEvent(slot, 0));
             }
         }
     }
