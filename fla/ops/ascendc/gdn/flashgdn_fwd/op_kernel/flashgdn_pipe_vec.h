@@ -109,20 +109,22 @@ struct PrepareVec {
     }
 
     // 标量输入按 32B 填充行读入，可处理 token-major 和任意大步长。
-    template <bool Pipelined = false>
+    template <bool Pipelined = false, bool IsBeta = false>
     __aicore__ inline void LoadScalar(GM_ADDR pointer, uint64_t stride,
                                      uint32_t offset, uint32_t valid)
     {
         auto dst = Ub<float>(offset, 256);
         if constexpr (!Pipelined) Fence<HardEvent::V_MTE2>();
         // 标量行距短于 128 B 时，取连续包围区间，再从 UB 选出本头的 32 项。
-        // 临时复用矩阵载入前空闲的 Input 与 Fp，选取范围止于最后一个有效元素。
+        // 门控搬入分别占 Fp 前两个 4 KiB。与 QKV 分开，取值止于最后一个有效元素。
         if (valid == 32 && stride != 0 && stride < 128 / sizeof(float)) {
             constexpr uint32_t kRows = 32;
-            static_assert(Input + kRows * 128 <= Fp);
-            auto span = Ub<float>(Input, kRows * 32);
-            auto index = Ub<int32_t>(Fp, kRows);
-            auto values = Ub<float>(Fp + kRows * sizeof(int32_t), kRows);
+            constexpr uint32_t temp = Fp + (IsBeta ? 4096 : 0);
+            constexpr uint32_t indices = Fp + 8192;
+            static_assert(temp + kRows * 128 <= indices && indices + 2 * kRows * sizeof(float) <= Output);
+            auto span = Ub<float>(temp, kRows * 32);
+            auto index = Ub<int32_t>(indices, kRows);
+            auto values = Ub<float>(indices + kRows * sizeof(int32_t), kRows);
             const uint32_t step = static_cast<uint32_t>(stride) * sizeof(float);
             const DataCopyExtParams copy{1, static_cast<uint32_t>((kRows - 1) * step + sizeof(float)), 0, 0, 0};
             const DataCopyPadExtParams<float> pad{false, 0, 0, 0.0f};
@@ -178,7 +180,6 @@ struct PrepareVec {
     __aicore__ inline void QueueQkv(const Job &j, bool hit)
     {
         const uint32_t valid = j.valid;
-        Fence<HardEvent::V_MTE2>();
         // 先完成三份尾行清零，再连续下发全部搬运，首个 Cast 前只等待一次。
         if (valid < 32) {
             auto kInput = Ub<bfloat16_t>(Input, 4096);
@@ -314,8 +315,8 @@ struct PrepareVec {
     {
         const uint32_t valid = j.valid;
         LoadScalar<Pair>(j.g, j.gStride, GPad, valid);
-        LoadScalar(j.beta, j.betaStride, BPad, valid);
-        // 短步长 g、beta 已用完 Input 暂存区。搬入本块 QKV，与前缀和重叠。
+        LoadScalar<true, true>(j.beta, j.betaStride, BPad, valid);
+        // 首次或上一块交接已保护 G、β、QKV 五个目标。索引仅由 V 按序复用。
         // score 按序列、key head 及块唯一。仅复用门控前的只读数据。
         const bool hit = prevScore == j.score && prevK == j.k && prevQ == j.q && prevValid == j.valid;
         QueueQkv(j, hit);
@@ -452,7 +453,7 @@ struct PrepareVec {
         PipeBarrier<PIPE_V>();
         Cast(work, Ub<bfloat16_t>(Input, 1024), RoundMode::CAST_NONE, 1024);
         PipeBarrier<PIPE_V>();
-        // 下一次 G 装载可写 Input、GPad。Solve 和解写回只用 Work、X、系数及 Output。
+        // 下一块输入可写 Fp、GPad、BPad、Input、VInput、QInput。Solve 和解写回只用 Work、X、系数及 Output。
         if constexpr (Pair) Fence<HardEvent::V_MTE2>();
         Solve(valid);
         Fence<HardEvent::MTE3_V>();
