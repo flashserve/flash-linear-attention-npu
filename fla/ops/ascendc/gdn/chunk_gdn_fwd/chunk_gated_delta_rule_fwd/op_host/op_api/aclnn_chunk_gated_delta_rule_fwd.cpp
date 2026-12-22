@@ -1477,31 +1477,28 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
     const int64_t vDim = info.vDim;
     const int64_t seqNum = SeqNum(params, batch);
     const bool outputFinalState = params.finalStateOutOptional != nullptr;
-    const bool usePreparedCumsum = UsePreparedCumsum(params, info);
-
-    const aclTensor *betaUsed = params.beta;
-    const aclTensor *gUsed = params.g;
-    // Preserve the native BF16 gate/beta combination for A5/A6 Prepare and fused chunk64.
-    if (!(IsAscend950() || IsAscend960DT()) || params.beta->GetDataType() == DataType::DT_FLOAT ||
-        params.g->GetDataType() == DataType::DT_FLOAT) {
-        betaUsed = params.beta->GetDataType() == DataType::DT_FLOAT
-                       ? params.beta : l0op::Cast(params.beta, DataType::DT_FLOAT, executorPtr);
-        gUsed = params.g->GetDataType() == DataType::DT_FLOAT
-                    ? params.g : l0op::Cast(params.g, DataType::DT_FLOAT, executorPtr);
-    }
-    const aclTensor *gRaw = usePreparedCumsum
-                               ? gUsed
-                               : (gUsed == nullptr ? nullptr
-                                  : TransposeContiguous(gUsed, {0, 2, 1}, executorPtr));
-    const aclTensor *betaBht = betaUsed == nullptr ? nullptr
-                                 : TransposeContiguous(betaUsed, {0, 2, 1}, executorPtr);
-    GDN_STAGE_CHECK(gRaw != nullptr && betaBht != nullptr, 169102);
 
     if (UseChunk64FusedPath(params)) {
+        const bool sameGateType = params.g->GetDataType() == params.beta->GetDataType();
+        const aclTensor *gFused = sameGateType || params.g->GetDataType() == DataType::DT_FLOAT
+                                      ? params.g
+                                      : l0op::Cast(params.g, DataType::DT_FLOAT, executorPtr);
+        const aclTensor *betaFused = sameGateType || params.beta->GetDataType() == DataType::DT_FLOAT
+                                         ? params.beta
+                                         : l0op::Cast(params.beta, DataType::DT_FLOAT, executorPtr);
+        const aclTensor *gRawFused = gFused == nullptr
+                                         ? nullptr
+                                         : TransposeContiguous(gFused, {0, 2, 1}, executorPtr);
+        const aclTensor *betaBhtFused = betaFused == nullptr
+                                            ? nullptr
+                                            : TransposeContiguous(betaFused, {0, 2, 1}, executorPtr);
+        OP_CHECK_IF(gRawFused == nullptr || betaBhtFused == nullptr,
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "gRawFused,betaBhtFused", "gate tensor preparation failed"),
+                    return static_cast<aclnnStatus>(169102));
+
         const op::Shape scalarHvShape = MakeShape({batch, hv, seqlen});
         const op::Shape dummy = MakeShape({1});
-        const bool exportNorm = params.qHatOutOptional != nullptr || params.kHatOutOptional != nullptr ||
-                                params.qRstdOutOptional != nullptr || params.kRstdOutOptional != nullptr;
         const DataType dtype = params.q->GetDataType();
         const DataType stateDtype = params.initialStateOptional == nullptr
                                         ? DataType::DT_FLOAT
@@ -1526,9 +1523,8 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
         const aclTensor *qRstd = output(params.qRstdOutOptional, DataType::DT_FLOAT);
         const aclTensor *kRstd = output(params.kRstdOutOptional, DataType::DT_FLOAT);
         const aclTensor *h = output(params.hOutOptional, dtype);
-        const aclTensor *betaEffBht = params.betaEffOutOptional != nullptr
-            ? executorPtr->AllocTensor(scalarHvShape, DataType::DT_FLOAT, Format::FORMAT_ND)
-            : nullptr;
+        const aclTensor *betaEffBht = params.betaEffOutOptional == nullptr
+            ? nullptr : executorPtr->AllocTensor(scalarHvShape, DataType::DT_FLOAT, Format::FORMAT_ND);
         const aclTensor *finalState = params.finalStateOutOptional == nullptr
                                           ? executorPtr->AllocTensor(dummy, stateDtype, Format::FORMAT_ND)
                                           : params.finalStateOutOptional;
@@ -1540,7 +1536,7 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
                     return static_cast<aclnnStatus>(169103));
 
         const auto result = l0op::ChunkGatedDeltaRuleFwdFused(
-            params.q, params.k, params.v, betaBht, a, gRaw, nullptr,
+            params.q, params.k, params.v, betaBhtFused, a, gRawFused, nullptr,
             params.initialStateOptional, params.cuSeqlensOptional, params.chunkIndicesOptional,
             outputFinalState, params.chunkSize, params.scale,
             params.gCumsumOutOptional != nullptr,
@@ -1548,7 +1544,8 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
             params.stateVFirst, params.allowNegEigval,
             qHat, kHat, qRstd, kRstd, h, betaEffBht,
             params.aOutOptional != nullptr, params.hOutOptional != nullptr,
-            exportNorm,
+            params.qHatOutOptional != nullptr || params.kHatOutOptional != nullptr ||
+                params.qRstdOutOptional != nullptr || params.kRstdOutOptional != nullptr,
             params.useQkL2norm, executorPtr);
         OP_CHECK_IF(result[0] == nullptr,
                     OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
@@ -1578,10 +1575,30 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
                             OP_NAME, "betaEffOutOptional", "output tensor conversion failed"),
                         return ACLNN_ERR_INNER_NULLPTR);
         }
+
         *workspaceSize = uniqueExecutor->GetWorkspaceSize();
         uniqueExecutor.ReleaseTo(executor);
         return ACLNN_SUCCESS;
     }
+
+    const bool usePreparedCumsum = UsePreparedCumsum(params, info);
+    const aclTensor *betaUsed = params.beta;
+    const aclTensor *gUsed = params.g;
+    // Preserve the native BF16 gate/beta combination for A5/A6 Prepare.
+    if (!(IsAscend950() || IsAscend960DT()) || params.beta->GetDataType() == DataType::DT_FLOAT ||
+        params.g->GetDataType() == DataType::DT_FLOAT) {
+        betaUsed = params.beta->GetDataType() == DataType::DT_FLOAT
+                       ? params.beta : l0op::Cast(params.beta, DataType::DT_FLOAT, executorPtr);
+        gUsed = params.g->GetDataType() == DataType::DT_FLOAT
+                    ? params.g : l0op::Cast(params.g, DataType::DT_FLOAT, executorPtr);
+    }
+    const aclTensor *gRaw = usePreparedCumsum
+                               ? gUsed
+                               : (gUsed == nullptr ? nullptr
+                                  : TransposeContiguous(gUsed, {0, 2, 1}, executorPtr));
+    const aclTensor *betaBht = betaUsed == nullptr ? nullptr
+                                 : TransposeContiguous(betaUsed, {0, 2, 1}, executorPtr);
+    GDN_STAGE_CHECK(gRaw != nullptr && betaBht != nullptr, 169102);
 
     if (UsePreparePath(params)) {
         const op::Shape qkShape = MakeShape({batch, hq, seqlen, kDim});
