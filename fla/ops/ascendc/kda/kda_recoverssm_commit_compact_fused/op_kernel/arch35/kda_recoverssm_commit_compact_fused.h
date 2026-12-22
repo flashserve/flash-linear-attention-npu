@@ -726,6 +726,7 @@ private:
         uint32_t liveSlot = stateSlot;
         uint32_t outSlot = finalSlot;
         if constexpr (SingleBatch) {
+            bool convPrimed = false;
             if (primedHeads == 0U || !data_->streamStates) {
                 if (primedHeads == 0U) {
                     WaitFlag<HardEvent::V_MTE2>(stateInFree_[liveSlot]);
@@ -735,6 +736,11 @@ private:
             }
             if (primedHeads == 0U) {
                 ICachePreLoad(7);
+                // 不等待 head 0 MTE2 完成，紧跟其后立刻发射 Conv MTE2（保留 StepConvStore 在 ReplayToken 后避免膨胀取指），
+                // 使 Conv MTE2 与 head 0 MTE2 连续流水并在 VF0 中段触发 Conv MTE3，同时不推迟 VF0 启动。
+                InitConvCursor(convCursor, layer, item, lane);
+                StepConvLoad(convCursor);
+                convPrimed = true;
             }
             const uint64_t resolveHead = data_->heads > 2ULL ? (data_->heads - 2ULL) : (data_->heads - 1ULL);
             const uint64_t workLimit = useCompactSchedule_ ? groupWorkCount_ : activeWorkCount_;
@@ -769,10 +775,12 @@ private:
                 SetFlag<HardEvent::V_MTE2>(stateInFree_[liveSlot]);
                 SetFlag<HardEvent::V_MTE3>(vToMte3_[curOut]);
 
-                if (head == 0ULL) {
+                if (head == 0ULL && !convPrimed) {
                     InitConvCursor(convCursor, layer, item, lane);
                 }
-                StepConvLoad(convCursor);
+                if (head > 0ULL || !convPrimed) {
+                    StepConvLoad(convCursor);
+                }
                 if (convCursor.inflight && !convCursor.useBulk1D) {
                     StepConvStore(convCursor);
                 }
@@ -1116,6 +1124,69 @@ private:
         }
     }
 
+    __attribute__((noinline)) __aicore__ void InitBulkConvCursor(ConvCursor &c, uint32_t laneChannels)
+    {
+        c.tokenTile = c.prefix;
+        const uint32_t numOffs = c.hasBoundary ? 2U : 1U;
+        const uint32_t numDataBufs = (!c.hasBoundary) ? (c.dstEqSrc ? 2U : 3U)
+                                                      : ((c.dstEqSrc || c.bndEqSrc) ? 3U : 4U);
+        const uint32_t bytesPerElem = numOffs * sizeof(uint32_t) + numDataBufs * sizeof(Conv);
+        c.bulkSubElems = (ConvBufBytes / bytesPerElem) & ~15U;
+        const uint32_t alignStep = AlignChStep(data_->history);
+        uint32_t ch = c.bulkSubElems / data_->history;
+        if (ch >= alignStep) {
+            ch = (ch / alignStep) * alignStep;
+        }
+        if (ch == 0) {
+            ch = 1;
+        }
+        c.maxChannels = ch;
+        const uint32_t subBytes = c.bulkSubElems * sizeof(Conv);
+        c.offFinalByteOffset = numDataBufs * subBytes;
+        c.offBndByteOffset = c.offFinalByteOffset + c.bulkSubElems * sizeof(uint32_t);
+        const uint32_t buildCh = laneChannels < ch ? laneChannels : ch;
+        const uint32_t finalTailBase = c.dstEqSrc ? 0U : subBytes;
+        const uint32_t bndTailBase = c.hasBoundary ? (c.bndEqSrc ? 0U : (c.dstEqSrc ? subBytes : 2U * subBytes)) : 0U;
+        const bool finalHit = convOffValid_ && (c.offFinalByteOffset == cachedOffFinalByte_) &&
+                              (buildCh == cachedBuildCh_) && (c.finalShift == cachedFinalShift_) &&
+                              (finalTailBase == cachedFinalTailBase_);
+        const bool bndHit = !c.hasBoundary ||
+                            (convOffValid_ && cachedHasBnd_ && (c.offBndByteOffset == cachedOffBndByte_) &&
+                             (buildCh == cachedBuildCh_) && (c.boundaryShift == cachedBndShift_) &&
+                             (bndTailBase == cachedBndTailBase_));
+        if (!finalHit || !bndHit) {
+            if (convOffPendingV_) {
+                SetFlag<HardEvent::V_S>(convOffFree_);
+                WaitFlag<HardEvent::V_S>(convOffFree_);
+                convOffPendingV_ = false;
+            }
+            if (!convOffValid_ || prevOffByteOffset_ != c.offFinalByteOffset) {
+                const auto ev = pipe_.AllocEventID<HardEvent::MTE3_S>();
+                SetFlag<HardEvent::MTE3_S>(ev);
+                WaitFlag<HardEvent::MTE3_S>(ev);
+                pipe_.ReleaseEventID<HardEvent::MTE3_S>(ev);
+            }
+            prevOffByteOffset_ = c.offFinalByteOffset;
+            if (!finalHit) {
+                BuildGatherOffset(c.offFinalByteOffset, buildCh, data_->history, c.prefix, c.finalShift, finalTailBase);
+                cachedOffFinalByte_ = c.offFinalByteOffset;
+                cachedFinalShift_ = c.finalShift;
+                cachedFinalTailBase_ = finalTailBase;
+            }
+            if (c.hasBoundary && !bndHit) {
+                BuildGatherOffset(c.offBndByteOffset, buildCh, data_->history, c.prefix, c.boundaryShift, bndTailBase);
+                cachedOffBndByte_ = c.offBndByteOffset;
+                cachedBndShift_ = c.boundaryShift;
+                cachedBndTailBase_ = bndTailBase;
+                cachedHasBnd_ = true;
+            } else if (!c.hasBoundary) {
+                cachedHasBnd_ = false;
+            }
+            cachedBuildCh_ = buildCh;
+            convOffValid_ = true;
+        }
+    }
+
     __aicore__ inline void InitConvCursor(ConvCursor &c, uint64_t layer, const Request &item, uint64_t lane)
     {
         auto layerBase =
@@ -1151,65 +1222,7 @@ private:
         c.useBulk1D = (c.prefix * sizeof(Conv) < CopyBlockBytes) && (data_->history <= 32U) &&
                       (laneChannels >= 16U);
         if (c.useBulk1D) {
-            c.tokenTile = c.prefix;
-            const uint32_t numOffs = c.hasBoundary ? 2U : 1U;
-            const uint32_t numDataBufs = (!c.hasBoundary) ? (c.dstEqSrc ? 2U : 3U)
-                                                          : ((c.dstEqSrc || c.bndEqSrc) ? 3U : 4U);
-            const uint32_t bytesPerElem = numOffs * sizeof(uint32_t) + numDataBufs * sizeof(Conv);
-            c.bulkSubElems = (ConvBufBytes / bytesPerElem) & ~15U;
-            const uint32_t alignStep = AlignChStep(data_->history);
-            uint32_t ch = c.bulkSubElems / data_->history;
-            if (ch >= alignStep) {
-                ch = (ch / alignStep) * alignStep;
-            }
-            if (ch == 0) {
-                ch = 1;
-            }
-            c.maxChannels = ch;
-            const uint32_t subBytes = c.bulkSubElems * sizeof(Conv);
-            c.offFinalByteOffset = numDataBufs * subBytes;
-            c.offBndByteOffset = c.offFinalByteOffset + c.bulkSubElems * sizeof(uint32_t);
-            const uint32_t buildCh = laneChannels < ch ? laneChannels : ch;
-            const uint32_t finalTailBase = c.dstEqSrc ? 0U : subBytes;
-            const uint32_t bndTailBase = c.hasBoundary ? (c.bndEqSrc ? 0U : (c.dstEqSrc ? subBytes : 2U * subBytes)) : 0U;
-            const bool finalHit = convOffValid_ && (c.offFinalByteOffset == cachedOffFinalByte_) &&
-                                  (buildCh == cachedBuildCh_) && (c.finalShift == cachedFinalShift_) &&
-                                  (finalTailBase == cachedFinalTailBase_);
-            const bool bndHit = !c.hasBoundary ||
-                                (convOffValid_ && cachedHasBnd_ && (c.offBndByteOffset == cachedOffBndByte_) &&
-                                 (buildCh == cachedBuildCh_) && (c.boundaryShift == cachedBndShift_) &&
-                                 (bndTailBase == cachedBndTailBase_));
-            if (!finalHit || !bndHit) {
-                if (convOffPendingV_) {
-                    SetFlag<HardEvent::V_S>(convOffFree_);
-                    WaitFlag<HardEvent::V_S>(convOffFree_);
-                    convOffPendingV_ = false;
-                }
-                if (!convOffValid_ || prevOffByteOffset_ != c.offFinalByteOffset) {
-                    const auto ev = pipe_.AllocEventID<HardEvent::MTE3_S>();
-                    SetFlag<HardEvent::MTE3_S>(ev);
-                    WaitFlag<HardEvent::MTE3_S>(ev);
-                    pipe_.ReleaseEventID<HardEvent::MTE3_S>(ev);
-                }
-                prevOffByteOffset_ = c.offFinalByteOffset;
-                if (!finalHit) {
-                    BuildGatherOffset(c.offFinalByteOffset, buildCh, data_->history, c.prefix, c.finalShift, finalTailBase);
-                    cachedOffFinalByte_ = c.offFinalByteOffset;
-                    cachedFinalShift_ = c.finalShift;
-                    cachedFinalTailBase_ = finalTailBase;
-                }
-                if (c.hasBoundary && !bndHit) {
-                    BuildGatherOffset(c.offBndByteOffset, buildCh, data_->history, c.prefix, c.boundaryShift, bndTailBase);
-                    cachedOffBndByte_ = c.offBndByteOffset;
-                    cachedBndShift_ = c.boundaryShift;
-                    cachedBndTailBase_ = bndTailBase;
-                    cachedHasBnd_ = true;
-                } else if (!c.hasBoundary) {
-                    cachedHasBnd_ = false;
-                }
-                cachedBuildCh_ = buildCh;
-                convOffValid_ = true;
-            }
+            InitBulkConvCursor(c, laneChannels);
         } else {
             convOffValid_ = false;
             c.bulkSubElems = 0;
@@ -1261,7 +1274,7 @@ private:
         }
     }
 
-    __aicore__ inline void LoadBulkConv(const ConvCursor &c, uint32_t chBegin, uint32_t ch)
+    __attribute__((noinline)) __aicore__ void LoadBulkConv(const ConvCursor &c, uint32_t chBegin, uint32_t ch)
     {
         const uint32_t sub = c.bulkSubElems;
         TransferBulk1D<true>(c.sourceBase, chBegin, ch, 0);
