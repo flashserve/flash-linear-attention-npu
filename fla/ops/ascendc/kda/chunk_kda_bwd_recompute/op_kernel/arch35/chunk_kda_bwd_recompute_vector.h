@@ -123,6 +123,9 @@ private:
         DataCopy(aLogAll, aLogTensor_, nAlign);
         SetFlag<HardEvent::MTE2_V>(mte2Event);
         WaitFlag<HardEvent::MTE2_V>(mte2Event);
+        // Fallback reads A_log with Scalar GetValue; MTE2_V does not publish to PIPE_S.
+        SetFlag<HardEvent::MTE2_S>(mte2ToSEvent_);
+        WaitFlag<HardEvent::MTE2_S>(mte2ToSEvent_);
     }
 
     __aicore__ inline void FastCopyHeadIn(
@@ -312,6 +315,7 @@ private:
         }
         pipe_->InitBuffer(aLogAllBuf_, 256 * sizeof(float));
         vToMte3Event_ = pipe_->AllocEventID<HardEvent::V_MTE3>();
+        mte2ToSEvent_ = pipe_->AllocEventID<HardEvent::MTE2_S>();
         SetFlag<HardEvent::V_MTE3>(vToMte3Event_);
         WaitFlag<HardEvent::V_MTE3>(vToMte3Event_);
 
@@ -395,6 +399,7 @@ private:
         pipe_->ReleaseEventID<HardEvent::MTE2_V>(mte2ToVEvent_[0]);
         pipe_->ReleaseEventID<HardEvent::MTE2_V>(mte2ToVEvent_[1]);
         pipe_->ReleaseEventID<HardEvent::V_MTE3>(vToMte3Event_);
+        pipe_->ReleaseEventID<HardEvent::MTE2_S>(mte2ToSEvent_);
         pipe_->ReleaseEventID<HardEvent::MTE3_MTE2>(mte3ToMte2Event_[0]);
         pipe_->ReleaseEventID<HardEvent::MTE3_MTE2>(mte3ToMte2Event_[1]);
     }
@@ -425,6 +430,7 @@ private:
         mte3ToVEvent_ = pipe_->AllocEventID<HardEvent::MTE3_V>();
         mte3ToMte2Event_[0] = pipe_->AllocEventID<HardEvent::MTE3_MTE2>();
         vToSEvent_ = pipe_->AllocEventID<HardEvent::V_S>();
+        mte2ToSEvent_ = pipe_->AllocEventID<HardEvent::MTE2_S>();
         SetFlag<HardEvent::MTE2_V>(mte2ToVEvent_[0]);
         WaitFlag<HardEvent::MTE2_V>(mte2ToVEvent_[0]);
         SetFlag<HardEvent::V_MTE3>(vToMte3Event_);
@@ -489,6 +495,7 @@ private:
         pipe_->ReleaseEventID<HardEvent::MTE3_V>(mte3ToVEvent_);
         pipe_->ReleaseEventID<HardEvent::MTE3_MTE2>(mte3ToMte2Event_[0]);
         pipe_->ReleaseEventID<HardEvent::V_S>(vToSEvent_);
+        pipe_->ReleaseEventID<HardEvent::MTE2_S>(mte2ToSEvent_);
     }
 
     __aicore__ inline void ProcessHead(
@@ -871,6 +878,7 @@ private:
     TEventID mte3ToVEvent_;
     TEventID mte3ToMte2Event_[2];
     TEventID vToSEvent_;
+    TEventID mte2ToSEvent_;
 
     uint64_t B_ = 0;
     uint64_t Hk_ = 0;
