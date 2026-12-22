@@ -219,10 +219,6 @@ public:
                 DataCopy(gmFinalB_[offset], ubInitB_, kStateElems / 2);
             }
         }
-        SetFlag<HardEvent::MTE3_V>(0);
-        WaitFlag<HardEvent::MTE3_V>(0);
-        SetFlag<HardEvent::MTE3_MTE2>(0);
-        WaitFlag<HardEvent::MTE3_MTE2>(0);
     }
 
     __aicore__ inline void RunAic(GM_ADDR cuSeqlens, uint32_t chain, bool idle)
@@ -1648,13 +1644,16 @@ __aicore__ inline void RunChunk64PipelineAiv(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM
                       initialState, finalState, workspace, td);
             role.RunAiv(cuSeqlens, chain, idle);
         }
-        // Drain consumer loads and the D acknowledgements before reassigning slots.
         if (base + pairs < td.chainCount) {
-            PipeBarrier<PIPE_ALL>();
+            // Protect UB reuse on the next load. Producer exports use MTE3_MTE2 IDs 0..4.
+            constexpr int32_t kWaveRelease = 5;
+            SetFlag<HardEvent::MTE3_MTE2>(kWaveRelease);
+            WaitFlag<HardEvent::MTE3_MTE2>(kWaveRelease);
+            // All AIVs must finish reading the ring before any MTE3 overwrites it.
             CrossCoreSetFlag<0x0, PIPE_MTE2>(13);
             CrossCoreWaitFlag<0x0, PIPE_MTE3>(13);
         }
-        // Balance the local Vector generation before reusing this pair.
+        // Let Vector reuse UB only after the last store and any cross-core wait.
         SetFlag<HardEvent::MTE3_V>(0);
         WaitFlag<HardEvent::MTE3_V>(0);
     }
