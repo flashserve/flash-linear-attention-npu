@@ -19,7 +19,7 @@ from wheel_contract import SCHEMA, SHA_RE, TARGETS, validate_date, validate_plan
 # timezone keeps the planner portable even on minimal Python installations
 # without the optional tzdata package.
 TIMEZONE = dt.timezone(dt.timedelta(hours=8), name="Asia/Shanghai")
-DAILY_CUTOFF = dt.time(0, 15)  # Asia/Shanghai, 15 minutes before the scheduled run
+DAILY_TRIGGER = dt.time(23, 30)  # Asia/Shanghai
 DEFAULT_REPO = "flashserve/flash-linear-attention-npu"
 DEFAULT_BRANCHES = ("main", "v26.10.0", "v26.11.0", "v26.12.0")
 DEFAULT_RUNNERS = {
@@ -132,7 +132,8 @@ def resolve_commit(branch: str, repo: str, api: str, token: str,
 
 def build_plan(day: dt.date, branches: list[str],
                repo: str, api: str, token: str) -> dict:
-    cutoff_local = dt.datetime.combine(day, DAILY_CUTOFF, tzinfo=TIMEZONE)
+    trigger = dt.datetime.combine(day - dt.timedelta(days=1), DAILY_TRIGGER, tzinfo=TIMEZONE)
+    cutoff_local = trigger - dt.timedelta(minutes=15)
     cutoff_utc = cutoff_local.astimezone(dt.timezone.utc)
     selected: list[dict[str, str]] = []
     skipped: list[dict[str, str]] = []
@@ -163,8 +164,10 @@ def build_plan(day: dt.date, branches: list[str],
     }
 
 
-def workflow_plan(channel, event, env, day):
+def workflow_plan(channel, event, env, now: dt.datetime):
     """Freeze the choice of suites and both native builds in the same plan."""
+    local = now.astimezone(TIMEZONE)
+    day = local.date()
     token = env.get("GITHUB_TOKEN", "")
     api = "https://api.github.com"
     if channel == "release":
@@ -182,6 +185,10 @@ def workflow_plan(channel, event, env, day):
                     repo=DEFAULT_REPO, timezone="Asia/Shanghai", release_version=version,
                     branches=[dict(branch=branch, sha=obj["sha"])], run_models=True)
     elif channel == "daily" and event in ("schedule", "workflow_dispatch"):
+        # The 23:30 run builds tomorrow's wheels. A delayed start after midnight
+        # or a manual rerun during the day must use the same date and weekday.
+        if local.time() >= DAILY_TRIGGER:
+            day += dt.timedelta(days=1)
         weekday = env.get("DAILY_MODEL_WEEKDAY") or "0"
         if not re.fullmatch("[0-7]", weekday):
             raise ValueError("DAILY_MODEL_WEEKDAY must be 0 (off) or 1..7 (Monday..Sunday)")
@@ -300,7 +307,7 @@ def build_matrix(plan):
 
 if __name__ == "__main__":
     env = os.environ
-    plan = workflow_plan(env["CHANNEL"], env["GITHUB_EVENT_NAME"], env, dt.datetime.now(TIMEZONE).date())
+    plan = workflow_plan(env["CHANNEL"], env["GITHUB_EVENT_NAME"], env, dt.datetime.now(TIMEZONE))
     print(json.dumps(plan, indent=2))
     with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         for key, value in (("plan", plan), ("matrix", build_matrix(plan))):
