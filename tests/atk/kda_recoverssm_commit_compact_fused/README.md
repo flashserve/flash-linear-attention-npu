@@ -8,13 +8,13 @@
 
 | 清单 | 用例数 | 用途 |
 | --- | ---: | --- |
-| `atk_kda_recoverssm_commit_compact_fused.json` | 213 | 精度和 ACLNN 异常检查（156 条正向 + 57 条异常） |
+| `atk_kda_recoverssm_commit_compact_fused.json` | 261 | 精度和 ACLNN 异常检查（204 条正向 + 57 条异常） |
 | `atk_kda_recoverssm_commit_compact_fused_perf.json` | 8 | PCW 模型用例，覆盖普通提交和边界快照 |
 | `atk_kda_recoverssm_commit_compact_fused_mss.json` | 12 | 确定性和 mssanitizer，覆盖两个 TilingKey |
 
 ### 精度用例 ID
 
-156 条正向用例由 13 个场景、4 个 dtype 组合和 3 个固定 seed 组成。ID 为 `52 × seed序号 + 4 × 场景序号 + dtype序号`。seed 顺序为 1729、2718、8191。dtype 顺序为 (FP32, FP16)、(FP32, BF16)、(BF16, FP16)、(BF16, BF16)，分别表示 state 和 conv。
+204 条正向用例由 17 个场景、4 个 dtype 组合和 3 个固定 seed 组成。ID 为 `68 × seed序号 + 4 × 场景序号 + dtype序号`。seed 顺序为 1729、2718、8191。dtype 顺序为 (FP32, FP16)、(FP32, BF16)、(BF16, FP16)、(BF16, BF16)，分别表示 state 和 conv。
 
 | 场景序号 | 首个 seed 的 ID | 覆盖 |
 | ---: | --- | --- |
@@ -28,30 +28,34 @@
 | 10 | 40–43 | 65 层，覆盖跨工作项调度与槽复用 |
 | 11 | 44–47 | 单通道（C=1）连续 PCW 双快照，覆盖 2-AIV 卷积空分片保护 |
 | 12 | 48–51 | 单层多 head + 64 通道短历史 PCW 双快照，覆盖 Bulk1D Gather 与小工作集按 head 切分 |
+| 13 | 52–55 | `history_extra=0`（`F=1`）边界历史长度 PCW 双快照 |
+| 14 | 56–59 | 35 通道长历史窗口普通提交（`T=12`，非对齐模式） |
+| 15 | 60–63 | 高 GVA 比例（`HV=8, HK=1`）连续 PCW 双快照 |
+| 16 | 64–67 | 长窗口多槽（`S=24`，3 槽跨批重放）连续 PCW 双快照 |
 
-ID 156–212 检查生成的 ACLNN 接口及 host tiling 拒绝的输入。每类使用相同的三个 seed，在工作区查询阶段核对预期状态码。调用方需保证同组各层的 shape 和 stride 一致、存储格式为 ND 且为标准行优先连续排布、可写视图内的元素互不重叠。
+ID 204–260 检查生成的 ACLNN 接口及 host tiling 拒绝的输入。每类使用相同的三个 seed，在工作区查询阶段核对预期状态码。调用方需保证同组各层的 shape 和 stride 一致、存储格式为 ND 且为标准行优先连续排布、可写视图内的元素互不重叠。
 
 | ID | 场景 | ACLNN 状态 |
 | --- | --- | ---: |
-| 156–158 | 空 state 列表 | 161001 |
-| 159–161 | conv 层数不一致 | 561002 |
-| 162–164 | state 的 K 为 127 | 561002 |
-| 165–167 | state_commit_lens 比 state_indices 短 1 | 561002 |
-| 168–170 | state 跨层 dtype 不一致 | 561002 |
-| 171–173 | normalized_key 使用 FP32 | 161002 |
-| 174–176 | correction 使用 BF16 | 161002 |
-| 177–179 | conv 使用 FP32 | 161002 |
-| 180–182 | state 的秩为 3 | 561002 |
-| 183–185 | HV 不是 HK 的整数倍 | 561002 |
-| 186–188 | 对齐模式缺少边界向量 | 161001 |
-| 189–191 | state_indices 的秩非法 | 561002 |
-| 192–194 | state_commit_lens 使用 INT64 | 161002 |
-| 195–197 | Verify 记录数 R 小于 B | 561002 |
-| 198–200 | 卷积时间槽 W 小于 S | 561002 |
-| 201–203 | state 尾轴 stride 为 2 | 561002 |
-| 204–206 | correction 尾轴 stride 为 2 | 561002 |
-| 207–209 | normalized_key 尾轴 stride 为 0 | 561002 |
-| 210–212 | decay 尾轴 stride 为 0 | 561002 |
+| 204–206 | 空 state 列表 | 161001 |
+| 207–209 | conv 层数不一致 | 561002 |
+| 210–212 | state 的 K 为 127 | 561002 |
+| 213–215 | state_commit_lens 比 state_indices 短 1 | 561002 |
+| 216–218 | state 跨层 dtype 不一致 | 561002 |
+| 219–221 | normalized_key 使用 FP32 | 161002 |
+| 222–224 | correction 使用 BF16 | 161002 |
+| 225–227 | conv 使用 FP32 | 161002 |
+| 228–230 | state 的秩为 3 | 561002 |
+| 231–233 | HV 不是 HK 的整数倍 | 561002 |
+| 234–236 | 对齐模式缺少边界向量 | 161001 |
+| 237–239 | state_indices 的秩非法 | 561002 |
+| 240–242 | state_commit_lens 使用 INT64 | 161002 |
+| 243–245 | Verify 记录数 R 小于 B | 561002 |
+| 246–248 | 卷积时间槽 W 小于 S | 561002 |
+| 249–251 | state 尾轴 stride 为 2 | 561002 |
+| 252–254 | correction 尾轴 stride 为 2 | 561002 |
+| 255–257 | normalized_key 尾轴 stride 为 0 | 561002 |
+| 258–260 | decay 尾轴 stride 为 0 | 561002 |
 
 ### 性能用例 ID
 
@@ -90,10 +94,10 @@ mssanitizer --tool=memcheck --log-file "$out/scanner.log" -- \
     task -c "atk_${op}_mss.json" -p "executor_$op.py" --task run -sp --mssanitizer -msl "$out/scanner.log"
 ```
 
-从仓库根目录重建精度清单时，先让 ATK 用本算子的 YAML 和固定 seed 生成候选，再按场景冻结正式清单。冻结结果为 156 条正向和 57 条异常用例。
+从仓库根目录重建精度清单时，先让 ATK 用本算子的 YAML 和固定 seed 生成候选，再按场景冻结正式清单。冻结结果为 204 条正向和 57 条异常用例。
 
 ```bash
-GEN_CASES_DTYPE_NUMBERS=78 GEN_CASES_EXTRA_NUMBERS=0 GEN_CASES_SEED=1729 \
+GEN_CASES_DTYPE_NUMBERS=102 GEN_CASES_EXTRA_NUMBERS=0 GEN_CASES_SEED=1729 \
     bash tests/atk/run_test_cpu.sh -op="$op" -scope=gen_cases
 python3 "tests/atk/$op/gen_$op.py" \
     --freeze "tests/atk/$op/result/$op/json/all_$op.json"
@@ -108,9 +112,9 @@ python3 "tests/atk/$op/gen_$op.py" \
 | 910B3 | 8/8 | 0 | 0 | 0 | 57/57 |
 | 950DT | 8/8 | 0.009109 | 2.952e-7 | 3.115e-6 | 57/57 |
 
-精度与异常清单的 SHA-256 为 `900e8d2544e5ec0d40e6700b762a69ed1ff46b829ba0d5ff64c3fc43059610d7`。完整 memcheck 应核对 12 次融合内核的启动和完成记录，包括 4 条 S=0 用例，并检查扫描日志中的内存错误。
+精度与异常清单的 SHA-256 为 `7755ae5b875c0f937987531b3f5ee7ef44c3f414c2f9bcaf43c5bf1cc203e852`。完整 memcheck 应核对 12 次融合内核的启动和完成记录，包括 4 条 S=0 用例，并检查扫描日志中的内存错误。
 
-另外，ATK 的 156 个连续 PCW 正向用例与 57 个异常用例分别覆盖精度检查和 ACLNN 工作区查询错误码核对；所有输入均为标准行优先连续排布，msSanitizer 可直接扫描全部 12 次融合内核启动。
+另外，ATK 的 204 个连续 PCW 正向用例与 57 个异常用例分别覆盖精度检查（`cv_fused_double_benchmark`）和 ACLNN 工作区查询错误码核对；所有输入均为标准行优先连续排布，msSanitizer 可直接扫描全部 12 次融合内核启动。
 
 ### PCW 性能
 

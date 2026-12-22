@@ -33,24 +33,34 @@ ge::graphStatus CheckShape(gert::TilingContext *context, size_t input, std::init
         matches = matches && shape.GetDim(axis++) == dim;
     }
     if (!matches) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[input], "Invalid shape.");
+        std::string expectedText = "[";
+        bool first = true;
+        for (int64_t dim : expected) {
+            if (!first) {
+                expectedText += ",";
+            }
+            first = false;
+            expectedText += std::to_string(dim);
+        }
+        expectedText += "]";
+        OP_LOGE_FOR_INVALID_SHAPE(context->GetNodeName(), Names[input], ActualShape(shape), expectedText);
         return ge::GRAPH_FAILED;
     }
     return ge::GRAPH_SUCCESS;
 }
 
-// 校验输入为标准行优先连续排布（stride=1，conv 为 PCW 布局）并写出紧凑步长。
-// GE 可能省略连续视图的步长，此时直接推导标准连续步长。
-ge::graphStatus ReadStrides(gert::TilingContext *context, size_t input, uint64_t *pitch)
+// 校验输入为标准行优先连续排布（stride=1，conv 为 PCW 布局）且连续步长不溢出 UINT64_MAX。
+// GE 可能省略连续视图的步长，此时直接按标准连续步长校验溢出。
+ge::graphStatus CheckContiguousStrides(gert::TilingContext *context, size_t input)
 {
     const auto &shape = context->GetDynamicInputShape(input, 0)->GetOriginShape();
     const auto rank = shape.GetDimNum();
     const auto *strides = context->GetDynamicInputStride(input, 0);
     const bool dense = strides == nullptr || strides->GetDimNum() == 0;
     if (!dense && strides->GetDimNum() != rank) {
-        const std::string reason = "Expected contiguous row-major (PCW, stride=1) strides for " +
-            ActualShape(shape) + ", got stride rank " + std::to_string(strides->GetDimNum());
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[input], reason.c_str());
+        OP_LOGE_FOR_INVALID_STRIDE(
+            context->GetNodeName(), Names[input],
+            "rank " + std::to_string(strides->GetDimNum()), "rank " + std::to_string(rank));
         return ge::GRAPH_FAILED;
     }
     bool empty = false;
@@ -68,24 +78,24 @@ ge::graphStatus ReadStrides(gert::TilingContext *context, size_t input, uint64_t
         if (!dense) {
             const int64_t actual = strides->GetStride(i);
             if (actual < 0) {
-                const std::string reason = "Expected non-negative contiguous strides for " +
-                    ActualShape(shape) + ", got " + std::to_string(actual) + " on axis " + std::to_string(i);
-                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[input], reason.c_str());
+                OP_LOGE_FOR_INVALID_STRIDE(
+                    context->GetNodeName(), Names[input],
+                    "axis " + std::to_string(i) + "=" + std::to_string(actual),
+                    "non-negative contiguous stride " + std::to_string(next));
                 return ge::GRAPH_FAILED;
             }
             if (!empty && dim > 1 && static_cast<uint64_t>(actual) != next) {
-                const std::string reason = "Only contiguous row-major (PCW, stride=1) layout is supported for " +
-                    ActualShape(shape) + ", expected stride " + std::to_string(next) + " on axis " +
-                    std::to_string(i) + ", got " + std::to_string(actual);
-                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[input], reason.c_str());
+                OP_LOGE_FOR_INVALID_STRIDE(
+                    context->GetNodeName(), Names[input],
+                    "axis " + std::to_string(i) + "=" + std::to_string(actual),
+                    "contiguous row-major stride " + std::to_string(next));
                 return ge::GRAPH_FAILED;
             }
         }
-        pitch[i] = next;
         if (next > std::numeric_limits<uint64_t>::max() / size) {
-            const std::string reason = "Expected representable contiguous strides for " +
-                ActualShape(shape) + ", dense stride overflows on axis " + std::to_string(i);
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[input], reason.c_str());
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+                context->GetNodeName(), Names[input], ActualShape(shape),
+                "dense stride overflows UINT64_MAX on axis " + std::to_string(i));
             return ge::GRAPH_FAILED;
         }
         next *= size;
@@ -100,44 +110,47 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     const auto *attrs = context->GetAttrs();
     const auto *align = attrs ? attrs->GetAttrPointer<bool>(0) : nullptr;
     const auto *sentinel = attrs ? attrs->GetAttrPointer<int64_t>(1) : nullptr;
-    if (!align || !sentinel) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "attributes", "Expected align_mode and null_block_id.");
+    if (!align) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "align_mode");
+        return ge::GRAPH_FAILED;
+    }
+    if (!sentinel) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "null_block_id");
         return ge::GRAPH_FAILED;
     }
     uint64_t layers = 0;
     for (size_t group = 0; group < StateIndicesInput; ++group) {
         const auto *info = context->GetIrInputInstanceInfo(group);
         if (!info) {
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-                context->GetNodeName(), Names[group], "Expected a dynamic input group, got no group.");
+            OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), Names[group]);
             return ge::GRAPH_FAILED;
         }
         const auto count = info->GetInstanceNum();
         if (group == StateRefInput) {
             layers = count;
             if (layers == 0 || layers > UINT32_MAX) {
-                const std::string reason = "Expected 1..UINT32_MAX dynamic pages, got " + std::to_string(layers);
-                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[group], reason.c_str());
+                OP_LOGE_FOR_INVALID_LISTSIZE(
+                    context->GetNodeName(), Names[group], std::to_string(layers),
+                    "[1, " + std::to_string(UINT32_MAX) + "]");
                 return ge::GRAPH_FAILED;
             }
         } else if (count != layers) {
-            const std::string reason = "Expected " + std::to_string(layers) + " layers, got " +
-                std::to_string(count);
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[group], reason.c_str());
+            OP_LOGE_FOR_INVALID_LISTSIZE(
+                context->GetNodeName(), Names[group], std::to_string(count), std::to_string(layers));
             return ge::GRAPH_FAILED;
         }
     }
     for (size_t i = 0; i < InputCount; ++i) {
         if (!context->GetDynamicInputShape(i, 0) || !context->GetDynamicInputDesc(i, 0)) {
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[i], "Missing input descriptor.");
+            OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), Names[i]);
             return ge::GRAPH_FAILED;
         }
         const auto type = context->GetDynamicInputDesc(i, 0)->GetDataType();
         const auto &rule = i < StateIndicesInput ? PageTypes[i] : RequestType;
         if (std::find(rule.types.begin(), rule.types.end(), type) == rule.types.end()) {
-            const std::string reason = std::string("Expected ") + rule.description + ", got GE dtype " +
-                std::to_string(static_cast<int>(type));
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[i], reason.c_str());
+            OP_LOGE_FOR_INVALID_DTYPE(
+                context->GetNodeName(), Names[i], "GE dtype " + std::to_string(static_cast<int>(type)),
+                rule.description);
             return ge::GRAPH_FAILED;
         }
     }
@@ -149,16 +162,34 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
         const auto firstType = context->GetDynamicInputDesc(group, 0)->GetDataType();
         for (size_t layer = 1; layer < layers; ++layer) {
             const auto *desc = context->GetDynamicInputDesc(group, layer);
-            if (!desc || desc->GetDataType() != firstType) {
-                const std::string reason = "Layer " + std::to_string(layer) +
-                    " must have the same dtype as layer 0.";
-                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[group], reason.c_str());
+            const std::string layerParam = std::string(Names[group]) + "[" + std::to_string(layer) + "]";
+            if (!desc) {
+                OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), layerParam);
+                return ge::GRAPH_FAILED;
+            }
+            if (desc->GetDataType() != firstType) {
+                OP_LOGE_FOR_INVALID_DTYPE(
+                    context->GetNodeName(), layerParam,
+                    "GE dtype " + std::to_string(static_cast<int>(desc->GetDataType())),
+                    "GE dtype " + std::to_string(static_cast<int>(firstType)) + " (same as layer 0)");
                 return ge::GRAPH_FAILED;
             }
         }
     }
-    if (state.GetDimNum() != 4 || conv.GetDimNum() != 3 || key.GetDimNum() != 4 || batch.GetDimNum() != 1) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "shapes", "Expected rank 4 state and key, rank 3 conv and rank 1 request vectors.");
+    if (state.GetDimNum() != 4) {
+        OP_LOGE_FOR_INVALID_SHAPEDIM(context->GetNodeName(), Names[StateRefInput], std::to_string(state.GetDimNum()), "4");
+        return ge::GRAPH_FAILED;
+    }
+    if (conv.GetDimNum() != 3) {
+        OP_LOGE_FOR_INVALID_SHAPEDIM(context->GetNodeName(), Names[ConvRefInput], std::to_string(conv.GetDimNum()), "3");
+        return ge::GRAPH_FAILED;
+    }
+    if (key.GetDimNum() != 4) {
+        OP_LOGE_FOR_INVALID_SHAPEDIM(context->GetNodeName(), Names[KeyInput], std::to_string(key.GetDimNum()), "4");
+        return ge::GRAPH_FAILED;
+    }
+    if (batch.GetDimNum() != 1) {
+        OP_LOGE_FOR_INVALID_SHAPEDIM(context->GetNodeName(), Names[StateIndicesInput], std::to_string(batch.GetDimNum()), "1");
         return ge::GRAPH_FAILED;
     }
     const auto blocks = state.GetDim(0);
@@ -172,11 +203,12 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
         channels <= 0 || channels > INT32_MAX || history <= 0 || history > INT32_MAX ||
         slots < 0 || slots > history || requests <= 0 || key.GetDim(0) < requests ||
         layers > UINT64_MAX / static_cast<uint64_t>(requests)) {
-        const std::string reason = "Expected positive P,HK,HV with HK dividing HV, 1<=C,W<=INT32_MAX, "
-            "0<=S<=W, R>=B>0 and D*B within UINT64_MAX; got state=" + ActualShape(state) +
-            ", conv=" + ActualShape(conv) + ", normalized_key=" + ActualShape(key) +
-            ", state_indices=" + ActualShape(batch) + ", D=" + std::to_string(layers);
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "dimensions", reason.c_str());
+        const std::string actual = "state=" + ActualShape(state) + ", conv=" + ActualShape(conv) +
+            ", normalized_key=" + ActualShape(key) + ", state_indices=" + ActualShape(batch) +
+            ", D=" + std::to_string(layers);
+        OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
+            context->GetNodeName(), "state,conv,normalized_key,state_indices,D", actual,
+            "Expected positive P,HK,HV with HK dividing HV, 1<=C,W<=INT32_MAX, 0<=S<=W, R>=B>0 and D*B within UINT64_MAX");
         return ge::GRAPH_FAILED;
     }
     if (CheckShape(context, StateRefInput, {blocks, heads, ValueDim, KeyDim}) != ge::GRAPH_SUCCESS ||
@@ -187,13 +219,14 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
         return ge::GRAPH_FAILED;
     }
     if (context->GetPlatformInfo() == nullptr) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "platform", "Platform information is required.");
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "platform_info");
         return ge::GRAPH_FAILED;
     }
     platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
     const auto arch = platform.GetCurNpuArch();
     if (arch != NpuArch::DAV_2201 && arch != NpuArch::DAV_3510) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "platform", "RecoverSSM supports only DAV_2201 and DAV_3510.");
+        OP_LOGE_FOR_INVALID_VALUE(
+            context->GetNodeName(), "npu_arch", std::to_string(static_cast<int>(arch)), "DAV_2201 or DAV_3510");
         return ge::GRAPH_FAILED;
     }
     const bool a5 = arch == NpuArch::DAV_3510;
@@ -206,9 +239,8 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
             : workCount;
     const uint64_t groups = std::min<uint64_t>(maxGroups, totalUnits);
     if (groups == 0) {
-        const std::string reason = "Expected at least 2 AIVs, got " +
-            std::to_string(platform.GetCoreNumAiv());
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "platform", reason.c_str());
+        OP_LOGE_FOR_INVALID_VALUE(
+            context->GetNodeName(), "aiv_core_num", std::to_string(platform.GetCoreNumAiv()), ">= 2");
         return ge::GRAPH_FAILED;
     }
     uint64_t ubBytes = 0;
@@ -216,16 +248,17 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     const bool bf16 = context->GetDynamicInputDesc(StateRefInput, 0)->GetDataType() == ge::DT_BF16;
     const uint32_t requiredUb = CommitUbBytes(a5, bf16, slots) + UbGuard;
     if (ubBytes < requiredUb) {
-        const std::string reason = "Expected at least " + std::to_string(requiredUb) + " UB bytes, got " + std::to_string(ubBytes);
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "platform", reason.c_str());
+        const char *platformName = a5 ? "DAV_3510" : "DAV_2201";
+        OP_LOGE_FOR_INVALID_VALUE(
+            context->GetNodeName(), "ub_size",
+            std::string(platformName) + " " + std::to_string(ubBytes) + " bytes",
+            std::string(">= ") + std::to_string(requiredUb) + " bytes on " + platformName);
         return ge::GRAPH_FAILED;
     }
     const uint32_t mode = bf16 ? StateBf16Mask : 0U;
     CommitTiling tiling{};
-    uint64_t *pitch[] = {tiling.stride.state, tiling.stride.correction, tiling.stride.conv,
-                         tiling.stride.key, tiling.stride.decay};
     for (size_t group = 0; group < StateIndicesInput; ++group) {
-        if (ReadStrides(context, group, pitch[group]) != ge::GRAPH_SUCCESS) {
+        if (CheckContiguousStrides(context, group) != ge::GRAPH_SUCCESS) {
             return ge::GRAPH_FAILED;
         }
     }
@@ -252,14 +285,24 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     }
     for (size_t i = 0; i < PlanVectors; ++i) {
         if (CheckShape(context, StateIndicesInput + i, {requests}) != ge::GRAPH_SUCCESS ||
-            ReadStrides(context, StateIndicesInput + i, &tiling.requestPitch[i]) != ge::GRAPH_SUCCESS) {
+            CheckContiguousStrides(context, StateIndicesInput + i) != ge::GRAPH_SUCCESS) {
             return ge::GRAPH_FAILED;
         }
     }
     auto *raw = context->GetRawTilingData();
     auto *workspace = context->GetWorkspaceSizes(1);
-    if (raw == nullptr || raw->GetData() == nullptr || raw->GetCapacity() < sizeof(tiling) || workspace == nullptr) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "tiling", "Tiling output storage is unavailable.");
+    if (raw == nullptr || raw->GetData() == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "raw_tiling_data");
+        return ge::GRAPH_FAILED;
+    }
+    if (raw->GetCapacity() < sizeof(tiling)) {
+        OP_LOGE_FOR_INVALID_VALUE(
+            context->GetNodeName(), "raw_tiling_capacity", std::to_string(raw->GetCapacity()),
+            ">= " + std::to_string(sizeof(tiling)));
+        return ge::GRAPH_FAILED;
+    }
+    if (workspace == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "workspace");
         return ge::GRAPH_FAILED;
     }
     std::memcpy(raw->GetData(), &tiling, sizeof(tiling));
@@ -268,7 +311,9 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     // 空缓存没有可重放的 token，生成的执行器无需系统工作区。
     const uint64_t systemBytes = slots == 0 ? 0 : platform.GetLibApiWorkSpaceSize();
     if (systemBytes > WorkspaceLimit) {
-        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "workspace", "Runtime workspace exceeds the budget.");
+        OP_LOGE_FOR_INVALID_VALUE(
+            context->GetNodeName(), "workspace", std::to_string(systemBytes),
+            "<= " + std::to_string(WorkspaceLimit));
         return ge::GRAPH_FAILED;
     }
     workspace[0] = systemBytes;

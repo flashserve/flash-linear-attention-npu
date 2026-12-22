@@ -96,22 +96,10 @@ constexpr uint32_t CommitUbBytes(bool a5, bool bf16, uint64_t slots)
 }
 constexpr int32_t NoBoundary = -1;
 
-// 同一动态输入列表的各层共用一组以元素计的步长。
-enum PageAxis : uint32_t { OuterAxis, HeadAxis, RowAxis, ColumnAxis, PageRank };
-enum ConvAxis : uint32_t { BlockAxis, ChannelAxis, TokenAxis, ConvRank };
-struct PageStrides {
-    uint64_t state[PageRank];
-    uint64_t correction[PageRank];
-    uint64_t conv[ConvRank];
-    uint64_t key[PageRank];
-    uint64_t decay[PageRank];
-};
 constexpr uint64_t WorkspaceLimit = 200ULL * 1024 * 1024;
 constexpr uint32_t PlanVectors = 6;
 struct CommitTiling {
-    PageStrides stride;
     uint64_t layers, blocks, heads, requests, workCount, groups, valueHeadsPerKeyHead;
-    uint64_t requestPitch[PlanVectors];
     int64_t nullBlockId;
     uint32_t channels, history, cacheTokens, rowsPerAiv, tokensPerSlot;
     uint32_t alignMode;

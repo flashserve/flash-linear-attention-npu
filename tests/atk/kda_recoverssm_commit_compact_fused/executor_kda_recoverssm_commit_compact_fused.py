@@ -31,8 +31,14 @@ def golden(conv_layers, state_layers, correction_layers, normalized_key_layers,
            decay_layers, state_indices, state_commit_lens, final_state_indices,
            boundary_commit_lens=None,
            boundary_state_indices=None, boundary_recovery_lens=None,
-           *, align_mode=False, null_block_id=-1):
-    """CPU reference for the layered, strided in-place updates."""
+           *, align_mode=False, null_block_id=-1, return_fp64_state=False):
+    """CPU reference for the layered, strided in-place updates.
+
+    When return_fp64_state is False, runs the FP32 benchmark reference and writes
+    quantized outputs back into state_layers in-place. When return_fp64_state is
+    True, evaluates the recurrence in true FP64 without quantizing intermediate
+    or final states and returns the list of FP64 state tensors.
+    """
     groups = (conv_layers, state_layers, correction_layers, normalized_key_layers, decay_layers)
     if not state_layers or any(len(group) != len(state_layers) for group in groups):
         raise ValueError("Expected the same positive layer count for all page types")
@@ -78,22 +84,26 @@ def golden(conv_layers, state_layers, correction_layers, normalized_key_layers,
             elif aligned != 0:
                 raise ValueError("Invalid ordinary/boundary length partition")
         plan.append((b, src, steps, dst, boundary, cut))
-    for conv, state, correction, key, decay in zip(*groups):
+    fp64_states = [s.double().clone() for s in state_layers] if return_fp64_state else None
+    calc_dtype = torch.float64 if return_fp64_state else torch.float32
+    for layer_idx, (conv, state, correction, key, decay) in enumerate(zip(*groups)):
+        target_state = fp64_states[layer_idx] if return_fp64_state else state
         for b, src, steps, dst, boundary, cut in plan:
             # Capture both overlapping source windows before either destination is written.
             history = conv[src].clone()
-            live = state[src].float()
+            live = target_state[src].to(calc_dtype).clone()
             for t in range(steps):
-                keys = key[b, :, t].float().repeat_interleave(hv // hk, dim=0).unsqueeze(-2)
-                scales = decay[b, :, t].float().repeat_interleave(hv // hk, dim=0).unsqueeze(-2)
-                corr = correction[b, :, t].float().unsqueeze(-1)
+                keys = key[b, :, t].to(calc_dtype).repeat_interleave(hv // hk, dim=0).unsqueeze(-2)
+                scales = decay[b, :, t].to(calc_dtype).repeat_interleave(hv // hk, dim=0).unsqueeze(-2)
+                corr = correction[b, :, t].to(calc_dtype).unsqueeze(-1)
                 decayed = live * scales
                 live = decayed + corr * keys
                 if boundary is not None and t + 1 == cut and boundary != dst:
-                    state[boundary].copy_(live)
+                    target_state[boundary].copy_(live)
                     conv[boundary, :, :width].copy_(history[:, cut - 1:cut - 1 + width])
-            state[dst].copy_(live)
+            target_state[dst].copy_(live)
             conv[dst, :, :width].copy_(history[:, steps - 1:steps - 1 + width])
+    return fp64_states
 
 
 def snapshot_metrics(actual, golden):
@@ -303,7 +313,7 @@ def check_rejected(kind, operator, pages, plan, options):
     elif kind == "state-rank":
         pages[1] = [page[0] for page in pages[1]]
     elif kind == "head-ratio":
-        pages[1] = [page[:, :3] for page in pages[1]]
+        pages[1] = [page[:, :3].contiguous() for page in pages[1]]
     elif kind == "missing-boundary":
         options["align_mode"] = True
     elif kind == "vector-rank":
@@ -313,14 +323,17 @@ def check_rejected(kind, operator, pages, plan, options):
     elif kind == "record-count":
         pages[3] = [page[:4] for page in pages[3]]
     elif kind == "history":
-        pages[0] = [page[..., :2] for page in pages[0]]
+        pages[0] = [page[..., :2].contiguous() for page in pages[0]]
     else:
         raise ValueError(f"Unknown negative fixture: {kind}")
     try:
         operator(*pages, *plan, **options)
     except RuntimeError as exc:
-        if f"GetWorkspaceSize failed: {status}" not in str(exc):
-            raise AssertionError(f"{kind}: unexpected ACLNN rejection") from exc
+        msg = str(exc)
+        if f"GetWorkspaceSize failed: {status}" not in msg:
+            raise AssertionError(f"{kind}: unexpected ACLNN rejection: {msg}") from exc
+        if status == 561002 and "Error message:" not in msg:
+            raise AssertionError(f"{kind}: missing structured DFX error message: {msg}") from exc
     else:
         raise AssertionError(f"{kind}: ACLNN accepted invalid input")
 
@@ -337,7 +350,13 @@ class FunctionApi(BaseApi):
         self.accuracy_case = None
         self.negative = None
         dtype, conv_dtype = DTYPES[state], DTYPES[conv]
+        self.fixture = fixture
         self.reference = device.type == "cpu"
+        is_golden_task = bool(getattr(self.task_result, "is_benchmark_task", False))
+        if device.type == "cpu":
+            self.role = "golden" if is_golden_task else "benchmark"
+        else:
+            self.role = "dut"
         if fixture in ("accuracy", "negative"):
             profile = dict(PROFILES[layout]) if fixture == "accuracy" else dict(slots=3)
             slots = profile.pop("slots")
@@ -378,8 +397,12 @@ class FunctionApi(BaseApi):
                 check_rejected(self.negative, self.operator, self.pages, self.plan, self.options)
             # A successful record means the DUT returned the expected ACLNN error.
             return torch.ones(1, dtype=torch.int32, device=self.plan[0].device)
+        fp64_states = None
         if self.reference:
-            golden(*self.pages, *self.plan, **self.options)
+            fp64_states = golden(
+                *self.pages, *self.plan, **self.options,
+                return_fp64_state=(self.role == "golden"),
+            )
         else:
             if self.task_result.mssanitizer:
                 # Drain fixture copies before launching the sanitized kernel.
@@ -392,4 +415,12 @@ class FunctionApi(BaseApi):
             cpu, expected, plan = restore(self.accuracy_case, "cpu")
             golden(*cpu, *plan, **self.options)
             verify_case_outputs(self.accuracy_case, cpu, expected, self.page_owners)
-        return tuple(t.view(torch.int16) for t in self.owners[:self.conv_count]) + self.owners[self.conv_count:]
+        conv_outputs = tuple(t.view(torch.int16) for t in self.owners[:self.conv_count])
+        if self.role == "golden":
+            if self.fixture == "model":
+                state_outputs = (torch.stack(fp64_states, dim=0),)
+            else:
+                state_outputs = tuple(fp64_states)
+        else:
+            state_outputs = self.owners[self.conv_count:]
+        return conv_outputs + state_outputs

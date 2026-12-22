@@ -24,6 +24,19 @@ PROFILES = {
     "single-channel": dict(slots=4, channels=1, history_extra=2, aligned=True),
     "bulk1d-head-split": dict(slots=4, layers=1, value_heads=8, key_heads=2,
                               channels=64, history_extra=2, aligned=True),
+    "zero-extra-history": dict(slots=8, channels=4, history_extra=0, aligned=True),
+    "ordinary-wide-pcw": dict(slots=12, channels=35, history_extra=150),
+    "high-gva-ratio": dict(slots=6, value_heads=8, key_heads=1,
+                           channels=4, history_extra=4, aligned=True),
+    "multi-slot-24": dict(slots=24, value_heads=2, key_heads=1,
+                          channels=8, history_extra=4, aligned=True),
+}
+CV_FUSED_DOUBLE_BENCHMARK = {
+    "cv_fused_double_benchmark": {
+        "max_re_ratio": 5,
+        "avg_re_ratio": 1.5,
+        "root_mean_squared_ratio": 1.5,
+    }
 }
 NEGATIVES = ("empty-list", "layer-count", "state-width", "vector-length", "mixed-dtype", "key-dtype",
              "correction-dtype", "conv-dtype", "state-rank", "head-ratio", "missing-boundary", "vector-rank",
@@ -44,7 +57,7 @@ def make_case(index, name, requests, seed=1729):
         "id": index, "default_seed": seed, "name": name,
         "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
         "version": "v2.1", "api": "pytorch", "api_type": f"executor_{OP}",
-        "backward": False, "standard": {"acc": "double_benchmark", "perf": "not_key", "mem": 1.1},
+        "backward": False, "standard": {"acc": CV_FUSED_DOUBLE_BENCHMARK, "perf": "not_key", "mem": 1.1},
         "inputs": [{"name": "state_indices", "type": "tensor", "required": True,
                     "dtype": "int32", "shape": [requests], "range_values": 0, "backward": False}],
         "outputs": None,

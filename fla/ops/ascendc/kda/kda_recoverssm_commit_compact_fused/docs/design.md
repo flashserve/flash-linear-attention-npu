@@ -92,7 +92,7 @@ A2/A3 与 A5 均采用 **64 行/AIV**、每槽容纳 **8 个 token**（`A2A3Toke
 - **A2/A3（`arch22`）**：
   - FP32 模式配置 2 个输入/边界槽（`state0_/1_`）+ 2 个独立终态输出槽（`final0_/1_`）+ 独立拆分的 `k0_/g0_/k1_/g1_` 与 `c0_/c1_` 系数槽 + `8960 B` 错位 `Brcb` 临时区 + `16 KiB` 卷积区。重放段（`ReplaySegment`）采用后缀累积衰减合并，将段内 `T` 次整矩阵 `VMUL` 缩减为 1 次 `VMUL + T` 次 `VMLA`；带边界时前缀原位更新 `state0_/1_` 并立刻异步发射 `Boundary` `MTE3` 与下一头预取，后缀写入独立 `final0_/1_` 与 `Boundary` `MTE3` 并发执行。
   - BF16 模式配置 1 个 FP32 工作槽（`state0_`）+ 2 个紧凑输入槽（`boundary_` 双半槽）+ 2 个紧凑终态槽（`final0_/1_`）+ 2 个紧凑边界槽（`bndPacked_` 双半槽）+ `22 KiB` 卷积区；每次 `CastState<true, true>` 后均带 `PipeBarrier<PIPE_V>()`，确保跨 head 复用 `state0_` 无 WAR 冒险。
-- **连续行优先 PCW 搬运与对齐保护**：所有缓存与请求向量均由 Host `ReadStrides` 强制校验为标准行优先连续排布（conv 为 PCW `[P, C, W]`）；状态和系数在 32 B 对齐时走零开销 `DataCopy` 快路径，遇到非 32 B 对齐 `storage_offset` 时自动回退至 `DataCopyPad` / `TransferVector`。卷积在短历史（`prefix * 2 < 32 B`、`W <= 32`）下走 Bulk1D + `Gather` 批量搬运，常规 PCW 走 `LoadConvChunk`/`StoreConvChunk` 双缓冲并发搬运。
+- **连续行优先 PCW 搬运与对齐保护**：所有缓存与请求向量均由 Host `CheckContiguousStrides` 强制校验为标准行优先连续排布（conv 为 PCW `[P, C, W]`）；状态和系数在 32 B 对齐时走零开销 `DataCopy` 快路径，遇到非 32 B 对齐 `storage_offset` 时自动回退至 `DataCopyPad` / `TransferVector`。卷积在短历史（`prefix * 2 < 32 B`、`W <= 32`）下走 Bulk1D + `Gather` 批量搬运，常规 PCW 走 `LoadConvChunk`/`StoreConvChunk` 双缓冲并发搬运。
 
 #### GM 地址与容量
 
@@ -167,7 +167,7 @@ Host `TileCommit` 读取平台 L2 容量 `l2Bytes`，在估算总 State 读写�
 
 ### 2.4 元数据、同步与验证
 
-上游计划按当前模式提供三个必需请求向量及三个边界可选向量；调用方传入五组逐层张量。Host 将五组共享步长、公共维度、请求向量步长、align_mode 和 null_block_id 写入 tiling。AIV 用 ListTensorDesc::GetDataPtr(d) 从对应组取逻辑首地址，按工作项 (d,b) 和本组共享步长寻址，F 由 W、S 计算。
+上游计划按当前模式提供三个必需请求向量及三个边界可选向量；调用方传入五组逐层张量。Host 校验全部输入的标准行优先连续步长，并将公共维度、`align_mode`、`null_block_id`、`streamStates` 与 `canBypassStateL2` 写入紧凑 `CommitTiling`（96 B）。AIV 直接按 `ListTensorDesc` 头部偏移读取五路 64 位层指针表，按工作项 `(d,b)` 以紧凑行优先公式寻址，`F` 由 `W`、`S` 计算。
 
 `blockDim`、TilingKey 和序列化 tiling data 由同一次 host tiling 产生。直调验证采用同一组结果。绝对 GM 偏移用 64 位计算，请求元数据字段为独立 INT32 数组。
 
