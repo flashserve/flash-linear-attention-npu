@@ -472,7 +472,6 @@ struct PrepareVec {
             if (j.epoch > 1) Wait(j.flag + 2 * LINE, j.epoch - 1);
         }
         WriteFactor<NEGK>(j.rec);
-        WriteFactor<KRES>(j.rec);
         WriteFactor<VB>(j.rec);
         WriteFactor<QG>(j.rec);
         Mul(Ub<float>(MatrixTmp, 256), Ub<float>(GammaEye, 256), expRows[last * 8],
@@ -483,7 +482,7 @@ struct PrepareVec {
         SetFlag<HardEvent::V_MTE3>(EVENT_ID4);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID4);
         DataCopy(Gm<bfloat16_t>(j.rec + GAMMA), gamma, 256);
-        // 全部五笔完成才能发布。后续注意力写出前的 MTE3_V 也先于下一块复用。
+        // 前四笔完成才发布首批。后续注意力写出前的 MTE3_V 也先于下一块复用。
         SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
         // 预先标记旧打分缓冲可写，未命中才配对。MTE2 不依赖下面的门控计算。
         if (!hit) SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
@@ -501,6 +500,8 @@ struct PrepareVec {
         PipeBarrier<PIPE_V>();
         WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
         PublishFactor(j);
+        // KRES 仅在 WaitSolve 后使用。复用本块注意力前的 MTE3→V 与解写完的确认。
+        WriteFactor<KRES>(j.rec);
         if (!hit) {
             WaitScore(j);
 
