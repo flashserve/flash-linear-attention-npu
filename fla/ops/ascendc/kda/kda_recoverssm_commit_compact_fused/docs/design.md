@@ -15,7 +15,7 @@ X[0] = state[d][src,hv]
 X[t+1,v,j] = X[t,v,j]*decay[d][b,hk,t,j] + correction[d][b,hv,t,v]*normalized_key[d][b,hk,t,j]
 ```
 
-普通模式与对齐模式共用 `commit_lens`（T = `commit_lens[b]`），普通模式忽略三个边界可选向量。对齐模式要求三个边界可选向量全部提供：普通状态行令 `boundary_commit_lens[b] = 0`，边界分支行令 `boundary_commit_lens[b] = T` 并读取 `L = boundary_recovery_lens[b]`。重放到 L 时保存 X[L]，继续到 T 时保存 X[T]，转换为状态 dtype 写回。卷积从提交前的源窗口 [T-1,T-1+F) 和有效的 [L-1,L-1+F) 复制到对应目标的 [0,F)。
+普通模式与对齐模式共用 `state_commit_lens`（T = `state_commit_lens[b]`），普通模式忽略三个边界可选向量。对齐模式要求三个边界可选向量全部提供：普通状态行令 `boundary_commit_lens[b] = 0`，边界分支行令 `boundary_commit_lens[b] = T` 并读取 `L = boundary_recovery_lens[b]`。重放到 L 时保存 X[L]，继续到 T 时保存 X[T]，转换为状态 dtype 写回。卷积从提交前的源窗口 [T-1,T-1+F) 和有效的 [L-1,L-1+F) 复制到对应目标的 [0,F)。
 
 空请求、源块或最终块号≤null_block_id 时跳过。有效目标和源均须在 [0,P) 内；跨请求写范围互斥并避开其他请求的源块。源可与目标重合。边界和最终目标相同仅在 L=T 时合法，同址窗口与状态只需写一次。
 
@@ -70,13 +70,13 @@ v in [64*aivLane, 64*(aivLane+1)), k in [0,K)
 这段伪代码把层和请求组成融合任务。总任务数 `Nwork=D*B`，任务编号 `work` 从 0 到 `Nwork-1`。
 
 - **A2/A3**：两个相邻 block 组成一个 group（`aivLane=0/1` 分别负责状态行 `[0,64)` 与 `[64,128)` 及对应卷积通道片）。`Nwork < maxGroups` 时按 `(work, head)` 连续切片拉满核数；常规规模下优先预扫描有效请求表做紧凑调度（`requests <= 256`）并错开起始偏移，减少多核对同一 block 的 HBM 热点争抢；超大规模回退到按层/请求轮转分派。
-- **A5**：同样采用 2-AIV/group 协同（`64 行/AIV`，每行 512 B 无填充）。`BuildActiveRequests` 对 `requests <= 256` 预扫描有效请求表并按组错开起始偏移；`S <= 8` 且 `D >= groups` 且 `Nwork > groups` 时开启跨任务 `streamStates` 预取。Host Tiling 读取平台 L2 容量，按 `总 State 流量 > l2Bytes / 2` 且状态行连续统一计算 `canBypassStateL2`，小工作集保留 L2 命中、大工作集关闭 State L2 缓存。
+- **A5**：同样采用 2-AIV/group 协同（`64 行/AIV`，每行 512 B 无填充）。`BuildActiveRequests` 对 `requests <= 256` 预扫描有效请求表并按组错开起始偏移；`S <= 8` 且 `D >= groups` 且 `Nwork > groups` 时开启跨任务 `streamStates` 预取。Host Tiling 读取平台 L2 容量，按 `总 State 流量 > l2Bytes / 2` 统一计算 `canBypassStateL2`，小工作集保留 L2 命中、大工作集关闭 State L2 缓存。
 - `blockDim` 是启动的逻辑 block 数，A2/A3 与 A5 均满足 `blockDim = 2 * groups`。
 - `k` 是 K 维列下标，范围为 `[0,K)`。它与行下标 `v` 一起定位当前状态矩阵中的元素。
 
 KDA 对每个 token 的递推为读取缓存的逐列 decay，然后令 `X[t+1,v,k]=X[t,v,k]*decay+correction[t,v]*normalized_key[t,k]`。`t` 按序从 0 递增到 `T-1`。处理完第 `L` 个 token 时保存边界状态，处理完第 `T` 个 token 时保存最终状态。并行的卷积路径将源块中最终窗口 `[T-1,T-1+F)` 复制到最终目标的 `[0,F)`；有边界快照时，还将 `[L-1,L-1+F)` 复制到边界目标的 `[0,F)`。
 
-work 和地址用 64 位计算，除法向下取整。必传请求数组始终存在且 B 至少为 1；设备按各请求的 commit_len 跳过空请求的读写，全零批仍可启动 kernel。参考用例 D=2、B=2 时有 4 个融合工作项。S=0 时所有合法请求均为 T=0 的空请求。T=0 时跳过 KDA 与卷积写入，避免访问负的 T-1 窗口。Stage 依据 `GetCurNpuArch()`（`DAV_2201` / `DAV_3510`）和 `initial_state` dtype 选择行分工及转换路径，并按卷积布局选择搬运路径。
+work 和地址用 64 位计算，除法向下取整。必传请求数组始终存在且 B 至少为 1；设备按各请求的 state_commit_len 跳过空请求的读写，全零批仍可启动 kernel。参考用例 D=2、B=2 时有 4 个融合工作项。S=0 时所有合法请求均为 T=0 的空请求。T=0 时跳过 KDA 与卷积写入，避免访问负的 T-1 窗口。Stage 依据 `GetCurNpuArch()`（`DAV_2201` / `DAV_3510`）和 `initial_state` dtype 选择行分工及转换路径，并按卷积窗口尺寸选择 Bulk1D 或常规 PCW 搬运路径。
 
 | Stage | 类型及执行单元 | 功能 | 主要空间 |
 | --- | --- | --- | --- |
@@ -92,13 +92,13 @@ A2/A3 与 A5 均采用 **64 行/AIV**、每槽容纳 **8 个 token**（`A2A3Toke
 - **A2/A3（`arch22`）**：
   - FP32 模式配置 2 个输入/边界槽（`state0_/1_`）+ 2 个独立终态输出槽（`final0_/1_`）+ 独立拆分的 `k0_/g0_/k1_/g1_` 与 `c0_/c1_` 系数槽 + `8960 B` 错位 `Brcb` 临时区 + `16 KiB` 卷积区。重放段（`ReplaySegment`）采用后缀累积衰减合并，将段内 `T` 次整矩阵 `VMUL` 缩减为 1 次 `VMUL + T` 次 `VMLA`；带边界时前缀原位更新 `state0_/1_` 并立刻异步发射 `Boundary` `MTE3` 与下一头预取，后缀写入独立 `final0_/1_` 与 `Boundary` `MTE3` 并发执行。
   - BF16 模式配置 1 个 FP32 工作槽（`state0_`）+ 2 个紧凑输入槽（`boundary_` 双半槽）+ 2 个紧凑终态槽（`final0_/1_`）+ 2 个紧凑边界槽（`bndPacked_` 双半槽）+ `22 KiB` 卷积区；每次 `CastState<true, true>` 后均带 `PipeBarrier<PIPE_V>()`，确保跨 head 复用 `state0_` 无 WAR 冒险。
-- **连续快路径与非连续/PWC 兼容**：两平台对连续行优先（`stride=1` 且 32 B 对齐）状态和系数走 `DataCopy` 快路径；对非连续 stride 或非 32 B 对齐视图自动回退至 `DataCopyPad` / `TransferStateRows` / `TransferVector`。卷积在连续 PCW 短历史（`prefix * 2 < 32 B`、`W <= 32`）下走 Bulk1D + `Gather` 批量搬运；常规 PCW 走 `LoadConvChunk`/`StoreConvChunk`（含超大步长回退与双缓冲 `DrainConv`）；PWC（`channelStride == 1`）及任意非连续卷积步长走 `DrainGeneralConv` 通用回退，严格保证同址写回顺序安全。
+- **连续行优先 PCW 搬运与对齐保护**：所有缓存与请求向量均由 Host `ReadStrides` 强制校验为标准行优先连续排布（conv 为 PCW `[P, C, W]`）；状态和系数在 32 B 对齐时走零开销 `DataCopy` 快路径，遇到非 32 B 对齐 `storage_offset` 时自动回退至 `DataCopyPad` / `TransferVector`。卷积在短历史（`prefix * 2 < 32 B`、`W <= 32`）下走 Bulk1D + `Gather` 批量搬运，常规 PCW 走 `LoadConvChunk`/`StoreConvChunk` 双缓冲并发搬运。
 
 #### GM 地址与容量
 
-Stable-ABI 调用 CMake 生成的公开 ACLNN 接口，按 GE 顺序传入五个 aclTensorList，复用 state、conv 列表作为原位输出。D 取列表长度，B 取 state_indices 的长度。调用方保证每组列表的各层形状和步长一致。tiling 读取各组第 0 层的步长，内核按层提取页地址。state、normalized_key、decay 的 K 轴和 correction 的 V 轴元素步长固定为 1。外层步长、conv 各轴及请求向量步长按实际值寻址。工作区仅保留运行时所需空间，上限为 200 MiB。S=0 时工作区为 0，内核直接返回。
+Stable-ABI 调用 CMake 生成的内部 Inner ACLNN 接口，按 GE 顺序传入五个 aclTensorList，复用 state、conv 列表作为原位输出。D 取列表长度，B 取 state_indices 的长度。调用方保证每组列表的各层形状一致且所有输入均为标准行优先连续排布（conv 为 PCW 布局）。tiling 校验各组第 0 层的连续步长，内核按层提取页地址并直接以紧凑行优先公式寻址。工作区仅保留运行时所需空间，上限为 200 MiB。S=0 时工作区为 0，内核直接返回。
 
-对任一列表 x 的第 d 层，逻辑坐标 i 的字节地址为 base(x[d]) + element_size(x[d]) × Σ i[a]·stride(x[d],a)。逻辑首地址已包含视图偏移。state 和 conv 的第一轴取物理块号；correction、normalized_key 和 decay 的第一轴取批内行号 b。同一列表各层的各轴元素步长须与该列表第 0 层完全一致；不同列表可采用不同步长。物理 PWC 的卷积页以转置后的逻辑 PCW 视图进入列表。
+对任一列表 x 的第 d 层，逻辑坐标 i 的字节地址按连续行优先步长计算。逻辑首地址已包含视图偏移。state 和 conv 的第一轴取物理块号；correction、normalized_key 和 decay 的第一轴取批内行号 b。
 
 #### Stage 0 统一 UB 分配
 
@@ -130,14 +130,14 @@ A5 `UpdateStateBatch` 在寄存器内直接解包并重放，状态行距为 512
 | `statePool_`（2 槽只读输入状态） | 65536 | 32768 | 仅保存输入初态，VF 结束即释放复用 |
 | `finalPool_`（2 槽独立终态输出） | 65536 | 32768 | 保存终态快照并由 MTE3 写回，`MTE3_V` 保护复用 |
 | `boundaryPool_`（2 槽边界/跨批工作区） | 65536 | 65536 | 保存双槽 boundary 快照（BF16 长窗另用槽 0 暂存跨批 FP32 状态） |
-| `conv_`（独立卷积区） | 28672 | 57344 | Bulk1D/Gather、提前并发搬运或通用 PWC/非连续回退 |
+| `conv_`（独立卷积区） | 28672 | 57344 | Bulk1D/Gather 或 PCW 提前并发搬运 |
 | **合计（+2048 B Guard 准入）** | **237568 (239616)** | **200704 (202752)** | 严格落在 256 KiB UB 内 |
 
 ### 2.3 搬运与吞吐估算
 
 下表按 Stage 0 的一个有效 `(d,b)` 工作项统计逻辑流量，含该层全部 H 个 head。实际 GM 流量还取决于 L2 命中情况。
 
-Host `TileCommit` 读取平台 L2 容量 `l2Bytes`，在状态行连续（`stride.state[RowAxis] == KeyDim`）且估算总 State 读写流量超过 `l2Bytes / 2` 时将 `canBypassStateL2` 置 1，否则置 0。大工作集关闭 State 的 L2 缓存以减少写分配与脏行驱逐，小工作集保留 L2 命中收益。A2/A3 仅对满足 32 B 对齐的地址叠加 L2 bypass 偏移，A5 通过 `SetL2CacheHint(CACHE_MODE_DISABLE)` 生效。
+Host `TileCommit` 读取平台 L2 容量 `l2Bytes`，在估算总 State 读写流量超过 `l2Bytes / 2` 时将 `canBypassStateL2` 置 1，否则置 0。大工作集关闭 State 的 L2 缓存以减少写分配与脏行驱逐，小工作集保留 L2 命中收益。A2/A3 仅对满足 32 B 对齐的地址叠加 L2 bypass 偏移，A5 通过 `SetL2CacheHint(CACHE_MODE_DISABLE)` 生效。
 
 本算子的 `op_host/CMakeLists.txt` 仅对 `ascend910b3` 和 `ascend910_9391` 添加编译标志 `-DL2_CACHE_HINT`，供 Ascend C 的 `SetL2CacheHint` 生成读取地址偏移。没有地址偏移时仍按原地址读取。该标志由构建目标决定，无运行时参数，不改变布局、数值或支持范围。移除该编译选项并重新构建即可恢复默认策略。
 
@@ -161,7 +161,7 @@ Host `TileCommit` 读取平台 L2 容量 `l2Bytes`，在状态行连续（`strid
 | 最终窗口 | `C*F*eConv` | `C*F*eConv` | 从源块的 `[T-1,T-1+F)` 写到最终块的 `[0,F)` |
 | 边界窗口 | `C*F*eConv` | `C*F*eConv` | 有效边界时从源块的 `[L-1,L-1+F)` 写到边界块的 `[0,F)`，无边界时读写均为 0 |
 
-每个 `(d,b)` 的卷积数据读写合计为 `2*C*F*eConv` B，有有效边界时为 `4*C*F*eConv` B。两种物理布局的逻辑字节数相同。整次调用对所有有效的 `(d,b)` 求和，得到 Stage 0 的卷积数据搬运量。Stage 0 总逻辑搬运量为 KDA 与卷积两部分之和，用该总量除以融合 kernel 的设备耗时估算逻辑搬运吞吐。
+每个 `(d,b)` 的卷积数据读写合计为 `2*C*F*eConv` B，有有效边界时为 `4*C*F*eConv` B。整次调用对所有有效的 `(d,b)` 求和，得到 Stage 0 的卷积数据搬运量。Stage 0 总逻辑搬运量为 KDA 与卷积两部分之和，用该总量除以融合 kernel 的设备耗时估算逻辑搬运吞吐。
 
 用 `msprof` 的 `op_summary` 记录融合 Stage 0 kernel 的 `Task Duration(us)`。调用链总耗时另行记录。
 
@@ -174,10 +174,10 @@ Host `TileCommit` 读取平台 L2 容量 `l2Bytes`，在状态行连续（`strid
 
 Stage 0 在本 AIV 内使用 MTE2→V 等待输入就绪。FP32 状态直接搬入带填充的 UB 行。A2/A3 分段展开 BF16 系数，按行 Cast BF16 状态。A5 在 VF 中将 BF16 系数和初值转换为 FP32。输入槽消费结束后用 V→MTE2 释放。写回之前等待 MTE2 完成，后续搬入等待仍在使用的 MTE3 槽位释放。A2/A3 的两个 AIV 分别处理互斥的状态行和卷积通道。
 
-V→MTE3 发布 boundary_state 或最终状态写回数据，MTE3→V / MTE3→MTE2 分别保护终态/边界槽和输入状态槽复用。A5 处理 BF16 状态时，批内在寄存器中进行 FP32 递推，长窗口跨批通过 `boundaryPool_[0]` 传递状态。卷积窗口使用独立 `conv_` 缓冲，连续 PCW 短历史走 Bulk1D + `Gather`，常规 PCW 在 KDA 计算期间提前并发搬运并用 `convFree_/convReady_` 保护复用，PWC 及非连续卷积通过 `DrainGeneralConv` 安全回退。
+V→MTE3 发布 boundary_state 或最终状态写回数据，MTE3→V / MTE3→MTE2 分别保护终态/边界槽和输入状态槽复用。A5 处理 BF16 状态时，批内在寄存器中进行 FP32 递推，长窗口跨批通过 `boundaryPool_[0]` 传递状态。卷积窗口使用独立 `conv_` 缓冲，短历史走 Bulk1D + `Gather`，常规 PCW 在 KDA 计算期间提前并发搬运并用 `convFree_/convReady_` 保护复用。
 
 同一 stream 先完成寻址表上传，再执行一个融合 Stage 0 kernel。每个卷积时间片须在源窗口就绪后启动写回，并在写回完成后复用 UB。调用方在 Stage 0 kernel 之后记录整次提交的完成 event。KDA 和卷积整理共用请求校验结果，跳过空请求或非法记录，地址计算前核对 T、L 及源和目标块范围。
 
-验收采用同一份 Verify 缓存、请求数组及两类初始状态。对同输入的 NPU 最终及边界快照分别与 CPU golden 比较，要求 MARE≤5、MERE≤1.5、RMSE≤1.5 同时成立。卷积历史、未写块和窗口外区域逐位比对。用例覆盖两种状态 dtype 与两种卷积 dtype 的四种组合，以及两种卷积布局、通道与历史尾片、同请求源目标别名、L=T、空计划及 T=8/9/16。A2/A3 与 A5 均验证同一任务的两个 AIV 行片互斥且完整覆盖所有 head 与通道片，并覆盖工作项数少于、等于和超过可用 group 数。设备时间线确认卷积 MTE2/MTE3 与 KDA Vector 时间重叠，并分别验证卷积时间片复用等待和源目标别名顺序。
+验收采用同一份 Verify 缓存、请求数组及两类初始状态。对同输入的 NPU 最终及边界快照分别与 CPU golden 比较，要求 MARE≤5、MERE≤1.5、RMSE≤1.5 同时成立。卷积历史、未写块和窗口外区域逐位比对。用例覆盖两种状态 dtype 与两种卷积 dtype 的四种组合，以及连续 PCW 通道与历史尾片、同请求源目标别名、L=T、空计划及 T=8/9/16/17。A2/A3 与 A5 均验证同一任务的两个 AIV 行片互斥且完整覆盖所有 head 与通道片，并覆盖工作项数少于、等于和超过可用 group 数。设备时间线确认卷积 MTE2/MTE3 与 KDA Vector 时间重叠，并分别验证卷积时间片复用等待和源目标别名顺序。
 
-新接口定向用例需包括 R≠P 且 state_indices[b]≠b、跨层步长一致且 storage offset 不同、请求向量非连续、普通模式省略可选项、对齐混批、L=T 同址写以及无效哨兵。直接调用 ACLNN 时必须按生成签名提供全部请求向量和两个输出别名。对 R<B、首层形状不符、四类非卷积缓存首层尾轴 stride 非 1 及 F≤0 验证 tiling 拒绝。旧接口结果不能替代这些用例的验收。
+新接口定向用例需包括 R≠P 且 state_indices[b]≠b、普通模式省略可选项、对齐混批、L=T 同址写、单通道 C=1、Bulk1D 按 head 切分以及无效哨兵。直接调用内部 ACLNN 时必须按生成签名提供全部请求向量和两个输出别名。对 R<B、首层形状不符、非连续 stride 及 F≤0 验证 tiling 拒绝。旧接口结果不能替代这些用例的验收。

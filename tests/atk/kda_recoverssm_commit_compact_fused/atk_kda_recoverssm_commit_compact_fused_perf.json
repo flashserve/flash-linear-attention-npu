@@ -9,7 +9,7 @@
     "api_type": "executor_kda_recoverssm_commit_compact_fused",
     "backward": false,
     "standard": {
-      "acc": "mixed_tolerance_bm",
+      "acc": "double_benchmark",
       "perf": "not_key",
       "mem": 1.1
     },
@@ -38,7 +38,7 @@
     "api_type": "executor_kda_recoverssm_commit_compact_fused",
     "backward": false,
     "standard": {
-      "acc": "mixed_tolerance_bm",
+      "acc": "double_benchmark",
       "perf": "not_key",
       "mem": 1.1
     },
@@ -67,7 +67,7 @@
     "api_type": "executor_kda_recoverssm_commit_compact_fused",
     "backward": false,
     "standard": {
-      "acc": "mixed_tolerance_bm",
+      "acc": "double_benchmark",
       "perf": "not_key",
       "mem": 1.1
     },
@@ -96,7 +96,7 @@
     "api_type": "executor_kda_recoverssm_commit_compact_fused",
     "backward": false,
     "standard": {
-      "acc": "mixed_tolerance_bm",
+      "acc": "double_benchmark",
       "perf": "not_key",
       "mem": 1.1
     },
@@ -125,7 +125,7 @@
     "api_type": "executor_kda_recoverssm_commit_compact_fused",
     "backward": false,
     "standard": {
-      "acc": "mixed_tolerance_bm",
+      "acc": "double_benchmark",
       "perf": "not_key",
       "mem": 1.1
     },
@@ -154,7 +154,7 @@
     "api_type": "executor_kda_recoverssm_commit_compact_fused",
     "backward": false,
     "standard": {
-      "acc": "mixed_tolerance_bm",
+      "acc": "double_benchmark",
       "perf": "not_key",
       "mem": 1.1
     },
@@ -183,7 +183,7 @@
     "api_type": "executor_kda_recoverssm_commit_compact_fused",
     "backward": false,
     "standard": {
-      "acc": "mixed_tolerance_bm",
+      "acc": "double_benchmark",
       "perf": "not_key",
       "mem": 1.1
     },
@@ -212,7 +212,7 @@
     "api_type": "executor_kda_recoverssm_commit_compact_fused",
     "backward": false,
     "standard": {
-      "acc": "mixed_tolerance_bm",
+      "acc": "double_benchmark",
       "perf": "not_key",
       "mem": 1.1
     },

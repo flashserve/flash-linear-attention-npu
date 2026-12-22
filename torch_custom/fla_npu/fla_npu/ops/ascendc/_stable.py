@@ -727,7 +727,7 @@ def _install_kda_list_dispatch(namespace):
 
 def npu_kda_recoverssm_commit_compact_fused(
     conv, state, correction, normalized_key, decay,
-    state_indices, commit_lens, final_state_indices,
+    state_indices, state_commit_lens, final_state_indices,
     boundary_commit_lens=None, boundary_state_indices=None, boundary_recovery_lens=None,
     *, align_mode=False, null_block_id=-1,
 ):
@@ -737,7 +737,7 @@ def npu_kda_recoverssm_commit_compact_fused(
         _refuse_grad_state("npu_kda_recoverssm_commit_compact_fused", page)
     _op("npu_kda_recoverssm_commit_compact_fused")(
         conv, state, list(correction), list(normalized_key), list(decay),
-        state_indices, commit_lens, final_state_indices,
+        state_indices, state_commit_lens, final_state_indices,
         boundary_commit_lens, boundary_state_indices, boundary_recovery_lens,
         align_mode, null_block_id, _current_stream_ptr())
     _increment_version()(conv + state)

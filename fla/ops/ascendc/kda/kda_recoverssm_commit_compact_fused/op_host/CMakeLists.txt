@@ -7,9 +7,9 @@ endif()
 
 add_op_to_compiled_list()
 if(BUILD_OPEN_PROJECT)
-    target_sources(op_host_aclnn PRIVATE kda_recoverssm_commit_compact_fused_def.cpp)
+    target_sources(op_host_aclnnInner PRIVATE kda_recoverssm_commit_compact_fused_def.cpp)
 endif()
-add_modules_sources(OPTYPE kda_recoverssm_commit_compact_fused ACLNNTYPE aclnn)
+add_modules_sources(OPTYPE kda_recoverssm_commit_compact_fused ACLNNTYPE aclnn_inner)
 add_ops_compile_options(OP_NAME KdaRecoverssmCommitCompactFused OPTIONS --cce-auto-sync=off)
 
 # A2/A3 运行时向 Ascend C 提供绕过缓存的 GM 地址偏移。

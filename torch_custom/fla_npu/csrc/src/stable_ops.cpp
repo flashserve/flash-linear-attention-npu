@@ -101,7 +101,7 @@ static void register_schemas(StableLibrary& m) {
   m.def("_kda_collect_layer(Tensor anchor, int call, Tensor? conv, Tensor? state, Tensor? correction, "
         "Tensor? key, Tensor? decay) -> ()");
   m.def("_kda_discard_layers(Tensor anchor, int call) -> ()");
-  m.def("_kda_launch_layers(int call, Tensor state_indices, Tensor commit_lens, Tensor final_state_indices, "
+  m.def("_kda_launch_layers(int call, Tensor state_indices, Tensor state_commit_lens, Tensor final_state_indices, "
         "Tensor? boundary_commit_lens, Tensor? boundary_state_indices, "
         "Tensor? boundary_recovery_lens, bool align_mode, int null_block_id, int stream) -> ()");
   m.def(kSchemaRecurrentGdr);

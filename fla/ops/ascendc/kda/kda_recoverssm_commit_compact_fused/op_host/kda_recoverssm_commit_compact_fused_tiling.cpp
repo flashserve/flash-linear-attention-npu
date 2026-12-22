@@ -20,7 +20,7 @@ namespace
 using namespace KdaRecoverssm;
 
 constexpr const char *Names[] = {"state", "correction", "conv", "normalized_key", "decay",
-                                 "state_indices", "commit_lens", "final_state_indices",
+                                 "state_indices", "state_commit_lens", "final_state_indices",
                                  "boundary_commit_lens", "boundary_state_indices", "boundary_recovery_lens"};
 
 // 校验张量页列表中第一层张量或请求向量的逻辑形状。
@@ -39,7 +39,8 @@ ge::graphStatus CheckShape(gert::TilingContext *context, size_t input, std::init
     return ge::GRAPH_SUCCESS;
 }
 
-// GE 可能省略连续视图的步长，仅在这种情况下推导连续步长。
+// 校验输入为标准行优先连续排布（stride=1，conv 为 PCW 布局）并写出紧凑步长。
+// GE 可能省略连续视图的步长，此时直接推导标准连续步长。
 ge::graphStatus ReadStrides(gert::TilingContext *context, size_t input, uint64_t *pitch)
 {
     const auto &shape = context->GetDynamicInputShape(input, 0)->GetOriginShape();
@@ -47,37 +48,47 @@ ge::graphStatus ReadStrides(gert::TilingContext *context, size_t input, uint64_t
     const auto *strides = context->GetDynamicInputStride(input, 0);
     const bool dense = strides == nullptr || strides->GetDimNum() == 0;
     if (!dense && strides->GetDimNum() != rank) {
-        const std::string reason = "Expected representable non-negative element strides for " +
+        const std::string reason = "Expected contiguous row-major (PCW, stride=1) strides for " +
             ActualShape(shape) + ", got stride rank " + std::to_string(strides->GetDimNum());
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[input], reason.c_str());
         return ge::GRAPH_FAILED;
     }
+    bool empty = false;
+    for (size_t i = 0; i < rank; ++i) {
+        if (shape.GetDim(i) == 0) {
+            empty = true;
+            break;
+        }
+    }
     uint64_t next = 1;
     for (size_t n = rank; n > 0; --n) {
         const size_t i = n - 1;
-        if (!dense && strides->GetStride(i) < 0) {
-            const std::string reason = "Expected representable non-negative element strides for " +
-                ActualShape(shape) + ", got " + std::to_string(strides->GetStride(i)) + " on axis " +
-                std::to_string(i);
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[input], reason.c_str());
-            return ge::GRAPH_FAILED;
+        const int64_t dim = shape.GetDim(i);
+        const uint64_t size = std::max<int64_t>(1, dim);
+        if (!dense) {
+            const int64_t actual = strides->GetStride(i);
+            if (actual < 0) {
+                const std::string reason = "Expected non-negative contiguous strides for " +
+                    ActualShape(shape) + ", got " + std::to_string(actual) + " on axis " + std::to_string(i);
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[input], reason.c_str());
+                return ge::GRAPH_FAILED;
+            }
+            if (!empty && dim > 1 && static_cast<uint64_t>(actual) != next) {
+                const std::string reason = "Only contiguous row-major (PCW, stride=1) layout is supported for " +
+                    ActualShape(shape) + ", expected stride " + std::to_string(next) + " on axis " +
+                    std::to_string(i) + ", got " + std::to_string(actual);
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[input], reason.c_str());
+                return ge::GRAPH_FAILED;
+            }
         }
-        pitch[i] = dense ? next : static_cast<uint64_t>(strides->GetStride(i));
-        if (rank == PageRank && i == ColumnAxis && pitch[i] != 1) {
-            const std::string reason = "Expected last-axis stride 1, got " + std::to_string(pitch[i]);
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[input], reason.c_str());
-            return ge::GRAPH_FAILED;
-        }
-        const uint64_t size = std::max<int64_t>(1, shape.GetDim(i));
-        if (dense && next > std::numeric_limits<uint64_t>::max() / size) {
-            const std::string reason = "Expected representable non-negative element strides for " +
+        pitch[i] = next;
+        if (next > std::numeric_limits<uint64_t>::max() / size) {
+            const std::string reason = "Expected representable contiguous strides for " +
                 ActualShape(shape) + ", dense stride overflows on axis " + std::to_string(i);
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[input], reason.c_str());
             return ge::GRAPH_FAILED;
         }
-        if (dense) {
-            next *= size;
-        }
+        next *= size;
     }
     return ge::GRAPH_SUCCESS;
 }

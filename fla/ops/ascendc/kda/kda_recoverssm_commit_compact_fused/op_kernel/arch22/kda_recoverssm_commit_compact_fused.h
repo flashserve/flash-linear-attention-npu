@@ -31,7 +31,7 @@ template <uint32_t Mode> class CommitKernel
 public:
     // 绑定设备侧页表与请求向量，按自适应 L2 策略计算 State bypass 偏移，并为当前 AIV 申请 UB。
     __aicore__ inline void Init(const CommitTiling &tiling, GM_ADDR state, GM_ADDR correction, GM_ADDR conv,
-                                GM_ADDR key, GM_ADDR decay, GM_ADDR stateIndices, GM_ADDR commitLens,
+                                GM_ADDR key, GM_ADDR decay, GM_ADDR stateIndices, GM_ADDR stateCommitLens,
                                 GM_ADDR finalIndices, GM_ADDR boundaryCommit,
                                 GM_ADDR boundaryIndices, GM_ADDR boundaryLens)
     {
@@ -42,7 +42,7 @@ public:
         data_ = &tiling;
         boundaryCommit_ = reinterpret_cast<__gm__ const int32_t *>(boundaryCommit);
         stateIndices_ = reinterpret_cast<__gm__ const int32_t *>(stateIndices);
-        commitLens_ = reinterpret_cast<__gm__ const int32_t *>(commitLens);
+        stateCommitLens_ = reinterpret_cast<__gm__ const int32_t *>(stateCommitLens);
         finalIndices_ = reinterpret_cast<__gm__ const int32_t *>(finalIndices);
         boundaryIndices_ = reinterpret_cast<__gm__ const int32_t *>(boundaryIndices);
         boundaryLens_ = reinterpret_cast<__gm__ const int32_t *>(boundaryLens);
@@ -384,10 +384,9 @@ private:
 
     __aicore__ inline uint64_t StateAddress(int32_t block, uint64_t head, uint32_t rowStart) const
     {
-        const auto &st = data_->stride.state;
         const uint64_t elemOffset =
-            static_cast<uint64_t>(block) * st[OuterAxis] + head * st[HeadAxis] +
-            static_cast<uint64_t>(rowStart) * st[RowAxis];
+            (static_cast<uint64_t>(block) * data_->heads + head) * StateHeadElems +
+            static_cast<uint64_t>(rowStart) * KeyDim;
         return stateLayout_.base + sizeof(State) * elemOffset;
     }
 
@@ -398,19 +397,21 @@ private:
 
     __aicore__ inline void BindRecords(uint64_t layer, uint64_t record)
     {
-        const auto &pages = data_->stride;
-        correctionBlockBase_ = corrTbl_[layer] + sizeof(Correction) * record * pages.correction[OuterAxis];
-        k_.SetGlobalBuffer(reinterpret_cast<__gm__ Key *>(keyTbl_[layer]) + record * pages.key[OuterAxis]);
-        g_.SetGlobalBuffer(reinterpret_cast<__gm__ Decay *>(decayTbl_[layer]) + record * pages.decay[OuterAxis]);
+        const uint64_t corrHeadStride = static_cast<uint64_t>(data_->cacheTokens) * ValueDim;
+        const uint64_t keyHeadStride = static_cast<uint64_t>(data_->cacheTokens) * KeyDim;
+        const uint64_t keyHeads =
+            data_->valueHeadsPerKeyHead == 1 ? data_->heads : data_->heads / data_->valueHeadsPerKeyHead;
+        correctionBlockBase_ = corrTbl_[layer] + sizeof(Correction) * record * data_->heads * corrHeadStride;
+        k_.SetGlobalBuffer(reinterpret_cast<__gm__ Key *>(keyTbl_[layer]) + record * keyHeads * keyHeadStride);
+        g_.SetGlobalBuffer(reinterpret_cast<__gm__ Decay *>(decayTbl_[layer]) + record * keyHeads * keyHeadStride);
     }
 
-    // 连续 stride=1 且 32B 对齐状态块直接使用 DataCopy 快路径，非连续或非对齐视图回退到 DataCopyPad。
+    // 连续 stride=1 状态块在 32B 对齐时直接走 DataCopy 快路径，非对齐偏移回退到 DataCopyPad。
     template <bool Load>
     __aicore__ inline void TransferState(GlobalTensor<State> gm, LocalTensor<State> ub, uint32_t rows)
     {
-        const uint64_t rowStride = data_->stride.state[RowAxis];
         const bool aligned = (reinterpret_cast<uint64_t>(gm.GetPhyAddr()) & (CopyBlockBytes - 1ULL)) == 0ULL;
-        if (rowStride == KeyDim && aligned) {
+        if (aligned) {
             if constexpr (std::is_same_v<State, bfloat16_t>) {
                 constexpr uint32_t elems = A2A3Rows * KeyDim;
                 if constexpr (Load) {
@@ -432,13 +433,7 @@ private:
             }
             return;
         }
-        if (TransferStateRows<Load>(gm, ub, rows, rowStride)) {
-            return;
-        }
-        constexpr uint32_t ubPitch = std::is_same_v<State, float> ? StateRowFloats : KeyDim;
-        for (uint32_t r = 0; r < rows; ++r) {
-            TransferVector<Load>(gm[r * rowStride], ub[r * ubPitch], KeyDim);
-        }
+        TransferStateRows<Load>(gm, ub, rows, KeyDim);
     }
 
     __aicore__ inline void ReadState(uint64_t address, LocalTensor<float> destination)
@@ -498,22 +493,17 @@ private:
     __aicore__ inline bool CanPrefetch(const Request &current, const PrefetchPlan &next) const
     {
         if (next.layout.base != stateLayout_.base) {
-            const auto &st = data_->stride.state;
-            const uint64_t denseHead = StateHeadElems;
-            if (st[RowAxis] != KeyDim || st[HeadAxis] != denseHead || st[OuterAxis] < data_->heads * denseHead) {
-                return false;
-            }
-            const uint64_t blockSpan = st[OuterAxis] * sizeof(State);
-            const uint64_t headBytes = denseHead * sizeof(State);
+            const uint64_t blockBytes = data_->heads * StateHeadElems * sizeof(State);
+            const uint64_t readBytes = StateHeadElems * sizeof(State);
             const uint64_t readBegin =
-                next.layout.base + static_cast<uint64_t>(next.item.source) * blockSpan + next.headBegin * headBytes;
+                next.layout.base + static_cast<uint64_t>(next.item.source) * blockBytes + next.headBegin * readBytes;
             const uint64_t finalBegin = StateAddress(current.destination, 0, 0);
-            if (readBegin < finalBegin + blockSpan && finalBegin < readBegin + headBytes) {
+            if (readBegin < finalBegin + blockBytes && finalBegin < readBegin + readBytes) {
                 return false;
             }
             if (current.boundary >= 0) {
                 const uint64_t boundaryBegin = StateAddress(current.boundary, 0, 0);
-                if (readBegin < boundaryBegin + blockSpan && boundaryBegin < readBegin + headBytes) {
+                if (readBegin < boundaryBegin + blockBytes && boundaryBegin < readBegin + readBytes) {
                     return false;
                 }
             }
@@ -525,12 +515,12 @@ private:
     __aicore__ inline bool ReadRequest(uint64_t request, Request &item)
     {
         item.record = request;
-        item.tokens = commitLens_[request * data_->requestPitch[1]];
+        item.tokens = stateCommitLens_[request];
         if (item.tokens <= 0 || static_cast<uint32_t>(item.tokens) > data_->cacheTokens) {
             return false;
         }
-        item.source = stateIndices_[request * data_->requestPitch[0]];
-        item.destination = finalIndices_[request * data_->requestPitch[2]];
+        item.source = stateIndices_[request];
+        item.destination = finalIndices_[request];
         if (!ValidBlock(item.source) || !ValidBlock(item.destination)) {
             return false;
         }
@@ -539,15 +529,15 @@ private:
         if (!data_->alignMode) {
             return true;
         }
-        const auto aligned = boundaryCommit_[request * data_->requestPitch[3]];
+        const auto aligned = boundaryCommit_[request];
         if (aligned == 0) {
             return true;
         }
         if (aligned != item.tokens) {
             return false;
         }
-        const auto target = boundaryIndices_[request * data_->requestPitch[4]];
-        const auto cut = boundaryLens_[request * data_->requestPitch[5]];
+        const auto target = boundaryIndices_[request];
+        const auto cut = boundaryLens_[request];
         if (!ValidBlock(target) || cut <= 0 || cut > item.tokens) {
             return false;
         }
@@ -626,45 +616,36 @@ private:
         const auto keyInput = key[maxElems].template ReinterpretCast<bfloat16_t>();
         const auto decayInput = gate[maxElems].template ReinterpretCast<bfloat16_t>();
         const uint64_t keyHead = KeyHead(head);
-        const auto &kSt = data_->stride.key;
-        const auto &gSt = data_->stride.decay;
-        const auto &cSt = data_->stride.correction;
-        const uint64_t keyOffset = keyHead * kSt[HeadAxis] + static_cast<uint64_t>(tokenStart) * kSt[RowAxis];
-        const uint64_t decayOffset = keyHead * gSt[HeadAxis] + static_cast<uint64_t>(tokenStart) * gSt[RowAxis];
+        const uint64_t headOffset = keyHead * static_cast<uint64_t>(data_->cacheTokens) * KeyDim +
+                                    static_cast<uint64_t>(tokenStart) * KeyDim;
         const uint64_t corrOffset =
-            head * cSt[HeadAxis] + static_cast<uint64_t>(tokenStart) * cSt[RowAxis] + rowStart;
+            (head * static_cast<uint64_t>(data_->cacheTokens) + tokenStart) * ValueDim + rowStart;
         GlobalTensor<Correction> corrSrc;
         corrSrc.SetGlobalBuffer(reinterpret_cast<__gm__ Correction *>(correctionBlockBase_) + corrOffset);
         const uint32_t elements = count * KeyDim;
         const bool keyAligned =
-            (reinterpret_cast<uint64_t>(k_[keyOffset].GetPhyAddr()) & (CopyBlockBytes - 1ULL)) == 0ULL;
+            (reinterpret_cast<uint64_t>(k_[headOffset].GetPhyAddr()) & (CopyBlockBytes - 1ULL)) == 0ULL;
         const bool decayAligned =
-            (reinterpret_cast<uint64_t>(g_[decayOffset].GetPhyAddr()) & (CopyBlockBytes - 1ULL)) == 0ULL;
+            (reinterpret_cast<uint64_t>(g_[headOffset].GetPhyAddr()) & (CopyBlockBytes - 1ULL)) == 0ULL;
         const bool corrAligned =
             (reinterpret_cast<uint64_t>(corrSrc.GetPhyAddr()) & (CopyBlockBytes - 1ULL)) == 0ULL;
-        if (kSt[RowAxis] == KeyDim && keyAligned) {
-            DataCopy(keyInput, k_[keyOffset], elements);
+        if (keyAligned) {
+            DataCopy(keyInput, k_[headOffset], elements);
         } else {
-            for (uint32_t t = 0; t < count; ++t) {
-                TransferVector<true>(k_[keyOffset + static_cast<uint64_t>(t) * kSt[RowAxis]], keyInput[t * KeyDim],
-                                     KeyDim);
-            }
+            TransferVector<true>(k_[headOffset], keyInput, elements);
         }
-        if (gSt[RowAxis] == KeyDim && decayAligned) {
-            DataCopy(decayInput, g_[decayOffset], elements);
+        if (decayAligned) {
+            DataCopy(decayInput, g_[headOffset], elements);
         } else {
-            for (uint32_t t = 0; t < count; ++t) {
-                TransferVector<true>(g_[decayOffset + static_cast<uint64_t>(t) * gSt[RowAxis]], decayInput[t * KeyDim],
-                                     KeyDim);
-            }
+            TransferVector<true>(g_[headOffset], decayInput, elements);
         }
-        if (cSt[RowAxis] == ValueDim && corrAligned) {
+        if (corrAligned) {
             constexpr uint16_t rowBlocks = A2A3Rows * sizeof(Correction) / CopyBlockBytes;
             constexpr uint16_t gapBlocks = (ValueDim - A2A3Rows) * sizeof(Correction) / CopyBlockBytes;
             DataCopy(correctionInput, corrSrc, {static_cast<uint16_t>(count), rowBlocks, gapBlocks, 0});
         } else {
             for (uint32_t t = 0; t < count; ++t) {
-                TransferVector<true>(corrSrc[static_cast<uint64_t>(t) * cSt[RowAxis]],
+                TransferVector<true>(corrSrc[static_cast<uint64_t>(t) * ValueDim],
                                      correctionInput[t * A2A3Rows], A2A3Rows);
             }
         }
@@ -726,7 +707,6 @@ private:
         __gm__ Conv *finalBase;
         __gm__ Conv *boundaryBase;
         uint64_t channelStride;
-        uint64_t tokenStride;
         uint32_t channel;
         uint32_t channelEnd;
         uint32_t begin;
@@ -743,7 +723,6 @@ private:
         bool dstEqSrc;
         bool bndEqSrc;
         bool useBulk1D;
-        bool isGeneralConv;
         bool inflight;
         uint32_t curChannel;
         uint32_t curCh;
@@ -1348,14 +1327,12 @@ private:
         const uint32_t chBegin = lane == 0ULL ? gChBegin : (gChBegin + lane0Ch);
         const uint32_t chEnd = lane == 0ULL ? (gChBegin + lane0Ch) : gChEnd;
         auto layerBase = reinterpret_cast<__gm__ Conv *>(convTbl_[layer]);
-        const uint64_t blockStride = data_->stride.conv[BlockAxis];
-        const uint64_t channelStride = data_->stride.conv[ChannelAxis];
-        const uint64_t tokenStride = data_->stride.conv[TokenAxis];
+        const uint64_t channelStride = data_->history;
+        const uint64_t blockStride = static_cast<uint64_t>(data_->channels) * channelStride;
         c.sourceBase = layerBase + item.source * blockStride;
         c.finalBase = layerBase + item.destination * blockStride;
         c.boundaryBase = item.boundary >= 0 ? layerBase + item.boundary * blockStride : nullptr;
         c.channelStride = channelStride;
-        c.tokenStride = tokenStride;
         c.channel = chBegin;
         c.channelEnd = chBegin < chEnd ? chEnd : chBegin;
         c.begin = 0;
@@ -1367,9 +1344,7 @@ private:
         c.bndEqSrc = c.hasBoundary && (item.boundary == item.source);
         c.windowOffsetElems = ConvBufBytes / (2 * sizeof(Conv));
         const uint32_t myChannels = c.channelEnd - c.channel;
-        c.isGeneralConv = (tokenStride != 1ULL);
-        c.useBulk1D = !c.isGeneralConv && (channelStride == data_->history) &&
-                      (c.prefix * sizeof(Conv) < CopyBlockBytes) && (data_->history <= 32U) &&
+        c.useBulk1D = (c.prefix * sizeof(Conv) < CopyBlockBytes) && (data_->history <= 32U) &&
                       (myChannels >= 16U);
         if (c.useBulk1D) {
             InitBulkConvCursor(c, myChannels);
@@ -1502,25 +1477,12 @@ private:
     {
         auto ub = conv_.Get<Conv>()[ubOffsetElems];
         const uint32_t bytes = count * sizeof(Conv);
-        if (channels == 1U || (channelStride >= count && (channelStride - count) <= UINT32_MAX / sizeof(Conv))) {
-            const uint32_t gap =
-                channels == 1U ? 0U : static_cast<uint32_t>((channelStride - count) * sizeof(Conv));
-            const uint64_t offset = static_cast<uint64_t>(channelBegin) * channelStride + begin + shift;
-            GlobalTensor<Conv> src;
-            src.SetGlobalBuffer(source + offset);
-            DataCopyExtParams params{static_cast<uint16_t>(channels), bytes, gap, 0, 0};
-            DataCopyPad(ub, src, params, {false, 0, 0, 0});
-            return;
-        }
-        const uint32_t rowPitch =
-            ((bytes + CopyBlockBytes - 1U) / CopyBlockBytes * CopyBlockBytes) / sizeof(Conv);
-        DataCopyExtParams single{1, bytes, 0, 0, 0};
-        for (uint32_t ch = 0; ch < channels; ++ch) {
-            const uint64_t offset = static_cast<uint64_t>(channelBegin + ch) * channelStride + begin + shift;
-            GlobalTensor<Conv> src;
-            src.SetGlobalBuffer(source + offset);
-            DataCopyPad(ub[ch * rowPitch], src, single, {false, 0, 0, 0});
-        }
+        const uint32_t gap = static_cast<uint32_t>((channelStride - count) * sizeof(Conv));
+        const uint64_t offset = static_cast<uint64_t>(channelBegin) * channelStride + begin + shift;
+        GlobalTensor<Conv> src;
+        src.SetGlobalBuffer(source + offset);
+        DataCopyExtParams params{static_cast<uint16_t>(channels), bytes, gap, 0, 0};
+        DataCopyPad(ub, src, params, {false, 0, 0, 0});
     }
 
     __aicore__ inline void StoreConvChunk(__gm__ Conv *destination, uint64_t channelStride, uint32_t begin,
@@ -1529,25 +1491,12 @@ private:
     {
         auto ub = conv_.Get<Conv>()[ubOffsetElems];
         const uint32_t bytes = count * sizeof(Conv);
-        if (channels == 1U || (channelStride >= count && (channelStride - count) <= UINT32_MAX / sizeof(Conv))) {
-            const uint32_t gap =
-                channels == 1U ? 0U : static_cast<uint32_t>((channelStride - count) * sizeof(Conv));
-            const uint64_t offset = static_cast<uint64_t>(channelBegin) * channelStride + begin;
-            GlobalTensor<Conv> dst;
-            dst.SetGlobalBuffer(destination + offset);
-            DataCopyExtParams params{static_cast<uint16_t>(channels), bytes, 0, gap, 0};
-            DataCopyPad(dst, ub, params);
-            return;
-        }
-        const uint32_t rowPitch =
-            ((bytes + CopyBlockBytes - 1U) / CopyBlockBytes * CopyBlockBytes) / sizeof(Conv);
-        DataCopyExtParams single{1, bytes, 0, 0, 0};
-        for (uint32_t ch = 0; ch < channels; ++ch) {
-            const uint64_t offset = static_cast<uint64_t>(channelBegin + ch) * channelStride + begin;
-            GlobalTensor<Conv> dst;
-            dst.SetGlobalBuffer(destination + offset);
-            DataCopyPad(dst, ub[ch * rowPitch], single);
-        }
+        const uint32_t gap = static_cast<uint32_t>((channelStride - count) * sizeof(Conv));
+        const uint64_t offset = static_cast<uint64_t>(channelBegin) * channelStride + begin;
+        GlobalTensor<Conv> dst;
+        dst.SetGlobalBuffer(destination + offset);
+        DataCopyExtParams params{static_cast<uint16_t>(channels), bytes, 0, gap, 0};
+        DataCopyPad(dst, ub, params);
     }
 
     __attribute__((noinline)) __aicore__ void StepBulkConvLoad(const ConvCursor &c)
@@ -1568,7 +1517,7 @@ private:
 
     __aicore__ inline void StepConvLoad(ConvCursor &c)
     {
-        if (c.isGeneralConv || c.channel >= c.channelEnd) {
+        if (c.channel >= c.channelEnd) {
             return;
         }
         const uint32_t remC = c.channelEnd - c.channel;
@@ -1639,94 +1588,8 @@ private:
         return true;
     }
 
-    // 通用卷积窗口回退路径：支持 PWC（channelStride == 1）与任意非连续步长，原地写回顺序严格安全。
-    __attribute__((noinline)) __aicore__ void CopyGeneralConvWindow(
-        __gm__ Conv *source, __gm__ Conv *destination, uint64_t channelStride, uint64_t tokenStride,
-        uint32_t sourceBegin, uint32_t begin, uint32_t count, uint32_t channelBegin, uint32_t channels)
-    {
-        auto temp = conv_.Get<Conv>();
-        constexpr uint32_t elemBytes = sizeof(Conv);
-        GlobalTensor<Conv> src, dst;
-        if (channelStride == 1ULL) {
-            const uint32_t bytes = channels * elemBytes;
-            const uint32_t rowPitch =
-                ((bytes + CopyBlockBytes - 1U) / CopyBlockBytes * CopyBlockBytes) / elemBytes;
-            DataCopyExtParams params{1, bytes, 0, 0, 0};
-            src.SetGlobalBuffer(source + channelBegin + static_cast<uint64_t>(sourceBegin + begin) * tokenStride);
-            dst.SetGlobalBuffer(destination + channelBegin + static_cast<uint64_t>(begin) * tokenStride);
-            for (uint32_t t = 0; t < count; ++t) {
-                DataCopyPad(temp[t * rowPitch], src[static_cast<uint64_t>(t) * tokenStride], params, {false, 0, 0, 0});
-            }
-            SetFlag<HardEvent::MTE2_MTE3>(convReady_[0]);
-            WaitFlag<HardEvent::MTE2_MTE3>(convReady_[0]);
-            for (uint32_t t = 0; t < count; ++t) {
-                DataCopyPad(dst[static_cast<uint64_t>(t) * tokenStride], temp[t * rowPitch], params);
-            }
-            SetFlag<HardEvent::MTE3_MTE2>(convFree_[0]);
-            WaitFlag<HardEvent::MTE3_MTE2>(convFree_[0]);
-            return;
-        }
-        constexpr uint32_t slotStride = CopyBlockBytes / elemBytes;
-        for (uint32_t ch = 0; ch < channels; ++ch) {
-            const uint64_t chOff = static_cast<uint64_t>(channelBegin + ch) * channelStride;
-            for (uint32_t t = 0; t < count; ++t) {
-                src.SetGlobalBuffer(source + chOff + static_cast<uint64_t>(sourceBegin + begin + t) * tokenStride);
-                TransferVector<true>(src, temp[(ch * count + t) * slotStride], 1U);
-            }
-        }
-        SetFlag<HardEvent::MTE2_MTE3>(convReady_[0]);
-        WaitFlag<HardEvent::MTE2_MTE3>(convReady_[0]);
-        for (uint32_t ch = 0; ch < channels; ++ch) {
-            const uint64_t chOff = static_cast<uint64_t>(channelBegin + ch) * channelStride;
-            for (uint32_t t = 0; t < count; ++t) {
-                dst.SetGlobalBuffer(destination + chOff + static_cast<uint64_t>(begin + t) * tokenStride);
-                TransferVector<false>(dst, temp[(ch * count + t) * slotStride], 1U);
-            }
-        }
-        SetFlag<HardEvent::MTE3_MTE2>(convFree_[0]);
-        WaitFlag<HardEvent::MTE3_MTE2>(convFree_[0]);
-    }
-
-    __attribute__((noinline)) __aicore__ void DrainGeneralConv(ConvCursor &c)
-    {
-        WaitFlag<HardEvent::MTE3_MTE2>(convFree_[0]);
-        const uint32_t channelTile = (c.channelStride == 1ULL) ? 64U : 8U;
-        const uint32_t maxSlots = ConvBufBytes / CopyBlockBytes;
-        const uint32_t tokenTile = (c.channelStride == 1ULL)
-            ? (ConvBufBytes / (((channelTile * sizeof(Conv) + CopyBlockBytes - 1U) / CopyBlockBytes) * CopyBlockBytes))
-            : (maxSlots / channelTile);
-        const uint32_t safeTokenTile = tokenTile > 0U ? tokenTile : 1U;
-        for (uint32_t ch = c.channel; ch < c.channelEnd; ch += channelTile) {
-            const uint32_t remC = c.channelEnd - ch;
-            const uint32_t chCount = channelTile < remC ? channelTile : remC;
-            for (uint32_t begin = 0; begin < c.prefix; begin += safeTokenTile) {
-                const uint32_t remT = c.prefix - begin;
-                const uint32_t count = safeTokenTile < remT ? safeTokenTile : remT;
-                if (c.dstEqSrc && c.hasBoundary) {
-                    CopyGeneralConvWindow(c.sourceBase, c.boundaryBase, c.channelStride, c.tokenStride,
-                                          c.boundaryShift, begin, count, ch, chCount);
-                    CopyGeneralConvWindow(c.sourceBase, c.finalBase, c.channelStride, c.tokenStride,
-                                          c.finalShift, begin, count, ch, chCount);
-                } else {
-                    CopyGeneralConvWindow(c.sourceBase, c.finalBase, c.channelStride, c.tokenStride,
-                                          c.finalShift, begin, count, ch, chCount);
-                    if (c.hasBoundary) {
-                        CopyGeneralConvWindow(c.sourceBase, c.boundaryBase, c.channelStride, c.tokenStride,
-                                              c.boundaryShift, begin, count, ch, chCount);
-                    }
-                }
-            }
-        }
-        c.channel = c.channelEnd;
-        SetFlag<HardEvent::MTE3_MTE2>(convFree_[0]);
-    }
-
     __attribute__((noinline)) __aicore__ void DrainConv(ConvCursor &c)
     {
-        if (c.isGeneralConv) {
-            DrainGeneralConv(c);
-            return;
-        }
         if (c.useBulk1D) {
             uint32_t chBegin = 0, ch = 0, begin = 0, count = 0;
             while (PopConvChunk(c, c.maxChannels, c.prefix, chBegin, ch, begin, count)) {
@@ -1863,7 +1726,7 @@ private:
     GlobalTensor<Decay> g_;
     __gm__ const int32_t *boundaryCommit_;
     __gm__ const int32_t *stateIndices_;
-    __gm__ const int32_t *commitLens_;
+    __gm__ const int32_t *stateCommitLens_;
     __gm__ const int32_t *finalIndices_;
     __gm__ const int32_t *boundaryIndices_;
     __gm__ const int32_t *boundaryLens_;

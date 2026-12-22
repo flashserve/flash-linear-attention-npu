@@ -119,13 +119,10 @@ struct CommitTiling {
     uint32_t canBypassStateL2;
 };
 
-// 当状态行连续且估算总 State 搬运量（读+写）超过 L2 容量一半时关闭 State 的 L2 缓存，
-// 避免大工作集写分配与脏行驱逐；小工作集或非连续状态行保留 L2 缓存。
+// 当估算总 State 搬运量（读+写）超过 L2 容量一半时关闭 State 的 L2 缓存，
+// 避免大工作集写分配与脏行驱逐；小工作集保留 L2 缓存以利用 L2 命中与写回缓冲。
 inline bool ShouldBypassStateL2(const CommitTiling &tiling, bool bf16, uint64_t l2Bytes)
 {
-    if (tiling.stride.state[RowAxis] != KeyDim) {
-        return false;
-    }
     const uint64_t l2Threshold = l2Bytes / 2ULL;
     const uint64_t perHeadTraffic =
         static_cast<uint64_t>(ValueDim) * KeyDim * (bf16 ? sizeof(uint16_t) : sizeof(float)) *

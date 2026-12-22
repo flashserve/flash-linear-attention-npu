@@ -21,7 +21,7 @@ public:
         this->Input("normalized_key").ParamType(DYNAMIC).DataTypeList(PageTypes[KeyInput].types).FormatList(nd).IgnoreContiguous();
         this->Input("decay").ParamType(DYNAMIC).DataTypeList(PageTypes[DecayInput].types).FormatList(nd).IgnoreContiguous();
         this->Input("state_indices").ParamType(REQUIRED).DataTypeList(RequestType.types).FormatList(nd).IgnoreContiguous();
-        this->Input("commit_lens").ParamType(REQUIRED).DataTypeList(RequestType.types).FormatList(nd).IgnoreContiguous();
+        this->Input("state_commit_lens").ParamType(REQUIRED).DataTypeList(RequestType.types).FormatList(nd).IgnoreContiguous();
         this->Input("final_state_indices").ParamType(REQUIRED).DataTypeList(RequestType.types).FormatList(nd).IgnoreContiguous();
         this->Input("boundary_commit_lens").ParamType(REQUIRED).DataTypeList(RequestType.types).FormatList(nd).IgnoreContiguous();
         this->Input("boundary_state_indices").ParamType(REQUIRED).DataTypeList(RequestType.types).FormatList(nd).IgnoreContiguous();
