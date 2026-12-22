@@ -43,7 +43,8 @@ template <typename inType, typename outType, typename stateType,
           typename gType, typename betaType,
           bool HAS_G, bool NORMALIZE_QK, bool RAW_GATE,
           bool BETA_SIGMOID, bool ALLOW_NEGATIVE,
-          bool INITIAL_STATE, bool WRITE_FP32_STATE, bool WRITE_BF16_STATE>
+          bool INITIAL_STATE, bool WRITE_FP32_STATE, bool WRITE_BF16_STATE,
+          bool WAIT_PREV_STATE_STORE = false>
 __simd_callee__ inline void RecurrentGatedDeltaRuleStepVf(
     __ubuf__ float *stateOut, __ubuf__ float *stateIn,
     __ubuf__ stateType *stateIo,
@@ -190,6 +191,11 @@ __simd_callee__ inline void RecurrentGatedDeltaRuleStepVf(
     if constexpr (!WRITE_BF16_STATE) {
         (void)stateIo;
     }
+    // Sink VEC_STORE->VEC_LOAD barrier after the ~100-cycle token header (which only
+    // reads MTE2 input buffers) so the previous step's tail UB stores drain for free.
+    if constexpr (WAIT_PREV_STATE_STORE) {
+        LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+    }
 
     UnalignRegForStore outputStore;
     __ubuf__ outType *outputAddr = output;
@@ -203,19 +209,19 @@ __simd_callee__ inline void RecurrentGatedDeltaRuleStepVf(
         RegTensor<float> s0, s1, s2, s3, s4, s5, s6, s7;
         if constexpr (INITIAL_STATE && !std::is_same<stateType, float>::value) {
             __ubuf__ stateType *initialState = (__ubuf__ stateType *)stateIn;
-            RegTensor<stateType> sp0, sp1, sp2, sp3;
+            RegTensor<stateType> sp0, sp1;
             LoadAlign<stateType, LoadDist::DIST_NORM>(sp0, initialState + rowOffset0);
             LoadAlign<stateType, LoadDist::DIST_NORM>(sp1, initialState + rowOffset1);
-            LoadAlign<stateType, LoadDist::DIST_NORM>(sp2, initialState + rowOffset2);
-            LoadAlign<stateType, LoadDist::DIST_NORM>(sp3, initialState + rowOffset3);
             Cast<float, stateType, B16_TO_FP32_ZERO>(s0, sp0, maskB16);
             Cast<float, stateType, B16_TO_FP32_ONE>(s1, sp0, maskB16);
             Cast<float, stateType, B16_TO_FP32_ZERO>(s2, sp1, maskB16);
             Cast<float, stateType, B16_TO_FP32_ONE>(s3, sp1, maskB16);
-            Cast<float, stateType, B16_TO_FP32_ZERO>(s4, sp2, maskB16);
-            Cast<float, stateType, B16_TO_FP32_ONE>(s5, sp2, maskB16);
-            Cast<float, stateType, B16_TO_FP32_ZERO>(s6, sp3, maskB16);
-            Cast<float, stateType, B16_TO_FP32_ONE>(s7, sp3, maskB16);
+            LoadAlign<stateType, LoadDist::DIST_NORM>(sp0, initialState + rowOffset2);
+            LoadAlign<stateType, LoadDist::DIST_NORM>(sp1, initialState + rowOffset3);
+            Cast<float, stateType, B16_TO_FP32_ZERO>(s4, sp0, maskB16);
+            Cast<float, stateType, B16_TO_FP32_ONE>(s5, sp0, maskB16);
+            Cast<float, stateType, B16_TO_FP32_ZERO>(s6, sp1, maskB16);
+            Cast<float, stateType, B16_TO_FP32_ONE>(s7, sp1, maskB16);
         } else {
             LoadAlign<float, LoadDist::DIST_DINTLV_B32>(s0, s1, stateIn + rowOffset0);
             LoadAlign<float, LoadDist::DIST_DINTLV_B32>(s2, s3, stateIn + rowOffset1);
@@ -249,17 +255,17 @@ __simd_callee__ inline void RecurrentGatedDeltaRuleStepVf(
         ReduceSum(d2, w2, maskFp32);
         ReduceSum(d3, w3, maskFp32);
 
-        // Overlap 4 value loads + casts with the long-pipe ReduceSum latency.
+        // Overlap 4 value loads + casts with the long-pipe ReduceSum latency (<=25 live regs).
         {
-            RegTensor<inType> vp0, vp1, vp2, vp3;
+            RegTensor<inType> vp0, vp1;
             LoadAlign<inType, LoadDist::DIST_BRC_B16>(vp0, valueRaw + row);
             LoadAlign<inType, LoadDist::DIST_BRC_B16>(vp1, valueRaw + row + 1);
-            LoadAlign<inType, LoadDist::DIST_BRC_B16>(vp2, valueRaw + row + 2);
-            LoadAlign<inType, LoadDist::DIST_BRC_B16>(vp3, valueRaw + row + 3);
             Cast<float, inType, B16_TO_FP32_ZERO>(w0, vp0, maskB16);
             Cast<float, inType, B16_TO_FP32_ZERO>(w1, vp1, maskB16);
-            Cast<float, inType, B16_TO_FP32_ZERO>(w2, vp2, maskB16);
-            Cast<float, inType, B16_TO_FP32_ZERO>(w3, vp3, maskB16);
+            LoadAlign<inType, LoadDist::DIST_BRC_B16>(vp0, valueRaw + row + 2);
+            LoadAlign<inType, LoadDist::DIST_BRC_B16>(vp1, valueRaw + row + 3);
+            Cast<float, inType, B16_TO_FP32_ZERO>(w2, vp0, maskB16);
+            Cast<float, inType, B16_TO_FP32_ZERO>(w3, vp1, maskB16);
         }
         Duplicate(d0, d0, maskFp32);
         Duplicate(d1, d1, maskFp32);
@@ -300,19 +306,19 @@ __simd_callee__ inline void RecurrentGatedDeltaRuleStepVf(
             StoreAlign<float, StoreDist::DIST_INTLV_B32>(stateOut + rowOffset3, s6, s7, maskFp32);
         }
         if constexpr (!std::is_same<stateType, float>::value && WRITE_BF16_STATE) {
-            RegTensor<stateType> sp0, sp1, sp2, sp3;
+            RegTensor<stateType> sp0, sp1;
             Cast<stateType, float, FP32_TO_B16_ONE>(sp0, s1, maskFp32);
             Cast<stateType, float, FP32_TO_B16_ZERO>(sp0, s0, maskFp32);
             StoreAlign(stateIo + rowOffset0, sp0, maskB16);
             Cast<stateType, float, FP32_TO_B16_ONE>(sp1, s3, maskFp32);
             Cast<stateType, float, FP32_TO_B16_ZERO>(sp1, s2, maskFp32);
             StoreAlign(stateIo + rowOffset1, sp1, maskB16);
-            Cast<stateType, float, FP32_TO_B16_ONE>(sp2, s5, maskFp32);
-            Cast<stateType, float, FP32_TO_B16_ZERO>(sp2, s4, maskFp32);
-            StoreAlign(stateIo + rowOffset2, sp2, maskB16);
-            Cast<stateType, float, FP32_TO_B16_ONE>(sp3, s7, maskFp32);
-            Cast<stateType, float, FP32_TO_B16_ZERO>(sp3, s6, maskFp32);
-            StoreAlign(stateIo + rowOffset3, sp3, maskB16);
+            Cast<stateType, float, FP32_TO_B16_ONE>(sp0, s5, maskFp32);
+            Cast<stateType, float, FP32_TO_B16_ZERO>(sp0, s4, maskFp32);
+            StoreAlign(stateIo + rowOffset2, sp0, maskB16);
+            Cast<stateType, float, FP32_TO_B16_ONE>(sp1, s7, maskFp32);
+            Cast<stateType, float, FP32_TO_B16_ZERO>(sp1, s6, maskFp32);
+            StoreAlign(stateIo + rowOffset3, sp1, maskB16);
         }
         if constexpr (std::is_same<outType, float>::value) {
             StoreUnAlign(outputAddr, d0, outputStore, 1);
@@ -320,15 +326,15 @@ __simd_callee__ inline void RecurrentGatedDeltaRuleStepVf(
             StoreUnAlign(outputAddr, d2, outputStore, 1);
             StoreUnAlign(outputAddr, d3, outputStore, 1);
         } else {
-            RegTensor<outType> out0, out1, out2, out3;
+            RegTensor<outType> out0, out1;
             Cast<outType, float, FP32_TO_B16_ZERO>(out0, d0, maskFirst);
             Cast<outType, float, FP32_TO_B16_ZERO>(out1, d1, maskFirst);
-            Cast<outType, float, FP32_TO_B16_ZERO>(out2, d2, maskFirst);
-            Cast<outType, float, FP32_TO_B16_ZERO>(out3, d3, maskFirst);
             StoreUnAlign(outputAddr, out0, outputStore, 1);
             StoreUnAlign(outputAddr, out1, outputStore, 1);
-            StoreUnAlign(outputAddr, out2, outputStore, 1);
-            StoreUnAlign(outputAddr, out3, outputStore, 1);
+            Cast<outType, float, FP32_TO_B16_ZERO>(out0, d2, maskFirst);
+            Cast<outType, float, FP32_TO_B16_ZERO>(out1, d3, maskFirst);
+            StoreUnAlign(outputAddr, out0, outputStore, 1);
+            StoreUnAlign(outputAddr, out1, outputStore, 1);
         }
     }
     StoreUnAlignPost(outputAddr, outputStore, 0);
@@ -350,7 +356,7 @@ __simd_vf__ inline void RecurrentGatedDeltaRuleVf(
     RecurrentGatedDeltaRuleStepVf<
         inType, outType, stateType, gType, betaType,
         HAS_G, NORMALIZE_QK, RAW_GATE, BETA_SIGMOID, ALLOW_NEGATIVE,
-        INITIAL_STATE, WRITE_FP32_STATE, WRITE_BF16_STATE>(
+        INITIAL_STATE, WRITE_FP32_STATE, WRITE_BF16_STATE, false>(
         stateOut, stateIn, stateIo, keyRaw, queryRaw, valueRaw,
         gRaw, betaRaw, output, vRows, scale, aLog, dtBias);
 }
@@ -374,10 +380,9 @@ __simd_vf__ inline void RecurrentGatedDeltaRuleRunVf(
     RecurrentGatedDeltaRuleStepVf<
         inType, outType, stateType, gType, betaType,
         HAS_G, NORMALIZE_QK, RAW_GATE, BETA_SIGMOID, ALLOW_NEGATIVE,
-        INITIAL_STATE, true, false>(
+        INITIAL_STATE, true, false, false>(
         stateOut, stateIn, stateIo, keyRaw, queryRaw, valueRaw,
         gRaw, betaRaw, output, vRows, scale, aLog, dtBias);
-    LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
 
     #pragma unroll 1
     for (uint16_t step = 1; step + 1 < runLen; ++step) {
@@ -385,7 +390,7 @@ __simd_vf__ inline void RecurrentGatedDeltaRuleRunVf(
         RecurrentGatedDeltaRuleStepVf<
             inType, outType, stateType, gType, betaType,
             HAS_G, NORMALIZE_QK, RAW_GATE, BETA_SIGMOID, ALLOW_NEGATIVE,
-            false, true, false>(
+            false, true, false, true>(
             stateOut, stateOut, stateIo,
             keyRaw + stepIdx * REQUIRED_DIM,
             queryRaw + stepIdx * REQUIRED_DIM,
@@ -394,14 +399,13 @@ __simd_vf__ inline void RecurrentGatedDeltaRuleRunVf(
             betaRaw + stepIdx * betaStride,
             output + stepIdx * vRows,
             vRows, scale, aLog, dtBias);
-        LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
     }
 
     const uint32_t last = static_cast<uint32_t>(runLen - 1U);
     RecurrentGatedDeltaRuleStepVf<
         inType, outType, stateType, gType, betaType,
         HAS_G, NORMALIZE_QK, RAW_GATE, BETA_SIGMOID, ALLOW_NEGATIVE,
-        false, LAST_WRITE_FP32_STATE, LAST_WRITE_BF16_STATE>(
+        false, LAST_WRITE_FP32_STATE, LAST_WRITE_BF16_STATE, true>(
         stateOut, stateOut, stateIo,
         keyRaw + last * REQUIRED_DIM,
         queryRaw + last * REQUIRED_DIM,
@@ -952,9 +956,19 @@ private:
             const uint32_t outputBuffer = (bufferPhase + tileIndex) & 1U;
             Mutex::Lock<PIPE_V>(INPUT_MUTEX[inputBuffer]);
             Mutex::Lock<PIPE_V>(OUTPUT_MUTEX[outputBuffer]);
+            // Issue next-tile MTE2 prefetch before RunVf so DMA overlaps with the
+            // entire 32-token VF loop driven by the AIV sequencer.
+            if (end < task.seq1) {
+                const int64_t nextEnd = end + TOKEN_TILE < task.seq1 ?
+                                        end + TOKEN_TILE : task.seq1;
+                CopyInputTile<HAS_G>(inputBuffer ^ 1U, end, nextEnd,
+                                     task.qkHead, task.head, task.vOffset);
+            } else if (hasNextTask && !inputReady) {
+                CopyFirstInputTile<HAS_G>(nextTask, inputBuffer ^ 1U);
+                inputReady = true;
+            }
 
             uint16_t runStart = 0;
-            bool tilePrefetched = false;
             while (runStart < rows) {
                 uint16_t runEnd = runStart;
                 uint64_t outputSlot = INVALID_STATE_SLOT;
@@ -1039,18 +1053,6 @@ private:
                 if (hasNextTask && tokenCount > 1 && isLastToken) {
                     nextInitialBank = (nextBank + 1U) % STATE_BANKS;
                     PrefetchInitialState(nextTask, nextInitialBank);
-                }
-                if (!tilePrefetched) {
-                    tilePrefetched = true;
-                    if (end < task.seq1) {
-                        const int64_t nextEnd = end + TOKEN_TILE < task.seq1 ?
-                                                end + TOKEN_TILE : task.seq1;
-                        CopyInputTile<HAS_G>(inputBuffer ^ 1U, end, nextEnd,
-                                             task.qkHead, task.head, task.vOffset);
-                    } else if (hasNextTask && !inputReady) {
-                        CopyFirstInputTile<HAS_G>(nextTask, inputBuffer ^ 1U);
-                        inputReady = true;
-                    }
                 }
                 if constexpr (!std::is_same<stateType, float>::value) {
                     (void)prevSlot0;

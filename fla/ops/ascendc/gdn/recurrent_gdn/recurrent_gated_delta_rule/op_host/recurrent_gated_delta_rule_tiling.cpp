@@ -514,14 +514,16 @@ ge::graphStatus RecurrentGatedDeltaRuleTiling::CalUbSize()
             tilingData_.valueStrides[0] >= 32ULL &&
             tilingData_.valueStrides[0] - 32ULL <= maxDmaElements &&
             tilingData_.valueHeads * dim - 32ULL <= maxDmaElements) {
-            constexpr uint64_t headerRowCost = 4;
+            // Per-token Q/K norm + gate/beta header equals ~14 V-rows of 4-row unrolled
+            // compute; require >=10% wave-adjusted cost reduction to avoid marginal splits.
+            constexpr uint64_t headerRowCost = 14;
             uint64_t bestCost = ((baseTasks - 1) / compileInfo_.aivNum + 1) * (dim + headerRowCost);
             for (uint32_t candidateVStep : {64U, 32U}) {
                 const uint64_t slices = dim / candidateVStep;
                 const uint64_t subTasks = baseTasks * slices;
                 const uint64_t waves = (subTasks - 1) / compileInfo_.aivNum + 1;
                 const uint64_t cost = waves * (candidateVStep + headerRowCost);
-                if (cost < bestCost) {
+                if (cost + bestCost / 10ULL < bestCost) {
                     bestCost = cost;
                     selectedVStep = candidateVStep;
                 }
