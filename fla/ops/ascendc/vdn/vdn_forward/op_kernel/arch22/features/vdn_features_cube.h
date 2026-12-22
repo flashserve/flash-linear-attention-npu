@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
-#ifndef VDN_FORWARD_CUBE_H
-#define VDN_FORWARD_CUBE_H
+#ifndef VDN_FEATURES_CUBE_H
+#define VDN_FEATURES_CUBE_H
 
-#include "vdn_forward_workspace.h"
+#include "../vdn_forward_struct.h"
 #ifndef K_MAX_SHAPE_DIM
 #define K_MAX_SHAPE_DIM 0
 #endif
@@ -311,4 +311,4 @@ __aicore__ inline void GramBProduct(ForwardContext ctx)
 
 } // namespace VDN
 
-#endif // VDN_FORWARD_CUBE_H
+#endif // VDN_FEATURES_CUBE_H

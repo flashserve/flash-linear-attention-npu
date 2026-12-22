@@ -2,43 +2,9 @@
 #ifndef VDN_FORWARD_WORKSPACE_H
 #define VDN_FORWARD_WORKSPACE_H
 
-#include "kernel_operator.h"
-#include "../vdn_forward_struct.h"
+#include "vdn_forward_struct.h"
 
 namespace VDN {
-
-using namespace VdnBuffer;
-
-namespace Features {
-constexpr int D = 128;
-} // namespace Features
-
-enum ProjectionInput {
-    FRAME_MEAN,
-    DOWN_WEIGHT,
-    UP_WEIGHT,
-    DT_BIAS,
-    A_LOG,
-    PROJECTION_COUNT
-};
-
-// The same context represents a complete video, a frame panel or a batch of text heads.
-// Only the panel-local pointers and extents change during the forward pass.
-struct ForwardContext {
-    GM_ADDR buffers[BufferCount];
-    int frames, heads, bridgePanel, newtonSteps;
-    int useConv, hasSeed;
-    GM_ADDR projection[PROJECTION_COUNT];
-    GM_ADDR textK;
-    GM_ADDR textV;
-    GM_ADDR textBeta;
-    int alphaBf16;
-    int textStride[6];
-    int meanWidth, textLength, textSteps;
-    float textScale;
-    int tokens, spanFrames, leftHalo;
-    float twiceScale, negativeScaleSquared;
-};
 
 template <typename TilingData>
 __aicore__ inline void InitWorkspace(ForwardContext &ctx, GM_ADDR scratch, const TilingData &td)

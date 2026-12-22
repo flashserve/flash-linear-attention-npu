@@ -35,8 +35,7 @@ class TestDynamicGeometry(unittest.TestCase):
         )
 
     def call_dynamic(self, *args, **kwargs):
-        from fla_npu.ops.ascendc import _stable
-        from fla_npu.ops.vdn import vdn_forward_from_features
+        from fla_npu.ops.ascendc import _stable, vdn_forward_from_features
 
         op = _stable._op("npu_vdn_forward")
         with patch.object(_stable, "_op", return_value=unittest.mock.Mock(wraps=op)) as lookup:
@@ -144,7 +143,7 @@ class TestDynamicGeometry(unittest.TestCase):
 
     @torch.inference_mode()
     def test_rejects_invalid_inputs(self):
-        from fla_npu.ops.vdn import vdn_forward_from_features
+        from fla_npu.ops.ascendc import vdn_forward_from_features
 
         args, kwargs, _ = projected_case(3, 2, (3, 5), 0, self.device)
         with self.assertRaisesRegex(ValueError, "power of two"):

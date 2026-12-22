@@ -12,7 +12,7 @@ import torch
 import torch_npu  # noqa: F401 - register the NPU backend
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from fla_npu.ops.vdn import vdn_forward_from_features
+from fla_npu.ops.ascendc import vdn_forward_from_features
 
 from scripts.cases import check, projected_case
 

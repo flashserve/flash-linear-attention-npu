@@ -456,6 +456,70 @@ def fast_gelu_custom(input_tensor):
     return _get_direct_op("npu_fast_gelu_custom")(input_tensor)
 
 
+def vdn_forward_from_features(
+        q, k, v, beta, bounds, *, frame_mean, down_weight, up_weight, dt_bias,
+        a_log, text_k=None, text_v=None, text_beta=None, short_conv=None,
+        frame_size=None, frame_tile=None, value_first=False):
+    """Compute the VDN readout from frame means and optional projected text.
+
+    Q/K/V are BF16 [F,H,S,128] views of [F,S,H,128]. Each CPU int64
+    bounds row contains an inclusive window [lo, hi] around that frame.
+    Supply text K/V as [L,H,128] and text beta as [L,H] or [L,H,1].
+    For short convolution pass K/V spatial and temporal weight pairs in
+    short_conv and set frame_size to (height, width).
+
+    Returns BF16 [F,H,S,128]. Run under inference_mode or no_grad with
+    matmul and convolution HF32 off. value_first has no effect.
+    """
+
+    import torch
+
+    if torch.is_grad_enabled():
+        raise ValueError("vdn_forward_from_features requires an inference or no_grad context")
+    if q.ndim != 4 or q.device.type != "npu" or q.dtype != torch.bfloat16:
+        raise ValueError("VDN requires BF16 NPU video Q/K/V with shape [F,H,S,128]")
+    frames, heads, tokens, dim = q.shape
+    if not (1 <= frames <= 1024 and 1 <= heads <= 64 and tokens > 0 and dim == 128):
+        raise ValueError("VDN requires 1 <= F <= 1024, 1 <= H <= 64, positive S and D=128")
+    projection = _stable._vdn_validate_projection(q, frame_mean, down_weight, up_weight, dt_bias, a_log)
+    if frame_tile is not None and (type(frame_tile) is not int or frame_tile < 1 or frame_tile & (frame_tile - 1)):
+        raise ValueError("frame_tile must be a positive power of two")
+    length = _stable._vdn_validate_text(q, text_k, text_v, text_beta)
+    grid, weights = _stable._vdn_validate_video(q, k, v, beta, bounds, short_conv, frame_size)
+    if not torch.npu.get_device_name(q.device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93")):
+        raise RuntimeError("VDN requires an Ascend 910B or 910C device")
+    if torch.npu.matmul.allow_hf32 or torch.npu.conv.allow_hf32:
+        raise ValueError("the FP32 VDN frontend requires HF32 disabled")
+
+    with torch.npu.device(q.device), torch.autocast(device_type=q.device.type, enabled=False):
+        if torch.npu.is_current_stream_capturing():
+            raise RuntimeError("VDN does not support stream capture")
+        if length:
+            # The direct operator takes [H,L]. Keep the model's projected storage.
+            if text_beta.ndim == 3:
+                text_beta = text_beta.squeeze(-1)
+            text_beta = text_beta.transpose(0, 1)
+            if (any(t.data_ptr() % 32 or not _stable._vdn_fits_text_layout(t, key_or_value=True)
+                    for t in (text_k, text_v))
+                    or not _stable._vdn_fits_text_layout(text_beta, key_or_value=False)):
+                raise ValueError("text K/V require aligned rows and all text strides must fit signed 32-bit offsets")
+        else:
+            text_k = text_v = text_beta = None
+        if (not all(t.is_contiguous() for t in projection)
+                or any(t.data_ptr() % 32 for t in (frame_mean, down_weight, up_weight, dt_bias))):
+            raise ValueError("alpha operands must be contiguous, with 32-byte aligned mean, weights and bias")
+
+        k_spatial, k_temporal = weights.get("k", (None, None))
+        v_spatial, v_temporal = weights.get("v", (None, None))
+        # Use the provider selected by the active wheel layer.
+        return globals()["npu_vdn_forward"](
+            q, k, v, beta, bounds.contiguous().to(q.device),
+            frame_mean, down_weight, up_weight, dt_bias.view(-1), a_log,
+            text_k, text_v, text_beta, k_spatial, k_temporal, v_spatial, v_temporal,
+            grid_h=grid[0], grid_w=grid[1], frame_tile=min(frame_tile or 0, 1024),
+        )
+
+
 def causal_conv1d(
     x,
     weight,
@@ -595,6 +659,7 @@ _prepare_direct_runtime(raise_on_error=False)
 __all__ = [
     "FALLBACKS",
     "install_torch_npu_ops_compat",
+    "vdn_forward_from_features",
     "BACKENDS",
     "BACKWARD_OPS",
     "MUTATED_ARGUMENTS",

@@ -7,14 +7,21 @@ import torch
 
 
 class TestVdnPipeline(unittest.TestCase):
+    def test_model_entry_point(self):
+        from fla_npu.ops import ascendc, vdn
+
+        self.assertIs(vdn.vdn_forward_from_features, ascendc.vdn_forward_from_features)
+        self.assertIs(ascendc.vdn_forward, ascendc.npu_vdn_forward)
+        self.assertIsNot(ascendc.vdn_forward_from_features, ascendc.vdn_forward)
+
     def test_text_layout_index_bounds(self):
-        from fla_npu.ops.vdn.frontend import _fits_text_layout
+        from fla_npu.ops.ascendc._stable import _vdn_fits_text_layout
 
         limit = 2**31 - 1
 
         def fits(shape, strides, kv):
             tensor = torch.empty_strided(shape, strides, dtype=torch.bfloat16, device="meta")
-            return _fits_text_layout(tensor, key_or_value=kv)
+            return _vdn_fits_text_layout(tensor, key_or_value=kv)
 
         for shape, strides, kv, accepted in (
             ((1, 2, 128), (2**43, 128, 1), True, True),

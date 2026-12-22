@@ -11,7 +11,7 @@ class TestVDNForward(unittest.TestCase):
     @torch.inference_mode()
     def test_full_window_projected_text(self):
         import torch_npu  # noqa: F401 - register the NPU backend
-        from fla_npu.ops.vdn import vdn_forward_from_features
+        from fla_npu.ops.ascendc import vdn_forward_from_features
 
         device = torch.device("npu", int(os.environ.get("TEST_DEVICE_ID", 0)))
         if not torch.npu.get_device_name(device).startswith(("Ascend910B", "Ascend910C", "Ascend910_93")):

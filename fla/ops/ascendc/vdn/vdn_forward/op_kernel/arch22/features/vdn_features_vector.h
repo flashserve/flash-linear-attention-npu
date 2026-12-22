@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
-#ifndef VDN_FORWARD_VECTOR_H
-#define VDN_FORWARD_VECTOR_H
+#ifndef VDN_FEATURES_VECTOR_H
+#define VDN_FEATURES_VECTOR_H
 
-#include "vdn_forward_newton.h"
+#include "../vdn_forward_struct.h"
 
 namespace VDN {
 
@@ -576,17 +576,6 @@ __aicore__ inline void CastB(ForwardContext ctx)
         PipeBarrier<PIPE_ALL>();
     }
 }
-// The text solve sets its own initial iterate to textScale * I.
-__aicore__ inline void InitText(ForwardContext ctx)
-{
-    Newton::Init(ctx.buffers[GramA], ctx.buffers[SystemMatrix], nullptr, ctx.buffers[Eye], ctx.heads, 0.f, 0.f);
-}
-
-__aicore__ inline void InitVideo(ForwardContext ctx)
-{
-    Newton::Init(ctx.buffers[GramA], ctx.buffers[SystemMatrix], ctx.buffers[First], ctx.buffers[Eye],
-                 ctx.frames * ctx.heads, ctx.twiceScale, ctx.negativeScaleSquared);
-}
 
 __aicore__ inline void PackProjection(ForwardContext ctx, bool value, GM_ADDR packed, GM_ADDR filter)
 {
@@ -621,6 +610,189 @@ __aicore__ inline void QueryFeatures(ForwardContext ctx, int first, int count)
 #endif
 } // namespace Features
 
+namespace Projection {
+using namespace AscendC;
+
+// Convert directly into video scratch. These operands are dead before text or video Gram A starts.
+__aicore__ inline void CastAlphaInputs(ForwardContext &ctx)
+{
+    if (!ctx.alphaBf16) {
+        return;
+    }
+    const int sizes[PROJECTION_COUNT] = {ctx.frames * ctx.meanWidth, 128 * ctx.meanWidth, ctx.heads * 128 * 128,
+                                         ctx.heads * 128, ctx.heads};
+    int64_t offset = 0;
+    for (int i = 0; i < PROJECTION_COUNT; ++i) {
+        if (!(ctx.alphaBf16 & (1 << i))) {
+            continue;
+        }
+        GM_ADDR dst = ctx.buffers[K32] + offset * sizeof(float);
+#if defined(__DAV_VEC__)
+        constexpr int chunk = 2048;
+        AscendC::LocalTensor<bfloat16_t> buffer(AscendC::TPosition::VECCALC, 0, chunk);
+        AscendC::LocalTensor<float> result(AscendC::TPosition::VECCALC, chunk * 2, chunk);
+        AscendC::GlobalTensor<bfloat16_t> source;
+        AscendC::GlobalTensor<float> converted;
+        source.SetGlobalBuffer((__gm__ bfloat16_t *)ctx.projection[i]);
+        converted.SetGlobalBuffer((__gm__ float *)dst);
+        for (int first = GetBlockIdx() * chunk; first < sizes[i]; first += GetBlockNum() * GetSubBlockNum() * chunk) {
+            const uint32_t count = sizes[i] - first < chunk ? sizes[i] - first : chunk;
+            DataCopyPad(buffer, source[first], {1, count * 2, 0, 0, 0}, {false, 0, 0, 0});
+            PipeBarrier<PIPE_ALL>();
+            Cast(result, buffer, AscendC::RoundMode::CAST_NONE, count);
+            PipeBarrier<PIPE_ALL>();
+            DataCopyPad(converted[first], result, {1, count * 4, 0, 0, 0});
+            PipeBarrier<PIPE_ALL>();
+        }
+#endif
+        ctx.projection[i] = dst;
+        offset += (sizes[i] + 7) / 8 * 8;
+    }
+    SyncAll<false>();
+}
+
+#if defined(__DAV_VEC__)
+__aicore__ inline GM_ADDR PackText(ForwardContext ctx, GM_ADDR input, int stride, GM_ADDR workspace)
+{
+    const int rowStride = ctx.textStride[stride], headStride = ctx.textStride[stride + 1];
+    if (rowStride == ctx.heads * 128 && headStride == 128) {
+        return input;
+    }
+    AscendC::GlobalTensor<uint16_t> source, dest;
+    source.SetGlobalBuffer((__gm__ uint16_t *)input);
+    dest.SetGlobalBuffer((__gm__ uint16_t *)workspace);
+    AscendC::LocalTensor<uint16_t> ub(AscendC::TPosition::VECCALC, 0, 32 * 128);
+    const int tiles = (ctx.textLength + 31) / 32;
+    for (int job = GetBlockIdx(); job < ctx.heads * tiles; job += GetBlockNum() * GetSubBlockNum()) {
+        const int head = job / tiles, first = (job % tiles) * 32;
+        const uint16_t rows = ctx.textLength - first < 32 ? ctx.textLength - first : 32;
+        DataCopyExtParams read{rows, 256, uint32_t(rowStride - 128) * 2, 0, 0};
+        DataCopyPad(ub, source[int64_t(first) * rowStride + head * headStride], read, {false, 0, 0, 0});
+        PipeBarrier<PIPE_ALL>();
+        DataCopyExtParams write{rows, 256, 0, uint32_t(ctx.heads - 1) * 256, 0};
+        DataCopyPad(dest[(int64_t(first) * ctx.heads + head) * 128], ub, write);
+        PipeBarrier<PIPE_ALL>();
+    }
+    return workspace;
+}
+
+__aicore__ inline GM_ADDR PackBeta(ForwardContext ctx)
+{
+    const int headStride = ctx.textStride[4], rowStride = ctx.textStride[5];
+    if (headStride == ctx.textLength && rowStride == 1) {
+        return ctx.textBeta;
+    }
+    AscendC::GlobalTensor<uint16_t> src, dst;
+    src.SetGlobalBuffer((__gm__ uint16_t *)ctx.textBeta);
+    dst.SetGlobalBuffer((__gm__ uint16_t *)ctx.buffers[Packed]);
+    AscendC::LocalTensor<uint16_t> ub(AscendC::TPosition::VECCALC, 0, 64 * 16);
+    const int tiles = (ctx.textLength + 63) / 64;
+    for (int job = GetBlockIdx(); job < ctx.heads * tiles; job += GetBlockNum() * GetSubBlockNum()) {
+        const int head = job / tiles, first = (job % tiles) * 64;
+        const uint16_t rows = ctx.textLength - first < 64 ? ctx.textLength - first : 64;
+        DataCopyExtParams read{rows, 2, uint32_t(rowStride - 1) * 2, 0, 0};
+        DataCopyPad(ub, src[int64_t(head) * headStride + int64_t(first) * rowStride], read, {false, 0, 0, 0});
+        PipeBarrier<PIPE_ALL>();
+        for (int i = 1; i < rows; ++i) {
+            ub.SetValue(i, ub.GetValue(16 * i));
+        }
+        PipeBarrier<PIPE_ALL>();
+        DataCopyPad(dst[int64_t(head) * ctx.textLength + first], ub, {1, uint32_t(rows) * 2, 0, 0, 0});
+        PipeBarrier<PIPE_ALL>();
+    }
+    return ctx.buffers[Packed];
+}
+
+__aicore__ inline void Gate(ForwardContext ctx, GM_ADDR delta)
+{
+    AscendC::GlobalTensor<float> x, bias, scale, result;
+    x.SetGlobalBuffer((__gm__ float *)delta);
+    bias.SetGlobalBuffer((__gm__ float *)ctx.projection[DT_BIAS]);
+    scale.SetGlobalBuffer((__gm__ float *)ctx.projection[A_LOG]);
+    result.SetGlobalBuffer((__gm__ float *)ctx.buffers[Alpha]);
+    AscendC::LocalTensor<float> v(AscendC::TPosition::VECCALC, 0, 128 * 5);
+    AscendC::LocalTensor<uint8_t> roundedOne(AscendC::TPosition::VECCALC, 4096, 32);
+    AscendC::LocalTensor<uint8_t> aboveThreshold(AscendC::TPosition::VECCALC, 4128, 32);
+    for (int j = GetBlockIdx(); j < ctx.frames * ctx.heads; j += GetBlockNum() * GetSubBlockNum()) {
+        int h = j % ctx.heads;
+        DataCopy(v, x[j * 128], 128);
+        DataCopy(v[128], bias[h * 128], 128);
+        Duplicate(v[256], scale.GetValue(h), 128);
+        PipeBarrier<PIPE_ALL>();
+        Add(v, v, v[128], 128);
+        Exp(v[256], v[256], 128);
+        PipeBarrier<PIPE_V>();
+        Exp(v[512], v, 128);
+        PipeBarrier<PIPE_V>();
+        Adds(v[384], v[512], 1.f, 128);
+        PipeBarrier<PIPE_V>();
+        CompareScalar(roundedOne, v[384], 1.f, CMPMODE::EQ, 128);
+        CompareScalar(aboveThreshold, v, 20.f, CMPMODE::GT, 128);
+        PipeBarrier<PIPE_V>();
+        Adds(v[128], v[384], -1.f, 128);
+        PipeBarrier<PIPE_V>();
+        Div(v[128], v[512], v[128], 128);
+        PipeBarrier<PIPE_V>();
+        Ln(v[384], v[384], 128);
+        PipeBarrier<PIPE_V>();
+        Mul(v[384], v[384], v[128], 128);
+        PipeBarrier<PIPE_ALL>();
+        Select(v[384], roundedOne, v[512], v[384], SELMODE::VSEL_TENSOR_TENSOR_MODE, 128);
+        PipeBarrier<PIPE_V>();
+        Select(v[384], aboveThreshold, v, v[384], SELMODE::VSEL_TENSOR_TENSOR_MODE, 128);
+        PipeBarrier<PIPE_V>();
+        Mul(v, v[384], v[256], 128);
+        PipeBarrier<PIPE_V>();
+        Muls(v, v, -1.f, 128);
+        PipeBarrier<PIPE_V>();
+        Exp(v, v, 128);
+        PipeBarrier<PIPE_ALL>();
+        DataCopy(result[j * 128], v, 128);
+        PipeBarrier<PIPE_ALL>();
+    }
+}
+
+__aicore__ inline void InitTextIterate(const ForwardContext &block)
+{
+    for (int i = GetBlockIdx(); i < block.heads; i += GetBlockNum() * GetSubBlockNum()) {
+        GlobalTensor<float> eye, x;
+        eye.SetGlobalBuffer((__gm__ float *)block.buffers[Eye]);
+        x.SetGlobalBuffer((__gm__ float *)block.buffers[First]);
+        LocalTensor<float> u(TPosition::VECCALC, 0, 16384);
+        DataCopy(u, eye, 16384);
+        PipeBarrier<PIPE_ALL>();
+        Muls(u, u, block.textScale, 16384);
+        PipeBarrier<PIPE_ALL>();
+        DataCopy(x[i * 16384], u, 16384);
+        PipeBarrier<PIPE_ALL>();
+    }
+}
+
+__aicore__ inline void StoreTextSeed(const ForwardContext &block, int head, bool refine)
+{
+    GlobalTensor<float> hi, lo, dest;
+    hi.SetGlobalBuffer((__gm__ float *)block.buffers[Trans]);
+    lo.SetGlobalBuffer((__gm__ float *)block.buffers[First]);
+    dest.SetGlobalBuffer((__gm__ float *)block.buffers[Seed] + head * 16384);
+    LocalTensor<float> u(TPosition::VECCALC, 0, 2048);
+    for (int off = GetBlockIdx() * 1024; off < block.heads * 16384; off += GetBlockNum() * GetSubBlockNum() * 1024) {
+        DataCopy(u, hi[off], 1024);
+        PipeBarrier<PIPE_ALL>();
+        if (refine) {
+            DataCopy(u[1024], lo[off], 1024);
+            PipeBarrier<PIPE_ALL>();
+            Add(u, u, u[1024], 1024);
+            PipeBarrier<PIPE_V>();
+        }
+        Muls(u, u, 0.5f, 1024);
+        PipeBarrier<PIPE_ALL>();
+        DataCopy(dest[off], u, 1024);
+        PipeBarrier<PIPE_ALL>();
+    }
+}
+#endif
+} // namespace Projection
+
 } // namespace VDN
 
-#endif // VDN_FORWARD_VECTOR_H
+#endif // VDN_FEATURES_VECTOR_H

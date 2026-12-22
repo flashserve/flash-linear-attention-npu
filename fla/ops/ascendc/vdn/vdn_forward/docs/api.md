@@ -41,8 +41,10 @@ with torch.inference_mode():
 
 ### 模型入口
 
+`fla_npu.ops.vdn` 也导出同一个 `vdn_forward_from_features` 函数。
+
 ```python
-from fla_npu.ops.vdn import vdn_forward_from_features
+from fla_npu.ops.ascendc import vdn_forward_from_features
 
 with torch.inference_mode():
     out = vdn_forward_from_features(
