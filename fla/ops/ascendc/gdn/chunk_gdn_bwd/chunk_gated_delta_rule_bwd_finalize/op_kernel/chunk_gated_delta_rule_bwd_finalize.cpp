@@ -7,7 +7,6 @@
 #elif defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
 #include "arch92/chunk_gated_delta_rule_bwd_finalize_cube.h"
 #include "arch92/chunk_gated_delta_rule_bwd_finalize_vector.h"
-#include "arch92/chunk_gated_delta_rule_bwd_finalize_reduce.h"
 #else
 #include "arch35/chunk_gated_delta_rule_bwd_finalize_struct.h"
 #include "arch35/chunk_gated_delta_rule_bwd_finalize_cube.h"
@@ -44,7 +43,7 @@ __aicore__ inline void RunArch92Finalize(
         regions[i] = userWorkspace + i * regionBytes;
     }
     const bool split = FinalizeArch92::IsSplitGva(t);
-    GM_ADDR partialQ = userWorkspace + 7 * regionBytes;
+    GM_ADDR partialQ = userWorkspace + P::WORKSPACE_REGION_COUNT * regionBytes;
     GM_ADDR partialK = split ? partialQ + t.taskNum * P::VECTOR_BYTES : nullptr;
     if ASCEND_IS_AIC {
         FinalizeArch92::ChunkGatedDeltaRuleBwdFinalizeCube<QType, CG> cube;
@@ -59,15 +58,7 @@ __aicore__ inline void RunArch92Finalize(
         vec.Init(q, k, v, vNew, dO, g, beta, h, dh, qRstd, kRstd, dq, dk, dg,
             cuSeqlens, chunkIndices, regions[0], regions[1], regions[3], regions[4],
             regions[1], regions[3], regions[0], betaRaw, dbeta, regions[6], regions[2], dv,
-            regions[5], regions[5], &t, &pipe);
-        if constexpr (CG == 3) {
-            if (t.headRatio > 4) {
-                vec.SetGvaAccumulators(partialQ,
-                    partialQ + static_cast<int64_t>(AscendC::GetBlockNum()) *
-                    FinalizeArch92::GVA_ACC_CORE_BYTES);
-            }
-        }
-        if (split) { vec.SetSplitPartials(partialQ, partialK); }
+            regions[5], regions[5], partialQ, partialK, &t, &pipe);
         vec.Process();
     }
     if (split) {

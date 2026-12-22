@@ -286,9 +286,9 @@ __simd_callee__ inline void StoreSplitRow(__ubuf__ DT *dst, RegTensor<float> &sr
     StoreAlign<DT, StoreDist::DIST_PACK_B32>(dst, packed, mask);
 }
 
-template <typename GT>
-__simd_vf__ inline void SplitGateRegbase(__ubuf__ float *gateFactor, __ubuf__ float *dvGateFactor,
-                                        __ubuf__ GT *gate, bool useExp2)
+template <typename DT, typename GT>
+__simd_vf__ inline void SplitGateQgRegbase(__ubuf__ DT *dst, __ubuf__ DT *q, __ubuf__ GT *gate,
+                                          __ubuf__ float *gateFactor, __ubuf__ float *dvGateFactor, bool useExp2)
 {
     constexpr float ln2 = 0.69314718055994530942f;
     MaskReg mask = CreateMask<float, MaskPattern::ALL>();
@@ -312,18 +312,15 @@ __simd_vf__ inline void SplitGateRegbase(__ubuf__ float *gateFactor, __ubuf__ fl
     Exp(diff, diff, mask);
     StoreAlign(gateFactor, g, mask);
     StoreAlign(dvGateFactor, diff, mask);
-}
 
-template <typename DT>
-__simd_vf__ inline void SplitQgRegbase(__ubuf__ DT *dst, __ubuf__ DT *q, __ubuf__ float *gateFactor)
-{
-    MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+    // Broadcast from the live register instead of reading back the just-stored factors.
     RegTensor<float> factor;
     RegTensor<float> lo;
     RegTensor<float> hi;
     for (uint16_t row = 0; row < CV_TILE_ROWS; ++row) {
         const uint32_t offset = row * DhuArch92::VALUE_DIM;
-        LoadIn<float, true>(factor, gateFactor + row);
+        Duplicate(index, static_cast<uint32_t>(row), mask);
+        Gather(factor, g, index);
         LoadSplitRow(lo, q + offset, mask);
         LoadSplitRow(hi, q + offset + CV_TILE_ROWS, mask);
         Mul(lo, lo, factor, mask);
@@ -885,42 +882,39 @@ private:
         return {gateIdx, qIdx, gateBase * V_ + task.vOffset};
     }
 
-    __aicore__ inline void ProduceSplitQg(const SplitInputs &inputs, AscendC::LocalTensor<DT> qgL1)
+    __aicore__ inline void ProduceSplitQgAndDv2(
+        const SplitInputs &inputs, uint32_t dvIdx, AscendC::LocalTensor<DT> qgL1)
     {
-        AscendC::LocalTensor<float> gateFactor = gateFactorAllFp32_.template Get<float>();
-        AscendC::LocalTensor<float> dvGateFactor = dvGateFactorAllFp32_.template Get<float>();
+        const uint32_t qgIdx = curOutputPingPong_;
+        auto gateFactor = gateFactorAllFp32_.template Get<float>();
+        auto dvGateFactor = dvGateFactorAllFp32_.template Get<float>();
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(gateMte2ToVEvent_);
-        AscendC::VF_CALL<SplitGateRegbase<GT>>(UbPtr(gateFactor), UbPtr(dvGateFactor),
-                                              UbPtr(gateInputBuf_[inputs.gateIdx]), tiling_->useExp2 != 0);
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(gateVToMte2Event_);
-        AscendC::PipeBarrier<PIPE_V>();
-
-        const uint32_t outputIdx = curOutputPingPong_;
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(qMte2ToVEvent_[inputs.qIdx]);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent_[outputIdx]);
-        AscendC::VF_CALL<SplitQgRegbase<DT>>(UbPtr(outputBuf_[outputIdx]), UbPtr(qInputBuf_[inputs.qIdx]),
-                                            UbPtr(gateFactor));
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent_[qgIdx]);
+        AscendC::VF_CALL<SplitGateQgRegbase<DT, GT>>(
+            UbPtr(outputBuf_[qgIdx]), UbPtr(qInputBuf_[inputs.qIdx]), UbPtr(gateInputBuf_[inputs.gateIdx]),
+            UbPtr(gateFactor), UbPtr(dvGateFactor), tiling_->useExp2 != 0);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(gateVToMte2Event_);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(qVToMte2Event_[inputs.qIdx]);
         CopyQgToL1(qgL1, 0, CV_TILE_ROWS);
         DhuSetReady<DhuReadyFlag::Qg, PIPE_MTE3>();
-    }
 
-    __aicore__ inline void ProduceSplitDv2(int64_t dvBase, uint32_t dvIdx)
-    {
+        // Publish Qg before waiting for dvState so Cube can start termQ in parallel with dv2.
         constexpr uint32_t dvStateSlot = 0;
         const uint32_t outputIdx = curOutputPingPong_;
+        AscendC::PipeBarrier<PIPE_V>();
         DhuWaitReady<DhuReadyFlag::DvState, PIPE_MTE2>();
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(qMte2ToVEvent_[dvIdx]);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent_[outputIdx]);
         AscendC::CrossCoreWaitFlag<0x4, PIPE_V>(dvStateSlot);
         AscendC::VF_CALL<SplitDv2Regbase<DT>>(
             UbPtr(outputBuf_[outputIdx]), UbPtr(matrixCvBuf_[dvStateSlot]), UbPtr(qInputBuf_[dvIdx]),
-            UbPtr(dvGateFactorAllFp32_.template Get<float>()));
+            UbPtr(dvGateFactor));
         AscendC::CrossCoreSetFlag<0x4, PIPE_V>(dvStateSlot);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(qVToMte2Event_[dvIdx]);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event_[outputIdx]);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event_[outputIdx]);
-        CopyOutValueRows(dv2Gm_, dvBase, outputBuf_[outputIdx], CV_TILE_ROWS * vCols_);
+        CopyOutValueRows(dv2Gm_, inputs.dvBase, outputBuf_[outputIdx], CV_TILE_ROWS * vCols_);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent_[outputIdx]);
         curOutputPingPong_ = DhuNextSlot(outputIdx);
         DhuSetReady<DhuReadyFlag::Dv2, PIPE_MTE3>();
@@ -961,8 +955,7 @@ private:
 
             const uint32_t dvIdx = CopyInRows(dvGm_, qInputBuf_[curQInputPingPong_], inputs.dvBase,
                                               CV_TILE_ROWS * vCols_, V_, vCols_);
-            ProduceSplitQg(inputs, qgL1);
-            ProduceSplitDv2(inputs.dvBase, dvIdx);
+            ProduceSplitQgAndDv2(inputs, dvIdx, qgL1);
 
             // Only raw inputs advance. The current gate factors remain live until the state update.
             chunk.valid = false;

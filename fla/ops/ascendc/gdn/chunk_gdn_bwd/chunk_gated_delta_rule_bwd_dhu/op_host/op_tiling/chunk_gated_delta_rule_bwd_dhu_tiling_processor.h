@@ -587,14 +587,14 @@ private:
         tiling_.vecRow = GetVecRow(qSize, stateResident);
         tiling_.stateResident = stateResident ? 1 : 0;
 
-        // Split independent V columns only when both halves fit in one wave of long packed sequences.
+        // chunkTaskNum counts all batches for dense inputs and all packed chunks for varlen inputs.
         constexpr int64_t VALUE_SPLITS = 2;
         constexpr int64_t MIN_CHUNKS_PER_SEQUENCE = 16;
         const bool localTermQ = ctx_.isArch92 && ctx_.qDataType == ge::DT_BF16 && stateResident &&
             tiling_.headsPerTask == 1 && tiling_.vecRow == CHUNK_SIZE_64;
-        if (localTermQ && tiling_.chunkSize == CHUNK_SIZE_64 && tiling_.isVariable &&
+        if (localTermQ && tiling_.chunkSize == CHUNK_SIZE_64 &&
             tiling_.taskNum <= maxBlockDim / VALUE_SPLITS &&
-            tiling_.totalChunkNum >= MIN_CHUNKS_PER_SEQUENCE * tiling_.seqNum) {
+            tiling_.chunkTaskNum >= MIN_CHUNKS_PER_SEQUENCE * tiling_.seqNum) {
             tiling_.taskNum *= VALUE_SPLITS;
         }
         blockDim_ = static_cast<uint32_t>(
