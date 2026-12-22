@@ -285,12 +285,7 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     const bool a5 = arch == NpuArch::DAV_3510;
     const uint64_t workCount = layers * requests;
     const uint64_t maxGroups = platform.GetCoreNumAiv() / 2;
-    const uint64_t headCount = static_cast<uint64_t>(heads);
-    const uint64_t totalUnits =
-        (!a5 && workCount < maxGroups && headCount > 1ULL && workCount <= UINT64_MAX / headCount)
-            ? (workCount * headCount)
-            : workCount;
-    const uint64_t groups = std::min<uint64_t>(maxGroups, totalUnits);
+    const uint64_t groups = std::min<uint64_t>(maxGroups, workCount);
     if (groups == 0) {
         OP_LOGE_FOR_INVALID_VALUE(
             context->GetNodeName(), "aiv_core_num", std::to_string(platform.GetCoreNumAiv()), ">= 2");

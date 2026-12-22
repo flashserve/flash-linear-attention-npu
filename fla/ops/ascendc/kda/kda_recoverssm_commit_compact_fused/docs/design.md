@@ -52,15 +52,12 @@ flowchart LR
 
 `D` 为层数，`B` 为请求数，`H` 为每层 head 数，`P` 为状态块容量，`S` 为每块缓存 token 容量，`T=commit_len` 为重放长度，`L=boundary_recovery_len` 为边界前缀长度。固定 `K=V=128`，value head `h` 访问 `hk = h // (HV // HK)` 的 normalized_key、decay。一个逻辑工作项对应 `(d,b)`，KDA 状态递推和卷积历史整理在该任务内并行推进。
 
-A2、A3、A5 均采用 Vector-only launcher，AIC 空闲，且均以 **2 个 AIV 为一个工作组**协同处理同一逻辑工作项（分别负责 `initial_state` 的 V 行区间 `[0,64)` 和 `[64,128)`，并分担不重叠的卷积通道片）。当 A2/A3 的工作项数小于可用工作组数且 `H > 1` 时，进一步按 `(work, head)` 切分拉满可用 AIV 组。
+A2、A3、A5 均采用 Vector-only launcher，AIC 空闲，且均以 **2 个 AIV 为一个工作组**协同处理同一逻辑工作项（分别负责 `initial_state` 的 V 行区间 `[0,64)` 和 `[64,128)`，并分担不重叠的卷积通道片）。
 
 ```text
 Nwork = D*B
 maxGroups = floor(availableAiv/2)
-# A2/A3: 小规模按 (work, head) 切分，其余整任务分配
-totalUnits = (Nwork < maxGroups and H > 1) ? Nwork * H : Nwork   # A2/A3
-groups = min(maxGroups, totalUnits)                              # A2/A3
-groups = min(maxGroups, Nwork)                                   # A5
+groups = min(maxGroups, Nwork)
 blockDim = 2*groups
 group = aivId/2
 aivLane = aivId % 2
@@ -69,7 +66,7 @@ v in [64*aivLane, 64*(aivLane+1)), k in [0,K)
 
 这段伪代码把层和请求组成融合任务。总任务数 `Nwork=D*B`，任务编号 `work` 从 0 到 `Nwork-1`。
 
-- **A2/A3**：两个相邻 block 组成一个 group（`aivLane=0/1` 分别负责状态行 `[0,64)` 与 `[64,128)` 及对应卷积通道片）。`Nwork < maxGroups` 时按 `(work, head)` 连续切片拉满核数；常规规模下优先预扫描有效请求表做紧凑调度（`requests <= 256`）并错开起始偏移，减少多核对同一 block 的 HBM 热点争抢；超大规模回退到按层/请求轮转分派。
+- **A2/A3**：两个相邻 block 组成一个 group（`aivLane=0/1` 分别负责状态行 `[0,64)` 与 `[64,128)` 及对应卷积通道片），按整任务 `(layer, request)` 分派。`Nwork <= groups` 时单组单任务直达；常规规模下优先预扫描有效请求表做紧凑调度（`requests <= 256`）并错开起始偏移，减少多核对同一 block 的 HBM 热点争抢；超大规模回退到按层/请求轮转分派。
 - **A5**：同样采用 2-AIV/group 协同（`64 行/AIV`，每行 512 B 无填充）。`BuildActiveRequests` 对 `requests <= 256` 预扫描有效请求表并按组错开起始偏移；`S <= 8` 且 `D >= groups` 且 `Nwork > groups` 时开启跨任务 `streamStates` 预取。Host Tiling 读取平台 L2 容量，按 `总 State 流量 > l2Bytes / 2` 统一计算 `canBypassStateL2`，小工作集保留 L2 命中、大工作集关闭 State L2 缓存。
 - `blockDim` 是启动的逻辑 block 数，A2/A3 与 A5 均满足 `blockDim = 2 * groups`。
 - `k` 是 K 维列下标，范围为 `[0,K)`。它与行下标 `v` 一起定位当前状态矩阵中的元素。
@@ -180,4 +177,4 @@ V→MTE3 发布 boundary_state 或最终状态写回数据，MTE3→V / MTE3→M
 
 验收采用同一份 Verify 缓存、请求数组及两类初始状态。对同输入的 NPU 最终及边界快照分别与 CPU golden 比较，要求 MARE≤5、MERE≤1.5、RMSE≤1.5 同时成立。卷积历史、未写块和窗口外区域逐位比对。用例覆盖两种状态 dtype 与两种卷积 dtype 的四种组合，以及连续 PCW 通道与历史尾片、同请求源目标别名、L=T、空计划及 T=8/9/16/17。A2/A3 与 A5 均验证同一任务的两个 AIV 行片互斥且完整覆盖所有 head 与通道片，并覆盖工作项数少于、等于和超过可用 group 数。设备时间线确认卷积 MTE2/MTE3 与 KDA Vector 时间重叠，并分别验证卷积时间片复用等待和源目标别名顺序。
 
-新接口定向用例需包括 R≠P 且 state_indices[b]≠b、普通模式省略可选项、对齐混批、L=T 同址写、单通道 C=1、Bulk1D 按 head 切分以及无效哨兵。直接调用内部 ACLNN 时必须按生成签名提供全部请求向量和两个输出别名。对 R<B、首层形状不符、非连续 stride 及 F≤0 验证 tiling 拒绝。旧接口结果不能替代这些用例的验收。
+新接口定向用例需包括 R≠P 且 state_indices[b]≠b、普通模式省略可选项、对齐混批、L=T 同址写、单通道 C=1、Bulk1D 卷积通道切分以及无效哨兵。直接调用内部 ACLNN 时必须按生成签名提供全部请求向量和两个输出别名。对 R<B、首层形状不符、非连续 stride 及 F≤0 验证 tiling 拒绝。旧接口结果不能替代这些用例的验收。

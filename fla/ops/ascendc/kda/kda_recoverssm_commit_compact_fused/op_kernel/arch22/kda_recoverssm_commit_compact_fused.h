@@ -93,8 +93,7 @@ public:
         InitShortHeadEvents();
     }
 
-    // 将状态行和卷积通道分到两个 AIV。
-    // 小/中等规模按 (layer, request, head) 连续切片拉满 20 组（40 AIV），大规模保持整任务零拆分开销路径。
+    // 将状态行和卷积通道分到两个 AIV，按整任务 (layer, request) 在工作组间均衡分派。
     __aicore__ inline void Process()
     {
         const uint64_t block = GetBlockIdx();
@@ -106,40 +105,13 @@ public:
         bool firstSlot = false;
 
         const bool layerFirst = data_->layers >= data_->groups;
-        uint64_t cursor = 0ULL;
-        uint64_t cursorLimit = 0ULL;
-        uint64_t stepStride = 1ULL;
-        if (useHeadSplit_) {
-            const uint64_t baseWorkCount = useDirectHeadSplit_ ? data_->workCount : activeWorkCount_;
-            const uint64_t totalUnits = baseWorkCount * data_->heads;
-            const uint64_t activeGroups = data_->groups < totalUnits ? data_->groups : totalUnits;
-            if (group < activeGroups) {
-                cursor = (group * totalUnits) / activeGroups;
-                cursorLimit = ((group + 1ULL) * totalUnits) / activeGroups;
-            }
-        } else {
-            cursorLimit = useCompactSchedule_ ? groupWorkCount_ : activeWorkCount_;
-            stepStride = useCompactSchedule_ ? 1ULL : data_->groups;
-            cursor = useCompactSchedule_ ? 0ULL : group;
-        }
+        const uint64_t cursorLimit = useCompactSchedule_ ? groupWorkCount_ : activeWorkCount_;
+        const uint64_t stepStride = useCompactSchedule_ ? 1ULL : data_->groups;
+        uint64_t cursor = useCompactSchedule_ ? 0ULL : group;
 
         while (cursor < cursorLimit) {
-            uint64_t headBegin = 0ULL;
-            uint64_t headCount = data_->heads;
-            uint64_t nextCursor = cursor + stepStride;
-            AssignedWork assigned;
-            if (useHeadSplit_) {
-                const uint64_t workIdx = cursor / data_->heads;
-                headBegin = cursor % data_->heads;
-                const uint64_t remInWork = data_->heads - headBegin;
-                const uint64_t remUnits = cursorLimit - cursor;
-                headCount = remInWork < remUnits ? remInWork : remUnits;
-                nextCursor = cursor + headCount;
-                assigned = SplitWorkAssignment(workIdx);
-            } else {
-                assigned = WorkAssignment(cursor, layerFirst);
-            }
-            const uint64_t headEnd = headBegin + headCount;
+            const uint64_t nextCursor = cursor + stepStride;
+            const AssignedWork assigned = WorkAssignment(cursor, layerFirst);
             const uint64_t layer = assigned.layer;
             Request current;
             if (!FetchRequest(assigned.request, current)) {
@@ -155,9 +127,9 @@ public:
                 const bool wasPrimed = primed;
                 const uint32_t currentSlot = firstSlot ? 1U : 0U;
                 if (!wasPrimed) {
-                    LoadShortHead(current, headBegin, rowStart, currentSlot);
+                    LoadShortHead(current, 0ULL, rowStart, currentSlot);
                 }
-                InitConvCursor(convCursor, layer, current, lane, headBegin, headEnd);
+                InitConvCursor(convCursor, layer, current, lane);
                 StepConvLoad(convCursor);
                 if (convCursor.inflight && !convCursor.useBulk1D) {
                     StepConvStore(convCursor);
@@ -165,31 +137,23 @@ public:
                 primed = false;
                 PrefetchPlan prefetch;
                 if (nextCursor < cursorLimit) {
-                    uint64_t nextHeadBegin = 0ULL;
-                    AssignedWork nextAssigned;
-                    if (useHeadSplit_) {
-                        nextHeadBegin = nextCursor % data_->heads;
-                        nextAssigned = SplitWorkAssignment(nextCursor / data_->heads);
-                    } else {
-                        nextAssigned = WorkAssignment(nextCursor, layerFirst);
-                    }
+                    const AssignedWork nextAssigned = WorkAssignment(nextCursor, layerFirst);
                     Request next;
                     if (FetchRequest(nextAssigned.request, next) &&
                         static_cast<uint32_t>(next.tokens) <= data_->tokensPerSlot) {
-                        prefetch = {next, ReadStateLayout(nextAssigned.layer), nextAssigned.layer, nextHeadBegin};
+                        prefetch = {next, ReadStateLayout(nextAssigned.layer), nextAssigned.layer};
                         primed = CanPrefetch(current, prefetch);
                     }
                 }
-                // 下一个切片从当前切片最后一个头的另一侧缓冲槽开始。
-                firstSlot = (currentSlot != 0U) ^ static_cast<bool>(headCount & 1U);
-                ReplayShortHeads(current, headBegin, headEnd, rowStart, currentSlot, convCursor,
-                                 primed ? &prefetch : nullptr);
+                // 下一个任务从当前任务最后一个头的另一侧缓冲槽开始。
+                firstSlot = (currentSlot != 0U) ^ static_cast<bool>(data_->heads & 1U);
+                ReplayShortHeads(current, rowStart, currentSlot, convCursor, primed ? &prefetch : nullptr);
                 if (!primed) {
                     firstSlot = false;
                 }
             } else {
-                InitConvCursor(convCursor, layer, current, lane, headBegin, headEnd);
-                ReplayHeads(layer, current, headBegin, headEnd, rowStart, convCursor);
+                InitConvCursor(convCursor, layer, current, lane);
+                ReplayHeads(layer, current, rowStart, convCursor);
                 primed = false;
                 firstSlot = false;
             }
@@ -213,26 +177,12 @@ private:
     static constexpr uint32_t MaxCompactRequests = 256;
 
     // 预扫描有效请求表：
-    // 1) workCount < maxGroups（groups > workCount）时完全跳过全表预扫，直接按 (work, head) 连续切片并按需读取本组请求，
-    //    既拉满 40 AIV 又避免 40 核同时扫请求表产生标量 GM 争抢；
-    // 2) workCount == groups 时同样跳过全扫，单组单任务直达；
-    // 3) B=1 中等层数（如 L32_B1）仅 1 次请求读取，按 (layer, head) 均分消除尾波；
-    // 4) 其余中大规模保持整任务 CompactWorkIndex，最大化单核跨层请求与 Gather 偏移表复用。
+    // 1) workCount <= groups 时跳过全表预扫，单组单任务直达；
+    // 2) requests == 1 时仅做 1 次请求读取，按层紧凑分派；
+    // 3) 其余中大规模（requests <= 256）使用整任务 CompactWorkIndex，最大化单核跨层请求与 Gather 偏移表复用。
     __aicore__ inline void BuildActiveRequests(uint64_t group)
     {
         group_ = group;
-        useHeadSplit_ = false;
-        useDirectHeadSplit_ = false;
-        if (data_->groups > data_->workCount && data_->heads > 1ULL) {
-            useCompactSchedule_ = false;
-            useHeadSplit_ = true;
-            useDirectHeadSplit_ = true;
-            activeCount_ = 0;
-            activeWorkCount_ = data_->workCount;
-            groupWorkCount_ = 0;
-            groupStartStep_ = 0;
-            return;
-        }
         if (data_->workCount <= data_->groups) {
             useCompactSchedule_ = false;
             activeCount_ = 0;
@@ -253,12 +203,6 @@ private:
             } else {
                 activeCount_ = 0U;
                 activeWorkCount_ = 0ULL;
-            }
-            if (data_->heads > 1ULL && activeWorkCount_ > 0ULL && activeWorkCount_ < data_->groups * 4ULL) {
-                useHeadSplit_ = true;
-                groupWorkCount_ = 0;
-                groupStartStep_ = 0;
-                return;
             }
         } else {
             useCompactSchedule_ = data_->requests <= MaxCompactRequests;
@@ -295,13 +239,6 @@ private:
             groupWorkCount_ = 0;
             groupStartStep_ = 0;
         }
-    }
-
-    __aicore__ inline AssignedWork SplitWorkAssignment(uint64_t workIdx) const
-    {
-        const uint64_t layer = (data_->layers == 1ULL) ? 0ULL : (workIdx % data_->layers);
-        const uint64_t q = (data_->layers == 1ULL) ? workIdx : (workIdx / data_->layers);
-        return {layer, useDirectHeadSplit_ ? q : static_cast<uint64_t>(activeRequests_[q])};
     }
 
     __aicore__ inline uint64_t CompactWorkIndex(uint64_t iter) const
@@ -472,7 +409,6 @@ private:
         Request item;
         StateLayout layout;
         uint64_t layer;
-        uint64_t headBegin;
     };
 
     __aicore__ inline void SetRequestLayout(uint64_t layer, const Request &item, const StateLayout &layout)
@@ -493,8 +429,7 @@ private:
         if (next.layout.base != stateLayout_.base) {
             const uint64_t blockBytes = data_->heads * StateHeadElems * sizeof(State);
             const uint64_t readBytes = StateHeadElems * sizeof(State);
-            const uint64_t readBegin =
-                next.layout.base + static_cast<uint64_t>(next.item.source) * blockBytes + next.headBegin * readBytes;
+            const uint64_t readBegin = next.layout.base + static_cast<uint64_t>(next.item.source) * blockBytes;
             const uint64_t finalBegin = StateAddress(current.destination, 0, 0);
             if (readBegin < finalBegin + blockBytes && finalBegin < readBegin + readBytes) {
                 return false;
@@ -813,17 +748,17 @@ private:
         SetFlag<HardEvent::MTE2_V>(inputReady_[slot]);
     }
 
-    __aicore__ inline void PrefetchNextShortHead(const Request &item, uint64_t head, uint64_t headEnd,
+    __aicore__ inline void PrefetchNextShortHead(const Request &item, uint64_t head,
                                                  uint32_t rowStart, uint32_t nextSlot, ConvCursor &convCursor,
                                                  const PrefetchPlan *prefetch)
     {
-        if (head + 1 < headEnd) {
+        if (head + 1 < data_->heads) {
             LoadShortHead(item, head + 1, rowStart, nextSlot);
         } else if (prefetch != nullptr) {
             const auto currentLayout = stateLayout_;
             const uint64_t currentLayer = layer_;
             SetRequestLayout(prefetch->layer, prefetch->item, prefetch->layout);
-            LoadShortHead(prefetch->item, prefetch->headBegin, rowStart, nextSlot);
+            LoadShortHead(prefetch->item, 0ULL, rowStart, nextSlot);
             SetRequestLayout(currentLayer, item, currentLayout);
         }
         if (!convCursor.inflight && convCursor.HasMore()) {
@@ -835,7 +770,7 @@ private:
     }
 
     // 去模板复制以减半热循环 I-Cache 体积；在已预热 I-Cache 下零气泡衔接 Head 0..N。
-    __aicore__ inline void ReplayShortHead(const Request &item, uint64_t head, uint64_t headEnd, uint32_t rowStart,
+    __aicore__ inline void ReplayShortHead(const Request &item, uint64_t head, uint32_t rowStart,
                                            uint32_t slot, ConvCursor &convCursor, const PrefetchPlan *prefetch)
     {
         const uint32_t tokens = static_cast<uint32_t>(item.tokens);
@@ -846,7 +781,7 @@ private:
         }
         DecodeBatch(slot, tokens);
         if constexpr (std::is_same_v<State, bfloat16_t>) {
-            PrefetchNextShortHead(item, head, headEnd, rowStart, nextSlot, convCursor, prefetch);
+            PrefetchNextShortHead(item, head, rowStart, nextSlot, convCursor, prefetch);
         }
         auto key = KeyCoefficient(slot);
         auto gate = DecayCoefficient(slot);
@@ -854,7 +789,7 @@ private:
         if constexpr (std::is_same_v<State, float>) {
             auto inState = slot == 0 ? state0_.Get<float>() : state1_.Get<float>();
             if (item.boundary >= 0) {
-                ReplayShortFp32Snapshots(item, head, headEnd, rowStart, slot, nextSlot, inState, key, gate, correction,
+                ReplayShortFp32Snapshots(item, head, rowStart, slot, nextSlot, inState, key, gate, correction,
                                          convCursor, prefetch);
                 if (convCursor.inflight) {
                     StepConvStore(convCursor);
@@ -864,7 +799,7 @@ private:
             auto finalOut = FinalStateSlot(slot);
             WaitFlag<HardEvent::MTE3_V>(finalFree_[slot]);
             ReplaySegment(finalOut, inState, key, gate, correction, 0, tokens);
-            PrefetchNextShortHead(item, head, headEnd, rowStart, nextSlot, convCursor, prefetch);
+            PrefetchNextShortHead(item, head, rowStart, nextSlot, convCursor, prefetch);
             SetFlag<HardEvent::V_MTE2>(kgFree_[slot]);
             if (convCursor.inflight) {
                 StepConvStore(convCursor);
@@ -898,20 +833,20 @@ private:
     }
 
     // 首头（及紧随的 Conv 搬入与提前 MTE3 写回）已在入口发出，循环内用单份实例交替消费双槽。
-    __aicore__ inline void ReplayShortHeads(const Request &item, uint64_t headBegin, uint64_t headEnd,
+    __aicore__ inline void ReplayShortHeads(const Request &item,
                                             uint32_t rowStart, uint32_t firstSlot, ConvCursor &convCursor,
                                             const PrefetchPlan *prefetch)
     {
         uint32_t slot = firstSlot;
-        for (uint64_t head = headBegin; head < headEnd; ++head) {
-            ReplayShortHead(item, head, headEnd, rowStart, slot, convCursor, prefetch);
+        for (uint64_t head = 0ULL; head < data_->heads; ++head) {
+            ReplayShortHead(item, head, rowStart, slot, convCursor, prefetch);
             slot ^= 1U;
         }
     }
 
     // 将长请求（tokens > 8）拆成多批 token 重放（独立 noinline 移出短窗热函数体，压缩 DirectCommit I-Cache 与栈帧）。
-    __attribute__((noinline)) __aicore__ void ReplayHeads(uint64_t layer, const Request &item, uint64_t headBegin,
-                                                          uint64_t headEnd, uint32_t rowStart, ConvCursor &convCursor)
+    __attribute__((noinline)) __aicore__ void ReplayHeads(uint64_t layer, const Request &item,
+                                                          uint32_t rowStart, ConvCursor &convCursor)
     {
         layer_ = layer;
         const uint32_t tokens = static_cast<uint32_t>(item.tokens);
@@ -924,13 +859,13 @@ private:
                 stateMte3Pending_[firstStateSlot] = false;
             }
         }
-        LoadHead(item, headBegin, rowStart, firstStateSlot, inputSlot);
+        LoadHead(item, 0ULL, rowStart, firstStateSlot, inputSlot);
         StepConvLoad(convCursor);
         if (convCursor.inflight && !convCursor.useBulk1D) {
             StepConvStore(convCursor);
         }
-        for (uint64_t head = headBegin; head < headEnd; ++head) {
-            const uint32_t liveSlot = firstStateSlot ^ static_cast<uint32_t>((head - headBegin) & 1U);
+        for (uint64_t head = 0ULL; head < data_->heads; ++head) {
+            const uint32_t liveSlot = firstStateSlot ^ static_cast<uint32_t>(head & 1U);
             auto live = std::is_same_v<State, bfloat16_t> ? state0_.Get<float>()
                                                           : (liveSlot == 0 ? state0_.Get<float>() : state1_.Get<float>());
             FinishStateLoad(live, liveSlot);
@@ -960,7 +895,7 @@ private:
                     const uint32_t nextRemaining = tokens - nextStart;
                     const uint32_t nextCount = nextRemaining < data_->tokensPerSlot ? nextRemaining : data_->tokensPerSlot;
                     LoadBatch(head, nextStart, nextCount, nextSlot, rowStart);
-                } else if (head + 1 < headEnd) {
+                } else if (head + 1 < data_->heads) {
                     const uint32_t nextStateSlot = liveSlot ^ 1U;
                     WaitFlag<HardEvent::V_MTE2>(kgFree_[nextStateSlot]);
                     if constexpr (std::is_same_v<State, float>) {
@@ -1061,7 +996,7 @@ private:
 
     // 在 UB 中用 inState 保留 FP32 边界状态并立刻异步发射 boundary MTE3，
     // 利用前缀向量与 boundary MTE3 已入队的执行窗口发起下一头 MTE2 预取，后缀重放写入独立双槽 final0_/final1_。
-    __aicore__ inline void ReplayShortFp32Snapshots(const Request &item, uint64_t head, uint64_t headEnd,
+    __aicore__ inline void ReplayShortFp32Snapshots(const Request &item, uint64_t head,
                                                    uint32_t rowStart, uint32_t slot, uint32_t nextSlot,
                                                    LocalTensor<float> inState, LocalTensor<float> key,
                                                    LocalTensor<float> gate, LocalTensor<float> correction,
@@ -1075,7 +1010,7 @@ private:
             WriteState<false, false>(item.destination, head, rowStart, inState);
             SetFlag<HardEvent::MTE3_MTE2>(stateMte3Free_[slot]);
             stateMte3Pending_[slot] = true;
-            PrefetchNextShortHead(item, head, headEnd, rowStart, nextSlot, convCursor, prefetch);
+            PrefetchNextShortHead(item, head, rowStart, nextSlot, convCursor, prefetch);
             SetFlag<HardEvent::V_MTE2>(kgFree_[slot]);
             return;
         }
@@ -1083,7 +1018,7 @@ private:
         WriteState<false>(item.boundary, head, rowStart, inState);
         SetFlag<HardEvent::MTE3_MTE2>(stateMte3Free_[slot]);
         stateMte3Pending_[slot] = true;
-        PrefetchNextShortHead(item, head, headEnd, rowStart, nextSlot, convCursor, prefetch);
+        PrefetchNextShortHead(item, head, rowStart, nextSlot, convCursor, prefetch);
         auto finalOut = FinalStateSlot(slot);
         WaitFlag<HardEvent::MTE3_V>(finalFree_[slot]);
         ReplaySegment(finalOut, inState, key, gate, correction, cut, tokens);
@@ -1298,32 +1233,16 @@ private:
         }
     }
 
-    __aicore__ inline void InitConvCursor(ConvCursor &c, uint64_t layer, const Request &item, uint64_t lane,
-                                          uint64_t headBegin, uint64_t headEnd)
+    __aicore__ inline void InitConvCursor(ConvCursor &c, uint64_t layer, const Request &item, uint64_t lane)
     {
         const uint32_t alignStep = AlignChStep(data_->history);
-        uint32_t gChBegin = 0U;
-        uint32_t gChEnd = data_->channels;
-        if (headBegin > 0ULL || headEnd < data_->heads) {
-            if (static_cast<uint64_t>(data_->channels) >= 2ULL * data_->heads * alignStep) {
-                gChBegin = headBegin == 0ULL
-                    ? 0U
-                    : static_cast<uint32_t>(((headBegin * data_->channels) / data_->heads / alignStep) * alignStep);
-                gChEnd = headEnd >= data_->heads
-                    ? data_->channels
-                    : static_cast<uint32_t>(((headEnd * data_->channels) / data_->heads / alignStep) * alignStep);
-            } else if (headBegin > 0ULL) {
-                gChBegin = 0U;
-                gChEnd = 0U;
-            }
-        }
-        const uint32_t gTotal = gChEnd > gChBegin ? (gChEnd - gChBegin) : 0U;
+        const uint32_t gTotal = data_->channels;
         uint32_t lane0Ch = (gTotal + 1U) / 2U;
         if (gTotal >= 2U * alignStep) {
             lane0Ch = ((gTotal / 2U) / alignStep) * alignStep;
         }
-        const uint32_t chBegin = lane == 0ULL ? gChBegin : (gChBegin + lane0Ch);
-        const uint32_t chEnd = lane == 0ULL ? (gChBegin + lane0Ch) : gChEnd;
+        const uint32_t chBegin = lane == 0ULL ? 0U : lane0Ch;
+        const uint32_t chEnd = lane == 0ULL ? lane0Ch : gTotal;
         auto layerBase = reinterpret_cast<__gm__ Conv *>(convTbl_[layer]);
         const uint64_t channelStride = data_->history;
         const uint64_t blockStride = static_cast<uint64_t>(data_->channels) * channelStride;
@@ -1679,8 +1598,6 @@ private:
     uint64_t activeWorkCount_;
     uint32_t activeCount_;
     bool useCompactSchedule_;
-    bool useHeadSplit_;
-    bool useDirectHeadSplit_;
     uint16_t activeRequests_[MaxCompactRequests];
     Request cachedReq_;
     uint64_t cachedReqId_;
