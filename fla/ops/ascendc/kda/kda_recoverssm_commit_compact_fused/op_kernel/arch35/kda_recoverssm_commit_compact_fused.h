@@ -27,94 +27,94 @@ constexpr uint16_t RegisterRows = 4;
 static_assert(A5Rows % RegisterRows == 0);
 using RowGroup = RegTensor<float>[RegisterRows];
 
-// 紧凑 BF16 初值与边界共用前半槽，最终快照写入后半槽。
-template <bool PackedInput, bool PackedOutput, bool Capture, typename State>
-__simd_vf__ inline void UpdateStateBatch(__ubuf__ float *state, __ubuf__ bfloat16_t *key, __ubuf__ bfloat16_t *decay,
-                                         __ubuf__ float *correction, __ubuf__ State *snapshot,
-                                         uint16_t count, uint16_t boundaryToken)
+// statePool_（2 槽）专用于只读输入状态，finalPool_（2 槽）专用于终态输出，boundaryPool_（2 槽）专用于 boundary 快照；
+// 输入状态槽在 VF 结束后立刻通过 V_MTE2 释放，与 MTE3 写回完全解耦。
+// 外层按左右半行（half=0/1，各 64 列）分两轮、每轮 4 行寄存，保证 PUSH_PB 零溢出（WAIT_FLAGI.V.S=2）且零 UB 交换。
+template <bool PackedInput, bool PackedOutput, bool Capture, bool HasSuffix, typename State>
+__simd_vf__ inline void UpdateStateBatch(__ubuf__ float *stateIn,
+                                         __ubuf__ bfloat16_t *__restrict__ keyBf16,
+                                         __ubuf__ bfloat16_t *__restrict__ gateBf16,
+                                         __ubuf__ float *__restrict__ correction, __ubuf__ State *__restrict__ snapshot,
+                                         uint64_t packedMeta)
 {
-    constexpr uint16_t ranges = Capture ? 2 : 1;
+    constexpr uint16_t ranges = (Capture && HasSuffix) ? 2 : 1;
+    const int32_t outByteDelta = static_cast<int32_t>(static_cast<uint32_t>(packedMeta >> 32));
+    auto *stateOut =
+        reinterpret_cast<__ubuf__ float *>(reinterpret_cast<__ubuf__ uint8_t *>(stateIn) + outByteDelta);
+    const uint16_t prefixCount = static_cast<uint16_t>(packedMeta & 0xFFFFU);
+    const uint16_t suffixCount = static_cast<uint16_t>((packedMeta >> 16) & 0xFFFFU);
     MaskReg mask = CreateMask<float, MaskPattern::ALL>();
 #pragma unroll 1
-    for (uint16_t row = 0; row < A5Rows; row += RegisterRows) {
-        RowGroup left;
-        RowGroup right;
-        RegTensor<bfloat16_t> packed;
-#pragma unroll
-        for (uint16_t i = 0; i < RegisterRows; ++i) {
-            if constexpr (PackedInput) {
-                auto input = snapshot + (row + i) * KeyDim;
-                LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(packed, input);
-                Cast<float, bfloat16_t, ToFloat>(left[i], packed, mask);
-                LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(packed, input + Lanes);
-                Cast<float, bfloat16_t, ToFloat>(right[i], packed, mask);
-            } else {
-                auto input = state + (row + i) * StateRowFloats;
-                LoadAlign(left[i], input);
-                LoadAlign(right[i], input + Lanes);
-            }
-        }
-        // 普通提交重放整批。有快照时按边界拆成两段，第二段继续使用寄存器中的 FP32 状态。
-#pragma unroll
-        for (uint16_t range = 0; range < ranges; ++range) {
-            const uint16_t begin = range == 0 ? 0 : boundaryToken;
-            const uint16_t end = range + 1 == ranges ? count : boundaryToken;
+    for (uint16_t half = 0; half < 2; ++half) {
+        const uint16_t colOff = half * Lanes;
 #pragma unroll 1
-            for (uint16_t t = begin; t < end; ++t) {
-                RegTensor<float> keyLeft;
-                RegTensor<float> keyRight;
-                RegTensor<float> decayLeft;
-                RegTensor<float> decayRight;
-                auto tokenKey = key + t * KeyDim;
-                auto tokenDecay = decay + t * KeyDim;
-                LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(packed, tokenKey);
-                Cast<float, bfloat16_t, ToFloat>(keyLeft, packed, mask);
-                LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(packed, tokenKey + Lanes);
-                Cast<float, bfloat16_t, ToFloat>(keyRight, packed, mask);
-                LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(packed, tokenDecay);
-                Cast<float, bfloat16_t, ToFloat>(decayLeft, packed, mask);
-                LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(packed, tokenDecay + Lanes);
-                Cast<float, bfloat16_t, ToFloat>(decayRight, packed, mask);
+        for (uint16_t row = 0; row < A5Rows; row += RegisterRows) {
+            RowGroup acc;
+            RegTensor<bfloat16_t> packed;
 #pragma unroll
-                for (uint16_t i = 0; i < RegisterRows; ++i) {
-                    RegTensor<float> factor;
-                    LoadAlign<float, LoadDist::DIST_BRC_B32>(factor, correction + t * A5Rows + row + i);
-                    Mul(left[i], left[i], decayLeft, mask);
-                    Mul(right[i], right[i], decayRight, mask);
-                    MulAddDst(left[i], factor, keyLeft, mask);
-                    MulAddDst(right[i], factor, keyRight, mask);
+            for (uint16_t i = 0; i < RegisterRows; ++i) {
+                if constexpr (PackedInput) {
+                    auto *inPtr = reinterpret_cast<__ubuf__ State *>(stateIn) + (row + i) * KeyDim + colOff;
+                    LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(packed, inPtr);
+                    Cast<float, bfloat16_t, ToFloat>(acc[i], packed, mask);
+                } else {
+                    auto *inPtr = stateIn + (row + i) * A5StateRowFloats + colOff;
+                    LoadAlign(acc[i], inPtr);
                 }
             }
-            if constexpr (Capture) {
-                const uint16_t snapshotRows = range == 0 ? RegisterRows : 0;
+            auto *__restrict__ gPtr = gateBf16 + colOff;
+            auto *__restrict__ kPtr = keyBf16 + colOff;
+            auto *__restrict__ cPtr = correction + row;
 #pragma unroll
-                for (uint16_t i = 0; i < snapshotRows; ++i) {
-                    if constexpr (std::is_same_v<State, float>) {
-                        auto dst = snapshot + (row + i) * StateRowFloats;
-                        StoreAlign(dst, left[i], mask);
-                        StoreAlign(dst + Lanes, right[i], mask);
-                    } else {
-                        auto dst = snapshot + (row + i) * KeyDim;
-                        Cast<bfloat16_t, float, ToBf16>(packed, left[i], mask);
-                        StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(dst, packed, mask);
-                        Cast<bfloat16_t, float, ToBf16>(packed, right[i], mask);
-                        StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(dst + Lanes, packed, mask);
+            for (uint16_t range = 0; range < ranges; ++range) {
+                const uint16_t steps = range == 0 ? prefixCount : suffixCount;
+#pragma unroll 1
+                for (uint16_t t = 0; t < steps; ++t) {
+                    RegTensor<bfloat16_t> p0;
+                    RegTensor<bfloat16_t> p1;
+                    RegTensor<float> gateVec;
+                    RegTensor<float> keyVec;
+                    LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(p0, gPtr);
+                    LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(p1, kPtr);
+                    Cast<float, bfloat16_t, ToFloat>(gateVec, p0, mask);
+                    Cast<float, bfloat16_t, ToFloat>(keyVec, p1, mask);
+#pragma unroll
+                    for (uint16_t i = 0; i < RegisterRows; ++i) {
+                        RegTensor<float> factor;
+                        LoadAlign<float, LoadDist::DIST_BRC_B32>(factor, cPtr + i);
+                        Mul(acc[i], acc[i], gateVec, mask);
+                        MulAddDst(acc[i], factor, keyVec, mask);
+                    }
+                    gPtr += KeyDim;
+                    kPtr += KeyDim;
+                    cPtr += A5Rows;
+                }
+                if constexpr (Capture) {
+                    if (range == 0) {
+#pragma unroll
+                        for (uint16_t i = 0; i < RegisterRows; ++i) {
+                            if constexpr (std::is_same_v<State, float>) {
+                                auto *snapPtr = snapshot + (row + i) * A5StateRowFloats + colOff;
+                                StoreAlign(snapPtr, acc[i], mask);
+                            } else {
+                                auto *snapPtr = snapshot + (row + i) * KeyDim + colOff;
+                                Cast<bfloat16_t, float, ToBf16>(packed, acc[i], mask);
+                                StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(snapPtr, packed, mask);
+                            }
+                        }
                     }
                 }
             }
-        }
 #pragma unroll
-        for (uint16_t i = 0; i < RegisterRows; ++i) {
-            if constexpr (PackedOutput) {
-                auto final = snapshot + (A5Rows + row + i) * KeyDim;
-                Cast<bfloat16_t, float, ToBf16>(packed, left[i], mask);
-                StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(final, packed, mask);
-                Cast<bfloat16_t, float, ToBf16>(packed, right[i], mask);
-                StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(final + Lanes, packed, mask);
-            } else {
-                auto output = state + (row + i) * StateRowFloats;
-                StoreAlign(output, left[i], mask);
-                StoreAlign(output + Lanes, right[i], mask);
+            for (uint16_t i = 0; i < RegisterRows; ++i) {
+                if constexpr (PackedOutput) {
+                    auto *outPtr = reinterpret_cast<__ubuf__ State *>(stateOut) + (row + i) * KeyDim + colOff;
+                    Cast<bfloat16_t, float, ToBf16>(packed, acc[i], mask);
+                    StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(outPtr, packed, mask);
+                } else {
+                    auto *outPtr = stateOut + (row + i) * A5StateRowFloats + colOff;
+                    StoreAlign(outPtr, acc[i], mask);
+                }
             }
         }
     }
@@ -132,21 +132,18 @@ template <uint32_t Mode> class CommitKernel
     using Decay = bfloat16_t;
     // 两种卷积数据类型均按原始位模式搬运，保留有符号零和 NaN 的载荷位。
     using Conv = uint16_t;
+    static constexpr uint32_t ConvBufBytes =
+        std::is_same_v<State, bfloat16_t> ? A5Bf16ConvUbBytes : A5Fp32ConvUbBytes;
 
 
 public:
-    // 绑定页列表和请求向量，并为双缓冲状态、输入和快照申请 UB。
+    // 绑定页列表和请求向量（Wave 0 页表头已在入口与 GET_TILING_DATA 并行预取，Wave 1 元数据已与 InitSocState 并行预取）。
     __aicore__ inline void Init(const CommitTiling &tiling, GM_ADDR state, GM_ADDR correction, GM_ADDR conv,
                                 GM_ADDR key, GM_ADDR decay, GM_ADDR stateIndices, GM_ADDR commitLens,
                                 GM_ADDR finalIndices, GM_ADDR stateLens, GM_ADDR boundaryCommit,
                                 GM_ADDR boundaryIndices, GM_ADDR boundaryLens)
     {
-        data_ = tiling;
-        statePages_.Init(state);
-        correctionPages_.Init(correction);
-        convPages_.Init(conv);
-        keyPages_.Init(key);
-        decayPages_.Init(decay);
+        data_ = &tiling;
         stateLens_ = reinterpret_cast<__gm__ const int32_t *>(stateLens);
         boundaryCommit_ = reinterpret_cast<__gm__ const int32_t *>(boundaryCommit);
         stateIndices_ = reinterpret_cast<__gm__ const int32_t *>(stateIndices);
@@ -155,179 +152,255 @@ public:
         boundaryIndices_ = reinterpret_cast<__gm__ const int32_t *>(boundaryIndices);
         boundaryLens_ = reinterpret_cast<__gm__ const int32_t *>(boundaryLens);
 
-        constexpr uint32_t correctionBytes = A5TokenTile * A5Rows * sizeof(float);
-        constexpr uint32_t liveBytes = std::is_same_v<State, float> ? A5LiveSlotBytes : A5PackedStateSlotBytes;
-        pipe_.InitBuffer(k0_, A5CoefficientSlotBytes);
-        pipe_.InitBuffer(g0_, A5CoefficientSlotBytes);
-        pipe_.InitBuffer(c0_, correctionBytes);
-        pipe_.InitBuffer(k1_, A5CoefficientSlotBytes);
-        pipe_.InitBuffer(g1_, A5CoefficientSlotBytes);
-        pipe_.InitBuffer(c1_, correctionBytes);
-        pipe_.InitBuffer(state0_, liveBytes);
-        pipe_.InitBuffer(state1_, liveBytes);
-        pipe_.InitBuffer(boundary_, A5Rows * StateRowBytes + CopyBlockBytes);
-        pipe_.InitBuffer(conv_, ConvUbBytes);
+        // 直接按 ListTensorDesc 头偏移定位 5 路 uint64_t 层指针表，省去 5 次 SDK 重初始化与多余 GM 访存。
+        stateTbl_ = reinterpret_cast<__gm__ const uint64_t *>(state + *reinterpret_cast<__gm__ const uint64_t *>(state));
+        corrTbl_ = reinterpret_cast<__gm__ const uint64_t *>(
+            correction + *reinterpret_cast<__gm__ const uint64_t *>(correction));
+        convTbl_ = reinterpret_cast<__gm__ const uint64_t *>(conv + *reinterpret_cast<__gm__ const uint64_t *>(conv));
+        keyTbl_ = reinterpret_cast<__gm__ const uint64_t *>(key + *reinterpret_cast<__gm__ const uint64_t *>(key));
+        decayTbl_ = reinterpret_cast<__gm__ const uint64_t *>(decay + *reinterpret_cast<__gm__ const uint64_t *>(decay));
+
+        cachedReqId_ = UINT64_MAX;
+        prevOffByteOffset_ = 0;
+        convOffValid_ = false;
+        convOffPendingV_ = false;
+        hasNextConvBase_ = false;
     }
 
-    // 遍历分配到的层和请求，按 token 数选择单批或多批状态重放。
+    // 2 个 AIV 协同处理同一层同一请求（各负责 64 行状态与一半卷积通道），2 状态槽 + 2 boundary 槽双缓冲轮转。
     __aicore__ inline void Process()
     {
-        constexpr uint32_t rowStart = 0;
-        bool stateSlot = false;
-        bool primed = false;
-        uint64_t work = FindNextWork(GetBlockIdx());
-        while (work < data_.workCount) {
-            const uint64_t layer = work / data_.requests;
+        const uint64_t block = GetBlockIdx();
+        const uint64_t group = block / 2;
+        const uint64_t lane = block % 2;
+        const uint32_t rowStart = static_cast<uint32_t>(lane * data_->rowsPerAiv);
+        uint32_t stateSlot = 0;
+        uint32_t finalSlot = 0;
+        uint32_t inputSlot = 0;
+        uint32_t bndSlot = 0;
+        uint32_t primedHeads = 0;
+        BuildActiveRequests(group);
+        const uint64_t workLimit = useCompactSchedule_ ? groupWorkCount_ : activeWorkCount_;
+        const uint64_t firstStep = useCompactSchedule_ ? 0ULL : group;
+        // Wave 2（5 路首层指针 <= 8 MSHR）：紧接 BuildActiveRequests 发起，与后续 InitBuffer x7 + Event 初始化完全重叠。
+        if (firstStep < workLimit) {
+            PreloadLayerPtrs(WorkLayer(firstStep));
+        }
+        constexpr uint32_t correctionBytes = A5TokenTile * A5Rows * sizeof(float);
+        constexpr uint32_t liveBytes = std::is_same_v<State, float> ? A5LiveSlotBytes : A5PackedStateSlotBytes;
+        pipe_.InitBuffer(kPool_, A5InputSlots * A5CoefficientSlotBytes);
+        pipe_.InitBuffer(gPool_, A5InputSlots * A5CoefficientSlotBytes);
+        pipe_.InitBuffer(cPool_, A5InputSlots * correctionBytes);
+        pipe_.InitBuffer(statePool_, A5StateSlots * liveBytes);
+        pipe_.InitBuffer(finalPool_, A5FinalSlots * liveBytes);
+        pipe_.InitBuffer(boundaryPool_, A5BndSlots * A5Rows * A5StateRowBytes);
+        pipe_.InitBuffer(conv_, ConvBufBytes);
+        for (uint32_t s = 0; s < A5StateSlots; ++s) {
+            stateInFree_[s] = pipe_.AllocEventID<HardEvent::V_MTE2>();
+            SetFlag<HardEvent::V_MTE2>(stateInFree_[s]);
+        }
+        for (uint32_t s = 0; s < A5FinalSlots; ++s) {
+            finalFree_[s] = pipe_.AllocEventID<HardEvent::MTE3_V>();
+            SetFlag<HardEvent::MTE3_V>(finalFree_[s]);
+            vToMte3_[s] = pipe_.AllocEventID<HardEvent::V_MTE3>();
+        }
+        for (uint32_t s = 0; s < A5InputSlots; ++s) {
+            inputFree_[s] = pipe_.AllocEventID<HardEvent::V_MTE2>();
+            SetFlag<HardEvent::V_MTE2>(inputFree_[s]);
+            mte2ToV_[s] = pipe_.AllocEventID<HardEvent::MTE2_V>();
+        }
+        for (uint32_t s = 0; s < 2; ++s) {
+            convFree_[s] = pipe_.AllocEventID<HardEvent::MTE3_MTE2>();
+            SetFlag<HardEvent::MTE3_MTE2>(convFree_[s]);
+            convReady_[s] = pipe_.AllocEventID<HardEvent::MTE2_MTE3>();
+            boundaryFree_[s] = pipe_.AllocEventID<HardEvent::MTE3_V>();
+            SetFlag<HardEvent::MTE3_V>(boundaryFree_[s]);
+        }
+        convMte2V_ = pipe_.AllocEventID<HardEvent::MTE2_V>();
+        convVMte3_ = pipe_.AllocEventID<HardEvent::V_MTE3>();
+        convOffFree_ = pipe_.AllocEventID<HardEvent::V_S>();
+        convSV_ = pipe_.AllocEventID<HardEvent::S_V>();
+        uint64_t work = FindNextWork(firstStep);
+        while (work < workLimit) {
+            const uint64_t layer = WorkLayer(work);
             const Request current = nextRequest_;
             stateLayout_ = nextLayout_;
-            const auto source = current.source;
             const auto tokens = current.tokens;
-            const auto destination = current.destination;
-            const auto boundary = current.boundary;
-            if (!primed || !data_.streamStates) {
+            if (primedHeads == 0 || !data_->streamStates) {
+                if (!hasNextConvBase_) {
+                    nextConvBase_ = convTbl_[layer];
+                    hasNextConvBase_ = true;
+                }
                 BindRecords(layer, current.record);
             }
-            const bool stagedConv = CanStageConv(boundary);
-            if (static_cast<uint32_t>(tokens) <= data_.tokensPerSlot) {
-                ReplayHeads<true>(layer, current, rowStart, stagedConv, work, stateSlot, primed);
+            ConvCursor convCursor;
+            if (static_cast<uint32_t>(tokens) <= data_->tokensPerSlot) {
+                ReplayHeads<true>(layer, current, rowStart, lane, convCursor, work, stateSlot, finalSlot, inputSlot,
+                                  bndSlot, primedHeads);
             } else {
-                ReplayHeads<false>(layer, current, rowStart, stagedConv, work, stateSlot, primed);
+                InitConvCursor(convCursor, layer, current, lane);
+                ReplayHeads<false>(layer, current, rowStart, lane, convCursor, work, stateSlot, finalSlot, inputSlot,
+                                   bndSlot, primedHeads);
             }
-            primed = true;
+            primedHeads = nextPrimedHeads_;
             work = nextWork_;
-            if (!stagedConv) {
-                Compact(layer, source, destination, boundary, tokens, current.boundaryStep);
+            if (convCursor.HasMore()) {
+                DrainConv(convCursor);
             }
-            stateSlot = !stateSlot;
+            FinishConvCursor(convCursor);
         }
+        for (uint32_t s = 0; s < A5StateSlots; ++s) {
+            WaitFlag<HardEvent::V_MTE2>(stateInFree_[s]);
+            pipe_.ReleaseEventID<HardEvent::V_MTE2>(stateInFree_[s]);
+        }
+        for (uint32_t s = 0; s < A5FinalSlots; ++s) {
+            WaitFlag<HardEvent::MTE3_V>(finalFree_[s]);
+            pipe_.ReleaseEventID<HardEvent::MTE3_V>(finalFree_[s]);
+            pipe_.ReleaseEventID<HardEvent::V_MTE3>(vToMte3_[s]);
+        }
+        for (uint32_t s = 0; s < A5InputSlots; ++s) {
+            WaitFlag<HardEvent::V_MTE2>(inputFree_[s]);
+            pipe_.ReleaseEventID<HardEvent::V_MTE2>(inputFree_[s]);
+            pipe_.ReleaseEventID<HardEvent::MTE2_V>(mte2ToV_[s]);
+        }
+        for (uint32_t s = 0; s < 2; ++s) {
+            WaitFlag<HardEvent::MTE3_MTE2>(convFree_[s]);
+            pipe_.ReleaseEventID<HardEvent::MTE3_MTE2>(convFree_[s]);
+            pipe_.ReleaseEventID<HardEvent::MTE2_MTE3>(convReady_[s]);
+            WaitFlag<HardEvent::MTE3_V>(boundaryFree_[s]);
+            pipe_.ReleaseEventID<HardEvent::MTE3_V>(boundaryFree_[s]);
+        }
+        pipe_.ReleaseEventID<HardEvent::MTE2_V>(convMte2V_);
+        pipe_.ReleaseEventID<HardEvent::V_MTE3>(convVMte3_);
+        pipe_.ReleaseEventID<HardEvent::V_S>(convOffFree_);
+        pipe_.ReleaseEventID<HardEvent::S_V>(convSV_);
     }
 
 private:
+    __aicore__ static inline void PreloadGmLine(const __gm__ void *addr, int64_t byteOffset = 0)
+    {
+#if !defined(ASCENDC_CPU_DEBUG)
+        dc_preload(reinterpret_cast<__gm__ uint64_t *>(const_cast<__gm__ void *>(addr)), byteOffset);
+#else
+        (void)addr;
+        (void)byteOffset;
+#endif
+    }
+
+    __aicore__ inline void PreloadLayerPtrs(uint64_t layer) const
+    {
+        const int64_t off = static_cast<int64_t>(layer * sizeof(uint64_t));
+        PreloadGmLine(stateTbl_, off);
+        PreloadGmLine(convTbl_, off);
+        PreloadGmLine(corrTbl_, off);
+        PreloadGmLine(keyTbl_, off);
+        PreloadGmLine(decayTbl_, off);
+    }
+
     // 排除空块标记、负索引和超出页池范围的索引。
     __aicore__ inline bool ValidBlock(int32_t block) const
     {
-        return block >= 0 && block > data_.nullBlockId && static_cast<uint64_t>(block) < data_.blocks;
+        return block >= 0 && block > data_->nullBlockId && static_cast<uint64_t>(block) < data_->blocks;
     }
 
     struct StateLayout {
-        uint64_t base, block, head, row;
+        uint64_t base;
     };
 
-    // 取得指定层的 State 基地址和以元素计的步长。
+    static constexpr uint64_t StateHeadElems = static_cast<uint64_t>(ValueDim) * KeyDim;
+
     __aicore__ inline StateLayout ReadStateLayout(uint64_t layer)
     {
-        const auto &p = data_.stride.state;
-        return {reinterpret_cast<uint64_t>(statePages_.GetDataPtr<State>(layer)),
-                p[OuterAxis], p[HeadAxis], p[RowAxis]};
+        return {stateTbl_[layer]};
     }
 
-    // 根据页号、头号和起始行计算 GM 字节地址。
     __aicore__ inline uint64_t StateAddress(int32_t block, uint64_t head, uint32_t rowStart) const
     {
-        return stateLayout_.base +
-               sizeof(State) * (block * stateLayout_.block + head * stateLayout_.head + rowStart * stateLayout_.row);
+        const uint64_t elemOffset =
+            (static_cast<uint64_t>(block) * data_->heads + head) * StateHeadElems +
+            static_cast<uint64_t>(rowStart) * KeyDim;
+        return stateLayout_.base + sizeof(State) * elemOffset;
     }
 
-    // 将 value 头映射到与同组 value 头共享的 key 和 decay 头。
     __aicore__ inline uint64_t KeyHead(uint64_t valueHead) const
     {
-        return data_.valueHeadsPerKeyHead == 1 ? valueHead : valueHead / data_.valueHeadsPerKeyHead;
+        return data_->valueHeadsPerKeyHead == 1 ? valueHead : valueHead / data_->valueHeadsPerKeyHead;
     }
 
-    // 按请求在批次中的记录编号绑定 key、decay 和 correction 的数据地址。
+    __aicore__ inline void ComputeRecordBases(uint64_t layer, uint64_t record, uint64_t &corrBase, uint64_t &keyBase,
+                                              uint64_t &decayBase)
+    {
+        const uint64_t corrPtr = corrTbl_[layer];
+        const uint64_t keyPtr = keyTbl_[layer];
+        const uint64_t decayPtr = decayTbl_[layer];
+        const uint64_t corrHeadStride = static_cast<uint64_t>(data_->cacheTokens) * ValueDim;
+        const uint64_t keyHeadStride = static_cast<uint64_t>(data_->cacheTokens) * KeyDim;
+        const uint64_t keyHeads =
+            data_->valueHeadsPerKeyHead == 1 ? data_->heads : data_->heads / data_->valueHeadsPerKeyHead;
+        const uint64_t keyByteOffset = sizeof(Key) * record * keyHeads * keyHeadStride;
+        corrBase = corrPtr + sizeof(Correction) * record * data_->heads * corrHeadStride;
+        keyBase = keyPtr + keyByteOffset;
+        decayBase = decayPtr + keyByteOffset;
+    }
+
     __aicore__ inline void BindRecords(uint64_t layer, uint64_t record)
     {
-        const auto &pages = data_.stride;
-        const auto &corr = pages.correction;
-        correctionBlockBase_ = reinterpret_cast<uint64_t>(correctionPages_.GetDataPtr<Correction>(layer)) + sizeof(Correction) * record * corr[OuterAxis];
-        correctionHeadStride_ = corr[HeadAxis];
-        correctionTokenStride_ = corr[RowAxis];
-        const auto &key = pages.key;
-        k_.SetGlobalBuffer(keyPages_.GetDataPtr<Key>(layer) + record * key[OuterAxis]);
-        keyHeadStride_ = key[HeadAxis];
-        keyTokenStride_ = key[RowAxis];
-        const auto &decay = pages.decay;
-        g_.SetGlobalBuffer(decayPages_.GetDataPtr<Decay>(layer) + record * decay[OuterAxis]);
-        decayHeadStride_ = decay[HeadAxis];
-        decayTokenStride_ = decay[RowAxis];
+        ComputeRecordBases(layer, record, correctionBlockBase_, keyBlockBase_, decayBlockBase_);
     }
 
-    // 符合条件的 FP32 状态使用 L2 绕过提示，并根据行步长选择跨行 DMA、循环模式 DMA 或逐行搬运。
     template <bool Load>
-    __aicore__ inline void TransferState(GlobalTensor<State> gm, LocalTensor<State> ub, uint32_t rows,
-                                         const StateLayout &layout, bool bypassStateL2)
+    __aicore__ inline void TransferState(GlobalTensor<State> gm, LocalTensor<State> ub)
     {
-        if constexpr (std::is_same_v<State, float>) {
-            if (bypassStateL2 && reinterpret_cast<uint64_t>(gm.GetPhyAddr()) % CopyBlockBytes == 0) {
-                gm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
-            }
+        if (data_->canBypassStateL2 != 0) {
+            gm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         }
-        if (TransferStateRows<Load>(gm, ub, rows, layout.row)) {
-            return;
-        }
-        // 循环模式的 GM 步长是 40 位字节偏移，UB 视图使用自己的行步长。
-        constexpr uint64_t maxGmPitchBytes = (uint64_t{1} << 40) - 1;
-        constexpr uint64_t ubRowBytes = std::is_same_v<State, float> ? StateRowBytes : PackedStateRowBytes;
-        static_assert(ubRowBytes % CopyBlockBytes == 0);
-        if (layout.row <= maxGmPitchBytes / sizeof(State)) {
-            constexpr auto direction = Load ? DataCopyMVType::OUT_TO_UB : DataCopyMVType::UB_TO_OUT;
-            const uint64_t gmRowBytes = layout.row * sizeof(State);
-            const LoopModeParams loop{rows, 1, Load ? gmRowBytes : ubRowBytes, Load ? ubRowBytes : gmRowBytes, 0, 0};
-            SetLoopModePara(loop, direction);
-            TransferVector<Load>(gm, ub, KeyDim);
-            ResetLoopModePara(direction);
-            return;
-        }
-        for (uint32_t r = 0; r < rows; ++r) {
-            TransferVector<Load>(gm[r * layout.row], ub[r * (ubRowBytes / sizeof(State))], KeyDim);
+        constexpr uint32_t elems = A5Rows * KeyDim;
+        if constexpr (Load) {
+            DataCopy(ub, gm, elems);
+        } else {
+            DataCopy(gm, ub, elems);
         }
     }
 
-    // 将初始状态读入当前头所用缓冲槽的 UB 视图。
-    __aicore__ inline void ReadState(uint64_t address, LocalTensor<float> destination, const StateLayout &layout,
-                                     bool bypassStateL2)
+    __aicore__ inline void ReadState(uint64_t address, LocalTensor<float> destination)
     {
         GlobalTensor<State> source;
         source.SetGlobalBuffer(reinterpret_cast<__gm__ State *>(address));
-        TransferState<true>(source, destination.ReinterpretCast<State>(), data_.rowsPerAiv, layout, bypassStateL2);
+        TransferState<true>(source, destination.ReinterpretCast<State>());
     }
 
     struct Request {
         uint64_t record;
         int32_t source, tokens, destination, boundary, boundaryStep;
-        bool bypassStateL2;
     };
 
-    // 解析请求，仅在需要独立快照时才考虑为 FP32 状态绕过 L2。
-    // tiling 已根据状态类型、窗口长度和行步长确定静态条件。
     __aicore__ inline bool ReadRequest(uint64_t request, Request &item)
     {
         item.record = request;
-        item.tokens = commitLens_[request * data_.requestPitch[1]];
-        if (item.tokens <= 0 || static_cast<uint32_t>(item.tokens) > data_.cacheTokens) {
+        item.tokens = commitLens_[request];
+        if (item.tokens <= 0 || static_cast<uint32_t>(item.tokens) > data_->cacheTokens) {
             return false;
         }
-        item.source = stateIndices_[request * data_.requestPitch[0]];
-        item.destination = finalIndices_[request * data_.requestPitch[2]];
+        item.source = stateIndices_[request];
+        item.destination = finalIndices_[request];
         if (!ValidBlock(item.source) || !ValidBlock(item.destination)) {
             return false;
         }
         item.boundary = NoBoundary;
         item.boundaryStep = 0;
-        item.bypassStateL2 = false;
-        if (!data_.alignMode) {
+        if (!data_->alignMode) {
             return true;
         }
-        const auto ordinary = stateLens_[request * data_.requestPitch[3]];
-        const auto aligned = boundaryCommit_[request * data_.requestPitch[4]];
+        const auto ordinary = stateLens_[request];
+        const auto aligned = boundaryCommit_[request];
         if (ordinary == item.tokens && aligned == 0) {
             return true;
         }
         if (ordinary != 0 || aligned != item.tokens) {
             return false;
         }
-        const auto target = boundaryIndices_[request * data_.requestPitch[5]];
-        const auto cut = boundaryLens_[request * data_.requestPitch[6]];
+        const auto target = boundaryIndices_[request];
+        const auto cut = boundaryLens_[request];
         if (!ValidBlock(target) || cut <= 0 || cut > item.tokens) {
             return false;
         }
@@ -336,20 +409,93 @@ private:
         }
         item.boundary = target;
         item.boundaryStep = cut;
-        item.bypassStateL2 = data_.canBypassStateL2;
         return true;
     }
 
-    // 按工作组跨度查找下一条有效请求，并解析其 State 布局以供预取。
+    static constexpr uint32_t MaxCompactRequests = 256;
+
+    // 预扫描有效请求表，并计算本工作组的循环起始偏移：
+    // 各组遍历各自互不相交的 strided 子集（保持精确双射与负载均衡），同时在 t=0 均匀错开到不同请求，
+    // 消除多核同打同一 block 的 HBM 通道热点，并保持单核连续多层复用同一请求的 Gather 偏移表与 plan 元数据。
+    __aicore__ inline void BuildActiveRequests(uint64_t group)
+    {
+        group_ = group;
+        useCompactSchedule_ = data_->requests <= MaxCompactRequests;
+        if (!useCompactSchedule_) {
+            activeCount_ = 0;
+            activeWorkCount_ = data_->workCount;
+            groupWorkCount_ = data_->workCount;
+            groupStartStep_ = 0;
+            return;
+        }
+        uint32_t count = 0;
+        Request probe;
+        for (uint64_t r = 0; r < data_->requests; ++r) {
+            if (ReadRequest(r, probe)) {
+                if (count == 0) {
+                    nextRequest_ = probe;
+                    cachedReqId_ = r;
+                }
+                activeRequests_[count++] = static_cast<uint16_t>(r);
+            }
+        }
+        activeCount_ = count;
+        activeWorkCount_ = data_->layers * static_cast<uint64_t>(count);
+        if (activeWorkCount_ > group) {
+            if (activeWorkCount_ <= data_->groups) {
+                groupWorkCount_ = 1ULL;
+                groupStartStep_ = 0ULL;
+            } else {
+                groupWorkCount_ = (activeWorkCount_ - 1ULL - group) / data_->groups + 1ULL;
+                groupStartStep_ = (group * groupWorkCount_) / data_->groups;
+            }
+        } else {
+            groupWorkCount_ = 0;
+            groupStartStep_ = 0;
+        }
+    }
+
+    __aicore__ inline uint64_t CompactWorkIndex(uint64_t iter) const
+    {
+        uint64_t step = groupStartStep_ + iter;
+        if (step >= groupWorkCount_) {
+            step -= groupWorkCount_;
+        }
+        return group_ + step * data_->groups;
+    }
+
+    __aicore__ inline uint64_t WorkLayer(uint64_t work) const
+    {
+        if (data_->layers == 1ULL) {
+            return 0ULL;
+        }
+        return useCompactSchedule_ ? (CompactWorkIndex(work) % data_->layers) : (work / data_->requests);
+    }
+
+    // 按工作组查找下一条有效请求，并解析其 State 布局以供预取。
     __aicore__ inline uint64_t FindNextWork(uint64_t first)
     {
-        for (uint64_t next = first; next < data_.workCount; next += data_.groups) {
-            const uint64_t layer = next / data_.requests;
-            uint64_t request = next % data_.requests;
-            if (data_.streamStates) {
-                // 轮转各层的请求顺序，把较长的重放任务分散到不同 AIV。
-                const uint64_t shift = layer % data_.requests;
-                const uint64_t wrap = data_.requests - shift;
+        if (useCompactSchedule_) {
+            if (first >= groupWorkCount_) {
+                return groupWorkCount_;
+            }
+            const uint64_t idx = CompactWorkIndex(first);
+            const uint64_t layer = (data_->layers == 1ULL) ? 0ULL : (idx % data_->layers);
+            const uint64_t q = (data_->layers == 1ULL) ? idx : (idx / data_->layers);
+            const uint64_t req = activeRequests_[q];
+            if (req != cachedReqId_) {
+                ReadRequest(req, nextRequest_);
+                cachedReqId_ = req;
+            }
+            nextLayout_ = ReadStateLayout(layer);
+            return first;
+        }
+        for (uint64_t next = first; next < data_->workCount; next += data_->groups) {
+            const uint64_t layer = next / data_->requests;
+            uint64_t request = next % data_->requests;
+            if (data_->streamStates) {
+                const uint64_t shift = layer % data_->requests;
+                const uint64_t wrap = data_->requests - shift;
                 request = request < wrap ? request + shift : request - wrap;
             }
             if (ReadRequest(request, nextRequest_)) {
@@ -357,39 +503,42 @@ private:
                 return next;
             }
         }
-        return data_.workCount;
+        return data_->workCount;
     }
 
-    // 提交下一请求的初始状态读入，流式路径同时预取其第一批系数。
-    __aicore__ inline void PrefetchNextState(uint64_t work, bool stateSlot)
+    // 仅当下一请求所读块与当前请求写入范围互不重叠时才允许跨层预取（单头 ping-pong 无缝跨层预取）。
+    __aicore__ inline bool CanPrefetch(const Request &current, const Request &next, const StateLayout &nextLayout) const
     {
-        nextWork_ = FindNextWork(work + data_.groups);
-        if (nextWork_ < data_.workCount) {
-            if (data_.streamStates) {
-                BindRecords(nextWork_ / data_.requests, nextRequest_.record);
-                const uint32_t slot = stateSlot ? 0 : 1;
-                LoadBatch(0, 0, static_cast<uint32_t>(nextRequest_.tokens), slot, 0);
+        if (nextLayout.base != stateLayout_.base) {
+            const uint64_t blockBytes = data_->heads * StateHeadElems * sizeof(State);
+            const uint64_t readBegin = nextLayout.base + static_cast<uint64_t>(next.source) * blockBytes;
+            const uint64_t readBytes = blockBytes;
+            const uint64_t finalBegin = StateAddress(current.destination, 0, 0);
+            if (readBegin < finalBegin + blockBytes && finalBegin < readBegin + readBytes) {
+                return false;
             }
-            ReadState(nextLayout_.base + static_cast<uint64_t>(nextRequest_.source) * nextLayout_.block * sizeof(State),
-                      stateSlot ? state0_.Get<float>() : state1_.Get<float>(), nextLayout_, nextRequest_.bypassStateL2);
+            if (current.boundary >= 0) {
+                const uint64_t boundaryBegin = StateAddress(current.boundary, 0, 0);
+                if (readBegin < boundaryBegin + blockBytes && boundaryBegin < readBegin + readBytes) {
+                    return false;
+                }
+            }
+            return true;
         }
+        return next.source != current.destination && next.source != current.boundary;
     }
 
-    // 等待向量结果就绪后按 State 类型提交快照写回，并按需等待写回完成。
-    template <bool WaitForWrite = true>
-    __aicore__ inline void WriteState(int32_t block, uint64_t head, uint32_t rowStart, LocalTensor<State> source,
-                                      bool bypassStateL2)
+    template <bool WaitForWrite = true, bool SyncV = true>
+    __aicore__ inline void WriteState(int32_t block, uint64_t head, uint32_t rowStart, LocalTensor<State> source)
     {
         const uint64_t address = StateAddress(block, head, rowStart);
         GlobalTensor<State> destination;
         destination.SetGlobalBuffer(reinterpret_cast<__gm__ State *>(address));
-        {
-            const auto eventId = pipe_.AllocEventID<HardEvent::V_MTE3>();
-            SetFlag<HardEvent::V_MTE3>(eventId);
-            WaitFlag<HardEvent::V_MTE3>(eventId);
-            pipe_.ReleaseEventID<HardEvent::V_MTE3>(eventId);
+        if constexpr (SyncV) {
+            SetFlag<HardEvent::V_MTE3>(vToMte3_[0]);
+            WaitFlag<HardEvent::V_MTE3>(vToMte3_[0]);
         }
-        TransferState<false>(destination, source, data_.rowsPerAiv, stateLayout_, bypassStateL2);
+        TransferState<false>(destination, source);
         if constexpr (WaitForWrite) {
             {
                 const auto eventId = pipe_.AllocEventID<HardEvent::MTE3_S>();
@@ -400,445 +549,968 @@ private:
         }
     }
 
-    // 预取当前头在指定 token 范围内的 BF16 key、decay 和 FP32 correction。
+    __aicore__ inline LocalTensor<bfloat16_t> KeySlotTensor(uint32_t slot)
+    {
+        constexpr uint32_t slotElems = A5CoefficientSlotBytes / sizeof(bfloat16_t);
+        return kPool_.Get<bfloat16_t>()[slot * slotElems];
+    }
+
+    __aicore__ inline LocalTensor<bfloat16_t> DecaySlotTensor(uint32_t slot)
+    {
+        constexpr uint32_t slotElems = A5CoefficientSlotBytes / sizeof(bfloat16_t);
+        return gPool_.Get<bfloat16_t>()[slot * slotElems];
+    }
+
+    __aicore__ inline LocalTensor<Correction> CorrectionSlotTensor(uint32_t slot)
+    {
+        constexpr uint32_t slotElems = A5TokenTile * A5Rows;
+        return cPool_.Get<Correction>()[slot * slotElems];
+    }
+
+    // 预取当前头在指定 token 范围内的紧凑 BF16 key、decay 和当前 AIV 负责的 64 行 FP32 correction。
     __aicore__ inline void LoadBatch(uint64_t head, uint32_t tokenStart, uint32_t count, uint32_t slot,
                                      uint32_t rowStart)
     {
-        auto key = slot == 0 ? k0_.Get<float>() : k1_.Get<float>();
-        auto gate = slot == 0 ? g0_.Get<float>() : g1_.Get<float>();
-        const auto correctionInput = slot == 0 ? c0_.Get<Correction>() : c1_.Get<Correction>();
-        const auto keyInput = key.ReinterpretCast<Key>();
-        const auto decayInput = gate.ReinterpretCast<Decay>();
+        const auto keyInput = KeySlotTensor(slot);
+        const auto decayInput = DecaySlotTensor(slot);
+        const auto correctionInput = CorrectionSlotTensor(slot);
         const uint64_t keyHead = KeyHead(head);
-        const uint64_t firstCorrection =
-            correctionBlockBase_ +
-            sizeof(Correction) * (head * correctionHeadStride_ + tokenStart * correctionTokenStride_ +
-                                  rowStart);
-        if (keyTokenStride_ == KeyDim &&
-            decayTokenStride_ == KeyDim &&
-            correctionTokenStride_ == data_.rowsPerAiv) {
-            auto keySource = k_[keyHead * keyHeadStride_ + tokenStart * keyTokenStride_];
-            auto decaySource = g_[keyHead * decayHeadStride_ + tokenStart * decayTokenStride_];
-            GlobalTensor<Correction> correctionSource;
-            correctionSource.SetGlobalBuffer(reinterpret_cast<__gm__ Correction *>(firstCorrection));
-            TransferVector<true>(keySource, keyInput, count * KeyDim);
-            TransferVector<true>(decaySource, decayInput, count * KeyDim);
-            TransferVector<true>(correctionSource, correctionInput, count * data_.rowsPerAiv);
-            return;
-        }
-        for (uint32_t token = 0; token < count; ++token) {
-            auto kSource = k_[keyHead * keyHeadStride_ + (tokenStart + token) * keyTokenStride_];
-            auto gSource = g_[keyHead * decayHeadStride_ + (tokenStart + token) * decayTokenStride_];
-            TransferVector<true>(kSource, keyInput[token * KeyDim], KeyDim);
-            TransferVector<true>(gSource, decayInput[token * KeyDim], KeyDim);
-            GlobalTensor<Correction> correctionSource;
-            const uint64_t corrAddress = firstCorrection + token * correctionTokenStride_ * sizeof(Correction);
-            correctionSource.SetGlobalBuffer(reinterpret_cast<__gm__ Correction *>(corrAddress));
-            TransferVector<true>(correctionSource, correctionInput[token * data_.rowsPerAiv], data_.rowsPerAiv);
-        }
+        const uint64_t headOffset = keyHead * static_cast<uint64_t>(data_->cacheTokens) * KeyDim +
+                                    static_cast<uint64_t>(tokenStart) * KeyDim;
+        const uint64_t corrOffset =
+            (head * static_cast<uint64_t>(data_->cacheTokens) + tokenStart) * ValueDim + rowStart;
+        GlobalTensor<Key> keySource;
+        GlobalTensor<Decay> decaySource;
+        GlobalTensor<Correction> correctionSource;
+        keySource.SetGlobalBuffer(reinterpret_cast<__gm__ Key *>(keyBlockBase_) + headOffset);
+        decaySource.SetGlobalBuffer(reinterpret_cast<__gm__ Decay *>(decayBlockBase_) + headOffset);
+        correctionSource.SetGlobalBuffer(reinterpret_cast<__gm__ Correction *>(correctionBlockBase_) + corrOffset);
+        constexpr uint16_t rowBlocks = A5Rows * sizeof(Correction) / CopyBlockBytes;
+        constexpr uint16_t gapBlocks = (ValueDim - A5Rows) * sizeof(Correction) / CopyBlockBytes;
+        DataCopy(correctionInput, correctionSource, {static_cast<uint16_t>(count), rowBlocks, gapBlocks, 0});
+        DataCopy(keyInput, keySource, count * KeyDim);
+        DataCopy(decayInput, decaySource, count * KeyDim);
+    }
+
+    __aicore__ inline LocalTensor<float> StateSlotTensor(uint32_t slot)
+    {
+        constexpr uint32_t slotFloats =
+            (std::is_same_v<State, float> ? A5LiveSlotBytes : A5PackedStateSlotBytes) / sizeof(float);
+        return statePool_.Get<float>()[slot * slotFloats];
+    }
+
+    __aicore__ inline LocalTensor<float> FinalSlotTensor(uint32_t slot)
+    {
+        constexpr uint32_t slotFloats =
+            (std::is_same_v<State, float> ? A5LiveSlotBytes : A5PackedStateSlotBytes) / sizeof(float);
+        return finalPool_.Get<float>()[slot * slotFloats];
+    }
+
+    __aicore__ inline LocalTensor<float> BoundarySlotTensor(uint32_t slot)
+    {
+        return boundaryPool_.Get<float>()[slot * (A5Rows * A5StateRowFloats)];
     }
 
     // 准备当前头的状态和第一批系数，状态已预取时直接复用。
     __aicore__ inline void LoadHead(const Request &item, uint64_t head, uint32_t rowStart,
                                      uint32_t stateSlot, uint32_t inputSlot, bool readState)
     {
-        auto live = stateSlot == 0 ? state0_.Get<float>() : state1_.Get<float>();
         if (readState) {
-            ReadState(StateAddress(item.source, head, rowStart), live, stateLayout_, item.bypassStateL2);
+            ReadState(StateAddress(item.source, head, rowStart), StateSlotTensor(stateSlot));
         }
         const uint32_t tokens = static_cast<uint32_t>(item.tokens);
-        const uint32_t count = tokens < data_.tokensPerSlot ? tokens : data_.tokensPerSlot;
+        const uint32_t count = tokens < data_->tokensPerSlot ? tokens : data_->tokensPerSlot;
+        WaitFlag<HardEvent::V_MTE2>(inputFree_[inputSlot]);
         LoadBatch(head, 0, count, inputSlot, rowStart);
     }
 
-    // 交替使用两个工作状态槽，协调状态重放与卷积窗口暂存。
-    // 状态和卷积结果按流水依赖异步写回。
+    struct ConvCursor {
+        __gm__ Conv *sourceBase;
+        __gm__ Conv *finalBase;
+        __gm__ Conv *boundaryBase;
+        uint64_t channelStride;
+        uint32_t channel;
+        uint32_t channelEnd;
+        uint32_t begin;
+        uint32_t prefix;
+        uint32_t tokenTile;
+        uint32_t maxChannels;
+        uint32_t finalShift;
+        uint32_t boundaryShift;
+        uint32_t windowOffsetElems;
+        uint32_t bulkSubElems;
+        uint32_t offFinalByteOffset;
+        uint32_t offBndByteOffset;
+        bool hasBoundary;
+        bool dstEqSrc;
+        bool bndEqSrc;
+        bool useBulk1D;
+        bool inflight;
+        uint32_t curChannel;
+        uint32_t curCh;
+        uint32_t curBegin;
+        uint32_t curCount;
+
+        __aicore__ inline bool HasMore() const
+        {
+            return channel < channelEnd;
+        }
+    };
+
+    // 2 输入状态槽（只读）+ 2 终态输出槽 + 2 输入系数槽 + 2 boundary 槽：
+    // 1) statePool_ 仅保存输入状态，VF 结束后立即通过 V_MTE2 释放，下一头 State 与 k/g/c 同步启动，彻底消除 MTE3 等槽气泡；
+    // 2) head 0 的 commit 数据一搬完立刻启动 Conv 搬运，非 Bulk1D 路径紧随发射 MTE3 写回，使 MTE3 在 VF0 期间即提前开工。
     template <bool SingleBatch>
-    __aicore__ inline void ReplayHeads(uint64_t layer, const Request &item, uint32_t rowStart, bool stagedConv,
-                                       uint64_t work, bool &stateSlot, bool primed)
+    __aicore__ inline void ReplayHeads(uint64_t layer, const Request &item, uint32_t rowStart, uint64_t lane,
+                                       ConvCursor &convCursor, uint64_t work, uint32_t &stateSlot,
+                                       uint32_t &finalSlot, uint32_t &inputSlot, uint32_t &bndSlot,
+                                       uint32_t primedHeads)
     {
         layer_ = layer;
         const uint32_t tokens = static_cast<uint32_t>(item.tokens);
-        const uint32_t firstStateSlot = static_cast<uint32_t>(stateSlot);
-        uint32_t inputSlot = firstStateSlot;
-        if (!primed || !data_.streamStates) {
-            LoadHead(item, 0, rowStart, firstStateSlot, inputSlot, !primed);
-        }
-        for (uint64_t head = 0; head < data_.heads; ++head) {
-            const uint32_t liveSlot = firstStateSlot ^ (head & 1U);
-            auto live = liveSlot == 0 ? state0_.Get<float>() : state1_.Get<float>();
-            auto snapshot = boundary_.Get<float>()[FloatsPerCopyBlock].ReinterpretCast<State>();
-            {
-                const auto eventId = pipe_.AllocEventID<HardEvent::MTE2_V>();
-                SetFlag<HardEvent::MTE2_V>(eventId);
-                WaitFlag<HardEvent::MTE2_V>(eventId);
-                pipe_.ReleaseEventID<HardEvent::MTE2_V>(eventId);
-            }
-            if constexpr (std::is_same_v<State, bfloat16_t>) {
-                // 每个双缓冲槽先保存紧凑输入，随后用于保存边界和最终输出。
-                // 各头顺序重放，因此可以共用一个 FP32 工作状态块。
-                snapshot = live.ReinterpretCast<State>();
-                live = boundary_.Get<float>()[FloatsPerCopyBlock];
-            }
-            if (stagedConv && head == 0) {
-                StageConvWindow<true>(layer, item.source, tokens - 1, false);
-                if (item.boundary >= 0) {
-                    StageConvWindow<true>(layer, item.source, item.boundaryStep - 1, true);
+        uint32_t liveSlot = stateSlot;
+        uint32_t outSlot = finalSlot;
+        if constexpr (SingleBatch) {
+            if (primedHeads == 0U || !data_->streamStates) {
+                if (primedHeads == 0U) {
+                    WaitFlag<HardEvent::V_MTE2>(stateInFree_[liveSlot]);
                 }
+                LoadHead(item, 0, rowStart, liveSlot, inputSlot, primedHeads == 0U);
+                SetFlag<HardEvent::MTE2_V>(mte2ToV_[inputSlot]);
             }
+#if !defined(ASCENDC_CPU_DEBUG)
+            if (primedHeads == 0U) {
+                ICachePreLoad(7);
+            }
+#endif
+            const uint64_t resolveHead = data_->heads > 2ULL ? (data_->heads - 2ULL) : (data_->heads - 1ULL);
+            const uint64_t workLimit = useCompactSchedule_ ? groupWorkCount_ : activeWorkCount_;
+            const uint64_t nextStep = useCompactSchedule_ ? (work + 1ULL) : (work + data_->groups);
+            const bool isColdRound =
+                (useCompactSchedule_ && ((data_->layers & (data_->groups - 1ULL)) == 0ULL))
+                    ? (work * data_->groups < data_->layers)
+                    : (work < 16ULL);
+            bool nextResolved = false;
+            bool nextCanPrefetch = false;
+            uint64_t nextCorrBase = 0;
+            uint64_t nextKeyBase = 0;
+            uint64_t nextDecayBase = 0;
+            nextPrimedHeads_ = 0;
+            for (uint64_t head = 0; head < data_->heads; ++head) {
+                auto liveIn = StateSlotTensor(liveSlot);
+                const uint32_t curOut = outSlot;
+                auto finalOut = FinalSlotTensor(curOut);
+                const uint32_t curBnd = bndSlot;
+                auto snapshot = BoundarySlotTensor(curBnd).template ReinterpretCast<State>();
+                const uint32_t curIn = inputSlot;
+                const uint32_t nextSlot = liveSlot ^ 1U;
+                const uint32_t nextIn = curIn ^ 1U;
+                WaitFlag<HardEvent::MTE2_V>(mte2ToV_[curIn]);
+                WaitFlag<HardEvent::MTE3_V>(finalFree_[curOut]);
+                auto key = KeySlotTensor(curIn);
+                auto gate = DecaySlotTensor(curIn);
+                auto correction = CorrectionSlotTensor(curIn);
+                ReplayToken(liveIn, finalOut, key, gate, correction, 0, tokens, item.boundary, item.boundaryStep,
+                            snapshot, true, curBnd, true);
+                SetFlag<HardEvent::V_MTE2>(inputFree_[curIn]);
+                SetFlag<HardEvent::V_MTE2>(stateInFree_[liveSlot]);
+                SetFlag<HardEvent::V_MTE3>(vToMte3_[curOut]);
+
+                if (head == 0ULL) {
+                    InitConvCursor(convCursor, layer, item, lane);
+                }
+                StepConvLoad(convCursor);
+                if (convCursor.inflight && !convCursor.useBulk1D) {
+                    StepConvStore(convCursor);
+                }
+
+                if (head + 1ULL < data_->heads) {
+                    WaitFlag<HardEvent::V_MTE2>(inputFree_[nextIn]);
+                    LoadBatch(head + 1ULL, 0, tokens, nextIn, rowStart);
+                    WaitFlag<HardEvent::V_MTE2>(stateInFree_[nextSlot]);
+                    ReadState(StateAddress(item.source, head + 1ULL, rowStart), StateSlotTensor(nextSlot));
+                    SetFlag<HardEvent::MTE2_V>(mte2ToV_[nextIn]);
+                } else {
+                    if (!nextResolved) {
+                        nextResolved = true;
+                        nextWork_ = FindNextWork(nextStep);
+                        if (nextWork_ < workLimit) {
+                            const uint64_t nextLayer = WorkLayer(nextWork_);
+                            nextCanPrefetch = CanPrefetch(item, nextRequest_, nextLayout_);
+                            nextConvBase_ = convTbl_[nextLayer];
+                            hasNextConvBase_ = true;
+                            if (nextCanPrefetch && data_->streamStates) {
+                                ComputeRecordBases(nextLayer, nextRequest_.record, nextCorrBase, nextKeyBase,
+                                                   nextDecayBase);
+                            }
+                        }
+                    }
+                    if (nextCanPrefetch) {
+                        if (data_->streamStates) {
+                            correctionBlockBase_ = nextCorrBase;
+                            keyBlockBase_ = nextKeyBase;
+                            decayBlockBase_ = nextDecayBase;
+                            WaitFlag<HardEvent::V_MTE2>(inputFree_[nextIn]);
+                            const uint32_t nextTokens = static_cast<uint32_t>(nextRequest_.tokens);
+                            const uint32_t nextCount =
+                                nextTokens < data_->tokensPerSlot ? nextTokens : data_->tokensPerSlot;
+                            LoadBatch(0, 0, nextCount, nextIn, rowStart);
+                        }
+                        WaitFlag<HardEvent::V_MTE2>(stateInFree_[nextSlot]);
+                        const uint64_t nextElemOffset =
+                            static_cast<uint64_t>(nextRequest_.source) * data_->heads * StateHeadElems +
+                            static_cast<uint64_t>(rowStart) * KeyDim;
+                        ReadState(nextLayout_.base + sizeof(State) * nextElemOffset,
+                                  StateSlotTensor(nextSlot));
+                        if (data_->streamStates) {
+                            SetFlag<HardEvent::MTE2_V>(mte2ToV_[nextIn]);
+                        }
+                        nextPrimedHeads_ = 1U;
+                    }
+                }
+
+                WaitFlag<HardEvent::V_MTE3>(vToMte3_[curOut]);
+                WriteState<false, false>(item.destination, head, rowStart, finalOut.template ReinterpretCast<State>());
+                SetFlag<HardEvent::MTE3_V>(finalFree_[curOut]);
+                if (item.boundary >= 0) {
+                    WriteState<false, false>(item.boundary, head, rowStart, snapshot);
+                    SetFlag<HardEvent::MTE3_V>(boundaryFree_[curBnd]);
+                    bndSlot ^= 1U;
+                }
+                if (convCursor.inflight) {
+                    StepConvStore(convCursor);
+                }
+
+                if (head == 0ULL && isColdRound && nextStep < workLimit) {
+                    PreloadLayerPtrs(WorkLayer(nextStep));
+                }
+
+                // 在倒数第二头解析下一层 5 路页表指针，命中已预热的 L1 D-Cache，隐藏 GM 延迟。
+                if (!nextResolved && head == resolveHead) {
+                    nextResolved = true;
+                    nextWork_ = FindNextWork(nextStep);
+                    if (nextWork_ < workLimit) {
+                        const uint64_t nextLayer = WorkLayer(nextWork_);
+                        nextCanPrefetch = CanPrefetch(item, nextRequest_, nextLayout_);
+                        nextConvBase_ = convTbl_[nextLayer];
+                        hasNextConvBase_ = true;
+                        if (nextCanPrefetch && data_->streamStates) {
+                            ComputeRecordBases(nextLayer, nextRequest_.record, nextCorrBase, nextKeyBase,
+                                               nextDecayBase);
+                        }
+                    }
+                }
+
+                liveSlot = nextSlot;
+                outSlot ^= 1U;
+                inputSlot = nextIn;
+            }
+            stateSlot = liveSlot;
+            finalSlot = outSlot;
+            if (nextPrimedHeads_ == 0 && nextWork_ < workLimit) {
+                const auto eventId = pipe_.AllocEventID<HardEvent::MTE3_S>();
+                SetFlag<HardEvent::MTE3_S>(eventId);
+                WaitFlag<HardEvent::MTE3_S>(eventId);
+                pipe_.ReleaseEventID<HardEvent::MTE3_S>(eventId);
+            }
+            return;
+        }
+        (void)lane;
+
+        if constexpr (std::is_same_v<State, bfloat16_t>) {
+            WaitFlag<HardEvent::MTE3_V>(boundaryFree_[0]);
+        }
+        if (primedHeads == 0 || !data_->streamStates) {
+            if (primedHeads == 0) {
+                WaitFlag<HardEvent::V_MTE2>(stateInFree_[liveSlot]);
+            }
+            LoadHead(item, 0, rowStart, liveSlot, inputSlot, primedHeads == 0);
+        }
+        for (uint64_t head = 0; head < data_->heads; ++head) {
+            auto liveIn = StateSlotTensor(liveSlot);
+            const uint32_t curOut = outSlot;
+            auto finalOut = FinalSlotTensor(curOut);
+            const uint32_t curBnd = bndSlot;
+            auto snapshot = BoundarySlotTensor(curBnd).template ReinterpretCast<State>();
+            SetFlag<HardEvent::MTE2_V>(mte2ToV_[0]);
+            WaitFlag<HardEvent::MTE2_V>(mte2ToV_[0]);
+            WaitFlag<HardEvent::MTE3_V>(finalFree_[curOut]);
+            if constexpr (std::is_same_v<State, bfloat16_t>) {
+                WaitFlag<HardEvent::MTE3_V>(boundaryFree_[1]);
+            }
+            const uint32_t nextStateSlot = (liveSlot + 1U) & (A5StateSlots - 1U);
             for (uint32_t start = 0; start < tokens;) {
                 const uint32_t remaining = tokens - start;
-                const uint32_t count = SingleBatch || remaining < data_.tokensPerSlot ? remaining : data_.tokensPerSlot;
+                const uint32_t count = remaining < data_->tokensPerSlot ? remaining : data_->tokensPerSlot;
                 const uint32_t nextStart = start + count;
                 if (start != 0) {
-                    {
-                        const auto eventId = pipe_.AllocEventID<HardEvent::MTE2_V>();
-                        SetFlag<HardEvent::MTE2_V>(eventId);
-                        WaitFlag<HardEvent::MTE2_V>(eventId);
-                        pipe_.ReleaseEventID<HardEvent::MTE2_V>(eventId);
+                    SetFlag<HardEvent::MTE2_V>(mte2ToV_[0]);
+                    WaitFlag<HardEvent::MTE2_V>(mte2ToV_[0]);
+                }
+                const uint32_t nextSlot = (inputSlot + 1U) & (A5InputSlots - 1U);
+                auto key = KeySlotTensor(inputSlot);
+                auto gate = DecaySlotTensor(inputSlot);
+                auto correction = CorrectionSlotTensor(inputSlot);
+                if constexpr (std::is_same_v<State, bfloat16_t>) {
+                    auto tileIn = (start == 0) ? liveIn : BoundarySlotTensor(0);
+                    auto tileOut = (nextStart == tokens) ? finalOut : BoundarySlotTensor(0);
+                    auto bndSnap = BoundarySlotTensor(1).template ReinterpretCast<State>();
+                    ReplayToken(tileIn, tileOut, key, gate, correction, start, count, item.boundary, item.boundaryStep,
+                                bndSnap, nextStart == tokens, 1U, false);
+                } else {
+                    auto tileIn = (start == 0) ? liveIn : finalOut;
+                    ReplayToken(tileIn, finalOut, key, gate, correction, start, count, item.boundary,
+                                item.boundaryStep, snapshot, nextStart == tokens, curBnd, true);
+                }
+                SetFlag<HardEvent::V_MTE2>(inputFree_[inputSlot]);
+                if (start == 0) {
+                    SetFlag<HardEvent::V_MTE2>(stateInFree_[liveSlot]);
+                    StepConvLoad(convCursor);
+                    if (convCursor.inflight && !convCursor.useBulk1D) {
+                        StepConvStore(convCursor);
                     }
                 }
-                const uint32_t nextSlot = inputSlot ^ 1U;
                 if (nextStart < tokens) {
                     const uint32_t nextRemaining = tokens - nextStart;
-                    const uint32_t nextCount = nextRemaining < data_.tokensPerSlot ? nextRemaining : data_.tokensPerSlot;
+                    const uint32_t nextCount = nextRemaining < data_->tokensPerSlot ? nextRemaining : data_->tokensPerSlot;
+                    WaitFlag<HardEvent::V_MTE2>(inputFree_[nextSlot]);
                     LoadBatch(head, nextStart, nextCount, nextSlot, rowStart);
-                } else if (head + 1 < data_.heads) {
-                    // 上一头写回完成之后才可复用另一侧状态槽。
-                    if (head != 0) {
-                        {
-                            const auto eventId = pipe_.AllocEventID<HardEvent::MTE3_MTE2>();
-                            SetFlag<HardEvent::MTE3_MTE2>(eventId);
-                            WaitFlag<HardEvent::MTE3_MTE2>(eventId);
-                            pipe_.ReleaseEventID<HardEvent::MTE3_MTE2>(eventId);
-                        }
-                    }
-                    LoadHead(item, head + 1, rowStart, liveSlot ^ 1U, nextSlot, true);
+                } else if (head + 1 < data_->heads) {
+                    WaitFlag<HardEvent::V_MTE2>(stateInFree_[nextStateSlot]);
+                    LoadHead(item, head + 1, rowStart, nextStateSlot, nextSlot, true);
                 } else {
-                    if (head != 0) {
-                        {
-                            const auto eventId = pipe_.AllocEventID<HardEvent::MTE3_MTE2>();
-                            SetFlag<HardEvent::MTE3_MTE2>(eventId);
-                            WaitFlag<HardEvent::MTE3_MTE2>(eventId);
-                            pipe_.ReleaseEventID<HardEvent::MTE3_MTE2>(eventId);
+                    const uint64_t nextStep = useCompactSchedule_ ? (work + 1ULL) : (work + data_->groups);
+                    const uint64_t workLimit = useCompactSchedule_ ? groupWorkCount_ : activeWorkCount_;
+                    nextPrimedHeads_ = 0;
+                    nextWork_ = FindNextWork(nextStep);
+                    if (nextWork_ < workLimit) {
+                        if (CanPrefetch(item, nextRequest_, nextLayout_)) {
+                            WaitFlag<HardEvent::V_MTE2>(stateInFree_[nextStateSlot]);
+                            const uint64_t nextElemOffset =
+                                static_cast<uint64_t>(nextRequest_.source) * data_->heads * StateHeadElems +
+                                static_cast<uint64_t>(rowStart) * KeyDim;
+                            ReadState(nextLayout_.base + sizeof(State) * nextElemOffset,
+                                      StateSlotTensor(nextStateSlot));
+                            nextPrimedHeads_ = 1;
                         }
                     }
-                    stateSlot = liveSlot != 0;
-                    PrefetchNextState(work, stateSlot);
-                }
-                auto key = inputSlot == 0 ? k0_.Get<float>() : k1_.Get<float>();
-                auto gate = inputSlot == 0 ? g0_.Get<float>() : g1_.Get<float>();
-                auto correction = inputSlot == 0 ? c0_.Get<float>() : c1_.Get<float>();
-                ReplayToken(live, key, gate, correction, start, count, item.boundary, item.boundaryStep, head, snapshot, nextStart == tokens);
-                if constexpr (!SingleBatch) {
-                    {
-                        const auto eventId = pipe_.AllocEventID<HardEvent::V_MTE2>();
-                        SetFlag<HardEvent::V_MTE2>(eventId);
-                        WaitFlag<HardEvent::V_MTE2>(eventId);
-                        pipe_.ReleaseEventID<HardEvent::V_MTE2>(eventId);
-                    }
+                    stateSlot = nextStateSlot;
                 }
                 inputSlot = nextSlot;
                 start = nextStart;
             }
-            // 等待状态预取和卷积窗口读取完成后，再开始写 GM。
-            {
-                const auto eventId = pipe_.AllocEventID<HardEvent::MTE2_MTE3>();
-                SetFlag<HardEvent::MTE2_MTE3>(eventId);
-                WaitFlag<HardEvent::MTE2_MTE3>(eventId);
-                pipe_.ReleaseEventID<HardEvent::MTE2_MTE3>(eventId);
-            }
-            if (stagedConv && head == 0) {
-                if (item.boundary >= 0) {
-                    StageConvWindow<false>(layer, item.boundary, 0, true);
-                }
-                StageConvWindow<false>(layer, item.destination, 0, false);
-            }
-            if (item.boundary >= 0) {
-                WriteState<false>(item.boundary, head, rowStart, snapshot, item.bypassStateL2);
-            }
+
+            SetFlag<HardEvent::V_MTE3>(vToMte3_[curOut]);
+            WaitFlag<HardEvent::V_MTE3>(vToMte3_[curOut]);
+            WriteState<false, false>(item.destination, head, rowStart, finalOut.template ReinterpretCast<State>());
+            SetFlag<HardEvent::MTE3_V>(finalFree_[curOut]);
             if constexpr (std::is_same_v<State, bfloat16_t>) {
-                const uint32_t elements = data_.rowsPerAiv * KeyDim;
-                auto final = snapshot[elements];
-                WriteState<false>(item.destination, head, rowStart, final, item.bypassStateL2);
+                if (item.boundary >= 0) {
+                    WriteState<false, false>(item.boundary, head, rowStart,
+                                             BoundarySlotTensor(1).template ReinterpretCast<State>());
+                }
+                SetFlag<HardEvent::MTE3_V>(boundaryFree_[1]);
             } else {
-                WriteState<false>(item.destination, head, rowStart, live, item.bypassStateL2);
+                if (item.boundary >= 0) {
+                    WriteState<false, false>(item.boundary, head, rowStart, snapshot);
+                    SetFlag<HardEvent::MTE3_V>(boundaryFree_[curBnd]);
+                    bndSlot ^= 1U;
+                }
             }
+            if (convCursor.inflight) {
+                StepConvStore(convCursor);
+            }
+            liveSlot = nextStateSlot;
+            outSlot ^= 1U;
         }
-        {
+        finalSlot = outSlot;
+        if constexpr (std::is_same_v<State, bfloat16_t>) {
+            SetFlag<HardEvent::MTE3_V>(boundaryFree_[0]);
+        }
+        const uint64_t workLimit = useCompactSchedule_ ? groupWorkCount_ : activeWorkCount_;
+        if (nextPrimedHeads_ == 0 && nextWork_ < workLimit) {
             const auto eventId = pipe_.AllocEventID<HardEvent::MTE3_S>();
             SetFlag<HardEvent::MTE3_S>(eventId);
             WaitFlag<HardEvent::MTE3_S>(eventId);
             pipe_.ReleaseEventID<HardEvent::MTE3_S>(eventId);
         }
     }
-
-    // 标量侧选择本批是否保存快照。boundaryToken 是批内保存快照前需要重放的步数。
     template <bool PackedInput, bool PackedOutput>
-    __aicore__ inline void DispatchBatch(__ubuf__ float *state, __ubuf__ bfloat16_t *key, __ubuf__ bfloat16_t *decay,
-                                         __ubuf__ float *correction, __ubuf__ State *snapshot,
-                                         uint16_t count, uint16_t boundaryToken)
+    __aicore__ inline void DispatchBatch(__ubuf__ bfloat16_t *keyBf16, __ubuf__ bfloat16_t *gateBf16,
+                                         __ubuf__ float *stateIn, int32_t outByteDelta,
+                                         __ubuf__ float *correction, __ubuf__ State *snapshot, uint16_t count,
+                                         uint16_t boundaryToken, uint32_t bndSlot, bool waitBnd)
     {
+        const uint64_t deltaHi = static_cast<uint64_t>(static_cast<uint32_t>(outByteDelta)) << 32;
         if (boundaryToken == 0) {
-            ReplayVector::UpdateStateBatch<PackedInput, PackedOutput, false>(
-                state, key, decay, correction, snapshot, count, 0);
+            ReplayVector::UpdateStateBatch<PackedInput, PackedOutput, false, false>(
+                stateIn, keyBf16, gateBf16, correction, snapshot, deltaHi | static_cast<uint64_t>(count));
+        } else if (boundaryToken < count) {
+            if (waitBnd) {
+                WaitFlag<HardEvent::MTE3_V>(boundaryFree_[bndSlot]);
+            }
+            const uint64_t packedCounts =
+                static_cast<uint64_t>(boundaryToken) | (static_cast<uint64_t>(count - boundaryToken) << 16);
+            ReplayVector::UpdateStateBatch<PackedInput, PackedOutput, true, true>(
+                stateIn, keyBf16, gateBf16, correction, snapshot, deltaHi | packedCounts);
         } else {
-            ReplayVector::UpdateStateBatch<PackedInput, PackedOutput, true>(
-                state, key, decay, correction, snapshot, count, boundaryToken);
+            if (waitBnd) {
+                WaitFlag<HardEvent::MTE3_V>(boundaryFree_[bndSlot]);
+            }
+            ReplayVector::UpdateStateBatch<PackedInput, PackedOutput, true, false>(
+                stateIn, keyBf16, gateBf16, correction, snapshot, deltaHi | static_cast<uint64_t>(count));
         }
     }
 
-    // 在一个 VF 内重放一块 token，批内 FP32 工作状态保留在寄存器。
-    __aicore__ inline void ReplayToken(LocalTensor<float> live, LocalTensor<float> key, LocalTensor<float> gate,
-                                       LocalTensor<float> correction, uint32_t start, uint32_t count,
-                                       int32_t boundary, uint32_t boundaryStep, uint64_t head, LocalTensor<State> snapshot, bool lastBatch)
+    __aicore__ inline void ReplayToken(LocalTensor<float> liveIn, LocalTensor<float> liveOut,
+                                       LocalTensor<bfloat16_t> key, LocalTensor<bfloat16_t> gate,
+                                       LocalTensor<float> correction, uint32_t start, uint32_t count, int32_t boundary,
+                                       uint32_t boundaryStep, LocalTensor<State> snapshot,
+                                       bool lastBatch, uint32_t bndSlot, bool waitBnd)
     {
         const bool capture = boundary >= 0 && boundaryStep > start && boundaryStep - start <= count;
-        if constexpr (std::is_same_v<State, float>) {
-            if (capture && head != 0) {
-                {
-                    const auto eventId = pipe_.AllocEventID<HardEvent::MTE3_V>();
-                    SetFlag<HardEvent::MTE3_V>(eventId);
-                    WaitFlag<HardEvent::MTE3_V>(eventId);
-                    pipe_.ReleaseEventID<HardEvent::MTE3_V>(eventId);
-                }
-            }
-        }
         const uint16_t boundaryToken = capture ? static_cast<uint16_t>(boundaryStep - start) : 0;
-        auto state = reinterpret_cast<__ubuf__ float *>(live.GetPhyAddr());
-        auto k = reinterpret_cast<__ubuf__ bfloat16_t *>(key.GetPhyAddr());
-        auto decay = reinterpret_cast<__ubuf__ bfloat16_t *>(gate.GetPhyAddr());
+        const uint64_t inAddr = liveIn.GetPhyAddr();
+        const uint64_t outAddr = liveOut.GetPhyAddr();
+        auto stateIn = reinterpret_cast<__ubuf__ float *>(inAddr);
+        const int32_t outByteDelta = static_cast<int32_t>(outAddr - inAddr);
+        auto keyPtr = reinterpret_cast<__ubuf__ bfloat16_t *>(key.GetPhyAddr());
+        auto gatePtr = reinterpret_cast<__ubuf__ bfloat16_t *>(gate.GetPhyAddr());
         auto corr = reinterpret_cast<__ubuf__ float *>(correction.GetPhyAddr());
         auto saved = reinterpret_cast<__ubuf__ State *>(snapshot.GetPhyAddr());
         const uint16_t size = static_cast<uint16_t>(count);
         if constexpr (std::is_same_v<State, float>) {
-            DispatchBatch<false, false>(state, k, decay, corr, saved, size, boundaryToken);
+            DispatchBatch<false, false>(keyPtr, gatePtr, stateIn, outByteDelta, corr, saved, size, boundaryToken,
+                                        bndSlot, waitBnd);
         } else if (start == 0 && lastBatch) {
-            DispatchBatch<true, true>(state, k, decay, corr, saved, size, boundaryToken);
+            DispatchBatch<true, true>(keyPtr, gatePtr, stateIn, outByteDelta, corr, saved, size, boundaryToken,
+                                      bndSlot, waitBnd);
         } else if (start == 0) {
-            DispatchBatch<true, false>(state, k, decay, corr, saved, size, boundaryToken);
+            DispatchBatch<true, false>(keyPtr, gatePtr, stateIn, outByteDelta, corr, saved, size, boundaryToken,
+                                       bndSlot, waitBnd);
         } else if (lastBatch) {
-            DispatchBatch<false, true>(state, k, decay, corr, saved, size, boundaryToken);
+            DispatchBatch<false, true>(keyPtr, gatePtr, stateIn, outByteDelta, corr, saved, size, boundaryToken,
+                                       bndSlot, waitBnd);
         } else {
-            DispatchBatch<false, false>(state, k, decay, corr, saved, size, boundaryToken);
+            DispatchBatch<false, false>(keyPtr, gatePtr, stateIn, outByteDelta, corr, saved, size, boundaryToken,
+                                        bndSlot, waitBnd);
         }
         PipeBarrier<PIPE_V>();
     }
 
-    // 由处理当前请求的 AIV 负责全部卷积通道。
+    // 两个 AIV 平分卷积通道，奇数通道时第 0 个 AIV 多处理 1 个通道。
     __aicore__ inline uint32_t ChannelsPerAiv() const
     {
-        return data_.channels;
+        return (data_->channels + 1U) / 2U;
     }
 
-    // 检查 PCW 窗口能否容纳于 UB，以及其步长能否用一次 DMA 表达。
-    __aicore__ inline bool CanStageConv(int32_t boundary) const
+    __aicore__ inline void ComputeConvTile(uint32_t prefix, uint32_t windowCap, uint32_t &tokenTile,
+                                           uint32_t &maxChannels) const
     {
-        const uint64_t prefix = data_.history - data_.cacheTokens + 1;
-        const uint64_t channelStride = data_.stride.conv[ChannelAxis];
-        const uint64_t capacity = boundary < 0 ? ConvUbBytes : ConvUbBytes / 2;
-        const uint64_t rowBytes = prefix * sizeof(Conv);
-        const uint64_t alignedBytes = (rowBytes + CopyBlockBytes - 1) / CopyBlockBytes * CopyBlockBytes;
-        return data_.stride.conv[TokenAxis] == 1 && channelStride >= prefix &&
-               channelStride - prefix <= UINT32_MAX / sizeof(Conv) && data_.channels <= UINT16_MAX &&
-               data_.channels <= capacity / alignedBytes;
+        const uint32_t maxElems = windowCap / sizeof(Conv);
+        tokenTile = prefix < maxElems ? prefix : maxElems;
+        const uint32_t tileBytes = tokenTile * sizeof(Conv);
+        const uint32_t alignedRowBytes = (tileBytes + CopyBlockBytes - 1) / CopyBlockBytes * CopyBlockBytes;
+        uint32_t ch = windowCap / alignedRowBytes;
+        if (ch == 0) {
+            ch = 1;
+        }
+        if (ch > UINT16_MAX) {
+            ch = UINT16_MAX;
+        }
+        maxChannels = ch;
     }
 
-    // 在专用 UB 与对应页之间搬运最终或边界 PCW 窗口。
+    __aicore__ inline uint32_t AlignChStep(uint32_t width) const
+    {
+        uint32_t g = 16U;
+        uint32_t w = width;
+        while (w != 0) {
+            const uint32_t t = g % w;
+            g = w;
+            w = t;
+        }
+        return 16U / g;
+    }
+
+    // 仅在请求开始时构造一次 Gather 字节偏移表：前 <=8 通道标量填充 + log2 轮 Vector Adds 倍增。
+    __aicore__ inline void BuildGatherOffset(uint32_t offByteOffset, uint32_t maxCh, uint32_t width, uint32_t prefix,
+                                             uint32_t shift, uint32_t tailBaseBytes)
+    {
+        auto offU32 = conv_.Get<uint32_t>()[offByteOffset / sizeof(uint32_t)];
+        auto offPtr = reinterpret_cast<__ubuf__ uint32_t *>(offU32.GetPhyAddr());
+        const uint32_t baseCh = maxCh < 8U ? maxCh : 8U;
+        for (uint32_t c = 0; c < baseCh; ++c) {
+            const uint32_t row = c * width;
+            for (uint32_t j = 0; j < prefix; ++j) {
+                offPtr[row + j] = (row + j + shift) * sizeof(Conv);
+            }
+            for (uint32_t j = prefix; j < width; ++j) {
+                offPtr[row + j] = tailBaseBytes + (row + j) * sizeof(Conv);
+            }
+        }
+        SetFlag<HardEvent::S_V>(convSV_);
+        WaitFlag<HardEvent::S_V>(convSV_);
+        auto offI32 = offU32.ReinterpretCast<int32_t>();
+        uint32_t done = baseCh;
+        while (done < maxCh) {
+            const uint32_t rem = maxCh - done;
+            const uint32_t step = done < rem ? done : rem;
+            const int32_t delta = static_cast<int32_t>(done * width * sizeof(Conv));
+            Adds(offI32[done * width], offI32, delta, step * width);
+            PipeBarrier<PIPE_V>();
+            done += step;
+        }
+    }
+
+    __aicore__ inline void InitConvCursor(ConvCursor &c, uint64_t layer, const Request &item, uint64_t lane)
+    {
+        auto layerBase =
+            hasNextConvBase_ ? reinterpret_cast<__gm__ Conv *>(nextConvBase_) : reinterpret_cast<__gm__ Conv *>(convTbl_[layer]);
+        hasNextConvBase_ = false;
+        const uint64_t channelStride = data_->history;
+        const uint64_t blockStride = static_cast<uint64_t>(data_->channels) * channelStride;
+        c.sourceBase = layerBase + item.source * blockStride;
+        c.finalBase = layerBase + item.destination * blockStride;
+        c.boundaryBase = item.boundary >= 0 ? layerBase + item.boundary * blockStride : nullptr;
+        c.channelStride = channelStride;
+        const uint32_t perAiv = ChannelsPerAiv();
+        const uint32_t chBegin = static_cast<uint32_t>(lane) * perAiv;
+        const uint32_t chLimit = chBegin + perAiv;
+        const uint32_t chEnd = data_->channels < chLimit ? data_->channels : chLimit;
+        c.channel = chBegin;
+        c.channelEnd = chEnd;
+        c.begin = 0;
+        // A5 采用 2-AIV 按通道切分，当 channels == 1 时 lane == 1 存在空分片，需保留保护。
+        if (chBegin >= chEnd) {
+            c.useBulk1D = false;
+            c.inflight = false;
+            return;
+        }
+        const uint32_t laneChannels = chEnd - chBegin;
+        c.prefix = data_->history - data_->cacheTokens + 1;
+        c.finalShift = static_cast<uint32_t>(item.tokens - 1);
+        c.boundaryShift = item.boundary >= 0 ? static_cast<uint32_t>(item.boundaryStep - 1) : 0;
+        c.hasBoundary = item.boundary >= 0;
+        c.dstEqSrc = item.destination == item.source;
+        c.bndEqSrc = c.hasBoundary && (item.boundary == item.source);
+        c.windowOffsetElems = ConvBufBytes / (2 * sizeof(Conv));
+        c.useBulk1D = (c.prefix * sizeof(Conv) < CopyBlockBytes) && (data_->history <= 32U) &&
+                      (laneChannels >= 16U);
+        if (c.useBulk1D) {
+            c.tokenTile = c.prefix;
+            const uint32_t numOffs = c.hasBoundary ? 2U : 1U;
+            const uint32_t numDataBufs = (!c.hasBoundary) ? (c.dstEqSrc ? 2U : 3U)
+                                                          : ((c.dstEqSrc || c.bndEqSrc) ? 3U : 4U);
+            const uint32_t bytesPerElem = numOffs * sizeof(uint32_t) + numDataBufs * sizeof(Conv);
+            c.bulkSubElems = (ConvBufBytes / bytesPerElem) & ~15U;
+            const uint32_t alignStep = AlignChStep(data_->history);
+            uint32_t ch = c.bulkSubElems / data_->history;
+            if (ch >= alignStep) {
+                ch = (ch / alignStep) * alignStep;
+            }
+            if (ch == 0) {
+                ch = 1;
+            }
+            c.maxChannels = ch;
+            const uint32_t subBytes = c.bulkSubElems * sizeof(Conv);
+            c.offFinalByteOffset = numDataBufs * subBytes;
+            c.offBndByteOffset = c.offFinalByteOffset + c.bulkSubElems * sizeof(uint32_t);
+            const uint32_t buildCh = laneChannels < ch ? laneChannels : ch;
+            const uint32_t finalTailBase = c.dstEqSrc ? 0U : subBytes;
+            const uint32_t bndTailBase = c.hasBoundary ? (c.bndEqSrc ? 0U : (c.dstEqSrc ? subBytes : 2U * subBytes)) : 0U;
+            const bool finalHit = convOffValid_ && (c.offFinalByteOffset == cachedOffFinalByte_) &&
+                                  (buildCh == cachedBuildCh_) && (c.finalShift == cachedFinalShift_) &&
+                                  (finalTailBase == cachedFinalTailBase_);
+            const bool bndHit = !c.hasBoundary ||
+                                (convOffValid_ && cachedHasBnd_ && (c.offBndByteOffset == cachedOffBndByte_) &&
+                                 (buildCh == cachedBuildCh_) && (c.boundaryShift == cachedBndShift_) &&
+                                 (bndTailBase == cachedBndTailBase_));
+            if (!finalHit || !bndHit) {
+                if (convOffPendingV_) {
+                    SetFlag<HardEvent::V_S>(convOffFree_);
+                    WaitFlag<HardEvent::V_S>(convOffFree_);
+                    convOffPendingV_ = false;
+                }
+                if (prevOffByteOffset_ != 0 && prevOffByteOffset_ != c.offFinalByteOffset) {
+                    const auto ev = pipe_.AllocEventID<HardEvent::MTE3_S>();
+                    SetFlag<HardEvent::MTE3_S>(ev);
+                    WaitFlag<HardEvent::MTE3_S>(ev);
+                    pipe_.ReleaseEventID<HardEvent::MTE3_S>(ev);
+                }
+                prevOffByteOffset_ = c.offFinalByteOffset;
+                if (!finalHit) {
+                    BuildGatherOffset(c.offFinalByteOffset, buildCh, data_->history, c.prefix, c.finalShift, finalTailBase);
+                    cachedOffFinalByte_ = c.offFinalByteOffset;
+                    cachedFinalShift_ = c.finalShift;
+                    cachedFinalTailBase_ = finalTailBase;
+                }
+                if (c.hasBoundary && !bndHit) {
+                    BuildGatherOffset(c.offBndByteOffset, buildCh, data_->history, c.prefix, c.boundaryShift, bndTailBase);
+                    cachedOffBndByte_ = c.offBndByteOffset;
+                    cachedBndShift_ = c.boundaryShift;
+                    cachedBndTailBase_ = bndTailBase;
+                    cachedHasBnd_ = true;
+                } else if (!c.hasBoundary) {
+                    cachedHasBnd_ = false;
+                }
+                cachedBuildCh_ = buildCh;
+                convOffValid_ = true;
+            }
+        } else {
+            convOffValid_ = false;
+            c.bulkSubElems = 0;
+            c.offFinalByteOffset = 0;
+            c.offBndByteOffset = 0;
+            const uint32_t windowCap = c.hasBoundary ? (ConvBufBytes / 2) : ConvBufBytes;
+            ComputeConvTile(c.prefix, windowCap, c.tokenTile, c.maxChannels);
+        }
+        c.inflight = false;
+        c.curChannel = 0;
+        c.curCh = 0;
+        c.curBegin = 0;
+        c.curCount = 0;
+    }
+
+    __aicore__ inline void FinishConvCursor(const ConvCursor &c)
+    {
+        if (c.useBulk1D) {
+            convOffPendingV_ = true;
+        }
+    }
+
     template <bool Load>
-    __aicore__ inline void StageConvWindow(uint64_t layer, int32_t block, uint32_t time, bool boundaryWindow)
+    __aicore__ inline void TransferBulk1D(__gm__ Conv *gmBase, uint32_t channelBegin, uint32_t channels,
+                                          uint32_t ubOffsetElems)
     {
-        const uint32_t prefix = data_.history - data_.cacheTokens + 1;
-        const uint32_t gap = (data_.stride.conv[ChannelAxis] - prefix) * sizeof(Conv);
-        const uint32_t bytes = prefix * sizeof(Conv);
-        DataCopyExtParams params{static_cast<uint16_t>(data_.channels), bytes, 0, 0, 0};
-        GlobalTensor<Conv> page;
-        page.SetGlobalBuffer(convPages_.GetDataPtr<Conv>(layer) + block * data_.stride.conv[BlockAxis] + time);
-        auto window = conv_.Get<Conv>();
-        if (boundaryWindow) {
-            window = window[ConvUbBytes / (2 * sizeof(Conv))];
-        }
+        const uint32_t elems = channels * data_->history;
+        const uint32_t bytes = elems * sizeof(Conv);
+        __gm__ Conv *ptr = gmBase + static_cast<uint64_t>(channelBegin) * data_->history;
+        auto ub = conv_.Get<Conv>()[ubOffsetElems];
+        GlobalTensor<Conv> gm;
+        gm.SetGlobalBuffer(ptr);
+        const bool aligned = ((reinterpret_cast<uint64_t>(ptr) & (CopyBlockBytes - 1ULL)) == 0) &&
+                             ((bytes & (CopyBlockBytes - 1U)) == 0);
         if constexpr (Load) {
-            params.srcStride = gap;
-            DataCopyPad(window, page, params, {false, 0, 0, 0});
+            if (aligned) {
+                DataCopy(ub, gm, elems);
+            } else {
+                DataCopyExtParams params{1, bytes, 0, 0, 0};
+                DataCopyPad(ub, gm, params, {false, 0, 0, 0});
+            }
         } else {
-            params.dstStride = gap;
-            DataCopyPad(page, window, params);
+            if (aligned) {
+                DataCopy(gm, ub, elems);
+            } else {
+                DataCopyExtParams params{1, bytes, 0, 0, 0};
+                DataCopyPad(gm, ub, params);
+            }
         }
     }
 
-    // 搬运最终及可选的边界卷积窗口，按顺序处理以避免原地写回覆盖后续读入。
-    __aicore__ inline void Compact(uint64_t layer, int32_t source, int32_t destination, int32_t boundary,
-                                   uint32_t tokens, uint32_t boundaryStep)
+    __aicore__ inline void LoadBulkConv(const ConvCursor &c, uint32_t chBegin, uint32_t ch)
     {
-        const uint32_t prefix = data_.history - data_.cacheTokens + 1;
-        // 较小的连续 PWC 窗口由一个 AIV 搬运，包含最终窗口和可选边界窗口。
-        const uint32_t maxBytes = ConvUbBytes / (boundary >= 0 ? 2 : 1);
-        if (static_cast<uint64_t>(prefix) * data_.channels <= maxBytes / sizeof(Conv) &&
-            data_.stride.conv[ChannelAxis] == 1 &&
-            data_.stride.conv[TokenAxis] == data_.channels) {
-            CopyDenseHistory(layer, source, destination, boundary, tokens, boundaryStep, prefix);
+        const uint32_t sub = c.bulkSubElems;
+        TransferBulk1D<true>(c.sourceBase, chBegin, ch, 0);
+        if (!c.hasBoundary) {
+            if (!c.dstEqSrc) {
+                TransferBulk1D<true>(c.finalBase, chBegin, ch, sub);
+            }
+        } else if (c.dstEqSrc) {
+            TransferBulk1D<true>(c.boundaryBase, chBegin, ch, sub);
+        } else if (c.bndEqSrc) {
+            TransferBulk1D<true>(c.finalBase, chBegin, ch, sub);
+        } else {
+            TransferBulk1D<true>(c.finalBase, chBegin, ch, sub);
+            TransferBulk1D<true>(c.boundaryBase, chBegin, ch, 2 * sub);
+        }
+    }
+
+    __aicore__ inline void GatherBulkConv(const ConvCursor &c, uint32_t ch)
+    {
+        const uint32_t sub = c.bulkSubElems;
+        const uint32_t elems = ch * data_->history;
+        auto buf0 = conv_.Get<Conv>();
+        auto offFinal = conv_.Get<uint32_t>()[c.offFinalByteOffset / sizeof(uint32_t)];
+        if (!c.hasBoundary) {
+            const uint32_t outOff = c.dstEqSrc ? sub : (2 * sub);
+            Gather(buf0[outOff], buf0, offFinal, 0U, elems);
+        } else {
+            auto offBnd = conv_.Get<uint32_t>()[c.offBndByteOffset / sizeof(uint32_t)];
+            if (c.dstEqSrc) {
+                Gather(buf0[2 * sub], buf0, offBnd, 0U, elems);
+                PipeBarrier<PIPE_V>();
+                Gather(buf0[sub], buf0, offFinal, 0U, elems);
+            } else if (c.bndEqSrc) {
+                Gather(buf0[2 * sub], buf0, offFinal, 0U, elems);
+                PipeBarrier<PIPE_V>();
+                Gather(buf0[sub], buf0, offBnd, 0U, elems);
+            } else {
+                Gather(buf0[3 * sub], buf0, offFinal, 0U, elems);
+                PipeBarrier<PIPE_V>();
+                Gather(buf0[sub], buf0, offBnd, 0U, elems);
+            }
+        }
+    }
+
+    __aicore__ inline void StoreBulkConv(const ConvCursor &c, uint32_t chBegin, uint32_t ch)
+    {
+        const uint32_t sub = c.bulkSubElems;
+        if (!c.hasBoundary) {
+            TransferBulk1D<false>(c.finalBase, chBegin, ch, c.dstEqSrc ? sub : (2 * sub));
+        } else if (c.dstEqSrc) {
+            TransferBulk1D<false>(c.boundaryBase, chBegin, ch, 2 * sub);
+            TransferBulk1D<false>(c.finalBase, chBegin, ch, sub);
+        } else if (c.bndEqSrc) {
+            TransferBulk1D<false>(c.finalBase, chBegin, ch, 2 * sub);
+            TransferBulk1D<false>(c.boundaryBase, chBegin, ch, sub);
+        } else {
+            TransferBulk1D<false>(c.boundaryBase, chBegin, ch, sub);
+            TransferBulk1D<false>(c.finalBase, chBegin, ch, 3 * sub);
+        }
+    }
+
+    __aicore__ inline void LoadConvChunk(__gm__ Conv *source, uint64_t channelStride, uint32_t shift, uint32_t begin,
+                                         uint32_t count, uint32_t channelBegin, uint32_t channels,
+                                         uint32_t ubOffsetElems)
+    {
+        auto ub = conv_.Get<Conv>()[ubOffsetElems];
+        const uint32_t bytes = count * sizeof(Conv);
+        const uint32_t gap = static_cast<uint32_t>((channelStride - count) * sizeof(Conv));
+        const uint64_t offset = static_cast<uint64_t>(channelBegin) * channelStride + begin + shift;
+        GlobalTensor<Conv> src;
+        src.SetGlobalBuffer(source + offset);
+        DataCopyExtParams params{static_cast<uint16_t>(channels), bytes, gap, 0, 0};
+        DataCopyPad(ub, src, params, {false, 0, 0, 0});
+    }
+
+    __aicore__ inline void StoreConvChunk(__gm__ Conv *destination, uint64_t channelStride, uint32_t begin,
+                                          uint32_t count, uint32_t channelBegin, uint32_t channels,
+                                          uint32_t ubOffsetElems)
+    {
+        auto ub = conv_.Get<Conv>()[ubOffsetElems];
+        const uint32_t bytes = count * sizeof(Conv);
+        const uint32_t gap = static_cast<uint32_t>((channelStride - count) * sizeof(Conv));
+        const uint64_t offset = static_cast<uint64_t>(channelBegin) * channelStride + begin;
+        GlobalTensor<Conv> dst;
+        dst.SetGlobalBuffer(destination + offset);
+        DataCopyExtParams params{static_cast<uint16_t>(channels), bytes, 0, gap, 0};
+        DataCopyPad(dst, ub, params);
+    }
+
+    __aicore__ inline void StepConvLoad(ConvCursor &c)
+    {
+        if (c.channel >= c.channelEnd) {
             return;
         }
-        auto layerBase = convPages_.GetDataPtr<Conv>(layer);
-        const uint64_t blockStride = data_.stride.conv[BlockAxis];
-        const uint64_t channelStride = data_.stride.conv[ChannelAxis];
-        const uint64_t tokenStride = data_.stride.conv[TokenAxis];
-        auto sourceBase = layerBase + source * blockStride;
-        auto finalBase = layerBase + destination * blockStride;
-        auto boundaryBase = boundary >= 0 ? layerBase + boundary * blockStride : nullptr;
-        const uint32_t channelTile = 16;
-        const uint32_t tokenTile = ConvTileBytes / sizeof(Conv);
-        for (uint32_t channel = 0; channel < data_.channels; channel += channelTile) {
-            const uint32_t channelRemaining = data_.channels - channel;
-            const uint32_t channels = channelTile < channelRemaining ? channelTile : channelRemaining;
-            for (uint32_t begin = 0; begin < prefix; begin += tokenTile) {
-                const uint32_t tokenRemaining = prefix - begin;
-                const uint32_t count = tokenTile < tokenRemaining ? tokenTile : tokenRemaining;
-                if (destination == source && boundary >= 0) {
-                    CopyWindow(sourceBase, boundaryBase, channelStride, tokenStride, boundaryStep - 1, begin, count,
-                               channel, channels);
-                    CopyWindow(sourceBase, finalBase, channelStride, tokenStride, tokens - 1, begin, count, channel,
-                               channels);
-                } else {
-                    CopyWindow(sourceBase, finalBase, channelStride, tokenStride, tokens - 1, begin, count, channel,
-                               channels);
-                    if (boundary >= 0) {
-                        CopyWindow(sourceBase, boundaryBase, channelStride, tokenStride, boundaryStep - 1, begin, count,
-                                   channel, channels);
-                    }
-                }
-            }
+        const uint32_t remC = c.channelEnd - c.channel;
+        const uint32_t ch = c.maxChannels < remC ? c.maxChannels : remC;
+        const uint32_t remT = c.prefix - c.begin;
+        const uint32_t count = c.tokenTile < remT ? c.tokenTile : remT;
+        c.curChannel = c.channel;
+        c.curCh = ch;
+        c.curBegin = c.begin;
+        c.curCount = count;
+        c.inflight = true;
+        c.begin += count;
+        if (c.begin >= c.prefix) {
+            c.begin = 0;
+            c.channel += ch;
         }
-    }
-
-    // 在写回任一目标之前，先将连续 PWC 源窗口暂存到 UB。
-    __aicore__ inline void CopyDenseHistory(uint64_t layer, int32_t source, int32_t destination, int32_t boundary,
-                                            uint32_t tokens, uint32_t boundaryStep, uint32_t prefix)
-    {
-        auto base = convPages_.GetDataPtr<Conv>(layer);
-        const uint64_t stride = data_.stride.conv[BlockAxis];
-        const uint64_t channels = data_.channels;
-        auto src = base + source * stride;
-        GlobalTensor<Conv> finalSrc, finalDst, boundarySrc, boundaryDst;
-        finalSrc.SetGlobalBuffer(src + (tokens - 1) * channels);
-        finalDst.SetGlobalBuffer(base + destination * stride);
-        const DataCopyParams params{1, static_cast<uint16_t>(prefix * channels * sizeof(Conv)), 0, 0};
-        auto finalWindow = conv_.Get<Conv>();
-        DataCopyPad(finalWindow, finalSrc, params, {false, 0, 0, 0});
-        if (boundary >= 0) {
-            auto boundaryWindow = finalWindow[ConvUbBytes / (2 * sizeof(Conv))];
-            boundarySrc.SetGlobalBuffer(src + (boundaryStep - 1) * channels);
-            boundaryDst.SetGlobalBuffer(base + boundary * stride);
-            DataCopyPad(boundaryWindow, boundarySrc, params, {false, 0, 0, 0});
-            {
-                const auto eventId = pipe_.AllocEventID<HardEvent::MTE2_MTE3>();
-                SetFlag<HardEvent::MTE2_MTE3>(eventId);
-                WaitFlag<HardEvent::MTE2_MTE3>(eventId);
-                pipe_.ReleaseEventID<HardEvent::MTE2_MTE3>(eventId);
-            }
-            DataCopyPad(boundaryDst, boundaryWindow, params);
+        WaitFlag<HardEvent::MTE3_MTE2>(convFree_[0]);
+        if (c.useBulk1D) {
+            LoadBulkConv(c, c.curChannel, c.curCh);
+            SetFlag<HardEvent::MTE2_V>(convMte2V_);
         } else {
-            {
-                const auto eventId = pipe_.AllocEventID<HardEvent::MTE2_MTE3>();
-                SetFlag<HardEvent::MTE2_MTE3>(eventId);
-                WaitFlag<HardEvent::MTE2_MTE3>(eventId);
-                pipe_.ReleaseEventID<HardEvent::MTE2_MTE3>(eventId);
+            LoadConvChunk(c.sourceBase, c.channelStride, c.finalShift, c.curBegin, c.curCount, c.curChannel, c.curCh,
+                          0);
+            if (c.hasBoundary) {
+                LoadConvChunk(c.sourceBase, c.channelStride, c.boundaryShift, c.curBegin, c.curCount, c.curChannel,
+                              c.curCh, c.windowOffsetElems);
             }
-        }
-        DataCopyPad(finalDst, finalWindow, params);
-        {
-            const auto eventId = pipe_.AllocEventID<HardEvent::MTE3_MTE2>();
-            SetFlag<HardEvent::MTE3_MTE2>(eventId);
-            WaitFlag<HardEvent::MTE3_MTE2>(eventId);
-            pipe_.ReleaseEventID<HardEvent::MTE3_MTE2>(eventId);
+            SetFlag<HardEvent::MTE2_MTE3>(convReady_[0]);
         }
     }
 
-    // 将一块按步长寻址的卷积历史读入 UB，并写到目标窗口的对应位置。
-    __aicore__ inline void CopyWindow(__gm__ Conv *source, __gm__ Conv *destination, uint64_t channelStride,
-                                      uint64_t tokenStride, uint32_t sourceBegin, uint32_t begin, uint32_t count,
-                                      uint32_t channelBegin, uint32_t channels)
+    __aicore__ inline void StepConvStore(ConvCursor &c)
     {
-        auto temp = conv_.Get<Conv>();
-        const uint32_t elemBytes = sizeof(Conv);
-        const uint32_t pitch = ConvTileBytes / elemBytes;
-        GlobalTensor<Conv> src, dst;
-        // PWC 布局下，相同历史位置的各通道连续存放。
-        // 先读入整块再写回，原地窗口也遵循此顺序。
-        if (channelStride == 1 && tokenStride != 1) {
-            const uint32_t bytes = channels * elemBytes;
-            const uint32_t rowPitch = (bytes + CopyBlockBytes - 1) / CopyBlockBytes * CopyBlockBytes / elemBytes;
-            const DataCopyParams params{1, static_cast<uint16_t>(bytes), 0, 0};
-            src.SetGlobalBuffer(source + channelBegin + (sourceBegin + begin) * tokenStride);
-            dst.SetGlobalBuffer(destination + channelBegin + begin * tokenStride);
-            for (uint32_t t = 0; t < count; ++t) {
-                DataCopyPad(temp[t * rowPitch], src[t * tokenStride], params, {false, 0, 0, 0});
+        if (!c.inflight) {
+            return;
+        }
+        if (c.useBulk1D) {
+            WaitFlag<HardEvent::MTE2_V>(convMte2V_);
+            GatherBulkConv(c, c.curCh);
+            SetFlag<HardEvent::V_MTE3>(convVMte3_);
+            WaitFlag<HardEvent::V_MTE3>(convVMte3_);
+            StoreBulkConv(c, c.curChannel, c.curCh);
+            SetFlag<HardEvent::MTE3_MTE2>(convFree_[0]);
+        } else {
+            WaitFlag<HardEvent::MTE2_MTE3>(convReady_[0]);
+            if (c.hasBoundary) {
+                StoreConvChunk(c.boundaryBase, c.channelStride, c.curBegin, c.curCount, c.curChannel, c.curCh,
+                               c.windowOffsetElems);
             }
-            {
-                const auto eventId = pipe_.AllocEventID<HardEvent::MTE2_MTE3>();
-                SetFlag<HardEvent::MTE2_MTE3>(eventId);
-                WaitFlag<HardEvent::MTE2_MTE3>(eventId);
-                pipe_.ReleaseEventID<HardEvent::MTE2_MTE3>(eventId);
-            }
-            for (uint32_t t = 0; t < count; ++t) {
-                DataCopyPad(dst[t * tokenStride], temp[t * rowPitch], params);
-            }
-            {
-                const auto eventId = pipe_.AllocEventID<HardEvent::MTE3_MTE2>();
-                SetFlag<HardEvent::MTE3_MTE2>(eventId);
-                WaitFlag<HardEvent::MTE3_MTE2>(eventId);
-                pipe_.ReleaseEventID<HardEvent::MTE3_MTE2>(eventId);
+            StoreConvChunk(c.finalBase, c.channelStride, c.curBegin, c.curCount, c.curChannel, c.curCh, 0);
+            SetFlag<HardEvent::MTE3_MTE2>(convFree_[0]);
+        }
+        c.inflight = false;
+    }
+
+    __aicore__ inline bool PopConvChunk(ConvCursor &c, uint32_t maxChannels, uint32_t tokenTile,
+                                        uint32_t &outChBegin, uint32_t &outCh, uint32_t &outBegin,
+                                        uint32_t &outCount) const
+    {
+        if (c.channel >= c.channelEnd) {
+            return false;
+        }
+        const uint32_t remC = c.channelEnd - c.channel;
+        outCh = maxChannels < remC ? maxChannels : remC;
+        const uint32_t remT = c.prefix - c.begin;
+        outCount = tokenTile < remT ? tokenTile : remT;
+        outChBegin = c.channel;
+        outBegin = c.begin;
+        c.begin += outCount;
+        if (c.begin >= c.prefix) {
+            c.begin = 0;
+            c.channel += outCh;
+        }
+        return true;
+    }
+
+    __aicore__ inline void DrainConv(ConvCursor &c)
+    {
+        if (c.useBulk1D) {
+            uint32_t chBegin = 0, ch = 0, begin = 0, count = 0;
+            while (PopConvChunk(c, c.maxChannels, c.prefix, chBegin, ch, begin, count)) {
+                WaitFlag<HardEvent::MTE3_MTE2>(convFree_[0]);
+                LoadBulkConv(c, chBegin, ch);
+                SetFlag<HardEvent::MTE2_V>(convMte2V_);
+                WaitFlag<HardEvent::MTE2_V>(convMte2V_);
+                GatherBulkConv(c, ch);
+                SetFlag<HardEvent::V_MTE3>(convVMte3_);
+                WaitFlag<HardEvent::V_MTE3>(convVMte3_);
+                StoreBulkConv(c, chBegin, ch);
+                SetFlag<HardEvent::MTE3_MTE2>(convFree_[0]);
             }
             return;
         }
-        for (uint32_t channel = 0; channel < channels; ++channel) {
-            const uint64_t offset = (channelBegin + channel) * channelStride + begin * tokenStride;
-            src.SetGlobalBuffer(source + offset + sourceBegin * tokenStride);
-            dst.SetGlobalBuffer(destination + offset);
-            // 连续时间窗口可放入单个对齐的通道槽。
-            const uint32_t width = tokenStride == 1 ? count : 1;
-            const DataCopyParams params{1, static_cast<uint16_t>(width * elemBytes), 0, 0};
-            auto alignedSlot = temp[channel * pitch];
-            for (uint32_t item = 0; item < count; item += width) {
-                const uint64_t tokenOffset = item * tokenStride;
-                DataCopyPad(alignedSlot, src[tokenOffset], params, {false, 0, 0, 0});
-                {
-                    const auto eventId = pipe_.AllocEventID<HardEvent::MTE2_MTE3>();
-                    SetFlag<HardEvent::MTE2_MTE3>(eventId);
-                    WaitFlag<HardEvent::MTE2_MTE3>(eventId);
-                    pipe_.ReleaseEventID<HardEvent::MTE2_MTE3>(eventId);
-                }
-                DataCopyPad(dst[tokenOffset], alignedSlot, params);
-                {
-                    const auto eventId = pipe_.AllocEventID<HardEvent::MTE3_MTE2>();
-                    SetFlag<HardEvent::MTE3_MTE2>(eventId);
-                    WaitFlag<HardEvent::MTE3_MTE2>(eventId);
-                    pipe_.ReleaseEventID<HardEvent::MTE3_MTE2>(eventId);
-                }
+
+        constexpr uint32_t halfElems = ConvBufBytes / (2 * sizeof(Conv));
+        constexpr uint32_t quarterElems = ConvBufBytes / (4 * sizeof(Conv));
+        const uint32_t ppWindowCap = c.hasBoundary ? (ConvBufBytes / 4) : (ConvBufBytes / 2);
+        uint32_t ppTokenTile = 0;
+        uint32_t ppMaxChannels = 0;
+        ComputeConvTile(c.prefix, ppWindowCap, ppTokenTile, ppMaxChannels);
+
+        uint32_t curChBegin = 0, curCh = 0, curBegin = 0, curCount = 0;
+        if (!PopConvChunk(c, ppMaxChannels, ppTokenTile, curChBegin, curCh, curBegin, curCount)) {
+            return;
+        }
+        WaitFlag<HardEvent::MTE3_MTE2>(convFree_[0]);
+        LoadConvChunk(c.sourceBase, c.channelStride, c.finalShift, curBegin, curCount, curChBegin, curCh, 0);
+        if (c.hasBoundary) {
+            LoadConvChunk(c.sourceBase, c.channelStride, c.boundaryShift, curBegin, curCount, curChBegin, curCh,
+                          quarterElems);
+        }
+        SetFlag<HardEvent::MTE2_MTE3>(convReady_[0]);
+
+        uint32_t pp = 0;
+        bool usedSlot1 = false;
+        uint32_t nextChBegin = 0, nextCh = 0, nextBegin = 0, nextCount = 0;
+        while (PopConvChunk(c, ppMaxChannels, ppTokenTile, nextChBegin, nextCh, nextBegin, nextCount)) {
+            const uint32_t nextPp = pp ^ 1U;
+            usedSlot1 = true;
+            const uint32_t nextBase = nextPp * halfElems;
+            WaitFlag<HardEvent::MTE3_MTE2>(convFree_[nextPp]);
+            LoadConvChunk(c.sourceBase, c.channelStride, c.finalShift, nextBegin, nextCount, nextChBegin, nextCh,
+                          nextBase);
+            if (c.hasBoundary) {
+                LoadConvChunk(c.sourceBase, c.channelStride, c.boundaryShift, nextBegin, nextCount, nextChBegin,
+                              nextCh, nextBase + quarterElems);
             }
+            SetFlag<HardEvent::MTE2_MTE3>(convReady_[nextPp]);
+
+            const uint32_t curBase = pp * halfElems;
+            WaitFlag<HardEvent::MTE2_MTE3>(convReady_[pp]);
+            if (c.hasBoundary) {
+                StoreConvChunk(c.boundaryBase, c.channelStride, curBegin, curCount, curChBegin, curCh,
+                               curBase + quarterElems);
+            }
+            StoreConvChunk(c.finalBase, c.channelStride, curBegin, curCount, curChBegin, curCh, curBase);
+            SetFlag<HardEvent::MTE3_MTE2>(convFree_[pp]);
+
+            curChBegin = nextChBegin;
+            curCh = nextCh;
+            curBegin = nextBegin;
+            curCount = nextCount;
+            pp = nextPp;
+        }
+
+        const uint32_t lastBase = pp * halfElems;
+        WaitFlag<HardEvent::MTE2_MTE3>(convReady_[pp]);
+        if (c.hasBoundary) {
+            StoreConvChunk(c.boundaryBase, c.channelStride, curBegin, curCount, curChBegin, curCh,
+                           lastBase + quarterElems);
+        }
+        StoreConvChunk(c.finalBase, c.channelStride, curBegin, curCount, curChBegin, curCh, lastBase);
+        SetFlag<HardEvent::MTE3_MTE2>(convFree_[pp]);
+
+        if (usedSlot1) {
+            WaitFlag<HardEvent::MTE3_MTE2>(convFree_[1]);
+            SetFlag<HardEvent::MTE3_MTE2>(convFree_[1]);
         }
     }
 
     Request nextRequest_;
+    uint64_t cachedReqId_;
     uint64_t nextWork_;
-    StateLayout nextLayout_{}, stateLayout_{};
-    CommitTiling data_{};
-    uint64_t layer_{};
-    uint64_t correctionBlockBase_{};
+    uint64_t group_;
+    uint64_t groupWorkCount_;
+    uint64_t groupStartStep_;
+    uint64_t activeWorkCount_;
+    uint32_t activeCount_;
+    bool useCompactSchedule_;
+    uint16_t activeRequests_[MaxCompactRequests];
+    uint32_t nextPrimedHeads_;
+    TEventID stateInFree_[A5StateSlots];
+    TEventID finalFree_[A5FinalSlots];
+    TEventID inputFree_[A5InputSlots];
+    TEventID convFree_[2];
+    TEventID convReady_[2];
+    TEventID convMte2V_;
+    TEventID convVMte3_;
+    TEventID convOffFree_;
+    TEventID convSV_;
+    uint32_t prevOffByteOffset_;
+    bool convOffValid_;
+    bool convOffPendingV_;
+    bool cachedHasBnd_;
+    uint32_t cachedOffFinalByte_;
+    uint32_t cachedOffBndByte_;
+    uint32_t cachedBuildCh_;
+    uint32_t cachedFinalShift_;
+    uint32_t cachedBndShift_;
+    uint32_t cachedFinalTailBase_;
+    uint32_t cachedBndTailBase_;
+    TEventID mte2ToV_[A5InputSlots];
+    TEventID vToMte3_[A5FinalSlots];
+    TEventID boundaryFree_[2];
+    StateLayout nextLayout_, stateLayout_;
+    const CommitTiling *data_;
+    uint64_t layer_;
+    uint64_t correctionBlockBase_;
+    uint64_t keyBlockBase_;
+    uint64_t decayBlockBase_;
+    uint64_t nextConvBase_;
+    bool hasNextConvBase_;
     TPipe pipe_;
-    TBuf<TPosition::VECCALC> state0_, state1_, boundary_, k0_, g0_, c0_, k1_, g1_, c1_;
+    TBuf<TPosition::VECCALC> statePool_, finalPool_, boundaryPool_, kPool_, gPool_, cPool_;
     TBuf<TPosition::VECCALC> conv_;
-    ListTensorDesc statePages_;
-    ListTensorDesc correctionPages_;
-    ListTensorDesc convPages_;
-    ListTensorDesc keyPages_;
-    ListTensorDesc decayPages_;
-    uint64_t correctionHeadStride_, correctionTokenStride_;
-    uint64_t keyHeadStride_, keyTokenStride_;
-    uint64_t decayHeadStride_, decayTokenStride_;
-    GlobalTensor<Key> k_;
-    GlobalTensor<Decay> g_;
+    __gm__ const uint64_t *stateTbl_;
+    __gm__ const uint64_t *corrTbl_;
+    __gm__ const uint64_t *convTbl_;
+    __gm__ const uint64_t *keyTbl_;
+    __gm__ const uint64_t *decayTbl_;
     __gm__ const int32_t *stateLens_;
     __gm__ const int32_t *boundaryCommit_;
     __gm__ const int32_t *stateIndices_;

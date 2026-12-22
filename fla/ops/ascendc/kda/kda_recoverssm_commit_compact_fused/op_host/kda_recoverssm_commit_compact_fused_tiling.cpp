@@ -39,7 +39,8 @@ ge::graphStatus CheckShape(gert::TilingContext *context, size_t input, std::init
     return ge::GRAPH_SUCCESS;
 }
 
-// GE 可能省略连续视图的步长，仅在这种情况下推导连续步长。
+// 校验输入为标准行优先连续排布（stride=1，conv 为 PCW 布局）并写出紧凑步长。
+// GE 可能省略连续视图的步长，此时直接推导标准连续步长。
 ge::graphStatus ReadStrides(gert::TilingContext *context, size_t input, uint64_t *pitch)
 {
     const auto &shape = context->GetDynamicInputShape(input, 0)->GetOriginShape();
@@ -47,36 +48,47 @@ ge::graphStatus ReadStrides(gert::TilingContext *context, size_t input, uint64_t
     const auto *strides = context->GetDynamicInputStride(input, 0);
     const bool dense = strides == nullptr || strides->GetDimNum() == 0;
     if (!dense && strides->GetDimNum() != rank) {
-        const std::string reason = "Expected representable non-negative element strides for " +
-            ActualShape(shape) + ", " + "got stride rank " + std::to_string(strides->GetDimNum());
+        const std::string reason = "Expected contiguous row-major (PCW, stride=1) strides for " +
+            ActualShape(shape) + ", got stride rank " + std::to_string(strides->GetDimNum());
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[input], reason.c_str());
         return ge::GRAPH_FAILED;
+    }
+    bool empty = false;
+    for (size_t i = 0; i < rank; ++i) {
+        if (shape.GetDim(i) == 0) {
+            empty = true;
+            break;
+        }
     }
     uint64_t next = 1;
     for (size_t n = rank; n > 0; --n) {
         const size_t i = n - 1;
-        if (!dense && strides->GetStride(i) < 0) {
-            const std::string reason = "Expected representable non-negative element strides for " +
-                ActualShape(shape) + ", " + "got " + std::to_string(strides->GetStride(i)) + " on axis " + std::to_string(i);
+        const int64_t dim = shape.GetDim(i);
+        const uint64_t size = std::max<int64_t>(1, dim);
+        if (!dense) {
+            const int64_t actual = strides->GetStride(i);
+            if (actual < 0) {
+                const std::string reason = "Expected non-negative contiguous strides for " +
+                    ActualShape(shape) + ", got " + std::to_string(actual) + " on axis " + std::to_string(i);
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[input], reason.c_str());
+                return ge::GRAPH_FAILED;
+            }
+            if (!empty && dim > 1 && static_cast<uint64_t>(actual) != next) {
+                const std::string reason = "Only contiguous row-major (PCW, stride=1) layout is supported for " +
+                    ActualShape(shape) + ", expected stride " + std::to_string(next) + " on axis " +
+                    std::to_string(i) + ", got " + std::to_string(actual);
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[input], reason.c_str());
+                return ge::GRAPH_FAILED;
+            }
+        }
+        pitch[i] = next;
+        if (next > std::numeric_limits<uint64_t>::max() / size) {
+            const std::string reason = "Expected representable contiguous strides for " +
+                ActualShape(shape) + ", dense stride overflows on axis " + std::to_string(i);
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[input], reason.c_str());
             return ge::GRAPH_FAILED;
         }
-        pitch[i] = dense ? next : static_cast<uint64_t>(strides->GetStride(i));
-        if (rank == PageRank && i == ColumnAxis && pitch[i] != 1) {
-            const std::string reason = "Expected last-axis stride 1, got " + std::to_string(pitch[i]);
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[input], reason.c_str());
-            return ge::GRAPH_FAILED;
-        }
-        const uint64_t size = std::max<int64_t>(1, shape.GetDim(i));
-        if (dense && next > std::numeric_limits<uint64_t>::max() / size) {
-            const std::string reason = "Expected representable non-negative element strides for " +
-                ActualShape(shape) + ", " + "dense stride overflows on axis " + std::to_string(i);
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), Names[input], reason.c_str());
-            return ge::GRAPH_FAILED;
-        }
-        if (dense) {
-            next *= size;
-        }
+        next *= size;
     }
     return ge::GRAPH_SUCCESS;
 }
@@ -186,9 +198,15 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     }
     const bool a5 = arch == NpuArch::DAV_3510;
     const uint64_t workCount = layers * requests;
-    const uint64_t groups = std::min<uint64_t>(a5 ? platform.GetCoreNumAiv() : platform.GetCoreNumAiv() / 2, workCount);
+    const uint64_t maxGroups = platform.GetCoreNumAiv() / 2;
+    const uint64_t headCount = static_cast<uint64_t>(heads);
+    const uint64_t totalUnits =
+        (!a5 && workCount < maxGroups && headCount > 1ULL && workCount <= UINT64_MAX / headCount)
+            ? (workCount * headCount)
+            : workCount;
+    const uint64_t groups = std::min<uint64_t>(maxGroups, totalUnits);
     if (groups == 0) {
-        const std::string reason = "Expected at least " + std::to_string(a5 ? 1 : 2) + " AIVs, got " +
+        const std::string reason = "Expected at least 2 AIVs, got " +
             std::to_string(platform.GetCoreNumAiv());
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "platform", reason.c_str());
         return ge::GRAPH_FAILED;
@@ -220,13 +238,17 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     tiling.channels = channels;
     tiling.history = history;
     tiling.cacheTokens = slots;
-    tiling.rowsPerAiv = a5 ? A5Rows : A2A3Rows;
+    tiling.rowsPerAiv = A5Rows;
     tiling.tokensPerSlot = a5 ? A5TokenTile : A2A3TokenTile;
     tiling.valueHeadsPerKeyHead = heads / keyHeads;
     tiling.alignMode = *align;
     tiling.nullBlockId = *sentinel;
+    uint64_t l2Bytes = 0;
+    platform.GetCoreMemSize(platform_ascendc::CoreMemType::L2, l2Bytes);
     if (a5) {
-        ConfigureA5StateIo(tiling, bf16);
+        ConfigureA5StateIo(tiling, bf16, l2Bytes);
+    } else {
+        tiling.canBypassStateL2 = ShouldBypassStateL2(tiling, bf16, l2Bytes) ? 1U : 0U;
     }
     for (size_t i = 0; i < PlanVectors; ++i) {
         if (CheckShape(context, StateIndicesInput + i, {requests}) != ge::GRAPH_SUCCESS ||
@@ -242,7 +264,7 @@ ge::graphStatus TileCommit(gert::TilingContext *context)
     }
     std::memcpy(raw->GetData(), &tiling, sizeof(tiling));
     raw->SetDataSize(sizeof(tiling));
-    const uint32_t launchedAivs = static_cast<uint32_t>(a5 ? groups : groups * 2);
+    const uint32_t launchedAivs = static_cast<uint32_t>(groups * 2);
     // 空缓存没有可重放的 token，生成的执行器无需系统工作区。
     const uint64_t systemBytes = slots == 0 ? 0 : platform.GetLibApiWorkSpaceSize();
     if (systemBytes > WorkspaceLimit) {
