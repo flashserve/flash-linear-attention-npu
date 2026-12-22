@@ -9,7 +9,7 @@ namespace Stream32 {
 using namespace AscendC;
 
 // 每个 AIV 独立准备一个 chunk/value head；Job 中的源指针已定位到该头首行。
-// UB [0,194560) 独占。双流的解由 FinishSolve 确认写完并发布。
+// UB [0,195584) 独占。双流的解由 FinishSolve 确认写完并发布。
 struct PrepareVec {
     static constexpr uint32_t GPad = 0, BPad = 1024, Prefix = 2048;
     static constexpr uint32_t G = 3072, Beta = 3200, ExpG = 3328;
@@ -29,12 +29,13 @@ struct PrepareVec {
     static constexpr uint32_t QFloat = KFloat + 32 * 128 * sizeof(float);
     static constexpr uint32_t QFactor = Broadcast;
     static constexpr uint32_t Columns = QFloat + 32 * 128 * sizeof(float);
-    static constexpr uint32_t UbBytes = Columns + 6 * 1024;
+    static constexpr uint32_t PairIndex = Columns + 6 * 1024;
+    static constexpr uint32_t UbBytes = PairIndex + 256 * sizeof(uint32_t);
     static_assert(G + 128 == Beta && Beta + 128 == ExpG && ExpG + 128 == Factor);
     static_assert(Factor + 128 == Residual && Residual + 128 == QFactor && QFactor + 128 <= TokenIndex);
     static_assert(Output + 1024 * sizeof(bfloat16_t) <= Kk);
     static_assert(GammaEye + 256 * sizeof(float) <= Strict);
-    static_assert(KFloat == 155648 && UbBytes == 194560);
+    static_assert(KFloat == 155648 && PairIndex == 194560 && UbBytes == 195584);
     static_assert(QG == 8192 && VB == 2 * QG && KRES == 3 * QG && GAMMA == 4 * QG);
     static_assert(FactorOut % 32 == 0);
     static_assert(Input + 32 * 128 * sizeof(bfloat16_t) <= Fp);
@@ -70,7 +71,7 @@ struct PrepareVec {
         WaitFlag<Event>(EVENT_ID0);
     }
 
-    __aicore__ inline void Init()
+    __aicore__ inline void Init(uint32_t heads = 0)
     {
         auto tokenIndex = Ub<int32_t>(TokenIndex, 32);
         CreateVecIndex(tokenIndex, int32_t{0}, 32);
@@ -92,6 +93,18 @@ struct PrepareVec {
         PipeBarrier<PIPE_V>();
         Adds(Ub<int32_t>(OddIndex, 32), tokenIndex, int32_t{4}, 32);
         PipeBarrier<PIPE_V>();
+        if (heads > 1 && heads < 128 / sizeof(float)) {
+            // 两列连续读时每行 8 项按偶、奇交替。只在初始化时计算索引。
+            auto steps = Ub<int32_t>(Fp, 32);
+            auto pairs = Ub<int32_t>(PairIndex, 256);
+            Muls(steps, Ub<int32_t>(GateRows, 32), static_cast<int32_t>(heads * sizeof(float)), 32);
+            PipeBarrier<PIPE_V>();
+            Brcb(pairs.template ReinterpretCast<float>(), steps.template ReinterpretCast<float>(), 4, {1, 8});
+            PipeBarrier<PIPE_V>();
+            uint64_t odd[2] = {0xaaaaaaaaaaaaaaaaULL, 0};
+            Adds(pairs, pairs, int32_t{4}, odd, 4, {1, 1, 8, 8});
+            PipeBarrier<PIPE_V>();
+        }
         // 每个主元下方的系数补到 8 行，直接供 Brcb 和 MulAddDst 消费。
         uint32_t first = 0;
         Fence<HardEvent::V_S>();
@@ -165,6 +178,28 @@ struct PrepareVec {
             }
         }
         Fence<HardEvent::MTE2_V>();
+    }
+
+    // 满块短行。每路只发一笔连续搬入，止于第 32 行的第二个相邻头。
+    __aicore__ inline void LoadShortPair(const Job &j)
+    {
+        constexpr uint32_t span = 4096;
+        static_assert(31 * 124 + 8 <= span && Fp + 2 * span <= Output);
+        const uint32_t lane = j.gateLane * sizeof(float);
+        auto gs = Ub<float>(Fp, 1024);
+        auto bs = Ub<float>(Fp + span, 1024);
+        const uint32_t bytes = static_cast<uint32_t>(j.gStride) * 31 * sizeof(float) + 8;
+        const DataCopyExtParams copy{1, bytes, 0, 0, 0};
+        const DataCopyPadExtParams<float> pad{false, 0, 0, 0.0f};
+        DataCopyPad(gs, Gm<float>(j.g - lane), copy, pad);
+        DataCopyPad(bs, Gm<float>(j.beta - lane), copy, pad);
+        Fence<HardEvent::MTE2_V>();
+        auto pairs = Ub<uint32_t>(PairIndex, 256);
+        Gather(Ub<float>(GPad, 256), gs, pairs, 0, 256);
+        Gather(Ub<float>(BPad, 256), bs, pairs, 0, 256);
+        PipeBarrier<PIPE_V>();
+        mateG = j.g - lane + (4 - lane);
+        mateBeta = j.beta - lane + (4 - lane);
     }
 
     // 两个独立的 FP32 门控列同一笔读入，行内其余六个位置填零。
@@ -358,8 +393,10 @@ struct PrepareVec {
         const bool dual = Pair && j.gateLane < 2;
         const bool retained = dual && hit && j.g == mateG && j.beta == mateBeta;
         if (!retained) {
-            if (dual) LoadGates(j);
-            else {
+            if (dual) {
+                if (j.gStride < 128 / sizeof(float)) LoadShortPair(j);
+                else LoadGates(j);
+            } else {
                 mateG = mateBeta = nullptr;
                 LoadScalar<Pair>(j.g, j.gStride, GPad, valid);
                 LoadScalar<true, true>(j.beta, j.betaStride, BPad, valid);

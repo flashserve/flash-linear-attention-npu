@@ -119,9 +119,8 @@ struct Plan {
         j.vStride = (mask & 4 ? uint64_t(hv) : 1) * 128;
         j.gStride = mask & 8 ? hv : 1;
         j.betaStride = mask & 16 ? hv : 1;
-        // 两路标量均按头连续且行距不小于 128 B，才尝试相邻列。
-        // 短行保留 LoadScalar 的连续包围读取，奇数头的末列仍按单头处理。
-        j.gateLane = (mask & 24U) == 24U && j.gStride >= 128 / sizeof(float) &&
+        // 相邻列必须同一行。短行满块连续读两列的包围区间，短行尾块回退单列。
+        j.gateLane = (mask & 24U) == 24U && (j.valid == 32 || j.gStride >= 128 / sizeof(float)) &&
                      j.gStride == j.betaStride && ratio > 1 && (h ^ 1U) < hv &&
                      hv - 2 <= UINT32_MAX / sizeof(float) ? (h & 1U) : 2U;
         j.outStride = uint64_t(hv) * 128;
@@ -298,7 +297,7 @@ struct Plan {
     }
     __aicore__ inline void ProcessPair(PrepareVec &kernel, uint32_t id)
     {
-        kernel.Init();
+        kernel.Init(hv);
         const uint32_t pairs = states / 2;
         const uint32_t cid = id % pairs;
         const uint32_t lane = id / pairs;
