@@ -314,12 +314,7 @@ public:
 private:
     __aicore__ static inline void PreloadGmLine(const __gm__ void *addr, int64_t byteOffset = 0)
     {
-#if !defined(ASCENDC_CPU_DEBUG)
         dc_preload(reinterpret_cast<__gm__ uint64_t *>(const_cast<__gm__ void *>(addr)), byteOffset);
-#else
-        (void)addr;
-        (void)byteOffset;
-#endif
     }
 
     __aicore__ inline void PreloadLayerPtrs(uint64_t layer) const
@@ -738,11 +733,9 @@ private:
                 LoadHead(item, 0, rowStart, liveSlot, inputSlot, primedHeads == 0U);
                 SetFlag<HardEvent::MTE2_V>(mte2ToV_[inputSlot]);
             }
-#if !defined(ASCENDC_CPU_DEBUG)
             if (primedHeads == 0U) {
                 ICachePreLoad(7);
             }
-#endif
             const uint64_t resolveHead = data_->heads > 2ULL ? (data_->heads - 2ULL) : (data_->heads - 1ULL);
             const uint64_t workLimit = useCompactSchedule_ ? groupWorkCount_ : activeWorkCount_;
             const uint64_t nextStep = useCompactSchedule_ ? (work + 1ULL) : (work + data_->groups);

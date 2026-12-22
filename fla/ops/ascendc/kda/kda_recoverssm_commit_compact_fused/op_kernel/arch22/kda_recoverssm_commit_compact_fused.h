@@ -35,10 +35,8 @@ public:
                                 GM_ADDR finalIndices, GM_ADDR boundaryCommit,
                                 GM_ADDR boundaryIndices, GM_ADDR boundaryLens)
     {
-#if !defined(ASCENDC_CPU_DEBUG)
         // 入口即流式预热整个 DirectCommit 热路径（~6KB，小于 14KB 预取窗口），与页表头冷读完全重叠。
         ICachePreLoad(7);
-#endif
         data_ = &tiling;
         boundaryCommit_ = reinterpret_cast<__gm__ const int32_t *>(boundaryCommit);
         stateIndices_ = reinterpret_cast<__gm__ const int32_t *>(stateIndices);
