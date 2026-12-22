@@ -103,40 +103,13 @@ ge::graphStatus CheckContiguousStrides(gert::TilingContext *context, size_t inpu
     return ge::GRAPH_SUCCESS;
 }
 
-// 判断是否为昇腾私有排布格式（与 CANN op::IsPrivateFormat 保持一致，避免 optiling 反向依赖 opapi）。
-bool IsPrivateFormat(ge::Format format)
-{
-    const auto primary = static_cast<ge::Format>(ge::GetPrimaryFormat(static_cast<int32_t>(format)));
-    switch (primary) {
-        case ge::FORMAT_NC1HWC0:
-        case ge::FORMAT_FRACTAL_Z:
-        case ge::FORMAT_NC1HWC0_C04:
-        case ge::FORMAT_FRACTAL_NZ:
-        case ge::FORMAT_NDC1HWC0:
-        case ge::FORMAT_FRACTAL_Z_3D:
-        case ge::FORMAT_FRACTAL_NZ_C0_16:
-        case ge::FORMAT_FRACTAL_NZ_C0_32:
-        case ge::FORMAT_FRACTAL_NZ_C0_2:
-        case ge::FORMAT_FRACTAL_NZ_C0_4:
-        case ge::FORMAT_FRACTAL_NZ_C0_8:
-            return true;
-        default:
-            return false;
-    }
-}
-
-// 校验张量的存储与原始格式均不是私有排布格式。
+// 校验张量存储格式不为私有分形格式 FORMAT_FRACTAL_NZ（与 recurrent_kda_tiling.cpp 保持一致）。
 ge::graphStatus CheckFormat(gert::TilingContext *context, const gert::CompileTimeTensorDesc *desc,
                             const std::string &paramName)
 {
-    const auto storageFormat = desc->GetStorageFormat();
-    const auto originFormat = desc->GetOriginFormat();
-    if (IsPrivateFormat(storageFormat) || IsPrivateFormat(originFormat)) {
+    if (desc->GetStorageFormat() == ge::FORMAT_FRACTAL_NZ) {
         OP_LOGE_FOR_INVALID_FORMAT_WITH_REASON(
-            context->GetNodeName(), paramName,
-            "storage=" + std::to_string(static_cast<int>(storageFormat)) +
-                ", origin=" + std::to_string(static_cast<int>(originFormat)),
-            "must use non-private plain format (e.g. FORMAT_ND)");
+            context->GetNodeName(), paramName, "FORMAT_FRACTAL_NZ", "expected a plain format");
         return ge::GRAPH_FAILED;
     }
     return ge::GRAPH_SUCCESS;
