@@ -103,7 +103,46 @@ ge::graphStatus CheckContiguousStrides(gert::TilingContext *context, size_t inpu
     return ge::GRAPH_SUCCESS;
 }
 
-// 统一校验单个动态 TensorList 的层数、层 0 与跨层描述符/dtype、维度秩与连续行优先步长。
+// 判断是否为昇腾私有排布格式（与 CANN op::IsPrivateFormat 保持一致，避免 optiling 反向依赖 opapi）。
+bool IsPrivateFormat(ge::Format format)
+{
+    const auto primary = static_cast<ge::Format>(ge::GetPrimaryFormat(static_cast<int32_t>(format)));
+    switch (primary) {
+        case ge::FORMAT_NC1HWC0:
+        case ge::FORMAT_FRACTAL_Z:
+        case ge::FORMAT_NC1HWC0_C04:
+        case ge::FORMAT_FRACTAL_NZ:
+        case ge::FORMAT_NDC1HWC0:
+        case ge::FORMAT_FRACTAL_Z_3D:
+        case ge::FORMAT_FRACTAL_NZ_C0_16:
+        case ge::FORMAT_FRACTAL_NZ_C0_32:
+        case ge::FORMAT_FRACTAL_NZ_C0_2:
+        case ge::FORMAT_FRACTAL_NZ_C0_4:
+        case ge::FORMAT_FRACTAL_NZ_C0_8:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// 校验张量的存储与原始格式均不是私有排布格式。
+ge::graphStatus CheckFormat(gert::TilingContext *context, const gert::CompileTimeTensorDesc *desc,
+                            const std::string &paramName)
+{
+    const auto storageFormat = desc->GetStorageFormat();
+    const auto originFormat = desc->GetOriginFormat();
+    if (IsPrivateFormat(storageFormat) || IsPrivateFormat(originFormat)) {
+        OP_LOGE_FOR_INVALID_FORMAT_WITH_REASON(
+            context->GetNodeName(), paramName,
+            "storage=" + std::to_string(static_cast<int>(storageFormat)) +
+                ", origin=" + std::to_string(static_cast<int>(originFormat)),
+            "must use non-private plain format (e.g. FORMAT_ND)");
+        return ge::GRAPH_FAILED;
+    }
+    return ge::GRAPH_SUCCESS;
+}
+
+// 统一校验单个动态 TensorList 的层数、层 0 与跨层描述符/dtype/格式、维度秩与连续行优先步长。
 ge::graphStatus CheckTensorList(gert::TilingContext *context, size_t group, uint64_t &layers, size_t expectedRank)
 {
     const auto *info = context->GetIrInputInstanceInfo(group);
@@ -131,6 +170,9 @@ ge::graphStatus CheckTensorList(gert::TilingContext *context, size_t group, uint
         OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), Names[group]);
         return ge::GRAPH_FAILED;
     }
+    if (CheckFormat(context, firstDesc, Names[group]) != ge::GRAPH_SUCCESS) {
+        return ge::GRAPH_FAILED;
+    }
     const auto firstType = firstDesc->GetDataType();
     const auto &rule = PageTypes[group];
     if (std::find(rule.types.begin(), rule.types.end(), firstType) == rule.types.end()) {
@@ -144,6 +186,9 @@ ge::graphStatus CheckTensorList(gert::TilingContext *context, size_t group, uint
         const std::string layerParam = std::string(Names[group]) + "[" + std::to_string(layer) + "]";
         if (!desc) {
             OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), layerParam);
+            return ge::GRAPH_FAILED;
+        }
+        if (CheckFormat(context, desc, layerParam) != ge::GRAPH_SUCCESS) {
             return ge::GRAPH_FAILED;
         }
         if (desc->GetDataType() != firstType) {
@@ -163,13 +208,16 @@ ge::graphStatus CheckTensorList(gert::TilingContext *context, size_t group, uint
     return CheckContiguousStrides(context, group);
 }
 
-// 统一校验单个一维请求向量的描述符、dtype、秩、长度与连续步长。
+// 统一校验单个一维请求向量的描述符、格式、dtype、秩、长度与连续步长。
 ge::graphStatus CheckRequestVector(gert::TilingContext *context, size_t input, int64_t expectedRequests)
 {
     const auto *shape = context->GetDynamicInputShape(input, 0);
     const auto *desc = context->GetDynamicInputDesc(input, 0);
     if (!shape || !desc) {
         OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), Names[input]);
+        return ge::GRAPH_FAILED;
+    }
+    if (CheckFormat(context, desc, Names[input]) != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
     const auto type = desc->GetDataType();
