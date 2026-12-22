@@ -59,8 +59,8 @@ Chunk64 固定使用 TilingKey 64、`blockDim = launchGroups` 和 `SetScheduleMo
 
 按 `[chainIdx % P][chunk & 15]` 寻址。每轮由共享同一 K 头的首条活跃链写入 Q/K，换轮前所有 AIV 通过 flag 13 同步。公开 A 独立写回。
 
-BNSD/NTD 且 `B * T * Hv <= 2^21` 时，Host 将 g/beta 转为 FP32 BHT。其余情况由 AIV 按 BTH 分块读取。
-ACLNN 申请量为 `max(96 MiB, 执行器实际需求)`，包含平台保留空间、环形缓冲和门控转换。非连续视图可能需要额外拷贝。
+g 和 beta 沿用三段式的 BTH → BHT 转换。两者均为 BF16 时保留原类型，在 UB 内转为 FP32，其余组合在 Host 侧统一为 FP32。按需将 g_cumsum 和 beta_eff 转回 BTH。
+ACLNN 按执行器实际需求申请 workspace。环形缓冲大小固定，门控转换的临时空间随 B × T × Hv 增长。
 
 ### Stage 1：Producer AIV，preprocess、inverse 与 QKMask
 
@@ -89,7 +89,7 @@ APrime = QKMask(QKT)                     // BF16 NZ, 共享 gate ratio 和 causa
 forward substitution 在 64-lane Vector 上分八组、每组八行完成；前面已算出的 X 行从 UB 读取。
 `L` 只在构造时 clamp，QKMask 使用的共享 ratio 不 clamp。内部 T 和公开 A 的存储地址独立。
 
-Producer 用向量比较和选择构造求逆所需的单位矩阵，保持与门控布局相对应的完整或压缩存储。
+Producer 用向量比较和选择构造 64 × 64 的 FP32 单位矩阵，供前代求解使用。
 Q/K 归一化交错执行相邻两行的归约、开方和除法，行内计算次序不变。
 Producer 将门控范围归约结果交给标量流水后，先发射 Q 归一化和 NZ 搬运，
 再读取范围并决定是否走 energy ratio 快速路径。QHat 导出需要额外的 V→MTE3

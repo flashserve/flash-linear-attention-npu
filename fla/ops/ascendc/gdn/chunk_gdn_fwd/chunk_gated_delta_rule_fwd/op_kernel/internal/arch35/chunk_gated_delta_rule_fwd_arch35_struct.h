@@ -39,10 +39,7 @@ struct FusedTilingData {
     uint32_t varlen;
     uint32_t hasALog;
     uint32_t hasDtBias;
-    uint8_t gateBth;
-    uint8_t sequenceMajor;
-    uint8_t gateBf16;
-    uint8_t betaBf16;
+    uint32_t sequenceMajor;
     uint32_t writeH;
     uint32_t useQkL2norm;
     uint32_t writeQHat;

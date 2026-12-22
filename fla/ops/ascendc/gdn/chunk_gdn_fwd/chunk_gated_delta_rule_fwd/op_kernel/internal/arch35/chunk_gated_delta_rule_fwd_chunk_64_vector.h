@@ -89,11 +89,10 @@ __aicore__ inline void StoreBf16Nz64(__ubuf__ bfloat16_t *nz, uint32_t row,
 }
 
 // Produce the diagonal on Vector so initialization needs no scalar UB stores.
-template <bool Compact>
 __aicore__ inline void InitInverseEye(LocalTensor<float> &eye)
 {
     __ubuf__ float *dst = reinterpret_cast<__ubuf__ float *>(eye.GetPhyAddr());
-    constexpr uint16_t rows = Compact ? 8 : kChunk;
+    constexpr uint16_t rows = kChunk;
     __VEC_SCOPE__
     {
         MaskReg all = CreateMask<float, MaskPattern::ALL>();
@@ -106,12 +105,7 @@ __aicore__ inline void InitInverseEye(LocalTensor<float> &eye)
             MaskReg diagonal;
             CompareScalar<int32_t, CMPMODE::EQ>(diagonal, lane, static_cast<int32_t>(row), all);
             Select(values, one, zero, diagonal);
-            if constexpr (Compact) {
-                StoreAlign(dst + row * 128, zero, all);
-                StoreAlign(dst + row * 128 + 64, values, all);
-            } else {
-                StoreAlign(dst + row * 64, values, all);
-            }
+            StoreAlign(dst + row * 64, values, all);
         }
     }
 }
@@ -135,6 +129,25 @@ __aicore__ inline void GenerateScanIndices(LocalTensor<uint32_t> &shift)
             StoreAlign(dst + static_cast<uint32_t>(stage) * 64,
                        (RegTensor<uint32_t> &)source, all);
         }
+    }
+}
+
+// A BHT tile fits in one FP32 register. Read all BF16 lanes before expanding in place.
+__aicore__ inline void ExpandGateBf16(LocalTensor<float> &g, LocalTensor<float> &beta)
+{
+    __ubuf__ float *gAddr = reinterpret_cast<__ubuf__ float *>(g.GetPhyAddr());
+    __ubuf__ float *bAddr = reinterpret_cast<__ubuf__ float *>(beta.GetPhyAddr());
+    __VEC_SCOPE__
+    {
+        MaskReg all = CreateMask<float, MaskPattern::ALL>();
+        RegTensor<bfloat16_t> gRaw, bRaw;
+        RegTensor<float> x, y;
+        LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(gRaw, reinterpret_cast<__ubuf__ bfloat16_t *>(gAddr));
+        LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(bRaw, reinterpret_cast<__ubuf__ bfloat16_t *>(bAddr));
+        Cast<float, bfloat16_t, kChunk64CastB16F32>(x, gRaw, all);
+        Cast<float, bfloat16_t, kChunk64CastB16F32>(y, bRaw, all);
+        StoreAlign(gAddr, x, all);
+        StoreAlign(bAddr, y, all);
     }
 }
 
@@ -396,7 +409,6 @@ __aicore__ inline void GateRatioVF(LocalTensor<float> &ratio,
 }
 
 // A=(I-L)^-1 for one complete 64x64 chunk.
-template <bool CompactEye>
 __aicore__ inline void Inverse64VF(LocalTensor<float> &kkt,
                                    LocalTensor<float> &lower,
                                    LocalTensor<float> &a,
@@ -447,14 +459,14 @@ __aicore__ inline void Inverse64VF(LocalTensor<float> &kkt,
             MaskReg all = CreateMask<float, MaskPattern::ALL>();
             RegTensor<float> y0, y1, y2, y3, y4, y5, y6, y7;
             RegTensor<float> previous, coefficient;
-            LoadAlign(y0, eyeAddr + (CompactEye ? 0 * 128 + 64 - base : (base + 0) * 64));
-            LoadAlign(y1, eyeAddr + (CompactEye ? 1 * 128 + 64 - base : (base + 1) * 64));
-            LoadAlign(y2, eyeAddr + (CompactEye ? 2 * 128 + 64 - base : (base + 2) * 64));
-            LoadAlign(y3, eyeAddr + (CompactEye ? 3 * 128 + 64 - base : (base + 3) * 64));
-            LoadAlign(y4, eyeAddr + (CompactEye ? 4 * 128 + 64 - base : (base + 4) * 64));
-            LoadAlign(y5, eyeAddr + (CompactEye ? 5 * 128 + 64 - base : (base + 5) * 64));
-            LoadAlign(y6, eyeAddr + (CompactEye ? 6 * 128 + 64 - base : (base + 6) * 64));
-            LoadAlign(y7, eyeAddr + (CompactEye ? 7 * 128 + 64 - base : (base + 7) * 64));
+            LoadAlign(y0, eyeAddr + (base + 0) * 64);
+            LoadAlign(y1, eyeAddr + (base + 1) * 64);
+            LoadAlign(y2, eyeAddr + (base + 2) * 64);
+            LoadAlign(y3, eyeAddr + (base + 3) * 64);
+            LoadAlign(y4, eyeAddr + (base + 4) * 64);
+            LoadAlign(y5, eyeAddr + (base + 5) * 64);
+            LoadAlign(y6, eyeAddr + (base + 6) * 64);
+            LoadAlign(y7, eyeAddr + (base + 7) * 64);
             for (uint16_t col = 0; col < base; ++col) {
                 LoadAlign(previous, x + static_cast<uint32_t>(col) * 64);
                 SPARSE_SOLVE_PREV(y0, 0)

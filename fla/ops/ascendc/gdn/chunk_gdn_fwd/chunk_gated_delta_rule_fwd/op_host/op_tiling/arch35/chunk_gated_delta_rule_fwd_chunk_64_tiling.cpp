@@ -84,7 +84,6 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *cont
     const int64_t batch = qs.GetDim(0);
     const auto *gateLayout = attrs->GetAttrPointer<int64_t>(4);
     const auto *qkvLayout = attrs->GetAttrPointer<int64_t>(5);
-    const bool bth = gateLayout != nullptr && *gateLayout == 1;
     const bool bsnd = qkvLayout != nullptr && *qkvLayout == 1;
     const int64_t hk = qs.GetDim(bsnd ? 2 : 1);
     const int64_t tokens = qs.GetDim(bsnd ? 1 : 2);
@@ -98,8 +97,8 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *cont
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(!SparseShape(context->GetOptionalInputShape(1), {batch, bsnd ? tokens : hk, bsnd ? hk : tokens, 128}) ||
                     !SparseShape(v, {batch, bsnd ? tokens : hv, bsnd ? hv : tokens, 128}) ||
-                    !SparseShape(context->GetOptionalInputShape(3), {batch, bth ? tokens : hv, bth ? hv : tokens}) ||
-                    !SparseShape(context->GetOptionalInputShape(5), {batch, bth ? tokens : hv, bth ? hv : tokens}),
+                    !SparseShape(context->GetOptionalInputShape(3), {batch, hv, tokens}) ||
+                    !SparseShape(context->GetOptionalInputShape(5), {batch, hv, tokens}),
                 OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
                     OP_NAME, "k,v,beta,rawG", "storage/origin shape mismatch",
                     "Sparse key64 input storage must match the selected QKV and gate layouts."),
@@ -112,22 +111,21 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *cont
                         "Sparse key64 requires BF16 q/k/v."),
                     return ge::GRAPH_FAILED);
     }
-    for (size_t index : {size_t(3), size_t(5)}) {
-        const auto *desc = context->GetOptionalInputDesc(index);
-        OP_CHECK_IF(desc == nullptr || (desc->GetDataType() != ge::DT_FLOAT &&
-                        (!bth || desc->GetDataType() != ge::DT_BF16)),
-                    OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
-                        OP_NAME, "beta,rawG", "invalid gate descriptor",
-                        "BHT requires FP32. BTH accepts FP32 or BF16."),
-                    return ge::GRAPH_FAILED);
-    }
+    const auto *beta = context->GetOptionalInputDesc(3);
+    const auto *rawG = context->GetOptionalInputDesc(5);
+    OP_CHECK_IF(beta == nullptr || rawG == nullptr || beta->GetDataType() != rawG->GetDataType() ||
+                    (beta->GetDataType() != ge::DT_FLOAT && beta->GetDataType() != ge::DT_BF16),
+                OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
+                    OP_NAME, "beta,rawG", "invalid gate descriptor",
+                    "BHT gates must have matching FP32 or BF16 dtypes."),
+                return ge::GRAPH_FAILED);
     const auto *oLayout = attrs->GetAttrPointer<int64_t>(6);
-    OP_CHECK_IF((gateLayout != nullptr && *gateLayout != 0 && !bth) || (bsnd && !bth) ||
+    OP_CHECK_IF((gateLayout != nullptr && *gateLayout != 0) ||
                     (qkvLayout != nullptr && *qkvLayout != 0 && !bsnd) ||
                     (oLayout != nullptr && *oLayout != 1),
                 OP_LOGE_FOR_INVALID_VALUES_WITH_REASON(
-                    OP_NAME, "qkvLayout,oLayout", "unsupported layout attribute",
-                    "Expected BNSD/BHT, BNSD/BTH or BSND/BTH inputs and BSND output."),
+                    OP_NAME, "rawGLayout,qkvLayout,oLayout", "unsupported layout attribute",
+                    "Expected BNSD/BHT or BSND/BHT inputs and BSND output."),
                 return ge::GRAPH_FAILED);
     const auto *cu = context->GetOptionalInputShape(8);
     const auto *indices = context->GetOptionalInputShape(9);
@@ -210,12 +208,12 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *cont
                     OP_NAME, "qHat,kHat,qRstd,kRstd", "storage/origin shape mismatch",
                     "Fused Q/K L2Norm outputs must match the requested BNSD/BHT shapes."),
                 return ge::GRAPH_FAILED);
-    OP_CHECK_IF(writeBetaEff && !SparseShapeTolerant(context->GetOutputShape(9), {batch, bth ? tokens : hv, bth ? hv : tokens}),
+    OP_CHECK_IF(writeBetaEff && !SparseShapeTolerant(context->GetOutputShape(9), {batch, hv, tokens}),
                 OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
                     OP_NAME, "betaEff", "storage/origin shape mismatch",
                     "Fused beta_eff output must have shape [B,Hv,T]."),
                 return ge::GRAPH_FAILED);
-    OP_CHECK_IF(writeGCumsum && !SparseShapeTolerant(context->GetOutputShape(2), {batch, bth ? tokens : hv, bth ? hv : tokens}),
+    OP_CHECK_IF(writeGCumsum && !SparseShapeTolerant(context->GetOutputShape(2), {batch, hv, tokens}),
                 OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
                     OP_NAME, "gCumsum", "storage/origin shape mismatch",
                     "Fused g_cumsum output must have shape [B,Hv,T]."),
@@ -271,10 +269,7 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk64(gert::TilingContext *cont
     td.varlen = varlen;
     td.hasALog = 0;
     td.hasDtBias = 0;
-    td.gateBth = bth;
     td.sequenceMajor = bsnd;
-    td.gateBf16 = context->GetOptionalInputDesc(5)->GetDataType() == ge::DT_BF16;
-    td.betaBf16 = context->GetOptionalInputDesc(3)->GetDataType() == ge::DT_BF16;
     const double *scale = attrs->GetAttrPointer<double>(2);
     td.scale = scale == nullptr ? 1.0f : static_cast<float>(*scale);
     const auto *initialDesc = context->GetOptionalInputDesc(7);
