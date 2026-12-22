@@ -41,14 +41,14 @@ Tensor 形式的查询入口为 `aclnnInnerFlashKdaFwdTensorGetWorkspaceSize`，
 ## 输出
 
 仅 `attn` 必选。下表中的 `P(H)` 在定长时为 `[B, H, S]`，在变长时为 `[H, T]`。
-`C` 在定长时为 `ceil(S / 64)`，在变长时为 `ceil(T / 64) + N`。
+`C` 在定长时为 `ceil(S / 32)`，在变长时为 `ceil(T / 32) + N`。
 
 | 输出 | 类型 | 形状 |
 | --- | --- | --- |
 | attn | BF16 | 见输入表 |
 | final_state | BF16 / FP32 | N, HV, D, D |
 | chunk_states | BF16 | 定长 [B, C, HV, D, D]，变长 [C, HV, D, D] |
-| aqk、akk | BF16 | P(HV) 后接 64 |
+| aqk、akk | BF16 | P(HV) 后接 32 |
 | w、u、qg、kg、v_new | BF16 | P(HV) 后接 D |
 | g_cumsum | FP32 | P(HV) 后接 D |
 | q_norm、k_norm | BF16 | 与 q 的逻辑形状相同 |
@@ -56,5 +56,5 @@ Tensor 形式的查询入口为 `aclnnInnerFlashKdaFwdTensorGetWorkspaceSize`，
 | beta_activated | FP32 | P(HV) |
 
 归一化结果和 L2 范数的倒数仅在开启 Q/K 归一化时可选。激活后的 beta 需要开启 sigmoid。
-`chunk_states` 保存块入口状态。变长序列 `i` 的首块索引为 `floor(cu_seqlens[i] / 64) + i`。
+`chunk_states` 保存块入口状态。变长序列 `i` 的首块索引为 `floor(cu_seqlens[i] / 32) + i`。
 只有有效 token 和有效块对应的区域会被写入，需要零填充时由调用方预先清零。

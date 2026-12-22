@@ -2,10 +2,16 @@
  * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * SPDX-License-Identifier: BSD-3-Clause
  *
- * AIC (Cube) stages for FlashKdaFwd (Atlas A2/A3, DAV_2201):
- *   S1: Intra-chunk lower-triangular Aqk & Akk_raw (4 diag 16x16 + 3 off-diag 16x{16,32,48})
- *   S3: L1-resident batched 4-block Neumann 16x16 + Block-Schur 64x64 + WY + Inter-chunk
- *   S5: State delta (kg^T @ v_new) + intra-chunk output (Aqk @ v_new)
+ * AIC (Cube) stages for Chunk-32 FlashKdaFwd (Atlas A2/A3, DAV_2201):
+ *   S1 (GateKey=0): Single fused 64x32x128 GEMM ([QScore; KScorePlus] @ KScoreMinus^T)
+ *   S1 (GateKey=1): 2-block 16x16 safe factorization (2 diag + 1 off-diag)
+ *   FwdH (SaveKey=0):
+ *     1. w = Akk @ kBg_neg   (L0C -> L1 NZ, zero GM; Akk is exact FP32-solved by AIV)
+ *     2. v_new = Akk @ vB + w @ H  (L0C fused -> L1 NZ, zero GM, eliminates S4)
+ *     3. o_inter = qg_scaled @ H   (reuses H in L0B)
+ *     4. deltaH = kg^T @ v_new     (FP32 -> GM, signals AIV immediately)
+ *     5. attn = o_inter + Aqk @ v_new (deferred strided BF16 GM store after PreFwdH)
+ *   FwdH (SaveKey=1): Unfused WY + Inter + S5 for full training cache export
  */
 #pragma once
 #include "../flash_kda_fwd_struct.h"
@@ -22,9 +28,6 @@ __aicore__ inline void SyncCube()
     AscendC::WaitFlag<Ev>(EVENT_ID7);
 }
 
-// DAV_2201 only. All call sites use one batch, BF16 inputs and FP32
-// accumulation. NZ stores convert to BF16 in L1. ND stores use contiguous
-// GM rows, no activation and the destination type's conversion mode.
 __aicore__ inline void IssueMad(AscendC::LocalTensor<float> out, AscendC::LocalTensor<bfloat16_t> a,
                                 AscendC::LocalTensor<bfloat16_t> b, const AscendC::MmadParams &p)
 {
@@ -95,11 +98,6 @@ __aicore__ inline void LoadL0B_NoTrans(AscendC::LocalTensor<bfloat16_t> dst, Asc
     }
 }
 
-__aicore__ inline uint32_t Nz64Off(uint32_t row0, uint32_t col0)
-{
-    return ((col0 / 16U) * 64U + row0) * 16U;
-}
-
 // For A[M, K] @ B[N, K]^T: src is NZ of [SrcRows, K] (dstNzC0Stride = SrcRows)
 template <uint32_t N, uint32_t K, uint32_t SrcRows = N>
 __aicore__ inline void LoadL0B_Trans(AscendC::LocalTensor<bfloat16_t> dst, AscendC::LocalTensor<bfloat16_t> src)
@@ -139,585 +137,819 @@ __aicore__ inline void CopyGmToL1Nz(AscendC::LocalTensor<bfloat16_t> dstL1, Asce
                                     1, Rows, Cols, 0, srcStride, Rows, 1, 0);
 }
 
-template <uint32_t Rows>
-__aicore__ inline void CopyGmSplitDToL1Nz(AscendC::LocalTensor<bfloat16_t> dstL1,
-                                          AscendC::GlobalTensor<bfloat16_t> srcGmBase, uint32_t rowOffset,
-                                          uint32_t totalRows)
-{
-    CopyGmToL1Nz<Rows, 64>(dstL1[0], srcGmBase[rowOffset * 64U], 64);
-    CopyGmToL1Nz<Rows, 64>(dstL1[Rows * 64U], srcGmBase[(totalRows + rowOffset) * 64U], 64);
-}
-
 class FlashKdaFwdCube {
 public:
     __aicore__ inline void Init(AscendC::TPipe &pipe)
     {
-        // L1: 320 KiB total (out of 512 KiB)
-        //   [0, 32) KiB    : l1H        [128, 128] BF16 NZ
-        //   [32, 48) KiB   : l1A0       (16 KiB: qg / kg / S1-q)
-        //   [48, 64) KiB   : l1A1       (16 KiB: aqk / S1-k)
-        //   [64, 80) KiB   : l1B0       (16 KiB: kBg / vNew / S1-kOff)
-        //   [80, 96) KiB   : l1B1       (16 KiB: vB)
-        //   [128, 136) KiB : l1AkkStage [64, 64] BF16 NZ
-        //   [136, 144) KiB : l1AkkFull  [64, 64] BF16 NZ
-        //   [144, 160) KiB : l1W        [64, 128] BF16 NZ
-        //   [160, 176) KiB : l1Scratch  (16 KiB: 32 x 512B batched Neumann / Schur tmp)
-        //   [176, 177) KiB : l1Eye      [16, 16] BF16 NZ (loaded once per core)
-        // One ND matrix per copy for both contiguous and split-D loads.
+        // L1: 448 KiB double-buffered (out of 512 KiB)
+        //   Bank 0 [0, 168) KiB    : Stream 0/1 FwdH (84 KiB each: H:32, Akk:2, Aqk:2, Kbg:8, Vb:8, Kg:8, Qg:8, W:8,
+        //   Vn:8) Shared [168, 216) KiB  : S1 Score buffers (24 KiB x 2 streams for GateKey=0, or 36 KiB for GateKey=1)
+        //   Bank 1 [256, 424) KiB  : Stream 0/1 FwdH second L1 bank for MTE2 preloading
+        // L0C: 128 KiB (32768 floats, full DAV_2201 L0C)
+        //   [0, 16384)     : deltaH [128, 128] FP32 (64 KiB) / w [32, 128] FP32 / S1 preloaded [8192..12288)
+        //   [16384, 24576) : u / v_new [32, 128] FP32 (16 KiB x 2 streams)
+        //   [24576, 32768) : attn [32, 128] FP32 (16 KiB x 2 streams) / S1 prologue [28672..32768)
         set_nd_para(1ULL);
-        // Stream 1 H, qg and W occupy [256,288), [288,304), [304,320) KiB.
-        // H and qg remain disjoint from S1 until the second qgH completes.
-        pipe.InitBuffer(l1Buf_, 320 * kKiB);
+        pipe.InitBuffer(l1Buf_, 448 * kKiB);
         pipe.InitBuffer(l0aBuf_, 32 * kKiB);
         pipe.InitBuffer(l0bBuf_, 32 * kKiB);
-        pipe.InitBuffer(l0cBuf_, 64 * kKiB);
+        pipe.InitBuffer(l0cBuf_, 128 * kKiB);
 
         l1_ = l1Buf_.Get<bfloat16_t>();
         l0a_ = l0aBuf_.Get<bfloat16_t>();
         l0b_ = l0bBuf_.Get<bfloat16_t>();
         l0c_ = l0cBuf_.Get<float>();
-        eyeLoaded_ = false;
     }
 
-    // S1: Intra-chunk lower-triangular Aqk & Akk_raw (FP32)
-    // V17: Coalesced 64/48-row L1 loads + diag/off-diag MTE2 overlap + ZERO FIX_M stalls via disjoint L0C
-    __aicore__ inline void RunS1_IntraScores(GM_ADDR slotBase)
+    // S1 (GateKey == 0): Fused 64x32x128 Score GEMM for 1 or 2 streams with 2-deep MTE2 overlap.
+    // Produces [Aqk_raw[32,32]; Akk_raw[32,32]] contiguously at kWsScoreF32Off.
+    __aicore__ inline void RunS1_Fused32(GM_ADDR slot0, GM_ADDR slot1, bool isDual)
+    {
+        auto l1A0 = l1_[168 * kKiB / 2]; // [64, 128] = 16 KiB
+        auto l1B0 = l1_[184 * kKiB / 2]; // [32, 128] =  8 KiB
+        auto l1A1 = l1_[192 * kKiB / 2]; // [64, 128] = 16 KiB
+        auto l1B1 = l1_[208 * kKiB / 2]; // [32, 128] =  8 KiB
+
+        AscendC::GlobalTensor<bfloat16_t> qk0, km0;
+        AscendC::GlobalTensor<float> out0;
+        qk0.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slot0 + kWsQScoreOff));
+        km0.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slot0 + kWsKScoreMinusOff));
+        out0.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(slot0 + kWsScoreF32Off));
+
+        SyncCube<AscendC::HardEvent::MTE1_MTE2>();
+        CopyGmToL1Nz<64, 128>(l1A0, qk0, kHeadDim);
+        CopyGmToL1Nz<32, 128>(l1B0, km0, kHeadDim);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID4);
+
+        if (isDual) {
+            AscendC::GlobalTensor<bfloat16_t> qk1, km1;
+            qk1.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slot1 + kWsQScoreOff));
+            km1.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slot1 + kWsKScoreMinusOff));
+            CopyGmToL1Nz<64, 128>(l1A1, qk1, kHeadDim);
+            CopyGmToL1Nz<32, 128>(l1B1, km1, kHeadDim);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID5);
+        }
+
+        AscendC::MmadParams mm{};
+        mm.m = 64;
+        mm.n = 32;
+        mm.k = 128;
+        mm.cmatrixInitVal = true;
+        auto fix = AscendC::FixpipeParamsV220(32, 64, 64, 32, false);
+        fix.quantPre = QuantMode_t::NoQuant;
+
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID4);
+        SyncCube<AscendC::HardEvent::M_MTE1>();
+        LoadL0A_NoTrans<64, 128>(l0a_, l1A0);
+        LoadL0B_Trans<32, 128>(l0b_, l1B0);
+        SyncCube<AscendC::HardEvent::MTE1_M>();
+        SyncCube<AscendC::HardEvent::FIX_M>();
+        IssueMad(l0c_[28672], l0a_, l0b_, mm);
+        SyncCube<AscendC::HardEvent::M_FIX>();
+        StoreNd<float>(out0, l0c_[28672], fix);
+
+        if (isDual) {
+            AscendC::GlobalTensor<float> out1;
+            out1.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(slot1 + kWsScoreF32Off));
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID5);
+            SyncCube<AscendC::HardEvent::M_MTE1>();
+            LoadL0A_NoTrans<64, 128>(l0a_, l1A1);
+            LoadL0B_Trans<32, 128>(l0b_, l1B1);
+            SyncCube<AscendC::HardEvent::MTE1_M>();
+            IssueMad(l0c_[30720], l0a_, l0b_, mm);
+            SyncCube<AscendC::HardEvent::M_FIX>();
+            StoreNd<float>(out1, l0c_[30720], fix);
+        }
+    }
+
+    // S1 (GateKey == 0) fast path: consumes MTE2-preloaded l1_[168..216) (EVENT_ID4/5) and uses free l0c_[8192..12288)
+    // (100% disjoint from FwdH_Core's gDh1_bot [0..8192) and gAttn0/1 [24576..32768) -> ZERO FIX_M stall!).
+    __aicore__ inline void RunS1_Fused32_Preloaded(GM_ADDR slot0, GM_ADDR slot1, bool isDual)
+    {
+        auto l1A0 = l1_[168 * kKiB / 2];
+        auto l1B0 = l1_[184 * kKiB / 2];
+        auto l1A1 = l1_[192 * kKiB / 2];
+        auto l1B1 = l1_[208 * kKiB / 2];
+
+        AscendC::GlobalTensor<float> out0;
+        out0.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(slot0 + kWsScoreF32Off));
+
+        AscendC::MmadParams mm{};
+        mm.m = 64;
+        mm.n = 32;
+        mm.k = 128;
+        mm.cmatrixInitVal = true;
+        auto fix = AscendC::FixpipeParamsV220(32, 64, 64, 32, false);
+        fix.quantPre = QuantMode_t::NoQuant;
+
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID4);
+        SyncCube<AscendC::HardEvent::M_MTE1>();
+        LoadL0A_NoTrans<64, 128>(l0a_, l1A0);
+        LoadL0B_Trans<32, 128>(l0b_, l1B0);
+        SyncCube<AscendC::HardEvent::MTE1_M>();
+        IssueMad(l0c_[8192], l0a_, l0b_, mm);
+        SyncCube<AscendC::HardEvent::M_FIX>();
+        StoreNd<float>(out0, l0c_[8192], fix);
+
+        if (isDual) {
+            AscendC::GlobalTensor<float> out1;
+            out1.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(slot1 + kWsScoreF32Off));
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID5);
+            SyncCube<AscendC::HardEvent::M_MTE1>();
+            LoadL0A_NoTrans<64, 128>(l0a_, l1A1);
+            LoadL0B_Trans<32, 128>(l0b_, l1B1);
+            SyncCube<AscendC::HardEvent::MTE1_M>();
+            IssueMad(l0c_[10240], l0a_, l0b_, mm);
+            SyncCube<AscendC::HardEvent::M_FIX>();
+            StoreNd<float>(out1, l0c_[10240], fix);
+        }
+    }
+
+    // S1 (GateKey == 1): 2-block 16x16 safe factorization (2 diag + 1 off-diag) for unbounded gates.
+    __aicore__ inline void RunS1_Block16(GM_ADDR slotBase)
     {
         AscendC::GlobalTensor<bfloat16_t> qDiag, kDiagL, kDiagR, qTop, kTop, kOff;
-        AscendC::GlobalTensor<float> aqkOut, akkOut;
-        qDiag.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsQDiagOff));
-        kDiagL.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsKDiagLOff));
-        kDiagR.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsKDiagROff));
+        AscendC::GlobalTensor<float> scoreOut;
+        qDiag.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsQScoreOff));
+        kDiagL.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsKScorePlusOff));
+        kDiagR.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsKScoreMinusOff));
         qTop.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsQTopOff));
         kTop.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsKTopOff));
         kOff.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsKOffOff));
-        aqkOut.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(slotBase + kWsAqkF32Off));
-        akkOut.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(slotBase + kWsAkkRawF32Off));
+        scoreOut.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(slotBase + kWsScoreF32Off));
 
-        // Disjoint L1 regions: diag [32..80) KiB (48 KiB), off-diag [180..228) KiB (48 KiB)
-        auto l1QDiag = l1_[32 * kKiB / 2];   // [64, 128] = 16 KiB
-        auto l1KDiagL = l1_[48 * kKiB / 2];  // [64, 128] = 16 KiB
-        auto l1KDiagR = l1_[64 * kKiB / 2];  // [64, 128] = 16 KiB
-        auto l1QTop = l1_[180 * kKiB / 2];   // [48, 128] = 12 KiB
-        auto l1KTop = l1_[192 * kKiB / 2];   // [48, 128] = 12 KiB
-        auto l1KOff16 = l1_[204 * kKiB / 2]; // [16, 128] =  4 KiB
-        auto l1KOff32 = l1_[208 * kKiB / 2]; // [32, 128] =  8 KiB
-        auto l1KOff48 = l1_[216 * kKiB / 2]; // [48, 128] = 12 KiB
-
-        static constexpr uint32_t kDiagPackedOff[4] = {0U * 256U, 2U * 256U, 5U * 256U, 9U * 256U};
-        SyncCube<AscendC::HardEvent::MTE1_MTE2>();
-        SyncCube<AscendC::HardEvent::M_MTE1>();
-        SyncCube<AscendC::HardEvent::FIX_M>();
-
-        // Load the four diagonal tiles in six Nd2Nz transfers.
-        CopyGmSplitDToL1Nz<64>(l1KDiagR, kDiagR, 0U, kChunk);
-        CopyGmSplitDToL1Nz<64>(l1QDiag, qDiag, 0U, kChunk);
-        CopyGmSplitDToL1Nz<64>(l1KDiagL, kDiagL, 0U, kChunk);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID6);
-
-        // Batch 2: Prefetch ALL 3 off-diag strips IN PARALLEL with diag MTE1+M+FIX
-        CopyGmSplitDToL1Nz<48>(l1QTop, qTop, 16U, kChunk);
-        CopyGmSplitDToL1Nz<48>(l1KTop, kTop, 16U, kChunk);
-        CopyGmSplitDToL1Nz<16>(l1KOff16, kOff, 0U, 96U);
-        CopyGmSplitDToL1Nz<32>(l1KOff32, kOff, 16U, 96U);
-        CopyGmSplitDToL1Nz<48>(l1KOff48, kOff, 48U, 96U);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID7);
-
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID6);
-        AscendC::MmadParams mmDiag{};
-        mmDiag.m = 16;
-        mmDiag.n = 16;
-        mmDiag.k = 128;
-        mmDiag.cmatrixInitVal = true;
-        auto fixDiag = AscendC::FixpipeParamsV220(16, 16, 16, 16, false);
-        fixDiag.quantPre = QuantMode_t::NoQuant;
-
-        // 4 diagonal blocks -> disjoint L0C [0..2048 floats), ZERO FIX_M stalls
-        for (uint32_t b = 0; b < 4U; ++b) {
-            const uint32_t dstOff = kDiagPackedOff[b];
-            const uint32_t cBase = b * 512U;
-            LoadL0B_Trans<16, 128, 64>(l0b_, l1KDiagR[b * 256U]);
-            LoadL0A_NoTrans<16, 128, 64>(l0a_[0], l1QDiag[b * 256U]);
-            LoadL0A_NoTrans<16, 128, 64>(l0a_[2048], l1KDiagL[b * 256U]);
-            SyncCube<AscendC::HardEvent::MTE1_M>();
-            IssueMad(l0c_[cBase], l0a_[0], l0b_, mmDiag);
-            IssueMad(l0c_[cBase + 256U], l0a_[2048], l0b_, mmDiag);
-            SyncCube<AscendC::HardEvent::M_FIX>();
-            StoreNd<float>(aqkOut[dstOff], l0c_[cBase], fixDiag);
-            StoreNd<float>(akkOut[dstOff], l0c_[cBase + 256U], fixDiag);
-            SyncCube<AscendC::HardEvent::M_MTE1>();
-        }
-
-        // Use the prefetched strips in a disjoint L0C region [2048, 5120).
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID7);
-        RunOffDiagStripL1<16>(aqkOut[1U * 256U], akkOut[1U * 256U], l1QTop[0U * 256U], l1KTop[0U * 256U], l1KOff16,
-                              2048U);
-        RunOffDiagStripL1<32>(aqkOut[3U * 256U], akkOut[3U * 256U], l1QTop[1U * 256U], l1KTop[1U * 256U], l1KOff32,
-                              2560U);
-        RunOffDiagStripL1<48>(aqkOut[6U * 256U], akkOut[6U * 256U], l1QTop[2U * 256U], l1KTop[2U * 256U], l1KOff48,
-                              3584U);
-    }
-
-    // Pass 1 S3_WY: H-independent Neumann 16x16 + Block-Schur 64x64 + w = Akk@k_bg + u = Akk@v_b
-    template <uint32_t SaveKey>
-    __aicore__ inline void RunS3_WyOnly(GM_ADDR slotBase, GM_ADDR eyeBase)
-    {
-        AscendC::GlobalTensor<bfloat16_t> akkStage, akkFull, kBg, vB, wOut;
-        AscendC::GlobalTensor<float> uOut;
-        akkStage.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsAkkStageBf16Off));
-        akkFull.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsAkkBf16Off));
-        kBg.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsKbgOff));
-        vB.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsVbOff));
-        wOut.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsWBf16Off));
-        uOut.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(slotBase + kWsUF32Off));
-
-        auto l1Kbg = l1_[64 * kKiB / 2];
-        auto l1Vb = l1_[80 * kKiB / 2];
-        auto l1AkkStage = l1_[128 * kKiB / 2];
-        auto l1AkkFull = l1_[136 * kKiB / 2];
-        auto l1Scratch = l1_[160 * kKiB / 2];
-        auto l1Eye = l1_[176 * kKiB / 2];
+        auto l1QDiag = l1_[168 * kKiB / 2];  // [32, 128] = 8 KiB
+        auto l1KDiagL = l1_[176 * kKiB / 2]; // [32, 128] = 8 KiB
+        auto l1KDiagR = l1_[184 * kKiB / 2]; // [32, 128] = 8 KiB
+        auto l1QTop = l1_[192 * kKiB / 2];   // [16, 128] = 4 KiB
+        auto l1KTop = l1_[196 * kKiB / 2];   // [16, 128] = 4 KiB
+        auto l1KOff = l1_[200 * kKiB / 2];   // [16, 128] = 4 KiB
 
         SyncCube<AscendC::HardEvent::MTE1_MTE2>();
-        SyncCube<AscendC::HardEvent::M_MTE1>();
-        if (!eyeLoaded_) {
-            AscendC::GlobalTensor<bfloat16_t> eye16Gm;
-            eye16Gm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(eyeBase + kWsEye16Off));
-            CopyGmToL1Nz<16, 16>(l1Eye, eye16Gm, 16);
-            eyeLoaded_ = true;
-        }
-        // Load akkStage[64,64] FIRST so Neumann can start immediately, then prefetch kBg & vB
-        CopyGmToL1Nz<64, 64>(l1AkkStage, akkStage, kChunk);
-        CopyGmToL1Nz<64, 64>(l1AkkFull, akkStage, kChunk);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID6);
-        CopyGmSplitDToL1Nz<64>(l1Kbg, kBg, 0U, kChunk);
-        CopyGmSplitDToL1Nz<64>(l1Vb, vB, 0U, kChunk);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID7);
+        CopyGmToL1Nz<32, 128>(l1QDiag, qDiag, kHeadDim);
+        CopyGmToL1Nz<32, 128>(l1KDiagL, kDiagL, kHeadDim);
+        CopyGmToL1Nz<32, 128>(l1KDiagR, kDiagR, kHeadDim);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID4);
+        CopyGmToL1Nz<16, 128>(l1QTop, qTop, kHeadDim);
+        CopyGmToL1Nz<16, 128>(l1KTop, kTop, kHeadDim);
+        CopyGmToL1Nz<16, 128>(l1KOff, kOff, kHeadDim);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID5);
 
-        // Wait ONLY for akkStage (EVENT_ID6) to start Neumann
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID6);
-
-        // --- 1a. Batched 4-Block Exact 16x16 Diagonal Inversion in L1 (Neumann Doubling) ---
-        //     l1Scratch layout (32 x 512B = 16 KiB):
-        //       [0..3]: tImL, [4..7]: tL2, [8..11]: tP2, [12..15]: tL4,
-        //       [16..19]: tP4, [20..23]: tP8, [24..27]: tT1, [28..31]: tT2
         AscendC::MmadParams mm16{};
         mm16.m = 16;
         mm16.n = 16;
-        mm16.k = 16;
-        auto fix16L1 = AscendC::FixpipeParamsV220(16, 16, 16, 16, false);
-        fix16L1.quantPre = QuantMode_t::F322BF16;
-        auto fix16Full = AscendC::FixpipeParamsV220(16, 16, 16, 64, false);
-        fix16Full.quantPre = QuantMode_t::F322BF16;
-
-        // Step 1: tImL[b] = I + M[b], keep l1Eye in l0a_[0] & l0b_[0], M[b] in l0b_[(1+b)*256] & l0a_[(1+b)*256]
-        LoadL0A_NoTrans<16, 16, 16>(l0a_[0], l1Eye);
-        LoadL0B_NoTrans<16, 16, 16>(l0b_[0], l1Eye);
-        for (uint32_t b = 0; b < 4U; ++b) {
-            auto mBlk = l1AkkStage[Nz64Off(b * 16U, b * 16U)];
-            LoadL0A_NoTrans<16, 16, 64>(l0a_[(1U + b) * 256U], mBlk);
-            LoadL0B_NoTrans<16, 16, 64>(l0b_[(1U + b) * 256U], mBlk);
-        }
-        SyncCube<AscendC::HardEvent::MTE1_M>();
-        SyncCube<AscendC::HardEvent::FIX_M>();
+        mm16.k = 128;
         mm16.cmatrixInitVal = true;
-        for (uint32_t b = 0; b < 4U; ++b) {
-            IssueMad(l0c_[b * 256U], l0a_[0], l0b_[0], mm16);
-        }
-        AscendC::PipeBarrier<PIPE_M>();
-        mm16.cmatrixInitVal = false;
-        for (uint32_t b = 0; b < 4U; ++b) {
-            IssueMad(l0c_[b * 256U], l0a_[0], l0b_[(1U + b) * 256U], mm16);
-        }
-        SyncCube<AscendC::HardEvent::M_FIX>();
-        for (uint32_t b = 0; b < 4U; ++b) {
-            StoreNz(l1Scratch[(0U + b) * 256U], l0c_[b * 256U], fix16L1);
+        auto fix16 = AscendC::FixpipeParamsV220(16, 16, 16, 32, false);
+        fix16.quantPre = QuantMode_t::NoQuant;
+
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID4);
+        SyncCube<AscendC::HardEvent::FIX_M>();
+        for (uint32_t b = 0; b < 2U; ++b) {
+            const uint32_t cBase = 28672U + b * 512U;
+            const uint32_t dstOff = b * (16U * 32U + 16U);
+            SyncCube<AscendC::HardEvent::M_MTE1>();
+            LoadL0B_Trans<16, 128, 32>(l0b_, l1KDiagR[b * 256U]);
+            LoadL0A_NoTrans<16, 128, 32>(l0a_[0], l1QDiag[b * 256U]);
+            LoadL0A_NoTrans<16, 128, 32>(l0a_[2048], l1KDiagL[b * 256U]);
+            SyncCube<AscendC::HardEvent::MTE1_M>();
+            IssueMad(l0c_[cBase], l0a_[0], l0b_, mm16);
+            IssueMad(l0c_[cBase + 256U], l0a_[2048], l0b_, mm16);
+            SyncCube<AscendC::HardEvent::M_FIX>();
+            StoreNd<float>(scoreOut[dstOff], l0c_[cBase], fix16);
+            StoreNd<float>(scoreOut[1024U + dstOff], l0c_[cBase + 256U], fix16);
         }
 
-        // Step 2: tL2[b] = M[b]^2, tP2[b] = I + M[b]^2 (M[b] is in l0a_ and l0b_)
-        SyncCube<AscendC::HardEvent::FIX_M>();
-        mm16.cmatrixInitVal = true;
-        for (uint32_t b = 0; b < 4U; ++b) {
-            IssueMad(l0c_[b * 256U], l0a_[(1U + b) * 256U], l0b_[(1U + b) * 256U], mm16);
-        }
-        SyncCube<AscendC::HardEvent::M_FIX>();
-        for (uint32_t b = 0; b < 4U; ++b) {
-            StoreNz(l1Scratch[(4U + b) * 256U], l0c_[b * 256U], fix16L1);
-        }
-        SyncCube<AscendC::HardEvent::FIX_M>();
-        mm16.cmatrixInitVal = false;
-        for (uint32_t b = 0; b < 4U; ++b) {
-            IssueMad(l0c_[b * 256U], l0a_[0], l0b_[0], mm16);
-        }
-        SyncCube<AscendC::HardEvent::M_FIX>();
-        for (uint32_t b = 0; b < 4U; ++b) {
-            StoreNz(l1Scratch[(8U + b) * 256U], l0c_[b * 256U], fix16L1);
-        }
-
-        // Step 3: tL4[b] = tL2[b]^2, tP4[b] = I + tL2[b]^2
-        SyncCube<AscendC::HardEvent::FIX_MTE1>();
+        // Single off-diagonal 16x16 block (1, 0) -> rows 16..31, cols 0..15
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID5);
         SyncCube<AscendC::HardEvent::M_MTE1>();
-        for (uint32_t b = 0; b < 4U; ++b) {
-            LoadL0A_NoTrans<16, 16, 16>(l0a_[(1U + b) * 256U], l1Scratch[(4U + b) * 256U]);
-            LoadL0B_NoTrans<16, 16, 16>(l0b_[(1U + b) * 256U], l1Scratch[(4U + b) * 256U]);
-        }
+        LoadL0B_Trans<16, 128>(l0b_, l1KOff);
+        LoadL0A_NoTrans<16, 128>(l0a_[0], l1QTop);
+        LoadL0A_NoTrans<16, 128>(l0a_[2048], l1KTop);
         SyncCube<AscendC::HardEvent::MTE1_M>();
-        SyncCube<AscendC::HardEvent::FIX_M>();
-        mm16.cmatrixInitVal = true;
-        for (uint32_t b = 0; b < 4U; ++b) {
-            IssueMad(l0c_[b * 256U], l0a_[(1U + b) * 256U], l0b_[(1U + b) * 256U], mm16);
-        }
+        IssueMad(l0c_[29696U], l0a_[0], l0b_, mm16);
+        IssueMad(l0c_[29952U], l0a_[2048], l0b_, mm16);
         SyncCube<AscendC::HardEvent::M_FIX>();
-        for (uint32_t b = 0; b < 4U; ++b) {
-            StoreNz(l1Scratch[(12U + b) * 256U], l0c_[b * 256U], fix16L1);
-        }
-        SyncCube<AscendC::HardEvent::FIX_M>();
-        mm16.cmatrixInitVal = false;
-        for (uint32_t b = 0; b < 4U; ++b) {
-            IssueMad(l0c_[b * 256U], l0a_[0], l0b_[0], mm16);
-        }
-        SyncCube<AscendC::HardEvent::M_FIX>();
-        for (uint32_t b = 0; b < 4U; ++b) {
-            StoreNz(l1Scratch[(16U + b) * 256U], l0c_[b * 256U], fix16L1);
-        }
-
-        // Step 4: tP8[b] = I + tL4[b]^2
-        SyncCube<AscendC::HardEvent::FIX_MTE1>();
-        SyncCube<AscendC::HardEvent::M_MTE1>();
-        for (uint32_t b = 0; b < 4U; ++b) {
-            LoadL0A_NoTrans<16, 16, 16>(l0a_[(1U + b) * 256U], l1Scratch[(12U + b) * 256U]);
-            LoadL0B_NoTrans<16, 16, 16>(l0b_[(1U + b) * 256U], l1Scratch[(12U + b) * 256U]);
-        }
-        SyncCube<AscendC::HardEvent::MTE1_M>();
-        SyncCube<AscendC::HardEvent::FIX_M>();
-        mm16.cmatrixInitVal = true;
-        for (uint32_t b = 0; b < 4U; ++b) {
-            IssueMad(l0c_[b * 256U], l0a_[0], l0b_[0], mm16);
-        }
-        AscendC::PipeBarrier<PIPE_M>();
-        mm16.cmatrixInitVal = false;
-        for (uint32_t b = 0; b < 4U; ++b) {
-            IssueMad(l0c_[b * 256U], l0a_[(1U + b) * 256U], l0b_[(1U + b) * 256U], mm16);
-        }
-        SyncCube<AscendC::HardEvent::M_FIX>();
-        for (uint32_t b = 0; b < 4U; ++b) {
-            StoreNz(l1Scratch[(20U + b) * 256U], l0c_[b * 256U], fix16L1);
-        }
-
-        // Step 5: ALL 8 products in ONE batch: tT1[0..3] = tImL @ tP2, tT2[0..3] = tP4 @ tP8
-        SyncCube<AscendC::HardEvent::FIX_MTE1>();
-        SyncCube<AscendC::HardEvent::M_MTE1>();
-        for (uint32_t b = 0; b < 4U; ++b) {
-            LoadL0A_NoTrans<16, 16, 16>(l0a_[b * 256U], l1Scratch[(0U + b) * 256U]);
-            LoadL0B_NoTrans<16, 16, 16>(l0b_[b * 256U], l1Scratch[(8U + b) * 256U]);
-            LoadL0A_NoTrans<16, 16, 16>(l0a_[(4U + b) * 256U], l1Scratch[(16U + b) * 256U]);
-            LoadL0B_NoTrans<16, 16, 16>(l0b_[(4U + b) * 256U], l1Scratch[(20U + b) * 256U]);
-        }
-        SyncCube<AscendC::HardEvent::MTE1_M>();
-        SyncCube<AscendC::HardEvent::FIX_M>();
-        mm16.cmatrixInitVal = true;
-        for (uint32_t i = 0; i < 8U; ++i) {
-            IssueMad(l0c_[i * 256U], l0a_[i * 256U], l0b_[i * 256U], mm16);
-        }
-        SyncCube<AscendC::HardEvent::M_FIX>();
-        for (uint32_t b = 0; b < 4U; ++b) {
-            StoreNz(l1Scratch[(24U + b) * 256U], l0c_[b * 256U], fix16L1);
-            StoreNz(l1Scratch[(28U + b) * 256U], l0c_[(4U + b) * 256U], fix16L1);
-        }
-
-        // Step 6: A_diag[b] = tT1[b] @ tT2[b] -> directly into l1AkkFull[b, b]
-        SyncCube<AscendC::HardEvent::FIX_MTE1>();
-        SyncCube<AscendC::HardEvent::M_MTE1>();
-        for (uint32_t b = 0; b < 4U; ++b) {
-            LoadL0A_NoTrans<16, 16, 16>(l0a_[b * 256U], l1Scratch[(24U + b) * 256U]);
-            LoadL0B_NoTrans<16, 16, 16>(l0b_[b * 256U], l1Scratch[(28U + b) * 256U]);
-        }
-        SyncCube<AscendC::HardEvent::MTE1_M>();
-        SyncCube<AscendC::HardEvent::FIX_M>();
-        for (uint32_t b = 0; b < 4U; ++b) {
-            IssueMad(l0c_[b * 256U], l0a_[b * 256U], l0b_[b * 256U], mm16);
-        }
-        SyncCube<AscendC::HardEvent::M_FIX>();
-        for (uint32_t b = 0; b < 4U; ++b) {
-            StoreNz(l1AkkFull[Nz64Off(b * 16U, b * 16U)], l0c_[b * 256U], fix16Full);
-        }
-        if constexpr (SaveKey == 1) {
-            // Four L0C tiles form one [64,16] NZ column. Save the diagonal
-            // contiguously. S4 scatters it into the public row-major matrix.
-            auto fixDiag = AscendC::FixpipeParamsV220(16, 64, 64, 16, false);
-            fixDiag.quantPre = QuantMode_t::F322BF16;
-            StoreNd<bfloat16_t>(akkFull, l0c_, fixDiag);
-        }
-
-        // --- 1b. Batched 2-Level Block-Schur 64x64 Inversion in L1 ---
-        // Batch A11 @ (-L10) and A33 @ (-L32) together
-        SyncCube<AscendC::HardEvent::FIX_MTE1>();
-        SyncCube<AscendC::HardEvent::M_MTE1>();
-        LoadL0A_NoTrans<16, 16, 64>(l0a_[0], l1AkkFull[Nz64Off(16, 16)]);
-        LoadL0B_NoTrans<16, 16, 64>(l0b_[0], l1AkkStage[Nz64Off(16, 0)]);
-        LoadL0A_NoTrans<16, 16, 64>(l0a_[256], l1AkkFull[Nz64Off(48, 48)]);
-        LoadL0B_NoTrans<16, 16, 64>(l0b_[256], l1AkkStage[Nz64Off(48, 32)]);
-        SyncCube<AscendC::HardEvent::MTE1_M>();
-        SyncCube<AscendC::HardEvent::FIX_M>();
-        IssueMad(l0c_[0], l0a_[0], l0b_[0], mm16);
-        IssueMad(l0c_[256], l0a_[256], l0b_[256], mm16);
-        SyncCube<AscendC::HardEvent::M_FIX>();
-        StoreNz(l1Scratch[0], l0c_[0], fix16L1);
-        StoreNz(l1Scratch[256], l0c_[256], fix16L1);
-
-        // Batch A10 = tmp0 @ A00 and A32 = tmp1 @ A22 together
-        SyncCube<AscendC::HardEvent::FIX_MTE1>();
-        SyncCube<AscendC::HardEvent::M_MTE1>();
-        LoadL0A_NoTrans<16, 16, 16>(l0a_[0], l1Scratch[0]);
-        LoadL0B_NoTrans<16, 16, 64>(l0b_[0], l1AkkFull[Nz64Off(0, 0)]);
-        LoadL0A_NoTrans<16, 16, 16>(l0a_[256], l1Scratch[256]);
-        LoadL0B_NoTrans<16, 16, 64>(l0b_[256], l1AkkFull[Nz64Off(32, 32)]);
-        SyncCube<AscendC::HardEvent::MTE1_M>();
-        SyncCube<AscendC::HardEvent::FIX_M>();
-        IssueMad(l0c_[0], l0a_[0], l0b_[0], mm16);
-        IssueMad(l0c_[256], l0a_[256], l0b_[256], mm16);
-        SyncCube<AscendC::HardEvent::M_FIX>();
-        StoreNz(l1AkkFull[Nz64Off(16, 0)], l0c_[0], fix16Full);
-        StoreNz(l1AkkFull[Nz64Off(48, 32)], l0c_[256], fix16Full);
-        if constexpr (SaveKey == 1) {
-            auto fixPair = AscendC::FixpipeParamsV220(16, 32, 32, 16, false);
-            fixPair.quantPre = QuantMode_t::F322BF16;
-            StoreNd<bfloat16_t>(akkFull[1024], l0c_, fixPair);
-        }
-
-        // A_bot_top[32, 32] = A_bot[32, 32] @ (-L_bot_top[32, 32]) @ A_top[32, 32]
-        AscendC::MmadParams mm32{};
-        mm32.m = 32;
-        mm32.n = 32;
-        mm32.k = 32;
-        mm32.cmatrixInitVal = true;
-        SyncCube<AscendC::HardEvent::FIX_MTE1>();
-        SyncCube<AscendC::HardEvent::M_MTE1>();
-        LoadL0A_NoTrans<32, 32, 64>(l0a_, l1AkkFull[Nz64Off(32, 32)]);
-        LoadL0B_NoTrans<32, 32, 64>(l0b_, l1AkkStage[Nz64Off(32, 0)]);
-        SyncCube<AscendC::HardEvent::MTE1_M>();
-        SyncCube<AscendC::HardEvent::FIX_M>();
-        IssueMad(l0c_, l0a_, l0b_, mm32);
-        SyncCube<AscendC::HardEvent::M_FIX>();
-        auto fix32Tmp = AscendC::FixpipeParamsV220(32, 32, 32, 32, false);
-        fix32Tmp.quantPre = QuantMode_t::F322BF16;
-        StoreNz(l1Scratch, l0c_, fix32Tmp);
-
-        SyncCube<AscendC::HardEvent::FIX_MTE1>();
-        SyncCube<AscendC::HardEvent::M_MTE1>();
-        LoadL0A_NoTrans<32, 32, 32>(l0a_, l1Scratch);
-        LoadL0B_NoTrans<32, 32, 64>(l0b_, l1AkkFull[Nz64Off(0, 0)]);
-        SyncCube<AscendC::HardEvent::MTE1_M>();
-        SyncCube<AscendC::HardEvent::FIX_M>();
-        IssueMad(l0c_, l0a_, l0b_, mm32);
-        SyncCube<AscendC::HardEvent::M_FIX>();
-        auto fix32Full = AscendC::FixpipeParamsV220(32, 32, 32, 64, false);
-        fix32Full.quantPre = QuantMode_t::F322BF16;
-        StoreNz(l1AkkFull[Nz64Off(32, 0)], l0c_, fix32Full);
-        if constexpr (SaveKey == 1) {
-            auto fixNd = AscendC::FixpipeParamsV220(32, 32, 32, 32, false);
-            fixNd.quantPre = QuantMode_t::F322BF16;
-            StoreNd<bfloat16_t>(akkFull[1536], l0c_, fixNd);
-        }
-
-        // --- 2. WY construction: w = Akk @ k_bg (BF16 to GM), u = Akk @ v_b (FP32 to GM) ---
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID7);
-        SyncCube<AscendC::HardEvent::FIX_MTE1>();
-        SyncCube<AscendC::HardEvent::M_MTE1>();
-        LoadL0A_NoTrans<64, 64>(l0a_, l1AkkFull);
-        LoadL0B_NoTrans<64, 128>(l0b_, l1Kbg);
-        SyncCube<AscendC::HardEvent::MTE1_M>();
-        SyncCube<AscendC::HardEvent::FIX_M>();
-        AscendC::MmadParams mm64{};
-        mm64.m = 64;
-        mm64.n = 128;
-        mm64.k = 64;
-        mm64.cmatrixInitVal = true;
-        IssueMad(l0c_, l0a_, l0b_, mm64);
-        SyncCube<AscendC::HardEvent::M_FIX>();
-        auto fixW = AscendC::FixpipeParamsV220(128, 64, 64, kHeadDim, false);
-        fixW.quantPre = QuantMode_t::F322BF16;
-        StoreNd<bfloat16_t>(wOut, l0c_, fixW);
-
-        // Reuse l0a_ (Akk) for u = Akk @ v_b (FP32) into l0c_[8192] while Fixpipe stores w.
-        SyncCube<AscendC::HardEvent::M_MTE1>();
-        LoadL0B_NoTrans<64, 128>(l0b_, l1Vb);
-        SyncCube<AscendC::HardEvent::MTE1_M>();
-        IssueMad(l0c_[8192], l0a_, l0b_, mm64);
-        SyncCube<AscendC::HardEvent::M_FIX>();
-        auto fixU = AscendC::FixpipeParamsV220(128, 64, 64, kHeadDim, false);
-        fixU.quantPre = QuantMode_t::NoQuant;
-        StoreNd<float>(uOut, l0c_[8192], fixU);
+        StoreNd<float>(scoreOut[16U * 32U], l0c_[29696U], fix16);
+        StoreNd<float>(scoreOut[1024U + 16U * 32U], l0c_[29952U], fix16);
     }
 
-    // Publish both wH products before consuming the staged qg inputs.
-    // The FIX stream orders the qgH stores before the later S5Ready signal.
-    __aicore__ inline void RunS3_WhOnly(GM_ADDR slotBase, GM_ADDR hSlotBase, uint32_t s, uint16_t s3ReadyFlag)
+    // RunPreFwdH_Preloaded: consumes MTE2-preloaded bank (EVENT_ID0=Akk, EVENT_ID2=Kbg/Vb, EVENT_ID6=Qg/Kg/Aqk).
+    // Akk is already exact FP32-solved BF16 (I+L)^{-1} from AIV! Waits ONLY for EVENT_ID2 (gDh0/gDh1) on FIX_M,
+    // NOT for gAttn0/1 or S1 (which live in disjoint L0C [8192..12288) and [24576..32768))!
+    __aicore__ inline void RunPreFwdH_Preloaded(uint32_t bank, bool isDual)
     {
-        AscendC::GlobalTensor<bfloat16_t> wIn, qgIn, hBf16;
-        AscendC::GlobalTensor<float> wHOut;
-        wIn.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsWBf16Off));
-        qgIn.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsQgOff));
-        hBf16.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(hSlotBase + kWsHBf16Off));
-        wHOut.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(slotBase + kWsWhF32Off));
+        const uint32_t numS = isDual ? 2U : 1U;
+        const uint32_t bankOff = bank * (256U * kKiB / 2U);
 
-        auto l1H = l1_[s * 256U * kKiB / 2];
-        auto l1Qg = l1_[(32U + s * 256U) * kKiB / 2];
-        auto l1W = l1_[(144U + s * 160U) * kKiB / 2];
-        if (s == 0U) {
-            SyncCube<AscendC::HardEvent::MTE1_MTE2>();
+        AscendC::MmadParams mm32x128x32{};
+        mm32x128x32.m = 32;
+        mm32x128x32.n = 128;
+        mm32x128x32.k = 32;
+        mm32x128x32.cmatrixInitVal = true;
+
+        auto fixNz32x128 = AscendC::FixpipeParamsV220(128, 32, 32, 32, false);
+        fixNz32x128.quantPre = QuantMode_t::F322BF16;
+
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID2);
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID2);
+        for (uint32_t s = 0; s < numS; ++s) {
+            const uint32_t l1Base = bankOff + s * (84 * kKiB / 2);
+            auto l1Akk = l1_[l1Base + 32 * kKiB / 2];
+            auto l1Kbg = l1_[l1Base + 36 * kKiB / 2];
+            auto l1Vb = l1_[l1Base + 44 * kKiB / 2];
+            auto l1W = l1_[l1Base + 68 * kKiB / 2];
+
+            SyncCube<AscendC::HardEvent::M_MTE1>();
+            LoadL0A_NoTrans<32, 32>(l0a_, l1Akk);
+            LoadL0B_NoTrans<32, 128>(l0b_[0], l1Kbg);
+            LoadL0B_NoTrans<32, 128>(l0b_[4096], l1Vb);
+            SyncCube<AscendC::HardEvent::MTE1_M>();
+            IssueMad(l0c_[s * 4096U], l0a_, l0b_[0], mm32x128x32);
+            SyncCube<AscendC::HardEvent::M_FIX>();
+            StoreNz(l1W, l0c_[s * 4096U], fixNz32x128);
+            IssueMad(l0c_[16384U + s * 4096U], l0a_, l0b_[4096], mm32x128x32);
         }
-        CopyGmToL1Nz<128, 128>(l1H, hBf16, kHeadDim);
-        if (s == 0U) {
-            // All WY stores (both streams) precede this fence on FIX.
-            SyncCube<AscendC::HardEvent::FIX_MTE2>();
-        }
-        CopyGmToL1Nz<64, 128>(l1W, wIn, kHeadDim);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID6);
-        CopyGmSplitDToL1Nz<64>(l1Qg, qgIn, 0U, kChunk);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID7);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID6);
-        if (s == 0U) {
-            SyncCube<AscendC::HardEvent::FIX_M>();
-        }
-        Gemm64x128x128_FromL1H_NoFixWait(wHOut, l1W, l1H, s * 8192U);
-        AscendC::CrossCoreSetFlag<2, PIPE_FIX>(s3ReadyFlag);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID7);
+        SyncCube<AscendC::HardEvent::FIX_MTE1>();
     }
 
-    __aicore__ inline void RunS3_QgHOnly(GM_ADDR slotBase, uint32_t s, bool isDual)
+    // SaveKey == 0 Phase A (H-independent! Runs BEFORE WaitFlag(HReady)):
+    //   1. Loads exact FP32-solved Akk, Kbg, Vb, Qg, Kg, Aqk for both streams into L1 [0, 168) KiB
+    //   2. Computes w[0,1] -> l1W[0,1] (in L1 NZ) and u[0,1] -> l0c_[16384], l0c_[20480] (KEPT LIVE IN L0C!)
+    __aicore__ inline void RunPreFwdH(GM_ADDR slot0, GM_ADDR slot1, bool isDual)
     {
-        AscendC::GlobalTensor<float> qgHOut;
-        qgHOut.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(slotBase + kWsQgHF32Off));
-        auto l1H = l1_[s * 256U * kKiB / 2];
-        auto l1Qg = l1_[(32U + s * 256U) * kKiB / 2];
-        // In dual mode both L0C halves were used by wH, and S1 may intervene.
-        if (isDual) {
-            SyncCube<AscendC::HardEvent::FIX_M>();
-        }
-        Gemm64x128x128_FromL1H_NoFixWait(qgHOut, l1Qg, l1H, 8192U);
-    }
+        const uint32_t numS = isDual ? 2U : 1U;
+        GM_ADDR slots[2] = {slot0, slot1};
 
-    // S5: State delta (kg^T @ v_new) + Intra-chunk output (Aqk @ v_new)
-    __aicore__ inline void RunS5_DeltaHIntraOut(GM_ADDR slotBase)
-    {
-        AscendC::GlobalTensor<bfloat16_t> kg, aqkBf16, vNew;
-        AscendC::GlobalTensor<float> deltaHOut, oIntraOut;
-        kg.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsKgOff));
-        aqkBf16.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsAqkBf16Off));
-        vNew.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slotBase + kWsVNewBf16Off));
-        deltaHOut.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(slotBase + kWsDeltaHF32Off));
-        oIntraOut.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(slotBase + kWsOIntraF32Off));
-
-        // Load vNew & kg FIRST so deltaH starts immediately while l1Aqk loads in parallel
         SyncCube<AscendC::HardEvent::MTE1_MTE2>();
-        auto l1Kg = l1_[32 * kKiB / 2];  // 16 KiB
-        auto l1Aqk = l1_[48 * kKiB / 2]; //  8 KiB
-        auto l1Vn = l1_[64 * kKiB / 2];  // 16 KiB
-        CopyGmToL1Nz<64, 128>(l1Vn, vNew, kHeadDim);
-        CopyGmSplitDToL1Nz<64>(l1Kg, kg, 0U, kChunk);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID6);
-        CopyGmToL1Nz<64, 64>(l1Aqk, aqkBf16, kChunk);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID7);
+        for (uint32_t s = 0; s < numS; ++s) {
+            const uint32_t l1Base = s * (84 * kKiB / 2);
+            auto l1Akk = l1_[l1Base + 32 * kKiB / 2];
+            auto l1Kbg = l1_[l1Base + 36 * kKiB / 2];
+            auto l1Vb = l1_[l1Base + 44 * kKiB / 2];
+            AscendC::GlobalTensor<bfloat16_t> gAkk, gKbg, gVb;
+            gAkk.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsAkkBf16Off));
+            gKbg.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsKbgOff));
+            gVb.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsVbOff));
+            CopyGmToL1Nz<32, 32>(l1Akk, gAkk, kChunk);
+            CopyGmToL1Nz<32, 128>(l1Kbg, gKbg, kHeadDim);
+            CopyGmToL1Nz<32, 128>(l1Vb, gVb, kHeadDim);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID2);
 
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID6);
-        SyncCube<AscendC::HardEvent::M_MTE1>();
-        LoadL0B_NoTrans<64, 128>(l0b_, l1Vn);
-        LoadL0A_Trans<64, 128>(l0a_, l1Kg);
-        SyncCube<AscendC::HardEvent::MTE1_M>();
+        for (uint32_t s = 0; s < numS; ++s) {
+            const uint32_t l1Base = s * (84 * kKiB / 2);
+            auto l1Aqk = l1_[l1Base + 34 * kKiB / 2];
+            auto l1Kg = l1_[l1Base + 52 * kKiB / 2];
+            auto l1Qg = l1_[l1Base + 60 * kKiB / 2];
+
+            AscendC::GlobalTensor<bfloat16_t> gAqk, gKg, gQg;
+            gAqk.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsAqkBf16Off));
+            gKg.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsKgOff));
+            gQg.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsQgOff));
+
+            CopyGmToL1Nz<32, 128>(l1Qg, gQg, kHeadDim);
+            CopyGmToL1Nz<32, 128>(l1Kg, gKg, kHeadDim);
+            CopyGmToL1Nz<32, 32>(l1Aqk, gAqk, kChunk);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID1);
+
+        AscendC::MmadParams mm32x128x32{};
+        mm32x128x32.m = 32;
+        mm32x128x32.n = 128;
+        mm32x128x32.k = 32;
+        mm32x128x32.cmatrixInitVal = true;
+
+        auto fixNz32x128 = AscendC::FixpipeParamsV220(128, 32, 32, 32, false);
+        fixNz32x128.quantPre = QuantMode_t::F322BF16;
+
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID2);
         SyncCube<AscendC::HardEvent::FIX_M>();
-        AscendC::MmadParams mmDh{};
-        mmDh.m = 128;
-        mmDh.n = 128;
-        mmDh.k = 64;
-        mmDh.cmatrixInitVal = true;
-        IssueMad(l0c_, l0a_, l0b_, mmDh);
-        SyncCube<AscendC::HardEvent::M_FIX>();
+        for (uint32_t s = 0; s < numS; ++s) {
+            const uint32_t l1Base = s * (84 * kKiB / 2);
+            auto l1Akk = l1_[l1Base + 32 * kKiB / 2];
+            auto l1Kbg = l1_[l1Base + 36 * kKiB / 2];
+            auto l1Vb = l1_[l1Base + 44 * kKiB / 2];
+            auto l1W = l1_[l1Base + 68 * kKiB / 2];
+
+            SyncCube<AscendC::HardEvent::M_MTE1>();
+            LoadL0A_NoTrans<32, 32>(l0a_, l1Akk);
+            LoadL0B_NoTrans<32, 128>(l0b_[0], l1Kbg);
+            LoadL0B_NoTrans<32, 128>(l0b_[4096], l1Vb);
+            SyncCube<AscendC::HardEvent::MTE1_M>();
+            IssueMad(l0c_[4096U + s * 4096U], l0a_, l0b_[0], mm32x128x32);
+            SyncCube<AscendC::HardEvent::M_FIX>();
+            StoreNz(l1W, l0c_[4096U + s * 4096U], fixNz32x128);
+            IssueMad(l0c_[16384U + s * 4096U], l0a_, l0b_[4096], mm32x128x32);
+        }
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID1);
+        SyncCube<AscendC::HardEvent::FIX_MTE1>();
+    }
+
+    // SaveKey == 0 Phase B (Minimal H-dependent recurrence core, interleaved across Stream 0 & Stream 1!):
+    //   Assumes RunPreFwdH already populated l1W, l1Qg, l1Kg, l1Aqk and u[0,1] in l0c_[16384/20480]!
+    //   When zeroH is true (c==0 && !hasInitialState), skips H load + w@H + qg@H completely!
+    //   Splits deltaH[1] into two 64x128 halves so top half overlaps StoreNd(gDh0) in l0c_[16384..24576)!
+    //   Fires deltaReadyFlag IMMEDIATELY after deltaH[0,1] Fixpipe (before attn[0,1] GM stores!).
+    __aicore__ inline void QueueS1AndPreFwdH_Mte2(uint32_t nxtBank, bool s1Dual, bool preDual, bool hasS1,
+                                                  GM_ADDR s1Slot0, GM_ADDR s1Slot1, bool hasPre, GM_ADDR preSlot0,
+                                                  GM_ADDR preSlot1, bool waitPreFlag = true)
+    {
+        // All destination regions (S1 [168..216), l1P1 [240.5..244.5), nxtBank [0..168) or [256..424)) are 100%
+        // disjoint from current bank! One MTE1_MTE2 guard guarantees zero hazard with previous iter's MTE1 reads.
+        SyncCube<AscendC::HardEvent::MTE1_MTE2>();
+        if (hasS1) {
+            AscendC::CrossCoreWaitFlag(kFlagP1S0a);
+            auto l1A0 = l1_[168 * kKiB / 2];
+            auto l1B0 = l1_[184 * kKiB / 2];
+            AscendC::GlobalTensor<bfloat16_t> qk0, km0;
+            qk0.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(s1Slot0 + kWsQScoreOff));
+            km0.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(s1Slot0 + kWsKScoreMinusOff));
+            CopyGmToL1Nz<64, 128>(l1A0, qk0, kHeadDim);
+            CopyGmToL1Nz<32, 128>(l1B0, km0, kHeadDim);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID4);
+            if (s1Dual) {
+                auto l1A1 = l1_[192 * kKiB / 2];
+                auto l1B1 = l1_[208 * kKiB / 2];
+                AscendC::GlobalTensor<bfloat16_t> qk1, km1;
+                qk1.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(s1Slot1 + kWsQScoreOff));
+                km1.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(s1Slot1 + kWsKScoreMinusOff));
+                CopyGmToL1Nz<64, 128>(l1A1, qk1, kHeadDim);
+                CopyGmToL1Nz<32, 128>(l1B1, km1, kHeadDim);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID5);
+            }
+        }
+        if (hasPre) {
+            if (waitPreFlag) {
+                AscendC::CrossCoreWaitFlag(kFlagP1S2);
+            }
+            const uint32_t numS = preDual ? 2U : 1U;
+            const uint32_t bankOff = nxtBank * (256U * kKiB / 2U);
+            GM_ADDR slots[2] = {preSlot0, preSlot1};
+            for (uint32_t s = 0; s < numS; ++s) {
+                const uint32_t l1Base = bankOff + s * (84 * kKiB / 2);
+                auto l1Akk = l1_[l1Base + 32 * kKiB / 2];
+                AscendC::GlobalTensor<bfloat16_t> gAkk;
+                gAkk.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsAkkBf16Off));
+                CopyGmToL1Nz<32, 32>(l1Akk, gAkk, kChunk);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
+            for (uint32_t s = 0; s < numS; ++s) {
+                const uint32_t l1Base = bankOff + s * (84 * kKiB / 2);
+                auto l1Kbg = l1_[l1Base + 36 * kKiB / 2];
+                auto l1Vb = l1_[l1Base + 44 * kKiB / 2];
+                AscendC::GlobalTensor<bfloat16_t> gKbg, gVb;
+                gKbg.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsKbgOff));
+                gVb.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsVbOff));
+                CopyGmToL1Nz<32, 128>(l1Kbg, gKbg, kHeadDim);
+                CopyGmToL1Nz<32, 128>(l1Vb, gVb, kHeadDim);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID2);
+            for (uint32_t s = 0; s < numS; ++s) {
+                const uint32_t l1Base = bankOff + s * (84 * kKiB / 2);
+                auto l1Aqk = l1_[l1Base + 34 * kKiB / 2];
+                auto l1Kg = l1_[l1Base + 52 * kKiB / 2];
+                auto l1Qg = l1_[l1Base + 60 * kKiB / 2];
+                AscendC::GlobalTensor<bfloat16_t> gAqk, gKg, gQg;
+                gAqk.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsAqkBf16Off));
+                gKg.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsKgOff));
+                gQg.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsQgOff));
+                CopyGmToL1Nz<32, 128>(l1Qg, gQg, kHeadDim);
+                CopyGmToL1Nz<32, 128>(l1Kg, gKg, kHeadDim);
+                CopyGmToL1Nz<32, 32>(l1Aqk, gAqk, kChunk);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID6);
+        }
+    }
+
+    __aicore__ inline void EmitDeferredAttn(GM_ADDR attnOutBase, uint64_t attnOff0, uint64_t attnOff1, uint32_t validM,
+                                            uint32_t hvStrideElems, bool isDual, bool markFixM = true)
+    {
+        auto fixAttn = AscendC::FixpipeParamsV220(128, static_cast<uint16_t>(validM), 32, hvStrideElems, false);
+        fixAttn.quantPre = QuantMode_t::F322BF16;
+        AscendC::GlobalTensor<bfloat16_t> gAttn0;
+        gAttn0.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(attnOutBase) + attnOff0);
+        StoreNd<bfloat16_t>(gAttn0, l0c_[24576], fixAttn);
+        if (isDual) {
+            AscendC::GlobalTensor<bfloat16_t> gAttn1;
+            gAttn1.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(attnOutBase) + attnOff1);
+            StoreNd<bfloat16_t>(gAttn1, l0c_[28672], fixAttn);
+        }
+        if (markFixM) {
+            AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID4);
+        }
+    }
+
+    __aicore__ inline void
+    RunFwdH_Core(GM_ADDR slot0, GM_ADDR slot1, GM_ADDR attnOutBase, uint64_t attnOff0, uint64_t attnOff1,
+                 uint32_t validM, uint32_t hvStrideElems, bool isDual, uint16_t deltaReadyFlag, bool zeroH = false,
+                 uint32_t bank = 0U, bool prefetchNext = false, bool hasS1 = false, GM_ADDR s1Slot0 = nullptr,
+                 GM_ADDR s1Slot1 = nullptr, bool hasPre = false, GM_ADDR preSlot0 = nullptr, GM_ADDR preSlot1 = nullptr,
+                 bool waitPreFlag = true, int32_t s1DualOverride = -1, bool splitDual = false, bool waitH1Flag = false,
+                 uint16_t delta1ReadyFlag = kFlagP2Delta1Ready, bool deferAttn = false, bool waitDeferredAttn = false)
+    {
+        const uint32_t bankOff = bank * (256U * kKiB / 2U);
+        auto l1H0 = l1_[bankOff + 0 * kKiB / 2];
+        auto l1Aqk0 = l1_[bankOff + 34 * kKiB / 2];
+        auto l1Kg0 = l1_[bankOff + 52 * kKiB / 2];
+        auto l1Qg0 = l1_[bankOff + 60 * kKiB / 2];
+        auto l1W0 = l1_[bankOff + 68 * kKiB / 2];
+        auto l1Vn0 = l1_[bankOff + 76 * kKiB / 2];
+
+        auto l1H1 = l1_[bankOff + (84 + 0) * kKiB / 2];
+        auto l1Aqk1 = l1_[bankOff + (84 + 34) * kKiB / 2];
+        auto l1Kg1 = l1_[bankOff + (84 + 52) * kKiB / 2];
+        auto l1Qg1 = l1_[bankOff + (84 + 60) * kKiB / 2];
+        auto l1W1 = l1_[bankOff + (84 + 68) * kKiB / 2];
+        auto l1Vn1 = l1_[bankOff + (84 + 76) * kKiB / 2];
+
+        AscendC::MmadParams mm32x128x128{};
+        mm32x128x128.m = 32;
+        mm32x128x128.n = 128;
+        mm32x128x128.k = 128;
+
+        AscendC::MmadParams mm128x128x32{};
+        mm128x128x32.m = 128;
+        mm128x128x32.n = 128;
+        mm128x128x32.k = 32;
+        mm128x128x32.cmatrixInitVal = true;
+
+        AscendC::MmadParams mm64x128x32{};
+        mm64x128x32.m = 64;
+        mm64x128x32.n = 128;
+        mm64x128x32.k = 32;
+        mm64x128x32.cmatrixInitVal = true;
+
+        AscendC::MmadParams mm32x128x32{};
+        mm32x128x32.m = 32;
+        mm32x128x32.n = 128;
+        mm32x128x32.k = 32;
+        mm32x128x32.cmatrixInitVal = zeroH;
+
+        auto fixNz32x128 = AscendC::FixpipeParamsV220(128, 32, 32, 32, false);
+        fixNz32x128.quantPre = QuantMode_t::F322BF16;
+
         auto fixDh = AscendC::FixpipeParamsV220(128, 128, 128, kHeadDim, false);
         fixDh.quantPre = QuantMode_t::NoQuant;
-        StoreNd<float>(deltaHOut, l0c_, fixDh);
 
-        // Reuse l0b_ (v_new) for o_intra = Aqk[64,64] @ v_new[64,128]
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID7);
-        SyncCube<AscendC::HardEvent::M_MTE1>();
-        LoadL0A_NoTrans<64, 64>(l0a_, l1Aqk);
-        SyncCube<AscendC::HardEvent::MTE1_M>();
-        SyncCube<AscendC::HardEvent::FIX_M>();
-        AscendC::MmadParams mmOut{};
-        mmOut.m = 64;
-        mmOut.n = 128;
-        mmOut.k = 64;
-        mmOut.cmatrixInitVal = true;
-        IssueMad(l0c_, l0a_, l0b_, mmOut);
-        SyncCube<AscendC::HardEvent::M_FIX>();
-        auto fixOut = AscendC::FixpipeParamsV220(128, 64, 64, kHeadDim, false);
-        fixOut.quantPre = QuantMode_t::NoQuant;
-        StoreNd<float>(oIntraOut, l0c_, fixOut);
+        auto fixDh64 = AscendC::FixpipeParamsV220(128, 64, 64, kHeadDim, false);
+        fixDh64.quantPre = QuantMode_t::NoQuant;
+
+        auto fixAttn = AscendC::FixpipeParamsV220(128, static_cast<uint16_t>(validM), 32, hvStrideElems, false);
+        fixAttn.quantPre = QuantMode_t::F322BF16;
+
+        if (isDual && splitDual && __builtin_expect(!zeroH, true)) {
+            // Split-stream staggered Dual-Stream: Stream 0 signals Delta0 early while Stream 1 computes.
+            AscendC::GlobalTensor<bfloat16_t> gH0, gH1;
+            gH0.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slot0 + kWsHBf16Off));
+            CopyGmToL1Nz<128, 128>(l1H0, gH0, kHeadDim);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID1);
+
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID1);
+            SyncCube<AscendC::HardEvent::M_MTE1>();
+            LoadL0B_NoTrans<128, 128>(l0b_, l1H0);
+            LoadL0A_NoTrans<32, 128>(l0a_[0], l1W0);
+            LoadL0A_NoTrans<32, 128>(l0a_[4096], l1Qg0);
+            SyncCube<AscendC::HardEvent::MTE1_M>();
+            mm32x128x128.cmatrixInitVal = false;
+            IssueMad(l0c_[16384], l0a_[0], l0b_, mm32x128x128);
+            SyncCube<AscendC::HardEvent::M_FIX>();
+            StoreNz(l1Vn0, l0c_[16384], fixNz32x128);
+            AscendC::SetFlag<AscendC::HardEvent::FIX_MTE1>(EVENT_ID0);
+            if (waitDeferredAttn) {
+                AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID4);
+            }
+            mm32x128x128.cmatrixInitVal = true;
+            IssueMad(l0c_[24576], l0a_[4096], l0b_, mm32x128x128);
+
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE1>(EVENT_ID0);
+            SyncCube<AscendC::HardEvent::M_MTE1>();
+            LoadL0B_NoTrans<32, 128>(l0b_, l1Vn0);
+            LoadL0A_Trans<32, 128>(l0a_[0], l1Kg0);
+            LoadL0A_NoTrans<32, 32>(l0a_[4096], l1Aqk0);
+            SyncCube<AscendC::HardEvent::MTE1_M>();
+            IssueMad(l0c_[0], l0a_[0], l0b_, mm128x128x32);
+            SyncCube<AscendC::HardEvent::M_FIX>();
+            AscendC::GlobalTensor<float> gDh0;
+            gDh0.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(slot0 + kWsDeltaHF32Off));
+            StoreNd<float>(gDh0, l0c_[0], fixDh);
+            AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+            AscendC::CrossCoreSetFlag<2, PIPE_FIX>(deltaReadyFlag);
+            IssueMad(l0c_[24576], l0a_[4096], l0b_, mm32x128x32);
+
+            if (waitH1Flag) {
+                AscendC::CrossCoreWaitFlag(kFlagP2H1Ready);
+            }
+            gH1.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slot1 + kWsHBf16Off));
+            CopyGmToL1Nz<128, 128>(l1H1, gH1, kHeadDim);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID3);
+            if (prefetchNext) {
+                QueueS1AndPreFwdH_Mte2(bank ^ 1U, (s1DualOverride >= 0) ? (s1DualOverride != 0) : isDual, isDual, hasS1,
+                                       s1Slot0, s1Slot1, hasPre, preSlot0, preSlot1, waitPreFlag);
+            }
+
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID3);
+            SyncCube<AscendC::HardEvent::M_MTE1>();
+            LoadL0B_NoTrans<128, 128>(l0b_, l1H1);
+            LoadL0A_NoTrans<32, 128>(l0a_[0], l1W1);
+            LoadL0A_NoTrans<32, 128>(l0a_[4096], l1Qg1);
+            SyncCube<AscendC::HardEvent::MTE1_M>();
+            mm32x128x128.cmatrixInitVal = false;
+            IssueMad(l0c_[20480], l0a_[0], l0b_, mm32x128x128);
+            SyncCube<AscendC::HardEvent::M_FIX>();
+            StoreNz(l1Vn1, l0c_[20480], fixNz32x128);
+            AscendC::SetFlag<AscendC::HardEvent::FIX_MTE1>(EVENT_ID1);
+            mm32x128x128.cmatrixInitVal = true;
+            IssueMad(l0c_[28672], l0a_[4096], l0b_, mm32x128x128);
+
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE1>(EVENT_ID1);
+            SyncCube<AscendC::HardEvent::M_MTE1>();
+            LoadL0B_NoTrans<32, 128>(l0b_, l1Vn1);
+            LoadL0A_Trans<32, 128>(l0a_[0], l1Kg1);
+            LoadL0A_NoTrans<32, 32>(l0a_[4096], l1Aqk1);
+            SyncCube<AscendC::HardEvent::MTE1_M>();
+            IssueMad(l0c_[16384], l0a_[0], l0b_, mm64x128x32);
+            SyncCube<AscendC::HardEvent::M_FIX>();
+            AscendC::GlobalTensor<float> gDh1;
+            gDh1.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(slot1 + kWsDeltaHF32Off));
+            StoreNd<float>(gDh1, l0c_[16384], fixDh64);
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+            IssueMad(l0c_[0], l0a_[2048], l0b_, mm64x128x32);
+            SyncCube<AscendC::HardEvent::M_FIX>();
+            StoreNd<float>(gDh1[8192], l0c_[0], fixDh64);
+            if (prefetchNext && hasPre) {
+                AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID2);
+            }
+            AscendC::CrossCoreSetFlag<2, PIPE_FIX>(delta1ReadyFlag);
+            IssueMad(l0c_[28672], l0a_[4096], l0b_, mm32x128x32);
+        } else {
+            if (__builtin_expect(zeroH, false)) {
+                if (prefetchNext) {
+                    QueueS1AndPreFwdH_Mte2(bank ^ 1U, (s1DualOverride >= 0) ? (s1DualOverride != 0) : isDual, isDual,
+                                           hasS1, s1Slot0, s1Slot1, hasPre, preSlot0, preSlot1, waitPreFlag);
+                }
+                SyncCube<AscendC::HardEvent::M_FIX>();
+                StoreNz(l1Vn0, l0c_[16384], fixNz32x128);
+                AscendC::SetFlag<AscendC::HardEvent::FIX_MTE1>(EVENT_ID0);
+                if (isDual) {
+                    StoreNz(l1Vn1, l0c_[20480], fixNz32x128);
+                    AscendC::SetFlag<AscendC::HardEvent::FIX_MTE1>(EVENT_ID1);
+                }
+                SyncCube<AscendC::HardEvent::FIX_M>();
+            } else {
+                AscendC::GlobalTensor<bfloat16_t> gH0, gH1;
+                gH0.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slot0 + kWsHBf16Off));
+                CopyGmToL1Nz<128, 128>(l1H0, gH0, kHeadDim);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID1);
+                if (isDual) {
+                    gH1.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slot1 + kWsHBf16Off));
+                    CopyGmToL1Nz<128, 128>(l1H1, gH1, kHeadDim);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID3);
+                }
+                if (prefetchNext) {
+                    QueueS1AndPreFwdH_Mte2(bank ^ 1U, (s1DualOverride >= 0) ? (s1DualOverride != 0) : isDual, isDual,
+                                           hasS1, s1Slot0, s1Slot1, hasPre, preSlot0, preSlot1, waitPreFlag);
+                }
+
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID1);
+                SyncCube<AscendC::HardEvent::M_MTE1>();
+                LoadL0B_NoTrans<128, 128>(l0b_, l1H0);
+                LoadL0A_NoTrans<32, 128>(l0a_[0], l1W0);
+                LoadL0A_NoTrans<32, 128>(l0a_[4096], l1Qg0);
+                SyncCube<AscendC::HardEvent::MTE1_M>();
+                SyncCube<AscendC::HardEvent::FIX_M>();
+                mm32x128x128.cmatrixInitVal = false;
+                IssueMad(l0c_[16384], l0a_[0], l0b_, mm32x128x128);
+                SyncCube<AscendC::HardEvent::M_FIX>();
+                StoreNz(l1Vn0, l0c_[16384], fixNz32x128);
+                AscendC::SetFlag<AscendC::HardEvent::FIX_MTE1>(EVENT_ID0);
+                if (waitDeferredAttn) {
+                    AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID4);
+                }
+                mm32x128x128.cmatrixInitVal = true;
+                IssueMad(l0c_[24576], l0a_[4096], l0b_, mm32x128x128);
+
+                if (isDual) {
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID3);
+                    SyncCube<AscendC::HardEvent::M_MTE1>();
+                    LoadL0B_NoTrans<128, 128>(l0b_, l1H1);
+                    LoadL0A_NoTrans<32, 128>(l0a_[0], l1W1);
+                    LoadL0A_NoTrans<32, 128>(l0a_[4096], l1Qg1);
+                    SyncCube<AscendC::HardEvent::MTE1_M>();
+                    mm32x128x128.cmatrixInitVal = false;
+                    IssueMad(l0c_[20480], l0a_[0], l0b_, mm32x128x128);
+                    SyncCube<AscendC::HardEvent::M_FIX>();
+                    StoreNz(l1Vn1, l0c_[20480], fixNz32x128);
+                    AscendC::SetFlag<AscendC::HardEvent::FIX_MTE1>(EVENT_ID1);
+                    mm32x128x128.cmatrixInitVal = true;
+                    IssueMad(l0c_[28672], l0a_[4096], l0b_, mm32x128x128);
+                }
+            }
+
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE1>(EVENT_ID0);
+            SyncCube<AscendC::HardEvent::M_MTE1>();
+            LoadL0B_NoTrans<32, 128>(l0b_, l1Vn0);
+            LoadL0A_Trans<32, 128>(l0a_[0], l1Kg0);
+            LoadL0A_NoTrans<32, 32>(l0a_[4096], l1Aqk0);
+            SyncCube<AscendC::HardEvent::MTE1_M>();
+            IssueMad(l0c_[0], l0a_[0], l0b_, mm128x128x32);
+            SyncCube<AscendC::HardEvent::M_FIX>();
+            AscendC::GlobalTensor<float> gDh0;
+            gDh0.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(slot0 + kWsDeltaHF32Off));
+            StoreNd<float>(gDh0, l0c_[0], fixDh);
+            AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+            if (!isDual || splitDual) {
+                AscendC::CrossCoreSetFlag<2, PIPE_FIX>(deltaReadyFlag);
+            }
+            IssueMad(l0c_[24576], l0a_[4096], l0b_, mm32x128x32);
+
+            if (isDual) {
+                AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE1>(EVENT_ID1);
+                SyncCube<AscendC::HardEvent::M_MTE1>();
+                LoadL0B_NoTrans<32, 128>(l0b_, l1Vn1);
+                LoadL0A_Trans<32, 128>(l0a_[0], l1Kg1);
+                LoadL0A_NoTrans<32, 32>(l0a_[4096], l1Aqk1);
+                SyncCube<AscendC::HardEvent::MTE1_M>();
+                IssueMad(l0c_[16384], l0a_[0], l0b_, mm64x128x32);
+                SyncCube<AscendC::HardEvent::M_FIX>();
+                AscendC::GlobalTensor<float> gDh1;
+                gDh1.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(slot1 + kWsDeltaHF32Off));
+                StoreNd<float>(gDh1, l0c_[16384], fixDh64);
+                AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+                IssueMad(l0c_[0], l0a_[2048], l0b_, mm64x128x32);
+                SyncCube<AscendC::HardEvent::M_FIX>();
+                StoreNd<float>(gDh1[8192], l0c_[0], fixDh64);
+                if (prefetchNext && hasPre) {
+                    AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID2);
+                }
+                AscendC::CrossCoreSetFlag<2, PIPE_FIX>(splitDual ? delta1ReadyFlag : deltaReadyFlag);
+                IssueMad(l0c_[28672], l0a_[4096], l0b_, mm32x128x32);
+            } else {
+                if (prefetchNext && hasPre) {
+                    AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID2);
+                }
+                AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+            }
+        }
+
+        // 5. Emit attn[0] & attn[1] direct BF16 GM stores AFTER deltaReadyFlag (or defer past S1+PreFwdH!)
+        if (!deferAttn) {
+            SyncCube<AscendC::HardEvent::M_FIX>();
+            AscendC::GlobalTensor<bfloat16_t> gAttn0;
+            gAttn0.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(attnOutBase) + attnOff0);
+            StoreNd<bfloat16_t>(gAttn0, l0c_[24576], fixAttn);
+            if (isDual) {
+                AscendC::GlobalTensor<bfloat16_t> gAttn1;
+                gAttn1.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(attnOutBase) + attnOff1);
+                StoreNd<bfloat16_t>(gAttn1, l0c_[28672], fixAttn);
+            }
+        } else {
+            SyncCube<AscendC::HardEvent::M_FIX>();
+        }
+    }
+
+    // SaveKey == 1: Unfused S3 (w, u, wH, qgH -> GM) for full backward cache export
+    __aicore__ inline void RunS3_Save(GM_ADDR slot0, GM_ADDR slot1, bool isDual, uint16_t s3ReadyFlag)
+    {
+        const uint32_t numS = isDual ? 2U : 1U;
+        GM_ADDR slots[2] = {slot0, slot1};
+        SyncCube<AscendC::HardEvent::MTE1_MTE2>();
+        for (uint32_t s = 0; s < numS; ++s) {
+            const uint32_t l1Base = s * (84 * kKiB / 2);
+            auto l1H = l1_[l1Base + 0 * kKiB / 2];
+            auto l1Akk = l1_[l1Base + 32 * kKiB / 2];
+            auto l1Kbg = l1_[l1Base + 36 * kKiB / 2];
+            auto l1Vb = l1_[l1Base + 44 * kKiB / 2];
+            auto l1Qg = l1_[l1Base + 60 * kKiB / 2];
+            auto l1W = l1_[l1Base + 68 * kKiB / 2];
+
+            AscendC::GlobalTensor<bfloat16_t> gH, gAkk, gKbg, gVb, gQg, gWOut;
+            AscendC::GlobalTensor<float> gUOut, gWhOut, gQgHOut;
+            gH.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsHBf16Off));
+            gAkk.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsAkkBf16Off));
+            gKbg.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsKbgOff));
+            gVb.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsVbOff));
+            gQg.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsQgOff));
+            gWOut.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsWBf16Off));
+            gUOut.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(slots[s] + kWsUF32Off));
+            gWhOut.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(slots[s] + kWsWhF32Off));
+            gQgHOut.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(slots[s] + kWsQgHF32Off));
+
+            CopyGmToL1Nz<32, 32>(l1Akk, gAkk, kChunk);
+            CopyGmToL1Nz<32, 128>(l1Kbg, gKbg, kHeadDim);
+            CopyGmToL1Nz<32, 128>(l1Vb, gVb, kHeadDim);
+            CopyGmToL1Nz<128, 128>(l1H, gH, kHeadDim);
+            CopyGmToL1Nz<32, 128>(l1Qg, gQg, kHeadDim);
+            SyncCube<AscendC::HardEvent::MTE2_MTE1>();
+
+            SyncCube<AscendC::HardEvent::M_MTE1>();
+            LoadL0A_NoTrans<32, 32>(l0a_, l1Akk);
+            LoadL0B_NoTrans<32, 128>(l0b_[0], l1Kbg);
+            LoadL0B_NoTrans<32, 128>(l0b_[4096], l1Vb);
+            SyncCube<AscendC::HardEvent::MTE1_M>();
+            SyncCube<AscendC::HardEvent::FIX_M>();
+            AscendC::MmadParams mm32{};
+            mm32.m = 32;
+            mm32.n = 128;
+            mm32.k = 32;
+            mm32.cmatrixInitVal = true;
+            IssueMad(l0c_[16384], l0a_, l0b_[0], mm32);
+            IssueMad(l0c_[20480], l0a_, l0b_[4096], mm32);
+            SyncCube<AscendC::HardEvent::M_FIX>();
+            auto fixNz = AscendC::FixpipeParamsV220(128, 32, 32, 32, false);
+            fixNz.quantPre = QuantMode_t::F322BF16;
+            StoreNz(l1W, l0c_[16384], fixNz);
+            auto fixW = AscendC::FixpipeParamsV220(128, 32, 32, kHeadDim, false);
+            fixW.quantPre = QuantMode_t::F322BF16;
+            StoreNd<bfloat16_t>(gWOut, l0c_[16384], fixW);
+            auto fixF32 = AscendC::FixpipeParamsV220(128, 32, 32, kHeadDim, false);
+            fixF32.quantPre = QuantMode_t::NoQuant;
+            StoreNd<float>(gUOut, l0c_[20480], fixF32);
+
+            SyncCube<AscendC::HardEvent::FIX_MTE1>();
+            SyncCube<AscendC::HardEvent::M_MTE1>();
+            LoadL0B_NoTrans<128, 128>(l0b_, l1H);
+            LoadL0A_NoTrans<32, 128>(l0a_[0], l1W);
+            LoadL0A_NoTrans<32, 128>(l0a_[4096], l1Qg);
+            SyncCube<AscendC::HardEvent::MTE1_M>();
+            SyncCube<AscendC::HardEvent::FIX_M>();
+            AscendC::MmadParams mm128{};
+            mm128.m = 32;
+            mm128.n = 128;
+            mm128.k = 128;
+            mm128.cmatrixInitVal = true;
+            IssueMad(l0c_[16384], l0a_[0], l0b_, mm128);
+            IssueMad(l0c_[24576], l0a_[4096], l0b_, mm128);
+            SyncCube<AscendC::HardEvent::M_FIX>();
+            StoreNd<float>(gWhOut, l0c_[16384], fixF32);
+            StoreNd<float>(gQgHOut, l0c_[24576], fixF32);
+        }
+        AscendC::CrossCoreSetFlag<2, PIPE_FIX>(s3ReadyFlag);
+    }
+
+    // SaveKey == 1: Unfused S5 (deltaH, oIntra -> GM)
+    __aicore__ inline void RunS5_Save(GM_ADDR slot0, GM_ADDR slot1, bool isDual, uint16_t deltaReadyFlag)
+    {
+        const uint32_t numS = isDual ? 2U : 1U;
+        GM_ADDR slots[2] = {slot0, slot1};
+        SyncCube<AscendC::HardEvent::MTE1_MTE2>();
+        for (uint32_t s = 0; s < numS; ++s) {
+            const uint32_t l1Base = s * (84 * kKiB / 2);
+            auto l1Aqk = l1_[l1Base + 34 * kKiB / 2];
+            auto l1Kg = l1_[l1Base + 52 * kKiB / 2];
+            auto l1Vn = l1_[l1Base + 76 * kKiB / 2];
+
+            AscendC::GlobalTensor<bfloat16_t> gAqk, gKg, gVn;
+            AscendC::GlobalTensor<float> gDh, gOi;
+            gAqk.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsAqkBf16Off));
+            gKg.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsKgOff));
+            gVn.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsVNewBf16Off));
+            gDh.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(slots[s] + kWsDeltaHF32Off));
+            gOi.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(slots[s] + kWsOIntraF32Off));
+
+            CopyGmToL1Nz<32, 128>(l1Vn, gVn, kHeadDim);
+            CopyGmToL1Nz<32, 128>(l1Kg, gKg, kHeadDim);
+            CopyGmToL1Nz<32, 32>(l1Aqk, gAqk, kChunk);
+            SyncCube<AscendC::HardEvent::MTE2_MTE1>();
+
+            SyncCube<AscendC::HardEvent::M_MTE1>();
+            LoadL0B_NoTrans<32, 128>(l0b_, l1Vn);
+            LoadL0A_Trans<32, 128>(l0a_[0], l1Kg);
+            LoadL0A_NoTrans<32, 32>(l0a_[4096], l1Aqk);
+            SyncCube<AscendC::HardEvent::MTE1_M>();
+            SyncCube<AscendC::HardEvent::FIX_M>();
+            AscendC::MmadParams mmDh{};
+            mmDh.m = 128;
+            mmDh.n = 128;
+            mmDh.k = 32;
+            mmDh.cmatrixInitVal = true;
+            IssueMad(l0c_[0], l0a_[0], l0b_, mmDh);
+            AscendC::MmadParams mmOi{};
+            mmOi.m = 32;
+            mmOi.n = 128;
+            mmOi.k = 32;
+            mmOi.cmatrixInitVal = true;
+            IssueMad(l0c_[24576], l0a_[4096], l0b_, mmOi);
+            SyncCube<AscendC::HardEvent::M_FIX>();
+            auto fixDh = AscendC::FixpipeParamsV220(128, 128, 128, kHeadDim, false);
+            fixDh.quantPre = QuantMode_t::NoQuant;
+            StoreNd<float>(gDh, l0c_[0], fixDh);
+            auto fixOi = AscendC::FixpipeParamsV220(128, 32, 32, kHeadDim, false);
+            fixOi.quantPre = QuantMode_t::NoQuant;
+            StoreNd<float>(gOi, l0c_[24576], fixOi);
+        }
+        AscendC::CrossCoreSetFlag<2, PIPE_FIX>(deltaReadyFlag);
     }
 
 private:
-    template <uint32_t N>
-    __aicore__ inline void RunOffDiagStripL1(AscendC::GlobalTensor<float> aqkDst, AscendC::GlobalTensor<float> akkDst,
-                                             AscendC::LocalTensor<bfloat16_t> l1QRow,
-                                             AscendC::LocalTensor<bfloat16_t> l1KRow,
-                                             AscendC::LocalTensor<bfloat16_t> l1KOffBlk, uint32_t l0cBase)
-    {
-        LoadL0B_Trans<N, 128>(l0b_, l1KOffBlk);
-        LoadL0A_NoTrans<16, 128, 48>(l0a_[0], l1QRow);
-        LoadL0A_NoTrans<16, 128, 48>(l0a_[2048], l1KRow);
-        SyncCube<AscendC::HardEvent::MTE1_M>();
-        AscendC::MmadParams mm{};
-        mm.m = 16;
-        mm.n = N;
-        mm.k = 128;
-        mm.cmatrixInitVal = true;
-        IssueMad(l0c_[l0cBase], l0a_[0], l0b_, mm);
-        IssueMad(l0c_[l0cBase + 16U * N], l0a_[2048], l0b_, mm);
-        SyncCube<AscendC::HardEvent::M_FIX>();
-        auto fix = AscendC::FixpipeParamsV220(N, 16, 16, N, false);
-        fix.quantPre = QuantMode_t::NoQuant;
-        StoreNd<float>(aqkDst, l0c_[l0cBase], fix);
-        StoreNd<float>(akkDst, l0c_[l0cBase + 16U * N], fix);
-        SyncCube<AscendC::HardEvent::M_MTE1>();
-    }
-
-    // C[64, 128] = A_L1[64, 128] @ H_L1[128, 128] into l0c_[l0cOff] (caller manages FIX_M)
-    __aicore__ inline void Gemm64x128x128_FromL1H_NoFixWait(AscendC::GlobalTensor<float> dstGm,
-                                                            AscendC::LocalTensor<bfloat16_t> l1A,
-                                                            AscendC::LocalTensor<bfloat16_t> l1H, uint32_t l0cOff)
-    {
-        for (uint32_t kPart = 0; kPart < 2U; ++kPart) {
-            SyncCube<AscendC::HardEvent::M_MTE1>();
-            LoadL0A_NoTrans<64, 64>(l0a_, l1A[kPart * 4U * 64U * 16U]);
-            AscendC::LoadData2DParams p{};
-            p.repeatTimes = 128 / 16;
-            p.srcStride = 128 / 16;
-            p.dstGap = 0;
-            p.ifTranspose = true;
-            for (uint32_t kr = 0; kr < 4U; ++kr) {
-                AscendC::LoadData(l0b_[kr * 128U * 16U], l1H[(kPart * 4U + kr) * 256U], p);
-            }
-            SyncCube<AscendC::HardEvent::MTE1_M>();
-            AscendC::MmadParams mm{};
-            mm.m = 64;
-            mm.n = 128;
-            mm.k = 64;
-            mm.cmatrixInitVal = (kPart == 0U);
-            IssueMad(l0c_[l0cOff], l0a_, l0b_, mm);
-        }
-        SyncCube<AscendC::HardEvent::M_FIX>();
-        auto fix = AscendC::FixpipeParamsV220(128, 64, 64, kHeadDim, false);
-        fix.quantPre = QuantMode_t::NoQuant;
-        StoreNd<float>(dstGm, l0c_[l0cOff], fix);
-    }
-
     AscendC::TBuf<AscendC::TPosition::A1> l1Buf_;
     AscendC::TBuf<AscendC::TPosition::A2> l0aBuf_;
     AscendC::TBuf<AscendC::TPosition::B2> l0bBuf_;
     AscendC::TBuf<AscendC::TPosition::CO1> l0cBuf_;
     AscendC::LocalTensor<bfloat16_t> l1_, l0a_, l0b_;
     AscendC::LocalTensor<float> l0c_;
-    bool eyeLoaded_ = false;
 };
 
 } // namespace FlashKdaFwdArch22

@@ -8,7 +8,7 @@
 
 namespace FlashKdaFwdArch22 {
 
-constexpr uint32_t kChunk = 64U;
+constexpr uint32_t kChunk = 32U;
 constexpr uint32_t kHeadDim = 128U;
 constexpr uint32_t kKiB = 1024U;
 
@@ -59,57 +59,99 @@ struct FlashKdaFwdTask {
 };
 static_assert(sizeof(FlashKdaFwdTask) == 32, "FlashKdaFwdTask must be 32 bytes");
 
-// Per-slot workspace. Two streams use two alternating waves of two chunks.
-// A core owns eight 516 KiB slots.
-constexpr uint32_t kWsQNormOff = 0 * kKiB;   // [64, 128] BF16 = 16 KiB
-constexpr uint32_t kWsKNormOff = 16 * kKiB;  // [64, 128] BF16 = 16 KiB
-constexpr uint32_t kWsQDiagOff = 32 * kKiB;  // [4, 16, 128] BF16 = 16 KiB (midpoint-shifted diag Q)
-constexpr uint32_t kWsKDiagLOff = 48 * kKiB; // [4, 16, 128] BF16 = 16 KiB (midpoint-shifted diag K left)
-constexpr uint32_t kWsKDiagROff = 64 * kKiB; // [4, 16, 128] BF16 = 16 KiB (midpoint-shifted diag K right)
-constexpr uint32_t kWsQTopOff = 80 * kKiB;   // [4, 16, 128] BF16 = 16 KiB (off-diag left Q)
-constexpr uint32_t kWsKTopOff = 96 * kKiB;   // [4, 16, 128] BF16 = 16 KiB (off-diag left K)
-constexpr uint32_t kWsKOffOff =
-    112 * kKiB; // [6, 16, 128] BF16 = 24 KiB (6 bridged off-diag K_bot: (1,0),(2,0),(2,1),(3,0),(3,1),(3,2))
-constexpr uint32_t kWsQgOff = 136 * kKiB;           // [64, 128] BF16 = 16 KiB
-constexpr uint32_t kWsKgOff = 152 * kKiB;           // [64, 128] BF16 = 16 KiB
-constexpr uint32_t kWsKbgOff = 168 * kKiB;          // [64, 128] BF16 = 16 KiB
-constexpr uint32_t kWsVbOff = 184 * kKiB;           // [64, 128] BF16 = 16 KiB
-constexpr uint32_t kWsAqkF32Off = 200 * kKiB;       // [64, 64] FP32 = 16 KiB
-constexpr uint32_t kWsAkkRawF32Off = 216 * kKiB;    // [64, 64] FP32 = 16 KiB
-constexpr uint32_t kWsAqkBf16Off = 232 * kKiB;      // [64, 64] BF16 =  8 KiB
-constexpr uint32_t kWsAkkStageBf16Off = 240 * kKiB; // [64, 64] BF16 signed triangular factors
-constexpr uint32_t kWsAkkBf16Off = 248 * kKiB;      // BF16 packed diagonal [64,16], pair [32,16], corner [32,32]
-constexpr uint32_t kWsWBf16Off = 256 * kKiB;        // [64, 128] BF16 = 16 KiB
-constexpr uint32_t kWsUF32Off = 272 * kKiB;         // [64, 128] FP32 = 32 KiB
-constexpr uint32_t kWsWhF32Off = 304 * kKiB;        // [64, 128] FP32 = 32 KiB
-constexpr uint32_t kWsQgHF32Off = 336 * kKiB;       // [64, 128] FP32 = 32 KiB
-constexpr uint32_t kWsVNewBf16Off = 368 * kKiB;     // [64, 128] BF16 = 16 KiB
-constexpr uint32_t kWsOIntraF32Off = 384 * kKiB;    // [64, 128] FP32 = 32 KiB
-constexpr uint32_t kWsDeltaHF32Off = 416 * kKiB;    // [128, 128] FP32 = 64 KiB
-constexpr uint32_t kWsHBf16Off = 480 * kKiB;        // [128, 128] BF16 = 32 KiB
-constexpr uint32_t kWsEye16Off = 512 * kKiB;        // [16, 16] BF16 identity matrix = 512 B
-constexpr uint32_t kWsSlotBytes = 516 * kKiB;       // 528,384 B per slot (512B aligned)
-constexpr uint32_t kBatchW = 4U;                    // Two waves of two chunks per stream.
-constexpr uint32_t kWsCoreBytes = 2U * kBatchW * kWsSlotBytes; // 4128 KiB/core
-static_assert(kWsEye16Off + 16U * 16U * sizeof(uint16_t) <= kWsSlotBytes);
+// Per-slot workspace for Chunk-32. Two streams x 5 ring slots = 10 slots/core (4-chunk lookahead).
+// Each slot is 256 KiB (512B aligned) => 2.5 MiB/core (50 MiB on 20 AICs, 60 MiB on 24 AICs).
+// Score factors:
+//   GateKey=0 (safe_gate): [QScore(8K), KScorePlus(8K)] contiguous [64, 128] @ 0 KiB; KScoreMinus(8K) @ 16 KiB
+//   GateKey=1 (general):   QDiag(8K)@0K, KDiagL(8K)@8K, KDiagR(8K)@16K, QTop16(4K)@24K, KTop16(4K)@28K, KOff16(4K)@32K
+constexpr uint32_t kWsQScoreOff = 0 * kKiB;       // [32, 128] BF16 =  8 KiB
+constexpr uint32_t kWsKScorePlusOff = 8 * kKiB;   // [32, 128] BF16 =  8 KiB
+constexpr uint32_t kWsKScoreMinusOff = 16 * kKiB; // [32, 128] BF16 =  8 KiB
+constexpr uint32_t kWsQTopOff = 24 * kKiB;        // [16, 128] BF16 =  4 KiB (GateKey=1)
+constexpr uint32_t kWsKTopOff = 28 * kKiB;        // [16, 128] BF16 =  4 KiB (GateKey=1)
+constexpr uint32_t kWsKOffOff = 32 * kKiB;        // [16, 128] BF16 =  4 KiB (GateKey=1)
+constexpr uint32_t kWsQgOff = 36 * kKiB;          // [32, 128] BF16 =  8 KiB
+constexpr uint32_t kWsKgOff = 44 * kKiB;          // [32, 128] BF16 =  8 KiB
+constexpr uint32_t kWsKbgOff = 52 * kKiB;         // [32, 128] BF16 =  8 KiB
+constexpr uint32_t kWsVbOff = 60 * kKiB;          // [32, 128] BF16 =  8 KiB
+constexpr uint32_t kWsScoreF32Off = 68 * kKiB;    // [64,  32] FP32 =  8 KiB (rows 0..31 Aqk, rows 32..63 AkkRaw)
+constexpr uint32_t kWsAqkBf16Off = 76 * kKiB;     // [32,  32] BF16 =  2 KiB
+constexpr uint32_t kWsAkkBf16Off = 78 * kKiB;     // [32,  32] BF16 =  2 KiB (exact FP32-solved Akk = (I+L)^{-1})
+constexpr uint32_t kWsWBf16Off = 80 * kKiB;       // [32, 128] BF16 =  8 KiB (SaveKey=1 only)
+constexpr uint32_t kWsUF32Off = 88 * kKiB;        // [32, 128] FP32 = 16 KiB (SaveKey=1)
+constexpr uint32_t kWsWhF32Off = 104 * kKiB;      // [32, 128] FP32 = 16 KiB (SaveKey=1)
+constexpr uint32_t kWsQgHF32Off = 120 * kKiB;     // [32, 128] FP32 = 16 KiB (SaveKey=1)
+constexpr uint32_t kWsVNewBf16Off = 136 * kKiB;   // [32, 128] BF16 =  8 KiB (SaveKey=1)
+constexpr uint32_t kWsOIntraF32Off = 144 * kKiB;  // [32, 128] FP32 = 16 KiB (SaveKey=1)
+constexpr uint32_t kWsDeltaHF32Off = 160 * kKiB;  // [128,128] FP32 = 64 KiB
+constexpr uint32_t kWsHBf16Off = 224 * kKiB;      // [128,128] BF16 = 32 KiB
+constexpr uint32_t kWsSlotBytes = 256 * kKiB;     // 262,144 B per slot (512B aligned)
+constexpr uint32_t kBatchW = 5U;                  // 5-slot ring per stream for zero-wait 4-chunk lookahead
+constexpr uint32_t kBatchMask = 3U;               // 4-slot mask for SaveKey=1 / short-seq fallback loops (< kBatchW)
+constexpr uint32_t kWsCoreBytes = 2U * kBatchW * kWsSlotBytes;
+static_assert(kWsHBf16Off + 32U * kKiB == kWsSlotBytes);
 static_assert(kWsSlotBytes % 512U == 0U);
+static_assert(kWsCoreBytes % 512U == 0U);
+
+// Path B (Small-B*H multi-core producer-consumer + 2D dynamic (P_time, vBands) with FP32 state) workspace layout:
+//   [0, flagsBytes)                        : Zero-initialized 128B-aligned epoch flags (DAV_2201 st_dev requires
+//   addr%128 < 32!) [flagsBytes, + numSegs*16*84 KiB)      : Shared ring slots (exact same offsets 0..80 KiB as Path
+//   A!) [consOff, + consumerAic*256 KiB)       : Per-consumer private deltaH(64K) + H_bf16(32K) + H_spec/repair(96K) +
+//   H_end(64K)
+constexpr uint32_t kMaxCores = 64U;
+constexpr uint32_t kSmallMaxSegs = 64U;      // Up to kMaxCores virtual (stream, time_seg) segments
+constexpr uint32_t kSmallWarmupChunks = 32U; // 1024-token warm-up for speculative time-split segments
+constexpr uint32_t kSmallSlots = 16U;
+constexpr uint32_t kSmallSlotMask = kSmallSlots - 1U;
+constexpr uint32_t kSmallSlotBytes = 84U * kKiB;    // Covers kWsQScoreOff(0K)..kWsAkkBf16Off+2K(80K)
+constexpr uint32_t kSmallConsDeltaHOff = 0U;        // [128, vCols] FP32 <= 64 KiB
+constexpr uint32_t kSmallConsHBf16Off = 64U * kKiB; // [128, vCols] BF16 <= 32 KiB
+constexpr uint32_t kSmallConsHSpecOff =
+    96U * kKiB; // [128, vCols] FP32 <= 64 KiB (reused as 84K repair slot if needed!)
+constexpr uint32_t kSmallConsVoteOff =
+    184U * kKiB; // 128B-aligned Phase 2 AIV1 repair vote flag (inside unused [180,192)K!)
+constexpr uint32_t kSmallConsHEndOff = 192U * kKiB; // [128, vCols] FP32 <= 64 KiB
+constexpr uint32_t kSmallConsBytes = 256U * kKiB;
+constexpr uint32_t kSmallSlotFlagStride =
+    1536U; // 128B-aligned: factor(0), score(128), solve(256), free[0..7](384..1280)
+constexpr uint32_t kSmallConsFlagStride = 512U;  // 128B-aligned: delta(0), h(128), exactDone(256), repairCmd(384)
+constexpr uint32_t kSmallSegFlagLast = 1U << 0;  // Segment owns final_state export
+constexpr uint32_t kSmallSegFlagFirst = 1U << 1; // Segment reads initial_state
+static_assert(kSmallSlotBytes % 512U == 0U);
+static_assert(kSmallSlotFlagStride % 128U == 0U);
+static_assert(kSmallConsFlagStride % 128U == 0U);
+static_assert(kSmallConsHSpecOff + kSmallSlotBytes <= kSmallConsHEndOff);
+static_assert(kSmallConsHEndOff + 64U * kKiB == kSmallConsBytes);
+
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C220_VEC__)
+__aicore__ inline uint32_t SmallConsFlagBase(uint32_t numSegs)
+#else
+inline uint32_t SmallConsFlagBase(uint32_t numSegs)
+#endif
+{
+    return numSegs * kSmallSlots * kSmallSlotFlagStride;
+}
+
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C220_VEC__)
+__aicore__ inline uint32_t SmallFlagsBytes(uint32_t numSegs, uint32_t consumerAic)
+#else
+inline uint32_t SmallFlagsBytes(uint32_t numSegs, uint32_t consumerAic)
+#endif
+{
+    const uint32_t raw = SmallConsFlagBase(numSegs) + consumerAic * kSmallConsFlagStride;
+    return (raw + 511U) & ~511U;
+}
 
 // Intra-MixBlock CrossCoreSetFlag/WaitFlag IDs (mode=2, strictly within 0..8)
-// Pass 1 (Pre-H, flags 0..4) and Pass 2 (Recurrent-H, flags 5..8) are disjoint
-constexpr uint16_t kFlagNormDone = 0U; // AIV -> AIC
-constexpr uint16_t kFlagNormGo = 1U;   // AIC -> AIV
-constexpr uint16_t kFlagP1S0a = 2U;    // AIV -> AIC
-constexpr uint16_t kFlagP1S1 = 3U;     // AIC -> AIV
-constexpr uint16_t kFlagP1S2 = 4U;     // AIV -> AIC
-// Pass 2 (opposite directions on DAV_2201 FFTS use separate hardware counters)
-constexpr uint16_t kFlagP2S3Ready0 = 5U; // AIC -> AIV (slot 0)
-constexpr uint16_t kFlagP2S4Ready0 = 5U; // AIV -> AIC (slot 0)
-constexpr uint16_t kFlagP2S5Ready0 = 6U; // AIC -> AIV (slot 0)
-constexpr uint16_t kFlagP2HReady0 = 6U;  // AIV -> AIC (slot 0 H_bf16 ready)
-constexpr uint16_t kFlagP2S3Ready1 = 7U; // AIC -> AIV (slot 1)
-constexpr uint16_t kFlagP2S4Ready1 = 7U; // AIV -> AIC (slot 1)
-constexpr uint16_t kFlagP2S5Ready1 = 8U; // AIC -> AIV (slot 1)
-constexpr uint16_t kFlagP2HReady1 = 8U;  // AIV -> AIC (slot 1 H_bf16 ready)
+constexpr uint16_t kFlagP1S0a = 0U;         // AIV -> AIC (S0 factors ready)
+constexpr uint16_t kFlagP1S1 = 1U;          // AIC -> AIV (S1 scoreF32 ready)
+constexpr uint16_t kFlagP1S2 = 2U;          // AIV -> AIC (S2 Aqk/Akk ready)
+constexpr uint16_t kFlagP2HReady = 3U;      // AIV -> AIC (H_bf16 ready for next chunk)
+constexpr uint16_t kFlagP2DeltaReady = 4U;  // AIC -> AIV (deltaH_f32 ready; in SaveKey=1 S5 ready)
+constexpr uint16_t kFlagP2S3Ready = 5U;     // AIC -> AIV (SaveKey=1: w, u, wH ready)
+constexpr uint16_t kFlagP2S4Ready = 6U;     // AIV -> AIC (SaveKey=1: v_new ready)
+constexpr uint16_t kFlagP2Delta1Ready = 5U; // AIC -> AIV (SaveKey=0 Dual: Stream 1 deltaH_f32 ready)
+constexpr uint16_t kFlagP2H1Ready = 6U;     // AIV -> AIC (SaveKey=0 Dual: Stream 1 H_bf16 ready)
 
 struct FlashKdaFwdTiling {
     uint32_t S;
@@ -149,11 +191,17 @@ struct FlashKdaFwdTiling {
 
     uint32_t initStateIsFp32;
     uint32_t finalStateIsFp32;
+
+    // Path B (SMALL_BH == 1) 2D dynamic (P_time, vBands) schedule parameters
+    uint32_t smallBhStreams;     // Number of virtual (stream, time_seg) segments
+    uint32_t smallBhVBands;      // V-band split in {1, 2, 4, 8} (vCols in {128, 64, 32, 16})
+    uint32_t smallBhConsumerAic; // numSegs * vBands
+    uint32_t smallBhScoreAic;    // activeAic - consumerAic (>= 1)
+    uint32_t smallBhMaxChunks;   // Max runChunks across virtual segments
+    uint32_t smallBhTimeSplit;   // 1 if any stream uses P_time >= 2 (enables exact FP32 verify/repair)
+    uint32_t smallBhTwoAivCons;  // 1 = 2-AIV Consumer w/ hardware CrossCoreSetFlag<2>, 0 = 1-AIV Consumer
 };
 
-// Only the fixed header is loaded into registers. The per-core ranges and
-// active task records are read directly from the tiling buffer in GM.
-constexpr uint32_t kMaxCores = 24U;
 constexpr uint32_t kMaxTasks = 1000U;
 struct FlashKdaFwdTilingData {
     FlashKdaFwdTiling header;
