@@ -285,13 +285,22 @@ struct Plan {
         a.pos = b.pos = lane;
         bool left = NextBlock(a);
         bool right = NextBlock(b);
+        // 首次装入依赖初始化。后续装入由前一轮 Solve 前的低位 UB 交接保护。
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(static_cast<event_t>(0));
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(static_cast<event_t>(0));
         bool preferRight = (lane & 1U) != 0;
         while (left || right) {
             bool second = !left;
             if (left && right) {
                 second = preferRight;
                 // 仅在两边槽都忙时轮询。分数相同可直接开始准备，异步等分留在发布因子后。
-                while (!SlotReady(second ? b.job : a.job)) second = !second;
+                if (!SlotReady(second ? b.job : a.job)) {
+                    second = !second;
+                    if (!SlotReady(second ? b.job : a.job)) {
+                        kernel.FinishSolve();
+                        do { second = !second; } while (!SlotReady(second ? b.job : a.job));
+                    }
+                }
                 const Job &pick = second ? b.job : a.job;
                 const Job &peer = second ? a.job : b.job;
                 if (pick.score != peer.score && !ScoreReady(pick) && SlotReady(peer) && ScoreReady(peer)) {
@@ -300,11 +309,12 @@ struct Plan {
                 preferRight = !second;
             }
             const Job &j = second ? b.job : a.job;
-            if (j.epoch > 1) Wait(j.flag + 2 * LINE, j.epoch - 1);
-            kernel.Run(j);
+
+            kernel.Run<true>(j);
             if (second) right = NextBlock(b);
             else left = NextBlock(a);
         }
+        kernel.FinishSolve();
     }
 #endif
     __aicore__ inline void Run()

@@ -109,11 +109,12 @@ struct PrepareVec {
     }
 
     // 标量输入按 32B 填充行读入，可处理 token-major 和任意大步长。
+    template <bool Pipelined = false>
     __aicore__ inline void LoadScalar(GM_ADDR pointer, uint64_t stride,
                                      uint32_t offset, uint32_t valid)
     {
         auto dst = Ub<float>(offset, 256);
-        Fence<HardEvent::V_MTE2>();
+        if constexpr (!Pipelined) Fence<HardEvent::V_MTE2>();
         // 标量行距短于 128 B 时，取连续包围区间，再从 UB 选出本头的 32 项。
         // 临时复用矩阵载入前空闲的 Input 与 Fp，选取范围止于最后一个有效元素。
         if (valid == 32 && stride != 0 && stride < 128 / sizeof(float)) {
@@ -297,15 +298,32 @@ struct PrepareVec {
         PipeBarrier<PIPE_V>();
     }
 
+    // 只保留已经发出 GM 写入的那份解的标志地址和代次，游标推进不影响它。
+    GM_ADDR pendingFlag = nullptr;
+    uint32_t pendingEpoch = 0;
+    __aicore__ inline void FinishSolve()
+    {
+        if (pendingEpoch == 0) return;
+        WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        Post(pendingFlag, pendingEpoch);
+        pendingEpoch = 0;
+    }
+
+    template <bool Pair = false>
     __aicore__ inline void Run(const Job &j)
     {
         const uint32_t valid = j.valid;
-        LoadScalar(j.g, j.gStride, GPad, valid);
+        LoadScalar<Pair>(j.g, j.gStride, GPad, valid);
         LoadScalar(j.beta, j.betaStride, BPad, valid);
         // 短步长 g、beta 已用完 Input 暂存区。搬入本块 QKV，与前缀和重叠。
         // score 按序列、key head 及块唯一。仅复用门控前的只读数据。
         const bool hit = prevScore == j.score && prevK == j.k && prevQ == j.q && prevValid == j.valid;
         QueueQkv(j, hit);
+        if constexpr (Pair) {
+            // 上面只读用户输入。必须先发布旧解才能等下一代槽，也避免任何新记录写入。
+            FinishSolve();
+            if (j.epoch > 1) Wait(j.flag + 2 * LINE, j.epoch - 1);
+        }
         auto prefix = Ub<float>(Prefix, 256);
         auto gpad = Ub<float>(GPad, 256);
         // LoadScalar 已等待 MTE2_V，两个槽在各级间轮转，源和目的整槽分离。
@@ -434,13 +452,21 @@ struct PrepareVec {
         PipeBarrier<PIPE_V>();
         Cast(work, Ub<bfloat16_t>(Input, 1024), RoundMode::CAST_NONE, 1024);
         PipeBarrier<PIPE_V>();
+        // 下一次 G 装载可写 Input、GPad。Solve 和解写回只用 Work、X、系数及 Output。
+        if constexpr (Pair) Fence<HardEvent::V_MTE2>();
         Solve(valid);
         Fence<HardEvent::MTE3_V>();
         Cast(Ub<bfloat16_t>(Output, 1024), Ub<float>(X, 1024), RoundMode::CAST_RINT, 1024);
         Fence<HardEvent::V_MTE3>();
         DataCopy(Gm<bfloat16_t>(j.rec + 36864), Ub<bfloat16_t>(Output, 1024), 1024);
-        Fence<HardEvent::MTE3_S>();
-        PublishSolve(j);
+        if constexpr (Pair) {
+            SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+            pendingFlag = j.flag + LINE;
+            pendingEpoch = j.epoch;
+        } else {
+            Fence<HardEvent::MTE3_S>();
+            PublishSolve(j);
+        }
         prevScore = j.score;
         prevQ = j.q;
         prevK = j.k;
