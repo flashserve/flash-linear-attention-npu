@@ -16,6 +16,7 @@
 #define CAUSAL_CONV1D_TILING_PLANNER_H
 
 #include "causal_conv1d_tiling_utils.h"
+#include "arch92/causal_conv1d_tiling_arch_sel.h"
 #include "../op_kernel/causal_conv1d_tiling_data.h"
 
 namespace optiling::causal_conv1d_host {
@@ -23,6 +24,16 @@ namespace optiling::causal_conv1d_host {
 using namespace Ops::Transformer::OpTiling;
 
 inline int64_t ComputeUbLimitedBaseDim(uint64_t ubSize);
+
+inline int64_t ComputeFnUbLimitedBaseDim(gert::TilingContext *context, uint64_t ubSize)
+{
+    const int32_t bytesPerElem = CausalConv1dArch::FnBudgetBytesPerElem(context);
+    if (ubSize <= static_cast<uint64_t>(FN_UB_RESERVED_BYTES) || bytesPerElem <= 0) {
+        return 0;
+    }
+    const int64_t budgetBytes = static_cast<int64_t>(ubSize) - FN_UB_RESERVED_BYTES;
+    return AlignDownInt64(budgetBytes / bytesPerElem, DIM_ALIGN_ELEMS);
+}
 
 // Widest update stride tier whose real UB footprint fits the platform budget.
 // RegBase UPDATE uses the row layout in kUpdateRegbaseFootprintBytes; arch32
@@ -165,91 +176,12 @@ inline int64_t ComputeUbLimitedBaseDim(uint64_t ubSize)
     return AlignDownInt64(budgetBytes / kBytesPerElem, DIM_ALIGN_ELEMS);
 }
 
-// A6 FN variant: the 9201 kernel spends one extra calc float tile for hasBias
-// (kA6FnBytesPerElem), so the FN base-dim cap must use that footprint. Every
-// other target keeps ComputeUbLimitedBaseDim unchanged.
-inline int64_t ComputeFnUbLimitedBaseDim(gert::TilingContext *context, uint64_t ubSize)
-{
-    if (!IsAscend960DT(context)) {
-        return ComputeUbLimitedBaseDim(ubSize);
-    }
-    if (ubSize <= static_cast<uint64_t>(FN_UB_RESERVED_BYTES)) {
-        return 0;
-    }
-    const int64_t budgetBytes = static_cast<int64_t>(ubSize) - FN_UB_RESERVED_BYTES;
-    return AlignDownInt64(budgetBytes / kA6FnBytesPerElem, DIM_ALIGN_ELEMS);
-}
-
 inline DimTileChoice ChooseFnTokenFirstBaseDimChoice(int64_t dim, int64_t maxBaseDim)
 {
     if (dim <= 0 || dim > maxBaseDim) {
         return {};
     }
     return {dim, 1, 1};
-}
-
-// Per-core token count for a dim co-split choice. Mirrors the token-block plan:
-// the token budget shrinks by the dim-tile count, then tasks are strided across
-// cores. Used only by the A6 work-balance heuristic below.
-inline int64_t FnCoSplitTokensPerCore(int64_t cuSeqlen, int64_t baseDimCnt, uint32_t coreNum,
-                                      int64_t *gridOut = nullptr)
-{
-    if (cuSeqlen <= 0 || baseDimCnt <= 0 || coreNum == 0) {
-        return std::numeric_limits<int64_t>::max();
-    }
-    const int64_t budget = std::max<int64_t>(1, static_cast<int64_t>(coreNum) / baseDimCnt);
-    const int64_t tokenBlockSize = CeilDivInt64(cuSeqlen, budget);
-    const int64_t tokenBlockCnt = CeilDivInt64(cuSeqlen, tokenBlockSize);
-    const int64_t gridSize = tokenBlockCnt * baseDimCnt;
-    const int64_t blockDim = std::min<int64_t>(gridSize, budget * baseDimCnt);
-    const int64_t rounds = CeilDivInt64(tokenBlockCnt, blockDim);
-    if (gridOut != nullptr) {
-        *gridOut = blockDim;
-    }
-    return rounds * tokenBlockSize;
-}
-
-// A6-only: pick the dim tile count that divides dim evenly and leaves each core
-// with the smallest token x dim work. The canonical split can leave a core idle
-// (e.g. dim=12288 -> 3x4096 runs 63 cores, while 12288/4 = 3072 fills all 64).
-// Only replaces the canonical choice on a strict win in the caller.
-inline DimTileChoice ChooseFnDimCoSplitBalancedByWork(gert::TilingContext *context, int64_t dim, int64_t cuSeqlen,
-                                                      uint64_t ubSize, uint32_t coreNum)
-{
-    DimTileChoice best;
-    if (dim <= 0 || cuSeqlen <= 0 || coreNum == 0) {
-        return best;
-    }
-    const int64_t maxBaseDim = ComputeFnUbLimitedBaseDim(context, ubSize);
-    if (maxBaseDim <= 0) {
-        return best;
-    }
-    const int64_t maxCnt = std::min<int64_t>(static_cast<int64_t>(coreNum), dim / DIM_ALIGN_ELEMS);
-    int64_t bestWork = std::numeric_limits<int64_t>::max();
-    int64_t bestGrid = 0;
-    for (int64_t cnt = 1; cnt <= maxCnt; ++cnt) {
-        if (dim % cnt != 0) {
-            continue;
-        }
-        const int64_t baseDim = dim / cnt;
-        // Keep the tile wide enough to carry real Vector work: shrinking to a few
-        // dozen elements per task only adds per-task Scalar prologue on shapes
-        // that are already launch-bound, so cap the shrink at half the UB-limited
-        // width. This still admits dim=12288 -> 3072x4 and dim=36864 -> 2304x16
-        // while rejecting dim=4608 -> 96x48.
-        if (baseDim <= 0 || (baseDim % DIM_ALIGN_ELEMS != 0) || baseDim > maxBaseDim || 2 * baseDim < maxBaseDim) {
-            continue;
-        }
-        int64_t grid = 0;
-        const int64_t tokensPerCore = FnCoSplitTokensPerCore(cuSeqlen, cnt, coreNum, &grid);
-        const int64_t work = tokensPerCore * baseDim;
-        if (work < bestWork || (work == bestWork && grid > bestGrid)) {
-            bestWork = work;
-            bestGrid = grid;
-            best = {baseDim, cnt, cnt};
-        }
-    }
-    return best;
 }
 
 inline DimTileChoice ChooseFnTokenDimCoSplitBaseDimChoice(gert::TilingContext *context, int64_t dim, uint64_t ubSize,
@@ -399,7 +331,8 @@ inline FnHostPlan ChooseFnHostPlan(gert::TilingContext *context, const CausalCon
 
     // The per-core tile stride is sized from the platform UB capacity, so the
     // single-column fast path is available up to that dynamic limit instead of
-    // a fixed 4096. On A6 the FN kernel spends one extra calc tile (hasBias).
+    // a fixed 4096. The per-column byte cost comes from the arch hook because an
+    // arch may spend extra calc/output slots on the FN path.
     const int64_t maxBaseDim = ComputeFnUbLimitedBaseDim(context, ubSize);
     if (maxBaseDim <= 0) {
         return plan;
@@ -409,29 +342,7 @@ inline FnHostPlan ChooseFnHostPlan(gert::TilingContext *context, const CausalCon
         plan.baseDimChoice = ChooseFnTokenFirstBaseDimChoice(tiling.dim, maxBaseDim);
     } else {
         plan.baseDimChoice = ChooseFnTokenDimCoSplitBaseDimChoice(context, tiling.dim, ubSize, coreNum);
-        // A6-only: re-check with the real token count. A tile count that leaves a
-        // core idle (e.g. dim=12288 -> 3x4096 runs 63 cores) loses to one that
-        // fills all cores even with narrower tiles. Only replaces on a strict win;
-        // other SOCs keep the canonical co-split untouched.
-        const DimTileChoice workBalanced =
-            IsAscend960DT(context)
-                ? ChooseFnDimCoSplitBalancedByWork(context, tiling.dim, tiling.cuSeqlen, ubSize, coreNum)
-                : DimTileChoice{};
-        if (workBalanced.baseDim > 0 && plan.baseDimChoice.baseDimCnt > 0) {
-            const int64_t curWork =
-                FnCoSplitTokensPerCore(tiling.cuSeqlen, plan.baseDimChoice.baseDimCnt, coreNum) *
-                plan.baseDimChoice.baseDim;
-            const int64_t newWork =
-                FnCoSplitTokensPerCore(tiling.cuSeqlen, workBalanced.baseDimCnt, coreNum) * workBalanced.baseDim;
-            if (newWork < curWork) {
-                OP_LOGD(context,
-                        "FnDimCoSplit: work-balanced dim[%ld] cuSeqlen[%ld] cnt[%ld] baseDim[%ld] "
-                        "(was cnt[%ld] baseDim[%ld], work %ld -> %ld).",
-                        tiling.dim, tiling.cuSeqlen, workBalanced.baseDimCnt, workBalanced.baseDim,
-                        plan.baseDimChoice.baseDimCnt, plan.baseDimChoice.baseDim, curWork, newWork);
-                plan.baseDimChoice = workBalanced;
-            }
-        }
+        CausalConv1dArch::RefineFnBaseDimChoice(context, tiling, ubSize, coreNum, plan.baseDimChoice);
     }
 
     if (plan.baseDimChoice.baseDim <= 0 || plan.baseDimChoice.baseDimCnt <= 0) {

@@ -45,7 +45,7 @@ public:
         this->numAcceptedTokensGm.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(numAcceptedTokens));
         this->numAcceptedTokensI32Gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(numAcceptedTokens));
         this->yGm.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(y));
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
+#if defined(CAUSAL_CONV1D_USE_REGBASE)
         this->pipe.InitBuffer(this->inBuf, kTotalRows * this->TileStep() * sizeof(T));
         AllocUpdateEvents();
 #else
@@ -66,7 +66,7 @@ public:
             return;
         }
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
+#if defined(CAUSAL_CONV1D_USE_REGBASE)
         ProcessUpdateRegbase();
 #else
         this->ProcessDefault();
@@ -84,7 +84,7 @@ private:
     static constexpr int32_t kTotalRows = kOutRow0 + kWinTokens;
     static constexpr int32_t kSpecKeepRows = kMaxWidth - 2;
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
+#if defined(CAUSAL_CONV1D_USE_REGBASE)
     TEventID updateMte2ToVEvent_;
     TEventID updateVToMte2Event_;
     TEventID updateMte2ToMte3Event_;
@@ -115,7 +115,7 @@ private:
 
     __aicore__ inline void ReleaseTaskResources()
     {
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
+#if defined(CAUSAL_CONV1D_USE_REGBASE)
         ReleaseUpdateEvents();
 #else
         this->ReleaseEvents();
@@ -127,7 +127,7 @@ private:
         return this->inBuf.template Get<T>()[row * this->TileStep()];
     }
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
+#if defined(CAUSAL_CONV1D_USE_REGBASE)
     // 2D row copy with a per-row fallback when a row gap is not expressible in
     // 32B blocks (x row stride is a runtime view stride).
     __aicore__ inline void CopyRowsGmToUb(LocalTensor<T> dst, GlobalTensor<T> src, int64_t srcOffset, int32_t rows,
@@ -170,38 +170,11 @@ private:
         }
     }
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
-    // UB -> UB row copy (PIPE_V). copy_ubuf_to_ubuf counts bursts and gaps in
-    // 32B blocks, so the burst length is rounded up: the extra elements only land
-    // in each row's padding inside the aligned tile stride and are never read.
-    __aicore__ inline void CopyRowsUbToUb(LocalTensor<T> dst, LocalTensor<T> src, int32_t rows, int32_t blockDim)
-    {
-        constexpr int32_t kBytesPerBlock = 32;
-        const int32_t blockLen = (blockDim * static_cast<int32_t>(sizeof(T)) + kBytesPerBlock - 1) / kBytesPerBlock;
-        const int32_t strideBlocks = this->TileStep() * static_cast<int32_t>(sizeof(T)) / kBytesPerBlock;
-        const int32_t rowGap = strideBlocks - blockLen;
-        if (blockLen <= 0 || rowGap < 0 || blockLen > 65535 || rowGap > 65535) {
-            return;
-        }
-        const DataCopyParams params{static_cast<uint16_t>(rows), static_cast<uint16_t>(blockLen),
-                                    static_cast<uint16_t>(rowGap), static_cast<uint16_t>(rowGap)};
-        DataCopy(dst, src, params);
-    }
-
-    // A6 update writes y in place over x, so by the time a later window runs the
-    // x GM rows covering its history already hold outputs. The previous window's
-    // token block is still intact in UB (only `out` rows are overwritten), so the
-    // history rows are shifted from there instead of re-reading x GM.
+#if defined(CAUSAL_CONV1D_UPDATE_ARCH)
     __aicore__ inline void ShiftUpdateHistoryFromPreviousWindow(int32_t baseDim)
     {
-        const int32_t histCount = static_cast<int32_t>(this->tilingData_->width) - 1;
-        const int32_t histRow0 = kMaxWidth - static_cast<int32_t>(this->tilingData_->width);
-        LocalTensor<T> region = Row(kWindowRow0);
-        // Destination rows [histRow0, histRow0+histCount) hold tokens
-        // [winStart-histCount, winStart); the previous window's token block sits
-        // exactly kWinTokens rows lower.
-        CopyRowsUbToUb(region[histRow0 * this->TileStep()], region[(histRow0 + kWinTokens) * this->TileStep()],
-                       histCount, baseDim);
+        CausalConv1dArch::ShiftUpdateHistoryFromPreviousWindow(Row(kWindowRow0), this->tilingData_, baseDim,
+                                                              this->TileStep(), kWinTokens);
     }
 #endif
 
@@ -236,12 +209,8 @@ private:
                            this->tilingData_->xTokenStride, baseDim);
             return;
         }
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
-        // A6 update writes y in place over x, so the x GM rows that used to seed
-        // this window's history are already outputs. Shift them from the previous
-        // window's UB token block first, then load only the fresh token rows.
+#if defined(CAUSAL_CONV1D_UPDATE_ARCH)
         ShiftUpdateHistoryFromPreviousWindow(baseDim);
-        // The shift (PIPE_V) reads rows the MTE2 token load below overwrites.
         SetFlag<HardEvent::V_MTE2>(updateVToMte2Event_);
         WaitFlag<HardEvent::V_MTE2>(updateVToMte2Event_);
         const int64_t xOffset =
@@ -249,8 +218,6 @@ private:
         CopyRowsGmToUb(region[kHistRows * this->TileStep()], this->xGm, xOffset, winLen,
                        this->tilingData_->xTokenStride, baseDim);
 #else
-        // Window k>0 re-reads its history rows from x so the region stays one
-        // contiguous run: row histRow0+r holds token winStart-histCount+r.
         const int64_t xOffset = this->XRowOffset(static_cast<int64_t>(start) + winStart - histCount,
                                                  this->tilingData_->xTokenStride) +
                                 channelStart;

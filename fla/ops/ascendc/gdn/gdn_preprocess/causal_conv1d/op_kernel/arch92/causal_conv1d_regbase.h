@@ -97,8 +97,6 @@ __aicore__ inline void RestoreFnLocalPartialsRegbase(
     }
 }
 
-// hasBias: bias 在 silu 之前加进 output（out = act(acc + bias)），只读不参与
-// state 递推，寄存器开销 1 个 RegTensor<float>。默认 false 时与上游等价。
 template <typename T, int32_t kTemplateWidth, bool hasActivation, bool hasBias = false>
 __aicore__ inline void ComputeFnRollingTokenRegbase(
     LocalTensor<T> ring, LocalTensor<float> weightF, LocalTensor<float> state0F, LocalTensor<float> state1F,
@@ -173,7 +171,6 @@ __aicore__ inline void ComputeFnRollingTokenRegbase(
             }
             StoreAlign<float>(state0Addr + j * REGBASE_VECTOR_LENGTH, state0F, pregLoop);
 
-            // hasBias：bias 叠加在激活之前（vllm 语义 out = act(acc + bias)）。
             if constexpr (hasBias) {
                 LoadAlign<float>(biasRegF, biasAddr + j * REGBASE_VECTOR_LENGTH);
                 Add(outputF, outputF, biasRegF, pregLoop);

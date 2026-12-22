@@ -38,17 +38,7 @@ __aicore__ inline int32_t SlotPrefetch(int32_t t)
     return (t + 4) % kRingSlotCnt;
 }
 
-// FromCalcBuf below lays out MAX_WIDTH + 4 float tiles:
-// weightF[MAX_WIDTH], biasF, accF, tmpF, currF. Pin the allocation to that
-// layout so an edit of any slot count fails the build instead of silently
-// shifting every buffer. Only 3510 drops the trailing tile: it aliases state2
-// onto biasF and must never read currF. 9201 reads currF (state2 when hasBias
-// is on), so it must be allocated.
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
-static_assert(kCalcSlotCnt == MAX_WIDTH + 3, "3510 allocates through tmpF; currF stays unbacked");
-#else
-static_assert(kCalcSlotCnt == MAX_WIDTH + 4, "CalcBufLayout addresses MAX_WIDTH + 4 tiles");
-#endif
+static_assert(kCalcSlotCnt >= MAX_WIDTH + 3, "CalcBufLayout addresses at least the first three float tiles");
 
 struct CalcBufLayout {
     AscendC::LocalTensor<float> weightF;
@@ -68,8 +58,6 @@ struct CalcBufLayout {
         layout.biasF = calc[MAX_WIDTH * tileStep];
         layout.accF = layout.biasF[tileStep];
         layout.tmpF = layout.accF[tileStep];
-        // RegBase archs never read currF: its slot pays for the 2 extra output
-        // slots (see kCalcSlotCnt in causal_conv1d_tiling_data.h).
         layout.currF = layout.tmpF[tileStep];
         return layout;
     }
