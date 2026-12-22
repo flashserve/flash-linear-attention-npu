@@ -9,9 +9,7 @@ Daily 用于日常验证，只发布到华为云内源镜像的 [nightly/](https
 | Daily | GitHub Releases | 华为云镜像 `pypi/nightly/`，并更新 `latest/` | 每天北京时间 06:00 定时触发，也可手动触发 |
 | Release | GitHub Releases | GitHub Releases、华为云镜像 `pypi/` | 设置版本号并开启发布开关后手动触发 |
 
-Daily 每天北京时间 06:00（前一天 UTC 22:00）开始构建当天的包，选取截至当天 05:45 的 `main` 和计划内尚未正式发布的版本分支提交。包日期决定版本号和模型回归星期。任务延迟启动或手动补跑时，直到次日 06:00 前都使用同一包日期和源码截点。
-
-Release 构建指定版本分支的最新提交。手动触发步骤和仓库变量见 [CI 发布说明](../ci/publish/README.md)。
+Daily 按北京时间当天 05:45 的源码截点构建 `main` 和计划内尚未正式发布的版本分支。定时任务使用 UTC 前一天 22:00 的 Cron 表达式，手动触发沿用相同截点。Release 构建指定版本分支的最新提交。手动触发步骤和仓库变量见 [CI 发布说明](../ci/publish/README.md)。
 
 Release 可以沿用版本号重新发布。OBS 中没有同名包时直接上传，已有同名包且大小和 ETag 与本地文件一致时跳过上传，否则覆盖同名对象。上传后再次核对大小和 ETag，校验失败时任务报错。重新下载同版本包时，建议核对 GitHub Release 附件中的 `SHA256SUMS`。
 

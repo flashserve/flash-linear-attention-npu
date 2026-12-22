@@ -23,7 +23,7 @@ import obs_publish as obs
 import upload_plan
 import wheel_contract as wheels
 
-MONDAY = dt.datetime(2026, 12, 14, 6, tzinfo=ci.TIMEZONE)
+MONDAY = dt.date(2026, 12, 14)
 SHA = "a" * 40
 SETTINGS = {"RELEASE_ENABLED": "true", "RELEASE_VERSION": "26.11.0"}
 REF = {"ref": "refs/heads/v26.11.0", "object": {"type": "commit", "sha": SHA}}
@@ -89,11 +89,6 @@ class TriggerTests(unittest.TestCase):
         for ref in (dict(REF, ref="refs/tags/v26.11.0"), dict(REF, object=dict(type="commit", sha="1234567"))):
             with patch.object(ci, "request_json", return_value=ref), self.assertRaises(ValueError):
                 ci.workflow_plan("release", "workflow_dispatch", SETTINGS, MONDAY)
-
-    def test_release_keeps_local_date_before_daily_trigger(self):
-        with patch.object(ci, "request_json", return_value=REF):
-            plan = ci.workflow_plan("release", "workflow_dispatch", SETTINGS, MONDAY.replace(hour=5, minute=59))
-        self.assertEqual(plan["date"], "20261214")
 
     def test_trigger_modes_and_independent_native_jobs(self):
         import yaml
