@@ -232,6 +232,30 @@ struct PrepareVec {
         DataCopy(Gm<bfloat16_t>(rec + Offset), output, 4096);
     }
 
+    // 满 32 行时，系数起点和更新行数在编译期固定。主元依赖和屏障仍逐行保留。
+    template <uint32_t K, uint32_t First>
+    __aicore__ inline void FullRows(LocalTensor<float> x, LocalTensor<float> coeff)
+    {
+        constexpr uint32_t rows = 31 - K;
+        auto pivot = x[K * 32];
+        if constexpr (K <= 16) {
+            constexpr uint8_t repeats = (rows + 7) / 8;
+            MulAddDst(pivot[32], pivot, coeff[First * 8], uint64_t{64}, repeats,
+                      {4, 0, 1, 32, 0, 8});
+            if constexpr (K > 8) {
+                MulAddDst(pivot[40], pivot[8], coeff[First * 8], uint64_t{64}, repeats,
+                          {4, 0, 1, 32, 0, 8});
+            }
+        } else {
+            MulAddDst(pivot[32], pivot, coeff[First * 8], uint64_t{32},
+                      static_cast<uint8_t>(rows), {1, 1, 0, 4, 0, 1});
+        }
+        PipeBarrier<PIPE_V>();
+        if constexpr (K < 30) {
+            FullRows<K + 1, First + ((rows + 7) & ~7u)>(x, coeff);
+        }
+    }
+
     __aicore__ inline void Solve(uint32_t valid)
     {
         auto x = Ub<float>(X, 40 * 32);
@@ -244,6 +268,11 @@ struct PrepareVec {
         PipeBarrier<PIPE_V>();
         Brcb(coeff, packed, PackedCount / 8, {1, 8});
         PipeBarrier<PIPE_V>();
+        if (valid == 32) {
+            FullRows<1, 0>(x, coeff);
+            PipeBarrier<PIPE_V>();
+            return;
+        }
         uint32_t first = 0;
         uint32_t k = 1;
         for (; k <= 16 && k + 1 < valid; ++k) {
@@ -337,18 +366,10 @@ struct PrepareVec {
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID4);
         DataCopy(Gm<bfloat16_t>(j.rec + GAMMA), gamma, 256);
         // 全部五笔完成才能发布。后续注意力写出前的 MTE3_V 也先于下一块复用。
-        Fence<HardEvent::MTE3_S>();
-        PublishFactor(j);
-        if (!hit) {
-            WaitScore(j);
-
-            auto scores = Gm<float>(j.score);
-            DataCacheCleanAndInvalid<float, CacheLine::ENTIRE_DATA_CACHE, DcciDst::CACHELINE_OUT>(scores);
-            DataSyncBarrier<MemDsbT::DDR>();
-            Fence<HardEvent::V_MTE2>();
-            DataCopy(Ub<float>(Kk, 1024), scores, 1024);
-            DataCopy(Ub<float>(Qk, 1024), scores[1024], 1024);
-        }
+        SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        // 预先标记旧打分缓冲可写，未命中才配对。MTE2 不依赖下面的门控计算。
+        if (!hit) SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        // 只用本块 G，Delta / Work / Broadcast 与异步写回的 FactorOut 无交叠。
         auto delta = Ub<float>(Delta, 1024);
         auto work = Ub<float>(Work, 1024);
         auto gdense = Ub<float>(G, 32);
@@ -361,6 +382,18 @@ struct PrepareVec {
         PipeBarrier<PIPE_V>();
         Exp(work, work, 1024);
         PipeBarrier<PIPE_V>();
+        WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        PublishFactor(j);
+        if (!hit) {
+            WaitScore(j);
+
+            auto scores = Gm<float>(j.score);
+            DataCacheCleanAndInvalid<float, CacheLine::ENTIRE_DATA_CACHE, DcciDst::CACHELINE_OUT>(scores);
+            DataSyncBarrier<MemDsbT::DDR>();
+            WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+            DataCopy(Ub<float>(Kk, 1024), scores, 1024);
+            DataCopy(Ub<float>(Qk, 1024), scores[1024], 1024);
+        }
         if (!hit) Fence<HardEvent::MTE2_V>();
         Mul(work, work, Ub<float>(Qk, 1024), 1024);
         PipeBarrier<PIPE_V>();
