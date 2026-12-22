@@ -128,6 +128,9 @@ ACLNN 返回码：
 | `ACLNN_ERR_INNER_NULLPTR` | Contiguous/ViewCopy 等内部算子未返回有效 tensor |
 | `ACLNN_ERR_INNER` | kernel executor 执行失败 |
 
+变长序列边界或初始状态形状校验失败时，报错保留 ACLNN 参数名 `cuSeqlens` 或 `initialState`，
+并包含对应的 Python 参数名 `cu_seqlens` 或 `initial_state`，返回码仍为 `ACLNN_ERR_PARAM_INVALID`。
+
 ## 兼容性
 
 - 公开 `torch_custom` 十元组与 `aclnnChunkGatedDeltaRuleFwd` ABI 相对 main 不变；本路径只追加

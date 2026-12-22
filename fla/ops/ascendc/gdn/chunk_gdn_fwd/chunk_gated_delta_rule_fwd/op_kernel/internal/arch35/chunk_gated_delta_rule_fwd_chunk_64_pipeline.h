@@ -7,6 +7,7 @@
 #ifndef CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64_PIPELINE_H
 #define CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64_PIPELINE_H
 
+#include <type_traits>
 #include "../gdn_common.h"
 #include "chunk_gated_delta_rule_fwd_chunk_64_cube.h"
 #include "chunk_gated_delta_rule_fwd_chunk_64_vector.h"
@@ -20,6 +21,11 @@ __aicore__ inline ChainLoc ResolveChain(const FusedTilingData &td, GM_ADDR cuSeq
     loc.hv = static_cast<int64_t>(chainIdx) % td.valueHeads;
     const int64_t sequence = static_cast<int64_t>(chainIdx) / td.valueHeads;
     loc.kh = loc.hv / (td.valueHeads / td.keyHeads);
+    // The first active value head of a GVA group publishes Q/K in this wave.
+    const uint32_t slot = chainIdx % (td.launchGroups / 2U);
+    const uint32_t withinHead = loc.hv - loc.kh * (td.valueHeads / td.keyHeads);
+    loc.matrixBase = slot * kRingChunks;
+    loc.normBase = (slot > withinHead ? slot - withinHead : 0U) * kRingChunks;
     loc.batch = sequence;
     loc.seq = sequence;
     if (td.varlen != 0) {
@@ -48,6 +54,23 @@ __aicore__ inline ChainLoc ResolveChain(const FusedTilingData &td, GM_ADDR cuSeq
     return loc;
 }
 
+// ACLNN prepares both BHT inputs with the same dtype before dispatch.
+using GateType = DTYPE_BETA;
+
+__aicore__ inline void ReadRows(LocalTensor<bfloat16_t> dst, GlobalTensor<bfloat16_t> src,
+                                int64_t offset, uint32_t rows, uint32_t heads)
+{
+    if (rows == 0) {
+        return;
+    }
+    DataCopyExtParams cp{};
+    cp.blockCount = rows;
+    cp.blockLen = kDim * sizeof(bfloat16_t);
+    cp.srcStride = (heads - 1) * cp.blockLen;
+    DataCopyPadExtParams<bfloat16_t> pad{};
+    DataCopyPad(dst, src[offset], cp, pad);
+}
+
 // Consumer implementation and AIC/AIV scheduling.
 template <bool WriteH>
 class ConsumerRole {
@@ -60,16 +83,17 @@ public:
         td_ = td;
         sub_ = GetSubBlockIdx();
         gmV_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(v));
-        gmT_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(a));
+        gmT_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(
+            GetUserWorkspace(workspace) + td.normalizedQKOffset / 2));
         gmAPrime_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(
             GetUserWorkspace(workspace) + td.workspaceOffset));
         gmNormQ_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(
             GetUserWorkspace(workspace) + td.normalizedQKOffset));
         gmNormK_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(
             GetUserWorkspace(workspace) + td.normalizedQKOffset +
-            td.totalChunks * td.keyHeads * kChunkElems * sizeof(bfloat16_t)));
-        gmG_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(rawG));
-        gmBeta_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(beta));
+            (td.launchGroups / 2U) * kRingChunks * kChunkElems * sizeof(bfloat16_t)));
+        gmG_.SetGlobalBuffer(reinterpret_cast<__gm__ GateType *>(rawG));
+        gmBeta_.SetGlobalBuffer(reinterpret_cast<__gm__ GateType *>(beta));
         gmO_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(o));
         if constexpr (WriteH) {
             gmH_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(h));
@@ -195,10 +219,6 @@ public:
                 DataCopy(gmFinalB_[offset], ubInitB_, kStateElems / 2);
             }
         }
-        SetFlag<HardEvent::MTE3_V>(0);
-        WaitFlag<HardEvent::MTE3_V>(0);
-        SetFlag<HardEvent::MTE3_MTE2>(0);
-        WaitFlag<HardEvent::MTE3_MTE2>(0);
     }
 
     __aicore__ inline void RunAic(GM_ADDR cuSeqlens, uint32_t chain, bool idle)
@@ -566,7 +586,7 @@ private:
         LocalTensor<bfloat16_t> qBuffer = slot == 0 ? ubQHat_ : ubQ_;
         // Wait for this slot's primed flag or previous K L1 upload before the new GM load overwrites its UB.
         WaitFlag<HardEvent::MTE3_MTE2>(1 + slot);
-        const int64_t offset = ((loc_.chunkBase + chunk) * td_.keyHeads + loc_.kh) * kChunkElems;
+        const int64_t offset = (loc_.normBase + (chunk & (kRingChunks - 1))) * kChunkElems;
         if ((chunk & 1) == 0) {
             // Join K and Q independently so the K GM read can overlap Q compute.
             WaitNormalizedK(chunk);
@@ -668,8 +688,8 @@ private:
         SetFlag<HardEvent::V_MTE2>(0);
         WaitFlag<HardEvent::V_MTE2>(0);
         const int64_t offset = (loc_.batch * td_.valueHeads + loc_.hv) * td_.tokens + window.tokenStart;
-        CopyGmToUb(ubG_[gateSlot], gmG_, offset, static_cast<uint32_t>(window.rows));
-        CopyGmToUb(ubBeta_[gateSlot], gmBeta_, offset, static_cast<uint32_t>(window.rows));
+        CopyGmToUb(ubG_[gateSlot].template ReinterpretCast<GateType>(), gmG_, offset, static_cast<uint32_t>(window.rows));
+        CopyGmToUb(ubBeta_[gateSlot].template ReinterpretCast<GateType>(), gmBeta_, offset, static_cast<uint32_t>(window.rows));
         // Publish exactly this chunk's gate/beta loads, nothing newer.
         SetFlag<HardEvent::MTE2_V>(kConsGateEvent);
     }
@@ -693,9 +713,13 @@ private:
             WaitFlag<HardEvent::V_MTE2>(0);
         }
         const int64_t token = window.tokenStart + firstRow;
-        CopyGmToUb(ubV_[slot], gmV_,
-                   ((loc_.batch * td_.valueHeads + loc_.hv) * td_.tokens + token) * kDim,
-                   rows * static_cast<uint32_t>(kDim));
+        if (td_.sequenceMajor) {
+            ReadRows(ubV_[slot], gmV_, ((loc_.batch * td_.tokens + token) * td_.valueHeads + loc_.hv) * kDim,
+                     rows, td_.valueHeads);
+        } else {
+            CopyGmToUb(ubV_[slot], gmV_,
+                       ((loc_.batch * td_.valueHeads + loc_.hv) * td_.tokens + token) * kDim, rows * kDim);
+        }
         SetFlag<HardEvent::MTE2_V>(kConsVEventIds[slot]);
     }
 
@@ -704,6 +728,9 @@ private:
         const uint32_t gateSlot = static_cast<uint32_t>(chunk % 3);
         // V is issued separately one iteration early; only this chunk's gate/beta loads are consumed here.
         WaitFlag<HardEvent::MTE2_V>(kConsGateEvent);
+        if constexpr (std::is_same_v<GateType, bfloat16_t>) {
+            ExpandGateBf16(ubG_[gateSlot], ubBeta_[gateSlot]);
+        }
         float aLog = 0.0f;
         float dtBias = 0.0f;
         if (td_.hasALog != 0) {
@@ -777,7 +804,7 @@ private:
         params.dstNzC0Stride = 64;
         params.dstNzNStride = 1;
         params.dstNzMatrixStride = 0;
-        const int64_t offset = ((loc_.batch * td_.valueHeads + loc_.hv) * td_.tokens + window.tokenStart) * kChunk;
+        const int64_t offset = (loc_.matrixBase + (chunk & (kRingChunks - 1))) * kMatrixElems;
         DataCopy(l1T_[chunk & 1], gmT_[offset], params);
     }
 
@@ -858,14 +885,14 @@ private:
                 WaitFlag<HardEvent::MTE1_MTE2>(kConsAPrimeReleaseEventIds[chunk & 1]);
             }
             // Even chunks load both APrime lanes. Consecutive chunks are Hv tiles apart.
-            const int64_t offset = ((loc_.chunkBase + chunk) * td_.valueHeads + loc_.hv) * kMatrixElems;
+            const int64_t offset = (loc_.matrixBase + (chunk & (kRingChunks - 1))) * kMatrixElems;
             DataCopy(l1APrime_[0], gmAPrime_[offset], kMatrixElems);
             SetFlag<HardEvent::MTE2_MTE1>(2);
             if (chunk + 1 < loc_.chunks) {
                 if (chunk >= 2) {
                     WaitFlag<HardEvent::MTE1_MTE2>(kConsAPrimeReleaseEventIds[1]);
                 }
-                DataCopy(l1APrime_[1], gmAPrime_[offset + td_.valueHeads * kMatrixElems], kMatrixElems);
+                DataCopy(l1APrime_[1], gmAPrime_[offset + kMatrixElems], kMatrixElems);
                 SetFlag<HardEvent::MTE2_MTE1>(3);
             }
         }
@@ -1016,7 +1043,8 @@ private:
 
     GlobalTensor<bfloat16_t> gmV_, gmT_, gmO_, gmAPrime_, gmNormQ_, gmNormK_;
     GlobalTensor<bfloat16_t> gmInitB_, gmFinalB_, gmH_;
-    GlobalTensor<float> gmG_, gmBeta_, gmInitF_, gmFinalF_, gmALog_, gmDtBias_;
+    GlobalTensor<GateType> gmG_, gmBeta_;
+    GlobalTensor<float> gmInitF_, gmFinalF_, gmALog_, gmDtBias_;
 
     LocalTensor<float> ubStateF_, ubD_, ubP_, ubScratch_;
     LocalTensor<float> ubDecay_[2];
@@ -1043,18 +1071,20 @@ public:
     {
         td_ = td;
         sub_ = GetSubBlockIdx();
+        gmA_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(a));
         gmK_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(k));
         gmQ_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(q));
-        gmG_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(rawG));
-        gmBeta_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(beta));
-        gmT_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(a));
+        gmG_.SetGlobalBuffer(reinterpret_cast<__gm__ GateType *>(rawG));
+        gmBeta_.SetGlobalBuffer(reinterpret_cast<__gm__ GateType *>(beta));
+        gmT_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(
+            GetUserWorkspace(workspace) + td.normalizedQKOffset / 2));
         gmAPrime_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(
             GetUserWorkspace(workspace) + td.workspaceOffset));
         gmNormQ_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(
             GetUserWorkspace(workspace) + td.normalizedQKOffset));
         gmNormK_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(
             GetUserWorkspace(workspace) + td.normalizedQKOffset +
-            td.totalChunks * td.keyHeads * kChunkElems * sizeof(bfloat16_t)));
+            (td.launchGroups / 2U) * kRingChunks * kChunkElems * sizeof(bfloat16_t)));
         if (td.hasALog != 0) {
             gmALog_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(aLog));
         }
@@ -1081,13 +1111,7 @@ public:
         InitBuffersCommon();
         InitBuffersAiv();
         GenerateScanIndices(ubShift_);
-        // Build the unit diagonal after the vector clear completes.
-        Duplicate(ubEye_, 0.0f, kMatrixElems);
-        SetFlag<HardEvent::V_S>(0);
-        WaitFlag<HardEvent::V_S>(0);
-        for (uint32_t row = 0; row < kChunk; ++row) {
-            ubEye_.SetValue(row * (kChunk + 1), 1.0f);
-        }
+        InitInverseEye(ubEye_);
 
         // A trailing pass can leave this pair without a chain.
         loc_ = idle ? ChainLoc{} : ResolveChain(td_, cuSeqlens, chain);
@@ -1129,7 +1153,11 @@ public:
                 params.blockCount = static_cast<uint16_t>(window.rows);
                 params.blockLen = kChunk * sizeof(bfloat16_t);
                 const int64_t token = (loc_.batch * td_.valueHeads + loc_.hv) * td_.tokens + window.tokenStart;
-                DataCopyPad(gmT_[token * kChunk], ubABf_[slot], params);
+                const int64_t tileOffset = (loc_.matrixBase + (chunk & (kRingChunks - 1))) * kMatrixElems;
+                DataCopyPad(gmT_[tileOffset], ubABf_[slot], params);
+                if (td_.outputA != 0) {
+                    DataCopyPad(gmA_[token * kChunk], ubABf_[slot], params);
+                }
                 // Mode-2 pairs both lanes' T stores into one flag for the AIC.
                 CrossCoreSetFlag<0x2, PIPE_MTE3>(kProdTPairDoneFlag);
 
@@ -1138,8 +1166,7 @@ public:
                 APrimeNzVF(ubQk_, ubAPrime_[slot], ubRatio_[slot]);
                 SetFlag<HardEvent::V_MTE3>(0);
                 WaitFlag<HardEvent::V_MTE3>(0);
-                const int64_t tile = loc_.chunkBase + chunk;
-                const int64_t offset = (tile * td_.valueHeads + loc_.hv) * kMatrixElems;
+                const int64_t offset = (loc_.matrixBase + (chunk & (kRingChunks - 1))) * kMatrixElems;
                 DataCopy(gmAPrime_[offset], ubAPrime_[slot], kMatrixElems);
                 // This MTE3 event covers both T and APrime in the slot.
                 SetFlag<HardEvent::MTE3_V>(kProdOutputMte3EventBase + slot);
@@ -1336,10 +1363,10 @@ private:
         const uint32_t gateSlot = static_cast<uint32_t>(pair % 3);
         const uint32_t l1Slot = gateSlot * 2 + (chunk & 1);
         const int32_t eventBase = static_cast<int32_t>(slot * 3);
-        const int64_t offset = ((loc_.chunkBase + chunk) * td_.keyHeads + loc_.kh) * kChunkElems;
+        const int64_t offset = (loc_.normBase + (chunk & (kRingChunks - 1))) * kChunkElems;
         // GVA shares one NZ record per key head. Only its first value head writes GM.
         // Every producer still uploads its own L1 tiles and joins the global flags.
-        const bool writeNorm = loc_.hv == loc_.kh * (td_.valueHeads / td_.keyHeads);
+        const bool writeNorm = loc_.matrixBase == loc_.normBase;
 
         // Publish K before computing the gate ratio so the AIC can start KKT.
         WaitFlag<HardEvent::MTE2_V>(eventBase);
@@ -1362,6 +1389,9 @@ private:
         // Gate and beta use three slots, while the ratio follows pair parity.
         const int64_t rows = chunk + 1 == loc_.chunks ? loc_.tailRows : kChunk;
         WaitFlag<HardEvent::MTE2_V>(eventBase + 1);
+        if constexpr (std::is_same_v<GateType, bfloat16_t>) {
+            ExpandGateBf16(ubG_[gateSlot], ubBeta_[gateSlot]);
+        }
         float aLog = 0.0f;
         float dtBias = 0.0f;
         if (td_.hasALog != 0) {
@@ -1370,15 +1400,13 @@ private:
         if (td_.hasDtBias != 0) {
             dtBias = gmDtBias_.GetValue(loc_.hv);
         }
-        PrepareGateBetaVF(ubG_[gateSlot], ubBeta_[gateSlot], aLog, dtBias,
+        PrepareGateBetaVF<true>(ubG_[gateSlot], ubBeta_[gateSlot], aLog, dtBias,
                           td_.gateSoftplus != 0, td_.writeBetaEff != 0,
                           td_.allowNegEigval != 0 ? 2.0f : 1.0f);
         CumsumEnergyVF(ubG_[gateSlot], ubEnergy_[gateSlot],
                        ubEnergyRecip_[gateSlot], ubShift_);
-        const bool useEnergyRatio = GateRatioSafe(
-            ubG_[gateSlot], ubScratch_, static_cast<uint32_t>(rows));
-        GateRatioVF(ubRatio_[slot], ubG_[gateSlot], ubEnergy_[gateSlot],
-                    ubEnergyRecip_[gateSlot], useEnergyRatio);
+        // Queue Q normalization while the vector reduction publishes the gate range.
+        IssueGateRange(ubG_[gateSlot], ubScratch_, static_cast<uint32_t>(rows));
 
         // Publish Q after K's optional export releases the shared rstd scratch.
         WaitFlag<HardEvent::MTE2_V>(eventBase + 2);
@@ -1395,6 +1423,9 @@ private:
             CrossCoreWaitFlag<0x0, PIPE_MTE3>(kChunk64NormalizedQFlagIds[pair & 1]);
         }
         CrossCoreSetFlag<0x0, PIPE_MTE3>(kChunk64NormalizedQFlagIds[pair & 1]);
+        const bool useEnergyRatio = FinishGateRange(ubScratch_);
+        GateRatioVF(ubRatio_[slot], ubG_[gateSlot], ubEnergy_[gateSlot],
+                    ubEnergyRecip_[gateSlot], useEnergyRatio);
         if (td_.writeQHat != 0) {
             ExportQHat(chunk, slot, gateSlot);
         }
@@ -1456,12 +1487,22 @@ private:
         const uint32_t elems = rows * kDim;
         const int64_t gateOffset = (loc_.batch * td_.valueHeads + loc_.hv) * td_.tokens + window.tokenStart;
         const int64_t qkOffset = ((loc_.batch * td_.keyHeads + loc_.kh) * td_.tokens + window.tokenStart) * kDim;
-        CopyGmToUb(ubK_[slot], gmK_, qkOffset, elems);
+        if (td_.sequenceMajor) {
+            ReadRows(ubK_[slot], gmK_, ((loc_.batch * td_.tokens + window.tokenStart) *
+                     td_.keyHeads + loc_.kh) * kDim, rows, td_.keyHeads);
+        } else {
+            CopyGmToUb(ubK_[slot], gmK_, qkOffset, elems);
+        }
         SetFlag<HardEvent::MTE2_V>(eventBase);
-        CopyGmToUb(ubG_[gateSlot], gmG_, gateOffset, rows);
-        CopyGmToUb(ubBeta_[gateSlot], gmBeta_, gateOffset, rows);
+        CopyGmToUb(ubG_[gateSlot].template ReinterpretCast<GateType>(), gmG_, gateOffset, rows);
+        CopyGmToUb(ubBeta_[gateSlot].template ReinterpretCast<GateType>(), gmBeta_, gateOffset, rows);
         SetFlag<HardEvent::MTE2_V>(eventBase + 1);
-        CopyGmToUb(ubQ_[slot], gmQ_, qkOffset, elems);
+        if (td_.sequenceMajor) {
+            ReadRows(ubQ_[slot], gmQ_, ((loc_.batch * td_.tokens + window.tokenStart) *
+                     td_.keyHeads + loc_.kh) * kDim, rows, td_.keyHeads);
+        } else {
+            CopyGmToUb(ubQ_[slot], gmQ_, qkOffset, elems);
+        }
         SetFlag<HardEvent::MTE2_V>(eventBase + 2);
     }
 
@@ -1471,8 +1512,20 @@ private:
         const ChunkWindow window{loc_.tokenBegin + chunk * kChunk, chunk + 1 == loc_.chunks ? loc_.tailRows : kChunk};
         const uint32_t rows = static_cast<uint32_t>(window.rows);
         Bf16PanelsToNd(ubQ_[slot], ubQHat_[slot]);
+        // The earlier V_MTE3 publishes NZ to L1, not this subsequent ND conversion.
+        SetFlag<HardEvent::V_MTE3>(0);
+        WaitFlag<HardEvent::V_MTE3>(0);
         const int64_t offset = (loc_.batch * td_.keyHeads + loc_.kh) * td_.tokens + window.tokenStart;
-        CopyUbToGm(gmQHat_, offset * kDim, ubQ_[slot], rows * static_cast<uint32_t>(kDim));
+        if (td_.sequenceMajor) {
+            DataCopyExtParams cp{};
+            cp.blockCount = rows;
+            cp.blockLen = kDim * sizeof(bfloat16_t);
+            cp.dstStride = (td_.keyHeads - 1) * cp.blockLen;
+            const int64_t pos = (loc_.batch * td_.tokens + window.tokenStart) * td_.keyHeads + loc_.kh;
+            DataCopyPad(gmQHat_[pos * kDim], ubQ_[slot], cp);
+        } else {
+            CopyUbToGm(gmQHat_, offset * kDim, ubQ_[slot], rows * static_cast<uint32_t>(kDim));
+        }
         CopyUbToGm(gmQRstd_, offset, ubKRstd_[gateSlot], rows);
         // Arm only; LoadInputs waits when it reuses this raw-Q parity slot.
         if (exportReleaseArmed_[slot]) {
@@ -1492,7 +1545,16 @@ private:
         SetFlag<HardEvent::V_MTE3>(0);
         WaitFlag<HardEvent::V_MTE3>(0);
         const int64_t offset = (loc_.batch * td_.keyHeads + loc_.kh) * td_.tokens + window.tokenStart;
-        CopyUbToGm(gmKHat_, offset * kDim, ubK_[slot], rows * static_cast<uint32_t>(kDim));
+        if (td_.sequenceMajor) {
+            DataCopyExtParams cp{};
+            cp.blockCount = rows;
+            cp.blockLen = kDim * sizeof(bfloat16_t);
+            cp.dstStride = (td_.keyHeads - 1) * cp.blockLen;
+            const int64_t pos = (loc_.batch * td_.tokens + window.tokenStart) * td_.keyHeads + loc_.kh;
+            DataCopyPad(gmKHat_[pos * kDim], ubK_[slot], cp);
+        } else {
+            CopyUbToGm(gmKHat_, offset * kDim, ubK_[slot], rows * static_cast<uint32_t>(kDim));
+        }
         CopyUbToGm(gmKRstd_, offset, ubKRstd_[gateSlot], rows);
         // Q must not overwrite the rstd scratch before K's MTE3 read retires.
         SetFlag<HardEvent::MTE3_V>(6);
@@ -1530,9 +1592,9 @@ private:
     bool exportReleaseArmed_[2]{false, false};
     bool gateExportReleaseArmed_[3]{false, false, false};
 
-    GlobalTensor<bfloat16_t> gmK_, gmQ_, gmT_, gmAPrime_, gmNormQ_, gmNormK_;
+    GlobalTensor<bfloat16_t> gmK_, gmQ_, gmA_, gmT_, gmAPrime_, gmNormQ_, gmNormK_;
     GlobalTensor<bfloat16_t> gmQHat_, gmKHat_;
-    GlobalTensor<float> gmG_, gmBeta_;
+    GlobalTensor<GateType> gmG_, gmBeta_;
     GlobalTensor<float> gmALog_, gmDtBias_, gmQRstd_, gmKRstd_;
     GlobalTensor<float> gmGCumsum_, gmBetaEff_;
 
@@ -1582,7 +1644,20 @@ __aicore__ inline void RunChunk64PipelineAiv(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM
                       initialState, finalState, workspace, td);
             role.RunAiv(cuSeqlens, chain, idle);
         }
-        // Balance the local Vector generation before reusing this pair.
+        if (base + pairs < td.chainCount) {
+            // Protect UB reuse on the next load. Producer exports use MTE3_MTE2 IDs 0..4.
+            constexpr int32_t kWaveRelease = 5;
+            SetFlag<HardEvent::MTE3_MTE2>(kWaveRelease);
+            WaitFlag<HardEvent::MTE3_MTE2>(kWaveRelease);
+            // Join the Consumer AIC's T/APrime reads with the AIVs' Q/K reads.
+            if ((group & 1U) != 0U) {
+                CrossCoreWaitFlag<0x2, PIPE_MTE2>(kConsWaveReadDone);
+            }
+            // All AIVs (including idle lanes) must arrive before any next-wave store.
+            CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64WaveBarrier);
+            CrossCoreWaitFlag<0x0, PIPE_MTE3>(kChunk64WaveBarrier);
+        }
+        // Drain local stores even on the last wave, which has no ring reuse.
         SetFlag<HardEvent::MTE3_V>(0);
         WaitFlag<HardEvent::MTE3_V>(0);
     }
@@ -1622,6 +1697,10 @@ __aicore__ inline void RunChunk64PipelineAic(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM
             role.Init(v, a, rawG, beta, o, h, aLog, dtBias,
                       initialState, finalState, workspace, td);
             role.RunAic(cuSeqlens, chain, idle);
+        }
+        if ((group & 1U) != 0U && base + pairs < td.chainCount) {
+            // RunAic joins the last MTE1 releases on MTE2 after the GM->L1 loads.
+            CrossCoreSetFlag<0x2, PIPE_MTE2>(kConsWaveReadDone);
         }
         WaitFlag<HardEvent::M_MTE1>(0);
         for (int32_t region = 0; region < kL0CReleaseEventCount; ++region) {
