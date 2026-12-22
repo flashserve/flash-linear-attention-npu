@@ -1,4 +1,3 @@
-import json
 from pathlib import Path
 
 import pytest
@@ -9,21 +8,18 @@ import ascend_ops  # noqa: F401
 from fla_npu.ops import ascendc as fla_ascendc
 
 
-ROOT = Path(__file__).resolve().parents[4]
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("safe_gate", [False, True])
 def test_chunk_kda_fwd_direct_matches_aclnn(dtype, safe_gate):
-    manifest = json.loads((ROOT / "tests/op_cases/chunk_kda_fwd.json").read_text(encoding="utf-8"))
-    case = next(item for item in manifest["cases"] if item["id"] == "chunk_kda_fwd_main_accuracy")
-    shape = case["shape"]
-    torch.manual_seed(case["seed"])
+    shape = {"B": 1, "H_k": 16, "H_v": 32, "T": 1024, "K": 128, "V": 128, "chunk_size": 64}
+    torch.manual_seed(20260812)
     device = torch.device("npu:0")
     batch, h_k, h_v = shape["B"], shape["H_k"], shape["H_v"]
     seqlen, kdim, vdim = shape["T"], shape["K"], shape["V"]
     chunk_size = shape["chunk_size"]
-    scale = case["attrs"]["scale"]
+    scale = 128 ** -0.5
 
     q = (torch.randn(batch, h_k, seqlen, kdim) * 0.08).to(dtype).to(device)
     k = (torch.randn(batch, h_k, seqlen, kdim) * 0.08).to(dtype).to(device)
