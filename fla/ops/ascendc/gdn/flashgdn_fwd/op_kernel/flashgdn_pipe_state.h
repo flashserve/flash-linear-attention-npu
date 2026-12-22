@@ -121,6 +121,14 @@ struct StateCube {
         Right<32, 128>(32 * KB, 32 * KB);
         Fence<AscendC::HardEvent::MTE1_M>();
 
+        // L0A 高 32 KiB 已交接，旧 H 已就绪。预装与 Corr 的计算和写回重叠。
+        AscendC::LoadData2DParams stateBlocks{};
+        stateBlocks.repeatTimes = 64;
+        stateBlocks.srcStride = 1;
+        stateBlocks.dstGap = 0;
+        stateBlocks.ifTranspose = false;
+        AscendC::LoadData(a[32 * KB / 2], l1[oldH / 2], stateBlocks);
+
         // Corr 的两项在同一个 FP32 L0C 内相加，只在合并后舍入。
         Multiply(32 * KB, 0, 0, 32, 128, true);
         Multiply(32 * KB, 28 * KB, 32 * KB, 32, 32, false);
@@ -136,12 +144,6 @@ struct StateCube {
         // H 的 64 个 NZ 块顺序不变，视为 [1024,16] 右乘同一个 γI16。
         // H 独占 L0A [32,64) KiB，γI16 独占 L0B [48,48.5) KiB。
         AscendC::DataCopy(l1[48 * KB / 2], gamma, 256);
-        AscendC::LoadData2DParams stateBlocks{};
-        stateBlocks.repeatTimes = 64;
-        stateBlocks.srcStride = 1;
-        stateBlocks.dstGap = 0;
-        stateBlocks.ifTranspose = false;
-        AscendC::LoadData(a[32 * KB / 2], l1[oldH / 2], stateBlocks);
         Fence<AscendC::HardEvent::MTE2_MTE1>();
         Right<16, 16>(48 * KB, 48 * KB);
         Fence<AscendC::HardEvent::MTE1_M>();
