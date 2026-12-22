@@ -2,7 +2,7 @@
 
 | 入口 | 触发方式 | 模型回归 | 全量 ATK |
 | --- | --- | --- | --- |
-| [FLA NPU Daily](../../.github/workflows/Nightly-CI-Version-pipeline_fla.yml) | 每天北京时间 00:30，或手动运行 | 按仓库变量指定的星期执行 | 每次 |
+| [FLA NPU Daily](../../.github/workflows/Nightly-CI-Version-pipeline_fla.yml) | 每天北京时间 06:00，或手动运行 | 按仓库变量指定的星期执行 | 每次 |
 | [FLA NPU Release](../../.github/workflows/release.yml) | 每月由维护者手动运行 | 每次 | 每次 |
 
 ## 手动触发
@@ -14,7 +14,7 @@
 1. 在 Actions 左侧选择 **FLA NPU Daily**，点击 **Run workflow**。
 2. 在 **Branch** 中选择 `main`，再次点击 **Run workflow** 确认。
 
-**手动 Daily 会上传 OBS 并更新 `latest`。** 它与定时任务使用相同的北京时间 00:15 源码截点和模型回归规则。关闭定时开关后仍可手动执行。
+**手动 Daily 会上传 OBS 并更新 `latest`。** 它与定时任务使用相同的北京时间 05:45 源码截点和模型回归规则。关闭定时开关后仍可手动执行。
 
 ### Release
 
