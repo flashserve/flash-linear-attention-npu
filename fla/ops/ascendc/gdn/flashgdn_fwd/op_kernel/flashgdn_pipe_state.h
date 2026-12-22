@@ -115,9 +115,8 @@ struct StateCube {
         }
         Left<32, 128>(0, 0);
         Left<32, 128>(8 * KB, 8 * KB);
-        // 本链上一块的 FIX 已写好 H 才能装载。事件 1 不与本块 Corr 和 X 的事件 0 复用。
-        if (!j.first) AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE1>(static_cast<event_t>(1));
-        Right<128, 128>(0, oldH);
+        // 链首由本块加载种子。链内的 H 已由前一块发起装载，与本批其余 L0 操作数共同交接。
+        if (j.first) Right<128, 128>(0, oldH);
         Right<32, 128>(32 * KB, 32 * KB);
         Fence<AscendC::HardEvent::MTE1_M>();
 
@@ -215,6 +214,9 @@ struct StateCube {
             // [0,16) 和 [32,40) KiB，可与 [80,144) KiB 的 H 和 GM 输出写回重叠。
             // M 读完才允许 MTE1 复用 L0A/B，FIX 取完输出才允许 M 覆盖 L0C。
             Fence<AscendC::HardEvent::M_MTE1>();
+            // 上一轮 MMAD 释放 L0B，FIX 交出新 H。只在同链内跨块，O 的 FIX 不读 H。
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE1>(static_cast<event_t>(1));
+            Right<128, 128>(0, newH);
             Fence<AscendC::HardEvent::FIX_M>();
         }
     }
