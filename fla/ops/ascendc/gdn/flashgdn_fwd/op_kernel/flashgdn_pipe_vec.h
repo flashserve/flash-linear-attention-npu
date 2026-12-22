@@ -319,11 +319,6 @@ struct PrepareVec {
         // score 按序列、key head 及块唯一。仅复用门控前的只读数据。
         const bool hit = prevScore == j.score && prevK == j.k && prevQ == j.q && prevValid == j.valid;
         QueueQkv(j, hit);
-        if constexpr (Pair) {
-            // 上面只读用户输入。必须先发布旧解才能等下一代槽，也避免任何新记录写入。
-            FinishSolve();
-            if (j.epoch > 1) Wait(j.flag + 2 * LINE, j.epoch - 1);
-        }
         auto prefix = Ub<float>(Prefix, 256);
         auto gpad = Ub<float>(GPad, 256);
         // LoadScalar 已等待 MTE2_V，两个槽在各级间轮转，源和目的整槽分离。
@@ -352,6 +347,11 @@ struct PrepareVec {
         PipeBarrier<PIPE_V>();
         Muls(Ub<float>(Factor, 32), Ub<float>(Factor, 32), -1.0f, 32);
         PipeBarrier<PIPE_V>();
+        if constexpr (Pair) {
+            // 五级前缀和及门控向量仅依赖本块输入，尚未访问新槽。必须先发布旧解才能等下一代槽，也避免任何新记录写入。
+            FinishSolve();
+            if (j.epoch > 1) Wait(j.flag + 2 * LINE, j.epoch - 1);
+        }
         Fence<HardEvent::V_S>();
         const float lastG = valid == 0 ? 0.0f : Ub<float>(G, 32).GetValue(valid - 1);
         const float lastExp = valid == 0 ? 1.0f : Ub<float>(ExpG, 32).GetValue(valid - 1);
