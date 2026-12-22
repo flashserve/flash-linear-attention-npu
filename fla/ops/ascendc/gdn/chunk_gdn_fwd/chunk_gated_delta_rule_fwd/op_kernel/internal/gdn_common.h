@@ -228,6 +228,10 @@ constexpr uint16_t kProdAPairDoneFlag = 4;
 constexpr uint16_t kChunk64NormalizedKFlagIds[2] = {10, 11};
 constexpr uint16_t kChunk64NormalizedQFlagIds[2] = {14, 15};
 
+// Wave reuse: Consumer AIC -> its two AIVs (mode 2), then all AIVs (mode 0).
+constexpr uint16_t kConsWaveReadDone = 3;
+constexpr uint16_t kChunk64WaveBarrier = 13;
+
 // Independent L0C accumulator release event IDs.
 constexpr int32_t kL0CReleaseEventCount = 6;
 constexpr int32_t kL0CReleaseEventIds[kL0CReleaseEventCount] = {0, 1, 2, 3, 4, 5};

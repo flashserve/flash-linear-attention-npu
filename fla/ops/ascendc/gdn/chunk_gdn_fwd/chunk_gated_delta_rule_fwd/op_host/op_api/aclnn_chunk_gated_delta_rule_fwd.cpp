@@ -1509,6 +1509,10 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
             if (tensor == nullptr) {
                 return executorPtr->AllocTensor(dummy, type, Format::FORMAT_ND);
             }
+            // CheckParams validates the public dtype before any output is bound.
+            if (tensor->GetDataType() != type) {
+                return nullptr;
+            }
             if (IsContiguous(tensor) && tensor->GetViewOffset() == 0) {
                 return tensor;
             }
@@ -1525,9 +1529,7 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
         const aclTensor *h = output(params.hOutOptional, dtype);
         const aclTensor *betaEffBht = params.betaEffOutOptional == nullptr
             ? nullptr : executorPtr->AllocTensor(scalarHvShape, DataType::DT_FLOAT, Format::FORMAT_ND);
-        const aclTensor *finalState = params.finalStateOutOptional == nullptr
-                                          ? executorPtr->AllocTensor(dummy, stateDtype, Format::FORMAT_ND)
-                                          : params.finalStateOutOptional;
+        const aclTensor *finalState = output(params.finalStateOutOptional, stateDtype);
         OP_CHECK_IF(!(gCumsumBht != nullptr && a != nullptr && h != nullptr && finalState != nullptr &&
                       qHat != nullptr && kHat != nullptr && qRstd != nullptr && kRstd != nullptr &&
                       (params.betaEffOutOptional == nullptr || betaEffBht != nullptr)),
@@ -1552,30 +1554,31 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
                         OP_NAME, "fusedResult", "fused kernel returned a null output"),
                     return static_cast<aclnnStatus>(169104));
 
-        if (params.qHatOutOptional != nullptr && qHat != params.qHatOutOptional) {
-            OP_CHECK_IF(ViewCopyIfPresent(qHat, params.qHatOutOptional, executorPtr) != ACLNN_SUCCESS,
-                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-                            OP_NAME, "qHatOutOptional", "output tensor conversion failed"),
-                        return ACLNN_ERR_INNER_NULLPTR);
-        }
-        if (params.kHatOutOptional != nullptr && kHat != params.kHatOutOptional) {
-            OP_CHECK_IF(ViewCopyIfPresent(kHat, params.kHatOutOptional, executorPtr) != ACLNN_SUCCESS,
-                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-                            OP_NAME, "kHatOutOptional", "output tensor conversion failed"),
-                        return ACLNN_ERR_INNER_NULLPTR);
-        }
-        if (params.qRstdOutOptional != nullptr && qRstd != params.qRstdOutOptional) {
-            OP_CHECK_IF(ViewCopyIfPresent(qRstd, params.qRstdOutOptional, executorPtr) != ACLNN_SUCCESS,
-                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-                            OP_NAME, "qRstdOutOptional", "output tensor conversion failed"),
-                        return ACLNN_ERR_INNER_NULLPTR);
-        }
-        if (params.kRstdOutOptional != nullptr && kRstd != params.kRstdOutOptional) {
-            OP_CHECK_IF(ViewCopyIfPresent(kRstd, params.kRstdOutOptional, executorPtr) != ACLNN_SUCCESS,
-                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-                            OP_NAME, "kRstdOutOptional", "output tensor conversion failed"),
-                        return ACLNN_ERR_INNER_NULLPTR);
-        }
+        OP_CHECK_IF(finalState != params.finalStateOutOptional &&
+                        ViewCopyIfPresent(finalState, params.finalStateOutOptional, executorPtr) != ACLNN_SUCCESS,
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "finalStateOutOptional", "output tensor conversion failed"),
+                    return ACLNN_ERR_INNER_NULLPTR);
+        OP_CHECK_IF(qHat != params.qHatOutOptional &&
+                        ViewCopyIfPresent(qHat, params.qHatOutOptional, executorPtr) != ACLNN_SUCCESS,
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "qHatOutOptional", "output tensor conversion failed"),
+                    return ACLNN_ERR_INNER_NULLPTR);
+        OP_CHECK_IF(kHat != params.kHatOutOptional &&
+                        ViewCopyIfPresent(kHat, params.kHatOutOptional, executorPtr) != ACLNN_SUCCESS,
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "kHatOutOptional", "output tensor conversion failed"),
+                    return ACLNN_ERR_INNER_NULLPTR);
+        OP_CHECK_IF(qRstd != params.qRstdOutOptional &&
+                        ViewCopyIfPresent(qRstd, params.qRstdOutOptional, executorPtr) != ACLNN_SUCCESS,
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "qRstdOutOptional", "output tensor conversion failed"),
+                    return ACLNN_ERR_INNER_NULLPTR);
+        OP_CHECK_IF(kRstd != params.kRstdOutOptional &&
+                        ViewCopyIfPresent(kRstd, params.kRstdOutOptional, executorPtr) != ACLNN_SUCCESS,
+                    OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                        OP_NAME, "kRstdOutOptional", "output tensor conversion failed"),
+                    return ACLNN_ERR_INNER_NULLPTR);
         OP_CHECK_IF(a != params.aOutOptional &&
                         ViewCopyIfPresent(a, params.aOutOptional, executorPtr) != ACLNN_SUCCESS,
                     OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(

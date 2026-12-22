@@ -57,7 +57,7 @@ Chunk64 固定使用 TilingKey 64、`blockDim = launchGroups` 和 `SetScheduleMo
 | 归一化 Q | 256 × P | 256 × P | BF16 NZ |
 | 归一化 K | 512 × P | 256 × P | BF16 NZ |
 
-按 `[chainIdx % P][chunk & 15]` 寻址。每轮由共享同一 K 头的首条活跃链写入 Q/K。换轮时各 AIV 用 MTE3→MTE2 事件 5 保护本核 UB，再通过 flag 13 等待所有 AIV 读完本轮数据后复用环形槽。公开 A 独立写回。
+按 `[chainIdx % P][chunk & 15]` 寻址。每轮由共享同一 K 头的首条活跃链写入 Q/K。换轮时，Consumer AIC 在 T 和 APrime 的 MTE1→MTE2 释放完成后通知同组 AIV。所有 AIV 通过 flag 13 汇合上述信号与 Q/K 读取，下一轮 MTE3 才能覆盖环形槽。末轮不再复用环形槽，只排空本核写入。公开 A 独立写回。
 
 g 和 beta 沿用三段式的 BTH → BHT 转换。两者均为 BF16 时保留原类型，在 UB 内转为 FP32，其余组合在 Host 侧统一为 FP32。按需将 g_cumsum 和 beta_eff 转回 BTH。
 ACLNN 按执行器实际需求申请 workspace。环形缓冲大小固定，门控转换的临时空间随 B × T × Hv 增长。

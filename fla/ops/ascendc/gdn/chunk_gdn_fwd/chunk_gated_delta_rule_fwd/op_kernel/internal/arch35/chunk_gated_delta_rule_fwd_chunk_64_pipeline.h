@@ -1649,11 +1649,15 @@ __aicore__ inline void RunChunk64PipelineAiv(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM
             constexpr int32_t kWaveRelease = 5;
             SetFlag<HardEvent::MTE3_MTE2>(kWaveRelease);
             WaitFlag<HardEvent::MTE3_MTE2>(kWaveRelease);
-            // All AIVs must finish reading the ring before any MTE3 overwrites it.
-            CrossCoreSetFlag<0x0, PIPE_MTE2>(13);
-            CrossCoreWaitFlag<0x0, PIPE_MTE3>(13);
+            // Join the Consumer AIC's T/APrime reads with the AIVs' Q/K reads.
+            if ((group & 1U) != 0U) {
+                CrossCoreWaitFlag<0x2, PIPE_MTE2>(kConsWaveReadDone);
+            }
+            // All AIVs (including idle lanes) must arrive before any next-wave store.
+            CrossCoreSetFlag<0x0, PIPE_MTE2>(kChunk64WaveBarrier);
+            CrossCoreWaitFlag<0x0, PIPE_MTE3>(kChunk64WaveBarrier);
         }
-        // Let Vector reuse UB only after the last store and any cross-core wait.
+        // Drain local stores even on the last wave, which has no ring reuse.
         SetFlag<HardEvent::MTE3_V>(0);
         WaitFlag<HardEvent::MTE3_V>(0);
     }
@@ -1693,6 +1697,10 @@ __aicore__ inline void RunChunk64PipelineAic(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM
             role.Init(v, a, rawG, beta, o, h, aLog, dtBias,
                       initialState, finalState, workspace, td);
             role.RunAic(cuSeqlens, chain, idle);
+        }
+        if ((group & 1U) != 0U && base + pairs < td.chainCount) {
+            // RunAic joins the last MTE1 releases on MTE2 after the GM->L1 loads.
+            CrossCoreSetFlag<0x2, PIPE_MTE2>(kConsWaveReadDone);
         }
         WaitFlag<HardEvent::M_MTE1>(0);
         for (int32_t region = 0; region < kL0CReleaseEventCount; ++region) {
