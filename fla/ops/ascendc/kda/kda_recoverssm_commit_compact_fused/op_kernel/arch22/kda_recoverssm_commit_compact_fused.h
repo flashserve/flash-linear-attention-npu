@@ -375,7 +375,7 @@ private:
     {
         GlobalTensor<State> source;
         if (address % CopyBlockBytes == 0) {
-            address += requestReadOffset_;
+            address += stateReadOffset_;
         }
         source.SetGlobalBuffer(reinterpret_cast<__gm__ State *>(address));
         TransferState<true>(source, destination, data_->rowsPerAiv);
@@ -415,12 +415,6 @@ private:
     {
         layer_ = layer;
         stateLayout_ = layout;
-        requestReadOffset_ = stateReadOffset_;
-        if constexpr (std::is_same_v<State, bfloat16_t>) {
-            requestWriteOffset_ = stateReadOffset_;
-        } else {
-            requestWriteOffset_ = item.boundary < 0 ? stateReadOffset_ : 0;
-        }
         BindRecords(layer, item.record);
     }
 
@@ -511,7 +505,7 @@ private:
     {
         uint64_t address = StateAddress(block, head, rowStart);
         if (address % CopyBlockBytes == 0) {
-            address += requestWriteOffset_;
+            address += stateReadOffset_;
         }
         GlobalTensor<State> destination;
         destination.SetGlobalBuffer(reinterpret_cast<__gm__ State *>(address));
@@ -603,7 +597,7 @@ private:
         if constexpr (std::is_same_v<State, bfloat16_t>) {
             uint64_t addr = StateAddress(item.source, head, rowStart);
             if (addr % CopyBlockBytes == 0) {
-                addr += requestReadOffset_;
+                addr += stateReadOffset_;
             }
             GlobalTensor<State> source;
             source.SetGlobalBuffer(reinterpret_cast<__gm__ State *>(addr));
@@ -748,6 +742,7 @@ private:
         SetFlag<HardEvent::MTE2_V>(inputReady_[slot]);
     }
 
+    template <bool DrainInflightConv = false>
     __aicore__ inline void PrefetchNextShortHead(const Request &item, uint64_t head,
                                                  uint32_t rowStart, uint32_t nextSlot, ConvCursor &convCursor,
                                                  const PrefetchPlan *prefetch)
@@ -760,6 +755,11 @@ private:
             SetRequestLayout(prefetch->layer, prefetch->item, prefetch->layout);
             LoadShortHead(prefetch->item, 0ULL, rowStart, nextSlot);
             SetRequestLayout(currentLayer, item, currentLayout);
+        }
+        if constexpr (DrainInflightConv) {
+            if (convCursor.inflight && convCursor.HasMore()) {
+                StepConvStore(convCursor);
+            }
         }
         if (!convCursor.inflight && convCursor.HasMore()) {
             StepConvLoad(convCursor);
@@ -793,6 +793,12 @@ private:
                                          convCursor, prefetch);
                 if (convCursor.inflight) {
                     StepConvStore(convCursor);
+                }
+                if (head + 1ULL < data_->heads && !convCursor.inflight && convCursor.HasMore()) {
+                    StepConvLoad(convCursor);
+                    if (convCursor.inflight && !convCursor.useBulk1D) {
+                        StepConvStore(convCursor);
+                    }
                 }
                 return;
             }
@@ -1014,11 +1020,11 @@ private:
             SetFlag<HardEvent::V_MTE2>(kgFree_[slot]);
             return;
         }
-        // 前缀算完立刻异步写出 boundary（只读 inState），紧接发起下一头预取，并与后缀写入 finalOut 并行重叠。
+        // 前缀算完立刻异步写出 boundary（只读 inState），紧接发起下一头预取与第二段卷积步进，并与后缀写入 finalOut 并行重叠。
         WriteState<false>(item.boundary, head, rowStart, inState);
         SetFlag<HardEvent::MTE3_MTE2>(stateMte3Free_[slot]);
         stateMte3Pending_[slot] = true;
-        PrefetchNextShortHead(item, head, rowStart, nextSlot, convCursor, prefetch);
+        PrefetchNextShortHead<true>(item, head, rowStart, nextSlot, convCursor, prefetch);
         auto finalOut = FinalStateSlot(slot);
         WaitFlag<HardEvent::MTE3_V>(finalFree_[slot]);
         ReplaySegment(finalOut, inState, key, gate, correction, cut, tokens);
@@ -1646,7 +1652,5 @@ private:
     __gm__ const int32_t *boundaryIndices_;
     __gm__ const int32_t *boundaryLens_;
     uint64_t stateReadOffset_;
-    uint64_t requestReadOffset_;
-    uint64_t requestWriteOffset_;
 };
 } // 命名空间 KdaRecoverssm
