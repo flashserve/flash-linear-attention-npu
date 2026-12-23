@@ -22,8 +22,14 @@ __aicore__ inline GM_ADDR DirectUserWorkspace(GM_ADDR workspace)
 #define g_tilingDeclareParams g_fwd_h_tilingDeclareParams
 /** Copyright (c) 2026 Tianjin University, Ltd. Licensed under the BSD 3-Clause License. */
 
-#undef TORCH_MODE
+#define GDN_FWD_H_TILING_KEY(g, v, gk, exp, fp32, svf, final, dense) \
+    (static_cast<uint64_t>(g) | (static_cast<uint64_t>(v) << 1) | (static_cast<uint64_t>(gk) << 2) | \
+     (static_cast<uint64_t>(exp) << 3) | (static_cast<uint64_t>(fp32) << 4) | \
+     (static_cast<uint64_t>(svf) << 5) | (static_cast<uint64_t>(final) << 6) | \
+     (static_cast<uint64_t>(dense) << 7))
+#define GET_TPL_TILING_KEY(...) GDN_FWD_H_TILING_KEY(__VA_ARGS__)
 #include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_tiling_key.h"
+#undef TORCH_MODE
 #include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_struct.h"
 using ChunkFwdHTilingData = ChunkFwdHPlainTilingData;
 #if defined(__NPU_ARCH__)
@@ -71,16 +77,25 @@ void LaunchFwdH(const LaunchArguments &a)
 }
 
 #undef g_tilingDeclareParams
+#undef GET_TPL_TILING_KEY
+#define GDN_FWD_O_TILING_KEY(exp, token) \
+    (static_cast<uint64_t>(exp) | (static_cast<uint64_t>(token) << 1))
+#define GET_TPL_TILING_KEY(...) GDN_FWD_O_TILING_KEY(__VA_ARGS__)
 
 #define g_tilingDeclareParams g_fwd_o_tilingDeclareParams
+#define BlockMmadTla GDNFwdO_BlockMmadTla
+#define PING_PONG_STAGES GDNFwdO_PING_PONG_STAGES
 /** Copyright (c) 2026 Tianjin University, Ltd. Licensed under the BSD 3-Clause License. */
 
-#undef TORCH_MODE
+#define TORCH_MODE
 #include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_o/op_kernel/chunk_fwd_o_tiling_key.h"
+#undef TORCH_MODE
 #if defined(__NPU_ARCH__)
 #define chunk_fwd_o __mix__(1, 2) __schedmode__(0) chunk_fwd_o_LaunchFwdO_direct
 #include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_o/op_kernel/chunk_fwd_o.cpp"
 #undef chunk_fwd_o
+#undef BlockMmadTla
+#undef PING_PONG_STAGES
 #else
 template <bool USE_EXP2, bool OUTPUT_TOKEN_FIRST>
 __global__ __mix__(1, 2) __schedmode__(0) __aicore__ void chunk_fwd_o_LaunchFwdO_direct(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR h,
@@ -106,6 +121,7 @@ void LaunchFwdO(const LaunchArguments &a)
 }
 
 #undef g_tilingDeclareParams
+#undef GET_TPL_TILING_KEY
 
 /** Copyright (c) 2026 Tianjin University, Ltd. Licensed under the BSD 3-Clause License. */
 
@@ -157,28 +173,13 @@ void LaunchGdnPrepareBf16(const LaunchArguments &a)
 #define TILING_KEY_VAR 22UL
 #undef TILING_KEY_IS
 #define TILING_KEY_IS(key) ((key) == 22)
-#if defined(__NPU_ARCH__)
-#define chunk_gated_delta_rule_fwd_prepare __mix__(1, 2) __schedmode__(0) chunk_gated_delta_rule_fwd_prepare_LaunchGdnPrepareFp32_direct
-#include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd_prepare/op_kernel/chunk_gated_delta_rule_fwd_prepare.cpp"
-#undef chunk_gated_delta_rule_fwd_prepare
-#else
-extern "C" __global__ __mix__(1, 2) __schedmode__(0) __aicore__ void chunk_gated_delta_rule_fwd_prepare_LaunchGdnPrepareFp32_direct(
-    GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta,
-    GM_ADDR a_log, GM_ADDR dt_bias, GM_ADDR cu_seqlens, GM_ADDR chunk_indices,
-    GM_ADDR g_out, GM_ADDR w_out, GM_ADDR u_out, GM_ADDR a_out,
-    GM_ADDR q_hat, GM_ADDR k_hat, GM_ADDR q_rstd, GM_ADDR k_rstd, GM_ADDR beta_eff,
-    GM_ADDR workspace, GM_ADDR tiling) {}
-#endif
+namespace ascend_ops::gdn { void LaunchGdnPrepareFp32Impl(const LaunchArguments &); }
 
 namespace ascend_ops::gdn {
 void LaunchGdnPrepareFp32(const LaunchArguments &a)
 {
-    if (a.key == 22) {
-        chunk_gated_delta_rule_fwd_prepare_LaunchGdnPrepareFp32_direct<<<a.blocks, nullptr, a.stream>>>(
-        a.pointers[0], a.pointers[1], a.pointers[2], a.pointers[3], a.pointers[4],
-        a.pointers[5], a.pointers[6], a.pointers[7], a.pointers[8], a.pointers[9],
-        a.pointers[10], a.pointers[11], a.pointers[12], a.pointers[13], a.pointers[14],
-        a.pointers[15], a.pointers[16], a.pointers[17], a.pointers[18], a.pointers[19]);
+    if (a.key == 22 || a.key == 0) {
+        LaunchGdnPrepareFp32Impl(a);
         return;
     }
     throw std::runtime_error("GdnPrepareBf16: unsupported production TilingKey");

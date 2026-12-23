@@ -12,6 +12,7 @@ from typing import Any
 import torch
 
 DIM = 128
+CHUNK_SIZE = 64
 
 
 
