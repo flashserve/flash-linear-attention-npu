@@ -16,17 +16,17 @@ export CI_ROOT="${CI_ROOT:-$HOME/ci}"
 
 下面这些点最容易踩坑，建议先读完再操作。
 
-1. **Docker 容器必须带 `--privileged`。**
-   本仓 `ci/run_ci_container.sh` 默认已经启用 `CI_DOCKER_PRIVILEGED=true`，最终会执行带 `--privileged` 的 `docker run`。如果没有它，容器里常见现象是 `npu-smi` 不可用，或者 `torch_npu.npu.device_count()` 返回 `0`。
+1. **按 CI 镜像的默认用户挂载 NPU。**
+   root 镜像默认使用 `--privileged` 和 `ASCEND_RT_VISIBLE_DEVICES`。非 root 镜像只挂载选中的计算卡与管理设备。若把其他任务占用的卡也暴露给容器，驱动枚举时可能返回 `EBUSY`，导致 `aclInit 507899`。
 
-2. **宿主机物理 NPU 和容器内逻辑 NPU 不是同一个编号。**
-   脚本会在宿主机上自动选择一张物理卡，例如 `ASCEND_RT_VISIBLE_DEVICES=2`。进入容器后，这张卡通常映射成逻辑设备 `0`。所以 CI 中传给 PyTorch example 的设备号默认是 `CI_CONTAINER_DEVICE=0`。
+2. **Example ST 使用容器内的逻辑卡号。**
+   例如，非 root 容器只挂载宿主机的 `/dev/davinci2` 时，CANN 将它编号为逻辑卡 `0`。启动脚本固定传入 `CI_CONTAINER_DEVICE=0`，即使宿主机设置了其他卡号，Example ST 也使用逻辑卡 `0`。
 
 3. **Example ST 必跑，shape 由用例文件统一管理。**
    CI 默认执行 `ci/example_st_cases.json` 中 `enabled=true` 的用例。当前 `case1_current_default` 保持原始 shape；后续 GVA、`Vdim=256` 等场景通过新增用例显式配置 `B`、`T`、`chunk_size`、`query_head`、`value_head`、`Kdim`、`Vdim` 等 shape 字段，以及 `gate_source`、`gate_function`、`initial_state`、`output_final_state`、`qk_l2norm` 等行为字段。
 
 4. **A2、A5 使用各自验证过的 CANN/PyTorch 组合。**
-   A2 保持 CANN 9.1.0、PyTorch 2.7.1、`torch_npu` 2.7.1.post5；A5 使用 CANN 9.1.0、PyTorch 2.12.0、`torch_npu` 2.12.0。不要在两个平台之间复用 wheel 或 CANN 镜像。
+   A2 保持 CANN 9.2.1、PyTorch 2.7.1、`torch_npu` 2.7.1.post5；A5 使用 CANN 9.2.1、PyTorch 2.12.0、`torch_npu` 2.12.0。不要在两个平台之间复用 wheel 或 CANN 镜像。
 
 5. **`triton-ascend` 和社区版 `triton` 不要共存。**
    A2 镜像安装 `triton-ascend==3.2.1`，A5 镜像安装 `triton-ascend==3.2.1`，并清理社区版 `triton`。如果容器里又装了社区版 `triton`，可能出现 `torch_npu`/`triton` namespace 重复注册问题。
@@ -144,13 +144,15 @@ flowchart TD
     A["runner 进入 ci/run_ci_container.sh"] --> B["扫描 npu-smi，生成候选 NPU 顺序"]
     B --> C["尝试 flock CI_NPU_LOCK_DIR/fla-npu-ci-npu-<id>.lock"]
     C --> D{"是否拿到锁"}
-    D -- "是" --> E["设置 ASCEND_RT_VISIBLE_DEVICES=<id>"]
+    D -- "是" --> E["root 镜像按物理卡号设置可见设备；非 root 镜像复核并只挂载可用卡"]
     E --> F["启动 Docker 容器运行编译和 Example ST"]
     F --> G["Docker 退出"]
     G --> H["释放 NPU 锁"]
     D -- "否" --> I{"是否还有候选卡"}
     I -- "是" --> C
-    I -- "否" --> J["等待 CI_NPU_LOCK_RETRY_SECONDS 后重新扫描"]
+    I -- "否" --> K{"已失败 20 轮或已超时"}
+    K -- "是" --> L["报错退出"]
+    K -- "否" --> J["等待 CI_NPU_LOCK_RETRY_SECONDS 后重新扫描"]
     J --> B
 ```
 
@@ -236,15 +238,17 @@ A5 的 `npu-smi` 设备行可能在设备号后带独立分隔符，例如 `| 0 
 bash ci/tests/test_detect_npu.sh
 ```
 
-`health=Alarm` 不一定会阻止 CI，因为默认 `CI_REQUIRE_HEALTHY_NPU=false`。如果你希望只允许健康卡运行，可以在 runner 环境里设置 `CI_REQUIRE_HEALTHY_NPU=true`。
-
-查看 runner 会按什么顺序尝试加锁：
+查看不同选卡策略使用的宿主机候选卡：
 
 ```sh
-bash ci/detect_npu.sh --candidates
+bash ci/detect_npu.sh --candidates    # 普通 runner，root 镜像
+bash ci/detect_npu.sh --healthy       # 全资源 runner，root 镜像
+bash ci/detect_npu.sh --idle-healthy  # 非 root 镜像
 ```
 
-CI 会优先尝试健康且空闲的 NPU，然后尝试空闲但健康状态异常的 NPU。真正占用前还会拿 `CI_NPU_LOCK_DIR` 下的 `fla-npu-ci-npu-<id>.lock` 文件锁，拿不到锁时会继续尝试下一张卡。手工运行与 Actions 必须使用同一锁目录。
+普通 runner 使用 root 镜像时，`--candidates` 优先返回健康且空闲的卡，也会列出其他卡。设置 `CI_REQUIRE_HEALTHY_NPU=true` 可以在锁定设备后检查健康状态，遇到异常卡时终止本次运行。
+
+非 root 镜像每个作业只使用一张卡。CI 按顺序尝试健康且宿主机报告无进程的设备，先加锁，再用镜像中的用户打开设备节点。遇到 `EBUSY` 就释放该卡的锁，继续尝试下一张；第一张通过检查的卡挂入工作容器，作为逻辑卡 0。全资源 runner 的编译并行度仍由宿主机 CPU 数决定。手工运行与 Actions 应共享同一 `CI_NPU_LOCK_DIR`。
 
 ## 第 4 步：准备 Docker 镜像
 
@@ -252,8 +256,8 @@ CI 会优先尝试健康且空闲的 NPU，然后尝试空闲但健康状态异�
 
 | 平台 | 镜像 | Dockerfile | 关键版本 |
 | --- | --- | --- | --- |
-| A2 | `fla-npu-ci:9.1.0-910b` | `ci/Dockerfile` | CANN 9.1.0、Python 3.12、PyTorch 2.7.1 |
-| A5（x64 或 ARM64 原生） | `fla-npu-ci:9.1.0-950` | `ci/Dockerfile.ascend950` | CANN 9.1.0、Python 3.12、PyTorch 2.12.0、torch_npu 2.12.0 |
+| A2 | `fla-npu-ci:9.1.0-910b` | `ci/Dockerfile` | CANN 9.2.1、Python 3.12、PyTorch 2.7.1 |
+| A5（x64 或 ARM64 原生） | `fla-npu-ci:9.1.0-950` | `ci/Dockerfile.ascend950` | CANN 9.2.1、Python 3.12、PyTorch 2.12.0、torch_npu 2.12.0 |
 
 推荐在 runner 维护窗口从受信任的默认分支构建或加载镜像，再启动 runner。构建命令如下：
 
@@ -285,7 +289,7 @@ docker image inspect <ci-image> \
   --format 'id={{.Id}} arch={{.Architecture}} created={{.Created}}'
 ```
 
-A5 job 固定设置 `CI_REQUIRE_PRELOADED_IMAGE=true`。若 `fla-npu-ci:9.1.0-950` 不存在，`ci/run_ci_container.sh` 会立即失败，不会在 PR job 中临时联网构建；同时设置 `CI_REBUILD_IMAGE=true` 也会被拒绝。每台主机上的同一 tag 必须对应本机原生架构：x86_64 主机使用 `amd64` 镜像，aarch64 主机使用 `arm64` 镜像；不得用 QEMU 或跨架构容器替代原生设备验证。镜像升级应在维护窗口完成构建、自检和原子换 tag，再触发 CI。A2 未设置该开关，保留原有的缺失时自动构建行为。
+A2 和 A5 的 runner 探测与正式任务均使用 `CI_REQUIRE_PRELOADED_IMAGE=false`。本机缺少对应镜像时，首选 runner 须有至少一张健康、无进程且能拿到 CI 锁的卡，拿锁后还会复查卡是否仍空闲。正式任务会用上表对应的 Dockerfile 构建缺失的镜像，已有镜像则直接复用。正式任务在选卡前校验镜像的原生架构，x86_64 主机须使用 `linux/amd64`，aarch64 主机须使用 `linux/arm64`。
 
 A5 Dockerfile 按构建容器的原生 CPU 架构选择 Python 3.12 对应的 PyTorch/`torch_npu` 2.12.0 wheel，并做 SHA256 校验。默认 Python 包源可通过 `PYPI_INDEX_URL` build arg 覆盖；自定义 wheel 源时，分别提供完整的 `TORCH_WHL`、`TORCH_WHL_URL`、`TORCH_WHL_SHA256` 或 `TORCH_NPU_WHL`、`TORCH_NPU_WHL_URL`、`TORCH_NPU_WHL_SHA256` 三元组，不能跳过架构、版本、Python 标签和校验和约束。
 
@@ -303,7 +307,7 @@ A2/A5 共用源码获取顺序：首次 checkout 直连，只有失败后才启�
 
 A2/A5 代理回退读取普通用户配置 `CI_PROXY_SCRIPT=${CI_ROOT}/vpn-proxy.sh`，调用 `proxyon`，校验变量不含 CR/LF，再通过 `GITHUB_ENV` 将代理地址与端口传递给后续步骤。管理员须提前在两台主机部署 `nelvko/clashctl` 到 `${CI_ROOT}/clashctl`，并将提供的 `vpn-proxy.sh` 适配副本放到上述位置：运行时配置和二进制路径指向该目录，日志写入 `${CI_ROOT}/tmp/mihomo.log`，权限允许 `ubuntu` 读取配置、执行二进制和写日志。脚本属于主机部署配置，不提交到仓库；workflow 不读取 `/root`、不修改 `HOME` 或全局 Git 配置。 跨步骤只保存一套小写代理名，兼容代理脚本仅设置大写变量；可选变量缺失不报错。启用代理前清除直连阶段的大小写代理别名，未设置 no_proxy 时写空值，防止遗留 NO_PROXY=* 继续绕过代理。
 
-A2/A5 workflow 固定设置 `CI_JOBS=16` 和 `CI_CPACK_JOBS=16`，全量与局部 OPP 构建均使用 `-j16`。`ci/run_checks.sh` 的默认并行度也为 16，并将该值导出为 PyTorch/Ninja 使用的 `MAX_JOBS`；CPack、CMake 和 Make 使用同一并行度设置，cmake/scripts/prepare.sh 也遵循 CMAKE_BUILD_PARALLEL_LEVEL，避免内部 prepare 阶段重新按 CPU 数放大并行度。`FLA_NPU_BUILD_ARGS` 追加 `-j16`，覆盖 wheel 打包内部再次调用 `build.sh` 时的并行度。
+A2/A5 workflow 固定设置 `CI_JOBS=48` 和 `CI_CPACK_JOBS=48`，全量与局部 OPP 构建均使用 `-j48`。`ci/run_checks.sh` 的默认并行度也为 48，并将该值导出为 PyTorch/Ninja 使用的 `MAX_JOBS`；CPack、CMake 和 Make 使用同一并行度设置，cmake/scripts/prepare.sh 也遵循 CMAKE_BUILD_PARALLEL_LEVEL，避免内部 prepare 阶段重新按 CPU 数放大并行度。`FLA_NPU_BUILD_ARGS` 追加 `-j48`，覆盖 wheel 打包内部再次调用 `build.sh` 时的并行度。
 
 runner 使用普通 `ubuntu` 用户，workflow 全程不调用 `sudo`。[一键部署工具](https://github.com/alvazu/fla-npu-ci-deploy)负责创建基础数据目录及配置用户服务；在工具仓库中执行 `bash deploy.sh --platform a5 --ci-root "$CI_ROOT" --setup-host` 可显式启用首次主机准备，A2 将平台改为 `a2`。管理员须提前授予该用户 Docker daemon 访问权限、所列宿主机目录的读写权限及其父目录的遍历权限；手工准备时可执行以下命令，之后重新登录 `ubuntu`，使新组生效，再启动 runner 用户服务：
 
@@ -316,59 +320,24 @@ sudo install -d -o ubuntu -g fla-npu-ci -m 2775 \
   "${CI_ROOT}/actions-runner"
 ```
 
-容器内部仍使用镜像默认用户执行全局 pip 和 OPP 安装；这与宿主机 runner 以普通用户运行是两个权限范围。手工调用 `ci/run_ci_container.sh` 时，也应显式设置 `TMPDIR`、`CI_TMPDIR`、`CI_HOST_TMPDIR`、`CI_CACHE_ROOT` 和 `CI_NPU_LOCK_DIR`，使用与 Actions 相同的数据目录和设备锁。
+容器内使用镜像的默认用户执行 pip 和 OPP 安装。手工调用 `ci/run_ci_container.sh` 时，也应显式设置 `TMPDIR`、`CI_TMPDIR`、`CI_HOST_TMPDIR`、`CI_CACHE_ROOT` 和 `CI_NPU_LOCK_DIR`，使用与 Actions 相同的数据目录和设备锁。
 
 ## 第 5 步：验证容器能看到 NPU
 
-先跑一个轻量检查。这里重点验证 `--privileged`、驱动挂载和容器内逻辑设备号：
+用 runner 的服务账号和 Docker 命令路径执行轻量检查。下面的命令复用 CI 的选卡、加锁和设备挂载逻辑，并实际初始化逻辑卡 0。
 
 ```sh
 cd "${CI_ROOT}/context"
-
-# 以下以 A5 为例；A2 改为 fla-npu-ci:9.1.0-910b。
-export CI_IMAGE=fla-npu-ci:9.1.0-950
-
-eval "$(bash ci/detect_npu.sh --env)"
-
-mount_args=()
-for path in \
-  /usr/local/dcmi \
-  /usr/local/bin/npu-smi \
-  /usr/local/Ascend/driver/lib64 \
-  /usr/local/Ascend/driver/version.info \
-  /etc/ascend_install.info; do
-  if [ -e "$path" ]; then
-    mount_args+=(-v "$path:$path")
-  fi
-done
-
-docker run --rm \
-  --privileged \
-  --network host \
-  --ipc host \
-  "${mount_args[@]}" \
-  -e ASCEND_RT_VISIBLE_DEVICES="$NPU_SELECTED_DEVICE" \
-  "$CI_IMAGE" \
-  bash -lc 'npu-smi info && python3 - <<PY
-import torch
-import torch_npu
-print("torch:", torch.__version__)
-print("torch_npu device_count:", torch_npu.npu.device_count())
-PY'
+# 以下以 A5 为例，A2 的 CI_IMAGE 和 CI_DOCKERFILE 取第 4 步表中的 A2 值。
+CI_IMAGE=fla-npu-ci:9.1.0-950 \
+CI_DOCKERFILE=ci/Dockerfile.ascend950 \
+CI_NPU_LOCK_DIR="${CI_ROOT}/tmp/npu-locks" \
+CI_CACHE_ROOT="${CI_ROOT}/cache_root" \
+CI_CONTAINER_COMMAND='npu-smi info && python3 -c "import torch, torch_npu; torch.npu.set_device(0); print(torch.npu.device_count(), torch.npu.current_device())"' \
+bash ci/run_ci_container.sh
 ```
 
-期望看到：
-
-```text
-torch_npu device_count: 1
-```
-
-如果这里是 `0`，优先检查：
-
-- 命令里是否有 `--privileged`
-- 宿主机 `npu-smi info` 是否正常
-- `/usr/local/Ascend/driver/lib64`、`/usr/local/bin/npu-smi` 等路径是否存在
-- `ASCEND_RT_VISIBLE_DEVICES` 是否选到了真实存在的 NPU
+最后一行依次是可见卡数和当前逻辑卡号。若只分到一张卡，期望输出 `1 0`。
 
 然后跑本仓 CI 入口做一次端到端检查：
 
@@ -390,10 +359,10 @@ CI_RUN_EXAMPLE_ST=true \
 CI_RUN_STANDALONE_WHEEL_LAYOUT_CHECK=true \
 bash ci/run_ci_container.sh
 
-# A5：必须提前准备镜像
+# A5
 CI_IMAGE=fla-npu-ci:9.1.0-950 \
+CI_DOCKERFILE=ci/Dockerfile.ascend950 \
 CI_SOC=ascend950 \
-CI_REQUIRE_PRELOADED_IMAGE=true \
 CI_MODE=quick \
 CI_RUN_EXAMPLE_ST=true \
 CI_RUN_STANDALONE_WHEEL_LAYOUT_CHECK=true \
@@ -403,13 +372,25 @@ bash ci/run_ci_container.sh
 这个命令会：
 
 - 自动扫描宿主机 NPU
-- 用 `--privileged` 启动容器
+- 按镜像的默认用户配置容器设备映射
 - 挂载 `third_party` 缓存
+- 按当前源码 CMake 声明的 commit 校验 Catlass、opbase：优先复用版本匹配且文件完整的缓存，其次复制匹配的镜像预置依赖；都不匹配时重新获取指定 commit，校验成功后替换缓存。下载或校验失败会终止任务，不回退到旧依赖。镜像中的预置文件保持只读。
 - 按顺序检查环境、wheel 配置及运行时契约
 - 为目标 SOC 构建全量 OPP run 包
 - 检查独立 `torch_custom` wheel 与 OPP 安装布局
 - 安装 OPP 并构建 PyTorch 适配
 - 执行 `ci/example_st_cases.json` 中启用的 GDR Example/ST 用例，仅覆盖容器内逻辑设备号 `--device 0`
+
+依赖校验由 `ci/prepare_ci_cache.sh` 调用 `ci/prepare_ci_dependencies.py` 执行，读取
+`cmake/third_party/catlass.cmake`、`opbase.cmake` 的版本声明，不另维护一份版本号。
+即使构建签名未变化，也会检查实际依赖提交及工作区修改。`CI_SEED_THIRD_PARTY=false`
+只禁止使用镜像预置依赖，不跳过版本校验；需要重新获取依赖时必须能够访问其 Git 仓库。
+这一检查不重建 Docker 镜像，不更新镜像中的 CANN、Python 或编译器。
+
+依赖准备中的每次 Git 命令限时 120 秒。Linux CI 使用独立进程组；超时或中断后，
+先发送 SIGTERM，最多等待 5 秒，再对仍运行的进程发送 SIGKILL，并再等待最多 5 秒。
+确认 Git 及下载子进程全部停止后，fetch 才可重试（最多 3 次）；无法确认清理完成则直接报错，
+避免旧下载进程与重试同时写入目录。Git 主进程提前退出时，也会清理遗留子进程。
 
 上述分项串行执行。一个分项失败后，脚本会停止实际测试并把后续分项标记为未执行；不会为了收集更多结果继续执行依赖已失败的步骤。失败日志和汇总诊断会给出类似下面的复现命令：
 
@@ -422,7 +403,6 @@ CI_SOC=ascend950 \
 FLA_NPU_SOC=ascend950 \
 CI_IMAGE=fla-npu-ci:9.1.0-950 \
 CI_DOCKERFILE=ci/Dockerfile.ascend950 \
-CI_REQUIRE_PRELOADED_IMAGE=true \
 bash ci/run_ci_container.sh
 ```
 
@@ -716,7 +696,7 @@ PR 评论区也会出现或更新一条机器人评论，包含触发人、模�
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `CI_NPU_LOCK_DIR` | `/tmp`（脚本默认） | workflow 覆盖为 `${CI_ROOT}/tmp/npu-locks` |
-| `CI_NPU_LOCK_WAIT_SECONDS` | `14400` | 等待空闲 NPU 锁的最长时间，`0` 表示一直等待 |
+| `CI_NPU_LOCK_WAIT_SECONDS` | `14400` | 选卡的等待时间上限，单位为秒。设为 `0` 时只使用 20 轮上限 |
 | `CI_NPU_LOCK_RETRY_SECONDS` | `10` | 所有 NPU 都被锁住时的重试间隔 |
 
 日志清理相关环境变量：
@@ -765,22 +745,21 @@ PR 评论区也会出现或更新一条机器人评论，包含触发人、模�
 
 优先检查：
 
-- `CI_DOCKER_PRIVILEGED` 是否是 `true`
-- `docker run` 日志里是否有 `--privileged`
-- 宿主机 `npu-smi info` 是否正常
-- 容器内 `torch_npu.npu.device_count()` 是否为 `1`
-- 是否把宿主机物理设备号当成容器内逻辑设备号使用。容器内通常应使用 `--device 0`
+- 查看宿主机 `npu-smi info` 和日志中的 `Locked physical NPUs`，核对锁定的物理卡号。
+- 非 root 选卡流程首次锁到每张候选卡时会查询并记录 `Device-share Status`。`False` 表示容器独占模式，空闲时仍可用。`unsupported` 表示设备不支持查询，`unknown` 表示未取得状态。CI 用实际容器打开设备的结果判断能否使用。
+- 非 root 镜像出现 `NPU <id> is busy inside the container` 时，该卡已被驱动拒绝。即使宿主机进程表为空，CI 也会跳过这张卡，可检查其他容器是否占用该设备。
+- 进入作业容器运行 `npu-smi info`，核对可见设备数和逻辑卡号。若设备数为 0，检查 `/usr/local/bin/npu-smi` 和 `/usr/local/Ascend/driver/lib64` 是否已挂载。Example ST 默认打开逻辑设备 0。
 
-### A5 报预置镜像缺失
+### A5 报镜像架构不匹配
 
-A5 不会在 PR job 中自动构建镜像。确认维护窗口已经构建或加载准确 tag，并确认 runner 服务使用的 Docker daemon 与检查命令一致：
+使用 runner 服务账号和相同的 Docker daemon 检查本地镜像：
 
 ```sh
 docker image inspect fla-npu-ci:9.1.0-950 \
   --format 'id={{.Id}} arch={{.Architecture}} created={{.Created}}'
 ```
 
-输出架构必须与宿主机 `uname -m` 匹配：x86_64 对应 `amd64`，aarch64 对应 `arm64`。同时确认该原生镜像内的 CANN 9.1.0、Python 3.12、PyTorch 2.12.0、`torch_npu` 2.12.0 及其 wheel 架构一致。不要通过关闭 `CI_REQUIRE_PRELOADED_IMAGE` 或启用 QEMU 临时绕过；应先修复 runner 的原生镜像或 Docker daemon 配置。
+输出架构必须与宿主机 `uname -m` 匹配。若两者不匹配，按第 4 步构建或加载本机原生的 A5 镜像，检查 tag 后重新运行。
 
 ### 报 `Invalid device ID`
 
@@ -853,13 +832,13 @@ ${CI_ROOT}/tmp/npu-locks/fla-npu-ci-npu-0.lock
 ${CI_ROOT}/tmp/npu-locks/fla-npu-ci-npu-1.lock
 ```
 
-如果所有候选 NPU 都被锁住，job 会输出：
+如果可用设备都被占用，job 会输出：
 
 ```text
-[CI] All detected NPU devices are locked; retrying in 10s.
+[CI] No available NPU in round 1/20; retrying in 10s.
 ```
 
-这不是失败，表示正在等待其他 NPU CI 释放卡。如果等待超过 `CI_NPU_LOCK_WAIT_SECONDS`，job 才会失败。
+一次扫描所有候选卡算一轮。连续 20 轮均未选到卡时，CI 释放锁并报错退出。若先达到 `CI_NPU_LOCK_WAIT_SECONDS`，则提前退出。
 
 ### CI 容器日志怎么保留
 
