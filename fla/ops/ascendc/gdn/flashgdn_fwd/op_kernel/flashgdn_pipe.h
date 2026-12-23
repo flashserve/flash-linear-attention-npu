@@ -217,13 +217,13 @@ struct Plan {
         kernel.Finish();
     }
 #endif
-    // 每五轮完整分配后，供给多一个 Vector 的双流组再取一轮完整链。
+    // 每六轮完整分配后，供给多一个 Vector 的双流组再取一轮完整链。
     // 链内没有重分配。与 Vector 游标共用该步进，打分仍按全局链号产生。
     __aicore__ inline uint64_t Advance(uint64_t chain, uint32_t cid) const
     {
         if (scores == (total + 4) / 5) return chain + states;
         const uint32_t bonus = 2 * ((2 * total) % (states / 2));
-        const uint32_t full = 5 * states;
+        const uint32_t full = 6 * states;
         const uint32_t offset = static_cast<uint32_t>(chain % (full + bonus));
         if (offset >= full) return chain + bonus;
         if (cid >= bonus && offset >= full - states) return chain + states + bonus;
