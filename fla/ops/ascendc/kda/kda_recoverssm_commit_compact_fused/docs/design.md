@@ -85,7 +85,7 @@ work 和地址用 64 位计算，除法向下取整。必传请求数组始终�
 #### Stage 0 KDA 重放与卷积整理
 A2/A3 与 A5 均采用 **64 行/AIV**（`RowsPerAiv = 64`）、每槽容纳 **8 个 token**（`TokenTile = 8`）的输入双缓冲，并将输入状态槽、独立终态输出槽与边界快照槽解耦：
 
-- **A5（`arch35`）**：配置 2 个只读输入状态槽（`statePool_`）+ 2 个独立终态输出槽（`finalPool_`）+ 2 个边界快照槽（`boundaryPool_`）+ 2 组输入系数槽（`kPool_/gPool_/cPool_`）+ 独立卷积区（FP32 `28 KiB` / BF16 `56 KiB`）。`statePool_` 仅保存输入初态，VF 结束即通过 `V_MTE2` 释放，使下一头 State 与 `k/g/c` 同步预取，与 `MTE3` 写回彻底解耦；`Head 0` 提交数据搬入后立即并发搬运/写回卷积窗口，入口使用 Wave 0/Wave 1 `dc_preload` 与 `ICachePreLoad(7)` 隐藏冷读开销。每个 UB token 批次调用一次 `UpdateStateBatch` VF，按左右半行（64 列）每轮 4 行寄存连续重放，批内不经 UB 往返。
+- **A5（`arch35`）**：配置 2 个只读输入状态槽（`statePool_`）+ 2 个独立终态输出槽（`finalPool_`）+ 2 个边界快照槽（`boundaryPool_`）+ 2 组输入系数槽（`kPool_/gPool_/cPool_`）+ 独立卷积区（FP32 `28 KiB` / BF16 `56 KiB`），五组 UB 槽的 `MTE2`/`V`/`MTE3` 流水同步统一使用 A5 硬件 `Mutex`（`get_buf`/`rls_buf`，10 个 `MutexID`）。`statePool_` 仅保存输入初态，VF 结束即解锁释放，使下一头 State 与 `k/g/c` 同步预取，与 `MTE3` 写回彻底解耦；`Head 0` 提交数据搬入后立即并发搬运/写回卷积窗口，入口使用 Wave 0/Wave 1 `dc_preload` 与 `ICachePreLoad(7)` 隐藏冷读开销。每个 UB token 批次调用一次 `UpdateStateBatch` VF，按左右半行（64 列）每轮 4 行寄存连续重放，批内不经 UB 往返。
 - **A2/A3（`arch22`）**：
   - FP32 模式配置 2 个输入/边界槽（`state0_/1_`）+ 2 个独立终态输出槽（`final0_/1_`）+ 独立拆分的 `k0_/g0_/k1_/g1_` 与 `c0_/c1_` 系数槽 + `8960 B` 错位 `Brcb` 临时区 + `16 KiB` 卷积区。重放段（`ReplaySegment`）采用后缀累积衰减合并，将段内 `T` 次整矩阵 `VMUL` 缩减为 1 次 `VMUL + T` 次 `VMLA`；带边界时前缀原位更新 `state0_/1_` 并立刻异步发射 `Boundary` `MTE3` 与下一头预取，后缀写入独立 `final0_/1_` 与 `Boundary` `MTE3` 并发执行。
   - BF16 模式配置 1 个 FP32 工作槽（`state0_`）+ 2 个紧凑输入槽（`boundary_` 双半槽）+ 2 个紧凑终态槽（`final0_/1_`）+ 2 个紧凑边界槽（`bndPacked_` 双半槽）+ `22 KiB` 卷积区；每次 `CastState<true, true>` 后均带 `PipeBarrier<PIPE_V>()`，确保跨 head 复用 `state0_` 无 WAR 冒险。
@@ -123,9 +123,9 @@ A5 `UpdateStateBatch` 在寄存器内直接解包并重放，状态行距为 512
 
 | 槽位 | FP32 模式大小（B） | BF16 模式大小（B） | 生命周期 |
 | --- | ---: | ---: | --- |
-| `kPool_/gPool_/cPool_`（各 2 × 2048 B） | 12288 | 12288 | 2 组输入系数双缓冲，VF 结束即通过 `V_MTE2` 释放 |
+| `kPool_/gPool_/cPool_`（各 2 × 2048 B） | 12288 | 12288 | 2 组输入系数双缓冲，VF 结束即通过 `Mutex` 释放 |
 | `statePool_`（2 槽只读输入状态） | 65536 | 32768 | 仅保存输入初态，VF 结束即释放复用 |
-| `finalPool_`（2 槽独立终态输出） | 65536 | 32768 | 保存终态快照并由 MTE3 写回，`MTE3_V` 保护复用 |
+| `finalPool_`（2 槽独立终态输出） | 65536 | 32768 | 保存终态快照并由 MTE3 写回，`Mutex` 保护复用 |
 | `boundaryPool_`（2 槽边界/跨批工作区） | 65536 | 65536 | 保存双槽 boundary 快照（BF16 长窗另用槽 0 暂存跨批 FP32 状态） |
 | `conv_`（独立卷积区） | 28672 | 57344 | Bulk1D/Gather 或 PCW 提前并发搬运 |
 | **合计（+2048 B Guard 准入）** | **237568 (239616)** | **200704 (202752)** | 严格落在 256 KiB UB 内 |

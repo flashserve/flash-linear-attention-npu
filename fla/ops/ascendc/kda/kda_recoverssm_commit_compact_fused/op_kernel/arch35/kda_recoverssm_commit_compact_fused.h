@@ -28,7 +28,7 @@ static_assert(RowsPerAiv % RegisterRows == 0);
 using RowGroup = RegTensor<float>[RegisterRows];
 
 // statePool_（2 槽）专用于只读输入状态，finalPool_（2 槽）专用于终态输出，boundaryPool_（2 槽）专用于 boundary 快照；
-// 输入状态槽在 VF 结束后立刻通过 V_MTE2 释放，与 MTE3 写回完全解耦。
+// 输入状态槽在 VF 结束后立刻通过 Mutex::Unlock<PIPE_V> 释放，与 MTE3 写回完全解耦。
 // 外层保留 (half=0/1, row=0..60 step 4) 仿射双层循环以确保编译器保持 colOff 不变量与地址自增，
 // 拆掉 range 环与 token 内 4 行 i 环（5 层降为 3 层），并用独立 factor 寄存器保持 4 行流水并行与零溢出。
 template <bool PackedInput, bool PackedOutput, bool Capture, bool HasSuffix, typename State>
@@ -231,28 +231,20 @@ public:
         pipe_.InitBuffer(boundaryPool_, A5BndSlots * RowsPerAiv * A5StateRowBytes);
         pipe_.InitBuffer(conv_, ConvBufBytes);
         for (uint32_t s = 0; s < A5StateSlots; ++s) {
-            stateInFree_[s] = pipe_.AllocEventID<HardEvent::V_MTE2>();
-            SetFlag<HardEvent::V_MTE2>(stateInFree_[s]);
+            stateMutex_[s] = AllocMutexID();
         }
         for (uint32_t s = 0; s < A5FinalSlots; ++s) {
-            finalFree_[s] = pipe_.AllocEventID<HardEvent::MTE3_V>();
-            SetFlag<HardEvent::MTE3_V>(finalFree_[s]);
-            vToMte3_[s] = pipe_.AllocEventID<HardEvent::V_MTE3>();
+            finalMutex_[s] = AllocMutexID();
         }
         for (uint32_t s = 0; s < A5InputSlots; ++s) {
-            inputFree_[s] = pipe_.AllocEventID<HardEvent::V_MTE2>();
-            SetFlag<HardEvent::V_MTE2>(inputFree_[s]);
-            mte2ToV_[s] = pipe_.AllocEventID<HardEvent::MTE2_V>();
+            inputMutex_[s] = AllocMutexID();
+        }
+        for (uint32_t s = 0; s < A5BndSlots; ++s) {
+            bndMutex_[s] = AllocMutexID();
         }
         for (uint32_t s = 0; s < 2; ++s) {
-            convFree_[s] = pipe_.AllocEventID<HardEvent::MTE3_MTE2>();
-            SetFlag<HardEvent::MTE3_MTE2>(convFree_[s]);
-            convReady_[s] = pipe_.AllocEventID<HardEvent::MTE2_MTE3>();
-            boundaryFree_[s] = pipe_.AllocEventID<HardEvent::MTE3_V>();
-            SetFlag<HardEvent::MTE3_V>(boundaryFree_[s]);
+            convMutex_[s] = AllocMutexID();
         }
-        convMte2V_ = pipe_.AllocEventID<HardEvent::MTE2_V>();
-        convVMte3_ = pipe_.AllocEventID<HardEvent::V_MTE3>();
         convOffFree_ = pipe_.AllocEventID<HardEvent::V_S>();
         convSV_ = pipe_.AllocEventID<HardEvent::S_V>();
         uint64_t work = FindNextWork(firstStep);
@@ -285,28 +277,30 @@ public:
             FinishConvCursor(convCursor);
         }
         for (uint32_t s = 0; s < A5StateSlots; ++s) {
-            WaitFlag<HardEvent::V_MTE2>(stateInFree_[s]);
-            pipe_.ReleaseEventID<HardEvent::V_MTE2>(stateInFree_[s]);
+            Mutex::Lock<PIPE_MTE2>(stateMutex_[s]);
+            Mutex::Unlock<PIPE_MTE2>(stateMutex_[s]);
+            ReleaseMutexID(stateMutex_[s]);
         }
         for (uint32_t s = 0; s < A5FinalSlots; ++s) {
-            WaitFlag<HardEvent::MTE3_V>(finalFree_[s]);
-            pipe_.ReleaseEventID<HardEvent::MTE3_V>(finalFree_[s]);
-            pipe_.ReleaseEventID<HardEvent::V_MTE3>(vToMte3_[s]);
+            Mutex::Lock<PIPE_V>(finalMutex_[s]);
+            Mutex::Unlock<PIPE_V>(finalMutex_[s]);
+            ReleaseMutexID(finalMutex_[s]);
         }
         for (uint32_t s = 0; s < A5InputSlots; ++s) {
-            WaitFlag<HardEvent::V_MTE2>(inputFree_[s]);
-            pipe_.ReleaseEventID<HardEvent::V_MTE2>(inputFree_[s]);
-            pipe_.ReleaseEventID<HardEvent::MTE2_V>(mte2ToV_[s]);
+            Mutex::Lock<PIPE_MTE2>(inputMutex_[s]);
+            Mutex::Unlock<PIPE_MTE2>(inputMutex_[s]);
+            ReleaseMutexID(inputMutex_[s]);
+        }
+        for (uint32_t s = 0; s < A5BndSlots; ++s) {
+            Mutex::Lock<PIPE_V>(bndMutex_[s]);
+            Mutex::Unlock<PIPE_V>(bndMutex_[s]);
+            ReleaseMutexID(bndMutex_[s]);
         }
         for (uint32_t s = 0; s < 2; ++s) {
-            WaitFlag<HardEvent::MTE3_MTE2>(convFree_[s]);
-            pipe_.ReleaseEventID<HardEvent::MTE3_MTE2>(convFree_[s]);
-            pipe_.ReleaseEventID<HardEvent::MTE2_MTE3>(convReady_[s]);
-            WaitFlag<HardEvent::MTE3_V>(boundaryFree_[s]);
-            pipe_.ReleaseEventID<HardEvent::MTE3_V>(boundaryFree_[s]);
+            Mutex::Lock<PIPE_MTE2>(convMutex_[s]);
+            Mutex::Unlock<PIPE_MTE2>(convMutex_[s]);
+            ReleaseMutexID(convMutex_[s]);
         }
-        pipe_.ReleaseEventID<HardEvent::MTE2_V>(convMte2V_);
-        pipe_.ReleaseEventID<HardEvent::V_MTE3>(convVMte3_);
         pipe_.ReleaseEventID<HardEvent::V_S>(convOffFree_);
         pipe_.ReleaseEventID<HardEvent::S_V>(convSV_);
     }
@@ -562,25 +556,12 @@ private:
         return next.source != current.destination && next.source != current.boundary;
     }
 
-    template <bool WaitForWrite = true, bool SyncV = true>
     __aicore__ inline void WriteState(int32_t block, uint64_t head, uint32_t rowStart, LocalTensor<State> source)
     {
         const uint64_t address = StateAddress(block, head, rowStart);
         GlobalTensor<State> destination;
         destination.SetGlobalBuffer(reinterpret_cast<__gm__ State *>(address));
-        if constexpr (SyncV) {
-            SetFlag<HardEvent::V_MTE3>(vToMte3_[0]);
-            WaitFlag<HardEvent::V_MTE3>(vToMte3_[0]);
-        }
         TransferState<false>(destination, source);
-        if constexpr (WaitForWrite) {
-            {
-                const auto eventId = pipe_.AllocEventID<HardEvent::MTE3_S>();
-                SetFlag<HardEvent::MTE3_S>(eventId);
-                WaitFlag<HardEvent::MTE3_S>(eventId);
-                pipe_.ReleaseEventID<HardEvent::MTE3_S>(eventId);
-            }
-        }
     }
 
     __aicore__ inline LocalTensor<bfloat16_t> KeySlotTensor(uint32_t slot)
@@ -671,12 +652,15 @@ private:
                                      uint32_t stateSlot, uint32_t inputSlot, bool readState)
     {
         if (readState) {
+            Mutex::Lock<PIPE_MTE2>(stateMutex_[stateSlot]);
             ReadState(StateAddress(item.source, head, rowStart), StateSlotTensor(stateSlot));
+            Mutex::Unlock<PIPE_MTE2>(stateMutex_[stateSlot]);
         }
         const uint32_t tokens = static_cast<uint32_t>(item.tokens);
         const uint32_t count = tokens < data_->tokensPerSlot ? tokens : data_->tokensPerSlot;
-        WaitFlag<HardEvent::V_MTE2>(inputFree_[inputSlot]);
+        Mutex::Lock<PIPE_MTE2>(inputMutex_[inputSlot]);
         LoadBatch(head, 0, count, inputSlot, rowStart);
+        Mutex::Unlock<PIPE_MTE2>(inputMutex_[inputSlot]);
     }
 
     struct ConvCursor {
@@ -712,8 +696,8 @@ private:
         }
     };
 
-    // 2 输入状态槽（只读）+ 2 终态输出槽 + 2 输入系数槽 + 2 boundary 槽：
-    // 1) statePool_ 仅保存输入状态，VF 结束后立即通过 V_MTE2 释放，下一头 State 与 k/g/c 同步启动，彻底消除 MTE3 等槽气泡；
+    // 2 输入状态槽（只读）+ 2 终态输出槽 + 2 输入系数槽 + 2 boundary 槽（统一使用 A5 硬件 Mutex 管线锁）：
+    // 1) statePool_ 仅保存输入状态，VF 结束后立即通过 Mutex::Unlock<PIPE_V> 释放，下一头 State 与 k/g/c 同步启动，彻底消除 MTE3 等槽气泡；
     // 2) head 0 的 commit 数据一搬完立刻启动 Conv 搬运，非 Bulk1D 路径紧随发射 MTE3 写回，使 MTE3 在 VF0 期间即提前开工。
     template <bool SingleBatch>
     __aicore__ inline void ReplayHeads(uint64_t layer, const Request &item, uint32_t rowStart, uint64_t lane,
@@ -728,11 +712,7 @@ private:
         if constexpr (SingleBatch) {
             bool convPrimed = false;
             if (primedHeads == 0U || !data_->streamStates) {
-                if (primedHeads == 0U) {
-                    WaitFlag<HardEvent::V_MTE2>(stateInFree_[liveSlot]);
-                }
                 LoadHead(item, 0, rowStart, liveSlot, inputSlot, primedHeads == 0U);
-                SetFlag<HardEvent::MTE2_V>(mte2ToV_[inputSlot]);
             }
             if (primedHeads == 0U) {
                 ICachePreLoad(7);
@@ -764,16 +744,23 @@ private:
                 const uint32_t curIn = inputSlot;
                 const uint32_t nextSlot = liveSlot ^ 1U;
                 const uint32_t nextIn = curIn ^ 1U;
-                WaitFlag<HardEvent::MTE2_V>(mte2ToV_[curIn]);
-                WaitFlag<HardEvent::MTE3_V>(finalFree_[curOut]);
+                Mutex::Lock<PIPE_V>(inputMutex_[curIn]);
+                Mutex::Lock<PIPE_V>(stateMutex_[liveSlot]);
+                Mutex::Lock<PIPE_V>(finalMutex_[curOut]);
+                if (item.boundary >= 0) {
+                    Mutex::Lock<PIPE_V>(bndMutex_[curBnd]);
+                }
                 auto key = KeySlotTensor(curIn);
                 auto gate = DecaySlotTensor(curIn);
                 auto correction = CorrectionSlotTensor(curIn);
                 ReplayToken(liveIn, finalOut, key, gate, correction, 0, tokens, item.boundary, item.boundaryStep,
-                            snapshot, true, curBnd, true);
-                SetFlag<HardEvent::V_MTE2>(inputFree_[curIn]);
-                SetFlag<HardEvent::V_MTE2>(stateInFree_[liveSlot]);
-                SetFlag<HardEvent::V_MTE3>(vToMte3_[curOut]);
+                            snapshot, true);
+                Mutex::Unlock<PIPE_V>(inputMutex_[curIn]);
+                Mutex::Unlock<PIPE_V>(stateMutex_[liveSlot]);
+                Mutex::Unlock<PIPE_V>(finalMutex_[curOut]);
+                if (item.boundary >= 0) {
+                    Mutex::Unlock<PIPE_V>(bndMutex_[curBnd]);
+                }
 
                 if (head == 0ULL && !convPrimed) {
                     InitConvCursor(convCursor, layer, item, lane);
@@ -786,11 +773,12 @@ private:
                 }
 
                 if (head + 1ULL < data_->heads) {
-                    WaitFlag<HardEvent::V_MTE2>(inputFree_[nextIn]);
+                    Mutex::Lock<PIPE_MTE2>(inputMutex_[nextIn]);
                     LoadBatch(head + 1ULL, 0, tokens, nextIn, rowStart);
-                    WaitFlag<HardEvent::V_MTE2>(stateInFree_[nextSlot]);
+                    Mutex::Unlock<PIPE_MTE2>(inputMutex_[nextIn]);
+                    Mutex::Lock<PIPE_MTE2>(stateMutex_[nextSlot]);
                     ReadState(StateAddress(item.source, head + 1ULL, rowStart), StateSlotTensor(nextSlot));
-                    SetFlag<HardEvent::MTE2_V>(mte2ToV_[nextIn]);
+                    Mutex::Unlock<PIPE_MTE2>(stateMutex_[nextSlot]);
                 } else {
                     if (!nextResolved) {
                         nextResolved = true;
@@ -811,31 +799,31 @@ private:
                             correctionBlockBase_ = nextCorrBase;
                             keyBlockBase_ = nextKeyBase;
                             decayBlockBase_ = nextDecayBase;
-                            WaitFlag<HardEvent::V_MTE2>(inputFree_[nextIn]);
                             const uint32_t nextTokens = static_cast<uint32_t>(nextRequest_.tokens);
                             const uint32_t nextCount =
                                 nextTokens < data_->tokensPerSlot ? nextTokens : data_->tokensPerSlot;
+                            Mutex::Lock<PIPE_MTE2>(inputMutex_[nextIn]);
                             LoadBatch(0, 0, nextCount, nextIn, rowStart);
+                            Mutex::Unlock<PIPE_MTE2>(inputMutex_[nextIn]);
                         }
-                        WaitFlag<HardEvent::V_MTE2>(stateInFree_[nextSlot]);
                         const uint64_t nextElemOffset =
                             static_cast<uint64_t>(nextRequest_.source) * data_->heads * StateHeadElems +
                             static_cast<uint64_t>(rowStart) * KeyDim;
+                        Mutex::Lock<PIPE_MTE2>(stateMutex_[nextSlot]);
                         ReadState(nextLayout_.base + sizeof(State) * nextElemOffset,
                                   StateSlotTensor(nextSlot));
-                        if (data_->streamStates) {
-                            SetFlag<HardEvent::MTE2_V>(mte2ToV_[nextIn]);
-                        }
+                        Mutex::Unlock<PIPE_MTE2>(stateMutex_[nextSlot]);
                         nextPrimedHeads_ = 1U;
                     }
                 }
 
-                WaitFlag<HardEvent::V_MTE3>(vToMte3_[curOut]);
-                WriteState<false, false>(item.destination, head, rowStart, finalOut.template ReinterpretCast<State>());
-                SetFlag<HardEvent::MTE3_V>(finalFree_[curOut]);
+                Mutex::Lock<PIPE_MTE3>(finalMutex_[curOut]);
+                WriteState(item.destination, head, rowStart, finalOut.template ReinterpretCast<State>());
+                Mutex::Unlock<PIPE_MTE3>(finalMutex_[curOut]);
                 if (item.boundary >= 0) {
-                    WriteState<false, false>(item.boundary, head, rowStart, snapshot);
-                    SetFlag<HardEvent::MTE3_V>(boundaryFree_[curBnd]);
+                    Mutex::Lock<PIPE_MTE3>(bndMutex_[curBnd]);
+                    WriteState(item.boundary, head, rowStart, snapshot);
+                    Mutex::Unlock<PIPE_MTE3>(bndMutex_[curBnd]);
                     bndSlot ^= 1U;
                 }
                 if (convCursor.inflight) {
@@ -879,12 +867,9 @@ private:
         (void)lane;
 
         if constexpr (std::is_same_v<State, bfloat16_t>) {
-            WaitFlag<HardEvent::MTE3_V>(boundaryFree_[0]);
+            Mutex::Lock<PIPE_V>(bndMutex_[0]);
         }
         if (primedHeads == 0 || !data_->streamStates) {
-            if (primedHeads == 0) {
-                WaitFlag<HardEvent::V_MTE2>(stateInFree_[liveSlot]);
-            }
             LoadHead(item, 0, rowStart, liveSlot, inputSlot, primedHeads == 0);
         }
         for (uint64_t head = 0; head < data_->heads; ++head) {
@@ -893,39 +878,43 @@ private:
             auto finalOut = FinalSlotTensor(curOut);
             const uint32_t curBnd = bndSlot;
             auto snapshot = BoundarySlotTensor(curBnd).template ReinterpretCast<State>();
-            SetFlag<HardEvent::MTE2_V>(mte2ToV_[0]);
-            WaitFlag<HardEvent::MTE2_V>(mte2ToV_[0]);
-            WaitFlag<HardEvent::MTE3_V>(finalFree_[curOut]);
+            Mutex::Lock<PIPE_V>(finalMutex_[curOut]);
             if constexpr (std::is_same_v<State, bfloat16_t>) {
-                WaitFlag<HardEvent::MTE3_V>(boundaryFree_[1]);
+                if (item.boundary >= 0) {
+                    Mutex::Lock<PIPE_V>(bndMutex_[1]);
+                }
+            } else {
+                if (item.boundary >= 0) {
+                    Mutex::Lock<PIPE_V>(bndMutex_[curBnd]);
+                }
             }
             const uint32_t nextStateSlot = (liveSlot + 1U) & (A5StateSlots - 1U);
             for (uint32_t start = 0; start < tokens;) {
                 const uint32_t remaining = tokens - start;
                 const uint32_t count = remaining < data_->tokensPerSlot ? remaining : data_->tokensPerSlot;
                 const uint32_t nextStart = start + count;
-                if (start != 0) {
-                    SetFlag<HardEvent::MTE2_V>(mte2ToV_[0]);
-                    WaitFlag<HardEvent::MTE2_V>(mte2ToV_[0]);
-                }
                 const uint32_t nextSlot = (inputSlot + 1U) & (A5InputSlots - 1U);
                 auto key = KeySlotTensor(inputSlot);
                 auto gate = DecaySlotTensor(inputSlot);
                 auto correction = CorrectionSlotTensor(inputSlot);
+                Mutex::Lock<PIPE_V>(inputMutex_[inputSlot]);
+                if (start == 0) {
+                    Mutex::Lock<PIPE_V>(stateMutex_[liveSlot]);
+                }
                 if constexpr (std::is_same_v<State, bfloat16_t>) {
                     auto tileIn = (start == 0) ? liveIn : BoundarySlotTensor(0);
                     auto tileOut = (nextStart == tokens) ? finalOut : BoundarySlotTensor(0);
                     auto bndSnap = BoundarySlotTensor(1).template ReinterpretCast<State>();
                     ReplayToken(tileIn, tileOut, key, gate, correction, start, count, item.boundary, item.boundaryStep,
-                                bndSnap, nextStart == tokens, 1U, false);
+                                bndSnap, nextStart == tokens);
                 } else {
                     auto tileIn = (start == 0) ? liveIn : finalOut;
                     ReplayToken(tileIn, finalOut, key, gate, correction, start, count, item.boundary,
-                                item.boundaryStep, snapshot, nextStart == tokens, curBnd, true);
+                                item.boundaryStep, snapshot, nextStart == tokens);
                 }
-                SetFlag<HardEvent::V_MTE2>(inputFree_[inputSlot]);
+                Mutex::Unlock<PIPE_V>(inputMutex_[inputSlot]);
                 if (start == 0) {
-                    SetFlag<HardEvent::V_MTE2>(stateInFree_[liveSlot]);
+                    Mutex::Unlock<PIPE_V>(stateMutex_[liveSlot]);
                     StepConvLoad(convCursor);
                     if (convCursor.inflight && !convCursor.useBulk1D) {
                         StepConvStore(convCursor);
@@ -934,10 +923,10 @@ private:
                 if (nextStart < tokens) {
                     const uint32_t nextRemaining = tokens - nextStart;
                     const uint32_t nextCount = nextRemaining < data_->tokensPerSlot ? nextRemaining : data_->tokensPerSlot;
-                    WaitFlag<HardEvent::V_MTE2>(inputFree_[nextSlot]);
+                    Mutex::Lock<PIPE_MTE2>(inputMutex_[nextSlot]);
                     LoadBatch(head, nextStart, nextCount, nextSlot, rowStart);
+                    Mutex::Unlock<PIPE_MTE2>(inputMutex_[nextSlot]);
                 } else if (head + 1 < data_->heads) {
-                    WaitFlag<HardEvent::V_MTE2>(stateInFree_[nextStateSlot]);
                     LoadHead(item, head + 1, rowStart, nextStateSlot, nextSlot, true);
                 } else {
                     const uint64_t nextStep = useCompactSchedule_ ? (work + 1ULL) : (work + data_->groups);
@@ -946,12 +935,13 @@ private:
                     nextWork_ = FindNextWork(nextStep);
                     if (nextWork_ < workLimit) {
                         if (CanPrefetch(item, nextRequest_, nextLayout_)) {
-                            WaitFlag<HardEvent::V_MTE2>(stateInFree_[nextStateSlot]);
                             const uint64_t nextElemOffset =
                                 static_cast<uint64_t>(nextRequest_.source) * data_->heads * StateHeadElems +
                                 static_cast<uint64_t>(rowStart) * KeyDim;
+                            Mutex::Lock<PIPE_MTE2>(stateMutex_[nextStateSlot]);
                             ReadState(nextLayout_.base + sizeof(State) * nextElemOffset,
                                       StateSlotTensor(nextStateSlot));
+                            Mutex::Unlock<PIPE_MTE2>(stateMutex_[nextStateSlot]);
                             nextPrimedHeads_ = 1;
                         }
                     }
@@ -961,20 +951,24 @@ private:
                 start = nextStart;
             }
 
-            SetFlag<HardEvent::V_MTE3>(vToMte3_[curOut]);
-            WaitFlag<HardEvent::V_MTE3>(vToMte3_[curOut]);
-            WriteState<false, false>(item.destination, head, rowStart, finalOut.template ReinterpretCast<State>());
-            SetFlag<HardEvent::MTE3_V>(finalFree_[curOut]);
+            Mutex::Unlock<PIPE_V>(finalMutex_[curOut]);
+            Mutex::Lock<PIPE_MTE3>(finalMutex_[curOut]);
+            WriteState(item.destination, head, rowStart, finalOut.template ReinterpretCast<State>());
+            Mutex::Unlock<PIPE_MTE3>(finalMutex_[curOut]);
             if constexpr (std::is_same_v<State, bfloat16_t>) {
                 if (item.boundary >= 0) {
-                    WriteState<false, false>(item.boundary, head, rowStart,
-                                             BoundarySlotTensor(1).template ReinterpretCast<State>());
+                    Mutex::Unlock<PIPE_V>(bndMutex_[1]);
+                    Mutex::Lock<PIPE_MTE3>(bndMutex_[1]);
+                    WriteState(item.boundary, head, rowStart,
+                               BoundarySlotTensor(1).template ReinterpretCast<State>());
+                    Mutex::Unlock<PIPE_MTE3>(bndMutex_[1]);
                 }
-                SetFlag<HardEvent::MTE3_V>(boundaryFree_[1]);
             } else {
                 if (item.boundary >= 0) {
-                    WriteState<false, false>(item.boundary, head, rowStart, snapshot);
-                    SetFlag<HardEvent::MTE3_V>(boundaryFree_[curBnd]);
+                    Mutex::Unlock<PIPE_V>(bndMutex_[curBnd]);
+                    Mutex::Lock<PIPE_MTE3>(bndMutex_[curBnd]);
+                    WriteState(item.boundary, head, rowStart, snapshot);
+                    Mutex::Unlock<PIPE_MTE3>(bndMutex_[curBnd]);
                     bndSlot ^= 1U;
                 }
             }
@@ -986,7 +980,7 @@ private:
         }
         finalSlot = outSlot;
         if constexpr (std::is_same_v<State, bfloat16_t>) {
-            SetFlag<HardEvent::MTE3_V>(boundaryFree_[0]);
+            Mutex::Unlock<PIPE_V>(bndMutex_[0]);
         }
         const uint64_t workLimit = useCompactSchedule_ ? groupWorkCount_ : activeWorkCount_;
         if (nextPrimedHeads_ == 0 && nextWork_ < workLimit) {
@@ -1000,24 +994,18 @@ private:
     __aicore__ inline void DispatchBatch(__ubuf__ bfloat16_t *keyBf16, __ubuf__ bfloat16_t *gateBf16,
                                          __ubuf__ float *stateIn, int32_t outByteDelta,
                                          __ubuf__ float *correction, __ubuf__ State *snapshot, uint16_t count,
-                                         uint16_t boundaryToken, uint32_t bndSlot, bool waitBnd)
+                                         uint16_t boundaryToken)
     {
         const uint64_t deltaHi = static_cast<uint64_t>(static_cast<uint32_t>(outByteDelta)) << 32;
         if (boundaryToken == 0) {
             ReplayVector::UpdateStateBatch<PackedInput, PackedOutput, false, false>(
                 stateIn, keyBf16, gateBf16, correction, snapshot, deltaHi | static_cast<uint64_t>(count));
         } else if (boundaryToken < count) {
-            if (waitBnd) {
-                WaitFlag<HardEvent::MTE3_V>(boundaryFree_[bndSlot]);
-            }
             const uint64_t packedCounts =
                 static_cast<uint64_t>(boundaryToken) | (static_cast<uint64_t>(count - boundaryToken) << 16);
             ReplayVector::UpdateStateBatch<PackedInput, PackedOutput, true, true>(
                 stateIn, keyBf16, gateBf16, correction, snapshot, deltaHi | packedCounts);
         } else {
-            if (waitBnd) {
-                WaitFlag<HardEvent::MTE3_V>(boundaryFree_[bndSlot]);
-            }
             ReplayVector::UpdateStateBatch<PackedInput, PackedOutput, true, false>(
                 stateIn, keyBf16, gateBf16, correction, snapshot, deltaHi | static_cast<uint64_t>(count));
         }
@@ -1027,7 +1015,7 @@ private:
                                        LocalTensor<bfloat16_t> key, LocalTensor<bfloat16_t> gate,
                                        LocalTensor<float> correction, uint32_t start, uint32_t count, int32_t boundary,
                                        uint32_t boundaryStep, LocalTensor<State> snapshot,
-                                       bool lastBatch, uint32_t bndSlot, bool waitBnd)
+                                       bool lastBatch)
     {
         const bool capture = boundary >= 0 && boundaryStep > start && boundaryStep - start <= count;
         const uint16_t boundaryToken = capture ? static_cast<uint16_t>(boundaryStep - start) : 0;
@@ -1041,20 +1029,15 @@ private:
         auto saved = reinterpret_cast<__ubuf__ State *>(snapshot.GetPhyAddr());
         const uint16_t size = static_cast<uint16_t>(count);
         if constexpr (std::is_same_v<State, float>) {
-            DispatchBatch<false, false>(keyPtr, gatePtr, stateIn, outByteDelta, corr, saved, size, boundaryToken,
-                                        bndSlot, waitBnd);
+            DispatchBatch<false, false>(keyPtr, gatePtr, stateIn, outByteDelta, corr, saved, size, boundaryToken);
         } else if (start == 0 && lastBatch) {
-            DispatchBatch<true, true>(keyPtr, gatePtr, stateIn, outByteDelta, corr, saved, size, boundaryToken,
-                                      bndSlot, waitBnd);
+            DispatchBatch<true, true>(keyPtr, gatePtr, stateIn, outByteDelta, corr, saved, size, boundaryToken);
         } else if (start == 0) {
-            DispatchBatch<true, false>(keyPtr, gatePtr, stateIn, outByteDelta, corr, saved, size, boundaryToken,
-                                       bndSlot, waitBnd);
+            DispatchBatch<true, false>(keyPtr, gatePtr, stateIn, outByteDelta, corr, saved, size, boundaryToken);
         } else if (lastBatch) {
-            DispatchBatch<false, true>(keyPtr, gatePtr, stateIn, outByteDelta, corr, saved, size, boundaryToken,
-                                       bndSlot, waitBnd);
+            DispatchBatch<false, true>(keyPtr, gatePtr, stateIn, outByteDelta, corr, saved, size, boundaryToken);
         } else {
-            DispatchBatch<false, false>(keyPtr, gatePtr, stateIn, outByteDelta, corr, saved, size, boundaryToken,
-                                        bndSlot, waitBnd);
+            DispatchBatch<false, false>(keyPtr, gatePtr, stateIn, outByteDelta, corr, saved, size, boundaryToken);
         }
         PipeBarrier<PIPE_V>();
     }
@@ -1383,10 +1366,9 @@ private:
             c.begin = 0;
             c.channel += ch;
         }
-        WaitFlag<HardEvent::MTE3_MTE2>(convFree_[0]);
+        Mutex::Lock<PIPE_MTE2>(convMutex_[0]);
         if (c.useBulk1D) {
             LoadBulkConv(c, c.curChannel, c.curCh);
-            SetFlag<HardEvent::MTE2_V>(convMte2V_);
         } else {
             LoadConvChunk(c.sourceBase, c.channelStride, c.finalShift, c.curBegin, c.curCount, c.curChannel, c.curCh,
                           0);
@@ -1394,8 +1376,8 @@ private:
                 LoadConvChunk(c.sourceBase, c.channelStride, c.boundaryShift, c.curBegin, c.curCount, c.curChannel,
                               c.curCh, c.windowOffsetElems);
             }
-            SetFlag<HardEvent::MTE2_MTE3>(convReady_[0]);
         }
+        Mutex::Unlock<PIPE_MTE2>(convMutex_[0]);
     }
 
     __aicore__ inline void StepConvStore(ConvCursor &c)
@@ -1404,20 +1386,20 @@ private:
             return;
         }
         if (c.useBulk1D) {
-            WaitFlag<HardEvent::MTE2_V>(convMte2V_);
+            Mutex::Lock<PIPE_V>(convMutex_[0]);
             GatherBulkConv(c, c.curCh);
-            SetFlag<HardEvent::V_MTE3>(convVMte3_);
-            WaitFlag<HardEvent::V_MTE3>(convVMte3_);
+            Mutex::Unlock<PIPE_V>(convMutex_[0]);
+            Mutex::Lock<PIPE_MTE3>(convMutex_[0]);
             StoreBulkConv(c, c.curChannel, c.curCh);
-            SetFlag<HardEvent::MTE3_MTE2>(convFree_[0]);
+            Mutex::Unlock<PIPE_MTE3>(convMutex_[0]);
         } else {
-            WaitFlag<HardEvent::MTE2_MTE3>(convReady_[0]);
+            Mutex::Lock<PIPE_MTE3>(convMutex_[0]);
             if (c.hasBoundary) {
                 StoreConvChunk(c.boundaryBase, c.channelStride, c.curBegin, c.curCount, c.curChannel, c.curCh,
                                c.windowOffsetElems);
             }
             StoreConvChunk(c.finalBase, c.channelStride, c.curBegin, c.curCount, c.curChannel, c.curCh, 0);
-            SetFlag<HardEvent::MTE3_MTE2>(convFree_[0]);
+            Mutex::Unlock<PIPE_MTE3>(convMutex_[0]);
         }
         c.inflight = false;
     }
@@ -1448,15 +1430,15 @@ private:
         if (c.useBulk1D) {
             uint32_t chBegin = 0, ch = 0, begin = 0, count = 0;
             while (PopConvChunk(c, c.maxChannels, c.prefix, chBegin, ch, begin, count)) {
-                WaitFlag<HardEvent::MTE3_MTE2>(convFree_[0]);
+                Mutex::Lock<PIPE_MTE2>(convMutex_[0]);
                 LoadBulkConv(c, chBegin, ch);
-                SetFlag<HardEvent::MTE2_V>(convMte2V_);
-                WaitFlag<HardEvent::MTE2_V>(convMte2V_);
+                Mutex::Unlock<PIPE_MTE2>(convMutex_[0]);
+                Mutex::Lock<PIPE_V>(convMutex_[0]);
                 GatherBulkConv(c, ch);
-                SetFlag<HardEvent::V_MTE3>(convVMte3_);
-                WaitFlag<HardEvent::V_MTE3>(convVMte3_);
+                Mutex::Unlock<PIPE_V>(convMutex_[0]);
+                Mutex::Lock<PIPE_MTE3>(convMutex_[0]);
                 StoreBulkConv(c, chBegin, ch);
-                SetFlag<HardEvent::MTE3_MTE2>(convFree_[0]);
+                Mutex::Unlock<PIPE_MTE3>(convMutex_[0]);
             }
             return;
         }
@@ -1472,13 +1454,13 @@ private:
         if (!PopConvChunk(c, ppMaxChannels, ppTokenTile, curChBegin, curCh, curBegin, curCount)) {
             return;
         }
-        WaitFlag<HardEvent::MTE3_MTE2>(convFree_[0]);
+        Mutex::Lock<PIPE_MTE2>(convMutex_[0]);
         LoadConvChunk(c.sourceBase, c.channelStride, c.finalShift, curBegin, curCount, curChBegin, curCh, 0);
         if (c.hasBoundary) {
             LoadConvChunk(c.sourceBase, c.channelStride, c.boundaryShift, curBegin, curCount, curChBegin, curCh,
                           quarterElems);
         }
-        SetFlag<HardEvent::MTE2_MTE3>(convReady_[0]);
+        Mutex::Unlock<PIPE_MTE2>(convMutex_[0]);
 
         uint32_t pp = 0;
         bool usedSlot1 = false;
@@ -1487,23 +1469,23 @@ private:
             const uint32_t nextPp = pp ^ 1U;
             usedSlot1 = true;
             const uint32_t nextBase = nextPp * halfElems;
-            WaitFlag<HardEvent::MTE3_MTE2>(convFree_[nextPp]);
+            Mutex::Lock<PIPE_MTE2>(convMutex_[nextPp]);
             LoadConvChunk(c.sourceBase, c.channelStride, c.finalShift, nextBegin, nextCount, nextChBegin, nextCh,
                           nextBase);
             if (c.hasBoundary) {
                 LoadConvChunk(c.sourceBase, c.channelStride, c.boundaryShift, nextBegin, nextCount, nextChBegin,
                               nextCh, nextBase + quarterElems);
             }
-            SetFlag<HardEvent::MTE2_MTE3>(convReady_[nextPp]);
+            Mutex::Unlock<PIPE_MTE2>(convMutex_[nextPp]);
 
             const uint32_t curBase = pp * halfElems;
-            WaitFlag<HardEvent::MTE2_MTE3>(convReady_[pp]);
+            Mutex::Lock<PIPE_MTE3>(convMutex_[pp]);
             if (c.hasBoundary) {
                 StoreConvChunk(c.boundaryBase, c.channelStride, curBegin, curCount, curChBegin, curCh,
                                curBase + quarterElems);
             }
             StoreConvChunk(c.finalBase, c.channelStride, curBegin, curCount, curChBegin, curCh, curBase);
-            SetFlag<HardEvent::MTE3_MTE2>(convFree_[pp]);
+            Mutex::Unlock<PIPE_MTE3>(convMutex_[pp]);
 
             curChBegin = nextChBegin;
             curCh = nextCh;
@@ -1513,17 +1495,17 @@ private:
         }
 
         const uint32_t lastBase = pp * halfElems;
-        WaitFlag<HardEvent::MTE2_MTE3>(convReady_[pp]);
+        Mutex::Lock<PIPE_MTE3>(convMutex_[pp]);
         if (c.hasBoundary) {
             StoreConvChunk(c.boundaryBase, c.channelStride, curBegin, curCount, curChBegin, curCh,
                            lastBase + quarterElems);
         }
         StoreConvChunk(c.finalBase, c.channelStride, curBegin, curCount, curChBegin, curCh, lastBase);
-        SetFlag<HardEvent::MTE3_MTE2>(convFree_[pp]);
+        Mutex::Unlock<PIPE_MTE3>(convMutex_[pp]);
 
         if (usedSlot1) {
-            WaitFlag<HardEvent::MTE3_MTE2>(convFree_[1]);
-            SetFlag<HardEvent::MTE3_MTE2>(convFree_[1]);
+            Mutex::Lock<PIPE_MTE2>(convMutex_[1]);
+            Mutex::Unlock<PIPE_MTE2>(convMutex_[1]);
         }
     }
 
@@ -1538,13 +1520,11 @@ private:
     bool useCompactSchedule_;
     uint16_t activeRequests_[MaxCompactRequests];
     uint32_t nextPrimedHeads_;
-    TEventID stateInFree_[A5StateSlots];
-    TEventID finalFree_[A5FinalSlots];
-    TEventID inputFree_[A5InputSlots];
-    TEventID convFree_[2];
-    TEventID convReady_[2];
-    TEventID convMte2V_;
-    TEventID convVMte3_;
+    MutexID stateMutex_[A5StateSlots];
+    MutexID finalMutex_[A5FinalSlots];
+    MutexID inputMutex_[A5InputSlots];
+    MutexID bndMutex_[A5BndSlots];
+    MutexID convMutex_[2];
     TEventID convOffFree_;
     TEventID convSV_;
     uint32_t prevOffByteOffset_;
@@ -1558,9 +1538,6 @@ private:
     uint32_t cachedBndShift_;
     uint32_t cachedFinalTailBase_;
     uint32_t cachedBndTailBase_;
-    TEventID mte2ToV_[A5InputSlots];
-    TEventID vToMte3_[A5FinalSlots];
-    TEventID boundaryFree_[2];
     StateLayout nextLayout_, stateLayout_;
     const CommitTiling *data_;
     uint64_t layer_;
