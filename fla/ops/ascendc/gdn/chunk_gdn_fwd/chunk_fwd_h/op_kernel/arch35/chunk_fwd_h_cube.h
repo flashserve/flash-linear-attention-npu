@@ -46,6 +46,8 @@ public:
 
     __aicore__ inline void Process()
     {
+        if(args_.tiling.cpReplay) { ProcessCp(); return; }
+
         const FwdHCoreHeadRange range =
             FwdHResolveCoreHeadRange(args_.tiling, coreIdx_, coreNum_);
         const uint32_t headsPerSequence = static_cast<uint32_t>(args_.tiling.vNumHead);
@@ -81,6 +83,18 @@ public:
     }
 
 private:
+    __aicore__ inline void ProcessCp() {
+        const auto original=args_.initialState;
+        const auto &plan=args_.tiling.cpPlan;
+        const auto work=FwdHCpResolveWork(plan,coreIdx_,coreNum_,plan.stage==3);
+        const uint32_t passes=plan.stage==1 && work.segment>0 ? 2 : 1;
+        for(uint32_t pass=0;pass<passes;++pass) {
+            args_.tiling.cpSummaryPass=pass;
+            auto unit=FwdHCpReplayUnit(args_,original,work.segment*plan.heads+work.head,work.count);
+            ProcessWorkUnit(unit,pass+1<passes);
+        }
+        if(hasCubeWork_) DrainEvents();
+    }
     using ArchTag = Catlass::Arch::Ascend950;
     using PType = std::conditional_t<CompilePolicy::STATE_FP32, float, bfloat16_t>;
     using LayoutW = Catlass::layout::RowMajor;
@@ -347,7 +361,7 @@ private:
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(HRightReadyEvent(hSlot));
         AscendC::GlobalTensor<bfloat16_t> gmH;
         if (chunk.first && args_.tiling.useInitialState != 0 && !CompilePolicy::STATE_FP32) {
-            const uint64_t stateOffset = FwdHStateOffset<STATE_V_FIRST>(
+            const uint64_t stateOffset = FwdHInitialStateOffset<STATE_V_FIRST>(
                 args_.tiling, unit.sequence.sequence, head.hv, 0, 0);
             gmH.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.initialState) + stateOffset);
         } else {
@@ -507,7 +521,7 @@ private:
     }
 
     __aicore__ inline void LoadRight(
-        const FwdHChunkSpan &chunk, const FwdHHeadBinding &head, uint32_t hSlot)
+        const FwdHWorkUnit &unit, const FwdHChunkSpan &chunk, const FwdHHeadBinding &head, uint32_t hSlot)
     {
         // Stage2 搬运：等待本 head 的 Stage1 MTE3 后，从 GM ND 搬入当前 H/right L1 槽。
         AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE2>(
@@ -517,9 +531,15 @@ private:
             ClearL1(L1HRight(hSlot), FWD_H_L1_KG_SLOT_BYTES);
         }
         AscendC::GlobalTensor<bfloat16_t> gmRight;
-        const uint64_t offset = args_.tiling.vUpdateWorkspaceOffset / sizeof(bfloat16_t) +
-            FwdHCoreSlotOffset(coreIdx_, head.roundHead, FWD_H_CHUNK * FWD_H_V);
-        gmRight.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.workspace) + offset);
+        if (CompilePolicy::GATE_MODE == FwdHGateMode::KEY_GK && FwdHCpUseVNewAsRight(args_.tiling)) {
+            const uint64_t offset = FwdHInputOffset(args_.tiling, unit.sequence.physicalBatch, head.hv,
+                                                    chunk.tokenBegin, FWD_H_V);
+            gmRight.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.vNew) + offset);
+        } else {
+            const uint64_t offset = args_.tiling.vUpdateWorkspaceOffset / sizeof(bfloat16_t) +
+                FwdHCoreSlotOffset(coreIdx_, head.roundHead, FWD_H_CHUNK * FWD_H_V);
+            gmRight.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.workspace) + offset);
+        }
         if constexpr (!STATE_V_FIRST) {
             auto gmLayout = tla::MakeLayout<bfloat16_t, LayoutRightS2>(chunk.validTokens, FWD_H_V);
             auto tensorGm = tla::MakeTensor(gmRight, gmLayout, Catlass::Arch::PositionGM{});
@@ -643,7 +663,7 @@ private:
         }
         for (uint32_t roundHead = 0; roundHead < unit.headRound.activeHeadCount; ++roundHead) {
             const FwdHHeadBinding &head = unit.headRound.heads[roundHead];
-            LoadRight(chunk, head, head.roundHead);
+            LoadRight(unit, chunk, head, head.roundHead);
             if (roundHead > 0) {
                 const FwdHHeadBinding &previous = unit.headRound.heads[roundHead - 1];
                 const FwdHKgBinding binding =
@@ -662,7 +682,7 @@ private:
 
     __aicore__ inline bool NeedsStage2(const FwdHChunkSpan &chunk) const
     {
-        return args_.tiling.storeFinalState != 0 || !chunk.last;
+        return args_.tiling.storeFinalState != 0 || !chunk.last || args_.tiling.cpBoundaryUpdate;
     }
 
     __aicore__ inline FwdHKgBinding BuildSingleHeadKgBinding(
@@ -697,7 +717,7 @@ private:
                 continue;
             }
 
-            LoadRight(chunk, head, 0);
+            LoadRight(unit, chunk, head, 0);
             if (!chunk.last) {
                 const FwdHChunkSpan next = FwdHBuildChunk(unit.sequence, chunkId + 1);
                 const uint32_t nextParity = parity ^ 1U;
@@ -718,7 +738,7 @@ private:
         }
         if constexpr (CompilePolicy::STATE_FP32 &&
                       CompilePolicy::GATE_MODE == FwdHGateMode::SCALAR_G) {
-            if (unit.headRound.activeHeadCount == 1) {
+            if (unit.headRound.activeHeadCount == 1 && !args_.tiling.cpReplay) {
                 ProcessSingleHeadPipeline(unit);
             } else {
                 for (uint32_t chunkId = 0; chunkId < unit.sequence.chunkCount; ++chunkId) {
@@ -745,7 +765,7 @@ private:
             }
         }
 
-        const bool terminalStage2 = args_.tiling.storeFinalState != 0;
+        const bool terminalStage2 = args_.tiling.storeFinalState != 0 || args_.tiling.cpBoundaryUpdate;
         const bool terminalStage0 = args_.tiling.useInitialState != 0 || unit.sequence.chunkCount > 1;
         if constexpr (CompilePolicy::STATE_FP32) {
             // 同一 AIV 的前一个 head 已在槽内复用点消费 free credit；round 尾只收最后一代。
