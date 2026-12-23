@@ -512,6 +512,15 @@ struct PrepareVec {
             DataCopy(Ub<float>(Kk, 1024), scores, 1024);
             DataCopy(Ub<float>(Qk, 1024), scores[1024], 1024);
         }
+        // 只读本头门控，在原分数读完成事件前排入三角系数计算。
+        Maxs(delta, delta, -50.0f, 1024);
+        PipeBarrier<PIPE_V>();
+        Mins(delta, delta, 50.0f, 1024);
+        PipeBarrier<PIPE_V>();
+        Exp(delta, delta, 1024);
+        PipeBarrier<PIPE_V>();
+        Mul(delta, delta, betaRows, uint64_t{32}, uint8_t{32}, {1, 1, 0, 4, 4, 1});
+        PipeBarrier<PIPE_V>();
         if (!hit) Fence<HardEvent::MTE2_V>();
         Mul(work, work, Ub<float>(Qk, 1024), 1024);
         PipeBarrier<PIPE_V>();
@@ -530,15 +539,7 @@ struct PrepareVec {
         Fence<HardEvent::V_MTE3>();
         DataCopy(Gm<bfloat16_t>(j.rec + 38912), Ub<bfloat16_t>(Output, 1024), 1024);
 
-        Maxs(work, delta, -50.0f, 1024);
-        PipeBarrier<PIPE_V>();
-        Mins(work, work, 50.0f, 1024);
-        PipeBarrier<PIPE_V>();
-        Exp(work, work, 1024);
-        PipeBarrier<PIPE_V>();
-        Mul(work, work, betaRows, uint64_t{32}, uint8_t{32}, {1, 1, 0, 4, 4, 1});
-        PipeBarrier<PIPE_V>();
-        Mul(work, work, Ub<float>(Kk, 1024), 1024);
+        Mul(work, delta, Ub<float>(Kk, 1024), 1024);
         PipeBarrier<PIPE_V>();
         And(bits, bits, Ub<uint16_t>(Strict, 2048), 2048);
         if (valid < 32) {
