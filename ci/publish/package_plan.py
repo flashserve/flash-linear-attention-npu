@@ -13,6 +13,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from nightly_cann import resolve_snapshot
 from wheel_contract import SCHEMA, SHA_RE, TARGETS, validate_date, validate_plan
 
 # China Standard Time has no daylight-saving transitions.  A fixed UTC+08:00
@@ -187,6 +188,7 @@ def workflow_plan(channel, event, env, day):
             raise ValueError("DAILY_MODEL_WEEKDAY must be 0 (off) or 1..7 (Monday..Sunday)")
         plan = build_plan(day, list(DEFAULT_BRANCHES), DEFAULT_REPO, api, token)
         plan["run_models"] = day.isoweekday() == int(weekday)
+        plan["cann"] = resolve_snapshot()
     else:
         raise ValueError(f"Unsupported channel: {channel}")
     plan["channel"] = channel

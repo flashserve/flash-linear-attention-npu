@@ -20,6 +20,15 @@ ARCH_TO_WHEEL = {"arm": "aarch64", "x86": "x86_64"}
 TARGETS = {"arm": ("ascend910b", "A2"), "x86": ("ascend950", "A5")}
 
 
+def cann_version(plan):
+    if plan["channel"] == "release" and "cann" not in plan:
+        return "9.2.1"
+    version = plan.get("cann", {}).get("version", "")
+    if plan["channel"] != "daily" or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise ValueError("Expected a pinned Daily CANN snapshot or the stable Release environment")
+    return version
+
+
 def validate_date(value: str) -> str:
     if not re.fullmatch(r"[0-9]{8}", value):
         raise ValueError("daily 日期必须为 YYYYMMDD")
@@ -142,8 +151,13 @@ def checked_wheel(root, plan, row, run_id, target=None):
         digest = sha256(stream)
     if (receipt["status"], receipt["arch"], receipt["sha256"]) != ("success", arch, digest):
         raise ValueError(f"CPU install evidence or SHA256 mismatch: {name}")
+    version = cann_version(plan)
+    if (receipt.get("channel"), receipt.get("image_id"), receipt.get("cann_version")) != (
+            channel, manifest["image"], version):
+        raise ValueError(f"CPU install environment differs from the planned build: {name}")
     return wheel, dict(row, target=target, wheel=name, sha256=digest, build_id=build_id,
-                       channel=channel, run_models=plan.get("run_models", False), image=manifest["image"])
+                       channel=channel, run_models=plan.get("run_models", False), image=manifest["image"],
+                       cann_version=version)
 
 
 def verify_wheel_version(path: Path, expected: str) -> None:

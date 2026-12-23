@@ -19,6 +19,7 @@ class DailySmokeTests(unittest.TestCase):
         self.addCleanup(work.cleanup)
         self.root = Path(work.name)
         self.plan = {"schema": "fla-npu-daily-plan-v1", "date": "20261214",
+                     "channel": "daily", "cann": {"version": "9.3.0"},
                      "branches": [{"branch": "main", "sha": "a"*40},
                                   {"branch": "v26.11.0", "sha": "b"*40}]}
 
@@ -31,7 +32,8 @@ class DailySmokeTests(unittest.TestCase):
         wheel = out / "wheels" / f"{soc}-{arch}" / name
         wheel.parent.mkdir(parents=True)
         wheel.write_bytes(b"test-wheel")
-        receipt = dict(arch=arch, wheel=name, status="success", sha256=hashlib.sha256(b"test-wheel").hexdigest())
+        receipt = dict(arch=arch, wheel=name, status="success", sha256=hashlib.sha256(b"test-wheel").hexdigest(),
+                       channel="daily", cann_version="9.3.0", image_id="sha256:" + "c"*64)
         result = dict(arch=arch, soc=soc, status="success", wheels=[name], cpu_install_checks=[receipt])
         manifest = dict(image="sha256:" + "c"*64, branch=branch, daily_date=row["date"], daily_run_id="42-1", build_type="daily",
                         head_sha=row["sha"], package_version=row["version"], results=[result])
@@ -86,6 +88,16 @@ class DailySmokeTests(unittest.TestCase):
             manifest.write_text(json.dumps(data))
             with self.assertRaises(ValueError):
                 regression.local_wheel(self.root, self.plan, "main", "arm", "42-1")
+
+    def test_cpu_check_from_a_different_environment_is_rejected(self):
+        manifest = self.build().parents[2] / "manifest.json"
+        data = json.loads(manifest.read_bytes())
+        receipt, = data["results"][0]["cpu_install_checks"]
+        for field, value in (("channel", "release"), ("cann_version", "9.2.1"), ("image_id", "another")):
+            with self.subTest(field=field), patch.dict(receipt, {field: value}):
+                manifest.write_text(json.dumps(data))
+                with self.assertRaisesRegex(ValueError, "CPU install environment"):
+                    regression.local_wheel(self.root, self.plan, "main", "arm", "42-1")
 
     def test_failure_does_not_stop_remaining_groups_or_upload_tensors(self):
         entries = [dict(op="first", platform="A2"), dict(op="disabled", platform="A2", ci_enabled=False),

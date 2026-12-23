@@ -41,6 +41,14 @@
 
 两个入口都调用 [build-regression.yml](../../.github/workflows/build-regression.yml)。[构建与回归流程图](../../docs/Daily和Release包发布与安装说明.md#构建与回归流程)展示了六包校验、并行上传和本地回归的执行顺序。
 
+### CANN 环境
+
+Daily 在生成计划时查询公开 OBS 的 `version_combo_snapshot/latest/run/`，将最高数字版本及各包的 ETag、大小写入环境变量 `PLAN_JSON`。ARM 使用 aarch64 的 toolkit 和 910b-ops，x86 使用 x86_64 的 toolkit 和 950-ops。任一端缺包时每隔 20 秒重查一次，共尝试三次。仍未配齐、下载内容与计划不符或镜像构建失败时停止本次任务，不回退到旧版本。
+
+Daily 需要本机 Docker BuildKit。它以现有 CI 镜像为基础构建独立的 `fla-npu-nightly:arm` 或 `fla-npu-nightly:x86`。基础镜像 ID、构建文件或本机安装包标识变化时重建。Release 直接使用原有 CANN 9.2.1 镜像，不查询 Nightly 源。
+
+每台机器用同一个镜像 ID 编译 A2、A3、A5 三个 wheel，并执行 CPU 安装验证和计划内的本机回归。CPU 验证记录还须匹配发布渠道、镜像 ID 和 CANN 版本。可在回归报告 `installed.json` 中核对 `channel`、`image` 和 `cann_version`。
+
 ## 文件调用关系
 
 ### 入口与构建
@@ -50,7 +58,8 @@
 | [Nightly-CI-Version-pipeline_fla.yml](../../.github/workflows/Nightly-CI-Version-pipeline_fla.yml) 和 [release.yml](../../.github/workflows/release.yml) | 检查触发条件，向共用工作流传入 `daily` 或 `release`。 |
 | [build-regression.yml](../../.github/workflows/build-regression.yml) | 依次调度计划、双机构建和验证。等待上传与回归都结束后汇总结果，任一项失败都会反映在任务状态中。 |
 | [package_plan.py](package_plan.py) | 生成分支、提交 SHA、构建机器和模型回归计划。Daily 选择 `main` 和计划内尚未正式发布的版本分支，Release 选择指定版本分支。 |
-| [prepare_runner.sh](prepare_runner.sh) | 调用 `build_env.py` 检查本机镜像，按 [requirements-publish.txt](requirements-publish.txt) 安装指定版本的 OBS SDK。 |
+| [nightly_cann.py](nightly_cann.py) | 解析 Daily 快照并校验下载，按需使用 [Dockerfile.nightly](Dockerfile.nightly) 构建本机镜像。 |
+| [prepare_runner.sh](prepare_runner.sh) | 选择渠道对应的镜像，调用 `build_env.py` 核对版本，按 [requirements-publish.txt](requirements-publish.txt) 安装指定版本的 OBS SDK。 |
 | [build_wheels.py](build_wheels.py) | 核对源码提交，为各平台准备依赖，调用 [build_wheel.py](../../scripts/build_wheel.py) 编包，再执行 [check_pypi_wheel.py](../../scripts/check_pypi_wheel.py) 并记录构建清单。 |
 | [prepare_publish_dependencies.py](prepare_publish_dependencies.py) | 由编包脚本在容器内调用，准备并校验 `third_party` 依赖。 |
 | [build_env.py](build_env.py) | 构建前检查镜像中的 CANN、PyTorch 和工具链，构建后在隔离的 CPU 环境中安装 wheel，检查依赖和 PyTorch 运行环境。 |

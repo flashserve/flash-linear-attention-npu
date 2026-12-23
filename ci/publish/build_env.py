@@ -52,22 +52,26 @@ def supported_torch(architecture, torch, npu):
         architecture == "aarch64" and pair == ("2.7.1", "2.7.1.post5"))
 
 
-def inspect(architecture):
-    facts = {'architecture': platform.machine(), 'python': platform.python_version(),
-             'glibc': platform.libc_ver()[1]}
-    for name in ('torch', 'torch-npu'):
-        facts[name] = metadata.version(name)
-    for name in ('gcc', 'g++', 'gcc-11', 'g++-11'):
-        facts[name] = subprocess.check_output([name, '-dumpfullversion'], text=True).strip()
-    infos = list(Path('/usr/local/Ascend').glob('ascend-toolkit/*/*/ascend_toolkit_install.info'))
-    infos += list(Path('/usr/local/Ascend').glob('ascend-toolkit/*/ascend_toolkit_install.info'))
+def installed_cann(root=Path('/usr/local/Ascend')):
+    infos = {path.resolve() for folder in ('ascend-toolkit', 'cann')
+             for pattern in ('*', '*/*')
+             for path in (root / folder).glob(pattern + '/ascend_toolkit_install.info')}
     versions = set()
     for path in infos:
         for line in path.read_text(errors='replace').splitlines():
             match = re.fullmatch(r'(?:version|version_dir)\s*=\s*[\"\']?([0-9]+\.[0-9]+\.[0-9]+)[\"\']?', line.strip())
             if match:
                 versions.add(match[1])
-    facts['cann'] = sorted(versions)
+    return sorted(versions)
+
+
+def inspect(architecture, expected_cann):
+    facts = {'architecture': platform.machine(), 'python': platform.python_version(),
+             'glibc': platform.libc_ver()[1], 'cann': installed_cann(), 'expected_cann': expected_cann}
+    for name in ('torch', 'torch-npu'):
+        facts[name] = metadata.version(name)
+    for name in ('gcc', 'g++', 'gcc-11', 'g++-11'):
+        facts[name] = subprocess.check_output([name, '-dumpfullversion'], text=True).strip()
     lib = subprocess.check_output(['g++-11', '-print-file-name=libstdc++.so.6'], text=True).strip()
     facts['GLIBCXX_3.4.29'] = b'GLIBCXX_3.4.29\x00' in Path(lib).read_bytes()
     errors = []
@@ -77,7 +81,7 @@ def inspect(architecture):
         errors.append('torch/torch-npu')
     if tuple(sys.version_info[:2]) != (3, 12):
         errors.append('python')
-    if versions != {'9.2.1'}:
+    if facts['cann'] != [expected_cann]:
         errors.append('cann')
     if tuple(int(x) for x in facts['glibc'].split('.')[:2]) < (2, 34):
         errors.append('glibc')
@@ -118,13 +122,16 @@ def policy_digest():
     return digest(Path(__file__).resolve())
 
 
-def ensure_cpu_install(wheel: Path, arch: str) -> dict:
+def ensure_cpu_install(wheel: Path, arch: str, channel: str, cann_version: str) -> dict:
     wheel = wheel.resolve(strict=True)
     machine = {'arm': 'aarch64', 'x86': 'x86_64'}.get(arch)
     if machine != platform.machine() or not wheel.name.endswith('_' + machine + '.whl'):
         raise RuntimeError('CPU installation gate must run on the wheel native architecture')
+    image = os.environ['FLA_PKG_DOCKER_IMAGE' if arch == 'arm' else 'FLA_PKG_X86_DOCKER_IMAGE']
+    image_id = subprocess.check_output(['docker', 'image', 'inspect', '--format', '{{.Id}}', image], text=True).strip()
     identity = {'policy': POLICY, 'policy_sha256': policy_digest(),
-                'wheel': wheel.name, 'sha256': digest(wheel), 'arch': arch}
+                'wheel': wheel.name, 'sha256': digest(wheel), 'arch': arch,
+                'channel': channel, 'image_id': image_id, 'cann_version': cann_version}
     receipt = wheel.with_suffix('.cpu-install.json')
     try:
         previous = json.loads(receipt.read_text())
@@ -132,8 +139,6 @@ def ensure_cpu_install(wheel: Path, arch: str) -> dict:
             return previous
     except (OSError, ValueError):
         pass
-    image = os.environ.get('FLA_PKG_DOCKER_IMAGE' if arch == 'arm' else 'FLA_PKG_X86_DOCKER_IMAGE') or (ARM_IMAGE if arch == 'arm' else X86_IMAGE)
-    image_id = subprocess.check_output(['docker', 'image', 'inspect', '--format', '{{.Id}}', image], text=True).strip()
     reports = wheel.parent / ('install-check-' + identity['sha256'][:16])
     reports.mkdir(exist_ok=True)
     cache = Path(os.getenv('FLA_PKG_RUN_ROOT', ROOT)) / '.cpu-install-cache'
@@ -155,6 +160,7 @@ def ensure_cpu_install(wheel: Path, arch: str) -> dict:
     log = reports / 'install.log'
     print('[cpu-install] START ' + wheel.name, flush=True)
     for attempt in range(2):
+        (reports / 'runtime.json').unlink(missing_ok=True)
         with log.open('a') as stream:
             result = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, timeout=1800)
         if result.returncode == 0:
@@ -168,7 +174,7 @@ def ensure_cpu_install(wheel: Path, arch: str) -> dict:
         raise RuntimeError('CPU runtime evidence is missing or inconsistent')
     if digest(wheel) != identity['sha256']:
         raise RuntimeError('Wheel changed while installation was being validated')
-    record = dict(identity, status='success', image_id=image_id, runtime=runtime,
+    record = dict(identity, status='success', runtime=runtime,
                   checked_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), report_dir=str(reports))
     temp = receipt.with_suffix('.tmp')
     temp.write_text(json.dumps(record, indent=2) + '\n')
@@ -294,7 +300,7 @@ def install(wheel, report):
 
 def main():
     if sys.argv[1:2] == ["inspect"]:
-        facts = inspect(sys.argv[2])
+        facts = inspect(sys.argv[2], sys.argv[3])
         print(json.dumps(facts, sort_keys=True))
         return 0 if facts["passed"] else 1
     if sys.argv[1:2] == ["--inside"]:

@@ -31,16 +31,19 @@ REF = {"ref": "refs/heads/v26.11.0", "object": {"type": "commit", "sha": SHA}}
 
 def daily(day, *args):
     return {"date": day.strftime("%Y%m%d"), "schema": ci.SCHEMA,
+            "cann": {"version": "9.3.0"},
             "branches": [{"branch": "main", "sha": SHA}]}
 
 
 def release():
-    with patch.object(ci, "request_json", return_value=REF) as get:
+    with patch.object(ci, "request_json", return_value=REF) as get, \
+            patch.object(ci, "resolve_snapshot", side_effect=AssertionError("Release reached nightly OBS")):
         plan = ci.workflow_plan("release", "workflow_dispatch", SETTINGS, MONDAY)
         assert get.call_args.args[0].endswith("/git/ref/heads/v26.11.0")
     return plan
 
 
+@patch.object(ci, "resolve_snapshot", new=lambda: {"version": "9.3.0"})
 class TriggerTests(unittest.TestCase):
     @patch.object(ci, "build_plan", side_effect=daily)
     def test_one_model_day_or_disabled(self, build):
@@ -205,6 +208,7 @@ class PipelineTests(unittest.TestCase):
                 expected = [soc for b, soc in uploads[int(fail == "upload"):] if b == branch]
                 self.assertEqual([r["soc"] for r in verified], expected)
 
+    @patch.object(ci, "resolve_snapshot", new=lambda: {"version": "9.3.0"})
     def test_daily_selected_branches_and_release_version_only(self):
         branches = ("main", "v26.10.0", "v26.11.0", "v26.12.0")
         with patch.object(ci, "DEFAULT_BRANCHES", branches), \
@@ -260,10 +264,11 @@ class NativeBuildTests(unittest.TestCase):
                 archive.writestr("fixture.dist-info/METADATA", f"Version: {version}\n")
             return [path]
 
-        def check(path, cpu):
+        def check(path, cpu, channel, cann_version):
             if gate_error:
                 raise RuntimeError("CPU check failed")
-            return dict(status="success", wheel=path.name, arch=cpu, sha256=build_env.digest(path))
+            return dict(status="success", wheel=path.name, arch=cpu, sha256=build_env.digest(path),
+                        image_id=os.environ["FLA_PKG_DOCKER_IMAGE"], channel=channel, cann_version=cann_version)
 
         with patch.dict(os.environ), patch.object(build_wheels.platform, "machine", return_value=machine), \
                 patch.object(build_wheels.subprocess, "check_output", return_value=head), \
@@ -294,6 +299,7 @@ class NativeBuildTests(unittest.TestCase):
                     self.assertEqual(len(uploads), 3)
                     self.assertIn((local, meta["sha256"]), [(w, i["sha256"]) for w, i in uploads])
                     self.assertEqual(meta["run_models"], plan["run_models"])
+                    self.assertEqual(meta["cann_version"], "9.2.1" if plan["channel"] == "release" else "9.3.0")
                     self.assertEqual(meta["target"], wheels.TARGETS[arch][1])
                     names.update(path.name for path, _ in uploads)
                     with self.assertRaises(ValueError):

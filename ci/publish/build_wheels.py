@@ -14,7 +14,7 @@ from pathlib import Path
 import build_env
 from package_plan import atomic_write, prepare_version_hook
 from prepare_publish_dependencies import HELPER
-from wheel_contract import ARCH_TO_WHEEL, checked_wheel, verify_wheel_version
+from wheel_contract import ARCH_TO_WHEEL, cann_version, checked_wheel, verify_wheel_version
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 BUILD_JOB_LIMIT = int(os.environ.get("FLA_PKG_BUILD_JOBS", "64"))
@@ -265,7 +265,7 @@ def build_native(repo, root, plan, row, run_id, image, results):
     folder.mkdir(parents=True)
     wheel, = build_local(repo, soc, folder, out / "logs" / f"{slot}.log", arch=arch, x86_image=image)
     verify_wheel_version(wheel, version)
-    receipt = build_env.ensure_cpu_install(wheel, arch)
+    receipt = build_env.ensure_cpu_install(wheel, arch, channel, cann_version(plan))
     result = dict(soc=soc, arch=arch, status="success", wheels=[wheel.name],
                   cpu_install_checks=[receipt])
     # Readers can open the manifest while the next wheel is being built.
