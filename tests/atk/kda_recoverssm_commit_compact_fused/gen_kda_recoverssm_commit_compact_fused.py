@@ -44,7 +44,7 @@ def candidate_name(index):
 def make_case(index, name, requests, seed=1729):
     return {
         "id": index, "default_seed": seed, "name": name,
-        "aclnn_name": "aclnnKdaRecoverssmCommitCompactFused",
+        "aclnn_name": "aclnnInnerKdaRecoverssmCommitCompactFused",
         "version": "v2.1", "api": "pytorch", "api_type": f"executor_{OP}",
         "backward": False, "standard": {"acc": "mixed_tolerance_bm", "perf": "not_key", "mem": 1.1},
         "inputs": [{"name": "state_indices", "type": "tensor", "required": True,

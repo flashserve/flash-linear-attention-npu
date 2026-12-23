@@ -16,7 +16,7 @@ using namespace KdaRecoverssm;
 template <uint32_t KERNEL_MODE>
 __global__ __aicore__ void kda_recoverssm_commit_compact_fused(
     GM_ADDR stateRef, GM_ADDR correctionRef, GM_ADDR convRef, GM_ADDR keyRef, GM_ADDR decayRef,
-    GM_ADDR stateIndices, GM_ADDR commitLens, GM_ADDR finalIndices, GM_ADDR stateLens, GM_ADDR boundaryCommit,
+    GM_ADDR stateIndices, GM_ADDR stateCommitLens, GM_ADDR finalIndices, GM_ADDR boundaryCommit,
     GM_ADDR boundaryIndices, GM_ADDR boundaryLens, GM_ADDR stateOut, GM_ADDR convOut, GM_ADDR usrWorkspace, GM_ADDR tiling)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
@@ -31,7 +31,7 @@ __global__ __aicore__ void kda_recoverssm_commit_compact_fused(
     InitSocState();
 #endif
     CommitKernel<KERNEL_MODE> op;
-    op.Init(data, stateRef, correctionRef, convRef, keyRef, decayRef, stateIndices, commitLens, finalIndices, stateLens, boundaryCommit,
+    op.Init(data, stateRef, correctionRef, convRef, keyRef, decayRef, stateIndices, stateCommitLens, finalIndices, boundaryCommit,
             boundaryIndices, boundaryLens);
     op.Process();
 }

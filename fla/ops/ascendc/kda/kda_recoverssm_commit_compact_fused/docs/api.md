@@ -17,9 +17,8 @@ def kda_recoverssm_commit_compact_fused(
     normalized_key: Sequence[Tensor],
     decay: Sequence[Tensor],
     state_indices: Tensor,
-    commit_lens: Tensor,
+    state_commit_lens: Tensor,
     final_state_indices: Tensor,
-    state_commit_lens: Tensor | None = None,
     boundary_commit_lens: Tensor | None = None,
     boundary_state_indices: Tensor | None = None,
     boundary_recovery_lens: Tensor | None = None,
@@ -30,16 +29,15 @@ def kda_recoverssm_commit_compact_fused(
 ```
 
 ```c
-aclnnStatus aclnnKdaRecoverssmCommitCompactFusedGetWorkspaceSize(
+aclnnStatus aclnnInnerKdaRecoverssmCommitCompactFusedGetWorkspaceSize(
     const aclTensorList *state,
     const aclTensorList *correction,
     const aclTensorList *conv,
     const aclTensorList *normalizedKey,
     const aclTensorList *decay,
     const aclTensor *stateIndices,
-    const aclTensor *commitLens,
-    const aclTensor *finalStateIndices,
     const aclTensor *stateCommitLens,
+    const aclTensor *finalStateIndices,
     const aclTensor *boundaryCommitLens,
     const aclTensor *boundaryStateIndices,
     const aclTensor *boundaryRecoveryLens,
@@ -50,16 +48,16 @@ aclnnStatus aclnnKdaRecoverssmCommitCompactFusedGetWorkspaceSize(
     uint64_t *workspaceSize,
     aclOpExecutor **executor);
 
-aclnnStatus aclnnKdaRecoverssmCommitCompactFused(
+aclnnStatus aclnnInnerKdaRecoverssmCommitCompactFused(
     void *workspace,
     uint64_t workspaceSize,
     aclOpExecutor *executor,
     aclrtStream stream);
 ```
 
-CMake 依据算子注册定义生成两个公开 ACLNN 入口。Python 仍按 `conv, state, correction, normalized_key, decay` 传参。Stable-ABI 按上面的 ACLNN 签名重排列表，并将 `state` 和 `conv` 分别复用为 `initialStateOutOut` 和 `convStateOutOut`。直接调用 ACLNN 时也必须传入这两个别名。内核原位写回输入页，不能把输出指向独立的缓存。
+CMake 依据算子注册定义生成内部 ACLNN 入口（`aclnn_inner`）。Python 仍按 `conv, state, correction, normalized_key, decay` 传参。Stable-ABI 按上面的 ACLNN 签名重排列表，并将 `state` 和 `conv` 分别复用为 `initialStateOutOut` 和 `convStateOutOut`。直接调用 ACLNN 时也必须传入这两个别名。内核原位写回输入页，不能把输出指向独立的缓存。
 
-四个计划向量仅在 Python 普通模式下可省略。ACLNN 的七个请求向量均为必传参数。普通模式下，Stable-ABI 用 `stateIndices` 作为缺省向量的占位，内核忽略这些占位值。对齐模式必须提供四个有效向量。
+三个边界计划向量仅在 Python 普通模式下可省略。ACLNN 的六个请求向量均为必传参数。普通模式下，Stable-ABI 用 `stateIndices` 作为缺省向量的占位，内核忽略这些占位值。对齐模式必须提供三个有效边界向量。
 
 ## ACLNN 返回值
 
@@ -75,16 +73,15 @@ CMake 依据算子注册定义生成两个公开 ACLNN 入口。Python 仍按 `c
 | normalized_key | 每层 [R,HK,S,K]，BF16 | Verify 已归一化的 key |
 | decay | 每层 [R,HK,S,K]，BF16 | Verify 已计算的逐列衰减系数 |
 | state_indices | INT32 [B] | 每行的源物理块号 src |
-| commit_lens | INT32 [B] | 完整提交长度 T，卷积始终使用此值 |
+| state_commit_lens | INT32 [B] | 完整提交长度 T，状态重放和卷积均使用此值 |
 | final_state_indices | INT32 [B] | 最终状态和卷积窗口的目标块号 dst |
-| state_commit_lens | 可选 INT32 [B] | 对齐模式中，普通状态分支的有效行取 T，其余取 0 |
-| boundary_commit_lens | 可选 INT32 [B] | 对齐模式中，边界分支的有效行取 T，其余取 0 |
+| boundary_commit_lens | 可选 INT32 [B] | 对齐模式中，边界分支的有效行取 T，普通状态行取 0 |
 | boundary_state_indices | 可选 INT32 [B] | 边界状态和卷积窗口的目标块号 |
 | boundary_recovery_lens | 可选 INT32 [B] | 从源状态开始，到边界快照为止的前缀长度 L |
 | align_mode | Python bool / ACLNN bool | 默认 False；True 表示本批采用对齐提交计划 |
 | null_block_id | Python int / ACLNN int64_t | 默认 -1；块号 ≤ 此值代表无效块。对接 vLLM 时传调用方的实际哨兵 |
 
-D 是层数，P 是状态池块数，R 是 Verify 记录容量，B 是本批请求数。每层 conv 的 C、W 分别是通道数和时间槽数，S 是每行记录的 token 容量。HV、HK 分别为 value head 数和 key head 数。读取行 b 时，state 和 conv 取物理块 state_indices[b]，另外三类缓存取记录行 b。七个请求向量各自按自身的 stride(0) 读取。
+D 是层数，P 是状态池块数，R 是 Verify 记录容量，B 是本批请求数。每层 conv 的 C、W 分别是通道数和时间槽数，S 是每行记录的 token 容量。HV、HK 分别为 value head 数和 key head 数。读取行 b 时，state 和 conv 取物理块 state_indices[b]，另外三类缓存取记录行 b。六个请求向量各自按自身的 stride(0) 读取。
 
 state、normalized_key、decay 的 K 轴和 correction 的 V 轴必须满足 stride(-1) == 1，包括 S=0 时的空视图。其余轴仍按实际元素步长寻址，允许行间填充。该约束不适用于 conv 和请求向量。算子不申请 GM 中转空间，调用方仍按 ACLNN 返回的大小提供运行时工作区。
 
@@ -98,13 +95,13 @@ conv 和 state 的每个可写视图内，逻辑元素必须对应不同的存�
 X[t+1,v,j] = X[t,v,j] * decay[b,hk,t,j] + correction[b,hv,t,v] * normalized_key[b,hk,t,j]
 ```
 
-对齐模式下，每条有效请求的两个分支长度分别为 (T,0) 或 (0,T)。例如接受 5 个 token 且在第 2 步保存边界时，两分支长度为 (0,5)，边界前缀长度为 2。普通模式直接按 T 提交。衰减系数来自已写回的 decay 缓存，kernel 将它和 normalized_key 分别扩展为 FP32 后递推。
+对齐模式下，每条有效请求的 `boundary_commit_lens[b]` 为 0（普通行）或 T（边界分支行）。例如接受 5 个 token 且在第 2 步保存边界时，`state_commit_lens[b] = 5`、`boundary_commit_lens[b] = 5`，边界前缀长度为 2。普通模式直接按 T 提交。衰减系数来自已写回的 decay 缓存，kernel 将它和 normalized_key 分别扩展为 FP32 后递推。
 
 ## 边界行为
 
 Host 从 conv[0].shape[2] 取时间槽容量 W，从 normalized_key[0].shape[2] 取记录 token 容量 S，并校验 correction[0].shape[2]、decay[0].shape[2] 一致。要求 0≤S≤W。tiling 保存 W 和 S，kernel 计算卷积历史长度 F=W−S+1，供最终窗口和边界窗口共用。
 
-T=commit_lens[b]，0≤T≤S。T=0 或源/最终块号≤null_block_id 时跳过。有效块在 [0,P) 内。对齐模式中，边界块有效且 1≤L=boundary_recovery_lens[b]≤T 时保存 X[L]，最终保存 X[T]。恰好到达边界允许同一目标且 L=T，可合并写回；两个不同前缀写同一目标不属于合法计划。卷积最终窗口从源块 [T-1,T-1+F) 复制到目标 [0,F)，边界窗口将 T 换成 L。所有窗口取本次写回前的源值，跨请求写目标互斥并避开其他请求的源块。
+T=state_commit_lens[b]，0≤T≤S。T=0 或源/最终块号≤null_block_id 时跳过。有效块在 [0,P) 内。对齐模式中，边界块有效且 1≤L=boundary_recovery_lens[b]≤T 时保存 X[L]，最终保存 X[T]。恰好到达边界允许同一目标且 L=T，可合并写回；两个不同前缀写同一目标不属于合法计划。卷积最终窗口从源块 [T-1,T-1+F) 复制到目标 [0,F)，边界窗口将 T 换成 L。所有窗口取本次写回前的源值，跨请求写目标互斥并避开其他请求的源块。
 
 ## 调用示例
 
@@ -116,7 +113,7 @@ from fla_npu.ops.ascendc import kda_recoverssm_commit_compact_fused
 conv = [page.transpose(1, 2) for page in conv_pages_pwc]
 kda_recoverssm_commit_compact_fused(
     conv, state, correction, normalized_key, decay,
-    state_indices, plan.commit_lens, plan.final_state_indices,
+    state_indices, plan.state_commit_lens, plan.final_state_indices,
 )
 ```
 
@@ -125,8 +122,7 @@ kda_recoverssm_commit_compact_fused(
 ```python
 kda_recoverssm_commit_compact_fused(
     conv, state, correction, normalized_key, decay,
-    state_indices, plan.commit_lens, plan.final_state_indices,
-    state_commit_lens=plan.state_commit_lens,
+    state_indices, plan.state_commit_lens, plan.final_state_indices,
     boundary_commit_lens=plan.boundary_commit_lens,
     boundary_state_indices=plan.boundary_state_indices,
     boundary_recovery_lens=plan.boundary_recovery_lens,

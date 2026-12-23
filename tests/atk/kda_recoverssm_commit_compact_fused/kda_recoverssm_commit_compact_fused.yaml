@@ -6,7 +6,7 @@ dtype_numbers: 100
 extra_numbers: 0
 shape_distributions: [[0, 1.0]]
 name: kda_recoverssm_commit_compact_fused
-aclnn_name: aclnnKdaRecoverssmCommitCompactFused
+aclnn_name: aclnnInnerKdaRecoverssmCommitCompactFused
 standard:
   acc: mixed_tolerance_bm
   perf: not_key

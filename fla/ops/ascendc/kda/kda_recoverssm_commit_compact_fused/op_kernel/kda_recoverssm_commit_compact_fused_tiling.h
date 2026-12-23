@@ -80,7 +80,7 @@ struct PageStrides {
     uint64_t decay[PageRank];
 };
 constexpr uint64_t WorkspaceLimit = 200ULL * 1024 * 1024;
-constexpr uint32_t PlanVectors = 7;
+constexpr uint32_t PlanVectors = 6;
 struct CommitTiling {
     PageStrides stride;
     uint64_t layers, blocks, heads, requests, workCount, groups, valueHeadsPerKeyHead;

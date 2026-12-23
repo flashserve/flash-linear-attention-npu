@@ -55,8 +55,8 @@ thread_local std::unordered_map<int64_t, KdaPages> kdaBatches;
 
 constexpr const char* kSchema_kda_recoverssm_commit_compact_fused =
     "npu_kda_recoverssm_commit_compact_fused(Tensor(a!)[] conv, Tensor(b!)[] state, Tensor[] correction, "
-    "Tensor[] normalized_key, Tensor[] decay, Tensor state_indices, Tensor commit_lens, Tensor final_state_indices, "
-    "Tensor? state_commit_lens, Tensor? boundary_commit_lens, Tensor? boundary_state_indices, "
+    "Tensor[] normalized_key, Tensor[] decay, Tensor state_indices, Tensor state_commit_lens, Tensor final_state_indices, "
+    "Tensor? boundary_commit_lens, Tensor? boundary_state_indices, "
     "Tensor? boundary_recovery_lens, bool align_mode, int null_block_id, int stream) -> ()";
 
 // Declare the ABI version used to box the list, independently of the old
@@ -155,32 +155,32 @@ class KdaListArg {
 
 std::tuple<> run_kda_recoverssm_commit_compact_fused(
     std::vector<Tensor> conv, std::vector<Tensor> state, std::vector<Tensor> correction,
-    std::vector<Tensor> normalized_key, std::vector<Tensor> decay, Tensor state_indices, Tensor commit_lens,
-    Tensor final_state_indices, std::optional<Tensor> state_commit_lens, std::optional<Tensor> boundary_commit_lens,
+    std::vector<Tensor> normalized_key, std::vector<Tensor> decay, Tensor state_indices, Tensor state_commit_lens,
+    Tensor final_state_indices, std::optional<Tensor> boundary_commit_lens,
     std::optional<Tensor> boundary_state_indices, std::optional<Tensor> boundary_recovery_lens,
     bool align_mode, int64_t null_block_id, int64_t stream) {
   using namespace fla_npu_stable::stable;
   const auto device = meta_of(state_indices);
   const KdaListArg state_list(std::move(state));
   const KdaListArg conv_list(std::move(conv));
-  // GE requires all seven request vectors. Ordinary commits ignore the four plan vectors.
+  // GE requires all six request vectors. Ordinary commits ignore the three boundary plan vectors.
   const KdaOptional placeholder = align_mode ? KdaOptional{} : KdaOptional{state_indices};
   auto plan = [&](const KdaOptional& value) -> const KdaOptional& {
     return value ? value : placeholder;
   };
-  FLA_STABLE_EXEC("aclnnKdaRecoverssmCommitCompactFused", device, stream,
+  FLA_STABLE_EXEC("aclnnInnerKdaRecoverssmCommitCompactFused", device, stream,
                   KdaListArg(state_list), KdaListArg(std::move(correction)), KdaListArg(conv_list),
                   KdaListArg(std::move(normalized_key)), KdaListArg(std::move(decay)),
-                  kda_tensor(state_indices), kda_tensor(commit_lens), kda_tensor(final_state_indices),
-                  kda_tensor(plan(state_commit_lens)), kda_tensor(plan(boundary_commit_lens)),
+                  kda_tensor(state_indices), kda_tensor(state_commit_lens), kda_tensor(final_state_indices),
+                  kda_tensor(plan(boundary_commit_lens)),
                   kda_tensor(plan(boundary_state_indices)), kda_tensor(plan(boundary_recovery_lens)),
                   scalar(align_mode), scalar(null_block_id),
                   KdaListArg(state_list), KdaListArg(conv_list));
   return {};
 }
 std::tuple<> kda_launch_layers(
-    int64_t call, Tensor state_indices, Tensor commit_lens, Tensor final_state_indices,
-    KdaOptional state_commit_lens, KdaOptional boundary_commit_lens, KdaOptional boundary_state_indices,
+    int64_t call, Tensor state_indices, Tensor state_commit_lens, Tensor final_state_indices,
+    KdaOptional boundary_commit_lens, KdaOptional boundary_state_indices,
     KdaOptional boundary_recovery_lens, bool align_mode, int64_t null_block_id, int64_t stream) {
   auto node = kdaBatches.extract(call);
   KdaPages pages;
@@ -188,7 +188,7 @@ std::tuple<> kda_launch_layers(
     pages = std::move(node.mapped());
   }
   return run_kda_recoverssm_commit_compact_fused(std::move(pages[0]), std::move(pages[1]), std::move(pages[2]),
-      std::move(pages[3]), std::move(pages[4]), state_indices, commit_lens, final_state_indices, state_commit_lens,
+      std::move(pages[3]), std::move(pages[4]), state_indices, state_commit_lens, final_state_indices,
       boundary_commit_lens, boundary_state_indices, boundary_recovery_lens, align_mode, null_block_id, stream);
 }
 }  // namespace
