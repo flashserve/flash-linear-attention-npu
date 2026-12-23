@@ -10,7 +10,8 @@
 host 统一按融合契约校验 dtype 与属性，不再设置版本选择字段或隐藏属性。A2/A3 与 A5
 分别编译 arch22 和 arch35，各架构均由同一完整参数表进入既有融合实现。
 原 V2 的描述符校验就地保留在 `aclnn_recurrent_gated_delta_rule.cpp`，在 DFX 缓存检查前执行；
-Q/K/V/State 的 strided view 和 storage offset、辅助输入的 Contiguous 路径均沿用原 V2 实现。
+零偏移连续输入/输出采用直接绑定快路径（`out` 零偏移连续时直写省去冗余 `ViewCopy`），非连续或带
+`storage_offset` 的 Q/K/V/State/out 视图与辅助输入的 `Contiguous` 路径均完整保留原 V2 语义。
 CPU 标杆独立实现递推及开关预处理，比较 out 和完整 State；保持原输入值域及 ATK 原生双标杆标准。
 性能采用 msprof `Task Duration(us)`，本次没有额外性能提升目标。
 
@@ -94,8 +95,9 @@ A5 回归使用 223 条 ATK 矩阵，并使用 issue 679 的 36 个模型 shape 
 ## 4. A6 arch92 流水
 
 A6（`ascend960dt`，`__NPU_ARCH__ == 9201`）采用面向 384 KiB 向量 UB 与三发射向量流水定制的
-32-token tile 架构：默认任务域 `[0,B*HV)`，长序列 Prefill（平均长度 `>= 16`）在存在跨核尾波
-不均时沿独立的 `V` 行维度自适应切分为 `vStep ∈ {128, 64, 32}`（任务域 `[0, B*HV*(128/vStep))`）；
+32-token tile 架构：默认任务域 `[0,B*HV)`，长序列 Prefill（平均长度 `>= 16`）或不满核小 Batch
+场景（`B*HV < aivNum`）在波次调整成本下降 `>= 10%` 时沿独立的 `V` 行维度自适应切分为
+`vStep ∈ {128, 64, 32}`（任务域 `[0, B*HV*(128/vStep))`）；
 每 tile 32 token，Q/K/V 双输入 buffer，递推 State 使用三个 FP32 bank 轮换。
 与 A5 的差异在于：
 
