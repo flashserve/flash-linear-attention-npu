@@ -75,6 +75,9 @@ struct KdaFwdV2Args {
     const aclTensor *qRstdOut = nullptr;
     const aclTensor *kRstdOut = nullptr;
     const aclTensor *betaEffOut = nullptr;
+    // Optional sparse interior checkpoint export forwarded to ChunkFwdH.
+    const aclIntArray *checkpointOffsets = nullptr;
+    const aclTensor *checkpointStateOut = nullptr;
 };
 
 // 由公开输出指针组合推导 ChunkKdaFwdPrepare 的编译期 outputMode。

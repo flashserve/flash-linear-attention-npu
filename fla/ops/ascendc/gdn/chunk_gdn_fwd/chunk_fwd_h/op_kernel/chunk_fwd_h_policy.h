@@ -105,6 +105,7 @@ struct FwdHSequenceSpan {
     uint32_t chunkPrefix = 0;
     uint32_t chunkCount = 0;
     uint32_t totalChunks = 0;
+    int64_t checkpointChunk = -1;
 };
 
 struct FwdHChunkSpan {
@@ -174,6 +175,7 @@ struct FwdHRuntimeTiling {
     uint64_t hWorkspaceOffset = 0;
     bool useInitialState = false;
     bool storeFinalState = false;
+    bool storeCheckpoint = false;
     bool isVariedLen = false;
     int64_t layout = GDN::FwdHLayout::BNSD;
     // P1：host 注入的均衡分区表（varlen）。coreBoundCount=0 表示无表，走均分。
@@ -197,9 +199,11 @@ struct FwdHKernelArgs {
     GM_ADDR initialState = nullptr;
     GM_ADDR cuSeqlens = nullptr;
     GM_ADDR chunkIndices = nullptr;
+    GM_ADDR checkpointOffsets = nullptr;
     GM_ADDR h = nullptr;
     GM_ADDR vNew = nullptr;
     GM_ADDR finalState = nullptr;
+    GM_ADDR checkpointState = nullptr;
     GM_ADDR workspace = nullptr;
     FwdHRuntimeTiling tiling{};
 };

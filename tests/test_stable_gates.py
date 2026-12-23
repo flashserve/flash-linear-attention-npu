@@ -543,6 +543,8 @@ class HeaderKindGateTest(unittest.TestCase):
         adapters = tool.adapter_calls(SRC_DIR)
         for op, owner, symbol in self.INTERNAL_OP_CASES:
             expected = {symbol, symbol + "V2"}
+            if owner == "chunk_kda_fwd":
+                expected.add(symbol + "V3")
             for ops in (op, "npu_" + op, f"{op},{owner}"):
                 with self.subTest(ops=ops):
                     self.assertEqual(set(tool.filter_adapters(adapters, ops)), expected)
