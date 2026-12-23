@@ -114,10 +114,10 @@ key2/4在UB内解两个32阶叶块，交接时转BF16。key3/5按每chunk/head�
 
 |半开字节区间|物理用途|活跃与复用条件|
 |---|---|---|
-|[0,0x8000)|q_：低16KiB Q，另16KiB临时|Q checkpoint、score payload、RHS 完成消费后用于 Lower|
+|[0,0x8000)|q_：低16KiB Q，高16KiB 在分阶段输入路径暂存 BF16 gate，完成 Cast 后复用|Q checkpoint、score payload、RHS 完成消费后用于 Lower|
 |[0x8000,0x10000)|k_：低16KiB K，另16KiB临时|同上；不能在 MTE3 未排空前改写|
 |[0x10000,0x18000)|g_ FP32 64×128|prefix/RHS及gk store退休后，前16KiB保存未量化负Lower；key3/5风险分支用上8KiB暂存提前写回的P|
-|[0x18000,0x28000)|work_ FP32 64KiB|gate暂存→norm/factor/raw；key2/4前8KiB为两份32阶逆；key3/5回退前4.5KiB为四份16阶逆（物理行距72float）；key0/1前16KiB为64阶逆|
+|[0x18000,0x28000)|work_ FP32 64KiB|常规路径可暂存 gate，分阶段输入路径直接用于 norm，之后复用为 factor/raw；key2/4前8KiB为两份32阶逆；key3/5回退前4.5KiB为四份16阶逆（物理行距72float）；key0/1前16KiB为64阶逆|
 |[0x28000,0x2c000)|v_ BF16 16KiB|Kminus→qg_scaled/kg→Aqk，按末次 DMA 消费复用|
 |[0x2c000,0x2f000)|small_ 12KiB|rstd、beta、bias、广播量和 scalar DMA 分区|
 |[0x2f000,0x2f800)|mask 2KiB|[0,640)为三角mask，[640,672)为零选择值，[1024,1504)为前代步长索引；初始化一次，只读|
@@ -181,6 +181,13 @@ workspace总量=平台libApiWorkspace+usedCoreNum×0x98000，由host checked mul
 
 ### Stage 0：Vector，输入、norm、gate prefix
 
+当 Norm=1、Gate=2、gate 为 BF16 且 beta 为 FP32 时，依次发起 Q 和 K 的搬入，
+各自在 MTE2 上设置本地事件 0、1。Vector 等待事件 0 后归一化 Q，
+随后发起 gate、beta 和所需参数的读取。等待事件 1 后归一化 K，允许辅助输入搬入与计算重叠。
+两次等待均完成后，复用事件 0 汇合辅助读取。归一化会占用 work_，因此 gate 临时存放在
+q_[8192] 起始的高 16 KiB，转成 FP32 并完成 Vector 屏障后再交给打分阶段。
+其余类型和模式保留原输入处理顺序。
+
 仅 DMA 有效 r 行，内部矩阵先补零。Identity 保留 Q/K，rstd=1；L2 在 FP32 执行
 sum(q²)+epsilon、sqrt、div、mul，再 CAST_RINT 到 BF16 q_hat/k_hat。
 仅 owner 写 HK checkpoint；每 HV 独立写 beta_eff。Raw beta 跳过非线性；Sigmoid 为
@@ -214,6 +221,9 @@ MTE3排空后 q/k/v 的高半区才能复用给当前 RHS，随后发布 score-r
 对每个有效lane、每个band分别计算 Qplus @ transpose(Kminus) 和
 Kplus @ transpose(Kminus)，形状为[16,128]@[128,16(s+1)]，
 BF16 ND/NZ操作数、FP32 MMAD累加，Fixpipe以FP32写Raw。
+每个 band s 将 QK 和 KK 纵向拼成 [32, 16(s+1)]，写出行距等于实际列数。
+起始位置以 FP32 元素计为 256s(s+1)，四段起点依次为 0、512、1536、3072。
+完整 64 行占用 5120 个元素，保持原有 32 KiB 分配和跨核通知。
 两lane由同一 AIC 依次消费。最后一次 L1 MTE1读取结束后发布scoreReleased，
 Raw实际完成后发布raw-ready，二者职责不同。
 
@@ -228,7 +238,11 @@ kg使用最后有效行G[r-1]，不取补零行。两个RHS的内部64行均零�
 
 ### Stage 4：Vector，strict Lower、Aqk与局部FP32叶内逆
 
-等待raw-ready及前序work_ Vector消费结束。FP32 score乘scale或-beta，
+等待 raw-ready 及前序 work_ 的 Vector 消费结束。满 64 行时，MTE2 连续搬入
+band 0/1 的 6 KiB 与 band 2/3 的 14 KiB，分别设置 MTE2_V 事件 0、1。
+Vector 在 band 0 前等待事件 0，处理前两段后才在 band 2 前等待事件 1。
+尾块按实际 band 数 b 一次读取 256b(b+1) 个 FP32 元素，含四段的尾块同样只读一次。
+所有布局与模式都使用该紧凑格式。FP32 score 乘 scale 或 -beta，
 分别施加inclusive/strict三角mask。Aqk在原位置Cast BF16；普通路径才生成并写出完整BF16 Lower。
 每band的Aqk/P临时区分别为work_[8192,9216)和[10240,11264)，互不重叠。
 独立的乘法、mask、Cast/复制成组完成后各用一个V屏障退休。一次设置零CMPMASK，至多八次Arch22

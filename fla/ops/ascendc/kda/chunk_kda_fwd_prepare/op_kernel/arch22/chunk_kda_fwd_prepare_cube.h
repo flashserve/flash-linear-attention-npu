@@ -59,8 +59,9 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
             WaitFlag<HardEvent::FIX_M>(cFree_);
             MmadParams mm{};mm.m=32;mm.n=16*(s+1);mm.k=128;mm.cmatrixInitVal=true;
             Mmad(C,A,B,mm);SetFlag<HardEvent::M_MTE1>(abFree_[0]);MatrixReady();
-            auto p=FixpipeParamsV220(16*(s+1),32,32,64,false);p.quantPre=QuantMode_t::NoQuant;
-            Fixpipe<float,float,CFG_ROW_MAJOR>(Gm<float>(a_.workspace+base+Raw,s*2048),C,p);
+            const uint32_t n=16*(s+1);
+            auto p=FixpipeParamsV220(n,32,32,n,false);p.quantPre=QuantMode_t::NoQuant;
+            Fixpipe<float,float,CFG_ROW_MAJOR>(Gm<float>(a_.workspace+base+Raw,RawOffset(s)),C,p);
             SetFlag<HardEvent::FIX_M>(cFree_);
         }
     }

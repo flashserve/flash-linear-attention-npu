@@ -85,15 +85,28 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
         }
         VBarrier();
         const auto &t=a_.tiling;uint32_t h=w_.head[lane_],qh=w_.qh[lane_];
+        // Only the normalized safe-gate BF16 gate / FP32 beta path is staged.
+        constexpr bool stageInput=Norm==1 && Gate==2 && sizeof(GateT)==2 && sizeof(BetaT)==4;
         Read(q_,a_.q,QkvInputOffset(t,w_,qh,t.qkHeadNum,128),w_.rows,128,t.qkHeadNum,t.inputSequenceMajor,t.qkHeadNum==t.valueHeadNum);
+        if constexpr(stageInput)SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         Read(k_,a_.k,QkvInputOffset(t,w_,qh,t.qkHeadNum,128),w_.rows,128,t.qkHeadNum,t.inputSequenceMajor,t.qkHeadNum==t.valueHeadNum);
+        if constexpr(stageInput)SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
+        // K can transfer during Q normalization. Read() fences the following
+        // gate/beta/bias burst behind that useful work on the Vector pipe.
+        if constexpr(stageInput) {
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            Normalize(q_,qr_);
+        }
         // Input types are selected by the package's existing dtype objects,
         // independently of the six Norm/Gate tiling keys.
-        auto gateRaw=work_.template ReinterpretCast<GateT>();
+        // Normalize uses the entire work_ buffer. Stage BF16 gate in the
+        // upper 16 KiB of Q until its FP32 cast, before ScorePayload reuses it.
+        static_assert(UbK-UbQ>=2*8192*sizeof(bfloat16_t));
+        auto gateRaw=stageInput ? q_[8192].template ReinterpretCast<GateT>()
+                                : work_.template ReinterpretCast<GateT>();
         if constexpr(sizeof(GateT)==sizeof(float)) {
             Read(g_,a_.rawGate,GateInputOffset(t,w_,h,128),w_.rows,128,t.valueHeadNum,t.inputSequenceMajor,true);
         } else {
-            // work_ is free until Normalize/GatePrefix. Do not expand in-place.
             Read(gateRaw,a_.rawGate,GateInputOffset(t,w_,h,128),w_.rows,128,t.valueHeadNum,t.inputSequenceMajor,true);
         }
         auto raw=small_[2048].template ReinterpretCast<BetaT>();
@@ -130,7 +143,12 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
             if(!aLogCached_)Read(small_[384],a_.aLog,h,1,1,1,false);
             if(t.hasDtBias) Read(bias_,a_.dtBias,uint64_t(h)*128,1,128,1,false);
         }
-        Mte2ToV();
+        if constexpr(stageInput) {
+            // Auxiliary DMA targets do not alias work_, kr_, blocks_ or ones.
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
+            Normalize(k_,kr_,true);
+        }
+        Mte2ToV(); // Q and K events are consumed. Event 0 now joins the auxiliary reads.
         if constexpr(sizeof(GateT)!=sizeof(float)) {
             Cast(g_,gateRaw,RoundMode::CAST_NONE,w_.rows*128);VBarrier();
         }
@@ -161,7 +179,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
             Div(beta_,small_[1536],beta_,w_.rows);VBarrier();
             if(t.betaMode==2){Muls(beta_,beta_,2.0F,w_.rows);VBarrier();}
         }
-        Normalize(q_,qr_);Normalize(k_,kr_,true);
+        if constexpr(!stageInput) {Normalize(q_,qr_);Normalize(k_,kr_,true);}
         if(t.outputMode==1||t.outputMode==2) {
             VToMte3(); // Checkpoints remain read-only until the score batch is drained.
             if(w_.owner[lane_]) {
@@ -516,13 +534,21 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
         auto raw=Gm<float>(a_.workspace+base_+Raw);PublishCache(raw);
         uint32_t bands=(w_.rows+15)/16;
-        for(uint32_t s=0;s<bands;++s) {
-            uint32_t n=16*(s+1),offset=256*s*(s+1);
-            DataCopyExtParams p{32,n*4,(64-n)*4,0,0};
-            DataCopyPadExtParams<float> pad{false,0,0,0};
-            DataCopyPad(work_[offset],raw[s*2048],p,pad);
+        // FIX writes the packed UB order. On full chunks, queue both contiguous
+        // reads before consuming B0/B1; B2/B3 occupy disjoint UB addresses.
+        const bool splitRaw=w_.rows==64;
+        if(splitRaw) {
+            const uint32_t first=RawOffset(2); // 1536 FP32 elements, then 3584
+            DataCopy(work_,raw,first);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            DataCopy(work_[first],raw[first],RawOffset(4)-first);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
+        } else {
+            // A tail may also have four bands. Keep a single padded read.
+            DataCopy(work_,raw,RawOffset(bands));
+            Mte2ToV();
         }
-        Mte2ToV();DrainStores(); // kg uses v_, which becomes the Aqk buffer below.
+        DrainStores(); // kg uses v_, which becomes the Aqk buffer below.
         if constexpr(Norm==0 || Gate==0)Duplicate(q_,bfloat16_t(0),4096);
         Duplicate(v_,bfloat16_t(0),8192);
         if constexpr(Norm==0 || Gate==0)Duplicate(g_,0.0F,4096);
@@ -533,8 +559,10 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
         Muls(small_[256],beta_,-1.0F,64);VBarrier();
         Brcb(blocks_,small_[256],8,{1,8});VBarrier();
         SetCmpMask(triangle_[ZeroSelectMask].template ReinterpretCast<uint16_t>());VBarrier();
+        if(splitRaw)WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
         for(uint32_t band=0;band<bands;++band) {
-            uint32_t n=16*(band+1),pack=256*band*(band+1),begin=band*16;
+            if(splitRaw && band==2)WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
+            uint32_t n=16*(band+1),pack=RawOffset(band),begin=band*16;
             auto qraw=work_[pack],kraw=work_[pack+16*n];
             auto qtmp=work_[8192],ptmp=work_[10240];
             UnaryRepeatParams cast{1,1,4,static_cast<uint8_t>(n/8)};
