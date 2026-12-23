@@ -147,9 +147,10 @@ class PipelineTests(unittest.TestCase):
             reports = Path(tmp) / "reports"
             env = dict(PLAN_JSON=json.dumps(plan), DAILY_ARCH=arch, REPORTS=str(reports),
                        FLA_PKG_RUN_ROOT=tmp, FLA_DAILY_RUN_ID="42-1", FLA_PKG_DOCKER_IMAGE="img",
-                       OBS_ACCESS_KEY="key", OBS_SECRET_KEY="secret")
+                       OBS_ACCESS_KEY="key", OBS_SECRET_KEY="secret", GITHUB_TOKEN="read-only")
 
             def build(repo, root, plan, row, run_id, image, results):
+                self.assertNotIn("GITHUB_TOKEN", os.environ)
                 self.assertNotIn("OBS_SECRET_KEY", os.environ)
                 self.assertNotIn("OBS_ACCESS_KEY", os.environ)
                 self.assertEqual((repo.name, row["arch"], run_id), (row["branch"], arch, "42-1"))
@@ -178,6 +179,7 @@ class PipelineTests(unittest.TestCase):
                 self.assertTrue(check)
                 self.assertEqual(command, ["bash", "ci/publish/run_regression.sh"])
                 self.assertNotIn("OBS_SECRET_KEY", env)
+                self.assertNotIn("GITHUB_TOKEN", env)
                 self.assertNotIn("OBS_ACCESS_KEY", env)
                 branch = env["DAILY_BRANCH"]
                 self.assertEqual(Path(env["REPORTS"]), reports / branch)
@@ -188,7 +190,7 @@ class PipelineTests(unittest.TestCase):
                     raise subprocess.CalledProcessError(1, command)
                 return subprocess.CompletedProcess(command, 0)
 
-            with patch.dict(os.environ, env), patch.object(pipeline, "checkout", side_effect=lambda p, sha: p.mkdir()), \
+            with patch.dict(os.environ, env), patch.object(pipeline, "checkout", side_effect=lambda p, sha, token: p.mkdir()), \
                     patch.object(pipeline, "build_native", side_effect=build), \
                     patch.object(pipeline, "upload", side_effect=publish), \
                     patch.object(pipeline.subprocess, "run", side_effect=test):
@@ -219,7 +221,7 @@ class PipelineTests(unittest.TestCase):
             self.exercise(release(), arch, ["v26.11.0"])
 
     def test_partial_checkout_cannot_build_or_publish(self):
-        def partial(repo, sha):
+        def partial(repo, sha, token):
             repo.mkdir()
             raise RuntimeError("incomplete checkout")
 
