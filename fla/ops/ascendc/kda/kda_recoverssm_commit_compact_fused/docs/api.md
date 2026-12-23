@@ -29,7 +29,7 @@ def kda_recoverssm_commit_compact_fused(
 ```
 
 ```c
-aclnnStatus aclnnInnerKdaRecoverssmCommitCompactFusedGetWorkspaceSize(
+aclnnStatus aclnnKdaRecoverssmCommitCompactFusedGetWorkspaceSize(
     const aclTensorList *state,
     const aclTensorList *correction,
     const aclTensorList *conv,
@@ -48,14 +48,14 @@ aclnnStatus aclnnInnerKdaRecoverssmCommitCompactFusedGetWorkspaceSize(
     uint64_t *workspaceSize,
     aclOpExecutor **executor);
 
-aclnnStatus aclnnInnerKdaRecoverssmCommitCompactFused(
+aclnnStatus aclnnKdaRecoverssmCommitCompactFused(
     void *workspace,
     uint64_t workspaceSize,
     aclOpExecutor *executor,
     aclrtStream stream);
 ```
 
-CMake 依据算子注册定义生成内部 ACLNN 入口（`aclnn_inner`）。Python 仍按 `conv, state, correction, normalized_key, decay` 传参。Stable-ABI 按上面的 ACLNN 签名重排列表，并将 `state` 和 `conv` 分别复用为 `initialStateOutOut` 和 `convStateOutOut`。直接调用 ACLNN 时也必须传入这两个别名。内核原位写回输入页，不能把输出指向独立的缓存。
+CMake 依据算子注册定义生成两个公开 ACLNN 入口。Python 仍按 `conv, state, correction, normalized_key, decay` 传参。Stable-ABI 按上面的 ACLNN 签名重排列表，并将 `state` 和 `conv` 分别复用为 `initialStateOutOut` 和 `convStateOutOut`。直接调用 ACLNN 时也必须传入这两个别名。内核原位写回输入页，不能把输出指向独立的缓存。
 
 三个边界计划向量仅在 Python 普通模式下可省略。ACLNN 的六个请求向量均为必传参数。普通模式下，Stable-ABI 用 `stateIndices` 作为缺省向量的占位，内核忽略这些占位值。对齐模式必须提供三个有效边界向量。
 
