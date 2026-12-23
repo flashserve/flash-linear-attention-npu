@@ -52,7 +52,7 @@ struct FwdHKernelTraits {
 };
 
 template <typename GateT, typename CompilePolicy, bool STATE_V_FIRST>
-__aicore__ inline void RunFwdHTyped(const FwdHKernelArgs &args)
+__aicore__ inline void RunFwdHScan(const FwdHKernelArgs &args)
 {
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
     if constexpr (CompilePolicy::STORE_FINAL && !CompilePolicy::DENSE_T16) {
@@ -100,11 +100,25 @@ __aicore__ inline void RunFwdHTyped(const FwdHKernelArgs &args)
     }
 }
 
+template <typename GateT, typename CompilePolicy, bool STATE_V_FIRST, bool USE_CP>
+__aicore__ inline void RunFwdHTyped(const FwdHKernelArgs &args)
+{
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+    if constexpr (USE_CP) {
+        RunFwdHCpArch22<GateT, CompilePolicy, STATE_V_FIRST>(args);
+    } else {
+        RunFwdHScan<GateT, CompilePolicy, STATE_V_FIRST>(args);
+    }
+#else
+    RunFwdHScan<GateT, CompilePolicy, STATE_V_FIRST>(args);
+#endif
+}
+
 } // namespace GDN
 
 #ifndef TORCH_MODE
 template <int D_T_G, int V_DIM, bool USE_GK, bool USE_EXP2, bool STATE_FP32,
-          bool STATE_V_FIRST, bool STORE_FINAL, bool DENSE_T16>
+          bool STATE_V_FIRST, bool STORE_FINAL, bool DENSE_T16, bool USE_CP>
 __global__ __aicore__ void chunk_fwd_h(
     GM_ADDR k, GM_ADDR w, GM_ADDR u, GM_ADDR g, GM_ADDR gk, GM_ADDR initial_state,
     GM_ADDR cu_seqlens, GM_ADDR chunk_indices, GM_ADDR h, GM_ADDR v_new,
@@ -153,21 +167,13 @@ __global__ __aicore__ void chunk_fwd_h(
     }
     args.tiling.coreBoundsGm = tilingData->coreTaskBounds;
     args.tiling.gatedEngine = static_cast<uint32_t>(tilingData->gatedEngine);
-    if constexpr (V_DIM == 0) {
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+    if constexpr (USE_CP) {
         args.tiling.cpSegments = static_cast<uint32_t>(tilingData->cpSegments);
         args.tiling.cpWorkspaceOffset = static_cast<uint64_t>(tilingData->cpWorkspaceOffset);
-        using GateT = typename GDN::FwdHGateDTypeTraits<D_T_G>::type;
-        // Only the FP32 scan uses the single-slot T16 vector layout.
-        using CpPolicy = GDN::FwdHCompilePolicy<
-            USE_GK ? GDN::FwdHGateMode::KEY_GK : GDN::FwdHGateMode::SCALAR_G, USE_EXP2, STATE_FP32, true, STATE_FP32>;
-        GDN::RunFwdHCpArch22<GateT, CpPolicy, STATE_V_FIRST>(args);
-#endif
-    } else {
-        using Traits = GDN::FwdHKernelTraits<
-            D_T_G, V_DIM, USE_GK, USE_EXP2, STATE_FP32, STATE_V_FIRST, STORE_FINAL, DENSE_T16>;
-        GDN::RunFwdHTyped<typename Traits::GateT, typename Traits::CompilePolicy,
-                          Traits::STATE_V_FIRST_VALUE>(args);
     }
+    using Traits = GDN::FwdHKernelTraits<
+        D_T_G, V_DIM, USE_GK, USE_EXP2, STATE_FP32, STATE_V_FIRST, STORE_FINAL, DENSE_T16>;
+    GDN::RunFwdHTyped<typename Traits::GateT, typename Traits::CompilePolicy,
+                      Traits::STATE_V_FIRST_VALUE, USE_CP>(args);
 }
 #endif

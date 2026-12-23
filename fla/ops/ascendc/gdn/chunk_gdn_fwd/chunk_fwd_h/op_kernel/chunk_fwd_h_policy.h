@@ -26,13 +26,11 @@ struct FwdHCompilePolicy {
     static constexpr FwdHGateMode GATE_MODE = GATE_MODE_;
     static constexpr bool USE_EXP2 = USE_EXP2_;
     static constexpr bool STATE_FP32 = STATE_FP32_;
-    // O4：storeFinalState 提为编译期维（host tiling key 与运行时 attr 同源，值恒等）。
-    // =true 时 S1 的 WRITE_RIGHT 恒真——WRITE_RIGHT=false 实例族整体消失、
-    // storeFinalState 运行时读全部常量折叠（A2 模板收敛同路线，热段 span 缩小）。
+    // 普通扫描与 storeFinalState 一致。CP 固定为 true 以计算内部段状态，
+    // 是否写公开末态由原始 tiling.storeFinalState 控制。
     static constexpr bool STORE_FINAL = STORE_FINAL_;
-    // T16：dense 专用 TILE_ROWS=16 布局（host tiling key 依 isVariedLen==0 且
-    // 每 unit ≤2 head 才选 1；AIV 单 slot 大缓冲，per-tile 开销减半）。仅 arch22；
-    // 变长/多 head-per-unit 路径恒 0，行为与既有二进制一致。
+    // A2 T16 使用 AIV 单 slot 布局。普通扫描仅在定长且每个 AIV 至多处理
+    // 一个 head 时启用。FP32 state CP 的定长和变长扫描均满足单 slot 条件。
     static constexpr bool DENSE_T16 = DENSE_T16_;
 };
 

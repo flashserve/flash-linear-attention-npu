@@ -357,13 +357,20 @@ A5 的 P/D 走 L0C->AIV UB，不消费对应的 P/D GM scratch；为保持跨架
 
 ## 9. 模板参数与 TilingKey
 
-全局入口和 `GET_TPL_TILING_KEY` 共用八个模板参数，顺序为 `D_T_G`、`V_DIM`、
-`USE_GK`、`USE_EXP2`、`STATE_FP32`、`STATE_V_FIRST`、`STORE_FINAL`、`DENSE_T16`。
-物理 V 固定为 128。普通路径保留 V_DIM=128 的 128 个模板组合。A2 的 Host 在
-CP 计划成立时传 V_DIM=0，设备入口通过 `if constexpr (V_DIM == 0)` 单独实例化 CP。
-CP 对 gate dtype、g/gk、exp/exp2、state dtype 和布局做编译期特化，共 32 个组合。
-`STORE_FINAL` 和 `DENSE_T16` 两个 key 字段固定传 0。内部扫描仍要写入段状态，用户是否请求末态由原始
-`tiling.storeFinalState` 控制，仅影响空序列补写和末段的输出目标。
+全局入口和 `GET_TPL_TILING_KEY` 共用九个模板参数，顺序为 `D_T_G`、`V_DIM`、
+`USE_GK`、`USE_EXP2`、`STATE_FP32`、`STATE_V_FIRST`、`STORE_FINAL`、`DENSE_T16`、`USE_CP`。
+`V_DIM` 始终表示物理维度 128。Host 仅在 `DAV_2201` 上且 CP 计划成立时设置 `USE_CP=1`。
+设备入口通过 `FwdHKernelTraits` 统一生成 `CompilePolicy`，A2 的 `RunFwdHTyped`
+通过 `if constexpr (USE_CP)` 分派到 CP 或普通扫描。
+
+| 路径 | `USE_CP` | `STORE_FINAL` | `DENSE_T16` | 模板组合数 |
+| --- | --- | --- | --- | ---: |
+| 普通扫描 | 0 | 用户是否请求末态 | 按定长单 slot 条件选择 | 128 |
+| FP32 state CP | 1 | 1 | 1 | 16 |
+| BF16 state CP | 1 | 1 | 0 | 16 |
+
+两条 CP 路径均需计算内部段状态，因此 `STORE_FINAL` 固定为 1。原始
+`tiling.storeFinalState` 仍控制空序列补写和末段的公开末态输出。
 
 state dtype 的模板选择保持运行语义优先级：存在 `initial_state` 时取 initial dtype；无 initial
 但写 final state 时取 final output dtype；二者都不存在时 rolling state 固定选择 FP32。
@@ -380,7 +387,7 @@ state dtype 的模板选择保持运行语义优先级：存在 `initial_state` 
 
 ### 准入与分核
 
-Host 仅在 `DAV_2201` 上调用 [PlanCp](../op_host/chunk_fwd_h_tiling_processor.h)。
+Host 仅在 `DAV_2201` 上调用 [PlanCpArch22](../op_host/chunk_fwd_h_tiling_processor.h)。
 设 `C` 为可用 AIC 数，`A` 为非空序列数（定长时为 B），`L=A*HV` 为链数，
 `N_min` 为最短非空序列的 chunk 数，`J` 为段数。g 和 gk 使用相同的准入条件。
 
@@ -452,7 +459,8 @@ BF16 state 的 CP 路径与普通扫描的逐块状态舍入不同。误差可�
 ### 存储与同步
 
 令 `F=L*128*128*4` 字节，表示所有链各存一份 FP32 矩阵的大小。下表各区从
-`cpWorkspaceOffset` 起顺序排列，每槽按 `seq*HV+hv` 索引，末尾另预留 16 KiB 零 U。
+`cpWorkspaceOffset` 起顺序排列，每槽按 `seq*HV+hv` 索引。仅 FP32 state 路径在末尾
+另预留 16 KiB 零 U，BF16 state 路径直接在 UB 中生成零值。
 
 | StateT | 各区大小（按地址递增） | 槽号与复用 |
 | --- | --- | --- |

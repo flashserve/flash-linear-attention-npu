@@ -153,14 +153,9 @@ public:
         for (uint32_t row = 0; row < 128; ++row) {
             x_.SetValue(row * 128 + row, 1.0f);
         }
-        const auto scalarReady = GetTPipePtr()->AllocEventID<AscendC::HardEvent::S_V>();
-        AscendC::SetFlag<AscendC::HardEvent::S_V>(scalarReady);
-        AscendC::WaitFlag<AscendC::HardEvent::S_V>(scalarReady);
-        for (uint32_t offset = 0; offset < 128 * 128; offset += 8192) {
-            AscendC::Adds(x_[offset], x_[offset], 0.0f, 8192);
-        }
-        AscendC::PipeBarrier<PIPE_ALL>();
-        GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::S_V>(scalarReady);
+        const auto scalarReady = GetTPipePtr()->FetchEventID(AscendC::HardEvent::S_MTE3);
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(scalarReady);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(scalarReady);
         WriteFloat(mem.identity + chain * FwdHCpMemory::HEAD_BYTES, x_, STATE_ELEMENTS);
         if (chain == 0) {
             auto zeroU = y_.ReinterpretCast<bfloat16_t>();
@@ -243,7 +238,6 @@ struct FwdHCpMixedMemory {
     GM_ADDR seed;
     GM_ADDR identity;
     GM_ADDR product;
-    GM_ADDR zero;
 
     __aicore__ explicit FwdHCpMixedMemory(const FwdHKernelArgs &args)
     {
@@ -254,13 +248,11 @@ struct FwdHCpMixedMemory {
         seed = response + (segments - 2) * stride;
         identity = seed + (segments - 1) * stride;
         product = identity + stride;
-        zero = product + stride;
     }
 };
 
 class FwdHCpMixedPrefix {
     static constexpr uint32_t HALF = FWD_H_K * FWD_H_V / 2;
-    static constexpr uint32_t ZERO_HALF = FWD_H_CHUNK * FWD_H_V / 2;
 public:
     __aicore__ inline void Init(uint32_t core, uint32_t sub)
     {
@@ -270,7 +262,7 @@ public:
         y_ = x_[HALF];
     }
 
-    __aicore__ inline void Constants(const FwdHCpMixedMemory &mem, uint32_t core, uint32_t sub)
+    __aicore__ inline void Constants(const FwdHCpMixedMemory &mem, uint32_t sub)
     {
         AscendC::Duplicate(x_, 0.0f, HALF);
         AscendC::PipeBarrier<PIPE_ALL>();
@@ -281,12 +273,6 @@ public:
         AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(id);
         AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(id);
         AscendC::DataCopy(FwdHCpGm<float>(mem.identity, offset_), x_, HALF);
-        if (core == 0) {
-            auto zeroU = y_.ReinterpretCast<bfloat16_t>();
-            AscendC::Duplicate(zeroU, static_cast<bfloat16_t>(0), ZERO_HALF);
-            AscendC::PipeBarrier<PIPE_ALL>();
-            AscendC::DataCopy(FwdHCpGm<bfloat16_t>(mem.zero, sub * ZERO_HALF), zeroU, ZERO_HALF);
-        }
         AscendC::PipeBarrier<PIPE_ALL>();
     }
 
@@ -354,7 +340,7 @@ __aicore__ inline void FwdHCpMixed(const FwdHKernelArgs &args)
             AscendC::TPipe pipe;
             FwdHCpMixedPrefix prefix;
             prefix.Init(core, sub);
-            prefix.Constants(mem, core, sub);
+            prefix.Constants(mem, sub);
         }
     }
     AscendC::SyncAll<false>();
@@ -382,7 +368,6 @@ __aicore__ inline void FwdHCpMixed(const FwdHKernelArgs &args)
         local.tiling.useInitialState = true;
         local.initialState = mem.identity;
         local.finalState = mem.transform + (group - 1) * mem.stride;
-        local.u = mem.zero;
         local.tiling.cpZeroU = true;
         FwdHCpMixedScan<GateT, ScanPolicy, VK, FwdHCpScanKind::SUMMARY>(local, unit);
     }
@@ -481,21 +466,16 @@ __aicore__ inline void FwdHCpFp32(const FwdHKernelArgs &args)
     // The first pass computes the real S_1, including the user's initial state.
     local.finalState = segment == 0 ? mem.seed + mem.headsBytes
         : mem.b + segment * mem.headsBytes;
-    if (segment + 1 < segments) {
-        // Only segment zero keeps the B pass's public v_new.
-        if (segment == 0) {
-            FwdHCpPass<GateT, CpPolicy, STATE_V_FIRST>(local, unit);
-        } else {
-            FwdHCpPass<GateT, CpPolicy, STATE_V_FIRST, false>(local, unit);
-        }
-    }
-    local.tiling.useInitialState = true;
-    local.initialState = mem.identity;
-    local.finalState = mem.a + segment * mem.headsBytes;
-    local.u = mem.zero;
-    local.tiling.cpZeroU = true;
-    // A_0 is unnecessary: the first pass already computed the true S_1.
-    if (segment > 0 && segment + 1 < segments) {
+    if (segment == 0) {
+        FwdHCpPass<GateT, CpPolicy, STATE_V_FIRST>(local, unit);
+    } else {
+        // Only internal segments need both B and M. Replay publishes their v_new.
+        FwdHCpPass<GateT, CpPolicy, STATE_V_FIRST, false>(local, unit);
+        local.tiling.useInitialState = true;
+        local.initialState = mem.identity;
+        local.finalState = mem.a + segment * mem.headsBytes;
+        local.u = mem.zero;
+        local.tiling.cpZeroU = true;
         FwdHCpPass<GateT, CpPolicy, STATE_V_FIRST, false>(local, unit);
     }
     // Each block owns disjoint summary outputs. Publish them and S_1 together.

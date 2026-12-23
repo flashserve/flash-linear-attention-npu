@@ -245,14 +245,15 @@ private:
             const float alpha = alpha_.GetValue(0);
             Fence<AscendC::HardEvent::S_V>();
             AscendC::Muls(state_, state_, alpha, HALF);
+            AscendC::PipeBarrier<PIPE_V>();
         } else if constexpr (VK) {
             const AscendC::BinaryRepeatParams repeat{1, 1, 1, 16, 16, 0};
             AscendC::Mul(state_, state_, gate_, uint64_t{64}, DIM / 2, repeat);
             AscendC::Mul(state_[64], state_[64], gate_[64], uint64_t{64}, DIM / 2, repeat);
+            AscendC::PipeBarrier<PIPE_V>();
         } else {
             ScaleRows(state_, sub * (DIM / 2), DIM / 2);
         }
-        AscendC::PipeBarrier<PIPE_V>();
         AscendC::Add(state_, state_, data_, HALF);
     }
 

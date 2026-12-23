@@ -248,24 +248,27 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     uint64_t cpMinChunks = 0;
     processor.Process(plainTiling, blockDim, workspaceSize, &cpMinChunks);
 
-    // T16：dense 且总 head 任务数（batch × vNumHead）≤ 2×blockDim 时选 1（每
-    // AIV 单 head 链，单 slot 大缓冲布局）；超限则 slot1 链缓冲与大缓冲重叠，走 T8。
-    const bool cpArch22 = plainTiling.cpSegments >= 3;
-    const bool denseT16Eligible = !cpArch22 && !plainTiling.isVariedLen &&
+    const bool cpArch22 = tilingCtx.cpEligible && plainTiling.cpSegments >= CHUNK_FWD_H_A2_CP_MIN_SEGMENTS;
+    // 普通扫描仅在定长且每个 AIV 最多处理一个 head 时使用 T16。
+    const bool denseT16Eligible = !plainTiling.isVariedLen &&
         plainTiling.batch * plainTiling.vNumHead <= 2 * static_cast<int64_t>(blockDim) &&
         plainTiling.seqlen > 0 &&
         ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201;
 
+    // CP 始终保存内部段状态，仅 FP32 路径使用 T16。公开末态仍由 tiling.storeFinalState 控制。
+    const bool storeScanState = cpArch22 || storeFinalState;
+    const bool useT16 = cpArch22 ? tilingCtx.cpStateFp32 : denseT16Eligible;
     using namespace GDN;
     const uint64_t tilingKey = GET_TPL_TILING_KEY(
         gateDtypeToken,
-        static_cast<uint64_t>(cpArch22 ? 0 : logicalVDim),
+        static_cast<uint64_t>(logicalVDim),
         static_cast<uint64_t>(useGk ? 1 : 0),
         static_cast<uint64_t>(useExp2 ? 1 : 0),
         static_cast<uint64_t>(stateDtypeToken == CHUNK_FWD_H_TPL_FP32 ? 1 : 0),
         static_cast<uint64_t>(stateVFirst ? 1 : 0),
-        static_cast<uint64_t>(!cpArch22 && storeFinalState ? 1 : 0),
-        static_cast<uint64_t>(denseT16Eligible ? 1 : 0));
+        static_cast<uint64_t>(storeScanState),
+        static_cast<uint64_t>(useT16),
+        static_cast<uint64_t>(cpArch22));
     context->SetTilingKey(tilingKey);
     OP_LOGD(context->GetNodeName(), "tilingKey: %lu", static_cast<unsigned long>(tilingKey));
 

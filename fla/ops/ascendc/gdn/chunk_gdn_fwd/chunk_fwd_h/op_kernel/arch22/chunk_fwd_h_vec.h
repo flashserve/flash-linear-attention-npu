@@ -521,42 +521,26 @@ private:
         } else {
             AscendC::Cast(cpCalc_, cpU_, AscendC::RoundMode::CAST_NONE, elements);
         }
-        AscendC::PipeBarrier<PIPE_V>();
         if constexpr (HAS_P) {
+            AscendC::PipeBarrier<PIPE_V>();
             AscendC::Sub(cpCalc_, cpCalc_, cpD_, elements);
         }
         AscendC::PipeBarrier<PIPE_V>();
         if constexpr (STORE_V_NEW) {
             AscendC::Cast(cpU_, cpCalc_, AscendC::RoundMode::CAST_RINT, elements);
         }
-        if (chunk.validTokens == FWD_H_CHUNK) {
-            static_assert(FWD_H_CHUNK == 64 && FWD_H_V == 128,
-                          "CP gate strides require a 64x128 token matrix");
-            // One 32B block per row; each Mul reuses it for eight data blocks.
-            AscendC::Brcb(cast_[slot], gateFp32_[slot], tokenRows / 8, {1, 8});
-            AscendC::PipeBarrier<PIPE_V>();
-            const AscendC::BinaryRepeatParams gateRepeat{1, 1, 0, 16, 16, 1};
-            AscendC::Mul(cpCalc_, cpCalc_, cast_[slot], uint64_t{64}, tokenRows, gateRepeat);
-            AscendC::Mul(cpCalc_[64], cpCalc_[64], cast_[slot], uint64_t{64}, tokenRows, gateRepeat);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Cast(cpRight_, cpCalc_, AscendC::RoundMode::CAST_RINT, elements);
-            AscendC::PipeBarrier<PIPE_V>();
-        } else {
-            for (uint32_t row = 0; row < tokenRows; row += TILE_ROWS) {
-                const uint32_t rows = TileRows(tokenRows - row);
-                const uint32_t offset = row * FWD_H_V;
-                uint32_t dstShape[2] = {rows, FWD_H_V};
-                uint32_t srcShape[2] = {rows, 1};
-                AscendC::Broadcast<float, 2, 1>(cast_[slot], gateFp32_[slot][row],
-                                                dstShape, srcShape, share_[slot]);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Mul(cpCalc_[offset], cpCalc_[offset], cast_[slot], rows * FWD_H_V);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Cast(cpRight_[offset], cpCalc_[offset], AscendC::RoundMode::CAST_RINT,
-                              rows * FWD_H_V);
-                AscendC::PipeBarrier<PIPE_V>();
-            }
-        }
+        // FwdHCpPass enables bulk S1 only for segments with full chunks.
+        static_assert(FWD_H_CHUNK == 64 && FWD_H_V == 128,
+                      "CP gate strides require a 64x128 token matrix");
+        // One 32B block per row; each Mul reuses it for eight data blocks.
+        AscendC::Brcb(cast_[slot], gateFp32_[slot], tokenRows / 8, {1, 8});
+        AscendC::PipeBarrier<PIPE_V>();
+        const AscendC::BinaryRepeatParams gateRepeat{1, 1, 0, 16, 16, 1};
+        AscendC::Mul(cpCalc_, cpCalc_, cast_[slot], uint64_t{64}, tokenRows, gateRepeat);
+        AscendC::Mul(cpCalc_[64], cpCalc_[64], cast_[slot], uint64_t{64}, tokenRows, gateRepeat);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Cast(cpRight_, cpCalc_, AscendC::RoundMode::CAST_RINT, elements);
+        AscendC::PipeBarrier<PIPE_V>();
 
         // H0 uses the now-dead P area, separate from v_new/right MTE3 sources.
         const bool writeZeroH = chunk.first && args_.tiling.useInitialState == 0;
@@ -1099,16 +1083,12 @@ private:
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(IoReadyEvent(slot, 0));
 
         constexpr uint32_t halfElements = FWD_H_K * FWD_H_V / 2;
-        for (uint32_t offset = 0; offset < FWD_H_K * FWD_H_V; offset += halfElements) {
-            AscendC::Adds(cpD_[offset], cpD_[offset], 0.0f, halfElements);
-        }
-        AscendC::PipeBarrier<PIPE_V>();
         if (!(chunk.first && args_.tiling.useInitialState == 0)) {
             for (uint32_t offset = 0; offset < FWD_H_K * FWD_H_V; offset += halfElements) {
                 AscendC::Axpy(cpD_[offset], stateFp32_[slot][offset], alphaValue, halfElements);
             }
+            AscendC::PipeBarrier<PIPE_V>();
         }
-        AscendC::PipeBarrier<PIPE_V>();
         for (uint32_t offset = 0; offset < FWD_H_K * FWD_H_V; offset += halfElements) {
             AscendC::Adds(stateFp32_[slot][offset], cpD_[offset], 0.0f, halfElements);
             if constexpr (WRITE_H) {
