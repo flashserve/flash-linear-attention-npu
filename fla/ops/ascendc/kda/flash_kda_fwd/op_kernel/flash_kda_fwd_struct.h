@@ -76,7 +76,9 @@ constexpr uint32_t kWsKbgOff = 52 * kKiB;         // [32, 128] BF16 =  8 KiB
 constexpr uint32_t kWsVbOff = 60 * kKiB;          // [32, 128] BF16 =  8 KiB
 constexpr uint32_t kWsScoreF32Off = 68 * kKiB;    // [64,  32] FP32 =  8 KiB (rows 0..31 Aqk, rows 32..63 AkkRaw)
 constexpr uint32_t kWsAqkBf16Off = 76 * kKiB;     // [32,  32] BF16 =  2 KiB
-constexpr uint32_t kWsAkkBf16Off = 78 * kKiB;     // [32,  32] BF16 =  2 KiB (exact FP32-solved Akk = (I+L)^{-1})
+constexpr uint32_t kWsAkkBf16Off = 78 * kKiB;     // [32,  32] BF16 =  2 KiB (M if invMode==1, else exact FP32 Akk_inv)
+constexpr uint32_t kWsP1Bf16Off = 80 * kKiB;      // [32,  32] BF16 =  2 KiB (SaveKey=0: P1 = I + M for AIC C_Inv)
+constexpr uint32_t kWsInvModeOff = 82 * kKiB;     // 32B aligned uint32 (SaveKey=0: 1=AIC C_Inv, 0=AIV FP32 exact)
 constexpr uint32_t kWsWBf16Off = 80 * kKiB;       // [32, 128] BF16 =  8 KiB (SaveKey=1 only)
 constexpr uint32_t kWsUF32Off = 88 * kKiB;        // [32, 128] FP32 = 16 KiB (SaveKey=1)
 constexpr uint32_t kWsWhF32Off = 104 * kKiB;      // [32, 128] FP32 = 16 KiB (SaveKey=1)
@@ -88,7 +90,8 @@ constexpr uint32_t kWsHBf16Off = 224 * kKiB;      // [128,128] BF16 = 32 KiB
 constexpr uint32_t kWsSlotBytes = 256 * kKiB;     // 262,144 B per slot (512B aligned)
 constexpr uint32_t kBatchW = 5U;                  // 5-slot ring per stream for zero-wait 4-chunk lookahead
 constexpr uint32_t kBatchMask = 3U;               // 4-slot mask for SaveKey=1 / short-seq fallback loops (< kBatchW)
-constexpr uint32_t kWsCoreBytes = 2U * kBatchW * kWsSlotBytes;
+constexpr uint32_t kWsEye16Off = 2U * kBatchW * kWsSlotBytes; // 512 B per-core BF16 I_16 constant for AIC C_Inv
+constexpr uint32_t kWsCoreBytes = kWsEye16Off + 512U;
 static_assert(kWsHBf16Off + 32U * kKiB == kWsSlotBytes);
 static_assert(kWsSlotBytes % 512U == 0U);
 static_assert(kWsCoreBytes % 512U == 0U);

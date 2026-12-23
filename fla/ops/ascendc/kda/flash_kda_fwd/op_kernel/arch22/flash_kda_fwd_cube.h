@@ -159,6 +159,20 @@ public:
         l0a_ = l0aBuf_.Get<bfloat16_t>();
         l0b_ = l0bBuf_.Get<bfloat16_t>();
         l0c_ = l0cBuf_.Get<float>();
+        eyeLoaded_ = false;
+        preInvMask_ = 0U;
+    }
+
+    __aicore__ inline void EnsureEye16Loaded(GM_ADDR coreBase)
+    {
+        if (__builtin_expect(!eyeLoaded_, false)) {
+            auto l1Eye = l1_[240 * kKiB / 2]; // 512 B (I_16 NZ == ND)
+            AscendC::GlobalTensor<bfloat16_t> gEye;
+            gEye.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(coreBase + kWsEye16Off));
+            CopyGmToL1Nz<16, 16>(l1Eye, gEye, 16U);
+            SyncCube<AscendC::HardEvent::MTE2_MTE1>();
+            eyeLoaded_ = true;
+        }
     }
 
     // S1 (GateKey == 0): Fused 64x32x128 Score GEMM for 1 or 2 streams with 2-deep MTE2 overlap.
@@ -334,9 +348,206 @@ public:
         StoreNd<float>(scoreOut[1024U + 16U * 32U], l0c_[29952U], fix16);
     }
 
-    // RunPreFwdH_Preloaded: consumes MTE2-preloaded bank (EVENT_ID0=Akk, EVENT_ID2=Kbg/Vb, EVENT_ID6=Qg/Kg/Aqk).
-    // Akk is already exact FP32-solved BF16 (I+L)^{-1} from AIV! Waits ONLY for EVENT_ID2 (gDh0/gDh1) on FIX_M,
-    // NOT for gAttn0/1 or S1 (which live in disjoint L0C [8192..12288) and [24576..32768))!
+    // Adaptive L1-closed 4-stage 32x32 Euler inversion: P8 = (I+M)(I+M^2)(I+M^4)(I+M^8)
+    // Triggered ONLY for streams with ||M||_inf <= 0.50F (mathematically guarantees ||(I-M)^{-1} - P8||_inf <= 3.05e-5
+    // << BF16 ULP 3.9e-3!). Streams with invMask bit == 0 already hold exact FP32 Akk_inv in l1Akk.
+    __aicore__ __attribute__((noinline)) void InvertAkk32InPlace(uint32_t numS, uint32_t bank, uint32_t invMask,
+                                                                 bool skipFixM = false)
+    {
+        if (__builtin_expect(invMask == 0U, false)) {
+            return;
+        }
+        const uint32_t bankOff = bank * (256U * kKiB / 2U);
+        constexpr uint32_t kCStage1 = 12288U;
+        constexpr uint32_t kCPing = 0U;
+        constexpr uint32_t kCPong = 4096U;
+
+        auto l1Eye = l1_[240 * kKiB / 2];
+        auto l1P1Base = l1_[(240 * kKiB + 512U) / 2];
+        auto l1M2 = l1_[216 * kKiB / 2];
+        auto l1P2 = l1_[220 * kKiB / 2];
+        auto l1M4 = l1_[224 * kKiB / 2];
+        auto l1P4 = l1_[228 * kKiB / 2];
+        auto l1M8 = l1_[232 * kKiB / 2];
+        auto l1Zero = l1_[bankOff + (32 * kKiB / 2) + 512U];
+
+        AscendC::LoadData2DParams ldA1{};
+        ldA1.repeatTimes = 1;
+        ldA1.srcStride = 1;
+        ldA1.dstGap = 0;
+        ldA1.ifTranspose = false;
+
+        AscendC::LoadData2DParams ldA2{};
+        ldA2.repeatTimes = 2;
+        ldA2.srcStride = 2;
+        ldA2.dstGap = 0;
+        ldA2.ifTranspose = false;
+
+        AscendC::MmadParams mm32{};
+        mm32.m = 32;
+        mm32.n = 32;
+        mm32.k = 32;
+        mm32.cmatrixInitVal = true;
+
+        AscendC::MmadParams mm32k64{};
+        mm32k64.m = 32;
+        mm32k64.n = 32;
+        mm32k64.k = 64;
+        mm32k64.cmatrixInitVal = true;
+
+        auto fixNz32 = AscendC::FixpipeParamsV220(32, 32, 32, 32, false);
+        fixNz32.quantPre = QuantMode_t::F322BF16;
+
+        // Stage 1: M2 = M @ M (disjoint l0c_[12288..14336) -> zero FIX_M stall!)
+        SyncCube<AscendC::HardEvent::M_MTE1>();
+        for (uint32_t s = 0; s < numS; ++s) {
+            if ((invMask & (1U << s)) == 0U) {
+                continue;
+            }
+            auto l1Ms = l1_[bankOff + s * (84 * kKiB / 2) + (32 * kKiB / 2)];
+            LoadL0A_NoTrans<32, 32>(l0a_[s * 1024U], l1Ms);
+            LoadL0B_NoTrans<32, 32>(l0b_[s * 1024U], l1Ms);
+        }
+        SyncCube<AscendC::HardEvent::MTE1_M>();
+        if (!skipFixM) {
+            SyncCube<AscendC::HardEvent::FIX_M>();
+        }
+        for (uint32_t s = 0; s < numS; ++s) {
+            if ((invMask & (1U << s)) == 0U) {
+                continue;
+            }
+            IssueMad(l0c_[kCStage1 + s * 1024U], l0a_[s * 1024U], l0b_[s * 1024U], mm32);
+        }
+        SyncCube<AscendC::HardEvent::M_FIX>();
+        for (uint32_t s = 0; s < numS; ++s) {
+            if ((invMask & (1U << s)) == 0U) {
+                continue;
+            }
+            StoreNz(l1M2[s * 1024U], l0c_[kCStage1 + s * 1024U], fixNz32);
+        }
+
+        // Stage 2: P2 = [I32, M2] @ [P1; P1] AND M4 = M2 @ M2 (l0c_[0..4096))
+        SyncCube<AscendC::HardEvent::FIX_MTE1>();
+        SyncCube<AscendC::HardEvent::M_MTE1>();
+        for (uint32_t s = 0; s < numS; ++s) {
+            if ((invMask & (1U << s)) == 0U) {
+                continue;
+            }
+            auto l1P1s = l1P1Base[s * 1024U];
+            auto l1M2s = l1M2[s * 1024U];
+            const uint32_t aOff = s * 3072U;
+            AscendC::LoadData(l0a_[aOff + 0U], l1Eye, ldA1);
+            AscendC::LoadData(l0a_[aOff + 256U], l1Zero, ldA1);
+            AscendC::LoadData(l0a_[aOff + 512U], l1M2s[0U], ldA2);
+            AscendC::LoadData(l0a_[aOff + 1024U], l1Zero, ldA1);
+            AscendC::LoadData(l0a_[aOff + 1280U], l1Eye, ldA1);
+            AscendC::LoadData(l0a_[aOff + 1536U], l1M2s[256U], ldA2);
+            LoadL0B_NoTrans<32, 32>(l0b_[aOff + 0U], l1P1s);
+            LoadL0B_NoTrans<32, 32>(l0b_[aOff + 1024U], l1P1s);
+            LoadL0A_NoTrans<32, 32>(l0a_[aOff + 2048U], l1M2s);
+            LoadL0B_NoTrans<32, 32>(l0b_[aOff + 2048U], l1M2s);
+        }
+        SyncCube<AscendC::HardEvent::MTE1_M>();
+        if (skipFixM) {
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID2);
+        }
+        for (uint32_t s = 0; s < numS; ++s) {
+            if ((invMask & (1U << s)) == 0U) {
+                continue;
+            }
+            const uint32_t aOff = s * 3072U;
+            IssueMad(l0c_[kCPing + s * 2048U], l0a_[aOff], l0b_[aOff], mm32k64);
+            IssueMad(l0c_[kCPing + s * 2048U + 1024U], l0a_[aOff + 2048U], l0b_[aOff + 2048U], mm32);
+        }
+        SyncCube<AscendC::HardEvent::M_FIX>();
+        for (uint32_t s = 0; s < numS; ++s) {
+            if ((invMask & (1U << s)) == 0U) {
+                continue;
+            }
+            StoreNz(l1P2[s * 1024U], l0c_[kCPing + s * 2048U], fixNz32);
+            StoreNz(l1M4[s * 1024U], l0c_[kCPing + s * 2048U + 1024U], fixNz32);
+        }
+
+        // Stage 3: P4 = [I32, M4] @ [P2; P2] AND M8 = M4 @ M4 (l0c_[4096..8192))
+        SyncCube<AscendC::HardEvent::FIX_MTE1>();
+        SyncCube<AscendC::HardEvent::M_MTE1>();
+        for (uint32_t s = 0; s < numS; ++s) {
+            if ((invMask & (1U << s)) == 0U) {
+                continue;
+            }
+            auto l1P2s = l1P2[s * 1024U];
+            auto l1M4s = l1M4[s * 1024U];
+            const uint32_t aOff = s * 3072U;
+            AscendC::LoadData(l0a_[aOff + 0U], l1Eye, ldA1);
+            AscendC::LoadData(l0a_[aOff + 256U], l1Zero, ldA1);
+            AscendC::LoadData(l0a_[aOff + 512U], l1M4s[0U], ldA2);
+            AscendC::LoadData(l0a_[aOff + 1024U], l1Zero, ldA1);
+            AscendC::LoadData(l0a_[aOff + 1280U], l1Eye, ldA1);
+            AscendC::LoadData(l0a_[aOff + 1536U], l1M4s[256U], ldA2);
+            LoadL0B_NoTrans<32, 32>(l0b_[aOff + 0U], l1P2s);
+            LoadL0B_NoTrans<32, 32>(l0b_[aOff + 1024U], l1P2s);
+            LoadL0A_NoTrans<32, 32>(l0a_[aOff + 2048U], l1M4s);
+            LoadL0B_NoTrans<32, 32>(l0b_[aOff + 2048U], l1M4s);
+        }
+        SyncCube<AscendC::HardEvent::MTE1_M>();
+        for (uint32_t s = 0; s < numS; ++s) {
+            if ((invMask & (1U << s)) == 0U) {
+                continue;
+            }
+            const uint32_t aOff = s * 3072U;
+            IssueMad(l0c_[kCPong + s * 2048U], l0a_[aOff], l0b_[aOff], mm32k64);
+            IssueMad(l0c_[kCPong + s * 2048U + 1024U], l0a_[aOff + 2048U], l0b_[aOff + 2048U], mm32);
+        }
+        SyncCube<AscendC::HardEvent::M_FIX>();
+        for (uint32_t s = 0; s < numS; ++s) {
+            if ((invMask & (1U << s)) == 0U) {
+                continue;
+            }
+            StoreNz(l1P4[s * 1024U], l0c_[kCPong + s * 2048U], fixNz32);
+            StoreNz(l1M8[s * 1024U], l0c_[kCPong + s * 2048U + 1024U], fixNz32);
+        }
+
+        // Stage 4 (FINAL): P8 = [I32, M8] @ [P4; P4] -> l1Akk[s]! (M^16 <= 1.5e-5 << BF16 ULP!)
+        SyncCube<AscendC::HardEvent::FIX_MTE1>();
+        SyncCube<AscendC::HardEvent::M_MTE1>();
+        for (uint32_t s = 0; s < numS; ++s) {
+            if ((invMask & (1U << s)) == 0U) {
+                continue;
+            }
+            auto l1P4s = l1P4[s * 1024U];
+            auto l1M8s = l1M8[s * 1024U];
+            const uint32_t aOff = s * 2048U;
+            AscendC::LoadData(l0a_[aOff + 0U], l1Eye, ldA1);
+            AscendC::LoadData(l0a_[aOff + 256U], l1Zero, ldA1);
+            AscendC::LoadData(l0a_[aOff + 512U], l1M8s[0U], ldA2);
+            AscendC::LoadData(l0a_[aOff + 1024U], l1Zero, ldA1);
+            AscendC::LoadData(l0a_[aOff + 1280U], l1Eye, ldA1);
+            AscendC::LoadData(l0a_[aOff + 1536U], l1M8s[256U], ldA2);
+            LoadL0B_NoTrans<32, 32>(l0b_[aOff + 0U], l1P4s);
+            LoadL0B_NoTrans<32, 32>(l0b_[aOff + 1024U], l1P4s);
+        }
+        SyncCube<AscendC::HardEvent::MTE1_M>();
+        for (uint32_t s = 0; s < numS; ++s) {
+            if ((invMask & (1U << s)) == 0U) {
+                continue;
+            }
+            const uint32_t aOff = s * 2048U;
+            IssueMad(l0c_[kCPing + s * 1024U], l0a_[aOff], l0b_[aOff], mm32k64);
+        }
+        SyncCube<AscendC::HardEvent::M_FIX>();
+        for (uint32_t s = 0; s < numS; ++s) {
+            if ((invMask & (1U << s)) == 0U) {
+                continue;
+            }
+            auto l1AkkS = l1_[bankOff + s * (84 * kKiB / 2) + (32 * kKiB / 2)];
+            StoreNz(l1AkkS, l0c_[kCPing + s * 1024U], fixNz32);
+        }
+        SyncCube<AscendC::HardEvent::FIX_MTE1>();
+    }
+
+    // RunPreFwdH_Preloaded: consumes MTE2-preloaded bank (EVENT_ID0=Akk/P1, EVENT_ID2=Kbg/Vb, EVENT_ID6=Qg/Kg/Aqk).
+    // Runs adaptive L1-closed 4-stage C_Inv for streams with preInvMask_ bit set (||M||_inf <= 0.50); skips for
+    // FP32-exact!
     __aicore__ inline void RunPreFwdH_Preloaded(uint32_t bank, bool isDual)
     {
         const uint32_t numS = isDual ? 2U : 1U;
@@ -352,8 +563,12 @@ public:
         fixNz32x128.quantPre = QuantMode_t::F322BF16;
 
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
+        if (__builtin_expect(preInvMask_ != 0U, true)) {
+            InvertAkk32InPlace(numS, bank, preInvMask_, true);
+        } else {
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID2);
+        }
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID2);
-        AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID2);
         for (uint32_t s = 0; s < numS; ++s) {
             const uint32_t l1Base = bankOff + s * (84 * kKiB / 2);
             auto l1Akk = l1_[l1Base + 32 * kKiB / 2];
@@ -376,24 +591,44 @@ public:
     }
 
     // SaveKey == 0 Phase A (H-independent! Runs BEFORE WaitFlag(HReady)):
-    //   1. Loads exact FP32-solved Akk, Kbg, Vb, Qg, Kg, Aqk for both streams into L1 [0, 168) KiB
-    //   2. Computes w[0,1] -> l1W[0,1] (in L1 NZ) and u[0,1] -> l0c_[16384], l0c_[20480] (KEPT LIVE IN L0C!)
-    __aicore__ inline void RunPreFwdH(GM_ADDR slot0, GM_ADDR slot1, bool isDual)
+    //   1. Loads Akk/M (+ P1 if invMode==1), Kbg, Vb, Qg, Kg, Aqk for both streams into L1 [0, 168) KiB
+    //   2. Runs adaptive L1-closed C_Inv (if invMode==1) + computes w[0,1] -> L1 NZ and u[0,1] -> L0C!
+    __aicore__ __attribute__((noinline)) void RunPreFwdH(GM_ADDR coreBase, GM_ADDR slot0, GM_ADDR slot1, bool isDual)
     {
+        EnsureEye16Loaded(coreBase);
         const uint32_t numS = isDual ? 2U : 1U;
         GM_ADDR slots[2] = {slot0, slot1};
+        uint32_t invMask = 0U;
+        for (uint32_t s = 0; s < numS; ++s) {
+            if (AscendC::ReadGmByPassDCache<uint32_t>(reinterpret_cast<__gm__ uint32_t *>(slots[s] + kWsInvModeOff)) !=
+                0U) {
+                invMask |= (1U << s);
+            }
+        }
 
         SyncCube<AscendC::HardEvent::MTE1_MTE2>();
+        auto l1P1Base = l1_[(240 * kKiB + 512U) / 2];
         for (uint32_t s = 0; s < numS; ++s) {
             const uint32_t l1Base = s * (84 * kKiB / 2);
             auto l1Akk = l1_[l1Base + 32 * kKiB / 2];
+            AscendC::GlobalTensor<bfloat16_t> gAkk;
+            gAkk.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsAkkBf16Off));
+            CopyGmToL1Nz<32, 32>(l1Akk, gAkk, kChunk);
+            if ((invMask & (1U << s)) != 0U) {
+                AscendC::GlobalTensor<bfloat16_t> gP1;
+                gP1.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsP1Bf16Off));
+                CopyGmToL1Nz<32, 32>(l1P1Base[s * 1024U], gP1, kChunk);
+            }
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
+
+        for (uint32_t s = 0; s < numS; ++s) {
+            const uint32_t l1Base = s * (84 * kKiB / 2);
             auto l1Kbg = l1_[l1Base + 36 * kKiB / 2];
             auto l1Vb = l1_[l1Base + 44 * kKiB / 2];
-            AscendC::GlobalTensor<bfloat16_t> gAkk, gKbg, gVb;
-            gAkk.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsAkkBf16Off));
+            AscendC::GlobalTensor<bfloat16_t> gKbg, gVb;
             gKbg.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsKbgOff));
             gVb.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsVbOff));
-            CopyGmToL1Nz<32, 32>(l1Akk, gAkk, kChunk);
             CopyGmToL1Nz<32, 128>(l1Kbg, gKbg, kHeadDim);
             CopyGmToL1Nz<32, 128>(l1Vb, gVb, kHeadDim);
         }
@@ -425,8 +660,13 @@ public:
         auto fixNz32x128 = AscendC::FixpipeParamsV220(128, 32, 32, 32, false);
         fixNz32x128.quantPre = QuantMode_t::F322BF16;
 
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
+        if (invMask != 0U) {
+            InvertAkk32InPlace(numS, 0U, invMask, false);
+        } else {
+            SyncCube<AscendC::HardEvent::FIX_M>();
+        }
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID2);
-        SyncCube<AscendC::HardEvent::FIX_M>();
         for (uint32_t s = 0; s < numS; ++s) {
             const uint32_t l1Base = s * (84 * kKiB / 2);
             auto l1Akk = l1_[l1Base + 32 * kKiB / 2];
@@ -488,13 +728,25 @@ public:
             const uint32_t numS = preDual ? 2U : 1U;
             const uint32_t bankOff = nxtBank * (256U * kKiB / 2U);
             GM_ADDR slots[2] = {preSlot0, preSlot1};
+            uint32_t invMask = 0U;
+            auto l1P1Base = l1_[(240 * kKiB + 512U) / 2];
             for (uint32_t s = 0; s < numS; ++s) {
+                if (AscendC::ReadGmByPassDCache<uint32_t>(
+                        reinterpret_cast<__gm__ uint32_t *>(slots[s] + kWsInvModeOff)) != 0U) {
+                    invMask |= (1U << s);
+                }
                 const uint32_t l1Base = bankOff + s * (84 * kKiB / 2);
                 auto l1Akk = l1_[l1Base + 32 * kKiB / 2];
                 AscendC::GlobalTensor<bfloat16_t> gAkk;
                 gAkk.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsAkkBf16Off));
                 CopyGmToL1Nz<32, 32>(l1Akk, gAkk, kChunk);
+                if ((invMask & (1U << s)) != 0U) {
+                    AscendC::GlobalTensor<bfloat16_t> gP1;
+                    gP1.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(slots[s] + kWsP1Bf16Off));
+                    CopyGmToL1Nz<32, 32>(l1P1Base[s * 1024U], gP1, kChunk);
+                }
             }
+            preInvMask_ = invMask;
             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
             for (uint32_t s = 0; s < numS; ++s) {
                 const uint32_t l1Base = bankOff + s * (84 * kKiB / 2);
@@ -950,6 +1202,8 @@ private:
     AscendC::TBuf<AscendC::TPosition::CO1> l0cBuf_;
     AscendC::LocalTensor<bfloat16_t> l1_, l0a_, l0b_;
     AscendC::LocalTensor<float> l0c_;
+    bool eyeLoaded_ = false;
+    uint32_t preInvMask_ = 0U;
 };
 
 } // namespace FlashKdaFwdArch22

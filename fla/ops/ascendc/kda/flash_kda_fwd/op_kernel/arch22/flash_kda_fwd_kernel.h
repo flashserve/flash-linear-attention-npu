@@ -5,8 +5,8 @@
  * FlashKdaFwd Chunk-32 lookahead sliding pipeline (Atlas A2/A3, DAV_2201):
  *   - 5-slot ring per stream (kBatchW = 5) decouples S0/S1/S2 from PreFwdH/FwdH_Core/S6 with
  *     zero cross-core wait in steady state and Inter-Task Pipeline Linking across Dual-Stream tasks:
- *       AIV: S0(c+4) + fused S2(c+2) [unconditional FP32 32x32 forward-sub inv] -> S6(c)
- *       AIC: FwdH_Core(c) [deferred strided gAttn] -> S1(c+3) -> PreFwdH(c+1) -> gAttn(c)
+ *       AIV: S0(c+4) + fused ||M||_inf-gated S2(c+2) -> 2-tile antipodal-BG2 S6(c)
+ *       AIC: FwdH_Core(c) [deferred strided gAttn] -> S1(c+3) -> PreFwdH(c+1) [adaptive C_Inv + w/u] -> gAttn(c)
  */
 #pragma once
 #include "../flash_kda_fwd_struct.h"
@@ -99,7 +99,7 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                     AscendC::CrossCoreSetFlag<2, PIPE_FIX>(kFlagP1S1);
                 }
                 AscendC::CrossCoreWaitFlag(kFlagP1S2);
-                cube.RunPreFwdH(SlotPtr10(coreBase, 0U, 0U), SlotPtr10(coreBase, 0U, 0U), false);
+                cube.RunPreFwdH(coreBase, SlotPtr10(coreBase, 0U, 0U), SlotPtr10(coreBase, 0U, 0U), false);
 
                 uint64_t tokBaseOff = seqBaseOff + uint64_t(tokStart) * hvStrideElems;
                 const uint64_t chunkOffStep = uint64_t(kChunk) * hvStrideElems;
@@ -176,7 +176,7 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                 AscendC::CrossCoreSetFlag<2, PIPE_FIX>(kFlagP1S1);
 
                 AscendC::CrossCoreWaitFlag(kFlagP1S2);
-                cube.RunPreFwdH(SlotPtr8(coreBase, 0U), SlotPtr8(coreBase, 0U), false);
+                cube.RunPreFwdH(coreBase, SlotPtr8(coreBase, 0U), SlotPtr8(coreBase, 0U), false);
 
                 uint64_t tokBaseOff = seqBaseOff + uint64_t(tokStart) * hvStrideElems;
                 const uint64_t chunkOffStep = uint64_t(kChunk) * hvStrideElems;
@@ -217,7 +217,7 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                     if (hasNextPair) {
                         const uint32_t nc0 = (p + 1U) * 2U;
                         AscendC::CrossCoreWaitFlag(kFlagP1S2);
-                        cube.RunPreFwdH(SlotPtr8(coreBase, nc0), SlotPtr8(coreBase, nc0), false);
+                        cube.RunPreFwdH(coreBase, SlotPtr8(coreBase, nc0), SlotPtr8(coreBase, nc0), false);
                     }
                     if (hasNext2Pair) {
                         const uint32_t n2c0 = (p + 2U) * 2U;
@@ -257,7 +257,7 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                         AscendC::CrossCoreSetFlag<2, PIPE_FIX>(kFlagP1S1);
                     }
                     AscendC::CrossCoreWaitFlag(kFlagP1S2);
-                    cube.RunPreFwdH(SlotPtr(coreBase, 0U, 0U), SlotPtr(coreBase, 1U, 0U), isDual);
+                    cube.RunPreFwdH(coreBase, SlotPtr(coreBase, 0U, 0U), SlotPtr(coreBase, 1U, 0U), isDual);
                 }
 
                 uint64_t tokBaseOff = seqBaseOff + uint64_t(tokStart) * hvStrideElems;
@@ -276,24 +276,20 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                     GM_ADDR preSlot0 = hasNext ? SlotPtr(coreBase, 0U, aicNxt) : cur0;
                     GM_ADDR preSlot1 = hasNext ? SlotPtr(coreBase, 1U, aicNxt) : cur1;
 
-                    if (c > 0U) {
-                        AscendC::CrossCoreWaitFlag(kFlagP2HReady);
-                    }
                     const uint64_t attnOff0 = tokBaseOff + uint64_t(hv0) * kHeadDim;
                     const uint64_t attnOff1 = isDual ? (tokBaseOff + uint64_t(hv1) * kHeadDim) : attnOff0;
                     const bool zeroH = (c == 0U && t.hasInitialState == 0U);
-                    // Double-buffered L1 + Deferred strided gAttn0/1 Fixpipe AFTER PreFwdH_Preloaded!
+                    if (c > 0U) {
+                        AscendC::CrossCoreWaitFlag(kFlagP2HReady);
+                    }
                     cube.RunFwdH_Core(cur0, cur1, attnOut, attnOff0, attnOff1, validM, hvStrideElems, isDual,
                                       kFlagP2DeltaReady, zeroH, bank, true, hasNext3, s1Slot0, s1Slot1, hasNext,
-                                      preSlot0, preSlot1, true, -1, isDual, (c > 0U), kFlagP2Delta1Ready, hasNext,
-                                      (c > 0U));
-
-                    // S1(c+3) uses preloaded L1 [168..216) & free l0c_[8192..12288)
+                                      preSlot0, preSlot1, true, -1, isDual, (isDual && c > 0U), kFlagP2Delta1Ready,
+                                      hasNext, (c > 0U));
                     if (hasNext3) {
                         cube.RunS1_Fused32_Preloaded(s1Slot0, s1Slot1, isDual);
                         AscendC::CrossCoreSetFlag<2, PIPE_FIX>(kFlagP1S1);
                     }
-                    // PreFwdH(c+1) runs without waiting for strided gAttn0/1 in PIPE_FIX FIFO!
                     if (hasNext) {
                         cube.RunPreFwdH_Preloaded(bank ^ 1U, isDual);
                         cube.EmitDeferredAttn(attnOut, attnOff0, attnOff1, validM, hvStrideElems, isDual, !isLastChunk);
@@ -325,7 +321,7 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
         }
         if constexpr (SaveKey == 0) {
             AscendC::CrossCoreWaitFlag(kFlagP1S2);
-            cube.RunPreFwdH(SlotPtr(coreBase, 0U, 0U), SlotPtr(coreBase, 1U, 0U), isDual);
+            cube.RunPreFwdH(coreBase, SlotPtr(coreBase, 0U, 0U), SlotPtr(coreBase, 1U, 0U), isDual);
         }
 
         // Steady-state 2-chunk lookahead loop:
@@ -355,7 +351,7 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                                   kFlagP2DeltaReady, zeroH);
                 if (hasNext) {
                     AscendC::CrossCoreWaitFlag(kFlagP1S2);
-                    cube.RunPreFwdH(SlotPtr(coreBase, 0U, nxt), SlotPtr(coreBase, 1U, nxt), isDual);
+                    cube.RunPreFwdH(coreBase, SlotPtr(coreBase, 0U, nxt), SlotPtr(coreBase, 1U, nxt), isDual);
                 }
             } else {
                 AscendC::CrossCoreWaitFlag(kFlagP1S2);
@@ -392,7 +388,7 @@ __aicore__ inline void RunFlashKdaFwdKernel(const FlashKdaFwdTiling &t, __gm__ F
                          akk, w, u, qg, kg,   vNew,         gCumsum, qNorm,  qRstd,   kNorm,      kRstd,       betaAct};
 
     FlashKdaFwdVec vec;
-    vec.template Init<SaveKey>(pipe, subIdx, t);
+    vec.template Init<SaveKey>(pipe, subIdx, t, coreBase);
     const bool linkGlobalOk =
         (SaveKey == 0U) && (GateKey == 0U) && (t.hasInitialState == 0U) &&
         ((t.outputMask & kOutBitChunkStates) == 0U) &&
