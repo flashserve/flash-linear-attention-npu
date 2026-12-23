@@ -149,7 +149,8 @@ async function checkThreads({ github, context, pr, reviews, allowedOwners }) {
   const expected = operatorReviews(reviews);
   if (!expected.size) return '';
   const owners = new Set(allowedOwners.map(normalizeLogin));
-  let blocked = 0;
+  let open = 0;
+  let unconfirmed = 0;
   let cursor = null;
   do {
     const { repository } = await github.graphql(`
@@ -176,7 +177,8 @@ async function checkThreads({ github, context, pr, reviews, allowedOwners }) {
       const id = thread.comments.nodes[0]?.pullRequestReview?.id;
       if (!expected.has(id)) continue;
       expected.set(id, expected.get(id) - 1);
-      if (thread.isResolved !== true || !owners.has(normalizeLogin(thread.resolvedBy?.login))) blocked++;
+      if (thread.isResolved !== true) open++;
+      else if (!owners.has(normalizeLogin(thread.resolvedBy?.login))) unconfirmed++;
     }
     if (pageInfo.hasNextPage && !pageInfo.endCursor) throw new Error('code-review 行评分页信息不完整。');
     cursor = pageInfo.hasNextPage ? pageInfo.endCursor : null;
@@ -184,7 +186,10 @@ async function checkThreads({ github, context, pr, reviews, allowedOwners }) {
   if ([...expected.values()].some(count => count !== 0)) {
     throw new Error('code-review 行评数量不符，无法确认所有讨论均已解决。');
   }
-  return blocked ? `code-review 有 ${blocked} 条行评须由目标分支 Code Owner 点「已解决」。他人已解决的请先重新打开。` : '';
+  if (!open && !unconfirmed) return '';
+  const reason = [`code-review 未解决 ${open} 条`];
+  if (unconfirmed) reason.push(`${unconfirmed} 条已解决但解决人非全仓 Code Owner 或未知，请重新打开`);
+  return reason.join('，') + '。请由目标分支全仓 Code Owner 点击「已解决」。';
 }
 
 async function evaluatePullRequest({ github, context, core, pullNumber, previous }) {
@@ -248,10 +253,20 @@ async function evaluatePullRequest({ github, context, core, pullNumber, previous
       state = 'pending';
       description = `指定 Code Owner approval ${approvedOwners.length}/${REQUIRED_APPROVALS}；其他账号 approval 不计入。`;
     }
+    // Consecutive clicks or a redelivery may all see the same final snapshot.
+    if (context.eventName === 'workflow_dispatch') {
+      const { data } = await github.rest.repos.getCombinedStatusForRef({
+        ...context.repo, ref: current.head.sha, per_page: 100,
+      });
+      const last = data.statuses.find(item => item.context === STATUS_CONTEXT);
+      previous = last && { state: last.state.toUpperCase(), description: last.description };
+    }
     if (previous?.state !== state.toUpperCase() || previous.description !== description) {
       await setStatus({
         github, context, core, sha: current.head.sha, prUrl: current.html_url, state, description,
       });
+    } else {
+      core.info(`PR #${pr.number} 状态未变：${state} - ${description}`);
     }
   } catch (error) {
     const description = truncateDescription(`审批策略检查失败：${error.message}`);
