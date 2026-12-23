@@ -467,6 +467,21 @@ BF16 state 的 CP 路径与普通扫描的逐块状态舍入不同。误差可�
 | FP32 | `M/B/seed` 各 `J*F`，单位阵 `F`，乘积 `F` | 各槽按段号 `p` 索引。摘要暂用本段 `h` 存快照，重算时覆盖。前缀结束后 `B[p]` 可接收丢弃的段末态 |
 | BF16 | `M/B` 各 `(J-2)*F`，FP32 seed `(J-1)*F`，单位阵和乘积各 `F` | 段 p 的摘要和入口按 `p-1` 索引。另复用每核 kDecay 区的前 64 KiB，交替存放两份 BF16 H 快照 |
 
+[Host Tiling](../op_host/chunk_fwd_h_tiling_processor.h) 按实际启动的 `blockDim` 计算公共
+workspace。每核预留 4 个 head 槽，P、right、kDecay 和 D 分别占 128、64、256 和
+256 KiB，合计 704 KiB。BF16 state 复用的 H 快照已计入 kDecay 区。
+
+下式以字节为单位，`W_lib` 为平台返回的 `GetLibApiWorkSpaceSize()`，
+`AlignUp512` 表示向上对齐到 512 字节。公共区前和 CP 专用区后各预留 16 MiB。
+
+```text
+W_common = blockDim * 704 * 1024
+cpWorkspaceOffset = AlignUp512(W_lib + 16 * 1024 * 1024 + W_common)
+W_cp = (3*J + 2) * F + 16 * 1024    # FP32 state
+W_cp = (3*J - 3) * F                # BF16 state
+workspaceSize = cpWorkspaceOffset + W_cp + 16 * 1024 * 1024
+```
+
 BF16 state 路径的扫描每个 AIV 使用 120 KiB UB，摘要的两次扫描间使用 ID 8
 完成 DONE/ACK 后复用私有 H。两条路径的前缀同步方式相同。
 
