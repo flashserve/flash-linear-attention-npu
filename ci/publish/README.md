@@ -47,6 +47,8 @@ Daily 在生成计划时查询公开 OBS 的 `version_combo_snapshot/latest/run/
 
 Daily 需要本机 Docker BuildKit。它以现有 CI 镜像为基础构建独立的 `fla-npu-nightly:arm` 或 `fla-npu-nightly:x86`。基础镜像 ID、构建文件或本机安装包标识变化时重建。Release 直接使用原有 CANN 9.2.1 镜像，不查询 Nightly 源。
 
+Daily 的容器入口和登录脚本通过 `/usr/local/Ascend/cann` 加载当前工具链。新建或复用镜像后，编包前先通过默认入口启动 `bash -lc`，检查 `ASCEND_HOME_PATH` 和 `bisheng`。此检查不占用 NPU。若真机在 `set_device` 阶段报 `E30009`，请按设备日志核对被拒绝的软件包，选择与驱动、固件及设备签名要求配套的官方发行包，在相同设备上先验证初始化，再复测算子。
+
 每台机器用同一个镜像 ID 编译 A2、A3、A5 三个 wheel，并执行 CPU 安装验证和计划内的本机回归。CPU 验证记录还须匹配发布渠道、镜像 ID 和 CANN 版本。可在回归报告 `installed.json` 中核对 `channel`、`image` 和 `cann_version`。
 
 ## 文件调用关系

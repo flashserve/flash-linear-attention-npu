@@ -59,12 +59,26 @@ class SnapshotTests(unittest.TestCase):
     def test_release_bypasses_nightly_and_missing_daily_snapshot_is_fatal(self):
         with patch.object(subprocess, "check_output", return_value="stable-id\n"), \
                 patch.object(subprocess, "run") as build, patch.object(cann, "download") as download:
-            self.assertEqual(cann.prepare({"channel": "release"}, "arm", "base"), ("stable-id", "9.2.1"))
+            with patch("sys.stdout", new_callable=io.StringIO) as output:
+                cann.main({"channel": "release"}, "arm", "base")
+                self.assertEqual(output.getvalue(), "stable-id 9.2.1\n")
             for plan in [dict(channel="daily"), dict(channel="release", cann={"version": "9.3.0"})]:
                 with self.assertRaises(ValueError):
                     cann.prepare(plan, "arm", "base")
             build.assert_not_called()
             download.assert_not_called()
+
+    def test_daily_preflight_checks_default_entrypoint_before_emitting_image(self):
+        with patch.object(cann, "prepare", return_value=("daily-id", "9.3.0")), \
+                patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, "docker")) as run, \
+                patch("sys.stdout", new_callable=io.StringIO) as output:
+            with self.assertRaises(subprocess.CalledProcessError):
+                cann.main({"channel": "daily"}, "arm", "base")
+            args = run.call_args.args[0]
+            self.assertNotIn("--entrypoint", args)
+            self.assertEqual(args[-4:-1], ["daily-id", "bash", "-lc"])
+            self.assertTrue(run.call_args.kwargs["check"])
+            self.assertEqual(output.getvalue(), "")
 
     def test_only_identical_snapshot_reuses_image(self):
         cached = subprocess.CompletedProcess([], 1)

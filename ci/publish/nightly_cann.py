@@ -125,5 +125,17 @@ def prepare(plan, arch, base):
     return image, version
 
 
+def main(plan, arch, base):
+    image, version = prepare(plan, arch, base)
+    if plan["channel"] == "daily":
+        # The Python inspection overrides ENTRYPOINT. Exercise the wheel builder's real launch too.
+        subprocess.run(["docker", "run", "--rm", "--network", "none", "--user", "0:0", "-e", "HOME=/tmp",
+                        image, "bash", "-lc",
+                        '[[ "$ASCEND_HOME_PATH" -ef /usr/local/Ascend/cann ]] || '
+                        '{ echo "Unexpected ASCEND_HOME_PATH=$ASCEND_HOME_PATH" >&2; exit 1; }; '
+                        'command -v bisheng'], check=True, stdout=sys.stderr)
+    print(image, version)
+
+
 if __name__ == "__main__":
-    print(*prepare(json.loads(os.environ["PLAN_JSON"]), sys.argv[1], sys.argv[2]))
+    main(json.loads(os.environ["PLAN_JSON"]), sys.argv[1], sys.argv[2])
