@@ -3,6 +3,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 
 import build_env
@@ -11,14 +12,15 @@ import nightly_cann as cann
 ETAG = '"' + 'a' * 32 + '-8"'
 
 
-def listing(arch, version="9.10.0", omit_ops=False):
+def listing(arch, version="9.3.0", omit_ops=False):
     machine = cann.ARCH_TO_WHEEL[arch]
     entries = []
-    for v in ("9.9.0", version):
+    for v in ("9.4.0", version):
         for kind in ("toolkit", cann.OPS[arch]):
             if omit_ops and kind != "toolkit" and v == version:
                 continue
-            name = f"{cann.prefix(machine)}Ascend-cann-{kind}_{v}_linux-{machine}.run"
+            name = (f"version_combo_snapshot/9.3.0/latest/run/{machine}-linux/"
+                    f"Ascend-cann-{kind}_{v}_linux-{machine}.run")
             entries.append(f"<Contents><Key>{name}</Key><ETag>{ETAG}</ETag><Size>3</Size></Contents>")
     return io.BytesIO(('<ListBucketResult xmlns="urn:obs"><IsTruncated>false</IsTruncated>'
                        + "".join(entries) + "</ListBucketResult>").encode())
@@ -27,17 +29,20 @@ def listing(arch, version="9.10.0", omit_ops=False):
 class SnapshotTests(unittest.TestCase):
     def test_incomplete_latest_retries_then_pins_both_native_pairs(self):
         with patch.object(cann.time, "sleep") as wait, patch.object(cann.urllib.request, "urlopen", side_effect=[
-                listing("arm"), listing("x86", omit_ops=True), listing("arm"), listing("x86")]):
+                listing("arm"), listing("x86", omit_ops=True), listing("arm"), listing("x86")]) as get:
             snapshot = cann.resolve_snapshot()
         wait.assert_called_once()
-        self.assertEqual(snapshot["version"], "9.10.0")
+        self.assertEqual(snapshot["version"], "9.3.0")
+        prefixes = [parse_qs(urlsplit(call.args[0]).query)["prefix"][0] for call in get.call_args_list]
+        self.assertEqual(prefixes, ["version_combo_snapshot/9.3.0/latest/run/aarch64-linux/",
+                                    "version_combo_snapshot/9.3.0/latest/run/x86_64-linux/"] * 2)
         for arch, ops in (("arm", "910b-ops"), ("x86", "950-ops")):
             self.assertEqual(set(snapshot["packages"][arch]), {"toolkit", ops})
 
-    def test_mismatched_versions_never_use_old_pair(self):
+    def test_missing_pinned_version_never_uses_other_versions(self):
         with patch.object(cann.time, "sleep"), patch.object(cann.urllib.request, "urlopen", side_effect=[
-                listing(a, v) for _ in range(3) for a, v in (("arm", "9.10.0"), ("x86", "9.9.0"))]), \
-                self.assertRaisesRegex(ValueError, "Incomplete CANN 9.10.0 for x86"):
+                listing(a, v) for _ in range(3) for a, v in (("arm", "9.3.0"), ("x86", "9.2.1"))]), \
+                self.assertRaisesRegex(ValueError, "Incomplete CANN 9.3.0 for x86"):
             cann.resolve_snapshot()
 
     def test_conditional_download_rejects_overwrite_and_short_body(self):
@@ -47,14 +52,18 @@ class SnapshotTests(unittest.TestCase):
                 response = io.BytesIO(data)
                 response.status, response.headers = 200, {"ETag": etag}
                 with patch.object(cann.urllib.request, "urlopen", return_value=response) as get:
-                    args = (path, "arm", "toolkit", "9.3.0", dict(etag=ETAG, size=3))
+                    args = (path, "arm", "toolkit", dict(etag=ETAG, size=3))
                     if etag == ETAG and len(data) == 3:
                         cann.download(*args)
                         self.assertEqual(path.read_bytes(), data)
                     else:
                         with self.assertRaises(ValueError):
                             cann.download(*args)
-                    self.assertEqual(get.call_args.args[0].get_header("If-match"), ETAG)
+                    request = get.call_args.args[0]
+                    self.assertEqual(request.get_header("If-match"), ETAG)
+                    self.assertEqual(request.full_url, "https://ascend-cann-open.obs.cn-north-4.myhuaweicloud.com/"
+                                     "version_combo_snapshot/9.3.0/latest/run/aarch64-linux/"
+                                     "Ascend-cann-toolkit_9.3.0_linux-aarch64.run")
 
     def test_release_bypasses_nightly_and_missing_daily_snapshot_is_fatal(self):
         with patch.object(subprocess, "check_output", return_value="stable-id\n"), \
@@ -62,7 +71,8 @@ class SnapshotTests(unittest.TestCase):
             with patch("sys.stdout", new_callable=io.StringIO) as output:
                 cann.main({"channel": "release"}, "arm", "base")
                 self.assertEqual(output.getvalue(), "stable-id 9.2.1\n")
-            for plan in [dict(channel="daily"), dict(channel="release", cann={"version": "9.3.0"})]:
+            for plan in [dict(channel="daily"), dict(channel="daily", cann={"version": "9.4.0"}),
+                         dict(channel="release", cann={"version": "9.3.0"})]:
                 with self.assertRaises(ValueError):
                     cann.prepare(plan, "arm", "base")
             build.assert_not_called()
@@ -101,9 +111,14 @@ class SnapshotTests(unittest.TestCase):
             for _ in range(2):
                 self.assertEqual(cann.prepare(plan, "x86", "base"), ("daily-id", "9.3.0"))
             self.assertEqual(download.call_count, 2)
+            with patch.object(cann, "OBS", "https://other.invalid"):
+                cann.prepare(plan, "x86", "base")
+            self.assertEqual(download.call_count, 4)
+            cann.prepare(plan, "x86", "base")
+            self.assertEqual(download.call_count, 6)
             items["toolkit"]["etag"] = ETAG.replace("a", "b")
             cann.prepare(plan, "x86", "base")
-            self.assertEqual(download.call_count, 4)
+            self.assertEqual(download.call_count, 8)
             base.return_value = "updated-base"
             download.side_effect = OSError("unavailable")
             with self.assertRaisesRegex(OSError, "unavailable"):

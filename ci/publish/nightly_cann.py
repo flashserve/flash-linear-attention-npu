@@ -15,12 +15,17 @@ import xml.etree.ElementTree as ET
 from wheel_contract import ARCH_TO_WHEEL, cann_version
 
 OBS = "https://ascend-cann-open.obs.cn-north-4.myhuaweicloud.com"
+CANN_VERSION = "9.3.0"
 OPS = {"arm": "910b-ops", "x86": "950-ops"}
 DOCKERFILE = Path(__file__).with_name("Dockerfile.nightly")
 
 
 def prefix(machine):
-    return f"version_combo_snapshot/latest/run/{machine}-linux/"
+    return f"version_combo_snapshot/{CANN_VERSION}/latest/run/{machine}-linux/"
+
+
+def package_key(machine, kind):
+    return f"{prefix(machine)}Ascend-cann-{kind}_{CANN_VERSION}_linux-{machine}.run"
 
 
 def packages(arch):
@@ -31,35 +36,27 @@ def packages(arch):
         doc = ET.parse(response)
     if doc.findtext("{*}IsTruncated") != "false":
         raise ValueError(f"Incomplete CANN listing for {machine}")
-    pattern = re.compile(re.escape(folder) + rf"Ascend-cann-(toolkit|{OPS[arch]})_"
-                         rf"([0-9]+\.[0-9]+\.[0-9]+)_linux-{machine}\.run")
-    versions = {}
+    expected = {package_key(machine, kind): kind for kind in ("toolkit", OPS[arch])}
+    items = {}
     for item in doc.findall("{*}Contents"):
-        match = pattern.fullmatch(item.findtext("{*}Key", ""))
-        if match:
-            kind, version = match.groups()
-            etag = item.findtext("{*}ETag", "")
-            size = int(item.findtext("{*}Size", "0"))
-            if size <= 0 or not re.fullmatch(r'"[0-9a-fA-F]{32}(?:-[0-9]+)?"', etag):
-                raise ValueError(f"Invalid CANN metadata for {match[0]}")
-            versions.setdefault(version, {})[kind] = dict(etag=etag, size=size)
-    return versions
+        key = item.findtext("{*}Key", "")
+        if key not in expected:
+            continue
+        etag = item.findtext("{*}ETag", "")
+        size = int(item.findtext("{*}Size", "0"))
+        if size <= 0 or not re.fullmatch(r'"[0-9a-fA-F]{32}(?:-[0-9]+)?"', etag):
+            raise ValueError(f"Invalid CANN metadata for {key}")
+        items[expected[key]] = dict(etag=etag, size=size)
+    if len(items) != len(expected):
+        raise ValueError(f"Incomplete CANN {CANN_VERSION} for {arch} in {folder}: found {sorted(items)}")
+    return items
 
 
 def resolve_snapshot():
-    # Never dispatch an older version while the latest is only partially published.
+    # The two native directories can be updated at different times.
     for attempt in range(3):
         try:
-            available = {arch: packages(arch) for arch in OPS}
-            versions = set().union(*available.values())
-            if not versions:
-                raise ValueError("Empty CANN snapshot")
-            version = max(versions, key=lambda v: tuple(map(int, v.split("."))))
-            selected = {arch: items.get(version, {}) for arch, items in available.items()}
-            for arch, items in selected.items():
-                if set(items) != {"toolkit", OPS[arch]}:
-                    raise ValueError(f"Incomplete CANN {version} for {arch}: {sorted(items)}")
-            return dict(version=version, packages=selected)
+            return dict(version=CANN_VERSION, packages={arch: packages(arch) for arch in OPS})
         except (OSError, ValueError, ET.ParseError) as error:
             if attempt == 2:
                 raise
@@ -67,10 +64,9 @@ def resolve_snapshot():
             time.sleep(20)
 
 
-def download(path, arch, kind, version, item):
-    machine = ARCH_TO_WHEEL[arch]
-    name = f"Ascend-cann-{kind}_{version}_linux-{machine}.run"
-    request = urllib.request.Request(f"{OBS}/{prefix(machine)}{name}", headers={"If-Match": item["etag"]})
+def download(path, arch, kind, item):
+    name = package_key(ARCH_TO_WHEEL[arch], kind)
+    request = urllib.request.Request(f"{OBS}/{name}", headers={"If-Match": item["etag"]})
     digest = hashlib.sha256()
     with urllib.request.urlopen(request, timeout=120) as response, path.open("wb") as output:
         if response.status != 200 or response.headers.get("ETag") != item["etag"]:
@@ -97,10 +93,12 @@ def prepare(plan, arch, base):
                                       text=True).strip()
     if plan["channel"] == "release":
         return base_id, version
+    if version != CANN_VERSION:
+        raise ValueError(f"Daily CANN version {version} does not match the {CANN_VERSION} snapshot source")
 
     items = plan["cann"]["packages"][arch]
     recipe = DOCKERFILE.read_bytes()
-    key = json.dumps([base_id, arch, version, items], sort_keys=True).encode()
+    key = json.dumps([base_id, OBS, prefix(ARCH_TO_WHEEL[arch]), items], sort_keys=True).encode()
     fingerprint = hashlib.sha256(recipe + key).hexdigest()
     # One rolling tag per native runner. Downstream jobs only consume the immutable image ID.
     tag = f"fla-npu-nightly:{arch}"
@@ -112,7 +110,7 @@ def prepare(plan, arch, base):
         context = Path(tmp)
         (context / "Dockerfile").write_bytes(recipe)
         for kind in ("toolkit", OPS[arch]):
-            download(context / f"{kind}.run", arch, kind, version, items[kind])
+            download(context / f"{kind}.run", arch, kind, items[kind])
         # BuildKit resolves FROM itself, outside the runner's account-specific image aliases.
         parent = f"fla-npu-nightly:base-{arch}"
         subprocess.run(["docker", "image", "tag", base_id, parent], check=True, stdout=sys.stderr)

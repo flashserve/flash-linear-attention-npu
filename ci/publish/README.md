@@ -43,9 +43,9 @@
 
 ### CANN 环境
 
-Daily 在生成计划时查询公开 OBS 的 `version_combo_snapshot/latest/run/`，将最高数字版本及各包的 ETag、大小写入环境变量 `PLAN_JSON`。ARM 使用 aarch64 的 toolkit 和 910b-ops，x86 使用 x86_64 的 toolkit 和 950-ops。任一端缺包时每隔 20 秒重查一次，共尝试三次。仍未配齐、下载内容与计划不符或镜像构建失败时停止本次任务，不回退到旧版本。
+Daily 每次生成计划时从 `obs://ascend-cann-open/version_combo_snapshot/9.3.0/latest/` 读取 CANN 9.3.0 最新快照，将版本、各包的 ETag 和大小写入环境变量 `PLAN_JSON`。ARM 从 `run/aarch64-linux/` 取 toolkit 和 910b-ops，x86 从 `run/x86_64-linux/` 取 toolkit 和 950-ops。任一端缺包时每隔 20 秒重查一次，共尝试三次。仍未配齐、下载内容与计划不符或镜像构建失败时停止本次任务，不回退到其他目录或版本。
 
-Daily 需要本机 Docker BuildKit。它以现有 CI 镜像为基础构建独立的 `fla-npu-nightly:arm` 或 `fla-npu-nightly:x86`。基础镜像 ID、构建文件或本机安装包标识变化时重建。Release 直接使用原有 CANN 9.2.1 镜像，不查询 Nightly 源。
+Daily 需要本机 Docker BuildKit。它以现有 CI 镜像为基础构建独立的 `fla-npu-nightly:arm` 或 `fla-npu-nightly:x86`。基础镜像 ID、构建文件、取包地址或本机安装包标识变化时重建。Release 直接使用原有 CANN 9.2.1 镜像，不查询 Nightly 源。
 
 Daily 的容器入口和登录脚本通过 `/usr/local/Ascend/cann` 加载当前工具链。新建或复用镜像后，编包前先通过默认入口启动 `bash -lc`，检查 `ASCEND_HOME_PATH` 和 `bisheng`。此检查不占用 NPU。若真机在 `set_device` 阶段报 `E30009`，请按设备日志核对被拒绝的软件包，选择与驱动、固件及设备签名要求配套的官方发行包，在相同设备上先验证初始化，再复测算子。
 
