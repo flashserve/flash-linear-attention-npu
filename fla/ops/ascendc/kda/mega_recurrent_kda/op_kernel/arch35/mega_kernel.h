@@ -605,7 +605,7 @@ private:
         if (beginRow >= endRow) {
             return;
         }
-        if (beginRow > start) {
+        if (beginRow > start && mem<int32_t>(p.recurrence.indices).GetValue(b) >= 0) {
             previousHead = head;
         }
         AscendC::GlobalTensor<Bf> planeSrc[6];
@@ -648,7 +648,9 @@ private:
             rec.executePreloaded<AllowColumnMajor, MxQkv, ValueRows, true, CompactHist>(
                 resource_, p.recurrence, yOut, nullptr, p.heads, head, row, (row - first) - yRowBase, m,
                 LocalTile(ph, Plane::Q), valueBegin, histSnap, ph, prep, sync);
-            previousHead = head;
+            if (!prep.inactive) {
+                previousHead = head;
+            }
             ph ^= 1u;
         }
         if (sync.pendVM2) {
@@ -1397,7 +1399,9 @@ private:
                     (lane % shards) * ValueRows,
                     ValueRows == 128 ? nullptr : historySnapshot + uint64_t(actIdx) * 9 * width * 2,
                     previousHead == head);
-                previousHead = head;
+                if (mem<int32_t>(p.recurrence.indices).GetValue(b) >= 0) {
+                    previousHead = head;
+                }
             }
         }
     }
@@ -1642,7 +1646,9 @@ private:
                         (lane % shards) * ValueRows,
                         ValueRows == 128 ? nullptr : historySnapshot + uint64_t(actIdx) * 9 * width * 2,
                         previousHead == head);
-                    previousHead = head;
+                    if (mem<int32_t>(p.recurrence.indices).GetValue(b) >= 0) {
+                        previousHead = head;
+                    }
                 }
             }
             if constexpr (MxQkv && ValueRows == 128 && SkippedPlanes == 2) {
@@ -1734,7 +1740,9 @@ private:
                 rec.executePreloaded<AllowColumnMajor, MxQkv, ValueRows>(
                     resource_, p.recurrence, ValueRows == 128 ? gated : (yOut ? yOut : planes), carry, p.heads, head,
                     row, row - first, m, LocalTile(ph, Plane::Q), valueBegin, histSnap, ph, prep, sync);
-                previousHead = head;
+                if (!prep.inactive) {
+                    previousHead = head;
+                }
                 ph ^= 1u;
             }
         }

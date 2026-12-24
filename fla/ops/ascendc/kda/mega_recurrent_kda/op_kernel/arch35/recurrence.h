@@ -984,6 +984,7 @@ public:
                     gm<Bf>(gated, uint64_t(ringRow) * width + head * 128), zRows,
                     AscendC::DataCopyExtParams{static_cast<uint16_t>(valid), 256, 0, (width - 128) * 2, 0});
             }
+            AscendC::PipeBarrier<PIPE_ALL>();
             return;
         }
         uint32_t shortIndex = knownSpan ? static_cast<uint32_t>(rawShortIdx) : 0u;
