@@ -163,8 +163,12 @@ def ensure_cpu_install(wheel: Path, arch: str, channel: str, cann_version: str) 
     for key in ('http_proxy', 'https_proxy', 'no_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY'):
         if key in os.environ:
             command += ['-e', key]
-    command += ['--entrypoint', 'python3', image_id, '/gate/build_env.py',
-                '--inside', '/wheel/' + wheel.name]
+    # The Daily entrypoint replaces the base image's stale CANN paths.
+    if channel == 'daily':
+        command += [image_id, 'python3']
+    else:
+        command += ['--entrypoint', 'python3', image_id]
+    command += ['/gate/build_env.py', '--inside', '/wheel/' + wheel.name]
     log = reports / 'install.log'
     print('[cpu-install] START ' + wheel.name, flush=True)
     for attempt in range(2):
