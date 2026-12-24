@@ -248,6 +248,14 @@ aclnnStatus BuildDevicePlan(const aclTensor *hidden, const aclTensor *ids, const
             "tokens=" + std::to_string(tokens) + " is out of supported range [1, 384]");
         return ACLNN_ERR_PARAM_INVALID;
     }
+    if (!packed && (geometry[state::ConvLength] < seq + 2 || geometry[state::ReplayCapacity] < seq)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "aclnnMegaRecurrentKda", "conv_state/replay",
+            "BSH requires conv_state.shape[1] >= seq + 2 (got " + std::to_string(geometry[state::ConvLength]) +
+                ") and replay capacity >= seq (got " + std::to_string(geometry[state::ReplayCapacity]) +
+                ") for seq=" + std::to_string(seq));
+        return ACLNN_ERR_PARAM_INVALID;
+    }
     if ((!packed && tokens < batch) || geometry[state::PoolSlots] < batch ||
         geometry[state::ConvLength] < 3 || geometry[state::ReplayCapacity] < 1 ||
         (packed &&

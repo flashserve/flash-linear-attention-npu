@@ -164,34 +164,132 @@ public:
     {
         if ASCEND_IS_AIC {
             const uint32_t id = AscendC::GetBlockIdx();
+            const uint32_t groups = AscendC::GetBlockNum();
             const uint32_t planeRows = (p.rows + 15) / 16 * 16;
             const uint32_t width = p.heads * 128;
+            const bool fullN12Gate = (p.heads == 12u && p.coScheduleWaves == 1u);
+            if (fullN12Gate) {
+                // Spatial heterogeneous Prelude for N=12 single-wave (rows <= 16):
+                // 28-AIC: 16x16 Gate (256 cols, 229 KB/core) + 8x16 DecayA + 1 Beta; remaining 1280 Gate cols co-scheduled with QKV in Phase1.
+                // 32-AIC: 24x32 Gate (768 cols, 459 KB/core) + 4x32 DecayA + 1 Beta; remaining 768 Gate cols co-scheduled with QKV in Phase1.
+                GM_ADDR gateDest = p.decayRing + 2ull * uint64_t(planeRows) * width * 2;
+                GM_ADDR tempDecayA = CoScheduleTempDecayA(p, planeRows);
+                GM_ADDR betaDest = p.decayRing + 3ull * uint64_t(planeRows) * width * 2;
+                if (groups == 28u) {
+                    // 28-AIC optimal 2-beat stagger: Prelude 24x64 Gate (917 KB, overlaps AIV shortDecayA+QuantizeHiddenSimd
+                    // cleanly on B=1..3 with zero B=2->4 inversion) + 3 DecayA (48/48/32) + 1 Beta; Phase1 28-core MX-QKV + DecayB.
+                    if (id < 24u) {
+                        MatmulPlainToGm<64, 1536, 256, 16>(p.hiddenStates, p.gateWeight, gateDest, 0, id * 64u, 0,
+                                                           id * 64u, width, p.rows, 7168, 64, true);
+                    } else if (id < 27u && !useDecayGemv(p.rows, p.hidden)) {
+                        const uint32_t rk = id - 24u;
+                        const uint32_t col = rk * 48u;
+                        const uint32_t nc = (rk == 2u) ? 32u : 48u;
+                        if (nc > 32u) {
+                            MatmulPlainToGm<64, 1024, 256, 16>(p.hiddenStates, p.decayAWeight, tempDecayA, 0, col, 0,
+                                                               col, 128, p.rows, 7168, nc, false);
+                        } else {
+                            MatmulPlainToGm<32, 1024, 256, 16>(p.hiddenStates, p.decayAWeight, tempDecayA, 0, col, 0,
+                                                               col, 128, p.rows, 7168, nc, false);
+                        }
+                    } else if (id == 27u) {
+                        MatmulPlainToGm<32, 1024, 256, 16>(p.hiddenStates, p.betaWeight, betaDest, 0, 0, 0, 0, 16,
+                                                           p.rows, 7168, p.heads, false);
+                    }
+                } else {
+                    if (id < 24u) {
+                        MatmulPlainToGm<32, 1024, 256, 16>(p.hiddenStates, p.gateWeight, gateDest, 0, id * 32u, 0,
+                                                           id * 32u, width, p.rows, 7168, 32, true);
+                    } else if (id < 28u && !useDecayGemv(p.rows, p.hidden)) {
+                        const uint32_t col = (id - 24u) * 32u;
+                        MatmulPlainToGm<32, 1024, 256, 16>(p.hiddenStates, p.decayAWeight, tempDecayA, 0, col, 0, col,
+                                                           128, p.rows, 7168, 32, false);
+                    } else if (id == 28u) {
+                        MatmulPlainToGm<32, 1024, 256, 16>(p.hiddenStates, p.betaWeight, betaDest, 0, 0, 0, 0, 16,
+                                                           p.rows, 7168, p.heads, false);
+                    }
+                }
+                return;
+            }
             if (id < 24u) {
                 GM_ADDR gateDest = p.decayRing + 2ull * uint64_t(planeRows) * width * 2;
                 const uint32_t col = id * 32u;
                 const bool oneUse = (p.heads > 6u);
-                if (p.rows <= 128) {
+                if (p.rows <= 16) {
+                    MatmulPlainToGm<32, 1024, 256, 16>(p.hiddenStates, p.gateWeight, gateDest, 0, col, 0, col, width,
+                                                       p.rows, 7168, 32, oneUse);
+                } else if (p.rows <= 32) {
+                    MatmulPlainToGm<32, 1024, 256, 32>(p.hiddenStates, p.gateWeight, gateDest, 0, col, 0, col, width,
+                                                       p.rows, 7168, 32, oneUse);
+                } else if (p.rows <= 64) {
+                    MatmulPlainToGm<32, 1024, 256, 64>(p.hiddenStates, p.gateWeight, gateDest, 0, col, 0, col, width,
+                                                       p.rows, 7168, 32, oneUse);
+                } else if (p.rows <= 128) {
                     MatmulPlainToGm<32, 512, 128, 128>(p.hiddenStates, p.gateWeight, gateDest, 0, col, 0, col, width,
                                                        p.rows, 7168, 32, oneUse);
                 } else {
                     MatmulPlainToGm<32, 384, 64, 192>(p.hiddenStates, p.gateWeight, gateDest, 0, col, 0, col, width,
                                                       p.rows, 7168, 32, oneUse);
                 }
-            } else if (id < 31u && !useDecayGemv(p.rows, p.hidden)) {
+            } else if (id < groups - 1u && !useDecayGemv(p.rows, p.hidden)) {
                 GM_ADDR tempDecayA = CoScheduleTempDecayA(p, planeRows);
                 const uint32_t rank = id - 24u;
-                const uint32_t col = rank * 16u;
-                const uint32_t nCols = (rank == 6u) ? 32u : 16u;
-                if (p.rows <= 128) {
-                    MatmulPlainToGm<32, 512, 128, 128>(p.hiddenStates, p.decayAWeight, tempDecayA, 0, col, 0, col, 128,
-                                                       p.rows, 7168, nCols, false);
+                const uint32_t decayCores = groups - 25u;
+                const uint32_t col = (decayCores == 7u) ? (rank * 16u) : (rank * 48u);
+                const uint32_t nCols = (decayCores == 7u) ? ((rank == 6u) ? 32u : 16u) : ((rank == 2u) ? 32u : 48u);
+                if (p.rows <= 16) {
+                    if (nCols > 32u) {
+                        MatmulPlainToGm<64, 1024, 256, 16>(p.hiddenStates, p.decayAWeight, tempDecayA, 0, col, 0, col,
+                                                           128, p.rows, 7168, nCols, false);
+                    } else {
+                        MatmulPlainToGm<32, 1024, 256, 16>(p.hiddenStates, p.decayAWeight, tempDecayA, 0, col, 0, col,
+                                                           128, p.rows, 7168, nCols, false);
+                    }
+                } else if (p.rows <= 32) {
+                    if (nCols > 32u) {
+                        MatmulPlainToGm<64, 512, 128, 32>(p.hiddenStates, p.decayAWeight, tempDecayA, 0, col, 0, col,
+                                                          128, p.rows, 7168, nCols, false);
+                    } else {
+                        MatmulPlainToGm<32, 1024, 256, 32>(p.hiddenStates, p.decayAWeight, tempDecayA, 0, col, 0, col,
+                                                           128, p.rows, 7168, nCols, false);
+                    }
+                } else if (p.rows <= 64) {
+                    if (nCols > 32u) {
+                        MatmulPlainToGm<64, 512, 128, 64>(p.hiddenStates, p.decayAWeight, tempDecayA, 0, col, 0, col,
+                                                          128, p.rows, 7168, nCols, false);
+                    } else {
+                        MatmulPlainToGm<32, 1024, 256, 64>(p.hiddenStates, p.decayAWeight, tempDecayA, 0, col, 0, col,
+                                                           128, p.rows, 7168, nCols, false);
+                    }
+                } else if (p.rows <= 128) {
+                    if (nCols > 32u) {
+                        MatmulPlainToGm<64, 512, 128, 128>(p.hiddenStates, p.decayAWeight, tempDecayA, 0, col, 0, col,
+                                                           128, p.rows, 7168, nCols, false);
+                    } else {
+                        MatmulPlainToGm<32, 512, 128, 128>(p.hiddenStates, p.decayAWeight, tempDecayA, 0, col, 0, col,
+                                                           128, p.rows, 7168, nCols, false);
+                    }
                 } else {
-                    MatmulPlainToGm<32, 384, 64, 192>(p.hiddenStates, p.decayAWeight, tempDecayA, 0, col, 0, col, 128,
-                                                      p.rows, 7168, nCols, false);
+                    if (nCols > 32u) {
+                        MatmulPlainToGm<64, 384, 64, 192>(p.hiddenStates, p.decayAWeight, tempDecayA, 0, col, 0, col,
+                                                          128, p.rows, 7168, nCols, false);
+                    } else {
+                        MatmulPlainToGm<32, 384, 64, 192>(p.hiddenStates, p.decayAWeight, tempDecayA, 0, col, 0, col,
+                                                          128, p.rows, 7168, nCols, false);
+                    }
                 }
-            } else if (id == 31u) {
+            } else if (id == groups - 1u) {
                 GM_ADDR betaDest = p.decayRing + 3ull * uint64_t(planeRows) * width * 2;
-                if (p.rows <= 128) {
+                if (p.rows <= 16) {
+                    MatmulPlainToGm<32, 1024, 256, 16>(p.hiddenStates, p.betaWeight, betaDest, 0, 0, 0, 0, 16,
+                                                       p.rows, 7168, p.heads, false);
+                } else if (p.rows <= 32) {
+                    MatmulPlainToGm<32, 1024, 256, 32>(p.hiddenStates, p.betaWeight, betaDest, 0, 0, 0, 0, 16,
+                                                       p.rows, 7168, p.heads, false);
+                } else if (p.rows <= 64) {
+                    MatmulPlainToGm<32, 1024, 256, 64>(p.hiddenStates, p.betaWeight, betaDest, 0, 0, 0, 0, 16,
+                                                       p.rows, 7168, p.heads, false);
+                } else if (p.rows <= 128) {
                     MatmulPlainToGm<32, 512, 128, 128>(p.hiddenStates, p.betaWeight, betaDest, 0, 0, 0, 0, 16,
                                                        p.rows, 7168, p.heads, false);
                 } else {
@@ -211,22 +309,88 @@ public:
             GM_ADDR tempDecayA = CoScheduleTempDecayA(p, planeRows);
             GM_ADDR decayDest = p.decayRing + 1ull * uint64_t(planeRows) * width * 2;
             if (p.coScheduleWaves == 1u) {
-                ProjectMxQkv(resource_, codes, scales, p.qkvWeight, p.mxWeightScale, p.projectedQkv,
-                             p.rows, p.heads * 384, p.hidden);
-                if (id <= 6u && id != 3u) {
-                    const uint32_t h = (id < 3u) ? id : (id - 1u);
-                    AscendC::PipeBarrier<PIPE_ALL>();
-                    MatmulPlainToGm<128, 128, 64, 192>(tempDecayA, p.decayBWeight, decayDest, 0, h * 128u, 0, h * 128u,
-                                                       width, p.rows, 128, 128, false);
+                if (p.heads == 12u) {
+                    const uint32_t groups = AscendC::GetBlockNum();
+                    GM_ADDR gateDest = p.decayRing + 2ull * uint64_t(planeRows) * width * 2;
+                    if (groups == 28u) {
+                        // 28/28 full-chip MX-QKV (24x160 + 4x192 cols = 1419 KB max) + 12 DecayB piggybacked on lightly-loaded cores.
+                        ProjectMxQkv(resource_, codes, scales, p.qkvWeight, p.mxWeightScale, p.projectedQkv,
+                                     p.rows, p.heads * 384, p.hidden);
+                        if (id < 13u && id != 6u) {
+                            const uint32_t h = (id < 6u) ? id : (id - 1u);
+                            AscendC::PipeBarrier<PIPE_ALL>();
+                            MatmulPlainToGm<128, 128, 128, 16>(tempDecayA, p.decayBWeight, decayDest, 0, h * 128u, 0,
+                                                               h * 128u, width, p.rows, 128, 128, false);
+                        }
+                    } else {
+                        // 32/32 full-chip spatial co-schedule: 24x192 MX-QKV (1419 KB) + 8x96 BF16 Gate (1376 KB) + DecayB (32-64 KB).
+                        if (id < 24u) {
+                            ProjectMxQkvTile<16, 192>(resource_, codes, scales, p.qkvWeight, p.mxWeightScale,
+                                                      p.projectedQkv, p.rows, p.heads * 384, 16, p.hidden, 0, 0, 24);
+                        } else {
+                            const uint32_t r = id - 24u;
+                            const uint32_t gCol = 768u + r * 96u;
+                            MatmulPlainToGm<96, 1024, 128, 16>(p.hiddenStates, p.gateWeight, gateDest, 0, gCol, 0, gCol,
+                                                               width, p.rows, 7168, 96, true);
+                            AscendC::PipeBarrier<PIPE_ALL>();
+                            MatmulPlainToGm<128, 128, 128, 16>(tempDecayA, p.decayBWeight, decayDest, 0, r * 128u, 0,
+                                                               r * 128u, width, p.rows, 128, 128, false);
+                            if (r < 4u) {
+                                const uint32_t h1 = r + 8u; // heads 8..11
+                                AscendC::PipeBarrier<PIPE_ALL>();
+                                MatmulPlainToGm<128, 128, 128, 16>(tempDecayA, p.decayBWeight, decayDest, 0, h1 * 128u,
+                                                                   0, h1 * 128u, width, p.rows, 128, 128, false);
+                            }
+                        }
+                    }
+                } else {
+                    ProjectMxQkv(resource_, codes, scales, p.qkvWeight, p.mxWeightScale, p.projectedQkv,
+                                 p.rows, p.heads * 384, p.hidden);
+                    if (id <= 6u && id != 3u) {
+                        const uint32_t h = (id < 3u) ? id : (id - 1u);
+                        AscendC::PipeBarrier<PIPE_ALL>();
+                        if (p.rows <= 16) {
+                            MatmulPlainToGm<128, 128, 128, 16>(tempDecayA, p.decayBWeight, decayDest, 0, h * 128u, 0,
+                                                               h * 128u, width, p.rows, 128, 128, false);
+                        } else if (p.rows <= 32) {
+                            MatmulPlainToGm<128, 128, 128, 32>(tempDecayA, p.decayBWeight, decayDest, 0, h * 128u, 0,
+                                                               h * 128u, width, p.rows, 128, 128, false);
+                        } else if (p.rows <= 64) {
+                            MatmulPlainToGm<128, 128, 128, 64>(tempDecayA, p.decayBWeight, decayDest, 0, h * 128u, 0,
+                                                               h * 128u, width, p.rows, 128, 128, false);
+                        } else {
+                            MatmulPlainToGm<128, 128, 64, 192>(tempDecayA, p.decayBWeight, decayDest, 0, h * 128u, 0,
+                                                               h * 128u, width, p.rows, 128, 128, false);
+                        }
+                    }
                 }
             } else {
+                const uint32_t groups = AscendC::GetBlockNum();
                 if (id < 18u) {
                     ProjectMxCoScheduledQkv18(resource_, codes, p.qkvWeight, p.mxWeightScale, p.projectedQkv,
                                               p.rows, p.heads, p.hidden, 0u);
-                } else if (id < 30u) {
-                    const uint32_t h = id - 18u;
-                    MatmulPlainToGm<128, 128, 64, 192>(tempDecayA, p.decayBWeight, decayDest, 0, h * 128u, 0, h * 128u,
-                                                       width, p.rows, 128, 128, false);
+                } else if (id < (groups == 28u ? 28u : 30u)) {
+                    const uint32_t h0 = id - 18u;
+                    const uint32_t iters = (groups == 28u && id >= 26u) ? 2u : 1u;
+                    for (uint32_t it = 0u; it < iters; ++it) {
+                        if (it > 0u) {
+                            AscendC::PipeBarrier<PIPE_ALL>();
+                        }
+                        const uint32_t h = (it == 0u) ? h0 : (h0 + 2u);
+                        if (p.rows <= 16) {
+                            MatmulPlainToGm<128, 128, 128, 16>(tempDecayA, p.decayBWeight, decayDest, 0, h * 128u, 0,
+                                                               h * 128u, width, p.rows, 128, 128, false);
+                        } else if (p.rows <= 32) {
+                            MatmulPlainToGm<128, 128, 128, 32>(tempDecayA, p.decayBWeight, decayDest, 0, h * 128u, 0,
+                                                               h * 128u, width, p.rows, 128, 128, false);
+                        } else if (p.rows <= 64) {
+                            MatmulPlainToGm<128, 128, 128, 64>(tempDecayA, p.decayBWeight, decayDest, 0, h * 128u, 0,
+                                                               h * 128u, width, p.rows, 128, 128, false);
+                        } else {
+                            MatmulPlainToGm<128, 128, 64, 192>(tempDecayA, p.decayBWeight, decayDest, 0, h * 128u, 0,
+                                                               h * 128u, width, p.rows, 128, 128, false);
+                        }
+                    }
                 }
             }
         }
@@ -236,15 +400,68 @@ public:
     {
         if ASCEND_IS_AIC {
             const uint32_t id = AscendC::GetBlockIdx();
+            const uint32_t groups = AscendC::GetBlockNum();
             if (id < 18u) {
                 ProjectMxCoScheduledQkv18(resource_, codes, p.qkvWeight, p.mxWeightScale, p.projectedQkv,
                                           p.rows, p.heads, p.hidden, 6u);
+            } else if (groups == 28u) {
+                // 28-AIC Wave 1 Gate (768 cols across 10 cores): 8x80 cols (640) + 2x64 cols (128) = 768 exact!
+                const uint32_t planeRows = (p.rows + 15) / 16 * 16;
+                const uint32_t width = p.heads * 128;
+                GM_ADDR gateDest = p.decayRing + 2ull * uint64_t(planeRows) * width * 2;
+                const uint32_t r = id - 18u;
+                if (r < 8u) {
+                    const uint32_t col = 6u * 128u + r * 80u;
+                    if (p.rows <= 16) {
+                        MatmulPlainToGm<80, 1024, 128, 16>(p.hiddenStates, p.gateWeight, gateDest, 0, col, 0, col,
+                                                           width, p.rows, 7168, 80, true);
+                    } else if (p.rows <= 32) {
+                        MatmulPlainToGm<80, 1024, 128, 32>(p.hiddenStates, p.gateWeight, gateDest, 0, col, 0, col,
+                                                           width, p.rows, 7168, 80, true);
+                    } else if (p.rows <= 64) {
+                        MatmulPlainToGm<80, 512, 128, 64>(p.hiddenStates, p.gateWeight, gateDest, 0, col, 0, col,
+                                                          width, p.rows, 7168, 80, true);
+                    } else if (p.rows <= 128) {
+                        MatmulPlainToGm<80, 512, 128, 128>(p.hiddenStates, p.gateWeight, gateDest, 0, col, 0, col,
+                                                           width, p.rows, 7168, 80, true);
+                    } else {
+                        MatmulPlainToGm<80, 384, 64, 192>(p.hiddenStates, p.gateWeight, gateDest, 0, col, 0, col,
+                                                          width, p.rows, 7168, 80, true);
+                    }
+                } else {
+                    const uint32_t col = 6u * 128u + 640u + (r - 8u) * 64u;
+                    if (p.rows <= 16) {
+                        MatmulPlainToGm<64, 1024, 256, 16>(p.hiddenStates, p.gateWeight, gateDest, 0, col, 0, col,
+                                                           width, p.rows, 7168, 64, true);
+                    } else if (p.rows <= 32) {
+                        MatmulPlainToGm<64, 1024, 256, 32>(p.hiddenStates, p.gateWeight, gateDest, 0, col, 0, col,
+                                                           width, p.rows, 7168, 64, true);
+                    } else if (p.rows <= 64) {
+                        MatmulPlainToGm<64, 512, 128, 64>(p.hiddenStates, p.gateWeight, gateDest, 0, col, 0, col,
+                                                          width, p.rows, 7168, 64, true);
+                    } else if (p.rows <= 128) {
+                        MatmulPlainToGm<64, 512, 128, 128>(p.hiddenStates, p.gateWeight, gateDest, 0, col, 0, col,
+                                                           width, p.rows, 7168, 64, true);
+                    } else {
+                        MatmulPlainToGm<64, 384, 64, 192>(p.hiddenStates, p.gateWeight, gateDest, 0, col, 0, col,
+                                                          width, p.rows, 7168, 64, true);
+                    }
+                }
             } else if (id < 30u) {
                 const uint32_t planeRows = (p.rows + 15) / 16 * 16;
                 const uint32_t width = p.heads * 128;
                 GM_ADDR gateDest = p.decayRing + 2ull * uint64_t(planeRows) * width * 2;
                 const uint32_t col = 6u * 128u + (id - 18u) * 64u;
-                if (p.rows <= 128) {
+                if (p.rows <= 16) {
+                    MatmulPlainToGm<64, 1024, 256, 16>(p.hiddenStates, p.gateWeight, gateDest, 0, col, 0, col,
+                                                       width, p.rows, 7168, 64, true);
+                } else if (p.rows <= 32) {
+                    MatmulPlainToGm<64, 1024, 256, 32>(p.hiddenStates, p.gateWeight, gateDest, 0, col, 0, col,
+                                                       width, p.rows, 7168, 64, true);
+                } else if (p.rows <= 64) {
+                    MatmulPlainToGm<64, 512, 128, 64>(p.hiddenStates, p.gateWeight, gateDest, 0, col, 0, col,
+                                                      width, p.rows, 7168, 64, true);
+                } else if (p.rows <= 128) {
                     MatmulPlainToGm<64, 512, 128, 128>(p.hiddenStates, p.gateWeight, gateDest, 0, col, 0, col,
                                                        width, p.rows, 7168, 64, true);
                 } else {
@@ -673,7 +890,8 @@ private:
                     // Per-sequence parallel half-row streaming Out for N >= 12 (where 22 MB Out GEMM = ~20 us > dual-finish tax):
                     // ALL active sequences run [s_k, mid_k) in parallel in Half 0 and [mid_k, e_k) in parallel in Half 1!
                     const bool streamHalfOut = ranCustomPrestaged &&
-                                               (first == 0u && rows == p.rows && p.hidden == 7168 && groups == 32 &&
+                                               (first == 0u && rows == p.rows && p.hidden == 7168 &&
+                                                (groups == 32u || groups == 28u) &&
                                                 p.heads >= 6u && rows >= 128u && activeCount <= 4u &&
                                                 minSeqLen >= 32u && maxSeqLen >= 96u && totalTasks <= aivWorkers);
                     const uint32_t numHalves = streamHalfOut ? 2u : 1u;
@@ -753,27 +971,51 @@ private:
                                     const uint32_t r0 = (hf == 0u) ? sK : mK;
                                     const uint32_t r1 = (hf == 0u) ? mK : eK;
                                     if (r1 > r0) {
-                                        MatmulPlainToGm<224, 256, 64, 192>(
-                                            gated, a.outWeight, frame.recurrence.output, r0, id * 224, r0, id * 224,
-                                            7168, r1 - r0, width, 224, false);
+                                        if (groups == 32u) {
+                                            MatmulPlainToGm<224, 256, 64, 192>(
+                                                gated, a.outWeight, frame.recurrence.output, r0, id * 224, r0, id * 224,
+                                                7168, r1 - r0, width, 224, false);
+                                        } else {
+                                            for (uint32_t panel = id; panel < OutputPanels(p.hidden, 128); panel += groups) {
+                                                MatmulPlainToGm<128, 256, 64, 192>(
+                                                    gated, a.outWeight, frame.recurrence.output, r0, panel * 128, r0,
+                                                    panel * 128, p.hidden, r1 - r0, width,
+                                                    PanelWidth(p.hidden, panel * 128, 128), false);
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                         AscendC::PipeBarrier<PIPE_ALL>();
                     } else {
-                        AscendC::SyncAll<false>();
                         if ASCEND_IS_AIV {
+                            AscendC::CrossCoreSetFlag<0, PIPE_MTE3>(10u);
+                            AscendC::CrossCoreWaitFlag<0, PIPE_MTE2>(10u);
                             RunFinishBatchRangeLowUb<false>(frame, planes, yOut, gated, gatePlaneOff, 0,
                                                             rows * p.heads, id, aivWorkers);
+                            AscendC::CrossCoreSetFlag<0, PIPE_MTE3>(10u);
+                            AscendC::CrossCoreWaitFlag<0, PIPE_MTE3>(10u);
+                            if (!(id & 1u)) {
+                                AscendC::CrossCoreSetFlag<4, PIPE_MTE3>(11u);
+                            }
                         }
-                        AscendC::SyncAll<false>();
                         if ASCEND_IS_AIC {
+                            AscendC::CrossCoreWaitFlag<4, PIPE_MTE2>(11u);
                             if (rows > 304 && rows <= 384) {
-                                for (uint32_t panel = id; panel < 64u; panel += 32u) {
-                                    MatmulPlainToGm<112, 256, 32, 384>(gated, a.outWeight, frame.recurrence.output, 0,
-                                                                       panel * 112, 0, panel * 112, 7168, rows, width,
-                                                                       112, false);
+                                if (groups == 32u) {
+                                    for (uint32_t panel = id; panel < 64u; panel += 32u) {
+                                        MatmulPlainToGm<112, 256, 32, 384>(gated, a.outWeight, frame.recurrence.output, 0,
+                                                                           panel * 112, 0, panel * 112, 7168, rows, width,
+                                                                           112, false);
+                                    }
+                                } else {
+                                    for (uint32_t panel = id; panel < OutputPanels(p.hidden, 128); panel += groups) {
+                                        MatmulPlainToGm<128, 256, 32, 384>(gated, a.outWeight, frame.recurrence.output, 0,
+                                                                           panel * 128, 0, panel * 128, p.hidden, rows,
+                                                                           width, PanelWidth(p.hidden, panel * 128, 128),
+                                                                           false);
+                                    }
                                 }
                             } else if (rows > 256 && rows <= 304) {
                                 for (uint32_t panel = id; panel < OutputPanels(p.hidden, 128); panel += groups) {
@@ -782,12 +1024,21 @@ private:
                                                                        width, PanelWidth(p.hidden, panel * 128, 128),
                                                                        false);
                                 }
-                            } else {
+                            } else if (groups == 32u) {
                                 MatmulPlainToGm<224, 256, 64, 256>(gated, a.outWeight, frame.recurrence.output, 0,
                                                                    id * 224, 0, id * 224, 7168, rows, width, 224, false);
+                            } else {
+                                for (uint32_t panel = id; panel < OutputPanels(p.hidden, 128); panel += groups) {
+                                    MatmulPlainToGm<128, 256, 64, 256>(gated, a.outWeight, frame.recurrence.output, 0,
+                                                                       panel * 128, 0, panel * 128, p.hidden, rows,
+                                                                       width, PanelWidth(p.hidden, panel * 128, 128),
+                                                                       false);
+                                }
                             }
                         }
-                        AscendC::SyncAll<false>();
+                        if (first + tileSpan < p.rows) {
+                            AscendC::SyncAll<false>();
+                        }
                     }
                     }
                 }
@@ -820,13 +1071,19 @@ private:
                         }
                     }
                 }
-                AscendC::SyncAll<false>();
                 if ASCEND_IS_AIV {
+                    AscendC::CrossCoreSetFlag<0, PIPE_MTE3>(10u);
+                    AscendC::CrossCoreWaitFlag<0, PIPE_MTE2>(10u);
                     RunFinishBatchRangeLowUb<false>(frame, planes, yOut, gated, gatePlaneOff, 0,
                                                     rows * p.heads, id, aivWorkers);
+                    AscendC::CrossCoreSetFlag<0, PIPE_MTE3>(10u);
+                    AscendC::CrossCoreWaitFlag<0, PIPE_MTE3>(10u);
+                    if (!(id & 1u)) {
+                        AscendC::CrossCoreSetFlag<4, PIPE_MTE3>(11u);
+                    }
                 }
-                AscendC::SyncAll<false>();
                 if ASCEND_IS_AIC {
+                    AscendC::CrossCoreWaitFlag<4, PIPE_MTE2>(11u);
                     const bool even32 = MxQkv && p.hidden == 7168 && groups == 32;
                     if (rows > 304 && rows <= 384) {
                         if (even32) {
@@ -859,7 +1116,9 @@ private:
                         }
                     }
                 }
-                AscendC::SyncAll<false>();
+                if (first + tileSpan < p.rows) {
+                    AscendC::SyncAll<false>();
+                }
             }
         }
     }
@@ -1546,8 +1805,48 @@ private:
             phase ^= 1;
         }
     }
+    template <int TileM, int TileN, int L1K, int L0K>
+    __aicore__ __attribute__((noinline)) void StreamOutputReuseOp(const Params &p, GM_ADDR gated, uint32_t id,
+                                                                  uint32_t groups)
+    {
+        const uint32_t panels = OutputPanels(p.hidden, TileN);
+        const uint32_t width = p.heads * kHeadDim;
+        if (id >= panels) {
+            AscendC::CrossCoreWaitFlag<4, PIPE_MTE2>(HeadGroupReady::kGatedReady);
+            return;
+        }
+        AscendC::GlobalTensor<Bf> a, w, c;
+        a.SetGlobalBuffer(reinterpret_cast<__gm__ Bf *>(gated));
+        w.SetGlobalBuffer(reinterpret_cast<__gm__ Bf *>(p.recurrence.outWeight));
+        c.SetGlobalBuffer(reinterpret_cast<__gm__ Bf *>(p.recurrence.output));
+        if constexpr (MxQkv) {
+            if (width > 6 * kHeadDim && p.rows <= TileM) {
+                w.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+            }
+        } else {
+            w.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        }
+        auto x = tla::MakeTensor(a, tla::MakeLayout<Bf, Row>(p.rows, width), Catlass::Arch::PositionGM{});
+        auto wFull = tla::MakeTensor(w, tla::MakeLayout<Bf, Col>(width, p.hidden), Catlass::Arch::PositionGM{});
+        auto base = tla::MakeTensor(c, tla::MakeLayout<Bf, Row>(p.rows, p.hidden), Catlass::Arch::PositionGM{});
+        using Mmad = Catlass::Gemm::Tile::TileMmadTla<Arch, Bf, typename OutputCopy::LayoutTagL1A>;
+        using Op =
+            Catlass::Gemm::Block::BlockMmadTla<Policy, tla::Shape<tla::Int<TileM>, tla::Int<TileN>, tla::Int<L1K>>,
+                                               tla::Shape<tla::Int<TileM>, tla::Int<TileN>, tla::Int<L0K>>, Bf, Bf, Bf,
+                                               void, OutputCopy, Mmad>;
+        Op op(resource_);
+        // Overlap BlockMmadTla / layout setup with AIV recurrence, then wait once before the panel loop.
+        AscendC::CrossCoreWaitFlag<4, PIPE_MTE2>(HeadGroupReady::kGatedReady);
+        for (uint32_t j = id; j < panels; j += groups) {
+            const uint32_t col = j * TileN;
+            const uint32_t n = PanelWidth(p.hidden, col, TileN);
+            auto wt = GetTile(wFull, tla::MakeCoord(0, col), tla::MakeShape(width, n));
+            auto result = GetTile(base, tla::MakeCoord(0, col), tla::MakeShape(p.rows, n));
+            op(x, wt, result, Catlass::GemmCoord(p.rows, n, width));
+        }
+    }
     template <int TileM, int TileN, int L0K, int32_t HeadDelta = 0, bool Grouped = false,
-              uint32_t StreamGroupHeads = 0>
+              uint32_t StreamGroupHeads = 0, int MxL1K = 128>
     CATLASS_DEVICE void StreamOutput(const Params &p, GM_ADDR gated, uint32_t id, uint32_t groups)
     {
         const uint32_t panels = OutputPanels(p.hidden, TileN);
@@ -1568,7 +1867,7 @@ private:
                     gated, p.recurrence.outWeight, p.recurrence.output, 0, id * TileN, 0, id * TileN,
                     p.hidden, p.rows, width, PanelWidth(p.hidden, id * TileN, TileN));
             } else {
-                MatmulToGm<TileN, 128, L0K, TileM, true, HeadDelta, Grouped, StreamGroupHeads>(
+                MatmulToGm<TileN, MxL1K, L0K, TileM, true, HeadDelta, Grouped, StreamGroupHeads>(
                     gated, p.recurrence.outWeight, p.recurrence.output, 0, id * TileN, 0, id * TileN,
                     p.hidden, p.rows, width, PanelWidth(p.hidden, id * TileN, TileN));
             }
@@ -1576,8 +1875,11 @@ private:
             AscendC::SyncAll<false>();
         }
         for (uint32_t j = id + groups; j < panels; j += groups) {
-            MatmulToGm<TileN, 256, L0K, TileM>(gated, p.recurrence.outWeight, p.recurrence.output, 0, j * TileN, 0,
-                                               j * TileN, p.hidden, p.rows, width, PanelWidth(p.hidden, j * TileN, TileN));
+            constexpr int tailL1K = (MxQkv && TileM <= 64) ? MxL1K : 256;
+            const bool tailOneUse = (MxQkv && TileM <= 64 && width > 6 * kHeadDim);
+            MatmulToGm<TileN, tailL1K, L0K, TileM>(gated, p.recurrence.outWeight, p.recurrence.output, 0, j * TileN, 0,
+                                                   j * TileN, p.hidden, p.rows, width,
+                                                   PanelWidth(p.hidden, j * TileN, TileN), tailOneUse);
         }
     }
     // Each worker produces and consumes the same row range, so decay-B need not wait for Q/K/V.
@@ -1779,6 +2081,9 @@ private:
             if (!MxQkv && activeRows <= 16 && n > 128) {
                 MatmulToGm<256, 384, 64, 16>(p.hiddenStates, weight, dest, mRow0, weightCol, mRow0, col, stride,
                                              activeRows, p.hidden, n);
+            } else if (MxQkv && activeRows <= 16 && n <= 128) {
+                MatmulPlainToGm<128, 768, 128, 16>(p.hiddenStates, weight, dest, mRow0, weightCol, mRow0, col, stride,
+                                                   activeRows, p.hidden, n, oneUse);
             } else if (activeRows > 256 && activeRows <= 304) {
                 MatmulToGm<128, 256, 32, 304>(p.hiddenStates, weight, dest, mRow0, weightCol, mRow0, col, stride,
                                               activeRows, p.hidden, n);
@@ -1850,7 +2155,7 @@ private:
         }
         constexpr uint32_t waveLimit = 2;
         const uint32_t waves = singleWaveAll ? 1u : (p.heads < waveLimit ? p.heads : waveLimit);
-        bool overlap = p.rows <= 384 && (waves == 2 || (singleWaveAll && p.heads == 6 && p.hidden == 7168 && groups == 32));
+        bool overlap = p.rows <= 384 && (waves == 2 || (singleWaveAll && (p.heads == 6 || p.heads == 12) && p.hidden == 7168 && (groups == 32 || groups == 28)));
         // Short waves with at least one head per Cube can amortize the group notifications.
         const bool grouped = !MxQkv && !SpansTile && !reuseQ && !decayAReady && p.rows <= kSliceRows / 2 &&
                              groups >= HeadGroupReady::kPairReady && p.heads / 2 >= groups;
@@ -1929,21 +2234,26 @@ private:
                 ? 16u
                 : 0u;
         if (singleWaveAll && overlap) {
-            // Zero-round-inflation sub-wave streaming handoff for N=6 (waves=1, HeadDelta=-3 => firstWaveK=0):
-            // Keep S=1 Decode (rows < reqs * 2) on uniform single-signal streamStep=6 to eliminate B=48->49 sub-wave step.
-            const uint64_t r2 = (reqs * 2u + aivWorkers - 1) / aivWorkers;
-            const uint64_t r3 = (reqs * 3u + aivWorkers - 1) / aivWorkers;
-            const uint64_t r4 = (reqs * 4u + aivWorkers - 1) / aivWorkers;
-            if (uint64_t(p.rows) < reqs * 2u) {
-                streamStep = 6u;
-            } else if (3ull * r2 == fullRounds) {
-                streamStep = 2u;
-            } else if (2ull * r3 == fullRounds) {
-                streamStep = 3u;
-            } else if (r4 + r2 == fullRounds) {
-                streamStep = 4u;
+            if (p.heads == 12u) {
+                // Single-wave N=12 (activeBatch <= 5, <= 60 AIV tasks <= 64 workers): 1 round, single-signal handoff.
+                streamStep = 12u;
             } else {
-                streamStep = 6u;
+                // Zero-round-inflation sub-wave streaming handoff for N=6 (waves=1, HeadDelta=-3 => firstWaveK=0):
+                // Keep S=1 Decode (rows < reqs * 2) on uniform single-signal streamStep=6 to eliminate B=48->49 sub-wave step.
+                const uint64_t r2 = (reqs * 2u + aivWorkers - 1) / aivWorkers;
+                const uint64_t r3 = (reqs * 3u + aivWorkers - 1) / aivWorkers;
+                const uint64_t r4 = (reqs * 4u + aivWorkers - 1) / aivWorkers;
+                if (uint64_t(p.rows) < reqs * 2u) {
+                    streamStep = 6u;
+                } else if (3ull * r2 == fullRounds) {
+                    streamStep = 2u;
+                } else if (2ull * r3 == fullRounds) {
+                    streamStep = 3u;
+                } else if (r4 + r2 == fullRounds) {
+                    streamStep = 4u;
+                } else {
+                    streamStep = 6u;
+                }
             }
         }
         const bool use224 = MxQkv && p.hidden == 7168 && groups == 32 &&
@@ -1991,38 +2301,112 @@ private:
                     bool handledCoSchedOut = false;
                     if constexpr (MxQkv && SkippedPlanes == 2) {
                         if (p.coScheduleWaves == 2u && streamStep > 0 && p.rows <= 192) {
-                            if (streamStep == 2u)      StreamOutput<256, 224, 64, 0, false, 2>(p, gated, id, groups);
-                            else if (streamStep == 3u) StreamOutput<256, 224, 64, 0, false, 3>(p, gated, id, groups);
-                            else if (streamStep == 4u) StreamOutput<256, 224, 64, 0, false, 4>(p, gated, id, groups);
-                            else                       StreamOutput<256, 224, 64, 0, false, 6>(p, gated, id, groups);
+                            if (p.rows <= 16) {
+                                if (streamStep == 2u)      StreamOutput<16, 224, 64, 0, false, 2, 512>(p, gated, id, groups);
+                                else if (streamStep == 3u) StreamOutput<16, 224, 64, 0, false, 3, 512>(p, gated, id, groups);
+                                else if (streamStep == 4u) StreamOutput<16, 224, 64, 0, false, 4, 512>(p, gated, id, groups);
+                                else                       StreamOutput<16, 224, 64, 0, false, 6, 512>(p, gated, id, groups);
+                            } else if (p.rows <= 32) {
+                                if (streamStep == 2u)      StreamOutput<32, 224, 64, 0, false, 2, 384>(p, gated, id, groups);
+                                else if (streamStep == 3u) StreamOutput<32, 224, 64, 0, false, 3, 384>(p, gated, id, groups);
+                                else if (streamStep == 4u) StreamOutput<32, 224, 64, 0, false, 4, 384>(p, gated, id, groups);
+                                else                       StreamOutput<32, 224, 64, 0, false, 6, 384>(p, gated, id, groups);
+                            } else {
+                                if (streamStep == 2u)      StreamOutput<256, 224, 64, 0, false, 2>(p, gated, id, groups);
+                                else if (streamStep == 3u) StreamOutput<256, 224, 64, 0, false, 3>(p, gated, id, groups);
+                                else if (streamStep == 4u) StreamOutput<256, 224, 64, 0, false, 4>(p, gated, id, groups);
+                                else                       StreamOutput<256, 224, 64, 0, false, 6>(p, gated, id, groups);
+                            }
                             handledCoSchedOut = true;
                         }
                     }
                     if (handledCoSchedOut) {
                         // Co-scheduled N=12 streamed Out completed
+                    } else if (singleWaveAll && p.heads == 12u && streamStep == 12u) {
+                        // Reuse one BlockMmadTla instance across panels + single wait before loop (eliminates ST_XD_XN_IMM bubble)
+                        if (groups == 32u) {
+                            StreamOutputReuseOp<16, 224, 512, 64>(p, gated, id, groups);
+                        } else {
+                            StreamOutputReuseOp<16, 128, 768, 128>(p, gated, id, groups);
+                        }
+                    } else if (singleWaveAll && p.heads == 6u && streamStep == 6u && p.rows <= 64) {
+                        if (groups == 32u) {
+                            if (p.rows <= 16)      StreamOutputReuseOp<16, 224, 384, 64>(p, gated, id, groups);
+                            else if (p.rows <= 32) StreamOutputReuseOp<32, 224, 384, 64>(p, gated, id, groups);
+                            else                   StreamOutput<256, 224, 64, -3, false, 6>(p, gated, id, groups);
+                        } else {
+                            if (p.rows <= 16)      StreamOutputReuseOp<16, 128, 384, 128>(p, gated, id, groups);
+                            else if (p.rows <= 32) StreamOutputReuseOp<32, 128, 384, 128>(p, gated, id, groups);
+                            else                   StreamOutputReuseOp<64, 128, 384, 128>(p, gated, id, groups);
+                        }
                     } else if (singleWaveAll && streamStep == 2) {
-                        if (p.rows <= 256)      StreamOutput<256, 224, 64, -3, false, 2>(p, gated, id, groups);
-                        else if (p.rows <= 304) StreamOutput<304, 112, 32, -3, false, 2>(p, gated, id, groups);
-                        else                    StreamOutput<384, 112, 32, -3, false, 2>(p, gated, id, groups);
+                        if (groups == 28u) {
+                            if (p.rows <= 16)       StreamOutput<16, 128, 128, -3, false, 2, 384>(p, gated, id, groups);
+                            else if (p.rows <= 32)  StreamOutput<32, 128, 128, -3, false, 2, 384>(p, gated, id, groups);
+                            else if (p.rows <= 64)  StreamOutput<64, 128, 128, -3, false, 2, 384>(p, gated, id, groups);
+                            else if (p.rows <= 192) StreamOutput<192, 128, 64, -3, false, 2, 256>(p, gated, id, groups);
+                            else if (p.rows <= 256) StreamOutput<256, 128, 64, -3, false, 2>(p, gated, id, groups);
+                            else if (p.rows <= 304) StreamOutput<304, 128, 32, -3, false, 2>(p, gated, id, groups);
+                            else                    StreamOutput<384, 128, 32, -3, false, 2>(p, gated, id, groups);
+                        } else {
+                            if (p.rows <= 16)       StreamOutput<16, 224, 64, -3, false, 2, 384>(p, gated, id, groups);
+                            else if (p.rows <= 32)  StreamOutput<32, 224, 64, -3, false, 2, 384>(p, gated, id, groups);
+                            else if (p.rows <= 256) StreamOutput<256, 224, 64, -3, false, 2>(p, gated, id, groups);
+                            else if (p.rows <= 304) StreamOutput<304, 112, 32, -3, false, 2>(p, gated, id, groups);
+                            else                    StreamOutput<384, 112, 32, -3, false, 2>(p, gated, id, groups);
+                        }
                     } else if (singleWaveAll && streamStep == 3) {
-                        if (p.rows <= 256)      StreamOutput<256, 224, 64, -3, false, 3>(p, gated, id, groups);
-                        else if (p.rows <= 304) StreamOutput<304, 112, 32, -3, false, 3>(p, gated, id, groups);
-                        else                    StreamOutput<384, 112, 32, -3, false, 3>(p, gated, id, groups);
+                        if (groups == 28u) {
+                            if (p.rows <= 16)       StreamOutput<16, 128, 128, -3, false, 3, 384>(p, gated, id, groups);
+                            else if (p.rows <= 32)  StreamOutput<32, 128, 128, -3, false, 3, 384>(p, gated, id, groups);
+                            else if (p.rows <= 64)  StreamOutput<64, 128, 128, -3, false, 3, 384>(p, gated, id, groups);
+                            else if (p.rows <= 192) StreamOutput<192, 128, 64, -3, false, 3, 256>(p, gated, id, groups);
+                            else if (p.rows <= 256) StreamOutput<256, 128, 64, -3, false, 3>(p, gated, id, groups);
+                            else if (p.rows <= 304) StreamOutput<304, 128, 32, -3, false, 3>(p, gated, id, groups);
+                            else                    StreamOutput<384, 128, 32, -3, false, 3>(p, gated, id, groups);
+                        } else {
+                            if (p.rows <= 16)       StreamOutput<16, 224, 64, -3, false, 3, 384>(p, gated, id, groups);
+                            else if (p.rows <= 32)  StreamOutput<32, 224, 64, -3, false, 3, 384>(p, gated, id, groups);
+                            else if (p.rows <= 256) StreamOutput<256, 224, 64, -3, false, 3>(p, gated, id, groups);
+                            else if (p.rows <= 304) StreamOutput<304, 112, 32, -3, false, 3>(p, gated, id, groups);
+                            else                    StreamOutput<384, 112, 32, -3, false, 3>(p, gated, id, groups);
+                        }
                     } else if (singleWaveAll && streamStep == 4) {
-                        if (p.rows <= 256)      StreamOutput<256, 224, 64, -3, false, 4>(p, gated, id, groups);
-                        else if (p.rows <= 304) StreamOutput<304, 112, 32, -3, false, 4>(p, gated, id, groups);
-                        else                    StreamOutput<384, 112, 32, -3, false, 4>(p, gated, id, groups);
+                        if (groups == 28u) {
+                            if (p.rows <= 16)       StreamOutput<16, 128, 128, -3, false, 4, 384>(p, gated, id, groups);
+                            else if (p.rows <= 32)  StreamOutput<32, 128, 128, -3, false, 4, 384>(p, gated, id, groups);
+                            else if (p.rows <= 64)  StreamOutput<64, 128, 128, -3, false, 4, 384>(p, gated, id, groups);
+                            else if (p.rows <= 192) StreamOutput<192, 128, 64, -3, false, 4, 256>(p, gated, id, groups);
+                            else if (p.rows <= 256) StreamOutput<256, 128, 64, -3, false, 4>(p, gated, id, groups);
+                            else if (p.rows <= 304) StreamOutput<304, 128, 32, -3, false, 4>(p, gated, id, groups);
+                            else                    StreamOutput<384, 128, 32, -3, false, 4>(p, gated, id, groups);
+                        } else {
+                            if (p.rows <= 16)       StreamOutput<16, 224, 64, -3, false, 4, 384>(p, gated, id, groups);
+                            else if (p.rows <= 32)  StreamOutput<32, 224, 64, -3, false, 4, 384>(p, gated, id, groups);
+                            else if (p.rows <= 256) StreamOutput<256, 224, 64, -3, false, 4>(p, gated, id, groups);
+                            else if (p.rows <= 304) StreamOutput<304, 112, 32, -3, false, 4>(p, gated, id, groups);
+                            else                    StreamOutput<384, 112, 32, -3, false, 4>(p, gated, id, groups);
+                        }
                     } else if (singleWaveAll && streamStep == 6) {
-                        if (p.rows <= 256)      StreamOutput<256, 224, 64, -3, false, 6>(p, gated, id, groups);
-                        else if (p.rows <= 304) StreamOutput<304, 112, 32, -3, false, 6>(p, gated, id, groups);
-                        else                    StreamOutput<384, 112, 32, -3, false, 6>(p, gated, id, groups);
+                        if (groups == 28u) {
+                            if (p.rows <= 192)      StreamOutput<192, 128, 64, -3, false, 6, 256>(p, gated, id, groups);
+                            else if (p.rows <= 256) StreamOutput<256, 128, 64, -3, false, 6>(p, gated, id, groups);
+                            else if (p.rows <= 304) StreamOutput<304, 128, 32, -3, false, 6>(p, gated, id, groups);
+                            else                    StreamOutput<384, 128, 32, -3, false, 6>(p, gated, id, groups);
+                        } else {
+                            if (p.rows <= 256)      StreamOutput<256, 224, 64, -3, false, 6>(p, gated, id, groups);
+                            else if (p.rows <= 304) StreamOutput<304, 112, 32, -3, false, 6>(p, gated, id, groups);
+                            else                    StreamOutput<384, 112, 32, -3, false, 6>(p, gated, id, groups);
+                        }
                     } else if (streamStep == 16) {
                         if (headDelta == -16) {
-                            if (p.rows <= 256) StreamOutput<256, 224, 64, -16, false, 16>(p, gated, id, groups);
-                            else               StreamOutput<384, 112, 32, -16, false, 16>(p, gated, id, groups);
+                            if (p.rows <= 16)       StreamOutput<16, 224, 64, -16, false, 16, 512>(p, gated, id, groups);
+                            else if (p.rows <= 256) StreamOutput<256, 224, 64, -16, false, 16>(p, gated, id, groups);
+                            else                    StreamOutput<384, 112, 32, -16, false, 16>(p, gated, id, groups);
                         } else {
-                            if (p.rows <= 256) StreamOutput<256, 224, 64, 0, false, 16>(p, gated, id, groups);
-                            else               StreamOutput<384, 112, 32, 0, false, 16>(p, gated, id, groups);
+                            if (p.rows <= 16)       StreamOutput<16, 224, 64, 0, false, 16, 512>(p, gated, id, groups);
+                            else if (p.rows <= 256) StreamOutput<256, 224, 64, 0, false, 16>(p, gated, id, groups);
+                            else                    StreamOutput<384, 112, 32, 0, false, 16>(p, gated, id, groups);
                         }
                     } else if (MxQkv && headDelta == -16) {
                         if (p.rows <= 256) {
@@ -2099,12 +2483,36 @@ private:
                 }
             }
             if (!(streamStep > 0 && tick == waves)) {
-                if ASCEND_IS_AIV {
-                    AscendC::SyncAll<false>();
-                }
-                if ASCEND_IS_AIC {
-                    if (!overlap || tick != waves) {
+                if constexpr (MxQkv) {
+                    if (overlap && tick == waves) {
+                        if ASCEND_IS_AIV {
+                            AscendC::SyncAll<false>();
+                        }
+                    } else {
+                        // Symmetric hardware FFTS+ all-AIC <-> all-AIV barrier (zero GM atomic SyncAll)
+                        if ASCEND_IS_AIC {
+                            AscendC::CrossCoreSetFlag<0, PIPE_FIX>(13u);
+                            AscendC::CrossCoreWaitFlag<0, PIPE_FIX>(13u);
+                            AscendC::CrossCoreSetFlag<2, PIPE_FIX>(14u);
+                            AscendC::CrossCoreWaitFlag<4, PIPE_MTE2>(11u);
+                        }
+                        if ASCEND_IS_AIV {
+                            AscendC::CrossCoreSetFlag<0, PIPE_MTE3>(10u);
+                            AscendC::CrossCoreWaitFlag<0, PIPE_MTE3>(10u);
+                            if (!(id & 1u)) {
+                                AscendC::CrossCoreSetFlag<4, PIPE_MTE3>(11u);
+                            }
+                            AscendC::CrossCoreWaitFlag<2, PIPE_MTE2>(14u);
+                        }
+                    }
+                } else {
+                    if ASCEND_IS_AIV {
                         AscendC::SyncAll<false>();
+                    }
+                    if ASCEND_IS_AIC {
+                        if (!overlap || tick != waves) {
+                            AscendC::SyncAll<false>();
+                        }
                     }
                 }
             }

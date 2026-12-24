@@ -256,11 +256,12 @@ extern "C" __global__ __aicore__ void mega_recurrent_kda(GM_ADDR x, GM_ADDR qkv,
         recurrence.crosses = (params.rows <= 64) ? 0u : uint32_t(trueCrosses);
         const uint64_t planeCols = 4ull * params.heads * 128 + (params.heads + 15) / 16 * 16;
         const uint32_t minShardLen = (params.heads == 12u) ? 16u : 32u;
+        const uint32_t aicCores = AscendC::GetBlockNum();
         const bool preferValueShards =
             params.hasT01Workspace
                 ? (params.rows >= minShardLen && params.rows <= 384u && longest >= minShardLen &&
                    params.activeBatch <= 24u &&
-                   uint64_t(params.heads) * (params.activeBatch + longCnt) <= 64u &&
+                   uint64_t(params.heads) * (params.activeBatch + longCnt) <= 2u * aicCores &&
                    planeCols <= params.hidden && out != x)
                 : (recurrence.crosses != 0 && params.rows >= 64u && params.rows <= 384u &&
                    longest > kda::kSliceRows &&
@@ -270,10 +271,14 @@ extern "C" __global__ __aicore__ void mega_recurrent_kda(GM_ADDR x, GM_ADDR qkv,
         params.prestageValueShards = params.hasT01Workspace && preferValueShards;
         const bool resident = params.hasT01Workspace && !preferValueShards;
         recurrence.staged = preferValueShards ? 0 : ((!recurrence.crosses || resident) ? 3 : 0);
-        if (params.hidden == 7168 && AscendC::GetBlockNum() == 32) {
-            if (params.heads == 6 && params.rows <= 192 && (params.prestageValueShards || recurrence.staged == 3)) {
+        if (params.hidden == 7168 && (aicCores == 32u || aicCores == 28u)) {
+            if (params.heads == 6 && params.rows <= 192 &&
+                (params.prestageValueShards || recurrence.staged == 3)) {
                 params.coScheduleWaves = 1u;
-            } else if (params.heads == 12 && params.rows <= 168 && !params.prestageValueShards && recurrence.staged == 3) {
+            } else if (params.heads == 12 && params.rows <= 16 &&
+                       !params.prestageValueShards && recurrence.staged == 3) {
+                params.coScheduleWaves = 1u;
+            } else if (params.heads == 12 && params.rows <= 168 && aicCores == 32u && !params.prestageValueShards && recurrence.staged == 3) {
                 params.coScheduleWaves = 2u;
             }
         }
@@ -291,7 +296,19 @@ extern "C" __global__ __aicore__ void mega_recurrent_kda(GM_ADDR x, GM_ADDR qkv,
             kda::QuantizeHiddenSimd(resource, x, out, scales, params.rows, params.hidden,
                 aivId, aivNum, tilingData.mxAlgorithm);
         }
-        AscendC::SyncAll<false>();
+        if ASCEND_IS_AIV {
+            // Hardware FFTS+ all-AIV -> all-AIC barrier (zero GM atomic SyncAll across all MxQkv paths)
+            AscendC::CrossCoreSetFlag<0, PIPE_MTE3>(10u);
+            AscendC::CrossCoreWaitFlag<0, PIPE_MTE3>(10u);
+            if (!(uint32_t(AscendC::GetBlockIdx()) & 1u)) {
+                AscendC::CrossCoreSetFlag<4, PIPE_MTE3>(11u);
+            }
+        }
+        if ASCEND_IS_AIC {
+            AscendC::CrossCoreSetFlag<0, PIPE_FIX>(12u);
+            AscendC::CrossCoreWaitFlag<0, PIPE_MTE2>(12u);
+            AscendC::CrossCoreWaitFlag<4, PIPE_MTE2>(11u);
+        }
         if (params.coScheduleWaves > 0) {
             kda::MegaKernel<false, false, true>{resource}.ProjectCoScheduledPhase1(params, out, scales);
         } else if ASCEND_IS_AIC {
@@ -312,9 +329,19 @@ extern "C" __global__ __aicore__ void mega_recurrent_kda(GM_ADDR x, GM_ADDR qkv,
                 kda::MegaKernel<true, true, true>{resource}.CopyConvHistorySnapshot(
                     params, 0, params.rows, histDst, uint32_t(AscendC::GetBlockIdx()),
                     uint32_t(2 * AscendC::GetBlockNum()));
+                AscendC::CrossCoreSetFlag<0, PIPE_MTE3>(10u);
+                AscendC::CrossCoreWaitFlag<0, PIPE_MTE2>(10u);
             }
         }
-        AscendC::SyncAll<false>();
+        if ASCEND_IS_AIC {
+            // Hardware FFTS+ all-AIC -> all-AIV barrier (AIC proceeds straight to Stage 2 setup!)
+            AscendC::CrossCoreSetFlag<0, PIPE_FIX>(13u);
+            AscendC::CrossCoreWaitFlag<0, PIPE_FIX>(13u);
+            AscendC::CrossCoreSetFlag<2, PIPE_FIX>(14u);
+        }
+        if ASCEND_IS_AIV {
+            AscendC::CrossCoreWaitFlag<2, PIPE_MTE2>(14u);
+        }
         if (recurrence.staged == 0) {
             kda::MegaKernel<true, true, true> op(resource);
             op(params);

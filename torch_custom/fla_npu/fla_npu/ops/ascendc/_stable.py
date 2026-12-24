@@ -773,6 +773,19 @@ def npu_mega_recurrent_kda(
             cu_seqlens = host_metadata(cu_seqlens, (torch.int32, torch.int64))
         if transfers:
             torch.npu.current_stream(hidden_states.device).synchronize()
+    if hidden_states.ndim == 3:
+        seq_len = int(hidden_states.shape[1])
+        if conv_state.ndim >= 2 and conv_state.shape[1] < seq_len + 2:
+            raise ValueError(
+                f"conv_state.shape[1]={conv_state.shape[1]} is smaller than required seq_len + 2 "
+                f"({seq_len + 2}) for BSH seq_len={seq_len}"
+            )
+        for rname, rtensor in (("replay_u", replay_u), ("replay_k", replay_k), ("replay_decay", replay_decay)):
+            if rtensor.ndim >= 3 and rtensor.shape[2] < seq_len:
+                raise ValueError(
+                    f"{rname}.shape[2]={rtensor.shape[2]} is smaller than required seq_len ({seq_len}) "
+                    f"for BSH seq_len={seq_len}"
+                )
     result = _op("npu_mega_recurrent_kda")(
         hidden_states,
         qkv_projection_weight,
