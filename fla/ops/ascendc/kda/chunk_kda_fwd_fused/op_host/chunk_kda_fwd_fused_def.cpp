@@ -42,6 +42,11 @@ public:
         this->Output("kg").ParamType(REQUIRED).DataType(dataTypes).Format(formats).UnknownShapeFormat(formats);
         this->Output("v_new").ParamType(REQUIRED).DataType(dataTypes).Format(formats).UnknownShapeFormat(formats);
         this->Output("h").ParamType(REQUIRED).DataType(dataTypes).Format(formats).UnknownShapeFormat(formats);
+        this->Output("q_hat").ParamType(REQUIRED).DataType(dataTypes).Format(formats).UnknownShapeFormat(formats);
+        this->Output("k_hat").ParamType(REQUIRED).DataType(dataTypes).Format(formats).UnknownShapeFormat(formats);
+        this->Output("q_rstd").ParamType(REQUIRED).DataType(stateTypes).Format(formats).UnknownShapeFormat(formats);
+        this->Output("k_rstd").ParamType(REQUIRED).DataType(stateTypes).Format(formats).UnknownShapeFormat(formats);
+        this->Output("beta_eff").ParamType(REQUIRED).DataType(stateTypes).Format(formats).UnknownShapeFormat(formats);
 
         this->Attr("layout").AttrType(OPTIONAL).String("TND");
         this->Attr("scale").AttrType(REQUIRED).Float(1.0);

@@ -19,6 +19,49 @@ const aclTensor *ChunkKdaFwd32OutputOrPlaceholder(aclOpExecutor *executor, const
     return output == nullptr ? AllocTensor(executor, MakeShape({1, 1, 1}), dtype) : output;
 }
 
+struct ChunkKdaFwd32SavedCompute {
+    const aclTensor *qHat = nullptr;
+    const aclTensor *kHat = nullptr;
+    const aclTensor *qRstd = nullptr;
+    const aclTensor *kRstd = nullptr;
+    const aclTensor *betaEff = nullptr;
+    bool ok = false;
+};
+
+ChunkKdaFwd32SavedCompute MakeChunkKdaFwd32SavedCompute(
+    const ChunkKdaFwdParams &params, const KdaShapeInfo &info, aclOpExecutor *executor)
+{
+    ChunkKdaFwd32SavedCompute out;
+    const bool anySaved = params.qHatOut != nullptr || params.kHatOut != nullptr ||
+                          params.qRstdOut != nullptr || params.kRstdOut != nullptr ||
+                          params.betaEffOut != nullptr;
+    auto prepare = [&](const aclTensor *publicOut, const op::Shape &shape, DataType dtype) {
+        if (publicOut != nullptr) return publicOut;
+        return anySaved ? AllocTensor(executor, shape, dtype)
+                        : AllocTensor(executor, MakeShape({1, 1, 1}), dtype);
+    };
+    const auto qkMatrix = [&]() {
+        return info.isRank3 ? MakeShape({info.hNum, info.seqlen, info.kDim})
+                            : MakeShape({info.batch, info.hNum, info.seqlen, info.kDim});
+    };
+    const auto qkScalar = [&]() {
+        return info.isRank3 ? MakeShape({info.hNum, info.seqlen})
+                            : MakeShape({info.batch, info.hNum, info.seqlen});
+    };
+    const auto valueScalar = [&]() {
+        return info.isRank3 ? MakeShape({info.hvNum, info.seqlen})
+                            : MakeShape({info.batch, info.hvNum, info.seqlen});
+    };
+    out.qHat = prepare(params.qHatOut, qkMatrix(), params.q->GetDataType());
+    out.kHat = prepare(params.kHatOut, qkMatrix(), params.q->GetDataType());
+    out.qRstd = prepare(params.qRstdOut, qkScalar(), DataType::DT_FLOAT);
+    out.kRstd = prepare(params.kRstdOut, qkScalar(), DataType::DT_FLOAT);
+    out.betaEff = prepare(params.betaEffOut, valueScalar(), DataType::DT_FLOAT);
+    out.ok = out.qHat != nullptr && out.kHat != nullptr && out.qRstd != nullptr &&
+             out.kRstd != nullptr && out.betaEff != nullptr;
+    return out;
+}
+
 aclnnStatus CheckChunkKdaFwd32Layout(const ChunkKdaFwdParams &params, KdaFwdLayout &layout)
 {
     if (params.layout == nullptr) {
@@ -617,7 +660,37 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
         }
     }
 
+    const bool hOnlyExport = params.hOut != nullptr && params.gkOut == nullptr &&
+                             params.qgOut == nullptr && params.kgOut == nullptr && params.vNewOut == nullptr;
+    const bool anySaved = params.qHatOut != nullptr || params.kHatOut != nullptr ||
+                          params.qRstdOut != nullptr || params.kRstdOut != nullptr || params.betaEffOut != nullptr;
+    const bool savedOnlyExport = anySaved && params.hOut == nullptr && params.gkOut == nullptr &&
+                                 params.qgOut == nullptr && params.kgOut == nullptr && params.vNewOut == nullptr;
+    const bool allocateRecomputeScratch = hOnlyExport || savedOnlyExport;
+    const aclTensor *gkCompute = params.gkOut;
+    const aclTensor *qgCompute = params.qgOut;
+    const aclTensor *kgCompute = params.kgOut;
+    const aclTensor *vNewCompute = params.vNewOut;
+    if (allocateRecomputeScratch) {
+        gkCompute = AllocTensor(executor, gNtd->GetViewShape(), DataType::DT_FLOAT);
+        qgCompute = AllocTensor(executor, qNtd->GetViewShape(), params.q->GetDataType());
+        kgCompute = AllocTensor(executor, kNtd->GetViewShape(), params.k->GetDataType());
+        vNewCompute = AllocTensor(executor, vNtd->GetViewShape(), params.v->GetDataType());
+        if (!(gkCompute != nullptr && qgCompute != nullptr && kgCompute != nullptr && vNewCompute != nullptr)) {
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: failed to allocate h-only recompute scratch", __func__);
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+    }
     const aclTensor *hCompute = params.hOut;
+    if (savedOnlyExport) {
+        hCompute = AllocTensor(executor,
+            MakeShape({info.batch, info.totalChunks, info.hvNum, info.kDim, info.vDim}),
+            params.q->GetDataType());
+        if (!(hCompute != nullptr)) {
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: failed to allocate saved-only h scratch", __func__);
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+    }
     if (params.hOut != nullptr && params.stateVFirst) {
         hCompute = AllocTensor(executor,
             MakeShape({info.batch, info.totalChunks, info.hvNum, info.kDim, info.vDim}),
@@ -628,21 +701,28 @@ aclnnStatus RunChunkKdaFwd32FusedDense(ChunkKdaFwdParams &params, aclOpExecutor 
         }
     }
 
+    const auto savedCompute = MakeChunkKdaFwd32SavedCompute(params, info, executor);
+    if (!savedCompute.ok) {
+        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: failed to allocate saved-value outputs", __func__);
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
+
     const aclTensor *fused = l0op::KdaChunkForwardFused(
         qNtd, kNtd, vNtd, gNtd, betaNtd, params.aLogOptional, params.dtBiasOptional,
         initialStateHead, params.scale, params.lowerBound, params.attnOut, finalStateTmp,
         params.aqkOut, params.akkOut,
-        ChunkKdaFwd32OutputOrPlaceholder(executor, params.gkOut, DataType::DT_FLOAT),
-        ChunkKdaFwd32OutputOrPlaceholder(executor, params.qgOut, params.q->GetDataType()),
-        ChunkKdaFwd32OutputOrPlaceholder(executor, params.kgOut, params.q->GetDataType()),
-        ChunkKdaFwd32OutputOrPlaceholder(executor, params.vNewOut, params.q->GetDataType()),
+        ChunkKdaFwd32OutputOrPlaceholder(executor, gkCompute, DataType::DT_FLOAT),
+        ChunkKdaFwd32OutputOrPlaceholder(executor, qgCompute, params.q->GetDataType()),
+        ChunkKdaFwd32OutputOrPlaceholder(executor, kgCompute, params.q->GetDataType()),
+        ChunkKdaFwd32OutputOrPlaceholder(executor, vNewCompute, params.q->GetDataType()),
         ChunkKdaFwd32OutputOrPlaceholder(executor, hCompute, params.q->GetDataType()),
-        nullptr /* dense 无 cu_seqlens */, executor, "BSND");
+        savedCompute.qHat, savedCompute.kHat, savedCompute.qRstd, savedCompute.kRstd,
+        savedCompute.betaEff, nullptr /* dense 无 cu_seqlens */, executor, "BSND");
     if (!(fused != nullptr)) {
         OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: fused != nullptr failed", __func__);
         return ACLNN_ERR_INNER_NULLPTR;
     }
-    if (hCompute != params.hOut) {
+    if (params.hOut != nullptr && hCompute != params.hOut) {
         const aclTensor *hResult = TransposeLastTwo(hCompute, executor);
         if (!(hResult != nullptr && l0op::ViewCopy(hResult, params.hOut, executor) != nullptr)) {
             OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: stateVFirst h ViewCopy failed", __func__);
@@ -731,6 +811,26 @@ aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor
             return ACLNN_ERR_INNER_NULLPTR;
         }
     }
+    const bool fullExports = params.gkOut != nullptr && params.qgOut != nullptr && params.kgOut != nullptr &&
+                             params.vNewOut != nullptr && params.hOut != nullptr;
+    const bool hOnlyExport = params.hOut != nullptr && params.gkOut == nullptr &&
+                             params.qgOut == nullptr && params.kgOut == nullptr && params.vNewOut == nullptr;
+    const bool anySaved = params.qHatOut != nullptr || params.kHatOut != nullptr ||
+                          params.qRstdOut != nullptr || params.kRstdOut != nullptr || params.betaEffOut != nullptr;
+    const bool savedOnlyExport = anySaved && params.hOut == nullptr && params.gkOut == nullptr &&
+                                 params.qgOut == nullptr && params.kgOut == nullptr && params.vNewOut == nullptr;
+    const bool allocateRecomputeScratch = hOnlyExport || savedOnlyExport;
+    const bool scheduledExports = fullExports || hOnlyExport || savedOnlyExport;
+    if (scheduledExports && !bnsdVarlen && std::strcmp(params.layout, "NTD") != 0) {
+        qTok = Transpose(qTok, {1, 0, 2}, executor);
+        kTok = Transpose(kTok, {1, 0, 2}, executor);
+        vTok = Transpose(vTok, {1, 0, 2}, executor);
+        gTok = Transpose(gTok, {1, 0, 2}, executor);
+        if (!(qTok != nullptr && kTok != nullptr && vTok != nullptr && gTok != nullptr)) {
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: full-export TND to NTD transpose failed", __func__);
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+    }
     // beta 仅 token-major 需要转置为头连续 [HV,T]；NTD 和 BNSD 输入已是该布局。
     if (!bnsdVarlen && std::strcmp(params.layout, "NTD") != 0) {
         betaTok = Transpose(betaTok, {1, 0}, executor);
@@ -778,7 +878,30 @@ aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor
         }
     }
 
+    const aclTensor *gkCompute = params.gkOut;
+    const aclTensor *qgCompute = params.qgOut;
+    const aclTensor *kgCompute = params.kgOut;
+    const aclTensor *vNewCompute = params.vNewOut;
+    if (allocateRecomputeScratch) {
+        gkCompute = AllocTensor(executor, gTok->GetViewShape(), DataType::DT_FLOAT);
+        qgCompute = AllocTensor(executor, qTok->GetViewShape(), params.q->GetDataType());
+        kgCompute = AllocTensor(executor, kTok->GetViewShape(), params.k->GetDataType());
+        vNewCompute = AllocTensor(executor, vTok->GetViewShape(), params.v->GetDataType());
+        if (!(gkCompute != nullptr && qgCompute != nullptr && kgCompute != nullptr && vNewCompute != nullptr)) {
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: failed to allocate varlen h-only recompute scratch", __func__);
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+    }
     const aclTensor *hCompute = params.hOut;
+    if (savedOnlyExport) {
+        hCompute = AllocTensor(executor,
+            MakeShape({info.totalChunks, info.hvNum, info.kDim, info.vDim}),
+            params.q->GetDataType());
+        if (!(hCompute != nullptr)) {
+            OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: failed to allocate varlen saved-only h scratch", __func__);
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+    }
     if (params.hOut != nullptr && params.stateVFirst) {
         const bool rank5 = Rank(params.hOut) == 5;
         hCompute = AllocTensor(executor,
@@ -791,22 +914,29 @@ aclnnStatus RunChunkKdaFwd32FusedVarlen(ChunkKdaFwdParams &params, aclOpExecutor
         }
     }
 
+    const auto savedCompute = MakeChunkKdaFwd32SavedCompute(params, info, executor);
+    if (!savedCompute.ok) {
+        OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: failed to allocate saved-value outputs", __func__);
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
+
     const aclTensor *fused = l0op::KdaChunkForwardFused(
         qTok, kTok, vTok, gTok, betaTok, params.aLogOptional, params.dtBiasOptional,
         initialStateHead, params.scale, params.lowerBound, oTok, finalStateTmp,
         params.aqkOut, params.akkOut,
-        ChunkKdaFwd32OutputOrPlaceholder(executor, params.gkOut, DataType::DT_FLOAT),
-        ChunkKdaFwd32OutputOrPlaceholder(executor, params.qgOut, params.q->GetDataType()),
-        ChunkKdaFwd32OutputOrPlaceholder(executor, params.kgOut, params.q->GetDataType()),
-        ChunkKdaFwd32OutputOrPlaceholder(executor, params.vNewOut, params.q->GetDataType()),
+        ChunkKdaFwd32OutputOrPlaceholder(executor, gkCompute, DataType::DT_FLOAT),
+        ChunkKdaFwd32OutputOrPlaceholder(executor, qgCompute, params.q->GetDataType()),
+        ChunkKdaFwd32OutputOrPlaceholder(executor, kgCompute, params.q->GetDataType()),
+        ChunkKdaFwd32OutputOrPlaceholder(executor, vNewCompute, params.q->GetDataType()),
         ChunkKdaFwd32OutputOrPlaceholder(executor, hCompute, params.q->GetDataType()),
-        params.cuSeqlensOptional, executor,
-        (bnsdVarlen || std::strcmp(params.layout, "NTD") == 0) ? "NTD" : "TND");
+        savedCompute.qHat, savedCompute.kHat, savedCompute.qRstd, savedCompute.kRstd,
+        savedCompute.betaEff, params.cuSeqlensOptional, executor,
+        scheduledExports ? "NTD" : ((bnsdVarlen || std::strcmp(params.layout, "NTD") == 0) ? "NTD" : "TND"));
     if (!(fused != nullptr)) {
         OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: fused != nullptr failed", __func__);
         return ACLNN_ERR_INNER_NULLPTR;
     }
-    if (hCompute != params.hOut) {
+    if (params.hOut != nullptr && hCompute != params.hOut) {
         const aclTensor *hResult = TransposeLastTwo(hCompute, executor);
         if (!(hResult != nullptr && l0op::ViewCopy(hResult, params.hOut, executor) != nullptr)) {
             OP_LOGE_WITHOUT_REPORT(OP_NAME, "%s: varlen stateVFirst h ViewCopy failed", __func__);

@@ -21,7 +21,8 @@ const aclTensor *KdaChunkForwardFused(
     const aclTensor *initialState, double scale, double lowerBound,
     const aclTensor *o, const aclTensor *finalState, const aclTensor *aqk, const aclTensor *akk,
     const aclTensor *gk, const aclTensor *qg, const aclTensor *kg, const aclTensor *vNew, const aclTensor *h,
-    const aclIntArray *cuSeqlens, aclOpExecutor *executor, const char *layout = "TND");
+    const aclTensor *qHat, const aclTensor *kHat, const aclTensor *qRstd, const aclTensor *kRstd,
+    const aclTensor *betaEff, const aclIntArray *cuSeqlens, aclOpExecutor *executor, const char *layout = "TND");
 
 } // namespace l0op
 

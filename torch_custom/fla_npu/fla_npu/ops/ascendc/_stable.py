@@ -1485,11 +1485,6 @@ def npu_chunk_kda_fwd(q, k, v, g, beta, scale, chunk_size=64, *,
             raise RuntimeError(
                 "npu_chunk_kda_fwd: chunk_size=32 (fused kernel) requires "
                 "use_gate_in_kernel=True with A_log.")
-        if any(value is not None for value in
-               (q_hat_out, k_hat_out, q_rstd_out, k_rstd_out, beta_eff_out)):
-            raise RuntimeError(
-                "npu_chunk_kda_fwd: chunk_size=32 (fused kernel) does not export "
-                "backward saved values (q_hat/k_hat/q_rstd/k_rstd/beta_eff).")
     elif (use_qk_l2norm_in_kernel or use_beta_sigmoid_in_kernel
             or allow_neg_eigval or not use_exp2):
         if (q.dtype != torch.bfloat16 or key_dim != 128 or value_dim != 128

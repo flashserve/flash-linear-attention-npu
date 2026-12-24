@@ -248,40 +248,6 @@ template <typename T, bool IsVarlen, bool HasTail>
 		akk_base = (uint64_t)akk;
 	}
 
-template <typename T, bool IsVarlen, bool HasTail>
-	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::BindRecomputeOutputs(
-		GM_ADDR gk, GM_ADDR qg, GM_ADDR kg, GM_ADDR vNew, GM_ADDR h,
-		const __gm__ KdaFd32TilingData *td)
-	{
-		gk_base = (uint64_t)gk;
-		qg_base = (uint64_t)qg;
-		kg_base = (uint64_t)kg;
-		v_new_base = (uint64_t)vNew;
-		h_base = (uint64_t)h;
-		output_gk = (uint32_t)td->outputGk;
-		output_qg = (uint32_t)td->outputQg;
-		output_kg = (uint32_t)td->outputKg;
-		output_v_new = (uint32_t)td->outputVNew;
-		output_h = (uint32_t)td->outputH;
-	}
-
-template <typename T, bool IsVarlen, bool HasTail>
-	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::BindRecomputeTask()
-	{
-		if (output_gk) {
-			gk_gm.SetGlobalBuffer((__gm__ float *)gk_base + (task_head * total_tokens + task_tokens) * key_dim);
-		}
-		if (output_qg) {
-			qg_gm.SetGlobalBuffer((__gm__ T *)qg_base + (task_head * total_tokens + task_tokens) * key_dim);
-		}
-		if (output_kg) {
-			kg_gm.SetGlobalBuffer((__gm__ T *)kg_base + (task_head * total_tokens + task_tokens) * key_dim);
-		}
-		if (output_h) {
-			h_gm.SetGlobalBuffer((__gm__ T *)h_base);
-		}
-	}
-
 // Convert one 32x32 BF16 NZ tile to ND in the unused tail of its score slot.
 // Eight contiguous half-rows are loaded per register and scattered with a
 // two-block destination stride. The original NZ tile remains intact for UB->L1.
@@ -322,48 +288,6 @@ template <typename T, bool IsVarlen, bool HasTail>
 		AscendC::LocalTensor<T> srcT = src.template ReinterpretCast<T>();
 		AscendC::DataCopy(dst[(uint64_t)rowBase * chunk_size],
 			srcT[chunk_size * chunk_size], (uint32_t)validRows * chunk_size);
-	}
-
-template <typename T, bool IsVarlen, bool HasTail>
-	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::StorePreviousHToGm(__ubuf__ void *sUb, int loopId, int chunkInGroup)
-	{
-		if (!output_h) {
-			return;
-		}
-		const int64_t chunkRowBase = tokens_per_group * (int64_t)loopId + chunk_size * (int64_t)chunkInGroup;
-		if (chunkRowBase >= (int64_t)seq_len) {
-			return;
-		}
-		const int64_t chunkGlobal = task_chunk_base + chunkRowBase / chunk_size;
-		constexpr uint16_t rowsPerCopy = chunk_half_rows / 2;
-		const uint64_t offset = (chunkGlobal * hv_real + task_head) * key_dim * value_dim
-			+ (uint64_t)subid * state_k_half * value_dim;
-		const uint32_t scratchAddr = addrUB[v_corr1_ub] * ub_addr_unit;
-		AscendC::LocalTensor<float> stage(AscendC::TPosition::VECCALC, scratchAddr, rowsPerCopy * value_dim);
-		AscendC::LocalTensor<T> out(AscendC::TPosition::VECCALC, scratchAddr, rowsPerCopy * value_dim);
-		for (uint16_t rowBegin = 0; rowBegin < state_k_half; rowBegin += rowsPerCopy) {
-			__VEC_SCOPE__ {
-				AscendC::Reg::MaskReg pregF32 = AscendC::Reg::CreateMask<uint8_t, AscendC::Reg::MaskPattern::ALL>();
-				AscendC::Reg::MaskReg pregBf16 = AscendC::Reg::CreateMask<uint16_t, AscendC::Reg::MaskPattern::ALL>();
-				for (uint16_t row = 0; row < rowsPerCopy; ++row) {
-					AscendC::Reg::RegTensor<T> vregB;
-					AscendC::Reg::RegTensor<float> vregF0, vregF1;
-					AscendC::Reg::DataCopy<T, AscendC::Reg::DataCopyMode::DATA_BLOCK_COPY>(
-						vregB, (__ubuf__ T *)sUb + (rowBegin + row) * fractal_len,
-						fv_block_bytes / block_bytes, pregBf16);
-					AscendC::Reg::Cast<float, T, bf2fZero>(vregF0, vregB, pregF32);
-					AscendC::Reg::Cast<float, T, bf2fOne>(vregF1, vregB, pregF32);
-					AscendC::Reg::DataCopy<float, StoreDist::DIST_INTLV_B32>(
-						(__ubuf__ float *)stage.GetPhyAddr() + row * value_dim, vregF0, vregF1, pregF32);
-				}
-			}
-			AscendC::Cast(out, stage, AscendC::RoundMode::CAST_RINT, rowsPerCopy * value_dim);
-			AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
-			AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
-			AscendC::DataCopy(h_gm[offset + (uint64_t)rowBegin * value_dim], out, rowsPerCopy * value_dim);
-			AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(0);
-			AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
-		}
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -495,7 +419,6 @@ template <typename T, bool IsVarlen, bool HasTail>
 		const uint32_t hv = (uint32_t)hv_real;
 		const uint32_t seq = fh / hv;
 		const uint32_t head = fh - seq * hv;
-		task_head = head;
 		const uint32_t qk_head = head / qk_group;
 		const __gm__ int64_t *cu = (const __gm__ int64_t *)cu_base;
 		const int64_t tok0 = cu[seq];
@@ -503,13 +426,6 @@ template <typename T, bool IsVarlen, bool HasTail>
 		const int64_t len = tok1 - tok0;
 		task_empty = (len <= 0) ? 1 : 0;
 		task_tokens = (uint64_t)tok0;
-		task_chunk_base = 0;
-		if (output_h) {
-			for (uint32_t prev = 0; prev < seq; ++prev) {
-				const int64_t prevLen = cu[prev + 1] - cu[prev];
-				task_chunk_base += prevLen > 0 ? (prevLen + chunk_size - 1) / chunk_size : 0;
-			}
-		}
 		seq_len = task_empty ? 1 : (uint64_t)len;
 		group_count = task_empty ? 0 : (uint32_t)((len + tokens_per_group - 1) / tokens_per_group);
 		has_tail_ = (seq_len % tokens_per_group != 0) ? 1 : 0;
@@ -558,7 +474,6 @@ template <typename T, bool IsVarlen, bool HasTail>
 			gm_ub_single<1, key_dim, 4>(dt_ub, dt_gm);
 		}
 		gqkdb_cnt = 0; v_cnt = 0; out_cnt = 0; arrive_cnt = 0;
-		BindRecomputeTask();
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -585,9 +500,6 @@ template <bool varlen>
 			return;
 		}
 		task_empty = 0;
-		task_chunk_base = output_h && hv_real ? (fh / hv_real) * ((seq_len + chunk_size - 1) / chunk_size) : 0;
-		task_head = hv_real ? fh % hv_real : fh;
-		task_tokens = hv_real ? (fh / hv_real) * hv_real * seq_len : 0;
 		const uint32_t bias_head = hv_real ? (uint32_t)(fh % hv_real) : fh;
 		const uint32_t qk_head = fh / qk_group;
 		g_gm.SetGlobalBuffer((__gm__ T *)g_base + seq_len*key_dim*fh);
@@ -627,7 +539,6 @@ template <bool varlen>
 		}
 		gm_ub_single<1, key_dim, 4>(dt_ub, dt_gm);
 		gqkdb_cnt = 0; v_cnt = 0; out_cnt = 0; arrive_cnt = 0;
-		BindRecomputeTask();
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -1164,9 +1075,10 @@ template <uint32_t id, bool gate_f32, bool beta_f32, bool varlen, bool tail>
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
-template <uint32_t id>
+template <uint32_t id, bool ExportNd>
 	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::vec_prepare_qplus_kplus_kminus_kres(__ubuf__ void *qplus_ub, __ubuf__ void *qplusb_ub, __ubuf__ void *kplus_ub, __ubuf__ void *kplusb_ub,
-		__ubuf__ void *kminus_ub, __ubuf__ void *kres_ub, __ubuf__ void *gate_sc_ub, __ubuf__ void *gamma_ub, int loopId)
+		__ubuf__ void *kminus_ub, __ubuf__ void *kres_ub, __ubuf__ void *gate_sc_ub, __ubuf__ void *gamma_ub,
+		__ubuf__ void *gk_nd_ub, __ubuf__ void *qg_nd_ub, __ubuf__ void *kg_nd_ub)
 	{
 		uint32_t scale_bits = (uint32_t)scale16 << bits_per_16b_elem;
 		float scale = *((float *)&scale_bits);
@@ -1209,8 +1121,6 @@ template <uint32_t id>
 
 			}
 
-			// qg 与 qPlus 同值；多 token 时复用已消费的 q_ub 行保存 ND qg，
-			// 不改变 qPlus 的 NZ 布局，也不需要额外 NZ->ND 暂存区。
         for (uint16_t i = 0; i < (uint16_t)chunk_half_rows; i++) {
 				RegTensor<T> vreg_kk1, vreg_kk2, vreg_qq1, vreg_qq2;
 				RegTensor<float> vreg_gg1, vreg_gg2, vreg_gg3, vreg_gg4;
@@ -1279,15 +1189,15 @@ template <uint32_t id>
 				Cast<T, float, f2bfZero>((RegTensor<T> &)vreg_kres1_f32_low, vreg_kres1_f32_low, preg_all);
 				Or((RegTensor<uint16_t> &)vreg_pack, (RegTensor<uint16_t> &)vreg_kres1_f32_low, (RegTensor<uint16_t> &)vreg_kres1_f32_high, preg_all);
 				DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>((__ubuf__ T *)kres_ub + i*block_elems_16b, vreg_pack, 33, preg_all);
-				if (output_kg && seq_len != 1) {
-					DataCopy((__ubuf__ T *)k_ub[id] + i*key_dim, vreg_pack, preg_all);
+				if constexpr (ExportNd) {
+					DataCopy((__ubuf__ T *)kg_nd_ub + i*key_dim, vreg_pack, preg_all);
 				}
 				Cast<T, float, f2bfOne>((RegTensor<T> &)vreg_kres2_f32_high, vreg_kres2_f32_high, preg_all);
 				Cast<T, float, f2bfZero>((RegTensor<T> &)vreg_kres2_f32_low, vreg_kres2_f32_low, preg_all);
 				Or((RegTensor<uint16_t> &)vreg_pack, (RegTensor<uint16_t> &)vreg_kres2_f32_low, (RegTensor<uint16_t> &)vreg_kres2_f32_high, preg_all);
 				DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>((__ubuf__ T *)kres_ub + i*block_elems_16b + chunk_half_rows*block_elems_16b, vreg_pack, 33, preg_all);
-				if (output_kg && seq_len != 1) {
-					DataCopy((__ubuf__ T *)k_ub[id] + (i + chunk_half_rows)*key_dim, vreg_pack, preg_all);
+				if constexpr (ExportNd) {
+					DataCopy((__ubuf__ T *)kg_nd_ub + (i + chunk_half_rows)*key_dim, vreg_pack, preg_all);
 				}
 
 				// 前半 kPlus。
@@ -1330,8 +1240,8 @@ template <uint32_t id>
 				Cast<T, float, f2bfOne>((RegTensor<T> &)vreg_gg3, vreg_gg3, preg_all);
 				Or((RegTensor<uint16_t> &)vreg_pack, (RegTensor<uint16_t> &)vreg_gg1, (RegTensor<uint16_t> &)vreg_gg3, preg_all);
 				DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>((__ubuf__ T *)qplus_ub + i*block_elems_16b, vreg_pack, 33, preg_all);
-				if (output_qg && seq_len != 1) {
-					DataCopy((__ubuf__ T *)q_ub[id] + i*key_dim, vreg_pack, preg_all);
+				if constexpr (ExportNd) {
+					DataCopy((__ubuf__ T *)qg_nd_ub + i*key_dim, vreg_pack, preg_all);
 				}
 
 				Mul(vreg_gg1, vreg_qq2_f32_low, vreg_gss3_exp, preg_all);
@@ -1346,9 +1256,27 @@ template <uint32_t id>
 				Cast<T, float, f2bfOne>((RegTensor<T> &)vreg_gg4, vreg_gg4, preg_all);
 				Or((RegTensor<uint16_t> &)vreg_pack, (RegTensor<uint16_t> &)vreg_gg2, (RegTensor<uint16_t> &)vreg_gg4, preg_all);
 				DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>((__ubuf__ T *)qplus_ub + i*block_elems_16b + chunk_half_rows*block_elems_16b, vreg_pack, 33, preg_all);
-				if (output_qg && seq_len != 1) {
-					DataCopy((__ubuf__ T *)q_ub[id] + (i + chunk_half_rows)*key_dim, vreg_pack, preg_all);
+				if constexpr (ExportNd) {
+					DataCopy((__ubuf__ T *)qg_nd_ub + (i + chunk_half_rows)*key_dim, vreg_pack, preg_all);
+
+					// Public gk: cumulative natural-log gate converted to log2 units.
+					constexpr float log2e = 1.44269504088896340736f;
+					Add(vreg_gg1, vreg_gss3, vreg_gs3, preg_all);
+					Add(vreg_gg2, vreg_gss4, vreg_gs4, preg_all);
+					Muls(vreg_gg1, vreg_gg1, log2e, preg_all);
+					Muls(vreg_gg2, vreg_gg2, log2e, preg_all);
+					Muls(vreg_gg3, vreg_gs1, log2e, preg_all);
+					Muls(vreg_gg4, vreg_gs2, log2e, preg_all);
+					Interleave((RegTensor<uint32_t> &)vreg_gg3, (RegTensor<uint32_t> &)vreg_gg4,
+						(RegTensor<uint32_t> &)vreg_gg3, (RegTensor<uint32_t> &)vreg_gg4);
+					Interleave((RegTensor<uint32_t> &)vreg_gg1, (RegTensor<uint32_t> &)vreg_gg2,
+						(RegTensor<uint32_t> &)vreg_gg1, (RegTensor<uint32_t> &)vreg_gg2);
+					DataCopy((__ubuf__ float *)gk_nd_ub + i*key_dim, vreg_gg3, preg_all);
+					DataCopy((__ubuf__ float *)gk_nd_ub + i*key_dim + half_channels, vreg_gg4, preg_all);
+					DataCopy((__ubuf__ float *)gk_nd_ub + (i + chunk_half_rows)*key_dim, vreg_gg1, preg_all);
+					DataCopy((__ubuf__ float *)gk_nd_ub + (i + chunk_half_rows)*key_dim + half_channels, vreg_gg2, preg_all);
 				}
+
 			}
 			// T=1:kRes 因子恒为 2^(γ−G)=2^0=1(γ≡G),行 0 直接写归一化 k
 			// (其余行乘的 v_new 恒 0,无需处理)。
@@ -1356,143 +1284,14 @@ template <uint32_t id>
 				RegTensor<T> vreg_k0;
 				DataCopy(vreg_k0, (__ubuf__ T *)k_ub[id]);
 				DataCopy<T, MicroAPI::DataCopyMode::DATA_BLOCK_COPY>((__ubuf__ T *)kres_ub, vreg_k0, 33, preg_all);
-			}
-		}
-		if ((output_qg || output_kg) && seq_len != 1) {
-			const int64_t rowBase = tokens_per_group * (int64_t)loopId
-				+ tokens_per_prepare_pair * (int64_t)id + chunk_size * (int64_t)subid;
-			int64_t validRows = chunk_size;
-			if constexpr (HasTail) {
-				if (has_tail_) {
-					validRows = (int64_t)seq_len - rowBase;
-					validRows = validRows < 0 ? 0 : (validRows > chunk_size ? chunk_size : validRows);
+				if constexpr (ExportNd) {
+					DataCopy((__ubuf__ T *)kg_nd_ub, vreg_k0, preg_all);
 				}
-			}
-			if (validRows > 0) {
-				AscendC::LocalTensor<T> qSrc(AscendC::TPosition::VECCALC, KdaAddrV(q_ub[id]), validRows * key_dim);
-				AscendC::LocalTensor<T> kSrc(AscendC::TPosition::VECCALC, KdaAddrV(k_ub[id]), validRows * key_dim);
-				AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(id);
-				AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(id);
-				if (output_qg && seq_len != 1) {
-					AscendC::DataCopy(qg_gm[rowBase * key_dim], qSrc, (uint32_t)validRows * key_dim);
-				}
-				if (output_kg && seq_len != 1) {
-					AscendC::DataCopy(kg_gm[rowBase * key_dim], kSrc, (uint32_t)validRows * key_dim);
-				}
-				AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(id);
-				AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(id);
 			}
 		}
 
-		// qg/kg 已 drain，q/k 可以复用；gate 中间值在本 stage 仍然有效。
-		this->template StoreGkToGm<id>(loopId);
 		AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(id);
 
-	}
-
-template <typename T, bool IsVarlen, bool HasTail>
-template <uint32_t id>
-	__aicore__ inline void Kernel<T, IsVarlen, HasTail>::StoreGkToGm(int loopId)
-	{
-		if (!output_gk) {
-			return;
-		}
-		const int64_t rowBase = tokens_per_group * (int64_t)loopId
-			+ tokens_per_prepare_pair * (int64_t)id + chunk_size * (int64_t)subid;
-		int64_t validRows = chunk_size;
-		if constexpr (HasTail) {
-			if (has_tail_) {
-				validRows = (int64_t)seq_len - rowBase;
-				validRows = validRows < 0 ? 0 : (validRows > chunk_size ? chunk_size : validRows);
-			}
-		}
-		if (validRows <= 0) {
-			return;
-		}
-
-		const uint32_t gate_sc_index = id == 0 ? gate_sc_ub : gate_sc_ub_auto_unroll_id_1;
-		__ubuf__ float *gateSc = (__ubuf__ float *)Ub(addrUB[gate_sc_index] * ub_addr_unit).GetPhyAddr();
-		__ubuf__ float *gate = (__ubuf__ float *)g_ub[id];
-		if (seq_len == 1) {
-			// 单行 gk 只需 512B；保留 q/k 给随后的 T=1 score 特化路径。
-			__ubuf__ float *gk = (__ubuf__ float *)dt_ub;
-			__VEC_SCOPE__ {
-				MaskReg preg_all = CreateMask<uint16_t, MaskPattern::ALL>();
-				RegTensor<float> gg1, gg2;
-				DataCopy(gg1, gate);
-				DataCopy(gg2, gateSc);
-				constexpr float log2e = 1.44269504088896340736f;
-				Muls(gg1, gg1, log2e, preg_all);
-				Muls(gg2, gg2, log2e, preg_all);
-				Interleave((RegTensor<uint32_t> &)gg1, (RegTensor<uint32_t> &)gg2,
-					(RegTensor<uint32_t> &)gg1, (RegTensor<uint32_t> &)gg2);
-				DataCopy(gk, gg1, preg_all);
-				DataCopy(gk + half_channels, gg2, preg_all);
-			}
-			AscendC::LocalTensor<float> src(AscendC::TPosition::VECCALC, KdaAddrV(gk), key_dim);
-			AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(id);
-			AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(id);
-			AscendC::DataCopy(gk_gm[rowBase * key_dim], src, (uint32_t)validRows * key_dim);
-			AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(id);
-			AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(id);
-			return;
-		}
-
-		// qg/kg 已 drain；在两个 8KiB 输入槽中分别保存前/后 16 行 FP32 gk。
-		__ubuf__ float *gk0 = (__ubuf__ float *)q_ub[id];
-		__ubuf__ float *gk1 = (__ubuf__ float *)k_ub[id];
-		__VEC_SCOPE__ {
-			MaskReg preg_all = CreateMask<uint16_t, MaskPattern::ALL>();
-			RegTensor<float> gs1, gs2, gss3, gss4, gs3, gs4;
-			Duplicate(gs1, (float)0.0);
-			Duplicate(gs2, (float)0.0);
-			Duplicate(gss3, (float)0.0);
-			Duplicate(gss4, (float)0.0);
-			DataCopy(gs3, (__ubuf__ float *)tmp_ub[id] + 2*tmp_slot_elems);
-			DataCopy(gs4, (__ubuf__ float *)tmp_ub[id] + 3*tmp_slot_elems);
-			for (uint16_t i = 0; i < (uint16_t)chunk_half_rows; ++i) {
-				RegTensor<float> gg1, gg2, gg3, gg4;
-				DataCopy(gg1, gate + i*half_channels);
-				DataCopy(gg2, gateSc + i*half_channels);
-				DataCopy(gg3, gate + (i + chunk_half_rows)*half_channels);
-				DataCopy(gg4, gateSc + (i + chunk_half_rows)*half_channels);
-				Add(gs1, gg1, gs1, preg_all);
-				Add(gs2, gg2, gs2, preg_all);
-				Add(gss3, gg3, gss3, preg_all);
-				Add(gss4, gg4, gss4, preg_all);
-
-				constexpr float log2e = 1.44269504088896340736f;
-				Add(gg1, gss3, gs3, preg_all);
-				Add(gg2, gss4, gs4, preg_all);
-				Muls(gg1, gg1, log2e, preg_all);
-				Muls(gg2, gg2, log2e, preg_all);
-				Muls(gg3, gs1, log2e, preg_all);
-				Muls(gg4, gs2, log2e, preg_all);
-				Interleave((RegTensor<uint32_t> &)gg3, (RegTensor<uint32_t> &)gg4,
-					(RegTensor<uint32_t> &)gg3, (RegTensor<uint32_t> &)gg4);
-				Interleave((RegTensor<uint32_t> &)gg1, (RegTensor<uint32_t> &)gg2,
-					(RegTensor<uint32_t> &)gg1, (RegTensor<uint32_t> &)gg2);
-				DataCopy(gk0 + i*key_dim, gg3, preg_all);
-				DataCopy(gk0 + i*key_dim + half_channels, gg4, preg_all);
-				DataCopy(gk1 + i*key_dim, gg1, preg_all);
-				DataCopy(gk1 + i*key_dim + half_channels, gg2, preg_all);
-			}
-		}
-
-		const uint32_t rows0 = validRows < chunk_half_rows ? (uint32_t)validRows : chunk_half_rows;
-		const uint32_t rows1 = (uint32_t)validRows - rows0;
-		AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(id);
-		AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(id);
-		if (rows0 > 0) {
-			AscendC::LocalTensor<float> src(AscendC::TPosition::VECCALC, KdaAddrV(gk0), rows0 * key_dim);
-			AscendC::DataCopy(gk_gm[rowBase * key_dim], src, rows0 * key_dim);
-		}
-		if (rows1 > 0) {
-			AscendC::LocalTensor<float> src(AscendC::TPosition::VECCALC, KdaAddrV(gk1), rows1 * key_dim);
-			AscendC::DataCopy(gk_gm[(rowBase + chunk_half_rows) * key_dim], src, rows1 * key_dim);
-		}
-		AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(id);
-		AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(id);
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -1533,46 +1332,6 @@ template <typename T, bool IsVarlen, bool HasTail>
 				DataCopy((__ubuf__ float *)qplus_kminus_ub, vreg_m0, preg_all0);
 				LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
 			}
-		}
-		if (seq_len == 1 && output_qg && !task_empty && subid == 0 &&
-			KdaAddrV(masked_qk_ub) != addrUB[masked_qk_ub_auto_unroll_id_1] * ub_addr_unit) {
-			const uint32_t scaleBits = (uint32_t)scale16 << bits_per_16b_elem;
-			const float qgScale = *((float *)&scaleBits);
-			__VEC_SCOPE__ {
-				MaskReg mask = CreateMask<uint16_t, MaskPattern::ALL>();
-				RegTensor<T> q, q0, q1;
-				RegTensor<float> f0, f1, gate0, gate1;
-				DataCopy(q, (__ubuf__ T *)q_ub[0]);
-				Cast<float, T, bf2fZero>(f0, q, mask);
-				Cast<float, T, bf2fOne>(f1, q, mask);
-				Muls(f0, f0, qgScale, mask);
-				Muls(f1, f1, qgScale, mask);
-				DataCopy(gate0, (__ubuf__ float *)g_ub[0]);
-				DataCopy(gate1, (__ubuf__ float *)Ub(addrUB[gate_sc_ub] * ub_addr_unit).GetPhyAddr());
-				Exp(gate0, gate0, mask);
-				Exp(gate1, gate1, mask);
-				Mul(f0, f0, gate0, mask);
-				Mul(f1, f1, gate1, mask);
-				Cast<T, float, f2bfZero>(q0, f0, mask);
-				Cast<T, float, f2bfOne>(q1, f1, mask);
-				Or((RegTensor<uint16_t> &)q, (RegTensor<uint16_t> &)q0, (RegTensor<uint16_t> &)q1, mask);
-				DataCopy((__ubuf__ T *)q_ub[0], q, mask);
-			}
-			AscendC::LocalTensor<T> src(AscendC::TPosition::VECCALC, KdaAddrV(q_ub[0]), key_dim);
-			AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
-			AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
-			AscendC::DataCopy(qg_gm[0], src, key_dim);
-			AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(0);
-			AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
-		}
-		if (seq_len == 1 && output_kg && !task_empty && subid == 0 &&
-			KdaAddrV(masked_qk_ub) != addrUB[masked_qk_ub_auto_unroll_id_1] * ub_addr_unit) {
-			AscendC::LocalTensor<T> src(AscendC::TPosition::VECCALC, KdaAddrV(k_ub[0]), key_dim);
-			AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
-			AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
-			AscendC::DataCopy(kg_gm[0], src, key_dim);
-			AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(0);
-			AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
 		}
 
 		__VEC_SCOPE__{
@@ -3217,7 +2976,7 @@ template <int U>  // 0=主流水槽位,1=auto_unroll 流水第二槽位
 		AscendC::LocalTensor<uint8_t> gate_sc_ub_addr = Ub(addrUB[gate_sc_ub]*ub_addr_unit);
 		AscendC::LocalTensor<uint8_t> gamma_ub_addr = Ub(addrUB[gate_pre_ub]*ub_addr_unit);
 
-		this->template vec_prepare_qplus_kplus_kminus_kres<U>((__ubuf__ void *)qplus_ub_addr.GetPhyAddr(), (__ubuf__ void *)qplusb_ub_addr.GetPhyAddr(), (__ubuf__ void *)kplus_ub_addr.GetPhyAddr(), (__ubuf__ void *)kplusb_ub_addr.GetPhyAddr(), (__ubuf__ void *)kminus_ub_addr.GetPhyAddr(), (__ubuf__ void *)kres_ub_addr.GetPhyAddr(), (__ubuf__ void *)gate_sc_ub_addr.GetPhyAddr(), (__ubuf__ void *)gamma_ub_addr.GetPhyAddr(), loop_id);
+		this->template vec_prepare_qplus_kplus_kminus_kres<U>((__ubuf__ void *)qplus_ub_addr.GetPhyAddr(), (__ubuf__ void *)qplusb_ub_addr.GetPhyAddr(), (__ubuf__ void *)kplus_ub_addr.GetPhyAddr(), (__ubuf__ void *)kplusb_ub_addr.GetPhyAddr(), (__ubuf__ void *)kminus_ub_addr.GetPhyAddr(), (__ubuf__ void *)kres_ub_addr.GetPhyAddr(), (__ubuf__ void *)gate_sc_ub_addr.GetPhyAddr(), (__ubuf__ void *)gamma_ub_addr.GetPhyAddr());
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -3519,10 +3278,7 @@ template <bool STEADY>
 		AscendC::Mutex::Lock<PIPE_V>(gamma_ub);
 		AscendC::Mutex::Lock<PIPE_V>(score_delta_a_ub1);
 		AscendC::Mutex::Lock<PIPE_V>(ss1_ub);
-		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count)) {
-			StorePreviousHToGm((__ubuf__ void *)Ub(addrUB[s1_ub] * ub_addr_unit).GetPhyAddr(), iter - 1, 0);
-			vec_iter_partial1(iter - 1, s2_partial_ub, ss1_ub, score_delta_a_ub1, score_delta_a_ub2, gamma_ub);
-		}
+		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count))  vec_iter_partial1(iter - 1, s2_partial_ub, ss1_ub, score_delta_a_ub1, score_delta_a_ub2, gamma_ub);
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -3691,10 +3447,7 @@ template <bool STEADY>
 		AscendC::Mutex::Lock<PIPE_V>(score_delta_b_ub1);
 		AscendC::Mutex::Lock<PIPE_V>(gamma_ub);
 		AscendC::Mutex::Lock<PIPE_V>(ss2_ub);
-		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count)) {
-			StorePreviousHToGm((__ubuf__ void *)Ub(addrUB[s1_ub] * ub_addr_unit).GetPhyAddr(), iter - 1, 1);
-			vec_iter_partial2(iter - 1, s1_partial_ub, ss2_ub, score_delta_b_ub1, score_delta_b_ub2, gamma_ub);
-		}
+		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count))  vec_iter_partial2(iter - 1, s1_partial_ub, ss2_ub, score_delta_b_ub1, score_delta_b_ub2, gamma_ub);
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -3906,10 +3659,7 @@ template <bool STEADY>
 		AscendC::Mutex::Lock<PIPE_V>(gamma_ub_auto_unroll_id_1);
 		AscendC::Mutex::Lock<PIPE_V>(score_delta_a_ub2_auto_unroll_id_1);
 		AscendC::Mutex::Lock<PIPE_V>(ss1_ub_auto_unroll_id_1);
-		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count)) {
-			StorePreviousHToGm((__ubuf__ void *)Ub(addrUB[s1_ub] * ub_addr_unit).GetPhyAddr(), iter - 1, 2);
-			vec_iter_partial1(iter - 1, s2_partial_ub_auto_unroll_id_1, ss1_ub_auto_unroll_id_1, score_delta_a_ub1_auto_unroll_id_1, score_delta_a_ub2_auto_unroll_id_1, gamma_ub_auto_unroll_id_1);
-		}
+		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count))  vec_iter_partial1(iter - 1, s2_partial_ub_auto_unroll_id_1, ss1_ub_auto_unroll_id_1, score_delta_a_ub1_auto_unroll_id_1, score_delta_a_ub2_auto_unroll_id_1, gamma_ub_auto_unroll_id_1);
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
@@ -4067,10 +3817,7 @@ template <bool STEADY>
 		AscendC::Mutex::Lock<PIPE_V>(ss2_ub_auto_unroll_id_1);
 		AscendC::Mutex::Lock<PIPE_V>(score_delta_b_ub1_auto_unroll_id_1);
 		AscendC::Mutex::Lock<PIPE_V>(gamma_ub_auto_unroll_id_1);
-		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count)) {
-			StorePreviousHToGm((__ubuf__ void *)Ub(addrUB[s1_ub] * ub_addr_unit).GetPhyAddr(), iter - 1, 3);
-			vec_iter_partial2(iter - 1, s1_partial_ub_auto_unroll_id_1, ss2_ub_auto_unroll_id_1, score_delta_b_ub1_auto_unroll_id_1, score_delta_b_ub2_auto_unroll_id_1, gamma_ub_auto_unroll_id_1);
-		}
+		if (STEADY || (iter - 1 >= 0 && iter - 1 < group_count))  vec_iter_partial2(iter - 1, s1_partial_ub_auto_unroll_id_1, ss2_ub_auto_unroll_id_1, score_delta_b_ub1_auto_unroll_id_1, score_delta_b_ub2_auto_unroll_id_1, gamma_ub_auto_unroll_id_1);
 	}
 
 template <typename T, bool IsVarlen, bool HasTail>
