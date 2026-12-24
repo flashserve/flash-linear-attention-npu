@@ -169,9 +169,13 @@ ge::graphStatus Tiling4ChunkKdaFwdFused(gert::TilingContext *context)
     const uint64_t gateFlags = (context->GetInputDesc(INPUT_G_IDX)->GetDataType() == ge::DT_FLOAT ? 1 : 0) |
                                (context->GetInputDesc(INPUT_BETA_IDX)->GetDataType() == ge::DT_FLOAT ? 2 : 0);
     const bool outTokenMajor = !isVarlen && layout != nullptr && std::strcmp(layout, "BSND") == 0;
-    // Keep pairs inside one sequence, including flattened dense batches.
-    const bool dualHead = hvReal % 2 == 0;
-    const uint64_t blockNum = dualHead ? taskCount / 2 : taskCount;
+    // Keep each block within one sequence. Use triples when they save a launch wave.
+    const auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
+    const uint64_t cores = platform.GetCoreNumAic();
+    const bool saveWave = cores && taskCount / 3 <= cores && taskCount / 2 > cores;
+    const bool triple = hvReal % 3 == 0 && (hvReal % 2 != 0 || saveWave);
+    const uint64_t headsPerBlock = triple ? 3 : (hvReal % 2 == 0 ? 2 : 1);
+    const uint64_t blockNum = taskCount / headsPerBlock;
     context->SetBlockDim(static_cast<uint32_t>(blockNum));
     if (context->GetWorkspaceSizes(1) != nullptr) {
         context->GetWorkspaceSizes(1)[0] = 0;

@@ -1,4 +1,4 @@
-"""Compare paired chunk32 with isolated single-head calls on Ascend950."""
+"""Compare interleaved chunk32 with isolated single-head calls on Ascend950."""
 
 import torch
 import torch_npu  # noqa: F401
@@ -6,9 +6,9 @@ import torch_npu  # noqa: F401
 from fla_npu.ops.ascendc import chunk_kda_fwd
 
 
-def check(layout, lengths, dtype, *, shared_qk=False, initial=False, final=False):
+def check(layout, lengths, dtype, *, heads=2, shared_qk=False, initial=False, final=False):
     dense = layout in ("BSND", "BNSD")
-    total, heads, q_heads = sum(lengths), 2, 1 if shared_qk else 2
+    total, q_heads = sum(lengths), 1 if shared_qk else heads
     q, k = [(torch.randn(total, q_heads, 128) * 0.09).bfloat16() for _ in range(2)]
     q[0, 0].zero_()
     k[total // 2, -1].zero_()
@@ -51,8 +51,8 @@ def check(layout, lengths, dtype, *, shared_qk=False, initial=False, final=False
                     expected = torch.zeros(128, 128) if seed is None else seed[0, 0]
                     torch.testing.assert_close(last[n, h].cpu(), expected, atol=0, rtol=0)
                 continue
-            # One value head always selects the original kernel.
-            indices = [h % q_heads, h % q_heads, h, h, h]
+            # Isolate one head to exercise H1U2.
+            indices = [h // (heads // q_heads), h // (heads // q_heads), h, h, h]
             one = [x[start:end, i][None, None] for x, i in zip(inputs, indices)]
             ref, ref_state = call(one, "BNSD", a[h:h+1], dt[h], seed)
             torch.testing.assert_close(out[start:end, h], ref[0, :, 0].float().cpu(), atol=3e-4, rtol=0.02)
@@ -68,3 +68,6 @@ if __name__ == "__main__":
     check("BSND", [17, 17], torch.bfloat16)
     check("TND", [1, 0, 37], torch.bfloat16, shared_qk=True, initial=True, final=True)
     check("NTD", [33, 17], torch.float32, initial=True, final=True)
+    check("BNSD", [129], torch.float32, heads=3, initial=True, final=True)
+    check("TND", [1, 0, 37], torch.bfloat16, heads=3, shared_qk=True, initial=True, final=True)
+    check("NTD", [33, 17], torch.float32, heads=5, initial=True, final=True)

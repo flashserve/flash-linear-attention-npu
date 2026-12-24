@@ -19,11 +19,12 @@ Ascend950 专用的 KDA 前向 chunk32 单 kernel 大融合算子（L0）。由
 - 状态：可选 initial_state / final_state（FP32，[任务头数,128,128] 拍平视图，
   varlen 时任务头 = 序列数 × HV）。
 
-## H2U1 双头调度
+## Ascend950 调度
 
-每条序列的 value head 数为偶数时，一个 block 交错处理两个相邻的 value head。
+一个 block 处理同一序列的 1、2 或 3 个 value head。H1U2 对单头连续展开两步，
+H2U1 和 H3U1 交错处理相邻 head。每头在 UB 常驻独立的 FP32 state。
 支持 dense、变长、尾块、GVA、BF16/FP32 门控和可选的 FP32 状态读写。
-奇数 value head 数沿用单头调度。详见[任务划分](../chunk_kda_fwd/docs/design.md#128-token-group-与任务划分)。
+详见[任务划分](../chunk_kda_fwd/docs/design.md#128-token-group-与任务划分)。
 
 ## 输出
 

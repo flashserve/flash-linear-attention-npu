@@ -7,7 +7,8 @@ class VectorSchedule : public ::Kernel<bfloat16_t>, private Slots
 public:
     using Slots::addrL1;
     using Slots::addrUB;
-    Head kdaImp0, kdaImp1;
+    int steps;
+    ResidentHead<2> kdaImp0, kdaImp1;
     template <pipe_t pipe, uint32_t event> __aicore__ inline void Wait()
     {
         uint32_t flag = event;
@@ -24,7 +25,7 @@ public:
         auto beta_ub_addr = (__ubuf__ void *)Ub(addrUB[beta1_ub_h0] * 512).GetPhyAddr();
         auto qq2_ub_addr = (__ubuf__ void *)Ub(addrUB[qn1_ub_h0] * 512).GetPhyAddr();
         auto kk2_ub_addr = (__ubuf__ void *)Ub(addrUB[kn1_ub_h0] * 512).GetPhyAddr();
-        kdaImp0.vec_prepare_g3<0>(gamma_ub_addr, beta_ub_addr, qq2_ub_addr, kk2_ub_addr);
+        kdaImp0.vec_prepare_g3<0>(loop_id, gamma_ub_addr, beta_ub_addr, qq2_ub_addr, kk2_ub_addr);
         kdaImp1.load_v<1>(loop_id * 2 + 1);
     }
     template <int quarter = 2>
@@ -117,6 +118,8 @@ public:
         auto kOdd = (__ubuf__ void *)Ub(addrUB[kn_ub_h0] * 512).GetPhyAddr();
         kdaImp0.vec_prepare_qdkd_kikr<0>(qd_ub_addr, qd2_ub_addr, kd_ub_addr, kd2_ub_addr, ki_ub_addr, kr_ub_addr,
                                          gamma_ub_addr, qOdd, kOdd);
+        if (loop_id + 1 < steps)
+            kdaImp0.Prefetch<0>(loop_id + 1);
     }
     __aicore__ inline void vec_v_kds1_h0(int loop_id, uint32_t v_kds1_ub_h0, uint32_t kds1_ub_h0,
                                          uint32_t beta2_ub_h0)
@@ -133,7 +136,7 @@ public:
         auto beta_ub_addr = (__ubuf__ void *)Ub(addrUB[beta1_ub_h1] * 512).GetPhyAddr();
         auto qq2_ub_addr = (__ubuf__ void *)Ub(addrUB[qn1_ub_h1] * 512).GetPhyAddr();
         auto kk2_ub_addr = (__ubuf__ void *)Ub(addrUB[kn1_ub_h1] * 512).GetPhyAddr();
-        kdaImp1.vec_prepare_g3<1>(gamma_ub_addr, beta_ub_addr, qq2_ub_addr, kk2_ub_addr);
+        kdaImp1.vec_prepare_g3<1>(loop_id, gamma_ub_addr, beta_ub_addr, qq2_ub_addr, kk2_ub_addr);
     }
     template <int quarter = 2>
     __aicore__ inline void vec_iter_partial1_h1(int loop_id, uint32_t fp_s2_partial_h1, uint32_t s2_partial_ub_h1,
@@ -226,6 +229,8 @@ public:
         auto kOdd = (__ubuf__ void *)Ub(addrUB[kn_ub_h1] * 512).GetPhyAddr();
         kdaImp1.vec_prepare_qdkd_kikr<1>(qd_ub_addr, qd2_ub_addr, kd_ub_addr, kd2_ub_addr, ki_ub_addr, kr_ub_addr,
                                          gamma_ub_addr, qOdd, kOdd);
+        if (loop_id + 1 < steps)
+            kdaImp1.Prefetch<1>(loop_id + 1);
         kdaImp1.load_v<0>(loop_id * 2 + 0);
     }
     __aicore__ inline void vec_v_kds1_h1(int loop_id, uint32_t v_kds1_ub_h1, uint32_t kds1_ub_h1,
@@ -544,8 +549,6 @@ public:
         AscendC::Mutex::Lock<PIPE_V>(qn1_ub_h1);
         AscendC::Mutex::Lock<PIPE_V>(gamma1_pre_ub_h1);
         AscendC::Mutex::Lock<PIPE_V>(beta1_ub_h1);
-        if constexpr (phase != Drain) {
-        }
         AscendC::Mutex::Unlock<PIPE_V>(kn_ub_h1);
         AscendC::Mutex::Unlock<PIPE_V>(qn_ub_h1);
         AscendC::Mutex::Unlock<PIPE_V>(beta_ub_h1);
@@ -570,8 +573,6 @@ public:
         AscendC::Mutex::Unlock<PIPE_V>(kdki_ub_h0);
         AscendC::Mutex::Lock<PIPE_V>(m1_ub_h0);
         AscendC::Mutex::Lock<PIPE_V>(l_ub_h0);
-        if constexpr (phase != Fill) {
-        }
         AscendC::Mutex::Unlock<PIPE_V>(m1_ub_h0);
         AscendC::Mutex::Unlock<PIPE_V>(l_ub_h0);
         if constexpr (phase == Steady) {
@@ -889,8 +890,6 @@ public:
         AscendC::Mutex::Unlock<PIPE_MTE3>(s2_ub_h0);
         AscendC::Mutex::Lock<PIPE_V>(l_ub_h1);
         AscendC::Mutex::Lock<PIPE_V>(m1_ub_h1);
-        if constexpr (phase != Drain) {
-        }
         AscendC::Mutex::Unlock<PIPE_V>(l_ub_h1);
         AscendC::Mutex::Unlock<PIPE_V>(m1_ub_h1);
         if constexpr (phase != Fill) {
@@ -1125,8 +1124,6 @@ public:
         AscendC::Mutex::Lock<PIPE_V>(kn1_ub_h0);
         AscendC::Mutex::Lock<PIPE_V>(gamma1_pre_ub_h0);
         AscendC::Mutex::Lock<PIPE_V>(beta1_ub_h0);
-        if constexpr (phase != Drain) {
-        }
         AscendC::Mutex::Unlock<PIPE_V>(qn_ub_h0);
         AscendC::Mutex::Unlock<PIPE_V>(beta_ub_h0);
         AscendC::Mutex::Unlock<PIPE_V>(gamma2_pre_ub_h0);
@@ -1173,7 +1170,10 @@ public:
         kdaImp0.InitState();
         kdaImp1.InitState();
         if (count) {
+            steps = count;
             syncCV.Init();
+            kdaImp0.Prefetch<0>(0);
+            kdaImp1.Prefetch<1>(0);
             Step<Fill>(0);
             for (int i = 1; i < count; ++i) {
                 Step<Steady>(i);
