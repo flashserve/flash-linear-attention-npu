@@ -31,8 +31,8 @@ template <uint32_t Mode> class CommitKernel
 public:
     // 绑定设备侧描述符，获取 FP32 读取绕过 L2 的地址偏移，并为当前 AIV 申请 UB。
     __aicore__ inline void Init(const CommitTiling &tiling, GM_ADDR state, GM_ADDR correction, GM_ADDR conv,
-                                GM_ADDR key, GM_ADDR decay, GM_ADDR stateIndices, GM_ADDR commitLens,
-                                GM_ADDR finalIndices, GM_ADDR stateLens, GM_ADDR boundaryCommit,
+                                GM_ADDR key, GM_ADDR decay, GM_ADDR stateIndices, GM_ADDR stateCommitLens,
+                                GM_ADDR finalIndices, GM_ADDR boundaryCommit,
                                 GM_ADDR boundaryIndices, GM_ADDR boundaryLens)
     {
         data_ = tiling;
@@ -53,10 +53,9 @@ public:
         convPages_.Init(conv);
         keyPages_.Init(key);
         decayPages_.Init(decay);
-        stateLens_ = reinterpret_cast<__gm__ const int32_t *>(stateLens);
         boundaryCommit_ = reinterpret_cast<__gm__ const int32_t *>(boundaryCommit);
         stateIndices_ = reinterpret_cast<__gm__ const int32_t *>(stateIndices);
-        commitLens_ = reinterpret_cast<__gm__ const int32_t *>(commitLens);
+        stateCommitLens_ = reinterpret_cast<__gm__ const int32_t *>(stateCommitLens);
         finalIndices_ = reinterpret_cast<__gm__ const int32_t *>(finalIndices);
         boundaryIndices_ = reinterpret_cast<__gm__ const int32_t *>(boundaryIndices);
         boundaryLens_ = reinterpret_cast<__gm__ const int32_t *>(boundaryLens);
@@ -360,7 +359,7 @@ private:
     __aicore__ inline bool ReadRequest(uint64_t request, Request &item)
     {
         item.record = request;
-        item.tokens = commitLens_[request * data_.requestPitch[1]];
+        item.tokens = stateCommitLens_[request * data_.requestPitch[1]];
         if (item.tokens <= 0 || static_cast<uint32_t>(item.tokens) > data_.cacheTokens) {
             return false;
         }
@@ -374,16 +373,15 @@ private:
         if (!data_.alignMode) {
             return true;
         }
-        const auto ordinary = stateLens_[request * data_.requestPitch[3]];
-        const auto aligned = boundaryCommit_[request * data_.requestPitch[4]];
-        if (ordinary == item.tokens && aligned == 0) {
+        const auto aligned = boundaryCommit_[request * data_.requestPitch[3]];
+        if (aligned == 0) {
             return true;
         }
-        if (ordinary != 0 || aligned != item.tokens) {
+        if (aligned != item.tokens) {
             return false;
         }
-        const auto target = boundaryIndices_[request * data_.requestPitch[5]];
-        const auto cut = boundaryLens_[request * data_.requestPitch[6]];
+        const auto target = boundaryIndices_[request * data_.requestPitch[4]];
+        const auto cut = boundaryLens_[request * data_.requestPitch[5]];
         if (!ValidBlock(target) || cut <= 0 || cut > item.tokens) {
             return false;
         }
@@ -1177,10 +1175,9 @@ private:
     uint64_t decayHeadStride_, decayTokenStride_;
     GlobalTensor<Key> k_;
     GlobalTensor<Decay> g_;
-    __gm__ const int32_t *stateLens_;
     __gm__ const int32_t *boundaryCommit_;
     __gm__ const int32_t *stateIndices_;
-    __gm__ const int32_t *commitLens_;
+    __gm__ const int32_t *stateCommitLens_;
     __gm__ const int32_t *finalIndices_;
     __gm__ const int32_t *boundaryIndices_;
     __gm__ const int32_t *boundaryLens_;

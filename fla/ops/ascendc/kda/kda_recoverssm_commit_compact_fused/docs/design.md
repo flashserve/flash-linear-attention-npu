@@ -15,7 +15,7 @@ X[0] = state[d][src,hv]
 X[t+1,v,j] = X[t,v,j]*decay[d][b,hk,t,j] + correction[d][b,hv,t,v]*normalized_key[d][b,hk,t,j]
 ```
 
-普通模式使用 commit_lens，忽略四个可选向量。对齐模式要求四个可选向量全部提供。卷积始终用 T=commit_lens[b]；状态普通分支读 state_commit_lens[b]，边界分支读 boundary_commit_lens[b]。对每个有效请求仅一个分支取 T，另一个取零；L=boundary_recovery_lens[b] 仅在有效边界分支使用。重放到 L 时保存 X[L]，继续到 T 时保存 X[T]，转换为状态 dtype 写回。卷积从提交前的源窗口 [T-1,T-1+F) 和有效的 [L-1,L-1+F) 复制到对应目标的 [0,F)。
+普通模式与对齐模式共用 `state_commit_lens`（T = `state_commit_lens[b]`），普通模式忽略三个边界可选向量。对齐模式要求三个边界可选向量全部提供：普通状态行令 `boundary_commit_lens[b] = 0`，边界分支行令 `boundary_commit_lens[b] = T` 并读取 `L = boundary_recovery_lens[b]`。重放到 L 时保存 X[L]，继续到 T 时保存 X[T]，转换为状态 dtype 写回。卷积从提交前的源窗口 [T-1,T-1+F) 和有效的 [L-1,L-1+F) 复制到对应目标的 [0,F)。
 
 空请求、源块或最终块号≤null_block_id 时跳过。有效目标和源均须在 [0,P) 内；跨请求写范围互斥并避开其他请求的源块。源可与目标重合。边界和最终目标相同仅在 L=T 时合法，同址窗口与状态只需写一次。
 
@@ -206,7 +206,7 @@ A5 FP32 路径峰值分配 237728 B。BF16 路径的后续区域随两个紧凑�
 
 ### 2.4 元数据、同步与验证
 
-上游计划按当前模式提供三个必需请求向量及四个可选向量；调用方传入五组逐层张量。Host 将五组共享步长、公共维度、请求向量步长、align_mode 和 null_block_id 写入 tiling。AIV 用 ListTensorDesc::GetDataPtr(d) 从对应组取逻辑首地址，按工作项 (d,b) 和本组共享步长寻址，F 由 W、S 计算。
+上游计划按当前模式提供三个必需请求向量及三个边界可选向量；调用方传入五组逐层张量。Host 将五组共享步长、公共维度、请求向量步长、align_mode 和 null_block_id 写入 tiling。AIV 用 ListTensorDesc::GetDataPtr(d) 从对应组取逻辑首地址，按工作项 (d,b) 和本组共享步长寻址，F 由 W、S 计算。
 
 `blockDim`、TilingKey 和序列化 tiling data 由同一次 host tiling 产生。直调验证采用同一组结果。绝对 GM 偏移用 64 位计算，请求元数据字段为独立 INT32 数组。
 
